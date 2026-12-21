@@ -1,16 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The engine's inference call: the system-call half of `ml.rs`.
-//!
-//! A blocked `SYS_IPC_CALL` has no timeout of its own, and an inference service
-//! that is alive and not answering must not hold the engine, which publishes
-//! the motor command and keeps the companion link. So a helper thread makes the
-//! call, one at a time, and the engine waits for it with a futex timeout: a
-//! call that does not come back in the budget is a missing verdict
-//! (`ml::cycle`), and so is every cycle until it does.
-//!
-//! The helper owns the capability on `endpoint.infer` and the two one-page
-//! tensor objects, lent to the service on every call (`ml::Lending`).
+//! `SYS_IPC_CALL` has no timeout, so a helper thread makes the call.
+//! The helper owns `endpoint.infer` and the tensor pages. Past the budget the verdict stays missing until the call returns.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -20,26 +11,23 @@ use sys::dev::{Cap, Ep};
 use crate::behave::Ml;
 use crate::ml::{self, Caller, MlOutcome, TensorMem, OUTPUT_BYTES, POISON_BITS};
 
-/// The helper's stack: a call's descriptor, the client stub and the frames
-/// under them.
+/// Helper stack: the call descriptor and the frames under it.
 const STACK_BYTES: usize = 8 * 1024;
 
 #[repr(C, align(16))]
 struct Stack([u8; STACK_BYTES]);
 static mut STACK: Stack = Stack([0; STACK_BYTES]);
 
-/// Request `REQ` is published by the engine (the only writer) after
-/// `READINGS` and `DEADLINE_NS`; the helper answers by writing `RESULT` and
-/// then `DONE`, both to the request's number.
+/// `READINGS` and `DEADLINE_NS` are stored before `REQ` is published. The helper writes `RESULT`, then sets `DONE` to that same `REQ`.
 static REQ: AtomicU32 = AtomicU32::new(0);
 static DONE: AtomicU32 = AtomicU32::new(0);
 /// `front_mm | right_mm << 16`.
 static READINGS: AtomicU32 = AtomicU32::new(0);
-/// The call's absolute deadline, nanoseconds on the monotonic clock.
+/// Absolute deadline, monotonic nanoseconds.
 static DEADLINE_NS: AtomicU64 = AtomicU64::new(0);
 static RESULT: AtomicU32 = AtomicU32::new(0);
 
-/// A one-page memory object this task made and mapped.
+/// One page this task created and mapped.
 struct Page {
     cap: u32,
     base: *mut u32,
@@ -59,7 +47,6 @@ impl Page {
     }
 }
 
-/// What the helper holds for the life of the process.
 struct Client {
     ep: u32,
     input: Page,
@@ -68,14 +55,12 @@ struct Client {
 
 static mut CLIENT: Option<Client> = None;
 
-/// The two tensor objects as `ml::infer_once` reads and writes them. The
-/// service maps the same pages, so every access is volatile.
+/// The service maps these same pages, so every access is volatile.
 struct Mem<'a>(&'a Client);
 
 impl TensorMem for Mem<'_> {
     fn prepare(&mut self, input: [u32; 4]) -> bool {
-        // SAFETY: each page is one mapped page this task owns until exit; the
-        // stores stay inside the first 16 and 12 bytes.
+        // SAFETY: each page is one mapped page this task owns until exit; the stores stay inside the first 16 and 12 bytes.
         unsafe {
             for (i, w) in input.iter().enumerate() {
                 self.0.input.base.add(i).write_volatile(w.to_le());
@@ -149,18 +134,15 @@ impl Caller for Helper {
     }
 }
 
-/// How the engine stands with the service.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Link {
-    /// The topology grants no inference endpoint: no model is asked.
+    /// No inference endpoint, so no model is asked.
     Off,
-    /// It grants one and the client could not be set up: every verdict is
-    /// missing.
+    /// An endpoint was granted and the client could not be set up. Every verdict is missing.
     Down,
     Up,
 }
 
-/// Look up the endpoint and start the helper.
 pub fn start() -> Link {
     let ep = match ml::grant_of(sys::cap_lookup_endpoint(ml::INFER_ENDPOINT, azos_abi::cap::CapPerms::WRITE.bits() as u8, 0)) {
         ml::Grant::None => return Link::Off,
@@ -178,8 +160,7 @@ pub fn start() -> Link {
     Link::Up
 }
 
-/// This cycle's verdict on the two readings, within the budget
-/// (`ML_REPLY_TIMEOUT_US`).
+/// This cycle's verdict on the two readings, within `ML_REPLY_TIMEOUT_US`.
 pub fn ask(link: Link, front_mm: u16, right_mm: u16) -> (Ml, Option<MlOutcome>) {
     match link {
         Link::Off => (Ml::Off, None),

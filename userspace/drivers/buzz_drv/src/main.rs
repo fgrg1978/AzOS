@@ -1,52 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Ring-3 piezo buzzer driver: the ring-3 host of `crates/drivers/buzzer`.
-//!
-//! It serves the `Buzzer` interface (`azos_devif::buzzer`) on the endpoint
-//! its topology row grants it, `endpoint.buzzer` (`READ`: serving). Whoever
-//! holds a `WRITE` capability on the endpoint calls it through the generated
-//! `BuzzerClient`: the kernel's callers do (`azos_syscall::kcall`), and so
-//! could any ring-3 task whose row said so. The same chip logic is the kernel
-//! host of the driver (`crates/core/devhost`, called directly); the
-//! topology row's placement says which of the two runs, and a `stateless` row
-//! such as this one can be moved between them while the system runs.
-//!
-//! **The channel.** On a PC the buzzer is the PC speaker (`crates/drivers/
-//! pcspk`): PIT channel 2 and port 0x61, which this program drives itself
-//! through the I/O ports its row grants (`ioport.66.2`, `ioport.97.1`;
-//! `DEVICE_IOPORT_ENABLE` opens them to each of its two threads), once a
-//! silent check has seen the counter tick. Where the row grants no port (the
-//! ISAs without a port space) or the check fails (a machine with no
-//! speaker), the channel is the `Pwm` interface's, below.
-//!
-//! The PWM controller itself stays in the kernel (rule 1): this program
-//! reaches it only through the `Pwm` interface's register-form calls, which
-//! the kernel serves per channel and refuses on any motor-bound channel, and,
-//! on the buzzer's own channel, while the driver is placed in the kernel (the
-//! channel has one holder at a time; this host is kept up, idle, for a
-//! demotion). It
-//! holds no state a restart cannot rebuild: a sound that was playing when it
-//! ended is simply not played.
-//!
-//! Every op is answered BEFORE the sound finishes: a tone request returns
-//! once the tone has started. A tone, a beep or a pattern is a list of steps
-//! the chip logic plays against the vDSO clock, so the caller never waits
-//! for a melody. A new request replaces whatever is playing.
-//!
-//! Two threads, because a call can arrive while a step is due: the main
-//! thread accepts calls (`SYS_IPC_ACCEPT` waits for nothing but a call),
-//! the timer thread advances the steps, parked on a futex until the current
-//! one is due or a call has changed the sound. The chip logic is behind one
-//! lock they share; the lock is held across a handful of register-form PWM
-//! calls (served on the caller's own stack by the kernel, never queued) and
-//! never across a wait.
-//!
-//! The host is the one the kernel runs too (`azos_devhost_api::buzzer`, a
-//! `DeviceHost`), here over this program's channel and lock; this program
-//! links no part of the kernel.
+//! Ring-3 buzzer driver. Requests replace the current sound and return after it starts.
+//! The shared lock covers chip logic and PWM calls, never a wait.
+//! The PC speaker is used only if its counter ticks; otherwise PWM is used.
+//! The PWM channel has one holder, and writes are refused while the kernel host owns it.
+//! A restart does not replay a sound that was playing.
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -60,8 +25,7 @@ use azos_drvkit::PortIo;
 use azos_pcspk::{PcSpeaker, PORT_GATE, RANGE_GATE, RANGE_PIT};
 use sys::dev::{PwmCall, PwmClient, Regs};
 
-/// The monotonic clock in milliseconds (vDSO), or `None` when the kernel
-/// publishes no clock (the page reads 0).
+/// Returns monotonic milliseconds, or `None` when the clock page reads 0.
 fn clock_ms() -> Option<u64> {
     match sys::vdso_now_ns() {
         0 => None,
@@ -69,8 +33,7 @@ fn clock_ms() -> Option<u64> {
     }
 }
 
-/// The buzzer's channel through the `Pwm` interface, which the kernel serves
-/// per channel (and refuses on any motor-bound one).
+/// The kernel serves PWM per channel and refuses buzzer access to motor-bound channels.
 struct EpPwm(PwmClient<Regs>);
 
 impl Pwm for EpPwm {
@@ -95,15 +58,13 @@ struct SpeakerPorts {
 }
 
 impl SpeakerPorts {
-    /// Open both ranges to the calling thread: `None` when the row grants
-    /// them not, or the ISA has no port space.
+    /// Port grants are per calling thread. Opening fails if either range is denied or the ISA lacks port space.
     fn open() -> Option<Self> {
         let pit = sys::device::ioport_open(RANGE_PIT.0, RANGE_PIT.1).ok()?;
         let gate = sys::device::ioport_open(RANGE_GATE.0, RANGE_GATE.1).ok()?;
         Some(SpeakerPorts { pit, gate })
     }
 
-    /// Give both ranges up: the channel is the `Pwm` interface's after all.
     fn release(self) {
         let _ = (sys::device::ioport_close(self.pit), sys::device::ioport_close(self.gate));
     }
@@ -155,18 +116,13 @@ impl Pwm for Channel {
     }
 }
 
-/// The period of the speaker's silent check (1 kHz), and the reads of
-/// `OUT2` it may take to see both levels: at an `in` per few hundred
-/// nanoseconds, many periods.
+/// Silent check at 1 kHz; enough `OUT2` reads to see both levels.
 const CHECK_PERIOD_NS: u32 = 1_000_000;
 const CHECK_READS: u32 = 1 << 16;
 
-/// Set when the channel is the speaker: the timer thread opens the ports
-/// for itself before it touches the channel.
+/// The timer thread must open speaker ports for itself.
 static SPEAKER: AtomicBool = AtomicBool::new(false);
 
-/// The PC speaker, when this thread can open its ports and its counter
-/// ticks; `None` otherwise.
 fn speaker() -> Option<PcSpeaker<SpeakerPorts>> {
     let mut spk = PcSpeaker::new(SpeakerPorts::open()?);
     if !spk.counter_runs(CHECK_PERIOD_NS, CHECK_READS) {
@@ -178,10 +134,7 @@ fn speaker() -> Option<PcSpeaker<SpeakerPorts>> {
     Some(spk)
 }
 
-/// What the two threads share: the chip logic and the clock it was last
-/// advanced to, set once the channel is chosen. Spins (yielding) while the
-/// other thread has it: its critical sections are a few register-form calls
-/// long.
+/// Chip logic and its last advance time, shared under a yielding spin lock.
 struct Shared(sys::Lock<Option<Played<Channel>>>);
 
 impl HostLock<Played<Channel>> for Shared {
@@ -195,13 +148,11 @@ type Host = BuzzerHost<Channel, Shared>;
 
 static HOST: Host = BuzzerHost::new(Shared(sys::Lock::new(None)));
 
-/// Bumped by the main thread whenever a call may have changed the sound; the
-/// timer thread's futex word.
+/// Futex word changed whenever a call may have changed the sound.
 static CHANGED: AtomicU32 = AtomicU32::new(0);
 
-/// Play the time that passed since the last advance first, so a request that
-/// does not replace the sound does not stretch the step. No clock: only a
-/// park that ran to its end is known (`ran_ms`).
+/// Advance first so a request that does not replace the sound cannot stretch a step.
+/// Without a clock, only a park that ran to its end is known (`ran_ms`).
 fn catch_up(st: &mut Played<Channel>, ran_ms: u32) {
     let e = match clock_ms() {
         Some(t) => {
@@ -214,11 +165,9 @@ fn catch_up(st: &mut Played<Channel>, ran_ms: u32) {
     st.drv.elapse(e);
 }
 
-/// Longest the timer thread parks with nothing timed (ms): a lost wake costs
-/// at most this.
+/// A lost wake costs at most this many milliseconds.
 const IDLE_PARK_MS: u32 = 1_000;
 
-/// The timer thread's stack.
 #[repr(C, align(16))]
 struct Stack([u8; 8192]);
 static mut TIMER_STACK: Stack = Stack([0; 8192]);
@@ -230,8 +179,7 @@ extern "C" fn timer_thread(_: u64, _: u64, _: u64) -> ! {
         sys::exit(1);
     }
     loop {
-        // Read the word BEFORE looking at the sound: a call that lands in
-        // between changes it and the wait returns at once.
+        // Read before inspecting the sound so a concurrent call prevents sleep.
         let seen = CHANGED.load(Ordering::Acquire);
         let park = HOST.with(|st| {
             catch_up(st, 0);
@@ -239,7 +187,7 @@ extern "C" fn timer_thread(_: u64, _: u64, _: u64) -> ! {
         });
         let ms = if park == 0 { IDLE_PARK_MS } else { park };
         let _ = sys::futex_wait(&CHANGED, seen, ms as u64 * 1_000_000);
-        // A park that ran to its end with no clock is the only time known.
+        // Without a clock, only a completed timeout advances the sound by the requested park duration.
         if clock_ms().is_none() {
             HOST.with(|st| st.drv.elapse(ms));
         }
@@ -261,23 +209,17 @@ pub extern "C" fn _start() -> ! {
             }
         },
     };
-    // Silent before serving (`bind`), as the kernel host leaves the channel.
-    // While the driver is placed in the kernel this host is a standby and the
-    // kernel refuses its writes to the channel (`Pwm` is served per channel,
-    // and the buzzer's has one holder), so this cuts nothing the kernel host
-    // plays; the refusals are ignored, as is a timed step of a sound left over
-    // from before a move. Ring 3 is not told its row's placement: the default
-    // one is what `bind` checks, and the kernel admitted the row.
+    // Silence the channel before serving. The kernel refuses standby writes while it owns the channel, so they can be ignored.
     *HOST.lock().0.lock() = Some(Played { last_ms: clock_ms().unwrap_or(0), ..Played::new(channel) });
     let _ = HOST.bind(None, &PlaceSpec::DEFAULT);
-    // The stack is the timer thread's alone, and its top is 16-aligned.
+    // The thread entry ABI requires a private stack with a 16-byte-aligned top.
     let top = core::ptr::addr_of_mut!(TIMER_STACK) as usize + core::mem::size_of::<Stack>();
     if sys::thread::create(timer_thread, top, 0, core::ptr::null_mut()).is_err() {
         sys::println(b"[buzzdrv] FAILED: no thread for the timed steps");
         sys::exit(1);
     }
     sys::println(b"[buzzdrv] serving the Buzzer interface on endpoint.buzzer");
-    // The chip-logic source this host runs (`tools/lint/chip_source_check.py`).
+    // `tools/lint/chip_source_check.py` uses this marker to verify which chip logic the host runs.
     sys::print(b"[buzzdrv] ");
     sys::println(&SOURCE_MARKER);
 
@@ -285,7 +227,7 @@ pub extern "C" fn _start() -> ! {
         &HOST,
         || HOST.with(|st| catch_up(st, 0)),
         || {
-            // The timer thread re-reads the park: a new sound may be due sooner.
+            // Wake the timer thread to recompute its park when a new sound may be due sooner.
             CHANGED.fetch_add(1, Ordering::Release);
             let _ = sys::futex_wake(&CHANGED, 1);
         },

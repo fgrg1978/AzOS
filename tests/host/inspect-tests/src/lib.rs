@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests for the introspection tree (crates/core/inspect) and its
-//! ring-3 reader (userspace/lib/inspect).
-//!
-//! The regions are `Vec<AtomicU64>`: the same aligned atomic words the kernel
-//! allocates as a MemObj, shared between threads the way the kernel and a
-//! reader share a mapping. Tests that poke a word by hand use the layout
-//! documented in `crates/core/inspect/src/format.rs`, which a test below pins.
+//! Host tests for the introspection tree and its ring-3 reader.
+//! Regions are `Vec<AtomicU64>`, the aligned words a kernel MemObj shares with a reader. Hand-poked words use the layout a test below pins.
 
 #[cfg(test)]
 mod metrics;
@@ -36,7 +31,6 @@ mod tests {
         hay.windows(needle.len()).any(|w| w == needle.as_bytes())
     }
 
-    /// The word index of field `f` of node `n`.
     fn node_word(n: usize, f: usize) -> usize {
         HEADER_WORDS + n * NODE_WORDS + f
     }
@@ -65,8 +59,6 @@ mod tests {
         .unwrap();
         ids.unwrap()
     }
-
-    // ── the format ──────────────────────────────────────────────────────────
 
     #[test]
     fn the_header_layout_is_pinned() {
@@ -212,10 +204,7 @@ mod tests {
         }
     }
 
-    /// A bytes node keeps bytes that are not text (a decision record in its
-    /// wire form), cut to its capacity, and is a kind of its own: the string
-    /// setter refuses it, and a reader gets `Value::Bytes`.
-    ///
+    /// A bytes node is its own kind: not text, cut to capacity. `set_str` refuses it, and a reader gets `Value::Bytes`.
     /// **Canary.** Read `Kind::Bytes` back as `Value::Str` in `read_raw`: the
     /// first `match` fails.
     #[test]
@@ -243,9 +232,7 @@ mod tests {
         }
     }
 
-    /// **A bytes node set from words reads back as the same bytes set whole**,
-    /// whatever the length and the capacity, and a string or bytes of a length
-    /// that is no multiple of 8 keeps its tail zero-padded.
+    /// Words and the same bytes read back equal, at any length, cut at capacity. A string or byte buffer whose length is not a multiple of 8 keeps a zero-padded tail.
     /// **Canary** `bytes-words-len-canary`: the length stored is the word count.
     #[test]
     fn bytes_from_words_read_back() {
@@ -281,8 +268,6 @@ mod tests {
         assert_eq!(w.set_bytes_words(NodeId::ROOT, &[1]).err(), Some(Error::WrongKind));
     }
 
-    /// A directory's children are visited in the order they were added, each
-    /// once, and a path below a node is looked up from it.
     #[test]
     fn children_and_lookup_below_a_node() {
         let v = words(1024);
@@ -307,8 +292,6 @@ mod tests {
         assert_eq!(azos_inspect_lib::u64_in(&r, d, "log/index").unwrap(), Some(3));
     }
 
-    // ── versions and classes ────────────────────────────────────────────────
-
     #[test]
     fn a_region_of_another_layout_version_is_refused() {
         let v = words(512);
@@ -325,6 +308,78 @@ mod tests {
         v[1].store(FORMAT_VERSION as u64, Relaxed);
         v[0].store(0x1234, Relaxed);
         assert_eq!(Reader::open(Region::from_atomics(&v), Class::Public).err(), Some(Error::BadMagic));
+    }
+
+    #[test]
+    fn malformed_value_word_counts_are_corrupt() {
+        let v = words(512);
+        let w = Writer::init(Region::from_atomics(&v), Class::Public).unwrap();
+        let mut nodes = [NodeId::ROOT; 4];
+        w.rebuild(|b| {
+            nodes[0] = b.u64(NodeId::ROOT, "u", 0)?;
+            nodes[1] = b.i64(NodeId::ROOT, "i", 0)?;
+            nodes[2] = b.string(NodeId::ROOT, "s", 8, "abc")?;
+            nodes[3] = b.bytes(NodeId::ROOT, "b", 8, b"abc")?;
+            Ok(())
+        }).unwrap();
+        let r = Reader::open(Region::from_atomics(&v), Class::Public).unwrap();
+        let end = v[4].load(Relaxed) >> 32;
+        for id in nodes {
+            let metadata = &v[node_word(id.0 as usize, 1)];
+            let kind = metadata.load(Relaxed) & 0xff;
+            metadata.store(kind | (end << 32), Relaxed);
+            assert_eq!(r.read(id).err(), Some(Error::Corrupt));
+        }
+        let scalar = &v[node_word(nodes[0].0 as usize, 1)];
+        scalar.store((scalar.load(Relaxed) & 0xff) | (2 << 16), Relaxed);
+        assert_eq!(r.read(nodes[0]).err(), Some(Error::Corrupt));
+    }
+
+    #[test]
+    fn walk_rejects_parent_cycles() {
+        for two_nodes in [false, true] {
+            let (send, recv) = std::sync::mpsc::channel();
+            let walk = std::thread::spawn(move || {
+                let v = words(512);
+                let w = Writer::init(Region::from_atomics(&v), Class::Public).unwrap();
+                let mut dir = NodeId::ROOT;
+                let mut leaf = NodeId::ROOT;
+                w.rebuild(|b| {
+                    dir = b.dir(NodeId::ROOT, "dir")?;
+                    leaf = b.u64(dir, "leaf", 0)?;
+                    Ok(())
+                }).unwrap();
+                let (node, parent) = if two_nodes { (dir, leaf) } else { (leaf, leaf) };
+                let field = &v[node_word(node.0 as usize, 3)];
+                field.store((field.load(Relaxed) & !u64::from(u32::MAX)) | u64::from(parent.0), Relaxed);
+                let r = Reader::open(Region::from_atomics(&v), Class::Public).unwrap();
+                send.send(r.walk(&mut |_, _| {})).unwrap();
+            });
+            assert_eq!(recv.recv_timeout(std::time::Duration::from_secs(2)), Ok(Err(Error::Corrupt)));
+            walk.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn initial_and_updated_values_use_the_same_rounded_capacity() {
+        let v = words(512);
+        let w = Writer::init(Region::from_atomics(&v), Class::Public).unwrap();
+        let (mut bytes, mut string) = (NodeId::ROOT, NodeId::ROOT);
+        let text = "é1234567";
+        w.rebuild(|b| {
+            bytes = b.bytes(NodeId::ROOT, "bytes", 1, b"12345678")?;
+            string = b.string(NodeId::ROOT, "string", 1, text)?;
+            Ok(())
+        }).unwrap();
+        let r = Reader::open(Region::from_atomics(&v), Class::Public).unwrap();
+        for _ in 0..2 {
+            let Value::Bytes(b) = r.read(bytes).unwrap() else { panic!("bytes") };
+            let Value::Str(s) = r.read(string).unwrap() else { panic!("string") };
+            assert_eq!(b.as_bytes(), b"12345678");
+            assert_eq!(s.as_str(), "é123456");
+            w.set_bytes(bytes, b"12345678").unwrap();
+            w.set_str(string, text).unwrap();
+        }
     }
 
     #[test]
@@ -363,7 +418,6 @@ mod tests {
         assert!(!contains(&bytes_of(&p), "payroll-daemon"), "no admin byte in the public region");
         assert!(!contains(&bytes_of(&p), "tasks"));
 
-        // Each region opens as its own class only.
         assert_eq!(
             Reader::open(Region::from_atomics(&a), Class::Public).err(),
             Some(Error::WrongClass { found: 1 })
@@ -378,7 +432,6 @@ mod tests {
             "the public region as the admin one"
         );
 
-        // A task with only the public MemObj cannot reach the admin paths.
         let mut public_only = Inspector::new(Region::from_atomics(&p), None).unwrap();
         assert!(!public_only.has_admin());
         assert!(public_only.read("tasks/17/name").unwrap().is_none());
@@ -387,7 +440,6 @@ mod tests {
         public_only.render(&mut text).unwrap();
         assert!(!text.contains("payroll") && !text.contains("admin"));
 
-        // The warrant holder sees both as one namespace.
         let mut both = Inspector::new(Region::from_atomics(&p), Some(Region::from_atomics(&a))).unwrap();
         match both.read("tasks/17/name").unwrap() {
             Some((Source::Admin, Value::Str(s))) => assert_eq!(s.as_str(), "payroll-daemon"),
@@ -395,8 +447,6 @@ mod tests {
         }
         assert!(matches!(both.read("sched/ready").unwrap(), Some((Source::Public, Value::U64(5)))));
     }
-
-    // ── the seqlocks ────────────────────────────────────────────────────────
 
     #[test]
     fn a_node_mid_write_is_never_returned() {
@@ -418,7 +468,6 @@ mod tests {
         let raw: Vec<u64> = (0..4).map(|i| v[data + i].load(Relaxed)).collect();
         assert_eq!(raw, [1, 1, 9, 9], "the state a reader without the seq would have seen");
         assert_eq!(r.read(ids.lat).err(), Some(Error::Contended));
-        // The writer finishes.
         v[data + 2].store(1, Relaxed);
         v[data + 3].store(1, Relaxed);
         seq.store(s + 2, Release);
@@ -501,8 +550,7 @@ mod tests {
         std::thread::scope(|s| {
             let reader = s.spawn(|| {
                 let mut ok = 0u64;
-                // Keep reading once the writers rest until one read has been checked: two
-                // writers can hold the node mid-write for the whole of a loaded run.
+                // After the writers stop, keep reading until one value is checked. They can sit mid-write for a whole loaded run.
                 while !stop.load(Relaxed) || ok == 0 {
                     if let Ok(Value::Hist(h)) = r.read(ids.lat) {
                         assert!(h.buckets().iter().all(|x| *x == h.buckets()[0]), "interleaved {:?}", h.buckets());
@@ -621,9 +669,8 @@ mod tests {
                 (ok, moved)
             })
         };
-        // Rebuild until the reader has completed 200 walks (a writer that never
-        // let the epoch rest would starve it) and has met a rebuild at least once
-        // (a loaded machine can run the reader only between bursts).
+        // Until 200 walks finish (a writer that never rests the epoch starves the reader) and a rebuild was seen.
+        // A loaded machine can run the reader only between bursts.
         let mut g = 0u64;
         while (walked.load(Relaxed) < 200 || met.load(Relaxed) == 0) && g < 200_000 {
             g += 1;
@@ -639,10 +686,8 @@ mod tests {
         assert!(moved > 0, "and met a rebuild {moved} times: otherwise the epoch check was never exercised");
     }
 
-    // ── the library ─────────────────────────────────────────────────────────
-
     #[test]
-    fn render_prints_the_tree_and_the_admin_part_after_a_marker() {
+    fn render_prints_tree_and_admin() {
         let (p, a) = (words(1024), words(1024));
         let pw = Writer::init(Region::from_atomics(&p), Class::Public).unwrap();
         let aw = Writer::init(Region::from_atomics(&a), Class::Admin).unwrap();
@@ -670,7 +715,7 @@ mod tests {
     }
 
     #[test]
-    fn the_library_reads_through_a_rebuild() {
+    fn library_refreshes_after_rebuild() {
         let v = words(1024);
         let w = Writer::init(Region::from_atomics(&v), Class::Public).unwrap();
         build_sample(&w);

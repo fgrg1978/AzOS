@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The tests. Each states what it would catch if the code under test were
-//! wrong; the sign and the timescale of the offered sample are pinned by
-//! arithmetic on a model, not by re-deriving the formula the code uses.
+//! Sample signs and timescales come from a model, not from the formula under test.
 
 use crate::bmc::{self, Dataset, Table};
 use crate::link;
@@ -12,8 +10,7 @@ use core::cmp::Ordering;
 
 const SEC: i128 = 1_000_000_000;
 const US: i128 = 1_000;
-/// A time in 2026 (UTC, ns since the Unix epoch): large enough that a 48-bit
-/// second count and the i128 arithmetic are exercised.
+/// A 2026 UTC time, in ns, large enough to exercise a 48-bit second count.
 const T0: i128 = 1_790_000_000 * SEC;
 const LEAP: i16 = 37;
 
@@ -29,12 +26,8 @@ fn slave_port() -> PortId {
     pid(SLAVE)
 }
 
-// ── The model ───────────────────────────────────────────────────────────────
-
-/// The recording host.
 struct World {
     sent: Vec<Vec<u8>>,
-    /// What the next send reports as its transmit timestamp.
     tx_wall: i128,
     refuse_send: bool,
     samples: Vec<(i64, u64)>,
@@ -71,14 +64,11 @@ impl Host for World {
     }
 }
 
-/// Two clocks and a path.
 #[derive(Clone, Copy)]
 struct Net {
     /// The slave's wall clock minus the true UTC time. Negative: behind.
     theta: i128,
-    /// Master to slave delay.
     d_ms: i128,
-    /// Slave to master delay.
     d_sm: i128,
 }
 
@@ -136,8 +126,7 @@ fn e2e_port(domain: u8) -> Port {
     Port::new(Config { domain, identity: SLAVE })
 }
 
-/// Two Announces from `gm` (it qualifies), at monotonic 1 s and 2 s. The
-/// port's monotonic clock is then at 2 s.
+/// Two Announces from `gm` so it qualifies. Returns monotonic 2 s.
 fn qualify(p: &mut Port, w: &mut World, ts: u8, domain: u8, src: PortId, flags: u16, a: &Announce) -> u64 {
     for (i, now) in [SEC as u64, 2 * SEC as u64].into_iter().enumerate() {
         let m = announce_msg(ts, domain, src, i as u16, flags, a);
@@ -146,9 +135,7 @@ fn qualify(p: &mut Port, w: &mut World, ts: u8, domain: u8, src: PortId, flags: 
     2 * SEC as u64
 }
 
-/// One Sync / Follow_Up pair the master sends at true time `t` (UTC): the
-/// departure time on its TAI scale, arrival at the slave `d_ms` later, read on
-/// the slave's wall clock.
+/// Sync and Follow_Up for true UTC time `t`: departure on the master's TAI scale, arrival on the slave's wall clock.
 fn deliver_sync(p: &mut Port, w: &mut World, net: Net, now: u64, src: PortId, seq: u16, t: i128, corr_ns: i64) {
     let t1_tai = t + LEAP as i128 * SEC;
     let t2 = t + net.d_ms + net.theta;
@@ -158,9 +145,7 @@ fn deliver_sync(p: &mut Port, w: &mut World, net: Net, now: u64, src: PortId, se
     p.rx(w, now, 0, &f);
 }
 
-/// The slave's Delay_Req sent at true time `t` (monotonic `now`), answered by
-/// the master at once: the answer reaches the slave a round trip later, on
-/// both clocks.
+/// The master answers the Delay_Req at once. The reply arrives one round trip later, on both clocks.
 fn answer_delay_req(p: &mut Port, w: &mut World, net: Net, now: u64, src: PortId, t: i128) {
     let (h, body) = w.last_sent();
     assert_eq!(body, Body::DelayReq);
@@ -169,8 +154,6 @@ fn answer_delay_req(p: &mut Port, w: &mut World, net: Net, now: u64, src: PortId
     let trip = net.d_sm + net.d_ms;
     p.rx(w, now + trip as u64, t + trip + net.theta, &r);
 }
-
-// ── The codec ───────────────────────────────────────────────────────────────
 
 #[test]
 fn announce_round_trips_with_the_header() {
@@ -215,14 +198,13 @@ fn responses_carry_the_requesting_port() {
 #[test]
 fn a_malformed_message_is_refused_not_misread() {
     let good = time_msg(0, mt::SYNC, 0, pid(GM_A), 1, 0, 0, T0);
-    // Shorter than the header, and shorter than the body the type needs.
     assert_eq!(wire::parse(&good[..20]), Err(ParseError::Short));
     assert_eq!(wire::parse(&good[..40]), Err(ParseError::Short));
-    // A message whose own length field claims less than its type needs.
+    // The length field claims less than the type needs.
     let mut lies = good.clone();
     lies[3] = 40;
     assert_eq!(wire::parse(&lies), Err(ParseError::Short));
-    // PTP version 1, and a message type the slave does not read (Signaling).
+    // PTP version 1, and Signaling, which the slave does not read.
     let mut v1 = good.clone();
     v1[1] = 1;
     assert_eq!(wire::parse(&v1), Err(ParseError::Version));
@@ -239,38 +221,48 @@ fn a_malformed_message_is_refused_not_misread() {
     assert!(wire::parse(&padded).is_ok());
 }
 
-// ── The arithmetic ──────────────────────────────────────────────────────────
+#[test]
+fn announce_must_contain_its_declared_length() {
+    let mut announce = announce_msg(0, 0, pid(GM_A), 1, flags_utc(), &announce_body(GM_A, 128));
+    assert_eq!(announce.len(), 64);
+    announce[2..4].copy_from_slice(&100u16.to_be_bytes());
+    assert_eq!(wire::parse(&announce), Err(ParseError::Short));
+    announce.resize(100, 0);
+    assert!(wire::parse(&announce).is_ok());
+}
 
 #[test]
 fn e2e_symmetric_path_gives_exact_offset_and_delay() {
-    // Slave 5 ms behind true time; legs of 200 us each.
+    // Slave 5 ms behind true time, legs of 200 us each.
     let net = Net { theta: -5_000 * US, d_ms: 200 * US, d_sm: 200 * US };
     let (t1, t2) = (T0, T0 + net.d_ms + net.theta);
     let (t3, t4) = (T0 + 1_000 * US + net.theta, T0 + 1_000 * US + net.d_sm);
-    let m = port::e2e_measure(t1, t2, t3, t4);
-    // Behind means the reference is ahead: a POSITIVE offset, the wall clock
-    // must move forward by it.
+    let m = port::e2e_measure(t1, t2, t3, t4).unwrap();
+    // Behind means the reference is ahead: a positive offset the wall clock must move forward by.
     assert_eq!(m.offset_ns as i128, 5_000 * US);
     assert_eq!(m.delay_ns as i128, 400 * US);
 }
 
 #[test]
 fn e2e_asymmetric_path_biases_the_offset_by_half_the_asymmetry_and_not_the_delay() {
-    // 300 us master to slave, 100 us back: no measurement on this path can see
-    // it, and the error is the known half of the difference.
+    // 300 us out and 100 us back. The path cannot show that, and the error is half the difference.
     let net = Net { theta: -5_000 * US, d_ms: 300 * US, d_sm: 100 * US };
     let (t1, t2) = (T0, T0 + net.d_ms + net.theta);
     let (t3, t4) = (T0 + 1_000 * US + net.theta, T0 + 1_000 * US + net.d_sm);
-    let m = port::e2e_measure(t1, t2, t3, t4);
+    let m = port::e2e_measure(t1, t2, t3, t4).unwrap();
     assert_eq!(m.offset_ns as i128, 5_000 * US + (net.d_sm - net.d_ms) / 2, "off by (d_sm - d_ms) / 2");
     assert_eq!(m.delay_ns as i128, 400 * US, "the round trip is exact either way");
-    // Opposite asymmetry, opposite error.
     let net = Net { d_ms: 100 * US, d_sm: 300 * US, ..net };
     let (t2, t4) = (T0 + net.d_ms + net.theta, T0 + 1_000 * US + net.d_sm);
-    assert_eq!(port::e2e_measure(t1, t2, t3, t4).offset_ns as i128, 5_000 * US + 100 * US);
+    assert_eq!(port::e2e_measure(t1, t2, t3, t4).unwrap().offset_ns as i128, 5_000 * US + 100 * US);
 }
 
-// ── Best master clock ───────────────────────────────────────────────────────
+#[test]
+fn e2e_accepts_negative_stamp_jitter_but_rejects_an_impossible_round_trip() {
+    assert_eq!(port::e2e_measure(0, 0, 0, -2_000 * US).unwrap().delay_ns, 0);
+    assert!(port::e2e_measure(0, 10_000 * US, 0, -30_000 * US).is_none());
+    assert!(port::e2e_measure(0, 0, 0, u64::MAX as i128 + 1).is_none());
+}
 
 fn data(p1: u8, class: u8, acc: u8, var: u16, p2: u8, id: [u8; 8], steps: u16) -> Dataset {
     Dataset { priority1: p1, class, accuracy: acc, variance: var, priority2: p2, identity: id, steps_removed: steps }
@@ -281,11 +273,10 @@ fn dataset_comparison_follows_the_standards_order() {
     let base = data(128, 6, 0x21, 0x4000, 128, GM_B, 0);
     let s = pid(GM_B);
     let better = |a: Dataset| bmc::compare(&a, s, &base, s) == Ordering::Less;
-    // Each wins on its own field though everything below it, the identity
-    // included, is worse (HI sorts after GM_B): priority1 beats everything...
+    // priority1 wins even when every field below it, identity included, is worse (HI sorts after GM_B).
     const HI: [u8; 8] = [0xFF; 8];
     assert!(better(data(100, 248, 0xFE, 0xFFFF, 255, HI, 0)));
-    // ... class beats accuracy, accuracy beats variance, variance priority2.
+    // Class beats accuracy, accuracy beats variance, variance beats priority2.
     assert!(better(data(128, 5, 0xFE, 0xFFFF, 255, HI, 0)));
     assert!(better(data(128, 6, 0x20, 0xFFFF, 255, HI, 0)));
     assert!(better(data(128, 6, 0x21, 0x3000, 255, HI, 0)));
@@ -316,12 +307,10 @@ fn a_master_qualifies_on_two_announces_and_expires_after_three_silent_intervals(
     assert!(t.best(10 * iv).is_none(), "one Announce selects nothing");
     t.announce(s, flags_utc(), &a, iv, 11 * iv);
     assert_eq!(t.best(11 * iv).map(|f| f.sender), Some(s));
-    // Two Announces further apart than the window do not qualify.
     let mut t = Table::new();
     t.announce(s, flags_utc(), &a, iv, 10 * iv);
     t.announce(s, flags_utc(), &a, iv, 15 * iv);
     assert!(t.best(15 * iv).is_none(), "5 intervals apart is outside the 4-interval window");
-    // Expiry: still there at 3 intervals of silence, gone after.
     let mut t = Table::new();
     t.announce(s, flags_utc(), &a, iv, 10 * iv);
     t.announce(s, flags_utc(), &a, iv, 11 * iv);
@@ -340,7 +329,7 @@ fn the_table_follows_the_better_master_and_returns_to_the_other_when_it_goes() {
         now += iv;
     }
     assert_eq!(t.best(now).unwrap().data.identity, GM_A);
-    // B has the lower priority1: it takes over as soon as it qualifies, not before.
+    // B's lower priority1 takes over once B qualifies, not before.
     t.announce(pid(GM_B), flags_utc(), &b, iv, now);
     t.announce(pid(GM_A), flags_utc(), &a, iv, now);
     assert_eq!(t.best(now).unwrap().data.identity, GM_A, "B has sent one Announce");
@@ -348,7 +337,6 @@ fn the_table_follows_the_better_master_and_returns_to_the_other_when_it_goes() {
     t.announce(pid(GM_B), flags_utc(), &b, iv, now);
     t.announce(pid(GM_A), flags_utc(), &a, iv, now);
     assert_eq!(t.best(now).unwrap().data.identity, GM_B);
-    // B goes silent, A keeps announcing.
     for _ in 0..5 {
         now += iv;
         t.announce(pid(GM_A), flags_utc(), &a, iv, now);
@@ -356,7 +344,24 @@ fn the_table_follows_the_better_master_and_returns_to_the_other_when_it_goes() {
     assert_eq!(t.best(now).unwrap().data.identity, GM_A);
 }
 
-// ── The slave engine, end to end ────────────────────────────────────────────
+#[test]
+fn a_better_fifth_master_can_qualify_in_a_full_table() {
+    for announcements in [1, 2] {
+        let mut t = Table::new();
+        let iv = SEC as u64;
+        for n in 0..announcements {
+            for i in 1..=4 {
+                let id = [i; 8];
+                t.announce(pid(id), flags_utc(), &announce_body(id, 128), iv, n * iv);
+            }
+        }
+        let better = announce_body(GM_A, 100);
+        t.announce(pid(GM_A), flags_utc(), &better, iv, 2 * iv);
+        assert_ne!(t.best(2 * iv).map(|f| f.sender), Some(pid(GM_A)));
+        t.announce(pid(GM_A), flags_utc(), &better, iv, 3 * iv);
+        assert_eq!(t.best(3 * iv).map(|f| f.sender), Some(pid(GM_A)));
+    }
+}
 
 #[test]
 fn e2e_exchange_offers_the_offset_in_utc_and_the_round_trip() {
@@ -369,8 +374,7 @@ fn e2e_exchange_offers_the_offset_in_utc_and_the_round_trip() {
     p.tick(&mut w, now);
     assert!(w.sent.is_empty());
     deliver_sync(&mut p, &mut w, net, now, gm, 7, T0, 0);
-    // The Delay_Req goes out 1 ms (true time) after the Sync left; its
-    // transmit stamp is the slave's wall clock then.
+    // The Delay_Req goes out 1 ms of true time after the Sync. Its transmit stamp is the slave's wall clock.
     let t_req = T0 + 1_000 * US;
     w.tx_wall = t_req + net.theta;
     now += 1_000_000;
@@ -381,9 +385,8 @@ fn e2e_exchange_offers_the_offset_in_utc_and_the_round_trip() {
     answer_delay_req(&mut p, &mut w, net, now, gm, t_req);
     assert_eq!(w.samples.len(), 1);
     let (off, delay) = w.samples[0];
-    // The wall clock is 5 ms behind: positive offset. The master's time is TAI
-    // and 37 s ahead of UTC: if the leap offset were not removed the sample
-    // would be 37 s off. The asymmetry shows as the known (d_sm - d_ms) / 2.
+    // 5 ms behind is a positive offset. TAI is 37 s ahead of UTC, so a missed leap offset would be 37 s off.
+    // The asymmetry shows up as (d_sm - d_ms) / 2.
     assert_eq!(off as i128, 5_000 * US + (net.d_sm - net.d_ms) / 2);
     assert_eq!(delay as i128, 400 * US);
     assert!(matches!(w.events.last(), Some(Event::Sample { how: Sampled::Slewed, .. })));
@@ -404,15 +407,12 @@ fn a_clock_ahead_of_the_master_gets_a_negative_offset() {
 
 #[test]
 fn correction_fields_of_the_sync_and_the_delay_response_are_taken_out() {
-    // A transparent clock added 40 us of residence to the Sync and 25 us to the
-    // Delay_Resp. The Sync's arrival includes its 40 us; the Delay_Req's
-    // arrival at the master (t4) is stated 25 us later than it was by the
-    // residence the response accumulated.
+    // A transparent clock added 40 us to the Sync and 25 us to the Delay_Resp.
+    // The Sync arrives 40 us late. t4 is stated 25 us late by the response's residence.
     let net = Net { theta: 0, d_ms: 100 * US, d_sm: 100 * US };
     let (mut p, mut w) = (e2e_port(0), World::new());
     let gm = pid(GM_A);
     let now = qualify(&mut p, &mut w, 0, 0, gm, flags_utc(), &announce_body(GM_A, 128));
-    // Sync residence 40 us: it arrives 40 us later than the plain path.
     let t1_tai = T0 + LEAP as i128 * SEC;
     let t2 = T0 + net.d_ms + 40 * US;
     p.rx(&mut w, now, t2, &time_msg(0, mt::SYNC, 0, gm, 3, flag::TWO_STEP, 0, 0));
@@ -449,8 +449,7 @@ fn a_master_without_a_valid_utc_offset_gives_no_sample_and_one_report() {
 fn another_domain_another_transport_and_our_own_echo_are_ignored() {
     let (mut p, mut w) = (e2e_port(4), World::new());
     let a = announce_body(GM_A, 128);
-    // Domain 0 while we serve 4; an 802.1AS (transportSpecific 1) message on the
-    // UDP port; our own Announce back from a multicast loop.
+    // Domain 0 while we serve 4, an 802.1AS message (transportSpecific 1), and our own Announce echoed back.
     for (ts, dom, src) in [(0, 0, pid(GM_A)), (1, 4, pid(GM_A)), (0, 4, slave_port())] {
         for i in 0..3 {
             p.rx(&mut w, (i + 1) * SEC as u64, 0, &announce_msg(ts, dom, src, i as u16, flags_utc(), &a));
@@ -458,7 +457,6 @@ fn another_domain_another_transport_and_our_own_echo_are_ignored() {
     }
     p.tick(&mut w, 4 * SEC as u64);
     assert!(w.events.is_empty(), "no master selected from any of them");
-    // The right domain is taken.
     for i in 0..2 {
         p.rx(&mut w, (i + 1) * SEC as u64, 0, &announce_msg(0, 4, pid(GM_A), i as u16, flags_utc(), &a));
     }
@@ -506,12 +504,12 @@ fn a_delay_response_for_another_request_or_another_slave_is_ignored() {
     p.tick(&mut w, now);
     let (h, _) = w.last_sent();
     let t4 = T0 + net.d_sm + LEAP as i128 * SEC;
-    // Wrong sequence, then the right one addressed to somebody else.
+    // Wrong sequence, then the right sequence addressed to somebody else.
     let t_rx = w.tx_wall;
     p.rx(&mut w, now, t_rx, &response_msg(0, mt::DELAY_RESP, 0, gm, h.seq.wrapping_add(1), 0, 0, t4, slave_port()));
     p.rx(&mut w, now, t_rx, &response_msg(0, mt::DELAY_RESP, 0, gm, h.seq, 0, 0, t4, pid([9; 8])));
     assert!(w.samples.is_empty());
-    // The right one still works afterwards (the request was not consumed).
+    // The matching response still completes. The earlier ones did not consume the request.
     p.rx(&mut w, now, t_rx, &response_msg(0, mt::DELAY_RESP, 0, gm, h.seq, 0, 0, t4, slave_port()));
     assert_eq!(w.samples.len(), 1);
 }
@@ -523,8 +521,7 @@ fn delay_requests_follow_the_interval_the_master_states() {
     let gm = pid(GM_A);
     let start = qualify(&mut p, &mut w, 0, 0, gm, flags_utc(), &announce_body(GM_A, 128));
     let mut now = start;
-    // The master syncs every second, as the clocks run on (true time = T0 plus
-    // the monotonic time elapsed since the first Sync).
+    // The master syncs every second. True time is T0 plus the monotonic time since the first Sync.
     let sync = |p: &mut Port, w: &mut World, now: u64| {
         let t = T0 + (now - start) as i128;
         deliver_sync(p, w, net, now, gm, 1, t, 0);
@@ -558,14 +555,13 @@ fn a_better_master_replaces_the_old_one_and_drops_what_was_measured_against_it()
     let (a, b) = (pid(GM_A), pid(GM_B));
     let mut now = qualify(&mut p, &mut w, 0, 0, a, flags_utc(), &announce_body(GM_A, 128));
     deliver_sync(&mut p, &mut w, net, now, a, 1, T0, 0);
-    // B arrives with a lower priority1 (and A keeps announcing).
+    // B arrives with a lower priority1, and A keeps announcing.
     for _ in 0..2 {
         now += SEC as u64;
         p.rx(&mut w, now, 0, &announce_msg(0, 0, a, 5, flags_utc(), &announce_body(GM_A, 128)));
         p.rx(&mut w, now, 0, &announce_msg(0, 0, b, 5, flags_utc(), &announce_body(GM_B, 100)));
     }
     assert_eq!(w.events, vec![Event::Master(GM_A), Event::Master(GM_B)]);
-    // The Sync of the old master does not start an exchange with the new one.
     p.tick(&mut w, now);
     assert!(w.sent.is_empty(), "the old master's Sync was dropped with it");
 }
@@ -595,19 +591,15 @@ fn a_refused_send_leaves_no_exchange_waiting() {
     deliver_sync(&mut p, &mut w, net, now, gm, 1, T0, 0);
     w.refuse_send = true;
     p.tick(&mut w, now);
-    // A Delay_Resp for a request that never left must not produce a sample
-    // from a transmit time that does not exist.
+    // A Delay_Resp for a request that never left must not sample a transmit time that does not exist.
     let r = response_msg(0, mt::DELAY_RESP, 0, gm, 1, 0, 0, T0 + LEAP as i128 * SEC, slave_port());
     p.rx(&mut w, now, 0, &r);
     assert!(w.samples.is_empty());
 }
 
-// ── What an exchange may pair ───────────────────────────────────────────────
-
 const MS: u64 = 1_000_000;
 
-/// A port following GM_A, a Sync delivered at monotonic `start + 0`, true time
-/// T0, on clocks that agree (theta 0) over a 10 us path.
+/// Following GM_A with a Sync at monotonic `start`, true time T0, clocks agreed, 10 us each way.
 fn synced_port() -> (Port, World, Net, PortId, u64) {
     let net = Net { theta: 0, d_ms: 10 * US, d_sm: 10 * US };
     let (mut p, mut w) = (e2e_port(0), World::new());
@@ -617,8 +609,26 @@ fn synced_port() -> (Port, World, Net, PortId, u64) {
     (p, w, net, gm, start)
 }
 
-/// The master keeps announcing (so it is not lost) for `ms` more milliseconds
-/// in steps of 500 ms, ticking the port, with the wall clock running true.
+#[test]
+fn an_impossible_round_trip_never_reaches_the_host() {
+    let (mut p, mut w) = (e2e_port(0), World::new());
+    let gm = pid(GM_A);
+    let start = qualify(&mut p, &mut w, 0, 0, gm, flags_utc(), &announce_body(GM_A, 128));
+    let net = Net { theta: 0, d_ms: 10_000 * US, d_sm: 10_000 * US };
+    deliver_sync(&mut p, &mut w, net, start, gm, 1, T0, 0);
+    let now = start + 20_000 * US as u64;
+    let t3 = T0 + 30_000 * US;
+    w.tx_wall = t3;
+    p.tick(&mut w, now);
+    let (h, body) = w.last_sent();
+    assert_eq!(body, Body::DelayReq);
+    let t4 = t3 - 30_000 * US + LEAP as i128 * SEC;
+    let r = response_msg(0, mt::DELAY_RESP, 0, gm, h.seq, 0, 0, t4, slave_port());
+    p.rx(&mut w, now + 10_000 * US as u64, t3 + 10_000 * US, &r);
+    assert!(w.samples.is_empty());
+}
+
+/// Announces only, every 500 ms, so the master is not lost. The wall clock runs true.
 fn announce_only(p: &mut Port, w: &mut World, gm: PortId, start: u64, from_ms: u64, to_ms: u64) {
     let mut ms = from_ms;
     while ms <= to_ms {
@@ -630,25 +640,20 @@ fn announce_only(p: &mut Port, w: &mut World, gm: PortId, start: u64, from_ms: u
     }
 }
 
-/// **Canary.** Without the age limit the master that stops syncing keeps
-/// getting Delay_Reqs paired with its last Sync: the request due at 4 s goes
-/// out with `t3` four seconds after `t2`, and the offset it yields is wrong by
-/// half the drift in between.
+/// **Canary.** Without the age limit the master that stops syncing keeps getting Delay_Reqs paired with its last Sync: the request due at 4 s goes out with `t3` four seconds after `t2`, and the offset is wrong by half the drift.
 #[test]
 fn a_master_that_stops_syncing_has_its_last_sync_dropped() {
     let (mut p, mut w, _net, gm, start) = synced_port();
     w.tx_wall = T0 + 10 * US;
     p.tick(&mut w, start);
     assert_eq!(w.sent.len(), 1, "a fresh Sync starts an exchange");
-    // Announces go on, Syncs do not. Within 3 Sync intervals (1 s, none stated)
-    // a request is still paired with the last one.
+    // Announces continue and Syncs do not. Inside 3 default Sync intervals (1 s) the last Sync is still paired.
     announce_only(&mut p, &mut w, gm, start, 500, 3_000);
     assert_eq!(w.sent.len(), 4, "requests at 0, 1, 2 and 3 s: the Sync is not older than 3 intervals yet");
     let sent = w.sent.len();
     announce_only(&mut p, &mut w, gm, start, 3_500, 8_000);
     assert_eq!(w.sent.len(), sent, "older than 3 Sync intervals: no request, whatever the Announces say");
     assert_eq!(w.events, vec![Event::Master(GM_A)], "the master is still the master");
-    // The next Sync starts it again.
     let now = start + 8_500 * MS;
     let t = T0 + 8_500 * 1_000_000;
     deliver_sync(&mut p, &mut w, Net { theta: 0, d_ms: 10 * US, d_sm: 10 * US }, now, gm, 2, t, 0);
@@ -675,13 +680,10 @@ fn the_sync_interval_the_master_states_sets_how_old_a_sync_may_get() {
     assert_eq!(w.sent.len(), 1, "1.3 s after a Sync that comes every 125 ms");
 }
 
-/// **Canary.** Without the step test the request goes out paired with a `t2`
-/// stamped on the clock as it was: the offset would come out half the step
-/// off and be fed back to the discipline.
+/// **Canary.** Without the step test the request goes out paired with a `t2` stamped on the clock as it was: the offset would come out half the step off and be fed back to the discipline.
 #[test]
 fn a_wall_clock_set_between_the_stamps_drops_the_exchange() {
     let (mut p, mut w, net, gm, start) = synced_port();
-    // The clock was stepped forward 10 s between the Sync and the request.
     w.tx_wall = T0 + 10 * US + 10 * SEC;
     p.tick(&mut w, start + MS);
     assert_eq!(w.sent.len(), 1);
@@ -695,8 +697,7 @@ fn a_wall_clock_set_between_the_stamps_drops_the_exchange() {
 #[test]
 fn a_slew_between_the_stamps_is_not_a_step() {
     let (mut p, mut w, net, gm, start) = synced_port();
-    // 1 s later the wall clock has gained 400 us (400 ppm): the discipline's own
-    // slew.
+    // After 1 s the wall clock has gained 400 us (400 ppm), the discipline's own slew.
     w.tx_wall = T0 + 10 * US + SEC + 400 * US;
     p.tick(&mut w, start + 1_000 * MS);
     answer_delay_req(&mut p, &mut w, net, start + 1_000 * MS, gm, T0 + SEC + 400 * US);
@@ -704,7 +705,7 @@ fn a_slew_between_the_stamps_is_not_a_step() {
 }
 
 #[test]
-fn a_wall_clock_set_while_the_request_is_in_flight_gives_no_sample() {
+fn clock_set_midflight_no_sample() {
     let (mut p, mut w, gm_net, gm, start) = {
         let (p, w, n, g, s) = synced_port();
         (p, w, n, g, s)
@@ -713,17 +714,15 @@ fn a_wall_clock_set_while_the_request_is_in_flight_gives_no_sample() {
     p.tick(&mut w, start);
     let (h, _) = w.last_sent();
     let t4 = T0 + gm_net.d_sm + LEAP as i128 * SEC;
-    // The answer arrives 20 us (monotonic) later, but the wall clock reads 5 s
-    // more than it did at the request.
+    // The answer is 20 us later on the monotonic clock and 5 s later on the wall clock.
     let r = response_msg(0, mt::DELAY_RESP, 0, gm, h.seq, 0, 0, t4, slave_port());
     p.rx(&mut w, start + 20_000, T0 + 10 * US + 5 * SEC, &r);
     assert!(w.samples.is_empty());
 }
 
-/// The kernel stepped the clock in answer to a sample: the Sync that sample was
-/// made from and every stamp since are on the old clock.
+/// A step answers a sample, so that Sync and every stamp since it are on the old clock.
 #[test]
-fn after_a_step_the_old_stamps_are_not_paired_again() {
+fn old_stamps_unpaired_after_step() {
     for (verdict, requests) in [(Sampled::Slewed, 2), (Sampled::Stepped, 1)] {
         let (mut p, mut w, net, gm, start) = synced_port();
         w.verdict = verdict;
@@ -740,7 +739,7 @@ fn after_a_step_the_old_stamps_are_not_paired_again() {
 }
 
 #[test]
-fn clock_moved_tolerates_jitter_and_slew_and_nothing_more() {
+fn clock_moved_only_jitter_slew() {
     let m = 1_000_000_000u64;
     assert!(!port::clock_moved(0, 0, SEC, m), "equal");
     assert!(!port::clock_moved(0, 0, SEC + 1_900_000, m), "stamp jitter");
@@ -750,10 +749,8 @@ fn clock_moved_tolerates_jitter_and_slew_and_nothing_more() {
     assert!(port::clock_moved(0, 0, 30 * SEC, m), "set forward");
 }
 
-// ── The transport helpers ───────────────────────────────────────────────────
-
 #[test]
-fn the_domain_comes_from_the_clock_row_view() {
+fn domain_from_clock_row_view() {
     assert_eq!(link::domain_of(Some(0)), Some(0));
     assert_eq!(link::domain_of(Some(127)), Some(127));
     // A row without a domain has no node.

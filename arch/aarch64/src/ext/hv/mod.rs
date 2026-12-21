@@ -3,6 +3,8 @@
 //! EL2 hypervisor. Without `VIRT`, or when the boot entered at EL1, EL2 was not kept and any other role runs as `none`.
 //! A guest's PSCI is emulated. The stub re-issues the host's PSCI as `SMC`.
 
+#[cfg(any(test, all(target_arch = "aarch64", target_os = "none", feature = "hv")))]
+mod clock;
 pub mod inject;
 pub mod psci;
 pub mod serve;
@@ -40,7 +42,7 @@ pub enum HvcClass {
     Flush,
     /// [`HVC_INFO`].
     Info,
-    /// A PSCI call of the **host**, re-issued as `SMC #0`. A guest's PSCI is emulated by [`psci`], not forwarded.
+    /// Host PSCI, re-issued as `SMC #0`. Guest PSCI is emulated in [`psci`] and is not forwarded.
     Psci,
     /// Everything else: `x0 = -1`.
     Unsupported,
@@ -138,7 +140,8 @@ const PARANGE_40: u8 = 2;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HvImpl;
 
-/// A read walk gets a shared view. `reattach` is a root made earlier: `Stage2` has no constructor from a root, so it "allocates" that root once.
+/// A read walk uses shared table memory. `reattach` hands an existing root
+/// back from `alloc_tables`, the only way `Stage2` accepts a root it already owns.
 struct Tables<'a> {
     mem: Mem<'a>,
     reattach: Option<u64>,
@@ -258,7 +261,8 @@ impl Hypervisor for HvImpl {
         Some((pa, StagePerms { write: a.write, exec: a.exec }))
     }
 
-    /// `TLBI VMALLS12E1IS` for the VMID and the instruction caches, an EL2 instruction: an `HVC` into the stub. Broadcast, so it reaches the CPUs the VM's other vCPUs run on.
+    /// `TLBI VMALLS12E1IS` for this VMID, then the instruction caches. Both are
+    /// EL2 ops, so this is an `HVC`. The broadcast reaches CPUs running this VM's other vCPUs.
     fn stage2_flush(&self, vmid: u16) {
         #[cfg(all(target_arch = "aarch64", target_os = "none", feature = "hv"))]
         if availability() == Availability::Resident {
@@ -280,7 +284,7 @@ impl Hypervisor for HvImpl {
         decode_esr(raw.code, raw.info[0], raw.info[1])
     }
 
-    /// True when the boot kept EL2 and the CPU has the GICv3 system-register interface the virtual CPU interface is driven through.
+    /// The boot kept EL2, and this CPU has the GICv3 system registers the virtual CPU interface needs.
     fn can_enter(&self) -> bool {
         #[cfg(all(target_arch = "aarch64", target_os = "none", feature = "hv"))]
         {
@@ -304,7 +308,7 @@ impl Hypervisor for HvImpl {
         }
     }
 
-    /// The guest's `HVC` / `SMC`: PSCI and SMCCC, emulated ([`serve`]).
+    /// Guest `HVC` and `SMC`. PSCI and SMCCC are emulated in [`serve`].
     fn hypercall(&self, ctx: &mut GuestCtx, host: &mut dyn HypercallHost) -> HypercallOutcome {
         #[cfg(all(target_arch = "aarch64", target_os = "none", feature = "hv"))]
         {
@@ -380,6 +384,17 @@ mod bhb_guest_exit {
 
     fn mnemonic(l: &str) -> &str {
         l.split_whitespace().next().unwrap_or("")
+    }
+
+    #[test]
+    fn compat_vectors_return_to_host() {
+        let lines = el2_lines();
+        let vectors: Vec<_> = lines.iter().filter_map(|line| line.strip_prefix("azos_hv_vec ")).collect();
+        assert_eq!(&vectors[12..16], &["_azos_hv_compat_sync", "_azos_hv_irq", "_azos_hv_irq", "_azos_hv_serror"]);
+        let irq = lines.iter().position(|line| *line == "_azos_hv_irq:").unwrap();
+        assert!(lines[irq..].windows(2).take_while(|w| !w[0].starts_with(".balign"))
+            .any(|w| w == ["mov     x0, #-1", "b       azos_hv_gexit"]));
+        assert_eq!(super::decode_esr(u64::MAX, 0, 0), super::CommonExit::HostInterrupt);
     }
 
     #[test]

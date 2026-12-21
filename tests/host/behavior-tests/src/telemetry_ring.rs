@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The actuation telemetry is a ring of the record region (`azos_records`),
-//! beside the kernel log's and the decisions', and not on the flight
-//! recorder's ring. These tests attach a region of the build's own layout, so
-//! they need Kconfig `KLOG` on (the gate's config has it).
+//! Telemetry ring in the record region, not the flight recorder's. Needs Kconfig `KLOG`.
 
 use super::flight_recorder::begin;
 use super::logger::*;
@@ -15,7 +12,7 @@ use std::sync::OnceLock;
 #[derive(Clone, Copy)]
 struct Line([u8; 64]);
 
-/// The region, attached once for the process: its base and length.
+/// Attached once for the process.
 fn region() -> (usize, usize) {
     static REGION: OnceLock<(usize, usize)> = OnceLock::new();
     *REGION.get_or_init(|| {
@@ -30,8 +27,7 @@ fn region() -> (usize, usize) {
     })
 }
 
-/// The recorder's lock, a region, and this thread's telemetry going to its
-/// ring in the region (the other suites' encoders feed the flight recorder's).
+/// Recorder lock, with this thread's telemetry on its own ring.
 struct Guard {
     _g: super::flight_recorder::RecorderGuard,
 }
@@ -53,7 +49,6 @@ fn ring_head() -> u64 {
     reader(SOURCE_TELEMETRY).expect("the region keeps a telemetry ring").head()
 }
 
-/// Every record from `cursor` on, as the one reader of the ring sees them.
 fn read_from(mut cursor: u64) -> Vec<(Envelope, [u8; 24])> {
     let r = reader(SOURCE_TELEMETRY).unwrap();
     let mut out = Vec::new();
@@ -67,8 +62,6 @@ fn read_from(mut cursor: u64) -> Vec<(Envelope, [u8; 24])> {
     }
 }
 
-/// Every encoder lands its arguments where the format says, behind the
-/// envelope: the kind, the payload length, the source and the sequence.
 /// **Canary** `telemetry-ring-canary`: the records go to the flight recorder's
 /// ring and the telemetry ring reads empty (red).
 #[test]
@@ -110,8 +103,6 @@ fn each_encoder_lands_its_fields_in_the_telemetry_ring() {
     assert!(got.windows(2).all(|w| w[0].0.ts <= w[1].0.ts), "stamped in order");
 }
 
-/// Telemetry needs no flight recorder: with the logger off (no volume) the
-/// ring still takes the record, which `logd` reads.
 #[test]
 fn telemetry_is_recorded_with_the_flight_recorder_off() {
     let _g = start();
@@ -121,11 +112,7 @@ fn telemetry_is_recorded_with_the_flight_recorder_off() {
     assert_eq!(read_from(from).len(), 1);
 }
 
-/// **The safety ring is not telemetry's.** A pending latch record sits at the
-/// recorder's ring while many times its capacity of telemetry is logged: the
-/// ring's length, its drop count and the latch's announcement are what they
-/// were, because none of it touched the ring. **Canary** `telemetry-ring-canary`:
-/// the telemetry takes the ring, evicts and is counted (red).
+/// **Canary** `telemetry-ring-canary`: the telemetry takes the ring, evicts and is counted (red).
 #[test]
 fn a_telemetry_flood_leaves_the_flight_recorders_ring_alone() {
     let _g = start();
@@ -155,8 +142,6 @@ fn rt_no() -> bool {
     false
 }
 
-/// A full telemetry ring overwrites its oldest record, never blocks the
-/// producer, and tells the reader how many it lost.
 #[test]
 fn a_full_telemetry_ring_overwrites_its_oldest_and_the_reader_is_told() {
     let _g = start();
@@ -177,9 +162,6 @@ fn a_full_telemetry_ring_overwrites_its_oldest_and_the_reader_is_told() {
     assert_eq!(kept, entries);
 }
 
-/// **A record with a stale sequence** (written under the sequence before the
-/// one it took) is dropped by the one reader and counted, never handed on as
-/// the record its slot should hold.
 #[test]
 fn a_telemetry_record_with_a_stale_sequence_is_dropped_and_counted() {
     let _g = start();

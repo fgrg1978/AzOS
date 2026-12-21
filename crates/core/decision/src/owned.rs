@@ -1,15 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The receipts handed to ring 3 and the records they name.
-//!
-//! A record's id counts every Domain's decisions, so a refused task gets its
-//! Domain's own number instead (`azos_sched::domain::hand_out`), and [`own`]
-//! keeps the last [`OWNED_ROWS`] pairs. Only a reader of the records resolves
-//! one: the admin introspection region carries the table
-//! (`decisions/owned/<n>`), the decision server answers `Decisions::resolve`.
-//! Lock-free like the journal: a slot's stamp reads the same before and after
-//! its words, or the slot is skipped.
-use crate::a64::AtomicU64;
+//! Receipts handed to ring 3, and the records they name. A refused task gets its Domain's own number. [`own`] keeps the last [`OWNED_ROWS`] pairs.
+//! A slot's stamp must read the same before and after its words, or the slot is skipped.
+use crate::AtomicU64;
 use core::sync::atomic::{fence, Ordering};
 
 /// Ids the table keeps: as many as the admin view keeps durable records.
@@ -52,7 +45,7 @@ struct Slot {
     who: AtomicU64,
     id: AtomicU64,
 }
-#[allow(clippy::declare_interior_mutable_const)]
+#[allow(clippy::declare_interior_mutable_const, reason = "the constant is only an array initializer: every use makes a fresh value")]
 const SLOT: Slot = Slot { stamp: AtomicU64::new(0), seq: AtomicU64::new(0), who: AtomicU64::new(0), id: AtomicU64::new(0) };
 static TABLE: [Slot; OWNED_ROWS] = [SLOT; OWNED_ROWS];
 static NEXT: AtomicU64 = AtomicU64::new(0);

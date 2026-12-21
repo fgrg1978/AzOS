@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What a tool needs from the system, as one trait. The toolbox implements it
-//! on libsys handles beneath its root `Cap<Dir>`; the host tests implement it
-//! on an in-memory tree. Paths are absolute and normalised (`path.rs`), with
-//! no NUL; the implementation turns one into the name beneath its directory.
+//! What a tool asks of the system. `COREUTIL.ELF` uses libsys under its root directory capability.
+//! Callers supply absolute, normalised paths without NUL bytes. Host tests use an in-memory tree.
 
-/// Why an operation did not happen. The names are the failures a tool can say
-/// something useful about; the rest is `Io`.
+/// Why an operation did not happen. Named variants are failures a tool can explain; anything else is `Io`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     NotFound,
@@ -124,8 +121,7 @@ pub trait Host {
     fn cwd(&self) -> &[u8];
     /// Environment string `i` (`NAME=VALUE`).
     fn env(&self, i: usize) -> Option<&[u8]>;
-    /// The wall clock in nanoseconds since the epoch; `None` until a time
-    /// source has set it.
+    /// Nanoseconds since the epoch, or `None` until a time source has set the clock.
     fn wall_ns(&self) -> Option<u64>;
 
     /// Standard input: bytes read, 0 at the end.
@@ -136,8 +132,7 @@ pub trait Host {
     fn err(&mut self, bytes: &[u8]);
 
     fn stat(&mut self, path: &[u8]) -> Result<Stat, Error>;
-    /// Entry `index` of the directory, its name NUL-padded into `name`;
-    /// `None` past the last.
+    /// Entry `index` of the directory, its name NUL-padded into `name`, or `None` past the last.
     fn readdir(&mut self, path: &[u8], index: u32, name: &mut [u8; NAME_MAX]) -> Result<Option<Entry>, Error>;
     fn open(&mut self, path: &[u8], mode: Open) -> Result<Self::File, Error>;
     fn read(&mut self, file: &Self::File, buf: &mut [u8]) -> Result<usize, Error>;

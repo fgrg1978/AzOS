@@ -1,29 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests for energy-aware scheduling, stages E0–E4.
-//!
-//! * `util` — both `UtilTracker` variants against synthetic traces: steps,
-//!   duty cycles, the PELT half-life, gaps of any length, a clock that goes
-//!   backwards, and a long random trace checked against its bounds and against
-//!   the same trace replayed in coarser steps.
-//! * `model` — `EnergyModel::validate`, one test per fault, and `resolve`'s
-//!   source order.
-//! * `seams` — invariant I4: with no model, and in `performance` mode with
-//!   one, every seam answers today's behaviour, and the idle governor never
-//!   asks for its inputs.
-//! * `governor` — E3: schedutil, and invariants I1 (deadline floor) and I6
-//!   (WCET floor) over every utilisation, admitted load and current OPP.
-//! * `idle` — E4: the TEO-like choice and invariant I3 (exit latency within
-//!   the real-time slack) over a grid of inputs and random histories.
-//! * `parse` — the `SCHED.TOML` energy sections, through the parser a signed
-//!   file takes.
-//! * `dt` — `azos_dtb::dtb_energy` + `azos_energy::dt::from_dt` on
-//!   dtc-built fixtures and on the QEMU DTBs.
-//!
-//! Time in these tests is in "ticks"; the trackers never see microseconds.
+//! Time is in ticks. The trackers never see microseconds.
 
-/// The CPU map of a boot that started on the first CPU node: logical CPU n is
-/// the node whose `reg` is n (the fixtures number their CPUs from 0).
+/// Logical CPU n is the node whose `reg` is n (fixtures number CPUs from 0).
 #[cfg(test)]
 fn by_reg(reg: u64) -> Option<usize> {
     Some(reg as usize)
@@ -40,8 +19,7 @@ mod util {
         [UtilTracker::window(W), UtilTracker::pelt(P)]
     }
 
-    /// Run `st` through `[(duration, running)]` from `t`, updating at every
-    /// state change only. Returns the end time.
+    /// Drive `st` through `[(duration, running)]` from `t`, updating only at state changes.
     fn run(tr: &UtilTracker, st: &mut UtilState, mut t: u64, trace: &[(u64, bool)]) -> u64 {
         for &(d, r) in trace {
             tr.set_running(st, t, r);
@@ -103,7 +81,6 @@ mod util {
         let mut st = tr.new_state(0);
         let t = run(&tr, &mut st, 0, &[(10 * W, true)]);
         tr.set_running(&mut st, t, false);
-        // Closed windows after k idle ones: k zeros, then 1024s.
         let expect = [SCALE, 768, 512, 256, 0, 0];
         for (k, &e) in expect.iter().enumerate() {
             assert_eq!(tr.util_at(&st, t + k as u64 * W), e, "after {k} idle windows");
@@ -225,10 +202,7 @@ mod util {
         }
     }
 
-    /// A long random trace: every reading within bounds, and the same trace
-    /// with extra updates in the middle of each constant interval (the tick)
-    /// reads the same (exactly for the window; within 2 for PELT, whose
-    /// per-period rounding differs from one closed-form step).
+    /// Same trace with mid-interval updates: exact for the window, within 2 for PELT (per-period rounding).
     #[test]
     fn random_trace_bounded_and_split_invariant() {
         for tr in both() {
@@ -290,7 +264,6 @@ mod model {
         m
     }
 
-    /// `valid()` with domain `d` rebuilt by `f`.
     fn with_domain(d: usize, f: impl FnOnce(&mut PerfDomain)) -> EnergyModel {
         let v = valid();
         let mut m = EnergyModel::from_source(ModelSource::Topology);
@@ -418,8 +391,7 @@ mod seams {
         assert_eq!((PLACEMENT, GOVERNOR, IDLE_GOVERNOR), (Placement::Legacy, Governor::Fixed, IdleGovernor::ShallowOnly));
     }
 
-    /// `performance` with a model is today's seams; `balanced` and
-    /// `endurance` opt in to the E3/E4 governors (and only they do).
+    /// `performance` with a model stays on today's seams. Only `balanced` and `endurance` opt in.
     #[test]
     fn only_a_non_performance_mode_with_a_model_opts_in() {
         let m = crate::model::valid();
@@ -441,9 +413,7 @@ mod seams {
         assert_eq!(IdleChoice::Deep(3).depth(), 3);
     }
 
-    /// `ShallowOnly` answers `Shallow` without computing its inputs: the kernel's idle
-    /// loops pass the CPU-id read and the timer query lazily, and the default
-    /// image's code is the bare wait only because neither is called.
+    /// `ShallowOnly` returns `Shallow` without calling its inputs. Idle loops pass them lazily, so the default image keeps the bare wait.
     #[test]
     fn shallow_only_never_asks_for_its_inputs() {
         let c = IdleGovernor::ShallowOnly.select_state(
@@ -587,8 +557,7 @@ mod dt {
     fn fixture(name: &str) -> Vec<u8> {
         let p = format!("{}/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
         let mut v = std::fs::read(&p).unwrap_or_else(|e| panic!("{p}: {e}"));
-        // `dtb_energy` reads big-endian words unaligned-safely, but give it
-        // an aligned copy anyway, as firmware does.
+        // `dtb_energy` accepts unaligned big-endian words. Pad to an aligned copy as firmware does.
         v.extend_from_slice(&[0; 8]);
         v
     }
@@ -629,8 +598,7 @@ mod dt {
         assert_eq!(d[1].opps(), &[Opp { freq_khz: 1_000_000, capacity: 512, power_mw: 600 }, Opp { freq_khz: 2_000_000, capacity: 1024, power_mw: 1800 }]);
         let idle: Vec<(&[u8], u32, u32, u32)> =
             d[0].idle_states().iter().map(|s| (s.name(), s.exit_latency_us, s.target_residency_us, s.power_mw)).collect();
-        // State 0 is the implicit `wfi`; listed states follow, each exit
-        // latency is entry + exit (20+40, 250+500).
+        // State 0 is implicit `wfi`. Listed states follow. Exit latency is entry + exit (20+40, 250+500).
         assert_eq!(
             idle,
             [(&b"wfi"[..], 1, 1, 0), (&b"retention"[..], 60, 100, 0), (&b"state2"[..], 750, 3000, 0)]
@@ -638,14 +606,8 @@ mod dt {
         assert_eq!(d[1].idle_states().len(), 2);
     }
 
-    /// The masks name LOGICAL CPUs (audit K2-M4). A boot that started on the
-    /// third CPU node (reg 2, a big core) makes it logical 0 and numbers the
-    /// rest in document order after it (`azos_percpu::CpuMap`): reg 0 -> 1,
-    /// reg 1 -> 2, reg 3 -> 3. The little domain is then CPUs 1-2, the big
-    /// one 0 and 3, and each domain's idle states are found by `reg`.
-    ///
-    /// **Canary.** Build the masks from the node's place in the document
-    /// (`1 << i`, the old `dt::build`): red on the masks.
+    /// Masks name logical CPUs. Booted on reg 2: it is logical 0, then document order (reg 0 -> 1, reg 1 -> 2, reg 3 -> 3). Little is CPUs 1-2, big is 0 and 3.
+    /// **Canary.** Build the masks from the node's place in the document (`1 << i`, the old `dt::build`): red on the masks.
     #[test]
     fn domain_masks_follow_the_logical_cpu_map_not_the_document_order() {
         let blob = fixture("energy-2cluster.dtb");
@@ -663,12 +625,8 @@ mod dt {
         assert_eq!((m.domains()[0].cpus, m.domains()[1].cpus), (0b0011, 0b0100));
     }
 
-    /// A disabled CPU node (the JH7110's S7 monitor core, hart 0) is no CPU
-    /// of the boot: `dtb_energy` drops it, as `dtb_cpu_regs` does, so it
-    /// neither shifts the others nor makes the tables partial.
-    ///
-    /// **Canary.** Keep disabled CPU nodes in `dtb_energy`: three CPUs become
-    /// four and the model is refused as `DtPartialTables`.
+    /// A disabled CPU node (JH7110 S7, hart 0) is not a CPU of the boot. `dtb_energy` drops it, so it neither shifts the others nor makes the tables partial.
+    /// **Canary.** Keep disabled CPU nodes in `dtb_energy`: three CPUs become four and the model is refused as `DtPartialTables`.
     #[test]
     fn a_disabled_cpu_node_is_not_a_cpu_of_the_model() {
         let blob = fixture("energy-disabled.dtb");
@@ -680,9 +638,7 @@ mod dt {
         assert_eq!((m.domains()[0].cpus, m.domains()[1].cpus), (0b0011, 0b1100));
     }
 
-    /// The deep-idle inputs the arch idle seam is fed from: each state's
-    /// `arm,psci-suspend-param` (one cell; a word that is not one cell is not a
-    /// parameter) and `local-timer-stop`.
+    /// Deep-idle inputs: `arm,psci-suspend-param` (one cell; a word that is not one cell is not a parameter) and `local-timer-stop`.
     #[test]
     fn suspend_params_and_timer_stop_are_read_per_idle_state() {
         let blob = fixture("energy-suspend.dtb");
@@ -690,20 +646,15 @@ mod dt {
         let got: Vec<(Option<u32>, bool)> =
             dt.idle_states().iter().map(|s| (s.suspend_param, s.local_timer_stop)).collect();
         assert_eq!(got, [(Some(0), false), (Some(0x0001_0001), true), (None, false), (None, false)]);
-        // Four listed states plus the implicit wfi are one more than a domain
-        // holds (MAX_IDLE_STATES): such a DTB gets no model, so the arch seam is
-        // never given its states.
+        // Four listed states plus implicit wfi exceed MAX_IDLE_STATES, so the DTB gets no model.
         assert_eq!(from_dt(&dt, &crate::by_reg).unwrap().unwrap_err(), ModelFault::TooManyIdleStates { domain: 0 });
-        // The other fixtures have none.
         let blob = fixture("energy-2cluster.dtb");
         let dt = unsafe { dtb_energy(blob.as_ptr()) }.unwrap();
         assert!(dt.idle_states().iter().all(|s| s.suspend_param.is_none() && !s.local_timer_stop));
     }
 
-    /// Entry latency counts toward the exit latency TEO checks against the
-    /// real-time slack (I3), and a residency below the exit latency is raised
-    /// to it. Canary: drop `entry_latency_us` from `dt::build` and the first
-    /// assertion fails.
+    /// Entry latency counts in the exit latency TEO checks against real-time slack (I3). A residency below that latency is raised to it.
+    /// Canary: drop `entry_latency_us` from `dt::build` and the first assertion fails.
     #[test]
     fn dt_idle_state_latencies_are_entry_plus_exit() {
         let m = model_of("energy-2cluster.dtb").unwrap().unwrap();
@@ -714,8 +665,7 @@ mod dt {
         assert_eq!(m.validate(4), Ok(()));
     }
 
-    /// TEO over the table the DTB gave: the deepest listed state whose
-    /// residency fits the next timer, and none past the real-time slack.
+    /// Deepest listed state whose residency fits the next timer, and none past the real-time slack.
     #[test]
     fn teo_picks_the_deepest_dt_state_that_fits_the_timer() {
         use azos_energy::idle::{select, Limit, TeoCpu};
@@ -738,8 +688,7 @@ mod dt {
         assert_eq!(select(big, 1_000_000, u64::MAX, &h), (1, Limit::Timer));
     }
 
-    /// The implicit `wfi` takes a table slot: a DTB listing as many states as
-    /// the table holds is refused whole, not silently cut short.
+    /// The implicit `wfi` takes a slot, so a DTB that fills the table is refused whole.
     #[test]
     fn the_implicit_wfi_takes_a_table_slot() {
         use azos_energy::model::MAX_IDLE_STATES;
@@ -758,16 +707,14 @@ mod dt {
         assert_eq!(m.validate(4), Ok(()));
     }
 
-    /// No `opp-microwatt`: power 0, refused by validation (no power is
-    /// derived from anything else).
+    /// No `opp-microwatt` means power 0, and validation refuses it. Power is not derived.
     #[test]
     fn no_power_in_the_dtb_is_refused() {
         let m = model_of("energy-nopower.dtb").unwrap().unwrap();
         assert_eq!(m.validate(4), Err(ModelFault::ZeroPower { domain: 0, opp: 0 }));
     }
 
-    /// The QEMU machines carry no OPP table: the DTB source is "nothing",
-    /// and the CPU nodes are still all found.
+    /// QEMU machines have no OPP table. The CPU nodes are still all found.
     #[test]
     fn qemu_dtbs_carry_no_model() {
         for (f, cpus) in [("qemu-riscv64-virt.dtb", 4), ("qemu-riscv64-virt-aia.dtb", 4), ("qemu-aarch64-virt.dtb", 2)] {
@@ -797,7 +744,6 @@ mod dt {
     }
 }
 
-/// Deterministic xorshift for the property tests.
 #[cfg(test)]
 pub(crate) struct Rng(u64);
 #[cfg(test)]
@@ -875,10 +821,7 @@ mod governor {
         assert_eq!(safety_floor_opp(&dom(3_000_000)), 3, "above every OPP: the top");
     }
 
-    /// I1 and I6 over every utilisation step, admitted load step, current
-    /// OPP and WCET reference: `DeadlineFloor`'s capacity covers the admitted
-    /// density with its margin, and neither governor goes below the WCET
-    /// floor. The decision's reason names the floor that set it.
+    /// I1 and I6: `DeadlineFloor` covers admitted density with its margin, and neither governor goes below the WCET floor. The reason names the floor that set it.
     #[test]
     fn i1_and_i6_hold_everywhere() {
         let mut n = 0u32;
@@ -957,7 +900,7 @@ mod idle {
         assert_eq!(select(&[], 100_000, 0, &h), (0, Limit::Timer));
     }
 
-    /// wfi, retention, power-down (loses the context), deeper power-down.
+    /// wfi, retention, then two power-down depths.
     fn states_with_powerdown() -> PerfDomain {
         let mut d = PerfDomain::new(0b1);
         d.push_idle(IdleState::new(b"wfi", 1, 1, 0)).unwrap();
@@ -988,10 +931,8 @@ mod idle {
         assert_eq!(lost, [false, false, true, false]);
     }
 
-    /// A CPU with real-time state is never put into a state that loses its
-    /// context, even with no reservation deadline to bound it (slack MAX, the
-    /// case the slack alone cannot see) and a timer far away. `allowed` is
-    /// what the idle task cuts the list with.
+    /// A real-time CPU never enters a context-losing state, even with slack MAX and a far timer.
+    /// `allowed` is what the idle task cuts the list with.
     #[test]
     fn a_real_time_cpu_never_picks_a_state_that_loses_context() {
         let mut d = states_with_powerdown();
@@ -1019,9 +960,7 @@ mod idle {
         assert_eq!(allowed(e.idle_states(), true).len(), 1);
     }
 
-    /// A band task bound to the CPU makes it a real-time CPU while it sleeps:
-    /// nothing runs, nothing is queued, no reservation is admitted, and its
-    /// timer wake still lands here.
+    /// A bound band task asleep on the CPU makes it real-time: nothing runs, nothing queued, no reservation, and the timer wake still lands here.
     #[test]
     fn a_sleeping_bound_band_task_makes_the_cpu_real_time() {
         let mut d = states_with_powerdown();
@@ -1088,10 +1027,7 @@ mod idle {
         assert_eq!(bin_of(&s, 1_000_000), 2);
     }
 
-    /// I3 over a grid of bounds and slacks and random histories: the state
-    /// chosen (past 0) never has an exit latency above the slack, never a
-    /// residency above the timer bound, and is never deeper than the
-    /// history-free candidate.
+    /// I3: past state 0, exit latency stays within the slack and residency within the timer bound, never deeper than the history-free candidate.
     #[test]
     fn i3_holds_for_any_history() {
         let s = states();
@@ -1123,10 +1059,7 @@ mod idle {
     }
 }
 
-/// The run-time policy (owner plan, Energy section 8): setters limit-checked
-/// against hard floors, every refusal recorded, the floors re-applied at each
-/// evaluation. Time-free: the policy is atomics and the arithmetic of
-/// `governor`.
+/// Run-time policy (Energy section 8): setters are limit-checked against hard floors, refusals are recorded, and the floors are re-applied at each evaluation.
 #[cfg(test)]
 mod policy {
     use azos_abi::power::*;
@@ -1137,13 +1070,11 @@ mod policy {
 
     use crate::model::opp;
 
-    /// One domain: four OPPs (capacity 128 .. 1024), WCET reference 1 GHz
-    /// (so the safety floor is OPP 2), three idle states.
+    /// Four OPPs (capacity 128..1024), WCET reference 1 GHz so the safety floor is OPP 2, three idle states.
     fn machine() -> EnergyModel {
         machine_with(1_000_000)
     }
 
-    /// The same machine with another WCET reference clock (kHz).
     fn machine_with(wcet_ref_khz: u32) -> EnergyModel {
         let mut d = PerfDomain::new(0b11);
         for o in [opp(250_000, 128, 20), opp(500_000, 256, 60), opp(1_000_000, 512, 200), opp(2_000_000, 1024, 900)] {
@@ -1193,8 +1124,7 @@ mod policy {
         assert_eq!((p.applied(), p.refused()), (7, 0));
     }
 
-    /// Bare schedutil cannot honour I1 and a machine with no model has
-    /// nothing to govern: both refused, nothing changes.
+    /// Bare schedutil cannot honour I1, and a machine with no model has nothing to govern. Both refused, nothing changes.
     #[test]
     fn governor_choice_is_limited() {
         let (m, p) = (machine(), fresh());
@@ -1226,8 +1156,7 @@ mod policy {
         assert_eq!(p.set_opp_range(&m, 0, 0, 2, 0), Ok(()), "the floor itself is allowed");
     }
 
-    /// I1: a cap below what the admitted reservations need is refused; the
-    /// same cap is legal with none admitted.
+    /// I1: a cap below the admitted reservations is refused. The same cap is legal with none admitted.
     #[test]
     fn opp_cap_respects_the_deadline_floor() {
         let m = machine_with(250_000); // safety floor 0: only I1 binds
@@ -1258,8 +1187,7 @@ mod policy {
         assert_eq!(p.set_idle_depth(&m, 2), Ok(()));
     }
 
-    /// A refusal is recorded: counters, per-reason counter and a record with
-    /// the setter, the reason and the argument; the ring keeps the newest.
+    /// A refusal bumps the counters and records setter, reason, and argument. The ring keeps the newest.
     #[test]
     fn a_refusal_is_recorded() {
         let (m, p) = (machine(), fresh());
@@ -1302,9 +1230,7 @@ mod policy {
         }
     }
 
-    /// The user's range bounds the governor's request, but the deadline and
-    /// safety floors win again whatever the range says, including a cap that
-    /// was legal when set and is not any more (reservations admitted since).
+    /// The user's range bounds the request, but deadline and safety floors win again, including a cap that was legal until reservations were admitted.
     #[test]
     fn clamp_never_lowers_a_floor() {
         let mm = machine_with(250_000); // safety floor 0, so I1 and the cap interact
@@ -1328,8 +1254,7 @@ mod policy {
         }
     }
 
-    /// The floors overriding the cap are counted (and a cap that is honoured
-    /// is not).
+    /// Floors that override the cap are counted. A cap that is honoured is not.
     #[test]
     fn a_cap_the_floors_override_is_counted() {
         let m = machine_with(250_000);
@@ -1346,9 +1271,7 @@ mod policy {
         assert_eq!(p.floor_wins(), 1);
     }
 
-    /// The headroom and the rate limit are read by the governor: more
-    /// headroom never lowers the OPP, and a longer interval defers the next
-    /// evaluation.
+    /// More headroom never lowers the OPP, and a longer rate-limit interval defers the next evaluation.
     #[test]
     fn headroom_and_rate_limit_reach_the_governor() {
         let m = machine();
@@ -1377,8 +1300,7 @@ mod apply;
 #[cfg(test)]
 mod assertion;
 
-// The x86_64 CPUID decode, included from the arch crate (`#[path]`, as
-// `tests/host/arch-tests` does): `hybrid.rs` names `crate::cpu::features`.
+// x86_64 CPUID decode via `#[path]`. `hybrid.rs` names `crate::cpu::features`.
 #[cfg(test)]
 #[path = "../../../../arch/x86_64/src/cpu/features.rs"]
 pub mod x86_features;

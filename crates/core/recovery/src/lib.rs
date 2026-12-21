@@ -2,14 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #![no_std]
 
-//! Recovery console: a kernel-task UART shell for when ring 3 cannot start.
-//! Not the user shell (`userspace/services/sh`). Status (`help`, `mem`,
-//! `uptime`, `security`, `estop`), diagnosis (`ls`, `cat`, `crash`, `why`),
-//! repair (`ota`, `config`, `ifconfig`, `dhcp`), live update (`swap`,
-//! Kconfig `DRIVER_SWAP`) and `reboot` / `shutdown` (WRITE on `power`).
-//! `wcet` and `bench` are typed by hand and omitted from `help`.
-//!
-//! Also the typed-syscall family bodies (`families`) and the `ota-recv` task.
+//! Recovery console: a kernel-task UART shell for when ring 3 cannot start, not the user shell.
+//! `wcet` and `bench` are typed by hand and omitted from `help`. `reboot` and `shutdown` need WRITE on `power`.
 
 mod authority;
 /// The answers for the commands an image was built without.
@@ -26,19 +20,19 @@ pub use ota::ota_recv_task_entry;
 use ota::cmd_ota;
 /// The config/OTA bodies, shared with ring 3.
 pub mod families;
-/// The minidump of a ring-3 task a fault killed: layout, file ring, report
-/// (`kernel/src/trap/crash.rs` writes it, `why crash` reads it).
+/// Minidump of a ring-3 task a fault killed. `why crash` reads what the trap path writes.
 pub mod crashdump;
 pub mod coredump;
+/// Bounded formatting of the panic message for the crash-log entry.
+pub mod panicmsg;
 // The table is shared with the ring-3 typed calls.
 use azos_caps::authority_policy;
 
 const MAX_LINE:  usize = 256;
 const MAX_ARGS:  usize = 8;
 
-/// Park a listening loop for ~10 ms. A bare `task_yield()` spins when nothing
-/// outranks the caller and starves lower-priority tasks on the hart. Bulk
-/// transfers do not use this.
+/// Park a listening loop for ~10 ms. A bare `task_yield()` spins when nothing outranks the caller and starves lower-priority tasks.
+/// Bulk transfers do not use this.
 #[cfg(feature = "boot-slots")]
 fn listen_poll_sleep() {
     let dl = azos_time::now()
@@ -47,20 +41,15 @@ fn listen_poll_sleep() {
 }
 
 fn readline(buf: &mut [u8; MAX_LINE]) -> usize {
-    /// Idle UART poll, 50 Hz: at most 20 ms before the first byte. Once
-    /// `can_read()` is true the FIFO is drained without sleeping.
+    /// Idle UART poll, 50 Hz: at most 20 ms before the first byte. Once `can_read()` the FIFO is drained without sleeping.
     const UART_POLL_INTERVAL: u64 = azos_time::TIMER_FREQ / 50;
     let mut pos = 0usize;
     loop {
-        // Sleep between polls. A bare `task_yield()` returns at once when
-        // nothing outranks this task and starves lower priorities on the hart.
+        // Sleep between polls. A bare `task_yield()` returns at once when nothing outranks this task and starves lower priorities.
         loop {
             if azos_console::uart::can_read() { break; }
-            // RX IRQ wired: park on a 1 s Timer until the IRQ wakes this TID
-            // (the ceiling bounds a missed wake). Arm, then re-test `can_read`:
-            // a byte between the test and the arm is caught; one after finds
-            // the TID armed. A wake before `Blocked` is consumed by
-            // `block_current`. riscv64's PLIC is the same.
+            // RX IRQ: park on a 1 s timer so a missed wake is bounded. Arm, then re-test `can_read`: a byte in between is caught.
+            // A wake before `Blocked` is consumed by `block_current`. riscv64's PLIC is the same.
             if azos_console::uart::rx_wake_wired() {
                 azos_console::uart::rx_waiter_arm(azos_sched::current_task_tid());
                 if azos_console::uart::can_read() {
@@ -145,9 +134,8 @@ fn cmd_help() {
     azos_records::kconsoleln!("  reboot            - reboot system");
 }
 
-/// Live update of the supervised server for this image. Successor from the
-/// same signed row; endpoints handed over without a drain. A driver-server
-/// task is refused (it needs Level 2).
+/// Live update of the supervised server. Successor from the same signed row; endpoints handed over without a drain.
+/// A driver-server task is refused (it needs Level 2).
 #[cfg(feature = "driver-swap")]
 fn cmd_swap(args: &[&[u8]; MAX_ARGS], argc: usize) {
     if argc < 2 {
@@ -181,8 +169,7 @@ fn cmd_uptime() {
         ticks / (azos_time::TIMER_FREQ / 1000));
 }
 
-/// Whether the e-stop latch or safe mode is holding the actuator chokepoints.
-/// Release is ring 3's `estop` authority, not this console's.
+/// Whether the e-stop latch or safe mode is holding the actuator chokepoints. Release is ring 3's `estop` authority, not this console's.
 fn cmd_estop() {
     let active = azos_actuation::estop::estop_is_active();
     azos_records::kconsoleln!("[ESTOP] {}",
@@ -333,8 +320,7 @@ impl core::fmt::Write for ChainBuf {
     }
 }
 
-/// Decimal `u64`, nothing else (`None` for empty, a sign, a non-digit or an
-/// overflow).
+/// Decimal `u64`. `None` for empty, a sign, a non-digit or an overflow.
 fn parse_u64(s: &[u8]) -> Option<u64> {
     if s.is_empty() {
         return None;
@@ -352,10 +338,8 @@ fn parse_u64(s: &[u8]) -> Option<u64> {
 /// How many decisions `why` with no id lists.
 const WHY_LIST: usize = 12;
 
-/// `why [<id>]`: `azos_decision::query` / `lookup`. An id prints that chain;
-/// none prints the latest few. Holds the durable journal
-/// (`DECISION_REFUSALS_DURABLE`) and, when built, the dev ring
-/// (`DECISION_RECORDS_DEV`). Ids restart at a reset.
+/// `why [<id>]`. An id prints that chain; none prints the latest few.
+/// Holds `DECISION_REFUSALS_DURABLE` and, when built, `DECISION_RECORDS_DEV`. Ids restart at a reset.
 fn cmd_why(args: &[&[u8]; MAX_ARGS], argc: usize) {
     if !(azos_decision::DURABLE || azos_decision::ON) {
         azos_records::kconsoleln!("[WHY] decision records are not built in (DECISION_REFUSALS_DURABLE=n, DECISION_RECORDS_DEV=n)");
@@ -399,8 +383,7 @@ fn cmd_why(args: &[&[u8]; MAX_ARGS], argc: usize) {
     }
 }
 
-/// Orderly power-off. Needs WRITE on `power` (`CMD_SHUTDOWN`); a refusal
-/// records the denial and returns to the prompt.
+/// Orderly power-off. Needs WRITE on `power` (`CMD_SHUTDOWN`); a refusal records the denial and returns to the prompt.
 fn cmd_shutdown() {
     if !authority::check_power_row(authority_policy::CMD_SHUTDOWN) {
         return;
@@ -430,9 +413,7 @@ fn cmd_reboot() {
 }
 
 /// Decimal digits to a saturating `u32`, stopping at the first non-digit.
-///
-/// `overflow-checks = true` and `panic = "abort"`, so an unguarded
-/// `v * 10 + d` on a long typed number aborts the kernel.
+/// `overflow-checks = true` and `panic = "abort"`, so an unguarded `v * 10 + d` aborts the kernel.
 #[cfg(feature = "boot-slots")]
 fn parse_u32_sat(s: &[u8]) -> u32 {
     let mut v = 0u32;
@@ -548,8 +529,7 @@ fn cmd_config(args: &[&[u8]; MAX_ARGS], argc: usize) {
         }
         let written = azos_fs::vfs_write(&mut fd_table, fd, buf.as_ptr(), n);
         azos_fs::vfs_close(&mut fd_table, fd);
-        // A close queues under FAT32's write-back cache; "saved" means on
-        // the medium.
+        // A close queues under FAT32's write-back cache. "saved" means on the medium.
         let _ = azos_fs::fat32_sync();
         azos_records::kconsoleln!("[CFG] saved {} bytes to /fat/CONFIG.INI", written);
         return;
@@ -583,8 +563,7 @@ fn cmd_dhcp() {
     }
 }
 
-// `wcet` and `bench` are typed by hand, with no gate row. They stay until
-// the bench harness has a ring-3 home.
+// `wcet` and `bench` are typed by hand, with no gate row.
 
 fn cmd_wcet(args: &[&[u8]; MAX_ARGS], argc: usize) {
     if argc >= 2 && args[1] == b"reset" {
@@ -606,14 +585,13 @@ fn cmd_wcet(args: &[&[u8]; MAX_ARGS], argc: usize) {
     azos_wcet::wcet_report();
 }
 
-/// Recovery console entry (`kernel/src/tasks/system.rs`). Never returns.
+/// Recovery console entry. Never returns.
 pub fn recovery_run() -> ! {
     azos_records::kconsoleln!();
     azos_records::kconsoleln!("AzOS shell — type 'help' for commands");
     azos_records::kconsoleln!();
 
-    // Before any command. Commenting this out is the RED canary for the
-    // `reboot` / `shutdown` authority gate.
+    // Before any command. Commenting this out is the RED canary for the `reboot` / `shutdown` authority gate.
     authority::seed_console_authority();
 
     let mut line_buf = [0u8; MAX_LINE];

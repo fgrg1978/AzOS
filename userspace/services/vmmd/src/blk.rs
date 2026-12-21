@@ -1,20 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The virtio-blk backend (device id 2): a guest's disk is a file vmmd holds.
-//!
-//! The device keeps no authority of its own. Every request becomes a read, a
-//! write or a flush on a [`BlockStore`], and the store is a file opened
-//! through the `Cap<Dir>` of vmmd's row, so what a guest's disk can do is
-//! what that capability allows and every effect passes the kernel's gate and
-//! its record like a native task's. A store that is refused answers an
-//! error; the device turns it into `VIRTIO_BLK_S_IOERR` and goes on. The
-//! guest never learns more than "that request failed".
-//!
-//! The guest picks sector numbers and lengths, so each request is checked
-//! against the capacity before the store sees it (a write past the end must
-//! not grow the file), against the read-only flag (offered as `F_RO`; a
-//! write is refused regardless of what the driver negotiated), and for whole
-//! sectors.
+//! virtio-blk (device id 2). The disk is a file behind a [`BlockStore`]. A refusal becomes `VIRTIO_BLK_S_IOERR`. The guest learns only that the request failed.
+//! Sector, length, and the read-only flag are checked before the store sees the request, so a write past the end cannot grow the file.
 
 use crate::guest::GuestMem;
 use crate::mmio::{Device, MAX_QUEUES};
@@ -27,37 +14,28 @@ use azos_virtio_proto::{feature, VIRTIO_DEV_BLOCK};
 /// Bytes moved between the store and guest memory at a time.
 const CHUNK: usize = 4096;
 
-/// Not on the wire: a request refused while degraded mode is armed, which the
-/// guest sees as `S_IOERR` and the device counts apart.
+/// Not on the wire. Degraded mode refuses the request. The guest sees `S_IOERR`. Counted apart.
 const S_CONTAINED: u8 = 0xFE;
 
 /// What the device reports for `GET_ID` (20 bytes, zero padded).
 const ID: &[u8] = b"azos-vmmd";
 
-/// Why the store did not do what was asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IoError {
     /// The authority behind the store does not allow it.
     Denied,
-    /// Degraded mode is armed and refuses writes for now. The authority is
-    /// fine and the medium is fine, so it is neither of the others; the guest
-    /// still sees `IOERR` (virtio has no "try later"), but it is counted on
-    /// its own.
+    /// Degraded mode refuses writes. The authority and the medium are fine. The guest still sees `IOERR`. Counted on its own.
     Contained,
     /// The medium failed.
     Device,
-    /// The store spent its work budget before it finished and did nothing the
-    /// caller must undo: make the same call again after the next
-    /// [`BlockStore::refill`].
+    /// Budget spent, and nothing the caller must undo. Call again after the next [`BlockStore::refill`].
     Again,
 }
 
 impl IoError {
     /// What a failed file call (its negative result `rc`) means for the disk.
     pub fn from_status(rc: isize) -> IoError {
-        // Refused, Denied and the capability errors are the authority saying
-        // no; Again is what a write answers while degraded mode (containment)
-        // is armed; the rest is the medium.
+        // Refused, Denied, and the capability errors are the authority. `Again` is a write while degraded mode is armed. The rest is the medium.
         use azos_abi::error::Status as S;
         match S::from_syscall_ret(rc as i64) {
             Some(S::Refused | S::Denied | S::NotOwner | S::CapKind | S::CapPerms | S::CapStale) => IoError::Denied,
@@ -67,9 +45,8 @@ impl IoError {
     }
 }
 
-/// The medium behind a disk: sector-addressed, bounded.
+/// Sector-addressed, bounded medium.
 pub trait BlockStore {
-    /// Sectors the disk has.
     fn capacity(&self) -> u64;
     /// Writes are refused.
     fn read_only(&self) -> bool;
@@ -79,13 +56,11 @@ pub trait BlockStore {
     fn write(&mut self, sector: u64, data: &[u8]) -> Result<(), IoError>;
     /// Make the writes so far durable.
     fn flush(&mut self) -> Result<(), IoError>;
-    /// A new budget of work begins (a store that never answers
-    /// [`IoError::Again`] has nothing to renew).
+    /// A new budget of work. A store that never returns [`IoError::Again`] has nothing to renew.
     fn refill(&mut self) {}
 }
 
-/// A read or a write the store has not finished: the chain stays with the
-/// device, and the guest sees nothing until the status byte is written.
+/// A read or write the store has not finished. The guest sees nothing until the status byte is written.
 #[derive(Clone, Copy)]
 struct Job {
     chain: Chain,
@@ -97,7 +72,6 @@ struct Job {
     done: u64,
 }
 
-/// The device.
 pub struct Blk<S: BlockStore> {
     pub store: S,
     /// Requests answered with an error status (`Contained` ones apart).
@@ -115,8 +89,7 @@ impl<S: BlockStore> Blk<S> {
         Blk { store, errors: 0, contained: 0, job: None, more: false }
     }
 
-    /// Run the data phase of `j` as far as the store's budget allows: the
-    /// status when it is over, `None` when the store asked to be called again.
+    /// Data phase until the budget runs out. The status when finished, `None` when the store asks to be called again.
     fn advance(&mut self, j: &mut Job, mem: &mut dyn GuestMem) -> Option<u8> {
         if j.flush {
             return match self.store.flush() {
@@ -163,9 +136,7 @@ impl<S: BlockStore> Blk<S> {
         if bytes % SECTOR_SIZE as u64 != 0 {
             return Err(S_IOERR);
         }
-        // The used entry's length is 32 bits (the data and the status byte): a
-        // request of 4 GiB, which aliased descriptors can name on a big enough
-        // disk, would report a wrong length.
+        // The used length is 32 bits, data plus the status byte. 4 GiB, which aliased descriptors can name, would report a wrong length.
         #[cfg(not(feature = "canary-blk-len-truncates"))]
         if bytes > u32::MAX as u64 - 1 {
             return Err(S_IOERR);
@@ -175,6 +146,7 @@ impl<S: BlockStore> Blk<S> {
         if sector.checked_add(sectors).map_or(true, |end| end > self.store.capacity()) {
             return Err(S_IOERR);
         }
+        // Enforce read-only even if the guest did not negotiate F_RO; a guest cannot grant itself write access.
         #[cfg(not(feature = "canary-blk-ro-ignored"))]
         if write && self.store.read_only() {
             return Err(S_IOERR);
@@ -182,9 +154,7 @@ impl<S: BlockStore> Blk<S> {
         Ok(Job { chain, flush: false, write, sector, bytes, done: 0 })
     }
 
-    /// Write the status byte; the length the used entry reports (the status
-    /// and, when the request succeeded, the `data` bytes before it). `0` when
-    /// there is no way to answer.
+    /// Write the status byte. The used length is the status plus, on success, the data. `0` when there is no way to answer.
     fn finish(&mut self, c: &Chain, mem: &mut dyn GuestMem, status: u8, data: u64) -> u32 {
         if status == S_IOERR {
             self.errors += 1;
@@ -201,8 +171,7 @@ impl<S: BlockStore> Blk<S> {
     /// Answer a request, or park it: the used length when it is over.
     fn request(&mut self, c: Chain, mem: &mut dyn GuestMem) -> Option<u32> {
         let wlen = c.writable();
-        // The status byte is the last writable byte; without one there is no
-        // way to answer and the request is dropped.
+        // The status byte is the last writable byte. Without one the request is dropped.
         if wlen == 0 {
             return Some(0);
         }
@@ -215,8 +184,7 @@ impl<S: BlockStore> Blk<S> {
         let (write, bytes) = match ty {
             T_IN => (false, wlen - 1),
             T_OUT => (true, c.readable() - REQ_HDR_BYTES as u64),
-            // One flush is a budget's worth of work, so a guest that posts them
-            // in a loop is paced at one per pass instead of one per request.
+            // One flush spends the budget, so a loop of them is one per pass.
             T_FLUSH => {
                 let j = Job { chain: c, flush: true, write: false, sector: 0, bytes: 0, done: 0 };
                 return self.run(j, mem);
@@ -247,8 +215,7 @@ impl<S: BlockStore> Blk<S> {
         }
     }
 
-    /// One pass: the parked request first, then the ones the driver has made
-    /// available, until the budget parks one or the queue is empty.
+    /// Parked request first, then newly available ones, until the budget parks one or the queue is empty.
     fn serve(&mut self, vqs: &mut [Virtq; MAX_QUEUES], mem: &mut dyn GuestMem) -> Result<bool, VqError> {
         self.store.refill();
         let mut any = false;
@@ -323,8 +290,7 @@ impl<S: BlockStore> Device for Blk<S> {
         self.serve(vqs, mem)
     }
 
-    /// Goes on with the parked request, and with the ones queued behind it
-    /// (the driver kicked once for all of them).
+    /// Continues the parked request and the ones queued behind it.
     fn poll(&mut self, vqs: &mut [Virtq; MAX_QUEUES], mem: &mut dyn GuestMem) -> Result<bool, VqError> {
         if self.job.is_none() && !self.more {
             return Ok(false);

@@ -1,0 +1,25 @@
+# row key	most verdicts	why
+# A row prints one verdict; a row that runs a group of checks lists how many it prints.
+aarch64 captest	5	one boot, five checks of its group
+aarch64 frame canary	2	its boot and the frame canary check
+aarch64 file mapping canary	2	its boot and the file mapping canary check
+userspace: capabilities	5	one boot, its sensor, frame, file mapping and ring-3 IRQ checks
+userspace: capabilities AIA	2	one boot and its ring-3 IRQ check
+userspace: frame canary	2	its boot and the frame canary check
+userspace: file mapping canary	2	its boot and the file mapping canary check
+x86_64 frame canary	2	its boot and the frame canary check
+embedded: boots in 64 MiB	2	one boot and its census check
+secure boot records unfit B	2	the first boot records the bad slot and the second reads it back
+mem: locked region, 0 faults	2	the boot checks faults and the saved log checks the mapping
+topology: dry boot on 1 hart	2	the kernel boots and the simulator checks its records
+topology: dry boot on 4 harts	2	the kernel boots and the simulator checks its records
+sh: power-off keeps a written file (rv)	2	the first boot writes the file and the second reads it back
+sh: power-off keeps a written file (arm)	2	the first boot writes the file and the second reads it back
+usb: crash log exported to the stick (rv)	2	the guest exports the files and the host checks the volume
+usb: crash log exported to the stick (arm)	2	the guest exports the files and the host checks the volume
+power-off: the log ring is drained (rv)	2	the first boot queues the record, the second reads it back
+power-off: the log ring is drained (rv), canary	2	the first boot queues the record, the second reads it back
+power-off: the log ring is drained (arm)	2	the first boot queues the record, the second reads it back
+power-off: the log ring is drained (arm), canary	2	the first boot queues the record, the second reads it back
+power-off: the log ring is drained (x86)	2	the first boot queues the record, the second reads it back
+power-off: the log ring is drained (x86), canary	2	the first boot queues the record, the second reads it back

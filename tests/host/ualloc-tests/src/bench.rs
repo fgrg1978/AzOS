@@ -46,8 +46,8 @@ fn system_ns(size: usize, pairs: usize) -> f64 {
 #[test]
 #[ignore]
 fn bench() {
-    let general = Config { quarantine_bytes: 0, block_bytes: 32 * 1024, randomize: false, poison: false, guard: true, seed_required: false };
-    let hard = Config { quarantine_bytes: 64 * 1024, block_bytes: 32 * 1024, randomize: true, poison: true, guard: true, seed_required: false };
+    let general = Config { quarantine_bytes: 0, block_bytes: 32 * 1024, randomize: false, poison: false, seed_required: false };
+    let hard = Config { quarantine_bytes: 64 * 1024, block_bytes: 32 * 1024, randomize: true, poison: true, seed_required: false };
     println!("ns per alloc+free pair, {LIVE} chunks live, release build, this host");
     println!("{:>7} {:>14} {:>16} {:>16} {:>8}", "size", "ualloc general", "ualloc hardened", "host System", "hard/gen");
     for size in [16usize, 64, 256, 1024, 2032, 8192] {

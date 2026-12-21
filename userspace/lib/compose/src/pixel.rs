@@ -1,22 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The two pixel formats the compositor composes into and out of, and the
-//! 8-bit-per-channel colour they meet in.
+//! The two formats the compositor reads and writes, and the 8-bit colour
+//! they share.
 //!
-//! A colour in flight is a `u32` `0x00RRGGBB`. [`FORMAT_XRGB8888`] stores it as
-//! a little-endian word (blue in the first byte); [`FORMAT_RGB565`] drops the
-//! low bits of each channel and widens them back by replicating the high
-//! bits, so a 565 pixel read and written back is the same pixel and white
-//! stays white.
+//! A colour in flight is `0x00RRGGBB` in a `u32`. [`FORMAT_XRGB8888`] stores
+//! it little-endian, blue in the first byte. [`FORMAT_RGB565`] drops the low
+//! bits of each channel and widens them by replicating the high bits. A 565
+//! pixel stored and loaded again comes back unchanged, and white stays white.
 //!
 //! [`FORMAT_XRGB8888`]: azos_devif::display::FORMAT_XRGB8888
 //! [`FORMAT_RGB565`]: azos_devif::display::FORMAT_RGB565
 
 use azos_devif::display::{FORMAT_RGB565, FORMAT_XRGB8888};
 
-/// A pixel format the compositor handles. The Display interface names two
-/// more (`XBGR8888`, `RGB888`); a scanout in one of those is not composed
-/// ([`Format::from_display`] answers `None`).
+/// A format the compositor handles. Display also names `XBGR8888` and
+/// `RGB888`. A scanout in either is not composed ([`Format::from_display`]
+/// returns `None`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Xrgb8888,
@@ -24,7 +23,7 @@ pub enum Format {
 }
 
 impl Format {
-    /// The format a `FORMAT_*` value of the Display interface names.
+    /// Format named by a Display `FORMAT_*` value.
     pub const fn from_display(format: u32) -> Option<Format> {
         match format {
             FORMAT_XRGB8888 => Some(Format::Xrgb8888),
@@ -41,7 +40,7 @@ impl Format {
         }
     }
 
-    /// The pixel at the start of `px` as `0x00RRGGBB`. `px` holds at least
+    /// Pixel at the start of `px`, as `0x00RRGGBB`. `px` holds at least
     /// [`Format::bytes`] bytes.
     pub fn load(self, px: &[u8]) -> u32 {
         match self {
@@ -50,7 +49,7 @@ impl Format {
         }
     }
 
-    /// Write `rgb` (`0x00RRGGBB`) as the pixel at the start of `px`.
+    /// Write `rgb` (`0x00RRGGBB`) at the start of `px`.
     pub fn store(self, px: &mut [u8], rgb: u32) {
         match self {
             Format::Xrgb8888 => Xrgb::store(px, rgb),
@@ -59,8 +58,8 @@ impl Format {
     }
 }
 
-/// A format as a type, so that a row loop is compiled once per pair of
-/// formats and carries no per-pixel `match`.
+/// One format, as a type. Each pair of formats gets its own row loop, with
+/// no `match` per pixel.
 pub(crate) trait Px {
     const BYTES: usize;
     fn load(px: &[u8]) -> u32;
@@ -98,13 +97,13 @@ impl Px for Rgb565 {
     }
 }
 
-/// `round(t / 255)` for `t` up to 255 * 255, with no division.
+/// `round(t / 255)` for `t` up to 255 * 255. No division.
 #[inline(always)]
 const fn div255(t: u32) -> u32 {
     (t + 128 + ((t + 128) >> 8)) >> 8
 }
 
-/// `src` over `dst` with coverage `a` (0..=255), per channel, both `0x00RRGGBB`.
+/// `src` over `dst` at coverage `a` (0..=255), per channel. Both are `0x00RRGGBB`.
 #[inline(always)]
 pub fn mix(src: u32, dst: u32, a: u32) -> u32 {
     let ch = |shift: u32| {

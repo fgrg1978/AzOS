@@ -9,8 +9,9 @@
 
 use super::*;
 use super::irq::irq_arm;
-use crate::trap::frame::{Disposition, KernelFault, SyscallFrame};
-use crate::trap::{ArchFrame, Frame, Kernel, TrapClass};
+use azos_arch_api::{Frame, SyscallFrame, TrapClass};
+use azos_syscall_api::services::{Disposition, KernelFault};
+use crate::trap::{ArchFrame, Kernel};
 
 // R — O3.1 nested-trap probe, aarch64 side. Mirrors riscv64's
 // `PROBE_IRQ_IN_SYSCALL_NR`/`probe_irq_in_syscall` (`kernel/src/entry/riscv64/trap.rs`):
@@ -226,20 +227,6 @@ impl Frame for TrapFrame {
     fn user_kill_status(&self) -> Option<i32> {
         (self.vector == VEC_SYNC_LOWER_EL).then(|| kill_status_of(self.esr_el1))
     }
-
-    fn print(&self, what: &str) {
-        print_trap(self, what);
-    }
-
-    /// `lr` is printed on purpose: the faulting PC is almost always inside
-    /// `memcpy`/`memset`, and the caller is what identifies the bug. Five of
-    /// the six physical-address-as-pointer faults found during the upper-half
-    /// migration were located this way in one boot each.
-    fn print_kernel_fault(&self, f: &KernelFault) {
-        azos_records::kerr!();
-        azos_records::kerr!("[FATAL] aarch64 kernel page fault: {} at {:#x} (elr={:#x} lr={:#x})",
-            if f.write { "write" } else { "read/exec" }, f.va, self.elr_el1, self.regs[30]);
-    }
 }
 
 impl SyscallFrame for TrapFrame {
@@ -363,6 +350,7 @@ impl ArchFrame for TrapFrame {
         self.elr_el1 = ctx.entry;
         self.spsr_el1 = 0; // EL0t, DAIF clear
         self.sp_el0 = ctx.user_sp;
+        self.regs[2] = ctx.seed_word;
         ctx.satp
     }
 
@@ -417,6 +405,20 @@ impl ArchFrame for TrapFrame {
         }
         if fp::first_use() { Disposition::Resume } else { Disposition::Fatal }
     }
+
+    fn print(&self, what: &str) {
+        print_trap(self, what);
+    }
+
+    /// `lr` is printed on purpose: the faulting PC is almost always inside
+    /// `memcpy`/`memset`, and the caller is what identifies the bug. Five of
+    /// the six physical-address-as-pointer faults found during the upper-half
+    /// migration were located this way in one boot each.
+    fn print_kernel_fault(&self, f: &KernelFault) {
+        azos_records::kerr!();
+        azos_records::kerr!("[FATAL] aarch64 kernel page fault: {} at {:#x} (elr={:#x} lr={:#x})",
+            if f.write { "write" } else { "read/exec" }, f.va, self.elr_el1, self.regs[30]);
+    }
 }
 
 /// Entry point `entry/aarch64/asm/trap_entry.S`'s vector table jumps to once it
@@ -447,7 +449,7 @@ pub extern "C" fn aarch64_trap_entry(frame: &mut TrapFrame) -> u64 {
     // Lockdep: no lock held when this returns to EL0.
     // QSBR (Kconfig RCU_QSBR): a syscall or exception does nothing unless
     // this is an RT CPU (RCU_NOCBS_CPUS); the interrupt arm has its own
-    // boundary, out of line (`crate::trap::irq::arm`).
+    // boundary, out of line (`azos_syscall::trap::irq::arm`).
     let _rcu = azos_sync::qsbr::TrapBoundary::exception(|| frame.came_from_user());
     let _ld = azos_sync::lockdep::UserReturn::arm(|| frame.came_from_user());
     match frame.class() {
@@ -459,7 +461,7 @@ pub extern "C" fn aarch64_trap_entry(frame: &mut TrapFrame) -> u64 {
                 frame.regs[REG_X0] = SELFTEST_SVC_REPLY;
                 return 0;
             }
-            crate::trap::syscall::enter::<Kernel, TrapFrame, false>(frame)
+            azos_syscall::trap::syscall::enter::<Kernel, TrapFrame, false>(frame)
         }
         // The forced stop and the Linux signal taken at an interrupt from EL0
         // are handled in `aarch64_trap_resched`, on the task's own stack.
@@ -468,11 +470,11 @@ pub extern "C" fn aarch64_trap_entry(frame: &mut TrapFrame) -> u64 {
             0
         }
         TrapClass::PageFault => {
-            crate::trap::fault::page_fault::<Kernel, TrapFrame>(frame);
+            azos_syscall::trap::fault::page_fault::<Kernel, TrapFrame>(frame);
             0
         }
         TrapClass::OtherException => {
-            crate::trap::fault::exception::<Kernel, TrapFrame>(frame);
+            azos_syscall::trap::fault::exception::<Kernel, TrapFrame>(frame);
             0
         }
     }
@@ -498,7 +500,7 @@ pub extern "C" fn aarch64_fast_ipc_svc(frame: &mut TrapFrame) -> u64 {
 }
 
 /// An EL0 `svc`: the guards, then the generic syscall flow
-/// (`crate::trap::syscall::enter`).
+/// (`azos_syscall::trap::syscall::enter`).
 #[inline(always)]
 fn native_svc<const FAST: bool>(frame: &mut TrapFrame) -> u64 {
     // As `aarch64_trap_entry`, in its order.
@@ -510,7 +512,7 @@ fn native_svc<const FAST: bool>(frame: &mut TrapFrame) -> u64 {
     };
     let _rcu = azos_sync::qsbr::TrapBoundary::exception(|| frame.came_from_user());
     let _ld = azos_sync::lockdep::UserReturn::arm(|| frame.came_from_user());
-    crate::trap::syscall::enter::<Kernel, TrapFrame, FAST>(frame)
+    azos_syscall::trap::syscall::enter::<Kernel, TrapFrame, FAST>(frame)
 }
 
 // ── First entry into EL0: the same tail as every trap return ────────────
@@ -526,22 +528,22 @@ unsafe extern "C" {
     fn aarch64_ret_to_user_tls(frame: *const TrapFrame, ttbr0: u64, tpidr_el0: u64) -> !;
 }
 
-/// A task's first entry into a fresh image: `entry` with `user_sp`, every
-/// GPR zero, EL0t with DAIF clear, zeroed FP state. `ttbr0` = the new
+/// Fresh image entry with its stack and seed word, EL0t with DAIF clear and zeroed FP state. `ttbr0` = the new
 /// table's PA, or 0 to keep the one installed.
 ///
 /// # Safety
 /// Same contract as `process::sret_to_user`: `entry`/`user_sp` valid for
 /// the address space `ttbr0` (or the current one) describes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn aarch64_enter_user(entry: u64, user_sp: u64, ttbr0: u64) -> ! {
+pub unsafe extern "C" fn aarch64_enter_user(entry: u64, user_sp: u64, ttbr0: u64, seed_word: u64) -> ! {
     // The image starts with zeroed FP registers: drop any state the task
     // had (a kernel task that execs has none; a re-exec would have some).
     fp::discard_current();
-    let frame = TrapFrame {
+    let mut frame = TrapFrame {
         elr_el1: entry, spsr_el1: 0, sp_el0: user_sp, syscall_tag: user_frame_tag(),
         ..TrapFrame::default()
     };
+    frame.regs[2] = seed_word;
     unsafe { aarch64_ret_to_user(&frame, ttbr0) }
 }
 
@@ -560,6 +562,12 @@ pub unsafe extern "C" fn aarch64_enter_user_forked(
 ) -> ! {
     let regs = unsafe { &*regs };
     fp::adopt(&regs.fpstate);
+    let frame = fork_return_frame(entry, regs);
+    // SAFETY: the caller supplies the child's address space and the frame lives through eret.
+    unsafe { aarch64_ret_to_user_tls(&frame, ttbr0, regs.tpidr_el0) }
+}
+
+fn fork_return_frame(entry: u64, regs: &azos_sched::UserRegs) -> TrapFrame {
     let mut frame = TrapFrame {
         regs: regs.gpr,
         elr_el1: entry,
@@ -571,9 +579,26 @@ pub unsafe extern "C" fn aarch64_enter_user_forked(
         ..TrapFrame::default()
     };
     frame.regs[REG_X0] = 0; // fork() returns 0 in the child
-    unsafe { aarch64_ret_to_user_tls(&frame, ttbr0, regs.tpidr_el0) }
+    frame
 }
 
+#[cfg(feature = "ktest")]
+azos_ktest::ktest! {
+    fn a64_seeded_entry_frame() {
+        use azos_arch_api::ArchPlatform;
+
+        let sp = 0x3f_ffff_f000;
+        let startup = sp + 0x10;
+        let seed = (sp + 0x80) | 1;
+        let mut regs = azos_sched::UserRegs::default();
+        azos_arch::ARCH.fork_regs_spawn_start(&mut regs, sp, startup, seed);
+        let frame = fork_return_frame(0x1000, &regs);
+        if (frame.regs[1], frame.regs[2], frame.sp_el0) != (startup, seed, sp) {
+            return Err("wrong x1, x2 or SP_EL0 in seeded entry frame");
+        }
+        Ok(())
+    }
+}
 
 fn print_trap(frame: &TrapFrame, what: &str) {
     azos_records::kwarn!();

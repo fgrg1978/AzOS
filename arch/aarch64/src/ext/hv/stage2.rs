@@ -360,8 +360,7 @@ impl<'a, M: TableMem> Stage2<'a, M> {
         if ipa >> self.cfg.ipa_bits != 0 { Err(S2Error::IpaOutOfRange) } else { Ok(()) }
     }
 
-    /// Map one leaf of `level_size(level)` bytes at `ipa` to `pa`, creating the
-    /// tables between. Refuses to touch an existing mapping.
+    /// One leaf at `ipa`. Missing tables are filled in. An existing mapping is refused.
     pub fn map_leaf(&mut self, ipa: u64, pa: u64, level: u8, a: S2Attrs) -> Result<(), S2Error> {
         // The encoder refuses level 0 and levels past 3; a leaf above the start
         // level is not reachable by the walk.
@@ -378,7 +377,10 @@ impl<'a, M: TableMem> Stage2<'a, M> {
         loop {
             let e = self.entry_pa(table, lvl, ipa);
             if lvl == level {
-                if desc_valid(self.mem.read(e)) {
+                let occupied = desc_valid(self.mem.read(e));
+                #[cfg(test)]
+                let occupied = occupied && !cfg!(feature = "s2-overlap-overwrite-canary");
+                if occupied {
                     return Err(S2Error::Overlap);
                 }
                 self.mem.write(e, leaf);
@@ -418,14 +420,18 @@ impl<'a, M: TableMem> Stage2<'a, M> {
         let mut at = ipa;
         for frame in frames {
             if frame & (frame_size - 1) != 0 {
+                self.rollback(ipa, at);
                 return Err(S2Error::Misaligned);
             }
             let mut off = 0;
             while off < frame_size {
-                self.map_page(at + off, frame + off, a)?;
+                if let Err(err) = self.map_page(at, frame + off, a) {
+                    self.rollback(ipa, at);
+                    return Err(err);
+                }
+                at += S2_PAGE;
                 off += S2_PAGE;
             }
-            at += frame_size;
         }
         Ok(())
     }
@@ -452,7 +458,10 @@ impl<'a, M: TableMem> Stage2<'a, M> {
                     break;
                 }
             }
-            self.map_leaf(i, p, level, a)?;
+            if let Err(err) = self.map_leaf(i, p, level, a) {
+                self.rollback(ipa, i);
+                return Err(err);
+            }
             let sz = level_size(level);
             i += sz;
             p += sz;
@@ -486,6 +495,20 @@ impl<'a, M: TableMem> Stage2<'a, M> {
 
     pub fn unmap_page(&mut self, ipa: u64) -> Result<u64, S2Error> {
         self.check_ipa(ipa)?;
+        if ipa % S2_PAGE != 0 {
+            return Err(S2Error::Misaligned);
+        }
+        self.remove_leaf(ipa, true).map(|(pa, _)| pa)
+    }
+
+    fn rollback(&mut self, mut ipa: u64, end: u64) {
+        while ipa < end {
+            let (_, size) = self.remove_leaf(ipa, false).expect("just installed this leaf");
+            ipa += size;
+        }
+    }
+
+    fn remove_leaf(&mut self, ipa: u64, page_only: bool) -> Result<(u64, u64), S2Error> {
         let mut table = self.root;
         let mut lvl = self.cfg.start_level();
         loop {
@@ -494,12 +517,12 @@ impl<'a, M: TableMem> Stage2<'a, M> {
             if !desc_valid(d) {
                 return Err(S2Error::NotMapped);
             }
-            if lvl == 3 {
-                self.mem.write(e, 0);
-                return Ok(desc_pa(d));
-            }
             if !desc_is_table(d, lvl) {
-                return Err(S2Error::Overlap); // inside a block: unmap the block whole
+                if page_only && lvl != 3 {
+                    return Err(S2Error::Overlap);
+                }
+                self.mem.write(e, 0);
+                return Ok((desc_pa(d), level_size(lvl)));
             }
             table = desc_pa(d);
             lvl += 1;

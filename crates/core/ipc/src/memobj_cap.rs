@@ -76,11 +76,14 @@ pub fn memobj_resolve_map(
         return Err(MemObjError::Purged);
     }
     let writable = if desc.perms == MemPerms::ReadWrite {
-        match table.get_op(cap, crate::cap::CapPerms::WRITE, op) {
-            Ok(_) => true,
-            // Canary `memobj-share-no-narrow-canary`: an attenuated capability maps as writable as the object is.
-            Err(CapError::MissingPerms) => cfg!(feature = "memobj-share-no-narrow-canary"),
-            Err(e) => return Err(MemObjError::Cap(e)),
+        let (_, rights, _) = table.peek_raw(cap.raw()).ok_or(CapError::Stale)?;
+        if rights.contains(crate::cap::CapPerms::WRITE) {
+            if crate::cap::degraded_active() {
+                return Err(MemObjError::Cap(CapError::Contained));
+            }
+            true
+        } else {
+            cfg!(feature = "memobj-share-no-narrow-canary")
         }
     } else {
         false
@@ -178,4 +181,31 @@ pub fn memobj_release_cap_op(
     let released = memobj_release_holder_ref(tid, r);
     table.delete(cap);
     released
+}
+
+#[cfg(test)]
+mod map_tests {
+    use super::*;
+    use crate::cap::{caveat, Cap, CapExt, CapPerms, Caveat, Caveats, Warrant};
+    use crate::cap_store;
+
+    #[test]
+    fn one_use_maps_once() {
+        let _g = crate::harness::serial();
+        let tid = 21;
+        install_host();
+        __memobj_reset_for_tests();
+        cap_store::reset(tid);
+        let r = memobj_create_spec(tid, 1, &MemSpec::anon(MemPerms::ReadWrite)).unwrap();
+        cap_store::with_table(tid, |t| {
+            for (access, writable) in [(CapPerms::RW, true), (CapPerms::READ, false)] {
+                let caveats = Caveats::NONE.with(Caveat::new(caveat::QUOTA, 1)).unwrap();
+                let h = t.grant_warranted(crate::cap::ty::SHM, access.union(CapPerms::MAP), r,
+                    CapExt::NONE, Warrant { caveats, ..Warrant::ROOT }).unwrap();
+                let resolve = || memobj_resolve_map(t, Cap::from_raw(h), azos_abi::invoke::MEMOBJ_ACQUIRE);
+                assert_eq!(resolve().map(|g| g.writable), Ok(writable));
+                assert_eq!(resolve().err(), Some(MemObjError::Cap(CapError::Revoked)));
+            }
+        }).unwrap();
+    }
 }

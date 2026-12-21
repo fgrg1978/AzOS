@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# arch-hal: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+arch/**	arch-hal
+kernel/src/entry/**	arch-hal
+kernel/src/trap/{fault,frame,kernel,mod}.rs	arch-hal
+kernel/src/main.rs	arch-hal
+kernel/linker-common.ld	arch-hal
+tools/lint/arch_layout*	arch-hal
+tools/lint/arch_cfg*	arch-hal
+tools/lint/trap*	arch-hal
+tools/lint/boot_seq*	arch-hal
+tools/lint/mmio_accessors*	arch-hal
+tools/lint/isa_neutral_names*	arch-hal
+tools/lint/mmio_*.tsv	arch-hal
+tests/host/arch-api-tests/**	arch-hal
+tests/host/arch-stub-tests/**	arch-hal
+tests/host/arch-tests/**	arch-hal
+tests/host/trap-tests/**	arch-hal
+tests/host/kaslr-tests/**	arch-hal
+tests/host/cfi-tests/**	arch-hal
+config/arch/**	arch-hal
+Documentation/hal.md	arch-hal
+kernel/src/boot/{early,isa,spin_patch,security,qos,qos_ktests}.rs	arch-hal
+tools/lint/elf_page_perms.py	arch-hal
+tools/lint/elf_relocs.py	arch-hal
+tools/gate/rows/arch-hal.{sh,tsv,d/**}	arch-hal
+tools/lint/areas/arch-hal/**	arch-hal

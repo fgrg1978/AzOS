@@ -85,7 +85,7 @@ impl Default for Record {
 
 pub static RECORD: Record = Record::new();
 
-/// Whether CR4.MCE is set after. Run once the IDT's #MC gate is on its own IST stack.
+/// Call after the #MC gate has its own IST stack. The bool is CR4.MCE as read back.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn enable_this_cpu() -> bool {
     if !has_mce(crate::firmware::platform::cpuid(1, 0).3) {
@@ -99,7 +99,7 @@ pub fn enable_this_cpu() -> bool {
     crate::mmu::cpu::read_cr4() & CR4_MCE != 0
 }
 
-/// `IA32_MCG_STATUS`, or 0 when the CPU lacks it. A read of an absent MSR is a #GP, which must not happen inside the #MC handler.
+/// `IA32_MCG_STATUS`, or 0 when the CPU has no MCA. A missing MSR raises #GP, and the #MC handler must not take one.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn mcg_status() -> u64 {
     if has_mcg_status(crate::firmware::platform::cpuid(1, 0).3) {

@@ -5,6 +5,10 @@
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 use azos_abi::syscall_nr::{SHM_ATTR_SWAPPABLE, SHM_ATTR_VOLATILE, SHM_CREATE_ATTR_SHIFT};
 use azos_idl::Cap;

@@ -1,27 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The region layout. Everything is an aligned little-endian 64-bit word.
-//!
-//! ```text
-//! word 0   magic "AZINSPCT"
-//! word 1   FORMAT_VERSION (low 32) | class (high 32)
-//! word 2   epoch (odd while the tree is being rebuilt)
-//! word 3   region bytes (low 32) | node capacity (high 32)
-//! word 4   node count (low 32) | value-word capacity (high 32)
-//! word 5   value words used (low 32)
-//! word 6   stamp: an opaque number the writer sets at each refresh
-//! word 7   padding to a 64-byte line
-//! then     node_cap nodes of 8 words, then word_cap value words
-//!
-//! node     word 0  seq (odd while its value is being written)
-//!          word 1  kind (8) | name length (8) | value words (16) | value offset (32)
-//!          word 2  first child (32) | next sibling (32); 0 = none
-//!          word 3  parent (32) | depth (32)
-//!          word 4-7 name, 32 bytes, NUL padded
-//! values   u64, i64: one word. String and bytes: a length word, then the
-//!          bytes. Histogram: one word per bucket.
-//! ```
-//! Node 0 is the root. It is never a child, so 0 doubles as "none".
+//! Aligned little-endian words. Header: magic `AZINSPCT`; version (low 32) | class (high 32); epoch, odd while the tree
+//! is rebuilt; region bytes | node capacity; node count | value-word capacity; value words used; an opaque stamp set at
+//! each refresh; pad to a 64-byte line. Then `node_cap` nodes of 8 words and `word_cap` value words.
+//! Node: seq (odd while its value is written); kind (8) | name length (8) | value words (16) | value offset (32); first
+//! child | next sibling (0 = none); parent | depth; name, 32 bytes, NUL-padded. u64 and i64 are one word; string and
+//! bytes are a length word, then the bytes; a histogram is one word per bucket. Node 0 is the root and is never a
+//! child, so 0 means none.
 
 /// Magic of every region.
 pub const MAGIC: u64 = u64::from_le_bytes(*b"AZINSPCT");
@@ -30,8 +15,7 @@ pub const FORMAT_VERSION: u32 = 2;
 
 pub(crate) const HEADER_WORDS: usize = 8;
 pub(crate) const NODE_WORDS: usize = 8;
-/// Value words the layout budgets per node when it divides a region between
-/// the node table and the value area.
+/// Value words budgeted per node when the region is split into the node table and the value area.
 const VALUE_WORDS_PER_NODE: usize = 8;
 
 pub(crate) const H_MAGIC: usize = 0;
@@ -56,8 +40,7 @@ pub const STR_MAX: usize = 160;
 pub const HIST_MAX: usize = 32;
 /// Deepest nesting below the root.
 pub const DEPTH_MAX: u32 = 8;
-/// Reads of a seq or epoch a reader makes before it reports
-/// [`Error::Contended`], and claims a writer makes before it does.
+/// Maximum attempts to read a stable value or epoch, or to claim a node for writing.
 pub const SPIN_MAX: u32 = 4096;
 
 /// Which region this is.
@@ -107,8 +90,7 @@ impl Kind {
     }
 }
 
-/// A node of one epoch. Ids are indexes into the node table and mean
-/// nothing after a rebuild.
+/// An index into one epoch's node table. It means nothing after a rebuild.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NodeId(pub u32);
 
@@ -130,13 +112,9 @@ pub enum Error {
     WrongClass { found: u32 },
     /// The header or a node contradicts the layout.
     Corrupt,
-    /// A seq stayed odd for [`SPIN_MAX`] reads: a writer is mid-write (or was
-    /// preempted there). Try again.
+    /// A reader or writer exhausted [`SPIN_MAX`] attempts under contention.
     Contended,
-    /// The tree was rebuilt since the reader opened it: [`Reader::refresh`],
-    /// look the node up again.
-    ///
-    /// [`Reader::refresh`]: crate::Reader::refresh
+    /// The tree was rebuilt since the reader opened it. Call [`crate::Reader::refresh`] and look the node up again.
     Restructured,
     /// The node table or the value area is full.
     NoSpace,
@@ -146,8 +124,7 @@ pub enum Error {
     Duplicate,
     /// Deeper than [`DEPTH_MAX`].
     TooDeep,
-    /// A string or bytes capacity over [`STR_MAX`], or a histogram of 0 or over
-    /// [`HIST_MAX`] buckets.
+    /// A string or bytes capacity over [`STR_MAX`], or a histogram of 0 or over [`HIST_MAX`] buckets.
     BadSize,
     /// The id names no node of this epoch.
     BadNode,

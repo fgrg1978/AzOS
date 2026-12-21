@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! On-disk structures of an azvol volume: constants, geometry, superblock,
-//! inode record, extent and index entries, node header. Everything is
-//! little-endian and fixed-offset; `decode` functions validate and return
-//! [`Error::Corrupt`] instead of trusting a field.
-//!
-//! The byte-level description lives in the module doc of [`super`]; the
-//! offsets here and in `tools/image/mkazvol.py` are the two implementations that
-//! must agree (`tests/host/fs-tests/src/azvol_format.rs` cross-checks them).
+//! On-disk azvol structures, little-endian at fixed offsets.
+//! [`Extent::decode`] and [`IndexEnt::decode`] unpack entries. The engine validates the tree when it loads it.
 
 use super::crc32c::crc32c_update;
 use super::Error;
@@ -19,22 +13,19 @@ pub const BS: u64 = BLOCK_SIZE as u64;
 pub const MAGIC: [u8; 8] = *b"AZVOLUME";
 pub const VERSION: u32 = 1;
 
-/// Superblock copy A and B. Far enough apart that one damaged flash page or
-/// erase block does not take both.
+/// Block numbers of the two superblock copies.
 pub const SB_SLOTS: [u64; 2] = [0, 64];
-/// Blocks `[0, RESERVED_BLOCKS)` hold the two superblocks and nothing the
-/// allocator may touch (room for boot code or a key header later).
+/// `[0, RESERVED_BLOCKS)` holds the superblocks. The allocator must leave it alone.
+/// The spare room is for boot code or a key header.
 pub const RESERVED_BLOCKS: u64 = 128;
 
 /// A bitmap block carries `BLOCK_SIZE - 4` bytes of bits and a crc32c trailer.
 pub const BITMAP_PAYLOAD: usize = BLOCK_SIZE - 4;
 pub const BITMAP_BITS_PER_BLOCK: u64 = (BITMAP_PAYLOAD as u64) * 8;
-/// One u32 crc32c per volume block, 1024 per csum-table block.
+/// One crc32c per volume block.
 pub const CSUMS_PER_BLOCK: u64 = BS / 4;
-/// A sealed volume's table entry per volume block: the 16-byte Poly1305 tag
-/// and the 8-byte write sequence number the nonce is built from
-/// ([`super::seal`]), 170 per table block (the last 16 bytes of a table
-/// block are zero).
+/// Sealed table entry: a 16-byte Poly1305 tag and the 8-byte write sequence the nonce is built from.
+/// 170 fit in a table block; the last 16 bytes stay zero.
 pub const SEAL_ENTRY_SIZE: usize = 24;
 pub const SEALS_PER_BLOCK: u64 = BS / SEAL_ENTRY_SIZE as u64;
 
@@ -50,22 +41,16 @@ pub const NODE_CAP: usize = (BLOCK_SIZE - NODE_HDR) / ENTRY_SIZE;
 pub const MAX_LEVEL: u8 = 3;
 pub const NODE_MAGIC: u32 = 0x4E58_5A41; // "AZXN"
 
-/// Extent flags this implementation understands. Anything else is refused
-/// on read. There is no "sealed" flag (a volume is sealed or not, see
-/// [`super::seal`]) and no "shared" bit: whether a snapshot still names a
-/// block follows from the extent's generation and the retained generations
-/// (see [`super::snap`]).
+/// Extent flags this build accepts; any other bit is refused on read.
+/// No sealed flag, because sealing is per volume, and no shared bit.
+/// Whether a snapshot names a block follows from the extent generation and the retained generations.
 pub const EXT_KNOWN_FLAGS: u32 = 0;
 
-/// Superblock incompat bit: the snapshot table and the dead list are in use.
-/// Set exactly when either record is non-empty, so a volume without
-/// snapshots stays readable by an implementation that has none. (A sealed
-/// volume needs no bit: `key_alg != 0` is itself refused by an
-/// implementation without that algorithm.)
+/// Set exactly when the snapshot table or the dead list is non-empty.
+/// A volume with neither stays readable by a build that has no snapshots.
+/// Sealing needs no bit: `key_alg != 0` is refused by a build without that algorithm.
 pub const INCOMPAT_SNAPSHOTS: u32 = 1;
-/// `ino` of the snapshot-table file and of the dead-list file in their
-/// superblock records (and as the owner of their tree nodes). Both are
-/// outside the inode number space.
+/// Owner id of the snapshot-table file, and of its tree nodes. Outside the inode number space, as is [`DEAD_OWNER`].
 pub const SNAP_OWNER: u64 = u64::MAX;
 pub const DEAD_OWNER: u64 = u64::MAX - 1;
 
@@ -105,18 +90,15 @@ fn div_ceil(a: u64, b: u64) -> u64 {
     a / b + (a % b != 0) as u64
 }
 
-/// Where the static regions of a volume of `block_count` blocks lie. Derived
-/// from the block count and whether the volume is sealed; the superblock
-/// stores the values too and the mount refuses a superblock whose copies
-/// disagree with the derivation.
+/// Where the static regions of a `block_count`-block volume lie.
+/// Derived from the block count and the sealed flag. Mount refuses a superblock that disagrees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Geometry {
     pub block_count: u64,
     pub bitmap_start: u64,
     pub bitmap_blocks: u64,
     pub csum_start: u64,
-    /// Blocks of the per-block table: crc32c values (4 bytes a block), or on
-    /// a sealed volume the tag and sequence entries (24 bytes a block).
+    /// Length in blocks of the checksum table or, on a sealed volume, the tag and sequence table.
     pub csum_blocks: u64,
     pub data_start: u64,
     /// The table holds AEAD entries ([`SEAL_ENTRY_SIZE`]) instead of crc32c.
@@ -124,17 +106,15 @@ pub struct Geometry {
 }
 
 impl Geometry {
-    /// Smallest volume: static regions plus room for the root, the inode
-    /// table and a few files.
+    /// Room past the static regions for the root, the inode table and a few files.
     pub const MIN_DATA_BLOCKS: u64 = 16;
 
-    /// The layout of a plain (unsealed) volume.
+    /// Layout of an unsealed volume.
     pub fn new(block_count: u64) -> Option<Geometry> {
         Geometry::for_volume(block_count, false)
     }
 
-    /// A sealed volume's block number is a 32-bit nonce field, so it holds
-    /// fewer than 2^32 blocks (16 TiB).
+    /// A sealed block number is a 32-bit nonce field, so the volume stays below 2^32 blocks (16 TiB).
     pub fn for_volume(block_count: u64, sealed: bool) -> Option<Geometry> {
         if block_count > (1 << 40) || (sealed && block_count > u32::MAX as u64) {
             return None;
@@ -151,8 +131,7 @@ impl Geometry {
         Some(Geometry { block_count, bitmap_start, bitmap_blocks, csum_start, csum_blocks, data_start, sealed })
     }
 
-    /// Table block (index from `csum_start`) and byte offset of volume block
-    /// `blk`'s entry.
+    /// Table-block index from `csum_start`, and the byte offset of block `blk`'s entry.
     pub fn table_loc(&self, blk: u64) -> (u64, usize) {
         if self.sealed {
             (blk / SEALS_PER_BLOCK, (blk % SEALS_PER_BLOCK) as usize * SEAL_ENTRY_SIZE)
@@ -184,14 +163,9 @@ impl Kind {
     }
 }
 
-/// One mapping of `nblocks` file blocks starting at `file_blk` to the same
-/// number of volume blocks starting at `disk_blk`. 32 bytes on disk.
-///
-/// `gen` is the commit generation that wrote the data. It is what tells a
-/// block written in the open transaction (safe to overwrite in place: no
-/// committed tree names it) from a committed one (copy on write). On a
-/// sealed volume the generation is also the high part of the block's write
-/// sequence number, the nonce component ([`super::seal::seq`]).
+/// Maps `nblocks` consecutive file blocks at `file_blk` to volume blocks at `disk_blk`.
+/// Blocks written in the open transaction may be overwritten in place. Committed extents use copy-on-write.
+/// On a sealed volume, [`super::seal::seq`] combines the writing generation `gen` with a counter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Extent {
     pub file_blk: u64,
@@ -227,9 +201,8 @@ impl Extent {
     }
 }
 
-/// Entry of an index node: `child` is a node block of the level below, whose
-/// first extent starts at file block `key`. `child_gen` must equal the
-/// child's own header generation (a stale or misdirected node is refused).
+/// Index entry: `child` is the lower node whose first extent starts at file block `key`.
+/// `child_gen` must equal that node's header generation, so a stale or misdirected node is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IndexEnt {
     pub key: u64,
@@ -310,8 +283,7 @@ pub struct InodeDisk {
 }
 
 impl InodeDisk {
-    /// The record of an auxiliary file (`ino` = [`SNAP_OWNER`] or
-    /// [`DEAD_OWNER`]) with no content.
+    /// Record of an auxiliary file with no content (`ino` is [`SNAP_OWNER`] or [`DEAD_OWNER`]).
     pub fn empty_aux(ino: u64) -> InodeDisk {
         InodeDisk {
             ino,
@@ -381,7 +353,7 @@ impl InodeDisk {
     }
 }
 
-/// Offsets inside the superblock block, for readers outside this module.
+/// Byte offsets in the superblock block.
 pub mod sbo {
     pub const MAGIC: usize = 0;
     pub const VERSION: usize = 8;
@@ -428,18 +400,16 @@ pub struct Superblock {
     /// Set bits in the free-space map once the commit is complete.
     pub used_blocks: u64,
     pub created_ns: u64,
-    /// Key slot: `key_alg == 0` means "not sealed", all three fields zero;
-    /// [`super::seal::ALG_CHACHA20_POLY1305`] means every data-area block is
-    /// sealed, `key_id` identifies the volume key (derived from it, see
-    /// [`super::seal`]) and `wrapped_key` is reserved for per-user wrapped
-    /// copies (must be zero for now).
+    /// `key_alg == 0` means unsealed, and the key fields are zero.
+    /// [`super::seal::ALG_CHACHA20_POLY1305`] seals every data-area block.
+    /// `key_id` identifies the volume key (it is derived from that key).
+    /// `wrapped_key` is reserved for per-user copies and must be zero.
     pub key_alg: u32,
     pub key_id: [u8; 16],
     pub wrapped_key: [u8; 40],
     /// The inode table is a file; its record lives here.
     pub itable: InodeDisk,
-    /// The snapshot table and the dead list are files too ([`super::snap`]);
-    /// an empty one ([`InodeDisk::empty_aux`]) is stored as zeros.
+    /// Snapshot table and dead list, also files. An empty one is stored as zeros.
     pub snaptab: InodeDisk,
     pub deadlist: InodeDisk,
 }
@@ -482,8 +452,8 @@ impl Superblock {
         wr32(out, sbo::CRC, crc);
     }
 
-    /// Validate and parse one copy. Errors distinguish "not an azvol block"
-    /// (`BadMagic`) from "an azvol block that does not check out".
+    /// Validate one copy. `BadMagic` means this is not an azvol block.
+    /// Any other error means an azvol block that does not check out.
     pub fn decode(b: &[u8]) -> Result<Superblock, Error> {
         if b[..8] != MAGIC {
             return Err(Error::BadMagic);

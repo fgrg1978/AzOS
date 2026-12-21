@@ -8,6 +8,10 @@
   rename_tests.py --apply TSV         rename each `old` to `new`: its definition and every
                                       whole-word mention in a tracked text file (the gate's
                                       filters, tools/test/mutants.tsv, docs, comments)
+  rename_tests.py --apply TSV --area AREA
+                                      rewrite only the files MAINTAINERS.tsv gives to AREA; every
+                                      other file the rename would touch is listed as
+                                      `path: old -> new` and left alone, for its owner
   rename_tests.py --self-test         canaries on a fixture tree
 
 A proposal keeps the first words that carry meaning (articles, auxiliaries and
@@ -31,6 +35,9 @@ import tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
 import test_names  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lint"))
+import maintainers_lint  # noqa: E402
 
 ROOT = azos_tools.ROOT
 STOP = set("""a an the of to is are be been being its it that this these those and by for on in at as with
@@ -157,7 +164,13 @@ def read_rows(path):
     return rows
 
 
-def do_apply(root, tsv):
+def area_files(root, area):
+    rules = maintainers_lint.read_table(os.path.join(root, maintainers_lint.TABLE))
+    owner = maintainers_lint.judge(maintainers_lint.tracked(root), rules)[2]
+    return {p for p, a in owner.items() if a == area}
+
+
+def do_apply(root, tsv, area=None):
     rows = read_rows(tsv)
     tests = test_names.scan(root)
     errs, mapping, defs = [], {}, {}
@@ -198,9 +211,13 @@ def do_apply(root, tsv):
         return 1
     rx = re.compile(r"\b(" + "|".join(re.escape(o) for o in sorted(mapping, key=len, reverse=True)) + r")\b")
     changed = 0
+    mine = area_files(root, area) if area else None
     for p, t in texts.items():
         n = rx.sub(lambda m: mapping[m.group(1)], t)
-        if n != t:
+        if n != t and mine is not None and p not in mine:
+            for o in sorted({m.group(1) for m in rx.finditer(t)}):
+                print("rename_tests: %s: %s -> %s" % (p, o, mapping[o]))
+        elif n != t:
             with open(os.path.join(root, p), "w", encoding="utf-8") as f:
                 f.write(n)
             changed += 1
@@ -262,6 +279,17 @@ def _self_test():
         expect("references %r" % g, g == "row t bytes_of_a_dying_writer\nrow t %sx\n" % long1)
         with open(os.path.join(d, "t/src/lib.rs")) as f:
             expect("definition", "fn bytes_of_a_dying_writer()" in f.read())
+        put("MAINTAINERS.tsv", "t/**\tmine\n*\tother\n")
+        put("g.sh", "row t %s\n" % long1)
+        put("t/src/lib.rs", "#[test]\nfn %s() {}\n" % long1)
+        with open(tsv, "w") as f:
+            f.write("t/src/lib.rs\t2\t%s\tbytes_of_a_dying_writer\n" % long1)
+        subprocess.run(["git", "-C", d, "add", "-A"], check=True)
+        expect("area apply", do_apply(d, tsv, "mine") == 0)
+        with open(os.path.join(d, "t/src/lib.rs")) as f:
+            expect("canary: an own file is not rewritten", "fn bytes_of_a_dying_writer()" in f.read())
+        with open(os.path.join(d, "g.sh")) as f:
+            expect("canary: another area's file is rewritten", f.read() == "row t %s\n" % long1)
         put("t/src/lib.rs", "#[test]\nfn %s() {}\n#[test]\nfn writer_gone() {}\n" % long1)
         with open(tsv, "w") as f:
             f.write("t/src/lib.rs\t2\t%s\twriter_gone\n" % long1)
@@ -283,6 +311,8 @@ def main(argv):
         return do_propose(ROOT, argv[1:])
     if len(argv) == 2 and argv[0] == "--apply":
         return do_apply(ROOT, argv[1])
+    if len(argv) == 4 and argv[0] == "--apply" and argv[2] == "--area":
+        return do_apply(ROOT, argv[1], argv[3])
     print(__doc__)
     return 2
 

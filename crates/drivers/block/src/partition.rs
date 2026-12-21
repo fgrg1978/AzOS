@@ -1,60 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Partition table parser (MBR and GPT) and the table the kernel publishes.
-//!
-//! A capability names one partition: badge `n + 1` is partition `n`, and the
-//! holder names sectors relative to it ([`resolve`] adds the start). No
-//! capability names the whole medium.
-//!
-//! The medium is attacker-writable, so every field is checked and a table that
-//! is present but wrong publishes nothing: a capability to "partition 1" must
-//! not change meaning because a neighbour was malformed.
-//!
-//! * No `0x55AA`, or LBA 0 is a FAT boot sector (superfloppy) → [`Scheme::None`].
-//! * A classic MBR: four entries, status `0x00`/`0x80`, inside the medium,
-//!   starting past LBA 0, not overlapping. Any other status byte is boot code.
-//!   Extended partitions (`0x05`/`0x0F`/`0x85`) are not walked.
-//! * A protective MBR (`0xEE`) → GPT at LBA 1: signature, header size and CRC,
-//!   `my_lba == 1`, usable range, entry size 128..=512 and a multiple of 8, at
-//!   most [`GPT_MAX_ENTRIES`], entry-array CRC, every used entry inside the
-//!   usable range, no overlaps.
-//! * More than [`MAX_PARTS`] used entries is refused, not truncated.
-//!
-//! An MBR type `0x82` or the Linux swap GPT GUID is the swap area.
-//! [`claim_swap`] takes the first; afterwards [`partition`] (and so
-//! [`contains`] and [`resolve`]) no longer names it, while [`extent`] still
-//! does. Its index stays reserved.
-//!
-//! On GPT the kernel's records live in a partition of type [`GPT_RECORDS_GUID`]
-//! (653ED7AA-51CA-43D8-9AF7-54775962C612). [`partition`] never names it;
-//! [`extent`] and [`records`] do. Two of them refuse the whole table
-//! ([`PartError::TwoRecords`]). Records are written only after [`verify_backup`]
-//! matches the backup header and array to the primary; a stale backup still
-//! publishes the other partitions.
-//!
-//! The decoder is `azos_drv_api::partition`; this file adds the published table.
+//! Partition badge `n + 1` names relative sectors of partition `n`. Reject invalid or oversized tables whole to keep indices stable.
+//! Keep swap and records reserved. A stale backup GPT blocks records writes but leaves ordinary partitions published.
 
 pub use azos_drv_api::partition::*;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-// Written once, at boot, before any task holds a disk capability. Atomics,
-// no lock; `COUNT` is stored last with `Release`, so a reader that sees `n`
-// partitions sees their bounds.
+// At boot, before issuing disk capabilities, fill bounds with atomics and publish COUNT last with Release.
+// Readers acquire COUNT before using the bounds.
 
 static STARTS: [AtomicU64; MAX_PARTS] = [const { AtomicU64::new(0) }; MAX_PARTS];
 static LENS: [AtomicU64; MAX_PARTS] = [const { AtomicU64::new(0) }; MAX_PARTS];
 static COUNT: AtomicU32 = AtomicU32::new(0);
-/// Index of the swap partition plus one; 0 for none.
+/// Swap partition index plus one. Zero means none.
 static SWAP_AT: AtomicU32 = AtomicU32::new(0);
-/// Index of the records partition plus one; 0 for none.
+/// Records partition index plus one. Zero means none.
 static RECORDS_AT: AtomicU32 = AtomicU32::new(0);
-/// Set by [`claim_swap`]: the swap partition is the kernel's.
+/// Once claimed at boot, the swap partition is reserved to the kernel.
 static SWAP_CLAIMED: AtomicBool = AtomicBool::new(false);
 static PUBLISHED: AtomicBool = AtomicBool::new(false);
 
-/// Publish `t`. Only the first call takes effect, so "partition n" cannot
-/// change meaning under a holder. Returns whether this call published.
+/// Publish only once so a partition index cannot change meaning under a holder.
 pub fn publish(t: &Table) -> bool {
     if PUBLISHED.swap(true, Ordering::AcqRel) {
         return false;
@@ -69,9 +36,7 @@ pub fn publish(t: &Table) -> bool {
     true
 }
 
-/// Take the swap partition for the kernel, as `(start, sectors)`. `None` when
-/// there is none or it was taken. Call at boot, before any disk capability:
-/// afterwards [`partition`] is `None` for that index.
+/// Claim swap at boot before any disk capability; the claimed index is no longer visible through [`partition`].
 pub fn claim_swap() -> Option<(u64, u64)> {
     let n = COUNT.load(Ordering::Acquire);
     let at = SWAP_AT.load(Ordering::Relaxed);
@@ -82,9 +47,7 @@ pub fn claim_swap() -> Option<(u64, u64)> {
     Some((STARTS[i].load(Ordering::Relaxed), LENS[i].load(Ordering::Relaxed)))
 }
 
-/// Partition `index` as `(start, sectors)`. `None` for a claimed swap
-/// partition and always for the records partition: this is what capabilities,
-/// disk syscalls and the filesystem scan see.
+/// Return `(start, sectors)`, excluding claimed swap and records partitions.
 pub fn partition(index: u32) -> Option<(u64, u64)> {
     if SWAP_CLAIMED.load(Ordering::Acquire) && index + 1 == SWAP_AT.load(Ordering::Relaxed) {
         return None;
@@ -95,16 +58,14 @@ pub fn partition(index: u32) -> Option<(u64, u64)> {
     extent(index)
 }
 
-/// The records partition as `(index, start, sectors)`, or `None`. [`partition`]
-/// never names it.
+/// Return `(index, start, sectors)` or `None`. The regular [`partition`] lookup excludes records.
 pub fn records() -> Option<(u32, u64, u64)> {
     let at = RECORDS_AT.load(Ordering::Acquire);
     let (start, sectors) = extent(at.checked_sub(1)?)?;
     Some((at - 1, start, sectors))
 }
 
-/// Partition `index` as `(start, sectors)`, whoever owns it, claimed swap
-/// included. Accounting of the medium must not treat that partition as free.
+/// Return `(start, sectors)` even for claimed swap, which accounting must not treat as free.
 pub fn extent(index: u32) -> Option<(u64, u64)> {
     let n = COUNT.load(Ordering::Acquire);
     if index >= n {
@@ -114,15 +75,13 @@ pub fn extent(index: u32) -> Option<(u64, u64)> {
     Some((STARTS[i].load(Ordering::Relaxed), LENS[i].load(Ordering::Relaxed)))
 }
 
-/// How many partitions were published (0 before [`publish`]).
+/// Number of published partitions, with zero before [`publish`].
 pub fn count() -> u32 {
     COUNT.load(Ordering::Acquire)
 }
 
-/// Is `[lba, lba + max(count, 1))` inside partition `index`?
-///
-/// A zero count is one sector, so a request cannot name a sector outside the
-/// partition by asking for nothing. The syscall rejects a zero count itself.
+/// Check one sector even when count is zero so an empty request cannot name an outside sector.
+/// The syscall itself rejects zero-count I/O.
 pub fn contains(index: u32, lba: u64, count: u64) -> bool {
     let (start, len) = match partition(index) {
         Some(p) => p,
@@ -136,13 +95,8 @@ pub fn contains(index: u32, lba: u64, count: u64) -> bool {
     lba >= start && end <= start + len
 }
 
-/// Absolute LBA of relative sector `rel` of partition `index`, if
-/// `[rel, rel + max(count, 1))` lies inside it.
-///
-/// A partition capability names sectors relative to the partition: the kernel
-/// adds the start. `rel` 0 is the first sector. A run reaching `len`, or one
-/// whose end overflows, is `None`. A zero count is one sector, as in
-/// [`contains`].
+/// Return an absolute LBA by adding the partition start to `rel` if [rel, rel + max(count, 1)) fits.
+/// Overflow returns `None`.
 pub fn resolve(index: u32, rel: u64, count: u64) -> Option<u64> {
     let (start, len) = partition(index)?;
     let end = rel.checked_add(count.max(1))?;
@@ -153,7 +107,6 @@ pub fn resolve(index: u32, rel: u64, count: u64) -> Option<u64> {
     Some(start + rel)
 }
 
-/// Host tests only: forget the published table.
 #[cfg(not(target_os = "none"))]
 pub fn reset_for_tests() {
     COUNT.store(0, Ordering::Release);

@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Tools of this area: role, TAB, entry, TAB, state, TAB, why (tools/lint/tools_layout.py).
+lint	check_livepatch_layout.py	placed	-
+image	azpkg.py	placed	-
+image	azpkg_licences.txt	placed	-
+image	ota_delta.py	placed	-
+sign	corrupt_sig.py	placed	-
+sign	gen_config_sig.py	placed	-
+sign	sign_ota.py	placed	-
+sign	test_sign_ota_epoch.py	placed	-
+dev	ota_send.py	placed	-
+image	mk_ucode.py	incoming	-

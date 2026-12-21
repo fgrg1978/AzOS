@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! FEAT_S1PIE: UXN (54), PXN (53), DBM (51), AP\[1\] (6) index `PIR_EL1` / `PIRE0_EL1`.
-//! DBM is set on every writable leaf (`mmu::WRITE_DBM`) and `TCR_EL1.HD` stays clear, so the same word is valid with PIE off. Bit 7 is never set on a writable index this code builds.
+//! FEAT_S1PIE. UXN (54), PXN (53), DBM (51) and AP\[1\] (6) select the `PIR_EL1` / `PIRE0_EL1` nibble.
+//! Writable leaves set DBM (`mmu::WRITE_DBM`) and `TCR_EL1.HD` stays clear, so the same word is valid with PIE off.
+//! Bit 7 stays clear on every writable index this code builds.
 
 use super::pte_fmt::{AP_EL0, AP_RO, DBM, PXN, UXN};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -75,7 +76,7 @@ pub const fn produced(i: usize) -> bool {
     (uxn && !user) || (pxn && user)
 }
 
-/// Writable exactly when DBM is set. [`direct`] reads this to derive the registers.
+/// Writable when DBM is set, read-only when it is clear. [`direct`] reads that word to fill the registers.
 pub const fn index_leaf(i: usize) -> u64 {
     let mut w = 0;
     let mut k = 0;
@@ -172,7 +173,7 @@ pub const fn indirect(word: u64, pir: u64, pire0: u64, ndirty_removes_write: boo
     Some(Access { el1, el0 })
 }
 
-/// PXN set; UXN, DBM, AP\[1\], AP\[2\] clear. With PIE off the same word is kernel RW that EL0 may execute, and that window runs no EL0.
+/// PXN set. UXN, DBM, AP\[1\] and AP\[2\] clear. With PIE off that word is kernel RW which EL0 may execute. The window that uses it runs no EL0.
 pub const fn gcs_leaf(rw: u64) -> u64 {
     (rw & !(UXN | DBM | AP_EL0 | AP_RO)) | PXN
 }

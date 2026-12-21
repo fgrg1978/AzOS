@@ -163,7 +163,7 @@ pub fn canary_park_aba() {
 /// The `kmutex-park-aba` window's bound, in spin iterations.
 const CANARY_WINDOW_SPINS: u32 = 1 << 27;
 
-#[allow(clippy::declare_interior_mutable_const)]
+#[allow(clippy::declare_interior_mutable_const, reason = "the constant is only an array initializer: every use makes a fresh value")]
 const GEN_INIT: AtomicU32 = AtomicU32::new(0);
 /// Per-bucket wake generation, bumped before every wake of [`PARK`]
 /// ([`wake_bucket`]). A sleeper parks only while both its word and the
@@ -181,11 +181,11 @@ fn wake_bucket(b: usize) {
     PARK[b].wake_all();
 }
 
-#[allow(clippy::declare_interior_mutable_const)]
+#[allow(clippy::declare_interior_mutable_const, reason = "the constant is only an array initializer: every use makes a fresh value")]
 const PARK_INIT: WaitQueue = WaitQueue::new();
 /// Where contended tasks sleep, hashed by mutex address.
 static PARK: [WaitQueue; PARK_BUCKETS] = [PARK_INIT; PARK_BUCKETS];
-#[allow(clippy::declare_interior_mutable_const)]
+#[allow(clippy::declare_interior_mutable_const, reason = "the constant is only an array initializer: every use makes a fresh value")]
 const GRAPH_LOCK_INIT: SpinLock<()> = SpinLock::new(());
 /// Serialises the graph's owner record against the owner's slow unlock
 /// (module doc, graph protocol).

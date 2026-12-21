@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Bytes of a `.azpkg` file, and the message the author signs.
+//! Bytes of a `.azpkg`, and the message the author signs.
 //!
 //! ```text
 //! offset size
@@ -15,19 +15,8 @@
 //!     24  key_len | sig_len | meta_len | rows_len | images_len
 //! ```
 //!
-//! Every length is checked against the bytes present, and nothing may follow
-//! the last image. Key and signature lengths are fields, so a new [`SigAlg`]
-//! (`azos_crypto::sig`, the registry every signed format shares) needs no new
-//! container. A key is named by [`key_id`], 32 bytes for every algorithm. The
-//! device accepts only [`SigAlg::CONFIGURED`].
-//!
-//! The signature covers a 78-byte message ([`message`]), not the file: domain
-//! tag, algorithm, SHA-256 of the metadata, SHA-256 of the rows. Each image
-//! is bound by the hash and size in the metadata, so the signature is checked
-//! before a megabyte is hashed. The algorithm is inside the message, which
-//! stops a signature being replayed under another id. The domain tag keeps
-//! the same key's firmware manifests and topologies from verifying as a
-//! package.
+//! Nothing follows the last image. Key and signature lengths are fields, so a new [`SigAlg`] needs no new container.
+//! The signature covers [`message`], not the file. Metadata hashes bind the images, so the signature is checked first.
 
 use azos_crypto::sha256::{sha256, Sha256};
 
@@ -35,11 +24,11 @@ use azos_crypto::sha256::{sha256, Sha256};
 pub const MAGIC: [u8; 4] = *b"AZPK";
 /// Format major. Readers here know 1.
 pub const FORMAT: u16 = 1;
-/// Format minor. Nothing has been added on top of major 1.
+/// Format minor. Major 1 has no added fields.
 pub const FORMAT_MINOR: u16 = 0;
 /// Fixed header, through the byte before the key.
 pub const HEADER_LEN: usize = 24;
-/// Domain-separation tag inside the signed message.
+/// Domain-separation tag, so this key's other signed formats do not verify as a package.
 pub const DOMAIN: [u8; 12] = *b"azos-pkg-v1\0";
 /// Signed-message length: tag, algorithm, two SHA-256 digests.
 pub const MESSAGE_LEN: usize = DOMAIN.len() + 2 + 32 + 32;
@@ -59,9 +48,7 @@ pub enum ParseError {
     Magic,
     /// A container format this reader does not know.
     Format(u16),
-    /// A length is past its ceiling (`PKG_MAX_KB`, `PKG_META_MAX_KB`,
-    /// [`KEY_LEN_MAX`], [`SIG_LEN_MAX`]) or the declared parts do not add up
-    /// to the file.
+    /// A length past its ceiling, or declared parts that do not add up to the file.
     Length,
 }
 
@@ -78,17 +65,13 @@ pub struct Package<'a> {
     pub meta: &'a [u8],
     /// The rows text.
     pub rows: &'a [u8],
-    /// The images, back to back: all of them for a package from
-    /// [`Package::parse`], whatever followed the rows for one from
-    /// [`Package::parse_head`].
+    /// All bytes supplied after the rows. [`Package::parse`] checks their length against `images_len`.
     pub images: &'a [u8],
     /// The length of the images the header declares.
     pub images_len: usize,
 }
 
-/// The [`SigAlg`] `alg_id` names, when it is [`SigAlg::CONFIGURED`] and `key`
-/// and `sig` have that algorithm's lengths. Packages and indexes both go
-/// through here.
+/// The configured algorithm if `alg_id` names it and the key and signature lengths match.
 pub fn accepted_alg(alg_id: u16, key: &[u8], sig: &[u8]) -> Option<SigAlg> {
     let a = SigAlg::accepted(alg_id)?;
     (key.len() == a.key_len() && sig.len() == a.sig_len()).then_some(a)
@@ -103,8 +86,7 @@ pub(crate) fn le32(b: &[u8], at: usize) -> usize {
 }
 
 impl<'a> Package<'a> {
-    /// Split `bytes` on the lengths the header declares. The parts are still
-    /// the author's claims. The file must be complete, with nothing after it.
+    /// Split on the header lengths. Parts are still the author's claims; nothing may follow.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, ParseError> {
         let p = Self::parse_head(bytes)?;
         if (p.images.len()) != p.images_len {
@@ -113,10 +95,8 @@ impl<'a> Package<'a> {
         Ok(p)
     }
 
-    /// [`parse`](Self::parse) of a file read only through the rows. Images may
-    /// be missing or partial. The signature covers only the head, so the
-    /// installer can admit a package, or list what is staged, from a few
-    /// kilobytes.
+    /// Parse through the rows for head verification. Images may be absent or partial.
+    /// [`message`] covers the algorithm and the metadata and row digests. The metadata binds each image.
     pub fn parse_head(bytes: &'a [u8]) -> Result<Self, ParseError> {
         if bytes.len() < HEADER_LEN {
             return Err(ParseError::Short);
@@ -131,8 +111,7 @@ impl<'a> Package<'a> {
         let (alg_id, key_len, sig_len) = (le16(bytes, 6) as u16, le16(bytes, 8), le16(bytes, 10));
         let (meta_len, rows_len, images_len) = (le32(bytes, 12), le32(bytes, 16), le32(bytes, 20));
         let meta_max = azos_limits::PKG_META_MAX_KB as usize * 1024;
-        // Each length is below 2^32, so the sum of five fits a u64 and cannot
-        // wrap on a 32-bit usize host either.
+        // Each length is below 2^32, so the sum fits a u64 on a 32-bit host too.
         let total = HEADER_LEN as u64
             + key_len as u64
             + sig_len as u64
@@ -172,8 +151,7 @@ impl<'a> Package<'a> {
         message(self.alg_id, self.meta, self.rows)
     }
 
-    /// SHA-256 of the signed message followed by the author's key id. The same
-    /// bytes under another key are a different package.
+    /// SHA-256 of the signed message and the author's key id, so another key is another package.
     pub fn id(&self) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(&self.message());
@@ -182,8 +160,8 @@ impl<'a> Package<'a> {
     }
 }
 
-/// The message an author signs: [`DOMAIN`], the algorithm id (2 bytes LE),
-/// `sha256(meta)`, `sha256(rows)`. `tools/image/azpkg.py` builds the same bytes.
+/// Signed bytes: [`DOMAIN`], algorithm id (2 LE), `sha256(meta)`, `sha256(rows)`.
+/// The algorithm sits inside the message, so a signature cannot be replayed under another id.
 pub fn message(alg_id: u16, meta: &[u8], rows: &[u8]) -> [u8; MESSAGE_LEN] {
     let mut m = [0u8; MESSAGE_LEN];
     m[..12].copy_from_slice(&DOMAIN);

@@ -45,7 +45,7 @@ fn exits() -> Vec<Exit> {
 }
 
 #[test]
-fn every_return_to_ring3_clears_cpu_buffers_last() {
+fn ring3_returns_clear_buffers_last() {
     let all = exits();
     let checked: Vec<&Exit> = all.iter().filter(|e| !RING0_ONLY.contains(&e.label.as_str())).collect();
     let ist = checked.iter().find(|e| e.label == "ist_common").expect("ist_common exit not found");

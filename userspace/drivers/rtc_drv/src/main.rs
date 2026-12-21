@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Ring-3 RTC driver: the ring-3 host of `crates/drivers/rtc` (Kconfig
-//! `DRV_RTC_PLACEMENT = ring3`). Its row grants the chip's registers, the
-//! `rtc` endpoint (`READ`: serving) and the public introspection region it
-//! finds the chip's handle in. It serves the `RtcChip` interface to the
-//! kernel's RTC host, over the host the contract test runs. A missing chip
-//! ends it (exit 1) and the component manager restarts it.
+//! Ring-3 RTC driver (Kconfig `DRV_RTC_PLACEMENT = ring3`). Serves `RtcChip`. A missing chip exits 1.
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 use azos_abi::cap::CapPerms;
 use azos_devhost_api::ring3::serve;
@@ -25,7 +24,6 @@ use azos_safety_list::PlaceSpec;
 const GOLDFISH: &[u8] = b"dt:google,goldfish-rtc";
 const PL031: &[u8] = b"dt:arm,pl031";
 
-/// The chip this machine has.
 enum Chip {
     Goldfish(Goldfish<Window>),
     Pl031(Pl031<Window>),
@@ -71,29 +69,26 @@ fn fail(why: &[u8]) -> ! {
     sys::exit(1);
 }
 
-fn find_device(identity: &[u8]) -> Option<u32> {
-    let m = sys::inspect_map(azos_abi::cap::SHM_INSPECT_PUBLIC).ok()?;
-    // SAFETY: the mapping lives as long as the task, read-only, and the kernel
-    // writes it only with aligned 64-bit stores.
-    let mut tree = unsafe { Inspector::from_mapped(m, None) }.ok()?;
+fn find_device(tree: &mut Inspector<'_>, identity: &[u8]) -> Option<u32> {
     tree.device(identity).map(|(handle, _)| handle)
 }
 
-/// The chip's registers, mapped from the capability the row grants.
 fn window(handle: u32) -> Option<Window> {
     let dev = sys::device::open(handle).ok()?;
     let regs = sys::device::mmio_map(&dev, CapPerms::RW).ok()?;
-    // SAFETY: `regs` is the chip's register window this task mapped; both
-    // chips' registers lie in its first page, 4-aligned.
+    // SAFETY: `regs` is the chip's register window this task mapped; both chips' registers lie in its first page, 4-aligned.
     Some(unsafe { Window::new(regs.as_ptr() as usize) })
 }
 
-/// The goldfish RTC if the machine has one, else the PL031.
+/// The kernel refuses a second map of the inspection region, so both lookups share one.
 fn open_chip() -> Option<Chip> {
-    if let Some(w) = find_device(GOLDFISH).and_then(window) {
+    let m = sys::inspect_map(azos_abi::cap::SHM_INSPECT_PUBLIC).ok()?;
+    // SAFETY: the mapping lives as long as the task, read-only, and the kernel writes it only with aligned 64-bit stores.
+    let mut tree = unsafe { Inspector::from_mapped(m, None) }.ok()?;
+    if let Some(w) = find_device(&mut tree, GOLDFISH).and_then(window) {
         return Some(Chip::Goldfish(Goldfish::new(w)));
     }
-    let w = find_device(PL031).and_then(window)?;
+    let w = find_device(&mut tree, PL031).and_then(window)?;
     Pl031::probe(w).ok().map(Chip::Pl031)
 }
 

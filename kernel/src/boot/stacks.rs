@@ -42,7 +42,10 @@ pub(crate) fn irq_stack_base(cpu: usize) -> usize {
 }
 
 /// True while the magic word is intact, and for a CPU with no stack.
-#[cfg_attr(not(any(target_arch = "riscv64", feature = "boot-selftests")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_arch = "riscv64", feature = "boot-selftests")),
+    expect(dead_code, reason = "stack checks run on RISC-V or in boot self-tests")
+)]
 #[inline]
 pub(crate) fn irq_stack_magic_intact(cpu: usize) -> bool {
     let base = irq_stack_base(cpu);

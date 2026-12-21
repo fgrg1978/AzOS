@@ -1,18 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for the envelope kinds: the effect gate (`effect_gate.rs`)
-//! holds `KIND_STORAGE_DELETE`, `KIND_NET_EGRESS`, `KIND_CONFIG_WRITE`,
-//! `KIND_OTA_APPLY` and `KIND_RT_TIME` to the Domain's `[envelope.NAME]` row,
-//! asked through the envelope probe. The probe here is a model of the kernel's (task, then the
-//! topology row of its class, then the row's level); the ceiling tables are
-//! the real ones (`azos_common::envelope`).
-//!
-//! **Canary.** `--features envelope-row-canary` (the gate ignores the rows):
-//! `a_contained_delete_row_refuses_every_delete_with_a_receipt`,
-//! `an_egress_row_holds_a_domain_to_the_classes_its_level_reaches`,
-//! `a_contained_config_row_refuses_every_key_with_a_receipt`,
-//! `an_ota_row_stops_a_domain_at_the_step_its_level_reaches` and
-//! `an_rt_time_row_caps_what_one_reservation_may_take` go red.
+//! The probe models the kernel (task, then its class row, then the level). The ceiling tables are the real ones.
+//! **Canary.** `--features envelope-row-canary` (the gate ignores the rows): those checks go red.
 
 use crate::effect_gate::{
     self, Class, Effect, Timing, Why, ENVELOPE_FULL, KIND_CONFIG_WRITE, KIND_NET_EGRESS, KIND_OTA_APPLY,
@@ -26,11 +15,9 @@ use azos_common::envelope::{
 use azos_decision::{Rule, Verdict};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// The kinds an `[envelope.NAME]` row holds.
 const ROW_KINDS: [u8; 5] = [KIND_STORAGE_DELETE, KIND_NET_EGRESS, KIND_CONFIG_WRITE, KIND_OTA_APPLY, KIND_RT_TIME];
 
-/// The Domains of this scene: a sandboxed one (its rows say `contained`), a
-/// cautious one, a slow one and a developer's (its rows say `full`).
+/// Sandbox rows say `contained`. Dev rows say `full`.
 const SANDBOX: u32 = 0xE0_0001;
 const CAUTIOUS: u32 = 0xE0_0002;
 const SLOW: u32 = 0xE0_0003;
@@ -38,7 +25,6 @@ const DEV: u32 = 0xE0_0004;
 /// A task seeded from no row (the kernel's own work).
 const KERNEL: u32 = 0xE0_0005;
 
-/// The model of the kernel's probe: the level of the row for a Domain.
 fn probe(tid: u32, kind: u8) -> u8 {
     assert!(ROW_KINDS.contains(&kind), "only the row kinds are asked");
     match tid {
@@ -75,9 +61,7 @@ fn records_of(rule: Rule, since: u64) -> u32 {
 }
 
 // REQ: SC-GATE-005
-/// A sandboxed Domain (`delete` row `contained`) is refused every delete with a
-/// `Rule::EnvelopeDelete` record `[op, volume, level]` and a receipt `why`
-/// finds; the op is not run and nothing is queued on the ring. **Canary.**
+/// The op is not run and nothing is queued on the ring. **Canary.**
 /// `envelope-row-canary`: the gate ignores the row, the delete goes, red.
 #[test]
 fn a_contained_delete_row_refuses_every_delete_with_a_receipt() {
@@ -100,9 +84,6 @@ fn a_contained_delete_row_refuses_every_delete_with_a_receipt() {
     assert_eq!(records_of(Rule::EnvelopeDelete, base), 4, "one record per refusal");
 }
 
-/// The ladder, through the gate: `cautious` stops the drop of a snapshot,
-/// `slow` lets only a truncate through. What goes through is recorded
-/// write-ahead (one ring record); what is refused leaves none.
 #[test]
 fn a_delete_row_is_a_ceiling_on_how_much_a_domain_may_destroy() {
     let _g = fresh();
@@ -120,9 +101,6 @@ fn a_delete_row_is_a_ceiling_on_how_much_a_domain_may_destroy() {
     assert_eq!(logger_ring_len(), 4, "each admitted delete under a row is on the ring first");
 }
 
-/// A Domain whose rows say `full`, and a task seeded from no row, are held by
-/// nothing: the op runs, no record is written (a full ring cannot refuse an
-/// unlink on a dev image), no decision record either.
 #[test]
 fn a_full_row_holds_nothing_and_records_nothing() {
     let _g = fresh();
@@ -136,13 +114,10 @@ fn a_full_row_holds_nothing_and_records_nothing() {
     assert_eq!(ran.load(Ordering::SeqCst), 4);
     assert_eq!(logger_ring_len(), 0);
     assert_eq!(azos_decision::total(), base);
-    // The same with no probe installed at all: today's behaviour.
     effect_gate::clear_envelope_probe_for_test();
     run(&delete(SANDBOX, DeleteOp::Unlink, 0), &ran).expect("no probe, no row");
 }
 
-/// A full ring refuses what a row admits with a record to write (the gate's
-/// contract for a reversible effect), and still refuses nothing for `full`.
 #[test]
 fn a_ring_at_its_limit_refuses_an_admitted_delete_under_a_row_only() {
     let _g = fresh();
@@ -158,10 +133,7 @@ fn a_ring_at_its_limit_refuses_an_admitted_delete_under_a_row_only() {
     assert_eq!(ran.load(Ordering::SeqCst), before + 1);
 }
 
-/// The egress ladder: `cautious` reaches private networks and not the public
-/// internet, `slow` the local link, `contained` nothing. A refusal is
-/// `Rule::EnvelopeEgress` `[dest, class, level]` with a receipt; the packet
-/// is not sent. **Canary.** `envelope-row-canary`: red.
+/// **Canary.** `envelope-row-canary`: red.
 #[test]
 fn an_egress_row_holds_a_domain_to_the_classes_its_level_reaches() {
     let _g = fresh();
@@ -188,9 +160,6 @@ fn an_egress_row_holds_a_domain_to_the_classes_its_level_reaches() {
     assert_eq!(records_of(Rule::EnvelopeEgress, base), 4);
 }
 
-/// The data's provenance holds a delete or a packet as well: the more
-/// restrictive of the Domain's row and the meet decides, and a tie is the
-/// data's (`Rule::ProvenanceMeet`).
 #[test]
 fn the_provenance_meet_holds_a_delete_too_and_a_tie_is_the_datas() {
     let _g = fresh();
@@ -220,8 +189,6 @@ fn the_provenance_meet_holds_a_delete_too_and_a_tie_is_the_datas() {
     assert_eq!(ran.load(Ordering::SeqCst), 0);
 }
 
-/// The level a cached admission is compared against is the tighter of the
-/// Domain's row and the data's meet.
 #[test]
 fn the_level_of_a_task_is_the_tighter_of_its_row_and_the_meet() {
     let _g = fresh();
@@ -241,8 +208,6 @@ fn the_level_of_a_task_is_the_tighter_of_its_row_and_the_meet() {
     effect_gate::set_provenance_probe(|_| (0, 0));
 }
 
-/// A stop is a different class and never reaches these rows; and a kind the
-/// rows do not name is not asked about at all.
 #[test]
 fn the_probe_is_asked_for_the_row_kinds_only() {
     let _g = fresh();
@@ -273,11 +238,7 @@ fn rt(tid: u32, density_ppm: u32) -> Effect {
     Effect { kind: KIND_RT_TIME, class: Class::Reversible, subject: 0, tid, a0: density_ppm, a1: 0 }
 }
 
-/// A Domain whose `config` row says `contained` writes no key at all, and one
-/// whose row says `cautious` writes every key but those that open a way in or
-/// change what boots. A refusal is `Rule::EnvelopeConfig` `[op, key, level]`
-/// with a receipt, and nothing is stored. **Canary.** `envelope-row-canary`:
-/// the gate ignores the row, the write goes, red.
+/// **Canary.** `envelope-row-canary`: the gate ignores the row, the write goes, red.
 #[test]
 fn a_contained_config_row_refuses_every_key_with_a_receipt() {
     let _g = fresh();
@@ -302,8 +263,7 @@ fn a_contained_config_row_refuses_every_key_with_a_receipt() {
     assert_eq!(ran.load(Ordering::SeqCst), 3);
 }
 
-/// The companion's address is the one peer containment lets a socket reach, so
-/// writing it is as heavy as opening a way in: only a `full` row may.
+/// Writing the companion address is as heavy as opening a way in, so only a `full` row may.
 /// **Canary.** `config-companion-tune-canary`: the keys tune, red.
 #[test]
 fn the_companion_address_is_an_open_config_key() {
@@ -318,8 +278,6 @@ fn the_companion_address_is_an_open_config_key() {
     }
 }
 
-/// `cautious` lets a Domain stage an update and not switch to it; `slow` and
-/// `contained` neither. A refusal is `Rule::EnvelopeOta` `[step, slot, level]`.
 /// **Canary.** `envelope-row-canary`: red.
 #[test]
 fn an_ota_row_stops_a_domain_at_the_step_its_level_reaches() {
@@ -340,8 +298,6 @@ fn an_ota_row_stops_a_domain_at_the_step_its_level_reaches() {
     assert_eq!(records_of(Rule::EnvelopeOta, base), 3);
 }
 
-/// A reservation is held to the share of a hart the row lets one take: half
-/// under `cautious`, a tenth under `slow`, none under `contained`. A refusal is
 /// `Rule::EnvelopeRtTime` `[asked_ppm, ceiling_ppm, level]`. **Canary.**
 /// `envelope-row-canary`: red.
 #[test]
@@ -364,8 +320,6 @@ fn an_rt_time_row_caps_what_one_reservation_may_take() {
     assert_eq!(records_of(Rule::EnvelopeRtTime, base), 3, "one record per refusal");
 }
 
-/// `full` rows and tasks of no row hold none of the three: no record, no ring
-/// slot, no decision record, even with the ring at its limit.
 #[test]
 fn a_full_row_holds_no_config_write_update_step_or_reservation() {
     let _g = fresh();
@@ -383,10 +337,6 @@ fn a_full_row_holds_no_config_write_update_step_or_reservation() {
     assert_eq!(azos_decision::total(), base);
 }
 
-/// The ask hook the sites below the gate call (`azos_common::envelope::asked`):
-/// a gate that answers from the effect gate holds a configuration write by its
-/// key's op, an update step and a reservation, and with no gate installed every
-/// ask is let through. The model gate is what `envelope.rs` installs.
 #[test]
 fn the_ask_hook_carries_a_write_a_step_and_a_reservation_to_the_gate() {
     let _g = fresh();
@@ -416,10 +366,7 @@ fn the_ask_hook_carries_a_write_a_step_and_a_reservation_to_the_gate() {
     envelope::clear_ask_gate_for_test();
 }
 
-/// The ties to the sites that ask: the one body behind `config set` (console
-/// and ring-3 interface alike) asks the `config` row before it stores a byte,
-/// and the kernel's volume store answers the updater's `may_apply` by asking
-/// the `ota` row for the step and the slot. **Canary.** Delete either call: red.
+/// **Canary.** Delete either call: red.
 #[test]
 fn the_config_store_and_the_updater_ask_the_gate_at_their_one_site() {
     let fam = include_str!("../../../../crates/core/recovery/src/families.rs");
@@ -437,15 +384,8 @@ fn the_config_store_and_the_updater_ask_the_gate_at_their_one_site() {
     assert_eq!(upd.matches("gate_open(store,").count(), 2, "one question in stage, one in switch");
 }
 
-/// The Domain's row has to be on record when the reservation is asked: the
-/// probe finds it through `azos_sched::seed_row::row_of`, and finds none (so lets the
-/// reservation go) for a task the spawn has not recorded yet. A topology
-/// task's reservation is made at spawn, so `spawn.rs` records the child's row
-/// before it calls `rt::reserve`, and does so once for the one reservation it
-/// makes there. The source is read with its whitespace removed.
-///
-/// **Canary.** Move the `record_row_named` call after the reservation, or
-/// delete it (`seed_caps` records it later, which is too late): red.
+/// The source is read with its whitespace removed.
+/// **Canary.** Move the `record_row_named` call after the reservation, or delete it (`seed_caps` records it later, which is too late): red.
 #[test]
 fn a_spawn_records_the_childs_row_before_it_reserves() {
     let src: String = include_str!("../../../../crates/core/syscall/src/spawn.rs").split_whitespace().collect();

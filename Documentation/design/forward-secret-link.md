@@ -19,9 +19,8 @@ kernel side), `crates/core/syscall/src/link_key.rs` (the `linkkey` endpoint),
 
 Layers on the wire, outermost first:
 
-1. **Noise transport** (`azos_crypto::secure_channel`): a Noise handshake
-   (`IK` or `XX`, X25519, ChaCha20-Poly1305, SHA-256), then one transport
-   message per frame.
+1. **Noise transport** (`azos_crypto::secure_channel`): a `Noise_IK` handshake
+   (X25519, ChaCha20-Poly1305, SHA-256), then one transport message per frame.
 2. **Companion packet**: unchanged.
 
 There is one MAC: the Poly1305 tag. Replay inside a session is refused by the
@@ -33,16 +32,16 @@ the session.
 
 Source: `crates/core/crypto/src/secure_channel.rs`.
 
-A MAC under the long-term link key alone would give integrity and forgery
+A MAC under a long-term key alone would give integrity and forgery
 resistance, leave every payload byte readable on the wire, and tie every past
 session to the long-term key: whoever later recovers the key could read all
 recorded traffic. The Noise session gives:
 
-- **Authentication** of both peers from the link key (and, under `IK`, of the
-  companion from its own static key).
+- **Authentication** of both peers from their static keys: the companion's, pinned
+  in the signed topology, and the robot's, which the companion pins in turn.
 - **Confidentiality** of sensor streams, commands and camera frames.
 - **Forward secrecy**: the transport keys depend on ephemeral X25519 keys, so
-  recovering the link key later does not recover a recorded session,
+  recovering a static key later does not recover a recorded session,
   provided the ephemeral key had real entropy (see "Entropy" below).
 - **Replay rejection** inside a session (the message counter) and across
   sessions (different keys).
@@ -57,28 +56,24 @@ Source: `crates/core/crypto/src/secure_channel.rs` (`Initiator`,
 
 The Noise roles match the TCP roles. The engine dials the companion (TCP client)
 and is the Noise **initiator**; the companion is the TCP server and the
-responder. A single pattern byte (`I` or `X`) precedes the first frame and is
-bound into the prologue (`azos-companion-link-v2` followed by the pattern byte).
-Handshake payloads are empty; every handshake frame is a 2-byte big-endian
-length followed by the Noise message.
+responder. No byte precedes the first frame: the pattern is `IK` and the link
+version and the pattern are bound into the prologue (`azos-companion-link-v3`
+followed by `I`). Handshake payloads are empty; every handshake frame is a 2-byte
+big-endian length followed by the Noise message.
 
 ```
 IK  1 robot -> companion  e, es, s, ss      2 companion -> robot  e, ee, se
-XX  1 robot -> companion  e                 2 companion -> robot  e, ee, s, es
-    3 robot -> companion  s, se
 ```
 
-The static keys derive from the provisioned 32-byte link key with
-HKDF-SHA256; the link key is never used as a curve scalar.
-
-- **`IK`** when the signed topology's `[peer.companion]` row pins the companion's
-  static public key (`noise_pk`; the first node of the class). The companion proves in message 2 that it holds the private half, so a leaked link
-  key alone cannot impersonate it. The companion checks that the robot's static
-  (sent in message 1) is the one the link key derives.
-- **`XX`** otherwise, with both statics the derived ones. The robot compares
-  the companion's static with the derived value before it sends its own, and the
-  companion makes the mirrored check after message 3, so `XX` is authenticated by
-  the link key and is not trust-on-first-use.
+- The robot needs the companion's static public key before it dials: the
+  signed topology's `[peer.companion]` row pins it (`noise_pk`; the first node of
+  the class). The companion proves in message 2 that it holds the private half.
+  With no pin there is no link, and the client says so once in its log.
+- The robot's static key is the board seed's own use (`Use::RobotStatic`, HKDF-SHA256;
+  never a key used as a curve scalar). No key of the board is shared with the companion; the
+  companion checks that the static sent in message 1 is the
+  robot pin it registered (`companion_pin_provision.py --robot-pin-out` writes it, or
+  `link_dh` of the base point gives it): any other robot is refused before the reply.
 - A failed handshake ends the connection. There is no `REJECT` frame and no
   hint about which check failed.
 - The session id is derived from the handshake hash. `SessionIdCache` keeps
@@ -138,14 +133,13 @@ life), has no caller outside the host tests.
 
 ## Policy and configuration
 
-Source: `config/subsys/Kconfig.secure-boot` (`LINK_PROVISIONING_ENFORCED`),
+Source: `kernel/src/boot/Kconfig.secure-boot` (`LINK_PROVISIONING_ENFORCED`),
 `crates/core/topology/src/types.rs` (`Topology::companion_noise_pk`),
 `crates/core/syscall/src/link_key.rs` (the link key and the pinned companion key,
 read by the ring-3 client).
 
-There is no negotiated downgrade and no runtime switch; the only choice an
-operator has on each side is the handshake pattern, and both sides must agree
-on it.
+There is no negotiated downgrade and no runtime switch: the handshake is `IK`
+or there is no link.
 
 - **No key, no link.** With no valid link key in the reserved sector the companion
   connection is closed rather than downgraded to anything weaker, and the
@@ -154,8 +148,8 @@ on it.
   every other robot build has `LINK_PROVISIONING_ENFORCED` and halts.
 - **The companion's key is the topology's.** The `linkkey` endpoint's `companion_pk`
   op answers the `noise_pk` of the signed topology's `[peer.companion]` row, and
-  the ring-3 link client (`companion_client`) selects `IK` with it; with no such
-  row (or a row without a key) the link is `XX`. There is no Kconfig symbol
+  the ring-3 link client (`companion_client`) runs `IK` toward it; with no such
+  row (or a row without a key) the client does not dial. There is no Kconfig symbol
   and no file for it: a second source would be a second authority over who
   the companion is.
 - **`LINK_PROVISIONING_ENFORCED`** (cargo feature `link-provisioning-enforced`, robot
@@ -189,13 +183,13 @@ Source: `crates/core/crypto/src/noise.rs`,
 - **Noise instead of a bespoke handshake.** The handshake is a standard Noise
   pattern with a published security analysis, built from the primitives in
   `crates/core/crypto` (`x25519`, `chachapoly`, `sha256`, `hkdf`). The companion
-  speaks the same patterns from its Python implementation, and the host tests
-  (`tests/host/aead-link-tests`) pin the derived static keys and the `IK` and
-  `XX` handshake bytes for fixed keys, the vectors the companion's test suite
-  asserts too.
-- **Keys derived from the link key, with an optional second factor.** The
-  deployed secret stays one 32-byte key; pinning the companion's own static key in
-  the signed topology adds a factor a leaked link key does not cover.
+  speaks the same pattern from its Python implementation, and the host tests
+  (`tests/host/aead-link-tests`) pin the robot pin and the `IK` handshake bytes
+  for fixed keys, the vectors the companion's test suite and the gate's host peers
+  (`tools/gate/link_v3.py`, which `link_peer.py` and `fake_companion.py` share) assert too.
+- **Both statics are pinned.** The companion's key lives in the signed topology and
+  the robot's is its own use of the board seed, so no one secret opens both
+  identities.
 - **Security boundary in the link client.** The session sits inside the
   companion TCP connection, so it does not depend on a network-layer tunnel or on
   a transport the kernel does not provide.
@@ -214,5 +208,4 @@ Source: `crates/core/crypto/src/secure_channel.rs`,
   keys per handshake.
 - X25519 is not post-quantum. The primitives live in `crates/core/crypto`, and
   a hybrid scheme would change the handshake.
-- The handshake costs one extra round trip at connect time (`XX` three
-  messages, `IK` two).
+- The handshake is two messages, one round trip at connect time.

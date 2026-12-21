@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Tests over the name limit (tools/lint/test_names.py: 5 words, 40 characters)
+# per file. A file may not have more; tools/dev/rename_tests.py shortens them
+# and `test_names.py --write` records the drop in the same commit.
+# file	over
+tests/host/rpc-tests/src/codec.rs	9
+tests/host/rpc-tests/src/cookie.rs	20
+tests/host/rpc-tests/src/derive.rs	10
+tests/host/rpc-tests/src/dice.rs	4
+tests/host/rpc-tests/src/engine.rs	54
+tests/host/rpc-tests/src/macaroon_wire.rs	9
+tests/host/rpc-tests/src/xnode.rs	10

@@ -59,7 +59,7 @@ pub(super) fn install_lockdep_hooks() {
         });
     }
     if azos_sync::lockdep::DRAIN_IN_LOG {
-        azos_actuation::logger::logger_set_pass_hook(crate::lockdep_log::drain);
+        azos_actuation::logger::logger_set_pass_hook(azos_sched::lockdep_log::drain);
     }
 }
 

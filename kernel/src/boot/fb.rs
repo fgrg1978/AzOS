@@ -1,28 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Framebuffer bring-up (Kconfig `FB_GENERIC`): find the machine's
-//! framebuffer, map it write-combining, register it as THE framebuffer
-//! (`azos_fb`), and start the console that mirrors the UART (`FB_CONSOLE`).
-//!
-//! Sources, first match wins: a virtio-gpu the hardware bus bound (its pixels
-//! are guest RAM the driver allocated; the display is told what changed through
-//! the flip hook), QEMU `ramfb` (the `ramfb` feature configures the device), the
-//! framebuffer the Limine loader set up (x86_64), a device-tree
-//! `simple-framebuffer` node (riscv64, aarch64).
+//! Framebuffer bring-up (`FB_GENERIC`). Sources, first match wins: virtio-gpu (guest RAM the driver allocated, told through the flip hook), QEMU `ramfb` (the `ramfb` feature configures the device), Limine (x86_64), a device-tree `simple-framebuffer` (riscv64, aarch64).
 
 use azos_arch_api::MemType;
 use azos_records::{kerr, kprintln, kwarn};
 use azos_fb::{pixel::PixelFormat, FbInfo};
 
-/// A source whose pixels are guest RAM the kernel already maps, with a copy on
-/// the display: where the CPU reaches them, and how the display is told.
+/// A source whose pixels are guest RAM the kernel already maps, with a copy on the display: where the CPU reaches them, and how the display is told.
 struct Ram {
     va: usize,
     flip: azos_fb::FlipFn,
     hz: u32,
 }
 
-/// Where the framebuffer came from, and what it is.
 struct Found {
     source: &'static str,
     info: FbInfo,
@@ -34,14 +24,11 @@ fn direct(source: &'static str, info: FbInfo) -> Option<Found> {
     Some(Found { source, info, ram: None })
 }
 
-/// The virtio-gpu flip hook: `azos_fb`'s rectangle to the driver's.
 fn flip_virtio_gpu(r: azos_fb::Rect) {
-    // A panic never waits for the display: the driver leaves a rectangle it
-    // cannot commit yet pending.
+    // A panic never waits for the display: the driver leaves a rectangle it cannot commit yet pending.
     azos_drv_virtio::virtio::gpu::flip(r.x, r.y, r.w, r.h, !azos_fb::panic_active());
 }
 
-/// How the pixels are reached, for the boot line.
 struct Reach(Option<MemType>, u32);
 
 impl core::fmt::Display for Reach {
@@ -114,14 +101,10 @@ pub(crate) fn init(dtb_ptr: usize) {
         return;
     }
     let (va, reach) = match &ram {
-        // Guest RAM is already in the kernel's direct map: a second, write-
-        // combining mapping of it would alias those frames with another
-        // attribute (undefined on aarch64).
+        // Guest RAM is already in the kernel's direct map: a second, write-combining mapping of it would alias those frames with another attribute (undefined on aarch64).
         Some(r) => (r.va, Reach(None, r.hz)),
         None => {
-            // Write-combining: the pixels are only written, and merged writes
-            // are what a framebuffer wants. The leaf reports what the hart
-            // could encode.
+            // Write-combining: the pixels are only written, and merged writes are what a framebuffer wants. The leaf reports what the hart could encode.
             match azos_mm::vmm::map_framebuffer(info.phys as usize, info.size(), MemType::WC) {
                 Ok((va, mem)) => (va, Reach(Some(mem), 0)),
                 Err(e) => {
@@ -135,13 +118,11 @@ pub(crate) fn init(dtb_ptr: usize) {
         kerr!("[FB] {}: framebuffer refused", source);
         return;
     }
-    // The kernel-hosted `Display` interface draws on this framebuffer
-    // (`azos_syscall::display`).
+    // The kernel-hosted `Display` interface draws on this framebuffer (`azos_syscall::display`).
     if !azos_syscall::display::set_scanout(&azos_fb::scanout::SCANOUT) {
         kerr!("[FB] {}: scanout already registered", source);
     }
-    // The display's EDID, where the source has one, gives the connector its
-    // physical size and the modes the display offers.
+    // The display's EDID, where the source has one, gives the connector its physical size and the modes the display offers.
     if ram.is_some() {
         if let Some((blob, len)) = azos_drv_virtio::virtio::gpu::edid() {
             if !azos_fb::scanout::publish_edid(&blob[..len]) {

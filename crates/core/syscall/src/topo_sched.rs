@@ -351,6 +351,9 @@ pub const SITE_DONATION_FLOOR: u8 = 5;
 pub const SITE_SPAWN_RT: u8 = 6;
 /// See [`SITE_SPAWN_RT`], for the autorun loader.
 pub const SITE_AUTORUN_RT: u8 = 7;
+/// An SQ poller refused because its ring's owner is real-time: the poller runs fair and
+/// could not keep the owner's reservation (`ioring_sqpoll.rs`). `detail` is the owner's TID.
+pub const SITE_SQPOLL_RT_OWNER: u8 = 8;
 
 azos_common::ro_hook! {
     /// Where a refusal goes, installed by the kernel at boot: this crate does not

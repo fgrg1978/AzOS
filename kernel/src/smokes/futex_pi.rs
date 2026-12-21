@@ -1,19 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The PI futex through the futex table (Kconfig
-//! FUTEX_PI), every ISA.
+//! The PI futex through the futex table (Kconfig FUTEX_PI), every ISA.
 //!
-//! * `futex_pi_boosts_the_owner`: a fair task owns a PI word (`LOCK_PI` on a
-//!   free word); an RT task's `LOCK_PI` blocks on it and the owner's
-//!   effective attribute in the wait graph becomes the waiter's; after the
-//!   owner's `UNLOCK_PI` the owner is back at its base, the waiter returns
-//!   owning the word as `TID | FUTEX_WAITERS` (a handover always sets the
-//!   bit), and its own `UNLOCK_PI` frees the word and the
-//!   `pi_state`. With either symbol n the test returns Ok at once.
-//!   Canary `canary=futex-pi-no-edge` (`pi_futex::block_commit` drops the
-//!   walk): the owner is never boosted, `not ok`.
-//! * `futex_pi_owner_exit_hands_over` (N10b): see its section below.
-//! * `futex_requeue_pi_hands_the_mutex_over` (N10d): see its section below.
+//! Canary `canary=futex-pi-no-edge` (`pi_futex::block_commit` drops the walk): the owner is never boosted, `not ok`.
 
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 
@@ -37,11 +26,9 @@ static OWNED: AtomicBool = AtomicBool::new(false);
 static RELEASE: AtomicBool = AtomicBool::new(false);
 static OWNER_DONE: AtomicBool = AtomicBool::new(false);
 static WAITER_DONE: AtomicBool = AtomicBool::new(false);
-/// The owner's UNLOCK_PI result, and whether it was back at its base
-/// right after it (sampled by the owner itself: the reaper races a reader).
+/// The owner's UNLOCK_PI result, and whether it was back at its base right after. The owner samples it: the reaper races a reader.
 static OWNER_UNLOCK_RC: AtomicI64 = AtomicI64::new(i64::MIN);
 static OWNER_RESTORED: AtomicBool = AtomicBool::new(false);
-/// The waiter's LOCK_PI result, the word it saw on return, its UNLOCK_PI.
 static WAITER_LOCK_RC: AtomicI64 = AtomicI64::new(i64::MIN);
 static WAITER_SAW: AtomicU32 = AtomicU32::new(0);
 static WAITER_UNLOCK_RC: AtomicI64 = AtomicI64::new(i64::MIN);
@@ -97,9 +84,7 @@ fn waiter(_: usize) {
     WAITER_DONE.store(true, Ordering::Release);
 }
 
-/// Dropped at the end of a test, whatever its verdict: the pool entry its tasks
-/// retired is back (`call_rcu`) before the next test counts the pool. A failing
-/// path returns before the test's own wait for it.
+/// The retired `pi_state` is back (`call_rcu`) before the next test counts the pool, whatever the verdict. A failing path returns before the test's own wait for it.
 struct Settled(u32);
 
 impl Drop for Settled {
@@ -108,7 +93,7 @@ impl Drop for Settled {
     }
 }
 
-/// Let both tasks finish before a verdict (or a failure) is returned.
+/// Both tasks finish before a verdict, including a failure, is returned.
 fn finish() -> Result<(), &'static str> {
     RELEASE.store(true, Ordering::Release);
     crate::ktest::wait("the PI owner or waiter never finished", || {
@@ -149,8 +134,7 @@ azos_ktest::ktest_late! {
                 && azos_sched::classes::PI.blocked_on(w as wg::TaskId).is_some()
                 && wg::effective(o as wg::TaskId) == Some(base_of(w))
         };
-        // Bounded well under the late timeout: the walk runs before the
-        // waiter sleeps, so a boost that has not come in 1 s never will.
+        // The walk runs before the waiter sleeps, so a boost that has not come in 1 s never will.
         let ok = crate::ktest::until_for(1000, boosted);
         if !ok {
             finish()?;
@@ -180,17 +164,8 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── N10b: an owner that exits holding the word hands it over ──────────────
-//
-// `futex_pi_owner_exit_hands_over`: a fair task takes a PI word and exits
-// without UNLOCK_PI (no robust list) while an RT task waits on it in
-// LOCK_PI. The graph's owner-exit hook (Linux `exit_pi_state_list`, owner
-// decision 10-10) makes the waiter the owner: its LOCK_PI returns 0 with
-// the word `TID | FUTEX_WAITERS` (no `FUTEX_OWNER_DIED`: the owner had no
-// robust entry for the word, as on Linux), and its
-// UNLOCK_PI frees it. Ok at once with FUTEX_PI n. Canary
-// `canary=futex-pi-exit-silent`: the hook does nothing, the waiter's
-// LOCK_PI times out, `not ok`.
+// No `FUTEX_OWNER_DIED`: the owner had no robust entry, as on Linux (`exit_pi_state_list`).
+// `canary=futex-pi-exit-silent`: the hook does nothing, the waiter's LOCK_PI times out, `not ok`.
 
 const EXIT_KEY: Key = Key::Shared { obj: 0xF17E_0011, offset: 0 };
 static EXIT_WORD: AtomicU32 = AtomicU32::new(0);
@@ -208,8 +183,7 @@ fn exit_word() -> KvaWord {
     KvaWord(&EXIT_WORD)
 }
 
-/// Takes the word, waits for the go, and returns still holding it: the
-/// task's exit is the release.
+/// Returns still holding the word. The task's exit is the release.
 fn exit_owner(_: usize) {
     if pi_call_key(EXIT_KEY, &exit_word(), Names::KernelTid, PiCmd::Lock { deadline: None }) == 0 {
         EXIT_OWNED.store(true, Ordering::Release);
@@ -278,31 +252,15 @@ azos_ktest::ktest_late! {
         if EXIT_UNLOCK_RC.load(Ordering::Acquire) != 0 || EXIT_WORD.load(Ordering::Acquire) != 0 {
             return Err("the heir's UNLOCK_PI did not free the word");
         }
-        // The entry returns to the pool after a grace period: the next test reads the count.
+        // The entry returns to the pool after a grace period (`call_rcu`). The next test reads the count.
         crate::ktest::wait("the pi_state was not retired after the last waiter", || {
             pf::states_in_use() == used
         })
     }
 }
 
-// ── N10d/N10e: FUTEX_WAIT_REQUEUE_PI / FUTEX_CMP_REQUEUE_PI ────────────────
-//
-// `futex_requeue_pi_hands_the_mutex_over`: a fair task holds a PI word
-// while two RT tasks wait on a condition word as requeue-PI waiters bound
-// for it (Linux semantics, the condition variable of a PI mutex). A plain
-// FUTEX_WAKE or FUTEX_REQUEUE that would reach them answers Invalid taking
-// neither (as Linux), and a CMP_REQUEUE_PI with the
-// wrong cmpval answers Again. Then CMP_REQUEUE_PI (nr_requeue INT_MAX)
-// takes both (returns 2) and enqueues them on the PI word's graph object
-// by proxy (Linux rt_mutex_start_proxy_lock): both
-// stay asleep, unwoken, and the fair owner runs boosted to their priority
-// at once. Its UNLOCK_PI hands the word to the top one, whose UNLOCK_PI
-// hands it to the other: each returns 0 seeing its own TID in the word,
-// never both inside at once, the word ends free and the owner loses the
-// boost. Ok at once with FUTEX_PI n. Canaries:
-// `canary=futex-requeue-pi-plain` (the requeue wakes both as plain wakes,
-// they return Again) and `canary=futex-requeue-pi-no-proxy` (they wake
-// requeued and lock the word themselves, nobody is proxied): `not ok`.
+// `canary=futex-requeue-pi-plain` (the requeue wakes both as plain wakes, they return Again).
+// `canary=futex-requeue-pi-no-proxy` (they wake requeued and lock the word themselves, nobody is proxied): `not ok`.
 
 const RQ_COND_KEY: Key = Key::Shared { obj: 0xF17E_0012, offset: 0 };
 const RQ_MUTEX_KEY: Key = Key::Shared { obj: 0xF17E_0013, offset: 0 };
@@ -324,7 +282,6 @@ static RQ_OWNER_DONE: AtomicBool = AtomicBool::new(false);
 static RQ_OWNER_UNLOCK_RC: AtomicI64 = AtomicI64::new(i64::MIN);
 static RQ_OWNER_RESTORED: AtomicBool = AtomicBool::new(false);
 
-/// The fair owner of the PI word: takes it, holds it until the release.
 fn rq_owner(_: usize) {
     let Some(me) = azos_sched::classes::current() else {
         RQ_OWNER_DONE.store(true, Ordering::Release);
@@ -372,7 +329,7 @@ fn rq_waiter(i: usize) {
     RQ_DONE.fetch_add(1, Ordering::AcqRel);
 }
 
-/// Release the owner and let every task finish before a verdict.
+/// Let every task finish before a verdict.
 fn rq_finish() -> Result<(), &'static str> {
     RQ_RELEASE.store(true, Ordering::Release);
     crate::ktest::wait("a requeue-PI waiter or the PI owner never returned", || {
@@ -406,15 +363,13 @@ azos_ktest::ktest_late! {
         let ok = crate::ktest::until_for(1000, filed);
         let look = || Some((RQ_COND_KEY, RQ_COND.load(Ordering::Acquire)));
         let mutex = KvaWord(&RQ_MUTEX);
-        // Neither a plain wake, a plain requeue nor a requeue-PI with a
-        // stale cmpval takes them.
+        // A plain wake, a plain requeue, or a requeue-PI with a stale cmpval takes none of them.
         let plain = azos_sched::futex::wake_key(RQ_COND_KEY, 8);
         let moved = azos_sched::futex::requeue(&look, &|| false, RQ_MUTEX_KEY, 0, 8, None);
         let stale = azos_sched::futex::cmp_requeue_pi(&look, &|| false, RQ_MUTEX_KEY, i32::MAX as u32, 7, &mutex, Names::KernelTid);
         RQ_COND.store(1, Ordering::Release);
         let n = azos_sched::futex::cmp_requeue_pi(&look, &|| false, RQ_MUTEX_KEY, i32::MAX as u32, 1, &mutex, Names::KernelTid);
-        // Proxied: both asleep and enqueued on the PI word's object, the
-        // owner boosted to their priority, before anyone is released.
+        // Proxied (Linux `rt_mutex_start_proxy_lock`): both asleep on the PI word, the owner already boosted.
         let proxied = ft::TABLE.lock_irqsave().proxied();
         let boosted = || {
             let w = RQ_SLOT[0].load(Ordering::Acquire);
@@ -475,7 +430,7 @@ azos_ktest::ktest_late! {
         if RQ_MUTEX.load(Ordering::Acquire) != 0 || ft::TABLE.lock_irqsave().waiters_on(RQ_COND_KEY) != 0 {
             return Err("the PI word or the condition's chain was left behind");
         }
-        // The entry returns to the pool after a grace period: the next test reads the count.
+        // The entry returns to the pool after a grace period (`call_rcu`). The next test reads the count.
         crate::ktest::wait("the pi_state was not retired after the last waiter", || {
             pf::states_in_use() == used
         })

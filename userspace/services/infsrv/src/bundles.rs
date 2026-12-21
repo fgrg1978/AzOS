@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Finding the model bundles on the volume and loading them.
-//!
-//! Every `*.MBL` in `/fat` is a candidate, in directory order, up to what the
-//! broker holds (`INFSRV_MODELS`). Each is streamed through
-//! [`infsrv::load::load`] with the trusted key (the one `CAPS.SIG` and
-//! `CONFIG.SIG` are checked with): unlike the GGUF policy file there is
-//! no Kconfig switch for it, because a bundle carries the cost table the
-//! admission believes.
+//! Every `*.MBL` in `/fat`, directory order, up to `INFSRV_MODELS`.
+//! Streamed through `load` with the trusted key, the same one that checks
+//! `CAPS.SIG` and `CONFIG.SIG`. No Kconfig switch: the bundle carries the cost
+//! table admission trusts.
 
 use crate::out::Line;
 use azos_libsys as sys;
@@ -15,8 +11,7 @@ use infsrv::broker::{AddError, Broker};
 use infsrv::exec;
 use infsrv::load::{self, Arena, Fate, LoadError};
 
-/// Directory entries looked at (a volume holds the images and a few data
-/// files, not thousands).
+/// A volume holds the images and a few data files, never thousands of entries.
 const SCAN_MAX: u32 = 256;
 
 fn is_bundle(name: &[u8]) -> bool {
@@ -36,7 +31,6 @@ fn fate_text(f: Fate) -> &'static [u8] {
     }
 }
 
-/// Load every bundle on the volume into `broker`.
 pub fn load_all(broker: &mut Broker, arena: &mut Arena<'_>) {
     let mut held = 0u32;
     let Ok(root) = sys::fs::own_dir() else { return };

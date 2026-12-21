@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests for `azos_seclog`: a simulated kernel publishes security
-//! records into a ring and seals them with the sealer the kernel runs; the
-//! log goes through the text lines `logd` writes and back, and the verifier
-//! reads it, whole and tampered with.
-//!
 //! The four tamper tests are the front's canaries in the other direction:
 //! each is red unless its check finds the tampering, and each check has a
 //! cargo feature that turns it off (`canary-no-gap-check`,
@@ -15,6 +10,7 @@
 
 mod compat;
 mod fuzz_entry;
+mod measure;
 mod pass;
 mod tool;
 
@@ -32,8 +28,7 @@ pub(crate) struct Rec {
 }
 
 thread_local! {
-    /// The simulated TPM's counter after each anchor value it held, so a boot
-    /// started from an anchor goes on from its counter.
+    /// Counter after each anchor value, so a later boot continues from it.
     static COUNTERS: std::cell::RefCell<std::collections::HashMap<Hash, u64>> = Default::default();
     static NONCE: std::cell::Cell<u64> = const { std::cell::Cell::new(0x5eed) };
 }
@@ -53,7 +48,6 @@ fn next_nonce() -> u64 {
     })
 }
 
-/// One boot of the simulated kernel: a ring, its producers and the sealer.
 pub(crate) struct Boot {
     pub(crate) recs: Vec<Rec>,
     sealer: Sealer,
@@ -65,8 +59,11 @@ pub(crate) struct Boot {
 
 impl Boot {
     pub(crate) fn new(backend: Backend, tpm: Hash) -> Boot {
+        Boot::with_nonce(backend, tpm, next_nonce())
+    }
+
+    pub(crate) fn with_nonce(backend: Backend, tpm: Hash, nonce: u64) -> Boot {
         let hardware = backend == Backend::TpmNv;
-        let nonce = next_nonce();
         let counter = if hardware { counter_at(&tpm) } else { 0 };
         let mut b = Boot { recs: Vec::new(), sealer: Sealer::new(backend, tpm, nonce), hardware, failed: false, tpm, counter };
         // Records written before the sealer starts (the boot's own denials).
@@ -105,8 +102,7 @@ impl Boot {
         }
     }
 
-    /// The kernel's pass: fold what the ring holds, then seal (on a TPM:
-    /// increment the counter, extend the anchor, read it back).
+    /// Fold, then seal. On a TPM: increment the counter, extend the anchor, read it back.
     pub(crate) fn seal(&mut self) {
         self.fold_all();
         let s = if self.hardware {
@@ -120,9 +116,8 @@ impl Boot {
         self.publish(kind::SEAL, &s.encode());
     }
 
-    /// The kernel's pass when the TPM refuses the extend: the seal is
-    /// advisory, and so is every later one of the boot, which takes no
-    /// counter. `taken`: the TPM did extend, and only its answer was lost.
+    /// A refused extend makes this seal and every later one advisory, and those take no counter.
+    /// `taken`: the TPM did extend, and only its answer was lost.
     fn seal_refused(&mut self, taken: bool) {
         self.fold_all();
         let counter = if self.failed {
@@ -140,8 +135,7 @@ impl Boot {
         self.publish(kind::SEAL, &s.encode());
     }
 
-    /// The ring lapped the sealer: `n` records it never folds, and the loss
-    /// it declares.
+    /// `n` records the sealer never folds, then the loss it declares.
     fn lapped(&mut self, n: usize) -> (u64, u64) {
         self.fold_all();
         let first = self.recs.len() as u64;
@@ -156,8 +150,7 @@ impl Boot {
         (first, n as u64)
     }
 
-    /// The kernel declares that the sink lost `count` records from `first`:
-    /// the record, and the count the next seals carry.
+    /// The sink lost `count` records from `first`. The next seals carry that count.
     fn sink_loss(&mut self, first: u64, count: u64) {
         self.sink_loss_of(first, count, 0, false);
     }
@@ -177,7 +170,6 @@ impl Boot {
         self.publish(kind::SINK_LOSS, &Loss { first, count, by_class, sink_alive: false }.encode());
     }
 
-    /// Something else extends the TPM's index.
     fn foreign_extend(&mut self) {
         self.tpm = extend(&self.tpm, &[0x66; 32]);
     }
@@ -199,7 +191,6 @@ pub(crate) fn seam() -> Vec<u8> {
     out[..n].to_vec()
 }
 
-/// A boot with `rounds` rounds of three events and a seal.
 pub(crate) fn tpm_boot(tpm: Hash, rounds: usize) -> Boot {
     let mut b = Boot::new(Backend::TpmNv, tpm);
     for r in 0..rounds {
@@ -229,8 +220,7 @@ fn evidence(f: &[Finding]) -> Vec<Finding> {
     f.iter().copied().filter(Finding::is_evidence).collect()
 }
 
-/// Two boots on a TPM, the second's anchor the first's last seal: no
-/// evidence, every seal checked, and the export ends at the TPM's value.
+/// The second boot's anchor is the first boot's last seal.
 fn two_boots() -> (Boot, Boot, Vec<Vec<u8>>) {
     let b1 = tpm_boot([0; 32], 3);
     let b2 = tpm_boot(b1.tpm, 2);
@@ -274,7 +264,7 @@ fn a_rewritten_record_breaks_the_next_seal() {
     lines[3] = f.join(" ").into_bytes();
     let (found, s) = verify(&lines);
     assert!(found.contains(&Finding::Rewrite { boot: 1, seq: 6 }), "{found:?}");
-    // The chain resynchronises on the seal: the later seals check out.
+    // The chain resynchronises on the seal, so the later seals check out.
     assert_eq!(s.seals_verified, s.seals - 1);
 }
 
@@ -286,9 +276,7 @@ fn a_reordered_pair_is_reported() {
     assert!(found.contains(&Finding::Reorder { boot: 1, seq: 3, after: 4 }), "{found:?}");
 }
 
-/// The attacker rewrites a record and recomputes every head and anchor of
-/// the boot, so the boot is consistent with itself; the next boot's anchor,
-/// which the TPM gave it, is not the forged boot's last seal.
+/// The boot is rewritten so it is consistent with itself. The next boot's TPM anchor is not that forged last seal.
 #[test]
 fn a_forged_head_breaks_the_link_to_the_next_boot() {
     let b1 = tpm_boot([0; 32], 3);
@@ -308,8 +296,7 @@ fn a_forged_head_breaks_the_link_to_the_next_boot() {
     assert_eq!(s.seals_verified, s.seals, "each boot is consistent with itself");
 }
 
-/// The same forgery with no later boot in the export: consistent offline,
-/// and only the TPM's live value refutes it.
+/// No later boot in the export. Only the TPM's live value refutes the forgery.
 #[test]
 fn a_forged_last_boot_differs_from_the_live_tpm_value() {
     let real = tpm_boot([0; 32], 2);
@@ -323,7 +310,6 @@ fn a_forged_last_boot_differs_from_the_live_tpm_value() {
     assert_eq!(s.last_anchor, Some(real.tpm));
 }
 
-/// A seal whose head alone was changed: its anchor no longer follows.
 #[test]
 fn a_seal_with_a_changed_head_is_caught_twice() {
     let b = tpm_boot([0; 32], 2);
@@ -390,10 +376,7 @@ fn forward_only_seals_are_advisory() {
     assert_eq!(s.last_anchor, None, "no hardware holds a forward-only anchor");
 }
 
-/// The TPM refuses an extend: the kernel marks that seal and the later ones
-/// advisory and stops extending, so the next boot reads the last seal the
-/// TPM took. That is a declared fallback, not a rewrite: no evidence, the
-/// boot is advisory, and the export ends at the value the TPM holds.
+/// A declared fallback, not a rewrite: no evidence, the boot is advisory, and the export ends at the value the TPM holds.
 #[test]
 fn a_seal_the_tpm_refused_links_the_next_boot_to_the_last_one_it_took() {
     let mut b1 = tpm_boot([0; 32], 2);
@@ -411,15 +394,12 @@ fn a_seal_the_tpm_refused_links_the_next_boot_to_the_last_one_it_took() {
     assert_eq!(found, vec![Finding::Advisory { boot: 1 }]);
     assert_eq!((s.seals, s.seals_verified, s.seals_hardware), (5, 5, 3));
     assert_eq!(s.last_anchor, Some(b2.tpm));
-    // The refused boot is the last one exported: the TPM holds the last seal
-    // it took, not the advisory ones after it.
+    // This refused boot is the last one exported. The TPM holds the last seal it took, not the advisory ones after it.
     let (found, s) = verify(&b1.lines());
     assert_eq!(evidence(&found), vec![]);
     assert_eq!(s.last_anchor, Some(held));
 }
 
-/// A refused extend the TPM did take (its answer was lost): the next boot
-/// reads the first advisory seal's anchor, which links as well.
 #[test]
 fn a_refused_seal_the_tpm_did_take_links_too() {
     let mut b1 = tpm_boot([0; 32], 1);
@@ -435,8 +415,6 @@ fn a_refused_seal_the_tpm_did_take_links_too() {
     assert_eq!(found, vec![Finding::Advisory { boot: 1 }]);
 }
 
-/// A forward-only boot between two TPM boots: the second TPM boot links to
-/// the first one's last seal, over the boot no hardware held.
 #[test]
 fn a_tpm_boot_links_over_a_forward_only_boot() {
     let b1 = tpm_boot([0; 32], 2);
@@ -464,8 +442,6 @@ fn a_tpm_boot_links_over_a_forward_only_boot() {
     assert!(found.contains(&Finding::LinkBroken { boot: 3 }), "{found:?}");
 }
 
-/// A fresh logd restart inside a boot reads the ring again from its oldest
-/// record: what it writes again is the same boot, not a new one.
 #[test]
 fn a_fresh_logd_restart_rereads_the_same_boot() {
     let b = tpm_boot([0; 32], 2);
@@ -476,7 +452,7 @@ fn a_fresh_logd_restart_rereads_the_same_boot() {
     assert_eq!((found, s.boots), (vec![], 1));
 }
 
-/// A re-read that ends where another boot begins: the next boot is still one.
+/// A re-read that ends where another boot begins. The next boot is still one boot.
 #[test]
 fn a_reread_then_a_new_boot() {
     let b1 = tpm_boot([0; 32], 2);
@@ -490,7 +466,6 @@ fn a_reread_then_a_new_boot() {
     assert_eq!((evidence(&found), s.boots), (vec![], 2), "{found:?}");
 }
 
-/// A boot whose anchor record was removed from the middle of the export.
 #[test]
 fn a_boot_without_its_anchor_record_is_evidence() {
     let (b1, _, mut lines) = two_boots();
@@ -500,8 +475,6 @@ fn a_boot_without_its_anchor_record_is_evidence() {
     assert!(found.contains(&Finding::AnchorMissing { boot: 2, explained: false }), "{found:?}");
 }
 
-/// The kernel declared that logd lost the first records of a boot (the ring
-/// lapped before logd read it): a truncated boot inside the export, honest.
 #[test]
 fn a_boot_start_the_kernel_declares_lost_by_the_sink_is_not_evidence() {
     let b1 = tpm_boot([0; 32], 2);
@@ -517,8 +490,6 @@ fn a_boot_start_the_kernel_declares_lost_by_the_sink_is_not_evidence() {
     assert!(found.contains(&Finding::Truncated { boot: 2, first: 4, explained: true }), "{found:?}");
 }
 
-/// The TPM took a seal and the boot ended before logd wrote its record: the
-/// next boot's anchor is that seal's, which the records before it give.
 #[test]
 fn a_seal_a_crash_lost_still_links_the_next_boot() {
     let mut b1 = tpm_boot([0; 32], 2);
@@ -534,9 +505,7 @@ fn a_seal_a_crash_lost_still_links_the_next_boot() {
     assert!(found.contains(&Finding::CrashSeal { boot: 1, through: before as u64 }), "{found:?}");
 }
 
-/// The anchor index was reset and replayed to the value after a boot's
-/// second seal, and the export cut there: the counter the TPM kept going
-/// says two seals are missing.
+/// The index was reset and replayed to the value after the second seal, and the export was cut there. The counter the TPM kept says two seals are missing.
 #[test]
 fn a_replayed_anchor_leaves_a_counter_gap() {
     let b1 = tpm_boot([0; 32], 4);
@@ -551,8 +520,6 @@ fn a_replayed_anchor_leaves_a_counter_gap() {
     assert!(found.contains(&Finding::CounterGap { boot: 2, seq: u64::MAX }), "{found:?}");
 }
 
-/// Something else extended the index between two seals: the seal says the
-/// TPM held a value it did not extend.
 #[test]
 fn a_foreign_extend_is_reported_as_diverged() {
     let mut b = tpm_boot([0; 32], 1);
@@ -614,8 +581,7 @@ fn the_sealer_folds_each_record_once_and_seals_skip_the_seal_count() {
     assert_eq!(s.unsealed(), 0, "folding its own seal does not make another one due");
     assert_eq!(s.skip_to(1), None);
     assert_eq!(s.skip_to(5), Some((2, 3)));
-    // A value read back that the extend does not give is the seal's anchor,
-    // and the seal says so.
+    // A read-back the extend did not produce is the seal's anchor, and the seal says so.
     let held = s.seal(true, 42, Some([1; 32]), 0);
     assert_eq!((held.anchor, held.flags), ([1; 32], FLAG_HARDWARE | azos_seclog::FLAG_DIVERGED));
     assert_eq!(s.anchor(), [1; 32]);
@@ -658,12 +624,8 @@ fn unhex(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
 }
 
-/// Format version 1, byte for byte: the payloads (an event with its
-/// lineage, an image, the 32-slot loss and held counts, class 31's slot
-/// too), the canonical bytes, the genesis head, one fold, one seal's data
-/// and extend, a declaration and the line. The vectors were computed apart
-/// from this crate (Python's hashlib); a change to any field is a new format
-/// version, never an edit of these. **Canary** `canary-classes-known-only`:
+/// Format v1, byte for byte, computed apart from this crate (Python's hashlib). A field change is a new format version, never an edit of these.
+/// **Canary** `canary-classes-known-only`:
 /// slot 31's count is not written, red.
 #[test]
 fn format_v1_is_frozen() {
@@ -734,8 +696,6 @@ fn format_v1_is_frozen() {
     assert_eq!(String::from_utf8(line(&r)).unwrap(), format!("v1 4 1000 0 1 2 1 {ev} event microphone rule=59 verdict=1"));
 }
 
-// Proofs of the review of the sealed security log: each asserts the right
-// behaviour.
 #[test]
 fn review_p1a_a_deleted_boot_is_evidence() {
     let b1 = tpm_boot([0; 32], 3);
@@ -754,8 +714,7 @@ fn review_p1b_a_forged_refused_seal_is_evidence() {
     let b1 = tpm_boot([0; 32], 3);
     let b2 = tpm_boot(b1.tpm, 2);
     let b3 = tpm_boot(b2.tpm, 2);
-    // Format v2: a forged refused seal names a boot and the value before it;
-    // its anchor is the next boot's real one.
+    // A forged refused seal names a boot and the value before it. Its anchor is the next boot's real one.
     let s = Seal {
         backend: Backend::TpmNv,
         flags: 0,
@@ -809,10 +768,6 @@ fn review_p2_a_declared_loss_logd_kept_is_not_evidence() {
     assert_eq!(evidence(&found), vec![], "honest export shows evidence");
 }
 
-// Proofs of the verification of the fix round.
-
-/// V1: whoever can write the log volume deletes a sealed record and appends
-/// a `sink-loss` line covering it after the boot's last seal.
 #[test]
 fn verify_v1_a_forged_sink_loss_after_the_last_seal_hides_a_deleted_record() {
     let mut b = tpm_boot([0; 32], 2);
@@ -828,8 +783,6 @@ fn verify_v1_a_forged_sink_loss_after_the_last_seal_hides_a_deleted_record() {
     assert!(!evidence(&verify(&lines).0).is_empty());
 }
 
-/// V2: a non-first boot's anchor and its records up to its first seal
-/// deleted, and a `sink-loss(0, first)` line appended.
 #[test]
 fn verify_v2_a_forged_sink_loss_hides_a_deleted_boot_start() {
     let b1 = tpm_boot([0; 32], 2);
@@ -849,8 +802,6 @@ fn verify_v2_a_forged_sink_loss_hides_a_deleted_boot_start() {
     assert!(!evidence(&verify(&lines).0).is_empty());
 }
 
-/// V4: a long honest boot whose sealer the ring lapped 70 times, each loss
-/// declared: none of it is evidence.
 #[test]
 fn verify_v4_a_long_boot_with_many_declared_losses_is_not_evidence() {
     let mut b = tpm_boot([0; 32], 1);
@@ -866,8 +817,6 @@ fn verify_v4_a_long_boot_with_many_declared_losses_is_not_evidence() {
     assert_eq!(evidence(&found), vec![], "{} evidence findings", evidence(&found).len());
 }
 
-/// The control of V1: logd lost a sealed record, the kernel declared it and
-/// the next seal counts it: declared, not evidence.
 #[test]
 fn a_sink_loss_the_next_seal_counts_is_not_evidence() {
     let mut b = tpm_boot([0; 32], 1);
@@ -883,9 +832,7 @@ fn a_sink_loss_the_next_seal_counts_is_not_evidence() {
     assert!(found.contains(&Finding::Gap { boot: 1, first: lost, count: 1, by: By::Sink }), "{found:?}");
 }
 
-/// A forged sink-loss inserted before a seal that does not count it: the
-/// declarations do not add up to the seal's count.
-///
+/// The declarations do not add up to the seal's count.
 /// **Canary.** `canary-no-declaration-check`: the forged line explains the
 /// deletion, red.
 #[test]
@@ -905,11 +852,7 @@ fn a_forged_sink_loss_a_seal_does_not_count_is_evidence() {
     assert!(unv, "the seal over the deleted record stays unverified: {found:?}");
 }
 
-// Proofs of round 2 of the verification.
-
-/// V6: logd started late and the kernel declared the boot's first records
-/// lost (honest, counted by the seals). A volume writer deletes a microphone
-/// record and moves the honest declaration's range onto it, count kept.
+/// An honest declaration of a late start, then its range moved onto a deleted microphone record, count kept.
 #[test]
 fn verify_a_rewritten_honest_declaration_hides_a_record() {
     let b1 = tpm_boot([0; 32], 2);
@@ -943,9 +886,7 @@ fn verify_a_rewritten_honest_declaration_hides_a_record() {
     assert!(!evidence(&found).is_empty(), "a rewritten honest declaration hides a deleted record: {found:?}");
 }
 
-/// V7: the kernel sealed at its first pass and the ring lapped before logd
-/// started, so the boot's first seal is not in the export (declared, and
-/// counted by the next seal): an honest boot, no counter gap.
+/// The first seal is absent from the export. It was declared and the next seal counts it, so there is no counter gap.
 #[test]
 fn verify_v7_an_honest_boot_whose_first_seal_logd_lost_is_not_evidence() {
     let b1 = tpm_boot([0; 32], 2);
@@ -963,9 +904,7 @@ fn verify_v7_an_honest_boot_whose_first_seal_logd_lost_is_not_evidence() {
     assert_eq!(evidence(&found), vec![], "{found:?}");
 }
 
-/// Proof of round 3: the export's first boot cut by rotation, and its first
-/// kept seal covers an honest sink-loss: no base to check it against, so it
-/// explains nothing and is no evidence; the next seal is checked from this one.
+/// The first kept seal covers an honest sink-loss and has no earlier base, so the declaration explains nothing and is not evidence. The next seal is checked from this one.
 #[test]
 fn verify_r3_a_rotated_first_boot_whose_first_kept_seal_covers_a_declaration_is_not_evidence() {
     let mut b = tpm_boot([0; 32], 1);
@@ -980,8 +919,7 @@ fn verify_r3_a_rotated_first_boot_whose_first_kept_seal_covers_a_declaration_is_
     let lines: Vec<_> = b.recs.iter().filter(|r| r.env.seq >= cut && r.env.seq != lost).map(line).collect();
     let (found, _) = verify(&lines);
     assert_eq!(evidence(&found), vec![], "{found:?}");
-    // The base is taken from that seal: a declaration forged before the next
-    // one is still a mismatch.
+    // The base is that seal. A declaration forged before the next one is still a mismatch.
     let mut b2 = tpm_boot([0; 32], 1);
     b2.event(Class::Camera, 5);
     b2.seal();
@@ -991,4 +929,23 @@ fn verify_r3_a_rotated_first_boot_whose_first_kept_seal_covers_a_declaration_is_
     let lines: Vec<_> = b2.recs.iter().filter(|r| r.env.seq >= cut).map(line).collect();
     let (found, _) = verify(&lines);
     assert!(found.iter().any(|f| matches!(f, Finding::DeclarationMismatch { .. })), "{found:?}");
+}
+
+#[test]
+fn overflowing_loss_rejected_before_fold() {
+    let mut v = Verifier::new();
+    let mut findings = Vec::new();
+    let mut push = |seq, first, count| {
+        let l = Loss { first, count, by_class: [0; CLASSES], sink_alive: false };
+        let env = Envelope { seq, kind: kind::SINK_LOSS, len: Loss::LEN as u16, ..Default::default() };
+        v.record(&env, &l.encode(), &mut |f| findings.push(f));
+    };
+    push(0, u64::MAX, 1);
+    push(0, 0, u64::MAX);
+    push(1, 0, 1);
+    let summary = v.finish(&mut |f| findings.push(f));
+    assert_eq!(summary.records, 1);
+    for seq in [0, 1] {
+        assert!(findings.contains(&Finding::Malformed { boot: 1, seq }));
+    }
 }

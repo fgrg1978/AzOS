@@ -1,0 +1,16 @@
+# Gate rows: key, tier, deps (tools/gate/gate_rows.py --write keeps listed rows, and
+# adds the sources a row demonstrably reads: gate_rows.py required_deps).
+# tier n1: `make check1` may run the row when the diff touches one of its deps.
+# tier n2: only the full gate (`make ci`) runs it. deps: space-separated globs.
+board:vf2	n2	tools/dev/farm/** tools/dev/test_farm.py kernel/src/ktest.rs crates/core/ktest/** arch/riscv/boot/linker.ld config/defconfigs/robot-sbc-riscv64+vf2.config
+board:vf2 pstore boot counter	n2	tools/dev/farm/** tools/dev/test_farm.py kernel/src/pstore.rs crates/fs/** arch/riscv/boot/linker.ld config/defconfigs/robot-sbc-riscv64+vf2.config
+user LTO: classes reach cargo	n1	config/axes/Kconfig.build mk/*.mk tools/build/user_lto.sh tools/build/user_lto_class.tsv tools/lint/user_lto_lint.py tests/host/gate-tools-tests/test_user_lto.py
+limine config enrolment: host test	n1	tools/build/test_limine_enrol.py tools/gate/netboot/stage_x86.sh mk/qemu.mk
+user LTO: bench row	n1	tools/gate/rows/build-gate.sh tools/build/user_lto_class.tsv tools/build/elf_load_bytes.py tests/host/gate-tools-tests/test_user_lto_bench_row.py
+bench: ring-3 LTO off	n2	config/axes/Kconfig.build mk/*.mk tools/build/user_lto.sh tools/build/user_lto_class.tsv tools/bench/vsbench_compare.sh userspace/bench/vsbench/** tools/build/elf_load_bytes.py
+bench: ring-3 LTO drivers-hot thin	n2	config/axes/Kconfig.build mk/*.mk tools/build/user_lto.sh tools/build/user_lto_class.tsv tools/bench/vsbench_compare.sh userspace/bench/vsbench/** tools/build/elf_load_bytes.py
+bench: ring-3 LTO net-stack thin	n2	config/axes/Kconfig.build mk/*.mk tools/build/user_lto.sh tools/build/user_lto_class.tsv tools/bench/vsbench_compare.sh userspace/bench/vsbench/** tools/build/elf_load_bytes.py
+bench: ring-3 LTO hmi thin	n2	config/axes/Kconfig.build mk/*.mk tools/build/user_lto.sh tools/build/user_lto_class.tsv tools/bench/vsbench_compare.sh userspace/bench/vsbench/** tools/build/elf_load_bytes.py
+bench: ring-3 LTO other thin	n2	config/axes/Kconfig.build mk/*.mk tools/build/user_lto.sh tools/build/user_lto_class.tsv tools/bench/vsbench_compare.sh userspace/bench/vsbench/** tools/build/elf_load_bytes.py
+bench: ring-3 LTO release defaults	n2	config/axes/Kconfig.build mk/*.mk tools/build/user_lto.sh tools/build/user_lto_class.tsv tools/bench/vsbench_compare.sh userspace/bench/vsbench/** tools/build/elf_load_bytes.py
+hv: guest banner judge	n1	tools/dev/run_guest.sh

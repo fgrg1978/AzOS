@@ -1,22 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! ktest `uaccess_refuses_a_user_device_window` (front uaccess-mmio-buffer).
-//!
-//! A user device window (`DOMAIN_MMIO_MAP`: a `PagePerms::USER_MMIO_RW`
-//! leaf) passed as a buffer must be `Fault`, never a kernel access through
-//! `addr::phys_to_virt` of a frame the kernel's map of RAM does not hold.
-//! The probe maps such a leaf over the first page past the RAM the kernel
-//! maps (`vmm::ram_end`), so no device register is touched whatever the code
-//! does. Before the fix the copy walked the leaf, then took a fatal kernel
-//! page fault on aarch64 and x86_64 (linear and direct map hold RAM only)
-//! and on riscv64 (identity, nothing mapped there).
-//!
 //! Host twin: `syscall-tests`' `uaccess_mmio` (canary `uaccess-mmio-canary`).
 
 use azos_arch_api::{PagePerms, PAGE_SIZE};
 use azos_mm::{uaccess, vmm};
 
-/// A user VA below every ISA's user ceiling, above the null guard.
 const PROBE_VA: usize = 0x1_0000;
 
 azos_ktest::ktest! {

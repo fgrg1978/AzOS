@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! [`SchedContext`] layout is frozen (the size is a compile-time assertion).
-//! Precedence is `stop > DL > RT > fair > idle`. This is not `azos_sched::class::SchedClass`.
+//! [`SchedContext`] layout is frozen. The size is a compile-time assertion.
+//! Precedence is `stop > DL > RT > fair > idle`. Distinct from `azos_sched::class::SchedClass`.
 
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
@@ -76,7 +76,7 @@ pub const fn classify(prio: u32, reserved: bool, stop: bool, rt_threshold: u32, 
     }
 }
 
-/// `C_LO` / `C_HI` budgets.
+/// `C_LO` and `C_HI` budgets.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum Criticality {
@@ -90,8 +90,8 @@ pub use azos_abi::syscall_nr::{QOS_BACKGROUND, QOS_DEFAULT, QOS_LATENCY, QOS_THR
 pub const QOS_MAX: u32 = QOS_BACKGROUND;
 pub const QOS_LEVELS: usize = QOS_MAX as usize + 1;
 
-/// Topology row `timer_slack = true`. Cleared when the slot is reused.
-/// Under [`SlackMode::Rows`] this is what opens the slack window.
+/// Topology row had `timer_slack` set. Cleared when the slot is reused.
+/// Under [`SlackMode::Rows`], this bit opens the slack window.
 pub const SC_FLAG_TIMER_SLACK: u8 = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -103,7 +103,7 @@ pub enum SlackMode {
     All,
 }
 
-/// Microseconds a timer may fire late, or 0. Only fair has slack: a window elsewhere misses the deadline. The class is tested
+/// Microseconds a timer may fire late, or 0. Only fair has slack. A window on any other class misses the deadline. The class is tested
 /// before the mode or the table (`qos-rt-slack-canary` removes the test).
 pub const fn timer_slack_us(
     class: Class,
@@ -133,8 +133,8 @@ pub const fn timer_slack_us(
 /// `on_cpu` of an SC that runs nowhere.
 pub const NO_CPU: u16 = u16::MAX;
 
-/// Times are microseconds in one machine word. [`SchedContext::set_times`] saturates above `u32::MAX` microseconds.
-/// A reserved field has no writer yet; giving it one must not move it.
+/// Times are microseconds in one machine word. [`SchedContext::set_times`] saturates at `usize::MAX`.
+/// A field with no writer yet still owns its slot. A later writer must not move it.
 #[repr(C)]
 pub struct SchedContext {
     /// Per period, or a passive server's budget per call when `period_us` is 0.
@@ -147,9 +147,9 @@ pub struct SchedContext {
     pub c_lo_us: AtomicUsize,
     /// Reserved until admission with criticality.
     pub c_hi_us: AtomicUsize,
-    /// `PiWaiters` address, 0 = none. A plain address so this file stays free of kernel crates.
+    /// `PiWaiters` address, 0 if none. Stored as a bare address so this file stays free of kernel crates.
     pub blocked_on: AtomicUsize,
-    /// RT/DL priority, or the EEVDF weight for fair.
+    /// RT or DL priority, or the EEVDF weight for fair.
     pub prio_or_weight: AtomicU32,
     pub qos_id: AtomicU32,
     pub on_cpu: AtomicU16,
@@ -167,8 +167,8 @@ pub const SC_SIZE: usize = 64;
 #[cfg(target_pointer_width = "32")]
 pub const SC_SIZE: usize = 40;
 const _: () = assert!(core::mem::size_of::<SchedContext>() == SC_SIZE);
-// The word-sized fields come first, so every field behind them sits at the
-// same offset in words and the 32-bit fields keep one order on both widths.
+// Word-sized fields come first. Every field after them keeps the same offset
+// in words on both widths, and the 32-bit fields keep one order.
 const _: () = assert!(core::mem::offset_of!(SchedContext, blocked_on) == 5 * core::mem::size_of::<usize>());
 const _: () = assert!(core::mem::offset_of!(SchedContext, prio_or_weight) == 6 * core::mem::size_of::<usize>());
 const _: () = assert!(core::mem::offset_of!(SchedContext, flags) == SC_SIZE - 1);
@@ -214,7 +214,7 @@ impl SchedContext {
         self.qos_id.load(Ordering::Relaxed)
     }
 
-    /// `false`, and nothing stored, above [`QOS_MAX`].
+    /// Above [`QOS_MAX`], returns `false` and stores nothing.
     #[inline]
     pub fn set_qos(&self, qos: u32) -> bool {
         if qos > QOS_MAX {
@@ -245,7 +245,7 @@ impl SchedContext {
         self.deadline_us.store(word_us(deadline_us), Ordering::Relaxed);
     }
 
-    /// No-op when the SC holds a reservation or already has a period.
+    /// Per-call budget only. A reservation, or a period already set, is left alone.
     pub fn set_call_budget(&self, call_budget_us: u64) {
         if self.class() == Class::Dl || self.period_us() != 0 {
             return;
@@ -253,7 +253,7 @@ impl SchedContext {
         self.set_times(call_budget_us, 0, 0);
     }
 
-    /// Microseconds. 0 if the SC has a period, a reservation, or none declared.
+    /// Per-call budget in microseconds. 0 when a period, a reservation, or no budget is set.
     #[inline]
     pub fn call_budget_us(&self) -> u64 {
         if self.class() == Class::Dl || self.period_us() != 0 {
@@ -297,18 +297,18 @@ impl SchedContext {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// Dispatch `idx`, already off its queue. `force`: the running task yields even to a worse class.
+    /// Dispatch `idx`. It is already off its queue. `force` yields the CPU even to a worse class.
     Run { idx: usize, force: bool },
-    /// The running task stays: nothing this class or a later one holds beats it.
+    /// Running task stays. Nothing in this class, or a later one, beats it.
     Keep,
-    /// Nothing of this class runs here: the next class is asked.
+    /// This class has nothing runnable here. Ask the next class.
     Pass,
 }
 
 pub trait WalkCtx {
-    /// Class the running task competes in. `None` if it is blocked or its class throttled it.
+    /// Class the running task competes in. `None` when it is blocked, or its own class throttled it.
     fn prev_class(&self) -> Option<Class>;
-    /// `canary=sched-class-invert`: the walk runs the precedence backwards.
+    /// `canary=sched-class-invert`: walk precedence from the bottom.
     #[inline(always)]
     fn inverted(&self) -> bool {
         false
@@ -323,10 +323,10 @@ pub trait ClassStep<C> {
     fn pick_next(ctx: &mut C) -> Step;
 }
 
-/// `(A, (B, (C, ())))`, highest first. Generic so the walk is unrolled.
+/// Nested `(A, (B, (C, ())))`, highest precedence first. Generic so the walk unrolls.
 pub trait ClassSet<C> {
     fn walk_fwd(ctx: &mut C) -> Step;
-    /// The classes backwards (`canary=sched-class-invert`).
+    /// Classes from the bottom (`canary=sched-class-invert`).
     fn walk_rev(ctx: &mut C) -> Step;
 }
 
@@ -341,7 +341,7 @@ impl<C: WalkCtx, A: ClassStep<C>, R: ClassSet<C>> ClassSet<C> for (A, R) {
     #[inline(always)]
     fn walk_fwd(ctx: &mut C) -> Step {
         if A::ON {
-            // The running task outranks this class and every later one.
+            // Running task outranks this class, so it also outranks every later class.
             if ctx.prev_class().is_some_and(|p| p.preempts(A::CLASS)) {
                 return Step::Keep;
             }
@@ -369,7 +369,7 @@ impl<C: WalkCtx, A: ClassStep<C>, R: ClassSet<C>> ClassSet<C> for (A, R) {
     }
 }
 
-/// If every class passes, the running task stays.
+/// When every class passes, the running task stays.
 #[inline(always)]
 pub fn walk<C: WalkCtx, S: ClassSet<C>>(ctx: &mut C) -> Step {
     let s = if ctx.inverted() { S::walk_rev(ctx) } else { S::walk_fwd(ctx) };

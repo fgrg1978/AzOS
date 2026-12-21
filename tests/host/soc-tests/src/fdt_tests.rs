@@ -46,7 +46,6 @@ fn reg_is_read_with_the_parents_cells() {
     let fdt = Fdt::parse(&blob).unwrap();
     assert_eq!(fdt.reg(fdt.by_phandle(SYSCRG).unwrap()), Some((SYSCRG_BASE, 0x10000)));
     assert_eq!(fdt.reg(fdt.by_phandle(PMU).unwrap()), Some((PMU_BASE, 0x10000)));
-    // No reg.
     assert_eq!(fdt.reg(fdt.by_phandle(OSC).unwrap()), None);
 }
 
@@ -62,10 +61,9 @@ fn reg_refuses_a_bus_that_translates() {
     b.end();
     let blob = b.finish();
     let fdt = Fdt::parse(&blob).unwrap();
-    // The bus's ranges would turn 0x10 into 0x40000010; this view does not
-    // translate, so it must not answer 0x10.
+    // This untranslated view must reject a range that needs translation rather than return the bare bus address.
     assert_eq!(fdt.reg(by_path(&fdt, "/bus/dev@10").unwrap()), None);
-    // An empty ranges is the identity.
+    // An explicitly empty ranges property gives identity translation.
     assert_eq!(fdt.reg(by_path(&fdt, "/flat/dev@20").unwrap()), Some((0x20, 4)));
 }
 
@@ -103,7 +101,7 @@ fn a_damaged_blob_answers_none_and_never_panics() {
     // Every truncation that still parses: no lookup may panic.
     for cut in 0..blob.len() {
         let mut t = blob.clone();
-        // Keep the header's totalsize honest for the cut.
+        // Keep the header’s totalsize honest for the cut.
         t.truncate(cut);
         if let Some(fdt) = Fdt::parse(&t) {
             let _ = fdt.by_phandle(SYSCRG);

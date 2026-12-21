@@ -1,17 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! StarFive JH7110 `sfctemp` (`starfive,jh7110-temp`, `sfctemp@120e0000` on
-//! the VisionFive 2) and the CPU-clock seam the clock framework implements.
+//! StarFive JH7110 `sfctemp` (`starfive,jh7110-temp` at `sfctemp@120e0000` on
+//! the VisionFive 2), and the CPU-clock seam [`crate::soc`] implements.
 //!
-//! One 32-bit control/data register. Bit 0 `RSTN` holds the block in reset
-//! until the analog core is up. Bit 1 `PD` powers that core down when set.
-//! Bit 2 `RUN` enables conversions. Bits 27:16 `DOUT` are the last sample.
+//! One 32-bit register. Bit 0 `RSTN` holds the block in reset until the analog
+//! core is up. Bit 1 `PD` powers that core down when set. Bit 2 `RUN` enables
+//! conversions. Bits 27:16 `DOUT` are the last sample.
 //! `temperature = DOUT * 237.5 / 4094 - 81.1` degrees Celsius. A `DOUT` of 0
 //! is [`SensorError::Invalid`], not a temperature. The layout is the public
 //! binding's, and it has not been checked on a VisionFive 2.
-//!
-//! The cluster clock itself is [`crate::soc`]. [`CpuClock`] is what that
-//! framework implements.
 
 use azos_energy::model::Opp;
 use azos_energy::opp::{ActuateError, OppActuator};
@@ -29,11 +26,11 @@ pub const CTRL_PD: u32 = 1 << 1;
 pub const CTRL_RUN: u32 = 1 << 2;
 /// `DOUT` starts at bit 16 (bits 27:16).
 pub const DOUT_SHIFT: u32 = 16;
-/// Twelve bits of `DOUT`, applied after the shift.
+/// Twelve bits of `DOUT`.
 pub const DOUT_MASK: u32 = 0xFFF;
 /// Scale numerator, milli-degrees at full scale.
 pub const Y_MDEG: i64 = 237_500;
-/// Full-scale divisor. The published formula divides by 4094, not 4095 or 4096.
+/// The published formula divides by 4094, not 4095 or 4096.
 pub const Z: i64 = 4094;
 /// Subtracted after the scale, milli-degrees.
 pub const K_MDEG: i64 = 81_100;
@@ -92,7 +89,7 @@ impl<B: Mmio, T: Ticks> SfcTemp<B, T> {
 
 /// The clock framework's side of a cluster frequency change.
 pub trait CpuClock {
-    /// Run the cluster at `khz`. `Err` when the framework will not.
+    /// `Err` when the framework refuses `khz`.
     fn set_cpu_khz(&mut self, khz: u32) -> Result<(), ActuateError>;
 }
 

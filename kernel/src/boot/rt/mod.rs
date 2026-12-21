@@ -42,16 +42,28 @@ fn task_may_sleep() -> bool {
     azos_sched::current_task_tid() != 0 && azos_sync::preempt::irqs_enabled() && !azos_sync::preempt::disabled()
 }
 
-/// Not once a panic is under way. The crash-log dump is the one disk write a dying RT task makes.
-fn rt_block_io_check() {
-    if current_task_is_rt() && !azos_common::is_panicked() {
-        panic!("[RT-IO] tid {} '{}' (base prio {}) entered the block layer: \
-                an RT task never does block I/O",
-            azos_sched::current_task_tid(), azos_sched::current_task_name(),
-            azos_sched::scheduler::current_task_base_priority());
-    }
-}
+/// Refusals a boot prints. Every one is recorded.
+const RT_IO_PRINT_MAX: u32 = 8;
+static RT_IO_PRINTED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
+/// True refuses the request. Not once a panic is under way: the crash-log dump is the one disk write a dying RT task makes.
+fn rt_block_io_refusal(op: u8, sector: u64) -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    let prio = azos_sched::scheduler::current_task_base_priority();
+    if prio >= azos_sched::RT_PRIORITY_THRESHOLD || azos_common::is_panicked() {
+        return false;
+    }
+    let tid = azos_sched::current_task_tid();
+    azos_decision::record(azos_decision::Rule::RtBlockIo, azos_decision::Verdict::Deny, tid,
+        [prio as u64, op as u64, sector]);
+    // The load first keeps the counter from wrapping back under the limit.
+    if RT_IO_PRINTED.load(Relaxed) < RT_IO_PRINT_MAX && RT_IO_PRINTED.fetch_add(1, Relaxed) < RT_IO_PRINT_MAX {
+        azos_records::kwarn!("[RT-IO] task {} '{}' (base prio {}) refused at the block layer: \
+                              an RT task never does block I/O",
+            tid, azos_sched::current_task_name(), prio);
+    }
+    true
+}
 
 fn block_request_serves_record() -> bool {
     azos_actuation::logger::rt_request_class_now()
@@ -65,7 +77,7 @@ fn block_request_owner() -> u32 {
 
 #[inline(always)]
 pub(super) fn install_rt_hooks() {
-    azos_drv_block::blkdev::set_rt_io_check(rt_block_io_check);
+    azos_drv_block::blkdev::set_rt_io_refusal(rt_block_io_refusal);
     azos_drv_block::blkdev::set_owner_source(block_request_owner);
     // Same timer and TID wake the disk completion uses, so no request-layer wait is unbounded.
     azos_sync::wait_seam::install::<super::blk_irq::KernelWait>();

@@ -55,10 +55,10 @@ pub fn fail(site: u8, cpu: usize, idx: usize, other: usize, what: &str, val: usi
     };
     let (tid, st, rs, ra, ssp) = if idx < MAX_TASKS {
         let t = unsafe { task_ref(idx) };
-        (t.tid, t.state() as u32, t.ready_site.load(Ordering::Relaxed),
+        (t.tid(), t.state() as u32, t.ready_site.load(Ordering::Relaxed),
          t.context.ra as usize, t.context.sp as usize)
     } else { (0, 0, 0, 0, 0) };
-    let otid = if other < MAX_TASKS { unsafe { task_ref(other).tid } } else { 0 };
+    let otid = if other < MAX_TASKS { unsafe { task_ref(other).tid() } } else { 0 };
     azos_records::log::bypass_for_halt();
     azos_records::kerr!(
         "[CTXPROBE] site={} cpu={} slot={} tid={} ({}) state={} ready_site={:#x} saved ra={:#x} sp={:#x}; other slot={} tid={} ({}); {}={:#x}",

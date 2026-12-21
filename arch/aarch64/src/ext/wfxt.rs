@@ -5,7 +5,7 @@
 use azos_arch_api::isa::{aarch64 as policy, ExtPolicy};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-/// Probe verdict. `Never` and `Require` ignore it.
+/// `Never` and `Require` ignore the stored probe.
 static ON: AtomicBool = AtomicBool::new(false);
 
 /// Constant under `Never` and `Require`.
@@ -24,7 +24,7 @@ pub fn select(present: bool) -> bool {
     wfxt_on()
 }
 
-/// Saturates. A deadline past the end of the 64-bit count waits forever, rather than wrapping into an immediate timeout.
+/// Saturates. Past the end of the 64-bit count the wait never ends. A wrap would time out at once.
 pub const fn deadline(now: u64, ticks: u64) -> u64 {
     now.saturating_add(ticks)
 }

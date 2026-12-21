@@ -1,29 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The bus: a fixed table of device objects and the operations on it.
-//!
-//! A device has a [`Handle`], the value a `Device` capability carries as its
-//! resource: its slot index. Devices are enumerated once, at boot, and never
-//! leave, so a handle names the same device for the life of the kernel.
-//!
-//! # Life of a device
-//!
-//! ```text
-//!   add ──► Detected ──► bind ──► Probing ──► Bound ──► unbind ──► Unbound ──► rebind ──► Bound
-//!                          │            │                                  ▲
-//!                          │            └──► ProbeFailed ──────────────────┤
-//!                          └──► NotAdmitted / Unmatched                    │ (a row)
-//! ```
-//!
-//! `Probing` is the instant a native driver is being asked: the bind that has
-//! the device takes the bus lock for the state change before and after, and
-//! asks the driver with it released ([`Access`]).
-//!
-//! The bus owns no driver. Probing and removing go through [`Drivers`], which
-//! the kernel implements over the drivers it links; everything that happened
-//! goes to a [`Sink`], which prints the `[HWBUS]` lines and records the
-//! decisions. Both are traits so the host tests run the same code against
-//! recorders.
+//! Device capabilities carry a slot index. Unbinding releases the driver and leaves the device in its slot.
 
 use crate::device::{BusKind, Device, Name};
 use crate::pattern::Pattern;
@@ -35,7 +12,6 @@ use crate::record::Held;
 use crate::tables::ForeignEntry;
 use crate::tables::NativeEntry;
 
-/// Slots of the bus (Kconfig `HWBUS_MAX_DEVICES`).
 pub const MAX_DEVICES: usize = azos_limits::HWBUS_MAX_DEVICES;
 
 const _: () = assert!(MAX_DEVICES >= 4 && MAX_DEVICES <= 0xffff, "HWBUS_MAX_DEVICES out of range");
@@ -53,21 +29,15 @@ impl Handle {
     }
 }
 
-/// Where a device is in its life.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
     Free,
-    /// Found, not yet decided.
     Detected,
-    /// A native driver is being asked (its probe runs with the bus lock
-    /// released); no other bind starts on the device and ring 3 gets no
-    /// window of it.
+    /// During a native probe, the bus excludes other binds and ring-3 mappings.
     Probing,
     /// A driver (native) or class server (foreign) owns it.
     Bound,
-    /// The native driver's probe refused it.
     ProbeFailed,
-    /// Was bound; no longer.
     Unbound,
     /// Detected; the policy or a row did not admit it.
     NotAdmitted,
@@ -75,7 +45,6 @@ pub enum State {
     Unmatched,
 }
 
-/// Who owns a bound device.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Binding {
     None,
@@ -87,7 +56,6 @@ pub enum Binding {
 }
 
 impl Binding {
-    /// A foreign class server's: the server is ring 3, so the registers are not the kernel's.
     pub const fn foreign(&self) -> bool {
         match self {
             #[cfg(feature = "foreign")]
@@ -105,37 +73,63 @@ impl Binding {
     }
 }
 
-/// One slot.
+/// The tasks (process ids) holding a slot's ring-3 claims of one kind.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Claimant {
+    Nobody,
+    Task(u32),
+    Several,
+}
+
+impl Claimant {
+    fn with(self, tid: u32) -> Self {
+        match self {
+            Claimant::Nobody => Claimant::Task(tid),
+            Claimant::Task(t) if t == tid => self,
+            _ => Claimant::Several,
+        }
+    }
+
+    fn open_to(self, tid: u32) -> bool {
+        matches!(self, Claimant::Nobody) || self == Claimant::Task(tid)
+    }
+}
+
+/// Why a device sharing an isolation group with another is not open to one task.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PeerRefusal {
+    /// A kernel driver owns it or may still take it, or its probe failed.
+    Driver,
+    /// Another task holds its registers or its DMA.
+    OtherTask,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Slot {
     pub dev: Device,
     pub state: State,
     pub binding: Binding,
-    /// Tasks hold a mapping of this device's register window
-    /// ([`Bus::claim_user_window`]). Mappings are not tracked per task and
-    /// outlive any rule change, so a device with one is never given to a
-    /// kernel driver.
+    /// Successful ring-3 mappings outlive policy changes and exclude native drivers.
     user_maps: u32,
-    /// When it was bound, in bind order: a suspend takes the devices down
-    /// newest first and brings them back oldest first.
+    /// Who mapped the registers (`claim_user_window_by`); an opened I/O port range is held by an unnamed task.
+    regs: Claimant,
+    /// Who holds a live DMA binding, and how many `claim_dma_window` bookings are open.
+    dma: Claimant,
+    dma_claims: u32,
+    /// Suspend in reverse bind order and resume in bind order.
     seq: u32,
     /// Taken down by [`Access::quiesce`], not yet brought back.
     suspended: bool,
-    /// How many devices this slot has held: a handle and its generation
-    /// name one device for the boot, even once a freed slot holds another.
     generation: u32,
 }
 
 impl Slot {
-    /// How many devices the slot has held, this one included: with its
-    /// handle, it names this device for the boot.
+    /// Pair with the handle to distinguish successive occupants of a slot.
     pub fn generation(&self) -> u32 {
         self.generation
     }
 
-    /// Is the device one no kernel driver owns or may still take, and none is
-    /// being asked: its registers are not the kernel's. (A window also needs a
-    /// `size`: [`Bus::user_window`].)
+    /// Whether ownership permits ring-3 access. [`Bus::user_window`] also checks the window.
     pub fn user_settled(&self) -> bool {
         match self.state {
             State::Bound => self.binding.foreign(),
@@ -145,7 +139,6 @@ impl Slot {
     }
 }
 
-/// Why a native probe said no.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ProbeError {
     /// No driver of that name is linked into this image.
@@ -153,7 +146,6 @@ pub enum ProbeError {
     /// The driver serves one device and has it already, or a task holds a
     /// mapping of the device's registers.
     Busy,
-    /// The driver tried and the hardware refused.
     Failed,
     /// The device's clocks, resets, power domains or pin state could not be
     /// given ([`Drivers::resources`]); the driver was not asked.
@@ -164,30 +156,19 @@ pub enum ProbeError {
     Pinned,
 }
 
-/// The drivers a kernel links.
 pub trait Drivers {
-    /// Give the device `dev` (handle `h`) what its device-tree node asks the
-    /// SoC for, before `driver` is asked to bind it: its power domains, clocks,
-    /// resets and `default` pin state. Called for a native binding only
-    /// (a Linux class server or a ring-3 program asks for its resources
-    /// through its device interface), and only once the bus has decided to
-    /// call [`probe`](Self::probe). `Err` ends the bind without calling it.
-    /// The default asks for nothing.
+    /// Acquire the node's power, clocks, resets and default pin state before a native probe.
+    /// An error skips the probe. Ring-3 drivers request resources through their device interface.
     fn resources(&mut self, _driver: &str, _h: Handle, _dev: &Device) -> Result<(), ProbeError> {
         Ok(())
     }
-    /// Give back what [`resources`](Self::resources) gave: after a `probe`
-    /// that failed, and after a [`remove`](Self::remove) that succeeded.
+    /// Release resources after a failed probe or a successful unbind.
     fn release(&mut self, _driver: &str, _h: Handle, _dev: &Device) {}
-    /// Bind `driver` to the device `dev` (handle `h`).
     fn probe(&mut self, driver: &str, h: Handle, dev: &Device) -> Result<(), ProbeError>;
-    /// Release it. Called for a native binding only, with the driver the
-    /// device was bound to. `Err(Busy)`: the driver cannot let go of this
-    /// device (a disk with a mounted volume, a controller with its queues
-    /// set up); the binding stays.
+    /// A native driver may refuse removal, for example while a volume is mounted.
+    /// On error the binding stays in place.
     fn remove(&mut self, driver: &str, h: Handle, dev: &Device) -> Result<(), ProbeError>;
-    /// What the device still holds through the host (asked after a `remove`
-    /// that succeeded: anything left keeps the device bound).
+    /// After successful removal, outstanding resources force the bus to attempt recovery.
     fn held(&mut self, _h: Handle, _dev: &Device) -> Held {
         Held::NONE
     }
@@ -195,13 +176,11 @@ pub trait Drivers {
     fn suspend(&mut self, _driver: &str, _h: Handle, _dev: &Device) -> Result<(), ProbeError> {
         Err(ProbeError::Unsupported)
     }
-    /// Bring it back after one.
     fn resume(&mut self, _driver: &str, _h: Handle, _dev: &Device) -> Result<(), ProbeError> {
         Err(ProbeError::Unsupported)
     }
 }
 
-/// What the bus did, in order.
 #[derive(Clone, Copy, Debug)]
 pub enum Event<'a> {
     Added { h: Handle, dev: &'a Device },
@@ -213,12 +192,9 @@ pub enum Event<'a> {
     Unbound { h: Handle, dev: &'a Device, was: Binding },
     /// A request to release the device was refused by its driver: it stays bound.
     UnbindRefused { h: Handle, dev: &'a Device, driver: &'a str },
-    /// The driver said it let go, and the device still holds `held`: it
-    /// stays bound.
+    /// Removal left resources outstanding. The bus will try to restore the driver.
     UnbindLeaked { h: Handle, dev: &'a Device, driver: &'a str, held: Held },
-    /// The driver would not take the device down for a suspend.
     SuspendRefused { h: Handle, dev: &'a Device, driver: &'a str, err: ProbeError },
-    /// The driver did not bring the device back after one.
     ResumeFailed { h: Handle, dev: &'a Device, driver: &'a str, err: ProbeError },
 }
 
@@ -226,7 +202,6 @@ pub trait Sink {
     fn event(&mut self, ev: &Event<'_>);
 }
 
-/// The tables and policy a pass runs under.
 #[derive(Clone, Copy)]
 pub struct Rules<'a> {
     pub native: &'a [NativeEntry],
@@ -234,9 +209,7 @@ pub struct Rules<'a> {
     pub policy: Policy,
     #[cfg(feature = "foreign")]
     pub foreign: &'a [ForeignEntry],
-    /// A foreign class has one server, and that server serves one device, so
-    /// a second device of the class is refused ([`Refusal::ClassServed`])
-    /// rather than bound to a server that will never drive it.
+    /// Set when a class server can drive only one device. Additional matches get [`Refusal::ClassServed`].
     #[cfg(feature = "foreign")]
     pub foreign_per_device: bool,
 }
@@ -254,14 +227,12 @@ impl<'a> Rules<'a> {
         }
     }
 
-    /// The foreign environment's table, which that environment generates.
     #[cfg(feature = "foreign")]
     pub const fn with_foreign(self, foreign: &'a [ForeignEntry], per_device: bool) -> Self {
         Rules { foreign, foreign_per_device: per_device, ..self }
     }
 }
 
-/// Why [`Bus::unbind`] did not release a device.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum UnbindError {
     /// The handle is stale, or the device has no binding to release.
@@ -273,7 +244,6 @@ pub enum UnbindError {
     Leaked(Held),
 }
 
-/// Why [`Bus::add`] refused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AddError {
     Full,
@@ -286,6 +256,10 @@ pub enum WindowRefusal {
     KernelImage,
     InterruptController,
     Iommu,
+    /// A page ring 3 would map holds another device's registers.
+    SharedPage,
+    /// The protected ranges could not all be recorded, so no window is checked against them.
+    Unchecked,
 }
 
 /// Ranges the kernel marks with [`Bus::protect`].
@@ -323,6 +297,16 @@ pub struct Bus {
     refused: u32,
     /// The next bind's [`Slot::seq`].
     next_seq: u32,
+    /// The granule ring 3 maps registers in; 1 until the kernel sets it.
+    page: u64,
+    /// A bus master's window may share its pages: its ring-3 holder is kernel-trust already.
+    shared_masters: bool,
+    /// Whether an IOMMU confines a device: its ring-3 holder is then not kernel-trust.
+    confined: fn(&Device) -> bool,
+    /// Do two devices share an isolation group? Set by the kernel; it must not take the bus lock.
+    grouped: fn(&Device, &Device) -> bool,
+    /// Every window is refused: [`Bus::refuse_every_window`].
+    unchecked: bool,
 }
 
 const FREE: Slot = Slot {
@@ -330,6 +314,9 @@ const FREE: Slot = Slot {
     state: State::Free,
     binding: Binding::None,
     user_maps: 0,
+    regs: Claimant::Nobody,
+    dma: Claimant::Nobody,
+    dma_claims: 0,
     seq: 0,
     suspended: false,
     generation: 0,
@@ -337,7 +324,52 @@ const FREE: Slot = Slot {
 
 impl Bus {
     pub const fn new() -> Self {
-        Bus { slots: [FREE; MAX_DEVICES], protected: [None; PROTECTED_RANGES], refused: 0, next_seq: 0 }
+        Bus {
+            slots: [FREE; MAX_DEVICES],
+            protected: [None; PROTECTED_RANGES],
+            refused: 0,
+            next_seq: 0,
+            page: 1,
+            shared_masters: false,
+            confined: |_| false,
+            grouped: |_, _| false,
+            unchecked: false,
+        }
+    }
+
+    /// How ring 3 maps a window: in whole `page`s, and whether a bus master's may share one.
+    pub fn set_user_pages(&mut self, page: u64, shared_masters: bool) {
+        self.page = page.max(1);
+        self.shared_masters = shared_masters;
+    }
+
+    /// How the kernel tells a device an IOMMU confines; it must not take the bus lock.
+    pub fn set_confinement(&mut self, confined: fn(&Device) -> bool) {
+        self.confined = confined;
+    }
+
+    /// How the kernel tells two devices of one isolation group; it must not take the bus lock. One task at a time holds
+    /// the registers or DMA of a group's members: [`Self::claim_user_window_by`], [`Self::claim_dma_window`] and
+    /// [`Self::claim_user_ports`] refuse a device whose group peer is held by another task.
+    pub fn set_group_peers(&mut self, same_group: fn(&Device, &Device) -> bool) {
+        self.grouped = same_group;
+    }
+
+    fn has_group_peer(&self, h: Handle) -> bool {
+        self.get(h).is_some_and(|me| self.iter().any(|(o, s)| o != h && (self.grouped)(&me.dev, &s.dev)))
+    }
+
+    /// Does a group peer of `h` have registers or DMA held by a task other than `tid`?
+    fn group_held(&self, h: Handle, tid: u32) -> bool {
+        let Some(me) = self.get(h) else { return false };
+        self.iter().any(|(o, s)| o != h && (self.grouped)(&me.dev, &s.dev) && (!s.regs.open_to(tid) || !s.dma.open_to(tid)))
+    }
+
+    /// `base..base+size` widened to whole pages: what a map of it exposes.
+    pub fn pages_of(&self, base: u64, size: u64) -> (u64, u64) {
+        let lo = base - base % self.page;
+        let hi = base.saturating_add(size).div_ceil(self.page).saturating_mul(self.page);
+        (lo, hi - lo)
     }
 
     pub fn refused(&self) -> u32 {
@@ -356,6 +388,9 @@ impl Bus {
         s.state = State::Detected;
         s.binding = Binding::None;
         s.user_maps = 0;
+        s.regs = Claimant::Nobody;
+        s.dma = Claimant::Nobody;
+        s.dma_claims = 0;
         s.suspended = false;
         s.generation = s.generation.wrapping_add(1);
         Ok(Handle::new(i))
@@ -382,14 +417,8 @@ impl Bus {
         self.iter().filter(|(_, s)| s.dev.matches(pattern)).nth(nth).map(|(h, _)| h)
     }
 
-    /// The register window ring 3 may map for `h`: the device exists, has a
-    /// window, and its life has settled with no kernel driver in it. Refused:
-    /// `Detected` (the stage that binds it has not run: a kernel driver may
-    /// still take it), `Probing` (a driver is being asked right now),
-    /// `ProbeFailed` (a driver may have programmed queues and
-    /// DMA addresses before it failed: ring 3 must not write the registers it
-    /// left) and `Bound` to a native driver (a kernel-driven device's
-    /// registers are the kernel's).
+    /// Only settled devices with an eligible window can be mapped. A failed probe may
+    /// have programmed DMA queues, so its registers remain off limits to ring 3.
     pub fn user_window(&self, h: Handle) -> Option<(u64, u64)> {
         let s = self.get(h)?;
         if !s.user_settled() || s.dev.size == 0 || self.window_refusal(h).is_some() {
@@ -410,34 +439,49 @@ impl Bus {
         }
     }
 
-    /// Why the window of `h` is not ring 3's regardless of its life: it is, or
-    /// overlaps, a protected range, an interrupt controller or an IOMMU.
+    /// Refuse ring 3 every window ([`WindowRefusal::Unchecked`]): what a kernel that fails closed does
+    /// when [`protect`](Self::protect) could not record a range.
+    pub fn refuse_every_window(&mut self) {
+        self.unchecked = true;
+    }
+
+    /// Why the window of `h` is not ring 3's regardless of its life: the pages
+    /// it is mapped in are, or overlap, a protected range, an interrupt
+    /// controller or an IOMMU, or hold another device's registers; or every
+    /// window is refused.
     pub fn window_refusal(&self, h: Handle) -> Option<WindowRefusal> {
         let s = self.get(h)?;
         let (base, size) = (s.dev.base, s.dev.size);
-        if s.dev.kind != BusKind::Dt || size == 0 {
+        if size == 0 {
             return None;
         }
-        if let Some(r) = block_role(&s.dev) {
-            return Some(r);
+        if self.unchecked && !cfg!(feature = "window-unchecked-canary") {
+            return Some(WindowRefusal::Unchecked);
         }
-        if cfg!(feature = "window-overlap-canary") {
-            return None;
+        let (lo, len) = self.pages_of(base, size);
+        let others = || self.iter().filter(move |&(o, _)| o != h).map(|(_, o)| &o.dev);
+        if s.dev.kind == BusKind::Dt {
+            if let Some(r) = block_role(&s.dev) {
+                return Some(r);
+            }
+            if cfg!(feature = "window-overlap-canary") {
+                return None;
+            }
+            if let Some(&(_, _, why)) = self.protected.iter().flatten().find(|&&(b, z, _)| overlaps(lo, len, b, z)) {
+                return Some(why);
+            }
+            if let Some(r) = others().find_map(|o| block_role(o).filter(|_| overlaps(lo, len, o.base, o.size))) {
+                return Some(r);
+            }
         }
-        if let Some(&(_, _, why)) = self.protected.iter().flatten().find(|&&(b, z, _)| overlaps(base, size, b, z)) {
-            return Some(why);
-        }
-        self.iter().filter(|&(o, _)| o != h).find_map(|(_, o)| {
-            block_role(&o.dev).filter(|_| overlaps(base, size, o.dev.base, o.dev.size))
-        })
+        let neighbour = |o: &Device| overlaps(lo, len, o.base, o.size) && !overlaps(base, size, o.base, o.size);
+        let trusted = self.shared_masters && s.dev.may_master_bus() && !(self.confined)(&s.dev);
+        let shared = others().any(|o| neighbour(o) && (block_role(o).is_some() || !trusted));
+        shared.then_some(WindowRefusal::SharedPage)
     }
 
-    /// [`user_window`](Self::user_window), and book a mapping of it: from now
-    /// on no native driver is bound to the device (a bind refuses with
-    /// [`ProbeError::Busy`]). A task's mapping cannot be taken back, so the
-    /// bus keeps the kernel off the window instead. [`unclaim_user_window`]
-    /// (Self::unclaim_user_window) gives the booking back when the mapping
-    /// was not made.
+    /// Reserve the window against native binds. Undo the claim with
+    /// [`Self::unclaim_user_window`] only if the mapping fails.
     pub fn claim_user_window(&mut self, h: Handle) -> Option<(u64, u64)> {
         let window = self.user_window(h)?;
         let s = self.slot_mut(h)?;
@@ -445,19 +489,27 @@ impl Bus {
         Some(window)
     }
 
-    /// Book the opening of the I/O ports `first..=last` to a task, as a mapped
-    /// window is booked: every bus master whose I/O BAR holds one of them is
-    /// booked, so no native driver is bound to it afterwards. `Err(handle)`,
-    /// and nothing booked, when one of them is a device ring 3 may not have (a
-    /// kernel driver owns it or may still take it).
-    pub fn claim_user_ports(&mut self, first: u16, last: u16) -> Result<(), Handle> {
+    /// Reserve every bus master with an I/O BAR overlapping `first..=last` against native binds, for task `tid`.
+    /// If any device is ineligible (a kernel driver owns it, or another task holds it or a group peer), return its
+    /// handle and reserve none.
+    pub fn claim_user_ports(&mut self, first: u16, last: u16, tid: u32) -> Result<(), Handle> {
         let hit = |s: &Slot| s.dev.may_master_bus() && s.dev.io_bar_over(first, last);
         if let Some(i) = self.slots.iter().position(|s| s.state != State::Free && hit(s) && !s.user_settled()) {
+            return Err(Handle::new(i));
+        }
+        let other_task = (0..self.slots.len()).find(|&i| {
+            let s = &self.slots[i];
+            s.state != State::Free
+                && hit(s)
+                && (!s.dma.open_to(tid) || self.group_held(Handle::new(i), tid))
+        });
+        if let Some(i) = other_task {
             return Err(Handle::new(i));
         }
         if !cfg!(feature = "ports-claim-canary") {
             for s in self.slots.iter_mut().filter(|s| s.state != State::Free && hit(s)) {
                 s.user_maps = s.user_maps.saturating_add(1);
+                s.regs = s.regs.with(tid);
             }
         }
         Ok(())
@@ -468,6 +520,9 @@ impl Bus {
     pub fn unclaim_user_ports(&mut self, first: u16, last: u16) {
         for s in self.slots.iter_mut().filter(|s| s.state != State::Free && s.dev.may_master_bus() && s.dev.io_bar_over(first, last)) {
             s.user_maps = s.user_maps.saturating_sub(1);
+            if s.user_maps == 0 {
+                s.regs = Claimant::Nobody;
+            }
         }
     }
 
@@ -476,7 +531,80 @@ impl Bus {
     pub fn unclaim_user_window(&mut self, h: Handle) {
         if let Some(s) = self.slot_mut(h) {
             s.user_maps = s.user_maps.saturating_sub(1);
+            if s.user_maps == 0 {
+                s.regs = Claimant::Nobody;
+            }
         }
+    }
+
+    /// [`Self::claim_user_window`], and `tid` is noted as holding the registers.
+    pub fn claim_user_window_by(&mut self, h: Handle, tid: u32) -> Option<(u64, u64)> {
+        if self.get(h).is_some_and(|s| !s.dma.open_to(tid)) || self.group_held(h, tid) {
+            return None;
+        }
+        let window = self.claim_user_window(h)?;
+        let s = self.slot_mut(h)?;
+        s.regs = s.regs.with(tid);
+        Some(window)
+    }
+
+    /// Book the window for a DMA binding of task `tid`. One task holds a device's DMA at a time: another
+    /// task's booking is refused while the first is open, and so is a grouped device whose registers another task
+    /// mapped, or whose group peer another task holds. (A register mapping is never given back, so a lone device
+    /// whose driver restarted still binds.) Give it back with [`Self::unclaim_dma_window`].
+    pub fn claim_dma_window(&mut self, h: Handle, tid: u32) -> Option<(u64, u64)> {
+        let window = self.user_window(h)?;
+        if self.group_held(h, tid) {
+            return None;
+        }
+        let grouped = self.has_group_peer(h);
+        let s = self.slot_mut(h)?;
+        if !s.dma.open_to(tid) || (grouped && !s.regs.open_to(tid)) {
+            return None;
+        }
+        s.dma = Claimant::Task(tid);
+        s.dma_claims = s.dma_claims.saturating_add(1);
+        s.user_maps = s.user_maps.saturating_add(1);
+        Some(window)
+    }
+
+    /// Give back one booking of [`Self::claim_dma_window`].
+    pub fn unclaim_dma_window(&mut self, h: Handle) {
+        if let Some(s) = self.slot_mut(h) {
+            s.dma_claims = s.dma_claims.saturating_sub(1);
+            if s.dma_claims == 0 {
+                s.dma = Claimant::Nobody;
+            }
+        }
+        self.unclaim_user_window(h);
+    }
+
+    /// The task holding `h`'s DMA bookings, if one does.
+    pub fn dma_owner(&self, h: Handle) -> Option<u32> {
+        match self.get(h)?.dma {
+            Claimant::Task(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// May `tid` bind DMA for the isolation group `member` names, besides `except` (the device it books)?
+    /// Every other member must have no kernel driver and no other task's registers or DMA. `Ok` says
+    /// whether a member holds a live DMA binding already.
+    pub fn peers_open_to(&self, except: Handle, tid: u32, member: impl Fn(&Device) -> bool) -> Result<bool, PeerRefusal> {
+        let mut held = false;
+        for (h, s) in self.iter() {
+            if h == except || !member(&s.dev) {
+                continue;
+            }
+            if !s.user_settled() {
+                return Err(PeerRefusal::Driver);
+            }
+            if !s.regs.open_to(tid) || !s.dma.open_to(tid) {
+                return Err(PeerRefusal::OtherTask);
+            }
+            held |= s.dma_claims != 0;
+        }
+        Ok(held)
     }
 
     fn slot_mut(&mut self, h: Handle) -> Option<&mut Slot> {
@@ -484,9 +612,7 @@ impl Bus {
         (s.state != State::Free).then_some(s)
     }
 
-    /// The first admitted device a foreign entry of `class` matched: its
-    /// class server is wanted. The launcher of that class's server asks
-    /// this; a class none of whose ids matched starts nothing.
+    /// The launcher starts a class server only if a device is bound to the class.
     #[cfg(feature = "foreign")]
     pub fn foreign_class_bound(&self, class: &str) -> Option<Handle> {
         self.iter()
@@ -494,10 +620,8 @@ impl Bus {
             .map(|(h, _)| h)
     }
 
-    /// The leaf modules of `class` that an admitted device justifies, each
-    /// once, in bind order, written to `out`; how many were written. A device
-    /// that matched but was not admitted adds none, and a full `out` drops the
-    /// rest (a module left out is a module refused, never one admitted).
+    /// Write distinct modules for devices bound to this class in slot order and return the count.
+    /// Modules beyond the capacity of `out` are excluded from admission.
     #[cfg(feature = "foreign")]
     pub fn foreign_modules_wanted(&self, class: &str, out: &mut [Name]) -> usize {
         let mut n = 0;
@@ -548,7 +672,6 @@ impl Bus {
         seq
     }
 
-    /// The devices bound to a native driver, newest bind first.
     fn native_newest_first(&self) -> ([Option<(Handle, u32)>; MAX_DEVICES], usize) {
         let mut out = [None; MAX_DEVICES];
         let mut n = 0;
@@ -562,7 +685,6 @@ impl Bus {
         (out, n)
     }
 
-    /// Is the device taken down by a suspend?
     pub fn suspended(&self, h: Handle) -> bool {
         self.get(h).is_some_and(|s| s.suspended)
     }
@@ -574,16 +696,9 @@ impl Bus {
         }
     }
 
-    /// First step of a bind, under the lock: act on the verdict for `h`. A
-    /// verdict with no driver to ask is settled here; a native driver is
-    /// not asked here: the slot goes to `Probing` (no other bind starts on
-    /// it, ring 3 gets no window of it) and the caller asks the driver with
-    /// the lock released ([`Plan::Probe`]).
+    /// Reserve a native probe under the lock before calling its driver with the lock released.
     fn plan_verdict<'a>(&mut self, h: Handle, verdict: Verdict<'a>) -> Plan<'a> {
         let Some(slot) = self.get(h) else { return Plan::Skip };
-        // A device in a bind's hands, or still bound (an unbind that did not
-        // complete), is not decided again: nothing probes over a driver
-        // that has not let go.
         if matches!(slot.state, State::Probing | State::Bound) {
             return Plan::Skip;
         }
@@ -601,19 +716,14 @@ impl Bus {
         }
     }
 
-    /// [`plan_verdict`](Self::plan_verdict) for a verdict that binds `choice`.
     fn plan_choice<'a>(&mut self, h: Handle, choice: Choice<'a>) -> Plan<'a> {
         let Some(slot) = self.get(h) else { return Plan::Skip };
-        // A device in a bind's hands, or still bound (an unbind that did not
-        // complete), is not decided again: nothing probes over a driver
-        // that has not let go.
         if matches!(slot.state, State::Probing | State::Bound) {
             return Plan::Skip;
         }
         let dev = slot.dev;
         let mapped = slot.user_maps != 0;
         match choice {
-            // A task holds a mapping of the window: the driver is not asked.
             Choice::Native(name) if mapped => {
                 self.settle(h, State::ProbeFailed);
                 Plan::Done(Outcome::ProbeFailed { dev, driver: name, err: ProbeError::Busy })
@@ -635,7 +745,6 @@ impl Bus {
         }
     }
 
-    /// Last step of a native bind, under the lock again: the driver's answer.
     fn finish_probe<'a>(&mut self, h: Handle, name: &'a str, answer: Result<(), ProbeError>) -> Option<Outcome<'a>> {
         let dev = self.get(h)?.dev;
         Some(match answer {
@@ -679,18 +788,12 @@ impl Outcome<'_> {
     }
 }
 
-/// What one locked step of a bind left to do.
 enum Plan<'a> {
-    /// Nothing: no such device, or another bind has it in hand.
     Skip,
-    /// Decided under the lock; only the report is left.
     Done(Outcome<'a>),
-    /// Ask native driver `name` about `dev`, lock released, then
-    /// [`Bus::finish_probe`].
     Probe { dev: Device, name: &'a str },
 }
 
-/// Carry out a [`Plan`]: the driver calls and the report, with no lock held.
 fn run_plan<A: Access + ?Sized>(
     bus: &mut A,
     h: Handle,
@@ -712,35 +815,17 @@ fn run_plan<A: Access + ?Sized>(
     }
 }
 
-/// What [`Access::reconcile`] does with one device.
 enum Act<'a> {
     Keep,
-    /// One native driver for another.
     Rebind(&'a str),
-    /// Unbind, then decide again.
     Replace,
 }
 
-/// A way to reach a [`Bus`] that may take its lock in short steps.
+/// Hold the bus lock for one device's state change at a time to bound spinlock latency.
+/// Call drivers and report events after releasing the lock.
 ///
-/// The operations that call drivers and print ([`bind`](Self::bind),
-/// [`bind_where`](Self::bind_where), [`unbind`](Self::unbind),
-/// [`rebind`](Self::rebind), [`reconcile`](Self::reconcile)) are written
-/// over `with` rather than over a `&mut Bus`, so that each takes the lock
-/// only for the state change of one device: collect under the lock, act
-/// after. A driver's probe and a `[HWBUS]` line run with the lock released.
-/// In the kernel the lock is a spinlock with a hold bound
-/// (`LOCK_MAX_HOLD_US`) and the bus is walked at boot, device by device;
-/// holding it across the whole walk, a probe or a printed line was the
-/// longest hold of the boot.
-///
-/// One caller at a time runs these operations on a bus (the boot stages, then
-/// the topology install): a device a bind has in hand is `Probing`, which
-/// keeps ring 3 and a second bind off it, but two concurrent unbinds of one
-/// device are not arbitrated.
-///
-/// A plain [`Bus`] is an `Access` (the host tests); the kernel's is
-/// `azos_drv_bus::hwbus::Locked`.
+/// Callers must serialize lifecycle operations. In particular, two unbinds
+/// of the same device could both enter the driver's remove callback.
 pub trait Access {
     /// Run `f` on the bus, under its lock.
     fn with<R>(&mut self, f: impl FnOnce(&mut Bus) -> R) -> R;
@@ -752,7 +837,6 @@ pub trait Access {
         Ok(h)
     }
 
-    /// Decide and apply for one device.
     fn bind(&mut self, h: Handle, rules: &Rules<'_>, drivers: &mut dyn Drivers, sink: &mut dyn Sink) {
         let plan = self.with(|b| {
             let Some(slot) = b.get(h) else { return Plan::Skip };
@@ -768,12 +852,8 @@ pub trait Access {
         self.bind_where(rules, drivers, sink, &|_, _| true);
     }
 
-    /// As [`bind_all`](Self::bind_all), for the `Detected` devices whose
-    /// verdict `accept` takes; the rest stay `Detected` for a later pass. The
-    /// boot binds in stages (the entropy device before the PCI bring-up, the
-    /// disk before the filesystem, the NIC after it) because the drivers
-    /// depend on each other's order: each stage names the drivers it wants.
-    /// `accept` runs under the lock: it must be cheap and take no lock.
+    /// Devices skipped by `accept` remain detected for later boot stages. The predicate
+    /// runs under the bus lock and must be cheap and acquire no locks.
     fn bind_where(
         &mut self,
         rules: &Rules<'_>,
@@ -799,21 +879,14 @@ pub trait Access {
         }
     }
 
-    /// Run the decision again for every live device under `rules` (a signed
-    /// topology arrived after the built-in one bound the first devices) and
-    /// bring each to what it says: a device bound to a driver the new rules do
-    /// not choose is unbound and rebound, one they do not admit is unbound
-    /// and left `NotAdmitted`, one they now admit is bound. A device whose
-    /// verdict is what it already is stays untouched: its driver is not
-    /// disturbed.
+    /// Apply the installed topology to devices already decided under the previous rules.
+    /// Preserve unchanged bindings and respect drivers that refuse removal.
     fn reconcile(&mut self, rules: &Rules<'_>, drivers: &mut dyn Drivers, sink: &mut dyn Sink) {
         for i in 0..MAX_DEVICES {
             let h = Handle::new(i);
             let act = self.with(|b| {
                 let s = b.slots[i];
-                // A device still `Detected` waits for the stage that binds it,
-                // which decides under the rules then in force; one `Probing`
-                // is in a bind's hands.
+                // Later boot stages will bind detected devices under the rules then in force.
                 if matches!(s.state, State::Free | State::Detected | State::Probing) {
                     return Act::Keep;
                 }
@@ -826,16 +899,13 @@ pub trait Access {
                     }
                     (Verdict::NotAdmitted { .. }, State::NotAdmitted, _) => true,
                     (Verdict::Unmatched, State::Unmatched, _) => true,
-                    // A probe that failed is not tried again for a verdict that
-                    // still says bind: the same driver would fail the same way.
+                    // A topology update does not retry failed probes with a bind verdict.
                     (Verdict::Bind(_), State::ProbeFailed, _) => true,
                     _ => false,
                 };
                 if same {
                     return Act::Keep;
                 }
-                // One native driver for another: a rebind. A driver that will not
-                // let go keeps its device and the new rules wait for the next boot.
                 match (verdict, s.state, s.binding) {
                     (Verdict::Bind(Choice::Native(n)), State::Bound, Binding::Native(_)) => Act::Rebind(n),
                     _ => Act::Replace,
@@ -855,12 +925,8 @@ pub trait Access {
         }
     }
 
-    /// Take back every device bound to the foreign class `class`, as "detected,
-    /// not admitted" for [`Refusal::ModuleList`]: the kernel refused the
-    /// class's module list whole, so its server drives none of them, and the
-    /// bus must not show them bound. Each is reported (the kernel records the
-    /// refusal) and the next decision (`reconcile`) takes them up again.
-    /// How many were taken back.
+    /// A rejected module list revokes every binding of the class. Report each refusal
+    /// and return the number revoked. A later reconciliation can admit them again.
     #[cfg(feature = "foreign")]
     fn refuse_foreign_class(&mut self, class: &str, rules: &Rules<'_>, sink: &mut dyn Sink) -> usize {
         let mut n = 0;
@@ -905,9 +971,7 @@ pub trait Access {
                 let held = drivers.held(h, &dev);
                 if !cfg!(feature = "unbind-canary") && !held.is_empty() {
                     sink.event(&Event::UnbindLeaked { h, dev: &dev, driver: n.as_str(), held });
-                    // The driver's unbind ran and may have taken the device
-                    // out of service: its own probe brings it back, so the
-                    // device stays bound and working.
+                    // Removal may have stopped the hardware even though the resources are still held.
                     if let Err(err) = drivers.probe(n.as_str(), h, &dev) {
                         self.with(|b| b.settle(h, State::ProbeFailed));
                         sink.event(&Event::ProbeFailed { h, dev: &dev, driver: n.as_str(), err });
@@ -940,12 +1004,9 @@ pub trait Access {
         self.with(|b| matches!(b.get(h), Some(s) if s.state == State::Bound))
     }
 
-    /// Take every device bound to a native driver down for a system suspend,
-    /// newest bind first (a device is down before what it was bound after).
-    /// All or nothing: the first refusal brings the ones already down back
-    /// up, oldest first, and answers `Err(1)`. A device bound to a foreign
-    /// class server is the ring-3 host's to take down (the power service,
-    /// over `DevicePower`).
+    /// Suspend native drivers in reverse bind order. On the first refusal, attempt to
+    /// resume suspended devices in bind order and return `Err(1)`. The ring-3 power
+    /// service handles foreign drivers through `DevicePower`.
     fn quiesce(&mut self, drivers: &mut dyn Drivers, sink: &mut dyn Sink) -> Result<(), u32> {
         let (order, n) = self.with(|b| b.native_newest_first());
         for &(h, _) in order[..n].iter().flatten() {

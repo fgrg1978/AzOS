@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Frozen-after-boot state: the invariant mask `probe` reports, the violation
-//! ring, and the one PSCI entry a resume may use. All of it is `.bss`, carved
-//! at link time.
+//! The invariant mask and the entry count `probe` reports, the violation ring, and the one PSCI entry a resume may use. All of it is `.bss`, carved at link time.
 
 use azos_hyp_api::{Ring, Violation};
 use core::cell::UnsafeCell;
@@ -23,6 +21,10 @@ pub struct Hyp {
 // One thread per PE at init, and the ring is taken only under `ring_lock`.
 unsafe impl Sync for Hyp {}
 
+/// EL2 entries served on any PE. The trapped-TTBR0 fast path in `entry.rs` adds to it in asm.
+#[cfg(feature = "entry-count")]
+pub static ENTRIES: AtomicU64 = AtomicU64::new(0);
+
 pub static HYP: Hyp = Hyp {
     inv: AtomicU64::new(0),
     legal_entry: AtomicU64::new(0),
@@ -32,7 +34,7 @@ pub static HYP: Hyp = Hyp {
 };
 
 impl Hyp {
-    /// Primary PE, once: mark the ring live.
+    /// Primary PE, once.
     pub fn init_once(&self) {
         self.inited.store(true, Ordering::Release);
     }
@@ -53,7 +55,7 @@ impl Hyp {
         self.legal_entry.store(entry, Ordering::Release);
     }
 
-    /// The entry in force; 0 until one is set.
+    /// 0 until one is set.
     pub fn legal_entry(&self) -> u64 {
         self.legal_entry.load(Ordering::Acquire)
     }
@@ -79,8 +81,7 @@ impl Hyp {
     }
 }
 
-/// Test-and-set lock. EL2 runs with interrupts masked, so it is never held
-/// across a sleep.
+/// Test-and-set lock. EL2 runs with interrupts masked, so it is never held across a sleep.
 pub struct SpinLock(AtomicBool);
 
 impl SpinLock {

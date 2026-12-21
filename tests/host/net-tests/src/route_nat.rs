@@ -35,7 +35,10 @@ const FIN: u8 = 0x01;
 const PORT_MIN: u16 = azos_limits::NAT_PORT_MIN as u16;
 const PORT_MAX: u16 = azos_limits::NAT_PORT_MAX as u16;
 
-struct Session(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+struct Session(
+    #[expect(dead_code, reason = "the guard holds the fixture lock through teardown")]
+    std::sync::MutexGuard<'static, ()>,
+);
 
 impl Drop for Session {
     fn drop(&mut self) {
@@ -455,7 +458,8 @@ fn udp_is_masqueraded_and_the_answer_is_translated_back() {
     raw::reset();
     from_wan(&udp(REMOTE, IP_W, 54, wan_port, b"x"));
     from_wan(&udp(REMOTE2, IP_W, 53, wan_port, b"x"));
-    from_wan(&udp(REMOTE, IP_W, 53, wan_port.wrapping_add(7), b"x"));
+    let unused = (PORT_MIN..=PORT_MAX).find(|p| *p != wan_port && *p != other).unwrap();
+    from_wan(&udp(REMOTE, IP_W, 53, unused, b"x"));
     assert!(nothing_on_the_wire(), "a wrong remote port, remote or local port is not NAT traffic");
 
     from_wan(&udp(REMOTE, IP_W, 53, wan_port, b"answer"));
@@ -467,6 +471,27 @@ fn udp_is_masqueraded_and_the_answer_is_translated_back() {
     assert_eq!(back[0].pkt.ttl(), 63);
     assert!(back[0].pkt.checksums_hold());
     assert_eq!(&back[0].pkt.l4()[8..], b"answer");
+}
+
+#[test]
+fn nat_mapping_waits_for_seed() {
+    const SEED: u64 = 0x1234_5678;
+    let _g = begin();
+    let unseeded = crate::random_source::install(crate::random_source::unseeded_source, SEED);
+    let mut pkt = udp(HOST, REMOTE, 5000, 53, b"q");
+    raw::reset();
+    from_lan(&pkt);
+    assert!(sent_by(MAC_W).is_empty(), "a flow left the uplink before the seed");
+    assert_eq!(nat::outbound(&mut pkt, 20, 2, IP_W, now()), Err(nat::Refused::Unseeded));
+    assert_eq!(nat::tracked(now()), 0);
+    drop(unseeded);
+    let _source = crate::random_source::install(crate::random_source::seeded_source, SEED);
+    let ports = || (5000..5010).map(|p| out_via_wan(&udp(HOST, REMOTE, p, 53, b"q")).pkt.sport())
+        .collect::<Vec<_>>();
+    let drawn = ports();
+    nat::reset_for_test(true);
+    nat::pin_seed_for_test(SEED);
+    assert_eq!(drawn, ports());
 }
 
 #[test]

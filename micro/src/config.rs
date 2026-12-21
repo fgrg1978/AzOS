@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `azos_limits` from `make micro`. No default of its own. The asserts are the relations between the symbols.
+//! `azos_limits`, filled in by `make micro`. This crate picks no defaults of its own.
+//! The asserts are the relations between those symbols.
 
 pub const MAX_TASKS: usize = azos_limits::MICRO_MAX_TASKS;
 pub const MAX_ENDPOINTS: usize = azos_limits::MICRO_MAX_ENDPOINTS;

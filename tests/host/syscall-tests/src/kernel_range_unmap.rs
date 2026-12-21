@@ -14,7 +14,7 @@ const VA: usize = 0x20_0000_0000;
 const PA: usize = 0x2_0000_0000;
 
 #[test]
-fn a_kernel_range_unmap_splits_only_the_straddled_blocks_and_flushes_once() {
+fn unmap_splits_straddlers_flushes_once() {
     let _g = serial();
     azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE).unwrap();
     let kpt = azos_mm::vmm::kernel_pagetable();

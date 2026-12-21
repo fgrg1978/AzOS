@@ -3,7 +3,7 @@
 //! `mem = "locked"` is a reservation and must declare `mem_pages`. Anything else is a ceiling. A ring-3 row with none takes `RING3_MEM_PAGES_DEFAULT`.
 //! A topology page is 4 KiB on every ISA, including a 16 or 64 KiB granule. [`frames_for`] is `ceil(n * 4 KiB / PAGE_SIZE)`. [`units_for`] is `f * PAGE_SIZE / 4 KiB`.
 //! A COW break is observed, not charged. A row that may fork is counted twice. A locked row never forks.
-//! `instances = N` is N live tasks. Fork children are not instances.
+//! `instances = N` is N live tasks. A fork child is one of them.
 //!
 //! # The rule
 //!

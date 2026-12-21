@@ -424,64 +424,32 @@ fn fdt_props(props: &[(&str, &[u8])], chosen_name: &str) -> Vec<u8> {
 }
 
 #[test]
-fn rng_seed_of_any_length_is_folded_and_erased() {
-    // 32 bytes: the XOR of its four big-endian words.
-    let rng: Vec<u8> = (1u8..=32).collect();
-    let mut want = 0u64;
-    for c in rng.chunks(8) {
-        want ^= u64::from_be_bytes(c.try_into().unwrap());
+fn slide_preserves_pool_input() {
+    let kaslr = 0x0123_4567_89AB_CDEFu64.to_be_bytes();
+    let rng: Vec<u8> = (1..=32).collect();
+    for props in [
+        [("kaslr-seed", &kaslr[..]), ("rng-seed", &rng[..])],
+        [("rng-seed", &rng[..]), ("kaslr-seed", &kaslr[..])],
+    ] {
+        let mut blob = fdt_props(&props, "chosen");
+        let mut expected = blob.clone();
+        let at = expected.windows(8).position(|w| w == kaslr).unwrap();
+        expected[at..at + 8].fill(0);
+        // SAFETY: the test owns the complete writable tree.
+        let seed = unsafe { take_dt_seed(blob.as_mut_ptr(), blob.len()) };
+        assert_eq!(seed, Some(u64::from_be_bytes(kaslr)));
+        assert_eq!(blob, expected);
+        // SAFETY: same tree, with only rng-seed left.
+        assert_eq!(unsafe { take_dt_seed(blob.as_mut_ptr(), blob.len()) }, None);
+        assert_eq!(blob, expected);
     }
-    let mut b = fdt_props(&[("rng-seed", &rng)], "chosen");
-    let n = b.len();
-    assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, Some(want));
-    assert!(!b.windows(8).any(|w| w == &rng[..8]), "the seed is gone from memory");
-    assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, None, "erased: a second read finds zeros");
-    // A length that is not a multiple of eight: the last word is zero-padded on the right.
-    let odd = [0xAAu8, 0xBB, 0xCC];
-    let mut b = fdt_props(&[("rng-seed", &odd)], "chosen");
-    let n = b.len();
-    assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, Some(0xAABB_CC00_0000_0000));
-    // An empty property is no seed.
-    let mut b = fdt_props(&[("rng-seed", &[])], "chosen");
-    let n = b.len();
-    assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, None);
 }
 
 #[test]
-fn both_properties_are_taken_and_mixed() {
-    let k = 0x0123_4567_89AB_CDEFu64.to_be_bytes();
-    let r = 0xFF00_FF00_FF00_FF00u64.to_be_bytes();
-    // Either order in the node.
-    for props in [[("kaslr-seed", &k[..]), ("rng-seed", &r[..])], [("rng-seed", &r[..]), ("kaslr-seed", &k[..])]] {
-        let mut b = fdt_props(&props, "chosen");
-        let n = b.len();
-        assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, mix(Some(0x0123_4567_89AB_CDEF), Some(0xFF00_FF00_FF00_FF00)));
-        assert!(!b.windows(8).any(|w| w == k || w == r), "both are erased");
-    }
-    // Only /chosen counts; a sibling of that name does not.
-    let mut b = fdt_props(&[("rng-seed", &r[..])], "chosen2");
-    let n = b.len();
-    assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, None);
-    // A property after one that is seed-shaped but of the wrong length is still found.
-    let mut b = fdt_props(&[("kaslr-seed", &k[..4]), ("rng-seed", &r[..])], "chosen");
-    let n = b.len();
-    assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, Some(0xFF00_FF00_FF00_FF00));
-}
-
-#[test]
-fn a_bootloader_that_copies_one_seed_into_both_properties_keeps_it() {
-    let k = 0x0123_4567_89AB_CDEFu64.to_be_bytes();
-    let mut b = fdt_props(&[("kaslr-seed", &k[..]), ("rng-seed", &k[..])], "chosen");
-    let n = b.len();
-    let got = unsafe { take_dt_seed(b.as_mut_ptr(), n) };
-    assert!(got.is_some_and(|v| v != 0), "{got:?}");
-}
-
-#[test]
-fn a_tree_damaged_after_the_seed_still_returns_what_was_erased() {
+fn truncation_preserves_taken_seed() {
     let r = [7u8; 8];
     let want = u64::from_be_bytes(r);
-    let good = fdt_props(&[("rng-seed", &r[..]), ("bootargs", b"x\0")], "chosen");
+    let good = fdt_props(&[("kaslr-seed", &r[..]), ("bootargs", b"x\0")], "chosen");
     let mut b = good.clone();
     let n = b.len();
     assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, Some(want));
@@ -611,7 +579,7 @@ fn every_failure_says_why() {
 }
 
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host harness examines Arm mappings without installing them")]
 #[path = "../../../../arch/aarch64/src/mmu/mod.rs"]
 mod aarch64_mmu;
 
@@ -743,7 +711,7 @@ mod aarch64_layout {
 }
 
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host harness examines RISC-V mappings without installing them")]
 #[path = "../../../../arch/riscv/src/mmu.rs"]
 mod riscv_mmu;
 
@@ -893,7 +861,7 @@ mod riscv64_layout {
 }
 
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host harness examines x86 mappings without installing them")]
 #[path = "../../../../arch/x86_64/src/mmu.rs"]
 mod x86_mmu;
 
@@ -949,7 +917,7 @@ mod x86_64_layout {
     }
 
     #[test]
-    fn the_image_page_directory_maps_every_byte_onto_its_frame() {
+    fn image_directory_maps_sampled_offsets() {
         let pa = 0x10_1000u64;
         let bytes = 30 * MIB;
         let phase = pa & (x::LAYOUT.align - 1);
@@ -973,7 +941,7 @@ mod x86_64_layout {
     }
 
     #[test]
-    fn the_ap_tables_follow_the_slid_image() {
+    fn ap_tables_follow_slid_image() {
         // `smp::build_image_map` over a slid range: 4 KiB leaves onto the same frames.
         let pa = 0x10_1000u64;
         let bytes = 8 * MIB;
@@ -993,14 +961,14 @@ mod x86_64_layout {
     }
 
     #[test]
-    fn a_pd_that_would_overflow_is_not_written_past() {
+    fn image_pd_stops_at_end() {
         let mut pd = [0u64; 512];
         assert_eq!(x::fill_image_pd(&mut pd, 500, 0x20_0000, 40), 12);
         assert_eq!(pd[511] & 0x83, 0x83);
     }
 
     #[test]
-    fn without_a_slide_nothing_is_reported_slid() {
+    fn no_slide_reports_nothing_slid() {
         assert!(!x::image_slid());
         assert_eq!(x::slide_bits(), 0);
         assert_eq!(x::seed_sources(), 0);

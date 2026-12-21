@@ -1,31 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The endpoint object, every ISA.
-//! Kernel tasks make the fast calls through `syscall_dispatch_out`, the arms
-//! ring 3 reaches.
-//!
-//! * `ipc_server_death_completes_call_peer_died`: a server accepts a call
-//!   and dies without answering; the caller's call returns `PeerDied`.
-//!   Canary `canary=ipc-no-peer-died`: the death leaves the accepted call in
-//!   service, nobody completes it, the caller never returns, and the wait
-//!   times out: `not ok`.
-//! * `ipc_endpoint_destroy_completes_call_revoked`: the owner destroys its
-//!   endpoint with a call in service and one queued; both return
-//!   `Revoked`.
-//! * `ipc_endpoint_many_callers_queue`: callers queue on one endpoint while
-//!   its server sleeps, then all are answered, each with its own reply.
-//! * `ipc_endpoint_slot_reused_after_grace`: a destroyed endpoint's slot is
-//!   held out of the pool until a grace period has passed (`call_rcu`).
-//!   Canary `canary=rcu-free-no-grace`: the slot is back at once, `not ok`.
-//! * `ipc_reply_warrant_moves_to_worker_and_is_send_once`: a
-//!   server accepts a call and moves its reply warrant to a worker task; the
-//!   server can no longer answer, the worker answers, the caller gets the
-//!   worker's words, and a second reply on the warrant is refused.
-//!   Canary `canary=ipc-reply-twice`: the second reply is delivered, `not ok`.
-//! * `waitgraph_ipc_call_boosts_server`: an RT client's call boosts a low-priority server
-//!   through the wait graph's IpcCall edge while it serves, and the reply
-//!   puts the server back at its base. Canary `canary=ipc-call-no-edge`: the
-//!   call takes no edge, the server serves at its base, `not ok`.
+//! Canary `canary=ipc-no-peer-died`: the death leaves the accepted call in service, nobody completes it, the caller never returns, and the wait times out: `not ok`.
+//! Canary `canary=rcu-free-no-grace`: the slot is back at once, `not ok`.
+//! Canary `canary=ipc-reply-twice`: the second reply is delivered, `not ok`.
+//! Canary `canary=ipc-call-no-edge`: the call takes no edge, the server serves at its base, `not ok`.
 
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 
@@ -48,19 +26,15 @@ fn sleep_ms(ms: u64) {
     azos_sched::task_block(azos_sched::WaitReason::Timer(due));
 }
 
-/// The client's capability on endpoint `name` (WRITE), as a raw handle.
 fn client_cap(name: &[u8]) -> Option<u64> {
     let me = azos_sched::current_task_tid();
     azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::WRITE, name).map(|c| c.raw().0 as u64)
 }
 
-/// Claim endpoint `name` as its server (READ).
 fn serve(name: &[u8]) -> bool {
     let me = azos_sched::current_task_tid();
     azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::READ, name).is_some()
 }
-
-// ── PeerDied ────────────────────────────────────────────────────────────────
 
 const DIE_EP: &[u8] = b"n5.die";
 static DIE_READY: AtomicBool = AtomicBool::new(false);
@@ -73,8 +47,7 @@ fn die_server(_: usize) {
     }
     DIE_READY.store(true, Ordering::Release);
     let mut out = SyscallOut::new();
-    // Take the call, then return without answering: the task exits with
-    // the call in service.
+    // Return without answering: the task exits with the call in service.
     let h = dispatch(SYS_IPC_ACCEPT, [0; 6], &mut out);
     DIE_ACCEPTED.store(h >= 0, Ordering::Release);
 }
@@ -106,8 +79,6 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── Revoked ─────────────────────────────────────────────────────────────────
-
 const REV_EP: &[u8] = b"n5.rev";
 static REV_READY: AtomicBool = AtomicBool::new(false);
 static REV_ACCEPTED: AtomicBool = AtomicBool::new(false);
@@ -125,8 +96,7 @@ fn rev_server(_: usize) {
     let mut out = SyscallOut::new();
     let h = dispatch(SYS_IPC_ACCEPT, [0; 6], &mut out);
     REV_ACCEPTED.store(h >= 0, Ordering::Release);
-    // Wait for the second call to be queued, then destroy the endpoint with
-    // one call in service and one queued.
+    // One call is in service; wait until another is queued, then destroy.
     while !REV_GO.load(Ordering::Acquire) {
         sleep_ms(5);
     }
@@ -179,11 +149,8 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── Many callers on one endpoint ────────────────────────────────────────────
-
 const MANY_EP: &[u8] = b"n5.many";
-/// Callers at once: bounded by the ktest kernel's task slots, not by the
-/// fast call (the host suite queues 150, past the old table's 64 slots).
+/// Bounded by the ktest kernel's task slots, not by the fast call.
 const MANY: usize = 12;
 static MANY_READY: AtomicBool = AtomicBool::new(false);
 static MANY_OK: AtomicUsize = AtomicUsize::new(0);
@@ -220,7 +187,6 @@ fn many_client(k: usize) {
 
 azos_ktest::ktest_late! {
     fn ipc_endpoint_many_callers_queue() {
-        // Both implementations: the old table holds this many in its slots.
         azos_sched::task_create_affinity("n5-many-srv", many_server, 0, PRIO, -1);
         crate::ktest::wait("the server never claimed its endpoint", || MANY_READY.load(Ordering::Acquire))?;
         for k in 0..MANY {
@@ -234,8 +200,6 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── Grace period before a slot is reused ────────────────────────────────────
-
 azos_ktest::ktest_late! {
     fn ipc_endpoint_slot_reused_after_grace() {
         if !azos_sync::qsbr::ON {
@@ -244,9 +208,7 @@ azos_ktest::ktest_late! {
         let me = azos_sched::current_task_tid();
         let r = azos_ipc::endpoint::endpoint_create(me).ok_or("no endpoint slot free")?;
         let i = azos_caps::objref::ENDPOINT.idx(r) as usize;
-        // In a read section: this CPU passes no quiescent state, so the
-        // grace period the destroy started cannot end between the destroy
-        // and the check, however long a loaded host stalls this task.
+        // In a read section this CPU passes no quiescent state, so the grace period cannot end before the check.
         let held = {
             let _rd = azos_sync::qsbr::read();
             azos_ipc::endpoint::destroy_ref_as(r, me).map_err(|_| "the owner could not destroy it")?;
@@ -261,35 +223,10 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── Notices on event ports (Kconfig IPC_PORT_NOTICES) ──────────
-//
-// * `ipc_no_senders_on_last_revoke`: two send capabilities (WRITE, no READ)
-//   to an endpoint; revoking the first posts nothing, revoking the last
-//   posts one `PORT_EVENT_NO_SENDERS` (code NoSenders) to the port the
-//   server bound the endpoint to, and only one.
-// * `ipc_no_senders_once_after_staggered_exits`: two client tasks each hold
-//   one; the first exits and nothing arrives (the count is 1), the second
-//   exits and the notice arrives, once. Canary `canary=ipc-no-senders-wipe`:
-//   an exit's table wipe does not count its send capabilities out, the count
-//   never falls and the waits time out: `not ok`.
-// * `ipc_no_senders_grant_revoke_race`: two CPUs grant and revoke send
-//   capabilities in a loop while a third is held: no notice and an exact
-//   count after the race; revoking the held one posts one notice.
-// * `port_source_gone_wakes_the_waiter`: a task waits on a port bound to an
-//   endpoint; destroying it wakes it with
-//   `PORT_EVENT_SOURCE_GONE` (code Revoked). Canary `canary=port-no-vanish`:
-//   the source stays bound and silent, the wait times out: `not ok`.
-// * `port_serves_a_call_and_an_irq_on_one_wait`: a server binds its
-//   endpoint's calls (`PORT_SRC_CALLS`) and an interrupt line to one port
-//   and only ever waits there; a client's call and a delivery on the line
-//   both wake it, the call is taken with the poll accept and answered.
-//   Canary `canary=port-calls-none`: the call signals no port, the server's
-//   wait times out and the caller is never answered: `not ok`.
-// * `port_serves_calls_and_a_doorbell_on_one_wait`: the same with no
-//   interrupt line, so it runs with IRQ_THREADED too: the poll accept answers
-//   `Again` with nothing queued and `Invalid` for an unknown flag, a kernel
-//   producer's wake rings a doorbell, and two queued calls come on one event,
-//   the first marked `MSG_MORE`. Canary `canary=port-calls-none`: `not ok`.
+// Canary `canary=ipc-no-senders-wipe`: an exit's table wipe does not count its send capabilities out, the count never falls and the waits time out: `not ok`.
+// Canary `canary=port-no-vanish`: the source stays bound and silent, the wait times out: `not ok`.
+// Canary `canary=port-calls-none`: the call signals no port, the server's wait times out and the caller is never answered: `not ok`.
+// Two queued calls, the first marked `MSG_MORE`. Canary `canary=port-calls-none`: `not ok`.
 
 use azos_abi::syscall_nr::{
     PORT_EVENT_NO_SENDERS, PORT_EVENT_SOURCE_GONE, PORT_SRC_ENDPOINT, SYS_INVOKE, SYS_PORT_WAIT,
@@ -341,8 +278,7 @@ pub(crate) fn new_port() -> Result<u64, &'static str> {
     azos_ipc::port::port_create_cap(me).map(|c| c.raw().0 as u64).ok_or("no port slot free")
 }
 
-/// An anonymous endpoint served by the current task, and its server
-/// capability (`RW`: its receive right, not a sender).
+/// Anonymous endpoint served here, plus its server capability (`RW` is the receive right, not a sender).
 fn new_endpoint() -> Result<(u32, u64), &'static str> {
     let me = azos_sched::current_task_tid();
     let r = azos_ipc::endpoint::endpoint_create(me).ok_or("no endpoint slot free")?;
@@ -350,7 +286,6 @@ fn new_endpoint() -> Result<(u32, u64), &'static str> {
     Ok((r, c.raw().0 as u64))
 }
 
-/// A send capability to `r` in the current task's table.
 fn sender(r: u32) -> Option<azos_caps::cap::Cap<EpTarget>> {
     azos_caps::objref::grant_packed::<EpTarget>(azos_sched::current_task_tid(), CapPerms::WRITE, r)
 }
@@ -359,8 +294,7 @@ fn no_senders(e: Option<Ev>, key: u64) -> bool {
     e == Some((key, PORT_EVENT_NO_SENDERS, Status::NoSenders as u16))
 }
 
-/// Each scenario runs in its own kernel task (a task's table and port
-/// waits); its verdict comes back here.
+/// Each scenario runs in its own task; the verdict is reported back here.
 static VERDICT: [azos_sync::SpinLock<Option<Verdict>>; 6] = [const { azos_sync::SpinLock::new(None) }; 6];
 
 fn report(k: usize, v: Verdict) {
@@ -375,8 +309,6 @@ fn verdict_of(k: usize, name: &str, entry: fn(usize)) -> Verdict {
     crate::ktest::wait("the scenario task never reported", || VERDICT[k].lock().is_some())?;
     VERDICT[k].lock().take().unwrap_or(Err("no verdict"))
 }
-
-// ── 1. The last sender revoked ──────────────────────────────────────────────
 
 const KEY_REVOKE: u64 = 0x5E_0001;
 
@@ -422,8 +354,6 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── 2. Senders exit one after the other ─────────────────────────────────────
-
 const KEY_EXIT: u64 = 0x5E_0002;
 static EXIT_REF: AtomicU32 = AtomicU32::new(0);
 static EXIT_GRANTED: AtomicUsize = AtomicUsize::new(0);
@@ -438,11 +368,9 @@ fn exit_client(k: usize) {
     while !EXIT_GO[k].load(Ordering::Acquire) {
         sleep_ms(5);
     }
-    // Returns: the task exits holding its send capability, and its table is
-    // wiped (`cap_store::reset`).
+    // Return so the task exits holding its send capability and `cap_store::reset` wipes the table.
 }
 
-/// Poll `cond` every 10 ms for up to `ms`.
 fn within(ms: u64, mut cond: impl FnMut() -> bool) -> bool {
     let mut waited = 0;
     while !cond() {
@@ -498,10 +426,7 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── 3. Grants and revokes race on two CPUs ──────────────────────────────────
-
 const KEY_RACE: u64 = 0x5E_0003;
-/// Grant/revoke pairs each racer makes.
 const RACE_ROUNDS: usize = 2000;
 static RACE_REF: AtomicU32 = AtomicU32::new(0);
 static RACE_DONE: AtomicUsize = AtomicUsize::new(0);
@@ -528,8 +453,7 @@ fn sc_race() -> Verdict {
         return Err("the server could not bind its endpoint to its port");
     }
     RACE_REF.store(r, Ordering::Release);
-    // On two CPUs of their own when the boot has them; with fewer (the
-    // `-smp 1` hold rows) unpinned, racing by preemption only.
+    // Own CPUs when the boot has them; with fewer (`-smp 1`) unpinned, racing by preemption only.
     let (ca, cb) = if azos_percpu::nr_cpu_ids() >= 3 { (1, 2) } else { (-1, -1) };
     azos_sched::task_create_affinity("n5b-race-a", racer, 0, PRIO, ca);
     azos_sched::task_create_affinity("n5b-race-b", racer, 1, PRIO, cb);
@@ -564,8 +488,6 @@ azos_ktest::ktest_late! {
         verdict_of(2, "n5b-race", race_task)
     }
 }
-
-// ── 4. A gone source wakes its waiter ───────────────────────────────────────
 
 const KEY_EP: u64 = 0x5E_0005;
 static GONE_EP: AtomicU32 = AtomicU32::new(0);
@@ -616,8 +538,6 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── One wait for a call and an interrupt (azos_srv) ─────────────────────────
-
 const KEY_CALLS: u64 = 0xF1_4001;
 const KEY_IRQ: u64 = 0xF1_4002;
 /// A line no controller input has: `irq_bind`'s test line stands for it.
@@ -651,8 +571,7 @@ fn sc_one_wait() -> Verdict {
         azos_abi::cap::CapHandle(port as u32)), CapPerms::READ).map_err(|_| "the port capability does not resolve")?;
     irq_bind::set_test_line(Some(ONE_LINE));
     let cpu = azos_sched::smp::current_cpu_id() as u32;
-    // No reservation behind the line: the test is about one wait over two
-    // sources, not about the budget a threaded handler runs on.
+    // No reservation behind the line: one wait over two sources, not the budget a threaded handler runs on.
     if irq_bind::irq_bind_port_plain(ONE_LINE, me, pref, KEY_IRQ, Route::Cpu(cpu)).is_err() {
         irq_bind::set_test_line(None);
         return Err("the test line could not be bound to the port");
@@ -675,8 +594,7 @@ fn sc_one_wait() -> Verdict {
                 let mut out = SyscallOut::new();
                 let h = dispatch(SYS_IPC_ACCEPT, [&mut req as *mut MsgDesc as u64, IPC_ACCEPT_F_POLL, 0, 0, 0, 0], &mut out);
                 if h < 0 {
-                    // The event is the queueing of a call nobody withdraws:
-                    // an empty or refused poll accept is the flag broken.
+                    // The event is a call nobody withdraws: an empty or refused poll accept means the flag is broken.
                     verdict = Err(if h == Status::Again.to_syscall_ret() {
                         "the poll accept found no call the port announced"
                     } else {
@@ -727,10 +645,7 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── One wait for calls and a doorbell, every configuration ─────────────────
-
 const KEY_BELL: u64 = 0xF1_4003;
-/// The doorbell word's offset in its region.
 const BELL_OFF: u64 = 8;
 static TWO_EP: AtomicU32 = AtomicU32::new(0);
 static TWO_RC: [AtomicI64; 2] = [const { AtomicI64::new(NOT_YET) }; 2];
@@ -745,7 +660,6 @@ fn two_client(k: usize) {
     TWO_RC[k].store(rc, Ordering::Release);
 }
 
-/// The poll accept: its handle (or code) and the request.
 fn accept_poll(flags: u64) -> (i64, azos_abi::ipc_msg::MsgDesc) {
     let mut req = azos_abi::ipc_msg::MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..Default::default() };
     let mut out = SyscallOut::new();
@@ -828,8 +742,6 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── Reply warrant ─────────────────────────────────────────────
-
 const WAR_EP: &[u8] = b"n11.war";
 static WAR_READY: AtomicBool = AtomicBool::new(false);
 static WAR_WORKER: AtomicU32 = AtomicU32::new(0);
@@ -865,11 +777,8 @@ fn war_server(_: usize) {
     }
     WAR_SERVER.store(1, Ordering::Release);
     WAR_HANDLE.store(h, Ordering::Release);
-    // Stay alive until the worker has answered: a server's exit drains its
-    // endpoint, and the drain ends every call in service there PEER_DIED,
-    // a delegated one too (`ep_queue::release_holder` covers only the
-    // calls on endpoints the holder does not serve). The worker is meant
-    // to be a thread of the server's domain, which outlives neither.
+    // Stay alive until the worker has answered: a server's exit drains its endpoint and ends every call in service there PEER_DIED, a delegated one too.
+    // `ep_queue::release_holder` covers only the calls on endpoints the holder does not serve. The worker is meant to be a thread of the server's domain, which outlives neither.
     let mut waited = 0;
     while WAR_WORKER_RC.load(Ordering::Acquire) == NOT_YET && waited < 3000 {
         sleep_ms(5);
@@ -941,17 +850,7 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── ABI v2 of the call ───────────────────────────────────────
-//
-// * `ipc_v2_call_carries_caps_words_and_badge`: a caller mints a badged copy
-//   of its endpoint capability (`SYS_CAP_DERIVE`) and makes a v2 call
-//   (`SYS_IPC_CALL`) through it with every inline word the kernel allows
-//   (Kconfig `IPC_MSG_INLINE_WORDS`) and two capabilities (or
-//   `IPC_MSG_MAX_CAPS`, if fewer); the server's `SYS_IPC_ACCEPT` sees the
-//   badge, every word and the capabilities in its own table, and its
-//   `SYS_IPC_REPLY` returns words and one capability to the caller.
-//   Canary `canary=ipc-desc-as-regs`: the accept reads every call in the register form (four
-//   words, no badge, one capability), `not ok`.
+// Canary `canary=ipc-desc-as-regs`: the accept reads every call in the register form (four words, no badge, one capability), `not ok`.
 
 use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, MSG_BADGED, MSG_VERSION};
 use azos_abi::syscall_nr::SYS_CAP_DERIVE;
@@ -983,8 +882,7 @@ fn v2_server(_: usize) {
     V2_READY.store(true, Ordering::Release);
     let me = azos_sched::current_task_tid();
     let mut out = SyscallOut::new();
-    // A buffer whose header declares no descriptor of this ABI is refused
-    // before a call is taken, and nothing is written into it.
+    // A buffer whose header declares no descriptor of this ABI is refused before a call is taken, and nothing is written into it.
     let mut unheaded = MsgDesc { words: [0x5a; azos_abi::ipc_msg::MSG_WORDS_MAX], ..MsgDesc::default() };
     let r = dispatch(SYS_IPC_ACCEPT, [&mut unheaded as *mut MsgDesc as u64, azos_abi::syscall_nr::IPC_ACCEPT_F_POLL, 0, 0, 0, 0], &mut out);
     if r != azos_abi::error::Status::Invalid.to_syscall_ret() || unheaded.words[0] != 0x5a {
@@ -1101,27 +999,14 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── A v2 call taken by a v1 accept ──────────────────────────
-//
-// * `ipc_v2_call_refused_by_v1_accept`: a caller makes a descriptor-form
-//   call with every inline word the build allows and two capabilities (the
-//   first MOVE, the second DUP, no `MSG_KEEP`; or `IPC_MSG_MAX_CAPS`, if
-//   fewer), more than the registers name, to a server that accepts with the
-//   register form. The accept refuses it, the call
-//   returns `MsgForm`, the caller holds exactly what it held before (the
-//   MOVE one back, the DUP one once: FX3) and the server neither saw the
-//   call nor holds any of them. Counted by table occupancy: the Shm
-//   kind is packed, so a by-resource presence test always answers no.
-//   A v1 call then releases the server, which must see only that one.
-//   Canary `canary=ipc-v1-takes-v2`: the v1 accept takes the v2 call (its
-//   first four words and first capability), `not ok`.
+// Counted by table occupancy: the Shm kind is packed, so a by-resource presence test always answers no.
+// Canary `canary=ipc-v1-takes-v2`: the v1 accept takes the v2 call (its first four words and first capability), `not ok`.
 
 const V1A_EP: &[u8] = b"n11c.v1a";
 const V1A_RES: [u32; 2] = [0x5201, 0x5202];
 const V1A_RELEASE: u64 = 0x11C;
 static V1A_READY: AtomicBool = AtomicBool::new(false);
-/// 1 = the server saw only the v1 call and holds none of the caller's
-/// capabilities; a negative step where it did not.
+/// 1 = the server saw only the v1 call and holds none of the caller's capabilities; a negative step where it did not.
 static V1A_SERVER: AtomicI64 = AtomicI64::new(NOT_YET);
 /// 1 = refused with `MsgForm` and both capabilities back; else a step.
 static V1A_CLIENT: AtomicI64 = AtomicI64::new(NOT_YET);
@@ -1163,8 +1048,7 @@ fn v1a_client(_: usize) {
         V1A_CLIENT.store(-1, Ordering::Release);
         return;
     };
-    // More words than a register-form accept names (and two capabilities
-    // where the build allows them): a call it must refuse.
+    // More words than a register-form accept names (and two capabilities where the build allows them): a call it must refuse.
     let n = v2_caps();
     let nw = azos_limits::IPC_MSG_INLINE_WORDS as usize;
     let mut m = MsgDesc { version: MSG_VERSION, n_words: nw as u8, n_caps: n as u8, ..MsgDesc::default() };
@@ -1218,16 +1102,80 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── A refused v2 call whose caller dies before it collects (FX3) ───────────
-//
-// * `ipc_v2_refused_call_caps_revoked_on_caller_exit`: a caller moves its
-//   capabilities to a server and queues a v2 call (the kernel calls the
-//   syscall makes, without its collect), the server's v1 accept refuses it,
-//   and the caller exits without collecting. The exit sweep must revoke
-//   every capability from the server's table: the server never accepted the
-//   call. A v1 call then releases the server. With the sweep blind to a
-//   refused call (before FX3), the capabilities stay until the server
-//   exits, and the wait for its table times out: `not ok`.
+const BREG_EP: &[u8] = b"k4.badreg";
+const BREG_BADGE: u64 = 0x4B;
+const BREG_MINT_REFUSED: i64 = -2;
+const BREG_ACCEPT_EMPTY: i64 = -2;
+const BREG_PROBE: u64 = 0x4B5;
+const BREG_RELEASE: u64 = 0x4B4;
+static BREG_READY: AtomicBool = AtomicBool::new(false);
+/// 1 = the one call the server took was the release; -3 = it took another (the refused call was queued).
+static BREG_SERVER: AtomicI64 = AtomicI64::new(NOT_YET);
+/// 1 = the register-form call through the badged capability was refused with `MsgForm`; else a step.
+static BREG_CLIENT: AtomicI64 = AtomicI64::new(NOT_YET);
+
+fn breg_server(_: usize) {
+    if !serve(BREG_EP) {
+        BREG_SERVER.store(-1, Ordering::Release);
+        return;
+    }
+    BREG_READY.store(true, Ordering::Release);
+    let mut out = SyscallOut::new();
+    let h = dispatch(SYS_IPC_ACCEPT, [0; 6], &mut out);
+    if h < 0 {
+        BREG_SERVER.store(BREG_ACCEPT_EMPTY, Ordering::Release);
+        return;
+    }
+    let w0 = out.regs[1];
+    dispatch(SYS_IPC_REPLY, [h as u64, 0, 0, 0, 0, 0], &mut out);
+    BREG_SERVER.store(if w0 == BREG_RELEASE { 1 } else { -3 }, Ordering::Release);
+}
+
+fn breg_client(_: usize) {
+    let me = azos_sched::current_task_tid();
+    let wd = CapPerms::from_bits_truncate(CapPerms::WRITE.bits() | CapPerms::DUP.bits());
+    let Some(ep) = azos_ipc::endpoint::endpoint_named_cap(me, wd, BREG_EP) else {
+        BREG_CLIENT.store(-1, Ordering::Release);
+        return;
+    };
+    let mut out = SyscallOut::new();
+    let badged = dispatch(SYS_CAP_DERIVE, [ep.raw().0 as u64, wd.bits() as u64, BREG_BADGE, 0, 0, 0], &mut out);
+    let step = if badged <= 0 {
+        BREG_MINT_REFUSED
+    } else if dispatch(SYS_IPC_CALL, [badged as u64, 0, BREG_PROBE, 0, 0, 0], &mut out) != Status::MsgForm.to_syscall_ret() {
+        -3
+    } else {
+        1
+    };
+    // The unbadged capability still calls: it releases the server.
+    let _ = dispatch(SYS_IPC_CALL, [ep.raw().0 as u64, 0, BREG_RELEASE, 0, 0, 0], &mut out);
+    BREG_CLIENT.store(step, Ordering::Release);
+}
+
+azos_ktest::ktest_late! {
+    fn ipc_register_call_through_a_badged_capability_is_refused() {
+        if !azos_caps::cap::SLOT_EXT {
+            return Err("Kconfig CAP_SLOT_EXT is off in this ktest kernel: nothing can be badged");
+        }
+        azos_sched::task_create_affinity("k4-breg-srv", breg_server, 0, PRIO, -1);
+        crate::ktest::wait("the server never claimed its endpoint", || BREG_READY.load(Ordering::Acquire))?;
+        azos_sched::task_create_affinity("k4-breg-cli", breg_client, 0, PRIO, -1);
+        crate::ktest::wait("the caller never returned", || BREG_CLIENT.load(Ordering::Acquire) != NOT_YET)?;
+        crate::ktest::wait("the server never finished", || BREG_SERVER.load(Ordering::Acquire) != NOT_YET)?;
+        match BREG_CLIENT.load(Ordering::Acquire) {
+            1 => {}
+            -1 => return Err("the caller got no endpoint capability"),
+            BREG_MINT_REFUSED => return Err("the badged mint was refused"),
+            _ => return Err("the register-form call through a badged capability was not refused with Status::MsgForm"),
+        }
+        match BREG_SERVER.load(Ordering::Acquire) {
+            1 => Ok(()),
+            -1 => Err("the server could not claim its endpoint"),
+            BREG_ACCEPT_EMPTY => Err("the server's accept took no call"),
+            _ => Err("the server took the refused call"),
+        }
+    }
+}
 
 const V1X_EP: &[u8] = b"fx3.v1x";
 const V1X_RES: [u32; 2] = [0x5301, 0x5302];
@@ -1346,8 +1294,6 @@ azos_ktest::ktest_late! {
         }
     }
 }
-
-// ── N7g: the call's wait-graph edge ─────────────────────────────────────────
 
 const WG_EP: &[u8] = b"n7g.pi";
 /// A low-priority server (past RT_PRIORITY_THRESHOLD) and an RT client.

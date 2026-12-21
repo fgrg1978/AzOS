@@ -5,9 +5,9 @@
 //! [`ktest!`] defines a test, `fn() -> Result<(), &'static str>`, and places
 //! one [`KTest`] entry for it in the `azos_ktest` link section. Every kernel
 //! linker script brackets that section with `__start_azos_ktest` /
-//! `__stop_azos_ktest`, right after the static-key table in `.rodata`, so the
-//! entries are read-only data and [`all`] is a slice over them: no
-//! constructor, no allocation, no fixed-size table to configure.
+//! `__stop_azos_ktest` within the kernel's read-only data range. [`all`]
+//! returns a slice defined by those symbols. The registry needs no constructor,
+//! allocation, or fixed-size table.
 //!
 //! The kernel depends on this crate only with its `ktest` feature
 //! (`dep:azos_ktest`), and every `ktest!` site sits in a

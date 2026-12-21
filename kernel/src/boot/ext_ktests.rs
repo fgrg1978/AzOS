@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The extension contract in a booted image (Kconfig `EXT_ROBOT`): what the
-//! robot extension's manifest, and the base providers beside it, declare is
-//! what the actuation core holds.
+//! Boot tests for the robot extension’s provider contracts.
 
 use azos_actuation::{gate, providers};
 use azos_safety_core::actuation::ROBOT;
@@ -35,8 +33,7 @@ azos_ktest::ktest! {
         if !providers::serves(KIND_MOTOR) {
             return Err("no installed provider owns the motor kind");
         }
-        // The robot provider's effects hook, not the core, registers the
-        // wheel's safe-state drive (Kconfig EFFECT_WRITE_AHEAD).
+        // With `EFFECT_WRITE_AHEAD`, the wheel relies on the robot provider's hook to register its safe-state drive.
         #[cfg(feature = "effect-gate")]
         if !azos_actuation::safe_state::can_drive(KIND_MOTOR) {
             return Err("the robot provider's effects hook did not register the wheel's safe-state drive");
@@ -47,9 +44,7 @@ azos_ktest::ktest! {
 
 azos_ktest::ktest! {
     fn ext_the_kill_switch_is_installed_beside_the_robot() {
-        // The robot's kernel feature turns on the kill switch, a provider whose
-        // report and task run from the table's boot phases, so a robot image
-        // without it has no kill switch.
+        // A robot image needs the kill-switch provider’s boot phases.
         let want = 1 + cfg!(feature = "kill-switch") as usize;
         if providers::manifests() != want {
             return Err("the provider table does not hold the robot's and the kill switch's manifests");
@@ -60,8 +55,7 @@ azos_ktest::ktest! {
 
 azos_ktest::ktest! {
     fn ext_a_wheel_stop_reaches_the_motor_layer() {
-        // The provider check fails closed when unset: a robot image whose
-        // boot did not install it would refuse even this stop.
+        // An unset provider check fails closed, even for this stop.
         match azos_syscall::motor_host::wheel_speed(0, 0, 0) {
             Ok(_) => Ok(()),
             Err(_) => Err("a stop of wheel 0 was refused on the robot: the provider check is not installed or not served"),
@@ -86,7 +80,7 @@ azos_ktest::ktest! {
                 return Err("a robot sensor is not the one attached to its reserved number");
             }
         }
-        // The power monitor is the board's I/O, which the robot's feature turns on.
+        // The robot feature enables the board's power monitor, whose I/O supplies this provider.
         if !is(n::POWER, &azos_drv_sensor::ina219::POWER_SENSOR) {
             return Err("the board's power monitor is not the one attached to its number");
         }

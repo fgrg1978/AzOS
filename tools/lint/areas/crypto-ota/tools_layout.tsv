@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Tools of this area: role, TAB, entry, TAB, state, TAB, why (tools/lint/tools_layout.py).
+lint	advisories.sh	placed	-
+lint	crypto_source_lint.baseline	placed	-
+lint	crypto_source_lint.py	placed	-
+sign	check_prod_key.sh	placed	-
+sign	device_provision.py	placed	-
+sign	gen_dev_key.py	placed	-
+sign	gen_prod_key.py	manual	generates the production signing key: never automated, on purpose
+sign	gen_test_key.py	placed	-
+sign	keyset_record.py	placed	-
+sign	companion_pin_provision.py	placed	-
+sign	seed_provision.py	placed	-
+sign	sigalg.py	placed	-
+forensic	seclog_verify/	placed	-

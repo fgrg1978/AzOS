@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A register-file I2C device served as the `I2c` interface, for the chip
-//! drivers written over `I2cCall` (the IMU, the barometer): the chip gets
-//! `I2cDirect(dev)`, as the kernel gives it `I2cDirect(I2cPort)`.
+//! Register file behind `I2c`, so a chip sees `I2cDirect` the way the kernel gives it `I2cDirect(I2cPort)`.
 
 use azos_devif::i2c::{Bytes, I2cDirect};
 use azos_devif::{outcome, I2c, Out};
@@ -22,11 +20,9 @@ pub enum Op {
 pub struct RegFile {
     pub regs: Vec<u8>,
     pub log: Vec<Op>,
-    /// Every transfer from this index on (counted over reads and writes) is
-    /// not acknowledged.
+    /// Transfers from this index on (reads and writes together) are not acknowledged.
     pub nak_from: Option<usize>,
-    /// `(reg, value, polls)`: the next `polls` single-byte reads of `reg`
-    /// answer `value`, whatever the register holds.
+    /// `(reg, value, polls)`: the next `polls` one-byte reads of `reg` answer `value`.
     pub busy: Option<(u8, u8, u32)>,
 }
 

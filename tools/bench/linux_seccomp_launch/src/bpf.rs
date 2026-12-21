@@ -1,39 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The seccomp-bpf program, built at compile time from `allow::ALLOWED`.
+//! Seccomp-bpf program, built at compile time from `allow::ALLOWED`.
 //!
-//! ```text
-//!   0      ld  [4]                      seccomp_data.arch
-//!   1      jeq #AUDIT_ARCH_RISCV64  jt 0  jf KILL
-//!   2      ld  [0]                      seccomp_data.nr
-//!   3..3+n jeq #ALLOWED[j].nr       jt ALLOW  jf 0     (ascending)
-//!   3+n    ret #SECCOMP_RET_KILL_PROCESS
-//!   4+n    ret #SECCOMP_RET_ALLOW
-//! ```
+//! A syscall number means nothing without its ABI. On a kernel that also
+//! runs 32-bit RISC-V binaries, the same number names a different call.
+//! Anything other than `AUDIT_ARCH_RISCV64` is killed.
 //!
-//! `n + 5` instructions: 31 for the 26 entries.
+//! Compares are linear and ascending, the same algorithm AzOS uses in
+//! `SyscallFilter::is_allowed`. A decision tree would give the Linux column
+//! a cheaper filter than the one it is compared against.
 //!
-//! **Arch first.** A syscall number means nothing without its ABI: on a
-//! kernel that also runs 32-bit RISC-V binaries the same number names a
-//! different call. Anything that is not `AUDIT_ARCH_RISCV64` is killed.
+//! Chain length may not matter on Linux. The program never loads an argument,
+//! so every listed number is a constant ALLOW. Kernels with the seccomp
+//! action cache (5.11+, where the architecture defines `SECCOMP_ARCH_NATIVE`)
+//! evaluate that once when the filter is attached and skip the program for
+//! those numbers afterwards. The reference kernel has no BPF JIT, so without
+//! the cache the interpreter runs the program on every syscall. Which of the
+//! two applies to 6.4.0-rc4 on riscv64 is not verified:
+//! `CONFIG_SECCOMP_CACHE_DEBUG`, the only way to read the cache, is off in
+//! its config. `host-tests` checks that the program stays cacheable.
 //!
-//! **Linear, ascending, and not a binary search.** The AzOS side checks its
-//! image profile with a linear scan of the listed numbers
-//! (`SyscallFilter::is_allowed`), so a linear compare chain in ascending order
-//! is the same algorithm. A decision tree would give the Linux column a
-//! cheaper filter than the one it is compared against.
-//!
-//! **Why the chain length may not matter on Linux.** The program never loads
-//! an argument, so every listed number is a constant ALLOW. Kernels with the
-//! seccomp action cache (5.11+, where the architecture defines
-//! `SECCOMP_ARCH_NATIVE`) evaluate that once when the filter is attached and
-//! skip the program for those numbers afterwards; the reference kernel has no
-//! BPF JIT, so without the cache the program runs in the interpreter on every
-//! syscall. Which of the two applies to 6.4.0-rc4 on riscv64 is not verified:
-//! `CONFIG_SECCOMP_CACHE_DEBUG`, the only way to read the cache, is off in its
-//! config. `host-tests` asserts the program stays cacheable.
-//!
-//! **Default `SECCOMP_RET_KILL_PROCESS`, not `RET_ERRNO`.** Several lanes
+//! Default is `SECCOMP_RET_KILL_PROCESS`, not `RET_ERRNO`. Several lanes
 //! ignore return values on purpose (`getpid`, `sched_yield`, the report's
 //! `write`). An errno would turn a missing entry into a lane that times the
 //! filter's rejection and prints a number for it. A kill prints no number.
@@ -93,8 +80,8 @@ pub const fn program() -> [SockFilter; LEN] {
     p[2] = stmt(BPF_LD_W_ABS, SECCOMP_DATA_NR);
     let mut j = 0;
     while j < n {
-        // Strictly ascending: a duplicate or out-of-order entry is a list
-        // edit gone wrong, and it fails the build.
+        // Strictly ascending. A duplicate or out-of-order entry is a bad edit
+        // and fails the build.
         assert!(j == 0 || ALLOWED[j - 1].nr < ALLOWED[j].nr);
         // ALLOW is at 4+n.
         p[3 + j] = jeq(ALLOWED[j].nr, n - j, 0);

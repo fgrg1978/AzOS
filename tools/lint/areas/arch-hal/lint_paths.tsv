@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Paths of the lints of this area (tools/lint/lint_select.py): label, TAB, globs.
+mmio accessors lint	@src @archcfg tools/lint/mmio_direct.tsv tools/lint/mmio_register_traits.tsv @areas @maint
+boot seq lint	kernel/src/** arch/**
+facade bypass	@src @cargo
+trap layer lint	kernel/src/** crates/core/**
+arch layout lint	arch/** kernel/src/**

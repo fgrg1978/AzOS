@@ -90,7 +90,7 @@ pub fn init(guard_too: bool) -> bool {
         ARCH.flush_tlb_page(at);
         at += L0_SPAN;
     }
-    let _ = pmm::free_page(pa);
+    pmm::free_page(pa);
     if !ok { return false; }
     {
         let mut l = LISTS.lock_irqsave();
@@ -160,7 +160,7 @@ fn map_pages(base: usize, pages: usize) -> bool {
     for i in 0..pages {
         let Ok(pa) = pmm::alloc_page() else { return false };
         if vmm::map(kpt, base + i * PAGE_SIZE, pa.as_usize(), PagePerms::KERNEL_RW).is_err() {
-            let _ = pmm::free_page(pa);
+            pmm::free_page(pa);
             return false;
         }
     }
@@ -174,7 +174,7 @@ fn unmap_pages(base: usize, pages: usize) {
         let va = base + i * PAGE_SIZE;
         if let Some(pa) = vmm::translate(kpt, va) {
             vmm::unmap_kernel(kpt, va);
-            let _ = pmm::free_page(PhysAddr::new(pa & !(PAGE_SIZE - 1)));
+            pmm::free_page(PhysAddr::new(pa & !(PAGE_SIZE - 1)));
         }
     }
 }

@@ -230,7 +230,7 @@ The one module outside the shared set that sits outside `ext/` is aarch64's
 | `arch_entry.rs` (the `ArchEntry` impl) | yes | yes | yes |
 | `boot_hooks.rs` (what the hooks do) | yes | yes | yes |
 | `asm/` (`boot.S`, `context_switch.S`, `trap_entry.S`) | yes | yes | yes |
-| `board_map.rs` (device windows) | yes | yes | no (memory map comes from the loader and ACPI, `kernel/src/entry/x86_64/ext/limine.rs`) |
+| `board_map.rs` (device windows) | yes | no (`arch/aarch64/src/ext/board_map.rs` in the ISA crate) | no (memory map comes from the loader and ACPI, `kernel/src/entry/x86_64/ext/limine.rs`) |
 | `fp.rs` | no (the riscv64 crate's `fp` and `context_switch.S` save FP state) | yes | yes |
 | `irq.rs` | yes | yes | yes |
 | `resume.rs` | yes | yes | yes |
@@ -252,7 +252,7 @@ Source: `tools/lint/arch_layout_lint.py` (`REQUIRED`), `arch/*/src/`,
 | `kernel/src/main.rs` | `kernel_main`, the one entry for all ISAs: its boot sequence, each phase a call into `boot/`, `tasks/` or `smokes/`; the constants and statics the entry asm and the linker scripts share. |
 | `kernel/src/boot/` | Boot install steps run in order, one module per subsystem; `early.rs` holds `early_main`; `kernel_main`'s phases are `devices.rs` (Phase 6, with `pci.rs`'s `bring_up`), `persist.rs` (G2), `network.rs`, `security.rs` (D and 16), `robot.rs`'s `bring_up_robot` (17 and G1) and `sched_init.rs` (5). |
 | `kernel/src/entry/` | Per-ISA entry code (above); `entry/<isa>/asm.rs` assembles that ISA's asm files. |
-| `kernel/src/trap/` | The generic trap layer: `syscall.rs`, `fault.rs`, `irq.rs`, `kernel.rs`, `frame.rs`, `crash.rs`. |
+| `kernel/src/trap/` | The kernel half of the trap layer: `kernel.rs` (the services), `crash.rs`, `foreign.rs`. `syscall.rs`, `fault.rs` and `irq.rs` are `crates/core/syscall/src/trap/`. |
 | `kernel/src/tasks/` | Kernel tasks created by `kernel_main`, grouped by subsystem; `create.rs` creates them in its order. |
 | `kernel/src/smokes/` | Boot self-tests and feature-gated boot smokes; `mod.rs` spawns them in `kernel_main`'s order. |
 | `kernel/src/*.rs` | Single-purpose modules: `panic.rs`, `pstore.rs`, `ktest.rs`, `drv_supervisor.rs`, `irq_thread.rs`, `console_mode.rs`, and others. |
@@ -287,7 +287,7 @@ Source: `userspace/*/`, the header of each program's `main.rs`.
 | `tests/fuzz/` | Fuzz targets for parsers and decoders: config, dtb, elf, companion-link, fs, gguf, net, sh, topology. |
 | `tests/qemu_boot.sh`, `tests/run_all.sh` | The emulator scenario runners. |
 | `tools/build/` | What `make` runs while it builds: the Kconfig bridge (`kconfig_to_cargo.py`, `gen_userspace_kconfig.py`), the SDK and user-link helpers, the third-party fetch and builds; `make_help.txt` is `make help`. |
-| `tools/gate/` | The gate: `ci_check.sh` (`make ci`), its short tiers `gate_tier.sh` (`make check0`, `make check1`), its row table `gate_rows.tsv` and the helpers its rows run. |
+| `tools/gate/` | The gate: `ci_check.sh` (`make ci`), its short tiers `gate_tier.sh` (`make check0`, `make check1`), its area row scripts and manifests under `rows/` and the helpers its rows run. |
 | `tools/lint/` | Checks of the tree and of built images (`make lint`); `tools_layout.py` holds this layout and checks it. |
 | `tools/image/` | Disk images, packages, model bundles and their checks; `boot.cmd`. |
 | `tools/sign/` | Key generation, signatures and the provisioning records written on a disk image. The keys themselves are not in git: they live in tools/keys/, which every checkout makes for itself. |

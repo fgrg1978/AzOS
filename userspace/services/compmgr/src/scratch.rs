@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Each row's private scratch (Kconfig `SHARED_TMP` off): a directory beneath
-//! `/tmp` that the row's signed row grants to it alone. The manager holds
-//! `/tmp` read-write, its own directory, and nothing else of the tree. It
-//! makes every listed directory at start (`scratch/` of its view: every row's,
-//! whoever starts it) and empties a row's before it starts that row, so a
-//! component it starts again finds none of what the run before left; a
-//! scratch it cannot empty refuses the start. A row another task starts finds
+//! Each row's private scratch (Kconfig `SHARED_TMP` off) is a directory under
+//! `/tmp` that the signed row grants to that row alone. The manager holds
+//! `/tmp` read-write, its own directory, and nothing else of the tree. At
+//! start it creates every directory in `scratch/` of its view, whoever starts
+//! the row, and empties a row's directory before starting that row. A
+//! component started again must not see what the previous run left. A scratch
+//! that cannot be emptied refuses the start. A row another task starts finds
 //! its directory as the boot left it.
 
 use crate::sys;
@@ -16,18 +16,18 @@ use sys::CapRef;
 
 use crate::tree::NAME_MAX as IMAGE_MAX;
 
-/// The manager's own directory, which every scratch is beneath.
+/// Manager's own directory. Every scratch sits under it.
 const OWN: &[u8] = b"/tmp";
-/// Directory reads one emptying may make; a scratch that needs more is refused.
-/// An entry costs at most six: its own listing, the `.`, `..` and end of a
-/// directory, and its parent's `.` and `..` read again.
+/// Directory reads one emptying may do. A scratch that needs more is refused.
+/// An entry costs at most six: its own listing, `.`, `..`, and the end of a
+/// directory, then its parent's `.` and `..` read again.
 const WORK_MAX: u32 = 6 * (azos_limits::TMPFS_MAX_FILES as u32 + 1);
-/// The longest name beneath [`OWN`]: a path the tree takes, less `/tmp/`.
+/// Longest name under [`OWN`]: a path the tree takes, minus `/tmp/`.
 const NAME_MAX: usize = azos_abi::syscall_nr::PATH_MAX_BYTES - OWN.len() - 1;
-/// The longest scratch path kept: a tree's root (`file_cap::TREE_PATH_MAX`).
+/// Longest scratch path kept. Matches a tree root (`file_cap::TREE_PATH_MAX`).
 const PATH_MAX: usize = 64;
 
-/// One row's scratch: its image and the directory's absolute path.
+/// One row's scratch: its image, and the directory's absolute path.
 #[derive(Clone, Copy)]
 pub struct Scratch {
     image: [u8; IMAGE_MAX],
@@ -37,7 +37,7 @@ pub struct Scratch {
 }
 
 impl Scratch {
-    /// `None` for a name or a path longer than the manager keeps.
+    /// `None` when the name or the path is longer than the manager keeps.
     pub fn new(image: &[u8], path: &[u8]) -> Option<Scratch> {
         let mut s = Scratch { image: [0; IMAGE_MAX], image_len: image.len() as u8, path: [0; PATH_MAX], path_len: path.len() as u8 };
         s.image.get_mut(..image.len())?.copy_from_slice(image);
@@ -54,7 +54,7 @@ impl Scratch {
     }
 }
 
-/// The scratch of every row the view lists (any row of the topology).
+/// Scratch of every row the view lists, whoever starts that row.
 pub struct List {
     pub rows: [Option<Scratch>; azos_limits::MAX_TASKS],
 }
@@ -62,7 +62,7 @@ pub struct List {
 impl List {
     pub const EMPTY: List = List { rows: [None; azos_limits::MAX_TASKS] };
 
-    /// Make every listed directory (one that is there stays as it is);
+    /// Create every listed directory. One that is already there stays as it is.
     /// `refused` hears of each that could not be made.
     pub fn make_all(&self, mut refused: impl FnMut(&[u8], FsError)) {
         for s in self.rows.iter().flatten() {
@@ -72,7 +72,7 @@ impl List {
         }
     }
 
-    /// Make the scratch of `image`, if it has one, and empty it.
+    /// Create the scratch of `image`, if it has one, and empty it.
     pub fn fresh(&self, image: &[u8]) -> Result<(), FsError> {
         let Some(s) = self.rows.iter().flatten().find(|s| s.image() == image) else { return Ok(()) };
         let (dir, mut p, n) = make(s)?;
@@ -80,8 +80,8 @@ impl List {
     }
 }
 
-/// Make `s` unless it is there: the manager's directory, and the scratch's
-/// name beneath it.
+/// Create `s` unless it is already there. Returns the manager's directory
+/// and the scratch's name under it.
 fn make(s: &Scratch) -> Result<(CapRef<'static, Dir>, [u8; NAME_MAX + 1], usize), FsError> {
     let (p, n) = name(s.path()).ok_or(FsError::Denied)?;
     let dir = sys::fs::own_dir()?;
@@ -91,7 +91,7 @@ fn make(s: &Scratch) -> Result<(CapRef<'static, Dir>, [u8; NAME_MAX + 1], usize)
     }
 }
 
-/// The name beneath [`OWN`] of `path`, NUL-terminated in the buffer, and its length.
+/// Name of `path` under [`OWN`], NUL-terminated, and its length.
 fn name(path: &[u8]) -> Option<([u8; NAME_MAX + 1], usize)> {
     let mut abs = [0u8; PATH_MAX];
     abs.get_mut(..path.len())?.copy_from_slice(path);
@@ -105,8 +105,8 @@ fn name(path: &[u8]) -> Option<([u8; NAME_MAX + 1], usize)> {
     Some((out, n))
 }
 
-/// Remove everything the directory `p[..n]` (beneath `dir`) holds, deepest
-/// first, without recursion. An entry it cannot name or remove is an error.
+/// Remove everything `p[..n]` holds under `dir`, deepest first, with no
+/// recursion. An entry that cannot be named or removed is an error.
 fn empty(dir: CapRef<'static, Dir>, p: &mut [u8; NAME_MAX + 1], n: usize) -> Result<(), FsError> {
     let (mut m, mut skip) = (n, 0u32);
     for _ in 0..WORK_MAX {

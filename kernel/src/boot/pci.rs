@@ -1,39 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The PCI host bridge at boot (Kconfig DRV_PCI; with PCI_SOC_HOST, kernel
-//! feature `pci-soc-host`, also the SoC controllers that firmware does not
-//! bring up).
-//!
-//! [`KernelConfigSpace`] is the configuration space `kernel_main` enumerates:
-//!
-//! - an ECAM window (QEMU `virt`, any `pci-host-ecam-generic` tree) or, on
-//!   x86_64 without an ECAM, the legacy port pair;
-//! - a SoC host bridge this module brought up ([`soc_host`]): the JH7110's
-//!   PLDA root port (VisionFive 2) and the BCM2712's root complex (Raspberry
-//!   Pi 5), the two controllers `azos_pci::host` has flows for;
-//! - nothing ([`KernelConfigSpace::absent`]): a bridge was found and would
-//!   not come up, so no function is enumerated behind it.
-//!
-//! # The SoC bring-up, in order
-//!
-//! 1. The bridge is the hardware-bus device whose `compatible` names a
-//!    controller (`azos_pci::host::dt::Controller`); its node is read through
-//!    the SoC frameworks' view of the tree: named `reg` ranges, `ranges`,
-//!    `dma-ranges`, and for the PLDA flow the STG syscon, the PCI domain and
-//!    the `perst-gpios` pin.
-//! 2. `boot::soc::bind` gives the node what it names: power domains, clocks,
-//!    resets (deasserted) and the `default` pin state. An entry whose provider
-//!    the image does not model is skipped by the frameworks and counted: the
-//!    JH7110's STG clocks and PCIe PHY are not modelled, so the bring-up
-//!    relies on the firmware (U-Boot) having left them running, and the boot
-//!    line says how many entries were skipped.
-//! 3. The register blocks are mapped ([`KernelBus`]): the controller's APB
-//!    registers, the STG syscon, the configuration window (one bus slice; the
-//!    rest as bridges are found).
-//! 4. `plda::init` / `brcmstb::init` run the controller's flow (PERST# held,
-//!    windows programmed, PERST# released, link waited for). A link that stays
-//!    down is a line and no enumeration: it never falls back to the QEMU
-//!    `virt` addresses, which on these boards are other hardware.
+//! Boot PCI enumeration skips bridges with a down link and preserves U-Boot's JH7110 PHY setup.
 
 use azos_pci::{ecam_address, ecam_function_offset, Bdf, ConfigSpace};
 use crate::*;
@@ -41,23 +8,18 @@ use crate::*;
 /// Bytes of ECAM one bus occupies.
 const BUS_SLICE: usize = 0x10_0000;
 
-/// Where a bus's configuration registers are reached, and how a bus the
-/// enumerator found behind a bridge is made reachable (its slice of the
-/// window mapped).
+/// How a bus the enumerator found behind a bridge is made reachable.
 #[derive(Clone, Copy)]
 pub(crate) enum BusMapper {
     /// Port I/O (x86_64 without an ECAM) or an indirect window: nothing to map.
     Free,
-    /// An ECAM window at `base`, `size` bytes long: bus `n` is
-    /// `[base + n MiB, +1 MiB)`.
+    /// ECAM at `base`: bus `n` is `[base + n MiB, +1 MiB)`.
     Slices { base: usize, size: usize },
-    /// No configuration space.
     None,
 }
 
 impl BusMapper {
-    /// Make bus `bus` reachable. `false`: it is not (outside the window, or
-    /// the kernel's device mapping refused it).
+    /// Make bus `bus` reachable. `false` when it lies outside the window or the mapping was refused.
     pub(crate) fn map(self, bus: u8) -> bool {
         match self {
             BusMapper::Free => true,
@@ -78,26 +40,21 @@ enum Access {
     Absent,
 }
 
-/// The configuration space `kernel_main` enumerates and hands to the PCI
-/// drivers.
 pub(crate) struct KernelConfigSpace {
     access: Access,
 }
 
 impl KernelConfigSpace {
-    /// ECAM at `base` (already mapped for bus 0); `base == 0` on x86_64 is the
-    /// legacy port pair.
+    /// ECAM at `base`, already mapped for bus 0. `base == 0` on x86_64 is the legacy port pair.
     pub(crate) const fn ecam(base: usize) -> Self {
         KernelConfigSpace { access: Access::Ecam(base) }
     }
 
-    /// No configuration space: every read is "no device", every write is
-    /// dropped.
+    /// No configuration space: every read is "no device" and every write is dropped.
     pub(crate) const fn absent() -> Self {
         KernelConfigSpace { access: Access::Absent }
     }
 
-    /// How buses behind bridges are made reachable.
     pub(crate) fn bus_mapper(&self) -> BusMapper {
         match &self.access {
             Access::Ecam(0) => BusMapper::Free,
@@ -109,8 +66,7 @@ impl KernelConfigSpace {
     }
 }
 
-/// The legacy port pair (x86_64 without an ECAM). No other ISA builds an
-/// `Ecam(0)` space; there it reads as "no device".
+/// The legacy port pair on x86_64. Elsewhere an `Ecam(0)` space reads as "no device".
 #[cfg(target_arch = "x86_64")]
 fn port_read32(bdf: Bdf, offset: u16) -> u32 {
     crate::boot_hooks::pci_port_read32(bdf.bus, bdf.device, bdf.function, offset)
@@ -137,11 +93,7 @@ impl ConfigSpace for KernelConfigSpace {
                     return port_read32(bdf, offset);
                 }
                 let addr = ecam_address(*ecam, bdf, offset);
-                // SAFETY: `addr` is within a bus slice the caller mapped as
-                // device memory (`BusMapper::map`, bus 0 before the first
-                // access), `offset < 4096` per `ConfigSpace`'s contract, and
-                // the read is naturally aligned (`read16`/`read8` round down
-                // before calling `read32`).
+                // SAFETY: `addr` is within a bus slice the caller mapped as device memory (`BusMapper::map`, bus 0 before the first access), `offset < 4096` per `ConfigSpace`'s contract, and the read is naturally aligned (`read16`/`read8` round down before calling `read32`).
                 unsafe { azos_arch_api::mmio::read32(addr) }
             }
             #[cfg(feature = "pci-soc-host")]
@@ -167,23 +119,17 @@ impl ConfigSpace for KernelConfigSpace {
     }
 }
 
-// The slice arithmetic is the same as the host controllers' ECAM.
 const _: () = assert!(ecam_function_offset(Bdf::new(1, 0, 0)) == BUS_SLICE);
 
-/// A SoC host bridge the kernel found and tried to bring up.
 pub(crate) struct SocHost {
-    /// Its configuration space; [`KernelConfigSpace::absent`] when it did not
-    /// come up (a boot line says why): no function is enumerated behind it.
+    /// Configuration space. [`KernelConfigSpace::absent`] when it did not come up, so nothing behind it is enumerated.
     pub(crate) cfg: KernelConfigSpace,
     /// The memory windows to place BARs from.
     pub(crate) windows: azos_pci::FirmwareWindows,
-    /// What a device behind it can address.
     pub(crate) dma_mask: u64,
 }
 
-/// Find a SoC host bridge on the hardware bus and bring it up. `None`: the
-/// tree has none (or the image has no SoC controllers), and the ECAM path
-/// applies.
+/// Bring up the SoC host bridge. `None` when the tree has none (or the image has no SoC controllers), and the ECAM path applies.
 pub(crate) fn soc_host() -> Option<SocHost> {
     #[cfg(feature = "pci-soc-host")]
     {
@@ -195,11 +141,7 @@ pub(crate) fn soc_host() -> Option<SocHost> {
     }
 }
 
-/// The Raspberry Pi 5's RP1 south bridge (`azos_pci::rp1`), bound by its id:
-/// its BARs assigned and mapped, the chip read back through BAR 1, and the CPU
-/// address of each block the kernel names printed for the drivers to come.
-/// `Err` (and its line) when BAR 1 is not a memory window or the word at its
-/// start is not the RP1's chip id.
+/// `Err` when BAR 1 is not a memory window or the word at its start is not the RP1's chip id.
 #[cfg(feature = "pci-soc-host")]
 pub(crate) fn attach_rp1<C: azos_pci::ConfigSpace>(
     cfg: &mut C,
@@ -217,8 +159,7 @@ pub(crate) fn attach_rp1<C: azos_pci::ConfigSpace>(
         azos_records::kwarn!("[RP1] {}: BAR {} is not a memory window", f.bdf, rp1::PERIPHERAL_BAR);
         return Err(());
     }
-    // SAFETY: BAR 1 was just assigned and mapped as device memory
-    // (`map_bars`), and the word is inside it.
+    // SAFETY: BAR 1 was just assigned and mapped as device memory (`map_bars`), and the word is inside it.
     let id = unsafe { azos_arch_api::mmio::read32(base + rp1::SYSINFO_CHIP_ID) };
     if id != rp1::CHIP_ID {
         azos_records::kwarn!("[RP1] {}: chip id {:#x}, not the RP1's {:#x}: not used", f.bdf, id, rp1::CHIP_ID);
@@ -251,14 +192,11 @@ mod soc {
     /// `perst-gpios` of the JH7110 names a pin of the SYS pad controller.
     const SYS_GPIO: &str = azos_soc::jh7110::iomux::SYS_IOMUX_COMPATIBLE;
 
-    /// Outbound / inbound windows the flows take (PLDA: 8 entries per table,
-    /// brcmstb: 4 outbound and 10 inbound).
+    /// PLDA has eight entries per table. brcmstb has four outbound and ten inbound.
     const MAX_OUT: usize = 8;
     const MAX_IN: usize = 10;
 
-    /// The mapped register blocks of the one host bridge this kernel brings
-    /// up, and its PERST# line. A static: [`ConfigPort`] borrows the bus for
-    /// as long as the configuration space lives.
+    /// Static because the configuration port borrows the bus for its lifetime.
     pub(crate) struct KernelBus {
         apb: AtomicUsize,
         cfg: AtomicUsize,
@@ -294,8 +232,7 @@ mod soc {
                 // A block that was never mapped reads as "no device".
                 return u32::MAX;
             }
-            // SAFETY: `bring_up` mapped the block as device memory before it
-            // stored the base, and every offset the flows use lies inside it.
+            // SAFETY: `bring_up` mapped the block as device memory before it stored the base, and every offset the flows use lies inside it.
             unsafe { azos_arch_api::mmio::read32(base + off as usize) }
         }
 
@@ -308,8 +245,7 @@ mod soc {
         }
 
         fn delay_us(&self, us: u32) {
-            // The bring-up runs before the scheduler: a busy wait on the
-            // timebase.
+            // The bring-up runs before the scheduler, so this is a busy wait on the timebase.
             let ticks = azos_time::TIMER_FREQ.saturating_mul(us as u64) / 1_000_000;
             let end = azos_time::now().saturating_add(ticks);
             while azos_time::now() < end {
@@ -325,8 +261,7 @@ mod soc {
                 return;
             }
             let level = self.perst_assert_level.load(Ordering::Acquire) ^ u32::from(!asserted);
-            // The pin is the VisionFive 2's: `claim_perst` refuses elsewhere,
-            // so no other board gets here.
+            // `claim_perst` refuses elsewhere, so only the VisionFive 2 gets here.
             #[cfg(feature = "starfive")]
             let _ = azos_drv_gpio::gpio::gpio_write(pin, level);
             #[cfg(not(feature = "starfive"))]
@@ -334,15 +269,12 @@ mod soc {
         }
     }
 
-    /// Take `pin` as the PERST# output, held asserted (`assert_level`) from
-    /// the first instant. The GPIO controller is already bound (`bind_safety`
-    /// runs before the enumeration), so the pin is an input until this call
-    /// drives it. `false`: this board has no driver for it.
+    /// Drive `pin` as PERST#, held asserted from the first instant. It is an input until now, because `bind_safety` already bound the controller.
+    /// `false`: this board has no driver for it.
     #[cfg(feature = "starfive")]
     fn claim_perst(pin: u32, assert_level: u32) -> bool {
         use azos_drv_gpio::gpio::{gpio_set_direction, gpio_write, GpioDir};
-        // The level is latched before the pin becomes an output, so PERST#
-        // never glitches to the released level.
+        // The level is latched before the pin becomes an output, so PERST# never glitches to the released level.
         gpio_write(pin, assert_level) == 0 && gpio_set_direction(pin, GpioDir::Output) == 0
     }
 
@@ -351,7 +283,6 @@ mod soc {
         false
     }
 
-    /// What the device tree says about the bridge.
     struct Dt {
         controller: Controller,
         node: u32,
@@ -372,7 +303,7 @@ mod soc {
     const NO_OUT: OutboundWindow = OutboundWindow { space: MemSpace::Mem32, window: HostWindow { cpu_base: 0, bus_base: 0, size: 0 } };
     const NO_IN: InboundWindow = InboundWindow { bus_base: 0, cpu_base: 0, size: 0 };
 
-    /// Read the bridge's node. The text of a refusal is the boot line.
+    /// Errors appear verbatim in the boot log.
     fn read_dt(fdt: &Fdt<'_>, controller: Controller, node: u32) -> Result<Dt, &'static str> {
         let n = NodeId(node);
         let anc = fdt.ancestors(n).ok_or("the node is not in the tree")?;
@@ -431,16 +362,11 @@ mod soc {
         Ok(d)
     }
 
-    /// The most SoC bridges of one tree tried ([`soc_host`]): the BCM2712 has
-    /// three (its external connector, the RP1's and an unused one).
+    /// The BCM2712 has three host bridges: its external connector, the RP1's, and an unused one.
     const MAX_BRIDGES: usize = 4;
 
-    /// Find the SoC host bridge on the hardware bus and bring it up. One bridge
-    /// is brought up: the first whose link comes up, trying first the
-    /// controllers whose node describes what sits behind them (a child node:
-    /// the Raspberry Pi 5's `pcie2`, which leads to the RP1, in Linux's tree and
-    /// in the firmware's), then the others in tree order (an empty connector
-    /// is a link-down line and the next one is tried).
+    /// Try bridges with children first to prefer the Pi 5's onboard RP1 over the external connector.
+    /// Within each group, try bridges in tree order until a link comes up.
     pub(super) fn soc_host() -> Option<SocHost> {
         let mut found = [None; MAX_BRIDGES];
         let mut n = 0;
@@ -472,8 +398,7 @@ mod soc {
         Some(down())
     }
 
-    /// Bring up the bridge at `node`; `None` (and its line) when it did not
-    /// come up, its resources released again.
+    /// `None`, and its line, when the bridge at `node` did not come up. Its resources are released.
     fn try_bridge(controller: Controller, node: u32) -> Option<SocHost> {
         let name = controller.name();
         let read = socfw::with(|fdt, _soc, _fx| read_dt(fdt, controller, node));
@@ -489,7 +414,6 @@ mod soc {
             }
         };
 
-        // Clocks, resets, power domains and pin state the node names.
         match socfw::bind(d.node) {
             Ok(a) => kprintln!(
                 "[PCI] {} at {:#x}: soc bind domains={} clocks={} resets={} pins={} unmodelled={} (left as the firmware set them)",
@@ -510,8 +434,6 @@ mod soc {
         }
     }
 
-    /// A bridge that did not come up: nothing to enumerate, no window to
-    /// place a BAR in.
     fn down() -> SocHost {
         SocHost { cfg: KernelConfigSpace::absent(), windows: FirmwareWindows::default(), dma_mask: u64::MAX }
     }
@@ -532,13 +454,11 @@ mod soc {
 
         let report: Result<HostReport, HostError> = match d.controller {
             Controller::Plda => {
-                // The syscon block holds the STG offsets of this controller.
                 if !map(d.stg_syscon & !0xfff, 0x1000) {
                     return Err("the STG syscon window did not map");
                 }
                 BUS.stg.store(d.stg_syscon as usize, Ordering::Release);
-                // Bus 0 of the configuration window now; the rest as bridges
-                // are found.
+                // Bus 0 of the configuration window now. The rest are mapped as their bridges are found.
                 let first = BUS_SLICE.min(d.cfg.1 as usize);
                 if !map(d.cfg.0, first as u64) {
                     return Err("the configuration window did not map");
@@ -561,10 +481,7 @@ mod soc {
                         cfg_size: d.cfg.1,
                         outbound,
                         inbound,
-                        // Where the bridge's own APB block appears on the PCI
-                        // side; with no inbound window the block's reset
-                        // translation maps the first 4 GiB 1:1 and the
-                        // doorbell is the APB block's CPU address.
+                        // With no inbound window the reset translation maps the first 4 GiB 1:1, so the doorbell is the APB block's CPU address.
                         msi_doorbell: d.apb.0,
                         link_timeout_us: plda::DEFAULT_LINK_TIMEOUT_US,
                     },
@@ -610,7 +527,6 @@ mod soc {
         })
     }
 
-    /// A [`ConfigPort`] with how its buses are mapped.
     pub(crate) struct HostPort {
         port: ConfigPort<'static, KernelBus>,
         mapper: BusMapper,
@@ -629,37 +545,20 @@ mod soc {
     }
 }
 
-// The bring-up below names each ISA's MSI route (and its self-test): an ISA
-// without one stops here, as `kernel_main`'s file did for the same lines.
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("boot::pci::bring_up: no MSI route for this target_arch");
 
-/// The PCI bring-up of `kernel_main`'s Phase 6, before the block device (the
-/// call site says why there): the host bridge and its windows, the tree
-/// enumerated, the BARs placed behind the bridges, the IOMMU, the MSI-X boot
-/// self-tests, then the PCI drivers bound by the hardware bus, in their order.
-/// Inlined, as every boot phase (see `boot`'s module doc).
+/// PCI storage probes must run before block device initialization.
 #[inline(always)]
-#[cfg_attr(not(feature = "nvme"), allow(unused_variables))]
+#[cfg_attr(not(feature = "nvme"), expect(unused_variables, reason = "only NVMe discovery uses the CPU count to size its queues"))]
 pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize) {
     use crate::boot::pci::KernelConfigSpace;
 
-    // Bus 0 only, matching `crates/drivers/pci`'s own documented scope: every
-    // QEMU `virt -device ...-pci` attachment lands on bus 0, and 32
-    // devices * 8 functions * 4 KiB = 1 MiB is the whole ECAM slice bus
-    // 0 needs, out of the 256 MiB window reserved for all 256 buses.
-    // Mapping the full window would be 65,536 individual 4 KiB
-    // page-table inserts (`map_mmio_region` maps one page at a time) for
-    // 255 buses nothing on `virt` uses.
+    // Map bus 0 first. Mapping all 256 buses would cost 65,536 page mappings on QEMU `virt`.
     #[cfg(not(target_arch = "x86_64"))]
     const PCI_ECAM_BUS0_SIZE: usize = 0x10_0000;
 
-    // ECAM base and the memory windows BARs are placed from: the DTB's
-    // `pci-host-ecam-generic` node (`reg` and `ranges`, read in early boot
-    // into `EarlyBoot::pci_host`), or, with no such node, QEMU `virt`'s
-    // own values (riscv64 `pci@30000000`; aarch64 `pcie@10000000`, whose
-    // ECAM QEMU places at 0x40_1000_0000 with `highmem-ecam`, the default
-    // for a 64-bit guest). The window rules live in `azos_pci::window`.
+    // QEMU `virt` fallback addresses assume `highmem-ecam` on aarch64.
     #[cfg(target_arch = "riscv64")]
     const PCI_ECAM_DEFAULT: usize = 0x3000_0000;
     #[cfg(target_arch = "aarch64")]
@@ -668,18 +567,13 @@ pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize) {
     const PCI_MEM32_DEFAULT: (u64, u64) = (0x4000_0000, 0x4000_0000);
     #[cfg(target_arch = "aarch64")]
     const PCI_MEM32_DEFAULT: (u64, u64) = (0x1000_0000, 0x2eff_0000);
-    // x86_64 has no DTB: Kconfig X86_PCI_MEM32_BASE / _SIZE, and the ECAM
-    // from the ACPI MCFG or Kconfig X86_PCI_ECAM_BASE, else ports 0xCF8/0xCFC
-    // (`pci_ecam_base` 0). The MCFG names no windows and nothing parses
-    // the `_CRS` that does, so there is no 64-bit window there.
+    // x86_64 has no DTB. ECAM comes from the ACPI MCFG or Kconfig, else ports 0xCF8/0xCFC (`pci_ecam_base` 0).
+    // The MCFG names no windows and nothing parses the `_CRS` that does, so there is no 64-bit window.
     #[cfg(target_arch = "x86_64")]
     const PCI_MEM32_DEFAULT: (u64, u64) =
         (azos_limits::X86_PCI_MEM32_BASE as u64, azos_limits::X86_PCI_MEM32_SIZE as u64);
-    // The first CPU address the kernel cannot map as device memory: the
-    // BAR windows are identity-mapped (`map_mmio_region`), so one past
-    // the address space. riscv64 Sv39 (the lower half), the TTBR0 range of
-    // the aarch64 granule (39 bits at 4/16 KiB, 48 at 64 KiB), x86_64
-    // 48-bit.
+    // First CPU address that cannot be identity-mapped as device memory.
+    // riscv64 Sv39 (the lower half), the TTBR0 range of the aarch64 granule (39 bits at 4/16 KiB, 48 at 64 KiB), x86_64 48-bit.
     #[cfg(target_arch = "riscv64")]
     let pci_reach: u64 = 1 << 38;
     #[cfg(target_arch = "aarch64")]
@@ -687,13 +581,8 @@ pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize) {
     #[cfg(target_arch = "x86_64")]
     let pci_reach: u64 = 1 << 47;
     let pci_host = early.pci_host;
-    // A SoC host bridge (Kconfig PCI_SOC_HOST: the VisionFive 2's and the
-    // Raspberry Pi 5's controllers) is brought up first. When the tree has
-    // one, the ECAM below is never looked for and no built-in address of
-    // the QEMU machine is tried: on those boards they are other hardware.
+    // QEMU's fallback addresses can belong to other hardware on boards with a SoC bridge.
     let mut soc_host = boot::pci::soc_host();
-    // Where firmware states no window the built-in one applies on the QEMU
-    // machine only.
     #[cfg(not(target_arch = "x86_64"))]
     let (pci_ecam_base, ecam_src, default_mem32) = match pci_host {
         _ if soc_host.is_some() => (0, "SoC host bridge", (0, 0)),
@@ -728,8 +617,7 @@ pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize) {
         let _ = crate::boot::map_mmio_region(pci_ecam_base, PCI_ECAM_BUS0_SIZE);
     }
 
-    // Fixed-size `fmt::Write` sink — no heap dependency, matching the
-    // rest of this crate's boot-time printing.
+    // Boot diagnostics must work before heap allocation.
     struct LineBuf {
         buf: [u8; 160],
         len: usize,
@@ -750,9 +638,6 @@ pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize) {
         None if cfg!(target_arch = "x86_64") || pci_ecam_base != 0 => KernelConfigSpace::ecam(pci_ecam_base),
         None => KernelConfigSpace::absent(),
     };
-    // Bus 0, then the bus behind each bridge the firmware gave a
-    // secondary number: a bus's 1 MiB slice of the ECAM window is mapped
-    // when its bridge is found (port I/O, with no ECAM, reaches them all).
     let buses = cfg.bus_mapper();
     let azos_pci::Found { funcs, n: pci_n, dropped } = azos_pci::enumerate_tree::<
         KernelConfigSpace,
@@ -781,66 +666,35 @@ pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize) {
         }
     }
 
-    // Bridges with devices behind them get forwarding windows around those
-    // devices' BARs, and the BARs get their addresses inside them; the
-    // users below take the address from `window` like any other.
+    // Forwarding windows around the devices behind a bridge. Later users take the BAR address from `window`.
     let bridges = azos_pci::place_behind_bridges(&mut cfg, &funcs[..pci_n], &mut window);
     if !bridges.is_empty() {
         kprintln!("[PCI] {}", bridges);
     }
 
-    // Kconfig IOMMU_*: bring the IOMMU up before any PCI driver touches
-    // its device (a function whose driver maps its DMA gets a translating
-    // domain its driver enables, one whose driver does not stays in
-    // pass-through, one no kernel driver binds is blocked, at once or, for
-    // one whose driver bails out, by `iommu_settle` below).
+    note_groups(&mut cfg, &funcs[..pci_n]);
+
+    // Bring the IOMMU up before any PCI driver touches its device. A driver that maps DMA gets a translating domain,
+    // blocked until the driver enables it. One that does not is unconfined, one nobody binds is blocked, and `iommu_settle`
+    // blocks what a driver left unfinished. Under DEVICE_FAIL_CLOSED no function masters the bus until a driver enables it.
     #[cfg(any(feature = "iommu-riscv", feature = "iommu-smmuv3", feature = "iommu-vtd", feature = "iommu-amdvi"))]
     boot::iommu_init(&mut cfg, &funcs[..pci_n], &mut window);
 
-    // On riscv64 `virt,aia=aplic-imsic`, drive one
-    // virtio-net-pci TX completion over MSI-X into the boot hart's
-    // IMSIC file and print the per-vector delivery counts
-    // (`azos_drv_virtio::virtio::pci::msix_selftest`). The PLIC machine has
-    // no MSI target, so this is skipped there. BAR windows: the ones
-    // resolved above. The NIC is still in pass-through here
-    // (its driver enables its domain), so the self-test's raw physical
-    // addresses reach it. A boot self-test (Kconfig BOOT_SELFTESTS), as
-    // are its two twins below.
+    // `virt,aia=aplic-imsic` only. A PLIC machine has no MSI target.
+    // The self-tests map their rings through the NIC's own DMA domain, as its driver does.
     #[cfg(all(target_arch = "riscv64", feature = "boot-selftests"))]
     if azos_irq::irqchip::is_aia() {
         let hart = azos_arch::Cpu::hart_id(&azos_arch::ARCH) as u32;
         if let Some(net) = boot::hwbus::function_for("virtio-net-pci", &funcs[..pci_n]) {
             use azos_drv_virtio::virtio::pci::msix_selftest;
             let mut route = msix_selftest::AiaRoute::new(hart);
-            match msix_selftest::tx_selftest(&mut cfg, net, &mut window, &mut route) {
-                Ok(r) => {
-                    kprintln!("[PCI] msix {} enabled={} vectors={} target={:#x} tx used={}",
-                        net.bdf, if r.msix_enabled { "y" } else { "n" },
-                        r.table_size, r.target, r.used);
-                    kprintln!("[PCI] msix {} vec0 id={} count={} vec1 id={} count={}",
-                        net.bdf, r.ids[0], r.counts[0], r.ids[1], r.counts[1]);
-                    if r.counts[1] == 0 {
-                        azos_records::kerr!("[PCI] msix {} delivery FAILED: used={} but vec1 count=0",
-                            net.bdf, r.used);
-                    }
-                }
-                Err(e) => azos_records::kerr!("[PCI] msix {} selftest error: {:?}", net.bdf, e),
-            }
+            msix_said(net.bdf, msix_selftest::tx_selftest(&mut cfg, net, &mut window, &mut route,
+                &azos_drv_virtio::virtio::Dma::pci(net.bdf.requester_id())), ("id", "count"));
         }
     }
 
-    // aarch64 twin: the same TX self-test, its MSI-X
-    // vectors routed through the GICv3 ITS (`GITS_TRANSLATER` + EventID
-    // = vector index, EventID N -> LPI `LPI_INTID_BASE + N`, counted by
-    // `entry::aarch64::LPI_VECTOR_COUNT[N]`). DeviceID = the requester
-    // ID (QEMU `virt`'s `msi-map = <0 &its 0 0x10000>`). BAR window:
-    // the windows resolved above.
-    //
-    // `lpi_offset`: EventID N of this route becomes LPI
-    // `LPI_INTID_BASE + lpi_offset + N`, so the self-test (offset 0) and
-    // the NIC driver below (offset 4) count in different
-    // `LPI_VECTOR_COUNT` slots. `prepare` issues a fresh MAPD for the
-    // DeviceID each time (a new ITT slot; the ITS replaces the mapping).
+    // QEMU's `msi-map` maps the requester ID directly to the ITS DeviceID.
+    // The NIC probe replaces the self-test's ITS mapping and counts its LPIs in separate slots.
     #[cfg(all(target_arch = "aarch64", feature = "boot-selftests"))]
     use crate::entry::aarch64::ext::its_route::ItsRoute;
     #[cfg(all(target_arch = "aarch64", feature = "boot-selftests"))]
@@ -848,69 +702,28 @@ pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize) {
         if let Some(net) = boot::hwbus::function_for("virtio-net-pci", &funcs[..pci_n]) {
             use azos_drv_virtio::virtio::pci::msix_selftest;
             let mut route = ItsRoute::new(net.bdf, 0);
-            match msix_selftest::tx_selftest(&mut cfg, net, &mut window, &mut route) {
-                Ok(r) => {
-                    kprintln!("[PCI] msix {} enabled={} vectors={} target={:#x} tx used={}",
-                        net.bdf, if r.msix_enabled { "y" } else { "n" },
-                        r.table_size, r.target, r.used);
-                    kprintln!("[PCI] msix {} vec0 event={} lpis={} vec1 event={} lpis={}",
-                        net.bdf, r.ids[0], r.counts[0], r.ids[1], r.counts[1]);
-                    if r.counts[1] == 0 {
-                        azos_records::kerr!("[PCI] msix {} delivery FAILED: used={} but vec1 lpis=0",
-                            net.bdf, r.used);
-                    }
-                }
-                Err(e) => azos_records::kerr!("[PCI] msix {} selftest error: {:?}", net.bdf, e),
-            }
+            msix_said(net.bdf, msix_selftest::tx_selftest(&mut cfg, net, &mut window, &mut route,
+                &azos_drv_virtio::virtio::Dma::pci(net.bdf.requester_id())), ("event", "lpis"));
         }
     }
 
-    // x86_64 twin: the same TX self-test, its MSI-X
-    // vectors going straight to the boot CPU's local APIC (vector = MSI
-    // data word, counted by `entry::x86_64::irq`).
+    // MSI-X goes to the boot CPU's local APIC. The vector is the MSI data word, counted by `entry::x86_64::irq`.
     #[cfg(all(target_arch = "x86_64", feature = "boot-selftests"))]
     if let Some(net) = boot::hwbus::function_for("virtio-net-pci", &funcs[..pci_n]) {
         use azos_drv_virtio::virtio::pci::msix_selftest;
         let mut route = msix_selftest::ApicMsiRoute::new(
-            azos_sched::smp::current_cpu_id() as u32);
-        match msix_selftest::tx_selftest(&mut cfg, net, &mut window, &mut route) {
-            Ok(r) => {
-                kprintln!("[PCI] msix {} enabled={} vectors={} target={:#x} tx used={}",
-                    net.bdf, if r.msix_enabled { "y" } else { "n" },
-                    r.table_size, r.target, r.used);
-                kprintln!("[PCI] msix {} vec0 vector={} count={} vec1 vector={} count={}",
-                    net.bdf, r.ids[0], r.counts[0], r.ids[1], r.counts[1]);
-                if r.counts[1] == 0 {
-                    azos_records::kerr!("[PCI] msix {} delivery FAILED: used={} but vec1 count=0",
-                        net.bdf, r.used);
-                }
-            }
-            Err(e) => azos_records::kerr!("[PCI] msix {} selftest error: {:?}", net.bdf, e),
-        }
+            azos_sched::smp::current_cpu_id() as u32, net.bdf.requester_id());
+        msix_said(net.bdf, msix_selftest::tx_selftest(&mut cfg, net, &mut window, &mut route,
+            &azos_drv_virtio::virtio::Dma::pci(net.bdf.requester_id())), ("vector", "count"));
     }
 
-    // The PCI drivers, bound by the bus to the functions its tables name
-    // (crates/drivers/*/hwbus.ids), in the order they always came up:
-    //
-    // Kconfig DRV_NVME: an NVMe controller on the bus is attached now,
-    // before `blkdev::init`, and becomes the block device. It has an MSI-X
-    // vector per I/O queue pair and one for the admin queue: queue `q` to
-    // CPU `q` (AIA IMSIC identities in each hart's file on riscv64, a
-    // vector of each local APIC on x86_64); on aarch64 ITS EventIDs
-    // 0..=queues -> LPI slots 8.. of the boot CPU's collection (the
-    // self-test uses 0-1, the NIC 4-6, the Intel NICs 16 and 17;
-    // `LPI_VECTOR_COUNT` has 8 slots, so the driver counts its own).
-    //
-    // The kernel's NIC over virtio-pci when a
-    // virtio-net-pci function is present (`install_net` below then keeps
-    // it and does not probe MMIO). IRQ mode where a route exists (AIA
-    // IMSIC / GICv3 ITS / x86 local APIC, boot hart only), polled on plain riscv64 `virt`.
+    master_gate(&mut cfg, &funcs[..pci_n], azos_pci::MasterGate::Before);
+    // NVMe counts its own interrupts because its LPIs start past the eight shared counters.
     struct PciBind<'a> {
         cfg: &'a mut KernelConfigSpace,
         window: &'a mut azos_pci::BarWindow,
         funcs: &'a [Option<azos_pci::FunctionInfo>],
-        /// CPUs the machine will run (the DTB's / MADT's count): bounds
-        /// the NVMe I/O queue pairs.
+        /// CPUs the machine will run (the DTB's or MADT's count). Bounds the NVMe I/O queue pairs.
         #[cfg(feature = "nvme")]
         cpus: usize,
     }
@@ -919,6 +732,11 @@ pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize) {
             let f = self.funcs.iter().flatten().find(|f| {
                 f.bdf.bus == dev.pci.bus && f.bdf.device == dev.pci.device && f.bdf.function == dev.pci.function
             })?;
+            #[cfg(any(feature = "iommu-riscv", feature = "iommu-smmuv3", feature = "iommu-vtd", feature = "iommu-amdvi"))]
+            if boot::iommu_blocks(f) {
+                kprintln!("[PCI] {} not probed: the IOMMU blocks its DMA", f.bdf);
+                return None;
+            }
             Some(boot::hwbus::PciFn {
                 cfg: &mut *self.cfg,
                 f,
@@ -937,8 +755,7 @@ pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize) {
     };
     #[cfg(feature = "nvme")]
     boot::hwbus::bind_pci(&["nvme"], &mut pci_bind);
-    // Kconfig DRV_AHCI: after NVMe, which wins the boot disk if both are
-    // there (the second is refused).
+    // After NVMe, which wins the boot disk when both are present. The second is refused.
     #[cfg(feature = "ahci")]
     boot::hwbus::bind_pci(&["ahci"], &mut pci_bind);
     boot::hwbus::bind_pci(&["virtio-net-pci"], &mut pci_bind);
@@ -946,43 +763,130 @@ pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize) {
     boot::hwbus::bind_pci(&["e1000e"], &mut pci_bind);
     #[cfg(feature = "igc")]
     boot::hwbus::bind_pci(&["igc"], &mut pci_bind);
-    // Kconfig USB_XHCI: an xHCI controller on the bus (class 0C0330).
     #[cfg(feature = "usb-xhci")]
     boot::hwbus::bind_pci(&["xhci"], &mut pci_bind);
-    // Before the framebuffer is registered (`boot::fb::init`), which asks the
-    // driver for its display.
+    // Before `boot::fb::init`, which asks the driver for its display.
     #[cfg(feature = "fb-generic")]
     boot::hwbus::bind_pci(&["virtio-gpu-pci"], &mut pci_bind);
-    // Kconfig DRV_VIRTIO_SND: the sound function, its vector armed here;
-    // the scheduler's sleep and wake are handed over later
-    // (`wire_virtio_snd_irq`).
+    // The sound function's vector is armed here. The scheduler's sleep and wake are handed over later (`wire_virtio_snd_irq`).
     #[cfg(feature = "virtio-snd")]
     boot::hwbus::bind_pci(&["virtio-snd-pci"], &mut pci_bind);
-    // Kconfig WDT_SP5100_TCO: the AMD FCH watchdog, long before sys-wdt
-    // arms it (`watchdog::hw_init`).
+    // The AMD FCH watchdog, long before `watchdog::hw_init` arms it.
     #[cfg(feature = "wdt-sp5100")]
     boot::hwbus::bind_pci(&["wdt"], &mut pci_bind);
-    // Kconfig I2C_DESIGNWARE: the Intel LPSS I2C functions, buses from 0
-    // in PCI order (a PC has no device tree to bind them from).
+    // Intel LPSS I2C functions, buses from 0 in PCI order. A PC has no device tree to bind them from.
     #[cfg(feature = "i2c-dw")]
     boot::hwbus::bind_pci(&["i2c-lpss-spt", "i2c-lpss-cnl"], &mut pci_bind);
 
-    // Every PCI driver had its turn: what none of them took is blocked.
+    // Every PCI driver has had its turn. What none of them took is blocked.
     #[cfg(any(feature = "iommu-riscv", feature = "iommu-smmuv3", feature = "iommu-vtd", feature = "iommu-amdvi"))]
     boot::iommu_settle(&funcs[..pci_n]);
+    #[cfg(feature = "iommu-vtd")]
+    crate::boot_hooks::intr_remap_verdict();
+    master_gate(&mut cfg, &funcs[..pci_n], azos_pci::MasterGate::After);
 
     #[cfg(feature = "mmc-flush-smoke")]
     mmc_flush_smoke(&mut cfg, &funcs[..pci_n], &mut window);
 }
 
-// ── The PCI drivers' probes (their records are `boot::driver_records`) ───
+/// The MSI-X self-test's result: `names` are what the route calls a vector's identity and its delivery count.
+#[cfg(feature = "boot-selftests")]
+fn msix_said(
+    bdf: Bdf,
+    r: Result<azos_drv_virtio::virtio::pci::msix_selftest::Report, azos_drv_virtio::virtio::pci::msix_selftest::SelftestError>,
+    (id, count): (&str, &str),
+) {
+    match r {
+        Ok(r) => {
+            kprintln!("[PCI] msix {} enabled={} vectors={} target={:#x} tx used={}",
+                bdf, if r.msix_enabled { "y" } else { "n" }, r.table_size, r.target, r.used);
+            kprintln!("[PCI] msix {} vec0 {id}={} {count}={} vec1 {id}={} {count}={}",
+                bdf, r.ids[0], r.counts[0], r.ids[1], r.counts[1]);
+            if r.counts[1] == 0 {
+                azos_records::kerr!("[PCI] msix {} delivery FAILED: used={} but vec1 {count}=0", bdf, r.used);
+            }
+        }
+        Err(e) => azos_records::kerr!("[PCI] msix {} selftest error: {:?}", bdf, e),
+    }
+}
+
+/// Every function that shares an isolation group with another one, and the lead of its group.
+static GROUPS: azos_sync::SpinLock<azos_pci::GroupTable<{ azos_limits::PCI_MAX_FUNCTIONS }>> =
+    azos_sync::SpinLock::new(azos_pci::GroupTable::new());
+
+/// Set when the table could not hold every function: no function is then known alone in its group, so every one is
+/// grouped with members that cannot be named, and none is confinable for ring 3.
+static GROUPS_INCOMPLETE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The lead of the isolation group function `rid` shares with others; `None` for one alone in its group. A grouped
+/// function's DMA can reach a peer the IOMMU does not tell apart, so it is confinable only with its whole group.
+#[cfg(any(feature = "iommu-riscv", feature = "iommu-smmuv3", feature = "iommu-vtd", feature = "iommu-amdvi"))]
+pub(crate) fn group_lead(rid: u32) -> Option<u32> {
+    if GROUPS_INCOMPLETE.load(core::sync::atomic::Ordering::Acquire) {
+        return Some(rid);
+    }
+    GROUPS.lock().lead_of(rid)
+}
+
+/// The members of the group led by `lead` into `out`; how many there are in all.
+#[cfg(any(feature = "iommu-riscv", feature = "iommu-smmuv3", feature = "iommu-vtd", feature = "iommu-amdvi"))]
+pub(crate) fn group_members(lead: u32, out: &mut [u32]) -> usize {
+    if GROUPS_INCOMPLETE.load(core::sync::atomic::Ordering::Acquire) {
+        return 0;
+    }
+    GROUPS.lock().members(lead, out)
+}
+
+fn note_groups<C: ConfigSpace>(cfg: &mut C, funcs: &[Option<azos_pci::FunctionInfo>]) {
+    let mut g = [0u16; azos_limits::PCI_MAX_FUNCTIONS];
+    azos_pci::isolation_groups(cfg, funcs, azos_limits::PCI_ACS_OVERRIDE, &mut g);
+    if azos_limits::PCI_ACS_OVERRIDE {
+        azos_records::kwarn!("[PCI] PCI_ACS_OVERRIDE: every PCIe port is taken as isolating");
+    }
+    let mut groups = GROUPS.lock();
+    let room = groups.note_all(funcs, &g);
+    if !room {
+        GROUPS_INCOMPLETE.store(true, core::sync::atomic::Ordering::Release);
+        azos_records::kerr!("[PCI] isolation groups do not fit: no function is confined for ring 3");
+    }
+    for f in funcs.iter().flatten() {
+        let lead = groups.lead_of(f.bdf.requester_id()).and_then(|l| funcs.iter().flatten().find(|h| h.bdf.requester_id() == l));
+        if let Some(lead) = lead {
+            kprintln!("[PCI] {} shares isolation group {}", f.bdf, lead.bdf);
+        }
+    }
+}
+
+fn decision_gate(gate: azos_pci::MasterGate) -> azos_decision::DmaGate {
+    match gate {
+        azos_pci::MasterGate::Before => azos_decision::DmaGate::MasterBefore,
+        azos_pci::MasterGate::After => azos_decision::DmaGate::MasterAfter,
+    }
+}
+
+/// Clear Bus Master Enable where DEVICE_FAIL_CLOSED asks, say which functions lost it and why, and record each.
+fn master_gate<C: azos_pci::ConfigSpace>(cfg: &mut C, funcs: &[Option<azos_pci::FunctionInfo>], gate: azos_pci::MasterGate) {
+    let mut cleared = 0;
+    azos_pci::close_all(cfg, funcs, boot::fail_closed(), gate, boot::master_standing, |f| {
+        cleared += 1;
+        let s = boot::master_standing(f);
+        azos_decision::record_dma_gate(f.bdf.requester_id(), decision_gate(gate), 0, s.map_or(0, azos_pci::Standing::bits));
+        let why = match s {
+            Some(s) if s.confined => "held by the IOMMU",
+            Some(s) if s.unit => "the IOMMU does not hold it",
+            _ => "no driver enabled it",
+        };
+        kprintln!("[PCI] {} bus master off ({:?}: {})", f.bdf, gate, why);
+    });
+    if cleared != 0 {
+        kprintln!("[PCI] bus mastering cleared on {} function(s) ({:?})", cleared, gate);
+    }
+}
 
 use azos_drv_bus::hwbus::{Device, ProbeError};
 use boot::hwbus::PciFn;
 
-/// The boot hart's MSI route for a driver with one vector, at LPI slot
-/// `lpi` of the ITS on aarch64 (the self-test uses 0-1, the virtio NIC 4-6,
-/// NVMe 8-15, the Intel NICs 16 and 17, the sound function 18, AHCI 19).
+/// One-vector MSI route for the boot hart. On aarch64 `lpi` is the ITS slot: self-test 0-1, virtio NIC 4-6, NVMe 8-15, Intel NICs 16 and 17, sound 18, AHCI 19.
 #[cfg(target_arch = "riscv64")]
 fn boot_route(_f: &azos_pci::FunctionInfo, _lpi: u32) -> azos_drv_virtio::virtio::pci::msix_selftest::AiaRoute {
     azos_drv_virtio::virtio::pci::msix_selftest::AiaRoute::new(azos_arch::Cpu::hart_id(&azos_arch::ARCH) as u32)
@@ -992,15 +896,12 @@ fn boot_route(f: &azos_pci::FunctionInfo, lpi: u32) -> crate::entry::aarch64::ex
     crate::entry::aarch64::ext::its_route::ItsRoute::new(f.bdf, lpi)
 }
 #[cfg(target_arch = "x86_64")]
-fn boot_route(_f: &azos_pci::FunctionInfo, _lpi: u32) -> azos_drv_virtio::virtio::pci::msix_selftest::ApicMsiRoute {
-    azos_drv_virtio::virtio::pci::msix_selftest::ApicMsiRoute::new(azos_sched::smp::current_cpu_id() as u32)
+fn boot_route(f: &azos_pci::FunctionInfo, _lpi: u32) -> azos_drv_virtio::virtio::pci::msix_selftest::ApicMsiRoute {
+    azos_drv_virtio::virtio::pci::msix_selftest::ApicMsiRoute::new(azos_sched::smp::current_cpu_id() as u32, f.bdf.requester_id())
 }
 
-/// Kconfig DRV_NVME: one MSI-X vector per I/O queue pair, queue `q` to CPU
-/// `q` (each hart's IMSIC file / each CPU's local APIC, which the
-/// secondaries enable when they come up); the ITS has the boot CPU's
-/// collection only. A refusal is a line (`attach_nvme`), and the block
-/// device stays virtio-blk.
+/// Queue `q` to CPU `q`. Secondaries enable their IMSIC file or local APIC as they come up. The ITS has only the boot CPU's collection.
+/// A refusal leaves the block device on virtio-blk.
 #[cfg(feature = "nvme")]
 pub(crate) fn probe_nvme(p: PciFn<'_>, dev: &Device) -> Result<(), ProbeError> {
     #[cfg(target_arch = "riscv64")]
@@ -1011,29 +912,25 @@ pub(crate) fn probe_nvme(p: PciFn<'_>, dev: &Device) -> Result<(), ProbeError> {
     let mut route = boot_route(p.f, 8);
     #[cfg(target_arch = "x86_64")]
     let mut route = azos_drv_block::nvme::PerCpuRoute::new(|cpu| {
-        azos_drv_virtio::virtio::pci::msix_selftest::ApicMsiRoute::new(cpu as u32)
+        azos_drv_virtio::virtio::pci::msix_selftest::ApicMsiRoute::new(cpu as u32, p.f.bdf.requester_id())
     });
-    boot::attach_nvme(p.cfg, p.f, p.window, &mut route, dev.dma_mask, p.cpus);
-    if azos_drv_block::nvme::active() { Ok(()) } else { Err(ProbeError::Failed) }
+    if azos_drv_block::nvme_boot::attach_nvme(p.cfg, p.f, p.window, &mut route, dev.dma_mask, p.cpus) { Ok(()) } else { Err(ProbeError::Failed) }
 }
 
-/// Kconfig DRV_AHCI: a SATA disk behind an AHCI host, its one MSI to the
-/// boot hart. A refusal is a line (`attach_ahci`), and the block device
-/// stays what it was.
+/// A refusal leaves the block device as it was.
 #[cfg(feature = "ahci")]
 pub(crate) fn probe_ahci(p: PciFn<'_>, dev: &Device) -> Result<(), ProbeError> {
     let mut route = boot_route(p.f, 19);
-    if boot::attach_ahci(p.cfg, p.f, p.window, &mut route, dev.dma_mask) { Ok(()) } else { Err(ProbeError::Failed) }
+    if azos_drv_block::ahci_boot::attach_ahci(p.cfg, p.f, p.window, &mut route, dev.dma_mask) { Ok(()) } else { Err(ProbeError::Failed) }
 }
 
-/// An xHCI function: polled for now, no MSI-X vector is routed to it.
+/// Polled. No MSI-X vector is routed to it.
 #[cfg(feature = "usb-xhci")]
 pub(crate) fn probe_xhci(p: PciFn<'_>, dev: &Device) -> Result<(), ProbeError> {
     boot::usb::attach_pci(p.cfg, p.f, p.window, dev.dma_mask).map_err(|()| ProbeError::Failed)
 }
 
-/// The kernel's NIC over virtio-pci (`install_net` then keeps it and does
-/// not probe MMIO).
+/// `install_net` then keeps it and does not probe MMIO.
 pub(crate) fn probe_virtio_net_pci(p: PciFn<'_>, _dev: &Device) -> Result<(), ProbeError> {
     let mut route = boot_route(p.f, 4);
     azos_drv_virtio::virtio::net::init_pci(p.cfg, p.f, p.window, &mut route).map_err(|e| {
@@ -1042,7 +939,6 @@ pub(crate) fn probe_virtio_net_pci(p: PciFn<'_>, _dev: &Device) -> Result<(), Pr
     })
 }
 
-/// Kconfig DRV_E1000E: the Intel NIC; its one MSI goes to the boot hart.
 #[cfg(feature = "e1000e")]
 pub(crate) fn probe_e1000e(p: PciFn<'_>, _dev: &Device) -> Result<(), ProbeError> {
     let mut route = boot_route(p.f, 16);
@@ -1052,8 +948,7 @@ pub(crate) fn probe_e1000e(p: PciFn<'_>, _dev: &Device) -> Result<(), ProbeError
     })
 }
 
-/// Kconfig DRV_IGC: the Intel I225/I226 (and QEMU's `igb`); one MSI to the
-/// boot hart.
+/// The Intel I225/I226, and QEMU's `igb`.
 #[cfg(feature = "igc")]
 pub(crate) fn probe_igc(p: PciFn<'_>, _dev: &Device) -> Result<(), ProbeError> {
     let mut route = boot_route(p.f, 17);
@@ -1063,16 +958,14 @@ pub(crate) fn probe_igc(p: PciFn<'_>, _dev: &Device) -> Result<(), ProbeError> {
     })
 }
 
-/// Kconfig DRV_VIRTIO_SND: the virtio-sound function; one MSI-X vector for
-/// its three queues, to the boot hart as the NICs'.
+/// One MSI-X vector for its three queues, to the boot hart as the NICs'.
 #[cfg(feature = "virtio-snd")]
 pub(crate) fn probe_virtio_snd_pci(p: PciFn<'_>, _dev: &Device) -> Result<(), ProbeError> {
     let mut route = boot_route(p.f, 18);
     azos_drv_virtio::virtio::snd::init_pci(p.cfg, p.f, p.window, &mut route).map_err(|_| ProbeError::Failed)
 }
 
-/// The Raspberry Pi 5's south bridge: its window mapped and its blocks
-/// named, no driver behind them yet.
+/// The window is mapped and the blocks named. No driver behind them yet.
 #[cfg(feature = "pci-soc-host")]
 pub(crate) fn probe_rp1(p: PciFn<'_>, _dev: &Device) -> Result<(), ProbeError> {
     attach_rp1(p.cfg, p.f, p.window).map_err(|()| ProbeError::Failed)
@@ -1084,15 +977,13 @@ pub(crate) fn probe_virtio_gpu_pci(p: PciFn<'_>, _dev: &Device) -> Result<(), Pr
     azos_drv_virtio::virtio::gpu::init_pci(p.cfg, p.f, p.window).map_err(|_| ProbeError::Failed)
 }
 
-/// Kconfig WDT_SP5100_TCO: the AMD FCH's SMBus function names the FCH; its
-/// revision picks the layout.
+/// The AMD FCH's SMBus function names the FCH. Its revision picks the layout.
 #[cfg(feature = "wdt-sp5100")]
 pub(crate) fn probe_sp5100(p: PciFn<'_>, _dev: &Device) -> Result<(), ProbeError> {
     boot::hwbus::attach_sp5100(p.f.vendor, p.f.device, ConfigSpace::read32(&*p.cfg, p.f.bdf, azos_pci::OFF_CLASS_REV) as u8)
 }
 
-/// Kconfig I2C_DESIGNWARE: an Intel LPSS I2C function, a DesignWare
-/// controller in its BAR 0; polled, no MSI.
+/// A DesignWare controller in BAR 0. Polled, no MSI.
 #[cfg(feature = "i2c-dw")]
 pub(crate) fn probe_lpss_i2c(p: PciFn<'_>, driver: &str, dev: &Device) -> Result<(), ProbeError> {
     boot::hwbus::attach_lpss_i2c(driver, dev, p.cfg, p.f, p.window)

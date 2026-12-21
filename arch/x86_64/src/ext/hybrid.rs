@@ -61,7 +61,7 @@ pub const fn decode(l: &HybridLeaves) -> CoreKind {
     }
 }
 
-/// Zero off the target. A host test process must not report its own CPU.
+/// A host build returns zeros. A test process must not answer with the CPU it is running on.
 pub fn read_this_cpu() -> HybridLeaves {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     {
@@ -92,7 +92,7 @@ pub fn read_this_cpu() -> HybridLeaves {
 
 pub const MAX_RECORDED: usize = 64;
 
-/// Per CPU: 0 not recorded, else `kind + 1`.
+/// 0 means this CPU has not recorded. Any other value is `kind + 1`.
 static RECORDED: [AtomicU8; MAX_RECORDED] = [const { AtomicU8::new(0) }; MAX_RECORDED];
 
 const fn code(k: CoreKind) -> u8 {
@@ -116,7 +116,7 @@ pub fn record_this_cpu(cpu: usize) -> CoreKind {
     kind
 }
 
-/// `None` if `cpu` never recorded, or is past [`MAX_RECORDED`].
+/// Nothing stored yet, or `cpu` is past [`MAX_RECORDED`].
 pub fn recorded(cpu: usize) -> Option<CoreKind> {
     match RECORDED.get(cpu)?.load(Ordering::Acquire) {
         1 => Some(CoreKind::Uniform),

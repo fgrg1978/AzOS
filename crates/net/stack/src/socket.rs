@@ -99,6 +99,8 @@ struct Socket {
     egress_unset_noted: bool,
     /// Owner changed since `egress_level` was taken ([`socket_move_owner`]): that clearance was another envelope's, so the next packet asks the new owner's.
     egress_moved: bool,
+    /// The connect that holds the socket, 0 for none. Set before the SYN leaves, so a close or a new connect in the meantime is seen when the connection is handed over.
+    attempt: u32,
 }
 
 impl Socket {
@@ -117,6 +119,7 @@ impl Socket {
             egress_level: 0,
             egress_unset_noted: false,
             egress_moved: false,
+            attempt: 0,
         }
     }
 }
@@ -132,11 +135,19 @@ const NO_GROUP: [u8; 4] = [0; 4];
 
 struct SocketTable {
     sockets: [Socket; MAX_SOCKETS],
+    /// Last connect attempt id handed out.
+    attempts: u32,
 }
 
 impl SocketTable {
     const fn new() -> Self {
-        SocketTable { sockets: [Socket::new(); MAX_SOCKETS] }
+        SocketTable { sockets: [Socket::new(); MAX_SOCKETS], attempts: 0 }
+    }
+
+    /// A connect attempt id: positive as an `i32`, so [`socket_connect_start`] can return it.
+    fn next_attempt(&mut self) -> u32 {
+        self.attempts = if self.attempts >= i32::MAX as u32 { 1 } else { self.attempts + 1 };
+        self.attempts
     }
 
     fn alloc(&mut self) -> Option<usize> {
@@ -325,6 +336,14 @@ fn egress_admitted_v6(fd: usize, dst: &SockAddr6) -> bool {
     egress_ask(fd, owner, class, u32::from_be_bytes([a[12], a[13], a[14], a[15]]), dst.port, None)
 }
 
+/// [`egress_admitted_v4`] or [`egress_admitted_v6`] by the family of `to`.
+fn egress_admitted(fd: usize, to: &WireAddr) -> bool {
+    match to {
+        WireAddr::V4(a) => egress_admitted_v4(fd, a),
+        WireAddr::V6(a) => egress_admitted_v6(fd, a),
+    }
+}
+
 /// A new socket owned by the kernel: fd index, or -1. Carries [`SOCK_OWNER_KERNEL`], so the syscall gate cannot reach it. Userspace uses [`socket_create_owned`].
 pub fn socket_create(kind: SocketKind) -> i32 {
     socket_create_owned(kind, SOCK_OWNER_KERNEL)
@@ -367,6 +386,7 @@ pub fn socket_create_owned(kind: SocketKind, owner: u32) -> i32 {
     t.sockets[idx].egress_level = 0;
     t.sockets[idx].egress_unset_noted = false;
     t.sockets[idx].egress_moved = false;
+    t.sockets[idx].attempt = 0;
     idx as i32
 }
 
@@ -584,6 +604,7 @@ pub fn socket_accept_owned(fd: i32, owner: u32) -> i32 {
             t.sockets[i].egress_level = 0;
             t.sockets[i].egress_unset_noted = false;
             t.sockets[i].egress_moved = false;
+            t.sockets[i].attempt    = 0;
             match peer {
                 Some((tcp::IpAddr::V4(a), p)) => t.sockets[i].remote = SockAddr { family: 2, port: p, addr: a },
                 Some((tcp::IpAddr::V6(a), p)) => t.sockets[i].remote6 = SockAddr6 { port: p, addr: a },
@@ -615,36 +636,140 @@ pub fn socket_connect(fd: i32, addr: &SockAddr, src_port: u16) -> i32 {
 
     // UDP connect names the peer so `send` works. This ABI's `sendto` carries no address, so connect is the only way to name one.
     if kind == SockKind::Udp {
-        if SOCKS.lock().sockets[fd].v6 { return -1; }
-        if !egress_admitted_v4(fd, addr) { return EGRESS_REFUSED; }
-        let mut t = SOCKS.lock();
-        if t.sockets[fd].slot < 0 {
-            // Not bound yet: take an ephemeral port. Demanding a prior `bind` would force userspace to invent one.
-            drop(t);
-            // A port some socket bound by number holds is skipped.
-            let (mut port, mut slot) = (0, -1);
-            for _ in 0..UDP_EPHEMERAL_TRIES {
-                port = ephemeral_port();
-                slot = udp::bind(port);
-                if slot >= 0 { break; }
-            }
-            if slot < 0 { return -1; }
-            t = SOCKS.lock();
-            t.sockets[fd].slot = slot;
-            t.sockets[fd].local = SockAddr::v4([0; 4], port);
-        }
-        t.sockets[fd].remote = *addr;
-        udp::connect_peer(t.sockets[fd].slot as usize, addr.addr, addr.port);
-        return 0;
+        return udp_connect(fd, &WireAddr::V4(*addr));
     }
 
-    if kind != SockKind::Tcp || SOCKS.lock().sockets[fd].v6 { return -1; }
-    if !egress_admitted_v4(fd, addr) { return EGRESS_REFUSED; }
-    let Some(h) = tcp::TcpHandle::connect(addr.addr, addr.port, src_port) else { return -1 };
+    match tcp_connect_open(fd, &WireAddr::V4(*addr), || tcp::TcpHandle::connect(addr.addr, addr.port, src_port)) {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}
+
+/// Claim `fd` for one connect: the attempt id, or `None` when it is not a stream socket of that family, or a connection or another connect holds it. A connection that ended (a handshake nobody looked at, a peer's reset) is replaced.
+fn connect_claim(fd: usize, v6: bool) -> Option<u32> {
+    let (kind, is_v6, attempt, held) = {
+        let t = SOCKS.lock();
+        let s = &t.sockets[fd];
+        (s.kind, s.v6, s.attempt, s.tcp)
+    };
+    if kind != SockKind::Tcp || is_v6 != v6 { return None; }
+    // The state is read with `SOCKS` released: the TCP lock is never taken under it.
+    match held {
+        Some(h) if h.state() != tcp::TcpState::Closed => return None,
+        None if attempt != 0 => return None,
+        _ => {}
+    }
     let mut t = SOCKS.lock();
-    t.sockets[fd].slot   = h.slot() as i32;
-    t.sockets[fd].tcp    = Some(h);
-    t.sockets[fd].remote = *addr;
+    let s = &t.sockets[fd];
+    if s.kind != SockKind::Tcp || s.attempt != attempt || s.tcp != held { return None; }
+    let id = t.next_attempt();
+    let s = &mut t.sockets[fd];
+    s.attempt = id;
+    s.tcp     = None;
+    s.slot    = -1;
+    Some(id)
+}
+
+/// Attempt `id` ends without a connection: `fd` may connect again.
+fn connect_unclaim(fd: usize, id: u32) {
+    let mut t = SOCKS.lock();
+    if t.sockets[fd].attempt == id { t.sockets[fd].attempt = 0; }
+}
+
+/// Hand `h` to `fd` if attempt `id` still holds it. False when the socket was closed or claimed again while the SYN left.
+fn connect_install(fd: usize, id: u32, h: tcp::TcpHandle, to: &WireAddr) -> bool {
+    let mut t = SOCKS.lock();
+    let s = &mut t.sockets[fd];
+    if s.attempt != id { return false; }
+    s.slot = h.slot() as i32;
+    s.tcp  = Some(h);
+    match to {
+        WireAddr::V4(a) => s.remote = *a,
+        WireAddr::V6(a) => s.remote6 = *a,
+    }
+    true
+}
+
+/// Claim `fd`, ask the egress gate, open the connection with `open` and hand it to `fd`. The claim is taken before the SYN leaves: a loopback or another hart can end the handshake, or close and reuse the socket, before `open` returns.
+fn tcp_connect_open(fd: usize, to: &WireAddr, open: impl FnOnce() -> Option<tcp::TcpHandle>) -> Result<(u32, tcp::TcpHandle), i32> {
+    let Some(id) = connect_claim(fd, to.v6()) else { return Err(-1) };
+    if !egress_admitted(fd, to) {
+        connect_unclaim(fd, id);
+        return Err(EGRESS_REFUSED);
+    }
+    let Some(h) = open() else {
+        connect_unclaim(fd, id);
+        return Err(-1);
+    };
+    if !connect_install(fd, id, h, to) {
+        // Nobody can reach this connection any more.
+        h.abort();
+        return Err(-1);
+    }
+    Ok((id, h))
+}
+
+/// Claim `fd` for one datagram connect: the attempt id, or `None` when it is not a datagram socket of that family or another connect holds it.
+fn udp_claim(fd: usize, v6: bool) -> Option<u32> {
+    let mut t = SOCKS.lock();
+    let s = &t.sockets[fd];
+    if s.kind != SockKind::Udp || s.v6 != v6 || s.attempt != 0 { return None; }
+    let id = t.next_attempt();
+    t.sockets[fd].attempt = id;
+    Some(id)
+}
+
+/// A free port from the ephemeral draw, bound for `v6`: its datagram slot and the port. A port some socket bound by number holds is skipped.
+fn udp_bind_ephemeral(v6: bool) -> Option<(i32, u16)> {
+    (0..UDP_EPHEMERAL_TRIES).find_map(|_| {
+        let port = ephemeral_port();
+        let slot = if v6 { udp::bind6(port) } else { udp::bind(port) };
+        (slot >= 0).then_some((slot, port))
+    })
+}
+
+/// `connect` on a datagram socket: fix its peer, binding an ephemeral port first when it has none (demanding a prior `bind` would force userspace to invent one). The claim holds `fd` while the port is drawn with `SOCKS` released: a socket closed and made again in between gets neither the port nor the peer.
+fn udp_connect(fd: usize, to: &WireAddr) -> i32 {
+    let Some(id) = udp_claim(fd, to.v6()) else { return -1 };
+    if !egress_admitted(fd, to) {
+        connect_unclaim(fd, id);
+        return EGRESS_REFUSED;
+    }
+    let fresh = if SOCKS.lock().sockets[fd].slot < 0 {
+        let Some(b) = udp_bind_ephemeral(to.v6()) else {
+            connect_unclaim(fd, id);
+            return -1;
+        };
+        Some(b)
+    } else {
+        None
+    };
+    let mut t = SOCKS.lock();
+    let s = &mut t.sockets[fd];
+    let lost = s.attempt != id;
+    let spare = fresh.filter(|_| lost || s.slot >= 0).map(|(slot, _)| slot as usize);
+    if lost {
+        drop(t);
+        if let Some(slot) = spare { udp::unbind(slot); }
+        return -1;
+    }
+    s.attempt = 0;
+    if let (Some((slot, port)), None) = (fresh, spare) {
+        s.slot  = slot;
+        s.local = if to.v6() { SockAddr { family: FAMILY_V6, port, addr: [0; 4] } } else { SockAddr::v4([0; 4], port) };
+    }
+    match to {
+        WireAddr::V4(a) => {
+            s.remote = *a;
+            udp::connect_peer(s.slot as usize, a.addr, a.port);
+        }
+        WireAddr::V6(a) => {
+            s.remote6 = *a;
+            udp::connect_peer6(s.slot as usize, a.addr, a.port);
+        }
+    }
+    drop(t);
+    if let Some(slot) = spare { udp::unbind(slot); }
     0
 }
 
@@ -683,41 +808,11 @@ pub fn socket_connect_with_yield<F: FnMut()>(
         return socket_connect(fd as i32, addr, src_port);
     }
 
-    if kind != SockKind::Tcp || SOCKS.lock().sockets[fd].v6 { return -1; }
-    if !egress_admitted_v4(fd, addr) { return EGRESS_REFUSED; }
-
-    let Some(h) = tcp::TcpHandle::connect_with_yield(addr.addr, addr.port, src_port,
-                                                     &mut yield_fn)
-    else { return -1 };
-    let r = await_handshake(h, deadline, &mut yield_fn);
-    if r != 0 { return r; }
-
-    let mut t = SOCKS.lock();
-    t.sockets[fd].slot   = h.slot() as i32;
-    t.sockets[fd].tcp    = Some(h);
-    t.sockets[fd].remote = *addr;
-    0
-}
-
-/// `connect` on an IPv6 datagram socket: fix its peer, binding an ephemeral port first when it has none.
-fn udp_connect6(fd: usize, addr: &SockAddr6) -> i32 {
-    if !egress_admitted_v6(fd, addr) { return EGRESS_REFUSED; }
-    if SOCKS.lock().sockets[fd].slot < 0 {
-        let (mut port, mut slot) = (0, -1);
-        for _ in 0..UDP_EPHEMERAL_TRIES {
-            port = ephemeral_port();
-            slot = udp::bind6(port);
-            if slot >= 0 { break; }
-        }
-        if slot < 0 { return -1; }
-        let mut t = SOCKS.lock();
-        t.sockets[fd].slot  = slot;
-        t.sockets[fd].local = SockAddr { family: FAMILY_V6, port, addr: [0; 4] };
+    let open = || tcp::TcpHandle::connect_with_yield(addr.addr, addr.port, src_port, &mut yield_fn);
+    match tcp_connect_open(fd, &WireAddr::V4(*addr), open) {
+        Ok((id, h)) => await_handshake(fd, id, h, deadline, &mut yield_fn),
+        Err(e) => e,
     }
-    let mut t = SOCKS.lock();
-    t.sockets[fd].remote6 = *addr;
-    udp::connect_peer6(t.sockets[fd].slot as usize, addr.addr, addr.port);
-    0
 }
 
 /// Dial an IPv6 stream socket and wait. No ARP step: IPv6 frames leave without a neighbour lookup (`ethernet::send_ipv6`).
@@ -736,19 +831,13 @@ pub fn socket_connect6_with_yield<F: FnMut()>(
         if !s.v6 { return -1; }
         if s.kind == SockKind::Udp {
             drop(t);
-            return udp_connect6(fd, addr);
+            return udp_connect(fd, &WireAddr::V6(*addr));
         }
-        if s.kind != SockKind::Tcp || s.tcp.is_some() { return -1; }
     }
-    if !egress_admitted_v6(fd, addr) { return EGRESS_REFUSED; }
-    let Some(h) = tcp::TcpHandle::connect(addr.addr, addr.port, src_port) else { return -1 };
-    let r = await_handshake(h, deadline, &mut yield_fn);
-    if r != 0 { return r; }
-    let mut t = SOCKS.lock();
-    t.sockets[fd].slot = h.slot() as i32;
-    t.sockets[fd].tcp  = Some(h);
-    t.sockets[fd].remote6 = *addr;
-    0
+    match tcp_connect_open(fd, &WireAddr::V6(*addr), || tcp::TcpHandle::connect(addr.addr, addr.port, src_port)) {
+        Ok((id, h)) => await_handshake(fd, id, h, deadline, &mut yield_fn),
+        Err(e) => e,
+    }
 }
 
 /// `NODE_CONNECT` for either family.
@@ -775,23 +864,23 @@ fn handshake_end(start: u64, deadline: u64) -> u64 {
 /// Deadline word meaning the stack's own handshake budget.
 pub const NO_DEADLINE: u64 = u64::MAX;
 
-/// Wait out `h`'s handshake: 0 established, -1 refused or reset, [`CONNECT_TIMED_OUT`] at the deadline. Either failure gives the connection up, so an unreachable peer does not look connected.
-fn await_handshake<F: FnMut()>(h: tcp::TcpHandle, deadline: u64, yield_fn: &mut F) -> i32 {
+/// Wait out the handshake of attempt `id`: 0 established, -1 refused or reset, [`CONNECT_TIMED_OUT`] at the deadline. Either failure gives the connection up, so an unreachable peer does not look connected.
+fn await_handshake<F: FnMut()>(fd: usize, id: u32, h: tcp::TcpHandle, deadline: u64, yield_fn: &mut F) -> i32 {
     let start = azos_time::now();
     let end = handshake_end(start, deadline);
     let mut yields: u32 = 0;
     // The SYN-ACK, or the RST, wakes this task (`crate::wait`).
     let armed = crate::wait::TCP_WAITERS.arm();
     loop {
-        match h.state() {
-            tcp::TcpState::Established => break,
-            tcp::TcpState::SynSent => {}
-            _ => { h.close(); return -1; }
+        match connect_progress(h) {
+            0 => break,
+            CONNECT_PENDING => {}
+            _ => { forget_connect(fd, id, h); return -1; }
         }
         let timed_out = azos_time::now() >= end;
         if timed_out || yields >= CONNECT_HANDSHAKE_SPIN_CAP {
             // Nobody holds the connection after this: give its slot back now, instead of leaving it to the SYN retry timer.
-            h.close();
+            forget_connect(fd, id, h);
             return if timed_out { CONNECT_TIMED_OUT } else { -1 };
         }
         armed.wait(end, &mut *yield_fn);
@@ -800,88 +889,87 @@ fn await_handshake<F: FnMut()>(h: tcp::TcpHandle, deadline: u64, yield_fn: &mut 
     0
 }
 
-/// [`socket_connect_start`]: the handshake was started and has not finished.
+/// [`socket_connect_poll`]: the handshake was started and has not finished.
 pub const CONNECT_PENDING: i32 = 1;
 
-/// Start a connect and do not wait. 0 if already done (a datagram socket only fixes its peer), [`CONNECT_PENDING`] if a TCP handshake started. Nothing here waits for ARP: the SYN leaves on the connection's own retry.
+/// Start a connect and do not wait. Returns 0 on success, a negative result on failure, or while the handshake is in progress the attempt id (positive): [`socket_connect_poll`] and [`socket_connect_abort`] act on that attempt only. A loopback reply can establish or reset TCP before the SYN send returns.
 pub fn socket_connect_start(fd: i32, addr: &WireAddr) -> i32 {
     if fd < 0 || fd as usize >= MAX_SOCKETS { return -1; }
     let fd = azos_limits::nospec::array_index_nospec(fd as usize, MAX_SOCKETS);
-    let (kind, v6, held) = {
-        let t = SOCKS.lock();
-        let s = &t.sockets[fd];
-        (s.kind, s.v6, s.tcp)
-    };
-    // A connection that ended (a handshake nobody looked at, a peer's reset) does not keep the socket from connecting again.
-    let busy = held.is_some_and(|h| h.state() != tcp::TcpState::Closed);
+    let kind = { SOCKS.lock().sockets[fd].kind };
     match (kind, addr) {
         (SockKind::Udp, WireAddr::V4(a)) => socket_connect(fd as i32, a, 0),
-        (SockKind::Tcp, _) if busy || v6 != addr.v6() => -1,
-        (SockKind::Tcp, WireAddr::V4(a)) => {
-            if !egress_admitted_v4(fd, a) { return EGRESS_REFUSED; }
-            let Some(h) = tcp::TcpHandle::connect(a.addr, a.port, 0) else { return -1 };
-            let mut t = SOCKS.lock();
-            t.sockets[fd].slot   = h.slot() as i32;
-            t.sockets[fd].tcp    = Some(h);
-            t.sockets[fd].remote = *a;
-            CONNECT_PENDING
-        }
-        (SockKind::Tcp, WireAddr::V6(a)) => {
-            if !egress_admitted_v6(fd, a) { return EGRESS_REFUSED; }
-            let Some(h) = tcp::TcpHandle::connect(a.addr, a.port, 0) else { return -1 };
-            let mut t = SOCKS.lock();
-            t.sockets[fd].slot = h.slot() as i32;
-            t.sockets[fd].tcp  = Some(h);
-            CONNECT_PENDING
+        (SockKind::Tcp, _) => {
+            let open = || match addr {
+                WireAddr::V4(a) => tcp::TcpHandle::connect(a.addr, a.port, 0),
+                WireAddr::V6(a) => tcp::TcpHandle::connect(a.addr, a.port, 0),
+            };
+            match tcp_connect_open(fd, addr, open) {
+                Ok((id, h)) => match finish_connect(fd, id, h) {
+                    CONNECT_PENDING => id as i32,
+                    r => r,
+                },
+                Err(e) => e,
+            }
         }
         _ => -1,
     }
 }
 
-/// 0 established, [`CONNECT_PENDING`] while the handshake runs, -1 if it failed or none was started. On failure the connection is given up and the socket may connect again.
-pub fn socket_connect_poll(fd: i32) -> i32 {
+/// 0 established, [`CONNECT_PENDING`] while the handshake runs, -1 if it failed, or `attempt` is not the socket's connect any more. On failure the connection is given up and the socket may connect again.
+pub fn socket_connect_poll(fd: i32, attempt: u32) -> i32 {
     if fd < 0 || fd as usize >= MAX_SOCKETS { return -1; }
     let fd = azos_limits::nospec::array_index_nospec(fd as usize, MAX_SOCKETS);
-    let held = {
-        let t = SOCKS.lock();
-        let s = &t.sockets[fd];
-        s.tcp.filter(|_| s.kind == SockKind::Tcp)
-    };
-    let Some(h) = held else { return -1 };
-    match h.state() {
-        tcp::TcpState::Established => 0,
-        tcp::TcpState::SynSent => CONNECT_PENDING,
-        _ => {
-            forget_connect(fd, h);
-            -1
-        }
+    match attempt_conn(fd, attempt) {
+        None => -1,
+        Some(None) => CONNECT_PENDING,
+        Some(Some(h)) => finish_connect(fd, attempt, h),
     }
 }
 
-/// Drop `h` from `fd` only if it is still that socket's, and give its slot back.
-fn forget_connect(fd: usize, h: tcp::TcpHandle) {
+/// `Some` while `attempt` holds `fd`: its connection, `None` before the SYN send returned.
+fn attempt_conn(fd: usize, attempt: u32) -> Option<Option<tcp::TcpHandle>> {
+    let t = SOCKS.lock();
+    let s = &t.sockets[fd];
+    (attempt != 0 && s.kind == SockKind::Tcp && s.attempt == attempt).then_some(s.tcp)
+}
+
+fn connect_progress(h: tcp::TcpHandle) -> i32 {
+    match h.state() {
+        tcp::TcpState::Established | tcp::TcpState::CloseWait => 0,
+        tcp::TcpState::SynSent | tcp::TcpState::SynRcvd => CONNECT_PENDING,
+        _ => -1,
+    }
+}
+
+fn finish_connect(fd: usize, id: u32, h: tcp::TcpHandle) -> i32 {
+    let result = connect_progress(h);
+    if result < 0 { forget_connect(fd, id, h); }
+    result
+}
+
+/// Drop `h` from `fd` only if attempt `id` still holds it there, and give its slot back.
+fn forget_connect(fd: usize, id: u32, h: tcp::TcpHandle) {
     {
         let mut t = SOCKS.lock();
         let s = &mut t.sockets[fd];
-        if s.tcp == Some(h) {
+        if s.attempt == id && s.tcp == Some(h) {
             s.tcp = None;
             s.slot = -1;
+            s.attempt = 0;
         }
     }
     h.close();
 }
 
-/// Give up a connect still in its handshake. The slot goes back and the socket may connect again. An established connection is left as it is.
-pub fn socket_connect_abort(fd: i32) {
+/// Give up `attempt` if it is still `fd`'s connect and in its handshake. The slot goes back and the socket may connect again. An established connection, or a later attempt, is left as it is.
+pub fn socket_connect_abort(fd: i32, attempt: u32) {
     if fd < 0 || fd as usize >= MAX_SOCKETS { return; }
     let fd = azos_limits::nospec::array_index_nospec(fd as usize, MAX_SOCKETS);
-    let held = {
-        let t = SOCKS.lock();
-        let s = &t.sockets[fd];
-        s.tcp.filter(|_| s.kind == SockKind::Tcp)
-    };
-    if let Some(h) = held.filter(|h| h.state() == tcp::TcpState::SynSent) {
-        forget_connect(fd, h);
+    if let Some(Some(h)) = attempt_conn(fd, attempt) {
+        if matches!(h.state(), tcp::TcpState::SynSent | tcp::TcpState::SynRcvd) {
+            forget_connect(fd, attempt, h);
+        }
     }
 }
 

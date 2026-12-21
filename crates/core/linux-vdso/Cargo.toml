@@ -1,0 +1,11 @@
+[package]
+name = "azos_linux_vdso"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+
+[dependencies]
+azos_abi = { path = "../abi" }
+azos_crng = { path = "../crypto/crng" }
+azos_linux_abi = { path = "../linux-abi" }

@@ -45,6 +45,9 @@ use crate::types::{
 use crate::placement::{Host, PlaceSpec};
 use crate::AdmissionError;
 
+mod lex;
+use lex::*;
+
 /// Errors returned by the parser.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ParseError {
@@ -163,8 +166,13 @@ pub const CAPS_FORMAT_MAX: u8 = 1;
 /// needs a new major). In a file of a newer minor an unknown key is refused
 /// like any other, unless its name starts with [`OPT_PREFIX`] and its value is
 /// one plain scalar: then it is skipped. Unknown sections, enum values and cap
-/// kinds stay refused. Minor 1: the value `start = "lazy"`.
-pub const CAPS_FORMAT_MINOR: u16 = 1;
+/// kinds stay refused. Minor 1: the value `start = "lazy"`. Minor 2: `[peer.NAME]`
+/// no longer takes `measurement`; a file of an older minor may still carry it
+/// ([`LEGACY_PEER_MEASUREMENT_BELOW`]) and it is dropped.
+pub const CAPS_FORMAT_MINOR: u16 = 2;
+
+/// The minor from which `measurement` in `[peer.NAME]` is an unknown key.
+pub const LEGACY_PEER_MEASUREMENT_BELOW: u16 = 2;
 
 /// The mark of a key a writer lets an older reader of the same major drop:
 /// one that grants, limits and trusts nothing, so a row means the same
@@ -425,173 +433,9 @@ impl From<AdmissionError> for ParseError {
 // Tiny lexer helpers (operate on byte slices)
 // ──────────────────────────────────────────────────────────────────────────
 
-#[inline]
-fn is_ws(b: u8) -> bool {
-    matches!(b, b' ' | b'\t')
-}
-
-#[inline]
-fn is_eol(b: u8) -> bool {
-    matches!(b, b'\n' | b'\r')
-}
-
-#[inline]
-fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_'
-}
-
-#[inline]
-fn is_ident_continue(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
-}
-
-/// Skip leading spaces and tabs (not newlines).
-fn skip_inline_ws(input: &[u8]) -> &[u8] {
-    let mut i = 0;
-    while i < input.len() && is_ws(input[i]) {
-        i += 1;
-    }
-    &input[i..]
-}
-
-/// Read one logical line (until first `\n`), returning (line, rest).
-/// The newline is consumed in `rest`. Strips trailing `\r`.
-fn take_line(input: &[u8]) -> (&[u8], &[u8]) {
-    let mut i = 0;
-    while i < input.len() && input[i] != b'\n' {
-        i += 1;
-    }
-    let mut line = &input[..i];
-    if let Some((&last, rest)) = line.split_last() {
-        if last == b'\r' {
-            line = rest;
-        }
-    }
-    let next = if i < input.len() { &input[i + 1..] } else { &input[i..] };
-    (line, next)
-}
-
-/// Parse a quoted string. Returns `(content, after)`. No escape
-/// processing for the supported subset (topology fields are simple
-/// ASCII). Rejects strings longer than `max_len`.
-fn parse_quoted_string<'a>(input: &'a [u8], max_len: usize) -> Result<(&'a [u8], &'a [u8]), ParseError> {
-    if input.is_empty() || input[0] != b'"' {
-        return Err(ParseError::BadValue);
-    }
-    let body = &input[1..];
-    let mut i = 0;
-    while i < body.len() && body[i] != b'"' {
-        if body[i] == b'\\' || is_eol(body[i]) {
-            return Err(ParseError::Unsupported);
-        }
-        i += 1;
-    }
-    if i >= body.len() {
-        return Err(ParseError::UnterminatedString);
-    }
-    if i > max_len {
-        return Err(ParseError::NameTooLong);
-    }
-    Ok((&body[..i], &body[i + 1..]))
-}
-
-/// Parse a non-negative decimal integer. Returns `(value, after)`.
-/// Negative numbers not supported (not needed in our subset).
-fn parse_unsigned_int(input: &[u8]) -> Result<(u64, &[u8]), ParseError> {
-    let mut i = 0;
-    let mut acc: u64 = 0;
-    let mut any = false;
-    while i < input.len() && input[i].is_ascii_digit() {
-        any = true;
-        let d = (input[i] - b'0') as u64;
-        acc = acc.checked_mul(10).and_then(|v| v.checked_add(d)).ok_or(ParseError::BadValue)?;
-        i += 1;
-    }
-    if !any {
-        return Err(ParseError::BadValue);
-    }
-    Ok((acc, &input[i..]))
-}
-
-/// Parse `true` / `false`. Returns `(value, after)`.
-fn parse_bool(input: &[u8]) -> Result<(bool, &[u8]), ParseError> {
-    if input.starts_with(b"true") {
-        Ok((true, &input[4..]))
-    } else if input.starts_with(b"false") {
-        Ok((false, &input[5..]))
-    } else {
-        Err(ParseError::BadValue)
-    }
-}
-
-/// A quoted string with nothing after it, at most `max_len` bytes.
-fn quoted_only<'a>(value: &'a [u8], max_len: usize) -> Result<&'a [u8], ParseError> {
-    let (v, tail) = parse_quoted_string(value, max_len)?;
-    if !skip_inline_ws(tail).is_empty() {
-        return Err(ParseError::BadValue);
-    }
-    Ok(v)
-}
-
-/// `true` or `false` with nothing after it.
-fn bool_only(value: &[u8]) -> Result<bool, ParseError> {
-    let (b, tail) = parse_bool(value)?;
-    if !skip_inline_ws(tail).is_empty() {
-        return Err(ParseError::BadValue);
-    }
-    Ok(b)
-}
-
-/// A decimal integer with nothing after it, at most `max`: a value that does
-/// not fit is refused, never truncated (a budget that wrapped is a different
-/// budget).
-fn uint_only(value: &[u8], max: u64) -> Result<u64, ParseError> {
-    let (n, tail) = parse_unsigned_int(value)?;
-    if n > max || !skip_inline_ws(tail).is_empty() {
-        return Err(ParseError::BadValue);
-    }
-    Ok(n)
-}
-
 /// A quoted hex string of exactly `2 * N` digits with nothing after it.
 fn hex_only<const N: usize>(value: &[u8]) -> Result<[u8; N], ParseError> {
     parse_hex::<N>(quoted_only(value, 2 * N)?)
-}
-
-/// Parse `[lo, hi]` integer range (used for `priority_range`).
-fn parse_range(input: &[u8]) -> Result<(u8, u8, &[u8]), ParseError> {
-    let r = skip_inline_ws(input);
-    if !r.starts_with(b"[") {
-        return Err(ParseError::BadValue);
-    }
-    let r = skip_inline_ws(&r[1..]);
-    let (lo, r) = parse_unsigned_int(r)?;
-    let r = skip_inline_ws(r);
-    if !r.starts_with(b",") {
-        return Err(ParseError::BadValue);
-    }
-    let r = skip_inline_ws(&r[1..]);
-    let (hi, r) = parse_unsigned_int(r)?;
-    let r = skip_inline_ws(r);
-    if !r.starts_with(b"]") {
-        return Err(ParseError::BadValue);
-    }
-    if lo > 255 || hi > 255 {
-        return Err(ParseError::BadValue);
-    }
-    Ok((lo as u8, hi as u8, &r[1..]))
-}
-
-/// Take an identifier from the head of input.
-fn take_ident(input: &[u8]) -> Result<(&[u8], &[u8]), ParseError> {
-    if input.is_empty() || !is_ident_start(input[0]) {
-        return Err(ParseError::BadValue);
-    }
-    let mut i = 1;
-    while i < input.len() && is_ident_continue(input[i]) {
-        i += 1;
-    }
-    Ok((&input[..i], &input[i..]))
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -1383,7 +1227,7 @@ pub fn parse_caps<'a>(
                 }
                 Section::Peer(name) => {
                     current_task_name = None;
-                    current_peer = Some(PeerStage::new(MaybeStr::from_bytes(name)));
+                    current_peer = Some(PeerStage::new(MaybeStr::from_bytes(name), &binding));
                 }
                 Section::Pipeline(name) => {
                     current_task_name = None;
@@ -2181,11 +2025,12 @@ struct PeerStage<'a> {
     pks: [[u8; 32]; crate::types::PEER_NODES],
     pks_len: usize,
     pks_declared: bool,
-    measurement: Option<[u8; 32]>,
+    legacy_measurement: bool,
+    measurement_seen: bool,
 }
 
 impl<'a> PeerStage<'a> {
-    fn new(name: MaybeStr<'a>) -> Self {
+    fn new(name: MaybeStr<'a>, b: &Binding) -> Self {
         Self {
             name,
             nodes: [0; crate::types::PEER_NODES],
@@ -2193,14 +2038,16 @@ impl<'a> PeerStage<'a> {
             pks: [[0; 32]; crate::types::PEER_NODES],
             pks_len: 0,
             pks_declared: false,
-            measurement: None,
+            legacy_measurement: b.format == CAPS_FORMAT_MAX && b.minor < LEGACY_PEER_MEASUREMENT_BELOW,
+            measurement_seen: false,
         }
     }
 
     /// One kv line: `nodes = [2, 3]` (decimal `u32`s on one line; a value that
     /// does not fit is refused, never truncated), and
-    /// `noise_pk = ["<64 hex>", ...]` (one key per node, in order) and
-    /// `measurement = "<64 hex>"`, each at most once. Everything is checked
+    /// `noise_pk = ["<64 hex>", ...]` (one key per node, in order), and in a
+    /// file older than [`LEGACY_PEER_MEASUREMENT_BELOW`] a `measurement` that is
+    /// read and dropped. Repeating a key is refused. The completed row is checked
     /// when the section is committed ([`Topology::push_peer`]).
     fn kv(&mut self, line: &'a [u8]) -> Result<(), ParseError> {
         let (key, after) = split_kv(line)?;
@@ -2231,14 +2078,7 @@ impl<'a> PeerStage<'a> {
                     }
                 }
             }
-            b"noise_pk" | b"measurement" => {
-                if key == b"measurement" {
-                    if self.measurement.is_some() {
-                        return Err(ParseError::BadValue);
-                    }
-                    self.measurement = Some(hex_only::<32>(after)?);
-                    return Ok(());
-                }
+            b"noise_pk" => {
                 if self.pks_declared {
                     return Err(ParseError::BadValue);
                 }
@@ -2251,13 +2091,20 @@ impl<'a> PeerStage<'a> {
                 self.pks_len = n;
                 Ok(())
             }
+            b"measurement" if self.legacy_measurement => {
+                if self.measurement_seen {
+                    return Err(ParseError::BadValue);
+                }
+                self.measurement_seen = true;
+                hex_only::<32>(after).map(|_| ())
+            }
             _ => Err(ParseError::UnknownField),
         }
     }
 
     fn commit(self, topology: &mut Topology<'a>) -> Result<(), ParseError> {
         topology
-            .push_peer(self.name, &self.nodes[..self.nodes_len], &self.pks[..self.pks_len], self.measurement)
+            .push_peer(self.name, &self.nodes[..self.nodes_len], &self.pks[..self.pks_len])
             .map_err(ParseError::Admission)
     }
 }

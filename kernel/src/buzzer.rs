@@ -1,53 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The buzzer as the kernel's callers see it, in whichever host it runs
-//! (Phase 4 elasticity; the first driver whose row is `stateless`).
-//!
-//! `buzzer_beep()` and the rest are one call on a [`BuzzerPlaced`]: the
-//! direct-call stub over the kernel host (`azos_devhost::buzzer_host`) while
-//! the driver is placed in the kernel, the endpoint-call stub through
-//! [`KernelEndpoint`] (the capability the kernel mints for the calling task on
-//! `endpoint.buzzer`, which `BUZZDRV.ELF` serves) while it is placed in ring
-//! 3. The caller does not know which; the placement of the topology row
-//! (`BUZZDRV.ELF`'s `place`, `stateless`, `call_budget_us`) and the
-//! controller that applies it (`azos_topology::placement::Elastic`) decide,
-//! and can change it while the system runs:
-//!
-//! * **Demote on fault.** A panic in the kernel host is contained and ends its
-//!   task; the supervisor's exit hook ([`host_died`]) tells the controller
-//!   instead of restarting the task in the kernel, and the supervisor task
-//!   ([`run_work`]) routes the callers to the ring-3 host, which is already
-//!   up (see below) and serves the same endpoint the kernel's callers hold.
-//! * **Promote on deadline.** Every call is timed from the caller
-//!   ([`observe`]); when [`azos_topology::placement::Policy::misses`] of the
-//!   last 16 break the row's budget, and the kernel host's measured cost
-//!   (calibrated at boot, [`init`]) fits it, the supervisor task starts the
-//!   kernel host, waits for the calls in flight and the callers switch to the
-//!   direct stub.
-//!
-//! **The controller routes; it never starts or ends the ring-3 host.** That
-//! host is a component of the signed topology like any other `start = true`
-//! row: the component manager (`userspace/services/compmgr`) starts it at
-//! boot, restarts it by the row's `restart` key and answers for its death. It
-//! stays up, idle, while the driver is placed in the kernel, so a demotion
-//! finds a host already serving (no gap in which a call is refused) and a
-//! move never leaves a task for a second supervisor to undo. The kernel host
-//! is the controller's own task (`drv_supervisor::start_kernel_host`).
-//!
-//! **One holder of the channel.** Both hosts drive the one PWM channel, so the
-//! channel has one holder at a time and the controller hands it over with the
-//! move (`azos_drv_actuator::buzzer_channel::set_ring3_holds_channel`): the `Pwm`
-//! interface the kernel serves refuses the ring-3 host's writes to it while the
-//! kernel host holds it. The standby host's start-up silencing and the timed
-//! step of a sound it was playing before a promotion therefore never touch what
-//! the kernel host plays.
-//!
-//! Every move is [`azos_topology::placement::Elastic::commit`], which writes
-//! the `Rule::Placement` decision record; a refusal is recorded too.
-//!
-//! The caller never blocks under a lock: the endpoint stub's transport refuses
-//! where the context may not block (`azos_syscall::kcall`), and nothing here
-//! holds a lock across a call.
+//! Each call selects a direct or endpoint [`azos_devif::BuzzerPlaced`] stub.
+//! For an elastic kernel host, [`host_died`] flags a fault and [`run_work`]
+//! attempts to route calls to the ring-3 host managed by the component manager.
+//! [`Elastic`] uses the row's call budget and measured host costs to admit
+//! promotion. While the kernel owns the PWM channel, ring-3 PWM writes are refused.
+//! The placement lock is released before a call. The endpoint transport checks
+//! whether the caller may block.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
@@ -64,15 +23,13 @@ pub(crate) const HOST_NAME: &str = "buzzer";
 const NOWHERE: u8 = 0;
 const IN_KERNEL: u8 = 1;
 const IN_RING3: u8 = 2;
-/// A move is under way: callers wait for it (bounded) and then go to the new
-/// host.
+/// A move is under way: callers wait, bounded, then use the host it moved to.
 const MOVING: u8 = 3;
 
 static HOST: AtomicU8 = AtomicU8::new(NOWHERE);
 /// Calls between [`enter`] and [`leave`].
 static INFLIGHT: AtomicU32 = AtomicU32::new(0);
-/// The controller of the row. `None` until [`init`], and for a topology that
-/// has no `BUZZDRV.ELF` row.
+/// The row's controller. `None` until [`init`], and when the topology has no `BUZZDRV.ELF` row.
 static PLACEMENT: SpinLock<Option<Elastic>> = SpinLock::new(None);
 /// A promotion the controller admitted, for the supervisor task to do.
 static PROMOTE: SpinLock<Option<Receipt>> = SpinLock::new(None);
@@ -104,17 +61,13 @@ const fn code(h: Host) -> u8 {
     }
 }
 
-/// The row's placement, which the kernel host binds for (the default row's
-/// when there is no controller: no host is started then).
+/// The placement the kernel host binds for. With no controller this is the default, and no host is started.
 pub(crate) fn place() -> azos_topology::placement::PlaceSpec {
     PLACEMENT.lock().as_ref().map_or(azos_topology::placement::PlaceSpec::DEFAULT, |e| e.spec())
 }
 
-/// Find the row, start the controller, measure the kernel host and say where
-/// the driver starts. Called once by `kernel_main`, with the topology
-/// installed and the PWM controller up, before any caller and before the
-/// ring-3 rows are started. `None`: the topology has no `BUZZDRV.ELF` row, so
-/// there is no buzzer.
+/// Called once from `kernel_main` after the topology and PWM controller are up,
+/// before any caller and before ring-3 rows start. `None`: no `BUZZDRV.ELF` row, so no buzzer.
 pub(crate) fn init() -> Option<Host> {
     let topo = azos_topology::get()?;
     let row = topo.tasks().iter().position(|t| t.name.as_bytes() == BUZZER.row)?;
@@ -130,8 +83,7 @@ pub(crate) fn init() -> Option<Host> {
     Some(spec.host)
 }
 
-/// The host the driver is in now, `None` while a move is under way or there
-/// is no buzzer. For the smokes that check where it runs.
+/// Where the driver is running, for the smokes. `None` during a move or when there is no buzzer.
 #[cfg(any(feature = "ring3-drv-smoke", feature = "drv-contain-smoke", feature = "supall-smoke", feature = "hung-smoke", feature = "restart-smoke"))]
 pub(crate) fn host() -> Option<Host> {
     match HOST.load(Ordering::Acquire) {
@@ -141,8 +93,7 @@ pub(crate) fn host() -> Option<Host> {
     }
 }
 
-/// The task serving the buzzer now: the kernel host task, or the owner of
-/// `endpoint.buzzer`. For the smokes.
+/// The task serving the buzzer: the kernel host task, or the owner of `endpoint.buzzer`.
 #[cfg(any(feature = "ring3-drv-smoke", feature = "drv-contain-smoke", feature = "supall-smoke", feature = "hung-smoke", feature = "restart-smoke"))]
 pub(crate) fn driver_tid() -> Option<u32> {
     match host()? {
@@ -151,11 +102,7 @@ pub(crate) fn driver_tid() -> Option<u32> {
     }
 }
 
-// ── The callers ─────────────────────────────────────────────────────────────
-//
-// The plays: the robot domain's (behavior, sensors) and the driver smokes'.
-// An image with neither still places, restarts and moves the driver (the
-// sections below); the kernel just never calls it.
+// An image without the robot or driver smokes still places, restarts and moves the driver; the kernel never calls it.
 
 #[cfg(any(feature = "use-robot", feature = "ring3-drv-smoke", feature = "drv-contain-smoke",
           feature = "supall-smoke", feature = "hung-smoke", feature = "restart-smoke"))]
@@ -175,19 +122,14 @@ mod callers {
 
     use super::{now_ns, sleep_ms, ticks_per_ms, HOST, INFLIGHT, IN_KERNEL, IN_RING3, MOVING, PLACEMENT, PROMOTE};
 
-    /// How long a caller waits for a move to finish before it gives up on its
-    /// call.
+    /// How long a caller waits for a move before it gives up on the call.
     const MOVE_WAIT_MS: u64 = 500;
 
     type Stub = BuzzerPlaced<KernelBuzzer, KernelEndpoint>;
 
-    /// Register a call and find its host. A move waits for the calls in flight
-    /// (they were counted before the host was read), and a call that finds a move
-    /// under way waits for it, bounded, if its context may block. The count and the
-    /// host read here, and the host store and count read of a move, are a
-    /// store-then-load handshake (Dekker): all four are `SeqCst`, or each side could
-    /// miss the other (store buffering on x86, a release store reordered after an
-    /// acquire load on riscv64).
+    /// The inflight increment and host load here, with a move's host store and
+    /// inflight load, are a Dekker handshake: all four are `SeqCst`. Otherwise
+    /// store buffering on x86, or a release/acquire reorder on riscv64, lets each side miss the other.
     fn enter() -> Option<Host> {
         let give_up = now() + MOVE_WAIT_MS * ticks_per_ms();
         loop {
@@ -211,9 +153,7 @@ mod callers {
         INFLIGHT.fetch_sub(1, Ordering::AcqRel);
     }
 
-    /// One call to the driver, wherever it runs. `true` when it answered and the
-    /// op was served. A call that reached the interface is timed and reported to
-    /// the controller.
+    /// `true` when the driver answered and served the op. A call that reached it is timed for the controller.
     fn call(f: impl FnOnce(&mut Stub) -> IdlResult<Out<()>>) -> bool {
         let Some(host) = enter() else { return false };
         let mut stub: Stub = match host {
@@ -236,14 +176,12 @@ mod callers {
         matches!(r, Ok(o) if o.is_ok())
     }
 
-    /// A call to the driver on `host` took `cost_ns`. The controller may ask for
-    /// a move; the supervisor task does it.
+    /// Report one call's cost. The controller may ask for a move; the supervisor task does it.
     fn observe(host: Host, cost_ns: u64) {
         let d = {
             let mut g = PLACEMENT.lock();
             match g.as_mut() {
-                // A call that began before a move and ended after it says nothing
-                // of the new host.
+                // A call that began before a move and ended after it says nothing about the host after the move.
                 Some(e) if e.host() == host => e.observe(cost_ns, now_ns()),
                 _ => Decision::Stay,
             }
@@ -254,7 +192,7 @@ mod callers {
         }
     }
 
-    /// Play `freq_hz` for `duration_ms`. Returns once the tone has STARTED.
+    /// Play `freq_hz` for `duration_ms`. Returns once the tone has started.
     #[cfg(any(feature = "ring3-drv-smoke", feature = "drv-contain-smoke"))]
     pub(crate) fn buzzer_tone(freq_hz: u16, duration_ms: u32) -> bool {
         call(|b| b.tone(freq_hz as u32, duration_ms))
@@ -284,13 +222,8 @@ mod callers {
     }
 }
 
-// ── The moves ───────────────────────────────────────────────────────────────
-
-/// The exit hook of the supervisor saw the kernel host's task end. If the
-/// row may move, this is a fault the controller decides on: the entry is not
-/// restarted in the kernel, and the supervisor task is woken to do whatever
-/// the controller says. `false`: the row is not elastic (or there is no
-/// controller), and the supervisor restarts the host where it is.
+/// The kernel host's task ended. `true` when the row may move: leave it stopped and
+/// wake the supervisor to apply the controller's decision. `false`: restart it where it is.
 pub(crate) fn host_died() -> bool {
     let elastic = PLACEMENT.lock().as_ref().is_some_and(|e| e.is_elastic() && e.host() == Host::Kernel);
     if elastic {
@@ -327,8 +260,7 @@ fn quiesce(ms: u64) -> bool {
     true
 }
 
-/// Wait until the kernel host task has registered, or the ring-3 host owns its
-/// endpoint, at most `ms`.
+/// `true` once the kernel host has registered, or the ring-3 host owns its endpoint, within `ms`.
 fn serving(host: Host, ms: u64) -> bool {
     let end = now() + ms * ticks_per_ms();
     loop {
@@ -354,12 +286,10 @@ fn demote() {
     let Decision::Move(r) = d else { return };
     HOST.store(MOVING, Ordering::SeqCst);
     let _ = quiesce(QUIESCE_MS);
-    // The host is gone: nothing it was playing is remembered, and no call is
-    // served in the kernel until a host registers again.
+    // The host is gone: nothing it was playing is kept, and the kernel serves no call until a host registers again.
     azos_devhost::buzzer_host::host_gone();
-    // The ring-3 host is the component manager's and has been up since boot;
-    // if it is not serving (still starting, or the manager gave up on it), the
-    // controller waits a while for it and does not start one itself.
+    // The ring-3 host is the component manager's, up since boot. If it is not
+    // serving (still starting, or the manager gave up), wait and do not start one.
     let up = serving(Host::Ring3, START_WAIT_MS);
     let mut g = PLACEMENT.lock();
     let Some(e) = g.as_mut() else { return };
@@ -377,7 +307,7 @@ fn demote() {
     kprintln!("[BUZZER] placement: kernel -> ring 3 (fault), BUZZDRV.ELF tid={}", ring3_host_tid().unwrap_or(0));
 }
 
-/// The owner of `endpoint.buzzer`, the ring-3 host serving now.
+/// The owner of `endpoint.buzzer`, the ring-3 host that is serving.
 fn ring3_host_tid() -> Option<u32> {
     let r = azos_ipc::endpoint::endpoint_ref_by_name(ENDPOINT_NAME.as_bytes())?;
     azos_ipc::endpoint::endpoint_owner_ref(r).ok().filter(|&t| t != azos_ipc::endpoint::UNCLAIMED)
@@ -388,8 +318,7 @@ fn promote(r: Receipt) {
     if !still {
         return;
     }
-    // The kernel host first, while the ring-3 driver still serves: a host
-    // that does not start leaves everything as it was.
+    // Start the kernel host while ring 3 still serves; if it does not start, leave everything as it was.
     let Some(host_tid) = crate::drv_supervisor::start_kernel_host(HOST_NAME, crate::tasks::buzzer_host_task, azos_sched::DEFAULT_PRIORITY)
     else {
         fail_promotion(r, "the kernel host task could not be created");
@@ -403,17 +332,13 @@ fn promote(r: Receipt) {
         return;
     }
     HOST.store(MOVING, Ordering::SeqCst);
-    // The channel is the kernel host's from here: the ring-3 host's writes to
-    // it are refused (`azos_drv_actuator::buzzer_channel::ring3_channel_write`), so the
-    // timed step of a sound it was playing cannot land on what the kernel host
-    // plays next, and its standby start cannot cut it. Nothing is asked of that
-    // host here: a call to a host that misses its deadlines could block this
-    // task, which every supervised image shares.
+    // The channel is the kernel host's from here, so ring-3 writes are refused and
+    // a tone it was stepping, or its standby start, cannot cut it. Do not call
+    // that host: a late reply could block this task, which every supervised image shares.
     azos_drv_actuator::buzzer_channel::set_ring3_holds_channel(false);
     let _ = quiesce(QUIESCE_MS);
-    // The ring-3 host stays up, idle: it is the component manager's, and a
-    // later demotion routes to it. What it has in service finishes first (the
-    // handover's count of calls in service, from any client, bounded).
+    // The ring-3 host stays up, idle: the component manager owns it, and a later
+    // demotion routes there. Wait, bounded, until calls in service from any client finish.
     if let Some(old) = ring3_host_tid() {
         let end = now() + QUIESCE_MS * ticks_per_ms();
         while azos_ipc::endpoint::endpoint_handover_in_service(old) != 0 && now() < end {

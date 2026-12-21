@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# distributed: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+tests/host/rpc-tests/**	distributed
+userspace/lib/rpc/**	distributed
+userspace/services/rpcsrv/**	distributed
+userspace/services/rpcquic/**	distributed
+tools/gate/rows/distributed.{sh,tsv,d/**}	distributed
+tools/lint/areas/distributed/**	distributed

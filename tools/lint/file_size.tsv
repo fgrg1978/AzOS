@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# path<TAB>code lines above the limit (tools/lint/file_size_lint.py --update rewrites the shards of the areas that own the files)
+# Generated from tools/lint/areas/*/file_size.tsv: do not edit.
+crates/core/caps/src/cap.rs	2898
+crates/core/ipc/src/ep_queue.rs	3040
+crates/core/mm/src/memobj.rs	5538
+crates/core/syscall/src/handlers.rs	2505
+crates/core/syscall/src/linux.rs	2309
+crates/core/topology/src/parser.rs	3357
+crates/core/topology/src/types.rs	3324
+crates/drivers/dtb/src/lib.rs	2476
+crates/fs/src/fat32.rs	4881
+crates/net/stack/src/tcp.rs	3322
+kernel/src/ktest.rs	2813
+tests/host/behavior-tests/src/lib.rs	3214
+tests/host/drivers-tests/src/ahci_tests.rs	2289
+tests/host/drivers-tests/src/lib.rs	3254
+tests/host/fs-tests/src/lib.rs	6772
+tests/host/net-tests/src/lib.rs	5323
+tests/host/syscall-tests/src/ioring_ops_guards.rs	2054
+tests/host/syscall-tests/src/typed_ipc.rs	2730
+tests/host/thermal-tests/src/lib.rs	2888
+tools/gate/ci_check.sh	5848
+tools/gate/rows/fs.sh	2075

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The block backend, through the transport, driven the way a guest driver
-//! does: a header, data, a status byte.
 
 use crate::blk::{Blk, IoError};
 use crate::harness::*;
@@ -38,8 +36,6 @@ fn header(ty: u32, sector: u64) -> [u8; 16] {
 }
 
 impl Disk {
-    /// Post one request: `data` buffers (device-writable for a read), then a
-    /// status byte. Returns `(status, used length)` after a kick.
     fn request(&mut self, ty: u32, sector: u64, data: &[(u64, u32)], writable: bool) -> (u8, u32) {
         let hdr = self.ram.put(&header(ty, sector));
         let st = self.ram.put(&[0xEE]);
@@ -97,7 +93,6 @@ fn data_split_over_several_descriptors_is_one_request() {
     assert_eq!((s, used), (0, 1025));
     let got: Vec<u8> = parts.iter().flat_map(|&(a, l)| d.ram.get(a, l as usize)).collect();
     assert_eq!(got, want);
-    // And a write gathered the same way.
     let pat: Vec<u8> = (0..1024u32).map(|i| i as u8).collect();
     let parts: Vec<(u64, u32)> = [512u32, 1, 511].iter().scan(0usize, |at, &l| {
         let a = d.ram.put(&pat[*at..*at + l as usize]);
@@ -137,8 +132,7 @@ fn a_type_the_device_does_not_know_is_unsupported_and_touches_nothing() {
     assert_eq!(d.t.dev.errors, 0, "unsupported is not an I/O error");
 }
 
-/// The guest picks the sector: a request that runs past the end must not
-/// reach the store (a write there would grow the file the disk lives in).
+/// A write past the end would grow the file the disk lives in.
 #[test]
 fn a_request_past_the_end_of_the_disk_never_reaches_the_store() {
     let mut d = disk(8);
@@ -150,7 +144,7 @@ fn a_request_past_the_end_of_the_disk_never_reaches_the_store() {
     }
     assert!(d.t.dev.store.reads.is_empty(), "{:?}", d.t.dev.store.reads);
     assert!(d.t.dev.store.writes.is_empty(), "{:?}", d.t.dev.store.writes);
-    // The last whole sector is in range.
+    // Sector 7 is the last whole sector, still in range.
     assert_eq!(d.read(7, 512).0, 0);
 }
 
@@ -162,7 +156,6 @@ fn lengths_that_are_not_whole_sectors_are_errors() {
     assert!(d.t.dev.store.reads.is_empty() && d.t.dev.store.writes.is_empty());
 }
 
-/// `RO` is offered, but a driver may ignore it: the device refuses anyway.
 #[test]
 fn a_write_to_a_read_only_disk_is_refused_whatever_the_driver_negotiated() {
     let mut s = MemStore::new(8);
@@ -173,13 +166,9 @@ fn a_write_to_a_read_only_disk_is_refused_whatever_the_driver_negotiated() {
     assert_eq!(st, 1);
     assert!(d.t.dev.store.writes.is_empty(), "{:?}", d.t.dev.store.writes);
     assert_eq!(d.t.dev.store.data, before);
-    // Reads still work.
     assert_eq!(d.read(1, 512).0, 0);
 }
 
-/// The store is refused by the authority behind it (a `Cap<Dir>` without
-/// write, a medium that failed): the guest sees an I/O error, its buffer is
-/// left alone, and the device serves the next request.
 #[test]
 fn a_store_that_is_refused_is_an_io_error_not_a_success() {
     for e in [IoError::Denied, IoError::Device] {

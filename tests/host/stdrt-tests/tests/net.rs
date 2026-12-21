@@ -1,20 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `std::net` on `*-unknown-azos`, the parts that issue no trap: the socket
-//! address wire layout, the conversions between `std`'s address types and it,
-//! the native result code to error kind mapping, and the blocking wait's
-//! back-off. The calls themselves (`azos_stdrt::net`) are covered from ring 3
-//! (`userspace/tests/sdktest`).
-//!
-//! The conversions are `sdk/std/sys/net/connection/azos/addr.rs` itself, built
-//! here against the host's `std` (it names `std` only through `crate::net` and
-//! `crate::io`, which the two modules below stand in for).
+//! Address layout, conversions, error kinds and blocking back-off for `std::net` on `*-unknown-azos`. These issue no trap.
+//! Conversions are `sdk/std/sys/net/connection/azos/addr.rs`, built against the host `std` (`crate::net` and `crate::io` stand in for `std`).
 
-#[allow(unused_imports)]
 mod net {
     pub use std::net::*;
 }
-#[allow(unused_imports)]
 mod io {
     pub use std::io::*;
 }
@@ -42,8 +33,7 @@ fn encoded(a: &Addr) -> Vec<u8> {
     raw[..n].to_vec()
 }
 
-/// The bytes are the native address the kernel reads (`azos_abi::net`), not
-/// a layout of this layer's: the kernel's reader takes them back unchanged.
+/// Native address bytes (`azos_abi::net`); the kernel reads them back unchanged.
 /// **Canary:** an encoder that wrote the port little endian fails the bytes.
 #[test]
 fn v4_encodes_as_the_native_address() {
@@ -56,8 +46,7 @@ fn v4_encodes_as_the_native_address() {
     assert_eq!(azos_abi::net::SockAddr::from_bytes(&b), Ok(azos_abi::net::SockAddr::v4([10, 0, 2, 15], 0x1F90)));
 }
 
-/// `[fe80::1%3]:443`: the family, the port big endian, the scope id, the
-/// sixteen bytes. The flow information is not on the wire.
+/// `[fe80::1%3]:443` is family, port big endian, scope id, then the address. Flow information is not on the wire.
 #[test]
 fn v6_encodes_as_the_native_address() {
     let mut ip = [0u8; 16];
@@ -82,7 +71,7 @@ fn addresses_survive_the_wire() {
 
 #[test]
 fn what_is_not_an_address_does_not_decode() {
-    // Nothing written: the zero family.
+    // Zero family.
     assert_eq!(Addr::decode(&[0u8; SOCKADDR_LEN]), None);
     // A Linux family word.
     let mut other = encoded(&Addr::V4 { ip: [1; 4], port: 2 });
@@ -93,7 +82,7 @@ fn what_is_not_an_address_does_not_decode() {
     assert_eq!(Addr::decode(&[]), None);
 }
 
-/// A socket is asked for by what it carries; UDP over IPv6 is not offered.
+/// UDP over IPv6 is not offered.
 #[test]
 fn a_socket_is_asked_for_by_its_kind() {
     use azos_abi::net::SocketKind;
@@ -118,8 +107,7 @@ fn std_addresses_convert_both_ways() {
     for a in [v4, v6] {
         assert_eq!(addr::from_addr(addr::to_addr(&a)), a);
     }
-    // The wire carries the scope id and no flow information: an address read
-    // back has its flow information 0.
+    // The wire has the scope id and no flow information, so a read-back has flow 0.
     let v6_on_wire = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x1234), 443, 0, 6));
     for (a, back) in [(v4, v4), (v6, v6_on_wire)] {
         assert_eq!(addr::from_addr(Addr::decode(&encoded(&addr::to_addr(&a))).unwrap()), back);
@@ -128,9 +116,7 @@ fn std_addresses_convert_both_ways() {
     assert_eq!(Addr::V4 { ip: [1; 4], port: 80 }.port(), 80);
 }
 
-/// Every kind has an `io::ErrorKind`, and the three that mean "try again later"
-/// are not confused with a failure. **Canary:** mapping `WouldBlock` to
-/// `TimedOut` fails the first assertion.
+/// **Canary:** mapping `WouldBlock` to `TimedOut` fails the first assertion.
 #[test]
 fn kinds_map_to_io_error_kinds() {
     let k = |k: Kind| addr::io_err(k).kind();
@@ -151,10 +137,8 @@ fn kinds_map_to_io_error_kinds() {
     assert_eq!(k(Kind::Other), ErrorKind::Other);
 }
 
-/// The native results, as the ABI's errno table has them. The kernel's bare
-/// `-1` is read per call: a refused connect is `ConnectionRefused`, a send on a
-/// closed stream `BrokenPipe`, and so on. **Canary:** reading `-1` the way the
-/// pal's generic mapping does (permission denied) fails the connect row.
+/// Bare `-1` is read per call.
+/// **Canary:** reading `-1` the way the pal's generic mapping does (permission denied) fails the connect row.
 #[test]
 fn native_results_map_per_call() {
     let ret = |e: Status| e.to_syscall_ret() as isize;
@@ -167,7 +151,7 @@ fn native_results_map_per_call() {
     assert_eq!(kind_of(-1, Op::RecvStream), Kind::NotConnected);
     assert_eq!(kind_of(-1, Op::Listen), Kind::AddrInUse);
     assert_eq!(kind_of(-1, Op::Accept), Kind::InvalidInput);
-    // The coded results are the same whichever call answered.
+    // A coded result does not depend on which call answered.
     for op in [Op::Socket, Op::Bind, Op::Connect, Op::SendStream, Op::SendDgram, Op::RecvDgram, Op::RecvStream, Op::Listen, Op::Accept] {
         assert_eq!(kind_of(ret(Status::Again), op), Kind::WouldBlock);
         assert_eq!(kind_of(ret(Status::Interrupted), op), Kind::Interrupted);
@@ -189,11 +173,7 @@ fn native_results_map_per_call() {
     }
 }
 
-/// The end of a stream is `Eof` and nothing else: a bare `-1` (a socket with
-/// no connection, a buffer the kernel could not write) and a coded refusal are
-/// errors, so a reset or revoked handle never reads as a clean end of file.
-/// The kernel side is pinned by source: both receive handlers turn the
-/// socket layer's `-1` into `Eof` only for a connection that has ended.
+/// Only `Eof` ends a stream. Both receive handlers turn `-1` into `Eof` only for a connection that has ended.
 /// **Canary:** `is_eof(-1)` (the old reading) fails the first row.
 #[test]
 fn only_the_eof_code_ends_a_stream() {
@@ -209,13 +189,8 @@ fn only_the_eof_code_ends_a_stream() {
     assert!(KERNEL_SOCKET.contains("pub fn socket_stream_ended(fd: i32) -> bool"));
 }
 
-/// `std::net::TcpListener` is the native listener, as sshd's is through
-/// libsys: `bind` makes a stream socket and listens (`NODE_BIND`, then
-/// `NODE_LISTEN`), `accept` polls `NODE_ACCEPT`, whose "nobody waiting" is
-/// `Again` (`WouldBlock`, so the poll waits or a nonblocking listener
-/// returns), and a taken port is `AddrInUse`. The kernel side is pinned by
-/// source. **Canary:** the old `TcpListener(!)`, whose `bind` answered
-/// `Unsupported`, fails the first two rows.
+/// Native listener: `NODE_LISTEN`, then `NODE_ACCEPT` (`Again` when nobody is waiting). A taken port is `AddrInUse`.
+/// **Canary:** the old `TcpListener(!)`, whose `bind` answered `Unsupported`, fails the first two rows.
 #[test]
 fn the_std_listener_listens_and_accepts_through_the_native_ops() {
     assert!(STD_NET.contains("let port = sock.listen(&to_addr(a)).map_err(io_err)?;"));
@@ -225,10 +200,7 @@ fn the_std_listener_listens_and_accepts_through_the_native_ops() {
     assert!(STDRT_NET.contains("invoke(held.h(), inv::NODE_ACCEPT, [0; 4])"));
     assert_eq!(kind_of(Status::Again.to_syscall_ret() as isize, Op::Accept), Kind::WouldBlock);
     assert_eq!(kind_of(-1, Op::Listen), Kind::AddrInUse);
-    // NODE_ACCEPT with nothing waiting answers Again; NODE_LISTEN is the
-    // socket layer's 0 or -1; sshd uses the same two ops through libsys.
-    // A failed accept goes through `accept_failure`: EAGAIN when nobody is
-    // waiting, EACCES only for a connection the egress gate refused.
+    // A failed accept goes through `accept_failure`: EAGAIN when nobody is waiting, EACCES only when the egress gate refused.
     assert!(KERNEL_HANDLERS.contains("    if conn < 0 {\n        return Err(accept_failure(conn));"));
     assert!(KERNEL_HANDLERS.contains("azos_abi::error::Status::Again.to_syscall_ret()\n    }\n}"));
     assert!(KERNEL_HANDLERS.contains("azos_net::socket_listen_bound(fd as i32) as i64"));
@@ -253,7 +225,6 @@ fn the_backoff_doubles_to_its_cap() {
     assert_eq!(*steps.last().unwrap(), Backoff::CAP_NS);
 }
 
-/// A wait never sleeps past its deadline, and a deadline that has come ends it.
 /// **Canary:** a back-off that ignored the deadline sleeps the full step.
 #[test]
 fn the_backoff_stops_at_the_deadline() {
@@ -276,7 +247,7 @@ fn timeouts_are_zero_for_none_and_refused_at_zero() {
     assert_eq!(timeout_ns(u64::MAX, 999_999_999), Some(u64::MAX));
 }
 
-/// Every random draw lands in the range the stack's TCP side uses by default.
+/// The range the stack's TCP side uses by default.
 #[test]
 fn ephemeral_ports_stay_in_the_dynamic_range() {
     for r in 0..=u16::MAX {
@@ -287,8 +258,7 @@ fn ephemeral_ports_stay_in_the_dynamic_range() {
     assert_eq!(ephemeral_port(u16::MAX - EPHEMERAL_FIRST), u16::MAX);
 }
 
-/// The datagram size limits are libsys's (the kernel clamps a send to the first
-/// and a receive to the second); a drift would cut datagrams silently.
+/// libsys's limits. The kernel clamps a send to the first and a receive to the second.
 #[test]
 fn the_buffer_limits_are_the_kernels() {
     assert!(LIBSYS.contains(&format!("pub const SOCK_SEND_MAX: usize = {SEND_MAX};")));
@@ -297,11 +267,8 @@ fn the_buffer_limits_are_the_kernels() {
     assert!(KERNEL_HANDLERS.contains("(len as usize).min(4096)"));
 }
 
-/// A datagram socket answers `Again` for "nothing yet" and `0` for an empty
-/// datagram; a stream answers `0` for "nothing yet".
-///
-/// **Canary.** Make `recv_step` read `0` as `Wait` on a datagram socket: an
-/// empty datagram is waited for forever and the first assertion fails.
+/// A datagram's `0` is an empty datagram. A stream's `0` means nothing yet.
+/// **Canary.** Make `recv_step` read `0` as `Wait` on a datagram socket: an empty datagram is waited for forever and the first assertion fails.
 #[test]
 fn a_datagram_receive_waits_on_eagain_and_returns_an_empty_datagram() {
     assert_eq!(recv_step(false, 0), RecvStep::Data(0));

@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Tools of this area: role, TAB, entry, TAB, state, TAB, why (tools/lint/tools_layout.py).
+lint	spdx_headers.py	placed	-
+lint	test_c_runtime_notice.py	placed	-

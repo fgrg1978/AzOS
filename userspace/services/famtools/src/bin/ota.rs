@@ -12,6 +12,10 @@
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 #[path = "../common.rs"]
 mod common;

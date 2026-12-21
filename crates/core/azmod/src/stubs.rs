@@ -1,20 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kit stubs: one per kit symbol of the module's minor, at the end of its
-//! text, each an indirect jump through its word of the kit table at the end
-//! of the module's data. An import resolves to its stub, so the relocated
-//! text depends on where the module is placed and nothing else: the host
-//! writes its kit functions' addresses into the table, which stays data.
+//! One stub per kit symbol of the module's minor, at the end of the text. Each is an indirect jump through its word of the kit table at the end of the data.
+//! An import resolves to its stub, so the relocated text depends on where the module sits and on nothing else. The host writes kit addresses into the table. The table stays data.
 
 use azos_relobj::Isa;
 
-/// Bytes of one stub.
 pub const STUB_LEN: u64 = 16;
-/// Bytes of one kit table word.
 pub const WORD_LEN: u64 = 8;
 
-/// The stub at `at` that jumps through the word at `word`; `None` when the
-/// word is out of the ISA's reach of the stub.
+/// Stub at `at` that jumps through the word at `word`. `None` when `word` is beyond this ISA's reach from the stub.
 pub fn stub(isa: Isa, at: u64, word: u64) -> Option<[u8; STUB_LEN as usize]> {
     let mut b = [0u8; STUB_LEN as usize];
     match isa {
@@ -58,13 +52,8 @@ pub fn stub(isa: Isa, at: u64, word: u64) -> Option<[u8; STUB_LEN as usize]> {
     Some(b)
 }
 
-/// The stub at `at` as a direct branch to `target`, for a host whose kit
-/// functions sit at fixed addresses for the module's life (the kernel): no
-/// table word, no writable pointer on the path. A relative branch where the
-/// target is in reach, else the address as a literal of the text itself
-/// (x86_64 `movabs r11`, aarch64 `ldr x16, #8`). On x86_64 that jump goes
-/// through `retpoline`, the module's own [`RETPOLINE_R11`], when in reach.
-/// `None` on riscv64 out of `auipc` reach: the table stub stays.
+/// Stub at `at` as a direct branch to `target`. For a host whose kit addresses stay fixed for the module's life (the kernel): no table word, and no writable pointer on the path.
+/// A relative branch when `target` is in reach. Otherwise the address is a literal in the text (`movabs r11`, `ldr x16, #8`). On x86_64 the far jump goes through the module's own [`RETPOLINE_R11`] when that thunk is in reach. `None` on riscv64 past `auipc` reach, and the table stub stays.
 pub fn direct(isa: Isa, at: u64, target: u64, retpoline: Option<u64>) -> Option<[u8; STUB_LEN as usize]> {
     let mut b = [0u8; STUB_LEN as usize];
     match isa {
@@ -120,22 +109,16 @@ pub fn direct(isa: Isa, at: u64, target: u64, retpoline: Option<u64>) -> Option<
     Some(b)
 }
 
-/// The thunk LLVM's `-Z retpoline` emits into the object: a jump to `r11`
-/// by the retpoline sequence.
+/// Thunk LLVM emits under `-Z retpoline`: a jump to `r11` through the retpoline sequence.
 pub const RETPOLINE_R11: &[u8] = b"__llvm_retpoline_r11";
 
-/// Is `code`, a stub [`direct`] wrote, a bare indirect branch (x86_64
-/// `jmp r11`)?
+/// Whether `code` from [`direct`] is a bare indirect branch (x86_64 `jmp r11`).
 pub fn branches_indirectly(isa: Isa, code: &[u8]) -> bool {
     isa == Isa::X86_64 && code.get(10..13) == Some(&[0x41, 0xff, 0xe3])
 }
 
-/// Does `code`, a function's first bytes, start with a landing pad an
-/// indirect call may enter (x86_64 `endbr64`; aarch64 `bti c`, `bti jc`,
-/// `paciasp` or `pacibsp`)? A ring-0 host calls the module's entry and class
-/// exports indirectly, and a kernel that enforces IBT or BTI faults on any
-/// other first instruction. Always true on riscv64, whose kernel enables no
-/// Zicfilp.
+/// Whether the first bytes of `code` are a landing pad an indirect call may enter (`endbr64`; `bti c`, `bti jc`, `paciasp`, or `pacibsp`).
+/// Ring 0 calls the entry and the class exports indirectly. IBT and BTI fault on any other first instruction. On riscv64 this is true: that kernel does not enable Zicfilp.
 pub fn landing_pad(isa: Isa, code: &[u8]) -> bool {
     match isa {
         Isa::X86_64 => code.starts_with(&[0xf3, 0x0f, 0x1e, 0xfa]),

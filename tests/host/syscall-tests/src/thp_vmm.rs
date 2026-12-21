@@ -377,6 +377,7 @@ fn a_protect_takes_write_from_a_promoted_block() {
 }
 
 #[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn fork_splits_the_parents_promoted_blocks_and_the_child_gets_the_pages() {
     if !on() {
         return;
@@ -475,7 +476,7 @@ fn under_memory_pressure_a_reservation_is_given_up_for_a_plain_page() {
     assert!(azos_mm::vmm::user_page(pt, BLOCK_A) == azos_mm::vmm::UserPage::Leaf { exec: false });
     touch(pt, BLOCK_A + PAGE_SIZE);
     for p in held {
-        let _ = azos_mm::pmm::free_page(p);
+        azos_mm::pmm::free_page(p);
     }
 }
 

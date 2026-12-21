@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `crates/core/actuation/src/verdict.rs`: a verdict counts only while fresh.
 
 use crate::verdict::Stamped;
 
-/// **Never published, too old, or withdrawn: no verdict.** A reader then takes
-/// the safe value, which is how a stalled enforcer stops the drivetrain.
-///
 /// **Canary.** Drop the age check in `fresh`: the old verdict still counts.
 #[test]
 fn a_verdict_counts_only_while_fresh() {

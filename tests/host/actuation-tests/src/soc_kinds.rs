@@ -1,15 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The SoC resource frameworks' effect kinds (2..6) through the write-ahead
-//! gate: `effect_gate::record` commits a clock, reset, rail, pin-mux or
-//! power-domain change to the flight recorder's ring before the framework
-//! writes its register, and refuses a change the ring cannot hold, with a
-//! receipt, except one toward quiescence.
-//!
-//! The framework half (the manager calls the sink before it writes) is
-//! `tests/host/soc-tests`; the kernel's sink (`kernel/src/boot/soc.rs`) is the
-//! few lines between the two.
-//!
 //! Canary: `effect-issue-before-commit-canary` does not discriminate here.
 //! `record` runs no device op of its own, so there is no order inside the
 //! gate to invert; the order is the manager's, and its canary is
@@ -71,14 +61,12 @@ fn a_full_ring_refuses_a_soc_change_with_a_receipt_but_never_one_toward_quiescen
     for i in 0..limit as u32 {
         effect_gate::record(&soc(KIND_CLOCK, Class::Reversible, i)).expect("under the limit");
     }
-    // Switching something ON is refused, with a receipt the operator can look up.
     let r = effect_gate::record(&soc(KIND_CLOCK, Class::Reversible, 9999)).expect_err("the ring is at its limit");
     assert_eq!(r.why, Why::RingFull);
     let rec = azos_decision::lookup(r.receipt).expect("the receipt is a decision record");
     assert_eq!(rec.rule, azos_decision::Rule::EffectRecord as u8);
     assert_eq!(rec.n[0], (KIND_CLOCK as u64) << 8 | Class::Reversible as u64);
-    // Gating a clock, asserting a reset, cutting a rail, powering a domain
-    // off is never refused: a task that may switch it on can switch it off.
+    // Gating a clock, asserting a reset, cutting a rail, powering a domain off is never refused: a task that may switch it on can switch it off.
     for k in KINDS {
         effect_gate::record(&soc(k, Class::Safe, 7)).expect("a change toward quiescence is never refused");
     }
@@ -88,8 +76,7 @@ fn a_full_ring_refuses_a_soc_change_with_a_receipt_but_never_one_toward_quiescen
 fn a_soc_kind_is_never_held_by_the_motor_safe_state_table() {
     let _g = fresh();
     for k in KINDS {
-        // Every subject a wire word can be: provider 0 gives 0..255 (the ones
-        // the held mask could alias), the higher providers give the rest.
+        // Every subject a wire word can be: provider 0 gives 0..255 (the ones the held mask could alias), the higher providers give the rest.
         for subject in (0u16..=0x0FFF).chain([0x1FF, 0x7FFF, 0xFFFF]) {
             assert!(!crate::safe_state::held(k, subject), "kind {k} subject {subject}");
         }

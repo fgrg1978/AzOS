@@ -38,7 +38,7 @@ pub struct Dedupe {
 }
 
 impl Dedupe {
-    /// A window of 0 is unusable until [`Dedupe::reset`], so a free session is all zeros.
+    /// A window of 0 cannot be used until [`Dedupe::reset`], so a free session stays all zeros.
     pub const fn new(window: usize) -> Dedupe {
         Dedupe {
             entries: [Entry { used: false, seq: 0, kept: false, len: 0, body: [0; REPLY_KEEP] }; DEDUPE_CAP],
@@ -107,8 +107,8 @@ pub struct Budget {
     pub uses: u64,
 }
 
-/// The count belongs to the lineage, not to a warrant or a token: every narrower copy
-/// shares it, and a spent entry stays (and keeps refusing) until the session ends.
+/// The count belongs to the lineage, not to one warrant or one token. Narrower copies
+/// share it. A spent entry stays, and keeps refusing, until the session ends.
 #[derive(Clone, Copy)]
 pub struct Quota {
     pub live: bool,
@@ -192,9 +192,9 @@ pub struct Session {
     pub confirmed: bool,
 }
 
-/// A handshake answered, not yet confirmed by a frame under the new keys. A Hello
-/// never disturbs a session that is up: a replay stays pending, and only the
-/// confirming frame replaces the old session.
+/// Handshake answered, still waiting for a frame under the new keys.
+/// A Hello never touches a session that is already up. A replay stays pending.
+/// Only the confirming frame replaces the old session.
 pub struct Pending {
     pub used: bool,
     pub peer: NodeId,
@@ -225,8 +225,8 @@ impl Paid {
 
 pub const SEEN_EPOCHS: usize = 4;
 
-/// How far a peer's authenticated Hellos have reached. Outlives the pending slot,
-/// and is written only after a key agreement with the pinned key.
+/// How far a peer's authenticated Hellos have reached. Outlives the pending slot.
+/// Written only after a key agreement with the pinned key.
 #[derive(Clone, Copy)]
 pub struct HelloFloor {
     pub used: bool,
@@ -242,8 +242,8 @@ impl HelloFloor {
     pub const NONE: HelloFloor =
         HelloFloor { used: false, peer: 0, have: false, top: (0, 0), seen: [(0, 0); SEEN_EPOCHS], seen_at: 0, dh_ns: 0 };
 
-    /// Boot counts ([`crate::by_order`]) compare as a pair; anything else only against the
-    /// highest nonce of that same epoch.
+    /// Boot counts ([`crate::by_order`]) compare as a pair. Anything else is compared
+    /// only with the highest nonce of that same epoch.
     pub fn covers(&self, epoch: u32, nonce: u64) -> bool {
         if !self.have {
             return false;
@@ -361,8 +361,9 @@ impl Session {
         self.paid[at] = Paid { seq, first_ns: now, repeats: 0 };
     }
 
-    /// Take one use from each of `budgets`, all or none. An uncounted budget is refused,
-    /// not served free, and a spent one is never evicted: either would hand out a fresh count.
+    /// Take one use from each of `budgets`, or take none.
+    /// A call that cannot be counted is refused. It is never given away with no limit.
+    /// A spent row stays. Dropping it would start that lineage over.
     pub fn spend(&mut self, budgets: &[Budget]) -> bool {
         let mut fresh = 0;
         for b in budgets {
@@ -437,9 +438,9 @@ impl Session {
                 cav::NODE if c.arg != local as u64 => return Err(Refusal::WrongNode),
                 cav::NODE => {}
                 cav::OP_MASK => mask &= c.arg,
-                // A declassification is a local user's warrant. A peer carrying one could wash a label.
+                // Declassification is a local user's warrant. A peer carrying one could wash a label.
                 cav::DECLASSIFY => return Err(Refusal::Declassify),
-                // RECEIPT and CONFIRM are carried. `get_token` and `attenuate` admit no other kind.
+                // RECEIPT and CONFIRM are carried through. `get_token` and `attenuate` admit no other kind.
                 _ => {
                     kept[m] = *c;
                     m += 1;
@@ -449,7 +450,7 @@ impl Session {
         if mask == 0 {
             return Err(Refusal::NoOps);
         }
-        // A narrowing mask consumed one of the token's caveats, so the reserved ones plus the mask still fit.
+        // The narrowing mask used up one of the token's caveats, so the ones kept plus this mask still fit.
         let mut r = Remint { iface: tok.iface, expiry_ns: 0, budgets, n_budgets: nb as u8, caveats: kept, n_caveats: m as u8 };
         if mask != u64::MAX {
             r.caveats.copy_within(0..m, 1);

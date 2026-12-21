@@ -1,16 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! IEEE 1588 over Ethernet (`l2.rs`): the frame around a message, the message
-//! in a frame, the clock identity a MAC makes and the wall time of a stamp.
 
 use crate::l2;
 
 const MAC: [u8; 6] = [0x02, 0x00, 0x5E, 0x10, 0x20, 0x30];
 
-/// **Discriminates.** A message goes out to the PTP group from the NIC's MAC
-/// under EtherType 0x88F7 and reads back whole; a frame with another
-/// EtherType carries no message. Canary: send to the source MAC, or swap the
-/// EtherType's bytes, and the header assertion fails.
+/// Canary: send to the source MAC, or swap the EtherType's bytes, and the header assertion fails.
 #[test]
 fn a_message_travels_in_a_frame_to_the_ptp_group_and_reads_back() {
     let msg = [0x11u8, 0x02, 0x00, 0x2C, 0x00, 0x00, 7, 7, 7];
@@ -28,9 +23,6 @@ fn a_message_travels_in_a_frame_to_the_ptp_group_and_reads_back() {
     assert_eq!(l2::frame(MAC, &msg, &mut [0u8; 20]), None, "no room");
 }
 
-/// **Discriminates.** A PTP message behind one 802.1Q tag (a VLAN-tagged
-/// segment) is read past the tag; a tagged frame of another EtherType is not
-/// PTP.
 #[test]
 fn a_vlan_tagged_message_is_read_past_its_tag() {
     let mut f = vec![0u8; 18];
@@ -45,16 +37,12 @@ fn a_vlan_tagged_message_is_read_past_its_tag() {
     assert_eq!(l2::message(&f), None);
 }
 
-/// **Discriminates.** The identity is the EUI-64 of the MAC.
 #[test]
 fn the_clock_identity_is_the_eui64_of_the_mac() {
     assert_eq!(l2::mac_identity(MAC), [0x02, 0x00, 0x5E, 0xFF, 0xFE, 0x10, 0x20, 0x30]);
 }
 
-/// **Discriminates.** A stamp taken 2 ms before the two clocks were read is
-/// 2 ms before the wall clock's reading, whatever the two clocks' epochs.
-/// Canary: add the difference instead of subtracting it and the stamp lands
-/// in the future.
+/// Canary: add the difference instead of subtracting it and the stamp lands in the future.
 #[test]
 fn a_stamp_is_as_far_before_the_wall_clock_as_before_the_monotonic_one() {
     let wall: i128 = 1_700_000_000_000_000_000;

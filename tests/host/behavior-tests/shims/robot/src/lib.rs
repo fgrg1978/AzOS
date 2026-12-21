@@ -1,19 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host stand-in for `azos_robot`, used only by `tests/host/behavior-tests`'
-//! motor-gate/record suite.
-//!
-//! **The motor layer is the real one.** `motor.rs` and `pid.rs` are the files
-//! from `crates/domains/robot/robot/src`, pulled in with `#[path]` — the same technique
-//! `tests/host/syscall-tests/shims/robot` already uses for the same file, for the
-//! same reason: the code under test is the code that ships, not a
-//! reimplementation. `motor.rs` also needs `SpinLock::get_mut_unchecked`,
-//! which `cap_test_sync` (the alias `tests/host/behavior-tests` uses for
-//! everything else) deliberately omits — see `shims/robot_sync`, a copy of
-//! `tests/host/syscall-tests/shims/robot_sync` scoped here the same way.
+//! Real `motor.rs` and `pid.rs` via `#[path]`. `beh_test_drivers` supplies the crates they import; `get_mut_unchecked` needs `robot_sync` because `cap_test_sync` omits it.
 
-// The driver class crates the compiled sources name, all served by the
-// one host stand-in `beh_test_drivers`.
 extern crate beh_test_drivers as azos_drv_actuator;
 extern crate beh_test_drivers as azos_drv_gpio;
 extern crate beh_test_drivers as azos_records;

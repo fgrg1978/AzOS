@@ -27,7 +27,7 @@ choice
       for Hardened, of KASLR (require); it never forces one (`imply`, not
       `select`), and a switch set by hand wins. Each posture includes the
       ones above it. Every mitigation that exists in code is on by default
-      in every posture (MITIGATION_SPECTRE_V1_INDEX, INFER_MODEL_SIG_REQUIRED),
+      in every posture (MITIGATION_SPECTRE_V1_INDEX),
       so only the physical-access postures change a mitigation default.
 
     config SECURITY_GENERAL
@@ -123,31 +123,6 @@ config MITIGATION_SPECTRE_V1_INDEX
       a syscall.
 
       n: every masked site compiles to the unmasked index.
-
-config INFER_MODEL_SIG_REQUIRED
-    bool "Require an Ed25519 signature on the inference service's model data files"
-    default y
-    help
-      The ring-3 inference service (userspace/services/infsrv) verifies the
-      GGUF policy /fat/POLICY.GGF against /fat/POLICY.SIG before its start-up
-      self-test parses it: a DSIG sidecar (magic, algorithm, length, the
-      signature) over the file's bytes, the same key and format as CAPS.SIG and CONFIG.SIG
-      (azos_topology::TRUSTED_PUBKEY; `make` signs it with
-      tools/sign/gen_config_sig.py). The file lives on the USB-exposed FAT volume.
-
-      A policy file without a valid signature is refused with an
-      "[GGUF] /fat/POLICY.GGF REFUSED" line and the self-test is skipped.
-
-      The model bundles (*.MBL) the service serves through the Infer
-      interface carry their own signature and are always verified: a bundle
-      holds the cost table the admission believes, so there is no switch for
-      them. The bundle of the behavior loop's MLP (BEHAVIOR.MBL) is one.
-
-      Cost: one Ed25519 verification per file when the service starts,
-      nothing per inference. The service image carries the verifier either
-      way, for the bundles.
-
-      n: the policy file is used unverified.
 
 config DEV_RELAXED_ACCESS
     bool "Development access: no console lockdown, no console login, the MCP operator warrant on the console"
@@ -267,10 +242,9 @@ config X86_UCODE_LOAD
       Each outcome, with the revision before and after, is a `boot-chain`
       decision record (stage 6).
 
-      Cost: none without a module. With one, a SHA-256 over the image and
-      one signature check on the boot CPU (an image of every Intel and AMD
-      file is about 18 MiB; one CPU's file is kilobytes), the matched patch
-      kept in RAM for the secondaries, and one MSR write per CPU.
+      With a module, the boot CPU hashes the image with SHA-256 and checks
+      its signature. The matched patch is kept in RAM for the secondary
+      CPUs. Applying it requires an MSR write on each CPU.
       n: no module is looked at; the CPU runs the firmware's microcode.
 
 comment "x86_64 speculative-execution mitigations (n / probe / require)"
@@ -326,8 +300,8 @@ choice
       MDS_NO / TAA_NO. The mitigation is `verw` on every return to ring 3
       (trap_entry.S, guarded by one byte), which the microcode makes clear the
       fill and store buffers (CPUID.(7,0):EDX[10] MD_CLEAR). Without MD_CLEAR
-      the CPU is vulnerable. Cost: one `verw` (about 400 cycles) per return to
-      ring 3 on an affected CPU, a compare of one byte elsewhere.
+      the CPU is vulnerable. The return path checks the guard and runs
+      `verw` on affected CPUs when the mitigation is active.
       n: not looked at, no `verw`.
 
     config X86_MIT_MDS_TAA_NEVER
@@ -394,14 +368,14 @@ choice
       (a run-time test in front of the jump would let a mispredicted
       branch speculate it, which a retpoline exists to stop).
       probe: the thunk is built in; eIBRS/AutoIBRS when present, else retpoline.
-        Cost: a compare and a direct branch per indirect call with eIBRS, the
-        retpoline sequence (an unpredicted return, about 20-30 cycles) without.
-      require: the kernel is built WITHOUT the thunk (no cost at all) and the
-        boot refuses a CPU with neither eIBRS nor AutoIBRS.
-      probe and require also fill the return stack after every VM exit:
-        all 32 entries on the retpoline path (81 instructions), one round
-        on an eIBRS core with post-barrier RSB predictions (PBRSB_NO clear,
-        6), none with AutoIBRS or another eIBRS core (a 3-instruction guard).
+        The thunk adds a compare and a direct branch per indirect call
+        with eIBRS. The retpoline path incurs an unpredicted return.
+      require: the kernel omits the thunk and the boot refuses a CPU
+        with neither eIBRS nor AutoIBRS.
+      After each VM exit, probe and require fill all return-stack entries
+      on the retpoline path and run one round on eIBRS cores with
+      post-barrier RSB predictions (PBRSB_NO clear). With AutoIBRS or other
+      eIBRS cores, they run only the guard.
       n: no thunk, no VM-exit fill, nothing written: indirect branches are
         unprotected.
 

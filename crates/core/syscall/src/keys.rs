@@ -1,71 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Keys` interface the kernel hosts: keys held for their users, used by
-//! handle (`azos_devif::keys` has the contract, `azos_crypto::keystore` the
-//! policy; this file is the seam to the kernel).
-//!
-//! The ops are endpoint ops and not syscalls: a key handle is an authority, but
-//! the interface needs no number and no capability kind of its own.
-//!
-//! # What this file adds to the policy
-//!
-//! * **Containment.** While the system is contained (`azos_caps::cap::degraded_active`)
-//!   no fresh secret is minted (`generate` of a volatile key, `import`, `derive`,
-//!   `unwrap` answer `DENIED`); opening a named key, whose secret the board
-//!   determines, is served, and so are the uses and `destroy`.
-//! * **Whose key.** The caller's owner (`owner_root` of its Domain) and the
-//!   measurement of its image (`principal`). A task in no Domain has no
-//!   identity and gets `NOT_READY`, as does an image-bound key asked for by an
-//!   image the loader did not measure.
-//! * **The roots.** A persistent key is derived from the root of its backend
-//!   ([`root_for`]): the board seed of BOOTMETA's reserved sector, read through the
-//!   link-key seam (`link_key::read_key_via_hook`) once and kept as a derived
-//!   root; a secret in a TPM NV index and a secret in a file on a sealed
-//!   volume, which the boot installs ([`install_root`], [`install_volume_root`]).
-//!   A backend whose root the board does not hold is `NOT_READY`. On a board
-//!   with the resident monitor (VIRT_SPLIT) every root goes to the monitor's
-//!   guarded memory the moment it is installed ([`set_root_vault`]) and
-//!   `derive` and `login` ask the monitor to run the HKDF: the kernel never
-//!   holds a root's bytes. Without a monitor the root stays here.
-//! * **The record.** Every use of a key is a `Rule::KeyUse` decision
-//!   (subject the calling task; the handle, the op, the reason): `Admit` when
-//!   it was served, `Refuse` when the policy turned it away. A refusal is a
-//!   durable receipt, with a small budget per second so that a task spinning
-//!   on a key it may not use cannot fill the recorder; past the budget the
-//!   record is `Deny` (the ring only). The op numbers are the record's: 1 sign,
-//!   2 seal and unseal, 3 derive, 4 wrap and unwrap, 5 the public key and
-//!   destroy. A handle that does not exist is not a use and writes no record.
-//! * **The buffer of `sign`.** A message of up to 256 bytes and a 64-byte
-//!   signature do not fit a message's registers, so the caller shares a
-//!   memory object (`Cap<KeyBuf>`, resolved in its own table, read-write, held
-//!   with `READ` and `WRITE`). The message is copied out of it before the key
-//!   is looked at, and the signature written back after the table's lock is
-//!   gone: signing takes milliseconds on a small core and no lock is held
-//!   across it.
-//!
-//! * **The console login** ([`azos_devif::Keys::login`]). The credential the
-//!   login service hands in is checked against the signed topology's
-//!   `[login.NAME]` row: `azos_crypto::keystore::login_public` derives, from
-//!   the board's root, the user's record key and from it, with the credential,
-//!   an Ed25519 key whose public part must be one the row lists. Nothing
-//!   derived from the credential is stored. An account is the row's index
-//!   plus one (`owner_root`, never 0), stable for as long as the signed
-//!   topology is. A name no row lists is checked the same way against
-//!   nothing, so an unknown name and a wrong credential answer alike in
-//!   content and in work. Consecutive refusals lock the account
-//!   (`LOGIN_MAX_FAILURES`, `LOGIN_LOCKOUT_S`); a success arms the one-shot
-//!   grant of the caller's Domain that `SPAWN_F_USER` spends
-//!   ([`take_login_grant`]). Every call is a `Rule::Login` record, a refusal
-//!   always durable.
-//!
-//! # Users
-//!
-//! `sshd` (`userspace/services/sshd`): its host key is a named, image-bound,
-//! board-derived key; it asks for the public key once and for a signature at
-//! every key exchange, and the secret never reaches ring 3. `logind`
-//! (`userspace/services/logind`) calls `login` and nothing else. The other
-//! callers are the host tests (`syscall-tests`, `keys_guards`; `crypto-tests`,
-//! `keystore_tests`).
+//! A Keys endpoint handle authorizes operations. Containment blocks fresh secrets but allows named keys to reopen.
+//! Each served key use records an admit. Policy refusals use the durable recorder up to its per-second budget,
+//! then the in-memory ring. A missing handle does not count as a use.
+//! Login verifies against the signed topology and retains nothing derived from the credential.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -79,14 +17,10 @@ use azos_sync::SpinLock;
 
 use crate::khost::Caller;
 
-/// Live handles (Kconfig `KEYSTORE_KEYS`) and one owner's share of them
-/// (`KEYSTORE_KEYS_PER_OWNER`).
 const SLOTS: usize = azos_limits::KEYSTORE_KEYS as usize;
 const PER_OWNER: usize = azos_limits::KEYSTORE_KEYS_PER_OWNER as usize;
 const _: () = assert!(PER_OWNER <= SLOTS, "KEYSTORE_KEYS_PER_OWNER is more than KEYSTORE_KEYS");
 
-// The numbers of the wire are the keystore's. A mismatch is a compile error,
-// not a key that means something else on the other side of the call.
 const _: () = assert!(
     wire::purpose::SIGN == ks::purpose::SIGN
         && wire::purpose::SEAL == ks::purpose::SEAL
@@ -101,12 +35,10 @@ const _: () = assert!(
         && wire::SIG_BYTES == ks::SIG_LEN
 );
 
-/// The table. A leaf lock: held to look a handle up or to put one in, never
-/// across a signature, an entropy draw or a block read.
+/// Leaf lock. Release before signing, drawing entropy, or reading storage.
 static STORE: SpinLock<Keystore<SLOTS>> = SpinLock::new(Keystore::new(PER_OWNER));
 
-/// Where a root is kept. `Vaulted`: in the resident monitor's guarded memory
-/// (VIRT_SPLIT), where the kernel holds no byte of it.
+/// A vaulted root lives in the resident monitor. The kernel retains only its slot.
 #[derive(Clone, Copy)]
 enum Slot {
     Mem([u8; ks::KEY_LEN]),
@@ -117,16 +49,12 @@ enum Slot {
 static ROOTS: SpinLock<[Option<Slot>; ks::ROOTS]> = SpinLock::new([None; ks::ROOTS]);
 
 azos_common::ro_hook! {
-    /// Hand a root to the monitor, which keeps it out of the kernel's reach:
-    /// `(root index, root) -> kept`. Set by the boot of a build that has a
-    /// monitor, before the first root is installed. With it set no root is
-    /// ever held in kernel memory, and a root the monitor refuses is no root.
+    /// A monitor refusal leaves the root uninstalled. Falling back to kernel memory would expose it.
     static VAULT_STORE: fn(usize, &[u8; ks::KEY_LEN]) -> bool;
 }
 
 azos_common::ro_hook! {
-    /// `HKDF-SHA256(salt, ikm = the vaulted root, info)` by the monitor:
-    /// `(root index, salt, info, out) -> done`.
+    /// `HKDF-SHA256(salt, ikm = the vaulted root, info)` by the monitor: `(root index, salt, info, out) -> done`.
     static VAULT_KDF: fn(usize, &[u8], &[u8], &mut [u8; ks::KEY_LEN]) -> bool;
 }
 
@@ -178,9 +106,7 @@ impl Slot {
     }
 }
 
-/// Keep `root` as root `i`: in the monitor when there is one (and then the
-/// caller's copy is the only one left to wipe), else in kernel memory. With
-/// `replace` false an existing root is returned and `root` is dropped.
+/// With `replace` clear, concurrent initializers share the first installed root. The caller wipes its copy.
 fn put_root(i: usize, root: &[u8; ks::KEY_LEN], replace: bool) -> Option<Slot> {
     let mut roots = ROOTS.lock();
     if !replace {
@@ -196,18 +122,12 @@ fn put_root(i: usize, root: &[u8; ks::KEY_LEN], replace: bool) -> Option<Slot> {
     Some(slot)
 }
 
-/// Durable refusal receipts per second, and the window they are counted in.
 const DURABLE_PER_SEC: u32 = 8;
 static WINDOW_S: AtomicU64 = AtomicU64::new(u64::MAX);
 static WINDOW_N: AtomicU32 = AtomicU32::new(0);
 
-// ── The roots ───────────────────────────────────────────────────────────────
-
-const ROOT_LABEL: &[u8] = b"azos keystore root v1";
-
-/// Install the root of `backend` (the secret of the TPM index, the secret of
-/// the sealed file). An all-zero root, or the volatile backend, installs
-/// nothing. Called once by the boot, which reads the secret and wipes its copy.
+/// Install the root of `backend` (the TPM-index secret, or the sealed file). An all-zero root, or the volatile backend, installs nothing.
+/// Called once by the boot, which reads the secret and wipes its copy.
 pub fn install_root(backend: Backend, root: &[u8; ks::KEY_LEN]) -> bool {
     let Some(i) = backend.root_index() else { return false };
     if root.iter().all(|&b| b == 0) {
@@ -216,12 +136,10 @@ pub fn install_root(backend: Backend, root: &[u8; ks::KEY_LEN]) -> bool {
     put_root(i, root, true).is_some()
 }
 
-/// Is the root of `backend` in the monitor's keeping (the kernel holds no byte of it)?
 pub fn root_vaulted(backend: Backend) -> bool {
     backend.root_index().is_some_and(|i| matches!(ROOTS.lock()[i], Some(Slot::Vaulted)))
 }
 
-/// How many roots the kernel holds the bytes of.
 pub fn roots_in_kernel() -> usize {
     ROOTS.lock().iter().filter(|r| matches!(r, Some(Slot::Mem(_)))).count()
 }
@@ -231,10 +149,7 @@ pub fn has_root(backend: Backend) -> bool {
     root_for(backend).is_some()
 }
 
-/// The root of `backend`. The board seed is read from the reserved sector the
-/// first time it is asked for and kept as a derived root, not as the seed
-/// (`HKDF(seed, label)`): the seed is the link key's and the DICE identity's, and
-/// a persistent key is not derived from it directly.
+/// The root of `backend`. The `boot` root is the board seed's keystore key, read the first time it is asked for.
 fn root_for(backend: Backend) -> Option<Root> {
     let i = backend.root_index()?;
     let have = *ROOTS.lock().get(i)?;
@@ -244,22 +159,14 @@ fn root_for(backend: Backend) -> Option<Root> {
     if backend != Backend::Boot {
         return None;
     }
-    let mut seed = [0u8; crate::link_key::LINK_KEY_BYTES];
-    if !crate::link_key::read_key_via_hook(&mut seed) || seed.iter().all(|&b| b == 0) {
-        secure_zero(&mut seed);
-        return None;
-    }
-    let mut root = [0u8; ks::KEY_LEN];
-    let ok = azos_crypto::hkdf::hkdf(ROOT_LABEL, &seed, b"boot", &mut root);
-    secure_zero(&mut seed);
-    let slot = if ok { put_root(i, &root, false) } else { None };
+    let mut root = crate::link_key::seed_key(crate::link_key::Use::Keystore)?;
+    let slot = put_root(i, &root, false);
     secure_zero(&mut root);
     slot.map(|s| s.root(i))
 }
 
-/// A key the kernel keeps for itself: `HKDF-SHA256(salt, ikm = the root of
-/// `backend`, info)`. The salt of the handles' keys is refused, so no keystore
-/// handle can name a key made here. `None` while the backend has no root.
+/// A key the kernel keeps for itself: `HKDF-SHA256(salt, ikm = the root of `backend`, info)`. The salt of the handles' keys is refused, so no keystore handle can name a key made here.
+/// `None` while the backend has no root.
 pub fn derive_kernel_key(backend: Backend, salt: &[u8], info: &[u8]) -> Option<[u8; ks::KEY_LEN]> {
     if salt == ks::ROOT_INFO {
         return None;
@@ -274,30 +181,25 @@ pub fn derive_kernel_key(backend: Backend, salt: &[u8], info: &[u8]) -> Option<[
     }
 }
 
-/// What [`install_volume_root`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VolumeRoot {
     /// `KEYSTORE_VOLUME_ROOT_PATH` is empty: no volume backend.
     Off,
     /// The file was there and its secret is the root.
     Read,
-    /// The file was not there: a secret from the entropy pool was written to it
-    /// and read back.
+    /// The file was not there: a secret from the entropy pool was written to it and read back.
     Created,
-    /// No file system, an unseeded pool, a file that cannot be read or written:
-    /// the backend answers `NOT_READY`.
+    /// No file system, an unseeded pool, or a file that cannot be read or written. The backend answers `NOT_READY`.
     Failed,
 }
 
-/// Bytes of the file: the secret.
 const VOLUME_ROOT_BYTES: usize = ks::KEY_LEN;
 
 const OPEN_CREATE_TRUNC: azos_abi::fs::OpenFlags = azos_abi::fs::OpenFlags::WRITE
     .union(azos_abi::fs::OpenFlags::CREATE)
     .union(azos_abi::fs::OpenFlags::TRUNCATE);
 
-/// Read the volume backend's secret from `KEYSTORE_VOLUME_ROOT_PATH` and
-/// install it, creating the file from the entropy pool if it is not there.
+/// Read the volume backend's secret from `KEYSTORE_VOLUME_ROOT_PATH` and install it, creating the file from the entropy pool if it is not there.
 /// After the mounts (the path is below a mount point) and the entropy step.
 pub fn install_volume_root() -> VolumeRoot {
     install_volume_root_at(azos_limits::KEYSTORE_VOLUME_ROOT_PATH.as_bytes())
@@ -309,12 +211,11 @@ pub(crate) fn install_volume_root_at(path: &[u8]) -> VolumeRoot {
     }
     let Some(ops) = crate::file_ops::file_ops() else { return VolumeRoot::Failed };
     let mut buf = [0u8; VOLUME_ROOT_BYTES + 1];
-    // One byte of room more than the secret: a longer file reads as 0, not
-    // as a prefix, and is not a root.
+    // One byte of room more than the secret. A longer file reads as 0, not as a prefix, and is not a root.
     let got = ops.read_whole(path, &mut buf);
     let outcome = if got == VOLUME_ROOT_BYTES {
         VolumeRoot::Read
-    } else if got == 0 {
+    } else if got == 0 && matches!(ops.stat(path), Err(e) if e == azos_abi::error::Status::NotFound.to_syscall_ret()) {
         let mut fresh = [0u8; VOLUME_ROOT_BYTES];
         let drawn = crate::entropy::fill_kernel(&mut fresh);
         let written = drawn && write_file(ops, path, &fresh);
@@ -330,7 +231,6 @@ pub(crate) fn install_volume_root_at(path: &[u8]) -> VolumeRoot {
         }
         VolumeRoot::Created
     } else {
-        // A file of another size is not the secret, however it starts.
         secure_zero(&mut buf);
         return VolumeRoot::Failed;
     };
@@ -353,8 +253,6 @@ fn write_file(ops: &dyn crate::file_ops::FileOps, path: &[u8], data: &[u8]) -> b
     ok
 }
 
-// ── The caller ──────────────────────────────────────────────────────────────
-
 /// The owner and image of task `tid`; `None` for a task in no Domain.
 fn principal(tid: u32) -> Option<Principal> {
     let key = azos_sched::idx_for_tid(tid).map(azos_sched::task_domain)?;
@@ -367,21 +265,15 @@ fn now_s() -> u64 {
     azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ) / 1_000_000_000
 }
 
-/// An image-bound key needs an image to be bound to: the all-zero measurement
-/// is the one every unmeasured image shares.
+/// Unmeasured images share the all-zero measurement, so it cannot identify an image.
 fn bindable(who: &Principal, policy: &ks::Policy) -> bool {
     policy.envelope != Envelope::Image || who.measurement.iter().any(|&b| b != 0)
 }
 
-// ── The console login ───────────────────────────────────────────────────────
-
-/// `Rule::Login` method 4: the local console.
+/// Method numbers are part of the `Rule::Login` record format.
 const LOGIN_METHOD_CONSOLE: u64 = 4;
-/// `Rule::Login` method 2: a key (the SSH server's report).
 const LOGIN_METHOD_KEY: u64 = 2;
-/// `Rule::Login` method 6: a key exchange the SSH server refused.
 const LOGIN_METHOD_SSH_KEX: u64 = 6;
-/// `Rule::Login` method 7: a request the SSH server refused after a login.
 const LOGIN_METHOD_SSH_REQUEST: u64 = 7;
 /// `Rule::Login` reasons (the record's table in `azos_decision`).
 const LOGIN_ADMITTED: u64 = 0;
@@ -391,23 +283,18 @@ const LOGIN_LOCKED: u64 = 2;
 const LOGIN_NOT_ALLOWED: u64 = 3;
 /// The board holds no root to verify with: nobody can log in.
 const LOGIN_NO_ROOT: u64 = 4;
-/// No signed topology is loaded: there is no table of accounts to say who is
-/// enrolled, which is not the same as a table with nobody in it.
+/// No signed topology is loaded. That is not a table with nobody enrolled.
 const LOGIN_NO_TOPOLOGY: u64 = 5;
 
-/// The key session the SSH server reported open: its task, that task's Domain
-/// (whose generation tells a task that reuses the TID of one that died from
-/// it) and the user's root. The server serves one connection at a time, so one
-/// session is open at a time; a server that served several would have the next
-/// admitted report replace the slot, and the grant would follow the last. The
-/// next admitted report replaces it, and [`Keys::login_drop`] closes it. A grant
-/// is armed only for the user of the open session, by the task that reported it.
-static KEY_SESSION: SpinLock<Option<(u32, azos_sched::domain::Key, u32)>> = SpinLock::new(None);
+/// The signed topology's login rows; `None` until a topology is read.
+pub(crate) type LoginRows<'a> = Option<&'a [azos_topology::LoginSpec<'a>]>;
 
-/// The login name in the interface's words, and the row it names in `rows`
-/// (the account's place in the signed topology, 0 for none: an empty or
-/// unlisted name). `None`: not a login name.
-pub(crate) fn name_row(rows: Option<&[azos_topology::LoginSpec<'_>]>, user: &[u64; NAME_WORDS]) -> Option<u32> {
+fn login_rows() -> LoginRows<'static> {
+    azos_topology::get().map(|t| t.logins())
+}
+
+/// Login name in the interface's words, and the row it names in `rows` (0: empty or unlisted). `None`: not a login name.
+pub(crate) fn name_row(rows: LoginRows<'_>, user: &[u64; NAME_WORDS]) -> Option<u32> {
     let name: [u8; ks::NAME_LEN] = bytes_of(user);
     let len = name.iter().position(|&b| b == 0).unwrap_or(LOGIN_NAME_MAX);
     if name[len..].iter().any(|&b| b != 0) || !login_name_ok(&name[..len]) {
@@ -417,8 +304,7 @@ pub(crate) fn name_row(rows: Option<&[azos_topology::LoginSpec<'_>]>, user: &[u6
     Some(row.map_or(0, |i| i as u32 + 1))
 }
 
-/// The refusals in a row of one account. The last counter is every name the
-/// topology does not list, together.
+/// Refusals for one account. The last counter is every name the topology does not list, together.
 #[derive(Clone, Copy)]
 struct Tries {
     fails: u32,
@@ -430,37 +316,23 @@ const NO_TRIES: Tries = Tries { fails: 0, locked_until_s: 0 };
 const UNKNOWN: usize = azos_topology::MAX_LOGINS;
 static TRIES: SpinLock<[Tries; UNKNOWN + 1]> = SpinLock::new([NO_TRIES; UNKNOWN + 1]);
 
-/// Longest login name the interface carries (its name field).
-const LOGIN_NAME_MAX: usize = ks::NAME_LEN;
+pub(crate) const LOGIN_NAME_MAX: usize = ks::NAME_LEN;
 
-/// May `n` be a login name: what a `[login.NAME]` row accepts, in the width of
-/// the interface's name field?
 fn login_name_ok(n: &[u8]) -> bool {
     n.len() <= LOGIN_NAME_MAX && (n.is_empty() || azos_topology::types::import_name_ok(n))
 }
 
-/// Spend the login grant of task `tid`'s Domain (`SPAWN_F_USER`): the
-/// `owner_root` the session it starts belongs to (0: the system's own, when
-/// nobody is enrolled), or `None` when no credential was admitted for this
-/// Domain, or the grant lapsed. The grant is gone either way.
-///
-/// `pub`, not `pub(crate)`: the caller is `ushell` (the spawn), a module the
-/// host suite does not compile, where a crate-private function used only
-/// by the suite's tests would be dead code.
+/// Consume the one-shot Domain grant for `SPAWN_F_USER`. Root zero denotes the unenrolled system console.
 pub fn take_login_grant(tid: u32) -> Option<u32> {
     let key = azos_sched::idx_for_tid(tid).map(azos_sched::task_domain)?;
     azos_sched::domain::take_login_grant(key, now_s())
 }
 
-/// Write the `login` decision for an attempt: the session's root (0 before
-/// one exists), how many refusals preceded it, and why.
+/// The `login` decision for an attempt: the session's root (0 before one exists), how many refusals preceded it, and why.
 fn record_login(verdict: Verdict, session: u32, attempt: u32, reason: u64) {
     azos_decision::record(Rule::Login, verdict, session, [LOGIN_METHOD_CONSOLE, u64::from(attempt), reason]);
 }
 
-// ── The record ──────────────────────────────────────────────────────────────
-
-/// Write the `key-use` decision for `op` on `handle` by `tid`.
 fn record(tid: u32, handle: u32, op: Op, reason: Reason) {
     let verdict = if reason == Reason::Allowed {
         Verdict::Admit
@@ -472,7 +344,6 @@ fn record(tid: u32, handle: u32, op: Op, reason: Reason) {
     azos_decision::record(Rule::KeyUse, verdict, tid, [u64::from(handle), op as u64, reason as u64]);
 }
 
-/// May this second's refusal go to the durable path? `DURABLE_PER_SEC` may.
 fn durable_budget(second: u64) -> bool {
     if WINDOW_S.swap(second, Ordering::Relaxed) != second {
         WINDOW_N.store(0, Ordering::Relaxed);
@@ -480,9 +351,7 @@ fn durable_budget(second: u64) -> bool {
     WINDOW_N.fetch_add(1, Ordering::Relaxed) < DURABLE_PER_SEC
 }
 
-// ── Words and bytes ─────────────────────────────────────────────────────────
-
-fn bytes_of<const W: usize, const B: usize>(w: &[u64; W]) -> [u8; B] {
+pub(crate) fn bytes_of<const W: usize, const B: usize>(w: &[u64; W]) -> [u8; B] {
     let mut out = [0u8; B];
     for (c, w) in out.chunks_exact_mut(8).zip(w.iter()) {
         c.copy_from_slice(&w.to_le_bytes());
@@ -518,20 +387,14 @@ fn make_error<T: Default>(e: ks::MakeError) -> Out<T> {
     })
 }
 
-// ── The interface ───────────────────────────────────────────────────────────
-
-/// The `Keys` interface served for one caller.
 pub struct Server(pub Caller);
 
 impl Server {
-    /// The caller's owner and image, or `NOT_READY`.
     fn who<T: Default>(&self) -> Result<Principal, Out<T>> {
         principal(self.0.tid).ok_or_else(|| Out::err(outcome::NOT_READY))
     }
 
-    /// Admit a use of `handle` for the caller, and write its record. The
-    /// refusal as the op's answer: a handle that does not exist is
-    /// `NO_RESOURCE`, a policy that says no is `DENIED`.
+    /// Admit `handle` for the caller and write its record. No such handle is `NO_RESOURCE`. A policy refusal is `DENIED`.
     fn admit<T: Default>(
         &self,
         who: &Principal,
@@ -555,8 +418,8 @@ impl Server {
     }
 
     /// Make a key from `secret` (wiped here) and return its handle.
-    fn put(&self, who: &Principal, policy: ks::Policy, name: &[u8; ks::NAME_LEN], secret: &mut [u8; ks::KEY_LEN]) -> Out<u32> {
-        let r = STORE.lock().insert(who, now_s(), policy, name, secret);
+    fn put(&self, who: &Principal, policy: ks::Policy, name: &[u8; ks::NAME_LEN], secret: &mut [u8; ks::KEY_LEN], parent_expires: u64) -> Out<u32> {
+        let r = STORE.lock().insert_before(who, now_s(), policy, name, secret, parent_expires);
         secure_zero(secret);
         match r {
             Ok(h) => Out::ok(h),
@@ -564,34 +427,40 @@ impl Server {
         }
     }
 
-    /// The message of `sign`, out of the caller's buffer.
-    fn read_message(&self, buf: u32, msg: &mut [u8]) -> Result<(), u32> {
+    fn read_message(&self, buf: u32, off: usize, msg: &mut [u8]) -> Result<(), u32> {
         let len = msg.len();
-        self.0.with_buffer(buf, SIGN_BUF_MIN, len, |base| {
-            // SAFETY: `base` addresses at least `len` bytes of the object,
-            // kernel-mapped, held by the region table's lock for this closure.
-            unsafe { core::ptr::copy_nonoverlapping(base as *const u8, msg.as_mut_ptr(), len) }
+        self.0.with_buffer(buf, SIGN_BUF_MIN, off + len, |base| {
+            // SAFETY: `base` addresses at least `off + len` bytes of the object, kernel-mapped, held by the region table's lock for this closure.
+            unsafe { core::ptr::copy_nonoverlapping((base + off) as *const u8, msg.as_mut_ptr(), len) }
         })
     }
 
-    /// The signature of `sign`, into the caller's buffer.
+    /// Sign `msg` with `key` into the start of `buf`. The signature is computed with no lock held.
+    fn sign_into(&self, who: &Principal, key: u32, buf: u32, msg: &[u8]) -> Out<u32> {
+        let adm = match self.admit::<u32>(who, key, Op::Sign, ks::purpose::SIGN, true) {
+            Ok(a) => a,
+            Err(e) => return e,
+        };
+        let mut sig = ks::sign(adm.secret(), msg);
+        drop(adm);
+        let wrote = self.write_signature(buf, &sig);
+        secure_zero(&mut sig);
+        match wrote {
+            Ok(()) => Out::ok(SIG_BYTES as u32),
+            Err(_) => Out::err(outcome::FAULT),
+        }
+    }
+
     fn write_signature(&self, buf: u32, sig: &[u8; SIG_BYTES]) -> Result<(), u32> {
         self.0.with_buffer(buf, SIGN_BUF_MIN, SIG_BYTES, |base| {
-            // SAFETY: as above, for `SIG_BYTES` bytes, the object being
-            // read-write.
+            // SAFETY: as above, for `SIG_BYTES` bytes, the object being read-write.
             unsafe { core::ptr::copy_nonoverlapping(sig.as_ptr(), base as *mut u8, SIG_BYTES) }
         })
     }
 }
 
 impl azos_devif::Keys for Server {
-    /// In order: the right (`WRITE` of the capability; one capability-denial
-    /// record on refusal); the policy and the caller's identity; the name; the
-    /// system's containment (a fresh secret is not minted while contained, a
-    /// named key is: the board already determines it, so opening it is not a new
-    /// authority, and the remote door that signs with it must come back up when
-    /// the system is contained); the secret (drawn from the pool for a volatile
-    /// key, derived from the backend's root for a named one); the table.
+    /// Reopening a named key during containment restores existing signing authority.
     fn generate(&mut self, name: [u64; NAME_WORDS], policy: wire::Policy) -> Out<u32> {
         if !self.0.holds(CapPerms::WRITE) {
             self.0.deny(CapPerms::WRITE);
@@ -608,8 +477,7 @@ impl azos_devif::Keys for Server {
         let name: [u8; ks::NAME_LEN] = bytes_of(&name);
         let named = name != [0u8; ks::NAME_LEN];
         if named == (policy.backend == Backend::Volatile) {
-            // A name asks for a key that is the same at the next call or boot;
-            // a volatile one is drawn anew each time.
+            // A name asks for a key that is the same at the next call or boot. A volatile one is drawn anew each time.
             return Out::err(outcome::BAD_ARGUMENT);
         }
         if !named && !self.0.allows(CapPerms::WRITE) {
@@ -626,13 +494,13 @@ impl azos_devif::Keys for Server {
                 None => return Out::err(outcome::NOT_READY),
             }
         } else if !crate::entropy::fill_kernel(&mut secret) {
+            secure_zero(&mut secret);
             return Out::err(outcome::NOT_READY);
         }
-        self.put(&who, policy, &name, &mut secret)
+        self.put(&who, policy, &name, &mut secret, 0)
     }
 
-    /// In order: the right (`WRITE`); the policy (volatile, unnamed) and the
-    /// caller's identity; the table.
+    /// The secret is stored volatile and unnamed. A non-volatile policy is `BAD_ARGUMENT`.
     fn import(&mut self, policy: wire::Policy, secret: [u64; BLOCK_WORDS]) -> Out<u32> {
         if let Err(e) = self.0.gate::<u32>(CapPerms::WRITE) {
             return e;
@@ -651,13 +519,10 @@ impl azos_devif::Keys for Server {
         let mut words = secret;
         let mut bytes: [u8; ks::KEY_LEN] = bytes_of(&words);
         secure_zero(&mut words);
-        self.put(&who, policy, &[0; ks::NAME_LEN], &mut bytes)
+        self.put(&who, policy, &[0; ks::NAME_LEN], &mut bytes, 0)
     }
 
-    /// In order: the right (`WRITE`); the policy; the parent (a refusal is
-    /// the parent's `key-use` record); the child's policy against the parent's
-    /// (a request outside it is `BAD_ARGUMENT` and not a use of the parent);
-    /// the table.
+    /// A child outside the parent's policy is `BAD_ARGUMENT` and is not a use of the parent. A refusal of the parent is that parent's `key-use` record.
     fn derive(&mut self, parent: u32, label: [u64; NAME_WORDS], policy: wire::Policy) -> Out<u32> {
         if let Err(e) = self.0.gate::<u32>(CapPerms::WRITE) {
             return e;
@@ -670,23 +535,16 @@ impl azos_devif::Keys for Server {
         if !bindable(&who, &req) {
             return Out::err(outcome::NOT_READY);
         }
-        // Look first, without charging a use: a request the parent's policy
-        // does not allow must not cost the parent a use.
-        let (peek, left) = {
-            let mut s = STORE.lock();
-            let left = s.remaining_s(parent, now_s());
-            (s.admit(&who, now_s(), parent, ks::purpose::DERIVE, false), left)
-        };
+        let now = now_s();
+        let peek = STORE.lock().admit(&who, now, parent, ks::purpose::DERIVE, false);
         let child = match peek {
-            Ok(a) => match ks::child_policy(&a.policy, left.unwrap_or(0), &req) {
+            Ok(a) => match ks::child_policy(&a.policy, a.expires_s.saturating_sub(now), &req) {
                 Some(c) => Some(c),
                 None => return Out::err(outcome::BAD_ARGUMENT),
             },
-            // Not served: the counted look below refuses, and records why.
+            // Let the counted admission record the refusal.
             Err(_) => None,
         };
-        // Charge and record it for real; this is also where a refusal (owner,
-        // expiry, purpose, uses) answers and is recorded.
         let adm = match self.admit::<u32>(&who, parent, Op::Derive, ks::purpose::DERIVE, true) {
             Ok(a) => a,
             Err(e) => return e,
@@ -694,11 +552,10 @@ impl azos_devif::Keys for Server {
         let Some(child) = child else { return Out::err(outcome::BAD_ARGUMENT) };
         let label: [u8; ks::NAME_LEN] = bytes_of(&label);
         let mut secret = ks::derive_child(adm.secret(), &label, child.purpose);
-        self.put(&who, child, &[0; ks::NAME_LEN], &mut secret)
+        self.put(&who, child, &[0; ks::NAME_LEN], &mut secret, adm.expires_s)
     }
 
-    /// In order: the right (`READ`); the key (a `SIGN` key; taking the public
-    /// part is no use of the secret and is not charged).
+    /// Public half of a `SIGN` key. Not a use of the secret, and not charged.
     fn public(&mut self, key: u32) -> Out<[u64; BLOCK_WORDS]> {
         if let Err(e) = self.0.gate::<[u64; BLOCK_WORDS]>(CapPerms::READ) {
             return e;
@@ -713,9 +570,7 @@ impl azos_devif::Keys for Server {
         }
     }
 
-    /// In order: the right (`READ`); the length; the message, out of the
-    /// caller's buffer (a bad buffer costs the key nothing); the key (a `SIGN`
-    /// key); the signature, computed with no lock held, into the buffer.
+    /// Copy the message out before the key is looked at. A bad buffer costs the key nothing.
     fn sign(&mut self, key: u32, buf: WireCap<KeyBuf>, len: u32) -> Out<u32> {
         if let Err(e) = self.0.gate::<u32>(CapPerms::READ) {
             return e;
@@ -728,24 +583,12 @@ impl azos_devif::Keys for Server {
             Err(e) => return e,
         };
         let mut msg = [0u8; SIGN_MSG_MAX];
-        if let Err(code) = self.read_message(buf.raw(), &mut msg[..len as usize]) {
+        if let Err(code) = self.read_message(buf.raw(), 0, &mut msg[..len as usize]) {
             return Out::err(code);
         }
-        let adm = match self.admit::<u32>(&who, key, Op::Sign, ks::purpose::SIGN, true) {
-            Ok(a) => a,
-            Err(e) => return e,
-        };
-        let mut sig = ks::sign(adm.secret(), &msg[..len as usize]);
-        drop(adm);
-        let wrote = self.write_signature(buf.raw(), &sig);
-        secure_zero(&mut sig);
-        match wrote {
-            Ok(()) => Out::ok(SIG_BYTES as u32),
-            Err(_) => Out::err(outcome::FAULT),
-        }
+        self.sign_into(&who, key, buf.raw(), &msg[..len as usize])
     }
 
-    /// In order: the right (`READ`); the key (a `SEAL` key).
     fn seal(&mut self, key: u32, data: [u64; BLOCK_WORDS]) -> Out<[u64; SEALED_WORDS]> {
         if let Err(e) = self.0.gate::<[u64; SEALED_WORDS]>(CapPerms::READ) {
             return e;
@@ -764,8 +607,7 @@ impl azos_devif::Keys for Server {
         Out::ok(words_of(&blob))
     }
 
-    /// In order: the right (`READ`); the key (a `SEAL` key); the block (one
-    /// that does not open under it is `BAD_ARGUMENT`, and the use was counted).
+    /// Open under a `SEAL` key. A block that does not open is `BAD_ARGUMENT`, and the use was counted.
     fn unseal(&mut self, key: u32, sealed: [u64; SEALED_WORDS]) -> Out<[u64; BLOCK_WORDS]> {
         if let Err(e) = self.0.gate::<[u64; BLOCK_WORDS]>(CapPerms::READ) {
             return e;
@@ -789,8 +631,7 @@ impl azos_devif::Keys for Server {
         }
     }
 
-    /// In order: the right (`EXEC`); the wrapping key (a `WRAP` key); the
-    /// target (a `wrappable` key), whose purpose is the block's associated data.
+    /// Wrap a `wrappable` key under a `WRAP` key. The target's purpose is the block's associated data.
     fn wrap(&mut self, key: u32, target: u32) -> Out<[u64; SEALED_WORDS]> {
         if let Err(e) = self.0.gate::<[u64; SEALED_WORDS]>(CapPerms::EXEC) {
             return e;
@@ -811,11 +652,8 @@ impl azos_devif::Keys for Server {
         Out::ok(words_of(&blob))
     }
 
-    /// In order: the right (`WRITE`); the wrapping key (a `WRAP` key); the
-    /// block, which must open under it for one of the four purposes (the
-    /// purpose it was wrapped with is the one that opens it); the table. The
-    /// new key is the owner's, volatile, not wrappable, and lives as long as
-    /// the wrapping key has left.
+    /// Unwrap under a `WRAP` key. The purpose it was wrapped with is the one that opens it.
+    /// The new key is the owner's, volatile, not wrappable, and lives as long as the wrapping key has left.
     fn unwrap(&mut self, key: u32, sealed: [u64; SEALED_WORDS]) -> Out<u32> {
         if let Err(e) = self.0.gate::<u32>(CapPerms::WRITE) {
             return e;
@@ -824,7 +662,6 @@ impl azos_devif::Keys for Server {
             Ok(w) => w,
             Err(e) => return e,
         };
-        let left = STORE.lock().remaining_s(key, now_s());
         let wrapping = match self.admit::<u32>(&who, key, Op::Wrap, ks::purpose::WRAP, true) {
             Ok(a) => a,
             Err(e) => return e,
@@ -838,18 +675,15 @@ impl azos_devif::Keys for Server {
                     backend: Backend::Volatile,
                     wrappable: false,
                     max_uses: 0,
-                    ttl_s: left.unwrap_or(0).min(u64::from(u32::MAX)) as u32,
+                    ttl_s: wrapping.expires_s.saturating_sub(now_s()).min(u64::from(u32::MAX)) as u32,
                 };
-                return self.put(&who, policy, &[0; ks::NAME_LEN], &mut secret);
+                return self.put(&who, policy, &[0; ks::NAME_LEN], &mut secret, wrapping.expires_s);
             }
         }
         Out::err(outcome::BAD_ARGUMENT)
     }
 
-    /// In order: the right (`WRITE` of the capability, containment aside);
-    /// the key (its owner's, and its image's when bound). Destroying is not
-    /// an op the system's containment stops: letting go of a secret is
-    /// always safe.
+    /// The key must be its owner's, and its image's when bound. Containment does not stop this: letting go of a secret is always safe.
     fn destroy(&mut self, key: u32) -> Out<()> {
         if !self.0.holds(CapPerms::WRITE) {
             self.0.deny(CapPerms::WRITE);
@@ -870,12 +704,8 @@ impl azos_devif::Keys for Server {
         }
     }
 
-    /// In order: the right (`EXEC`, containment aside: letting a person in is
-    /// not a new secret); the caller's Domain, which the grant is armed on; the
-    /// name; the account (the row of the signed topology, or none); the lock;
-    /// the board's root; the verifier, always computed, for a name the
-    /// topology does not list too; the comparison against every key of the row,
-    /// in constant time; the count, the grant and the record.
+    /// Check the credential against the signed topology's row. Containment does not apply: letting a person in is not a new secret.
+    /// The verifier always runs, including for an unlisted name, and the key comparison is constant time. A success arms the caller's Domain grant.
     fn login(&mut self, user: [u64; NAME_WORDS], credential: [u64; BLOCK_WORDS]) -> Out<u32> {
         if !self.0.holds(CapPerms::EXEC) {
             self.0.deny(CapPerms::EXEC);
@@ -884,36 +714,80 @@ impl azos_devif::Keys for Server {
         let mut words = credential;
         let mut cred: [u8; ks::KEY_LEN] = bytes_of(&words);
         secure_zero(&mut words);
-        // `None`: no topology is loaded. That is not "nobody is enrolled" (a
-        // loaded topology with no `[login.NAME]` row): the kernel cannot tell
-        // an open console from a table it never read.
-        let rows = azos_topology::get().map(|t| t.logins());
+        let rows = login_rows();
         let r = login_in(rows, self.0.tid, &user, &cred);
         secure_zero(&mut cred);
         r
     }
 
-    /// In order: the right (`WRITE`); the kind and the reason (one a key login
-    /// can have, or a key exchange or request refusal's); the name; the record,
-    /// which names the user's row; the key session, for an admitted login.
+    /// Record a key login, or a refused key exchange or request. The record names the user's row. An admitted login opens the key session.
     fn login_report(&mut self, kind: u32, admitted: u32, attempt: u32, reason: u32, user: [u64; NAME_WORDS]) -> Out<()> {
         if !self.0.holds(CapPerms::WRITE) {
             self.0.deny(CapPerms::WRITE);
             return Out::err(outcome::DENIED);
         }
-        let rows = azos_topology::get().map(|t| t.logins());
+        let rows = login_rows();
         report_in(rows, self.0.tid, kind, admitted != 0, attempt, u64::from(reason), &user)
     }
 
-    /// In order: the right (`WRITE`); the name; the open key session of this
-    /// task and user; the Domain's grant.
+    /// Arm the Domain grant for the open key session of this task and user.
     fn login_grant(&mut self, user: [u64; NAME_WORDS]) -> Out<u32> {
         if !self.0.holds(CapPerms::WRITE) {
             self.0.deny(CapPerms::WRITE);
             return Out::err(outcome::DENIED);
         }
-        let rows = azos_topology::get().map(|t| t.logins());
+        let rows = login_rows();
         grant_in(rows, self.0.tid, &user)
+    }
+
+    /// Copy the proof out of the buffer, then check it against the signed login rows.
+    fn login_prove(&mut self, buf: WireCap<KeyBuf>, user: [u64; NAME_WORDS]) -> Out<()> {
+        if !self.0.holds(CapPerms::WRITE) {
+            self.0.deny(CapPerms::WRITE);
+            return Out::err(outcome::DENIED);
+        }
+        let mut proof = [0u8; wire::PROOF_BYTES];
+        if let Err(code) = self.read_message(buf.raw(), 0, &mut proof) {
+            crate::login_proof::discard_proof(self.0.tid);
+            return Out::err(code);
+        }
+        let rows = login_rows();
+        crate::login_proof::prove_in(rows, self.0.tid, &user, &proof)
+    }
+
+    fn kex_cookie(&mut self) -> Out<[u64; 2]> {
+        if !self.0.holds(CapPerms::WRITE) {
+            self.0.deny(CapPerms::WRITE);
+            return Out::err(outcome::DENIED);
+        }
+        match crate::login_proof::issue_cookie(self.0.tid) {
+            Ok(c) => Out::ok(words_of(&c)),
+            Err(code) => Out::err(code),
+        }
+    }
+
+    /// The kernel hashes the exchange itself, so the session id it witnesses is the hash it signed.
+    fn sign_kex(&mut self, key: u32, buf: WireCap<KeyBuf>, len: u32) -> Out<u32> {
+        if let Err(e) = self.0.gate::<u32>(CapPerms::READ) {
+            return e;
+        }
+        if len == 0 || len as usize > wire::KEX_INPUT_MAX {
+            return Out::err(outcome::BAD_ARGUMENT);
+        }
+        let who = match self.who::<u32>() {
+            Ok(w) => w,
+            Err(e) => return e,
+        };
+        let tid = self.0.tid;
+        let h = match crate::login_proof::kex_hash(tid, len as usize, |off, out| self.read_message(buf.raw(), off, out)) {
+            Ok(h) => h,
+            Err(code) => return Out::err(code),
+        };
+        let signed = self.sign_into(&who, key, buf.raw(), &h);
+        if signed.is_ok() {
+            crate::login_proof::witness(tid, h);
+        }
+        signed
     }
 
     fn login_drop(&mut self, end_session: u32) -> Out<()> {
@@ -926,11 +800,9 @@ impl azos_devif::Keys for Server {
     }
 }
 
-/// The body of [`Keys::login_report`](azos_devif::Keys::login_report) once the
-/// right is known, against the accounts `rows` (the signed topology's, or a
-/// test's).
+/// The caller checks the reporting right before consulting the signed login rows.
 pub(crate) fn report_in(
-    rows: Option<&[azos_topology::LoginSpec<'_>]>,
+    rows: LoginRows<'_>,
     tid: u32,
     kind: u32,
     admitted: bool,
@@ -938,7 +810,7 @@ pub(crate) fn report_in(
     reason: u64,
     user: &[u64; NAME_WORDS],
 ) -> Out<()> {
-    use azos_devif::keys::report_kind;
+    use wire::report_kind;
     let method = match kind {
         report_kind::KEY => LOGIN_METHOD_KEY,
         report_kind::KEX => LOGIN_METHOD_SSH_KEX,
@@ -952,17 +824,12 @@ pub(crate) fn report_in(
     {
         return Out::err(outcome::BAD_ARGUMENT);
     }
-    // A name that is no login name (a client typed it) is about nobody: the
-    // refusal is recorded all the same, with no row.
     let owner = name_row(rows, user).unwrap_or(0);
     let verdict = if admitted { Verdict::Admit } else { Verdict::Refuse };
-    // A login admitted for a name the table does not list is the server's
-    // mistake or a table that changed under it: refused, and recorded as the
-    // refusal it is.
-    let unlisted = admitted && owner == 0;
+    // The server's word is not enough: an admission needs the kernel's own check of the client's signature, for a user the current signed table lists.
+    let unlisted = admitted && (owner == 0 || !crate::login_proof::take(tid, owner));
     let (verdict, reason) = if unlisted { (Verdict::Refuse, LOGIN_WRONG) } else { (verdict, reason) };
-    // The rate cap's share is the caller's root Domain's (`NONE` for a task
-    // already gone, which no live Domain is).
+    // The rate cap's share is the caller's root Domain (`NONE` for a task already gone, which no live Domain is).
     let domain = azos_sched::idx_for_tid(tid)
         .map_or(azos_sched::domain::NONE, |i| azos_sched::domain::root_of(azos_sched::task_domain(i)));
     azos_decision::record_keyed_with(Rule::Login, verdict, tid, domain, [method, u64::from(attempt), reason], owner);
@@ -971,20 +838,21 @@ pub(crate) fn report_in(
     }
     if admitted && !cfg!(feature = "login-session-canary") {
         let dom = azos_sched::idx_for_tid(tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain);
-        *KEY_SESSION.lock() = Some((tid, dom, owner));
+        if !crate::login_proof::open_session(tid, dom, owner) {
+            return Out::err(outcome::BUSY);
+        }
     }
     Out::ok(())
 }
 
-/// The body of [`Keys::login_grant`](azos_devif::Keys::login_grant) once the
-/// right is known.
-pub(crate) fn grant_in(rows: Option<&[azos_topology::LoginSpec<'_>]>, tid: u32, user: &[u64; NAME_WORDS]) -> Out<u32> {
+/// The caller checks the grant right before looking up the session.
+pub(crate) fn grant_in(rows: LoginRows<'_>, tid: u32, user: &[u64; NAME_WORDS]) -> Out<u32> {
     let Some(owner) = name_row(rows, user) else { return Out::err(outcome::BAD_ARGUMENT) };
-    let open = *KEY_SESSION.lock();
+    let open = crate::login_proof::session(tid);
     let Some(dom) = azos_sched::idx_for_tid(tid).map(azos_sched::task_domain) else {
         return Out::err(outcome::NOT_READY);
     };
-    let session_ok = matches!(open, Some((t, d, o)) if t == tid && d == dom && o == owner && owner != 0)
+    let session_ok = matches!(open, Some((d, o)) if d == dom && o == owner && owner != 0)
         || cfg!(feature = "login-session-canary");
     if !session_ok {
         return Out::err(outcome::DENIED);
@@ -993,25 +861,23 @@ pub(crate) fn grant_in(rows: Option<&[azos_topology::LoginSpec<'_>]>, tid: u32, 
     if azos_sched::domain::arm_login_grant(dom, owner, until) { Out::ok(owner) } else { Out::err(outcome::NOT_READY) }
 }
 
-/// The body of [`Keys::login_drop`](azos_devif::Keys::login_drop): the grant of
-/// `tid`'s Domain, and with `end_session` the key session if it is `tid`'s.
+/// [`Keys::login_drop`](azos_devif::Keys::login_drop): the grant of `tid`'s Domain, and with `end_session` the key session if it is `tid`'s.
 pub(crate) fn drop_in(tid: u32, end_session: bool) {
     let _ = take_login_grant(tid);
     if !end_session {
         return;
     }
-    let mut s = KEY_SESSION.lock();
-    if matches!(*s, Some((t, _, _)) if t == tid) {
-        *s = None;
-    }
+    crate::login_proof::end_task(tid);
 }
 
-/// The body of [`Keys::login`](azos_devif::Keys::login) once the right is
-/// known, against the accounts `rows` (the signed topology's, or a test's;
-/// `None`: no topology is loaded and the call is `NOT_READY`, recorded); the
-/// credential's copy is the caller's to wipe.
+/// The task is gone: its exchange, proof and key session go with it.
+pub fn login_task_exit(tid: u32) {
+    crate::login_proof::end_task(tid);
+}
+
+/// The caller checks the login right and wipes its credential copy. Missing topology fails closed.
 pub(crate) fn login_in(
-    rows: Option<&[azos_topology::LoginSpec<'_>]>,
+    rows: LoginRows<'_>,
     tid: u32,
     user: &[u64; NAME_WORDS],
     cred: &[u8; ks::KEY_LEN],
@@ -1021,8 +887,7 @@ pub(crate) fn login_in(
     };
     let name: [u8; ks::NAME_LEN] = bytes_of(user);
     let len = name.iter().position(|&b| b == 0).unwrap_or(LOGIN_NAME_MAX);
-    // Padded with NULs and nothing else after the name; a name the rows could
-    // not carry is no name.
+    // Padded with NULs and nothing else after the name. A name the rows could not carry is no name.
     if name[len..].iter().any(|&b| b != 0) || !login_name_ok(&name[..len]) {
         return Out::err(outcome::BAD_ARGUMENT);
     }
@@ -1039,7 +904,8 @@ pub(crate) fn login_in(
     }
     let found = (len != 0).then(|| rows.iter().position(|l| l.name.as_bytes() == &name[..len])).flatten();
     let slot = found.unwrap_or(UNKNOWN);
-    {
+    let root = root_for(Backend::Boot);
+    let (root, fails) = {
         let mut t = TRIES.lock();
         let e = &mut t[slot];
         if e.locked_until_s != 0 && now >= e.locked_until_s {
@@ -1051,13 +917,18 @@ pub(crate) fn login_in(
             record_login(Verdict::Refuse, 0, fails, LOGIN_LOCKED);
             return Out::err(outcome::DENIED);
         }
-    }
-    let Some(root) = root_for(Backend::Boot) else {
-        record_login(Verdict::Refuse, 0, 0, LOGIN_NO_ROOT);
-        return Out::err(outcome::NOT_READY);
+        let Some(root) = root else {
+            drop(t);
+            record_login(Verdict::Refuse, 0, 0, LOGIN_NO_ROOT);
+            return Out::err(outcome::NOT_READY);
+        };
+        e.fails = e.fails.saturating_add(1);
+        if e.fails as usize >= azos_limits::LOGIN_MAX_FAILURES {
+            e.locked_until_s = now + azos_limits::LOGIN_LOCKOUT_S as u64;
+        }
+        (root, e.fails)
     };
-    // The account's root is its row's place in the signed topology plus one; a
-    // name nobody listed is checked as the root no row has, against no key.
+    // The account's root is its row's place in the signed topology plus one. A name nobody listed is checked as the root no row has, against no key.
     let owner = found.map_or(u32::MAX, |i| i as u32 + 1);
     let none: &[[u8; 32]] = &[];
     let keys = found.map_or(none, |i| rows[i].keys());
@@ -1069,27 +940,16 @@ pub(crate) fn login_in(
             good |= azos_crypto::ct::ct_eq(k, p);
         }
     }
-    let mut t = TRIES.lock();
-    let e = &mut t[slot];
     if good && found.is_some() {
-        let before = e.fails;
-        *e = NO_TRIES;
-        drop(t);
+        TRIES.lock()[slot] = NO_TRIES;
         let armed = azos_sched::domain::arm_login_grant(dom, owner, now + azos_limits::LOGIN_GRANT_TTL_S as u64);
-        record_login(Verdict::Admit, owner, before, LOGIN_ADMITTED);
+        record_login(Verdict::Admit, owner, fails - 1, LOGIN_ADMITTED);
         return if armed { Out::ok(owner) } else { Out::err(outcome::NOT_READY) };
     }
-    e.fails = e.fails.saturating_add(1);
-    if e.fails as usize >= azos_limits::LOGIN_MAX_FAILURES {
-        e.locked_until_s = now + azos_limits::LOGIN_LOCKOUT_S as u64;
-    }
-    let fails = e.fails;
-    drop(t);
     record_login(Verdict::Refuse, 0, fails, LOGIN_WRONG);
     Out::err(outcome::DENIED)
 }
 
-/// The root bytes the kernel holds for `backend`: none for a vaulted root.
 #[cfg(test)]
 pub fn __root_bytes_in_kernel(backend: Backend) -> Option<[u8; ks::KEY_LEN]> {
     match (*ROOTS.lock())[backend.root_index()?] {
@@ -1098,8 +958,6 @@ pub fn __root_bytes_in_kernel(backend: Backend) -> Option<[u8; ks::KEY_LEN]> {
     }
 }
 
-/// Back to "no keys, no roots". Test-only: a host test that made keys must not
-/// leave them for the next.
 #[cfg(test)]
 pub fn __keys_clear_for_tests() {
     *STORE.lock() = Keystore::new(PER_OWNER);
@@ -1109,7 +967,5 @@ pub fn __keys_clear_for_tests() {
     WINDOW_S.store(u64::MAX, Ordering::Relaxed);
     WINDOW_N.store(0, Ordering::Relaxed);
     *TRIES.lock() = [NO_TRIES; UNKNOWN + 1];
+    crate::login_proof::clear();
 }
-
-// Host tests live in `tests/host/syscall-tests/src/keys_guards.rs`, for the
-// reason `link_key.rs` gives at its foot.

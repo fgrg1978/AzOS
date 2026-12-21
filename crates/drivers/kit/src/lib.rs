@@ -1,34 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What a driver reaches the machine through, as the traits the driver is
-//! written over: [`Mmio`] (a block of device registers), [`PortIo`] (x86 port
-//! space), [`I2cDev`] (one device on an I2C bus), [`Ticks`] (the time a
-//! bounded wait is measured in), [`Irq`] (its interrupt), [`Dma`] (memory the
-//! device reaches) and [`PciConfig`] (its PCI function's configuration space).
-//!
-//! The traits are pure and always present. An implementation exists only where
-//! the machine has the thing: [`Window`] (feature `window`) is the one
-//! [`Mmio`] over `azos_arch_api::mmio`, for the kernel's identity map and for a
-//! ring-3 mapping alike (the kernel's drivers use it today; the one ring-3 user
-//! of the kit, `buzz_drv`, uses [`PortIo`]); a port space has an implementer on
-//! x86_64 only, the kernel's and the ring-3 host's own adapters over the grants
-//! they hold.
-//! A driver generic over the traits compiles and is host-tested on every ISA;
-//! with the implementation inlined it is the same code as one that spelled
-//! the access out.
-//!
-//! The interrupt, DMA and configuration traits have one implementer per
-//! host, kept with the mechanism it is over: the kernel's in
-//! `azos_drv_base::kit_irq`, `azos_drv_virtio::virtio::kit_dma` and
-//! `azos_pci::Function`, ring 3's in [`ring3`] (feature `ring3`).
-//! A driver built as a native module (`.az`) gets the ring-3 backend
-//! (feature `az-module`, [`module`]): the same traits over the kit's imported
-//! functions ([`az`], the module's whole import surface).
-//!
-//! The fakes (feature `fake`) are what `tests/host` drives a driver through: a
-//! register file backed by an array, a port space with scripted reads, a clock
-//! that moves on each read. All of them log every access, so a test asserts
-//! the register sequence a driver produced, not only its result.
+//! Traits a driver uses to reach the machine: [`Mmio`], [`PortIo`], [`I2cDev`], [`Ticks`], [`Irq`], [`Dma`], [`PciConfig`]. Always compiled in.
+//! An impl exists only where the machine has the hardware. With `fake`, every access is logged so a test can check the register sequence.
 
 #![no_std]
 
@@ -55,7 +28,6 @@ mod window;
 #[cfg(feature = "window")]
 pub use window::Window;
 
-/// How many bytes one register access moves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Width {
     W8,
@@ -88,18 +60,14 @@ macro_rules! typed_accessors {
     )*};
 }
 
-/// A block of device registers: `off` is the byte offset from the block's
-/// base, aligned to the access width. An implementer provides the two
-/// accesses; every `read*`/`write*` is exactly one access of that width, so a
-/// driver that means a 32-bit register never reads it as four bytes, and with
-/// the width a constant the match inside `load`/`store` folds away.
+/// Device register block. `off` is a byte offset from the base, aligned to the access width.
+/// Each `read*` or `write*` is a single access of that width.
 pub trait Mmio {
-    /// One read of `w` bytes at `off`, zero-extended.
+    /// Read `w` bytes at `off` and zero-extend.
     fn load(&self, off: usize, w: Width) -> u64;
-    /// One write of the low `w` bytes of `v` at `off`.
+    /// Write the low `w` bytes of `v` at `off`, as one access.
     fn store(&self, off: usize, w: Width, v: u64);
-    /// The address the block is mapped at: what the DMA registry names the
-    /// device by. A fake has the address its test gives it.
+    /// Mapped base. The DMA registry names the device by this.
     fn base(&self) -> usize;
 
     typed_accessors! {
@@ -109,14 +77,11 @@ pub trait Mmio {
         u64, read64, write64, W64;
     }
 
-    /// A 64-bit register as two 32-bit accesses, low half first: how a
-    /// device that defines its 64-bit fields that way (virtio-pci's common
-    /// configuration) must be read.
+    /// Two 32-bit accesses, low half first. Virtio-pci common config requires that order.
     #[inline(always)]
     fn read64_lo_hi(&self, off: usize) -> u64 {
         self.read32(off) as u64 | (self.read32(off + 4) as u64) << 32
     }
-    /// The write of [`Mmio::read64_lo_hi`].
     #[inline(always)]
     fn write64_lo_hi(&self, off: usize, v: u64) {
         self.write32(off, v as u32);
@@ -139,7 +104,7 @@ impl<T: Mmio + ?Sized> Mmio for &T {
     }
 }
 
-/// The x86 I/O port space. Other ISAs have no port space and no implementer.
+/// x86 port I/O. Other ISAs have no port space, and no impl.
 pub trait PortIo {
     fn inb(&self, port: u16) -> u8;
     fn outb(&self, port: u16, v: u8);
@@ -156,36 +121,34 @@ impl<T: PortIo + ?Sized> PortIo for &T {
     }
 }
 
-/// One device on an I2C bus, by register-form transfers.
+/// One device on an I2C bus. Transfers use the register form.
 pub trait I2cDev {
-    /// Write `data` (register address first). `true` when it was accepted.
+    /// `data` starts with the register address. `true` if the device accepted it.
     fn write(&mut self, data: &[u8]) -> bool;
-    /// Read `buf.len()` bytes from `reg`. `true` only for a whole transfer.
+    /// `buf.len()` bytes from `reg`. `true` only when the whole transfer completes.
     fn read(&mut self, reg: u8, buf: &mut [u8]) -> bool;
 }
 
-/// A monotonic clock a driver bounds its waits by.
+/// Monotonic clock a driver uses to bound a wait.
 pub trait Ticks {
-    /// The count now. Never goes back; wraps after 2^64 ticks.
+    /// Current count. It never goes backwards, and it wraps after 2^64 ticks.
     fn now(&self) -> u64;
-    /// Ticks per second.
+    /// Tick rate, in hertz.
     fn freq_hz(&self) -> u64;
 
-    /// The count in microseconds.
+    /// Current count, in microseconds.
     fn now_us(&self) -> u64 {
         let (t, f) = (self.now(), self.freq_hz());
         (t / f) * 1_000_000 + (t % f) * 1_000_000 / f
     }
 
-    /// `us` microseconds in ticks, rounded up, saturating.
+    /// Ticks covering `us` microseconds. Rounds up, then saturates.
     fn ticks_for_us(&self, us: u64) -> u64 {
         (us as u128 * self.freq_hz() as u128).div_ceil(1_000_000).min(u64::MAX as u128) as u64
     }
 
-    /// Poll `done` until it is true or `us` microseconds have passed. `done` is
-    /// polled at least once, and once more after the deadline, so a wait that
-    /// is descheduled past its bound still sees an event that happened inside
-    /// it. True when `done` was seen.
+    /// True if `done` returns true. Tried at least once, then once more after the deadline.
+    /// The extra poll covers a deschedule that runs past the bound.
     fn wait_us(&self, us: u64, mut done: impl FnMut() -> bool) -> bool {
         let start = self.now();
         let span = self.ticks_for_us(us);

@@ -1,55 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Where `pkgd` keeps what it stages, and the order it writes it in.
-//!
-//! The installer library names its files under `/fat/PKG` (`STAGE_DIR`, the
-//! journal, a staged package `XXXXXXXX.PKG`). The topology declares a native
-//! volume at [`STAGE_MOUNT`] (a `[volume.NAME]` row, `azvol`), and the staged
-//! packages and the journal live there: this file maps the library's paths
-//! onto it, and keeps the ones that must stay on the boot volume where they
-//! are. With no such mount the library's paths are used as they are, on FAT32,
-//! for everything but the packages: the kernel applies what is staged at boot
-//! from the native volume only (`kernel/src/boot/pkg_apply.rs`; it needs the
-//! snapshots and the atomic group of that volume), so `/fat/PKG` is not a place
-//! to stage one (`dir_exists` says it is not) and an install without the
-//! volume is refused, not staged where nothing would ever apply it.
-//!
-//! * `/fat/PKG/SYS_A` and `/fat/PKG/SYS_B` (a whole-system update's slot
-//!   directories) stay on the boot volume: the kernel-side switch reads them
-//!   there, as part of the boot (`crates/core/ota/src/update.rs`, `set_dir`).
-//! * Everything else under `/fat/PKG` (staged application packages, the
-//!   journal) goes to `/pkg`.
-//! * `/fat/CAPS.TOM` and the other files the installer reads from the boot
-//!   volume are not under `/fat/PKG` and are not touched.
-//!
-//! # The order, which is the atomicity
-//!
-//! The volume commits only when asked (`fsync`), and everything written
-//! between two commits becomes durable together or not at all (see
-//! `crates/fs/src/azvol/mount.rs`). The installer writes a staged file
-//! (`write_file`: open, write, close, no `fsync`) and then appends the
-//! decision to the journal (`append`: open, write, **`fsync`**, close). The
-//! journal append is the commit point of the one transaction, so a power cut
-//! leaves both the staged package and its journal record, or neither; a
-//! removal is the same with the unlink first. Staging an update's files, one
-//! after another, ends with its journal append the same way.
-//!
-//! That holds whoever else has write rights on the mount, because the mount
-//! fences the transaction (`azvol/mount.rs`, "who may make it so"): it belongs
-//! to the task whose write opened it, which is the installer. Another task's
-//! change answers `Busy` while it is open, and another task's `fsync` or
-//! `sync` answers `Busy` and commits nothing, so the package cannot be made
-//! durable without its journal record by a commit that is not the
-//! installer's. If the installer exits mid-install, the next task to touch the
-//! volume (the restarted installer) finds it as the last commit left it.
-//! `pkgd` never renames on the volume (a rename is a commit point for its
-//! caller).
-//!
-//! This file is the installer's volume, minus the two things that need ring 3:
-//! the file calls ([`Files`], implemented over libsys by `main.rs`) and the
-//! shared-memory and OTA calls ([`Platform`]). `tests/host/pkg-tests` compiles
-//! it unchanged over the real azvol engine and runs the installer's own
-//! library on top, cutting power at every device write of an install.
+//! Application packages require the native staging volume. Without it, the journal stays on the boot volume.
+//! The kernel reads `SYS_A` and `SYS_B` from the boot volume in either case.
+//! On the native volume, the journal append's `fsync` commits the staged package and its record together.
+//! Another task's `fsync` returns `Busy` while the installer owns the open transaction.
 
 use azos_idl::Cap;
 use azos_common::envelope::OtaOp;
@@ -82,8 +36,7 @@ pub enum Unlinked {
     Failed,
 }
 
-/// The file calls the installer makes on the volume. Paths are plain bytes
-/// (no NUL), absolute; handles are the kernel's `u32`.
+/// Paths are absolute bytes with no NUL. Handles are the kernel's `u32`.
 pub trait Files {
     fn open(&mut self, path: &[u8], flags: OpenFlags) -> Option<u32>;
     fn read(&mut self, h: u32, buf: &mut [u8]) -> Result<usize, ()>;
@@ -96,25 +49,21 @@ pub trait Files {
     /// Is there a file or directory at `path`?
     fn exists(&mut self, path: &[u8]) -> bool;
     fn mkdir(&mut self, path: &[u8]) -> bool;
-    /// The `index`-th entry of `dir` as the volume lists it: its name into
-    /// `name`, its length. A FAT32 subdirectory lists `.` and `..` first (the
-    /// kernel's `readdir` returns them); [`Paths`] leaves them out of the
-    /// installer's view.
+    /// Entry `index`: name and length. FAT32 lists `.` and `..` first; [`Paths`] skips them.
     fn entry(&mut self, dir: &[u8], index: usize, name: &mut [u8; NAME_BUF]) -> Option<usize>;
 }
 
-/// What the volume needs of the machine besides files: the client's memory
-/// objects, the OTA endpoint and the clock.
+/// Memory, OTA and clock calls beside the files.
 pub trait Platform {
     type Bundle: Source;
     fn read_package(&mut self, cap: Cap<PkgMem>, len: usize, buf: &mut [u8]) -> Result<usize, VolErr>;
     fn open_bundle(&mut self, cap: Cap<PkgMem>, len: usize) -> Result<Self::Bundle, VolErr>;
     fn boot_slots(&mut self) -> Option<(u8, u8)>;
     fn now_ns(&mut self) -> u64;
+    fn wall_secs(&mut self) -> u32;
 }
 
-/// The installer's paths on the files: the mapping and the file-level
-/// operations the library asks for. Also the volume's [`Store`] (a reader).
+/// Library paths mapped onto the volume, plus the [`Store`] reader.
 #[derive(Clone)]
 pub struct Paths<F> {
     files: F,
@@ -128,8 +77,7 @@ fn under(path: &[u8], root: &[u8]) -> bool {
 }
 
 impl<F: Files> Paths<F> {
-    /// The installer's volume over `files`: on the native volume if one is
-    /// mounted at [`STAGE_MOUNT`], on the boot volume otherwise.
+    /// Detect [`STAGE_MOUNT`] to select the path mapping.
     pub fn new(mut files: F) -> Self {
         let volume = files.exists(STAGE_MOUNT);
         Paths { files, volume }
@@ -140,8 +88,7 @@ impl<F: Files> Paths<F> {
         self.volume
     }
 
-    /// The path the library's `path` is stored at, in `out`. `None` when it
-    /// does not fit.
+    /// Return the stored path, borrowing `out` for remapped paths. `None` if the result exceeds [`PATH_MAX`].
     fn route<'a>(&self, path: &'a [u8], out: &'a mut [u8; PATH_MAX]) -> Option<&'a [u8]> {
         if self.volume && under(path, LIBRARY_ROOT) && !BOOT_SETS.iter().any(|s| under(path, s)) {
             let rest = &path[LIBRARY_ROOT.len()..];
@@ -162,7 +109,11 @@ impl<F: Files> Paths<F> {
     fn open(&mut self, path: &[u8], flags: OpenFlags) -> Result<u32, VolErr> {
         let mut buf = [0u8; PATH_MAX];
         let p = self.route(path, &mut buf).ok_or(VolErr::Io)?;
-        self.files.open(p, flags).ok_or(VolErr::Missing)
+        match self.files.open(p, flags) {
+            Some(h) => Ok(h),
+            None if self.files.exists(p) => Err(VolErr::Io),
+            None => Err(VolErr::Missing),
+        }
     }
 
     fn write_all(&mut self, h: u32, data: &[u8]) -> Result<(), VolErr> {
@@ -195,9 +146,7 @@ impl<F: Files> Paths<F> {
         }
     }
 
-    /// Create or replace the file at `path` with `data`. **Not durable on
-    /// return**: it joins the volume's open transaction, which the next
-    /// [`append`](Self::append) commits.
+    /// Create or replace `path` with `data`. On the native volume this joins the open transaction.
     pub fn write_file(&mut self, path: &[u8], data: &[u8]) -> Result<(), VolErr> {
         let h = self.open(path, REWRITE).map_err(|_| VolErr::Io)?;
         let r = self.write_all(h, data);
@@ -205,9 +154,7 @@ impl<F: Files> Paths<F> {
         r.and(c.map_err(|()| VolErr::Io))
     }
 
-    /// Append `data` to the file at `path`, creating it, and make the volume's
-    /// transaction durable: everything written since the last commit, this
-    /// record included, or nothing.
+    /// Append `data` and sync the file. On the native volume this commits the installer's transaction.
     pub fn append(&mut self, path: &[u8], data: &[u8]) -> Result<(), VolErr> {
         let h = self.open(path, APPEND).map_err(|_| VolErr::Io)?;
         let r = self.write_all(h, data).and_then(|()| self.files.sync(h).map_err(|()| VolErr::Io));
@@ -223,7 +170,7 @@ impl<F: Files> Paths<F> {
     }
 
     pub fn dir_exists(&mut self, dir: &[u8]) -> bool {
-        // Packages are staged on the native volume only (see the module doc).
+        // The kernel applies only from the native volume, so this must not look staged.
         if !self.volume && dir == LIBRARY_ROOT {
             return false;
         }
@@ -275,9 +222,7 @@ impl<F: Files + Clone> Store for Paths<F> {
     fn entry(&mut self, dir: &[u8], index: usize, name: &mut [u8; NAME_BUF]) -> Option<usize> {
         let mut buf = [0u8; PATH_MAX];
         let p = self.route(dir, &mut buf)?;
-        // `.` and `..` are the volume's, not entries of the directory: a
-        // listing that returned them made `clear_dir` try to remove the
-        // directory itself (the kernel-side store skips them the same way).
+        // Skip `.` and `..` or `clear_dir` unlinks the directory itself.
         let mut real = 0;
         for listed in 0.. {
             let len = self.files.entry(p, listed, name)?;
@@ -297,15 +242,11 @@ impl<F: Files + Clone> Store for Paths<F> {
 pub struct Stage<F, P> {
     pub paths: Paths<F>,
     pub plat: P,
-    /// The badge of the call being served (0 when it carried none): the loop
-    /// sets it from each request.
+    /// Badge of the call being served, or 0 when the call carried none.
     pub caller: u64,
 }
 
-/// A step of an update is the caller's to take only if the `ota` ceiling of the
-/// row it called from (the badge the kernel stamped on its call capability)
-/// holds it: the installer stages for a Domain, so the Domain's envelope is
-/// asked, not the installer's own.
+/// Allowed only when the caller's `ota` ceiling holds the step, not pkgd's own.
 impl<F: Files + Clone, P: Platform> Store for Stage<F, P> {
     fn may_apply(&mut self, step: Apply, _slot: u8) -> bool {
         let op = match step {
@@ -378,5 +319,9 @@ impl<F: Files + Clone, P: Platform> Volume for Stage<F, P> {
 
     fn now_ns(&mut self) -> u64 {
         self.plat.now_ns()
+    }
+
+    fn wall_secs(&mut self) -> u32 {
+        self.plat.wall_secs()
     }
 }

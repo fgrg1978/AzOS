@@ -104,6 +104,9 @@ pub fn sys_schedctl(target: u64, class: u64, prio: u64, runtime_us: u64, period_
                 if cur == Some(Class::Dl) {
                     return Status::Busy.to_syscall_ret();
                 }
+                if runtime_us == 0 || period_us == 0 || runtime_us >= period_us {
+                    return Status::Invalid.to_syscall_ret();
+                }
             } else {
                 if !azos_limits::SCHED_CLASS_DL {
                     return Status::Unsupported.to_syscall_ret();
@@ -122,9 +125,14 @@ pub fn sys_schedctl(target: u64, class: u64, prio: u64, runtime_us: u64, period_
                     return e;
                 }
             }
+            if cfg!(feature = "schedctl-no-move-canary") {
+                return 0;
+            }
             let base = azos_sched::current_sched_params().0;
             if class == SCHEDCTL_CLASS_RT {
-                azos_sched::rt::set_base_priority(idx, prio as u32);
+                if let Err(e) = azos_sched::rt::declare_and_enter(idx, prio as u32, runtime_us, period_us) {
+                    return e.status().to_syscall_ret();
+                }
             } else {
                 let r = azos_sched::rt::Reservation {
                     runtime_us,

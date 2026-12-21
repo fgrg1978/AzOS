@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# irq: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+crates/drivers/base/src/kit_irq.rs	irq
+crates/core/irq/**	irq
+crates/drivers/irqchip/**	irq
+kernel/src/irq_thread.rs	irq
+kernel/src/boot/{blk_irq,input_irq,irq_host,ps2_irq,snd_irq}.rs	irq
+tests/host/irq-tests/**	irq
+tools/gate/rows/irq.{sh,tsv,d/**}	irq
+tools/lint/areas/irq/**	irq

@@ -150,7 +150,7 @@ pub(crate) fn build(b: &mut Builder<'_, '_>, root: NodeId) -> Result<(), Error> 
     let fs = b.dir(root, "fs")?;
     let t = b.dir(fs, "tmpfs")?;
     let tmpfs = [b.u64(t, "files", 0)?, b.u64(t, "used_bytes", 0)?, b.u64(t, "max_bytes", 0)?];
-    #[cfg_attr(not(feature = "chaos"), allow(unused_mut))]
+    #[cfg_attr(not(feature = "chaos"), expect(unused_mut, reason = "the chaos build fills extra inspection IDs after initialization"))]
     let mut ids = Ids {
         tmpfs,
         #[cfg(feature = "chaos")]
@@ -641,7 +641,7 @@ struct Records {
     export_busy: [core::sync::atomic::AtomicU8; EXPORT_ROWS],
     /// Per slot: the newest id stored for it.
     seq: [core::sync::atomic::AtomicU64; DECISION_ROWS],
-    /// Per slot: `inspect_tasks::coalesce`'s flag.
+    /// Per slot: `azos_inspect::tasks::coalesce`'s flag.
     busy: [core::sync::atomic::AtomicU8; DECISION_ROWS],
     /// Durable records written so far (`azos_decision::view_slot`'s count).
     durable: core::sync::atomic::AtomicU64,
@@ -699,7 +699,7 @@ fn records() -> Option<&'static Records> {
 
 /// Decision `seq` is stored: write it into its slot. Where it was recorded,
 /// any context (the wake path among them): no lock; a slot being written by
-/// another caller is written once more by it ([`super::inspect_tasks::coalesce`]),
+/// another caller is written once more by it ([`azos_inspect::tasks::coalesce`]),
 /// with the newest id for the slot.
 #[cfg(any(feature = "decisions", feature = "decisions-durable"))]
 fn decision_stored(seq: u64, durable: bool, words: Option<&[u64; azos_decision::PROVENANCE_WORDS]>) {
@@ -707,7 +707,7 @@ fn decision_stored(seq: u64, durable: bool, words: Option<&[u64; azos_decision::
     let nth = durable.then(|| r.durable.fetch_add(1, Ordering::Relaxed));
     let k = azos_decision::view_slot(DECISION_ROWS, azos_decision::ON && azos_decision::DURABLE, seq, nth);
     r.seq[k].fetch_max(seq, Ordering::AcqRel);
-    super::inspect_tasks::coalesce(&r.busy[k], || {
+    azos_inspect::tasks::coalesce(&r.busy[k], || {
         let newest = r.seq[k].load(Ordering::Acquire);
         match words {
             Some(w) if newest == seq => {
@@ -722,7 +722,7 @@ fn decision_stored(seq: u64, durable: bool, words: Option<&[u64; azos_decision::
     });
     if let Some(p) = azos_decision::lookup(seq).filter(exportable) {
         let e = (r.exported.fetch_add(1, Ordering::Relaxed) % EXPORT_ROWS as u64) as usize;
-        super::inspect_tasks::coalesce(&r.export_busy[e], || {
+        azos_inspect::tasks::coalesce(&r.export_busy[e], || {
             let _ = r.w.set_bytes(r.export[e], &p.to_bytes());
         });
     }

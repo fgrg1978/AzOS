@@ -1,19 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `FLIGHT.ELF`: the ring-3 form of the recovery console's `flight arm` and
-//! `flight disarm`, through the kernel-hosted `flight` endpoint its row grants.
-//!
-//! Its topology row is the whole of its authority: `Cap<Motor>` WRITE on
-//! both wheels of the drivetrain, and only under the actuation profile. It
-//! presents the wheel-0 capability (found with `SYS_CAP_INFO`, handle 0
-//! when the row grants none); the kernel checks it and the pair, against the
-//! same table the console uses, and records a refusal.
-//!
-//! Usage: `flight arm | disarm`. Exit 0 on success, 1 when refused, 2 on a
-//! usage error.
+//! `FLIGHT.ELF`: the ring-3 form of the recovery console's `flight arm` and `flight disarm`,
+//! through the kernel-hosted `flight` endpoint its row grants. Its topology row is the whole
+//! of its authority: `Cap<Motor>` WRITE on both wheels of the drivetrain, and only under the actuation profile.
+//! Usage: `flight arm | disarm`. Exit 0 on success, 1 when refused, 2 on a usage error.
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 #[path = "../common.rs"]
 mod common;

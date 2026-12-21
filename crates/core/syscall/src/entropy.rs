@@ -1,52 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Entropy` interface the kernel hosts: ring-3 read of the kernel entropy
-//! pool (an endpoint op since D6 part A).
-//!
-//! ## What it is for
-//!
-//! A general entropy source for ring 3. Its first caller is
-//! `userspace/services/companion_client`, which needs fresh randomness for the X25519
-//! ephemeral key of each forward-secret link handshake and for the record nonce
-//! prefixes; before this interface ring 3 had no source of randomness at all.
-//! A task reaches it through an `Endpoint` capability to the kernel-hosted
-//! `entropy` endpoint with `READ` (`azos_devif::Entropy`, served by
-//! [`Server`]); the topology row `endpoint = "entropy"` is the grant.
-//!
-//! ## The refusal rule
-//!
-//! Unseeded means refused, on every build.
-//! This interface has no fallback: the pool's `fill` writes nothing while
-//! unseeded, and handing out counter-derived bytes under the name "entropy" is
-//! exactly what V1.2 refused. The companion link's handshake draws its ephemeral
-//! key here, so an unseeded pool is a link that does not run.
-//!
-//! The answer is `NOT_READY`. It changes within a boot only when a ring-3
-//! entropy source feeds the pool (`feed`, below): on an image whose
-//! virtio-rng is driven from ring 3 the pool is seeded once that driver has
-//! read its device, and a caller that asked before is told `NOT_READY`.
-//!
-//! ## Feeding the pool
-//!
-//! A ring-3 entropy device driver (`userspace/drivers/rng_drv`) holds the
-//! endpoint with `WRITE`, which only its topology row grants, and hands over
-//! what its device delivered: `feed` mixes the words into the pool. They are
-//! not counted toward a seed unless Kconfig `ENTROPY_RING3_FEED` is `credit`:
-//! a driver outside the kernel chose them. The first feed of a boot is said
-//! on the console, with how it counted and how the pool stands.
-//!
-//! The first refusal of a boot is recorded through the recorder hook -- the
-//! kernel installs one that prints `[ENTROPY] REFUSED: ring-3 read` and
-//! writes a `SAFETY_ENTROPY_UNSEEDED_REFUSED` record, durably. Every later refusal only counts: a ring-3 loop asking an
-//! unseeded pool must not be a synchronous disk write per call (the ring-3
-//! e-stop's latch in `crates/domains/robot/safety-core/src/actuation.rs` exists for the
-//! same reason).
-//!
-//! ## Why hooks and not a direct call
-//!
-//! Same seam as `link_key.rs`: the pool (`azos_crypto::entropy`, filled under
-//! a critical section) and the durable logger both sit above this crate. A missing
-//! fill hook fails CLOSED -- it answers exactly like an unseeded pool.
+//! Ring-3 read of the kernel entropy pool. Unseeded is refused on every build: `fill` writes nothing, and there is no counter-derived fallback. The answer is `NOT_READY` until `feed` seeds the pool.
+//! `feed` needs `WRITE`. Words count toward a seed only when Kconfig `ENTROPY_RING3_FEED` is `credit`. The first feed of a boot is said on the console.
+//! The first refusal of a boot is recorded durably (`SAFETY_ENTROPY_UNSEEDED_REFUSED`, and `[ENTROPY] REFUSED: ring-3 read` on the console). Later refusals only count.
+//! A missing fill hook fails closed, the same answer as an unseeded pool.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -57,45 +14,36 @@ use azos_sync::SpinLock;
 
 use crate::khost::Caller;
 
-/// Bytes one `draw` returns at most.
 const DRAW_BYTES: usize = DRAW_WORDS * 8;
 
-/// Fills its argument from the kernel pool; `false`, nothing written, while
-/// the pool is unseeded.
+/// An empty buffer probes readiness. A nonempty draw returns the strength of the supplied bytes.
 static ENTROPY_FILL_HOOK: SpinLock<Option<fn(&mut [u8]) -> bool>> = SpinLock::new(None);
 
-/// Records the first unseeded refusal of a boot; called with the caller's
-/// TID.
+/// Records the first unseeded refusal of a boot. Called with the caller's TID.
 static ENTROPY_REFUSED_RECORDER: SpinLock<Option<fn(u32)>> = SpinLock::new(None);
 
-/// Mixes bytes a ring-3 source (the second argument, its TID) fed into the
-/// kernel pool, credited as Kconfig `ENTROPY_RING3_FEED` says.
+/// Mixes bytes a ring-3 source fed in. The second argument is its TID. Credited as Kconfig `ENTROPY_RING3_FEED` says.
 static ENTROPY_MIX_HOOK: SpinLock<Option<fn(&[u8], u32)>> = SpinLock::new(None);
 
-/// Set once the first refusal of this boot has gone to the recorder.
 static REFUSAL_RECORDED: AtomicBool = AtomicBool::new(false);
 
-/// Unseeded refusals this boot, recorded or not.
 static REFUSALS: AtomicU32 = AtomicU32::new(0);
 
-/// Install the pool reader, the refusal recorder and the mixer a ring-3
-/// source feeds through. Called once at boot, from `install_entropy`, after
-/// the pool has been (or failed to be) seeded.
+/// Install the pool reader, the refusal recorder and the mixer. Once at boot, after the pool has been seeded or failed to seed.
 pub fn set_entropy_hooks(fill: fn(&mut [u8]) -> bool, refused: fn(u32), mix: fn(&[u8], u32)) {
     *ENTROPY_FILL_HOOK.lock() = Some(fill);
     *ENTROPY_REFUSED_RECORDER.lock() = Some(refused);
     *ENTROPY_MIX_HOOK.lock() = Some(mix);
 }
 
-/// Fill `buf` from the kernel pool for the kernel's own use (a
-/// Linux image's `AT_RANDOM`). `false`, nothing written, while the pool is
-/// unseeded or no reader is installed. No capability: nothing reaches ring 3
-/// but bytes the kernel chose to place in a new task's stack.
-// `tests/host/syscall-tests` compiles this file without `linux.rs`.
-#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+/// The installed facade writes the whole buffer and reports the strength of that draw.
+pub(crate) fn kernel_fill_hook() -> Option<fn(&mut [u8]) -> bool> {
+    *ENTROPY_FILL_HOOK.lock()
+}
+
+/// Strict kernel and endpoint callers must pass both the readiness probe and the draw.
 pub(crate) fn fill_kernel(buf: &mut [u8]) -> bool {
-    let hook = *ENTROPY_FILL_HOOK.lock();
-    hook.is_some_and(|f| f(buf))
+    kernel_fill_hook().is_some_and(|fill| fill(&mut []) && fill(buf))
 }
 
 /// Unseeded refusals this boot (the recorded first one included).
@@ -103,8 +51,6 @@ pub fn entropy_refusals() -> u32 {
     REFUSALS.load(Ordering::Relaxed)
 }
 
-/// Back to "nothing installed, nothing refused". Test-only, same reason as
-/// `link_key.rs::__link_key_read_hook_clear_for_tests`.
 #[cfg(test)]
 pub fn __entropy_clear_for_tests() {
     *ENTROPY_FILL_HOOK.lock() = None;
@@ -114,7 +60,6 @@ pub fn __entropy_clear_for_tests() {
     REFUSALS.store(0, Ordering::Relaxed);
 }
 
-/// Count an unseeded refusal; the first one of the boot goes to the recorder.
 fn note_unseeded_refusal(tid: u32) {
     REFUSALS.fetch_add(1, Ordering::Relaxed);
     if REFUSAL_RECORDED.swap(true, Ordering::AcqRel) {
@@ -135,15 +80,10 @@ fn wipe(buf: &mut [u8]) {
     core::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
-/// The `Entropy` interface served for one caller.
 pub struct Server(pub Caller);
 
 impl azos_devif::Entropy for Server {
-    /// In order: the right (`READ`, checked FIRST, one capability-denial
-    /// record on refusal, so a caller without it learns nothing about the
-    /// pool); the range (the pool is not touched outside it); an unseeded
-    /// pool (or no fill hook) answers `NOT_READY` with nothing written;
-    /// otherwise `words` words of the pool's HMAC-DRBG.
+    /// `READ` first, so a missing right learns nothing about the pool (one denial record). Then the range. Unseeded or no hook is `NOT_READY` with nothing written; otherwise generator output.
     fn draw(&mut self, words: u32) -> Out<[u64; DRAW_WORDS]> {
         if !self.0.allows(CapPerms::READ) {
             self.0.deny(CapPerms::READ);
@@ -154,14 +94,7 @@ impl azos_devif::Entropy for Server {
         }
         let len = words as usize * 8;
         let mut buf = [0u8; DRAW_BYTES];
-        let fill = *ENTROPY_FILL_HOOK.lock();
-        let got = match fill {
-            Some(f) => f(&mut buf[..len]),
-            None => false,
-        };
-        if !got {
-            // `Pool::fill` may have written a prefix before refusing (a call
-            // that spans the reseed interval); none of it leaves the kernel.
+        if !fill_kernel(&mut buf[..len]) {
             wipe(&mut buf);
             note_unseeded_refusal(self.0.tid);
             return Out::err(outcome::NOT_READY);
@@ -174,9 +107,7 @@ impl azos_devif::Entropy for Server {
         Out::ok(out)
     }
 
-    /// In order: the right (`WRITE`, a capability-denial record on refusal);
-    /// the range; then the words go to the pool, credited. No mixer installed
-    /// answers `NOT_READY`, nothing mixed.
+    /// `WRITE` first (a denial record on refusal), then the range. Words go to the pool, credited. No mixer is `NOT_READY`, nothing mixed.
     fn feed(&mut self, words: [u64; FEED_WORDS], n: u32) -> Out<()> {
         if !self.0.allows(CapPerms::WRITE) {
             self.0.deny(CapPerms::WRITE);
@@ -196,6 +127,3 @@ impl azos_devif::Entropy for Server {
     }
 }
 
-// Host tests live in `tests/host/syscall-tests/src/entropy_guards.rs`, for the
-// reason `link_key.rs` gives at its foot: this crate does not build for a
-// host target.

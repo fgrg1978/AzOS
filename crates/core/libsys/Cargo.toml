@@ -12,6 +12,7 @@ azos_abi = { workspace = true }
 # nothing else: the rings need 64-bit atomics and the rest is written in
 # 64-bit words (see the header of `src/rv32.rs`).
 [target.'cfg(not(target_arch = "riscv32"))'.dependencies]
+azos_crng = { workspace = true }
 azos_rings = { workspace = true }
 azos_bytepipe = { workspace = true }
 azos_idl = { workspace = true }
@@ -39,6 +40,8 @@ own-dir-first-canary = []
 # child's handle is the task id the call returns, not the Domain handle the
 # kernel wrote into the request.
 spawned-task-is-tid-canary = []
+# Canary of the revoke (`libsys-tests` enables it): a pending answer is an error and leaves the stale handle in the `Cap`.
+revoke-pending-keeps-stale-canary = []
 # Canary of the io_ring completions, never in a build (`libsys-tests` enables
 # it): a completion's tag is its place in the CQ, not the tag its entry was
 # queued with.

@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Runtime hooks defined in files of this area (tools/lint/hooks_lint.py).
+crates/drivers/dma/src/cache.rs	CLEAN	-	trait-pending	azos_arch_api cache ops
+crates/drivers/dma/src/cache.rs	FLUSH	-	trait-pending	azos_arch_api cache ops
+crates/drivers/virtio/src/virtio/blk.rs	BLOCK_FN	-	trait-pending	WaitSeam of azos_sync
+crates/drivers/virtio/src/virtio/blk.rs	WAKE_FN	-	trait-pending	WaitSeam of azos_sync

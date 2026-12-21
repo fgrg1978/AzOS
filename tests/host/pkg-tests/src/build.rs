@@ -112,11 +112,19 @@ impl Offer {
     }
 }
 
-/// The text of an index body listing `offers` (sorted by name, as the format wants).
+pub const ISSUED: u32 = 1_800_000_000;
+pub const DAY: u32 = 86_400;
+pub const EXPIRES: u32 = ISSUED + 30 * DAY;
+
+/// The text of an index body listing `offers` (sorted by name, as the format wants), valid from `ISSUED` to `EXPIRES`.
 pub fn index_body(serial: u32, offers: &[Offer]) -> String {
+    index_body_valid(serial, ISSUED, EXPIRES, offers)
+}
+
+pub fn index_body_valid(serial: u32, issued: u32, expires: u32, offers: &[Offer]) -> String {
     let mut sorted = offers.to_vec();
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut t = format!("format = 1\nserial = {serial}\n");
+    let mut t = format!("format = 1\nserial = {serial}\nissued = {issued}\nexpires = {expires}\n");
     for o in &sorted {
         t.push_str(&format!("\n[pkg.{}]\nversion = \"{}\"\n", o.name, o.version));
         if let Some(f) = &o.sec_floor {

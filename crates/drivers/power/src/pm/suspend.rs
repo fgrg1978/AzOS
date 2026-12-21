@@ -27,71 +27,70 @@
 //! is refused with a `Rule::Suspend` Refuse record: the machine is as it was.
 //! A refusal at a gate does nothing at all.
 //!
-//! The sequence is this file's and nothing else's: the kernel (`kernel/src/boot/
-//! energy.rs`) implements [`Platform`] with the real firmware, scheduler and
-//! capability store; the host suite (`tests/host/power-tests/src/suspend.rs`)
-//! implements it with a script and checks the order. No allocation, no clock
-//! of its own, nothing that needs a target.
+//! The order belongs to this file. The kernel (`kernel/src/boot/energy.rs`)
+//! implements [`Platform`] with firmware, the scheduler, and the capability
+//! store; the host suite (`tests/host/power-tests/src/suspend.rs`) implements
+//! it as a script and checks that order. No allocation, no clock of its own,
+//! nothing that needs a target.
 
-/// Why a suspend was refused. The numbers are the `reason` the `Power`
-/// interface answers with (`Out::new(REFUSED, reason)`) and the low byte of the
-/// record's third number; they are part of the record format.
+/// Why a suspend was refused. The value is the `reason` in
+/// `Out::new(REFUSED, reason)` and the low byte of the record's third number.
+/// That numbering belongs to the record format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Reason {
-    /// Not built in (Kconfig `SYSTEM_SUSPEND`: never on a robot, industrial or
-    /// automotive image, whose safety loop must keep running).
+    /// Not in this build (`SYSTEM_SUSPEND`). Robot, industrial, and automotive
+    /// images leave it off; their safety loop has to keep running.
     Disabled = 1,
-    /// The firmware does not implement the call (PSCI `SYSTEM_SUSPEND`, SBI
-    /// `SUSP`), as its own probe answered.
+    /// Firmware has no suspend call (PSCI `SYSTEM_SUSPEND`, SBI `SUSP`).
+    /// The firmware probe said so.
     NoFirmware = 2,
-    /// The kernel has no entry point for the firmware to resume at, and cannot
-    /// come back from a suspend that loses the CPU's context.
+    /// No resume entry for the firmware. A suspend that drops CPU context
+    /// has nowhere to return.
     NoResumeEntry = 3,
-    /// x86_64: S3 needs the `\_S3` object of the DSDT, which only an AML
-    /// interpreter reads, and the kernel has none.
+    /// x86_64 S3 needs `\_S3` in the DSDT. Only an AML interpreter can read
+    /// that object, and this kernel has none.
     NoAcpiS3 = 4,
-    /// A CPU other than the caller's is online. Both firmware calls need every
-    /// other CPU off. The sequence does not take them off itself: with
-    /// `CPU_HOTPLUG` the caller does it first (`cpu_online` op, `Rule::CpuHotplug`),
-    /// and this gate refuses while any is left.
+    /// Some CPU besides the caller is online. Both firmware calls need the
+    /// others off. Offlining is the caller's job (`CPU_HOTPLUG`, `cpu_online`,
+    /// `Rule::CpuHotplug`); this gate refuses while any remain.
     CpusOnline = 5,
-    /// The caller holds no wake source: nothing that could end the sleep.
+    /// No wake source on the caller, so nothing could end the sleep.
     NoWakeSource = 6,
-    /// The user tasks could not be frozen.
+    /// User tasks could not be frozen.
     FreezeFailed = 7,
-    /// A device refused to go down (a wakelock is live, or its callback failed).
+    /// A device stayed up: a wakelock is held, or its callback failed.
     DeviceBusy = 8,
-    /// The CPU or interrupt state could not be saved.
+    /// CPU or interrupt state could not be saved.
     SaveFailed = 9,
-    /// The firmware answered the call with an error instead of suspending.
+    /// Firmware returned an error and never entered suspend.
     EnterFailed = 10,
-    /// The scheduler cannot hold user tasks off the CPU yet: no dispatch path
-    /// honours a freeze, and the stop class's per-CPU slot is not consulted
-    /// by the dispatch the kernel runs.
+    /// The scheduler cannot keep user tasks off the CPU yet. No dispatch path
+    /// honours a freeze, and the dispatcher the kernel runs never reads the
+    /// stop class's per-CPU slot.
     NoFreezer = 11,
-    /// Another suspend is running.
+    /// A suspend is already running.
     InProgress = 12,
-    /// A task holds a system power assertion (the `powerassert` endpoint,
-    /// `azos_energy::assertion`): it asked for the machine to stay awake while
-    /// it works. The blockers are the live assertions.
+    /// A task holds a system power assertion (`powerassert`,
+    /// `azos_energy::assertion`) so the machine stays awake while it works.
+    /// Blockers are the live assertions.
     Asserted = 13,
-    /// A row the suspend would leave frozen holds a live effect: a non-Safe
-    /// effect in flight, or an effect lease it must keep renewing. The
-    /// blockers are those rows.
+    /// A row that would stay frozen still holds a live effect: a non-Safe
+    /// effect in flight, or an effect lease it must renew. Blockers are
+    /// those rows.
     EffectLive = 14,
-    /// A wake source fired while the machine was going down: the steps taken
-    /// are undone and the machine stays up.
+    /// A wake source fired on the way down. Steps already taken are undone
+    /// and the machine stays up.
     WakePending = 15,
 }
 
 impl Reason {
-    /// The number the interface and the record carry.
+    /// Number shared by the interface answer and the record.
     pub const fn code(self) -> u32 {
         self as u32
     }
 
-    /// The reason a code stands for (the low byte of a record's third number).
+    /// Reason for a code: the low byte of the record's third number.
     pub const fn of(code: u8) -> Option<Reason> {
         Some(match code {
             1 => Reason::Disabled,
@@ -113,7 +112,7 @@ impl Reason {
         })
     }
 
-    /// A name, for the console line.
+    /// Label for the console line.
     pub const fn name(self) -> &'static str {
         match self {
             Reason::Disabled => "not built in",
@@ -139,10 +138,10 @@ impl Reason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Refusal {
     pub reason: Reason,
-    /// How many things stood in the way: CPUs still online, devices that
-    /// would not go down, 1 for a missing wake source or capability.
+    /// How many things blocked it. Online CPUs, devices that stayed up, or 1
+    /// for a missing wake source or capability.
     pub blockers: u32,
-    /// The firmware's own code, for [`Reason::EnterFailed`]; 0 otherwise.
+    /// Firmware status when the reason is [`Reason::EnterFailed`]. Otherwise 0.
     pub detail: i32,
 }
 
@@ -152,23 +151,20 @@ impl Refusal {
     }
 }
 
-/// The two clocks a suspend reads on either side.
+/// Clocks read on the way into sleep and on the way out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Clocks {
-    /// The monotonic clock, nanoseconds: the timer counter the kernel reads.
+    /// Monotonic nanoseconds, from the kernel's timer counter.
     pub mono_ns: u64,
-    /// A clock that keeps running while the machine is suspended (an RTC, an
-    /// always-on counter), nanoseconds on any origin; `None` when the platform
-    /// has none.
+    /// Nanoseconds from a clock that runs through suspend (an RTC, or an
+    /// always-on counter). Origin is arbitrary. `None` if the platform has none.
     pub persistent_ns: Option<u64>,
 }
 
-/// How long the machine slept, from the clocks before and after: the time the
-/// persistent clock advanced that the monotonic clock did not. The monotonic
-/// clock counts the sleep when its counter kept running (then this is 0 and
-/// `CLOCK_BOOTTIME` equals `CLOCK_MONOTONIC`, which is right), and misses it
-/// when the counter stopped. 0 without a persistent clock on both sides: the
-/// sleep is unknown, and an unknown sleep is not invented.
+/// Slept time the monotonic clock missed: persistent advance minus monotonic
+/// advance. If that counter ran through the sleep, both moved together, this
+/// is 0, and `CLOCK_BOOTTIME` already matches `CLOCK_MONOTONIC`. Without a
+/// persistent reading on both sides the length is unknown, and is not invented.
 pub fn slept_ns(before: Clocks, after: Clocks) -> u64 {
     match (before.persistent_ns, after.persistent_ns) {
         (Some(b), Some(a)) => a.saturating_sub(b).saturating_sub(after.mono_ns.saturating_sub(before.mono_ns)),
@@ -176,142 +172,139 @@ pub fn slept_ns(before: Clocks, after: Clocks) -> u64 {
     }
 }
 
-/// What a `Rule::Suspend` record says. The record's three numbers are
-/// `state`, `blockers` and `reason`.
+/// Admit or refuse. The rest of a `Rule::Suspend` record is `state`,
+/// `blockers`, and `reason`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Admit,
     Refuse,
 }
 
-/// `Record::state`: the suspend (entered, or refused when it was tried).
+/// Entered suspend, or refused while attempting it.
 pub const STATE_ENTER: u64 = 1;
-/// `Record::state`: the machine is back. The time it slept, in milliseconds,
-/// is in the bits above the low byte.
+/// Machine is back. Milliseconds spent asleep sit above the low byte.
 pub const STATE_RESUME: u64 = 2;
 
-/// `Record::state`: a wake source thawed its wake set while every other row
-/// stayed frozen, or a call into a frozen row widened the set. The root row's
-/// topology index is in the bits above the low byte.
+/// One wake set thawed and the other rows stayed frozen. A later call into a
+/// frozen row can widen that set. The root row's topology index sits above
+/// the low byte.
 pub const STATE_WAKE_PARTIAL: u64 = 3;
-/// `Record::state`: the woken set went idle and the machine went back down
-/// without a full resume. The time it was up, in milliseconds, is in the bits
-/// above the low byte.
+/// The woken set went idle and the machine slept again, with no full resume.
+/// Milliseconds spent awake sit above the low byte.
 pub const STATE_REDARK: u64 = 4;
 
-/// How a sleep ended.
+/// Full resume, or a single thawed wake set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wake {
-    /// Every row thaws: the sequence comes back up.
+    /// Every row thaws, and the sequence comes back up.
     Full,
     /// Only the wake set of the row at topology index `root` thawed.
     Partial { root: u32 },
 }
 
-/// How a partial wake ended.
+/// The woken set froze again, or a full wake arrived.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dark {
     /// A full wake was asked for, or a source that thaws every row fired.
     Full,
-    /// The woken set went idle with no assertion or wakelock live, `up_ms`
-    /// after the wake, and is frozen again.
+    /// Woken set went idle with no assertion or wakelock, `up_ms` after the
+    /// wake, and is frozen again.
     Idle { up_ms: u64 },
 }
 
-/// One `Rule::Suspend` record, before the recorder gives it a subject (the
-/// caller's domain) and a stamp.
+/// One `Rule::Suspend` record. The recorder fills in the subject (the caller's
+/// domain) and the stamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Record {
     pub verdict: Verdict,
-    /// [`STATE_ENTER`], or [`STATE_RESUME`] `| slept_ms << 8`.
+    /// Low byte is [`STATE_ENTER`], [`STATE_RESUME`], [`STATE_WAKE_PARTIAL`], or
+    /// [`STATE_REDARK`]. Above it: slept milliseconds, the wake root, or how
+    /// long a partial wake stayed up.
     pub state: u64,
-    /// [`Refusal::blockers`]; on the resume record, the devices that did not
-    /// come back.
+    /// [`Refusal::blockers`]. On the resume record, devices that stayed down.
     pub blockers: u64,
     /// [`Reason::code`] `| detail << 8`; 0 on an Admit.
     pub reason: u64,
 }
 
-/// What the kernel gives the sequence. Every method is one step; the sequence
-/// decides the order and what is undone. Methods take `&self`: the kernel's
-/// platform keeps its state in statics, the script of the host suite in cells.
+/// Steps the kernel supplies. This file picks the order and the undo.
+/// `&self` only: the kernel platform keeps its state in statics, the host
+/// script in cells.
 pub trait Platform {
-    /// The build allows system suspend (Kconfig `SYSTEM_SUSPEND`).
+    /// This build includes system suspend (`SYSTEM_SUSPEND`).
     fn enabled(&self) -> bool;
 
-    /// The firmware has the call and the kernel the entry it needs, else why not.
+    /// Firmware call and kernel resume entry are both present, or why not.
     fn support(&self) -> Result<(), Reason>;
 
-    /// System power assertions live now (`azos_energy::assertion`): each is a
-    /// task's claim that the machine stays awake.
+    /// System power assertions held right now (`azos_energy::assertion`).
+    /// Each one is a task asking to keep the machine awake.
     fn assertions(&self) -> u32;
 
-    /// CPUs online now, the caller's included.
+    /// CPUs online, including the caller.
     fn online_cpus(&self) -> u32;
 
-    /// Wake sources that end the sleep: the interrupt capabilities `caller`
-    /// holds. The topology's sources (`thaws`, `wakes`) only thaw their sets.
+    /// Wake sources that can end the sleep: interrupt capabilities `caller`
+    /// holds. Topology sources (`thaws`, `wakes`) only thaw their own sets.
     fn wake_sources(&self, caller: u32) -> u32;
 
-    /// Rows a freeze would stop that hold a live effect (a non-Safe effect in
-    /// flight, an effect lease to renew).
+    /// Rows a freeze would stop while a live effect is still held: a non-Safe
+    /// effect in flight, or an effect lease to renew.
     fn live_effects(&self) -> u32;
 
     /// A wake source fired since the freeze.
     fn wake_pending(&self) -> bool;
 
-    /// Stop user tasks from being picked. The caller, the drivers that
-    /// quiesce and the kernel's own tasks are not user tasks for this.
+    /// Keep user tasks from being picked. The caller, drivers doing quiesce,
+    /// and kernel tasks stay runnable.
     fn freeze(&self) -> Result<(), ()>;
 
     /// Reverse of [`freeze`](Platform::freeze).
     fn thaw(&self);
 
     /// Take every device down through runtime PM (`DevicePower::suspend`).
-    /// All or nothing: on `Err(n)`, `n` devices would not go down and the ones
-    /// that had are up again.
+    /// All or nothing: `Err(n)` means `n` devices refused, and any that had
+    /// gone down are already back up.
     fn quiesce(&self) -> Result<(), u32>;
 
-    /// Bring the devices back up; returns how many did not come.
+    /// Bring devices back up. Returns how many stayed down.
     fn unquiesce(&self) -> u32;
 
-    /// Save what the firmware will not keep, and mask what must not interrupt.
+    /// Save state the firmware drops, and mask what must not interrupt the sleep.
     fn save(&self) -> Result<(), ()>;
 
     /// Reverse of [`save`](Platform::save).
     fn restore(&self);
 
-    /// The sleep (the firmware call, or the deepest idle state). `Ok` once the
-    /// machine is woken, with how; `Err(code)` is the firmware refusing, and
-    /// nothing slept.
+    /// The firmware call, or the deepest idle state. `Ok` carries how it woke.
+    /// `Err(code)` means the firmware refused; nothing slept.
     fn enter(&self) -> Result<Wake, i32>;
 
-    /// After a partial wake: wait until the woken set goes idle (and freeze it
+    /// After a partial wake, wait until that set goes idle (then freeze it
     /// again) or a full wake is asked for.
     fn stay_dark(&self) -> Dark;
 
-    /// The clocks now.
+    /// Monotonic and persistent clocks right now.
     fn clocks(&self) -> Clocks;
 
-    /// The machine slept `ns` that the monotonic clock did not count: add it
-    /// to the boot offset (`CLOCK_BOOTTIME`).
+    /// Add `ns` the monotonic clock missed to the boot offset (`CLOCK_BOOTTIME`).
     fn add_boot_ns(&self, ns: u64);
 
-    /// A decision record of `Rule::Suspend` about `subject` (the caller's domain).
+    /// Record a `Rule::Suspend` decision about `subject`, the caller's domain.
     fn record(&self, subject: u32, r: Record);
 }
 
-/// What the sequence did.
+/// Slept and resumed, or refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// The machine slept and is back. `slept_ns` went to the boot offset;
-    /// `unresumed` devices did not come back up.
+    /// The machine slept and is back. `slept_ns` was added to the boot offset.
+    /// `unresumed` devices stayed down.
     Resumed { slept_ns: u64, unresumed: u32 },
     Refused(Refusal),
 }
 
 impl Outcome {
-    /// What the `Power::suspend` op answers: 0 for a resume, else the reason.
+    /// Answer from `Power::suspend`: 0 after a resume, otherwise the reason.
     pub const fn code(&self) -> u32 {
         match self {
             Outcome::Resumed { .. } => 0,
@@ -330,9 +323,9 @@ fn refuse<P: Platform + ?Sized>(p: &P, subject: u32, r: Refusal) -> Outcome {
     Outcome::Refused(r)
 }
 
-/// Sleep until a full wake. A partial wake is recorded, and once its set is
-/// idle the machine goes down again, unless a row it would leave frozen now
-/// holds a live effect: then the wake becomes a full one.
+/// Sleep until a full wake. A partial wake is recorded; once its set is idle
+/// the machine sleeps again. A live effect on a row that would stay frozen
+/// turns that wake into a full resume.
 fn sleep<P: Platform + ?Sized>(p: &P, subject: u32) -> Result<(), i32> {
     loop {
         let root = match p.enter()? {
@@ -358,10 +351,10 @@ fn sleep<P: Platform + ?Sized>(p: &P, subject: u32) -> Result<(), i32> {
     }
 }
 
-/// Suspend the machine for the task `caller` and return when it is back, or
-/// say why it did not go. `subject` (its domain) is who the records are about.
+/// Suspend for `caller`. Returns when the machine is back, or why it stayed
+/// up. Records are about `subject`, the caller's domain.
 pub fn run<P: Platform + ?Sized>(p: &P, caller: u32, subject: u32) -> Outcome {
-    // ── gates: nothing is touched ──
+    // Gate checks only. A refusal here leaves the machine as it was.
     if !p.enabled() {
         return refuse(p, subject, Refusal::of(Reason::Disabled));
     }
@@ -384,7 +377,6 @@ pub fn run<P: Platform + ?Sized>(p: &P, caller: u32, subject: u32) -> Outcome {
         return refuse(p, subject, Refusal { reason: Reason::NoWakeSource, blockers: 1, detail: 0 });
     }
 
-    // ── down ──
     p.record(subject, Record { verdict: Verdict::Admit, state: STATE_ENTER, blockers: 0, reason: 0 });
     if p.freeze().is_err() {
         return refuse(p, subject, Refusal::of(Reason::FreezeFailed));
@@ -406,11 +398,10 @@ pub fn run<P: Platform + ?Sized>(p: &P, caller: u32, subject: u32) -> Outcome {
         return refuse(p, subject, Refusal { reason: Reason::WakePending, blockers: 0, detail: 0 });
     }
 
-    // ── the sleep, and its partial wakes ──
     let before = p.clocks();
     let entered = sleep(p, subject);
 
-    // ── up, in reverse ──
+    // Newest step first: restore, then devices, then tasks.
     p.restore();
     let unresumed = p.unquiesce();
     p.thaw();

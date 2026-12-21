@@ -13,7 +13,7 @@ use crate::lock::{IrqFlags, LockError, SpinLock, TaskId};
 use crate::sched::Env;
 
 /// CPUs of a server: one thread is one CPU.
-pub const NR_CPUS: u32 = 1;
+pub const SERVER_CPUS: u32 = 1;
 
 /// The server's `task_struct` operations ([`Env::set_current_ops`]). `create` and `release` take [`Env::user`] first.
 #[derive(Clone, Copy, Debug)]
@@ -34,7 +34,7 @@ impl Env {
 
     /// `num_possible_cpus()`, `nr_cpu_ids`.
     pub fn num_possible_cpus(&self) -> u32 {
-        NR_CPUS
+        SERVER_CPUS
     }
 
     /// `preempt_count()`: depth of the atomic sections in force.
@@ -293,7 +293,7 @@ mod tests {
         let mut e = env(0);
         assert_eq!((e.get_cpu(), e.preempt_count(), e.in_atomic()), (0, 1, true));
         e.put_cpu();
-        assert_eq!((e.preempt_count(), e.num_possible_cpus()), (0, NR_CPUS));
+        assert_eq!((e.preempt_count(), e.num_possible_cpus()), (0, SERVER_CPUS));
         e.put_cpu();
         assert_eq!(e.stats().preempt_leaks, 1, "an unbalanced enable is counted");
     }

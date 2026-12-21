@@ -255,7 +255,6 @@ impl Default for Cam {
 }
 
 /// A PROBE/COMMIT control block of `len` bytes (26, 34 or 48).
-#[allow(clippy::too_many_arguments)]
 pub fn probe_block(len: usize, hint: u16, format: u8, frame: u8, interval: u32, max_frame: u32, max_payload: u32) -> Vec<u8> {
     let mut b = vec![0u8; len];
     b[0..2].copy_from_slice(&hint.to_le_bytes());

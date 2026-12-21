@@ -1,16 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests for the interrupt controller contract and the ring-3 line
-//! table: the real `azos_irq` (`crates/core/irq`), built over a lock
-//! stand-in (`shims/irq`, `shims/sync`):
-//!
-//!   * the `IrqChip` trait and, on the host, its recording fake;
-//!   * `lines`: the bind, the ACK, the budget's mask and the hotplug move, on
-//!     any chip.
-//!
-//! What a green run says: given a controller that keeps the contract, the
-//! table asks it for the right things in the right order. The register code
-//! behind each ISA's chip is not here; the boot rows carry it.
+//! Host tests of the `IrqChip` contract and the ring-3 line table.
 
 #[cfg(test)]
 mod tests {
@@ -18,8 +8,6 @@ mod tests {
     use azos_irq::lines::{self, Ack, IrqBinding, StoreError};
     use azos_irq::IrqChip;
 
-    /// The host's controller, as the kernel's `azos_drv_irqchip::CHIP` is the
-    /// target's.
     const CHIP: FakeChip = FakeChip::NEW;
     use std::sync::{Mutex, MutexGuard};
 
@@ -27,7 +15,7 @@ mod tests {
     const OTHER: u32 = 42;
     const LINE: u32 = 7;
 
-    /// One table and one controller per process: the tests take turns.
+    /// One table and one controller per process, so the tests take turns.
     fn setup() -> MutexGuard<'static, ()> {
         static SERIAL: Mutex<()> = Mutex::new(());
         let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -45,8 +33,6 @@ mod tests {
         assert_eq!(CHIP.route_user(irq, cpu), Some(cpu));
     }
 
-    /// A delivery as every ISA's entry makes it: claim, mask (mask-until-ACK),
-    /// complete, and the binding marked in service.
     fn deliver(cpu: u32) -> Option<u32> {
         let line = CHIP.claim(cpu)?;
         CHIP.mask(line);
@@ -57,12 +43,8 @@ mod tests {
         Some(line)
     }
 
-    // ── The contract, on the fake ───────────────────────────────────────────
-
-    /// What every chip promises: a routed line is ring 3's, a masked line is
-    /// not claimed until it is unmasked (the edge is latched, not lost), the
-    /// release masks before it forgets, and a line the kernel drives is never
-    /// ring 3's.
+    /// A routed line is ring 3's, a masked edge stays latched, and release masks before it forgets.
+    /// A line the kernel drives is never ring 3's.
     #[test]
     fn the_fake_keeps_the_contract() {
         let _g = setup();
@@ -83,11 +65,6 @@ mod tests {
         assert!(!CHIP.owned(LINE + 1));
     }
 
-    // ── Bind ────────────────────────────────────────────────────────────────
-
-    /// A line has one binding: another task's bind is refused and the first
-    /// binding stays; the same task's bind replaces its own.
-    ///
     /// **Canary** `irq-store-takes-busy-canary`: the second task takes the line.
     #[test]
     fn a_line_another_task_binds_is_busy() {
@@ -100,7 +77,6 @@ mod tests {
         assert_eq!(lines::irq_binding_cpu(LINE), Some(3));
     }
 
-    /// The table is bounded and says so.
     #[test]
     fn a_full_table_refuses_the_next_line() {
         let _g = setup();
@@ -110,14 +86,8 @@ mod tests {
         assert_eq!(lines::store(binding(99, OWNER, 0, false)).err(), Some(StoreError::Full));
     }
 
-    // ── Mask: the budget ────────────────────────────────────────────────────
-
-    /// A spent budget masks the owner's idle lines at the chip and holds them;
-    /// a line a delivery masked already is not masked twice; the
-    /// replenishment unmasks the held one only.
-    ///
-    /// **Canary** `irq-throttle-no-mask-canary`: the idle line is held but
-    /// left live at the chip.
+    /// A spent budget masks an idle line once. Replenishment unmasks only that held line.
+    /// **Canary** `irq-throttle-no-mask-canary`: the idle line is held but left live at the chip.
     #[test]
     fn a_throttle_masks_an_idle_line_on_the_chip() {
         let _g = setup();
@@ -134,7 +104,6 @@ mod tests {
         assert_eq!(fake::take_log(), vec![Op::Unmask(LINE + 1)], "the delivered line waits for its ACK");
     }
 
-    /// The throttle reaches its own task's budgeted lines and no other.
     #[test]
     fn the_throttle_reaches_only_its_own_budgeted_lines() {
         let _g = setup();
@@ -147,14 +116,30 @@ mod tests {
         assert_eq!(lines::irq_overruns(), 0, "a hold is not an overrun");
     }
 
-    // ── ACK ─────────────────────────────────────────────────────────────────
+    #[test]
+    fn stale_kernel_ack_preserves_the_new_owners_delivery() {
+        let _g = setup();
+        bind(LINE, OWNER, 0, false);
+        fake::raise(LINE);
+        assert_eq!(deliver(0), Some(LINE));
+        {
+            let mut bindings = lines::IRQ_BINDINGS.lock_irqsave();
+            let old = bindings.iter_mut().find(|b| b.active && b.irq == LINE).unwrap();
+            lines::line_released(&CHIP, LINE);
+            *old = IrqBinding::empty();
+        }
+        bind(LINE, OTHER, 0, false);
+        fake::raise(LINE);
+        assert_eq!(deliver(0), Some(LINE));
 
-    /// An ACK with budget left unmasks (here, for a kernel handler); one that
-    /// comes while the budget is spent holds the line masked, and the
-    /// replenishment unmasks it.
-    ///
-    /// **Canary** `irq-ack-ignores-budget-canary`: the ACK unmasks a line
-    /// whose owner is out of budget.
+        assert_eq!(lines::ack_unmask(&CHIP, LINE, OWNER), Ack::NotBound);
+        assert!(fake::is_masked(LINE));
+        assert!(lines::IRQ_BINDINGS.lock_irqsave().iter().any(|b| b.active && b.irq == LINE && b.in_service));
+        assert_eq!(lines::ack_unmask(&CHIP, LINE, OTHER), Ack::Unmask);
+        assert!(!fake::is_masked(LINE));
+    }
+
+    /// **Canary** `irq-ack-ignores-budget-canary`: the ACK unmasks a line whose owner is out of budget.
     #[test]
     fn a_held_line_stays_masked_at_its_ack() {
         let _g = setup();
@@ -175,8 +160,31 @@ mod tests {
         assert_eq!(fake::take_log(), vec![Op::Unmask(LINE)], "the replenishment left it masked");
     }
 
-    /// The test line stands for the controller: its ACK sets the flag and
-    /// never reaches the chip, while every other line does.
+    /// The kernel gives a line back after a dropped event `limit` times; then it stays masked until the owner's ACK.
+    ///
+    /// **Canary.** Drop the `drops >= limit` check in `lines::rearm_dropped`: the third re-arm unmasks.
+    #[test]
+    fn dropped_rearm_bounded_until_ack() {
+        let _g = setup();
+        bind(LINE, OWNER, 0, false);
+        for _ in 0..2 {
+            fake::raise(LINE);
+            assert_eq!(deliver(0), Some(LINE));
+            assert_eq!(lines::rearm_dropped(&CHIP, LINE, OWNER, 2), Ack::Unmask);
+            assert!(!fake::is_masked(LINE));
+        }
+        fake::raise(LINE);
+        assert_eq!(deliver(0), Some(LINE));
+        assert_eq!(lines::rearm_dropped(&CHIP, LINE, OWNER, 2), Ack::Held);
+        assert!(fake::is_masked(LINE), "past the bound the line was given back");
+        assert_eq!(lines::rearm_dropped(&CHIP, LINE, OTHER, 2), Ack::NotBound);
+        assert_eq!(lines::ack_unmask(&CHIP, LINE, OWNER), Ack::Unmask);
+        assert!(!fake::is_masked(LINE));
+        fake::raise(LINE);
+        assert_eq!(deliver(0), Some(LINE));
+        assert_eq!(lines::rearm_dropped(&CHIP, LINE, OWNER, 2), Ack::Unmask, "the owner's ACK did not reset the count");
+    }
+
     #[test]
     fn the_test_line_never_reaches_the_chip() {
         let _g = setup();
@@ -192,10 +200,7 @@ mod tests {
         assert_eq!(fake::take_log(), vec![Op::Unmask(LINE + 1)]);
     }
 
-    // ── Move ────────────────────────────────────────────────────────────────
-
-    /// A chip that sends every line to CPU 5, whatever it is asked (riscv64's
-    /// boot-hart fallback has this shape).
+    /// Every line goes to CPU 5, the shape of riscv64's boot-hart fallback.
     struct Redirect;
     impl IrqChip for Redirect {
         fn claim(&self, cpu: u32) -> Option<u32> {
@@ -224,12 +229,8 @@ mod tests {
         }
     }
 
-    /// A stopping CPU's lines go where the chip routed them, and the binding
-    /// says that CPU; a refused line stays and is counted; a budgeted line
-    /// never moves (its CPU is never stopped); `back` returns a line home.
-    ///
-    /// **Canary** `irq-move-records-asked-canary`: the binding records the
-    /// CPU asked for, not the one the chip chose.
+    /// A refused line stays and is counted, a budgeted line never moves, and `back` returns a line home.
+    /// **Canary** `irq-move-records-asked-canary`: the binding records the CPU asked for, not the one the chip chose.
     #[test]
     fn a_moved_line_records_the_cpu_the_chip_chose() {
         let _g = setup();
@@ -247,7 +248,6 @@ mod tests {
         assert_eq!(lines::irq_binding_cpu(LINE), Some(1), "the line did not return home");
     }
 
-    /// A chip whose routing is overtaken by the owner's unbind.
     struct Unbinds;
     impl IrqChip for Unbinds {
         fn claim(&self, cpu: u32) -> Option<u32> {
@@ -278,8 +278,7 @@ mod tests {
         }
     }
 
-    /// The owner unbinds while hotplug routes its line: the line is not left
-    /// enabled and ring 3's with no binding behind it.
+    /// Hotplug must not leave the line enabled and ring 3's with no binding.
     #[test]
     fn move_racing_unbind_releases_line() {
         let _g = setup();
@@ -290,7 +289,6 @@ mod tests {
         assert!(fake::is_masked(LINE), "a released line is masked");
     }
 
-    /// A line bound again meanwhile is left as that bind made it.
     #[test]
     fn move_keeps_a_rebound_line() {
         let _g = setup();
@@ -314,17 +312,16 @@ mod tests {
         assert!(CHIP.owned(LINE), "the new owner's line was handed back");
     }
 
-    /// An MSI vector is enabled on the new CPU through the MSI ops (it has no
-    /// controller line), and its owner is told once ([`lines::take_moved`]).
+    /// An MSI has no controller line, so the move goes through the MSI ops.
     #[test]
-    fn a_moved_msi_is_told_once() {
+    fn moved_msi_told_once() {
         let _g = setup();
         lines::set_msi_ops(lines::MsiOps {
             supported: || true,
             alloc: || Some(40),
             free: |_| {},
             enable: |_, cpu| cpu < 4,
-            message: |id, cpu| Some((0xFEE0_0000 + u64::from(cpu) * 0x1000, id)),
+            message: |id, cpu, _| Some((0xFEE0_0000 + u64::from(cpu) * 0x1000, id)),
         });
         let mut b = binding(0x8000_0003, OWNER, 1, false);
         (b.msi, b.hw, b.port, b.key) = (true, 40, 9, 0x77);
@@ -339,7 +336,6 @@ mod tests {
         assert_eq!(lines::irq_move_cpu(&CHIP, 2, 7, false).failed, 1, "a CPU the vector cannot reach");
     }
 
-    /// The `msi-drop` records of `tid` so far, by their numbers.
     fn msi_drop_records(tid: u32) -> Vec<[u64; 3]> {
         use azos_decision::{Rule, Verdict};
         let mut v = Vec::new();
@@ -358,12 +354,8 @@ mod tests {
         lines::msi_drop(b);
     }
 
-    /// The drops of a throttle episode on a budgeted MSI binding are counted
-    /// and become one `msi-drop` record when the reservation is replenished:
-    /// the slot, the episode's drops, the total since boot.
-    ///
-    /// **Canary.** `msi-drop-unrecorded-canary`: the binding keeps no count,
-    /// so the drops leave no record.
+    /// One `msi-drop` record per replenished episode: the slot, that episode's drops, the total since boot.
+    /// **Canary.** `msi-drop-unrecorded-canary`: the binding keeps no count, so the drops leave no record.
     #[test]
     fn msi_drop_episodes_are_recorded() {
         let _g = setup();
@@ -384,8 +376,6 @@ mod tests {
         assert_eq!(msi_drop_records(OWNER).len(), before + 1, "an episode with no drop was recorded");
     }
 
-    /// A binding that is not budgeted (`IRQ_THREADED` off) is never throttled,
-    /// so its deliveries are never dropped.
     #[test]
     fn unbudgeted_msi_is_never_throttled() {
         let _g = setup();

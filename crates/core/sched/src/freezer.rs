@@ -192,7 +192,7 @@ fn thaw(set: &RowMask) {
 
 /// The process leader's row.
 fn row_of(idx: usize) -> u16 {
-    super::TASKS[proc_slot(idx)].mem.row
+    super::TASKS[proc_slot(idx)].mem.row.load(Ordering::Relaxed)
 }
 
 fn wake_parked(runs: impl Fn(u16) -> bool) {
@@ -286,7 +286,7 @@ pub fn set_busy() -> bool {
     (0..MAX_TASKS).any(|idx| {
         super::tid_for_idx(idx).is_some() && {
             let t = &super::TASKS[idx];
-            t.task_satp != 0 && freeze_rule::has(&m, row_of(idx)) && t.state() != TaskState::Blocked
+            t.task_satp != 0 && freeze_rule::has(&m, row_of(idx)) && matches!(t.state(), TaskState::Ready | TaskState::Running)
         }
     })
 }

@@ -8,10 +8,11 @@ use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::time_provider::TimeProvider;
 use rustls::{ClientConfig, ClientConnection, Connection, RootCertStore, ServerConfig, ServerConnection};
+
+pub use azos_tls::provider;
 
 /// Server name the fixtures' leaf certificate is issued for.
 pub const SERVER_NAME: &str = "probe.azos";
@@ -23,7 +24,7 @@ pub const FIXED_UNIX_SECS: u64 = 1_792_195_200;
 const CA_DER: &[u8] = include_bytes!("../pki/ca.der");
 /// Leaf for [`SERVER_NAME`], signed by the CA.
 const LEAF_DER: &[u8] = include_bytes!("../pki/leaf.der");
-/// Leaf ECDSA P-256 key, PKCS#8.
+/// Leaf Ed25519 key, PKCS#8.
 const LEAF_KEY_DER: &[u8] = include_bytes!("../pki/leaf_key.der");
 
 #[derive(Debug)]
@@ -48,10 +49,6 @@ impl TimeProvider for DeviceTime {
 /// True once the clock reads 2026-01-01 or later. Unset, it reads 1970 plus the uptime.
 pub fn clock_is_set() -> bool {
     SystemTime::now().duration_since(UNIX_EPOCH).is_ok_and(|d| d.as_secs() >= 1_767_225_600)
-}
-
-pub fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls_rustcrypto::provider())
 }
 
 /// Client that trusts the test CA only.

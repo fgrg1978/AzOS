@@ -52,7 +52,7 @@ azos_ktest::ktest_late! {
         // every pick takes the helper it holds unsaved, gives it up and
         // returns to the task on the CPU.
         if azos_percpu::nr_cpu_ids() < 2 {
-            return Err("needs 2 CPUs (a CPU the daemons are not pinned to)");
+            return azos_ktest::skip!("needs 2 CPUs (a CPU the daemons are not pinned to)");
         }
         let cpu = azos_percpu::nr_cpu_ids() - 1;
         azos_sched::task_create_affinity("unswitched-p", prober, cpu, PROBER_PRIO, cpu as i8);
@@ -132,7 +132,7 @@ fn prober2(cpu: usize) {
 azos_ktest::ktest_late! {
     fn save_gate_stuck_top_lets_lower_run() {
         if azos_percpu::nr_cpu_ids() < 2 {
-            return Err("needs 2 CPUs (a CPU the daemons are not pinned to)");
+            return azos_ktest::skip!("needs 2 CPUs (a CPU the daemons are not pinned to)");
         }
         let cpu = azos_percpu::nr_cpu_ids() - 1;
         azos_sched::task_create_affinity("save-gate-p", prober2, cpu, PROBER_PRIO, cpu as i8);

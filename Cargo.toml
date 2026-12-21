@@ -324,6 +324,7 @@ exclude = [
     # linux-abi-tests: the Linux personality's pure half.
     # Run with:  cd tests/host/linux-abi-tests && cargo test --release
     "tests/host/linux-abi-tests",
+    "tests/host/linux-vdso-tests",
     # linux-rt-tests: the Linux personality's ring-3 runtime.
     # Run with:  cd tests/host/linux-rt-tests && cargo test --release
     "tests/host/linux-rt-tests",
@@ -411,6 +412,7 @@ members = [
     "crates/core/image",
     "crates/core/ext-api",
     "crates/core/linux-abi",
+    "crates/core/linux-vdso",
     # The personality contract: ids, status encoding, the dispatch macro.
     "crates/core/personality",
     "crates/core/topology",
@@ -447,6 +449,7 @@ members = [
     "crates/drivers/actuator",
     "crates/drivers/power",
     "crates/drivers/rc-esc",
+    "crates/core/memory-api",
     "crates/core/mm",
     "crates/core/sched",
     "crates/core/sched-core",
@@ -455,12 +458,14 @@ members = [
     # The accelerator contract and its software backend.
     "crates/core/accel",
     "crates/drivers/accel-soft",
+    "crates/core/syscall-api",
     "crates/core/syscall",
     "crates/core/devhost",
     "crates/core/devhost-api",
     "crates/core/safety-list",
     "crates/fs",
     "crates/net/stack",
+    "crates/core/caps-ipc-api",
     "crates/core/caps",
     "crates/core/ipc",
     "crates/domains/robot/robot",
@@ -498,7 +503,10 @@ members = [
     "crates/core/libsys",
     "crates/core/ota",
     "crates/core/crypto",
+    "crates/core/crypto/crng",
+    "crates/core/crypto/ecdh",
     "crates/core/trace",
+    "crates/core/irq-time-api",
     "crates/core/irq",
     "crates/core/ktest",
     "crates/core/chaos",
@@ -680,6 +688,8 @@ azos_inspect   = { path = "crates/core/inspect" }
 azos_devif     = { path = "crates/core/devif" }
 azos_idl       = { path = "crates/core/idl" }
 azos_crypto    = { path = "crates/core/crypto" }
+azos_crng      = { path = "crates/core/crypto/crng" }
+azos_ecdh      = { path = "crates/core/crypto/ecdh" }
 azos_topology  = { path = "crates/core/topology" }
 azos_pkg       = { path = "crates/core/pkg" }
 azos_drv_api = { path = "crates/drivers/api" }
@@ -708,12 +718,12 @@ azos_usb_net = { path = "crates/drivers/usb-net" }
 [profile.release]
 opt-level = 2
 debug = true       # Keep debug info for GDB
-# LTO breaks global_asm sometimes. ALSO load-bearing for correctness:
-# `cap_store::resolve_only_untrusted` (crates/core/caps/src/cap_store.rs) relies on
-# its two `idx_for_tid` scans surviving as two distinct scans — verified on
-# the release artifact under lto = false. Enabling LTO could let the compiler
-# CSE the confirmation pass into nothing; re-audit that function before
-# flipping this.
+# Off for anything cargo builds on its own (host suites, `cargo check`). The kernel's
+# make recipes take the mode from the Kconfig choice KERNEL_LTO (tools/build/cargo_lto.sh),
+# which sets CARGO_PROFILE_RELEASE_LTO. Correctness does not depend on it: the one
+# lock-free lookup that relies on a confirmation pass (`azos_sched::tid_scan`, behind
+# `idx_for_tid`) reads atomics around an explicit `fence(Acquire)`, which the optimiser
+# keeps at any level; the asm symbols are checked by tools/lint/kernel_symbols.py.
 lto = false
 # One codegen unit per crate: with the default 16, rustc groups a crate's items
 # into units by module, so moving code between files changes which functions

@@ -7,6 +7,7 @@ publish = false
 description = "The AzOS Zenoh gateway (ring 3): a client of one Zenoh router over TCP that serves the Decisions ops under the Kconfig key (ZENOH_DECISIONS_KEY). A Zenoh peer asks for an op as a query; the gateway turns it into one warrant-guarded IDL op the kernel admits or refuses, and answers with the decision record that is the receipt. The kernel's decision records are published as topics. Never the warrant transport between nodes (that is rpcsrv). Excluded from workspace; built standalone."
 
 [dependencies]
+azos_rpc = { path = "../../lib/rpc", features = ["peer-socket"] }
 azos_libsys = { path = "../../../crates/core/libsys" }
 azos_abi = { path = "../../../crates/core/abi" }
 azos_idl = { path = "../../../crates/core/idl" }

@@ -2,57 +2,36 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Shared measurement core for the Azos-vs-Linux comparison.
 //!
-//! **The whole point of this file is that there is only one of it.** The two
-//! builds differ *only* in the `Abi` implementation they link against — same
-//! loop bodies, same iteration counts, same arithmetic, same clock. Writing two
-//! programs would compare two programmers; this compares two kernels.
+//! The two builds differ only in the `Abi` implementation they link: same loop bodies,
+//! iteration counts, arithmetic and clock.
 //!
-//! # The clock, and why `rdtime`
+//! The clock is the time counter ring 3 can read (RISC-V `time`, aarch64 `cntvct_el0`,
+//! x86_64 TSC): the one clock both sides have without a syscall. `clock_gettime` would be a
+//! vDSO read on Linux and measure a different mechanism.
 //!
-//! Both sides read the RISC-V `time` CSR from user mode (aarch64:
-//! `cntvct_el0`; x86_64: the TSC, its rate calibrated at start). Linux enables
-//! `scounteren.TM` and so does this kernel (`latbench` already reads it from
-//! ring 3), so it is the one clock available to both without going through a
-//! syscall — which matters, because on Linux the obvious alternative
-//! (`clock_gettime`) is served by the vDSO and would silently measure a
-//! *different* mechanism on each side.
-//!
-//! # What these numbers mean, and what they do not
-//!
-//! Under QEMU TCG absolute nanoseconds are close to meaningless: emulation
-//! taxes traps and atomics far more than arithmetic, and the two kernels do not
-//! use them in the same proportion. **Ratios within a single run transfer;
-//! nanoseconds across runs do not.** Every report therefore prints the raw
-//! ticks and the per-op cost *relative to the syscall floor measured in that
-//! same run*, which is the number worth comparing between the two sides.
+//! Absolute nanoseconds under QEMU TCG do not transfer between runs; ratios within one run
+//! do. Each report prints the raw ticks and the per-op cost relative to that run's syscall
+//! floor.
 
-#![allow(dead_code)]
+#![expect(dead_code, reason = "Each benchmark image includes the common definitions for lanes selected by its backend")]
 
 // Every clock site below has one branch per ISA; a fourth ISA must add its own.
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("vsbench: riscv64, aarch64 and x86_64 only (bench_core's clock)");
 
-/// Iterations per batch. Large enough that the 100 ns tick granularity is
-/// noise against the total, small enough to finish under TCG.
+/// Iterations per batch: enough that the 100 ns tick granularity is noise, few enough for TCG.
 pub const N: u64 = 2000;
 
-/// Fewer iterations for batches whose per-op cost is orders of magnitude
-/// higher (anything that touches a device or forks).
+/// Fewer iterations for lanes whose per-op cost is orders of magnitude higher (devices, fork).
 pub const N_SLOW: u64 = 64;
 
-/// `time` CSR frequency on QEMU virt, both sides (RISC-V; see `scale_ticks`
-/// for aarch64).
+/// `time` CSR frequency on QEMU virt (RISC-V); see `scale_ticks` for the other ISAs.
 pub const TIMER_HZ: u64 = 10_000_000;
 
 /// Counter ticks → nanoseconds, integer-only: `ticks * 1e9 / hz / iters`.
 ///
-/// **The frequency is per ISA, and on aarch64 it is read, not assumed.** The
-/// `TIMER_HZ` constant is RISC-V's `time` CSR on QEMU virt. aarch64's
-/// `cntvct_el0` runs at whatever `CNTFRQ_EL0` says — 1 GHz under QEMU
-/// `-cpu max` — and dividing it by RISC-V's 10 MHz made every aarch64 lane
-/// read 100x too high (a 41,300-"instruction" syscall floor).
-/// `CNTFRQ_EL0` is readable at EL0 whenever `cntvct_el0` is, which this
-/// binary already relies on. RISC-V keeps its original expression unchanged.
+/// The frequency is per ISA: `TIMER_HZ` on RISC-V, `CNTFRQ_EL0` read at EL0 on aarch64 (1 GHz
+/// under QEMU `-cpu max`), the calibrated TSC rate on x86_64.
 #[inline(always)]
 fn scale_ticks(ticks: u64, iters: u64) -> u64 {
     #[cfg(target_arch = "riscv64")]
@@ -64,8 +43,7 @@ fn scale_ticks(ticks: u64, iters: u64) -> u64 {
         // u128: at 1 GHz, `ticks * 1e9` overflows u64 after ~18 s of ticks.
         (ticks as u128 * 1_000_000_000 / hz.max(1) as u128 / iters.max(1) as u128) as u64
     }
-    // x86_64: the TSC, at the rate `calibrate_tsc` measured at start. Never
-    // RISC-V's 10 MHz: that would be aarch64's 100x bug again.
+    // x86_64: the TSC at the rate `calibrate_tsc` measured, never RISC-V's 10 MHz.
     #[cfg(target_arch = "x86_64")]
     {
         let hz = TSC_HZ.load(core::sync::atomic::Ordering::Relaxed);
@@ -75,37 +53,28 @@ fn scale_ticks(ticks: u64, iters: u64) -> u64 {
 
 /// The TSC rate on x86_64, measured once by [`calibrate_tsc`] (0 before).
 ///
-/// x86_64 has no architectural register that states the TSC rate to ring 3
-/// (CPUID 15H/16H are optional and QEMU TCG fills neither reliably), so it
-/// is measured, the same way on both sides, against each kernel's own
-/// monotonic nanosecond clock. Under QEMU TCG the TSC is QEMU's virtual
-/// clock in ns, so with `-icount shift=0` this comes out at 1 GHz and one
-/// tick is one guest instruction, as on the other two ISAs.
-// arch-only: the other two ISAs read their counter's rate (RISC-V's fixed
-// `time` CSR rate, aarch64's CNTFRQ_EL0); only the TSC has to be measured.
+/// No register states it to ring 3 (CPUID 15H/16H are optional and unreliable under TCG), so
+/// it is measured against each kernel's own ns clock; with `-icount shift=0` it comes out at
+/// 1 GHz.
+// arch-only: the other two ISAs read their counter's rate; only the TSC has to be measured.
 #[cfg(target_arch = "x86_64")]
 static TSC_HZ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Length of [`calibrate_tsc`]'s window, in the kernel clock's ns. One
-/// millisecond is a million guest instructions under `-icount shift=0`: long
-/// enough that the two clock reads' own cost is under 0.1% of it.
+/// Length of [`calibrate_tsc`]'s window in the kernel clock's ns: a million guest instructions
+/// under `-icount shift=0`, so the clock reads' own cost stays under 0.1 % of it.
 // arch-only: see TSC_HZ.
 #[cfg(target_arch = "x86_64")]
 pub const TSC_CALIBRATE_NS: u64 = 1_000_000;
 
-/// The give-up bound of [`calibrate_tsc`], in TSC ticks: what a 100 GHz TSC
-/// (the kernel's own `TSC_HZ_MAX` plausibility ceiling,
-/// `arch/x86_64/src/timer.rs`) ticks in one window. Past it with
-/// the ns clock short of the window, that clock is not advancing.
+/// Give-up bound of [`calibrate_tsc`] in TSC ticks: a 100 GHz TSC (the kernel's `TSC_HZ_MAX`)
+/// over one window. Past it with the ns clock short of the window, that clock is not advancing.
 // arch-only: see TSC_HZ.
 #[cfg(target_arch = "x86_64")]
 pub const TSC_CALIBRATE_GIVEUP_TICKS: u64 = 100 * TSC_CALIBRATE_NS;
 
-/// Measure the TSC rate against `now_ns` (each side's monotonic ns clock)
-/// and keep it for `scale_ticks`. Called once, first thing, by both sides'
-/// entry points on x86_64. `None` when `now_ns` does not advance (a kernel
-/// with no ns clock in ring 3): the caller refuses the run rather than hang
-/// or report numbers at a made-up scale.
+/// Measure the TSC rate against `now_ns` (each side's monotonic ns clock) for `scale_ticks`;
+/// called first by both entry points on x86_64. `None` when `now_ns` does not advance: the
+/// caller refuses the run.
 // arch-only: see TSC_HZ.
 #[cfg(target_arch = "x86_64")]
 pub fn calibrate_tsc(now_ns: impl Fn() -> u64) -> Option<u64> {
@@ -126,16 +95,12 @@ pub fn calibrate_tsc(now_ns: impl Fn() -> u64) -> Option<u64> {
 #[inline(always)]
 pub fn rdtime() -> u64 {
     let t: u64;
-    // `nomem`/`nostack`: reads a CSR (RISC-V) or the generic timer's virtual
-    // counter (aarch64 — `cntvct_el0`; see `crates/core/libsys/src/lib.rs`'s
-    // `read_time_csr` for the same pairing), touches neither.
+    // `nomem`/`nostack`: the counter read touches no memory.
     #[cfg(target_arch = "riscv64")]
     unsafe { core::arch::asm!("rdtime {}", out(reg) t, options(nomem, nostack)) };
     #[cfg(target_arch = "aarch64")]
     unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) t, options(nomem, nostack)) };
-    // x86_64: the TSC (`CR4.TSD` clear on both kernels, so `rdtsc` runs in
-    // ring 3). Not `rdtscp`/fenced: the other two reads are not serializing
-    // either, and the lanes are batch means.
+    // x86_64: the TSC (`CR4.TSD` clear on both kernels); unfenced like the other two reads.
     #[cfg(target_arch = "x86_64")]
     {
         let (lo, hi): (u32, u32);
@@ -147,16 +112,11 @@ pub fn rdtime() -> u64 {
 
 // ── Ring-3 performance counters (cycle lanes) ──────────────────────────────
 //
-// Where the platform lets ring 3 read its cycle and retired-instruction
-// counters, every lane that goes through [`batch`] also reports cycles and
-// instructions per op next to ns/op: ns/op says how long, cycles say how much
-// work the core did, and instructions per cycle say whether it was stalled.
-// Both sides read the counters the same way and each reports what its
-// platform gives: AzOS publishes them in the vDSO hwcap word (PMU_CYCLES,
-// PMU_INSTR; Kconfig PMU_USER), so a program never traps on a closed counter;
-// Linux gives ring 3 neither without a perf event, so its [`Abi::pmc`] is 0
-// and no line is printed. Under QEMU TCG with `-icount` a "cycle" is the
-// emulator's idea of one; on hardware it is the core clock.
+// Where ring 3 can read the cycle and retired-instruction counters, every [`batch`] lane also
+// reports cycles and instructions per op. AzOS publishes them in the vDSO hwcap word
+// (PMU_CYCLES, PMU_INSTR; Kconfig PMU_USER); Linux gives ring 3 neither without a perf event,
+// so its [`Abi::pmc`] is 0 and no line is printed. Under TCG `-icount` a cycle is the
+// emulator's.
 
 /// [`Abi::pmc`] bits.
 pub const PMC_CYCLES: u8 = 1;
@@ -165,9 +125,8 @@ pub const PMC_INSTR: u8 = 2;
 /// `1 << 30`, `(1 << 30) | 1`), not core counters 0 and 1.
 pub const PMC_X86_FIXED: u8 = 4;
 
-/// Counter widths: a delta is masked to them. x86 counters are 48 bits wide,
-/// aarch64 event counters 32 (64 only with PMUv3p5, which ring 3 cannot see:
-/// a delta under 2^32 is right either way, and a batch is far below that).
+/// Counter widths: a delta is masked to them (x86 48 bits; aarch64 event counters 32, which a
+/// batch stays far below).
 #[cfg(target_arch = "x86_64")]
 const PMC_CYCLE_MASK: u64 = (1 << 48) - 1;
 #[cfg(not(target_arch = "x86_64"))]
@@ -191,13 +150,10 @@ static PMC_LAST: [core::sync::atomic::AtomicU64; 3] = [
 /// [`Abi::placement`] of this run, as a `usize` (0: none).
 static PMC_PLACE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// Turn the counters on, once at start: `mask` is [`Abi::pmc`], `place` is
-/// [`Abi::placement`].
+/// Turn the counters on, once at start: `mask` is [`Abi::pmc`], `place` is [`Abi::placement`].
 ///
-/// The counters are per CPU and each CPU started its own at a different
-/// moment, so the delta of a batch is meaningful only when the whole batch ran
-/// on one CPU. [`batch`] stamps the placement before and after and keeps the
-/// cycle figures only when the two stamps match.
+/// Counters are per CPU and started at different moments, so [`batch`] keeps its cycle figures
+/// only when the placement stamps before and after match.
 pub fn pmc_enable(mask: u8, place: fn() -> Option<u64>) {
     PMC_PLACE.store(place as usize, core::sync::atomic::Ordering::Relaxed);
     PMC_MASK.store(mask, core::sync::atomic::Ordering::Relaxed);
@@ -287,21 +243,13 @@ pub fn per_op(total: u64, iters: u64) -> u64 {
     if iters == 0 { 0 } else { total / iters }
 }
 
-/// Everything the core needs from the host kernel. One impl per side; nothing
-/// else in this file is allowed to know which kernel it is running on.
+/// Everything the core needs from the host kernel; one impl per side.
 pub trait Abi {
-    /// The cheapest syscall that still crosses the ring boundary. This is the
-    /// floor every other number is quoted against.
-    /// `(voluntary, involuntary)` context switches this task has performed,
-    /// or `None` if the kernel cannot say.
+    /// `(voluntary, involuntary)` context switches this task has performed, or `None`.
     ///
-    /// **The unit is SWITCHES, not calls, on both sides**, and that is the
-    /// whole reason this exists. `switch-loaded` divides a wall-clock total by
-    /// a yield count and calls the result the cost of a context switch — which
-    /// is only true if each yield switched. Linux answers from `getrusage`'s
-    /// `ru_nvcsw`; AzOS from `DOMAIN_TASKINFO`, which counts at the one place a
-    /// task actually loses the CPU. A yield that found nothing better to run
-    /// is in neither number, on either system.
+    /// The unit is switches, not calls: Linux answers from `getrusage`'s `ru_nvcsw`, AzOS from
+    /// `DOMAIN_TASKINFO`, which counts where a task actually loses the CPU. A yield that
+    /// switched nothing is in neither number.
     fn ctx_switches(&self) -> Option<(u64, u64)>;
 
     /// The hart (CPU) this task is running on, or `None` if the kernel cannot
@@ -309,11 +257,11 @@ pub trait Abi {
     /// Only ever read outside a measured batch.
     fn current_cpu(&self) -> Option<u64>;
 
+    /// The cheapest syscall that crosses the ring boundary: the floor every number is quoted against.
     fn null_syscall(&self);
     /// Give up the CPU voluntarily.
     fn yield_now(&self);
-    /// Write bytes to the console/stderr. Never called inside a measured
-    /// batch — see the module doc.
+    /// Write bytes to the console/stderr; never inside a measured batch.
     fn write(&self, bytes: &[u8]);
     /// The lane filter this run was given ([`Lanes`]); all lanes by default.
     fn lanes(&self) -> Lanes { Lanes::all() }
@@ -377,14 +325,11 @@ impl Lanes {
 
 /// One measured batch: `iters` calls of `body`, returning elapsed ticks.
 ///
-/// `#[inline(never)]` on purpose: the two builds must run the same shape of
-/// loop, and letting the optimiser fold a trivial `body` into the timing
-/// brackets on one side only would produce a difference that is an artefact of
-/// inlining, not of the kernel.
+/// `#[inline(never)]` so both builds run the same loop shape: folding a trivial `body` into the
+/// timing brackets on one side would be an inlining artefact.
 #[inline(never)]
 pub fn batch<F: FnMut()>(iters: u64, mut body: F) -> u64 {
-    // The placement stamps bracket the counter reads and stay outside the
-    // timed span. Counters off: no stamp, no system call.
+    // Placement stamps bracket the counter reads, outside the timed span; counters off: no stamp.
     let on = PMC_MASK.load(core::sync::atomic::Ordering::Relaxed) != 0;
     let p0 = if on { pmc_place() } else { None };
     let (c0, i0) = (pmc_cycles(), pmc_instret());
@@ -396,8 +341,7 @@ pub fn batch<F: FnMut()>(iters: u64, mut body: F) -> u64 {
     }
     let ticks = rdtime() - t0;
     let (dc, di) = (pmc_cycles().wrapping_sub(c0) & PMC_CYCLE_MASK, pmc_instret().wrapping_sub(i0) & PMC_INSTR_MASK);
-    // A batch that moved CPU (or whose stamps are unknown) subtracts two
-    // unrelated counters: it reports no cycle line rather than a wrong one.
+    // A batch that moved CPU subtracts unrelated counters: no cycle line rather than a wrong one.
     if on && p0.is_some() && pmc_place() == p0 {
         pmc_note(ticks, dc, di);
     }
@@ -406,7 +350,6 @@ pub fn batch<F: FnMut()>(iters: u64, mut body: F) -> u64 {
 
 /// Nanoseconds per operation, integer-only (neither build has an FPU).
 pub fn ns_per_op(ticks: u64, iters: u64) -> u64 {
-    // Ordered to avoid overflow and keep integer precision.
     scale_ticks(ticks, iters)
 }
 
@@ -419,59 +362,32 @@ pub fn rel_x100(ticks: u64, iters: u64, floor_ns: u64) -> u64 {
 
 // ── IPC round trip ─────────────────────────────────────────────────────────
 //
-// The unit is one **request/response round trip between two tasks**, measured
-// from the client. Not "one syscall": the two kernels do not spend the same
-// number of syscalls per round trip, and that difference is the result rather
-// than a flaw in the comparison. Azos merges request, block and
-// reply-receive into a single `SYS_IPC_FAST_CALL`; a Linux pipe pair costs the
-// client a `write` and a `read`. Quoting round trips against each side's own
-// syscall floor is what makes those two shapes comparable.
+// The unit is one request/response round trip between two tasks, measured from the client, not
+// one syscall: AzOS merges request, block and reply-receive into one `SYS_IPC_FAST_CALL`, a
+// Linux pipe pair costs the client a `write` and a `read`. Quoting round trips against each
+// side's own syscall floor makes the shapes comparable.
 
 /// Measured round trips.
 pub const N_IPC: u64 = 500;
 
-/// Round trips executed and thrown away before the measured batch.
-///
-/// Two jobs. **The startup race**: the parent can reach its first call before
-/// the forked child has reached its first accept, and a client that gives up
-/// returns failure — a measured batch that silently absorbed those would be
-/// reporting failed calls as fast ones. **Warm-up**: in every run of this
-/// harness so far the second floor measurement came out below the first, which
-/// points at icache warm-up rather than random noise; a brand-new code path
-/// deserves the same courtesy.
+/// Round trips run and discarded before the measured batch: they absorb the startup race (the
+/// parent can reach its first call before the forked child accepts, and a failed call would
+/// count as a fast one) and the icache warm-up.
 pub const N_IPC_WARM: u64 = 50;
 
 /// Request word that tells the server to stop and exit.
 ///
-/// **Why a sentinel rather than a shared count.** A shared count was the first
-/// design and it is wrong here: the client's rendezvous retries mean the
-/// number of round trips that actually reach the server is not known in
-/// advance, so client and server would disagree and the last call would block
-/// on a peer that had already exited. The sentinel makes termination an
-/// explicit part of the protocol instead of something both sides infer.
-/// **Defined in `serve.rs` and re-exported here**, not declared twice. The
-/// server half runs in a different binary (`VSSRV.ELF`) that pulls that file
-/// with `#[path]`; two declarations of the same protocol constant is exactly
-/// how the two halves would drift apart.
+/// A sentinel rather than a shared count: the client's rendezvous retries make the number of
+/// round trips reaching the server unknown in advance. Defined in `serve.rs` (the server binary
+/// pulls it with `#[path]`) and re-exported here so the two halves cannot drift.
 pub use crate::ipc_proto::IPC_SENTINEL;
 
-/// Safety bound on how many round trips the server will serve before giving
-/// up and exiting on its own.
-///
-/// Belt and braces: the sentinel is what normally stops it, and this only
-/// matters if the sentinel is lost — in which case the server exits instead of
-/// spinning forever inside a benchmark run.
+/// Bound on the round trips the server serves before exiting on its own, should the sentinel be lost.
 pub const N_IPC_TOTAL: u64 = (N_IPC_WARM + N_IPC) * 4;
 
-/// How many times the client retries its first call while the freshly forked
-/// child works its way to its first `accept`.
-///
-/// **This is a real race, not a hypothetical.** The parent returns from
-/// `fork()` and can reach its first call before the child has been scheduled
-/// at all; the kernel's fast-path call gives up rather than blocking forever
-/// on a server that is not accepting yet. Retrying with a yield in between is
-/// the rendezvous. It happens strictly **before** the measured batch — inside
-/// it, a failure stays fatal.
+/// Retries of the client's first call while the freshly forked child gets to its first
+/// `accept`: the kernel's fast-path call gives up instead of blocking on a server that is not
+/// accepting yet. Strictly before the measured batch; inside it a failure stays fatal.
 pub const IPC_RENDEZVOUS_TRIES: u64 = 20_000;
 
 /// Which side of the fork this process ended up on.
@@ -483,22 +399,15 @@ pub enum Role {
     Server,
 }
 
-/// The second half of the ABI: everything that needs a peer process.
-///
-/// Split from [`Abi`] so the single-task measurements stay usable on their own
-/// — if the fork fails, floor and yield are still valid numbers.
+/// The part of the ABI that needs a peer process, split from [`Abi`] so the single-task lanes stay usable if the fork fails.
 pub trait Ipc {
-    /// Fork. `Some(Role::Client)` in the parent, `Some(Role::Server)` in the
-    /// child, `None` if the fork itself failed.
-    ///
-    /// Any shared state the two sides need (Linux's pipe fds) must be
-    /// established **before** the fork returns: after it, the two address
-    /// spaces are copy-on-write and neither can see the other's writes.
+    /// Fork. `Some(Role::Client)` in the parent, `Some(Role::Server)` in the child, `None` on
+    /// failure. Shared state (Linux's pipe fds) must exist before the fork returns: afterwards
+    /// the address spaces are copy-on-write.
     fn spawn_peer(&self) -> Option<Role>;
 
-    /// One round trip. `Err(code)` carries the kernel's own error so a
-    /// failure can be diagnosed instead of guessed — never a substituted
-    /// value, because a failed call is *fast* and would flatter the result.
+    /// One round trip. `Err(code)` is the kernel's own error, never a substituted value: a failed
+    /// call is fast and would flatter the result.
     fn round_trip(&self, peer: u64, val: u64) -> Result<u64, i64>;
 
     /// Serve round trips until a request whose first word is [`IPC_SENTINEL`]
@@ -509,19 +418,10 @@ pub trait Ipc {
 
 // ── Memory ─────────────────────────────────────────────────────────────────
 //
-// Two measurements, and they are deliberately different questions.
-//
-// **`mmap+munmap`** is bookkeeping: the kernel's cost to create and destroy an
-// anonymous mapping, with no page ever touched. **`page-fault`** is the demand
-// path: a region mapped once, then one byte written per page, so every
-// iteration is a fault the kernel has to resolve by allocating and installing
-// a frame.
-//
-// They are comparable across the two kernels because both demand-page
-// anonymous memory rather than populating it at map time — Azos routes
-// `mmap` through its `demand` module, Linux does the same for
-// `MAP_ANONYMOUS`. If either side ever populated eagerly, the fault lane would
-// be measuring nothing on that side and the two numbers would be unrelated.
+// `mmap+munmap` is bookkeeping: create and destroy an anonymous mapping, no page touched.
+// `page-fault` is the demand path: map once, write one byte per page, so every iteration is a
+// fault that allocates and installs a frame. Both kernels demand-page anonymous memory (AzOS
+// through its `demand` module), which is what makes the fault lane comparable.
 
 /// Page size on both sides.
 pub const PAGE: u64 = 4096;
@@ -542,14 +442,9 @@ pub trait Mem {
     fn unmap(&self, base: u64, len: u64) -> Result<(), i64>;
 }
 
-/// How many times the client retries one round trip before giving up.
-///
-/// A failed fast call on Azos is not "IPC unavailable": it is the K-C10
-/// spurious-wake backstop in `crates/core/syscall/src/dispatch.rs` returning -1
-/// after `MAX_SPURIOUS_WAKES` turns, with the server still alive and still
-/// willing to answer. Retrying is what a real caller does, so the measurement
-/// does it too — and counts it, because a number that hides its own spin is
-/// not a measurement.
+/// Retries of one round trip before giving up: a failed fast call on Azos can be the K-C10
+/// spurious-wake backstop (after `MAX_SPURIOUS_WAKES`) with the server still alive. The
+/// measurement retries like a real caller and counts the retries.
 pub const IPC_RETRY_BUDGET: u64 = 64;
 
 /// Map-and-touch rounds. Each round maps [`N_FAULT_PAGES`] pages, writes one
@@ -558,41 +453,18 @@ pub const N_MEM_ROUNDS: u64 = 8;
 
 // ── Tail latency ───────────────────────────────────────────────────────────
 //
-// **Why the mean is the wrong number for a robot.** Every lane above reports
-// total ticks divided by iterations. That is the right way to compare
-// mechanisms, and it is useless for the question a control loop actually asks:
-// *what is the worst this can take?* A 40 Hz loop with a 25 ms budget does not
-// care that the average syscall costs 2 us; it cares that one in a thousand
-// costs 30 ms, because that one misses the deadline.
+// The mean says nothing about the worst case a control loop must meet (one call in a thousand
+// at 30 ms misses a 25 ms deadline), and it hid the spurious `-1` of fast IPC (~1 call in 30).
+// Each operation is bracketed by `rdtime` and its delta filed in a log2 histogram (no
+// allocation, 32 octaves); the shape, bimodal or long-tailed, is what matters.
 //
-// This harness has already been bitten by exactly that. The spurious `-1` from
-// fast-IPC happened on roughly 1 call in 30 and was **invisible in the mean** —
-// it was found by hand, from a failing assertion, after hours. A tail
-// measurement reports it on the first run.
-//
-// **Method.** Each operation is bracketed by `rdtime` and its delta is filed
-// into a log2 histogram: bucket `k` holds deltas in `[2^k, 2^(k+1))` ticks. No
-// allocation, 32 counters, and the resolution is coarse but the *shape* is
-// what matters — a bimodal distribution or a decade-wide tail shows up
-// unmistakably.
-//
-// **The overhead is real and deliberately symmetric.** Two `rdtime` reads per
-// operation cost something (under TCG they are a helper call, not a CSR read),
-// so these numbers are NOT comparable with the mean lanes above. They are
-// comparable with the *same* lane on the other kernel, which is the whole
-// point.
+// The two `rdtime` reads per operation cost something (a helper call under TCG), so these
+// numbers are comparable only with the same lane on the other kernel, not with the mean lanes.
 
-/// Number of octaves tracked. 32 octaves of timer ticks is far more range
-/// than any syscall will ever need; anything above saturates into the top
-/// bucket and is reported by `max` anyway.
+/// Octaves tracked; anything above saturates into the top bucket and is reported by `max`.
 const TAIL_OCTAVES: usize = 32;
-/// Linear sub-buckets inside each octave.
-///
-/// **Why not plain log2.** The first version used one bucket per octave, and
-/// on a tight distribution it reported `p50 == p99` for every lane — true, and
-/// useless: it only said "99 % of samples are within a factor of two of the
-/// median". Four sub-buckets bring the resolution to ~19 %, which is enough to
-/// separate "predictable" from "has a shoulder".
+/// Linear sub-buckets per octave: one bucket per octave gave `p50 == p99` on a tight
+/// distribution; four give ~19 % resolution, enough to tell "predictable" from "has a shoulder".
 const TAIL_SUB: usize = 4;
 const TAIL_BUCKETS: usize = TAIL_OCTAVES * TAIL_SUB;
 
@@ -635,11 +507,8 @@ impl Tail {
         self.buckets[Self::bucket_of(d)] += 1;
     }
 
-    /// Lower edge of the bucket holding the `q`-th permille sample, in ticks.
-    ///
-    /// A *lower bound* on the true quantile, by construction: the bucket's
-    /// lower edge, never its midpoint. Reporting the optimistic end of the
-    /// bucket keeps this from ever overstating a tail.
+    /// Lower edge of the bucket holding the `q`-th permille sample, in ticks: a lower bound on the
+    /// true quantile, so a tail is never overstated.
     pub fn quantile_ticks(&self, permille: u64) -> u64 {
         if self.n == 0 { return 0; }
         let target = self.n * permille / 1000;
@@ -663,10 +532,7 @@ impl Tail {
     }
 }
 
-/// Run `body` `iters` times, timing each call individually.
-///
-/// `#[inline(never)]` for the same reason as [`batch`]: the compiler must not
-/// hoist the measured work out of the loop.
+/// Run `body` `iters` times, timing each call; `#[inline(never)]` as [`batch`].
 #[inline(never)]
 pub fn batch_tail<F: FnMut()>(iters: u64, mut body: F) -> Tail {
     let mut t = Tail::new();
@@ -696,19 +562,11 @@ pub const N_BRK: u64 = 200;
 /// creation is the most expensive thing either kernel does here.
 pub const N_PROC: u64 = 40;
 
-/// The two lanes that were used but never measured.
-///
-/// `fork` in particular: the IPC lane has been forking a peer since the first
-/// version and throwing the cost away. Creating and destroying a process is
-/// among the most expensive operations either kernel offers, it is directly
-/// comparable, and it was invisible.
+/// The `brk` and fork lanes: process creation is among the most expensive things either kernel does.
 pub trait Proc {
-    /// Grow the heap by `delta` bytes: Linux moves the program break, AzOS
-    /// (which has none) maps `delta` bytes. `Err` on refusal.
-    ///
-    /// Measured as *growth*, never shrink-and-regrow: a kernel that keeps the
-    /// pages on shrink would answer the second `brk` for free and the lane
-    /// would be timing bookkeeping instead of allocation.
+    /// Grow the heap by `delta` bytes: Linux moves the program break, AzOS (no break) maps `delta`
+    /// bytes. `Err` on refusal. Growth only: a kernel keeping pages on shrink would answer a
+    /// regrow for free.
     fn brk_grow(&self, delta: u64) -> Result<u64, i64>;
 
     /// Time-protect this process's switches, or stop (`tp-pingpong`). AzOS
@@ -723,79 +581,40 @@ pub trait Proc {
     /// Terminate the child process. Never returns.
     fn exit_child(&self) -> !;
 
-    /// Fork; the child exits immediately; the parent waits for THAT child
-    /// and reaps it before returning. The full cycle: fork, the child's
-    /// exit (its teardown included), the reap.
+    /// Fork; the child exits; the parent reaps that child before returning (fork, the child's
+    /// teardown, the reap).
     ///
-    /// **The child's exit is inside the caller's timed window by
-    /// construction.** This returns `Ok` only once a targeted,
-    /// non-blocking reap of the child it just made has answered with that
-    /// child's id, i.e. after the kernel finished the child's exit; anything
-    /// else is an `Err`, and a failed lane reports no number. It used to
-    /// poll ONCE for any finished child and returned: the child it had
-    /// just made usually ran after the parent's poll, and on a kernel whose
-    /// scheduler kept the parent running (the gate's `bench-minimal` build)
-    /// the children ran after the timed batch, so the lane read ~68k
-    /// instructions of fork without any exit in it, while the same lane on
-    /// the default build carried most exits. Not a number to compare.
+    /// The child's exit is inside the timed window: `Ok` only once a targeted non-blocking reap
+    /// answered with that child's id, anything else is `Err` and the lane reports no number.
+    /// Polling once for any finished child let the children run after the batch on a scheduler
+    /// that kept the parent running (`bench-minimal`).
     ///
-    /// It is the same operation as [`fork_exit_wait`](Proc::fork_exit_wait)
-    /// (each side's own targeted `WNOHANG` poll with a yield between looks,
-    /// for the reasons given there), and implemented by it. The two lanes
-    /// are kept as a repeat of each other: their difference is run-to-run
-    /// noise, nothing else.
+    /// The same operation as [`fork_exit_wait`](Proc::fork_exit_wait), implemented by it; the two
+    /// lanes repeat each other and differ only by noise.
     fn fork_exit(&self) -> Result<(), i64>;
 
-    /// Fork; the child exits; **the parent reaps it**. The full life cycle.
+    /// Fork; the child exits; the parent reaps it.
     ///
-    /// # The comparison this lane has to earn
+    /// Both sides poll with `WNOHANG` and yield between attempts: Linux's `wait4` blocks by
+    /// default and AzOS's `wait` is `WNOHANG` and cannot block, so timing one against the other
+    /// would pit a sleep against a spin.
     ///
-    /// The easy version would be `wait4` on Linux against `wait` on Azos,
-    /// and it would be a false comparison of exactly the shape the vDSO lane
-    /// below refuses: Linux's `wait4` BLOCKS by default and Azos's `wait` is
-    /// `WNOHANG` and cannot block at all. Timing one against the other pits a
-    /// sleep against a spin and produces a spectacular, meaningless number.
+    /// The number is fork + the scheduler getting round to the child + exit + reap, scheduler
+    /// dependent on both sides.
     ///
-    /// So both sides poll with `WNOHANG` and yield between attempts. That is
-    /// the same operation on both, and it is the operation Azos actually
-    /// offers.
-    ///
-    /// # What the number contains, stated because it is not only syscall cost
-    ///
-    /// The poll loop runs until the child has actually died and been reaped,
-    /// so this measures fork + the scheduler getting round to the child + exit
-    /// + reap. It is scheduler-dependent on BOTH sides.
-    /// [`fork_exit`](Proc::fork_exit) is this same operation (it used to stop
-    /// before the child's exit, see there).
-    ///
-    /// # Sentinels differ, and conflating them would hide a failure
-    ///
-    /// "No child has finished yet" is `0` from Linux's `wait4(WNOHANG)` and
-    /// `-1` from Azos's `wait`. A shared "not positive means keep waiting"
-    /// test would also swallow Linux's `-1` (a real error, e.g. no children at
-    /// all) as if it were "not yet", and the lane would spin to its bound and
-    /// report a large number instead of a failure. Each implementation checks
-    /// its own sentinel.
+    /// "No child finished yet" is `0` from Linux's `wait4(WNOHANG)` and `-1` from AzOS's `wait`;
+    /// a shared "not positive" test would swallow Linux's real `-1` (no children) and spin to
+    /// the bound instead of failing. Each implementation checks its own sentinel.
     fn fork_exit_wait(&self) -> Result<(), i64>;
 }
 
 // ── vDSO ───────────────────────────────────────────────────────────────────
 //
-// **The only lane that measures what it costs NOT to enter the kernel.**
-// Everything else here times traps. Both systems offer the same idea — a
-// read-only page the kernel publishes and the program reads without an
-// `ecall` — and until now the harness was blind to it.
-//
-// **The honest comparison, and the trap it avoids.** The easy route would have
-// been to call `clock_gettime` as a syscall on the Linux side. That would pit
-// our page read against their **trap**, and produce a spectacular, false
-// number. `__vdso_clock_gettime` has to be resolved for real, which without
-// libc means reading the auxiliary vector and parsing the vDSO ELF by hand.
-//
-// **An asymmetry worth stating**: the Linux vDSO returns a `timespec`
-// (seconds + nanoseconds), so it does the conversion arithmetic. Ours now does
-// the same via `vdso_now_ns`, so the two deliver the same product — that was
-// not true of the first version, which served a value with 10 ms granularity.
+// The only lane that measures what it costs not to enter the kernel. Both systems publish a
+// read-only page the program reads without an `ecall`. Calling `clock_gettime` as a syscall on
+// Linux would pit our page read against their trap, so `__vdso_clock_gettime` is resolved for
+// real (auxiliary vector and vDSO ELF, without libc). The Linux vDSO returns a `timespec`; ours
+// does the same conversion through `vdso_now_ns`, so both deliver the same product.
 
 /// vDSO clock reads per measured batch.
 pub const N_VDSO: u64 = 2000;
@@ -803,12 +622,10 @@ pub const N_VDSO: u64 = 2000;
 /// Spawns per `spawn+wait` batch: as [`N_PROC`], process start is the
 /// expensive end of what either kernel does here.
 pub const N_SPAWN: u64 = 40;
-/// The sleep between two reap polls of `spawn+wait`, both sides. A sleep,
-/// not a yield: AzOS starts the child at its own row's priority (TOOLBOX.ELF
-/// is `best_effort`, 26) below the bench's 16, and a yield never hands the
-/// hart down (measured: the first version, polling with yields, never saw
-/// the child finish on `-smp 1`). Linux sleeps the same way so both reaps
-/// are one operation.
+/// The sleep between two reap polls of `spawn+wait`, both sides. A sleep, not a yield: AzOS
+/// starts the child at its row's priority (TOOLBOX.ELF `best_effort`, 26) below the bench's 16,
+/// and a yield never hands the hart down (polling with yields never saw the child finish on
+/// `-smp 1`).
 pub const SPAWN_NAP_NS: u64 = 50_000;
 /// Write-then-read round trips per `pipe-rw` batch.
 pub const N_PIPE: u64 = 2000;
@@ -818,28 +635,12 @@ pub const N_PIPE_OPEN: u64 = 400;
 /// atomic-write bound (AzOS `azos_bytepipe::PIPE_BUF`, Linux `PIPE_BUF`).
 pub const PIPE_MSG: usize = 64;
 
-/// The user shell's two primitives — starting a program by path,
-/// and the pipe between two of them — on both kernels.
-///
-/// **Process start is posix_spawn's shape on both sides**, not fork's: no
-/// copy of the caller's address space. AzOS: `SYS_SPAWN_EX` of
-/// `TOOLBOX.ELF` as `true` (argv[0]), which reads, hashes (the seccomp
-/// digest binding) and loads the image. Linux: `clone(CLONE_VM |
-/// CLONE_VFORK)` + `execve` of this binary with `--exit` — glibc's
-/// `posix_spawn`. Both reap with WNOHANG polls and a [`SPAWN_NAP_NS`] sleep
-/// between them. The images differ (Linux has no toolbox):
-/// read the two numbers with their sizes beside them.
-///
-/// **The pipe** is used within one task (write, then read the same bytes
-/// back), so the lane prices the two syscalls and the copy, not a wake-up.
-/// Threads of one process: the primitives the thread lanes are
-/// built from, the same operations on both sides. AzOS: `SYS_THREAD_CREATE`
-/// / `SYS_THREAD_EXIT` / `SYS_FUTEX_WAIT` / `SYS_FUTEX_WAKE`. Linux: raw
-/// `clone(CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
-/// CLONE_SYSVSEM | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID)`, `exit`, and
-/// private `futex` — what musl's `pthread_create`/`pthread_join` reduce to.
-/// Associated functions, not methods: the thread bodies call them with no
-/// handle on the ABI value.
+/// Threads of one process: the primitives the thread lanes are built from. AzOS:
+/// `SYS_THREAD_CREATE` / `SYS_THREAD_EXIT` / `SYS_FUTEX_WAIT` / `SYS_FUTEX_WAKE`. Linux: raw
+/// `clone(CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM |
+/// CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID)`, `exit` and private `futex`, which is what
+/// musl's `pthread_create`/`pthread_join` reduce to. Associated functions, not methods: thread
+/// bodies have no ABI value.
 pub trait Threads {
     /// What a futex wait on a word that differs answers (`Again`, `-EAGAIN`).
     const AGAIN: i64;
@@ -863,8 +664,8 @@ pub trait Threads {
     fn thread_yield();
 }
 
-/// Front memobj-multihart: what the `scale` lanes need beyond [`Threads`],
-/// as associated functions because their thread bodies have no ABI value.
+/// What the `scale` lanes need beyond [`Threads`], as associated functions because their thread
+/// bodies have no ABI value.
 pub trait Scale {
     /// One page every thread of this process maps, on whose words a futex is
     /// keyed by the object and not by the address: AzOS a shm region
@@ -892,13 +693,10 @@ pub trait Scale {
     fn floor_call();
 }
 
-/// resolve a handle this task already holds, in its own table.
-///
-/// AzOS: `SYS_CAP_INFO` on the bench endpoint capability, a read of the
-/// task's capability table. Linux: `fcntl(fd, F_GETFD)` on a held file
-/// descriptor, a read of the task's fd table (`fdget` under RCU) and nothing
-/// else. Both are one syscall whose work is the handle table's read side,
-/// which is what QSBR on the capability tables moves.
+/// Resolving a handle this task already holds, in its own table: AzOS `SYS_CAP_INFO` on the
+/// bench endpoint capability, Linux `fcntl(fd, F_GETFD)` on a held descriptor (`fdget` under
+/// RCU). One syscall whose work is the handle table's read side, which is what QSBR on the
+/// capability tables moves.
 pub trait Handles {
     /// Acquire the handle the lane resolves. `Err` if there is none.
     fn handle_setup(&self) -> Result<u64, i64>;
@@ -911,6 +709,16 @@ pub trait Handles {
 /// Iterations of the thread lanes.
 pub const N_THR: u64 = 200;
 
+/// The user shell's two primitives, starting a program by path and the pipe between two of them.
+///
+/// Process start has posix_spawn's shape on both sides, with no copy of the address space: AzOS
+/// `SYS_SPAWN_EX` of `TOOLBOX.ELF` as `true` (read, hash for the seccomp digest binding, load),
+/// Linux `clone(CLONE_VM | CLONE_VFORK)` + `execve` of this binary with `--exit`. Both reap with
+/// WNOHANG polls and a [`SPAWN_NAP_NS`] sleep. The images differ (Linux has no toolbox): read
+/// the two numbers with their sizes beside them.
+///
+/// The pipe is used within one task (write, then read back), so the lane prices two syscalls
+/// and the copy, not a wake-up.
 pub trait Shell {
     /// Start the side's exit-at-once program and reap it. `Err` carries the
     /// errno, or a `-200x` code from the reap loop.
@@ -928,10 +736,9 @@ pub trait Shell {
     fn fd_write(&self, fd: u64, buf: &[u8]) -> isize;
     /// Close one end of a pipe from [`Shell::pipe_open`].
     fn fd_close(&self, fd: u64);
-    /// Round 48: open the side's own executable read-only, read 64 bytes,
-    /// close it (AzOS `/fat/VSBENCH.ELF` through `Cap<File>` 563/564/566;
-    /// Linux `/init`, the same binary in its initramfs, `openat`/`read`/
-    /// `close`). The descriptor table's open file description is on this path.
+    /// Open the side's own executable read-only, read 64 bytes, close it (AzOS `/fat/VSBENCH.ELF`
+    /// through `Cap<File>` 563/564/566; Linux `/init`, the same binary in its initramfs): the
+    /// open file description is on this path.
     fn file_open_read_close(&self, buf: &mut [u8]) -> Result<(), i64>;
     /// `dup` a held descriptor and close the duplicate (two
     /// descriptors on one description). `None` where a side offers no `dup`:
@@ -942,8 +749,8 @@ pub trait Shell {
     fn file_hold(&self) -> Result<u64, i64>;
     fn file_release(&self, fd: u64);
     /// Create the side's RAM-backed 64-byte file for `tmp-ord`
-    /// (AzOS `/tmp/VSB.TMP`, tmpfs, through the autorun row's `/tmp` tree
-    /// grant; Linux `/vsb.tmp` in its initramfs root). Once, untimed.
+    /// (AzOS `/tmp/captest.d/VSB.TMP`, tmpfs, through the autorun row's
+    /// scratch tree grant; Linux `/vsb.tmp` in its initramfs root). Once, untimed.
     fn tmp_setup(&self) -> Result<(), i64>;
     /// Open that file read-only, read its 64 bytes, close it — the
     /// open file description's whole life with no disk under it. `file-ord`
@@ -960,7 +767,7 @@ pub trait Shell {
     fn disk_write_close(&self, data: &[u8], fsync: bool) -> Result<(), i64>;
 }
 
-/// The kernel's user-memory accesses (`uaccess`, front uaccess-pin): calls
+/// The kernel's user-memory accesses (`uaccess`): calls
 /// whose kernel work is a read or a write of the caller's memory, the same
 /// call with the same semantics on both sides. AzOS's native ABI returns
 /// results in registers by design, so no native call writes a small block
@@ -971,13 +778,11 @@ pub trait Uaccess {
     const UA_AGAIN: i64;
     /// What [`Uaccess::ua_cstr`] answers (`NotFound`, `-ENOENT`).
     const UA_NOT_FOUND: i64;
-    /// A futex wait on `w` expecting `wrong`, which `w` does not hold: the
-    /// kernel reads the 4-byte word, compares and answers `Again`. The
-    /// answer.
+    /// A futex wait on `w` expecting `wrong`, which `w` does not hold: the kernel reads the 4-byte
+    /// word, compares and answers `Again`.
     fn ua_get(&self, w: &core::sync::atomic::AtomicU32, wrong: u32) -> i64;
-    /// `stat` of `path` (NUL-terminated), whose first component does not
-    /// exist: the kernel copies the whole string in, then the lookup stops at
-    /// once. The answer (an error).
+    /// `stat` of `path` (NUL-terminated) whose first component does not exist: the kernel copies
+    /// the whole string in, then the lookup stops at once.
     fn ua_cstr(&self, path: &[u8]) -> i64;
     /// Create the RAM file `ua_read` reads, [`UA_FILE_BYTES`] long. Untimed.
     fn ua_file_setup(&self) -> Result<(), i64>;
@@ -1001,17 +806,14 @@ pub const N_FILE: u64 = 200;
 /// `file-dup`: iterations of dup + close.
 pub const N_DUP: u64 = 400;
 
-/// Operations **each system offers by two paths**: the vDSO page and the trap.
+/// Operations each system offers by two paths, the vDSO page and the trap.
 ///
-/// The figure that matters is not what each path costs on its own but their
-/// **ratio**: what the vDSO buys on that system. That ratio *is* comparable
-/// across kernels, because it cancels the cost of the trap, which differs on
-/// each.
+/// The figure that matters is their ratio, what the vDSO buys on that system: it cancels the
+/// trap cost, which differs per kernel.
 ///
-/// `None` means "this system does not offer this operation by this path", and
-/// is reported as such. That is information: the Linux vDSO serves
-/// `clock_gettime`, `gettimeofday`, `clock_getres` and `getcpu`; ours serves
-/// the clock and the kernel version, and nothing else.
+/// `None` means the system does not offer the operation by this path, and is reported as such
+/// (the Linux vDSO serves `clock_gettime`, `gettimeofday`, `clock_getres` and `getcpu`; ours the
+/// clock and the kernel version).
 pub trait Vdso {
     /// `false` if the vDSO could not be located. Then no number is reported,
     /// rather than one that would measure something else.
@@ -1028,19 +830,28 @@ pub trait Vdso {
     fn cpu_syscall(&self) -> Option<u64>;
 }
 
+/// Random bytes from the kernel's generator. Each call fills `buf` whole or reports `false`.
+pub trait Random {
+    /// `false`: the source is not offered; no number is reported.
+    fn random_open(&self) -> bool;
+    fn random(&self, buf: &mut [u8]) -> bool;
+}
+
+pub const N_RANDOM_16: u64 = 2000;
+pub const N_RANDOM_4K: u64 = 200;
+pub const RANDOM_4K: usize = 4096;
+
+/// Two draws that differ and are not all zero: what a stubbed source cannot pass.
+pub fn draws_differ(a: &[u8], b: &[u8]) -> bool {
+    a != b && a.iter().any(|&x| x != 0) && b.iter().any(|&x| x != 0)
+}
+
 // ── Context switching under load ───────────────────────────────────────────
 //
-// **Why `sched-yield` is not enough.** That lane yields the CPU with a single
-// runnable task: the scheduler looks, finds nothing better, and returns. It is
-// the cost of the *mechanism*, and it is the easy case.
-//
-// What decides whether a control loop meets its deadline is something else:
-// **how long it takes to run again when other tasks are ready**. That covers
-// selection, a real context switch, and the dispatch policy — which is exactly
-// where the two schedulers make different choices.
-//
-// This lane measures that: with `N_LOAD_PEERS` runnable competitors, the cost
-// per yield from one task's point of view.
+// `sched-yield` yields with a single runnable task: the cost of the mechanism, the easy case.
+// What decides a control loop's deadline is how long it takes to run again when other tasks
+// are ready (selection, a real context switch, the dispatch policy), where the two schedulers
+// differ. This lane measures the cost per yield with `N_LOAD_PEERS` runnable competitors.
 
 /// Runnable competitors during the measurement. Four resembles a robot's
 /// profile — control loop, sensors, telemetry, network — without saturating.
@@ -1049,50 +860,32 @@ pub const N_LOAD_PEERS: u64 = 4;
 /// Yields measured with the competitors running.
 pub const N_LOAD_YIELDS: u64 = 500;
 
-/// Yields each competitor performs before exiting.
-///
-/// It has to **outlive the measurement**: if a competitor finishes early the
-/// load drops mid-batch and the number blends two regimes. Deliberately
-/// oversized — one competitor exiting late spoils nothing, one exiting early
-/// does.
+/// Yields each competitor performs before exiting: oversized so it outlives the measurement (a
+/// competitor finishing early drops the load mid-batch, one finishing late spoils nothing).
 pub const N_LOAD_PEER_ITERS: u64 = 200_000;
 
-/// Yields the measurer spends before its batch, so every competitor has run
-/// its prelude (the timestamp buffer below is touched there, its page faults
-/// included) and is genuinely in the ready queue. One used to be assumed
-/// enough, which presumes the very round-robin order the lane is testing.
+/// Yields the measurer spends before its batch so every competitor has run its prelude (the
+/// timestamp buffer is touched there) and is in the ready queue; assuming one is enough
+/// presumes the round-robin order under test.
 pub const N_LOAD_WARMUP: u64 = 8;
 
-/// Yields each competitor timestamps (one `u32` tick delta per yield).
+/// Yields each competitor timestamps (one `u32` tick delta per yield): the instrument behind
+/// `yield-switch`.
 ///
-/// **The instrument behind `yield-switch`.** The measurer's own
-/// counter says only that IT switched on every yield; how many competitor
-/// yields ran between two of its yields is what decides what one
-/// `switch-loaded` op contains, and the two schedulers need not agree on it.
-/// Each competitor stamps its first `N_LOAD_PEER_STAMPS` yields, learns the
-/// measurer's window afterwards through a pipe, and reports how many of its
-/// yields returned inside it. Sized far above the ~`N_LOAD_YIELDS` a fair
-/// round-robin gives each competitor; a count that does not reach the end of
-/// the window is reported as a lower bound, never silently. 16 KiB per
-/// competitor, touched before its first yield. Identical work on both sides:
-/// one counter read and one store per competitor yield.
+/// The measurer's own counter says only that it switched on every yield; how many competitor
+/// yields ran between two of its yields decides what one `switch-loaded` op contains, and the
+/// schedulers need not agree. Each competitor stamps its first `N_LOAD_PEER_STAMPS` yields,
+/// learns the measurer's window afterwards through a pipe and reports how many of its yields
+/// fell inside it; a count that does not reach the window's end is a lower bound. 16 KiB per
+/// competitor, touched before its first yield, the same work on both sides.
 pub const N_LOAD_PEER_STAMPS: usize = 4096;
 
 // ── Network: local UDP round trip ──────────────────────────────────────────
 //
-// **The lane that was blocked from the start.** It needed three things this
-// kernel did not have: local delivery (a destination equal to our own IP went
-// to the wire and died in ARP), `connect` on UDP (TCP only), and `send` on UDP
-// (likewise). All three are in place now, so the comparison is possible.
-//
-// **Why UDP and not TCP.** With TCP we would be comparing congestion
-// algorithms, Nagle and window sizes — design choices, not the cost of the
-// mechanism. A datagram out and back measures the stack: syscall, IP,
-// delivery, and waking the receiver.
-//
-// **Why local and not over the wire.** With a NIC in the path we would be
-// measuring the emulated driver and the host bridge, which belong to neither
-// kernel.
+// UDP and not TCP: TCP would compare congestion algorithms, Nagle and window sizes, not the
+// mechanism; a datagram out and back measures the stack (syscall, IP, delivery, waking the
+// receiver). Local and not over the wire: a NIC would measure the emulated driver and the host
+// bridge, which belong to neither kernel.
 
 /// Round trips measured. Low because each is four syscalls and two wakes.
 pub const N_NET: u64 = 200;
@@ -1116,12 +909,9 @@ pub trait Net {
     /// reported.
     fn net_ready(&self) -> bool;
 
-    /// Set the pair up: create the local socket bound to `local_port` and
-    /// connect it to the peer at `peer_port`.
-    /// `Err(code)` names **which step** failed, not merely that one did:
-    /// -1 no IP, -2 socket, -3 bind, -4 connect. Collapsing them into `false`
-    /// forces a whole extra run to find out which; that already happened with
-    /// the IPC lane.
+    /// Set the pair up: create the local socket bound to `local_port` and connect it to the peer
+    /// at `peer_port`. `Err(code)` names which step failed: -1 no IP, -2 socket, -3 bind,
+    /// -4 connect.
     fn net_setup(&self, local_port: u16, peer_port: u16) -> Result<(), i64>;
 
     /// Send `NET_PAYLOAD` bytes and wait for the reply. `None` if it did not
@@ -1131,12 +921,9 @@ pub trait Net {
     /// Echo side: receive and send back, `n` times. For the child.
     fn net_echo(&self, n: u64);
 
-    /// Stop the echo started by [`Net::net_echo`]: one datagram whose bytes
-    /// are all [`NET_STOP`]. The echo used to outlive the lane,
-    /// polling `recv` + yield, and sat in `switch-loaded`'s window as a
-    /// sixth runnable task on BOTH kernels (AzOS's `SWITCH_CENSUS` named its
-    /// slot; on Linux the measurer's switches outnumbered the competitors'
-    /// yields by ~250 of 500).
+    /// Stop the echo started by [`Net::net_echo`]: one datagram whose bytes are all [`NET_STOP`].
+    /// An echo outliving the lane sat in `switch-loaded`'s window as a sixth runnable task on
+    /// both kernels.
     fn net_stop_echo(&self);
 
     /// NIC egress lane: a UDP socket connected to the limited broadcast

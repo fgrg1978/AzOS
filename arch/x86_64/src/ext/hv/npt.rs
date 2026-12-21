@@ -23,7 +23,7 @@ pub const fn leaf_perms(a: GuestAccess) -> PagePerms {
 }
 
 /// Caller invalidates the guest TLB (`TLB_CTL`) before the next `VMRUN` when this replaced a mapping.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per walk input, as in the host map it forwards to")]
 pub fn map<M: TableMem>(mem: &mut M, root: usize, levels: usize, gpa: usize, hpa: usize,
                         leaf_level: usize, a: GuestAccess, gb: bool) -> Result<(), WalkError> {
     mmu::map(mem, root, levels, gpa, hpa, leaf_level, leaf_perms(a), gb)

@@ -3,6 +3,11 @@
 # tools/lint/public_docs_lint.py exceptions: rule<TAB>file<TAB>text<TAB>reason
 stage	config/axes/Kconfig.build	experimental and micro	the defconfig is named experimental
 stage	config/kernel/Kconfig.hardening	experimental-zicfilp	the LLVM feature name
-stage	config/subsys/Kconfig.net	local experimental EtherType	IEEE 802 names the EtherType range for local experimental use
-stage	config/subsys/Kconfig.estop	local experimental	IEEE 802 names the EtherType range for local experimental use
-priv	config/kernel/Kconfig.trace	not yet	`why` prints "not yet" for a record no seal covers so far; the help names that output
+stage	crates/net/stack/Kconfig.net	local experimental EtherType	IEEE 802 names the EtherType range for local experimental use
+stage	crates/domains/robot/Kconfig.estop	local experimental	IEEE 802 names the EtherType range for local experimental use
+priv	crates/core/trace/Kconfig.trace	not yet	`why` prints "not yet" for a record no seal covers so far; the help names that output
+hist	Documentation/effects.md	record of phase 7	the phase number of a speculative chain, not a development phase
+hist	Documentation/effects.md	record (phase 6)	the phase number of a speculative chain, not a development phase
+hist	Documentation/observability.md	phase 1 a hold	the phase number of a speculative chain, not a development phase
+hist	Documentation/structure.md	(Phase 6, with	the boot phase of kernel_main
+hist	formal/INVARIANTS.md	(phase 5: a tampered	a phase of a gate row

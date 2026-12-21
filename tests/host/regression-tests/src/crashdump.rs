@@ -1,19 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `why crash` and where a dump lands: the real sources pulled with `#[path]`,
-//! the tool's own command logic (`userspace/services/why/src/crash.rs`) over
-//! the kernel's layout and report (`crates/core/recovery/src/crashdump.rs`),
-//! and the one join the dump's file name goes through
-//! (`crates/core/common/src/path.rs`). The write itself, against the real VFS
-//! and FAT32, is `tests/host/fs-tests` (`crash_dump_beneath_a_directory`).
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The tests decode crash slots without the kernel's dump writer")]
 #[path = "../../../../crates/core/recovery/src/crashdump.rs"]
 mod cd;
 // `why`'s `crash.rs` reaches the layout as `crate::crashdump`: this module.
 pub use cd::*;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The crash reader uses only the join side of the shared path helpers")]
 #[path = "../../../../crates/core/common/src/path.rs"]
 mod path;
 
@@ -34,7 +28,6 @@ fn names() -> Names {
     Names { rule: |_| "some-rule", verdict: |_| "deny" }
 }
 
-/// One encoded dump of task `tid`, stamped with `serial`.
 fn file(tid: u32, serial: u32, pc: u64) -> Vec<u8> {
     let regs = [0x11u64; 32];
     let d = Dump {
@@ -54,9 +47,6 @@ fn out_of(tid: Option<u32>, files: Vec<Vec<u8>>) -> (i32, String) {
     (code, out)
 }
 
-/// **`why crash TID` prints the NEWEST dump of that task**, by serial, not the
-/// first file it finds and not another task's.
-///
 /// **Canary.** Take `find` over `found.iter()` instead of `.rev()`: the oldest
 /// dump of task 5 prints.
 #[test]
@@ -69,8 +59,6 @@ fn why_crash_prints_the_newest_dump_of_the_task() {
     assert!(!out.contains("pc      0x10\n"), "{out}");
 }
 
-/// **The ring's order survives the 32-bit wrap**: serial 0 is newer than
-/// `u32::MAX`.
 #[test]
 fn the_newest_survives_the_serial_wrap() {
     let (code, out) = out_of(Some(5), vec![file(5, u32::MAX, 0x10), file(5, 0, 0x20)]);
@@ -78,8 +66,6 @@ fn the_newest_survives_the_serial_wrap() {
     assert!(out.contains("pc      0x20\n"), "{out}");
 }
 
-/// **A task with no dump is exit 1 with the count of what is held**, and a cut
-/// or foreign file is counted as unreadable, never printed as a dump.
 #[test]
 fn a_task_without_a_dump_is_exit_one() {
     let mut torn = file(9, 4, 0x10);
@@ -91,7 +77,6 @@ fn a_task_without_a_dump_is_exit_one() {
     assert_eq!((code, out.as_str()), (1, "why: no crash dump of task 9 (0 dumps held)\n"));
 }
 
-/// **With no task, one line per dump, oldest first**, and the totals.
 #[test]
 fn why_crash_lists_every_dump_oldest_first() {
     let (code, out) = out_of(None, vec![file(7, 9, 0x3), file(5, 2, 0x1), file(6, 4, 0x2), vec![0; 8]]);
@@ -104,8 +89,6 @@ fn why_crash_lists_every_dump_oldest_first() {
     assert_eq!(lines[3], "# 3 dumps, 1 unreadable");
 }
 
-/// **The command line**: `crash`, `crash TID`, and nothing else is a crash
-/// command (the decision commands keep their own parser).
 #[test]
 fn the_crash_command_line() {
     assert_eq!(parse(&[b"crash"]), Some(Ok(None)));
@@ -123,11 +106,6 @@ fn join(root: &[u8], rel: &[u8]) -> Option<Vec<u8>> {
     path::join_beneath(root, rel, &mut out).ok().map(|n| out[..n].to_vec())
 }
 
-/// **Every dump file name joins beneath the Domain's directory and nowhere
-/// else**, whatever the tree: the file the kernel writes is
-/// `<tree>/CRASHn.DMP`, and a tree's root is never a place the name can
-/// leave.
-///
 /// **Canary.** Make `slot_rel` start with `/`: every join is refused.
 #[test]
 fn a_dump_lands_beneath_the_domains_directory() {
@@ -144,11 +122,6 @@ fn a_dump_lands_beneath_the_domains_directory() {
     }
 }
 
-/// **The reader's name for a dump, opened beneath the root directory, is the
-/// file the kernel wrote beneath the write tree**: for every directory a write
-/// tree can be and every slot, `slot_path` joined onto `/` is the join of
-/// `slot_rel` onto that tree, NUL-terminated inside `PATH_MAX`.
-///
 /// **Canary.** Make `slot_path` drop the `/` between directory and name:
 /// `fatCRASH0.DMP` is not the writer's file.
 #[test]

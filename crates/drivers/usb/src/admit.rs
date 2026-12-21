@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A device names its own class, so that class is not a reason to hand it a driver.
+//! A device names its own class. Class is not a reason to hand that device a driver.
 
 use azos_decision::{Rule, Verdict};
 
-/// Rows kept: as many as the topology admits.
+/// How many rows fit. The topology sets the cap.
 pub const MAX_ROWS: usize = azos_limits::TOPOLOGY_MAX_USB_RULES as usize;
 
 /// One `[usb.NAME]` row.
@@ -17,17 +17,17 @@ pub struct Row {
     pub allow: bool,
 }
 
-/// Why an interface was or was not admitted (record number 3; 0..=3 are the HID driver's).
+/// Why an interface was admitted or refused. Record number 3. Codes 0..=3 are the HID driver's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Reason {
     Row = 4,
     RowRefuses = 5,
-    /// There are rows and none matches.
+    /// The table has rows, and none of them matched.
     NoRow = 6,
     NoRows = 7,
     OpenWithoutRows = 8,
-    /// Too many failures: the port is ignored for a while (the record's class triple is the route).
+    /// Too many failures: the port is ignored for a while. The record's class triple is the route.
     PortIgnored = 9,
 }
 
@@ -42,7 +42,7 @@ pub struct Admission {
     rows: [Row; MAX_ROWS],
     len: usize,
     open_without_rows: bool,
-    /// More rows were offered than fit: nothing is admitted.
+    /// More rows were offered than fit, so nothing is admitted.
     overflow: bool,
 }
 
@@ -60,7 +60,7 @@ impl Admission {
         }
     }
 
-    /// Append the next row, in file order. A row that does not fit makes the whole set refuse everything.
+    /// Next row, in file order. One row past the cap makes the whole set refuse every device.
     pub fn push(&mut self, row: Row) {
         if self.len == MAX_ROWS {
             self.overflow = true;
@@ -97,7 +97,7 @@ impl Admission {
     }
 }
 
-/// `triple` is the interface's class, subclass and protocol. Returns the record's id (0 when it was stored nowhere).
+/// `triple` packs the interface class, subclass, and protocol. Receipt id, or 0 when nothing was stored.
 pub fn record(root_port: u8, vid_pid: u32, triple: u32, reason: Reason) -> u64 {
     let verdict = if reason.admitted() { Verdict::Admit } else { Verdict::Refuse };
     azos_decision::record_receipt(Rule::UsbAuthorize, verdict, root_port as u32, [vid_pid as u64, triple as u64, reason as u64])

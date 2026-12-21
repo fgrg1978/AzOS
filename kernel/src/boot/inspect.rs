@@ -1,98 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel's introspection tree (Kconfig INSPECT): what the scheduler,
-//! memory and the decision recorder count, published as read-only memory.
-//!
-//! `install_inspect` creates the two regions (the public MemObj and, with
-//! INSPECT_ADMIN_PAGES, the admin one), formats them (`crates/core/inspect`),
-//! builds the tree, fills it once, and starts the `inspect` task, which
-//! samples the counters every INSPECT_REFRESH_MS. A refresh is a task and not
-//! a timer hook on purpose: the census walks every task slot, which is more
-//! than a timer ISR may spend on each hart's tick.
-//!
-//! The regions are Contig MemObjs created read-only for any mapper: the
-//! kernel writes them through its direct map.
-//!
-//! # How a task reaches them
-//!
-//! Like a kernel sensor stream, by a capability its topology row declares:
-//! `MemObj inspect.public` (`READ|MAP`), and `MemObj inspect.admin` (`READ|MAP`) for a
-//! task that also holds the full task view, the admin warrant
-//! (`azos_ipc::inspect_region`). The task finds the `Cap<Shm>` with
-//! `SYS_CAP_LOOKUP(Shm, SHM_INSPECT_PUBLIC | SHM_INSPECT_ADMIN)` and maps it
-//! read-only; from then on every read is a load. The lookup and the map are
-//! the only calls, and neither is per read. `TOOLBOX.ELF`'s `inspect` applet
-//! is the first holder.
-//!
-//! There is no hook in the vDSO page for it: a word there that names a region
-//! would not be authority (the capability is), and the task that reads the
-//! tree finds the capability by its key, so the word would have no reader.
-//!
-//! Before the regions are published, `install_inspect` opens each one the way
-//! a ring-3 reader does (`Reader::open`, then a lookup and a read) and
-//! publishes nothing for a region that fails: a task is never handed a
-//! region its own library would refuse.
-//!
-//! Public tree:
-//!
-//! ```text
-//! inspect/{format_version, refresh_ms, refreshes}
-//! sched/{tasks_ready, tasks_blocked, tasks_running,
-//!        cpu/cpuN/{runq_len, moved_in, moved_out, rt_load_ppm, rt_band_ppm},
-//!        blocked_on/{...}, rt/{...},
-//!        balance/{...}}
-//! memory/{page_size, pages_total, pages_free, pages_used, peak_user_pages,
-//!         quota_refusals, budget_growths, domains}
-//! system/, fs/, drivers/, chaos/                                            (inspect_views.rs)
-//! devices/<handle>/{name, identity, state, driver, base, size, irq}          (hwbus.rs)
-//! metrics/{trace, sched, energy, net, memory, decisions, syscalls, storage}   (inspect_metrics.rs)
-//! soc/, thermal/, latency/                                                   (soc.rs, thermal.rs, lat_trace.rs)
-//! ```
-//! Admin tree: `sched/tasks/<row>/{tid, name, state, priority, parent}`
-//! (`inspect_tasks`), `wake/{now_us, rN}` (WAKE_RING_ENTRIES: the wake log
-//! with the task IDs the public region does not carry,
-//! `inspect_metrics::build_admin_wake`), `metrics/decisions/*` (every Domain's
-//! decision counts, never in the public region) and `decisions/records/<n>`
-//! (`inspect_views::build_admin`). Its shape is built once, as the public
-//! one's is; it is never rebuilt.
-//!
-//! # When a value is current
-//!
-//! What a reader acts on is written where it changes, before the change's
-//! caller goes on, and a reader never waits for a refresh: the task list at
-//! each task made, exited, freed or re-linked (`azos_sched::TaskHooks::view`),
-//! the view regions' endpoints at each change in the endpoint pool and the
-//! components' `start` when the boot launcher finds an image missing
-//! (`inspect_views`), a decision record where it is recorded. The writes are
-//! atomic stores under each node's seqlock, with no other lock: the shapes are
-//! fixed, so they may run under the scheduler's and the pool's locks.
-//!
-//! The counters (every value of the public region, the wake log, and a listed
-//! task's state and effective priority, which move at every switch) are
-//! sampled by the `inspect` task every INSPECT_REFRESH_MS, the stamp of each
-//! region its refresh count. The latency smoke, which reads back what the
-//! tracer published, refreshes first ([`refresh_now`]).
-//!
-//! There is no per-CPU dispatch counter in the scheduler yet, so the per-CPU
-//! number is the length of the CPU's run queue, under that name. `moved_in` and
-//! `moved_out` are the fair tasks the load balancer (SCHED_BALANCE) moved onto
-//! and off the CPU; `balance/` has the totals and the level they crossed.
-//! `rt_load_ppm` and `rt_band_ppm` are the deadline reservations admitted on
-//! the CPU and the band's part of them (`rt::hart_load`, what the next
-//! admission is tested against), the kernel's own included: the IRQ thread's
-//! on the boot CPU with IRQ_THREADED.
+//! Read-only regions of counters the kernel already keeps. A refresh is a task, not a timer
+//! hook: the census walks every task slot, which is more than a timer may spend.
+//! The regions are Contig MemObjs, read-only to any mapper; the kernel writes the direct map.
+//! A task reaches one by capability (`inspect.public`, and `inspect.admin` with the task view).
+//! There is no vDSO word for it: that word would not be authority, and the reader looks the
+//! capability up by its key.
+//! Before any capability exists, each region is opened as a ring-3 reader and not published
+//! if that open fails.
+//! The admin tree (task rows, wake log, decision records) is built once and never rebuilt.
+//! A value a reader acts on is stored under the node's seqlock, with no other lock, before the caller continues.
+//! Counters, and a listed task's state and priority, are sampled every INSPECT_REFRESH_MS.
+//! There is no per-CPU dispatch count, so `runq_len` is the run-queue length. `moved_in` and
+//! `moved_out` are fair tasks the balancer moved. `rt_load_ppm` is admitted deadline density,
+//! the kernel's own included (the IRQ thread on the boot CPU when IRQ_THREADED).
 
 use core::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 
+use azos_inspect::tasks::{self, Task, TaskList};
 use azos_inspect::{Builder, Class, Error, NodeId, Reader, Region, Writer};
 use azos_ipc::memobj::{self, MemPerms, MemSpec};
 use azos_sync::SpinLock;
 
 use super::inspect_metrics::{self, AdminWake, Num};
-use super::inspect_tasks::{self, Task, TaskList};
 /// The scheduler's blocked-task reasons, in `task_census` order.
 const BLOCKED_ON: [&str; 5] = ["fast_client", "fast_server", "timer", "wait_queue", "other"];
-const RT_STATS: [&str; 4] = ["band_throttles", "cbs_exhausted", "admitted", "refused"];
+const RT_STATS: [&str; 4] = ["demotions", "cbs_exhausted", "admitted", "refused"];
 /// `fairq::BalanceStats`, in the order `refresh` writes them.
 const BALANCE_STATS: [&str; 10] = [
     "pulled", "pushed", "within_cache", "across_node", "across_package", "idle_tries", "idle_empty", "busy",
@@ -130,11 +63,9 @@ struct State {
     refreshes: u64,
 }
 
-/// Handed from `install_inspect` (boot, no task yet) to the first refresh,
-/// which moves it under [`STATE`].
+/// Boot hands this to the first refresh, which moves it under [`STATE`].
 static HANDOFF: SpinLock<Option<State>> = SpinLock::new(None);
-/// The writers and the ids, for the `inspect` task and for [`refresh_now`]:
-/// task context only (a refresh walks every task slot).
+/// Writers and ids. Task context only: a refresh walks every task slot.
 static STATE: azos_sync::kmutex::Mutex<Option<State>> = azos_sync::kmutex::Mutex::new(None);
 
 /// Run `f` on the published state, if there is one.
@@ -148,21 +79,17 @@ fn with_state(f: impl FnOnce(&mut State)) {
     }
 }
 
-/// Refresh every counter now rather than at the next period. Task context.
-/// Nothing when the tree is off. The latency smoke's, which reads back what
-/// the tracer published.
+/// Refresh before the next period, in task context. Nothing when the tree is off. For the latency smoke.
 #[cfg(all(feature = "lat-trace", feature = "lat-smoke"))]
 pub(crate) fn refresh_now() {
     with_state(|st| st.refresh());
 }
 
-/// Per task slot: its row of the task list, and its writer's flag
-/// (`inspect_tasks::TaskList`).
+/// Per task slot: its list row. [`ROW_BUSY`] is the writer flag.
 static ROW_OF: [AtomicU8; azos_sched::MAX_TASKS] = [const { AtomicU8::new(0) }; azos_sched::MAX_TASKS];
 static ROW_BUSY: [AtomicU8; azos_sched::MAX_TASKS] = [const { AtomicU8::new(0) }; azos_sched::MAX_TASKS];
 
-/// The admin region's task list, published once at boot and never changed:
-/// the scheduler's hook reads it with no lock.
+/// Published once at boot. The scheduler hook reads it with no lock.
 static TASKS: AtomicPtr<TaskList<'static>> = AtomicPtr::new(core::ptr::null_mut());
 
 fn task_list() -> Option<&'static TaskList<'static>> {
@@ -176,16 +103,14 @@ fn slot_row(i: usize) -> Option<Task> {
         .map(|r| Task { tid: r.tid, parent: r.parent, priority: r.priority, state: r.state, name: r.name })
 }
 
-/// `azos_sched::TaskHooks::view`: slot `i` changed. Any context; nothing
-/// before the list is published.
+/// `TaskHooks::view`: slot `i` changed. Any context; no-op before the list is published.
 pub(crate) fn task_changed(i: usize) {
     if let Some(l) = task_list() {
         l.note(i, &slot_row);
     }
 }
 
-/// A published region: its packed MemObj reference, its size, and the same
-/// words the writer holds, for the reader check.
+/// Packed MemObj, byte length, and the writer's words, so the reader check can reopen it.
 #[derive(Clone, Copy)]
 struct Span {
     obj: u32,
@@ -197,10 +122,8 @@ struct Span {
 #[cfg(feature = "lat-trace")]
 static PUBLIC_SPAN: SpinLock<Option<Span>> = SpinLock::new(None);
 
-/// The string at `path` of the public tree, read as a ring-3 reader reads it
-/// (`Reader::open`, a lookup, a read): for the latency smoke, which checks
-/// what the tracer published. `None` when the tree is off or has no such
-/// string.
+/// Public tree string at `path`, opened as a ring-3 reader. For the latency smoke.
+/// `None` when the tree is off or has no such string.
 #[cfg(feature = "lat-trace")]
 pub(crate) fn public_str(path: &str) -> Option<azos_inspect::Str> {
     let at = (*PUBLIC_SPAN.lock_irqsave())?;
@@ -223,16 +146,13 @@ fn make_region(pages: usize, class: Class) -> Option<(Writer<'static>, Span)> {
     Some((Writer::init(region, class).ok()?, Span { obj, bytes, words: region }))
 }
 
-/// Open `at` as a ring-3 reader would and read `probe`, a node the first
-/// refresh has written.
+/// Open `at` as a ring-3 reader and read `probe` (written by the first refresh).
 fn reader_check(at: Span, class: Class, probe: &str) -> bool {
     let Ok(r) = Reader::open(at.words, class) else { return false };
     matches!(r.lookup(probe), Ok(Some(id)) if r.read(id).is_ok())
 }
 
-/// The tasks the admin region at `at` lists, read back as a ring-3 reader
-/// reads them (the rows whose TID is not 0): the boot line says the list it
-/// just filled is there.
+/// Listed tasks (TID not 0), read back as a ring-3 reader, for the boot line.
 fn listed(at: Span) -> usize {
     let Ok(r) = Reader::open(at.words, Class::Admin) else { return 0 };
     let Ok(Some(dir)) = r.lookup("sched/tasks") else { return 0 };
@@ -245,9 +165,7 @@ fn listed(at: Span) -> usize {
     n
 }
 
-/// Build, fill and publish the tree, and start the refresh task. Called once
-/// from `kernel_main`, before the secondary harts start and before any task is
-/// seeded a capability.
+/// Build, fill, publish, and start the refresh task. Once, before other harts and before capability seeding.
 pub(crate) fn install_inspect(num_cpus: usize) {
     let pages = azos_limits::INSPECT_PUBLIC_PAGES as usize;
     let Some((public, pub_at)) = make_region(pages, Class::Public) else {
@@ -274,14 +192,13 @@ pub(crate) fn install_inspect(num_cpus: usize) {
         azos_records::kwarn!("[INSPECT] the public tree does not fit {} pages ({:?}): the tree stays off", pages, built);
         return;
     };
-    // The admin tree's shape, once: the task rows, the wake log, the records.
-    let mut shape = inspect_tasks::Shape::EMPTY;
+    let mut shape = tasks::Shape::EMPTY;
     #[cfg(any(feature = "decisions", feature = "decisions-durable"))]
     let mut records = super::inspect_views::AdminDecisions::EMPTY;
     let admin = admin.map(|(w, at)| {
         let mut wake = AdminWake::NONE;
         let r = w.rebuild(|b| {
-            inspect_tasks::build(b, azos_sched::MAX_TASKS, &mut shape)?;
+            tasks::build(b, azos_sched::MAX_TASKS, &mut shape)?;
             wake = inspect_metrics::build_admin(b)?;
             #[cfg(any(feature = "decisions", feature = "decisions-durable"))]
             super::inspect_views::build_admin(b, &mut records)?;
@@ -290,7 +207,7 @@ pub(crate) fn install_inspect(num_cpus: usize) {
         if let Err(e) = r {
             azos_records::kwarn!(
                 "[INSPECT] the admin tree does not hold {} task rows, the wake log and the decisions ({:?}): \
-                 raise INSPECT_ADMIN_PAGES", azos_sched::MAX_TASKS.min(inspect_tasks::ROWS), e);
+                 raise INSPECT_ADMIN_PAGES", azos_sched::MAX_TASKS.min(tasks::ROWS), e);
         }
         ((w, wake), at)
     });
@@ -300,8 +217,7 @@ pub(crate) fn install_inspect(num_cpus: usize) {
     };
     let mut st = State { public, admin, ids, cpus, refreshes: 0 };
     st.refresh();
-    // The check a ring-3 reader's open would make, before any capability to
-    // the regions exists.
+    // The open a ring-3 reader would do, before any capability to the regions exists.
     if !reader_check(pub_at, Class::Public, "sched/tasks_ready") {
         azos_records::kwarn!("[INSPECT] the public region does not open as a reader: the tree stays off");
         return;
@@ -318,7 +234,6 @@ pub(crate) fn install_inspect(num_cpus: usize) {
     {
         *PUBLIC_SPAN.lock_irqsave() = Some(pub_at);
     }
-    // The view regions of the rows that declare one (`inspect_views`).
     super::inspect_views::install_views();
     azos_ipc::cap_seed::set_shm_inspect_minter(azos_ipc::kregion::seed_mint_any);
     let (nodes, node_cap, words, word_cap) = st.public.usage();
@@ -326,10 +241,7 @@ pub(crate) fn install_inspect(num_cpus: usize) {
         "[INSPECT] tree published: public region {} KiB ({}/{} nodes, {}/{} value words), reader check ok",
         pub_at.bytes / 1024, nodes, node_cap, words, word_cap);
     if let (Some(at), Some((w, _))) = (admin_at, st.admin.as_ref()) {
-        // The task list and the records, written where they change from now
-        // on: the list published to the view hook first, then every slot as
-        // it stands (a task made between the two is written twice, never
-        // missed).
+        // Hook first, then every slot: a task made between the two is written twice, never missed.
         let list: &'static TaskList<'static> =
             alloc::boxed::Box::leak(alloc::boxed::Box::new(TaskList::new(*w, shape, &ROW_OF, &ROW_BUSY)));
         TASKS.store(list as *const TaskList<'static> as *mut TaskList<'static>, Ordering::Release);
@@ -344,8 +256,7 @@ pub(crate) fn install_inspect(num_cpus: usize) {
             at.bytes / 1024, shape.rows(), listed(at), nodes, node_cap, words, word_cap);
     }
     *HANDOFF.lock_irqsave() = Some(st);
-    // Off the real-time CPUs, as the thermal and reclaim tasks are: a refresh
-    // walks every task slot.
+    // Not pinned to a real-time CPU: a refresh walks every task slot.
     let isolated = azos_topology::get().map_or(0, |t| t.sched_config().isolcpus as usize);
     let rt = azos_sync::qsbr::NOCBS_CPUS | isolated;
     let cpu = azos_sync::qsbr_core::callback_cpu(azos_percpu::nr_cpu_ids(), rt, azos_percpu::cpu_possible);
@@ -377,8 +288,7 @@ azos_ktest::ktest_late! {
             #[cfg(feature = "usb-host")]
             super::usb::arm_refresh_canary(false);
             ran = true;
-            // Masked, the runner would fail every later test for sleeping with
-            // interrupts off, so the state is put back before the verdict.
+            // Put IRQs back before the verdict: a later test would fail for sleeping with them off.
             on = azos_sync::preempt::irqs_enabled();
             if !on {
                 azos_arch::ARCH.enable_all();
@@ -440,8 +350,7 @@ fn build_public(b: &mut Builder<'_, 'static>, cpus: usize) -> Result<Ids, Error>
     let domains = b.u64(mem, "domains", 0)?;
 
 
-    // The system's identity and counters; the topology's wiring is in the
-    // view regions (`inspect_views::install_views`).
+    // Identity and counters. Topology wiring is installed with the view regions.
     if let Err(e) = super::inspect_views::build(b, root) {
         azos_records::kwarn!(
             "[INSPECT] the system subtrees do not fit {} pages ({:?}): raise INSPECT_PUBLIC_PAGES",
@@ -453,16 +362,13 @@ fn build_public(b: &mut Builder<'_, 'static>, cpus: usize) -> Result<Ids, Error>
             azos_limits::INSPECT_PUBLIC_PAGES, e);
     }
 
-    // The metrics subtree is last: if the region is short, it is what is cut,
-    // not the tree above. A cut subtree is not published (its nodes stay
-    // zero), and the boot says so.
+    // Metrics last: a short region cuts this, not the tree above. A cut subtree stays at zero.
     if let Err(e) = inspect_metrics::build(b, cpus) {
         azos_records::kwarn!(
             "[INSPECT] the metrics subtree does not fit {} pages ({:?}): raise INSPECT_PUBLIC_PAGES",
             azos_limits::INSPECT_PUBLIC_PAGES, e);
     }
 
-    // The USB listing: a fixed-shape subtree, values rewritten on refresh.
     #[cfg(feature = "usb-host")]
     if let Err(e) = super::usb::inspect_build(b, root) {
         azos_records::kwarn!(
@@ -489,7 +395,7 @@ fn build_public(b: &mut Builder<'_, 'static>, cpus: usize) -> Result<Ids, Error>
 }
 
 impl State {
-    /// Rewrite every value from its source; rebuild the admin task list.
+    /// Sample the counters and the listed tasks.
     fn refresh(&mut self) {
         self.refreshes += 1;
         let (w, ids) = (&self.public, &self.ids);
@@ -568,7 +474,7 @@ impl State {
                 if l.cut_unsaid() {
                     azos_records::kwarn!(
                         "[INSPECT] more tasks than the {} rows of the task list: the newest are not listed",
-                        azos_sched::MAX_TASKS.min(inspect_tasks::ROWS));
+                        azos_sched::MAX_TASKS.min(tasks::ROWS));
                 }
             }
             a.stamp(self.refreshes);

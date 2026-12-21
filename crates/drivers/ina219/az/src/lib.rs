@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `INA219.AZ`: the INA219 chip logic as a native driver module.
-//!
-//! The same source as the kernel's and the linked ring-3 host's
-//! (`azos_ina219`), over the kit's module backend: the chip's bus is the I2C
-//! grant the host binds at the entry, reached through the kit's imports. The
-//! exports are the power-monitor class contract
-//! (`azos_devif::powermon::module`). One host thread calls the module at a
-//! time (the host's lock), so the state is a plain cell.
 
 #![no_std]
 
@@ -26,8 +18,6 @@ azos_drvkit::az_note!(
     ops: 2,
 );
 
-/// The chip-logic source this module was built from
-/// (`tools/lint/chip_source_check.py` reads it in the object).
 #[no_mangle]
 pub static AZMOD_SOURCE: [u8; azos_ina219::SOURCE_MARKER.len()] = azos_ina219::SOURCE_MARKER;
 
@@ -43,13 +33,11 @@ unsafe impl Sync for Shared {}
 static CHIP: Shared = Shared(UnsafeCell::new(Chip { chip: Ina219::new(), bus: None }));
 
 fn with<R>(f: impl FnOnce(&mut Chip) -> R) -> R {
-    // SAFETY: one caller at a time (the module contract), and no reference
-    // outlives the call.
+    // SAFETY: one caller at a time (the module contract), and no reference outlives the call.
     f(unsafe { &mut *CHIP.0.get() })
 }
 
-/// Bind the I2C grant and configure the chip. A chip that does not answer
-/// is not a refusal: the host retries through [`azmod_init`].
+/// Bind the I2C grant and configure the chip. A chip that does not answer is not a refusal: the host retries through [`azmod_init`].
 ///
 /// # Safety
 /// `grants` points to `n` grants (the host's entry call).

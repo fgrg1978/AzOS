@@ -159,7 +159,7 @@ case "$case_" in
     # The missing file is the firmware's TFTP error at once; waiting for it to
     # give up on every boot option takes minutes.
     [ "$case_" = x86-pxe-nofile ] && stop='PXE-E[0-9]+|AzOS Rust kernel booted'
-    run_qemu qemu-system-x86_64 "$stop" "${X86_QEMU[@]}" \
+    run_qemu "$here/tools/gate/qemu_x86.py" "$stop" --tcg "${X86_QEMU[@]}" \
         -netdev "user,id=n0,tftp=$work/root,bootfile=$file" -device virtio-net-pci,netdev=n0
     # The firmware's PXE client is the one that fetched Limine; Limine fetched
     # the rest from the same server (no disk exists to read it from).
@@ -193,7 +193,7 @@ case "$case_" in
     [ -s "$work/port" ] || fail "the HTTP server did not start"
     port="$(cat "$work/port")"
     # No tftp= : the only way to the image is the URL.
-    run_qemu qemu-system-x86_64 "$X86_STOP" "${X86_QEMU[@]}" \
+    run_qemu "$here/tools/gate/qemu_x86.py" "$X86_STOP" --tcg "${X86_QEMU[@]}" \
         -netdev "user,id=n0,bootfile=http://10.0.2.2:$port/$file" -device virtio-net-pci,netdev=n0
     cp "$work/http.log" "$logdir/$case_.http.log"
     if [ "$canary" = no ]; then

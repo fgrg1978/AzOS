@@ -1,24 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The robot extension's sensors (`crates/domains/robot/sensors`, the real
-//! file): where they sit in the topology's numbering, and what a missing
-//! reading is.
-//!
-//! The sensor registry is a process-wide static: only
-//! `the_robot_attaches_each_sensor_at_its_topology_number` touches it.
 
 use azos_abi::sensor_sample::instance;
 use azos_drv_base::sensors::{self, value, Sensor};
 use azos_robot_sensors as robot;
 use std::panic::catch_unwind;
 
-/// The robot's sensors take the numbers the topology's endpoints name, and no
-/// other: the power monitor (the board's I/O) and every number past the block
-/// stay vacant, and attaching twice is refused rather than replacing a producer.
-///
 /// **Canary:** swap two entries of `register`'s table (the IMU's and the
-/// odometry's): the sensor at `sensor.0` is the odometry and the first
-/// assertion fails. Drop one entry: its number reads nothing.
+/// odometry's): the sensor at `sensor.0` is the odometry and the first assertion fails. Drop one entry: its number reads nothing.
 #[test]
 fn the_robot_attaches_each_sensor_at_its_topology_number() {
     sensors::reserve_board_block().unwrap();
@@ -43,9 +32,6 @@ fn the_robot_attaches_each_sensor_at_its_topology_number() {
     assert!(catch_unwind(robot::register).is_err(), "a second registration must not replace a producer");
 }
 
-/// **A rangefinder with no reading is no sample, never a zero that reads as
-/// "clear"; a reading is flagged synthetic, the driver only simulating.**
-///
 /// **Canary:** answer `front.unwrap_or(0)` for a missing front reading: the
 /// first assertion sees a sample.
 #[test]
@@ -59,9 +45,6 @@ fn a_missing_range_is_no_sample_and_a_simulated_one_is_flagged() {
     assert_eq!(s.acq_ns, 5);
 }
 
-/// A converter with no reading publishes nothing, and the lines pack to the
-/// bits the companion's protocol names.
-///
 /// **Canary:** make `battery_sample` answer a fixed 3700 mV for `None`: the
 /// first assertion sees a sample.
 #[test]

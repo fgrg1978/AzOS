@@ -18,6 +18,8 @@ stamped-move-canary = []
 sticky-badge-dropped-canary = []
 # Host canary (tests/host/shell-tests): `ota rollback` and `config set watchdog_ms` are checked only under the lockdown.
 console-authority-canary = []
+# Host canary (tests/host/shell-tests): a console command the authority table does not name proceeds.
+console-unlisted-proceeds-canary = []
 # Host canary (tests/host/cap-tests): the resolve evaluates a `CONFIRM` caveat it has no evaluator for.
 confirm-evaluated-canary = []
 # Host canary (tests/host/syscall-tests): a tree wider than the installer's subtree covers it
@@ -64,6 +66,12 @@ move-without-transfer-canary = []
 socket-refusal-consumes-canary = []
 forward-full-silent-canary = []
 forward-full-per-slot-canary = []
+file-lease-not-swept-canary = []
+file-lease-parent-lost-canary = []
+file-lease-bounded-cap-canary = []
+file-lease-reparent-eager-canary = []
+hooks-inflight-ignored-canary = []
+hooks-inflight-armed-late-canary = []
 cap-refusal-consumes-always-canary = []
 memobj-sweep-no-retain-canary = ["azos_mm/memobj-sweep-no-retain-canary"]
 # Delete is not revoke (20-10): a delete revokes the copies of the slot again.

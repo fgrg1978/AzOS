@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The three ISAs' guest traps decoded into one `Exit` (the decode is the
-//! arch glue's; the routing of an exit to the monitor, a device model or a
-//! fault comes with the guest-entry loop), and the device windows a VM keeps
-//! for that routing.
-//!
-//! The expected values are written out from the architecture manuals (RISC-V
-//! privileged spec 1.12 `htinst`, Arm ARM `ESR_ELx`, AMD APM vol. 2 appendix C
-//! `EXITINFO`), not derived from the constants under test.
+//! Expected values come from the architecture manuals (RISC-V privileged spec 1.12 `htinst`, Arm ARM `ESR_ELx`, AMD APM vol. 2 appendix C `EXITINFO`), not from the constants under test.
 
 use crate::glue;
 use azos_arch_api::{Exit, Hypervisor, MmioAccess, PioAccess, RawExit, StageAccess, RAW_ARM_IRQ};
@@ -20,8 +13,6 @@ fn raw(code: u64, info: [u64; 4]) -> RawExit {
     RawExit { code, info }
 }
 
-// ── riscv64 ─────────────────────────────────────────────────────────────
-
 const RV_EXC_INST_GPF: u64 = 20;
 const RV_EXC_LOAD_GPF: u64 = 21;
 const RV_EXC_STORE_GPF: u64 = 23;
@@ -29,9 +20,7 @@ const RV_EXC_ECALL_VS: u64 = 10;
 const RV_EXC_VIRTUAL_INSN: u64 = 22;
 const RV_INTERRUPT: u64 = 1 << 63;
 
-/// `sw a0, 0(a1)` as the hardware transforms it for `htinst`: the opcode,
-/// `funct3 = 2` (word), `rs2 = x10`, the address-offset field in place of
-/// `rs1` (0: the fault is at the base address), bits 1:0 = 0b11 (32-bit).
+/// `sw a0, 0(a1)` in `htinst` form: opcode, `funct3 = 2` (word), `rs2 = x10`, address-offset instead of `rs1` (0: fault at the base), bits 1:0 = 0b11 (32-bit).
 const RV_SW_A0: u64 = (10 << 20) | (2 << 12) | 0x23;
 /// `lw a2, 0(a1)`: `rd = x12`, `funct3 = 2`, opcode `0x03`.
 const RV_LW_A2: u64 = (12 << 7) | (2 << 12) | 0x03;
@@ -39,8 +28,7 @@ const RV_LW_A2: u64 = (12 << 7) | (2 << 12) | 0x03;
 const RV_FLD: u64 = (10 << 7) | (3 << 12) | 0x07;
 
 fn rv_fault(cause: u64, gpa: u64, htinst: u64) -> RawExit {
-    // htval holds the guest-physical address shifted right by 2; the two
-    // low bits come from stval.
+    // htval holds the guest-physical address shifted right by 2. The two low bits come from stval.
     raw(cause, [gpa & 3, gpa >> 2, htinst, 0])
 }
 
@@ -65,7 +53,6 @@ fn riscv_what_the_hardware_did_not_decode_stays_a_fault() {
         hv.decode_exit(&rv_fault(RV_EXC_STORE_GPF, 0x8000_0000, 0)),
         Exit::Fault { gpa: 0x8000_0000, access: StageAccess::Write }
     );
-    // A floating-point access, and a fetch: not for a device model.
     assert_eq!(
         hv.decode_exit(&rv_fault(RV_EXC_LOAD_GPF, 0x1000_0000, RV_FLD)),
         Exit::Fault { gpa: 0x1000_0000, access: StageAccess::Read }
@@ -87,8 +74,6 @@ fn riscv_the_other_traps() {
     assert_eq!(hv.decode_exit(&raw(2, [0; 4])), Exit::Other(2));
 }
 
-// ── aarch64 ─────────────────────────────────────────────────────────────
-
 const A64_EC_WFX: u64 = 0x01;
 const A64_EC_HVC: u64 = 0x16;
 const A64_EC_SYSREG: u64 = 0x18;
@@ -99,14 +84,12 @@ fn esr(ec: u64, il: u64, iss: u64) -> u64 {
     ec << 26 | il << 25 | iss
 }
 
-/// ISS of a data abort with a valid syndrome: `ISV`, `SAS` (log2 of the
-/// size), `SRT`, `WnR`, and the fault status code.
+/// Data-abort ISS with a valid syndrome: `ISV`, `SAS` (log2 of the size), `SRT`, `WnR`, and the fault status code.
 fn dabt_iss(sas: u64, srt: u64, write: bool, dfsc: u64) -> u64 {
     1 << 24 | sas << 22 | srt << 16 | (write as u64) << 6 | dfsc
 }
 
-/// `FAR_EL2` carries the page offset (and junk above), `HPFAR_EL2.FIPA` the
-/// page frame of the IPA in bits 43:4.
+/// `FAR_EL2` carries the page offset (and junk above). `HPFAR_EL2.FIPA` is the IPA page frame in bits 43:4.
 fn a64_addr(gpa: u64) -> [u64; 4] {
     [0xFFFF_0000_0000_0000 | (gpa & 0xFFF), (gpa >> 12) << 4, 0, 0]
 }
@@ -120,7 +103,6 @@ fn aarch64_a_data_abort_with_a_syndrome_is_an_mmio_access() {
     // A byte load into x30, permission fault (DFSC 0b001111), 16-bit instruction (IL 0).
     let e = raw(esr(A64_EC_DABT_LOWER, 0, dabt_iss(0, 30, false, 0b001111)), a64_addr(0x0a00_0200));
     assert_eq!(hv.decode_exit(&e), Exit::Mmio(MmioAccess { gpa: 0x0a00_0200, size: 1, write: false, reg: 30, insn_len: 2 }));
-    // 8 bytes.
     let e = raw(esr(A64_EC_DABT_LOWER, 1, dabt_iss(3, 0, true, 0b000100)), a64_addr(0x0a00_0000));
     assert!(matches!(hv.decode_exit(&e), Exit::Mmio(m) if m.size == 8));
 }
@@ -134,7 +116,6 @@ fn aarch64_without_a_syndrome_or_in_a_page_walk_it_is_a_plain_fault() {
     // S1PTW (bit 7): the fault was on the guest's own table walk.
     let e = raw(esr(A64_EC_DABT_LOWER, 1, dabt_iss(2, 1, false, 0b000101) | 1 << 7), a64_addr(0x4000_0000));
     assert_eq!(hv.decode_exit(&e), Exit::Fault { gpa: 0x4000_0000, access: StageAccess::Read });
-    // An instruction abort is a fetch.
     let e = raw(esr(A64_EC_IABT_LOWER, 1, 0b000111), a64_addr(0x4000_8000));
     assert_eq!(hv.decode_exit(&e), Exit::Fault { gpa: 0x4000_8000, access: StageAccess::Exec });
 }
@@ -163,8 +144,6 @@ fn aarch64_the_other_traps() {
     assert_eq!(hv.decode_exit(&raw(unknown, [0; 4])), Exit::Other(unknown));
 }
 
-// ── x86_64 ──────────────────────────────────────────────────────────────
-
 const SVM_INTR: u64 = 0x60;
 const SVM_NMI: u64 = 0x61;
 const SVM_CPUID: u64 = 0x72;
@@ -191,8 +170,7 @@ fn x86_the_nested_fault_names_the_access() {
 #[test]
 fn x86_port_io_and_the_rest() {
     let hv = glue::x86::HvImpl;
-    // EXITINFO1 of IOIO: bit 0 is 1 for IN, bit 2 string, bit 3 rep, bits 4/5/6
-    // the size (1, 2, 4 bytes), port in 31:16.
+    // IOIO EXITINFO1: bit 0 is 1 for IN, bit 2 string, bit 3 rep, bits 4/5/6 the size (1, 2, 4 bytes), port in 31:16.
     let out_byte = 0x3F8 << 16 | 1 << 4;
     assert_eq!(
         hv.decode_exit(&raw(SVM_IOIO, [out_byte, 0, 0, 0])),
@@ -216,8 +194,6 @@ fn x86_port_io_and_the_rest() {
     assert_eq!(hv.decode_exit(&raw(0x1234, [0; 4])), Exit::Other(0x1234));
 }
 
-// ── routing ─────────────────────────────────────────────────────────────
-
 fn topology(body: &str) -> Box<Topology<'static>> {
     let sched: &'static str = "[class.best_effort]\ncpu_budget_min_pct = 5\npolicy = \"fair\"\n";
     let caps: &'static str = Box::leak(format!("format = 1\n{body}").into_boxed_str());
@@ -227,9 +203,6 @@ fn topology(body: &str) -> Box<Topology<'static>> {
     t
 }
 
-/// A table with one admitted guest `g` (2 CPUs, 16 MiB, three backends) whose
-/// first backend has an MMIO window and a port window, and whose second has
-/// a port window.
 fn table() -> VmTable {
     let t = topology("[guest.g]\ncpus = 2\nmem_mib = 16\nenvelope = \"full\"\ndevices = [\"virtio-blk\", \"virtio-console\", \"virtio-rng\"]\n");
     let facts = HostFacts {

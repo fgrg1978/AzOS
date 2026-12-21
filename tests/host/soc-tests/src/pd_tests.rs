@@ -20,10 +20,8 @@ fn eff(op: Op, class: Class, id: u32) -> Ev {
     Ev::E(Effect { kind: KIND_POWER_DOMAIN, op, class, provider: 0, id, value: 0 })
 }
 
-/// The sequencer: the mask written to a turn-on or turn-off register takes
-/// effect on the last encourage word (0x50 to turn on, 0xa0 to turn off,
-/// after the opening 0xff; TRM 3.6.4); the done bit (or `fail`) is
-/// raised in the interrupt status, and a write-1 clears it.
+/// The final TRM §3.6.4 encourage word (0x50 on or 0xa0 off) applies the mask and raises done or failure status.
+/// Interrupt status is write-one-to-clear.
 fn sequencer(fail: u32) -> Hook {
     let mut pending: Option<(bool, u32)> = None;
     Box::new(move |regs, addr, val| {
@@ -140,7 +138,7 @@ fn a_sequencer_failure_is_reported_and_not_counted() {
     let d = pds.get(&fdt, u, Sel::Index(0)).unwrap();
     assert_eq!(pds.on(&mut fx, d), Err(Error::Hardware));
     assert_eq!(pds.refs(d), 0);
-    // The failure bit was acknowledged.
+    // Acknowledge the sequencer failure with its write-one-to-clear bit even though the change failed.
     assert_eq!(log.writes().last(), Some(&(INT, 0x4)));
 }
 
@@ -169,7 +167,6 @@ fn refusals_and_bad_domains() {
     assert_eq!(pds.on(&mut deny, d), Err(Error::Refused(77)));
     assert!(log.all().is_empty());
     assert_eq!(pds.refs(d), 0);
-    // Seven domains: 0..=6.
     assert_eq!(pds.on(&mut deny, Pd { prov: 0, id: 9 }), Err(Error::BadSpec));
     assert_eq!(pds.get(&fdt, u, Sel::Name("nope")).unwrap_err(), Error::NotFound);
     assert!(Jh7110Pmu::from_dt(&fdt, fdt.by_phandle(SYSCRG).unwrap(), &mut scratch()).is_none());

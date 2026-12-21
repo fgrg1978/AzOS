@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The Linux faces of a native exit note (`azos_abi::exit_note::ExitNote`):
-//! the signal a Linux parent is told a child died of, the `128 + n` a shell
-//! shows for it, and the `wait4` status word. The one place a note becomes a
-//! Linux number; the native side never sees one.
+//! Linux view of a native exit note (`azos_abi::exit_note::ExitNote`):
+//! the signal a parent is told, the `128 + n` a shell shows, and the
+//! `wait4` status word. The only place a note becomes a Linux number.
+//! The native side never sees one.
 
 use crate::stop;
 use azos_abi::exit_note::{BreachKind, ExitNote, FaultKind};
 
-/// `SIGILL`, `SIGTRAP`, `SIGABRT`, `SIGBUS`, `SIGKILL`, `SIGSEGV`, `SIGSYS`.
 const SIGILL: u32 = 4;
 const SIGTRAP: u32 = 5;
 const SIGABRT: u32 = 6;
@@ -17,8 +16,8 @@ const SIGKILL: u32 = 9;
 const SIGSEGV: u32 = 11;
 const SIGSYS: u32 = 31;
 
-/// The signal a task that ended with `note` died of; `None` for an exit and
-/// for a note this layer does not name.
+/// Death signal for `note`. `None` on a normal exit, and for a note this
+/// layer does not name.
 pub const fn signal_of(note: ExitNote) -> Option<u32> {
     Some(match note {
         ExitNote::Exited(_) => return None,
@@ -34,9 +33,8 @@ pub const fn signal_of(note: ExitNote) -> Option<u32> {
     })
 }
 
-/// What a shell's `$?` reads for `code` (an exit note's `i32`): the exit
-/// code's low 8 bits, or `128 +` the signal. A word no exit produces reads as
-/// its own low 8 bits.
+/// Shell `$?` for an exit note's `code`. An exit contributes its low 8 bits.
+/// A signal contributes `128 + n`. A word no exit produces is its own low 8 bits.
 pub const fn shell_code(code: i32) -> i32 {
     match ExitNote::from_code(code) {
         ExitNote::Exited(c) => (c & 0xff) as i32,
@@ -48,9 +46,8 @@ pub const fn shell_code(code: i32) -> i32 {
     }
 }
 
-/// The Linux wait status of a child that ended with `code` (an exit note's
-/// `i32`): `WIFEXITED` with the exit code's low 8 bits, or `WIFSIGNALED` with
-/// the signal it died of.
+/// `wait4` status for an exit note's `code`. `WIFEXITED` carries the low 8
+/// bits of the exit code. `WIFSIGNALED` carries the signal the child died of.
 pub const fn wait_status(code: i32) -> i32 {
     match ExitNote::from_code(code) {
         ExitNote::Exited(c) => ((c & 0xff) as i32) << 8,

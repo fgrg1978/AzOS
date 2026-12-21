@@ -1,73 +1,40 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! LD19 (LD-06) 2D LiDAR UART driver.
-//!
-//! The LD19 is a 360° 2D LiDAR with 12m range, connected via UART at 230400 baud.
-//! It outputs scan packets continuously at ~10 Hz (full revolution).
-//!
-//! Packet format (47 bytes):
-//!   Header: 0x54 (1B)
-//!   VerLen: 0x2C (1B) — version(4b) + point_count(4b), always 12 points
-//!   Speed:  u16 LE — rotation speed in degrees/sec × 100
-//!   Start angle: u16 LE — start angle in centidegrees
-//!   Data:   12 × [distance_mm: u16 LE, intensity: u8] = 36B
-//!   End angle: u16 LE — end angle in centidegrees
-//!   Timestamp: u16 LE — ms timestamp
-//!   CRC8:   u8
-//!
-//! This driver parses raw UART bytes into scan points and accumulates
-//! a full 360° scan buffer that can be read via SYS_SENSOR_READ.
+//! LD19 (LD-06) UART LiDAR at 230400 baud, about 10 Hz. A packet is 47 bytes: header `0x54`, verlen `0x2C` (version and 12 points), speed (u16 LE, degrees/sec × 100), start angle (u16 LE, centidegrees).
+//! Then 12 points (distance mm u16 LE, intensity u8), end angle (u16 LE, centidegrees), timestamp (u16 LE, ms) and CRC-8.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use azos_rings::{Log, Writer};
 use azos_sync::SpinLock;
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
 const LD19_HEADER: u8 = 0x54;
 const LD19_VERLEN: u8 = 0x2C;
 const LD19_POINTS_PER_PACKET: usize = 12;
 const LD19_PACKET_SIZE: usize = 47;
-/// Centi-degrees in a full revolution (LD19 reports angles in 0.01° units).
+/// Full turn in centidegrees. The LD19 reports angles in 0.01° steps.
 const LD19_FULL_TURN_CDEG: u16 = 36000;
 
-/// Maximum scan points in a full revolution buffer.
 pub const SCAN_BUF_MAX_POINTS: usize = 360;
 
-/// Each scan point is 4 bytes: angle_cdeg(u16 LE) + distance_mm(u16 LE).
+/// Bytes per point: `angle_cdeg` then `distance_mm`, both `u16` little-endian.
 pub const SCAN_POINT_SIZE: usize = 4;
 
-/// Maximum scan data size in bytes.
 pub const SCAN_DATA_MAX_BYTES: usize = SCAN_BUF_MAX_POINTS * SCAN_POINT_SIZE;
 
-/// CRC-8 table for LD19 (polynomial 0x4D).
+/// LD19 CRC-8 table. Polynomial 0x4D.
 const CRC_TABLE: [u8; 256] = crc8_table();
 
-// ---------------------------------------------------------------------------
-// Scan buffer (global, a latest-value Log)
-// ---------------------------------------------------------------------------
-
-/// A single scan point.
 #[derive(Copy, Clone, Default)]
 pub struct ScanPoint {
     pub angle_cdeg: u16,
     pub distance_mm: u16,
 }
 
-/// One completed revolution, published whole: a reader gets the points, their
-/// count and the acquisition time of ONE revolution, never a mix of two.
-///
-/// **U05-13 was a double buffer swapped by index**; it still let
-/// the parser overwrite the old front while a slow reader copied it. The scan
-/// is now a [`Log`] of one slot: the parser accumulates a revolution in its
-/// own buffer ([`ACC`]) and publishes a copy (1.4 KB at 10 Hz); a reader that
-/// meets a store in progress retries.
+/// One finished revolution. Points, count, and acquisition time all come from that turn.
 #[derive(Copy, Clone)]
 struct Scan {
     count: u16,
-    /// Timebase ticks when the revolution's FIRST packet was parsed — the
-    /// oldest point in the scan, so its age is never understated.
+    /// Ticks when this revolution's first packet was parsed. Age starts at the oldest point, so it is not reported short.
     acq: u64,
     pts: [ScanPoint; SCAN_BUF_MAX_POINTS],
 }
@@ -80,31 +47,23 @@ const NO_SCAN: Scan = Scan {
 
 static SCAN: Log<Scan, 1> = Log::new(NO_SCAN);
 
-/// `SCAN`'s one writer, taken on the first revolution. Only the parser
-/// publishes; the lock masks preemption for a store.
+/// Sole writer for `SCAN`, created on the first revolution. Only the parser publishes. The lock masks preemption for the store.
 static SCAN_TX: SpinLock<Option<Writer<'static, Scan, 1>>> = SpinLock::new(None);
 
-/// The revolution being accumulated: parser-owned, never read elsewhere
-/// except by the revolution hook, which runs inside the parser.
+/// Revolution in progress. The parser owns it; nothing else reads it.
 static mut ACC: [ScanPoint; SCAN_BUF_MAX_POINTS] =
     [ScanPoint { angle_cdeg: 0, distance_mm: 0 }; SCAN_BUF_MAX_POINTS];
-/// Points in [`ACC`].
 static ACC_COUNT: AtomicU32 = AtomicU32::new(0);
-/// Acquisition ticks of [`ACC`]'s first packet.
+/// Ticks of [`ACC`]'s first packet.
 static ACC_ACQ: AtomicU64 = AtomicU64::new(0);
 static SCAN_READY: AtomicBool = AtomicBool::new(false);
 static LIDAR_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-// Packet reassembly state
 static mut PKT_BUF: [u8; LD19_PACKET_SIZE] = [0; LD19_PACKET_SIZE];
 static mut PKT_IDX: usize = 0;
 static mut LAST_END_ANGLE: u16 = 0;
 
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
-
-/// Initialize the LiDAR driver. Called once at boot.
+/// Call once at boot.
 pub fn lidar_init() {
     unsafe {
         PKT_IDX = 0;
@@ -115,15 +74,10 @@ pub fn lidar_init() {
     LIDAR_INITIALIZED.store(true, Ordering::Release);
 }
 
-/// Check if LiDAR is initialized.
 pub fn lidar_is_initialized() -> bool {
     LIDAR_INITIALIZED.load(Ordering::Acquire)
 }
 
-/// Feed raw UART bytes from the LiDAR. Call from UART0 IRQ handler or poll loop.
-///
-/// Parses LD19 packets and accumulates scan points. When a full revolution
-/// is detected (angle wraps around), swaps the double buffer.
 pub fn lidar_feed(data: &[u8]) {
     if !lidar_is_initialized() { return; }
 
@@ -132,23 +86,18 @@ pub fn lidar_feed(data: &[u8]) {
     }
 }
 
-/// Read the latest complete scan into a user buffer.
-///
-/// Writes pairs of (angle_cdeg: u16 LE, distance_mm: u16 LE) into `buf`.
-/// Returns the number of bytes written, or 0 if no scan available.
+/// Write `angle_cdeg`, `distance_mm` pairs (`u16` LE) into `buf`. Bytes written, or 0 when no scan is ready.
 pub fn lidar_read_scan(buf: &mut [u8]) -> usize {
     lidar_read_scan_stamped(buf).0
 }
 
-/// [`lidar_read_scan`] and the scan's acquisition time: timebase ticks when
-/// the first packet of that revolution was parsed (0 with no scan).
+/// [`lidar_read_scan`] plus the ticks when that revolution's first packet was parsed. 0 when no scan is ready.
 pub fn lidar_read_scan_stamped(buf: &mut [u8]) -> (usize, u64) {
     if !SCAN_READY.load(Ordering::Acquire) {
         return (0, 0);
     }
 
-    // Into one local: `latest()` would copy the revolution in its own frame
-    // and again into this one.
+    // One copy, into this local. `latest()` would copy the revolution twice.
     let mut scan = NO_SCAN;
     SCAN.latest_into(&mut scan);
     (lidar_copy_scan(buf, &scan), scan.acq)
@@ -169,7 +118,6 @@ fn lidar_copy_scan(buf: &mut [u8], scan: &Scan) -> usize {
     needed
 }
 
-/// Number of points in the latest complete scan.
 pub fn lidar_scan_count() -> usize {
     if !SCAN_READY.load(Ordering::Acquire) {
         return 0;
@@ -179,14 +127,9 @@ pub fn lidar_scan_count() -> usize {
     scan.count as usize
 }
 
-// ---------------------------------------------------------------------------
-// Internal: packet parsing
-// ---------------------------------------------------------------------------
-
 unsafe fn feed_byte(byte: u8) {
     let idx = PKT_IDX;
 
-    // Sync to header
     if idx == 0 {
         if byte == LD19_HEADER {
             PKT_BUF[0] = byte;
@@ -195,7 +138,6 @@ unsafe fn feed_byte(byte: u8) {
         return;
     }
 
-    // Verify second byte (verlen)
     if idx == 1 && byte != LD19_VERLEN {
         PKT_IDX = 0;
         return;
@@ -211,26 +153,20 @@ unsafe fn feed_byte(byte: u8) {
 }
 
 unsafe fn process_packet() {
-    // Verify CRC
     let crc = crc8_compute(&PKT_BUF[..LD19_PACKET_SIZE - 1]);
     if crc != PKT_BUF[LD19_PACKET_SIZE - 1] {
-        return; // bad CRC
+        return;
     }
 
-    // Parse header fields
     let start_angle = u16::from_le_bytes([PKT_BUF[4], PKT_BUF[5]]);
     let end_angle = u16::from_le_bytes([PKT_BUF[42], PKT_BUF[43]]);
 
-    // CRC-8 catches bit-flips but not out-of-range values. Reject a packet
-    // whose angles exceed a full turn: the u32 arithmetic below stays exact,
-    // but a bogus angle would still poison the interpolated scan points.
+    // CRC-8 misses an angle past a full turn. The u32 math below still comes out exact; the bad angle would still corrupt the interpolated points.
     if start_angle >= LD19_FULL_TURN_CDEG || end_angle >= LD19_FULL_TURN_CDEG {
         return;
     }
 
-    // Detect revolution wrap: end_angle < last_end_angle → new scan. The
-    // accumulated revolution is published whole, in one store, so a
-    // concurrent `lidar_read_scan` can never observe half of it.
+    // `end_angle` dropping below `LAST_END_ANGLE` closes the revolution. Publish it in one store so `lidar_read_scan` never sees half of it.
     if end_angle < LAST_END_ANGLE && ACC_COUNT.load(Ordering::Relaxed) > 0 {
         let count = ACC_COUNT.load(Ordering::Relaxed) as usize;
         let acq = ACC_ACQ.load(Ordering::Relaxed);
@@ -244,8 +180,7 @@ unsafe fn process_packet() {
     }
     LAST_END_ANGLE = end_angle;
 
-    // Interpolate angles for the 12 points in this packet
-    // Computed in u32: `LD19_FULL_TURN_CDEG + end_angle` overflows u16.
+    // u32: `LD19_FULL_TURN_CDEG + end_angle` does not fit in a u16.
     let angle_step: u32 = if end_angle >= start_angle {
         (end_angle as u32 - start_angle as u32) / LD19_POINTS_PER_PACKET as u32
     } else {
@@ -253,14 +188,13 @@ unsafe fn process_packet() {
             / LD19_POINTS_PER_PACKET as u32
     };
 
-    // Parse 12 data points (each 3 bytes: distance_mm u16 LE + intensity u8)
-    // into the accumulator; readers only ever see published revolutions.
+    // Each point is 3 bytes (distance mm `u16` LE, then intensity). Readers only see a published revolution.
     let back_idx = ACC_COUNT.load(Ordering::Relaxed) as usize;
     if back_idx == 0 {
-        // The revolution's first packet: its acquisition time.
+        // First packet of this revolution: stamp the acquisition time.
         ACC_ACQ.store(azos_time::now(), Ordering::Relaxed);
     }
-    let data_start = 6; // offset of first point in packet
+    let data_start = 6; // after header, verlen, speed, and start angle
 
     for i in 0..LD19_POINTS_PER_PACKET {
         let pt_idx = back_idx + i;
@@ -270,7 +204,7 @@ unsafe fn process_packet() {
 
         let off = data_start + i * 3;
         let distance_mm = u16::from_le_bytes([PKT_BUF[off], PKT_BUF[off + 1]]);
-        // intensity at PKT_BUF[off + 2] — ignored for now
+        // intensity byte at off + 2, unused
 
         let angle_cdeg =
             ((start_angle as u32 + i as u32 * angle_step) % LD19_FULL_TURN_CDEG as u32) as u16;
@@ -281,10 +215,6 @@ unsafe fn process_packet() {
     let new_count = (back_idx + LD19_POINTS_PER_PACKET).min(SCAN_BUF_MAX_POINTS);
     ACC_COUNT.store(new_count as u32, Ordering::Relaxed);
 }
-
-// ---------------------------------------------------------------------------
-// CRC-8 (polynomial 0x4D, used by LD19)
-// ---------------------------------------------------------------------------
 
 fn crc8_compute(data: &[u8]) -> u8 {
     let mut crc: u8 = 0;

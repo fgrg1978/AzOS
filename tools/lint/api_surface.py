@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-"""api_surface.py: the public Rust API of each contract crate against tools/lint/api/<crate>.tsv.
+"""api_surface.py: the public Rust API of each contract crate against tools/lint/areas/<area>/<crate>.tsv.
 
 The snapshot lists every `pub` item the crate declares, read as text with no
 build: functions with their signature, traits with each member (and whether a
@@ -13,8 +13,9 @@ is recorded in the snapshot header.
   api_surface.py                       the tree equals every snapshot, the source level equals
                                        the snapshot level, and, against git BASE (default HEAD), a
                                        removed or changed item, or a required trait member added to
-                                       an existing trait, comes with a higher API_LEVEL and a line in
-                                       tools/lint/api/REASONS.tsv
+                                       an existing trait, or a new variant of an existing enum that is not
+                                       #[non_exhaustive], comes with a higher API_LEVEL and a line in
+                                       the area's REASONS.tsv
   api_surface.py --update --reason R   record the tree; refuses a breaking change while the source
                                        API_LEVEL is not above the snapshot's; appends to REASONS.tsv
   api_surface.py --regen               rewrite the snapshots from the tree, no policy (rebase
@@ -28,6 +29,9 @@ the IDL tables and topology keywords) are tools/lint/abi_snapshot.py's, versione
 ABI_VERSION and ext-api's API_LEVEL; this lint reads neither crate.
 """
 import argparse
+from pathlib import Path
+
+import area_tables
 import hashlib
 import os
 import re
@@ -190,7 +194,7 @@ class Crate:
 
     def file(self, rel, mpath, fdir):
         try:
-            src = open(os.path.join(self.root, rel), encoding="utf-8").read()
+            src = Path(self.root, rel).read_text(encoding="utf-8")
         except OSError:
             return
         code, mask = clean(src)
@@ -458,7 +462,7 @@ def scan(root, crate_dir):
     c.file(f"{crate_dir}/src/lib.rs", "", f"{crate_dir}/src")
     level = None
     try:
-        lm = LEVEL.search(clean(open(os.path.join(root, crate_dir, "src/lib.rs"), encoding="utf-8").read())[0])
+        lm = LEVEL.search(clean(Path(root, crate_dir, "src/lib.rs").read_text(encoding="utf-8"))[0])
         level = int(lm.group(1)) if lm else None
     except OSError:
         pass
@@ -494,6 +498,10 @@ def diff(old, new):
         if "/" in k and new[k].endswith("@req"):
             if k.split("/")[0] in old:
                 bad.append(k)
+        elif "::enum " in k and "/" in k:
+            parent = k.split("/")[0]
+            if parent in old and "non_exhaustive" not in old[parent]:
+                bad.append(k)
     return removed, changed, added, bad
 
 
@@ -514,26 +522,57 @@ def git_show(rev, path):
     return r.stdout if r.returncode == 0 else None
 
 
-def path_of(name):
-    return os.path.join(REPO, DIR, name + ".tsv")
+def snapshot_path(root, name):
+    flat = Path(root) / DIR / (name + ".tsv")
+    parts = area_tables.shards(flat)
+    if len(parts) > 1:
+        raise ValueError(f"{name}: more than one API snapshot")
+    if parts:
+        return parts[0]
+    if flat.exists() or not (Path(root) / area_tables.AREAS).is_dir():
+        return flat
+    source = f"{CRATES[name]}/src/lib.rs"
+    area = area_tables.owners(root, [source])[source]
+    return Path(root) / area_tables.AREAS / area / flat.name
+
+
+def base_snapshot(base, name, snapshot):
+    flat = f"{DIR}/{name}.tsv"
+    old = git_show(base, snapshot) or git_show(base, flat)
+    if old is not None:
+        return old
+    # The source can move to another owner between the comparison and this tree.
+    paths = subprocess.run(
+        ["git", "-C", REPO, "ls-tree", "-r", "--name-only", base, "--", str(area_tables.AREAS)],
+        capture_output=True, text=True,
+    ).stdout.splitlines()
+    matches = [p for p in paths if p.endswith(f"/{name}.tsv")]
+    if len(matches) > 1:
+        raise ValueError(f"{base}: more than one snapshot for {name}")
+    return git_show(base, matches[0]) if matches else None
+
+
+def read_reasons(root):
+    path = Path(root) / REASONS
+    return "".join(area_tables.lines(path)) if area_tables.exists(path) else ""
 
 
 def read(p):
     try:
-        return open(p, encoding="utf-8").read()
+        return Path(p).read_text(encoding="utf-8")
     except OSError:
         return None
 
 
 def check(names, base, root=REPO):
     errs = []
-    rtext = read(os.path.join(root, REASONS)) or ""
+    rtext = read_reasons(root)
     for n in names:
         tree, level = scan(root, CRATES[n])
         if level is None:
             errs.append(f"{n}: {CRATES[n]}/src/lib.rs has no `pub const API_LEVEL: u16 = N;`")
             continue
-        text = read(os.path.join(root, DIR, n + ".tsv"))
+        text = read(snapshot_path(root, n))
         if text is None:
             errs.append(f"{n}: no snapshot; run api_surface.py --update --reason 'initial snapshot'")
             continue
@@ -547,7 +586,7 @@ def check(names, base, root=REPO):
                         + (" (a breaking change needs an API_LEVEL bump first)" if breaking(d) else ""))
         if slevel != level:
             errs.append(f"{n}: API_LEVEL is {level} in the source, {slevel} in the snapshot")
-        old = git_show(base, f"{DIR}/{n}.tsv") if base else None
+        old = base_snapshot(base, n, snapshot_path(root, n).relative_to(root)) if base else None
         if old:
             olevel, orows = load_snap(old)
             od = diff(orows, snap)
@@ -563,14 +602,14 @@ def check(names, base, root=REPO):
 
 
 def update(names, reason, root=REPO):
-    rtext = read(os.path.join(root, REASONS)) or ""
+    rtext = read_reasons(root)
     lines, errs = [], []
     for n in names:
         tree, level = scan(root, CRATES[n])
         if level is None:
             errs.append(f"{n}: no `pub const API_LEVEL: u16 = N;` in {CRATES[n]}/src/lib.rs")
             continue
-        text = read(os.path.join(root, DIR, n + ".tsv"))
+        text = read(snapshot_path(root, n))
         slevel, snap = load_snap(text) if text else (None, {})
         d = diff(snap, tree)
         if text and breaking(d) and slevel is not None and level <= slevel:
@@ -584,25 +623,34 @@ def update(names, reason, root=REPO):
         lines.append((n, level, f"{reason} (+{len(d[2])} -{len(d[0])} ~{len(d[1])})", render(n, level, tree)))
     if errs:
         return errs
-    os.makedirs(os.path.join(root, DIR), exist_ok=True)
     for n, level, why, body in lines:
-        open(os.path.join(root, DIR, n + ".tsv"), "w", encoding="utf-8").write(body)
+        path = snapshot_path(root, n)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
         rtext += f"{n}\t{level}\t{why}\n"
     if lines:
-        if not rtext.startswith("# "):
-            rtext = ("# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only\n# SPDX-FileCopyrightText: 2026 Fernando Rodriguez\n"
-                     "# crate<TAB>api_level<TAB>reason; appended by api_surface.py --update\n" + rtext)
-        open(os.path.join(root, REASONS), "w", encoding="utf-8").write(rtext)
+        header = ("# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only\n"
+                  "# SPDX-FileCopyrightText: 2026 Fernando Rodriguez\n"
+                  "# crate<TAB>api_level<TAB>reason; appended by api_surface.py --update\n")
+        rows = [line for line in rtext.splitlines(keepends=True)
+                if line.strip() and not line.startswith("#")]
+        flat = Path(root) / REASONS
+        if flat.exists() or not (Path(root) / area_tables.AREAS).is_dir():
+            flat.write_text(header + "".join(rows), encoding="utf-8")
+        else:
+            parts = area_tables.partition(root, flat.name, rows, crates=CRATES)
+            area_tables.write_shards(root, flat.name, header, parts)
     return []
 
 
 def regen(names, root=REPO):
-    os.makedirs(os.path.join(root, DIR), exist_ok=True)
     for n in names:
         tree, level = scan(root, CRATES[n])
         if level is None:
             return [f"{n}: no API_LEVEL"]
-        open(os.path.join(root, DIR, n + ".tsv"), "w", encoding="utf-8").write(render(n, level, tree))
+        path = snapshot_path(root, n)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(render(n, level, tree), encoding="utf-8")
     return []
 
 
@@ -641,8 +689,8 @@ def self_test():
     with tempfile.TemporaryDirectory() as td:
         d = os.path.join(td, "c", "src")
         os.makedirs(d)
-        open(os.path.join(d, "lib.rs"), "w").write(FIXTURE)
-        open(os.path.join(d, "a.rs"), "w").write("pub struct Thing { pub v: [u8; 4] }\npub fn deep() {}\n")
+        Path(d, "lib.rs").write_text(FIXTURE)
+        Path(d, "a.rs").write_text("pub struct Thing { pub v: [u8; 4] }\npub fn deep() {}\n")
         rows, level = scan(td, "c")
         ks = set(rows)
         ok(level == 3, "level read")
@@ -660,7 +708,7 @@ def self_test():
         base = dict(rows)
 
         def mut(f):
-            open(os.path.join(d, "lib.rs"), "w").write(f(FIXTURE))
+            Path(d, "lib.rs").write_text(f(FIXTURE))
             return scan(td, "c")[0]
 
         dr = diff(base, mut(lambda s: s.replace("pub fn keep(x: u32, y: &str) -> Result<(), E> { let _ = \"}\"; Ok(()) }", "")))
@@ -671,6 +719,12 @@ def self_test():
         ok(breaking(dr) and dr[3], "canary: a required trait member added to a trait must be breaking")
         dr = diff(base, mut(lambda s: s.replace("fn opt(&self) -> u8 { 1 }", "fn opt(&self) -> u8 { 1 } fn more(&self) {}")))
         ok(not breaking(dr) and dr[2], "a defaulted trait member is additive")
+        dr = diff(base, mut(lambda s: s.replace("C { x: u8 } }", "C { x: u8 }, D }")))
+        ok(breaking(dr) and dr[3] == ["crate::enum E/D"], "canary: a new variant of an exhaustive enum must be breaking")
+        dr = diff(base, mut(lambda s: s.replace("pub enum E {", "#[non_exhaustive] pub enum E {")))
+        nx = scan(td, "c")[0]
+        dr = diff(nx, mut(lambda s: s.replace("pub enum E {", "#[non_exhaustive] pub enum E { Z,")))
+        ok(not breaking(dr) and dr[2] == ["crate::enum E/Z"], "a new variant of a non_exhaustive enum is additive")
         dr = diff(base, mut(lambda s: s + "pub fn extra() {}\n"))
         ok(not breaking(dr) and dr[2] == ["crate::fn extra"], "an added fn is additive")
         dr = diff(base, mut(lambda s: s.replace("fn private() {}", "fn private(a: u8) {}")))

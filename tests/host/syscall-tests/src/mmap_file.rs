@@ -254,6 +254,7 @@ fn obj_at(t: &Task, va: usize) -> u32 {
 /// Empty the registry and the object table of what a test left, and the
 /// cache's use counts with them.
 fn clean() {
+    azos_mm::pager::set_private_lease_hook(crate::file_map::private_lease);
     crate::file_map::__reset_for_tests();
     for p in &PINNED {
         p.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -454,7 +455,7 @@ fn a_shared_file_mapping_ends_with_its_space() {
     assert_eq!(&page_bytes(fr)[..4], &bytes_of(0)[3 * PAGE_SIZE..3 * PAGE_SIZE + 4], "and it was not freed under it");
     let spare = azos_mm::pmm::alloc_page().expect("arena").as_usize();
     assert_ne!(spare, fr, "the cache's frame went back to the allocator");
-    let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(spare));
+    azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(spare));
     assert_eq!(munmap_as(&b, vb, 2 * PAGE_SIZE), 0);
     drop((a, b));
     clean();
@@ -690,6 +691,8 @@ fn a_fork_child_gets_the_private_regions_only() {
     let n = azos_mm::pager::file_regions_in(azos_sched::shim_space(child.pt), 0, azos_sched::user_mmap_area().1, &mut out).unwrap();
     assert_eq!(n, 1, "the shared mapping is not inherited");
     assert_eq!((out[0].start, out[0].shared), (private, false));
+    assert_eq!(out[0].lease, region_at(&parent, private).lease, "the child reads under the parent's lease");
+    assert_ne!(out[0].lease, azos_mm::pager::NO_LEASE);
 
     // The child's copy keeps the object alive after the parent unmaps, and its
     // pages are the file's.
@@ -741,3 +744,6 @@ fn a_refused_fork_leaves_the_parents_file_counts() {
     drop((parent, child));
     clean();
 }
+
+include!("mmap_lease.rs");
+include!("mmap_private.rs");

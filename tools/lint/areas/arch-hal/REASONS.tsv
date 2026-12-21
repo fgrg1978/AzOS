@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# crate<TAB>api_level<TAB>reason; appended by api_surface.py --update
+arch_api	1	initial snapshot (+914 -0 ~0)
+arch_api	2	arch contract: ArchPlatform::vdso_syscall_entry (required) and VdsoSyscallEntry, the vDSO code page's per-ISA entry (Kconfig SYSCALL_VDSO_ONLY) (+6 -0 ~1)
+arch_api	2	partition contract (qos module, Cpu qos_controller/qos_apply_plan/time_protect*), the Partition rule, time-protection topology key and boot-admission partition step (+71 -0 ~0)
+arch_api	2	DtSpec and Cpu::qos_dt_controllers: the ISA describes its device-tree cache controllers (+7 -0 ~0)
+arch_api	3	required clock_calibrated, timer_freq, asid_bits_readable and table_word trait methods; Mapped window and qos controller size; lazy_fp replace adopts for a task that never used FP; PMU plan intel flag and one SBI counter scan; KASLR Cause::Off and shared splitmix64 (+4 -4 ~10)
+arch_api	3	Add the native entry contract for a tagged process seed (+3 -0 ~0)
+arch_api	4	Require the tagged native image seed in ArchPlatform::fork_regs_spawn_start on every port (+0 -3 ~2)
+arch_api	4	ArchPlatform::boot_seed added with a default body (0): loader-seed hand-over for x86_64 EFI random-seed table; non-breaking for existing impls (+1 -0 ~0)
+arch_api	4	KS.02: Frame and TrapClass, the trap layer's decode of a frame, join SyscallFrame in the arch contract so an ISA crate implements them for the frame it owns (+16 -0 ~0)
+arch_api	4	KS.02: kstack_slots::provision, the overflow-stack table every possible CPU must hold, moves from the kernel into the arch contract (pure over CpuMask, no kernel names) (+2 -0 ~0)
+arch_api	5	MsiHooks.message takes the requester id; MSI_RID_NONE (+2 -1 ~2)
+arch_api	5	ArchEntry gains THREADS_KERNEL_LINES (default false) and kernel_line_bottom_half (default no-op): the irq thread asks the arch, not target_arch (+2 -0 ~0)

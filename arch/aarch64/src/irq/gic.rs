@@ -25,7 +25,7 @@ const GICD_ICENABLER0: usize = 0x0180;
 const GICD_IPRIORITYR0:usize = 0x0400;
 
 const GICD_CTLR_ENABLE_GRP1_NS: u32 = 1 << 1;
-/// Bit 4. Required before the `ICC_*` system-register interface is used.
+/// Affinity routing. The `ICC_*` registers stay unusable until this is set.
 const GICD_CTLR_ARE_NS: u32 = 1 << 4;
 const GICD_CTLR_RWP: u32 = 1 << 31;
 
@@ -42,14 +42,15 @@ const GICR_ICENABLER0:        usize = 0x0180;
 const GICR_IPRIORITYR0:       usize = 0x0400;
 
 const GICR_TYPER: usize = 0x0008;
-/// Bit 4. A walk stops here even short of its own cap.
+/// Last redistributor. Stop the walk here even if the frame cap has room left.
 const GICR_TYPER_LAST: u64 = 1 << 4;
-/// Bit 1. The frame is 4×64 KiB, not [`GICR_STRIDE`]. Read it per frame.
+/// VLPI frame: 4×64 KiB, twice [`GICR_STRIDE`]. Read it on every frame.
 const GICR_TYPER_VLPIS: u64 = 1 << 1;
 
-// Host macOS is aarch64 at EL0, where an EL1 `mrs` is illegal. These stay pure.
+// Host macOS is aarch64 at EL0, where an EL1 `mrs` is illegal, so these stay const.
 
-/// `Aff0=[39:32]`, `Aff1=[47:40]`, `Aff2=[55:48]`, `Aff3=[63:56]`: in order, so the key is `typer >> 32`, the shape of [`crate::cpu::affinity_key`].
+/// Aff0 `[39:32]`, Aff1 `[47:40]`, Aff2 `[55:48]`, Aff3 `[63:56]`.
+/// Packed in that order, so the key is `typer >> 32`, matching [`crate::cpu::affinity_key`].
 pub const fn typer_affinity_key(typer: u64) -> u32 {
     (((typer >> 32) & 0xFF) as u32)
         | ((((typer >> 40) & 0xFF) as u32) << 8)
@@ -69,7 +70,8 @@ pub const fn typer_frame_stride(typer: u64) -> usize {
     }
 }
 
-/// `[47:44]` is RS (`Aff0 == RS*16 + N`). [`crate::cpu::Mpidr::sgi_to_self_aff0`] omits it, so Aff0 >= 16 misses.
+/// `[47:44]` is RS (`Aff0 == RS*16 + N`).
+/// [`crate::cpu::Mpidr::sgi_to_self_aff0`] leaves RS at 0, so an Aff0 of 16 or more misses.
 pub const fn sgi1r_encode(target_affinity: u32, intid: u8) -> u64 {
     let aff0 = (target_affinity & 0xFF) as u64;
     let aff1 = ((target_affinity >> 8) & 0xFF) as u64;
@@ -97,7 +99,7 @@ unsafe fn mmio_write32(addr: usize, val: u32) {
     azos_arch_api::mmio::write32(addr, val);
 }
 
-/// `GICD_CTLR.RWP` clears once the write is visible to every PE.
+/// `GICD_CTLR.RWP` stays set until the write is visible to every PE.
 #[cfg(target_arch = "aarch64")]
 fn gicd_wait_rwp() {
     unsafe {
@@ -142,7 +144,7 @@ pub fn init_distributor() {
     }
 }
 
-/// QEMU virt's `Aff0 = i` layout. Silicon uses [`find_redistributor`].
+/// QEMU virt numbers redistributors by `Aff0`. Other machines need [`find_redistributor`].
 #[cfg(target_arch = "aarch64")]
 pub fn init_redistributor(cpu_id: usize) {
     init_redistributor_at(GICR_BASE + cpu_id * GICR_STRIDE);
@@ -154,7 +156,7 @@ pub fn init_redistributor_at(rd_base: usize) {
     let sgi_base = rd_base + GICR_SGI_OFFSET;
 
     unsafe {
-        // Bounded: QEMU virt may leave ChildrenAsleep stuck.
+        // QEMU virt can leave ChildrenAsleep stuck, so the wait is capped.
         let mut waker = mmio_read32(rd_base + GICR_WAKER);
         waker &= !GICR_WAKER_PROCESSOR_SLEEP;
         mmio_write32(rd_base + GICR_WAKER, waker);
@@ -189,7 +191,7 @@ pub fn init_cpu_interface() {
         return super::gicv2::init_cpu_interface();
     }
     unsafe {
-        // SRE: GICv3 leaves the MMIO CPU interface (GICC_*) unmapped.
+        // GICv3 leaves the MMIO CPU interface unmapped. SRE turns on the system-register one.
         let mut sre: u64;
         core::arch::asm!(
             "mrs {0}, ICC_SRE_EL1",
@@ -210,7 +212,7 @@ pub fn init_cpu_interface() {
             options(nomem, nostack, preserves_flags),
         );
 
-        // ICC_BPR1_EL1 = 0 means no preemption-priority grouping.
+        // Binary point 0: every implemented priority bit stays in the preemption group.
         core::arch::asm!(
             "msr ICC_BPR1_EL1, {0}",
             in(reg) 0u64,
@@ -259,7 +261,8 @@ pub const fn icfgr_with_trigger(old: u32, intid: u32, edge: bool) -> u32 {
     if edge { old | bit } else { old & !bit }
 }
 
-/// After [`init_distributor`]. A level line already asserted fires as soon as IRQs unmask. Reset `IROUTER` is UNKNOWN. The line is the kernel's from here.
+/// After [`init_distributor`]. Reset `IROUTER` is UNKNOWN, so the route is written here.
+/// A level line already asserted fires as soon as IRQs unmask. The kernel owns the line from here.
 #[cfg(target_arch = "aarch64")]
 pub fn route_spi(intid: u32, mpidr: u64, edge: bool) {
     debug_assert!((32..1020).contains(&intid), "route_spi takes an SPI INTID");
@@ -267,11 +270,12 @@ pub fn route_spi(intid: u32, mpidr: u64, edge: bool) {
     route_spi_raw(intid, mpidr, edge);
 }
 
-/// `ICFGR` is shared by 16 INTIDs. [`ROUTE_LOCK`] is taken with DAIF.I set, so the holder is never preempted by a same-hart task that spins on it.
+/// `ICFGR` covers 16 INTIDs, so this takes [`ROUTE_LOCK`].
+/// Taken with DAIF.I set, so a same-hart task cannot preempt the holder and then spin on the lock.
 #[cfg(target_arch = "aarch64")]
 fn route_spi_raw(intid: u32, mpidr: u64, edge: bool) {
-    // The BCM2836 pair has no per-line target or trigger: the GPU's lines go
-    // to one core together, every line is a level. Enabled where it is.
+    // BCM2836 has no per-line target and no trigger bit. GPU lines share one
+    // core, and every line is level, so enabling is the whole route.
     if super::bcm2836::active() {
         return enable_spi(intid);
     }
@@ -341,7 +345,7 @@ static USER_SPI: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
 /// Written once at boot, before any bind.
 static DTB_DESCRIBED: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
 static DTB_EDGE: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
-#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code, reason = "only the aarch64 build routes interrupts through the lock"))]
 static ROUTE_LOCK: AtomicBool = AtomicBool::new(false);
 
 /// 1020..1023 are special INTIDs. LPIs have no distributor enable bit.
@@ -439,7 +443,7 @@ pub fn user_spi_release(intid: u32) {
 }
 
 /// Enables on every call. A driver that died before ACK left the line masked.
-/// A disabled SPI still latches pending, so that later enable does not drop the edge.
+/// A disabled SPI keeps its pending bit, so the later enable still sees the edge.
 #[cfg(target_arch = "aarch64")]
 pub fn user_spi_bind(intid: u32, mpidr: u64) -> bool {
     if !user_spi_implemented(intid) || !user_spi_mark(intid) {
@@ -485,8 +489,8 @@ pub fn enable_ppi(cpu_id: usize, intid: u32) {
 #[cfg(target_arch = "aarch64")]
 pub fn enable_ppi_at(rd_base: usize, intid: u32) {
     debug_assert!(intid < 32, "use enable_spi for INTIDs >= 32");
-    // A GICv2 has no redistributor: `rd_base` (0 from `smp::secondary_init`)
-    // is not read, the register is the calling CPU's own banked copy.
+    // GICv2 has no redistributor. `rd_base` (0 from `smp::secondary_init`)
+    // is ignored; the enable hits this CPU's banked register.
     if super::bcm2836::active() {
         return super::bcm2836::enable_ppi(intid);
     }
@@ -565,7 +569,7 @@ pub fn send_sgi(target_affinity: u32, intid: u8) {
     }
 }
 
-/// `eoir1` has to run for the INTID this returns.
+/// The caller has to pass this INTID to `eoir1`.
 #[cfg(target_arch = "aarch64")]
 pub fn iar1() -> u32 {
     if super::bcm2836::active() {
@@ -602,19 +606,22 @@ pub fn eoir1(intid: u32) {
     }
 }
 
-// Tables are Normal WB Inner Shareable (`RaWaWb` = 7, InnerShareable = 1). A `dsb ish*` is enough. `IDbits` 13 is the minimum: LPIs start at INTID 8192.
+// LPI tables are Normal write-back, inner shareable (`RaWaWb` 7, inner shareable 1). A `dsb ish*` publishes them.
+// `IDbits` 13 is the minimum. LPIs start at INTID 8192.
 
-/// Bit 0. Without it, PROPBASER and PENDBASER are not worth writing.
+/// Physical LPIs. PROPBASER and PENDBASER are useful only when this is set.
 pub const fn typer_supports_plpis(typer: u64) -> bool {
     typer & 1 != 0
 }
 
-/// Bits `[23:8]`, not the affinity at `[63:32]`. An ITS with `PTA == 0` wants this, shifted left 16.
+/// Processor number, bits `[23:8]`. Affinity is the other field, at `[63:32]`.
+/// An ITS with `PTA == 0` uses this value shifted left 16.
 pub const fn typer_cpu_number(typer: u64) -> u16 {
     ((typer >> 8) & 0xffff) as u16
 }
 
-/// Write PROPBASER/PENDBASER while `EnableLPIs` is 0 or the redistributor may ignore them. An unaligned PA is truncated, not rejected. The caller zeroes the tables.
+/// Write PROPBASER and PENDBASER while `EnableLPIs` is still 0. Once that bit is set, the redistributor may ignore them.
+/// An unaligned physical address is truncated and the write still succeeds. The caller zeroes both tables.
 #[cfg(target_arch = "aarch64")]
 pub fn enable_lpis_at(rd_base: usize, prop_table_pa: u64, pend_table_pa: u64) {
     unsafe {

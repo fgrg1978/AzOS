@@ -98,6 +98,11 @@ pub mod file_ops;
 // hooks of `handlers.rs`) call.
 #[path = "../../../../crates/core/syscall/src/file_map.rs"]
 pub mod file_map;
+#[path = "../../../../crates/core/syscall/src/file_lease.rs"]
+pub mod file_lease;
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+#[path = "../../../../crates/core/syscall/src/fork_regions.rs"]
+mod fork_regions;
 
 // The verified-image digest cache, the real file;
 // `handlers.rs` names it as `crate::image_cache` (`sys_execpath`).
@@ -110,7 +115,7 @@ pub mod image_cache;
 // them imports `crate::ipc_handlers::*`. `#[path]` for the same reason as
 // `file_ops`: the file opens with `//!` inner docs.
 #[path = "../../../../crates/core/syscall/src/ipc_handlers.rs"]
-#[allow(dead_code, unused_imports)]
+#[allow(dead_code, reason = "The send-descriptor guard is exercised only under cfg(test)")]
 pub mod ipc_handlers;
 
 // The kernel's io_ring op table. At the crate root, where the
@@ -118,6 +123,28 @@ pub mod ipc_handlers;
 // for the same reason as `file_ops`.
 #[path = "../../../../crates/core/syscall/src/ioring_ops.rs"]
 pub mod ioring_ops;
+
+#[path = "../../../../crates/core/syscall/src/rt_socket.rs"]
+pub mod rt_socket;
+
+#[path = "../../../../crates/core/syscall/src/ioring_sqpoll.rs"]
+pub mod ioring_sqpoll;
+
+/// The refusal sites are the real file's; the recorder is the test's own, which `ioring_sqpoll.rs` reaches through `record_refusal`.
+pub mod topo_sched {
+    pub const SITE_SQPOLL_SHARED_HART: u8 = 4;
+    pub const SITE_SQPOLL_RT_OWNER: u8 = 8;
+    static REFUSALS: std::sync::Mutex<Vec<(u8, u32)>> = std::sync::Mutex::new(Vec::new());
+    pub fn record_refusal(site: u8, tid: u32) {
+        REFUSALS.lock().unwrap_or_else(|e| e.into_inner()).push((site, tid));
+    }
+    pub fn take_refusals() -> Vec<(u8, u32)> {
+        std::mem::take(&mut *REFUSALS.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+#[path = "../../../../crates/core/syscall/src/denial_record.rs"]
+pub mod denial_record;
 
 // The motor-commander table the `Motor` interface notes into,
 // the real file. At the crate root, where the kernel's `lib.rs` declares it.
@@ -154,7 +181,7 @@ pub mod devhost_denial;
 #[cfg(test)]
 mod devhost_denial_tests;
 #[cfg(test)]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The uninstalled-device fixture supplies only the host's missing driver hooks")]
 mod devhost_uninstalled;
 pub mod denial {
     pub fn recorded(tid: u32, kind: azos_abi::cap::CapType, e: azos_caps::cap::CapError) -> bool {
@@ -188,7 +215,7 @@ pub mod sound_host;
 // The `Adc` interface (the board's converter), over the ADS1115 stand-in in
 // `shims/drivers`.
 // The batch pass is reached from `devices::pump` only with `board-io`.
-#[cfg_attr(not(feature = "board-io"), allow(dead_code))]
+#[cfg_attr(not(feature = "board-io"), expect(dead_code, reason = "The host retains ADC entry points without the board I/O dispatch"))]
 #[path = "../../../../crates/core/devhost/src/adc_host.rs"]
 pub mod adc_host;
 // The `MemCtl` interface (volatile memory objects).
@@ -197,6 +224,9 @@ pub mod memctl;
 // The `Keys` interface (the keystore the kernel hosts).
 #[path = "../../../../crates/core/syscall/src/keys.rs"]
 pub mod keys;
+// The kernel's check of an SSH key login's signature, which `keys` asks for.
+#[path = "../../../../crates/core/syscall/src/login_proof.rs"]
+mod login_proof;
 // `SYS_SCHEDCTL`, the real file, over the scheduler shim's priorities.
 #[path = "../../../../crates/core/syscall/src/schedctl.rs"]
 pub mod schedctl;
@@ -518,11 +548,9 @@ pub mod spawn_handoff;
 // `SYS_CAP_INFO`'s lookup of an endpoint right by the endpoint's name
 // (`named_cap_tests`).
 #[path = "../../../../crates/core/syscall/src/named_cap.rs"]
-#[allow(dead_code)]
 pub mod named_cap;
 
 #[path = "../../../../crates/core/syscall/src/sleep.rs"]
-#[allow(dead_code)]
 pub mod sleep;
 
 // `SYS_INVOKE`, the real entry (`crates/core/syscall/src/invoke.rs`), with the
@@ -552,22 +580,22 @@ pub mod ushell {
     }
 }
 #[path = "../../../../crates/core/syscall/src/invoke.rs"]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host invokes the entry and its device dispatch only under cfg(test)")]
 pub mod invoke;
 // The `QUEUE_NICQ_*` ops `invoke` dispatches a `ty::NIC_QUEUE` handle to.
 #[path = "../../../../crates/core/syscall/src/nicq.rs"]
 pub mod nicq;
 // `mint` is called by `sys_spawn_ex`, which is not hosted here: the tests call it.
 #[path = "../../../../crates/core/syscall/src/domain_cap.rs"]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The domain handle operations are exercised only under cfg(test)")]
 pub mod domain_cap;
 // `mint` is called by `sys_thread_create`, which is not hosted here: the tests call it.
 #[path = "../../../../crates/core/syscall/src/thread_cap.rs"]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The harness mounts thread-capability minting without the kernel thread creator")]
 pub mod thread_cap;
 // The handle family: `SYS_CAP_INFO` is driven directly (the dispatch is a stand-in).
 #[path = "../../../../crates/core/syscall/src/caps.rs"]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The harness drives capability queries without the full dispatch table")]
 pub mod caps;
 
 // `handlers.rs`'s `sys_fork` names `crate::foreign_fork`. The real file
@@ -588,7 +616,7 @@ pub mod seed_row {
 pub use handlers::fuzz_invoke;
 
 mod handlers {
-    #![allow(dead_code, unused_imports)]
+    #![expect(dead_code, unused_imports, reason = "The hosted dispatcher retains kernel helpers outside the exercised syscall paths")]
     include!("../../../../crates/core/syscall/src/handlers.rs");
 
     // `include!`, not `#[path]`: a `mod x;` file-module nested inside a
@@ -691,6 +719,8 @@ mod handlers {
     mod mmap_file {
         use super::*;
         include!("mmap_file.rs");
+        include!("file_fault_cover.rs");
+        include!("file_contain.rs");
     }
 
     #[cfg(test)]
@@ -818,6 +848,12 @@ mod handlers {
     mod cap_denial_record {
         use super::*;
         include!("cap_denial_record.rs");
+    }
+
+    #[cfg(test)]
+    mod cap_revoke {
+        use super::*;
+        include!("cap_revoke.rs");
     }
 
     #[cfg(all(test, feature = "use-robot"))]
@@ -1007,6 +1043,21 @@ mod handlers {
     mod ioring_ops_guards {
         use super::*;
         include!("ioring_ops_guards.rs");
+
+        mod rt_socket {
+            use super::*;
+            include!("ioring_rt_socket.rs");
+        }
+
+        mod rt_blocks {
+            use super::*;
+            include!("ioring_rt_blocks.rs");
+        }
+
+        mod rt_sqpoll {
+            use super::*;
+            include!("ioring_rt_sqpoll.rs");
+        }
     }
 
     #[cfg(test)]

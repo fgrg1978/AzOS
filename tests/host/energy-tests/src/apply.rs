@@ -1,21 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The governor's apply assertion (`azos_energy::opp`): the board's apply step
-//! judges what the actuator did with the governor's choice
-//! (`check_applied`), the record is left once per run of lost choices
-//! (`apply_record`), and a choice no apply step answers by the deadline is
-//! overdue (`apply_overdue`), the check the kernel's governor makes from the
-//! tick (`azos_sched::energy::gov_maybe`).
+//! `check_applied` judges the actuator, `apply_record` is once per lost run, and `apply_overdue` is past the deadline.
 //!
-//! Canaries (cargo features of this suite):
-//!
-//! * `apply-canary`: `check_applied` takes every answer, a refusal included,
-//!   as applied: `a_refused_choice_is_not_applied`,
-//!   `a_clock_that_keeps_refusing_leaves_one_record` and
-//!   `a_board_with_no_actuator_is_not_a_failure` fail;
-//! * `apply-overdue-canary`: `apply_overdue` never fires:
-//!   `a_choice_nobody_answers_is_overdue_after_the_deadline` and
-//!   `a_dead_apply_step_is_caught_through_dvfs` fail.
+//! * `apply-canary`: a refusal counts as applied.
+//!   `a_refused_choice_is_not_applied`, `a_clock_that_keeps_refusing_leaves_one_record` and `a_board_with_no_actuator_is_not_a_failure` fail.
+//! * `apply-overdue-canary`: `apply_overdue` never fires.
+//!   `a_choice_nobody_answers_is_overdue_after_the_deadline` and `a_dead_apply_step_is_caught_through_dvfs` fail.
 
 use azos_energy::opp::{
     apply_overdue, apply_record, check_applied, ActuateError, Applied, ApplyRecord, Dvfs, GovApply, OppActuator,
@@ -33,7 +23,6 @@ fn model() -> EnergyModel {
     m
 }
 
-/// A clock that answers with `answer` and remembers what it was asked.
 struct Clock {
     answer: Result<(), ActuateError>,
     asked: Vec<u32>,
@@ -46,8 +35,7 @@ impl OppActuator for Clock {
     }
 }
 
-/// One apply step: the governor chose `want`, the heat or a floor made it
-/// `target`; the answer judged.
+/// The governor chose `want`. Heat or a floor made it `target`.
 fn apply(dvfs: &mut Dvfs, clock: &mut Clock, m: &EnergyModel, want: usize, target: usize) -> GovApply {
     let r = dvfs.set(clock, m, 0, target);
     check_applied(want, target, r)
@@ -142,15 +130,13 @@ fn a_choice_nobody_answers_is_overdue_after_the_deadline() {
     assert!(!apply_overdue(3, 3, 1_000, 99_999, 250));
 }
 
-/// The kernel's sequence with a dead apply step: the governor's choice moves,
-/// no step answers, and the assertion fires; once a step answers it is quiet.
+/// The choice moves, no step answers, the assertion fires, and one answer quiets it.
 #[test]
 fn a_dead_apply_step_is_caught_through_dvfs() {
     let m = model();
     let (mut dvfs, mut clock) = (Dvfs::new(), Clock { answer: Ok(()), asked: vec![] });
     let (deadline, mut acked, choice, since) = (250u64, u8::MAX, 2u8, 10u64);
     assert!(apply_overdue(choice, acked, since, since + deadline + 1, deadline), "no step answered: overdue");
-    // A step runs and answers.
     let a = apply(&mut dvfs, &mut clock, &m, choice as usize, choice as usize);
     assert!(a.reached());
     acked = choice;

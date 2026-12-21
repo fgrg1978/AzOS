@@ -15,10 +15,14 @@ pub use azos_sched_core::rt_core;
 pub mod rt_receipt;
 pub mod row_gate;
 pub mod freeze_rule;
+pub mod misfit_rule;
 pub mod seed_row;
 pub mod timer_heap;
 pub mod wake_list;
 pub mod scheduler;
+pub mod tid_scan;
+pub mod place;
+pub mod lockdep_log;
 mod task_hooks;
 pub use task_hooks::{install_task_hooks, view_hook, TaskHooks};
 pub mod asid;
@@ -53,6 +57,7 @@ pub mod ioport;
 pub mod pac;
 #[cfg(feature = "personality-foreign")]
 pub mod foreign;
+pub mod linux_vdso;
 pub mod uptr;
 pub use uptr::{Efault, Pod, UserCStr, UserPtr, UserSlice};
 
@@ -65,7 +70,7 @@ pub use scheduler::{
     mm_discharge_tid, mm_charge_if_current, install_mm_hooks, take_current_pt_build,
     current_mem_policy, current_mem_locked, current_mem_report, mm_install_frames,
     set_task_mem, note_mm_quota_refusal,
-    set_current_sched_params, current_sched_params, task_class_raw, thread_is_realtime, thread_pins_memory, domain_pinning_task,
+    set_current_sched_params, current_sched_params, task_class_raw, thread_is_realtime, thread_has_guarantee, thread_pins_memory, domain_pinning_task,
     task_aspace, mm_charge_request_tid, mm_charge_domain, mm_discharge_domain, mm_charge_restore_domain,
     current_user_pages, mm_quota_refusals, mm_budget_growths, mm_peak_pages, mm_peak_global,
     Current, current_task_name, current_task_tid, current_task_slot, current_task_parent_tid, current_task_stack_top,

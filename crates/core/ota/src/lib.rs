@@ -10,66 +10,27 @@
     clippy::panic,
     clippy::indexing_slicing,
 )]
-#![allow(
-    clippy::module_name_repetitions, // re-exporting from `pure` is intentional
-    clippy::missing_errors_doc,      // most fns return bool/Option, not Result
-    clippy::missing_panics_doc,      // panics audited via SC-5
-    clippy::cast_possible_truncation, // u32/usize casts audited at call sites
-    clippy::cast_sign_loss,           // FS APIs return isize for n bytes
-    clippy::similar_names,            // crc_a/crc_b etc. are intentional
-    clippy::indexing_slicing,         // FS read/write paths check len() above
-    clippy::manual_let_else,          // explicit `if x < 0 { return ... }` is clearer here
-    clippy::match_same_arms,          // intentional duplication for readability
-    clippy::large_stack_arrays,       // OTA_RECV_BUF_SIZE buffer is by design (no_std, no heap in safety path)
-)]
-//! A/B updates: the wire header, CRC-32, and the boot record.
-//!
-//! The 24-byte header travels ahead of the payload and is never stored.
-//! Disk holds a raw kernel U-Boot can load, plus an INI boot record.
-//!
-//! ```text
-//! Offset  Size  Field
-//! 0x00    4     Magic: "ROTA" (0x524F5441)
-//! 0x04    4     Header version (1)
-//! 0x08    4     Image size (payload only, excl. header)
-//! 0x0C    4     CRC-32 of payload (IEEE 802.3)
-//! 0x10    4     Firmware version (major.minor.patch packed u32)
-//! 0x14    1     Platform ID (0=qemu, 1=vf2, 2=k1)
-//! 0x15    1     Flags (bit0=compressed)
-//! 0x16    2     Reserved (zero)
-//! 0x18    --    Payload (raw kernel binary)
-//! ```
-//!
-//! `/fat/KERN_A.BIN` and `/fat/KERN_B.BIN` are that payload. `/fat/BOOTMETA`
-//! is the INI record. `format` is the layout ([`pure::BOOTMETA_FORMAT`]).
-//! An unknown key is skipped, another `format` is not read, and a file
-//! without the line is format 1.
-//!
-//! `sec_epoch_a` and `sec_epoch_b` are the epochs of the signed sets in the
-//! slots ([`update`]). `min_sec_epoch` advances only when a boot is confirmed.
-//! With `OTA_FLOOR_TPM_NV` the same number also lives in a TPM NV index
-//! ([`floor`]). The higher one wins, so rewriting BOOTMETA cannot lower it.
-//!
-//! `active_slot` and `last_good` are `a`, `b`, or `r`. The `_r` fields let
-//! the recovery image be CRC-checked like A and B, but OTA never writes them.
-//! R is flashed at the factory, so `image_size_r` stays 0 and
-//! `ota_verify_slot(SLOT_R)` stays false until a flashing tool fills them in.
-//! A file that omits the keys parses them as 0, which is the same state.
-//!
-//! [`update`] installs a slot, not a file. One signed manifest covers the
-//! kernel, userspace, topology, and configuration. The set is staged into the
-//! inactive slot, then [`ota_update_switch`] writes one BOOTMETA record.
-//! Confirmation and rollback move all of it together. `pkgd` stages. The
-//! switch stays here, next to the boot record, and is reached through the
-//! `Ota` interface. [`ota_install_boot_set`], first thing after the volume
-//! mounts, makes the set's files the ones the volume root names.
-//!
-//! Deterministic logic stays in [`pure`], with no filesystem, so the host
-//! tests can `#[path]`-include it.
+#![allow(clippy::module_name_repetitions, reason = "re-exporting from pure is intentional")]
+#![allow(clippy::missing_errors_doc, reason = "most fns return bool/Option, not Result")]
+#![allow(clippy::missing_panics_doc, reason = "panics audited via SC-5")]
+#![allow(clippy::cast_possible_truncation, reason = "u32/usize casts audited at call sites")]
+#![allow(clippy::cast_sign_loss, reason = "FS APIs return isize for n bytes")]
+#![allow(clippy::similar_names, reason = "crc_a/crc_b etc. are intentional")]
+#![allow(clippy::indexing_slicing, reason = "FS read/write paths check len() above")]
+#![allow(clippy::manual_let_else, reason = "explicit if x < 0 { return ... } is clearer here")]
+#![allow(clippy::match_same_arms, reason = "intentional duplication for readability")]
+#![allow(clippy::large_stack_arrays, reason = "OTA_RECV_BUF_SIZE buffer is by design (no_std, no heap in safety path)")]
+//! The receiver strips the [`OtaHeader`] before storing the raw kernel. BOOTMETA records the confirmed security epoch.
+//! When the TPM NV backend is active, rewriting BOOTMETA cannot lower the effective floor below the epoch held in NV.
+//! Unknown BOOTMETA keys are skipped, another `format` is not read, and a missing `format` line means format 1. An
+//! update stages one signed set into the inactive slot, then commits the slot choice to BOOTMETA. OTA never writes recovery
+//! (`image_size_r` stays 0 until a flashing tool fills it). [`pure`] has no filesystem, so host tests can
+//! `#[path]`-include it.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
 pub mod floor;
+pub mod key_floor;
 pub mod pure;
 pub mod trust;
 #[cfg(feature = "key-rotation")]
@@ -82,6 +43,7 @@ pub use keyset_dev::{key_set_apply, key_set_load, key_set_status, KeySetStatus, 
 pub use trust::Judged as KeySetDecision;
 #[cfg(feature = "boot-slots")]
 pub mod recovery;
+mod boot_trust;
 pub mod secure_boot;
 #[cfg(feature = "boot-slots")]
 mod slots;
@@ -90,8 +52,13 @@ pub use slots::*;
 pub mod update;
 #[cfg(feature = "boot-slots")]
 pub mod vfs_store;
+#[cfg(feature = "pkg-apply")]
+extern crate alloc;
+#[cfg(feature = "pkg-apply")]
+use azos_fs::azvol as engine;
+#[cfg(feature = "pkg-apply")]
+pub mod pkg_apply;
 
-// Crate-root names. Callers import these without going through `pure`.
 pub use pure::{
     BootMeta, BootMetaRecord, BootValidateOutcome, Crc32State, OtaHeader,
     StagedSet, SwitchRefusal, KnownFloors, RepairRefusal, ota_install_refused_pure, ota_kernel_install_pure, ota_switch_pure, ota_update_allowed_pure,
@@ -110,21 +77,16 @@ pub use pure::{
     serialize_boot_meta_record,
 };
 
-/// Largest payload the receiver accepts (Kconfig `OTA_MAX_IMAGE_SIZE_MB`,
-/// 1 to 64, default 8 MiB).
-///
-/// Lives here, not in [`pure`], so that module stays free of `azos_limits`
-/// and the host tests can `#[path]`-include it. [`pure::ota_validate_header`]
-/// takes the ceiling as a parameter. Signature checks hash the image in
-/// chunks, so this is the only size ceiling on the path.
+/// Largest payload the receiver accepts (`OTA_MAX_IMAGE_SIZE_MB`, 1 to 64, default 8 MiB).
+/// It lives here so [`pure`] stays free of `azos_limits`. Signature checks hash in chunks, so this is the only size
+/// ceiling.
 pub const OTA_MAX_IMAGE_SIZE: usize = azos_limits::OTA_MAX_IMAGE_SIZE_BYTES;
 
-/// Bytes of the signature file that follows an image on the wire (header flag
-/// [`OTA_FLAG_SIGNED`]).
+/// Signature file length on the wire when [`OTA_FLAG_SIGNED`] is set.
 pub const OTA_SIDECAR_LEN: usize = azos_crypto::sig::RSIG_FILE_MAX;
 
-/// The keys that may sign this device's updates now: the embedded key, or with
-/// Kconfig `KEY_ROTATION` the set the record chain leads to.
+/// Keys that may sign this device's updates: the embedded key, or with `KEY_ROTATION` the set the record chain leads
+/// to.
 #[cfg(not(feature = "key-rotation"))]
 #[must_use]
 pub fn trusted_keys() -> &'static [u8; azos_crypto::sig::KEY_LEN] {
@@ -133,8 +95,8 @@ pub fn trusted_keys() -> &'static [u8; azos_crypto::sig::KEY_LEN] {
 #[cfg(feature = "key-rotation")]
 pub use keyset_dev::trusted_keys;
 
-/// The keys that may sign a native driver module (`.az`) now: the embedded
-/// module key, or with Kconfig `KEY_ROTATION` the module keys of the set.
+/// Keys that may sign a native driver module (`.az`): the embedded module key, or with `KEY_ROTATION` the set's module
+/// keys.
 #[cfg(not(feature = "key-rotation"))]
 #[must_use]
 pub fn module_keys() -> &'static [u8; azos_crypto::sig::KEY_LEN] {
@@ -146,12 +108,12 @@ pub use keyset_dev::module_keys;
 #[cfg(feature = "boot-slots")]
 pub use secure_boot::{secure_boot_steer_to_recovery, RecoverySteer};
 
+pub use boot_trust::{BootTrust, REQUIRE_SIG};
 pub use secure_boot::{
-    BootTrust, BootTrustReason, SecureBootInfo,
+    BootTrustReason, SecureBootInfo,
     secure_boot_verify_slot, secure_boot_verify_slot_detailed, secure_boot_verify_slot_floored,
     secure_boot_verify_staged_detailed, secure_boot_verify_staged_with_sidecar, secure_boot_verify_image_detailed,
-    secure_boot_require_signature, secure_boot_enforced_at_compile_time,
-    secure_boot_set_require_signature, secure_boot_info,
+    secure_boot_info,
     secure_boot_sig_path, secure_boot_tmp_path,
     secure_boot_verify_other_slots, SECURE_BOOT_PUBKEY,
     SECURE_BOOT_PUBKEY_LEN,
@@ -182,19 +144,15 @@ pub const OTA_SLOT_R_PATH: &[u8] = b"/fat/KERN_R.BIN";
 pub const OTA_SLOT_A_TMP_PATH: &[u8] = b"/fat/KERN_A.TMP";
 pub const OTA_SLOT_B_TMP_PATH: &[u8] = b"/fat/KERN_B.TMP";
 
-/// Dual boot records. The reader keeps the higher `seq` whose CRC holds.
-/// The writer always targets the older or invalid file, so a torn write
-/// drops at most one generation.
+/// Dual boot records: the reader keeps the newer `seq` whose CRC holds, and the writer targets the older or invalid
+/// file so a torn write drops at most one generation.
 pub const OTA_META_PATH_A: &[u8] = b"/fat/BOOTMETA.A";
 pub const OTA_META_PATH_B: &[u8] = b"/fat/BOOTMETA.B";
 
-/// Single file U-Boot still imports. New slot state is written to `.A`/`.B`.
-/// This path is the projection of that state, plus the fallback when both
-/// records are missing.
+/// The file U-Boot imports: a projection of `.A`/`.B`, and the fallback when both records are missing.
 pub const OTA_META_PATH:   &[u8] = b"/fat/BOOTMETA";
 
-/// Largest BOOTMETA record this build will read. Sized in [`pure`] for the
-/// fields plus one line per module floor.
+/// Largest BOOTMETA record this build reads. [`pure`] sizes it for the fields plus one line per module floor.
 pub const OTA_META_RECORD_MAX_BYTES: usize = pure::META_RECORD_MAX_BYTES;
 
 /// One BOOTMETA file. Missing, empty, or a bad CRC is unusable (a torn write).
@@ -220,38 +178,16 @@ pub fn ota_read_boot_meta_records() -> (MetaFile, MetaFile) {
      fs_read_meta_record(OTA_META_PATH_B))
 }
 
-/// Boot metadata the slots use.
-///
-/// Higher valid `seq` of `BOOTMETA.A` and `BOOTMETA.B` wins. If neither
-/// holds a record, the plain `/fat/BOOTMETA` is parsed with no CRC. If that
-/// is missing too, [`BootMeta::default`].
-///
-/// `min_sec_epoch` is lifted by the hardware floor but not judged trustworthy
-/// here. Callers that judge an epoch use [`ota_floor`], which is `None`
-/// without `BOOT_SLOTS`.
-#[cfg(feature = "boot-slots")]
-#[must_use]
-pub fn ota_read_boot_meta() -> BootMeta {
-    let mut meta = read_boot_meta_stored();
-    // Higher of the volume and the TPM. A rolled-back BOOTMETA cannot lower it.
-    // Admission and confirmation both read the floor through here.
-    meta.min_sec_epoch = floor::lift(meta.min_sec_epoch);
-    meta
-}
-
 // REQ-014
 /// Epoch floor a package or livepatch is judged against.
-///
-/// `None` when this build has no floor it may trust. The floor rises only at
-/// a confirmed boot (`BOOT_SLOTS`), so without the slots there is none, hardware
-/// backend included (`floor::trusted`). Zero is not a stand-in for "no floor".
+/// `None` unless this build has `BOOT_SLOTS` (the hardware backend included). Zero is not a stand-in for no floor.
 #[must_use]
 pub fn ota_floor() -> Option<u32> {
     floor::trusted(read_boot_meta_stored().min_sec_epoch, cfg!(feature = "boot-slots"))
 }
 
 /// BOOTMETA as stored, before the hardware floor is applied.
-fn read_boot_meta_stored() -> BootMeta {
+pub(crate) fn read_boot_meta_stored() -> BootMeta {
     let (rec_a, rec_b) = ota_read_boot_meta_records();
     match ota_boot_meta_state(rec_a, rec_b) {
         MetaState::Record(picked) => return picked.meta,
@@ -259,19 +195,9 @@ fn read_boot_meta_stored() -> BootMeta {
         MetaState::Nothing => {}
     }
 
-    // Plain `/fat/BOOTMETA` has no `crc=` line, so the parser accepts whatever
-    // is on the card. Deleting both dual-file records is enough to land here,
-    // and the card is removable. The writer chooses `active_slot`, `last_good`,
-    // and `min_fw_version` (zero wipes the anti-rollback floor).
-    //
-    // Rejecting the file falls through to `BootMeta::default()`, whose floor
-    // is also zero, so a hard reject buys nothing and drops the boards that
-    // still boot from this file. `parse_slot_char` already clamps an unknown
-    // slot to `SLOT_A`.
-    //
-    // Secure boot is what contains it. The floor is advisory. An image still
-    // has to pass `secure_boot_verify_slot_detailed()`. The warning is so the
-    // downgrade shows up in the boot log.
+    // No `crc=` line, and the card is removable, so `min_fw_version` here can wipe the floor. A hard reject still lands
+    // on `BootMeta::default()` (floor zero too) and drops boards that boot from this file. Secure boot is the gate; the
+    // warning shows the downgrade in the boot log.
     let mut fd_table = azos_fs::ScratchFds::new();
     let fd = azos_fs::vfs_open(&mut fd_table, OTA_META_PATH,
                                     azos_fs::O_RDONLY);
@@ -284,9 +210,7 @@ fn read_boot_meta_stored() -> BootMeta {
         }
         if n > 0 {
             let meta = parse_boot_meta(&buf[..n as usize]);
-            // Once per boot. `ota status` and the verify path call this often,
-            // and the QEMU image ships a plain BOOTMETA with no `.A`/`.B`.
-            // An unlatched print would bury the console the smoke tests read.
+            // Once per boot. The QEMU image has a plain BOOTMETA, and an unlatched warning would bury the console.
             if LEGACY_META_WARNED
                 .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()

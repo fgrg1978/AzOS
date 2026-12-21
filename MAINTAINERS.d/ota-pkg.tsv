@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# ota-pkg: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+crates/core/{ota,pkg}/**	ota-pkg
+kernel/src/boot/{ota,pkg_boot,livepatch,config_auth}.rs	ota-pkg
+userspace/services/{pkgd,pkg}/**	ota-pkg
+userspace/lib/packages/**	ota-pkg
+tools/lint/check_livepatch_layout.py	ota-pkg
+tools/image/{azpkg,azpkg_licences,ota_delta}.*	ota-pkg
+tests/host/{ota,pkg}-tests/**	ota-pkg
+tests/fuzz/pkg-fuzz/**	ota-pkg
+Documentation/update.md	ota-pkg
+kernel/src/boot/Kconfig.livepatch	ota-pkg
+tools/dev/ota_send.py	ota-pkg
+tools/image/azpkg*	ota-pkg
+tools/sign/{sign_ota,gen_config_sig,corrupt_sig}.py	ota-pkg
+tools/sign/test_sign_ota_epoch.py	ota-pkg
+tools/image/mk_ucode.py	ota-pkg
+tools/gate/rows/ota-pkg.{sh,tsv,d/**}	ota-pkg
+tools/gate/ci/area/ota-pkg.sh	ota-pkg
+tools/lint/areas/ota-pkg/**	ota-pkg

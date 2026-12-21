@@ -1,17 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `azos_drvkit`'s fakes: the register file, the port space and the clock every
-//! migrated driver's host test stands on. A driver test is only as sharp as
-//! its fake, so the fakes are pinned here.
-
 use azos_drvkit::fake::{Access, FakeMmio, FakePorts, FakeTicks, PortAccess};
 use azos_drvkit::{Mmio, PortIo, Ticks, Width};
 
-/// The register file is little-endian and byte-addressed: a 32-bit write is
-/// four bytes at consecutive offsets, and a narrower read sees part of it.
-/// **Canary:** a fake that keeps words big-endian: the byte peeks and the
-/// 16-bit read disagree, and so does every driver test that seeds registers by
-/// byte (`pl031_over_the_register_file`).
+/// **Canary:** a fake that keeps words big-endian: the byte peeks and the 16-bit read disagree (`pl031_over_the_register_file`).
 #[test]
 fn mmio_is_little_endian_and_logged() {
     let m = FakeMmio::<16>::new();
@@ -35,7 +27,6 @@ fn mmio_is_little_endian_and_logged() {
     );
 }
 
-/// A write stores only the width it names; the neighbouring registers stay.
 #[test]
 fn mmio_write_touches_only_its_width() {
     let m = FakeMmio::<8>::new();
@@ -82,8 +73,7 @@ fn a_reference_is_a_window_too() {
     assert_eq!(m.peek32(0), 7);
 }
 
-/// A wait ends at its bound, polls the condition once more after it, and
-/// returns as soon as the condition holds.
+/// Polls once past the bound, and returns as soon as the condition holds.
 #[test]
 fn wait_ends_at_the_bound_and_sees_a_late_event() {
     let t = FakeTicks::new(1_000_000, 1);

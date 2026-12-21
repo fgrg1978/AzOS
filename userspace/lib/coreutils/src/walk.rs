@@ -23,7 +23,7 @@ pub struct Walk {
     path: PathBuf,
     /// Index of the next entry of each open directory (`idx[1]` is the root).
     idx: [u32; DEPTH + 2],
-    /// Open directories.
+    /// How many directories are open.
     depth: usize,
     /// The name of the last child yielded is still on the path.
     child_on_path: bool,
@@ -70,8 +70,8 @@ impl Walk {
         }
     }
 
-    /// After the entry of the last event was removed: the next read of its
-    /// directory is at the same index.
+    /// The last entry was removed, so the next read of its directory
+    /// stays on this index.
     pub fn removed(&mut self) {
         let d = self.depth;
         if d > 0 && self.idx[d] > 0 {

@@ -56,9 +56,10 @@ impl Params for KParams {
     const MIN_OBJS: usize = azos_limits::KHEAP_SLAB_MIN_OBJS;
     const KEEP_EMPTY: usize = azos_limits::KHEAP_SLAB_KEEP_EMPTY;
     const DEBUG: bool = azos_limits::KHEAP_SLAB_DEBUG;
-    const HARDENED: bool = azos_limits::SLAB_HARDENED;
     const RANDOM: bool = azos_limits::ALLOC_RANDOM;
 }
+
+const _: () = assert!(KParams::HARDENED, "the kernel heap is always hardened");
 
 struct KBacking;
 unsafe impl Backing for KBacking {
@@ -77,7 +78,7 @@ unsafe impl Backing for KBacking {
     #[inline]
     fn free(&self, p: *mut u8, size: usize, _align: usize) {
         let order = order_for(size.div_ceil(PAGE_SIZE));
-        let _ = pmm::free(Pfn::from_phys(virt_to_phys(p as usize)), order);
+        pmm::free(Pfn::from_phys(virt_to_phys(p as usize)), order);
         give(1 << order);
     }
     #[inline(always)]
@@ -90,24 +91,15 @@ unsafe impl Backing for KBacking {
     // percpu-hint: the slab calls it inside its irq_off window
     fn cpu(&self) -> usize { ARCH.hart_id() }
 
-    /// A masked caller never takes the pool lock. The tick and hart stand in, and are not stirred into the page allocator.
-    fn entropy(&self, irqs_on: bool) -> u64 {
-        if irqs_on {
-            let mut b = [0u8; 16];
-            let seeded = {
-                let _cs = azos_sync::critical_section();
-                azos_crypto::entropy::fill(&mut b)
-            };
-            if seeded {
-                let w = u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-                let v = u64::from_ne_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
-                azos_crypto::ct::secure_zero(&mut b);
-                if azos_limits::ALLOC_RANDOM { crate::buddy::stir(v); }
-                if w != 0 { return w; }
-            }
+    fn entropy(&self) -> u64 {
+        let mut words = [[0u8; 8]; 2];
+        let seeded = azos_crypto::rng::fill_any(words.as_flattened_mut());
+        let slab = u64::from_ne_bytes(words[0]);
+        if seeded && azos_limits::ALLOC_RANDOM {
+            crate::buddy::stir(u64::from_ne_bytes(words[1]));
         }
-        let t = ARCH.now_ticks() ^ (ARCH.hart_id() as u64) << 56;
-        t.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1
+        azos_crypto::ct::secure_zero(words.as_flattened_mut());
+        slab
     }
 }
 
@@ -159,7 +151,7 @@ fn run_alloc(layout: Layout) -> *mut u8 {
 
 fn run_free(ptr: *mut u8, layout: Layout) {
     let n = run_pages(layout);
-    let _ = pmm::free_run(PhysAddr::new(virt_to_phys(ptr as usize)), n);
+    pmm::free_run(PhysAddr::new(virt_to_phys(ptr as usize)), n);
     give(n);
 }
 

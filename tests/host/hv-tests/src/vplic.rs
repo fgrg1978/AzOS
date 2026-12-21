@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The virtual PLIC of a RISC-V guest: claim and complete, priority and
-//! threshold, per-context enables, and the `hvip.VSEIP` bit the context lines
-//! become.
-//!
-//! The register offsets are written out by hand from the RISC-V PLIC
-//! specification 1.0.0 (priority 0x0, pending 0x1000, enable 0x2000 + 0x80 per
-//! context, threshold / claim 0x200000 + 0x1000 per context); the claim rules
-//! follow QEMU's `sifive_plic.c`.
+//! Virtual PLIC of a RISC-V guest.
+//! Offsets from the RISC-V PLIC specification 1.0.0 (priority 0x0, pending 0x1000, enable 0x2000 + 0x80 per context, threshold / claim 0x200000 + 0x1000 per context). Claim rules follow QEMU's `sifive_plic.c`.
 
 use azos_hv::vlapic::Fault;
 use azos_hv::vplic::{Change, Vplic, PLIC_DEFAULT_BASE, PLIC_WINDOW};
@@ -41,13 +35,10 @@ fn wr(p: &mut Vplic, gpa: u64, v: u32) -> Change {
     p.mmio_write(gpa, 4, v).unwrap()
 }
 
-/// A claim through the register, with the lines it moved.
 fn take(p: &mut Vplic, ctx: u64) -> (u32, Change) {
     p.mmio_read(claim(ctx), 4).unwrap()
 }
 
-/// A PLIC of `n` contexts with `srcs` at priority `pr` and enabled on every
-/// context.
 fn plic(n: usize, srcs: &[(u64, u32)]) -> Vplic {
     let mut p = Vplic::new(BASE, n);
     for &(s, pr) in srcs {
@@ -66,8 +57,6 @@ fn plic(n: usize, srcs: &[(u64, u32)]) -> Vplic {
 const UP0: Change = Change { raised: 1, lowered: 0 };
 const DOWN0: Change = Change { raised: 0, lowered: 1 };
 
-// ── claim / complete ────────────────────────────────────────────────────
-
 #[test]
 fn a_raised_source_is_claimed_once_and_completed() {
     let mut p = plic(1, &[(5, 3)]);
@@ -76,25 +65,21 @@ fn a_raised_source_is_claimed_once_and_completed() {
     assert!(p.line(0));
     assert_eq!(rd(&mut p, pending(0)), 1 << 5);
 
-    // The claim returns the id, clears the pending bit and drops the line.
     assert_eq!(take(&mut p, 0), (5, DOWN0));
     assert_eq!(rd(&mut p, pending(0)), 0);
     assert!(!p.line(0));
-    // Nothing else is pending: a second claim is 0 and changes nothing.
     assert_eq!(take(&mut p, 0), (0, Change::NONE));
 
-    // The device still holds its line, but the gateway is closed until the
-    // completion: no new interrupt.
+    // Gateway stays closed until completion, so a held line raises nothing.
     assert_eq!(p.set_irq(5, true), Change::NONE);
     assert!(!p.line(0));
 
-    // The completion re-opens it; the line is still asserted, so it pends
-    // again at once.
+    // Completion re-opens it, and a line still asserted pends at once.
     assert_eq!(wr(&mut p, claim(0), 5), UP0);
     assert!(p.line(0));
     assert_eq!(take(&mut p, 0), (5, DOWN0));
 
-    // The driver quiesced the device before completing: nothing to re-pend.
+    // Device quiesced before completion: nothing to re-pend.
     p.set_irq(5, false);
     assert_eq!(wr(&mut p, claim(0), 5), Change::NONE);
     assert_eq!(rd(&mut p, pending(0)), 0);
@@ -116,11 +101,9 @@ fn the_claim_goes_to_the_highest_priority_then_the_lowest_id() {
     for s in [3, 9, 4, 7] {
         p.set_irq(s, true);
     }
-    // 4 and 9 tie at 6: the lower id first.
     assert_eq!(take(&mut p, 0).0, 4);
     assert_eq!(take(&mut p, 0).0, 9);
     assert_eq!(take(&mut p, 0).0, 3);
-    // The last claim takes the line down; the one before it did not.
     let (id, ch) = take(&mut p, 0);
     assert_eq!((id, ch), (7, DOWN0));
 }
@@ -141,14 +124,12 @@ fn a_completion_that_is_not_owed_is_ignored() {
     p.set_irq(6, true);
     p.set_irq(8, true);
     assert_eq!(take(&mut p, 0).0, 6);
-    // 8 is pending, not claimed; 0 and 64 are not sources: no effect, and 8
-    // does not pend twice.
+    // 8 is pending, not claimed. 0 and 64 are not sources, so 8 does not pend twice.
     assert_eq!(wr(&mut p, claim(0), 8), Change::NONE);
     assert_eq!(wr(&mut p, claim(0), 0), Change::NONE);
     assert_eq!(wr(&mut p, claim(0), 64), Change::NONE);
     assert_eq!(rd(&mut p, pending(0)), 1 << 8);
-    // 6 was claimed, but the context disables it before completing: the
-    // completion is silently dropped and the gateway stays closed.
+    // Claimed source disabled before completion: the completion is dropped and the gateway stays closed.
     wr(&mut p, enable(0, 0), 1 << 8);
     assert_eq!(wr(&mut p, claim(0), 6), Change::NONE);
     wr(&mut p, enable(0, 0), 1 << 6 | 1 << 8);
@@ -157,20 +138,15 @@ fn a_completion_that_is_not_owed_is_ignored() {
     assert_eq!(rd(&mut p, pending(0)), 1 << 6 | 1 << 8);
 }
 
-// ── priority and threshold ──────────────────────────────────────────────
-
 #[test]
 fn the_threshold_masks_priorities_up_to_and_including_it() {
     let mut p = plic(1, &[(1, 3)]);
     wr(&mut p, threshold(0), 3);
-    // Pending, enabled, but priority 3 is not above threshold 3.
     assert_eq!(p.set_irq(1, true), Change::NONE);
     assert!(!p.line(0));
     assert_eq!(rd(&mut p, pending(0)), 1 << 1, "it pends; it just does not interrupt");
     assert_eq!(take(&mut p, 0), (0, Change::NONE), "the claim honours the threshold too");
-    // Lowering the threshold lets it through.
     assert_eq!(wr(&mut p, threshold(0), 2), UP0);
-    // Raising it again takes the line back down.
     assert_eq!(wr(&mut p, threshold(0), 3), DOWN0);
     wr(&mut p, threshold(0), 0);
     assert_eq!(take(&mut p, 0).0, 1);
@@ -181,7 +157,6 @@ fn priority_zero_never_interrupts_and_a_write_changes_the_line() {
     let mut p = plic(1, &[(4, 0)]);
     assert_eq!(p.set_irq(4, true), Change::NONE);
     assert_eq!(take(&mut p, 0).0, 0);
-    // Giving it a priority raises the line; taking it away lowers it.
     assert_eq!(wr(&mut p, prio(4), 1), UP0);
     assert_eq!(wr(&mut p, prio(4), 0), DOWN0);
     assert_eq!(wr(&mut p, prio(4), 7), UP0);
@@ -216,20 +191,17 @@ fn priorities_and_thresholds_are_three_bits() {
     assert_eq!(rd(&mut p, prio(1023)), 0);
 }
 
-// ── per-context enables ─────────────────────────────────────────────────
-
 #[test]
 fn a_source_interrupts_only_the_contexts_that_enabled_it() {
     let mut p = Vplic::new(BASE, 3);
     wr(&mut p, prio(2), 4);
     wr(&mut p, enable(1, 0), 1 << 2);
     wr(&mut p, enable(2, 0), 1 << 2);
-    // vCPU 0 never sees it.
     assert_eq!(p.set_irq(2, true), Change { raised: 0b110, lowered: 0 });
     assert_eq!((p.line(0), p.line(1), p.line(2)), (false, true, true));
     assert_eq!(p.lines(), 0b110);
     assert_eq!(take(&mut p, 0), (0, Change::NONE));
-    // One vCPU claims it: it is gone for the other (it is one interrupt).
+    // One claim retires the interrupt for every context.
     assert_eq!(take(&mut p, 1), (2, Change { raised: 0, lowered: 0b110 }));
     assert_eq!(take(&mut p, 2), (0, Change::NONE));
     // A context's threshold is its own.
@@ -249,7 +221,6 @@ fn enable_bits_cover_the_high_word_and_never_source_zero() {
     assert_eq!(take(&mut p, 0), (63, DOWN0));
     wr(&mut p, enable(0, 0), 0xFFFF_FFFF);
     assert_eq!(rd(&mut p, enable(0, 0)), 0xFFFF_FFFE, "bit 0 is source 0: hardwired off");
-    // Disabling a pending source lowers the line.
     p.set_irq(63, false);
     wr(&mut p, claim(0), 63);
     wr(&mut p, prio(9), 2);
@@ -270,8 +241,6 @@ fn contexts_the_guest_does_not_have_read_zero() {
     assert_eq!(rd(&mut p, claim(63)), 0);
 }
 
-// ── the bus ─────────────────────────────────────────────────────────────
-
 #[test]
 fn only_aligned_32_bit_accesses_inside_the_window_are_served() {
     let mut p = Vplic::new(BASE, 1);
@@ -283,7 +252,6 @@ fn only_aligned_32_bit_accesses_inside_the_window_are_served() {
     assert_eq!(p.mmio_read(BASE - 4, 4), Err(Fault));
     assert_eq!(p.mmio_read(BASE + PLIC_WINDOW, 4), Err(Fault));
     assert_eq!(p.mmio_write(BASE + PLIC_WINDOW - 4, 4, 1), Ok(Change::NONE));
-    // A refused access changed nothing.
     assert_eq!(rd(&mut p, prio(1)), 0);
 }
 
@@ -310,10 +278,6 @@ fn a_window_elsewhere_is_served_where_it_was_put() {
     assert_eq!(p.mmio_read(BASE + 4, 4), Err(Fault));
 }
 
-// ── from a context line to hvip ─────────────────────────────────────────
-
-/// What a vCPU entry does with the PLIC: bring `VSEIP` in line with the
-/// context's external line, leave the other bits alone.
 fn enter(p: &Vplic, ctx: usize, hvip: u64) -> u64 {
     hvip_level(hvip, VsIrq::External, p.line(ctx))
 }
@@ -321,7 +285,7 @@ fn enter(p: &Vplic, ctx: usize, hvip: u64) -> u64 {
 #[test]
 fn vseip_follows_the_context_line_and_leaves_the_other_bits() {
     let mut p = plic(2, &[(1, 2)]);
-    // A pending software interrupt from an SBI IPI and a pending timer.
+    // Pending SBI IPI and timer, so a VSEIP update has to leave them alone.
     let mut hvip = hvip_with(hvip_with(0, VsIrq::Software), VsIrq::Timer);
     assert_eq!(hvip, VSSIP | VSTIP);
 
@@ -329,26 +293,21 @@ fn vseip_follows_the_context_line_and_leaves_the_other_bits() {
     hvip = enter(&p, 0, hvip);
     assert_eq!(hvip, VSSIP | VSTIP | VSEIP, "set, others untouched");
 
-    // vCPU 0 claims: its line drops, vCPU 1's does not (it is the same
-    // interrupt, claimed): both lowered.
+    // Claiming on vCPU 0 lowers both lines: one interrupt, both contexts.
     let (_, ch) = take(&mut p, 0);
     assert_eq!(ch, Change { raised: 0, lowered: 0b11 });
     hvip = enter(&p, 0, hvip);
     assert_eq!(hvip, VSSIP | VSTIP, "cleared, others untouched");
 
-    // The completion re-pends the held line and VSEIP comes back.
     let ch = wr(&mut p, claim(0), 1);
     assert_eq!(ch.raised, 0b11);
     assert_eq!(enter(&p, 0, hvip), VSSIP | VSTIP | VSEIP);
-    // A second entry with no change is idempotent.
     assert_eq!(enter(&p, 0, enter(&p, 0, hvip)), VSSIP | VSTIP | VSEIP);
 }
 
 #[test]
 fn each_transition_the_plic_reports_moves_hvip_the_same_way() {
-    // Drive a sequence and keep one hvip per context, set from the reported
-    // Change only (the kick path), and check it against the line (the entry
-    // path): they must never differ.
+    // Kick path (the reported Change) and entry path (the line) must agree.
     let mut p = plic(2, &[(1, 3), (2, 5)]);
     let mut hvip = [0u64; 2];
     let apply = |p: &Vplic, ch: Change, hvip: &mut [u64; 2]| {

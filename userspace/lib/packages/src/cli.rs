@@ -33,7 +33,11 @@ pub const USAGE: &str =
     "usage: pkg admit FILE | install FILE | fetch | list | remove ID | update FILE | fetch-update | outdated | upgrade [NAME | --all]\n";
 
 /// Staged packages one `list` prints at most.
-pub const LIST_MAX: u32 = 64;
+#[cfg(feature = "azos_limits")]
+pub const LIST_MAX: u32 = azos_limits::PKG_MAX_STAGED as u32;
+/// A client built without device limits reads to the installer's end marker.
+#[cfg(not(feature = "azos_limits"))]
+pub const LIST_MAX: u32 = u32::MAX;
 
 /// What the command line asks.
 #[derive(Debug, PartialEq, Eq)]

@@ -317,6 +317,23 @@ fn no_deadline_or_no_promise_is_admitted_without_a_record() {
     assert!(admissions_for(tid).is_empty());
 }
 
+/// The kernel's power read waits `PROXY_REPLY_TIMEOUT_MS` from its post and is
+/// admitted a little later: the INA219 host's reservation must still fit the
+/// time left then. Lag 0 is left out: an equal deadline passes and hides it.
+#[test]
+fn power_read_fits_ina219_reservation() {
+    let _g = serial();
+    let p = azos_topology::builder::INADRV_RT;
+    let d_ns = (if p.deadline_us == 0 { p.period_us } else { p.deadline_us }) as u64 * 1_000;
+    let server = ServerSc::Reserved { budget: p.runtime_us as u64 * 1_000, deadline: d_ns };
+    let wait = azos_limits::PROXY_REPLY_TIMEOUT_MS * MS;
+    let t_post = 10 * MS;
+    for lag in [1_000, MS, wait / 4, wait / 2 - 1_000] {
+        assert_eq!(admit_rule(t_post + lag, t_post + wait, server, None), Ok(()), "power read admitted {lag} ns after its post");
+    }
+    assert!(d_ns < wait, "the INA219 reservation promises {d_ns} ns, which a caller waiting {wait} ns cannot outwait");
+}
+
 // ── The deadline chain: a call made under a ceiling ───────────────────────
 
 /// **A server that inflates the deadline of a call it makes is refused**,

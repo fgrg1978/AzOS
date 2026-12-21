@@ -311,11 +311,11 @@ _azos_hv_vectors:
     azos_hv_vec _azos_hv_irq
     azos_hv_vec _azos_hv_irq
     azos_hv_vec _azos_hv_serror
-    // Lower EL, AArch32: EL1 is AArch64 (HCR_EL2.RW = 1), so none of these arrives.
-    azos_hv_vec _azos_hv_park
-    azos_hv_vec _azos_hv_park
-    azos_hv_vec _azos_hv_park
-    azos_hv_vec _azos_hv_park
+    // A guest EL1 can run AArch32 EL0. Its synchronous traps are unsupported.
+    azos_hv_vec _azos_hv_compat_sync
+    azos_hv_vec _azos_hv_irq
+    azos_hv_vec _azos_hv_irq
+    azos_hv_vec _azos_hv_serror
 
 // ── a synchronous exception from a lower EL ─────────────────────────────
 // x9 is spilled to TPIDR_EL2, the stub's one scratch slot. SP_EL2 is zero
@@ -387,6 +387,14 @@ _azos_hv_irq:
     cbz     x9, _azos_hv_park
     stp     x0, x1, [sp, #0]
     mov     x0, #-1                 // RAW_ARM_IRQ
+    b       azos_hv_gexit
+.balign 4
+_azos_hv_compat_sync:
+    msr     TPIDR_EL2, x9
+    mov     x9, sp
+    cbz     x9, _azos_hv_park
+    stp     x0, x1, [sp, #0]
+    mov     x0, xzr                 // EC_UNKNOWN: stop the vCPU
     b       azos_hv_gexit
 .balign 4
 _azos_hv_serror:
@@ -757,7 +765,7 @@ azos_hv_state:
     wa3_lo = const (SMCCC_ARCH_WORKAROUND_3 & 0xFFFF) as u16,
 );
 
-#[allow(non_upper_case_globals)]
+#[allow(non_upper_case_globals, reason = "the assembly stub defines these symbols under its own names")]
 extern "C" {
     static azos_hv_state: AtomicU8;
     static azos_hv_trap: [core::sync::atomic::AtomicU64; 2];

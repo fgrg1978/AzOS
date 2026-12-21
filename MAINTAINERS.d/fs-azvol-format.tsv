@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# fs-azvol-format: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+crates/fs/src/azvol/{layout,engine,volume,extent,dir,check,snap,group}.rs	fs-azvol-format
+tools/image/mkazvol.py	fs-azvol-format
+tests/host/fs-tests/src/azvol_{format,cow}.rs	fs-azvol-format
+tools/lint/areas/fs-azvol-format/**	fs-azvol-format

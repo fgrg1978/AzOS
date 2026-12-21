@@ -17,8 +17,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../
 import azos_tools  # noqa: E402
 
 ROOT = azos_tools.ROOT
-GATE_ROWS = "tools/gate/gate_rows.tsv"
-HOOKS = "tools/lint/compile_time_hooks.tsv"
+GATE_ROWS = "tools/gate/rows/gate.tsv"
+HOOKS = "tools/lint/areas/build-gate/compile_time_hooks.tsv"
 BASE = {GATE_ROWS: "# header\na\tn1\tx/**\nb\tn2\ty/**\n",
         HOOKS: "# header\nfoo-canary\tconst\tkernel/src/a.rs\nbar-smoke\tpending\t\n"}
 

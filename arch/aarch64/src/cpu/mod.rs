@@ -5,12 +5,13 @@
 /// ID-register feature bits.
 pub mod features;
 
-/// Pointer authentication key and `EnIA`.
+/// Pointer authentication, BTI landing pads, and GCS.
 pub mod cfi;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// `TPIDR_EL1` from `boot.S`. Affinity is not this index: Aff1 != 0 would miss every fixed per-hart table.
+/// Hart index `boot.S` stored in `TPIDR_EL1`. Affinity is a different number.
+/// A nonzero Aff1 would miss every fixed per-hart table.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub fn hart_id() -> usize {
@@ -192,7 +193,8 @@ impl Mpidr {
             | ((aff3 as u64) << 32)
     }
 
-    /// `ICC_SGI1R_EL1` for this PE. No `RS`: Aff0 >= 16 hits only the low nibble (`RS=0`). `intid` is 0..=15.
+    /// `ICC_SGI1R_EL1` for this PE. `RS` stays 0, so Aff0 >= 16 hits only the
+    /// low nibble. `intid` is 0..=15.
     pub fn sgi_to_self_aff0(&self, intid: u8) -> u64 {
         let target_list: u64 = 1 << (self.aff0 & 0xF);
         target_list
@@ -207,7 +209,7 @@ impl Mpidr {
     }
 }
 
-/// `Aff3<<24 | Aff2<<16 | Aff1<<8 | Aff0`, same shape as `typer_affinity_key`.
+/// Packed the same way as `typer_affinity_key`.
 pub const fn affinity_key(aff0: u8, aff1: u8, aff2: u8, aff3: u8) -> u32 {
     (aff0 as u32) | ((aff1 as u32) << 8) | ((aff2 as u32) << 16) | ((aff3 as u32) << 24)
 }

@@ -210,10 +210,8 @@ config RAM_SIZE
       fragments that much RAM.  The embedded defconfig sets 64 for its 16 and
       64 MiB boards.
 
-      Cost: none at run time.  The memory manager's own cost is 32 B of RAM per
-      4 KiB frame (0.78 %: 2 MiB at 256 MiB, 8 MiB at 1 GiB, taken from RAM just
-      above the kernel image at boot, on riscv64, aarch64 and x86_64 alike), and
-      it scales with the RAM present, not with this value.
+      On all three ISAs the memory manager sizes its frame metadata from the
+      RAM present and reserves it just above the kernel image at boot.
 
 config PSTORE_SIZE_KB
     int "Panic record region in RAM (KiB, 0 = off)"
@@ -234,12 +232,9 @@ config PSTORE_SIZE_KB
       alone; QEMU virt keeps both on riscv64 and aarch64. Default 4 on
       QEMU, 0 elsewhere.
 
-      Cost: no static RAM (+0 B measured for 4 -> 5 and -> 16 KiB, both
-      ISAs: the image does not grow).  The region is PSTORE_SIZE_KB KiB of
-      page-allocator memory taken at boot, so 4 KiB frames removed from the
-      allocator: 1 frame at the QEMU default of 4, 256 at the maximum 1024
-      (1 MiB).  The crash-record code adds a few words of .bss for the
-      region's address and state, and nothing sized by this option.
+      A larger region reserves more frames at boot and leaves fewer for
+      general allocation. The region's address and state use fixed static
+      storage.
 
 # ---------------------------------------------------------------------------
 # HDMI framebuffer (VF2 only — DC8200 + Innosilicon HDMI TX)
@@ -319,10 +314,9 @@ config SOC_FRAMEWORKS
       what the boot step
       registered, from the report kept at boot; it reads no register.
 
-      Cost: the providers and managers are one heap allocation of about 4 KiB
-      at boot, plus 3 to 5 device windows mapped, and no cost per operation
-      beyond the effect record (one clock read, a 32-byte encode, one
-      compare-and-swap). n = not linked.
+      The providers and managers allocate heap space at boot and map device
+      windows. Each operation records its effect with a clock read, an
+      encode and a compare-and-swap. n = not linked.
 
 config SOC_JH7110
     # cargo-feature: soc-jh7110
@@ -504,9 +498,9 @@ config CPU_HOTPLUG
       timing is planned for the whole machine, and the real-time refusal
       covers only the CPUs that hold real-time state at the moment.
 
-      Cost: one saved-context slot per possible CPU (about 200 bytes of
-      .bss each, with CPU_IDLE_POWERDOWN too) and one test of a per-CPU flag
-      in each idle iteration. n = the op answers `UNSUPPORTED` and nothing
+      Saved-context storage grows with the number of possible CPUs, and
+      each idle iteration tests a per-CPU flag. n = the op answers
+      `UNSUPPORTED` and nothing
       is linked.
 
 config CPU_IDLE_POWERDOWN
@@ -635,7 +629,7 @@ config X86_MSI_VECTORS
       MSI and MSI-X vectors are handed out from just above the IOAPIC
       lines (BASE + the GSIs the IOAPICs carry) up to 0xE0, at most this
       many, boot CPU only (used with DRV_PCI): one per queue of each PCI function that uses
-      them (virtio-net 3, NVMe 2). Costs 4 B of .bss per vector.
+      them (virtio-net 3, NVMe 2). Static storage grows with the vector limit.
 
 config X86_PCI_ECAM_BASE
     hex "PCI ECAM base when the firmware has no MCFG (0: use ports 0xCF8/0xCFC)"

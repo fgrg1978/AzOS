@@ -4,8 +4,7 @@
 
 use crate::MAX_ARGS;
 
-/// One `key-rotation` decision record for an outcome of the update key set
-/// (the boot's replay and an applied record alike).
+/// One `key-rotation` decision record, for the boot's replay and for an applied record.
 pub fn key_rotation_record(d: &azos_ota::KeySetDecision) {
     let o = &d.outcome;
     let verdict = if o.result.is_ok() { azos_decision::Verdict::Admit } else { azos_decision::Verdict::Refuse };

@@ -1,29 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `AUDREF.ELF`: the AzOS reference auditor (Kconfig `USERSPACE_AUDREF`).
-//!
-//! The auditor contract's first client, built against what a certified
-//! vendor's auditor gets and nothing else: the contract's SDK
-//! (`userspace/lib/audit`) and libsys. Its row has the auditor role and the
-//! grant a vendor's row would ask for: the sealed security log's ring alone
-//! (`MemObj klog.sec`, `READ|MAP`), plus its own tree (`/fat/AUDIT`). It maps
-//! the ring, reads it every `AUDREF_PERIOD_MS` with a cursor of its own, and
-//! appends every record to its ring of `SECn.TXT` files (`sink.rs`) in the
-//! line `logd` writes, so `make seclog-verify` reads them as it reads `logd`'s
-//! and the security history outlives the kernel log's rotation.
-//!
-//! It detects nothing and acts on nothing. It holds no endpoint, no network,
-//! no real-time grant, and cannot write the ring; `logd` stays the one sink
-//! whose losses the kernel declares. Real-time tasks never do block I/O
-//! (owner rule): this program runs at the tools' priority.
-//!
-//! A start that finds nothing to do (no ring granted, one of another format,
-//! no tree) says so and exits 0: the supervisor restarts a failure, and a
-//! restart would find the same.
+//! Copy `klog.sec` (`READ|MAP`) into `SECn.TXT` under `/fat/AUDIT`, in the line `logd` writes, so the security history outlives the kernel log's rotation.
+//! No detection and no action. No endpoint, no network, no real-time grant, and no write to the ring. `logd` stays the sink whose losses the kernel declares. Tools priority: real-time tasks never do block I/O (owner rule).
+//! Exit 0 when there is nothing to do (no ring, one of another format, no tree). The supervisor restarts a failure, and a restart would find the same.
 
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 mod sink;
 
@@ -33,17 +20,14 @@ use sys::CapRef;
 use azos_logstore::store::Vol;
 use sink::{Sink, BATCH};
 
-/// The period's lines, in `.bss`.
 static LINES: sys::Lock<[u8; BATCH]> = sys::Lock::new([0; BATCH]);
 
-/// The volume, over libsys: opens are beneath the row's own directory, the
-/// `/fat/AUDIT` tree it may write.
+/// Opens under the row's own directory, the `/fat/AUDIT` tree it may write.
 struct SysVol {
     root: CapRef<'static, Dir>,
 }
 
 impl SysVol {
-    /// `SECn.TXT\0` for `name`.
     fn path(name: &[u8]) -> ([u8; 32], usize) {
         let mut p = [0u8; 32];
         p[..name.len()].copy_from_slice(name);

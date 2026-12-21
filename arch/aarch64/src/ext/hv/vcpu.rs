@@ -5,13 +5,14 @@
 //! Interrupts stay masked until the guest runs (`HCR_EL2.IMO`). A guest that loops on one trap is resumed at most [`RESUME_BUDGET`] times.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use azos_arch_api::{Exit, GuestCtx, HypercallHost, HypercallOutcome};
 
+use super::clock::VmClocks;
 use super::inject::GuestIrq;
 use super::vgic::nr_lrs_from_vtr;
-use super::vtimer::{cntvoff_on_resume, VTIMER_PPI};
+use super::vtimer::VTIMER_PPI;
 use super::world::{self, Block, Start, Step};
 use super::{cfg_of, serve, stub};
 use crate::irq::gic;
@@ -38,16 +39,9 @@ struct Slot {
     state: UnsafeCell<core::mem::MaybeUninit<State>>,
 }
 
-/// The VM's `CNTVOFF_EL2`: the first vCPU to enter makes it from the physical count (the guest's count starts at zero).
-struct Clock {
-    root: AtomicU64,
-    ready: AtomicU32,
-    off: AtomicU64,
-}
-
 struct Pool {
     slots: [Slot; SLOTS],
-    clocks: [Clock; SLOTS],
+    clocks: VmClocks<SLOTS>,
     /// This hart's redistributor frame, found on its first entry; 0 unknown.
     rd: [AtomicUsize; HARTS],
 }
@@ -57,14 +51,14 @@ unsafe impl Sync for Pool {}
 
 static POOL: Pool = Pool {
     slots: [const { Slot { key: AtomicU64::new(0), state: UnsafeCell::new(core::mem::MaybeUninit::zeroed()) } }; SLOTS],
-    clocks: [const { Clock { root: AtomicU64::new(0), ready: AtomicU32::new(0), off: AtomicU64::new(0) } }; SLOTS],
+    clocks: VmClocks::new(),
     rd: [const { AtomicUsize::new(0) }; HARTS],
 };
 
 const USED: u64 = 1 << 63;
 const ROOT_MASK: u64 = (1 << 48) - 1;
 
-/// The key of the vCPU `ctx` is: its VM's stage-2 root and its index.
+/// VM stage-2 root and vCPU index, packed together.
 const fn key(root: u64, vcpu: u8) -> u64 {
     USED | (vcpu as u64) << 48 | (root & ROOT_MASK)
 }
@@ -78,16 +72,11 @@ fn claim(k: u64) -> Option<usize> {
 
 /// Give back every slot and the clock of the VM whose stage-2 root is `root`.
 pub(super) fn release(root: u64) {
+    POOL.clocks.release(root);
     for s in &POOL.slots {
         let k = s.key.load(Ordering::Acquire);
         if k != 0 && k & ROOT_MASK == root & ROOT_MASK {
             s.key.store(0, Ordering::Release);
-        }
-    }
-    for c in &POOL.clocks {
-        if c.root.load(Ordering::Acquire) == root {
-            c.ready.store(0, Ordering::Relaxed);
-            c.root.store(0, Ordering::Release);
         }
     }
 }
@@ -97,26 +86,6 @@ fn read_cntpct() -> u64 {
     // SAFETY: a counter read; the host may read the physical count (`CNTHCTL_EL2.EL1PCTEN`, as `_azos_drop_to_el1` leaves it).
     unsafe { core::arch::asm!("isb", "mrs {0}, CNTPCT_EL0", out(reg) v, options(nomem, nostack, preserves_flags)) };
     v
-}
-
-fn vm_cntvoff(root: u64) -> u64 {
-    let now = read_cntpct();
-    if let Some(c) = POOL.clocks.iter().find(|c| c.root.load(Ordering::Acquire) == root) {
-        while c.ready.load(Ordering::Acquire) == 0 {
-            core::hint::spin_loop();
-        }
-        return c.off.load(Ordering::Relaxed);
-    }
-    for c in &POOL.clocks {
-        if c.root.compare_exchange(0, root, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-            let off = cntvoff_on_resume(now, 0);
-            c.off.store(off, Ordering::Relaxed);
-            c.ready.store(1, Ordering::Release);
-            return off;
-        }
-    }
-    // More VMs than vCPUs cannot be: a leaked clock. The host's own clock, so the guest reads one value on every vCPU.
-    0
 }
 
 fn id_reg_features() -> u64 {
@@ -144,7 +113,7 @@ pub(super) fn can_enter() -> bool {
     super::availability() == super::Availability::Resident && world::gic_v3_sysregs(pfr0)
 }
 
-/// The state of the vCPU `ctx` is, made on its first entry.
+/// State for this vCPU. The first entry creates it.
 fn state_of(ctx: &mut GuestCtx) -> Option<*mut State> {
     let k = key(ctx.s2.root, ctx.vcpu);
     if ctx.started {
@@ -161,14 +130,9 @@ fn state_of(ctx: &mut GuestCtx) -> Option<*mut State> {
     let nlr = nr_lrs_from_vtr(vtr);
     // Claim and the VM clock wait on other vCPU threads. An interrupt between the two steps would leave the waiter spinning on a hart this thread may share.
     let daif = crate::sysregs::disable_irq_fiq();
-    let (idx, cntvoff) = match claim(k) {
-        Some(i) => (i, vm_cntvoff(ctx.s2.root)),
-        None => {
-            crate::sysregs::write_daif(daif);
-            return None;
-        }
-    };
+    let claimed = claim(k).and_then(|idx| POOL.clocks.offset(ctx.s2.root, read_cntpct).map(|offset| (idx, offset)));
     crate::sysregs::write_daif(daif);
+    let (idx, cntvoff) = claimed?;
     let p: *mut State = POOL.slots[idx].state.get().cast();
     // SAFETY: the slot is this vCPU's (claimed above); an all-zero `Block` is a valid one (integers), and `GuestIrq` is written whole.
     unsafe {
@@ -186,7 +150,7 @@ fn state_of(ctx: &mut GuestCtx) -> Option<*mut State> {
             features: id_reg_features(),
         });
     }
-    // What the guest's first instruction fetch must not find: stale lines.
+    // The guest's first fetch must not see stale instruction lines.
     crate::cache::icache_invalidate_all();
     ctx.frame[0] = idx as u64 + 1;
     ctx.frame[1] = k;
@@ -219,7 +183,9 @@ pub(super) fn enter(ctx: &mut GuestCtx) -> Exit {
         st.block.complete(done);
     }
     // The time the vCPU was held is not the guest's.
-    st.irq.skip_time(ctx.time_skip);
+    if ctx.time_skip != 0 {
+        st.irq.skip_time(ctx.time_skip, crate::timer::ticks_to_counter_scale());
+    }
     let mut lines = core::mem::take(&mut ctx.irqs);
     let mut resumes = 0;
     loop {

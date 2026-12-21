@@ -3,7 +3,8 @@
 
 #![cfg(test)]
 
-#[allow(dead_code, unused_imports)]
+#[expect(dead_code, reason = "the AEAD tests reuse azvol for its authenticated I/O paths")]
+#[expect(unused_imports, reason = "the AEAD tests reuse azvol for its authenticated I/O paths")]
 #[path = "../../../../crates/fs/src/azvol/mod.rs"]
 mod azvol;
 

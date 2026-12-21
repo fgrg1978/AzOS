@@ -1,0 +1,5 @@
+# Gate rows: key, tier, deps (tools/gate/gate_rows.py --write keeps listed rows, and
+# adds the sources a row demonstrably reads: gate_rows.py required_deps).
+# tier n1: `make check1` may run the row when the diff touches one of its deps.
+# tier n2: only the full gate (`make ci`) runs it. deps: space-separated globs.
+audiod: stream table canary	n1	crates/core/ipc/** crates/core/channel/** crates/core/rings/** crates/core/abi/** crates/core/azos-config/** crates/core/common/** crates/core/crypto/** crates/core/decision/** crates/core/devif/** crates/core/energy/** crates/core/idl-macros/** crates/core/idl/** crates/core/limits/** crates/core/records/** crates/core/seclog/** crates/core/topology/** crates/drivers/dtb/** crates/drivers/hwbus/** tests/host/audiod-tests/** userspace/services/audiod/src/main.rs userspace/services/audiod/src/mixer.rs userspace/services/audiod/src/server.rs crates/core/ota/release_key.rs crates/core/safety-list/** crates/core/caps/** crates/core/hwbus-match/**

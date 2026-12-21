@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The text of each module as the server leaves it just before
-//! `DOMAIN_MODULE_MAP_X`: the same planner, loader and resolution order as
-//! `userspace/services/lxsrv`, run on the host. `tools/build/module_hashes.py`
-//! hashes the result into the kernel's `MODULE_POSTRELOC` table (Kconfig
-//! `LX_MODULE_POSTRELOC_DIGEST`); the tests below the same crate tamper with it.
-//!
-//! The resolution is the server's: LXTEST.KO resolves only the server's two
-//! test exports, any other module the `__ksymtab` of the modules its
-//! `depends=` names and then the host ABI.
+//! This is each module's text as the server leaves it, before `DOMAIN_MODULE_MAP_X`.
+//! The planner, loader, and resolution order are the server's.
+//! `tools/build/module_hashes.py` records the resulting digests in `MODULE_POSTRELOC`.
+//! With `LX_MODULE_POSTRELOC_DIGEST` enabled, the kernel checks them before granting execute access.
+//! LXTEST.KO resolves only the two test exports.
+//! Any other module resolves the `__ksymtab` of the modules its `depends=` names, then the host ABI.
 
 use azos_lx_loader::{Isa, Loaded, Module, Placement, Window};
 use std::collections::BTreeMap;
@@ -35,11 +32,10 @@ impl Built {
     }
 }
 
-/// The function and object symbols of an ELF64 little-endian executable's
-/// `.symtab`: name -> value. Mapping and section symbols are not what a module
-/// imports. A global or weak definition wins over locals (LTO makes a
-/// library's `memcpy` local), and a name defined at two addresses with
-/// nothing global to decide is refused rather than guessed.
+/// An ELF64 LE `.symtab` yields function and object symbols, as a name and its value.
+/// Mapping and section symbols are not what a module imports.
+/// A global or weak symbol beats a local one, because LTO can make `memcpy` local.
+/// A name at two addresses, with no global to decide, is refused rather than guessed.
 pub fn elf_symbols(b: &[u8]) -> Result<BTreeMap<Vec<u8>, u64>, String> {
     let rd = |o: usize, n: usize| -> Result<u64, String> {
         let s = b.get(o..o + n).ok_or("truncated ELF")?;
@@ -89,8 +85,7 @@ pub fn elf_symbols(b: &[u8]) -> Result<BTreeMap<Vec<u8>, u64>, String> {
     Ok(out)
 }
 
-/// The volume name of the module a `depends=` entry names: `xz_dec` is
-/// `XZ_DEC.KO` (`tools/build/lx_module_map.py` reads them the same way).
+/// Filename of a dependency on the module volume. For example, `xz_dec` becomes `XZ_DEC.KO`.
 pub fn dependency_name(dep: &str) -> String {
     format!("{}.KO", dep.to_ascii_uppercase().replace('-', "_"))
 }
@@ -101,9 +96,7 @@ pub fn dependencies(m: &Module) -> Vec<String> {
     all.split(',').filter(|d| !d.is_empty()).map(dependency_name).collect()
 }
 
-/// One slot per module of `mods`, in order, by the planner's rule: where a
-/// module goes whatever subset of the set a server loads
-/// ([`azos_lx_loader::Window::place_in`]).
+/// Each module gets one slot in order, fixed for whatever subset is loaded ([`azos_lx_loader::Window::place_in`]).
 pub fn plan_slots(isa: Isa, win_base: u64, win_size: u64, mods: &[(String, Vec<u8>)]) -> Result<Vec<(String, Placement)>, String> {
     let mut window = Window::new(win_base, win_size, PAGE).map_err(|e| format!("window: {e:?}"))?;
     let mut out = Vec::new();
@@ -115,12 +108,10 @@ pub fn plan_slots(isa: Isa, win_base: u64, win_size: u64, mods: &[(String, Vec<u
     Ok(out)
 }
 
-/// Load `mods` (name, object) in the server's order into the module window
-/// `[win_base, win_base + win_size)`, resolving against `server` (the
-/// server image's symbols) and `host_abi` (the names HOST_ABI lists). Each
-/// module takes its slot from `slots` when given, else the next free place.
-/// An import resolves against the exports of the modules the module's
-/// `depends=` names (which must be loaded before it), then the host ABI.
+/// Load `mods` in the server's order into `[win_base, win_base + win_size)`.
+/// `server` is the server image's symbols; `host_abi` names which of those are HOST_ABI.
+/// A supplied slot table must contain every module in `mods`. With `None`, each takes the next free place.
+/// An import uses exports of `depends=` modules already loaded, then the host ABI.
 pub fn build(
     isa: Isa,
     win_base: u64,

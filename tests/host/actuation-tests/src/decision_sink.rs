@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The durable decision sink (`logger::decision_refusal_sink`) against a full
-//! recorder queue: a refusal the recorder cannot take is counted by rule and
-//! reported by a later record, and the receipt of a safety refusal finds a slot
-//! in the reserve where an ordinary one does not.
+//! Against a full recorder queue, a refusal is counted by rule and reported by a later record. A safety refusal finds a reserve slot an ordinary one does not.
 
 use crate::effect_gate::{self, Class, Effect, Timing, KIND_MOTOR};
 use crate::logger::*;
@@ -18,7 +15,6 @@ fn rt_no() -> bool {
     false
 }
 
-/// A queue at its ordinary limit, as a burst of effect records leaves it.
 fn fill_to_the_ordinary_limit() {
     for i in 0..ORDINARY_QUEUE_LIMIT as u32 {
         let e = Effect { kind: KIND_MOTOR, class: Class::Reversible, subject: 1, tid: 7, a0: i, a1: 50 };
@@ -51,12 +47,6 @@ fn receipts_on_the_medium() -> Vec<(u8, u8, [u64; 3])> {
     out
 }
 
-/// **The drop is counted and reported.** A real-time caller (it may not flush)
-/// refuses something at a recorder queue at its ordinary limit: the receipt is
-/// not queued, but the loss is counted under the rule, and the next refusal the
-/// recorder does take writes a `RefusalLimited` record naming the rule and the
-/// count, in the decision log and on the medium.
-///
 /// **Canary** `decision-sink-drop-silent`: the sink drops the refusal without
 /// counting it (`let _ =`), so the count is 0 and no report follows.
 #[test]
@@ -72,7 +62,6 @@ fn a_refusal_the_recorder_cannot_take_is_counted_and_reported() {
     assert_eq!(decision_lost(rule), 2, "the loss was not counted under its rule");
     assert_eq!(decision_lost_total() - lost0, 2);
 
-    // The recorder drains; the next refusal is taken and says what was lost.
     logger_set_rt_probe(rt_no);
     logger_flush().expect("flush");
     let before = azos_decision::total();
@@ -91,10 +80,6 @@ fn a_refusal_the_recorder_cannot_take_is_counted_and_reported() {
     azos_decision::set_durable_sink(|_| {});
 }
 
-/// **A safety refusal finds a slot an ordinary one does not.** The same full
-/// queue, the same caller that may not flush: an `EffectDeadline` receipt is
-/// queued whole (one unit, no half), a `DeadlineExpired` one is the loss above.
-///
 /// **Canary** `decision-refusal-ordinary-canary`: every receipt is admitted as
 /// an ordinary record, so the safety receipt is lost too.
 #[test]
@@ -112,11 +97,6 @@ fn a_safety_refusal_uses_the_reserve_with_the_queue_at_its_limit() {
     assert!(receipts_on_the_medium().iter().any(|r| r.0 == Rule::EffectDeadline as u8 && r.2 == [1 << 36, 1 << 37, 3]));
 }
 
-/// **A refusal flood cannot cost a stop its record.** With the queue at its
-/// ordinary limit, a loop of safety refusals from a caller that may not flush
-/// takes at most one receipt past it on the home queue; the record of a stop
-/// that follows is kept (stops are never refused).
-///
 /// **Canary** `refusal-shares-stop-band-canary`: the receipts take the stop's
 /// band and the stop's record is lost.
 #[test]
@@ -140,12 +120,6 @@ fn a_refusal_flood_does_not_cost_a_stop_its_record() {
     cpu_for_test(None);
 }
 
-/// **A report the recorder cannot take is not a new loss and is not lost.** With
-/// the queue full, a failed `RefusalLimited` report of the recorder's own losses
-/// adds nothing to the total (those refusals were counted when they were lost), and
-/// a failed window report keeps its count under its denial kind and is written
-/// again, whole, once the recorder takes a record.
-///
 /// **Canary** `decision-report-loss-miscount-canary`: the total counts the report
 /// again and the window report lands in the `RefusalLimited` slot, unreported.
 #[test]

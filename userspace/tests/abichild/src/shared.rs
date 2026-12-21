@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Included by `abitest` with `#[path]`. A clock-bounded wait, the admin task list, and reaping by the spawn's Domain handle (an adopted orphan, which has none, by reaping any child).
+//! Included by `abitest` with `#[path]`. Clock-bounded waits, the admin task list, and reaping by the spawn's Domain handle. An adopted orphan has no handle, so that path reaps any child.
 
 use azos_inspect_lib::{str_in, u64_in, Inspector, Source, Value};
 use azos_libsys as sys;
 
-/// A poll bounded by the guest's clock. A yield count measures scheduling luck.
+/// A poll bounded by the guest's clock.
 ///
 /// `vdso_uptime_ms()` reads 0 when no vDSO page is published, and the wait falls back to a pass ceiling. A gap longer than `STALL_MS` is time the loop was not running, so the deadline moves by that much.
 pub struct Deadline {
@@ -15,7 +15,6 @@ pub struct Deadline {
 }
 
 impl Deadline {
-    /// Passes allowed when there is no clock to read.
     const NO_CLOCK_PASSES: u32 = 200_000;
     /// A gap between two passes longer than this is a stall, not a pass.
     const STALL_MS: u64 = 1_000;
@@ -40,14 +39,13 @@ impl Deadline {
     }
 }
 
-/// The introspection tree, mapped once: the public region and the admin one.
 static TREE: TreeCell = TreeCell(core::cell::UnsafeCell::new(None));
 
 struct TreeCell(core::cell::UnsafeCell<Option<Option<Inspector<'static>>>>);
 // SAFETY: these programs read the tree from their main thread only.
 unsafe impl Sync for TreeCell {}
 
-/// The tree, mapped at the first call (a region maps once per task).
+/// Public region and admin region, mapped on the first call. A region maps once per task.
 pub fn tree() -> Option<&'static mut Inspector<'static>> {
     // SAFETY: the main thread's alone (see `TreeCell`).
     let t = unsafe { &mut *TREE.0.get() };
@@ -60,7 +58,7 @@ pub fn tree() -> Option<&'static mut Inspector<'static>> {
     t.as_mut().and_then(|v| v.as_mut())
 }
 
-/// How many `(tid, parent, state)` rows; `None` if it cannot be read. The kernel writes a row where the task changes, so this is current.
+/// How many `(tid, parent, state)` rows, or `None` if the tree cannot be read. The kernel rewrites a row when that task changes, so the list is current.
 pub fn task_rows(rows: &mut [(u32, u32, u8); 64]) -> Option<usize> {
     let t = tree()?;
     t.with(Source::Admin, |r| {
@@ -87,21 +85,21 @@ pub fn task_rows(rows: &mut [(u32, u32, u8); 64]) -> Option<usize> {
     .ok()
 }
 
-/// An exited task is not a list row (its slot is reaped at once; an uncollected exit is a NOTICE, not a task slot) or is briefly state `Z`. "no row" is "gone".
+/// Gone means no list row, or a brief `Z`. The slot is reaped at once. An uncollected exit is a NOTICE, not a task slot.
 pub fn task_exited(tid: u32) -> bool {
     let mut rows = [(0u32, 0u32, 0u8); 64];
-    let Some(n) = task_rows(&mut rows) else { return false }; // unreadable: not an answer
+    let Some(n) = task_rows(&mut rows) else { return false }; // unreadable, so not an exit
     rows[..n.min(rows.len())].iter().find(|r| r.0 == tid).is_none_or(|r| r.2 == b'Z')
 }
 
-/// The parent the task list shows for `tid` (0 when it has no row).
+/// Parent the task list shows for `tid`, or 0 when it has no row.
 pub fn parent_of(tid: u32) -> u32 {
     let mut rows = [(0u32, 0u32, 0u8); 64];
     let n = task_rows(&mut rows).unwrap_or(0).min(rows.len());
     rows[..n].iter().find(|r| r.0 == tid).map(|r| r.1).unwrap_or(0)
 }
 
-/// Polls until there is exactly one live child: an adoption may still be in flight. `(count, last tid)`.
+/// Poll until exactly one live child is listed. An adoption may still be in flight. `(count, last tid)`.
 pub fn children_of(parent: u32) -> (usize, u32) {
     let mut rows = [(0u32, 0u32, 0u8); 64];
     let mut deadline = Deadline::in_ms(5_000);
@@ -128,7 +126,7 @@ pub fn child_count(parent: u32) -> usize {
     rows[..n].iter().filter(|r| r.1 == parent && r.0 != parent).count()
 }
 
-/// Start the sentinel the orphan waits for. The tid, or the spawn's negative errno.
+/// Spawn the sentinel the orphan waits for. Tid, or the spawn's negative errno.
 pub fn release_orphan(orphan: u32) -> isize {
     let mut dec_buf = [0u8; 20];
     spawn_child(&[b"orphan-sentinel", dec(orphan as u64, &mut dec_buf)])
@@ -141,7 +139,7 @@ pub fn only_child_of(parent: u32) -> u32 {
     }
 }
 
-/// Reap `pid` within 20 s of clock: `(reaped, exit status)`.
+/// Reap `pid` within 20 s of clock. `(reaped, exit status)`.
 pub fn reap_by_tid(pid: isize) -> (isize, i32) {
     let mut st: i32 = -12345;
     let mut got = -1isize;
@@ -156,14 +154,14 @@ pub fn reap_by_tid(pid: isize) -> (isize, i32) {
     (got, st)
 }
 
-/// Unreaped children `(id, Domain handle)`, and notes a reap of any child took for another child.
+/// Unreaped `(tid, Domain handle)` pairs, and notes from a wait-any that reaped some other child.
 static KIDS: KidsCell = KidsCell(core::cell::UnsafeCell::new(([(0, 0); 32], [(0, 0); 8])));
 
 struct KidsCell(core::cell::UnsafeCell<([(u32, u32); 32], [(u32, i32); 8])>);
 // SAFETY: these programs spawn and reap from their main thread only.
 unsafe impl Sync for KidsCell {}
 
-#[allow(clippy::type_complexity)]
+#[expect(clippy::type_complexity, reason = "The child table borrows both fixed arrays for live tasks and reaped statuses")]
 fn kids() -> &'static mut ([(u32, u32); 32], [(u32, i32); 8]) {
     // SAFETY: the main thread's alone (see `KidsCell`).
     unsafe { &mut *KIDS.0.get() }
@@ -180,7 +178,7 @@ pub fn forget(tid: u32) {
     }
 }
 
-/// Not blocking: the child's id with its note in `note`, or the op's negative answer.
+/// One try, no sleep. Child id, with its note in `note`, or a negative status.
 pub fn wait_handle(h: u32, note: &mut i32) -> isize {
     let (r, rep) = sys::invoke(h, sys::invoke_abi::DOMAIN_WAIT, [0, 0, 0, 0]);
     if r > 0 {
@@ -189,7 +187,7 @@ pub fn wait_handle(h: u32, note: &mut i32) -> isize {
     r
 }
 
-/// Not blocking. A note taken for another child is answered first. `TimedOut` when none has ended.
+/// Does not block. A note saved for another child comes out first. `TimedOut` when nothing has exited.
 pub fn wait_any(note: &mut i32) -> isize {
     if let Some(k) = kids().1.iter_mut().find(|k| k.0 != 0) {
         let (tid, n) = *k;
@@ -205,7 +203,7 @@ pub fn wait_any(note: &mut i32) -> isize {
     r
 }
 
-/// By the spawn's handle, or, with none, by reaping any child and keeping the others' notes. `TimedOut` while it runs.
+/// Wait on the spawn's handle. With none, reap any child and keep the other notes. `TimedOut` while it is still running.
 pub fn wait_child(tid: u32, note: &mut i32) -> isize {
     let h = handle_of(tid);
     if h != 0 {
@@ -235,21 +233,30 @@ pub fn wait_child(tid: u32, note: &mut i32) -> isize {
     -(sys::Status::TimedOut as isize)
 }
 
-/// `receipt` mode: the two refusals were answered in its vDSO page with receipts 1 and 2; no page; the pledge refused; no receipt; another number.
+/// `receipt` mode. Two refusals land in the vDSO page as receipts 1 then 2. The other codes are no page, pledge refused, no receipt, or some other number.
 pub const RECEIPT_OK: i32 = 0x60;
 pub const RECEIPT_NO_PAGE: i32 = 0x61;
 pub const RECEIPT_NO_PLEDGE: i32 = 0x62;
 pub const RECEIPT_NONE: i32 = 0x63;
 pub const RECEIPT_WRONG: i32 = 0x64;
 
+/// One throwaway sample. Each descendant compares it with its own first draw.
+pub fn stream_print() -> Option<u64> {
+    let mut draw = [0; 8];
+    sys::rand::fill_any(&mut draw).ok()?;
+    Some(u64::from_le_bytes(draw))
+}
+
+pub const STREAMS_DISTINCT: i32 = 0x72;
+
 pub const CHILD_IMAGE: &[u8] = b"/fat/ABICHILD.ELF\0";
 
-/// The child's TID, or the kernel's negative code. The Domain handle is kept for [`wait_child`].
+/// Child tid, or the kernel's negative code. The Domain handle is kept for [`wait_child`].
 pub fn spawn_child(args: &[&[u8]]) -> isize {
     spawn_with(args, true)
 }
 
-/// No Domain handle: only a wait for any child reaps it. Handles would fill the task table first.
+/// No Domain handle: only a wait for any child can reap it. Held handles would fill the task table first.
 pub fn spawn_child_unheld(args: &[&[u8]]) -> isize {
     spawn_with(args, false)
 }

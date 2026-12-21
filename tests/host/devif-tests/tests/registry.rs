@@ -5,8 +5,6 @@
 use azos_devif::{by_key, by_name, key, outcome, parse_target, Out, IFACES};
 use azos_idl::{MsgDesc, Reader, Wire, Writer, MSG_VERSION};
 
-/// Keys are dense from 1 and match their position; ids and names are unique.
-///
 /// **Canary.** Give two interfaces one id, or skip a key: red.
 #[test]
 fn the_registry_is_dense_and_unique() {
@@ -28,8 +26,6 @@ fn the_registry_is_dense_and_unique() {
     assert_eq!(key::ENTROPY, 1);
 }
 
-/// A topology target names an interface and, where it has one, a resource;
-/// anything that merely starts like one does not.
 #[test]
 fn a_target_names_an_interface_and_its_resource() {
     assert_eq!(parse_target("entropy").map(|(i, b)| (i.key, b)), Some((key::ENTROPY, 0)));
@@ -43,7 +39,6 @@ fn a_target_names_an_interface_and_its_resource() {
     assert!(parse_target("endpoint.names").is_none());
 }
 
-/// `Out<T>` is the outcome word and then the value's words.
 #[test]
 fn out_crosses_as_the_code_then_the_value() {
     let mut m = MsgDesc { version: MSG_VERSION, ..MsgDesc::default() };
@@ -66,14 +61,8 @@ fn out_crosses_as_the_code_then_the_value() {
     assert!(r.finish().is_err());
 }
 
-/// The resource spellings of the device interfaces, with their limits: a
-/// spelling past the limit, in another base than the interface expects or
-/// naming no resource where one is needed names nothing.
-///
-/// **Canary.** Drop the `+ 1` of `block_partition` (a partition's badge would
-/// be the whole medium's for partition 0): the first block line goes red.
-/// Drop controller 0's `BOARD_PINS` bound from `gpio_pin`: the `gpio.64` line
-/// goes red.
+/// **Canary.** Drop the `+ 1` of `block_partition` (a partition's badge would be the whole medium's for partition 0): the first block line goes red.
+/// Drop controller 0's `BOARD_PINS` bound from `gpio_pin`: the `gpio.64` line goes red.
 #[test]
 fn a_device_resource_spelling_is_bounded() {
     let badge = |t: &str| parse_target(t).map(|(i, b)| (i.key, b));
@@ -104,13 +93,8 @@ fn a_device_resource_spelling_is_bounded() {
     assert!(badge("time.0").is_none());
 }
 
-/// A `gpio` spelling names a controller and a pin; the short form is
-/// controller 0's, so a row written for a one-controller board means what it
-/// meant. Two controllers' pins of the same number are two badges.
-///
-/// **Canary.** `badge-without-controller-canary` (the badge is stamped
-/// without the controller): `gpio.1.3` names controller 0's pin 3 and the
-/// second line goes red.
+/// The short form is controller 0, so a one-controller board's row means what it meant. The same pin on two controllers is two badges.
+/// **Canary.** `badge-without-controller-canary` (the badge is stamped without the controller): `gpio.1.3` names controller 0's pin 3 and the second line goes red.
 #[test]
 fn a_gpio_badge_names_its_controller() {
     use azos_devif::gpio;

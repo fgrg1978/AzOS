@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The dry boot against the records the boot writes, and its reading of a
-//! boot's console. The consoles below are the lines
-//! `kernel/src/boot/topology.rs` prints, with the format strings it uses.
-//! The gate canary `sim-cpu-canary` (the dry boot admits on one CPU more)
-//! turns these red, and the gate row "topology: dry boot matches the boot".
+//! Consoles below use the boot's own format strings.
+//! The gate canary `sim-cpu-canary` (the dry boot admits on one CPU more) turns these red.
 
 use super::*;
 use azos_decision::{Rule, Verdict};
@@ -72,8 +69,6 @@ fn a_file_that_does_not_parse_is_refused_without_a_record() {
     assert!(matches!(d.install, Err(InstallRefusal::Parse { sched: true, .. })), "{:?}", d.install);
 }
 
-/// The boot that admitted both rows on two harts, and the one that halted on
-/// one: the dry boot on the same CPU count matches each.
 #[test]
 fn the_dry_boot_matches_the_boots_console() {
     let caps = caps("NOSUCH.ELF");
@@ -87,8 +82,6 @@ fn the_dry_boot_matches_the_boots_console() {
     assert_eq!(check_boot_log(&d, &read_boot_log(&one, 1).unwrap()), Ok(()));
 }
 
-/// Every way the two can differ is reported: another CPU count, another
-/// `placed`, another row count, a refusal the dry boot did not make.
 #[test]
 fn a_dry_boot_that_differs_from_the_boot_is_caught() {
     let caps = caps("NOSUCH.ELF");
@@ -106,11 +99,7 @@ fn a_dry_boot_that_differs_from_the_boot_is_caught() {
     assert!(read_boot_log("[MM] W^X ok\n", 2).is_err(), "a console with no install line is not a boot to compare with");
 }
 
-/// The dry boot books the IRQ thread's share under the kernel's condition
-/// (`irq_booking`: Kconfig and an ISA that threads lines) and under no other:
-/// a row that fills the CPU is refused with the share on riscv64 and aarch64,
-/// and admitted on x86_64, which has no IRQ thread, exactly as the real
-/// admission (`deadline_step_booked` with the same booking) decides.
+/// Books the IRQ share only when `irq_booking` does: a full row is refused on riscv64 and aarch64, admitted on x86_64.
 #[test]
 fn dry_boot_books_like_boot() {
     use azos_topology::boot_admission::{deadline_step_booked, irq_booking};

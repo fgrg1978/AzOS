@@ -416,7 +416,8 @@ pub fn canary_chain_off() {
 
 /// The earliest ceiling `caller_tid` (slot `caller_idx`) works under, 0 for none.
 #[inline(always)]
-fn held_ceiling(caller_idx: usize, caller_tid: u32) -> u64 {
+pub(crate) fn held_ceiling(caller_idx: usize, caller_tid: u32) -> u64 {
+    if !CHAIN_ON { return 0; }
     match azos_ipc::fastcall::held(caller_idx, caller_tid) {
         azos_ipc::fastcall::Held::Live { ceiling, .. } if !CANARY_CHAIN_OFF.load(core::sync::atomic::Ordering::Relaxed) => ceiling,
         _ => 0,

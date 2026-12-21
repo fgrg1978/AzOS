@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The consumer bind (`azos_soc::bind`) over the JH7110 providers with a
-//! register model, and the hardware bus's hook that calls it (`Drivers::
-//! resources` / `release`).
-//!
-//! Canary: `--features bind-skip-pinctrl-canary` makes `bind` leave out the
-//! pin state; `bind_applies_the_default_pin_state_after_the_resets` must fail.
+//! Canary: `--features bind-skip-pinctrl-canary` omits pin state and must fail `bind_applies_the_default_pin_state_after_the_resets`.
 use crate::support::*;
 use azos_hwbus::{self as hw, Access as _, Device, Drivers, Handle, NativeEntry, Pattern, Policy, ProbeError};
 use azos_soc::bind::{self, Applied};
@@ -214,7 +209,6 @@ fn bind_applies_the_default_pin_state_after_the_resets() {
     assert!(first_pin > last_reset, "the pins come last: {ops:?}");
     assert_eq!(ops[first_pin].1, Op::SetMux);
     assert_eq!(ops[first_pin + 1].1, Op::SetBias);
-    // And the pad controller's register was written.
     assert!(rig.log.writes().iter().any(|(a, _)| (SYS_PAD_BASE..SYS_PAD_BASE + 0x10000).contains(a)));
 }
 
@@ -317,13 +311,13 @@ fn unbind_reverses_bind() {
     assert_eq!(rig.mode() & (1 << 2), 0);
     let c = rig.soc.clocks.get(&fdt, node, Sel::Index(1)).unwrap();
     assert_eq!(rig.soc.clocks.refs(c), 0);
-    // Bound again after: nothing was left counted.
+    // Rebinding after release catches leaked resource references.
     rig.bind(&fdt, node).unwrap();
 }
 
 #[test]
 fn a_node_without_properties_binds_and_unbinds_to_nothing() {
-    // QEMU virt's ns16550a: no clocks, no resets, no pin state.
+    // QEMU virt's ns16550a intentionally has no clock, reset, or pin-state dependencies.
     let blob = tree();
     let fdt = Fdt::parse(&blob).unwrap();
     let mut st = Storage::new();
@@ -344,7 +338,6 @@ fn an_entry_whose_provider_the_image_lacks_is_skipped_and_counted() {
     let node = by_path(&fdt, FULL).unwrap();
     rig.log.clear();
     let a = rig.bind(&fdt, node).unwrap();
-    // one domain, two clocks, two resets, and the pad controller
     assert_eq!(a, Applied { unmodelled: 6, ..Applied::default() });
     assert!(rig.log.all().is_empty());
     assert_eq!(rig.unbind(&fdt, node), Ok(()));
@@ -428,7 +421,7 @@ fn lists_count_their_entries_placeholders_included() {
     assert_eq!(consumer::entry(&fdt, n, "clocks", "#clock-cells", 0).unwrap_err(), Error::NotFound);
 }
 
-// ---- the hardware bus calls it ----
+// Run the same resource-before-probe and release ordering as the kernel's driver records.
 
 /// What the kernel's driver records do (`kernel/src/boot/driver_records.rs`), over
 /// the managers of a rig: the resources before the driver, released when the
@@ -538,18 +531,15 @@ fn a_node_whose_driver_is_not_a_native_one_is_never_touched() {
     let mut rig = Rig::new(&mut st, &fdt, JH);
     rig.log.clear();
     let mut bus = hw::Bus::new();
-    // The Linux slice's device: it carries the full node, but its driver is
-    // the class server's, which asks through its device interface.
+    // The Linux-managed device keeps its DT node and uses the class interface for resource requests.
     let linux = bus.add(dt_device(&fdt, FULL, b"sony,imx219\0"), &mut Quiet).unwrap();
-    // A device nothing names: ring 3 may be given its window.
     let free = bus.add(dt_device(&fdt, FULL, b"vendor,unknown\0"), &mut Quiet).unwrap();
     let mut reg = Registry { rig: &mut rig, fdt: &fdt, probe_fails: false, calls: vec![] };
     bus.bind(linux, &rules(Policy::Auto), &mut reg, &mut Quiet);
     bus.bind(free, &rules(Policy::Auto), &mut reg, &mut Quiet);
     assert!(matches!(bus.get(linux).unwrap().binding, hw::Binding::Foreign { .. }));
     assert_eq!(bus.get(free).unwrap().state, hw::State::Unmatched);
-    // Neither is a native bind, and a topology-only image that does not admit
-    // a native one leaves it to ring 3 as well.
+    // A native driver disallowed by topology-only policy leaves the device available to ring 3.
     let held = bus.add(dt_device(&fdt, FULL, b"snps,dw-apb-uart\0"), &mut Quiet).unwrap();
     bus.bind(held, &rules(Policy::TopologyOnly), &mut reg, &mut Quiet);
     assert_eq!(bus.get(held).unwrap().state, hw::State::NotAdmitted);

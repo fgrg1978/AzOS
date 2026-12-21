@@ -1,70 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The robust futex list a Linux thread registers with `set_robust_list`
-//!, walked when the thread ends: its pure half.
-//!
-//! The list lives in the thread's memory (`struct robust_list_head`: the
-//! list's `next`, a signed `futex_offset`, `list_op_pending`; 24 bytes on a
-//! 64-bit ISA). Each entry is a `struct robust_list` (`next` first); the
-//! lock word of an entry is at `entry + futex_offset`. Bit 0 of a pointer
-//! marks a priority-inheritance lock. A word whose owner TID (the low 30
-//! bits) is the dying thread's becomes `FUTEX_OWNER_DIED`, keeping
-//! `FUTEX_WAITERS`, and one waiter is woken when that bit was set, so the
-//! next locker sees `EOWNERDEAD` instead of sleeping forever. This is Linux's
-//! `exit_robust_list` and `handle_futex_death` (kernel/futex/core.c).
-//!
-//! Everything it reads comes from the user and is untrusted: every access
-//! goes through [`RobustMem`] (which refuses an address the thread does not
-//! map), the walk stops at the first unreadable entry, and it visits at
-//! most `limit` entries, so a cyclic or endless list cannot hold the exit.
+//! Walk of the untrusted list from `set_robust_list` (Linux `exit_robust_list`, `kernel/futex/core.c`). No allocation.
+//! The head is 24 bytes: `next`, a signed `futex_offset`, `list_op_pending`. The lock word sits at `entry + futex_offset`. Pointer bit 0 means PI.
+//! Owner TID is the low 30 bits. Death sets `FUTEX_OWNER_DIED`, keeps `FUTEX_WAITERS` (a waiter is asleep, or about to sleep), and wakes one waiter (`EOWNERDEAD`).
 
-/// `sizeof(struct robust_list_head)` on a 64-bit ISA: the only length
-/// `set_robust_list` accepts (`-EINVAL` otherwise, as Linux).
+/// `sizeof(struct robust_list_head)` on a 64-bit ISA. `set_robust_list` accepts only this length (`-EINVAL` otherwise).
 pub const HEAD_LEN: u64 = 24;
-/// The owner's TID in a robust lock word.
 pub const FUTEX_TID_MASK: u32 = 0x3FFF_FFFF;
-/// The owner died holding the lock.
 pub const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
-/// Someone sleeps (or is about to) on the word.
 pub const FUTEX_WAITERS: u32 = 0x8000_0000;
 
-/// The dying thread's memory, as the walk reaches it.
 pub trait RobustMem {
-    /// The 64-bit value at `addr`; `None` if the thread cannot read it.
+    /// Word at `addr`, or `None` when the thread cannot read it.
     fn read_u64(&mut self, addr: u64) -> Option<u64>;
-    /// The 32-bit value at `addr` (4-aligned); `None` if unreadable.
+    /// 4-aligned word at `addr`, or `None` when it cannot be read.
     fn read_u32(&mut self, addr: u64) -> Option<u32>;
-    /// Atomically replace `old` with `new` at `addr` (4-aligned): `Ok(())`
-    /// on success, `Err(Some(current))` when the word held another value,
-    /// `Err(None)` when it cannot be written.
+    /// Swap `old` for `new` at a 4-aligned `addr`. `Ok(())` on success, `Err(Some(current))` if the word changed, `Err(None)` if it cannot be written.
     fn cas_u32(&mut self, addr: u64, old: u32, new: u32) -> Result<(), Option<u32>>;
-    /// Wake one waiter on the word at `addr`.
     fn wake_one(&mut self, addr: u64);
-    /// The priority-inheritance word at `addr` (bit 0 of its list pointer)
-    /// names the dying thread: `Some(woke)` when the PI futex code took it
-    /// over (Kconfig `FUTEX_PI`: it writes `FUTEX_OWNER_DIED`
-    /// and hands the word to its top waiter, `woke`), `None` to leave the
-    /// word to this walk (PI futexes off: nobody can sleep on it).
+    /// Pointer bit 0 marks this thread. `Some(woke)` when Kconfig `FUTEX_PI` is on: write `FUTEX_OWNER_DIED` and hand the word to the top waiter. `None` leaves the word to this walk. With PI off, nobody sleeps on it.
     fn pi_owner_died(&mut self, _addr: u64) -> Option<bool> {
         None
     }
 }
 
-/// What one walk did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Walked {
-    /// Entries visited (the pending one included).
     pub entries: u32,
-    /// Words the dying thread held, now `FUTEX_OWNER_DIED`.
     pub owner_died: u32,
-    /// Waiters woken.
     pub woken: u32,
 }
 
-/// Linux `handle_futex_death` for the word at `uaddr`. `pending`: the word
-/// is the list's `list_op_pending` (an acquire or release that was in
-/// flight): a word left 0 there still wakes one waiter, who may have been
-/// handed the lock by an unlock the thread did not finish.
+/// Linux `handle_futex_death`. `pending` is an in-flight `list_op_pending`: a word left at 0 still wakes one waiter, because an unlock may already have handed over the lock.
 fn word_death(mem: &mut impl RobustMem, uaddr: u64, tid: u32, pi: bool, pending: bool, w: &mut Walked) {
     if uaddr & 3 != 0 {
         return;
@@ -89,30 +56,25 @@ fn word_death(mem: &mut impl RobustMem, uaddr: u64, tid: u32, pi: bool, pending:
         let new = (uval & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
         match mem.cas_u32(uaddr, uval, new) {
             Ok(()) => break,
-            // A waiter set FUTEX_WAITERS meanwhile: decide again on what is
-            // there now (Linux retries the same way).
+            // `FUTEX_WAITERS` landed under us. Retry on the word that is there now, as Linux does.
             Err(Some(now)) => uval = now,
             Err(None) => return,
         }
     }
     w.owner_died += 1;
-    // A priority-inheritance word's waiters are the PI state's to wake
-    // (`pi_owner_died` above); with PI futexes off none sleep on it.
+    // PI waiters are `pi_owner_died`'s job. With PI off, nobody sleeps on the word.
     if !pi && uval & FUTEX_WAITERS != 0 {
         mem.wake_one(uaddr);
         w.woken += 1;
     }
 }
 
-/// Fetch the `struct robust_list *` at `addr`: the entry, and its PI bit.
 fn fetch_entry(mem: &mut impl RobustMem, addr: u64) -> Option<(u64, bool)> {
     let v = mem.read_u64(addr)?;
     Some((v & !1, v & 1 != 0))
 }
 
-/// Walk the robust list whose head is at `head` for the thread `tid`, at
-/// most `limit` entries plus the pending one (Linux `exit_robust_list`).
-/// `head` 0: nothing registered.
+/// Linux `exit_robust_list` for `tid`. At most `limit` entries, plus the pending one, and both count. A `head` of 0 means nothing was registered.
 pub fn exit_robust_list(mem: &mut impl RobustMem, head: u64, tid: u32, limit: u32) -> Walked {
     let mut w = Walked::default();
     if head == 0 || tid == 0 || tid > FUTEX_TID_MASK {
@@ -128,7 +90,7 @@ pub fn exit_robust_list(mem: &mut impl RobustMem, head: u64, tid: u32, limit: u3
             w.entries += 1;
             word_death(mem, entry.wrapping_add(off), tid, pi, false, &mut w);
         }
-        // An unreadable `next` ends the walk, the pending word unvisited (Linux).
+        // An unreadable `next` ends the walk. The pending word stays unvisited, as in Linux.
         let Some((n, npi)) = next else { return w };
         entry = n;
         pi = npi;

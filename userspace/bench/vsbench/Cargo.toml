@@ -58,3 +58,6 @@ panic = "abort"
 # worktree nested inside another checkout). Same belt-and-braces shape as
 # tests/host/cam-ring-tests.
 [workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }

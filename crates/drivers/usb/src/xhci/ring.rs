@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! xHCI rings (xHCI 1.2, section 4.9). One page, the last TRB a Link that toggles the cycle bit. A TRB is the consumer's while its cycle matches the consumer's state.
-//! The producer starts at cycle 1 on a zeroed page and flips on each wrap, so a stale lap never looks valid.
+//! xHCI rings (xHCI 1.2, section 4.9). One page. The last TRB is a Link that toggles the cycle bit.
+//! A TRB belongs to the consumer while its cycle matches the consumer's. The producer starts at cycle 1 on a zeroed page and flips on each wrap, so a stale lap never looks valid.
 
 use super::trb::{Trb, C_CYCLE, TRB_BYTES};
 use crate::hw::{DmaBuf, Memory, PAGE};
@@ -9,7 +9,7 @@ use crate::hw::{DmaBuf, Memory, PAGE};
 /// TRBs in a one-page ring, Link TRB included.
 pub const RING_TRBS: usize = PAGE / TRB_BYTES;
 
-/// Parameter and status first; the control word (the cycle bit) last, after `dma_wmb`, so a half-written TRB never looks valid.
+/// Parameter and status first. The control word (the cycle bit) goes last, after `dma_wmb`, so a half-written TRB never looks valid.
 fn put(buf: &DmaBuf, idx: usize, t: Trb, cycle: bool) {
     let o = idx * TRB_BYTES;
     buf.w64(o, t.param);
@@ -21,7 +21,7 @@ fn put(buf: &DmaBuf, idx: usize, t: Trb, cycle: bool) {
 fn get(buf: &DmaBuf, idx: usize) -> Trb {
     let o = idx * TRB_BYTES;
     let control = buf.r32(o + 12);
-    // The controller writes the cycle bit last: the rest is read after it.
+    // The controller publishes the cycle bit last. Read the other words after it.
     azos_dma::order::dma_rmb();
     Trb { param: buf.r64(o), status: buf.r32(o + 8), control }
 }
@@ -34,7 +34,7 @@ pub struct ProducerRing {
 }
 
 impl ProducerRing {
-    /// A ring over the zeroed page `buf`.
+    /// Ring over the zeroed page `buf`.
     pub fn new(buf: DmaBuf) -> ProducerRing {
         debug_assert!(buf.len() >= PAGE);
         ProducerRing { buf, enq: 0, cycle: true }
@@ -47,7 +47,7 @@ impl ProducerRing {
     pub fn base(&self) -> u64 {
         self.buf.bus()
     }
-    /// Dequeue pointer for a context: the enqueue position and the cycle the controller must start with.
+    /// Dequeue pointer for a context: where the producer is, and the cycle the controller must start with.
     pub fn enqueue_ptr(&self) -> (u64, bool) {
         (self.buf.bus_at(self.enq * TRB_BYTES), self.cycle)
     }
@@ -65,7 +65,7 @@ impl ProducerRing {
     fn advance<M: Memory>(&mut self, m: &M) {
         self.enq += 1;
         if self.enq == RING_TRBS - 1 {
-            // The Link TRB takes the current cycle so the controller follows it; the producer then flips.
+            // The Link TRB carries the current cycle so the controller follows it. The producer flips afterwards.
             put(&self.buf, self.enq, Trb::link(self.buf.bus(), true), self.cycle);
             m.to_device(self.buf.cpu().wrapping_add(self.enq * TRB_BYTES), TRB_BYTES);
             #[cfg(not(feature = "canary-cycle"))]
@@ -76,7 +76,7 @@ impl ProducerRing {
         }
     }
 
-    /// Queue one TRB; the bus address it was written at.
+    /// Append one TRB. Returns the bus address it was written at.
     pub fn push<M: Memory>(&mut self, m: &M, t: Trb) -> u64 {
         let at = self.buf.bus_at(self.enq * TRB_BYTES);
         put(&self.buf, self.enq, t, self.cycle);
@@ -85,7 +85,7 @@ impl ProducerRing {
         at
     }
 
-    /// Queue a TD so the controller sees it all or not at all: the first cycle bit is written last. Returns the first and last bus addresses.
+    /// Append a TD the controller sees whole or not at all. The first cycle bit is written last. Returns the first and last bus addresses.
     pub fn push_td<M: Memory>(&mut self, m: &M, td: &[Trb]) -> (u64, u64) {
         debug_assert!(!td.is_empty() && td.len() <= Self::MAX_TD);
         let first_idx = self.enq;
@@ -94,7 +94,7 @@ impl ProducerRing {
         let mut last_at = first_at;
         for (i, t) in td.iter().enumerate() {
             if i == 0 {
-                // Written with the cycle the controller does not accept yet.
+                // Written with the cycle the controller is not accepting yet.
                 let at = self.buf.bus_at(self.enq * TRB_BYTES);
                 put(&self.buf, self.enq, *t, !self.cycle);
                 m.to_device(self.buf.cpu().wrapping_add(self.enq * TRB_BYTES), TRB_BYTES);
@@ -112,7 +112,7 @@ impl ProducerRing {
         (first_at, last_at)
     }
 
-    /// Empty the ring at its start, after Set TR Dequeue Pointer put the controller there.
+    /// Put the ring back at its start, after Set TR Dequeue Pointer has parked the controller there.
     pub fn reset<M: Memory>(&mut self, m: &M) {
         self.buf.zero();
         m.to_device(self.buf.cpu(), PAGE);
@@ -121,7 +121,7 @@ impl ProducerRing {
     }
 }
 
-/// The driver's side of the event ring (one segment).
+/// Event ring as the driver sees it. One segment.
 pub struct EventRing {
     buf: DmaBuf,
     deq: usize,
@@ -158,7 +158,7 @@ impl EventRing {
         Some(t)
     }
 
-    /// ERDP after a drain: the next TRB, with EHB set. The controller raises no interrupt while EHB is set.
+    /// ERDP after a drain: the next TRB, with EHB set. The controller raises no interrupt while EHB stays set.
     pub fn erdp(&self) -> u64 {
         let p = self.buf.bus_at(self.deq * TRB_BYTES);
         #[cfg(feature = "canary-erdp-ehb")]

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests for `crates/drivers/input/wire`: the event word and the screen
-//! region the kernel and the terminal server share.
+//! Host tests for the input event word and the screen region the kernel and the terminal server share.
 
 #[cfg(test)]
 mod tests {
@@ -71,8 +70,7 @@ mod tests {
         assert_eq!(o.ptr, Some((2, 1)));
         assert_eq!(o.sel, Some((4, 9)));
         assert_eq!(o.view_off, 0, "no scrollback to view");
-        // A pointer outside the screen draws nothing; a selection past the
-        // last cell is cut to it.
+        // A pointer outside the screen draws nothing. A selection past the last cell is cut to it.
         v.set_overlay(&Overlay { ptr: Some((6, 0)), sel: Some((0, 1000)), view_off: 0 });
         let o = p.overlay().expect("even");
         assert_eq!(o.ptr, None);
@@ -88,6 +86,17 @@ mod tests {
         assert_eq!(p.overlay(), None);
         m[word::OVL_SEQ] = 2;
         assert!(p.overlay().is_some());
+    }
+
+    #[test]
+    fn an_odd_sequence_is_recovered() {
+        let mut m = mem();
+        let (p, v) = pair(&mut m);
+        // A server that died mid-publication left the seqlock odd.
+        m[word::OVL_SEQ] = 1;
+        let o = Overlay { ptr: Some((0, 0)), ..Overlay::default() };
+        v.set_overlay(&o);
+        assert_eq!(p.overlay(), Some(o), "the replacement server's overlay is taken");
     }
 
     #[test]

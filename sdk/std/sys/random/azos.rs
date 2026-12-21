@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Random bytes are the kernel pool, through the `Entropy` interface the
-//! program's topology row grants (`HashMap`'s keys come from here).
+//! Standard-library randomness requires an `Entropy` grant on the program's topology row.
 
 pub fn fill_bytes(bytes: &mut [u8]) {
-    if !azos_stdrt::alloc::fill_entropy(bytes) {
-        panic!("no kernel entropy: the program's row needs the entropy capability and a seeded pool");
-    }
+    azos_stdrt::entropy::fill_bytes(bytes).expect("strong entropy unavailable for std::random");
+}
+
+pub fn hashmap_random_keys() -> (u64, u64) {
+    azos_stdrt::entropy::hashmap_random_keys().expect("strong entropy unavailable for HashMap keys")
 }

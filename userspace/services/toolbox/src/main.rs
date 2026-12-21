@@ -1,43 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `TOOLBOX.ELF`: the user shell's multicall tool image,
-//! dispatched on `argv[0]`.
-//!
-//! Its topology row grants, with Kconfig INSPECT, the kernel's introspection
-//! regions, the admin one behind the full task view (`inspect`, `ps`), and the
-//! read-only root directory; it reads and writes the fds the shell moved to it
-//! (`SYS_SPAWN_EX`), the console, and files it opens beneath that directory
-//! (`NODE_OPENAT`; `ls` still names its directory by
-//! path, `readdir` has no directory-relative form). A stop request ends its
-//! waits with `Interrupted`; it then exits 130.
-//!
-//! Applets: `args` (prints argv, the environment and the working directory),
-//! `beep` (a short tone: a playback stream of memory-object periods, `sound.rs`,
-//! through the audio server `AUDIOD.ELF` when the row holds its endpoint
-//! (Kconfig AUDIOD), else on the kernel's `sound.0`; Kconfig DRV_VIRTIO_SND),
-//! `cat`, `echo`, `false`, `fsck` (the check of a mounted volume, by hand: the
-//! kernel's `volume.<n>` endpoints, `fsck.rs`), `host` (the addresses of a name, from the stack's
-//! resolver), `input` (take the focus from the input server and watch the
-//! events it delivers; Kconfig `INPUTD`), `inspect` (the kernel's introspection tree: all of it, a
-//! subtree such as `metrics`, or `-j` for a Perfetto counter trace), `log`
-//! (the kernel log `logd` keeps in `KLOGn.TXT`, filtered), `ls`,
-//! `ntp` (how the SNTP client and the clock discipline stand), `ps` (the task
-//! list of the introspection tree), `sleep`, `spin` (computes forever without
-//! a syscall), `true`, `vm` (launch and end a guest: a client of `VMMD.ELF`'s
-//! `VmCtl`, through the name server; Kconfig HV), `wc`, `window` (put a window
-//! on the screen through the compositor; Kconfig `COMPOSITOR`), `yes`. `host` and `ntp`
-//! call the kernel's `net` endpoint (and `ntp` the `clock` one), which its row
-//! grants with `READ`.
+//! Inherited descriptors arrive from the shell at spawn. Opens use the row's read-only root grant.
+//! A stop request breaks a wait, and the tool exits 130.
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 use azos_libsys as sys;
 use sys::roles::Role;
 
-// The kernel log's wire, the source `logd` writes the files with: `log` reads
-// its text lines, so the ring half is unused here.
-#[allow(dead_code)]
+// `log` parses the text lines in here. The ring types go unused.
+#[expect(dead_code, reason = "The log applet shares the wire definitions for text parsing only")]
 #[path = "../../../../crates/drivers/console/src/klog/wire.rs"]
 mod wire;
 
@@ -56,8 +33,6 @@ mod window;
 
 const PATH_MAX: usize = azos_coreutils::path::PATH_MAX;
 
-/// Write all of `b` to `to`: its length, or the negative status the write
-/// failed with.
 fn put(to: Role, b: &[u8]) -> isize {
     match sys::roles::write_all(to, b) {
         Ok(()) => b.len() as isize,
@@ -79,7 +54,6 @@ fn put_num(to: Role, mut v: u64) {
     let _ = put(to, &d[i..]);
 }
 
-/// `v` in decimal at the start of `out`; the digits written (at most 20).
 fn fmt_num(mut v: u64, out: &mut [u8]) -> usize {
     let mut d = [0u8; 20];
     let mut i = d.len();
@@ -103,13 +77,11 @@ fn fail(what: &[u8], why: &[u8]) {
     let _ = put(Role::Log, b"\n");
 }
 
-/// The place this task was started at (`fs::here`), `/` without a directory.
+/// Where this task started (`fs::here`). `/` when it has no directory.
 fn place() -> &'static [u8] {
     sys::fs::here().map_or(b"/", |h| h.at)
 }
 
-/// `p` made absolute against the place this task was started at
-/// (`fs::here`), NUL-terminated: the path beneath its directory.
 fn absolute(p: &[u8], out: &mut [u8; PATH_MAX + 1]) -> Option<usize> {
     let path = azos_coreutils::path::PathBuf::resolve(place(), p).ok()?;
     let b = path.as_bytes();
@@ -118,7 +90,6 @@ fn absolute(p: &[u8], out: &mut [u8; PATH_MAX + 1]) -> Option<usize> {
     Some(b.len())
 }
 
-/// Copy what was lent as `In` to `Out`. Returns an exit code.
 fn copy_input() -> i32 {
     let mut b = [0u8; 1024];
     loop {
@@ -138,8 +109,6 @@ fn copy_input() -> i32 {
     }
 }
 
-/// Text for the console through a small buffer: `Inspector::render` writes a
-/// line at a time into a `core::fmt::Write`.
 struct Out {
     buf: [u8; 256],
     n: usize,
@@ -169,26 +138,24 @@ impl core::fmt::Write for Out {
 }
 
 
-/// Why the introspection tree could not be opened.
 enum ViewErr {
-    /// The row grants no public region, or the kernel has INSPECT off.
+    /// The row grants no public region, or the kernel was built with INSPECT off.
     Off,
-    /// The region is not a tree this build reads.
+    /// The mapped bytes are not a tree this build can read.
     Format,
 }
 
-/// The tree the row's regions hold: the public region, and the admin one when
-/// the row also holds the task view. After the two maps every read is a load.
+/// Map the public region, and the admin region when the row has one.
+/// Once mapped, later reads are ordinary loads.
 fn open_view() -> Result<azos_inspect_lib::Inspector<'static>, ViewErr> {
     let public = sys::inspect_map(azos_abi::cap::SHM_INSPECT_PUBLIC).map_err(|_| ViewErr::Off)?;
-    // The admin region is optional: a row without the task view has none.
+    // Optional. A row with no task view has no admin region.
     let admin = sys::inspect_map(azos_abi::cap::SHM_INSPECT_ADMIN).ok();
     // SAFETY: both spans are read-only mappings of the kernel's regions that
     // this task holds for its whole life; the library only loads from them.
     unsafe { azos_inspect_lib::Inspector::from_mapped(public, admin) }.map_err(|_| ViewErr::Format)
 }
 
-/// A decimal argument.
 fn parse_u64(a: &[u8]) -> Option<u64> {
     if a.is_empty() {
         return None;
@@ -203,13 +170,12 @@ fn parse_u64(a: &[u8]) -> Option<u64> {
     Some(v)
 }
 
-/// What `inspect` was asked for.
 struct InspectOpts {
-    /// `-j`: sample the counters and write a Perfetto trace.
+    /// `-j`: counters as a Perfetto trace.
     json: bool,
-    /// `-t MS`: how long to sample.
+    /// `-t`: how long to sample, in milliseconds.
     ms: u64,
-    /// `-p MS`: sampling period (0: the kernel's refresh period).
+    /// `-p`: sampling period. 0 means the kernel's refresh period.
     period_ms: u64,
     prefix: Option<&'static str>,
 }
@@ -238,17 +204,7 @@ fn inspect_opts() -> Option<InspectOpts> {
     Some(o)
 }
 
-/// `inspect [-j [-t MS] [-p MS]] [PREFIX]` (Kconfig INSPECT): the kernel's
-/// introspection tree. Bare, the whole tree, indented. With a PREFIX
-/// (`metrics`, `metrics/sched`), the leaves at or under it, one `path = value`
-/// a line. With `-j`, the `u64` leaves under PREFIX (default `metrics`)
-/// sampled for MS milliseconds (3000) every PERIOD (the kernel's refresh
-/// period, the fastest a value changes) and written as a Perfetto trace of
-/// counter tracks: redirect it to a file for `ui.perfetto.dev`.
-///
-/// The public region needs `MemObj inspect.public`; the admin one (the
-/// tasks' names and states) follows when the row also holds the task view.
-/// After the two maps every read is a load: no system call per value.
+/// A period of 0 follows the kernel refresh. The counters do not change any faster than that.
 fn inspect() -> i32 {
     let Some(opts) = inspect_opts() else {
         fail(b"inspect", b"usage: inspect [-j [-t MS] [-p MS]] [PREFIX]");
@@ -281,7 +237,6 @@ fn inspect() -> i32 {
     0
 }
 
-/// The leaves at or under `prefix`, one line each.
 fn inspect_prefix(view: &mut azos_inspect_lib::Inspector<'_>, prefix: &str, out: &mut Out) -> bool {
     use azos_inspect_lib::Value;
     let mut path = metrics_view::PathStack::new();
@@ -304,7 +259,6 @@ fn inspect_prefix(view: &mut azos_inspect_lib::Inspector<'_>, prefix: &str, out:
     ok && r.is_ok()
 }
 
-/// `inspect -j`: the Perfetto counter trace.
 fn inspect_trace(view: &mut azos_inspect_lib::Inspector<'_>, opts: &InspectOpts, out: &mut Out) -> bool {
     use azos_inspect_lib::Value;
     let prefix = opts.prefix.unwrap_or("metrics");
@@ -336,14 +290,8 @@ fn inspect_trace(view: &mut azos_inspect_lib::Inspector<'_>, opts: &InspectOpts,
     metrics_view::trace_end(out).is_ok()
 }
 
-/// `ps`: the live tasks, from the admin region of the introspection tree
-/// (`sched/tasks/<row>/{tid, name, state, priority, parent}`, read with loads,
-/// no system call per value): TID, parent, priority, state, name. The admin
-/// region is the full task view: a row without it (or a kernel without
-/// INSPECT) has no `ps`. The kernel writes a task's row where the task is made
-/// or exits, so the listing holds every task that existed when `ps` ran, `ps`
-/// among them, with no wait; the state and priority are as of the last
-/// refresh of the counters.
+/// Needs the admin region. Rows update on create and on exit, so this `ps` appears in its own listing.
+/// State and priority are whatever the last refresh stored.
 fn ps() -> i32 {
     if sys::argc() > 1 {
         fail(b"ps", b"takes no arguments");
@@ -373,8 +321,7 @@ fn ps() -> i32 {
         }
         let p = path.enter(info.depth, info.name.as_str());
         if p == "sched/tasks" {
-            // A walk that is retried starts again from the root: this
-            // directory is met once per attempt.
+            // A retried walk starts over at the root and enters this directory again.
             table.clear();
         }
         match v {
@@ -397,8 +344,6 @@ fn cat() -> i32 {
     if sys::argc() < 2 {
         return copy_input();
     }
-    // The directory every name is opened beneath: the one this task was
-    // placed in.
     let Ok(here) = sys::fs::here() else {
         fail(b"cat", b"no root directory granted");
         return 1;
@@ -502,10 +447,7 @@ fn wc() -> i32 {
             }
         }
     }
-    // One write for the whole line: the console keeps a ring-3 write whole
-    // (a kernel line is deferred while it lasts), not a line made of six. On
-    // aarch64 a reap marker landed between `1 2 ` and `8` (gate row
-    // `sh: pipeline`).
+    // One write, so kernel console output cannot split this line.
     let mut line = [0u8; 64];
     let mut n = 0usize;
     for (i, v) in [lines, words, bytes].into_iter().enumerate() {
@@ -544,7 +486,7 @@ fn args() -> i32 {
     0
 }
 
-/// A line built in memory and written whole.
+/// Built in memory, then written in one go.
 struct Line {
     b: [u8; 256],
     n: usize,
@@ -559,7 +501,6 @@ impl core::fmt::Write for Line {
     }
 }
 
-/// The kernel's `net` endpoint, or the reason there is none.
 fn net_endpoint(who: &[u8]) -> Option<sys::dev::NetClient<sys::dev::Ep>> {
     match sys::dev::lookup(sys::dev::key::NET, 0) {
         Some(ep) => Some(sys::dev::NetClient::new(sys::dev::Ep(ep))),
@@ -570,7 +511,6 @@ fn net_endpoint(who: &[u8]) -> Option<sys::dev::NetClient<sys::dev::Ep>> {
     }
 }
 
-/// Say why an op of the `net` interface answered `code`.
 fn net_failed(who: &[u8], code: u32) {
     let why: &[u8] = match code {
         sys::dev::outcome::DENIED => b"the net endpoint refused (rights or containment)",
@@ -581,7 +521,6 @@ fn net_failed(who: &[u8], code: u32) {
     fail(who, why);
 }
 
-/// `host NAME`: the A and the AAAA records of NAME.
 fn host() -> i32 {
     use azos_devif::net::{FAMILY_V4, FAMILY_V6};
     use sys::dev::NetCall;
@@ -607,7 +546,7 @@ fn host() -> i32 {
                 let _ = put(Role::Out, &l.b[..l.n]);
                 found = true;
             }
-            // No address of this family: ask for the other, say so at the end.
+            // No address in this family. Try the other, and only then say that nothing resolved.
             Err(sys::dev::outcome::NO_RESOURCE) => {}
             Err(code) => {
                 net_failed(b"host", code);
@@ -624,8 +563,6 @@ fn host() -> i32 {
     0
 }
 
-/// `fsck [-s] [VOLUME...]`: each volume checked by the kernel, one line
-/// each; the status is the worst (`fsck.rs`).
 fn fsck() -> i32 {
     use sys::dev::VolumeCall;
     const VOLUMES: u32 = sys::dev::volume::VOLUMES;
@@ -691,8 +628,6 @@ fn fsck() -> i32 {
     worst
 }
 
-/// `ntp`: the SNTP client's state and, when the row grants `clock`, the
-/// discipline's.
 fn ntp() -> i32 {
     use sys::dev::{ClockCall, NetCall};
     if sys::argc() != 1 {
@@ -762,12 +697,8 @@ fn sleep() -> i32 {
     0
 }
 
-/// `log [-n N] [-l LEVEL] [-m MODULE]` (Kconfig KLOG): the kernel log `logd`
-/// keeps, oldest line first. The last N lines that pass (default 20, 0 for
-/// all), at or below LEVEL (`e`, `w`, `i`, `d`, or 3 to 7; default all), from
-/// modules starting with MODULE. It reads the files `logd` writes
-/// (`KLOGn.TXT`, ordered by the serial each opens with) beneath the root
-/// directory; it holds no capability on the ring and no write access.
+/// Only the logd files under the granted root.
+/// `-n` defaults to 20, and 0 means every line. `-l` is e/w/i/d or 3–7 (default: all). `-m` is a module prefix.
 fn log() -> i32 {
     let (mut n, mut level, mut module) = (20u64, wire::LEVEL_DEBUG, &b""[..]);
     let mut i = 1;
@@ -794,7 +725,7 @@ fn log() -> i32 {
         fail(b"log", b"no root directory granted");
         return 1;
     };
-    // The files, oldest first: each opens with a line naming its serial.
+    // Each file's opening line carries a serial. That serial is the read order; slot numbers rotate.
     let mut files = [(0u64, 0u8); wire::FILE_SLOTS_MAX];
     let mut found = 0;
     for slot in 0..wire::FILE_SLOTS_MAX as u8 {
@@ -815,7 +746,6 @@ fn log() -> i32 {
         return 1;
     }
     let filter = log_view::Filter { max_level: level, module };
-    // Two passes: count what passes, then print the last N of it.
     let mut total = 0u64;
     for slot in log_view::reading_order(&mut files[..found]) {
         read_log_file(root, slot, &mut |text: &[u8]| {
@@ -851,7 +781,6 @@ fn log_usage() -> i32 {
     2
 }
 
-/// Feed the lines of log file `slot` to `f` until it returns false.
 fn read_log_file(root: sys::CapRef<'_, sys::targets::Dir>, slot: u8, f: &mut dyn FnMut(&[u8]) -> bool) {
     let name = wire::file_name(slot);
     let mut path = [0u8; 4 + wire::FILE_NAME_BYTES];
@@ -876,7 +805,7 @@ fn read_log_file(root: sys::CapRef<'_, sys::targets::Dir>, slot: u8, f: &mut dyn
 #[sys::main(panic_exit = 70)]
 fn main() -> i32 {
     let name = sys::arg(0).unwrap_or(b"");
-    // `argv[0]` may be a path: dispatch on its last component.
+    // The shell may pass a path in `argv[0]`. The command name is the last component.
     let base = name.rsplit(|&b| b == b'/').next().unwrap_or(name);
     let code = match base {
         b"args" => args(),

@@ -154,7 +154,7 @@ pub fn map_into(p: &ImagePages, user_pt: usize) -> Option<u32> {
                 );
             }
             if vmm::map(user_pt, va, page.as_usize(), perms).is_err() {
-                let _ = pmm::free_page(page);
+                pmm::free_page(page);
                 return None;
             }
         }
@@ -167,8 +167,8 @@ pub fn release(p: ImagePages) {
     for &[w, phys] in p.records() {
         let phys = phys as usize;
         if w & SHARED == 0 || cow_table::page_decref(phys) {
-            let _ = pmm::free_page(PhysAddr::new(phys));
+            pmm::free_page(PhysAddr::new(phys));
         }
     }
-    let _ = pmm::free_page(PhysAddr::new(p.meta));
+    pmm::free_page(PhysAddr::new(p.meta));
 }

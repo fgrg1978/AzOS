@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kill switch's edge-to-press path on the host: the controller model
-//! (`gpio_jh7110_irq_tests`' block, `gpio_k1_tests`' part are separate; this
-//! file keeps a minimal one of its own) raises its line on an edge, the
-//! handler's step (`Jh7110Irq::take`) acknowledges and masks, the task's step
-//! samples the level through `debounce::Switch` and unmasks. A press is the
-//! stop (`gate::latch_and_stop` in the kernel) and the record.
-//!
 //! The canary is the poll it replaced: one sample per 500 ms period, no edge.
-//! The same switch history must give the poll a press up to a period late,
-//! and the edge path a press at the edge's own handling.
+//! The same switch history gives the poll a press up to a period late, and the edge path a press at the edge.
 
 use super::debounce::{Step, Switch};
 use super::gpio_jh7110_irq::Jh7110Irq;
@@ -23,8 +15,7 @@ const PIN: u32 = 30;
 const WINDOW_US: Us = 5_000;
 const POLL_US: Us = 500_000;
 
-/// A one-word model of the JH7110 block: enough for one pin on both edges
-/// (the full model is `gpio_jh7110_irq_tests`').
+/// Enough of the JH7110 block for one pin on both edges.
 #[derive(Default)]
 struct Block {
     regs: std::collections::HashMap<usize, u32>,
@@ -70,9 +61,7 @@ impl Bus {
 
 azos_drvkit::model32!(Bus);
 
-/// The edge path: the changes of the pad at one instant are applied, then
-/// handled (the handler, then the woken task's sample); a release window also
-/// gets its deadline sample. Returns the times of the presses.
+/// Apply one instant's edges, then handle them. A release window is also sampled at its deadline. Returns press times.
 fn edge_path(history: &[(Us, bool)]) -> Vec<Us> {
     let block = Rc::new(RefCell::new(Block { level: true, ..Default::default() }));
     let irq = Jh7110Irq::new(Bus(block.clone()));
@@ -114,7 +103,6 @@ fn edge_path(history: &[(Us, bool)]) -> Vec<Us> {
     presses
 }
 
-/// The poll it replaced: the pad read once per period.
 fn old_poll(history: &[(Us, bool)], until: Us) -> Vec<Us> {
     let mut was_pressed = false;
     let mut presses = Vec::new();
@@ -154,8 +142,7 @@ fn the_edge_path_presses_at_the_edge() {
 fn canary_the_old_poll_presses_up_to_a_period_late() {
     let p = old_poll(ONE_PRESS, 4_000_000);
     assert_eq!(p.len(), 1);
-    // Discriminates: 300 ms after the edge, against the edge path's 0, and
-    // 1 ms is the target.
+    // 300 ms after the edge, against the edge path's 0. 1 ms is the target.
     assert!(p[0] - 1_200_000 > 1_000, "the poll's press is {} us after the edge", p[0] - 1_200_000);
 }
 
@@ -168,8 +155,7 @@ fn a_release_and_a_second_press_after_the_window_are_two_presses() {
 
 #[test]
 fn a_glitch_over_before_the_sample_is_not_a_press() {
-    // The pad dips and is back high before the handler's sample: the model
-    // applies both edges, and the sample after the second one reads high.
+    // Both edges share a timestamp, so the sample after the second one reads high.
     let block_history = [(2_000_000, false), (2_000_000, true)];
     assert_eq!(edge_path(&block_history), Vec::<Us>::new());
 }

@@ -23,7 +23,7 @@ is; it does not say how fast any of it is.
 The policy for what the kernel does on a trap is written once, over a common
 view of a saved frame, and shared by riscv64, aarch64 and x86_64.
 
-- `Frame` (in `kernel/src/trap/frame.rs`) is the decoded view of an ISA's trap
+- `Frame` (in `arch/api/src/frame.rs`) is the decoded view of an ISA's trap
   frame: which register is the syscall number, how the cause register
   classifies the trap (`TrapClass`: interrupt, syscall, page fault, other
   exception), whether a fault was a write.
@@ -43,7 +43,7 @@ view of a saved frame, and shared by riscv64, aarch64 and x86_64.
   tail) reappears under `kernel/src/entry/`, or if one of the four policy files
   names a kernel crate.
 
-The syscall flow (`enter` in `kernel/src/trap/syscall.rs`) runs in this order:
+The syscall flow (`enter` in `crates/core/syscall/src/trap/syscall.rs`) runs in this order:
 
 1. `probe`: a build-time hook that can answer a reserved number before anything
    else.
@@ -57,7 +57,7 @@ The syscall flow (`enter` in `kernel/src/trap/syscall.rs`) runs in this order:
    its translation reaches.
 4. The prologue (`prologue`): the entry tracepoint, the entry counted in the
    running Domain under the call's foundational case (`syscall_case`), and the
-   Domain's pledge mask, which refuses the call with `EACCES` before it runs.
+   Domain's pledge mask, which refuses the call (`Denied` for a native task) before it runs.
 5. The call itself. A native call may be answered from its number alone
    (`azos_syscall::syscall_register_only`: `SYS_GETPID`, `SYS_YIELD`), may take
    the IPC fast path when the lean entry selected it, or goes to the table. The
@@ -77,8 +77,8 @@ A call that returns more than one register uses `SyscallOut`
 `SYSCALL_OUT_REGS` words that the entry copies into the frame only when the
 handler marked it written.
 
-Source: `kernel/src/trap/mod.rs`, `kernel/src/trap/frame.rs`,
-`kernel/src/trap/syscall.rs`, `kernel/src/trap/kernel.rs`,
+Source: `kernel/src/trap/mod.rs`, `arch/api/src/frame.rs`,
+`crates/core/syscall/src/trap/syscall.rs`, `kernel/src/trap/kernel.rs`,
 `crates/core/syscall/src/dispatch.rs`, `crates/core/syscall/src/syscall_out.rs`,
 `tools/lint/trap_lint.py`, `tests/host/trap-tests`.
 
@@ -134,7 +134,7 @@ interrupted stack.
 Source: `kernel/src/entry/riscv64/asm/trap_entry.S`,
 `kernel/src/entry/aarch64/asm/trap_entry.S`,
 `kernel/src/entry/x86_64/asm/trap_entry.S`, `kernel/src/entry/*/trap.rs`,
-`crates/core/syscall/src/fastpath.rs`, `config/kernel/Kconfig.ipc`
+`crates/core/syscall/src/fastpath.rs`, `crates/core/ipc/Kconfig.ipc`
 (`SYSCALL_LEAN_ENTRY`, `IPC_FASTPATH`, `IPC_FASTPATH_RESUME`).
 
 ## 3. Time without a trap
@@ -365,7 +365,7 @@ Source: `crates/core/sched/src/asid.rs`, `arch/api/src/tlb_gen.rs`,
 `kernel/src/entry/riscv64/asm/context_switch.S`,
 `kernel/src/entry/aarch64/asm/context_switch.S`,
 `kernel/src/entry/x86_64/asm/context_switch.S`, `kernel/src/boot/early.rs`,
-`crates/core/mm/src/vmm.rs`, `config/kernel/Kconfig.mm` (`TLB_RETAIN`, `ASID_BITS`,
+`crates/core/mm/src/vmm.rs`, `crates/core/mm/Kconfig.mm` (`TLB_RETAIN`, `ASID_BITS`,
 `TLB_SPACE_MASK`, `TLB_ASID_SCOPED`, `RV_KERNEL_GLOBAL`).
 
 ## 8. Limits
@@ -387,6 +387,6 @@ Source: `crates/core/sched/src/asid.rs`, `arch/api/src/tlb_gen.rs`,
   `clock_gettime`, `io_uring` and its seccomp gap); the RISC-V Sstc extension and
   the SBI RFENCE extension.
 
-Source: `kernel/src/trap/syscall.rs`, `crates/core/syscall/src/fastpath.rs`,
+Source: `crates/core/syscall/src/trap/syscall.rs`, `crates/core/syscall/src/fastpath.rs`,
 `arch/riscv/src/irq/clint.rs`, `crates/core/ipc/src/io_ring.rs`,
 `crates/core/sched/src/asid.rs`.

@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The platform layer of `*-unknown-azos`: what `std` needs of the OS, as
-//! calls into `azos_stdrt` (crates/core/stdrt), which speaks the native ABI.
-//! There is no errno here: a native result is a negative code, and
-//! [`map_native_error`] gives it an `io::ErrorKind`.
+//! What `std` needs of `*-unknown-azos`, as calls into `azos_stdrt` (the native ABI).
+//! No errno here: a native result is a negative code, and [`map_native_error`] gives it an `io::ErrorKind`.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -12,8 +10,7 @@ pub mod os;
 
 use crate::io;
 
-// SAFETY: must be called only once during runtime initialization. The entry
-// (`_azos_entry` in azos_stdrt) has already read the startup block.
+// SAFETY: must be called only once during runtime initialization. The entry (`_azos_entry` in azos_stdrt) has already read the startup block.
 pub unsafe fn init(_argc: isize, _argv: *const *const u8, _sigpipe: u8) {}
 
 // SAFETY: must be called only once during runtime cleanup.
@@ -31,7 +28,6 @@ pub fn abort_internal() -> ! {
     core::intrinsics::abort();
 }
 
-/// The `io::ErrorKind` of a negative native result.
 pub(crate) fn map_native_error(code: isize) -> io::Error {
     use azos_stdrt::Status as S;
     use io::ErrorKind::*;

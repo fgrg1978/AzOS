@@ -1,67 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `LinkKey` interface: the companion link's static keys, for the one ring-3 task
-//! that speaks the link.
-//!
-//! The key lives in a reserved sector no USB host can address; the kernel
-//! reads it for the holder of `READ` on the kernel-hosted `linkkey` endpoint.
-//! The raw key is also the board's device seed (DICE root, the keystore's `boot`
-//! root), so it never leaves the kernel: the link needs two HKDF outputs of it,
-//! [`LinkKey::kernel_static`] and [`LinkKey::companion_static_pk`], and gets
-//! only those. A task that needs only an identity holds `READ` with an
-//! `OP_MASK` caveat that lists [`NODE_KEY_OPS`] and nothing else
-//! (`azos_caps::cap::caveat::OP_MASK`).
-//! One key per board, so the endpoint carries no resource. There is no write
-//! path: the key is provisioned at image-build time.
-//!
-//! The same endpoint also issues the node's DICE identity ([`LinkKey::node_key`]),
-//! as an op of its own: the Noise static key of the caller's own image. It also
-//! hands out the companion's pinned static key ([`LinkKey::companion_pk`]), the
-//! one datum of the signed topology the link client needs.
+//! The board key is also the DICE device seed, and it lives in a sector no USB host can address. The raw key never leaves the kernel.
+//! `READ` on `linkkey` returns public keys and Diffie-Hellman results only, never a private key. There is no write path. One key per board, so the endpoint carries no resource.
 
 use crate::outcome::Out;
 use azos_idl::azos_interface;
 
-/// The interface id (ASCII "LKEY").
+/// Interface id, ASCII "LKEY".
 pub const LINK_KEY_ID: u32 = 0x4C4B_4559;
-/// Words of the key: 32 bytes.
+/// Four little-endian words. 32 bytes.
 pub const KEY_WORDS: usize = 4;
-/// The `OP_MASK` of a holder that may call [`LinkKey::node_key`] and no other
-/// op: bit n is the op numbered n, counted from 1, so `node_key` (the second
-/// method of the trait) is bit 2. The host test `node_key_ops_name_node_key`
-/// holds the number to the generated op table.
-pub const NODE_KEY_OPS: u64 = 1 << 2;
+/// `OP_MASK` bit for [`LinkKey::node_dh`] only: bit 5, because ops are numbered from 1 and `node_dh` is op 5.
+pub const NODE_DH_OPS: u64 = 1 << 5;
 
-#[azos_interface(id = 0x4C4B_4559, level = 1)]
+/// Op numbers are explicit: 1 returned the link's static private key, 2 the node key and 4 the public key of the retired `Noise_XX` identity. None is reused, so a stale mask for them admits nothing.
+#[azos_interface(id = 0x4C4B_4559, level = 2)]
 pub trait LinkKey {
-    /// The robot's static X25519 private key for the companion link, as four
-    /// little-endian words: `azos_crypto::secure_channel::kernel_static_key` of
-    /// the board key, derived in the kernel. `NOT_READY` when the kernel holds
-    /// no key (absent, unprovisioned, or all zero): the same refusal to run in
-    /// plaintext the kernel's own link applies. Needs `READ`.
-    fn kernel_static(&mut self) -> Out<[u64; KEY_WORDS]>;
-
-    /// The static X25519 private key of the caller's node, as four
-    /// little-endian words: `HKDF(device seed, measurement of the caller's
-    /// Domain)` (`azos_crypto::dice`). The same image on the same board gets
-    /// the same key at every boot; another image gets another. `NOT_READY`
-    /// when the kernel holds no seed or the caller's Domain has no
-    /// measurement. Needs `READ`, like every op of the interface; a holder
-    /// that must not reach the link's keys has an `OP_MASK` of [`NODE_KEY_OPS`],
-    /// which admits this op and no other.
-    fn node_key(&mut self) -> Out<[u64; KEY_WORDS]>;
-
-    /// The companion's static X25519 PUBLIC key, as four little-endian words: the
-    /// `noise_pk` of the signed topology's `[peer.companion]` row, the key a
-    /// `Noise_IK` link toward the companion is pinned to. `NO_RESOURCE` when the
-    /// topology has no such row or the row pins no key (the link then runs
-    /// `Noise_XX`, authenticated by the link key). Public, but still `READ`:
-    /// the link client is the only task that has a use for it.
+    /// Companion X25519 public key, four little-endian words: `noise_pk` of `[peer.companion]`, the `Noise_IK` pin.
+    /// `NO_RESOURCE` if that row is missing or pins no key: the link then has no companion and does not start. Needs `READ`.
+    #[op = 3]
     fn companion_pk(&mut self) -> Out<[u64; KEY_WORDS]>;
 
-    /// The public key the `Noise_XX` companion must show, as four little-endian
-    /// words: the public half of `azos_crypto::secure_channel::companion_static_key`
-    /// of the board key, derived in the kernel (the private half is never given
-    /// out). `NOT_READY` when the kernel holds no key. Needs `READ`.
-    fn companion_static_pk(&mut self) -> Out<[u64; KEY_WORDS]>;
+    /// X25519 of `peer` with the key of the service bound to the caller's image digest. The key derives from the board's DICE secret and the row name, qualified by signer and package name for a packaged service. The base point gives its public half.
+    /// Every version of a service keeps this key across boots and updates; another service gets another. `NOT_READY` without a seed or a measurement, `DENIED` for a measurement bound to no row, `BAD_ARGUMENT` for a low-order `peer`. Needs `READ`. [`NODE_DH_OPS`] allows this op and no other.
+    #[op = 5]
+    fn node_dh(&mut self, peer: [u64; KEY_WORDS]) -> Out<[u64; KEY_WORDS]>;
+
+    /// X25519 of `peer` with the link's static private key (the board seed's `RobotStatic` key); the key stays in the kernel and the base point gives its public half, which the `Noise` handshake of the link shows.
+    /// `NOT_READY` if the board key is absent, `BAD_ARGUMENT` for a low-order `peer`. Needs `READ`.
+    #[op = 6]
+    fn link_dh(&mut self, peer: [u64; KEY_WORDS]) -> Out<[u64; KEY_WORDS]>;
+
+    /// Static Noise pin for this node in the installed signed topology. Needs READ.
+    #[op = 7]
+    fn peer_pk(&mut self, node: u32) -> Out<[u64; KEY_WORDS]>;
 }

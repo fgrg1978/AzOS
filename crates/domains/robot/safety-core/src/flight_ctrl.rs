@@ -1,30 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The flight controller task (Phase J+K).
+//! QuadX loop: sticks, failsafes, mixer, ESC outputs.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use azos_records::kprintln;
 
-/// Completed flight-control iterations, every path through the loop
-/// included (armed or not). For measurement: the RT7 rows read whether the
-/// loop kept its period across a contained kernel panic.
+/// Iterations finished, armed or not. A contained panic's period stays visible here.
 pub static FLIGHT_TICKS: AtomicU32 = AtomicU32::new(0);
 
-/// Read-only view of [`FLIGHT_TICKS`].
 #[inline]
 pub fn flight_ticks() -> u32 {
     FLIGHT_TICKS.load(Ordering::Relaxed)
 }
 
-/// The flight controller's own reaction to a CONTAINED kernel panic (Kconfig
-/// `PANIC_POLICY_CONTAIN`): the kernel parked the culprit and
-/// keeps running; this loop then flies `Land` for `PANIC_CONTAIN_LAND_MS`
-/// and disarms. Never a reset. Task-local state, polled once per tick.
+/// `PANIC_POLICY_CONTAIN`: hold `Land` for `PANIC_CONTAIN_LAND_MS`, then disarm. No reset.
 struct ContainedPanicLanding {
-    /// `panic_policy::contained_count()` already acted on.
+    /// Last `contained_count()` this task has handled.
     seen: u32,
-    /// `timebase::now()` when the Land started; `None` when not landing.
+    /// Tick time when Land began. `None` if not landing.
     since: Option<u64>,
 }
 
@@ -36,9 +30,7 @@ impl ContainedPanicLanding {
         Self { seen: azos_common::panic_policy::contained_count(), since: None }
     }
 
-    /// One tick. Runs before the armed / e-stop early exits, so a landing
-    /// in progress is finished (or abandoned, if something else disarmed)
-    /// whatever else this tick does.
+    /// Runs before the armed and e-stop exits, so a landing ends or is abandoned here.
     fn tick(&mut self, now: u64) {
         use azos_flight::{flight_disarm, flight_mode, is_armed, set_flight_mode, FlightMode};
         if !azos_limits::PANIC_POLICY_CONTAIN {
@@ -59,7 +51,6 @@ impl ContainedPanicLanding {
         }
         let Some(t0) = self.since else { return };
         if !is_armed() {
-            // Disarmed by something else meanwhile (a failsafe, the shell).
             azos_records::kerr!("[FLIGHT] contained kernel panic: disarmed during Land");
             self.since = None;
         } else if now.wrapping_sub(t0) >= Self::LAND_TICKS {
@@ -69,17 +60,14 @@ impl ContainedPanicLanding {
             azos_robot_drivers::esc::esc_disarm();
             self.since = None;
         } else if flight_mode() != FlightMode::Land {
-            // The landing is sticky: no mode change ends it early.
+            // Land stays put. A mode change does not cut it short.
             set_flight_mode(FlightMode::Land);
         }
     }
 }
 
-/// The flight's Disarm failsafe, `asserted` on every pass that asks for it:
-/// disarm and cut the ESCs each time, and latch the stop on the failsafe's edge
-/// (`Held::FlightFailsafe`) so the next arm needs the operator, with the reason
-/// on record (a ring record, not a durable one: the flight loop is hard
-/// real-time). A pass that asks for none clears the edge.
+/// While `asserted`, disarm, cut the ESCs, and latch `Held::FlightFailsafe` on that edge. Drop the edge when it clears.
+/// The reason goes to the ring. This loop is hard real-time and cannot wait on a durable write.
 fn failsafe_disarm(asserted: bool) {
     use azos_actuation::estop::Held;
     if asserted {
@@ -92,29 +80,16 @@ fn failsafe_disarm(asserted: bool) {
     }
 }
 
-/// Phase J+K: flight controller task.
-///
-/// Reads attitude, RC/target, runs cascaded PID, computes mixer output,
-/// and drives ESC channels.  Checks failsafes each iteration.
-///
-/// runs at a nominal 1 kHz on a timer block, not at yield speed.
-/// The loop already computes `dt_us` from real CLINT time precisely because
-/// its iteration rate was never a constant; sleeping between ticks changes
-/// only how often it samples, not any control mathematics. See
-/// `RT_MOTOR_TICK_INTERVAL` for the tick-grid quantisation note.
+/// Wakes on a 1 kHz timer. `dt_us` is still clock time, so the sleep only sets the sample rate.
 pub fn flight_control_task(_: usize) {
-    /// `CH_RC_INPUT`'s one publisher. A static, not a local: a transactional
-    /// restart re-enters this function at its entry without unwinding, so a
-    /// local handle would never be dropped and the channel would refuse the
-    /// second one. The lock is never contended (one task).
+    /// Sole publisher for `CH_RC_INPUT`. Static: a transactional restart re-enters without dropping locals, and the channel refuses a second handle.
     static RC_TX: azos_sync::SpinLock<Option<azos_channel::Publisher<'static, RcInput>>> =
         azos_sync::SpinLock::new(None);
 
     use azos_flight::*;
     use azos_ahrs::{CH_ATTITUDE, CH_IMU};
 
-    /// Nominal flight-control period: 1 kHz (the documented upper design
-    /// rate; the tickless grid bounds the effective rate below it).
+    /// Design rate, 1 kHz. The tickless grid wakes slower than this.
     const FLIGHT_TICK_INTERVAL: u64 = azos_time::TIMER_FREQ / 1000;
     #[inline]
     fn flight_tick_sleep() {
@@ -137,19 +112,13 @@ pub fn flight_control_task(_: usize) {
         let dt_us = (dt_ticks * 1_000_000 / azos_time::TIMER_FREQ) as u32;
         last_time = now;
 
-        // Skip unreasonable dt.
         if dt_us == 0 || dt_us > 1_000_000 {
             flight_tick_sleep();
             continue;
         }
 
-        // Read RC input and publish to channel.
         if let Some((channels, failsafe)) = azos_robot_drivers::rc::rc_read() {
-            // A failsafe frame is the receiver reporting it has LOST the
-            // transmitter. Publishing it refreshed the channel, so the age
-            // `check_failsafe` measures never grew and `FailsafeAction::RTL`
-            // could not fire — while the sticks in that same frame were what
-            // `Stabilize` flew on. See `rc_frame_is_fresh_input`.
+            // A failsafe frame is a lost link. Publishing it would refresh the age, so RTL would not fire and Stabilize would fly those sticks.
             if rc_frame_is_fresh_input(failsafe) {
                 let rc = RcInput {
                     channels,
@@ -164,9 +133,8 @@ pub fn flight_control_task(_: usize) {
         }
 
         if !is_armed() {
-            // A request from a flight that is over does not land the next one.
+            // Drop a handoff left over from the flight that just ended.
             azos_behavior::link_watch::flight_handoff_clear();
-            // Not armed — ensure ESC outputs are zero.
             for i in 0..4u8 {
                 azos_robot_drivers::esc::esc_set_throttle(i, 0);
             }
@@ -174,16 +142,7 @@ pub fn flight_control_task(_: usize) {
             continue;
         }
 
-        // The e-stop latch reaches every
-        // OTHER actuator through `motor_envelope`'s `estop_is_active()`
-        // check, but this loop had none — `flight_arm()`/`esc_arm()` could
-        // (and still can, from the shell) re-energise while the latch
-        // holds, and this loop would keep computing and applying mixer
-        // output regardless of `ARMED`. Checked every tick, not just once
-        // at arm time: the latch can engage AFTER this task is already
-        // running armed. `azos_behavior` is already a real dependency
-        // of this crate (`boot_latch.rs`, `actuation.rs`), so this reads
-        // the SAME state `motor_envelope` reads — not a second copy of it.
+        // The latch can close after arm, and `flight_arm` can power the ESCs again while it holds. Same `estop_is_active` the envelope reads.
         if azos_behavior::safety::estop_is_active() {
             for i in 0..4u8 {
                 azos_robot_drivers::esc::esc_set_throttle(i, 0);
@@ -192,22 +151,13 @@ pub fn flight_control_task(_: usize) {
             continue;
         }
 
-        // Check failsafes.
-        // `age_us`, not `age(now) * 1_000_000`. `age` returns `u64::MAX` for a
-        // channel nobody has published to, and this kernel has
-        // `overflow-checks = true` with `panic = "abort"` — so that multiply
-        // was a board reset, reachable on real hardware and invisible here:
-        // `CH_RC_INPUT` is published only when `rc_read()` returns `Some`, and
-        // `RcMode::Sbus` fails closed and returns `None`. See
-        // `Channel::age_us`.
+        // Until the first publish, `age` is `u64::MAX`. `overflow-checks` aborts on `age * 1_000_000`.
+        // `CH_RC_INPUT` is published only when `rc_read` returns `Some`. `RcMode::Sbus` returns `None`.
         let att_age = CH_ATTITUDE.age_us(now, azos_time::TIMER_FREQ);
         let rc_age = CH_RC_INPUT.age_us(now, azos_time::TIMER_FREQ);
-        // Server age: use flight target channel.
         let srv_age = CH_FLIGHT_TARGET.age_us(now, azos_time::TIMER_FREQ);
 
-        // A lost companion link hands a server-driven flight to the failsafe:
-        // hold, then land. The motors keep running; only the ground or an
-        // e-stop cuts them.
+        // A lost companion link holds a server-driven flight, then lands it. Motors stay up until the ground or an e-stop.
         let held = azos_behavior::link_watch::flight_handoff_since().map(|t| now.wrapping_sub(t));
         let server_driven = matches!(flight_mode(), FlightMode::Auto | FlightMode::PosHold);
         let fs = flight_failsafe(att_age, rc_age, srv_age, server_driven, held, azos_time::TIMER_FREQ);
@@ -238,19 +188,16 @@ pub fn flight_control_task(_: usize) {
             FailsafeAction::None => {}
         }
 
-        // Get flight target (from RC or server depending on mode).
         let target = match flight_mode() {
             FlightMode::Manual | FlightMode::Stabilize | FlightMode::AltHold => {
-                // RC-driven.
                 let rc = CH_RC_INPUT.read().val;
                 rc_to_target(&rc)
             }
             FlightMode::Auto | FlightMode::PosHold => {
-                // Server-driven (or last published target).
                 CH_FLIGHT_TARGET.read().val
             }
             FlightMode::RTL | FlightMode::Land => {
-                // Auto-generated: level, descend slowly.
+                // Level attitude. Land holds a lower throttle than RTL.
                 FlightTarget {
                     roll_cdeg: 0,
                     pitch_cdeg: 0,
@@ -264,11 +211,9 @@ pub fn flight_control_task(_: usize) {
             }
         };
 
-        // Read attitude and gyro.
         let att = CH_ATTITUDE.read().val;
         let imu = CH_IMU.read().val;
 
-        // Cascaded PID per axis.
         let roll_corr = pid.update_axis(
             target.roll_cdeg - att.roll_cdeg,
             imu.gyro_mdps[0],
@@ -277,18 +222,14 @@ pub fn flight_control_task(_: usize) {
             target.pitch_cdeg - att.pitch_cdeg,
             imu.gyro_mdps[1],
             1, dt_us);
-        // Yaw: in Manual/Stabilize, use rate control directly.
         let yaw_corr = pid.rate_pid[2].update(
             (target.yaw_rate_mdps as i64 - imu.gyro_mdps[2] as i64)
                 .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
             dt_us);
 
-        // Compute mixer output.
         let mix = mixer_compute(frame, target.throttle as i32, roll_corr, pitch_corr, yaw_corr);
 
-        // Apply to ESCs. A throttle that did not land (a wheel's channel, a
-        // refusal by the effect gate) is a failure of the output stage: the
-        // flight does not go on with motors it cannot set.
+        // An ESC that refused its throttle (wheel channel, or the effect gate) means this tick cannot command that motor.
         let refused = (0..mix.count as u8).find(|&i| !azos_robot_drivers::esc::esc_set_throttle(i, mix.motors[i as usize]));
         if let Some(i) = refused {
             azos_records::kerr!("[FLIGHT] FAILSAFE: ESC {} refused its throttle, Disarm", i);

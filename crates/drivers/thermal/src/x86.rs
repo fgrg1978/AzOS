@@ -2,42 +2,39 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! x86_64 OPP actuator and RAPL package-energy meter.
 //!
-//! Temperature is [`crate::x86_sensor`]. This half is the `A` of
-//! [`crate::sensor::Joined`]. Which interface the CPU has comes from
-//! `azos_arch::cpu::pstate::probe` (CPUID, vendor, model, and never a
-//! hypervisor). The kernel passes a [`Platform`]: a local `rdmsr`, or a
-//! function-call IPI onto another CPU. Host tests run the same arithmetic
-//! on a fake CPU.
+//! Temperature is [`crate::x86_sensor`]. This is the actuator half of
+//! [`crate::sensor::Joined`]. The interface comes from
+//! `azos_arch::cpu::pstate::probe` (CPUID, vendor, model; never a hypervisor).
+//! The kernel passes a [`Platform`]: a local `rdmsr`, or a function-call IPI
+//! onto another CPU. Host tests use the same arithmetic on a fake CPU.
 //!
-//! Each logical CPU gets its own min and max performance level (Intel
-//! `IA32_HWP_REQUEST`, AMD `MSR_AMD_CPPC_REQ`). A performance core and an
-//! efficiency core do not share a scale, so the level comes from that CPU's
-//! own capabilities register. HWP is turned on through `IA32_PM_ENABLE`,
-//! which sticks until reset, or CPPC is enabled, before that read. The
-//! manuals require the enable first. A capabilities word of zero means
-//! firmware kept control, and that CPU is refused.
+//! Each logical CPU has its own min and max (Intel `IA32_HWP_REQUEST`, AMD
+//! `MSR_AMD_CPPC_REQ`). A performance core and an efficiency core do not share
+//! a scale, so the level comes from that CPU's capabilities register. HWP is
+//! turned on through `IA32_PM_ENABLE`, which sticks until reset, or CPPC is
+//! enabled, before that read. The manuals require the enable first. A
+//! capabilities word of zero means firmware kept control, and that CPU is
+//! refused.
 //!
 //! Frequency maps linearly from the domain's slowest and fastest OPP onto
-//! `[lowest, highest]`, rounded up, so the level is never under the OPP the
-//! deadline floor was expressed as. The fastest OPP opens the whole range
-//! and sets the desired level to 0, which lets the hardware choose. That is
-//! the state from before anything here ran, and it is what [`boot_khz`]
-//! restores. Any other OPP pins min and max to the same level. The write is
-//! read back. A CPU that did not keep it (package control, a locked
-//! register) is refused. Energy-performance preference and the activity
-//! window stay as firmware set them.
+//! `[lowest, highest]`, rounded up, so the level never sits under the OPP the
+//! deadline floor was expressed as. The fastest OPP opens the whole range and
+//! sets the desired level to 0, which lets the hardware choose. That is the
+//! state from before anything here ran, and what [`boot_khz`] restores. Any
+//! other OPP pins min and max to the same level. The write is read back. A
+//! CPU that did not keep it (package control, a locked register) is refused.
+//! Energy-performance preference and the activity window stay as firmware set
+//! them.
 //!
-//! `azos_energy::thermal::Thermal::limit` has already applied the heat cap
-//! and the real-time and safety floors, so [`OppActuator::set_opp`] only
-//! ever sees an OPP at or above the floor, inside `[lowest, highest]`.
-//! [`Perf::None`] refuses every request ([`ActuateError::Unsupported`]) and
-//! the runtime raises the degrade level.
+//! [`Thermal::limit`](azos_energy::thermal::Thermal::limit) has already applied
+//! the heat cap and the floors, so [`OppActuator::set_opp`] only sees an OPP
+//! at or above the floor. [`Perf::None`] refuses every request and the runtime
+//! raises the degrade level.
 //!
 //! [`X86Pstate::energy`] reads the package energy counter, a 32-bit count of
 //! `1 / 2^ESU` joules (`ESU` in bits 12:8 of the power-unit MSR), and folds
 //! wraps into a microjoule total. The thermal task samples it once a tick.
-//! The total and the mean power of the last interval show up under
-//! `thermal/` in the introspection tree.
+//! The total and the last interval's mean power are what `thermal/` publishes.
 
 use azos_energy::model::{EnergyModel, Opp, MAX_DOMAINS, MAX_MODEL_CPUS};
 use azos_energy::opp::{ActuateError, OppActuator};
@@ -65,9 +62,9 @@ pub const MSR_AMD_CPPC_REQ: u32 = 0xC001_02B3;
 
 /// MSRs a function-call IPI may touch on another CPU.
 ///
-/// Only the actuator's registers. The IPI handler runs in interrupt context
-/// on a CPU that did not ask for the access. The meter's registers are
-/// package-wide and are read on the CPU that runs the tick.
+/// Actuator registers only. The handler runs in interrupt context on a CPU
+/// that did not ask. The energy counters are package-wide and are read on
+/// the CPU that runs the tick.
 pub const fn is_remote_msr(msr: u32) -> bool {
     matches!(
         msr,
@@ -163,11 +160,11 @@ impl PerfRange {
     }
 }
 
-/// `IA32_HWP_REQUEST` with minimum and maximum set and the desired level left at zero, so the hardware chooses between them.
+/// `IA32_HWP_REQUEST` with min and max set. Desired stays 0, so the hardware picks between them.
 ///
-/// Energy-performance preference and the activity window stay as `cur` has
-/// them. Package control (bit 42) is cleared. With it set the CPU follows
-/// the package register and ignores this one.
+/// Preference and the activity window stay as `cur` has them. Package control
+/// (bit 42) is cleared. With it set the CPU follows the package register and
+/// ignores this one.
 pub const fn hwp_request(cur: u64, min: u8, max: u8) -> u64 {
     const KEEP: u64 = !(0x00FF_FFFF | 1 << 42);
     cur & KEEP | min as u64 | (max as u64) << 8
@@ -179,8 +176,7 @@ pub const fn cppc_request(cur: u64, min: u8, max: u8) -> u64 {
     cur & KEEP | max as u64 | (min as u64) << 8
 }
 
-/// Low 16 bits of a request, where min and max live on both HWP and CPPC
-/// (the two pack them in opposite order). The read-back compares only this.
+/// Low 16 bits, where min and max live. HWP and CPPC pack them in opposite order, so the read-back compares only this.
 const fn request_window(v: u64) -> u16 {
     v as u16
 }
@@ -188,9 +184,9 @@ const fn request_window(v: u64) -> u16 {
 /// Turn on level control for `cpu` and read its capabilities.
 ///
 /// HWP's enable sticks until reset. CPPC's enable is the OS's to set.
-/// `Refused` if the enable does not stay on, or the register is not a
-/// capability. A CPU that did not answer is `Fault`, and may answer on a
-/// later tick. The scheduler reads core capacity from `highest` of the same range.
+/// `Refused` if the enable does not stay on, or the word is not a capability.
+/// A CPU that did not answer is `Fault`, and may answer on a later tick.
+/// The scheduler reads core capacity from `highest` of the same range.
 pub fn read_range<P: Platform>(p: &mut P, cpu: usize, perf: Perf) -> Result<PerfRange, ActuateError> {
     let (enable, caps, from): (u32, u32, fn(u64) -> Option<PerfRange>) = match perf {
         Perf::Hwp => (IA32_PM_ENABLE, IA32_HWP_CAPABILITIES, PerfRange::from_hwp),
@@ -215,10 +211,9 @@ pub fn read_range<P: Platform>(p: &mut P, cpu: usize, perf: Perf) -> Result<Perf
 /// Firmware leaves the whole range open. HWP and CPPC both reset to the
 /// hardware choosing between lowest and highest, which is the domain's
 /// fastest OPP, and the point a lifted cap returns to. Neither request
-/// register can be read to check that before the enable bit is set
-/// (`IA32_HWP_REQUEST` raises #GP until `IA32_PM_ENABLE`), so the fastest
-/// OPP is an assumption. A CPU with no level interface has no clock this
-/// framework can name.
+/// register can be read before the enable bit is set (`IA32_HWP_REQUEST`
+/// raises `#GP` until `IA32_PM_ENABLE`), so the fastest OPP is an assumption.
+/// A CPU with no level interface has no clock this framework can name.
 pub fn boot_khz(hw: Hw, model: &EnergyModel, domain: usize) -> Option<u32> {
     if hw.perf == Perf::None {
         return None;
@@ -245,9 +240,9 @@ pub struct Energy {
 }
 
 impl Rapl {
-    /// Counter whose energy unit is bits 12:8 of `unit` (`1 / 2^ESU` joules) and whose first reading is `first`.
+    /// Counter whose energy unit is bits 12:8 of `unit` (`1 / 2^ESU` joules), first reading `first`.
     ///
-    /// `None` for an `ESU` of 0. No part ships that, so a zero there means the register was not a power unit.
+    /// `None` when `ESU` is 0. No part ships that, so a zero means the register was not a power unit.
     pub const fn new(unit: u64, first: u32) -> Option<Self> {
         let esu = ((unit >> 8) & 0x1F) as u8;
         if esu == 0 { None } else { Some(Self { esu, last: first, counts: 0 }) }
@@ -255,7 +250,7 @@ impl Rapl {
 
     /// Fold in `raw`, taken `dt_ms` after the previous sample.
     ///
-    /// One wrap per interval is the assumption. At the power a package draws, the counter takes hours to wrap.
+    /// One wrap per interval. At the power a package draws, the counter takes hours to wrap.
     pub fn sample(&mut self, raw: u32, dt_ms: u64) -> Energy {
         let d = raw.wrapping_sub(self.last);
         self.last = raw;
@@ -272,7 +267,6 @@ const NO_ANSWER: i32 = -110;
 /// What is known so far about one CPU's level request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CpuPerf {
-    /// Not looked at yet.
     Unprobed,
     /// Enabled, with this range.
     Ready(PerfRange),
@@ -299,7 +293,7 @@ pub struct X86Pstate {
 }
 
 impl X86Pstate {
-    /// State for `model`'s domains. Per-CPU ranges are filled in on the first request that needs them.
+    /// Domains from `model`. Per-CPU ranges wait for the first request that needs them.
     pub fn new(hw: Hw, model: &EnergyModel) -> Self {
         let mut dom_cpus = [0; MAX_DOMAINS];
         let mut dom_khz = [(0, 0); MAX_DOMAINS];
@@ -332,7 +326,7 @@ impl X86Pstate {
         Actuator { state: self, platform }
     }
 
-    /// Last sample [`Self::energy`] stored.
+    /// Cached package sample. Zero until the first successful read.
     pub fn last_energy(&self) -> Energy {
         self.energy
     }
@@ -348,7 +342,7 @@ impl X86Pstate {
     /// Sample the package counter at `now_ms`.
     ///
     /// The first call reads the unit and the first count. A part with no
-    /// counter, or whose registers do not read, is not looked at again.
+    /// counter, or whose registers do not read, is not asked again.
     pub fn energy<P: Platform>(&mut self, p: &mut P, now_ms: u64) -> Option<Energy> {
         let (unit_msr, status_msr) = match self.hw.meter {
             Meter::None => return None,
@@ -454,9 +448,9 @@ impl<P: Platform> OppActuator for Actuator<'_, P> {
                 }
             }
         }
-        // Every online CPU in the domain has to take the request. A partial
-        // move is a failure, and the runtime raises the level. The next
-        // request starts from each CPU's read-back.
+        // Every online CPU has to take the request. A partial move fails and
+        // the runtime raises the level. The next try starts from each CPU's
+        // read-back.
         match (first_err, done) {
             (None, 0) => Err(ActuateError::Refused),
             (None, _) => Ok(()),

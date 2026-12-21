@@ -89,6 +89,11 @@ mod cap_store_tests {
     }
 
 
+    mod lease {
+        include!("lease.rs");
+    }
+
+
 
     #[test]
     fn a_domain_is_charged_for_its_capability_table_once_when_it_claims_it() {
@@ -1730,6 +1735,37 @@ mod cap_store_tests {
         assert!(!cap_store::mark_weak(0), "no task, no mark");
     }
 
+    /// The weak bit travels with the warrant, not with the table: a kernel copy
+    /// or move out of a shadow table lands weak in a strong one.
+    #[test]
+    fn a_shadow_tables_capability_stays_weak_in_a_strong_table() {
+        let _g = wguard();
+        let (a, b, c) = (wtask(44), wtask(45), wtask(46));
+        assert!(cap_store::mark_weak(a.tid), "an empty shadow table is always marked");
+        let held = root(&a, CapPerms::ALL, 5);
+        assert_eq!(cap_store::get(a.tid, ch(held), CapPerms::READ), Ok(5));
+        assert_eq!(cap_store::get(a.tid, ch(held), CapPerms::WRITE), Err(CapError::MissingPerms));
+        assert_eq!(dup(&a, &b, held), Err(CapError::MissingPerms), "a weak slot has no TRANSFER");
+
+        let kmove = |from: &Task, to: &Task, x: CapXfer| {
+            let mut out = [CapHandle(0); 1];
+            cap_store::move_kernel(from.tid, to.tid, &[x], &mut out).map(|_| out[0])
+        };
+        let regain = CapXfer { rights: Some(CapPerms::RW), ..CapXfer::new(held, true) };
+        assert_eq!(kmove(&a, &b, regain), Err(CapError::MissingPerms), "a copy cannot ask for WRITE back");
+        let read_only = |t: &Task, h: CapHandle| {
+            assert!(warrant(t, h).is_weak(), "tid {} holds a strong copy", t.tid);
+            assert_eq!(cap_store::get(t.tid, ch(h), CapPerms::READ), Ok(5));
+            assert_eq!(cap_store::get(t.tid, ch(h), CapPerms::WRITE), Err(CapError::MissingPerms));
+        };
+        let copy = kmove(&a, &b, CapXfer::new(held, true)).unwrap();
+        read_only(&b, copy);
+        let mine = root(&b, CapPerms::RW, 6);
+        assert_eq!(cap_store::get(b.tid, ch(mine), CapPerms::WRITE), Ok(6), "the strong table's own slot is untouched");
+        let moved = kmove(&b, &c, CapXfer::new(copy, false)).unwrap();
+        read_only(&c, moved);
+    }
+
     /// The revoke event carries the permissions as granted. `peek_raw` carries the masked ones.
     #[test]
     fn a_weak_slot_is_released_as_the_right_it_was_granted() {
@@ -1833,7 +1869,7 @@ mod cap_store_tests {
 }
 
 /// aarch64 runs `cmp`/`sbc`/`csdb`. The masked index is the index in bounds and 0 past it.
-/// `sbc {m}, xzr, xzr` replaced by `mov {m}, #-1` fails `the_mask_is_zero_out_of_bounds`.
+/// `sbc {m}, xzr, xzr` replaced by `mov {m}, #-1` fails `mask_zero_out_of_bounds`.
 #[cfg(test)]
 mod nospec_tests {
     use azos_limits::nospec::{array_index_nospec, get, mask, ENABLED};
@@ -1849,7 +1885,7 @@ mod nospec_tests {
     }
 
     #[test]
-    fn the_mask_is_zero_out_of_bounds() {
+    fn mask_zero_out_of_bounds() {
         for size in [1usize, 2, 7, 64, 256, 611] {
             for index in [size, size + 1, 511, usize::MAX / 2, usize::MAX] {
                 if index < size { continue; }
@@ -1862,7 +1898,7 @@ mod nospec_tests {
     }
 
     #[test]
-    fn get_answers_what_slice_get_answers() {
+    fn get_matches_slice_get() {
         let t = [10u32, 11, 12];
         for i in (0..8).chain([usize::MAX / 2, usize::MAX]) {
             assert_eq!(get(&t, i), t.get(i), "{i}");
@@ -1870,7 +1906,7 @@ mod nospec_tests {
     }
 
     #[test]
-    fn a_slot_index_past_the_table_is_stale() {
+    fn outside_table_slot_is_stale() {
         use crate::cap::{targets::Socket, Cap, CapError, CapTable, MAX_CAPS_PER_TASK};
         use azos_abi::cap::{CapHandle, CapPerms, ty};
         let t = CapTable::empty();

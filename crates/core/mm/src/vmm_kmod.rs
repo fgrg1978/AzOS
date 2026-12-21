@@ -31,7 +31,7 @@ pub fn kmod_pool_init(bytes: usize) -> Option<(usize, usize)> {
             })
         });
     if !ok {
-        let _ = pmm::free_run(pa, pages);
+        pmm::free_run(pa, pages);
         return None;
     }
     ARCH.flush_tlb_all();

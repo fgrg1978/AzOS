@@ -62,7 +62,6 @@ fn an_avail_index_ahead_of_the_queue_is_refused() {
     let mut ram = Ram::new();
     let q = Queue::new(0, 8);
     let mut v = vq(&q);
-    // The driver claims 9 entries on a queue of 8.
     ram.write(q.avail + 2, &9u16.to_le_bytes()).unwrap();
     assert_eq!(v.pop(&ram).unwrap_err(), VqError::Overrun);
 }
@@ -123,8 +122,7 @@ fn indirect_descriptors_and_a_readable_after_a_writable_are_refused() {
     assert_eq!(v.pop(&ram).unwrap_err(), VqError::Order);
 }
 
-/// The guest-chosen address and length are range-checked before any model
-/// touches them, and a sum that wraps is outside RAM, not inside it.
+/// A wrapping `addr + len` is outside RAM, not inside it.
 #[test]
 fn a_descriptor_outside_ram_is_refused_before_it_is_touched() {
     for (addr, len) in [

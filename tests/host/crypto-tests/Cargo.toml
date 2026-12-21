@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
-description = "Host-side tests for azos_crypto: published known answers (FIPS 180-4, RFC 4231/5869/8439/3686/7748/8032, FIPS 197) for every primitive through its API, the SHA-256 backend paths, Noise, the keystore, the DRBG and the stack scrub after HMAC/HKDF. Excluded from workspace."
+description = "Host-side tests for azos_crypto: published known answers (FIPS 180-4, RFC 4231/5869/8439/3686/7748/8032/5903, FIPS 197) for every primitive through its API, the SHA-256 backend paths, Noise, the keystore, the DRBG and the stack scrub after HMAC/HKDF. Excluded from workspace."
 
 # Run with:  cd tests/host/crypto-tests && cargo test
 # Same nightly-build-std workaround as the other *-tests crates —
@@ -12,12 +12,23 @@ description = "Host-side tests for azos_crypto: published known answers (FIPS 18
 
 [dependencies]
 azos_crypto = { path = "../../../crates/core/crypto" }
+azos_crng = { path = "../../../crates/core/crypto/crng" }
+azos_ecdh = { path = "../../../crates/core/crypto/ecdh" }
 
 [features]
 # The stack-scrub canary (tests/stack_scrub.rs).
 canary-no-stack-scrub = ["azos_crypto/canary-no-stack-scrub"]
 # The ring-3 feed canary (`a_mix_only_feed_leaves_an_unseeded_pool_unseeded`).
 ring3-feed-credit-canary = ["azos_crypto/ring3-feed-credit-canary"]
+# The `fill_any` canaries (rng_tests).
+fill-any-canary-claims-seeded = ["azos_crypto/fill-any-canary-claims-seeded"]
+fill-any-canary-probe-draws = ["azos_crypto/fill-any-canary-probe-draws"]
+# The seeded-word canary (seeded_word_tests): a reader keeps a comparison torn by a replacement.
+seeded-word-canary-torn-read = ["azos_crypto/seeded-word-canary-torn-read"]
+# The generator canaries (crng_tests): a draw leaves the slot key as it was; the expanded subkey stays in memory.
+canary-key-kept = ["azos_crng/canary-key-kept"]
+canary-subkey-kept = ["azos_crng/canary-subkey-kept"]
+canary-block-state-kept = ["azos_crng/canary-block-state-kept"]
 # The payload-kind canary (`sig_tests::a_signature_is_good_for_its_own_payload_kind_only`).
 rsig-canary-kind-ignored = ["azos_crypto/rsig-canary-kind-ignored"]
 # The key-set canaries (keyset_tests).

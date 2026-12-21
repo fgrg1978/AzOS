@@ -1531,6 +1531,8 @@ fn replay(seed: u64, iss: u32) -> Result<(usize, usize), String> {
     const T: u64 = 1 << 32;
     // One hold of the lock across the probe and the run: the key the probe measures must be the key the run uses.
     let _g = begin();
+    // Only an unseeded pool keeps the key across `tcp::init`.
+    let _weak = crate::random_source::install(azos_crypto::rng::fill_any, 0);
     let h = isn_at(PORT, PEER, 20_000).wrapping_sub(20_000);
     let t_syn = T + u64::from(iss.wrapping_sub(h));
     clean();

@@ -81,6 +81,17 @@ impl Pipe {
     fn counts(&self) -> (u32, u32) {
         (self.readers(), self.writers())
     }
+    fn counts_after_last_release(&self, tid: u32) -> (u32, u32) {
+        let mut frames = [0; 5];
+        assert_eq!(memobj_frames_pin(self.r, &mut frames), Ok(frames.len()));
+        let frees = azos_mm::shim_free_count(self.base);
+        memobj_release_all(tid);
+        assert_eq!(azos_mm::shim_free_count(self.base), frees);
+        let counts = self.counts();
+        memobj_frames_unpin(self.r);
+        assert_eq!(azos_mm::shim_free_count(self.base), frees + 1);
+        counts
+    }
     /// `tid` takes a reference on the region, as a spawn's child or a fork's.
     fn give(&self, tid: u32) {
         memobj_acquire_ref(tid, self.r).expect("a reference for the receiver");
@@ -96,8 +107,7 @@ fn the_creator_starts_holding_both_ends_and_its_death_gives_them_up() {
     let _g = serial();
     let p = Pipe::new();
     assert_eq!(p.counts(), (1, 1));
-    memobj_release_all(A);
-    assert_eq!(p.counts(), (0, 0), "a creator that dies without closing leaves no end counted");
+    assert_eq!(p.counts_after_last_release(A), (0, 0), "a creator that dies without closing leaves no end counted");
     let w = wakes();
     assert!(w.contains(&(p.r, RD_EVENT)), "the readers are woken to see end of file: {w:?}");
     assert!(w.contains(&(p.r, WR_EVENT)), "the writers are woken to see EPIPE: {w:?}");
@@ -126,8 +136,7 @@ fn a_death_gives_up_every_end_the_task_held() {
     // B is killed too, and A gives up its read end by dying: the last reader.
     memobj_release_all(B);
     assert_eq!(p.counts(), (1, 0));
-    memobj_release_all(A);
-    assert_eq!(p.counts(), (0, 0));
+    assert_eq!(p.counts_after_last_release(A), (0, 0));
     assert!(wakes().contains(&(p.r, WR_EVENT)), "the last reader's death tells the writers");
 }
 
@@ -255,8 +264,7 @@ fn a_region_that_is_no_pipe_is_left_alone() {
     p.give(B);
     assert_eq!(memobj_pipe_hold(B, p.r, PIPE_END_WRITE), Ok(()));
     memobj_release_all(B);
-    memobj_release_all(A);
-    assert_eq!(p.counts(), (6, 5), "no magic word: the data of the region is its owner's");
+    assert_eq!(p.counts_after_last_release(A), (6, 5), "no magic word: the data of the region is its owner's");
     assert!(wakes().is_empty());
 }
 
@@ -275,8 +283,7 @@ fn a_moved_reference_carries_its_ends() {
     assert_eq!(p.counts(), (1, 1), "two write holders became one");
     memobj_release_all(A);
     assert_eq!(p.counts(), (1, 1), "A holds nothing any more");
-    memobj_release_all(B);
-    assert_eq!(p.counts(), (0, 0));
+    assert_eq!(p.counts_after_last_release(B), (0, 0));
 }
 
 #[test]

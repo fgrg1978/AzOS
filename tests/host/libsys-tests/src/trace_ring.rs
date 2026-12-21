@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! `azos_rings::region::trace`: the kernel tracer's per-CPU record rings.
-//! Wrap, drops, the overwrite policy's lost-record detection, a hostile
-//! tail, the header check, and two concurrent producer/consumer models.
 
 use azos_rings::region::trace::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,7 +42,6 @@ fn records_arrive_intact_in_order_across_many_wraps() {
     let mut p = TraceProducer::attach(r.base(), 0, 8);
     let mut c = TraceConsumer::new(r.base(), &g, 0);
     let mut next = 0u32;
-    // 1000 records through an 8-slot ring: 125 wraps, batches of 1..=8.
     for round in 0..200u32 {
         let n = 1 + round % 8;
         for _ in 0..n {
@@ -75,23 +72,19 @@ fn a_full_ring_drops_the_newest_and_counts_it() {
     for i in 0..4 {
         assert!(p.push::<false>(i, 1, args(i as u32)));
     }
-    // Full: three refused, counted in the shared word.
     for i in 4..7 {
         assert!(!p.push::<false>(i, 1, args(i as u32)));
     }
     let mut c = TraceConsumer::new(r.base(), &g, 1);
     assert_eq!(c.drops(), 3);
-    // The four oldest survive, unchanged.
     for i in 0..4u32 {
         assert!(matches!(c.pop(), Pop::Rec(rec) if rec.seq == i && rec.args == args(i)));
     }
     assert_eq!(c.pop(), Pop::Empty);
-    // Until released, the producer still sees a full ring.
     assert!(!p.push::<false>(9, 1, args(9)));
     c.release();
     assert!(p.push::<false>(10, 1, args(10)));
     assert!(matches!(c.pop(), Pop::Rec(rec) if rec.seq == 4 && rec.ts == 10));
-    // Ring 0 untouched.
     let c0 = TraceConsumer::new(r.base(), &g, 0);
     assert_eq!(c0.drops(), 0);
 }
@@ -104,12 +97,10 @@ fn overwrite_keeps_the_newest_and_the_reader_counts_what_it_lost() {
     for i in 0..10u32 {
         assert!(p.push::<true>(i as u64, 2, args(i)));
     }
-    // 10 written into 4 slots with no reader: 6 overwritten unread.
     let mut c = TraceConsumer::new(r.base(), &g, 0);
     assert_eq!(c.drops(), 6);
-    // The reader learns the lap one slot at a time (slot 0 says index 8 is
-    // there, so at most 5..=8 can survive; slot 1 then says 9): what it
-    // counts lost adds up to the 6 overwritten, each index once.
+    // The reader learns the lap one slot at a time: slot 0 says index 8 is there, so at most 5..=8 can survive; slot 1 then says 9.
+    // What it counts lost adds up to the 6 overwritten, each index once.
     let mut lost = 0;
     let first = loop {
         match c.pop() {
@@ -196,9 +187,6 @@ fn the_kernel_peek_reads_its_own_view_only() {
     }
 }
 
-/// A producer thread and a consumer thread on one ring, drop policy: every
-/// record the producer says it wrote arrives exactly once, in order and
-/// intact; the rest are exactly the drops counted.
 #[test]
 fn concurrent_drop_policy_loses_nothing_it_did_not_count() {
     const N: u32 = 400_000;
@@ -252,9 +240,7 @@ fn concurrent_drop_policy_loses_nothing_it_did_not_count() {
     assert_eq!(c.drops(), drops);
 }
 
-/// Overwrite policy under a concurrent producer: the reader never accepts a
-/// torn record, and what it read plus what it counted lost covers every
-/// index exactly once.
+/// What it read plus what it counted lost covers every index exactly once.
 #[test]
 fn concurrent_overwrite_never_hands_out_a_torn_record() {
     const N: u32 = 4_000_000;

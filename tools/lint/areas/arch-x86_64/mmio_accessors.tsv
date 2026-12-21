@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# tools/lint/mmio_accessors.py: the raw volatile accesses of the tree, per file:
+# <count><TAB><file><TAB><what they touch>. Edited by hand: memory, or a device
+# register the ISA crate or the EL2 monitor reaches itself; a driver's register
+# goes through azos_drvkit::Mmio instead.
+2	arch/x86_64/src/cpu/mod.rs	the per-CPU area, in RAM
+1	arch/x86_64/src/ext/hv/hw.rs	the VMCB exit code the CPU writes at #VMEXIT, in RAM
+3	arch/x86_64/src/ext/hv/vmx.rs	the VM-entry/exit MSR areas, in RAM
+4	arch/x86_64/src/ext/hv/vmx_hw.rs	the VMXON and VMCS regions and a descriptor table, in RAM
+2	arch/x86_64/src/ext/retpoline.rs	kernel text
+1	arch/x86_64/src/firmware/platform.rs	a FADT power register: the ISA crate's own firmware block
+2	arch/x86_64/src/irq/apic.rs	local APIC registers: the ISA crate's own interrupt controller
+3	arch/x86_64/src/irq/ioapic.rs	IOAPIC registers: the ISA crate's own interrupt controller
+2	arch/x86_64/src/mmu.rs	page table entries
+2	arch/x86_64/src/mmu/kaslr_boot.rs	page table entries
+9	arch/x86_64/src/timer.rs	HPET registers: the ISA crate's own clocksource
+2	arch/x86_64/src/user_fp.rs	the per-CPU area
+2	kernel/src/entry/x86_64/boot_hooks.rs	page table entries
+2	kernel/src/entry/x86_64/ext/cpu_init.rs	a stack frame
+4	kernel/src/entry/x86_64/ext/hv.rs	EPT entries
+13	kernel/src/entry/x86_64/ext/limine.rs	the boot loader's request and response structures, in RAM

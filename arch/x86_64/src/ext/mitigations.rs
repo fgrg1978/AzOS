@@ -1,38 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Mitigations from architectural bits first. The family/model table is only for a bug with no published bit.
-//! In the tree: eIBRS or AutoIBRS else retpoline, `BHI_DIS_S` (bit 10) else the BHB-clearing loop on syscall entry and VM exit, the RSB fill on VM exit (retpoline, or PBRSB on eIBRS), `verw` for MDS/TAA/RFDS, GDS left enabled, the Zenbleed `DE_CFG` bit.
-//! L1TF is PTE inversion: a not-present PTE holds no frame address, and frame 0 is never allocated. KPTI, the return thunk and safe-RET are not in the tree.
+//! Prefer a published architectural bit. The family/model table is only for a bug that has no such bit.
+//! In the tree: eIBRS or AutoIBRS, otherwise retpoline; `BHI_DIS_S` (SPEC_CTRL bit 10), otherwise the BHB-clearing loop on syscall entry and VM exit; an RSB fill on VM exit (every entry for retpoline, one round for PBRSB on eIBRS); `verw` for MDS, TAA and RFDS; GDS left on; the Zenbleed `DE_CFG` bit.
+//! L1TF is PTE inversion. A not-present PTE holds no frame address, and frame 0 is never allocated. KPTI, the return thunk and safe-RET are not in the tree.
 
 use azos_arch_api::isa::ExtPolicy;
 
 use crate::cpu::features::{decode_ident, CpuIdent, CpuidLeaves, Vendor};
 
-/// Exists behind CPUID.(7,0):EDX[26] (Intel) or CPUID.80000008H:EBX[14] (AMD). Intel SDM Vol. 4; AMD APM 3 §3.2.9.
+/// Present when CPUID.(7,0):EDX[26] (Intel) or CPUID.80000008H:EBX[14] (AMD) is set. Intel SDM Vol. 4; AMD APM 3 §3.2.9.
 pub const MSR_IA32_SPEC_CTRL: u32 = 0x48;
 pub const SPEC_CTRL_IBRS: u64 = 1 << 0;
-/// Intel's BHI_DIS_S, behind CPUID.(7,2):EDX[4].
+/// Intel BHI_DIS_S. CPUID.(7,2):EDX[4] says this bit exists.
 pub const SPEC_CTRL_BHI_DIS_S: u64 = 1 << 10;
-/// IA32_ARCH_CAPABILITIES, behind CPUID.(7,0):EDX[29].
+/// Gated by CPUID.(7,0):EDX[29]. A read without that bit is a #GP.
 pub const MSR_IA32_ARCH_CAPABILITIES: u32 = 0x10A;
-/// IA32_MCU_OPT_CTRL, behind ARCH_CAPABILITIES.GDS_CTRL.
+/// Present only with ARCH_CAPABILITIES.GDS_CTRL. No bit means the GDS microcode was never loaded.
 pub const MSR_IA32_MCU_OPT_CTRL: u32 = 0x123;
-/// MCU_OPT_CTRL bit 4: GDS mitigation disable.
+/// MCU_OPT_CTRL bit 4. Set means the GDS mitigation is off.
 pub const MCU_OPT_GDS_MITG_DIS: u64 = 1 << 4;
-/// MCU_OPT_CTRL bit 5: GDS mitigation lock (the disable bit is then fixed).
+/// MCU_OPT_CTRL bit 5. Once set, bit 4 cannot change.
 pub const MCU_OPT_GDS_MITG_LOCK: u64 = 1 << 5;
-/// IA32_BIOS_SIGN_ID, the microcode revision in its high half (Intel: write
-/// 0, execute CPUID.1, read); AMD's MSR_AMD64_PATCH_LEVEL is the same number
-/// and holds the revision in its low half.
+/// Intel's IA32_BIOS_SIGN_ID and AMD's patch-level MSR share this number.
+/// Intel keeps the revision in the high half: write 0, execute CPUID.1, then read. AMD keeps it in the low half.
 pub const MSR_AMD64_PATCH_LEVEL: u32 = 0x8B;
-/// MSR_AMD64_DE_CFG.
+/// AMD decode-configuration MSR. Zenbleed's workaround bit lives here.
 pub const MSR_AMD64_DE_CFG: u32 = 0xC001_1029;
-/// DE_CFG bit 9: the Zen 2 FP-backup fix (Zenbleed).
+/// DE_CFG bit 9, the Zen 2 FP-backup workaround (Zenbleed).
 pub const DE_CFG_ZEN2_FP_BACKUP_FIX: u64 = 1 << 9;
 /// EFER bit 21: AutoIBRS.
 pub const EFER_AIBRS: u64 = 1 << 21;
 
-/// IA32_ARCH_CAPABILITIES bits (Linux msr-index.h).
+/// IA32_ARCH_CAPABILITIES bits. Numbers match the SDM and Linux msr-index.h.
 pub mod arch_cap {
     pub const RDCL_NO: u64 = 1 << 0;
     pub const IBRS_ALL: u64 = 1 << 1;
@@ -49,7 +48,7 @@ pub mod arch_cap {
     pub const RFDS_CLEAR: u64 = 1 << 28;
 }
 
-// CPUID bit positions.
+// Bit index in the leaf named below, not a mask.
 mod bit {
     // CPUID.1:ECX
     pub const HYPERVISOR: u32 = 31;
@@ -77,7 +76,7 @@ const fn has(word: u32, b: u32) -> bool {
 }
 
 
-/// Everything the decision reads, as plain values: one snapshot per boot CPU.
+/// Everything `decide` reads, copied out as plain values.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Probe {
     pub ident: CpuIdent,
@@ -89,8 +88,7 @@ pub struct Probe {
     pub rtm: bool,
     /// CPUID.(7,0):EDX[10]: `verw` clears the CPU's buffers.
     pub md_clear: bool,
-    /// IA32_SPEC_CTRL exists: CPUID.(7,0):EDX[26], or AMD's
-    /// CPUID.80000008H:EBX[14].
+    /// IA32_SPEC_CTRL exists: CPUID.(7,0):EDX[26], or AMD's CPUID.80000008H:EBX[14].
     pub spec_ctrl: bool,
     /// CPUID.(7,2):EDX[4]: SPEC_CTRL bit 10 (BHI_DIS_S) exists.
     pub bhi_ctrl: bool,
@@ -113,9 +111,7 @@ pub struct Probe {
 }
 
 impl Probe {
-    /// From the CPUID snapshot and the MSR values the caller read behind the
-    /// bits [`needs_arch_caps`], [`needs_mcu_opt_ctrl`] and
-    /// [`needs_ucode_rev`] say are safe to read.
+    /// MSR values the caller already read. Each read is allowed only when [`needs_arch_caps`], [`needs_mcu_opt_ctrl`] or [`needs_ucode_rev`] says that MSR exists.
     pub const fn new(r: &CpuidLeaves, arch_caps: Option<u64>, mcu_opt_ctrl: u64, ucode_rev: u32) -> Self {
         let has_arch_caps = arch_caps.is_some();
         Probe {
@@ -153,11 +149,11 @@ impl Probe {
     fn model(&self) -> u16 {
         self.ident.model
     }
-    /// An Intel family 6 part whose display model is in `list`.
+    /// Intel family 6, and the display model is in `list`.
     fn intel_model_in(&self, list: &[u16]) -> bool {
         self.intel() && self.ident.family == 6 && list.contains(&self.model())
     }
-    /// Intel's eIBRS: ARCH_CAPABILITIES says IBRS_ALL and SPEC_CTRL exists.
+    /// Intel eIBRS: ARCH_CAPABILITIES.IBRS_ALL, and SPEC_CTRL exists to write.
     pub fn eibrs(&self) -> bool {
         self.intel() && self.spec_ctrl && self.cap(arch_cap::IBRS_ALL)
     }
@@ -168,66 +164,63 @@ impl Probe {
     }
 }
 
-/// Is IA32_ARCH_CAPABILITIES readable (CPUID.(7,0):EDX[29])?
+/// CPUID.(7,0):EDX[29] is set, so IA32_ARCH_CAPABILITIES can be read.
 pub const fn needs_arch_caps(r: &CpuidLeaves) -> bool {
     has(r.l7_edx, bit::ARCH_CAPABILITIES)
 }
 
-/// Is IA32_MCU_OPT_CTRL readable (ARCH_CAPABILITIES.GDS_CTRL)?
+/// ARCH_CAPABILITIES.GDS_CTRL is set, so IA32_MCU_OPT_CTRL can be read.
 pub const fn needs_mcu_opt_ctrl(arch_caps: u64) -> bool {
     arch_caps & arch_cap::GDS_CTRL != 0
 }
 
-/// Does the decision read the microcode revision (a Zen 2 part, where the
-/// Zenbleed fix depends on it)?
+/// Zen 2 only. The Zenbleed workaround depends on the microcode revision.
 pub const fn needs_ucode_rev(ident: &CpuIdent) -> bool {
     matches!(ident.vendor, Vendor::Amd) && zen2_zenbleed_range(ident)
 }
 
 
-/// Bonnell / Saltwell Atoms: in order, no speculation to attack.
+/// Bonnell and Saltwell Atoms. In order, so there is no speculation to attack.
 const INTEL_NO_SPECULATION: &[u16] = &[0x1C, 0x26, 0x27, 0x35, 0x36];
-/// Goldmont Atoms: not affected by MDS.
+/// Goldmont Atoms are not affected by MDS.
 const INTEL_NO_MDS: &[u16] = &[0x5C, 0x5F, 0x7A];
-/// Silvermont/Airmont/Goldmont Atoms and Knights Landing/Mill: not affected
-/// by L1TF.
+/// Silvermont, Airmont, Goldmont, Knights Landing and Knights Mill are not affected by L1TF.
 const INTEL_NO_L1TF: &[u16] = &[0x37, 0x4A, 0x4C, 0x4D, 0x5A, 0x5D, 0x5C, 0x5F, 0x7A, 0x57, 0x85];
-/// Parts affected by Gather Data Sampling (Skylake through Rocket Lake).
+/// Gather Data Sampling: Skylake through Rocket Lake.
 const INTEL_GDS: &[u16] = &[
     0x55, 0x4E, 0x5E, 0x8E, 0x9E, 0x7E, 0x6C, 0x6A, 0xA5, 0xA6, 0x8C, 0x8D, 0xA7,
 ];
-/// Parts affected by Register File Data Sampling (Atom cores).
+/// Atom cores affected by Register File Data Sampling.
 const INTEL_RFDS: &[u16] = &[
     0x97, 0x9A, 0xB7, 0xBA, 0xBF, 0xBE, 0x96, 0x86, 0x9C, 0x5C, 0x5F, 0x7A,
 ];
-/// Alder Lake and newer cores (larger branch history buffer): the BHB-clearing loop needs the long counts there.
+/// Alder Lake and newer. The BHB is larger, so the clearing loop needs the long counts.
 const INTEL_BHB_LONG: &[u16] = &[
     0x97, 0x9A, 0xBE, 0xB7, 0xBA, 0xBF, 0xAC, 0xAA, 0xC6, 0xC5, 0xB5, 0xBD, 0xCC, 0x8F, 0xCF, 0xAD, 0xAE, 0xAF, 0xB6,
 ];
-/// BHB-clearing loop counts (outer, inner): before Alder Lake, and Alder Lake and newer.
-/// Goldmont Plus and Tremont: eIBRS without post-barrier RSB predictions.
+/// Goldmont Plus and Tremont. They have eIBRS and do not speculate past a barrier into the RSB.
 const INTEL_NO_PBRSB: &[u16] = &[0x7A, 0x86, 0x96, 0x9C];
 
+/// BHB-clearing loop, (outer, inner), on cores before Alder Lake.
 pub const BHB_SHORT: (u8, u8) = (5, 5);
+/// Same pair order as [`BHB_SHORT`], for Alder Lake and newer.
 pub const BHB_LONG: (u8, u8) = (12, 7);
 
-/// VM-exit RSB fill iterations, two calls each: all 32 entries without eIBRS or AutoIBRS (AutoIBRS clears it on
-/// VM exit), or one round that retires a call before the first unbalanced RET on a PBRSB-affected eIBRS core.
+/// VM-exit RSB fills, two CALLs each. 16 refills all 32 entries when the CPU has neither eIBRS nor AutoIBRS.
 pub const RSB_FILL_ALL: u8 = 16;
+/// One CALL pair, so a CALL retires before the first unbalanced RET. AutoIBRS already clears the RSB on VM exit.
 pub const RSB_FILL_PBRSB: u8 = 1;
 
-/// Parts affected by Retbleed (Skylake through Rocket Lake without eIBRS
-/// protection of returns, Cannon Lake, Lakefield).
+/// Retbleed: Skylake through Rocket Lake where eIBRS does not cover returns, plus Cannon Lake and Lakefield.
 const INTEL_RETBLEED: &[u16] = &[0x55, 0x4E, 0x5E, 0x8E, 0x9E, 0x66, 0x7E, 0xA5, 0xA6, 0x8A, 0xA7];
 
-/// Zen 2 parts the Zenbleed erratum covers (AMD family 17h).
+/// Zen 2 models the Zenbleed erratum names. AMD family 17h.
 const fn zen2_zenbleed_range(i: &CpuIdent) -> bool {
     i.family == 0x17
         && matches!(i.model, 0x30..=0x4F | 0x60..=0x7F | 0x90..=0x91 | 0xA0..=0xAF)
 }
 
-/// The microcode revision that fixes Zenbleed, per model (exact match); a
-/// part not listed has no known fixed microcode.
+/// First microcode revision that fixes Zenbleed, by model. A missing model has no known fix.
 const ZENBLEED_FIXED_UCODE: &[(u16, u32)] = &[
     (0x30, 0x0830_107A),
     (0x60, 0x0860_010B),
@@ -237,7 +230,7 @@ const ZENBLEED_FIXED_UCODE: &[(u16, u32)] = &[
 ];
 
 
-/// The ten `X86_MIT_*` choices.
+/// One field per `X86_MIT_*` choice.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Policies {
     pub meltdown: ExtPolicy,
@@ -261,26 +254,26 @@ impl Policies {
     }
 }
 
-/// How a bug is mitigated.
+/// What the plan turns on for one bug.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Method {
-    /// IA32_SPEC_CTRL.IBRS, set once (Intel eIBRS).
+    /// IA32_SPEC_CTRL.IBRS, written once. Intel eIBRS, not the per-entry form.
     Eibrs,
-    /// EFER.AIBRS (AMD).
+    /// EFER.AIBRS. AMD. This is not a SPEC_CTRL write.
     AutoIbrs,
-    /// The retpoline thunk (the kernel is built with it).
+    /// The retpoline thunk. The kernel is built with it.
     Retpoline,
-    /// IA32_SPEC_CTRL.BHI_DIS_S.
+    /// IA32_SPEC_CTRL bit 10, BHI_DIS_S.
     BhiDisS,
-    /// The BHB-clearing loop on every syscall entry and VM exit (a CPU with eIBRS, no BHI_NO and no BHI_DIS_S).
+    /// BHB-clearing loop on syscall entry and VM exit. Used when the CPU has eIBRS but neither BHI_NO nor BHI_DIS_S.
     BhbClear,
-    /// `verw` before ring 3 (clears the CPU's buffers).
+    /// `verw` on the way back to ring 3. Clears the CPU's buffers.
     Verw,
-    /// The microcode mitigation, kept enabled.
+    /// Microcode mitigation, left enabled.
     Microcode,
-    /// The DE_CFG chicken bit.
+    /// DE_CFG bit 9, the Zenbleed workaround.
     DeCfg,
-    /// L1TF: no not-present PTE holds a frame address.
+    /// L1TF: a not-present PTE holds no frame address.
     NoStaleFrame,
 }
 
@@ -300,20 +293,20 @@ impl Method {
     }
 }
 
-/// One bug's outcome.
+/// Outcome for a single bug.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Verdict {
-    /// Choice `n`: not looked at, nothing done.
+    /// Choice `n`. Not examined, and nothing is done.
     Off,
-    /// The CPU is not affected, and why.
+    /// The CPU is not affected. The string says why.
     NotAffected(&'static str),
     Mitigated(Method),
-    /// Affected, and the tree has no (working) mechanism for it: why.
+    /// Affected, and the tree has nothing that works for it. The string says why.
     Vulnerable(&'static str),
 }
 
 impl Verdict {
-    /// The word the boot line prints.
+    /// Token the boot line prints.
     pub const fn label(self) -> &'static str {
         match self {
             Verdict::Off => "off",
@@ -322,7 +315,7 @@ impl Verdict {
             Verdict::Vulnerable(_) => "vulnerable",
         }
     }
-    /// The reason, for the verdicts that carry one.
+    /// Text carried by `NotAffected` and `Vulnerable`.
     pub const fn why(self) -> Option<&'static str> {
         match self {
             Verdict::NotAffected(w) | Verdict::Vulnerable(w) => Some(w),
@@ -331,7 +324,7 @@ impl Verdict {
     }
 }
 
-/// All the verdicts, in the order the boot line prints them.
+/// Every verdict, in the order the boot line prints.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Report {
     pub meltdown: Verdict,
@@ -347,23 +340,20 @@ pub struct Report {
     pub zenbleed: Verdict,
 }
 
-/// The indirect-branch thunk's body (`super::retpoline`).
+/// Body of the indirect-branch thunk in `super::retpoline`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ThunkMode {
-    /// A plain `jmp *%r11`: hardware protects indirect branches.
+    /// A plain `jmp *%r11`. The CPU already restricts indirect-branch prediction.
     Direct = 0,
-    /// The retpoline sequence: what the thunk is as assembled, so what it is
-    /// until the decision.
+    /// The sequence the assembler emitted. It stays until the decision patches it.
     Retpoline = 1,
 }
 
-/// The thunk's reserved length: the retpoline sequence padded with `int3`.
+/// Bytes reserved for the thunk. The retpoline is padded out with `int3`.
 pub const THUNK_BYTES: usize = 32;
 
-/// The bytes the thunk is patched to for `mode`, or `None` where the
-/// assembled retpoline already is the body. `jmp *%r11` is `41 FF E3` (REX.B,
-/// FF /4); the rest is `int3`, so nothing after the jump executes, even
-/// speculatively.
+/// Bytes to write for `mode`, or `None` when the assembled retpoline is already the body.
+/// Direct mode is `jmp *%r11` (`41 FF E3`, REX.B FF /4), then `int3`, so nothing past the jump runs, even speculatively.
 pub fn thunk_patch(mode: ThunkMode) -> Option<[u8; THUNK_BYTES]> {
     match mode {
         ThunkMode::Retpoline => None,
@@ -375,30 +365,30 @@ pub fn thunk_patch(mode: ThunkMode) -> Option<[u8; THUNK_BYTES]> {
     }
 }
 
-/// What to do on every CPU once the decision is taken.
+/// What each CPU does once the boot CPU has decided.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Plan {
-    /// Bits to OR into IA32_SPEC_CTRL (0: leave the MSR alone).
+    /// Bits ORed into IA32_SPEC_CTRL. Zero leaves that MSR alone.
     pub spec_ctrl: u64,
-    /// Set EFER.AIBRS.
+    /// Write EFER.AIBRS. AMD only, and not a SPEC_CTRL bit.
     pub efer_aibrs: bool,
     pub thunk: ThunkMode,
-    /// Execute `verw` on every return to ring 3.
+    /// Run `verw` on every return to ring 3.
     pub verw_on_exit: bool,
-    /// Run the BHB-clearing loop on every syscall entry and VM exit.
+    /// Run the BHB-clearing loop on syscall entry and on VM exit.
     pub bhb_clear: bool,
-    /// The loop's (outer, inner) counts.
+    /// Loop counts, (outer, inner).
     pub bhb_loops: (u8, u8),
-    /// RSB fill iterations after every VM exit (0: none).
+    /// RSB fills after each VM exit. Zero means none.
     pub rsb_fill_on_exit: u8,
     /// Set DE_CFG bit 9.
     pub de_cfg_zenbleed: bool,
-    /// Clear IA32_MCU_OPT_CTRL.GDS_MITG_DIS.
+    /// Clear IA32_MCU_OPT_CTRL.GDS_MITG_DIS. Enabling the mitigation means clearing the disable bit.
     pub gds_enable: bool,
 }
 
 impl Plan {
-    /// Nothing done (every choice `n`, or nothing affected).
+    /// Nothing to write. Every choice was `n`, or no bug asked for a change.
     pub const NONE: Plan = Plan {
         spec_ctrl: 0,
         efer_aibrs: false,
@@ -411,26 +401,25 @@ impl Plan {
         gds_enable: false,
     };
 
-    /// The `X86_USER_MIT` word: bit 0 `verw` on exit; bytes 1 and 2 the loop's inner and outer counts, 0 without the loop;
-    /// byte 3 the VM-exit RSB fill iterations.
+    /// The `X86_USER_MIT` word. Bit 0 is `verw` on exit. Bytes 1 and 2 are the loop's inner and outer counts, or 0 when the loop is off. Byte 3 is the VM-exit RSB fill count.
     pub const fn user_mit(&self) -> u32 {
         let bhb = if self.bhb_clear { (self.bhb_loops.0 as u32) << 16 | (self.bhb_loops.1 as u32) << 8 } else { 0 };
         (self.rsb_fill_on_exit as u32) << 24 | bhb | self.verw_on_exit as u32
     }
 }
 
-/// The first `require`d choice whose verdict is `Vulnerable`.
+/// First `require` choice whose verdict is `Vulnerable`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Refusal {
-    /// The bug as the boot line names it.
+    /// Boot-line name of the bug.
     pub name: &'static str,
-    /// The Kconfig choice.
+    /// Kconfig symbol for that choice.
     pub symbol: &'static str,
     pub why: &'static str,
 }
 
 impl Report {
-    /// The verdicts with their boot-line names, in print order.
+    /// Boot-line name and verdict, in print order.
     pub fn rows(&self) -> [(&'static str, Verdict); 11] {
         [
             ("meltdown", self.meltdown),
@@ -447,7 +436,7 @@ impl Report {
         ]
     }
 
-    /// A `require`d choice the CPU leaves vulnerable.
+    /// A `require` choice this CPU still leaves vulnerable.
     pub fn refusal(&self, p: &Policies) -> Option<Refusal> {
         let checks: [(&'static str, &'static str, ExtPolicy, Verdict); 11] = [
             ("meltdown", "X86_MIT_MELTDOWN", p.meltdown, self.meltdown),
@@ -470,7 +459,7 @@ impl Report {
 }
 
 
-/// Take the decision for `pr` under `pol`.
+/// Verdicts for `pr` under `pol`, and the plan those verdicts ask for.
 pub fn decide(pr: &Probe, pol: &Policies) -> (Report, Plan) {
     let mut plan = Plan::NONE;
 
@@ -489,7 +478,6 @@ pub fn decide(pr: &Probe, pol: &Policies) -> (Report, Plan) {
     let srso = gate(pol.srso, || srso(pr));
     let zenbleed = gate(pol.zenbleed, || zenbleed(pr));
 
-    // The actions the verdicts imply.
     match spectre_v2 {
         Verdict::Mitigated(Method::Eibrs) => {
             plan.spec_ctrl |= SPEC_CTRL_IBRS;
@@ -505,7 +493,7 @@ pub fn decide(pr: &Probe, pol: &Policies) -> (Report, Plan) {
         plan.spec_ctrl |= SPEC_CTRL_BHI_DIS_S;
     }
     plan.bhb_clear = bhi == Verdict::Mitigated(Method::BhbClear);
-    // BHI_DIS_S is not there to use: a core that has it natively but hides it, or any guest (the host's core is unknown), needs the long loop.
+    // Nothing to write for BHI_DIS_S. A core that hides the bit, or any guest (the host core is unknown), takes the long loop.
     if plan.bhb_clear && (pr.hypervisor || pr.intel_model_in(INTEL_BHB_LONG)) {
         plan.bhb_loops = BHB_LONG;
     }
@@ -525,8 +513,7 @@ fn gate(p: ExtPolicy, f: impl FnOnce() -> Verdict) -> Verdict {
     if p == ExtPolicy::Never { Verdict::Off } else { f() }
 }
 
-/// A vendor the tables do not describe: nothing can be said, so nothing is
-/// claimed.
+/// No table covers this vendor. Do not call the core safe.
 const UNKNOWN_VENDOR: Verdict = Verdict::Vulnerable("unknown CPU vendor: no documented mitigation state");
 
 fn meltdown(pr: &Probe) -> Verdict {
@@ -647,7 +634,7 @@ fn spectre_v2(pr: &Probe, pol: ExtPolicy) -> Verdict {
     if pr.amd_like() && pr.auto_ibrs {
         return Verdict::Mitigated(Method::AutoIbrs);
     }
-    // The build carries the thunk only under `probe`.
+    // The thunk is linked only for `probe`. `require` has no retpoline to install.
     if pol == ExtPolicy::Probe {
         Verdict::Mitigated(Method::Retpoline)
     } else {
@@ -673,7 +660,7 @@ fn bhi(pr: &Probe, v2: Verdict) -> Verdict {
                 Verdict::Mitigated(Method::BhbClear)
             }
         }
-        // Retpoline takes every indirect branch off the predictor.
+        // Retpoline never uses the predictor for an indirect branch, so BHI has nothing to poison.
         Verdict::Mitigated(Method::Retpoline) => Verdict::Mitigated(Method::Retpoline),
         _ => Verdict::Vulnerable("indirect branches are not protected (Spectre v2 choice)"),
     }
@@ -690,7 +677,7 @@ fn retbleed(pr: &Probe, v2: Verdict) -> Verdict {
         return Verdict::Vulnerable("needs IBRS on every kernel entry, which is not in the tree");
     }
     if pr.amd_like() {
-        // Zen 1 and Zen 2 (and Hygon's family 18h).
+        // Zen 1, Zen 2, and Hygon's family 18h derivative of Zen.
         let zen12 = matches!((pr.ident.vendor, pr.ident.family), (Vendor::Amd, 0x17) | (Vendor::Hygon, 0x18));
         if !zen12 || pr.btc_no {
             return Verdict::NotAffected("CPUID BTC_NO or a core without branch type confusion");
@@ -704,7 +691,7 @@ fn srso(pr: &Probe) -> Verdict {
     if !pr.amd_like() {
         return if pr.intel() { Verdict::NotAffected("not an AMD core") } else { UNKNOWN_VENDOR };
     }
-    // Zen 1 through Zen 5.
+    // Family 17h through 1Ah is Zen 1 through Zen 5.
     if !matches!(pr.ident.family, 0x17..=0x1A) {
         return Verdict::NotAffected("core predates Zen");
     }
@@ -731,7 +718,7 @@ fn zenbleed(pr: &Probe) -> Verdict {
     }
 }
 
-// Every MSR here is read or written only behind the bit that says it exists, so a CPU without one never sees a #GP.
+// Each MSR below is touched only after the bit that says it exists. A missing MSR raises #GP.
 
 #[cfg(target_arch = "x86_64")]
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -741,11 +728,10 @@ use crate::cpu::features::read_cpuid;
 use crate::cpu::{rdmsr, wrmsr};
 
 #[cfg(target_arch = "x86_64")]
-/// IA32_EFER.
 const MSR_EFER: u32 = 0xC000_0080;
 
 #[cfg(target_arch = "x86_64")]
-/// `Plan::user_mit` of the boot's plan, read by `trap_entry.S` on every syscall entry and return to ring 3, and by the VM-exit stubs.
+/// Boot plan's [`Plan::user_mit`]. `trap_entry.S` reads it on syscall entry and on the return to ring 3. The VM-exit stubs read it too.
 #[unsafe(no_mangle)]
 pub static X86_USER_MIT: AtomicU32 = AtomicU32::new(0);
 
@@ -759,7 +745,7 @@ static DE_CFG_ZENBLEED_ON: AtomicBool = AtomicBool::new(false);
 static GDS_ENABLE: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_arch = "x86_64")]
-/// Read the boot CPU's facts: CPUID, then the MSRs behind its bits.
+/// CPUID on the boot CPU, then an MSR only when its feature bit says the register exists.
 pub fn probe() -> Probe {
     let leaves = read_cpuid();
     let arch_caps = needs_arch_caps(&leaves).then(|| rdmsr(MSR_IA32_ARCH_CAPABILITIES));
@@ -773,9 +759,8 @@ pub fn probe() -> Probe {
 }
 
 #[cfg(target_arch = "x86_64")]
-/// Decide for the boot CPU and record what every CPU is to do: the `verw`
-/// flag takes effect at once, the MSR writes in [`apply_this_cpu`] and the
-/// thunk's patch in [`patch_thunk`]. Boot CPU, once, before any other CPU runs.
+/// Boot CPU, once, before any other CPU runs.
+/// `verw` shows up immediately. MSR writes wait for [`apply_this_cpu`]. The thunk waits for [`patch_thunk`].
 pub fn select(pol: &Policies) -> (Probe, Report, Plan) {
     let pr = probe();
     let (report, plan) = decide(&pr, pol);
@@ -788,10 +773,8 @@ pub fn select(pol: &Policies) -> (Probe, Report, Plan) {
 }
 
 #[cfg(target_arch = "x86_64")]
-/// Patch the indirect-branch thunk to the plan's mode (boot CPU, once,
-/// before the kernel's tables make the text read-only); whether the bytes
-/// read back. Only a kernel built with the thunk (Kconfig `X86_MIT_SPECTRE_V2`
-/// = probe) reaches it.
+/// Once on the boot CPU, before the text is made read-only. True when the written bytes read back.
+/// Reached only when `X86_MIT_SPECTRE_V2` is probe, which is the build that contains the thunk.
 ///
 /// # Safety
 /// As [`super::retpoline::set_mode`].
@@ -801,9 +784,8 @@ pub unsafe fn patch_thunk(plan: &Plan) -> bool {
 }
 
 #[cfg(target_arch = "x86_64")]
-/// Write this CPU's controls (the boot CPU after [`select`], each secondary
-/// before it takes work). Nothing is touched for a verdict that asked for
-/// nothing.
+/// After [`select`] on the boot CPU. On a secondary, before that CPU takes work.
+/// A plan that asked for nothing writes no MSR.
 pub fn apply_this_cpu() {
     let bits = SPEC_CTRL_BITS.load(Ordering::Relaxed);
     if bits != 0 {
@@ -821,8 +803,7 @@ pub fn apply_this_cpu() {
 }
 
 #[cfg(target_arch = "x86_64")]
-/// What this CPU's controls read back as: `(IA32_SPEC_CTRL, EFER)`, 0 where
-/// the plan wrote nothing. For the boot line.
+/// `(IA32_SPEC_CTRL, EFER)` as read back. An MSR the plan left alone comes back as 0. The boot line prints the pair.
 pub fn readback_this_cpu() -> (u64, u64) {
     let sc = if SPEC_CTRL_BITS.load(Ordering::Relaxed) != 0 { rdmsr(MSR_IA32_SPEC_CTRL) } else { 0 };
     let efer = if EFER_AIBRS_ON.load(Ordering::Relaxed) { rdmsr(MSR_EFER) } else { 0 };
@@ -835,10 +816,7 @@ mod tests {
 
     const PROBE: Policies = Policies::all(ExtPolicy::Probe);
 
-    /// A probe for one of the CPUs the gate boots, as the architecture
-    /// documents it (`display family`, `model`), with the capability words
-    /// those parts carry. The assertions below are the discriminators: each
-    /// names the bit or the table row that makes the verdict.
+    /// Family, display model and capability bits for a CPU this gate boots, as the manuals describe that part.
     fn cpu(vendor: Vendor, family: u16, model: u16) -> Probe {
         Probe {
             ident: CpuIdent { vendor, family, model, stepping: 0 },
@@ -852,18 +830,17 @@ mod tests {
         cpu(Vendor::Intel, 6, model)
     }
 
-    /// Nehalem: no ARCH_CAPABILITIES, no SPEC_CTRL, no MD_CLEAR.
+    /// Nehalem. No ARCH_CAPABILITIES, no SPEC_CTRL, no MD_CLEAR.
     fn nehalem() -> Probe {
         intel(0x1A)
     }
 
-    /// Skylake-Client, with the 2019 microcode: SPEC_CTRL, MD_CLEAR, no
-    /// ARCH_CAPABILITIES.
+    /// Skylake client after the microcode that added SPEC_CTRL and MD_CLEAR. Still no ARCH_CAPABILITIES.
     fn skylake() -> Probe {
         Probe { spec_ctrl: true, md_clear: true, ..intel(0x5E) }
     }
 
-    /// Ice Lake server class: eIBRS, RDCL_NO, MDS_NO, TAA_NO.
+    /// Ice Lake server. eIBRS, RDCL_NO, MDS_NO, TAA_NO.
     fn icelake_server() -> Probe {
         Probe {
             spec_ctrl: true,
@@ -874,8 +851,7 @@ mod tests {
         }
     }
 
-    /// Sapphire Rapids: Ice Lake's bits plus GDS_NO, RFDS_NO, and BHI_CTRL
-    /// with no BHI_NO.
+    /// Sapphire Rapids. Ice Lake's bits, plus GDS_NO, RFDS_NO and BHI_CTRL, and no BHI_NO.
     fn sapphire_rapids() -> Probe {
         Probe {
             bhi_ctrl: true,
@@ -916,7 +892,7 @@ mod tests {
         assert!(l(|r| r.e8_ebx = 1 << 29).btc_no);
         assert!(l(|r| r.e21_eax = 1 << 29).srso_no);
         assert!(l(|r| r.e21_eax = 1 << 30).srso_user_kernel_no);
-        // A neighbour bit turns on nothing.
+        // A neighbouring bit must not set any of these flags.
         let none = l(|r| {
             r.l1_ecx = !((1 << 31) | (1 << 28));
             r.l7_ebx = !(1 << 11);
@@ -927,7 +903,7 @@ mod tests {
         });
         assert!(!none.hypervisor && !none.avx && !none.rtm && !none.md_clear && !none.spec_ctrl);
         assert!(!none.bhi_ctrl && !none.auto_ibrs && !none.btc_no && !none.srso_no && !none.srso_user_kernel_no);
-        // The MSR reads are gated on the CPUID bits.
+        // Those MSR reads stay closed unless the CPUID bit is set.
         assert!(needs_arch_caps(&CpuidLeaves { l7_edx: 1 << 29, ..CpuidLeaves::default() }));
         assert!(!needs_arch_caps(&CpuidLeaves { l7_edx: !(1 << 29), ..CpuidLeaves::default() }));
         assert!(needs_mcu_opt_ctrl(arch_cap::GDS_CTRL) && !needs_mcu_opt_ctrl(!arch_cap::GDS_CTRL));
@@ -938,8 +914,7 @@ mod tests {
 
     #[test]
     fn the_arch_capabilities_bit_numbers_are_the_documented_ones() {
-        // Literal bit numbers, not through `arch_cap::`: a constant off by
-        // one reads the neighbouring capability.
+        // The expected value is the documented bit, written out. Comparing the constant to itself would hide a shift.
         assert_eq!(arch_cap::RDCL_NO, 1 << 0);
         assert_eq!(arch_cap::IBRS_ALL, 1 << 1);
         assert_eq!(arch_cap::RSBA, 1 << 2);
@@ -976,17 +951,17 @@ mod tests {
             assert_eq!(r.srso.label(), "not-affected", "{name}");
             assert_eq!(r.zenbleed.label(), "not-affected", "{name}");
         }
-        // MD_CLEAR decides MDS: Nehalem's microcode has none, Skylake's does.
+        // MD_CLEAR is what splits them: Nehalem's microcode has none, Skylake's does.
         assert_eq!(decide(&nehalem(), &PROBE).0.mds.label(), "vulnerable");
         let (r, plan) = decide(&skylake(), &PROBE);
         assert_eq!(r.mds, Verdict::Mitigated(Method::Verw));
         assert!(plan.verw_on_exit);
-        // Skylake is on the Retbleed list; Haswell is not.
+        // Skylake is on the Retbleed list. Haswell (0x3C) is not.
         assert_eq!(r.retbleed.label(), "vulnerable");
         assert_eq!(decide(&intel(0x3C), &PROBE).0.retbleed.label(), "not-affected");
-        // And on the GDS list, with no GDS_CTRL: the microcode is missing.
+        // Skylake is on the GDS list and GDS_CTRL is clear, so the microcode mitigation is absent.
         assert_eq!(r.gds.label(), "vulnerable");
-        // BHI: retpoline covers a CPU with no eIBRS.
+        // No eIBRS here, so the retpoline is what covers BHI.
         assert_eq!(r.bhi, Verdict::Mitigated(Method::Retpoline));
     }
 
@@ -1001,21 +976,21 @@ mod tests {
         assert_eq!(r.mds.label(), "not-affected");
         assert_eq!(r.taa.label(), "not-affected", "TAA_NO, whatever RTM says");
         assert!(!plan.verw_on_exit);
-        // No BHI_NO and no BHI_CTRL: eIBRS alone leaves BHI open, so the syscall entry clears the BHB.
+        // No BHI_NO and no BHI_CTRL. eIBRS leaves BHI open, so syscall entry clears the BHB.
         assert_eq!(r.bhi, Verdict::Mitigated(Method::BhbClear));
         assert!(plan.bhb_clear);
         assert_eq!(plan.spec_ctrl & SPEC_CTRL_BHI_DIS_S, 0);
-        // Pre-Alder Lake bare metal: the short loop. Under a hypervisor the host core is unknown: the long one.
+        // Before Alder Lake, bare metal uses the short loop. A guest cannot see the host core, so it uses the long one.
         assert_eq!(decide(&Probe { hypervisor: false, ..icelake_server() }, &PROBE).1.bhb_loops, BHB_SHORT);
         assert_eq!(plan.bhb_loops, BHB_LONG);
         assert_eq!(plan.user_mit(), (RSB_FILL_PBRSB as u32) << 24 | 12 << 16 | 7 << 8);
         let plan = Plan { rsb_fill_on_exit: 0, ..plan };
         assert_eq!(Plan { verw_on_exit: true, bhb_loops: BHB_SHORT, ..plan }.user_mit(), 5 << 16 | 5 << 8 | 1);
-        // An Alder Lake class core whose BHI_CTRL is hidden: the long loop even on bare metal.
+        // Alder Lake with BHI_CTRL hidden still takes the long loop on bare metal.
         let adl = Probe { hypervisor: false, ident: CpuIdent { model: 0x9A, ..icelake_server().ident }, ..icelake_server() };
         let (r, plan) = decide(&adl, &PROBE);
         assert_eq!((r.bhi, plan.bhb_loops), (Verdict::Mitigated(Method::BhbClear), BHB_LONG));
-        // Every listed model is an Intel family 6 part and none is a pre-Alder Lake one.
+        // Those older models must not be given the long BHB counts.
         for m in INTEL_BHB_LONG {
             assert!(![0x6A, 0x6C, 0x7E, 0x8C, 0x8D, 0xA7, 0x55, 0x5E].contains(m), "{m:#x}");
         }
@@ -1027,7 +1002,7 @@ mod tests {
         assert_eq!(plan.user_mit() >> 8 & 0xFFFF, 0, "no loop: the word's BHB bytes are 0");
         assert_eq!(r.gds.label(), "not-affected");
         assert_eq!(r.rfds.label(), "not-affected");
-        // eIBRS also covers Retbleed on a part that would be listed.
+        // eIBRS covers Retbleed even on a model that is on the list.
         let listed = Probe { ident: CpuIdent { model: 0x7E, ..icelake_server().ident }, ..icelake_server() };
         assert_eq!(decide(&listed, &PROBE).0.retbleed, Verdict::Mitigated(Method::Eibrs));
     }
@@ -1059,20 +1034,20 @@ mod tests {
 
     #[test]
     fn the_amd_bits_beat_the_family_table() {
-        // BTC_NO clears Retbleed on a Zen 2 part; SRSO_NO clears SRSO.
+        // BTC_NO clears Retbleed on a Zen 2 part. SRSO_NO clears SRSO.
         let p = Probe { btc_no: true, srso_no: true, ..rome() };
         let r = decide(&p, &PROBE).0;
         assert_eq!(r.retbleed.label(), "not-affected");
         assert_eq!(r.srso.label(), "not-affected");
-        // Hygon's Zen derivative (family 18h) is Retbleed/SRSO material like Zen 2.
+        // Hygon family 18h follows Zen 2 for Retbleed and SRSO.
         let hygon = Probe { spec_ctrl: true, ..cpu(Vendor::Hygon, 0x18, 0x00) };
         let r = decide(&hygon, &PROBE).0;
         assert_eq!((r.retbleed.label(), r.srso.label(), r.meltdown.label()), ("vulnerable", "vulnerable", "not-affected"));
         assert_eq!(decide(&Probe { btc_no: true, ..hygon }, &PROBE).0.retbleed.label(), "not-affected");
-        // AutoIBRS on an Intel part is ignored (the bit is AMD's).
+        // AutoIBRS is an AMD bit. On Intel it is ignored.
         let p = Probe { auto_ibrs: true, ..nehalem() };
         assert_eq!(decide(&p, &PROBE).0.spectre_v2, Verdict::Mitigated(Method::Retpoline));
-        // IBRS_ALL without SPEC_CTRL is not eIBRS: nothing to write.
+        // IBRS_ALL without SPEC_CTRL is not eIBRS. There is no MSR to write.
         let p = Probe { spec_ctrl: false, ..icelake_server() };
         assert_eq!(decide(&p, &PROBE).0.spectre_v2, Verdict::Mitigated(Method::Retpoline));
     }
@@ -1085,21 +1060,21 @@ mod tests {
         p.ucode_rev = 0x0830_107A;
         assert_eq!(decide(&p, &PROBE).0.zenbleed.label(), "not-affected");
         assert!(!decide(&p, &PROBE).1.de_cfg_zenbleed);
-        // Rome's model 0x31 has no entry: the bit is set whatever the revision.
+        // Rome model 0x31 is not in the fixed-microcode table, so DE_CFG is set at any revision.
         let p = Probe { ucode_rev: u32::MAX, ..rome() };
         assert_eq!(decide(&p, &PROBE).0.zenbleed, Verdict::Mitigated(Method::DeCfg));
-        // Outside the ranges, or without AVX, nothing is affected.
+        // Outside those model ranges, or without AVX, Zenbleed does not apply.
         assert_eq!(decide(&epyc(0x17, 0x01), &PROBE).0.zenbleed.label(), "not-affected");
         assert_eq!(decide(&Probe { avx: false, ..rome() }, &PROBE).0.zenbleed.label(), "not-affected");
         assert_eq!(decide(&epyc(0x19, 0x30), &PROBE).0.zenbleed.label(), "not-affected");
-        // Only a Zen 2 AMD part reads the microcode revision.
+        // Only a Zen 2 AMD part needs the microcode revision.
         assert!(needs_ucode_rev(&rome().ident));
         assert!(!needs_ucode_rev(&milan().ident) && !needs_ucode_rev(&skylake().ident));
     }
 
     #[test]
     fn verw_needs_microcode_that_clears_the_buffers() {
-        // RFDS: an Alder Lake part with RFDS_CLEAR is mitigated, without it vulnerable.
+        // Model 0x97 is on the RFDS list. RFDS_CLEAR mitigates it; without that bit it stays vulnerable.
         let adl = Probe { has_arch_caps: true, arch_caps: arch_cap::RDCL_NO | arch_cap::IBRS_ALL | arch_cap::MDS_NO
             | arch_cap::TAA_NO | arch_cap::GDS_NO, spec_ctrl: true, md_clear: true, ..intel(0x97) };
         assert_eq!(decide(&adl, &PROBE).0.rfds.label(), "vulnerable");
@@ -1109,7 +1084,7 @@ mod tests {
         assert!(plan.verw_on_exit);
         assert_eq!(decide(&Probe { arch_caps: adl.arch_caps | arch_cap::RFDS_NO, ..adl }, &PROBE).0.rfds.label(),
                    "not-affected");
-        // TAA: only with TSX.
+        // TAA needs TSX. Skylake without RTM is not affected.
         let tsx = Probe { rtm: true, ..skylake() };
         assert_eq!(decide(&tsx, &PROBE).0.taa, Verdict::Mitigated(Method::Verw));
         assert_eq!(decide(&skylake(), &PROBE).0.taa.label(), "not-affected");
@@ -1133,32 +1108,31 @@ mod tests {
 
     #[test]
     fn the_policies_are_n_probe_require() {
-        // n: nothing is looked at, nothing is done.
+        // Choice `n` skips the bug and writes nothing.
         let (r, plan) = decide(&skylake(), &Policies::all(ExtPolicy::Never));
         assert!(r.rows().iter().all(|(_, v)| *v == Verdict::Off));
         assert_eq!(plan, Plan::NONE);
-        // One choice at a time.
         let p = Policies { spectre_v2: ExtPolicy::Never, ..PROBE };
         let (r, _) = decide(&skylake(), &p);
         assert_eq!(r.spectre_v2, Verdict::Off);
         assert_eq!(r.bhi.label(), "vulnerable", "BHI depends on the Spectre v2 choice");
-        // require: refuses a CPU left vulnerable, names the symbol.
+        // `require` refuses a CPU left open, and names the symbol.
         let req = Policies { meltdown: ExtPolicy::Require, ..PROBE };
         let (r, _) = decide(&skylake(), &req);
         let f = r.refusal(&req).expect("Skylake is Meltdown-vulnerable");
         assert_eq!((f.name, f.symbol), ("meltdown", "X86_MIT_MELTDOWN"));
-        // ... and passes one that is not.
+        // Ice Lake has RDCL_NO, so the same `require` finds nothing to refuse.
         assert_eq!(decide(&icelake_server(), &req).0.refusal(&req), None);
-        // probe never refuses.
+        // `probe` never refuses, even when a bug stays open.
         assert_eq!(decide(&skylake(), &PROBE).0.refusal(&PROBE), None);
-        // require on Spectre v2 means the hardware modes: no thunk is built.
+        // `require` on Spectre v2 allows only the hardware modes. That build has no thunk.
         let req = Policies { spectre_v2: ExtPolicy::Require, ..PROBE };
         let (r, _) = decide(&skylake(), &req);
         assert_eq!(r.spectre_v2.label(), "vulnerable");
         assert_eq!(r.refusal(&req).map(|f| f.symbol), Some("X86_MIT_SPECTRE_V2"));
         assert_eq!(decide(&icelake_server(), &req).0.spectre_v2, Verdict::Mitigated(Method::Eibrs));
         assert_eq!(decide(&genoa(), &req).0.spectre_v2, Verdict::Mitigated(Method::AutoIbrs));
-        // MDS and TAA share one choice.
+        // MDS and TAA share one choice, so the first hole is the one named.
         let req = Policies { mds_taa: ExtPolicy::Require, ..PROBE };
         assert_eq!(decide(&nehalem(), &req).0.refusal(&req).map(|f| f.name), Some("mds"));
     }
@@ -1189,7 +1163,7 @@ mod tests {
         assert_eq!(r.meltdown.label(), "vulnerable");
         assert_eq!(r.mds.label(), "vulnerable");
         let none = Policies { zenbleed: ExtPolicy::Require, ..PROBE };
-        // Zenbleed is an AMD erratum: another vendor simply is not in range.
+        // Zenbleed is an AMD erratum. Any other vendor is out of range.
         assert_eq!(decide(&cpu(Vendor::Unknown, 0x17, 0x31), &none).0.zenbleed.label(), "not-affected");
     }
 
@@ -1204,14 +1178,13 @@ mod tests {
 
     #[test]
     fn the_thunk_patch_is_a_bare_indirect_jump_and_int3s() {
-        // The assembled retpoline needs no write; the hardware-protected body
-        // is `jmp *%r11` (41 FF E3) followed by int3 to the end of the thunk.
+        // The assembled retpoline needs no write. Hardware mode is `jmp *%r11` (`41 FF E3`) and then `int3` to the end of the thunk.
         assert_eq!(thunk_patch(ThunkMode::Retpoline), None);
         let b = thunk_patch(ThunkMode::Direct).unwrap();
         assert_eq!(&b[..3], &[0x41, 0xFF, 0xE3]);
         assert!(b[3..].iter().all(|&x| x == 0xCC), "nothing after the jump may execute");
         assert_eq!(b.len(), THUNK_BYTES);
-        // The decision picks Direct exactly where hardware protects the branches.
+        // Direct is chosen only where the hardware already covers the branches.
         for (p, direct) in [(skylake(), false), (icelake_server(), true), (rome(), false), (genoa(), true)] {
             let (_, plan) = decide(&p, &PROBE);
             assert_eq!(thunk_patch(plan.thunk).is_some(), direct);

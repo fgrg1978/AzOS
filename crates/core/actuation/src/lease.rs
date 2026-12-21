@@ -1,16 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Effect leases: a non-Safe effect holds only while its holder keeps
-//! commanding. Keyed by (holder, kind, subject); it holds at exactly
-//! `armed + period` and lapses one tick later. The table decides and drives
-//! nothing.
-//!
-//! Ticks are the caller's `Option<u64>`. `None` expires nothing by time; a
-//! lease armed then is stamped by the first [`LeaseTable::expire_check`] with
-//! a clock. Sums saturate, so a deadline never wraps to a small one.
-//! Lock-free: `state` is `generation << 2 | FREE / ARMED / BUSY`, taken by one
-//! compare-and-swap, so a lapse fires once. A [`Handle`] past the lease's end
-//! misses the slot's next lease. `next_due` is a hint and only ever too early.
+//! It holds at exactly `armed + period` and lapses one tick later. `None` expires nothing by time; a lease armed then is stamped by the first [`LeaseTable::expire_check`] with a clock. Sums saturate, so a deadline never wraps to a small one.
+//! `state` is `generation << 2 | FREE / ARMED / BUSY`, taken by one compare-and-swap, so a lapse fires once. A [`Handle`] past the lease's end misses the slot's next lease. `next_due` is a hint and only ever too early.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -18,11 +9,9 @@ const FREE: u64 = 0;
 const ARMED: u64 = 1;
 const BUSY: u64 = 2;
 
-/// A renewal that finds the slot busy waits for the other change this many
-/// times before it gives up with [`RenewError::Contended`].
+/// A renewal that finds the slot busy waits for the other change this many times before it gives up with [`RenewError::Contended`].
 const SPIN: u32 = 1024;
 
-/// Why a lease fired.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum Cause {
@@ -30,11 +19,9 @@ pub enum Cause {
     Period = 1,
     /// The deadline the last command carried passed first.
     Call = 2,
-    /// The holder's capability was revoked.
     Revoke = 3,
 }
 
-/// A lease that lapsed: what the gate drives and what the receipt names.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Fire {
     pub holder: u32,
@@ -42,7 +29,6 @@ pub struct Fire {
     pub subject: u16,
     /// The Safe op to drive (the row's `fallback`, as the kind's driver numbers it).
     pub fallback: u8,
-    /// The sequence number of the last command admitted under the lease.
     pub last_seq: u32,
     /// The tick the lease expired at (0 for a revocation: it had none to miss).
     pub deadline: u64,
@@ -51,14 +37,13 @@ pub struct Fire {
     pub cause: Cause,
 }
 
-/// A lease in the table: the slot and the generation it had when armed.
+/// The slot and the generation it had when armed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Handle {
     slot: u16,
     gen: u64,
 }
 
-/// Why a lease was not armed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ArmError {
     /// Every slot is live: an effect that cannot be leased is not issued.
@@ -67,14 +52,11 @@ pub enum ArmError {
     BadPeriod,
 }
 
-/// Why a handle was not renewed or released.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RenewError {
-    /// The lease has ended (it fired, was revoked or released): the handle is
-    /// not the slot's any more.
+    /// The lease has ended (it fired, was revoked or released): the handle is not the slot's any more.
     Stale,
-    /// Another change held the slot for longer than the caller waits. The
-    /// holder is renewing in parallel with itself; the other call did it.
+    /// Another change held the slot for longer than the caller waits. The holder is renewing in parallel with itself; the other call did it.
     Contended,
 }
 
@@ -112,8 +94,7 @@ fn key_of(who: u32) -> u32 {
     who & 0xff00_ffff
 }
 
-/// The deadline a command at `now` sets: the period's, or the call's when that
-/// is earlier. Never 0 (0 is "not stamped"). `None` with no clock.
+/// The period's deadline, or the call's when that is earlier. Never 0 (0 is "not stamped"). `None` with no clock.
 fn stamp(now: Option<u64>, period: u64, call: Option<u64>) -> (u64, bool) {
     let Some(now) = now else { return (0, false) };
     let by_period = now.saturating_add(period);
@@ -123,8 +104,7 @@ fn stamp(now: Option<u64>, period: u64, call: Option<u64>) -> (u64, bool) {
     }
 }
 
-/// Microseconds as timer ticks at `freq` Hz, saturating, and at least one tick
-/// for a non-zero period (a lease must not lapse inside its own tick).
+/// Microseconds as timer ticks at `freq` Hz, saturating, and at least one tick for a non-zero period (a lease must not lapse inside its own tick).
 pub fn us_to_ticks(us: u64, freq: u64) -> u64 {
     if us == 0 {
         return 0;
@@ -133,13 +113,11 @@ pub fn us_to_ticks(us: u64, freq: u64) -> u64 {
     (t.min(u64::MAX as u128) as u64).max(1)
 }
 
-/// A fixed table of `N` leases.
 pub struct LeaseTable<const N: usize> {
     slots: [Slot; N],
     next_due: AtomicU64,
 }
 
-/// The kernel's table, `EFFECT_LEASE_MAX` slots (Kconfig).
 pub type Leases = LeaseTable<{ azos_limits::EFFECT_LEASE_MAX as usize }>;
 
 impl<const N: usize> Default for LeaseTable<N> {
@@ -159,11 +137,9 @@ impl<const N: usize> LeaseTable<N> {
         }
     }
 
-    /// Arm a lease for (`holder`, `kind`, `subject`) after its first admitted
-    /// command, number `seq`, at `now`; `call` is the absolute deadline that
-    /// command carried. `period` ticks, `fallback` the Safe op to drive.
+    /// Arm (`holder`, `kind`, `subject`) after command `seq` at `now`. `call` is the absolute deadline that command carried. `period` is ticks, `fallback` the Safe op to drive.
     /// The caller arms a key once (find it first, or use [`Self::touch`]).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "one parameter per lease field")]
     pub fn arm(
         &self,
         holder: u32,
@@ -201,7 +177,6 @@ impl<const N: usize> LeaseTable<N> {
         Err(ArmError::Full)
     }
 
-    /// Take a live lease for a change: ARMED to BUSY.
     fn take(&self, h: Handle) -> Result<&Slot, RenewError> {
         let s = self.slots.get(h.slot as usize).ok_or(RenewError::Stale)?;
         let armed = h.gen << 2 | ARMED;
@@ -215,20 +190,16 @@ impl<const N: usize> LeaseTable<N> {
         Err(RenewError::Contended)
     }
 
-    /// A command admitted under the lease: its deadline moves to `now + period`
-    /// (or `call`, when that is earlier) and `seq` is the last command.
     pub fn renew(&self, h: Handle, now: Option<u64>, seq: u32, call: Option<u64>) -> Result<(), RenewError> {
         let s = self.take(h)?;
         let (d, by_call) = stamp(now, s.period.load(Ordering::Relaxed), call);
         s.deadline.store(d, Ordering::Relaxed);
         s.last.store((seq as u64) << 1 | by_call as u64, Ordering::Relaxed);
-        // An earlier deadline than the hint (a short call deadline) lowers it.
         self.lower_hint(d);
         s.state.store(h.gen << 2 | ARMED, Ordering::Release);
         Ok(())
     }
 
-    /// The live lease of a key, if any.
     pub fn find(&self, holder: u32, kind: u8, subject: u16) -> Option<Handle> {
         let key = key_of(pack_who(kind, 0, subject));
         for (i, s) in self.slots.iter().enumerate() {
@@ -243,9 +214,7 @@ impl<const N: usize> LeaseTable<N> {
         None
     }
 
-    /// A command admitted under the key's lease: renew it, or arm it. What the
-    /// gate calls on every admitted command of a row that declares a lease.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "one parameter per lease field")]
     pub fn touch(
         &self,
         holder: u32,
@@ -266,9 +235,7 @@ impl<const N: usize> LeaseTable<N> {
         self.arm(holder, kind, subject, period, fallback, seq, now, call)
     }
 
-    /// The holder ends the lease without a fallback (its last command left the
-    /// device where it should be). A released lease never fires. `false` when
-    /// the handle is stale.
+    /// The holder ends the lease without a fallback (its last command left the device where it should be). A released lease never fires. `false` when the handle is stale.
     pub fn release(&self, h: Handle) -> bool {
         match self.take(h) {
             Ok(s) => {
@@ -295,9 +262,7 @@ impl<const N: usize> LeaseTable<N> {
         s.state.store(gen.wrapping_add(1) << 2 | FREE, Ordering::Release);
     }
 
-    /// The tick's check at `now`: every lease whose deadline has passed is
-    /// handed to `f` once and freed. Returns how many. With no clock nothing
-    /// fires by time. One load and a compare when nothing is due.
+    /// Every lease whose deadline has passed is handed to `f` once and freed. With no clock nothing fires by time.
     pub fn expire_check(&self, now: Option<u64>, mut f: impl FnMut(Fire)) -> u32 {
         let Some(now) = now else { return 0 };
         let hint = self.next_due.load(Ordering::Acquire);
@@ -341,8 +306,7 @@ impl<const N: usize> LeaseTable<N> {
                 min = 0;
                 continue;
             }
-            // A renewal may have completed between the load and the claim (the
-            // state word is the same): its deadline is visible now.
+            // A renewal may have completed between the load and the claim (the state word is the same): its deadline is visible now.
             let d = s.deadline.load(Ordering::Relaxed);
             if d == 0 || now <= d {
                 s.state.store(gen << 2 | ARMED, Ordering::Release);
@@ -357,8 +321,7 @@ impl<const N: usize> LeaseTable<N> {
         fired
     }
 
-    /// The holder's capability was revoked: every lease it holds fires now,
-    /// with or without a clock. Returns how many.
+    /// Every lease this holder still has fires now, with or without a clock.
     pub fn revoke(&self, holder: u32, now: Option<u64>, mut f: impl FnMut(Fire)) -> u32 {
         let mut fired = 0;
         for s in self.slots.iter() {
@@ -376,12 +339,10 @@ impl<const N: usize> LeaseTable<N> {
         fired
     }
 
-    /// Leases that are live now (diagnostic, and the tests').
     pub fn live(&self) -> usize {
         self.slots.iter().filter(|s| s.state.load(Ordering::Relaxed) & 3 != FREE).count()
     }
 
-    /// The hint the tick compares against (the tests').
     pub fn next_due(&self) -> u64 {
         self.next_due.load(Ordering::Relaxed)
     }

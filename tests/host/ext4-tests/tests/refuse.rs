@@ -195,7 +195,7 @@ fn a_dot_after_a_file_is_not_a_directory() {
     assert_eq!(v.resolve(b"hello.txt/", true).map(|i| i.is_file()), Ok(true), "a trailing slash alone is the file");
 }
 
-/// A symlink under 60 bytes whose inode owns a block (an ext2-style volume) keeps its target in that block, not in `i_block`: the block number is not the target.
+/// **Discriminates.** A symlink under 60 bytes whose inode owns a block (an ext2-style volume) keeps its target in that block, not in `i_block`: the block number is not the target.
 ///
 /// **Canary.** `symlink-blocks-canary`: `i_blocks` is not looked at.
 #[test]

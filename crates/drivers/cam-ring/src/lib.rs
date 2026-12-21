@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The frame class's pool: one producer, many readers, buffers lent and not owned; a camera
-//! driver writes into it through [`FrameSink`].
+//! A single camera producer writes through [`FrameSink`]. Multiple readers borrow buffers from the pool.
 
 #![no_std]
 

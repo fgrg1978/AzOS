@@ -1,22 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The IEEE 1588-2019 (PTP version 2) message codec, the subset an end-to-end
-//! slave speaks: Announce, Sync, Follow_Up, Delay_Req and Delay_Resp, carried by
-//! UDP (ports 319 and 320, `transportSpecific` 0).
-//!
-//! No allocation, no clock: [`parse`] reads a datagram or a frame's payload,
-//! the `encode_*` functions write into a caller's buffer and return the
-//! length. Timestamps are signed nanoseconds on the sender's scale (`i128`: a
-//! 48-bit second count times 10^9 does not fit 64 bits), the correction field
-//! keeps its wire unit (nanoseconds times 2^16) in [`Header::correction`].
+//! Slice of IEEE 1588-2019 (PTP version 2) an end-to-end slave speaks: Announce, Sync, Follow_Up, Delay_Req, Delay_Resp. UDP ports 319 and 320, `transportSpecific` 0.
+//! Timestamps are signed nanoseconds on the sender's scale. Forty-eight bits of seconds times 10^9 overflows 64 bits, so the value is an `i128`. [`Header::correction`] stays in its wire unit, nanoseconds times 2^16.
 
-/// Longest message this codec writes or reads (an Announce).
+/// Longest message the codec writes or reads. An Announce.
 pub const MSG_MAX: usize = 64;
 
-/// The header every message starts with.
 pub const HEADER_LEN: usize = 34;
 
-/// `messageType`s (the low nibble of the first byte).
+/// `messageType` values. Low nibble of the first byte.
 pub mod mt {
     pub const SYNC: u8 = 0x0;
     pub const DELAY_REQ: u8 = 0x1;
@@ -25,22 +17,22 @@ pub mod mt {
     pub const ANNOUNCE: u8 = 0xB;
 }
 
-/// `flagField` bits (octet 0 is the high byte).
+/// `flagField` bits. Octet 0 is the high byte.
 pub mod flag {
-    /// A Sync is followed by a Follow_Up with the timestamp.
+    /// Two-step: a Follow_Up carries the Sync timestamp.
     pub const TWO_STEP: u16 = 0x0200;
     /// Announce: `currentUtcOffset` is valid.
     pub const UTC_OFFSET_VALID: u16 = 0x0004;
-    /// Announce: the grandmaster's time is on the PTP (TAI) timescale.
+    /// Announce: grandmaster time is on the PTP (TAI) scale.
     pub const PTP_TIMESCALE: u16 = 0x0008;
-    /// Announce: an alternate master's: not to be used.
+    /// Announce from an alternate master. Do not follow it.
     pub const ALTERNATE_MASTER: u16 = 0x0100;
 }
 
-/// The `transportSpecific` nibble of a UDP (IEEE 1588) message.
+/// `transportSpecific` nibble of a UDP (IEEE 1588) message.
 pub const TS_1588: u8 = 0;
 
-/// `controlField` (the legacy field of version 1; version 2 still fills it).
+/// `controlField`, a version-1 leftover that version 2 still fills in.
 const fn control(t: u8) -> u8 {
     match t {
         mt::SYNC => 0,
@@ -51,14 +43,12 @@ const fn control(t: u8) -> u8 {
     }
 }
 
-/// A port: the clock's EUI-64-shaped identity and a port number.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PortId {
     pub clock: [u8; 8],
     pub port: u16,
 }
 
-/// The common header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     pub transport_specific: u8,
@@ -66,7 +56,7 @@ pub struct Header {
     pub len: u16,
     pub domain: u8,
     pub flags: u16,
-    /// Nanoseconds times 2^16 (what bridges add as residence time).
+    /// Nanoseconds times 2^16. Bridges add residence time here.
     pub correction: i64,
     pub source: PortId,
     pub seq: u16,
@@ -74,18 +64,16 @@ pub struct Header {
 }
 
 impl Header {
-    /// A header for a message this port sends.
     pub fn new(transport_specific: u8, msg_type: u8, domain: u8, source: PortId, seq: u16) -> Header {
         Header { transport_specific, msg_type, len: 0, domain, flags: 0, correction: 0, source, seq, log_interval: 0x7F }
     }
 
-    /// The correction field in whole nanoseconds, rounded toward minus infinity.
+    /// Correction in whole nanoseconds, rounded toward minus infinity.
     pub fn correction_ns(&self) -> i128 {
         (self.correction >> 16) as i128
     }
 }
 
-/// What a message after the header says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Body {
     Announce(Announce),
@@ -95,10 +83,10 @@ pub enum Body {
     DelayResp { receive: i128, requesting: PortId },
 }
 
-/// The announced grandmaster and the path to it (IEEE 1588 §13.5).
+/// Announced grandmaster, and the path to it (IEEE 1588 §13.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Announce {
-    /// Seconds TAI minus UTC.
+    /// TAI minus UTC, in seconds.
     pub utc_offset: i16,
     pub priority1: u8,
     pub class: u8,
@@ -110,14 +98,13 @@ pub struct Announce {
     pub time_source: u8,
 }
 
-/// Why a message was not read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParseError {
-    /// Shorter than its header or its type's body, or `messageLength` is.
+    /// Shorter than the header, this type's body, or the stated `messageLength`.
     Short,
     /// `versionPTP` is not 2.
     Version,
-    /// A message type this codec does not read (Signaling, Management).
+    /// Signaling, Management, or another type this codec skips.
     Type,
 }
 
@@ -161,14 +148,13 @@ fn put_header(out: &mut [u8], h: &Header, len: usize) {
     out[33] = h.log_interval as u8;
 }
 
-/// A Delay_Req: header plus the (zero) origin timestamp. Returns the length.
+/// Delay_Req: header plus a zero origin timestamp.
 pub fn encode_request(out: &mut [u8; MSG_MAX], h: &Header) -> usize {
     put_header(out, h, 44);
     44
 }
 
-/// A Sync or a Follow_Up carrying `ts` (the origin or precise origin timestamp).
-/// Only a master writes one: the host tests' scripted master.
+/// Sync or Follow_Up carrying `ts`. A master sends these; tests build them.
 #[cfg(test)]
 pub fn encode_time(out: &mut [u8; MSG_MAX], h: &Header, ts: i128) -> usize {
     put_header(out, h, 44);
@@ -176,8 +162,7 @@ pub fn encode_time(out: &mut [u8; MSG_MAX], h: &Header, ts: i128) -> usize {
     44
 }
 
-/// A Delay_Resp: a timestamp and the port that asked. Only a master sends it:
-/// the host tests' scripted master.
+/// Delay_Resp: receive timestamp and the port that asked. A master sends this; tests build it.
 #[cfg(test)]
 pub fn encode_response(out: &mut [u8; MSG_MAX], h: &Header, ts: i128, requesting: PortId) -> usize {
     put_header(out, h, 54);
@@ -186,7 +171,7 @@ pub fn encode_response(out: &mut [u8; MSG_MAX], h: &Header, ts: i128, requesting
     54
 }
 
-/// An Announce. Only a master sends it: the host tests' scripted master.
+/// Announce. A master sends this; tests build it.
 #[cfg(test)]
 pub fn encode_announce(out: &mut [u8; MSG_MAX], h: &Header, a: &Announce) -> usize {
     put_header(out, h, 64);
@@ -202,7 +187,6 @@ pub fn encode_announce(out: &mut [u8; MSG_MAX], h: &Header, a: &Announce) -> usi
     64
 }
 
-/// Read one message.
 pub fn parse(b: &[u8]) -> Result<(Header, Body), ParseError> {
     if b.len() < HEADER_LEN {
         return Err(ParseError::Short);
@@ -221,8 +205,8 @@ pub fn parse(b: &[u8]) -> Result<(Header, Body), ParseError> {
         seq: u16::from_be_bytes([b[30], b[31]]),
         log_interval: b[33] as i8,
     };
-    // The length the sender states must be there; trailing bytes (a TLV) are ignored.
-    let need = |n: usize| if b.len() >= n && h.len as usize >= n { Ok(()) } else { Err(ParseError::Short) };
+    // The stated `messageLength` has to lie inside the buffer. Bytes past it (a TLV) are ignored.
+    let need = |n: usize| if (n..=b.len()).contains(&(h.len as usize)) { Ok(()) } else { Err(ParseError::Short) };
     let body = match h.msg_type {
         mt::SYNC => {
             need(44)?;

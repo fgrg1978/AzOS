@@ -1,40 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What a lost companion session or verdict arms, per robot profile. Pure, so
-//! the kernel (`azos_safety_core::frames`) and the ring-3 engine
-//! (`companion_client`) can both compile it and cannot drift apart.
-//!
-//! Wheeled and Ackermann stop. The drivetrain coasts at duty 0, and degraded
-//! mode refuses every motor write until the operator's signed clear.
-//!
-//! A drone's motors stay powered in the air. The engine starts no manoeuvre
-//! and the kernel hands control to the flight failsafe
-//! (`azos_flight::failsafe` holds position, then lands). Motors stop on the
-//! ground, disarmed, or on an e-stop.
-//!
-//! A humanoid is meant to hold a safe posture. Nothing in the tree does that
-//! yet, so the hold is the stop: every joint drive is halted through the
-//! motor gate, same as the ground profiles. A posture controller attaches
-//! there.
+//! Lost-session effects per profile, shared so the kernel and the ring-3 engine cannot drift.
+//! A drone stays powered and hands off to the flight failsafe. A humanoid hold is a stop: nothing in the tree holds a posture.
 
-/// The engine's report of the companion link to the kernel (`PKT_LINK_STATE`
-/// payload byte). The session is up: also sent as a beat while it stays up.
+/// `PKT_LINK_STATE` payload. The session is up, also sent as a beat while it stays up.
 pub const LINK_UP: u8 = 1;
-/// An established session ended.
 pub const LINK_LOST: u8 = 0;
-/// The inference verdict has been missing for [`VERDICT_LOSS_MS`].
 pub const LINK_VERDICT_LOST: u8 = 2;
-/// The engine reports a live session this often (ms).
 pub const LINK_BEAT_MS: u64 = 250;
-/// The kernel arms containment when a session reported up has gone this long
-/// without a report (ms): the engine stopped.
+/// The kernel arms containment when a session reported up has gone this long without a report: the engine stopped.
 pub const LINK_SILENCE_MS: u64 = 1_000;
-/// A session whose companion sends no frame for this long is lost (ms).
+/// A session whose companion sends no frame for this long is lost.
 pub const LINK_RX_SILENCE_MS: u64 = 3_000;
-/// A verdict missing continuously for this long counts as lost (ms).
 pub const VERDICT_LOSS_MS: u64 = 2_000;
 
-/// Values of `ROBOT_TYPE_ID`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
     Wheeled,
@@ -43,14 +22,11 @@ pub enum Profile {
     Ackermann,
 }
 
-/// What losing the session does under a profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Effects {
-    /// Drives are stopped: duty 0 now and every motor write refused after.
+    /// Duty 0 now, and every motor write refused after.
     pub stop_drive: bool,
-    /// The posture hold runs.
     pub posture_hold: bool,
-    /// Control goes to the flight failsafe.
     pub flight_handoff: bool,
 }
 

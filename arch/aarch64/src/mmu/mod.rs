@@ -211,7 +211,9 @@ const IDX_MASK: usize = GRANULE.entries() - 1;
 const ROOT_MASK: usize = GRANULE.root_entries() - 1;
 const IDX_BITS: usize = GRANULE.index_bits();
 
-/// Plain constants, not `GRANULE.vpn`: inlined into `mm`'s walks this must fold to `(va >> (12 + 9 * level)) & 0x1FF` at 4 KiB even when `level` is a loop variable.
+/// Plain constants, not `GRANULE.vpn`. Inlined into `mm`'s walks, this has to
+/// fold to `(va >> (12 + 9 * level)) & 0x1FF` at 4 KiB even when `level` is a
+/// loop variable.
 #[inline]
 pub const fn vpn(va: usize, level: usize) -> usize {
     let mask = if level == LEVELS - 1 { ROOT_MASK } else { IDX_MASK };
@@ -221,7 +223,7 @@ const _: () = assert!(vpn(0x7F_FFFF_F000, 2) == GRANULE.vpn(0x7F_FFFF_F000, 2));
 
 #[path = "pte_fmt.rs"]
 pub mod pte_fmt;
-#[allow(unused_imports)] // reason: the crate's public surface; a #[path] host include uses few of them
+#[allow(unused_imports, reason = "the crate's public surface; a #[path] host include uses few of them")]
 pub use pte_fmt::{empty, is_leaf, is_table, is_valid, make_table, phys_addr, AF};
 use pte_fmt::{AP_EL0, AP_RO, CONT, DBM, OA_MASK, PXN, TYPE_TABLE_OR_PAGE, UXN, VALID};
 const ATTRIDX_SHIFT: u32 = 2;
@@ -325,7 +327,9 @@ fn perms_from_attr_bits(word: u64) -> PagePerms {
     let user = word & AP_EL0 != 0;
     // A GCS leaf has AP[2] clear but grants no plain store. Decode it read-only or a rebuild becomes writable.
     let ro = word & AP_RO != 0 || pie::is_gcs_leaf(word);
-    // User exec comes from UXN. PXN is set on every user page (ret2usr), so reading exec from PXN would strip it on a rewrite. Kernel leaves always have UXN, so their exec comes from PXN.
+    // User exec comes from UXN. PXN is set on every user page (ret2usr), so
+    // reading exec from PXN would strip it on a rewrite. Kernel leaves always
+    // have UXN, so their exec comes from PXN.
     let exec = if user { word & UXN == 0 } else { word & PXN == 0 };
     PagePerms {
         read: true,

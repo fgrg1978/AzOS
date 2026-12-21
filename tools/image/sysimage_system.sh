@@ -5,7 +5,7 @@
 # Build the QEMU development system of one ISA with Kconfig SHARED_SYSIMAGE on,
 # into its own output tree, for tools/gate/sysimage_boot_row.sh.
 #
-#   tools/image/sysimage_system.sh <riscv64|aarch64> [out dir]
+#   tools/image/sysimage_system.sh <riscv64|aarch64|x86_64> [out dir]
 #
 # Prints two lines: the kernel image and the system volume. The configuration
 # is the ISA's `generic-sbc-<isa>-dev+qemu+linux+gui` defconfig with the
@@ -13,7 +13,7 @@
 
 set -eu
 isa="${1:-}"
-case "$isa" in riscv64|aarch64) ;; *) echo "usage: $0 <riscv64|aarch64> [out dir]" >&2; exit 2 ;; esac
+case "$isa" in riscv64|aarch64|x86_64) ;; *) echo "usage: $0 <riscv64|aarch64|x86_64> [out dir]" >&2; exit 2 ;; esac
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 out="${2:-${AZOS_OUT:?}/sysimg-system-$isa}"
 mkdir -p "$out"

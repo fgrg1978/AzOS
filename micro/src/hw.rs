@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The riscv32 machine layer: `mtime`/`mtimecmp` on the CLINT, the 16550
-//! console, the PMP CSRs, and the copy from a task's memory. The kernel
-//! reaches all of it through [`Hw`](crate::kernel::Hw); the encodings are
-//! `pmp_core`'s.
+//! riscv32 machine layer: CLINT `mtime`/`mtimecmp`, the 16550, the PMP CSRs, and copies out of task memory.
+//! The kernel reaches them through [`Hw`](crate::kernel::Hw). Byte encodings live in `pmp_core`.
 
 use core::arch::asm;
 
@@ -29,7 +27,7 @@ fn wr(addr: usize, v: u32) {
     unsafe { core::ptr::write_volatile(addr as *mut u32, v) }
 }
 
-/// `mtime`, read so a carry between the two halves cannot tear it.
+/// `mtime`. The high half is read again so a carry between the halves cannot tear the value.
 pub fn mtime() -> u64 {
     loop {
         let hi = rd(MTIME + 4);
@@ -40,15 +38,15 @@ pub fn mtime() -> u64 {
     }
 }
 
-/// Arm the timer interrupt for `at` (an `mtime` value), the spec's
-/// tear-free order: high half to all ones, then low, then high.
+/// Arm the timer interrupt for `at`, an `mtime` value.
+/// The spec's order avoids a torn compare: high half all ones, then low, then high.
 pub fn arm_timer(at: u64) {
     wr(MTIMECMP + 4, u32::MAX);
     wr(MTIMECMP, at as u32);
     wr(MTIMECMP + 4, (at >> 32) as u32);
 }
 
-/// Write bytes to the UART, polling the transmitter (LF becomes CR LF).
+/// Write bytes to the UART. LF goes out as CR LF.
 pub fn uart_write(bytes: &[u8]) {
     for &b in bytes {
         if b == b'\n' {
@@ -58,8 +56,8 @@ pub fn uart_write(bytes: &[u8]) {
     }
 }
 
-/// The UART as a `core::fmt::Write` sink, for the boot and the kernel-trap
-/// messages (the kernel proper writes through `Hw::console`).
+/// UART as a `core::fmt::Write` sink, for boot text and kernel-trap text.
+/// The kernel itself writes through `Hw::console`.
 pub struct Console;
 
 impl core::fmt::Write for Console {
@@ -107,8 +105,8 @@ impl Hw for Machine {
     }
 
     fn program_pmp(&mut self, table: &[PmpEntry; PMP_ENTRIES]) {
-        // Switch every entry off first: a half-written table is never a
-        // permissive one, whatever order the CSRs are written in.
+        // Turn every entry off before installing the new table.
+        // A half-written table must not open anything, whatever order the CSRs land in.
         let per_word = core::mem::size_of::<usize>();
         let words = pmp_core::cfg_words(PMP_ENTRIES, per_word);
         for w in 0..words {

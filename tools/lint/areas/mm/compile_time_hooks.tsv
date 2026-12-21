@@ -1,0 +1,58 @@
+# The kernel's compile-time test hooks (kernel/Cargo.toml features named as
+# a smoke, canary, probe, ... that no Kconfig symbol owns): what a build
+# selection may still add by name (tools/build/kconfig_to_cargo.py --select). F6
+# moves each `pending` one to a runtime name armed by the kernel command line
+# (`canary=`, kernel/src/canary_rt.rs), so its row boots the base row's kernel
+# instead of building one; the target is about 40 compile-time features left.
+#
+# The classes that stay compile-time (tools/lint/kconfig_lint.py HOOK_CLASSES):
+# `const` (the canary changes a constant an asm block or a const item takes),
+# `secure-boot` (its kernel enforces secure boot, where canary= is compiled
+# out), `host-shared` (a host-test crate builds the same source with the same
+# feature), and
+# `hot`: a site on the trap, interrupt, syscall, IPC, context-switch, TLB or
+# allocator path, where a runtime `canary!` costs on every pass: one load, one
+# bit test and a branch (3 instructions on riscv64), against a null syscall
+# of 334 instructions (bench-minimal under -icount: 0.9 % a site)
+# and an IPC round trip of about 1,933 (riscv64, Chain E: 0.16 % a
+# site); a cargo feature compiles to nothing. Each such line names the path. tools/lint/kconfig_lint.py checks this list against
+# kernel/Cargo.toml in both directions: a new hook is a runtime name, or a
+# `hot` line here.
+#
+# feature<TAB>class<TAB>why
+budget-exec-zeroes-canary	pending	crates/core/mm/src/budget.rs: reset_keeping, at an exec (ktest budget_exec_keeps_the_object_pages)
+cow-reuse-canary	hot	crates/core/mm/src/cow.rs: the copy-on-write fault
+cow-ro-canary	hot	crates/core/mm/src/cow.rs: the copy-on-write fault
+cow-shared-write-canary	host-shared	crates/core/mm/src/pager_ops.rs: syscall-tests builds the same source with this feature
+cow-spurious-canary	hot	crates/core/mm/src/cow.rs: the copy-on-write fault
+demand-region-canary	hot	crates/core/mm/src/vmm_fault.rs: the page-table walk
+kheap-guard-hold-canary	hot	crates/core/mm/src/kheap_guard.rs: the allocator path (every free while the heap guard is on)
+kheap-token-canary	hot	crates/core/mm/src/kheap.rs: every slab call reads the interrupt token
+lx-wx-canary	hot	crates/core/mm/src/vmm.rs: the page-table walk
+mem-ceiling-skip-canary	host-shared	crates/core/mm/src/pmm.rs: mm-tests builds the same source (vet_range, boot only)
+mem-image-skip-canary	host-shared	crates/core/mm/src/pmm.rs: mm-tests builds the same source (vet_range, boot only)
+mem-window-skip-canary	host-shared	crates/core/mm/src/pmm.rs: mm-tests builds the same source (vet_range, boot only)
+memobj-hold-canary	pending	
+memobj-inherit-unmarked-canary	host-shared	crates/core/mm/src/memobj.rs: ipc-tests and syscall-tests build the same source
+memobj-map-unrecorded-canary	host-shared	crates/core/mm/src/memobj.rs: ipc-tests and syscall-tests build the same source
+mm-pte-truth-canary	hot	crates/core/mm/src/slot.rs: resolve, on every anonymous page fault (syscall-tests and mm-tests build the same source with the same feature)
+mprotect-shared-canary	hot	crates/core/mm/src/vmm.rs: the page-table walk
+kstack-reuse-no-shootdown-canary	hot	crates/core/mm/src/kstack.rs: flush_pending, on the task create path
+kheap-ceiling-canary	hot	crates/core/mm/src/kheap.rs: take, on every slab page and large heap request
+kmem-cache-cross-type-canary	hot	crates/core/mm/src/cache.rs: try_free, on every typed object free
+kmem-preload-canary	const	crates/core/mm/src/cache.rs: PRELOAD, a boot-time constant
+buddy-rotate-hot-canary	hot	crates/core/mm/src/buddy.rs: Buddy::observe, on every frame allocation and release that meets a new seed
+pmm-inflight-canary	host-shared	crates/core/mm/src/pmm.rs: mm-tests and syscall-tests build the same source
+pmm-claim-reserved-canary	host-shared	crates/core/mm/src/pmm.rs (claim): mm-tests builds the same source with this feature
+pmm-bad-free-uncounted-canary	host-shared	crates/core/mm/src/pmm.rs (the refused-free report): mm-tests builds the same source with this feature
+restore-flip-canary	hot	crates/core/mm/src/pager.rs: the restore half of the page fault, in a crate `canary!` does not reach
+slab-freelist-canary	hot	crates/core/mm/src/slab.rs: the slab allocator
+storm-ignore-locked-canary	host-shared	crates/core/mm/src/budget.rs: mm-tests builds the same source
+swap-pinned-canary	host-shared	crates/core/mm/src/swap.rs: mm-tests builds the same source with the same feature
+swap-plain-canary	host-shared	crates/core/mm/src/swap.rs: mm-tests builds the same source
+table-refusable-canary	host-shared	crates/core/mm/src/pager_fault.rs: syscall-tests builds the same source with the same feature
+uaccess-mmio-canary	pending	
+vdso-code-unmap-canary	hot	crates/core/mm/src/vmm_user.rs: the page-table leaf clear
+vdso-write-canary	hot	crates/core/mm/src/vmm.rs: the page-table walk
+vdso-write-window	pending	
+zone-share-canary	hot	crates/core/mm/src/pmm.rs: the frame allocator

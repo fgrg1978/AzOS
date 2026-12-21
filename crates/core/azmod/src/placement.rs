@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The automatic choice between ring 0 and ring 3 for a module whose Kconfig
-//! placement is `auto`.
+//! Ring for a module whose Kconfig placement is `auto`.
 
 use azos_drvkit::az::{place, Note};
 
-/// The placement for `note` on a machine where one ring-3 event (an
-/// interrupt woken to user space, or one ring round trip) costs
-/// `ring3_event_ns` at its p99.9: ring 3 unless the events of one budget
-/// period cost more than `threshold_pct` percent of the budget, then the
-/// kernel (loaded if the note allows it, else linked). `None` when the note
-/// allows neither the chosen ring nor a fallback.
+/// Ring 3, unless one budget period of events costs more than `threshold_pct` percent of the budget.
+/// `ring3_event_ns` is the p99.9 of one such event: an interrupt woken into user space, or one round trip across the ring.
+/// Over that line, pick the kernel (loaded if the note allows it, linked otherwise). `None` if the note allows neither that choice nor a fallback.
 pub fn auto(note: &Note, ring3_event_ns: u64, threshold_pct: u32) -> Option<u8> {
     let budget_ns = note.latency_budget_us as u128 * 1_000;
     let irqs = note.irq_rate_hz as u128 * note.latency_budget_us as u128 / 1_000_000;
@@ -21,7 +17,7 @@ pub fn auto(note: &Note, ring3_event_ns: u64, threshold_pct: u32) -> Option<u8> 
     } else {
         [place::RING3, place::KERNEL, place::STATIC]
     };
-    // A ring-0 need never falls back to ring 3: the budget would be missed.
+    // Ring 0 does not fall back to ring 3. The budget would be missed.
     let candidates = if ring0 { &order[..2] } else { &order[..] };
     candidates.iter().copied().find(|&p| note.allows(p))
 }

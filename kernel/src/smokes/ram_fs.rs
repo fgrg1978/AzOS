@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! ktests `ram_fs_mkdir_unlink_rename` and `ram_fs_bound_refuses`: the RAM file
-//! systems through the VFS router, at `/` (tmpfs) and at `/tmp` (a second
-//! instance with its own bounds).
-//!
-//! Host twin: `fs-tests`' `tmpfs_rows` (canary `tmpfs-bound-canary` here: a
-//! full entry table hands out slot 0 instead of refusing).
+//! canary `tmpfs-bound-canary`: a full entry table hands out slot 0 instead of refusing.
 
 use azos_fs::{FsErr, ScratchFds, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY};
 
@@ -28,7 +23,6 @@ fn holds(path: &[u8], want: &[u8]) -> bool {
     n >= 0 && &got[..n as usize] == want
 }
 
-/// `dir` + `rest` in `buf`.
 fn path<'a>(buf: &'a mut [u8; 64], dir: &[u8], rest: &[u8]) -> &'a [u8] {
     buf[..dir.len()].copy_from_slice(dir);
     buf[dir.len()..dir.len() + rest.len()].copy_from_slice(rest);
@@ -64,7 +58,6 @@ azos_ktest::ktest_late! {
     }
 }
 
-/// A name `f<i>` for `i` below 1000.
 fn numbered(buf: &mut [u8; 64], dir: &[u8], i: usize) -> usize {
     let digits = [b'0' + (i / 100 % 10) as u8, b'0' + (i / 10 % 10) as u8, b'0' + (i % 10) as u8];
     let p = path(buf, dir, b"/f");
@@ -90,7 +83,6 @@ azos_ktest::ktest_late! {
             return Err("mkdir past the entry bound is not ENOSPC");
         }
         if azos_fs::vfs_stat(b"/tmp/ktest-full/f000").is_none() { return Err("a refusal evicted an entry"); }
-        // The other mount is not charged for it.
         if !put(b"/ktest-room", b".") || azos_fs::vfs_unlink(b"/ktest-room") != Ok(()) {
             return Err("the root file system shares /tmp's bound");
         }

@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# docs-editor: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+Documentation/**	docs-editor
+formal/**	docs-editor
+*.md	docs-editor
+*.toml	docs-editor
+*.lock	docs-editor
+.cargo/**	docs-editor
+.gitignore	docs-editor
+.gitattributes	docs-editor
+tools/gate/rows/docs-editor.{sh,tsv,d/**}	docs-editor

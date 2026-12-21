@@ -32,8 +32,8 @@ compmgr-args-canary = []
 compmgr-lazy-nowake-canary = []
 compmgr-lazy-final-canary = []
 compmgr-lazy-eager-canary = []
-# Host canary (`a_name_the_listing_cuts_refuses_the_scratch`): an entry the
-# scratch cannot name is passed over, so a start finds what the run before left.
+# Host canary (`cut_name_refuses_scratch`): an entry the scratch cannot name
+# is passed over, so a start finds what the run before left.
 compmgr-scratch-skip-canary = []
 
 [profile.release]

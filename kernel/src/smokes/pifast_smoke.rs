@@ -1,36 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! pifast-smoke: priority inversion through fast IPC.
-//!
-//! Three kernel tasks pinned to [`HART`]:
-//!   * `pifast-cli` at [`CLIENT_PRIO`] (13) calls the server through
-//!     `SYS_IPC_CALL` once per [`PERIOD_US`], on an absolute
-//!     deadline, and times each call with `timebase::now()`;
-//!   * `pifast-srv` at [`SERVER_PRIO`] (24) serves the named endpoint through
-//!     `SYS_IPC_ACCEPT` / `SYS_IPC_REPLY_ACCEPT`, doing
-//!     [`SERVER_WORK`] rounds of arithmetic per request;
-//!   * `pifast-hog` at [`HOG_PRIO`] (18), between the two, computes for
-//!     [`HOG_BURST_US`] and sleeps for [`HOG_REST_US`], over and over.
-//!
-//! The calls go through `syscall_dispatch_out`, the same arms ring 3 reaches
-//! through `ecall`/`svc`: endpoint resolution, slot, hand-off, retry loop.
-//!
-//! Two phases. `quiet`: [`CALLS_QUIET`] calls with the hog parked — the
-//! round trip and whatever else the boot runs on the hart. `loaded`:
-//! [`CALLS_LOADED`] calls with the hog running. When a call lands during a
-//! burst, the server (24) is woken behind the hog (18) on a hart with strict
-//! priority dispatch, so without priority inheritance the client (13) waits
-//! for the rest of the burst: the inversion. With the caller's priority
-//! donated to the server for the span of the call, the server runs ahead of
-//! the hog and the call costs what it costs in the quiet phase.
-//!
-//! Verdict: `[PIFAST] PASS` when the loaded maximum is at most [`BOUND_NS`]
-//! AND the server was seen serving at the client's priority (the donation,
-//! not some other reason, kept the bound); `[PIFAST] FAIL` otherwise (a line
-//! only that path prints). `pifast-donation-canary` builds the call without
-//! the donation: the row must fail. The rows boot
-//! under `-smp 1 -icount shift=0,sleep=off` (the LAT rows' setup): one
-//! nanosecond of virtual time per guest instruction.
+//! Loaded calls stay within [`BOUND_NS`] only when the server is seen at the client's priority. Calls use `syscall_dispatch_out`, the same arms ring 3 reaches with `ecall`/`svc`.
+//! `pifast-donation-canary` builds the call without the donation: the row must fail.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -42,35 +13,26 @@ use azos_caps::cap::CapPerms;
 use azos_sched::{task_block_outcome, BlockOutcome, WaitReason};
 use azos_syscall::SyscallOut;
 
-/// Client above the hog above the server. All three are outside the RT band
-/// (`RT_PRIORITY_THRESHOLD` = 12), where ring-3 tasks live. 13, not 14: the
-/// robot's odometry and AHRS tasks run at 14 (`sensor_tasks::SENSING_PRIORITY`);
-/// at -smp 1 they share this hart, and a client in their bucket would be
-/// time-sliced against them whatever the server's priority.
+/// All three sit outside the RT band (`RT_PRIORITY_THRESHOLD` = 12), where ring-3 tasks live. 13, not 14: odometry and AHRS run at 14 (`sensor_tasks::SENSING_PRIORITY`) and would time-slice the client on `-smp 1`.
 const CLIENT_PRIO: u32 = 13;
 const HOG_PRIO: u32 = 18;
 const SERVER_PRIO: u32 = 24;
-/// Every task of this smoke runs on hart 0, the one every `-smp` has.
+/// Hart 0 is the one every `-smp` configuration has.
 const HART: i8 = 0;
 
 const ENDPOINT: &[u8] = b"pifast-smoke";
 /// Let the boot reach its steady state (autorun started) before measuring.
 const SETTLE_MS: u64 = 1_500;
-/// Client period: not a divisor of the hog's cycle, so call instants sweep
-/// the whole burst/rest cycle.
+/// Not a divisor of the hog's cycle, so call instants sweep the whole burst and rest.
 const PERIOD_US: u64 = 1_300;
 const CALLS_QUIET: usize = 200;
 const CALLS_LOADED: usize = 1_000;
 const HOG_BURST_US: u64 = 2_000;
 const HOG_REST_US: u64 = 1_000;
-/// Arithmetic rounds per request: a few microseconds of service, so a hog
-/// waking during the service can matter too.
+/// A few microseconds of service, so a hog waking during it can matter too.
 const SERVER_WORK: u32 = 400;
 
-/// Upper bound on the worst loaded call, in nanoseconds of `-icount shift=0`
-/// virtual time, both ISAs: the LAT rows' 100 us. The unloaded round trip is
-/// a few microseconds; an inverted call waits for up to one hog burst
-/// ([`HOG_BURST_US`] = 2 ms), twenty times the bound.
+/// 100 us of `-icount shift=0` virtual time, both ISAs. A quiet round trip is a few microseconds. An inverted call waits for up to one hog burst ([`HOG_BURST_US`] = 2 ms), twenty times this bound.
 const BOUND_NS: u64 = 100_000;
 
 static SERVER_TID: AtomicU32 = AtomicU32::new(0);
@@ -79,8 +41,7 @@ static HOG_ON: AtomicBool = AtomicBool::new(false);
 static DONE: AtomicBool = AtomicBool::new(false);
 static HOG_BURSTS: AtomicU32 = AtomicU32::new(0);
 static SERVED: AtomicU32 = AtomicU32::new(0);
-/// Worst priority the server was seen running at while serving (telemetry:
-/// shows whether a donation reached it).
+/// Worst priority the server was seen running at while serving. Shows whether a donation reached it.
 static SERVER_BEST_PRIO: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn isa() -> &'static str {
@@ -114,7 +75,6 @@ fn dispatch(num: u64, a: [u64; 6], out: &mut SyscallOut) -> i64 {
     azos_syscall::syscall_dispatch_out(num, a[0], a[1], a[2], a[3], a[4], a[5], 0, 0, &regs, out)
 }
 
-/// Create the three tasks on [`HART`].
 pub fn spawn() {
     azos_sched::task_create_affinity("pifast-srv", server_task, 0, SERVER_PRIO, HART);
     azos_sched::task_create_affinity("pifast-hog", hog_task, 0, HOG_PRIO, HART);
@@ -179,7 +139,6 @@ fn hog_task(_: usize) {
     }
 }
 
-/// `calls` timed calls, one per [`PERIOD_US`]; `None` on a wrong reply.
 fn run_phase(cap: u64, calls: usize, seq0: u64) -> Option<Vec<u64>> {
     let mut out = SyscallOut::new();
     let mut lat = Vec::with_capacity(calls);
@@ -200,7 +159,6 @@ fn run_phase(cap: u64, calls: usize, seq0: u64) -> Option<Vec<u64>> {
     Some(lat)
 }
 
-/// `(max, p99)` in ns.
 fn stats(v: &mut Vec<u64>) -> (u64, u64) {
     v.sort_unstable();
     let n = v.len();

@@ -1,26 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Live update, Level 1 hooks, every ISA.
-//!
-//! * `ipc_handover_under_load_loses_no_call`: clients call an echo endpoint
-//!   in a loop while its server is replaced by a successor with the
-//!   endpoint-level handover the supervisor's swap verb drives (open the
-//!   swap, the successor's grant, begin, wait for the old server's calls in
-//!   service, re-present halfway, rebind). Every call is answered with its
-//!   own reply, none ends `PeerDied`, none is lost, none is answered
-//!   twice (the replies the two servers delivered add up to the calls made:
-//!   a re-presented call's first reply is refused, not delivered), and both
-//!   servers served some (the swap happened under load).
-//! * `ipc_handover_abort_wakes_the_old_server`: a call queues while its server
-//!   is parked in a handover, and the handover is given up with nobody else
-//!   calling: the server takes the call. Canary
-//!   `canary=ipc-handover-abort-no-wake`: it sleeps on, and the caller with it.
-//!
-//! The servers are kernel tasks (the fast calls go through
-//! `syscall_dispatch_out`, the arms ring 3 reaches). The supervisor's own
-//! orchestration (`drv_supervisor::swap`: the spawn from the signed row, the
-//! successor joining the old server's domain, the retirement of the old task) needs a
-//! supervised ring-3 image and is not run here.
+//! Endpoint handover under load: each call answered once, none ended `PeerDied`.
+//! Kernel servers. The supervisor's spawn and retire path is not run here.
+//! `canary=ipc-handover-abort-no-wake`: it sleeps on, and the caller with it.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
@@ -32,9 +14,7 @@ const PRIO: u32 = 12;
 const EP: &[u8] = b"lu.echo";
 const CLIENTS: usize = 6;
 const CALLS: usize = 40;
-/// Attempts per call: a call resolved to the old server that reaches the
-/// queue after the flip is refused (an endpoint that changed server) and
-/// made again; it is counted in `RETRIED`, and must never be answered twice.
+/// A call that hits the old server after the flip is refused and retried (`RETRIED`). It must not be answered twice.
 const TRIES: usize = 5;
 
 static TID_A: AtomicU32 = AtomicU32::new(0);
@@ -60,9 +40,7 @@ fn sleep_ms(ms: u64) {
     azos_sched::task_block(azos_sched::WaitReason::Timer(due));
 }
 
-/// Accept, work for `work_ms`, reply `w0 + 1`, until stopped. Counts the
-/// replies delivered: one refused (a call re-presented to the successor
-/// while this server worked on it) is not an answer.
+/// A refused reply (the call was re-presented while this server worked) is not an answer.
 fn serve_loop(served: &AtomicUsize, work_ms: u64) {
     let mut out = SyscallOut::new();
     while !STOP.load(Ordering::Acquire) {
@@ -147,7 +125,7 @@ azos_ktest::ktest_late! {
         crate::ktest::wait("the old server served nothing", || SERVED_A.load(Ordering::Acquire) >= 5)?;
         let old = TID_A.load(Ordering::Acquire);
 
-        // The swap, as the supervisor drives it.
+        // Same order the supervisor's swap verb uses.
         if endpoint_swap_open(old) != 1 {
             return Err("the swap did not open on the old server's named endpoint");
         }
@@ -186,8 +164,7 @@ azos_ktest::ktest_late! {
 
         crate::ktest::wait("not every call came back",
             || OK.load(Ordering::Acquire) + LOST.load(Ordering::Acquire) == CLIENTS * CALLS)?;
-        // A server counts its reply after the reply woke the client: wait for
-        // the counts to catch up with the answers before reading them.
+        // The server counts its reply after that reply woke the client.
         let served = || SERVED_A.load(Ordering::Acquire) + SERVED_B.load(Ordering::Acquire);
         let _ = crate::ktest::wait("the servers' counts never caught up", || served() >= OK.load(Ordering::Acquire));
         STOP.store(true, Ordering::Release);
@@ -215,8 +192,6 @@ azos_ktest::ktest_late! {
         Ok(())
     }
 }
-
-// ── An aborted handover ─────────────────────────────────────────────────────
 
 const AB_EP: &[u8] = b"lu.abort";
 static AB_OLD: AtomicU32 = AtomicU32::new(0);
@@ -281,8 +256,7 @@ azos_ktest::ktest_late! {
         }
         let before = azos_ipc::fastcall::census().0;
         azos_sched::task_create_affinity("ab-cli", ab_client, 0, PRIO, -1);
-        // The call queues behind the handover and wakes the server for
-        // nothing: it finds nothing to take and parks again.
+        // The call wakes the server, which finds nothing to take and parks again.
         crate::ktest::wait("the call never queued", || azos_ipc::fastcall::census().0 > before)?;
         crate::ktest::wait("the old server never parked again", || ab_parked(old))?;
         endpoint_swap_cancel(old);

@@ -39,6 +39,14 @@ pub struct TrapFrame {
     pub stval: RegVal,
 }
 
+/// Native image entry uses x2 (sp), x11 (a1) and x12 (a2).
+#[inline]
+pub(crate) fn set_spawn_regs(regs: &mut [RegVal; 32], user_sp: u64, startup: u64, seed_word: u64) {
+    regs[2] = user_sp;
+    regs[11] = startup;
+    regs[12] = seed_word;
+}
+
 impl azos_arch_api::SyscallFrame for TrapFrame {
     #[inline]
     fn pc(&self) -> u64 {
@@ -72,6 +80,61 @@ impl azos_arch_api::SyscallFrame for TrapFrame {
     #[inline]
     fn skip_syscall(&mut self) {
         self.sepc = self.sepc.wrapping_add(4);
+    }
+}
+
+impl azos_arch_api::Frame for TrapFrame {
+    const ISA: &'static str = "riscv64";
+
+    #[inline]
+    fn class(&self) -> azos_arch_api::TrapClass {
+        use azos_arch_api::TrapClass;
+        let cause = self.scause as usize;
+        if cause & INTERRUPT_BIT != 0 {
+            TrapClass::Interrupt
+        } else {
+            match cause {
+                TRAP_ECALL_FROM_U | TRAP_ECALL_FROM_S => TrapClass::Syscall,
+                TRAP_INSTR_PAGE_FAULT | TRAP_LOAD_PAGE_FAULT | TRAP_STORE_PAGE_FAULT => TrapClass::PageFault,
+                _ => TrapClass::OtherException,
+            }
+        }
+    }
+
+    #[inline]
+    fn came_from_user(&self) -> bool {
+        // SPP bit: 0 = came from U-mode, 1 = came from S-mode.
+        (self.sstatus as usize) & super::cpu::SSTATUS_SPP == 0
+    }
+
+    #[inline]
+    fn fault_cause(&self) -> u32 {
+        self.scause as u32
+    }
+
+    #[inline]
+    fn fault_addr(&self) -> u64 {
+        self.stval as u64
+    }
+
+    #[inline]
+    fn fault_is_write(&self) -> bool {
+        self.scause as usize == TRAP_STORE_PAGE_FAULT
+    }
+
+    #[inline]
+    fn fault_is_fetch(&self) -> bool {
+        self.scause as usize == TRAP_INSTR_PAGE_FAULT
+    }
+
+    fn user_kill_status(&self) -> Option<i32> {
+        use azos_abi::exit_note::code as es;
+        Some(match self.scause as usize {
+            0 | 4 | 6 => es::FAULT_ALIGN,
+            1 | 5 | 7 => es::FAULT_SEGV,
+            3 => es::FAULT_TRAP,
+            _ => es::FAULT_ILL,
+        })
     }
 }
 

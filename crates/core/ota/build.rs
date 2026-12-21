@@ -1,16 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Embed the production public key at compile time.
-//!
-//! `tools/keys/prod_pub.bin` (or `PROD_PUBKEY_PATH`) is the raw public key of
-//! `azos_crypto::sig::SigAlg::CONFIGURED`. Its bytes go to
-//! `$OUT_DIR/secure_boot_pubkey.rs`, which `secure_boot.rs` `include!`s and
-//! checks with `azos_crypto::sig::key_array`. A missing file leaves an empty
-//! slice, all zeros. The kernel treats that as no trusted key
-//! (`BootTrust::Unverified`).
-//!
-//! A file beats a feature flag. Nobody has to remember `--features prod-key`,
-//! and the binary records which `prod_pub.bin` was embedded.
+//! `PROD_PUBKEY_PATH` selects raw public-key bytes for the configured signature algorithm.
+//! An absent key leaves a development image unverified.
 
 use std::env;
 use std::fs;
@@ -21,7 +12,6 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let dest = out_dir.join("secure_boot_pubkey.rs");
 
-    // tools/keys/prod_pub.bin, three levels up from this crate.
     let manifest_dir = env::var("CARGO_MANIFEST_DIR")
         .expect("CARGO_MANIFEST_DIR not set");
     let default_path = PathBuf::from(&manifest_dir)
@@ -31,16 +21,14 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or(default_path);
 
-    // Cargo treats a missing path as always stale. Watch the directory the
-    // key would land in, or every kernel build reruns this script.
+    // Watch the directory: Cargo treats a missing path as always stale.
     let watched = if key_path.exists() { Some(key_path.as_path()) } else { key_path.parent() };
     if let Some(p) = watched {
         println!("cargo:rerun-if-changed={}", p.display());
     }
     println!("cargo:rerun-if-env-changed=PROD_PUBKEY_PATH");
 
-    // No file means no key. Fine for a dev build. A release build refuses it
-    // below. The kernel logs "[SEC] WARNING: dev key embedded" at runtime.
+    // Release images require a key; development images may boot without one.
     let bytes = fs::read(&key_path).unwrap_or_default();
     refuse_unfit_key_in_release(&manifest_dir, &bytes);
     if !bytes.is_empty() {
@@ -56,8 +44,7 @@ fn main() {
     }
     writeln!(out, "];").unwrap();
 
-    // Update-set root: ROOT_PUBKEY_PATH, else tools/keys/root_pub.bin.
-    // Absent means no record is accepted. Dev builds point at test_root_pub.bin.
+    // Without a root key no update record is accepted.
     let root_path = env::var("ROOT_PUBKEY_PATH").map(PathBuf::from).unwrap_or_else(|_| {
         PathBuf::from(&manifest_dir).join("..").join("..").join("..").join("tools").join("keys").join("root_pub.bin")
     });
@@ -67,6 +54,16 @@ fn main() {
         println!("cargo:rerun-if-changed={}", p.display());
     }
     let root = fs::read(&root_path).unwrap_or_default();
+    let module = module_key(&manifest_dir, &bytes);
+    let keys_dir = PathBuf::from(&manifest_dir).join("../../../tools/keys");
+    if !root.is_empty() && (root == bytes || root == module) {
+        panic!("rotation root {} also serves as a signing key", root_path.display());
+    }
+    if release_build() {
+        if let Some(why) = release_key_refusal_as(&root, &keys_dir, false, "root_pub.bin") {
+            panic!("invalid release rotation root {}: {why}", root_path.display());
+        }
+    }
     write!(out, "#[cfg(feature = \"key-rotation\")]\npub(crate) const ROOT_PUBKEY_BYTES: &[u8] = &[").unwrap();
     for (i, b) in root.iter().enumerate() {
         if i > 0 { write!(out, ", ").unwrap(); }
@@ -74,7 +71,6 @@ fn main() {
     }
     writeln!(out, "];").unwrap();
 
-    let module = module_key(&manifest_dir, &bytes);
     write!(out, "pub(crate) const MODULE_PUBKEY_BYTES: &[u8] = &[").unwrap();
     for (i, b) in module.iter().enumerate() {
         if i > 0 { write!(out, ", ").unwrap(); }
@@ -83,14 +79,8 @@ fn main() {
     writeln!(out, "];").unwrap();
 }
 
-/// Module key for native `.az` modules.
-///
-/// `MODULE_PUBKEY_PATH` of `none` means no key. Otherwise the fleet file
-/// `tools/keys/module_pub.bin`, or `test_module_pub.bin` when `dev-module-key`
-/// is on (a QEMU kernel). A named key that is missing fails the build. So does
-/// no key at all when Kconfig `AZ_MODULES` is on: the key set's genesis value
-/// binds this key, and a build must not drop it quietly. The same bytes as the
-/// update key or a topology key also fail the build. One key, one role.
+/// `MODULE_PUBKEY_PATH=none` disables the key only when `AZ_MODULES` is off.
+/// Genesis binds the module key; it must exist when configured and be distinct from other roles.
 fn module_key(manifest_dir: &str, update: &[u8]) -> Vec<u8> {
     let keys_dir = PathBuf::from(manifest_dir).join("../../../tools/keys");
     println!("cargo:rerun-if-env-changed=MODULE_PUBKEY_PATH");
@@ -137,7 +127,6 @@ fn module_key(manifest_dir: &str, update: &[u8]) -> Vec<u8> {
     key
 }
 
-/// Bare image with Kconfig `AZ_MODULES` on.
 fn admits_modules(manifest_dir: &str) -> bool {
     let bare = env::var("CARGO_CFG_TARGET_OS").map(|o| o == "none" || o == "azos").unwrap_or(false);
     bare && env::var_os("KCONFIG_CONFIG").is_some()
@@ -145,7 +134,6 @@ fn admits_modules(manifest_dir: &str) -> bool {
             .is_some_and(|m| m.values().any(|v| v == "y"))
 }
 
-/// Bare image of `BUILD_TYPE_RELEASE` or `BUILD_TYPE_CERTIFIABLE`.
 fn release_build() -> bool {
     let bare = env::var("CARGO_CFG_TARGET_OS").map(|o| o == "none" || o == "azos").unwrap_or(false);
     let Ok(config) = env::var("KCONFIG_CONFIG") else { return false };
@@ -156,9 +144,7 @@ fn release_build() -> bool {
 
 include!("release_key.rs");
 
-/// A release or certifiable image (`BUILD_TYPE`) may embed only the fleet key.
-/// [`release_key_refusal`] compares bytes, so a renamed copy is refused too.
-/// Host builds are not images.
+/// Release and certifiable images accept only the fleet key, compared by bytes.
 fn refuse_unfit_key_in_release(manifest_dir: &str, key: &[u8]) {
     println!("cargo:rerun-if-env-changed=KCONFIG_CONFIG");
     let bare = env::var("CARGO_CFG_TARGET_OS").map(|o| o == "none" || o == "azos").unwrap_or(false);

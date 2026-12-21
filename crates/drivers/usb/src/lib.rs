@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Native USB host (Kconfig `USB_HOST`). No allocation or locks of its own.
+//! Native USB host (Kconfig `USB_HOST`). This crate allocates nothing and takes no locks.
 #![no_std]
 
 pub mod admit;
@@ -21,7 +21,7 @@ pub use event::{EventKind, UsbEvent, EVENT_DEPTH};
 pub const MAX_DEVICES: usize = azos_limits::USB_MAX_DEVICES as usize;
 pub const MAX_PIPES: usize = azos_limits::USB_MAX_PIPES as usize;
 pub const PIPE_DEPTH: usize = azos_limits::USB_PIPE_DEPTH as usize;
-/// Class drivers registered at once (lister, HID, MSC, two CDC, UVC, LAN95xx, one spare).
+/// Class drivers that can be registered together: lister, HID, MSC, two CDC, UVC, LAN95xx, and one spare.
 pub const MAX_CLASS_DRIVERS: usize = 10;
 
 const _: () = assert!(PIPE_DEPTH.is_power_of_two(), "USB_PIPE_DEPTH must be a power of two");

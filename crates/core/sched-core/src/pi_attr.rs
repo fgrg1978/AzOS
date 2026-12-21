@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Most urgent first: `Stop > Dl > Rt > Fair > Idle`.
-//! Inside `Dl`, the earlier deadline. Inside `Rt` and `Fair`, the lower `prio`.
+//! Inside `Dl`, the earlier deadline. Inside `Rt` and `Fair`, the smaller `prio`.
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PiAttr {
@@ -29,8 +29,8 @@ impl PiAttr {
         if o > self { o } else { self }
     }
 
-    /// `rank << 8`, plus `255 - prio` for `Rt` and `Fair`, so that order matches [`Ord`].
-    /// `Dl` is [`QUIET_DL`]. Its deadline is read on the reservation's hart, and [`quiet_le`] never calls it quiet.
+    /// High byte is the rank, low byte is `255 - prio` for `Rt` and `Fair`. Same order as [`Ord`].
+    /// `Dl` encodes as [`QUIET_DL`]. The deadline is known only on the reservation's hart, and [`quiet_le`] does not treat a `Dl` as quiet.
     #[inline]
     pub const fn quiet_key(self) -> u32 {
         match self {
@@ -43,8 +43,8 @@ impl PiAttr {
 
 pub const QUIET_DL: u32 = u32::MAX;
 
-/// `waiter <= owner` on quiet keys, false if either is `Dl`.
-/// A `Dl` owner wraps `owner + 1` to 0. A `Dl` waiter (`u32::MAX`) is below no `owner + 1` (`Stop` is 1024).
+/// Quiet-key `<=`. False when either side is `Dl`.
+/// A `Dl` owner wraps `owner + 1` to 0. A `Dl` waiter is `u32::MAX`, and `owner + 1` never reaches it (`Stop` is 1024).
 #[inline(always)]
 pub const fn quiet_le(waiter: u32, owner: u32) -> bool {
     waiter < owner.wrapping_add(1)

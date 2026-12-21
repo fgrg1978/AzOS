@@ -1,21 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Energy-aware wake placement (`EnergyModel::eas_pick`) on a
-//! big.LITTLE model. Four little CPUs (0-3, capacity up to 400) and four big
-//! ones (4-7, up to 1024); the big cluster costs more at every capacity both
-//! can give. Utilisation is capacity invariant (1024 = a big CPU flat out).
+//! `eas_pick` on big.LITTLE: CPUs 0-3 cap 400, CPUs 4-7 cap 1024. The big cluster costs more wherever both can serve. Utilisation is capacity-invariant (1024 = a big CPU flat out).
 //!
 //! Canaries (by hand, in `EnergyModel::eas_pick` / `eas_overutilised`):
-//! * pick the highest cost instead of the lowest (`delta < b` -> `delta > b`):
-//!   `a_small_task_goes_to_the_little_cluster`, `a_big_task_goes_to_the_big_cluster`
-//!   and the brute-force comparison fail;
-//! * `eas_pick` skips the overutilised test: `a_full_cpu_hands_placement_back`
-//!   fails;
-//! * drop the `d.cpus & candidates` mask: `only_candidates_are_chosen` fails;
-//! * drop the stay margin (`> stay / EAS_STAY_DIV` -> `> 0`):
-//!   `the_stay_margin_is_a_sixteenth_of_the_cost_where_the_task_was` fails;
-//! * skip the fit test of the roomiest CPU: `a_big_task_goes_to_the_big_cluster`,
-//!   `a_task_that_fits_nowhere_is_overutilised` and the brute-force comparison fail.
+//! * highest cost instead of lowest (`delta < b` -> `delta > b`): `a_small_task_goes_to_the_little_cluster`, `a_big_task_goes_to_the_big_cluster` and the brute-force comparison fail.
+//! * `eas_pick` skips the overutilised test: `a_full_cpu_hands_placement_back` fails.
+//! * drop the `d.cpus & candidates` mask: `only_candidates_are_chosen` fails.
+//! * drop the stay margin (`> stay / EAS_STAY_DIV` -> `> 0`): `the_stay_margin_is_a_sixteenth_of_the_cost_where_the_task_was` fails.
+//! * skip the fit test of the roomiest CPU: `a_big_task_goes_to_the_big_cluster`, `a_task_that_fits_nowhere_is_overutilised` and the brute-force comparison fail.
 
 use azos_energy::model::{invariant_util, EasChoice, EAS_FIT_PCT};
 use azos_energy::{EnergyModel, ModelSource, Opp, PerfDomain};
@@ -79,7 +71,6 @@ fn only_a_machine_with_two_capacities_is_asymmetric() {
 #[test]
 fn a_small_task_goes_to_the_little_cluster() {
     let m = big_little();
-    // It last ran on a big CPU; the whole machine is idle.
     for prev in 0..8 {
         match m.eas_pick(&idle(), 50, prev, ALL) {
             EasChoice::Cpu(c) => assert!(is_little(c), "prev {prev}: a task of 50 went to CPU {c}"),
@@ -103,9 +94,8 @@ fn a_big_task_goes_to_the_big_cluster() {
 #[test]
 fn a_loaded_little_cluster_costs_more_than_waking_a_big_cpu_at_its_lowest_clock() {
     let m = big_little();
-    // Every little CPU at 200 runs the cluster at 300 (200 + 25%): 200 mW.
-    // Adding 100 to one lifts it to the 400 OPP, 350 mW for the whole
-    // cluster. A big CPU at its lowest OPP (400, 700 mW) holds 100 for less.
+    // Littles at 200 run the cluster at 300 (200 + 25%): 200 mW. Adding 100 lifts it to the 400 OPP, 350 mW.
+    // A big CPU at its lowest OPP (400, 700 mW) holds 100 for less.
     let mut u = idle();
     u[..4].fill(200);
     assert_eq!(m.eas_pick(&u, 100, 0, ALL), EasChoice::Cpu(4));
@@ -124,7 +114,6 @@ fn a_full_cpu_hands_placement_back() {
     u[1] = fits_little as u32;
     assert!(m.eas_overutilised(&u, ALL));
     assert_eq!(m.eas_pick(&u, 10, 0, ALL), EasChoice::Overutilised);
-    // A full big CPU does the same.
     let mut u = idle();
     u[6] = 900;
     assert_eq!(m.eas_pick(&u, 10, 0, ALL), EasChoice::Overutilised);
@@ -140,7 +129,6 @@ fn a_task_that_fits_nowhere_is_overutilised() {
     assert_eq!(m.eas_pick(&idle(), 819, 5, ALL), EasChoice::Cpu(5));
     // Candidates that are all too small for it.
     assert_eq!(m.eas_pick(&idle(), 500, 0, LITTLE), EasChoice::Overutilised);
-    // No candidate at all.
     assert_eq!(m.eas_pick(&idle(), 1, 0, 0), EasChoice::Overutilised);
 }
 
@@ -156,7 +144,6 @@ fn only_candidates_are_chosen() {
             }
         }
     }
-    // A candidate set of one CPU that fits gives that CPU.
     assert_eq!(m.eas_pick(&idle(), 30, 7, 0x04), EasChoice::Cpu(2));
 }
 
@@ -167,23 +154,19 @@ fn a_saving_under_a_sixteenth_keeps_the_task_where_it_was() {
     for prev in 0..8 {
         assert_eq!(m.eas_pick(&idle(), 0, prev, ALL), EasChoice::Cpu(prev));
     }
-    // Two equal little CPUs, one a little busier but at the same OPP: the
-    // task stays on the busier one it last ran on while the saving is small.
+    // Two little CPUs at the same OPP: it stays on the busier one it last ran on while the saving is small.
     let mut u = idle();
     u[0] = 60;
     u[1] = 55;
     // 60+10 and 55+10 both need the 100-capacity OPP... 70*1.25 = 88: yes.
     assert_eq!(m.eas_pick(&u, 10, 0, LITTLE), EasChoice::Cpu(0));
-    // The idler CPU is chosen when the saving is real: 75 + 10 asks the
-    // cluster for the 200 OPP (100 mW), 75 alone and 10 on the idler CPU
-    // stay on the 100 one (40 mW).
+    // The idler is chosen when the saving is real: 75 + 10 asks for the 200 OPP (100 mW). 75 alone and 10 on the idler stay on the 100 one (40 mW).
     let mut u = idle();
     u[0] = 75;
     assert_eq!(m.eas_pick(&u, 10, 0, LITTLE), EasChoice::Cpu(1));
 }
 
-/// CPU 0 alone in a domain with a 512-capacity OPP at 1000 mW; CPU 1 in a
-/// domain with the same capacity at `big_mw` and a 1024 one above it.
+/// CPU 0: one domain, a 512-capacity OPP at 1000 mW. CPU 1: the same capacity at `big_mw`, plus a 1024 OPP above it.
 fn two_cpus(big_mw: u32) -> EnergyModel {
     let mut m = EnergyModel::from_source(ModelSource::Topology);
     let mut a = PerfDomain::new(0x1);
@@ -205,10 +188,9 @@ fn the_stay_margin_is_a_sixteenth_of_the_cost_where_the_task_was() {
     assert_eq!(two_cpus(1050).eas_pick(&[0, 0], 100, 1, 0b11), EasChoice::Cpu(1));
     // 8% more: it moves.
     assert_eq!(two_cpus(1080).eas_pick(&[0, 0], 100, 1, 0b11), EasChoice::Cpu(0));
-    // The other way round, the cheaper CPU is where it was: it stays at any price.
+    // The cheaper CPU is where it was: it stays at any price.
     assert_eq!(two_cpus(1080).eas_pick(&[0, 0], 100, 0, 0b11), EasChoice::Cpu(0));
-    // And with the CPU it last ran on out of the candidates the cheapest wins
-    // whatever the margin.
+    // With the previous CPU out of the candidates, the cheapest wins whatever the margin.
     assert_eq!(two_cpus(1030).eas_pick(&[0, 0], 100, 1, 0b01), EasChoice::Cpu(0));
 }
 
@@ -288,16 +270,13 @@ fn utilisation_is_scaled_by_the_capacity_it_ran_at() {
     assert_eq!(invariant_util(1024, 256), 256);
     assert_eq!(invariant_util(512, 1024), 512);
     assert_eq!(invariant_util(0, 1024), 0);
-    // A task busy half the time on a little CPU at 400 is 200: it fits a
-    // little CPU (200 < 320) that a half-busy big CPU's 512 would not.
+    // Half-busy on a little CPU at 400 is 200, which fits a little CPU (200 < 320). A half-busy big CPU's 512 would not.
     let m = big_little();
     assert!(m.eas_pick(&idle(), invariant_util(512, 400), 4, ALL) != EasChoice::Overutilised);
     assert!(matches!(m.eas_pick(&idle(), invariant_util(512, 400), 4, ALL), EasChoice::Cpu(c) if is_little(c)));
 }
 
-/// The path from the firmware: a DTB with `capacity-dmips-mhz` and
-/// `operating-points-v2` becomes the model (little CPUs 0-1 topping out at
-/// 256, big CPUs 2-3 at 1024), and placement reads it.
+/// A DTB with `capacity-dmips-mhz` and `operating-points-v2`: little CPUs 0-1 top out at 256, big CPUs 2-3 at 1024.
 #[test]
 fn a_device_tree_model_places_small_tasks_little_and_big_tasks_big() {
     let p = format!("{}/fixtures/energy-2cluster.dtb", env!("CARGO_MANIFEST_DIR"));
@@ -307,12 +286,11 @@ fn a_device_tree_model_places_small_tasks_little_and_big_tasks_big() {
     let m = azos_energy::dt::from_dt(&dt, &crate::by_reg).unwrap().unwrap();
     assert!(m.is_asymmetric());
     let idle = [0u32; 4];
-    // 30 is a fraction of what a little CPU can do at its top OPP (256 * 80% = 204).
+    // 30 is a fraction of a little CPU's top OPP (256 * 80% = 204).
     assert!(matches!(m.eas_pick(&idle, 30, 3, 0xf), EasChoice::Cpu(c) if c < 2));
-    // 300 is not.
     assert!(matches!(m.eas_pick(&idle, 300, 0, 0xf), EasChoice::Cpu(c) if c >= 2));
-    // A little CPU at 205 is full, and the machine is overutilised.
+    // A little CPU at 205 is full, so the machine is overutilised.
     assert_eq!(m.eas_pick(&[205, 0, 0, 0], 30, 3, 0xf), EasChoice::Overutilised);
-    // One below it is not; with a little CPU that busy the big cluster is cheaper.
+    // 204 is not. With a little CPU that busy the big cluster is cheaper.
     assert_eq!(m.eas_pick(&[204, 0, 0, 0], 30, 3, 0xf), EasChoice::Cpu(3));
 }

@@ -1,31 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The MC146818 CMOS clock, in every PC (x86_64): an index port (0x70) and a
-//! data port (0x71) in front of 128 bytes of battery-backed registers.
-//!
-//! **A read is a snapshot taken between two updates.** The chip rewrites its
-//! time registers once a second and raises `UIP` (status A, bit 7) 244 us
-//! before it does; a read that straddles the update returns a time that was
-//! never true (23:59:59 with the date of the next day). So the read waits for
-//! `UIP` to clear, takes the registers twice and believes them when the two
-//! agree. Both waits are bounded (a stuck bit is [`Error::Bus`], not a hung
-//! boot).
-//!
-//! **The format is the chip's.** Status B says binary or BCD (`DM`) and 24-hour
-//! or 12-hour (`24H`); firmware chooses and a read follows. A set writes in the
-//! chip's number format and in 24-hour time, and turns the oscillator on
-//! (status A, divider 010) in case a board left it off. The century is the
-//! register the FADT's CENTURY field names; where it names none the chip has
-//! no century register: a read assumes 20xx and a set writes no century (the
-//! byte at 0x32 is then the firmware's CMOS RAM, not ours). A century value
-//! that is not 19, 20 or 21 is read as 20.
-//!
-//! `VRT` (status D, bit 7) is 0 when the battery died: [`Error::Lost`]. It is
-//! the only bit of status D read: bits 5..0 are the date alarm on the PC
-//! chipsets (Intel PCH, AMD FCH), so a value there is no fault. A byte of all
-//! ones is a bus that floats (no chip): [`Error::NoDevice`].
-//! The chip also keeps two-digit years, so a set outside 2000..=2099 is
-//! [`Error::Range`].
+//! MC146818 CMOS clock on x86_64.
+//! `UIP` (status A, bit 7) rises 244 us before an update; reads use bounded, matching snapshots.
+//! Status B selects binary or BCD (`DM`) and 24-hour or 12-hour (`24H`) format.
+//! Without an FADT CENTURY register, reads assume 20xx and writes leave the byte at 0x32 alone.
+//! Invalid centuries read as 20; years outside 2000..=2099 return [`Error::Range`].
+//! `VRT` (status D, bit 7) signals [`Error::Lost`]; a floating bus returns [`Error::NoDevice`].
 
 use crate::civil::{bcd_to_bin, bin_to_bcd, DateTime};
 use crate::{Error, Rtc};
@@ -83,10 +63,8 @@ struct Snapshot {
 }
 
 impl<P: PortIo> Mc146818<P> {
-    /// The CMOS clock on the standard ports. `century` is the register the
-    /// FADT names (`None`: 20xx assumed, and a set writes no century);
-    /// `uip_polls` the reads of status A a wait for `UIP` to clear spends
-    /// before giving up (`UIP` lasts 244 us, a read is a microsecond or two).
+    /// `century` comes from FADT; `None` assumes 20xx and skips century writes.
+    /// Poll status A at most `uip_polls` times for the 244 us UIP window.
     pub fn new(p: P, century: Option<u8>, uip_polls: u32) -> Self {
         Mc146818 { p, century, uip_polls }
     }
@@ -101,6 +79,7 @@ impl<P: PortIo> Mc146818<P> {
         self.p.outb(PORT_DATA, v);
     }
 
+    // A stuck UIP must return a bus error instead of hanging boot.
     fn wait_not_updating(&mut self) -> Result<(), Error> {
         for _ in 0..self.uip_polls {
             if self.rd(STATUS_A) & A_UIP == 0 {
@@ -130,8 +109,8 @@ impl<P: PortIo> Rtc for Mc146818<P> {
 
     fn read(&mut self) -> Result<u64, Error> {
         let d = self.rd(STATUS_D);
-        // A bus that floats high (no CMOS) answers 0xff. A chip never does:
-        // bit 6 is reserved 0. The other bits are the date alarm.
+        // A floating bus reads `0xff`; a chip cannot return it because bit 6 is reserved zero.
+        // On PC chipsets bits 5..0 are the date alarm and do not signal a fault.
         if d == 0xff {
             return Err(Error::NoDevice);
         }
@@ -140,6 +119,7 @@ impl<P: PortIo> Rtc for Mc146818<P> {
         }
         let b = self.rd(STATUS_B);
         let mut raw = None;
+        // Require matching snapshots to reject a read spanning the chip's register update.
         for _ in 0..SNAPSHOTS {
             self.wait_not_updating()?;
             let first = self.snapshot();
@@ -179,6 +159,8 @@ impl<P: PortIo> Rtc for Mc146818<P> {
         t.to_epoch().ok_or(Error::Lost)
     }
 
+    // Keep firmware's number format but write 24-hour time. Select divider 010
+    // to start the oscillator if firmware left it stopped.
     fn set(&mut self, unix_secs: u64) -> Result<(), Error> {
         let t = DateTime::from_epoch(unix_secs).ok_or(Error::Range)?;
         if !(2000..=2099).contains(&t.year) {
@@ -200,8 +182,7 @@ impl<P: PortIo> Rtc for Mc146818<P> {
         if let Some(r) = self.century {
             self.wr(r, enc((t.year / 100) as u8));
         }
-        // Clearing `SET` restarts the divider chain: the new second starts
-        // within half a second.
+        // Clearing `SET` restarts the divider chain; the new second starts within half a second.
         self.wr(STATUS_B, (b | B_24H) & !B_SET);
         Ok(())
     }

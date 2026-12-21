@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! G-stage (`hgatp`, privileged spec 1.12). The root is 16 KiB (Sv39x4: 41-bit GPA, Sv48x4: 50) and 16 KiB aligned, so `hgatp.PPN`'s low two bits are zero.
-//! Every access is a user access: a leaf needs `U=1`. Non-leaf PTEs keep `U`, `A` and `D` clear. `G` is reserved. Without Svadu a clear `A` (or `D` on a write) faults, so leaves preset both.
+//! G-stage (`hgatp`, privileged spec 1.12). The root is 16 KiB and 16 KiB aligned, so the low two bits of `hgatp.PPN` are zero. Sv39x4 covers 41 GPA bits, Sv48x4 covers 50.
+//! Every access is a user access, so a leaf needs `U=1`. Non-leaf PTEs keep `U`, `A`, and `D` clear. `G` is reserved. Without Svadu a clear `A`, or a clear `D` on a write, faults, so leaves preset both.
 
 pub const PTE_V: u64 = 1 << 0;
 pub const PTE_R: u64 = 1 << 1;
@@ -19,12 +19,12 @@ pub const PA_LIMIT: u64 = 1 << 56;
 
 const PAGE_SHIFT: u32 = 12;
 const PAGE_BYTES: u64 = 1 << PAGE_SHIFT;
-/// 2048 entries, 8 bytes each.
+/// 2048 entries of 8 bytes, so four pages.
 pub const ROOT_PAGES: usize = 4;
 const ROOT_ENTRIES: usize = 2048;
 const TABLE_ENTRIES: usize = 512;
 
-/// `W` without `R`, and the empty set (it would read as a table pointer), cannot be built.
+/// `W` without `R` is reserved. An empty set would read as a table pointer. Neither can be built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GPerms {
     r: bool,
@@ -44,10 +44,10 @@ impl GPerms {
     pub const RW: GPerms = GPerms { r: true, w: true, x: false };
     pub const RX: GPerms = GPerms { r: true, w: false, x: true };
     pub const RWX: GPerms = GPerms { r: true, w: true, x: true };
-    /// Execute-only is legal (R=0, X=1).
+    /// Execute-only is legal (`R=0`, `X=1`).
     pub const X: GPerms = GPerms { r: false, w: false, x: true };
 
-    /// `None` for the empty set and for write without read.
+    /// `None` for an empty set, or for write without read.
     pub const fn new(r: bool, w: bool, x: bool) -> Option<GPerms> {
         if (!r && !w && !x) || (w && !r) {
             None
@@ -75,12 +75,12 @@ impl GPerms {
     }
 }
 
-/// `U` because G-stage accesses are user accesses. `A` preset, `D` when writable.
+/// `U` is set because G-stage accesses are user accesses. `A` is preset, and `D` when the page is writable.
 pub const fn leaf_pte(hpa: u64, perms: GPerms) -> u64 {
     ((hpa >> PAGE_SHIFT) << PTE_PPN_SHIFT) | PTE_V | PTE_U | PTE_A | perms.bits()
 }
 
-/// `V` and the PPN. Every other bit zero, including `U`, `A` and `D`.
+/// `V` and the PPN. Every other bit stays zero, `U`, `A`, and `D` included.
 pub const fn table_pte(table_pa: u64) -> u64 {
     ((table_pa >> PAGE_SHIFT) << PTE_PPN_SHIFT) | PTE_V
 }
@@ -99,16 +99,16 @@ pub const fn pte_pa(pte: u64) -> u64 {
     ((pte & PTE_PPN_MASK) >> PTE_PPN_SHIFT) << PAGE_SHIFT
 }
 
-/// `None` for a reserved combination.
+/// `None` when R/W/X is a reserved combination.
 pub const fn pte_perms(pte: u64) -> Option<GPerms> {
     GPerms::new(pte & PTE_R != 0, pte & PTE_W != 0, pte & PTE_X != 0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// 3 levels, 41-bit guest-physical space.
+    /// 3 levels, 41-bit guest physical.
     Sv39x4,
-    /// 4 levels, 50-bit guest-physical space.
+    /// 4 levels, 50-bit guest physical.
     Sv48x4,
 }
 
@@ -158,16 +158,16 @@ impl PageSize {
 pub enum MapError {
     BadSize,
     Misaligned,
-    /// GPA past the mode, or HPA at or above 56 bits.
+    /// GPA does not fit the mode, or the HPA is at or above 56 bits.
     OutOfRange,
     AlreadyMapped,
-    /// A larger leaf covers it, or smaller pages sit under it.
+    /// A larger leaf already covers this GPA, or smaller pages sit under it.
     Overlap,
     NotMapped,
     NoMemory,
 }
 
-/// `alloc` returns zeroed memory, `pages * 4096` aligned. [`ROOT_PAGES`] for a root, one page otherwise.
+/// `alloc` returns zeroed memory, aligned to `pages * 4096`. [`ROOT_PAGES`] for a root, one page otherwise.
 pub trait TableMem {
     fn alloc(&mut self, pages: usize) -> Option<u64>;
     fn free(&mut self, pa: u64, pages: usize);
@@ -182,7 +182,7 @@ pub struct Translation {
     pub size: PageSize,
 }
 
-/// Holds no memory. Tables live in the [`TableMem`] [`GStage::destroy`] frees.
+/// Holds no memory of its own. Tables live in the [`TableMem`] [`GStage::destroy`] frees.
 #[derive(Clone, Copy, Debug)]
 pub struct GStage {
     root: u64,
@@ -211,14 +211,14 @@ impl GStage {
     pub const fn root(&self) -> u64 { self.root }
     pub const fn mode(&self) -> Mode { self.mode }
 
-    /// VMID is 14 bits on RV64.
+    /// RV64 VMID is 14 bits.
     pub const fn hgatp(&self, vmid: u16) -> u64 {
         (self.mode.hgatp_mode() << super::csr::HGATP_MODE_SHIFT)
             | (((vmid as u64) << super::csr::HGATP_VMID_SHIFT) & super::csr::HGATP_VMID_MASK)
             | (self.root >> PAGE_SHIFT)
     }
 
-    /// The caller issues [`hfence_gvma_page`].
+    /// Does not fence. The caller issues [`hfence_gvma_page`].
     pub fn map<M: TableMem>(
         &self,
         mem: &mut M,
@@ -262,7 +262,7 @@ impl GStage {
         Ok(())
     }
 
-    /// Largest leaves the alignment and the remaining length allow, none larger than `max`. A failure leaves what was mapped.
+    /// Largest leaves that alignment, remaining length, and `max` allow. On failure, pages already mapped stay.
     pub fn map_range<M: TableMem>(
         &self,
         mem: &mut M,
@@ -327,7 +327,7 @@ impl GStage {
         }
     }
 
-    /// `None` where the hardware would fault: invalid, reserved rights, or a misaligned superpage.
+    /// `None` where hardware would fault: invalid, reserved permissions, or a misaligned superpage.
     pub fn walk<M: TableMem>(&self, mem: &M, gpa: u64) -> Option<Translation> {
         if gpa >> self.mode.gpa_bits() != 0 {
             return None;
@@ -359,7 +359,7 @@ impl GStage {
         }
     }
 
-    /// Leaf targets are the caller's. Every hart using the VMID has stopped.
+    /// Leaf targets stay with the caller. Every hart using this VMID has stopped.
     pub fn destroy<M: TableMem>(self, mem: &mut M) {
         fn free_tree<M: TableMem>(mem: &mut M, table: u64, level: u8, mode: Mode) {
             if level > 0 {
@@ -376,7 +376,7 @@ impl GStage {
     }
 }
 
-// `hfence.gvma` funct7 0110001. rs1 = guest-physical >> 2, rs2 = VMID. x0 means all. Hand-encoded: the assembler has no `h` feature.
+// `hfence.gvma`, funct7 0110001. rs1 is guest-physical >> 2, rs2 is the VMID, x0 means all. Hand-encoded: the assembler has no `h` feature.
 
 /// `hfence.gvma x0, x0`.
 pub const HFENCE_GVMA: u32 = 0x6200_0073;
@@ -399,7 +399,7 @@ pub fn hfence_gvma_all() {
 }
 
 
-/// `hfence.vvma x0, x0`: the VS-stage entries of the VMID in `hgatp`.
+/// `hfence.vvma x0, x0` for the VMID currently in `hgatp`.
 #[cfg(target_arch = "riscv64")]
 pub fn hfence_vvma_all() {
     // SAFETY: a fence; no memory or register operand. H is usable when a guest runs.
@@ -423,11 +423,12 @@ pub enum Fence {
     All,
 }
 
-/// The largest VMID a VM holds: `index + 1` of the last guest row.
+/// Largest VMID a VM holds: one past the last guest row.
 pub const MAX_VMID: u16 = azos_limits::TOPOLOGY_MAX_GUESTS as u16;
 const _: () = assert!(azos_limits::TOPOLOGY_MAX_GUESTS <= u16::MAX as usize);
 
-/// The `hfence.gvma` a hart with `bits` VMID bits needs for VM `vmid`, when `wanted`. VMIDs that do not all fit share a tag, so a fence of one tag misses the other VM's entries and any entry may meet them: everything is fenced, wanted or not.
+/// Which `hfence.gvma` a hart with `bits` of VMID needs for `vmid`, when `wanted`.
+/// If the VMIDs do not all fit they share tags, and fencing one tag misses the other VM. Fence everything then, wanted or not.
 pub const fn fence_for(wanted: bool, vmid: u16, bits: u32, max_vmid: u16) -> Fence {
     let widest = if vmid > max_vmid { vmid } else { max_vmid };
     if bits < u16::BITS && widest >> bits != 0 {
@@ -448,7 +449,7 @@ pub fn issue(f: Fence) {
     }
 }
 
-/// An unconditional [`fence_for`] with this hart's VMID width, issued.
+/// [`fence_for`] for this hart's VMID width, always wanted, then issued.
 #[cfg(target_arch = "riscv64")]
 pub fn hfence_gvma_tag(vmid: u16) {
     issue(fence_for(true, vmid, super::probe::vmid_bits_cached(), MAX_VMID));
@@ -463,7 +464,7 @@ pub fn hfence_gvma_page(gpa: u64, vmid: u16) {
     }
 }
 
-/// `hgatp.MODE` is WARL: an unsupported write is ignored, so write it and read it back. `hgatp` is restored.
+/// `hgatp.MODE` is WARL, so an unsupported write is ignored. Write the mode, read it back, then restore `hgatp`.
 #[cfg(target_arch = "riscv64")]
 pub fn mode_supported(mode: Mode) -> bool {
     let old: u64;

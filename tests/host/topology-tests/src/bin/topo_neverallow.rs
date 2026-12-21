@@ -19,8 +19,7 @@
 //! `emit-target-aarch64` or `emit-target-x86_64` for the rows only a kernel of
 //! that ISA declares.
 //! `tools/lint/check_neverallow.py` (`make check-neverallow`) does that for every
-//! preset. The rules run whatever Kconfig `TOPOLOGY_NEVERALLOW` says: the
-//! option is the kernel's switch, not the checker's.
+//! preset.
 //!
 //! Exits 0 and prints `neverallow: ok` when no rule is broken; exits 1 and
 //! prints the rule, the row and the grant when one is.

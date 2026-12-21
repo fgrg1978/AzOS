@@ -1,31 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The interfaces of what the kernel hosts and of what a driver endpoint
-//! serves.
-//!
-//! **A device is not a syscall number and not a capability kind.** A task
-//! that may read a pin, command a wheel or ask for random bytes holds an
-//! `Endpoint` capability whose *badge* names the resource (a pin, a bus and
-//! an address, a wheel pair, a partition) and whose *rights* are the op
-//! classes the holder may use: `READ` observes, `WRITE` acts, `EXEC` controls
-//! (binds, resets, administers). The call is `ipc_call` on that endpoint with
-//! a request in the IDL's wire form (`azos_idl`): the kernel serves the
-//! interface itself for a driver it hosts ("kernel-hosted endpoint",
-//! `azos_ipc::endpoint::kernel_host`), a ring-3 driver serves the same trait
-//! from its own endpoint, and the client stub (`<Name>Client`) does not know
-//! which.
-//!
-//! Every op answers with a typed outcome ([`outcome`]) and its value
-//! ([`Out`]), never an `errno`: an op's refusals are values of its
-//! interface.
-//!
-//! The registry [`IFACES`] gives each interface its name (the word a topology
-//! row uses, `endpoint = "gpio.17"`), its IDL id and its host key (what a
-//! kernel-hosted endpoint is owned by).
+//! An endpoint badge selects the resource. `READ` observes, `WRITE` acts, and `EXEC` controls.
+//! Both placements share the IDL wire interface and return typed outcomes in place of errno.
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub const API_LEVEL: u16 = 3;
+pub const API_LEVEL: u16 = 12;
 
 pub use azos_idl::{Cap, IdlError, Lent, MsgDesc, Reader, Result as IdlResult, Transport, Wire, Writer};
 
@@ -150,9 +130,7 @@ pub struct Iface {
     pub id: u32,
     /// The host key of a kernel-hosted endpoint of it (1-based, dense).
     pub key: u16,
-    /// The badge a topology row's resource spelling means: the part of the
-    /// target after the interface name (`17` for `gpio.17`, empty for an
-    /// interface with no resource). `None`: the spelling names nothing.
+    /// Map the resource suffix to a badge. Use an empty suffix for a resource-free interface and `None` for an invalid spelling.
     pub resource: fn(&str) -> Option<u32>,
 }
 
@@ -169,16 +147,14 @@ fn number(s: &str) -> Option<u32> {
     }
 }
 
-/// A resource spelled as one number below `limit`: a pin, a channel, a wheel,
-/// a sensor type.
+/// A resource number below `limit`.
 fn index_below(rest: &str, limit: u32) -> Option<u32> {
     number(rest).filter(|&n| n < limit)
 }
 
-/// `<controller>.<pin>`, or `<pin>` for controller 0, both below 256, and a
-/// pin of controller 0 below [`gpio::BOARD_PINS`]: which other controllers
-/// are bound and how many pins each has is the kernel's, checked when the pin
-/// is used.
+/// `<controller>.<pin>`, or `<pin>` for controller 0; both values must be below 256.
+/// Controller 0's pin must be below [`gpio::BOARD_PINS`].
+/// Other controllers and their pin counts are checked when the pin is used.
 fn gpio_pin(rest: &str) -> Option<u32> {
     let (ctrl, pin) = match rest.split_once('.') {
         Some((c, p)) => (number(c)?, number(p)?),
@@ -204,8 +180,7 @@ fn frame_camera(rest: &str) -> Option<u32> {
     index_below(rest, frame::CAMERAS)
 }
 
-/// `part.<n>`: partition `n` of the kernel's table; the badge is `n + 1`
-/// (badge 0 is the whole medium, which no spelling names).
+/// `part.<n>` names partition `n` with badge `n + 1`; badge 0 is the whole medium and has no spelling.
 fn block_partition(rest: &str) -> Option<u32> {
     index_below(rest.strip_prefix("part.")?, block::PARTS).map(|n| n + 1)
 }
@@ -217,8 +192,7 @@ fn i2c_device(rest: &str) -> Option<u32> {
     (bus < 256 && addr < 256).then(|| i2c::badge(bus as u8, addr as u8))
 }
 
-/// `<bus>.<chip select>`: the device on `chip select` of SPI `bus`, both
-/// below 256.
+/// `<bus>.<chip select>`: both values must be below 256.
 fn spi_device(rest: &str) -> Option<u32> {
     let (bus, cs) = rest.split_once('.')?;
     let (bus, cs) = (number(bus)?, number(cs)?);
@@ -247,14 +221,12 @@ fn sound_device(rest: &str) -> Option<u32> {
     index_below(rest, sound::DEVICES).map(sound::device_badge)
 }
 
-/// `<n>`: volume `n`, 0 the boot volume, `p` the `[volume.NAME]` row on
-/// partition `p`; the badge is `n + 1`.
+/// Volume 0 is the boot volume; `p` names the `[volume.NAME]` row on partition `p`; the badge is `n + 1`.
 fn volume_index(rest: &str) -> Option<u32> {
     index_below(rest, volume::VOLUMES).map(volume::badge)
 }
 
-/// `<n>`: VM `n`, the topology's `[guest.NAME]` row of that position; the
-/// badge is `n + 1`.
+/// VM `n` is the topology's `[guest.NAME]` row at that position; its badge is `n + 1`.
 fn vm_index(rest: &str) -> Option<u32> {
     index_below(rest, vm::VMS).map(vm::vm_badge)
 }
@@ -266,8 +238,7 @@ fn vcpu_index(rest: &str) -> Option<u32> {
     Some(vm::vcpu_badge(n, k))
 }
 
-/// The host keys, one per interface, dense from 1 (the index into [`IFACES`]
-/// plus one).
+/// Host keys are dense from 1, the index into [`IFACES`] plus one.
 pub mod key {
     pub const ENTROPY: u16 = 1;
     pub const LINK_KEY: u16 = 2;
@@ -299,10 +270,7 @@ pub mod key {
     pub const VOLUME: u16 = 28;
     pub const FRAME: u16 = 29;
     pub const AUTHORITY: u16 = 30;
-    /// The inference service's `Infer` endpoint (`endpoint.infer`): served by
-    /// a ring-3 task, so it is in no [`super::IFACES`] row. It is a key only
-    /// so that an image's profile can list the call, and the grant of the
-    /// endpoint follows the profile like a kernel-hosted one does.
+    /// The ring-3 `Infer` endpoint has a key for profiles but no [`super::IFACES`] row.
     pub const INFER: u16 = 31;
 }
 
@@ -340,10 +308,7 @@ pub const IFACES: &[Iface] = &[
     Iface { name: "authority", id: AUTHORITY_ID, key: key::AUTHORITY, resource: no_resource },
 ];
 
-/// Split a topology target `<iface>[.<resource>]` into its interface and the
-/// badge its resource spelling means. `None` when the target names no
-/// interface of the registry, or names a resource it does not have. A name
-/// that merely starts with an interface's (`entropy2`) is not that interface.
+/// Split `<iface>[.<resource>]`; reject unknown interfaces, resources and partial name matches.
 pub fn parse_target(target: &str) -> Option<(&'static Iface, u32)> {
     let (name, rest) = match target.split_once('.') {
         Some((n, r)) => (n, r),

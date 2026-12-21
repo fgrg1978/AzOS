@@ -1,0 +1,753 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+
+# gate-slot: arch_cfg_lint_ratchet 10
+gate_rows_arch_cfg_lint_ratchet() {
+# Arch contract lint (tools/lint/arch_cfg_lint.py): every `cfg(target_arch)` in
+# shared code needs an else branch or a `compile_error!`, or a new ISA
+# compiles with that code silently gone (a riscv64/aarch64 pair is not an
+# else). Ratchet: per-file counts in tools/lint/arch_cfg_lint.baseline may only
+# fall. The row also runs the lint's own canaries (`--self-test`): a new
+# violation must fail, a fixed one pass, a malformed baseline error out.
+printf "  %-26s" "arch cfg lint (ratchet)..."
+if acl_out="$(python3 "${REPO_ROOT}/tools/lint/arch_cfg_lint.py" --self-test 2>&1)" \
+   && acl_out="$(python3 "${REPO_ROOT}/tools/lint/arch_cfg_lint.py" 2>&1)"; then
+    ok
+else
+    bad; printf '%s\n' "$acl_out" | sed 's/^/      /'
+fi
+
+# A rows run keeps four lints (arch cfg, boot seq, the rows manifest, aarch64
+# boots the Image); the others below are rows, run when listed or needed.
+# MMIO accessor lint (tools/lint/mmio_accessors.py): on every ISA a raw volatile
+# access, a register trait outside the driver kit and arch/, and a driver's direct
+# azos_arch_api::mmio call are counted by hand or they fail, so a driver reaches
+# its registers through azos_drvkit::Mmio. Also its canaries (`--self-test`).
+if ci_row_begin "mmio accessors lint"; then
+printf "  %-26s" "mmio accessors lint..."
+if mal_out="$(python3 "${REPO_ROOT}/tools/lint/mmio_accessors.py" --self-test 2>&1)" \
+   && mal_out="$(python3 "${REPO_ROOT}/tools/lint/mmio_accessors.py" 2>&1)"; then
+    ok
+else
+    bad; printf '%s\n' "$mal_out" | sed 's/^/      /'
+fi
+fi; ci_row_end
+} # gate rows
+
+# gate-slot: boot_seq_lint_ratchet 10
+gate_rows_boot_seq_lint_ratchet() {
+# Boot sequence lint (tools/lint/boot_seq_lint.py): the common early-boot steps
+# (console, firmware table, memory map, page tables, W^X/NX, guards, heap, ...)
+# run from boot::early_main, not from each ISA's boot_hooks.rs, unless a
+# `// boot-seq:` comment says why that ISA runs one elsewhere; a step present
+# in neither is lost. Ratchet in tools/lint/boot_seq_lint.baseline. The row also
+# runs the lint's own canaries (`--self-test`).
+printf "  %-26s" "boot seq lint (ratchet)..."
+if bsl_out="$(python3 "${REPO_ROOT}/tools/lint/boot_seq_lint.py" --self-test 2>&1)" \
+   && bsl_out="$(python3 "${REPO_ROOT}/tools/lint/boot_seq_lint.py" 2>&1)"; then
+    ok
+else
+    bad; printf '%s\n' "$bsl_out" | sed -n 1,10p | sed 's/^/      /'
+fi
+} # gate rows
+
+# gate-slot: elfperm_row 20
+gate_rows_elf_user_images_one_mapping_per_page() {
+# User images only: a kernel ELF the x86_64 rows copy into build/
+# (kernel-x86_64*.elf) is a PIE whose .dynamic sits in the .data.ro_after_init
+# pages (arch/x86_64/boot/linker-x86_64.ld), which the boot seals read-only.
+if ci_row_begin "elf: user images, one mapping per page"; then
+    printf "  %-26s" "elf: user images, one mapping per page..."
+    if epp_out="$(python3 "${REPO_ROOT}/tools/lint/elf_page_perms.py" --self-test 2>&1)" \
+       && epp_out="$(python3 "${REPO_ROOT}/tools/lint/elf_page_perms.py" $(ls $AZOS_OUT/build/*.elf $AZOS_OUT/build/aarch64/*.elf | grep -v '/kernel-[^/]*\.elf$') 2>&1)"; then
+        ok
+    else
+        bad; printf '%s\n' "$epp_out" | sed -n 1,8p | sed 's/^/      /'
+    fi
+    ci_row_end
+fi
+
+# The image contract: every user image the build makes is a static PIE whose
+# only dynamic relocations are its ISA's R_*_RELATIVE into writable segments,
+# so the loader may place it at another base (tools/lint/elf_relocs.py --pie;
+# the loader's own refusal is `elf_bounds::check_relocs`, host rows below). The self-test is the
+# canary: each rule finds its crafted image. Not held to it: the kernels and
+# the Linux images (lxhello, linux_rt).
+if ci_row_begin "elf: user images may be relocated"; then
+    printf "  %-26s" "elf: user images may be relocated..."
+    if erl_out="$(python3 "${REPO_ROOT}/tools/lint/elf_relocs.py" --self-test 2>&1)" \
+       && erl_out="$(python3 "${REPO_ROOT}/tools/lint/elf_relocs.py" --pie $(ls $AZOS_OUT/build/*.elf $AZOS_OUT/build/aarch64/*.elf $AZOS_OUT/build/x86_64/*.elf 2>/dev/null | grep -vE '/(size-)?kernel-[^/]*\.elf$|/(lxhello|linux_rt)\.elf$') 2>&1)"; then
+        ok
+    else
+        bad; printf '%s\n' "$erl_out" | sed -n 1,8p | sed 's/^/      /'
+    fi
+    ci_row_end
+fi
+} # gate rows
+
+# gate-slot: host_cfg_row 50
+gate_rows_lazy_fp_stale_slot_tag_canary() {
+# The user FP state machine every ISA shares (arch/api/src/lazy_fp.rs): each
+# canary puts back the hole one test of arch-api-tests `lazy_fp` closes.
+host_job host_canary_row "lazy fp: stale slot tag canary" arch-api-tests lazy-fp-stale-tag-canary a_reused_slot_starts_from_the_initial_state
+host_job host_canary_row "lazy fp: snapshot registers canary" arch-api-tests lazy-fp-snapshot-regs-canary a_snapshot_reads_the_registers_only_where_the_state_is_live
+host_job host_canary_row "lazy fp: exec discard canary" arch-api-tests lazy-fp-discard-canary an_exec_discards_the_state
+host_job host_canary_row "lazy fp: kernel take drop canary" arch-api-tests lazy-fp-drop-canary the_kernel_takes_a_live_state_only_after_saving_it
+host_job host_canary_row "lazy fp: adopt load canary" arch-api-tests lazy-fp-adopt-load-canary a_fork_child_adopts_without_loading
+host_job host_canary_row "lazy fp: user enable canary" arch-api-tests lazy-fp-keep-enabled-canary the_switch_out_disables_the_frame_of_the_first_use
+host_job host_canary_row "lazy fp: clean state save canary" arch-api-tests lazy-fp-clean-save-canary a_state_nobody_wrote_is_not_saved
+host_job host_canary_row "lazy fp: exited task canary" arch-api-tests lazy-fp-freed-canary a_task_that_has_exited_is_not_written
+host_job host_canary_row "lazy fp: acquire canary" arch-api-tests lazy-fp-acquire-canary the_next_task_s_state_is_loaded_before_it_runs
+host_job host_canary_row "lazy fp: replace area canary" arch-api-tests lazy-fp-replace-area-canary a_replaced_state_reaches_the_area_and_the_live_registers
+host_job host_canary_row "lazy fp: scrub canary" arch-api-tests lazy-fp-scrub-canary a_released_state_is_scrubbed
+# Partitions and time protection (arch/api/src/qos.rs, arch/*/src/ext/qos.rs,
+# crates/core/sched/src/timeprot.rs, boot_admission::partition_step): each
+# canary puts back one hole its test closes. The pass rows are the suites in
+# "host suites: all listed"; the hardware paths no machine here runs are
+# tools/lint/hw_rows_pending.tsv.
+host_job host_canary_row "qos: unfit tag masked canary" arch-api-tests qos-tag-masked-canary unfit_tag_is_refused
+host_job host_canary_row "qos: rdt clos unchecked canary" arch-tests rdt-clos-unchecked-canary rdt_tag_refuses_past_max
+host_job host_canary_row "qos: cbqri status ignored canary" arch-tests cbqri-status-ignored-canary cbqri_failed_request_refuses
+host_job host_canary_row "qos: mpam trapped probe canary" arch-tests mpam-probe-trap-ignored-canary mpam_trapped_probe_is_absent
+} # gate rows
+
+# gate-slot: host_cfg_row 700
+gate_rows_trap_expected_kernel_fault_model() {
+host_job host_feature_row "trap: expected kernel fault (model)" trap-tests ktest an_armed_kernel_fault_resumes_at_its_target_once
+# The foreign-ABI family's return work, written once for every ISA
+# (kernel/src/trap/foreign.rs): reflect and resume on a fake frame. The canary
+# validates a resumed frame and never loads it.
+host_job host_group_row "trap: foreign reflect and resume" trap-tests foreign_tests::
+host_job host_canary_row "trap: foreign resume skips the load canary" trap-tests foreign-resume-skips-load-canary \
+    a_resume_loads_the_frame_it_names
+} # gate rows
+
+# gate-slot: host_cfg_row 705
+gate_rows_boot_checks_canaries() {
+# The aarch64 boot checks (arch/aarch64/src/ext/boot_checks.rs), the stage-2 overlap
+# refusal and the per-VM guest clock epoch (arch/aarch64/src/ext/hv): each canary puts back one
+# hole its test closes.
+host_job host_canary_row "boot checks: unparsed DMA walked canary" arch-tests boot-dma-parsed-canary unknown_dma_requires_override
+host_job host_canary_row "boot checks: failed map cleaned up canary" arch-tests boot-map-cleanup-canary mapping_cleanup_requires_ownership
+host_job host_canary_row "boot checks: TTBR0 restore unchecked canary" arch-tests boot-ttbr0-restore-canary ttbr0_requires_both_writes
+host_job host_canary_row "boot checks: SIMD ticks unchecked canary" arch-tests boot-simd-ticks-canary simd_requires_local_ticks
+host_job host_canary_row "kstack: no overflow stack refused canary" arch-tests kstack-ovf-open-canary cpu_without_stack_is_refused
+host_job host_canary_row "hv: stage-2 overlap overwrites canary" arch-tests s2-overlap-overwrite-canary range_overlap_preserves_existing_leaf
+host_job host_canary_row "hv: VM clock epoch per entrant canary" arch-tests vmclock-epoch-canary concurrent_entries_share_epoch
+} # gate rows
+
+# gate-slot: host_cfg_row 730
+gate_rows_trap_a_refusal_in_the_personality_s_words() {
+host_job host_group_row "trap: a refusal in the personality's words" trap-tests a_refused_personality_call_answers_in_its_words
+host_job host_canary_row "trap: refusal in the native word canary" trap-tests personality-refusal-native-word-canary \
+    a_refused_personality_call_answers_in_its_words
+} # gate rows
+
+# gate-slot: opt_s_canary_row 270
+gate_rows_cfi_missing_landing_pad_canary() {
+host_job host_canary_row "cfi: missing landing pad canary" cfi-tests pad-canary \
+    entry_asm_has_a_pad_at_every_global_entry
+host_job host_canary_row "cfi: key mix canary" cfi-tests key-canary \
+    every_key_source_moves_both_words
+host_job mutant_row "aarch64 bhb: unlisted core safe canary" a64-bhb-unlisted-core-safe
+host_job mutant_row "aarch64 bhb: safe MIDR ignores the part canary" a64-bhb-safe-midr-any-part
+host_job mutant_row "aarch64 bhb: firmware not-required counts canary" a64-bhb-fw-not-required-counts
+host_job mutant_row "aarch64 bhb: firmware-only cores dropped canary" a64-bhb-firmware-only-dropped
+} # gate rows
+
+# gate-slot: lazy_host_row 190
+gate_rows_x86_bhb_guest_loop_canary() {
+# No QEMU row runs the BHB-clearing loop or the eIBRS RSB fill (TCG has no eIBRS):
+# a guest takes the short loop; the lean syscall entry skips the loop; a PBRSB
+# part loses its RSB fill.
+host_job mutant_row "x86: bhb guest loop canary" x86-bhb-guest-short
+} # gate rows
+
+# gate-slot: lazy_host_row 210
+gate_rows_x86_rsb_pbrsb_fill_canary() {
+host_job mutant_row "x86: rsb pbrsb fill canary" x86-rsb-pbrsb-fill
+} # gate rows
+
+# gate-slot: lazy_host_row 270
+gate_rows_tlbi_no_ceiling_canary() {
+host_job host_canary_row "tlbi: no ceiling canary" arch-tests tlbi-no-ceiling-canary a_shootdown_past_the_ceiling_is_one_flush
+# The PLIC's per-CPU S-mode context comes from the device tree's map: dropped,
+# the VisionFive 2's U74 harts take QEMU virt's odd contexts.
+host_job host_canary_row "plic: context map dropped canary" arch-tests plic-context-map-canary \
+    the_vf2_map_gives_the_u74_harts_even_contexts
+host_job host_canary_row "switch ctx: dead FP words canary" arch-tests switch-fp-words-canary the_switch_context_keeps_no_fp_words
+} # gate rows
+
+# gate-slot: domain_host_row 730
+gate_rows_pledge_bucket_per_domain_canary() {
+host_job host_canary_row "pledge: bucket per Domain canary" trap-tests pledge-per-tid-canary \
+    threads_of_one_domain_share_the_pledge_refusal_burst
+host_job host_canary_row "pledge: first refusal never paced canary" trap-tests pledge-refuse-paced-canary \
+    the_first_refusal_of_a_new_bit_is_durable_after_a_flood
+} # gate rows
+
+# gate-slot: domain_host_row 1190
+gate_rows_fault_memory_limit_kill_canary() {
+# A ring-3 fault the Domain's limit refused (a slot chunk) is killed with
+# SIGKILL's status and a SAFETY_MM_QUOTA_FAULT record, not as a bad pointer
+# (trap/fault.rs). mm-quota-as-segv-canary: SIGSEGV, no record.
+host_job host_canary_row "fault: memory limit kill canary" trap-tests mm-quota-as-segv-canary \
+    a_demand_fault_at_the_memory_limit_is_named_and_killed_as_such
+} # gate rows
+
+# gate-slot: asym_row 20
+gate_rows_asym_build_row() {
+    # The option changes the build: the capacity paths are in y, out of n, and
+    # a control symbol in both says the query can see. `expect=same` is its
+    # canary: y against y must fail the comparison.
+    asym_build_row() { # asym_build_row <label> <rv|arm|x86> <n-side y|n>
+        local label="$1" isa="$2" other="$3" yn dir side bin nm y_elf n_elf why=""
+        bin="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin"
+        nm="$bin/llvm-nm"
+        printf "  %-26s" "${label}..."
+        mkdir -p "$CI_LOG_DIR"
+        dir="$CI_LOG_DIR/asym-build-$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"; mkdir -p "$dir"
+        for side in y other; do
+            yn=y; [ "$side" = other ] && yn="$other"
+            local cf=""; [ "$yn" = y ] && cf=",CONFIG_SCHED_ASYM_CPUS=y"
+            case "$isa" in
+            rv) kbuild "qemu$cf" || { bad; echo "      riscv64 did not build"; return; }; cp "$KERNEL" "$dir/$side.elf" ;;
+            arm) a64_kbuild "qemu$cf" || { bad; echo "      aarch64 did not build"; return; }; cp "$A64_KERNEL" "$dir/$side.elf" ;;
+            x86) x86_kbuild "energy$cf" "$dir/$side.elf" || { bad; echo "      x86_64 did not build"; return; } ;;
+            esac
+        done
+        y_elf="$dir/y.elf"; n_elf="$dir/other.elf"
+        "$nm" "$y_elf" >"$dir/y.nm"; "$nm" "$n_elf" >"$dir/other.nm"
+        grep -q 'balance_idle_pull' "$dir/y.nm" && grep -q 'balance_idle_pull' "$dir/other.nm" || why="the symbol query went blind"
+        local sym
+        for sym in misfit_look pick_cpu_biggest_of_free single_class; do
+            [ -z "$why" ] && { grep -q "$sym" "$dir/y.nm" || why="y links no $sym"; }
+            [ -z "$why" ] && grep -q "$sym" "$dir/other.nm" && why="n links $sym"
+        done
+        local ty tn
+        ty="$("$bin/llvm-size" -A "$y_elf" | sed -n 's/^\.text  *\([0-9]*\).*/\1/p')"
+        tn="$("$bin/llvm-size" -A "$n_elf" | sed -n 's/^\.text  *\([0-9]*\).*/\1/p')"
+        [ -z "$why" ] && { [ "$ty" -gt "$tn" ] || why="y .text $ty not above n .text $tn"; }
+        rm -rf "$dir"
+        if [ "$other" = y ]; then
+            if [ -n "$why" ]; then ok; echo "      canary caught: $why"; else bad; echo "      y against y passed the comparison"; fi
+        elif [ -z "$why" ]; then ok; echo "      text y=$ty n=$tn"
+        else bad; echo "      $why"; fi
+    }
+    # A CPU that differs from what the boot CPU committed to stays offline, on
+    # record, and the machine goes on; the canary lets it up.
+    asym_refuse_row() { # asym_refuse_row <label> <rv|arm|x86> <PASS|FAIL> <canaries>
+        local label="$1" isa="$2" expect="$3" can="$4" log kimg i=0 pid
+        printf "  %-26s" "${label}..."
+        mkdir -p "$CI_LOG_DIR"
+        log="$CI_LOG_DIR/$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-').log"; kimg="$log.kernel"; rm -f "$log"
+        case "$isa" in
+        rv) kbuild "qemu" || { bad; echo "      riscv64 did not build"; return; }; cp "$KERNEL" "$kimg" ;;
+        arm) a64_kbuild "qemu" || { bad; echo "      aarch64 did not build"; return; }; cp "$A64_IMG" "$kimg" ;;
+        x86) x86_kbuild "" "$kimg" || { bad; echo "      x86_64 did not build"; return; } ;;
+        esac
+        par_ready
+        while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+        case "$isa" in
+        rv) "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -append "canary=$can" </dev/null >"$log" 2>&1 & ;;
+        arm) "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic -kernel "$kimg" -append "canary=$can" </dev/null >"$log" 2>&1 & ;;
+        x86) qemu-system-x86_64 -M microvm -cpu max -m 256M -nographic -no-reboot -smp 4 -kernel "$kimg" -append "canary=$can" </dev/null >"$log" 2>&1 & ;;
+        esac
+        pid=$!
+        while [ "$i" -lt 360 ] && kill -0 "$pid" 2>/dev/null; do
+            grep -aq "CPU(s) refused for differing" "$log" 2>/dev/null && { sleep 3; break; }
+            i=$((i + 1)); sleep 0.5
+        done
+        kill "$pid" 2>/dev/null; sleep 1; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+        rm -f "$kimg" "$kimg.features"
+        tr -d '\r' <"$log" >"$log.t" && mv "$log.t" "$log"
+        local refused=0 went_on=1
+        grep -aq "\[SMP\] CPU 3 refused: ASID bits differs" "$log" && grep -aq "\[SMP\] 1 CPU(s) refused" "$log" && refused=1
+        grep -aq "CPU(s) refused for differing" "$log" || went_on=0
+        grep -aqE "\[FATAL\]|KERNEL PANIC|panicked" "$log" && went_on=0
+        if [ "$expect" = PASS ] && [ "$refused" = 1 ] && [ "$went_on" = 1 ]; then
+            ok; grep -a "CPU 3 refused" "$log" | sed 's/^/      /'; rm -f "$log"
+        elif [ "$expect" = FAIL ] && [ "$refused" = 0 ] && [ "$went_on" = 1 ]; then
+            ok; echo "      canary caught: no refusal line"; rm -f "$log"
+        else
+            bad; echo "      refused=$refused went_on=$went_on; log kept: $log"
+        fi
+    }
+} # gate rows
+
+# gate-slot: asym_y_asym_isa 20
+gate_rows_asym_cpu_refused_asym_isa() {
+        par "asym cpu refused ($asym_isa)" asym_refuse_row "asym cpu refused ($asym_isa)" "$asym_isa" PASS "asym-cpu-mismatch-last"
+        par "asym cpu refused canary ($asym_isa)" asym_refuse_row "asym cpu refused canary ($asym_isa)" "$asym_isa" FAIL "asym-cpu-mismatch-last,asym-cpu-refusal-off"
+} # gate rows
+
+# gate-slot: asym_y_asym_isa 40
+gate_rows_asym_build_y_against_n_asym_isa() {
+        par "asym build y against n ($asym_isa)" asym_build_row "asym build y against n ($asym_isa)" "$asym_isa" n
+        par "asym build canary ($asym_isa)" asym_build_row "asym build canary ($asym_isa)" "$asym_isa" y
+} # gate rows
+
+# gate-slot: x86_64_machine_check_stops_records_halts 30
+gate_rows_x86_selftests_off_row() {
+    # `boot: no self-tests by default` on x86_64 (see the riscv64/aarch64 rows'
+    # comment, beside the NR_CPUS rows): the plain kernel, booted to the shell.
+    x86_selftests_off_row() {
+        local label="boot: no self-tests by default (x86)" why
+        printf "  %-26s" "${label}..."
+        mkdir -p "$CI_LOG_DIR"
+        local log="$CI_LOG_DIR/x86-selftests-off.log" kimg="$CI_LOG_DIR/kernel-x86-selftests-off"
+        x86_kbuild "" "$kimg" || { bad; echo "      make x86_64 did not build"; return; }
+        par_ready
+        x86_qemu "$kimg" "$log" 60 "AzOS shell|KERNEL PANIC" -smp 2 -cpu max || { rm -f "$kimg" "$kimg.features"; return; }
+        why="$(selftests_off_check "$log" "$kimg")"
+        rm -f "$kimg" "$kimg.features"
+        if [ -z "$why" ]; then ok; rm -f "$log"; return; fi
+        bad; printf '%s\n' "$why" | sed 's/^/      /'; echo "      log kept: $log"
+    }
+    par "boot: no self-tests by default (x86)" x86_selftests_off_row
+} # gate rows
+
+# gate-slot: x86_64_machine_check_stops_records_halts 50
+gate_rows_x86_stack_row() {
+    # Stack frames and the deepest trap chain (`frame_row`, `chain_row`, beside
+    # the riscv64 kernels' rows) on the gate's two x86_64 kernels, the generic
+    # cell's and the robot cell's. Every indirect call goes through a retpoline
+    # thunk on x86_64; tools/lint/stack_chain.py reads the thunk's target from the
+    # instruction stream where it is static (`edges`).
+    x86_stack_row() { # x86_stack_row <label> <frames|chain> <features or "">
+        local kimg="$CI_LOG_DIR/kernel-x86-stack-$2-${3:-generic}"
+        mkdir -p "$CI_LOG_DIR"
+        if ! x86_kbuild "$3" "$kimg"; then
+            printf "  %-26s" "${1}..."; bad; echo "      make x86_64 X86_64_SELECT=$3 did not build"; return
+        fi
+        par_ready
+        if [ "$2" = frames ]; then frame_row "$1" "$kimg" 8192
+        elif [ "$2" = scrub ]; then scrub_row "$1" "$kimg"
+        else chain_row "$1" "$kimg" "$AZOS_OUT/build/x86_64-$(gate_defc x86 "$3").config" 192; fi
+        rm -f "$kimg" "$kimg.features"
+    }
+    # No SIMD instruction and no library `cpuid` in the gate's two x86_64
+    # kernels (tools/lint/x86_64_simd_free_check.sh): the kernel keeps no SIMD
+    # state at CPL0, and the RustCrypto crates azos_crypto links carry
+    # CPUID-selected SSE/AVX code their pinned portable backends must keep out.
+    # Canary: the script's --self-test (one SSE instruction, a library cpuid).
+    x86_simd_row() { # x86_simd_row <label> <features or "">
+        local kimg="$CI_LOG_DIR/kernel-x86-simd-${2:-generic}" out
+        mkdir -p "$CI_LOG_DIR"
+        if ! x86_kbuild "$2" "$kimg"; then
+            printf "  %-26s" "${1}..."; bad; echo "      make x86_64 X86_64_SELECT=$2 did not build"; return
+        fi
+        par_ready
+        printf "  %-26s" "${1}..."
+        if out="$(bash tools/lint/x86_64_simd_free_check.sh --self-test 2>&1 && bash tools/lint/x86_64_simd_free_check.sh "$kimg" 2>&1)"; then
+            ok
+        else
+            bad; printf '%s\n' "$out" | sed -n 1,8p | sed 's|^|      |'
+        fi
+        rm -f "$kimg" "$kimg.features"
+    }
+} # gate rows
+
+# gate-slot: x86_64_machine_check_stops_records_halts 70
+gate_rows_x86_64_kernel_simd_free() {
+    par "x86_64 kernel SIMD-free" x86_simd_row "x86_64 kernel SIMD-free" ""
+} # gate rows
+
+# gate-slot: x86_64_machine_check_stops_records_halts 90
+gate_rows_x86_64_kernel_simd_free_robot() {
+    par "x86_64 kernel SIMD-free robot" x86_simd_row "x86_64 kernel SIMD-free robot" use-robot
+    par "stack frames: x86_64" x86_stack_row "stack frames: x86_64" frames ""
+    par "stack chain: x86_64" x86_stack_row "stack chain: x86_64" chain ""
+    par "stack scrub: x86_64" x86_stack_row "stack scrub: x86_64" scrub ""
+    par "stack frames: x86_64 robot" x86_stack_row "stack frames: x86_64 robot" frames use-robot
+    par "stack chain: x86_64 robot" x86_stack_row "stack chain: x86_64 robot" chain use-robot
+    # The same two on the gate's aarch64 kernel (the generic cell's), with its
+    # 304-byte trap frame (`TrapFrame`'s size assert, kernel/src/entry/aarch64/
+    # mod.rs). Only riscv64 and x86_64 kernels have them.
+    a64_stack_row() { # a64_stack_row <label> <frames|chain>
+        if ! a64_kbuild ""; then
+            printf "  %-26s" "${1}..."; bad; echo "      the aarch64 kernel did not build"; return
+        fi
+        par_ready
+        if [ "$2" = frames ]; then frame_row "$1" "$A64_KERNEL" 8192
+        elif [ "$2" = scrub ]; then scrub_row "$1" "$A64_KERNEL"
+        else chain_row "$1" "$A64_KERNEL" "$AARCH64_CONFIG" 304; fi
+    }
+    par "stack frames: aarch64" a64_stack_row "stack frames: aarch64" frames
+    par "stack chain: aarch64" a64_stack_row "stack chain: aarch64" chain
+    par "stack scrub: aarch64" a64_stack_row "stack scrub: aarch64" scrub
+} # gate rows
+
+# gate-slot: x86_ktest_row_guardoff 150
+gate_rows_vdso_only_row() {
+    # Kconfig SYSCALL_VDSO_ONLY, end to end on the three ISAs: abitest reads the vDSO flag, issues
+    # getpid through yield's vDSO entry (`check_vdso_call_site`) and the unclaimed number 999 raw from its
+    # own text (`check_missing_dispatch_arms`). `on`: both are refused (Denied) with a `[VDSO]` record
+    # and the task goes on, and the code page survives an unmap (the libsys call after it still finds
+    # its entry). `off`: both reach the dispatch. Canaries, each green only when red:
+    # `entry` (vdso-entry-check-canary: every call site passes) must turn the refusal check FAIL;
+    # `unmap` (vdso-code-unmap-canary: the page can be cleared) must lose the survival check.
+    vdso_only_row() { # vdso_only_row <label> <isa: rv|arm|x86> <on|off|entry|unmap>
+        local label="$1" isa="$2" mode="$3" line feats="" tag cfg log kimg disk why=""
+        printf "  %-26s" "${label}..."
+        mkdir -p "$CI_LOG_DIR"
+        tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
+        log="$CI_LOG_DIR/$tag.log"; kimg="$CI_LOG_DIR/kernel-$tag"; disk="$CI_LOG_DIR/disk-$tag.img"
+        cfg="$(cd "$CI_LOG_DIR" && pwd)/vdso-$tag.config"
+        line="CONFIG_SYSCALL_VDSO_ONLY=y"
+        case "$mode" in
+            off)   line="# CONFIG_SYSCALL_VDSO_ONLY is not set" ;;
+            entry) feats="vdso-entry-check-canary" ;;
+            unmap) feats="vdso-code-unmap-canary" ;;
+        esac
+        rm -f "$log" "$kimg" "$disk"
+        case "$isa" in
+        rv|arm)
+            { grep -v -E '^(# )?CONFIG_SYSCALL_VDSO_ONLY[= ]' "$([ "$isa" = rv ] && echo "$PRIMARY_CONFIG" || echo "$GATE_AARCH64_CONFIG")"; printf '%s\n' "$line"; } >"$cfg" \
+                && (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) \
+                && grep -qxF "$line" "$cfg" \
+                || { bad; echo "      could not make the Kconfig ($cfg)"; return; }
+            if [ "$isa" = rv ]; then
+                KCONFIG_CONFIG="$cfg" kbuild "qemu${feats:+,$feats}" || { bad; echo "      riscv64 kernel did not build"; return; }
+                cp "$KERNEL" "$kimg"
+                make_disk $AZOS_OUT/build/disk-abitest.img; cp $AZOS_OUT/build/disk-abitest.img "$disk"
+            else
+                AARCH64_CONFIG="$cfg" a64_kbuild "qemu${feats:+,$feats}" || { bad; echo "      aarch64 kernel did not build"; return; }
+                cp "$A64_IMG" "$kimg"
+                make $AZOS_OUT/build/disk-aarch64-abitest.img >/dev/null 2>&1 || { bad; echo "      disk image build failed"; return; }
+                cp $AZOS_OUT/build/disk-aarch64-abitest.img "$disk"
+            fi
+            par_ready
+            while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+            if [ "$isa" = rv ]; then
+                "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -global virtio-mmio.force-legacy=false \
+                    -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
+            else
+                "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kimg" -global virtio-mmio.force-legacy=false \
+                    -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
+            fi
+            local pid=$! i=0
+            while [ "$i" -lt 300 ] && kill -0 "$pid" 2>/dev/null; do
+                grep -aqE "ABITEST\] [0-9]+ check\(s\) run|Killing user|KERNEL PANIC" "$log" 2>/dev/null && break
+                i=$((i + 1)); sleep 1
+            done
+            sleep 3; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null ;;
+        x86)
+            { cat "config/defconfigs/$(gate_defc x86 qemu).config"; echo "$GATE_KCONFIG_EXTRA"; printf '%s\n' "$line"; } >"$cfg.def"
+            X86_KBUILD_OUT=$AZOS_OUT/build/kernel-x86_64-vdso.elf \
+            X86_KBUILD_ARGS="X86_64_DEFCONFIG=$cfg.def X86_64_KCONFIG=$AZOS_OUT/build/x86_64-vdso-$mode.config X86_64_TARGET_DIR=$AZOS_OUT/target/x86_64-vdso-$mode X86_64_IMG=$AZOS_OUT/build/kernel-x86_64-vdso.elf" \
+                x86_kbuild "$feats" "$kimg" || { bad; echo "      make x86_64 did not build"; return; }
+            grep -qxF "$line" "$AZOS_OUT/build/x86_64-vdso-$mode.config" || { bad; echo "      the x86_64 config lost: $line"; return; }
+            make $AZOS_OUT/build/disk-x86_64-abitest.img >/dev/null 2>&1 || { bad; echo "      disk image build failed"; return; }
+            cp $AZOS_OUT/build/disk-x86_64-abitest.img "$disk"
+            par_ready
+            x86_qemu "$kimg" "$log" 300 'ABITEST\] [0-9]+ check\(s\) run|Killing user|KERNEL PANIC' -smp 2 \
+                -drive "file=$disk,if=none,format=raw,id=d0" -device virtio-blk-device,drive=d0 \
+                || { rm -f "$kimg" "$kimg.features" "$disk"; return; }
+            sleep 1 ;;
+        esac
+        rm -f "$kimg" "$kimg.features" "$disk"
+        local refused="ok   vdso-only: another number's entry is refused" raw='ok   unknown syscall number, raw, vdso-only -> Denied' \
+            survives='ok   vdso-only: the code page survives an unmap'
+        case "$mode" in
+            on)    grep -aqF "$refused" "$log" || why="a call through another number's entry was not refused"
+                   grep -aqF "$raw" "$log" || why="${why:+$why; }the raw trap was not refused"
+                   grep -aqF "$survives" "$log" || why="${why:+$why; }the code page did not survive an unmap"
+                   grep -aqE '^\[VDSO\] tid=[0-9]+ syscall [0-9]+ refused: trap at 0x[0-9a-f]+ is not its vDSO entry' "$log" || why="${why:+$why; }no [VDSO] record" ;;
+            off)   grep -aqF 'ok   vdso-off: a call through another entry runs' "$log" || why="the call through another entry did not run with the option off"
+                   grep -aqF 'ok   unknown syscall number -> Unsupported' "$log" || why="${why:+$why; }the raw trap did not reach the dispatch" ;;
+            entry) grep -aqF "FAIL  vdso-only: another number's entry is refused" "$log" || why="canary did not bite: the refusal check did not fail" ;;
+            unmap) grep -aqF "$refused" "$log" || why="the canary build lost the refusal too"
+                   grep -aqF "$survives" "$log" && why="canary did not bite: the code page survived" ;;
+        esac
+        if [ -z "$why" ]; then ok; rm -f "$log" "$cfg" "$cfg.def"; return; fi
+        bad; echo "      $why"; grep -aE "ABITEST\].*vdso|\[VDSO\]|Killing user" "$log" | sed -n 1,6p | sed 's/^/      /'; echo "      kept: $log"
+    }
+} # gate rows
+
+# gate-slot: vdso_only_raw_trap_refused_vdso_isa 10
+gate_rows_vdso_only_raw_trap_refused_vdso_isa() {
+        par "vdso-only: raw trap refused ($vdso_isa)" vdso_only_row "vdso-only: raw trap refused ($vdso_isa)" "$vdso_isa" on
+        par "vdso-only: off, raw trap runs ($vdso_isa)" vdso_only_row "vdso-only: off, raw trap runs ($vdso_isa)" "$vdso_isa" off
+        par "vdso-only: entry check canary ($vdso_isa)" vdso_only_row "vdso-only: entry check canary ($vdso_isa)" "$vdso_isa" entry
+        par "vdso-only: code unmap canary ($vdso_isa)" vdso_only_row "vdso-only: code unmap canary ($vdso_isa)" "$vdso_isa" unmap
+} # gate rows
+
+# gate-slot: vsbench_x86_row 10
+gate_rows_vsbench_x86_row() {
+    # vsbench on x86_64 (tools/bench/vsbench_x86_64.sh): the same ring-3 work on
+    # AzOS and on the pinned Linux, both on `-M microvm` under -icount at one CPU, as
+    # the riscv64 row above runs it with vsbench_compare.sh. It asserts the
+    # AzOS half: the bench-minimal kernel reaches its last lane, no lane fails,
+    # and its log shows the bench-minimal banner. Unlike the riscv64 row, an
+    # absent Linux/x86_64 image (tools/bench/vsbench_linux.conf) skips that
+    # column and says so instead of failing. `net` and `tcp` do not run: the
+    # microvm line has no NIC.
+    vsbench_x86_row() {
+        printf "  %-26s" "bench: vsbench x86_64..."
+        if QEMU_X86_64=qemu-system-x86_64 WAIT_SECS=90 bash "${REPO_ROOT}/tools/bench/vsbench_x86_64.sh"; then
+            ok
+        else
+            bad; echo "      logs in $AZOS_OUT/build/vsbench-x86_64-compare/"
+        fi
+    }
+    par -s "bench: vsbench x86_64" vsbench_x86_row   # one QEMU at a time, two kernels
+} # gate rows
+
+# gate-slot: foreign_off_linux_without_the_family_lo_isa 20
+gate_rows_foreign_off_canary_the_default_kernel_is_flagged_lo_isa() {
+        host_job foreign_off_row "foreign off: canary, the default kernel is flagged ($lo_isa)" "$lo_isa" FAIL
+} # gate rows
+
+# gate-slot: thermal_row 10
+gate_rows_thermal_row() {
+    # ── Thermal framework: the kernel's task over a fake board ─────────────
+    #
+    # `kernel/src/smokes/thermal_smoke.rs` (feature `thermal-smoke`: the real
+    # runtime and the real `thermal` task over a board with a scripted
+    # temperature and a clock that only remembers, on the balanced fake energy
+    # model; QEMU has no thermal sensor) under `-smp 2 -icount
+    # shift=0,sleep=off`. A busy task per CPU keeps both domains at the top
+    # OPP the governor asks for; the controller walks 40 C -> 75 C (passive
+    # trip) -> 95 C (hot trip) -> 40 C. One verdict line per check, FAIL only
+    # from the failure path:
+    #   governor — at 40 C the governor's request reaches the clock (top OPPs).
+    #   throttle — at 75 C both clocks stand at the safety floors, level 1.
+    #   degrade  — at 95 C the level reads 2 and the ring holds the decision.
+    #   floor    — no sample of either phase found a clock under its floor.
+    #   recover  — back at 40 C the clocks are at the top and the level is 0.
+    # The row also needs the trips on the console as decision lines
+    # (`[THERMAL] zone 0 trip-up 0`, `... level 2`, `... level 0`). Canaries:
+    # `thermal-tick-canary` (the task never ticks) -> throttle FAIL;
+    # `thermal-floor-canary` (the framework caps under the floors) -> floor FAIL;
+    # runtime canary `thermal-class` (the runtime reads a constant, not the zone's
+    # sensor instance of the sensor class, which is where the fake temperature is
+    # read from) -> throttle FAIL.
+    # With `fan-tach` (Kconfig FAN, FAN_TACH) the fixture also has a fan on a
+    # simulated PWM channel and GPIO pins, claimed (kernel/src/boot/fan.rs):
+    #   fan      — off and cut when cool, full duty past its active trip, a
+    #              `fan-stall` with the level cautious when no tachometer pulse
+    #              comes for FAN_STALL_MS, `fan-spin` once pulses come, cut
+    #              again when cool. Runtime canary `fan-spin` (every tachometer
+    #              reads as turning) -> fan FAIL.
+    thermal_row() { # thermal_row <label> <isa: rv|arm> <features> <expect: PASS|throttle|floor> [kernel command line]
+        local label="$1" isa="$2" feats="$3" expect="$4" app="${5:-}"
+        if [ "$isa" = rv ]; then kbuild "$feats" || return; fi
+        printf "  %-26s" "${label}..."
+        mkdir -p "$CI_LOG_DIR"
+        local slug log kimg
+        slug="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-' | sed 's/--*/-/g; s/^-//; s/-$//')"
+        log="$CI_LOG_DIR/${slug}.log"; rm -f "$log"
+        if [ "$isa" = rv ]; then
+            kimg="$CI_LOG_DIR/${slug}-kernel.elf"; cp "$KERNEL" "$kimg"
+            par_ready
+            "$QEMU" -machine virt -nographic -bios default -smp 2 -icount shift=0,sleep=off \
+                -kernel "$kimg" ${app:+-append "$app"} >"$log" 2>&1 &
+        else
+            if ! a64_kbuild "$feats"; then
+                bad; echo "      the aarch64 kernel (--features $feats) did not build"; return
+            fi
+            kimg="$CI_LOG_DIR/${slug}-kernel.img"; cp "$A64_IMG" "$kimg"
+            par_ready
+            "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 \
+                -icount shift=0,sleep=off -nographic -kernel "$kimg" ${app:+-append "$app"} >"$log" 2>&1 &
+        fi
+        local pid=$! i=0
+        while [ "$i" -lt 600 ]; do
+            grep -aq '\[THERMAL\] done' "$log" 2>/dev/null && { sleep 1; break; }
+            grep -aqiE 'panic|\[FATAL\]|AARCH64-TRAP\] unhandled' "$log" 2>/dev/null && break
+            kill -0 "$pid" 2>/dev/null || break
+            i=$((i + 1)); sleep 0.5
+        done
+        kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+        rm -f "$kimg"
+        local clean="$log.txt"
+        tr -d '\r' <"$log" >"$clean"
+        if grep -aqiE 'panic|\[FATAL\]|AARCH64-TRAP\] unhandled' "$clean"; then
+            bad; echo "      the kernel stopped:"; grep -aiE -m3 'panic|\[FATAL\]|AARCH64-TRAP' "$clean" | sed 's/^/      /'
+            echo "      log kept: $log"; return
+        fi
+        if ! grep -aq '^\[THERMAL\] done' "$clean"; then
+            bad; echo "      no [THERMAL] done line within the timeout — log kept: $log"; return
+        fi
+        local c checks="governor throttle degrade floor recover"
+        case "$feats" in *fan*) checks="$checks fan" ;; esac
+        if [ "$expect" = PASS ]; then
+            for c in $checks; do
+                if ! grep -aq "^\[THERMAL\] $c PASS " "$clean"; then
+                    bad; grep -a "^\[THERMAL\] $c " "$clean" | sed 's/^/      /'
+                    echo "      log kept: $log"; return
+                fi
+            done
+            # The decisions reached the console, not only the check's own view.
+            for c in 'zone 0 trip-up 0 ' 'zone 0 level 2 ' 'zone 0 level 0 '; do
+                if ! grep -aq "^\[THERMAL\] $c" "$clean"; then
+                    bad; echo "      no '[THERMAL] $c' decision line"; echo "      log kept: $log"; return
+                fi
+            done
+            ok
+            for c in $checks; do
+                grep -a "^\[THERMAL\] $c " "$clean" | sed 's/^\[THERMAL\] /      /'
+            done
+            rm -f "$log" "$clean"
+            return
+        fi
+        if grep -aq "^\[THERMAL\] $expect FAIL " "$clean"; then
+            ok; grep -a "^\[THERMAL\] $expect FAIL " "$clean" | sed 's/^\[THERMAL\] /      /'
+            rm -f "$log" "$clean"
+        else
+            bad; echo "      the $expect canary did not fail its check:"
+            grep -a "^\[THERMAL\] $expect " "$clean" | sed 's/^/      /'
+            echo "      log kept: $log"
+        fi
+    }
+} # gate rows
+
+# gate-slot: thermal_th_name_throttle_degrade_recover 10
+gate_rows_thermal_th_name_throttle_degrade_recover() {
+        par_row thermal_row "thermal: $th_name throttle/degrade/recover" "$th_isa" "qemu,thermal-smoke" PASS
+} # gate rows
+
+# gate-slot: thermal_th_name_throttle_degrade_recover 30
+gate_rows_thermal_th_name_class_canary() {
+        par_row thermal_row "thermal: $th_name class canary" "$th_isa" "qemu,thermal-smoke" throttle "canary=thermal-class"
+        par_row thermal_row "thermal: $th_name floor canary" "$th_isa" "qemu,thermal-floor-canary" floor
+} # gate rows
+
+# gate-slot: preset_boot_row 10
+gate_rows_preset_boot_row() {
+preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [accelerator, default tcg] [canary]
+    local preset="$1" isa="$2" accel="${3:-tcg}" label="preset boot: $1 $2" status run_accel="${3:-tcg}"
+    [ "$accel" = tcg ] || label="$label ($accel)"
+    if [ "${4:-}" = canary ]; then label="$label canary"; run_accel=tcg; fi
+    printf "  %-26s" "${label}..."
+    if [ "$accel" = hvf ] && ! hvf_host; then
+        skip_row; echo "skipped (this host has no HVF)"; return
+    fi
+    if ! status="$(python3 "$REPO_ROOT/tools/build/defconfig_menu.py" --status "$preset" "$isa" 2>&1)"; then
+        bad; echo "      $status"; return
+    fi
+    if [ "$status" != green ] && [ "${PRESET_BOOT_ALL:-0}" != 1 ]; then
+        skip_row; echo "skipped (experimental in tools/gate/preset_boot_green.tsv; PRESET_BOOT_ALL=1 runs it)"
+        return
+    fi
+    local slug="$1-$2${3:+-$3}${4:+-$4}" cfg log fifo pid limit="${PRESET_BOOT_LIMIT:-240}"
+    local prog="" prompt cmd want verdict=""
+    cfg="$AZOS_OUT/build/preset-$slug.config"; log="$CI_LOG_DIR/preset-$slug.log"; fifo="$CI_LOG_DIR/preset-$slug.fifo"
+    mkdir -p "$AZOS_OUT/build" "$CI_LOG_DIR"; rm -f "$log" "$fifo" "$log.make"
+    local mk=(env AZOS_OUT="$AZOS_OUT" KCONFIG_CONFIG="$cfg" make -C "$REPO_ROOT")
+    if ! "${mk[@]}" defconfig ARCH="$isa" PRESET="$preset" </dev/null >"$log.make" 2>&1; then
+        bad; echo "      make defconfig ARCH=$isa PRESET=$preset failed:"; grep -a -m3 -iE 'error|refus' "$log.make" | sed 's/^/        /'
+        echo "      log kept: $log.make"; return
+    fi
+    grep -qx "CONFIG_PRESET_$(printf '%s' "$preset" | tr a-z A-Z)=y" "$cfg" \
+        || { bad; echo "      the expanded config does not select the preset $preset"; return; }
+    if ! "${mk[@]}" build </dev/null >"$log.make" 2>&1; then
+        bad; echo "      make build failed:"; grep -a -m5 -E '^error|error\[|\*\*\*' "$log.make" | sed 's/^/        /'
+        echo "      log kept: $log.make"; return
+    fi
+    # The console program the configuration selected decides the prompt and
+    # the command that proves it answers.
+    prog="$(sed -n 's/^CONFIG_CONSOLE_PROGRAM_\([A-Z_]*\)=y$/\1/p' "$cfg")"
+    case "$prog" in
+        SH)   prompt='azos\$ '; cmd='echo preset-boot-ok'; want='^preset-boot-ok$' ;;
+        NONE) prompt="${preset}> "; cmd='help'; want='^ *help +- this message$' ;;
+        *)    bad; echo "      console program ${prog:-?}: the row has no way to reach it"; return ;;
+    esac
+    mkfifo "$fifo" || { bad; echo "      mkfifo failed: $fifo"; return; }
+    : >"$log"
+    while [ $(( $(par_qemu_count) + 1 )) -gt "$CI_QEMU_MAX" ]; do sleep 2; done
+    par_ready
+    (exec python3 -c 'import os, sys; os.setpgid(0, 0); os.execvp(sys.argv[1], sys.argv[1:])' "${mk[@]}" qemu QEMU_ACCEL="$run_accel") <"$fifo" >"$log" 2>&1 &
+    pid=$!
+    : >"$GATE_PGROUP_DIR/$pid"
+    exec 8>"$fifo"
+    preset_boot_wait() { # preset_boot_wait <regex> <seconds>: the console prints it, or the boot ends
+        local n=0
+        while [ "$n" -lt "$(($2 * 2))" ]; do
+            tr -d '\r\0' <"$log" | grep -aqE -- "$1" && return 0
+            kill -0 "$pid" 2>/dev/null || { verdict=exited; return 1; }
+            grep -aqiE 'panic|FATAL|AARCH64-TRAP\] unhandled' "$log" && { verdict=crash; return 1; }
+            n=$((n + 1)); sleep 0.5
+        done
+        verdict=timeout; return 1
+    }
+    if preset_boot_wait "$prompt" "$limit"; then
+        sleep 2
+        local c; for ((c = 0; c < ${#cmd}; c++)); do printf '%s' "${cmd:c:1}" >&8; sleep 0.03; done; printf '\r' >&8
+        preset_boot_wait "$want" 30 || true
+        tr -d '\r\0' <"$log" | grep -aqE -- "$want" && verdict=pass
+    fi
+    gate_pgroup_kill "$pid"; wait "$pid" 2>/dev/null
+    rm -f "$GATE_PGROUP_DIR/$pid"
+    exec 8>&-; rm -f "$fifo"
+    local wrong="booted under another accelerator than $accel"
+    if [ "$verdict" = pass ] && [ "$isa" = aarch64 ] && ! grep -aq -- "-accel $accel " "$log"; then verdict="$wrong"; fi
+    if [ "${4:-}" = canary ]; then
+        if [ "$verdict" = "$wrong" ]; then ok; rm -f "${log:?}" "${log:?}.make"
+        else bad; echo "      the accelerator check did not turn red on a TCG boot (${verdict:-no answer})"; echo "      log kept: $log"; fi
+    elif [ "$verdict" = pass ]; then
+        ok; rm -f "$log" "$log.make"
+    else
+        bad; echo "      ${verdict:-no answer}: the console (console program ${prog}) did not answer '$cmd' within ${limit}s"
+        tr -d '\r\0' <"$log" | tail -4 | sed 's/^/        /'
+        echo "      log kept: $log"
+    fi
+}
+} # gate rows
+
+# gate-slot: preset_boot_pb_preset_pb_isa 10
+gate_rows_preset_boot_pb_preset_pb_isa() {
+        par -s "preset boot: $pb_preset $pb_isa" preset_boot_row "$pb_preset" "$pb_isa"
+} # gate rows
+
+# gate-slot: hvf_writeback_canary_row 10
+gate_rows_hvf_writeback_canary_row() {
+# The hazard behind azos_arch_api::mmio. One post-indexed store to a GIC register
+# (canary=mmio-writeback), the semantics of a plain store: HVF ends the VM
+# at the first one, after the banner and before the distributor is up, and TCG
+# goes past it, so what stops the boot is the addressing form and nothing else.
+hvf_writeback_canary_row() {
+    local label="aarch64 hvf: a writeback store on a device aborts"
+    printf "  %-26s" "${label}..."
+    if ! hvf_host; then skip_row; echo "skipped (this host has no HVF)"; return; fi
+    mkdir -p "$CI_LOG_DIR"
+    if ! a64_kbuild "qemu"; then
+        bad; echo "      the aarch64 kernel (--features qemu) did not build"; return
+    fi
+    local kimg="$CI_LOG_DIR/hvf-writeback.img" hlog="$CI_LOG_DIR/hvf-writeback-hvf.log" tlog="$CI_LOG_DIR/hvf-writeback-tcg.log"
+    rm -f "$hlog" "$tlog"; cp "$A64_IMG" "$kimg"
+    par_ready
+    "$QEMU_A64" -M virt,gic-version=3 -accel hvf -cpu max,pauth=on -smp 2 -nographic \
+        -kernel "$kimg" -append "canary=mmio-writeback" </dev/null >"$hlog" 2>&1 &
+    local pid=$! i=0 alive=0
+    # Redirected: bash reports the aborted job on its own stderr when it reaps it.
+    {
+        while [ "$i" -lt 120 ] && kill -0 "$pid"; do
+            grep -aqF "[GIC] distributor" "$hlog" && break
+            i=$((i + 1)); sleep 0.5
+        done
+        kill -0 "$pid" && alive=1
+        kill -9 "$pid"; wait "$pid"
+    } 2>/dev/null
+    if [ "$alive" = 1 ] || ! grep -aqF "[GIC] MMIO mapped" "$hlog" || grep -aqF "[GIC] distributor" "$hlog"; then
+        bad; echo "      under HVF the post-indexed GIC store did not end the VM at the GIC"
+        tr -d '\r' <"$hlog" | tail -3 | sed 's/^/        /'; echo "      log kept: $hlog"; rm -f "$kimg"; return
+    fi
+    "$QEMU_A64" -M virt,gic-version=3 -accel tcg -cpu max,pauth=on -smp 2 -nographic \
+        -kernel "$kimg" -append "canary=mmio-writeback" </dev/null >"$tlog" 2>&1 &
+    pid=$!; i=0
+    while [ "$i" -lt 240 ] && kill -0 "$pid" 2>/dev/null; do
+        grep -aqF "[GIC] distributor" "$tlog" 2>/dev/null && break
+        i=$((i + 1)); sleep 0.5
+    done
+    kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rm -f "$kimg"
+    if ! grep -aqF "[GIC] distributor" "$tlog"; then
+        bad; echo "      the same kernel did not get past the GIC under TCG either: not the addressing form"
+        tr -d '\r' <"$tlog" | tail -3 | sed 's/^/        /'; echo "      log kept: $tlog"; return
+    fi
+    ok; rm -f "$hlog" "$tlog"
+}
+par "aarch64 hvf: a writeback store on a device aborts" hvf_writeback_canary_row
+} # gate rows
+

@@ -1,24 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// UART driver.
-///
-/// On riscv64 the register model is an NS16550A: QEMU virt's byte-addressed
-/// 16550, the VisionFive 2 DesignWare APB UART (`snps,dw-apb-uart`,
-/// `reg-shift = <2>`, `reg-io-width = <4>`) and the K1 xscale UART, which
-/// uses the same stride. [`select_console`] supplies the window, the stride,
-/// the access width and the DesignWare LCR quirk from `/chosen/stdout-path`
-/// before the first byte.
+/// NS16550A on riscv64: QEMU virt's byte-addressed 16550, the VisionFive 2
+/// DesignWare APB UART (`snps,dw-apb-uart`, `reg-shift = <2>`,
+/// `reg-io-width = <4>`), and the K1 xscale UART on the same stride.
+/// [`select_console`] fills the window, stride, access width, and the
+/// DesignWare LCR quirk from `/chosen/stdout-path` before the first byte.
 ///
 /// The lock does not spin until [`enable_smp_lock`]. Early boot is one hart.
-// An ISA with none of these three register models stops the build here.
-// Losing the console silently would be worse.
+// Any other ISA stops the build. A missing console should fail loudly.
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("uart: no console UART for this ISA");
 
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-// `azos_arch::ARCH`'s interrupt methods. Masking on the console path goes
-// through this contract, so the ISAs share one implementation.
+// Console masking goes through `azos_arch::ARCH`, so the ISAs share one path.
 use azos_arch::Interrupts;
 use azos_sync::kmutex::Mutex;
 
@@ -32,10 +27,9 @@ const RX_BUF_CAP: usize = 256;
 /// reader. A full ring drops the newest byte.
 static RX: azos_rings::Queue<u8, RX_BUF_CAP> = azos_rings::Queue::new(azos_rings::Full::DropNewest);
 
-/// A queue handle kept in a static. Taken on first use. Each handle is used
-/// from one context only. The producer runs under `RX_PRODUCER_LOCK`, with
-/// interrupts off on its hart. The consumer is the owner of console input
-/// ([`CONSOLE_RX`]). Neither cell is ever aliased.
+/// Queue handle kept in a static, filled on first use. One context per handle.
+/// The producer runs under `RX_PRODUCER_LOCK` with interrupts off. The consumer
+/// is the console-input owner ([`CONSOLE_RX`]). The two cells are never aliased.
 struct RxHandle<H>(core::cell::UnsafeCell<Option<H>>);
 // SAFETY: see above; the access rules are the ring's own (one producer, one
 // consumer).
@@ -51,8 +45,6 @@ static RX_PRODUCER_LOCK: AtomicBool = AtomicBool::new(false);
 /// Set by [`enable_irq`]. [`can_read`] and [`getc`] then read the ring, not the FIFO.
 static IRQ_MODE: AtomicBool = AtomicBool::new(false);
 
-/// Push `c` onto the RX queue. A full queue drops the newest byte and counts
-/// it. True when the byte was stored.
 fn rx_ring_push(c: u8) -> bool {
     while RX_PRODUCER_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
         core::hint::spin_loop();
@@ -66,12 +58,11 @@ fn rx_ring_push(c: u8) -> bool {
     queued
 }
 
-/// A byte that did not come from the UART, such as the virtio-input keyboard,
-/// into the console RX ring. Same ring, same single owner of input
-/// ([`CONSOLE_RX`]), same `^C` interception as a UART byte. Interrupt context.
-/// False when the ring is full, when the ring is not live yet (before
-/// [`enable_irq`] a reader reads the device FIFO), or when the byte was a
-/// `^C` consumed for a lent console.
+/// A non-UART byte (virtio-input keyboard) into the console RX ring. Same
+/// owner ([`CONSOLE_RX`]) and the same `^C` intercept as a UART byte.
+/// Interrupt context. False if the ring is full, not live yet (before
+/// [`enable_irq`] the reader still polls the FIFO), or the byte was a `^C`
+/// taken for a lent console.
 pub fn rx_push(c: u8) -> bool {
     if !IRQ_MODE.load(Ordering::Relaxed) || rx_intercept(c) {
         return false;
@@ -84,18 +75,16 @@ static UART_LOCK: AtomicBool = AtomicBool::new(false);
 /// More than one hart can take the UART. Set by [`enable_smp_lock`].
 static SMP_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Drops the UART lock and restores the interrupt state from before the hold.
+/// Drops the UART lock and puts interrupts back as they were.
 ///
-/// Interrupts stay masked while the guard is alive, the same shape as
-/// `CpuLockGuard` in `crates/core/sched/src/scheduler.rs`. A timer tick on
-/// the holding hart must not re-enter the UART (a `kprintln!`, a WCET probe,
-/// a panic or fault path) and spin on a lock only this hart can release.
-/// [`try_acquire`] masks on the success path too. A nested print from a trap
-/// handler would otherwise take the lock under a live guard.
+/// They stay masked for the life of the guard. A timer tick on the holding
+/// hart must not re-enter the UART (`kprintln!`, a WCET probe, panic, fault)
+/// and spin on a lock only this hart can release. [`try_acquire`] masks on
+/// the success path too, or a nested print from a trap would take the lock
+/// under a live guard.
 pub struct UartGuard {
     prev_sstatus: azos_arch::InterruptState,
-    /// `console-splice-smoke` only: when the lock was taken (see
-    /// [`lock_probe`]).
+    /// `console-splice-smoke` only: tick when the lock was taken ([`lock_probe`]).
     #[cfg(feature = "console-splice-smoke")]
     t0: u64,
 }
@@ -131,8 +120,7 @@ pub fn acquire() -> UartGuard {
     }
 }
 
-/// Take the UART lock if it is free. `None` when another hart holds it.
-/// Interrupts are restored before that `None` return.
+/// UART lock if it is free. On `None`, interrupts are already restored.
 pub fn try_acquire() -> Option<UartGuard> {
     let prev_sstatus = azos_arch::ARCH.disable_all();
     if SMP_ACTIVE.load(Ordering::Relaxed) {
@@ -140,7 +128,7 @@ pub fn try_acquire() -> Option<UartGuard> {
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            // No guard comes back to restore interrupts on this path.
+            // Nothing returns a guard here, so put interrupts back now.
             azos_arch::ARCH.restore(prev_sstatus);
             return None;
         }
@@ -159,21 +147,18 @@ pub fn enable_smp_lock() {
     SMP_ACTIVE.store(true, Ordering::SeqCst);
 }
 
-// `Console` (`azos_drv_api::console::Console`) is the output device the
-// ring-3 write path talks to. [`console_register`] picks the impl at boot,
-// the same move `VirtioNetQueue` makes in `crates/drivers/net/src/net_queue.rs`.
-// The 16550's stride, access width, divisor and DW8250 LCR erratum come from
-// the console node, chosen at boot.
+// Ring 3 writes through `Console`. [`console_register`] picks the impl at boot.
+// Stride, access width, divisor, and the DW8250 LCR erratum come from the
+// console node.
 //
-// Only `write_bytes` is on the trait. With `lto = false`, an uncalled `dyn`
-// method still keeps its body, a shim and a vtable slot. The other UART
-// operations stay free functions, reached through `hw::` as direct calls.
-// Put a method back on the trait the day something calls it.
+// Only `write_bytes` sits on the trait. With `lto = false`, an uncalled `dyn`
+// method still keeps its body, a shim, and a vtable slot. The other UART
+// operations stay free functions, called through `hw::`. Put a method back
+// on the trait the day something calls it.
 //
-// Panic output (`puts` to [`write_str_translated`], from `kernel/src/panic.rs`)
-// and `kprint!` / `kprintln!` stay on that direct path. See
-// [`write_str_translated`]. Input (`can_read`, `getc`) is not routed, so the
-// trait does not declare it.
+// Panic output (`puts` into [`write_str_translated`]) and `kprint!` /
+// `kprintln!` stay on that direct path. Input is not routed, so the trait
+// does not declare it.
 use azos_drv_api::console::Console;
 
 #[path = "uart_hw.rs"]
@@ -192,38 +177,32 @@ use com16550_pio as hw;
 mod uart_console;
 pub use uart_console::*;
 
-// Writers copy into this ring under the UART lock. The TX-empty interrupt
-// moves bytes to the FIFO, so a writer does not wait on the wire with
-// interrupts masked. A kernel line that spun on the FIFO inside the lock
-// held interrupts off for up to one line, or one 128-byte
-// [`crate::console_defer::DRAIN_CHUNK`], about 11 ms per 128 B at 115200 baud.
+// Writers fill this ring under the UART lock. The TX-empty interrupt moves
+// bytes to the FIFO, so a writer is not stuck on the wire with interrupts
+// masked. Spinning on the FIFO inside the lock held them off for a whole
+// line, or one 128-byte [`crate::console_defer::DRAIN_CHUNK`]: about 11 ms
+// per 128 B at 115200 baud.
 //
-// [`KernelWire::put`] (lock held: kernel lines, a helper's chunk, `wcet`'s
-// ISR report) takes what fits and never waits. The rest is deferred the same
-// way as a line written while ring 3 owns the console, and drained by a
-// later writer, the idle loop, or [`tx_irq`] when it refills a stranded
-// residual. [`tx_write_wait`] (an owner, lock released) copies one piece per
-// hold and waits for room with interrupts in the caller's state. While it
-// waits it pushes one FIFO load itself, so a lost interrupt delays output
-// and does not strand the task. [`tx_irq`] writes only what the FIFO takes,
-// at most [`TX_IRQ_BUDGET`]. On hardware that is one FIFO. QEMU transmits
-// instantly and THRE/TX comes back at once, so an unbounded refill would
-// empty the ring inside one masked handler. The cost under QEMU is a run of
-// back-to-back interrupts on the boot hart until the ring is empty.
+// [`KernelWire::put`] (lock held) takes what fits and never waits. The rest
+// is deferred, same as a line written while ring 3 owns the console. A later
+// writer, the idle loop, or [`tx_irq`] carries it. [`tx_write_wait`] (owner,
+// lock released) copies one piece per hold and waits for room with the
+// caller's interrupt state. While it waits it pushes one FIFO load itself,
+// so a lost interrupt delays output instead of stranding the task.
+// [`tx_irq`] writes only what the FIFO takes, at most [`TX_IRQ_BUDGET`].
+// On hardware that is one FIFO. QEMU transmits instantly and THRE/TX comes
+// back at once, so an unbounded refill would empty the ring inside one
+// masked handler, then a run of back-to-back interrupts on the boot hart.
 //
-// Panic ([`puts`], [`console_enter_bypass`]), halt
-// ([`console_bypass_for_halt`]) and reset ([`console_flush_for_reboot`])
-// empty the ring first (it is older output) and then write the wire directly.
-//
-// Until [`enable_tx_irq`], and for good once [`BYPASS`] is set, every path
-// is that synchronous write. The UART spinlock guards the ring, as it does
-// [`DEFER`].
+// Panic, halt, and reset empty the ring first (older output) and then write
+// the wire directly. Until [`enable_tx_irq`], and for good once [`BYPASS`]
+// is set, every path is that synchronous write. The UART spinlock guards
+// the ring, as it does [`DEFER`].
 
-/// TX ring size. A ring-3 writer that outruns the wire waits for room, with
-/// interrupts on. A kernel line that does not fit is deferred, not dropped.
-/// This bounds how long queued output can sit, not whether it is kept.
-/// About 0.36 s of wire at 115200 baud. Kconfig `CONSOLE_TX_RING_BYTES`
-/// (default 4096).
+/// How long queued output can sit, not whether it is kept. A ring-3 writer
+/// that outruns the wire waits for room with interrupts on. A kernel line
+/// that does not fit is deferred. About 0.36 s at 115200 baud.
+/// Kconfig `CONSOLE_TX_RING_BYTES` (default 4096).
 pub const TX_RING_BYTES: usize = azos_limits::CONSOLE_TX_RING_BYTES;
 
 /// Bytes an owner copies into the ring per UART lock hold.
@@ -233,12 +212,12 @@ const TX_OWNER_PIECE: usize = 256;
 /// load while a writer waits for ring room. One 16-byte FIFO.
 const TX_KICK_BUDGET: usize = 16;
 
-/// Cap on bytes one TX interrupt moves to the FIFO. A real UART fills its
-/// 16-byte FIFO first, so the cap never binds there. QEMU transmits
-/// instantly, and one FIFO per interrupt left the ring full and stalled the
-/// ring-3 writer (aarch64 smoke, about a tenth of the throughput). 256 is
-/// that writer's masked FIFO burst, moved into the interrupt, still with no
-/// wait between writes. Kconfig `CONSOLE_TX_IRQ_BUDGET` (default 256).
+/// Bytes one TX interrupt may move. A real UART fills its 16-byte FIFO
+/// first, so the cap never binds there. QEMU transmits instantly; one FIFO
+/// per interrupt left the ring full and stalled the ring-3 writer (aarch64
+/// smoke, about a tenth of the throughput). 256 is that writer's masked
+/// burst, moved into the interrupt, still with no wait between writes.
+/// Kconfig `CONSOLE_TX_IRQ_BUDGET` (default 256).
 const TX_IRQ_BUDGET: usize = azos_limits::CONSOLE_TX_IRQ_BUDGET;
 
 pub(crate) struct TxRing {
@@ -265,8 +244,7 @@ static TX: TxCell = TxCell(core::cell::UnsafeCell::new(TxRing {
     irqs: 0,
 }));
 
-/// Set once by [`enable_tx_irq`]: the UART interrupt is wired to a hart and
-/// its handler calls [`irq_handler`].
+/// Set by [`enable_tx_irq`] once the UART interrupt is wired and [`irq_handler`] runs.
 static TX_ASYNC: AtomicBool = AtomicBool::new(false);
 
 /// # Safety
@@ -294,7 +272,7 @@ impl TxRing {
     }
 
     #[inline]
-    /// Append `b` (which fits: the caller checked `free`), wrapping once.
+    /// `b` fits (`free` was checked). Wraps at most once.
     fn copy_in(&mut self, b: &[u8]) {
         let t = (self.head + self.len) % TX_RING_BYTES;
         let first = (TX_RING_BYTES - t).min(b.len());
@@ -317,12 +295,12 @@ impl TxRing {
         }
     }
 
-    /// Longest prefix of `bytes` that fits. A `\n` goes in only with its `\r`.
+    /// Longest prefix that fits. A `\n` is stored only with its `\r`.
     /// Returns how many input bytes were stored.
     ///
-    /// A run with no `\n` is at most two copies. This runs under the UART
-    /// lock with interrupts masked. A byte loop on a 230-byte report line
-    /// was a 3.5 us window under -icount.
+    /// A run with no `\n` is at most two copies. The UART lock is held and
+    /// interrupts are masked. A byte loop on a 230-byte report was 3.5 us
+    /// under -icount.
     fn put(&mut self, bytes: &[u8], translate: bool) -> usize {
         let mut i = 0;
         while i < bytes.len() {
@@ -339,7 +317,7 @@ impl TxRing {
                 self.copy_in(&bytes[i..i + n]);
                 i += n;
                 if i < run_end {
-                    break; // the ring is full
+                    break;
                 }
                 continue;
             }
@@ -357,16 +335,16 @@ impl TxRing {
         i
     }
 
-    /// Move what the FIFO will take right now, at most `budget` bytes, and
-    /// never wait. `hw::tx_fill` writes only into free slots and stops at the
-    /// first full one. On a real UART the line drains the FIFO at the baud
-    /// rate, so this is one FIFO regardless of `budget`. QEMU transmits
-    /// instantly, and there `budget` is the bound.
+    /// What the FIFO will take right now, at most `budget` bytes, and never
+    /// wait. `hw::tx_fill` writes free slots and stops at the first full one.
+    /// On a real UART the line drains the FIFO at the baud rate, so this is
+    /// one FIFO whatever `budget` says. QEMU transmits instantly, and there
+    /// `budget` is the bound.
     fn fill(&mut self, budget: usize) -> usize {
         let mut moved = 0;
         while self.len > 0 && moved < budget {
             let end = (self.head + self.len).min(TX_RING_BYTES).min(self.head + (budget - moved));
-            // A CPU that is not the panic owner leaves the ring to it.
+            // Not the panic owner: leave the ring for that CPU.
             let n = if panic_foreign() { 0 } else { hw::tx_fill(&self.buf[self.head..end]) };
             if n == 0 {
                 break;
@@ -379,13 +357,12 @@ impl TxRing {
         moved
     }
 
-    /// Start transmission when it is idle. Prime the FIFO first. A PL011
-    /// interrupt is owed only once data has gone in. Then unmask TX, even if
-    /// the FIFO took everything. That costs one interrupt which finds the
-    /// ring empty and masks TX again. It also keeps the hold to one FIFO
-    /// load. Under QEMU the FIFO is empty again at once, and a kernel line
-    /// arrives in several pieces. Each piece would otherwise prime the FIFO
-    /// again, and the whole line would hit the wire inside one hold.
+    /// Prime the FIFO, then unmask TX, even if the FIFO took everything.
+    /// A PL011 interrupt is owed only after data has gone in. The extra
+    /// interrupt finds an empty ring and masks TX again, and the hold stays
+    /// one FIFO load. Under QEMU the FIFO is empty again at once. A kernel
+    /// line arrives in pieces; each piece would otherwise prime again, and
+    /// the whole line would hit the wire inside one hold.
     fn kick(&mut self) {
         if self.active || self.len == 0 {
             return;
@@ -395,8 +372,8 @@ impl TxRing {
         self.active = true;
     }
 
-    /// Everything queued straight to the wire, spinning on the FIFO: the
-    /// halt, panic and reset paths only, lock held.
+    /// Everything queued, straight to the wire, spinning on the FIFO.
+    /// Halt, panic, and reset only, lock held.
     fn flush_sync(&mut self) {
         while self.len > 0 {
             let end = (self.head + self.len).min(TX_RING_BYTES);
@@ -413,10 +390,9 @@ impl TxRing {
     }
 }
 
-/// The kernel's [`crate::console_defer::Wire`]. With the UART lock held, a
-/// prefix into the TX ring, or the synchronous write when [`enable_tx_irq`]
-/// has not run or bypass is set. With the lock released, all of it, waiting
-/// for room ([`tx_write_wait`]).
+/// The kernel's [`crate::console_defer::Wire`]. Lock held: a prefix into the
+/// TX ring, or the synchronous write if [`enable_tx_irq`] has not run or
+/// bypass is set. Lock released: all of it, waiting for room ([`tx_write_wait`]).
 struct KernelWire;
 
 impl crate::console_defer::Wire for KernelWire {
@@ -451,9 +427,8 @@ impl crate::console_defer::Wire for KernelWire {
     }
 }
 
-/// The UART lock the way an owner takes it. Spin with the caller's interrupt
-/// state between attempts, which is on in task context, so the masked window
-/// is only the hold.
+/// UART lock the way an owner takes it. Between attempts the caller's
+/// interrupt state is left alone (on in task context), so only the hold is masked.
 fn acquire_spinning_unmasked() -> UartGuard {
     loop {
         if let Some(g) = try_acquire() {
@@ -465,16 +440,16 @@ fn acquire_spinning_unmasked() -> UartGuard {
     }
 }
 
-/// An owner's write, with no lock held. A ring-3 line, or deferred kernel
-/// bytes that owner is draining. Copies [`TX_OWNER_PIECE`] into the TX ring
-/// per hold and waits for room with the lock released. `translate` expands
-/// `\n` to `\n\r`. Kernel bytes need that. Ring 3's pieces arrive already
+/// An owner's write, lock not held. A ring-3 line, or deferred kernel bytes
+/// that owner is draining. Copies [`TX_OWNER_PIECE`] into the TX ring per
+/// hold and waits for room with the lock released. `translate` expands `\n`
+/// to `\n\r`. Kernel bytes need that. Ring 3's pieces arrive already
 /// translated by [`console_write_ring3`].
 pub(crate) fn tx_write_wait(bytes: &[u8], translate: bool) {
     let mut rest = bytes;
     while !rest.is_empty() {
         if !tx_async() {
-            // Not wired yet, or a halt/panic/reset began meanwhile.
+            // Not wired yet, or a halt, panic, or reset started meanwhile.
             if translate {
                 write_str_translated(rest);
             } else {
@@ -490,7 +465,7 @@ pub(crate) fn tx_write_wait(bytes: &[u8], translate: bool) {
             if tx_async() {
                 let n = tx.put(piece, translate);
                 if n == 0 {
-                    // Full: one FIFO load ourselves if there is room.
+                    // Ring full: push one FIFO load if the UART has room.
                     tx.fill(TX_KICK_BUDGET);
                 }
                 tx.kick();
@@ -511,9 +486,9 @@ pub(crate) fn tx_write_wait(bytes: &[u8], translate: bool) {
 /// TX half of the UART interrupt. Move what the FIFO takes, at most
 /// [`TX_IRQ_BUDGET`], and never spin on the UART. When the ring is under
 /// half full and a residual is stranded with no owner, pull one
-/// [`crate::console_defer::DRAIN_CHUNK`] of it into the ring. Mask the
-/// interrupt once the ring is empty. In bypass it only masks. The halting
-/// hart owns the wire, and its lock may never be released.
+/// [`crate::console_defer::DRAIN_CHUNK`] into the ring. Mask the interrupt
+/// once the ring is empty. In bypass it only masks: the halting hart owns
+/// the wire, and its lock may never be released.
 fn tx_irq() {
     if !TX_ASYNC.load(Ordering::Relaxed) {
         return;
@@ -532,8 +507,8 @@ fn tx_irq() {
         // SAFETY: `_guard` holds the UART lock; this reference ends here.
         let tx = unsafe { tx_state() };
         // Another CPU owns the console for its panic report. `fill` would
-        // move nothing and the interrupt would fire back to back, keeping
-        // this CPU from its stop IPI. The owner flushes the ring itself.
+        // move nothing and the interrupt would come straight back, so this
+        // CPU would miss its stop IPI. The owner flushes the ring itself.
         if BYPASS.load(Ordering::Relaxed) || panic_foreign() {
             hw::tx_irq_set(false);
             tx.active = false;
@@ -562,15 +537,14 @@ fn tx_irq() {
     }
 }
 
-/// Boot hook, once the UART interrupt is routed to a hart and its handler
-/// calls [`irq_handler`]: console output goes through the TX ring from now
-/// on. `console-tx-sync` (gate canary) leaves it synchronous.
+/// Once the UART interrupt is routed and [`irq_handler`] runs, output goes
+/// through the TX ring. `console-tx-sync` (gate canary) leaves it synchronous.
 pub fn enable_tx_irq() {
     #[cfg(not(feature = "console-tx-sync"))]
     TX_ASYNC.store(true, Ordering::Release);
 }
 
-/// `(tx_async, ring high-water bytes, tx interrupts)`, read under the UART lock.
+/// `(tx_async, ring high-water bytes, tx interrupts)`, under the UART lock.
 pub fn console_tx_stats() -> (bool, usize, u64) {
     let _guard = acquire();
     // SAFETY: `_guard` holds the UART lock for this scope.
@@ -579,8 +553,8 @@ pub fn console_tx_stats() -> (bool, usize, u64) {
 }
 
 /// Kernel output. The caller holds the UART lock for the whole line.
-/// `wcet`'s `try_acquire` report is the only caller, through [`Uart`]. It
-/// defers behind a residual rather than draining it. Every other kernel
+/// Only `wcet`'s `try_acquire` report calls this, through [`Uart`]. It
+/// defers behind a residual instead of draining it. Every other kernel
 /// writer goes through [`kernel_emit`].
 fn kernel_write_locked(bytes: &[u8]) {
     if BYPASS.load(Ordering::Relaxed) {
@@ -598,7 +572,7 @@ fn kernel_write_locked(bytes: &[u8]) {
 /// UART spinlock for an owner (ring 3, or a kernel writer draining a
 /// residual) and for [`kernel_emit`]. Between attempts the caller's
 /// interrupt state is left alone, on in task context, so only the hold is
-/// masked. `RING3` marks the ring-3 owner's holds, which [`ring3_probe`] times.
+/// masked. `RING3` marks the ring-3 owner's holds for [`ring3_probe`].
 struct KernelDeferLock<const RING3: bool>;
 
 impl<const RING3: bool> crate::console_defer::DeferLock<DEFER_BYTES> for KernelDeferLock<RING3> {
@@ -620,9 +594,9 @@ impl<const RING3: bool> crate::console_defer::DeferLock<DEFER_BYTES> for KernelD
 }
 
 /// First call from a halt path (`[FATAL]` sites, `unhandled_trap`, the panic
-/// handler). Kernel output ignores ownership after this, and anything
-/// deferred goes to the wire if the UART lock is free. True when it was.
-/// The panic handler already peeks the lock this way.
+/// handler). After this, kernel output ignores ownership. Deferred bytes go
+/// to the wire if the UART lock is free. True when it was. The panic handler
+/// already peeks the lock this way.
 #[export_name = "azos_console_bypass_for_halt"]
 pub fn console_bypass_for_halt() -> bool {
     BYPASS.store(true, Ordering::SeqCst);
@@ -630,29 +604,27 @@ pub fn console_bypass_for_halt() -> bool {
 }
 
 /// A deliberate reset or power-off (`sys_reboot` / `sys_shutdown`, the
-/// shell's `reboot` / `shutdown`, the secure-boot recovery steer). Kernel
-/// output ignores ownership after this, and everything deferred goes to the
-/// wire. Unlike [`console_bypass_for_halt`] this waits for the UART lock.
+/// shell's `reboot` / `shutdown`, the secure-boot recovery steer). After
+/// this, kernel output ignores ownership and everything deferred goes to
+/// the wire. Unlike [`console_bypass_for_halt`] this waits for the UART lock.
 /// Nothing here is dying. A holder releases within one hold, and a line
-/// printed just before the reset must not be left behind an owner that will
+/// printed just before the reset must not sit behind an owner that will
 /// not drain it. The masked window of this last flush, up to one buffer,
 /// does not matter.
 ///
-/// The TX ring goes first. It is older than anything deferred. The call
-/// returns only once the UART's transmitter is idle. A reset with bytes
-/// still in the FIFO cuts them on a real board.
+/// The TX ring goes first. It is older than anything deferred. Returns only
+/// once the transmitter is idle. A reset with bytes still in the FIFO cuts
+/// them on a real board.
 pub fn console_flush_for_reboot() {
-    // Step out of an owner's way first. An owner (a ring-3 writer, or a
-    // kernel writer draining a residual) copies a chunk out of the deferred
-    // buffer and puts it on the wire with the UART lock released. Once BYPASS
-    // is set, that chunk goes straight to the device from the owner's CPU at
-    // the same time as the flush below, and a power-off cuts what it has not
-    // written. That cut the last TAP line of a ktest run (`# ktest: 117 `)
-    // and interleaved the flush's lines with the owner's bytes. Every owner
-    // holds the line lock for its whole write, so taking it waits those
-    // writes out, and no new owner starts. Only where the caller may sleep
-    // (task context, no sleeping lock held, not real-time). A caller that
-    // cannot, an interrupt handler or a halt path, flushes without waiting.
+    // Get out of an owner's way first. An owner (ring 3, or a kernel writer
+    // draining a residual) copies a deferred chunk and writes it with the
+    // UART lock released. Once BYPASS is set, that chunk hits the device from
+    // the owner's CPU while the flush below runs, and a power-off cuts the
+    // rest. That split the last TAP line of a ktest run (`# ktest: 117 `)
+    // and mixed the flush into the owner's bytes. Every owner holds the line
+    // lock for the whole write, so taking it waits them out and blocks a new
+    // owner. Only when the caller may sleep (task context, no sleeping lock,
+    // not real-time). An interrupt handler or a halt path flushes without waiting.
     let may_wait = !BYPASS.load(Ordering::Relaxed)
         && crate::console_defer::may_wait(
             crate::console_defer::may_own(
@@ -680,7 +652,7 @@ pub fn console_flush_for_reboot() {
 /// If the UART lock is free, the TX ring goes to the wire synchronously, so
 /// the panic text that follows (lock-free, [`puts`]) comes after output that
 /// was already queued. If the lock is busy, its holder may be the hart that
-/// died, and the ring is left behind. The panic text still goes out.
+/// died, and the ring stays behind. The panic text still goes out.
 pub fn console_enter_bypass() {
     BYPASS.store(true, Ordering::SeqCst);
     if let Some(_guard) = try_acquire() {
@@ -689,36 +661,33 @@ pub fn console_enter_bypass() {
     }
 }
 
-/// Hart that owns the console for its panic report. `Cpu::hart_id` plus one,
-/// or 0 when nobody does. While it is set, a write to the UART from any
-/// other CPU waits at the device until the report is out
-/// ([`wait_panic_owner`]). That covers the TX ring's flush, the direct path
-/// ([`write_str_translated`], [`puts`]), an owner's unqueued write
-/// ([`tx_write_wait`] in bypass) and [`putc`]. The TX interrupt's fill must
-/// not wait, so it moves nothing, and [`tx_irq`] on that CPU masks the
-/// interrupt. Nothing is dropped. A CPU that did not park prints after the
-/// report. The report releases the console before its filesystem write
+/// Hart that owns the console for its panic report: `Cpu::hart_id` plus one,
+/// or 0 when nobody does. Any other CPU's UART write waits at the device
+/// until the report is out ([`wait_panic_owner`]): the TX-ring flush, the
+/// direct path ([`write_str_translated`], [`puts`]), an owner's unqueued
+/// write ([`tx_write_wait`] in bypass), and [`putc`]. The TX interrupt must
+/// not wait, so its fill moves nothing and [`tx_irq`] masks it. Nothing is
+/// dropped. A CPU that did not park prints after the report. The report
+/// drops the claim before its filesystem write
 /// ([`console_release_panic_owner`]).
 ///
-/// The check sits at the device rather than on the UART lock. After
-/// [`BYPASS`] every writer goes straight to the FIFO, some under the lock
-/// (a kernel line) and some with no lock at all (a ring-3 owner's bytes, the
-/// panic text itself). The CPU holding the lock may be the one that died.
-/// The panic handler parks the other CPUs first (Kconfig `PANIC_QUIESCE`,
-/// its stop IPI). This covers a CPU that did not park in time, with
-/// interrupts masked through the whole wait. A write already past the check
-/// finishes its one call. The stop IPI's wait is what drains those.
+/// The check is at the device, not on the UART lock. After [`BYPASS`] every
+/// writer goes straight to the FIFO, some under the lock and some with none
+/// (a ring-3 owner's bytes, the panic text). The CPU holding the lock may be
+/// the one that died. The handler parks the others first (`PANIC_QUIESCE`,
+/// the stop IPI). This covers a CPU that did not park, interrupts masked for
+/// the whole wait. A write already past the check finishes its one call.
+/// The stop IPI's wait drains those.
 static PANIC_OWNER: AtomicUsize = AtomicUsize::new(0);
 
-/// Another CPU owns the console for its panic report, so this CPU must not
-/// touch the wire. One relaxed load when nobody owns it.
+/// Some other CPU owns the panic report, so this CPU stays off the wire.
+/// One relaxed load when nobody owns it.
 #[inline(always)]
 fn panic_foreign() -> bool {
     let o = PANIC_OWNER.load(Ordering::Relaxed);
     o != 0 && o != azos_arch::Cpu::hart_id(&azos_arch::ARCH) + 1
 }
 
-/// This CPU owns the console for its panic or halt report.
 #[inline(always)]
 fn panic_owner_is_me() -> bool {
     PANIC_OWNER.load(Ordering::Relaxed) == azos_arch::Cpu::hart_id(&azos_arch::ARCH) + 1
@@ -727,7 +696,7 @@ fn panic_owner_is_me() -> bool {
 /// Spin while another CPU owns the console for its panic report. The panic
 /// handler never waits on this CPU. It only tries the UART lock. The wait
 /// ends when the report does. If this CPU takes its tick or the stop IPI
-/// first and parks, the wait never ends, which is the point.
+/// first and parks, the wait never ends. That is the point.
 #[inline(always)]
 fn wait_panic_owner() {
     while panic_foreign() {
@@ -735,20 +704,20 @@ fn wait_panic_owner() {
     }
 }
 
-/// `hw::write_bytes`, after waiting out another CPU's panic report ([`PANIC_OWNER`]).
+/// [`hw::write_bytes`] after another CPU's panic report ([`PANIC_OWNER`]).
 #[inline(always)]
 fn hw_write(bytes: &[u8]) {
     wait_panic_owner();
     hw::write_bytes(bytes);
 }
 
-/// The panic handler's console claim, its first step after the actuator
-/// stop. This CPU becomes the console's only writer ([`PANIC_OWNER`]). It
-/// then parks the other CPUs and calls [`console_enter_bypass`], which puts
-/// the TX ring on the wire if the UART lock is free. That is older output,
-/// including a parked CPU's partial line, and the report's leading `\n`
-/// ends it. False when another CPU already owns the console and is reporting
-/// its own panic. The caller must park, not print.
+/// The panic handler's console claim, first step after the actuator stop.
+/// This CPU becomes the only writer ([`PANIC_OWNER`]). It then parks the
+/// other CPUs and calls [`console_enter_bypass`], which puts the TX ring on
+/// the wire if the UART lock is free. That is older output, including a
+/// parked CPU's partial line, and the report's leading `\n` ends it. False
+/// when another CPU already owns the console and is reporting its own panic.
+/// The caller parks and does not print.
 pub fn console_claim_for_panic() -> bool {
     let me = azos_arch::Cpu::hart_id(&azos_arch::ARCH) + 1;
     match PANIC_OWNER.compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire) {
@@ -757,21 +726,20 @@ pub fn console_claim_for_panic() -> bool {
     }
 }
 
-/// The panic report's core lines are out: other CPUs may write again (the
-/// console stays in bypass). Called before the crash-log write, which takes
-/// filesystem locks blocking: a CPU that did not park could hold one of
-/// them while it waits here for the console, and neither would ever move.
-/// A CPU that masked its interrupts on purpose, like
+/// Core panic lines are out. Other CPUs may write again. The console stays
+/// in bypass. Called before the crash-log write, which takes filesystem
+/// locks and can block. A CPU that did not park could hold one of those
+/// locks while it waits here, and neither side would move.
+/// A CPU that masked interrupts on purpose, like
 /// `rt-panic-canary-safety`'s observer, prints after the report's core,
-/// never inside it. A no-op on a CPU that does not own the console.
+/// never inside it. No-op if this CPU does not own the console.
 pub fn console_release_panic_owner() {
     let me = azos_arch::Cpu::hart_id(&azos_arch::ARCH) + 1;
     let _ = PANIC_OWNER.compare_exchange(me, 0, Ordering::AcqRel, Ordering::Relaxed);
 }
 
-/// Put deferred kernel output on the wire if the UART lock is free, with a
-/// note first so a reader knows it is older than what precedes it. Returns
-/// whether the lock was free.
+/// Deferred kernel output, if the UART lock is free, with a note first so a
+/// reader can tell it is older than what precedes it. Whether the lock was free.
 pub fn flush_deferred_if_free() -> bool {
     let Some(_guard) = try_acquire() else { return false };
     // SAFETY: `_guard` holds the UART lock for this scope.
@@ -786,8 +754,8 @@ pub fn flush_deferred_if_free() -> bool {
     true
 }
 
-/// `(high_water_bytes, total_dropped_lines, total_deferred_bytes)`, read
-/// under the UART lock. Callable from any context that may `kprintln!`.
+/// `(high_water_bytes, total_dropped_lines, total_deferred_bytes)`, under the
+/// UART lock. Fine from any context that may `kprintln!`.
 pub fn console_defer_stats() -> (usize, u32, u64) {
     let _guard = acquire();
     // SAFETY: `_guard` holds the UART lock for this scope.
@@ -797,8 +765,8 @@ pub fn console_defer_stats() -> (usize, u32, u64) {
 
 /// `console-splice-smoke` only. How long [`console_write_ring3`] holds the
 /// UART lock (interrupts masked) per hold, and how long one call takes.
-/// Units are [`azos_time::now`] ticks: 10 MHz on QEMU `virt` riscv64, the
-/// generic counter's frequency on aarch64. Compiled out of every other build.
+/// Ticks are [`azos_time::now`]: 10 MHz on QEMU `virt` riscv64, the generic
+/// counter's frequency on aarch64. Compiled out of every other build.
 #[cfg(feature = "console-splice-smoke")]
 pub mod ring3_probe {
     use core::sync::atomic::{AtomicU64, Ordering};
@@ -843,7 +811,7 @@ pub mod ring3_probe {
         )
     }
 
-    /// Zero the counters. A later read covers only the smoke's own writes.
+    /// Zero the counters. A later read is only the smoke's own writes.
     pub fn reset() {
         for c in [&MAX_HOLD, &HOLDS, &TOTAL_HOLD, &MAX_CALL, &CALLS, &TOTAL_CALL] {
             c.store(0, Ordering::Relaxed);
@@ -851,10 +819,10 @@ pub mod ring3_probe {
     }
 }
 
-/// `console-splice-smoke` only. Every UART lock hold of any writer (kernel
-/// lines, the ring-3 owner's steps, flushes), from acquire to release. The
-/// lock masks interrupts on its hart for that span, so the maximum is the
-/// longest masked window the console produced. Same ticks as [`ring3_probe`].
+/// `console-splice-smoke` only. Every UART lock hold (kernel lines, the
+/// ring-3 owner's steps, flushes), from acquire to release. The lock masks
+/// interrupts on its hart for that span, so the maximum is the longest
+/// masked window the console produced. Same ticks as [`ring3_probe`].
 /// Compiled out of every other build.
 #[cfg(feature = "console-splice-smoke")]
 pub mod lock_probe {
@@ -868,17 +836,17 @@ pub mod lock_probe {
     static TOTAL_HOLD: AtomicU64 = AtomicU64::new(0);
     /// Bytes put on the wire inside one hold, and the largest such count.
     /// The masked window in bytes, without the host-scheduling noise that
-    /// dominates the tick maxima under QEMU.
+    /// swamps the tick maxima under QEMU.
     static HOLD_BYTES: AtomicU64 = AtomicU64::new(0);
     static MAX_HOLD_BYTES: AtomicU64 = AtomicU64::new(0);
     /// Bytes the TX ring moved into the FIFO inside one hold, and the largest
     /// such count. Unlike [`wire`], a fill never waits. It writes only what
-    /// the FIFO takes at that moment, so on a real UART one hold moves at
-    /// most one FIFO. Under QEMU, which transmits instantly, an interrupt's
-    /// refill may move up to `TX_IRQ_BUDGET`.
+    /// the FIFO takes right then, so on a real UART one hold moves at most
+    /// one FIFO. QEMU transmits instantly, so an interrupt's refill may move
+    /// up to `TX_IRQ_BUDGET`.
     static HOLD_FILL: AtomicU64 = AtomicU64::new(0);
     static MAX_HOLD_FILL: AtomicU64 = AtomicU64::new(0);
-    /// Idle passes that found a stranded residual and drained it.
+    /// Idle passes that drained a stranded residual.
     pub(super) static IDLE_DRAINS: AtomicU64 = AtomicU64::new(0);
     /// `hart_id + 1` of the lock holder, or 0 when nobody holds it. Interrupts
     /// are masked on the holder, so a write from that hart is inside the hold.
@@ -892,7 +860,7 @@ pub mod lock_probe {
         HOLDER.store(azos_arch::ARCH.hart_id() + 1, Ordering::Relaxed);
     }
 
-    /// Count a wire write of `n` bytes when this hart holds the lock.
+    /// Count a wire write of `n` bytes, if this hart holds the lock.
     #[inline]
     pub(super) fn wire(n: usize) {
         // percpu-hint: a hold statistic: a stale hart miscounts one write inside or outside a hold
@@ -901,7 +869,7 @@ pub mod lock_probe {
         }
     }
 
-    /// A non-blocking FIFO fill of `n` bytes from the TX ring.
+    /// A FIFO fill of `n` bytes from the TX ring. It does not wait.
     #[inline]
     pub(super) fn fill(n: usize) {
         // percpu-hint: a hold statistic: a stale hart miscounts one fill inside or outside a hold
@@ -937,7 +905,7 @@ pub mod lock_probe {
         )
     }
 
-    /// Zero the counters. A later read covers only the smoke's window.
+    /// Zero the counters. A later read is only the smoke's window.
     pub fn reset() {
         for c in [&MAX_HOLD, &HOLDS, &TOTAL_HOLD, &MAX_HOLD_BYTES, &MAX_HOLD_FILL, &IDLE_DRAINS] {
             c.store(0, Ordering::Relaxed);
@@ -947,18 +915,17 @@ pub mod lock_probe {
 
 /// Orders console owners. Preemptible, with priority inheritance. Held
 /// across [`console_write_ring3`], and by a kernel writer while it drains a
-/// residual as the owner ([`kernel_emit`] only `try_lock`s it). Ownership
-/// is never contended.
+/// residual as the owner ([`kernel_emit`] only `try_lock`s it). Owners do
+/// not contend for it.
 static CONSOLE_LINE_LOCK: Mutex<()> = Mutex::new(());
 
 /// `core::fmt::Write` for kernel output. Zero-sized.
 ///
-/// Call it only with the UART lock held (`acquire` / `try_acquire`), as
-/// `wcet`'s interrupt-context report does. While ring 3 owns the console, or
-/// a residual is waiting, the bytes go into state that lock guards
-/// ([`console_write_ring3`]). This writer never drains a residual. `kprint!`
-/// and `kprintln!` go through [`kernel_print`], which does. The lock-free
-/// writer is [`puts`].
+/// Call only with the UART lock held (`acquire` / `try_acquire`), as `wcet`'s
+/// interrupt-context report does. While ring 3 owns the console, or a
+/// residual is waiting, the bytes go into state that lock guards. This
+/// writer never drains a residual. `kprint!` and `kprintln!` go through
+/// [`kernel_print`], which does. The lock-free writer is [`puts`].
 pub struct Uart;
 
 impl fmt::Write for Uart {
@@ -976,8 +943,8 @@ const _: azos_records::log::TryPrintFn = try_print;
 const _: azos_records::log::BypassFn = console_bypass_for_halt;
 
 /// `args` straight to the wire when the UART lock is free, otherwise nothing.
-/// A report from interrupt context (`azos_wcet`'s bound violation) must not
-/// spin on the lock.
+/// An interrupt-context report (`azos_wcet`'s bound violation) must not spin
+/// on the lock.
 #[export_name = "azos_console_try_print"]
 pub fn try_print(args: fmt::Arguments<'_>) {
     if let Some(_guard) = try_acquire() {
@@ -990,11 +957,10 @@ pub fn enable_irq() {
     hw::enable_irq();
 }
 
-/// UART interrupt, from the PLIC or APLIC external path on riscv64 and the
-/// PL011 SPI arm on aarch64. One line carries both directions. RX goes into
-/// the ring, then one bounded TX refill ([`tx_irq`]). True when the RX side
-/// had work. aarch64 counts and wakes on that, so a TX interrupt must not
-/// look like received input.
+/// UART interrupt: PLIC or APLIC on riscv64, the PL011 SPI on aarch64. One
+/// line carries both directions. RX goes into the ring, then one bounded TX
+/// refill ([`tx_irq`]). True when the RX side had work. aarch64 counts and
+/// wakes on that, so a TX interrupt must not look like received input.
 pub fn irq_handler() -> bool {
     let rx = hw::irq_handler();
     tx_irq();
@@ -1003,7 +969,7 @@ pub fn irq_handler() -> bool {
 
 /// x86_64 COM1, after [`irq_handler`] and before the EOI. Re-raise the
 /// edge-triggered line if a cause is still pending (`com16550_pio::irq_rearm`).
-/// Runs under the UART lock. It rewrites IER, which a writer on another CPU
+/// Runs under the UART lock. It rewrites IER, which another CPU's writer
 /// read-modify-writes in `tx_irq_set` under the same lock. In bypass the
 /// halting CPU owns the wire and may hold the lock, so this does nothing.
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
@@ -1025,8 +991,8 @@ pub fn irq_rearm() {
     }
 }
 
-/// Level-triggered console lines (PLIC, GIC) stay asserted while a cause is
-/// pending, so there is nothing to re-raise.
+/// Level-triggered lines (PLIC, GIC) stay asserted while a cause is pending,
+/// so there is nothing to re-raise.
 #[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
 #[inline(always)]
 pub fn irq_rearm() {}
@@ -1036,16 +1002,15 @@ pub fn irq_rearm() {}
 // The kernel's IRQ arm, which can reach the scheduler, takes that TID and
 // wakes the task. Swapping the slot to 0 makes one arm worth at most one wake.
 //
-// aarch64's PL011 arm and riscv64's PLIC arm
-// (`kernel/src/entry/riscv64/irq.rs`) take the waiter once boot has wired
-// the RX interrupt. Only the console's input owner ([`CONSOLE_RX`]) arms
-// it, so one slot is enough.
+// aarch64's PL011 arm and riscv64's PLIC arm take the waiter once boot has
+// wired the RX interrupt. Only the console's input owner ([`CONSOLE_RX`])
+// arms it, so one slot is enough.
 
 /// TID of the task parked on console input, or 0 when nobody is parked.
 static RX_WAITER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// Set once boot has wired the RX interrupt and the IRQ arm that takes
 /// [`RX_WAITER`]. Until then a reader keeps polling. Parking on a wake
-/// nobody delivers would make the console deaf.
+/// nobody will deliver would leave the console deaf.
 static RX_WAKE_WIRED: AtomicBool = AtomicBool::new(false);
 
 /// The RX interrupt can wake a parked reader. See [`rx_waiter_arm`].
@@ -1062,19 +1027,19 @@ pub fn set_rx_wake_wired() {
 
 /// A reader about to park. The next RX interrupt wakes `tid`. Re-test
 /// [`can_read`] after this store. A byte that landed between the last test
-/// and the store is never announced otherwise.
+/// and the store would otherwise sit with nobody woken.
 #[inline]
 pub fn rx_waiter_arm(tid: u32) {
     RX_WAITER.store(tid, Ordering::SeqCst);
     // Store of WAITER, then the load of head in the reader's re-test, against
     // the queue's head store then the load of WAITER in the IRQ arm. Dekker:
     // each side needs a full fence between its store and its load, or both
-    // can miss the other's store and the byte sits in the ring with nobody woken.
+    // can miss the other and the byte sits in the ring with nobody woken.
     core::sync::atomic::fence(Ordering::SeqCst);
 }
 
-/// The reader is running again, woken or timed out or holding input from
-/// its re-test. No wake is owed.
+/// The reader is running again: woken, timed out, or it already has input
+/// from its re-test. No wake is owed.
 #[inline]
 pub fn rx_waiter_disarm() {
     RX_WAITER.store(0, Ordering::SeqCst);
@@ -1095,7 +1060,7 @@ static RX_NUDGE: AtomicBool = AtomicBool::new(false);
 
 /// Ask the console wait to return early, with 0 bytes, so its caller looks
 /// at whatever else it waits on. The producer calls this, then wakes the
-/// reader the way it does for a byte ([`rx_waiter_take`]). Only the reader
+/// reader the same way as for a byte ([`rx_waiter_take`]). Only a reader
 /// that said it sleeps elsewhere gets nudged.
 #[inline]
 pub fn rx_nudge() {
@@ -1103,7 +1068,7 @@ pub fn rx_nudge() {
 }
 
 /// A nudge is pending. The re-test after [`rx_waiter_arm`] is the Dekker
-/// half of [`rx_nudge`] against the arm's fence.
+/// half of [`rx_nudge`], against the arm's fence.
 #[inline]
 pub fn rx_nudged() -> bool {
     RX_NUDGE.load(Ordering::SeqCst)
@@ -1120,15 +1085,15 @@ pub fn rx_nudge_take() -> bool {
 pub static CONSOLE_RX: crate::console_rx::RxOwner = crate::console_rx::RxOwner::new();
 
 /// `^C` while console input is lent ([`CONSOLE_RX`]) to a Linux job. Not
-/// queued. Counted here, and the kernel's IRQ arm turns it into `SIGINT`
-/// for that job ([`take_intr`]).
+/// queued. Counted here. The kernel's IRQ arm turns it into `SIGINT` for
+/// that job ([`take_intr`]).
 static INTR_PENDING: AtomicU32 = AtomicU32::new(0);
 /// How many of those `^C`s there have been. A reader compares this to drop
 /// the line it was editing.
 static INTR_SEQ: AtomicU32 = AtomicU32::new(0);
 
 /// True when `c` is the interrupt character of a lent console. The byte is
-/// consumed here. Atomics only, so the RX interrupt can call it.
+/// consumed here. Atomics only, so the RX interrupt can call this.
 #[inline]
 fn rx_intercept(c: u8) -> bool {
     if c == 0x03 && CONSOLE_RX.lendee() != 0 && !cfg!(feature = "console-isig-canary") {
@@ -1149,8 +1114,8 @@ pub fn intr_seq() -> u32 {
     INTR_SEQ.load(Ordering::Acquire)
 }
 
-/// Copy up to `out.len()` bytes of console input, without blocking. Returns
-/// how many. The caller owns console input ([`CONSOLE_RX`]). Same source as
+/// Up to `out.len()` bytes of console input, without blocking. How many were
+/// copied. The caller owns console input ([`CONSOLE_RX`]). Same source as
 /// [`getc`]: the ring after [`enable_irq`], the device FIFO before that.
 pub fn rx_read(out: &mut [u8]) -> usize {
     let mut n = 0;

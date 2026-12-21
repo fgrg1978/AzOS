@@ -103,7 +103,7 @@ fn a_leaf_the_slot_does_not_name_is_left_alone() {
     assert_eq!(azos_mm::shim_pages_in_use(), used, "no frame taken, none lost");
     assert_eq!(azos_mm::pager::space_pages(azos_sched::shim_space(pt)), (4, 0), "nothing committed");
     azos_mm::vmm::unmap(pt, base);
-    let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(stale));
+    azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(stale));
     azos_sched::shim_forget_space(pt);
     azos_sched::set_current_user_pt(0);
 }
@@ -134,6 +134,7 @@ fn a_compressed_page_comes_back_from_its_slot() {
 }
 
 #[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn a_copy_on_write_break_moves_the_slot_with_the_leaf() {
     let _g = serial();
     let pt = space();
@@ -163,6 +164,7 @@ fn a_copy_on_write_break_moves_the_slot_with_the_leaf() {
 }
 
 #[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn a_page_committed_before_the_clone_is_shared_with_the_child() {
     let _g = serial();
     let pt = space();
@@ -226,6 +228,7 @@ fn a_failed_store_after_the_range_was_mapped_again_puts_nothing_back() {
 /// die on its first touch. The fork's hold lasts until the clone.
 /// **Canary** `fork-hold-canary`: the hold ends with the walk.
 #[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn the_reclaimer_takes_no_page_of_a_parent_until_its_fork_is_cloned() {
     let _g = serial();
     let pt = space();
@@ -263,6 +266,7 @@ fn the_reclaimer_takes_no_page_of_a_parent_until_its_fork_is_cloned() {
 /// **Canary** `fork-hold-canary`: the sibling restores at once, the child's
 /// slot stays empty and it reads zeros.
 #[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn a_page_compressed_at_the_fork_is_the_childs_though_a_sibling_restores_it() {
     if !azos_mm::zpool::ENABLED {
         return;
@@ -346,6 +350,7 @@ fn a_munmap_frees_the_slot_chunks_of_the_pages_it_unmaps() {
 /// page is still the reclaimer's to take.
 /// **Canary** `cow-slot-canary`: the slot stays on the shared frame.
 #[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn a_copy_on_write_break_through_another_tasks_root_moves_its_slot() {
     let _g = serial();
     let pt = space();
@@ -402,6 +407,7 @@ fn fork_at_install() {
 /// **Canary** `fork-install-recheck-canary`: the install goes through during
 /// the hold, and the parent's page is resident before the fork ends.
 #[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn a_restore_begun_before_the_fork_does_not_install_during_it() {
     if !azos_mm::zpool::ENABLED {
         return;
@@ -477,6 +483,7 @@ fn a_restore_begun_before_the_fork_does_not_install_during_it() {
 /// **Canary** `fork-wait-counted-canary`: the waits count as tries and the
 /// copy gives up.
 #[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn a_kernel_copy_waits_out_a_fork_hold() {
     if !azos_mm::zpool::ENABLED {
         return;
@@ -624,7 +631,7 @@ fn a_refusing_leaf_the_slot_does_not_name_is_the_tasks_fault() {
     assert_eq!(handle_user_fault(s, base, Access::Write), UserFault::No, "a store to it is the task's");
     assert_eq!(azos_mm::vmm::translate(pt, base), Some(frame), "and the leaf is left as it was");
     azos_mm::vmm::unmap(pt, base);
-    let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(frame));
+    azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(frame));
     azos_sched::shim_forget_space(pt);
     azos_sched::set_current_user_pt(0);
 }

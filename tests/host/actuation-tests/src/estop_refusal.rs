@@ -1,18 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A refused e-stop clear is a decision record, every time.
 
 use crate::estop;
 use crate::tests::fresh;
 use azos_decision::{Rule, Verdict};
 
-/// Twelve refused clears: each one is an `EstopRelease` record that `why` can
-/// list, in order, carrying its ordinal; the first `DENY_DURABLE_BURST` and the
-/// metered ones (10) are also durable receipts, so refusals #2-#9 of an incident
-/// are on the medium; the flight record's own metering (1, 10) is unchanged.
-///
-/// **Canary** `estop-refusal-metered-canary`: only the metered ones leave a
-/// decision record, so no ordinal is listed and this goes red.
+/// **Canary** `estop-refusal-metered-canary`: only the metered ones leave a decision record, so no ordinal is listed and this goes red.
 #[test]
 fn every_refused_clear_is_a_decision_record() {
     let _g = fresh();

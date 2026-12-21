@@ -1,19 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! AMD-Vi (spec rev 3.x). QEMU's `amd-iommu` models interrupt remapping only,
-//! so this unit has host tests and no QEMU row. Command buffer and event log
-//! are polled. `NpCache` sits in the PCI capability, which this driver cannot
-//! read, so every new mapping is invalidated, not only a replaced one.
-//!
-//! An all-zero DTE does not block: `V` clear passes DMA untranslated (AMD
-//! IOMMU spec, DTE `V`). Blocking is `V` and `TV` set, `Mode` 0, `IR`/`IW`
-//! clear. Bring-up writes that into every entry, and `attach` rewrites through
-//! it, never through zero. `IV` stays clear (no interrupt remapping).
+//! AMD-Vi (spec rev 3.x). Host tests model the unit; QEMU's `amd-iommu` with `dma-remap=on` walks the tables. Command buffer and event log are polled. `NpCache` sits in the PCI capability, which this driver cannot read, so every new mapping is invalidated, not only a replaced one.
+//! An all-zero DTE does not block: `V` clear passes DMA untranslated (AMD IOMMU spec, DTE `V`). Mode 0 with `V` and `TV` set is not a safe block either: QEMU treats it as pass-through. Blocking is `V` and `TV` set, `Mode` above 0 over a root page that is all zero (no present entry: `IO_PAGE_FAULT`), `IR`/`IW` clear. Bring-up writes that into every entry, and `attach` rewrites through it, never through zero. `IV` stays clear (no interrupt remapping).
 
 use crate::pgtable::{PtFormat, PtKind};
 use crate::{
-    rd64, wait_for, wr64, DmaFault, DomainMode, FaultKind, Flavour, IommuError, IommuUnit, TableMem, Tags, POLL,
-    TAGS,
+    rd64, wait_for, wr64, DmaFault, DomainMode, FaultKind, Flavour, IntrMsi, IommuError, IommuUnit, TableMem, Tags, POLL, TAGS,
 };
 use azos_drvkit::Mmio;
 
@@ -37,6 +29,9 @@ pub const STATUS_EVT_OVERFLOW: u64 = 1 << 0;
 pub const STATUS_EVT_LOG_RUN: u64 = 1 << 3;
 pub const STATUS_CMD_BUF_RUN: u64 = 1 << 4;
 
+/// Page-table depth, and the `Mode` a blocked entry carries.
+const LEVELS: u8 = 4;
+
 /// First domain id of a translating device. Id 1 is pass-through; 0 is unused.
 const DOMAIN_FIRST: u16 = 2;
 /// Commands between completion waits when bring-up invalidates entry by entry (the buffer holds 256).
@@ -56,12 +51,41 @@ const DTE_ROOT_MASK: u64 = 0x000f_ffff_ffff_f000;
 pub const DTE_IR: u64 = 1 << 61;
 pub const DTE_IW: u64 = 1 << 62;
 const DTE_INTCTL_PASS: u64 = 1 << 60;
-const DTE_BLOCK: u64 = DTE_V | DTE_TV;
+const DTE_INTCTL_MASK: u64 = 3 << 60;
+const DTE_INTCTL_REMAP: u64 = 2 << 60;
+const DTE_IV: u64 = 1;
+const DTE_INTTABLEN_SHIFT: u32 = 1;
+const DTE_INTTABLEN_MASK: u64 = 0xf << DTE_INTTABLEN_SHIFT;
+const DTE_IRP_MASK: u64 = 0x000f_ffff_ffff_ffc0;
+/// `IntTabLen` 9: 512 entries (2 KiB).
+pub const INTTABLEN_512: u8 = 9;
+pub const INTTAB_ENTRIES: usize = 1 << INTTABLEN_512;
+pub const INTTAB_ALIGN: usize = 128;
+/// Any address in the interrupt window is looked up by the MSI data alone.
+pub const INTR_MSI_ADDRESS: u64 = 0xfee0_0000;
 
-/// DTE for `mode`. `levels` is the table depth (1..=6). `Block` is `V|TV`, no permission: `IO_PAGE_FAULT`, no domain id.
-pub const fn encode_dte(mode: DomainMode, levels: u8, domain_id: u16) -> [u64; 4] {
+/// Qword 2 of a DTE whose interrupt table (128-byte aligned) is at `table_pa`: valid, every interrupt of the device goes through it.
+pub const fn dte_intr_table(table_pa: u64, len: u8) -> u64 {
+    DTE_INTCTL_REMAP | (table_pa & DTE_IRP_MASK) | (((len as u64) << DTE_INTTABLEN_SHIFT) & DTE_INTTABLEN_MASK) | DTE_IV
+}
+
+/// Qword 2 for a mode, given the qword 2 the entry holds (`old`) and the one the mode has with no table (`bare`). A device with a table
+/// keeps it: remapping stays on while it translates or passes DMA; a blocked device aborts its interrupts and keeps only where the table is.
+pub const fn dte_with_old_table(old: u64, bare: u64, blocked: bool) -> u64 {
+    let table = old & (DTE_IRP_MASK | DTE_INTTABLEN_MASK);
+    if table & DTE_IRP_MASK == 0 {
+        return bare;
+    }
+    if blocked { table } else { table | DTE_INTCTL_REMAP | DTE_IV }
+}
+
+/// DTE for `mode`. `levels` is the table depth (1..=6). `Block` walks `zero_root`, a page of zeros, with no permission: `IO_PAGE_FAULT`, no domain id.
+pub const fn encode_dte(mode: DomainMode, levels: u8, domain_id: u16, zero_root: u64) -> [u64; 4] {
     match mode {
-        DomainMode::Block => [DTE_BLOCK, 0, 0, 0],
+        DomainMode::Block => {
+            let mode = if cfg!(feature = "amd-block-mode-zero-canary") { 0 } else { levels as u64 & 7 };
+            [DTE_V | DTE_TV | (mode << DTE_MODE_SHIFT) | (zero_root & DTE_ROOT_MASK), 0, 0, 0]
+        }
         DomainMode::Bypass => [
             DTE_V | DTE_TV | DTE_IR | DTE_IW,
             domain_id as u64,
@@ -85,6 +109,7 @@ pub const fn encode_dte(mode: DomainMode, levels: u8, domain_id: u16) -> [u64; 4
 const OP_COMPLETION_WAIT: u64 = 0x01;
 const OP_INV_DEV_ENTRY: u64 = 0x02;
 const OP_INV_IOMMU_PAGES: u64 = 0x03;
+const OP_INV_INT_TABLE: u64 = 0x05;
 const OP_INV_ALL: u64 = 0x08;
 const OP_SHIFT: u32 = 28 + 32; // opcode is bits 31:28 of dword 1
 
@@ -92,10 +117,19 @@ pub const fn cmd_inv_dev_entry(dev: u32) -> [u64; 2] {
     [(dev as u64 & 0xffff) | (OP_INV_DEV_ENTRY << OP_SHIFT), 0]
 }
 
+/// `INVALIDATE_INTERRUPT_TABLE`: the unit drops what it cached of the interrupt table of requester id `dev`.
+pub const fn cmd_inv_int_table(dev: u32) -> [u64; 2] {
+    [(dev as u64 & 0xffff) | (OP_INV_INT_TABLE << OP_SHIFT), 0]
+}
+
+/// A 32-bit interrupt remapping table entry of the legacy format: valid, fixed delivery (`IntType` 0), `dest` an 8-bit APIC id.
+pub const fn irte(vector: u8, dest: u8, logical: bool) -> u32 {
+    1 | if logical { 1 << 6 } else { 0 } | (dest as u32) << 8 | (vector as u32) << 16
+}
+
 /// `INVALIDATE_IOMMU_PAGES` for every page of `domain_id` (`S`, address all ones, `PDE`).
 pub const fn cmd_inv_pages_all(domain_id: u16) -> [u64; 2] {
-    // Dword 1 is the domain id and opcode. Dwords 2-3 are the address, with
-    // S (bit 0) and PDE (bit 1) in the low bits of dword 2.
+    // Dword 1 is the domain id and opcode. Dwords 2-3 are the address, with S (bit 0) and PDE (bit 1) in the low bits of dword 2.
     let addr = 0x7fff_ffff_ffff_f000u64;
     [((domain_id as u64) << 32) | (OP_INV_IOMMU_PAGES << OP_SHIFT), addr | 0b11]
 }
@@ -106,8 +140,7 @@ pub const fn cmd_inv_all() -> [u64; 2] {
 
 /// `COMPLETION_WAIT`: store `value` at 8-byte-aligned `store_pa` after every earlier command.
 pub const fn cmd_completion_wait(store_pa: u64, value: u64) -> [u64; 2] {
-    // Dword 0: store address bits 31:3 and S (bit 0). Dword 1: address bits
-    // 51:32 and the opcode. Dwords 2-3: the data.
+    // Dword 0: store address bits 31:3 and S (bit 0). Dword 1: address bits 51:32 and the opcode. Dwords 2-3: the data.
     let d0 = (store_pa & 0xffff_fff8) | 1;
     let d1 = ((store_pa >> 32) & 0xf_ffff) | (OP_COMPLETION_WAIT << 28);
     [d0 | (d1 << 32), value]
@@ -120,8 +153,7 @@ pub mod event {
     pub const PAGE_TAB_HW_ERROR: u8 = 0x4;
 }
 
-/// Event-log entry (16 bytes): `DeviceID` in dword 0 bits 15:0, type in dword 1
-/// bits 31:28, faulting address in dwords 2-3.
+/// Event-log entry (16 bytes): `DeviceID` in dword 0 bits 15:0, type in dword 1 bits 31:28, faulting address in dwords 2-3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EventRecord {
     pub event_type: u8,
@@ -134,7 +166,7 @@ impl EventRecord {
         EventRecord { event_type: ((q0 >> 60) & 0xf) as u8, device_id: (q0 & 0xffff) as u16, address: q1 }
     }
 
-    /// The two qwords a unit logs (tests of `decode`).
+    /// The two qwords a unit logs.
     pub fn encode(&self) -> (u64, u64) {
         ((self.device_id as u64) | ((self.event_type as u64) << 60), self.address)
     }
@@ -161,6 +193,7 @@ pub struct AmdVi<M: Mmio> {
     evt_head: u64,
     sem: u64,
     sem_seq: u64,
+    zero_root: u64,
     tags: Tags,
 }
 
@@ -174,19 +207,25 @@ impl<M: Mmio> AmdVi<M> {
         let devtab = mem
             .alloc_aligned(bytes as usize, (bytes as usize).next_power_of_two())
             .ok_or(IommuError::NoMemory)?;
-        for i in 0..bytes / DTE_BYTES {
-            wr64(mem, devtab + i * DTE_BYTES, 0, DTE_BLOCK);
-        }
-        mem.clean(devtab, bytes as usize);
         let cmd = mem.alloc_page().ok_or(IommuError::NoMemory)?;
         let evt = mem.alloc_page().ok_or(IommuError::NoMemory)?;
         let sem = mem.alloc_page().ok_or(IommuError::NoMemory)?;
+        let zero_root = mem.alloc_page().ok_or(IommuError::NoMemory)?;
         // The unit writes the event log and the semaphore: no dirty zero lines over its records.
         mem.clean(evt, 4096);
         mem.clean(sem, 4096);
+        for i in 0..4096 / 8 {
+            wr64(mem, zero_root, i, 0);
+        }
+        mem.clean(zero_root, 4096);
+        let block = encode_dte(DomainMode::Block, LEVELS, 0, zero_root)[0];
+        for i in 0..bytes / DTE_BYTES {
+            wr64(mem, devtab + i * DTE_BYTES, 0, block);
+        }
+        mem.clean(devtab, bytes as usize);
         let efr = mmio.read64(REG_EFR);
 
-        // Device table: base address, size in 4 KiB pages minus one.
+        // Size field is 4 KiB pages minus one.
         mmio.write64(REG_DEV_TABLE, (devtab & DTE_ROOT_MASK) | (bytes / 4096 - 1));
         mmio.write64(REG_CMD_BUF, (cmd & DTE_ROOT_MASK) | (LOG_LEN_CODE << LOG_LEN_SHIFT));
         mmio.write64(REG_CMD_HEAD, 0);
@@ -194,9 +233,7 @@ impl<M: Mmio> AmdVi<M> {
         mmio.write64(REG_EVT_LOG, (evt & DTE_ROOT_MASK) | (LOG_LEN_CODE << LOG_LEN_SHIFT));
         mmio.write64(REG_EVT_HEAD, 0);
         mmio.write64(REG_EVT_TAIL, 0);
-        // Enable with the buffers, not after them. QEMU runs the command buffer
-        // only while the unit is enabled, and the table already blocks every
-        // device, so nothing passes before the invalidation below.
+        // Enable with the buffers, not after them. QEMU runs the command buffer only while the unit is enabled, and the table already blocks every device.
         mmio.write64(REG_CONTROL, CTRL_CMD_BUF_EN | CTRL_EVT_LOG_EN | CTRL_IOMMU_EN);
         if !wait_for(POLL, || {
             mmio.read64(REG_STATUS) & (STATUS_CMD_BUF_RUN | STATUS_EVT_LOG_RUN) == STATUS_CMD_BUF_RUN | STATUS_EVT_LOG_RUN
@@ -207,7 +244,7 @@ impl<M: Mmio> AmdVi<M> {
         let mut unit = AmdVi {
             mmio,
             mem,
-            pt: PtFormat::new(PtKind::AmdVi, 4),
+            pt: PtFormat::new(PtKind::AmdVi, LEVELS),
             devtab,
             max_dev,
             cmd,
@@ -216,6 +253,7 @@ impl<M: Mmio> AmdVi<M> {
             evt_head: 0,
             sem,
             sem_seq: 0,
+            zero_root,
             tags: Tags::new(DOMAIN_FIRST, TAGS),
         };
         unit.invalidate_all(efr & EFR_IASUP != 0)?;
@@ -269,6 +307,45 @@ impl<M: Mmio> AmdVi<M> {
         Ok(())
     }
 
+    /// Give `dev` an interrupt remapping table of [`INTTAB_ENTRIES`] entries, all invalid, and route its interrupts through it. A device
+    /// that blocks DMA keeps the table for later and aborts its interrupts.
+    pub fn enable_intr_table(&mut self, dev: u32) -> Result<(), IommuError> {
+        if dev > self.max_dev {
+            return Err(IommuError::DeviceOutOfRange);
+        }
+        let slot = self.devtab + dev as u64 * DTE_BYTES;
+        if rd64(self.mem, slot, 2) & DTE_IRP_MASK != 0 {
+            return Err(IommuError::Unsupported("amd-vi: interrupt table already set"));
+        }
+        let bytes = INTTAB_ENTRIES * 4;
+        let table = self.mem.alloc_aligned(bytes, INTTAB_ALIGN).ok_or(IommuError::NoMemory)?;
+        self.mem.clean(table, bytes);
+        let blocked = rd64(self.mem, slot, 0) & DTE_IR == 0;
+        let q2 = dte_intr_table(table, INTTABLEN_512);
+        wr64(self.mem, slot, 2, if blocked { q2 & !(DTE_INTCTL_MASK | DTE_IV) } else { q2 });
+        self.mem.clean(slot, DTE_BYTES as usize);
+        self.command(cmd_inv_dev_entry(dev))?;
+        self.command(cmd_inv_int_table(dev))?;
+        self.wait_complete()
+    }
+
+    /// Entry `index` of the table of `dev` (the MSI data of its interrupt, bits 10:0) takes `e` (`irte`), or `0` to take it away.
+    pub fn set_irte(&mut self, dev: u32, index: usize, e: u32) -> Result<(), IommuError> {
+        if dev > self.max_dev || index >= INTTAB_ENTRIES {
+            return Err(IommuError::DeviceOutOfRange);
+        }
+        let table = rd64(self.mem, self.devtab + dev as u64 * DTE_BYTES, 2) & DTE_IRP_MASK;
+        if table == 0 {
+            return Err(IommuError::Unsupported("amd-vi: no interrupt table"));
+        }
+        let (word, shift) = (index / 2, (index % 2) as u32 * 32);
+        let old = rd64(self.mem, table, word);
+        wr64(self.mem, table, word, old & !(0xffff_ffffu64 << shift) | (e as u64) << shift);
+        self.mem.clean(table + word as u64 * 8, 8);
+        self.command(cmd_inv_int_table(dev))?;
+        self.wait_complete()
+    }
+
     fn release_domain(&mut self, dev: u32) -> Result<(), IommuError> {
         let Some(did) = self.tags.of(dev) else {
             return Ok(());
@@ -299,12 +376,13 @@ impl<M: Mmio + Send> IommuUnit for AmdVi<M> {
             }
             _ => 1,
         };
-        let dte = encode_dte(mode, self.pt.levels, did);
+        let dte = encode_dte(mode, self.pt.levels, did, self.zero_root);
         let slot = self.devtab + dev as u64 * DTE_BYTES;
         // Blocking first: a not-valid entry passes DMA through. Then the body, then the qword that carries the mode.
-        wr64(self.mem, slot, 0, DTE_BLOCK);
-        for i in 1..4 {
-            wr64(self.mem, slot, i, dte[i]);
+        wr64(self.mem, slot, 0, encode_dte(DomainMode::Block, self.pt.levels, 0, self.zero_root)[0]);
+        let intr = dte_with_old_table(rd64(self.mem, slot, 2), dte[2], matches!(mode, DomainMode::Block));
+        for (i, q) in [dte[1], intr, dte[3]].into_iter().enumerate() {
+            wr64(self.mem, slot, i + 1, q);
         }
         self.mem.clean(slot, DTE_BYTES as usize);
         azos_dma::order::dma_wmb();
@@ -325,6 +403,35 @@ impl<M: Mmio + Send> IommuUnit for AmdVi<M> {
         };
         self.command(cmd_inv_pages_all(did))?;
         self.wait_complete()
+    }
+
+    fn intr_remap_enable(&mut self, x2apic: bool) -> Result<(), IommuError> {
+        if x2apic {
+            return Err(IommuError::Unsupported("amd-vi: 32-bit APIC ids need the 128-bit entry format"));
+        }
+        Ok(())
+    }
+
+    /// An unmapped interrupt is aborted by `IntCtl` as soon as a device has a table: there is no old format left to refuse.
+    fn intr_remap_seal(&mut self) -> Result<(), IommuError> {
+        Ok(())
+    }
+
+    /// The entry is the vector: the MSI data of a device is the index into its own table.
+    fn intr_route(&mut self, rid: u32, vector: u8, dest: u32) -> Result<IntrMsi, IommuError> {
+        let dest = u8::try_from(dest).map_err(|_| IommuError::DeviceOutOfRange)?;
+        if rid > self.max_dev {
+            return Err(IommuError::DeviceOutOfRange);
+        }
+        if rd64(self.mem, self.devtab + rid as u64 * DTE_BYTES, 2) & DTE_IRP_MASK == 0 {
+            self.enable_intr_table(rid)?;
+        }
+        self.set_irte(rid, vector as usize, irte(vector, dest, false))?;
+        Ok(IntrMsi { address: INTR_MSI_ADDRESS, data: vector as u32 })
+    }
+
+    fn intr_unroute(&mut self, rid: u32, msi: IntrMsi) -> Result<(), IommuError> {
+        self.set_irte(rid, (msi.data & 0x7ff) as usize, 0)
     }
 
     fn poll_faults(&mut self, sink: &mut dyn FnMut(DmaFault)) -> usize {

@@ -1,37 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// VirtIO entropy source (device id 4) — polled read for seeding the kernel pool.
-///
-/// One request queue (0). The driver posts a buffer the device may write
-/// (`VIRTQ_DESC_F_WRITE`), notifies, and polls the used ring for the number of
-/// bytes the device wrote. No interrupt is used, as with the net and block
-/// drivers.
-///
-/// Only QEMU has this device, and only QEMU maps the VirtIO MMIO window
-/// (`kernel/src/main.rs`, the `not(any(vf2, k1))` block of MMIO mappings), so
-/// on the boards `read_seed` reports `NotPresent` without touching that
-/// address range.
+/// VirtIO entropy source (device id 4), polled, for seeding the kernel pool.
+/// One device-writable buffer on queue 0. No interrupt. Boards with no VirtIO MMIO window report `NotPresent` and do not touch that range.
 
 use super::{Virtq, VIRTQ_DESC_F_WRITE, virtq_alloc_desc};
 
-/// Outcome of [`read_seed`]. Three states on purpose: "no device" and "device
-/// present but unusable" must stay distinguishable up to the boot line, where
-/// only the second one is a failure.
+/// Outcome of [`read_seed`]. "No device" and "present but unusable" stay distinct up to the boot line. Only the second is a failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeedRead {
-    /// The whole buffer was filled from the device; the value is its length.
+    /// The whole buffer was filled from the device. The value is its length.
     Read(usize),
     /// No entropy device on this platform or at any VirtIO MMIO slot.
     NotPresent,
-    /// A device answered the probe but did not deliver the bytes. The driver
-    /// latches itself dead: a later call returns `Failed` without retrying.
+    /// The probe answered but the bytes did not arrive. Later calls return `Failed` without retrying.
     Failed(&'static str),
 }
 
-/// Arm descriptor for one read of `len` bytes into the buffer at `addr`.
-///
-/// The descriptor is a single device-writable buffer with no chain. Returns
-/// `None` when the queue has no free descriptor.
+/// One device-writable buffer, no chain. `None` when the queue has no free descriptor.
 ///
 /// # Safety
 /// `vq` must be an initialised queue, and `addr` must name `len` bytes that
@@ -46,59 +31,42 @@ pub unsafe fn arm_read(vq: &mut Virtq, addr: u64, len: u32) -> Option<usize> {
     Some(idx)
 }
 
-/// Take the entropy device whose virtio-mmio transport is at `base` (the
-/// hardware bus binding `virtio-rng` to it, `kernel/src/boot/hwbus.rs`). The
-/// device is brought up by the first [`read_seed`], as before; `Err` for a
-/// window that is not an entropy device or when one is taken already.
+/// Take the entropy device at `base`. The first [`read_seed`] brings it up. `Err` if the window is not an entropy device, or one is taken already.
 #[cfg(any(feature = "starfive", feature = "spacemit"))]
 pub fn bind(_base: usize) -> Result<(), ()> { Err(()) }
 
-/// See the board build's.
 #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 pub fn bind(base: usize) -> Result<(), ()> {
     device::bind(base)
 }
 
-/// Let go of the device at `base`. A device the first [`read_seed`] brought
-/// up is reset first, its stop confirmed (no read is in flight: a read holds
-/// the driver for its whole length); its queue and staging buffer stay the
-/// driver's, and a later [`bind`] of the same device gives them back to it.
-/// `Err` for another device, a dead one, or one that never confirmed its
-/// reset (then latched dead).
+/// Reset a device [`read_seed`] brought up, confirm the stop, and keep its queue and buffer for a later [`bind`] of the same device.
+/// `Err` for another device, a dead one, or one that never confirmed its reset (then latched dead).
 #[cfg(any(feature = "starfive", feature = "spacemit"))]
 pub fn unbind(_base: usize) -> Result<(), ()> { Err(()) }
 
-/// See the board build's.
 #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 pub fn unbind(base: usize) -> Result<(), ()> {
     device::unbind(base)
 }
 
-/// Take the device at `base` down for a system suspend, as [`unbind`] does,
-/// keeping it bound: the first read after the resume programs it again.
+/// Take the device at `base` down for suspend, as [`unbind`] does, keeping it bound. The first read after resume programs it again.
 #[cfg(any(feature = "starfive", feature = "spacemit"))]
 pub fn suspend(_base: usize) -> Result<(), ()> { Err(()) }
 
-/// See the board build's.
 #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 pub fn suspend(base: usize) -> Result<(), ()> {
     device::suspend(base)
 }
 
-/// Fill `out` with bytes from the VirtIO entropy device.
-///
-/// The first call probes and initialises the device; later calls reuse it.
-/// Bounded by a wall-clock budget per call (see `device::TIMEOUT_US`).
+/// Fill `out` from the entropy device. The first call probes. Later calls reuse it, within `device::TIMEOUT_US`.
 #[cfg(any(feature = "starfive", feature = "spacemit"))]
 pub fn read_seed(out: &mut [u8]) -> SeedRead {
     let _ = out;
     SeedRead::NotPresent
 }
 
-/// Fill `out` with bytes from the VirtIO entropy device.
-///
-/// The first call probes and initialises the device; later calls reuse it.
-/// Bounded by a wall-clock budget per call (see `device::TIMEOUT_US`).
+/// Fill `out` from the entropy device. The first call probes. Later calls reuse it, within `device::TIMEOUT_US`.
 #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 pub fn read_seed(out: &mut [u8]) -> SeedRead {
     device::read_seed(out)
@@ -117,40 +85,30 @@ mod device {
     use azos_dma::Direction;
     use azos_sync::SpinLock;
 
-    /// Staging buffer size; longer requests take several round trips.
+    /// Longer requests take several round trips.
     const BUF_BYTES: usize = 64;
 
-    /// The staging buffer alone in its cache lines: behind a non-coherent
-    /// device the CPU flushes it around each read, and a neighbouring field
-    /// of the state must not share a line with what the device writes.
+    /// Alone in its cache lines, so a non-coherent device's writes cannot share a line with neighbouring state.
     #[repr(C, align(128))]
     struct Buf([u8; BUF_BYTES]);
 
-    /// Budget for one `read_seed` call. Same reasoning as `BLK_TIMEOUT_US`
-    /// in blk_proto.rs: a wall-clock deadline bounds a dead device on any clock
-    /// rate, where a spin count would not. QEMU's backend answers in well
-    /// under a millisecond.
+    /// Budget for one `read_seed`, microseconds. A wall-clock deadline bounds a dead device at any clock rate. A spin count would not.
     pub(super) const TIMEOUT_US: u64 = 500_000;
 
     struct RngState {
-        /// The transport the bus bound (0: none, and `read_seed` reports
-        /// `NotPresent`).
+        /// The transport the bus bound. 0: none, and `read_seed` reports `NotPresent`.
         base:  usize,
         dev:   VirtioDev,
         vq:    Virtq,
-        /// Driver-owned DMA target. `static` storage, so a completion that
-        /// lands after a timeout writes here and nowhere else.
+        /// Driver-owned DMA target. `static` storage, so a completion after a timeout writes here and nowhere else.
         buf:   Buf,
-        /// The device's DMA domain and the bus address of `buf`.
+        /// The device's DMA domain, and the bus address of `buf`.
         dma:     Dma,
         buf_bus: u64,
         ready: bool,
-        /// Reset by an unbind or a suspend after it was up: `vq` and the
-        /// mapping of `buf` are `dev`'s, and the next bring-up reprograms
-        /// them.
+        /// Reset after it was up. `vq` and the mapping of `buf` stay `dev`'s until the next bring-up reprograms them.
         parked: bool,
-        /// `vq` and `buf` are mapped in `dma`; cleared by an unbind, which
-        /// takes them out of the device's domain before it can be handed on.
+        /// `vq` and `buf` are mapped in `dma`. An unbind clears this and takes them out of the device's domain.
         mapped: bool,
         dead:  bool,
     }
@@ -171,8 +129,7 @@ mod device {
         dead:  false,
     });
 
-    /// Take the device at `base`: it must be an entropy device and the driver
-    /// must not hold one.
+    /// The device at `base` must be an entropy device, and the driver must not already hold one.
     pub(super) fn bind(base: usize) -> Result<(), ()> {
         let mut st = RNG.lock();
         let mut dev = VirtioDev::zeroed();
@@ -187,7 +144,6 @@ mod device {
         Ok(())
     }
 
-    /// Reset a device that is up and confirm the stop.
     fn stop(st: &mut RngState) -> Result<(), ()> {
         if st.ready {
             // SAFETY: the transport the bring-up programmed, still mapped.
@@ -280,8 +236,6 @@ mod device {
                 }
                 st.parked = false;
             } else {
-                // The device's DMA domain, and the staging buffer mapped through
-                // it (the device writes it).
                 st.dma = Dma::mmio(st.base);
                 let dma = st.dma;
                 match dma.map(st.buf.0.as_ptr(), BUF_BYTES, Direction::FromDevice) {
@@ -292,8 +246,7 @@ mod device {
                         return SeedRead::Failed("staging buffer not mappable");
                     }
                 }
-                // A device that probes but offers no request queue cannot be read:
-                // that is a failure of a present device, not an absent one.
+                // A device that probes but offers no request queue is present and failed, not absent.
                 if unsafe { virtq_init(&mut dev, 0, &mut st.vq, &dma) }.is_err() || dma.enable().is_err() {
                     st.dead = true;
                     return SeedRead::Failed("request queue 0 could not be set up");
@@ -315,8 +268,7 @@ mod device {
         while filled < out.len() {
             let want = (out.len() - filled).min(BUF_BYTES);
             let addr = st.buf_bus;
-            // Behind a non-coherent device: nothing stale of ours in the
-            // lines the device is about to write.
+            // Nothing stale of ours in the lines a non-coherent device is about to write.
             unsafe { st.dma.sync_for_device(st.buf.0.as_ptr(), BUF_BYTES, Direction::FromDevice) };
             let Some(idx) = (unsafe { arm_read(&mut st.vq, addr, want as u32) }) else {
                 st.dead = true;
@@ -344,9 +296,7 @@ mod device {
                     filled += n;
                 }
                 Err(why) => {
-                    // The descriptor stays with the device (VirtIO has no
-                    // cancel); it points only at `buf`, and the driver is
-                    // latched dead so nothing reuses either.
+                    // VirtIO has no cancel, so the descriptor stays with the device. It points only at `buf`, and the driver latches dead so neither is reused.
                     st.dead = true;
                     return SeedRead::Failed(why);
                 }

@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The host is 64-bit and the micro kernel's words are 32. Layouts are the rv32 `const` asserts, and field widths summed here.
 
-#![allow(clippy::all)]
-
 #[cfg(test)]
 mod pmp {
     use azos_micro::pmp_core::*;
@@ -441,6 +439,8 @@ mod dispatch {
 }
 
 #[cfg(test)]
+#[expect(clippy::empty_loop, reason = "fake image entry points must have the diverging task signature")]
+#[expect(clippy::unnecessary_cast, reason = "the fixture explicitly compares memory region fields as machine words")]
 mod kernel;
 
 /// The riscv32 side of libsys (`crates/core/libsys/src/rv32.rs`), which the

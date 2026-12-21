@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-//! riscv64 (LP64 and LP64D): the return address ra, s0 to s11 and, when
-//! the build has the D extension, fs0 to fs11. lxsrv is built for
-//! `riscv64imac` and saves no FP register.
+//! riscv64 (LP64 and LP64D): the return address ra, s0 to s11 and, when the build has the D extension, fs0 to fs11.
+//! lxsrv is built for `riscv64imac` and saves no FP register.
 
 use super::Entry;
 use core::arch::naked_asm;
 
-/// Bytes `switch` pushes: ra and s0..s11 rounded up to 16 bytes (14 words),
-/// plus fs0..fs11.
+/// Bytes `switch` pushes: ra and s0..s11 rounded up to 16 bytes (14 words), plus fs0..fs11.
 #[cfg(target_feature = "d")]
 const FRAME: usize = 208;
 #[cfg(not(target_feature = "d"))]
@@ -19,8 +17,7 @@ const FRAME: usize = 112;
 macro_rules! fp_save {
     () => {
         concat!(
-            // The assembler of a naked function does not see the D
-            // extension the crate is built with; name it here.
+            // The assembler of a naked function does not see the D extension the crate is built with; name it here.
             ".option push\n.option arch, +d\n",
             "fsd fs0, 112(sp)\nfsd fs1, 120(sp)\nfsd fs2, 128(sp)\nfsd fs3, 136(sp)\n",
             "fsd fs4, 144(sp)\nfsd fs5, 152(sp)\nfsd fs6, 160(sp)\nfsd fs7, 168(sp)\n",
@@ -33,8 +30,7 @@ macro_rules! fp_save {
 macro_rules! fp_load {
     () => {
         concat!(
-            // The assembler of a naked function does not see the D
-            // extension the crate is built with; name it here.
+            // The assembler of a naked function does not see the D extension the crate is built with; name it here.
             ".option push\n.option arch, +d\n",
             "fld fs0, 112(sp)\nfld fs1, 120(sp)\nfld fs2, 128(sp)\nfld fs3, 136(sp)\n",
             "fld fs4, 144(sp)\nfld fs5, 152(sp)\nfld fs6, 160(sp)\nfld fs7, 168(sp)\n",
@@ -56,8 +52,7 @@ macro_rules! fp_load {
     };
 }
 
-/// Save the callee-saved registers on this stack, store sp in `*save`,
-/// switch to `load` and pop what was saved there (see the module docs).
+/// Save the callee-saved registers on this stack, store sp in `*save`, switch to `load` and pop what was saved there.
 #[unsafe(naked)]
 pub(crate) unsafe extern "C" fn switch(save: *mut usize, load: usize, ctx: *mut u8) {
     naked_asm!(
@@ -89,7 +84,6 @@ unsafe extern "C" fn trampoline() -> ! {
 /// Write the first frame below `top` (16-byte aligned); returns its sp.
 ///
 /// # Safety
-///
 /// `[top - FRAME, top)` must be writable and unused.
 pub(super) unsafe fn prepare(top: usize, entry: Entry, ctx: *mut u8, arg: usize) -> usize {
     let sp = top - FRAME;

@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# topology: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+userspace/services/compmgr/**	topology
+tests/host/compmgr-tests/**	topology
+crates/core/topology/**	topology
+kernel/src/boot/{topology,launch}.rs	topology
+kernel/src/tasks/loader.rs	topology
+tools/lint/check_neverallow.py	topology
+tests/host/topology-tests/**	topology
+tests/fuzz/{topology-fuzz,elf-fuzz}/**	topology
+crates/core/image/**	topology
+micro/topology/**	topology
+tools/gate/rows/topology.{sh,tsv,d/**}	topology
+tools/gate/ci/area/topology.sh	topology
+tools/lint/areas/topology/**	topology

@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 /*
- * Linux half of the periodic-wake TAIL comparison; the AzOS
- * half is kernel/src/smokes/tail_smoke.rs. Same shape, same QEMU (-smp 1
- * -icount shift=0,sleep=off; tools/bench/lat_linux/run.sh tail ...): PAIRS
- * ping-pong pairs of processes on CPU 0 (SCHED_OTHER) pass a 100-byte
- * message over pipes forever (hackbench's pipe groups); a waker sleeps to
- * absolute deadlines PERIOD_NS apart (clock_nanosleep TIMER_ABSTIME,
- * CLOCK_MONOTONIC) for N periods and records now - deadline, twice: as
- * SCHED_FIFO 98 (mode=rt-fifo) and as SCHED_OTHER (mode=best-effort).
- * One `[TAIL]` line each (mean/p50/p99/p99.9/max), then power-off.
+ * Linux half of the periodic-wake tail comparison; the AzOS half is kernel/src/smokes/tail_smoke.rs. Same QEMU
+ * (-smp 1 -icount shift=0,sleep=off), run by `PROG=tail tools/bench/lat_linux/run.sh`. PAIRS ping-pong pairs
+ * (SCHED_OTHER, CPU 0) pass a 100-byte message over pipes forever, a load derived from hackbench pipe groups.
+ * A waker sleeps to absolute deadlines PERIOD_NS
+ * apart (CLOCK_MONOTONIC, TIMER_ABSTIME) and records now minus deadline, once as SCHED_FIFO 98 (mode=rt-fifo)
+ * and once as SCHED_OTHER (mode=best-effort). One `[TAIL]` line each (mean/p50/p99/p99.9/max), then power-off.
  */
 typedef unsigned long u64;
 typedef long i64;
@@ -104,7 +101,6 @@ static u64 tsamples[N];
 
 static void sortu(u64 *a, int n)
 {
-	/* Shell sort: 10k values. */
 	for (int gap = n / 2; gap > 0; gap /= 2)
 		for (int i = gap; i < n; i++) {
 			u64 v = a[i]; int j = i;

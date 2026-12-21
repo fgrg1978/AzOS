@@ -3,8 +3,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-// One parent can have no symbol of its own, so its glob only repeats what the other `use` already brought.
-#[allow(unused_imports)]
+#[allow(unused_imports, reason = "one parent can have no symbol of its own, so its glob only repeats the other `use`")]
 pub use azos_limits_drivers::*;
-#[allow(unused_imports)]
+#[allow(unused_imports, reason = "one parent can have no symbol of its own, so its glob only repeats the other `use`")]
 pub use azos_limits_sys::*;

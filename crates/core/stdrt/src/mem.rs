@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Anonymous memory: `SYS_MO_MAP` placed at the break, `SYS_MO_UNMAP`.
-//!
-//! A guard is a mapping with `prot = 0`: the kernel reserves the range and
-//! maps nothing, so a touch kills the task. A body with its two guards is
-//! three consecutive calls; if another thread's map came between them the
-//! three are not adjacent and the set is dropped and made again.
+//! `SYS_MO_MAP` at the break. A guard (`prot = 0`) maps nothing, so a touch kills the task. Body and guards have to come back adjacent, or the set is dropped and mapped again.
 
 use crate::sys::syscall6;
 use azos_abi::syscall_nr::{SYS_MO_MAP, SYS_MO_UNMAP};
@@ -27,18 +22,12 @@ fn raw_unmap(base: usize, len: usize) {
     unsafe { syscall6(SYS_MO_UNMAP, 0, base as u64, len as u64, 0, 0, 0) };
 }
 
-/// Round `n` up to a page.
 pub const fn page_up(n: usize) -> usize {
     (n + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
 }
 
-/// `len` bytes (a page multiple) of zeroed read-write memory at a page
-/// aligned address. With `guards`, one reserved page lies before and one
-/// after it. `None` when the kernel cannot place them.
-pub fn map(len: usize, guards: bool) -> Option<usize> {
-    if !guards {
-        return raw_map(len, Prot::READ_WRITE);
-    }
+/// `len` bytes, a multiple of the page size, zeroed and read-write, with one reserved page on each side. `None` if that layout cannot be placed.
+pub fn map(len: usize) -> Option<usize> {
     for _ in 0..ATTEMPTS {
         let before = raw_map(PAGE_SIZE, Prot::NONE);
         let body = raw_map(len, Prot::READ_WRITE);
@@ -52,8 +41,7 @@ pub fn map(len: usize, guards: bool) -> Option<usize> {
     None
 }
 
-/// Give back what [`map`] returned (the guards hold no page: only the body
-/// is unmapped).
+/// Return what [`map`] gave back. Guards hold no page, so only the body is unmapped.
 pub fn unmap(base: usize, len: usize) {
     raw_unmap(base, len);
 }

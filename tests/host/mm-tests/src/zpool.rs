@@ -583,7 +583,7 @@ fn the_kconfig_cost_lines_are_the_size_of_the_tables() {
 /// given back to the byte. A replaced key and a fork's copy are charged once.
 /// **Canary** `zpool-fill-free-canary`: a fill is free again.
 #[test]
-fn a_same_filled_page_is_charged_to_its_owner_and_one_owner_cannot_fill_the_pool() {
+fn same_page_charged_owner_limited() {
     let mut pool = Small::new(Heap::new());
     pool.set_quota(0, 8 * 5);
     let zero = vec![0u8; PAGE_SIZE];

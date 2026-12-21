@@ -1,17 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Byte-level wire conformance for IGMP (`crates/net/stack/src/igmp.rs`).
-//!
-//! **What exists is IGMPv2 (RFC 2236)**: Membership Report 0x16 and Leave
-//! Group 0x17. There is no IGMPv3 (RFC 3376) encoder in the tree — no 0x22
-//! report, no group records — so nothing here tests one. What IS tested from
-//! RFC 3376 is the other direction: a v3 querier's 12-octet query arriving at
-//! this v2 host.
-//!
-//! Every expected array below is derived by hand from the RFC packet format,
-//! with the derivation beside it. Every checksum is checked with `rfc1071`
-//! in this file, never with `ip::checksum`: verifying the kernel's checksum
-//! with the kernel's checksum function proves only that it agrees with itself.
+//! Only IGMPv2 is encoded (RFC 2236 report 0x16 and leave 0x17); a 12-octet v3 query is still accepted.
+//! Checksums use this file's `rfc1071`, not `ip::checksum`, because agreeing with itself would prove nothing.
 
 use crate::NET_SERIAL as SERIAL;
 use crate::{igmp, ip, raw};
@@ -23,91 +13,52 @@ const QUERIER_IP: [u8; 4] = [10, 0, 0, 1];
 const GROUP: [u8; 4] = [239, 1, 2, 3];
 const OTHER_GROUP: [u8; 4] = [239, 1, 2, 4];
 
-/// V2 Membership Report for 239.1.2.3 (RFC 2236 §2).
-///
+/// This is the IGMPv2 Membership Report for 239.1.2.3 (RFC 2236 §2). Max Resp Time is 0 in every non-query (§2.2).
 /// ```text
-/// off 0  Type           0x16        V2 Membership Report (§2.1)
-/// off 1  Max Resp Time  0x00        zero in every non-query message (§2.2)
-/// off 2  Checksum       0xF8 0xFA   see below (§2.3)
-/// off 4  Group Address  EF 01 02 03 239.1.2.3, the group reported (§2.4)
-///
-/// Checksum, RFC 1071 over the whole message with the field zeroed:
-///   0x1600 + 0x0000 + 0xEF01 + 0x0203 = 0x1_0704
-///   end-around carry: 0x0704 + 0x1 = 0x0705
-///   one's complement: 0xF8FA
+/// 0 type 16 (§2.1) | 1 maxresp 00 | 2 csum F8FA (§2.3) | 4 group EF010203 (§2.4)
+/// RFC 1071, field zeroed: 0x1600 + 0x0000 + 0xEF01 + 0x0203 = 0x1_0704 -> 0x0705 -> ~0xF8FA
 /// ```
 const REPORT_GROUP: [u8; 8] = [0x16, 0x00, 0xF8, 0xFA, 0xEF, 0x01, 0x02, 0x03];
 
-/// V2 Membership Report for 239.1.2.4. Same layout as `REPORT_GROUP`.
-///
+/// This is the IGMPv2 Membership Report for 239.1.2.4, with the same layout as `REPORT_GROUP`.
 /// ```text
-///   0x1600 + 0xEF01 + 0x0204 = 0x1_0705 -> 0x0706 -> ~ 0xF8F9
+/// 0x1600 + 0xEF01 + 0x0204 = 0x1_0705 -> 0x0706 -> ~0xF8F9
 /// ```
 const REPORT_OTHER: [u8; 8] = [0x16, 0x00, 0xF8, 0xF9, 0xEF, 0x01, 0x02, 0x04];
 
-/// Leave Group for 239.1.2.3 (RFC 2236 §2).
-///
+/// This is Leave Group for 239.1.2.3 (RFC 2236 §2). Max Resp Time is 0 in every non-query (§2.2).
 /// ```text
-/// off 0  Type           0x17        Leave Group (§2.1)
-/// off 1  Max Resp Time  0x00        zero in every non-query message (§2.2)
-/// off 2  Checksum       0xF7 0xFA
-/// off 4  Group Address  EF 01 02 03 the group being left (§2.4)
-///
-///   0x1700 + 0xEF01 + 0x0203 = 0x1_0804 -> 0x0805 -> ~ 0xF7FA
+/// 0 type 17 (§2.1) | 1 maxresp 00 | 2 csum F7FA | 4 group EF010203 (§2.4)
+/// 0x1700 + 0xEF01 + 0x0203 = 0x1_0804 -> 0x0805 -> ~0xF7FA
 /// ```
 const LEAVE_GROUP: [u8; 8] = [0x17, 0x00, 0xF7, 0xFA, 0xEF, 0x01, 0x02, 0x03];
 
-/// V2 General Query, as a querier sends it (RFC 2236 §2).
-///
+/// This is a V2 General Query as a querier sends it (RFC 2236 §2). Max Resp Time 0x64 is 10.0 s (§8.3).
 /// ```text
-/// off 0  Type           0x11        Membership Query (§2.1)
-/// off 1  Max Resp Time  0x64        100 = 10.0 s, the default (§8.3)
-/// off 2  Checksum       0xEE 0x9B
-/// off 4  Group Address  00 00 00 00 zero in a General Query (§2.4)
-///
-///   0x1164 + 0x0000 + 0x0000 = 0x1164 -> ~ 0xEE9B
+/// 0 type 11 (§2.1) | 1 maxresp 64 | 2 csum EE9B | 4 group 0 (General Query, §2.4)
+/// 0x1164 + 0x0000 + 0x0000 = 0x1164 -> ~0xEE9B
 /// ```
 const GENERAL_QUERY: [u8; 8] = [0x11, 0x64, 0xEE, 0x9B, 0x00, 0x00, 0x00, 0x00];
 
-/// V2 Group-Specific Query for 239.1.2.3.
-///
+/// This is a V2 Group-Specific Query for 239.1.2.3. Max Resp Time 0x0A is the 1.0 s Last Member Query Interval (§8.8).
 /// ```text
-/// off 1  Max Resp Time  0x0A        10 = 1.0 s, Last Member Query Interval (§8.8)
-/// off 2  Checksum       0xFD 0xF0
-/// off 4  Group Address  EF 01 02 03 the group being queried (§2.4)
-///
-///   0x110A + 0xEF01 = 0x1_000B -> 0x000C
-///   0x000C + 0x0203 = 0x020F    -> ~ 0xFDF0
+/// 1 maxresp 0A | 2 csum FDF0 | 4 group EF010203 (§2.4)
+/// 0x110A + 0xEF01 = 0x1_000B -> 0x000C; 0x000C + 0x0203 = 0x020F -> ~0xFDF0
 /// ```
 const GROUP_QUERY: [u8; 8] = [0x11, 0x0A, 0xFD, 0xF0, 0xEF, 0x01, 0x02, 0x03];
 
-/// IGMPv3 General Query with no sources (RFC 3376 §4.1), 12 octets.
-///
+/// This is an IGMPv3 General Query with no sources, 12 octets (RFC 3376 §4.1).
 /// ```text
-/// off 0  Type                 0x11
-/// off 1  Max Resp Code        0x64   < 128, so literally 100 = 10.0 s (§4.1.1)
-/// off 2  Checksum             0xEC 0x1E
-/// off 4  Group Address        00 00 00 00
-/// off 8  Resv(4)|S(1)|QRV(3)  0x02   QRV = 2, the default Robustness Variable (§8.1)
-/// off 9  QQIC                 0x7D   125 s, the default Query Interval (§8.2)
-/// off 10 Number of Sources    00 00
-///
-/// Checksum over all 12 octets (RFC 2236 §2.3: "the whole IGMP message"):
-///   0x1164 + 0x0000 + 0x0000 + 0x0000 + 0x027D + 0x0000 = 0x13E1 -> ~ 0xEC1E
+/// 0 type 11 | 1 maxresp 64 (<128, so 10.0 s, §4.1.1) | 2 csum EC1E | 4 group 0
+/// 8 QRV 02 (default Robustness Variable, §8.1) | 9 QQIC 7D (125 s, §8.2) | 10 nsrc 0000
+/// 0x1164 + 0 + 0 + 0 + 0x027D + 0 = 0x13E1 -> ~0xEC1E (RFC 2236 §2.3, the whole message)
 /// ```
-///
-/// RFC 2236 §2.5 is what makes this reach a v2 host: a recognised Type is
-/// processed on its first 8 octets, but "the IGMP checksum is always computed
-/// over the whole IP payload, not just over the first 8 octets."
+/// RFC 2236 §2.5 handles a known type on its first 8 octets, but the checksum covers the whole IP payload.
 const V3_GENERAL_QUERY: [u8; 12] = [
     0x11, 0x64, 0xEC, 0x1E, 0x00, 0x00, 0x00, 0x00, 0x02, 0x7D, 0x00, 0x00,
 ];
 
-/// RFC 1071 §4.1, written independently of `ip::checksum`.
-///
-/// Sums 16-bit big-endian words (an odd trailing octet is padded with zero on
-/// the right), folds the carries back in, and complements. A message whose
-/// checksum field is correct therefore yields 0.
+/// RFC 1071 §4.1, independent of `ip::checksum`. A correct checksum field makes this return 0.
 fn rfc1071(bytes: &[u8]) -> u16 {
     let mut acc: u64 = 0;
     for pair in bytes.chunks(2) {
@@ -139,9 +90,7 @@ struct OnWire {
     msg: Vec<u8>,
 }
 
-/// Every IPv4 frame carrying protocol 2, split at the layer boundaries. The
-/// IGMP message is cut at the IP Total Length, not at the frame end, so
-/// Ethernet padding cannot pass for message octets.
+/// IPv4 protocol-2 frames, with the IGMP message cut at Total Length so Ethernet padding is not payload.
 fn igmp_on_wire() -> Vec<OnWire> {
     raw::all()
         .into_iter()
@@ -162,21 +111,10 @@ fn igmp_on_wire() -> Vec<OnWire> {
         .collect()
 }
 
-/// Deliver an IGMP message the way a querier sends it (RFC 2236 §2): TTL 1,
-/// Router Alert option present, to 224.0.0.1.
-///
+/// A querier sends IGMP with TTL 1, the Router Alert option, and destination 224.0.0.1 (RFC 2236 §2).
 /// ```text
-/// IPv4 header, 24 octets (RFC 791 §3.1):
-/// off 0   Version|IHL   0x46       v4, 6 words: 20 fixed + 4 of options
-/// off 1   TOS           0x00
-/// off 2   Total Length  24 + message length
-/// off 4   Identification, Flags|Fragment Offset: zero
-/// off 8   TTL           0x01       RFC 2236 §2
-/// off 9   Protocol      0x02       IGMP
-/// off 10  Header Checksum          rfc1071 over the 24 octets
-/// off 12  Source        10.0.0.1
-/// off 16  Destination   224.0.0.1  all-systems
-/// off 20  Router Alert  94 04 00 00  RFC 2113 §2.1: type 148, length 4, value 0
+/// IPv4 24 octets (RFC 791 §3.1): 46 (IHL 6) | len 24+msg | id/flags 0 | TTL 01 | proto 02
+/// csum over the 24 octets | src 10.0.0.1 | dst 224.0.0.1 | 20 Router Alert 94040000 (RFC 2113 §2.1)
 /// ```
 fn deliver(msg: &[u8]) {
     let mut p = vec![0u8; 24];
@@ -193,9 +131,7 @@ fn deliver(msg: &[u8]) {
     ip::handle(&p, &OUR_MAC, &OUR_IP);
 }
 
-/// The hand-derived arrays above are self-consistent under an independent
-/// RFC 1071 computation. If one of the derivations were wrong, every test
-/// using it would be testing the kernel against a typo.
+/// Hand-derived arrays must sum to 0 under RFC 1071, or later tests would match the kernel to a typo.
 #[test]
 fn the_hand_derived_checksums_verify_under_rfc_1071() {
     for (name, m) in [
@@ -210,11 +146,7 @@ fn the_hand_derived_checksums_verify_under_rfc_1071() {
     }
 }
 
-/// **Encode: the unsolicited V2 Membership Report on join.**
-///
-/// The IGMP message is compared byte for byte. Around it: RFC 1112 §6.4 maps
-/// 239.1.2.3 to `01:00:5E` plus the low 23 bits, `01:00:5E:01:02:03`; RFC 2236
-/// §2 sends it with TTL 1; §9 addresses a report to the group being reported.
+/// RFC 1112 §6.4 maps 239.1.2.3 to 01:00:5E:01:02:03; RFC 2236 §2 uses TTL 1 and §9 sends the report to the group.
 #[test]
 fn a_join_emits_a_byte_exact_v2_membership_report() {
     let _g = begin();
@@ -245,8 +177,7 @@ fn a_join_emits_a_byte_exact_v2_membership_report() {
     assert_eq!(rfc1071(h), 0, "the IP header checksum must verify");
 }
 
-/// **Encode: Leave Group.** RFC 2236 §9 sends it to all-routers, 224.0.0.2,
-/// whose RFC 1112 §6.4 MAC is `01:00:5E:00:00:02`.
+/// RFC 2236 §9 sends Leave to 224.0.0.2, whose RFC 1112 §6.4 MAC is 01:00:5E:00:00:02.
 #[test]
 fn a_leave_emits_a_byte_exact_leave_group_to_all_routers() {
     let _g = begin();
@@ -264,22 +195,11 @@ fn a_leave_emits_a_byte_exact_leave_group_to_all_routers() {
     assert_eq!(rfc1071(&w.ip_hdr), 0);
 }
 
-/// **RFC 2236 §2: every IGMP message carries the IP Router Alert option.**
-///
-/// RFC 2113 §2.1 defines it as the four octets `94 04 00 00`, which makes the
-/// header 24 octets:
-///
+/// RFC 2236 §2 puts the Router Alert option on every IGMP message this host sends.
 /// ```text
-/// off 0   Version|IHL   0x46       v4, 6 words = 20 fixed + 4 of options
-/// off 2   Total Length  24 + 8 = 32
-/// off 8   TTL           0x01       RFC 2236 §2
-/// off 9   Protocol      0x02
-/// off 10  Header Checksum          RFC 791 §3.1: over the whole header, all 24
-/// off 20  Router Alert  94 04 00 00
-/// off 24  IGMP message, 8 octets
+/// 0 46 (IHL 6 = 24) | 2 len 32 | 8 TTL 01 | 9 proto 02 | 10 csum over all 24 (RFC 791 §3.1)
+/// 20 94040000 (RFC 2113 §2.1) | 24 IGMP, 8 octets
 /// ```
-///
-/// Checked on both messages this host originates, the report and the leave.
 #[test]
 fn a_membership_report_carries_the_router_alert_option() {
     let _g = begin();
@@ -303,8 +223,7 @@ fn a_membership_report_carries_the_router_alert_option() {
     }
 }
 
-/// **Decode: a General Query.** Group 0.0.0.0 asks for every membership, and
-/// each joined group draws exactly its own byte-exact report.
+/// Group 0.0.0.0 asks for every membership, and each joined group draws its own report.
 #[test]
 fn a_hand_built_general_query_draws_one_exact_report_per_group() {
     let _g = begin();
@@ -321,8 +240,7 @@ fn a_hand_built_general_query_draws_one_exact_report_per_group() {
     assert_eq!(got, want);
 }
 
-/// **Decode: a Group-Specific Query.** The Group Address field at offset 4 is
-/// the group asked about; only that group is reported.
+/// The Group Address at offset 4 is the group asked about, and only that group is reported.
 #[test]
 fn a_hand_built_group_specific_query_draws_a_report_for_that_group_only() {
     let _g = begin();
@@ -336,8 +254,7 @@ fn a_hand_built_group_specific_query_draws_a_report_for_that_group_only() {
     assert_eq!(got, vec![REPORT_GROUP.to_vec()], "239.1.2.3 was asked about, 239.1.2.4 was not");
 }
 
-/// **Malformed: truncated, empty, and a checksum one off.** Each must be
-/// refused — no report — and none may read past the datagram.
+/// A truncated query, an empty payload, or a checksum one off draws no report and must not be read past the datagram.
 #[test]
 fn a_truncated_or_corrupt_query_draws_nothing() {
     let _g = begin();
@@ -357,13 +274,8 @@ fn a_truncated_or_corrupt_query_draws_nothing() {
     assert!(igmp_on_wire().is_empty(), "a checksum that does not verify");
 }
 
-/// **Decode: an IGMPv3 General Query reaching this v2 host.**
-///
-/// RFC 2236 §2.5: the host MUST process a recognised Type on its first 8
-/// octets, and the checksum covers the whole IP payload. `igmp::handle`
-/// verifies `ip::checksum(&data[..8])` instead, so a correct 12-octet query
-/// fails the check and is dropped: a v3 querier never hears this host's
-/// memberships and ages them out.
+/// RFC 2236 §2.5 processes a known type on its first 8 octets, but the checksum covers the whole payload.
+/// `igmp::handle` verifies the checksum over the whole message, so a correct 12-octet query is answered.
 #[test]
 fn an_igmpv3_general_query_is_answered() {
     let _g = begin();
@@ -376,13 +288,9 @@ fn an_igmpv3_general_query_is_answered() {
     assert_eq!(got, vec![REPORT_GROUP.to_vec()]);
 }
 
-/// The same defect from the other side: a 12-octet query whose checksum is
-/// correct over the first 8 octets only must be REFUSED, because over the
-/// whole message it does not verify.
-///
+/// A checksum valid on only the first 8 octets of a 12-octet query must be refused; the whole message does not verify.
 /// ```text
-/// GENERAL_QUERY (sums to 0xFFFF) followed by 02 7D 00 00:
-///   0xFFFF + 0x027D + 0x0000 = 0x1_027C -> 0x027D -> ~ 0xFD82, not 0
+/// GENERAL_QUERY (0xFFFF) + 02 7D 00 00: 0xFFFF + 0x027D + 0x0000 = 0x1_027C -> 0x027D -> ~0xFD82, not 0
 /// ```
 #[test]
 fn a_checksum_covering_only_the_first_eight_octets_is_refused() {
@@ -398,56 +306,40 @@ fn a_checksum_covering_only_the_first_eight_octets_is_refused() {
     assert!(igmp_on_wire().is_empty(), "a message whose checksum fails must be ignored");
 }
 
-// ── IGMPv1 querier compatibility (RFC 2236 §4) ─────────────────────────────
-
-/// IGMPv1 General Query (RFC 1112 Appendix I), as a v1 router sends it.
-///
-/// ```text
-/// off 0  Version|Type   0x11        version 1, type 1 = Host Membership Query
-/// off 1  Unused         0x00        the octet v2 calls Max Resp Time; 0 marks v1
-/// off 2  Checksum       0xEE 0xFF
-/// off 4  Group Address  00 00 00 00 zero in a query
-///
-///   0x1100 + 0x0000 + 0x0000 = 0x1100 -> ~ 0xEEFF
-/// ```
-///
+/// This is an IGMPv1 General Query (RFC 1112 Appendix I). Max Resp Time 0 marks v1.
 /// RFC 3376 §7.1: 8 octets with Max Resp Code 0 is a v1 query.
+/// ```text
+/// 0 ver|type 11 (version 1, type 1) | 1 unused 00 | 2 csum EEFF | 4 group 0
+/// 0x1100 + 0x0000 + 0x0000 = 0x1100 -> ~0xEEFF
+/// ```
 const V1_QUERY: [u8; 8] = [0x11, 0x00, 0xEE, 0xFF, 0x00, 0x00, 0x00, 0x00];
 
-/// Version 1 Membership Report for 239.1.2.3 (RFC 1112 Appendix I).
-///
+/// This is a Version 1 Membership Report for 239.1.2.3 (RFC 1112 Appendix I).
 /// ```text
-/// off 0  Version|Type   0x12        version 1, type 2 = Host Membership Report
-/// off 1  Unused         0x00
-/// off 2  Checksum       0xFC 0xFA
-/// off 4  Group Address  EF 01 02 03
-///
-///   0x1200 + 0x0000 + 0xEF01 + 0x0203 = 0x1_0304 -> 0x0305 -> ~ 0xFCFA
+/// 0 ver|type 12 (version 1, type 2) | 1 unused 00 | 2 csum FCFA | 4 group EF010203
+/// 0x1200 + 0x0000 + 0xEF01 + 0x0203 = 0x1_0304 -> 0x0305 -> ~0xFCFA
 /// ```
 const V1_REPORT_GROUP: [u8; 8] = [0x12, 0x00, 0xFC, 0xFA, 0xEF, 0x01, 0x02, 0x03];
 
-/// Version 1 Membership Report for 239.1.2.4.
-///
+/// This is a Version 1 Membership Report for 239.1.2.4.
 /// ```text
-///   0x1200 + 0xEF01 + 0x0204 = 0x1_0305 -> 0x0306 -> ~ 0xFCF9
+/// 0x1200 + 0xEF01 + 0x0204 = 0x1_0305 -> 0x0306 -> ~0xFCF9
 /// ```
 const V1_REPORT_OTHER: [u8; 8] = [0x12, 0x00, 0xFC, 0xF9, 0xEF, 0x01, 0x02, 0x04];
 
-/// IGMPv3 General Query with Max Resp Code 0, 12 octets (RFC 3376 §4.1).
-///
+/// This is an IGMPv3 General Query with Max Resp Code 0, 12 octets (RFC 3376 §4.1).
 /// ```text
 /// 11 00 | EC 82 | 00 00 00 00 | 02 7D | 00 00
-///   0x1100 + 0x027D = 0x137D -> ~ 0xEC82
+/// 0x1100 + 0x027D = 0x137D -> ~0xEC82
 /// ```
 const V3_QUERY_CODE_ZERO: [u8; 12] = [
     0x11, 0x00, 0xEC, 0x82, 0x00, 0x00, 0x00, 0x00, 0x02, 0x7D, 0x00, 0x00,
 ];
 
-/// RFC 2236 §8.11, Version 1 Router Present Timeout: 400 s, in the ticks of
-/// the host clock (`TIMER_FREQ`, 10 MHz in the drivers shim).
+/// RFC 2236 §8.11 Version 1 Router Present Timeout is 400 s, in host-clock ticks (`TIMER_FREQ`, 10 MHz here).
 const V1_TIMEOUT: u64 = 400 * azos_time::TIMER_FREQ;
 
-/// The instant `begin` pins the clock to.
+/// `begin` pins the clock to this instant.
 const T0: u64 = 700_000;
 
 #[test]
@@ -462,8 +354,7 @@ fn the_v1_arrays_verify_under_rfc_1071() {
     }
 }
 
-/// **After a v1 query, reports are Version 1.** Both kinds RFC 2236 §4 names:
-/// the answer to the query itself, and a later unsolicited report on join.
+/// After a v1 query, both reports RFC 2236 §4 names are version 1: the answer, and a later unsolicited join.
 #[test]
 fn after_an_igmpv1_query_reports_are_version_1() {
     let _g = begin();
@@ -482,12 +373,8 @@ fn after_an_igmpv1_query_reports_are_version_1() {
     assert_eq!(sent[0].ip_hdr[0], 0x46, "and still carries the Router Alert option");
 }
 
-/// **v1 mode lasts 400 s after the last v1 query, and then ends.**
-///
-/// One tick before the timeout a v2 General Query is still answered with a v1
-/// report: RFC 2236 §4 bases the state on a v1 query heard within the timeout,
-/// and says it "MUST NOT be based upon the type of the last Query heard". At
-/// exactly 400 s the timer has run out and the answer is a v2 report again.
+/// V1 mode lasts 400 s. RFC 2236 §4 uses a v1 query inside that window, not the type of the last query.
+/// One tick early, a v2 query still draws a v1 report; at 400 s the answer is v2 again.
 #[test]
 fn four_hundred_seconds_after_the_last_v1_query_reports_are_version_2_again() {
     let _g = begin();
@@ -507,10 +394,8 @@ fn four_hundred_seconds_after_the_last_v1_query_reports_are_version_2_again() {
     assert_eq!(got, vec![REPORT_GROUP.to_vec()], "400 s: the timeout has run out, v2 again");
 }
 
-/// **No Leave Group while a v1 querier is present.** The membership is still
-/// dropped; only the message is withheld. Once the timeout has run out the
-/// same leave is sent, so the suppression is tied to the v1 state and not
-/// permanent.
+/// No Leave is sent while a v1 querier is present, but the membership is still dropped.
+/// After the timeout the same leave is sent, so the suppression follows the v1 state and ends with it.
 #[test]
 fn no_leave_is_sent_while_a_v1_querier_is_present() {
     let _g = begin();
@@ -530,9 +415,8 @@ fn no_leave_is_sent_while_a_v1_querier_is_present() {
     assert_eq!(got, vec![LEAVE_GROUP.to_vec()], "after the timeout the Leave goes out again");
 }
 
-/// **A 12-octet v3 query with Max Resp Code 0 is not a v1 query.** RFC 3376
-/// §7.1 tells the versions apart by length as well as by that field. It is
-/// answered with a v2 report, and it leaves the host in v2 mode.
+/// A 12-octet v3 query with Max Resp Code 0 is not v1: RFC 3376 §7.1 also uses the length.
+/// It draws a v2 report and leaves the host in v2 mode.
 #[test]
 fn a_v3_query_with_max_resp_code_zero_is_not_taken_for_v1() {
     let _g = begin();

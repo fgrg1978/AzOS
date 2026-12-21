@@ -1,64 +1,48 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `LXSRV.ELF`: the Linux driver server skeleton.
+//! `LXSRV.ELF` is one process per Linux driver class. It hosts unmodified
+//! modules through `crates/drivers/lx/` and links no Linux object. From that
+//! crate the image takes only `lx_emul`, this tree's own Rust, so the
+//! licence stays "Apache-2.0 OR GPL-2.0-only". GPL text lives only in `.ko`
+//! files mapped at run time (`tools/lint/lx_license_lint.py`). [`tasks`]
+//! runs `lx_emul`'s cooperative loop on this process's stacks and clock.
 //!
-//! In the finished layer one such process runs per driver class, hosting
-//! unmodified Linux modules over the `crates/drivers/lx/` base. It links **no
-//! Linux object**; of `crates/drivers/lx/` it links only `lx_emul`, the
-//! project's own Rust, so this image stays "Apache-2.0 OR GPL-2.0-only".
-//! First it runs `lx_emul`'s cooperative loop on its own stacks and clock
-//! ([`tasks`]), then the whole module path:
+//! `/fat/LXTEST.KO` is built from `userspace/tests/lxmod/lxtest.c`. Its
+//! `.modinfo` has to carry a GPL-compatible licence and this server's exact
+//! `vermagic`. `DOMAIN_MODULE_VERIFY` hashes the file against the digest
+//! table in the kernel image and returns a one-shot token.
+//! `DOMAIN_MODULE_MAP_X` switches text from read-write to read-execute,
+//! never both at once. A forged token, a range past the verified module,
+//! and a reused token are each refused. Every outcome prints one `[LXSRV]`
+//! line the gate rows key on.
 //!
-//! 1. read `/fat/LXTEST.KO` (a relocatable object compiled from this
-//!    project's own C, `userspace/tests/lxmod/lxtest.c`);
-//! 2. check its `.modinfo` (GPL-compatible licence tag, exact `vermagic`);
-//! 3. `DOMAIN_MODULE_VERIFY`: the kernel hashes the file bytes against the
-//!    digest table built into the kernel image and grants a one-shot token;
-//! 4. lay the module out in two anonymous regions (text, data) at the
-//!    addresses the module window gives them (Kconfig `LX_MODULE_WINDOW_*`,
-//!    mapped exactly there with `MapFlags::EXACT` while the verify token
-//!    is live), resolve its imports against this server's export table and
-//!    relocate it (`crates/drivers/lx/loader`);
-//! 5. `DOMAIN_MODULE_MAP_X`: the kernel flips the text region read-write to
-//!    read-execute (never both);
-//! 6. call the module's `lxtest_init` and compare its result with the value
-//!    computed here independently, then idle.
+//! `make lx-kbuild` runs Linux Kbuild on the pinned tree, inside a container.
+//! It produces `LXBASE.KO` (GPL glue in `crates/drivers/lx/glue`, resolved
+//! against this host ABI) and upstream `XZ_DEC.KO` unchanged (resolved
+//! against `LXBASE.KO`'s `__ksymtab`, the way the Linux loader resolves
+//! exports). `xz_dec` decompresses `XZTEST.XZ`. Both take the same verify
+//! and map-X path.
 //!
-//! Around the real path it probes the token rules the kernel must enforce: a
-//! forged token, a range larger than the verified module, and a token used
-//! twice are each refused. Every outcome prints one `[LXSRV]` line the gate
-//! rows key on.
+//! The component manager passes the list the kernel built from devices the
+//! bus admitted: this class's leaves and their dependencies, in dependency
+//! order, `NAME.KO:<text slot>:<data slot>` (Kconfig `LX_MODULE_MAP_PER_ID`).
+//! A slot keeps its address no matter what else is loaded. Imports bind to
+//! `depends=` exports, then the host ABI. The server does not pick the list.
+//! Verifying a module no admitted device justifies is refused
+//! (`probe_unlisted`). Unload is process exit.
 //!
-//! Stage L1 adds the first Linux modules, built by Linux's own
-//! Kbuild from the pinned tree (`make lx-kbuild`, in a container): when the
-//! volume carries them, the server loads `LXBASE.KO` (the GPL glue in
-//! `crates/drivers/lx/glue`, resolved against this server's host ABI) and then the
-//! unmodified upstream `XZ_DEC.KO` (resolved against `LXBASE.KO`'s
-//! `__ksymtab`, as the Linux loader resolves against exports), each through
-//! the same verify/map-X path, and makes `xz_dec` decompress `XZTEST.XZ`.
-//! This image still links no Linux object: the GPL code exists only inside
-//! those `.ko` files, mapped at run time (`tools/lint/lx_license_lint.py`).
-//!
-//! The modules it loads are its arguments: the kernel works out, from the devices
-//! the bus admitted, the leaves of this server's class and what they depend on,
-//! in dependency order, and the component manager passes the list
-//! (`NAME.KO:<text slot>:<data slot>` with Kconfig `LX_MODULE_MAP_PER_ID`, so a
-//! module sits at the same address whatever else is loaded). A module's
-//! imports resolve against the exports of the modules its `depends=` names,
-//! then the host ABI. The server never chooses: asking the kernel to verify a
-//! module that no admitted device justifies is refused, and `probe_unlisted`
-//! shows it. Unload is the server's exit.
-
-//! Its topology row (`lx-server` kernels only) grants one capability, READ on
-//! the kernel entropy pool, which keys and randomizes its allocator
-//! (`azos_ualloc`, Kconfig `USER_ALLOC_*`): a Linux server never holds an
-//! actuator, and the skeleton needs nothing else.
+//! On `lx-server` kernels the topology row grants READ of the kernel entropy
+//! pool. That keys and randomizes `azos_ualloc` (Kconfig `USER_ALLOC_*`).
+//! A Linux server never holds an actuator. The skeleton needs nothing else.
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
 
-// Its per-ISA tables and instructions have a branch for each of these; on any
-// other ISA the build stops here instead of losing one.
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
+
+// Each ISA below has its own branch. Any other ISA fails the build instead of dropping one.
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("lxsrv: no counter or module ISA for this ISA (riscv64, aarch64, x86_64)");
 
@@ -69,13 +53,11 @@ mod tasks;
 use azos_lx_loader::{admit, Error, Isa, Layout, Module, Placement, Window};
 use azos_ualloc::UserAlloc;
 
-/// `vermagic` this server accepts (the test module's `.modinfo`). A Linux
-/// module's is the kernel release string; L1 sets it from the pinned tag.
+/// `vermagic` accepted in the test module's `.modinfo`.
 const VERMAGIC: &[u8] = b"azos-lx0";
 const MODULE_PATH: &[u8] = b"/fat/LXTEST.KO\0";
 const MODULE_NAME: &[u8] = b"LXTEST.KO";
-/// The module file buffer. 64 KiB is the topology row's budget for it; the
-/// test module is about 3 KiB.
+/// Buffer for one module file. The topology row budgets 64 KiB for it.
 const KO_MAX: usize = 64 * 1024;
 const PAGE: u64 = 1 << azos_limits::PAGE_SHIFT;
 const ENV: &azos_personality::driver_env::ForeignDriverEnv = &azos_personality::driver_env::LX;
@@ -85,13 +67,11 @@ struct Buf(UnsafeCell<[u8; KO_MAX]>);
 unsafe impl Sync for Buf {}
 static KO: Buf = Buf(UnsafeCell::new([0; KO_MAX]));
 
-// ── the server's exports (what the module imports) ──────────────────────────
-
 fn mix(acc: u64, v: u64) -> u64 {
     acc.rotate_left(5) ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
-/// Exported to the module: print a NUL-terminated string from its .rodata.
+/// Module export. Print a NUL-terminated string from its .rodata.
 #[no_mangle]
 pub extern "C" fn lx_test_log(msg: *const u8) {
     let mut line = [0u8; 96];
@@ -111,14 +91,13 @@ pub extern "C" fn lx_test_log(msg: *const u8) {
     sys::println(&line[..n]);
 }
 
-/// Exported to the module: the mixing step both sides compute.
+/// Module export. The mix step the module and this server both compute.
 #[no_mangle]
 pub extern "C" fn lx_test_mix(acc: u64, v: u64) -> u64 {
     mix(acc, v)
 }
 
-/// The export table the loader resolves imports against. Sorted by name;
-/// L1 replaces it with the generated `EXPORT_SYMBOL` table of the base.
+/// Names the test module may import.
 fn export(name: &[u8]) -> Option<u64> {
     match name {
         b"lx_test_log" => Some(lx_test_log as extern "C" fn(*const u8) as usize as u64),
@@ -127,8 +106,7 @@ fn export(name: &[u8]) -> Option<u64> {
     }
 }
 
-/// `lxtest_init`'s result, recomputed from `lxtest.c`'s definition. A
-/// relocation that lands on the wrong address changes the module's answer.
+/// `lxtest_init` recomputed from `lxtest.c`. A relocation that hits the wrong address changes the module's answer.
 fn expected_init() -> u64 {
     fn step(x: u64) -> u64 {
         let mut acc = x;
@@ -147,8 +125,6 @@ fn expected_init() -> u64 {
     mix(acc, counter)
 }
 
-// ── output ──────────────────────────────────────────────────────────────────
-
 fn line(parts: &[&[u8]]) {
     let mut b = [0u8; 256];
     let mut n = 0;
@@ -159,8 +135,7 @@ fn line(parts: &[&[u8]]) {
         b[n..n + take].copy_from_slice(&p[..take]);
         n += take;
     }
-    // A cut line says so: a silently truncated number reads as a wrong one
-    // ("counter hz 1000000000" printed as "10000000").
+    // A cut line ends in "...". Otherwise a truncated number looks like a smaller real one ("1000000000" printed as "10000000").
     if cut {
         b[n - 3..n].copy_from_slice(b"...");
     }
@@ -212,14 +187,11 @@ struct Win(UnsafeCell<Option<Window>>);
 unsafe impl Sync for Win {}
 static WINDOW: Win = Win(UnsafeCell::new(None));
 
-/// Where the module window puts a module's text and data (Kconfig
-/// `LX_MODULE_WINDOW_*`). With a `slot` (Kconfig `LX_MODULE_MAP_PER_ID`: the
-/// text and data base the kernel's map gave the module) it is that slot, the
-/// same whatever else is loaded; without one the next free place. Planned
-/// BEFORE the kernel is asked to verify the module, and a free place is taken
-/// whatever the verdict: the build hashed every module at the address its
-/// position in the load order gives it (`MODULE_POSTRELOC`), so a refused or
-/// absent module must not shift the ones after it.
+/// Text and data go in `LX_MODULE_WINDOW_*`. A `LX_MODULE_MAP_PER_ID` slot
+/// (the text and data base from the kernel's map) stays fixed whatever else
+/// loads; with no slot, take the next free span. Claim it before verify and
+/// keep it if verify refuses. Modules were hashed at their load-order
+/// address (`MODULE_POSTRELOC`), so a refusal must not shift the later ones.
 fn plan_module(l: &Layout, slot: Option<(u64, u64)>) -> Option<Placement> {
     // SAFETY: see `Win`.
     let w = unsafe { &mut *WINDOW.0.get() };
@@ -228,8 +200,7 @@ fn plan_module(l: &Layout, slot: Option<(u64, u64)>) -> Option<Placement> {
         None => w.insert(Window::new(ENV.window.base as u64, ENV.window.size as u64, PAGE).ok()?),
     };
     match slot {
-        // The slot's lengths are bounded by the data base and the window's end:
-        // the module must fit before its data and inside the window.
+        // Lengths stop at the data base and the window end, so text ends before its data and both stay inside the window.
         Some((text, data)) => {
             let end = ENV.window.end() as u64;
             w.place_in(&Placement { text_base: text, text_len: data.saturating_sub(text), data_base: data, data_len: end.saturating_sub(data) }, l).ok()
@@ -238,10 +209,7 @@ fn plan_module(l: &Layout, slot: Option<(u64, u64)>) -> Option<Placement> {
     }
 }
 
-/// Map the regions of a planned placement at their exact addresses
-/// (`mem::map_anon_at`). The kernel honours the exact
-/// placement only while this task holds the module's verify token, so call it
-/// after `DOMAIN_MODULE_VERIFY`.
+/// Map the regions with `mem::map_anon_at`. Exact addresses are honoured only while this task holds the verify token. Call this after `DOMAIN_MODULE_VERIFY`.
 fn map_module(p: &Placement) -> bool {
     [(p.text_base, p.text_len), (p.data_base, p.data_len)]
         .iter()
@@ -253,18 +221,14 @@ fn map_module(p: &Placement) -> bool {
         })
 }
 
-// ── the module list the kernel hands the server ─────────────────────────────
-
-/// Modules a server is handed at most (Kconfig `LX_MODULES_PER_SERVER`, the
-/// kernel's and the manager's limit too).
+/// Most modules one server is handed. Kconfig `LX_MODULES_PER_SERVER`, the kernel, and the manager share this limit.
 const MAX_LIST: usize = ENV.modules_per_server;
-/// A volume name (`NAME1234.KO`).
+/// Room for a volume name such as `NAME1234.KO`.
 const NAME_MAX: usize = 12;
-/// Modules one module may depend on (`depends=`): the others of the list.
+/// `depends=` entries one module may name: every other module on the list.
 const MAX_DEPS: usize = MAX_LIST - 1;
 
-/// One module of the list: its volume name and, with Kconfig
-/// `LX_MODULE_MAP_PER_ID`, its slot (text and data base).
+/// One kernel-list entry: volume name and, with `LX_MODULE_MAP_PER_ID`, its text and data bases.
 #[derive(Clone, Copy)]
 struct Listed {
     name: [u8; NAME_MAX],
@@ -287,8 +251,7 @@ fn hex_pages(s: &[u8]) -> Option<u64> {
     s.iter().try_fold(0u64, |a, &c| Some(a << 4 | (c as char).to_digit(16)? as u64))
 }
 
-/// `NAME.KO` or `NAME.KO:<text>:<data>` (slots in pages from the window base,
-/// hex): the form `module_ops::class_list` writes.
+/// `NAME.KO`, or `NAME.KO:<text>:<data>`. Slots are hex page offsets from the window base, the form `module_ops::class_list` writes.
 fn parse_listed(tok: &[u8]) -> Option<Listed> {
     let mut it = tok.split(|&c| c == b':');
     let name = it.next().filter(|n| !n.is_empty() && n.len() <= NAME_MAX)?;
@@ -305,10 +268,8 @@ fn parse_listed(tok: &[u8]) -> Option<Listed> {
     Some(l)
 }
 
-/// The modules the kernel says this server loads, in load order: its
-/// arguments after the program's name. A list with a token that is not a
-/// module, or longer than [`MAX_LIST`], is refused whole (a FAIL, and nothing
-/// loads): dependencies come first, so part of it is a base without its leaf.
+/// Kernel load list, in order, from the arguments after the program name. A non-module token, or more than [`MAX_LIST`] entries, is a FAIL and returns 0. Nothing loads.
+/// Dependencies come first, so a prefix of the list is a base whose leaf is still missing.
 fn read_list(out: &mut [Listed; MAX_LIST]) -> usize {
     let mut n = 0;
     for i in 1..sys::argc() {
@@ -331,18 +292,12 @@ fn read_list(out: &mut [Listed; MAX_LIST]) -> usize {
     n
 }
 
-// ── the module path ─────────────────────────────────────────────────────────
-
 fn read_module(buf: &mut [u8]) -> Option<usize> {
     read_file(MODULE_PATH, buf)
 }
 
-// ── Linux modules built by Kbuild ──────────────────────────────
-
-/// The Linux release the modules must be built from: the Linux tree's pinned
-/// tag (.gitmodules), passed by the Makefile. The rest of `vermagic` is fixed by
-/// `tools/build/lx_kbuild/common.config` (`SMP`, the default preemption model) and
-/// the ISA, so a module built from another tree or config is refused.
+/// Linux release the modules must be built from: the tag pinned in `.gitmodules`, passed in by the Makefile.
+/// The rest of `vermagic` is fixed by `tools/build/lx_kbuild/common.config` (`SMP`, the default preemption model) and the ISA, so another tree or config is refused.
 const LX_RELEASE: &[u8] = match option_env!("LX_LINUX_RELEASE") {
     Some(v) => v.as_bytes(),
     None => b"unset",
@@ -351,21 +306,17 @@ const LX_RELEASE: &[u8] = match option_env!("LX_LINUX_RELEASE") {
 const LX_ARCH: &[u8] = b"riscv";
 #[cfg(target_arch = "aarch64")]
 const LX_ARCH: &[u8] = b"aarch64";
-/// x86_64 defines no `MODULE_ARCH_VERMAGIC` (`arch/x86/include/asm/module.h`),
-/// so `include/linux/vermagic.h`'s default, empty, ends its string.
+/// x86_64 defines no `MODULE_ARCH_VERMAGIC` (`arch/x86/include/asm/module.h`), so `include/linux/vermagic.h` ends the string empty.
 #[cfg(target_arch = "x86_64")]
 const LX_ARCH: &[u8] = b"";
 
-/// The server's allocator (`azos_ualloc`, Kconfig `USER_ALLOC_*`): size-class
-/// blocks, checksummed chunk headers, guard pages and, per the SECURITY
-/// posture, a quarantine and randomized placement. It is the global allocator
-/// and the one behind `lxh_alloc`/`lxh_free`: a module that frees a pointer it
-/// was not given, frees one twice or writes past its block takes a recorded
-/// fault in this process, not a silent corruption of a neighbour.
+/// Allocator for this process and for `lxh_alloc` / `lxh_free` (`azos_ualloc`, Kconfig `USER_ALLOC_*`).
+/// Size-class blocks, checksummed chunk headers, guard pages, and, from the SECURITY posture, a quarantine and randomized placement.
+/// Freeing a pointer this allocator did not hand out, freeing one twice, or writing past the block faults in this process. The fault is recorded, and a neighbour is not silently overwritten.
 #[global_allocator]
 static ALLOC: UserAlloc = UserAlloc::new();
 
-/// Host ABI: `size` bytes aligned to `align` (a power of two), zeroed, or NULL.
+/// Host ABI. `size` bytes at a power-of-two `align`, zeroed, or NULL.
 #[no_mangle]
 pub extern "C" fn lxh_alloc(size: usize, align: usize) -> *mut u8 {
     let p = ALLOC.malloc(size, align);
@@ -376,14 +327,13 @@ pub extern "C" fn lxh_alloc(size: usize, align: usize) -> *mut u8 {
     p
 }
 
-/// Host ABI: release a block `lxh_alloc` returned.
+/// Host ABI. Release a block `lxh_alloc` returned.
 #[no_mangle]
 pub extern "C" fn lxh_free(p: *const u8) {
     ALLOC.free(p as *mut u8);
 }
 
-/// Host ABI: the kernel's vDSO hwcap word (`azos_abi::vdso::HWCAP_*`, numbered
-/// per ISA from 0: the running ISA's table gives its meaning).
+/// Host ABI. The vDSO hwcap word (`azos_abi::vdso::HWCAP_*`), bits numbered per ISA from 0. The running ISA's table names each bit.
 #[no_mangle]
 pub extern "C" fn lxh_hwcap() -> u64 {
     sys::vdso_hwcap()
@@ -396,13 +346,12 @@ extern "C" {
     fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32;
 }
 
-/// The major of the lx host ABI ([`host_abi`]).
+/// Major of the lx host ABI ([`host_abi`]).
 pub const HOST_ABI_VERSION: u32 = 1;
-/// Its minor: the symbols added since the major.
+/// Minor: symbols added since that major.
 pub const HOST_ABI_MINOR: u32 = 0;
 
-/// The host ABI (`crates/drivers/lx/HOST_ABI`): all a module may import from this
-/// server. Linux symbols come from `LXBASE.KO`'s exports, never from here.
+/// Host ABI (`crates/drivers/lx/HOST_ABI`): every name a module may import from this server. Linux symbols come from `LXBASE.KO`'s exports, not from this table.
 fn host_abi(name: &[u8]) -> Option<u64> {
     Some(match name {
         b"lxh_alloc" => lxh_alloc as extern "C" fn(usize, usize) -> *mut u8 as usize as u64,
@@ -416,8 +365,7 @@ fn host_abi(name: &[u8]) -> Option<u64> {
     })
 }
 
-/// A file from `/fat`, copied into its own mapping (never unmapped, hence
-/// `'static`), so a loaded module can keep borrowing its object bytes.
+/// Copy a `/fat` file into its own mapping and leave it mapped, so a loaded module can keep the bytes as `'static`.
 fn read_static(path: &[u8]) -> Option<&'static [u8]> {
     // SAFETY: `KO` is only touched from this thread, and the LXTEST path
     // that used it before is finished.
@@ -440,9 +388,8 @@ fn read_file(path: &[u8], buf: &mut [u8]) -> Option<usize> {
     Some(n)
 }
 
-/// The counter both sides of the Linux comparison read (riscv `time`, 10 MHz
-/// on QEMU virt; aarch64 `cntvct_el0`), the one `userspace/bench/latbench`
-/// uses. Under `-icount shift=0` one virtual ns is one instruction.
+/// Counter both sides of the Linux comparison read: riscv `time` (10 MHz on QEMU virt), aarch64 `cntvct_el0`. `userspace/bench/latbench` uses the same one.
+/// Under `-icount shift=0` one virtual nanosecond is one instruction.
 fn counter() -> u64 {
     let t: u64;
     #[cfg(target_arch = "riscv64")]
@@ -451,16 +398,14 @@ fn counter() -> u64 {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: reads the virtual counter, readable at EL0 on AzOS.
     unsafe { core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) t, options(nomem, nostack)) };
-    // x86_64: the TSC in the kernel clock's ticks, the conversion the vDSO
-    // publishes (libsys `uptime`, read in ring 3).
+    // x86_64: the TSC already converted to kernel-clock ticks. The vDSO publishes that conversion; libsys `uptime` reads it in ring 3.
     #[cfg(target_arch = "x86_64")]
     { t = sys::uptime() as u64; }
     t
 }
 
-/// Calibration: a loop of exactly 2 x 4,000,000 instructions (decrement and
-/// branch). Under -icount its ticks show what the machine adds around a
-/// running task (timer interrupts, the scheduler, other tasks).
+/// Decrement and branch, 4,000,000 times: 8,000,000 instructions.
+/// Under -icount, ticks past that count are the machine around the task (timer interrupts, the scheduler, other tasks).
 fn calibrate() -> u64 {
     let t0 = counter();
     #[cfg(target_arch = "riscv64")]
@@ -476,8 +421,7 @@ fn calibrate() -> u64 {
 }
 
 fn counter_hz() -> u64 {
-    // riscv64: the `time` CSR's frequency is the device tree's
-    // timebase-frequency, which the kernel publishes in the vDSO.
+    // riscv64: the `time` CSR runs at the device tree's timebase-frequency. The kernel publishes that in the vDSO.
     #[cfg(target_arch = "riscv64")]
     return sys::vdso_timebase_hz();
     #[cfg(target_arch = "aarch64")]
@@ -487,14 +431,12 @@ fn counter_hz() -> u64 {
         unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) f, options(nomem, nostack)) };
         f
     }
-    // x86_64: the kernel clock's rate, which `counter` counts in.
+    // x86_64: the kernel clock's rate. `counter` already counts in that unit.
     #[cfg(target_arch = "x86_64")]
     return sys::vdso_timebase_hz();
 }
 
-/// A Linux module loaded and mapped: the object (for its tables), its
-/// data region (where its relocated `__ksymtab` lives) and the name it was
-/// loaded under, which a later module's `depends=` names.
+/// A loaded module: the object (its tables), the data region (relocated `__ksymtab`), and the name a later `depends=` looks up.
 struct LxModule {
     name: Listed,
     loaded: azos_lx_loader::Loaded<'static>,
@@ -507,7 +449,7 @@ impl LxModule {
     }
 }
 
-/// The volume name a `depends=` entry names (`xz_dec` is `XZ_DEC.KO`).
+/// Volume name for a `depends=` entry. `xz_dec` becomes `XZ_DEC.KO`.
 fn dependency_name(dep: &[u8], out: &mut [u8; NAME_MAX]) -> Option<usize> {
     const EXT: &[u8] = b".KO";
     if dep.is_empty() || dep.len() + EXT.len() > NAME_MAX {
@@ -520,10 +462,8 @@ fn dependency_name(dep: &[u8], out: &mut [u8; NAME_MAX]) -> Option<usize> {
     Some(dep.len() + EXT.len())
 }
 
-/// Read, admit, verify, place, resolve, relocate and map the module `listed`.
-/// An import resolves against the exports of the modules its `depends=` names,
-/// which must be in `loaded`, then the host ABI. Prints one `[LX] module` line
-/// on success, one `FAIL`/`REFUSED` line otherwise.
+/// Imports bind to `depends=` modules already in `loaded`, then to the host ABI.
+/// On success, one `[LX] module` line. On failure, one `FAIL` or `REFUSED` line and `None`.
 fn lx_load(listed: &Listed, loaded: &[Option<LxModule>]) -> Option<LxModule> {
     let name = listed.name();
     let mut path = [0u8; 6 + NAME_MAX];
@@ -542,7 +482,7 @@ fn lx_load(listed: &Listed, loaded: &[Option<LxModule>]) -> Option<LxModule> {
         n += p.len();
     }
     let vermagic = &vm[..n];
-    // Timed from here (the file is in memory, as for Linux `init_module`).
+    // Timing starts here. The file is already in memory, as it is for Linux `init_module`.
     let t0 = counter();
     let Ok(m) = Module::parse(file, Isa::native()) else {
         line(&[b"[LX] module ", name, b" FAIL: not a relocatable object for this ISA"]);
@@ -559,7 +499,6 @@ fn lx_load(listed: &Listed, loaded: &[Option<LxModule>]) -> Option<LxModule> {
         line(&[b"[LX] module ", name, b" FAIL: no room for the regions in the module window"]);
         return None;
     };
-    // The modules this one needs, found among those already loaded.
     let mut needs: [Option<&LxModule>; MAX_DEPS] = [None; MAX_DEPS];
     let mut n_needs = 0;
     for dep in m.modinfo(b"depends").unwrap_or(b"").split(|&c| c == b',').filter(|d| !d.is_empty()) {
@@ -591,8 +530,7 @@ fn lx_load(listed: &Listed, loaded: &[Option<LxModule>]) -> Option<LxModule> {
     // with these lengths, and are never unmapped.
     let text = unsafe { core::slice::from_raw_parts_mut(tb as *mut u8, tl as usize) };
     let data = unsafe { core::slice::from_raw_parts_mut(db as *mut u8, dl as usize) };
-    // First touch of the fresh mappings, timed apart: demand paging is the
-    // kernel's cost, not the loader's.
+    // First touch, timed on its own. Demand paging is the kernel's cost, separate from the loader.
     let t_map0 = counter();
     for pg in text.chunks_mut(PAGE as usize).chain(data.chunks_mut(PAGE as usize)) {
         // SAFETY: a byte inside a mapping this function owns.
@@ -625,9 +563,7 @@ fn lx_load(listed: &Listed, loaded: &[Option<LxModule>]) -> Option<LxModule> {
         line(&[b"[LX] module ", name, b" FAIL: map_x refused, rc ", dec(r as i64, &mut d)]);
         return None;
     }
-    // The module's init (`module_init`, aliased `init_module` by Linux's
-    // headers), as Linux's loader runs it: a non-zero return refuses the
-    // module.
+    // `init_module` is Linux's alias for `module_init`. A non-zero return refuses the module, as the Linux loader does.
     if let Some(init) = loaded.symbol(b"init_module") {
         // SAFETY: the relocated, kernel-verified, read-execute
         // `int init_module(void)` of this module.
@@ -654,9 +590,7 @@ fn lx_load(listed: &Listed, loaded: &[Option<LxModule>]) -> Option<LxModule> {
     Some(LxModule { name: *listed, loaded, data })
 }
 
-/// The plaintext of `XZTEST.XZ`, regenerated here independently of the
-/// build (`tools/build/lx_kbuild/xz_fixture.py` is the other copy): words picked
-/// by xorshift64, each followed by a newline or a space.
+/// Byte length of the `XZTEST.XZ` plaintext. Rebuilt here, apart from the copy in `tools/build/lx_kbuild/xz_fixture.py`: xorshift64 words, each followed by a newline or a space.
 const XZ_PATTERN_SIZE: usize = 49152;
 const XZ_WORDS: [&[u8]; 16] = [b"azos", b"linux", b"module", b"driver", b"server", b"ring", b"three", b"xz",
                                 b"decode", b"stream", b"block", b"page", b"token", b"verify", b"map", b"exec"];
@@ -682,7 +616,7 @@ fn xz_pattern_eq(out: &[u8]) -> bool {
     out.len() == XZ_PATTERN_SIZE
 }
 
-/// `struct xz_buf` (`include/linux/xz.h`, 0BSD).
+/// `struct xz_buf` from `include/linux/xz.h` (0BSD).
 #[repr(C)]
 struct XzBuf {
     input: *const u8,
@@ -695,13 +629,10 @@ struct XzBuf {
 const XZ_SINGLE: u32 = 0;
 const XZ_STREAM_END: u32 = 1;
 
-/// The module the loader self-test (`run`) is about.
+/// The loader self-test in `run` loads this module.
 const TEST_MODULE: &[u8] = b"LXTEST.KO";
 
-/// A module the volume carries that no device justifies when the kernel's list
-/// leaves it out: the server asks the kernel to verify it anyway, as a
-/// compromised server would, and prints the verdict. A kernel that judges by
-/// the admitted devices (Kconfig `LX_MODULE_MAP_PER_ID`) refuses it.
+/// Left off the kernel's list on purpose. The server verifies it anyway, the way a compromised server would, and prints the verdict. Under `LX_MODULE_MAP_PER_ID` the kernel refuses a module no admitted device justifies.
 const UNLISTED_PROBE: &[u8] = b"XZ_DEC.KO";
 
 fn probe_unlisted(list: &[Listed]) {
@@ -716,14 +647,11 @@ fn probe_unlisted(list: &[Listed]) {
     line(&[b"[LXSRV] probe unlisted module ", UNLISTED_PROBE, b": rc ", dec(rc as i64, &mut [0u8; 21])]);
 }
 
-/// The modules `run_linux` loaded, in list order. About 2 KiB a module: a local
-/// of that size overflows the server's stack, so it lives in the server's data.
+/// Modules `run_linux` has loaded, in list order. About 2 KiB each. A local that big overflows the server stack, so the array lives in static data.
 static MODS: sys::Lock<[Option<LxModule>; MAX_LIST]> = sys::Lock::new([const { None }; MAX_LIST]);
 
-/// Load every listed module but the test one, in the kernel's order (what a
-/// module needs comes before it); a module that fails stops the ones that
-/// depend on it and nothing else. Then the decompression test, when the base and
-/// `XZ_DEC.KO` are both up.
+/// Load every listed module except the test one, in kernel order, dependencies already in. A failure stops only modules that depend on it.
+/// Then the decompression test, once the base and `XZ_DEC.KO` are both up.
 fn run_linux(list: &[Listed]) {
     let mut mods = MODS.lock();
     let mut wanted = 0;
@@ -771,7 +699,6 @@ fn xz_selftest(base: &LxModule, xz: &LxModule) {
     };
     let Some(out_at) = mmap_pages(XZ_PATTERN_SIZE as u64 + PAGE) else { return };
     let out_cap = XZ_PATTERN_SIZE + PAGE as usize;
-    // One decode of `src` into the output mapping: (xz_ret, bytes out).
     let decode = |src: &[u8]| -> (u32, usize) {
         let s = init(XZ_SINGLE, 0);
         if s.is_null() {
@@ -785,22 +712,18 @@ fn xz_selftest(base: &LxModule, xz: &LxModule) {
     let t0 = counter();
     let (ret, n) = decode(input);
     let t_decode = counter() - t0;
-    // A second, warm decode: the first one also pays the first-touch page
-    // faults of the output mapping and the allocator's blocks (demand paging);
-    // Linux's vmalloc/kmalloc memory is populated when it is allocated.
+    // Warm decode. The cold one also pays first-touch faults on the output mapping and the allocator's blocks. Linux fills vmalloc and kmalloc when it allocates.
     let t0 = counter();
     let (ret2, n2) = decode(input);
     let t_warm = counter() - t0;
     let warm_ok = ret2 == ret && n2 == n;
-    // The request floor a client pays before any driver work: one trapping
-    // syscall (DOMAIN_UPTIME), 1000 times; Linux's twin is getppid x1000.
+    // Floor a client pays before any driver work: one trapping DOMAIN_UPTIME, 1000 times. Linux's twin is getppid x1000.
     let t1 = counter();
     for _ in 0..1000 {
         sys::uptime_ecall();
     }
     let t_sys = counter() - t1;
-    // crc32_le alone over the decoded 48 KiB: the part of the decode that is
-    // lxbase's, not xz_dec's (lxbench.ko times Linux's the same way).
+    // crc32_le alone over the decoded 48 KiB: the lxbase part of the decode, separate from xz_dec. lxbench.ko times Linux the same way.
     let t_crc = match base.export(b"crc32_le") {
         Some(f) => {
             // SAFETY: lxbase's exported `u32 crc32_le(u32, const void *, size_t)`.
@@ -823,9 +746,7 @@ fn xz_selftest(base: &LxModule, xz: &LxModule) {
     // SAFETY: `out_at` maps `out_cap` bytes; `n <= out_cap` (xz_buf contract).
     let out = unsafe { core::slice::from_raw_parts(out_at as *const u8, n.min(out_cap)) };
     let same = ret == XZ_STREAM_END && xz_pattern_eq(out);
-    // The negative probe: one flipped bit in the middle of the compressed
-    // payload must not decode (the stream's CRC32, computed by LXBASE.KO's
-    // crc32_le, or LZMA2 itself, catches it).
+    // One flipped bit in the middle of the compressed payload has to fail the decode. The stream CRC32 (LXBASE.KO's crc32_le) or LZMA2 itself catches it.
     let bad_ret = match mmap_pages(input.len() as u64) {
         Some(at) => {
             // SAFETY: freshly mapped, `input.len()` bytes.
@@ -836,8 +757,7 @@ fn xz_selftest(base: &LxModule, xz: &LxModule) {
         }
         None => u32::MAX,
     };
-    // A free of a pointer the allocator did not hand out never returns (it is
-    // a fault), so a balanced count is the whole check.
+    // Freeing a pointer the allocator did not hand out faults and never returns. Matching alloc and free counts are the whole check.
     let h = ALLOC.stats();
     let ok = same && warm_ok && (2..=8).contains(&bad_ret) && h.allocs > 0 && h.allocs == h.frees;
     let mut d = [[0u8; 21]; 6];
@@ -889,7 +809,7 @@ fn run(test: &Listed) {
         return;
     };
 
-    // The kernel's verdict on the file bytes. The tamper row keys on this.
+    // The kernel's verdict on these file bytes. The tamper row keys on it.
     let token = sys::module_verify(file, MODULE_NAME);
     if token <= 0 {
         line(&[b"[LXSRV] module LXTEST.KO verify REFUSED by the kernel: rc ", dec(token as i64, &mut d)]);
@@ -912,8 +832,7 @@ fn run(test: &Listed) {
         }
     };
 
-    // Probe 2: more pages than the verified module may make executable. The
-    // token is consumed by the attempt, so verify again for the real call.
+    // Probe 2: more pages than the verified module may make executable. The attempt spends the token, so verify again before the real call.
     let r = sys::module_map_x(token as u64, text_base, text_len + 64 * PAGE);
     line(&[b"[LXSRV] probe oversized range: rc ", dec(r as i64, &mut d)]);
     let oversized_ok = r < 0;
@@ -927,7 +846,7 @@ fn run(test: &Listed) {
         line(&[b"[LXSRV] module LXTEST.KO FAIL: map_x refused, rc ", dec(r as i64, &mut d)]);
         return;
     }
-    // Probe 3: the same token twice.
+    // Probe 3: the same token a second time. It is one-shot.
     let r = sys::module_map_x(token as u64, text_base, text_len);
     line(&[b"[LXSRV] probe token reuse: rc ", dec(r as i64, &mut d)]);
     let reuse_ok = r < 0;

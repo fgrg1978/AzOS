@@ -3,6 +3,10 @@
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 mod bundles;
 mod out;
@@ -23,7 +27,7 @@ use sysplat::SysPlatform;
 
 type Svc = Service<'static, SysPlatform>;
 
-/// A `static`, not a local, so the broker's tables are not on the stack.
+/// Static, so the broker tables stay off the stack.
 static mut SERVICE: Option<Svc> = None;
 
 fn serve_endpoint(svc: &mut Svc) -> ! {
@@ -39,8 +43,8 @@ fn serve_endpoint(svc: &mut Svc) -> ! {
     }
 }
 
-/// Its own function, so its frame is gone when the serving loop, the deepest chain of
-/// the program, runs.
+/// Separate function so this frame is gone before the serve loop, the deepest
+/// chain in the program.
 #[inline(never)]
 fn init() {
     sys::println(b"[infsrv] starting");
@@ -72,7 +76,7 @@ fn init() {
     // SAFETY: this program has one thread; `SERVICE` is touched here and by
     // `serve_endpoint`, which `_start` calls after this returns.
     let svc = unsafe { (*core::ptr::addr_of_mut!(SERVICE)).insert(Service::new(broker, arena, exec, plat, Some(Publisher::new()))) };
-    // Until the first call the arena may be taken back.
+    // Reclaim can take the arena back until the first call.
     svc.plat.blobs_park(false);
 }
 

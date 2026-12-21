@@ -1,25 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `std::net` over the native socket ops (`azos_stdrt::net`): a socket is a
-//! `Cap<Socket>` handle, a call is one `invoke` op, a failure is a negative
-//! native result (no descriptor, no `errno`).
-//!
-//! What is served: `TcpStream` (IPv4; blocking, read and write timeouts,
-//! nonblocking, `shutdown` of the read side and of both), `TcpListener`
-//! (IPv4: bind, a blocking or nonblocking `accept`), `UdpSocket` (IPv4:
-//! bind, connect, send/recv, send_to/recv_from, multicast, the same flags).
-//! Reads and writes that wait are polls with an absolute sleep between looks
-//! (the kernel has no blocking receive), so a timeout is exact to a few ms.
-//!
-//! What is not, and the op the kernel lacks (each answers `Unsupported` naming
-//! it): the peer of an accepted stream (`accept` answers `0.0.0.0:0`; the
-//! accept op returns only the handle), `shutdown(Write)` (no half-close), a
-//! TCP socket's own address (the stack picks the source port and does not say
-//! which), name resolution (no resolver op), IPv6 addresses (the stack has TCP
-//! over IPv6, but the socket ops read a 16-byte `sockaddr_in`; the 28-byte form
-//! is already encoded and the connect call is made, so it works the day the
-//! kernel reads it), UDP over IPv6 (the stack has none), peek (receive dequeues),
-//! TTL, linger and broadcast.
+//! `std::net` over the native socket ops (`azos_stdrt::net`): a socket is a `Cap<Socket>`, a call is one `invoke`, and a failure is a negative result (no descriptor, no `errno`).
+//! Waits are polls with an absolute sleep between looks (no blocking receive), so a timeout is exact to a few ms. The stack has TCP over IPv6, the 28-byte form is already encoded, and the connect call is made, but the ops read a 16-byte `sockaddr_in`, so it works the day the kernel reads that form.
 
 use super::each_addr;
 use crate::fmt;
@@ -63,9 +45,7 @@ impl TcpStream {
         })
     }
 
-    /// The stack's own handshake budget is the bound (the connect op blocks in
-    /// the kernel); a shorter `timeout` cannot cut it. A connect that fails
-    /// after `timeout` is `TimedOut`, not a refusal.
+    /// The stack's handshake budget is the bound (connect blocks in the kernel), so a shorter `timeout` cannot cut it. Failure after `timeout` is `TimedOut`, not a refusal.
     pub fn connect_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
         timeout_ns(Some(timeout))?;
         let start = Instant::now();
@@ -164,8 +144,7 @@ impl TcpStream {
         unsupported()
     }
 
-    /// The stack sends every segment as written (it has no Nagle delay), so
-    /// `nodelay` is always on; turning it off is refused.
+    /// The stack sends every segment as written (no Nagle delay), so `nodelay` is always on. Turning it off is refused.
     pub fn set_nodelay(&self, on: bool) -> io::Result<()> {
         if on {
             Ok(())
@@ -202,21 +181,17 @@ impl fmt::Debug for TcpStream {
     }
 }
 
-/// A TCP listener (IPv4): `NODE_BIND` and `NODE_LISTEN` on a stream socket,
-/// `NODE_ACCEPT` for each connection. `accept` waits for one unless the
-/// listener is nonblocking (`WouldBlock`).
+/// IPv4 listener: `NODE_BIND` and `NODE_LISTEN` on a stream socket, `NODE_ACCEPT` per connection. `accept` waits unless the listener is nonblocking (`WouldBlock`).
 pub struct TcpListener {
     sock: rt::Socket,
     local: SocketAddr,
 }
 
-/// The address `accept` answers for the peer: the op hands back only the new
-/// handle, and the stack has no op that reports a connection's peer.
+/// Peer address `accept` answers. The op returns only the new handle, and nothing reports a connection's peer.
 const PEER_UNKNOWN: SocketAddr = SocketAddr::new(crate::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
 
 impl TcpListener {
-    /// Listen on `addr`'s port (the stack's listener takes every local
-    /// address); port 0 draws one from the ephemeral range.
+    /// Listen on `addr`'s port (the listener takes every local address). Port 0 draws one from the ephemeral range.
     pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<TcpListener> {
         each_addr(addr, |a| {
             if a.is_ipv6() {
@@ -237,8 +212,7 @@ impl TcpListener {
         Ok(self.local)
     }
 
-    /// The stream, and `0.0.0.0:0` for its peer (the accept op does not report
-    /// it; the stream's `peer_addr` says `Unsupported`).
+    /// The stream, and `0.0.0.0:0` for its peer (unreported, so `peer_addr` is `Unsupported`).
     pub fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
         let sock = self.sock.accept().map_err(io_err)?;
         Ok((TcpStream { sock, peer: None }, PEER_UNKNOWN))
@@ -295,9 +269,7 @@ fn udp_v4(a: &SocketAddr) -> io::Result<()> {
 }
 
 impl UdpSocket {
-    /// Bind to `addr`. The stack's UDP bind takes the port and ignores the
-    /// address (a datagram for the port arrives whichever local address it was
-    /// sent to); port 0 draws one from the ephemeral range.
+    /// Bind to `addr`. UDP bind takes the port and ignores the address (a datagram for the port arrives on any local address). Port 0 draws from the ephemeral range.
     pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<UdpSocket> {
         each_addr(addr, |a| {
             udp_v4(a)?;
@@ -313,8 +285,7 @@ impl UdpSocket {
         (*self.peer.lock().unwrap_or_else(|e| e.into_inner())).ok_or(io::Error::from(io::ErrorKind::NotConnected))
     }
 
-    /// The address bound; once connected, with the interface's address in place
-    /// of an unspecified one.
+    /// The address bound. Once connected, an unspecified address is replaced with the interface's.
     pub fn socket_addr(&self) -> io::Result<SocketAddr> {
         let mut a = self.local;
         let connected = self.peer.lock().unwrap_or_else(|e| e.into_inner()).is_some();
@@ -454,9 +425,8 @@ impl fmt::Debug for UdpSocket {
     }
 }
 
-/// No name resolution: the kernel has a resolver (A and AAAA), but no op
-/// carries a query from ring 3, and the DNS server address (from DHCP) is not
-/// published to it. A literal address never gets here (`std` parses it first).
+/// No name resolution. The kernel has a resolver (A and AAAA), but no op carries a query from ring 3, and the DHCP DNS address is not published here.
+/// A literal address never gets here (`std` parses it first).
 pub struct LookupHost(!);
 
 impl Iterator for LookupHost {

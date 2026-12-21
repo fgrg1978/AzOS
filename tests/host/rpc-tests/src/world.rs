@@ -5,6 +5,7 @@
 use azos_abi::cap::CapPerms;
 use azos_abi::error::Status;
 use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, MSG_VERSION};
+use azos_crypto::noise::StaticSecret;
 use azos_idl::{azos_interface, Cap, IdlError, Lent, Transport};
 use azos_rpc::chan::{self, Channel};
 use azos_rpc::wire::{cav, frags_for, get_header, put_header, Asm, Caveat, Header, Kind, CAVEATS_MAX, FRAG_BODY, HEADER_BYTES, HELLO_MAX, ACK_MAC_BYTES, MAC1_BYTES, MAC2_BYTES};
@@ -18,12 +19,11 @@ pub const B: NodeId = 2;
 /// A node no policy lists, holding a key no policy pins.
 pub const C: NodeId = 3;
 
-/// The static private key of node `n` in this world (the test's secrets).
 pub fn sk(n: NodeId) -> [u8; 32] {
     [0x40 + n as u8; 32]
 }
 
-/// Its public key, the `noise_pk` a topology pins for the node.
+/// Public key of node `n`, the `noise_pk` a topology pins for the node.
 pub fn pk(n: NodeId) -> [u8; 32] {
     chan::static_public_key(&sk(n))
 }
@@ -33,11 +33,10 @@ pub fn addr(n: NodeId) -> [u8; 8] {
     [2, 0, 0x1E, 0x14, 10, 0, 2, n as u8]
 }
 
-/// Make the mac1 of the Hello frame `f` (its Noise message, then mac1 and mac2)
-/// as the holder of static key `key` makes it for B.
+/// Write mac1 of Hello frame `f` (Noise message, then mac1 and mac2) as the holder of static key `key` makes it for B.
 pub fn put_mac1(f: &mut [u8], key: &[u8; 32]) {
     let n = f.len() - MAC1_BYTES - MAC2_BYTES;
-    if let Some(pair) = azos_rpc::cookie::pair_key(key, &pk(B)) {
+    if let Some(pair) = azos_rpc::cookie::pair_key(&StaticSecret::new(key), &pk(B)) {
         let m = azos_rpc::cookie::mac1(&pair, &f[..HEADER_BYTES], &f[HEADER_BYTES..n]);
         f[n..n + MAC1_BYTES].copy_from_slice(&m);
     }
@@ -52,10 +51,7 @@ pub fn pk_hex(n: NodeId) -> String {
     pk(n).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A policy from the tests' short form: `peer <class> <node> <64 hex digits>`
-/// and `export <name> <index> <class>` lines, the facts the kernel's tree
-/// gives the server (`topology/peers`, `topology/exports`), added as the
-/// server adds them.
+/// A policy from the tests' short form: `peer <class> <node> <64 hex digits>` and `export <name> <index> <class>` lines, added as the server adds them.
 pub fn policy_of(text: &str) -> Policy {
     let mut p = Policy::NONE;
     for l in text.lines() {
@@ -90,8 +86,6 @@ pub const MS: u64 = 1_000_000;
 
 pub const RW: u16 = CapPerms::RW.bits() as u16;
 
-// ── the interface the far node serves ───────────────────────────────────
-
 /// What a MemObj capability names in the interface.
 pub struct Mem;
 /// What an endpoint capability names in the interface.
@@ -99,19 +93,17 @@ pub struct Ep;
 
 #[azos_interface(id = 0x5250_4301, level = 1)]
 pub trait Probe {
-    /// Same answer however often it runs.
     #[idempotent]
     fn read(&mut self, key: u32) -> u32;
     /// Adds to a counter and answers it: running it twice shows.
     #[at_most_once]
     fn bump(&mut self, by: u32) -> u32;
-    /// An actuation.
     #[once_only]
     #[on_failure(safe_state)]
     fn fire(&mut self, n: u32) -> u32;
     /// Says nothing about being resent.
     fn plain(&mut self, x: u32) -> u32;
-    /// Takes the pages of a memory object; answers their sum.
+    /// Takes the pages of a memory object and answers their sum.
     #[at_most_once]
     fn store(&mut self, blob: Cap<Mem>) -> u32;
     /// Lends a memory object holding `n` bytes of 0x5A.
@@ -121,8 +113,6 @@ pub trait Probe {
     #[idempotent]
     fn give(&mut self, e: Cap<Ep>) -> u32;
 }
-
-// ── a node's host ───────────────────────────────────────────────────────
 
 #[derive(Clone)]
 pub enum Obj {
@@ -164,21 +154,18 @@ pub struct HostState {
     pub eps: HashMap<u32, u32>,
     pub calls: Vec<Seen>,
     pub derives: Vec<(u32, u32, u16, u32, u64)>,
-    /// The caveats of each warrant (`kind`, `argument`): the source's, then the
-    /// derive's, as the kernel keeps them; a `QUOTA` argument is the uses left.
+    /// Caveats of each warrant (`kind`, `argument`): the source's, then the derive's, as the kernel keeps them. A `QUOTA` argument is the uses left.
     pub caveats: HashMap<u32, Vec<(u8, u64)>>,
     pub closed: Vec<u32>,
     pub log: String,
-    /// The service behind the endpoint is dead: the kernel completes a call
-    /// with `PeerDied`.
+    /// The service behind the endpoint is dead: the kernel completes a call with `PeerDied`.
     pub dead: bool,
     /// The next call finds the warrant lapsed (`Refused`) once.
     pub lapse_once: bool,
     pub mem_failures: bool,
     /// `mo_create` succeeds this many more times, then fails.
     pub mem_fail_after: Option<u32>,
-    /// A freed handle number is handed out again, the lowest first: the kernel
-    /// reuses table slots, and a handle closed twice may close another object.
+    /// A freed handle number is handed out again, the lowest first. The kernel reuses table slots, and a handle closed twice may close another object.
     pub recycle: bool,
     base: u32,
     /// This node's static key (`None`: the host holds none).
@@ -187,7 +174,6 @@ pub struct HostState {
     pub ents: u64,
     /// Reads of the static key: one for every key agreement the node runs.
     pub key_reads: u64,
-    /// The entropy pool is dry.
     pub dry: bool,
     node: NodeId,
 }
@@ -217,11 +203,8 @@ impl HostState {
         self.objs.get(&h).is_some_and(|o| o.expiry() == 0 || o.expiry() > self.now())
     }
 
-    /// The kernel's resolve of the warrant `h` for a call (`gate` in
-    /// `crates/core/caps/src/cap.rs`): the call names no op, so an `OP_MASK` is
-    /// never discharged, and a kind with no evaluator (`NODE`, `DECLASSIFY`)
-    /// refuses; a spent `QUOTA` refuses; a use takes one count from each
-    /// `QUOTA`, last.
+    /// The kernel's resolve of warrant `h` for a call that names no op, so an `OP_MASK` is never discharged. `NODE` and `DECLASSIFY` have no evaluator and refuse.
+    /// A spent `QUOTA` refuses. A use takes one count from each `QUOTA`, last.
     pub fn gate(&mut self, h: u32) -> bool {
         let Some(list) = self.caveats.get_mut(&h) else { return true };
         if list.iter().any(|&(k, a)| matches!(k, cav::OP_MASK | cav::NODE | cav::DECLASSIFY) || (k == cav::QUOTA && a == 0)) {
@@ -252,7 +235,6 @@ impl HostState {
         v
     }
 
-    /// Memory objects held.
     pub fn mems(&self) -> Vec<u32> {
         let mut v: Vec<u32> = self.objs.iter().filter(|(_, o)| matches!(o, Obj::Mem { .. })).map(|(k, _)| *k).collect();
         v.sort();
@@ -265,7 +247,6 @@ pub struct FakeHost {
     pub svc: Rc<RefCell<ProbeImpl>>,
 }
 
-/// The real service.
 pub struct ProbeImpl {
     pub st: Rc<RefCell<HostState>>,
     pub counter: u32,
@@ -311,6 +292,8 @@ impl Probe for ProbeImpl {
 }
 
 impl Host for FakeHost {
+    type Dh = StaticSecret;
+
     fn now_ns(&mut self) -> u64 {
         self.st.borrow().now()
     }
@@ -459,10 +442,10 @@ impl Host for FakeHost {
         v.resize(pages * 4096, 0);
         Ok(st.new_mem(v))
     }
-    fn static_key(&mut self) -> Option<[u8; 32]> {
+    fn static_dh(&mut self) -> Option<StaticSecret> {
         let mut st = self.st.borrow_mut();
         st.key_reads += 1;
-        st.sk
+        st.sk.map(|k| StaticSecret::new(&k))
     }
     fn entropy(&mut self, out: &mut [u8; 32]) -> bool {
         let mut st = self.st.borrow_mut();
@@ -476,9 +459,6 @@ impl Host for FakeHost {
     }
 }
 
-// ── the link ────────────────────────────────────────────────────────────
-
-/// What the link does with a frame.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fate {
     Deliver,
@@ -539,8 +519,6 @@ impl Link for MemLink {
     }
 }
 
-// ── the world ───────────────────────────────────────────────────────────
-
 pub type Node = Rpc<FakeHost, MemLink>;
 
 pub struct Side {
@@ -576,11 +554,9 @@ pub fn cfg(node: NodeId, epoch: u32) -> Config {
 
 pub static CATALOG: [Service; 1] = [Service { name: b"probe", id: ProbeIdl::ID, ops: &ProbeIdl::OPS }];
 
-/// A's policy: B is in `fleet`, pinned to B's key.
 pub fn policy_a() -> String {
     peer("fleet", B, B)
 }
-/// B's policy: A is in `fleet`, pinned to A's key; `probe` is exported to the class.
 pub fn policy_b() -> String {
     peer("fleet", A, A) + "export probe 7 fleet\n"
 }
@@ -635,12 +611,10 @@ impl World {
         World::with_cfg(policy_a, policy_b, |_| {})
     }
 
-    /// [`World::with`], with B's settings adjusted by `tweak`.
     pub fn with_cfg(policy_a: &str, policy_b: &str, tweak: impl Fn(&mut Config)) -> World {
         World::with_cfgs(policy_a, policy_b, |_| {}, tweak)
     }
 
-    /// [`World::with`], with A's settings adjusted by `tweak_a` and B's by `tweak_b`.
     pub fn with_cfgs(policy_a: &str, policy_b: &str, tweak_a: impl Fn(&mut Config), tweak_b: impl Fn(&mut Config)) -> World {
         let clock = Rc::new(Cell::new(5_000_000_000));
         let net = Rc::new(RefCell::new(Net {
@@ -693,7 +667,6 @@ impl World {
         self.b.rpc.tick();
     }
 
-    /// Run time forward `ns`, ticking every 10 ms and delivering frames.
     pub fn run_for(&mut self, ns: u64) {
         let mut left = ns;
         while left > 0 {
@@ -705,7 +678,6 @@ impl World {
         }
     }
 
-    /// Bring the session up (A dials).
     pub fn establish(&mut self) {
         for _ in 0..50 {
             self.tick();
@@ -720,8 +692,7 @@ impl World {
         panic!("the session never came up");
     }
 
-    /// A local caller on A calls the proxy endpoint with `msg`: the way the
-    /// server's accept loop drives `begin` and `poll`.
+    /// A local caller on A calls the proxy endpoint with `msg`, the way the server's accept loop drives `begin` and `poll`.
     pub fn call_a(&mut self, msg: &mut MsgDesc) {
         self.pump();
         let mut call = match self.a.rpc.begin(msg, 0x77) {
@@ -746,12 +717,10 @@ impl World {
         panic!("the call never finished");
     }
 
-    /// A MemObj in A's table holding `data`.
     pub fn a_mem(&mut self, data: Vec<u8>) -> u32 {
         self.a.st.borrow_mut().new_mem(data)
     }
 
-    /// Frames of `kind` that `from` sent.
     pub fn sent(&self, from: NodeId, kind: Kind) -> usize {
         self.net.borrow().count(from, kind)
     }
@@ -771,8 +740,7 @@ pub fn probe(w: &RefCell<World>) -> ProbeClient<Via<'_>> {
     ProbeClient::new(Via(w))
 }
 
-/// A request for `op` of the interface with `words` (after the header), built
-/// by hand: for what no stub would send.
+/// A request for `op` of the interface with `words` after the header, built by hand for what no stub would send.
 pub fn raw_req(id: u32, op: u16, words: &[u64]) -> MsgDesc {
     let mut m = MsgDesc { version: MSG_VERSION, n_words: (1 + words.len()) as u8, ..MsgDesc::default() };
     m.words[0] = azos_idl::header(id, 1, op);
@@ -784,13 +752,8 @@ pub fn dup_cap(handle: u32) -> CapDesc {
     CapDesc { handle, mode: azos_abi::ipc_msg::CAP_MODE_MOVE, _pad: 0, rights: 0, expiry_ns: 0 }
 }
 
-// ── a peer that is not an engine ────────────────────────────────────────
-
-/// A node that is a test double, not an engine: it holds a static key and a
-/// channel to B, made with the public handshake and channel API, so a test can
-/// say exactly which frames arrive at B (a request the stub would never send, a
-/// fragment of the wrong size, a Bye) and read the answers. What reaches B is
-/// sealed under keys B really agreed, so B's checks are the ones tested.
+/// A test double, not an engine: a static key and a channel to B from the public handshake, so a test chooses the frames B sees.
+/// What reaches B is sealed under keys B really agreed, so B's checks are the ones tested.
 pub struct Forger {
     pub node: NodeId,
     pub epoch: u32,
@@ -799,10 +762,8 @@ pub struct Forger {
 }
 
 impl Forger {
-    /// Dial B as `node` with the static key `key` (a node's own key is
-    /// [`sk`]), from boot epoch `epoch` with Hello nonce `nonce`, and confirm
-    /// the session with a Ping, as an engine does. `None` when B does not
-    /// answer, or the answer does not verify.
+    /// Dial B as `node` with static key `key` (a node's own key is [`sk`]), from boot epoch `epoch` with Hello nonce `nonce`, and confirm with a Ping.
+    /// `None` when B does not answer, or the answer does not verify.
     pub fn try_dial(w: &mut World, node: NodeId, key: [u8; 32], epoch: u32, nonce: u64) -> Option<Forger> {
         // One key agreement per peer per `rto`: a forger is another try, not the same one.
         w.advance(cfg(B, 1).rto_ns + MS);
@@ -810,7 +771,7 @@ impl Forger {
         let mut eph = [0xE0u8; 32];
         eph[..8].copy_from_slice(&nonce.to_le_bytes());
         let mut hello = [0u8; HELLO_MAX];
-        let (hs, n) = chan::dial(&key, &pk(B), &pro, &eph, &[0u8], &mut hello)?;
+        let (hs, n) = chan::dial(StaticSecret::new(&key), &pk(B), &pro, &eph, &[0u8], &mut hello)?;
         let mut f = vec![0u8; HEADER_BYTES + n + MAC1_BYTES + MAC2_BYTES];
         put_header(&Header::new(Kind::Hello, 0, nonce, node, epoch), &mut f);
         f[HEADER_BYTES..HEADER_BYTES + n].copy_from_slice(&hello[..n]);
@@ -831,20 +792,17 @@ impl Forger {
         Some(me)
     }
 
-    /// [`Forger::try_dial`] as node `node` with its own key, from epoch 9.
     pub fn dial(w: &mut World, node: NodeId) -> Forger {
         Forger::try_dial(w, node, sk(node), 9, 0x1000_0001).expect("B answers a node whose key it pins")
     }
 
-    /// The token a request for interface `iface` carries when this node sends
-    /// it to B: started under the session key, narrowed to B.
+    /// The token a request for interface `iface` carries when this node sends it to B: started under the session key, narrowed to B.
     pub fn token(&self, iface: u32) -> azos_rpc::wire::Token {
         let mut t = azos_rpc::wire::Token::mint(self.chan.mac_key().unwrap(), self.session, self.node, iface);
         t.attenuate(azos_rpc::wire::Caveat::new(azos_rpc::wire::cav::NODE, u64::from(B))).unwrap();
         t
     }
 
-    /// `body` as the message `kind` numbered `seq`, in sealed frames.
     pub fn seal(&mut self, kind: Kind, seq: u64, body: &[u8]) -> Vec<Vec<u8>> {
         let cnt = frags_for(body.len());
         (0..cnt)
@@ -861,14 +819,12 @@ impl Forger {
             .collect()
     }
 
-    /// Deliver `frames` to B.
     pub fn send(&mut self, w: &mut World, frames: &[Vec<u8>]) {
         for f in frames {
             w.b.rpc.on_frame(&mut w.b.asm, &addr(self.node), f);
         }
     }
 
-    /// The next frame B queued for this node, opened.
     pub fn answer(&mut self, w: &mut World) -> Option<(Header, Vec<u8>)> {
         let f = w.net.borrow_mut().q[0].pop_front()?;
         let (h, _) = get_header(&f)?;
@@ -878,7 +834,6 @@ impl Forger {
         Some((h, out))
     }
 
-    /// Send `frames` (a request) and take the first status word of the answer.
     pub fn status(&mut self, w: &mut World, frames: &[Vec<u8>]) -> u64 {
         self.send(w, frames);
         let (h, body) = self.answer(w).expect("an answer");

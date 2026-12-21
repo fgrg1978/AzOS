@@ -8,7 +8,13 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 pub const FIRST_TID: u32 = 10;
 
 pub struct Slot {
-    pub tid: u32,
+    tid: u32,
+}
+
+impl Slot {
+    pub fn tid(&self) -> u32 {
+        self.tid
+    }
 }
 
 /// The TID each slot holds now; 0 until the test moves it from `FIRST_TID + i`.
@@ -33,7 +39,7 @@ pub fn swap_tids(a: usize, b: usize) {
     TIDS[b].store(ta, Ordering::SeqCst);
 }
 
-/// Slots by index, as `TASKS[idx].tid` reads them.
+/// Slots by index, as `TASKS[idx].tid()` reads them.
 pub struct Tasks;
 
 impl core::ops::Index<usize> for Tasks {
@@ -83,6 +89,6 @@ pub mod return_work {
     pub static WORK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 }
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The signal host models delivery without every task lifecycle operation")]
 #[path = "../../../../crates/core/sched/src/signal_state.rs"]
 pub mod signal_state;

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A non-retentive suspend (bit 31 set) wakes at a firmware address with the context gone, and every other test still passes.
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the idle tests exercise suspend policy without invoking firmware")]
 #[path = "../../../../arch/riscv/src/firmware.rs"]
 mod firmware;
 

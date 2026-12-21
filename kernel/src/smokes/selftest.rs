@@ -1,24 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Boot self-tests (Kconfig BOOT_SELFTESTS): the IPC demo, the SMP worker
-//! stress and the RVV bench; and the RVV isolation probe (its own feature).
+//! Boot self-tests (`BOOT_SELFTESTS`), plus the RVV isolation probe under its own feature.
 
 use crate::*;
 
-/// Each worker runs this many iterations.
 #[cfg(feature = "boot-selftests")]
 const WORKER_ITERS: u32 = 2000;
 
-/// IPC demo task: exercises the kernel's own byte pipe (Phase 8).
 #[cfg(feature = "boot-selftests")]
 pub(crate) fn ipc_demo_task(_arg: usize) {
     kprintln!("[IPC] ========================================");
     kprintln!("[IPC]  Phase 8: Pipes");
     kprintln!("[IPC] ========================================");
 
-    // ── 1. Pipes ──────────────────────────────────────────────────────────────
-    // The kernel's own use of the byte pipe: a region with a ring in it, the
-    // ring written and read through the direct map, both ends given up.
     let tid = azos_sched::current_proc_tid();
     let made = azos_ipc::kpipe::create(tid).ok().and_then(|cap| {
         azos_caps::cap_store::get(tid, cap, azos_abi::cap::CapPerms::READ).ok().map(|r| (cap, r))
@@ -63,7 +57,6 @@ pub(crate) fn ipc_demo_task(_arg: usize) {
     kprintln!("[IPC] ========================================");
 }
 
-/// Worker task: runs WORKER_ITERS iterations with voluntary yields, then exits.
 #[cfg(feature = "boot-selftests")]
 pub(crate) fn worker_task(arg: usize) {
     let id = arg;
@@ -81,15 +74,10 @@ pub(crate) fn worker_task(arg: usize) {
 
     kprintln!("[TASK] Worker {} — Completed {} iterations (CPU {})",
         id, WORKER_ITERS, azos_sched::smp::current_cpu_id());
-    // Returns → task_entry_wrapper → task_exit()
 }
 
-/// Phase 11: RVV benchmark task.
-///
-/// Runs scalar vs RVV dot product and matmul benchmarks, then prints cycle counts.
-/// Preemptible like any task: the switch saves a task's vector registers
-/// while it is inside a vector region (`fp::VectorFpAccess`), and the boot
-/// creates this task only once that save is enabled (`init_vector_state`).
+/// Preemptible: the switch saves a task's vector registers while it is inside a vector region (`fp::VectorFpAccess`).
+/// The boot creates this task only once that save is enabled (`init_vector_state`).
 #[cfg(all(target_arch = "riscv64", feature = "rvv", feature = "boot-selftests"))]
 pub(crate) fn rvv_bench_task(_: usize) {
     use azos_arch::fp;
@@ -101,7 +89,6 @@ pub(crate) fn rvv_bench_task(_: usize) {
     kprintln!("[RVV] Vector context save: Phase 12 (implemented).");
     kprintln!();
 
-    // ── Dot product: 256 f32 ────────────────────────────────────────────────
     const N: usize = 256;
     let mut a = [0.0f32; N];
     let mut b = [0.0f32; N];
@@ -118,7 +105,6 @@ pub(crate) fn rvv_bench_task(_: usize) {
     kprintln!("[RVV]   speedup: {}.{}x", sp / 100, sp % 100);
     kprintln!();
 
-    // ── Matmul: 8×8×8 f32 ──────────────────────────────────────────────────
     const MM: usize = 8;
     const KK: usize = 8;
     const NN: usize = 8;
@@ -153,19 +139,8 @@ static RVV_ISO_DONE: [core::sync::atomic::AtomicBool; 2] =
 static RVV_ISO_OK: [core::sync::atomic::AtomicBool; 2] =
     [core::sync::atomic::AtomicBool::new(false), core::sync::atomic::AtomicBool::new(false)];
 
-/// RVV isolation probe task body. `idx` (the task's `arg`, 0 or 1) selects
-/// this task's fill pattern and its slot in `RVV_ISO_DONE`/`RVV_ISO_OK`.
-///
-/// Fills v0-v31 with a pattern byte unique to this task, yields to let the
-/// scheduler run the other probe task (and anything else on hart 0) a few
-/// times — the window in which a wrong VEC_STATES[] index corrupts or
-/// silently drops this task's vector state — then checks the pattern is
-/// still intact. The fill, the yields and the check are inside one
-/// `fp::VectorAccess` region, so each switch must save and restore this
-/// task's Dirty registers. Once both tasks are done, task 0 prints the verdict:
-/// `[RVV] ISOLATION OK` only if BOTH patterns survived, else
-/// `[RVV] ISOLATION FAILED task=N` for each task whose pattern did not
-/// (printed by the task that detected its own corruption).
+/// Fill v0-v31, yield so the other probe (and anything else on hart 0) runs, then check, all inside one `fp::VectorAccess`.
+/// Each switch must save and restore this task's Dirty registers. A wrong VEC_STATES[] index corrupts or drops the pattern in that window.
 #[cfg(all(target_arch = "riscv64", feature = "rvv", feature = "rvv-isolation-probe"))]
 pub(crate) fn rvv_isolation_probe_task(idx: usize) {
     use azos_arch::fp;
@@ -187,10 +162,7 @@ pub(crate) fn rvv_isolation_probe_task(idx: usize) {
         kprintln!("[RVV] ISOLATION FAILED task={}", idx);
     }
 
-    // Wait for the other probe task to finish, then task 0 prints the
-    // combined verdict exactly once. Sleep-polled on the counter with a
-    // ceiling (it was an unbounded yield loop): the 8 yields above are the
-    // switches under test, this is only a wait.
+    // The 8 yields above are the switches under test. This only waits for the other task.
     let both_done = azos_syscall::sleep::wait_until_ms(10_000, 1, || {
         RVV_ISO_DONE[0].load(Ordering::SeqCst) && RVV_ISO_DONE[1].load(Ordering::SeqCst)
     });

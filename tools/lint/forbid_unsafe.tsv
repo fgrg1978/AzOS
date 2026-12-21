@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Baseline of tools/lint/forbid_unsafe_lint.py: the crates with no unsafe and no
+# #![forbid(unsafe_code)] today. No crate joins the list; the guardian of a component adds the
+# attribute to its listed crates when it works there and drops them with
+# `python3 tools/lint/forbid_unsafe_lint.py --update`. (tools/gate/azos_sim cannot until caps'
+# seccomp.rs, included by #[path], has no unsafe; userspace/tests/sdktest has to be tried: the
+# #[azos::test] macro emits a link_section static.)
+tools/gate/azos_sim

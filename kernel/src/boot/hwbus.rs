@@ -1,75 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The hardware bus at boot (Kconfig `HWBUS_AUTOBIND`): enumerate, bind, report.
+//! Boot binds drivers in stages so their dependencies are ready. The GPIO carrying
+//! the e-stop and the watchdog bind before tasks start. The disk binds before
+//! its volume can supply the signed topology. [`reconcile`] then applies the
+//! installed rows to devices admitted under the built-in topology.
 //!
-//! The bus itself is `azos_hwbus` (the logic) held by `azos_drv_bus::hwbus`
-//! (the static instance). This file is what only the kernel can do:
-//!
-//! - **Enumerate**: the device-tree nodes that carry a `compatible` and a
-//!   `reg` (riscv64, aarch64), the populated virtio-mmio windows (every ISA
-//!   with the window), and the PCI/PCIe functions behind the ECAM window (or
-//!   the legacy port pair), each into a `Device` object with a handle that a
-//!   `Device` capability names.
-//! - **Bind** through the driver records (`boot::driver_records`): the name a
-//!   table gave a device ("virtio-blk", "nvme") is a record, whose probe
-//!   brings the driver up on it and whose unbind and power ops are what the
-//!   bus asks later. The drivers no longer scan for their hardware: they are
-//!   asked about the one device the bus found.
-//! - **Report**: one `[HWBUS]` line per outcome, the introspection tree's
-//!   `devices/` (Kconfig INSPECT), and the
-//!   decision "detected, not admitted".
-//!
-//! # Board controllers (VisionFive 2, SpacemiT K1)
-//!
-//! The JH7110's GPIO (the sys pin controller), I2C, PWM, watchdog, DMA
-//! controller and temperature sensor take their register window from the
-//! device-tree node: the driver's record probe maps the node's `reg` and hands
-//! the base to the driver's `attach` (`gpio_attach`, `i2c_attach`, ...), after
-//! the kernel environment's `resources` gave the node its clocks, resets and default
-//! pin state. A tree without a node leaves its driver absent, not failed. The
-//! K1's GPIO (`spacemit,k1-gpio`) and PWM (`spacemit,k1-pwm`, one node per
-//! channel, the channel number being the node's hardware PWM number) bind the
-//! same way. Their `hwbus.ids` rows are `boot`: kernel-driven hardware, bound whatever
-//! the policy or the topology says (the bring-up they had before the bus was
-//! unconditional too). Order, in `kernel_main`: the safety-read ones (`gpio`,
-//! which carries the e-stop line, and `wdt`; [`bind_safety`] raises a
-//! `[SAFETY]` error when either stays absent) bind right after the SoC
-//! frameworks are installed, before any task exists and long before sys-wdt
-//! arms the watchdog; `i2c`, `pwm` and `sfctemp` (and the K1's `pwm` and
-//! `k1-tsensor`) bind with the robot hardware (`install_board_hw`). The microSD
-//! controller (`starfive,jh7110-mmc`, `dw-mshc`) binds in the stage right
-//! before the block device is brought up: [`attach_dwmshc`] reads the node's
-//! interrupt, FIFO depth and `ciu` clock rate and refuses the `non-removable`
-//! eMMC node. Not here: the Ethernet MACs (`starfive,jh7110-dwmac`,
-//! `cdns,macb`, the NIC fronts) bind with the same shape: an id row, a probe
-//! arm that maps `dev.base`/`dev.size` and calls the driver's attach, and the
-//! bus's `resources` before it.
-//!
-//! # Stages
-//!
-//! The drivers depend on each other's order (the entropy device before the PCI
-//! bring-up, the disk before the filesystem is mounted, the NIC after the
-//! scheduler hooks), so [`bind`] takes the drivers one stage wants and leaves
-//! the rest `Detected`; [`settle`] closes the last stage and reports what
-//! nothing named or what the policy did not admit.
-//!
-//! # Rows
-//!
-//! A topology-only image binds what the topology's `[device.*]` rows admit.
-//! The signed topology is read from the volume the disk driver serves, so the
-//! rows the first stages bind under are the built-in topology's
-//! (`BUILTIN_DEVICE_ROWS`); once the topology is installed, [`reconcile`]
-//! runs the decision again under its rows (the signed file's, when there is
-//! one) and brings every device to what they say.
-//!
-//! # Kernel-driven hardware
-//!
-//! Entries marked `boot` in the id files (the console UART, the interrupt
-//! controllers and timers, the PCI host bridge, the firmware framebuffer, the
-//! SoC clock, reset and power controllers) are
-//! hardware the kernel drives outside the bus. They bind to a driver that only
-//! records the fact, so ring 3 can never be handed a window the kernel is
-//! using.
+//! Kernel-driven devices have pinned boot bindings so ring 3 cannot acquire
+//! register windows already in use.
 
 use azos_drv_bus::hwbus::{
     self, Access, Binding, Choice, Device, Event, Pattern, Policy, Records, Row, Rules, Sink, State,
@@ -80,32 +17,18 @@ use core::fmt::Write as _;
 use super::driver_records::{KernelEnv, RECORDS};
 use crate::kprintln;
 
-/// Drivers whose node is hardware the SoC frameworks themselves drive, so the
-/// bus does not ask them for the node's resources again: on the VisionFive 2
-/// the `gpio` driver shares the sys pad controller's window with the pinctrl
-/// framework (`boot::soc`), which owns that node's clock, reset and pin state.
-/// The K1's GPIO is a node of its own (the pad controller is `pinctrl@d401e000`),
-/// so the bus gives it its resources like any other controller's. For the
-/// K1's `gpio` and `pwm` nodes that call is a no-op: their clocks and resets
-/// are the APBC controller's, which has no provider, so the bind skips them as
-/// unmodelled (`azos_soc::bind`) and touches no register; host row
-/// `the_gpio_and_pwm_nodes_bind_with_their_apbc_resources_left_to_the_firmware`
-/// (tests/host/soc-tests) pins it.
+/// On VisionFive 2, pinctrl owns the clocks, reset and pin state of the shared GPIO node.
+/// K1 has a separate GPIO node. Its unmodelled APBC resources stay under firmware control.
 #[cfg(feature = "soc")]
 const NO_RESOURCES: [&str; 1] = ["gpio"];
 
-/// Whether the bus gives `driver`'s node its SoC resources around the bind.
 #[cfg(feature = "soc")]
 pub(super) fn wants_resources(driver: &str) -> bool {
     !super::driver_records::pinned(driver) && !(cfg!(feature = "starfive") && NO_RESOURCES.contains(&driver))
 }
 
-/// Map the register window of a board controller's node and return its base:
-/// the kernel table has no mapping for a window nothing declared before the
-/// bus, so the probe adds it (`Failed` when the mapping record refuses it, a
-/// node without a window is not a controller). A window in the 2 MiB slot of
-/// the vDSO page is refused: the board's fixed windows were checked against it
-/// at build time (`platform.rs`), a tree's are checked here.
+/// Firmware can supply windows absent from the board's build-time checks.
+/// Reject any that share the vDSO's 2 MiB slot.
 // arch-only: the Raspberry Pi mailbox and PM block (aarch64) are the only callers that are neither a vf2 nor a K1.
 #[cfg(any(
     feature = "starfive",
@@ -122,7 +45,6 @@ pub(super) fn map_window(dev: &Device) -> Result<usize, hwbus::ProbeError> {
     map_reg(dev, dev.base, dev.size)
 }
 
-/// Map one register window of `dev` (`base`, `size`): see [`map_window`].
 // arch-only: as `map_window`.
 #[cfg(any(
     feature = "starfive",
@@ -151,12 +73,7 @@ fn map_reg(dev: &Device, base: u64, size: u64) -> Result<usize, hwbus::ProbeErro
     Ok(base)
 }
 
-/// The `nth` enabled device the firmware's tree names with `pattern`
-/// (`dt:<compatible>`): how a driver brought up outside the bus's stages (the
-/// Ethernet MAC, the UART bridge, the SPI master, the display, the SD hosts)
-/// finds its node's window and lines. The bus's record when it holds the node;
-/// else the tree itself, read again (a bus that filled up before the node, or
-/// refused its window, still leaves the driver its hardware).
+/// Fall back to the firmware tree when the bus filled up or refused the node's window.
 #[cfg(any(feature = "starfive", feature = "spacemit"))]
 pub(crate) fn dt_device(pattern: &str, nth: usize) -> Option<Device> {
     let p = Pattern::parse(pattern)?;
@@ -550,12 +467,12 @@ pub(super) fn attach_wdt(dev: &Device) -> Result<(), hwbus::ProbeError> {
     }
     #[cfg(feature = "wdt-sbsa")]
     if dev.compatible().any(|c| c == "arm,sbsa-gwdt") {
-        use azos_wdt::wdt_sbsa::FRAME_BYTES;
+        use azos_wdt::wdt_sbsa::SBSA_FRAME_MIN_BYTES;
         let Some((rbase, rsize)) = dev.reg2 else {
             azos_records::kerr!("[WDT] {}: arm,sbsa-gwdt without a refresh frame (second reg)", dev.name.as_str());
             return Err(hwbus::ProbeError::Failed);
         };
-        if dev.size < FRAME_BYTES || rsize < FRAME_BYTES {
+        if dev.size < SBSA_FRAME_MIN_BYTES || rsize < SBSA_FRAME_MIN_BYTES {
             return Err(hwbus::ProbeError::Failed);
         }
         let (ctrl, refresh) = (map_window(dev)?, map_reg(dev, rbase, rsize)?);
@@ -603,19 +520,9 @@ pub(crate) fn attach_sp5100(vendor: u16, device: u16, revision: u8) -> Result<()
     }
 }
 
-/// The VisionFive 2's microSD controller: the facts of its device-tree node
-/// (`interrupts`, `fifo-depth`, the rate of the `ciu` clock the bus has just
-/// enabled, `non-removable`), then the mapped window, to the driver. The eMMC
-/// (`mmc0`, `non-removable`) is refused: it needs an init sequence (CMD1,
-/// EXT_CSD) the SD driver does not have.
-///
-/// The `ciu` rate is the clock framework's when it models the clock. The
-/// JH7110 provider's table has no SDIO clock yet (`soc/src/jh7110/clk.rs`), so
-/// the fallback is the rate the tree assigns the clock (`assigned-clock-rates`:
-/// 50 MHz on both SDIO nodes of `jh7110-common.dtsi`), which the bootloader
-/// applied when it read the kernel from this very card. A rate neither can
-/// answer fails the bind rather than guess a constant, since the card clock is
-/// divided from it.
+/// The SD driver lacks the eMMC initialization sequence, so refuse non-removable nodes.
+/// The card clock is divided from ciu. If the clock framework lacks a rate, use the
+/// rate the firmware assigned at boot. An unknown rate must fail the bind.
 #[cfg(feature = "starfive")]
 pub(super) fn attach_dwmshc(dev: &Device) -> Result<(), hwbus::ProbeError> {
     use azos_drv_block::dwmshc;
@@ -627,9 +534,6 @@ pub(super) fn attach_dwmshc(dev: &Device) -> Result<(), hwbus::ProbeError> {
         let live = soc.clocks.get(fdt, n, azos_soc::consumer::Sel::Name("ciu")).ok().and_then(|c| soc.clocks.rate(c).ok());
         (fdt.prop(n, "non-removable").is_some(), cell("fifo-depth"), live.or_else(|| tree_clock_rate(fdt, n, azos_soc::consumer::Sel::Name("ciu"))))
     });
-    // Without the SoC frameworks (Kconfig SOC_FRAMEWORKS, on by default for
-    // this board) there is no tree to read the facts from.
-    // The node is still required (no node: no such driver), only not read.
     #[cfg(not(feature = "soc"))]
     let _ = node;
     #[cfg(not(feature = "soc"))]
@@ -657,7 +561,6 @@ pub(super) fn attach_dwmshc(dev: &Device) -> Result<(), hwbus::ProbeError> {
 /// what the tree says about its input pins (`describe_gpio_keys`).
 #[cfg(any(feature = "starfive", feature = "spacemit"))]
 pub(super) fn attach_gpio(dev: &Device) -> Result<(), hwbus::ProbeError> {
-    // With both driver sets, the node's `compatible` says whose controller it is.
     #[cfg(all(feature = "starfive", feature = "spacemit"))]
     let attach = if dev.compatible().any(|c| c == "spacemit,k1-gpio") {
         azos_drv_gpio::gpio::spacemit_k1::gpio_attach
@@ -724,7 +627,6 @@ fn describe_gpio_keys(node: u32) {
     }
 }
 
-/// The bus number of the controller at `base`.
 #[cfg(all(feature = "spacemit", feature = "soc"))]
 fn i2c_bus_at(base: u64) -> Option<u8> {
     if base == 0 {
@@ -870,7 +772,6 @@ fn bus_code(d: &Device) -> u64 {
     }
 }
 
-/// The `[HWBUS]` lines and the decision records.
 struct Console;
 
 impl Sink for Console {
@@ -935,8 +836,6 @@ impl core::fmt::Display for BindingName<'_> {
     }
 }
 
-// ── Rules ───────────────────────────────────────────────────────────────
-
 const MAX_ROWS: usize = azos_topology::MAX_DEVICE_ROWS;
 
 /// The rows in force, padded: the installed topology's, or the built-in
@@ -969,7 +868,6 @@ fn current_rows() -> ([Row<'static>; MAX_ROWS], usize) {
     (out, n)
 }
 
-/// Run `f` with the rules in force.
 fn with_rules<R>(f: impl FnOnce(&Rules<'_>) -> R) -> R {
     let (rows, n) = current_rows();
     let rules = Rules::new(NATIVE, &rows[..n], Policy::BUILD);
@@ -979,8 +877,6 @@ fn with_rules<R>(f: impl FnOnce(&Rules<'_>) -> R) -> R {
     let rules = rules.with_foreign(azos_lx_ids::LINUX, cfg!(feature = "lx-server-per-device"));
     f(&rules)
 }
-
-// ── Enumeration ─────────────────────────────────────────────────────────
 
 fn add(dev: Device) {
     let _ = hwbus::Locked.add(dev, &mut Console);
@@ -1024,7 +920,7 @@ pub(crate) fn note_firmware_virtio(dtb_ptr: usize) {
     }
 }
 
-/// Mark the RAM and the kernel image as ranges no device window may overlap.
+/// Mark the RAM and the kernel image as ranges no device window may overlap, and how ring 3 maps windows.
 fn protect_memory_windows() {
     use azos_drv_bus::hwbus::WindowRefusal;
     // SAFETY: linker symbols; only their addresses are taken.
@@ -1033,16 +929,28 @@ fn protect_memory_windows() {
          azos_mm::addr::virt_to_phys(&crate::_kernel_end as *const u8 as usize))
     };
     let (ram, ram_len) = azos_mm::pmm::managed_range();
+    let fail_closed = super::dma::fail_closed();
     let ok = hwbus::with(|b| {
-        b.protect(start as u64, end.saturating_sub(start) as u64, WindowRefusal::KernelImage)
-            & b.protect(ram as u64, ram_len as u64, WindowRefusal::Ram)
+        b.set_user_pages(azos_arch::PAGE_SIZE as u64, super::dma::ring3_unconfined());
+        b.set_confinement(super::dma::device_confinable);
+        b.set_group_peers(super::dma::same_group);
+        let ok = b.protect(start as u64, end.saturating_sub(start) as u64, WindowRefusal::KernelImage)
+            & b.protect(ram as u64, ram_len as u64, WindowRefusal::Ram);
+        if !ok && fail_closed {
+            b.refuse_every_window();
+        }
+        ok
     });
-    if !ok {
-        azos_records::kwarn!("[HWBUS] the protected-range table is full: a device window is not checked against RAM");
+    match (ok, fail_closed) {
+        (true, _) => {}
+        (false, true) => azos_records::kerr!(
+            "[HWBUS] the protected-range table is full: every device window is refused to ring 3 (DEVICE_FAIL_CLOSED)"),
+        (false, false) => {
+            azos_records::kwarn!("[HWBUS] the protected-range table is full: a device window is not checked against RAM")
+        }
     }
 }
 
-/// Say which device windows ring 3 is refused, and why.
 fn report_refused_windows() {
     let mut n = 0;
     while let Some((name, base, size, why)) = hwbus::with(|b| {
@@ -1108,14 +1016,12 @@ pub(crate) fn enumerate_firmware(dtb_ptr: usize) {
     }
     #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64")))]
     let _ = dtb_ptr;
-    report_refused_windows();
 
     #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
     {
         use azos_drv_virtio::virtio::{
             probe, VirtioDev, VIRTIO_MMIO_BASE, VIRTIO_MMIO_COUNT, VIRTIO_MMIO_STRIDE,
         };
-        // A tree that names no virtio-mmio node has no such window to read.
         let slots = if virtio_mmio_windows_exist() { VIRTIO_MMIO_COUNT } else { 0 };
         for slot in 0..slots {
             let base = VIRTIO_MMIO_BASE + slot * VIRTIO_MMIO_STRIDE;
@@ -1152,8 +1058,7 @@ pub(crate) fn enumerate_firmware(dtb_ptr: usize) {
         }
     }
 
-    // The kernel's own hardware among them is bound now: it was brought up
-    // before this point.
+    report_refused_windows();
     run_stage(&super::driver_records::pinned, KernelEnv::plain());
 }
 
@@ -1206,14 +1111,20 @@ pub(crate) fn driver_of(f: &azos_pci::FunctionInfo) -> Option<&'static str> {
         device_id: f.device,
         class: f.class,
     });
-    match hwbus::natural(&d, NATIVE, &[]) {
+    match hwbus::natural(&d, &Rules::new(NATIVE, &[], Policy::BUILD)) {
         Some(Choice::Native(n)) => Some(n),
         _ => None,
     }
 }
 
-/// Did a driver take PCI function `f`?
-#[cfg(all(feature = "pci", any(feature = "iommu-riscv", feature = "iommu-smmuv3", feature = "iommu-vtd", feature = "iommu-amdvi")))]
+/// `None` when no native driver matches `f`, else whether its driver declared (`dma` in `hwbus.ids`) that it maps all its DMA.
+#[cfg(any(feature = "iommu-riscv", feature = "iommu-smmuv3", feature = "iommu-vtd", feature = "iommu-amdvi"))]
+pub(crate) fn dma_of(f: &azos_pci::FunctionInfo) -> Option<bool> {
+    let name = driver_of(f)?;
+    hwbus::DRIVERS.iter().find(|d| d.name == name).map(|d| d.dma)
+}
+
+#[cfg(feature = "pci")]
 pub(crate) fn pci_bound(f: &azos_pci::FunctionInfo) -> bool {
     hwbus::with(|b| {
         b.iter().any(|(_, s)| {
@@ -1241,12 +1152,10 @@ pub(crate) fn function_for<'a>(
 pub(crate) fn window_for(driver: &str) -> Option<(u64, u64)> {
     hwbus::with(|bus| {
         bus.iter()
-            .find(|(_, s)| matches!(hwbus::natural(&s.dev, NATIVE, &[]), Some(Choice::Native(n)) if n == driver))
+            .find(|(_, s)| matches!(hwbus::natural(&s.dev, &Rules::new(NATIVE, &[], Policy::BUILD)), Some(Choice::Native(n)) if n == driver))
             .map(|(_, s)| (s.dev.base, s.dev.size))
     })
 }
-
-// ── Binding ─────────────────────────────────────────────────────────────
 
 fn run_stage(accept: &dyn Fn(&str) -> bool, mut env: KernelEnv<'_>) {
     let mut kd = Records { records: &RECORDS, env: &mut env };
@@ -1262,16 +1171,9 @@ pub(crate) fn bind(drivers: &[&str]) {
     run_stage(&|n| drivers.contains(&n), KernelEnv::plain());
 }
 
-/// The board's safety-read stage: bind the GPIO that carries the e-stop line
-/// and the watchdog, then say loudly when either is missing, whether the tree
-/// has no such node, the bind failed (the window could not be mapped, the
-/// resources were refused) or another node already took the driver. Not a
-/// refused boot: a bench board without a robot is legitimate, but the line
-/// names what it is running without, and `[HW]` repeats it later.
+/// Report missing e-stop GPIO or watchdog hardware. Bench boards may boot without them.
 pub(crate) fn bind_safety() {
     bind(&["gpio", "wdt", "pm-wdt"]);
-    // The K1 has no watchdog node in its tree (`wdt_has_hardware()` is false
-    // there), so the second line is the truth at every K1 boot.
     #[cfg(any(feature = "starfive", feature = "spacemit"))]
     {
         if !azos_drv_gpio::gpio::gpio_has_hardware() {
@@ -1303,7 +1205,6 @@ pub(crate) fn settle(later: &[&str]) {
             !matches!(v, Verdict::Bind(Choice::Native(n)) if later.contains(n))
         })
     });
-    // Only the last stage closes the book.
     if !later.is_empty() {
         return;
     }
@@ -1417,11 +1318,7 @@ pub(crate) fn unbind_rebind(h: hwbus::Handle, driver: &str) -> Result<(), hwbus:
     if hwbus::Locked.rebind(h, driver, &mut kd, &mut Console) { Ok(()) } else { Err(hwbus::UnbindError::NotBound) }
 }
 
-// The board's GPIO controller and the soft expander serve the one `Gpio`
-// interface: the capability the topology stamps for `gpio.1.9` drives the
-// expander's pin 9 and leaves the board's pin 9 as it was, while `gpio.9`
-// still answers for the board's. The expander's unbind makes its capability
-// answer NO_RESOURCE; its rebind gives it the same number back.
+// The controller number in a GPIO badge distinguishes the expander's pins from the board's.
 //
 // Canary: the kernel feature `gpio-badge-canary` (a badge is stamped without
 // its controller): the expander's capability lands on the board's pin.
@@ -1482,9 +1379,6 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── The introspection tree: devices/ ────────────────────────────────────
-
-/// A device's `state` word.
 #[cfg(feature = "inspect")]
 fn state_name(s: State) -> &'static str {
     match s {
@@ -1554,10 +1448,7 @@ pub(crate) fn inspect_build(
         size: u64,
         irq: u32,
     }
-    // One device at a time: copied out under the bus lock (a short hold),
-    // built after, its nodes stored straight into the table. A copy of every
-    // device and of the table, the way this was written first, put
-    // HWBUS_MAX_DEVICES of each on the stack: 41 KiB on fleet.
+    // Copy one device per lock acquisition to keep a full bus table off the kernel stack.
     TREE.lock_irqsave().fill(None);
     let dir = b.dir(root, "devices")?;
     let mut n = 0;

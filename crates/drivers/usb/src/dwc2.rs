@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Synopsys DWC2 host (`USB_DWC2`), polled, buffer DMA only (`GHWCFG2.OTG_ARCH`).
-//! The DMA engine moves whole packets: a partial IN packet uses the channel bounce page, or a long packet writes past the buffer (babble).
-//! An unmapped tail ([`Memory::cpu_of`]), a buffer not 4-byte aligned, or one above 4 GiB is [`Error::Bounce`].
-//! Splits, isochronous and descriptor DMA are refused.
+//! Synopsys DWC2 host (`USB_DWC2`). Polled. Buffer DMA only (`GHWCFG2.OTG_ARCH`).
+//! The DMA engine moves whole packets. A short IN uses the channel bounce page, or the extra bytes write past the buffer (babble).
+//! An unmapped tail ([`Memory::cpu_of`]), a buffer that is not 4-byte aligned, or one above 4 GiB is [`Error::Bounce`].
+//! Splits, isochronous, and descriptor DMA are refused.
 
 use core::mem::MaybeUninit;
 use core::ptr::addr_of_mut;
@@ -15,7 +15,7 @@ use crate::xhci::trb::cc;
 use crate::xhci::{Done, EpSpec, Error, HcEvent, Owner, PortStatus, Speed, TdKind, TdSpec};
 use crate::{MAX_DEVICES, MAX_PIPES};
 
-/// DWC2 register offsets (databook; Linux `drivers/usb/dwc2/hw.h` uses the same names).
+/// Register offsets from the databook. Linux `drivers/usb/dwc2/hw.h` uses these names.
 pub mod regs {
     pub const GOTGCTL: usize = 0x000;
     pub const GAHBCFG: usize = 0x008;
@@ -46,14 +46,14 @@ pub mod regs {
     pub const HCTSIZ: usize = 0x10;
     pub const HCDMA: usize = 0x14;
 
-    /// `GSNPSID`: "OT" and the core's major version (2.xx, 3.xx, 4.xx).
+    /// `GSNPSID`: ASCII "OT" plus the core major (2.xx, 3.xx, 4.xx).
     pub const SNPSID_MASK: u32 = 0xffff_f000;
     pub const SNPSID_OT2: u32 = 0x4f54_2000;
     pub const SNPSID_OT3: u32 = 0x4f54_3000;
     pub const SNPSID_OT4: u32 = 0x4f54_4000;
 
     pub const GAHBCFG_GLBLINTRMSK: u32 = 1 << 0;
-    /// Burst length INCR4 (field bits 4:1).
+    /// Bits 4:1. The value 3 is an INCR4 burst.
     pub const GAHBCFG_HBSTLEN_INCR4: u32 = 3 << 1;
     pub const GAHBCFG_DMAEN: u32 = 1 << 5;
 
@@ -63,7 +63,7 @@ pub mod regs {
     pub const GRSTCTL_CSFTRST: u32 = 1 << 0;
     pub const GRSTCTL_RXFFLSH: u32 = 1 << 4;
     pub const GRSTCTL_TXFFLSH: u32 = 1 << 5;
-    /// TXFNUM = 0x10: every transmit FIFO.
+    /// TXFNUM 0x10 flushes every transmit FIFO.
     pub const GRSTCTL_TXFNUM_ALL: u32 = 0x10 << 6;
     pub const GRSTCTL_AHBIDLE: u32 = 1 << 31;
 
@@ -72,13 +72,13 @@ pub mod regs {
     pub const GINTSTS_HCHINT: u32 = 1 << 25;
     pub const GINTSTS_DISCONNINT: u32 = 1 << 29;
 
-    /// `GHWCFG2.OTG_ARCH` (bits 4:3): 2 = internal DMA.
+    /// `GHWCFG2.OTG_ARCH`, bits 4:3. 2 is internal DMA.
     pub const HWCFG2_ARCH_SHIFT: u32 = 3;
     pub const HWCFG2_ARCH_INTERNAL_DMA: u32 = 2;
-    /// `GHWCFG2.NUM_HOST_CHAN` (bits 17:14): channels - 1.
+    /// `GHWCFG2.NUM_HOST_CHAN`, bits 17:14. The field is the channel count minus one.
     pub const HWCFG2_NUM_HOST_CHAN_SHIFT: u32 = 14;
 
-    /// `HCFG.FSLSPCLKSEL` (bits 1:0): 0 = the 30/60 MHz clock of a high-speed PHY.
+    /// `HCFG.FSLSPCLKSEL`, bits 1:0. 0 is the 30/60 MHz clock of a high-speed PHY.
     pub const HCFG_FSLSPCLKSEL_MASK: u32 = 3;
     pub const HCFG_FSLSSUPP: u32 = 1 << 2;
 
@@ -95,7 +95,7 @@ pub mod regs {
     pub const HPRT_SPD_HIGH: u32 = 0;
     pub const HPRT_SPD_FULL: u32 = 1;
     pub const HPRT_SPD_LOW: u32 = 2;
-    /// Write-1-to-clear (ENA disables the port): never written back as read.
+    /// Write-1-to-clear. ENA turns the port off, so never write this mask back as read.
     pub const HPRT_W1C: u32 = HPRT_CONNDET | HPRT_ENA | HPRT_ENCHNG | HPRT_OVRCURRCHNG;
 
     pub const HCCHAR_MPS_MASK: u32 = 0x7ff;
@@ -139,35 +139,35 @@ pub mod regs {
 
 use regs::*;
 
-/// Smallest register window that holds the channels and `PCGCCTL`.
+/// Smallest window that still covers the channels and `PCGCCTL`.
 pub const MIN_WINDOW: u64 = PCGCCTL as u64 + 4;
 
-/// True unless `dr_mode` is `peripheral`. A missing property means `otg`, and these boards wire the core as a host.
+/// Host unless `dr_mode` is `peripheral`. A missing property is `otg` in the binding, and these boards wire the core as a host.
 pub fn may_host(dr_mode: Option<&[u8]>) -> bool {
     !dr_mode.is_some_and(|v| v == b"peripheral\0" || v == b"peripheral")
 }
 
-/// Host channels the driver drives at most (the core has 1 to 16).
+/// Channels this driver will use. The core has between 1 and 16.
 pub const MAX_CHANNELS: usize = 16;
-/// One control endpoint per slot, then one per pipe (same index scheme as xHCI).
+/// One control endpoint per slot, then one per pipe. Same indexes as xHCI.
 pub const MAX_EPS: usize = MAX_DEVICES + MAX_PIPES;
 pub const MAX_TDS: usize = crate::xhci::controller::MAX_TDS;
 const EVENT_QUEUE: usize = 128;
 const CORE_PAGES: usize = 2;
-/// Bytes per channel in the setup page: an 8-byte packet, 64 apart so no two share a cache line.
+/// Setup-page stride per channel. The packet is 8 bytes; 64 keeps two channels off one cache line.
 const SETUP_SLOT: usize = 64;
 
-/// Root port reset (USB 2.0 7.1.7.5, TDRSTR for a root port).
+/// Root-port reset length. USB 2.0 7.1.7.5, TDRSTR.
 const PORT_RESET_US: u64 = 50_000;
 const RESET_TIMEOUT_US: u64 = 100_000;
 const MODE_TIMEOUT_US: u64 = 110_000;
 const HALT_TIMEOUT_US: u64 = 10_000;
 const ADDRESS_TIMEOUT_US: u64 = 1_000_000;
-/// Transaction errors in a row before a descriptor fails.
+/// Transaction errors in a row, then the descriptor fails.
 const MAX_ERRORS: u8 = 3;
-/// A non-periodic transfer the core gave back NAKed is tried again after this.
+/// How long to wait before retrying a non-periodic transfer the core NAKed.
 const NAK_RETRY_US: u64 = 125;
-/// FIFO sizes in 32-bit words (RX, non-periodic TX, periodic TX): Linux's BCM2835 sizes, when the RAM holds them.
+/// FIFO depths in 32-bit words: RX, non-periodic TX, periodic TX. Linux's BCM2835 sizes, when the RAM holds them.
 const FIFO_RX: u32 = 774;
 const FIFO_NPTX: u32 = 256;
 const FIFO_PTX: u32 = 512;
@@ -181,7 +181,7 @@ enum Stage {
     Setup,
     Data,
     Status,
-    /// A bulk or interrupt descriptor's data.
+    /// Bulk or interrupt data, not a control stage.
     Xfer,
 }
 
@@ -190,7 +190,7 @@ struct Td {
     owner: Owner,
     tag: u32,
     kind: TdKind,
-    /// The driver's own SET_ADDRESS: its completion is not an event.
+    /// The driver's own SET_ADDRESS. Its completion is not an event.
     internal: bool,
 }
 
@@ -203,12 +203,12 @@ struct Ep {
     dci: u8,
     num: u8,
     dir_in: bool,
-    /// `HCCHAR.EPTYPE`.
+    /// `HCCHAR` endpoint type.
     ty: u32,
     mps: u16,
-    /// Service interval of an interrupt endpoint, us.
+    /// Interrupt polling period, microseconds. Zero on other types.
     period_us: u64,
-    /// The data toggle the next data packet carries (0: DATA0, 1: DATA1).
+    /// Next data toggle. 0 is DATA0, 1 is DATA1, which is not the PID field's encoding.
     toggle: u8,
     halted: bool,
     tds: [Td; MAX_TDS],
@@ -217,7 +217,7 @@ struct Ep {
     stage: Stage,
     done: u32,
     chan: u8,
-    /// Not before this time (a periodic endpoint's next interval, a NAK retry).
+    /// Do not run before this: the next interrupt slot, or a NAK retry.
     due_us: u64,
     errors: u8,
 }
@@ -263,9 +263,9 @@ struct Chan {
     dir_in: bool,
     len: u32,
     pkts: u32,
-    /// Bytes this run owes the descriptor (an IN `len` is whole packets and may be more).
+    /// Bytes of this run that belong to the descriptor. An IN length is whole packets and can be larger.
     want: u32,
-    /// An IN run into the bounce page, copied to `dest` when it completes.
+    /// This IN landed in the bounce page. Copy it to `dest` on completion.
     bounce: bool,
     dest: u64,
 }
@@ -275,7 +275,7 @@ const CHAN_FREE: Chan = Chan { ep: NO_EP, dir_in: false, len: 0, pkts: 0, want: 
 #[derive(Clone, Copy)]
 struct SlotInfo {
     used: bool,
-    /// The USB address the device answers at (0 until SET_ADDRESS).
+    /// Address the device answers at. Stays 0 until SET_ADDRESS completes.
     addr: u8,
     speed: Speed,
 }
@@ -288,10 +288,10 @@ pub struct Dwc2<R: Regs, M: Memory, C: Clock> {
     clock: C,
     mask: u64,
     nchan: u8,
-    /// Most bytes and packets one channel run can be given.
+    /// Most bytes, and most packets, one channel run can be given.
     max_xfer: u32,
     max_pkts: u32,
-    /// Setup page, one bounce page per channel, then the core's pages.
+    /// Layout: setup page, one bounce page per channel, then the core's pages.
     region: DmaBuf,
     core_taken: u8,
     slots: [SlotInfo; MAX_DEVICES],
@@ -301,20 +301,20 @@ pub struct Dwc2<R: Regs, M: Memory, C: Clock> {
     ev_head: usize,
     ev_count: usize,
     lost_events: u32,
-    /// The end of a port reset in flight.
+    /// When to clear a reset that is still asserted.
     reset_until: Option<u64>,
-    /// Soft change bits: a reset ended, a disconnect was seen.
+    /// Software latch: the reset ended. `disconnected` latches a disconnect the same way.
     reset_changed: bool,
     disconnected: bool,
-    /// The change bits last reported as an event.
+    /// Change bits already handed out as an event.
     reported: u32,
-    /// The completion code of the driver's own SET_ADDRESS.
+    /// Completion code of the internal SET_ADDRESS, once it finishes.
     internal_done: Option<u8>,
     dead: bool,
 }
 
 impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
-    /// Reset the core, force host mode, and power the port. `dma_mask` is capped at 4 GiB.
+    /// Reset the core, force host mode, and power the port. `dma_mask` stops at 4 GiB.
     pub fn new(regs: R, mem: M, clock: C, dma_mask: u64) -> Result<Self, Error> {
         let mut slot = MaybeUninit::<Self>::uninit();
         Self::init(&mut slot, regs, mem, clock, dma_mask)?;
@@ -322,7 +322,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         Ok(unsafe { slot.assume_init() })
     }
 
-    /// [`Dwc2::new`] in place, so the tables never sit on the caller's stack. On `Err` the slot is not initialized.
+    /// [`Dwc2::new`], written in place so the tables stay off the caller's stack. `Err` leaves the slot uninitialized.
     pub fn init<'a>(slot: &'a mut MaybeUninit<Self>, regs: R, mem: M, clock: C, dma_mask: u64) -> Result<&'a mut Self, Error> {
         let id = regs.read32(GSNPSID) & SNPSID_MASK;
         if !matches!(id, SNPSID_OT2 | SNPSID_OT3 | SNPSID_OT4) {
@@ -401,19 +401,19 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
 
     fn start(&mut self, fifo_words: u32) -> Result<(), Error> {
         self.wr(GAHBCFG, self.rd(GAHBCFG) & !GAHBCFG_GLBLINTRMSK);
-        // Core soft reset, with the AHB master idle on both sides of it.
+        // Soft-reset the core only while the AHB master is idle, before and after.
         self.wait(GRSTCTL, GRSTCTL_AHBIDLE, GRSTCTL_AHBIDLE, RESET_TIMEOUT_US)?;
         self.wr(GRSTCTL, self.rd(GRSTCTL) | GRSTCTL_CSFTRST);
         self.wait(GRSTCTL, GRSTCTL_CSFTRST, 0, RESET_TIMEOUT_US)?;
         self.wait(GRSTCTL, GRSTCTL_AHBIDLE, GRSTCTL_AHBIDLE, RESET_TIMEOUT_US)?;
-        // Host mode, whatever the ID pin says.
+        // Force host mode over the ID pin.
         let u = self.rd(GUSBCFG);
         self.wr(GUSBCFG, (u & !GUSBCFG_FORCEDEVMODE) | GUSBCFG_FORCEHOSTMODE);
         self.wait(GINTSTS, GINTSTS_CURMOD_HOST, GINTSTS_CURMOD_HOST, MODE_TIMEOUT_US)?;
         self.wr(PCGCCTL, 0);
-        // A high-speed PHY clocks full and low speed too (FSLSPCLKSEL 30/60 MHz).
+        // A high-speed PHY also clocks full and low speed. FSLSPCLKSEL stays at 30/60 MHz.
         self.wr(HCFG, self.rd(HCFG) & !(HCFG_FSLSPCLKSEL_MASK | HCFG_FSLSSUPP));
-        // Linux's BCM2835 FIFO sizes when the RAM holds them, else half.
+        // BCM2835 FIFO sizes when the RAM holds them. Otherwise half, a quarter, and the rest.
         let (rx, np, pt) = if fifo_words >= FIFO_RX + FIFO_NPTX + FIFO_PTX {
             (FIFO_RX, FIFO_NPTX, FIFO_PTX)
         } else {
@@ -476,7 +476,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
     pub fn mem(&self) -> &M {
         &self.mem
     }
-    /// One page of the region for the core's control or hub buffer.
+    /// One page from the region, for the core's control or hub buffer.
     pub fn take_page(&mut self) -> Option<DmaBuf> {
         if self.core_taken as usize == CORE_PAGES {
             return None;
@@ -508,7 +508,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         e
     }
 
-    /// End a port reset whose time is up: clear reset, the port enables, and it counts as a change.
+    /// Clear a reset whose time is up. The port enables itself, and that counts as a change.
     fn port_tick(&mut self) {
         let Some(until) = self.reset_until else { return };
         if self.clock.now_us() < until {
@@ -520,7 +520,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         self.reset_changed = true;
     }
 
-    /// `HPRT0` as the PORTSC bits the core reads.
+    /// `HPRT0` mapped onto the PORTSC bits the core reads.
     pub fn port_status(&mut self, port: u8) -> PortStatus {
         if port != 1 {
             return PortStatus(0);
@@ -590,7 +590,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         self.reported &= !changes;
     }
 
-    /// Start a port reset. It ends [`PORT_RESET_US`] later, on a later look at the port.
+    /// Assert port reset. It drops [`PORT_RESET_US`] later, the next time the port is read.
     pub fn port_reset(&mut self, port: u8) {
         if port != 1 {
             return;
@@ -607,7 +607,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         Ok(slot as usize - 1)
     }
 
-    /// A free slot: the USB address its device will be given.
+    /// A free slot. Its number is the USB address the device will be given.
     pub fn enable_slot(&mut self) -> Result<u8, Error> {
         if self.dead {
             return Err(Error::Dead);
@@ -617,7 +617,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         Ok(i as u8 + 1)
     }
 
-    /// SET_ADDRESS to address 0, waited for. A full- or low-speed device behind a high-speed hub needs splits and is refused.
+    /// SET_ADDRESS while the device is still at address 0, and wait for it. Full or low speed behind a high-speed hub needs splits, so it is refused.
     pub fn address_device(&mut self, slot: u8, params: SlotParams, ep0_mps: u16) -> Result<(), Error> {
         let si = self.slot_ix(slot)?;
         let speed = Speed::from_psiv(params.speed_psiv).ok_or(Error::Invalid)?;
@@ -659,7 +659,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         Ok(())
     }
 
-    /// A hub is just a device here: transaction-translator fields matter only to splits.
+    /// A hub is an ordinary device here. Translator fields matter only for splits.
     pub fn update_slot(&mut self, slot: u8, _params: SlotParams) -> Result<(), Error> {
         self.slot_ix(slot).map(|_| ())
     }
@@ -670,7 +670,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         Ok(())
     }
 
-    /// Add bulk or interrupt endpoints. Isochronous is [`Error::Invalid`].
+    /// Add bulk or interrupt endpoints. Isochronous comes back as [`Error::Invalid`].
     pub fn configure_endpoints(&mut self, slot: u8, specs: &[EpSpec]) -> Result<(), Error> {
         self.slot_ix(slot)?;
         for s in specs {
@@ -696,7 +696,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
                 dir_in,
                 ty,
                 mps: s.mps,
-                // xHCI's interval field: 2^interval * 125 us at every speed.
+                // xHCI interval: `2^interval` microframes of 125 us, at every speed.
                 period_us: if ty == EPTYPE_INTR { 125u64 << s.interval.min(15) } else { 0 },
                 ..Ep::FREE
             };
@@ -704,7 +704,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         Ok(())
     }
 
-    /// Drop endpoints by DCI; descriptors still queued complete as stopped.
+    /// Drop endpoints by DCI. Descriptors still queued complete as stopped.
     pub fn drop_endpoints(&mut self, slot: u8, dcis: u32) -> Result<(), Error> {
         self.slot_ix(slot)?;
         for ix in MAX_DEVICES..MAX_EPS {
@@ -717,7 +717,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         Ok(())
     }
 
-    /// Forget a slot: queued descriptors complete as stopped and the address is free.
+    /// Drop the slot. Queued descriptors complete as stopped, and the address is free.
     pub fn disable_slot(&mut self, slot: u8) -> Result<(), Error> {
         let si = self.slot_ix(slot)?;
         for ix in 0..MAX_EPS {
@@ -734,7 +734,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         self.eps.get(ep as usize).is_some_and(|e| e.halted)
     }
 
-    /// Queue one descriptor on `ep`. It starts when a channel is free.
+    /// Queue one descriptor on `ep`. It runs once a channel is free.
     pub fn queue_td(&mut self, ep: u16, spec: TdSpec) -> Result<(), Error> {
         if self.dead {
             return Err(Error::Dead);
@@ -759,7 +759,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
             if buf & 3 != 0 {
                 return Err(Error::Bounce);
             }
-            // The partial last packet of an IN goes through the bounce page.
+            // A short final IN packet is received through the bounce page.
             let tail = len % self.eps[ix].mps as u32;
             if dir_in && tail != 0 && self.mem.cpu_of(buf + (len - tail) as u64, tail as usize).is_none() {
                 return Err(Error::Bounce);
@@ -780,8 +780,8 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         Ok(())
     }
 
-    /// Descriptors still queued complete as stopped, and the host toggle restarts at DATA0.
-    /// The device's toggle restarts when the class driver clears the halt.
+    /// Queued descriptors complete as stopped, and the host toggle returns to DATA0.
+    /// The device's toggle moves when the class driver clears the halt.
     pub fn recover_halted(&mut self) -> usize {
         let mut n = 0;
         for ix in 0..MAX_EPS {
@@ -816,7 +816,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         }
     }
 
-    /// Latched dead until reboot: nothing it started is known to have stopped.
+    /// Stay dead until reboot. Nothing this controller started is known to have stopped.
     fn die(&mut self) {
         self.dead = true;
         // Canary: the buffers of a channel that never halted are freed.
@@ -825,7 +825,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         }
     }
 
-    /// A channel that will not halt may still write. This core has no reset, so it dies and nothing completes.
+    /// A channel that will not halt may still write. This core has no reset, so it is marked dead and nothing completes.
     fn end_tds(&mut self, ix: usize, code: u8) {
         let ch = self.eps[ix].chan;
         if ch != NO_CHAN {
@@ -871,7 +871,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
             self.disconnected = true;
         }
         if g & GINTSTS_CURMOD_HOST == 0 {
-            // The core left host mode (ID-pin flip): nothing the driver started can finish.
+            // The core left host mode (an ID-pin flip). Transfers already started cannot finish.
             self.die();
             return;
         }
@@ -931,18 +931,18 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
                 (dir_in, pid, buf + e.done as u64, len as u32 - e.done, EPTYPE_CONTROL)
             }
             (Stage::Status, TdKind::Control { len, dir_in, .. }) => {
-                // The other way from the data stage (IN when there is none).
+                // Status runs opposite the data stage, or IN when there was no data.
                 let s = self.setup_page().sub(ch * SETUP_SLOT, SETUP_SLOT);
                 (len == 0 || !dir_in, PID_DATA1, s.bus(), 0, EPTYPE_CONTROL)
             }
             (_, TdKind::Data { buf, len, dir_in }) => (dir_in, toggle_pid(e.toggle), buf + e.done as u64, len - e.done, e.ty),
             _ => {
-                // A descriptor in a stage it cannot be in: finish it as a TRB error.
+                // This stage cannot carry this descriptor. Finish it as a TRB error.
                 self.finish(ix, cc::TRB_ERROR, 0);
                 return;
             }
         };
-        // Whole packets direct; the partial last one of an IN to the bounce page.
+        // Whole packets go to the buffer. A short IN tail goes to the bounce page.
         let chunk_max = (self.max_xfer / mps * mps).min(self.max_pkts * mps).max(mps);
         let (prog, pkts, bounce) = if dir_in && len > 0 {
             let whole = len / mps * mps;
@@ -974,7 +974,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         if s.speed == Speed::Low {
             hcchar |= HCCHAR_LSPDDEV;
         }
-        // A periodic transaction goes in the (micro)frame ODDFRM names: the next one.
+        // A periodic transaction is aimed at the frame ODDFRM names, which is the next one.
         if ty == EPTYPE_INTR && self.rd(HFNUM) & 1 == 0 {
             hcchar |= HCCHAR_ODDFRM;
         }
@@ -1008,7 +1008,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
             let left = (tsiz >> HCTSIZ_PKTCNT_SHIFT) & HCTSIZ_PKTCNT_MASK;
             if int & HCINT_XFERCOMPL != 0 { c.len } else { (c.pkts.saturating_sub(left) * mps).min(c.len) }
         };
-        // The toggle the endpoint is at now: what the core left in the PID.
+        // The core leaves the next PID in HCTSIZ. That is the endpoint's toggle.
         // Canary: the toggle is never read back (every packet DATA0).
         if self.eps[ix].stage != Stage::Setup && !cfg!(feature = "canary-dwc2-toggle") {
             self.eps[ix].toggle = if (tsiz >> HCTSIZ_PID_SHIFT) & 3 == PID_DATA0 { 0 } else { 1 };
@@ -1033,7 +1033,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
                     Some(dst) => {
                         // SAFETY: `cpu_of` names `n` writable bytes at `dst`, the buffer the descriptor was queued with.
                         unsafe { core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, n) };
-                        // The CPU wrote this for a reader that drops stale lines: clean them to memory.
+                        // The reader drops stale lines, so these bytes have to reach memory.
                         self.mem.to_device(dst, n);
                     }
                     None => got = 0,
@@ -1058,7 +1058,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
             self.eps[ix].halted = true;
             return;
         }
-        // Bytes moved before the halt count: an OUT's acknowledged packets, an IN's received bytes.
+        // Credit what moved before the halt: acknowledged OUT packets, or IN bytes received.
         if !c.bounce && matches!(self.eps[ix].stage, Stage::Data | Stage::Xfer) {
             self.eps[ix].done += moved.min(c.want);
         }
@@ -1072,7 +1072,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
             self.eps[ix].due_us = now + self.eps[ix].period_us.max(NAK_RETRY_US);
             return;
         }
-        // A NAK, or a halt the driver asked for: nothing to report; retry at the next interval.
+        // A NAK, or a halt we asked for, is not a completion. Retry at the next interval.
         self.eps[ix].due_us = now + if self.eps[ix].periodic() { self.eps[ix].period_us } else { NAK_RETRY_US };
     }
 
@@ -1109,7 +1109,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
                 return;
             }
         }
-        // The next stage (or chunk) right away, on the same channel.
+        // Keep this channel and start the next stage, or the next chunk, now.
         self.chans[ch].ep = ix as u16;
         self.eps[ix].chan = ch as u8;
         self.run(ix, ch);
@@ -1135,7 +1135,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
     }
 }
 
-/// `HPRT0` safe to write back: write-1-to-clear bits and the enable bit dropped.
+/// `HPRT0` bits safe to write back. Write-1-to-clear and the enable bit are removed.
 fn hprt_keep(h: u32) -> u32 {
     // Canary: written back as read, which disables the port.
     if cfg!(feature = "canary-dwc2-hprt-w1c") {

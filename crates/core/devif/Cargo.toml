@@ -33,19 +33,19 @@ call-deadline-handoff-canary = []
 # Canary: a call with no deadline waits on a timer, not on the direct hand-off (the host test `no_deadline_takes_handoff` goes red).
 call-wait-always-timed-canary = []
 # Canary: a client that joins a call posted and not yet taken does not wake the
-# call task (`a_client_that_joins_a_posted_call_wakes_the_task` goes red).
+# call task (`joining_posted_call_wakes_task` goes red).
 call-slot-joiner-canary = []
 # Canary: a joiner is answered at the deadline of the client that posted the
-# call, not its own (`a_joiner_waits_to_its_own_deadline` goes red).
+# call, not its own (`joiner_waits_own_deadline` goes red).
 call-slot-joiner-cut-canary = []
 # Canary: a call made through the call task carries no deadline, so it lends nothing to the server.
 call-deadline-canary = []
 # Canary: `call_slot::composes` lets a slot both share its answer and lend
-# capabilities (`a_slot_that_shares_cannot_lend_capabilities` goes red).
+# capabilities (`sharing_slot_cannot_lend_caps` goes red).
 call-slot-share-lends-canary = []
 # Canary: a slot that lends nothing still hands an answer's capabilities to its
-# waiters (`a_sharing_slot_hands_no_capability_to_any_joiner` goes red).
+# waiters (`sharing_slot_hands_joiner_nothing` goes red).
 call-slot-share-caps-canary = []
 # Canary: the capabilities of an answer a client left unread are not given back
-# to close (`a_call_task_stuck_past_the_deadline_still_lets_closes_go` goes red).
+# to close (`stuck_task_still_lets_closes` goes red).
 call-close-held-canary = []

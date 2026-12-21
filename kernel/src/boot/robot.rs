@@ -4,34 +4,7 @@
 
 use crate::*;
 
-/// Robot payload + drivers + sensor bring-up (Phase 10 + Phase E1-O):
-/// payload abstraction (E04), `robot_init()`, motor PID, the Phase H driver
-/// set (CAN, PM), and the full sensor suite (IMU/baro/
-/// GPS/rangefinders/CSI camera/WiFi/ESC/RC).
-///
-/// NEW shared behaviour on aarch64 (kernel-main-merge task, owner-authorized
-/// in the merge brief): riscv64's `kernel_main` always ran this; aarch64's
-/// never called any of it, so a ring-3 process there saw the whole payload/
-/// motor/sensor subsystem as absent regardless of what the (QEMU-simulated)
-/// hardware could answer — same "nothing called it here" gap class already
-/// documented by `install_board_hw`/`install_topology`/`install_sched_hooks`.
-/// None of the drivers called below (`payload`, `robot`, `motor_pid`, `spi`,
-/// `can`, `pm`, `imu`, `baro`, `gps`, `rangefinder`, `csi`,
-/// `esc`, `rc`) branch on `target_arch` in their own crates — the
-/// same "simulated in QEMU on both ISAs" property `install_board_hw`'s own
-/// doc establishes for GPIO/PWM/I2C — so this compiles and behaves
-/// identically on both targets; the `#[cfg(feature = "spacemit")]`/`#[cfg(any(
-/// feature = "starfive", feature = "spacemit"))]` blocks stay feature-gated, unrelated
-/// to `target_arch`.
-///
-/// **Call only after `install_board_hw()` and after network bring-up**
-/// (`install_net_config`/`install_net`/`net_init`) — the SPI/CAN/DMA/USB/PM
-/// block assumes the network stack is already up; that
-/// was already true on riscv64's existing call order and the unified
-/// `kernel_main` keeps net before this helper on BOTH ISAs so the comment
-/// stays true everywhere it is compiled (see the merge's ordering-decisions
-/// note #4 — aarch64's pre-merge order called this before net, for no
-/// stated reason).
+/// Payload, drivers, and sensors. Call only after `install_board_hw` and network bring-up.
 #[inline(always)]
 pub(crate) fn install_robot_payload_and_sensors(dtb_ptr: usize) {
     #[cfg(feature = "use-robot")]
@@ -44,7 +17,6 @@ pub(crate) fn install_robot_payload_and_sensors(dtb_ptr: usize) {
     kprintln!("========================================");
     kprintln!();
 
-    // E04: Payload abstraction — spray, gripper, camera trigger
     #[cfg(feature = "use-robot")]
     azos_behavior::payload::payload_init();
     #[cfg(feature = "use-robot")]
@@ -58,8 +30,6 @@ pub(crate) fn install_robot_payload_and_sensors(dtb_ptr: usize) {
     #[cfg(feature = "use-robot")]
     azos_drv_actuator::motor_pid::motor_pid_init();
 
-    // Phase H: additional drivers. The SPI masters bound from the tree
-    // (`bring_up_devices`, `install_board_hw`).
     #[cfg(feature = "can-mcp2515")]
     super::can::probe_mcp2515(dtb_ptr);
     #[cfg(not(feature = "can-mcp2515"))]
@@ -68,11 +38,7 @@ pub(crate) fn install_robot_payload_and_sensors(dtb_ptr: usize) {
 
     kprintln!();
 
-    // ---- Phase 11: RISC-V Vector Extension (RVV 1.0) ----
-    //
-    // Only compiled when --features rvv is passed (QEMU with -cpu rv64,v=true).
-    // VisionFive 2 (SiFive U74) has no V extension — QEMU emulation only.
-
+    // RISC-V V is QEMU-only. VisionFive 2 (SiFive U74) has no V extension.
     #[cfg(feature = "rvv")]
     {
         kprintln!("========================================");
@@ -87,8 +53,6 @@ pub(crate) fn install_robot_payload_and_sensors(dtb_ptr: usize) {
         kprintln!("========================================");
         kprintln!();
     }
-
-    // ---- Phase E1+E2+G1+G2+H1+I1: Sensors + AHRS ----
 
     #[cfg(feature = "use-robot")]
     kprintln!("========================================");
@@ -126,15 +90,13 @@ pub(crate) fn install_robot_payload_and_sensors(dtb_ptr: usize) {
     #[cfg(feature = "use-robot")]
     azos_baro::baro_init(0, azos_baro::BMP280_ADDR);
     #[cfg(feature = "use-robot")]
-    azos_gps::gps_init(1, 9600); // UART1, 9600 baud (standard GPS)
+    azos_gps::gps_init(1, 9600);
 
-    // Phase M: rangefinder sensors (proximity).
     #[cfg(feature = "use-robot")]
-    let _ = azos_drv_sensor::rangefinder::us_init(4);   // 4 ultrasonic (front/right/rear/left)
+    let _ = azos_drv_sensor::rangefinder::us_init(4);
     #[cfg(feature = "use-robot")]
-    let _ = azos_drv_sensor::rangefinder::tof_init(2);  // 2 ToF (down + forward)
+    let _ = azos_drv_sensor::rangefinder::tof_init(2);
 
-    // Phase M2: MIPI CSI-2 camera (simulated on QEMU).
     #[cfg(feature = "use-robot")]
     azos_drv_sensor::csi::csi_init(
         azos_drv_sensor::csi::DEFAULT_WIDTH,
@@ -143,21 +105,8 @@ pub(crate) fn install_robot_payload_and_sensors(dtb_ptr: usize) {
     );
 
     #[cfg(feature = "use-robot")]
-    azos_robot_drivers::esc::esc_init(4); // 4 ESC channels (QuadX)
-    // The RC mode is chosen BY TARGET, not hardcoded.
-    //
-    // This line read `RcMode::Simulated` for every target, so a VisionFive 2
-    // build came up with the receiver marked ready, failsafe cleared and fixed
-    // neutral sticks — `rc_age` never grows, and the whole link-loss failsafe
-    // chain (disarm / RTL) can never fire on the machine it exists to protect.
-    // The variant is now `cfg`'d out of existence on board targets, so this
-    // does not compile there; `RcMode::Sbus` fails CLOSED (not ready, held in
-    // failsafe, `rc_read` returns `None`) until the SBUS byte source
-    // (`rc_feed_byte`, called by the board's UART receive interrupt) decodes
-    // a frame. Loud and useless beats quiet and fabricated.
-    //
-    // Compiled only with Kconfig `RC_INPUT` (feature `rc-input`); the
-    // receiver's say in the safety path is crates/domains/robot/safety-core/src/enforce.rs.
+    azos_robot_drivers::esc::esc_init(4);
+    // `RcMode::Sbus` stays in failsafe (`rc_read` returns `None`) until `rc_feed_byte` decodes a frame. Simulated would look ready and link-loss would never fire.
     #[cfg(all(feature = "rc-input", not(any(feature = "starfive", feature = "spacemit", feature = "rpi5"))))]
     azos_robot_drivers::rc::rc_init(azos_robot_drivers::rc::RcMode::Simulated);
     #[cfg(all(feature = "rc-input", any(feature = "starfive", feature = "spacemit", feature = "rpi5")))]
@@ -165,14 +114,9 @@ pub(crate) fn install_robot_payload_and_sensors(dtb_ptr: usize) {
     kprintln!();
 }
 
-/// `kernel_main`'s Phases 17 and G1: the robot banner (a robot image), the
-/// robot hardware, a board's PCF8563, the payload and sensors, the camera's
-/// capture task, and the behavior engine's banner; the two install calls run
-/// on every image. Inlined, as every boot phase (see `boot`'s module doc).
+/// Robot bring-up. `install_board_hw` and the payload install run on every image.
 #[inline(always)]
 pub(crate) fn bring_up_robot(dtb_ptr: usize) {
-    // ---- Phase 17: Robot Physical Integration ----
-
     #[cfg(feature = "use-robot")]
     kprintln!("========================================");
     #[cfg(feature = "use-robot")]
@@ -191,25 +135,15 @@ pub(crate) fn bring_up_robot(dtb_ptr: usize) {
     #[cfg(feature = "use-robot")]
     kprintln!();
 
-    // Shared with aarch64's kernel_main — see `install_board_hw`'s own doc
-    // for why `robot_init()` (inside the next helper) stays a separate call
-    // rather than living inside `install_board_hw` itself (this ISA's own
-    // `payload_init` interleave).
     install_board_hw();
     // A board's PCF8563 needs the I2C controllers `install_board_hw` brought up.
     #[cfg(feature = "rtc-pcf8563")]
     boot::rtc::install_i2c();
-    // Payload + drivers + full sensor suite — see
-    // `install_robot_payload_and_sensors`'s own doc for the merge-task
-    // finding (this was riscv64-only; now shared) and the ordering
-    // constraint (must follow network bring-up).
     install_robot_payload_and_sensors(dtb_ptr);
-    // On a robot image, the camera's capture task.
     #[cfg(feature = "use-robot")]
     camera_capture_init();
 
-    // The behaviour engine is ring 3's (COMPCLI.ELF): it chooses, the kernel
-    // enforces (the robot enforcer, the effect loops, the gate).
+    // The behaviour engine is ring 3 (COMPCLI.ELF). It chooses. The kernel enforces.
     #[cfg(feature = "use-robot")]
     kprintln!("[BEHAVIOR] engine in ring 3; L0 (safety) enforced in the kernel");
 }

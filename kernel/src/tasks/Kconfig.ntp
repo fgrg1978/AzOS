@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# kernel/src/tasks/Kconfig.ntp — NTP client and server
+
+config NTP_CLIENT
+    bool "SNTP client task: keep the wall clock steered from a time server"
+    default y
+    help
+      Starts the kernel's `net-clients` task (kernel/src/tasks/net_clients.rs),
+      which asks a time server for the time and hands each answer to the clock
+      discipline (azos_syscall::clock, source NTP): the first one sets a clock
+      nobody set, later ones are slewed in or, past the discipline's
+      thresholds, stepped or refused. The server is the address a DHCP lease
+      names in option 42, or else the one NTP_SERVER names. Off: nothing asks
+      for the time and the wall clock is the RTC's, or a PTP daemon's.
+
+      Cost when set: one task (with its own stack) that sleeps between
+      exchanges, and one UDP request every NTP_INTERVAL_S. The same on
+      riscv64, aarch64 and x86_64.
+
+config NTP_SERVER
+    string "Time server: a name or a dotted-quad IPv4 address (empty: only a lease names one)"
+    default "time.cloudflare.com"
+    help
+      A name is resolved through the stack's resolver (the DHCP-given DNS
+      server, else 8.8.8.8) before each exchange (the resolver keeps an answer
+      five minutes), so a pool or an anycast name that moves is followed. A
+      dotted quad is used as it is. A server named by a DHCP lease (option 42)
+      replaces this one for as long as the lease says. Empty: no request is
+      sent until a lease names a server. At most 48 characters (the Net
+      interface's name limit).
+
+      The default is a public anycast service, so a build that boots on a
+      network with a route out starts talking to it; set the empty string for
+      an isolated deployment, or the address of your own server.
+
+config NTP_INTERVAL_S
+    int "Seconds between time exchanges once synchronised"
+    range 64 86400
+    default 1024
+    help
+      The poll period of the NTP client task. RFC 4330 §10 asks a client not
+      to poll faster than every 15 s, and a public server not faster than 64;
+      the clock discipline estimates the counter's frequency error from
+      samples this far apart, so a longer period gives it a longer baseline and
+      a slower correction of a drifting oscillator. A failed exchange is retried
+      after 16 s, doubling up to this period.
+
+      Cost: none in RAM; one 48-byte request per period.

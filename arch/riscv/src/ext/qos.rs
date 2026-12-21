@@ -2,19 +2,19 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Partition allocation and time protection on riscv64 (`azos_arch_api::qos`).
 //!
-//! The tag is Ssqosid's RCID ([`super::ssqosid`]); what apportions by it is a
-//! CBQRI capacity controller (Kconfig `RV_CBQRI`, RISC-V CBQRI 1.0): the
-//! device tree's `riscv,cbqri-capacity` nodes. Each gets the plan's slice of
-//! its first 64 capacity blocks per RCID: `cc_block_mask` (0x20) holds the
-//! mask, `cc_alloc_ctl` (0x18) commits it with `CONFIG_LIMIT` for each access
-//! type (0 data, 1 code; a controller without code/data split refuses access
-//! type 1, which is not an error), `BUSY` (bit 39) clears when done and
-//! `STATUS` (38:32) 1 is success. The number of RCIDs a controller holds is
-//! its node's `riscv,cbqri-rcid` count; without one it holds what the tag can
-//! carry.
+//! Ssqosid's RCID ([`super::ssqosid`]) is the tag. CBQRI capacity controllers
+//! apportion by it (Kconfig `RV_CBQRI`, RISC-V CBQRI 1.0): the
+//! `riscv,cbqri-capacity` nodes. Each RCID gets the plan's slice of the
+//! controller's first 64 capacity blocks. `cc_block_mask` (0x20) holds the
+//! mask. `cc_alloc_ctl` (0x18) commits it with `CONFIG_LIMIT` for each access
+//! type (0 data, 1 code). A controller with no code/data split refuses access
+//! type 1, and that refusal is not an error. `BUSY` (bit 39) clears when the
+//! request finishes. `STATUS` (bits 38:32) is 1 on success. How many RCIDs a
+//! controller holds is its `riscv,cbqri-rcid` count. With that property
+//! missing, it holds as many ids as the tag can carry.
 //!
-//! RISC-V architects no branch-predictor or L1 flush, so time protection
-//! here is the partition alone: [`caps`] is empty.
+//! RISC-V has no architected branch-predictor or L1 flush. Time protection
+//! is the partition alone, so [`caps`] is empty.
 
 use azos_arch_api::qos::{self, Regs};
 
@@ -30,23 +30,23 @@ pub const AT_DATA: u64 = 0;
 pub const AT_CODE: u64 = 1;
 const STATUS_SUCCESS: u64 = 1;
 const BUSY: u64 = 1 << 39;
-/// Polls of `BUSY` before a request counts as failed.
+/// Give up on `BUSY` after this many polls.
 const BUSY_POLLS: usize = 100_000;
 
-/// NCBLKS from `cc_capabilities`.
+/// Bits 23:8 of `cc_capabilities` (NCBLKS).
 pub const fn ncblks(caps: u64) -> u16 {
     ((caps >> 8) & 0xFFFF) as u16
 }
 
-/// The `cc_alloc_ctl` word of a request.
+/// OP, AT, and RCID packed for `cc_alloc_ctl`.
 pub const fn alloc_word(op: u64, at: u64, rcid: u16) -> u64 {
     (op & 0x1F) | (at & 0x7) << 5 | ((rcid as u64) & 0xFFF) << 8
 }
 
-/// Commit `mask` as RCID `rcid`'s capacity on the controller `r` of
-/// `ncblks` blocks: every block word written (the ones past the first zero),
-/// then `CONFIG_LIMIT` for data and for code. `false` when the data request
-/// failed or never finished.
+/// Install `mask` as RCID `rcid`'s capacity (`ncblks` blocks on `r`).
+/// Words after the first mask word are written as zero, then `CONFIG_LIMIT`
+/// runs for data and for code. `false` if the data request fails or never
+/// finishes. A code refusal is ignored.
 pub fn configure(r: &impl Regs, ncblks: u16, rcid: u16, mask: u64) -> bool {
     let words = mask_words(ncblks);
     for at in [AT_DATA, AT_CODE] {
@@ -70,8 +70,8 @@ pub fn configure(r: &impl Regs, ncblks: u16, rcid: u16, mask: u64) -> bool {
     true
 }
 
-/// Program every recorded controller with the plan. `false` when one refused
-/// a request: then `ctl` is invalidated and nothing counts as isolated.
+/// Program every recorded controller from `plan`. A refusal invalidates
+/// `ctl` and returns `false`: nothing from the call counts as isolated.
 pub fn apply_plan(ctl: &qos::MmioControllers, plan: &qos::Plan) -> bool {
     if plan.is_empty() {
         return true;
@@ -82,7 +82,7 @@ pub fn apply_plan(ctl: &qos::MmioControllers, plan: &qos::Plan) -> bool {
         let r = unsafe { qos::Mapped::new(base, size) };
         let w = width.min(64) as u8;
         plan.for_each(|id, rank, count| {
-            // An RCID past the controller's has no limit to set: not isolated, not an error.
+            // An RCID this controller cannot name has no limit to set: not isolated, not an error.
             if id <= max_id {
                 ok &= qos::cbm(w, rank, count).is_some_and(|m| configure(&r, width, id, m));
             }
@@ -97,7 +97,7 @@ pub fn apply_plan(ctl: &qos::MmioControllers, plan: &qos::Plan) -> bool {
 /// The controllers the boot recorded (`kernel/src/boot/qos.rs`).
 pub static CONTROLLERS: qos::MmioControllers = qos::MmioControllers::new();
 
-/// What stands behind the tag on this boot.
+/// Capacity controller this boot can program for the partition tag.
 pub fn controller() -> qos::Controller {
     let tag_max = super::ssqosid::max_partition();
     let (cbm_width, ids) = if azos_arch_api::isa::riscv64::CBQRI.allowed() { CONTROLLERS.common() } else { (0, 0) };
@@ -125,7 +125,7 @@ fn mask_words(ncblks: u16) -> usize {
     (ncblks as usize).div_ceil(64).max(1)
 }
 
-/// The bytes a controller of `ncblks` blocks needs mapped: its last block-mask word ends there.
+/// Mapped bytes for `ncblks` blocks, through the last `cc_block_mask` word.
 pub fn window_end(ncblks: u16) -> usize {
     CC_BLOCK_MASK + 8 * mask_words(ncblks)
 }
@@ -144,7 +144,7 @@ pub(crate) fn dt_read(base: usize, size: usize, rcids: Option<u32>) -> Option<(u
     Some((blocks, max_id))
 }
 
-/// No flush is architected on RISC-V.
+/// RISC-V has no architected predictor or L1 flush, so there is nothing to report.
 pub const fn caps() -> u8 {
     0
 }

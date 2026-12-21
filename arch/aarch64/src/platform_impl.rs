@@ -216,9 +216,8 @@ impl ArchPlatform for Aarch64 {
 
     /// `SP_EL0` is banked outside the 31 GPRs. `x1` is the second argument.
     #[inline(always)]
-    fn fork_regs_spawn_start(&self, r: &mut crate::fork_regs::ForkRegs, user_sp: u64, arg1: u64) {
-        r.sp_el0 = user_sp;
-        r.gpr[1] = arg1;
+    fn fork_regs_spawn_start(&self, r: &mut crate::fork_regs::ForkRegs, user_sp: u64, startup: u64, seed_word: u64) {
+        r.set_spawn_regs(user_sp, startup, seed_word);
     }
 
     #[inline(always)]

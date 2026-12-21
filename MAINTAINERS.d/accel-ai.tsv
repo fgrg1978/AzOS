@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# accel-ai: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+userspace/services/infsrv/**	accel-ai
+userspace/lib/ml/**	accel-ai
+tests/host/gguf-tests/**	accel-ai
+tests/host/infsrv-tests/**	accel-ai
+tests/fuzz/gguf-fuzz/**	accel-ai
+tools/image/make_gguf.py	accel-ai
+crates/core/accel/**	accel-ai
+crates/drivers/accel-soft/**	accel-ai
+tests/host/accel-tests/**	accel-ai
+userspace/tests/accel/**	accel-ai
+config/subsys/Kconfig.accel	accel-ai
+Documentation/accelerators.md	accel-ai
+tools/gate/accel_row.py	accel-ai
+tools/gate/rows/accel-ai.{sh,tsv,d/**}	accel-ai
+tools/lint/areas/accel-ai/**	accel-ai

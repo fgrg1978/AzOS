@@ -1,26 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The controllers of one class, by instance number.
-//!
-//! A class (GPIO, ...) serves one interface for every controller it has; the
-//! capability's badge names the instance, and the class looks the controller
-//! up here. Instance 0 is the board's own controller, there from the start
-//! and never given back: the kernel's own lines (the e-stop's, a motor's) are
-//! on it. Every other controller is a bound device: its driver's probe
-//! registers it and its unbind unregisters it.
-//!
-//! An instance number belongs to the device that first took it, for the
-//! life of the boot. The device is its bus handle AND the generation of that
-//! handle's slot ([`DeviceId`]): the same device bound again gets its number
-//! back, and no other device ever does, not even one that later takes the
-//! same bus slot, so a capability on instance 1 can name only that device,
-//! present or not. How many instances a class keeps is its Kconfig limit
-//! (`N`).
-//!
-//! **Ops in flight.** [`Instances::get`] hands out a [`Lease`] and the caller
-//! runs the op with no lock held. [`Instances::unregister`] closes the slot to
-//! new leases and waits for the ones out to be dropped, so when it returns
-//! no op is inside the controller and the driver's unbind may power it down.
+//! Controllers of one class, looked up by the capability badge.
+//! Instance 0 is the board's. It is present from the start and is never given back.
+//! Any other number belongs, for the whole boot, to the device that first took it: bus handle and slot generation ([`DeviceId`]).
+//! The same device gets the number back. A later device in the same slot does not, so the number names only that device, present or gone.
+//! The class keeps its Kconfig limit, `N`.
+//! [`Instances::get`] returns a [`Lease`], and the op runs with no lock held.
+//! [`Instances::unregister`] stops new leases and waits until the ones out drop, so unbind can then power the controller down.
 
 use azos_sync::SpinLock;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -28,9 +14,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 /// A bound device, as the bus names it for the boot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceId {
-    /// Its bus handle.
     pub handle: u32,
-    /// The occupancy of that handle's slot.
+    /// Occupancy of that handle's slot.
     pub generation: u32,
 }
 
@@ -41,7 +26,6 @@ enum Owner {
     Device(DeviceId),
 }
 
-/// Why a registration was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegisterError {
     /// Every instance number the class keeps belongs to another device.
@@ -50,13 +34,10 @@ pub enum RegisterError {
     Registered,
 }
 
-/// Why an unregistration did not happen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnregisterError {
-    /// The device has no controller registered.
     NotRegistered,
-    /// Ops were still inside controller `instance` when the caller's patience
-    /// ran out: it stays registered.
+    /// Ops were still inside controller `instance` when patience ran out. It stays registered.
     InFlight { instance: u32 },
 }
 
@@ -101,15 +82,12 @@ pub struct Instances<C: ?Sized + 'static, const N: usize> {
 }
 
 impl<C: ?Sized + Sync + 'static, const N: usize> Instances<C, N> {
-    /// A class with nothing registered: the board's own instances are added
-    /// with [`register_boards`](Self::register_boards), consecutively, or reserved
-    /// first ([`reserve_boards`](Self::reserve_boards)) and attached by number.
+    /// Nothing registered. Board instances are added with [`register_boards`](Self::register_boards), or reserved then attached by number.
     pub const fn empty() -> Self {
         let slots = [Slot { owner: Owner::Nobody, ctrl: None, closing: false }; N];
         Instances { slots: SpinLock::new(slots), inflight: [const { AtomicU32::new(0) }; N] }
     }
 
-    /// A class whose instance 0 is `board`.
     pub const fn with_board(board: &'static C) -> Self {
         assert!(N >= 1, "a class keeps at least the board's controller");
         let mut slots = [Slot { owner: Owner::Nobody, ctrl: None, closing: false }; N];
@@ -117,10 +95,8 @@ impl<C: ?Sized + Sync + 'static, const N: usize> Instances<C, N> {
         Instances { slots: SpinLock::new(slots), inflight: [const { AtomicU32::new(0) }; N] }
     }
 
-    /// Register several of the board's own instances at once, consecutively,
-    /// or none: the number of the first, or `Full` when they do not all fit
-    /// (nothing is taken then, so no number is left registered with nobody to
-    /// use it). Never given back.
+    /// Register `ctrls` on consecutive free numbers, or register none.
+    /// `Full` if they do not all fit, and nothing is taken. Never given back.
     pub fn register_boards(&self, ctrls: &[&'static C]) -> Result<u32, RegisterError> {
         let mut slots = self.slots.lock();
         let free = slots.iter().filter(|s| s.owner == Owner::Nobody).count();
@@ -136,10 +112,8 @@ impl<C: ?Sized + Sync + 'static, const N: usize> Instances<C, N> {
         first.ok_or(RegisterError::Full)
     }
 
-    /// Reserve the first `n` numbers for the board's own instances, which
-    /// [`attach_board`](Self::attach_board) fills in as their producers are
-    /// built into the image; until then the number reads as not registered.
-    /// Refused when any of them is taken already.
+    /// Reserve the first `n` numbers for the board. [`attach_board`](Self::attach_board) fills them as producers are built.
+    /// Until then they read as not registered. Refused if any is taken.
     pub fn reserve_boards(&self, n: usize) -> Result<(), RegisterError> {
         let mut slots = self.slots.lock();
         if n > slots.len() || slots[..n].iter().any(|s| s.owner != Owner::Nobody) {
@@ -153,7 +127,7 @@ impl<C: ?Sized + Sync + 'static, const N: usize> Instances<C, N> {
         Ok(())
     }
 
-    /// Give reserved instance `i` its controller; never given back.
+    /// Give reserved instance `i` its controller. Never given back.
     pub fn attach_board(&self, i: u32, ctrl: &'static C) -> Result<(), RegisterError> {
         let mut slots = self.slots.lock();
         match slots.get_mut(i as usize) {
@@ -166,8 +140,7 @@ impl<C: ?Sized + Sync + 'static, const N: usize> Instances<C, N> {
         }
     }
 
-    /// Register device `dev`'s controller: the instance number it had before,
-    /// else the lowest no device has had.
+    /// Register `dev`'s controller at the number it had, or else the lowest no device has had.
     pub fn register(&self, dev: DeviceId, ctrl: &'static C) -> Result<u32, RegisterError> {
         let mut slots = self.slots.lock();
         let i = match slots.iter().position(|s| s.owner == Owner::Device(dev)) {
@@ -179,10 +152,8 @@ impl<C: ?Sized + Sync + 'static, const N: usize> Instances<C, N> {
         Ok(i as u32)
     }
 
-    /// Withdraw device `dev`'s controller once no op is inside it; the
-    /// instance it had. `patience` is asked while ops are in flight: `false`
-    /// gives up, and the controller stays registered. The number stays the
-    /// device's either way.
+    /// Withdraw `dev`'s controller once no op is inside it, and return that instance.
+    /// `patience` returning `false` gives up and leaves it registered. The number stays the device's either way.
     pub fn unregister(&self, dev: DeviceId, patience: &mut dyn FnMut() -> bool) -> Result<u32, UnregisterError> {
         let i = {
             let mut slots = self.slots.lock();
@@ -206,8 +177,7 @@ impl<C: ?Sized + Sync + 'static, const N: usize> Instances<C, N> {
         Ok(i as u32)
     }
 
-    /// The controller of instance `n`, if one is registered and not being
-    /// withdrawn.
+    /// Controller of instance `n`, if one is registered and not being withdrawn.
     pub fn get(&self, n: u32) -> Option<Lease<'_, C>> {
         let slots = self.slots.lock();
         let s = slots.get(n as usize)?;
@@ -216,7 +186,6 @@ impl<C: ?Sized + Sync + 'static, const N: usize> Instances<C, N> {
         Some(Lease { ctrl, inflight: &self.inflight[n as usize] })
     }
 
-    /// How many controllers are registered now.
     pub fn count(&self) -> usize {
         self.slots.lock().iter().filter(|s| s.ctrl.is_some()).count()
     }
@@ -228,8 +197,7 @@ fn fresh<C: ?Sized + 'static>(slots: &[Slot<C>]) -> Option<usize> {
     slots.iter().position(|s| s.owner == Owner::Nobody)
 }
 
-/// Canary: any number without a controller is free, so a device bound later
-/// takes a number an unbound device's capabilities still name.
+/// Canary: any number without a controller is free, so a device bound later takes a number an unbound device's capabilities still name.
 #[cfg(feature = "instances-reuse-canary")]
 fn fresh<C: ?Sized + 'static>(slots: &[Slot<C>]) -> Option<usize> {
     slots.iter().position(|s| s.ctrl.is_none())

@@ -1,21 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Piezo buzzer, one source for both placements.
+//! Piezo tones over one PWM channel. No syscalls and no statics, so both hosts compile this.
 //!
-//! [`Player`] is the chip logic over a [`Pwm`] channel: a tone, a beep or a
-//! pattern is a list of [`Step`]s played against the host's clock, and every
-//! request is answered once its first step has started, never after the
-//! sound. [`Driver`] is the `Buzzer` interface (`azos_devif::buzzer`) over a
-//! player and a channel. A host supplies the channel, the clock and the
-//! loop: ring 3 (`userspace/drivers/buzz_drv`, which serves the interface on
-//! its endpoint, the channel through the `pwm` endpoint) or the kernel
-//! (`crates/core/devhost`, a direct call; the channel through the
-//! kernel's PWM driver). The topology row's placement (`place = ...`, and
-//! Kconfig `DRV_BUZZER_PLACEMENT` for the built-in one) picks the host, and a
-//! `stateless` row can move between them while the system runs.
-//!
-//! No syscalls, no statics: the same bytes are compiled into both hosts, and
-//! each carries [`SOURCE_MARKER`] to prove it (`tools/lint/chip_source_check.py`).
+//! A request returns once its first step has started, not when the sound ends.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -24,28 +11,25 @@ use azos_devif::{outcome, Buzzer, Out};
 
 include!(concat!(env!("OUT_DIR"), "/chip_source.rs"));
 
-/// The PWM channel the buzzer is wired to (the topology grants `pwm.5` to
-/// the ring-3 host).
+/// PWM channel the buzzer is wired to (`pwm.5` for the ring-3 host).
 pub const BUZZER_PWM_CHANNEL: u32 = 5;
-/// Duty cycle of every tone.
 pub const DUTY_PCT: u32 = 50;
-/// Longest tone accepted, as `SYS_BUZZER_TONE` clamps.
+/// Longest tone `SYS_BUZZER_TONE` accepts.
 pub const MAX_TONE_MS: u32 = 10_000;
-/// Highest frequency accepted, as `SYS_BUZZER_TONE` clamps.
+/// Highest frequency `SYS_BUZZER_TONE` accepts.
 pub const MAX_FREQ_HZ: u16 = 20_000;
 
 /// Acknowledgment tone, Hz.
 pub const TONE_OK: u16 = 1000;
 /// Alert tone, Hz.
 pub const TONE_ALERT: u16 = 2000;
-/// C4, E4, G4, C5, Hz (the start-up arpeggio).
+/// C4, E4, G4, C5, Hz.
 pub const TONE_C4: u16 = 262;
 pub const TONE_E4: u16 = 330;
 pub const TONE_G4: u16 = 392;
 pub const TONE_C5: u16 = 523;
 
-/// The one PWM channel the chip logic drives. `true` when the controller
-/// accepted the write.
+/// `true` when the controller accepted the write.
 pub trait Pwm {
     fn set_period_ns(&mut self, period_ns: u32) -> bool;
     fn set_duty_pct(&mut self, pct: u32) -> bool;
@@ -53,7 +37,7 @@ pub trait Pwm {
     fn disable(&mut self) -> bool;
 }
 
-/// One step of a sound: a frequency (0 = silence) held for `ms`.
+/// A frequency (0 = silence) held for `ms`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Step {
     pub freq: u16,
@@ -65,7 +49,6 @@ pub const MAX_STEPS: usize = 8;
 /// A step held until it is replaced.
 pub const FOREVER: u32 = u32::MAX;
 
-/// What is playing: the steps, the current one and what is left of it.
 #[derive(Clone, Copy)]
 pub struct Player {
     steps: [Step; MAX_STEPS],
@@ -75,18 +58,15 @@ pub struct Player {
 }
 
 impl Player {
-    /// Nothing playing.
     pub const fn new() -> Self {
         Player { steps: [Step { freq: 0, ms: 0 }; MAX_STEPS], len: 0, idx: 0, remaining_ms: 0 }
     }
 
-    /// Is nothing playing?
     pub fn silent(&self) -> bool {
         self.idx >= self.len
     }
 
-    /// Replace whatever is playing with `steps` and start the first one.
-    /// `true` when the controller accepted every write of that first step.
+    /// Replace what is playing and start the first step. `true` if that step's writes were accepted.
     pub fn play(&mut self, pwm: &mut impl Pwm, steps: &[Step]) -> bool {
         let n = steps.len().min(MAX_STEPS);
         self.steps[..n].copy_from_slice(&steps[..n]);
@@ -95,7 +75,6 @@ impl Player {
         self.start_step(pwm)
     }
 
-    /// Stop whatever is playing and silence the channel.
     pub fn stop(&mut self, pwm: &mut impl Pwm) -> bool {
         self.len = 0;
         self.idx = 0;
@@ -115,8 +94,7 @@ impl Player {
         pwm.set_period_ns(period_ns) && pwm.set_duty_pct(DUTY_PCT) && pwm.enable()
     }
 
-    /// `ms` have passed: advance through every step they cover (a wake-up
-    /// late by more than one step skips it rather than delaying the rest).
+    /// Advance by `ms`. A wake-up late by more than one step skips it.
     pub fn elapse(&mut self, pwm: &mut impl Pwm, mut ms: u32) {
         loop {
             if self.silent() || self.remaining_ms == FOREVER {
@@ -132,9 +110,7 @@ impl Player {
         }
     }
 
-    /// How long the host may wait before the next [`Player::elapse`]: until
-    /// the current step is due, or 0 (wait for a request) when nothing is
-    /// timed.
+    /// Milliseconds until the next step, or 0 when nothing is timed.
     pub fn park_ms(&self) -> u32 {
         if self.silent() || self.remaining_ms == FOREVER {
             0
@@ -150,19 +126,14 @@ impl Default for Player {
     }
 }
 
-/// The buzzer as an implementation of the `Buzzer` interface: a [`Player`]
-/// over a [`Pwm`] channel. Both hosts serve the interface with this one value
-/// (the kernel's direct-call placement holds it behind its lock, the ring-3
-/// program's endpoint loop dispatches into it), so a request does the same on
-/// either. `Out::ok` when the controller accepted every write of the first
-/// step, `FAULT` when it refused one.
+/// `Buzzer` over a [`Player`]. `Out::ok` if the first step's writes were accepted, else `FAULT`.
 pub struct Driver<P: Pwm> {
     pub player: Player,
     pub pwm: P,
 }
 
 impl<P: Pwm> Driver<P> {
-    /// Silent, as a host leaves the channel before it serves.
+    /// Channel off, nothing playing.
     pub fn new(mut pwm: P) -> Self {
         let mut player = Player::new();
         player.stop(&mut pwm);
@@ -177,12 +148,10 @@ impl<P: Pwm> Driver<P> {
         Self::done(self.player.play(&mut self.pwm, steps))
     }
 
-    /// Stop the sound: the channel off and nothing left to play.
     fn silence(&mut self) -> Out<()> {
         Self::done(self.player.stop(&mut self.pwm))
     }
 
-    /// `ms` have passed: play the steps they cover.
     pub fn elapse(&mut self, ms: u32) {
         self.player.elapse(&mut self.pwm, ms);
     }

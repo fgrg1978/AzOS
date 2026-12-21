@@ -8,7 +8,7 @@
 //! A signer's ceiling (`warrants`, `rt`, `mem_pages_max`, `auditor`) bounds
 //! what that author's packages may ask for. The installer
 //! (`userspace/services/pkgd`) runs the checks in ring 3 and stages what
-//! passes. The kernel applies at boot (`kernel/src/boot/pkg_apply.rs`) and
+//! passes. The kernel applies at boot (`crates/core/ota/src/pkg_apply.rs`) and
 //! repeats [`verify`] and [`admit`], including the security epoch floor
 //! ([`Device::epoch_floor`]), which ring 3 cannot read. The staging volume
 //! is an ordinary file system, so the installer's verdict is not trusted.
@@ -37,7 +37,7 @@ pub mod verify;
 pub use admit::{admit, Admitted, Device};
 pub use container::{key_id, message, Package, ParseError, SigAlg, MESSAGE_LEN};
 pub use meta::{HwClass, Image, Meta, MetaError, MAX_API, MAX_IMAGES};
-pub use verify::{verify, verify_head, Verified};
+pub use verify::{service_owner, verify, verify_head, Verified};
 
 use azos_topology::{AdmissionError, ParseError as RowsError};
 
@@ -164,6 +164,10 @@ impl Refusal {
             Refusal::Boot(apply::BootWhy::Admission) => (19, 0),
             Refusal::Boot(apply::BootWhy::Unconfirmed) => (20, 0),
             Refusal::Boot(apply::BootWhy::Volume) => (21, 0),
+            Refusal::Boot(apply::BootWhy::StageLimit) => (21, 1),
+            Refusal::Boot(apply::BootWhy::StageName) => (21, 2),
+            Refusal::Boot(apply::BootWhy::Duplicate) => (21, 3),
+            Refusal::Boot(apply::BootWhy::Binding) => (21, 4),
             Refusal::Index(w) => (22, w as u64),
             Refusal::Upgrade(w) => (23, w as u64),
             Refusal::FloorQuota(q) => (24, q as u64),

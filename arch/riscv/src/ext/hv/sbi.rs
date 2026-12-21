@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The SBI a VS-mode guest calls (spec 2.0). Nothing is forwarded to host firmware. A hart id is the vCPU index.
-//! Guest `time` is host `time` plus `htimedelta` (`GuestCtx::time_skip`, shared, taken at first entry). With `henvcfg.STCE` clear every deadline is `set_timer`. No DBCN: the console is MMIO.
+//! SBI calls a VS-mode guest can make (spec 2.0). Nothing is forwarded to host firmware. A hart id is the vCPU index.
+//! Guest `time` is host `time` plus `htimedelta` (`GuestCtx::time_skip`, shared, taken at the first entry). With `henvcfg.STCE` clear, every deadline goes through `set_timer`. No DBCN: the console is MMIO.
 
 use azos_arch_api::{HypercallHost, HypercallOutcome, RemoteFence, VcpuStartError};
 
@@ -36,7 +36,7 @@ pub mod fid {
     pub const SRST_RESET: u64 = 0;
 }
 
-/// Signed word the guest reads in `a0`.
+/// Signed error the guest reads from `a0`.
 pub mod err {
     pub const SUCCESS: i64 = 0;
     pub const FAILED: i64 = -1;
@@ -60,15 +60,15 @@ pub mod reset {
     pub const WARM_REBOOT: u64 = 2;
 }
 
-/// Spec 2.0 (`major << 24 | minor`).
+/// SBI spec 2.0, packed as `major << 24 | minor`.
 pub const SPEC_VERSION: u64 = 2 << 24;
-/// Private implementation id ("AzOS"). The spec allocates ids to named implementations.
+/// Private implementation id, the bytes of "AzOS". The spec only numbers implementations it names.
 pub const IMPL_ID: u64 = 0x417A_4F53;
 pub const IMPL_VERSION: u64 = 1;
 
-/// `VSSIP`.
+/// Irq line number of `VSSIP`.
 pub const LINE_SOFTWARE: u32 = VSSIP.trailing_zeros();
-/// `VSTIP`.
+/// Irq line number of `VSTIP`.
 pub const LINE_TIMER: u32 = VSTIP.trailing_zeros();
 
 
@@ -108,9 +108,9 @@ impl SbiRet {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect {
     None,
-    /// The call does not return.
+    /// This vCPU stops. The call does not return.
     StopVcpu,
-    /// The call does not return.
+    /// The guest ends. The call does not return.
     EndGuest { kind: u32, reason: u32 },
 }
 
@@ -125,7 +125,7 @@ const fn done(ret: SbiRet) -> Handled {
     Handled { ret, effect: Effect::None }
 }
 
-/// `hart_mask_base == u64::MAX` names every vCPU and the mask is ignored. One hart the VM lacks makes the whole pair `None`.
+/// `base == u64::MAX` names every vCPU and the mask is ignored. One hart the VM does not have makes the whole pair `None`.
 pub fn targets(mask: u64, base: u64, vcpus: usize) -> Option<u64> {
     let n = vcpus.min(64);
     if base == u64::MAX {
@@ -153,7 +153,7 @@ fn each(set: u64, mut f: impl FnMut(usize)) {
     }
 }
 
-/// What the vCPU loop must do besides the answer comes back as an [`Effect`].
+/// Work the vCPU loop still has to do, besides the answer, comes back as an [`Effect`].
 pub fn handle(call: &SbiCall, caller: usize, host: &mut dyn HypercallHost) -> Handled {
     let a = &call.args;
     match call.eid {
@@ -173,13 +173,13 @@ fn base(function: u64, arg: u64) -> SbiRet {
         fid::BASE_IMPL_ID => SbiRet::ok(IMPL_ID),
         fid::BASE_IMPL_VERSION => SbiRet::ok(IMPL_VERSION),
         fid::BASE_PROBE => SbiRet::ok(SERVED.contains(&arg) as u64),
-        // A virtual hart has no vendor, architecture or implementation.
+        // A virtual hart has no vendor, architecture, or implementation id.
         fid::BASE_MVENDORID | fid::BASE_MARCHID | fid::BASE_MIMPID => SbiRet::ok(0),
         _ => SbiRet::err(err::NOT_SUPPORTED),
     }
 }
 
-/// A later deadline withdraws a timer interrupt that was already asserted.
+/// A later deadline drops a timer interrupt that was already pending.
 fn set_timer(deadline: u64, caller: usize, host: &mut dyn HypercallHost) -> Handled {
     host.arm_timer(caller, deadline, LINE_TIMER);
     done(SbiRet::ok(0))
@@ -210,7 +210,7 @@ fn rfence(call: &SbiCall, host: &mut dyn HypercallHost) -> SbiRet {
     SbiRet::ok(0)
 }
 
-/// An empty range does nothing, but the harts it names are still checked.
+/// The range is empty, so there is nothing to fence, but the named harts are still checked.
 fn validate_only(mask: u64, base: u64, host: &dyn HypercallHost) -> SbiRet {
     match targets(mask, base, host.vcpus()) {
         Some(_) => SbiRet::ok(0),
@@ -218,7 +218,7 @@ fn validate_only(mask: u64, base: u64, host: &dyn HypercallHost) -> SbiRet {
     }
 }
 
-/// `start == 0, size == 0` and `size == u64::MAX` are the whole space (`size == u64::MAX`). Any other zero size is empty (`None`).
+/// `start == 0, size == 0` and any `size == u64::MAX` cover the whole space. Any other zero size is empty (`None`).
 fn tlb_range(start: u64, size: u64) -> Option<(u64, u64)> {
     match (start, size) {
         (0, 0) => Some((0, u64::MAX)),
@@ -268,7 +268,7 @@ fn system_reset(kind: u64, reason: u64) -> Handled {
 
 const ECALL_LEN: u8 = 4;
 
-/// `hart_stop` and `system_reset` leave the frame alone.
+/// `hart_stop` and `system_reset` return before the frame is updated.
 pub fn serve(frame: &mut GuestFrame, caller: usize, host: &mut dyn HypercallHost) -> HypercallOutcome {
     let h = handle(&SbiCall::from_frame(frame), caller, host);
     match h.effect {
@@ -282,21 +282,21 @@ pub fn serve(frame: &mut GuestFrame, caller: usize, host: &mut dyn HypercallHost
     HypercallOutcome::Served
 }
 
-/// Past this, one flush of everything is cheaper.
+/// Past this many pages, one flush of the whole TLB is cheaper.
 pub const RANGE_PAGES_MAX: u64 = 64;
 const PAGE: u64 = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Vvma {
-    /// `hfence.vvma x0, x0`.
+    /// Whole VS-stage TLB: `hfence.vvma x0, x0`.
     All,
-    /// `hfence.vvma x0, asid`.
+    /// One ASID: `hfence.vvma x0, asid`.
     Asid(u64),
-    /// `count` pages from `first`. `asid == None` is x0.
+    /// `count` pages from `first`. `asid == None` means rs2 is x0.
     Pages { first: u64, count: u64, asid: Option<u64> },
 }
 
-/// `None` for an empty range. A wrap, or more than [`RANGE_PAGES_MAX`] pages, is flushed whole. `size == u64::MAX` is everything.
+/// `None` when the range is empty. A wrap, or more than [`RANGE_PAGES_MAX`] pages, is flushed whole. `size == u64::MAX` is everything.
 pub fn vvma_plan(start: u64, size: u64, asid: Option<u64>) -> Option<Vvma> {
     if size == 0 {
         return None;
@@ -317,12 +317,12 @@ pub fn vvma_plan(start: u64, size: u64, asid: Option<u64>) -> Option<Vvma> {
     Some(Vvma::Pages { first, count, asid })
 }
 
-/// funct7 0010001. [`super::gstage::HFENCE_VVMA`] is the `x0, x0` form.
+/// funct7 is 0010001. [`super::gstage::HFENCE_VVMA`] is the `x0, x0` encoding.
 pub const fn hfence_vvma_word(rs1: u32, rs2: u32) -> u32 {
     super::gstage::HFENCE_VVMA | (rs2 << 20) | (rs1 << 15)
 }
 
-/// `hfence.vvma` names the guest in `hgatp.VMID`. `None` is x0.
+/// `hfence.vvma` applies to the guest in `hgatp.VMID`. `None` is x0.
 pub trait Hart {
     fn select_guest(&mut self, hgatp: u64);
     fn fence_i(&mut self);
@@ -335,7 +335,7 @@ pub fn execute_on(hart: &mut dyn Hart, hgatp: u64, fence: &RemoteFence) {
         RemoteFence::Insn => hart.fence_i(),
         RemoteFence::Tlb { start, size, asid } => {
             let Some(plan) = vvma_plan(start, size, asid) else { return };
-            // `hfence.vvma` follows the `hgatp` named here, not whichever guest this hart ran last.
+            // `hfence.vvma` follows the `hgatp` loaded here, not whichever guest this hart ran last.
             hart.select_guest(hgatp);
             match plan {
                 Vvma::All => hart.hfence_vvma(None, None),
@@ -355,7 +355,7 @@ pub fn execute(hgatp: u64, fence: &RemoteFence) {
     execute_on(&mut Real, hgatp, fence)
 }
 
-/// Off riscv64 the instructions are not there, so this does nothing.
+/// Off riscv64 the fence instructions are absent, so these methods do nothing.
 pub struct Real;
 
 #[cfg(target_arch = "riscv64")]

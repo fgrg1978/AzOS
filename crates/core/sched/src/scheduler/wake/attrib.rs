@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Every Blocked to Ready transition is logged with the source decided at the wake. `detail` is the IRQ line for `irq`, the caller or server TID for IPC, the waker TID for the task wakes, and 0 for `timer`, `isr` and `reap`.
-//! Machine wakes (`timer`, `irq`, `isr`, `reap`) all go in the ring. Task wakes are logged one in `2^WAKE_RING_SAMPLE_LOG2` per woken Domain. `0` logs them all. A wake that finds its target not yet asleep is stamped, not logged.
+//! Every Blocked to Ready transition is logged. The source is fixed at the wake.
+//! `detail` is the IRQ line for `irq`, the caller or server TID for IPC, the waker TID for a task wake, and 0 for `timer`, `isr`, and `reap`.
+//! Machine wakes (`timer`, `irq`, `isr`, `reap`) all go in the ring. Task wakes are logged one in `2^WAKE_RING_SAMPLE_LOG2` per woken Domain. `0` logs them all.
+//! A wake that finds its target not yet asleep is stamped, not logged.
 //! The IRQ line lives in a per-CPU cell around delivery. A wake from interrupt context with no cell is `isr` and names no waker.
-//! One lock-free ring, a seqlock per slot. The writer claims a ticket, swaps `tag` to busy, writes, then publishes `tag` last. A writer that arrives a lap late writes nothing. A reader drops an entry whose tag changed while it copied.
+//! The ring is lock-free, with a seqlock on each slot. The writer takes a ticket, swaps `tag` to busy, writes the words, and publishes `tag` last. A writer that arrives a lap late writes nothing. A reader drops an entry whose tag changed during the copy.
 
 use core::sync::atomic::{fence, AtomicU64, Ordering};
 
@@ -15,8 +17,7 @@ pub const ENTRIES: usize = azos_limits::WAKE_RING_ENTRIES as usize;
 pub const ENABLED: bool = ENTRIES != 0;
 const _: () = assert!(ENTRIES == 0 || ENTRIES.is_power_of_two(), "WAKE_RING_ENTRIES must be a power of two");
 
-/// Where a wake came from (module doc). The numbers are published
-/// (`metrics/wake/r<N>`) with their names (`metrics/wake/sources`).
+/// Wake source. Numbers are published as `metrics/wake/r<N>`, names as `metrics/wake/sources`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum Src {
@@ -35,7 +36,7 @@ pub enum Src {
 }
 
 impl Src {
-    /// Every source, by number.
+    /// Every source, in discriminant order. The index is the source number.
     pub const ALL: [Src; 12] = [
         Src::Timer, Src::Irq, Src::Isr, Src::IpcCall, Src::IpcReply, Src::Futex,
         Src::Notify, Src::Ring, Src::Port, Src::WaitQueue, Src::Wake, Src::Reap,
@@ -64,7 +65,7 @@ impl Src {
     }
 }
 
-/// What the woken task was blocked on, read before the wake clears it.
+/// What the woken task was blocked on. Read it before the wake clears the wait.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Reason {
     None,
@@ -91,27 +92,24 @@ impl Reason {
     }
 }
 
-/// How the wake was made: what the call site knows.
+/// How the wake was made, as far as the call site knows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Via {
-    /// `wake_task_by_tid`: the addressee is known, the cause is read from the
-    /// task's reason and the waker's context ([`classify_targeted`]).
+    /// `wake_task_by_tid`. The addressee is known. The cause comes from the task's reason and the waker's context ([`classify_targeted`]).
     Targeted,
-    /// `wake_task_by_tid_ipc`: the IPC hand-off.
+    /// `wake_task_by_tid_ipc`. The IPC hand-off.
     Ipc,
-    /// `try_wake_task`: a sweep over the pool for a predicate (the tick's
-    /// timer sweep, a ring or port broadcast).
+    /// `try_wake_task`. A sweep of the pool for a predicate: the tick's timer sweep, or a ring or port broadcast.
     Sweep,
     /// `wq_wake_by_tid`.
     WaitQueue,
-    /// The K-C25 reaper.
+    /// The reaper.
     Reap,
     /// The caller names the source (`wake_task_by_tid_as`).
     As(Src),
 }
 
-/// The source of a wake whose [`Via`] fixes it, or the best the reason gives
-/// when it does not. Interrupt context is judged by [`classify_targeted`].
+/// Source when [`Via`] already names one. Otherwise the wait reason. Interrupt context is decided in [`classify_targeted`].
 #[inline(always)]
 pub const fn classify(via: Via, reason: Reason) -> Src {
     match via {
@@ -135,9 +133,7 @@ pub const fn classify(via: Via, reason: Reason) -> Src {
     }
 }
 
-/// The source of a TID-directed wake that is not an IPC hand-off: `irq` when a
-/// bound line's delivery is in flight on this CPU, `isr` for any other wake
-/// made from interrupt context, else what the woken task was waiting on says.
+/// Source of a TID-directed wake that is not an IPC hand-off.
 #[inline(always)]
 pub const fn classify_targeted(reason: Reason, isr: bool, irq_line_in_flight: bool) -> Src {
     // The canary: the line is never recognised, so an interrupt-line wake is
@@ -159,10 +155,7 @@ pub const fn classify_targeted(reason: Reason, isr: bool, irq_line_in_flight: bo
     }
 }
 
-/// The source of a wake made `via` a path, in the context the waker is in:
-/// `isr` is interrupt context, `line_in_flight` a bound line's delivery on the
-/// waking CPU ([`irq_line`]). Only a TID-directed wake that is not an IPC
-/// hand-off can be an interrupt's.
+/// Source of a wake on this path. Only a TID-directed wake that is not an IPC hand-off can come from an interrupt.
 #[inline(always)]
 pub const fn source(via: Via, reason: Reason, isr: bool, line_in_flight: bool) -> Src {
     match via {
@@ -171,37 +164,27 @@ pub const fn source(via: Via, reason: Reason, isr: bool, line_in_flight: bool) -
     }
 }
 
-/// Whether a wake of `src` is one a task makes (and can name its waker); the
-/// others are the machine's own: a deadline, a line, an interrupt handler, the
-/// reaper.
+/// Whether a task made this wake and can name its waker.
 #[inline(always)]
 pub const fn names_waker(src: Src) -> bool {
     !matches!(src, Src::Timer | Src::Irq | Src::Isr | Src::Reap)
 }
 
-/// Wakes a task makes are logged one in `2^SAMPLE_LOG2` per woken Domain (Kconfig
-/// `WAKE_RING_SAMPLE_LOG2`), the first of each Domain among them; the machine's
-/// own are all logged. The count of every wake is kept in its Domain whatever is
-/// logged. See the module doc for why.
+/// Task wakes are logged one in `2^SAMPLE_LOG2` per woken Domain (Kconfig `WAKE_RING_SAMPLE_LOG2`), starting with that Domain's first. Machine wakes are all logged. Every wake is still counted on its Domain.
 pub const SAMPLE_LOG2: u32 = azos_limits::WAKE_RING_SAMPLE_LOG2 as u32;
 const _: () = assert!(SAMPLE_LOG2 < 16);
 
-/// Is the wake that is the `n`-th (counting from 0) of its Domain one of those a
-/// task makes that are logged?
+/// Whether the `n`-th task wake of a Domain is logged. `n` counts from 0.
 #[inline(always)]
 pub const fn sampled_in(n: u64) -> bool {
     n & ((1u64 << SAMPLE_LOG2) - 1) == 0
 }
 
-/// Does the ring take the wake that is the `nth` (from 0) of its Domain, made
-/// `via` a path for a sleeper that waited on `reason`; `isr` tells whether the
-/// waker is an interrupt handler (read only when it decides).
+/// Whether the ring logs this wake. `nth` counts from 0 in the Domain. `isr` runs only when the answer depends on it.
 ///
-/// Sampled: what tasks make and what repeats at the rate of the work (the IPC
-/// hand-off, a named source, a TID-directed wake, a ring or port broadcast, a
-/// wait queue). Logged in full: the machine's own (a deadline, the reaper, an
-/// interrupt handler's wake) and the sweep's wakes that are neither a timer nor
-/// a ring, port or wait-queue sleeper.
+/// IPC, a named source, a wait queue, and a sweep of a ring, port, or wait queue are sampled.
+/// A TID-directed wake is sampled too, unless an interrupt handler made it.
+/// The reaper, an interrupt handler, and every other sweep are logged every time.
 #[inline(always)]
 pub fn logged(via: Via, reason: Reason, nth: u64, isr: impl FnOnce() -> bool) -> bool {
     match via {
@@ -215,9 +198,7 @@ pub fn logged(via: Via, reason: Reason, nth: u64, isr: impl FnOnce() -> bool) ->
     }
 }
 
-/// The `detail` of an entry: the line for `irq`; the waker's TID, read only
-/// when it is wanted, for a source that has one and a waker that is a task (in
-/// interrupt context the task running is not the waker); else 0.
+/// `detail` for an entry. `irq` stores the line. A task's TID is read only when that task is the waker. Otherwise 0. In interrupt context the running task is not the waker.
 #[inline(always)]
 pub fn detail(src: Src, line: Option<u32>, isr: bool, waker: impl FnOnce() -> u32) -> u32 {
     match src {
@@ -227,9 +208,7 @@ pub fn detail(src: Src, line: Option<u32>, isr: bool, waker: impl FnOnce() -> u3
     }
 }
 
-// ── The ring ────────────────────────────────────────────────────────────────
-
-/// One logged wake, as a reader gets it.
+/// One logged wake, copied out for a reader.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Entry {
     /// The wake's number: 0 for the first of the boot.
@@ -238,8 +217,7 @@ pub struct Entry {
     pub at: u64,
     /// The task woken.
     pub tid: u32,
-    /// The Domain key of the task woken (`domain::Key`, 0 for a kernel task's):
-    /// logged with the wake, since the task can be gone when the entry is read.
+    /// Domain key of the woken task (`domain::Key`, 0 for a kernel task). Stored on the entry because the task may be gone when it is read.
     pub domain: u32,
     /// The line (`irq`), the waker's TID, or 0 ([`Src`]).
     pub detail: u32,
@@ -255,11 +233,8 @@ struct Slot {
     at: AtomicU64,
     /// `tid | detail << 32`.
     who: AtomicU64,
-    /// The Domain key of the task woken.
     domain: AtomicU64,
-    /// The slot's state, and the only word a reader trusts: [`EMPTY`], [`BUSY`]
-    /// (a writer owns the words), or `(ticket + 1 as u32) << 32 | src << 16 |
-    /// target_cpu << 8 | waker_cpu` (the entry of that ticket is whole).
+    /// The only word a reader trusts. [`EMPTY`], [`BUSY`] while a writer owns the words, or `(ticket + 1 as u32) << 32 | src << 16 | target_cpu << 8 | waker_cpu` once that ticket's entry is whole.
     tag: AtomicU64,
 }
 
@@ -267,27 +242,24 @@ impl Slot {
     const EMPTY: Slot = Slot { at: AtomicU64::new(0), who: AtomicU64::new(0), domain: AtomicU64::new(0), tag: AtomicU64::new(EMPTY) };
 }
 
-/// A slot nobody has written.
 const EMPTY: u64 = 0;
-/// A writer owns the slot's words. No finished tag is this value: its `src`
-/// byte (bits 16..24) is below 12.
+/// A writer owns the slot. A finished tag never equals this: its `src` byte (bits 16..24) is below 12.
 const BUSY: u64 = u64::MAX;
 
-/// Is the ticket of tag half `a` later than the one of `b` (the tag halves are
-/// tickets + 1 modulo 2^32, so compared as a signed distance)?
+/// Whether tag half `a` is later than `b`. Each half is `ticket + 1` mod 2^32, so the distance is signed.
 #[inline(always)]
 const fn later(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) > 0
 }
 
-/// A ring of `N` slots (a power of two).
+/// A ring of `N` slots. `N` is a power of two.
 pub struct Ring<const N: usize> {
-    /// Tickets issued: the next wake's number.
+    /// Tickets issued. Also the next wake's number.
     head: AtomicU64,
     slots: [Slot; N],
 }
 
-/// A slot its writer owns: [`Ring::open`] made it, [`Open::commit`] ends it.
+/// A slot held by its writer, from [`Ring::open`] until [`Open::commit`].
 #[must_use = "a slot that is opened and never committed stays busy for ever"]
 pub(crate) struct Open<'a> {
     slot: &'a Slot,
@@ -295,7 +267,7 @@ pub(crate) struct Open<'a> {
 }
 
 impl Open<'_> {
-    /// Write the entry and publish it: the tag goes last, `Release`.
+    /// Write the entry and publish it. The tag store is last, with `Release`.
     #[inline(always)]
     pub(crate) fn commit(self, at: u64, tid: u32, domain: u32, detail: u32, src: Src, waker_cpu: u8, target_cpu: u8) {
         let s = self.slot;
@@ -313,8 +285,7 @@ impl<const N: usize> Ring<N> {
         Ring { head: AtomicU64::new(0), slots: [Slot::EMPTY; N] }
     }
 
-    /// Log one wake. Lock-free, never waits: a ticket, a slot claim, four
-    /// stores. A wake that cannot take its slot ([`Ring::open`]) is not logged.
+    /// Log one wake. It never waits. A wake that cannot take its slot ([`Ring::open`]) is not logged.
     #[inline(always)]
     pub fn push(&self, at: u64, tid: u32, domain: u32, detail: u32, src: Src, waker_cpu: u8, target_cpu: u8) {
         let ticket = self.claim();
@@ -323,25 +294,17 @@ impl<const N: usize> Ring<N> {
         }
     }
 
-    /// The next wake's number, taken: the ticket of the entry it will write.
+    /// Take the next wake number. The entry will be written under that ticket.
     #[inline(always)]
     pub(crate) fn claim(&self) -> u64 {
         self.head.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Take the slot of `ticket` for writing, or `None` when the wake must not
-    /// write it: another writer owns it (a writer of the lap before that was
-    /// preempted in the middle of its four stores, or a writer a lap ahead
-    /// has already come), or the slot already holds a later ticket (this
-    /// writer was preempted between its claim and here for a whole lap).
+    /// Take `ticket`'s slot for writing, or `None` if this wake must not write it.
     ///
-    /// The slot is owned from the swap of its tag to [`BUSY`] to the commit's
-    /// tag store: the words are written by one wake at a time, so a word of an
-    /// entry is never overwritten by another wake's, and a reader that copied
-    /// a word written after the swap sees a changed tag on its re-read
-    /// (`snapshot`). Wakes of one slot are tickets `t`, `t + N`, `t + 2N`:
-    /// the swap is what orders them, not the claim, which a preempted wake
-    /// can hold for any time before it gets here.
+    /// `None` if another writer owns the slot. That is the previous lap's writer, preempted between its stores, or a writer a lap ahead that has already arrived. Also `None` if the slot already holds a later ticket: this wake was preempted for a whole lap after the claim.
+    ///
+    /// Ownership starts when the tag is swapped to [`BUSY`] and ends when commit stores the tag. One wake writes the words at a time. A reader that copies a word stored after the swap sees a changed tag on the re-read (`snapshot`). Wakes that share a slot are tickets `t`, `t + N`, `t + 2N`. The swap orders them. The claim does not. A preempted wake can sit on its ticket for any length of time.
     #[inline(always)]
     pub(crate) fn open(&self, ticket: u64) -> Option<Open<'_>> {
         let slot = &self.slots[(ticket as usize) & (N - 1)];
@@ -359,8 +322,7 @@ impl<const N: usize> Ring<N> {
         Some(Open { slot, ticket })
     }
 
-    /// The slot is not this wake's. If the swap took it from a finished later
-    /// entry, that entry goes back (nobody else wrote while it was [`BUSY`]).
+    /// The slot is not this wake's. If the swap took a finished later entry, put it back. Nobody else wrote while the tag was [`BUSY`].
     #[cold]
     #[inline(never)]
     fn refuse(slot: &Slot, old: u64) -> Option<Open<'_>> {
@@ -370,18 +332,13 @@ impl<const N: usize> Ring<N> {
         None
     }
 
-    /// Wakes offered to the ring since boot: the ones its sampling rule chose to
-    /// log. The ring keeps the last `N`; a wake that found its slot owned is
-    /// counted here and not logged, so the `seq`s of the entries have a gap
-    /// where it was. Published as `metrics/wake/offered`.
+    /// Wakes sampling sent to the ring since boot. The ring keeps the last `N`. A wake that found its slot owned is counted and not logged, so `seq` has a gap. Published as `metrics/wake/offered`.
     pub fn offered(&self) -> u64 {
         self.head.load(Ordering::Acquire)
     }
 
-    /// The newest entries, newest first, into `out`; how many were read. A
-    /// slot a writer owns is skipped, and so is one a later wake took while it
-    /// was copied, so the count can be short of `min(out.len(), N, total)`
-    /// under a wake storm; it never holds a mixed entry.
+    /// Copy the newest entries into `out`, newest first. Returns how many were copied.
+    /// A slot a writer owns is skipped, and so is one a later wake took during the copy. In a storm the count can fall short of `min(out.len(), N, total)`. A mixed entry is never returned.
     pub fn snapshot(&self, out: &mut [Entry]) -> usize {
         let h = self.head.load(Ordering::Acquire);
         let want = out.len().min(N).min(h as usize);
@@ -395,8 +352,7 @@ impl<const N: usize> Ring<N> {
             }
             let (at, who, domain) =
                 (s.at.load(Ordering::Relaxed), s.who.load(Ordering::Relaxed), s.domain.load(Ordering::Relaxed));
-            // A word written after a writer took the slot is seen with the tag
-            // that writer left (BUSY, or its own): the entry is dropped.
+            // A word stored after a writer took the slot shows up with the tag that writer left (BUSY, or its own). Drop the entry.
             fence(Ordering::Acquire);
             if s.tag.load(Ordering::Relaxed) != t1 {
                 continue;
@@ -417,21 +373,18 @@ impl<const N: usize> Ring<N> {
     }
 }
 
-/// Slots allocated (one when the ring is off, so the type stays inhabited).
+/// Slots allocated. One when the ring is off, so the type stays inhabited.
 const SLOTS: usize = if ENABLED { ENTRIES } else { 1 };
 
 /// The machine's ring.
 pub static RING: Ring<SLOTS> = Ring::new();
 
-// ── The interrupt line in flight ────────────────────────────────────────────
-
 const LINE_SET: u64 = 1 << 32;
 const NO_LINE: AtomicU64 = AtomicU64::new(0);
 static IRQ_LINE: [AtomicU64; azos_limits::NR_CPUS as usize] = [NO_LINE; azos_limits::NR_CPUS as usize];
 
-/// `irq_dispatch` on `cpu` is about to queue the event of `line`: the wakes it
-/// makes are that line's. Interrupts are masked on the CPU for the whole
-/// delivery, so the cell has one writer.
+/// `irq_dispatch` on `cpu` is about to queue `line`. Wakes it makes belong to that line.
+/// Interrupts stay masked on this CPU for the whole delivery, so the cell has one writer.
 #[inline]
 pub fn irq_enter(cpu: usize, line: u32) {
     if ENABLED {
@@ -441,7 +394,7 @@ pub fn irq_enter(cpu: usize, line: u32) {
     }
 }
 
-/// The delivery is over.
+/// Delivery is finished. The cell is cleared so a later wake is not recorded as this line.
 #[inline]
 pub fn irq_leave(cpu: usize) {
     if ENABLED {
@@ -451,7 +404,7 @@ pub fn irq_leave(cpu: usize) {
     }
 }
 
-/// The line a delivery on `cpu` is making wakes for, if one is.
+/// The IRQ line in flight on `cpu`, if a delivery has one.
 #[inline(always)]
 pub fn irq_line(cpu: usize) -> Option<u32> {
     let v = IRQ_LINE.get(cpu)?.load(Ordering::Relaxed);

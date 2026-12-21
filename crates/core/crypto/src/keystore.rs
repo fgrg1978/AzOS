@@ -1,63 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The keystore: keys held for their users, each with a policy.
-//!
-//! A task that signs, seals or derives does not need the key, it needs the
-//! *use* of it. The keystore keeps the key and hands out a **handle**; the
-//! handle carries a [`Policy`], and every use is checked against it before the
-//! secret is touched. The kernel hosts it as the `keys` interface
-//! (`azos_devif::keys`, served by `azos_syscall::keys`); this module is the
-//! part that decides, pure and host-tested (`tests/host/crypto-tests`).
-//!
-//! # The policy
-//!
-//! * **purpose**: exactly one of [`purpose::SIGN`] (an Ed25519 seed),
-//!   [`purpose::SEAL`] (a key that seals and opens data), [`purpose::DERIVE`]
-//!   (a key children are derived from) or [`purpose::WRAP`] (a key that wraps
-//!   other keys). One key, one algorithm: a seed that also sealed data would
-//!   tie the strength of one use to the other.
-//! * **envelope**: who may use it. [`Envelope::Owner`] is any task of the
-//!   owner (`owner_root`, the user the Domain belongs to; 0 is the system);
-//!   [`Envelope::Image`] is the tasks of the owner that run the image that
-//!   made the key (its measurement). The envelope also goes into the
-//!   derivation of a persistent key, so another image cannot even name it.
-//! * **ttl**: seconds the handle lives from its creation; 0 is no expiry. An
-//!   expired handle's secret is wiped at the first use that finds it so.
-//! * **max uses**: how many uses the handle serves; 0 is no limit.
-//! * **wrappable**: whether the key may leave, wrapped under a
-//!   [`purpose::WRAP`] key ([`Op::Wrap`]). A key that is not wrappable never
-//!   leaves the keystore in any form.
-//! * **backend**: where the secret comes from and where it lives
-//!   ([`Backend`]): drawn at random and kept in RAM, or derived from a root
-//!   secret the board holds (the BOOTMETA board seed, a secret in a TPM NV
-//!   index, a secret on a sealed volume) so the same name gives the same key
-//!   at every boot and nothing is written.
-//!
-//! # Refusals
-//!
-//! A use is refused for exactly one of the reasons of the `key-use` decision
-//! record (`azos_decision::Rule::KeyUse`), checked in this order: the handle
-//! belongs to another owner or image ([`Reason::NotOwner`], 2); it expired
-//! ([`Reason::Expired`], 4); the key does not allow the op ([`Reason::NotAllowed`],
-//! 1); its uses are used up ([`Reason::Exhausted`], 3). The codes are the
-//! record's; a host test holds them to its table.
-//!
-//! # Per owner
-//!
-//! The table is shared and the slots are not: every slot records the owner it
-//! was made for, a lookup compares the caller's owner to it before anything
-//! else, and an owner can hold at most `per_owner` live handles, so one user
-//! cannot fill the table.
-//!
-//! # Construction of the sealed forms
-//!
-//! [`siv_seal`] is a synthetic-IV construction: the tag is
-//! `HMAC-SHA256(mac key, aad || data)` cut to 16 bytes, and the data is
-//! encrypted with ChaCha20 under the first 12 bytes of the tag as the nonce
-//! (as in RFC 5297, with the counter-mode stream of this crate). It needs no
-//! nonce from the caller and is deterministic: the same data under the same
-//! key and aad gives the same blob. Its output is exactly 48 bytes, which is
-//! what an op of the interface can carry in registers.
+//! A [`Policy`] is checked before the secret is touched. One purpose per key, so two uses do not share a strength. `owner_root` 0 is the system.
+//! Refusals run [`Reason::NotOwner`], then [`Reason::Expired`], [`Reason::NotAllowed`], [`Reason::Exhausted`]. [`siv_seal`] is SIV (RFC 5297): HMAC-SHA256 cut to 16 bytes, ChaCha20 nonce is the tag's first 12 bytes.
 
 use crate::chachapoly;
 use crate::ct::{ct_eq, secure_zero};
@@ -68,16 +12,14 @@ use crate::hkdf;
 pub const KEY_LEN: usize = 32;
 /// Bytes of a sealed block: 32 of data and a 16-byte tag.
 pub const SEALED_LEN: usize = KEY_LEN + 16;
-/// Bytes of a key's name.
 pub const NAME_LEN: usize = 16;
-/// Bytes of an Ed25519 signature.
 pub const SIG_LEN: usize = ed25519::ED25519_SIGNATURE_SIZE;
 /// Most live handles a table holds (a handle names its slot in 8 bits).
 pub const SLOTS_MAX: usize = 255;
 
 /// The purposes. A key has exactly one.
 pub mod purpose {
-    /// An Ed25519 seed: [`super::sign`], [`super::public_key`].
+    /// An Ed25519 seed.
     pub const SIGN: u8 = 1;
     /// A symmetric key: seals and opens 32-byte blocks.
     pub const SEAL: u8 = 2;
@@ -151,7 +93,6 @@ impl Backend {
     }
 }
 
-/// What a key allows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Policy {
     /// One of [`purpose`].
@@ -167,22 +108,19 @@ pub struct Policy {
 }
 
 impl Policy {
-    /// Is the purpose exactly one of [`purpose`]?
     pub const fn purpose_ok(&self) -> bool {
         self.purpose & purpose::ALL == self.purpose && self.purpose.count_ones() == 1
     }
 }
 
-/// Who is asking: the owner of the caller's Domain, the measurement of its
-/// image (all zeros when the loader did not measure it).
+/// Who is asking: the caller's Domain owner, and its image measurement (zeros if the loader did not measure it).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Principal {
     pub owner_root: u32,
     pub measurement: [u8; 32],
 }
 
-/// The use being made of a key, numbered as the `op` field of the `key-use`
-/// record: 1 sign, 2 decrypt (open or seal a block), 3 derive, 4 wrap, 5 export.
+/// The `op` field of a `key-use` record: 1 sign, 2 decrypt, 3 derive, 4 wrap, 5 export.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum Op {
@@ -194,8 +132,7 @@ pub enum Op {
     Export = 5,
 }
 
-/// Why a use was refused: the `reason` field of the `key-use` record, 0 being
-/// "allowed".
+/// The `reason` field of a `key-use` record. 0 is allowed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum Reason {
@@ -210,19 +147,15 @@ pub enum Reason {
     Expired = 4,
 }
 
-/// What a lookup can say.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Refusal {
     /// No live handle of that name (never made, destroyed, or its slot was reused).
     NoKey,
-    /// The handle exists and the policy refuses the use.
     Refused(Reason),
 }
 
-/// Why a key could not be made.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MakeError {
-    /// The policy is not valid (purpose, name, backend, ttl).
     BadPolicy,
     /// The table has no free slot, or the owner has used its share.
     Full,
@@ -230,12 +163,11 @@ pub enum MakeError {
     Mismatch,
 }
 
-/// A use that was admitted: a copy of the secret, wiped when dropped, and the
-/// policy it was admitted under.
+/// A copy of the secret, wiped on drop, and the policy it was admitted under.
 pub struct Admit {
     secret: [u8; KEY_LEN],
     pub policy: Policy,
-    /// The handle, for the record.
+    pub expires_s: u64,
     pub handle: u32,
 }
 
@@ -286,9 +218,7 @@ impl Slot {
         self.gen == 0
     }
 
-    /// The handle lapsed: the secret goes now, the slot stays (owner, policy)
-    /// so that the next use still says "expired" to its owner and "not yours"
-    /// to anyone else, until a later `insert` reuses it.
+    /// The secret goes and the slot stays, so the next use still says expired to its owner and not-yours to anyone else.
     fn wipe(&mut self) {
         secure_zero(&mut self.secret);
         self.expired = true;
@@ -298,7 +228,6 @@ impl Slot {
         self.expired || (self.expires_s != 0 && now_s >= self.expires_s)
     }
 
-    /// Does the principal stand where the key's envelope says?
     fn belongs_to(&self, who: &Principal) -> bool {
         self.owner == who.owner_root
             && match self.policy.envelope {
@@ -334,7 +263,6 @@ impl<const N: usize> Keystore<N> {
         (gen != 0 && s.gen == gen).then_some(i)
     }
 
-    /// Free the slots whose handles have lapsed.
     fn sweep(&mut self, now_s: u64) {
         for s in self.slots.iter_mut() {
             if !s.is_free() && s.lapsed(now_s) {
@@ -344,13 +272,10 @@ impl<const N: usize> Keystore<N> {
         }
     }
 
-    /// Live handles of `owner`.
     pub fn count_of(&self, owner: u32) -> usize {
         self.slots.iter().filter(|s| !s.is_free() && !s.expired && s.owner == owner).count()
     }
 
-    /// The handle of the live key `name` made for `who` with `policy`, if there
-    /// is one: opening a named key twice gives the same handle.
     fn find_named(&self, who: &Principal, name: &[u8; NAME_LEN], policy: &Policy, now_s: u64) -> Option<(usize, bool)> {
         self.slots.iter().position(|s| {
             !s.is_free() && !s.lapsed(now_s) && s.name == *name && s.owner == who.owner_root && s.policy.purpose == policy.purpose
@@ -361,11 +286,8 @@ impl<const N: usize> Keystore<N> {
         .map(|i| (i, self.slots[i].policy == *policy))
     }
 
-    /// Put `secret` in a slot for `who` under `policy`; the handle. `name` is
-    /// all zeros for a volatile key; for a persistent one a second call with
-    /// the same name and policy returns the first call's handle (and `secret`
-    /// is not stored again), and a second call with another policy is
-    /// [`MakeError::Mismatch`].
+    /// Store `secret` and return the handle. A volatile key has a zero name. A named key is persistent.
+    /// The same name and policy returns the first handle and does not store again. Another policy is [`MakeError::Mismatch`].
     pub fn insert(
         &mut self,
         who: &Principal,
@@ -374,13 +296,20 @@ impl<const N: usize> Keystore<N> {
         name: &[u8; NAME_LEN],
         secret: &[u8; KEY_LEN],
     ) -> Result<u32, MakeError> {
+        self.insert_before(who, now_s, policy, name, secret, 0)
+    }
+
+    /// Insert under an inherited absolute expiry (zero for an independent key).
+    pub fn insert_before(
+        &mut self, who: &Principal, now_s: u64, policy: Policy,
+        name: &[u8; NAME_LEN], secret: &[u8; KEY_LEN], parent_expires: u64,
+    ) -> Result<u32, MakeError> {
         if !policy.purpose_ok() {
             return Err(MakeError::BadPolicy);
         }
         let named = *name != [0u8; NAME_LEN];
         if named == (policy.backend == Backend::Volatile) {
-            // A name asks for a key that is the same at the next call or boot;
-            // a volatile one is drawn anew each time.
+            // A name is a key that stays the same. A volatile key is drawn anew and has none.
             return Err(MakeError::BadPolicy);
         }
         self.sweep(now_s);
@@ -405,18 +334,19 @@ impl<const N: usize> Keystore<N> {
             policy,
             name: *name,
             secret: *secret,
-            expires_s: if policy.ttl_s == 0 { 0 } else { now_s + u64::from(policy.ttl_s) },
+            expires_s: match (policy.ttl_s, parent_expires) {
+                (0, deadline) => deadline,
+                (ttl, 0) => now_s.saturating_add(u64::from(ttl)),
+                (ttl, deadline) => now_s.saturating_add(u64::from(ttl)).min(deadline),
+            },
             uses: 0,
             expired: false,
         };
         Ok(self.handle_of(i, gen))
     }
 
-    /// Check a use of `handle` by `who` and, if it is allowed, hand out the
-    /// secret. `need` is the purpose the op needs (`purpose::*`), or
-    /// [`NEED_WRAPPABLE`] for a key about to be wrapped, which needs
-    /// `wrappable` instead of a purpose. `counts` is whether the use is charged
-    /// to the key's `max_uses` (taking the public key is not a use of the secret).
+    /// Copy the secret if `who` may use `handle` for `need` (`purpose::*`, or [`NEED_WRAPPABLE`]).
+    /// `counts` charges `max_uses`. Taking the public key does not.
     pub fn admit(&mut self, who: &Principal, now_s: u64, handle: u32, need: u8, counts: bool) -> Result<Admit, Refusal> {
         let i = self.index_of(handle).ok_or(Refusal::NoKey)?;
         let s = &mut self.slots[i];
@@ -437,12 +367,10 @@ impl<const N: usize> Keystore<N> {
             }
             s.uses = s.uses.saturating_add(1);
         }
-        Ok(Admit { secret: s.secret, policy: s.policy, handle })
+        Ok(Admit { secret: s.secret, policy: s.policy, expires_s: s.expires_s, handle })
     }
 
-    /// The seconds a live handle has left (0: it does not expire), for a
-    /// child that may not outlive its parent. `None` when `admit` would not
-    /// find the handle.
+    /// Seconds a live handle has left (0: it does not expire), so a child cannot outlive its parent. `None` when `admit` would not find the handle.
     pub fn remaining_s(&self, handle: u32, now_s: u64) -> Option<u64> {
         let s = &self.slots[self.index_of(handle)?];
         if s.expires_s == 0 {
@@ -451,8 +379,7 @@ impl<const N: usize> Keystore<N> {
         Some(s.expires_s.saturating_sub(now_s).max(1))
     }
 
-    /// Destroy the handle: its secret is wiped and the slot is free. Only the
-    /// owner (and, for an image-bound key, the image) may.
+    /// Wipe the secret and free the slot. Only the owner may, and the image too when the key is image-bound.
     pub fn destroy(&mut self, who: &Principal, handle: u32) -> Result<(), Refusal> {
         let i = self.index_of(handle).ok_or(Refusal::NoKey)?;
         if !self.slots[i].belongs_to(who) {
@@ -464,16 +391,12 @@ impl<const N: usize> Keystore<N> {
     }
 }
 
-// ── The roots and the derivations ───────────────────────────────────────────
-
-/// The salt every handle's persistent key is derived under ([`derive_persistent`]).
+/// Salt every persistent key is derived under ([`derive_persistent`]).
 pub const ROOT_INFO: &[u8] = b"azos keystore key v1";
 const CHILD_INFO: &[u8] = b"azos keystore derive v1";
 
-/// What a backend's root answers: `HKDF-SHA256` with the root as the input key
-/// material. A root in kernel memory (`[u8; KEY_LEN]`) computes it here; a root
-/// the resident monitor keeps out of the kernel's reach (VIRT_SPLIT) is asked
-/// to, and the kernel never holds its bytes.
+/// `HKDF-SHA256` with the root as input key material. An in-kernel root computes it here.
+/// A root the resident monitor keeps out of reach (VIRT_SPLIT) is asked, and the kernel never holds its bytes.
 pub trait RootKdf {
     /// Does the board hold a root (not the all-zero one)?
     fn is_set(&self) -> bool;
@@ -491,13 +414,8 @@ impl RootKdf for [u8; KEY_LEN] {
     }
 }
 
-/// The secret of the persistent key `name` of `who` under `policy`, from the
-/// backend's root: `HKDF-SHA256(salt = ROOT_INFO, ikm = root,
-/// info = owner || purpose || envelope || image || name)`. The image is the
-/// measurement for an image-bound key and zeros for the others, so the key of
-/// one image is not the key of another, nor the key of one owner the key of
-/// another. `None` for a root of all zeros (the board holds none) and for a
-/// volatile policy.
+/// `HKDF-SHA256(salt = ROOT_INFO, ikm = root, info = owner || purpose || envelope || image || name)`.
+/// The image is the measurement for an image-bound key and zeros otherwise. `None` if the root is all zeros or the policy is volatile.
 pub fn derive_persistent<R: RootKdf + ?Sized>(
     root: &R,
     who: &Principal,
@@ -519,9 +437,7 @@ pub fn derive_persistent<R: RootKdf + ?Sized>(
     root.kdf(ROOT_INFO, &info, &mut out).then_some(out)
 }
 
-/// The key a child `label` of `parent` is: `HKDF-SHA256(salt = label,
-/// ikm = parent, info = CHILD_INFO || purpose)`. A child of another label, or
-/// of another purpose, is another key.
+/// `HKDF-SHA256(salt = label, ikm = parent, info = CHILD_INFO || purpose)`.
 pub fn derive_child(parent: &[u8; KEY_LEN], label: &[u8; NAME_LEN], child_purpose: u8) -> [u8; KEY_LEN] {
     let mut info = [0u8; CHILD_INFO.len() + 1];
     info[..CHILD_INFO.len()].copy_from_slice(CHILD_INFO);
@@ -535,24 +451,12 @@ pub fn derive_child(parent: &[u8; KEY_LEN], label: &[u8; NAME_LEN], child_purpos
     out
 }
 
-/// The salt of the console login's per-user key: no keystore handle can name
-/// a key made under it (a handle's keys come from [`ROOT_INFO`]), so the key
-/// of a user's login is out of reach of every task that holds `keys`.
+/// Salt of the console login key. A handle's keys come from [`ROOT_INFO`], so a `keys` holder cannot name this one.
 const LOGIN_USER_LABEL: &[u8] = b"azos console login user v1";
 const LOGIN_SEED_LABEL: &[u8] = b"azos console login seed v1";
 
-/// The public key the console credential `credential` has for the login
-/// `name` (user root `owner_root`) on a board whose root is `root`: the value
-/// the signed topology lists in the user's `[login.NAME]` row and the `login`
-/// op compares with.
-///
-/// Two steps, both HKDF-SHA256. The user's **record key** (purpose derive)
-/// is `HKDF(salt = LOGIN_USER_LABEL, ikm = root, info = owner_root || name)`:
-/// the board's secret, so a guess at the credential cannot be checked
-/// without it. The credential makes an Ed25519 **seed** from it,
-/// `HKDF(salt = credential, ikm = record key, info = LOGIN_SEED_LABEL)`, and
-/// the public part of that seed is the verifier. Neither the record key nor
-/// the seed is kept or returned. `None` for a root of all zeros.
+/// Verifier the topology lists for login `name`: `HKDF(salt = LOGIN_USER_LABEL, ikm = root, info = owner_root || name)`, then `HKDF(salt = credential, ikm = record key, info = LOGIN_SEED_LABEL)`.
+/// The board secret sits under the credential, so a guess cannot be checked alone. Neither key is kept. `None` if the root is all zeros.
 pub fn login_public<R: RootKdf + ?Sized>(
     root: &R,
     owner_root: u32,
@@ -580,11 +484,8 @@ pub fn login_public<R: RootKdf + ?Sized>(
     Some(public)
 }
 
-/// May a key of `req` be derived from a parent of `parent`, which has
-/// `parent_left_s` seconds left (0: no expiry), by `who`? The child's policy
-/// when it may: a child is volatile (it exists while its parent's secret does,
-/// and is the same key every time), its envelope is not wider than the parent's,
-/// and it does not outlive the parent.
+/// Child policy when `req` may derive from `parent` (`parent_left_s` 0: no expiry).
+/// The child is volatile (it lives while the parent's secret does), its envelope is not wider, and it does not outlive the parent.
 pub fn child_policy(parent: &Policy, parent_left_s: u64, req: &Policy) -> Option<Policy> {
     if !req.purpose_ok() || req.backend != Backend::Volatile || req.envelope < parent.envelope {
         return None;
@@ -597,14 +498,10 @@ pub fn child_policy(parent: &Policy, parent_left_s: u64, req: &Policy) -> Option
     Some(Policy { ttl_s: ttl.min(u64::from(u32::MAX)) as u32, ..*req })
 }
 
-// ── Using a secret ──────────────────────────────────────────────────────────
-
-/// The public key of the Ed25519 seed `seed`.
 pub fn public_key(seed: &[u8; KEY_LEN]) -> [u8; 32] {
     ed25519::public_from_seed(seed)
 }
 
-/// The signature of `msg` by the Ed25519 seed `seed`.
 pub fn sign(seed: &[u8; KEY_LEN], msg: &[u8]) -> [u8; SIG_LEN] {
     ed25519::sign_message(seed, msg)
 }
@@ -619,8 +516,7 @@ fn siv_keys(key: &[u8; KEY_LEN]) -> ([u8; KEY_LEN], [u8; KEY_LEN]) {
     (mac, enc)
 }
 
-/// Seal 32 bytes under `key`, bound to `aad` (see the module doc): the
-/// ciphertext, then the 16-byte tag.
+/// Seal 32 bytes under `key`, bound to `aad`: ciphertext, then the 16-byte tag.
 pub fn siv_seal(key: &[u8; KEY_LEN], aad: u8, data: &[u8; KEY_LEN]) -> [u8; SEALED_LEN] {
     let (mut mac, mut enc) = siv_keys(key);
     let t = hkdf::hmac_sha256(&mac, &[&[aad], data]);
@@ -639,8 +535,7 @@ pub fn siv_seal(key: &[u8; KEY_LEN], aad: u8, data: &[u8; KEY_LEN]) -> [u8; SEAL
     out
 }
 
-/// The data of a block sealed by [`siv_seal`] under `key` with `aad`; `None`
-/// for a block of another key, another `aad` or other bytes.
+/// Open a [`siv_seal`] block. `None` for another key, another `aad`, or other bytes.
 pub fn siv_open(key: &[u8; KEY_LEN], aad: u8, sealed: &[u8; SEALED_LEN]) -> Option<[u8; KEY_LEN]> {
     let (mut mac, mut enc) = siv_keys(key);
     let mut nonce = [0u8; chachapoly::NONCE_LEN];

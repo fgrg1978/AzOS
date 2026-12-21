@@ -11,7 +11,7 @@ pub(crate) fn kernel_mmio_windows() -> impl Iterator<Item = (usize, usize)> {
 }
 
 const BOARD_WINDOWS: &[(usize, usize)] = {
-    #[allow(unused_imports)]
+    #[allow(unused_imports, reason = "ramfb on non-starfive and non-spacemit boards uses the firmware window address")]
     use azos_drv_base::platform::hw;
     &[
         #[cfg(not(any(feature = "starfive", feature = "spacemit")))]

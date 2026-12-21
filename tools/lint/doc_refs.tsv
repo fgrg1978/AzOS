@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# tools/lint/doc_refs.py exceptions: file-glob<TAB>name-glob<TAB>reason
+*	USERSPACE_*	the symbols of config/Kconfig.userspace, which gen_userspace_kconfig.py writes and git ignores
+Documentation/design/prior-art/*	*	prior-art notes name the identifiers of other systems
+Documentation/linux.md	CONFIG_*	Linux kernel option names, which the Linux personality discusses
+Documentation/debugging.md	CONFIG_*	Linux kernel option names, which the debugging notes compare with
+Documentation/building.md	CONFIG_*	Linux and U-Boot option names and placeholders in the build notes
+*	CLOCK_*	POSIX clock ids, which the Linux personality serves by number
+*	LANDLOCK_*	Linux Landlock ABI names
+*	TPM_RC_*	TPM 2.0 response codes
+*	FEAT_*	Arm architecture feature names
+*	ID_AA64*	Arm system register names
+*	*RESOLVE_BENEATH	the Linux openat2 flag the native resolve rule is compared with
+Documentation/abi.md	AT_HWCAP	the Linux auxiliary-vector key the ABI compares against
+Documentation/abi.md	DOMAIN_STAT	a retired op named by a range; the op names live in RETIRED_OPS
+Documentation/abi.md	DOMAIN_TRUNCATE	a retired op named by a range; the op names live in RETIRED_OPS
+Documentation/storage.md	BLK_DISCARD	the Linux block-layer request flag
+Documentation/memory.md	BLK_DISCARD	the Linux block-layer request flag
+Documentation/storage.md	VIRTIO_BLK_F_MQ	a virtio-blk feature bit of the virtio specification
+Documentation/design/lx-driver-slices.md	IRQF_PERCPU	a Linux kernel interrupt flag
+Documentation/lx-limits.md	EXPORT_SYMBOL_GPL	the Linux kernel macro
+Documentation/config.md	*MY_TABLE_ENTRIES	a made-up name in the how-to for a new limit
+Documentation/drivers.md	KCONFIG_SYMBOL	a placeholder in a driver-registration example
+Documentation/design/static-topology.md	Topology::set_last_task_	a wildcard: the setters set_last_task_*
+SECURITY.md	tools/keys/prod_pub.bin	the production key is not in the repository
+formal/README.md	formal/kani	the text says that directory does not exist
+Documentation/idl.md	Name*::*	NameClient and NameIdl stand for the types the azos_interface macro generates for an interface called Name
+Documentation/building.md	ALL_CAPS	the lint table names the class of name doc_refs checks, not a name

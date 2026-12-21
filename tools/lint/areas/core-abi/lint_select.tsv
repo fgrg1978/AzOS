@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Files a lint of this area reads that its gate_tier.sh block does not name: path, TAB, lint.
+tools/lint/abi_snapshot.py	api surface lint
+tools/lint/service_map_lint.py	service hot lint

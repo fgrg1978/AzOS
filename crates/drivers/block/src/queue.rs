@@ -1,47 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Per-hart submission queues, merge, plug, and the [`HwQueue`] a device
-//! implements (Kconfig `BLK_QUEUE_DEPTH`, `BLK_MERGE_MAX`, `BLK_IOSCHED`).
-//!
-//! [`ReqQueue::submit`] refuses a request with no owner, and only requests of
-//! one owner are merged. A MemObj request is `UNSUPPORTED`: this layer reaches
-//! kernel buffers only. [`ReqQueue::transfer`] cuts a longer run into the
-//! device's largest command, at most `BLK_QUEUE_DEPTH` in flight. A task that
-//! holds tickets never sleeps for a slot ([`Failure::Full`]): two tasks asleep
-//! for slots would wait on each other's finished requests.
-//!
-//! Each hart's slots sit behind a spinlock held for a push or a pop and never
-//! across a wait (owner rule F1). There is no I/O thread: whoever submits or
-//! waits runs [`ReqQueue::pump`]. One task is the reaper and sleeps in
-//! [`HwQueue::wait`] for at most a slice; other waiters sleep on a timer for
-//! at most a slice ([`Sleepers`]). A dropped wake costs a slice, not the task.
-//!
-//! A submitter does not return while its request is started: the lent buffer
-//! is used by whoever completes the command. [`BlockRequest::deadline_ns`] is
-//! a start-by time ([`Outcome::Deadline`]). A started command's budget belongs
-//! to the device, and a started request is never recalled.
-//!
-//! [`HwStatus::Timeout`] is reported as [`TimeoutAction::Failed`]. The first
-//! [`Claim::Dead`] is [`TimeoutAction::Offline`]; later requests end
-//! `Outcome::Io` at once. The sink runs with no queue lock held and must not
-//! do block I/O.
-//!
-//! `BLK_IOSCHED`: `none` is oldest-first (a deadline still ends a request, but
-//! does not move it ahead); `mq-deadline` is earliest deadline, then oldest;
-//! `rt-deadline` is that with the real-time class first and one slot per hart
-//! reserved for it. The class is stamped at submit by a source only the kernel
-//! registers ([`set_rt_class_source`]). Hardware command slots are not
-//! reserved. A real-time task still never does block I/O (`blkdev::rt_io_check`).
-//!
-//! [`ReqQueue::plug`] holds a task's submissions until the plug drops, so one
-//! transfer is queued before the first command starts and one `PREFLUSH`
-//! covers every request submitted before it. Otherwise requests are unordered.
-//! `FUA` is native; a device without [`HwCaps::fua`] is refused (`UNSUPPORTED`)
-//! rather than faked with a flush.
-//!
-//! [`ReqQueue::discard`] cuts ranges to [`HwCaps::max_discard_sectors`] (0
-//! refuses). A discard is a hint: this layer neither orders it against writes
-//! nor knows which sectors are still wanted. Every request is waited for.
+//! Per-hart request queues in front of a [`HwQueue`]: merge, plug, and schedule.
+//! A task that holds tickets never sleeps for a slot, and a started request is never recalled.
 
 use azos_devif::block::{BlockRequest, FLAG_FUA, FLAG_PREFLUSH, REQ_DISCARD, REQ_READ, REQ_WRITE};
 use azos_devif::outcome;
@@ -58,21 +18,16 @@ const HARTS: usize = azos_limits::NR_CPUS;
 const DEPTH: usize = azos_limits::BLK_QUEUE_DEPTH as usize;
 /// Requests merged into one command (Kconfig `BLK_MERGE_MAX`).
 const MERGE_MAX: usize = azos_limits::BLK_MERGE_MAX as usize;
-/// Longest sleep of the reaper between completion checks: a slice, never a
-/// deadline (an idle CPU under `-icount sleep=off` jumps its clock to the next
-/// timer, and one sleep to a deadline would declare a live device dead).
-/// Kconfig `WAIT_SLICE_US`.
+/// Reaper sleep (`WAIT_SLICE_US`): a slice, never a deadline. An idle CPU under
+/// `-icount sleep=off` jumps to the next timer and would call a live device dead.
 const SLICE_NS: u64 = azos_sync::waitstat::SLICE_NS;
-/// Longest sleep of a submitter that waits for a free slot: nobody is bound to
-/// wake it (the slots are held by tickets whose owners may not be waiting), so
-/// the wake is only the fast path and this is the bound.
+/// How long a submitter sleeps for a free slot. Ticket holders may not be
+/// waiting, so a wake is only the fast path and this bounds the sleep.
 const SPACE_SLICE_NS: u64 = 10 * SLICE_NS;
-/// Tasks that can be registered on one [`Sleepers`] list at once. A task that
-/// finds it full still sleeps (for its slice), it just is not woken early.
+/// Registered sleepers on one list. A task that finds it full still sleeps its slice, but is not woken early.
 const SLEEPERS: usize = 16;
 
-/// Slots of each hart's queue that only the real-time class may take
-/// (`rt-deadline`).
+/// Per-hart request slots only `rt-deadline` may take. Hardware command tags are not reserved.
 const RT_RESERVE: usize = 1;
 
 const _: () = assert!(DEPTH >= 2 && DEPTH <= 64 && MERGE_MAX >= 1 && MERGE_MAX <= 16 && HARTS >= 1);
@@ -81,18 +36,19 @@ const _: () = assert!(DEPTH > RT_RESERVE);
 /// How the request layer picks the next request (Kconfig `BLK_IOSCHED`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sched {
-    /// The oldest request first.
+    /// Oldest first. A deadline still ends a request, but does not move it ahead.
     None,
     /// The earliest deadline first, then the oldest.
     MqDeadline,
-    /// [`Sched::MqDeadline`] with the real-time class ahead of every other,
-    /// and a reserved slot per hart for it.
+    /// [`Sched::MqDeadline`], with the real-time class first and one reserved slot per hart.
     RtDeadline,
 }
 
 impl Sched {
+    /// Kconfig `BLK_IOSCHED_RT_DEADLINE`, read apart from [`Sched::CONFIGURED`] so a boot test can expect it.
+    pub const RT_CONFIGURED: bool = azos_limits::BLK_IOSCHED_RT_DEADLINE;
     /// The scheduler Kconfig `BLK_IOSCHED` chose.
-    pub const CONFIGURED: Sched = if azos_limits::BLK_IOSCHED_RT_DEADLINE {
+    pub const CONFIGURED: Sched = if Self::RT_CONFIGURED {
         Sched::RtDeadline
     } else if azos_limits::BLK_IOSCHED_MQ_DEADLINE {
         Sched::MqDeadline
@@ -102,31 +58,29 @@ impl Sched {
 }
 
 azos_common::ro_hook! {
-    /// "Does the calling task's request serve a durable record that waits for
-    /// the medium?" (the kernel's answer from the flight recorder and the
-    /// FAT32 write-back). Read at submit, under `rt-deadline` only: a request
-    /// made while it answers `true` is of the real-time class. Unset until
-    /// the kernel registers it (boot): no request is then real-time.
+    /// Whether the caller's request serves a durable record waiting on the medium.
+    /// Read at submit under `rt-deadline` only. Unset at boot: no request is real-time.
     static RT_CLASS_SRC: fn() -> bool;
 }
 
-/// Register the source of the real-time class (the kernel, at boot). Only
-/// `rt-deadline` reads it.
+/// Register who answers the real-time class. Only `rt-deadline` reads it.
 pub fn set_rt_class_source(f: fn() -> bool) {
     RT_CLASS_SRC.set(f);
 }
 
+static RT_ADMITTED: AtomicU32 = AtomicU32::new(0);
+
+/// Requests of every queue that took a slot in the real-time class since boot (wraps).
+pub fn rt_admitted() -> u32 {
+    RT_ADMITTED.load(Ordering::Relaxed)
+}
+
 azos_common::ro_hook! {
-    /// Where a timed-out command and a device found dead are reported (the
-    /// kernel: the `Rule::BlockTimeout` decision record). Unset: not reported.
+    /// Where a timeout or a dead device is reported (`Rule::BlockTimeout`). Unset: not reported.
     static TIMEOUT_SINK: fn(TimeoutAction, u64, u64);
 }
 
-/// What the layer did about a device that stopped answering; the values are
-/// the `action` field of the `block-timeout` decision record
-/// (`azos_decision::Rule::BlockTimeout`; 2 reset the device, 5 latched it
-/// dead with its resets spent and 6 the reset did not bring it back are the
-/// driver's, `azos_drv_api::recovery::Action`).
+/// Request-layer actions in a `block-timeout` record. The driver reports [`azos_drv_api::recovery::Action`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TimeoutAction {
@@ -136,20 +90,14 @@ pub enum TimeoutAction {
     Offline = 4,
 }
 
-/// Register where timeouts are reported (the kernel, at boot): called as
-/// `sink(action, first sector, milliseconds the command was in the device)`;
-/// the milliseconds are 0 for [`TimeoutAction::Offline`].
+/// Register the timeout report. Called with no queue lock held, and it must not
+/// do block I/O. Arguments are action, first sector, and milliseconds (0 if offline).
 pub fn set_timeout_sink(f: fn(TimeoutAction, u64, u64)) {
     TIMEOUT_SINK.set(f);
 }
 
-/// Tasks asleep for a change on one queue, by TID.
-///
-/// A `WaitQueue` sleep has no deadline, so a sleeper blocks on a timer for at
-/// most a slice: a dropped wake costs the slice and the waiter looks again.
-/// Lock-free: the sleeper stores its TID, then reads the epoch; the waker
-/// bumps the epoch, then reads the TIDs (`SeqCst`). One of the two sees the
-/// other.
+/// TIDs asleep for one queue. A wait has no deadline, so a dropped wake costs a
+/// slice. The sleeper stores its TID, then reads the epoch; the waker does the opposite.
 struct Sleepers {
     tids: [AtomicU32; SLEEPERS],
     /// Which counter an expiry with no wake is booked to.
@@ -161,9 +109,7 @@ impl Sleepers {
         Sleepers { tids: [const { AtomicU32::new(0) }; SLEEPERS], site }
     }
 
-    /// Sleep for at most `slice_ns` unless `changed()` already holds. A wake
-    /// ends it early. An expiry with `changed()` already true is a lost wake
-    /// (`waitstat`).
+    /// Sleep at most `slice_ns` unless `changed()` already holds. An expiry that is already changed is a lost wake.
     fn sleep(&self, slice_ns: u64, changed: impl Fn() -> bool) {
         let tid = azos_sync::wait_seam::current();
         let can_block = tid != 0 && azos_sync::wait_seam::installed();
@@ -212,8 +158,7 @@ pub enum Outcome {
     Ok,
     /// The device failed the request, or died.
     Io,
-    /// Reset abandoned the request ([`HwStatus::Reset`]). A write may have
-    /// reached the medium. Not retried; the caller sees an error like `Io`.
+    /// Reset abandoned the request. A write may have reached the medium, and it is not retried.
     Reset,
     /// The device does not implement it (see [`HwStatus::Unsupported`]).
     Unsupported,
@@ -236,19 +181,16 @@ impl Outcome {
 /// Why a transfer or a submit did not succeed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
-    /// Refused before it was queued: the interface layer's code
-    /// (`REFUSED` for no owner, `BAD_ARGUMENT`, `UNSUPPORTED`).
+    /// Refused before queueing: `REFUSED` (no owner), `BAD_ARGUMENT`, or `UNSUPPORTED`.
     Refused(u32),
     /// Queued, and ended this way.
     Ended(Outcome),
-    /// Not queued: no free slot. Only [`ReqQueue::try_submit`] and
-    /// [`Plug::submit`] answer it. Collect one (`wait`) and try again: sleeping
-    /// for a slot while holding finished requests starves the others.
+    /// Not queued: no free slot. Sleeping for one while holding tickets starves
+    /// the other waiters. If holding tickets, collect one before retrying.
     Full,
 }
 
-/// The handle of a submitted request: [`ReqQueue::wait`] takes it. The slot is
-/// held until then.
+/// A submitted request. [`ReqQueue::wait`] collects it and holds the slot until then.
 #[derive(Clone, Copy, Debug)]
 pub struct Ticket {
     hart: u8,
@@ -261,19 +203,16 @@ enum St {
     Free,
     /// Waiting to be picked.
     Queued,
-    /// In a command the device holds (or is being handed to it).
+    /// Handed to the device, or being handed over. A started request is not recalled.
     Picked,
     /// Over; the submitter has not collected it yet.
     Done,
 }
 
-/// The submitter's buffer, as a raw pointer. The submitter is blocked in
-/// [`ReqQueue::wait`] until the request is `Done`, which is what makes every
-/// access to it by another task sound.
+/// Buffer lent under [`ReqQueue::submit`]'s safety contract until the ticket is collected.
 #[derive(Clone, Copy)]
 struct BufPtr(*mut u8);
-// SAFETY: see the type's doc; the pointer is only dereferenced while its
-// owner waits for the request that carries it.
+// SAFETY: the loan covers dispatch and completion, whichever task runs them.
 unsafe impl Send for BufPtr {}
 
 #[derive(Clone, Copy)]
@@ -288,7 +227,7 @@ struct Entry {
     plug: u32,
     /// The flush `PREFLUSH` asks for has happened.
     preflushed: bool,
-    /// The real-time class (`rt-deadline`): see the module doc.
+    /// Real-time class under `rt-deadline`, stamped at submit from the kernel's source.
     rt: bool,
     out: Outcome,
     req: BlockRequest,
@@ -349,16 +288,14 @@ fn older(a: u32, b: u32) -> bool {
 /// A queued request's place in the pick order ([`ReqQueue::rank`]).
 #[derive(Clone, Copy)]
 struct Rank {
-    /// 0 for the real-time class under `rt-deadline`, else 1 (0 for all
-    /// others: the class does not order them).
+    /// 0 for real-time under `rt-deadline`, else 1. Other schedulers use 0 for every request.
     class: u8,
     /// Absolute deadline, `u64::MAX` for none (and under `none`).
     due: u64,
     seq: u32,
 }
 
-/// `a` is started before `b`: lower class, then earlier deadline, then
-/// older.
+/// `a` starts before `b`: lower class, then earlier deadline, then older.
 fn goes_before(a: &Rank, b: &Rank) -> bool {
     if a.class != b.class {
         return a.class < b.class;
@@ -426,15 +363,12 @@ pub struct ReqQueue {
     preflush_busy: AtomicBool,
     /// The device answered [`Claim::Dead`]: reported once.
     offline: AtomicBool,
-    /// The device reported a tag the layer holds no command for: its slot
-    /// bookkeeping cannot be trusted, so nothing more is started on it.
+    /// A completion named an unknown tag, so the slot map is not trusted and nothing more starts.
     broken: AtomicBool,
     /// The task that sleeps in the device for everyone.
     reaper: AtomicBool,
-    /// Bumped before every wake of `done` / `space`: a sleeper registers,
-    /// then asks "did anything happen since I last looked?" of the epoch, so
-    /// a wake can never fall between its check and its sleep; and a wake
-    /// that does not arrive costs a slice, not the task ([`Sleepers`]).
+    /// Bumped before waking `done` or `space`, so a wake cannot land between the
+    /// check and the sleep. A wake that never arrives costs a slice, not the task.
     done_epoch: AtomicU32,
     space_epoch: AtomicU32,
     /// Waiters for `done_epoch` to move, and submitters for `space_epoch`.
@@ -475,21 +409,19 @@ impl ReqQueue {
         }
     }
 
-    /// Is the request being submitted of the real-time class? Only under
-    /// `rt-deadline`, and as the kernel's source answers for the caller.
+    /// Whether this submit is real-time: only under `rt-deadline`, as the kernel source answers.
     fn is_rt(&self) -> bool {
         self.sched == Sched::RtDeadline && RT_CLASS_SRC.get().is_some_and(|serves_record| serves_record())
     }
 
-    /// Queue `req` and start it as soon as the device can take it. `buf` is
-    /// the kernel buffer of a read (written) or a write (read), `count * 512`
-    /// bytes; null for a flush or a discard. Sleeps for a free slot, so a caller
-    /// that holds tickets of its own uses [`try_submit`](Self::try_submit).
+    /// Queue `req` and start it when the device can. `buf` is the kernel buffer
+    /// (`count * 512` bytes; written on read, read on write), or null for no data.
+    /// Sleeps for a slot, so a caller that holds tickets uses [`try_submit`](Self::try_submit).
     ///
     /// # Safety
     ///
-    /// `buf` must stay valid, and for a read untouched, until [`wait`](Self::wait)
-    /// returns for the ticket.
+    /// Keep the buffer valid until [`wait`](Self::wait) returns for the ticket.
+    /// For a read the queue needs exclusive access. For a write the bytes must remain immutable.
     pub unsafe fn submit<H: HwQueue + ?Sized>(&self, hw: &H, req: &BlockRequest, buf: *mut u8) -> Result<Ticket, Failure> {
         let t = self.enqueue(hw, hw.cpu() % HARTS, req, buf, 0, true)?;
         self.pump(hw);
@@ -508,11 +440,9 @@ impl ReqQueue {
         Ok(t)
     }
 
-    /// [`try_submit`](Self::try_submit) without the pump: queue `req` and
-    /// return, touching no device register. Whoever next runs
-    /// [`pump`](Self::pump) or [`wait`](Self::wait) starts it. For a submitter
-    /// that must not do device work (an io_ring submit: owner rule, only
-    /// enqueue) and hands the ticket to a task that does.
+    /// Queue `req` and return without touching a device register. The next
+    /// [`pump`](Self::pump) or [`wait`](Self::wait) starts it, for a submitter
+    /// that must not do device work and hands the ticket to a task that does.
     ///
     /// # Safety
     ///
@@ -521,8 +451,7 @@ impl ReqQueue {
         self.enqueue(hw, hw.cpu() % HARTS, req, buf, 0, false)
     }
 
-    /// Hold back this task's submissions until the plug drops. Submit through
-    /// [`Plug::submit`].
+    /// Hold this task's submissions until the plug drops. Submit through [`Plug::submit`].
     pub fn plug<'q, H: HwQueue + ?Sized>(&'q self, hw: &'q H) -> Plug<'q, H> {
         let mut token = self.gen.fetch_add(1, Ordering::Relaxed);
         if token == 0 {
@@ -531,8 +460,7 @@ impl ReqQueue {
         Plug { q: self, hw, hart: hw.cpu() % HARTS, token }
     }
 
-    /// Put `req` in a slot of `hart`'s queue. With no free slot: sleep for one
-    /// (`block`, the caller holds no ticket) or answer [`Failure::Full`].
+    /// Put `req` on `hart`'s queue. Sleep for a slot when `block` (no ticket held), or return [`Failure::Full`].
     fn enqueue<H: HwQueue + ?Sized>(&self, hw: &H, hart: usize, req: &BlockRequest, buf: *mut u8, plug: u32, block: bool) -> Result<Ticket, Failure> {
         let due_ns = self.admit(&hw.caps(), req, buf)?;
         loop {
@@ -548,7 +476,8 @@ impl ReqQueue {
         }
     }
 
-    /// What `caps` lets through; the request's due time on the clock.
+    /// The request's start-by time, or why it is refused. A MemObj is unsupported:
+    /// this layer reaches kernel buffers only.
     fn admit(&self, caps: &HwCaps, req: &BlockRequest, buf: *mut u8) -> Result<u64, Failure> {
         req.check().map_err(Failure::Refused)?;
         if req.mem != 0 {
@@ -557,9 +486,8 @@ impl ReqQueue {
         if req.op == REQ_DISCARD && caps.max_discard_sectors == 0 {
             return Err(Failure::Refused(outcome::UNSUPPORTED));
         }
-        // FUA is a bit of the write command: a device that has none (virtio-blk)
-        // is not asked, and says so here instead of making the write durable
-        // some other way behind the caller's back.
+        // FUA is a bit of the write. A device without it is refused here, rather
+        // than a flush invented behind the caller's back.
         if req.flags & FLAG_FUA != 0 && !caps.fua {
             return Err(Failure::Refused(outcome::UNSUPPORTED));
         }
@@ -575,12 +503,11 @@ impl ReqQueue {
         Ok(if req.deadline_ns == 0 { u64::MAX } else { now_ns().saturating_add(req.deadline_ns) })
     }
 
-    /// One try at a slot of `hart`'s queue; `Err` carries the `space_epoch`
-    /// seen before the try, for the sleep when every slot is taken.
+    /// One try for a slot on `hart`. `Err` is the `space_epoch` from before
+    /// the try, so the sleep can wait for a change.
     fn place(&self, hart: usize, req: &BlockRequest, buf: *mut u8, plug: u32, due_ns: u64) -> Result<Ticket, u32> {
         let seen = self.space_epoch.load(Ordering::SeqCst);
-        // Asked again after every sleep: a durable record may have come
-        // to wait meanwhile.
+        // Asked again after each sleep: a durable record may have started waiting.
         let rt = self.is_rt();
         // Free slots an ordinary request leaves for the real-time class.
         let keep = if self.sched == Sched::RtDeadline && !rt { RT_RESERVE } else { 0 };
@@ -607,6 +534,9 @@ impl ReqQueue {
             buf: BufPtr(buf),
         };
         self.used[hart].fetch_add(1, Ordering::Release);
+        if rt {
+            RT_ADMITTED.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(Ticket { hart: hart as u8, idx: idx as u8, gen })
     }
 
@@ -618,8 +548,7 @@ impl ReqQueue {
         }
     }
 
-    /// Collect the outcome of `t`, running the device meanwhile. Frees the
-    /// request's slot.
+    /// Collect `t`, running the device until it finishes, then free its slot.
     pub fn wait<H: HwQueue + ?Sized>(&self, hw: &H, t: Ticket) -> Outcome {
         azos_sync::lockdep::might_wait_device("block request wait");
         loop {
@@ -654,17 +583,14 @@ impl ReqQueue {
         Some(out)
     }
 
-    /// Something a waiter may be waiting for happened.
+    /// A waiter may be waiting: bump the epoch, then wake.
     fn signal_done(&self) {
         self.done_epoch.fetch_add(1, Ordering::SeqCst);
         self.done.wake_all();
     }
 
-    /// Wait for something to change: as the reaper, in the device; else asleep
-    /// on the list the reaper wakes, for at most a slice.
-    ///
-    /// `seen` is the `done_epoch` the caller read before it last looked at
-    /// its request.
+    /// Wait for a change: the reaper sleeps in the device, everyone else on its
+    /// list, for at most a slice. `seen` is the `done_epoch` from before the last look.
     fn sleep<H: HwQueue + ?Sized>(&self, hw: &H, seen: u32) {
         if self.reaper.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             let slept = hw.wait(now_ns().saturating_add(SLICE_NS));
@@ -678,8 +604,7 @@ impl ReqQueue {
         }
     }
 
-    /// Reap what the device finished, then start whatever is queued and the
-    /// device can take.
+    /// Reap finished commands, then start queued work the device can take.
     pub fn pump<H: HwQueue + ?Sized>(&self, hw: &H) {
         self.pending.store(true, Ordering::SeqCst);
         loop {
@@ -689,8 +614,11 @@ impl ReqQueue {
                 return;
             };
             self.pending.store(false, Ordering::SeqCst);
-            self.dispatch_all(hw);
+            let died_at = self.dispatch_all(hw);
             drop(guard);
+            if let Some(lba) = died_at {
+                report(TimeoutAction::Offline, lba, 0);
+            }
             if !self.pending.load(Ordering::SeqCst) {
                 return;
             }
@@ -702,8 +630,8 @@ impl ReqQueue {
         let n = hw.reap(&mut out);
         for d in &out[..n.min(HW_TAGS_MAX)] {
             let Some(g) = self.inflight.lock().get_mut(d.tag as usize).and_then(|s| s.take()) else {
-                // Releasing the tag could free one a submitter claimed and has
-                // not started yet, so it stays as it is and the device is cut off.
+                // Do not release the tag: it may be one a submitter claimed and has not
+                // started, so the device is cut off instead.
                 if !cfg!(feature = "queue-foreign-tag-canary") {
                     self.broken.store(true, Ordering::SeqCst);
                 }
@@ -758,8 +686,7 @@ impl ReqQueue {
     /// The pre-flush ended with `status`.
     fn preflush_over(&self, before: u32, status: HwStatus) {
         self.preflush_busy.store(false, Ordering::SeqCst);
-        // A device that has nothing to flush (`Unsupported`) has
-        // nothing to order either.
+        // A device with nothing to flush (`Unsupported`) has nothing to order either.
         self.cover(before, match status {
             HwStatus::Io | HwStatus::Timeout => Outcome::Io,
             HwStatus::Reset => Outcome::Reset,
@@ -783,8 +710,7 @@ impl ReqQueue {
                 e.st = St::Done;
                 e.out = out;
                 if g.kind == Kind::Write && out == Outcome::Ok {
-                    // The write ledger (`write_observer::account`): a leaf
-                    // sink that does atomics only, so the hart lock may be held.
+                    // The write ledger only does atomics, so it may run under the hart lock.
                     crate::write_observer::account(e.req.owner, e.req.count as u64 * SECTOR as u64);
                 }
             }
@@ -792,8 +718,7 @@ impl ReqQueue {
         self.signal_done();
     }
 
-    /// The flush that started when sequence `before` was next is over: the
-    /// `PREFLUSH` requests queued before it may go (`Ok`), or fail with it.
+    /// The pre-flush that started at sequence `before` is over: earlier `PREFLUSH` requests proceed, or fail with it.
     fn cover(&self, before: u32, out: Outcome) {
         for h in 0..HARTS {
             if self.used[h].load(Ordering::Acquire) == 0 {
@@ -814,15 +739,18 @@ impl ReqQueue {
         self.signal_done();
     }
 
-    fn dispatch_all<H: HwQueue + ?Sized>(&self, hw: &H) {
+    /// Start what the device takes. Returns the first sector of the request that found the device dead, the
+    /// first time: the caller reports it once the dispatch lock is released.
+    fn dispatch_all<H: HwQueue + ?Sized>(&self, hw: &H) -> Option<u64> {
         let caps = hw.caps();
+        let mut died_at = None;
         loop {
-            let Pick::Group(mut g) = self.pick(&caps) else { return };
+            let Pick::Group(mut g) = self.pick(&caps) else { return died_at };
             let claim = if self.broken.load(Ordering::SeqCst) { Claim::Dead } else { hw.claim() };
-            let tag = match self.tag_of(&g, claim) {
+            let tag = match self.tag_of(&g, claim, &mut died_at) {
                 Ok(tag) => tag,
                 Err(true) => continue,
-                Err(false) => return,
+                Err(false) => return died_at,
             };
             g.started = azos_time::now();
             self.inflight.lock()[tag as usize] = Some(g);
@@ -832,7 +760,7 @@ impl ReqQueue {
                 // Out of service for a while: the request waits, as for `Busy`.
                 if hw.parked() {
                     self.give_back(&g);
-                    return;
+                    return died_at;
                 }
                 self.fail(&g, Outcome::Io);
             }
@@ -840,14 +768,13 @@ impl ReqQueue {
     }
 
     /// The tag `claim` gives `g`; `Err(true)`: `g` is over, pick the next;
-    /// `Err(false)`: `g` is back in the queue, the device cannot take more.
-    fn tag_of(&self, g: &Group, claim: Claim) -> Result<u8, bool> {
+    /// `Err(false)`: `g` is back in the queue, the device cannot take more. A dead device, the first
+    /// time, leaves `g`'s sector in `died_at`.
+    fn tag_of(&self, g: &Group, claim: Claim, died_at: &mut Option<u64>) -> Result<u8, bool> {
         match claim {
             Claim::Tag(t) if (t as usize) < HW_TAGS_MAX => Ok(t),
             Claim::Tag(_) => {
-                // A device offering more tags than the layer tracks
-                // breaks the `HwQueue` contract; nothing can be started
-                // on it.
+                // More tags than the layer tracks breaks the `HwQueue` contract, so nothing starts.
                 self.fail(g, Outcome::Io);
                 Err(true)
             }
@@ -858,7 +785,7 @@ impl ReqQueue {
             Claim::Dead => {
                 self.fail(g, Outcome::Io);
                 if !self.offline.swap(true, Ordering::SeqCst) {
-                    report(TimeoutAction::Offline, g.lba, 0);
+                    *died_at = Some(g.lba);
                 }
                 Err(true)
             }
@@ -913,8 +840,7 @@ impl ReqQueue {
         Some(n)
     }
 
-    /// Where a queued request stands in the scheduler's order: smaller goes
-    /// first ([`goes_before`]).
+    /// Sort key for a queued request: smaller starts first ([`goes_before`]).
     fn rank(&self, e: &Entry) -> Rank {
         match self.sched {
             Sched::None => Rank { class: 0, due: u64::MAX, seq: e.seq },
@@ -923,9 +849,8 @@ impl ReqQueue {
         }
     }
 
-    /// Choose the next command: the queued request the scheduler ranks
-    /// first ([`Sched`]), with its neighbours merged into it. Marks what it
-    /// takes `Picked`. Requests past their deadline end here.
+    /// The next command: the best queued request, with neighbours merged in.
+    /// What it takes is marked `Picked`. A request past its deadline ends here.
     fn pick(&self, caps: &HwCaps) -> Pick {
         let now = now_ns();
         let flush_busy = self.preflush_busy.load(Ordering::SeqCst);
@@ -991,8 +916,7 @@ impl ReqQueue {
         if !matches!(g.kind, Kind::Read | Kind::Write) {
             return Pick::Group(g);
         }
-        // Merge: neighbours of the same owner and operation, adjacent at
-        // either end, while the command stays within the device's largest.
+        // Merge same-owner neighbours of the same operation onto either end, within the device's largest command.
         while (g.n as usize) < MERGE_MAX {
             let mut found: Option<(usize, usize, u32, BlockRequest)> = None;
             'scan: for h in 0..HARTS {
@@ -1038,14 +962,20 @@ impl ReqQueue {
         Pick::Group(g)
     }
 
-    /// Read or write `count` sectors from `sector` for `owner`, `flags`
-    /// ([`FLAG_FUA`], [`FLAG_PREFLUSH`]) on every request, and wait. Cut into
-    /// requests of the device's largest command, up to `BLK_QUEUE_DEPTH` of
-    /// them in flight; the first ones are plugged, so they are queued before
-    /// the first is started.
-    ///
-    /// `buf` holds `buf_len >= count * 512` bytes; a write only reads it.
-    pub fn transfer<H: HwQueue + ?Sized>(
+    /// Read `count` sectors at `sector` into `buf` and wait.
+    pub fn read<H: HwQueue + ?Sized>(&self, hw: &H, owner: u32, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), Failure> {
+        self.transfer(hw, owner, false, sector, count, 0, buf.as_mut_ptr(), buf.len())
+    }
+
+    /// Write `count` sectors from `buf` at `sector` and wait. `flags` apply to each request.
+    pub fn write<H: HwQueue + ?Sized>(&self, hw: &H, owner: u32, sector: u64, count: u32, flags: u32, buf: &[u8]) -> Result<(), Failure> {
+        // The queue only reads a write's buffer, so the `*mut u8` a request carries is never stored through.
+        self.transfer(hw, owner, true, sector, count, flags, buf.as_ptr() as *mut u8, buf.len())
+    }
+
+    /// Transfer `count` sectors at `sector` and wait. Only the initial batch is plugged.
+    /// `buf` and `buf_len` are those of the caller's slice, which every ticket is waited for within.
+    fn transfer<H: HwQueue + ?Sized>(
         &self,
         hw: &H,
         owner: u32,
@@ -1071,16 +1001,14 @@ impl ReqQueue {
             req.flags = flags;
             req
         };
-        // The request `k` covers `[k * max, k * max + n)` sectors of `buf`,
-        // which holds `count` (checked above). Every submit below lends that
-        // range, and every ticket is waited for before this function returns.
+        // Request `k` lends a range of `buf`, and every ticket is waited for
+        // before this returns, including after a failure.
         //
         // SAFETY: `k < chunks = ceil(count / max)`, so `k * max < count`, and
         // `buf_len >= count * SECTOR` was checked above: the offset stays
         // inside the caller's buffer.
         let ptr = |k: usize| unsafe { buf.add(k * max as usize * SECTOR) };
-        // The first requests are plugged, so they are all queued before the
-        // first is started.
+        // Plugged so these are all queued before the first starts.
         {
             let plug = self.plug(hw);
             while next < chunks && next - waited < DEPTH {
@@ -1099,10 +1027,8 @@ impl ReqQueue {
                 next += 1;
             }
         }
-        // Collect the oldest, submit another in its place. A full queue (the
-        // slots are shared with other tasks on this hart) is answered by
-        // collecting, never by sleeping with tickets in hand; with none in
-        // hand, sleeping for a slot is safe.
+        // Collect the oldest and submit in its place. A full queue is answered
+        // by collecting while tickets are held. With none held, sleeping is safe.
         while result.is_ok() && waited < chunks {
             while result.is_ok() && next < chunks && next - waited < DEPTH {
                 let r = if next == waited {
@@ -1132,8 +1058,7 @@ impl ReqQueue {
                 waited += 1;
             }
         }
-        // After a failure, every request already submitted is still waited
-        // for: the device may be writing to their buffers.
+        // After a failure, still wait: the device may be writing those buffers.
         while waited < next {
             if let Some(t) = ring[waited % DEPTH].take() {
                 self.wait(hw, t);
@@ -1153,12 +1078,8 @@ impl ReqQueue {
         }
     }
 
-    /// Deallocate the sectors of `ranges` (`(first sector, sectors)` relative to
-    /// `base`; a hint),
-    /// in requests of at most the device's largest discard. `together`: up
-    /// to `BLK_QUEUE_DEPTH` requests are in the device at once and the call
-    /// waits for the last; otherwise one at a time. Every request is waited
-    /// for before this returns, and the first failure is the answer.
+    /// Deallocate `ranges` off `base` (a hint: not ordered, and not a list of wanted sectors).
+    /// `together` batches a queue depth; every request is waited for.
     pub fn discard<H: HwQueue + ?Sized>(&self, hw: &H, owner: u32, base: u64, ranges: &[(u64, u32)], together: bool) -> Result<(), Failure> {
         let max = hw.caps().max_discard_sectors;
         if max == 0 {
@@ -1178,8 +1099,7 @@ impl ReqQueue {
                 let Some(&(first, count)) = ranges.get(ri) else { break };
                 let n = (count - roff).min(max);
                 let req = BlockRequest { op: REQ_DISCARD, ..BlockRequest::rw(false, base + first + roff as u64, n, owner) };
-                // A full queue is answered by collecting, never by sleeping
-                // with tickets in hand (see `transfer`).
+                // A full queue is collected, never slept on while tickets are held.
                 // SAFETY: a discard has no buffer.
                 let r = unsafe {
                     if next == waited {
@@ -1218,8 +1138,7 @@ impl Default for ReqQueue {
     }
 }
 
-/// A task's held-back submissions on one hart. Dropping it releases them and
-/// runs the device.
+/// One task's held submissions on one hart. Dropping it releases them and runs the device.
 pub struct Plug<'q, H: HwQueue + ?Sized = dyn HwQueue> {
     q: &'q ReqQueue,
     hw: &'q H,
@@ -1228,9 +1147,8 @@ pub struct Plug<'q, H: HwQueue + ?Sized = dyn HwQueue> {
 }
 
 impl<H: HwQueue + ?Sized> Plug<'_, H> {
-    /// [`ReqQueue::try_submit`], held back until the plug drops. A full queue
-    /// answers [`Failure::Full`]; the held-back requests are released by
-    /// dropping the plug, so a caller that is `Full` drops it, then waits.
+    /// [`ReqQueue::try_submit`], held until the plug drops. [`Failure::Full`]
+    /// means drop the plug (that releases what is held), then wait and retry.
     ///
     /// # Safety
     ///
@@ -1248,11 +1166,8 @@ impl<H: HwQueue + ?Sized> Drop for Plug<'_, H> {
 }
 
 static GLOBAL: ReqQueue = ReqQueue::new();
-/// The boot disk behind the request layer: one of the hardware queues this
-/// build drives, bound once at its bring-up (the controller the PCI bring-up
-/// attached first, else virtio-blk). A closed set, so `blkdev` reaches the
-/// device through a `match` and static calls, not a vtable; a device that
-/// appears at run time (a USB disk) has a queue of its own.
+/// The one boot disk, bound at bring-up: the first PCI controller, else virtio-blk.
+/// A closed set, so `blkdev` calls statically. A later device has its own queue.
 #[derive(Clone, Copy)]
 pub enum Bound {
     VirtioBlk,
@@ -1275,7 +1190,7 @@ impl Bound {
             (Bound::Ahci(a), Bound::Ahci(b)) => core::ptr::eq(a, b),
             #[cfg(not(target_os = "none"))]
             (Bound::Host(a), Bound::Host(b)) => core::ptr::addr_eq(a, b),
-            #[allow(unreachable_patterns)]
+            #[allow(unreachable_patterns, reason = "unreachable once every Bound variant is compiled in")]
             _ => false,
         }
     }
@@ -1283,14 +1198,12 @@ impl Bound {
 
 static BOUND: SpinLock<Option<Bound>> = SpinLock::new(None);
 
-/// Drive `dev` through the request layer from now on: `blkdev`'s reads,
-/// writes and flushes become requests on it. Once, at the device's bring-up.
+/// Drive `dev` from now on. Once, at bring-up: reads, writes, and flushes become its requests.
 pub fn bind(dev: Bound) {
     *BOUND.lock() = Some(dev);
 }
 
-/// `dev`, the bound device, was bound again by its driver (an unbind and a
-/// rebind): its next death is reported again.
+/// `dev` was bound again after an unbind: its next death is reported again.
 pub fn rebound(dev: Bound) {
     if BOUND.lock().is_some_and(|b| b.same(dev)) {
         GLOBAL.offline.store(false, Ordering::SeqCst);
@@ -1307,22 +1220,17 @@ pub fn bound() -> Option<Bound> {
 /// [`ReqQueue::transfer`] on the bound device's queue: a read.
 #[inline]
 pub fn read<H: HwQueue + ?Sized>(hw: &H, owner: u32, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), Failure> {
-    GLOBAL.transfer(hw, owner, false, sector, count, 0, buf.as_mut_ptr(), buf.len())
+    GLOBAL.read(hw, owner, sector, count, buf)
 }
 
-/// [`ReqQueue::transfer`] on the bound device's queue: a write, with `flags`.
-/// `buf` is only read.
+/// [`ReqQueue::transfer`] on the bound queue: a write. `flags` apply, and `buf` is only read.
 #[inline]
 pub fn write<H: HwQueue + ?Sized>(hw: &H, owner: u32, sector: u64, count: u32, flags: u32, buf: &[u8]) -> Result<(), Failure> {
-    // The queue only reads a write's buffer: the pointer is lent as the
-    // `*mut u8` a request carries and never stored through.
-    GLOBAL.transfer(hw, owner, true, sector, count, flags, buf.as_ptr() as *mut u8, buf.len())
+    GLOBAL.write(hw, owner, sector, count, flags, buf)
 }
 
-/// [`ReqQueue::enqueue_only`] on the bound device's queue: a read or a write
-/// of `count` sectors at `sector` for `owner`, queued and not started. `buf`
-/// is `count * 512` bytes that stay valid, and for a read untouched, until
-/// [`wait`] returns for the ticket.
+/// Queue a read or write of `count` sectors at `sector` and do not start it.
+/// Keep `buf` lent until [`wait`] returns for the ticket.
 ///
 /// # Safety
 ///

@@ -16,7 +16,10 @@ pub fn glob_match(pat: &[u8], name: &[u8], fold: bool) -> bool {
                 continue;
             }
             Some(b'?') => Some(1),
-            Some(b'[') => class(pat, p, name[n], fold).map(|(ok, len)| if ok { len } else { 0 }).filter(|&l| l > 0),
+            Some(b'[') => match class(pat, p, name[n], fold) {
+                Some((ok, len)) => ok.then_some(len),
+                None => same(b'[', name[n], fold).then_some(1),
+            },
             Some(&c) => if same(c, name[n], fold) { Some(1) } else { None },
             None => None,
         };
@@ -41,8 +44,7 @@ pub fn glob_match(pat: &[u8], name: &[u8], fold: bool) -> bool {
     p == pat.len()
 }
 
-/// Does the class at `pat[p]` (`[`) take `c`; and how many pattern bytes it
-/// spans. `None` for a class that never closes (taken as a literal `[`).
+/// `None` if the class never closes. The caller treats that `[` as a literal.
 fn class(pat: &[u8], p: usize, c: u8, fold: bool) -> Option<(bool, usize)> {
     let mut i = p + 1;
     let neg = matches!(pat.get(i), Some(b'!') | Some(b'^'));

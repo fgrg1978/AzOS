@@ -76,6 +76,13 @@ pub(super) fn install_lazy_wakeups() {
     }
 }
 
+fn lease_swept(id: u32, owner: u32) {
+    if canary!("file-lease-revoke-skip") {
+        return;
+    }
+    azos_syscall::file_lease::lease_swept(id, owner);
+}
+
 #[inline(always)]
 pub(super) fn install_memobj_hooks() {
     // Before the first user task. The take clears a leaf under the object table and shoots it down after.
@@ -86,4 +93,6 @@ pub(super) fn install_memobj_hooks() {
     azos_caps::cap_store::set_move_hook(azos_ipc::memobj::memobj_moved);
     azos_caps::cap_store::set_move_claim_hook(azos_syscall::handlers::socket_move_claim);
     azos_caps::cap_store::set_swept_hook(azos_ipc::memobj::memobj_warrant_swept);
+    azos_caps::cap_store::set_lease_hook(lease_swept);
+    azos_mm::pager::set_private_lease_hook(azos_syscall::file_map::private_lease);
 }

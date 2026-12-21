@@ -3,7 +3,6 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-#[allow(dead_code)]
 #[path = "../../../../crates/drivers/console/src/klog/wire.rs"]
 pub mod wire;
 pub mod stall;

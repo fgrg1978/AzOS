@@ -1,19 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-"""The linker flags of a native user image, read from the ISA's target spec.
+"""Link an image outside rustc with the ISA's target spec.
 
-    user_link_args.py <riscv64|aarch64|x86_64>
+    user_link_args.py <isa> -- rust-lld -flavor gnu ...
+    user_link_args.py --driver <isa> -- zig cc ...
 
-A native image has no linker script: its layout (image base, page size, entry,
-a static position-independent executable without RELRO) is what
-`sdk/targets/<isa>-unknown-azos.json` tells rust-lld, and rustc passes it for
-every Rust image. A link that rustc does not drive takes the same flags from
-here, so the spec stays the one place that says them:
-
-    user_link_args.py <isa>            for ld.lld (the hand-assembled `hello.S`)
-    user_link_args.py --driver <isa>   for a compiler driver (`zig cc`, the C
-                                       programs on relibc), as `-Wl,` flags
+Both read the same flags and materialize the same entry script as a Rust link.
 
 zig's driver refuses `-pie`, `--apply-dynamic-relocs`, `-z text` and
 `--fix-cortex-a53-843419`, so `--driver` gives the layout of a static
@@ -22,7 +15,10 @@ executable (ET_EXEC): the same image base, page size, entry, no RELRO and no
 """
 import json
 import os
+from pathlib import Path
+import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
@@ -31,9 +27,7 @@ ROOT = os.path.realpath(azos_tools.ROOT)
 SPECS = {"riscv64": "riscv64imac-unknown-azos", "aarch64": "aarch64-unknown-azos", "x86_64": "x86_64-unknown-azos"}
 
 
-def link_args(isa):
-    with open(os.path.join(ROOT, "sdk", "targets", SPECS[isa] + ".json")) as f:
-        spec = json.load(f)
+def link_args(spec):
     args = list(spec.get("pre-link-args", {}).get(spec["linker-flavor"], []))
     # What rustc adds for these spec fields (a static-pie executable, no RELRO).
     if spec.get("static-position-independent-executables") and spec.get("crt-static-default"):
@@ -71,13 +65,27 @@ def driver_args(args):
 
 def main():
     argv = sys.argv[1:]
-    driver = "--driver" in argv
-    argv = [a for a in argv if a != "--driver"]
-    if len(argv) != 1 or argv[0] not in SPECS:
-        sys.exit("usage: user_link_args.py [--driver] <riscv64|aarch64|x86_64>")
-    args = link_args(argv[0])
-    print(" ".join(driver_args(args) if driver else args))
+    driver = argv[:1] == ["--driver"]
+    if driver:
+        argv = argv[1:]
+    if len(argv) < 3 or argv[0] not in SPECS or argv[1] != "--":
+        sys.exit("usage: user_link_args.py [--driver] <riscv64|aarch64|x86_64> -- LINKER ...")
+    isa, _, linker, *rest = argv
+    with open(os.path.join(ROOT, "sdk", "targets", SPECS[isa] + ".json")) as f:
+        spec = json.load(f)
+    args = link_args(spec)
+    if driver and not rest:
+        sys.exit("user_link_args.py: expected a compiler-driver subcommand")
+    with tempfile.TemporaryDirectory(prefix="azos-user-link-") as tmp:
+        script = Path(tmp, "user.ld")
+        script.write_text(spec["link-script"], encoding="utf-8")
+        if driver:
+            subcommand, *options = rest
+            # Clear Zig's implicit --entry=_start so LLD uses ENTRY from the script.
+            return subprocess.call([linker, subcommand, *driver_args(args), "-Wl,--entry=",
+                                    "-T", str(script), *options])
+        return subprocess.call([linker, *rest, *args, "-T", str(script)])
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

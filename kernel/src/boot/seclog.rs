@@ -1,30 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The sealer of the sealed security log (Kconfig `SEC_LOG`): the `seclog`
-//! task runs the pass (`azos_seclog::pass`) over the record substrate's
-//! security ring every second, at the log flusher's priority, outside the
-//! real-time band (a seal on a TPM is three commands of milliseconds).
-//!
-//! The backend is what [`install_hw`] installed at boot (the TPM's indexes,
-//! Kconfig `SEC_LOG_SEAL_TPM_NV`), never what Kconfig asked for: with none,
-//! the seals are forward-only and the anchor record says why. This file is
-//! the kernel's side of the pass: the TPM, the clock, the ring, the
-//! producers' tallies, the console, and the orderly power-off's last seal.
+//! TPM commands can take milliseconds, so the sealer runs outside the real-time band.
+//! Without a hardware backend, the boot anchor records why seals are forward-only.
 
 use azos_records::{kerr, kprintln};
 use azos_seclog::ack::Page;
-use azos_seclog::chain::Sealer;
 use azos_seclog::pass::{Config, Note, Pass};
-use azos_seclog::{kind, Anchor, Backend, Hash, Reason, CLASSES, FLAG_HARDWARE, FLAG_UNDELETABLE};
+use azos_seclog::{kind, Backend, Hash, Reason, CLASSES, FLAG_HARDWARE, FLAG_UNDELETABLE};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-/// The hardware a boot seals to.
+mod start;
+
 pub(crate) struct Hw {
-    /// Increment the counter: its value after, `None` when not taken.
+    /// Counter value after the increment, or `None` when not taken.
     pub increment: fn() -> Option<u64>,
-    /// Extend the anchor with a seal's data; false when not taken.
+    /// Extend the anchor with a seal. False when not taken.
     pub extend: fn(&Hash) -> bool,
-    /// The anchor's value now; `None` when it cannot be read.
+    /// The anchor now, or `None` when it cannot be read.
     pub read: fn() -> Option<Hash>,
 }
 
@@ -34,19 +26,15 @@ azos_common::ro_hook! {
 azos_common::ro_hook! {
     static SINK: &'static Page;
 }
-/// The value and counter the hardware held at boot, and whether its anchor
-/// index is undeletable, set with [`HW`].
+/// Anchor, counter, and whether the anchor index is undeletable, as read at boot with [`HW`].
 static BOOT: azos_sync::SpinLock<(Hash, u64, bool)> = azos_sync::SpinLock::new(([0; 32], 0, false));
-/// Why the boot seals forward-only, when it does.
 static REASON: AtomicU8 =
     AtomicU8::new(if azos_limits::SEC_LOG_SEAL_FORWARD { Reason::Configured as u8 } else { Reason::NoTpm as u8 });
 
-/// Records whose class the sealer remembers, by sequence number: what a
-/// `sink-loss` can name.
+/// Records the sealer remembers, by sequence number: what a `sink-loss` can name.
 const CLASS_LOG: usize = 2 * azos_limits::SEC_LOG_ENTRIES as usize;
 
-/// Install `hw`, which holds `anchor` and `counter` now (the caller read
-/// them). Boot, once.
+/// Called once at boot with the anchor and counter just read from `hw`.
 #[cfg(feature = "tpm")]
 pub(crate) fn install_hw(hw: &'static Hw, anchor: Hash, counter: u64, undeletable: bool) {
     *BOOT.lock() = (anchor, counter, undeletable);
@@ -54,13 +42,13 @@ pub(crate) fn install_hw(hw: &'static Hw, anchor: Hash, counter: u64, undeletabl
     HW.set(hw);
 }
 
-/// The TPM was found and its indexes could not be used: why.
+/// The TPM was found and its indexes could not be used.
 #[cfg(feature = "tpm")]
 pub(crate) fn forward_because(r: Reason) {
     REASON.store(r as u8, Ordering::Relaxed);
 }
 
-/// Install the sink's page (`MemObj klog.ack`). Boot, once, before the task.
+/// Install the sink page (`MemObj klog.ack`). Boot, once, before the task.
 pub(crate) fn install_sink(page: &'static Page) {
     SINK.set(page);
 }
@@ -89,8 +77,7 @@ fn publish(k: u16, payload: &[u8]) -> u64 {
     w.publish(&h, |p| p.bytes(0, payload))
 }
 
-/// The TPM, with the time by which a command must start (the power-off's
-/// step budget): past it the seal is not the hardware's.
+/// The deadline limits when a TPM command may start. The device has its own completion timeout.
 struct KHw(&'static Hw, Option<u64>);
 
 impl KHw {
@@ -155,10 +142,8 @@ const CONFIG: Config = Config {
 };
 
 static STATE: azos_sync::kmutex::Mutex<Option<Pass<CLASS_LOG>>> = azos_sync::kmutex::Mutex::new(None);
-/// A thermal critical trip is powering off: no seal, no wait.
 static CRITICAL: AtomicBool = AtomicBool::new(false);
 
-/// Create the task (with the security ring only).
 pub(crate) fn create_task() {
     if !azos_records::SECURITY {
         return;
@@ -166,23 +151,11 @@ pub(crate) fn create_task() {
     azos_sched::task_create("seclog", seclog_task, 0, azos_limits::LOG_FLUSHER_PRIORITY as u32);
 }
 
-fn nonce() -> u64 {
-    let mut b = [0u8; 8];
-    // An unseeded pool leaves the nonce to the clock: unique, not secret,
-    // which is all a boot's identity needs.
-    if !azos_crypto::entropy::fill(&mut b) {
-        b = (azos_time::now() ^ 0x9e37_79b9_7f4a_7c15).to_le_bytes();
-    }
-    u64::from_le_bytes(b)
-}
-
-/// The security ring (the shared region's once the task runs).
 fn ring() -> Option<azos_records::record::Ring> {
     azos_records::reader(azos_records::SOURCE_SECURITY)
 }
 
-/// One pass under the state's lock: the seal's sequence number if one was
-/// taken.
+/// Caller holds the state lock. Returns the sequence number of the seal, if any.
 fn run(st: &mut Pass<CLASS_LOG>, force: bool, deadline: Option<u64>) -> Option<u64> {
     let ring = ring()?;
     let mut hw = HW.get().map(|h| KHw(h, deadline));
@@ -204,8 +177,9 @@ fn seclog_task(_: usize) {
     if hw.is_some() && undeletable {
         flags |= FLAG_UNDELETABLE;
     }
-    let nonce = nonce();
-    publish(kind::ANCHOR, &Anchor { backend, flags, reason, nonce, counter, value: anchor }.encode());
+    let (boot, sealer) = start::begin(backend, flags, reason, counter, anchor);
+    let nonce = boot.nonce;
+    publish(kind::ANCHOR, &boot.encode());
     kprintln!(
         "[SECLOG] sealing to {}{} every {} s, boot {:016x}, anchor {}, counter {}",
         backend.name(),
@@ -218,7 +192,7 @@ fn seclog_task(_: usize) {
     if hw.is_none() {
         kprintln!("[SECLOG] forward-only because: {}", reason.name());
     }
-    *STATE.lock() = Some(Pass::new(Sealer::new(backend, anchor, nonce), flags & FLAG_UNDELETABLE, azos_time::now()));
+    *STATE.lock() = Some(Pass::new(sealer, flags & FLAG_UNDELETABLE, azos_time::now()));
     loop {
         if let Some(st) = STATE.lock().as_mut() {
             run(st, false, None);
@@ -230,19 +204,14 @@ fn seclog_task(_: usize) {
     }
 }
 
-/// A thermal critical trip powers off: the seal and the wait for logd are
-/// skipped, the shutdown goes on at once.
+/// A thermal critical trip is powering off. The seal and the wait for logd are skipped.
 #[cfg(feature = "energy")]
 pub(crate) fn critical() {
     CRITICAL.store(true, Ordering::Relaxed);
 }
 
-/// The orderly power-off: seal what the ring holds and give `logd` the rest
-/// of the step's budget (Kconfig `POWER_OFF_STEP_TIMEOUT_MS`, and at most two
-/// of its periods) to have the seal on the volume (its page's `next` past
-/// it), so the boot ends sealed and its last seal is in the export. Not on a
-/// thermal critical trip; no wait when logd's heartbeat stopped. Called
-/// while the tasks still run, before the filesystems go down.
+/// Called before filesystem shutdown, while `logd` can still persist the final seal.
+/// Wait at most two poll periods and only within the remaining power-off budget.
 pub(crate) fn seal_at_power_off() {
     if !azos_records::SECURITY || CRITICAL.load(Ordering::Relaxed) {
         return;
@@ -250,7 +219,6 @@ pub(crate) fn seal_at_power_off() {
     let ms = |n: u64| n * azos_time::TIMER_FREQ / 1000;
     let start = azos_time::now();
     let budget_end = start + ms(azos_limits::POWER_OFF_STEP_TIMEOUT_MS as u64);
-    // A pass in progress holds the state: wait for it within the budget.
     let mut g = loop {
         if let Some(g) = STATE.try_lock() {
             break g;
@@ -262,8 +230,6 @@ pub(crate) fn seal_at_power_off() {
         azos_sched::task_block(azos_sched::WaitReason::Timer(azos_time::now() + ms(1)));
     };
     let Some(st) = g.as_mut() else { return };
-    // Each TPM command starts within the step's budget (the driver bounds
-    // each one by its own timeout).
     let seq = run(st, true, Some(budget_end));
     let alive = azos_time::now().wrapping_sub(st.sink_alive_at()) <= ms(2 * azos_limits::LOGD_POLL_MS as u64);
     drop(g);

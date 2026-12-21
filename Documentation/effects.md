@@ -67,7 +67,7 @@ recorder stores.
 | `KIND_POWER_DOMAIN`| 6     | a power domain              |
 | `KIND_STORAGE_DELETE` | 7  | a delete on a volume (see [Storage and network envelopes](#storage-and-network-envelopes)) |
 | `KIND_NET_EGRESS`  | 8     | a Domain's first packet to a destination off the node |
-| `KIND_CONFIG_WRITE`| 9     | a write of a configuration key (see [Configuration, update and real-time-time envelopes](#configuration-update-and-real-time-time-envelopes)) |
+| `KIND_CONFIG_WRITE`| 9     | a write of a configuration key (see [Configuration, update and real-time envelopes](#configuration-update-and-real-time-envelopes)) |
 | `KIND_OTA_APPLY`   | 10    | a step of applying an update: staging, the slot switch |
 | `KIND_RT_TIME`     | 11    | a real-time (deadline) reservation |
 | `KIND_PAYLOAD`     | 12    | a payload actuator command (spray pump, gripper, camera shutter) from the companion link; pump off and gripper at rest are `Safe` |
@@ -124,7 +124,7 @@ shared by every domain with an actuator.
   wheels). An effect of a kind no installed provider owns is refused with a
   `Rule::EffectUnserved` receipt (`effect::admit_kind`): on an image without
   the robot extension a `Motor` op answers `UNSUPPORTED` and an io_ring motor
-  entry `-ENODEV`, before the effect gate or the motor layer is reached.
+  entry `NoDevice`, before the effect gate or the motor layer is reached.
 - A manifest also declares boot hooks at named phases (`ext_api::BootHook`):
   after CONFIG.INI is loaded, at the effects phase, with the board's devices
   (the extension attaches what it produces to the instance numbers the base
@@ -266,7 +266,7 @@ Source: `crates/core/actuation/src/effect_gate.rs` (`Effect`, `Class`,
 `crates/drivers/kill-switch/src/lib.rs`,
 `crates/core/devhost/src/motor_host.rs`, `crates/core/syscall/src/ioring_ops.rs`
 (`idl_call`), `crates/drivers/soc/src/effect.rs`,
-`config/kernel/Kconfig.effects` (`EFFECT_WRITE_AHEAD`).
+`crates/core/actuation/Kconfig.effects` (`EFFECT_WRITE_AHEAD`).
 
 ## Write-ahead receipts and the safety reserve
 
@@ -475,7 +475,7 @@ Source: `crates/core/actuation/src/safe_state.rs` (`arm`, `cancel`,
 `complete`, `sweep`, `register`, `held`, `release`, `release_from_frame`,
 `ReleaseError`, `compensate`, `HOLD_RELEASE_BODY_BYTES`, `CAUSE_*`, `COMP_*`),
 `crates/core/actuation/src/effect_gate.rs` (`Timing`), `crates/core/actuation/src/sys_wdt.rs`,
-`config/kernel/Kconfig.effects` (`EFFECT_WATCH_SLOTS`, `B2_HOLD_MIN_MS`).
+`crates/core/actuation/Kconfig.effects` (`EFFECT_WATCH_SLOTS`, `B2_HOLD_MIN_MS`).
 
 ## Speculative effects: a dry run and a held chain
 
@@ -554,7 +554,7 @@ effect proves nothing at commit: it is a request the gate decides again.
 Source: `crates/core/actuation/src/effect_spec.rs`,
 `crates/core/actuation/src/effect_gate.rs` (`judge`, `refusal_parts`, `dry_run`),
 `crates/core/devhost/src/motor_host.rs`, `crates/domains/robot/safety-core/src/actuation.rs`
-(`wire_speculative_effects`), `config/kernel/Kconfig.effects` (`EFFECT_SPECULATION`,
+(`wire_speculative_effects`), `crates/core/actuation/Kconfig.effects` (`EFFECT_SPECULATION`,
 `EFFECT_SPEC_HELD`, `EFFECT_SPEC_DOMAINS`, `EFFECT_SPEC_WINDOW_MS`).
 
 ## Receipt-conditioned warrants
@@ -645,7 +645,7 @@ The row's `level` is a ceiling (`azos_common::envelope`):
   a cut below a file's size (`truncate`, or an open with `O_TRUNC` of a file
   that holds data) and the drop of an azvol snapshot, each on a device-backed
   volume (tmpfs holds no stored data). The VFS asks before anything
-  changes; a refusal answers `EACCES`, and a delete that finds nothing to delete
+  changes; a refusal answers `Denied`, and a delete that finds nothing to delete
   asks nothing.
 * **Egress** is a socket's first packet to a destination that is not this node
   (never asked about: for IPv4 loopback and the node's own addresses, for IPv6
@@ -653,7 +653,7 @@ The row's `level` is a ceiling (`azos_common::envelope`):
   destination (the socket remembers the last destination it was cleared to); an
   IPv6 socket is asked once, at its connect. The destination class is
   link (link-local, multicast, broadcast), private (RFC 1918, 100.64/10) or
-  public (`classify_v4`, `classify_v6`). The answer is `-EACCES`. The packet
+  public (`classify_v4`, `classify_v6`). The answer is `Denied`. The packet
   is the Domain's own start: replies on an accepted TCP stream are not gated,
   and the kernel's own traffic (ARP, DHCP) and a kernel-owned socket (the
   OTA, TFTP, every `AF_PACKET` socket, which only the kernel may
@@ -677,7 +677,7 @@ Source: `crates/core/actuation/src/effect_gate.rs` (`KIND_STORAGE_DELETE`,
 `crates/fs/src/vfs.rs` (`DeleteGate`), `crates/fs/src/azvol/snap.rs`,
 `crates/net/stack/src/socket.rs` (`EgressGate`).
 
-## Configuration, update and real-time-time envelopes
+## Configuration, update and real-time envelopes
 
 Three more kinds are held to the Domain's `[envelope.NAME]` row the same way
 (row kinds `config`, `ota`, `rt_time`; same cost, same `full` fast path, same
@@ -701,7 +701,7 @@ a build with no topology, nothing is installed and nothing is held.
   (`ConfigOp::of_key`): `ota_auto_recv_port`, `bench_boot` and `autorun` open a
   way in or change what boots; `estop_gpio_pin`, `watchdog_ms` and
   `panic_reboot_ms` arm or disarm a guard; any other key tunes. A refusal answers
-  `-EACCES` and the store is untouched. The row is asked once per write, before
+  `Denied` and the store is untouched. The row is asked once per write, before
   the store.
 * **OTA.** The updater (`azos_ota::update`) asks once in `stage`, after the
   manifest verified and before the inactive slot is written, and once in
@@ -734,7 +734,7 @@ a build with no topology, nothing is installed and nothing is held.
   spawn finds it because `spawn.rs` records the child's row before it reserves
   (`seed_row::record_row_named`), and one made by `schedctl` is the caller's own.
   A refusal is
-  `Refusal::Envelope` (`EACCES`) and is the gate's own record: the
+  `Refusal::Envelope` (`Denied`) and is the gate's own record: the
   `Rule::DeadlineAdmission` record that every other refusal of `rt::reserve`
   leaves (budget asked, budget the best hart could still give, reason) is not
   written for it, so a refusal is one record.
@@ -765,7 +765,7 @@ It is a `u32` with one bit per kind (`azos_abi::ipc_msg`):
 | 3   | `LABEL_AGENT`   | `Agent`: an AI agent, untrusted ring-3 code held to an envelope |
 
 `LABEL_KNOWN` is the union. A descriptor that sets any other bit is refused
-(`-EINVAL`), so a later kind cannot be mistaken for nothing; with `IPC_LABELS`
+(`Invalid`), so a later kind cannot be mistaken for nothing; with `IPC_LABELS`
 off a descriptor that sets any label bit is refused, since nothing would
 enforce it (`label_mask`, `crates/core/syscall/src/ipc_v2.rs`).
 
@@ -846,7 +846,7 @@ Source: `crates/core/abi/src/ipc_msg.rs` (`LABEL_*`, `LABEL_KNOWN`,
 `Envelope`), `crates/core/syscall/src/topo_sched.rs`,
 `crates/core/syscall/src/fastpath.rs`, `crates/core/actuation/src/effect_gate.rs`
 (`ProvenanceProbe`, `set_provenance_probe`, `ENVELOPE_DUTY_CAP_PCT`),
-`config/kernel/Kconfig.ipc` (`IPC_LABELS`).
+`crates/core/ipc/Kconfig.ipc` (`IPC_LABELS`).
 
 ### Declassification
 
@@ -999,7 +999,7 @@ Source: `crates/core/decision/src/lib.rs` (`Rule`, `Verdict`, `RuleInfo`,
 `crates/core/decision/src/receipt.rs`, `crates/core/decision/src/deny.rs`,
 `userspace/lib/decisions/src/lib.rs` (`DECISIONS_ID`, `ENDPOINT`),
 `userspace/services/why/src/main.rs`, `crates/core/recovery/src/lib.rs`
-(`cmd_why`), `config/kernel/Kconfig.decisions` (`DECISION_RECORDS_DEV`,
+(`cmd_why`), `crates/core/decision/Kconfig.decisions` (`DECISION_RECORDS_DEV`,
 `DECISION_REFUSALS_DURABLE`, `DECISION_DENY_DURABLE_PER_SEC`,
 `DECISION_DENY_DURABLE_BURST`, `DECISION_RECORDS_ENTRIES`,
 `DECISION_JOURNAL_ENTRIES`).

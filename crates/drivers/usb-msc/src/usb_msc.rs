@@ -140,13 +140,12 @@ impl<'q, M: Memory + Send, C: Clock + Send> UsbDisk<'q, M, C> {
     }
 
     pub fn read(&self, owner: u32, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), Failure> {
-        self.rq.transfer(self, owner, false, sector, count, 0, buf.as_mut_ptr(), buf.len())
+        self.rq.read(self, owner, sector, count, buf)
     }
 
     /// `flags` is `FLAG_FUA` and `FLAG_PREFLUSH`, on each request.
     pub fn write(&self, owner: u32, sector: u64, count: u32, flags: u32, buf: &[u8]) -> Result<(), Failure> {
-        // The queue only reads a write's buffer.
-        self.rq.transfer(self, owner, true, sector, count, flags, buf.as_ptr() as *mut u8, buf.len())
+        self.rq.write(self, owner, sector, count, flags, buf)
     }
 
     pub fn flush(&self, owner: u32) -> Result<(), Failure> {

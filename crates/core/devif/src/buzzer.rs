@@ -1,25 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Buzzer` interface: a piezo buzzer on one PWM channel.
-//!
-//! The one interface of a driver that has two hosts from one source
-//! (`crates/drivers/buzzer`): the kernel host is called directly
-//! (`BuzzerDirect`), the ring-3 host (`userspace/drivers/buzz_drv`) serves the
-//! same trait from the endpoint [`ENDPOINT`] its topology row declares and is
-//! called through `BuzzerClient`; `BuzzerPlaced` is the value a caller holds
-//! when it must not know which. Which host runs is the row's placement
-//! (`azos_topology::placement`), and it can change while the system runs.
-//!
-//! This is a task-hosted endpoint, not a kernel-hosted interface: it is not in
-//! [`crate::IFACES`] and no host key stands for it.
-//!
-//! Every op starts a sound and answers once it has started, never after it
-//! ends: a tone returns when the first step is playing. A request replaces
-//! whatever is playing. Every op is idempotent (a repeat starts the same sound
-//! again), which is what lets a caller whose call was lost to a move between
-//! hosts ask once more.
-//!
-//! Register-form interface (`words = 4`).
+//! Piezo buzzer on one PWM channel. Task-hosted: it is not in [`crate::IFACES`], and no host key stands for it.
+//! Every op answers once the sound has started, never after it ends. A tone returns when the first step is playing. A request replaces whatever is playing.
+//! Ops are idempotent (a repeat starts the same sound again), so a caller whose call was lost to a move between hosts can ask once more.
 
 use crate::outcome::Out;
 use azos_idl::azos_interface;
@@ -30,9 +13,8 @@ pub const BUZZER_ID: u32 = 0x4255_5A5A;
 /// The endpoint a topology row declares for this object.
 pub const ENDPOINT: &str = "endpoint.buzzer";
 
-/// The name that endpoint has in the kernel's pool: a topology grant
-/// `endpoint.<name>` names `<name>` there, which is how the kernel finds it
-/// to mint its own tasks a capability on it.
+/// Name in the kernel's pool: a topology grant `endpoint.<name>` names `<name>` there,
+/// which is how the kernel finds it to mint its own tasks a capability on it.
 pub const ENDPOINT_NAME: &str = "buzzer";
 
 #[azos_interface(id = 0x4255_5A5A, level = 1, words = 4)]

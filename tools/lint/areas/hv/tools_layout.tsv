@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Tools of this area: role, TAB, entry, TAB, state, TAB, why (tools/lint/tools_layout.py).
+build	hyp_mon.sh	placed	-
+gate	hyp_refusal_row.py	placed	-
+bench	hyp_cost.py	placed	-
+bench	hyp_cost_selftest.py	placed	-

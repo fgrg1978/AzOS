@@ -1,53 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `WHY.ELF`: which rule decided, and on what numbers.
+//! `WHY.ELF` prints which rule decided, and the numbers it used.
 //!
-//! The ring-3 face of the decision query. Its topology row is its whole
-//! authority: a call capability (`WRITE`) on `endpoint.decisions`, the
-//! endpoint `DECISD.ELF` serves the `Decisions` object on
-//! (`userspace/lib/decisions`). Without it the program finds no endpoint and
-//! says so. It decides nothing: it asks, and prints the chain the record
-//! holds (`ProvenanceRecord::write_chain`): rule, verdict, subject, the
-//! numbers the rule compared, the capability slot and its parent, the
-//! topology row, the image hash prefix and the clock, `-` where no call
-//! site has the value yet.
-//!
-//! The first native program on `std` (the SDK, `*-unknown-azos`): the
-//! arguments, the output and the exit status are `std`'s; the one native call
-//! it makes itself, the endpoint call, is `azos_libsys`'s.
-//! With `--remote` first it asks the decision server of the peer node instead,
-//! through the proxy endpoint `endpoint.rpc-decisions` (the RPC server,
-//! `userspace/services/rpcsrv`, carries the call): the row's second endpoint,
-//! the first being the local one (the topology names them in that order). A
-//! lost link is `NoConnection`, not a dead server.
+//! Ring 3 calls `DECISD.ELF` with the row's capability on `endpoint.decisions`
+//! and prints the chain from `ProvenanceRecord::write_chain`. A call site with
+//! nothing recorded yet shows `-`. `--remote` uses the row's second endpoint,
+//! `endpoint.rpc-decisions`, to ask the peer. A lost link is `NoConnection`.
 //!
 //! ```text
-//! why [--remote]       the latest decisions, one line each
-//! why ID               the chain behind decision ID
+//! why [--remote]       latest decisions, one line each
+//! why ID               chain behind that decision
 //! why list [-r RULE] [-v VERDICT] [-s SUBJECT] [-a AFTER_ID]
-//!                      the decisions that pass the filter
-//! why crash [TID]      the minidump of a task a fault killed (`crash.rs`)
-//! why woke [N]         the last N logged wakes, each with its source, the Domain woken
-//!                      and its age (the task IDs, with the admin region), and the first
-//!                      Domains the tree publishes (`woke.rs`)
+//!                      decisions that pass the filter
+//! why crash [TID]      minidump of a task a fault killed (`crash.rs`)
+//! why woke [N]         last N logged wakes: source, Domain, age (`woke.rs`)
 //! ```
-//! Exit 0, 1 when the decision (or the dump) is not held, 2 on a usage error
-//! or no endpoint, 3 when the server failed.
+//! Exit 0 on success, 1 when the decision or the dump is not held, 2 on a usage
+//! error or a missing endpoint, 3 when the server failed.
 //!
-//! `why crash` and `why woke` do not call the decision server. `why crash` reads
-//! the dump files beneath the one directory its row holds, `/fat` read-only,
-//! in the trees the Domains' dumps land in there. `why woke` maps the
-//! public region of the kernel's introspection tree (its row's `MemObj
-//! inspect.public`, Kconfig INSPECT) and, when the row also holds `MemObj
-//! inspect.admin` (the task view), the admin one, and reads the wake log in them
-//! with loads, no system call per value: with task IDs from the admin region,
-//! without from the public one (`woke.rs`).
+//! `crash` reads dump files under the row's `/fat`. `woke` maps `inspect.public`,
+//! plus `inspect.admin` when it needs task ids. Neither calls the decision server.
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 mod cli;
 mod crash;
 mod woke;
-// The kernel's own layout and report: one source for the writer and the reader.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The crash reader shares the dump layout with the kernel writer")]
 #[path = "../../../../crates/core/recovery/src/crashdump.rs"]
 mod crashdump;
 
@@ -57,7 +38,6 @@ use std::process::ExitCode;
 use azos_decisions::{DecisionsClient, MsgDesc, Transport};
 use azos_libsys as sys;
 
-/// The transport: the v2 call on the endpoint capability.
 struct Ep(u32);
 
 impl Transport for Ep {
@@ -66,9 +46,6 @@ impl Transport for Ep {
     }
 }
 
-/// `cli` prints through `core::fmt::Write`; this is that over standard output
-/// (a line is one write: `std` flushes a line at a time, so another task's
-/// output does not land in the middle of it).
 struct Out<W: Write>(W);
 
 impl<W: Write> core::fmt::Write for Out<W> {
@@ -77,16 +54,12 @@ impl<W: Write> core::fmt::Write for Out<W> {
     }
 }
 
-/// The names the report gives the kernel's decision rules and verdicts.
 const NAMES: crashdump::Names = crashdump::Names {
     rule: |r| azos_decisions::RULES.get(r as usize).map_or("?", |x| x.name),
     verdict: |v| azos_decisions::VERDICTS.get(v as usize).copied().unwrap_or("?"),
 };
 
-/// The dump files in the directories a Domain's write tree can be
-/// ([`crashdump::DUMP_DIRS`]) beneath the row's own directory, `/fat`, held
-/// read-only (`sys::fs::own_dir`): slot by slot, by the name the kernel wrote
-/// ([`crashdump::slot_path`]); a name that does not open is a slot not used.
+/// Dump files from [`crashdump::DUMP_DIRS`] under the row's `/fat`, one slot at a time.
 struct DirDumps;
 
 const OWN: &str = "fat";
@@ -117,10 +90,7 @@ impl crash::Dumps for DirDumps {
     }
 }
 
-/// The `n`th `Cap<Endpoint>` this row holds, by pool index: the first is the
-/// local decision server's, the second (`--remote`) the proxy of the peer's
-/// (the topology names them in that order). Ring 3 has no by-name lookup, so
-/// scan the pool indexes.
+/// Endpoint capability `n` on this row. The local server comes first, then the peer's proxy.
 fn find_endpoint(n: usize) -> Option<u32> {
     (0..16u32)
         .filter_map(|i| {
@@ -131,7 +101,6 @@ fn find_endpoint(n: usize) -> Option<u32> {
 }
 
 
-/// `why woke [N]`: the wake log of the introspection tree (`woke.rs`).
 fn woke_main(args: &[&[u8]], remote: bool) -> ExitCode {
     let mut err = io::stderr().lock();
     if remote {
@@ -148,11 +117,9 @@ fn woke_main(args: &[&[u8]], remote: bool) -> ExitCode {
         let _ = write!(err, "why: no wake log (the row holds no introspection region, or the kernel has INSPECT off)\n");
         return ExitCode::from(1);
     };
-    // The admin region is the row's if it holds the task view; without it the
-    // log has no task IDs and `woke::render` says so.
+    // Without the admin region the log has no task IDs.
     let admin = sys::inspect_map(azos_abi::cap::SHM_INSPECT_ADMIN).ok();
-    // SAFETY: read-only mappings of the kernel's regions, held for the life of
-    // the task; the reader only loads from them.
+    // SAFETY: read-only mappings held for the life of the task; the reader only loads.
     let Ok(mut view) = (unsafe { azos_inspect_lib::Inspector::from_mapped(public, admin) }) else {
         let _ = write!(err, "why: the region is not a tree this build reads\n");
         return ExitCode::from(1);

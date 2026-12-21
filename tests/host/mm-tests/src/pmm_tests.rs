@@ -7,6 +7,8 @@ use super::{addr::PhysAddr, frame::*, pmm};
 use azos_arch::mmu::PAGE_SIZE;
 use azos_common::error::KernelError;
 
+mod claim_rollback;
+
 const MEGA: usize = 2 * 1024 * 1024;
 /// Frames of the main arena: 4 MiB.
 const PAGES: usize = 1024;
@@ -50,7 +52,7 @@ fn drained_with_holes(holes: &[usize]) -> usize {
     while pmm::alloc_page().is_ok() {}
     assert_eq!(pmm::free_pages(), 0);
     for &h in holes {
-        pmm::free_page(PhysAddr::new(base + h * PAGE_SIZE)).expect("a drained page frees");
+        pmm::try_free_page(PhysAddr::new(base + h * PAGE_SIZE)).expect("a drained page frees");
     }
     base
 }
@@ -127,7 +129,7 @@ fn a_freed_page_is_reusable_and_the_count_returns() {
     let p = pmm::alloc_page().expect("arena has free pages");
     assert_eq!(pmm::free_pages(), before - 1);
     assert_eq!(pmm::frame_state(p.as_usize()), Some(F_ALLOCATED));
-    pmm::free_page(p).expect("a page just allocated must be freeable");
+    pmm::try_free_page(p).expect("a page just allocated must be freeable");
     assert_eq!(pmm::free_pages(), before, "free did not return the page");
     assert_eq!(pmm::frame_state(p.as_usize()), Some(F_FREE));
 }
@@ -155,9 +157,9 @@ fn freeing_outside_the_arena_is_refused() {
     init(4);
     let base = arena_base();
     for a in [base - PAGE_SIZE, base + SIZE, base + SIZE + 0x10_0000] {
-        assert_eq!(pmm::free_page(PhysAddr::new(a)), Err(KernelError::InvalidArg), "{a:#x}");
+        assert_eq!(pmm::try_free_page(PhysAddr::new(a)), Err(KernelError::InvalidArg), "{a:#x}");
     }
-    assert_eq!(pmm::free_page(PhysAddr::new(first_free(4) + 1)), Err(KernelError::NotAligned));
+    assert_eq!(pmm::try_free_page(PhysAddr::new(first_free(4) + 1)), Err(KernelError::NotAligned));
 }
 
 #[test]
@@ -165,38 +167,94 @@ fn a_double_free_is_refused_and_changes_nothing() {
     let _g = serial();
     init(4);
     let p = pmm::alloc_page().unwrap();
-    pmm::free_page(p).unwrap();
+    pmm::try_free_page(p).unwrap();
     let free = pmm::free_pages();
-    assert_eq!(pmm::free_page(p), Err(KernelError::DoubleFree));
+    assert_eq!(pmm::try_free_page(p), Err(KernelError::DoubleFree));
     assert_eq!(pmm::free_pages(), free);
     // A frame that was never allocated is free, so also a double free.
-    assert_eq!(pmm::free_page(PhysAddr::new(first_free(4) + 100 * PAGE_SIZE)),
+    assert_eq!(pmm::try_free_page(PhysAddr::new(first_free(4) + 100 * PAGE_SIZE)),
                Err(KernelError::DoubleFree));
     assert_eq!(pmm::free_pages(), free);
 }
 
-/// A pinned frame is not freed; a reserved one is (the DMA canary reserves frames and frees them).
 #[test]
-fn pinned_frames_are_not_freed_and_reserved_frames_are() {
+fn pinned_frames_are_not_freed() {
     let _g = serial();
     init(4);
     let p = pmm::alloc_page().unwrap().as_usize();
+    assert!(pmm::is_freeable(p));
     assert!(pmm::set_frame_modifier(p, F_PINNED, true));
     assert_eq!(pmm::frame_state(p), Some(F_ALLOCATED | F_PINNED));
-    assert_eq!(pmm::free_page(PhysAddr::new(p)), Err(KernelError::InvalidArg));
+    assert!(!pmm::is_freeable(p));
+    assert_eq!(pmm::try_free_page(PhysAddr::new(p)), Err(KernelError::InvalidArg));
     assert!(pmm::set_frame_modifier(p, F_PINNED, false));
     assert!(pmm::set_frame_modifier(p, F_COMPRESSED, true));
-    pmm::free_page(PhysAddr::new(p)).expect("modifiers other than pinned do not stop a free");
+    pmm::try_free_page(PhysAddr::new(p)).expect("modifiers other than pinned do not stop a free");
     assert_eq!(pmm::frame_state(p), Some(F_FREE));
+    assert!(!pmm::is_freeable(p));
     assert!(!pmm::set_frame_modifier(p, F_PINNED, true), "a free frame cannot be pinned");
     assert!(!pmm::set_frame_modifier(p, F_ALLOCATED, true), "not a modifier");
+}
 
+/// Canary `pmm-claim-reserved-canary`: `free` takes the reserved frame back.
+#[test]
+fn free_refuses_a_reserved_frame() {
+    let _g = serial();
+    init(4);
     let free = pmm::free_pages();
     let r = first_free(4) + 200 * PAGE_SIZE;
-    pmm::reserve_range(r, PAGE_SIZE);
-    assert_eq!(pmm::free_pages(), free - 1);
-    pmm::free_page(PhysAddr::new(r)).expect("a reserved frame goes back to the lists");
+    pmm::reserve_range(r, 2 * PAGE_SIZE);
+    assert_eq!(pmm::free_pages(), free - 2);
+    assert!(!pmm::is_freeable(r));
+    assert_eq!(pmm::try_free_page(PhysAddr::new(r)), Err(KernelError::InvalidArg));
+    assert_eq!(pmm::try_free(super::frame::Pfn::from_phys(r), 0), Err(KernelError::InvalidArg));
+    assert_eq!(pmm::try_free_run(PhysAddr::new(r), 2), Err(KernelError::InvalidArg));
+    assert_eq!(pmm::frame_state(r), Some(F_RESERVED));
+    assert_eq!(pmm::frame_state(r + PAGE_SIZE), Some(F_RESERVED), "a refused run puts back what it claimed");
+    assert_eq!(pmm::free_pages(), free - 2);
+    let bad = pmm::bad_frees().0;
+    pmm::release_reserved(PhysAddr::new(r), 2);
+    assert_eq!(pmm::bad_frees().0, bad);
     assert_eq!(pmm::free_pages(), free);
+    assert_eq!(pmm::frame_state(r), Some(F_FREE));
+}
+
+/// The message of the panic `f` raised, or `None` if it returned.
+fn panic_of(f: impl FnOnce()) -> Option<String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).err().map(|e| {
+        e.downcast_ref::<String>().cloned().unwrap_or_default()
+    })
+}
+
+/// `PMM_BAD_FREE_HALT` panics after counting; off, the boot goes on.
+fn refused(f: impl FnOnce()) {
+    match panic_of(f) {
+        Some(m) => assert!(azos_limits::PMM_BAD_FREE_HALT && m.starts_with("pmm: bad free"), "{m}"),
+        None => assert!(!azos_limits::PMM_BAD_FREE_HALT, "a refused free did not halt"),
+    }
+}
+
+/// Canary `pmm-bad-free-uncounted-canary`: the refusals are not counted.
+#[test]
+fn a_refused_free_is_counted() {
+    let _g = serial();
+    init(4);
+    let p = pmm::alloc_page().unwrap();
+    pmm::free_page(p);
+    let (bad, free) = (pmm::bad_frees().0, pmm::free_pages());
+    refused(|| pmm::free_page(p));
+    assert_eq!(pmm::bad_frees(), (bad + 1, p.as_usize()));
+    let r = first_free(4) + 300 * PAGE_SIZE;
+    pmm::reserve_range(r, PAGE_SIZE);
+    refused(|| pmm::free_run(PhysAddr::new(r), 1));
+    assert_eq!(pmm::bad_frees(), (bad + 2, r));
+    let array = arena_base() + 4 * PAGE_SIZE;
+    assert_eq!(pmm::frame_state(array), Some(F_RESERVED), "the descriptor array");
+    refused(|| pmm::release_reserved(PhysAddr::new(array), 1));
+    assert_eq!(pmm::bad_frees(), (bad + 3, array));
+    assert_eq!(pmm::frame_state(array), Some(F_RESERVED));
+    assert_eq!(pmm::free_pages(), free - 1);
+    assert_eq!(pmm::frame_state(p.as_usize()), Some(F_FREE));
 }
 
 #[test]
@@ -248,7 +306,7 @@ fn a_reallocated_page_is_zeroed_not_the_old_content() {
     let again = pmm::alloc_page().expect("the one free page");
     assert_eq!(again.as_usize(), p);
     unsafe { core::ptr::write_bytes(p as *mut u8, 0xAA, PAGE_SIZE) };
-    pmm::free_page(again).unwrap();
+    pmm::try_free_page(again).unwrap();
     let again = pmm::alloc_page().expect("and again");
     assert_eq!(again.as_usize(), p);
     let bytes = unsafe { core::slice::from_raw_parts(p as *const u8, PAGE_SIZE) };
@@ -317,7 +375,7 @@ fn alloc_and_free_take_naturally_aligned_blocks() {
         for i in 0..1usize << order {
             assert_eq!(pmm::frame_state(p.phys() + i * PAGE_SIZE), Some(F_ALLOCATED));
         }
-        pmm::free(p, order).unwrap();
+        pmm::try_free(p, order).unwrap();
         assert_eq!(pmm::free_pages(), free);
     }
     assert!(pmm::alloc(crate::buddy::MAX_ORDER + 1, pmm::ANY_COLOUR, pmm::ANY_NODE).is_none());
@@ -328,16 +386,16 @@ fn free_refuses_a_misaligned_block_and_a_double_free_of_a_block() {
     let _g = serial();
     init(4);
     let p = pmm::alloc(3, pmm::ANY_COLOUR, pmm::ANY_NODE).unwrap();
-    assert_eq!(pmm::free(Pfn(p.0 + 1), 3), Err(KernelError::NotAligned));
-    assert_eq!(pmm::free(p, crate::buddy::MAX_ORDER + 1), Err(KernelError::InvalidArg));
+    assert_eq!(pmm::try_free(Pfn(p.0 + 1), 3), Err(KernelError::NotAligned));
+    assert_eq!(pmm::try_free(p, crate::buddy::MAX_ORDER + 1), Err(KernelError::InvalidArg));
     assert_eq!(pmm::frame_state(p.phys()), Some(F_ALLOCATED), "refusals changed nothing");
-    pmm::free(p, 3).unwrap();
-    assert_eq!(pmm::free(p, 3), Err(KernelError::DoubleFree));
+    pmm::try_free(p, 3).unwrap();
+    assert_eq!(pmm::try_free(p, 3), Err(KernelError::DoubleFree));
     // A block can be given back a frame at a time, in any order.
     let q = pmm::alloc(2, pmm::ANY_COLOUR, pmm::ANY_NODE).unwrap();
     let free = pmm::free_pages();
     for i in [2usize, 0, 3, 1] {
-        pmm::free(Pfn(q.0 + i), 0).unwrap();
+        pmm::try_free(Pfn(q.0 + i), 0).unwrap();
     }
     assert_eq!(pmm::free_pages(), free + 4);
 }
@@ -368,7 +426,7 @@ fn a_run_is_aligned_exact_and_comes_back_a_page_at_a_time() {
         assert_eq!(pmm::frame_state(p + i * PAGE_SIZE), Some(F_FREE), "the surplus went back");
     }
     for i in [3usize, 0, 4, 1, 2] {
-        pmm::free_page(PhysAddr::new(p + i * PAGE_SIZE)).unwrap();
+        pmm::try_free_page(PhysAddr::new(p + i * PAGE_SIZE)).unwrap();
     }
     assert_eq!(pmm::free_pages(), free);
     let back = (0..=crate::buddy::MAX_ORDER).map(pmm::free_blocks).collect::<Vec<_>>();
@@ -404,7 +462,7 @@ fn alloc_contiguous_zeroes_every_page_of_a_recycled_run() {
     let p = pmm::alloc_contiguous(3).expect("fresh arena").as_usize();
     unsafe { core::ptr::write_bytes(p as *mut u8, 0xAA, 3 * PAGE_SIZE) };
     for i in 0..3 {
-        pmm::free_page(PhysAddr::new(p + i * PAGE_SIZE)).expect("each page frees alone");
+        pmm::try_free_page(PhysAddr::new(p + i * PAGE_SIZE)).expect("each page frees alone");
     }
     let q = pmm::alloc_contiguous(3).expect("the same run is free again").as_usize();
     assert_eq!(q, p, "the block just freed is the one at the head of its list");
@@ -424,7 +482,7 @@ fn a_two_mib_allocation_is_one_aligned_block() {
     assert_eq!(pmm::alloc_contiguous_aligned(order, MEGA), Err(KernelError::OutOfMemory),
                "the first megapage holds the image and the array");
     for i in 0..order {
-        pmm::free_page(PhysAddr::new(p + i * PAGE_SIZE)).unwrap();
+        pmm::try_free_page(PhysAddr::new(p + i * PAGE_SIZE)).unwrap();
     }
     assert_eq!(pmm::alloc_contiguous_aligned(order, MEGA).unwrap().as_usize(), p, "and it merged back");
 }
@@ -493,7 +551,9 @@ fn image_of(base: usize) -> (usize, usize) { (base, base + 4 * PAGE_SIZE) }
 fn fw_ram_claim_past_the_ceiling_is_cut_before_the_array_is_sized_from_it() {
     let _g = serial();
     let base = arena_base();
-    let v = pmm::vet_range(base, HOSTILE, SIZE as u64, image_of(base), true, &[]).unwrap();
+    use azos_memory_api::FirmwareRam;
+
+    let v = pmm::Pmm::vet_range(base, HOSTILE, SIZE as u64, image_of(base), true, &[]).unwrap();
     assert_eq!((v.base, v.size, v.clamped), (base, SIZE, true), "cut to the ceiling");
     assert!(pmm::init(v.base, v.size, base + 4 * PAGE_SIZE));
     assert_eq!(pmm::total_pages(), PAGES, "one descriptor per frame of the clamp, none past it");

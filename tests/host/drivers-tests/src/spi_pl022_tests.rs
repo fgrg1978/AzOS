@@ -1,16 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `crates/drivers/bus/src/spi_pl022.rs` against a register-level model of
-//! the PL022, behind the bus rules of `spi_ctl`.
-//!
-//! The model has its own literals, read from Linux's `spi-pl022.c` and
-//! u-boot's `pl022_spi.c` (the TRM is not in the tree): none of its offsets
-//! or bits come from the driver's table. What it enforces: the frame format
-//! and the divider take effect only while the SSP is disabled (a write to
-//! CR0 or CPSR with SSE set is a violation); a byte leaves the transmit FIFO
-//! one register access after it is written, while SSE is set; eight entries
-//! each way, and a ninth received byte is an overrun (RIS bit 0) and is
-//! lost. Not modelled: how SSPFSSOUT frames the words of a transfer.
+//! PL022 model. Offsets and bits are from Linux `spi-pl022.c` and U-Boot `pl022_spi.c`, not the driver's table.
+//! CR0 and CPSR apply only while SSE is clear. A byte shifts one access after the write. Depth 8. A ninth RX byte sets RIS bit 0 and is lost. SSPFSSOUT framing is not modelled.
 
 use super::spi_ctl_tests::{pins, run_stepped, Clock};
 use crate::spi_ctl::{Bus, CsEntry, CsGpios, Policy, SpiError};
@@ -19,8 +10,6 @@ use azos_drvkit::fake::FakeTicks;
 use azos_drvkit::{Mmio, Width};
 use std::cell::RefCell;
 use std::collections::VecDeque;
-
-// ── The model's own reading of the driver sources ───────────────────────────
 
 const R_CR0: usize = 0x00;
 const R_CR1: usize = 0x04;
@@ -190,9 +179,7 @@ fn gpio_cfg(pin: u32) -> Config {
     Config { clk_hz: CLK, periph_id: None, cs }
 }
 
-/// The best `SSPCLK / (CPSDVSR * (1 + SCR))` at or below `hz` (the exact
-/// rate, not the rounded one, may not exceed it), by trying every pair the
-/// block takes; the rate rounded down.
+/// Largest `SSPCLK / (CPSDVSR * (1 + SCR))` at or below `hz`, over every pair the block takes.
 fn best_rate(clk: u32, hz: u32) -> Option<u32> {
     let mut best: Option<u64> = None;
     for cps in (2..=254u64).step_by(2) {
@@ -206,8 +193,7 @@ fn best_rate(clk: u32, hz: u32) -> Option<u32> {
     best.map(|d| (u64::from(clk) / d) as u32)
 }
 
-/// **Canary** `spi-pl022-divider-canary`: the divider rounds the wrong way
-/// and a rate above the request goes on the wire.
+/// **Canary** `spi-pl022-divider-canary`: the divider rounds the wrong way and a rate above the request goes on the wire.
 #[test]
 fn pl022_divider_is_the_fastest_rate_not_above_the_request() {
     for clk in [CLK, 100_000_000, 24_000_000] {
@@ -224,8 +210,7 @@ fn pl022_divider_is_the_fastest_rate_not_above_the_request() {
     assert_eq!(divider(CLK, 50_000_000).map(|d| d.2), Some(25_000_000), "SSPCLK / 2 at most");
 }
 
-/// **Canary** `spi-pl022-identity-canary`: a block that is not a PL022 is
-/// driven, and the second assertion goes red.
+/// **Canary** `spi-pl022-identity-canary`: a block that is not a PL022 is driven, and the second assertion goes red.
 #[test]
 fn pl022_probe_checks_the_identity_and_wants_a_clock() {
     let m = Model::new();
@@ -270,8 +255,7 @@ fn pl022_transfer_is_full_duplex_in_the_programmed_mode_and_rate() {
     }
 }
 
-/// **Canary** `spi-pl022-inflight-canary`: nine bytes in flight overrun the
-/// receive FIFO.
+/// **Canary** `spi-pl022-inflight-canary`: nine bytes in flight overrun the receive FIFO.
 #[test]
 fn pl022_a_long_transfer_on_a_gpio_chip_select_keeps_a_fifo_in_flight() {
     let m = Model::new();
@@ -287,8 +271,7 @@ fn pl022_a_long_transfer_on_a_gpio_chip_select_keeps_a_fifo_in_flight() {
     assert!(s.violations.is_empty(), "{:?}", s.violations);
 }
 
-/// **Canary** `spi-cs-polarity-canary`: the line is driven high for the
-/// transfer and low after it.
+/// **Canary** `spi-cs-polarity-canary`: the line is driven high for the transfer and low after it.
 #[test]
 fn pl022_a_gpio_chip_select_frames_the_transfer_and_is_held_on_request() {
     let m = Model::new();
@@ -331,8 +314,7 @@ fn pl022_native_chip_select_frames_one_fifo() {
     assert_eq!(b.apply(0, 0, 1_000_000, true), Err(SpiError::CannotHold));
 }
 
-/// **Canary** `spi-pl022-timeout-canary`: a controller that never shifts
-/// answers success.
+/// **Canary** `spi-pl022-timeout-canary`: a controller that never shifts answers success.
 #[test]
 fn pl022_a_stuck_controller_times_out_within_the_wire_budget() {
     let m = Model::new();
@@ -373,8 +355,7 @@ fn pl022_below_floor_refused() {
     assert_eq!(b.transfer(0, &[1], &mut [0]), Ok(()));
 }
 
-/// **Canary** `spi-step-hold-canary`: a step runs to the end of the
-/// transfer, whatever the bound.
+/// **Canary** `spi-step-hold-canary`: a step runs to the end of the transfer, whatever the bound.
 #[test]
 fn pl022_step_hold_is_bounded() {
     let (m, clock) = (Model::new(), Clock::new());
@@ -389,8 +370,7 @@ fn pl022_step_hold_is_bounded() {
     assert!(m.st().violations.is_empty(), "{:?}", m.st().violations);
 }
 
-/// **Canary** `spi-stall-wall-clock-canary`: the stall is judged before the
-/// block is read.
+/// **Canary** `spi-stall-wall-clock-canary`: the stall is judged before the block is read.
 #[test]
 fn pl022_descheduled_is_no_stall() {
     let (m, clock) = (Model::new(), Clock::new());

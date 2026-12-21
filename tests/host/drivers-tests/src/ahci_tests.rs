@@ -1,58 +1,44 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `ahci.rs` (the AHCI 1.3 SATA host driver) run on the host over a
-//! register-level model of an HBA and an ATA disk.
+//! The AHCI 1.3.1 driver runs on the host over a register-level HBA and ATA disk.
 //!
-//! The model is written from the AHCI 1.3.1 and ATA specifications, not from
-//! the driver: its own register offsets, its own walk of the command list,
-//! command table and PRDT out of the "physical" pages the driver gave it, and
-//! a disk that answers the ATA commands the driver uses. It refuses what an
-//! HBA and a disk refuse (a port register touched with `GHC.AE` clear, a
-//! command issued with the engine stopped or the FIS receiver off, a slot
-//! issued while its command is in flight, a misaligned list or table, a
-//! reset while the firmware owns the HBA, a port that was never spun up
-//! showing a link; a queued command without its `PxSACT` bit, with a tag that
-//! is not its slot, on an HBA or a disk without NCQ or past the disk's depth;
-//! a command that is not queued while others are in the device; anything but
-//! READ LOG EXT of the NCQ error log after an NCQ error) and records what it
-//! saw as `violations`, so a test asserts on the driver's behaviour and not
-//! on its own bookkeeping.
+//! The model follows the specifications, not the driver, and records as
+//! `violations` what an HBA or a disk refuses: a port register with `GHC.AE`
+//! clear, a command with the engine stopped or the FIS receiver off, a slot reissued
+//! while in flight, a misaligned list or table, a reset while the firmware
+//! owns the HBA, a link on a port that was never spun up, a queued command
+//! without its `PxSACT` bit or with a tag that is not its slot, NCQ on an HBA
+//! or disk without it or past the disk's depth, a non-queued command while
+//! others are in the device, and anything but READ LOG EXT of the NCQ error
+//! log after an NCQ error.
 //!
-//! NCQ: a queued command (READ/WRITE FPDMA QUEUED) leaves `PxCI` when the HBA
-//! sends it and is over when its `PxSACT` bit clears (a Set Device Bits FIS,
-//! `PxIS.SDBS`); the model writes no `PRDBC` for it. With `lifo` the disk
-//! finishes the newest queued command first. An error on a queued command
-//! halts the port, leaves every queued command's `PxSACT` bit set and puts
-//! the disk in the NCQ error state, which only READ LOG EXT of log 10h ends.
+//! A queued command leaves `PxCI` when sent and ends when its `PxSACT` bit
+//! clears (Set Device Bits, `PxIS.SDBS`); the model writes no `PRDBC` for it.
+//! With `lifo` the newest queued command finishes first. An NCQ error halts the port, leaves
+//! every queued `PxSACT` bit set, and only READ LOG EXT of log 10h ends it.
 //!
-//! The disk has a volatile cache: `durable` is what a power cut leaves, the
-//! medium as of the last FLUSH CACHE EXT plus every FUA write (WRITE DMA FUA
-//! EXT, or WRITE FPDMA QUEUED with its FUA bit). A FUA write to a disk whose
-//! IDENTIFY does not advertise FUA is refused.
+//! A successful FLUSH CACHE or FLUSH CACHE EXT copies the disk to `durable`.
+//! FUA writes update their sectors there immediately. Without FUA support, the
+//! model aborts WRITE DMA FUA EXT and records a violation for queued FUA. DATA
+//! SET MANAGEMENT (06h, Features bit 0) zeroes the sectors its 8-byte ranges
+//! name (a deallocated read is the disk's choice) and logs them; no TRIM in
+//! IDENTIFY aborts it.
 //!
-//! TRIM: DATA SET MANAGEMENT (06h, Features bit 0) carries its ranges as a
-//! data-out block of 8-byte entries; the model zeroes the sectors it names
-//! (what a deallocated sector reads is the disk's choice) and logs them. A
-//! disk without TRIM in IDENTIFY aborts it.
+//! While the interrupt is off, each read of `PxCI` or `PxSACT` advances the
+//! current command by one tick. Once `GHC.IE` and `PxIE`
+//! are set, only sleeping (`h_block` to `step`, through the wait seam)
+//! advances it; the model then raises its line and `Ahci::irq` wakes the
+//! sleeper. Polling in interrupt mode never sees a command complete.
 //!
-//! Time: while the HBA's interrupt is off, every poll of a port register
-//! makes the model's device progress (`latency` reads of `PxCI` per command);
-//! once the driver has turned the interrupt on (`GHC.IE` and `PxIE`), reads
-//! no longer advance it and the only thing that does is the driver sleeping
-//! (`h_block` -> `step`, through the wait seam), after which the model raises its line
-//! and the "interrupt controller" calls the handler (`Ahci::irq`), which wakes
-//! the sleeper. A driver that polled in interrupt mode would never see its
-//! command complete.
-//!
-//! Each test names its canary: the one-line change to `ahci.rs` that must
-//! turn it red.
+//! Each test names the one-line change to the driver that must turn it red.
 
 use super::ahci::*;
-use azos_dma::IdentityDomain;
+use azos_dma::{Direction, DmaAddr, DmaDomain, DmaError, DomainKind, IdentityDomain};
 use super::queue::{Claim, Failure, HwCmd, HwDone, HwOp, HwQueue, HwStatus, ReqQueue, HW_TAGS_MAX};
 use azos_devif::block::FLAG_FUA;
 use azos_drv_api::recovery::{Action, Class};
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 // AHCI 1.3.1 register offsets (the model's own copy).
@@ -101,12 +87,100 @@ const SERR_DIAG_X: u32 = 1 << 26;
 const TFD_OK: u32 = 0x50;
 
 const SECTOR: usize = 512;
+const PAGE: usize = 4096;
 
 /// The DMA domain of a controller coherent with the CPU's caches.
 static COHERENT: IdentityDomain = IdentityDomain::new(true);
 
-/// Budgets the model's time fits in: every wait that succeeds does so in a
-/// handful of polls; the ones that must expire do so in tens of milliseconds.
+/// Added to the physical address to form the bus address, 4 GiB above it.
+const SHIFT: u64 = 1 << 32;
+
+/// A translating DMA domain: bus = physical + `SHIFT`. `honest`: `cpu_limit`
+/// knows the slide; otherwise only a bus-side check refuses a high address.
+struct Shifted {
+    honest: bool,
+    live: Mutex<Vec<(u64, usize)>>,
+    maps: AtomicUsize,
+    mapped_pages: AtomicUsize,
+    enables: AtomicUsize,
+    maps_at_enable: AtomicUsize,
+    violations: Mutex<Vec<String>>,
+}
+
+impl Shifted {
+    fn new(honest: bool) -> &'static Shifted {
+        Box::leak(Box::new(Shifted {
+            honest,
+            live: Mutex::new(Vec::new()),
+            maps: AtomicUsize::new(0),
+            mapped_pages: AtomicUsize::new(0),
+            enables: AtomicUsize::new(0),
+            maps_at_enable: AtomicUsize::new(0),
+            violations: Mutex::new(Vec::new()),
+        }))
+    }
+    fn mapped(&self, bus: u64, len: usize) -> bool {
+        self.live.lock().unwrap().iter().any(|&(b, l)| b <= bus && bus.saturating_add(len as u64) <= b + l as u64)
+    }
+    fn live(&self) -> usize {
+        self.live.lock().unwrap().len()
+    }
+    fn maps(&self) -> usize {
+        self.maps.load(Ordering::Relaxed)
+    }
+    fn enables(&self) -> usize {
+        self.enables.load(Ordering::Relaxed)
+    }
+    fn violations(&self) -> Vec<String> {
+        self.violations.lock().unwrap().clone()
+    }
+}
+
+impl DmaDomain for Shifted {
+    fn map(&self, pa: u64, len: usize, _dir: Direction) -> Result<DmaAddr, DmaError> {
+        self.maps.fetch_add(1, Ordering::Relaxed);
+        self.mapped_pages.fetch_add(len.div_ceil(PAGE), Ordering::Relaxed);
+        self.live.lock().unwrap().push((pa + SHIFT, len));
+        Ok(DmaAddr(pa + SHIFT))
+    }
+    fn unmap(&self, bus: DmaAddr, len: usize) -> Result<(), DmaError> {
+        let freed = azos_mm::pmm::freed_pages();
+        let pa = self.phys_of(bus.0) as usize;
+        if (0..len.div_ceil(PAGE)).any(|i| freed.contains(&(pa + i * PAGE))) {
+            self.violations.lock().unwrap().push(format!("{:#x}+{len:#x} unmapped after its pages were freed", bus.0));
+        }
+        let mut live = self.live.lock().unwrap();
+        let i = live.iter().position(|&e| e == (bus.0, len)).ok_or(DmaError::NotMapped)?;
+        live.swap_remove(i);
+        Ok(())
+    }
+    fn settle(&self) -> Result<(), DmaError> {
+        Ok(())
+    }
+    fn coherent(&self) -> bool {
+        true
+    }
+    fn kind(&self) -> DomainKind {
+        DomainKind::Iommu("shifted")
+    }
+    fn enable(&self) -> Result<(), DmaError> {
+        if self.enables.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.maps_at_enable.store(self.maps(), Ordering::Relaxed);
+        }
+        Ok(())
+    }
+    fn allow_msi(&self, _doorbell: u64) -> Result<(), DmaError> {
+        Ok(())
+    }
+    fn cpu_limit(&self, bus_limit: u64) -> u64 {
+        if self.honest { bus_limit.saturating_sub(SHIFT) } else { bus_limit }
+    }
+    fn phys_of(&self, bus: u64) -> u64 {
+        bus.wrapping_sub(SHIFT)
+    }
+}
+
+/// Successful waits finish in a few polls; the ones that must expire do so in tens of milliseconds.
 const BUDGETS: Budgets = Budgets {
     handoff_us: 200_000,
     reset_us: 200_000,
@@ -188,21 +262,17 @@ struct PortM {
     ci: u32,
     sact: u32,
     running: bool,
-    /// A fatal error stopped the engine: commands are ignored until `ST` is
-    /// cleared.
+    /// A fatal error stopped the engine: commands are ignored until `ST` is cleared.
     halted: bool,
-    /// The commands in the device. A command is the DEVICE's until it ends or
-    /// the device is reset (COMRESET, or an HBA reset that sends one): stopping
-    /// the HBA's engine clears `PxCI`/`PxSACT`, not the disk's queue.
+    /// Commands stay the device's until they end or the device is reset (COMRESET, or an HBA reset that sends one).
+    /// Stopping the engine clears `PxCI` and `PxSACT`, not the disk's queue.
     pending: Vec<Pending>,
-    /// The disk's NCQ error state: the tag that failed, until READ LOG EXT of
-    /// log 10h is read. A port restart does not end it.
+    /// The failed NCQ tag, until READ LOG EXT of log 10h. A port restart does not end it.
     ncq_error: Option<u8>,
 }
 
 impl PortM {
-    /// The device's FISes (its signature, the task file after reset) reach the
-    /// port only while the FIS receiver runs and has an area to write to.
+    /// The signature and the task file arrive only while the FIS receiver runs and has an area.
     fn fis_ready(&self) -> bool {
         self.cmd & CMD_FRE != 0 && (self.fb | self.fbu) != 0
     }
@@ -249,7 +319,6 @@ struct Inner {
     reset_polls: u32,
     reset_left: u32,
     ports: Vec<PortM>,
-    // the disk
     disk: Vec<u8>,
     flush_ext: bool,
     /// FLUSH CACHE EXT is advertised and then aborted.
@@ -287,7 +356,6 @@ struct Inner {
     comresets: u32,
     /// Called as the HBA starts a command (cache-maintenance tests).
     on_issue: Option<fn()>,
-    // evidence
     log: Vec<Logged>,
     resets: u32,
     flushes: u32,
@@ -302,12 +370,13 @@ struct Inner {
     /// `ST` 1 -> 0 transitions per port.
     stops: Vec<u32>,
     violations: Vec<String>,
+    /// Every HBA memory access goes through this domain when set.
+    domain: Option<&'static Shifted>,
+    sink: Vec<u64>,
 }
 
-/// Runs before the model answers a register read, outside its lock: a test
-/// that needs something to happen at one exact point of the driver (an
-/// interrupt in the middle of a reset, another caller while a port restarts)
-/// does it here. A read the hook itself makes does not run it again.
+/// Runs before a register read, outside the lock, so a test can act at that exact point.
+/// A read the hook itself makes does not run it again.
 type ReadHook = Box<dyn FnMut(usize) + Send>;
 
 #[derive(Clone)]
@@ -317,12 +386,30 @@ fn virt(pa: u64) -> usize {
     azos_mm::addr::phys_to_virt(pa as usize)
 }
 
-fn rd_dword(pa: u64) -> u32 {
-    // SAFETY: a dword of a page the driver gave the HBA.
-    unsafe { std::ptr::read_volatile(virt(pa) as *const u32) }
-}
-
 impl Inner {
+    /// Memory behind `bus`. If the domain is off or `bus` is unmapped, the access is a violation
+    /// and lands in the sink, as a translating IOMMU would block it.
+    fn dev(&mut self, bus: u64, len: usize) -> usize {
+        let Some(d) = self.domain else { return virt(bus) };
+        if d.enables() == 0 {
+            self.violation(format!("DMA at {bus:#x} before the domain was enabled"));
+        } else if d.mapped(bus, len) {
+            return virt(d.phys_of(bus));
+        } else {
+            self.violation(format!("DMA at {bus:#x}+{len:#x}, outside the domain's mappings"));
+        }
+        if self.sink.len() * 8 < len {
+            self.sink.resize(len.div_ceil(8), 0);
+        }
+        self.sink.as_mut_ptr() as usize
+    }
+
+    fn rd_dword(&mut self, bus: u64) -> u32 {
+        let at = self.dev(bus, 4);
+        // SAFETY: a dword of a page the driver gave the HBA, or of the sink.
+        unsafe { std::ptr::read_volatile(at as *const u32) }
+    }
+
     fn violation(&mut self, what: impl Into<String>) {
         self.violations.push(what.into());
     }
@@ -353,8 +440,7 @@ impl Inner {
         let comreset = self.hr_comresets;
         for p in self.ports.iter_mut() {
             let (present, atapi, link_polls, busy_polls) = (p.present, p.atapi, p.link_polls, p.busy_polls);
-            // The HBA forgets the commands it held; the disk forgets its own
-            // only when something reset it.
+            // The HBA drops the commands it held; the disk drops its own only if this reset reached it.
             let (kept, ncq_error) = if comreset { (Vec::new(), None) } else { (std::mem::take(&mut p.pending), p.ncq_error) };
             *p = PortM::new(present);
             p.pending = kept;
@@ -530,8 +616,7 @@ impl Inner {
         if st && !was_running {
             p.running = true;
         } else if !st && was_running {
-            // Stopping clears PxCI and PxSACT and ends whatever the engine
-            // held; the disk's NCQ error state outlives it.
+            // The disk's NCQ error state outlives the engine stop.
             p.running = false;
             p.halted = false;
             p.ci = 0;
@@ -542,14 +627,19 @@ impl Inner {
         let stuck = self.stop_stuck;
         let p = &mut self.ports[n];
         let fre = v & CMD_FRE != 0;
+        let fre_on = fre && p.cmd & CMD_FRE == 0;
         let cr = p.running || (stuck && p.cmd & CMD_CR != 0);
         let fr = fre || (stuck && p.cmd & CMD_FR != 0);
         p.cmd = (v & !(CMD_CR | CMD_FR)) | if cr { CMD_CR } else { 0 } | if fr { CMD_FR } else { 0 };
+        if fre_on {
+            // The receiver may post a FIS into its area from now on.
+            let fb = p.fb as u64 | (p.fbu as u64) << 32;
+            self.dev(fb, 256);
+        }
     }
 
-    /// `PxSCTL`: `DET` 1 is a COMRESET, which resets the disk (its queue and
-    /// its NCQ error state); back to 0 the link renegotiates and the disk
-    /// sends its signature again (`PxSERR.DIAG.X`).
+    /// `DET` 1 is a COMRESET and resets the disk's queue and NCQ error state.
+    /// Back at 0 the link renegotiates and the disk sends its signature (`PxSERR.DIAG.X`).
     fn write_sctl(&mut self, n: usize, v: u32) {
         let running = self.ports[n].running || self.ports[n].cmd & CMD_CR != 0;
         let (was, now) = (self.ports[n].sctl & 0xF, v & 0xF);
@@ -577,8 +667,7 @@ impl Inner {
         self.ports[n].ci | self.ports[n].sact
     }
 
-    /// A fatal port error the model did not cause by a command: the engine
-    /// halts, the disk goes on.
+    /// A fatal port error the model did not cause by a command: the engine halts, the disk goes on.
     fn raise(&mut self, n: usize, bits: u32) {
         let p = &mut self.ports[n];
         p.is |= bits;
@@ -586,8 +675,7 @@ impl Inner {
         self.his |= 1 << n;
     }
 
-    /// `PxCI` bit `k` written: decode slot `k`'s command out of the driver's
-    /// memory.
+    /// `PxCI` bit `k` was written: decode that slot from the driver's memory.
     fn issue(&mut self, n: usize, k: usize) {
         let (clb, fb, running, fre, halted) = {
             let p = &self.ports[n];
@@ -607,9 +695,10 @@ impl Inner {
         if clb % 1024 != 0 || fb % 256 != 0 {
             self.violation(format!("port {n}: command list {clb:#x} / FIS area {fb:#x} misaligned"));
         }
+        self.dev(fb, 256);
         let hdr = clb + 32 * k as u64;
-        let dw0 = rd_dword(hdr);
-        let ctba = rd_dword(hdr + 8) as u64 | (rd_dword(hdr + 12) as u64) << 32;
+        let dw0 = self.rd_dword(hdr);
+        let ctba = self.rd_dword(hdr + 8) as u64 | (self.rd_dword(hdr + 12) as u64) << 32;
         if ctba % 128 != 0 {
             self.violation(format!("port {n}: command table {ctba:#x} not 128-byte aligned"));
         }
@@ -620,7 +709,7 @@ impl Inner {
         let prdtl = (dw0 >> 16) as usize;
         let mut fis = [0u8; 20];
         for i in 0..5 {
-            fis[4 * i..4 * i + 4].copy_from_slice(&rd_dword(ctba + 4 * i as u64).to_le_bytes());
+            fis[4 * i..4 * i + 4].copy_from_slice(&self.rd_dword(ctba + 4 * i as u64).to_le_bytes());
         }
         if fis[0] != 0x27 || fis[1] != 0x80 {
             self.violation(format!("port {n}: FIS {:#04x}/{:#04x} is not a command H2D register FIS", fis[0], fis[1]));
@@ -633,8 +722,7 @@ impl Inner {
             | (fis[8] as u64) << 24
             | (fis[9] as u64) << 32
             | (fis[10] as u64) << 40;
-        // A queued command's sector count is in the Features field; its Count
-        // field carries the tag in bits 7:3.
+        // A queued command's count is in Features; its Count field carries the tag in bits 7:3.
         let count = if queued { fis[3] as u32 | (fis[11] as u32) << 8 } else { fis[12] as u32 | (fis[13] as u32) << 8 };
         if cmd != 0xEC && fis[7] & 0x40 == 0 {
             self.violation(format!("command {cmd:#04x} without the LBA bit in the device register"));
@@ -642,8 +730,8 @@ impl Inner {
         let mut prds = Vec::new();
         for i in 0..prdtl {
             let e = ctba + 0x80 + 16 * i as u64;
-            let dba = rd_dword(e) as u64 | (rd_dword(e + 4) as u64) << 32;
-            let dbc = rd_dword(e + 12);
+            let dba = self.rd_dword(e) as u64 | (self.rd_dword(e + 4) as u64) << 32;
+            let dbc = self.rd_dword(e + 12);
             if dba % 2 != 0 || dbc & 1 == 0 {
                 self.violation(format!("PRD {i}: address {dba:#x} or count {dbc:#x} odd-ness wrong"));
             }
@@ -651,7 +739,6 @@ impl Inner {
         }
         let log = Logged { cmd, slot: k, lba, count, prds, write, queued, features: fis[3], device: fis[7], hdr, ctba };
         self.log.push(log.clone());
-        // What the HBA and the disk refuse.
         let (sact, others) = (self.ports[n].sact, self.ports[n].pending.len());
         let non_queued_in = self.ports[n].pending.iter().any(|pd| !pd.log.queued);
         let queued_in = self.ports[n].pending.iter().filter(|pd| pd.log.queued).count();
@@ -698,7 +785,7 @@ impl Inner {
         self.ports[n].pending.push(Pending { log, countdown, seq });
         self.max_in_flight = self.max_in_flight.max(self.ports[n].pending.len());
         if refuse {
-            // The disk aborts it: a task file error, the port halts.
+            // Issued in the NCQ error state: the disk aborts it and the port halts.
             self.fail(n, k, 0x04);
             return;
         }
@@ -707,20 +794,17 @@ impl Inner {
         }
     }
 
-    /// The command the disk works on next: the oldest, or with `lifo` the
-    /// newest queued one.
+    /// The next command the disk works on: the oldest, or with `lifo` the newest queued one.
     fn current(&self, n: usize) -> Option<usize> {
         let p = &self.ports[n];
-        // Only what the HBA still tracks finishes: after its engine stopped
-        // the disk's old commands never reach `PxCI`/`PxSACT` again.
+        // Only commands the HBA still tracks can finish; a stopped engine never shows the disk's old ones again.
         let live = self.tracked(n);
         let cands = p.pending.iter().filter(|pd| live >> pd.log.slot & 1 != 0);
         let pick = if self.lifo { cands.max_by_key(|pd| pd.seq) } else { cands.min_by_key(|pd| pd.seq) };
         pick.map(|pd| pd.log.slot)
     }
 
-    /// A poll of the port while the interrupt is off: the current command
-    /// progresses, and ends when its time has come.
+    /// A poll while the interrupt is off: the current command advances, and ends when its time has come.
     fn tick(&mut self, n: usize) {
         if self.ports[n].halted {
             return;
@@ -738,8 +822,7 @@ impl Inner {
         }
     }
 
-    /// The driver slept: every command in the device ends (in the disk's
-    /// order) unless one fails and halts the port.
+    /// The driver slept: every command ends in the disk's order, unless one fails and halts the port.
     fn advance(&mut self, n: usize) {
         while let Some(k) = self.current(n) {
             if self.ports[n].halted || self.ports[n].pending.iter().any(|pd| pd.log.slot == k && pd.countdown == u32::MAX) {
@@ -749,10 +832,8 @@ impl Inner {
         }
     }
 
-    /// A task file error on slot `k`'s command (`errreg`: the error
-    /// register): ERR, the port halts, `PxCI` and `PxSACT` keep their bits.
-    /// On a queued command the disk enters its NCQ error state and drops its
-    /// whole queue.
+    /// Task file error on slot `k` (`errreg` is the error register): the port halts with ERR set.
+    /// `PxCI` and `PxSACT` keep their bits. A queued command enters the NCQ error state and drops the queue.
     fn fail(&mut self, n: usize, k: usize, errreg: u32) {
         let p = &mut self.ports[n];
         let i = p.pending.iter().position(|pd| pd.log.slot == k).unwrap();
@@ -793,8 +874,7 @@ impl Inner {
                 if log.lba & 0xFF != 0x10 || log.count != 1 || bytes != SECTOR {
                     self.violation(format!("READ LOG EXT of log {:#x}, {} sectors, {bytes} bytes", log.lba & 0xFF, log.count));
                 }
-                // The NCQ Command Error log: the failed tag (NQ clear), its
-                // status and error; reading it ends the error state.
+                // NCQ Command Error log: the failed tag (NQ clear), status and error. Reading it ends the error state.
                 let mut page = [0u8; SECTOR];
                 match self.ports[n].ncq_error.take() {
                     Some(tag) => {
@@ -847,8 +927,9 @@ impl Inner {
                     let mut block = vec![0u8; bytes];
                     let mut off = 0;
                     for &(pa, len) in &log.prds {
-                        // SAFETY: a PRD the driver named: memory it owns.
-                        unsafe { std::ptr::copy_nonoverlapping(virt(pa) as *const u8, block[off..].as_mut_ptr(), len) };
+                        let at = self.dev(pa, len);
+                        // SAFETY: a PRD the driver named: memory it owns, or the sink.
+                        unsafe { std::ptr::copy_nonoverlapping(at as *const u8, block[off..].as_mut_ptr(), len) };
                         off += len;
                     }
                     for e in block.chunks_exact(8) {
@@ -878,8 +959,7 @@ impl Inner {
             c => self.violation(format!("unknown ATA command {c:#04x}")),
         }
         if let Some(errreg) = abort {
-            // Task file error: the error register's UNC (data) or ABRT (a
-            // command the disk refuses).
+            // UNC for bad data, or ABRT when the disk refuses the command, in the error register.
             self.fail(n, k, errreg);
             return;
         }
@@ -889,16 +969,16 @@ impl Inner {
         let p = &mut self.ports[n];
         p.pending.retain(|pd| pd.log.slot != k);
         if log.queued {
-            // A Set Device Bits FIS: the tag's PxSACT bit clears. The HBA
-            // does not count a queued command's bytes.
+            // Set Device Bits: this tag's `PxSACT` bit clears, and a queued command has no byte count.
             p.sact &= !(1 << k);
             p.is |= IS_SDBS;
         } else {
             p.ci &= !(1 << k);
             p.is |= if pio { IS_PSS } else { IS_DHRS };
             // PRDBC, in the slot's command header.
-            // SAFETY: slot `k`'s header, in the driver's command list page.
-            unsafe { std::ptr::write_volatile((virt(clb + 32 * k as u64) + 4) as *mut u32, moved as u32) };
+            let at = self.dev(clb + 32 * k as u64 + 4, 4);
+            // SAFETY: slot `k`'s header, in the driver's command list page, or the sink.
+            unsafe { std::ptr::write_volatile(at as *mut u32, moved as u32) };
         }
         self.his |= 1 << n;
     }
@@ -908,8 +988,9 @@ impl Inner {
         let mut off = 0;
         for &(pa, len) in prds {
             let n = len.min(data.len() - off);
-            // SAFETY: a PRD the driver named: memory it owns.
-            unsafe { std::ptr::copy_nonoverlapping(data[off..].as_ptr(), virt(pa) as *mut u8, n) };
+            let at = self.dev(pa, n);
+            // SAFETY: a PRD the driver named: memory it owns, or the sink.
+            unsafe { std::ptr::copy_nonoverlapping(data[off..].as_ptr(), at as *mut u8, n) };
             off += n;
         }
     }
@@ -960,12 +1041,13 @@ impl Inner {
     fn dma(&mut self, log: &Logged) {
         let mut disk_off = log.lba as usize * SECTOR;
         for &(pa, len) in &log.prds {
-            // SAFETY: a PRD the driver named: staging memory it owns.
+            let at = self.dev(pa, len);
+            // SAFETY: a PRD the driver named: staging memory it owns, or the sink.
             unsafe {
                 if log.write {
-                    std::ptr::copy_nonoverlapping(virt(pa) as *const u8, self.disk[disk_off..].as_mut_ptr(), len);
+                    std::ptr::copy_nonoverlapping(at as *const u8, self.disk[disk_off..].as_mut_ptr(), len);
                 } else {
-                    std::ptr::copy_nonoverlapping(self.disk[disk_off..].as_ptr(), virt(pa) as *mut u8, len);
+                    std::ptr::copy_nonoverlapping(self.disk[disk_off..].as_ptr(), at as *mut u8, len);
                 }
             }
             disk_off += len;
@@ -990,8 +1072,7 @@ impl Mock {
 registers32!(Mock, rd32, wr32);
 
 impl Mock {
-    /// An HBA with `ports` ports, the disk on `disk_port`, `sectors` sectors
-    /// holding `pattern(sector)` bytes.
+    /// An HBA of `ports` ports, with a `sectors`-sector disk on `disk_port` filled by `pattern`.
     fn new(ports: usize, disk_port: usize, sectors: usize) -> Mock {
         let mut disk = vec![0u8; sectors * SECTOR];
         for s in 0..sectors {
@@ -1044,8 +1125,16 @@ impl Mock {
             trimmed: Vec::new(),
             stops: vec![0; ports],
             violations: Vec::new(),
+            domain: None,
+            sink: Vec::new(),
         })), Arc::new(Mutex::new(None)));
         m
+    }
+
+    /// The HBA reaches memory only through `d`.
+    fn behind(self, d: &'static Shifted) -> Mock {
+        self.with(|m| m.domain = Some(d));
+        self
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut Inner) -> T) -> T {
@@ -1080,8 +1169,7 @@ impl Mock {
         m
     }
 
-    /// The HBA reports `bits` of `PxIS` on its own (an interface or bus error):
-    /// the engine halts, the disk keeps what it holds.
+    /// The HBA reports `bits` of `PxIS` on its own: the engine halts, and the disk keeps what it holds.
     fn raise(&self, bits: u32) {
         self.with(|m| m.raise(0, bits));
     }
@@ -1106,15 +1194,12 @@ fn new_ahci(m: &Mock, irq: bool) -> Ahci<Mock> {
 }
 
 fn data_cmd(op: HwOp, lba: u64, sectors: u32, segs: &[&[u8]]) -> HwCmd<'static> {
-    // SAFETY-free trick: the test keeps the slices alive for the call by
-    // leaking them; a few KiB per test.
+    // Leak the slices so the `'static` command outlives this call.
     let segs: Vec<&'static [u8]> = segs.iter().map(|s| &*Box::leak(s.to_vec().into_boxed_slice())).collect();
     HwCmd { op, lba, sectors, fua: false, segs: Box::leak(segs.into_boxed_slice()) }
 }
 
-/// What the request layer does with one command: claim, start, reap until it
-/// is done (sleeping in `wait` when the driver is in interrupt mode), copy a
-/// read's data out, release.
+/// Run one command through claim, start and reap, sleeping in `wait` in interrupt mode, and return its data.
 fn run(hw: &Ahci<Mock>, cmd: &HwCmd<'_>) -> (HwStatus, Vec<u8>) {
     let tag = match hw.claim() {
         Claim::Tag(t) => t,
@@ -1130,9 +1215,8 @@ fn run(hw: &Ahci<Mock>, cmd: &HwCmd<'_>) -> (HwStatus, Vec<u8>) {
     (status, data)
 }
 
-/// Reap until every one of `tags` is reported (sleeping in `wait` when the
-/// driver is in interrupt mode); their statuses, in `tags`' order. A tag
-/// reported twice, or one not asked for, fails the test.
+/// Reap completions in any order and return their statuses in the order of `tags`.
+/// A tag reported twice, or one that was not asked for, fails the test.
 fn finish(hw: &Ahci<Mock>, tags: &[u8]) -> Vec<HwStatus> {
     let mut got: Vec<Option<HwStatus>> = vec![None; tags.len()];
     let mut out = [HwDone { tag: 0, status: HwStatus::Ok }; HW_TAGS_MAX];
@@ -1165,12 +1249,9 @@ fn expect(m: &Mock, expected_violations: usize) {
     assert_eq!(v.len(), expected_violations, "model violations: {v:?}");
 }
 
-// ── The wire ────────────────────────────────────────────────────────────
-
-/// **Discriminates.** The FIS lays the 48-bit LBA out as three low bytes,
-/// the device register, three high bytes; the count as low, high. Swap the
-/// `lba >> 24` and `lba` bytes, or drop the Command bit, and the expected
-/// bytes differ. Canary: `f[8] = (lba >> 24) as u8` -> `f[8] = (lba >> 16) as u8`.
+/// The command FIS lays the 48-bit LBA out as three low bytes, the device
+/// register, then three high bytes, and the count as low then high.
+/// Canary: `f[8] = (lba >> 24) as u8` -> `f[8] = (lba >> 16) as u8`, or drop the Command bit.
 #[test]
 fn the_command_fis_is_laid_out_as_the_spec_has_it() {
     let f = h2d_fis(0x25, 0x0000_0123_4567_89AB, 0x0102);
@@ -1182,9 +1263,8 @@ fn the_command_fis_is_laid_out_as_the_spec_has_it() {
     assert_eq!(&h2d_fis(0x35, 0, 65536)[12..14], &[0, 0]);
 }
 
-/// **Discriminates.** The header's first dword is the FIS length in dwords
-/// (5), the write bit (6) and the PRDT length in 31:16; the table address
-/// follows in dwords 2 and 3. Canary: `<< 6` -> `<< 7`.
+/// The header's first dword is the FIS length (5), write bit (6) and PRDT length in 31:16.
+/// The table address follows in dwords 2 and 3. Canary: `<< 6` -> `<< 7`.
 #[test]
 fn the_command_header_and_the_prd_entry_are_encoded_as_the_spec_has_them() {
     let h = cmd_header(true, 3, 0x1_2345_6800);
@@ -1205,10 +1285,9 @@ fn ident_words() -> [u16; 256] {
     w
 }
 
-/// **Discriminates.** The capacity is words 100-103, not the 28-bit words
-/// 60-61 (set to nonsense here), and the checks refuse an ATAPI device, a
-/// disk without 48-bit LBA and one with 4 KiB logical sectors. Canary:
-/// `w[100]` -> `w[60]` in `decode_identify`; or drop the `w[83]` check.
+/// Capacity is words 100-103, not the 28-bit words 60-61, and an ATAPI device,
+/// a disk without 48-bit LBA, or 4 KiB logical sectors is refused.
+/// Canary: `w[100]` -> `w[60]` in `decode_identify`, or drop the `w[83]` check.
 #[test]
 fn identify_is_decoded_and_the_disks_the_driver_cannot_drive_are_refused() {
     let mut w = ident_words();
@@ -1263,17 +1342,10 @@ fn identify_is_decoded_and_the_disks_the_driver_cannot_drive_are_refused() {
     assert!(matches!(decode_identify(&d), Err(AhciError::Format(_))));
 }
 
-// ── Bring-up ────────────────────────────────────────────────────────────
-
-/// **Discriminates.** The HBA is taken (AE, reset, AE), the port is spun up
-/// (the model shows no link until SUD), pointed at 1 KiB / 256-byte aligned
-/// memory, started with the FIS receiver on, and IDENTIFY DEVICE runs first:
-/// one PRDT entry of 512 bytes. Interrupts stay off (not asked for).
-/// Canaries: drop the `CMD_SUD` write in `probe_port` (the model shows no
-/// link: NoDisk); drop the AE write after the reset (the model records
-/// register accesses with AE clear); probe without the FIS receiver or
-/// without `PxFB` (the model's task file stays at its reset value, no
-/// signature: NoDisk).
+/// Bring-up sets AE, resets, sets AE, spins the port up (no link until SUD),
+/// starts the FIS receiver on aligned memory, and runs IDENTIFY first. Interrupts stay off.
+/// Canaries: drop `CMD_SUD` in `probe_port` (no link: `NoDisk`); drop the AE write after reset
+/// (accesses with AE clear); probe without the FIS receiver or `PxFB` (task file stays reset: `NoDisk`).
 #[test]
 fn attach_resets_the_hba_spins_the_port_up_and_identifies_the_disk() {
     let m = Mock::new(4, 0, 256);
@@ -1299,10 +1371,9 @@ fn attach_resets_the_hba_spins_the_port_up_and_identifies_the_disk() {
     expect(&m, 0);
 }
 
-/// **Discriminates.** The disk is the first port with an ATA signature and a
-/// link: port 0 is empty, port 1 an ATAPI drive, port 2 the disk, port 3 a
-/// second disk that must be left alone. Canary: drop the `SIG_ATA` compare
-/// in `probe_port` (port 1 is taken, and its IDENTIFY is not a disk's).
+/// The disk is the first port with an ATA signature and a link.
+/// An empty port, an ATAPI drive, and a later disk are left alone.
+/// Canary: drop the `SIG_ATA` compare in `probe_port` (port 1 is taken, and its IDENTIFY is not a disk's).
 #[test]
 fn the_first_ata_port_is_the_disk() {
     let m = Mock::new(4, 2, 128);
@@ -1320,10 +1391,8 @@ fn the_first_ata_port_is_the_disk() {
     expect(&m, 0);
 }
 
-/// **Discriminates.** No ATA device on any port is `NoDisk`, and does not
-/// leave a port running or receiving FISes into pages that went back.
-/// Canary: drop the `let _ = p.stop(b)` of a failed `probe_port`; or the
-/// `found` check.
+/// No ATA device is `NoDisk`, and no port is left running or receiving FISes into pages that went back.
+/// Canary: drop the `let _ = p.stop(b)` of a failed `probe_port`, or the `found` check.
 #[test]
 fn a_controller_with_no_disk_is_not_used() {
     let m = Mock::new(3, 0, 16);
@@ -1337,8 +1406,8 @@ fn a_controller_with_no_disk_is_not_used() {
     expect(&m, 0);
 }
 
-/// **Discriminates.** A disk that is not driveable fails the attach and the
-/// port is stopped again. Canary: drop `teardown()` in `attach`.
+/// A disk that is not driveable fails attach, and the port is stopped again.
+/// Canary: drop `teardown()` in `attach`.
 #[test]
 fn a_disk_the_driver_cannot_drive_stops_the_port_again() {
     let m = Mock::new(1, 0, 16);
@@ -1350,14 +1419,10 @@ fn a_disk_the_driver_cannot_drive_stops_the_port_again() {
     });
 }
 
-/// **Discriminates.** A failed bring-up gives its pages back only once the
-/// port has stopped and the HBA reset is confirmed: an IDENTIFY that hangs on
-/// a disk that never drops BSY, on an HBA whose port will not stop and whose
-/// reset never completes, leaves the HBA free to write into them (the model
-/// records every page given back). The same bring-up on a healthy HBA does
-/// give them back, and so does an empty controller whose port stopped; one
-/// whose port would not stop keeps its page. Canary
-/// `ahci-free-unstopped-canary`: the pages go back regardless.
+/// A failed bring-up returns its pages only after the port has stopped and the reset is confirmed.
+/// A hang on a healthy HBA, and an empty controller whose port stopped, give them back.
+/// A port that never stops keeps them.
+/// Canary `ahci-free-unstopped-canary`: the pages go back regardless.
 #[test]
 fn a_failed_bring_up_keeps_its_pages_when_the_hba_did_not_stop() {
     let hang = |stuck: bool| {
@@ -1388,9 +1453,8 @@ fn a_failed_bring_up_keeps_its_pages_when_the_hba_did_not_stop() {
     assert_eq!(empty(true), 0, "the page of a port that would not stop was freed");
 }
 
-/// **Discriminates.** The firmware owns the HBA until it lets go: the OS
-/// asks (OOS), waits for BOS to clear, and only then resets (the model
-/// records a reset while the firmware owns it). Canary: drop `bios_handoff`.
+/// The firmware owns the HBA until it clears BOS: the OS sets OOS, waits, and only then resets.
+/// Canary: drop `bios_handoff` (the model records a reset while the firmware still owns the HBA).
 #[test]
 fn the_hba_is_taken_from_the_firmware_before_it_is_reset() {
     let m = Mock::new(1, 0, 16);
@@ -1413,12 +1477,9 @@ fn the_hba_is_taken_from_the_firmware_before_it_is_reset() {
     m.with(|m| assert_eq!(m.resets, 0));
 }
 
-/// **Discriminates.** An HBA without 64-bit addressing is given only memory
-/// below 4 GiB. The host's heap is above that, so with no low memory the
-/// attach finds none; with low memory every address the HBA was given has a
-/// zero high half. An HBA with 64-bit addressing takes the high pages.
-/// Canary: `dma_mask.min(0xFFFF_FFFF)` -> `dma_mask` in `attach` (the first
-/// attach then succeeds with high pages).
+/// An HBA without 64-bit addressing gets only memory below 4 GiB: no low memory means no attach,
+/// and every address it is given has a zero high half. A 64-bit HBA takes the high pages.
+/// Canary: `dma_mask.min(0xFFFF_FFFF)` -> `dma_mask` in `attach` (the first attach then succeeds with high pages).
 #[test]
 fn an_hba_without_64bit_addressing_is_given_memory_below_4gib() {
     #[cfg(target_pointer_width = "64")]
@@ -1449,12 +1510,152 @@ fn an_hba_without_64bit_addressing_is_given_memory_below_4gib() {
     }
 }
 
-// ── The data path ───────────────────────────────────────────────────────
+/// A read in every slot at once, each checked against the disk. Returns how many slots ran.
+fn read_every_slot(hw: &Ahci<Mock>, m: &Mock) -> usize {
+    let reads: Vec<(u64, u32)> = (0..hw.queue_counts().0 as u64).map(|i| (i * 16, 8)).collect();
+    let tags: Vec<u8> = reads.iter().map(|&(lba, n)| start_read(hw, lba, n)).collect();
+    assert_eq!(finish(hw, &tags), vec![HwStatus::Ok; tags.len()]);
+    for (&t, &(lba, n)) in tags.iter().zip(&reads) {
+        assert_eq!(take(hw, t, n), m.disk(lba as usize, n as usize), "slot {t}");
+    }
+    tags.len()
+}
 
-/// **Discriminates.** A read returns the sectors the disk holds, across the
-/// bounce pages (13 sectors is 6656 B: a 4096 + 2560 PRDT), as READ DMA EXT
-/// with the right LBA and count. Canary: `ATA_READ_DMA_EXT` -> `0x24`; or
-/// `copy_out` ignoring `off`.
+/// Behind a translating domain the HBA is given only mapped bus addresses
+/// (command list, FIS area, tables and PRDs), and data moves both ways.
+/// Canary `ahci-raw-addr-canary`.
+#[test]
+fn hba_sees_only_mapped_addresses() {
+    let dom = Shifted::new(true);
+    let m = Mock::ncq(1, 0, 4096, 32).behind(dom);
+    let hw = Ahci::attach(m.clone(), u64::MAX, dom, false, BUDGETS).expect("attach");
+    let slots = read_every_slot(&hw, &m);
+    let bytes: Vec<u8> = (0..8 * SECTOR).map(|i| (i % 253) as u8).collect();
+    assert_eq!(run(&hw, &data_cmd(HwOp::Write, 3000, 8, &[&bytes])).0, HwStatus::Ok);
+    assert_eq!(m.disk(3000, 8), bytes);
+    assert_eq!(read(&hw, 3000, 8), (HwStatus::Ok, bytes));
+    let (clb, fb) = m.with(|m| {
+        let p = &m.ports[0];
+        (p.clb as u64 | (p.clbu as u64) << 32, p.fb as u64 | (p.fbu as u64) << 32)
+    });
+    assert!(dom.mapped(clb, 1024) && dom.mapped(fb, 256), "command list {clb:#x}, FIS area {fb:#x}");
+    let log = m.log();
+    assert!(log.iter().all(|l| dom.mapped(l.ctba, 0x80 + 16 * l.prds.len())), "a command table outside the domain");
+    assert!(log.iter().flat_map(|l| &l.prds).all(|&(bus, len)| dom.mapped(bus, len)), "a PRD outside the domain");
+    let mut used: Vec<usize> = log.iter().map(|l| l.slot).collect();
+    used.sort();
+    used.dedup();
+    assert_eq!(used.len(), slots, "every slot carried a command");
+    expect(&m, 0);
+    assert_eq!(dom.violations(), Vec::<String>::new());
+}
+
+/// The domain is enabled once, before the HBA first reaches memory.
+/// Pages mapped after that are in place by the first command.
+/// Canary `ahci-late-enable-canary`.
+#[test]
+fn enable_precedes_first_hba_dma() {
+    let dom = Shifted::new(true);
+    let m = Mock::ncq(1, 0, 4096, 32).behind(dom);
+    let hw = Ahci::attach(m.clone(), u64::MAX, dom, false, BUDGETS).expect("attach");
+    assert_eq!(dom.enables(), 1);
+    let at_enable = dom.maps_at_enable.load(Ordering::Relaxed);
+    assert!(at_enable >= 1 && dom.maps() > at_enable, "slot pages mapped after enable: {at_enable} of {}", dom.maps());
+    read_every_slot(&hw, &m);
+    expect(&m, 0);
+}
+
+/// A bring-up that fails after mapping unmaps every run before it frees it, and frees exactly the pages it mapped.
+/// Canary `ahci-free-mapped-canary`.
+#[test]
+fn failed_attach_unmaps_before_free() {
+    let bring_up = |setup: fn(&mut Inner)| {
+        let dom = Shifted::new(true);
+        let m = Mock::new(1, 0, 16).behind(dom);
+        m.with(setup);
+        let before = azos_mm::pmm::freed_pages().len();
+        let r = Ahci::attach(m.clone(), u64::MAX, dom, false, BUDGETS).err();
+        let freed = azos_mm::pmm::freed_pages().len() - before;
+        expect(&m, 0);
+        assert!(dom.maps() > 0, "nothing was mapped");
+        assert_eq!(dom.live(), 0, "mappings left after a failed bring-up");
+        assert_eq!(dom.violations(), Vec::<String>::new());
+        assert_eq!(freed, dom.mapped_pages.load(Ordering::Relaxed), "pages freed against pages mapped");
+        r
+    };
+    assert!(matches!(bring_up(|m| m.ports[0].atapi = true), Some(AhciError::NoDisk)));
+    assert!(matches!(bring_up(|m| m.fault = Fault::Hang), Some(AhciError::Identify(_))));
+}
+
+/// A 32-bit HBA whose bus lies past 4 GiB gets no address, whether or not `cpu_limit` knows the slide.
+/// Nothing stays mapped. With 64-bit addressing both domains work. Canary `ahci-bus-limit-canary`.
+#[test]
+fn hba32_bus_stays_below_4gib() {
+    for honest in [true, false] {
+        azos_mm::pmm::use_low_phys(true);
+        let dom = Shifted::new(honest);
+        let m = Mock::new(1, 0, 16).behind(dom);
+        m.with(|m| m.cap &= !CAP_S64A);
+        let r = Ahci::attach(m.clone(), u64::MAX, dom, false, BUDGETS);
+        azos_mm::pmm::use_low_phys(false);
+        assert!(matches!(r, Err(AhciError::NoMemory)), "honest {honest}: a 32-bit HBA got {:?}", r.as_ref().err());
+        m.with(|m| {
+            let p = &m.ports[0];
+            assert_eq!((p.clb, p.clbu, p.fb, p.fbu), (0, 0, 0, 0), "honest {honest}");
+        });
+        assert!(m.log().is_empty(), "honest {honest}");
+        assert_eq!(dom.live(), 0, "honest {honest}: mappings left");
+        assert_eq!(dom.maps() > 0, !honest, "only the lying domain reaches the bus-side check");
+        assert_eq!(dom.violations(), Vec::<String>::new());
+        expect(&m, 0);
+
+        let dom = Shifted::new(honest);
+        let m = Mock::new(1, 0, 16).behind(dom);
+        let hw = Ahci::attach(m.clone(), u64::MAX, dom, false, BUDGETS).expect("64-bit HBA");
+        assert_eq!(read(&hw, 5, 2), (HwStatus::Ok, m.disk(5, 2)));
+        expect(&m, 0);
+    }
+}
+
+/// With `--features page-16k`, a DMA run asks for kernel frames and frees that same run in one call.
+/// Canary `dma-pages-4k-unit-canary`.
+#[test]
+fn dma_frames_follow_the_granule() {
+    use azos_dma::PageSource;
+    for len in [4096usize, 3 * 4096, 64 * 1024 + 1] {
+        let frames = len.div_ceil(azos_arch_api::PAGE_SIZE);
+        let asked = azos_mm::pmm::asked_frames().len();
+        let pa = crate::dma_pages::Pmm.alloc(len).expect("no run");
+        assert_eq!(azos_mm::pmm::asked_frames()[asked..], [frames], "{len:#x} bytes");
+        crate::dma_pages::Pmm.free(pa, len);
+        assert_eq!(azos_mm::pmm::freed_runs().last(), Some(&(pa as usize, frames)), "{len:#x} bytes");
+    }
+}
+
+/// A run whose map was refused goes back to the allocator. A `MaybeMapped` run does not,
+/// and a mapped run comes back with its bus address.
+/// Canary (by hand): free the run in `alloc_mapped` whatever `map` said.
+#[test]
+fn maybe_mapped_run_stays_out() {
+    use crate::dma_pages::alloc_mapped;
+    let dom = Shifted::new(true);
+    let freed = |pa: u64| azos_mm::pmm::freed_pages().contains(&(pa as usize));
+    for (why, back) in [(DmaError::MaybeMapped, false), (DmaError::TableFull, true)] {
+        let mut asked = 0;
+        let r = alloc_mapped(dom, u64::MAX, PAGE, |pa| {
+            asked = pa;
+            Err(why)
+        });
+        assert_eq!(r, Err(why));
+        assert_eq!(freed(asked), back, "{why:?}: run at {asked:#x}");
+    }
+    let (pa, bus) = alloc_mapped(dom, u64::MAX, PAGE, |pa| dom.map(pa, PAGE, Direction::ToDevice)).expect("a run");
+    assert_eq!((bus.0, freed(pa)), (pa + SHIFT, false));
+    assert!(dom.mapped(bus.0, PAGE));
+}
+
+/// A read returns the disk's sectors across the bounce pages (13 sectors: a 4096 + 2560 PRDT), as READ DMA EXT.
+/// Canary: `ATA_READ_DMA_EXT` -> `0x24`, or `copy_out` ignoring `off`.
 #[test]
 fn a_read_returns_the_disk_through_a_prdt_over_the_staging_pages() {
     let m = Mock::new(1, 0, 256);
@@ -1465,17 +1666,14 @@ fn a_read_returns_the_disk_through_a_prdt_over_the_staging_pages() {
     let l = &m.log()[1];
     assert_eq!((l.cmd, l.lba, l.count, l.write), (0x25, 40, 13, false));
     assert_eq!(l.prds.iter().map(|p| p.1).collect::<Vec<_>>(), vec![4096, 2560]);
-    // One sector: one entry of 512.
     let (st, data) = read(&hw, 255, 1);
     assert_eq!((st, data), (HwStatus::Ok, m.disk(255, 1)));
     assert_eq!(m.log()[2].prds, vec![(m.log()[2].prds[0].0, 512)]);
     expect(&m, 0);
 }
 
-/// **Discriminates.** A write reaches the disk byte for byte from segments
-/// that do not fall on sector or page boundaries, as WRITE DMA EXT with the
-/// write bit set; a read right after returns it. Canary: `stage_in` advancing
-/// `off` by one segment too few; or `write` false in `build_command`.
+/// A write from segments that miss sector and page boundaries reaches the disk as WRITE DMA EXT with the write bit set.
+/// Canary: `stage_in` advancing `off` by one segment too few, or `write` false in `build_command`.
 #[test]
 fn a_write_copies_its_segments_in_order_and_reaches_the_disk() {
     let m = Mock::new(1, 0, 256);
@@ -1494,10 +1692,8 @@ fn a_write_copies_its_segments_in_order_and_reaches_the_disk() {
     expect(&m, 0);
 }
 
-/// **Discriminates.** Only one command is ever in the HBA: the slot is
-/// `Busy` while held, free again after `release`, and the model records no
-/// second command. Canary: `claim` always `Tag(0)` (the layer then starts a
-/// second command and the model records it).
+/// Only one command is in the HBA: the slot is `Busy` while held and free after `release`.
+/// Canary: always returning `Tag(0)` fails the second claim's `Busy` assertion.
 #[test]
 fn one_command_is_in_the_device_at_a_time() {
     let m = Mock::new(1, 0, 1024);
@@ -1521,11 +1717,8 @@ fn one_command_is_in_the_device_at_a_time() {
     expect(&m, 0);
 }
 
-/// **Discriminates.** The real request layer drives the disk: a transfer of
-/// more than one command's sectors is cut into commands and reassembled; a
-/// write and a read back match. Canary: `max_sectors` larger than
-/// `XFER_SECTORS` in `caps` (the driver refuses the command and the transfer
-/// fails).
+/// The request layer cuts a transfer larger than one command into commands and reassembles them.
+/// Canary: `max_sectors` larger than `XFER_SECTORS` in `caps` (the driver refuses the command).
 #[test]
 fn the_request_layer_cuts_a_big_transfer_into_commands() {
     let m = Mock::new(1, 0, 1024);
@@ -1533,22 +1726,19 @@ fn the_request_layer_cuts_a_big_transfer_into_commands() {
     let q: &'static ReqQueue = Box::leak(Box::new(ReqQueue::new()));
     let count = XFER_SECTORS as u32 * 2 + 5;
     let mut buf = vec![0u8; count as usize * SECTOR];
-    q.transfer(hw, 10, false, 7, count, 0, buf.as_mut_ptr(), buf.len()).expect("read");
+    q.read(hw, 10, 7, count, &mut buf).expect("read");
     assert_eq!(buf, m.disk(7, count as usize));
-    let mut w: Vec<u8> = (0..buf.len()).map(|i| (i % 253) as u8).collect();
-    q.transfer(hw, 10, true, 500, count, 0, w.as_mut_ptr(), w.len()).expect("write");
+    let w: Vec<u8> = (0..buf.len()).map(|i| (i % 253) as u8).collect();
+    q.write(hw, 10, 500, count, 0, &w).expect("write");
     assert_eq!(m.disk(500, count as usize), w);
     assert!(m.log().len() >= 1 + 3 + 3, "{} commands", m.log().len());
     expect(&m, 0);
 }
 
-// ── Flush ───────────────────────────────────────────────────────────────
-
-/// **Discriminates.** A disk with FLUSH CACHE EXT is sent it (0xEA, no data,
-/// no PRDT); a disk without it is `Unsupported` and the HBA is not touched.
-/// Canary: `HwOp::Flush if self.flush_ext` -> `HwOp::Flush if true` (the
-/// second half then sends the command and the model aborts it: Unsupported
-/// still, but a command was logged, which the assertion refuses).
+/// A disk with FLUSH CACHE EXT is sent 0xEA with no data.
+/// A disk without it is `Unsupported`, and the HBA is not touched.
+/// Canary: `HwOp::Flush if self.flush_ext` -> `HwOp::Flush if true`
+/// (the command is sent, the model aborts it, and the log shows it).
 #[test]
 fn flush_is_sent_where_the_disk_has_it_and_unsupported_where_it_does_not() {
     let m = Mock::new(1, 0, 16);
@@ -1568,16 +1758,13 @@ fn flush_is_sent_where_the_disk_has_it_and_unsupported_where_it_does_not() {
     let hw = new_ahci(&m, false);
     assert_eq!(flush(&hw), HwStatus::Unsupported);
     assert_eq!(m.log().len(), 1, "no command was sent for a flush the disk does not have");
-    // Still usable.
     assert_eq!(read(&hw, 0, 1).0, HwStatus::Ok);
     expect(&m, 0);
 }
 
-/// **Discriminates.** A disk that advertises FLUSH CACHE EXT and aborts it has
-/// not written its cache back: the flush is an I/O error (the stack turns
-/// `Unsupported` into "nothing to flush", and an fsync over it would succeed
-/// with the data in the cache), and the port is restarted so the next command
-/// works. Canary `ahci-flush-lie-canary` (the abort is `Unsupported` again).
+/// An aborted FLUSH CACHE EXT is `Io`, not `Unsupported` (that would look like nothing to flush).
+/// The port is restarted so the next command works.
+/// Canary `ahci-flush-lie-canary` (the abort is `Unsupported` again).
 #[test]
 fn an_aborted_flush_is_an_io_error_and_the_port_carries_on() {
     let m = Mock::new(1, 0, 16);
@@ -1589,9 +1776,8 @@ fn an_aborted_flush_is_an_io_error_and_the_port_carries_on() {
     expect(&m, 0);
 }
 
-/// **Discriminates.** A disk without FLUSH CACHE EXT but with FLUSH CACHE
-/// (E7h) is flushed with it. Canary `ahci-flush-lie-canary`: no command is
-/// sent and the flush is `Unsupported`.
+/// A disk without FLUSH CACHE EXT but with FLUSH CACHE (E7h) is flushed with E7h.
+/// Canary `ahci-flush-lie-canary`: no command is sent and the flush is `Unsupported`.
 #[test]
 fn a_disk_with_only_the_28_bit_flush_is_flushed_with_it() {
     let m = Mock::new(1, 0, 16);
@@ -1611,9 +1797,8 @@ fn a_disk_with_only_the_28_bit_flush_is_flushed_with_it() {
     expect(&m, 0);
 }
 
-/// **Discriminates.** A disk with a write cache and no flush command at all
-/// cannot be made durable: the flush fails, where a disk with the cache off
-/// has nothing to flush. Canary `ahci-flush-lie-canary` (`Unsupported`).
+/// A disk with a write cache and no flush command cannot be made durable, so the flush fails.
+/// A disk with the cache off has nothing to flush. Canary `ahci-flush-lie-canary` (`Unsupported`).
 #[test]
 fn a_disk_with_a_write_cache_and_no_flush_command_fails_the_flush() {
     let m = Mock::new(1, 0, 16);
@@ -1625,14 +1810,9 @@ fn a_disk_with_a_write_cache_and_no_flush_command_fails_the_flush() {
     expect(&m, 0);
 }
 
-// ── Failure ─────────────────────────────────────────────────────────────
-
-/// **Discriminates.** A task file error fails that command (`Io`), the driver
-/// restarts the port (the engine stopped, errors cleared, started again: the
-/// model ignores commands until `ST` toggles), and the next read works. The
-/// disk is not dead. Canary: `restart_port` returning `true` at entry (the
-/// model keeps ignoring commands and the next read times out and kills the
-/// driver).
+/// A task file error fails that command (`Io`), the driver restarts the port, and the next read works.
+/// The disk is not dead. Canary: `restart_port` returning `true` at entry (commands stay ignored,
+/// and the next read times out and kills the driver).
 #[test]
 fn a_port_error_fails_the_command_and_the_port_is_restarted() {
     let m = Mock::new(1, 0, 64);
@@ -1662,15 +1842,10 @@ fn records() -> Vec<(Class, Action, u64)> {
         .collect()
 }
 
-/// **Discriminates.** A command past its budget (the disk never answers it)
-/// ends `Timeout`; the driver resets the HBA (which stops its DMA), brings
-/// the port up again over the same memory, checks it is the same disk, and
-/// carries on: the next read returns the disk, and the reset is recorded
-/// (`block-timeout` action 2, the command's sector). Canary: build the
-/// driver with no reset left (`resets: 0`, Kconfig
-/// `DEVICE_TIMEOUT_RESETS=0`: the next test runs it) or drop the
-/// `reset_after_timeout` call (the claim then answers `Busy` or the read
-/// finds the engine stopped).
+/// A command the disk never answers ends `Timeout`. The driver resets the HBA, which stops its DMA,
+/// brings the same disk back on the same memory, and records `block-timeout` action 2 for that sector.
+/// Canary: `resets: 0` (Kconfig `DEVICE_TIMEOUT_RESETS=0`) or drop `reset_after_timeout`
+/// (the claim answers `Busy`, or the engine stays stopped).
 #[test]
 fn a_command_past_its_budget_resets_the_hba_once_and_the_disk_carries_on() {
     crate::recovery_records::listen();
@@ -1692,12 +1867,10 @@ fn a_command_past_its_budget_resets_the_hba_once_and_the_disk_carries_on() {
     expect(&m, 0);
 }
 
-/// **Discriminates.** A second timeout finds the reset spent: the driver
-/// resets the HBA and latches dead, refuses every later claim, and records
-/// the latch (`block-timeout` action 5). With no reset to give (`resets: 0`)
-/// the first timeout does the same: the policy's budget is what a board
-/// configures. Canary: make `Recovery::timed_out` reset forever (drop the
-/// `spent` test), or drop the `dead` check in `claim`.
+/// A second timeout finds the reset spent: the driver resets the HBA, latches dead,
+/// refuses later claims, and records the latch (`block-timeout` action 5).
+/// With `resets: 0` the first timeout does the same, because that budget is what a board configures.
+/// Canary: make `Recovery::timed_out` reset forever (drop the `spent` test), or drop the `dead` check in `claim`.
 #[test]
 fn a_second_timeout_latches_the_driver_dead_and_says_so() {
     crate::recovery_records::listen();
@@ -1730,11 +1903,9 @@ fn a_second_timeout_latches_the_driver_dead_and_says_so() {
     expect(&m, 0);
 }
 
-/// **Discriminates.** A reset that finds a different disk behind the port
-/// (another size) does not bring it back: the driver latches dead and records
-/// `ResetFailed` (action 6), rather than serve a disk the layer sized for
-/// another one. Canary: drop the `id == self.ident` check in
-/// `reset_after_timeout`.
+/// A reset that finds a different disk (another size) latches dead and records `ResetFailed` (action 6).
+/// It does not serve a disk the layer sized for another one.
+/// Canary: drop the `id == self.ident` check in `reset_after_timeout`.
 #[test]
 fn a_reset_that_finds_another_disk_latches_dead() {
     crate::recovery_records::listen();
@@ -1750,9 +1921,8 @@ fn a_reset_that_finds_another_disk_latches_dead() {
     assert_eq!(records(), vec![(Class::Block, Action::ResetFailed, 4)]);
 }
 
-/// **Discriminates.** A transfer that moved fewer bytes than the PRDT named
-/// (PRDBC short) is an error, though the HBA reported success. Canary: drop
-/// the `moved != bytes` check in `outcome`.
+/// A transfer that moved fewer bytes than the PRDT named is an error, even though the HBA reported success.
+/// Canary: drop the `moved != bytes` check in `outcome`.
 #[test]
 fn a_short_transfer_is_an_error() {
     let m = Mock::new(1, 0, 64);
@@ -1763,9 +1933,7 @@ fn a_short_transfer_is_an_error() {
     expect(&m, 0);
 }
 
-// ── Native command queuing ──────────────────────────────────────────────
-
-/// Claim a slot and start a read of `sectors` at `lba` in it.
+/// Claim a slot and start a read of `sectors` at `lba`.
 fn start_read(hw: &Ahci<Mock>, lba: u64, sectors: u32) -> u8 {
     let Claim::Tag(t) = hw.claim() else { panic!("no free slot") };
     hw.start(t, &data_cmd(HwOp::Read, lba, sectors, &[])).expect("start");
@@ -1784,11 +1952,9 @@ fn cmds(m: &Mock) -> Vec<u8> {
     m.log().iter().map(|l| l.cmd).collect()
 }
 
-/// **Discriminates.** READ/WRITE FPDMA QUEUED carry the sector count in the
-/// Features bytes (3 and 11), the tag in bits 7:3 of the Count byte (12) and
-/// the LBA where every command has it; READ LOG EXT names the log in LBA 7:0
-/// and the sectors in Count. Canary: `(tag & 0x1F) << 3` -> `tag & 0x1F` in
-/// `fpdma_fis`; or the count left in bytes 12-13.
+/// Queued commands put the sector count in Features (bytes 3 and 11) and the tag in Count bits 7:3.
+/// READ LOG EXT names the log in LBA 7:0 and the sectors in Count.
+/// Canary: `(tag & 0x1F) << 3` -> `tag & 0x1F` in `fpdma_fis`, or leave the count in bytes 12-13.
 #[test]
 fn the_queued_command_fis_carries_the_count_in_features_and_the_tag_in_count() {
     assert_eq!(
@@ -1802,12 +1968,10 @@ fn the_queued_command_fis_carries_the_count_in_features_and_the_tag_in_count() {
     assert_eq!(&read_log_fis(0x10, 1)[..14], &[0x27, 0x80, 0x2F, 0, 0x10, 0, 0, 0x40, 0, 0, 0, 0, 1, 0]);
 }
 
-/// **Discriminates.** IDENTIFY word 76 bit 8 is NCQ, at the depth word 75
-/// holds minus one; a word 76 of 0 or FFFFh is not implemented. The driver's
-/// depth is the smallest of the disk's, the HBA's slots and Kconfig
-/// `AHCI_NCQ_DEPTH`, and 1 (no queuing) when the HBA or the disk does not
-/// queue. Canaries: drop the `w76_valid` test (FFFFh then reads as NCQ); drop
-/// the `CAP_SNCQ` test in `queue_depth`.
+/// Word 76 bit 8 advertises NCQ. Word 75 bits 4:0 encode queue depth minus one.
+/// Word 76 values 0 and FFFFh indicate an unimplemented word.
+/// The depth is the least of the disk, the HBA's slots and `AHCI_NCQ_DEPTH`, or 1 when either side does not queue.
+/// Canaries: drop `w76_valid` (FFFFh then reads as NCQ); drop the `CAP_SNCQ` test in `queue_depth`.
 #[test]
 fn the_queue_depth_is_the_disks_the_hbas_and_the_configured_whichever_is_least() {
     let mut w = ident_words();
@@ -1828,12 +1992,8 @@ fn the_queue_depth_is_the_disks_the_hbas_and_the_configured_whichever_is_least()
     assert_eq!(queue_depth(cap(32, true), &id(0)), 1, "the disk does not queue");
 }
 
-/// **Discriminates.** A disk without NCQ behind an HBA with it, and a disk
-/// with NCQ behind an HBA without it, both get one slot and READ DMA EXT:
-/// the model records a queued command to either as a violation, and a
-/// `PxSACT` write to the HBA without NCQ. With both, the disk's depth (8)
-/// is the number of slots claimed before `Busy`. Canary: `queue_depth`
-/// ignoring `CAP_SNCQ` (the second disk is sent FPDMA commands).
+/// A disk or an HBA without NCQ gets one slot and READ DMA EXT. With both, the disk's depth is how many claims succeed.
+/// Canary: `queue_depth` ignoring `CAP_SNCQ` (the disk behind an HBA without NCQ is sent FPDMA commands).
 #[test]
 fn a_disk_or_an_hba_without_ncq_gets_one_command_at_a_time() {
     let m = Mock::new(1, 0, 64);
@@ -1863,12 +2023,8 @@ fn a_disk_or_an_hba_without_ncq_gets_one_command_at_a_time() {
     expect(&m, 0);
 }
 
-/// **Discriminates.** The real request layer over a disk that queues 32
-/// deep: a read and a write of many commands' worth reach the disk byte for
-/// byte as READ/WRITE FPDMA QUEUED, with more than one in the disk at once;
-/// the model checks every tag is its slot and has its `PxSACT` bit. Canary:
-/// `p.wr(P_SACT, bit)` dropped in `kick` (the model: a queued command without
-/// its bit); `claim` answering only slot 0 (one in flight).
+/// Over a disk that queues, a large read and write reach the disk as FPDMA commands with more than one in flight.
+/// Canary: drop `p.wr(P_SACT, bit)` in `kick` (a queued command without its bit), or `claim` answering only slot 0.
 #[test]
 fn with_ncq_several_commands_are_in_the_disk_at_once() {
     if MAX_SLOTS < 2 {
@@ -1880,10 +2036,10 @@ fn with_ncq_several_commands_are_in_the_disk_at_once() {
     let q: &'static ReqQueue = Box::leak(Box::new(ReqQueue::new()));
     let count = XFER_SECTORS as u32 * 8 + 5;
     let mut buf = vec![0u8; count as usize * SECTOR];
-    q.transfer(hw, 10, false, 7, count, 0, buf.as_mut_ptr(), buf.len()).expect("read");
+    q.read(hw, 10, 7, count, &mut buf).expect("read");
     assert_eq!(buf, m.disk(7, count as usize));
-    let mut w: Vec<u8> = (0..buf.len()).map(|i| (i % 251) as u8).collect();
-    q.transfer(hw, 10, true, 1000, count, 0, w.as_mut_ptr(), w.len()).expect("write");
+    let w: Vec<u8> = (0..buf.len()).map(|i| (i % 251) as u8).collect();
+    q.write(hw, 10, 1000, count, 0, &w).expect("write");
     assert_eq!(m.disk(1000, count as usize), w);
     let log = m.log();
     assert!(log[1..].iter().all(|l| l.queued && (l.cmd == 0x60) != l.write), "{:?}", cmds(&m));
@@ -1893,13 +2049,10 @@ fn with_ncq_several_commands_are_in_the_disk_at_once() {
     expect(&m, 0);
 }
 
-/// **Discriminates.** Queued commands end in any order: the disk finishes
-/// the newest first, and every slot still gets its own sectors. A queued
-/// command has left `PxCI` long before it is over and the model writes no
-/// byte count for it, so the end is `PxSACT` alone. Canaries: queued
-/// commands read as over by their `PxCI` bit (`st.queued & !p.rd(P_SACT)` ->
-/// `st.queued & !p.rd(P_CI)`: data not there yet); the `PRDBC` check applied
-/// to queued commands (every one `Io`).
+/// Queued commands may finish newest-first, and each slot still gets its own sectors.
+/// A queued command leaves `PxCI` before it is over and has no byte count, so the end is `PxSACT` alone.
+/// Canaries: `st.queued & !p.rd(P_SACT)` -> `st.queued & !p.rd(P_CI)` (data not there yet);
+/// apply the `PRDBC` check to queued commands (every one `Io`).
 #[test]
 fn queued_commands_end_out_of_order_each_with_its_own_data() {
     if MAX_SLOTS < 4 {
@@ -1918,12 +2071,8 @@ fn queued_commands_end_out_of_order_each_with_its_own_data() {
     expect(&m, 0);
 }
 
-/// **Discriminates.** A command that is not queued (FLUSH CACHE EXT) waits
-/// until the queued ones in the disk are over, and a read started after it
-/// waits for it: the commands reach the disk in the order they were started,
-/// and the model records no command issued beside a queued one. Canary:
-/// drop `(!c.queued && st.queued != 0)` in `kick` (the flush is issued with
-/// `PxSACT` set).
+/// A command that is not queued waits until the queued ones finish, and a command started after it waits for it.
+/// Canary: drop `(!c.queued && st.queued != 0)` in `kick` (the flush is issued with `PxSACT` set).
 #[test]
 fn a_flush_waits_for_the_queue_to_drain_and_what_follows_waits_for_it() {
     if MAX_SLOTS < 5 {
@@ -1943,15 +2092,11 @@ fn a_flush_waits_for_the_queue_to_drain_and_what_follows_waits_for_it() {
     expect(&m, 0);
 }
 
-/// **Discriminates.** An error on a queued command (a bad sector): the
-/// driver restarts the port, reads the NCQ error log (READ LOG EXT, log
-/// 10h), fails the tag the log names (1) and issues the two others the error
-/// stopped again from their slots, which end with their data; the one that
-/// ended before the error is not sent again; the disk carries on. The model
-/// refuses any command but that READ LOG EXT until it is read. Canaries:
-/// skip the log (`ncq_error` arming the held commands again without it: the
-/// model records the queued commands sent into its error state); `culprit =
-/// log.held` (every command fails); the tag read from the log's byte 1.
+/// An NCQ error fails the tag the error log names and issues the others again.
+/// The one that already finished is not resent.
+/// The model refuses any command but READ LOG EXT of log 10h until that log is read.
+/// Canaries: skip the log (queued commands go out in the error state); `culprit = log.held` (every command fails);
+/// read the tag from the log's byte 1.
 #[test]
 fn an_ncq_error_fails_the_tag_the_log_names_and_issues_the_others_again() {
     if MAX_SLOTS < 4 {
@@ -1960,8 +2105,7 @@ fn an_ncq_error_fails_the_tag_the_log_names_and_issues_the_others_again() {
     let m = Mock::ncq(1, 0, 256, 32);
     m.with(|m| m.bad.push(40));
     let hw = new_ahci(&m, false);
-    // The bad read is the second (tag 1): the first ends before the error,
-    // and the log names a tag that is not 0.
+    // The bad read is tag 1, so the first ends before the error and the log names a tag other than 0.
     let reads = [(50u64, 2u32), (40, 2), (60, 4), (70, 1)];
     let tags: Vec<u8> = reads.iter().map(|&(lba, n)| start_read(&hw, lba, n)).collect();
     let st = finish(&hw, &tags);
@@ -1983,12 +2127,8 @@ fn an_ncq_error_fails_the_tag_the_log_names_and_issues_the_others_again() {
     expect(&m, 0);
 }
 
-/// **Discriminates.** A command another tag's error stopped is issued again
-/// once: if a second error stops it again it fails. Three reads, two of them
-/// on bad sectors: the first error fails one bad read and sends the other
-/// two again; the second fails the other bad read, and the good one,
-/// stopped twice, fails too. Canary: drop the `retried` test in
-/// `ncq_log_step` (the good read is sent a third time and ends `Ok`).
+/// A command that two NCQ errors stopped is issued again once, then fails, including a good read stopped twice.
+/// Canary: drop the `retried` test in `ncq_log_step` (the good read is sent a third time and ends `Ok`).
 #[test]
 fn a_command_two_ncq_errors_stopped_fails() {
     if MAX_SLOTS < 3 {
@@ -2007,8 +2147,8 @@ fn a_command_two_ncq_errors_stopped_fails() {
     expect(&m, 0);
 }
 
-/// Reap for `ms` milliseconds, as a waiting layer does: the device makes
-/// progress and nothing of `tags` may end meanwhile.
+/// Reap for `ms` milliseconds, as a waiting layer does, so the model's polls advance time.
+/// No command may complete during that wait.
 fn reap_for(hw: &Ahci<Mock>, ms: u64) {
     let mut out = [HwDone { tag: 0, status: HwStatus::Ok }; HW_TAGS_MAX];
     let t0 = std::time::Instant::now();
@@ -2018,16 +2158,9 @@ fn reap_for(hw: &Ahci<Mock>, ms: u64) {
     }
 }
 
-/// **Discriminates.** With NCQ, a queued command past its budget (the disk
-/// never answers it, and the two queued behind it stay in the disk) goes to
-/// the one timeout policy: the driver resets the HBA, brings the port up
-/// again and finds the same disk; the late command ends `Timeout`, the two
-/// others the reset abandoned end `Reset` and are not issued again (a write
-/// may or may not have reached the medium), the reset is recorded with the
-/// late command's sector, and the disk carries on, still queuing. Canaries:
-/// end the others `Io` or issue them again in `reset_and_resume` (statuses,
-/// or the model's command log); drop the `resetting` test in `claim`; latch
-/// on the first NCQ timeout (`is_dead`).
+/// A queued command past its budget resets the HBA once: that command ends `Timeout`, and the others
+/// the reset abandoned end `Reset` and are not issued again. The disk still queues.
+/// Canaries include ending the other commands with `Io`, reissuing them, or latching dead on the first timeout.
 #[test]
 fn an_ncq_command_past_its_budget_resets_once_and_the_others_end_reset() {
     if MAX_SLOTS < 3 {
@@ -2061,13 +2194,10 @@ fn an_ncq_command_past_its_budget_resets_once_and_the_others_end_reset() {
     expect(&m, 0);
 }
 
-/// **Discriminates.** An interface error (`PxIS.IFS`) with commands queued
-/// stops the HBA's engine, not the disk's queue: the model keeps what the disk
-/// was given across an `ST` toggle and refuses a slot issued while the disk
-/// holds its tag. The driver resets the disk through the link before the tags
-/// go round again, and ends the commands `Reset` (a write may have reached the
-/// medium). Canary `ahci-no-link-reset-canary`: the plain engine restart, the
-/// commands end `Io` and the next two reads meet the disk's old tags.
+/// An interface error with commands queued stops the engine, not the disk's queue, so the driver
+/// resets the link before reusing the tags and ends those commands `Reset`.
+/// Canary `ahci-no-link-reset-canary`: the plain engine restart, the commands end `Io`,
+/// and the next two reads meet the disk's old tags.
 #[test]
 fn an_interface_error_with_commands_queued_resets_the_disk_before_tags_are_reused() {
     if MAX_SLOTS < 2 {
@@ -2091,12 +2221,8 @@ fn an_interface_error_with_commands_queued_resets_the_disk_before_tags_are_reuse
     expect(&m, 0);
 }
 
-/// **Discriminates.** The timeout's HBA reset does not reset the disk on every
-/// HBA (the model's `hr_comresets` off keeps the disk's queue across `GHC.HR`):
-/// the driver resets the link itself after the HBA, so the tags of the commands
-/// the reset abandoned can be given again. Canary
-/// `ahci-no-hr-comreset-canary`: the reset trusts `GHC.HR`, and the reads
-/// after it meet the disk's old tags.
+/// Where `GHC.HR` does not reset the disk, the driver resets the link itself so the abandoned tags can be reused.
+/// Canary `ahci-no-hr-comreset-canary`: the reset trusts `GHC.HR`, and the reads after it meet the disk's old tags.
 #[test]
 fn a_timeout_reset_resets_the_disk_where_the_hba_reset_does_not() {
     if MAX_SLOTS < 3 {
@@ -2125,11 +2251,9 @@ fn a_timeout_reset_resets_the_disk_where_the_hba_reset_does_not() {
     expect(&m, 0);
 }
 
-/// **Discriminates.** An error that stopped the engine while nothing was in
-/// the device (a task file error raised after its command ended) is cleared
-/// before the next command is issued: the model ignores commands until `ST`
-/// toggles, so a driver that drops the event spends its one timeout reset on
-/// the next read. Canary `ahci-idle-error-canary`.
+/// An error that halted the engine while idle is cleared before the next command.
+/// Otherwise that command spends the one timeout reset.
+/// Canary `ahci-idle-error-canary`.
 #[test]
 fn an_error_that_halted_the_engine_while_idle_is_cleared_before_the_next_command() {
     let m = Mock::new(1, 0, 64);
@@ -2142,13 +2266,10 @@ fn an_error_that_halted_the_engine_while_idle_is_cleared_before_the_next_command
     expect(&m, 0);
 }
 
-/// **Discriminates.** The port restart after a fatal error (a link reset takes
-/// milliseconds) does not hold the lock every `start` and `reap` takes: a
-/// caller that starts a command while the link is held in COMRESET is answered
-/// at once, and its command is issued once the port is back. The model runs
-/// the other caller at the first read of `PxSSTS` after the COMRESET. Canary
-/// `ahci-restart-locked-canary`: the restart runs under the lock and the
-/// caller waits for it (the test reports it, it does not hang).
+/// The port restart after a fatal error does not hold the lock that `start` and `reap` take,
+/// so another caller is answered at once and its command is issued once the port is back.
+/// Canary `ahci-restart-locked-canary`: the restart runs under the lock and the caller waits
+/// (the test reports it, it does not hang).
 #[test]
 fn a_port_restart_does_not_hold_the_lock_of_the_other_callers() {
     if MAX_SLOTS < 3 {
@@ -2184,12 +2305,9 @@ fn a_port_restart_does_not_hold_the_lock_of_the_other_callers() {
     expect(&m, 0);
 }
 
-/// **Discriminates.** A command that ends in an error between the driver's
-/// two looks at the port is an error: the model completes the flush with ERR
-/// and ABRT on the very read of `PxCI` that sees it end (an HBA that clears
-/// `PxCI` on a task file error), so the task file read before it says "fine".
-/// The driver reads `PxCI` first. The next read works (the halted engine is
-/// restarted). Canary `ahci-tfd-first-canary`: the flush is `Ok`.
+/// Reading `PxCI` completes the flush and sets ERR. Reading the task file afterward sees the error.
+/// The halted engine is restarted for the next read.
+/// Canary `ahci-tfd-first-canary`: the flush is `Ok`.
 #[test]
 fn a_command_that_fails_as_it_is_looked_at_is_not_ok() {
     let m = Mock::new(1, 0, 16);
@@ -2203,14 +2321,9 @@ fn a_command_that_fails_as_it_is_looked_at_is_not_ok() {
     expect(&m, 0);
 }
 
-/// **Discriminates.** The interrupt handler leaves the port's registers alone
-/// while the timeout's reset has them: an interrupt at the first poll of
-/// `PxIS` of the reset's IDENTIFY, with a task file error raised, does not
-/// clear the cause (the IDENTIFY then sees the error and fails at once; one
-/// stolen by the handler is a "timed out" 200 ms later). The model needs the
-/// interrupt at that exact read, which a hardware interrupt makes only by
-/// chance: the handler is called from the model's read hook. Canary
-/// `ahci-irq-in-reset-canary`: the handler reads and clears `PxIS`.
+/// The interrupt handler does not touch the port during the timeout reset's IDENTIFY, so a task file
+/// error raised on that `PxIS` poll stays for the IDENTIFY. A cause the handler stole would time out.
+/// Canary `ahci-irq-in-reset-canary`: the handler reads and clears `PxIS`.
 #[test]
 fn the_interrupt_handler_does_not_read_the_port_while_it_is_reset() {
     crate::recovery_records::listen();
@@ -2231,11 +2344,8 @@ fn the_interrupt_handler_does_not_read_the_port_while_it_is_reset() {
     assert_eq!(*kept.lock().unwrap(), Some(true), "the handler cleared the cause the reset's IDENTIFY looks for");
 }
 
-// ── The driver's boundary ───────────────────────────────────────────────
-
-/// **Discriminates.** A PRDT entry holds 1 to 4 MiB: a length of 0 (which
-/// would underflow the count) or past it is refused. Canary
-/// `ahci-no-guards-canary`.
+/// A PRDT entry holds 1 byte to 4 MiB. A length of 0, which would underflow the count, or past 4 MiB is refused.
+/// Canary `ahci-no-guards-canary`.
 #[test]
 fn a_prd_entry_refuses_a_length_it_cannot_hold() {
     assert_eq!(prd_entry(0x1000, 0), None);
@@ -2243,9 +2353,8 @@ fn a_prd_entry_refuses_a_length_it_cannot_hold() {
     assert_eq!(prd_entry(0x1000, 1 << 22).unwrap()[3], (1 << 22) - 1);
 }
 
-/// **Discriminates.** FUA belongs to a write: a flush or a discard that
-/// carries it is refused (and not counted as a FUA write). Canary
-/// `ahci-no-guards-canary`.
+/// FUA belongs to a write: a flush or a discard that carries it is refused, and not counted as a FUA write.
+/// Canary `ahci-no-guards-canary`.
 #[test]
 fn fua_on_a_flush_or_a_discard_is_refused() {
     let m = Mock::new(1, 0, 64);
@@ -2262,9 +2371,7 @@ fn fua_on_a_flush_or_a_discard_is_refused() {
     assert_eq!(m.log().len(), 1, "a command reached the HBA");
 }
 
-/// **Discriminates.** `release` and `copy_out` take a tag and an offset from
-/// the request layer: a tag past the slots or a copy past the staging pages is
-/// ignored, not a shift overflow or an index out of bounds in the kernel.
+/// `release` and `copy_out` ignore a tag past the slots or a copy past the staging pages.
 /// Canary `ahci-no-guards-canary`.
 #[test]
 fn a_tag_or_an_offset_past_the_staging_is_ignored() {
@@ -2286,8 +2393,8 @@ fn a_tag_or_an_offset_past_the_staging_is_ignored() {
     hw.release(t);
 }
 
-/// **Discriminates.** A disk that reports more sectors than a 48-bit LBA
-/// names is sized to the LBA's reach, not to what the FIS would truncate.
+/// A disk that reports more sectors than a 48-bit LBA names is sized to that LBA's reach,
+/// not to the value the FIS would truncate.
 /// Canary `ahci-no-guards-canary`.
 #[test]
 fn a_capacity_past_the_48_bit_lba_is_clamped() {
@@ -2297,8 +2404,6 @@ fn a_capacity_past_the_48_bit_lba_is_clamped() {
     w[103] = 0xFFFF;
     assert_eq!(decode_identify(&w).unwrap().sectors, 1 << 48);
 }
-
-// ── DMA coherence ───────────────────────────────────────────────────────
 
 mod noncoherent {
     use super::*;
@@ -2321,14 +2426,10 @@ mod noncoherent {
         (at..at + len).all(|b| calls.iter().any(|c| c.0 == kind && c.1 <= b && b < c.1 + c.2))
     }
 
-    /// **Discriminates.** A controller whose DMA is not coherent (the domain
-    /// says so) sees RAM, not the CPU's caches: before `PxCI` the slot's
-    /// header, its command table (FIS and PRDT) and the data of a write are
-    /// written back, a read's pages are dropped from the cache; once the
-    /// command is over the header (the byte count) and a read's pages are
-    /// dropped again, so the CPU reads what the HBA wrote. The model names
-    /// the memory of each command and splits the maintenance calls at the
-    /// moment the HBA starts it. Canary `ahci-no-sync-canary`: no call.
+    /// Before writing `PxCI`, the driver cleans the header, table and write data for non-coherent DMA
+    /// and drops a read's pages from the cache. After the command
+    /// it drops the header and those pages again, so the CPU reads what the HBA wrote.
+    /// Canary `ahci-no-sync-canary`: no call.
     #[test]
     fn a_non_coherent_controller_gets_cache_maintenance_around_each_command() {
         let _h = crate::dwmshc_tests::CACHE_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2368,11 +2469,9 @@ mod noncoherent {
     }
 }
 
-/// **Discriminates.** The reset compares the whole IDENTIFY record, not
-/// only the size and the flush: a disk that comes back the same size but
-/// queuing to another depth is another disk (the slots were sized for this
-/// one), and the driver latches dead (`ResetFailed`). Canary: compare only
-/// `sectors` and `flush_ext` in `reset_after_timeout`.
+/// If the disk reports a different queue depth after reset, the driver latches dead
+/// even when the reported capacity matches.
+/// Canary: compare only `sectors` and `flush_ext` in `reset_after_timeout`.
 #[test]
 fn a_reset_that_finds_another_queue_depth_latches_dead() {
     if MAX_SLOTS < 2 {
@@ -2393,21 +2492,17 @@ fn a_reset_that_finds_another_queue_depth_latches_dead() {
     assert_eq!(records(), vec![(Class::Block, Action::ResetFailed, 6)]);
 }
 
-// ── Force Unit Access ───────────────────────────────────────────────────
-
 /// Write `count` sectors at `lba` through the request layer with `flags`.
 fn layer_write(hw: &'static Ahci<Mock>, lba: u64, count: u32, flags: u32) -> (Result<(), Failure>, Vec<u8>) {
     let q: &'static ReqQueue = Box::leak(Box::new(ReqQueue::new()));
-    let mut w: Vec<u8> = (0..count as usize * SECTOR).map(|i| (i * 13 % 241) as u8 ^ lba as u8).collect();
-    let r = q.transfer(hw, 10, true, lba, count, flags, w.as_mut_ptr(), w.len());
+    let w: Vec<u8> = (0..count as usize * SECTOR).map(|i| (i * 13 % 241) as u8 ^ lba as u8).collect();
+    let r = q.write(hw, 10, lba, count, flags, &w);
     (r, w)
 }
 
-/// **Discriminates.** A disk with NCQ whose IDENTIFY advertises FUA: the
-/// driver says so (`caps.fua`), and a write the request layer asks to force
-/// is WRITE FPDMA QUEUED with the FUA bit, on the medium a power cut leaves
-/// when it completes, with no flush sent. Canary: `fpdma_fis(.., cmd.fua)`
-/// -> `fpdma_fis(.., false)` in `start` (the data is in the cache only).
+/// With NCQ and FUA advertised, a forced write is WRITE FPDMA QUEUED with the FUA bit,
+/// durable when it completes, and no flush is sent.
+/// Canary: `fpdma_fis(.., cmd.fua)` -> `fpdma_fis(.., false)` in `start` (the data stays in the cache).
 #[test]
 fn a_fua_write_with_ncq_is_on_the_medium_when_it_completes() {
     if MAX_SLOTS < 2 {
@@ -2434,9 +2529,8 @@ fn a_fua_write_with_ncq_is_on_the_medium_when_it_completes() {
     expect(&m, 0);
 }
 
-/// **Discriminates.** Without NCQ a forced write is WRITE DMA FUA EXT (0x3D),
-/// on the medium when it completes. Canary: `(true, true) =>
-/// ATA_WRITE_DMA_FUA_EXT` -> `ATA_WRITE_DMA_EXT` in `start`.
+/// Without NCQ a forced write is WRITE DMA FUA EXT (0x3D), and it is on the medium when it completes.
+/// Canary: `(true, true) => ATA_WRITE_DMA_FUA_EXT` -> `ATA_WRITE_DMA_EXT` in `start`.
 #[test]
 fn a_fua_write_without_ncq_is_write_dma_fua_ext() {
     let m = Mock::new(1, 0, 256);
@@ -2452,13 +2546,10 @@ fn a_fua_write_without_ncq_is_write_dma_fua_ext() {
     expect(&m, 0);
 }
 
-/// **Discriminates.** A disk whose IDENTIFY does not advertise FUA: the
-/// driver says so, the request layer refuses a forced write
-/// (`UNSUPPORTED`, so `blkdev::fua_commit` callers fall back to write then
-/// flush), the driver refuses one handed to it directly, and a plain write
-/// followed by a flush is on the medium. Canary: `fua: self.fua` -> `fua:
-/// true` in `caps` (the layer sends the forced write; the model records a
-/// FUA write to a disk without FUA).
+/// A disk that does not advertise FUA is not offered it. The layer refuses a forced write
+/// (`UNSUPPORTED`, so callers fall back to write then flush), and so does the driver.
+/// A plain write followed by a flush is on the medium.
+/// Canary: returning `fua: true` in `caps` fails the capability assertion.
 #[test]
 fn a_disk_without_fua_is_not_asked_for_it() {
     let m = Mock::ncq(1, 0, 256, 32);
@@ -2478,13 +2569,10 @@ fn a_disk_without_fua_is_not_asked_for_it() {
     expect(&m, 0);
 }
 
-// ── TRIM ────────────────────────────────────────────────────────────────
-
-/// **Discriminates.** DATA SET MANAGEMENT is 06h with the TRIM bit in
-/// Features and one block in Count; a range of 70000 sectors is two entries
-/// (65535, then 4465), each the 48-bit LBA with the count in the top 16
-/// bits, little-endian, the rest of the block zero. Canaries: `<< 48` ->
-/// `<< 32` in `trim_ranges`; `f[3] = DSM_TRIM` dropped.
+/// DATA SET MANAGEMENT is 06h with the TRIM bit in Features and one block in Count.
+/// A 70000-sector range is two little-endian entries (65535, then 4465):
+/// the 48-bit LBA, with the count in the top 16 bits, and the rest of the block zero.
+/// Canaries: `<< 48` -> `<< 32` in `trim_ranges`; drop `f[3] = DSM_TRIM`.
 #[test]
 fn the_trim_command_and_its_range_block_are_laid_out_as_the_spec_has_them() {
     let f = dsm_trim_fis();
@@ -2500,14 +2588,10 @@ fn the_trim_command_and_its_range_block_are_laid_out_as_the_spec_has_them() {
     assert_eq!(TRIM_MAX_SECTORS, 64 * 65535);
 }
 
-/// **Discriminates.** A disk whose IDENTIFY has TRIM: the driver offers
-/// discard (`max_discard_sectors`), and the request layer's discard of two
-/// ranges (one of them two range entries long) deallocates exactly those
-/// sectors and no neighbour, as DATA SET MANAGEMENT that waits for the queue
-/// of reads in the disk to drain (the model records a command that is not
-/// queued issued beside queued ones). Canaries: `max_discard_sectors: if
-/// self.trim {..} else {0}` -> `0` (the layer refuses); `trim_ranges` called
-/// with `cmd.sectors / 2`.
+/// With TRIM advertised, a discard deallocates exactly those sectors and no neighbour.
+/// It waits for queued reads to drain before DATA SET MANAGEMENT is issued.
+/// Canaries: `max_discard_sectors: if self.trim {..} else {0}` -> `0` (the layer refuses);
+/// `trim_ranges` called with `cmd.sectors / 2`.
 #[test]
 fn a_discard_trims_exactly_its_sectors() {
     let m = Mock::ncq(1, 0, 72_016, 32);
@@ -2541,14 +2625,10 @@ fn a_discard_trims_exactly_its_sectors() {
     expect(&m, 0);
 }
 
-/// **Discriminates.** A disk without TRIM in IDENTIFY: no discard is offered,
-/// the request layer refuses one (`UNSUPPORTED`: `blkdev::discard` answers
-/// `Unsupported` and FAT32 stops asking), and the driver refuses one handed
-/// to it without touching the disk. A disk that advertises TRIM and aborts it
-/// ends `Unsupported` too, not `Io`, and carries on. Canaries:
-/// `HwOp::Discard if self.trim` -> `HwOp::Discard` (the driver sends it to
-/// the disk without TRIM, which the model aborts and logs); `optional`
-/// false for the TRIM (`Io`).
+/// Without TRIM, discard is refused and the disk is not touched. A disk that advertises TRIM and aborts it
+/// ends `Unsupported`, not `Io`, and carries on.
+/// Canaries: `HwOp::Discard if self.trim` -> `HwOp::Discard` (the model aborts and logs it);
+/// `optional` false for TRIM (`Io`).
 #[test]
 fn a_disk_without_trim_is_not_asked_and_one_that_aborts_it_has_none() {
     let m = Mock::ncq(1, 0, 256, 32);
@@ -2573,8 +2653,6 @@ fn a_disk_without_trim_is_not_asked_and_one_that_aborts_it_has_none() {
     expect(&m, 0);
 }
 
-// ── Completion by interrupt ─────────────────────────────────────────────
-
 thread_local! {
     static HARNESS: RefCell<Option<(Mock, usize)>> = const { RefCell::new(None) };
     static WOKEN: Cell<u32> = const { Cell::new(0) };
@@ -2585,8 +2663,7 @@ pub(crate) fn h_tid() -> u32 {
     7
 }
 
-/// Whether the calling test thread runs an AHCI model: the shared seam
-/// (`wait_fake`) then answers as the controller's interrupt harness.
+/// True when this thread's AHCI model should answer the shared `wait_fake` seam.
 pub(crate) fn harness_active() -> bool {
     HARNESS.with(|h| h.borrow().is_some())
 }
@@ -2596,8 +2673,7 @@ pub(crate) fn h_wake(tid: u32) {
     WOKEN.with(|w| w.set(w.get() + 1));
 }
 
-/// The driver sleeps: the device makes progress, and if its line is then
-/// asserted the interrupt controller runs the handler.
+/// The driver slept, so the device advances, and the handler runs if its line is asserted.
 pub(crate) fn h_block(_deadline: u64) -> bool {
     BLOCKED.with(|b| b.set(b.get() + 1));
     HARNESS.with(|h| {
@@ -2611,14 +2687,9 @@ pub(crate) fn h_block(_deadline: u64) -> bool {
     true
 }
 
-/// **Discriminates.** With the interrupt on, a command's completion is only
-/// seen after the driver slept and the handler ran: the model does not
-/// advance on reads, so a driver that polled would never finish. The waiter
-/// is woken by the handler (`wake` called with its TID), the interrupt
-/// counters move, and IE is enabled only after IDENTIFY. Canary:
-/// `wait()` returning `false` at entry (the command never completes in the
-/// model's interrupt time; the test's bound fires); or `irq()` not calling
-/// `wake` (WOKEN stays 0).
+/// With interrupts enabled, the device completes the command when the driver sleeps. The handler then wakes it.
+/// IE is enabled only after IDENTIFY. A driver that polled would never finish.
+/// Canary: `wait()` returns `false` at entry (the test's bound fires), or `irq()` does not call `wake` (WOKEN stays 0).
 #[test]
 fn with_the_interrupt_on_the_driver_sleeps_and_the_handler_wakes_it() {
     let m = Mock::new(1, 0, 64);
@@ -2647,11 +2718,9 @@ fn with_the_interrupt_on_the_driver_sleeps_and_the_handler_wakes_it() {
     HARNESS.with(|h| *h.borrow_mut() = None);
 }
 
-/// **Discriminates.** A fatal error arriving by interrupt is handled like a
-/// polled one: the sleeping reaper sees the harvested cause, fails the
-/// command and restarts the port. Canary: `harvest` not OR-ing into
-/// `events` (the cause is cleared at the device and lost: the command then
-/// hangs until its budget and the driver dies).
+/// A fatal error arriving by interrupt fails the command and restarts the port, the same as a polled error.
+/// Canary: `harvest` not OR-ing into `events` (the cause is cleared and lost,
+/// and the command hangs until the driver dies).
 #[test]
 fn a_port_error_raised_by_interrupt_is_not_lost() {
     let m = Mock::new(1, 0, 64);
@@ -2667,13 +2736,11 @@ fn a_port_error_raised_by_interrupt_is_not_lost() {
     HARNESS.with(|h| *h.borrow_mut() = None);
 }
 
-/// **Discriminates.** NCQ in interrupt mode, through the request layer: the
-/// completions are Set Device Bits interrupts, and an NCQ error's log read is
-/// a PIO command whose end is a PIO Setup interrupt; the transfer over the
-/// bad sector fails, the driver lives, the next transfer works. Canary: a
-/// driver that polls in interrupt mode never sees the model progress (the
-/// test's bound fires); `IS_SDBS` out of `IE_MASK` (no interrupt for queued
-/// completions: the sleeping reaper is woken only by its slice).
+/// NCQ completions in interrupt mode are Set Device Bits interrupts.
+/// The error-log read ends with a PIO Setup interrupt.
+/// The transfer over the bad sector fails, the driver lives, and the next transfer works.
+/// Canary: polling in interrupt mode never sees progress (the test's bound fires);
+/// `IS_SDBS` left out of `IE_MASK` (the sleeping reaper is woken only by its slice).
 #[test]
 fn ncq_by_interrupt_and_its_error_recovery() {
     if MAX_SLOTS < 2 {
@@ -2688,7 +2755,7 @@ fn ncq_by_interrupt_and_its_error_recovery() {
     let q: &'static ReqQueue = Box::leak(Box::new(ReqQueue::new()));
     let count = XFER_SECTORS as u32 * 4;
     let mut buf = vec![0u8; count as usize * SECTOR];
-    q.transfer(hw, 10, false, 100, count, 0, buf.as_mut_ptr(), buf.len()).expect("read");
+    q.read(hw, 10, 100, count, &mut buf).expect("read");
     assert_eq!(buf, m.disk(100, count as usize));
     assert!(m.with(|m| m.max_in_flight) >= 2);
     assert!(WOKEN.with(|w| w.get()) >= 1, "no interrupt woke the reaper");
@@ -2696,11 +2763,11 @@ fn ncq_by_interrupt_and_its_error_recovery() {
         assert_ne!(m.ports[0].ie & IS_SDBS, 0, "no interrupt for queued completions");
         m.bad.push(100 + XFER_SECTORS as u64);
     });
-    assert!(q.transfer(hw, 10, false, 100, count, 0, buf.as_mut_ptr(), buf.len()).is_err());
+    assert!(q.read(hw, 10, 100, count, &mut buf).is_err());
     assert!(!hw.is_dead());
     assert_eq!(m.with(|m| m.log_reads), 1);
     m.with(|m| m.bad.clear());
-    q.transfer(hw, 10, false, 1000, count, 0, buf.as_mut_ptr(), buf.len()).expect("read after the error");
+    q.read(hw, 10, 1000, count, &mut buf).expect("read after the error");
     assert_eq!(buf, m.disk(1000, count as usize));
     expect(&m, 0);
     HARNESS.with(|h| *h.borrow_mut() = None);

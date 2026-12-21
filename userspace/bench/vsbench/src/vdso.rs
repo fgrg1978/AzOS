@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+//! vDSO lanes: vDSO against syscall, random bytes, the task page and the periodic timer.
+use crate::bench_core::{batch, Abi, Vdso, Random, draws_differ, N_RANDOM_16, N_RANDOM_4K, RANDOM_4K, N_VDSO};
+use crate::{put_u, report, fail_line};
+
+/// Same operation by vDSO and by syscall. Read `vdso / syscall` within one kernel: it cancels the trap. A missing path is reported (Linux serves `getcpu` from the vDSO and AzOS does not).
+pub(crate) fn vdso_lanes(abi: &(impl Abi + Vdso), floor_ns: u64) {
+    if !abi.vdso_ready() {
+        // No number. Falling back to the syscall would measure a trap and label it vDSO.
+        abi.write(b"[VSBENCH] vdso: unavailable, no numbers\n");
+        return;
+    }
+
+    // On RISC-V `rdtime` is a user instruction. Both kernels enable `scounteren.TM`, so this is the same code on both sides: the floor the other two paths are read against.
+    let t_r = batch(N_VDSO, || { core::hint::black_box(crate::bench_core::rdtime()); });
+    report(abi, b"clock  [rdtm]", t_r, N_VDSO, floor_ns);
+
+    let t_v = batch(N_VDSO, || { core::hint::black_box(abi.clock_vdso()); });
+    report(abi, b"clock  [vdso]", t_v, N_VDSO, floor_ns);
+    let t_s = batch(N_VDSO, || { core::hint::black_box(abi.clock_syscall()); });
+    report(abi, b"clock  [call]", t_s, N_VDSO, floor_ns);
+
+    match (abi.cpu_vdso(), abi.cpu_syscall()) {
+        (Some(_), Some(_)) => {
+            let c_v = batch(N_VDSO, || { core::hint::black_box(abi.cpu_vdso()); });
+            report(abi, b"getcpu [vdso]", c_v, N_VDSO, floor_ns);
+            let c_s = batch(N_VDSO, || { core::hint::black_box(abi.cpu_syscall()); });
+            report(abi, b"getcpu [call]", c_s, N_VDSO, floor_ns);
+        }
+        _ => abi.write(b"[VSBENCH] getcpu: this kernel offers it by neither path\n"),
+    }
+}
+
+/// `getrandom` for 16 B and for 4 KiB. AzOS draws 48 B per call to its entropy endpoint, so its 4 KiB lane is 86 calls; Linux is one syscall.
+pub(crate) fn random_lanes(abi: &(impl Abi + Random), floor_ns: u64) {
+    if !abi.random_open() {
+        abi.write(b"[VSBENCH] getrandom: unavailable, no numbers\n");
+        return;
+    }
+    measure_random(abi, floor_ns, [b"getrandom-16", b"getrandom-4k"], |buf| abi.random(buf));
+}
+
+pub(crate) fn measure_random(abi: &impl Abi, floor_ns: u64, labels: [&[u8]; 2],
+                             mut draw: impl FnMut(&mut [u8]) -> bool) {
+    let mut buffer = [0u8; RANDOM_4K];
+    for (label, size, samples) in [(labels[0], 16, N_RANDOM_16), (labels[1], RANDOM_4K, N_RANDOM_4K)] {
+        let buf = &mut buffer[..size];
+        let mut tail = [0u8; 16];
+        // Check the end of the buffer so a short fill cannot pass.
+        let offset = size - tail.len();
+        buf.fill(0);
+        if !draw(buf) {
+            fail_line(abi, label, -1);
+            continue;
+        }
+        tail.copy_from_slice(&buf[offset..]);
+        buf.fill(0);
+        if !(draw(buf) && draws_differ(&tail, &buf[offset..])) {
+            fail_line(abi, label, -1);
+            continue;
+        }
+        let mut complete = true;
+        let ticks = batch(samples, || { complete &= draw(core::hint::black_box(&mut *buf)); });
+        if complete {
+            report(abi, label, ticks, samples, floor_ns);
+        } else {
+            fail_line(abi, label, -1);
+        }
+    }
+}
+
+#[cfg(feature = "azos")]
+pub(crate) const SENSOR_ENCODER: u32 = 2;
+#[cfg(feature = "azos")]
+const SENSOR_ODOM: u32 = 1;
+/// Spins for one timer-interrupt publication: several 100 Hz ticks under `-icount`, seconds of wall time on hardware. Hitting the bound means the publisher is not running.
+#[cfg(feature = "azos")]
+const VDSO_PUBLISH_SPINS: u64 = 20_000_000;
+
+/// Held sensor, from the task vDSO page against the endpoint `read`, and the page's counters against `DOMAIN_TASKINFO`.
+/// Three canaries run before any number is taken, each printing `FAIL rc=`
+/// only when broken. Authority: a null handle (no sensor endpoint) is refused. Scope: odometry, which the interrupt can sample but this task did not bind, never appears, before or after another bind. Publication: the bound slot is published and the page names this task.
+#[cfg(feature = "azos")]
+pub(crate) fn vdso_task_lanes(abi: &impl Abi, floor_ns: u64) {
+    use azos_libsys as sys;
+    if let Err(e) = sys::vdso_task_map() { fail_line(abi, b"vdso-task map", -(e.code() as i64)); return; }
+    let Some(cap) = sys::dev::lookup(sys::dev::key::SENSOR, SENSOR_ENCODER) else {
+        fail_line(abi, b"sensor-read-vdso sensor endpoint lookup", -2);
+        return;
+    };
+    let mut buf = [0u8; 32];
+
+    // Canary: authority.
+    if sys::dev::sensor_bind_vdso(0).is_ok() {
+        fail_line(abi, b"vdso-sensor bind accepted a handle that names no sensor", 0);
+    }
+    // Canary: scope. Wait until the timer interrupt has published once, so an unmasked publisher would have written, then require both interrupt-sampled sensors to be absent.
+    let publishes = || sys::vdso_task_counters().map(|c| c.publishes).unwrap_or(0);
+    let wait_publish = |past: u64| -> bool {
+        for _ in 0..VDSO_PUBLISH_SPINS {
+            if publishes() > past { return true; }
+            core::hint::spin_loop();
+        }
+        false
+    };
+    if !wait_publish(0) { fail_line(abi, b"vdso-task page never published", -2); return; }
+    if sys::vdso_sensor_read(SENSOR_ENCODER, &mut buf).is_some()
+        || sys::vdso_sensor_read(SENSOR_ODOM, &mut buf).is_some()
+    {
+        fail_line(abi, b"vdso-sensor data visible before any bind", -1);
+    }
+    if sys::dev::sensor_bind_vdso(cap) != Ok(true) {
+        fail_line(abi, b"vdso-sensor bind encoder", -1);
+        return;
+    }
+    // Canary: publication of the bound sensor, and still nothing for the unbound one after a publication that saw the bind.
+    let p0 = publishes();
+    if !wait_publish(p0) || sys::vdso_sensor_read(SENSOR_ENCODER, &mut buf).is_none() {
+        fail_line(abi, b"vdso-sensor encoder never published", -2); return;
+    }
+    if sys::vdso_sensor_read(SENSOR_ODOM, &mut buf).is_some() {
+        fail_line(abi, b"vdso-sensor odometry visible without a bind", -3);
+    }
+    match sys::vdso_task_counters() {
+        Some(c) if sys::domain::self_id().is_ok_and(|t| t.raw() == c.owner_tid) && c.publishes > 0 => {
+            abi.write(b"[VSBENCH] vdso-task page: publishes=");
+            put_u(abi, c.publishes);
+            abi.write(b" cpu_time_ticks=");
+            put_u(abi, c.cpu_time);
+            abi.write(b" sw_vol=");
+            put_u(abi, c.switches_voluntary);
+            abi.write(b" sw_pre=");
+            put_u(abi, c.switches_preempted);
+            abi.write(b" ready_site=");
+            put_u(abi, c.last_ready_site as u64);
+            abi.write(b"\n");
+        }
+        Some(c) => fail_line(abi, b"vdso-task page owner/publishes", c.owner_tid as i64),
+        None => fail_line(abi, b"vdso-task page unreadable", -4),
+    }
+
+    // Canary: the published slot's acquisition stamp is on the reader's clock. The interrupt reads the encoder itself, so the stamp is that publication's: never 0, never ahead of the reader, and younger than one second.
+    match sys::vdso_sensor_read(SENSOR_ENCODER, &mut buf) {
+        Some(v) => {
+            let now = sys::vdso_now_ns();
+            if v.acq_ns == 0 || v.acq_ns > now || now - v.acq_ns >= 1_000_000_000 {
+                fail_line(abi, b"vdso-sensor encoder acq_ns", v.acq_ns as i64);
+            }
+        }
+        None => fail_line(abi, b"vdso-sensor encoder unreadable", -5),
+    }
+    // Canary: the reading's acquisition stamp is on the reader's clock, taken by the odometry task no later than the call and within a second before it, and the encoder's 16 bytes.
+    let mut tsbuf = [0u8; 64];
+    let t0 = sys::vdso_now_ns();
+    let r = sys::dev::sensor_read(cap, &mut tsbuf);
+    let t1 = sys::vdso_now_ns();
+    match r {
+        Ok(smp) if smp.len == 16 && smp.acq_ns <= t1 && t0 - smp.acq_ns.min(t0) < 1_000_000_000 && smp.acq_ns != 0 => {}
+        Ok(smp) => fail_line(abi, b"sensor-read stamp/length", smp.len as i64),
+        Err(c) => fail_line(abi, b"sensor-read", c as i64),
+    }
+
+    let t_v = batch(N_VDSO, || { core::hint::black_box(sys::vdso_sensor_read(SENSOR_ENCODER, &mut buf)); });
+    report(abi, b"sensor-read-vdso", t_v, N_VDSO, floor_ns);
+    let t_s = batch(N_VDSO, || { let _ = core::hint::black_box(sys::dev::sensor_read(cap, &mut buf)); });
+    report(abi, b"sensor-read-call", t_s, N_VDSO, floor_ns);
+    let t_cv = batch(N_VDSO, || { core::hint::black_box(sys::vdso_task_counters()); });
+    report(abi, b"taskinfo [vdso]", t_cv, N_VDSO, floor_ns);
+    let t_cs = batch(N_VDSO, || { core::hint::black_box(abi.ctx_switches()); });
+    report(abi, b"taskinfo [call]", t_cs, N_VDSO, floor_ns);
+}
+
+/// Wakes `timer-periodic` records, after [`TIMER_PERIODIC_WARM`].
+const TIMER_PERIODIC_N: usize = 500;
+const TIMER_PERIODIC_WARM: usize = 20;
+/// Period: 1 ms, rt-motor's.
+const TIMER_PERIODIC_NS: u64 = 1_000_000;
+
+/// `timer-periodic`: sleeps to absolute deadlines one period apart and records how late each wake is (`now - deadline`, ns, on the clock the sleep is defined on).
+/// AzOS: `SYS_SLEEP_UNTIL` against the vDSO clock. Linux: `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME)` against the vDSO `clock_gettime(CLOCK_MONOTONIC)`. Not an ns/op lane (the period is the op). One line: `[VSBENCH] timer-periodic 1ms: wakes=N late_ns mean=.. p50=.. p99=.. max=.. overruns=..`. A deadline already past (the previous wake was later than a period) is an overrun: the next deadline is re-based on the clock, so one stall is not counted again.
+pub(crate) fn timer_periodic_lane(abi: &(impl Abi + Vdso)) {
+    let mut late = [0u64; TIMER_PERIODIC_N];
+    let mut overruns = 0u64;
+    let mut next = timer_now_ns(abi) + TIMER_PERIODIC_NS;
+    for i in 0..TIMER_PERIODIC_WARM + TIMER_PERIODIC_N {
+        timer_sleep_until_ns(next);
+        let t = timer_now_ns(abi);
+        if i >= TIMER_PERIODIC_WARM {
+            late[i - TIMER_PERIODIC_WARM] = t.saturating_sub(next);
+        }
+        next += TIMER_PERIODIC_NS;
+        if next <= t {
+            overruns += 1;
+            next = t + TIMER_PERIODIC_NS;
+        }
+    }
+    late.sort_unstable();
+    let sum: u64 = late.iter().sum();
+    abi.write(b"[VSBENCH] timer-periodic 1ms: wakes=");
+    put_u(abi, TIMER_PERIODIC_N as u64);
+    abi.write(b" late_ns mean=");
+    put_u(abi, sum / TIMER_PERIODIC_N as u64);
+    abi.write(b" p50=");
+    put_u(abi, late[TIMER_PERIODIC_N / 2]);
+    abi.write(b" p99=");
+    put_u(abi, late[TIMER_PERIODIC_N * 99 / 100]);
+    abi.write(b" max=");
+    put_u(abi, late[TIMER_PERIODIC_N - 1]);
+    abi.write(b" overruns=");
+    put_u(abi, overruns);
+    abi.write(b"\n");
+}
+
+#[cfg(feature = "azos")]
+fn timer_now_ns(_abi: &impl Vdso) -> u64 {
+    azos_libsys::vdso_now_ns()
+}
+#[cfg(feature = "azos")]
+fn timer_sleep_until_ns(deadline: u64) {
+    let _ = azos_libsys::time::sleep_until(deadline);
+}
+#[cfg(feature = "linux")]
+fn timer_now_ns(abi: &impl Vdso) -> u64 {
+    if abi.vdso_ready() { abi.clock_vdso() } else { abi.clock_syscall() }
+}
+#[cfg(feature = "linux")]
+fn timer_sleep_until_ns(deadline: u64) {
+    crate::abi_linux::sleep_until_abs_ns(deadline);
+}

@@ -182,7 +182,7 @@ impl<C, const D: usize, const R: usize> Default for DeviceModel<C, D, R> {
 impl<C, const D: usize, const R: usize> DeviceModel<C, D, R> {
     // A const (not a static) so the array repeat below builds D fresh
     // slots; the interior `Cell` of `Refcount` is never shared.
-    #[allow(clippy::declare_interior_mutable_const)]
+    #[allow(clippy::declare_interior_mutable_const, reason = "the constant is only an array initializer: every use makes a fresh value")]
     const EMPTY_DEV: DevSlot = DevSlot {
         info: DeviceInfo { name: "", compatible: None },
         used: false,

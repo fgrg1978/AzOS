@@ -1,24 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! SpacemiT K1 I2C (`spacemit,k1-i2c`): one byte per step over [`I2cBus`].
-//! Register map and order from Linux v7.2.9 `i2c-k1.c`.
+//! SpacemiT K1 I2C (`spacemit,k1-i2c`) moves one byte per step over [`I2cBus`].
+//! The register map and the step order come from Linux v7.2.9 `i2c-k1.c`.
 //!
-//! `ICR.TB` starts a byte; `ISR.ITE` or `IRF` says it finished. SCL stays low
-//! until the next `TB`, so a late step only slows the wire. No FIFO and no
-//! `ILCR`: the rate is the functional clock and `ICR.MODE_FAST`.
+//! `ICR.TB` starts a byte, and `ISR.ITE` or `IRF` says it finished. SCL stays
+//! low until the next `TB`, so a late step only slows the wire. There is no
+//! FIFO and no `ILCR`, so the rate is the functional clock and `ICR.MODE_FAST`.
 //!
 //! [`K1Master::service`] reads `ISR` once, clears write-one-to-clear events,
-//! and does one byte. No wait inside the step.
+//! and moves one byte. It does not wait inside the step.
 //!
 //! ```text
 //! WaitIdle -> Addr(write) -> Write ... -> Addr(read) -> Read ... -> Stop
 //!             START+TB       IDBR+TB       START+TB      TB+STOP+ACKNAK
 //! ```
 //!
-//! `BED` (a NACK when `ACKNAK` is set), `RXOV` and `ALD` fail the transaction.
-//! `ICR.UR` is then held for `ur_hold` ticks of the step clock (mainline's 5 us,
-//! not a spin). A timeout or a busy bus also clocks recovery (`RST_CYC`, `RSTREQ`)
-//! until SDA rises, nine times at most.
+//! `BED` (a NACK while `ACKNAK` is set), `RXOV`, and `ALD` fail the transaction.
+//! `ICR.UR` is then held for `ur_hold` ticks of the step clock (mainline holds
+//! it for 5 us, and does not spin). A timeout or a busy bus also clocks
+//! recovery (`RST_CYC`, `RSTREQ`) until SDA rises, nine times at most.
 
 use crate::i2c_txn::{BusTxn, I2cBus, TXN_RD_MAX};
 use azos_drvkit::Mmio;
@@ -72,7 +72,7 @@ pub const SR_ERR: u32 = SR_BED | SR_RXOV | SR_ALD;
 // IRCR (i2c-k1.c:83-85).
 /// Bypass the SDA glitch filter: it delays the repeated start.
 pub const RCR_SDA_GLITCH_NOFIX: u32 = 1 << 7;
-/// SCL cycles one bus-reset request clocks (bits 3:0).
+/// Bits 3:0 count the SCL cycles one bus-reset request clocks.
 pub const RCR_RST_CYC_MASK: u32 = 0xF;
 
 // IBMR (i2c-k1.c:87-89).
@@ -110,12 +110,12 @@ struct Active {
     started: u64,
 }
 
-/// After a failure: one register write per step.
+/// After a failure, each recovery step does one register write.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Recover {
-    /// `UR` set at `at`. Cleared `ur_hold` ticks later. `clock`: then free SDA.
+    /// `UR` was set at `at` and clears `ur_hold` ticks later. `clock` then frees SDA.
     Release { clock: bool, at: u64 },
-    /// `RSTREQ` until SDA rises. `cycles` already tried.
+    /// Drive `RSTREQ` until SDA rises. `cycles` is how many attempts already ran.
     Clock { cycles: u8 },
 }
 
@@ -138,8 +138,7 @@ pub struct K1Master {
 }
 
 impl K1Master {
-    /// `fast`: 400 kHz (`I2C_K1_FAST_MODE`), else 100 kHz.
-    /// `ur_hold`: ticks a unit reset is held.
+    /// `fast` selects 400 kHz (`I2C_K1_FAST_MODE`), otherwise 100 kHz. `ur_hold` is how long a unit reset is held.
     pub const fn new(fast: bool, ur_hold: u64) -> Self {
         K1Master {
             icr_on: CR_GCD | CR_SCLE | CR_MSDE | CR_IUE | if fast { CR_MODE_FAST } else { 0 },
@@ -153,13 +152,13 @@ impl K1Master {
         }
     }
 
-    /// `UR` now. The first step `ur_hold` ticks after `now` releases it.
+    /// Set `UR` now. The first step `ur_hold` ticks after `now` releases it.
     pub fn reset_unit<R: Mmio + ?Sized>(&mut self, r: &R, now: u64) {
         r.write32(ICR, CR_UR);
         self.recover = Some(Recover::Release { clock: false, at: now });
     }
 
-    /// No transaction and no recovery.
+    /// True when no transaction and no recovery are in progress.
     pub fn is_idle(&self) -> bool {
         self.active.is_none() && self.recover.is_none()
     }
@@ -245,8 +244,7 @@ impl K1Master {
         None
     }
 
-    /// Configure while disabled, clear the glitch filter and stale events, then
-    /// enable (`i2c-k1.c:259-312`).
+    /// Program the unit while it is disabled (SDA glitch filter bypassed, stale events cleared), then enable it (`i2c-k1.c:259-312`).
     fn begin<R: Mmio + ?Sized>(&mut self, r: &R, txn: BusTxn, now: u64) {
         r.write32(ICR, self.icr_on & !CR_IUE);
         r.write32(IRCR, r.read32(IRCR) | RCR_SDA_GLITCH_NOFIX);
@@ -287,7 +285,7 @@ impl K1Master {
         r.write32(ICR, self.icr_on | CR_TB | if last { CR_STOP | CR_ACKNAK } else { 0 });
     }
 
-    /// Disable the unit and store the result.
+    /// Disable the unit and store the transaction result.
     fn complete<R: Mmio + ?Sized, const D: usize>(
         &mut self,
         q: &mut I2cBus<D>,

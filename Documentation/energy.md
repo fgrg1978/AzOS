@@ -17,7 +17,7 @@ This document describes how the kernel decides where tasks run, how fast CPUs ru
 
 Kconfig `ENERGY` compiles in utilisation tracking, the model and the governors. Without it the three seams (placement, frequency governor, idle governor) are `const`s with one behaviour each and fold to the code they replaced: legacy wake placement, no frequency request, `wfi` in the idle task. `THERMAL`, `SCHED_EAS`, `SYSTEM_SUSPEND` and `CPU_IDLE_POWERDOWN` (riscv64 and aarch64 only) depend on it; `CPU_HOTPLUG` is independent.
 
-Source: `config/kernel/Kconfig.energy` (`ENERGY`, `THERMAL`, `SCHED_EAS`), `config/arch/Kconfig.platform` (`SYSTEM_SUSPEND`, `CPU_HOTPLUG`, `CPU_IDLE_POWERDOWN`), `crates/core/energy/src/lib.rs`, `crates/core/energy/src/seams.rs`.
+Source: `crates/core/energy/Kconfig.energy` (`ENERGY`, `THERMAL`, `SCHED_EAS`), `config/arch/Kconfig.platform` (`SYSTEM_SUSPEND`, `CPU_HOTPLUG`, `CPU_IDLE_POWERDOWN`), `crates/core/energy/src/lib.rs`, `crates/core/energy/src/seams.rs`.
 
 ## Energy model
 
@@ -193,7 +193,34 @@ The introspection tree's `thermal/` shows the board, the evaluations made, the l
 
 The QEMU row `thermal-smoke` runs the same task and runtime over a fake board (a scripted temperature, a clock that only remembers: `azos_thermal::fake`) and the balanced fake model, and walks the temperature through the passive and hot trips and back: throttle to the floors, the degrade record, the clocks restored (`kernel/src/smokes/thermal_smoke.rs`).
 
-Source: `crates/core/energy/src/thermal.rs`, `crates/core/energy/src/model.rs` (`from_clock_range`), `crates/drivers/thermal/src/rpi.rs`, `kernel/src/boot/thermal.rs`, `kernel/src/boot/energy.rs`, `kernel/src/entry/aarch64/ext/rpi_mbox.rs`, `kernel/src/entry/x86_64/ext/thermal_hw.rs`, `arch/x86_64/src/cpu/pstate.rs`, `crates/drivers/thermal/src/x86.rs`, `crates/drivers/thermal/src/x86_sensor.rs`, `kernel/src/smokes/thermal_smoke.rs`, `crates/drivers/thermal/src/runtime.rs`, `crates/drivers/thermal/src/fake.rs`, `crates/drivers/thermal/src/sensor.rs`, `crates/drivers/thermal/src/dt.rs`, `crates/drivers/thermal/src/k1.rs`, `crates/drivers/thermal/src/k1_soc.rs`, `crates/drivers/thermal/src/jh7110.rs`, `crates/drivers/thermal/src/soc.rs`, `crates/drivers/soc/src/k1/`, `crates/drivers/thermal/src/lib.rs`, `config/kernel/Kconfig.energy` (`THERMAL`), `kernel/Cargo.toml` (feature `thermal`).
+Source: `crates/core/energy/src/thermal.rs`, `crates/core/energy/src/model.rs` (`from_clock_range`), `crates/drivers/thermal/src/rpi.rs`, `kernel/src/boot/thermal.rs`, `kernel/src/boot/energy.rs`, `kernel/src/entry/aarch64/ext/rpi_mbox.rs`, `kernel/src/entry/x86_64/ext/thermal_hw.rs`, `arch/x86_64/src/cpu/pstate.rs`, `crates/drivers/thermal/src/x86.rs`, `crates/drivers/thermal/src/x86_sensor.rs`, `kernel/src/smokes/thermal_smoke.rs`, `crates/drivers/thermal/src/runtime.rs`, `crates/drivers/thermal/src/fake.rs`, `crates/drivers/thermal/src/sensor.rs`, `crates/drivers/thermal/src/dt.rs`, `crates/drivers/thermal/src/k1.rs`, `crates/drivers/thermal/src/k1_soc.rs`, `crates/drivers/thermal/src/jh7110.rs`, `crates/drivers/thermal/src/soc.rs`, `crates/drivers/soc/src/k1/`, `crates/drivers/thermal/src/lib.rs`, `crates/core/energy/Kconfig.energy` (`THERMAL`), `kernel/Cargo.toml` (feature `thermal`).
+
+## Board power facts
+
+What the code of the two riscv64 boards rests on, and how far it is checked. **Confirmed**: a primary source
+(the SoC manual, or a device tree or driver of the Linux tree) is quoted in this tree. **Unverified**: not
+checked on the board itself, or stated with no primary source (a Kconfig help line). **Absent**: nothing in the
+tree. The K1 rows are detailed in the table under [Thermal](#thermal).
+
+| Board | Fact | Where the tree has it | Status |
+|---|---|---|---|
+| VisionFive 2 (JH7110) | Hart 0 is an S7 monitor core (`rv64imac`, M-mode only); harts 1 to 4 are U74 cores (`rv64imafdc`) | Linux `jh7110.dtsi`, as `tests/host/board-tests/fixtures/vf2-jh7110.dts` quotes it | confirmed; against the DTB the board's U-Boot passes, unverified |
+| VisionFive 2 | `timebase-frequency` is 4 MHz: the timer, not the CPU clock | the same | confirmed; on the board, unverified |
+| VisionFive 2 | The CPU clock moves only at or below the rate read at boot: no regulator moves the CPU rail | `azos_thermal::soc::SocCpuClock` | confirmed in code; the rate the firmware leaves (1.5 GHz in the Kconfig help), unverified |
+| VisionFive 2 | An OPP table, a CPU rail regulator or a PMIC | none | absent |
+| VisionFive 2 | The PMU at `0x1703_0000` (`starfive,jh7110-pmu`) switches seven power domains: SYSTOP, CPU, GPUA, VDEC, VOUT, ISP, VENC | the JH7110 manual, section 3.6, quoted in `crates/drivers/soc/src/jh7110/pmu.rs` | confirmed; the acknowledge write to the status register, which the manual lists as read-only, unverified on a board |
+| VisionFive 2 | `sfctemp`: one register, `DOUT * 237.5 / 4094 - 81.1` degrees | the public binding, quoted in `crates/drivers/thermal/src/jh7110.rs` | confirmed; on a board, unverified |
+| VisionFive 2 | Idle states deeper than `wfi` | none in the test tree; the kernel enters one only when the board's tree declares it ([Idle](#idle)) | unverified |
+| K1 (Banana Pi BPI-F3) | Eight X60 cores (`rv64imafdcv`) in two clusters of four | Linux `k1.dtsi` (`cpu-map`), `tests/host/board-tests/fixtures/k1-bpi-f3.dts` | confirmed; the vector length (256 bits in the Kconfig help) is read at run time |
+| K1 | `timebase-frequency` is 24 MHz | the same | confirmed; on the board, unverified |
+| K1 | The OPP rows and their voltages | Linux `k1-opp.dtsi` | confirmed; each row on silicon, unverified |
+| K1 | All eight CPUs on the P1 PMIC's `buck1` | Linux `k1-bananapi-f3.dts`, `spacemit-p1.c` | confirmed; the PMIC's wire format and the rail's slew, unverified |
+| K1 | Cluster clocks and PLLs | Linux `ccu-k1.c` | confirmed; the PLL3 rate the firmware leaves, unverified |
+| K1 | `TSEN` temperature block, five channels | Linux `k1_tsensor.c` | confirmed; that the firmware leaves its clock and reset on, unverified |
+| K1 | Idle states deeper than `wfi` | none in the test tree | unverified |
+| Both (SBI) | HSM `HART_START`, `HART_STOP`, `HART_GET_STATUS` bring the CPUs up | `arch/riscv/src/firmware.rs` | confirmed in code, run under QEMU's OpenSBI |
+| Both (SBI) | HSM `HART_SUSPEND` for idle depths past `wfi`, used from SBI 0.3 when the firmware reports HSM | the same | which suspend types each board's OpenSBI implements, unverified |
+| Both (SBI) | The `SUSP` system suspend call | the same; the kernel refuses system suspend ([System suspend](#system-suspend)) | the OpenSBI version each board ships, absent |
 
 ## Run-time policy
 
@@ -383,7 +410,7 @@ In the kernel's platform (`KernelSuspend`), wake sources are the interrupt capab
 
 On a resume where the monotonic counter stopped, `slept_ns` (the persistent clock's advance minus the monotonic clock's) is added to the boot offset with `vdso_add_suspended`, so `CLOCK_BOOTTIME` includes the sleep ([time.md](time.md)).
 
-Source: `crates/drivers/power/src/pm/suspend.rs`, `crates/drivers/power/src/pm.rs`, `kernel/src/boot/energy.rs` (`KernelSuspend`, `install_suspend`, `install_wake_sources`, `enter_firmware`), `crates/core/sched/src/freezer.rs`, `crates/core/sched/src/freeze_rule.rs`, `kernel/src/trap/syscall.rs` and `kernel/src/trap/kernel.rs` (the freeze points), `arch/x86_64/src/firmware/suspend.rs`, `config/arch/Kconfig.platform` (`SYSTEM_SUSPEND`, `SUSPEND_FREEZER`, `SUSPEND_TO_IDLE`, `SUSPEND_WAKE_SOURCES`, `SUSPEND_WAKE_CLOSURE`, `WAKE_REDARK_IDLE_MS`), `crates/core/devif/src/power.rs` (`Power::suspend`, `Power::wake_all`).
+Source: `crates/drivers/power/src/pm/suspend.rs`, `crates/drivers/power/src/pm.rs`, `kernel/src/boot/energy.rs` (`KernelSuspend`, `install_suspend`, `install_wake_sources`, `enter_firmware`), `crates/core/sched/src/freezer.rs`, `crates/core/sched/src/freeze_rule.rs`, `crates/core/syscall/src/trap/syscall.rs` and `kernel/src/trap/kernel.rs` (the freeze points), `arch/x86_64/src/firmware/suspend.rs`, `config/arch/Kconfig.platform` (`SYSTEM_SUSPEND`, `SUSPEND_FREEZER`, `SUSPEND_TO_IDLE`, `SUSPEND_WAKE_SOURCES`, `SUSPEND_WAKE_CLOSURE`, `WAKE_REDARK_IDLE_MS`), `crates/core/devif/src/power.rs` (`Power::suspend`, `Power::wake_all`).
 
 ## Battery
 
@@ -394,4 +421,4 @@ The signed topology's `[degrade.NAME]` rows (a level, the charge it is entered a
 * **Report age.** The kernel keeps the age of the last accepted report (`battery_alive`, `check_report_age`). A report older than `ENERGY_BATTERY_REPORT_TIMEOUT_MS` holds the same reserve until the next accepted report, counted from boot, so a service that never starts is held the same way. A refused report is not a sign of life.
 * **Scope.** Only a machine whose topology declares `[degrade.NAME]` rows has a battery for the reserve to apply to.
 
-Source: `crates/core/energy/src/policy.rs` (`BatteryLimits`, `DegradeRow`, `report_battery`, `check_report_age`), `crates/core/sched/src/energy.rs` (`install_battery`, `policy_report_battery`), `kernel/src/boot/energy.rs` (`install_battery`), `userspace/services/power/src/battery.rs`, `config/kernel/Kconfig.energy` (`ENERGY_BATTERY_RESERVE_PCT`, `ENERGY_BATTERY_REPORT_TIMEOUT_MS`).
+Source: `crates/core/energy/src/policy.rs` (`BatteryLimits`, `DegradeRow`, `report_battery`, `check_report_age`), `crates/core/sched/src/energy.rs` (`install_battery`, `policy_report_battery`), `kernel/src/boot/energy.rs` (`install_battery`), `userspace/services/power/src/battery.rs`, `crates/core/energy/Kconfig.energy` (`ENERGY_BATTERY_RESERVE_PCT`, `ENERGY_BATTERY_REPORT_TIMEOUT_MS`).

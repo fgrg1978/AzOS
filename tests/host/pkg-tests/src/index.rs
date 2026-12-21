@@ -116,12 +116,13 @@ fn a_malformed_body_is_refused_even_when_signed() {
     let d = dev();
     let topo = d.topology();
     let id = hex(&[0xAB; 32]);
-    let ok = format!("format = 1\nserial = 1\n[pkg.a]\nversion = \"1.0\"\nid = \"{id}\"\nfile = \"A.PKG\"\n");
+    let ok = format!("format = 1\nserial = 1\nissued = 1\nexpires = 2\n[pkg.a]\nversion = \"1.0\"\nid = \"{id}\"\nfile = \"A.PKG\"\n");
     assert!(index::verify(&build_index(&ok, &author()), &topo).is_ok());
     let cases: Vec<(&str, String, IndexWhy)> = vec![
         ("format not first", ok.replacen("format = 1\n", "serial = 1\n", 1), IndexWhy::BodyFormat),
         ("another body format", ok.replacen("format = 1", "format = 2", 1), IndexWhy::BodyFormat),
-        ("no serial", ok.replacen("serial = 1\n", "", 1), IndexWhy::Missing),
+        ("no serial", ok.replacen("serial = 1\nissued = 1\nexpires = 2\n", "", 1), IndexWhy::Missing),
+        ("no expiry", ok.replacen("expires = 2\n", "", 1), IndexWhy::Missing),
         ("unknown key", ok.replacen("file =", "path =", 1), IndexWhy::Unknown),
         ("repeated key", ok.replacen("file =", "version = \"1.1\"\nfile =", 1), IndexWhy::Repeated),
         ("no id", ok.replacen(&format!("id = \"{id}\"\n"), "", 1), IndexWhy::Missing),
@@ -134,20 +135,36 @@ fn a_malformed_body_is_refused_even_when_signed() {
         ("a floor above the offered version", ok.replacen("file =", "sec_floor = \"1.1\"\nfile =", 1), IndexWhy::Value),
         ("a foreign section", format!("{ok}[other.x]\n"), IndexWhy::Unknown),
         ("names out of order", format!("{ok}[pkg.a]\nversion = \"1\"\nid = \"{id}\"\nfile = \"B.PKG\"\n"), IndexWhy::Repeated),
+        ("expires not after issued", ok.replacen("expires = 2", "expires = 1", 1), IndexWhy::Value),
         ("a section before the header", format!("[pkg.a]\n{ok}"), IndexWhy::Missing),
     ];
     for (what, body, why) in cases {
         assert_eq!(index::verify(&build_index(&body, &author()), &topo).unwrap_err(), why, "{what}");
     }
-    let raw = b"format = 1\nserial = 1\n\xff";
+    let raw = b"format = 1\nserial = 1\nissued = 1\nexpires = 2\n\xff";
     let sig = author().sign(&index::message(1, raw)).to_bytes();
     let bytes = assemble_index(1, author().verifying_key().as_bytes(), &sig, raw);
     assert_eq!(index::verify(&bytes, &topo).unwrap_err(), IndexWhy::Text);
     // More entries than the Kconfig bound.
     let many: String = (0..=index::MAX_ENTRIES)
         .map(|i| format!("[pkg.p{i:04}]\nversion = \"1\"\nid = \"{id}\"\nfile = \"F.PKG\"\n"))
-        .fold("format = 1\nserial = 1\n".to_string(), |a, e| a + &e);
+        .fold("format = 1\nserial = 1\nissued = 1\nexpires = 2\n".to_string(), |a, e| a + &e);
     assert_eq!(index::verify(&build_index(&many, &author()), &topo).unwrap_err(), IndexWhy::TooMany);
+}
+
+#[test]
+fn index_fresh_until_expiry() {
+    let d = dev();
+    let topo = d.topology();
+    let body = index_body_valid(5, ISSUED, EXPIRES, &[]);
+    let bytes = build_index(&body, &author());
+    let ix = index::verify(&bytes, &topo).unwrap();
+    assert_eq!((ix.issued, ix.expires), (ISSUED, EXPIRES));
+    assert_eq!(ix.fresh(EXPIRES - DAY, None), Ok(()), "a day before");
+    assert_eq!(ix.fresh(0, None), Ok(()), "a device with no clock and no history cannot tell");
+    assert_eq!(ix.fresh(EXPIRES, None), Err(IndexWhy::Expired));
+    assert_eq!(ix.fresh(0, Some(EXPIRES)), Err(IndexWhy::Expired), "the newest issue time accepted is a floor under the clock");
+    assert_eq!(ix.fresh(EXPIRES + DAY, Some(ISSUED)), Err(IndexWhy::Expired));
 }
 
 #[test]

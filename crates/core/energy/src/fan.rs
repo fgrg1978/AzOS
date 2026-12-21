@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Fans as cooling devices: a duty table (`cooling-levels`, 0..=255), an optional supply switch and an optional tachometer.
-//!
-//! Trip maps name a state; the step governor moves it, and hysteresis is the curve on the way down. A lost sensor runs the fan at its deepest mapped state. A switched supply is cut at duty 0: PWM at 0% still powers the electronics, and many 4-wire fans keep a minimum speed. RPM is `pulses * 60000 / (ppr * window_ms)`. No pulse for `stall_ms` while driven is a stall (degrade stays at least cautious); pulses, or commanding the fan off, clear it.
+//! Duty comes from a `cooling-levels` table, 0..=255. The supply switch and the tachometer are optional. Trip maps name a state. The step governor moves that state, and hysteresis applies only on the way down. A lost sensor forces the deepest mapped state.
+//! Duty 0 cuts a switched supply. PWM at 0% still powers the board, and many 4-wire fans keep a minimum speed. RPM is `pulses * 60000 / (ppr * window_ms)`. No pulse for `stall_ms` while the fan is driven is a stall, and degrade stays at least cautious. Pulses, or a command that turns the fan off, clear it.
 
 /// Fans one [`crate::thermal::Thermal`] holds.
 pub const MAX_FANS: usize = 4;
@@ -22,7 +21,7 @@ pub enum FanFault {
     Falling,
 }
 
-/// What a fan is: its duty table, its tachometer and its supply.
+/// Duty table, tachometer, and whether the supply can be switched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FanSpec {
     levels: [u8; MAX_LEVELS],
@@ -33,7 +32,7 @@ pub struct FanSpec {
     pub supply: bool,
 }
 
-/// What a fan is told: a duty and whether its supply is on.
+/// Duty to apply, and whether the supply stays on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FanOut {
     /// Duty, 0..=[`DUTY_FULL`].
@@ -43,7 +42,7 @@ pub struct FanOut {
 }
 
 impl FanOut {
-    /// The fan is driven: some duty, and power.
+    /// True when the fan is actually driven: nonzero duty, and the supply is on.
     pub const fn on(&self) -> bool {
         self.duty != 0 && self.power
     }
@@ -80,7 +79,7 @@ impl FanSpec {
         self.n_levels.saturating_sub(1)
     }
 
-    /// What the fan is told in `state` (clamped to the table).
+    /// Command for `state`, clamped into the table.
     pub fn output(&self, state: u8) -> FanOut {
         let duty = self.levels().get(state.min(self.max_state()) as usize).copied().unwrap_or(0);
         let power = !self.supply || duty != 0 || cfg!(feature = "fan-powercut-canary");
@@ -88,7 +87,7 @@ impl FanSpec {
     }
 }
 
-/// RPM from `pulses` over `window_ms` at `ppr` pulses per revolution. `None` with no tachometer or no window.
+/// RPM from `pulses` over `window_ms` at `ppr` pulses per revolution. `None` if there is no tachometer or the window is empty.
 #[cfg(feature = "fan-tach")]
 pub fn rpm(pulses: u32, ppr: u8, window_ms: u64) -> Option<u32> {
     if ppr == 0 || window_ms == 0 {
@@ -108,7 +107,7 @@ pub enum TachChange {
     Stalled,
     /// A stalled fan gave pulses again.
     Spinning,
-    /// A stalled fan was commanded off: the stall is no longer known.
+    /// A stalled fan was commanded off. Silence is then expected, so the stall is dropped.
     Cleared,
 }
 
@@ -128,7 +127,7 @@ impl Tach {
     /// Never read.
     pub const NEW: Self = Self { last_ms: None, quiet_since: None, rpm: None, stalled: false };
 
-    /// `pulses` since the last read, while the fan was `driven`. The first read only opens the window.
+    /// `pulses` since the previous read, for a fan that was `driven`. The first call only opens the window.
     pub fn sample(&mut self, driven: bool, pulses: u32, ppr: u8, now_ms: u64, stall_ms: u32) -> TachChange {
         let Some(last) = self.last_ms.replace(now_ms) else {
             return TachChange::None;
@@ -143,7 +142,7 @@ impl Tach {
             return TachChange::None;
         }
         if !driven {
-            // Off: no pulse is expected. Driven again, the stall time starts over.
+            // Powered off, so silence is normal. The stall timer starts over once the fan is driven again.
             self.quiet_since = None;
             if self.stalled {
                 self.stalled = false;

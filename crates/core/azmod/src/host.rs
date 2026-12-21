@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The lifecycle of a module in its ring-3 host: load, unload, replace.
-//!
-//! The host's module window is split into [`SLOTS`] equal slots; a running
-//! module holds one, and a replacement is prepared in the other while the old
-//! one still runs. Every failure leaves nothing of the failed module mapped
-//! and nothing of it granted, and a failed replace leaves the old module
-//! running untouched.
+//! Ring-3 load, unload, and replace. A replacement is prepared in the spare slot while the old module still runs.
+//! A failed prepare is unmapped and left ungranted. If replace fails before the swap, the old module keeps running.
 
 use azos_drvkit::az::{self, Grant};
 use azos_relobj::Isa;
@@ -21,54 +16,42 @@ pub const GRANTS_MAX: usize = 4;
 /// Most exports a host looks up in one module besides its entry.
 pub const EXPORTS_MAX: usize = 8;
 
-/// What the host process provides: the kernel's two module calls, its own
-/// memory, its kit functions and the grants of its topology row.
+/// Kernel support for one module: calls, memory, the kit, and the grants on its topology row.
 pub trait Platform {
-    /// `DOMAIN_MODULE_VERIFY`: the kernel's one-shot token for these file
-    /// bytes, or `None` when the kernel refused them.
+    /// `DOMAIN_MODULE_VERIFY`: a one-shot token for these file bytes, or `None` if the kernel refused them.
     fn verify(&mut self, file: &[u8], name: &[u8]) -> Option<u64>;
     /// Map `len` bytes of fresh read-write memory at exactly `at`.
     fn map(&mut self, at: u64, len: u64) -> bool;
-    /// The mapped text and data regions `(base, len)`, to copy into.
+    /// Mapped text and data, each `(base, len)`, to copy the module into.
     fn regions(&mut self, text: (u64, u64), data: (u64, u64)) -> Option<(&mut [u8], &mut [u8])>;
     /// `DOMAIN_MODULE_MAP_X`: `[at, at + len)` read-write to read-execute.
     fn map_x(&mut self, token: u64, at: u64, len: u64) -> bool;
     /// Unmap and free `[at, at + len)`.
     fn unmap(&mut self, at: u64, len: u64);
-    /// The host's address of the kit function `name`.
     fn kit(&mut self, name: &[u8]) -> Option<u64>;
-    /// Bind the grants `caps` asks for, writing them to `out`: their count,
-    /// or `None` when one cannot be bound now.
+    /// Bind the grants `caps` asks for into `out`. Returns how many, or `None` if one cannot be bound now.
     fn bind(&mut self, caps: u32, out: &mut [Grant; GRANTS_MAX]) -> Option<usize>;
-    /// Take back the grants `caps`: the device is quiesced and no handle of
-    /// them reaches it any more.
+    /// Take back the grants `caps`. The device is quiesced, and no handle of them still reaches it.
     fn revoke(&mut self, caps: u32);
-    /// Call the module's entry at `addr` with `grants`.
     fn enter(&mut self, addr: u64, grants: &[Grant]) -> i32;
-    /// Where slot `slot`'s module runs, `span` bytes of text and data from
-    /// the returned address, when the record binds its text at `text`: there
-    /// in a host that maps the window the record names (ring 3), in memory of
-    /// its own in one that cannot (the kernel's pool). The text is the bound
-    /// one only if its relocations are relative to itself and its data, and
-    /// it runs only when it hashes to the record's digest.
+    /// Where slot `slot` runs: `span` bytes of text and data from the returned address. The record binds the text at `text`.
+    /// Ring 3 maps that window and returns `text`. The kernel pool cannot, so it returns its own base.
+    /// The bytes match the record only when relocations are relative to the text and its data. The module runs only if they hash to the digest.
     fn base(&mut self, slot: usize, text: u64, span: u64) -> Option<u64> {
         let _ = (slot, span);
         Some(text)
     }
-    /// The build defences ([`az::hardening`]) a module must have to run
-    /// here: none in ring 3, where a module's flaw stays in its process.
+    /// [`az::hardening`] bits a module needs here. Ring 3 asks for none: a flaw stays inside its process.
     fn hardening(&self) -> u8 {
         0
     }
-    /// Are the kit stubs rewritten into direct branches to [`Platform::kit`]'s
-    /// addresses once the text matched its record (`stubs::direct`)? A ring-0
-    /// host does, so no writable word holds a pointer its module jumps through.
+    /// Whether kit stubs are rewritten as direct branches ([`stubs::direct`]) to [`Platform::kit`], once the text matches its record.
+    /// Ring 0 does this, so the jump does not go through a pointer in a writable word.
     fn direct(&self) -> bool {
         false
     }
 }
 
-/// The module a host runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Running {
     pub note: az::Note,
@@ -80,14 +63,13 @@ pub struct Running {
 }
 
 impl Running {
-    /// The address of the `i`th export the load asked for.
+    /// Address of export `i` from the load, if the module defined one.
     pub fn export(&self, i: usize) -> Option<u64> {
         self.exports.get(i).copied().filter(|&a| a != 0)
     }
 }
 
-/// The host of one module at a time, in ring 3 or in the kernel
-/// (`placement`, [`az::place`]).
+/// Host of one module at a time, in ring 3 or in the kernel (`placement`, [`az::place`]).
 pub struct Host<P: Platform> {
     pub platform: P,
     isa: Isa,
@@ -98,22 +80,18 @@ pub struct Host<P: Platform> {
 }
 
 impl<P: Platform> Host<P> {
-    /// A host on `platform` for modules of `isa` loaded at `placement`
-    /// ([`az::place::RING3`] or [`az::place::KERNEL`]), holding the grants
-    /// `held`, for records bound to the module window `[base, base + size)`
-    /// of `page`-byte pages.
+    /// Host on `platform` for `isa` modules at `placement` ([`az::place::RING3`] or [`az::place::KERNEL`]), holding grants `held`.
+    /// Binding records are computed for the window `[base, base + size)`, in pages of `page` bytes.
     pub const fn new(platform: P, isa: Isa, placement: u8, held: u32, base: u64, size: u64, page: u64) -> Self {
         Host { platform, isa, placement, held, window: (base, size, page), running: None }
     }
 
-    /// The module running now.
     pub fn running(&self) -> Option<&Running> {
         self.running.as_ref()
     }
 
-    /// Load `file` (named `name`) into an idle host and enter it. `exports`
-    /// are the symbols the host calls besides the entry; a module that lacks
-    /// one is refused.
+    /// Load `file` (named `name`) into an idle host and enter it.
+    /// `exports` are symbols the host calls besides the entry. A module that lacks one is refused.
     pub fn load(&mut self, file: &[u8], name: &[u8], exports: &[&[u8]]) -> Result<&Running, Refusal> {
         if self.running.is_some() {
             return Err(Refusal::Busy);
@@ -122,8 +100,7 @@ impl<P: Platform> Host<P> {
         self.activate(r)
     }
 
-    /// Unload the running module: its grants are taken back first, then its
-    /// regions are unmapped and freed.
+    /// Unload the running module. Take its grants back first, then unmap and free its regions.
     pub fn unload(&mut self) -> Result<(), Refusal> {
         let r = self.running.take().ok_or(Refusal::Idle)?;
         self.platform.revoke(r.note.caps);
@@ -131,10 +108,8 @@ impl<P: Platform> Host<P> {
         Ok(())
     }
 
-    /// Replace the running module with `file`: the new one is verified,
-    /// admitted, relocated and made executable in the other slot while the
-    /// old one still runs; only then is the old one unloaded and the new one
-    /// entered. A refusal up to that point leaves the old module running.
+    /// Replace the running module with `file`. The new one is verified, admitted, relocated, and made executable in the other slot while the old one still runs. Only then is the old one unloaded and the new one entered.
+    /// A refusal before that swap leaves the old module running.
     pub fn replace(&mut self, file: &[u8], name: &[u8], exports: &[&[u8]]) -> Result<&Running, Refusal> {
         let old = self.running.ok_or(Refusal::Idle)?;
         if cfg!(feature = "replace-unloads-first-canary") {
@@ -151,7 +126,7 @@ impl<P: Platform> Host<P> {
         if exports.len() > EXPORTS_MAX {
             return Err(Refusal::Entry);
         }
-        // The kernel judges the bytes before this process parses any of them.
+        // The kernel accepts or refuses these bytes before this process parses them.
         let token = self.platform.verify(file, name).ok_or(Refusal::KernelRefused)?;
         let (_, payload) = split(file)?;
         let (binding, obj) = crate::bound(payload)?;
@@ -164,8 +139,7 @@ impl<P: Platform> Host<P> {
         if stem != Some(adm.note.name()) || stem != Some(binding.name()) {
             return Err(Refusal::Name);
         }
-        // The kernel makes executable only the text the record names for this
-        // slot; a module bound for another window or page size stops here.
+        // The kernel will execute only the text the record names for this slot. A different window or page size stops here.
         let (bt, bd) = place(&adm, self.window, slot)?;
         let bound = binding.slots[slot];
         if u64::from(binding.page) != self.window.2 || (bound.text, bound.text_len, bound.data) != (bt.0, bt.1, bd.0) {
@@ -198,7 +172,7 @@ impl<P: Platform> Host<P> {
                 for (slot, name) in r.exports.iter_mut().zip(exports) {
                     *slot = l.symbol(name).ok_or(Refusal::Entry)?;
                 }
-                // The kernel calls them indirectly: each must be a landing pad.
+                // The kernel enters these with an indirect call, so each needs a landing pad.
                 let pad = |a: u64| a.checked_sub(text.0).and_then(|o| t.get(o as usize..)).is_some_and(|c| stubs::landing_pad(isa, c));
                 if ring0 && !(pad(r.entry) && r.exports[..exports.len()].iter().all(|&a| pad(a))) {
                     return Err(Refusal::Entry);

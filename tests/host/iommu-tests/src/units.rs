@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The four units brought up against models of their registers: what they
-//! write, in which order, and what they leave in memory.
-
 use crate::common::{read64, write64, FakeMmio, TestMem};
 use azos_iommu::pgtable::PtKind;
 use azos_iommu::riscv::RiscvIommu;
 use azos_iommu::smmuv3::Smmuv3;
 use azos_iommu::vtd::Vtd;
-use azos_iommu::amdvi::AmdVi;
+use azos_iommu::amdvi::{AmdVi, DTE_IR, DTE_IW};
 use azos_iommu::{amdvi, riscv, smmuv3, vtd};
 use azos_iommu::{DmaFault, DomainMode, FaultKind, Flavour, IommuError, IommuUnit};
 
@@ -19,9 +16,7 @@ fn faults(unit: &mut dyn IommuUnit) -> Vec<DmaFault> {
     v
 }
 
-// =====================================================================
 // RISC-V IOMMU
-// =====================================================================
 
 fn riscv_model(cap: u64) -> FakeMmio {
     FakeMmio::new(
@@ -40,7 +35,7 @@ fn riscv_model(cap: u64) -> FakeMmio {
     )
 }
 
-fn cmds(page: u64, n: usize) -> Vec<[u64; 2]> {
+pub(crate) fn cmds(page: u64, n: usize) -> Vec<[u64; 2]> {
     (0..n).map(|i| [read64(page, 2 * i), read64(page, 2 * i + 1)]).collect()
 }
 
@@ -95,7 +90,7 @@ fn riscv_attach_writes_the_context_body_then_valid_then_invalidates() {
     // Re-attach to a page table: the valid context is torn down first.
     unit.attach(0x18, DomainMode::Translate { root_pa: 0x8020_0000 }).unwrap();
     assert_eq!([read64(dc, 0), read64(dc, 3)], [1, 0x8000_0000_0008_0200]);
-    // ... and the device's PSCID (1) is invalidated with the new context.
+    // The device's PSCID (1) is invalidated with the new context.
     assert_eq!(cmds(cq, 7)[2..], [
         riscv::cmd_iodir_inval_ddt(0x18), riscv::cmd_iofence(),
         riscv::cmd_iodir_inval_ddt(0x18), riscv::cmd_iotinval_vma_pscid(1), riscv::cmd_iofence(),
@@ -103,7 +98,6 @@ fn riscv_attach_writes_the_context_body_then_valid_then_invalidates() {
     // Another device in the same leaf shares the leaf page.
     unit.attach(0x19, DomainMode::Bypass).unwrap();
     assert_eq!(mem.count(), 4);
-    // Block clears the valid bit.
     unit.attach(0x19, DomainMode::Block).unwrap();
     assert_eq!(read64(leaf + 0x19 * 64, 0), 0);
 }
@@ -139,8 +133,7 @@ fn riscv_refuses_a_device_id_beyond_the_directory_and_reports_a_rejected_command
     assert!(matches!(unit.attach(0x18, DomainMode::Bypass), Err(IommuError::Hardware(_))));
 }
 
-/// The PSCID in the device context of `dev` (`ta` is dword 2, PSCID its
-/// bits 31:12), extended format with every device in the first leaf.
+/// PSCID of `dev` (`ta` is dword 2, bits 31:12). Extended format, every device in the first leaf.
 fn rv_pscid(leaf: u64, dev: u32) -> u64 {
     (read64(leaf + dev as u64 * 64, 2) >> 12) & 0xf_ffff
 }
@@ -159,14 +152,12 @@ fn riscv_gives_each_translating_device_its_own_pscid_and_flushes_only_it() {
     // Two devices, two tables: two PSCIDs (1 and 2; 0 is never handed out).
     assert_eq!((rv_pscid(leaf, 0x18), rv_pscid(leaf, 0x19)), (1, 2));
 
-    // A flush names the device's PSCID only: IOTINVAL.VMA (opcode 1) with
-    // PSCV (bit 32) and PSCID 2 at 31:12 = 0x1_0000_2001, then IOFENCE.C.
+    // A flush names the device's PSCID only: IOTINVAL.VMA (opcode 1) with PSCV (bit 32) and PSCID 2 at 31:12 = 0x1_0000_2001, then IOFENCE.C.
     let n = queued();
     unit.flush(0x19).unwrap();
     assert_eq!(cmds(cq, queued())[n..], [[0x1_0000_2001, 0], [0x3002, 0]]);
 
-    // Device 0x18 stops translating: its PSCID's translations go before the
-    // PSCID is free, and the next translating device gets it.
+    // Device 0x18 stops translating: its PSCID's translations go before the PSCID is free, and the next translating device gets it.
     let n = queued();
     unit.attach(0x18, DomainMode::Bypass).unwrap();
     assert!(cmds(cq, queued())[n..].contains(&[0x1_0000_1001, 0]), "IOTINVAL.VMA of PSCID 1");
@@ -197,15 +188,9 @@ fn riscv_poll_faults_decodes_the_queue_and_advances_the_head() {
     );
     assert_eq!(mmio.get(riscv::REG_FQH), 1);
     assert!(faults(&mut unit).is_empty(), "consumed");
-    // The queue is memory the unit writes: clean once before it can, and
-    // the CPU's copy of a record dropped before the record is read.
     assert!(mem.cleaned_all(fq, 4096), "the queue is clean in the cache before the unit writes it");
     assert!(mem.invalidated_in(fq, 32), "record 0 was invalidated before it was read");
 }
-
-// =====================================================================
-// SMMUv3
-// =====================================================================
 
 const SMMU_IDR0: u64 = (smmuv3::IDR0_S1P as u64) | (2 << 2);
 const SMMU_IDR1: u64 = (8 << 21) | (7 << 16) | 16; // CMDQS 8, EVTQS 7, SIDSIZE 16
@@ -278,13 +263,11 @@ fn smmu_attach_writes_the_cd_then_the_ste_and_syncs() {
     assert_eq!(read64(ste, 0), cd_page | 0xb, "translate, pointing at the first CD slot");
     assert_eq!(read64(cd_page, 0), 0x0001_E205_C000_3510);
     assert_eq!(read64(cd_page, 1), 0x8020_0000);
-    // The live STE was invalidated first (CFGI+SYNC); then the new STE, the
-    // stream's cached CDs and the ASID's translations go, and one SYNC.
+    // The live STE was invalidated first (CFGI+SYNC). Then the new STE, the stream's cached CDs and the ASID's translations go, and one SYNC.
     assert_eq!(cmds(cmdq, 11)[5..], [
         smmuv3::cmd_cfgi_ste(0x18), smmuv3::cmd_sync(),
         smmuv3::cmd_cfgi_ste(0x18), smmuv3::cmd_cfgi_cd_all(0x18), smmuv3::cmd_tlbi_nh_asid(1), smmuv3::cmd_sync(),
     ]);
-    // A second translating device takes the next CD slot.
     unit.attach(0x19, DomainMode::Translate { root_pa: 0x8030_0000 }).unwrap();
     assert_eq!(read64(strtab + 0x19 * 64, 0), (cd_page + 64) | 0xb);
 
@@ -292,14 +275,12 @@ fn smmu_attach_writes_the_cd_then_the_ste_and_syncs() {
     unit.flush(0x18).unwrap();
 }
 
-/// The ASID in the CD the STE of `dev` points at: STE dword 0 bits 51:6 are
-/// the CD address, CD dword 0 bits 63:48 the ASID.
+/// ASID of `dev`: STE dword 0 bits 51:6 are the CD address, CD dword 0 bits 63:48 the ASID.
 fn smmu_asid(strtab: u64, dev: u32) -> u64 {
     let cd = read64(strtab + dev as u64 * 64, 0) & 0x000f_ffff_ffff_ffc0;
     read64(cd, 0) >> 48
 }
 
-/// Commands `from..to` of the queue at `cmdq`, as the unit read them.
 fn smmu_cmds(cmdq: u64, from: usize, to: usize) -> Vec<[u64; 2]> {
     cmds(cmdq, to)[from..].to_vec()
 }
@@ -318,14 +299,12 @@ fn smmu_gives_each_translating_device_its_own_asid_and_flushes_only_it() {
     // Two devices, two tables: two ASIDs (1 and 2; 0 is never handed out).
     assert_eq!((smmu_asid(strtab, 0x18), smmu_asid(strtab, 0x19)), (1, 2));
 
-    // A flush names the device's ASID only: TLBI_NH_ASID (0x11) with ASID 2
-    // at 63:48, then CMD_SYNC (0x46, CS = SEV at 13:12 = 0x2046).
+    // A flush names the device's ASID only: TLBI_NH_ASID (0x11) with ASID 2 at 63:48, then CMD_SYNC (0x46, CS = SEV at 13:12 = 0x2046).
     let n = queued();
     unit.flush(0x19).unwrap();
     assert_eq!(smmu_cmds(cmdq, n, queued()), [[0x0002_0000_0000_0011, 0], [0x2046, 0]]);
 
-    // Device 0x18 stops translating: its ASID's translations go before the
-    // ASID is free, and the next translating device gets it, in the same CD.
+    // Device 0x18 stops translating: its ASID's translations go before the ASID is free, and the next translating device gets it, in the same CD.
     let cd0 = read64(strtab + 0x18 * 64, 0) & 0x000f_ffff_ffff_ffc0;
     let n = queued();
     unit.attach(0x18, DomainMode::Bypass).unwrap();
@@ -368,10 +347,6 @@ fn smmu_poll_faults_walks_the_event_queue_with_wrap_bits() {
     faults(&mut unit);
     assert_eq!(mmio.get(smmuv3::REG_EVTQ_CONS), 2 | (1 << 31));
 }
-
-// =====================================================================
-// VT-d
-// =====================================================================
 
 const VTD_CAP: u64 = (0b100 << 8) | (0x20 << 24) | (1 << 40) | 6; // 4-level, FRO 0x20, 2 FRCD, ND 6
 const VTD_ECAP: u64 = vtd::ECAP_PT | (0x100 << 8); // pass-through, IRO 0x100
@@ -441,7 +416,6 @@ fn vtd_attach_builds_root_and_context_entries() {
     assert_eq!(read64(root, 2), ctx1 | 1);
     assert_eq!([read64(ctx1 + 8 * 16, 0), read64(ctx1 + 8 * 16, 1)], [0x9, 0x102]);
 
-    // A second translating device takes domain id 3.
     unit.attach(0x20, DomainMode::Translate { root_pa: 0x8030_0000 }).unwrap();
     assert_eq!(read64(ctx + 0x20 * 16, 1), 0x302);
 
@@ -451,7 +425,6 @@ fn vtd_attach_builds_root_and_context_entries() {
     assert_eq!(mmio.writes_to(vtd::REG_CCMD).len(), 5);
 }
 
-/// The domain id the context entry of `dev` carries.
 fn vtd_did(ctx: u64, dev: u32) -> u64 {
     (read64(ctx + (dev as u64 & 0xff) * 16, 1) >> 8) & 0xffff
 }
@@ -482,7 +455,6 @@ fn vtd_keeps_one_domain_id_per_device_and_frees_it_when_the_device_stops_transla
     }
     assert_eq!(vtd_did(ctx, 0x1d), 15, "the last of ids 2..=15");
     assert_eq!(unit.attach(0x1e, tr(0x8030_0000)), Err(IommuError::Unsupported("vt-d: out of domain ids")));
-    // A device that stops translating gives its id to the next one.
     unit.attach(0x12, DomainMode::Bypass).unwrap();
     unit.attach(0x1e, tr(0x8030_0000)).unwrap();
     assert_eq!(vtd_did(ctx, 0x1e), 4, "the id device 0x12 gave up");
@@ -495,8 +467,7 @@ fn vtd_poll_faults_reads_and_frees_the_recording_registers() {
     let mmio = vtd_model(VTD_CAP, VTD_ECAP);
     let mut unit = Vtd::new(mmio.clone(), mem, 0x1_0000).unwrap();
     assert!(faults(&mut unit).is_empty());
-    // Register 1 (at FRO*16 + 16 = 0x210) holds a fault: write to 0x8000_1000
-    // from 00:03.0, reason 5 (write permission).
+    // Register 1 (at FRO*16 + 16 = 0x210) holds a fault: write to 0x8000_1000 from 00:03.0, reason 5 (write permission).
     mmio.set(0x210, 0x8000_1000);
     mmio.set(0x218, 0x8000_0005_0000_0018);
     assert_eq!(
@@ -506,17 +477,10 @@ fn vtd_poll_faults_reads_and_frees_the_recording_registers() {
     assert_eq!(mmio.writes_to(0x218), vec![vtd::FRCD_F], "F written back as 1 to free it");
 }
 
-// =====================================================================
-// AMD-Vi
-// =====================================================================
-
-fn amd_model() -> FakeMmio {
+pub(crate) fn amd_model() -> FakeMmio {
     amd_model_with_efr(amdvi::EFR_IASUP)
 }
 
-/// A unit whose Extended Feature Register reads `efr`; it executes
-/// commands and stores the completion-wait data, and (like the real thing)
-/// stops on an opcode it does not implement.
 fn amd_model_with_efr(efr: u64) -> FakeMmio {
     FakeMmio::new(
         &[(amdvi::REG_EFR, efr)],
@@ -531,8 +495,7 @@ fn amd_model_with_efr(efr: u64) -> FakeMmio {
                 }
                 regs.r.insert(amdvi::REG_STATUS, s);
             }
-            // The unit executes the commands between head and tail; a
-            // COMPLETION_WAIT stores its data at its address.
+            // The unit executes the commands between head and tail. A COMPLETION_WAIT stores its data at its address.
             amdvi::REG_CMD_TAIL => {
                 let buf = regs.r[&amdvi::REG_CMD_BUF] & 0x000f_ffff_ffff_f000;
                 let mut head = regs.r.get(&amdvi::REG_CMD_HEAD).copied().unwrap_or(0);
@@ -563,8 +526,7 @@ fn amd_bring_up_programs_the_tables_then_enables() {
     // Length code 8 (256 entries) at bits 59:56.
     assert_eq!(mmio.get(amdvi::REG_CMD_BUF), cmd | (8 << 56));
     assert_eq!(mmio.get(amdvi::REG_EVT_LOG), evt | (8 << 56));
-    // Buffers and translation on in one write (the table blocks every device
-    // already), then the boot invalidation.
+    // Buffers and translation on in one write (the table blocks every device already), then the boot invalidation.
     assert_eq!(mmio.writes_to(amdvi::REG_CONTROL), vec![0x1005]);
     // Boot invalidation is INVALIDATE_IOMMU_ALL, then a completion wait.
     assert_eq!(cmds(cmd, 2)[0], amdvi::cmd_inv_all());
@@ -576,20 +538,23 @@ fn amd_bring_up_programs_the_tables_then_enables() {
 
 #[test]
 fn amd_without_ia_sup_never_issues_invalidate_all() {
-    // INVALIDATE_IOMMU_ALL exists only with EFR.IASup: elsewhere it is an
-    // ILLEGAL_COMMAND. The bring-up invalidates entry by entry instead.
+    // INVALIDATE_IOMMU_ALL exists only with EFR.IASup: elsewhere it is an ILLEGAL_COMMAND.
+    // The bring-up invalidates entry by entry instead.
     let mem = TestMem::leak();
     let mmio = amd_model_with_efr(0);
     let unit = AmdVi::new(mmio.clone(), mem, 0x3f).unwrap();
     let c = cmds(mem.page(1), 256);
     assert!(c.iter().all(|cmd| (cmd[0] >> 60) & 0xf != 8), "no INVALIDATE_IOMMU_ALL in the buffer");
-    // 64 device entries, a wait, then the domain ids 1..=17 and a wait.
+    // 64 device entries, a wait, then every domain id 1..=TAGS+1, a wait after each 64 commands and one at the end.
     assert_eq!(c[0], amdvi::cmd_inv_dev_entry(0));
     assert_eq!(c[63], amdvi::cmd_inv_dev_entry(0x3f));
     assert_eq!((c[64][0] >> 60) & 0xf, 1, "a completion wait");
     assert_eq!(c[65], amdvi::cmd_inv_pages_all(1));
-    assert_eq!(c[81], amdvi::cmd_inv_pages_all(17));
-    assert_eq!((c[82][0] >> 60) & 0xf, 1);
+    for id in 1..=azos_iommu::TAGS as u16 + 1 {
+        assert!(c.contains(&amdvi::cmd_inv_pages_all(id)), "domain id {id}");
+    }
+    let end = c.iter().rposition(|cmd| (cmd[0] >> 60) & 0xf == 1).unwrap();
+    assert_eq!(c[end - 1], amdvi::cmd_inv_pages_all(azos_iommu::TAGS as u16 + 1), "the last id, then the final wait");
     assert_eq!(mmio.writes_to(amdvi::REG_CONTROL).last(), Some(&0x1005), "and translation is on");
     assert_eq!(unit.pt_format().kind, PtKind::AmdVi);
     // With the bit set it is the single command.
@@ -611,19 +576,20 @@ fn amd_keeps_one_domain_id_per_device_and_frees_it_when_the_device_stops_transla
         unit.attach(0x10, tr(0x8010_0000)).unwrap();
     }
     assert_eq!(did(0x10), 2, "re-attach reuses the device's id");
-    // The 16 ids 2..=17; the 17th device finds none.
-    for dev in 0x11..0x20 {
+    // TAGS ids from 2; the next device finds none.
+    let last = 0x10 + azos_iommu::TAGS as u32 - 1;
+    for dev in 0x11..=last {
         unit.attach(dev, tr(0x8020_0000)).unwrap();
     }
-    assert_eq!(did(0x1f), 17);
-    assert_eq!(unit.attach(0x30, tr(0x8030_0000)), Err(IommuError::Unsupported("amd-vi: out of domains")));
+    assert_eq!(did(last as u64), azos_iommu::TAGS as u64 + 1);
+    assert_eq!(unit.attach(0xf0, tr(0x8030_0000)), Err(IommuError::Unsupported("amd-vi: out of domains")));
     // Stopping drops the domain's cached translations, then frees the id.
     let inv4 = amdvi::cmd_inv_pages_all(4);
     assert!(!cmds(mem.page(1), 256).contains(&inv4));
     unit.attach(0x12, DomainMode::Block).unwrap();
     assert!(cmds(mem.page(1), 256).contains(&inv4), "its cached translations were dropped");
-    unit.attach(0x30, tr(0x8030_0000)).unwrap();
-    assert_eq!(did(0x30), 4, "the id device 0x12 gave up");
+    unit.attach(0xf0, tr(0x8030_0000)).unwrap();
+    assert_eq!(did(0xf0), 4, "the id device 0x12 gave up");
 }
 
 #[test]
@@ -656,26 +622,30 @@ fn amd_attach_writes_the_device_table_entry_and_invalidates() {
 
 #[test]
 fn amd_blocks_every_device_it_was_not_told_about_and_never_passes_through_zero() {
-    // A blocking DTE's qword 0: V (bit 0) | TV (bit 1), Mode 0, IR/IW clear.
-    const BLOCK: u64 = 0x3;
     let mem = TestMem::leak();
     let mut unit = AmdVi::new(amd_model(), mem, 0x3f).unwrap();
     let devtab = mem.page(0);
-    // 64 entries need one page, which holds 128: all of them block, those
-    // past the highest requester id included, and the unit sees them.
-    assert!((0..128).all(|dev| read64(devtab + dev * 32, 0) == BLOCK), "a fresh table blocks");
+    // A blocking DTE's qword 0: V (bit 0) | TV (bit 1), Mode 4 (bits 11:9) over a page of zeros, IR/IW clear.
+    // Mode 0 would pass through in QEMU.
+    let zero_root = mem.page(4);
+    let block: u64 = 0x3 | (4 << 9) | zero_root;
+    assert!((0..512).all(|i| read64(zero_root, i) == 0), "the block root has no present entry");
+    assert!(mem.cleaned_all(zero_root, 4096));
+    // 64 entries need one page, which holds 128: all of them block, those past the highest requester id included, and the unit sees them.
+    assert!((0..128).all(|dev| read64(devtab + dev * 32, 0) == block), "a fresh table blocks");
     assert!(mem.cleaned_all(devtab, 4096));
 
-    // Rewriting an entry passes through blocking, never through zero (V clear
-    // = untranslated DMA), whatever the unit reads mid-update.
+    // Rewriting an entry passes through blocking, never through zero (V clear = untranslated DMA), whatever the unit reads mid-update.
     let dte = devtab + 0x18 * 32;
     unit.attach(0x18, DomainMode::Bypass).unwrap();
     unit.attach(0x18, DomainMode::Translate { root_pa: 0x8020_0000 }).unwrap();
     unit.attach(0x18, DomainMode::Block).unwrap();
     let seen = mem.cleaned_values(dte);
-    assert!(seen.contains(&BLOCK), "the update went through a blocking entry");
+    assert!(seen.contains(&block), "the update went through a blocking entry");
     assert!(seen.iter().all(|&q0| q0 & 1 == 1), "never an invalid (pass-through) entry: {seen:x?}");
-    assert_eq!(read64(dte, 0), BLOCK);
+    assert_eq!(read64(dte, 0), block);
+    assert_eq!(read64(dte, 0) & (DTE_IR | DTE_IW), 0, "no read or write permission");
+    assert_ne!(read64(dte, 0) >> 9 & 7, 0, "Mode above 0: Mode 0 is pass-through in QEMU");
 }
 
 #[test]

@@ -1,0 +1,6 @@
+# Gate rows: key, tier, deps (tools/gate/gate_rows.py --write keeps listed rows, and
+# adds the sources a row demonstrably reads: gate_rows.py required_deps).
+# tier n1: `make check1` may run the row when the diff touches one of its deps.
+# tier n2: only the full gate (`make ci`) runs it. deps: space-separated globs.
+flight: handoff disarms canary	n1	crates/net/** crates/drivers/net/** crates/drivers/virtio/** crates/core/azos-config/** crates/core/limits/** crates/core/sync/src/once_obj.rs crates/core/sync/src/waitstat.rs crates/domains/robot/flight/src/failsafe.rs crates/domains/robot/flight/src/path3d.rs crates/domains/robot/flight/src/pid.rs tests/host/cap-tests/shims/sync/** tests/host/flight-tests/** crates/core/common/** crates/core/sync/src/wait_seam.rs
+flight: stale target keeps the hold canary	n1	crates/core/azos-config/** crates/core/limits/** crates/core/sync/src/once_obj.rs crates/core/sync/src/waitstat.rs crates/domains/robot/flight/src/failsafe.rs crates/domains/robot/flight/src/path3d.rs crates/domains/robot/flight/src/pid.rs tests/host/cap-tests/shims/sync/** tests/host/flight-tests/** crates/core/common/** crates/core/sync/src/wait_seam.rs

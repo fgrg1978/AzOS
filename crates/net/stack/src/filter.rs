@@ -541,6 +541,7 @@ impl Tuple {
 const ST_REPLIED: u8 = 1;
 const ST_CLOSING: u8 = 2;
 const ST_LOCAL: u8 = 4; // this host talking to itself (loopback)
+const ST_REHASHED: u8 = 8; // set only during a rekey
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dir {
@@ -569,6 +570,10 @@ impl Flow {
 
     fn live(&self, now: u64) -> bool {
         self.expires > now
+    }
+
+    fn tuple(&self) -> Tuple {
+        Tuple { src: self.src, dst: self.dst, sport: self.sport, dport: self.dport, proto: self.proto, v6: self.v6, flags: 0 }
     }
 
     /// Nobody has answered it, or it is ending: the first to go when a set is full.
@@ -607,6 +612,8 @@ struct Inner {
     inbound: Verdict,
     /// Keeps the flow table's set index out of an attacker's hands.
     seed: u64,
+    /// `seed` came from a seeded pool; until then it is provisional.
+    keyed: bool,
     /// Kept only when some refusal must still let its reply through.
     track: bool,
     flows: [Flow; CT_SLOTS],
@@ -619,6 +626,7 @@ impl Inner {
             nrules: 0,
             inbound: Verdict::Accept,
             seed: 0,
+            keyed: false,
             track: false,
             flows: [Flow::EMPTY; CT_SLOTS],
         }
@@ -700,7 +708,38 @@ impl Inner {
         true
     }
 
+    /// Move every live flow to its set under `seed`; a flow whose new set is full of moved flows is forgotten.
+    fn rekey(&mut self, seed: u64, now: u64) {
+        self.seed = seed;
+        for i in 0..CT_SLOTS {
+            let mut f = self.flows[i];
+            if !f.live(now) || f.state & ST_REHASHED != 0 {
+                continue;
+            }
+            self.flows[i] = Flow::EMPTY;
+            loop {
+                f.state |= ST_REHASHED;
+                let base = self.set_of(&f.tuple());
+                let set = base..base + WAYS;
+                let Some(j) = set.clone().find(|&j| !self.flows[j].live(now))
+                    .or_else(|| set.clone().find(|&j| self.flows[j].state & ST_REHASHED == 0)) else { break };
+                f = core::mem::replace(&mut self.flows[j], f);
+                if !f.live(now) {
+                    break;
+                }
+            }
+        }
+        for f in &mut self.flows {
+            f.state &= !ST_REHASHED;
+        }
+    }
+
     fn judge(&mut self, hook: Hook, pkt: &PacketView, now: u64) -> Verdict {
+        if self.track && !self.keyed && crate::net_random_fill(&mut []) {
+            let mut key = [0; 8];
+            self.keyed = crate::net_random_fill(&mut key);
+            self.rekey(u64::from_le_bytes(key), now);
+        }
         let tuple = if self.track { Tuple::of(pkt) } else { None };
         let mut again = None;
         if let Some(t) = &tuple {
@@ -746,8 +785,10 @@ impl Firewall {
         Firewall { inner: SpinLock::new(Inner::new()) }
     }
 
-    /// Store `rules` in order and the inbound default, and forget every tracked flow. `None`: more than [`MAX_RULES`], nothing changed. `seed` is the flow table's hash key.
-    pub fn load(&self, inbound: Verdict, rules: impl Iterator<Item = FwRule>, seed: u64) -> Option<usize> {
+    /// Store `rules` in order and the inbound default, draw the flow table's hash key and forget every tracked flow. `None`: more than [`MAX_RULES`], nothing changed. An unseeded key is replaced, and the flows rehashed, on the first packet after seeding.
+    pub fn load(&self, inbound: Verdict, rules: impl Iterator<Item = FwRule>) -> Option<usize> {
+        let mut key = [0; 8];
+        let keyed = crate::net_random_fill(&mut key);
         let mut g = self.inner.lock();
         let mut staged = [FwRule::EMPTY; MAX_RULES];
         let mut n = 0;
@@ -758,7 +799,8 @@ impl Firewall {
         g.rules = staged;
         g.nrules = n;
         g.inbound = inbound;
-        g.seed = seed;
+        g.seed = u64::from_le_bytes(key);
+        g.keyed = keyed;
         g.flows.fill(Flow::EMPTY);
         let refuses = |r: &FwRule| r.action != Verdict::Accept;
         g.track = inbound != Verdict::Accept || g.rules[..n].iter().any(|r| refuses(r) && r.hook != Hook::Egress);

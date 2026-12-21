@@ -33,7 +33,26 @@ name = "azos_abi"
 version = "1.0.0"
 
 [[package]]
+name = "azos_audit"
+version = "0.1.0"
+dependencies = [
+ "azos_rings",
+ "azos_seclog",
+]
+
+[[package]]
+name = "azos_bytepipe"
+version = "0.1.0"
+dependencies = [
+ "azos_rings",
+]
+
+[[package]]
 name = "azos_common"
+version = "0.1.0"
+
+[[package]]
+name = "azos_crng"
 version = "0.1.0"
 
 [[package]]
@@ -42,6 +61,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "azos_common",
+ "azos_crng",
  "chacha20",
  "chacha20poly1305",
  "ctr",
@@ -59,7 +79,29 @@ name = "azos_decision"
 version = "0.1.0"
 dependencies = [
  "azos_common",
+ "azos_crng",
  "azos_limits_core",
+ "azos_records",
+ "azos_seclog",
+]
+
+[[package]]
+name = "azos_decisions"
+version = "0.1.0"
+dependencies = [
+ "azos_audit",
+ "azos_decision",
+ "azos_idl",
+ "azos_seclog",
+]
+
+[[package]]
+name = "azos_devif"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_idl",
+ "azos_rings",
 ]
 
 [[package]]
@@ -80,10 +122,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_ktest"
+version = "0.1.0"
+
+[[package]]
+name = "azos_libsys"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_bytepipe",
+ "azos_crng",
+ "azos_devif",
+ "azos_idl",
+ "azos_ktest",
+ "azos_libsys_macros",
+ "azos_rings",
+]
+
+[[package]]
+name = "azos_libsys_macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
 name = "azos_limits_core"
 version = "0.1.0"
 dependencies = [
  "azos-config",
+]
+
+[[package]]
+name = "azos_records"
+version = "0.1.0"
+dependencies = [
+ "azos_limits_core",
+ "azos_rings",
+ "azos_seclog",
+]
+
+[[package]]
+name = "azos_rings"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
 ]
 
 [[package]]
@@ -93,7 +178,16 @@ dependencies = [
  "azos_abi",
  "azos_crypto",
  "azos_decision",
+ "azos_decisions",
  "azos_idl",
+ "azos_libsys",
+]
+
+[[package]]
+name = "azos_seclog"
+version = "0.1.0"
+dependencies = [
+ "azos_rings",
 ]
 
 [[package]]

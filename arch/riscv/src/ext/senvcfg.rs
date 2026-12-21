@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `senvcfg` (0x10A, privileged spec 1.12): what U-mode may do (Kconfig
-//! `RV_SENVCFG`). Cache-block ops (CBZE, CBCFE, CBIE), pointer masking
-//! (PMM), landing pads (LPE), shadow stack (SSE) and FIOM.
+//! `senvcfg` (0x10A, privileged spec 1.12) is what U-mode may do with the
+//! hart environment (Kconfig `RV_SENVCFG`): cache-block ops (CBZE, CBCFE,
+//! CBIE), pointer masking (PMM), landing pads (LPE), shadow stack (SSE),
+//! and FIOM.
 //!
-//! Reset is undefined, and `menvcfg` opens the cache-block ops to S-mode, so
-//! U-mode would otherwise inherit whatever reset left. Every hart writes
-//! [`USER_ENV`] (0: none of it; a ring-3 user of `cbo.zero` would set CBZE
-//! here) before ring 3 runs ([`init_this_hart`]).
+//! Reset leaves it undefined, and `menvcfg` opens the cache-block ops to
+//! S-mode, so U-mode would inherit whatever value reset left. Every hart
+//! writes [`USER_ENV`] before ring 3 runs ([`init_this_hart`]): 0, none of
+//! those bits. A ring-3 user of `cbo.zero` would set CBZE here instead.
 //!
-//! No device-tree token names the CSR. A hart before Priv 1.12 traps on it.
-//! The probe is one trap-safe read under a private `stvec` on the boot hart.
+//! No device-tree token names the CSR. A hart from before Priv 1.12 traps
+//! on the access. The probe is one trap-safe read on the boot hart, under
+//! a private `stvec`.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-/// The CSR number.
+/// Privileged spec 1.12. Harts from before that trap on the access.
 pub const SENVCFG: u16 = 0x10A;
 
 /// `senvcfg.CBZE` (bit 7): U-mode `cbo.zero`.
@@ -26,8 +28,7 @@ pub const CBIE_FLUSH: usize = 0b01 << 4;
 /// `senvcfg.FIOM` (bit 0): fence on I/O implies memory.
 pub const FIOM: usize = 1 << 0;
 
-/// The `senvcfg` every hart runs with: U-mode gets nothing (see the module
-/// doc).
+/// Installed on every hart. U-mode gets none of the environment bits.
 pub const USER_ENV: usize = 0;
 
 /// What [`init_this_hart`] writes: [`USER_ENV`]. Gate canary
@@ -37,12 +38,11 @@ pub const USER_ENV: usize = 0;
 /// canary shows the check can fail).
 const WRITTEN: usize = if cfg!(feature = "el0-state-canary") { CBZE | CBCFE | CBIE_FLUSH | FIOM } else { USER_ENV };
 
-/// The boot found the CSR ([`select`]).
 static PRESENT: AtomicBool = AtomicBool::new(false);
 
-/// Decide on the boot hart: the Kconfig policy allows it and the probe reads
-/// the CSR without a trap (run only then, so `n` executes nothing). Writes
-/// [`USER_ENV`] on this hart when present. Returns the decision.
+/// Boot hart only. The probe runs only when policy allows it, so `n` executes
+/// nothing. If the read does not trap, the CSR is present and this hart
+/// gets [`USER_ENV`].
 pub fn select(policy_allows: bool, probe: impl FnOnce() -> bool) -> bool {
     let present = policy_allows && probe();
     PRESENT.store(present, Ordering::Release);
@@ -56,8 +56,8 @@ pub fn available() -> bool {
     PRESENT.load(Ordering::Acquire)
 }
 
-/// Write [`USER_ENV`] to this hart's `senvcfg`; nothing where the boot found
-/// none. Every hart, before ring 3 runs on it.
+/// Call on every hart before ring 3 runs there. Writes [`USER_ENV`],
+/// or does nothing when the boot found no `senvcfg`.
 pub fn init_this_hart() {
     if available() {
         write(WRITTEN);
@@ -108,9 +108,10 @@ pub fn trap_probe() -> bool {
     }
 }
 
-// `azos_senvcfg_probe() -> a0` (1 read, 0 trapped). The `seed.rs` probe's
-// shape: sstatus.SIE cleared, a private stvec whose handler zeroes a0 and
-// resumes after the access, stvec and SIE restored. Clobbers t0-t3.
+// a0 is 1 when the `senvcfg` read completes, 0 when it traps. SIE is
+// cleared, a private `stvec` zeroes a0 and resumes after the access, then
+// `stvec` and SIE are restored. Same skeleton as the `seed.rs` probe.
+// Clobbers t0-t3.
 #[cfg(target_arch = "riscv64")]
 core::arch::global_asm!(
     ".pushsection .text.azos_senvcfg_probe, \"ax\"",

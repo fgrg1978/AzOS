@@ -1,21 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-//! Exported-symbol table and the registry of unimplemented symbols.
-//!
-//! The loader resolves undefined symbols against a table sorted by name.
-//! [`is_sorted_unique`] is checked in `const` context, so a mis-ordered or
-//! duplicate entry is a build error. [`Dummies::hit`] counts every call and
-//! logs each name once (every hit, once the registry is full).
+//! Symbol lookup requires bytewise name order and unique names. A const check rejects bad tables.
+//! Count every unimplemented call. Log once per recorded name and on every hit for names that do not fit.
 
 use crate::printk::Printk;
 
 /// One exported symbol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Symbol {
-    /// Linker name.
+    /// Linker name used to resolve an undefined module symbol.
     pub name: &'static str,
-    /// Address the loader patches in.
+    /// Address the loader writes into the module's relocations.
     pub addr: usize,
     /// `EXPORT_SYMBOL_GPL`: only a GPL-compatible module may bind it.
     pub gpl_only: bool,
@@ -24,13 +20,13 @@ pub struct Symbol {
 /// Why a symbol did not resolve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResolveError {
-    /// Not in the table.
+    /// The name is not in the table.
     Unknown,
-    /// GPL-only symbol requested by a non-GPL module.
+    /// A module without a GPL-compatible license requested a GPL-only export.
     GplOnly,
 }
 
-/// Byte-wise ordering of two names, usable in `const` context.
+/// Bytewise ordering shared by the const validator and run-time symbol lookup.
 pub const fn cmp_names(a: &str, b: &str) -> core::cmp::Ordering {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     let mut i = 0;
@@ -106,7 +102,7 @@ impl SymbolTable {
     }
 }
 
-/// Registry of calls to unimplemented symbols, remembering up to `N` distinct names.
+/// Remember up to `N` distinct names for per-name counts and log suppression.
 #[derive(Debug)]
 pub struct Dummies<const N: usize> {
     names: [Option<&'static str>; N],
@@ -151,7 +147,7 @@ impl<const N: usize> Dummies<N> {
         log_unimplemented(name, log);
     }
 
-    /// Total calls to unimplemented symbols (a gate asserts 0).
+    /// Count every unimplemented call, including names that overflow the registry. The gate requires zero.
     pub fn total(&self) -> u64 {
         self.total
     }
@@ -166,7 +162,7 @@ impl<const N: usize> Dummies<N> {
         self.names.iter().filter(|n| n.is_some()).count()
     }
 
-    /// Hits on names that did not fit the registry.
+    /// Count hits on names that could not be recorded because the registry was full.
     pub fn overflow(&self) -> u64 {
         self.overflow
     }

@@ -63,6 +63,8 @@ global_asm!(
     tf_tag = const core::mem::offset_of!(TrapFrame, regs),
     syscall_abi_canary = const cfg!(feature = "syscall-abi-canary") as u32,
     udf_lean_canary = const cfg!(feature = "udf-lean-canary") as u32,
+    sum_entry_canary = const cfg!(feature = "rv-sum-entry-canary") as u32,
+    sstatus_sum = const azos_arch::cpu::SSTATUS_SUM,
     syscall_abi_canary_a1 = const azos_abi::syscall_nr::SYSCALL_ABI_CANARY_A1,
     // Chain E commit 9: the IPC fast path's resume stub reads the task's
     // `reap_on_resume` (Kconfig IPC_FASTPATH_RESUME).
@@ -116,6 +118,8 @@ global_asm!(
     // The TLB root table (`TLB_MAX_HARTS`) is the same Kconfig `NR_CPUS` long.
     tlb_max_harts = const MAX_HARTS,
     ipc_resume_points = const azos_syscall::fastpath::RESUME as u32,
+    sstatus_sum = const azos_arch::cpu::SSTATUS_SUM,
+    sum_switch_canary = const cfg!(feature = "rv-sum-switch-canary") as u32,
 );
 #[cfg(target_arch = "riscv64")]
 #[cfg(feature = "rvv")]
@@ -144,10 +148,13 @@ global_asm!(
     // double-dispatch protection out of every rvv build, the K1's included.
     context_saving_off = const core::mem::offset_of!(azos_sched::task::Task, context_saving),
     // rvv_ctx_switch's VEC_STATES[] slot and its owner tag; TaskContext.tp
-    // is the hart id, not the task.
-    task_tid_off = const core::mem::offset_of!(azos_sched::task::Task, tid),
+    // is the hart id, not the task. The tid word is private to azos_sched,
+    // which asserts it sits right after the TaskContext.
+    task_tid_off = const core::mem::size_of::<azos_sched::task::TaskContext>(),
     task_slot_off = const core::mem::offset_of!(azos_sched::task::Task, stack_idx),
     ipc_resume_points = const azos_syscall::fastpath::RESUME as u32,
+    sstatus_sum = const azos_arch::cpu::SSTATUS_SUM,
+    sum_switch_canary = const cfg!(feature = "rv-sum-switch-canary") as u32,
     // The TLB root table (`TLB_MAX_HARTS`) is the same Kconfig `NR_CPUS` long.
     tlb_max_harts = const MAX_HARTS,
 );

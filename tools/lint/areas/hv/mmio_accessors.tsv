@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# tools/lint/mmio_accessors.py: the raw volatile accesses of the tree, per file:
+# <count><TAB><file><TAB><what they touch>. Edited by hand: memory, or a device
+# register the ISA crate or the EL2 monitor reaches itself; a driver's register
+# goes through azos_drvkit::Mmio instead.
+2	crates/core/hv/src/ring.rs	a guest-shared page
+10	crates/core/hyp-mon/src/arch/its.rs	GIC ITS registers and its tables: the EL2 monitor, its own image without azos_arch_api
+2	crates/core/hyp-mon/src/arch/keys.rs	a donated request page and the key root, in RAM
+3	crates/core/hyp-mon/src/arch/pt.rs	page table entries
+5	crates/core/hyp-mon/src/arch/s2.rs	stage-2 table entries
+15	crates/core/hyp-mon/src/arch/smmu.rs	SMMUv3 registers and its queues: the EL2 monitor, its own image without azos_arch_api
+2	userspace/services/vmmd/src/trap.rs	a guest-shared page

@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-suite replay of the inputs `tools/gate/fuzz.sh` replays: every file of
-//! `tests/fuzz/<crate>-fuzz/corpus/<target>` and `.../regressions/<target>`.
-//!
-//! A replay that finds no input is a failure, as in `fuzz.sh`: an empty
-//! directory (or a wrong path) would otherwise pass having run nothing.
 
 use std::path::{Path, PathBuf};
 
@@ -15,8 +10,7 @@ fn files_in(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// The inputs checked in for `target` of the fuzz crate `tests/fuzz/<fuzz_crate>-fuzz`,
-/// seen from a host-test crate at `manifest_dir` (`tests/host/<name>`).
+/// Inputs checked in for `target` of `tests/fuzz/<fuzz_crate>-fuzz`, from a host-test crate at `manifest_dir`.
 pub fn inputs(manifest_dir: &str, fuzz_crate: &str, target: &str) -> Vec<(PathBuf, Vec<u8>)> {
     let root = Path::new(manifest_dir).join("../../fuzz").join(format!("{fuzz_crate}-fuzz"));
     ["corpus", "regressions"]
@@ -29,8 +23,7 @@ pub fn inputs(manifest_dir: &str, fuzz_crate: &str, target: &str) -> Vec<(PathBu
         .collect()
 }
 
-/// Run `entry` over every input of `target`; returns how many there were.
-/// A panic names the input that caused it.
+/// Panics when there is no checked-in input: an empty directory or a wrong path would pass having run nothing.
 pub fn replay(manifest_dir: &str, fuzz_crate: &str, target: &str, mut entry: impl FnMut(&[u8])) -> usize {
     let all = inputs(manifest_dir, fuzz_crate, target);
     assert!(!all.is_empty(), "no checked-in input for {fuzz_crate}:{target}");

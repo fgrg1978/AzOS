@@ -283,7 +283,7 @@ impl<const N: usize, const SZ: usize, const C: usize> FramePool<N, SZ, C> {
 
     /// `None`: no buffers, Backpressure, every bounded attempt lost a race, or another producer
     /// holds a claim. The buffer is the caller's until commit or abort.
-    #[allow(clippy::mut_from_ref)]
+    #[allow(clippy::mut_from_ref, reason = "the claim is exclusive until commit or abort")]
     pub fn claim(&self) -> Option<&mut [u8]> {
         let active = self.active.load(Ordering::Acquire);
         if active == 0 {

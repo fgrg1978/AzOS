@@ -1,18 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The two trusted panels the compositor alone draws: the trusted-path banner
-//! and the "why was this refused" panel.
+//! Two panels only the compositor draws: the trusted-path banner, and why a
+//! request was refused.
 //!
-//! Both are XRGB8888 images the scene shows as overlays above every window
-//! (`windows.rs`). A client has no way to draw over them and no way to learn
-//! what they look like beyond what any screen shows, which is the point of the
-//! banner: it is what the system says when it saw the Secure Attention Key.
+//! Both are XRGB8888 overlays above every window (`windows.rs`). A client
+//! cannot paint over them, and cannot read their pixels back. The screen is
+//! the only copy. The banner is the system answering the Secure Attention Key.
 //!
-//! The panel's rows come from the decision server: the newest refusals, each as
-//! a header (id, rule, verdict, subject) and the alternative the rule rejected
-//! (`azos_decision::RULES`). Text is the console font (8x16, the framebuffer
-//! console's), included from `crates/drivers/fb/src/font.rs` as a module of the
-//! image (`crate::font`).
+//! Refusal rows come from the decision server, newest first. Each decision is
+//! a header (id, rule, verdict, subject) plus the alternative the rule rejected
+//! (`azos_decisions::RULES`). Glyphs are the 8x16 console font from
+//! `crates/drivers/fb/src/font.rs`, included as `crate::font`.
 
 use azos_decisions::{ProvenanceRecord, RULES, VERDICTS};
 use core::fmt::Write;
@@ -21,7 +19,7 @@ use crate::font::{self, CELL_H, CELL_W};
 
 /// Text columns of the refusal panel.
 pub const WHY_COLS: usize = 56;
-/// Text rows of the refusal panel (the title and three decisions of two rows).
+/// Text rows: the title, then three decisions of two rows each.
 pub const WHY_ROWS: usize = 7;
 /// Decisions the panel shows.
 pub const WHY_DECISIONS: usize = (WHY_ROWS - 1) / 2;
@@ -30,7 +28,7 @@ const PAD: usize = 8;
 
 /// Width of both panels, pixels.
 pub const PANEL_W: usize = WHY_COLS * CELL_W + 2 * PAD;
-/// Height of the banner: two text rows.
+/// Banner height: two text rows plus padding.
 pub const BANNER_H: usize = 2 * CELL_H + 2 * PAD;
 /// Height of the refusal panel.
 pub const WHY_H: usize = WHY_ROWS * CELL_H + 2 * PAD;
@@ -83,8 +81,8 @@ impl Canvas<'_> {
         }
     }
 
-    /// `s` at text cell (`col`, `row`) inside the padding; characters past the
-    /// image are cut.
+    /// `s` at text cell (`col`, `row`), inside the padding. Cells past the
+    /// image are dropped.
     fn text(&mut self, col: usize, row: usize, s: &[u8], rgb: u32) {
         for (i, &c) in s.iter().enumerate() {
             let g = font::glyph(c);
@@ -136,7 +134,7 @@ impl Write for Row {
     }
 }
 
-/// The rows of the refusal panel under its title.
+/// Refusal-panel rows under the title.
 pub struct Why {
     rows: [Row; WHY_ROWS - 1],
     n: usize,
@@ -159,15 +157,15 @@ impl Why {
         Some(r)
     }
 
-    /// A plain line (no decision to show).
+    /// A plain line, when there is no decision to show.
     pub fn note(&mut self, s: &str) {
         if let Some(r) = self.next() {
             let _ = r.write_str(s);
         }
     }
 
-    /// One decision as two rows: who decided what about whom, and the
-    /// alternative the rule rejected. `false` when the panel is full.
+    /// One decision as two rows: the verdict, then the alternative the rule
+    /// rejected. `false` when the panel is full.
     pub fn decision(&mut self, rec: &ProvenanceRecord) -> bool {
         if self.n + 2 > self.rows.len() {
             return false;
@@ -197,9 +195,8 @@ impl Default for Why {
     }
 }
 
-/// Draw the trusted-path banner into `px` (`PANEL_W` x `BANNER_H`, XRGB8888):
-/// `chords` is the count of Secure Attention Key chords, `ms` how long the focus
-/// is held back.
+/// Draw the trusted-path banner into `px` (`PANEL_W` by `BANNER_H`, XRGB8888).
+/// `chords` counts Secure Attention Key chords. `ms` is how long focus is held back.
 pub fn render_banner(px: &mut [u8], chords: u32, ms: u32) {
     let mut c = Canvas { px, w: PANEL_W, h: BANNER_H };
     c.fill(BANNER_BG);
@@ -219,7 +216,7 @@ pub fn render_why(px: &mut [u8], why: &Why) {
     c.frame(1, DIM);
     c.text(0, 0, b"Why was this refused? (newest refusals, decisd)", TITLE);
     for (i, r) in why.rows().iter().enumerate() {
-        // The second row of a decision is the dimmer one.
+        // Indented rows are the decision's second line, drawn dim.
         let dim = r.as_bytes().starts_with(b"  ");
         c.text(0, 1 + i, r.as_bytes(), if dim { DIM } else { TEXT });
     }

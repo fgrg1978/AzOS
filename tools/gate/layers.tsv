@@ -1,0 +1,11 @@
+# Which plan layers are open. A skip_allow.tsv entry whose expiry is `layer:Ln` holds while Ln is `closed`: the gate does
+# not start those rows (ci_layer_skips). When Ln opens, set it to `open`: the entries expire and every such row runs and must pass.
+# `python3 tools/gate/gate_rows.py --layer-audit Ln` lists what opening Ln turns back on. Columns, tab separated: layer, open|closed.
+L0	open
+L0.5	open
+L1	closed
+L2	closed
+L3	closed
+L4	closed
+L5	closed
+L6	closed

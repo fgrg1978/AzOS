@@ -1553,13 +1553,44 @@ mod tests {
     }
 
     #[test]
-    fn x86_unanswered_calls_are_enosys_under_their_own_number() {
+    fn x86_gaps_use_generic_dispatch() {
         let r = rt();
-        // lseek is 8 here (62 is kill in the asm-generic table and lseek's number there):
-        // x86-64 translates none of the calls this front closes yet.
-        assert_eq!(xcall(&r, xnr::LSEEK, [3, 0, 0, 0, 0, 0]), -le::ENOSYS);
+        let path = c("/fat/HELLO.ELF");
+        let fd = call(&r, nr::OPENAT, [lx::AT_FDCWD, p(&path), 0, 0, 0, 0]);
+        assert!(fd >= 3);
+        for (x86_nr, generic, args, expected) in [
+            (8, nr::LSEEK, [fd as u64, 4, 0, 0, 0, 0], 4),
+            (10, nr::MPROTECT, [0x4000_0000, 4096, 1, 0, 0, 0], 0),
+            (59, nr::EXECVE, [0; 6], -le::EFAULT),
+            (62, nr::KILL, [42, 0, 0, 0, 0, 0], 0),
+            (200, nr::TKILL, [42, 0, 0, 0, 0, 0], 0),
+            (202, nr::FUTEX, [0x1000, lx::futex::FUTEX_WAKE, 1, 0, 0, 0], 1),
+            (234, nr::TGKILL, [42, 42, 0, 0, 0, 0], 0),
+        ] {
+            assert_eq!(call(&r, generic, args), expected, "generic syscall {generic}");
+            assert_eq!(xcall(&r, x86_nr, args), -le::ENOSYS, "x86-64 syscall {x86_nr}");
+            let model = r.native().0.borrow();
+            let console = String::from_utf8_lossy(&model.console);
+            assert!(console.contains(&format!("syscall {x86_nr} not answered")), "{console}");
+        }
+    }
+
+    #[test]
+    fn x86_refuses_sigreturn_and_1000() {
+        let r = rt();
+        assert_eq!(xcall(&r, 15, [0; 6]), -le::ENOSYS);
+        assert_eq!(xcall(&r, 1000, [0; 6]), -le::ENOSYS);
         let console = String::from_utf8(r.native().0.borrow().console.clone()).unwrap();
-        assert!(console.contains("syscall 8 not answered"), "{console}");
+        for n in [15, 1000] {
+            assert!(console.contains(&format!("syscall {n} not answered")), "{console}");
+        }
+
+        // The generic dispatcher terminates on an invalid frame.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            call(&r, nr::RT_SIGRETURN, [0; 6])
+        }));
+        assert!(res.is_err());
+        assert_eq!(r.native().0.borrow().exited, Some(128 + 11));
     }
 
     /// `arch_prctl(ARCH_SET_FS)` resumes the program on a thread started with

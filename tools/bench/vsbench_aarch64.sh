@@ -136,7 +136,7 @@ VSBENCH_SMP="${VSBENCH_SMP:-1}"
 # VSBENCH_ICOUNT=0 (front memobj-multihart): no -icount, so each vCPU runs on
 # its own host thread. For the `scale` lanes at VSBENCH_SMP=4: under -icount
 # QEMU runs every vCPU on one host thread in turn, so no two harts ever run at
-# once (see `scale_lanes` in userspace/bench/vsbench/src/main.rs).
+# once (see `scale_lanes` in userspace/bench/vsbench/src/scale.rs).
 VSBENCH_ICOUNT="${VSBENCH_ICOUNT:-1}"
 ICOUNT_ARGS="-icount shift=0,sleep=off"
 [ "$VSBENCH_ICOUNT" = "1" ] || ICOUNT_ARGS=""
@@ -383,7 +383,7 @@ tcp_net_args() { # tcp_net_args <pcap>
 if [ "$VSBENCH_TCP" = "1" ] && { [ -z "$VSBENCH_LANES" ] || printf ',%s,' "$VSBENCH_LANES" | grep -q ',tcp,'; }; then
     KP_ELF="$BENCH_TARGET/azos-aarch64-product/$A_TRIPLE/release/kernel"
     KP_IMG="$BENCH_TARGET/azos-aarch64-product/kernel.img"
-    ( cd "$REPO_ROOT" && args="$(python3 tools/build/kconfig_to_cargo.py --out "$A_CONFIG.product.sel" "$A_CONFIG")" \
+    ( cd "$REPO_ROOT" && args="$(python3 tools/build/kconfig_to_cargo.py --select vsbench-row --out "$A_CONFIG.product.sel" "$A_CONFIG")" \
         && env -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS \
         KCONFIG_CONFIG="$A_CONFIG.product.sel" \
         CARGO_TARGET_DIR="$BENCH_TARGET/azos-aarch64-product" \
@@ -555,7 +555,7 @@ if [ "$TCP_RAN" = 1 ]; then
             rc=1
         fi
     fi
-    echo "  vsbench TCP bulk, 4096 KiB each way to a host peer over -netdev user, the product kernel,"
+    echo "  vsbench TCP bulk, 4096 KiB each way to a host peer over -netdev user, the product kernel with vsbench-row,"
     echo "  under $TCP_ICOUNT_ARGS, -smp $VSBENCH_TCP_SMP. Not bit-exact (the host runs beside the guest)."
     cat "$WORK/tcp-azos.rows" "$WORK/tcp-linux.rows" | sort -s -k1,1 | sed 's/^/    /'
     sed 's/^/vsbench-tcp: /' "$WORK/tcp-azos.rows" "$WORK/tcp-linux.rows"

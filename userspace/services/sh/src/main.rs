@@ -1,34 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `SH.ELF`: the AzOS user shell.
+//! `SH.ELF`, the AzOS user shell. It runs in ring 3 and holds no hardware authority.
+//! It never reads the console. `TERMD.ELF` owns input, line editing, echo, and
+//! history, and serves a `Terminal` on `endpoint.term`. This process is a client
+//! of that object and holds `WRITE` on it.
 //!
-//! A ring-3 program with no hardware authority. It does not read the console:
-//! it is a client of the `Terminal` object (`userspace/lib/term`) that
-//! `TERMD.ELF` serves over the `endpoint.term` endpoint its row holds
-//! `WRITE` on. The terminal server owns console input and does the line
-//! editing, echo and history; the shell asks it for a line, and for typed
-//! events while a job runs. It parses the line (`parse.rs`), and runs each
-//! command as a child with `SYS_SPAWN_EX` under the child's OWN seccomp
-//! profile and topology row: the shell can start only the images its row
-//! holds a `Cap<Launch>` for, and lends them nothing but the descriptors it
-//! moves to them and the pipe ends it shares with them (a pipe is a byte ring
-//! in a shared region, `azos_libsys::pipe`; the stage gets the region in the
-//! move list, the end named by its fd). `^C` reaches the shell as a typed
-//! `Interrupt` event naming the foreground job; the shell asks the job to
-//! stop (`SYS_STOP`, then force after 300 ms or a second `^C`).
+//! Each command is its own child (`SYS_SPAWN_EX`), with its own seccomp profile
+//! and topology row. The shell can start only images its row holds a `Cap<Launch>`
+//! for, and it lends only descriptors and pipe ends it moves or shares. `^C`
+//! arrives as an `Interrupt` naming the foreground job. The shell asks that job
+//! to stop (`SYS_STOP`) and forces it after 300 ms, or on a second `^C`.
 //!
-//! Every syscall goes through `sys::name(..)`, so `tests/host/seccomp-tests`
-//! derives this image's exact profile from these sources.
+//! Syscalls are written `sys::name(..)`, which is how `tests/host/seccomp-tests`
+//! derives this image's profile from these sources.
 
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 mod ident;
 mod jail;
 mod parse;
 mod path;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The shell shares its spawn-request builder with other launchers")]
 mod req;
 
 use azos_idl as idl;
@@ -43,39 +41,32 @@ use parse::{parse, Pipeline, Redir, Vars};
 use req::{Lend, ReqBuilder};
 use sys::Role;
 
-/// The prompt. Distinct from the kernel recovery console's `<preset>> `.
+/// Prompt text. Distinct from the kernel recovery console's `<preset>> `.
 const PROMPT: &[u8] = b"azos$ ";
-/// Environment strings kept, and their bytes.
+/// Environment strings kept, and the bytes those strings share.
 const ENV_MAX: usize = 16;
 const ENV_BYTES: usize = 1024;
-/// Background jobs remembered.
+/// Background jobs the shell still tracks.
 const JOBS: usize = 8;
-/// How long a stop request has before `^C` forces the job, in ms.
+/// Milliseconds a stop request gets before `^C` forces the job.
 const GRACE_MS: u64 = 300;
-/// The terminal is polled this often while a foreground job runs: from the
-/// first to the last, doubling. A blocked call to the terminal server does
-/// not wake when a child exits, so the shell asks with a timeout and looks
-/// at its jobs in between.
+/// Foreground poll interval. The wait doubles from the smaller bound to the larger.
+/// A call blocked in the terminal server does not wake when a child exits,
+/// so the shell times out and looks at its jobs between polls.
 const POLL_MIN_MS: u32 = 1;
 const POLL_MAX_MS: u32 = 32;
-/// The same, at the prompt, while background jobs exist.
+/// Poll interval at the prompt while a background job is still alive.
 const BG_POLL_MS: u32 = 100;
-/// At the prompt with no job, the shell still polls now and then for what it
-/// adopted: it is a child subreaper, and an orphan of a finished job can exit
-/// while the shell waits for a line (a blocked call to the terminal server
-/// does not wake on a child's exit). `ORPHAN_POLLS` polls `ORPHAN_POLL_MS`
-/// apart per prompt, then it waits for a line without waking. An orphan that
-/// outlives that is reaped, and reported, at the next prompt that polls or at
-/// the next job.
+/// Idle-prompt poll. This shell is a child subreaper, so it adopts orphans, and a
+/// blocked terminal call does not wake when a child exits. An orphan still around
+/// after `ORPHAN_POLLS` polls is reaped and reported on the next poll, or at the next job.
 const ORPHAN_POLL_MS: u32 = 250;
 const ORPHAN_POLLS: u32 = 40;
-/// How long the shell waits for the terminal server to take its first call
-/// (the server starts after the shell and claims its endpoint then).
+/// How long to wait for the terminal server's first answer. It starts after the
+/// shell and only then claims its endpoint.
 const CONNECT_MS: u64 = 20_000;
 
 
-
-// ── Output ──────────────────────────────────────────────────────────────────
 
 fn out(b: &[u8]) {
     let _ = sys::console_write(sys::STDOUT, b);
@@ -101,9 +92,9 @@ fn out_num(v: i64) {
     out(&d[i..]);
 }
 
-/// How a job ended, as `$?` and the job lines read it: an exit is its code;
-/// anything else names itself (`forced operator`, `stopped supervisor`,
-/// `fault segv`, `breach`, `limit pages`).
+/// Text for `$?` and the job lines. A normal exit is the code. Anything else
+/// names itself (`forced operator`, `stopped supervisor`, `fault segv`,
+/// `breach`, `limit pages`).
 fn fmt_status(code: i32, buf: &mut [u8; 21]) -> usize {
     use azos_abi::exit_note::{ExitNote, FaultKind};
     let mut put = |parts: &[&[u8]]| {
@@ -143,8 +134,8 @@ fn fmt_status(code: i32, buf: &mut [u8; 21]) -> usize {
     }
 }
 
-/// The code `exit` with no argument ends the shell with: the last job's exit
-/// code, or 1 when it did not exit.
+/// Status `exit` uses with no argument: the last job's exit code, or 1 when
+/// that job did not exit.
 fn exit_code_of(code: i32) -> i32 {
     match azos_abi::exit_note::ExitNote::from_code(code) {
         azos_abi::exit_note::ExitNote::Exited(c) => i32::from(c),
@@ -182,7 +173,7 @@ fn err_line(what: &[u8], why: &[u8]) {
     out(b"\n");
 }
 
-/// Where a builtin's standard output goes.
+/// Where a builtin's standard output is written.
 #[derive(Clone, Copy)]
 enum Sink<'f> {
     Console,
@@ -199,8 +190,6 @@ impl Sink<'_> {
         }
     }
 }
-
-// ── The environment ─────────────────────────────────────────────────────────
 
 struct Env {
     buf: [u8; ENV_BYTES],
@@ -258,7 +247,7 @@ impl Env {
     }
 }
 
-/// The variables a line expands: the environment, and `$?`.
+/// Bindings `$VAR` expands: the environment, and `$?`.
 struct Scope<'a> {
     env: &'a Env,
     status: &'a [u8],
@@ -270,22 +259,20 @@ impl Vars for Scope<'_> {
     }
 }
 
-// ── Jobs ────────────────────────────────────────────────────────────────────
-
 #[derive(Clone, Copy)]
 struct Job {
     used: bool,
-    /// The job's id for the terminal: the focus it is given, and the badge of
-    /// the terminal it is lent.
+    /// Terminal id for this job: the focus it is given, and the badge on the
+    /// terminal lent to it.
     id: u32,
-    /// The kernel's name of each stage, for `jobs` and the job line.
+    /// Kernel name of each stage. Printed by `jobs` and by the job line.
     tids: [u32; parse::MAX_STAGES],
-    /// The Domain handle of each stage, which the stop and the wait take; 0
-    /// once the stage is reaped and the handle closed.
+    /// Domain handle passed to stop and to wait. 0 after the stage is reaped and
+    /// the handle is closed.
     doms: [u32; parse::MAX_STAGES],
     done: [bool; parse::MAX_STAGES],
     n: usize,
-    /// The last stage's exit note, once it is reaped.
+    /// Exit note of the last stage, recorded once that stage is reaped.
     status: i32,
 }
 
@@ -305,7 +292,7 @@ impl Job {
         self.done[..self.n].iter().all(|&d| d)
     }
 
-    /// Reap whatever of this job has exited. Returns whether anything did.
+    /// Reap stages of this job that have exited. `true` when any did.
     fn reap(&mut self) -> bool {
         let mut any = false;
         for i in 0..self.n {
@@ -318,7 +305,7 @@ impl Job {
             };
             let st = match sys::domain::wait(dom, 0) {
                 Ok(note) => note.code(),
-                // NotHeld: already gone (reaped elsewhere); count it done.
+                // NotHeld: already reaped somewhere else. Count the stage done.
                 Err(sys::call_error::WaitError::NotHeld) => 127,
                 Err(_) => continue,
             };
@@ -345,11 +332,9 @@ impl Job {
     }
 }
 
-// ── The shell ───────────────────────────────────────────────────────────────
-
 struct Shell {
-    /// The root `Cap<Dir>` the row grants, which every redirection and `cat` is
-    /// opened beneath; `None` when the row grants none (then nothing opens).
+    /// Root `Cap<Dir>` the row granted. Redirections and `cat` open beneath it.
+    /// `None` when the row granted nothing, in which case nothing opens.
     root: Option<sys::CapRef<'static, sys::targets::Dir>>,
     env: Env,
     cwd: [u8; path::PATH_MAX],
@@ -357,18 +342,18 @@ struct Shell {
     status: i32,
     jobs: [Job; JOBS],
     line: Pipeline,
-    /// The terminal: the `Terminal` object over the endpoint the name server
-    /// lends, asked for again when the lease lapses.
+    /// `Terminal` on the endpoint the name server lends. Looked up again when the
+    /// lease lapses.
     term: TerminalClient<Renewing<SysCall>>,
-    /// The id the next job gets (never 0, the shell's own focus).
+    /// Id the next job receives. Never 0, which is the shell's own focus.
     next_job: u32,
-    /// The line the terminal delivered last.
+    /// Last line the terminal delivered.
     text: [u8; LINE_MAX],
     text_len: usize,
 }
 
-/// The transport of the `Terminal` client: the v2 call through the
-/// `Cap<Endpoint>` `endpoint.term`.
+/// Transport for the `Terminal` client: a v2 call on the `Cap<Endpoint>`
+/// `endpoint.term`.
 struct Ep(u32);
 
 impl Transport for Ep {
@@ -377,12 +362,12 @@ impl Transport for Ep {
     }
 }
 
-/// The v2 call and the close of a handle, for [`Renewing`].
+/// v2 call and handle close, for [`Renewing`].
 struct SysCall;
 
 impl Call for SysCall {
     fn call(&self, handle: u32, msg: &mut MsgDesc) -> isize {
-        call_word(handle, msg)
+        sys::ipc::call_word(handle, msg).map_or_else(|e| e.word(), |()| 0)
     }
 
     fn close(&self, handle: u32) {
@@ -390,11 +375,10 @@ impl Call for SysCall {
     }
 }
 
-/// The `Cap<Endpoint>` this row holds: its call right on `endpoint.names`,
-/// which the kernel gives a row that has `imports` (stamped with the row's
-/// identity), and the only endpoint it holds at start. Ring 3 has no by-name
-/// lookup, so scan the pool indexes; everything else the shell reaches, it
-/// asks the name server for.
+/// This row's call right on `endpoint.names`. The kernel gives it to a row that
+/// has `imports`, stamped with the row's identity, and it is the only endpoint
+/// present at start. Ring 3 has no by-name lookup, so the pool indexes are
+/// scanned. Later endpoints come from the name server.
 fn find_names_endpoint() -> Option<u32> {
     (0..16u32).find_map(|i| {
         let h = sys::cap_lookup(sys::ty::ENDPOINT.raw(), i);
@@ -402,18 +386,17 @@ fn find_names_endpoint() -> Option<u32> {
     })
 }
 
-/// What asking the name server for the terminal came to.
+/// What the name server said about the terminal.
 enum Lookup {
-    /// The call right on the terminal server, lent (derived, call-only).
+    /// Derived, call-only right on the terminal server.
     Lent(u32),
-    /// The name server answered and lent nothing: the row's `imports` do not
-    /// allow the name, or the server does not hold it. Final.
+    /// The name server answered and lent nothing. The row's `imports` omit the
+    /// name, or the server does not hold it. Do not retry.
     Refused,
-    /// The name server did not answer (not serving yet).
+    /// No answer. The name server may not be serving yet.
     Unreachable,
 }
 
-/// Ask the name server (`names`, from [`find_names_endpoint`]) for `term`.
 fn lookup_terminal(names: u32) -> Lookup {
     let Some(name) = azos_names::pack_name(b"term") else { return Lookup::Refused };
     match NamesClient::new(Ep(names)).lookup(name) {
@@ -431,16 +414,14 @@ impl Shell {
         path::join(self.cwd(), p, buf).ok()
     }
 
-    /// The terminal server is gone (its call failed): nothing to read. Exit
-    /// non-zero, so the supervisor restarts the shell, which reconnects to the
-    /// restarted server (an exit 0 would leave a console held by a server
-    /// with no client).
+    /// The terminal call failed, so there is nothing left to read. Exit non-zero
+    /// and the supervisor restarts the shell against the new server. Exit 0 would
+    /// leave a console whose server has no client.
     fn terminal_gone(&mut self) -> ! {
         out(b"sh: the terminal server is gone\n");
         sys::exit(1)
     }
 
-    /// The next terminal event, waiting at most `ms`.
     fn next_event(&mut self, ms: u32) -> Event {
         match self.term.read_event(ms) {
             Ok(w) => unpack_event(&w).unwrap_or(Event::new(Kind::Timeout)),
@@ -448,16 +429,16 @@ impl Shell {
         }
     }
 
-    /// End the session: tell the terminal server the status, then exit. A
-    /// failing shell (`exit 1`) fails the session, so the supervisor restarts
-    /// the server with it; `exit 0` gives the console back to the kernel.
+    /// Tell the terminal the status, then exit. `exit 1` fails the session, so
+    /// the supervisor restarts the server with the shell. `exit 0` hands the
+    /// console back to the kernel.
     fn quit(&mut self, code: i32) -> ! {
         let _ = self.term.hangup(code);
         sys::exit(code)
     }
 
-    /// The rest of a line the terminal delivered: `first` is the event, whose
-    /// inline bytes come first and `line_chunk` gives the others.
+    /// Finish a line the terminal already started. `first` holds the inline
+    /// bytes; `line_chunk` supplies the rest.
     fn line_of(&mut self, first: &Event, buf: &mut [u8; LINE_MAX]) -> usize {
         let total = (first.len as usize).min(LINE_MAX);
         let inline = first.inline();
@@ -478,7 +459,7 @@ impl Shell {
         got
     }
 
-    /// History line `back` (0 = newest) of the terminal, or `None`.
+    /// History entry `back`, counting the newest as 0. `None` when there is none.
     fn history_line(&mut self, back: u32, buf: &mut [u8; LINE_MAX]) -> Option<usize> {
         let mut got = 0usize;
         let mut total = LINE_MAX;
@@ -502,7 +483,7 @@ impl Shell {
         }
     }
 
-    /// Read one line. `None` at end of input (`^D` on an empty line).
+    /// One line from the terminal. `None` at end of input (`^D` on an empty line).
     fn read_line(&mut self) -> Option<()> {
         let _ = self.term.begin_line();
         let mut orphan_polls = ORPHAN_POLLS;
@@ -523,7 +504,7 @@ impl Shell {
                     self.text_len = n;
                     return Some(());
                 }
-                // The terminal showed `^C` and cleared the line.
+                // The terminal already drew `^C` and cleared the line.
                 Kind::Interrupt => {
                     self.status = 130;
                     let _ = self.term.begin_line();
@@ -542,7 +523,7 @@ impl Shell {
         }
     }
 
-    /// Reap finished background jobs and say which. Returns whether any.
+    /// Reap background jobs that have finished, and print each. `true` when one did.
     fn reap_background(&mut self) -> bool {
         let mut said = false;
         for (j, job) in self.jobs.iter_mut().enumerate() {
@@ -561,9 +542,9 @@ impl Shell {
                 said = true;
             }
         }
-        // A child nobody waits for (a job given up on, or an
-        // orphan of a job, which this shell adopts as a child subreaper):
-        // reap it so its notice does not wake every later wait, and say so.
+        // A child nobody is waiting on: a job we gave up, or an orphan this
+        // subreaper adopted. Reap it so the notice does not wake every later
+        // wait, and print a line.
         while let Ok((t, st)) = sys::domain::reap_any(0) {
             if !said {
                 out(b"\n");
@@ -605,11 +586,9 @@ impl Shell {
         self.status = self.run_pipeline();
     }
 
-    // ── Builtins ────────────────────────────────────────────────────────────
-
-    /// Open a redirection target, or a file `cat` reads, beneath the root
-    /// directory: `p` is resolved against the working directory and the open is
-    /// `NODE_OPENAT` on that name without its leading `/`.
+    /// Open a redirection, or a file `cat` reads, under the root directory.
+    /// `p` is resolved against the working directory, then `NODE_OPENAT` uses
+    /// that path with the leading `/` removed.
     fn open_redirect(&self, p: &[u8], write: bool, append: bool) -> Result<sys::Cap<sys::targets::File>, FsError> {
         let mut abs = [0u8; path::PATH_MAX + 1];
         let mut tmp = [0u8; path::PATH_MAX];
@@ -741,7 +720,7 @@ impl Shell {
                 0
             }
             b"history" => {
-                // The terminal keeps it; ask for it oldest first.
+                // The terminal stores newest first. Collect the lines, then print oldest first.
                 let mut buf = [0u8; LINE_MAX];
                 let mut n = 0u32;
                 while n < 64 && self.history_line(n, &mut buf).is_some() {
@@ -879,8 +858,8 @@ impl Shell {
         }
     }
 
-    /// The Domain handle of the stage of a live job whose TID is `tid`: the
-    /// shell can stop only what it spawned and has not reaped.
+    /// Domain handle of the live stage whose TID is `tid`. The shell can stop
+    /// only a process it spawned and has not reaped.
     fn domain_of(&self, tid: u32) -> Option<u32> {
         self.jobs.iter().filter(|j| j.used).find_map(|j| {
             (0..j.n).find(|&i| !j.done[i] && j.tids[i] == tid).map(|i| j.doms[i]).filter(|&d| d != 0)
@@ -926,8 +905,6 @@ impl Shell {
         st
     }
 
-    // ── Running programs ───────────────────────────────────────────────────
-
     fn resolve(&self, name: &[u8], out_path: &mut [u8; path::PATH_MAX]) -> Result<usize, path::PathError> {
         let pv: &[u8] = self.env.get(b"PATH").unwrap_or(path::DEFAULT_PATH);
         let mut pvb = [0u8; 128];
@@ -937,10 +914,8 @@ impl Shell {
         path::resolve(name, self.cwd(), &pvb[..pl], &mut exists, out_path)
     }
 
-    /// Spawn every stage, connected by pipes; wait for a foreground job.
-    /// A fresh job id.
-    /// The subdirectory `dir` (resolved against the working directory) of the
-    /// shell's root, as a `Cap<Dir>` with `rights`.
+    /// `dir`, resolved against the working directory, taken from the shell's
+    /// root as a `Cap<Dir>` carrying `rights`.
     fn mint_jail(&self, dir: &[u8], rights: sys::CapPerms) -> Result<sys::Cap<sys::targets::Dir>, FsError> {
         let mut abs = [0u8; path::PATH_MAX + 1];
         let mut tmp = [0u8; path::PATH_MAX];
@@ -963,13 +938,12 @@ impl Shell {
         let mut tids = [0u32; parse::MAX_STAGES];
         let mut doms = [0u32; parse::MAX_STAGES];
         let mut spawned = 0usize;
-        // The read end (a pipe token) the next stage takes as fd 0.
         let mut prev_read: Option<u32> = None;
         let mut failure = 0i32;
         for s in 0..n {
             let c = self.line.cmds[s];
-            // `jail [-w] DIR command`: the command runs with the minted
-            // directory as its root (`Role::Dir`).
+            // `jail [-w] DIR command` runs with the minted directory as its root
+            // (`Role::Dir`).
             let mut words = [&b""[..]; parse::MAX_ARGS];
             let nwords = c.argc.min(words.len());
             for (i, w) in words.iter_mut().enumerate().take(nwords) {
@@ -998,7 +972,6 @@ impl Shell {
                 }
             }
             let name = self.line.arg(s, skip);
-            // The image and its argv[0].
             let mut image = [0u8; path::PATH_MAX + 1];
             let il;
             if let Some(img) = path::applet_image(name) {
@@ -1038,19 +1011,18 @@ impl Shell {
             for kv in self.env.entries() {
                 let _ = rb.env(kv);
             }
-            // A jailed command starts at its root; the shell's place names
-            // nothing there.
+            // A jailed command starts at `/`. The shell's directory is not a name
+            // inside that root.
             rb.cwd(if jailed.is_some() { b"/" } else { self.cwd() });
             if let Some(d) = &jailed {
                 rb.role(Role::Dir, Lend::Handle(d.raw()));
             }
 
-            // `In`: the previous stage's pipe, `< f`, or nothing.
             let mut opened: [Option<u32>; 3] = [None; 3];
-            // The pipe ends this stage is given (shared with it, not moved:
-            // the kernel counts them for the child in the spawn, the shell
-            // keeps its own and closes them once the child runs) and what
-            // `Out` names, for `2>&1`.
+            // Pipe ends this stage shares. They are not moved. The kernel counts
+            // them for the child at spawn; we keep ours and close them once the
+            // child is running.
+            // `stdout_h` is what `Out` names, so `2>&1` can reuse it.
             let mut shared_in: Option<u32> = None;
             let mut shared_out: Option<u32> = None;
             let mut stdout_h: Option<u32> = None;
@@ -1083,7 +1055,6 @@ impl Shell {
                     }
                 }
             }
-            // `Out`: the next stage's pipe, `> f`, or the console.
             let mut next_read = None;
             if s + 1 < n {
                 let ends = match sys::pipe::create() {
@@ -1146,7 +1117,6 @@ impl Shell {
             } else {
                 rb.console();
             }
-            // `Log`: `2>&1`, `2> f`, or the console.
             match c.stderr {
                 Redir::ToStdout => {
                     match stdout_h {
@@ -1174,16 +1144,16 @@ impl Shell {
                 }
             }
 
-            // The first stage of a foreground job with no input
-            // redirection reads the terminal: the console is lent to it (the
-            // kernel does so only for a Linux image) until it exits.
+            // Foreground, first stage, no `<`: it reads the terminal. The console
+            // stays lent until the stage exits, and the kernel only does that
+            // lend for a Linux image.
             let console_in = !self.line.background && spawned == 0 && c.stdin.is_none();
-            // And a native one is offered a terminal of its own as `In`: a
-            // call right badged with the job, which the kernel moves only into
-            // a row that receives `term` (any other starts without `In`,
-            // and the shell's copy dies with the lend). The focus is the
-            // job's before it runs, so its first call is answered; when the
-            // focus comes back the terminal server revokes it wherever it is.
+            // A native stage is offered its own terminal as `In`: a call right
+            // badged with the job. The kernel moves that right only into a row
+            // that receives `term`. Any other row starts with no `In`, and our
+            // copy dies with the lend. Focus moves to the job before it runs,
+            // so the first call is answered. When focus returns, the terminal
+            // server revokes the right wherever it landed.
             if console_in {
                 if let Some(t) = self.term.lend_job(id).ok().and_then(|l| l.get()) {
                     rb.role(Role::In, Lend::Terminal(t.raw()));
@@ -1197,9 +1167,9 @@ impl Shell {
                 Ok(launch) => sys::spawn_ex(launch, &image[..il + 1], Some(&mut r)),
                 Err(e) => e.word(),
             };
-            // On success the directory is the child's: this shell's handle is
-            // stale, and a drop would close a stale word. A refused spawn
-            // leaves it ours, and the drop closes it.
+            // On success the directory belongs to the child. Our handle is stale,
+            // and dropping it would close a stale word. A refused spawn leaves
+            // the directory ours, so the drop closes it.
             if tid > 0 {
                 if let Some(d) = jailed.take() {
                     let _ = d.into_raw();
@@ -1211,8 +1181,8 @@ impl Shell {
                     r if r == -(sys::Status::Denied as isize) => 126,
                     _ => 127,
                 };
-                // Nothing moved: the files are still ours, and so are the pipe
-                // ends (a refused spawn counted none for the child).
+                // Nothing moved. The files and pipe ends are still ours. A refused
+                // spawn counted no pipe ends for the child.
                 for h in opened.iter().flatten() {
                     let _ = sys::close_typed(*h);
                 }
@@ -1224,8 +1194,8 @@ impl Shell {
                 }
                 break;
             }
-            // The child holds its ends; this shell's own are done with (a
-            // writer end kept here would hold the next stage's input open).
+            // The child has its ends. Close ours. A write end left here would
+            // hold the next stage's input open.
             for t in [shared_in, shared_out].into_iter().flatten() {
                 let _ = sys::pipe::close(t);
             }
@@ -1244,7 +1214,7 @@ impl Shell {
         job.tids = tids;
         job.doms = doms;
         if failure != 0 {
-            // Stop what did start: its peers are not coming.
+            // Stop the stages that did start. The ones after them are not coming.
             job.stop(true);
             let _ = self.wait_job_inline(&mut job);
             return failure;
@@ -1280,10 +1250,9 @@ impl Shell {
         st
     }
 
-    /// Wait for `job`, with the terminal's focus on it: `^C` arrives as an
-    /// `Interrupt` event for the job and asks it to stop, then forces it
-    /// after the grace or a second `^C`. Other typing is the terminal's to
-    /// hold for the next prompt (type-ahead).
+    /// Wait while this job holds the terminal focus. `^C` arrives as an
+    /// `Interrupt` for it: ask it to stop, then force it after the grace or a
+    /// second `^C`. Other keystrokes stay with the terminal as type-ahead.
     fn wait_job_inline(&mut self, job: &mut Job) -> i32 {
         let mut asked_at: Option<u64> = None;
         let mut forced = false;
@@ -1297,7 +1266,6 @@ impl Shell {
             let ev = self.next_event(poll);
             match ev.kind {
                 Kind::Interrupt => {
-                    // The terminal has shown `^C`.
                     if asked_at.is_none() {
                         job.stop(false);
                         asked_at = Some(sys::vdso_uptime_ms());
@@ -1390,29 +1358,28 @@ static SHELL: sys::Lock<Shell> = sys::Lock::new(Shell {
 
 #[sys::main(panic_exit = 70)]
 fn main() -> ! {
-    // The one reference, for the life of the program.
+    // One reference, held for the life of the program.
     let sh = SHELL.lock().leak();
-    // Where the spawner placed the shell: the directory every path opens
-    // beneath, and the place in it `cd` starts from.
+    // Where the spawner placed the shell. Every path opens under this directory,
+    // and `cd` starts at the place inside it.
     let here = sys::fs::here().ok();
     sh.root = here.map(|h| h.dir);
     let start = here.map_or(&b"/"[..], |h| h.at);
     sh.cwd[..start.len()].copy_from_slice(start);
     sh.cwd_len = start.len();
     let _ = sh.env.set(b"PATH", path::DEFAULT_PATH);
-    // A session the console login started carries the user's name.
+    // Console login stores the user's name on the session. A system shell has none.
     let user = sys::config(b"USER");
     if let Some(u) = user {
         let _ = sh.env.set(b"USER", u);
     }
-    // A child subreaper (`DOMAIN_SUBREAPER`), so what a job
-    // leaves running when it exits is adopted here and reaped above
-    // (`reap_background`), not left with no parent.
+    // Child subreaper (`DOMAIN_SUBREAPER`). A process a job leaves behind is
+    // adopted here and reaped in `reap_background`, so it still has a parent.
     let _ = sys::domain::subreaper(sys::domain::Subreaper::Set);
 
-    // The terminal: the endpoint the name server lends for `term`, and the
-    // server behind it. The name server starts before this shell, but ask
-    // again until it answers (it may not have run yet).
+    // `term` is an endpoint the name server lends, and the server behind it.
+    // The name server is supposed to be up first. Ask again until it answers;
+    // it may not have run yet.
     let Some(names) = find_names_endpoint() else {
         out(b"sh: no name service (the row imports nothing)\n");
         sys::exit(1);
@@ -1451,8 +1418,8 @@ fn main() -> ! {
     let _ = sh.env.set(b"COLUMNS", &nb[..n]);
     let n = fmt_num(rows as i64, &mut nb);
     let _ = sh.env.set(b"LINES", &nb[..n]);
-    // The terminal outlives a shell that died: put it in the state this shell
-    // expects (cooked, echoing, the shell in focus) rather than the dead one's.
+    // The terminal outlives a shell that died. Set it back to cooked, echoing,
+    // with this shell in focus.
     let _ = sh.term.set_mode(false);
     let _ = sh.term.set_echo(true);
     let _ = sh.term.set_foreground(0);
@@ -1468,14 +1435,5 @@ fn main() -> ! {
             sh.quit(0);
         }
         sh.run_line();
-    }
-}
-
-/// The descriptor-form call on the endpoint word `ep`: 0, or the failed call's
-/// negative errno (`CapKind` for a word that is no endpoint).
-fn call_word(ep: u32, msg: &mut MsgDesc) -> isize {
-    match sys::CapRef::from_raw(ep) {
-        Some(ep) => sys::ipc::call_msg(ep, msg).map_or_else(|e| -(e.code() as isize), |()| 0),
-        None => -(sys::Status::CapKind as isize),
     }
 }

@@ -14,7 +14,7 @@ pub enum Dir {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Transfer {
-    /// Returned in the completion.
+    /// Caller tag, copied into the completion.
     pub tag: u32,
     pub dir: Dir,
     /// Setup packet of a control pipe; ignored otherwise (the setup's direction is used).
@@ -75,7 +75,7 @@ pub struct PipeEnd<'q> {
 }
 
 impl<'q> PipeEnd<'q> {
-    /// The driver's ends of `rings`. `None` while a previous holder still has either end.
+    /// Driver ends of `rings`. `None` while a previous holder still has either end.
     pub fn take(rings: &'q PipeRings, id: u8) -> Option<PipeEnd<'q>> {
         let sq = rings.sq.producer()?;
         let cq = rings.cq.consumer()?;

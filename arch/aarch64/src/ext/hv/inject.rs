@@ -34,13 +34,14 @@ pub struct GuestIrq {
     vgic: VgicCpu,
     timer: Vtimer,
     cntvoff: u64,
+    pause_fraction: u32,
     backlog: u64,
 }
 
 impl GuestIrq {
     /// `cntvoff` is the VM's one `CNTVOFF_EL2`, shared by every vCPU.
     pub const fn new(nr_lr: usize, cntvoff: u64) -> GuestIrq {
-        GuestIrq { vgic: VgicCpu::new(nr_lr), timer: Vtimer { ctl: 0, cval: 0 }, cntvoff, backlog: 0 }
+        GuestIrq { vgic: VgicCpu::new(nr_lr), timer: Vtimer { ctl: 0, cval: 0 }, cntvoff, pause_fraction: 0, backlog: 0 }
     }
 
     pub fn pre_entry(&mut self, lines: u64, physical_count: u64) -> EntryPlan {
@@ -106,9 +107,12 @@ impl GuestIrq {
         self.cntvoff
     }
 
-    /// The vCPU was held for `ticks` physical counts. Advance the offset so guest time resumes where it stopped.
-    pub fn skip_time(&mut self, ticks: u64) {
-        self.cntvoff = self.cntvoff.wrapping_add(ticks);
+    /// Add the held time onto the offset, so guest time resumes where it stopped.
+    pub fn skip_time(&mut self, ticks: u64, to_counter: azos_arch_api::clock_scale::Scale) {
+        // Carry the leftover fraction across pauses. After the same time held, a late vCPU and a running one agree.
+        let cycles = (ticks as u128) * (to_counter.mult as u128) + self.pause_fraction as u128;
+        self.cntvoff = self.cntvoff.wrapping_add((cycles >> 32) as u64);
+        self.pause_fraction = cycles as u32;
     }
 
     pub fn timer(&self) -> Vtimer {

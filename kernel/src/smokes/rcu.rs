@@ -1,21 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! QSBR (Kconfig RCU_QSBR) in the running kernel, every ISA.
-//!
-//! * `rcu_free_waits_for_the_reader`: an object retired with `call_rcu`
-//!   while a read section holds it stays whole (its free poisons it) until
-//!   the section ends, then is freed by the callback task on the callback
-//!   CPU. Canary `canary=rcu-free-no-grace`: `call_rcu` frees at once, the
-//!   reader sees the poison, `not ok`.
-//! * `rcu_idle_cpu_is_quiescent`: grace periods end while the other CPUs
-//!   idle tickless, with no stall. Canary `canary=rcu-idle-qs-skip`: the
-//!   idle task never enters its extended quiescent state, an idle CPU holds
-//!   the grace period, the stall detector counts it, `not ok`.
-//! * `lockdep_no_sleep_in_rcu_read`: canary `canary=lockdep-rcu-sleep`
-//!   sleeps (a wait's entry) inside a read section; lockdep reports it.
-//! * `cap_lookup_lock_free_never_stale`: the lock-free capability reads and
-//!   the lookup cache (Kconfig CAP_LOOKUP_CACHE) answer what the table holds,
-//!   before and after a revoke.
+//! `canary=rcu-free-no-grace`: `call_rcu` frees at once, the reader sees the poison, `not ok`.
+//! `canary=rcu-idle-qs-skip`: the idle task never enters its extended quiescent state, an idle CPU holds the grace period, the stall detector counts it, `not ok`.
+//! `canary=lockdep-rcu-sleep`: sleeps (a wait's entry) inside a read section; lockdep reports it.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
@@ -42,8 +29,7 @@ static OBJS: [Obj; 2] = [const {
 static CUR: AtomicPtr<Obj> = AtomicPtr::new(core::ptr::null_mut());
 static RAN_ON: AtomicUsize = AtomicUsize::new(usize::MAX);
 
-/// The "free": poison the object (as a slab free poisons), and say where it
-/// ran. `head` is the first field of a `#[repr(C)]` `Obj`.
+/// `head` is the first field of the `#[repr(C)]` `Obj`.
 unsafe fn retire(head: *mut RcuHead) {
     let o = &*(head as *const Obj);
     o.magic.store(POISON, Ordering::SeqCst);
@@ -83,13 +69,10 @@ azos_ktest::ktest_late! {
         {
             let _r = qsbr::read();
             let p = CUR.load(Ordering::Acquire);
-            // The writer's half, on this CPU inside the section: publish the
-            // replacement, retire the old one.
             CUR.store(b as *const Obj as *mut Obj, Ordering::Release);
             // SAFETY: `a` is static and retired once per run.
             unsafe { qsbr::call_rcu(a.head.get(), retire) };
-            // Hold the section a while (under LOCK_MAX_HOLD_US, the read
-            // section's hold bound): the callback task's polls run meanwhile.
+            // Stay in the section, under the hold bound, so the callback task's polls run.
             spin_us(azos_sync::lockdep::MAX_HOLD_US / 2);
             // SAFETY: `p` is one of the static objects.
             if unsafe { (*p).magic.load(Ordering::SeqCst) } != MAGIC {
@@ -153,12 +136,9 @@ azos_ktest::ktest_late! {
 static HOLD_STARTED: AtomicBool = AtomicBool::new(false);
 static HOLD_DONE: AtomicBool = AtomicBool::new(false);
 static HOLD_RELEASE: AtomicBool = AtomicBool::new(false);
-/// The test's stall window.
 const STALL_WINDOW_MS: u64 = 100;
 
-/// A CPU stuck in the kernel: preemption off, no switch, until the test has
-/// looked past its window. A hold of its own length would race that look when
-/// the host keeps the test's CPU off.
+/// Preemption stays off until the test releases it. A timed hold can end before that look when the host keeps this CPU off.
 fn holder(_: usize) {
     {
         let _p = azos_sync::critical_section();
@@ -230,8 +210,7 @@ azos_ktest::ktest_late! {
         {
             let _r = qsbr::read();
             let _ = CUR.load(Ordering::Acquire);
-            // `canary=lockdep-rcu-sleep`: a wait's entry (its lockdep check;
-            // the predicate never sleeps) inside the section.
+            // `canary=lockdep-rcu-sleep`: a wait's entry (its lockdep check; the predicate never sleeps) inside the section.
             if canary!("lockdep-rcu-sleep") {
                 LD_RCU_WQ.wait_if(|| false);
             }

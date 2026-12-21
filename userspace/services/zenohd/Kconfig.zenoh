@@ -1,0 +1,116 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# userspace/services/zenohd/Kconfig.zenoh — Zenoh gateway
+
+# ---------------------------------------------------------------------------
+# Zenoh gateway (userspace/services/zenohd, userspace/lib/zenoh)
+# ---------------------------------------------------------------------------
+config ZENOH_GW
+    bool "Zenoh gateway (ZENOHD.ELF): the decision records as topics, the Decisions ops as queryables"
+    default n
+    help
+      The built-in topology carries a row for ZENOHD.ELF and the kernel starts
+      it at boot. The gateway is a client of one Zenoh router (ZENOH_ROUTER_ADDR)
+      over TCP. It holds one lendable endpoint capability, the call right with
+      DUP on `endpoint.decisions`, and reads nothing else: no file, no procfs
+      view. Its configuration is this Kconfig menu. With ZENOH_DECISIONS_KEY set
+      it declares a queryable on that key expression; a query whose key names an
+      op of the Decisions interface (`azos/dec/get` is `Decisions::get`)
+      becomes one IDL call through a warrant the gateway asks the kernel for
+      (call right only, badged with the gateway's id of the query, lapsing with
+      the query). The kernel admits or refuses the call, and the answer carries
+      the decision record that is the receipt. The kernel's decision records
+      are published as topics under ZENOH_DECISION_TOPIC.
+
+      The gateway holds exactly the authority its row lists and lends none: it
+      is not the warrant transport between nodes (RPCSRV.ELF is). The gateway authenticates
+      the router. Any peer the router lets query a key may ask for the op behind it. The badge a call carries is the
+      gateway's own counter of queries, not the requester: the ZenohID a query
+      names is written by the querier and is never taken as an identity. What
+      bounds that is the row (only the endpoints it holds), the kernel's
+      admission of every call, ZENOH_QUERY_RATE and ZENOH_QUERY_TIMEOUT_MS; who
+      may query is the router's access control and the network the router sits
+      on. Cost when set: one task of 160 pages (ZENOHD_MEM_PAGES in the
+      topology builder) and one TCP connection, either ISA.
+
+config ZENOH_DECISIONS_KEY
+    string "Key expression the Decisions ops are served under as queryables (empty: none)"
+    default ""
+    help
+      The key expression the gateway declares a queryable on, normally a prefix
+      pattern such as `azos/dec/**`. A query names one op by the last chunk of
+      its key (`azos/dec/get`); a key with a wildcard names no op and is not
+      served. Empty declares no queryable: only the decision topics flow.
+      The ops return decision records, which tell the network which
+      capabilities were refused to whom: set it only on a router you trust
+      with that. A string that is not a key expression (an empty chunk) is refused
+      at start.
+
+config ZENOH_ROUTER_NODE
+    int "Peer node ID in the signed topology (0 disables the link)"
+    range 0 2147483647
+    default 0
+    help
+      The node must have a noise_pk entry in a signed peer row. The daemon
+      requires this pin and a successful Noise IK handshake on every dial.
+      The peer pins this service's node key (`node_dh`), which a rebuilt
+      image keeps and no other service has, never the board's link key.
+
+config ZENOH_ROUTER_ADDR
+    string "IPv4 address of the Zenoh router (dotted quad)"
+    default "10.0.2.2"
+    help
+      The router the gateway dials. The default is the host as QEMU's user
+      network sees it. A lost link is redialled with a wait that doubles up to
+      five seconds.
+
+config ZENOH_ROUTER_PORT
+    int "TCP port of the Zenoh router"
+    range 1 65535
+    default 7447
+    help
+      The port zenohd (the router) listens on by default.
+
+config ZENOH_LEASE_MS
+    int "Silence from the router after which the session is dropped (ms)"
+    range 1000 3600000
+    default 10000
+    help
+      The lease the gateway states in OPEN: the router keeps the session alive
+      with KEEP_ALIVE messages at a quarter of it, and the gateway closes and
+      redials after this much silence. The router's own lease sets how often
+      the gateway sends KEEP_ALIVE.
+
+config ZENOH_QUERY_TIMEOUT_MS
+    int "Longest life of the warrant a query gets (ms)"
+    range 1 60000
+    default 2000
+    help
+      A query's warrant lapses after its own timeout or this, whichever is
+      shorter, and so does the authority it carries: a call the kernel has not
+      admitted by then is refused. An op that declares a deadline
+      (#[deadline_ns]) is called with that deadline when it is shorter.
+
+config ZENOH_QUERY_RATE
+    int "Queries served per second, at most"
+    range 1 100000
+    default 100
+    help
+      Every query is a warrant minted and an IDL call, and writes decision
+      records. The ones over the rate are answered `BUSY` (an ERR reply) without
+      reaching the kernel, so a remote peer cannot turn the router into a flood
+      of derives.
+
+config ZENOH_DECISION_TOPIC
+    string "Key prefix the kernel's decision records are published under (empty: none)"
+    default "azos/decisions"
+    help
+      Each decision record the Decisions object holds is published as it
+      appears under `<prefix>/<rule>/<verdict>` (for example
+      `azos/decisions/cap-denial/deny`), the payload the record's fixed-size
+      binary form (the one the introspection tree's admin records use). At
+      most 8 every 100 ms;
+      records overwritten before they were read are counted in the console
+      line the gateway prints when its link is lost. Empty publishes nothing.
+      The records tell the network which capabilities were refused to whom:
+      leave it empty on a router you do not trust with that.

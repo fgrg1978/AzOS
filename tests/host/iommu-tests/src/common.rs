@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Test doubles: host memory standing in for physical memory (the "physical
-//! address" is the host address), and a register file the unit models mutate.
+//! Host memory stands in for physical memory (the "physical address" is the host address), and a register file the unit models mutate.
 
 use azos_drvkit::{Mmio, Width};
 use azos_iommu::TableMem;
@@ -9,8 +8,7 @@ use std::alloc::{alloc_zeroed, Layout};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-/// Pages from the host allocator; `limit` caps how many `alloc_page` may
-/// hand out (to test running out). `pages` lists them in allocation order.
+/// Host pages. `limit` caps how many `alloc_page` may hand out. `pages` lists them in allocation order.
 pub struct TestMem {
     pub pages: Mutex<Vec<u64>>,
     pub limit: Mutex<usize>,
@@ -18,8 +16,7 @@ pub struct TestMem {
     pub invalidated: Mutex<Vec<(u64, usize)>>,
     /// Every `clean` call: (pa, len).
     pub cleaned: Mutex<Vec<(u64, usize)>>,
-    /// The first 64-bit word at `pa` when each `clean` call made it visible:
-    /// what a unit could have read at that moment.
+    /// First 64-bit word at `pa` when `clean` made it visible: what a unit could have read then.
     pub cleaned_first: Mutex<Vec<(u64, u64)>>,
 }
 
@@ -46,7 +43,6 @@ impl TestMem {
     pub fn invalidated_in(&self, pa: u64, len: u64) -> bool {
         self.invalidated.lock().unwrap().iter().any(|&(p, _)| p >= pa && p < pa + len)
     }
-    /// The first word at `pa` each time a `clean` started there.
     pub fn cleaned_values(&self, pa: u64) -> Vec<u64> {
         self.cleaned_first.lock().unwrap().iter().filter(|&&(p, _)| p == pa).map(|&(_, v)| v).collect()
     }
@@ -97,8 +93,7 @@ pub fn write64(pa: u64, idx: usize, v: u64) {
     unsafe { *((pa as *mut u64).add(idx)) = v }
 }
 
-/// A register file: reads return what was last written unless the model
-/// installed a hook for the offset.
+/// Reads return what was last written unless the model installed a hook for the offset.
 #[derive(Default)]
 pub struct Regs {
     pub r: HashMap<usize, u64>,

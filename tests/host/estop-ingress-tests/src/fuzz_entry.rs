@@ -1,35 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Entry of `tests/fuzz/estop-ingress-fuzz` (`estop_ingress`) and its replay in
-//! this suite: `Ingress::step` under a fixed key, device and boot, over a
-//! stream of frames chosen by the fuzzer.
-//!
-//! Input: records `[ctl, len, bytes...]`, at most [`MAX_FRAMES`], each frame at
-//! most [`MAX_FRAME`] bytes. `ctl` shapes the frame so the fuzzer reaches the
-//! states behind the filters: bit 0 writes the magic, version, device tag and
-//! boot of this robot, bit 1 writes a correct tag over a frame whose length
-//! is its kind's, bit 2 starts a new pass, bit 3 announces the frame's context
-//! word as the challenge, bit 4 picks the release view's arming (the frame's
-//! own or 7), bits 5-6 its nonce floor (10, the frame's nonce less one, or its
-//! nonce), bit 7 says the latch holds. Every frame also goes through a
-//! [`Judge`] on a twin of the ingress, 600 ticks after the one before, with a
-//! release gap of 1000.
-//!
-//! The oracle is written here from the frame layout, not from the module: a tag
-//! computed with the same key, the device and boot compared as bytes. It checks
-//! per step that
-//!  - no `Stop`, `Heartbeat` or `ReleaseCandidate` comes out of a frame without
-//!    a valid tag, this robot's device tag and boot, and a `seq` above the floor;
-//!  - a `ReleaseCandidate` is a RELEASE frame under the view's arming and a
-//!    nonce above its floor, and nothing else is one (there is no release);
-//!  - the sequence floor moves only on a frame whose tag verified, and only up;
-//!  - a frame that is not a whole frame of this robot spends no tag verification, and a pass
-//!    never spends more than its budget;
-//!  - the pass hands out a release exactly when the step made a candidate, the
-//!    latch holds, Kconfig `ESTOP_INGRESS_RELEASE` is on, the gap has passed
-//!    since the last one handed out and none was this pass, and then it is
-//!    that candidate;
-//! and a panic anywhere is a finding. The loop is bounded by construction.
+//! The oracle recomputes the tag and the device and boot bytes from the frame layout, not from the ingress module.
 
 use crate::estop_ingress::*;
 use azos_crypto::hkdf::hmac_sha256;
@@ -69,8 +40,6 @@ fn be64(b: &[u8], at: usize) -> u64 {
     u64::from_be_bytes(b[at..at + 8].try_into().unwrap())
 }
 
-/// The frame is of a kind and the exact length of that kind, and carries the
-/// tag of the key over its bytes before the tag.
 fn tag_valid(f: &[u8]) -> bool {
     match f.get(3).and_then(|&k| len_of(k)) {
         Some(n) if n == f.len() => f[n - TAG_LEN..] == tag16(&f[..n - TAG_LEN]),
@@ -82,7 +51,6 @@ fn ours(f: &[u8]) -> bool {
     f.len() >= 12 && f[..2] == MAGIC && f[2] == VERSION && f[4..8] == device_tag(&DEVICE) && be32(f, 8) == BOOT
 }
 
-/// Which actions an input produced.
 #[derive(Default, Clone, Copy)]
 pub struct Reached {
     pub stop: bool,
@@ -91,8 +59,7 @@ pub struct Reached {
     pub release: bool,
 }
 
-/// A whole frame of this robot, with its reserved bytes clear and a `seq` above
-/// the floor: the step has no reason left to refuse it before the tag check.
+/// Nothing left for the step to refuse before the tag check.
 fn reaches_the_tag_check(f: &[u8], floor: u64) -> bool {
     let whole = f.get(3).and_then(|&k| len_of(k)) == Some(f.len());
     if !(whole && ours(f) && be64(f, 12) > floor) {
@@ -248,7 +215,6 @@ mod tests {
         v
     }
 
-    /// Every checked-in input runs clean; an empty set is a failure, not a pass.
     #[test]
     fn the_checked_in_inputs_replay_clean() {
         let all = inputs();
@@ -261,10 +227,6 @@ mod tests {
         }
     }
 
-    /// The seeds reach the states the oracle guards: a stop, a heartbeat, a
-    /// release candidate and (with Kconfig `ESTOP_INGRESS_RELEASE`) a release
-    /// handed out are each produced by some input, so the asserts above are
-    /// exercised and not vacuous.
     #[test]
     fn the_seeds_reach_a_stop_a_heartbeat_and_a_release_candidate() {
         let (mut stop, mut hb, mut cand, mut rel) = (false, false, false, false);

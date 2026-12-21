@@ -93,6 +93,9 @@ impl Volume for Mem {
     fn now_ns(&mut self) -> u64 {
         1_000
     }
+    fn wall_secs(&mut self) -> u32 {
+        0
+    }
 }
 
 /// 1.4 MB, zeroed on the heap. `Box::new(Work::new())` builds on the stack first, and a 2 MiB test thread cannot hold that next to a TLS handshake in a debug build.

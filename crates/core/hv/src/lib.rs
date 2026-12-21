@@ -2,14 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #![no_std]
 
-//! Hypervisor core shared across the ISAs: admission, VM objects, guest
-//! memory, and the vCPU loop. Entry is [`azos_arch_api::Hypervisor`]; callers
-//! own the MemObjs, the event port, and the vCPU thread.
-//!
-//! A vCPU runs only on harts with no deadline reservation ([`vcpu::allowed`]).
-//! The guest holds no warrant: effects through its backends stop at the VM
-//! envelope ([`backend::allows`]). Exits this core does not serve fault the
-//! vCPU ([`run::fault_code`]).
+//! Callers own the MemObjs, the event port, and the vCPU thread.
+//! A vCPU runs only on harts with no deadline reservation. The guest holds no warrant, so a backend cannot act past the VM envelope.
 
 pub mod admit;
 pub mod backend;

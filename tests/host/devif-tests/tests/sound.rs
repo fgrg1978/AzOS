@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Sound` interface: its op table, its wire form, the geometry a stream's
-//! parameters amount to, the period slots of the two queues, the held-period
-//! bitmap, the order of the capture reasons, and the equality of the bounds
-//! with the topology's and Kconfig's.
+//! `Sound`: ops, wire form, stream geometry, period slots, and the capture-reason order.
 
 use azos_devif::outcome;
 use azos_devif::sound::{
     self, arena_rights, capture_reason, format_bit, sample_bytes, Arena, DoneQueue, Geometry, Info, Opened, Params, Period, Posted,
     ReadyQueue, Status, ARENA_BYTES_MAX, CHANNELS_MAX, DIR_CAPTURE, DIR_PLAYBACK, ENDPOINT, ENDPOINT_NAME, FMT_F32,
-    FMT_S16, FMT_S24, FMT_S32, FORMATS_ALL, MIC_ADMITTED, MIC_HELD, MIC_NO_GRANT, MIC_NO_INDICATOR, MIC_NO_REQUEST, NO_PERIOD,
+    FMT_S16, FMT_S24, FMT_S32, FORMATS_ALL, MIC_ADMITTED, MIC_ENDED, MIC_HELD, MIC_NO_GRANT, MIC_NO_INDICATOR, MIC_NO_REQUEST, MIC_OPEN_FAILED, NO_PERIOD,
     PERIODS_MAX, PERIODS_MIN, PERIOD_CANCELLED, PERIOD_END, PERIOD_FRAMES_MAX, PERIOD_FRAMES_MIN, PERIOD_XRUN,
     QUEUE_RIGHTS, RATE_HZ_MAX, RATE_HZ_MIN, SLOT_WORDS, STATE_OPEN, STATE_RUNNING,
 };
@@ -18,8 +15,6 @@ use azos_abi::cap::CapPerms;
 use azos_idl::{header, IdlError, Lent, MsgDesc, Result as IdlResult, Transport, CAP_MODE_DUP};
 use std::cell::{Cell, RefCell};
 
-/// A device that records what it was asked and enforces the interface's own
-/// checks, as the audio server does.
 #[derive(Default)]
 struct Dev {
     open: Option<(Params, Geometry, u32, u32, u32)>,
@@ -111,13 +106,8 @@ fn stereo() -> Params {
     Params { dir: DIR_PLAYBACK, format: FMT_S16, rate_hz: 48_000, channels: 2, period_frames: 480, periods: 4 }
 }
 
-/// The table is the trait in order; only `open` is once-only (a capture open
-/// is an effect), with its failure contract; every other op may be asked
-/// again; and each shape fits the message: `open` is the header and six
-/// parameter words with three capabilities, `info` an eight-word reply.
-///
-/// **Canary.** Make `open` `#[idempotent]`, drop its `#[on_failure]`, or add a
-/// fourth capability to it: red (or a compile error, which is the lint).
+/// Only `open` is once-only: a capture open is an effect. Every other op may be asked again.
+/// **Canary.** Make `open` `#[idempotent]`, drop its `#[on_failure]`, or add a fourth capability to it: red (or a compile error, which is the lint).
 #[test]
 fn the_op_table_is_the_trait_and_only_open_is_once_only() {
     let names: Vec<&str> = SoundIdl::OPS.iter().map(|o| o.name).collect();
@@ -139,17 +129,8 @@ fn the_op_table_is_the_trait_and_only_open_is_once_only() {
     assert!(SoundIdl::OPS[3].deadline_ns > 0, "a stop declares how fast it must be");
 }
 
-/// `open` is the header, the six parameters two to a word, the three objects
-/// as presence words and capability entries in order (ready, done, arena) and
-/// `on_behalf`; the reply is the geometry the server computed. The entries are
-/// lent (`DUP`, with [`QUEUE_RIGHTS`] and [`arena_rights`]), never moved: a
-/// memory object that moves takes the client's mapping with it, and the client
-/// goes on writing all three. A second open is `BUSY` and changes nothing; a
-/// bad parameter, or an object not lent, is refused before anything is attached.
-///
-/// **Canary.** Swap `ready` and `done` in the stub: the order row is red.
-/// Let a second `open` replace the first: the `BUSY` row is red. Make the
-/// argument types `Cap` again (MOVE): the mode row is red.
+/// The three entries are lent (`DUP`, [`QUEUE_RIGHTS`] and [`arena_rights`]), never moved: a move takes the client's mapping, and the client keeps writing all three.
+/// **Canary.** Swap `ready` and `done` in the stub: the order row is red. Let a second `open` replace the first: the `BUSY` row is red. Make the argument types `Cap` again (MOVE): the mode row is red.
 #[test]
 fn open_lends_three_objects_and_answers_the_geometry() {
     let dev = RefCell::new(Dev::default());
@@ -183,16 +164,12 @@ fn open_lends_three_objects_and_answers_the_geometry() {
     let bad = Params { periods: 1, ..stereo() };
     assert_eq!(c.open(bad, q, d, a, 0).unwrap().code, outcome::BAD_ARGUMENT);
     assert!(dev.borrow().open.is_none(), "nothing attached for a refused geometry");
-    // A request names all three: fewer entries than the op declares is not a
-    // request the dispatcher hands the server.
+    // Fewer entries than the op declares never reach the server.
     assert_eq!(c.open(stereo(), q, Lent::none(), a, 0), Err(IdlError::Malformed), "a queue not lent");
     assert_eq!(l.last.borrow().n_caps, 2, "no entry for what is not lent");
     assert!(dev.borrow().open.is_none(), "nothing attached for a missing object");
 }
 
-/// The transport ops carry no argument; `start` needs a stream; `stop`, `drain`
-/// and `close` are served; `status` and `info` carry their whole answer.
-///
 /// **Canary.** Add an argument to `start`: the word count is red.
 #[test]
 fn the_transport_ops_are_bare_and_the_answers_carry_whole() {
@@ -226,21 +203,13 @@ fn bad(f: impl Fn(&mut Params)) -> Result<Geometry, u32> {
     p.check()
 }
 
-/// A queue of `queue_slots` slots never refuses a push of the server: with
-/// every period of the arena already returned on `done` and none consumed, the
-/// drain end marker (one slot that is not a period) still finds room. This is
-/// the power-of-two case (`periods` 8 among them, a Kconfig default) that sized
-/// `done` at exactly `periods` slots.
-///
-/// **Canary.** Size the queues at `periods.next_power_of_two()`: the rows with
-/// a power-of-two `periods` are red (the marker lands on a full queue and the
-/// drain never completes).
+/// With every period already on `done` and none consumed, the drain end marker still fits. Power-of-two `periods` (8 is a Kconfig default) is what sized `done` at exactly `periods` slots.
+/// **Canary.** Size the queues at `periods.next_power_of_two()`: the rows with a power-of-two `periods` are red (the marker lands on a full queue and the drain never completes).
 #[test]
 fn the_done_queue_has_room_for_every_period_and_the_end_marker() {
     for periods in PERIODS_MIN..=PERIODS_MAX {
         let g = bad(|p| p.periods = periods).unwrap();
         assert!(g.queue_slots.is_power_of_two(), "periods {periods}");
-        // Every period back, unconsumed, then the end marker.
         assert!(g.queue_slots >= periods + 1, "periods {periods}: {} slots", g.queue_slots);
         let mut done = 0u32;
         for _ in 0..periods {
@@ -253,14 +222,7 @@ fn the_done_queue_has_room_for_every_period_and_the_end_marker() {
     assert_eq!(bad(|p| p.periods = 64).unwrap().queue_slots, 128);
 }
 
-/// The geometry of a stream is what its parameters multiply to, and every
-/// parameter has a floor and a ceiling: exactly one direction, a defined
-/// format, a rate, channel count, period length and period count in range, and
-/// an arena that fits the ceiling.
-///
-/// **Canary.** Accept `dir = 3` (both), or drop the arena ceiling: the matching
-/// rows are red. Widen `frame_bytes` to a product that wraps: the extreme row
-/// is red.
+/// **Canary.** Accept `dir = 3` (both), or drop the arena ceiling: the matching rows are red. Widen `frame_bytes` to a product that wraps: the extreme row is red.
 #[test]
 fn the_parameters_amount_to_a_geometry_or_are_refused() {
     let g = stereo().check().unwrap();
@@ -291,18 +253,14 @@ fn the_parameters_amount_to_a_geometry_or_are_refused() {
     assert_eq!(bad(|p| p.periods = u32::MAX), refused);
     assert!(bad(|p| p.rate_hz = RATE_HZ_MIN).is_ok() && bad(|p| p.rate_hz = RATE_HZ_MAX).is_ok());
     assert!(bad(|p| p.periods = PERIODS_MIN).is_ok() && bad(|p| p.periods = PERIODS_MAX).is_ok());
-    // The ceiling: 32 channels of 4-byte samples, 16_384 frames, 64 periods
-    // is 128 MiB; 8 periods of it is exactly the 16 MiB ceiling.
+    // 32 channels of 4-byte samples, 16_384 frames, 64 periods is 128 MiB. 8 periods of that is the 16 MiB ceiling.
     let big = |periods| Params { channels: 32, format: FMT_S32, period_frames: PERIOD_FRAMES_MAX, periods, ..stereo() };
     assert_eq!(big(8).check().map(|g| g.arena_bytes), Ok(ARENA_BYTES_MAX));
     assert_eq!(big(9).check(), refused, "one period over the ceiling");
     assert_eq!(big(PERIODS_MAX).check(), refused);
 }
 
-/// Every format has its size and `FORMATS_ALL` is exactly the defined set.
-///
-/// **Canary.** Add a format to `sample_bytes` without its bit in
-/// `FORMATS_ALL`: red.
+/// **Canary.** Add a format to `sample_bytes` without its bit in `FORMATS_ALL`: red.
 #[test]
 fn the_formats_have_sizes_and_a_set() {
     let defined: Vec<u32> = (0..32).filter(|&f| sample_bytes(f).is_some()).collect();
@@ -311,9 +269,7 @@ fn the_formats_have_sizes_and_a_set() {
     assert_eq!([FMT_S16, FMT_S24, FMT_S32, FMT_F32].map(|f| sample_bytes(f).unwrap()), [2, 4, 4, 4]);
 }
 
-/// A period index addresses the arena only inside it, and the offset of the
-/// last period ends at the arena's end; an index past it is `None`, not a wrap.
-///
+/// An index past the arena is `None`, not a wrap.
 /// **Canary.** Compare with `<=`: the one-past row is red.
 #[test]
 fn a_period_index_names_a_period_of_the_arena_and_no_byte_outside_it() {
@@ -329,11 +285,7 @@ fn period() -> Period {
     Period { index: 2, frames: 480, flags: 0, time_ns: 0 }
 }
 
-/// A slot is four words and comes back as it went; a field too wide for its
-/// type or a flag this interface does not define is refused, not guessed at.
-///
-/// **Canary.** Drop the flag mask in `from_slot`, or the `try_from` on the
-/// index: the matching row is red.
+/// **Canary.** Drop the flag mask in `from_slot`, or the `try_from` on the index: the matching row is red.
 #[test]
 fn slots_round_trip_and_refuse_what_they_do_not_understand() {
     assert_eq!(SLOT_WORDS * 8, 32);
@@ -358,12 +310,8 @@ fn slots_round_trip_and_refuse_what_they_do_not_understand() {
     assert_eq!(Period::from_slot(&s), None, "flags wider than u32");
 }
 
-/// What the client posts is checked before the arena is touched: the index is
-/// a period of the geometry, the frames are 1..=period for playback and
-/// exactly the period for capture, and the server's own fields are zero.
-///
-/// **Canary.** Skip the `period_offset` test: the index rows are red. Accept
-/// `frames = 0` for playback, or a short capture post: those rows are red.
+/// Checked before the arena is touched: the index is a period, playback frames are 1..=period, capture frames are exactly the period, and the server's fields are zero.
+/// **Canary.** Skip the `period_offset` test: the index rows are red. Accept `frames = 0` for playback, or a short capture post: those rows are red.
 #[test]
 fn a_posted_period_is_checked_against_the_geometry() {
     let g = stereo().check().unwrap();
@@ -380,12 +328,7 @@ fn a_posted_period_is_checked_against_the_geometry() {
     assert_eq!(Period { time_ns: 1, ..period() }.check(&g, DIR_PLAYBACK), refused, "so is the time");
 }
 
-/// A period is held once and given back once; a second post of one the server
-/// holds, a return of one it does not, and an index past the bitmap change
-/// nothing.
-///
-/// **Canary.** Let `post` set a bit already set: the double-post row is red;
-/// shift by `index` without the bound: the 64 row panics.
+/// **Canary.** Let `post` set a bit already set: the double-post row is red; shift by `index` without the bound: the 64 row panics.
 #[test]
 fn a_period_is_held_once_and_given_back_once() {
     let mut p = Posted::default();
@@ -401,10 +344,7 @@ fn a_period_is_held_once_and_given_back_once() {
     assert!(p.post(3), "a returned period can be posted again");
 }
 
-/// The capture reason is decided in a fixed order, so a task without the
-/// microphone effect never learns whether the device is held, and a capture
-/// never opens while the person cannot be told it is live.
-///
+/// Without the microphone effect the caller never learns whether the device is held, and capture does not open while the person cannot be told it is live.
 /// **Canary.** Test `held_by_other` before `mic_effect`: the first row is red.
 #[test]
 fn the_capture_reasons_are_decided_in_order() {
@@ -417,13 +357,19 @@ fn the_capture_reasons_are_decided_in_order() {
     assert_eq!([MIC_ADMITTED, MIC_NO_GRANT, MIC_NO_INDICATOR, MIC_HELD, MIC_NO_REQUEST], [0, 1, 2, 3, 4]);
 }
 
-/// Whose effect a capture open is decided on: the caller's own when it names no
-/// call, the maker of the call it names when it serves that call, and nobody's
-/// when it names a call it does not serve. The messenger's identity never
-/// stands in for the requester's.
-///
-/// **Canary.** Return `Some(caller)` whatever `on_behalf` says: the second row
-/// is red (the server decides on its own class again).
+/// The gate never answers with the two reasons that come after it: an open that failed later, and a stream that ended.
+/// **Canary.** Renumber one of them onto a gate reason, or let `capture_reason` return one: red.
+#[test]
+fn open_and_end_reasons_numbered() {
+    assert_eq!([MIC_OPEN_FAILED, MIC_ENDED], [5, 6]);
+    for bits in 0..8u32 {
+        let r = capture_reason(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+        assert!(r != MIC_OPEN_FAILED && r != MIC_ENDED, "{bits:03b}");
+    }
+}
+
+/// The caller's own task when it names no call, the maker of the call when this task serves it, and nobody when it does not. The messenger never stands in for the requester.
+/// **Canary.** Return `Some(caller)` whatever `on_behalf` says: the second row is red (the server decides on its own class again).
 #[test]
 fn a_capture_is_decided_for_the_requester_not_the_messenger() {
     const SERVER: u32 = 7;
@@ -435,7 +381,6 @@ fn a_capture_is_decided_for_the_requester_not_the_messenger() {
     assert_eq!(sound::capture_subject(SERVER, 0, |_| panic!("no call named, nothing to resolve")), Some(SERVER));
 }
 
-/// The wire structs have the words they declare.
 #[test]
 fn the_answers_have_the_words_they_declare() {
     use azos_idl::{Reader, Wire, Writer};
@@ -454,8 +399,6 @@ fn the_answers_have_the_words_they_declare() {
     trip(Info { dirs: 3, formats: FORMATS_ALL, rate_hz: 96_000, channels: 8, period_frames_min: 16, period_frames_max: 16_384 });
 }
 
-/// The endpoint spelling and the pool name are one name.
-///
 /// **Canary.** Change `ENDPOINT_NAME`: red.
 #[test]
 fn the_pool_name_is_the_topology_name_without_its_prefix() {
@@ -465,10 +408,6 @@ fn the_pool_name_is_the_topology_name_without_its_prefix() {
     let _ = sound::SOUND_ID;
 }
 
-/// The kernel hosts the interface for the device it drives, from the endpoint
-/// `sound.<n>` with badge `n + 1`; the audio server's `endpoint.audio` is another
-/// name.
-///
 /// **Canary.** Lift `DEVICES` to 2 or spell the bare name: red.
 #[test]
 fn the_kernel_hosted_endpoint_names_a_device_and_the_badge_is_one_more() {
@@ -490,12 +429,8 @@ fn read(rel: &str) -> String {
     std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
 }
 
-/// The rate and channel bounds are the topology's (the `[audio.NAME]` row the
-/// device comes from is refused outside them), and the `mic` effect is a word
-/// an `[envelope.NAME]` row can spell.
-///
-/// **Canary.** Change `RATE_HZ_MAX` here or `AUDIO_RATE_HZ` there: red. Delete
-/// `Mic = "mic"` from the topology: red.
+/// An `[audio.NAME]` row is refused outside these bounds, and `mic` is a word an `[envelope.NAME]` row can spell.
+/// **Canary.** Change `RATE_HZ_MAX` here or `AUDIO_RATE_HZ` there: red. Delete `Mic = "mic"` from the topology: red.
 #[test]
 fn the_bounds_are_the_topologys_and_the_mic_effect_is_a_row_word() {
     let t = read("crates/core/topology/src/types.rs");
@@ -518,13 +453,11 @@ fn fmt_us(n: u32) -> String {
     out
 }
 
-/// The audio server's policy options stop at the interface's bounds: a range
-/// that reached past them would promise what `Params::check` refuses.
-///
+/// A range past these bounds would promise what `Params::check` refuses.
 /// **Canary.** Raise `AUDIO_MAX_PERIODS` to `range 2 128`: red.
 #[test]
 fn the_kconfig_ranges_stop_at_the_interface_bounds() {
-    let k = read("config/subsys/Kconfig.audio");
+    let k = read("userspace/services/audiod/Kconfig.audio");
     let range = |sym: &str| -> (u64, u64) {
         let block = k.split(&format!("config {sym}\n")).nth(1).unwrap_or_else(|| panic!("{sym} missing"));
         let line = block.lines().find(|l| l.trim_start().starts_with("range ")).unwrap_or_else(|| panic!("{sym} has no range"));

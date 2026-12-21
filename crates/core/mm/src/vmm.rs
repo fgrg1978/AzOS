@@ -186,7 +186,7 @@ fn free_upper(u: usize, k: usize, level: usize) {
             free_upper(uc, kc, level - 1);
         }
         // At level 3 its children were already freed with the level-2 teardown.
-        let _ = pmm::free_page(PhysAddr::new(uc));
+        pmm::free_page(PhysAddr::new(uc));
     }
 }
 
@@ -300,7 +300,7 @@ fn table_page_free(page: crate::addr::PhysAddr) {
     if crate::ptpool::contains(page) {
         return crate::ptpool::give_back(page);
     }
-    let _ = pmm::free_page(page);
+    pmm::free_page(page);
 }
 
 /// Allocate a page-table frame under `root`, charged through [`TABLE_HOOK`]:
@@ -422,7 +422,7 @@ pub fn create_pagetable() -> KResult<usize> {
     // Free the page if it cannot be tracked. A full table must deny the
     // caller, not leak a frame on every later fork.
     if let Err(e) = meta_add(pt_phys) {
-        let _ = pmm::free_page(page);
+        pmm::free_page(page);
         return Err(e);
     }
     Ok(pt_phys)

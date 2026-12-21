@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Calendar arithmetic for the chips that keep a date, not a count: days from
-//! 1970-01-01 and back (Howard Hinnant's `days_from_civil` /
-//! `civil_from_days`), proleptic Gregorian, UTC, no leap seconds (the RTC
-//! counts calendar seconds; the TAI-UTC table is the wall clock's, not the
-//! chip's).
+//! Proleptic Gregorian UTC calendar arithmetic without leap seconds.
+//! The wall clock applies leap-second offsets.
 
 /// A broken-down UTC time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,8 +58,7 @@ fn civil_from_days(z: i64) -> (i64, u8, u8) {
 }
 
 impl DateTime {
-    /// The time `secs` seconds after 1970-01-01T00:00:00Z. `None` past year
-    /// 65535 (no chip goes near it).
+    /// Time `secs` seconds after 1970-01-01T00:00:00Z, or `None` past year 65535.
     pub fn from_epoch(secs: u64) -> Option<DateTime> {
         let (y, month, day) = civil_from_days((secs / SECS_PER_DAY) as i64);
         let rem = secs % SECS_PER_DAY;
@@ -76,8 +72,7 @@ impl DateTime {
         })
     }
 
-    /// Seconds after 1970-01-01T00:00:00Z. `None` for a field out of range
-    /// (month 13, 30 February, hour 24) or a date before 1970.
+    /// Seconds after 1970-01-01T00:00:00Z, or `None` for an invalid or pre-1970 date.
     pub fn to_epoch(&self) -> Option<u64> {
         let y = self.year as i64;
         if !(1..=12).contains(&self.month)
@@ -93,22 +88,19 @@ impl DateTime {
         Some(days * SECS_PER_DAY + self.hour as u64 * 3_600 + self.min as u64 * 60 + self.sec as u64)
     }
 
-    /// Day of the week, 0 = Sunday (the PCF8563's convention; the MC146818's
-    /// register counts from 1).
+    /// Sunday is 0, as on PCF8563; MC146818 counts from 1.
     pub fn weekday(&self) -> u8 {
         // 1970-01-01 was a Thursday.
         (days_from_civil(self.year as i64, self.month, self.day) + 4).rem_euclid(7) as u8
     }
 }
 
-/// The first second of `year` (UTC), for a plausibility floor. `year` below
-/// 1970 gives 0.
+/// First UTC second of `year` for a plausibility floor, or 0 before 1970.
 pub fn year_start(year: u16) -> u64 {
     u64::try_from(days_from_civil(year as i64, 1, 1)).unwrap_or(0) * SECS_PER_DAY
 }
 
-/// Two packed-BCD digits to a number; `None` if either nibble is not a digit
-/// (a chip in the middle of a power glitch reads such bytes).
+/// Reject a nondigit nibble: a power glitch can leave invalid packed BCD in the chip.
 pub fn bcd_to_bin(v: u8) -> Option<u8> {
     let (hi, lo) = (v >> 4, v & 0xf);
     (hi <= 9 && lo <= 9).then_some(hi * 10 + lo)

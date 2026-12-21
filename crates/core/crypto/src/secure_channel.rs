@@ -16,45 +16,18 @@
 //! initiator already knows the responder's static key, which is the companion's,
 //! pinned in the signed topology (`[peer.companion]`, `noise_pk`).
 //!
-//! ## Keys, from the one provisioned secret
-//!
-//! The 32-byte link key (reserved sector / `LinkKey` endpoint) is never used as
-//! an X25519 scalar. Static keys derive from it, one per side and per purpose:
-//!
-//! ```text
-//! static_sk(side) = HKDF-SHA256(salt = "azos-companion-link-v2 static",
-//!                               ikm  = link key, info = "azos companion-link <side> static v2")
-//! ```
-//!
-//! * pinned companion key: **`Noise_IK`**. The robot is given the companion's static
-//!   public key (it need not be derivable from the link key: the operator's
-//!   own key makes it a second factor). The companion proves it holds the private
-//!   half in message 2; the companion checks that the robot's static (sent in
-//!   message 1) is the one the link key derives.
-//! * no pinned key: **`Noise_XX`**, both statics the derived ones. After
-//!   message 2 the robot compares the companion's static with the key the link
-//!   key derives for the companion and aborts before sending its own static in
-//!   message 3; the companion makes the mirrored check after message 3. A peer
-//!   without the link key cannot present either static, so XX is
-//!   authenticated by the same secret as before, not trust-on-first-use.
-//!
-//! Both patterns keep the forward secrecy of the ephemerals: a later leak of
-//! the link key does not open a recorded session.
+//! The robot requires the companion public key from the signed topology.
+//! The companion authenticates the robot static recovered from IK message 1.
 //!
 //! ## Wire
 //!
 //! ```text
-//! robot -> companion   [pattern 'I' | 'X']                     once, before frame 1
 //! frame            [length u16 BE][body]                   length = body bytes
 //! IK    1 robot -> companion  e, es, s, ss      2 companion -> robot  e, ee, se
-//! XX    1 robot -> companion  e                 2 companion -> robot  e, ee, s, es
-//!       3 robot -> companion  s, se
 //! transport frame  [length u16 BE][ChaCha20-Poly1305 ciphertext || tag]
 //! ```
 //!
-//! Handshake payloads are empty. The prologue is `"azos-companion-link-v2"` and
-//! the pattern byte, so the byte the responder had to read before it could
-//! pick a pattern is bound into the transcript.
+//! Handshake payloads are empty. The prologue binds the version and fixed IK marker.
 //!
 //! A transport frame's associated data is its own two length bytes, and its
 //! nonce is the CipherState's counter, which the wire does not carry: TCP is
@@ -94,7 +67,7 @@
 //! and no runtime switch (a key in `/fat/CONFIG.INI` would live on the FAT
 //! volume of a removable card, so it would be an attacker-writable
 //! downgrade). A frame travels only inside a message of an
-//! established session, so a peer without the link key has nothing to send.
+//! established session authenticated by both pinned statics.
 //!
 //! In-session replay is the transport's counter, so a captured frame replays
 //! nowhere; across sessions it fails the AEAD under the new keys. There is no
@@ -109,10 +82,8 @@
 
 use crate::chachapoly::TAG_LEN;
 use crate::ct::{ct_eq, secure_zero};
-use crate::hkdf;
-use crate::noise::{self, CipherState, HandshakeState, Pattern, DH_LEN, HASH_LEN};
+use crate::noise::{self, CipherState, HandshakeState, Pattern, StaticDh, StaticSecret, DH_LEN, HASH_LEN};
 use crate::sha256::Sha256;
-use crate::x25519::x25519_pubkey;
 
 // ── Constants (mirrored by `AzOSRobotBrain/secure_channel.py`) ──────────
 
@@ -120,20 +91,12 @@ use crate::x25519::x25519_pubkey;
 pub const PSK_BYTES: usize = 32;
 /// The pattern byte for `Noise_IK` (the companion's static key is pinned).
 pub const PATTERN_IK: u8 = b'I';
-/// The pattern byte for `Noise_XX`.
-pub const PATTERN_XX: u8 = b'X';
 /// The link protocol version. The frame header carries none: the version
-/// lives in the prologue and the HKDF labels below, so a peer at another
+/// lives in the prologue, so a peer at another
 /// version fails the handshake at its first message and never mid-session.
-pub const LINK_VERSION: u8 = 2;
+pub const LINK_VERSION: u8 = 3;
 /// The prologue's fixed part; the pattern byte follows it.
-pub const PROLOGUE_LABEL: &[u8] = b"azos-companion-link-v2";
-/// HKDF salt of the derived static keys.
-pub const STATIC_SALT: &[u8] = b"azos-companion-link-v2 static";
-/// HKDF info of the robot's derived static key.
-pub const KERNEL_STATIC_INFO: &[u8] = b"azos companion-link kernel static v2";
-/// HKDF info of the companion's derived static key (the XX identity).
-pub const COMPANION_STATIC_INFO: &[u8] = b"azos companion-link companion static v2";
+pub const PROLOGUE_LABEL: &[u8] = b"azos-companion-link-v3";
 
 /// Bytes of a frame's length prefix.
 pub const FRAME_HEAD: usize = 2;
@@ -142,8 +105,8 @@ pub const FRAME_OVERHEAD: usize = FRAME_HEAD + TAG_LEN;
 /// Largest handshake message body (a message with an empty payload is at most
 /// 96 bytes; the slack is for diagnostics, not for payloads).
 pub const HANDSHAKE_MSG_MAX: usize = 128;
-/// Largest handshake output: the pattern byte, the prefix and the message.
-pub const HANDSHAKE_OUT_MAX: usize = 1 + FRAME_HEAD + HANDSHAKE_MSG_MAX;
+/// Largest handshake output: the prefix and the message.
+pub const HANDSHAKE_OUT_MAX: usize = FRAME_HEAD + HANDSHAKE_MSG_MAX;
 /// Size of a session id.
 pub const SESSION_ID_BYTES: usize = 16;
 /// Largest message [`Link::seal_message`] accepts.
@@ -202,37 +165,6 @@ pub const fn link_provisioning_enforced() -> bool {
     cfg!(feature = "link-provisioning-enforced")
 }
 
-// ── Keys ───────────────────────────────────────────────────────────────
-
-/// A static X25519 private key derived from the link key for `info`.
-fn derive_static(psk: &[u8; PSK_BYTES], info: &[u8]) -> [u8; DH_LEN] {
-    let mut sk = [0u8; DH_LEN];
-    // Cannot fail: 32 bytes is far below HKDF's 255 * 32 limit.
-    let _ = hkdf::hkdf(STATIC_SALT, psk, info, &mut sk);
-    sk
-}
-
-/// The robot's static private key for the companion link.
-pub fn kernel_static_key(psk: &[u8; PSK_BYTES]) -> [u8; DH_LEN] {
-    derive_static(psk, KERNEL_STATIC_INFO)
-}
-
-/// The companion's derived static private key (the XX identity; an IK companion uses
-/// the key the operator pinned instead).
-pub fn companion_static_key(psk: &[u8; PSK_BYTES]) -> [u8; DH_LEN] {
-    derive_static(psk, COMPANION_STATIC_INFO)
-}
-
-/// The public half of [`companion_static_key`]: what the XX handshake pins the
-/// companion's static key to. All a link task needs of the companion's identity;
-/// the private half never leaves the key's holder.
-pub fn companion_static_pubkey(psk: &[u8; PSK_BYTES]) -> [u8; DH_LEN] {
-    let mut sk = companion_static_key(psk);
-    let pk = x25519_pubkey(&sk);
-    secure_zero(&mut sk);
-    pk
-}
-
 // ── The link key's reserved-sector record ──────────────────────────────
 //
 // The key is provisioned into reserved tail sector `LINK_KEY`
@@ -243,7 +175,7 @@ pub fn companion_static_pubkey(psk: &[u8; PSK_BYTES]) -> [u8; DH_LEN] {
 //   4       1     version (1)
 //   5       32    key
 //   37      4     integrity tag (first 4 bytes of SHA-256(bytes 0..37))
-// Written from the host only (`tools/sign/link_key_provision.py`); the kernel
+// Written from the host only (`tools/sign/companion_pin_provision.py`); the kernel
 // never writes it. A raw key, a torn write or filesystem data in that sector
 // is not a key.
 
@@ -375,60 +307,36 @@ fn prologue(pattern_byte: u8) -> [u8; PROLOGUE_LABEL.len() + 1] {
 /// The robot's half of the handshake (the Noise initiator).
 ///
 /// Drive it with [`Initiator::step`] until [`Initiator::is_done`], then
-/// [`Initiator::finish`]. The first output starts with the pattern byte.
-pub struct Initiator {
-    hs: HandshakeState,
-    pattern: Pattern,
-    /// The companion's static public key the XX handshake must show; `None` for
-    /// IK, where the pinned key is the one the handshake authenticates.
-    expect: Option<[u8; DH_LEN]>,
-    sent_pattern: bool,
+/// [`Initiator::finish`].
+pub struct Initiator<S: StaticDh = StaticSecret> {
+    hs: HandshakeState<S>,
     failed: bool,
 }
 
 impl Initiator {
-    /// A handshake keyed by `psk`: `Noise_IK` toward `companion_pinned` when the
-    /// companion's static public key is pinned, `Noise_XX` otherwise. For a
-    /// holder of the link key itself; a task the kernel derives the statics for
-    /// (`LinkKey::kernel_static`) uses [`Initiator::with_statics`] and never holds it.
-    pub fn new(psk: &[u8; PSK_BYTES], companion_pinned: Option<&[u8; DH_LEN]>) -> Result<Self, HandshakeError> {
-        let mut sk = kernel_static_key(psk);
-        let xx_pk = companion_pinned.is_none().then(|| companion_static_pubkey(psk));
-        let r = Self::with_statics(&sk, companion_pinned, xx_pk.as_ref());
-        secure_zero(&mut sk);
-        r
-    }
-
-    /// A handshake from the two statics the link needs, not the key they derive
-    /// from: `kernel_sk` is the robot's static private key
-    /// ([`kernel_static_key`]); `companion_pinned` the companion's pinned static
-    /// public key (`Noise_IK`), or, for `Noise_XX`, `companion_xx_pk` the public
-    /// key the XX companion must show ([`companion_static_pubkey`]). Neither
-    /// being given is a handshake that authenticates no one: refused.
+    /// A handshake from the two statics the link needs: our private key and
+    /// the companion public key pinned in the signed topology.
     pub fn with_statics(
         kernel_sk: &[u8; DH_LEN],
-        companion_pinned: Option<&[u8; DH_LEN]>,
-        companion_xx_pk: Option<&[u8; DH_LEN]>,
+        companion_pinned: &[u8; DH_LEN],
     ) -> Result<Self, HandshakeError> {
-        let (pattern, pb, expect) = match (companion_pinned, companion_xx_pk) {
-            (Some(_), _) => (Pattern::Ik, PATTERN_IK, None),
-            (None, Some(pk)) => (Pattern::Xx, PATTERN_XX, Some(*pk)),
-            (None, None) => return Err(HandshakeError::BadState),
-        };
-        let hs = HandshakeState::initiator(pattern, kernel_sk, companion_pinned, &prologue(pb));
-        Ok(Initiator { hs: hs?, pattern, expect, sent_pattern: false, failed: false })
+        Self::with_dh(StaticSecret::new(kernel_sk), companion_pinned)
+    }
+}
+
+impl<S: StaticDh> Initiator<S> {
+    /// As [`Initiator::with_statics`], for a robot static key that stays behind
+    /// `dh` (the kernel's `LinkKey::link_dh`): the handshake only asks it for
+    /// Diffie-Hellman results.
+    pub fn with_dh(
+        dh: S,
+        companion_pinned: &[u8; DH_LEN],
+    ) -> Result<Self, HandshakeError> {
+        let hs = HandshakeState::initiator_with(Pattern::Ik, dh, Some(companion_pinned), &prologue(PATTERN_IK))?;
+        Ok(Initiator { hs, failed: false })
     }
 
-    /// The pattern byte this handshake announces.
-    pub fn pattern_byte(&self) -> u8 {
-        match self.pattern {
-            Pattern::Ik => PATTERN_IK,
-            Pattern::Xx => PATTERN_XX,
-        }
-    }
-
-    /// Our static public key (what the companion checks against the key the link
-    /// key derives).
+    /// Robot public key pinned by the companion.
     pub fn local_static(&self) -> &[u8; DH_LEN] {
         self.hs.local_static()
     }
@@ -471,26 +379,14 @@ impl Initiator {
                 Ok(_) | Err(noise::Error::BufferTooSmall) => return Err(HandshakeError::UnexpectedPayload),
                 Err(e) => return Err(e.into()),
             }
-            // XX: the companion's static is known now, before ours goes out.
-            if let (Some(want), Some(got)) = (self.expect.as_ref(), self.hs.remote_static()) {
-                if !ct_eq(want, got) {
-                    return Err(HandshakeError::PeerKeyMismatch);
-                }
-            }
         }
         if !self.hs.is_my_turn() {
             return Ok(0);
         }
-        let mut off = 0usize;
-        if !self.sent_pattern {
-            out[0] = self.pattern_byte();
-            self.sent_pattern = true;
-            off = 1;
-        }
-        let body = &mut out[off + FRAME_HEAD..off + FRAME_HEAD + HANDSHAKE_MSG_MAX];
+        let body = &mut out[FRAME_HEAD..HANDSHAKE_OUT_MAX];
         let n = self.hs.write_message(eph, &[], body)?;
-        out[off..off + FRAME_HEAD].copy_from_slice(&(n as u16).to_be_bytes());
-        Ok(off + FRAME_HEAD + n)
+        out[..FRAME_HEAD].copy_from_slice(&(n as u16).to_be_bytes());
+        Ok(FRAME_HEAD + n)
     }
 
     /// The handshake hash: identical on both sides, unique to this session.

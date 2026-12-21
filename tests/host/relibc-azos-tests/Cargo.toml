@@ -12,6 +12,7 @@ description = "Host-side tests for the pure helpers of the relibc platform layer
 azos_abi = { path = "../../../crates/core/abi" }
 
 [dev-dependencies]
+azos_crng = { path = "../../../crates/core/crypto/crng" }
 azos_linux_abi = { path = "../../../crates/core/linux-abi" }
 
 [profile.release]

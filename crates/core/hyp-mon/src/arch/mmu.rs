@@ -1,23 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! EL2 stage-1 and the per-PE EL1 grant.
-//!
-//! The identity map is one level-1 table of 512 × 1 GiB blocks, a `const`: a
-//! 1:1 map does not depend on the load address, so no PE builds it and no
-//! pre-MMU atomic is needed. Gigabytes in [`DEVICE_GIBS`] are Device; the rest
-//! are Normal write-back, inner-shareable. The entry stub loads the table.
+//! EL2 stage-1, and the EL1 grant each PE gets. The identity map is a `const` of 512 × 1 GiB blocks. A 1:1 map ignores the load address, so no PE builds it and nothing atomic runs before the MMU is on.
 
 use super::ptcheck::PeSlots;
 use super::{MAX_PES, STACK_SIZE};
 use azos_hyp_api::{INV_EL2_MMU, INV_HOST_S2, INV_PSCI};
 
-/// 4 KiB TG0, 39-bit (T0SZ=25), inner WB cacheable + inner-shareable,
-/// PS = 40-bit, EL2 RES1 at bits 23 and 31.
+/// 4 KiB TG0, 39-bit (T0SZ=25), inner WB cacheable + inner-shareable, PS = 40-bit, EL2 RES1 at bits 23 and 31.
 pub const TCR_EL2: u64 =
     25 | (1 << 8) | (1 << 10) | (3 << 12) | (0 << 14) | (2 << 16) | (1 << 23) | (1 << 31);
 
-/// Gigabytes of the identity map that are Device (`CONFIG_HYP_MON_DEVICE_GIBS`).
-/// The monitor's own gigabyte must not be one: exclusives need Normal memory.
+/// Device gigabytes (`CONFIG_HYP_MON_DEVICE_GIBS`). The monitor's own gigabyte must not be one: exclusives need Normal memory.
 pub const DEVICE_GIBS: u64 = azos_hyp_api::parse_gib_mask(env!("AZOS_HYP_MON_DEVICE_GIBS"));
 
 const fn identity() -> [u64; 512] {
@@ -31,25 +24,21 @@ const fn identity() -> [u64; 512] {
 }
 
 #[repr(align(4096))]
-#[allow(dead_code)] // reason: the table walker reads it through TTBR0_EL2
+#[allow(dead_code, reason = "the table walker reads it through TTBR0_EL2")]
 struct L1([u64; 512]);
 
 #[no_mangle]
 static IDENTITY_L1: L1 = L1(identity());
 
-/// EL2 stacks, one per PE, in `.bss`. The entry stub forms each stack top from
-/// this symbol.
+/// Entry stub builds each stack top from this symbol.
 #[no_mangle]
 pub static mut HYP_STACKS: [[u8; STACK_SIZE]; MAX_PES] = [[0; STACK_SIZE]; MAX_PES];
 
-/// Stack slot by full affinity (`keys` first; the entry stub reads it) and the
-/// context handed back on resume.
+/// Slot by full affinity. `keys` is first, because the entry stub reads it. Resume hands the stored context back.
 #[no_mangle]
 static HYP_PE_SLOTS: PeSlots<MAX_PES> = PeSlots::new();
 
-/// The slot table, PC-relative. The symbol is global, and rustc would reach it
-/// through the GOT; this image never relocates, so that would be the link
-/// address.
+/// Slot table via a PC-relative load. A GOT global would be the link address: this image is never relocated.
 pub fn pe_slots() -> &'static PeSlots<MAX_PES> {
     let p: *const PeSlots<MAX_PES>;
     // SAFETY: the address of a static of this image.
@@ -64,12 +53,7 @@ pub fn pe_slots() -> &'static PeSlots<MAX_PES> {
     }
 }
 
-/// After the entry stub has turned EL2 stage-1 on. Sets the vectors, HCR, and
-/// the EL1 grants; the primary builds host stage-2 and every other entry
-/// attaches it. `slot` is this PE's stack index. `primary` is set only for the
-/// first entry of the boot PE: a return from power-down, including the boot
-/// PE, enters as a secondary. Returns to the stub, which `eret`s into EL1.
-///
+/// `primary` is set only on the boot PE's first entry. A return from power-down enters as a secondary, boot PE included.
 /// # Safety
 /// Called on every entry of a PE, from the entry stub, at EL2 with the MMU on.
 #[no_mangle]
@@ -82,7 +66,7 @@ pub unsafe extern "C" fn hyp_el2_init(slot: u64, primary: u64) {
     }
 
     unsafe {
-        // VBAR_EL2: PC-relative, so the PA.
+        // VBAR_EL2 from a PC-relative address, which makes it the PA.
         core::arch::asm!(
             "adrp {t}, _hyp_vectors",
             "add {t}, {t}, :lo12:_hyp_vectors",
@@ -90,9 +74,7 @@ pub unsafe extern "C" fn hyp_el2_init(slot: u64, primary: u64) {
             "isb",
             t = out(reg) _,
         );
-        // HCR_EL2: EL1 is AArch64, pointer auth is usable at EL1, and TSC traps
-        // every SMC. Stage-2 adds VM. The `hyp-tsc-off-canary` drops TSC, so
-        // SMCs pass through.
+        // HCR_EL2: EL1 is AArch64, pointer auth is usable at EL1, and TSC traps every SMC. Stage-2 adds VM. The `hyp-tsc-off-canary` drops TSC, so SMCs pass through.
         let tsc: u64 = if cfg!(feature = "hyp-tsc-off-canary") { 0 } else { 1 << 19 };
         core::arch::asm!(
             "msr HCR_EL2, {v}",
@@ -100,7 +82,7 @@ pub unsafe extern "C" fn hyp_el2_init(slot: u64, primary: u64) {
         );
         grant_el1();
     }
-    // Stage-2 is per PE: each PE takes the live map before EL1 runs on it.
+    // Stage-2 belongs to the PE. Each one takes the live map before EL1 runs there.
     if !primary {
         super::s2::attach_host_s2();
     }
@@ -113,7 +95,7 @@ pub unsafe extern "C" fn hyp_el2_init(slot: u64, primary: u64) {
         if !cfg!(feature = "hyp-tsc-off-canary") {
             crate::state::HYP.set_invariant(INV_PSCI);
         }
-        // Permissive host stage-2; the monitor image is a hole.
+        // Permissive host stage-2, with the monitor image left a hole.
         let (hole, len, top) = crate::arch::s2_hole();
         unsafe { super::s2::build_and_enable(hole, len, top) };
         let _ = INV_HOST_S2;
@@ -122,10 +104,7 @@ pub unsafe extern "C" fn hyp_el2_init(slot: u64, primary: u64) {
     crate::hyp_cpu_up(slot, primary as u64);
 }
 
-/// EL1 grants, matching `_azos_drop_to_el1`: FP/SIMD, debug, and PMU untrapped,
-/// the physical counter and (where present) the GICv3 system registers
-/// reachable, and `SCTLR_EL1` with the MMU off (`boot.S` rewrites it before
-/// EL1 compiled code) plus `CPACR_EL1`.
+/// Same grant as `_azos_drop_to_el1`. FP/SIMD, debug, and PMU stay untrapped. The physical counter is reachable, and so are the GICv3 registers when the CPU has them. `SCTLR_EL1` is left MMU-off; `boot.S` rewrites it before EL1 compiled code runs.
 unsafe fn grant_el1() {
     unsafe {
         core::arch::asm!(

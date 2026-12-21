@@ -25,7 +25,7 @@ set -u
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$REPO_ROOT"
 
-OUT="${OUT:-$(mktemp -d)}"
+OUT="${OUT:-$(mktemp -d "${TMPDIR:-/tmp}/coverage.XXXXXX")}" || exit 1
 mkdir -p "$OUT/prof" "$OUT/json" || { echo "cannot create $OUT" >&2; exit 1; }
 
 TC="$(ls -d "$HOME"/.rustup/toolchains/*/lib/rustlib/"$(rustc -vV | sed -n 's/^host: //p')"/bin 2>/dev/null | head -1)"

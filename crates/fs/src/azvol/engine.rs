@@ -3,24 +3,22 @@
 //! Copy-on-write block engine for one [`Inode`]. A committed block is never overwritten.
 //! File operations take `&mut Inode` beside `&mut Core`, so the cache and the engine stay disjoint fields.
 
-use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::crc32c::crc32c;
-use super::dev::{BlockDev, Blocks};
+use super::allocator::MAX_RUN;
+use super::csumcache::CsumCache;
+use super::dev::BlockDev;
 use super::extent;
 use super::freemap::FreeMap;
-use super::seal::{self, Sealer};
-use super::snap::{self, DeadEnt, SnapRec};
+use super::seal::Sealer;
+use super::snap::{DeadEnt, SnapRec};
 use super::layout::{
-    rd32, wr32, Extent, Geometry, IndexEnt, InodeDisk, Kind, NodeHdr, BLOCK_SIZE, BS, ENTRY_SIZE, INLINE_CAP,
+    Extent, Geometry, IndexEnt, InodeDisk, Kind, NodeHdr, BLOCK_SIZE, BS, ENTRY_SIZE, INLINE_CAP,
     MAX_FILE_BYTES, MAX_LEVEL, NODE_CAP, NODE_HDR,
 };
 use super::Error;
 
-/// Longest run the allocator hands out at once (64 MiB).
-const MAX_RUN: u32 = 1 << 14;
 /// Blocks read per device call when filling a caller's buffer.
 const READ_CHUNK: u64 = 64;
 
@@ -126,7 +124,7 @@ pub struct Core<D: BlockDev> {
     /// Blocks given up by committed trees, free once the commit is durable.
     pub pending: Vec<(u64, u32)>,
     pub pending_total: u64,
-    csum: BTreeMap<u64, (Vec<u8>, bool)>,
+    pub(super) csum: CsumCache,
     /// Retained generations, ascending (the snapshot table in memory).
     pub snaps: Vec<SnapRec>,
     /// First `snaps` index changed since the last commit (`usize::MAX` = none).
@@ -144,7 +142,7 @@ pub struct Core<D: BlockDev> {
     pub seal: Option<Sealer>,
     /// Unlink, truncate and commit may use the reserve ordinary writes leave free, so a copy-on-write volume can still delete.
     pub privileged: bool,
-    reserve: u64,
+    pub(super) reserve: u64,
 }
 
 impl<D: BlockDev> Core<D> {
@@ -157,7 +155,7 @@ impl<D: BlockDev> Core<D> {
             used,
             pending: Vec::new(),
             pending_total: 0,
-            csum: BTreeMap::new(),
+            csum: CsumCache::default(),
             snaps: Vec::new(),
             snaps_from: usize::MAX,
             dead: Vec::new(),
@@ -169,248 +167,6 @@ impl<D: BlockDev> Core<D> {
             privileged: false,
             reserve: 8 + geo.block_count / 256,
         }
-    }
-
-    pub fn txn_gen(&self) -> u64 {
-        self.gen + 1
-    }
-
-    fn csum_block(&mut self, idx: u64) -> Result<&mut (Vec<u8>, bool), Error> {
-        if !self.csum.contains_key(&idx) {
-            let mut v = vec![0u8; BLOCK_SIZE];
-            self.dev.read_blocks(self.geo.csum_start + idx, &mut v).map_err(|_| Error::Io)?;
-            self.csum.insert(idx, (v, false));
-        }
-        Ok(self.csum.get_mut(&idx).unwrap())
-    }
-
-    fn csum_get(&mut self, blk: u64) -> Result<u32, Error> {
-        let (idx, off) = self.geo.table_loc(blk);
-        let e = self.csum_block(idx)?;
-        Ok(rd32(&e.0, off))
-    }
-
-    fn csum_set(&mut self, blk: u64, v: u32) -> Result<(), Error> {
-        let (idx, off) = self.geo.table_loc(blk);
-        let e = self.csum_block(idx)?;
-        wr32(&mut e.0, off, v);
-        e.1 = true;
-        Ok(())
-    }
-
-    /// A sealed volume's table entry for `blk`: tag and sequence number.
-    fn entry_get(&mut self, blk: u64) -> Result<([u8; 16], u64), Error> {
-        let (idx, off) = self.geo.table_loc(blk);
-        let e = self.csum_block(idx)?;
-        Ok(seal::decode_entry(&e.0[off..]))
-    }
-
-    fn entry_set(&mut self, blk: u64, tag: &[u8; 16], seq: u64) -> Result<(), Error> {
-        let (idx, off) = self.geo.table_loc(blk);
-        let e = self.csum_block(idx)?;
-        seal::encode_entry(tag, seq, &mut e.0[off..]);
-        e.1 = true;
-        Ok(())
-    }
-
-    /// Write the checksum-table blocks changed since the last call.
-    pub fn flush_csums(&mut self) -> Result<(), Error> {
-        let idxs: Vec<u64> = self.csum.iter().filter(|(_, v)| v.1).map(|(k, _)| *k).collect();
-        let mut i = 0;
-        while i < idxs.len() {
-            let mut j = i + 1;
-            while j < idxs.len() && idxs[j] == idxs[j - 1] + 1 {
-                j += 1;
-            }
-            let mut buf = Vec::with_capacity((j - i) * BLOCK_SIZE);
-            for k in &idxs[i..j] {
-                buf.extend_from_slice(&self.csum[k].0);
-            }
-            self.dev.write_blocks(self.geo.csum_start + idxs[i], &buf).map_err(|_| Error::Io)?;
-            for k in &idxs[i..j] {
-                self.csum.get_mut(k).unwrap().1 = false;
-            }
-            i = j;
-        }
-        Ok(())
-    }
-
-    /// Write the bitmap blocks changed since the last call.
-    pub fn flush_bitmap(&mut self) -> Result<(), Error> {
-        let idxs = self.bitmap.take_dirty();
-        let mut i = 0;
-        while i < idxs.len() {
-            let mut j = i + 1;
-            while j < idxs.len() && idxs[j] == idxs[j - 1] + 1 {
-                j += 1;
-            }
-            let mut buf = vec![0u8; (j - i) * BLOCK_SIZE];
-            for (n, k) in idxs[i..j].iter().enumerate() {
-                self.bitmap.encode_block(*k, &mut buf[n * BLOCK_SIZE..(n + 1) * BLOCK_SIZE]);
-            }
-            if self.dev.write_blocks(self.geo.bitmap_start + idxs[i], &buf).is_err() {
-                self.bitmap.mark_all_dirty(&self.geo);
-                return Err(Error::Io);
-            }
-            i = j;
-        }
-        Ok(())
-    }
-
-    fn check_range(&self, first: u64, n: u64) -> Result<(), Error> {
-        match first.checked_add(n) {
-            Some(end) if first >= self.geo.data_start && end <= self.geo.block_count && n > 0 => Ok(()),
-            _ => Err(Error::Corrupt("block outside data area")),
-        }
-    }
-
-    /// Read `out.len() / BLOCK_SIZE` data blocks and verify each against the checksum table.
-    /// On a sealed volume, open each block. [`Error::Auth`] wipes `out`. No byte of a failed block is returned.
-    pub fn read_run(&mut self, first: u64, out: &mut [u8]) -> Result<(), Error> {
-        let n = (out.len() / BLOCK_SIZE) as u64;
-        self.check_range(first, n)?;
-        self.dev.read_blocks(first, out).map_err(|_| Error::Io)?;
-        if self.geo.sealed {
-            for i in 0..n {
-                let blk = first + i;
-                let (tag, seq) = self.entry_get(blk)?;
-                let key = self.seal.as_ref().ok_or(Error::KeyRequired)?;
-                if !key.open(blk, seq, &tag, &mut out[i as usize * BLOCK_SIZE..(i as usize + 1) * BLOCK_SIZE]) {
-                    out.fill(0);
-                    return Err(Error::Auth(blk));
-                }
-            }
-            return Ok(());
-        }
-        for i in 0..n {
-            let blk = &out[i as usize * BLOCK_SIZE..(i as usize + 1) * BLOCK_SIZE];
-            if crc32c(blk) != self.csum_get(first + i)? {
-                return Err(Error::Checksum(first + i));
-            }
-        }
-        Ok(())
-    }
-
-    /// Write data blocks and record their checksums.
-    /// A sealed volume seals each under a fresh sequence number and records the tag.
-    pub fn write_run(&mut self, first: u64, data: &[u8]) -> Result<(), Error> {
-        let n = (data.len() / BLOCK_SIZE) as u64;
-        self.check_range(first, n)?;
-        if self.geo.sealed {
-            let txn = self.txn_gen();
-            let mut ct = data.to_vec();
-            let mut tags = Vec::with_capacity(n as usize);
-            for i in 0..n {
-                let blk = first + i;
-                let key = self.seal.as_mut().ok_or(Error::KeyRequired)?;
-                let seq = key.next_seq(txn)?;
-                tags.push((key.seal(blk, seq, &mut ct[i as usize * BLOCK_SIZE..(i as usize + 1) * BLOCK_SIZE]), seq));
-            }
-            self.dev.write_blocks(first, &ct).map_err(|_| Error::Io)?;
-            for (i, (tag, seq)) in tags.iter().enumerate() {
-                self.entry_set(first + i as u64, tag, *seq)?;
-            }
-            return Ok(());
-        }
-        self.dev.write_blocks(first, data).map_err(|_| Error::Io)?;
-        for i in 0..n {
-            let c = crc32c(&data[i as usize * BLOCK_SIZE..(i as usize + 1) * BLOCK_SIZE]);
-            self.csum_set(first + i, c)?;
-        }
-        Ok(())
-    }
-
-    /// A free run of at most `want` blocks (next-fit), marked used.
-    pub fn alloc(&mut self, want: u32) -> Result<(u64, u32), Error> {
-        let free = self.geo.block_count - self.used;
-        let reserve = if self.privileged { 0 } else { self.reserve };
-        if free <= reserve {
-            return Err(Error::NoSpace);
-        }
-        let cap = (free - reserve).min(MAX_RUN as u64) as u32;
-        let want = want.min(cap).max(1);
-        let (s, l) = self.bitmap.find_run(want, self.geo.data_start).ok_or(Error::NoSpace)?;
-        for b in s..s + l as u64 {
-            self.bitmap.set(b);
-        }
-        self.used += l as u64;
-        if let Some(u) = self.undo.as_mut() {
-            u.push((s, l));
-        }
-        Ok((s, l))
-    }
-
-    /// `born` is the generation that wrote the run. The open transaction's blocks are freed at once.
-    /// A committed run a snapshot still names goes to the dead list (`versioned` only). Any other waits until the commit that stops naming it.
-    pub fn release(&mut self, start: u64, n: u32, born: u64, versioned: bool) {
-        if n == 0 {
-            return;
-        }
-        let txn = self.txn_gen();
-        if born == txn {
-            for b in start..start + n as u64 {
-                self.bitmap.clear(b);
-            }
-            self.used -= n as u64;
-        } else if versioned && snap::held(&self.snaps, born, txn) {
-            self.push_dead(DeadEnt { disk_blk: start, nblocks: n, born, died: txn });
-        } else {
-            self.pending.push((start, n));
-            self.pending_total += n as u64;
-        }
-    }
-
-    fn push_dead(&mut self, e: DeadEnt) {
-        if self.dead.len() > self.dead_base {
-            let last = self.dead.len() - 1;
-            if self.dead[last].continues_with(&e) {
-                self.dead[last].nblocks += e.nblocks;
-                self.dead_from = self.dead_from.min(last);
-                return;
-            }
-        }
-        self.dead_from = self.dead_from.min(self.dead.len());
-        self.dead.push(e);
-    }
-
-    /// Drop the open transaction and give back every block it allocated.
-    /// Nothing of it reached the disk bitmap or the superblock, so the in-memory map returns to the committed one.
-    pub fn rollback_txn(&mut self) {
-        if let Some(runs) = self.undo.as_mut() {
-            for (s, l) in core::mem::take(runs) {
-                for b in s..s + l as u64 {
-                    if self.bitmap.clear(b) {
-                        self.used -= 1;
-                    }
-                }
-            }
-        }
-        self.pending.clear();
-        self.pending_total = 0;
-        self.dead.truncate(self.dead_base);
-        self.dead_from = usize::MAX;
-    }
-
-    /// Free the deferred runs once the superblock that stops naming them is durable.
-    /// Returns them sorted, adjacent runs merged up to `MAX_RUN`, for the device to discard.
-    pub fn apply_pending(&mut self) -> Vec<(u64, u32)> {
-        let mut p = core::mem::take(&mut self.pending);
-        for &(s, n) in &p {
-            for b in s..s + n as u64 {
-                self.bitmap.clear(b);
-            }
-            self.used -= n as u64;
-        }
-        self.pending_total = 0;
-        p.sort_unstable();
-        let mut runs: Vec<(u64, u32)> = Vec::with_capacity(p.len());
-        for (s, n) in p {
-            match runs.last_mut() {
-                Some(r) if r.0 + r.1 as u64 == s && r.1 + n <= MAX_RUN => r.1 += n,
-                _ => runs.push((s, n)),
-            }
-        }
-        runs
     }
 
     /// Read the extent list from the record's root, checking each node's checksum, magic, level, owner, generation and block.

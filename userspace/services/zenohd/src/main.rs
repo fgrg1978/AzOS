@@ -5,6 +5,10 @@
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 extern crate alloc;
 
@@ -18,9 +22,11 @@ use azos_abi::invoke::{pledge_case, pledge_class, CLASS_NET, CLASS_READ, CLASS_W
 use azos_abi::syscall_nr::{CASE_AUTHORITY, CASE_BLOCK_WAKE};
 use azos_decisions::{DecisionsIdl, DECISIONS_ID};
 use azos_libsys as sys;
+use azos_rpc::endpoint::{call, Endpoints, Sys};
+use azos_rpc::stream::{self, ipv4, socket::Peer};
 use azos_ualloc::UserAlloc;
 use azos_zenoh::Zid;
-use gw::{Config, Gw, Host, Invoked, Link, State, Warrant};
+use gw::{Config, Gw, Host, Invoked, State, Warrant};
 use route::Iface;
 
 use azos_idl::MsgDesc;
@@ -39,33 +45,14 @@ const STEADY: u32 = pledge_case(CASE_AUTHORITY)
     | pledge_class(CLASS_READ)
     | pledge_class(CLASS_WRITE)
     | pledge_class(CLASS_NET);
-/// Longest wait between redials, ms.
-const REDIAL_MAX_MS: u64 = 5_000;
-/// Idle wait of the loop, ms.
-const IDLE_MS: u64 = 1;
 
 fn put(line: &str) {
     let _ = sys::console_write(sys::STDOUT, line.as_bytes());
 }
 
 struct Kernel {
-    /// Pool index -> handle, looked up once.
-    handles: Vec<(u32, u32)>,
+    endpoints: Endpoints<Sys>,
     decisions: u32,
-}
-
-impl Kernel {
-    fn handle(&mut self, index: u32) -> Option<u32> {
-        if let Some(&(_, h)) = self.handles.iter().find(|(i, _)| *i == index) {
-            return Some(h);
-        }
-        let h = sys::cap_lookup(sys::ty::ENDPOINT.raw(), index);
-        if h <= 0 {
-            return None;
-        }
-        self.handles.push((index, h as u32));
-        Some(h as u32)
-    }
 }
 
 impl Host for Kernel {
@@ -78,49 +65,14 @@ impl Host for Kernel {
     }
 
     fn invoke(&mut self, endpoint: u32, req: &mut MsgDesc, w: &Warrant) -> Invoked {
-        let refused = |rc: i64, expiry_ns| Invoked { result: Err(rc), expiry_ns };
-        let Some(ep) = self.handle(endpoint) else { return refused(-1, 0) };
         // Call right only, badged with the gateway's id of the query, lapsing with the query.
         // The kernel decides whether the row may derive it. The call decides whether the server is reached. Both leave their decision records.
-        let expiry_ns = sys::vdso_now_ns() + w.life_ns;
-        let h = sys::cap_derive(ep, CALL, w.badge, expiry_ns);
-        if h <= 0 {
-            return refused(h as i64, 0);
-        }
-        req.deadline = sys::vdso_now_ns() + w.deadline_ns;
-        let rc = call_word(h as u32, req);
-        let _ = sys::close_typed(h as u32);
-        Invoked { result: if rc == 0 { Ok(()) } else { Err(rc as i64) }, expiry_ns }
+        let derive = |ep| sys::cap_derive(ep, CALL, w.badge, w.expiry_ns);
+        self.endpoints.call_derived(endpoint, req, w, derive)
     }
 
     fn decisions(&mut self, req: &mut MsgDesc) -> Result<(), i64> {
-        match call_word(self.decisions, req) {
-            0 => Ok(()),
-            rc => Err(rc as i64),
-        }
-    }
-}
-
-struct Tcp(u32);
-
-impl Link for Tcp {
-    fn send(&mut self, bytes: &[u8]) -> bool {
-        let (mut at, mut waited) = (0, 0);
-        while at < bytes.len() {
-            let n = sys::send_typed(self.0, &bytes[at..]);
-            if n > 0 {
-                at += n as usize;
-                waited = 0;
-            } else {
-                // A full window answers 0. A segment that did not leave answers -1. A dead connection stays so, and the wait gives up.
-                waited += 1;
-                if waited > 200 {
-                    return false;
-                }
-                sys::sleep(1);
-            }
-        }
-        true
+        call(self.decisions, req)
     }
 }
 
@@ -138,30 +90,13 @@ fn lendable_endpoint() -> Result<u32, usize> {
     route::sole_lendable(held, lend)
 }
 
-fn ipv4(s: &str) -> Option<[u8; 4]> {
-    let mut out = [0u8; 4];
-    let mut it = s.split('.');
-    for o in out.iter_mut() {
-        *o = it.next()?.parse().ok()?;
-    }
-    it.next().is_none().then_some(out)
-}
-
-fn dial(ip: [u8; 4], port: u16) -> Option<u32> {
-    let cap = sys::socket_typed(sys::SocketKind::TCP4, None);
-    if cap < 0 {
-        return None;
-    }
-    if sys::connect_typed(cap as u32, &sys::SockAddr::v4(ip, port), sys::NO_DEADLINE) < 0 {
-        let _ = sys::close_typed(cap as u32);
-        return None;
-    }
-    Some(cap as u32)
-}
-
 #[sys::main(panic_exit = 70)]
 fn main() -> ! {
     put("[zenohd] AzOS Zenoh gateway\n");
+    let remote = Peer::from_topology(azos_limits::ZENOH_ROUTER_NODE as u32).unwrap_or_else(|why| {
+        put(&format!("[zenohd] {why}, refusing to run\n"));
+        sys::exit(2);
+    });
     let dec_index = match lendable_endpoint() {
         Ok(i) => i,
         Err(0) => {
@@ -214,46 +149,24 @@ fn main() -> ! {
     if sys::domain::pledge(STEADY).is_err() {
         put("[zenohd] cannot narrow to the steady state: running with the full call set\n");
     }
-    let mut kernel = Kernel { handles: Vec::new(), decisions: decisions as u32 };
+    let mut kernel = Kernel { endpoints: Endpoints::default(), decisions: decisions as u32 };
     let mut gw = Gw::new(cfg, exports);
-    let mut wait = 250;
-    let mut buf = [0u8; 2 + gw::BATCH as usize];
-    loop {
-        let Some(sock) = dial(router, port) else {
-            sys::sleep(wait);
-            wait = (wait * 2).min(REDIAL_MAX_MS);
-            continue;
-        };
-        wait = 250;
-        let mut link = Tcp(sock);
+    remote.serve(router, port, stream::ZENOH, |link| {
         gw.reset();
-        gw.start(&mut kernel, &mut link);
-        while gw.state() != State::Dead {
-            let n = sys::recv_typed(sock, &mut buf);
-            if n > 0 {
-                gw.on_bytes(&mut kernel, &mut link, &buf[..n as usize]);
-            } else if n < 0 {
-                break;
-            }
-            gw.tick(&mut kernel, &mut link);
-            if n <= 0 {
-                sys::sleep(IDLE_MS);
-            }
+        gw.start(&mut kernel, link);
+        if gw.state() != State::Dead {
+            link.pump(sys::sleep, |link, bytes| {
+                if !bytes.is_empty() {
+                    gw.on_bytes(&mut kernel, link, bytes);
+                }
+                gw.tick(&mut kernel, link);
+                gw.state() != State::Dead
+            });
         }
         let s = gw.stats;
         put(&format!(
             "[zenohd] link lost: {} queries ({} served, {} refused, {} bad, {} busy), {} topics\n",
             s.queries, s.served, s.refused, s.bad, s.busy, s.published
         ));
-        let _ = sys::close_typed(sock);
-        sys::sleep(wait);
-    }
-}
-
-/// Descriptor-form call on the endpoint word `ep`: 0, or the failed call's negative errno (`CapKind` for a word that is no endpoint).
-fn call_word(ep: u32, msg: &mut MsgDesc) -> isize {
-    match sys::CapRef::from_raw(ep) {
-        Some(ep) => sys::ipc::call_msg(ep, msg).map_or_else(|e| -(e.code() as isize), |()| 0),
-        None => -(sys::Status::CapKind as isize),
-    }
+    })
 }

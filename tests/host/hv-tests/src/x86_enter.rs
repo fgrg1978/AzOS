@@ -1,20 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `Hypervisor::enter` for an AzOS guest on SVM (`azos_arch_x86_64::hv::vcpu`):
-//! the vCPU is built on its first entry, then the entry loops *VMRUN, decode,
-//! serve* and returns to the monitor's loop only for what it has to handle.
-//!
-//! The function under test is the real `enter`; what is scripted is the CPU
-//! (`Fake`: each `VMRUN` runs the next step of the guest, which leaves the
-//! exit the hardware would) and the kernel (`Host`: pages from the allocator
-//! and the VM's virtual APICs, the same `azos_hv::{vlapic, vioapic}` models
-//! the kernel's host runs). WHY: `VMRUN` cannot run in QEMU's TCG for the
-//! host tests, and a wrong word in the entry (the intercept list, the state a
-//! restarted vCPU starts in, a TLB flush that is not asked for) is a guest
-//! that dies or reads stale memory with no message.
-//!
-//! The entry keeps its slots, the table epoch and the per-CPU records in
-//! statics, so the tests take one lock and release what they claimed.
+//! `VMRUN` cannot run under QEMU TCG here, so `Fake` and `Host` script the CPU and kernel under the real `enter`. Statics mean one lock per test.
 
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::collections::VecDeque;
@@ -38,8 +24,6 @@ const START_INFO: u64 = 0x6000;
 const FP_BYTES: usize = 832;
 const VIRTIO: u64 = 0x1000_1000;
 const TSC_PER_TICK: u64 = 3;
-
-// ── the kernel ──────────────────────────────────────────────────────────
 
 struct Host {
     vcpus: u8,
@@ -66,7 +50,6 @@ impl Host {
         VmInfo { vcpus: self.vcpus, tsc_khz: TSC_KHZ, apic_khz: APIC_KHZ }
     }
 
-    /// The VM's interrupt controllers, for a test that plays the guest or a device.
     fn with_vm<R>(&self, f: impl FnOnce(&mut Vm) -> R) -> R {
         let mut g = self.vm.lock().unwrap();
         f(g.get_or_insert_with(|| vm(self.vcpus as u32)))
@@ -122,9 +105,6 @@ impl VmHost for Host {
     }
 }
 
-// ── the CPU ─────────────────────────────────────────────────────────────
-
-/// What the CPU found at a `VMRUN`.
 #[derive(Clone, Copy, Debug)]
 struct Seen {
     rip: u64,
@@ -152,8 +132,7 @@ struct Fake {
     cpu: usize,
     /// Report the thread as moved to another CPU this many times before running.
     moves: u32,
-    /// What runs while the thread is between the decision and the entry, with
-    /// interrupts off in the real machine (it can be preempted there).
+    /// Runs between the decision and the entry, where the real machine has interrupts off and can still be preempted.
     on_move: Option<Box<dyn FnMut()>>,
 }
 
@@ -228,8 +207,6 @@ impl Machine for Fake {
     }
 }
 
-// ── steps of the guest ──────────────────────────────────────────────────
-
 fn exit(v: &mut VcpuMem, code: u64, info1: u64, info2: u64, next: u64) {
     v.vmcb.wr64(off::EXIT_CODE, code);
     v.vmcb.wr64(off::EXIT_INFO_1, info1);
@@ -237,13 +214,11 @@ fn exit(v: &mut VcpuMem, code: u64, info1: u64, info2: u64, next: u64) {
     v.vmcb.wr64(off::NEXT_RIP, next);
 }
 
-/// `hlt` at the current RIP.
 fn hlt(v: &mut VcpuMem) {
     let at = v.vmcb.rd64(off::RIP);
     exit(v, code::HLT, 0, 0, at + 1);
 }
 
-/// `cpuid` of `leaf` at the current RIP.
 fn cpuid(leaf: u64) -> impl FnOnce(&mut VcpuMem) {
     move |v| {
         let at = v.vmcb.rd64(off::RIP);
@@ -253,7 +228,6 @@ fn cpuid(leaf: u64) -> impl FnOnce(&mut VcpuMem) {
     }
 }
 
-/// `in al, dx` (or `out dx, al`) on `port` at the current RIP.
 fn port_io(port: u16, write: bool, size_bits: u64, string: bool) -> impl FnOnce(&mut VcpuMem) {
     move |v| {
         let at = v.vmcb.rd64(off::RIP);
@@ -266,20 +240,15 @@ fn ctx_for(root: u64, vcpu: u8) -> GuestCtx {
     GuestCtx::new(Stage2Root { root, aux: 4 }, 1, vcpu, ENTRY, START_INFO)
 }
 
-/// The vCPU's pages, as the entry left them.
 fn mem(ctx: &GuestCtx) -> &'static mut VcpuMem {
-    // SAFETY: `frame[0]` is the address of the slot's pages, which the test's
-    // `Host` allocated and keeps until `slots_release`.
+    // SAFETY: `frame[0]` is the address of the slot's pages, which the test's `Host` allocated and keeps until `slots_release`.
     unsafe { &mut *(ctx.frame[0] as *mut VcpuMem) }
 }
-
-// ── the test bench ──────────────────────────────────────────────────────
 
 static LOCK: Mutex<()> = Mutex::new(());
 static ROOTS: AtomicU64 = AtomicU64::new(0x10_0000);
 
-/// One test: the entry's statics are shared, so one at a time, and the slots
-/// it claimed are given back when it ends.
+/// The entry's statics are shared, so one test at a time, and claimed slots are released at the end.
 struct Bench {
     _g: MutexGuard<'static, ()>,
     m: Fake,
@@ -312,8 +281,6 @@ impl Drop for Bench {
     }
 }
 
-// ── the first entry ─────────────────────────────────────────────────────
-
 #[test]
 fn the_boot_cpu_is_built_in_the_pvh_state_with_the_maps_and_intercepts_the_guest_needs() {
     let mut b = Bench::new(1);
@@ -331,7 +298,7 @@ fn the_boot_cpu_is_built_in_the_pvh_state_with_the_maps_and_intercepts_the_guest
     assert_eq!(s.xcr0, 1, "a guest starts with x87 only");
     let need = icpt::CPUID | icpt::NMI | icpt::INTR | icpt::IOIO_PROT | icpt::MSR_PROT | icpt::HLT | icpt::SHUTDOWN;
     assert_eq!(s.w3 & need, need);
-    // The permission maps: every port exits, and the MSRs are the map the guest policy builds.
+    // Every port exits, and the MSR map is the one the guest policy builds.
     // SAFETY: the maps are pages the host allocated for the entry and keeps.
     let (io, ms) = unsafe {
         (
@@ -362,8 +329,6 @@ fn an_entry_that_does_not_fit_32_bits_or_a_vm_without_an_asid_is_not_run() {
     assert_eq!(b.enter(&mut c), Exit::InvalidState, "a vCPU past the VM's count");
     assert!(b.m.seen.is_empty(), "nothing ran");
 }
-
-// ── what is answered without leaving ────────────────────────────────────
 
 #[test]
 fn cpuid_is_answered_in_the_entry_and_the_guest_runs_on() {
@@ -467,9 +432,7 @@ fn a_thread_that_moved_between_the_decision_and_the_entry_prepares_again() {
 
 #[test]
 fn a_guest_is_not_published_as_running_before_the_entry_is_certain() {
-    // A thread that is between the decision and the entry (interrupts about to
-    // go off, or on again to allocate, or moved) runs no guest: a flush must
-    // not kick that CPU and wait for the thread to be scheduled again.
+    // Between the decision and the entry the thread runs no guest, so a flush must not kick that CPU and wait.
     let mut b = Bench::new(1);
     let root = b.root();
     let mut c = ctx_for(root, 0);
@@ -480,7 +443,6 @@ fn a_guest_is_not_published_as_running_before_the_entry_is_certain() {
     b.m.then(hlt);
     assert_eq!(b.enter(&mut c), Exit::Wait);
     assert!(!kicked.load(Ordering::SeqCst), "nothing ran, nothing to wait for");
-    // And once the guest has exited, the CPU is free of it.
     flush(1, usize::MAX, &mut |_| kicked.store(true, Ordering::SeqCst));
     assert!(!kicked.load(Ordering::SeqCst), "published only while the guest runs");
 }
@@ -497,8 +459,6 @@ fn a_guest_that_exits_all_the_time_still_gives_the_hart_back() {
     let ran = b.m.seen.len();
     assert!((100..1000).contains(&ran), "bounded, not one round per call: {ran}");
 }
-
-// ── device accesses ─────────────────────────────────────────────────────
 
 /// A nested fault on `gpa` for `mov [eax], ebx` (the CPU's own copy of the bytes, as decode assists give).
 fn mmio_store(gpa: u64) -> impl FnOnce(&mut VcpuMem) {
@@ -523,7 +483,6 @@ fn a_device_store_goes_to_the_monitor_and_is_stepped_over_at_its_answer() {
     assert_eq!(e, Exit::Mmio(access));
     assert_eq!(c.mmio_value, 0xDEAD_0007, "the value the store writes");
     assert_eq!(mem(&c).vmcb.rd64(off::RIP), ENTRY, "not stepped over until the model answered");
-    // The monitor answers (the loop's `complete`), and the next entry steps over it.
     c.completed = Some(MmioDone { access, value: 0 });
     assert_eq!(b.enter(&mut c), Exit::Wait);
     assert_eq!(b.m.seen[1].rip, ENTRY + 2);
@@ -552,14 +511,12 @@ fn a_load_from_a_device_gets_the_answer_in_its_register() {
     assert_eq!(mem(&c).run.regs.rbx, 0x7472_6976, "\"virt\"");
 }
 
-// ── interrupts ──────────────────────────────────────────────────────────
-
 #[test]
 fn a_device_line_reaches_the_guest_through_the_ioapic_at_the_next_entry() {
     let mut b = Bench::new(1);
     let root = b.root();
     let mut c = ctx_for(root, 0);
-    // The guest enables interrupts and halts; its OS has set the APIC up and routed pin 5.
+    // The guest enables interrupts and halts. Its OS has set the APIC up and routed pin 5.
     b.m.then(|v| {
         let f = v.vmcb.rd64(off::RFLAGS);
         v.vmcb.wr64(off::RFLAGS, f | 1 << 9);
@@ -571,7 +528,7 @@ fn a_device_line_reaches_the_guest_through_the_ioapic_at_the_next_entry() {
         x2apic_up(vm, 0);
         route(vm, 5, 0x35, 0);
     });
-    // The device model raised line 5 (`Vcpu::inject`); the monitor's loop hands it over in `irqs`.
+    // Line 5 raised while halted, handed over in `irqs`.
     c.irqs = 1 << 5;
     assert_eq!(b.enter(&mut c), Exit::Wait);
     assert_eq!(c.irqs, 0, "taken");
@@ -585,8 +542,7 @@ fn an_interrupt_the_guest_cannot_take_yet_asks_for_the_window() {
     let mut b = Bench::new(1);
     let root = b.root();
     let mut c = ctx_for(root, 0);
-    // The PVH start state has interrupts off. (A `hlt` there would be served as
-    // a wake-up, with a vector requested; a tick ends the second entry.)
+    // PVH starts with interrupts off. A `hlt` there is a wake-up with a vector requested. A tick ends the second entry.
     b.m.then(hlt).then(|v| exit(v, code::INTR, 0, 0, 0));
     assert_eq!(b.enter(&mut c), Exit::Wait);
     b.host.with_vm(|vm| {
@@ -599,8 +555,6 @@ fn an_interrupt_the_guest_cannot_take_yet_asks_for_the_window() {
     assert_eq!(s.event_inj & ctl::EVENT_VALID, 0, "nothing injected into a guest with IF clear");
     assert!(s.window, "the exit when it can");
 }
-
-// ── the other processors ────────────────────────────────────────────────
 
 #[test]
 fn an_application_processor_waits_for_its_startup_ipi_and_then_runs_in_real_mode() {
@@ -665,8 +619,6 @@ fn x86_64_an_application_processor_started_after_a_pause_has_the_tsc_the_running
     assert_eq!(offsets.len(), first.len() + second.len() - 1);
 }
 
-// ── the nested TLB ──────────────────────────────────────────────────────
-
 #[test]
 fn the_nested_tlb_is_flushed_when_the_tables_changed_or_another_guest_ran_on_the_cpu() {
     let mut b = Bench::new(2);
@@ -684,7 +636,6 @@ fn the_nested_tlb_is_flushed_when_the_tables_changed_or_another_guest_ran_on_the
     assert_eq!(b.m.seen[2].tlb, ctl::TLB_FLUSH_ASID, "the CPU can flush by ASID");
     assert_eq!(b.enter(&mut a), Exit::Wait);
     assert_eq!(b.m.seen[3].tlb, ctl::TLB_DO_NOTHING, "once");
-    // Another guest's vCPU ran here, and this one comes back.
     assert_eq!(b.enter(&mut other), Exit::Wait);
     assert_eq!(b.enter(&mut a), Exit::Wait);
     let last = b.m.seen.len() - 1;
@@ -710,15 +661,12 @@ fn a_flush_makes_the_cpu_that_runs_the_guest_leave_it_and_waits_for_that() {
         assert_eq!(rx.recv().unwrap(), 0, "the CPU that runs the guest is the one kicked");
         assert!(!done2.load(Ordering::SeqCst), "the flush waits for the guest to leave");
         *thread2.lock().unwrap() = Some(t);
-        // The kick has landed: the guest exits.
         hlt(v)
     });
     assert_eq!(b.enter(&mut c), Exit::Wait);
     thread.lock().unwrap().take().unwrap().join().unwrap();
     assert!(done.load(Ordering::SeqCst), "and returns once it has");
 }
-
-// ── lifetime ────────────────────────────────────────────────────────────
 
 #[test]
 fn a_vcpu_that_starts_again_reuses_its_pages_and_starts_over() {
@@ -732,7 +680,6 @@ fn a_vcpu_that_starts_again_reuses_its_pages_and_starts_over() {
     assert_eq!(b.enter(&mut c), Exit::Wait);
     let pages = b.host.pages.lock().unwrap().len();
     let first = c.frame[0];
-    // The monitor starts the vCPU again: a new context, the same stage-2 root.
     let mut again = ctx_for(root, 0);
     b.m.then(hlt);
     assert_eq!(b.enter(&mut again), Exit::Wait);
@@ -753,12 +700,10 @@ fn destroying_the_vm_gives_back_its_pages_and_its_interrupt_controllers() {
     let freed = b.host.freed.lock().unwrap().clone();
     assert_eq!(freed, vec![(pa, vcpu::vcpu_pages(FP_BYTES))]);
     assert_eq!(*b.host.released.lock().unwrap(), vec![1]);
-    // Released once: a second destroy finds nothing.
+    // Released once. A second destroy finds nothing.
     slots_release(&b.host, root);
     assert_eq!(b.host.freed.lock().unwrap().len(), 1);
 }
-
-// ── the FP state and XCR0 ───────────────────────────────────────────────
 
 #[test]
 fn the_guests_xcr0_is_what_it_set_and_nothing_else_the_host_offers() {

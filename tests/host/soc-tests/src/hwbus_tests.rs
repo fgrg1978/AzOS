@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The hardware bus hands a bound driver its device; the device's tree node
-//! is the key the SoC frameworks look its resources up with.
+//! A bound device's tree node is the key SoC frameworks use to look up its resources.
 use crate::support::*;
 use azos_hwbus::Device;
 use azos_soc::clk::ClockTree;

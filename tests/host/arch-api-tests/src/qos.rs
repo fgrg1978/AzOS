@@ -112,7 +112,7 @@ fn window() -> (Box<[u64; 4]>, qos::Mapped) {
 }
 
 #[test]
-fn mapped_reaches_every_word_of_its_window() {
+fn mapped_reaches_every_window_word() {
     use qos::Regs;
     let (_mem, m) = window();
     assert_eq!(m.read64(8), 0x1122_3344_5566_7788);
@@ -124,7 +124,7 @@ fn mapped_reaches_every_word_of_its_window() {
 
 #[test]
 #[should_panic(expected = "past its window")]
-fn mapped_refuses_a_read_past_its_window() {
+fn mapped_refuses_read_past_window() {
     use qos::Regs;
     let (_mem, m) = window();
     m.read32(32);
@@ -132,7 +132,7 @@ fn mapped_refuses_a_read_past_its_window() {
 
 #[test]
 #[should_panic(expected = "past its window")]
-fn mapped_refuses_a_wide_access_straddling_the_end() {
+fn mapped_refuses_straddling_wide_access() {
     use qos::Regs;
     let (_mem, m) = window();
     m.write64(28, 1);
@@ -140,7 +140,7 @@ fn mapped_refuses_a_wide_access_straddling_the_end() {
 
 #[test]
 #[should_panic(expected = "past its window")]
-fn mapped_refuses_an_offset_that_wraps() {
+fn mapped_refuses_wrapping_offset() {
     use qos::Regs;
     let (_mem, m) = window();
     m.read32(usize::MAX - 1);

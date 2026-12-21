@@ -135,7 +135,7 @@ impl LastTx {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "the download loop takes transfer policy and runtime hooks separately")]
 fn fetch_inner(
     net: &dyn UdpTransport,
     server_ip: [u8; 4],

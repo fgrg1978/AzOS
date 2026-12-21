@@ -1,73 +1,38 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Reflex Daemon -local obstacle avoidance without companion connection.
-//!
-//! Runs as a user-mode process alongside companion_client. Continuously reads
-//! the rangefinder and IMU, and overrides motor commands when danger is
-//! detected. This is a safety layer that works even if the companion server
-//! is unreachable or the TCP link is down.
-//!
-//! Priority: reflex overrides companion commands when triggered.
-//! Implementation: reads sensors at high rate, publishes motor commands
-//! only when an override is needed (obstacle or tilt detected).
-//!
-//! Behaviors (Brooks subsumption style, highest priority first):
-//!   1. E-STOP:  extreme tilt (fall) → motors off
-//!   2. BACKUP:  obstacle < CRITICAL_MM → reverse briefly
-//!   3. TURN:    obstacle < WARNING_MM → turn away
-//!   4. PASS:    no danger → do nothing (companion_client controls)
+//! Obstacle reflex beside companion_client. Tilt stops the motors, then a close obstacle backs up, then a warning turns. Otherwise the companion drives.
+//! It overrides the companion's commands when triggered, and works with the companion unreachable or its link down.
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 use azos_libsys as sys;
 use sys::dev::{MotorCall, MotorClient, Regs};
 
-// ── Constants ────────────────────────────────────────────────────────────────
+const OBSTACLE_CRITICAL_MM: u16 = 150;
+const OBSTACLE_WARNING_MM: u16 = 400;
+const OBSTACLE_CLEAR_MM: u16 = 600;
 
-// Obstacle thresholds (mm)
-const OBSTACLE_CRITICAL_MM: u16 = 150;   // immediate reverse
-const OBSTACLE_WARNING_MM: u16 = 400;    // turn away
-const OBSTACLE_CLEAR_MM: u16 = 600;      // resume normal
-
-// Tilt threshold (milli-g, ~45 degrees)
+/// Lateral acceleration, milli-g, about 45 degrees.
 const TILT_ESTOP_MG: i32 = 700;
 
-// Motor speeds
-//
-// This file used to carry `BACKUP_SPEED = 30` / `TURN_SPEED = 40` and
-// reverse by passing their negation to the speed call, on the strength of a
-// libsys doc that read "signed: positive = forward, negative = reverse".
-//
-// That doc was wrong. The `Motor` interface's `speed` takes an UNSIGNED
-// percentage and always drives forward, and `motor_set`
-// (crates/domains/robot/robot/src/motor.rs) clamps it with `speed_pct.min(100)`. A
-// sign-extended -30 arrives as 0xFFFF...E2 and clamps to 100 — so "reverse
-// away from the obstacle" drove BOTH MOTORS FULL SPEED FORWARD INTO IT. On
-// QEMU that was a log line; on the robot it is a collision, and it is the
-// reason this daemon is here at all.
-//
-// Until `drive` existed, the motor ABI could not express a
-// (direction, speed) pair in one call — `speed` drives forward only,
-// `direction` drives at a kernel-fixed 50% only — so this daemon ran every
-// reflex at 50% rather than the 30/40 it was designed to ask for. `drive`
-// carries both, so the intended speeds are restored below.
+// `speed` is an unsigned percent and always drives forward. `motor_set` clamps with `speed_pct.min(100)`, so a sign-extended -30 (0xFFFF...E2) becomes 100.
+// Direction is `drive`. `speed` is forward only, and `direction` is a fixed 50%.
 const BACKUP_SPEED_PCT: u32 = 30;
 const TURN_SPEED_PCT: u32 = 40;
 
-// Timing
-const REFLEX_PERIOD_MS: u64 = 25;       // 40 Hz -faster than companion's 20 Hz
-const BACKUP_DURATION_MS: u64 = 500;     // reverse for 500ms
-const TURN_DURATION_MS: u64 = 400;       // turn for 400ms
-const ESTOP_HOLD_MS: u64 = 2000;         // hold e-stop for 2s before re-checking
+const REFLEX_PERIOD_MS: u64 = 25; // 40 Hz. The companion loop is 20 Hz.
+const BACKUP_DURATION_MS: u64 = 500;
+const TURN_DURATION_MS: u64 = 400;
+const ESTOP_HOLD_MS: u64 = 2000;
 
-// Sensor types — re-exported from libsys
 use sys::{SENSOR_TYPE_IMU, SENSOR_TYPE_RANGE};
 
-/// How old a sample may be, by sensor: five periods of the stream's rate
-/// (Kconfig), never under this floor. A read answers the stream's newest sample,
-/// not a measurement made during the call, so a producer that stopped is told by
-/// its stamp.
+/// Oldest sample still accepted: five periods of the stream rate, never under this floor. A read returns the newest sample, not a measurement taken during the call.
 const SAMPLE_FLOOR_NS: u64 = 200_000_000;
 
 fn fresh(acq_ns: u64, rate_hz: u32) -> bool {
@@ -78,11 +43,8 @@ fn fresh(acq_ns: u64, rate_hz: u32) -> bool {
     )
 }
 
-// Motor IDs
 const MOTOR_LEFT: u64 = 0;
 const MOTOR_RIGHT: u64 = 1;
-
-// ── Sensor reading ──────────────────────────────────────────────────────────
 
 struct ReflexSensors {
     range_front: u16,
@@ -95,16 +57,15 @@ struct ReflexSensors {
 impl ReflexSensors {
     fn new() -> Self {
         Self {
-            range_front: u16::MAX,  // assume clear until first read
+            range_front: u16::MAX, // clear until the first read
             range_right: u16::MAX,
             accel_x_mg: 0,
             accel_y_mg: 0,
-            accel_z_mg: 1000,       // assume upright (1g on Z)
+            accel_z_mg: 1000, // upright, 1 g on Z
         }
     }
 
     fn read(&mut self) {
-        // Rangefinder: 4 bytes
         let mut range_buf = [0u8; 4];
         // SAFETY: written once by `motor_caps_init` before this loop runs.
         if matches!(sys::dev::sensor_read(unsafe { CAP_RANGE }, &mut range_buf),
@@ -113,7 +74,6 @@ impl ReflexSensors {
             self.range_right = u16::from_le_bytes([range_buf[2], range_buf[3]]);
         }
 
-        // IMU: 24 bytes (only need accel for tilt detection)
         let mut imu_buf = [0u8; 24];
         if matches!(sys::dev::sensor_read(unsafe { CAP_IMU }, &mut imu_buf),
                     Ok(s) if s.len >= 12 && fresh(s.acq_ns, azos_limits::SENSOR_IMU_HZ as u32)) {
@@ -130,8 +90,6 @@ impl ReflexSensors {
     }
 
     fn is_tilted(&self) -> bool {
-        // Tilt detected when lateral acceleration exceeds threshold
-        // (robot is falling or tipped)
         abs_i32(self.accel_x_mg) > TILT_ESTOP_MG
             || abs_i32(self.accel_y_mg) > TILT_ESTOP_MG
     }
@@ -153,48 +111,25 @@ fn abs_i32(v: i32) -> i32 {
     if v < 0 { -v } else { v }
 }
 
-// ── Reflex behaviors ────────────────────────────────────────────────────────
-
-/// The two `motor` endpoint handles, looked up once at startup.
-///
-/// Looked up once rather than per stop: the lookup is a syscall, and
-/// `motor_stop` is on the path this daemon exists to make fast. A handle does
-/// not go stale while its holder lives — the generation field exists so that a
-/// handle to a REVOKED slot is detected, and nothing revokes these.
-///
-/// `0` is a valid handle only in the sense that `Cap::NULL` is zero and would
-/// be refused as stale, which is why the sentinel below is checked before use
-/// rather than trusted.
+/// Looked up once: the lookup is a syscall on the stop path. Nothing revokes these, so a live handle does not go stale.
+/// `0` is `Cap::NULL` and is refused as stale, so check it before use.
 static mut CAP_LEFT: u32 = 0;
 static mut CAP_RIGHT: u32 = 0;
 
-/// The two `sensor` endpoint handles this daemon reads, looked up with the
-/// motors.
+/// Sensor endpoints, looked up with the motors.
 static mut CAP_RANGE: u32 = 0;
 static mut CAP_IMU: u32 = 0;
 
-/// Look up the motor capabilities. Returns false if either is missing.
-///
-/// **No fallback.** A silent fallback would make the typed path untestable —
-/// the scenario would pass whether or not 560 works — and would hide the one
-/// condition that must never be silent: a safety reflex that cannot stop the
-/// motors.
+/// `false` if a motor or sensor grant is missing. No fallback: a reflex that cannot stop the motors must not look like it is running.
 fn motor_caps_init() -> bool {
     let l = sys::dev::lookup(sys::dev::key::MOTOR, MOTOR_LEFT as u32);
     let r = sys::dev::lookup(sys::dev::key::MOTOR, MOTOR_RIGHT as u32);
-    // The sensors this daemon reads. Looked up here rather than at first use
-    // so that a missing grant is a startup failure with a message, not a read
-    // that silently returns an error in the middle of the avoidance loop.
+    // At startup, so a missing grant fails here instead of a silent read in the loop.
     let rng = sys::dev::lookup(sys::dev::key::SENSOR, SENSOR_TYPE_RANGE as u32);
     let imu = sys::dev::lookup(sys::dev::key::SENSOR, SENSOR_TYPE_IMU as u32);
     let (Some(l), Some(r), Some(rng), Some(imu)) = (l, r, rng, imu) else { return false };
-    // The obstacle half of the reflex needs a rangefinder that measures. A
-    // board with none answers NOT_READY (the kernel serves a simulated
-    // distance only under QEMU): starting anyway would call a robot that
-    // cannot see an obstacle "watched", so the daemon declares itself
-    // unavailable instead and says why on the console.
-    // The stream may not have published yet when this starts: ask for a few
-    // of its periods before giving up.
+    // No rangefinder means NOT_READY (a simulated distance exists only under QEMU). Starting anyway would call a blind robot watched.
+    // The stream may not have published yet, so wait a few of its periods.
     let mut probe = [0u8; 4];
     let mut reports = false;
     for _ in 0..10 {
@@ -208,8 +143,7 @@ fn motor_caps_init() -> bool {
         sys::println(b"[reflex] UNAVAILABLE: no rangefinder reports on this board");
         return false;
     }
-    // SAFETY: single-threaded ring-3 program, written once before `run()`
-    // reads them and never again.
+    // SAFETY: single-threaded ring-3 program, written once before `run()` reads them and never again.
     unsafe {
         CAP_LEFT = l;
         CAP_RIGHT = r;
@@ -219,17 +153,7 @@ fn motor_caps_init() -> bool {
     true
 }
 
-/// Stop both motors immediately.
-///
-/// Through the `Motor` interface's `speed` (register form): the wheel is the
-/// endpoint's badge, so this cannot command a motor the topology did not
-/// grant.
-///
-/// **Not `pid_target`, and the difference is this daemon's whole purpose.**
-/// `pid_target` writes a PID target — it asks the control loop to aim for
-/// zero, which arrives when the loop converges. `speed` actuates now. For a
-/// reflex that exists to stop before hitting something, "eventually" is a
-/// different behaviour, not a slower one.
+/// `speed(0)` actuates now. `pid_target` only aims the control loop at zero, which arrives when the loop converges.
 fn motor_stop() {
     // SAFETY: written once by `motor_caps_init` before `run()` starts.
     let (l, r) = unsafe { (CAP_LEFT, CAP_RIGHT) };
@@ -237,11 +161,7 @@ fn motor_stop() {
     let _ = MotorClient::new(Regs(r)).speed(0);
 }
 
-/// Reverse both motors briefly, at the daemon's own chosen speed.
-///
-/// Through the `Motor` interface's `drive`: direction AND speed in one
-/// call, on the wheels the endpoints name. See the note on the motor
-/// speed constants above for why this used to run at a kernel-fixed 50%.
+/// `drive` carries direction and speed. `speed` cannot reverse.
 fn motor_backup() {
     // SAFETY: written once by `motor_caps_init` before `run()` starts.
     let (l, r) = unsafe { (CAP_LEFT, CAP_RIGHT) };
@@ -251,7 +171,7 @@ fn motor_backup() {
     motor_stop();
 }
 
-/// Turn away from obstacle (spin in place: left reverses, right drives).
+/// Spin in place: left reverses, right drives.
 fn motor_turn_away() {
     // SAFETY: written once by `motor_caps_init` before `run()` starts.
     let (l, r) = unsafe { (CAP_LEFT, CAP_RIGHT) };
@@ -261,15 +181,10 @@ fn motor_turn_away() {
     motor_stop();
 }
 
-// ── Main loop ───────────────────────────────────────────────────────────────
-
 fn run() {
     sys::println(b"[reflex] Starting reflex daemon (obstacle avoidance)");
 
-    // Before anything else: without the motor capabilities this daemon cannot
-    // stop the machine, which is the only thing it is for. Refusing to run is
-    // the correct outcome — a reflex that starts and cannot act is worse than
-    // one that never started, because the log says it is watching.
+    // Without the motor caps this daemon cannot stop the machine. A reflex that starts and cannot act looks like it is watching.
     if !motor_caps_init() {
         sys::println(b"[reflex] FATAL missing motor or sensor capabilities - refusing to run");
         sys::exit(1);
@@ -281,7 +196,6 @@ fn run() {
     loop {
         sensors.read();
 
-        // Priority 1: E-STOP on tilt (fall detection)
         if sensors.is_tilted() {
             if !overriding {
                 sys::print(b"[reflex] TILT DETECTED -E-STOP\n");
@@ -292,7 +206,6 @@ fn run() {
             continue;
         }
 
-        // Priority 2: Critical obstacle -reverse
         if sensors.obstacle_critical() {
             if !overriding {
                 sys::print(b"[reflex] CRITICAL OBSTACLE -BACKUP\n");
@@ -302,7 +215,6 @@ fn run() {
             continue;
         }
 
-        // Priority 3: Warning obstacle -turn away
         if sensors.obstacle_front() {
             if !overriding {
                 sys::print(b"[reflex] OBSTACLE WARNING -TURNING\n");
@@ -312,18 +224,15 @@ fn run() {
             continue;
         }
 
-        // Priority 4: All clear -release control
         if overriding && sensors.front_clear() {
             sys::print(b"[reflex] Clear -releasing control\n");
             overriding = false;
-            // Don't set motor speed -let companion_client resume control
+            // Leave the motors alone so companion_client can drive again.
         }
 
         sys::sleep(REFLEX_PERIOD_MS);
     }
 }
-
-// ── Entry point ─────────────────────────────────────────────────────────────
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {

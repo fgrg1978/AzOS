@@ -5,7 +5,8 @@
 
 #![cfg(test)]
 
-#[allow(dead_code, unused_imports)]
+#[expect(dead_code, reason = "the copy-on-write tests reuse azvol for its snapshot paths")]
+#[expect(unused_imports, reason = "the copy-on-write tests reuse azvol for its snapshot paths")]
 #[path = "../../../../crates/fs/src/azvol/mod.rs"]
 mod azvol;
 
@@ -1134,3 +1135,110 @@ fn a_refused_snapshot_drop_leaves_the_snapshot() {
     // A missing id is the engine's NoSnapshot, after the gate's yes.
     assert_eq!(v.snapshot_delete(id), Err(Error::NoSnapshot));
 }
+
+/// FNV-1a over every device op in order (kind, block, bytes) and then the final image.
+fn trace_hash(dev: &MemDev) -> (u64, usize) {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut eat = |b: &[u8]| {
+        for x in b {
+            h = (h ^ *x as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for op in &dev.log {
+        match op {
+            Op::Write { blk, data } => {
+                eat(&[1]);
+                eat(&blk.to_le_bytes());
+                eat(data);
+            }
+            Op::Flush => eat(&[2]),
+            Op::Discard { runs } => {
+                eat(&[3]);
+                for (f, n) in runs {
+                    eat(&f.to_le_bytes());
+                    eat(&n.to_le_bytes());
+                }
+            }
+        }
+    }
+    eat(&dev.img);
+    (h, dev.log.len())
+}
+
+/// One fixed history that reaches the allocator, the checksum or seal table and the tree: same-transaction frees, deferred frees, snapshot-held frees, tree nodes, an aborted group, a committed group.
+fn trace_workload(v: &mut Volume<MemDev>) {
+    v.set_time_ns(2_000);
+    let big = put(v, 1, "big", &pattern(1, 40 * BLOCK_SIZE + 100));
+    let frag = v.create(1, b"frag", Kind::File, 0o644).unwrap();
+    for i in (0..40u64).step_by(2) {
+        v.write(frag, i * BS, &pattern(i, BLOCK_SIZE)).unwrap();
+    }
+    let d = v.create(1, b"d", Kind::Dir, 0o755).unwrap();
+    for i in 0..6u64 {
+        put(v, d, &format!("f{i}"), &pattern(10 + i, 1000 * (i as usize + 1)));
+    }
+    v.commit().unwrap();
+    let snap = v.snapshot_create(b"a").unwrap();
+    v.set_time_ns(3_000);
+    v.write(big, 3 * BS + 5, &pattern(2, 5 * BLOCK_SIZE)).unwrap();
+    v.truncate(frag, 7 * BS + 3).unwrap();
+    v.unlink(d, b"f2").unwrap();
+    v.commit().unwrap();
+    let t = put(v, d, "t", &pattern(3, 9 * BLOCK_SIZE));
+    replace(v, t, &pattern(4, 5 * BLOCK_SIZE));
+    v.write(frag, 0, &pattern(5, 2 * BLOCK_SIZE)).unwrap();
+    v.commit().unwrap();
+    v.begin_group().unwrap();
+    put(v, d, "g", &pattern(6, 12 * BLOCK_SIZE));
+    v.write(big, 0, &pattern(7, 4 * BLOCK_SIZE)).unwrap();
+    v.unlink(d, b"f3").unwrap();
+    v.abort_group().unwrap();
+    v.begin_group().unwrap();
+    put(v, d, "h", &pattern(8, 6 * BLOCK_SIZE));
+    v.truncate(big, 10 * BS).unwrap();
+    v.commit_group().unwrap();
+    v.snapshot_delete(snap).unwrap();
+    v.commit().unwrap();
+}
+
+/// Fill a small volume until it answers `NoSpace`, then free and commit.
+fn trace_full(v: &mut Volume<MemDev>) {
+    let mut n = 0;
+    loop {
+        let ino = v.create(1, format!("n{n}").as_bytes(), Kind::File, 0o644).unwrap();
+        match v.write(ino, 0, &pattern(n, 8 * BLOCK_SIZE)) {
+            Ok(_) => n += 1,
+            Err(e) => {
+                assert_eq!(e, Error::NoSpace);
+                break;
+            }
+        }
+    }
+    v.commit().unwrap();
+    for i in 0..n / 2 {
+        v.unlink(1, format!("n{i}").as_bytes()).unwrap();
+    }
+    v.commit().unwrap();
+}
+
+const TRACE_KEY: [u8; 32] = [0x3C; 32];
+
+/// Nothing moved in behaviour: the bytes and their order for a fixed image, plain, sealed and full, match the values taken before the engine was split into the allocator, the block I/O and the tree.
+#[test]
+fn same_history_writes_same_bytes() {
+    let o = FormatOptions { block_count: None, label: b"trace", uuid: [5; 16], time_ns: 1_000 };
+    let mut plain = Volume::format(MemDev::new(2048), &o).unwrap();
+    trace_workload(&mut plain);
+    let mut sealed = Volume::format_sealed(MemDev::new(2048), &o, &azvol::VolumeKey::from_bytes(&TRACE_KEY)).unwrap();
+    trace_workload(&mut sealed);
+    let mut full = Volume::format(MemDev::new(160), &o).unwrap();
+    trace_full(&mut full);
+    let got = [trace_hash(plain.device()), trace_hash(sealed.device()), trace_hash(full.device())];
+    assert_eq!(got, TRACE_EXPECT, "got {got:x?}");
+}
+
+const TRACE_EXPECT: [(u64, usize); 3] = [
+    (0x8b54_0d7a_3c6d_3d62, 312),
+    (0xcfba_32cf_b467_3349, 324),
+    (0xe78f_0b5e_4d01_3532, 175),
+];

@@ -73,6 +73,9 @@ static REQ_FRAMEBUFFER: Request = Request::new(lm::ID_FRAMEBUFFER);
 static REQ_RSDP: Request = Request::new(lm::ID_RSDP);
 #[used]
 #[unsafe(link_section = ".limine_requests")]
+static REQ_EFI_SYSTEM_TABLE: Request = Request::new(lm::ID_EFI_SYSTEM_TABLE);
+#[used]
+#[unsafe(link_section = ".limine_requests")]
 static REQ_SMBIOS: Request = Request::new(lm::ID_SMBIOS);
 #[used]
 #[unsafe(link_section = ".limine_requests")]
@@ -271,13 +274,15 @@ pub extern "C" fn limine_prepare() -> u64 {
         smp: REQ_SMP.req.response(),
         kernel_address: REQ_KERNEL_ADDRESS.response(),
         module: REQ_MODULE.response(),
+        efi_system_table: REQ_EFI_SYSTEM_TABLE.response(),
     };
     let text_start = addr_of!(_text_start) as u64;
     let image_end = addr_of!(_kernel_end) as u64;
-    let snap = match lm::parse(&LiveMem, &responses, text_start) {
+    let mut snap = match lm::parse(&LiveMem, &responses, text_start) {
         Ok(s) => s,
         Err(e) => refuse(error_text(e), None),
     };
+    hand_over_efi_seed(&mut snap);
 
     // 2. Where the image is: record it, then map it.
     set_image_slide(slide_for(text_start, snap.image_phys));
@@ -330,6 +335,18 @@ pub extern "C" fn limine_prepare() -> u64 {
         write_volatile(addr_of_mut!(pvh_start_info), record_pa as u32);
     }
     cr3
+}
+
+/// The loader's seed goes to `azos_arch::ext::bootseed`; the table and every copy kept here are zeroed.
+/// `snap.efi_seed` keeps its length for the boot log, with zero bytes.
+fn hand_over_efi_seed(snap: &mut Snapshot) {
+    let hhdm = snap.hhdm;
+    let Some(seed) = snap.efi_seed.as_mut() else { return };
+    azos_arch::ext::bootseed::store(&seed.bytes[..seed.len]);
+    azos_crypto::ct::secure_zero(&mut seed.bytes);
+    let table = (hhdm + seed.bits_phys) as *mut u8;
+    // SAFETY: `parse` read `wipe_len` bytes from here at or below the 4 GiB mark, which the loader's HHDM always maps; Limine maps it writable, and nothing else in Rust refers to it.
+    azos_crypto::ct::secure_zero(unsafe { core::slice::from_raw_parts_mut(table, seed.wipe_len as usize) });
 }
 
 /// Fill boot.S's tables; the CR3 value (physical address of the PML4).
@@ -415,6 +432,11 @@ pub fn log_boot_info() {
         }
         (None, Some(why)) => kwarn!("[LIMINE] SMP response dropped: {}", why),
         (None, None) => kprintln!("[LIMINE] no SMP response"),
+    }
+    match (&s.efi_seed, s.efi_seed_error) {
+        (Some(e), _) => kprintln!("[LIMINE] EFI random-seed table: {} bytes taken, {} wiped", e.len, e.wipe_len),
+        (None, Some(why)) => kwarn!("[LIMINE] EFI system table dropped: {}", why),
+        (None, None) => {}
     }
     match s.module_error {
         Some(why) => kwarn!("[LIMINE] module response dropped: {}", why),

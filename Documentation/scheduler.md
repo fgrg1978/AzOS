@@ -15,7 +15,7 @@ Every task has a priority number in `0..32`; a lower number is more urgent. Each
 
 Levels `12..31` are fair levels. Priority is the only per-task knob the dispatcher reads for the band and the fair class; the class itself is derived from priority and from whether the task holds a reservation (see [Dispatch classes](#dispatch-classes)).
 
-Source: `crates/core/sched/src/task.rs` (constants), `crates/core/sched/src/scheduler/mod.rs` (`PerCpuSched`, `CPU_LOCKS`, `cpu_enqueue_locked`, `cpu_dequeue`, `enqueue_remote_aware`), `config/kernel/Kconfig.sched`.
+Source: `crates/core/sched/src/task.rs` (constants), `crates/core/sched/src/scheduler/mod.rs` (`PerCpuSched`, `CPU_LOCKS`, `cpu_enqueue_locked`, `cpu_dequeue`, `enqueue_remote_aware`), `crates/core/sched/Kconfig.sched`.
 
 ## Dispatch classes
 
@@ -23,7 +23,7 @@ Source: `crates/core/sched/src/task.rs` (constants), `crates/core/sched/src/sche
 
 | Rank | `Class` | Who is in it |
 |---|---|---|
-| 0 | `Stop` | a per-CPU stop task, and the kernel safety loops exempt from the band budget |
+| 0 | `Stop` | a per-CPU stop task, and the kernel safety loops |
 | 1 | `Dl` | tasks holding an admitted EDF + CBS reservation |
 | 2 | `Rt` | fixed-priority band, priority `< RT_PRIORITY_THRESHOLD` |
 | 3 | `Fair` | every other task, scheduled by EEVDF |
@@ -40,7 +40,7 @@ Two class vocabularies exist and are separate types:
 
 The dispatcher (`do_schedule`) takes its pick from `classes::pick`: the walk of `sc::walk` over a `ClassSet` of five `ClassStep` implementations (`StopClass`, `DlClass`, `RtClass`, `FairClass`, `IdleClass`, each with a `pick_next`), unrolled at compile time and run under the CPU's run-queue lock. The running task competes in its own class and outranks every later class; a class whose budget throttles it takes it out of the competition. `scheduler/wake/preempt.rs` holds the wake-time rule across classes (`must_preempt`, `local_resched`): a task woken onto the waking CPU that outranks the one it runs sets `need_resched`.
 
-Source: `crates/core/sched-core/src/sc.rs`, `crates/core/sched/src/classes.rs`, `crates/core/sched/src/class.rs`, `crates/core/sched/src/scheduler/mod.rs` (`do_schedule`, `cpu_dequeue`), `config/kernel/Kconfig.sched` (`SCHED_CLASS_*`, `SCHED_DEFAULT_*`).
+Source: `crates/core/sched-core/src/sc.rs`, `crates/core/sched/src/classes.rs`, `crates/core/sched/src/class.rs`, `crates/core/sched/src/scheduler/mod.rs` (`do_schedule`, `cpu_dequeue`), `crates/core/sched/Kconfig.sched` (`SCHED_CLASS_*`, `SCHED_DEFAULT_*`).
 
 ## Scheduling context
 
@@ -67,7 +67,7 @@ Source: `crates/core/sched-core/src/sc.rs`, `crates/core/sched/src/timer_heap.rs
 
 ## Stop class
 
-The stop class holds the kernel safety loops marked with `rt::exempt_from_band_cap(idx)`. They are never skipped when the band budget is exhausted and are not charged to it, and their SC is `Class::Stop`.
+The stop class holds the kernel safety loops marked with `rt::exempt_from_band_cap(idx)`. They declare no budget, are outside the response-time analysis of the band, and their SC is `Class::Stop`.
 
 In the dispatch the exempt loops are the stop class: `rt_core::stop_pick` keeps a running exempt loop, or takes a queued one past any running task, ahead of every reservation and band task; between two exempt loops the more urgent level wins. Stop work runs to completion: a running exempt loop is displaced only by a more urgent queued one (`rt_core::stop_preempts`).
 
@@ -94,32 +94,48 @@ A task holds a reservation `(runtime, period, deadline)` admitted by `rt::reserv
 |---|---|
 | shape | `q` and `t` non-zero, `q <= d <= t` (`rt_core::density_ppm`) |
 | density | the hart's summed density `ceil(q * 1e6 / min(d, t))` plus the new one stays `<= 1e6` ppm (`rt_core::fits`) |
-| band cap | a band task's reservations on one hart sum to at most `RT_BAND_CAP_PCT` of it |
+| band cap | a band task's reservations and declarations on one hart sum to at most `RT_BAND_CAP_PCT` of it |
 | levels | only under fixed priority between levels (the `sched-dl-in-level` canary): reservations at different levels pass `levels_check` (`azos_abi::rt_levels`), shared with the boot check. The default dispatch is EDF across levels, where the density sum is the whole test |
 | set | the hart's set has a free slot; the task holds no reservation yet |
 
-A refusal is `rt_core::Refusal`; `Refusal::errno` gives the syscall result.
+A refusal is `rt_core::Refusal`; `Refusal::status` gives the syscall result.
 
-| `Refusal` | errno | Cause |
+| `Refusal` | Status | Cause |
 |---|---|---|
-| `Malformed` | `EINVAL` | zero `q` or `t`, `q > d`, `d > t` |
-| `NoRoom`, `BandCap`, `Busy`, `Levels` | `EBUSY` | no hart fits, band cap, already reserved or set full, level test |
-| `ClassOff` | `ENOSYS` | `SCHED_CLASS_DL` is off (as `SYS_SCHEDCTL` answers for a class compiled out) |
-| `Envelope` | `EACCES` | the Domain's `rt_time` envelope row holds a reservation of this density (reason 7, `envelope`; below) |
+| `Malformed` | `Invalid` | zero `q` or `t`, `q > d`, `d > t` |
+| `NoRoom`, `BandCap`, `Busy`, `Levels`, `Unschedulable` | `Busy` | no hart fits, band cap, already reserved or set full, level test, the response-time analysis |
+| `ClassOff` | `Unsupported` | `SCHED_CLASS_DL` is off (as `SYS_SCHEDCTL` answers for a class compiled out) |
+| `Envelope` | `Denied` | the Domain's `rt_time` envelope row holds a reservation of this density (reason 7, `envelope`; below) |
 
-A run-time refusal is printed and, but for `Envelope`, written as a `Rule::DeadlineAdmission` decision record (`rt_core::refusal_numbers`). With Kconfig `EFFECT_WRITE_AHEAD`, `rt::reserve` first asks the effect gate whether the task's Domain may take a reservation of this density (the `rt_time` row of its scheduler class, [effects.md](effects.md)); a refusal there is `Refusal::Envelope` (`EACCES`, reason 7, `envelope`) and the gate's own `Rule::EnvelopeRtTime` record instead of the `DeadlineAdmission` one (`rt_receipt::held_by_row`, `rt_receipt::record_refusal`). With the `energy` feature, admission publishes `rt::ADMITTED_PPM[cpu]`, which the energy governor reads (see [energy.md](energy.md)).
+A run-time refusal is printed and, but for `Envelope`, written as a `Rule::DeadlineAdmission` decision record (`rt_core::refusal_numbers`). With Kconfig `EFFECT_WRITE_AHEAD`, `rt::reserve` first asks the effect gate whether the task's Domain may take a reservation of this density (the `rt_time` row of its scheduler class, [effects.md](effects.md)); a refusal there is `Refusal::Envelope` (`Denied`, reason 7, `envelope`) and the gate's own `Rule::EnvelopeRtTime` record instead of the `DeadlineAdmission` one (`rt_receipt::held_by_row`, `rt_receipt::record_refusal`). With the `energy` feature, admission publishes `rt::ADMITTED_PPM[cpu]`, which the energy governor reads (see [energy.md](energy.md)).
 
 ### Entry points
 
-`SYS_SCHEDCTL` (`sys_schedctl`) moves the calling task to a class (a target other than the caller is `EPERM`): `SCHEDCTL_CLASS_DL` takes a runtime and a period (the relative deadline is the period), `SCHEDCTL_CLASS_RT` and `SCHEDCTL_CLASS_FAIR` take a priority. DL and RT require a warrant with `WRITE` on a `time` endpoint, checked first; a refusal is recorded. Fair needs the same warrant only for a priority more favoured than the caller's current base priority; it cannot leave the band or a reservation (`EBUSY`); its priority must be a fair level (`EINVAL` otherwise). Topology `deadline` rows reach `reserve` from the spawn path (`crates/core/syscall/src/spawn.rs`). With `IRQ_THREADED`, binding an interrupt line requires the binder to hold a hard reservation (see `config/kernel/Kconfig.sched`).
+`SYS_SCHEDCTL` (`sys_schedctl`) moves the calling task to a class (a handle that names another task than the caller is `Refused`): `SCHEDCTL_CLASS_DL` takes a runtime and a period (the relative deadline is the period), `SCHEDCTL_CLASS_RT` takes a priority, a budget and a period (the declaration above), and `SCHEDCTL_CLASS_FAIR` a priority. DL and RT require a warrant with `WRITE` on a `time` endpoint, checked first; a refusal is recorded. Fair needs the same warrant only for a priority more favoured than the caller's current base priority; it cannot leave the band or a reservation (`Busy`); its priority must be a fair level (`Invalid` otherwise). Topology `deadline` rows reach `reserve` from the spawn path (`crates/core/syscall/src/spawn.rs`). With `IRQ_THREADED`, binding an interrupt line requires the binder to hold a hard reservation (see `crates/core/sched/Kconfig.sched`).
 
-Source: `crates/core/sched-core/src/rt_core.rs`, `crates/core/sched/src/rt.rs`, `crates/core/abi/src/rt_levels.rs`, `crates/core/topology/src/deadline.rs`, `crates/core/syscall/src/schedctl.rs`, `crates/core/abi/src/syscall_nr.rs` (`SYS_SCHEDCTL`), `config/kernel/Kconfig.sched`.
+Source: `crates/core/sched-core/src/rt_core.rs`, `crates/core/sched/src/rt.rs`, `crates/core/abi/src/rt_levels.rs`, `crates/core/topology/src/deadline.rs`, `crates/core/syscall/src/schedctl.rs`, `crates/core/abi/src/syscall_nr.rs` (`SYS_SCHEDCTL`), `crates/core/sched/Kconfig.sched`.
 
 ## Real-time class: the band
 
-Priorities `0..12` form the band. Dispatch inside it is strict priority, FIFO within a level, with no time slicing; a ready task of a more urgent level preempts (`rt_core`, and `must_preempt` at wake-up). The band is bounded by a per-hart budget (`rt_core::Band`): in each window of `RT_BAND_WINDOW_MS`, while a task outside the band is ready on the hart, the band may run at most `RT_BAND_CAP_PCT` percent. Past it, the pick skips the band levels until the window ends (`rt_core::band_throttled`). With nothing else ready the band keeps the CPU, and the overshoot is charged. A cap of 100 disables the budget. Enforcement instants (budget exhaustion, window end, reservation budget, replenishment) are armed with `timebase::arm_if_earlier`, which only writes the comparator when the instant is earlier than what the hart already has programmed.
+Priorities `0..12` form the band. Dispatch inside it is strict priority, FIFO within a level, with no time slicing; a ready task of a more urgent level preempts (`rt_core`, and `must_preempt` at wake-up). The band always runs before fair and idle work: nothing throttles it while a fair task is ready. What bounds it is admission and a budget per task.
 
-Source: `crates/core/sched-core/src/rt_core.rs` (`Band`, `band_cap_ticks`), `crates/core/sched/src/rt.rs` (`pick`, `tick`), `crates/core/time/src/lib.rs` (`arm_if_earlier`), `config/kernel/Kconfig.sched` (`RT_BAND_WINDOW_MS`, `RT_BAND_CAP_PCT`).
+A task from ring 3 enters the band through `SYS_SCHEDCTL` with a declared budget and period (`rt::declare`; the relative deadline is the period). The kernel books it on one hart when two tests pass, and refuses it otherwise with a decision record, fail-closed: the densities of the hart's declared tasks and band reservations stay within `RT_BAND_CAP_PCT` (`BandCap`), and a response-time analysis over every declared task, every reservation and the tick says each still meets its period (`Unschedulable`, `rt_core::rta_ok`). The analysis charges each higher-priority task `budget` per release in the window and adds `LOCK_MAX_HOLD_US` of blocking and release jitter; the tick counts as a reservation of `RT_TICK_COST_US` every `1 / SCHED_HZ`, and the IRQ thread enters as the reservation it is. A reservation is admitted under the same analysis, so declared tasks and reservations fit together on a hart. When no hart takes a request and any hart failed the analysis, the refusal is `Unschedulable`, even if another hart also failed the density test. The analysis walks on a copy of the hart's sets taken under the admission lock and outside it (`admit_fit`); a copy another admission outdated is taken again up to `ADMIT_RACES` times, then the request is refused with `Busy` (cause `admission-raced`): never admitted on a stale view. The walk is capped at `RTA_ROUNDS` rounds per task and a walk that has not settled is refused, so a schedulable set with a very large period against a very small interferer period can be refused too: fail closed.
+
+The blocking term is one lock hold per task (`LOCK_MAX_HOLD_US`; its default is 100 us, 50 on embedded and 200 on server hardware classes). There is no term for contention on a global kernel lock between harts, and the hold bound is checked only by lockdep, where it fails a ktest run with `LOCKDEP_HOLD_ENFORCE` (default y except in a dev build) and is a note without it. So an admitted task meets its period only as far as those two assumptions hold; admission alone is not a proof against contended global locks.
+
+What the analysis does not charge: Stop-class loops, band threads the kernel creates (undeclared), interrupt handlers other than the tick, and a task blocking on a ring-3 server or on a user lock. A declared task that waits on any of them can miss its period without any declared task overrunning.
+
+Each declared task owns a budget per period (`rt_core::Budget`): `budget` ticks of run time in each period of `period` ticks, the periods tiling time from the declaration, whole again at every boundary; there is no carry-over. A task that runs more than its budget inside one period is recorded (`Rule::RtOverrun`) and demoted, alone, to the fair priority it had before; the other tasks of the band are untouched. The enforcement matches the analysis exactly for a task whose jobs are released on the period grid; a job released off the grid and delayed across a boundary can be charged to two periods, and then the task is demoted though it kept its declaration, which fails safe (it keeps running as a fair task and the demotion is recorded). A task that straddles a boundary on purpose can take its budget at the end of one period and again at the start of the next, one extra budget in a window of about two budgets, which the analysis does not charge. A task that runs from the call that declared it is charged from that call. Charging does not stop until the demotion lands, so an overrun found while another is waiting for the pick is kept (`DueSet`), and a task taken out by exit or withdraw is no longer charged.
+
+A demoted task cannot declare again for `RELATCH_PERIODS` periods of its own, or until it exits; the call is refused with `Busy` and only the first refusal is written. The demotion is one decision record from the pick; its console line is written the next time a thread declares, withdraws or reads the counters, so the pick, which runs with interrupts masked, never writes the console. The priority change is the one step that cannot wait: the pick that follows must see a fair task.
+
+The enforcement instant is armed with `timebase::arm_if_earlier`, which only writes the comparator when the instant is earlier than what the hart already has programmed. The kernel's own band threads (the safety loops of the stop class) are part of the image: they declare nothing, are not throttled and stay outside the analysis, as does the time of interrupt handlers other than the tick.
+
+A task that holds a reservation or a declared budget pins its memory against reclaim at any priority, as a task in the band does.
+
+Known gap: a declared RT caller of a ring-3 server is served at the fair floor (priority 12), not in the band, so a lower RT task can delay the server; the donation does not yet lift the donee into the band.
+
+Source: `crates/core/sched-core/src/rt_core.rs` (`Budget`, `rta_response`), `crates/core/sched/src/rt.rs` (`declare`, `admit_fit`, `flush_demote`, `pick`, `tick`), `crates/core/time/src/lib.rs` (`arm_if_earlier`), `crates/core/sched/Kconfig.sched` (`RT_BAND_CAP_PCT`, `RT_TICK_COST_US`).
 
 ## Fair class: EEVDF
 
@@ -129,11 +145,12 @@ Every task outside the band and idle is a fair task, scheduled by Earliest Eligi
 * **Virtual time.** A task's virtual runtime advances `dt * 1024 / weight` while it runs (`vdelta`). Its virtual deadline is `vruntime + slice * 1024 / weight` (`vslice`).
 * **Pick.** With `V` the weighted mean of the virtual runtimes on the queue (the running task included), a task is eligible when `vruntime <= V`. The pick is the eligible task with the earliest virtual deadline (`choose`). A short slice means an early deadline, not a larger share.
 * **Slice.** `FAIR_SLICE_US`. The timer tick is the preemption point.
+* **Peer wait.** When two nice-0 tasks are the only runnable tasks on a hart and picks occur every tick, a peer placed beside the runner first runs within `peer_wait_bound` (two lag limits plus one tick). The aarch64 boot smoke allows extra time for other boot tasks and checks for peer progress before yielding.
 * **Sleep and wake.** A sleeper keeps its lag (`lag_on_sleep`), clamped to two slices or one tick (whichever is longer), and rejoins at the mean adjusted by it (`place_wake`).
 * **Queue.** The queue is the fair levels' ready lists; the order is kept beside them in a per-hart tree (`eevdf_tree.rs`), and the pick is `Tree::pick`, O(log ready fair tasks).
 * **Hook.** `fairq::qos_override` is the place where the SC's `qos_id` would choose weight and slice; it returns `None`.
 
-Source: `crates/core/sched/src/eevdf_core.rs`, `crates/core/sched/src/eevdf_tree.rs`, `crates/core/sched/src/fairq.rs`, `config/kernel/Kconfig.sched` (`FAIR_SLICE_US`).
+Source: `crates/core/sched/src/eevdf_core.rs`, `crates/core/sched/src/eevdf_tree.rs`, `crates/core/sched/src/fairq.rs`, `crates/core/sched/Kconfig.sched` (`FAIR_SLICE_US`).
 
 ## Idle class
 
@@ -163,7 +180,7 @@ A synchronous IPC hand-off does not run the check: its waker blocks right after.
 
 **Direct switch.** With `SCHED_IPC_AFFINITY` the synchronous hand-off switches to the woken task on the caller's hart without a pick when `ipc_direct::refusal` finds no reason: nothing but idle is queued, neither task is idle, the woken task is not pinned elsewhere, both share a core-scheduling claim, and no real-time state concerns the pair (`rt::holds_direct_switch`). That state is a band task on either side, the band clock running or exhausted, and on a hart with reservations: one being charged, a timeout or budget stop not yet delivered, or a reservation held by either task or running the woken task as its proxy. A reservation held by a third task, such as an irq thread's, does not refuse. The caller's hart is read with interrupts masked and stays masked from the claim to the switch, so the claim and the switch act on the hart the caller runs on.
 
-Source: `crates/core/sched/src/scheduler/wake.rs` (`wake_enqueue_preempting`, `wake_preempt_check`, `wake_target_cpu`), `crates/core/sched/src/scheduler/wake/preempt.rs`, `crates/core/sched/src/scheduler/mod.rs` (`find_best_cpu`, `ring_doorbell`), `crates/core/sched/src/task.rs` (`CpuLoad`, `pick_cpu_by_load`), `crates/core/sched/src/resident_histogram.rs`, `config/kernel/Kconfig.sched` (`SCHED_O1_PLACEMENT`, `SCHED_IPC_AFFINITY`, `SCHED_REMOTE_WAKE_DEFER`).
+Source: `crates/core/sched/src/scheduler/wake.rs` (`wake_enqueue_preempting`, `wake_preempt_check`, `wake_target_cpu`), `crates/core/sched/src/scheduler/wake/preempt.rs`, `crates/core/sched/src/scheduler/mod.rs` (`find_best_cpu`, `ring_doorbell`), `crates/core/sched/src/task.rs` (`CpuLoad`, `pick_cpu_by_load`), `crates/core/sched/src/resident_histogram.rs`, `crates/core/sched/Kconfig.sched` (`SCHED_O1_PLACEMENT`, `SCHED_IPC_AFFINITY`, `SCHED_REMOTE_WAKE_DEFER`).
 
 ## Priority donation and the wait graph
 
@@ -186,7 +203,7 @@ A thread group's address-space lock (`group::mm_lock`) is one kernel mutex per g
 
 **Walk.** A block, unblock, release or attribute change walks the chain from the affected owner: recompute its effective attribute; if it changed and the owner is itself blocked, re-sort it in that object's waiters and continue at that object's owner. The walk stops when nothing changes, at a task that is not blocked, or after `PI_MAX_DEPTH` steps (Kconfig, default 16).
 
-**Deadlock refusal.** If the walk reaches the task that started it, or an object it already visited, the block is undone and returns `WaitError::Deadlock` (`EDEADLK`). A `wait-cycle` decision record (`Rule::WaitCycle`) is written after the undo. A recursive acquire returns `WaitError::SelfOwned`.
+**Deadlock refusal.** If the walk reaches the task that started it, or an object it already visited, the block is undone and returns `WaitError::Deadlock` (`Deadlock` to the caller). A `wait-cycle` decision record (`Rule::WaitCycle`) is written after the undo. A recursive acquire returns `WaitError::SelfOwned`.
 
 **Depth refusal.** The same check, before any boost, counts the owners ahead of the waiter. More than `PI_MAX_DEPTH` (a cycle that long included): a PI futex lock or an IPC call is undone and returns `WaitError::Deadlock`, with a `wait-depth` refusal record (`Rule::WaitDepth`). A kernel mutex or a claim cannot fail: it waits on, boosting stops at the bound, the walk counts the cut (`WalkStats::depth_capped`) and a `wait-depth` admit record is written. A chain that grows from its top after a wait was admitted is only counted, by the next walk that runs out of steps.
 
@@ -209,7 +226,7 @@ A lend (`lend_ready_task`, `unlend_ready_task`: a client waiting on a kernel cal
 | fast IPC call | wait graph (`Edge::lend`) |
 | kernel mutex, PI futex | wait graph |
 
-Source: `crates/core/sync/src/waitgraph.rs`, `crates/core/sched-core/src/pi_attr.rs`, `crates/core/sync/src/kmutex.rs`, `crates/core/sync/src/pi_futex.rs`, `crates/core/sched/src/classes.rs` (`ClassPi`, `ClassPiInline`, `pi_prio`, `graph_floored`), `crates/core/sched/src/donation.rs`, `crates/core/sched/src/scheduler/donation.rs`, `crates/core/ipc/src/fastcall.rs`, `kernel/src/boot/sync/mod.rs` (`register_sched`), `crates/fs/src/fat32.rs`, `config/kernel/Kconfig.sync` (`PI_MAX_DEPTH`, `FUTEX_PI`).
+Source: `crates/core/sync/src/waitgraph.rs`, `crates/core/sched-core/src/pi_attr.rs`, `crates/core/sync/src/kmutex.rs`, `crates/core/sync/src/pi_futex.rs`, `crates/core/sched/src/classes.rs` (`ClassPi`, `ClassPiInline`, `pi_prio`, `graph_floored`), `crates/core/sched/src/donation.rs`, `crates/core/sched/src/scheduler/donation.rs`, `crates/core/ipc/src/fastcall.rs`, `kernel/src/boot/sync/mod.rs` (`register_sched`), `crates/fs/src/fat32.rs`, `crates/core/sync/Kconfig.sync` (`PI_MAX_DEPTH`, `FUTEX_PI`).
 
 ## CPU topology
 
@@ -244,13 +261,13 @@ With `SCHED_BALANCE`, queued fair tasks move between CPUs so that none idles whi
 * **What may move.** Only queued, ready fair tasks that are not pinned, not a reservation, not mid-switch. Not a participant, as sender or receiver: an `isolcpus` CPU (`fairq::set_isolated_cpus`) and a CPU with real-time state (`fairq::rt_cpu`: a band task, an exhausted band window, an admitted reservation).
 * **Bounds.** `SCHED_BALANCE_MOVES` tasks and `SCHED_BALANCE_SCAN` queue entries per pass. A sender whose lock is held is skipped (`Take::Busy`).
 
-Source: `crates/core/sched/src/scheduler/balance.rs`, `crates/core/sched/src/fairq.rs` (`balance_idle`, `set_isolated_cpus`, `rt_cpu`), `kernel/src/boot/topology.rs`, `config/kernel/Kconfig.sched`.
+Source: `crates/core/sched/src/scheduler/balance.rs`, `crates/core/sched/src/fairq.rs` (`balance_idle`, `set_isolated_cpus`, `rt_cpu`), `kernel/src/boot/topology.rs`, `crates/core/sched/Kconfig.sched`.
 
 ## Energy-aware placement
 
 On CPUs that differ in capacity, a woken fair task can be placed where the energy model says it adds the least energy. It applies when all of the following hold: `SCHED_EAS` is built in, a model is installed, the topology's energy mode is not `performance`, and the model is asymmetric (`energy::install` sets the gate). It never applies to real-time or deadline tasks or pinned tasks. The candidates are the online CPUs that are neither isolated nor hold real-time state, minus the CPUs the power policy parked, restricted to the domains the task's QoS class is mapped to. `EnergyModel::eas_pick` chooses among them; when it answers `Overutilised` (a candidate CPU's utilisation reaches `EAS_FIT_PCT` percent of its domain's fastest-OPP capacity, or the task fits none of them), `find_best_cpu` decides. Otherwise it compares, per performance domain, the CPU with the most spare capacity and the CPU the task last ran on, by the energy the task adds at the OPP the domain would need, and moves the task off its last CPU only for a saving of more than 1/16 of its cost there. The model, the policy and the mode are described in [energy.md](energy.md).
 
-Source: `crates/core/sched/src/scheduler/wake.rs` (`wake_target_cpu`, `eas_wake_cpu`), `crates/core/sched/src/energy.rs` (`eas_active`, `eas_place`), `crates/core/energy/src/model.rs` (`eas_pick`, `EAS_FIT_PCT`), `config/kernel/Kconfig.sched` (`SCHED_EAS`).
+Source: `crates/core/sched/src/scheduler/wake.rs` (`wake_target_cpu`, `eas_wake_cpu`), `crates/core/sched/src/energy.rs` (`eas_active`, `eas_place`), `crates/core/energy/src/model.rs` (`eas_pick`, `EAS_FIT_PCT`), `crates/core/sched/Kconfig.sched` (`SCHED_EAS`).
 
 ## Core scheduling
 
@@ -258,7 +275,7 @@ With `SCHED_CORE`, the hardware threads of one core (the `Smt` mask, more than o
 
 Real-time keeps priority: a strong claim displaces the siblings' fair tasks at once and is never displaced by a fair one. A fair candidate refused for `SCHED_CORE_PATIENCE_US` displaces its siblings the same way. The IPC direct switch is allowed on a core-scheduled hart only between tasks with the same claim (`core_direct_ok`). A hart with no SMT sibling is not affected.
 
-Source: `crates/core/sched/src/topo.rs` (`Claim`, `Admit`, `CoreSched`, `core_pick`), `crates/core/sched/src/scheduler/mod.rs` (`core_smt`, `core_claim_of`, `core_direct_ok`), `config/kernel/Kconfig.sched` (`SCHED_CORE*`).
+Source: `crates/core/sched/src/topo.rs` (`Claim`, `Admit`, `CoreSched`, `core_pick`), `crates/core/sched/src/scheduler/mod.rs` (`core_smt`, `core_claim_of`, `core_direct_ok`), `crates/core/sched/Kconfig.sched` (`SCHED_CORE*`).
 
 ## Tickless busy CPUs (`NOHZ_FULL`)
 
@@ -270,13 +287,13 @@ A CPU of the topology's `[sched] isolcpus` that runs exactly one real-time task,
 * The tick returns on an enqueue on the CPU (`timebase::tick_restart`), on a switch off the task, or when the stopped tick's own interrupt finds the CPU no longer alone.
 * An isolated CPU's user mode is an extended quiescent state for RCU (`azos_sync::qsbr::set_tickless_cpus`), so no grace period waits for a tick it does not take.
 
-Source: `crates/core/time/src/nohz.rs`, `crates/core/time/src/lib.rs` (`set_tick_stop_hook`, `tick_stopped`, `tick_restart`), `crates/core/sched/src/scheduler/mod.rs` (`nohz_publish`, `nohz_tick_hook`), `crates/core/sync/src/qsbr.rs`, `config/kernel/Kconfig.sched` (`NOHZ_FULL`, `NOHZ_FULL_RESIDUAL_MS`).
+Source: `crates/core/time/src/nohz.rs`, `crates/core/time/src/lib.rs` (`set_tick_stop_hook`, `tick_stopped`, `tick_restart`), `crates/core/sched/src/scheduler/mod.rs` (`nohz_publish`, `nohz_tick_hook`), `crates/core/sync/src/qsbr.rs`, `crates/core/sched/Kconfig.sched` (`NOHZ_FULL`, `NOHZ_FULL_RESIDUAL_MS`).
 
 ## Timer sleepers
 
 A task that sleeps on a timer is armed in an indexed min-heap (`timer_heap::TimerHeap`) on the CPU it blocks on, with one entry per task slot; each CPU has its own heap and lock (`SCHED_TIMER_HEAP_PER_CPU`; off, one heap for the machine). That CPU's tick pops the due entries, at most `SCHED_TIMER_WAKE_BATCH` per hold of the heap lock (`wake_expired_timers`), and `nearest_timer_deadline` feeds the tickless comparator. Entries are not removed when a sleeper is woken another way; the top entry is validated against the live task (`peek_live`) when it is reached. See [time.md](time.md) for the clocks the deadlines are read on.
 
-Source: `crates/core/sched/src/timer_heap.rs`, `crates/core/sched/src/timer_sleepers.rs`, `crates/core/sched/src/wait.rs`, `config/kernel/Kconfig.sched` (`SCHED_TIMER_HEAP_PER_CPU`, `SCHED_TIMER_WAKE_BATCH`).
+Source: `crates/core/sched/src/timer_heap.rs`, `crates/core/sched/src/timer_sleepers.rs`, `crates/core/sched/src/wait.rs`, `crates/core/sched/Kconfig.sched` (`SCHED_TIMER_HEAP_PER_CPU`, `SCHED_TIMER_WAKE_BATCH`).
 
 ## Module layout
 
@@ -287,7 +304,7 @@ The crate root (`lib.rs`) declares the model modules and re-exports the API. The
 | `class` | `src/class.rs` | topology class names (`SchedClass`) |
 | `sc` | `../sched-core/src/sc.rs` (`azos_sched_core`, shared with `micro/`) | `Class`, `SchedContext`, `ClassStep`, `ClassSet`, the precedence `walk` (pure) |
 | `eevdf_core` | `src/eevdf_core.rs` | EEVDF arithmetic (pure) |
-| `rt_core` | `../sched-core/src/rt_core.rs` (`azos_sched_core`) | band budget, EDF + CBS, admission arithmetic (pure) |
+| `rt_core` | `../sched-core/src/rt_core.rs` (`azos_sched_core`) | band admission, task budgets, EDF + CBS arithmetic (pure) |
 | `rt_receipt` | `src/rt_receipt.rs` | writes the decision record of a refused reservation |
 | `topo` | `src/topo.rs` | CPU topology and core scheduling policy (pure) |
 | `donation`, `timer_heap`, `ready_list`, `wake_list` | `src/*.rs` | donation rule, timer heap, ready-queue and deferred-wake lists |
@@ -300,7 +317,7 @@ The crate root (`lib.rs`) declares the model modules and re-exports the API. The
 | `scheduler::budget` | `src/scheduler/budget.rs` | task-state queries, frame budget, census |
 | `scheduler::donation` | `src/scheduler/donation.rs` | donation cell, boost and restore, donation entry points |
 | `scheduler::balance` | `src/scheduler/balance.rs` | load-balancing policy (pure) |
-| `scheduler::rt` | `src/rt.rs` | band budget and EDF + CBS on the dispatch path |
+| `scheduler::rt` | `src/rt.rs` | band admission, task budgets and EDF + CBS on the dispatch path |
 | `scheduler::classes` | `src/classes.rs` | class implementations, SC table, wait-graph hooks |
 | `scheduler::fairq` | `src/fairq.rs` | fair class queue over EEVDF |
 | `scheduler::energy` | `src/energy.rs` | utilisation signals, installed model, policy (feature `energy`) |

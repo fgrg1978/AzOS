@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Unsafe core (tools/lint/unsafe_location.py): the only modules that may carry
+# unsafe code, each behind a safe API. MAINTAINERS.tsv glob syntax; every
+# matched file with unsafe must be owned by AREA.
+# glob	area	reason
+crates/core/libsys/src/rand.rs	userspace	native entry seed slot and read-only vDSO generator words
+crates/core/libsys/src/rv32.rs	userspace	syscall instructions
+crates/core/stdrt/src/{sys,start}.rs	userspace	syscall instructions and process entry

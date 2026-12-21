@@ -1,19 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests for `azos_fb::edid`: the parser over EDID blobs, and over
-//! blobs that are wrong.
-//!
-//! **About the blobs.** No display was attached to the machine these were
-//! written on and nothing may be downloaded, so the five blobs below are not
-//! captures of a particular monitor. They are laid out byte for byte as
-//! EDID 1.3/1.4 and CTA-861 say, with the detailed-timing descriptors that
-//! real displays carry for the modes they name (the CTA-861 1080p60, 720p60,
-//! 480p60 and 4K timings, the VESA 1280x1024 and reduced-blanking 1920x1200
-//! ones), a fictional vendor id (`AZT`) and invented product codes, checksums
-//! sealed. The expectations are written from the specification, not from the
-//! parser's output. A capture of a real display belongs next to these as a
-//! sixth `const` (the harness takes any hex); until one is at hand, the claim
-//! is "parses spec-conforming blobs", not "parses every monitor".
+//! Spec-laid-out EDID 1.3/1.4 and CTA-861 blobs (vendor `AZT`), not captures. Expectations come from the specification.
 
 use azos_fb::edid::{parse, Edid, EdidError, Timing, BLOCK, MAX_MODES};
 
@@ -32,13 +19,7 @@ fn list(v: &[Timing]) -> Vec<(u16, u16, u32)> {
     v.iter().map(|m| (m.width, m.height, m.refresh_mhz)).collect()
 }
 
-/// A 23-inch 1080p desktop panel, EDID 1.3, no extension. Preferred mode from
-/// the first descriptor with the 509x286 mm image size in millimetres; the
-/// name descriptor; then the standard timings in order, then the established
-/// timings by bit; the serial-number descriptor is not exposed.
-///
-/// **Canary:** read the descriptors from byte 55 or the size in centimetres:
-/// the preferred mode or the size is wrong.
+/// **Canary:** read the descriptors from byte 55 or the size in centimetres: the preferred mode or the size is wrong.
 #[test]
 fn a_1080p_desktop_panel() {
     let e = parse(&hex(FHD_1_3)).unwrap();
@@ -68,13 +49,8 @@ fn a_1080p_desktop_panel() {
     );
 }
 
-/// A 17-inch 5:4 panel: the preferred mode's refresh is the pixel clock over
-/// the frame (108 MHz / 1688x1066 = 60.020 Hz), and the standard timing for
-/// the same mode at "60 Hz" is the same mode, not a second one. Every
-/// established-timing bit, interlaced 1024x768 excepted, lists once.
-///
-/// **Canary:** compare modes by exact millihertz: 1280x1024 is listed twice
-/// and the list below has one more entry.
+/// 108 MHz / 1688x1066 is 60.020 Hz, the same mode as a standard timing "at 60". Interlaced 1024x768 is the established bit that is not listed.
+/// **Canary:** compare modes by exact millihertz: 1280x1024 is listed twice and the list below has one more entry.
 #[test]
 fn a_5_4_panel_dedups_by_whole_hertz_and_reads_every_established_timing() {
     let e = parse(&hex(SXGA_1_3)).unwrap();
@@ -104,12 +80,7 @@ fn a_5_4_panel_dedups_by_whole_hertz_and_reads_every_established_timing() {
     );
 }
 
-/// A television: one CTA-861 extension. The short video descriptors add the
-/// 1080p50/24/30 and 720p50 and 480p modes; 1080i (VIC 5) and a code the
-/// table does not name (VIC 20) add nothing; VIC 16 carries the native flag
-/// and is the preferred mode again. The extension's own detailed timings
-/// (720p60 and the 29.97-style 480p at 59.94 Hz) are modes the SVDs gave.
-///
+/// VIC 5 (1080i) and VIC 20 add nothing. VIC 16 is native and already preferred. The extension's detailed timings repeat SVD modes.
 /// **Canary:** skip the data-block walk: 720p50 and 1080p50/24/30 are missing.
 #[test]
 fn a_television_with_a_cta_extension() {
@@ -132,13 +103,7 @@ fn a_television_with_a_cta_extension() {
     );
 }
 
-/// A 27-inch 4K panel, EDID 1.4: the preferred mode is a 594 MHz timing
-/// (the pixel clock field holds 59400), the extension lists the 4K and
-/// high-refresh 1080p codes and ends with two detailed timings that repeat
-/// modes already listed.
-///
-/// **Canary:** treat the pixel clock as a signed 16-bit value: 4K60 reads as
-/// a negative clock and the preferred mode is lost.
+/// The pixel clock field holds 59400 (594 MHz). **Canary:** treat the pixel clock as a signed 16-bit value: 4K60 reads as a negative clock and the preferred mode is lost.
 #[test]
 fn a_4k_panel_with_high_clock_and_vics() {
     let e = parse(&hex(UHD_1_4_CTA)).unwrap();
@@ -164,8 +129,7 @@ fn a_4k_panel_with_high_clock_and_vics() {
     );
 }
 
-/// Reduced blanking: 154 MHz over 2080x1235 is 59.950 Hz, and the standard
-/// timing 1920x1200 "at 60" is that mode.
+/// 154 MHz over 2080x1235 is 59.950 Hz, and the standard timing 1920x1200 "at 60" is that mode.
 #[test]
 fn a_reduced_blanking_timing_keeps_its_exact_refresh() {
     let e = parse(&hex(WUXGA_RB_1_3)).unwrap();
@@ -184,10 +148,7 @@ fn a_reduced_blanking_timing_keeps_its_exact_refresh() {
     );
 }
 
-/// A blob that is not an EDID is a refusal naming why, in the order the
-/// checks run: size, header, checksum, version.
-///
-/// **Canary:** skip the checksum: the flipped-byte blob parses.
+/// Refusals come back in check order: size, header, checksum, version. **Canary:** skip the checksum: the flipped-byte blob parses.
 #[test]
 fn blobs_that_are_not_edids_are_refused() {
     let good = hex(FHD_1_3);
@@ -210,13 +171,8 @@ fn blobs_that_are_not_edids_are_refused() {
     assert!(parse(&vec![0xFF; 128]).is_err() && parse(&vec![0; 128]).is_err());
 }
 
-/// An extension block that fails its checksum is skipped; the base block's
-/// modes stay. A blob cut off after the base block (the extension count says
-/// one) gives the base block's modes. A block with another tag (DisplayID,
-/// 0x70) is not read.
-///
-/// **Canary:** read the extension without its checksum: the corrupted blob
-/// lists 720x480.
+/// A bad checksum, a blob cut off after the base block, or tag 0x70 (DisplayID) drops only that extension's modes.
+/// **Canary:** read the extension without its checksum: the corrupted blob lists 720x480.
 #[test]
 fn a_bad_or_missing_extension_costs_only_its_modes() {
     let tv = hex(TV_1_3_CTA);
@@ -239,8 +195,7 @@ fn a_bad_or_missing_extension_costs_only_its_modes() {
     assert_eq!(modes(&parse(&b).unwrap()), vec![(1920, 1080, 60_000)]);
 }
 
-/// An interlaced first descriptor is not a preferred progressive mode: the
-/// list has no preferred, and the rest of the blob still counts.
+/// An interlaced first descriptor is not preferred, and the rest of the blob still counts.
 #[test]
 fn an_interlaced_first_timing_is_not_listed_or_preferred() {
     let mut b = hex(FHD_1_3);
@@ -254,9 +209,7 @@ fn an_interlaced_first_timing_is_not_listed_or_preferred() {
     assert_eq!((e.width_mm, e.height_mm), (510, 290));
 }
 
-/// Data blocks that lie about their length stop the walk at the lie; a
-/// timing area that starts inside the header or past the block is not read;
-/// a zero pixel clock ends the extension's timing list.
+/// A data block that lies about its length stops the walk. A timing area inside the header or past the block is not read. A zero pixel clock ends the extension's timings.
 #[test]
 fn damaged_extension_layouts_are_read_as_far_as_they_are_sound() {
     let tv = hex(TV_1_3_CTA);
@@ -274,8 +227,7 @@ fn damaged_extension_layouts_are_read_as_far_as_they_are_sound() {
     }
 }
 
-/// Standard timing identifiers: `01 01` and `20 20` are "unused", the first
-/// byte 0 is reserved, and before EDID 1.3 aspect code 0 is 1:1.
+/// `01 01` and `20 20` are unused, a first byte of 0 is reserved, and aspect code 0 is 1:1 before EDID 1.3.
 #[test]
 fn standard_timings_skip_unused_slots_and_read_the_aspect_by_revision() {
     let mut b = hex(FHD_1_3);
@@ -295,9 +247,7 @@ fn standard_timings_skip_unused_slots_and_read_the_aspect_by_revision() {
     assert_eq!(&modes(&e)[1..3], &[(1600, 900, 60_000), (1280, 1280, 60_000)], "1:1 before 1.3");
 }
 
-/// The text of a name descriptor: trailing spaces and the line feed are
-/// dropped, bytes outside printable ASCII show as `?`, a name that fills the
-/// descriptor has no terminator.
+/// Trailing spaces and the line feed go, bytes outside printable ASCII show as `?`, and a name that fills the descriptor has no terminator.
 #[test]
 fn the_monitor_name_is_printable_ascii() {
     let mut b = hex(FHD_1_3);
@@ -313,8 +263,7 @@ fn the_monitor_name_is_printable_ascii() {
     assert_eq!(parse(&b).unwrap().name(), b"");
 }
 
-/// A manufacturer id with a letter outside A-Z is shown with `?`; the unset
-/// year and week read as "not given".
+/// A letter outside A-Z shows as `?`. An unset year and week read as not given.
 #[test]
 fn the_manufacturer_id_and_the_date_say_when_they_do_not_know() {
     let mut b = hex(FHD_1_3);
@@ -328,12 +277,7 @@ fn the_manufacturer_id_and_the_date_say_when_they_do_not_know() {
     assert_eq!((e.week, e.year), (0, 0));
 }
 
-/// Hostile input: 40,000 blobs of pseudo-random bytes behind a valid header,
-/// version and checksums, one to three blocks each, none panics, every mode
-/// is non-empty, none repeats, and the list never outgrows its capacity.
-///
-/// **Canary:** index the CTA block by its `d` byte without the clamp, or the
-/// descriptors by a length the blob gives: a debug build panics here.
+/// **Canary:** index the CTA block by its `d` byte without the clamp, or the descriptors by a length the blob gives: a debug build panics here.
 #[test]
 fn random_blobs_behind_a_valid_header_never_panic_or_overflow() {
     let mut s = 0x9E37_79B9_7F4A_7C15u64;

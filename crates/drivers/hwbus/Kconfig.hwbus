@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# crates/drivers/hwbus/Kconfig.hwbus — Hardware bus autobind
+
+# ---------------------------------------------------------------------------
+# Hardware bus
+# ---------------------------------------------------------------------------
+
+choice HWBUS_AUTOBIND
+    prompt "Hardware bus: which detected devices get a driver (HWBUS_AUTOBIND)"
+    default HWBUS_AUTOBIND_TOPOLOGY if PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE
+    default HWBUS_AUTOBIND_TOPOLOGY if PRESET_FIRMWARE || PRESET_WEARABLE
+    default HWBUS_AUTOBIND_AUTO
+    help
+      The hardware bus (crates/drivers/hwbus, azos_drv_bus::hwbus)
+      enumerates PCI/PCIe functions, device-tree nodes that carry a
+      `compatible` and populated virtio-mmio windows into device objects,
+      each named by a `Device` capability. This says which of them get a
+      driver. Either way every device is detected and listed in the
+      introspection tree's `devices/`; the choice is only about binding.
+
+      Presets: desktop, server, IoT/HMI, gateway and generic bind
+      automatically; robot, industrial, automotive, firmware and wearable
+      bind only what the signed topology declares.
+
+    config HWBUS_AUTOBIND_AUTO
+        bool "Auto: bind every device a driver table matches"
+        help
+          The native table is consulted first, then the Linux table (large
+          boards only: HWBUS binds a Linux class only when the image has
+          FOREIGN_DRIVERS_LX); the first match is bound. A `[device.*]` row of
+          the topology may still name another native driver or refuse a
+          device.
+
+    config HWBUS_AUTOBIND_TOPOLOGY
+        bool "Topology only: bind what the signed topology admits"
+        help
+          Everything is detected and nothing is bound unless a
+          `[device.<name>]` row of the topology admits it (`match =
+          "<selector>"`). A device a driver table matches but no row
+          admits is not touched; the bus records the decision "detected,
+          not admitted" (`why list`). The hardware an image needs to
+          boot (the console, the interrupt controller, the timer) is
+          brought up before the bus and is not subject to this; the
+          built-in topology of each image admits the devices that image's
+          own drivers need (its disk and network interface).
+
+endchoice

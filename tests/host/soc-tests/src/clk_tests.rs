@@ -11,8 +11,7 @@ use azos_soc::{Error, Result};
 
 const A_BASE: u64 = 0x5000;
 
-/// A controller whose gates are one register each (`A_BASE + 4 * id`, 1 =
-/// open), so the bus trace shows the order the framework used.
+/// One gate register each (`A_BASE + 4 * id`, 1 = open), so the trace shows the order.
 struct Mock {
     parents: Vec<Parent>,
     gated: Vec<bool>,
@@ -219,7 +218,6 @@ fn effects_are_committed_before_the_register_write() {
     tree.disable(&mut fx, c2).unwrap();
     let ev = log.all();
     assert_eq!(ev.len(), 12);
-    // Every write is directly preceded by the effect that describes it.
     for (i, e) in ev.iter().enumerate() {
         if let Ev::W(addr, val) = e {
             let id = ((addr - A_BASE) / 4) as u32;
@@ -240,7 +238,6 @@ fn rates_follow_the_chain_from_the_root() {
     assert_eq!(got, 10_000_000);
     assert_eq!(tree.rate(c4).unwrap(), 10_000_000);
     assert_eq!(log.effects().last(), Some(&Effect { kind: KIND_CLOCK, op: Op::SetRate, class: Class::Reversible, provider: 1, id: 4, value: 10_000_000 }));
-    // A clock that cannot change rate says so, and the record was still made first.
     let c3 = tree.get(&fdt, dev, Sel::Index(1)).unwrap();
     assert_eq!(tree.set_rate(&mut fx, c3, 1), Err(Error::Unsupported));
 }
@@ -260,8 +257,7 @@ fn an_input_clock_is_resolved_to_the_other_controller() {
     let c5 = tree.get(&fdt, dev, Sel::Index(3)).unwrap();
     assert_eq!(tree.parent(c5).unwrap(), Some(azos_soc::clk::Clk { prov: 0, id: 0 }));
     assert_eq!(tree.rate(c5).unwrap(), 50_000_000);
-    // Enabling 5 holds the fixed clock too (a count; it has no gate, so no
-    // record and no write of its own).
+    // Enabling 5 holds the fixed clock too. No gate, so no record and no write of its own.
     tree.enable(&mut fx, c5).unwrap();
     assert_eq!(tree.refs(azos_soc::clk::Clk { prov: 0, id: 0 }), 1);
     assert_eq!(log.all(), [en(5), w(5, 1)]);

@@ -79,14 +79,14 @@ pub fn parse_request(payload: &[u8]) -> Option<(&[u8], &[u8], Method<'_>)> {
     Some((user, service, m))
 }
 
-/// RFC 4252 section 7: the signature covers the session id and the request.
-pub fn signature_ok(session_id: &[u8; 32], req: &PublicKeyRequest, key: &[u8; 32]) -> bool {
+/// RFC 4252 section 7: the signature covers the session id and the request. The raw signature when it verifies.
+pub fn signature_ok(session_id: &[u8; 32], req: &PublicKeyRequest, key: &[u8; 32]) -> Option<[u8; 64]> {
     let mut r = Reader::new(req.signature);
-    let (Some(alg), Some(sig), 0) = (r.string(), r.string(), r.remaining()) else { return false };
+    let (Some(alg), Some(sig), 0) = (r.string(), r.string(), r.remaining()) else { return None };
     if alg != HOSTKEY_ALG.as_bytes() {
-        return false;
+        return None;
     }
-    let Ok(sig) = <[u8; 64]>::try_from(sig) else { return false };
+    let sig = <[u8; 64]>::try_from(sig).ok()?;
     let mut w = Writer::default();
     w.string(session_id);
     w.u8(MSG_USERAUTH_REQUEST);
@@ -96,5 +96,5 @@ pub fn signature_ok(session_id: &[u8; 32], req: &PublicKeyRequest, key: &[u8; 32
     w.boolean(true);
     w.string(req.alg);
     w.string(req.blob);
-    sig_verify_message(key, &sig, &w.buf)
+    sig_verify_message(key, &sig, &w.buf).then_some(sig)
 }

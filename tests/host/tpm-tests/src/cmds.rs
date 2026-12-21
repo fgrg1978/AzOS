@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Command encodings against hand-built vectors, response decoding, the
-//! rollback floor. Every command runs over every transport.
+//! Command encodings against hand-built vectors, response decoding, and the rollback floor. Every command runs over every transport.
 
 use crate::*;
 use azos_tpm::tpm::{
@@ -31,11 +30,7 @@ fn startup_state_encodes_su_state() {
     }
 }
 
-/// The orderly power-off's last TPM command:
-/// `TPM2_Shutdown` (0x145) with `TPM_SU_STATE`, so the next boot's Startup
-/// does not count an unorderly shutdown. A failure code reaches the caller
-/// (the kernel says it and powers off anyway).
-///
+/// Orderly power-off: `TPM2_Shutdown` (0x145) with `TPM_SU_STATE`, so the next boot's Startup does not count an unorderly shutdown. A failure code reaches the caller (the kernel says it and powers off anyway).
 /// **Canary.** `CC_SHUTDOWN` as 0x144 (Startup), or `shutdown` sending
 /// `TPM_SU_CLEAR`: the expected bytes differ and this row goes red.
 #[test]
@@ -150,6 +145,23 @@ fn pcr_extend_vector() {
 }
 
 #[test]
+fn pcr_extend_response_no_params() {
+    let (mut t, r) = rig(Kind::Direct, 0);
+    let mut device = crate::model::Sim::new();
+    r.dev.borrow_mut().responder = Some(Box::new(move |cmd| {
+        let mut rsp = device.respond(cmd);
+        if rsp.len() == 19 {
+            rsp.splice(10..14, [0, 0, 0, 1]);
+            rsp.insert(14, 0xaa);
+            let len = rsp.len() as u32;
+            rsp[2..6].copy_from_slice(&len.to_be_bytes());
+        }
+        rsp
+    }));
+    assert_eq!(t.pcr_extend(8, &[7; 32]), Err(Error::Malformed));
+}
+
+#[test]
 fn bad_pcr_extend_skips_bus() {
     let (mut t, r) = rig(Kind::Direct, 0);
     assert_eq!(t.pcr_extend(24, &[0; 32]), Err(Error::BadArgument));
@@ -164,12 +176,13 @@ fn pcr_read_rsp(sel: &str, count: &str, size: &str) -> String {
     )
 }
 
+const PCR_READ10: &str = "80 01 00 00 00 14 00 00 01 7E 00 00 00 01 00 0B 03 00 04 00";
+
 #[test]
 fn pcr_read_vector_and_selection() {
-    const CMD10: &str = "80 01 00 00 00 14 00 00 01 7E 00 00 00 01 00 0B 03 00 04 00";
     for k in ALL {
         let (mut t, r) = rig(k, 0);
-        r.dev.borrow_mut().expect(CMD10, &pcr_read_rsp("00 00 00 01 00 0B 03 00 04 00", "00 00 00 01", "00 20"));
+        r.dev.borrow_mut().expect(PCR_READ10, &pcr_read_rsp("00 00 00 01 00 0B 03 00 04 00", "00 00 00 01", "00 20"));
         let d = t.pcr_read(10).unwrap();
         assert_eq!(d[0], 0xF0);
         assert_eq!(d[31], 0x0F);
@@ -177,18 +190,18 @@ fn pcr_read_vector_and_selection() {
     }
     // The TPM selected a different PCR than we asked for.
     let (mut t, r) = rig(Kind::Direct, 0);
-    r.dev.borrow_mut().expect(CMD10, &pcr_read_rsp("00 00 00 01 00 0B 03 01 00 00", "00 00 00 01", "00 20"));
+    r.dev.borrow_mut().expect(PCR_READ10, &pcr_read_rsp("00 00 00 01 00 0B 03 01 00 00", "00 00 00 01", "00 20"));
     assert_eq!(t.pcr_read(10), Err(Error::Malformed));
     // PCR not in the bank: no digest.
     let (mut t, r) = rig(Kind::Direct, 0);
     r.dev.borrow_mut().expect(
-        CMD10,
+        PCR_READ10,
         "80 01 00 00 00 20 00 00 00 00 00 00 00 05 00 00 00 01 00 0B 03 00 00 00 00 00 00 00",
     );
     assert_eq!(t.pcr_read(10), Err(Error::Malformed));
     // Digest of the wrong size.
     let (mut t, r) = rig(Kind::Direct, 0);
-    r.dev.borrow_mut().expect(CMD10, &pcr_read_rsp("00 00 00 01 00 0B 03 00 04 00", "00 00 00 01", "00 21"));
+    r.dev.borrow_mut().expect(PCR_READ10, &pcr_read_rsp("00 00 00 01 00 0B 03 00 04 00", "00 00 00 01", "00 21"));
     assert!(t.pcr_read(10).is_err());
 }
 
@@ -226,11 +239,11 @@ fn nv_define_vector() {
 }
 
 const NV_DEFINE_FLOOR: &str = "80 02 00 00 00 2F 00 00 01 2A 40 00 00 01 00 00 00 09 40 00 00 09 00 00 01 00 00 00 02 AA BB 00 0E 01 50 00 01 00 0B 02 04 00 24 00 00 00 08";
-const NV_DEFINED_RSP: &str = "80 01 00 00 00 0A 00 00 01 4C";
+/// `TPM_RC_HANDLE` on handle 1: no such index.
+const NV_ABSENT_RSP: &str = "80 01 00 00 00 0A 00 00 01 8B";
 const NV_READ_PUBLIC: &str = "80 01 00 00 00 0E 00 00 01 69 01 50 00 01";
 
-/// An `NV_ReadPublic` reply for `FLOOR_INDEX` with the given fields; the
-/// name is 34 bytes (alg + SHA-256 digest), its content is not examined.
+/// An `NV_ReadPublic` reply for `FLOOR_INDEX` with the given fields. The name is 34 bytes (alg + SHA-256 digest). Its content is not examined.
 fn nv_public_rsp(name_alg: &str, attrs: &str, policy: &str, size: &str) -> String {
     let policy_len = policy.split_whitespace().count();
     let area = 4 + 2 + 4 + 2 + policy_len + 2;
@@ -243,7 +256,6 @@ fn nv_public_rsp(name_alg: &str, attrs: &str, policy: &str, size: &str) -> Strin
 
 fn provision_against(public: &str) -> Result<Adopted, Error> {
     let (mut t, r) = rig(Kind::Direct, 0);
-    r.dev.borrow_mut().expect(NV_DEFINE_FLOOR, NV_DEFINED_RSP);
     r.dev.borrow_mut().expect(NV_READ_PUBLIC, public);
     let res = t.floor_provision(&[], FLOOR_INDEX, &[0xAA, 0xBB]);
     r.assert_clean();
@@ -252,16 +264,16 @@ fn provision_against(public: &str) -> Result<Adopted, Error> {
 
 #[test]
 fn floor_provision_adopts_only_ours() {
-    // Fresh TPM: one define.
+    // Fresh TPM: the public area is not there, one define.
     let (mut t, r) = rig(Kind::Direct, 0);
+    r.dev.borrow_mut().expect(NV_READ_PUBLIC, NV_ABSENT_RSP);
     r.dev.borrow_mut().expect(NV_DEFINE_FLOOR, "80 02 00 00 00 13 00 00 00 00 00 00 00 00 00 00 01 00 00");
     t.floor_provision(&[], FLOOR_INDEX, &[0xAA, 0xBB]).unwrap();
     r.assert_clean();
     // Already defined by us, never written, then written.
     assert_eq!(provision_against(&nv_public_rsp("00 0B", "02 04 00 24", "", "00 08")), Ok(Adopted::Owner));
     assert_eq!(provision_against(&nv_public_rsp("00 0B", "22 04 00 24", "", "00 08")), Ok(Adopted::Owner));
-    // The undeletable variant the platform hierarchy defined: the same
-    // rights plus PLATFORMCREATE | POLICY_DELETE, and the driver's policy.
+    // The undeletable variant the platform hierarchy defined: the same rights plus PLATFORMCREATE | POLICY_DELETE, and the driver's policy.
     let ours: String = azos_tpm::tpm::UNDELETABLE_POLICY.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ");
     assert_eq!(provision_against(&nv_public_rsp("00 0B", "42 04 04 24", &ours, "00 08")), Ok(Adopted::Undeletable));
     // A 32-byte policy of another value is one somebody may satisfy.
@@ -271,16 +283,31 @@ fn floor_provision_adopts_only_ours() {
     assert_eq!(provision_against(&nv_public_rsp("00 0B", "42 04 04 24", "", "00 08")), Err(Error::NvMismatch));
     assert_eq!(provision_against(&nv_public_rsp("00 0B", "02 04 00 24", &policy, "00 08")), Err(Error::NvMismatch));
     assert_eq!(UNDELETABLE_ATTRS, 0x4000_0400);
-    // Any other error from the define passes through.
-    let (mut t, r) = rig(Kind::Direct, 0);
-    r.dev.borrow_mut().expect(NV_DEFINE_FLOOR, "80 01 00 00 00 0A 00 00 09 21");
-    assert_eq!(t.floor_provision(&[], FLOOR_INDEX, &[0xAA, 0xBB]), Err(Error::Tpm(0x921)));
+    // An error from the define passes through, the owner's refusal of the password too.
+    for rc in ["09 21", "09 A2"] {
+        let (mut t, r) = rig(Kind::Direct, 0);
+        r.dev.borrow_mut().expect(NV_READ_PUBLIC, NV_ABSENT_RSP);
+        r.dev.borrow_mut().expect(NV_DEFINE_FLOOR, &format!("80 01 00 00 00 0A 00 00 {rc}"));
+        let want = u32::from_str_radix(&rc.replace(' ', ""), 16).unwrap();
+        assert_eq!(t.floor_provision(&[], FLOOR_INDEX, &[0xAA, 0xBB]), Err(Error::Tpm(want)));
+    }
+}
+
+#[test]
+fn floor_provision_rechecks_definition() {
+    for (attrs, expected) in [("02 04 00 26", Err(Error::NvMismatch)), ("02 04 00 24", Ok(Adopted::Owner))] {
+        let (mut t, r) = rig(Kind::Direct, 0);
+        r.dev.borrow_mut().expect(NV_READ_PUBLIC, NV_ABSENT_RSP);
+        r.dev.borrow_mut().expect(NV_DEFINE_FLOOR, "80 01 00 00 00 0A 00 00 01 4C");
+        r.dev.borrow_mut().expect(NV_READ_PUBLIC, &nv_public_rsp("00 0B", attrs, "", "00 08"));
+        assert_eq!(t.floor_provision(&[], FLOOR_INDEX, &[0xAA, 0xBB]), expected);
+        r.assert_clean();
+    }
 }
 
 #[test]
 fn floor_provision_refuses_squatted() {
-    // A previous owner defined the index with weaker rights: every property
-    // the floor relies on is checked, each on its own.
+    // A previous owner defined the index with weaker rights. Every property the floor relies on is checked, each on its own.
     // Plain owner write added (the owner can lower the floor without the auth).
     assert_eq!(provision_against(&nv_public_rsp("00 0B", "02 04 00 26", "", "00 04")), Err(Error::NvMismatch));
     // Policy write instead of password write.
@@ -300,10 +327,7 @@ fn floor_provision_refuses_squatted() {
     assert_eq!(provision_against(&nv_public_rsp("00 0B", "02 04 00 04", &digest, "00 08")), Err(Error::NvMismatch));
 }
 
-/// The index an earlier build defined: ordinary (type 0), 4 bytes, otherwise
-/// the same rights. Its holder can `NV_Write` any value, so the TPM would not
-/// keep the floor monotonic: it is refused, not adopted.
-///
+/// Ordinary index (type 0), 4 bytes, otherwise the same rights. Its holder can `NV_Write` any value, so the TPM would not keep the floor monotonic: refused, not adopted.
 /// **Canary.** With `FLOOR_ATTRS` ordinary and `FLOOR_BYTES` 4 (the earlier
 /// build's definition) the first two cases are adopted and this goes red; the
 /// last two keep the type and the size each refused on its own.
@@ -324,7 +348,6 @@ fn nv_read_public_bounds_checked() {
     assert_eq!(provision_against(&other), Err(Error::Malformed));
     // The area is shorter than its fields.
     let (mut t, r) = rig(Kind::Direct, 0);
-    r.dev.borrow_mut().expect(NV_DEFINE_FLOOR, NV_DEFINED_RSP);
     r.dev.borrow_mut().expect(
         NV_READ_PUBLIC,
         "80 01 00 00 00 12 00 00 00 00 00 04 01 50 00 01 00 00",
@@ -332,18 +355,16 @@ fn nv_read_public_bounds_checked() {
     assert_eq!(t.floor_provision(&[], FLOOR_INDEX, &[0xAA, 0xBB]), Err(Error::Malformed));
     // The area's declared size runs past the response.
     let (mut t, r) = rig(Kind::Direct, 0);
-    r.dev.borrow_mut().expect(NV_DEFINE_FLOOR, NV_DEFINED_RSP);
     r.dev.borrow_mut().expect(NV_READ_PUBLIC, "80 01 00 00 00 0E 00 00 00 00 FF FF 00 00");
     assert_eq!(t.floor_provision(&[], FLOOR_INDEX, &[0xAA, 0xBB]), Err(Error::Malformed));
     // Bytes left after the name.
     let mut extra = nv_public_rsp("00 0B", "02 04 00 24", "", "00 08");
     extra = extra.replacen("00 00 00 3E", "00 00 00 3F", 1) + " 00";
     assert_eq!(provision_against(&extra), Err(Error::Malformed));
-    // The TPM refuses the read: the error passes through, the index is not adopted.
+    // The TPM refuses the read for another reason: the error passes through, nothing defined.
     let (mut t, r) = rig(Kind::Direct, 0);
-    r.dev.borrow_mut().expect(NV_DEFINE_FLOOR, NV_DEFINED_RSP);
-    r.dev.borrow_mut().expect(NV_READ_PUBLIC, "80 01 00 00 00 0A 00 00 01 8B");
-    assert_eq!(t.floor_provision(&[], FLOOR_INDEX, &[0xAA, 0xBB]), Err(Error::Tpm(0x18B)));
+    r.dev.borrow_mut().expect(NV_READ_PUBLIC, "80 01 00 00 00 0A 00 00 01 01");
+    assert_eq!(t.floor_provision(&[], FLOOR_INDEX, &[0xAA, 0xBB]), Err(Error::Tpm(0x101)));
 }
 
 const NV_READ4: &str = "80 02 00 00 00 25 00 00 01 4E 01 50 00 01 01 50 00 01 00 00 00 0B 40 00 00 09 00 00 01 00 02 AA BB 00 04 00 00";
@@ -384,6 +405,56 @@ fn nv_read_vector_and_bounds() {
     assert_eq!(t.nv_read(FLOOR_INDEX, &[], 0, &mut [0u8; 129]), Err(Error::BadArgument));
     assert_eq!(t.nv_write(FLOOR_INDEX, &[], 0, &[]), Err(Error::BadArgument));
     assert_eq!(r.dev.borrow().cmd_ready_writes, 0);
+}
+
+#[test]
+fn chip_limits_bound_wire_nv() {
+    let (mut t, r) = rig(Kind::Direct, 0);
+    let response = LIMITS_RSP.replace("00 00 10 00", "00 00 00 30").replace("00 00 04 00", "00 00 00 08");
+    r.dev.borrow_mut().expect(LIMITS_CMD, &response);
+    assert_eq!(t.limits().unwrap(), azos_tpm::tpm::Limits { command: 48, response: 48, nv: 8 });
+    let event = [1; 32];
+    assert_eq!(t.pcr_event(8, &event), Err(Error::BadCommand));
+    assert_eq!(t.nv_extend(CHAIN_INDEX, &[], &[0; 9]), Err(Error::BadArgument));
+    assert_eq!(t.nv_write(SECRET_INDEX, &[], 0, &[0; 9]), Err(Error::BadArgument));
+    assert_eq!(t.nv_read(SECRET_INDEX, &[], 0, &mut [0; 9]), Err(Error::BadArgument));
+    assert_eq!(r.dev.borrow().seen.len(), 1);
+    // PCR_Read fits the command limit, but its SHA-256 reply exceeds the response limit.
+    r.dev.borrow_mut().expect(PCR_READ10, &pcr_read_rsp("00 00 00 01 00 0B 03 00 04 00", "00 00 00 01", "00 20"));
+    assert_eq!(t.pcr_read(10), Err(Error::BadResponseSize));
+    r.assert_clean();
+}
+
+#[test]
+fn limits_all_properties_retry_failure() {
+    let (mut t, r) = rig(Kind::Direct, 0);
+    let first = "80 01 00 00 00 23 00 00 00 00 00 00 00 00 06 00 00 00 02 00 00 01 1E 00 00 10 00 00 00 01 1F 00 00 10 00";
+    r.dev.borrow_mut().expect(LIMITS_CMD, first);
+    assert_eq!(t.limits(), Err(Error::Malformed));
+    r.dev.borrow_mut().expect(LIMITS_CMD, &first.replacen("23 00 00 00 00 00", "23 00 00 00 00 01", 1));
+    r.dev.borrow_mut().expect(
+        &LIMITS_CMD.replace("01 1E 00 00 00 0F", "01 20 00 00 00 0D"),
+        "80 01 00 00 00 1B 00 00 00 00 00 00 00 00 06 00 00 00 01 00 00 01 2C 00 00 04 00",
+    );
+    let limits = t.limits().unwrap();
+    assert_eq!(limits.command, azos_tpm::tis::CMD_MAX);
+    assert_eq!(limits.response, azos_tpm::tis::RESP_MAX);
+    assert_eq!(limits.nv, azos_tpm::tis::CMD_MAX / 2);
+    assert_eq!(t.limits(), Ok(limits));
+    assert_eq!(r.dev.borrow().seen.len(), 3);
+    r.assert_clean();
+}
+
+#[test]
+fn pcr_event_needs_matching_digest() {
+    let (mut t, r) = rig(Kind::Direct, 0);
+    let event = [7; 32];
+    assert_eq!(t.pcr_event(24, &event), Err(Error::BadArgument));
+    for reply in [crate::wire::event_rsp(&[0; 32]), crate::wire::event_rsp(&event).replace("00 0B", "00 12")] {
+        r.dev.borrow_mut().expect(&crate::wire::event_cmd(8, &event), &reply);
+        assert_eq!(t.pcr_event(8, &event), Err(Error::Malformed));
+    }
+    r.assert_clean();
 }
 
 const NV_WRITE4: &str = "80 02 00 00 00 29 00 00 01 37 01 50 00 01 01 50 00 01 00 00 00 0B 40 00 00 09 00 00 01 00 02 AA BB 00 04 00 00 00 2B 00 00";
@@ -457,8 +528,7 @@ fn floor_raise_unwritten_and_overflow() {
     r.dev.borrow_mut().expect(NV_READ8, "80 01 00 00 00 0A 00 00 01 4A");
     r.dev.borrow_mut().expect(&nv_set_bits_cmd(0x2B), &format!("80 02 00 00 00 13 00 00 00 00 {SESSION_RSP_TAIL}"));
     assert_eq!(t.floor_raise(FLOOR_INDEX, &[0xAA, 0xBB], 0x2B), Ok(0x2B));
-    // FLOOR_MAX is the last bit (the limit tools/sign/sign_ota.py enforces at signing); the next has
-    // none, nothing reaches the wire, and an image signed above it anyway cannot raise the floor.
+    // FLOOR_MAX is the last bit (the limit tools/sign/sign_ota.py enforces at signing). The next has none, nothing reaches the wire, and an image signed above it cannot raise the floor.
     r.dev.borrow_mut().expect(NV_READ8, "80 01 00 00 00 0A 00 00 01 4A");
     r.dev.borrow_mut().expect(&nv_set_bits_cmd(FLOOR_MAX), &format!("80 02 00 00 00 13 00 00 00 00 {SESSION_RSP_TAIL}"));
     assert_eq!(t.floor_raise(FLOOR_INDEX, &[0xAA, 0xBB], FLOOR_MAX), Ok(FLOOR_MAX));
@@ -466,19 +536,12 @@ fn floor_raise_unwritten_and_overflow() {
     r.assert_clean();
 }
 
-// ── A model of one NV index, for what the TPM itself enforces ───────────────
-
 const NT_ORDINARY: u32 = 0;
 const NT_BITS: u32 = 2;
 const NT_EXTEND: u32 = 4;
 
-/// An NV index as the TPM 2.0 spec describes its type rules: `NV_SetBits`
-/// ORs into a bit field and is refused on any other type, `NV_Write` is
-/// refused on a bit field, `NV_Read` of a never-set index is
-/// `TPM_RC_NV_UNINITIALIZED`. Authorization is not modelled (the holder of the
-/// password is the attacker here). The exact code `NV_Write` gets on a bit
-/// field is `TPM_RC_ATTRIBUTES` (0x82): swtpm answers exactly that, and the
-/// driver passes any code through.
+/// TPM 2.0 type rules: `NV_SetBits` ORs into a bit field and is refused on any other type. `NV_Write` is refused on a bit field. `NV_Read` of a never-set index is `TPM_RC_NV_UNINITIALIZED`. Authorization is not modelled (the password holder is the attacker).
+/// `NV_Write` on a bit field is `TPM_RC_ATTRIBUTES` (0x82). swtpm answers that, and the driver passes any code through.
 struct NvIndex {
     nt: u32,
     value: u64,
@@ -554,9 +617,7 @@ fn model_rig(nt: u32) -> (azos_tpm::tpm::Tpm<azos_tpm::tis::Tis<Dyn, FakeClock>>
     (t, r, nv)
 }
 
-/// Whoever holds the index's password can raise the floor and cannot lower
-/// it: the TPM refuses `NV_Write` on the bit field and a lower `NV_SetBits`
-/// leaves the highest bit where it was.
+/// Whoever holds the index password can raise the floor and cannot lower it. The TPM refuses `NV_Write` on the bit field, and a lower `NV_SetBits` leaves the highest bit where it was.
 #[test]
 fn tpm_refuses_lowering_floor() {
     let (mut t, r, nv) = model_rig(NT_BITS);
@@ -576,9 +637,7 @@ fn tpm_refuses_lowering_floor() {
     r.assert_clean();
 }
 
-/// **Canary.** The same moves against an ordinary index, the earlier build's
-/// definition: `NV_Write` of zero lowers the floor to 0. This is what the
-/// bit-field type rules out, and why `floor_provision` refuses such an index.
+/// **Canary.** The same moves against an ordinary index, the earlier build's definition: `NV_Write` of zero lowers the floor to 0. This is what the bit-field type rules out, and why `floor_provision` refuses such an index.
 #[test]
 fn ordinary_index_allows_lowering() {
     let (mut t, r, _) = model_rig(NT_ORDINARY);
@@ -590,9 +649,8 @@ fn ordinary_index_allows_lowering() {
     r.assert_clean();
 }
 
-// ── The keystore secret: a 32-byte index of its own ─────────────────────────
-
 const AUTH: &[u8] = &[0xAA, 0xBB];
+const PASSWORD_ATTRS: u32 = ORDINARY_ATTRS | 1 << 31 | 1 << 14;
 const NV_DEFINE_SECRET: &str = "80 02 00 00 00 2F 00 00 01 2A 40 00 00 01 00 00 00 09 40 00 00 09 00 00 01 00 00 00 02 AA BB 00 0E 01 50 00 02 00 0B 82 04 40 04 00 00 00 20";
 const NV_READ32: &str = "80 02 00 00 00 25 00 00 01 4E 01 50 00 02 01 50 00 02 00 00 00 0B 40 00 00 09 00 00 01 00 02 AA BB 00 20 00 00";
 
@@ -614,28 +672,23 @@ fn nv_write32(first: u8) -> String {
 
 const NV_READ_PUBLIC_SECRET: &str = "80 01 00 00 00 0E 00 00 01 69 01 50 00 02";
 
-/// The secret's index has the floor's rights at 32 bytes, its own number,
-/// and can be locked for the TPM session in both directions (audit K2-H1:
-/// its password is built from public constants, so the lock is what keeps
-/// the secret): `READ_STCLEAR` (bit 31) and `WRITE_STCLEAR` (bit 14).
+/// The old password index remains a wire-format fixture.
 #[test]
 fn secret_index_session_lockable() {
-    assert_eq!((SECRET_ATTRS, SECRET_BYTES), (ORDINARY_ATTRS | 1 << 31 | 1 << 14, 32));
-    assert_eq!(SECRET_ATTRS, 0x8204_4004);
+    assert_eq!(SECRET_BYTES, 32);
+    assert_eq!(SECRET_ATTRS, 0x8008_4008);
     assert_ne!(SECRET_INDEX, FLOOR_INDEX);
     for k in ALL {
         let (mut t, r) = rig(k, 0);
+        r.dev.borrow_mut().expect(NV_READ_PUBLIC_SECRET, NV_ABSENT_RSP);
         r.dev.borrow_mut().expect(NV_DEFINE_SECRET, "80 02 00 00 00 13 00 00 00 00 00 00 00 00 00 00 01 00 00");
-        t.secret_provision(&[], SECRET_INDEX, AUTH).unwrap();
+        t.nv_adopt(&[], SECRET_INDEX, PASSWORD_ATTRS, SECRET_BYTES, AUTH, &[]).map(|_| ()).unwrap();
         r.assert_clean();
     }
 }
 
-/// An index that was defined by someone else with other rights is not the
-/// keystore's, whichever field differs; the shape that is ours is adopted.
-///
-/// **Mutant.** `tpm-nvsquat` makes `nv_adopt` adopt anything: every refusal
-/// below goes green.
+/// An index defined by someone else, with other rights, is not the keystore's, whichever field differs. The shape that is ours is adopted.
+/// **Mutant.** `tpm-nvsquat` makes `nv_adopt` adopt anything: every refusal below goes green.
 #[test]
 fn secret_index_adopted_if_ours() {
     let public = |attrs: &str, size: &str| {
@@ -644,9 +697,8 @@ fn secret_index_adopted_if_ours() {
     };
     let against = |public: &str| {
         let (mut t, r) = rig(Kind::Direct, 0);
-        r.dev.borrow_mut().expect(NV_DEFINE_SECRET, NV_DEFINED_RSP);
         r.dev.borrow_mut().expect(NV_READ_PUBLIC_SECRET, public);
-        t.secret_provision(&[], SECRET_INDEX, AUTH)
+        t.nv_adopt(&[], SECRET_INDEX, PASSWORD_ATTRS, SECRET_BYTES, AUTH, &[]).map(|_| ())
     };
     assert_eq!(against(&public("82 04 40 04", "00 20")), Ok(()), "ours, never written");
     assert_eq!(against(&public("A2 04 40 04", "00 20")), Ok(()), "ours, written");
@@ -657,9 +709,7 @@ fn secret_index_adopted_if_ours() {
     assert_eq!(against(&public("02 04 00 04", "00 20")), Err(Error::NvMismatch), "no session lock (an older build's)");
 }
 
-/// A first boot writes the secret the caller drew and reads it back; every
-/// later boot reads what is stored and writes nothing.
-///
+/// A first boot writes the secret the caller drew and reads it back. Every later boot reads what is stored and writes nothing.
 /// **Canary.** Write `fresh` without reading first: the second half's script
 /// has no write for it and the rig fails.
 #[test]
@@ -682,10 +732,7 @@ fn nv_lock_cmd(cc: &str) -> String {
     format!("80 02 00 00 00 21 00 00 {cc} 01 50 00 02 01 50 00 02 00 00 00 0B 40 00 00 09 00 00 01 00 02 AA BB")
 }
 
-/// `secret_lock`: `NV_WriteLock` then `NV_ReadLock` (CC 0x138, 0x14F) of the
-/// secret's index under its own password. Both are asked for even when the
-/// first is refused, so a refused write lock never leaves the read open.
-///
+/// `secret_lock`: `NV_WriteLock` then `NV_ReadLock` (CC 0x138, 0x14F) of the secret's index under its own password. Both are asked for even when the first is refused, so a refused write lock never leaves the read open.
 /// **Canary.** Drop the `NV_ReadLock` from `secret_lock`: the script is not
 /// consumed (and the second case sees no second command).
 #[test]
@@ -738,8 +785,7 @@ fn nv_extend_vector() {
     assert_eq!((CHAIN_ATTRS & 0xF0, CHAIN_BYTES), (0x40, 32), "TPM_NT_EXTEND, one SHA-256 digest");
 }
 
-/// The security log's anchor: zeros before the first seal, then the fold
-/// `azos_seclog::chain::extend` computes, and nothing but an extend moves it.
+/// The security log's anchor: zeros before the first seal, then the fold `azos_seclog::chain::extend` computes, and nothing but an extend moves it.
 #[test]
 fn chain_index_extends_like_verifier() {
     let (mut t, r, nv) = model_rig(NT_EXTEND);
@@ -771,15 +817,7 @@ fn nv_increment_vector() {
     assert_eq!((COUNTER_ATTRS & 0xF0, COUNTER_BYTES), (0x10, 8), "TPM_NT_COUNTER, one u64");
 }
 
-// ── Several indexes, undefined and defined again: the attacker's real moves ──
-
-/// A TPM's NV with several indexes, as TPM 2.0 Part 1 and Part 3 describe
-/// them: an index is defined (`NV_DefineSpace` under the owner) and
-/// undefined (`NV_UndefineSpace`); an extend index starts at zero; a counter
-/// takes, at its first `NV_Increment`, one more than the highest value any
-/// counter on the TPM has held (`maxCounter`, which an undefine raises and
-/// nothing lowers). Authorization is not modelled: the attacker holds the
-/// owner's empty password and the indexes' public ones.
+/// Several NV indexes, as TPM 2.0 Part 1 and Part 3 describe them. An index is defined (`NV_DefineSpace` under the owner) and undefined (`NV_UndefineSpace`). An extend index starts at zero. A counter's first `NV_Increment` is one more than the highest value any counter on the TPM has held (`maxCounter`: an undefine raises it and nothing lowers it). Authorization is not modelled: the attacker holds the owner's empty password and the indexes' public ones.
 #[derive(Default)]
 struct Nv {
     idx: std::collections::HashMap<u32, NvIndex>,
@@ -793,12 +831,9 @@ struct Nv {
 const NT_COUNTER: u32 = 1;
 
 impl Nv {
-    /// `TPM2_NV_UndefineSpace(TPM_RH_OWNER, index)` with the owner's empty
-    /// password: what anyone who can send the TPM commands can do (the driver
-    /// has no such command; the attacker's tools do).
+    /// `TPM2_NV_UndefineSpace(TPM_RH_OWNER, index)` with the owner's empty password: what anyone who can send TPM commands can do. The driver has no such command. The attacker's tools do.
     fn undefine(&mut self, index: u32) {
-        // A platform index is not the owner's to undefine (TPM 2.0 Part 3,
-        // NV_UndefineSpace: TPM_RC_NV_AUTHORIZATION).
+        // A platform index is not the owner's to undefine (TPM 2.0 Part 3, NV_UndefineSpace: TPM_RC_NV_AUTHORIZATION).
         if self.platform.contains(&index) {
             return;
         }
@@ -862,8 +897,7 @@ fn nv_rig() -> (azos_tpm::tpm::Tpm<azos_tpm::tis::Tis<Dyn, FakeClock>>, Rig, std
     (t, r, nv)
 }
 
-/// What the kernel does per seal: increment the counter, extend the anchor
-/// with the seal's data (`azos_seclog::chain::seal_data`), read both back.
+/// What the kernel does per seal: increment the counter, extend the anchor with the seal's data (`azos_seclog::chain::seal_data`), read both back.
 fn seal(t: &mut azos_tpm::tpm::Tpm<azos_tpm::tis::Tis<Dyn, FakeClock>>, k: u32) -> ([u8; 32], u64, [u8; 32]) {
     let a = &[0xAA, 0xBB];
     let counter = t.counter_increment(COUNTER_INDEX, a).unwrap();
@@ -873,13 +907,8 @@ fn seal(t: &mut azos_tpm::tpm::Tpm<azos_tpm::tis::Tis<Dyn, FakeClock>>, k: u32) 
     (data, counter, t.chain_read(CHAIN_INDEX, a).unwrap())
 }
 
-/// H2. Whoever can send owner commands undefines the anchor, defines it again
-/// and replays the seals' public data up to seal 2: the anchor is seal 2's
-/// again, so an export cut after it matches the live anchor. The counter
-/// cannot follow: undefined and defined again it starts above every value it
-/// held, so the live counter refutes the cut. The same replay with forged
-/// data and the counters the seals had is consistent with the live anchor:
-/// on an owner index the counter shows a removed seal, not a rewrite.
+/// Whoever can send owner commands undefines the anchor, defines it again, and replays the seals' public data up to seal 2: the anchor is seal 2's again, so an export cut after it matches the live anchor. The counter cannot follow. Undefined and defined again, it starts above every value it held, so the live counter refutes the cut.
+/// The same replay with forged data and the counters the seals had is consistent with the live anchor. On an owner index the counter shows a removed seal, not a rewrite.
 #[test]
 fn owner_index_replayable_counter_not() {
     let (mut t, r, nv) = nv_rig();
@@ -913,21 +942,18 @@ fn owner_index_replayable_counter_not() {
     r.assert_clean();
 }
 
-/// A development or QEMU kernel creates the undeletable index itself when the
-/// platform hierarchy is open: the owner's undefine no longer reaches it, so
-/// the replay of the H2 test cannot start. Where the firmware closed the
-/// hierarchy, the TPM refuses and the owner's index is defined instead.
+/// A development or QEMU kernel creates the undeletable index itself when the platform hierarchy is open. The owner's undefine no longer reaches it, so that replay cannot start. Where the firmware closed the hierarchy, the TPM refuses and the owner's index is defined instead.
 #[test]
 fn undeletable_index_if_platform_open() {
     let (mut t, r, nv) = nv_rig();
     let a = &[0xAA, 0xBB];
-    assert_eq!(t.nv_create_undeletable(CHAIN_INDEX, CHAIN_ATTRS, CHAIN_BYTES, a), Ok(Adopted::Undeletable));
+    assert_eq!(t.nv_create_undeletable(CHAIN_INDEX, CHAIN_ATTRS, CHAIN_BYTES, a, &[]), Ok(Adopted::Undeletable));
     let data = [3u8; 32];
     t.nv_extend(CHAIN_INDEX, a, &data).unwrap();
     nv.borrow_mut().undefine(CHAIN_INDEX);
     assert_eq!(t.chain_read(CHAIN_INDEX, a), Ok(azos_seclog::chain::extend(&[0; 32], &data)), "still there");
     nv.borrow_mut().ph_disabled = true;
-    assert_eq!(t.nv_create_undeletable(COUNTER_INDEX, COUNTER_ATTRS, COUNTER_BYTES, a), Err(Error::Tpm(0x085)));
+    assert_eq!(t.nv_create_undeletable(COUNTER_INDEX, COUNTER_ATTRS, COUNTER_BYTES, a, &[]), Err(Error::Tpm(0x085)));
     assert_eq!(t.counter_provision(&[], COUNTER_INDEX, a), Ok(Adopted::Owner));
     r.assert_clean();
 }
@@ -936,16 +962,130 @@ fn undeletable_index_if_platform_open() {
 fn nv_create_undeletable_vector() {
     let (mut t, r) = rig(Kind::Direct, 0);
     let policy: String = azos_tpm::tpm::UNDELETABLE_POLICY.iter().map(|b| format!(" {b:02X}")).collect();
-    // DefineSpace under TPM_RH_PLATFORM, empty password; the index's auth AA BB;
-    // attributes AUTHWRITE | TPM_NT_EXTEND | POLICY_DELETE | AUTHREAD | NO_DA |
-    // PLATFORMCREATE; the 32-byte policy; 32 bytes.
+    // DefineSpace under TPM_RH_PLATFORM, empty password. The index's auth is AA BB. Attributes AUTHWRITE | TPM_NT_EXTEND | POLICY_DELETE | AUTHREAD | NO_DA | PLATFORMCREATE. The 32-byte policy. 32 bytes.
     r.dev.borrow_mut().expect(
         &format!("80 02 00 00 00 4F 00 00 01 2A 40 00 00 0C {AUTH_AREA_EMPTY} 00 02 AA BB 00 2E 01 50 00 03 00 0B 42 04 04 44 00 20{policy} 00 20"),
         &format!("80 02 00 00 00 13 00 00 00 00 {SESSION_RSP_TAIL}"),
     );
-    assert_eq!(t.nv_create_undeletable(CHAIN_INDEX, CHAIN_ATTRS, CHAIN_BYTES, &[0xAA, 0xBB]), Ok(Adopted::Undeletable));
+    assert_eq!(t.nv_create_undeletable(CHAIN_INDEX, CHAIN_ATTRS, CHAIN_BYTES, &[0xAA, 0xBB], &[]), Ok(Adopted::Undeletable));
     r.assert_clean();
     // A password the TPM refused, format one: AUTH_FAIL, BAD_AUTH.
     assert!(azos_tpm::tpm::rc_is_auth_refused(0x98E) && azos_tpm::tpm::rc_is_auth_refused(0x9A2));
     assert!(azos_tpm::tpm::rc_is_auth_refused(0x08E) && !azos_tpm::tpm::rc_is_auth_refused(0x14C) && !azos_tpm::tpm::rc_is_auth_refused(0x18B));
+}
+
+#[test]
+fn release_policy_both_hierarchies() {
+    use azos_tpm::tpm::FLOOR_POLICY_ATTRS;
+    let (mut t, r) = rig(Kind::Direct, 0);
+    let policy = [0x58; 32];
+    for (attrs, kind) in [("02 04 00 28", Adopted::Owner), ("42 04 04 28", Adopted::Undeletable)] {
+        for (byte, want) in [("58 ", Ok(kind)), ("59 ", Err(Error::NvMismatch))] {
+            r.dev.borrow_mut().expect(NV_READ_PUBLIC, &nv_public_rsp("00 0B", attrs, &byte.repeat(32), "00 08"));
+            assert_eq!(t.nv_adopt(&[], FLOOR_INDEX, FLOOR_POLICY_ATTRS, 8, &[], &policy), want);
+        }
+    }
+    r.assert_clean();
+}
+
+#[test]
+fn salted_transcript_checks_before_release() {
+    use azos_tpm::tpm::{Auth, NvPublic, NV_WRITTEN};
+    let bytes = |s: &str| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i+2], 16).unwrap()).collect::<Vec<_>>();
+    let vectors: Vec<_> = include_str!("salted.vec").lines().filter(|s| !s.starts_with('#')).map(bytes).collect();
+    for tamper in [false, true] {
+        let (mut t, rig) = rig(Kind::Direct, 0);
+        for (i, pair) in vectors.chunks_exact(2).enumerate() {
+            if tamper && i == 5 { continue; } // Failed read skips the owner command.
+            let mut rsp = pair[1].clone();
+            if tamper && i == 4 { rsp[16] ^= 1; }
+            rig.dev.borrow_mut().script.push_back((pair[0].clone(), rsp));
+        }
+        let mut draw = 0;
+        let mut out = [0xaa; 32];
+        let result = t.with_salted(&mut |b| { draw += 1; b.fill(draw); true }, |s| {
+            let mut p = NvPublic { index: SECRET_INDEX, attrs: PASSWORD_ATTRS, size: 32, name_alg: 11,
+                policy_len: 0, policy: [0; 32] };
+            let large = NvPublic { size: 257, ..p };
+            assert_eq!(s.nv_write(large, Auth::Session(b"auth"), 0, &[0; 257]), Err(Error::BadArgument));
+            s.nv_write(p, Auth::Session(b"auth\0"), 0, &secret_bytes(0))?;
+            p.attrs |= NV_WRITTEN;
+            s.nv_read(&p, Auth::Policy(0x0300_0000), 0, &mut out)?;
+            s.owner_change_auth(Auth::Password(&[]), b"new owner")
+        });
+        assert_eq!(result, if tamper { Err(Error::Integrity) } else { Ok(()) });
+        assert_eq!(out, if tamper { [0; 32] } else { secret_bytes(0) });
+        rig.assert_clean();
+    }
+}
+
+const BASE_Y: &str = "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";
+fn salted_pairs() -> Vec<(Vec<u8>, Vec<u8>)> {
+    let bytes = |s: &str| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i+2], 16).unwrap()).collect::<Vec<_>>();
+    let lines: Vec<_> = include_str!("salted.vec").lines().filter(|s| !s.starts_with('#')).map(bytes).collect();
+    lines.chunks_exact(2).map(|p| (p[0].clone(), p[1].clone())).collect()
+}
+
+// The CreatePrimary response of another null primary: the P-256 base point, named by its hash.
+fn other_primary(rsp: &[u8], y: &str) -> Vec<u8> {
+    let hex = |s: &str| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect::<Vec<_>>();
+    let name = |public: &[u8]| [&[0, 0x0b][..], &azos_crypto::sha256::sha256(public)].concat();
+    let (public, point) = (20, 20 + 90 - 68);
+    let old = name(&rsp[public..public + 90]);
+    let mut out = rsp.to_vec();
+    out[point + 2..point + 34].copy_from_slice(&hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"));
+    out[point + 36..point + 68].copy_from_slice(&hex(y));
+    let at = out.windows(34).position(|w| w == old).unwrap();
+    let new = name(&out[public..public + 90]);
+    out[at..at + 34].copy_from_slice(&new);
+    out
+}
+
+#[test]
+fn salted_primary_pinned_until_startup() {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ");
+    let pairs = salted_pairs();
+    let other = other_primary(&pairs[0].1, BASE_Y);
+    let (mut t, rig) = rig(Kind::Direct, 0);
+    let seed = || { let mut draw = 0; move |b: &mut [u8]| { draw += 1; b.fill(draw); true } };
+    let script = |items: &[(&[u8], &[u8])]| {
+        for (c, r) in items {
+            rig.dev.borrow_mut().expect(&hex(c), &hex(r));
+        }
+    };
+    let p = |i: usize| (&pairs[i].0[..], &pairs[i].1[..]);
+    script(&[p(0), p(1), p(2), p(6)]);
+    assert_eq!(t.with_salted(&mut seed(), |_| Ok(())), Ok(()));
+    script(&[(&pairs[0].0, &other), p(2)]);
+    assert_eq!(t.with_salted(&mut seed(), |_| Ok(())), Err(Error::Integrity));
+    script(&[(&[0x80, 1, 0, 0, 0, 12, 0, 0, 1, 0x44, 0, 0], &[0x80, 1, 0, 0, 0, 10, 0, 0, 0, 0]), (&pairs[0].0, &other), p(1), p(2), p(6)]);
+    t.startup(StartupType::Clear).unwrap();
+    assert_eq!(t.with_salted(&mut seed(), |_| Ok(())), Ok(()));
+    rig.assert_clean();
+}
+
+#[test]
+fn salted_off_curve_primary_refused() {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ");
+    let pairs = salted_pairs();
+    let off_curve = other_primary(&pairs[0].1, &format!("{}f4", &BASE_Y[..62]));
+    let (mut t, rig) = rig(Kind::Direct, 0);
+    let seed = || { let mut draw = 0; move |b: &mut [u8]| { draw += 1; b.fill(draw); true } };
+    let script = |items: &[(&[u8], &[u8])]| {
+        for (c, r) in items {
+            rig.dev.borrow_mut().expect(&hex(c), &hex(r));
+        }
+    };
+    let p = |i: usize| (&pairs[i].0[..], &pairs[i].1[..]);
+    script(&[(&pairs[0].0, &off_curve), p(2)]);
+    assert_eq!(t.with_salted(&mut seed(), |_| Ok(())), Err(Error::Malformed));
+    script(&[p(0), p(1), p(2), p(6)]);
+    assert_eq!(t.with_salted(&mut seed(), |_| Ok(())), Ok(()));
+    rig.assert_clean();
+}
+#[test]
+fn unseeded_salted_sends_nothing() {
+    let (mut t, rig) = rig(Kind::Direct, 0);
+    assert_eq!(t.with_salted(&mut |_| false, |_| Ok(())), Err(Error::NoEntropy));
+    assert!(rig.dev.borrow().seen.is_empty());
 }

@@ -28,7 +28,7 @@ pub fn serial() -> SerialGuard {
 /// The lock [`serial`] returns. Dropping it tells the sched shim nobody owns
 /// its state any more (the lock itself is released after, field order), so an
 /// access from a test that never took it is refused instead of racing.
-pub struct SerialGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+pub struct SerialGuard(#[expect(dead_code, reason = "The guard keeps the syscall harness serialized until drop")] std::sync::MutexGuard<'static, ()>);
 
 impl Drop for SerialGuard {
     fn drop(&mut self) {
@@ -85,6 +85,7 @@ pub fn reset_state() {
     azos_mm::shim_reset();
     azos_mm::pager::shim_forget_pool();
     azos_ipc::memobj::install_host();
+    crate::effect::install_test_indicator();
     // The page was a frame of the arena just rebuilt: it is free again.
     azos_mm::vdso::shim_forget_page();
     // The COW share counts are the frame descriptors' `refcount`, and

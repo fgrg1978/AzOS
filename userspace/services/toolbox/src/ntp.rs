@@ -1,20 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `ntp`: how the SNTP client and the clock discipline stand.
+//! Text for `ntp`: where the SNTP client and the clock discipline stand.
 //!
-//! The text only, with no system call in it, so a host test can pull it in
-//! with `#[path]` (`tests/host/net-tests`). The two reads (`Net::ntp_status`,
-//! `Clock::status`) are `main.rs`'s `ntp()`.
+//! No system call in this file, so a host test can pull it in with `#[path]`
+//! (`tests/host/net-tests`). `main.rs` `ntp()` does the two reads
+//! (`Net::ntp_status`, `Clock::status`).
 
 use super::host::write_v4;
 use azos_devif::clock::{SOURCE_NTP, SOURCE_PTP, STATE_SYNCED};
 use azos_devif::{ClockStatus, NtpStatus};
 use core::fmt::{self, Write};
 
-/// The lines of the report: the client (its server, its last exchange and the
-/// counts of its syncs) and, when the discipline is known, the clock (its
-/// state, the source of the last sample it took, the frequency and phase it
-/// holds and the steps made and samples refused).
+/// Client lines always. Clock lines only when a discipline status was passed in.
 pub fn write_report(w: &mut dyn Write, ntp: &NtpStatus, clock: Option<&ClockStatus>) -> fmt::Result {
     w.write_str("server ")?;
     if ntp.server == 0 {

@@ -1,0 +1,5 @@
+# Gate rows: key, tier, deps (tools/gate/gate_rows.py --write keeps listed rows, and
+# adds the sources a row demonstrably reads: gate_rows.py required_deps).
+# tier n1: `make check1` may run the row when the diff touches one of its deps.
+# tier n2: only the full gate (`make ci`) runs it. deps: space-separated globs.
+relibc: random counts flags and errno	n1	crates/core/abi/** crates/core/crypto/crng/** crates/core/image/** crates/core/linux-abi/** tests/host/relibc-azos-tests/** userspace/lib/relibc-azos/overlay/src/platform/azos/pure.rs userspace/lib/relibc-azos/overlay/src/platform/azos/random.rs

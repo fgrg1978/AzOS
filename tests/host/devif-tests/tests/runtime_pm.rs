@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Device runtime power management (`azos_devif::power::runtime`): the idle
-//! clock and the autosuspend, the resume on use, the wakelock ledger (quota,
-//! deadline, record) and `DevicePower` through its wire form.
-//!
-//! The state machine takes the time as an argument, so every test here picks
-//! its own clock. Canaries are written next to each test: the edit that must
-//! turn it red.
+//! Idle clock, autosuspend, resume on use, and the wakelock ledger.
+//! The state machine takes the time as an argument, so each test picks its own clock.
 
 use azos_devif::outcome;
 use azos_devif::power::runtime::{
@@ -51,11 +46,7 @@ fn pm(idle_ms: u32) -> RuntimePm {
     p
 }
 
-/// A device nobody used for its idle timeout suspends, once, and says why.
-///
-/// **Canaries.** Drop the `idle_ns` comparison in `due`: the first assertion
-/// goes red. Count an automatic suspend as an explicit one: the auto counter
-/// goes red.
+/// **Canaries.** Drop the `idle_ns` comparison in `due`: the first assertion goes red. Count an automatic suspend as an explicit one: the auto counter goes red.
 #[test]
 fn autosuspend_after_idle() {
     let mut p = pm(100);
@@ -71,8 +62,6 @@ fn autosuspend_after_idle() {
     assert_eq!(d.suspends, 1);
 }
 
-/// Without a timeout (the default) nothing suspends by itself.
-///
 /// **Canary.** Treat 0 as "suspend at once": red.
 #[test]
 fn no_timeout_never_autosuspends() {
@@ -83,10 +72,7 @@ fn no_timeout_never_autosuspends() {
     assert_eq!(p.next_deadline_ns(), None, "nothing timed");
 }
 
-/// A use restarts the clock; an idle mark does too, and neither suspends.
-///
-/// **Canary.** Skip the `last_busy_ns` update in `on_use`: the second
-/// assertion goes red.
+/// An idle mark restarts the clock too, and neither suspends. **Canary.** Skip the `last_busy_ns` update in `on_use`: the second assertion goes red.
 #[test]
 fn use_restarts_the_idle_clock() {
     let mut p = pm(100);
@@ -102,12 +88,7 @@ fn use_restarts_the_idle_clock() {
     assert_eq!(d.resumes, 0, "using an active device resumes nothing");
 }
 
-/// A suspended device resumes when it is used, before the use; a resume the
-/// device fails leaves it suspended and fails the use.
-///
-/// **Canaries.** Skip the resume in `on_use`: the first assertion goes red.
-/// Mark the device active before the callback answers: the failure part goes
-/// red.
+/// A failed resume leaves it suspended and fails the use. **Canaries.** Skip the resume in `on_use`: the first assertion goes red. Mark the device active before the callback answers: the failure part goes red.
 #[test]
 fn a_suspended_device_resumes_on_use() {
     let mut p = pm(100);
@@ -132,10 +113,7 @@ fn a_suspended_device_resumes_on_use() {
     assert_eq!(PmError::Callback.outcome(), outcome::FAULT);
 }
 
-/// A suspend the device fails leaves it active and does not retry every tick.
-///
-/// **Canary.** Leave `last_busy_ns` alone on a failed suspend: the callback
-/// count goes red.
+/// **Canary.** Leave `last_busy_ns` alone on a failed suspend: the callback count goes red.
 #[test]
 fn a_failed_suspend_is_tried_once_per_timeout() {
     let mut p = pm(100);
@@ -150,12 +128,8 @@ fn a_failed_suspend_is_tried_once_per_timeout() {
     assert_eq!(p.counters.callback_fails, 2);
 }
 
-/// A live wakelock holds the device awake past its idle timeout and refuses
-/// an explicit suspend; the device suspends when the lease is over, not
-/// before and not later than the later of the two clocks.
-///
-/// **Canaries.** Ignore the leases in `due`: the first assertion goes red.
-/// Ignore them in `suspend`: the `Held` assertion goes red.
+/// Refuses an explicit suspend, and suspends at the later of the two clocks, not before.
+/// **Canaries.** Ignore the leases in `due`: the first assertion goes red. Ignore them in `suspend`: the `Held` assertion goes red.
 #[test]
 fn a_wakelock_holds_the_device_awake() {
     let mut p = pm(100);
@@ -175,11 +149,7 @@ fn a_wakelock_holds_the_device_awake() {
     assert_eq!(p.counters.auto_suspends, 1);
 }
 
-/// Releasing the lease lets the device suspend once the idle clock runs out
-/// from the release.
-///
-/// **Canary.** Leave `last_busy_ns` alone in `release`: the 100 ms assertion
-/// goes red (it suspends at once).
+/// **Canary.** Leave `last_busy_ns` alone in `release`: the 100 ms assertion goes red (it suspends at once).
 #[test]
 fn a_released_wakelock_restarts_the_clock() {
     let mut p = pm(100);
@@ -199,12 +169,8 @@ fn a_released_wakelock_restarts_the_clock() {
     assert_eq!(PmError::NoLease.outcome(), outcome::NO_RESOURCE);
 }
 
-/// The quota bounds the live leases and the longest deadline; a refusal is
-/// counted and recorded; a released or lapsed lease frees its place.
-///
-/// **Canaries.** Compare against `LEASES` instead of the quota: the `Quota`
-/// assertion goes red. Skip `reap` in `hold`: a full ledger of lapsed leases
-/// refuses the next hold and the last block goes red.
+/// Bounds the live leases and the longest deadline. A released or lapsed lease frees its place.
+/// **Canaries.** Compare against `LEASES` instead of the quota: the `Quota` assertion goes red. Skip `reap` in `hold`: a full ledger of lapsed leases refuses the next hold and the last block goes red.
 #[test]
 fn the_wakelock_quota() {
     let mut p = pm(0);
@@ -219,7 +185,6 @@ fn the_wakelock_quota() {
     assert_eq!(p.hold(0, 1_001), Err(PmError::Ttl));
     assert_eq!(PmError::Ttl.outcome(), outcome::BAD_ARGUMENT);
     assert_eq!(p.counters.refused, 3);
-    // A release frees a place.
     assert_eq!(p.release(ms(1), a), Ok(()));
     let c = p.hold(ms(1), 50).unwrap();
     assert!(c != 0 && c != b);
@@ -236,12 +201,7 @@ fn the_wakelock_quota() {
     assert_eq!(full.counters.expired as usize, LEASES);
 }
 
-/// A lease whose holder forgot it lapses at its deadline: counted, recorded
-/// with the deadline as its time and the lease as its argument, and no longer
-/// held.
-///
-/// **Canary.** Never reap: the held count, the `expired` counter and the
-/// record all go red.
+/// **Canary.** Never reap: the held count, the `expired` counter and the record all go red.
 #[test]
 fn a_wakelock_expires_and_is_recorded() {
     let mut p = pm(0);
@@ -256,11 +216,8 @@ fn a_wakelock_expires_and_is_recorded() {
     assert_eq!(p.counters.released, 0);
 }
 
-/// The next instant the driver must wake: the soonest lease deadline, or the
-/// autosuspend instant.
-///
-/// **Canary.** Report the idle instant while suspended: the last assertion
-/// goes red.
+/// The soonest lease deadline, or the autosuspend instant.
+/// **Canary.** Report the idle instant while suspended: the last assertion goes red.
 #[test]
 fn the_next_deadline() {
     let mut p = pm(100);
@@ -292,9 +249,7 @@ fn explicit_suspend_and_resume() {
     assert_eq!(p.set_idle_timeout_ms(3_600_001), Err(PmError::Ttl));
 }
 
-/// The record ring keeps the newest `RECORDS`; the packed word round-trips.
-///
-/// **Canary.** Index the ring from the oldest: `record_at(0)` goes red.
+/// The packed word round-trips. **Canary.** Index the ring from the oldest: `record_at(0)` goes red.
 #[test]
 fn the_record_ring_keeps_the_newest() {
     let mut p = pm(0);
@@ -328,19 +283,15 @@ fn lease_ids_are_unique() {
     assert_eq!(Quota::new(99, 5).max_held as usize, LEASES);
 }
 
-// --- the wire form ---------------------------------------------------------
-
 struct Host {
     pm: RuntimePm,
     dev: Dev,
     now_ns: u64,
-    /// The badge the kernel stamps on the requests (`None`: a request that
-    /// carries none).
+    /// Badge the kernel stamps on a request (`None`: the request carries none).
     badge: Option<u64>,
 }
 
-/// The ring-3 host as the test sees it: the generated dispatcher over a
-/// `PmServer`, at the host's clock.
+/// Generated dispatcher over a `PmServer`, at the host's clock.
 struct Loop<'a>(&'a RefCell<Host>);
 
 impl Transport for Loop<'_> {
@@ -362,8 +313,6 @@ fn host(idle_ms: u32) -> RefCell<Host> {
     RefCell::new(Host { pm: pm(idle_ms), dev: Dev::default(), now_ns: 0, badge: Some(CLASS_ALL as u64) })
 }
 
-/// Every op of `DevicePower` through the client stub, the dispatcher and the
-/// server, with its outcome.
 #[test]
 fn the_interface_round_trips() {
     let h = host(0);
@@ -399,8 +348,6 @@ fn the_interface_round_trips() {
     assert_eq!(c.stats(9_999), Ok(Out::err(outcome::BAD_ARGUMENT)));
 }
 
-/// The time of a request reaches the ledger: a lease granted over the wire
-/// lapses at its deadline.
 #[test]
 fn a_lease_taken_over_the_wire_lapses() {
     let h = host(0);
@@ -416,9 +363,7 @@ fn a_lease_taken_over_the_wire_lapses() {
     assert_eq!(c.stats(PM_STAT_EXPIRED), Ok(Out::ok(1)));
 }
 
-/// What a retrying layer reads from the op table: `hold` is `at_most_once`
-/// (a resend must not mint a second lease), the readers and the state setters
-/// are `idempotent`.
+/// `hold` is `at_most_once` (a resend must not mint a second lease). The others are `idempotent`.
 #[test]
 fn the_op_table_says_how_each_op_may_be_resent() {
     let t = DevicePowerIdl::OPS;
@@ -432,10 +377,7 @@ fn the_op_table_says_how_each_op_may_be_resent() {
     }
 }
 
-/// `DevicePower`'s dispatcher refuses another interface's request with
-/// `BadInterface` and answers it with that status, so an endpoint that serves
-/// two interfaces must pick the dispatcher by the header's id first
-/// (`azos_idl::header_id`), not by trying them in turn.
+/// Refused with `BadInterface` and that status in the reply, so a two-interface endpoint must dispatch on the header id first (`azos_idl::header_id`).
 #[test]
 fn a_foreign_request_is_refused_with_its_status() {
     let mut p = pm(0);
@@ -449,10 +391,7 @@ fn a_foreign_request_is_refused_with_its_status() {
     assert_ne!(azos_idl::header_id(req.words[0]), azos_devif::power::DEVICE_POWER_ID);
 }
 
-// --- the op classes ----------------------------------------------------------
-
-/// Every op of the interface through the stub, with the outcome each answers
-/// to a request that carries `badge`: `(name, outcome of that op)`.
+/// Every op through the stub for `badge`: `(name, outcome)`.
 fn all_ops(badge: Option<u64>) -> (RefCell<Host>, Vec<(&'static str, u32)>) {
     let h = host(0);
     h.borrow_mut().badge = badge;
@@ -476,10 +415,7 @@ fn denied(ops: &[(&str, u32)]) -> Vec<&'static str> {
     ops.iter().zip(names).filter(|((_, o), _)| *o == outcome::DENIED).map(|(_, n)| n).collect()
 }
 
-/// A request that carries no badge, or a badge with no class, may do nothing:
-/// every op is `DENIED` and no counter, timeout or lease moved. The check
-/// fails closed. Canary: `classes_of` returning `CLASS_ALL` for a request with
-/// no `MSG_BADGED` turns this red.
+/// Fails closed: no counter, timeout, or lease moves. Canary: `classes_of` returning `CLASS_ALL` for a request with no `MSG_BADGED` turns this red.
 #[test]
 fn a_request_with_no_class_does_nothing() {
     for badge in [None, Some(0), Some(8), Some(0x100)] {
@@ -492,9 +428,7 @@ fn a_request_with_no_class_does_nothing() {
     }
 }
 
-/// Each class opens exactly its ops, and a request carrying a class bit
-/// without `MSG_BADGED` carries nothing. Canary: mapping `suspend` to
-/// `CLASS_WRITE` in `PmServer` turns the exec case red.
+/// A class bit without `MSG_BADGED` carries nothing. Canary: mapping `suspend` to `CLASS_WRITE` in `PmServer` turns the exec case red.
 #[test]
 fn each_class_opens_its_own_ops() {
     let cases = [
@@ -512,10 +446,7 @@ fn each_class_opens_its_own_ops() {
     assert_eq!(classes_of(&bare), 0, "a badge the kernel did not set is not a badge");
 }
 
-/// A holder with only `WRITE` (a wakelock client) cannot set the idle timeout
-/// or suspend the device, and one with only `READ` cannot take a lease: the
-/// attack the grant alone did not stop. Canary: `set_idle_timeout` without its
-/// class check turns this red.
+/// `WRITE` cannot set the idle timeout or suspend. `READ` cannot take a lease. Canary: `set_idle_timeout` without its class check turns this red.
 #[test]
 fn a_wakelock_client_cannot_reconfigure_the_device() {
     let h = host(0);

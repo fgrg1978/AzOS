@@ -1,17 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The virtio entropy device (id 4) on the virtio-mmio transport, legacy
-//! (version 1) and modern (version 2), written for any host: no syscalls, no
-//! statics. The host gives it two `azos_drvkit::Mmio` blocks, the device's
-//! registers and the CPU's view of one physically contiguous region of
-//! [`Layout::bytes`] bytes that holds the request queue and the buffer the
-//! device writes, and the bus address its DMA domain gave that region. The
-//! ring-3 host (`userspace/drivers/rng_drv`) maps the registers with
-//! `DOMAIN_MMIO_MAP` and the region is a `DEVICE_DMA_MAP` object.
-//!
-//! One request is in flight at a time: [`Rng::request`] posts the buffer,
-//! the device's interrupt (or a poll) is followed by [`Rng::complete`], which
-//! answers how many bytes the device wrote, and [`Rng::copy_out`] reads them.
+//! Virtio entropy device (id 4) on virtio-mmio, legacy and modern, with no syscalls and no statics.
+//! One request is in flight: `request` posts the buffer, `complete` reports how many bytes landed, `copy_out` reads them.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -30,9 +20,7 @@ use azos_virtio_proto::{
     VIRTQ_USED_ELEM_LEN_OFF, VIRTQ_USED_IDX_OFF, VIRTQ_USED_RING_OFF,
 };
 
-/// Entries the driver asks the request queue for (fewer if the device has
-/// fewer): one request is in flight at a time, so two leave room for none
-/// to wait on a descriptor.
+/// Entries requested (fewer if the device has fewer). One request is in flight, so two means none waits on a descriptor.
 pub const QUEUE_ENTRIES: u16 = 2;
 /// Bytes one request asks for at most.
 pub const BUF_BYTES: usize = 64;
@@ -52,16 +40,13 @@ pub enum Error {
     Features,
     /// Queue 0 does not exist.
     NoQueue,
-    /// The region is smaller than [`Layout::bytes`], or not page-aligned in
-    /// bus space for a legacy device.
+    /// The region is smaller than [`Layout::bytes`], or not page-aligned in bus space for a legacy device.
     Region,
     /// A request is in flight already.
     Busy,
 }
 
-/// Where the queue's parts sit in the region, for a queue of `n` entries
-/// (the legacy transport computes the used ring's place from `n` and the
-/// page size, so the driver lays it out the same way).
+/// Where the queue sits in the region. The legacy transport places the used ring from `n` and the page size, so the driver matches it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
     pub n: u16,
@@ -77,7 +62,6 @@ const fn align_up(v: u64, a: u64) -> u64 {
 }
 
 impl Layout {
-    /// The layout of a queue of `n` entries in pages of `page` bytes.
     pub const fn of(n: u16, page: u64) -> Layout {
         let avail = VIRTQ_DESC_BYTES * n as u64;
         let used = align_up(avail + virtq_avail_bytes(n as u64), page);
@@ -86,31 +70,24 @@ impl Layout {
     }
 }
 
-/// The device, brought up, with its request queue in the region.
 pub struct Rng<R: Mmio, M: Mmio> {
     regs: R,
     mem: M,
     layout: Layout,
     bus: u64,
-    /// The available ring's next index.
     avail_idx: u16,
-    /// The used ring's index last consumed.
     used_idx: u16,
-    /// Bytes the request in flight asked for.
     asked: Option<u32>,
 }
 
-/// Reset the device at `regs` and wait for it to read back 0: no request
-/// it held is used after this.
+/// Reset `regs` and wait until status reads 0, so no request it held is used after this.
 pub fn reset<R: Mmio>(regs: &R) -> bool {
     regs.write32(VIRTIO_MMIO_STATUS as usize, 0);
     (0..RESET_POLLS).any(|_| regs.read32(VIRTIO_MMIO_STATUS as usize) == 0)
 }
 
 impl<R: Mmio, M: Mmio> Rng<R, M> {
-    /// Bring the entropy device at `regs` up with its request queue in the
-    /// region `mem` (the CPU's view, `region` bytes long) whose bus address is
-    /// `bus`, in pages of `page` bytes. The region is zeroed first.
+    /// Bring the device up with its queue in `mem` (`region` bytes at bus address `bus`, pages of `page`). The region is zeroed first.
     pub fn bring_up(regs: R, mem: M, bus: u64, region: u64, page: u64) -> Result<Self, Error> {
         if regs.read32(VIRTIO_MMIO_MAGIC as usize) != VIRTIO_MAGIC {
             return Err(Error::NotVirtio);
@@ -131,8 +108,7 @@ impl<R: Mmio, M: Mmio> Rng<R, M> {
         status(VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER);
         let mut st = VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER;
         if !legacy {
-            // The modern interface, and the device's own addresses where it
-            // sits behind an IOMMU; the device needs nothing else.
+            // VERSION_1, and the device's own addresses where it sits behind an IOMMU. It needs nothing else.
             let mut offered = 0u64;
             for sel in 0..2u32 {
                 regs.write32(VIRTIO_MMIO_DEVICE_FEATURES_SEL as usize, sel);
@@ -188,14 +164,11 @@ impl<R: Mmio, M: Mmio> Rng<R, M> {
         Ok(Rng { regs, mem, layout, bus, avail_idx: 0, used_idx: 0, asked: None })
     }
 
-    /// The layout the queue was set up with.
     pub fn layout(&self) -> Layout {
         self.layout
     }
 
-    /// Ask the device for `len` bytes (at most [`BUF_BYTES`]): one
-    /// device-writable descriptor naming the buffer, published, then the
-    /// doorbell.
+    /// Ask for `len` bytes (at most [`BUF_BYTES`]): one device-writable descriptor, published, then the doorbell.
     pub fn request(&mut self, len: usize) -> Result<(), Error> {
         if self.asked.is_some() {
             return Err(Error::Busy);
@@ -220,8 +193,7 @@ impl<R: Mmio, M: Mmio> Rng<R, M> {
         Ok(())
     }
 
-    /// The request in flight, if the device has used it: the bytes it wrote,
-    /// at most what was asked (the length is the device's word).
+    /// Bytes the device wrote, at most what was asked (the length is the device's word). `None` if the request is not finished.
     pub fn complete(&mut self) -> Option<usize> {
         let asked = self.asked?;
         let used = self.layout.used as usize;
@@ -247,8 +219,7 @@ impl<R: Mmio, M: Mmio> Rng<R, M> {
         }
     }
 
-    /// Take the device's interrupt: the cause bits, acknowledged at the
-    /// device so its line drops.
+    /// Cause bits of the device's interrupt, acknowledged so its line drops.
     pub fn ack_interrupt(&self) -> u32 {
         let s = self.regs.read32(VIRTIO_MMIO_INTERRUPT_STATUS as usize);
         if s != 0 {
@@ -257,8 +228,7 @@ impl<R: Mmio, M: Mmio> Rng<R, M> {
         s
     }
 
-    /// Stop the device: a reset, confirmed. Nothing in the region is read or
-    /// written by it after a `true`.
+    /// Reset the device and confirm it. After `true` it does not touch the region.
     pub fn stop(&self) -> bool {
         reset(&self.regs)
     }

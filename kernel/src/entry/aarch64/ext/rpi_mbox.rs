@@ -94,14 +94,13 @@ pub(crate) fn power_on(root: &[u8], device: u32) -> Result<(), Option<MailboxErr
 
 /// `None` when the mailbox is not enabled.
 #[cfg(feature = "energy")]
-#[cfg_attr(feature = "thermal-smoke", allow(dead_code))]
 pub(crate) fn with<R>(f: impl FnOnce(&mut RpiFirmware<Port>) -> R) -> Option<R> {
     RPI.lock().as_mut().map(f)
 }
 
 /// Once, before the model is resolved. `None`: no node, unknown bus map, or no clock range that can move (QEMU `raspi`). Power in the model is a placeholder.
 #[cfg(feature = "energy")]
-#[cfg_attr(feature = "thermal-smoke", allow(dead_code))]
+#[cfg_attr(feature = "thermal-smoke", expect(dead_code, reason = "the thermal smoke supplies its own energy model"))]
 pub(crate) fn energy_model(
     dtb_ptr: usize,
     num_cpus: usize,

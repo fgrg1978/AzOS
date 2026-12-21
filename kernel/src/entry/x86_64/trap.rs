@@ -10,8 +10,9 @@
 
 use super::*;
 use super::irq::irq_arm;
-use crate::trap::frame::{Disposition, KernelFault, SyscallFrame};
-use crate::trap::{ArchFrame, Frame, Kernel, TrapClass};
+use azos_arch_api::{Frame, SyscallFrame, TrapClass};
+use azos_syscall_api::services::{Disposition, KernelFault};
+use crate::trap::{ArchFrame, Kernel};
 
 /// NMIs taken (each one returns; nothing else is done with them yet).
 pub static NMIS: AtomicU64 = AtomicU64::new(0);
@@ -84,15 +85,6 @@ impl Frame for TrapFrame {
             idt::GP | idt::SS | idt::NP => es::FAULT_SEGV,
             _ => es::FAULT_ILL,
         })
-    }
-
-    fn print(&self, what: &str) {
-        print_trap(self, what);
-    }
-
-    fn print_kernel_fault(&self, f: &KernelFault) {
-        azos_records::kerr!("[FATAL] x86_64 kernel page fault: {} at {:#x} (rip={:#x}, error={:#x})",
-            if f.write { "write" } else { "read/exec" }, f.va, self.rip, self.error_code);
     }
 }
 
@@ -196,6 +188,7 @@ impl ArchFrame for TrapFrame {
         {
             self.regs = old;
         }
+        self.regs[gpr::RDX] = ctx.seed_word;
         ctx.satp
     }
 
@@ -241,6 +234,15 @@ impl ArchFrame for TrapFrame {
             }
         }
         Disposition::Default
+    }
+
+    fn print(&self, what: &str) {
+        print_trap(self, what);
+    }
+
+    fn print_kernel_fault(&self, f: &KernelFault) {
+        azos_records::kerr!("[FATAL] x86_64 kernel page fault: {} at {:#x} (rip={:#x}, error={:#x})",
+            if f.write { "write" } else { "read/exec" }, f.va, self.rip, self.error_code);
     }
 }
 
@@ -292,22 +294,22 @@ pub extern "C" fn x86_64_trap_entry(frame: &mut TrapFrame) -> u64 {
     // Lockdep (N1): no lock held when this returns to ring 3.
     // QSBR (Kconfig RCU_QSBR, N4): a syscall or exception does nothing
     // unless this is an RT CPU (RCU_NOCBS_CPUS); the interrupt arm has its
-    // own boundary, out of line (`crate::trap::irq::arm`).
+    // own boundary, out of line (`azos_syscall::trap::irq::arm`).
     let _rcu = azos_sync::qsbr::TrapBoundary::exception(|| frame.came_from_user());
     let _ld = azos_sync::lockdep::UserReturn::arm(|| frame.came_from_user());
     match frame.class() {
-        TrapClass::Syscall => crate::trap::syscall::enter::<Kernel, TrapFrame, false>(frame),
+        TrapClass::Syscall => azos_syscall::trap::syscall::enter::<Kernel, TrapFrame, false>(frame),
         TrapClass::Interrupt => {
             irq_arm(frame);
             0
         }
         TrapClass::PageFault => {
             frame.cr2 = cpu::read_cr2();
-            crate::trap::fault::page_fault::<Kernel, TrapFrame>(frame);
+            azos_syscall::trap::fault::page_fault::<Kernel, TrapFrame>(frame);
             0
         }
         TrapClass::OtherException => {
-            crate::trap::fault::exception::<Kernel, TrapFrame>(frame);
+            azos_syscall::trap::fault::exception::<Kernel, TrapFrame>(frame);
             0
         }
     }
@@ -348,7 +350,7 @@ fn pool_window_shut() -> Option<u64> {
 #[cold]
 #[inline(never)]
 fn machine_check(frame: &TrapFrame) -> ! {
-    use crate::trap::frame::FaultServices;
+    use azos_syscall_api::services::FaultServices;
     #[cfg(feature = "pt-protection")]
     let _ = pool_window_shut();
     if !cfg!(feature = "mce-stop-canary") {
@@ -365,7 +367,7 @@ fn machine_check(frame: &TrapFrame) -> ! {
     } else {
         azos_arch::ext::mce::RECORD.note(cpu, frame.rip, frame.cs, frame.rflags, status)
     };
-    crate::trap::fault::fatal_note::<Kernel, TrapFrame>(format_args!(
+    azos_syscall::trap::fault::fatal_note::<Kernel, TrapFrame>(format_args!(
         "[MCE] machine check on cpu {}: rip={:#x} cs={:#x} rflags={:#x} mcg_status={:#x} count={} motor_stop={}; halting",
         cpu, frame.rip, frame.cs, frame.rflags, status, n, stop))
 }
@@ -401,7 +403,7 @@ fn native_syscall<const FAST: bool>(frame: &mut TrapFrame) -> u64 {
     };
     let _rcu = azos_sync::qsbr::TrapBoundary::exception(|| frame.came_from_user());
     let _ld = azos_sync::lockdep::UserReturn::arm(|| frame.came_from_user());
-    crate::trap::syscall::enter::<Kernel, TrapFrame, FAST>(frame)
+    azos_syscall::trap::syscall::enter::<Kernel, TrapFrame, FAST>(frame)
 }
 
 /// `azos_abi::foreign::ForeignFrame::gpr` index of each of the trap frame's
@@ -582,16 +584,16 @@ unsafe extern "C" {
     fn x86_64_ret_to_user(frame: *const TrapFrame, cr3: u64) -> !;
 }
 
-/// A task's first entry into a fresh image: `entry` with `user_sp`, every
-/// register zero, IF set, the initial FP state. `cr3` = the new root word,
+/// Fresh image entry with its stack and seed word, IF set and the initial FP state. `cr3` = the new root word,
 /// or 0 to keep the one installed.
 ///
 /// # Safety
 /// Same contract as `process::sret_to_user`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn x86_64_enter_user(entry: u64, user_sp: u64, cr3: u64) -> ! {
+pub unsafe extern "C" fn x86_64_enter_user(entry: u64, user_sp: u64, cr3: u64, seed_word: u64) -> ! {
     fp::discard_current();
-    let frame = TrapFrame::user(entry, user_sp);
+    let mut frame = TrapFrame::user(entry, user_sp);
+    frame.regs[gpr::RDX] = seed_word;
     {
         use azos_arch::Interrupts;
         azos_arch::ARCH.disable_all();

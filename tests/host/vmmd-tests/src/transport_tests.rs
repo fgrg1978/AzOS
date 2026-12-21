@@ -67,7 +67,6 @@ fn features_cannot_change_after_features_ok() {
     let mut t = blk(8);
     let s = bring_up(&mut t, &mut ram, 0, &[]);
     assert_eq!(s & status::FEATURES_OK, status::FEATURES_OK);
-    // A late write of an unoffered bit does not take; the device is still sound.
     w(&mut t, &mut ram, r::DRIVER_FEATURES_SEL, 0);
     w(&mut t, &mut ram, r::DRIVER_FEATURES, 1 << 20);
     w(&mut t, &mut ram, r::STATUS, s);
@@ -120,7 +119,6 @@ fn a_ready_queue_cannot_be_moved_under_the_device() {
     w(&mut t, &mut ram, r::QUEUE_SEL, 0);
     w(&mut t, &mut ram, r::QUEUE_DESC_LOW, 0x1234);
     w(&mut t, &mut ram, r::QUEUE_NUM, 4);
-    // Still served from where it was.
     let mut q = q;
     let buf = ram.alloc(512 + 1);
     let hdr = ram.put(&[0u8; 16]);
@@ -165,7 +163,6 @@ fn a_corrupt_queue_needs_a_reset_and_a_reset_cures_it() {
     q2.post(&mut ram, &[(hdr, 16, false), (st, 1, true)]);
     kick(&mut t, &mut ram, 0);
     assert_eq!(q2.used_idx(&ram), 0);
-    // Reset, and the device comes back.
     w(&mut t, &mut ram, r::STATUS, 0);
     assert_eq!(rd(&mut t, &mut ram, r::STATUS), 0);
     assert!(!t.irq_level());
@@ -211,7 +208,6 @@ fn registers_take_only_aligned_32_bit_accesses() {
     assert_eq!(t.access(r::MAGIC, false, 8, 0, &mut ram), 0);
     assert_eq!(t.access(r::MAGIC + 2, false, 4, 0, &mut ram), 0);
     assert_eq!(t.bad_accesses, 4);
-    // A write of the wrong width does not reach the register.
     t.access(r::STATUS, true, 1, ACK as u64, &mut ram);
     assert_eq!(rd(&mut t, &mut ram, r::STATUS), 0);
     // Unknown registers read 0 and write to nothing.
@@ -266,7 +262,6 @@ fn offer(t: &mut Transport<Blk<MemStore>>, ram: &mut Ram, feats: u64) {
 #[test]
 fn driver_ok_written_first_serves_nothing() {
     let (mut t, mut ram, q, data) = posted();
-    // No ACK, no DRIVER, no features: a bare DRIVER_OK.
     w(&mut t, &mut ram, r::STATUS, status::DRIVER_OK);
     assert_eq!(rd(&mut t, &mut ram, r::STATUS) & status::DRIVER_OK, 0, "the device did not take DRIVER_OK");
     kick(&mut t, &mut ram, 0);

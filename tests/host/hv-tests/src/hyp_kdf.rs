@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What the monitor derives from a root (crates/core/hyp-mon/src/arch/kdf.rs,
-//! run here over `azos_crypto`'s HKDF, the source the monitor links): the
-//! request format, its bounds, and answers that come from Python's `hmac`.
-//!
-//! WHY. The monitor's reply is the only way the kernel gets key material once
-//! the root is guarded: a salt left out, or a length one off, is a key that is
-//! another key, and nothing on the kernel's side can tell. The row that boots
-//! the monitor is the arm phase's.
+//! What the monitor derives from a root, checked against Python's `hmac`: a salt left out, or a length one off, is another key, and the kernel cannot tell.
 
-#[allow(dead_code)]
 #[path = "../../../../crates/core/hyp-mon/src/arch/kdf.rs"]
 mod kdf;
 

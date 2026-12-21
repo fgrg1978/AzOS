@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The durable receipt's compact form against the rule table: whatever a rule
-//! puts in its three numbers is what the medium reads back.
+//! Whatever a rule puts in its three numbers, the compact form reads back.
 
 use azos_decision::{ProvenanceRecord, RULES, VERDICTS};
 
@@ -10,15 +9,8 @@ fn wide(name: &str) -> bool {
     ["ns", "addr", "rip", "<<", "|", "+", "digest", "bytes"].iter().any(|k| name.contains(k))
 }
 
-/// Every [`RULES`] entry, every verdict: a record whose fields named like a
-/// time, an address or a packed pair hold a value past `u32::MAX` (and the
-/// rest, a full 64-bit pattern too) comes back from the compact payloads equal
-/// to what was written, with the receipt id, the boot, the clock and the row,
-/// each marked captured.
-///
-/// **Canary.** `--features compact-saturate-canary` saturates the first two
-/// numbers to 32 bits and cuts the third to 40 (the layout before version 2):
-/// the first rule with a wide field goes red.
+/// **Canary.** `--features compact-saturate-canary` saturates the first two numbers to 32 bits and cuts the third to 40 (the layout before version 2).
+/// The first rule with a wide field goes red.
 #[test]
 fn every_rule_survives_the_compact_round_trip() {
     let mut wide_fields = 0;
@@ -54,8 +46,7 @@ fn every_rule_survives_the_compact_round_trip() {
     assert!(wide_fields >= 20, "the table's field names no longer drive the test ({wide_fields} wide fields)");
 }
 
-/// The single record the audit named: a deadline refusal whose two times are
-/// absolute nanoseconds a day into the uptime.
+/// A deadline refusal whose two times are absolute nanoseconds a day into the uptime.
 #[test]
 fn a_deadline_refusal_keeps_its_times() {
     let day = 86_400_000_000_000u64;
@@ -63,4 +54,24 @@ fn a_deadline_refusal_keeps_its_times() {
     let c = p.to_compact();
     let parts: Vec<&[u8]> = c.as_slice().iter().map(|b| &b[..]).collect();
     assert_eq!(ProvenanceRecord::from_compact(&parts).unwrap().n, [day, day + 5, 2]);
+}
+
+#[test]
+fn compact_reorders_rejects_duplicates() {
+    use azos_decision::ProvError;
+
+    let mut p = ProvenanceRecord::new(azos_decision::Rule::DeadlineExpired as u8, 1, 9, [200, 300, 2]);
+    p.set_clock(400);
+    let compact = p.to_compact();
+    let parts = compact.as_slice();
+    let ordered: [&[u8]; 4] = [&parts[3], &parts[1], &parts[0], &parts[2]];
+    assert_eq!(ProvenanceRecord::from_compact(&ordered).unwrap(), p);
+
+    let mut clock = parts[3];
+    clock[8] ^= 1;
+    let mut duplicated = ordered.to_vec();
+    duplicated.push(&clock);
+    assert!(matches!(ProvenanceRecord::from_compact(&duplicated), Err(ProvError::Mismatch)));
+    duplicated[4] = &parts[0];
+    assert!(matches!(ProvenanceRecord::from_compact(&duplicated), Err(ProvError::Mismatch)));
 }

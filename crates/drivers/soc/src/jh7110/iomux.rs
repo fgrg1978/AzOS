@@ -7,13 +7,12 @@
 //!
 //! A pad has two independent halves.
 //!
-//! The full multiplexing half routes a pad to a signal (TRM 2.7.6.3.2): the
-//! pad's output data comes from GPO signal `dout`, its output-enable from
-//! GPEN signal `doen`, and a GPI signal reads the pad when the GPI's slot in
-//! `sig_in` holds the pad number plus 2. Index 0 and 1 of `dout`/`doen` are
-//! the constants low and high (`doen` 0 = output always enabled, 1 = always
-//! an input; Table 2-41). All three registers pack four pads or signals per
-//! 32-bit register, one byte lane each:
+//! The mux half ties a pad to a signal (TRM 2.7.6.3.2). Output data comes
+//! from GPO `dout`. Output enable comes from GPEN `doen`. A GPI reads the
+//! pad when its `sig_in` slot holds the pad number plus 2. Index 0 and 1 of
+//! `dout` and `doen` are the constants low and high. `doen` 0 leaves the
+//! output enabled, 1 forces an input (Table 2-41). The three registers pack
+//! four pads or signals per word, one byte each:
 //!
 //! | | SYS | AON |
 //! |---|---|---|
@@ -36,41 +35,40 @@
 //!  0  IE     input enable (receiver)
 //! ```
 //!
-//! (Tables 2-651..2-745 and 2-765..2-769.) Pins: SYS 0..=63 are GPIO0..63,
-//! 64..=74 SD0 (clock, command, data 0..7, strobe), 75..=88 GMAC1 and
-//! 89..=94 QSPI (SCLK, CSn0, data 0..3). AON 0 is TESTEN, 1..=4 RGPIO0..3,
-//! 5 RSTN, 7 RTC, 9 OSC, 10..=23 GMAC0. The GMAC pads have no pad register in
-//! these tables, only a 2-bit IO-voltage select (T2-726..T2-739, T2-773..
-//! T2-786) that is a rail, not a pad property: they take no mux, bias or
-//! configuration here. TESTEN has only POS, RSTN only SMT and POS, and RTC
-//! and OSC only DS (T2-765, T2-770..T2-772); a property the pad does not
-//! have is `Unsupported`.
+//! (Tables 2-651..2-745 and 2-765..2-769.) SYS pins 0..=63 are GPIO0..63,
+//! 64..=74 are SD0 (clock, command, data 0..7, strobe), 75..=88 are GMAC1,
+//! 89..=94 are QSPI (SCLK, CSn0, data 0..3). AON 0 is TESTEN, 1..=4 are
+//! RGPIO0..3, 5 is RSTN, 7 is RTC, 9 is OSC, 10..=23 are GMAC0. GMAC pads
+//! have no pad register here, only a 2-bit IO-voltage select
+//! (T2-726..T2-739, T2-773..T2-786). That select is a rail, not a pad
+//! property, so those pads take no mux, bias, or configuration. TESTEN has
+//! only POS. RSTN has only SMT and POS. RTC and OSC have only DS (T2-765,
+//! T2-770..T2-772). Requesting a property the pad lacks returns `Unsupported`.
 //!
-//! A third register per pad selects among the pad's special functions
-//! (`func_sel`, "Function 0..3" of Table 2-39), for GPIO6..63 and one GMAC pad
-//! of each block (T2-746..T2-751, T2-787). Its field is 2 or 3 bits wide at an
-//! irregular place, so it is a table here.
+//! A third register per pad picks a special function (`func_sel`, "Function
+//! 0..3" of Table 2-39), for GPIO6..63 and one GMAC pad of each block
+//! (T2-746..T2-751, T2-787). The field is 2 or 3 bits at an irregular offset,
+//! so the positions are a table.
 //!
-//! The pad controller decodes its own `pinmux` words (the framework hands
-//! them over untouched):
+//! The pad controller decodes its own `pinmux` words. The framework passes
+//! them through untouched:
 //!
 //! ```text
 //!  gpiomux  31 = 0   30:24 gpi    23:16 doen   15:8 dout     7:0 pin
 //!  funcsel  31 = 1                            15:8 function   7:0 pin
 //! ```
 //!
-//! `gpi` is the GPI signal index, or [`GPI_NONE`] for an output-only signal;
-//! `dout` the GPO signal index, or [`DOUT_NONE`] for an input-only one.
-//! [`gpiomux`] and [`funcsel`] build the words. A gpiomux write is in the
-//! order that never glitches the pad: output data, then the input mapping,
-//! then the output enable.
+//! `gpi` is the GPI index, or [`GPI_NONE`] for an output-only signal. `dout`
+//! is the GPO index, or [`DOUT_NONE`] for an input-only one. [`gpiomux`] and
+//! [`funcsel`] pack the words. Write output data, then the input mapping,
+//! then output enable. That order keeps the pad from glitching.
 //!
-//! Not modelled: the slew-rate and power-on-start bits (no generic pinctrl
-//! property the framework parses), the GMAC voltage selects, the DVP function
-//! selects (T2-751, T2-752: they name signals, not pads), and the GPIO
-//! interrupt registers (`0xdc`.. of SYS, `0x0c`.. of AON), which belong to
-//! the GPIO driver. [verify] The drive-strength code `11` is 12 mA: the table
-//! (T2-651) prints the last row as `01` again, an evident typo.
+//! Not in this driver: slew and power-on-start (the framework has no
+//! property for them), the GMAC voltage selects, the DVP function selects
+//! (T2-751 and T2-752 name signals, not pads), and the GPIO interrupt
+//! registers (`0xdc`.. on SYS, `0x0c`.. on AON). Interrupts belong to the
+//! GPIO driver. [verify] Drive-strength code `11` is 12 mA. T2-651 prints
+//! the last row as `01` again. That is a typo.
 
 use crate::pinctrl::{Bias, Conf, PinctrlOps};
 use crate::{Error, Open, Result};
@@ -79,21 +77,20 @@ use azos_drvkit::Mmio;
 pub const SYS_IOMUX_COMPATIBLE: &str = "starfive,jh7110-sys-pinctrl";
 pub const AON_IOMUX_COMPATIBLE: &str = "starfive,jh7110-aon-pinctrl";
 
-/// `gpi` of a word for an output-only signal: no input mapping is written.
+/// `gpi` for an output-only signal. No input mapping is written.
 pub const GPI_NONE: u32 = 0x7f;
-/// `dout` of a word for an input-only signal (TRM 2.7.6.3.2: "GPO signal:
-/// none"): the pad's output data is left as it is.
+/// `dout` for an input-only signal (TRM 2.7.6.3.2, "GPO signal: none").
+/// The pad's output data is left alone.
 pub const DOUT_NONE: u32 = 0xff;
 
 const FUNCSEL: u32 = 1 << 31;
 
-/// The `pinmux` word that routes `pin` to output signal `dout`, enable
-/// signal `doen` and input signal `gpi`.
+/// `pinmux` word routing `pin` to output `dout`, enable `doen`, input `gpi`.
 pub const fn gpiomux(pin: u32, dout: u32, doen: u32, gpi: u32) -> u32 {
     (gpi & 0x7f) << 24 | (doen & 0xff) << 16 | (dout & 0xff) << 8 | (pin & 0xff)
 }
 
-/// The `pinmux` word that selects special function `func` (0..=3) of `pin`.
+/// `pinmux` word selecting special function `func` (0..=3) of `pin`.
 pub const fn funcsel(pin: u32, func: u32) -> u32 {
     FUNCSEL | (func & 0xff) << 8 | (pin & 0xff)
 }
@@ -104,7 +101,6 @@ enum Block {
     Aon,
 }
 
-/// A field of a register.
 #[derive(Clone, Copy)]
 struct Fld {
     shift: u32,
@@ -117,7 +113,6 @@ impl Fld {
     }
 }
 
-/// The pad-configuration fields a pad has.
 #[derive(Clone, Copy)]
 struct Pad {
     off: usize,
@@ -128,7 +123,7 @@ struct Pad {
     smt: Option<Fld>,
 }
 
-/// SD0, QSPI and the GPIO pads, the RGPIO pads.
+/// GPIO, SD0, and QSPI on SYS. RGPIO on AON.
 const FULL: Pad = Pad {
     off: 0,
     ie: Some(Fld { shift: 0, width: 1 }),
@@ -139,7 +134,6 @@ const FULL: Pad = Pad {
 };
 const NONE: Pad = Pad { off: 0, ie: None, ds: None, pu: None, pd: None, smt: None };
 
-/// Layout constants of one block.
 #[derive(Clone, Copy)]
 struct Layout {
     doen: Fld,
@@ -150,12 +144,11 @@ struct Layout {
     sig_in_off: usize,
     sig_in: Fld,
     gpi_max: u32,
-    /// First muxable pin and how many.
     mux_first: u32,
     mux_count: u32,
-    /// Register of pin 0 of the pad-configuration bank.
+    /// Address of pin 0's pad-configuration register.
     pad_base: usize,
-    /// `(pin, register offset, shift, width)` of the function selects.
+    /// Function selects as `(pin, offset, shift, width)`.
     func_sel: &'static [(u32, u16, u8, u8)],
 }
 
@@ -189,7 +182,7 @@ const AON: Layout = Layout {
     func_sel: &[(17, 0x90, 0, 2)],
 };
 
-/// SYS function selects, sorted by pin (T2-746..T2-751).
+/// SYS function selects, in pin order (T2-746..T2-751).
 const SYS_FUNC_SEL: &[(u32, u16, u8, u8)] = &[
     (6, 0x2b0, 0, 2),
     (7, 0x2b0, 2, 3),
@@ -252,25 +245,24 @@ const SYS_FUNC_SEL: &[(u32, u16, u8, u8)] = &[
     (82, 0x29c, 0, 2),
 ];
 
-/// The JH7110 pad controller of one block.
+/// Pad controller for one block, SYS or AON.
 pub struct Jh7110Iomux<M> {
     win: M,
     block: Block,
 }
 
 impl<M: Mmio> Jh7110Iomux<M> {
-    /// The SYS block whose registers start at the window's base (`0x1304_0000`).
+    /// SYS block. Registers start at the base of `win` (`0x1304_0000`).
     pub const fn sys(win: M) -> Self {
         Jh7110Iomux { win, block: Block::Sys }
     }
 
-    /// The AON block whose registers start at the window's base (`0x1702_0000`).
+    /// AON block. Registers start at the base of `win` (`0x1702_0000`).
     pub const fn aon(win: M) -> Self {
         Jh7110Iomux { win, block: Block::Aon }
     }
 
-    /// From `node`: the pad controller its `compatible` names, over the window
-    /// `open` gives for its `reg`.
+    /// The block named by `compatible`, over the window for the node's `reg`.
     pub fn from_dt(fdt: &crate::Fdt<'_>, node: crate::NodeId, open: &mut impl Open<M>) -> Option<Self> {
         if !fdt.is_available(node) {
             return None;
@@ -298,14 +290,13 @@ impl<M: Mmio> Jh7110Iomux<M> {
         self.win.write32(a, (v & !f.mask()) | ((val << f.shift) & f.mask()));
     }
 
-    /// The byte lane of entry `i` (four per register) of a bank at `off`.
+    /// Byte lane of entry `i` in the bank at `off`. Four entries per word.
     fn lane(off: usize, i: u32, f: Fld) -> (usize, Fld) {
         (off + 4 * (i / 4) as usize, Fld { shift: 8 * (i % 4) + f.shift, width: f.width })
     }
 
-    /// The pad-configuration register layout of `pin`, `Unsupported` for a
-    /// pad that only has an IO-voltage select, `BadSpec` for a number the
-    /// TRM does not name.
+    /// Config register for `pin`. A voltage-select-only pad is `Unsupported`.
+    /// A number the TRM does not name is `BadSpec`.
     fn pad(&self, pin: u32) -> Result<Pad> {
         let l = self.layout();
         let at = |p: Pad| Pad { off: l.pad_base + 4 * pin as usize, ..p };
@@ -321,8 +312,6 @@ impl<M: Mmio> Jh7110Iomux<M> {
         }
     }
 
-    /// Route a muxable pin: output data (unless input-only), input mapping
-    /// (unless output-only), output enable.
     fn gpiomux(&self, word: u32) -> Result<()> {
         let l = self.layout();
         let pin = word & 0xff;
@@ -387,8 +376,8 @@ impl<M: Mmio> PinctrlOps for Jh7110Iomux<M> {
             Bias::PullDown => (0, 1),
             Bias::BusHold => return Err(Error::Unsupported),
         };
-        // One read-modify-write of the whole register: the pad is never
-        // seen with both pulls on.
+        // Both pulls go out in one write. Two writes would leave a window
+        // with both on.
         let a = p.off;
         let v = self.win.read32(a);
         self.win.write32(a, (v & !(pu.mask() | pd.mask())) | up << pu.shift | down << pd.shift);

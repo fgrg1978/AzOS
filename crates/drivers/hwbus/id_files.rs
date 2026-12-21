@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `hwbus.ids` files of `crates/drivers/hwbus/ID_FILES`, for the build
-//! scripts of azos_hwbus and azos_safety_list (`#[path]`-included by both).
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The listed id files, sorted, each one and the list watched. Fails when a
-/// listed file is missing or a `crates/drivers/*/hwbus.ids` is not listed: the
-/// directory is read but not watched, so a new file alone does not rerun this.
+/// Listed id files, sorted, each one and the list watched. Fails if a listed file is missing or an on-disk `hwbus.ids` is not listed.
+/// The drivers directory is read but not watched, so a new file alone does not rerun the build.
 pub fn id_files(root: &Path) -> Result<Vec<PathBuf>, String> {
     let list = root.join("crates/drivers/hwbus/ID_FILES");
     println!("cargo:rerun-if-changed={}", list.display());

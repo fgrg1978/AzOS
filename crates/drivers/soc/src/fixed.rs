@@ -1,17 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The generic providers that have no registers: `fixed-clock` (an oscillator
-//! or a board clock input with a `clock-frequency`) and `regulator-fixed` (a
-//! rail with one voltage, always powered or switched by something this crate
-//! does not model). Both exist so a consumer's `clocks` / `*-supply` lookup
-//! resolves; neither touches the bus.
+//! `fixed-clock` is an oscillator or a board input with a `clock-frequency`. `regulator-fixed` is one voltage, always powered or switched by something this crate does not model. Neither has registers.
+//! They exist so a consumer's `clocks` or `*-supply` lookup can resolve. Neither touches the bus.
 
 use crate::clk::{ClockOps, Parent};
 use crate::fdt::{Fdt, NodeId};
 use crate::regulator::{Io, RegulatorOps};
 use crate::{Error, Result};
 
-/// `compatible = "fixed-clock"`: one clock, always running, one rate.
+/// `compatible = "fixed-clock"`. One clock, always running, one rate.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FixedClock {
     hz: u64,
@@ -24,8 +21,7 @@ impl FixedClock {
         FixedClock { hz }
     }
 
-    /// From `node`: its `clock-frequency`. `None` when the node is disabled,
-    /// is not a `fixed-clock` or has no frequency.
+    /// The node's `clock-frequency`. `None` when the node is disabled, is not a `fixed-clock`, or has no frequency.
     pub fn from_dt(fdt: &Fdt<'_>, node: NodeId) -> Option<Self> {
         if !fdt.is_available(node) || !fdt.is_compatible(node, Self::COMPATIBLE) {
             return None;
@@ -64,10 +60,8 @@ impl ClockOps for FixedClock {
     }
 }
 
-/// `compatible = "regulator-fixed"`: one voltage (the node's
-/// `regulator-min-microvolt`, which must equal its max). The enable state is
-/// kept here: the rail's switch (a GPIO) is the board's business, so this
-/// provider reports what the framework asked for.
+/// `compatible = "regulator-fixed"`. One voltage, the node's `regulator-min-microvolt`, which must equal its max.
+/// The on/off bit lives here. The switch (a GPIO) is the board's, so this provider reports what the framework asked for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FixedRegulator {
     uv: u32,
@@ -77,13 +71,13 @@ pub struct FixedRegulator {
 impl FixedRegulator {
     pub const COMPATIBLE: &'static str = "regulator-fixed";
 
-    /// A rail at `uv` microvolts, `on` at boot.
+    /// A rail at `uv` microvolts. `on` is whether it is already up.
     pub const fn new(uv: u32, on: bool) -> Self {
         FixedRegulator { uv, on }
     }
 
-    /// From `node`: min and max microvolts must be present and equal.
-    /// `regulator-boot-on` and `regulator-always-on` start it on.
+    /// Min and max microvolts must both be present and equal.
+    /// `regulator-boot-on` or `regulator-always-on` starts the rail on.
     pub fn from_dt(fdt: &Fdt<'_>, node: NodeId) -> Option<Self> {
         if !fdt.is_available(node) || !fdt.is_compatible(node, Self::COMPATIBLE) {
             return None;

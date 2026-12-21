@@ -26,7 +26,7 @@ fn tag(out: &mut Out, what: &'static str, v: u64) -> i64 {
     v as i64
 }
 
-#[allow(unreachable_patterns)]
+#[expect(unreachable_patterns, reason = "The duplicate arm checks that the first syscall-table match wins")]
 static TABLE: [SyscallFn<Regs, Out>; LEN] = syscall_table!(LEN, Regs, Out;
     |num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out| {
         A => tag(out, "a", 100 + a0),

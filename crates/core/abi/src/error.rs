@@ -196,7 +196,7 @@ statuses! {
     /// A real-time task called a proxy endpoint (the local face of a service
     /// on another node): the call is refused before it is queued. A call over
     /// a link takes as long as the link does, which a reservation cannot
-    /// promise.
+    /// promise. Its socket ops are refused with it too: the network is fair class.
     RtProxy = 42, "a real-time task may not call a remote endpoint";
     /// A v2 call's server could not admit the call's remaining deadline
     /// against its scheduling context (its reservation's relative deadline is

@@ -504,18 +504,32 @@ impl<W: Wire, B: DmaBuf, I: Irq, const RX_N: usize, const TX_N: usize> Nic<W, B,
 
     fn reclaim(&self, tx: &mut TxState<B>) {
         let ring = tx.ring;
-        let freed = tx.cur.reclaim(TX_N, |i| {
+        let done = tx.cur.reclaim(TX_N, tx.pending, |i| {
             // SAFETY: descriptor `i` is in the mapped ring. The controller writes DD and then leaves it alone.
             unsafe {
                 ring.sync_for_cpu(i as usize * DESC_BYTES, DESC_BYTES, Direction::Bidirectional);
                 tx_done(core::ptr::read_volatile(&(*desc(&ring, i as usize)).hi))
             }
         });
+        let Ok(freed) = done else {
+            tx.watch.clear();
+            self.tx_watched.store(false, Ordering::Relaxed);
+            self.tx_foreign();
+            return;
+        };
         // Announced frames not yet reclaimed. An open batch is not the controller's yet.
         let held = (tx.cur.tail as usize + TX_N - tx.cur.clean as usize) % TX_N;
         let (t, credit) = self.look();
         tx.watch.reclaimed(t, credit, freed, held.saturating_sub(tx.pending as usize));
         self.tx_watched.store(tx.watch.running(), Ordering::Relaxed);
+    }
+
+    /// The controller completed a descriptor it was never given. A reset would not explain that, so the NIC stays down.
+    #[cold]
+    fn tx_foreign(&self) {
+        self.recovery.latch();
+        self.stop();
+        azos_records::kerr!("[NET] {}: transmit completion on a descriptor never handed over: the NIC is down until reboot", W::NAME);
     }
 
     /// [`reclaim`](Self::reclaim), then the budget. `Some((held, waited))` means drop the lock and call [`tx_timed_out`](Self::tx_timed_out).
@@ -626,6 +640,9 @@ impl<W: Wire, B: DmaBuf, I: Irq, const RX_N: usize, const TX_N: usize> Nic<W, B,
         if let Some((held, waited)) = self.reclaim_and_watch(&mut tx) {
             drop(tx);
             self.tx_timed_out(held, waited);
+            return Err(NetError::NotReady);
+        }
+        if !self.ready.load(Ordering::Acquire) {
             return Err(NetError::NotReady);
         }
         let Some(i) = tx.cur.push(TX_N) else {

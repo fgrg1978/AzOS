@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# tools/lint/mmio_accessors.py: the raw volatile accesses of the tree, per file:
+# <count><TAB><file><TAB><what they touch>. Edited by hand: memory, or a device
+# register the ISA crate or the EL2 monitor reaches itself; a driver's register
+# goes through azos_drvkit::Mmio instead.
+2	crates/core/syscall/src/module_ops.rs	a module's text word (the tamper test)
+2	crates/core/syscall/src/vm.rs	stage-2 table entries
+6	userspace/tests/abichild/src/main.rs	deliberate faults and statics
+3	userspace/tests/abitest/src/memory.rs	statics, test pages and the vDSO flags word
+1	userspace/tests/abitest/src/syscall_entry.rs	statics, test pages and the vDSO flags word
+3	userspace/tests/abitest/src/threads.rs	statics, test pages and the vDSO flags word
+1	userspace/tests/captest/src/main.rs	the vDSO flags word
+2	userspace/tests/syscall_test/src/main.rs	a test page

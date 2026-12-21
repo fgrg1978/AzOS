@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# userspace/services/mcpd/Kconfig.mcp — MCP bridge
+
+# ---------------------------------------------------------------------------
+# MCP bridge (userspace/services/mcpd, userspace/lib/mcp)
+# ---------------------------------------------------------------------------
+config MCP_BRIDGE
+    bool "MCP bridge (MCPD.ELF): the endpoints a row can call as Model Context Protocol tools"
+    default n
+    help
+      The built-in topology carries a row for MCPD.ELF and the kernel starts
+      it at boot. The bridge dials MCP_PEER_ADDR:MCP_PORT over the native TCP
+      stack and serves the MCP server role over that one stream (one JSON-RPC
+      message per line): the bridge dials out, so a relay or the agent's host
+      listens and the bridge connects. For every
+      endpoint its row holds the call and lend rights on and whose interface
+      the bridge's catalog knows, each op that declares how it is delivered
+      (#[idempotent], #[at_most_once], #[once_only]) is the tool
+      `<interface>.<op>`; the IDL op table is the schema.
+
+      Every tools/call needs a warrant: an in-tree macaroon (the RPC
+      transport's token) in params._meta["azos/warrant"], issued to the MCP
+      client as a principal (a Domain id), that expires and carries an OP_MASK
+      naming the op. The call is one warrant the bridge asks the kernel for
+      (call right only, badged with the principal, one use, lapsing with the
+      client's warrant) and one IDL call through it; the answer carries the
+      decision record that is the receipt. An op that cannot be undone
+      (#[once_only]) is only proposed by its tool: a human confirms it with a
+      one-shot warrant bound to the proposal, and the agent commits it, once,
+      under the op's declared deadline.
+
+      The bridge is the only issuer of warrants: they are signed with keys
+      derived from the service's node key and a fresh 32-byte nonce (the node key
+      never leaves the kernel). At boot it prints an operator's warrant
+      on the console; with it the operator issues the agents' warrants and the
+      humans' one-shot confirmations through the bridge itself
+      (MCP_ENROL_TTL_MS, MCP_GRANT_MAX_MS). Every boot has another root, so
+      every warrant of an earlier boot stops verifying. Noise IK authenticates
+      the peer and protects warrants on the stream. The bridge uses one TCP
+      connection and one task of 160 pages (MCPD_MEM_PAGES).
+
+config MCP_PEER_NODE
+    int "Peer node ID in the signed topology (0 disables the link)"
+    range 0 2147483647
+    default 0
+    help
+      The node must have a noise_pk entry in a signed peer row. The daemon
+      requires this pin and a successful Noise IK handshake on every dial.
+      The peer pins this service's node key (`node_dh`), which a rebuilt
+      image keeps and no other service has, never the board's link key.
+
+config MCP_PEER_ADDR
+    string "IPv4 address the bridge connects to (dotted quad)"
+    default "10.0.2.2"
+    help
+      The relay or the agent host that listens for the bridge. The default is
+      the host as QEMU's user network sees it. A lost link is redialled with a
+      wait that doubles up to five seconds.
+
+config MCP_PORT
+    int "TCP port the bridge connects to"
+    range 1 65535
+    default 7448
+    help
+      The port the relay listens on.
+
+config MCP_CALL_RATE
+    int "Tool calls served per second, at most"
+    range 1 100000
+    default 20
+    help
+      Every call is a warrant checked, and an admitted one a warrant minted and
+      an IDL call that writes decision records. The ones over the rate are
+      answered `busy` without reaching the kernel (and before the warrant is
+      read), so a peer cannot turn the bridge into a flood of derives.
+
+config MCP_WARRANT_MAX_MS
+    int "Longest life of the warrant a call gets from the kernel (ms)"
+    range 1 600000
+    default 5000
+    help
+      The kernel warrant of a call lapses with the client's warrant or this,
+      whichever is first, and so does the authority it carries: a call the
+      kernel has not admitted by then is refused. An op that declares a
+      deadline (#[deadline_ns]) is called with that deadline when it is shorter.
+
+config MCP_PROPOSAL_TTL_MS
+    int "How long a proposed irreversible op waits for its confirmation (ms)"
+    range 1000 86400000
+    default 120000
+    help
+      A proposal lapses after this, or with the agent's warrant, whichever is
+      first; a lapsed one can be neither confirmed nor committed. Up to 8
+      proposals wait at once.
+
+config MCP_GRANT_MAX_MS
+    int "Longest life of a warrant the bridge issues (ms)"
+    range 1000 604800000
+    default 3600000
+    help
+      A warrant issued through azos.grant_agent or azos.grant_confirm lapses
+      after the time asked for or this, whichever is shorter, and never after
+      the operator's own warrant.
+
+config MCP_OPERATOR_WARRANT_CONSOLE
+    bool "MCP bridge: print the operator's warrant on the console at boot" if MCP_BRIDGE
+    depends on MCP_BRIDGE
+    default y if DEV_RELAXED_ACCESS
+    default n
+    help
+      The operator's warrant is the key to the bridge's grants: with it
+      `azos.grant_agent` issues an agent a warrant for any op of any interface
+      the bridge fronts. The console is read by whoever captures the serial
+      line or the crash log, so a build that is not the development profile
+      (DEV_RELAXED_ACCESS) never prints it.
+
+      n: the bridge mints no operator warrant and says so on the console; its
+      tools answer only to warrants issued some other way (none exists yet:
+      an enrolment sealed to a user's key is the open item), so a release
+      bridge serves no agent until that path exists.
+      y: the warrant is printed once at boot, as before.
+
+config MCP_ENROL_TTL_MS
+    int "Life of the operator's warrant printed at boot (ms)"
+    range 1000 604800000
+    default 900000
+    help
+      The life of the operator's warrant (MCP_OPERATOR_WARRANT_CONSOLE). After
+      this the bridge must be restarted to print another.

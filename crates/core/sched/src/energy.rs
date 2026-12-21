@@ -63,7 +63,7 @@ unsafe fn is_idle(idx: usize) -> bool {
 /// Account `idx` up to `now` and record whether it runs from now on.
 #[inline]
 unsafe fn task_set(idx: usize, at: u64, running: bool) {
-    let tid = unsafe { task_ref(idx) }.tid;
+    let tid = unsafe { task_ref(idx) }.tid();
     // SAFETY: `idx < MAX_TASKS` (callers check); single writer per module doc.
     let s = unsafe { &mut (*TASK_SIGNALS.0.get())[idx] };
     if s.tid != tid {
@@ -114,7 +114,7 @@ pub(super) unsafe fn on_tick(cpu: usize, cur: usize) {
     unsafe {
         if cur < MAX_TASKS && !is_idle(cur) {
             let s = &mut (*TASK_SIGNALS.0.get())[cur];
-            if s.tid == task_ref(cur).tid {
+            if s.tid == task_ref(cur).tid() {
                 TRACKER.update(&mut s.st, at);
             }
         }
@@ -143,7 +143,7 @@ pub fn task_util(idx: usize) -> u32 {
     // SAFETY: a read of a `Copy` value; see the doc for what a concurrent
     // update on the task's own hart means for the result.
     let s = unsafe { core::ptr::read_volatile(&(*TASK_SIGNALS.0.get())[idx]) };
-    if s.tid != unsafe { task_ref(idx) }.tid {
+    if s.tid != unsafe { task_ref(idx) }.tid() {
         return 0;
     }
     TRACKER.util_at(&s.st, now())

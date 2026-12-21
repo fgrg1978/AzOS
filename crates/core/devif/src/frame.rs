@@ -1,64 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Frame` interface: the frames of a camera, for a task that looks at
-//! them.
-//!
-//! The kernel hosts it on `frame.<n>` endpoints, one per camera (`frame.0`,
-//! the perception camera: the CSI path's capture or a USB camera). A frame is
-//! too big for a reply, so [`Frame::next`] **copies** the newest frame the
-//! task has not taken into a memory object the task made, and answers what the
-//! bytes are. A copy and not a mapping, because the frames stay in the kernel's
-//! pool: the task can neither write a frame another reader will read nor keep
-//! one after the pool reuses its buffer, and the kernel needs no way to take a
-//! mapping back.
-//!
-//! The first `next` of a task makes it a **reader** of the camera: it takes
-//! only frames committed after that, and the camera captures while somebody
-//! reads. There are `FRAME_READERS` readers at once; the kernel's own sender
-//! to the companion is one more and not counted. A reader ends with [`Frame::close`]
-//! or with its task. Under `FRAME_POOL_BACKPRESSURE` a reader that stops
-//! reading holds capture back for every reader until it closes or exits.
-//!
-//! The capability's `READ` is the right to read: a camera frame is what the
-//! camera saw. A task's first `next` also needs the **`cam` effect** of its
-//! scheduler class (`azos_topology::EffectKind::Cam`), as a capture stream needs
-//! `mic` and default-deny: only a class an `[envelope.NAME]` row of kind `cam`
-//! names at a level other than `contained` has it; any other is refused. The grant, each refusal and the first frame are `cam-capture`
-//! decision records.
-//!
-//! # The buffer
-//!
-//! A `Cap<FrameBuf>` names a read-write memory object of at least
-//! [`Frame::buffer_bytes`] bytes, an ordinary anonymous one (the kernel copies
-//! into it page by page, so it needs no device visibility), held with `READ`
-//! and `WRITE`. It stays in the caller's table and the call keeps nothing of it.
-//!
-//! # Outcomes
-//!
-//! `OK` with the [`Meta`]; `DENIED` without `READ`; `NO_RESOURCE` for an
-//! instance the topology does not name; `REFUSED` when the task's class has no
-//! `cam` effect; `NOT_READY` when the pool has no
-//! buffers (no camera) or no frame newer than the reader's; `BUSY` when every
-//! reader slot is taken; `BAD_ARGUMENT` for a handle that is not a memory
-//! object or one too small; `UNSUPPORTED` for an object the kernel cannot
-//! write (read-only, shared with a clone); `FAULT` when the copy failed.
+//! Frames of a camera, on `frame.<n>`. [`Frame::next`] copies the newest frame the task has not taken into a memory object the task made. Frames stay in the kernel pool, so a task cannot write a frame another reader will read or keep one after the pool reuses its buffer, and the kernel never has to take a mapping back.
+//! The first `next` makes the task a reader of frames committed after that, and the camera captures while somebody reads. `FRAME_READERS` slots. The kernel's sender to the companion is not counted. Under `FRAME_POOL_BACKPRESSURE` a reader that stops reading holds capture for every reader until [`Frame::close`] or it exits. `READ` is required, plus the class's `cam` effect. Only a class an `[envelope.NAME]` row of kind `cam` names at a level other than `contained` has it. Grant, each refusal and the first frame are `cam-capture` records.
 
 use crate::outcome::Out;
 use azos_idl::{azos_interface, Cap, Reader, Wire, Writer};
 
-/// The interface id (ASCII "FRAM").
+/// Interface id, ASCII "FRAM".
 pub const FRAME_ID: u32 = 0x4652_414D;
 
 /// Cameras the interface names: `frame.0`.
 pub const CAMERAS: u32 = 1;
 
-/// What a `Cap<FrameBuf>` names: a read-write memory object (any kind of
-/// frames) of at least [`Frame::buffer_bytes`] bytes the caller shares with the
-/// pool for one call.
+/// A read-write memory object of at least [`Frame::buffer_bytes`] bytes. Any kind of frames. Anonymous is enough: the kernel copies page by page. Shared for one call, and it stays in the caller's table.
 pub struct FrameBuf;
 
-/// The `reason` of a `cam-capture` decision record
-/// (`azos_decision::Rule::CamCapture`).
+/// `reason` of a `cam-capture` decision record (`azos_decision::Rule::CamCapture`).
 pub mod reason {
     /// The task became a reader.
     pub const GRANTED: u32 = 0;
@@ -70,14 +27,15 @@ pub mod reason {
     pub const FIRST_FRAME: u32 = 3;
     /// The pool could not be made.
     pub const POOL: u32 = 4;
+    /// The indicator that a camera is live is not available.
+    pub const NO_INDICATOR: u32 = 5;
 }
 
 /// What the bytes of a frame are ([`Meta::format`]).
 pub mod format {
-    /// A baseline JPEG; the size is in its header.
+    /// A baseline JPEG. The size is in its header.
     pub const JPEG: u32 = 0;
-    /// Packed YUV 4:2:2 (`Y0 U Y1 V` per two pixels), `2 * width * height`
-    /// bytes.
+    /// Packed YUV 4:2:2 (`Y0 U Y1 V` per two pixels), `2 * width * height` bytes.
     pub const YUYV: u32 = 1;
 }
 
@@ -88,14 +46,13 @@ pub struct Meta {
     pub len: u32,
     /// Frames committed since this reader's previous one that it never took.
     pub skipped: u32,
-    /// The frame's sequence number (1, 2, ...), for every reader the same.
+    /// Sequence number (1, 2, ...). The same for every reader.
     pub seq: u64,
-    /// When the frame was acquired, nanoseconds on the vDSO clock; 0 = unknown.
+    /// When the frame was acquired, nanoseconds on the vDSO clock. 0 means unknown.
     pub acq_ns: u64,
     /// One of [`format`].
     pub format: u32,
-    /// Pixels per row and rows, `width << 16 | height`; 0 when the bytes carry
-    /// their own size (a JPEG).
+    /// Pixels per row and rows, `width << 16 | height`. 0 when the bytes carry their own size (a JPEG).
     pub size: u32,
 }
 
@@ -124,17 +81,13 @@ impl Wire for Meta {
 
 #[azos_interface(id = 0x4652_414D, level = 1)]
 pub trait Frame {
-    /// The least size of the buffer [`Frame::next`] takes, in bytes: the
-    /// biggest frame the camera's pool holds (Kconfig `FRAME_BYTES`). Needs
-    /// `READ`.
+    /// Least size of the buffer [`Frame::next`] takes, in bytes: the biggest frame the camera's pool holds (Kconfig `FRAME_BYTES`). Needs `READ`.
     #[idempotent]
     fn buffer_bytes(&self) -> Out<u32>;
-    /// Copy the newest frame this task has not taken into `buf`, and make the
-    /// task a reader if it is not one. `NOT_READY` while there is none. A
-    /// refused call (a bad buffer, no slot) takes no frame. Needs `READ`.
+    /// Copy the newest frame this task has not taken into `buf`, and make the task a reader if it is not one. `NOT_READY` while there is none (no buffers, or no frame newer than the reader's).
+    /// `DENIED` without `READ`. `NO_RESOURCE` for an instance the topology does not name. `REFUSED` when the task's class has no `cam` effect. `BUSY` when every reader slot is taken. `BAD_ARGUMENT` when the handle is not a memory object or is too small. `UNSUPPORTED` when the kernel cannot write the object. `FAULT` when the copy failed. A refused call takes no frame.
     fn next(&mut self, buf: Cap<FrameBuf>) -> Out<Meta>;
-    /// End this task's reading: the camera stops waiting for it. Nothing to
-    /// end is not an error. Needs `READ`.
+    /// End this task's reading. The camera stops waiting for it. Nothing to end is not an error. Needs `READ`.
     #[idempotent]
     fn close(&mut self) -> Out<()>;
 }

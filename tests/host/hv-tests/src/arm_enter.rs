@@ -1,16 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The aarch64 guest entry (`ext/hv/world.rs`, `serve.rs`, the stub's HVC
-//! table): the block the world switch reads and writes, what an exit becomes,
-//! the traps a guest runs under, and the guest's PSCI as the vCPU loop serves it.
-//!
-//! WHY. The assembly of the stub cannot run on the host, so everything it is
-//! told or tells back is pinned here: a block offset one word off loads the
-//! wrong register into the guest, a missing `HCR_EL2` trap lets the guest's
-//! `SMC` reach the firmware, a load that is not sign-extended hands a driver
-//! a wrong register value, a performance-counter access that is not answered
-//! stops the host's cycle counter. QEMU with `virtualization=on` is the
-//! testing week's (S6); until then these are the only check.
+//! The stub's assembly cannot run on the host, so the block, the traps and the guest's PSCI are pinned here.
 
 use azos_arch_api::{
     Exit, HypercallHost, HypercallOutcome, MmioAccess, MmioDone, RemoteFence, StageAccess, VcpuStartError, RAW_ARM_IRQ,
@@ -37,8 +27,7 @@ fn esr(ec: u64, iss: u64) -> u64 {
     ec << 26 | 1 << 25 | iss
 }
 
-/// A data abort at stage 2 with a valid syndrome: `size_log2`, the register,
-/// store or load, sign-extend, 64-bit register.
+/// A data abort at stage 2 with a valid syndrome.
 fn dabt(size_log2: u64, reg: u64, write: bool, sse: bool, sf: bool) -> u64 {
     esr(
         EC_DABT,
@@ -46,12 +35,9 @@ fn dabt(size_log2: u64, reg: u64, write: bool, sse: bool, sf: bool) -> u64 {
     )
 }
 
-/// A trapped `MRS` / `MSR`.
 fn sysreg(op0: u64, op1: u64, crn: u64, crm: u64, op2: u64, rt: u64, read: bool) -> u64 {
     esr(EC_SYSREG, op0 << 20 | op2 << 17 | op1 << 14 | crn << 10 | rt << 5 | crm << 1 | read as u64)
 }
-
-// ── the stub's HVC table ────────────────────────────────────────────────
 
 #[test]
 fn the_stub_answers_four_calls_of_its_service_and_nothing_between() {
@@ -59,7 +45,6 @@ fn the_stub_answers_four_calls_of_its_service_and_nothing_between() {
     assert_eq!(classify_hvc(HVC_ENTER), HvcClass::Enter);
     assert_eq!(classify_hvc(HVC_FLUSH), HvcClass::Flush);
     assert_eq!(classify_hvc(HVC_INFO), HvcClass::Info);
-    // The numbers the old table pinned as unsupported stay so, as do the next ones.
     for n in (1..0x10).chain(0x13..0x20) {
         assert_eq!(classify_hvc(0x8600_0000 + n), HvcClass::Unsupported, "function {n:#x}");
     }
@@ -68,8 +53,6 @@ fn the_stub_answers_four_calls_of_its_service_and_nothing_between() {
         assert_ne!(classify_hvc(fid), HvcClass::Enter, "{fid:#x}");
     }
 }
-
-// ── the CPU, from its ID registers ──────────────────────────────────────
 
 #[test]
 fn features_come_from_their_own_fields() {
@@ -104,8 +87,6 @@ fn off_target_there_is_no_el2_to_enter() {
     hv.stage2_flush(1);
 }
 
-// ── HCR_EL2, CPTR_EL2 ───────────────────────────────────────────────────
-
 #[test]
 fn a_guest_runs_under_the_traps_that_keep_it_off_the_host() {
     let g = hcr::guest(0);
@@ -134,8 +115,6 @@ fn only_the_state_the_host_does_not_keep_traps_in_cptr() {
     assert_eq!(cptr::guest(feat::SVE | feat::SME) & (1 << 10), 0);
     assert_eq!(cptr::HOST, 0x22FF);
 }
-
-// ── the first entry ─────────────────────────────────────────────────────
 
 fn start_args(vcpu: u8, features: u64) -> Start {
     Start {
@@ -191,8 +170,6 @@ fn the_list_registers_are_clamped_to_what_there_are() {
     b.start(&s);
     assert_eq!(b.nlr, 16);
 }
-
-// ── the answer to an emulated device access ─────────────────────────────
 
 fn done(size: u8, reg: u8, write: bool, value: u64) -> MmioDone {
     MmioDone { access: MmioAccess { gpa: 0x900_0000, size, write, reg, insn_len: 4 }, value }
@@ -252,8 +229,6 @@ fn a_load_into_xzr_and_a_store_change_no_register() {
     assert_eq!(b.gpr[3], 7);
     assert_eq!(b.pc, 0x4008_1004);
 }
-
-// ── what an exit becomes ────────────────────────────────────────────────
 
 fn step(b: &mut Block) -> (Step, u64) {
     let mut v = 0xAAAA;
@@ -388,8 +363,6 @@ fn any_other_system_register_is_for_the_monitor() {
     assert_eq!(step(&mut b).0, Step::Report(Exit::SysReg { write: true }));
     assert_eq!(b.pc, 0x4008_1000);
 }
-
-// ── the guest's PSCI, served ────────────────────────────────────────────
 
 #[derive(Default)]
 struct Vm {

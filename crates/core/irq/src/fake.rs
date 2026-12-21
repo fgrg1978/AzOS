@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The host build's controller: it records every call in order and keeps the
-//! state a real one would (owned, masked, pending), so a host suite checks
-//! what the kernel asked of the controller and what the line ended up as.
-//! One controller per process, as in a kernel: a suite serialises its tests.
+//! Calls are logged in order. Ownership, masking, and pending lines are tracked alongside.
+//! One controller is shared per process, so suites have to serialise.
 
 extern crate std;
 
@@ -17,7 +15,6 @@ impl FakeChip {
     pub const NEW: Self = Self;
 }
 
-/// One call the controller received.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
     Claim(u32),
@@ -50,7 +47,6 @@ fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Forget every line and every call.
 pub fn reset() {
     let mut s = state();
     s.log.clear();
@@ -61,22 +57,22 @@ pub fn reset() {
     s.refused.clear();
 }
 
-/// The calls since the last `take_log`, in order.
+/// Calls since the previous `take_log`, in call order.
 pub fn take_log() -> Vec<Op> {
     core::mem::take(&mut state().log)
 }
 
-/// A device raises `line`: the next `claim` returns it.
+/// Leave `line` pending for a later claim.
 pub fn raise(line: u32) {
     state().pending.push_back(line);
 }
 
-/// The kernel drives `line` itself: ring 3 may not take it.
+/// The kernel drives `line`. Ring 3 may not take it.
 pub fn kernel_line(line: u32) {
     state().kernel.insert(line);
 }
 
-/// The controller cannot deliver `line` (past its sources, not delegated).
+/// Undeliverable: past the controller's sources, or not delegated.
 pub fn refuse(line: u32) {
     state().refused.insert(line);
 }

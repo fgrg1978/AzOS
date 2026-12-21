@@ -1,0 +1,138 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# crates/drivers/rtc/Kconfig.rtc — Real-time clocks
+
+config DRV_RTC
+    # cargo-feature: rtc
+    bool "Real-time clock (seeds the wall clock at boot, written back by a reference)"
+    default n if HWCLASS_EMBEDDED
+    default y
+    help
+      Kernel feature `rtc` (crates/drivers/rtc, wired by kernel/src/boot/
+      rtc.rs): the board's battery-backed clock. At boot, before the
+      network, the kernel reads it once and sets the wall clock (REAL, and
+      TAI with it) from it: a recorded step (`Rule::ClockStep`), so the
+      records of the boot carry a date. The clock discipline is not told:
+      the first NTP or PTP sample still steps without confirming (an RTC is
+      minutes, or years, off) and `Clock::status` says STATE_SEEDED until
+      then. A time the chip itself calls lost (a dead battery, a stopped
+      oscillator) or that is before RTC_FLOOR_YEAR is not used. When a
+      reference steps the wall clock the kernel writes the chip back, so
+      the next boot starts from a time a reference gave. The `Clock`
+      interface's `rtc_read` and `rtc_set` are the chip itself for a task;
+      a set is an effect of kind KIND_CLOCK (recorded before the chip is
+      written when EFFECT_WRITE_AHEAD is on).
+
+      Chips: the QEMU goldfish RTC (riscv64) and the PL031 (aarch64
+      `virt`), found on the hardware bus by their compatible string and
+      left unbound, so a task holding the device capability can still map
+      the window; the MC146818 CMOS clock (x86_64, ports 0x70/0x71; a machine
+      without one leaves them floating and the driver says so); the PCF8563 with
+      DRV_RTC_PCF8563. A machine without one starts with the wall clock
+      unset, as before. A small board (HWCLASS_EMBEDDED) starts only the
+      drivers its topology names: its defconfig names DRV_RTC (and the chip)
+      when the board has one. Costs a little .text and no RAM.
+
+config RTC_FLOOR_YEAR
+    int "RTC: earliest year the kernel believes"
+    depends on DRV_RTC
+    range 1971 2200
+    default 2026
+    help
+      A time read from the RTC before 1 January of this year is not used:
+      a battery that died resets most chips to 2000 or 1970, and a clock
+      nobody ever set says the same; a wall clock seeded with it would be
+      years wrong where "unset" is honest. The wall clock then stays unset
+      until a reference sets it, and the reference's step writes the chip
+      back. Raise it with the release; it costs nothing.
+
+config RTC_UIP_POLLS
+    int "RTC: status reads a CMOS update wait gives up after"
+    depends on DRV_RTC && ARCH_X86_64
+    range 1000 10000000
+    default 20000
+    help
+      crates/drivers/rtc/src/mc146818.rs. The MC146818 raises its
+      update-in-progress bit 244 us before it rewrites the time, and a read
+      waits for the bit to clear. A status read is one index write and one
+      data read (about two microseconds on a real bus, a VM exit each under
+      a hypervisor), so the default is tens of milliseconds, far over the
+      244 us. Too small fails a slow chip and the clock starts unset; too
+      large only lengthens a boot whose CMOS is stuck. Costs no RAM.
+
+config DRV_RTC_PCF8563
+    # cargo-feature: rtc-pcf8563
+    bool "RTC: NXP PCF8563 on I2C (boards)"
+    depends on DRV_RTC && !ARCH_X86_64
+    default n
+    help
+      Kernel feature `rtc-pcf8563`: for a board with no memory-mapped RTC,
+      look for a PCF8563 at address 0x51 on bus RTC_PCF8563_I2C_BUS once
+      the I2C controllers are up (`install_board_hw`) and seed the wall
+      clock from it. The kernel's I2C driver is the transport; QEMU has no
+      such chip, so the boot prints that nothing answers. Board validation
+      pending.
+
+config RTC_PCF8563_I2C_BUS
+    int "RTC: I2C bus the PCF8563 sits on"
+    depends on DRV_RTC_PCF8563
+    range 0 255
+    default 0
+    help
+      The `I2c` driver names a device by bus and address; the address is
+      the chip's fixed 0x51, the bus number is the I2C driver's own
+      numbering (crates/drivers/bus/src/i2c.rs).
+
+choice DRV_RTC_PLACEMENT
+    prompt "Real-time clock: placement"
+    depends on DRV_RTC
+    default DRV_RTC_PLACEMENT_RING3 if DRV_RING3_DEFAULT
+    default DRV_RTC_PLACEMENT_KERNEL
+    help
+      Who drives the real-time clock chip (crates/drivers/rtc). One source
+      either way; the kernel hosts the `Clock` interface's RTC ops, the
+      write-ahead record of a set and the seeding of the wall clock in both,
+      and only the chip's registers are on the other side. Not read by any
+      safety decision.
+
+    config DRV_RTC_PLACEMENT_KERNEL
+        bool "kernel"
+        help
+          The kernel reads the chip once at boot, before the network, and
+          seeds the wall clock from it (kernel/src/boot/rtc.rs): the records
+          of the boot carry a date. No call, no task.
+
+    config DRV_RTC_PLACEMENT_RING3
+        # cargo-feature: rtc-ring3
+        bool "ring3"
+        depends on INSPECT
+        # The CMOS index port (0x70) also masks the NMI: the kernel keeps the
+        # pair, and no ring-3 grant may open it. The PCF8563 is a device of
+        # the kernel's I2C driver, which no ring-3 driver replaces.
+        depends on !ARCH_X86_64 && !DRV_RTC_PCF8563
+        help
+          Kernel feature `rtc-ring3`: the kernel leaves the chip's window
+          (the goldfish RTC or the PL031, found on the hardware bus) to the
+          ring-3 driver RTCDRV.ELF (userspace/drivers/rtc_drv), started from
+          its topology row and restarted by the component manager. It maps
+          the registers, finds the chip in the introspection tree (Kconfig
+          INSPECT) and serves the RtcChip interface on `endpoint.rtc`, which
+          only the kernel may call. The wall clock starts unset and is
+          seeded when the driver first answers (RTC_RING3_WAIT_S): the
+          records before that carry no date. A reference's step still
+          writes the chip back, through the driver.
+
+endchoice
+
+config RTC_RING3_WAIT_S
+    int "RTC in ring 3: seconds the kernel asks for the first time"
+    depends on DRV_RTC_PLACEMENT_RING3
+    range 1 600
+    default 30
+    help
+      The kernel asks the ring-3 RTC driver for the time every 100 ms from
+      boot, and seeds the wall clock from the first answer. A driver that
+      has not answered after this long is given up on with a warning and the
+      wall clock stays unset until a reference sets it. Too small gives up
+      on a driver the component manager starts late; too large only delays
+      the warning on a machine whose driver never comes up. Costs no RAM.

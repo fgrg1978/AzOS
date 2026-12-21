@@ -154,7 +154,7 @@
 #   GATE:azos-min  `--features qemu,bench-minimal`: `idle` and `autorun` run,
 #                    every other task is parked. The hardware gate reads this
 #                    column against Linux, which also runs a single process.
-#   azos-product   `--features qemu`: the full daemon set, published beside
+#   azos-product   `--features qemu,vsbench-row`: the full daemon set, published beside
 #                    it so what the daemons cost is visible. Its findings are
 #                    printed and do not change the exit status.
 #
@@ -562,8 +562,10 @@ KP_KERNEL="$BENCH_TARGET/azos-product/riscv64imac-unknown-none-elf/release/kerne
 KM_FEATURES="bench-minimal${VSBENCH_AZOS_EXTRA_FEATURES:+,$VSBENCH_AZOS_EXTRA_FEATURES}"
 # VSBENCH_PRODUCT_EXTRA_FEATURES: the same, for the product kernel only
 # (the product column's udp-roundtrip failed only there, so its probe had
-# to be built into that kernel). Empty by default.
-KP_FEATURES="${VSBENCH_PRODUCT_EXTRA_FEATURES:-}"
+# to be built into that kernel). Empty by default. Both kernels carry
+# `vsbench-row` (`bench-minimal` implies it): the peers vsbench forks are
+# instances of its row.
+KP_FEATURES="vsbench-row${VSBENCH_PRODUCT_EXTRA_FEATURES:+,$VSBENCH_PRODUCT_EXTRA_FEATURES}"
 [ -n "${VSBENCH_PRODUCT_EXTRA_FEATURES:-}" ] && echo "vsbench: CANARY/diagnostic product features: $KP_FEATURES" >&2
 # Both AzOS kernels are release builds (owner, round 65): the caller's
 # configuration (`$KCONFIG_CONFIG`, the gate's primary column; else
@@ -1185,7 +1187,7 @@ warning (warn-level kernel): under its image profile ($kl)" >&2
     echo ""
     echo "  vsbench, same work on each side (absolutes; the ratios are unstable)."
     echo "  GATE:azos-min (qemu,bench-minimal) against linux is the hardware-gate comparison;"
-    echo "  azos-product (qemu, full daemon set) is published for its cost and does not gate."
+    echo "  azos-product (qemu, vsbench-row, full daemon set) is published for its cost and does not gate."
     printf "    %-16s %16s %16s %14s" "lane" "GATE:azos-min" "azos-product" "linux"
     [ "$S_SHOW" = "1" ] && printf " %14s" "linux+seccomp"
     printf "\n"
@@ -1332,7 +1334,7 @@ if [ "$TCP_RAN" = "1" ]; then
         fi
     fi
     echo "  vsbench TCP bulk, $((4 * 1024)) KiB each way to a host peer over -netdev user,"
-    echo "  azos = the product kernel (bench-minimal parks net-poll; see VSBENCH_TCP),"
+    echo "  azos = the product kernel with vsbench-row and the full daemon set,"
     echo "  under $TCP_ICOUNT_ARGS, -smp $VSBENCH_TCP_SMP. instr/KiB is the whole guest;"
     echo "  host B/s is the peer's wall clock; acks/seg from the NIC's pcap. Not bit-exact."
     printf "    %-12s %-6s %10s %12s %12s %7s %6s %8s %6s %5s\n" lane side instr/KiB "guest B/s" "host B/s" segs "B/seg" acks/seg retx rst

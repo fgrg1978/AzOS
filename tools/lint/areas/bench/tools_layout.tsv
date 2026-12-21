@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Tools of this area: role, TAB, entry, TAB, state, TAB, why (tools/lint/tools_layout.py).
+bench	chain_linux.sh	manual	the Linux side of the deadline-chain lanes, a measurement a person runs against a vsbench build
+bench	lat_linux/	placed	-
+bench	linux_seccomp_launch/	placed	-
+bench	net_lane_baseline.tsv	placed	-
+bench	net_lane_gate.py	placed	-
+bench	net_lane_gate_selftest.py	placed	-
+bench	vsbench_aarch64.sh	placed	-
+bench	vsbench_compare.sh	placed	-
+bench	vsbench_cost.sh	placed	-
+bench	vsbench_linux.conf	placed	-
+bench	vsbench_linux_image.sh	placed	-
+bench	vsbench_linux_in.sh	placed	-
+bench	vsbench_random_gate.py	placed	-
+bench	vsbench_split.sh	placed	-
+bench	vsbench_tcp_pcap.py	placed	-
+bench	vsbench_tcp_peer.py	placed	-
+bench	vsbench_x86_64.sh	placed	-
+bench	xcore_linux/	manual	the Linux side of the in-kernel cross-CPU lines (KTEST_BENCH): a person runs it on a Linux machine or guest next to a ktest-bench boot

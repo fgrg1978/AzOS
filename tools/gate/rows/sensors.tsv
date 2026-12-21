@@ -1,0 +1,12 @@
+# Gate rows: key, tier, deps (tools/gate/gate_rows.py --write keeps listed rows, and
+# adds the sources a row demonstrably reads: gate_rows.py required_deps).
+# tier n1: `make check1` may run the row when the diff touches one of its deps.
+# tier n2: only the full gate (`make ci`) runs it. deps: space-separated globs.
+frame: reader writes canary	n1	crates/core/ipc/** crates/core/channel/** crates/core/rings/** crates/drivers/cam-ring/** tests/host/cam-ring-tests/** tools/test/mutants.tsv tools/test/mutate.py crates/core/caps/** crates/core/abi/**
+frame: backpressure drops canary	n1	crates/core/ipc/** crates/core/channel/** crates/core/rings/** crates/drivers/cam-ring/** tests/host/cam-ring-tests/** tools/test/mutants.tsv tools/test/mutate.py crates/core/caps/** crates/core/abi/**
+frame: overwrite refuses canary	n1	crates/core/ipc/** crates/core/channel/** crates/core/rings/** crates/drivers/cam-ring/** tests/host/cam-ring-tests/** tools/test/mutants.tsv tools/test/mutate.py crates/core/caps/** crates/core/abi/**
+frame: reference leaks canary	n2	crates/core/ipc/** crates/core/channel/** crates/core/rings/** crates/drivers/cam-ring/** tests/host/cam-ring-tests/** tools/test/mutants.tsv tools/test/mutate.py crates/core/caps/** crates/core/abi/**
+frame: detach keeps canary	n1	crates/core/ipc/** crates/core/channel/** crates/core/rings/** crates/drivers/cam-ring/** tests/host/cam-ring-tests/** tools/test/mutants.tsv tools/test/mutate.py crates/core/caps/** crates/core/abi/**
+frame: unowed reader holds back canary	n1	crates/core/ipc/** crates/core/channel/** crates/core/rings/** crates/drivers/cam-ring/** tests/host/cam-ring-tests/** tools/test/mutants.tsv tools/test/mutate.py crates/core/caps/** crates/core/abi/**
+frame: reader recheck canary	n1	crates/core/ipc/** crates/core/channel/** crates/core/rings/** crates/drivers/cam-ring/** tests/host/cam-ring-tests/** tools/test/mutants.tsv tools/test/mutate.py crates/core/caps/** crates/core/abi/**
+frame: producer recheck canary	n1	crates/core/ipc/** crates/core/channel/** crates/core/rings/** crates/drivers/cam-ring/** tests/host/cam-ring-tests/** tools/test/mutants.tsv tools/test/mutate.py crates/core/caps/** crates/core/abi/**

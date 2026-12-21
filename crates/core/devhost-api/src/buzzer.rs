@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The buzzer as a [`DeviceHost`]: the one chip-logic source
-//! (`crates/drivers/buzzer`) behind the host's lock, whichever placement
-//! holds it. The kernel host (`azos_devhost::buzzer_host`) is this over the
-//! kernel's PWM channel and spin lock; the ring-3 host
-//! (`userspace/drivers/buzz_drv`) over the PC speaker or the `Pwm` interface
-//! and its program's lock; the contract test (`tests/host/devhost-tests`) runs
-//! it under a kernel-shaped and a ring-3-shaped harness.
-//!
+//! The buzzer as a [`DeviceHost`]: one chip-logic source behind the host's lock, whichever placement holds it.
 //! The lock is held across a handful of register writes, never across a wait.
 
 use core::marker::PhantomData;
@@ -19,21 +12,19 @@ use azos_safety_list::PlaceSpec;
 
 use crate::host::{DeviceHost, HostError, HostLock, Who};
 
-/// What a host holds of the buzzer: the chip logic over its channel, and the
-/// host clock (ms) the sound was last advanced to.
+/// Chip logic over its channel, and the host clock (ms) the sound was last advanced to.
 pub struct Played<P: Pwm> {
     pub drv: Driver<P>,
     pub last_ms: u64,
 }
 
 impl<P: Pwm> Played<P> {
-    /// Nothing playing, the clock at 0; the channel untouched until `bind`.
+    /// Nothing playing, clock at 0. The channel stays untouched until `bind`.
     pub const fn new(pwm: P) -> Self {
         Played { drv: Driver { player: Player::new(), pwm }, last_ms: 0 }
     }
 }
 
-/// The buzzer over channel `P`, behind the host's lock `L`.
 pub struct BuzzerHost<P: Pwm, L: HostLock<Played<P>>> {
     state: L,
     pwm: PhantomData<fn() -> P>,
@@ -45,8 +36,7 @@ impl<P: Pwm, L: HostLock<Played<P>>> BuzzerHost<P, L> {
         BuzzerHost { state, pwm: PhantomData }
     }
 
-    /// The lock itself: a host that fills its state late (a ring-3 program
-    /// picks its channel at start) reaches it here.
+    /// The lock itself, for a host that fills its state late (a ring-3 program picks its channel at start).
     pub fn lock(&self) -> &L {
         &self.state
     }
@@ -87,8 +77,7 @@ impl<P: Pwm + Send, L: HostLock<Played<P>>> DeviceHost for BuzzerHost<P, L> {
         if stopped || cfg!(feature = "reset-refusal-hidden-canary") { Ok(()) } else { Err(HostError::Device) }
     }
 
-    /// The channel stays as it is: the next host, wherever it runs, silences
-    /// it when it binds.
+    /// The channel stays as it is. The next host, wherever it runs, silences it when it binds.
     fn unbind(&self) {}
 
     fn serve<W: Who>(&self, _: &W, req: &MsgDesc, rep: &mut MsgDesc) {

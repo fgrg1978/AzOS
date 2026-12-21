@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Tests over the name limit (tools/lint/test_names.py: 5 words, 40 characters)
+# per file. A file may not have more; tools/dev/rename_tests.py shortens them
+# and `test_names.py --write` records the drop in the same commit.
+# file	over
+tests/host/arch-api-tests/src/aging.rs	8
+tests/host/arch-api-tests/src/bbm.rs	10
+tests/host/arch-api-tests/src/cpu_power.rs	7
+tests/host/arch-api-tests/src/idle_deep.rs	10
+tests/host/arch-api-tests/src/ioport.rs	4
+tests/host/arch-api-tests/src/lazy_fp.rs	12
+tests/host/arch-api-tests/src/lib.rs	110
+tests/host/arch-api-tests/src/pmu.rs	19
+tests/host/arch-api-tests/src/suspend.rs	5
+tests/host/arch-stub-tests/src/hv_svm.rs	22
+tests/host/arch-stub-tests/src/hv_vmx.rs	50
+tests/host/arch-stub-tests/src/lib.rs	3
+tests/host/arch-stub-tests/src/x86_desc.rs	9
+tests/host/arch-tests/src/a64_pie.rs	8
+tests/host/arch-tests/src/a64_poe.rs	4
+tests/host/arch-tests/src/clock_scale.rs	4
+tests/host/arch-tests/src/cpu_power.rs	6
+tests/host/arch-tests/src/esr_align.rs	3
+tests/host/arch-tests/src/hv_arm.rs	27
+tests/host/arch-tests/src/hv_rv.rs	62
+tests/host/arch-tests/src/idle_deep.rs	9
+tests/host/arch-tests/src/idle_x86.rs	11
+tests/host/arch-tests/src/lib.rs	40
+tests/host/arch-tests/src/mmio_width.rs	2
+tests/host/arch-tests/src/pac_keys.rs	12
+tests/host/arch-tests/src/pgsz.rs	13
+tests/host/arch-tests/src/pstate_x86.rs	7
+tests/host/arch-tests/src/shootdown_wait.rs	3
+tests/host/arch-tests/src/suspend.rs	7
+tests/host/arch-tests/src/tlb_hw.rs	10
+tests/host/arch-tests/src/x86_paging.rs	20
+tests/host/cfi-tests/src/entries.rs	9
+tests/host/cfi-tests/src/keys.rs	7
+tests/host/cfi-tests/src/mapping.rs	9
+tests/host/cfi-tests/src/mitigations.rs	11
+tests/host/kaslr-tests/src/elf.rs	5
+tests/host/kaslr-tests/src/lib.rs	33
+tests/host/trap-tests/src/case_tests.rs	6
+tests/host/trap-tests/src/crashdump_tests.rs	4
+tests/host/trap-tests/src/fault_tests.rs	17
+tests/host/trap-tests/src/foreign_tests.rs	4
+tests/host/trap-tests/src/irq_tests.rs	12
+tests/host/trap-tests/src/pledge.rs	12
+tests/host/trap-tests/src/syscall_tests.rs	10

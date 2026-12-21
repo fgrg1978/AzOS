@@ -48,7 +48,7 @@ mkdir -p "$logdir"
 case "$isa" in
     riscv64) qemu=qemu-system-riscv64; args=(-machine virt -nographic -bios default -m 256M -smp 2 -kernel "$img") ;;
     aarch64) qemu="$(dirname "$0")/qemu_a64.py"; args=(-M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$img") ;;
-    x86_64)  qemu=qemu-system-x86_64;  args=(-M microvm -cpu max -m 256M -nographic -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04 -kernel "$img") ;;
+    x86_64)  qemu="$(dirname "$0")/qemu_x86.py"; args=(-M microvm -cpu max -m 256M -nographic -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04 -kernel "$img") ;;
 esac
 
 # What the early boot prints once the image has been mapped, aliased and the

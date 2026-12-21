@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The flight recorder's per-CPU queues (`logger.rs`): records pushed on
-//! several CPUs reach the medium in the order they were pushed, and the
-//! latch the medium ends with is the one the machine ended with, so a
-//! restart reads it back.
-//!
 //! Each test names its canary.
 
 use super::flight_recorder::{begin, decode_file};
@@ -18,7 +13,6 @@ fn rt_no() -> bool {
     false
 }
 
-/// The boot-time read seam over the mock medium's file 0.
 struct Replay {
     pos: usize,
 }
@@ -45,10 +39,7 @@ impl LogReplaySource for Replay {
     fn close(&mut self) {}
 }
 
-/// **Order across CPUs.** **Canary** `durable-merge-canary` (the queues
-/// written one after another): red. One task pushes from four CPUs in turn, and
-/// between pushes on another CPU, so that the queues hold interleaved runs:
-/// the file holds the records in the order they were pushed, each once.
+/// **Canary** `durable-merge-canary` (the queues written one after another): red.
 #[test]
 fn records_of_every_cpu_reach_the_medium_in_push_order() {
     let _g = begin(0x0D0E_0001);
@@ -70,11 +61,7 @@ fn records_of_every_cpu_reach_the_medium_in_push_order() {
     logger_shutdown();
 }
 
-/// **The latch survives the restart.** **Canary** `durable-merge-canary`:
-/// red. The operator's clear is recorded on
-/// CPU 1, then a real-time task latches on CPU 0 (its durable call defers to
-/// the flusher). The flusher's pass makes the latch durable and announces it;
-/// the next boot's replay of the medium starts latched, with that action.
+/// **Canary** `durable-merge-canary`: red.
 #[test]
 fn a_latch_after_a_release_on_another_cpu_survives_the_restart() {
     let _g = begin(0x0D0E_0002);
@@ -98,12 +85,6 @@ fn a_latch_after_a_release_on_another_cpu_survives_the_restart() {
     assert_eq!(replay.latch, BootLatch::Armed(2), "the restart does not start latched");
 }
 
-/// **A busy writer handle is waited for, not called full.** Every queue's
-/// writer handle is held (other CPUs mid-push) when a latching e-stop is
-/// logged: the push waits round the queues until a handle frees and the
-/// record is kept. Held for longer than a push waits, the record is lost as
-/// busy, counted as such, and an effect is refused as `Busy`, never `Full`.
-///
 /// **Canary** `durable-busy-canary`: a safety record gives up after two
 /// rounds, as an ordinary one does, and the first latch is lost (red).
 #[test]
@@ -121,7 +102,6 @@ fn a_busy_writer_handle_is_waited_for_not_called_full() {
     assert_eq!(logger_latch_stats().1, lost0);
     assert!(logger_analytics().busy_waits > a0.busy_waits, "the push never found a handle taken");
 
-    // Held past the wait: lost as busy, not full.
     freeze_busy_clock_for_test(true);
     let writers = hold_writers_for_test();
     let a1 = logger_analytics();
@@ -139,12 +119,6 @@ fn a_busy_writer_handle_is_waited_for_not_called_full() {
     logger_shutdown();
 }
 
-/// **A rotation whose old file did not sync keeps its records.** A device
-/// stalls mid-record (the file rotates) and the old file's last fsync fails:
-/// the real-time caller's latch record, which that file took, is not durable
-/// and no marker says it is. The next pass writes it into the new file, whose
-/// fsync succeeds, and only then is it announced durable.
-///
 /// **Canary** `durable-rotate-sync-canary`: the rotation calls the old file's
 /// records durable whatever its fsync said; the marker comes first (red).
 #[test]
@@ -177,10 +151,7 @@ fn a_rotation_whose_old_file_did_not_sync_keeps_its_records() {
     logger_shutdown();
 }
 
-/// **A record written twice is replayed once.** A failed fsync keeps the
-/// batch in RAM and the next pass writes it again, so the file holds it
-/// twice. The replay ends where the machine ended, both ways round: a
-/// release then a latch replays latched, a latch then a release released.
+/// A release then a latch replays latched, a latch then a release released.
 ///
 /// **Canary**, by hand: make the replay keep the first latch-relevant
 /// `SAFETY_ESTOP` of a file, not the last (`scan_open_log_file_body`): the
@@ -207,10 +178,7 @@ fn a_record_written_twice_after_a_failed_sync_is_replayed_once() {
 
 static GAP_FLUSHER: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
 
-/// Between a push's number and its publish: a flusher pass on another
-/// thread, held here until it waits for that number or ends without having
-/// waited (a pass that steps over the number); no time bound, so a loaded host
-/// cannot let the push publish first.
+/// Between a push's number and its publish. No time bound, so a loaded host cannot let the push publish first.
 fn flush_inside_the_gap() {
     let w0 = gap_waits_for_test();
     let h = std::thread::spawn(|| {
@@ -222,11 +190,6 @@ fn flush_inside_the_gap() {
     *GAP_FLUSHER.lock().unwrap() = Some(h);
 }
 
-/// **The flusher waits for a number in flight.** A flusher pass runs while a
-/// push holds its number and has not published the record: it waits, then
-/// writes both records in push order, steps over nothing and writes nothing
-/// late.
-///
 /// **Canary** `durable-gap-skip-canary`: the flusher steps over the number at
 /// once; the pass writes only the first record and counts a hole (red).
 #[test]
@@ -252,7 +215,6 @@ fn the_flusher_waits_for_a_number_in_flight() {
     logger_shutdown();
 }
 
-/// The replay over these files, by name, as a boot reads them.
 struct ReplayFiles {
     files: Vec<Vec<u8>>,
     at: Option<(usize, usize)>,
@@ -289,12 +251,6 @@ fn estop_detail(r: &LogRecord) -> Option<u32> {
         .then(|| u32::from_le_bytes(r.payload[4..8].try_into().unwrap()))
 }
 
-/// **A release carried across a rotation does not outlive a later latch.** A
-/// release is written, its fsync fails; a latch follows; a torn write rotates
-/// the file, whose opening records say latched. The next pass writes both
-/// records into the new file. A power cut that keeps the release and loses the
-/// latch after it must still replay latched, and so must the whole file.
-///
 /// **Canary** `durable-resnap-canary`: the carried release is written as
 /// state after the newer opening records, and the cut replays released (red).
 #[test]
@@ -327,12 +283,6 @@ fn a_release_carried_across_a_rotation_does_not_outlive_a_later_latch() {
     assert_eq!(whole.latch, BootLatch::Armed(2));
 }
 
-/// **A rotation does not trust its fsync after the batch's own failed.** The
-/// file reaches its size limit with a batch whose fsync fails; the rotation's
-/// fsync of the same file then succeeds. The latch record is not called
-/// durable on that word; the next pass writes it into the new file, whose
-/// fsync covers it, and only then is it announced.
-///
 /// **Canary** `durable-rotate-trust-canary`: the rotation's `Ok` is trusted
 /// and the latch is announced at once (red).
 #[test]
@@ -368,9 +318,6 @@ fn a_rotation_does_not_trust_its_fsync_after_the_batchs_own_failed() {
     logger_shutdown();
 }
 
-/// Between a push's number and its publish: a later record pushed on another
-/// CPU, then a flusher pass that gives up on the number, steps over it and
-/// writes the later one.
 fn stall_and_flush_past() {
     cpu_for_test(Some(0));
     log_skill_start(0x62);
@@ -381,12 +328,6 @@ fn stall_and_flush_past() {
     h.join().unwrap();
 }
 
-/// **A stepped-over number holds the durable mark.** A real-time latch takes
-/// its number and stalls before publishing it; a later record is pushed and a
-/// flusher pass steps over the stalled number (`GAP_SPINS`) and writes the
-/// later one. The latch is not durable on that pass's fsync: it is only once
-/// it is written, late, by the next pass.
-///
 /// **Canary** `durable-stall-cap-canary`: the mark follows the later record
 /// past the stalled number, and the latch is called durable (red).
 #[test]
@@ -411,7 +352,6 @@ fn a_stepped_over_number_holds_the_durable_mark() {
     logger_shutdown();
 }
 
-/// Both queues at capacity (ordinary records to the limit, the reserve full).
 fn fill_every_queue() {
     for q in 0..LOG_QUEUES {
         cpu_for_test(Some(q));
@@ -432,48 +372,33 @@ fn take_the_full_queue(q: usize) {
     *HELD_BY_HOOK.lock().unwrap() = Some(hold_writer_for_test(q));
 }
 
-/// Rounds the push waits before the holder lets go: past the two an ordinary
-/// record waits, so a safety record that gave up after two is told apart.
+/// Past the two rounds an ordinary record waits, so a safety record that gave up after two is told apart.
 const RELEASE_AT_ROUND: usize = 3;
 
-/// Free what `HELD_FOR_WAIT` holds: another CPU's push finishing, once the push
-/// has waited `RELEASE_AT_ROUND` rounds.
 fn release_held(round: usize) {
     if round == RELEASE_AT_ROUND {
         drop(HELD_FOR_WAIT.lock().unwrap().take());
     }
 }
 
-/// Whether the push's wait freed the handles; whatever it did not free is
-/// freed here, so a push that gave up early fails its test instead of
-/// hanging the next one.
+/// Whatever the push did not free is freed here, so an early give-up fails this test instead of hanging the next.
 fn freed_by_the_push() -> bool {
     HELD_FOR_WAIT.lock().unwrap().take().is_none()
 }
 
-/// Hold queue `q`'s writer handle (this thread) until the next push has waited
-/// `RELEASE_AT_ROUND` rounds for it, then free it. The wait's clock is frozen,
-/// so only the round count, not how long this thread was descheduled, bounds
-/// the push.
+/// The wait's clock is frozen, so only the round count, not how long this thread was descheduled, bounds the push.
 fn hold_until_waited_for(q: usize) {
     freeze_busy_clock_for_test(true);
     *HELD_FOR_WAIT.lock().unwrap() = Some(hold_writer_for_test(q));
     set_busy_hook_for_test(Some(release_held));
 }
 
-/// The same for every queue's handle.
 fn hold_until_waited_for_all() {
     freeze_busy_clock_for_test(true);
     *HELD_FOR_WAIT.lock().unwrap() = Some(hold_writers_for_test());
     set_busy_hook_for_test(Some(release_held));
 }
 
-/// **A queue seen full stays full for the push.** Every queue at capacity;
-/// a latch from CPU 1 finds its queue full (another CPU then takes that
-/// queue's handle) while CPU 0's handle is held. Once CPU 0's frees and is
-/// full too, the latch is lost as full, not busy: the queue already seen full
-/// is not waited for again.
-///
 /// **Canary** `durable-full-mask-canary`: the queue seen full is asked again,
 /// found busy, and the latch comes back busy (red).
 #[test]
@@ -500,10 +425,6 @@ fn a_queue_seen_full_is_not_waited_for() {
     logger_shutdown();
 }
 
-/// **An effect whose own queue has room is not refused as full.** CPU 1's
-/// queue is at its effect limit and CPU 0's writer handle is held: an effect
-/// from CPU 0 waits for its own queue, which has room, and is committed there.
-///
 /// **Canary** `durable-full-mask-canary`: the full queue it tried while its
 /// own was busy refuses it (red).
 #[test]

@@ -4,7 +4,7 @@
 //! Canary: a reordered field fails `the_layout_is_all_words_in_asm_order`. An `entry_kind` that ignores the resume entry fails `a_non_retentive_state_waits_for_the_resume_entry` before `set_resume`.
 //! The host `hart_suspend_nonretentive` returns `ERR_NOT_SUPPORTED` for want of a hart. The asm path replaces it.
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the power tests exercise firmware decoding without invoking firmware")]
 #[path = "../../../../arch/riscv/src/firmware.rs"]
 mod firmware;
 

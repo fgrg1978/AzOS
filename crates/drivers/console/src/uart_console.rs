@@ -6,16 +6,16 @@ use super::*;
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("uart: no console UART for this ISA");
 
-/// The [`Console`] this build's platform UART is.
+/// The [`Console`] for this build's platform UART.
 ///
 /// A `static`, not a `const`. `kernel_main` passes `&CONSOLE` to
 /// [`console_register`], which wants a `&'static dyn Console`. A `static`
-/// gives that without relying on rvalue static promotion of a const
-/// temporary. The type is zero-sized, so the `static` occupies no bytes.
+/// gives that without rvalue static promotion of a const temporary. The
+/// type is zero-sized, so the `static` occupies no bytes.
 ///
 /// Naming it directly is static dispatch. The generic monomorphizes to this
-/// concrete type and inlines to `hw::write_bytes`. Only [`console_write`]
-/// pays for a vtable.
+/// type and inlines to `hw::write_bytes`. Only [`console_write`] pays for
+/// a vtable.
 #[cfg(target_arch = "riscv64")]
 pub static CONSOLE: ns16550a::Ns16550aConsole = ns16550a::Ns16550aConsole;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
@@ -23,31 +23,30 @@ pub static CONSOLE: arm_uart::ArmConsole = arm_uart::ArmConsole;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub static CONSOLE: com16550_pio::Com16550Console = com16550_pio::Com16550Console;
 
-/// Gate-only [`Console`]: every line it writes starts with `CANARY>`.
+/// Gate-only [`Console`]. Every line it writes starts with `CANARY>`.
 ///
 /// `console_write` falls back to the direct path when nothing is registered,
 /// so an early-boot ring-3 write still reaches the wire. A build with the
-/// registration removed prints the same bytes, and "it still works" would
-/// prove nothing. The gate needs a console whose effect shows up on the wire.
+/// registration removed prints the same bytes. "It still works" would prove
+/// nothing. The gate needs a console whose bytes change on the wire.
 ///
 /// With this registered, a ring-3 `write(1, ...)` comes out prefixed and the
-/// kernel's own `kprintln!` does not. That second half is what shows the
-/// panic path is still on the direct route, which is what matters when a
-/// panic handler has to print.
+/// kernel's own `kprintln!` does not. That second half shows the panic path
+/// is still on the direct route, which is what a panic handler needs.
 ///
-/// Never enabled in a shipping build; `kernel/Cargo.toml` gates it behind
+/// Off in a shipping build. `kernel/Cargo.toml` gates it behind
 /// `console-route-canary`, which also pulls `qemu`.
 ///
 /// A line can cross several `write_bytes` calls, a 16-byte FIFO load among
-/// them, so prefixing every call would plant `CANARY>` in the middle of one.
-/// [`CANARY_AT_LINE_START`] is set after each call to whether that call's
-/// last byte was `\r`, true only for the `"\n\r"` piece [`write_translated`]
-/// emits at a real newline. A split line gets one prefix.
+/// them, so prefixing every call would plant `CANARY>` mid-line.
+/// [`CANARY_AT_LINE_START`] records whether that call's last byte was `\r`,
+/// true only for the `"\n\r"` piece [`write_translated`] emits at a real
+/// newline. A split line gets one prefix.
 #[cfg(feature = "console-route-canary")]
 pub struct CanaryConsole;
 
-/// See [`CanaryConsole`]. Starts `true`, so the first write is prefixed
-/// even though nothing has been written yet.
+/// Starts `true`, so the first write is prefixed before anything is written.
+/// See [`CanaryConsole`].
 ///
 /// Shared by every writer. A task that writes a line with no trailing
 /// `\n` leaves this `false`. The next write through this console, from any
@@ -69,38 +68,35 @@ impl Console for CanaryConsole {
     }
 }
 
-/// The canary console instance — see [`CanaryConsole`].
+/// The canary console. See [`CanaryConsole`].
 #[cfg(feature = "console-route-canary")]
 pub static CANARY_CONSOLE: CanaryConsole = CanaryConsole;
 
 // Which device is the console, registered at boot.
 //
-// `ARCH` is a compile-time constant the ISA picks. This has to be a choice.
-// The ring-3 write path should not have to know when the console is something
-// other than the platform UART. One method, so a `&dyn Console` rather than
-// three function pointers. A bare `fn(&[u8])` would throw away the "this is
-// a device" shape. Same publication pattern as `wq_set_callbacks` in
-// `crates/core/sync/src/waitqueue.rs`.
+// `ARCH` is fixed at compile time. This has to be a runtime choice, so ring 3
+// does not care when the console is something other than the platform UART.
+// One method: a `&dyn Console`, not three function pointers.
 //
 // A `dyn` reference is a fat pointer and there is no `AtomicFatPtr`. The
-// reference lives in a `static mut` and an `AtomicBool` carries the
+// reference lives in a `static mut`. An `AtomicBool` carries the
 // happens-before. `console_register` writes the pointer, then `Release`-stores
 // the flag. Every reader `Acquire`-loads the flag before the read. The write
 // is a place write and the read is a place copy. No `&` or `&mut` of the
-// `static mut` is ever formed, which is what `static_mut_refs` forbids.
+// `static mut` is ever formed. That is what `static_mut_refs` forbids.
 static mut CONSOLE_IMPL: Option<&'static dyn Console> = None;
 
 /// Set once `CONSOLE_IMPL` is published. Before that, every console write
-/// uses the direct path. Early boot depends on that, and the panic path
-/// never consults this at all.
+/// uses the direct path. Early boot depends on that. The panic path never
+/// consults this.
 static CONSOLE_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 /// Register the console device.
 ///
 /// Once, from `kernel_main` on the boot hart, before [`enable_smp_lock`]
-/// brings a second hart onto the console path. A later call is not unsound.
+/// lets a second hart onto the console path. A later call is not unsound.
 /// The `Release`/`Acquire` pair orders it. A write that races another hart's
-/// read can send one line to the old device and the next line to the new one.
+/// read can send one line to the old device and the next to the new one.
 pub fn console_register(console: &'static dyn Console) {
     unsafe { CONSOLE_IMPL = Some(console) };
     CONSOLE_REGISTERED.store(true, Ordering::Release);
@@ -112,13 +108,12 @@ fn registered_console() -> Option<&'static dyn Console> {
     if !CONSOLE_REGISTERED.load(Ordering::Acquire) {
         return None;
     }
-    // Copy the place out. Never form `&CONSOLE_IMPL`.
+    // Copy the place. Never form `&CONSOLE_IMPL`.
     unsafe { CONSOLE_IMPL }
 }
 
-/// The console's interrupt line on riscv64. The node's, from
-/// `select_console`, or QEMU `virt`'s external interrupt 10
-/// (`hw/riscv/virt.c`, `VIRT_UART0_IRQ`).
+/// The console interrupt on riscv64. The node's, from `select_console`, or
+/// QEMU `virt`'s external interrupt 10 (`hw/riscv/virt.c`, `VIRT_UART0_IRQ`).
 #[cfg(target_arch = "riscv64")]
 pub(super) static CONSOLE_IRQ: AtomicU32 = AtomicU32::new(10);
 
@@ -135,9 +130,8 @@ pub fn console_irq() -> u32 {
 pub const fn console_irq() -> u32 {
     33
 }
-/// x86_64. COM1 is ISA IRQ 4. The boot hook routes it through the IOAPIC
-/// to the GSI a MADT override names (`entry/x86_64/irq.rs`, `COM1_GSI`),
-/// for RX and for the THR-empty TX interrupt.
+/// x86_64. COM1 is ISA IRQ 4. The boot hook routes it through the IOAPIC to
+/// the GSI a MADT override names, for RX and for the THR-empty TX interrupt.
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 #[inline(always)]
 pub const fn console_irq() -> u32 {
@@ -152,8 +146,8 @@ static HW_INIT_DONE: AtomicBool = AtomicBool::new(false);
 /// A second `hw::init()` is not harmless. Both back ends start by masking
 /// every UART interrupt (16550 `IER = 0`, PL011 `IMSC = 0`) and neither
 /// clears `IRQ_MODE`. After [`enable_irq`], [`can_read`] keeps polling a
-/// ring the ISR can no longer fill. Received bytes sit in the hardware FIFO
-/// and the console stops answering.
+/// ring the ISR can no longer fill. Bytes sit in the hardware FIFO and the
+/// console stops answering.
 ///
 /// That silenced the riscv64 shell. `IER` was `0x1` on entry to the second
 /// call and `0x0` after it, with `LSR.DR` set and the ring empty. The device
@@ -204,15 +198,13 @@ pub fn getc() -> u8 {
 
 /// Write `s` without taking the console lock.
 ///
-/// The panic path's writer. `kernel/src/panic.rs` uses it because a panicking
-/// hart cannot spin on a lock another hart holds. The holder may be the hart
-/// that died.
+/// The panic path's writer. A panicking hart cannot spin on a lock another
+/// hart holds. The holder may be the hart that died.
 ///
 /// Every other caller wants [`puts_locked`]. An unlocked write splices into
 /// whatever another hart is printing. CI greps this output, and a spliced
-/// line makes a passing run look like a failing one. The recovery console's
-/// prompt once landed inside `REFUSED: /fat/UHELLO.ELF`, and the row matches
-/// that as one string.
+/// line makes a passing run look failed. The recovery console's prompt once
+/// landed inside `REFUSED: /fat/UHELLO.ELF`, and the row matches that string.
 ///
 /// The panic report itself is not spliced. Before it prints, the handler
 /// parks the other CPUs and takes the console ([`console_take_for_panic`]),
@@ -220,7 +212,7 @@ pub fn getc() -> u8 {
 ///
 /// It writes through [`write_str_translated`], which does not consult
 /// [`console_register`]. No lock, no vtable, no registration. A panicking
-/// hart has to reach the wire by the most direct route there is.
+/// hart has to reach the wire on the direct path.
 pub fn puts(s: &str) {
     write_str_translated(s.as_bytes());
 }
@@ -228,15 +220,15 @@ pub fn puts(s: &str) {
 /// Write a string as one kernel line (see [`kernel_print`]).
 ///
 /// The [`puts`] every non-panic caller should use. One writer at a time, so
-/// another hart cannot splice a line mid-marker, and the line defers while
-/// ring 3 owns the console, like every other kernel writer.
+/// another hart cannot splice a line mid-marker. The line defers while ring 3
+/// owns the console, like every other kernel writer.
 pub fn puts_locked(s: &str) {
     write_locked(s.as_bytes());
 }
 
 /// [`puts_locked`] for bytes. The kernel shell's listings and echo. Straight
 /// to the wire when nobody owns the console and nothing is deferred, so a
-/// key echo is still immediate then.
+/// key echo is still immediate.
 pub fn write_locked(bytes: &[u8]) {
     mirror(bytes);
     kernel_emit(&mut |sink: &mut dyn FnMut(&[u8])| sink(bytes));
@@ -256,25 +248,24 @@ pub fn kernel_print(args: fmt::Arguments<'_>, newline: bool) {
 }
 
 /// [`kernel_print`] for a log line (`kerr!` through `kdebug!`, `kprintln!`).
-/// The same bytes on the console, and one structured record
+/// The same bytes on the console, plus one structured record
 /// ([`klog`](crate::klog)) of `level` from `module`, the Rust module the macro
 /// was written in. The record is the formatted line without its newline. A
-/// line with no newline at all (`kprint!`) is a fragment, and flagged as one.
+/// line with no newline (`kprint!`) is a fragment, and flagged as one.
 #[export_name = "azos_console_log"]
 pub fn kernel_log(level: usize, module: &'static str, args: fmt::Arguments<'_>, newline: bool) {
     print_line(args, newline, Some((level, module)));
 }
 
 fn print_line(args: fmt::Arguments<'_>, newline: bool, log: Option<(usize, &'static str)>) {
-    // Format BEFORE the console lock. The lock hold masks
-    // interrupts, and formatting inside it was the longest masked window on
-    // a hart: 9.7 us per WCET/report line under -icount (lat-trace, site
-    // `uart.rs` try_acquire..drop), longer than the timer-ISR entry, and
-    // what made a 1 ms RT waker's worst wake later than Linux's. Formatted
-    // here, the hold is a copy of at most `PREFORMAT_BYTES`. A longer line
-    // falls back to formatting inside the hold (rare, and
-    // still one line, unsplit). `console-format-in-lock` (gate canary)
-    // formats every line inside the hold.
+    // Format before the console lock. The hold masks interrupts, and
+    // formatting inside it was the longest masked window on a hart: 9.7 us
+    // per WCET/report line under -icount (lat-trace, `uart.rs`
+    // try_acquire..drop), longer than the timer-ISR entry, and what pushed a
+    // 1 ms RT waker's worst wake past Linux's. Formatted here, the hold is a
+    // copy of at most `PREFORMAT_BYTES`. A longer line falls back to
+    // formatting inside the hold (rare, and still one line, unsplit).
+    // `console-format-in-lock` (gate canary) formats every line inside the hold.
     let record = log.is_some() && crate::klog::ENABLED;
     let in_lock = cfg!(feature = "console-format-in-lock");
     if !in_lock || record {
@@ -303,7 +294,7 @@ fn print_line(args: fmt::Arguments<'_>, newline: bool, log: Option<(usize, &'sta
             PREFORMAT_OVERFLOWS.fetch_add(1, Ordering::Relaxed);
         }
     }
-    // A line past PREFORMAT_BYTES, which is rare, or `console-format-in-lock`.
+    // A line past `PREFORMAT_BYTES`, which is rare, or `console-format-in-lock`.
     // The pieces are mirrored as they come, inside the lock.
     kernel_emit(&mut |sink: &mut dyn FnMut(&[u8])| {
         let mut tee = |b: &[u8]| {
@@ -320,13 +311,13 @@ fn print_line(args: fmt::Arguments<'_>, newline: bool, log: Option<(usize, &'sta
 #[cfg(feature = "console-mirror")]
 azos_common::ro_hook! {
     /// The console mirror (Kconfig `FB_CONSOLE`): a function the kernel registers
-    /// to receive every byte the console is given, `(bytes, may_draw)`. It is
-    /// called from the writer's own context, before the wire and outside the UART
-    /// lock (a long line formatted inside the lock mirrors inside it), and never
-    /// under a halt or panic ([`console_enter_bypass`]: the panic screen owns the
-    /// display then). `may_draw` is false in an interrupt handler, with a lock
-    /// held, or from the RT band: the mirror then only records the text and leaves
-    /// the slow part (drawing) to the next writer that may.
+    /// to receive every byte the console is given, `(bytes, may_draw)`. Called
+    /// from the writer's own context, before the wire and outside the UART lock
+    /// (a long line formatted inside the lock mirrors inside it), and never
+    /// under a halt or panic ([`console_enter_bypass`]: the panic screen owns
+    /// the display then). `may_draw` is false in an interrupt handler, with a
+    /// lock held, or from the RT band. The mirror then only records the text
+    /// and leaves drawing to the next writer that may.
     static MIRROR: fn(&[u8], bool);
 }
 
@@ -339,11 +330,11 @@ pub fn set_console_mirror(f: fn(&[u8], bool)) {
 #[cfg(feature = "console-mirror")]
 azos_common::ro_hook! {
     /// The console tap: a second function that receives every byte the console
-    /// is given, next to the mirror and under the same rules (called before the
-    /// wire, never under a halt or panic), for a destination that draws nothing:
-    /// the console over a USB serial line (Kconfig `USB_CDC_CONSOLE`). It may
-    /// be called from an interrupt handler or with a lock held, so it must only
-    /// copy the bytes somewhere and return.
+    /// is given, next to the mirror and under the same rules (before the wire,
+    /// never under a halt or panic). For a destination that draws nothing: the
+    /// console over USB serial (Kconfig `USB_CDC_CONSOLE`). It may run from an
+    /// interrupt handler or with a lock held, so it only copies the bytes and
+    /// returns.
     static TEE: fn(&[u8]);
 }
 
@@ -381,7 +372,7 @@ pub const PREFORMAT_BYTES: usize = 256;
 /// Lines longer than [`PREFORMAT_BYTES`]. Those are formatted inside the lock.
 pub static PREFORMAT_OVERFLOWS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// One kernel line, formatted into a stack buffer. See [`kernel_print`].
+/// One kernel line in a stack buffer. See [`kernel_print`].
 struct PreFormatted {
     buf: [u8; PREFORMAT_BYTES],
     len: usize,
@@ -401,7 +392,6 @@ impl fmt::Write for PreFormatted {
     }
 }
 
-/// `core::fmt::Write` over one line's sink.
 struct Sink<'a>(&'a mut dyn FnMut(&[u8]));
 
 impl fmt::Write for Sink<'_> {
@@ -413,13 +403,12 @@ impl fmt::Write for Sink<'_> {
 
 /// One kernel line. `emit` produces its bytes. The protocol is
 /// [`crate::console_defer::kernel_print`]. A caller with interrupts on
-/// (task context: syscalls run with them on, interrupt handlers with them
-/// off) and no spinlock held (preemption depth 0) that finds a residual
-/// drains it as the owner, interrupts on, holding [`CONSOLE_LINE_LOCK`] the
-/// way a ring-3 owner does. The line lock is tried, never waited for.
-/// Every other caller helps with at most one chunk and defers.
-/// Under bypass (halt, panic, reboot) the line goes straight to the wire
-/// under the UART lock, and ownership is ignored.
+/// (task context; interrupt handlers have them off) and no spinlock held
+/// (preemption depth 0) that finds a residual drains it as the owner,
+/// interrupts on, holding [`CONSOLE_LINE_LOCK`] the way a ring-3 owner does.
+/// The line lock is tried, never waited for. Every other caller helps with
+/// at most one chunk and defers. Under bypass (halt, panic, reboot) the line
+/// goes straight to the wire under the UART lock, and ownership is ignored.
 fn kernel_emit(emit: &mut dyn FnMut(&mut dyn FnMut(&[u8]))) {
     // Sampled before any lock. `acquire` masks interrupts, and the line
     // lock's state lock raises the preemption depth.
@@ -431,8 +420,8 @@ fn kernel_emit(emit: &mut dyn FnMut(&mut dyn FnMut(&[u8]))) {
     );
     if BYPASS.load(Ordering::Relaxed) {
         // Wait out another CPU's panic report before taking the UART lock.
-        // Waiting inside it, at the device, makes the reporting CPU's lock
-        // tries fail, including its TX-ring flush and its trace dump.
+        // Waiting inside the lock, at the device, makes the reporting CPU's
+        // lock tries fail, including its TX-ring flush and its trace dump.
         wait_panic_owner();
         if panic_owner_is_me() {
             // A halt path that claimed the console (`[FATAL]`, an unhandled
@@ -468,9 +457,9 @@ fn kernel_emit(emit: &mut dyn FnMut(&mut dyn FnMut(&[u8]))) {
         };
         RT_LINES.fetch_add(1, Ordering::Relaxed);
         if rt == RT_CALLER_CANARY {
-            // Gate canary `rt-console-own`: the class this fixes, an RT
-            // caller putting its line out in its own time and waiting for
-            // room. The dev check must stop the kernel here.
+            // Gate canary `rt-console-own`: an RT caller putting its line out
+            // in its own time and waiting for room. The dev check stops the
+            // kernel here.
             emit(&mut |b: &[u8]| crate::console_defer::Wire::put_all(&mut wire, b));
             return;
         }
@@ -484,7 +473,7 @@ fn kernel_emit(emit: &mut dyn FnMut(&mut dyn FnMut(&[u8]))) {
         );
         return;
     }
-    // A writer that may own and holds no sleeping lock waits for the
+    // A writer that may own, and holds no sleeping lock, waits for the
     // console instead of dropping its line into a full buffer. The
     // sleeping-lock scan runs only on that slow path. Gate canary
     // `console-drop` takes the wait away, and the line appends and drops.
@@ -635,7 +624,7 @@ fn rt_console_wire_wait() {
 /// path. Splits at newlines so the CRLF translation [`putc`] does per byte
 /// still happens, without a line-status poll per byte.
 ///
-/// Generic over `?Sized` so the two callers share this logic and still get
+/// Generic over `?Sized` so the two callers share the splitter and still get
 /// the dispatch each needs. [`write_str_translated`] instantiates it at
 /// [`DirectHw`], a concrete type, so the call is static and inlines.
 /// [`console_write`] instantiates it at `dyn Console`, one indirect call per
@@ -659,8 +648,7 @@ fn write_translated<C: Console + ?Sized>(console: &C, bytes: &[u8]) {
 ///
 /// The direct path. The panic path depends on it. It goes through
 /// [`DirectHw`] and never consults [`console_register`]. No atomic load, no
-/// vtable, no registration required. `kernel/src/panic.rs` reaches here
-/// through [`puts`]. A handler that printed through a registered
+/// vtable, no registration. A handler that printed through a registered
 /// implementation would print nothing if the panic happens before
 /// registration, or inside whatever was registered. `kprint!` and
 /// `kprintln!` stay here for the same reason. They are the kernel's own
@@ -675,7 +663,7 @@ pub fn write_str_translated(bytes: &[u8]) {
 
 /// The platform UART with no TX ring in between. [`CONSOLE`]'s impl queues
 /// ring 3's bytes into the TX ring. This path must not. It is the panic,
-/// halt and reset writer, and the writer used before the TX interrupt is wired.
+/// halt, and reset writer, and the writer used before the TX interrupt is wired.
 struct DirectHw;
 
 impl Console for DirectHw {
@@ -688,14 +676,14 @@ impl Console for DirectHw {
 /// Write bytes to the device boot registered, expanding `\n` to `\r\n`.
 ///
 /// No ownership protocol. Nothing in the kernel calls it. A ring-3 console
-/// write goes through [`console_write_ring3`]. It takes no line lock and does
-/// not own the console, so a kernel line may land inside its bytes. The
-/// platform [`Console`] impls queue into the TX ring and take the UART lock
-/// themselves, so this must not be called with that lock held.
+/// write goes through [`console_write_ring3`]. This takes no line lock and
+/// does not own the console, so a kernel line may land inside its bytes.
+/// The platform [`Console`] impls queue into the TX ring and take the UART
+/// lock themselves, so do not call this with that lock held.
 ///
-/// Falls back to [`write_str_translated`] when nothing is registered, so a
-/// ring-3 write during early boot still reaches the wire. That fallback is
-/// also why a build with the registration removed prints the same bytes.
+/// Falls back to [`write_str_translated`] when nothing is registered, so an
+/// early-boot ring-3 write still reaches the wire. That fallback is also why
+/// a build with the registration removed prints the same bytes.
 pub fn console_write(bytes: &[u8]) {
     match registered_console() {
         Some(console) => write_translated(console, bytes),
@@ -709,31 +697,31 @@ pub fn console_write(bytes: &[u8]) {
 /// The caller becomes the console's owner (see [`crate::console_defer`]).
 /// It takes the UART spinlock only to flip ownership and to copy deferred
 /// kernel bytes out, never across wire time, and writes its own bytes with
-/// interrupts on. A `kprint!` or `kprintln!` from any hart or any interrupt
-/// handler that runs meanwhile finds the console owned and appends its line
+/// interrupts on. A `kprint!` or `kprintln!` from any hart, or any interrupt
+/// handler that runs meanwhile, finds the console owned and appends its line
 /// to [`DEFER`] instead of touching the UART. Those lines go on the wire
-/// after each ring-3 line, and the console comes back only when
-/// none are left, bounded by `DRAIN_BUDGET`. A residual is drained by the
-/// next kernel print, ahead of its own line, with interrupts on in task
-/// context ([`kernel_emit`]).
+/// after each ring-3 line. The console comes back only when none are left,
+/// bounded by `DRAIN_BUDGET`. A residual is drained by the next kernel
+/// print, ahead of its own line, with interrupts on in task context
+/// ([`kernel_emit`]).
 ///
-/// An ISR print cannot be excluded by a task-context lock. Only ownership
-/// that interrupt handlers defer to does. Interrupts are masked on this hart
-/// only for the lock holds: the flip, and each drain step's copy of at most
-/// `DRAIN_CHUNK` bytes. The bytes themselves go into the TX ring
-/// ([`tx_write_wait`]) and this returns once they are queued, not once they
-/// are on the wire. `console-splice-smoke`'s `[SPLICE] DONE` line reports
-/// the longest hold and the total per call.
+/// An ISR print cannot be kept out by a task-context lock. Only ownership
+/// that interrupt handlers defer to does that. Interrupts are masked on this
+/// hart only for the lock holds: the flip, and each drain step's copy of at
+/// most `DRAIN_CHUNK` bytes. The bytes themselves go into the TX ring
+/// ([`tx_write_wait`]). This returns once they are queued, not once they are
+/// on the wire. `console-splice-smoke`'s `[SPLICE] DONE` line reports the
+/// longest hold and the total per call.
 ///
-/// Ownership ends when this function returns, or at a halt
-/// ([`console_bypass_for_halt`]). No path ends a task inside a syscall from
-/// another hart. The native `SYS_KILL` family is retired and the Linux
-/// signals live in `sched/signal_state.rs`. Every kill is the task's own
-/// user-mode trap. `sys_write` copies from ring 3 before calling this, so a
-/// bad user pointer returns before ownership is taken. Anything that can end
-/// a task inside a syscall (signal delivery, a supervisor kill) has to
-/// release console ownership and `CONSOLE_LINE_LOCK` on that exit. A leaked
-/// ownership silences every kernel print.
+/// Ownership ends when this returns, or at a halt
+/// ([`console_bypass_for_halt`]). Nothing ends a task inside a syscall from
+/// another hart. The native `SYS_KILL` family is retired. Linux signals live
+/// in `sched/signal_state.rs`. Every kill is the task's own user-mode trap.
+/// `sys_write` copies from ring 3 before calling this, so a bad user pointer
+/// returns before ownership is taken. Anything that can end a task inside a
+/// syscall (signal delivery, a supervisor kill) has to release console
+/// ownership and `CONSOLE_LINE_LOCK` on that exit. A leaked ownership
+/// silences every kernel print.
 ///
 /// Two things can still splice. A line a program builds from several `write`
 /// calls (`libsys`'s `print`, then `print`, then `println`): between two
@@ -768,8 +756,8 @@ pub fn console_write_ring3(bytes: &[u8]) {
         return;
     }
     if rt != RT_CALLER_NONE {
-        // Only the gate canary `rt-console-own` gets here in the RT band:
-        // the owner path below waits for the line lock and the wire.
+        // Only the gate canary `rt-console-own` gets here in the RT band.
+        // The owner path below waits for the line lock and the wire.
         rt_console_wire_wait();
     }
     let _line = CONSOLE_LINE_LOCK.lock();
@@ -826,12 +814,12 @@ pub fn console_defer_room() -> (usize, bool) {
 ///
 /// Sized from measurements. The `ipc-census` dump's `console defer hwm=`
 /// line peaked at 3072 B over fifteen `ipc: census counters zero` boots,
-/// bursts of ISR census lines landing while a ring-3 line is out. The
-/// aarch64 `-smp 2` splice smoke overflowed 4 KiB once (4 lines dropped,
-/// owner preempted for 155 ms) and peaked at 4257 B in three runs at 8 KiB.
+/// bursts of ISR census lines while a ring-3 line is out. The aarch64
+/// `-smp 2` splice smoke overflowed 4 KiB once (4 lines dropped, owner
+/// preempted for 155 ms) and peaked at 4257 B in three runs at 8 KiB.
 /// A drop fails every gate row (`[CONSOLE] dropped` is in `QEMU_FAIL_RE`),
-/// so 8 KiB is 2.7 times the census peak and 1.9 times the stress peak. How
-/// long an owner spends draining is [`crate::console_defer::DRAIN_BUDGET`],
+/// so 8 KiB is 2.7 times the census peak and 1.9 times the stress peak.
+/// How long an owner spends draining is [`crate::console_defer::DRAIN_BUDGET`],
 /// not this size. Kconfig `CONSOLE_DEFER_BYTES` (default 8192).
 pub const DEFER_BYTES: usize = azos_limits::CONSOLE_DEFER_BYTES;
 
@@ -846,7 +834,7 @@ static DEFER: DeferCell = DeferCell(core::cell::UnsafeCell::new(
 /// [`crate::console_defer::ConsoleDefer::stranded`], published after every
 /// change of the deferred state, always under the UART lock. The idle loop
 /// tests it with one relaxed load and no lock ([`console_idle_drain`]). A
-/// stale read costs one idle pass of delay, or one drain that finds nothing.
+/// stale read costs one idle pass, or one drain that finds nothing.
 #[inline]
 pub(super) fn publish(st: &crate::console_defer::ConsoleDefer<DEFER_BYTES>) {
     azos_time::set_console_stranded(st.stranded());
@@ -860,9 +848,9 @@ pub fn console_stranded() -> bool {
 }
 
 /// Idle loop, every pass, task context, no lock held. Drain a residual that
-/// a budget-limited release left with no later writer to carry it. On a
-/// quiet system it would otherwise wait for the next print. One relaxed load
-/// when nothing is stranded.
+/// a budget-limited release left with nobody to carry it. On a quiet system
+/// it would otherwise wait for the next print. One relaxed load when nothing
+/// is stranded.
 #[inline]
 pub fn console_idle_drain() {
     let stranded = azos_time::console_stranded();
@@ -883,8 +871,8 @@ pub fn console_idle_drain() {
 }
 
 /// Set for good by a halt or a panic. Kernel output then ignores ownership
-/// and goes straight to the wire, so the last lines before a halt are not
-/// parked behind an owner that will not run again.
+/// and goes straight to the wire, so the last lines are not stuck behind an
+/// owner that will not run again.
 pub(super) static BYPASS: AtomicBool = AtomicBool::new(false);
 
 /// # Safety

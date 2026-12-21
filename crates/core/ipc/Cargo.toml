@@ -16,6 +16,8 @@ endpoint-find-then-create-canary = []
 # Gate canary (ipc-tests): an io_ring opcode this kernel does not execute
 # completes `Invalid`, not `Unsupported`.
 ioring-unknown-op-invalid-canary = []
+# Gate canary (ipc-tests `queued`): a block entry of a real-time ring owner is not asked of the block gate.
+ioring-block-gate-skipped-canary = []
 # Kconfig DRIVER_SWAP: the object table's half of the live update (`azos_mm::memobj`).
 driver-swap = ["azos_mm/driver-swap"]
 # Host canary (tests/host/topology-tests): a writable window is granted on a
@@ -94,8 +96,20 @@ ipc-delegate-dead-canary = []
 # stale handle (`a_ceiling_is_the_ceiling_of_its_call_only` goes red).
 ipc-ceiling-stale-canary = []
 # `ep_queue.rs` deadline chain: a server holding two live warrants is not
-# ambiguous (`two_live_deadline_warrants_are_ambiguous` goes red).
+# ambiguous (`two_live_deadline_warrants_bind_the_server_to_the_earliest_ceiling` goes red).
 ipc-hold-count-canary = []
+# `ep_queue.rs` deadline chain: a rescan stores its stale result over a hold that landed
+# meanwhile (`held_survives_a_stale_rescan` and `rescan_keeps_a_raced_count` go red).
+ipc-held-store-canary = []
+# `ep_queue.rs` deadline chain: a hold recounts from the records
+# (`moved_hold_outlives_late_unhold` goes red).
+ipc-hold-recount-canary = []
+# `ep_queue.rs` deadline chain: a rescan that lowers the count does not absorb the pending
+# `unhold` (`rescan_before_unhold_keeps_hold` goes red).
+ipc-hold-owed-canary = []
+# `ep_queue.rs` deadline chain: a hold word write keeps the generation, so a rescan's
+# compare-exchange takes a reused record for the one it read (`reused_record_survives_a_rescan` goes red).
+ipc-hold-gen-canary = []
 # `ep_queue.rs` kernel flags of a message (`MSG_LATE`): the answer's flags are not
 # stored with it (`a_flag_on_the_answer_reaches_the_caller_and_not_the_next_request`
 # goes red).
@@ -140,6 +154,8 @@ memobj-move-keeps-map-canary = ["azos_mm/memobj-move-keeps-map-canary"]
 memobj-share-no-narrow-canary = ["azos_mm/memobj-share-no-narrow-canary"]
 memobj-charge-stays-canary = ["azos_mm/memobj-charge-stays-canary"]
 memobj-protect-max-canary = ["azos_mm/memobj-protect-max-canary"]
+file-private-lease-ignored-canary = ["azos_mm/file-private-lease-ignored-canary"]
+file-lease-child-unshared-canary = ["azos_mm/file-lease-child-unshared-canary"]
 memobj-cow-no-break-canary = ["azos_mm/memobj-cow-no-break-canary"]
 memobj-no-kernel-map-canary = ["azos_mm/memobj-no-kernel-map-canary"]
 memobj-write-first-frame-canary = ["azos_mm/memobj-write-first-frame-canary"]
@@ -167,7 +183,7 @@ object-mapper-pin-canary = ["azos_mm/object-mapper-pin-canary"]
 swap-rmap-skip-canary = ["azos_mm/swap-rmap-skip-canary"]
 swap-building-gone-canary = ["azos_mm/swap-building-gone-canary"]
 swap-install-count-narrow-canary = ["azos_mm/swap-install-count-narrow-canary"]
-swap-cover-unchecked-canary = ["azos_mm/swap-cover-unchecked-canary"]
+shm-leaf-unchecked-canary = ["azos_mm/shm-leaf-unchecked-canary"]
 swap-ready-ignored-canary = ["azos_mm/swap-ready-ignored-canary"]
 swap-access-unchecked-canary = ["azos_mm/swap-access-unchecked-canary"]
 contig-split-shoots-at-once-canary = ["azos_mm/contig-split-shoots-at-once-canary"]
@@ -200,6 +216,7 @@ memobj-resolve-one-answer-canary = ["azos_mm/memobj-resolve-one-answer-canary"]
 quota-charge-at-resolve-canary = []
 
 [dependencies]
+azos_caps_ipc_api = { path = "../caps-ipc-api" }
 azos_abi = { workspace = true }
 azos_caps = { workspace = true }
 azos_sched = { workspace = true }

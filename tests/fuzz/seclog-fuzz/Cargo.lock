@@ -31,6 +31,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d036a3c4ab069c7b410a2ce876bd74808d2d0888a82667669f8e783a898bf1"
 
 [[package]]
+name = "azos-config"
+version = "0.1.0"
+
+[[package]]
 name = "azos_abi"
 version = "1.0.0"
 
@@ -39,11 +43,16 @@ name = "azos_common"
 version = "0.1.0"
 
 [[package]]
+name = "azos_crng"
+version = "0.1.0"
+
+[[package]]
 name = "azos_crypto"
 version = "0.1.0"
 dependencies = [
  "aes",
  "azos_common",
+ "azos_crng",
  "chacha20",
  "chacha20poly1305",
  "ctr",
@@ -54,6 +63,31 @@ dependencies = [
  "hmac",
  "poly1305",
  "sha2",
+]
+
+[[package]]
+name = "azos_decision"
+version = "0.1.0"
+dependencies = [
+ "azos_common",
+ "azos_crng",
+ "azos_limits_core",
+]
+
+[[package]]
+name = "azos_limits"
+version = "0.1.0"
+dependencies = [
+ "azos-config",
+ "azos_limits_core",
+ "sha2",
+]
+
+[[package]]
+name = "azos_limits_core"
+version = "0.1.0"
+dependencies = [
+ "azos-config",
 ]
 
 [[package]]
@@ -371,6 +405,9 @@ dependencies = [
 name = "seclog_verify"
 version = "0.1.0"
 dependencies = [
+ "azos_crypto",
+ "azos_decision",
+ "azos_limits",
  "azos_seclog",
 ]
 

@@ -1,49 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// Devices the simulation can hold. `I2C_DESIGNWARE` is the DesignWare path
-/// (`i2c_txn`, brought up by `i2c_dw`); `spacemit` is the K1 (`i2c_k1`).
+/// Devices the simulation can hold.
 pub const I2C_MAX_DEVICES: usize = 16;
 pub const I2C_BUS_COUNT:   usize = 4;
 
-/// Lock slot for `bus`, or `None` when `bus` has none.
-///
-/// `IC_TAR` is per controller: interleaved writes make one task read the
-/// other's device, and nothing reports it, so the lock is per bus. Distinct
-/// buses get distinct slots, each `< I2C_BUS_COUNT`. `None` says nothing about
-/// hardware; the window map does. Plain arithmetic, outside the MMIO `cfg`, so
-/// a host test can check the mapping.
+/// Per-bus lock slot (`IC_TAR` is per controller), or `None` past [`I2C_BUS_COUNT`].
+/// `None` is not a hardware claim. Arithmetic only, so a host test can check it.
 #[inline]
 pub fn i2c_bus_lock_slot(bus: u8) -> Option<usize> {
     let slot = bus as usize;
     if slot < I2C_BUS_COUNT { Some(slot) } else { None }
 }
 
-/// One `SpinLock` per bus ([`i2c_bus_lock_slot`]).
-///
-/// A yielding mutex is unsafe here: the lock is taken with preemption already
-/// off, and a yield would leave the next task on this hart unpreemptible until
-/// the guard drops. If that task then spins on a lock the outgoing task holds,
-/// neither progresses. The hold is one service step (FIFO-bounded, no wait on
-/// the wire). No interrupt handler takes it. `i2c_scan` must not either: it
-/// calls `i2c_detect`, which does.
+/// One [`SpinLock`] per bus. Taken with preemption off, so it must not yield (the next task on this hart would stay unpreemptible).
+/// Held for one FIFO-bounded step, not across the wire. No interrupt handler takes it, nor `i2c_scan` (`i2c_detect` does).
 pub static I2C_BUS_LOCKS: [azos_sync::SpinLock<()>; I2C_BUS_COUNT] =
     [const { azos_sync::SpinLock::new(()) }; I2C_BUS_COUNT];
 
-// Callers that must not wait queue with `i2c_submit_read` and collect with
-// `i2c_take`. `i2c_service` is one step; the simulation completes at submit.
+// Callers that must not wait queue with `i2c_submit_read` and collect with `i2c_take`. The simulation completes at submit.
 
-/// Transactions queued per bus, and completions kept (Kconfig `I2C_TXN_QUEUE_DEPTH`).
+/// Transactions queued per bus, and the completions kept.
 pub const I2C_TXN_QUEUE_DEPTH: usize = azos_limits::I2C_TXN_QUEUE_DEPTH as usize;
 
 /// RX FIFO depth when `IC_COMP_PARAM_1` encodes none. Reads in flight never exceed it.
 pub const I2C_DW_RX_FIFO_DEPTH: usize = azos_limits::I2C_DW_RX_FIFO_DEPTH as usize;
 
-/// One queue per bus ([`i2c_bus_lock_slot`]).
 pub static I2C_QUEUES: [azos_sync::SpinLock<crate::i2c_txn::I2cBus<I2C_TXN_QUEUE_DEPTH>>; I2C_BUS_COUNT] =
     [const { azos_sync::SpinLock::new(crate::i2c_txn::I2cBus::new(I2C_DW_RX_FIFO_DEPTH)) }; I2C_BUS_COUNT];
 
-/// Finished `ticket` on `bus`: bytes, success, and the finishing step's clock.
-/// `None` if it has not finished or was overwritten. Never waits.
+/// Bytes, success, and the finishing step's clock. `None` if unfinished or overwritten. Never waits.
 pub fn i2c_take(bus: u8, ticket: u32) -> Option<crate::i2c_txn::Completion> {
     let slot = i2c_bus_lock_slot(bus)?;
     I2C_QUEUES.get(slot)?.lock().take(ticket)
@@ -62,8 +47,6 @@ impl I2cDevice {
         I2cDevice { bus: 0, addr: 0, present: false, regs: [0u8; 256] }
     }
 }
-
-// In-memory devices, only when no controller driver is compiled.
 
 #[cfg(all(feature = "i2c-dw", feature = "spacemit"))]
 compile_error!("I2C: the DesignWare and the SpacemiT K1 controller drivers are one board's choice, not both");
@@ -93,14 +76,12 @@ mod sim {
         }
     }
 
-    /// One lock for every simulated bus. There is no `IC_TAR`, and `devices`
-    /// is one array across buses, so a per-bus lock would not match the data.
+    /// One lock for every simulated bus: `devices` is one array, and there is no `IC_TAR`.
     static I2C: SpinLock<I2cState> = SpinLock::new(I2cState::new());
 
     pub fn i2c_init() {
         let mut state = I2C.lock();
-        // MPU-6050 at 0x68. WHO_AM_I at 0x75. Burst at 0x3B is big-endian i16:
-        // accel (0, 0, +1g = 16384), temp raw 0 (≈36.5 °C), gyro 0.
+        // MPU-6050 at 0x68: WHO_AM_I 0x75 = 0x68; 0x3B burst is accel (0, 0, +1g = 16384), temp raw 0 (≈36.5 °C), gyro 0.
         if state.count < I2C_MAX_DEVICES {
             let i = state.count;
             state.devices[i].bus     = 0;
@@ -123,10 +104,8 @@ mod sim {
             state.devices[i].regs[0x48] = 0x00;
             state.count += 1;
         }
-        // BMP280 at 0x76, chip id 0x58. Cal 0x88.. little-endian:
-        // dig_T1=27504, dig_T2=26435, dig_T3=-1000, dig_P1=36477, dig_P2=-10685,
-        // dig_P3=3024, dig_P4=2855, dig_P5=140, dig_P6=-7, dig_P7=15500,
-        // dig_P8=-14600, dig_P9=6000. Meas: adc_t=519888 (~25 °C), adc_p=415148 (~101325 Pa).
+        // BMP280 at 0x76, id 0x58. Cal 0x88: T 27504, 26435, -1000; P 36477, -10685, 3024, 2855, 140, -7, 15500, -14600, 6000.
+        // Meas: adc_t=519888 (~25 °C), adc_p=415148 (~101325 Pa).
         if state.count < I2C_MAX_DEVICES {
             let i = state.count;
             state.devices[i].bus     = 0;
@@ -163,15 +142,12 @@ mod sim {
         }
     }
 
-    /// INA219 at bus 1 / 0x40. Registers are 16-bit, so they are not the byte
-    /// array: a read of current (0x04) must not return calibration (0x05).
-    /// 7400 mV, 1500 mA; current reads 0 until a non-zero calibration is written.
+    /// INA219 at bus 1 / 0x40. Registers are 16-bit, so current (0x04) must not return calibration (0x05).
+    /// 7400 mV, 1500 mA. Current reads 0 until a non-zero calibration is written.
     pub mod ina219_sim {
         use azos_sync::SpinLock;
 
-        /// Bus of the monitor.
         pub const BUS: u8 = 1;
-        /// Address of the monitor.
         pub const ADDR: u8 = 0x40;
         /// Bus voltage for 7400 mV: `(7400 / 4) << 3`.
         pub const BUS_VOLTAGE_RAW: u16 = (7400 / 4) << 3;
@@ -185,7 +161,6 @@ mod sim {
         /// config, shunt, bus, power, current, calibration.
         static REGS: SpinLock<[u16; 6]> = SpinLock::new([0x399F, 0, 0, 0, 0, 0]);
 
-        /// Whether `(bus, addr)` is this device.
         pub fn is(bus: u8, addr: u8) -> bool {
             bus == BUS && addr == ADDR
         }
@@ -200,7 +175,7 @@ mod sim {
             }
         }
 
-        /// One register, big-endian, two bytes.
+        /// One register, big-endian.
         pub fn read(reg: u8, buf: &mut [u8]) -> i32 {
             if buf.len() != 2 || reg as usize >= 6 { return -1; }
             let regs = REGS.lock();
@@ -253,8 +228,7 @@ mod sim {
         I2C.lock().find(bus, addr).is_some()
     }
 
-    /// Queue a read. No wire: the transfer runs here and the completion is
-    /// stamped `now`. `None` when the queue is full or `len` is out of range.
+    /// Runs the read now and stamps `now`. `None` when the queue is full or `len` is out of range.
     pub fn i2c_submit_read(bus: u8, addr: u8, reg: u8, len: usize, now: u64) -> Option<u32> {
         if len == 0 || len > crate::i2c_txn::TXN_RD_MAX {
             return None;
@@ -268,7 +242,7 @@ mod sim {
         Some(ticket)
     }
 
-    /// No step: the simulation completes at submit.
+    /// Nothing to do: the simulation completes at submit.
     pub fn i2c_service(_bus: u8, _now: u64) -> bool {
         false
     }
@@ -278,13 +252,10 @@ mod sim {
 #[cfg(not(any(feature = "i2c-dw", feature = "spacemit")))]
 pub use sim::*;
 
-/// Whether a transfer may sleep between steps. Such a bus is not served from
-/// an io_ring pass. The simulation completes at submit and does not sleep.
+/// A bus that sleeps between steps is not served from an io_ring pass. The simulation does not sleep.
 pub const fn transfer_may_sleep() -> bool {
     cfg!(any(feature = "i2c-dw", feature = "spacemit"))
 }
-
-// Numbered in attach order: the first is bus 0. `ctl` is the IP (probe, init, one step).
 
 #[cfg(any(feature = "i2c-dw", feature = "spacemit"))]
 mod board {
@@ -298,12 +269,11 @@ mod board {
         BUSES.base(bus as usize)
     }
 
-    /// Buses attached (`0..n` exist).
+    /// How many buses are attached (`0..n` exist).
     pub fn i2c_buses_attached() -> usize {
         (0..I2C_BUS_COUNT).filter(|&i| BUSES.base(i).is_some()).count()
     }
 
-    /// A controller's register window.
     pub(super) type Mmio = azos_drvkit::Window;
 
     /// Window the hardware bus mapped at `base` (a node's `reg`, or an LPSS BAR 0).
@@ -321,11 +291,8 @@ mod board {
         Refused(ctl::Refused),
     }
 
-    /// Attach the controller at `base`. Returns its bus number and what probe found.
-    ///
-    /// Probe runs before the controller is a bus, so a refusal takes no number.
-    /// `init_bus` resets the block and runs under the bus lock, or it would
-    /// abort a transfer.
+    /// Bus number and what probe found. Probe runs first, so a refusal takes no number.
+    /// `init_bus` resets the block under the bus lock, or it would abort a transfer.
     pub fn i2c_attach(base: usize, cfg: &ctl::BusConfig) -> Result<(u8, ctl::Probe), AttachError> {
         if base == 0 || (0..I2C_BUS_COUNT).any(|i| BUSES.base(i) == Some(base)) {
             return Err(AttachError::Taken);
@@ -341,16 +308,14 @@ mod board {
         Ok((bus, found))
     }
 
-    /// Queue on the caller's buffers and wait, sleeping between steps.
-    /// Preemption is off only inside a step, never across wire time. A context
-    /// that cannot sleep spins between steps. `I2C_XFER_TIMEOUT_US` fails it.
+    /// Queue on the caller's buffers and wait. Preemption is off only inside a step, never across wire time.
+    /// A context that cannot sleep spins between steps. `I2C_XFER_TIMEOUT_US` fails it.
     fn transfer(bus: u8, addr: u8, wr: &[u8], rd: &mut [u8]) -> Option<crate::i2c_txn::Completion> {
         let base = bus_base(bus)?;
         let slot = i2c_bus_lock_slot(bus)?;
         let q = I2C_QUEUES.get(slot)?;
         let ticket = loop {
-            // SAFETY: `wr` and `rd` outlive the wait below, which returns
-            // only with this ticket's completion (a timeout finishes it).
+            // SAFETY: `wr` and `rd` outlive the wait, which returns only with this ticket's completion (a timeout finishes it).
             let r = unsafe { q.lock().submit_ext(addr, wr.as_ptr(), wr.len(), rd.as_mut_ptr(), rd.len()) };
             match r {
                 Ok(t) => break t,
@@ -381,8 +346,7 @@ mod board {
 
     pub fn i2c_read(bus: u8, addr: u8, reg: u8, buf: &mut [u8]) -> i32 {
         if buf.is_empty() { return -1; }
-        // A NACK or a timeout is -1, never a short count: callers treat `n < 0`
-        // as "the buffer was not written".
+        // A NACK or a timeout is -1, never a short count: callers treat `n < 0` as "the buffer was not written".
         let n = buf.len();
         match transfer(bus, addr, &[reg], buf) {
             Some(c) if c.ok => n as i32,
@@ -405,7 +369,6 @@ mod board {
         static SERVICE_KICK: fn();
     }
 
-    /// What a submit calls so its transaction is serviced.
     pub fn set_service_kick(f: fn()) {
         SERVICE_KICK.set(f);
     }
@@ -416,8 +379,7 @@ mod board {
         }
     }
 
-    /// Queue a read. Never waits. `None` when the queue refuses. `_now` matches
-    /// the simulation, which completes at submit.
+    /// Never waits. `None` when the queue refuses. `_now` matches the simulation, which completes at submit.
     pub fn i2c_submit_read(bus: u8, addr: u8, reg: u8, len: usize, _now: u64) -> Option<u32> {
         bus_base(bus)?;
         let slot = i2c_bus_lock_slot(bus)?;
@@ -433,8 +395,7 @@ mod board {
         step(base, slot)
     }
 
-    /// One step under the bus lock and the queue lock: the only preemption-off
-    /// window. True while the bus still has work.
+    /// One step under the bus lock and the queue lock: the only preemption-off window. True while work remains.
     fn step(base: usize, slot: usize) -> bool {
         let (Some(m), Some(q)) = (I2C_BUS_LOCKS.get(slot), I2C_QUEUES.get(slot)) else { return false };
         let _bus_guard = m.lock();
@@ -455,8 +416,6 @@ pub use ctl::{BusConfig, Probe, Refused};
 #[cfg(feature = "i2c-dw")]
 pub use ctl::i2c_lpss_release;
 
-// DesignWare: bring-up in `i2c_dw`, transfers in `i2c_txn`.
-
 #[cfg(feature = "i2c-dw")]
 mod ctl {
     use super::board::{regs, Mmio};
@@ -475,8 +434,7 @@ mod ctl {
         i2c_dw::init_master(m, cfg, I2C_DW_RX_FIFO_DEPTH)
     }
 
-    /// Release an LPSS function at `base` after `CAPS` names an I2C.
-    /// `Err(type)`: another LPSS type, left untouched.
+    /// Release an LPSS function at `base` after `CAPS` names an I2C. `Err(type)`: another type, left untouched.
     pub fn i2c_lpss_release(base: usize) -> Result<(), u32> {
         i2c_dw::lpss_release(&regs(base))
     }
@@ -502,8 +460,7 @@ mod ctl {
 
     }
 
-// K1 TWSI (`i2c_k1`), one engine per bus. Clock and reset are the firmware's:
-// a controller it left gated never goes idle and fails by timeout.
+// A controller the firmware left gated never goes idle and fails by timeout.
 
 #[cfg(feature = "spacemit")]
 mod ctl {
@@ -541,8 +498,7 @@ mod ctl {
         }
     }
 
-    /// One K1 step. `I2cBus::is_idle` is the DesignWare engine's flag, so the
-    /// master's own idle counts too.
+    /// `I2cBus::is_idle` is the DesignWare engine's flag, so the master's own idle counts too.
     pub(super) fn step(
         m: &Mmio,
         slot: usize,

@@ -120,7 +120,7 @@ pub fn mmio_resolve(handle: u64, access: u64) -> Result<(u32, (u64, u64), bool),
 
 /// After the capability check. `None` if ring 3 may no longer map it. [`mmio_unclaim`] if the map is not made.
 pub fn mmio_claim(handle: u32) -> Option<(u64, u64)> {
-    hwbus::claim_user_window(handle)
+    hwbus::claim_user_window_by(handle, azos_sched::current_proc_tid())
 }
 
 pub fn mmio_unclaim(handle: u32) {

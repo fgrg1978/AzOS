@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `std::fs` over the node ops of `azos_stdrt::fs`: paths are made absolute
-//! against the working directory and opened beneath the task's root `Cap<Dir>`,
-//! so a program reaches only what its row grants.
-//!
-//! What the native ops cannot do is `Unsupported`, never a fake success: a file
-//! handle has read, write, seek and fsync, but no stat (its size, type and times
-//! are the stat of a name, and the name it was opened by may by then be another
-//! file), no truncate, no times and no lock; there are no links, modes or owners;
-//! `create_new` cannot be honoured because the native open cannot refuse an
-//! existing file.
+//! `std::fs` over the node ops of `azos_stdrt::fs`: paths are made absolute against the working directory and opened beneath the task's root `Cap<Dir>`, so a program reaches only what its row grants.
+//! What the native ops cannot do is `Unsupported`, never a fake success. A file handle has read, write, seek and fsync, but no stat (its size, type and times are the stat of a name, and the name it was opened by may by then be another file), no truncate, no times and no lock. There are no links, modes or owners. `create_new` cannot be honoured because the native open cannot refuse an existing file.
 
 use azos_stdrt::fspure::{self, OpenError};
 use azos_stdrt::fs as nfs;

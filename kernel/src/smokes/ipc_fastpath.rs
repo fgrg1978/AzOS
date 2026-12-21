@@ -1,45 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The IPC fast path (Kconfig IPC_FASTPATH, Chain E stage a), every ISA.
-//! Kernel tasks make the calls through `azos_syscall::fastpath::entry`, the
-//! function each ISA's trap entry calls, over a register file of their own,
-//! and fall back to `syscall_dispatch_out` as the entries do.
-//!
-//! * `ipc_fastpath_taken_when_parked`: a client and its server on one hart
-//!   exchange `ROUNDS` calls; every answer is right, and the per-task hit
-//!   counters show the calls and the replies went through the fast path (all
-//!   at least half of them: the fast path may decline any one call, because
-//!   a tick that lands in a hand-off's enqueue arm leaves the peer runnable, not
-//!   parked, and the ordinary path then answers it). The server's first call is
-//!   taken by its ordinary accept, from the deposit.
-//!   Canary `canary=ipc-force-slow`: the fast path is off for the boot, the
-//!   answers are still right, the counters do not move: `not ok`.
-//! * `ipc_fastpath_switches_directly_beside_a_reservation`: the same exchange
-//!   beside a blocked task holding a reservation on that hart switches directly
-//!   (canary `canary=ipc-direct-resv` refuses it).
-//! * `ipc_fastpath_not_taken_when_calls_queued`: two callers call a server
-//!   that is asleep, not in its accept (not parked: the calls queue), and
-//!   its reply finds the second call queued (the fast reply would jump it):
-//!   every answer is right and no counter moves. With the fast path compiled
-//!   out (no IPC_FASTPATH) both are Ok at once.
-//! * `ipc_resolve_cache_follows_revoke_and_reown` (Kconfig
-//!   IPC_RESOLVE_CACHE): a destination the resolve cache holds follows its
-//!   endpoint to a new owner, and a call through a revoked capability is
-//!   refused after a cached hit; on either path (see its section below).
-//! * Resume points (Kconfig IPC_FASTPATH_RESUME, Chain E commit 9; see their
-//!   section below): `ipc_fastpath_resumes_at_the_point` (the fast path's
-//!   claim finishes a parked peer's syscall and starts it at its resume
-//!   point, both ways), and three ways a task parked with a point is woken
-//!   by something else and resumes where it blocked, its point spent:
-//!   `ipc_fastpath_resume_point_kill` (a server killed),
-//!   `ipc_fastpath_resume_point_drain` (a caller completed PeerDied by its
-//!   server's death), `ipc_fastpath_resume_point_ordinary_call` (a server
-//!   woken by an ordinary call).
-//! * The wait graph's call edge (see its section below):
-//!   `ipc_fastpath_boosting_call_is_slow_and_boosts` (a call that must boost
-//!   its server keeps the ordinary path, and boosts),
-//!   `ipc_fastpath_call_edge_is_in_the_graph` (a fast-blocked caller's edge
-//!   is the one a deadlock walk follows).
+//! IPC fast path (Kconfig `IPC_FASTPATH`) on every ISA.
+//! Kernel tasks call `azos_syscall::fastpath::entry`, as each ISA's trap entry does,
+//! over their own register file, and fall back to `syscall_dispatch_out`.
+//! `ipc_fastpath_taken_when_parked` requires all `ROUNDS` answers to be correct.
+//! On one hart, at least `ROUNDS / 2` calls and `ROUNDS / 2` replies must take the fast path.
+//! A tick in a hand-off's enqueue can leave the peer runnable, so the ordinary path answers that call.
+//! The server's first call is its ordinary accept, from the deposit.
+//! Canary `canary=ipc-force-slow`: the fast path is off for the boot, answers stay right,
+//! and the counters do not move: `not ok`.
+//! `ipc_fastpath_switches_directly_beside_a_reservation`: the same exchange beside a blocked
+//! task holding a reservation on that hart switches directly. Canary `canary=ipc-direct-resv` refuses it.
+//! `ipc_fastpath_not_taken_when_calls_queued`: two callers call a server that is asleep, not
+//! in its accept, so the calls queue and a fast reply would jump the second call.
+//! Answers stay right and no counter moves. With `IPC_FASTPATH` compiled out, both are Ok at once.
+//! `ipc_resolve_cache_follows_revoke_and_reown` (Kconfig `IPC_RESOLVE_CACHE`): a cached
+//! destination follows its endpoint to a new owner, and a call through a revoked capability
+//! is refused after a cached hit, on either path.
+//! Resume points (Kconfig `IPC_FASTPATH_RESUME`): `ipc_fastpath_resumes_at_the_point` finishes
+//! a parked peer's syscall at its resume point, both ways. A task parked with a point that
+//! something else wakes resumes where it blocked and spends that point: a killed server,
+//! a caller woken with PeerDied when its server dies, or a server woken by an ordinary call.
+//! `ipc_fastpath_boosting_call_is_slow_and_boosts`: a call that must boost its server stays
+//! on the ordinary path and boosts. `ipc_fastpath_call_edge_is_in_the_graph`: a fast-blocked
+//! caller's edge is the one a deadlock walk follows.
 
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 
@@ -49,12 +33,10 @@ use azos_syscall::fastpath::{self, FastResume, IpcRegs};
 use azos_syscall::SyscallOut;
 
 const PRIO: u32 = 12;
-/// Exchanges in the first test.
+/// Number of client round trips in `hit_rounds`.
 const ROUNDS: u64 = 16;
 
-/// `a0..a6` of a kernel task's call, and whether the call leaves a resume
-/// point (the trampoline below, through these registers: see "Resume
-/// points").
+/// Arguments `a0` through `a6` for a kernel task's call, plus whether the call leaves a resume point.
 #[repr(C)]
 struct Regs([u64; 7], bool);
 
@@ -72,8 +54,7 @@ impl IpcRegs for Regs {
         }
         FastResume { sp: self as *const Regs as usize, pc }
     }
-    /// The trampoline, while the boot leaves resume points (not under the
-    /// runtime canary `ipc-resume-off`).
+    /// Trampoline address while the boot leaves resume points, or 0 under runtime canary `ipc-resume-off`.
     fn resume_pc() -> usize {
         if fastpath::resume_stub() == 0 {
             return 0;
@@ -91,13 +72,13 @@ impl IpcRegs for Regs {
     }
 }
 
-/// `num` with arguments `a`, as a trap entry makes it: the fast path when it
-/// takes the call, the ordinary dispatch otherwise. `(a0, a0..a6)`.
+/// `num` with arguments `a`, as a trap entry makes the call.
+/// The fast path runs when it takes the call, and ordinary dispatch otherwise. Returns `(a0, a0..a6)`.
 pub(crate) fn call(num: u64, a: [u64; 6]) -> (i64, [u64; 7]) {
     call_regs(num, a, false)
 }
 
-/// [`call`], leaving a resume point when `point`.
+/// Like [`call`], but leaves a resume point when `point` is set.
 fn call_regs(num: u64, a: [u64; 6], point: bool) -> (i64, [u64; 7]) {
     let mut r = Regs([a[0], a[1], a[2], a[3], a[4], a[5], 0], point);
     if fastpath::wants(num) {
@@ -116,8 +97,7 @@ fn call_regs(num: u64, a: [u64; 6], point: bool) -> (i64, [u64; 7]) {
     (rc, r.0)
 }
 
-/// Until the server `tid` is parked in its accept: only a call that finds it
-/// there deposits on the fast path, which these tests count.
+/// Waits until server `tid` is parked in its accept. Only that state deposits on the fast path these tests count.
 fn until_parked(tid: u32) {
     crate::ktest::until(|| {
         azos_sched::idx_for_tid(tid)
@@ -129,19 +109,17 @@ fn my_slot() -> usize {
     azos_sched::current_task_slot().map_or(usize::MAX, |(i, _)| i)
 }
 
-/// Endpoint `name` as its client (WRITE), as a raw handle.
+/// Returns endpoint `name` as a client handle with WRITE permission.
 fn client_cap(name: &[u8]) -> Option<u64> {
     let me = azos_sched::current_task_tid();
     azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::WRITE, name).map(|c| c.raw().0 as u64)
 }
 
-/// Claim endpoint `name` as its server (READ).
+/// Claims endpoint `name` for this task as the server, with READ permission.
 fn serve(name: &[u8]) -> bool {
     let me = azos_sched::current_task_tid();
     azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::READ, name).is_some()
 }
-
-// ── Taken ───────────────────────────────────────────────────────────────────
 
 struct Hit {
     ep: &'static [u8],
@@ -187,8 +165,7 @@ fn hit_server(n: usize) {
     let before = fastpath::hits_of(my_slot()).1;
     s.srv_tid.store(azos_sched::current_task_tid(), Ordering::Release);
     s.ready.store(true, Ordering::Release);
-    // The first call through the ordinary accept (parked in it, the fast
-    // call deposits), every next one through the fast reply-and-accept.
+    // The server parks in ordinary accept, then uses reply-and-accept until its final reply.
     let (mut h, mut r) = call(SYS_IPC_ACCEPT, [0; 6]);
     for _ in 1..ROUNDS {
         if h < 0 {
@@ -264,8 +241,7 @@ static RESV_DONE: AtomicBool = AtomicBool::new(false);
 static RESV_GONE: AtomicBool = AtomicBool::new(false);
 static RESV_TID: AtomicU32 = AtomicU32::new(0);
 
-/// Stays blocked beside the pair: a runnable task would refuse the hand-off
-/// as `Queued`, legitimately.
+/// Stays blocked beside the pair. A runnable task would refuse the hand-off as `Queued`, legitimately.
 fn resv_holder(_: usize) {
     RESV_TID.store(azos_sched::current_task_tid(), Ordering::Release);
     RESV_READY.store(true, Ordering::Release);
@@ -325,7 +301,6 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── Not taken ───────────────────────────────────────────────────────────────
 
 const Q_EP: &[u8] = b"fp.queued";
 static Q_READY: AtomicBool = AtomicBool::new(false);
@@ -398,19 +373,11 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── The resolve cache ───────────────────────────────────────────────────────
-//
-// `ipc_resolve_cache_follows_revoke_and_reown` (Kconfig IPC_RESOLVE_CACHE,
-// Chain E commit 5): a client calls server A twice (a miss that keeps the
-// destination, then a hit); A answers a stop word, hands its endpoint on as
-// a supervised driver's exit does (`endpoint_orphan_all`) and ends; server B
-// claims it, and the client's next calls, through the same capability and
-// the destination the cache still holds for A, must reach B. Then, after a
-// cached hit to B, the client's capability is revoked and its call must be
-// refused. Behaviour only, so it holds on the ordinary path as well
-// (`canary=ipc-force-slow`): the resolve cache serves the call arm too. Host tests in `azos_ipc::endpoint` (keying, every miss, the
-// canaries) and `syscall-tests` (`cap_denial_record`: the refusal is
-// recorded once).
+// The client calls server A twice: a miss that stores the destination, then a hit.
+// A answers the stop word, orphans the endpoint as a supervised driver's exit does, and ends.
+// Server B claims it. Later calls on the same capability, and on the destination still cached
+// for A, must reach B. After a cached hit, revoking the capability must refuse the next call.
+// Canary `canary=ipc-force-slow` leaves the fast path off. The resolve cache still serves the call arm.
 
 const RC_EP: &[u8] = b"fp.rcache";
 /// The word that ends a server: answered with itself.
@@ -469,12 +436,12 @@ fn rc_server_b(_: usize) {
     RC_B_GONE.store(true, Ordering::Release);
 }
 
-/// `w` to `cap` answered `w + add`?
+/// True when both calls to `cap` are answered with the word plus `add`.
 fn rc_calls(cap: u64, base: u64, add: u64) -> bool {
     (0..2).all(|k| call(SYS_IPC_CALL, [cap, 0, base + k, 0, 0, 0]).0 == (base + k + add) as i64)
 }
 
-/// The client's steps; `Err(k)` names the one that failed.
+/// Runs the client's steps. `Err(k)` is the step that failed.
 fn rc_steps() -> Result<(), usize> {
     use azos_ipc::endpoint::resolve_cache;
     let cap = client_cap(RC_EP).ok_or(1usize)?;
@@ -533,54 +500,35 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── Resume points ───────────────────────────────────────────────────────────
-//
-// Kconfig IPC_FASTPATH_RESUME (Chain E commit 9; `azos_syscall::fastpath`,
-// "Resume points"). A kernel task's call through `call_regs(.., true)` leaves
-// a resume point in its own `Regs`: the claim that takes it writes the call's
-// result there and starts the task at `ipc_ktest_resume_tramp` (below), on a
-// stack under those `Regs`, which calls `ipc_ktest_resumed`; that finishes
-// what the task's call would have returned to with the continuation it named
-// (`rcall`), and ends the task. Resumed where it blocked instead, the call
-// returns and `rcall` runs the same continuation. The continuation is told
-// which way it came (`at`), and each test reads it and whether the task's
-// point was spent (`ipc_fast_resume_held`).
-//
-// * `ipc_fastpath_resumes_at_the_point`: a server parked in its accept and a
-//   caller exchange two calls on one hart: the caller's first call leaves a
-//   point, the server's fast reply finishes it there; the server's reply
-//   and accept leaves one, the caller's second (fast) call finishes it there.
-//   Canaries `canary=ipc-resume-off` (no point is left) and
-//   `canary=ipc-force-slow`: every answer right, nothing started at a point.
-//   The fast path may decline a call (see `ipc_fastpath_taken_when_parked`), so
-//   a pair that missed a point is run again, on an endpoint of its own, a few
-//   times; a wrong answer ends the test at once.
-// * `ipc_fastpath_resume_point_kill`: a server parked with a point is
-//   killed (`task_stop`, forced): it resumes where it blocked, its point
-//   spent, and its call ends.
-// * `ipc_fastpath_resume_point_drain`: a caller parked with a point, whose
-//   server ends without answering: the drain wakes it, it resumes where it
-//   blocked, its point spent, and its call returns PeerDied.
-// * `ipc_fastpath_resume_point_ordinary_call`: a server parked with a point
-//   is woken by an ordinary call (the arm's own code, not the fast path): it
-//   resumes where it blocked, its point spent, and its accept returns that
-//   call.
-//
-// Canary `canary=ipc-resume-stale` (a task resumed where it blocked keeps its
-// point) turns the last three red; `ipc-resume-off` and `ipc-force-slow` turn
-// them red too (no task is parked with a point: the precondition fails).
+// When a fast hand-off leaves a resume point, its saved stack pointer refers to the task's `Regs`.
+// The claim writes the result there and starts the task at `ipc_ktest_resume_tramp`,
+// on a stack under those `Regs`. `ipc_ktest_resumed` runs the `rcall` continuation and exits.
+// Resumed where it blocked, the call returns and `rcall` runs that same continuation.
+// `at` says which way it ran, and the test reads `ipc_fast_resume_held` for a spent point.
+// `ipc_fastpath_resumes_at_the_point`: the caller's first call leaves a point and the server's
+// fast reply finishes it. The server's reply-and-accept leaves one, and the caller's second call finishes it.
+// Canary `canary=ipc-resume-off` leaves no point, and `canary=ipc-force-slow` skips the fast path.
+// Answers stay right and nothing starts at a point.
+// The fast path may decline a call, so a missed point is retried a few times on the pair's own endpoint.
+// A wrong answer fails the test at once.
+// `ipc_fastpath_resume_point_kill`: a server parked with a point is force-stopped and resumes where it blocked,
+// its point spent, and its call ends.
+// In `ipc_fastpath_resume_point_drain`, the server exits without answering. The caller resumes
+// where it blocked, has spent its resume point, and receives PeerDied.
+// `ipc_fastpath_resume_point_ordinary_call`: the arm's own code, not the fast path, wakes a server parked
+// with a point. It resumes where it blocked, its point spent, and its accept returns that call.
+// Canary `canary=ipc-resume-stale` keeps the point when a task resumes where it blocked.
+// That turns the kill, drain, and ordinary-call tests red.
+// `ipc-resume-off` and `ipc-force-slow` turn those three red: no task parks with a point, so the precondition fails.
 
-/// What a task does once its call returns: `(arg, a0, a0..a6, at its
-/// resume point)`.
+/// Continuation once a call returns: argument, `a0`, `a0` through `a6`, and whether it resumed at the point.
 type Cont = fn(usize, i64, [u64; 7], bool);
 
-/// Per task slot: the continuation of the task's pending `rcall`, and its
-/// argument.
+/// Per task slot, the continuation for that task's pending `rcall` and its argument.
 static CONT: [AtomicUsize; azos_limits::MAX_TASKS] = [const { AtomicUsize::new(0) }; azos_limits::MAX_TASKS];
 static CONT_ARG: [AtomicUsize; azos_limits::MAX_TASKS] = [const { AtomicUsize::new(0) }; azos_limits::MAX_TASKS];
 
-/// `num` with arguments `a`, leaving a resume point: `cont(arg, ..)` runs
-/// with the result whichever way the call ends.
+/// Calls `num` with `a` and leaves a resume point. `cont` runs with the result whichever way the call ends.
 fn rcall(num: u64, a: [u64; 6], cont: Cont, arg: usize) {
     let slot = my_slot();
     if let (Some(c), Some(x)) = (CONT.get(slot), CONT_ARG.get(slot)) {
@@ -591,8 +539,8 @@ fn rcall(num: u64, a: [u64; 6], cont: Cont, arg: usize) {
     cont(arg, rc, r, false);
 }
 
-// The trampoline a resume point starts at: `sp` is the call's `Regs`, which
-// becomes the argument; the stack goes on below them, 16-aligned.
+// A resume point starts here: `sp` is the call's `Regs` and becomes the argument.
+// The stack continues below those registers, 16-byte aligned.
 #[cfg(target_arch = "riscv64")]
 core::arch::global_asm!(
     ".global ipc_ktest_resume_tramp",
@@ -631,10 +579,10 @@ unsafe extern "C" {
     fn ipc_ktest_resume_tramp();
 }
 
-/// A kernel task started at its resume point: what its call's return would
-/// have led to. The step the switch's own return makes (a Zombie to reap),
-/// interrupts on as the call's hand-off leaves them, then the continuation,
-/// then the end of the task (its frames above are abandoned).
+/// A task started at its resume point runs what its call's return would have reached.
+/// It reaps the zombie the switch would and turns interrupts on as the hand-off left them.
+/// It then runs the continuation and exits.
+/// Frames above this stack are abandoned.
 #[unsafe(no_mangle)]
 extern "C" fn ipc_ktest_resumed(regs: *const Regs) -> ! {
     azos_sched::scheduler::azos_ipc_fast_resumed();
@@ -656,12 +604,11 @@ extern "C" fn ipc_ktest_resumed(regs: *const Regs) -> ! {
     azos_sched::task_exit()
 }
 
-/// Does the task in slot `slot` hold a resume point?
+/// Whether the task in `slot` still holds a resume point.
 fn held(slot: usize) -> bool {
     azos_sched::scheduler::ipc_fast_resume_held(slot)
 }
 
-// ── Taken at the point ──────────────────────────────────────────────────────
 
 const RP_EPS: [&[u8]; 4] = [b"fp.resume0", b"fp.resume1", b"fp.resume2", b"fp.resume3"];
 static RP_TRY: AtomicUsize = AtomicUsize::new(0);
@@ -702,18 +649,15 @@ fn rp_server_next(_: usize, h: i64, r: [u64; 7], at: bool) {
     }
     RP_SRV_WORD.store(r[2] as usize, Ordering::Release);
     if h >= 0 {
-        // An ordinary reply: the caller, parked without a point, resumes
-        // where it blocked.
+        // An ordinary reply: the caller parked without a point and resumes where it blocked.
         call(SYS_IPC_REPLY, [h as u64, 0, r[2] + 1, 0, 0, 0]);
     }
     RP_SRV_DONE.store(true, Ordering::Release);
 }
 
-/// Until the server is parked in its accept, as the fast path reads it
-/// (`ipc_fast_parked`): a call that finds it not parked yet queues, leaves no
-/// point, and reads as a missed resume. How long that takes is the host's to
-/// decide, so the bound only catches a server that never parks, with a verdict
-/// of its own.
+/// Waits until the server is parked in accept, as `ipc_fast_parked` reads it.
+/// A call that arrives earlier queues, leaves no point, and looks like a missed resume.
+/// Reports a timeout if the client does not observe the server parked within the wait bound.
 fn rp_server_parks() -> bool {
     let (slot, tid) = (RP_SRV_SLOT.load(Ordering::Acquire), RP_SRV_TID.load(Ordering::Acquire));
     let parked = crate::ktest::until(|| {
@@ -758,8 +702,14 @@ fn rp_client_next(_: usize, rc: i64, _: [u64; 7], at: bool) {
 
 azos_ktest::ktest_late! {
     fn ipc_fastpath_resumes_at_the_point() {
+        if azos_sync::qsbr::ON && azos_limits::NOHZ_FULL {
+            if fastpath::RESUME || fastpath::resume_stub() != 0 {
+                return Err("a tickless CPU could resume past its QSBR user boundary");
+            }
+            return Ok(());
+        }
         if !fastpath::RESUME {
-            return azos_ktest::skip!("no resume points in this configuration (IPC_FASTPATH_RESUME off, or RCU_NOCBS_CPUS)");
+            return azos_ktest::skip!("no resume points in this configuration");
         }
         for attempt in 0..RP_EPS.len() {
             RP_TRY.store(attempt, Ordering::Release);
@@ -793,7 +743,6 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── Woken by something else ─────────────────────────────────────────────────
 
 /// One scenario's state (`PK[k]`, `k` the task argument).
 struct Pk {
@@ -803,15 +752,12 @@ struct Pk {
     cli_slot: AtomicUsize,
     cli_done: AtomicBool,
     cli_rc: AtomicI64,
-    /// DRAIN: the caller held a resume point when its server ended, and
-    /// the server is ending.
+    /// DRAIN: the caller held a point when its server ended, and the server is ending.
     pre: AtomicBool,
-    /// The server parked with its point: the next thing that wakes it is the
-    /// scenario's. Before this a call is one more try to get it there.
+    /// Set once the server is parked with its point. Until then, a call is another try to get it there.
     armed: AtomicBool,
     srv_done: AtomicBool,
-    /// The parked side's call returned, where (`at`), with what, and
-    /// whether its point was still held then.
+    /// The parked side's call returned: where (`at`), with what, and whether its point was still held.
     done: AtomicBool,
     at: AtomicBool,
     rc: AtomicI64,
@@ -840,15 +786,15 @@ static PK: [Pk; 3] = [const {
     }
 }; 3];
 
-/// The scenarios, `PK`'s index.
-/// Exchanges a scenario gets to see its server parked with a point.
+/// `KILL`, `DRAIN`, and `ORDINARY` are indexes into `PK`.
+/// How many exchanges a scenario gets to see its server parked with a point.
 const PK_TRIES: usize = 4;
 const KILL: usize = 0;
 const DRAIN: usize = 1;
 const ORDINARY: usize = 2;
 const PK_EP: [&[u8]; 3] = [b"fp.rp.kill", b"fp.rp.drain", b"fp.rp.call"];
 
-/// The parked side's continuation: where it came back, and its point.
+/// Records where the parked side returned, and whether its resume point was still held.
 fn pk_back(k: usize, rc: i64, r: [u64; 7], at: bool) {
     let p = &PK[k];
     if k != DRAIN && rc >= 0 && !p.armed.load(Ordering::Acquire) {
@@ -865,8 +811,7 @@ fn pk_back(k: usize, rc: i64, r: [u64; 7], at: bool) {
     p.done.store(true, Ordering::Release);
 }
 
-/// KILL and ORDINARY: a server that answers one call and parks for the
-/// next with a point. DRAIN: a server that takes one call and ends.
+/// KILL and ORDINARY answer one call and park for the next with a point. DRAIN takes one call and ends.
 fn pk_server(k: usize) {
     let p = &PK[k];
     if !serve(PK_EP[k]) {
@@ -882,8 +827,8 @@ fn pk_server(k: usize) {
         return;
     }
     if k == DRAIN {
-        // Until the caller is parked with its point, then end unanswered.
-        // Its call is here, so blocked is blocked in that call: the verdict, at once.
+        // Wait until the caller is parked with its point, then end unanswered.
+        // Its call is already here, so blocked means blocked in that call, and the verdict is immediate.
         let slot = p.cli_slot.load(Ordering::Acquire);
         crate::ktest::until(|| held(slot) || azos_sched::scheduler::ipc_fast_blocked(slot));
         p.pre.store(held(slot), Ordering::Release);
@@ -893,7 +838,7 @@ fn pk_server(k: usize) {
     rcall(SYS_IPC_REPLY_ACCEPT, [h as u64, 0, r[2] + 1, 0, 0, 0], pk_back, k);
 }
 
-/// The first caller: one call, leaving a point only for DRAIN.
+/// First caller. It leaves a resume point only in the DRAIN scenario.
 fn pk_client(k: usize) {
     let p = &PK[k];
     p.cli_slot.store(my_slot(), Ordering::Release);
@@ -901,7 +846,6 @@ fn pk_client(k: usize) {
         p.cli_done.store(true, Ordering::Release);
         return;
     };
-    // Let the server park in its accept.
     let (slot, tid) = (p.srv_slot.load(Ordering::Acquire), p.srv_tid.load(Ordering::Acquire));
     crate::ktest::until(|| {
         azos_sched::scheduler::ipc_fast_parked(slot, tid, azos_sched::WaitReason::FastIpcServer(tid))
@@ -914,7 +858,7 @@ fn pk_client(k: usize) {
     p.cli_done.store(true, Ordering::Release);
 }
 
-/// ORDINARY's second caller: the arm's own code, not the fast path.
+/// Second caller for ORDINARY. It uses the syscall path, not the fast path.
 fn pk_ordinary_client(k: usize) {
     let p = &PK[k];
     let Some(cap) = client_cap(PK_EP[k]) else {
@@ -927,7 +871,7 @@ fn pk_ordinary_client(k: usize) {
     p.cli_rc.store(rc, Ordering::Release);
 }
 
-/// Start scenario `k` up to its parked side holding a point.
+/// Starts the pair. For DRAIN the server checks the caller's point, otherwise this waits for the server's point.
 fn pk_park(k: usize) -> Result<(), &'static str> {
     let p = &PK[k];
     azos_sched::task_create_affinity("fp-pk-srv", pk_server, k, PRIO, 0);
@@ -941,8 +885,7 @@ fn pk_park(k: usize) -> Result<(), &'static str> {
         if p.cli_rc.load(Ordering::Acquire) != 0x801 {
             return Err("the call came back with a wrong answer");
         }
-        // The server parks as it answers. Its point is written before it reads
-        // as parked, so parked without one is known at once.
+        // The point is written before the server reads as parked, so a park without one is known at once.
         let (slot, tid) = (p.srv_slot.load(Ordering::Acquire), p.srv_tid.load(Ordering::Acquire));
         crate::ktest::until(|| {
             held(slot) || azos_sched::scheduler::ipc_fast_parked(slot, tid, azos_sched::WaitReason::FastIpcServer(tid))
@@ -951,15 +894,14 @@ fn pk_park(k: usize) -> Result<(), &'static str> {
             p.armed.store(true, Ordering::Release);
             return Ok(());
         }
-        // The fast path declined that reply (see `ipc_fastpath_taken_when_parked`):
-        // the server sleeps in its ordinary accept. One more exchange.
+        // A declined fast reply leaves the server in ordinary accept for the next attempt.
         p.cli_done.store(false, Ordering::Release);
         p.cli_rc.store(NOT_YET, Ordering::Release);
     }
     Err("the server never parked with a resume point")
 }
 
-/// The parked side came back where it blocked, its point spent.
+/// Checks that the parked side resumed where it blocked and that its point was spent.
 fn pk_back_where_it_blocked(k: usize) -> Result<(), &'static str> {
     let p = &PK[k];
     crate::ktest::wait("the parked task never came back", || p.done.load(Ordering::Acquire))?;
@@ -975,7 +917,7 @@ fn pk_back_where_it_blocked(k: usize) -> Result<(), &'static str> {
 azos_ktest::ktest_late! {
     fn ipc_fastpath_resume_point_kill() {
         if !fastpath::RESUME {
-            return azos_ktest::skip!("no resume points in this configuration (IPC_FASTPATH_RESUME off, or RCU_NOCBS_CPUS)");
+            return azos_ktest::skip!("no resume points in this configuration");
         }
         pk_park(KILL)?;
         let p = &PK[KILL];
@@ -993,7 +935,7 @@ azos_ktest::ktest_late! {
 azos_ktest::ktest_late! {
     fn ipc_fastpath_resume_point_drain() {
         if !fastpath::RESUME {
-            return azos_ktest::skip!("no resume points in this configuration (IPC_FASTPATH_RESUME off, or RCU_NOCBS_CPUS)");
+            return azos_ktest::skip!("no resume points in this configuration");
         }
         pk_park(DRAIN)?;
         crate::ktest::wait("the server never ended", || PK[DRAIN].srv_done.load(Ordering::Acquire))?;
@@ -1011,7 +953,7 @@ azos_ktest::ktest_late! {
 azos_ktest::ktest_late! {
     fn ipc_fastpath_resume_point_ordinary_call() {
         if !fastpath::RESUME {
-            return azos_ktest::skip!("no resume points in this configuration (IPC_FASTPATH_RESUME off, or RCU_NOCBS_CPUS)");
+            return azos_ktest::skip!("no resume points in this configuration");
         }
         pk_park(ORDINARY)?;
         let p = &PK[ORDINARY];
@@ -1029,33 +971,24 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── The wait graph's call edge ──────────────────────────────────────────────
-//
-// A call lends its priority through a wait-graph edge; the
-// fast call records that edge exactly as the ordinary call does, and only a
-// lazy one (`waitgraph::block_on_quiet`), so a call the graph must act on
-// keeps the ordinary path. Both tests are Ok at once without the fast path.
-//
-// * `ipc_fastpath_boosting_call_is_slow_and_boosts`: an RT caller calls a
-//   low-priority server parked in its accept, on one hart (every other
-//   precondition of the fast path holds): the call takes the ordinary path,
-//   its edge boosts the server while it serves, the server's fast reply and
-//   accept takes the ordinary path too (the edge is not lazy), and the
-//   server is back at its own priority after it. Canary
-//   `canary=ipc-call-no-edge` (no call takes an edge: the call is fast and
-//   nothing is boosted), and by hand `block_on_quiet` ignoring its predicate
-//   (every edge lazy: the same).
-// * `ipc_fastpath_call_edge_is_in_the_graph`: a caller that owns a kernel
-//   mutex's wait object calls its server through the fast path; while it
-//   waits, fast-blocked, its edge names the server's call node and the
-//   server's block on that object is refused as a cycle (`EDEADLK`): the
-//   walk follows the fast call's edge. Canaries `canary=ipc-call-no-edge`
-//   (the fast call takes no edge: the cycle is not seen) and
-//   `canary=ipc-force-slow` (no fast call: red by its precondition).
+// A call lends its priority through a wait-graph edge. The fast path records that edge
+// as the ordinary call does, and only a lazy one (`waitgraph::block_on_quiet`), so a call
+// the graph must act on stays on the ordinary path. Both tests are Ok at once without the fast path.
+// `ipc_fastpath_boosting_call_is_slow_and_boosts`: an RT caller calls a low-priority server
+// parked in accept on one hart, with every other fast-path precondition holding.
+// The call stays ordinary and the edge boosts the server while it serves.
+// The reply stays ordinary too, because the edge is not lazy, and the server then returns to its own priority.
+// Canary `canary=ipc-call-no-edge` takes no edge: the call is fast and nothing is boosted.
+// By hand, `block_on_quiet` ignoring its predicate makes every edge lazy, and the same goes red.
+// `ipc_fastpath_call_edge_is_in_the_graph`: a caller that owns a kernel mutex wait object
+// calls its server on the fast path. While it is fast-blocked, its edge names the server's call node.
+// The server's block on that object is refused as a cycle (`EDEADLK`): the walk follows that edge.
+// Canary `canary=ipc-call-no-edge`: the fast call takes no edge, so the cycle is not seen.
+// Canary `canary=ipc-force-slow`: there is no fast call, so the test is red on its precondition.
 
 use azos_sync::waitgraph::{self, EdgeKind, PiWaiters, SchedPi as _, UnblockReason, WaitError};
 
-/// Is the fast path on, so that it records the wait graph's call edge?
+/// Whether fast-path support was compiled in for these wait-graph tests.
 fn graph_fast_path() -> bool {
     fastpath::ENABLED
 }
@@ -1154,8 +1087,7 @@ static WE_OBJ: PiWaiters = PiWaiters::new(EdgeKind::Mutex);
 static WE_READY: AtomicBool = AtomicBool::new(false);
 static WE_SRV_TID: AtomicU32 = AtomicU32::new(0);
 static WE_CLI_SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
-/// The server's finding: 1 the cycle refused, 2 no edge, 3 the cycle
-/// accepted, 4 another refusal.
+/// The server's finding: 1 cycle refused, 2 no edge, 3 cycle accepted, 4 another refusal.
 static WE_SEEN: AtomicU32 = AtomicU32::new(0);
 static WE_SRV_DONE: AtomicBool = AtomicBool::new(false);
 static WE_RC: AtomicI64 = AtomicI64::new(NOT_YET);
@@ -1173,8 +1105,8 @@ fn we_server(_: usize) {
     if h >= 0 {
         let me = my_slot() as waitgraph::TaskId;
         let cli = WE_CLI_SLOT.load(Ordering::Acquire) as waitgraph::TaskId;
-        // The caller waits on this server's call: its edge must be there,
-        // and blocking on what the caller owns closes a cycle through it.
+        // The caller is waiting on this server, so its edge should be present.
+        // Blocking on the object the caller owns closes a cycle through that edge.
         let seen = if azos_sched::classes::PI.blocked_on(cli).is_none() {
             2
         } else {

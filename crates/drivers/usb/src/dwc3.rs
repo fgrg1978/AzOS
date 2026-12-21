@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Synopsys DWC3 (`snps,dwc3`) as far as xHCI needs it. The xHCI file is at the start of the window and `GCTL.PRTCAPDIR` (0xc110) selects host or gadget, so `dr_mode` must be `host` before the driver touches the port.
-//! PHY, clocks, glue resets and the core soft reset are the board's. A missing `dr_mode` defaults to `otg` in the binding, so it refuses, as `peripheral` and `otg` do.
+//! Synopsys DWC3 (`snps,dwc3`), only as far as xHCI needs it. The xHCI register file sits at the start of the window.
+//! `GCTL.PRTCAPDIR` (0xc110) selects host or gadget, so `dr_mode` must be `host` before the driver touches the port.
+//! PHY, clocks, glue resets, and the core soft reset belong to the board. A missing `dr_mode` is `otg` in the binding.
+//! `otg` and `peripheral` are refused.
 
 use crate::hw::Regs;
 

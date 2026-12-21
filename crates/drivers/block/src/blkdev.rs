@@ -1,22 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Block device abstraction.
-//!
-//! Routes sector I/O to the board's backend: NVMe or AHCI if PCI attached one
-//! before `blkdev::init` (Kconfig `DRV_NVME`, `DRV_AHCI`), else virtio-blk;
-//! the DesignWare MSHC on VisionFive 2; SDHCI slot 0 on the SpacemiT K1.
-//! A USB mass-storage disk is never bound here (it has its own request queue).
-//!
-//! Each backend is a zero-sized [`BlockDev`]. [`Boot`] adds the real-time
-//! check, the write-back observers and the chaos point.
+//! Sector I/O for the board backend: NVMe or AHCI if PCI attached one before `init`, else virtio-blk (MSHC on VisionFive 2, SDHCI slot 0 on the K1). USB mass-storage is never bound here.
+//! [`Boot`] adds the real-time check, the write-back observers, and the chaos point.
 
 use azos_devif::block::{OWNER_KERNEL, OWNER_NONE};
 use azos_drv_api::block::{
     BlockData, BlockDev, BlockError, BlockOp, BlockReq, FlushError, Geometry, HwQueue, FLAG_FUA, FLAG_PREFLUSH,
 };
 
-/// `$body` with `$hw` the bound device as its own type, so each call the
-/// request layer makes is static. Callers are not inlined into other crates.
+/// `$body` sees `$hw` as its own type, so each call the request layer makes is static.
 macro_rules! on_bound {
     ($b:expr, $hw:ident => $body:expr) => {
         match $b {
@@ -43,8 +35,7 @@ macro_rules! on_bound {
     };
 }
 
-/// The device behind [`crate::queue`]: NVMe or AHCI if one was attached,
-/// else virtio-blk. Zero-sized; the device is whatever `queue::bind` was given.
+/// NVMe or AHCI if one was attached, else virtio-blk. The device is whatever `queue::bind` was given.
 #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 pub struct Queued;
 
@@ -55,7 +46,6 @@ impl Queued {
         if crate::queue::bound().is_some() {
             return Ok(());
         }
-        // Nothing attached yet: virtio-blk, if the bus bound one.
         azos_drv_virtio::virtio::blk::init()?;
         crate::queue::bind(crate::queue::Bound::VirtioBlk);
         Ok(())
@@ -64,8 +54,7 @@ impl Queued {
 
 #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 impl BlockDev for Queued {
-    // Not inlined: each crate would compile the driver's request engine again
-    // (x86_64 robot kernel: +28.7k instructions, against +6.5k).
+    // Not inlined: each crate would compile the driver's request engine again (x86_64 robot kernel: +28.7k instructions, against +6.5k).
     #[inline(never)]
     fn geometry(&self) -> Geometry {
         match crate::queue::bound() {
@@ -77,8 +66,7 @@ impl BlockDev for Queued {
         }
     }
 
-    // Not inlined: each crate would compile the driver's request engine again
-    // (x86_64 robot kernel: +28.7k instructions, against +6.5k).
+    // Not inlined: each crate would compile the driver's request engine again (x86_64 robot kernel: +28.7k instructions, against +6.5k).
     #[inline(never)]
     fn submit(&mut self, req: BlockReq<'_>) -> Result<(), BlockError> {
         let Some(b) = crate::queue::bound() else {
@@ -113,7 +101,7 @@ impl BlockDev for Queued {
 #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 type Backend = Queued;
 
-/// DesignWare MSHC (VisionFive 2 microSD). Zero-sized; state lives in `dwmshc`.
+/// DesignWare MSHC (VisionFive 2 microSD). State lives in `dwmshc`.
 #[cfg(feature = "starfive")]
 pub struct DwMshc;
 
@@ -166,7 +154,7 @@ type Backend = DwMshc;
 #[cfg(feature = "spacemit")]
 const BOOT_SLOT: crate::mmc::MmcSlot = crate::mmc::MmcSlot::Emmc;
 
-/// SDHCI (K1). Zero-sized; state is `mmc::SLOT_STATE` for [`BOOT_SLOT`].
+/// SDHCI (K1). State is `mmc::SLOT_STATE` for [`BOOT_SLOT`].
 #[cfg(feature = "spacemit")]
 pub struct Mmc;
 
@@ -199,8 +187,7 @@ impl BlockDev for Mmc {
                     Ok(())
                 })
             }
-            // `Ok` only on a confirmed card status. CMD6 FLUSH_CACHE runs only
-            // if an eMMC cache was enabled; this driver never enables one.
+            // `Ok` only on a confirmed card status. CMD6 FLUSH_CACHE runs only if an eMMC cache was enabled; this driver never enables one.
             (BlockOp::Flush, _) => flush_state(crate::mmc::mmc_flush(BOOT_SLOT)),
             (BlockOp::Discard, _) => Err(BlockError::Unsupported),
             _ => Err(BlockError::Invalid),
@@ -261,9 +248,7 @@ impl BlockDev for Either {
 #[cfg(all(feature = "starfive", feature = "spacemit"))]
 type Backend = Either;
 
-/// SD backends have no request layer and no native FUA. `FLAG_PREFLUSH` is
-/// the card status poll; nothing to flush is not an error; a failed flush
-/// fails the write first; `FLAG_FUA` is [`BlockError::Unsupported`].
+/// SD backends have no request layer and no native FUA. `FLAG_PREFLUSH` polls card status (nothing to flush is not an error; a failed flush fails the write). `FLAG_FUA` is [`BlockError::Unsupported`].
 #[cfg(any(feature = "starfive", feature = "spacemit", test))]
 #[inline]
 pub(crate) fn ordered_write(
@@ -292,7 +277,7 @@ fn flush_state(r: Result<(), FlushError>) -> Result<(), BlockError> {
     })
 }
 
-/// The board's backend. Zero-sized, so a fresh value is the device.
+/// The board's backend. A fresh value is the device.
 #[inline(always)]
 fn backend() -> Backend {
     #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
@@ -315,11 +300,9 @@ pub fn capacity_sectors() -> u64 {
     backend().geometry().sectors
 }
 
-/// I/O errors since boot, the device's and injected ones (CHAOS point `disk-io`).
-/// Counted only with CHAOS built in.
+/// I/O errors since boot, the device's and injected ones (CHAOS point `disk-io`). Counted only with CHAOS built in.
 static IO_ERRORS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// See [`IO_ERRORS`].
 pub fn io_errors() -> u32 {
     IO_ERRORS.load(core::sync::atomic::Ordering::Relaxed)
 }
@@ -329,8 +312,7 @@ fn note_io_error() {
     IO_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// The device's answer, or an injected I/O error (point `disk-io`, before the
-/// device is touched). Either error is counted in [`IO_ERRORS`] when CHAOS is on.
+/// The device's answer, or an injected I/O error (point `disk-io`, before the device is touched). Either error is counted in [`IO_ERRORS`] when CHAOS is on.
 #[inline(always)]
 fn io(r: impl FnOnce() -> Result<(), BlockError>) -> Result<(), BlockError> {
     if !azos_chaos::ON {
@@ -344,20 +326,16 @@ fn io(r: impl FnOnce() -> Result<(), BlockError>) -> Result<(), BlockError> {
 }
 
 azos_common::ro_hook! {
-    /// The calling Domain's key, or 0 when the context belongs to none.
-    /// Unset until the kernel registers it.
+    /// The calling Domain's key, or 0 when the context belongs to none. Unset until the kernel registers it.
     static OWNER_SRC: fn() -> u32;
 }
 
-/// Register which Domain a request is made for. This crate cannot name the
-/// scheduler, hence the pointer.
+/// Register which Domain a request is made for. This crate cannot name the scheduler.
 pub fn set_owner_source(f: fn() -> u32) {
     OWNER_SRC.set(f);
 }
 
-/// Domain stamped on requests this facade builds: the caller's, or
-/// [`OWNER_KERNEL`] when there is none (boot, idle, interrupt). This facade
-/// never submits a request with no owner.
+/// Domain stamped on requests this facade builds: the caller's, or [`OWNER_KERNEL`] when there is none (boot, idle, interrupt). This facade never submits a request with no owner.
 fn owner_now() -> u32 {
     match OWNER_SRC.get() {
         None => OWNER_KERNEL,
@@ -369,35 +347,43 @@ fn owner_now() -> u32 {
 }
 
 azos_common::ro_hook! {
-    /// Kconfig `RT_BLOCK_IO_CHECK`: panic if a real-time task calls in.
-    /// Unset until the kernel registers it, and never registered with the
-    /// option off, where [`rt_io_check`] compiles to nothing.
-    static RT_IO_CHECK: fn();
+    /// Whether the caller is a real-time task whose block I/O is refused (and recorded by the hook). Unset until the kernel registers it: nobody is refused.
+    static RT_IO_REFUSAL: fn(u8, u64) -> bool;
 }
 
-/// Register the check [`RT_IO_CHECK`] runs. A no-op with `RT_BLOCK_IO_CHECK` off.
-pub fn set_rt_io_check(f: fn()) {
-    if azos_limits::RT_BLOCK_IO_CHECK {
-        RT_IO_CHECK.set(f);
-    }
+/// What the real-time task asked for, in the refusal's record.
+pub const RT_OP_READ: u8 = 0;
+pub const RT_OP_WRITE: u8 = 1;
+pub const RT_OP_FLUSH: u8 = 2;
+pub const RT_OP_DISCARD: u8 = 3;
+/// The wait for a request queued earlier.
+pub const RT_OP_WAIT: u8 = 4;
+
+static RT_IO_REFUSED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Register the check [`rt_io_check`] runs: `(op, sector)` -> refuse.
+pub fn set_rt_io_refusal(f: fn(u8, u64) -> bool) {
+    RT_IO_REFUSAL.set(f);
 }
 
-/// Run the registered real-time check. Also the lockdep point: block I/O
-/// may wait, so a SpinLock, interrupts off, or interrupt context is reported.
+/// Real-time tasks refused since boot.
+pub fn rt_io_refused() -> u32 {
+    RT_IO_REFUSED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Run before any request exists. A real-time task never does block I/O: it is refused with [`BlockError::Refused`], in every build. Block I/O may wait, so lockdep reports a SpinLock, interrupts off, or interrupt context.
 #[inline(always)]
-pub fn rt_io_check() {
+pub fn rt_io_check(op: u8, sector: u64) -> Result<(), BlockError> {
     azos_sync::lockdep::might_wait_device("block I/O");
-    if azos_limits::RT_BLOCK_IO_CHECK {
-        if let Some(f) = RT_IO_CHECK.get() {
-            f();
-        }
+    if RT_IO_REFUSAL.get().is_some_and(|refuse| refuse(op, sector)) {
+        RT_IO_REFUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        return Err(BlockError::Refused);
     }
+    Ok(())
 }
 
-/// The boot medium with the real-time check, the write-back observers and the
-/// chaos point. `observed` tells the cache owner which sectors moved and
-/// writes back a range before a read; `quiet` is that owner, which may hold
-/// the cache lock. Zero-sized.
+/// The boot medium with the real-time check, the write-back observers, and the chaos point.
+/// `observed` tells the cache owner which sectors moved and writes a range back before a read. `quiet` is that owner, which may hold the cache lock.
 #[derive(Clone, Copy)]
 pub struct Boot {
     observed: bool,
@@ -421,8 +407,16 @@ impl BlockDev for Boot {
 
     #[inline]
     fn submit(&mut self, req: BlockReq<'_>) -> Result<(), BlockError> {
-        rt_io_check();
         let (op, sector, count) = (req.op, req.sector, req.count);
+        rt_io_check(
+            match op {
+                BlockOp::Read => RT_OP_READ,
+                BlockOp::Write => RT_OP_WRITE,
+                BlockOp::Flush => RT_OP_FLUSH,
+                BlockOp::Discard => RT_OP_DISCARD,
+            },
+            sector,
+        )?;
         match op {
             BlockOp::Read => {
                 if self.observed {
@@ -449,8 +443,7 @@ impl BlockDev for Boot {
     }
 }
 
-/// Read the medium. A write-back cache first writes any dirty sectors in the
-/// range, so the reader cannot see a sector older than a write that returned.
+/// Read the medium. A write-back cache first writes any dirty sectors in the range, so the reader cannot see a sector older than a write that returned.
 #[inline]
 pub fn read(sector: u64, count: u32, buf: &mut [u8]) -> Result<(), ()> {
     Boot::observed().submit(BlockReq { count, ..BlockReq::read(sector, buf) }).map_err(|_| ())
@@ -468,51 +461,39 @@ pub fn note_external_read(sector: u64, count: u32) {
     crate::write_observer::before_read(sector, count);
 }
 
-/// Observer every [`read`] calls first, and `held`: would that call write
-/// the range back ([`read_would_wait`]).
+/// Observer every [`read`] calls first, and `held`: would that call write the range back ([`read_would_wait`]).
 #[inline]
 pub fn set_read_observer(f: fn(u64, u32), held: fn(u64, u32) -> bool) {
     crate::write_observer::set_read(f, held);
 }
 
-/// Would [`note_external_read`] of the range wait for the device? A caller
-/// that must not wait leaves the read to one that may.
+/// Would [`note_external_read`] of the range wait for the device? A caller that must not wait leaves the read to one that may.
 #[inline]
 pub fn read_would_wait(sector: u64, count: u32) -> bool {
     crate::write_observer::read_would_wait(sector, count)
 }
 
-/// Write the medium, then tell the cache owner which sectors moved, success
-/// or not: a failed multi-sector write may have landed in part.
+/// Write the medium, then tell the cache owner which sectors moved, success or not: a failed multi-sector write may have landed in part.
 #[inline]
 pub fn write(sector: u64, count: u32, buf: &[u8]) -> Result<(), ()> {
     Boot::observed().submit(BlockReq { count, ..BlockReq::write(sector, buf) }).map_err(|_| ())
 }
 
-/// [`write`] without the observer: the cache owner, which may hold the cache
-/// lock while it writes.
+/// [`write`] without the observer: the cache owner, which may hold the cache lock while it writes.
 #[inline]
 pub fn write_quiet(sector: u64, count: u32, buf: &[u8]) -> Result<(), ()> {
     Boot::quiet().submit(BlockReq { count, ..BlockReq::write(sector, buf) }).map_err(|_| ())
 }
 
-/// Write `count` sectors for the cache owner. `preflush`: start only after
-/// every write that completed before this call is durable, as one request so
-/// the data follows a single flush. `fua`: stable media on return, so with
-/// `preflush` it also commits earlier writes. Set `fua` only where
-/// [`fua_commit`] is true.
-///
-/// Does not tell the write observer. Nothing to flush is not an error; a
-/// failed flush fails the call and the write is not made.
+/// Write `count` sectors for the cache owner. `preflush`: start only after every write that completed before this call is durable, as one request so the data follows a single flush. `fua`: stable media on return, so with `preflush` it also commits earlier writes. Set `fua` only where [`fua_commit`] is true.
+/// Does not tell the write observer. Nothing to flush is not an error. A failed flush fails the call and the write is not made.
 #[inline]
 pub fn write_run(sector: u64, count: u32, buf: &[u8], preflush: bool, fua: bool) -> Result<(), ()> {
     let flags = if preflush { FLAG_PREFLUSH } else { 0 } | if fua { FLAG_FUA } else { 0 };
     Boot::quiet().submit(BlockReq { count, ..BlockReq::write(sector, buf) }.with_flags(flags)).map_err(|_| ())
 }
 
-/// Does a [`write_run`] with `fua` commit natively (Kconfig `BLK_FUA` and a
-/// device whose write command has Force Unit Access)? Otherwise durability is
-/// the [`flush`] after the writes.
+/// Does a [`write_run`] with `fua` commit natively (Kconfig `BLK_FUA` and a device whose write command has Force Unit Access)? Otherwise durability is the [`flush`] after the writes.
 #[inline]
 pub fn fua_commit() -> bool {
     backend().geometry().fua
@@ -524,11 +505,8 @@ pub const DISCARD: bool = !azos_limits::BLK_DISCARD_OFF;
 /// Why [`discard`] did not discard.
 pub use azos_drv_api::block::DiscardError;
 
-/// Tell the device the sectors of `runs` (`(first, count)`) hold nothing worth
-/// keeping. A hint: the data may stay, and a later read is unspecified. The
-/// caller does not reuse the sectors until this returns. `online` is one
-/// request at a time; `batched` keeps the batch in the device. Does not tell
-/// the write observer.
+/// Tell the device the sectors of `runs` (`(first, count)`) hold nothing worth keeping. A hint: the data may stay, and a later read is unspecified. The caller does not reuse the sectors until this returns.
+/// `online` is one request at a time. `batched` keeps the batch in the device. Does not tell the write observer.
 pub fn discard(runs: &[(u64, u32)]) -> Result<(), DiscardError> {
     if !DISCARD || runs.is_empty() {
         return Ok(());
@@ -552,8 +530,7 @@ pub fn set_write_observer(f: fn(u64, u32)) {
     crate::write_observer::set(f);
 }
 
-/// The device's read, with no chaos point, real-time check or write-back
-/// observer. For the ring-3 disk syscalls, which do those themselves.
+/// The device's read, with no chaos point, real-time check, or write-back observer. For the ring-3 disk syscalls, which do those themselves.
 #[inline]
 pub fn read_raw(sector: u64, count: u32, buf: &mut [u8]) -> Result<(), ()> {
     backend().submit(BlockReq { count, ..BlockReq::read(sector, buf) }).map_err(|_| ())
@@ -565,45 +542,34 @@ pub fn write_raw(sector: u64, count: u32, buf: &[u8]) -> Result<(), ()> {
     backend().submit(BlockReq { count, ..BlockReq::write(sector, buf) }).map_err(|_| ())
 }
 
-/// A raw transfer [`submit_raw`] queued. [`wait_raw`] takes it; the slot is
-/// held until then.
+/// A raw transfer [`submit_raw`] queued. [`wait_raw`] takes it. The slot is held until then.
 #[derive(Clone, Copy, Debug)]
 pub struct RawTicket(crate::queue::Ticket);
 
-/// Sectors one [`submit_raw`] carries at most. `None` when the boot disk is
-/// not behind the request layer: a raw transfer is [`read_raw`] / [`write_raw`].
-// Not inlined: each crate would compile the driver's request engine again
-// (x86_64 robot kernel: +28.7k instructions, against +6.5k).
+/// Sectors one [`submit_raw`] carries at most. `None` when the boot disk is not behind the request layer: a raw transfer is [`read_raw`] / [`write_raw`].
+// Not inlined: each crate would compile the driver's request engine again (x86_64 robot kernel: +28.7k instructions, against +6.5k).
 #[inline(never)]
 pub fn raw_max_sectors() -> Option<u32> {
     crate::queue::bound().map(|b| on_bound!(b, hw => hw.caps().max_sectors))
 }
 
-/// Queue a raw read (`write` false) or write and return at once: no register
-/// is touched and no task sleeps. [`wait_raw`] starts it. `Err` when the
-/// layer cannot take it (no queue, the hart's queue is full, or more sectors
-/// than one command); the caller falls back to [`read_raw`] / [`write_raw`].
+/// Queue a raw read (`write` false) or write and return at once: no register is touched and no task sleeps. [`wait_raw`] starts it.
+/// `Err` when the layer cannot take it (no queue, the hart's queue is full, or more sectors than one command). The caller falls back to [`read_raw`] / [`write_raw`].
 ///
 /// # Safety
-///
-/// `buf` is `count * 512` bytes, valid and for a read untouched until
-/// [`wait_raw`] returns. The device never sees it: the queue copies through
-/// its own staging memory.
-// Not inlined: each crate would compile the driver's request engine again
-// (x86_64 robot kernel: +28.7k instructions, against +6.5k).
+/// `buf` is `count * 512` bytes, valid and for a read untouched until [`wait_raw`] returns. The device never sees it: the queue copies through its own staging memory.
+// Not inlined: each crate would compile the driver's request engine again (x86_64 robot kernel: +28.7k instructions, against +6.5k).
 #[inline(never)]
 pub unsafe fn submit_raw(owner: u32, write: bool, sector: u64, count: u32, buf: *mut u8) -> Result<RawTicket, ()> {
     let b = crate::queue::bound().ok_or(())?;
     on_bound!(b, hw => crate::queue::enqueue(hw, owner, write, sector, count, buf)).map(RawTicket).map_err(|_| ())
 }
 
-/// Collect `t`, running the device until the request is over, and free its
-/// slot. `Err` when the device failed it.
-// Not inlined: each crate would compile the driver's request engine again
-// (x86_64 robot kernel: +28.7k instructions, against +6.5k).
+/// Collect `t`, running the device until the request is over, and free its slot. `Err` when the device failed it.
+// Not inlined: each crate would compile the driver's request engine again (x86_64 robot kernel: +28.7k instructions, against +6.5k).
 #[inline(never)]
 pub fn wait_raw(t: RawTicket) -> Result<(), ()> {
-    rt_io_check();
+    rt_io_check(RT_OP_WAIT, 0).map_err(|_| ())?;
     let Some(b) = crate::queue::bound() else { return Err(()) };
     io(|| match on_bound!(b, hw => crate::queue::wait(hw, t.0)) {
         crate::queue::Outcome::Ok => Ok(()),
@@ -618,12 +584,8 @@ pub fn flush() -> Result<(), FlushError> {
     Boot::quiet().flush().map_err(FlushError::from)
 }
 
-/// After the filesystems are synced: flush the boot disk again (a write that
-/// went around them, the reserved tail or a raw partition), then shut the
-/// controller down where it has a shutdown (NVMe `CC.SHN`). One `[ORDERLY]
-/// disk:` line says what each answered. Bounded by the backend's command
-/// budget and `POWER_OFF_STEP_TIMEOUT_MS` (or the controller's RTD3E); power-off
-/// continues either way.
+/// After the filesystems are synced: flush the boot disk again (a write that went around them, the reserved tail or a raw partition), then shut the controller down where it has a shutdown (NVMe `CC.SHN`).
+/// One `[ORDERLY] disk:` line says what each answered. Bounded by the backend's command budget and `POWER_OFF_STEP_TIMEOUT_MS` (or the controller's RTD3E). Power-off continues either way.
 pub fn shutdown() {
     let flush = match flush() {
         Ok(()) => "ok",

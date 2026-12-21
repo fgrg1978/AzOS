@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Shared statics in parser modules (tools/lint/parser_shared_state_lint.py): path::NAME, TAB, why no principal sees another's bytes.
+# `unreviewed` is debt the owner of the path turns into a reason or removes.
+crates/net/stack/src/arp.rs::ARP_PENDING	unreviewed
+crates/net/stack/src/arp.rs::ARP_TABLES	unreviewed
+crates/net/stack/src/dhcp.rs::LEASE	unreviewed
+crates/net/stack/src/dns.rs::DNS_CACHE	unreviewed
+crates/net/stack/src/dns.rs::DNS_QUERY	unreviewed
+crates/net/stack/src/dns.rs::DNS_SERVER_TX	unreviewed

@@ -23,11 +23,11 @@ ISA's cause decode and its interrupt controller. This lint fails when:
   3. a syscall number of `crates/core/abi/src/syscall_nr.rs` has no foundational
      case (a `t[SYS_X as usize] = CASE_*;` row of `SYSCALL_CASE`), or a row
      names a number that does not exist, or a row's case is not one of the two;
-  4. one of the host-testable files of the trap layer (`frame.rs`, `syscall.rs`,
-     `fault.rs`, `irq.rs`, `foreign.rs`) names a kernel crate: they may name `core`,
-     `azos_abi` and the arch contract's `azos_arch_api::SyscallFrame` only, so `tests/host/trap-tests` compiles them unchanged. What
-     they need of the kernel is a method of a services trait (`frame.rs`),
-     implemented once in `kernel.rs`.
+  4. one of the host-testable files of the trap layer (`syscall.rs`, `fault.rs`,
+     `irq.rs`, `foreign.rs`, in `kernel/src/trap/` or in the syscall crate's `trap/`) names a
+     kernel crate: they may name `core`, `azos_abi`, `azos_limits`, the arch contract `azos_arch_api` and the
+     services contract `azos_syscall_api` only, so `tests/host/trap-tests` compiles them unchanged. What
+     they need of the kernel is a method of a services trait, implemented once in `kernel.rs`.
 
 Comments and string literals are not looked at. A line that is meant to break a
 rule anyway says `trap-lint: ok` in a trailing comment.
@@ -49,7 +49,8 @@ ROOT = os.path.realpath(azos_tools.ROOT)
 PRAGMA = "trap-lint: ok"
 ISAS = ("riscv64", "aarch64", "x86_64")
 SYSCALL_NR = "crates/core/abi/src/syscall_nr.rs"
-HOST_TESTABLE = ("frame.rs", "syscall.rs", "fault.rs", "irq.rs", "foreign.rs")
+HOST_TESTABLE = ("syscall.rs", "fault.rs", "irq.rs", "foreign.rs")
+TRAP_DIRS = ("kernel/src/trap", "crates/core/syscall/src/trap")
 CASES = {"CASE_AUTHORITY", "CASE_BLOCK_WAKE"}
 
 SYS_TOKEN = re.compile(r"\bSYS_(?!NR_RESERVED_UPPER\b)[A-Z0-9_]+\b")
@@ -57,7 +58,7 @@ FAULT_POLICY = re.compile(
     r"\b(handle_cow_fault|handle_demand_fault|task_exit_by_signal|kill_current|halt_begin|halt_report|"
     r"set_panicked|motor_cmd_zero|syscall_entry_fast|syscall_verdict|syscall_dispatch_checked|foreign_return)\b"
     r"|\bfastpath::(entry|wants)\b|\bforeign::(take_pending|reflect|resume|read_frame)\b")
-KERNEL_CRATE = re.compile(r"\bazos_(?!abi\b|arch_api\s*::\s*SyscallFrame\b)[a-z0-9_]+\s*::")
+KERNEL_CRATE = re.compile(r"\bazos_(?!(?:abi|limits|arch_api|syscall_api)\s*::)[a-z0-9_]+\s*::")
 
 
 def scrub(text):
@@ -145,18 +146,17 @@ def lint_cases(root):
 
 def lint_host_testable(root):
     found = []
-    d = os.path.join(root, "kernel/src/trap")
     for name in HOST_TESTABLE:
-        path = os.path.join(d, name)
-        if not os.path.isfile(path):
-            found.append(f"kernel/src/trap/{name}: missing")
-            continue
-        with open(path, encoding="utf-8") as fh:
-            lines = scrub(fh.read())
-        for n, line in enumerate(lines, 1):
-            for m in KERNEL_CRATE.finditer(line):
-                found.append(f"kernel/src/trap/{name}:{n}: names `{m.group(0).strip()}`: the host-testable "
-                             "files may name core and azos_abi only (use the services trait)")
+        paths = [os.path.join(d, name) for d in TRAP_DIRS if os.path.isfile(os.path.join(root, d, name))]
+        if not paths:
+            found.append(f"{TRAP_DIRS[0]}/{name}: missing")
+        for path in paths:
+            with open(os.path.join(root, path), encoding="utf-8") as fh:
+                lines = scrub(fh.read())
+            for n, line in enumerate(lines, 1):
+                for m in KERNEL_CRATE.finditer(line):
+                    found.append(f"{path}:{n}: names `{m.group(0).strip()}`: the host-testable files may name "
+                                 "core, azos_abi, azos_limits, azos_arch_api and azos_syscall_api only (use the services trait)")
     return found
 
 
@@ -177,11 +177,13 @@ pub const SYSCALL_CASE: [u8; 3] = {
     t
 };
 """
-CLEAN_TRAP = "use azos_abi::exit_status;\nfn f() { let _ = core::mem::size_of::<u8>(); }\n"
+CLEAN_TRAP = ("use azos_abi::exit_status;\nuse azos_arch_api::Frame;\nuse azos_syscall_api::services::IrqServices;\n"
+              "fn f() { let _ = core::mem::size_of::<u8>(); }\n")
 CLEAN_ENTRY = "// SYS_GETPID is only named here, in a comment\nfn f() { let s = \"SYS_EXIT handle_cow_fault\"; let _ = s; }\n"
 
 
-def fixture(root, nr=CLEAN_NR, entry=CLEAN_ENTRY, trap=CLEAN_TRAP, isa="riscv64", trap_file="syscall.rs"):
+def fixture(root, nr=CLEAN_NR, entry=CLEAN_ENTRY, trap=CLEAN_TRAP, isa="riscv64", trap_file="syscall.rs",
+            trap_dir=TRAP_DIRS[0]):
     def put(rel, text):
         path = os.path.join(root, rel)
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -190,8 +192,8 @@ def fixture(root, nr=CLEAN_NR, entry=CLEAN_ENTRY, trap=CLEAN_TRAP, isa="riscv64"
     put(SYSCALL_NR, nr)
     put(f"kernel/src/entry/{isa}/trap.rs", entry)
     for name in HOST_TESTABLE:
-        put(f"kernel/src/trap/{name}", CLEAN_TRAP)
-    put(f"kernel/src/trap/{trap_file}", trap)
+        put(f"{trap_dir}/{name}", CLEAN_TRAP)
+    put(f"{trap_dir}/{trap_file}", trap)
 
 
 def self_test():
@@ -222,6 +224,8 @@ def self_test():
          dict(nr=CLEAN_NR.replace("CASE_BLOCK_WAKE", "CASE_FIFTH")), "not one of the two"),
         ("a kernel crate in a host-testable trap file",
          dict(trap="fn f() { azos_sched::schedule(); }\n", trap_file="fault.rs"), "names `azos_sched::`"),
+        ("a kernel crate in a trap file of the syscall crate",
+         dict(trap="fn f() { azos_sched::schedule(); }\n", trap_file="irq.rs", trap_dir=TRAP_DIRS[1]), "names `azos_sched::`"),
     ]
     bad = []
     with tempfile.TemporaryDirectory() as clean:

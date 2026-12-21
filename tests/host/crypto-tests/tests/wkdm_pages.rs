@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! WKdm on synthetic pages of every supported size: round trip, ratio per
-//! data shape, the zero-page fast path, buffer limits and corrupted streams.
+//! WKdm round trips on synthetic pages of every supported size.
 
 mod common;
 use azos_crypto::wkdm::*;
@@ -16,8 +15,7 @@ fn words(page: &mut [u8], f: impl FnMut(usize) -> u32) {
     }
 }
 
-/// Round trip; returns the compressed length (0 = zero page, usize::MAX =
-/// incompressible).
+/// Round trip. Returns the compressed length: 0 is a zero page, `usize::MAX` is incompressible.
 fn round_trip(page: &[u8]) -> usize {
     let mut out = vec![0xCDu8; page.len()];
     match compress(page, &mut out) {
@@ -81,8 +79,7 @@ fn pointer_like_words_compress() {
     for sz in SIZES {
         let mut page = vec![0u8; sz];
         let mut rng = Rng(11);
-        // 64-bit pointers into one 4 MiB region: constant high word, a low
-        // word that shares its upper bits with recent ones.
+        // 64-bit pointers into one 4 MiB region: constant high word, a low word sharing its upper bits with recent ones.
         words(&mut page, |i| {
             if i % 2 == 1 {
                 0x0000_7fff
@@ -107,7 +104,6 @@ fn repeated_and_mostly_zero_pages() {
         let n = round_trip(&page);
         assert!(n < sz / 5, "size {sz}: {n} bytes");
 
-        // A sparse page: every 64th word non-zero and unique.
         words(&mut page, |i| if i % 64 == 0 { 0x8000_0000 | (i as u32) << 6 } else { 0 });
         assert!(round_trip(&page) < sz / 10);
     }
@@ -130,8 +126,7 @@ fn random_pages_are_reported_incompressible() {
 
 #[test]
 fn dictionary_conflicts_and_partial_matches_round_trip() {
-    // Words crafted to share slots: same upper 22 bits (partial hits), same
-    // slot different upper bits (replacement), and alternation between them.
+    // Shared slots: same upper 22 bits (partial hits), same slot with different upper bits (replacement), and alternation.
     for sz in SIZES {
         let mut page = vec![0u8; sz];
         let mut rng = Rng(5);

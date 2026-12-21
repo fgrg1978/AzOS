@@ -16,8 +16,7 @@ const fn ch(quantity: Q, unit: U, width: u8, signed: bool, min: i64, max: i64, r
     Channel::new(quantity, unit, width, signed, min, max, rate_hz)
 }
 
-/// Accel x y z (mg), gyro x y z (mdps), as i32 little-endian: the MPU-6050 at
-/// +-2 g and +-250 deg/s.
+/// Accel x y z (mg), gyro x y z (mdps), as i32 little-endian: the MPU-6050 at +-2 g and +-250 deg/s.
 pub static IMU_CHANNELS: [Channel; 6] = [
     ch(Q::Acceleration, U::MilliG, 4, true, -2000, 2000, IMU_HZ),
     ch(Q::Acceleration, U::MilliG, 4, true, -2000, 2000, IMU_HZ),
@@ -47,8 +46,7 @@ static GPS_CHANNELS: [Channel; 5] = [
     ch(Q::Count, U::None, 1, false, 0, u8::MAX as i64, SLOW_HZ),
     ch(Q::Count, U::None, 1, false, 0, u8::MAX as i64, SLOW_HZ),
 ];
-/// One 4-byte point per entry: angle (cdeg) and distance (mm), a scan too big
-/// for a sample.
+/// One 4-byte point per entry: angle (cdeg) and distance (mm), a scan too big for a sample.
 static LIDAR_CHANNELS: [Channel; 1] = [ch(Q::Image, U::None, 4, false, 0, u32::MAX as i64, 0)];
 /// PIR (bit 0), sound (bit 1), IR (bit 2).
 static FLAGS_CHANNELS: [Channel; 1] = [ch(Q::Flags, U::Bits, 2, false, 0, 7, SLOW_HZ)];
@@ -78,7 +76,6 @@ sensor!(FLAGS_SENSOR, FLAGS_CHANNELS, stream FLAGS_LOG);
 sensor!(CAMERA_SENSOR, CAMERA_CHANNELS, unsupported);
 sensor!(IMU_TEMP_SENSOR, IMU_TEMP_CHANNELS, stream IMU_TEMP_LOG);
 
-/// Attach the robot's sensors to their reserved instances.
 pub fn register() {
     let all: [(u32, &'static Sensor); 10] = [
         (if cfg!(feature = "robot-sensors-swap-canary") { ODOM } else { IMU }, &IMU_SENSOR),
@@ -93,18 +90,14 @@ pub fn register() {
     }
 }
 
-/// The rangefinders' sample: `None` when the front one has no reading (a board
-/// without one: not a zero that reads as "clear"), the right one's absence a
-/// zero. The driver only simulates its sensors, so a distance is never
-/// presented as a device's measurement.
+/// `None` when the front rangefinder has no reading. A board without one is not a zero that would read as clear. A missing right reading is zero.
+/// Distances are simulated, so a sample is never presented as a device measurement.
 pub fn range_sample(front: Option<u32>, right: Option<u32>, acq_ns: u64) -> Option<Sample> {
     let front = front?;
     Some(RANGE_SENSOR.pack(&[front as i64, right.unwrap_or(0) as i64], SENSOR_SAMPLE_FLAG_SYNTHETIC as u32, acq_ns))
 }
 
-/// The battery's sample: `None` when the converter gave no reading. A number
-/// nothing measured is never invented: the safety layer reads "no battery" as
-/// unknown, and a made-up voltage below its thresholds as a flat pack.
+/// `None` when the converter gave no reading. No battery stays unknown. A made-up voltage under the thresholds would look like a flat pack.
 pub fn battery_sample(mv: Option<u32>, acq_ns: u64) -> Option<Sample> {
     Some(BATTERY_SENSOR.pack(&[mv? as i64], 0, acq_ns))
 }

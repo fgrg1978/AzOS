@@ -348,6 +348,31 @@ fn a_class_without_the_cam_effect_is_refused_and_recorded() {
     crate::effect::clear_withheld();
 }
 
+/// **A camera reader needs an indicator it can show, after the effect.** With
+/// none the first `next` is `REFUSED`, takes no slot and is a `Refuse` record
+/// `NO_INDICATOR`; a class without the effect is still told `NO_EFFECT` first.
+/// With the indicator back the same task becomes a reader.
+///
+/// **Canary.** Drop the `indicator_available` check in `next`: the task gets
+/// `NOT_READY`, a slot and a grant.
+#[test]
+fn no_indicator_refuses_reader() {
+    let _g = serial();
+    let t = Task::new();
+    let b = t.frame_buffer();
+    crate::effect::withhold_indicator();
+    assert_eq!(t.next(b), Out::err(outcome::REFUSED));
+    assert!(!POOL.any_attached(), "a refused task took no slot");
+    assert_eq!(records(t.tid), vec![(REFUSE, 0, frame::reason::NO_INDICATOR as u64)]);
+    crate::effect::withhold(EffectKind::Cam, t.tid);
+    assert_eq!(t.next(b), Out::err(outcome::REFUSED));
+    assert_eq!(records(t.tid).last(), Some(&(REFUSE, 0, frame::reason::NO_EFFECT as u64)), "no grant is told first");
+    crate::effect::clear_withheld();
+    crate::effect::grant_all(EffectKind::Cam);
+    assert_eq!(t.next(b), Out::err(outcome::NOT_READY));
+    assert_eq!(records(t.tid).last(), Some(&(ADMIT, 0, frame::reason::GRANTED as u64)));
+}
+
 /// **The camera effect is default-deny.** With nothing granting it (no row, no
 /// topology: the host's case) a task is `REFUSED`, takes no slot and the
 /// refusal is a record; the pure rule agrees: only a `cam` row that does not

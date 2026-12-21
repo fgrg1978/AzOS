@@ -4,10 +4,16 @@
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 use azos_decisions::{DecisionsIdl, DECISIONS_ID};
 use azos_inspect_lib::{str_in, u64_in, Inspector, Source};
 use azos_libsys as sys;
+use azos_rpc::keys::{dh_words, NodeDh, Oracle, StaticDh};
+use azos_rpc::stream::ipv4;
 use azos_rpc::wire::{Asm, Caveat, CAVEATS_MAX, FRAME_MAX};
 use azos_rpc::{Config, Host, Link, MsgDesc, NodeId, Policy, Rpc, Service, Started};
 use core::cell::UnsafeCell;
@@ -16,11 +22,21 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 /// Interfaces this server carries.
 static CATALOG: [Service; 1] = [Service { name: b"decisions", id: DECISIONS_ID, ops: &DecisionsIdl::OPS }];
 
-/// Kernel resources and session secrets used by the engine.
+/// `LinkKey::node_dh` on the endpoint `.0`: the node key stays in the kernel.
+#[derive(Clone)]
+struct KernelDh(u32);
+
+impl Oracle for KernelDh {
+    fn dh(&self, peer: &[u8; 32]) -> Result<[u8; 32], u32> {
+        use sys::dev::LinkKeyCall;
+        dh_words(peer, |w| sys::dev::value(sys::dev::LinkKeyClient::new(sys::dev::Ep(self.0)).node_dh(w)))
+    }
+}
+
+/// Kernel resources used by the engine.
 struct Kernel {
     entropy_ep: u32,
-    has_key: bool,
-    static_sk: [u8; 32],
+    node: Option<NodeDh<KernelDh>>,
 }
 
 fn put(line: &[u8]) {
@@ -39,6 +55,8 @@ fn put_hex(bytes: &[u8]) {
 }
 
 impl Host for Kernel {
+    type Dh = NodeDh<KernelDh>;
+
     fn now_ns(&mut self) -> u64 {
         sys::vdso_now_ns()
     }
@@ -69,7 +87,7 @@ impl Host for Kernel {
     }
 
     fn call(&mut self, ep: u32, msg: &mut MsgDesc) -> i64 {
-        call_word(ep, msg) as i64
+        sys::ipc::call_word(ep, msg).map_or_else(|e| e.word() as i64, |()| 0)
     }
 
     fn mo_size(&mut self, h: u32) -> Option<usize> {
@@ -108,8 +126,8 @@ impl Host for Kernel {
         Ok(h as u32)
     }
 
-    fn static_key(&mut self) -> Option<[u8; 32]> {
-        self.has_key.then_some(self.static_sk)
+    fn static_dh(&mut self) -> Option<NodeDh<KernelDh>> {
+        self.node.clone()
     }
 
     fn entropy(&mut self, out: &mut [u8; 32]) -> bool {
@@ -163,7 +181,7 @@ fn config(epoch: u32) -> Config {
 static SHARED: Shared = Shared {
     locked: AtomicBool::new(false),
     rpc: UnsafeCell::new(Rpc::empty(
-        Kernel { entropy_ep: 0, has_key: false, static_sk: [0; 32] },
+        Kernel { entropy_ep: 0, node: None },
         Udp { sock: AtomicU32::new(0), peer_node: 0, peer: sys::SockAddr { family: 0, pad: 0, port: [0; 2], scope_id: [0; 4], addr: [0; 16] } },
     )),
 };
@@ -242,16 +260,6 @@ fn read_policy() -> Policy {
     p
 }
 
-/// Parse a dotted-quad IPv4 address.
-fn ipv4(s: &str) -> Option<[u8; 4]> {
-    let mut out = [0u8; 4];
-    let mut it = s.split('.');
-    for o in out.iter_mut() {
-        *o = it.next()?.parse().ok()?;
-    }
-    it.next().is_none().then_some(out)
-}
-
 extern "C" fn link_thread(_a0: u64, _stack: u64, _arg: u64) -> ! {
     let (sock, peer) = with(|r| (r.link.sock.load(Ordering::Relaxed), r.link.peer));
     let mut buf = [0u8; FRAME_MAX];
@@ -299,19 +307,13 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
         put(b"[rpcsrv] no linkkey endpoint in the row: no node identity, refusing to run\n");
         sys::exit(2);
     };
-    let key = azos_rpc::keys::NodeKey::acquire(|| {
-        use sys::dev::LinkKeyCall;
-        sys::dev::value(sys::dev::LinkKeyClient::new(sys::dev::Ep(key_ep)).node_key())
-    });
-    let Ok(key) = key else {
+    let Ok(node) = NodeDh::acquire(KernelDh(key_ep)) else {
         put(b"[rpcsrv] the kernel issues no node key (no board seed, or this image was not measured): no node identity, refusing to run\n");
         sys::exit(2);
     };
-    let mut sk = key.secret();
     put(b"[rpcsrv] node public key ");
-    put_hex(&key.public());
+    put_hex(&node.public());
     put(b"\n");
-    drop(key);
     let policy = read_policy();
     if azos_limits::RPC_PEER_NODE != 0 && policy.noise_pk(azos_limits::RPC_PEER_NODE as NodeId).is_none() {
         put(b"[rpcsrv] the topology pins no Noise key for the peer node: no session can be authenticated, refusing to run\n");
@@ -347,14 +349,12 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
         r.configure(config(epoch));
         r.set_revoke_bound(azos_limits::RPC_REVOKE_BOUND_MS as u64 * 1_000_000);
         r.host.entropy_ep = entropy_ep;
-        r.host.static_sk = sk;
-        r.host.has_key = true;
+        r.host.node = Some(node);
         r.link.peer_node = azos_limits::RPC_PEER_NODE as NodeId;
         r.set_policy(policy);
         r.link.sock.store(sock as u32, Ordering::Relaxed);
         r.link.peer = sys::SockAddr::v4(link_ip, link_port);
     });
-    azos_rpc::chan::wipe(&mut sk);
     let top = LINK_STACK.0.get() as usize + 16 * 1024;
     if sys::thread::create(link_thread, top, 0, core::ptr::null_mut()).is_err() {
         put(b"[rpcsrv] cannot start the link thread\n");
@@ -383,12 +383,4 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     sys::exit(70);
-}
-
-/// Call endpoint word `ep`, returning zero or a negative errno.
-fn call_word(ep: u32, msg: &mut MsgDesc) -> isize {
-    match sys::CapRef::from_raw(ep) {
-        Some(ep) => sys::ipc::call_msg(ep, msg).map_or_else(|e| -(e.code() as isize), |()| 0),
-        None => -(sys::Status::CapKind as isize),
-    }
 }

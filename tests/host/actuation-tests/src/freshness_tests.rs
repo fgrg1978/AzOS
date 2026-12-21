@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `crates/core/actuation/src/freshness.rs`: the check that the samples an
-//! effect cites are recent and of the device's current generation. It checks
-//! freshness, not that the command was computed from them.
+//! Cited samples must be recent and of the device's current generation. The check is freshness, not that the command was computed from them.
 //!
 //! **Canaries.** `--features freshness-age-canary` (a cited sample is never held
 //! to the bound): `a_sample_older_than_the_bound_is_stale_and_one_exactly_at_it_is_not`
@@ -37,8 +35,7 @@ fn a_sample_older_than_the_bound_is_stale_and_one_exactly_at_it_is_not() {
 fn a_sample_of_an_older_generation_is_refused_however_young() {
     let young_old_gen = Stamp { gen: GEN - 1, seq: 9, ts_ns: NOW };
     assert_eq!(check(&[young_old_gen], NOW, MAX, GEN), Verdict::GenChanged);
-    // Any other generation is a change, not only an older one, and the
-    // counter's wrap is one too.
+    // Any other generation is a change, not only an older one, and the counter's wrap is one too.
     let newer = Stamp { gen: GEN + 1, ..young_old_gen };
     assert_eq!(check(&[newer], NOW, MAX, GEN), Verdict::GenChanged);
     let wrapped = Stamp { gen: u32::MAX, ..young_old_gen };

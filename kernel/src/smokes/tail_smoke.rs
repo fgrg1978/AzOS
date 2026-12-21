@@ -1,23 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Periodic-wake TAIL latency under contention
-//! (`tail-smoke`), the AzOS half of a cyclictest + hackbench comparison;
-//! the Linux half is `tools/bench/lat_linux/tail.c`, run the same way.
-//!
-//! On hart [`HART`], [`PAIRS`] ping-pong pairs at `DEFAULT_PRIORITY` keep the
-//! hart saturated with short slices: each side copies a 100-byte message,
-//! wakes its peer by TID and blocks until woken back (hackbench's pipe
-//! groups, without the pipe). Against them a waker sleeps to absolute
-//! deadlines [`PERIOD_US`] apart for [`N`] periods and records how late each
-//! wake ran (`now - deadline`), twice:
-//! * `mode=rt-cbs` — the waker in the RT band (priority [`RT_PRIO`]) with a
-//!   hard CBS reservation of [`CBS_RUNTIME_US`] per period;
-//! * `mode=best-effort` — the waker at `DEFAULT_PRIORITY`, competing as an
-//!   equal.
-//! One line each: `[TAIL] isa=.. mode=.. n=.. mean_ns=.. p50_ns=..
-//! p99_ns=.. p999_ns=.. max_ns=.. worst=.. overruns=..`, then `[TAIL] done`.
-//! Measured under `-smp 1 -icount shift=0,sleep=off`: one virtual ns per
-//! guest instruction, so the numbers do not move with host load.
+//! Wake lateness of a periodic task against ping-pong load: an RT-CBS reservation, then best-effort at equal priority.
+//! Measured under `-smp 1 -icount shift=0,sleep=off`: one virtual nanosecond per guest instruction.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -93,7 +77,6 @@ fn pingpong(i: usize) {
 
 static mut SAMPLES: [u64; N] = [0; N];
 
-/// The waker: `N` absolute periodic sleeps into `SAMPLES`; returns `(worst, overruns)`.
 fn measure() -> (usize, u32) {
     let period = us(PERIOD_US);
     let t0 = now() + period;

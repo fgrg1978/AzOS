@@ -174,7 +174,7 @@ config LX_MODULE_TOKENS
       servers at once (crates/core/syscall/src/module_ops.rs, built only with
       LX_SERVER_SKELETON).
 
-      Cost: 16 B of .bss per pin; nothing when LX_SERVER_SKELETON is off.
+      The static pin table grows with this limit when LX_SERVER_SKELETON is on.
       Outside the FOREIGN_DRIVERS_LX block so the constant always exists.
 
 config LX_MODULES_PER_SERVER
@@ -198,10 +198,9 @@ config LX_MODULES_PER_SERVER
       records each as not admitted (DeviceAdmission why 5), and the server
       loads nothing; a leaf is never left out while its base loads.
 
-      Cost: the component manager keeps 30 bytes per module for each of
-      its 24 components twice (the plan it reads and the tree it runs;
-      about 11 KiB of .bss at the default), and the kernel's view one
-      string node per listed module. Raise it when a class needs
+      The component manager's plan and live tree both reserve storage per
+      component up to this limit. The kernel's view keeps one string node
+      per listed module. Raise it when a class needs
       more modules than this (a media leaf with its V4L2 libraries).
       Outside the FOREIGN_DRIVERS_LX block so the constant always exists.
 
@@ -421,7 +420,8 @@ config PERSONALITY_LINUX_RUNTIME
       A Linux task is hosted by `userspace/lib/linux_rt`, mapped into its
       own address space at spawn (built into the kernel image, so covered
       by its signature), instead of being translated by the in-kernel
-      table. The kernel bounces each Linux system call to the runtime
+      table. The kernel serves getrandom with checked user copies. It
+      reflects the other Linux system calls to the runtime
       (SYS_FOREIGN_ENTRY, SYS_FOREIGN_RESUME; crates/core/abi/src/foreign.rs),
       which answers what it owns itself (identity, descriptors, working
       directory, signal state) and maps the rest onto native calls. The
@@ -437,10 +437,9 @@ config PERSONALITY_LINUX_RUNTIME
       A hosted execve keeps the parent and starts the new image beside it, so
       the row's claim (row_claim) answers EAGAIN when the row has instances = 1.
 
-      Costs one trap and one resume per Linux call (two kernel crossings
-      where the in-kernel table pays one), the runtime's pages (about
-      100 KiB, counted against the row's memory budget) in every Linux
-      process, and its image in the kernel (about 100 KiB of flash).
+      Each Linux call traps to the runtime and resumes through the kernel.
+      The runtime's pages count against the row's memory budget in each
+      Linux process, and the embedded runtime image uses flash.
       Answers fewer calls than the in-kernel table while the native ABI
       lacks seek, mprotect, signal delivery, threads and exec (identity,
       descriptors, memory, time, tty and fork/wait4 are answered). The
@@ -499,10 +498,10 @@ config LINUX_IO_MAX
       one file write under the description's position lock. At most 4096,
       the native clamp and the pipe's PIPE_BUF.
 
-      Costs this many bytes of kernel stack during the call, no static
-      RAM; the gather is one memcpy per segment instead of one syscall
-      path per segment. Lower it only on a task stack too small for 4 KiB
-      of bounce; the same on every ISA. Unused without PERSONALITY_LINUX.
+      Raising this limit grows the kernel stack buffer used during a call.
+      Gathering copies each segment and submits them in one syscall path.
+      Lower it if the bounce buffer is too large for the task stack.
+      The same on every ISA. Unused without PERSONALITY_LINUX.
 
 config LINUX_PROCS
     int "Linux personality: Linux processes alive at once (in-kernel table)"
@@ -515,8 +514,8 @@ config LINUX_PROCS
       A fork or spawn of a Linux process with every entry taken fails with
       EAGAIN, Linux's answer to a process limit.
 
-      Costs one entry of .bss each, about 3 KiB at the defaults below (most
-      of it the 64 signal actions); 8 (default) is a shell, a pipeline and
+      The static process table grows with this limit, with signal actions
+      taking most of each entry. 8 (default) is a shell, a pipeline and
       their children. The same on every ISA. Unused without
       PERSONALITY_LINUX, and by the ring-3 runtime, which keeps its state
       in the process (PERSONALITY_LINUX_RUNTIME).
@@ -531,10 +530,10 @@ config LINUX_FDS
       dup or socket call with every descriptor taken fails with EMFILE,
       which every Linux program handles.
 
-      Costs 12 bytes a descriptor in each process's state, plus, in the
-      ring-3 runtime, the path it keeps per descriptor (LINUX_KEPT_PATH_MAX
-      bytes) for fstat; with the in-kernel table that state is kernel .bss
-      (times LINUX_PROCS). 16 (default) is what BusyBox's shell and its
+      The descriptor table grows in each process. The ring-3 runtime also
+      keeps a path per descriptor (bounded by LINUX_KEPT_PATH_MAX) for
+      fstat. The in-kernel table reserves that descriptor state in .bss
+      for LINUX_PROCS entries. 16 (default) is what BusyBox's shell and its
       pipelines need. The same on every ISA. Unused without PERSONALITY_LINUX.
 
 config LINUX_DIRS

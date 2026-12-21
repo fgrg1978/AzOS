@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A command, or a prompt that runs one command per line. Pipelines, redirections, variables and jobs are refused, not run as something else: a session does not own the console.
-//! With a pty the channel is a terminal (`^C` stops the command, `^D` on an empty line ends its input, `\n` is sent as `\r\n`). Without one, bytes pass through.
+//! One command, or a prompt that runs one command per line. Pipelines, redirections, variables, and jobs are refused: a session does not own the console.
+//! On a pty, `^C` stops the command, `^D` on an empty line ends its input, and `\n` is sent as `\r\n`. Without a pty, bytes pass through.
 
 use crate::disc::{Discipline, Event as DEvent};
 use alloc::boxed::Box;
@@ -14,7 +14,7 @@ pub const OUT_HIGH: usize = 32 * 1024;
 pub const GRACE_MS: u64 = 300;
 pub const MAX_ARGS: usize = 15;
 
-/// What reading the command's output came to.
+/// Result of one non-blocking read of the command's output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Read {
     Data(usize),
@@ -24,46 +24,45 @@ pub enum Read {
 }
 
 pub trait Runner {
-    /// Start `argv` for the login name `user`, with stdin and stdout/stderr pipes.
-    /// `Err` is the message for the client (not found, not permitted, no pipe).
+    /// Start `argv` as `user`, with pipes for stdin and stdout/stderr.
+    /// `Err` is text for the client: not found, not allowed, or no pipe.
     fn spawn(&mut self, argv: &[Vec<u8>], user: &[u8]) -> Result<(), &'static str>;
-    /// Write to the command's stdin without blocking; the bytes taken.
+    /// Non-blocking write to the command's stdin. Returns how many bytes it took.
     fn write_stdin(&mut self, data: &[u8]) -> usize;
-    /// The client's input is over: the command reads end of file.
+    /// Close the command's stdin. Its next read is EOF.
     fn close_stdin(&mut self);
-    /// Read the command's output without blocking.
+    /// Non-blocking read of the command's stdout and stderr.
     fn read_output(&mut self, buf: &mut [u8]) -> Read;
-    /// The command's exit status, once it has exited.
+    /// Exit code once the command has exited. `None` until then.
     fn exit_status(&mut self) -> Option<i32>;
-    /// Ask the command to stop; `force` kills it.
+    /// Ask the command to stop. `force` kills it.
     fn stop(&mut self, force: bool);
 }
 
 enum State {
-    /// Nothing started: waiting for `shell` or `exec`.
+    /// Waiting for `shell` or `exec`. Nothing is running.
     Idle,
     Prompt,
-    /// A command runs. `interactive` returns to the prompt after it.
+    /// A command is running. `interactive` returns to the prompt when it exits.
     Running { interactive: bool, stdin_open: bool, stop_at: Option<u64>, forced: bool, status: Option<i32> },
-    /// Over: the status the client is told.
+    /// Finished. The `u32` is the status told to the client.
     Done(u32),
 }
 
 pub struct Session<R: Runner> {
     runner: R,
-    /// The login name the client authenticated as, handed to every command.
+    /// Login name the client authenticated as. Every command receives it.
     user: Vec<u8>,
-    /// On the heap: the discipline holds the history and the type-ahead (about 10 KiB), and a ring-3 stack is 16 KiB.
+    /// Heap, not stack. History and type-ahead are about 10 KiB, and ring 3 only has 16 KiB of stack.
     disc: Box<Discipline>,
     state: State,
     pty: bool,
-    /// Bytes for the channel, newline translation done.
+    /// Bytes waiting for the channel. Newline translation is already done.
     out: Vec<u8>,
-    /// Bytes for the command's stdin not taken yet.
+    /// Stdin the command has not accepted yet.
     stdin: Vec<u8>,
-    /// The client sent EOF on the channel: no more input will come.
     client_eof: bool,
-    /// End of input for the running command (`^D` on a terminal).
+    /// The running command should see EOF. On a pty that is `^D`.
     cmd_eof: bool,
 }
 
@@ -165,7 +164,7 @@ impl<R: Runner> Session<R> {
         self.prompt();
     }
 
-    /// `exec`: run the command line, then end.
+    /// `exec`: run this line, then end the session.
     pub fn on_exec(&mut self, line: &[u8], now_ms: u64) {
         if !matches!(self.state, State::Idle) {
             return;
@@ -205,7 +204,7 @@ impl<R: Runner> Session<R> {
         }
     }
 
-    /// The client went away: stop what runs.
+    /// The peer left. Stop the command if one is still running.
     pub fn on_close(&mut self) {
         if let State::Running { .. } = self.state {
             self.runner.stop(true);
@@ -216,12 +215,12 @@ impl<R: Runner> Session<R> {
         &self.out
     }
 
-    /// `n` bytes of [`Session::output`] were sent.
+    /// `n` bytes of [`Session::output`] have been sent. Drop them.
     pub fn consumed(&mut self, n: usize) {
         self.out.drain(..n.min(self.out.len()));
     }
 
-    /// The status to report once everything is sent, when the session is over.
+    /// Status to report once the session is over and [`Session::output`] is empty.
     pub fn finished(&self) -> Option<u32> {
         match self.state {
             State::Done(s) if self.out.is_empty() => Some(s),
@@ -229,7 +228,7 @@ impl<R: Runner> Session<R> {
         }
     }
 
-    /// Feed stdin, read output, notice exit. Returns whether anything moved.
+    /// Push stdin, pull output, notice exit. `true` if any of that happened.
     pub fn pump(&mut self, now_ms: u64) -> bool {
         let mut moved = false;
         if let State::Running { .. } = &self.state {
@@ -271,8 +270,8 @@ impl<R: Runner> Session<R> {
                 }
             }
             let ended = matches!(self.state, State::Running { status: Some(_), .. });
-            // Read what the command wrote before it is over: exit leaves output in the pipe.
-            // Not to the pipe's end: a child of the command may hold it open.
+            // Take what the command already wrote. Exit leaves those bytes sitting in the pipe.
+            // Do not wait for the pipe to close: a child of the command may still hold the write end.
             if ended {
                 let mut drained = false;
                 while self.out.len() < OUT_HIGH {
@@ -300,14 +299,14 @@ impl<R: Runner> Session<R> {
         self.cmd_eof = false;
         if interactive {
             self.prompt();
-            // Lines typed ahead while the command ran.
+            // Lines the user typed while the command was still running.
             self.drain_prompt(now_ms);
         } else {
             self.state = State::Done(status as u32);
         }
     }
 
-    /// Output to the channel, `\n` as `\r\n` on a terminal.
+    /// Queue bytes for the channel. On a pty, a bare `\n` becomes `\r\n`.
     fn emit(&mut self, b: &[u8]) {
         if !self.pty {
             self.out.extend_from_slice(b);
@@ -354,7 +353,7 @@ impl<R: Runner> Session<R> {
         self.stdin.clear();
         self.cmd_eof = false;
         if self.pty {
-            // The command reads the terminal: edit its lines, no prompt.
+            // The command is the terminal now: keep line editing, drop our prompt.
             self.disc.set_prompt(b"");
             self.disc.begin_line();
             self.flush_disc();
@@ -369,7 +368,7 @@ impl<R: Runner> Session<R> {
             self.flush_disc();
             match ev {
                 None => {
-                    // Everything the client typed has run. If the client is done typing, so is the session.
+                    // Nothing typed is left waiting. If the client already sent EOF, the session ends.
                     if self.client_eof && matches!(self.state, State::Prompt) {
                         self.state = State::Done(0);
                     }
@@ -395,7 +394,7 @@ impl<R: Runner> Session<R> {
         }
     }
 
-    /// True when the line changed the state.
+    /// `true` when the line left the prompt: a command started, or the session ended.
     fn line(&mut self, line: &[u8], now_ms: u64) -> bool {
         let words = match parse(line) {
             Ok(w) => w,

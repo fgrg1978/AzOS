@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The caller's dispatch class and QoS hint, typed (`SYS_SCHEDCTL` on the
-//! calling task).
+//! The caller's dispatch class and QoS hint, typed (`SYS_SCHEDCTL` on the calling task).
 
 use azos_abi::call_error::SchedError;
 use azos_abi::cap::{targets::Endpoint, CapRef};
@@ -16,7 +15,6 @@ use super::syscall6;
 /// the caller's need the row's `time` endpoint capability, the warrant, with `WRITE`.
 #[derive(Clone, Copy, Debug)]
 pub enum Class<'w> {
-    /// Time-shared, at base priority `prio`.
     Fair { prio: u32, warrant: Option<CapRef<'w, Endpoint>> },
     /// Fixed priority `prio`, above every fair task.
     RealTime { prio: u32, warrant: CapRef<'w, Endpoint> },
@@ -36,7 +34,6 @@ pub enum Qos {
     Background = QOS_BACKGROUND,
 }
 
-/// Put the calling task in `class`.
 #[inline(always)]
 pub fn schedule(class: Class<'_>) -> Result<(), SchedError> {
     let (c, prio, runtime_us, period_us, warrant) = match class {
@@ -51,7 +48,6 @@ pub fn schedule(class: Class<'_>) -> Result<(), SchedError> {
     done(unsafe { syscall6(SYS_SCHEDCTL, 0, c, prio as u64, runtime_us, period_us, warrant as u64) })
 }
 
-/// Tell the scheduler what the calling task wants.
 #[inline(always)]
 pub fn qos(level: Qos) -> Result<(), SchedError> {
     done(unsafe { syscall6(SYS_SCHEDCTL, 0, SCHEDCTL_HINT_QOS, level as u64, 0, 0, 0) })

@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The decision record's byte forms written by a later format, read by this
-//! one: a later minor is read for what this format knows of it, a critical
-//! part it does not know refuses the receipt, another major is refused by
-//! name.
+//! A later minor is read for what this format knows. An unknown critical part refuses the receipt. Another major is refused by name.
 
 use crate::bin::BinSource;
 use azos_decision::{
@@ -20,8 +17,7 @@ fn rec() -> ProvenanceRecord {
     p
 }
 
-/// The compact payloads of `p` as a later compact minor writes them, with
-/// one more part of number `extra`.
+/// Compact payloads of `p` as a later minor writes them, plus one part numbered `extra`.
 fn later_compact(p: &ProvenanceRecord, minor: u8, extra: u8) -> Vec<[u8; COMPACT_BYTES]> {
     let mut parts: Vec<[u8; COMPACT_BYTES]> = p.to_compact().as_slice().to_vec();
     let mut more = parts[1];
@@ -40,12 +36,8 @@ fn slices(v: &[[u8; COMPACT_BYTES]]) -> Vec<&[u8]> {
     v.iter().map(|b| &b[..]).collect()
 }
 
-/// A later minor of both forms decodes to what this format knows: the full
-/// form's minor nibble and reserved bytes are not read, a receipt's part of a
-/// number this reader does not know is left out, and the word form's reserved
-/// bits (where a later interface level carries a field) are not read either.
-/// **Canary** `canary-decision-exact-version`: the later minor is refused,
-/// red.
+/// A later minor of both forms decodes to what this format knows. The full form's minor nibble and reserved bytes are not read, an unknown receipt part is left out, and the word form's reserved bits (a later interface level's field) are not read.
+/// **Canary** `canary-decision-exact-version`: the later minor is refused, red.
 #[test]
 fn compat_a_later_minor_of_either_form_decodes_what_it_knows() {
     let p = rec();
@@ -64,9 +56,7 @@ fn compat_a_later_minor_of_either_form_decodes_what_it_knows() {
     assert_eq!(ProvenanceRecord::from_words(&w), p);
 }
 
-/// The bytes past the full form's [`PROVENANCE_SIZE`] (a later minor's field
-/// at the end) are skipped. **Canary** `canary-decision-exact-length`: a
-/// longer record is refused, red.
+/// Bytes past [`PROVENANCE_SIZE`] (a later minor's field at the end) are skipped. **Canary** `canary-decision-exact-length`: a longer record is refused, red.
 #[test]
 fn compat_the_bytes_past_the_full_form_are_skipped() {
     let p = rec();
@@ -75,20 +65,14 @@ fn compat_the_bytes_past_the_full_form_are_skipped() {
     assert_eq!(ProvenanceRecord::from_bytes(&b), Ok(p));
 }
 
-/// A receipt part a later minor marks critical ([`PART_CRITICAL`]), one this
-/// reader does not know, refuses the whole receipt: it would change what the
-/// receipt says. **Canary** `canary-decision-critical-skipped`: the part is
-/// left out and the receipt reads, red.
+/// An unknown part marked [`PART_CRITICAL`] refuses the receipt. It would change what the receipt says. **Canary** `canary-decision-critical-skipped`: the part is left out and the receipt reads, red.
 #[test]
 fn compat_an_unknown_critical_part_refuses_the_receipt() {
     let later = later_compact(&rec(), 1, PART_CRITICAL | 1);
     assert_eq!(ProvenanceRecord::from_compact(&slices(&later)), Err(ProvError::Critical(PART_CRITICAL | 1)));
 }
 
-/// Another major of either form is refused before anything in it is read,
-/// by name and with both versions; the server's decoder drops such a record
-/// and keeps the rest. **Canary** `canary-decision-any-major`: it is read as
-/// this one, red.
+/// Another major of either form is refused before anything in it is read, by name and with both versions. The server's decoder drops that record and keeps the rest. **Canary** `canary-decision-any-major`: it is read as this one, red.
 #[test]
 fn compat_a_later_major_is_refused_by_name() {
     let p = rec();

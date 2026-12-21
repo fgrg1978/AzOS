@@ -44,6 +44,14 @@ pub struct ForkRegs {
     pub fpstate: FpState,
 }
 
+impl ForkRegs {
+    pub(crate) fn set_spawn_regs(&mut self, user_sp: u64, startup: u64, seed_word: u64) {
+        self.sp_el0 = user_sp;
+        self.gpr[1] = startup;
+        self.gpr[2] = seed_word;
+    }
+}
+
 // `gpr` stays at offset 0: `sret_to_user_forked` indexes x1..x30 as `i * 8`
 // from the struct base.
 const _: () = assert!(

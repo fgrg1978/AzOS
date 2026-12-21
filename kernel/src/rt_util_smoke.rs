@@ -11,7 +11,7 @@
 //! taken through [`rt::reserve`] — the same call `SYS_SPAWN_EX` and the autorun
 //! loader make for a profiled topology row — pinned with `cpu_mask = 1 << h`.
 //! A best-effort hog on each hart keeps a non-band task ready, so the band
-//! cap is armed the whole time. Every job is released at its period from a
+//! band is never allowed to yield to it. Every job is released at its period from a
 //! common critical instant, computes [`WORK_PCT`] % of its budget (the rest
 //! pays for its own release and switch), and is late when it finishes after
 //! release + deadline. On a single-hart boot:
@@ -58,6 +58,16 @@
 //!   that rule did not bind there (the density sum alone), L missed
 //!   every job.
 //!
+//! * `fp10` — ten tasks that DECLARE a budget (500 us per 10 ms, levels 3 to 11, `rt::declare`), a
+//!   reservation of 1.5 ms per 10 ms, the IRQ thread's, two fair hogs and the tick. The analysis admits the set; an
+//!   eleventh task of 10 % whose period is a tenth of theirs fits the density cap and is refused as unschedulable. PASS: no
+//!   job misses, each task's worst response is within `rt::response_bound`, and the hogs ran only what the band left.
+//!   Canaries `rt-fp-admit-canary` (the analysis admits everything: the eleventh is taken),
+//!   `rt-band-throttle-canary` (the band yields to a ready fair task: the jobs miss).
+//! * `fp-overrun` — three declared tasks and a fourth, at a more urgent level, that never stops. PASS: the runaway is
+//!   demoted to fair, once, and the other three keep their declaration and every deadline. Canary `rt-demote-band-canary`
+//!   (an overrun demotes every declared task of the hart): the others lose theirs.
+//!
 //! On a boot with a second hart, instead:
 //!
 //! * `u70-hart1` / `u93-hart1` — the same sets on hart 1, with hart 0 left to the kernel's own
@@ -101,7 +111,7 @@ const BOUND_SLACK_PPM: u32 = 20_000;
 /// The band admission limit (`RT_BAND_CAP_PCT`).
 const BAND_LIMIT_PPM: u32 = azos_limits::RT_BAND_CAP_PCT as u32 * 10_000;
 /// Tasks one phase can hold (four per hart on two harts, plus the overrunner).
-const SLOTS: usize = 10;
+const SLOTS: usize = 12;
 /// A gap longer than this between two clock reads of `burn` is time the task
 /// did not run.
 const GAP_US: u64 = 50;
@@ -115,7 +125,7 @@ const SET_93: [(u64, u64, u64); 4] =
     [(1_200, 5_000, 5_000), (2_400, 10_000, 10_000), (3_600, 20_000, 15_000), (8_400, 40_000, 40_000)];
 
 const NAMES: [&str; SLOTS] =
-    ["rtu-0", "rtu-1", "rtu-2", "rtu-3", "rtu-4", "rtu-5", "rtu-6", "rtu-7", "rtu-8", "rtu-9"];
+    ["rtu-0", "rtu-1", "rtu-2", "rtu-3", "rtu-4", "rtu-5", "rtu-6", "rtu-7", "rtu-8", "rtu-9", "rtu-10", "rtu-11"];
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -165,6 +175,17 @@ static STATS: [JobStats; SLOTS] = [const { JobStats::new() }; SLOTS];
 struct Spec { q_us: u64, t_us: u64, d_us: u64, work: u64, prio: u32, hart: usize, offset: u64, end: u64 }
 static mut SPECS: [Option<Spec>; SLOTS] = [None; SLOTS];
 
+/// Written by the spawning task before a phase starts, read by the phase's tasks.
+fn spec(slot: usize) -> Option<Spec> {
+    // SAFETY: no writer runs while a phase is read.
+    unsafe { (*core::ptr::addr_of!(SPECS))[slot] }
+}
+
+fn set_spec(slot: usize, s: Option<Spec>) {
+    // SAFETY: only the spawning task writes, before the phase's tasks run.
+    unsafe { (*core::ptr::addr_of_mut!(SPECS))[slot] = s };
+}
+
 fn us(us: u64) -> u64 {
     TIMER_FREQ.saturating_mul(us) / 1_000_000
 }
@@ -175,7 +196,7 @@ fn ns(t: u64) -> u64 {
     ((t as u128) * 1_000_000_000u128 / TIMER_FREQ.max(1) as u128) as u64
 }
 fn isa() -> &'static str {
-    if cfg!(target_arch = "riscv64") { "riscv64" } else { "aarch64" }
+    crate::boot_hooks::ISA
 }
 
 fn block_until(deadline: u64) {
@@ -211,7 +232,7 @@ fn self_idx() -> usize {
 }
 
 fn periodic_task(slot: usize) {
-    let s = unsafe { (*core::ptr::addr_of!(SPECS))[slot] }.expect("rtu slot");
+    let s = spec(slot).expect("rtu slot");
     let (period, deadline) = (us(s.t_us), us(s.d_us));
     let mut release = s.offset;
     while release < s.end {
@@ -247,7 +268,7 @@ pub fn spawn() {
 /// blocks until `offset` first, so it is never running when admission pins it.
 fn start(slot: usize, s: Spec) -> bool {
     STATS[slot].reset();
-    unsafe { (*core::ptr::addr_of_mut!(SPECS))[slot] = Some(s) };
+    set_spec(slot, Some(s));
     let idx = azos_sched::task_create_affinity(NAMES[slot], periodic_task, slot, s.prio, s.hart as i8);
     let r = Reservation {
         runtime_us: s.q_us, period_us: s.t_us, deadline_us: s.d_us, 
@@ -273,7 +294,7 @@ fn collect(phase: &str, n: usize, counted: impl Fn(usize) -> bool, end: u64) -> 
     }
     let (mut jobs, mut misses) = (0u32, 0u32);
     for slot in 0..n {
-        let s = unsafe { (*core::ptr::addr_of!(SPECS))[slot] }.expect("rtu slot");
+        let s = spec(slot).expect("rtu slot");
         let st = &STATS[slot];
         let (j, m) = (st.jobs.load(Ordering::Relaxed), st.misses.load(Ordering::Relaxed));
         kprintln!(
@@ -338,7 +359,7 @@ fn phase_set(name: &str, set: &[(u64, u64, u64); 4], first: usize, harts: usize,
     let over = watch.map_or(0, |w| STATS[w].overruns.load(Ordering::Relaxed));
     let pass = ok && misses == 0 && jobs as u64 >= expect && (watch.is_none() || over >= 50);
     kprintln!(
-        "[RTUTIL] {} {} {} harts={} first_hart={} density_pct_per_hart={} hart_load_ppm={} band_load_ppm={} jobs={} expected_jobs={} misses={} overrunner_overruns={} band_throttles={} cbs_exhausted={} admitted={}",
+        "[RTUTIL] {} {} {} harts={} first_hart={} density_pct_per_hart={} hart_load_ppm={} band_load_ppm={} jobs={} expected_jobs={} misses={} overrunner_overruns={} demotions={} cbs_exhausted={} admitted={}",
         name, if pass { "PASS" } else { "FAIL" }, isa(), harts, first, density, base.total_ppm, base.band_ppm,
         jobs, expect, misses, over, band1 - band0, cbs1 - cbs0, ok);
     block_until(now() + ms(20));
@@ -347,7 +368,7 @@ fn phase_set(name: &str, set: &[(u64, u64, u64); 4], first: usize, harts: usize,
 /// The self-suspending server of the `suspend` phase: computes
 /// [`SUSPEND_RUN_US`], sleeps [`SUSPEND_GAP_US`], until `end`.
 fn suspender_task(slot: usize) {
-    let s = unsafe { (*core::ptr::addr_of!(SPECS))[slot] }.expect("rtu slot");
+    let s = spec(slot).expect("rtu slot");
     block_until(s.offset);
     while now() < s.end {
         burn(us(SUSPEND_RUN_US), &STATS[slot]);
@@ -374,7 +395,7 @@ fn phase_suspend() {
     let ok = start(0, Spec { q_us: a_us, t_us: 10_000, d_us: 10_000, work: us(a_us) * WORK_PCT / 100,
         prio: EDF_PRIO, hart: 0, offset: t0, end });
     STATS[1].reset();
-    unsafe { (*core::ptr::addr_of_mut!(SPECS))[1] = Some(b) };
+    set_spec(1, Some(b));
     let idx = azos_sched::task_create_affinity(NAMES[1], suspender_task, 1, EDF_PRIO, 0);
     let ok = ok & rt::reserve(idx, Reservation {
         runtime_us: b.q_us, period_us: b.t_us, deadline_us: b.d_us, cpu_mask: 1, band: true,
@@ -403,7 +424,7 @@ fn phase_mixed() {
     let l = Spec { q_us: 1_000, t_us: 20_000, d_us: 2_000, work: us(1_000) * WORK_PCT / 100,
         prio: EDF_PRIO + 2, hart: 0, offset: t0, end };
     STATS[1].reset();
-    unsafe { (*core::ptr::addr_of_mut!(SPECS))[1] = Some(l) };
+    set_spec(1, Some(l));
     let idx = azos_sched::task_create_affinity(NAMES[1], periodic_task, 1, l.prio, 0);
     let lr = rt::reserve(idx, Reservation {
         runtime_us: l.q_us, period_us: l.t_us, deadline_us: l.d_us, cpu_mask: 1,
@@ -418,6 +439,134 @@ fn phase_mixed() {
     kprintln!("[RTUTIL] mixed {} {} density_pct=75 hart_load_ppm={} band_load_ppm={} high={:?} low={:?} counted_jobs={} counted_misses={} low_misses={}",
         if pass { "PASS" } else { "FAIL" }, isa(), base.total_ppm, base.band_ppm, if h { "ok" } else { "refused" },
         lr.map(|_| "ok").map_err(|e| e.name()), jobs, misses, STATS[1].misses.load(Ordering::Relaxed));
+    block_until(now() + ms(20));
+}
+
+static HOG_RAN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// A fair hog that counts the time it ran, the way [`burn`] does.
+fn fair_hog(slot: usize) {
+    let gap = us(GAP_US);
+    let (mut last, mut ran) = (now(), 0u64);
+    while !STOP.load(Ordering::Acquire) {
+        let t = now();
+        let d = t.saturating_sub(last);
+        if d < gap {
+            ran += d;
+        }
+        last = t;
+    }
+    HOG_RAN[slot].store(ran, Ordering::Release);
+}
+
+/// A declared task that never stops, to the end of the phase.
+fn runaway_task(slot: usize) {
+    let s = spec(slot).expect("rtu slot");
+    block_until(s.offset);
+    while now() < s.end {
+        core::hint::spin_loop();
+    }
+    STATS[slot].done.store(true, Ordering::Release);
+}
+
+/// A task at `s.prio`, declared through [`rt::declare`]. Its index, or the refusal.
+fn start_declared(slot: usize, body: fn(usize), s: Spec) -> Result<usize, rt_core::Refusal> {
+    STATS[slot].reset();
+    set_spec(slot, Some(s));
+    let idx = azos_sched::task_create_affinity(NAMES[slot], body, slot, s.prio, s.hart as i8);
+    match rt::declare(idx, s.prio, s.q_us, s.t_us) {
+        Ok(_) => Ok(idx),
+        Err(e) => {
+            kprintln!("[RTUTIL] {} declaration refused: {}", NAMES[slot], e.name());
+            Err(e)
+        }
+    }
+}
+
+const FP_Q_US: u64 = 500;
+const FP_T_US: u64 = 10_000;
+
+fn declared_spec(prio: u32, t0: u64, end: u64) -> Spec {
+    Spec { q_us: FP_Q_US, t_us: FP_T_US, d_us: FP_T_US, work: us(FP_Q_US) * WORK_PCT / 100, prio, hart: 0, offset: t0, end }
+}
+
+fn hog_ppm(span: u64) -> u64 {
+    (HOG_RAN[0].load(Ordering::Acquire) + HOG_RAN[1].load(Ordering::Acquire)) * 1_000_000 / span.max(1)
+}
+
+fn start_hogs() {
+    for slot in 0..2 {
+        azos_sched::task_create_affinity("rtu-fair", fair_hog, slot, HOG_PRIO, 0);
+    }
+}
+
+/// Ten declared tasks beside a reservation, the IRQ thread and two fair hogs.
+fn phase_fp10() {
+    STOP.store(false, Ordering::Release);
+    let t0 = now() + ms(30);
+    let end = t0 + ms(PHASE_MS);
+    start_hogs();
+    let base = rt::hart_load(0);
+    let mut idxs = [usize::MAX; 10];
+    let mut ok = true;
+    for (i, slot) in idxs.iter_mut().enumerate() {
+        let level = if i < 9 { 3 + i as u32 } else { 11 };
+        match start_declared(i, periodic_task, declared_spec(level, t0, end)) {
+            Ok(idx) => *slot = idx,
+            Err(_) => ok = false,
+        }
+    }
+    let dl = start(10, Spec { q_us: 1_500, t_us: 10_000, d_us: 10_000, work: us(1_500) * WORK_PCT / 100,
+        prio: EDF_PRIO, hart: 0, offset: t0, end });
+    let bounds: [Option<u64>; 10] = core::array::from_fn(|i| rt::response_bound(idxs[i]));
+    // Density 10 % fits what is left of the band; the analysis does not: its period is a tenth of the others'.
+    let eleventh = start_declared(11, periodic_task, Spec { q_us: 100, t_us: 1_000, d_us: 1_000, work: 0, prio: 11, hart: 0, offset: t0, end: 0 });
+    let refused = eleventh == Err(rt_core::Refusal::Unschedulable);
+    let (jobs, misses) = collect("fp10", 11, |_| true, end);
+    STOP.store(true, Ordering::Release);
+    block_until(now() + ms(20));
+    let span = end - t0;
+    let late_bound = (0..10).filter(|&i| bounds[i].is_none_or(|b| STATS[i].resp.load(Ordering::Relaxed) > b)).count();
+    let band_work: u64 = (0..11).map(|i| STATS[i].jobs.load(Ordering::Relaxed) as u64 * spec(i).map_or(0, |s| s.work)).sum();
+    let band_ppm = band_work * 1_000_000 / span.max(1);
+    let fair_ppm = hog_ppm(span);
+    let pass = ok && dl && refused && misses == 0 && late_bound == 0 && jobs >= 1_000
+        && fair_ppm >= 20_000 && fair_ppm <= 1_000_000u64.saturating_sub(band_ppm) + BOUND_SLACK_PPM as u64;
+    kprintln!("[RTUTIL] fp10 {} {} hart_load_ppm={} declared_ok={} reservation_ok={} eleventh={:?} jobs={} misses={} over_bound={} band_ppm={} fair_ppm={}",
+        if pass { "PASS" } else { "FAIL" }, isa(), base.total_ppm, ok, dl,
+        eleventh.map(|_| "admitted").map_err(|e| e.name()), jobs, misses, late_bound, band_ppm, fair_ppm);
+    block_until(now() + ms(20));
+}
+
+/// One declared task never stops: it alone is demoted.
+fn phase_fp_overrun() {
+    STOP.store(false, Ordering::Release);
+    let t0 = now() + ms(30);
+    let end = t0 + ms(PHASE_MS);
+    start_hogs();
+    let (demoted0, ..) = rt::stats();
+    let mut ok = true;
+    let mut idxs = [usize::MAX; 4];
+    for i in 0..3 {
+        match start_declared(i, periodic_task, declared_spec(6 + i as u32, t0, end)) {
+            Ok(idx) => idxs[i] = idx,
+            Err(_) => ok = false,
+        }
+    }
+    match start_declared(3, runaway_task, declared_spec(5, t0, end)) {
+        Ok(idx) => idxs[3] = idx,
+        Err(_) => ok = false,
+    }
+    block_until(t0 + ms(PHASE_MS / 2));
+    let still: [bool; 4] = core::array::from_fn(|i| rt::task_declared(idxs[i]).is_some());
+    let runaway_fair = azos_sched::classes::class_of(idxs[3]) == Some(azos_sched::sc::Class::Fair);
+    let (demoted1, ..) = rt::stats();
+    let (jobs, misses) = collect("fp-overrun", 4, |s| s < 3, end);
+    STOP.store(true, Ordering::Release);
+    let demotions = demoted1 - demoted0;
+    let pass = ok && demotions == 1 && !still[3] && runaway_fair && still[..3].iter().all(|&d| d) && misses == 0 && jobs >= 290;
+    kprintln!("[RTUTIL] fp-overrun {} {} declared_ok={} demotions={} runaway_declared={} runaway_fair={} others_declared={:?} jobs={} misses={}",
+        if pass { "PASS" } else { "FAIL" }, isa(), ok, demotions, still[3], runaway_fair, &still[..3], jobs, misses);
     block_until(now() + ms(20));
 }
 
@@ -438,6 +587,8 @@ fn ctl_task(_: usize) {
             q_us: 1_000, t_us: 10_000, d_us: 10_000, work: ms(6), prio: EDF_PRIO, hart: 0, offset: 0, end: 0 }));
         phase_suspend();
         phase_mixed();
+        phase_fp10();
+        phase_fp_overrun();
     }
     let (_, exhausted, admitted, refused, ..) = rt::stats();
     kprintln!("[RTUTIL] done {} harts={} admitted={} refused={} cbs_exhausted={}", isa(), harts, admitted, refused, exhausted);

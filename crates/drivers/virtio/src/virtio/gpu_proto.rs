@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! virtio-gpu wire format (virtio 1.x 5.7), 2D only: the requests the driver
-//! sends, the answers it reads, the EDID's preferred mode and the damage
-//! rectangle the display is told about.
-//!
-//! Pure (`core` only), so `tests/host/fb-tests` runs it against fixed bytes.
-//! Every request is built as a fixed-size array (all fields little endian,
-//! whatever the CPU): the driver copies it into a request slot, so no encoder
-//! has a length to get wrong and none can panic.
+//! virtio-gpu wire format (virtio 1.x 5.7), 2D only.
+//! Every request is a fixed little-endian array the driver copies into a slot, so an encoder has no length to get wrong.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -20,7 +14,6 @@ pub const F_EDID: u32 = 1 << 1;
 /// `struct virtio_gpu_ctrl_hdr`: type, flags, fence id, context, ring index, pad.
 pub const HDR_LEN: usize = 24;
 
-// Requests.
 pub const CMD_GET_DISPLAY_INFO: u32 = 0x0100;
 pub const CMD_RESOURCE_CREATE_2D: u32 = 0x0101;
 pub const CMD_SET_SCANOUT: u32 = 0x0103;
@@ -29,18 +22,15 @@ pub const CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
 pub const CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
 pub const CMD_GET_EDID: u32 = 0x010a;
 
-// Answers.
 pub const RESP_OK_NODATA: u32 = 0x1100;
 pub const RESP_OK_DISPLAY_INFO: u32 = 0x1101;
 pub const RESP_OK_EDID: u32 = 0x1104;
 
-/// `VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM`: little-endian bytes B, G, R, X, which is
-/// the CPU word `0x00RRGGBB`, `azos_fb`'s `PixelFormat::XRGB8888`.
+/// `VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM`: little-endian bytes B, G, R, X, the CPU word `0x00RRGGBB`, `azos_fb`'s `PixelFormat::XRGB8888`.
 pub const FORMAT_B8G8R8X8: u32 = 2;
 /// Bytes per pixel of that format.
 pub const BYTES_PER_PIXEL: u32 = 4;
 
-/// Request sizes.
 pub const LEN_GET_DISPLAY_INFO: usize = HDR_LEN;
 pub const LEN_GET_EDID: usize = HDR_LEN + 8;
 pub const LEN_CREATE_2D: usize = HDR_LEN + 16;
@@ -54,7 +44,6 @@ pub const RESP_LEN_NODATA: usize = HDR_LEN;
 pub const RESP_LEN_DISPLAY_INFO: usize = HDR_LEN + 16 * 24;
 pub const RESP_LEN_EDID: usize = HDR_LEN + 8 + 1024;
 
-/// A rectangle in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {
     pub x: u32,
@@ -108,9 +97,7 @@ pub fn resource_create_2d(resource: u32, format: u32, width: u32, height: u32) -
     b
 }
 
-/// Attach `len` bytes at bus address `addr` as the resource's backing store:
-/// one `virtio_gpu_mem_entry` (the framebuffer is one physically contiguous
-/// block).
+/// Attach `len` bytes at bus address `addr` as one `virtio_gpu_mem_entry` (the framebuffer is one contiguous block).
 pub fn resource_attach_backing_1(resource: u32, addr: u64, len: u32) -> [u8; LEN_ATTACH_BACKING_1] {
     let mut b = hdr::<LEN_ATTACH_BACKING_1>(CMD_RESOURCE_ATTACH_BACKING);
     put32(&mut b, HDR_LEN, resource);
@@ -128,9 +115,7 @@ pub fn set_scanout(scanout: u32, resource: u32, r: Rect) -> [u8; LEN_SET_SCANOUT
     b
 }
 
-/// Copy `r` of the guest backing store to the host's resource. `offset` is the
-/// byte offset into the backing store of the rectangle's first pixel (the host
-/// then steps by the resource's own stride, `width * 4`).
+/// Copy `r` of the guest backing store to the host resource. `offset` is the byte offset of the rectangle's first pixel (the host steps by its stride, `width * 4`).
 pub fn transfer_to_host_2d(resource: u32, r: Rect, offset: u64) -> [u8; LEN_TRANSFER] {
     let mut b = hdr::<LEN_TRANSFER>(CMD_TRANSFER_TO_HOST_2D);
     put_rect(&mut b, HDR_LEN, r);
@@ -151,7 +136,6 @@ pub fn resp_type(resp: &[u8]) -> Option<u32> {
     get32(resp, 0)
 }
 
-/// What a scanout or an EDID says about the display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mode {
     pub width: u32,
@@ -162,15 +146,14 @@ pub struct Mode {
 
 /// Refresh rate when the display does not say (an EDID-less scanout).
 pub const DEFAULT_HZ: u32 = 60;
-/// What the display gets when the device reports none (Linux's default too).
+/// Mode used when the device reports none.
 pub const DEFAULT_MODE: Mode = Mode { width: 1024, height: 768, hz: DEFAULT_HZ };
 /// The largest framebuffer the driver allocates, in bytes.
 pub const MAX_FB_BYTES: u64 = 16 << 20;
 /// The largest side of a mode, in pixels (damage coordinates are 16 bits).
 pub const MAX_SIDE: u32 = 8192;
 
-/// `true` for a mode the driver can allocate: both sides in `1..=MAX_SIDE` and
-/// the framebuffer within [`MAX_FB_BYTES`].
+/// A mode the driver can allocate: both sides in `1..=MAX_SIDE` and the framebuffer within [`MAX_FB_BYTES`].
 pub fn mode_ok(m: Mode) -> bool {
     m.width >= 1
         && m.height >= 1
@@ -179,9 +162,8 @@ pub fn mode_ok(m: Mode) -> bool {
         && m.width as u64 * m.height as u64 * BYTES_PER_PIXEL as u64 <= MAX_FB_BYTES
 }
 
-/// Scanout 0 of a `GET_DISPLAY_INFO` answer: its size when the host reports it
-/// enabled with a non-empty rectangle. The refresh rate is [`DEFAULT_HZ`]: only
-/// the EDID carries one.
+/// Scanout 0 when the host reports it enabled with a non-empty rectangle.
+/// The refresh rate is [`DEFAULT_HZ`]: only the EDID carries one.
 pub fn parse_display_info(resp: &[u8]) -> Option<Mode> {
     if resp_type(resp)? != RESP_OK_DISPLAY_INFO {
         return None;
@@ -194,11 +176,8 @@ pub fn parse_display_info(resp: &[u8]) -> Option<Mode> {
     Some(Mode { width: w, height: h, hz: DEFAULT_HZ })
 }
 
-/// The preferred mode of a base EDID block (the first detailed timing
-/// descriptor, EDID 1.4 3.10.2). `None` when the block is not an EDID (header
-/// or checksum wrong), when the first descriptor is not a timing, or when it
-/// describes no pixels. The refresh rate is pixel clock over the blanking-
-/// inclusive frame, kept only within 24..=240 Hz, else [`DEFAULT_HZ`].
+/// Preferred mode of a base EDID block (first detailed timing, EDID 1.4 3.10.2).
+/// `None` when it is not an EDID, the first descriptor is not a timing, or it has no pixels. Refresh is pixel clock over the blanking-inclusive frame, kept only within 24..=240 Hz, else [`DEFAULT_HZ`].
 pub fn parse_edid_block(edid: &[u8]) -> Option<Mode> {
     const HEADER: [u8; 8] = [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0];
     let block = edid.get(..128)?;
@@ -223,14 +202,12 @@ pub fn parse_edid_block(edid: &[u8]) -> Option<Mode> {
     Some(Mode { width: hactive, height: vactive, hz })
 }
 
-/// The preferred mode of a `GET_EDID` answer: `size` bytes of EDID follow the
-/// header and the size word.
+/// Preferred mode of a `GET_EDID` answer: `size` bytes of EDID follow the header and the size word.
 pub fn parse_edid(resp: &[u8]) -> Option<Mode> {
     parse_edid_block(edid_blob(resp)?)
 }
 
-/// The EDID bytes of a `GET_EDID` answer (at most 1024 of them), `None` when
-/// the answer is not an EDID response.
+/// EDID bytes of a `GET_EDID` answer (at most 1024), or `None` when it is not an EDID response.
 pub fn edid_blob(resp: &[u8]) -> Option<&[u8]> {
     if resp_type(resp)? != RESP_OK_EDID {
         return None;
@@ -239,18 +216,13 @@ pub fn edid_blob(resp: &[u8]) -> Option<&[u8]> {
     resp.get(HDR_LEN + 8..)?.get(..size.min(1024))
 }
 
-/// The mode to use: the EDID's preferred one, else the scanout's size, else the
-/// default; the first of them the driver can allocate.
+/// EDID's preferred mode, else the scanout size, else the default. The first of them the driver can allocate.
 pub fn choose_mode(edid: Option<Mode>, info: Option<Mode>) -> Mode {
     [edid, info].into_iter().flatten().find(|&m| mode_ok(m)).unwrap_or(DEFAULT_MODE)
 }
 
-/// The rectangle of the framebuffer changed since the display was last told,
-/// kept in one word so any context (an interrupt handler, the panic screen) can
-/// add to it and the context that commits can take it, with no lock.
-///
-/// `x0 | y0 << 16 | x1 << 32 | y1 << 48`, the end coordinates exclusive; zero
-/// is empty (a non-empty rectangle has `x1 > 0`).
+/// Pending damage in one word, so an interrupt or the panic screen can add to it and the committer can take it, with no lock.
+/// `x0 | y0 << 16 | x1 << 32 | y1 << 48`, ends exclusive. Zero is empty (a non-empty rectangle has `x1 > 0`).
 pub struct Damage(AtomicU64);
 
 fn pack(x0: u32, y0: u32, x1: u32, y1: u32) -> u64 {
@@ -298,7 +270,6 @@ impl Damage {
         Some(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
     }
 
-    /// Is anything pending?
     pub fn pending(&self) -> bool {
         self.0.load(Ordering::Acquire) != 0
     }

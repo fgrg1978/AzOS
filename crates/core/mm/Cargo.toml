@@ -6,6 +6,7 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
 [dependencies]
+azos_memory_api = { path = "../memory-api" }
 azos_percpu = { workspace = true }
 azos_abi = { workspace = true }
 azos_arch = { workspace = true }
@@ -19,8 +20,8 @@ azos_bytepipe = { workspace = true }
 azos_decision = { workspace = true }
 
 [features]
-# Sealed frame runs (`sealed`): the system image's window and the Linux
-# runtime's shared segments. Off, nothing is sealed and no frame is one.
+# Sealed frame runs (`sealed`): the system image's window, the Linux
+# runtime's shared segments and the Linux vDSO object. Off, nothing is sealed and no frame is one.
 sealed = []
 # Kconfig AZ_MODULES_KERNEL: the pool `.az` modules are loaded into ring 0 from
 # (src/vmm_kmod.rs), reserved at boot, its text flipped RW <-> RX per module.
@@ -63,6 +64,7 @@ lat-trace = []
 # Canaries only (SLAB), host rows in tests/host/mm-tests: a slab hands
 # a freed object out without unlinking it; objects are carved off alignment.
 slab-freelist-canary = []
+slab-seed-address-canary = []
 # Canaries only (physical memory): blocks never merge; a split drops the
 # upper half; a cache refill is one frame short; a cache drain loses the
 # frames; two frames share a descriptor; the second-to-last COW holder frees.
@@ -92,6 +94,11 @@ refcount-canary = []
 # Canary only: `free_pages` leaves out the frames a cache refill or flush has in
 # flight; ktest `pmm_free_pages_counts_frames_in_flight` goes red.
 pmm-inflight-canary = []
+# Canaries only: `free` takes a reserved frame back; a refused free is not counted; teardown frees a user leaf onto
+# a frame no free takes (host rows, tests/host/mm-tests and syscall-tests).
+pmm-claim-reserved-canary = []
+pmm-bad-free-uncounted-canary = []
+teardown-owns-any-canary = []
 # Canary only: the frame budget's charge tests the limit and stores in two steps (host row, tests/host/mm-tests).
 budget-racy-charge-canary = []
 # Canaries only (host rows, tests/host/mm-tests, sched-wake-tests): a dead Domain keeps the growth it took from the pool;
@@ -326,6 +333,24 @@ memobj-move-keeps-map-canary = []
 memobj-share-no-narrow-canary = []
 memobj-charge-stays-canary = []
 memobj-protect-max-canary = []
+file-private-lease-ignored-canary = []
+file-lease-child-unshared-canary = []
+# Host canaries of the shared file mapping's holder (ipc-tests memobj, syscall-tests): the end of a writable holder marks its pages, a leaf is published only by a holder, under the table lock.
+file-holder-end-no-dirty-canary = []
+file-forget-space-no-dirty-canary = []
+file-leaf-unlocked-canary = []
+file-leaf-holder-ignored-canary = []
+file-fill-unmapped-canary = []
+file-protect-reaches-canary = []
+# Host canaries of containment (ipc-tests memobj, syscall-tests file_contain): the pass, its dirty marks, its shootdown, the booking and the grant while contained, and the worker's reading of the level.
+contain-dirty-before-shootdown-canary = []
+contain-shootdown-skipped-canary = []
+contain-store-allowed-canary = []
+contain-holder-skipped-canary = []
+contain-booked-as-given-canary = []
+contain-asked-ignored-canary = []
+contain-dirty-skipped-canary = []
+contain-worker-trusts-edge-canary = []
 memobj-cow-no-break-canary = []
 memobj-no-kernel-map-canary = []
 # A kernel view is made of any owner's object, not only of a kernel object.
@@ -358,7 +383,7 @@ object-mapper-pin-canary = []
 swap-rmap-skip-canary = []
 swap-building-gone-canary = []
 swap-install-count-narrow-canary = []
-swap-cover-unchecked-canary = []
+shm-leaf-unchecked-canary = []
 swap-ready-ignored-canary = []
 swap-access-unchecked-canary = []
 contig-split-shoots-at-once-canary = []

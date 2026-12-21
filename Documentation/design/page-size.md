@@ -169,7 +169,7 @@ This is the opposite model from the previous section: reservation is
 opportunistic and reversible, the locked-row region is declared, static and
 permanent.
 
-Source: `config/kernel/Kconfig.mm` (`MM_THP_RESV`), `crates/core/mm/src/resv.rs`,
+Source: `crates/core/mm/Kconfig.mm` (`MM_THP_RESV`), `crates/core/mm/src/resv.rs`,
 `crates/core/mm/src/pager.rs`, `crates/core/mm/src/vmm.rs`.
 
 ## 5. Contiguous runs of small leaves
@@ -272,7 +272,7 @@ Source: `arch/api/src/lib.rs`, `arch/aarch64/src/cpu/features.rs`,
 - Out of scope: a runtime choice of base page; promotion of executable or
   copy-on-write memory; a contiguous-run counterpart on x86_64.
 
-Source: `config/kernel/Kconfig.mm` (`MM_THP_RESV`), `config/arch/Kconfig.isa`,
+Source: `crates/core/mm/Kconfig.mm` (`MM_THP_RESV`), `config/arch/Kconfig.isa`,
 `crates/core/mm/src/vmm.rs`.
 
 ## 8. References

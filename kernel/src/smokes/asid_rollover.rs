@@ -1,26 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! ktest `asid_rollover_no_stale_translation` (N12, Kconfig `TLB_RETAIN`).
-//!
-//! Two address spaces A and B map the same VA to different frames and get
-//! the SAME ASID in consecutive generations (a forced rollover between the
-//! two allocations; with `ASID_BITS=1` every allocation is one). Task X runs
-//! on A and reads the VA, which caches A's translation under that ASID;
-//! then it yields straight to task Y on B (both pinned to one hart, so no
-//! other ASID is installed in between). Y must read B's frame: the switch
-//! sees a generation the hart has not flushed for and flushes.
-//!
-//! Canary (runtime): `canary=asid-rollover-noflush` skips that generation
-//! flush, so Y reads A's frame through the stale entry: `not ok`. Under
-//! QEMU it discriminates only where the emulated TLB keeps entries across
-//! a root write with an unchanged tag (aarch64: yes, `TTBR0_EL1` writes
-//! flush only on an ASID change: red, booted). QEMU 11.0 riscv64 stays
-//! green under the armed canary (booted): it does not discriminate there,
-//! and the boot does not separate whether QEMU drops the entry on the `satp`
-//! write or the skip was not reached (a STALE hart still flushes). QEMU
-//! x86_64 `-cpu max` (microvm) probes no PCID: `retaining()` is false, the
-//! test returns `ok` without running, so neither the row nor its canary says
-//! anything there.
+//! Two address spaces map one VA to different frames and take the same ASID across a forced rollover (`ASID_BITS=1` makes every allocation one). Both tasks share a hart, so Y must read B's frame: the switch flushes a generation this hart has not flushed.
+//! Canary (runtime): `canary=asid-rollover-noflush` skips that generation flush, so Y reads A's frame through the stale entry: `not ok`.
+//! QEMU discriminates only where an unchanged tag keeps TLB entries across a root write (aarch64: `TTBR0_EL1` writes flush only on an ASID change, so the armed canary goes red). riscv64 stays green: a STALE hart still flushes, and the boot does not separate that from a `satp` write dropping the entry.
+//! x86_64 `-cpu max` (microvm) probes no PCID: `retaining()` is false, the test returns `ok` without running, so neither the row nor its canary says anything there.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -29,8 +12,7 @@ use azos_mm::{addr, pmm, vmm};
 
 const PRIO: u32 = 4;
 
-/// Far from every mapping (the `tlb_probe` choice): riscv64 vpn2 = 128,
-/// inside aarch64's 39-bit TTBR0 range; x86_64 PML4 slot 1.
+/// Far from every mapping: riscv64 vpn2 = 128, inside aarch64's 39-bit TTBR0 range, x86_64 PML4 slot 1.
 #[cfg(not(target_arch = "x86_64"))]
 const VA: usize = 0x20_0000_0000 + 0x10_0000;
 #[cfg(target_arch = "x86_64")]
@@ -46,8 +28,7 @@ static ROOT_B: AtomicUsize = AtomicUsize::new(0);
 static WB: AtomicUsize = AtomicUsize::new(0);
 static RA: AtomicU64 = AtomicU64::new(0);
 static RB: AtomicU64 = AtomicU64::new(0);
-/// 0 ok; 1 X never ran on A; 2 Y never ran on B; 3 the two ASIDs differ;
-/// 4 a read faulted. The first failure wins (`fail`).
+/// 0 ok, 1 X never ran on A, 2 Y never ran on B, 3 the ASIDs differ, 4 a read faulted. The first failure wins.
 static WHY: AtomicU32 = AtomicU32::new(0);
 
 fn fail(why: u32) {
@@ -58,14 +39,12 @@ fn fail(why: u32) {
 struct Load { value: u64, cause: u64 }
 
 unsafe extern "C" {
-    /// `tlb_probe.rs`'s fault-safe 8-byte load (cause 0 = no fault).
+    /// Fault-safe 8-byte load. Cause 0 means no fault.
     fn azos_tlb_probe_load(va: usize) -> Load;
 }
 
-/// The root word this hart's translation register holds now, comparable with
-/// a word from `asid::new_root_word` as is. Only x86_64 normalises: CR3 bit 63
-/// is the write-only no-flush bit. riscv64's bit 63 is `satp.MODE` (Sv39 = 8)
-/// and is part of the word, so it is compared, never masked.
+/// Live root word, comparable with `asid::new_root_word`.
+/// x86_64 clears CR3 bit 63, the write-only no-flush bit. riscv64 bit 63 is `satp.MODE` (Sv39 = 8) and is compared, never masked.
 fn live_word() -> usize {
     #[cfg(target_arch = "riscv64")]
     { azos_arch::cpu::read_satp() }

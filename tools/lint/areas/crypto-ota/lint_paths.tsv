@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Paths of the lints of this area (tools/lint/lint_select.py): label, TAB, globs.
+crypto source lint	@src @cargo tools/lint/task_place_lint.py tools/lint/task_place_lint.baseline
+advisories	*Cargo.lock deny.toml third_party/advisory-db/**

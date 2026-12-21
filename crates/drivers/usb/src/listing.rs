@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! One [`Row`] per slot, no pipe. `usb/devN` is slot - 1. `class` 9 is a hub.
+//! One [`Row`] per slot. No pipe. `usb/devN` is slot minus 1. Class 9 is a hub.
 
 use azos_devif::outcome::OK;
 use azos_devif::Out;
@@ -160,7 +160,7 @@ mod tree {
         Ok(Ids { devices, changes, dev })
     }
 
-    /// How many values could not be written.
+    /// How many values were not written.
     pub fn refresh(w: &Writer<'_>, ids: &Ids, l: &Lister) -> u32 {
         let mut bad = 0;
         let mut put = |id: NodeId, v: u64| {

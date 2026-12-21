@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The MPU-6050 6-axis IMU: the chip logic over an [`I2cCall`] bound to the
-//! device. No statics, no clock, no kernel function; the host owns the bus,
-//! the acquisition stamp and the calibration offsets.
 
 use azos_devif::i2c::{read_regs, write_bytes};
 use azos_devif::I2cCall;
@@ -21,10 +18,8 @@ const REG_WHO_AM_I: u8 = 0x75;
 
 const WHO_AM_I: u8 = 0x68;
 
-/// Bytes of one sample burst.
 pub const BURST_LEN: usize = 14;
 
-/// Scaled IMU reading.
 #[derive(Clone, Copy)]
 pub struct ImuData {
     /// Accelerometer in milli-g (1 g = 1000).  [X, Y, Z].
@@ -35,7 +30,6 @@ pub struct ImuData {
     pub temp_cdeg: i32,
 }
 
-/// Why [`Mpu6050::init`] did not leave the chip configured.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InitError {
     /// WHO_AM_I could not be read.
@@ -55,8 +49,7 @@ impl<B: I2cCall> Mpu6050<B> {
         Mpu6050 { bus }
     }
 
-    /// Verify WHO_AM_I, wake the chip (clear SLEEP), 1 kHz sample rate, DLPF
-    /// at ~44 Hz, +-250 deg/s and +-2 g.
+    /// Verify WHO_AM_I, wake the chip (clear SLEEP), 1 kHz sample rate, DLPF at ~44 Hz, +-250 deg/s and +-2 g.
     pub fn init(&mut self) -> Result<(), InitError> {
         let mut wai = [0u8; 1];
         read_regs(&mut self.bus, REG_WHO_AM_I, &mut wai).map_err(|_| InitError::NotFound)?;
@@ -75,8 +68,7 @@ impl<B: I2cCall> Mpu6050<B> {
         Ok(())
     }
 
-    /// One burst of the 14 sample registers. The outcome code of the failed
-    /// transfer, never a partial burst.
+    /// One burst of the 14 sample registers. The outcome code of the failed transfer, never a partial burst.
     pub fn read_raw(&mut self) -> Result<[u8; BURST_LEN], u32> {
         let mut raw = [0u8; BURST_LEN];
         read_regs(&mut self.bus, REG_ACCEL_XOUT_H, &mut raw)?;
@@ -84,8 +76,7 @@ impl<B: I2cCall> Mpu6050<B> {
     }
 }
 
-/// The burst (accel, temp, gyro, big-endian) in physical units, with
-/// `accel_offset_mg` (calibration, milli-g) taken off the accelerometer.
+/// The burst (accel, temp, gyro, big-endian) in physical units, with `accel_offset_mg` (calibration, milli-g) taken off the accelerometer.
 pub fn scale(raw: &[u8; BURST_LEN], accel_offset_mg: [i32; 3]) -> ImuData {
     let i16be = |hi: u8, lo: u8| -> i16 { ((hi as u16) << 8 | lo as u16) as i16 };
 

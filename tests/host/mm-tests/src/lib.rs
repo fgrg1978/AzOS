@@ -2,34 +2,34 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The real allocator, against the kernel's own `PAGE_SIZE`.
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host allocator tests use only selected address operations")]
 #[path = "../../../../crates/core/mm/src/addr.rs"]
 mod addr;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host allocator tests use only selected frame operations")]
 #[path = "../../../../crates/core/mm/src/frame.rs"]
 mod frame;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the suite exercises the buddy allocator without kernel allocation callers")]
 #[path = "../../../../crates/core/mm/src/buddy.rs"]
 mod buddy;
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises zone policies on simulated memory")]
 #[path = "../../../../crates/core/mm/src/zone.rs"]
 mod zone;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the suite exercises physical allocation without kernel boot")]
 #[path = "../../../../crates/core/mm/src/pmm.rs"]
 mod pmm;
 
 // No page table and no dereference, so the host can run the real rule.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises write and execute permissions on host")]
 #[path = "../../../../crates/core/mm/src/wx.rs"]
 mod wx;
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises the copy-on-write table through the paging fixture")]
 #[path = "../../../../crates/core/mm/src/cow_table.rs"]
 mod cow_table;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the suite exercises allocation budgets without kernel task accounting")]
 #[path = "../../../../crates/core/mm/src/budget.rs"]
 mod budget;
 
@@ -39,26 +39,26 @@ mod kmem_charge;
 #[cfg(test)]
 mod livepatch;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the suite exercises mapping bookkeeping without installing hardware mappings")]
 #[path = "../../../../crates/core/mm/src/mapping.rs"]
 mod mapping;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the suite exercises slot bookkeeping without kernel capability dispatch")]
 #[path = "../../../../crates/core/mm/src/slot.rs"]
 mod slot;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the suite exercises stack lists without kernel thread creation")]
 #[path = "../../../../crates/core/mm/src/kstack_lists.rs"]
 mod kstack_lists;
 #[cfg(test)]
 mod kstack_tests;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the suite exercises frame reservations without the kernel fault path")]
 #[path = "../../../../crates/core/mm/src/resv.rs"]
 mod resv;
 #[cfg(test)]
 mod thp_resv;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the suite exercises slab allocation without kernel boot")]
 #[path = "../../../../crates/core/mm/src/slab.rs"]
 mod slab;
 #[cfg(test)]
@@ -66,18 +66,21 @@ mod slab_tests;
 #[cfg(test)]
 mod slab_harden;
 
-#[allow(dead_code)]
+#[path = "../../../../crates/core/mm/src/boot_cache.rs"]
+mod boot_cache;
+
+#[allow(dead_code, reason = "cfg(test) exercises page table routines on simulated memory")]
 #[path = "../../../../crates/core/mm/src/pt.rs"]
 mod pt;
 #[cfg(feature = "pt-pool")]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises the page table pool with simulated frames")]
 #[path = "../../../../crates/core/mm/src/ptpool.rs"]
 mod ptpool;
 #[cfg(feature = "pt-protection")]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the suite exercises page table protection without hardware permission changes")]
 #[path = "../../../../crates/core/mm/src/ptprot.rs"]
 mod ptprot;
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises PTE installation through host stubs")]
 #[path = "../../../../crates/core/mm/src/pte_install.rs"]
 mod pte_install;
 #[cfg(test)]
@@ -154,7 +157,7 @@ mod pte_install_tests {
     }
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises roster accounting without kernel teardown")]
 #[path = "../../../../crates/core/mm/src/roster.rs"]
 mod roster;
 
@@ -1319,10 +1322,10 @@ mod mapping_tests {
     }
 }
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the suite exercises compressed paging with a host heap")]
 #[path = "../../../../crates/core/mm/src/zpool.rs"]
 mod zpool;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the suite exercises selected aging policies without a reclaim thread")]
 #[path = "../../../../crates/core/mm/src/aging.rs"]
 mod aging;
 #[cfg(test)]
@@ -1331,10 +1334,10 @@ mod aging_rows;
 #[cfg(test)]
 #[path = "zpool.rs"]
 mod zpool_rows;
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises swap with simulated backing storage")]
 #[path = "../../../../crates/core/mm/src/swap.rs"]
 mod swap;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the swap fixture reuses partition parsing without boot discovery")]
 #[path = "../../../../crates/drivers/block/src/partition.rs"]
 mod partition;
 #[cfg(test)]
@@ -1358,3 +1361,5 @@ mod mmap_file;
 mod pgsz;
 #[cfg(test)]
 mod marker_pte;
+#[cfg(test)]
+mod reclaim_pin_sources;

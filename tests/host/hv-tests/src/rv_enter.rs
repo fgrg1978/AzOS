@@ -1,16 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A riscv64 vCPU's entry (`ext/hv/guest.rs`): the registers of the first
-//! entry, the emulated access the guest resumes after, the virtual interrupt
-//! lines as `hvip`, the decode of what stopped it, and the vCPU loop serving
-//! the guest's accesses to the PLIC in place through the real `Vplic`.
-//!
-//! WHY. Every one of these is a guest that hangs or reads garbage in early
-//! boot with nothing to say why: a load that does not sign-extend, a `wfi`
-//! that is not stepped over, an external interrupt line that is never
-//! withdrawn after the claim. The CSR half of the entry is the one thing
-//! these cannot run (S6, QEMU `h=on`): the pure half is what is tested here,
-//! with a fake hart that plays the guest from a script.
+//! The CSR half cannot run here (S6, QEMU `h=on`); a fake hart plays the guest.
 
 use crate::fakes::FakeHv;
 use crate::glue::rv::{
@@ -40,8 +30,7 @@ fn state(c: &GuestCtx) -> VcpuState {
     guest::load(c)
 }
 
-// Instruction words, as `htinst` carries them (bits 1:0 = 0b11 for a 32-bit
-// instruction; a compressed one has bit 1 clear and bit 0 set).
+// `htinst` carries the instruction: bits 1:0 = 0b11 for 32-bit, bit 1 clear and bit 0 set when compressed.
 const fn lw(rd: u32, funct3: u32) -> u64 {
     ((funct3 << 12) | (rd << 7) | 0x03) as u64
 }
@@ -59,15 +48,11 @@ fn trap(f: &mut GuestFrame, scause: u64, gpa: u64, htinst: u64) {
 const LOAD_FAULT: u64 = 21;
 const STORE_FAULT: u64 = 23;
 
-// ── the order of the hart id, the flush decision and the interrupts ───────
-
-/// A thread the scheduler moves: while its interrupts are on, it migrates to
-/// the next hart right after it reads the hart id (the worst place for it).
+/// While interrupts are on, migrates to the next hart right after reading the hart id.
 struct Migrating {
     cur: u64,
     harts: u64,
     irqs_on: bool,
-    /// The hart each `run` executed on, and whether it was asked to flush.
     ran: Vec<(u64, bool)>,
 }
 
@@ -102,7 +87,6 @@ impl guest::Hart for Migrating {
 fn the_vcpu_moved_between_harts_flushes_on_each_move_and_records_where_it_ran() {
     let mut c = ctx(0);
     let mut h = Migrating::placed_on(0);
-    // The scheduler places the thread on these harts before successive entries.
     let placed = [1u64, 1, 2, 0, 0, 3];
     for &hart in &placed {
         h.cur = hart;
@@ -120,9 +104,6 @@ fn the_vcpu_moved_between_harts_flushes_on_each_move_and_records_where_it_ran() 
 
 #[test]
 fn the_hart_id_is_read_with_the_interrupts_off() {
-    // Discriminates: the order before the fix (id and `begin`, then the
-    // interrupts off) lets the thread migrate in between, so the hart the
-    // flush was decided for is not the one the guest runs on.
     let mut c = ctx(0);
     let mut st = guest::load(&c);
     let mut h = Migrating::placed_on(1);
@@ -131,14 +112,11 @@ fn the_hart_id_is_read_with_the_interrupts_off() {
     guest::Hart::irqs_off(&mut h);
     assert_ne!(h.cur, st.last_hart, "the old order records a hart the guest then does not run on");
     assert!(prep.flush);
-    // The new order cannot be caught out the same way.
     let mut c2 = ctx(0);
     let mut h2 = Migrating::placed_on(1);
     unsafe { guest::enter_vcpu(&mut h2, &mut c2, 0) };
     assert_eq!(h2.cur, state(&c2).last_hart);
 }
-
-// ── begin ───────────────────────────────────────────────────────────────
 
 #[test]
 fn the_first_entry_starts_the_boot_vcpu_as_the_sbi_promises() {
@@ -186,8 +164,6 @@ fn a_started_vcpu_keeps_its_registers_across_entries() {
     // The first-entry registers are not applied twice.
     assert_eq!(again.frame.gpr[11], 0x99);
 }
-
-// ── the access the guest resumes after ──────────────────────────────────
 
 fn resume(htinst: u64, size: u8, reg: u8, insn_len: u8, value: u64, write: bool) -> GuestFrame {
     let mut c = ctx(0);
@@ -242,16 +218,14 @@ fn load_value_truncates_to_the_access() {
     assert_eq!(guest::load_value(0x7FFF_FFFF, 4, true), 0x7FFF_FFFF);
 }
 
-// ── the lines ───────────────────────────────────────────────────────────
-
 #[test]
 fn the_levels_follow_their_lines_and_the_software_interrupt_is_an_edge() {
     let h = guest::lines_to_hvip(0, VSSIP | VSTIP | VSEIP);
     assert_eq!(h, VSSIP | VSTIP | VSEIP);
-    // Timer and external withdrawn when their lines are absent...
+    // Timer and external are withdrawn when their lines are absent.
     let h = guest::lines_to_hvip(h, 0);
     assert_eq!(h, VSSIP, "...the software interrupt stays until the guest clears it");
-    // ...and other bits of `hvip` are untouched.
+    // Other bits of `hvip` are untouched.
     assert_eq!(guest::lines_to_hvip(1 << 4, VSEIP), (1 << 4) | VSEIP);
     // Lines that are not VS interrupts are ignored.
     assert_eq!(guest::lines_to_hvip(0, 1 << 3 | 1 << 20), 0);
@@ -276,8 +250,6 @@ fn the_lines_reach_hvip_on_the_next_entry() {
     guest::begin(&mut st, &mut c, 0);
     assert_eq!(st.vs.hvip, 0, "no longer due: withdrawn");
 }
-
-// ── finish ──────────────────────────────────────────────────────────────
 
 fn stopped(scause: u64, stval: u64, htval: u64, htinst: u64) -> (VcpuState, GuestCtx, Exit) {
     let mut c = ctx(0);
@@ -347,9 +319,6 @@ fn what_the_loop_does_not_serve_faults() {
     assert!(matches!(stopped(LOAD_FAULT, 0, 0x4000_1000 >> 2, fld).2, Exit::Fault { .. }));
 }
 
-// ── the loop, the PLIC and the fake hart ────────────────────────────────
-
-/// What the fake guest does at its next stop.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Step {
     Load { gpa: u64, reg: u32 },
@@ -358,12 +327,10 @@ pub(crate) enum Step {
     HartStop,
 }
 
-/// A hart that plays a guest: each entry runs the real `begin`, stops the way
-/// the next step says, and runs the real `finish`.
+/// Each entry runs the real `begin`, stops as the next step says, then the real `finish`.
 pub(crate) struct FakeHart {
     inner: FakeHv,
     script: Mutex<VecDeque<Step>>,
-    /// The state the guest found at each entry.
     pub(crate) seen: Mutex<Vec<VcpuState>>,
 }
 
@@ -439,15 +406,11 @@ impl Hypervisor for FakeHart {
     fn remote_fence(&self, _ctx: &GuestCtx, _fence: &RemoteFence) {}
 }
 
-/// The kernel's end, reduced to what the PLIC path needs: one VM's PLIC and
-/// the device lines that rise after given entries.
 struct PlicHost {
     plic: Vplic,
-    /// `(after_entries, source)`: a device raises `source` once the guest has
-    /// stopped that many times.
+    /// `(after_entries, source)`: the device raises `source` once the guest has stopped that many times.
     devices: Vec<(usize, usize)>,
     stops: usize,
-    /// The lines `take_irqs` handed each entry.
     irqs: Vec<u64>,
     parks: u32,
 }
@@ -533,8 +496,6 @@ const CLAIM0: u64 = P + 0x20_0004;
 
 #[test]
 fn the_guest_programs_the_plic_takes_the_interrupt_and_claims_it() {
-    // Priority 1 for source 3, enable it for context 0, threshold 0; a device
-    // raises it after the 4th stop; the guest waits, claims, completes.
     let steps = [
         Step::Store { gpa: PRIO3, reg: 5, val: 1 },
         Step::Store { gpa: ENABLE0, reg: 6, val: 1 << 3 },
@@ -553,25 +514,21 @@ fn the_guest_programs_the_plic_takes_the_interrupt_and_claims_it() {
 
     let seen = hv.seen.lock().unwrap();
     assert_eq!(seen.len(), steps.len());
-    // The device's edge lands at entry 4 (the one after the wfi): the guest
-    // finds VSEIP pending there, and not before.
+    // The device's edge lands at entry 4, after the wfi: VSEIP pending there, and not before.
     assert_eq!(host.irqs, vec![0, 0, 0, 0, VSEIP, 0, 0, 0]);
     assert_eq!(seen[3].vs.hvip, 0);
     assert_eq!(seen[4].vs.hvip, VSEIP);
-    // Entry 5 is after the claim read: the guest has the id in a0, and the
-    // claim lowered the line, so VSEIP is withdrawn at that very entry.
+    // Entry 5 is after the claim read: a0 has the id, and the claim has withdrawn VSEIP.
     assert_eq!(seen[5].frame.gpr[10], 3, "claim returns the source");
     assert_eq!(seen[5].vs.hvip, 0);
     // A second claim finds nothing: the edge was taken.
     assert_eq!(seen[7].frame.gpr[11], 0);
-    // The wfi parked the thread and was stepped over.
     assert_eq!(host.parks, 1);
 }
 
 #[test]
 fn an_access_outside_the_plic_window_still_goes_to_the_bus() {
-    // A load below the window and one just past it: both read 0 off the bus
-    // (no device window there) and the PLIC state is untouched.
+    // No device window below or just past it, so both read 0 off the bus and the PLIC is untouched.
     let steps = [
         Step::Store { gpa: PRIO3, reg: 5, val: 7 },
         Step::Load { gpa: P - 4, reg: 9 },

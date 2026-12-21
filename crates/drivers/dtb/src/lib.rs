@@ -1,28 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Flattened Device Tree (FDT) parser for bare-metal RISC-V.
-//!
-//! No alloc, no heap, no external dependencies.  Parses the DTB blob
-//! that firmware (OpenSBI / U-Boot) passes in `a1` at kernel entry and
-//! returns a [`DtbInfo`] with the fields the kernel needs to
-//! self-configure at boot.
-//!
-//! All multi-byte integers in FDT are **big-endian**.
+//! Early-boot FDT parser. Reads big-endian cells directly from the firmware blob without allocating.
 
-// `cfg_attr` rather than a bare `#![no_std]` because this file is pulled whole
-// into `tests/host/regression-tests` with `#[path]`, to exercise the real parser
-// rather than a copy. An inner attribute is only legal at a crate root, so as a
-// module it warned on every host build -- and warnings in host suites were not
-// gated, so it warned for as long as it has existed.
-//
-// The guarantee is not weakened: this crate is only ever built for
-// `target_os = "none"` or `"azos"`, where the attribute applies, and there it would fail to
-// compile at all if anything reached for `std`.
+// Host regression tests include this crate root as a module, where `no_std` does not apply.
 #![cfg_attr(any(target_os = "none", target_os = "azos"), no_std)]
 
-// ---------------------------------------------------------------
-// FDT structure-block token constants
-// ---------------------------------------------------------------
 const FDT_MAGIC: u32 = 0xd00d_feed;
 const FDT_BEGIN_NODE: u32 = 1;
 const FDT_END_NODE: u32 = 2;
@@ -35,30 +17,9 @@ const FDT_END: u32 = 9;
 /// header, so it is rejected outright.
 const FDT_HEADER_SIZE: usize = 40;
 
-/// Hard upper bound on the blob size we are willing to walk.
-///
-/// WHY THIS EXISTS — do not remove as "redundant":
-/// `totalsize` is an attacker/firmware-controlled u32 read from the very
-/// first bytes of the blob, and it is the *only* bound `walk()` has. With
-/// it unclamped, a blob claiming `totalsize = 0xFFFF_FFFF` licenses the
-/// walker to march ~4 GiB past the end of physical RAM. That happens at
-/// `kernel/src/main.rs` before the trap handler is useful, and with
-/// `panic = "abort"` a load access fault there is a full board reset with
-/// no diagnostics.
-///
-/// 4 MiB is deliberately generous: real DTBs are ~10-100 KiB (QEMU virt
-/// with 8 harts is under 8 KiB), and even the largest server-class device
-/// trees stay well under 1 MiB. Anything above this is malformed, not big.
-///
-/// Consequence of tripping this bound: `dtb_parse` returns `None` and the
-/// kernel falls back to its hardcoded memory map / CPU count. That is a
-/// degraded boot, never a fatal one — which is exactly why the bound is
-/// safe to enforce strictly.
+/// Firmware supplies `totalsize`, which bounds every walk. Reject implausibly large
+/// extents before early boot follows an offset outside mapped RAM.
 const MAX_DTB_SIZE: usize = 4 * 1024 * 1024;
-
-// ---------------------------------------------------------------
-// Public types
-// ---------------------------------------------------------------
 
 /// Every ISA fact of [`DtbInfo`], its field and how a CPU node declares it.
 macro_rules! cpu_isa_facts {
@@ -146,41 +107,19 @@ pub struct DtbInfo {
     pub num_cpus: usize,
     /// Compatible string from the root node (NUL-terminated, truncated).
     pub compatible: [u8; 64],
-    /// `/cpus/cpu@0` declares the Sstc extension: its `riscv,isa` string has
-    /// an `_sstc` segment, or its `riscv,isa-extensions` list has the entry
-    /// `sstc`. Exact tokens only — `_sstcx` and `_ssstc` do not count.
-    ///
-    /// This says the hart implements `stimecmp`, not that the firmware let
-    /// S-mode reach it (`menvcfg.STCE`); see `clint::timer_select`.
+    /// Every enabled hart declares Sstc. S-mode access to `stimecmp` still depends on `menvcfg.STCE`.
     pub isa_sstc: bool,
-    /// `/cpus/cpu@0` declares the Zicboz extension (`cbo.zero`): same exact-
-    /// token match as [`Self::isa_sstc`], against the `zicboz` token.
-    ///
-    /// This says the hart *implements* `cbo.zero`, not that it is safe to
-    /// execute yet — that needs a trap-safe execution
-    /// probe on top of this (`azos_arch::cache::zicboz_select`), the same
-    /// two-step discipline `isa_sstc` already uses for `stimecmp`.
+    /// Every enabled hart declares Zicboz. The kernel probes `cbo.zero` before using it.
     pub isa_zicboz: bool,
-    /// `riscv,cboz-block-size` from `/cpus/cpu@0`: the block size in bytes
-    /// `cbo.zero` operates on. `0` means the property was absent or
-    /// malformed (wrong cell count) — Zicboz block size is implementation-
-    /// defined and must never be assumed (64 is the common case, not a
-    /// guarantee); see the Linux `riscv,cboz-block-size` device-tree binding
-    /// and QEMU's `hw/riscv/virt.c`, which both source it the same way.
+    /// `cpu@0`'s `riscv,cboz-block-size` in bytes. Zero means unknown.
     pub cboz_block_size: u32,
-    /// `/cpus/cpu@0` declares the Zicbom extension (`cbo.clean`,
-    /// `cbo.flush`): the same exact-token match as [`Self::isa_zicboz`], and
-    /// likewise only the first of two steps (`azos_arch::cache::zicbom_select`
-    /// probes it).
+    /// Every enabled hart declares Zicbom. The kernel probes cache-block management before use.
     pub isa_zicbom: bool,
     /// `riscv,cbom-block-size` from `/cpus/cpu@0`: the block size in bytes the
     /// cache-block management instructions operate on. `0`: absent or
     /// malformed, never to be guessed.
     pub cbom_block_size: u32,
-    /// `/cpus/cpu@0` declares Zbb / Zbc / Zknh (exact tokens, as
-    /// [`Self::isa_sstc`]) and V (a letter of the base segment of
-    /// `riscv,isa`, or the entry `v` of `riscv,isa-extensions`): the inputs
-    /// of the vDSO `hwcap` word.
+    /// The vDSO hardware capabilities reflect extensions common to all enabled harts.
     pub isa_zbb: bool,
     pub isa_zbc: bool,
     pub isa_zknh: bool,
@@ -201,9 +140,7 @@ pub struct DtbInfo {
     pub isa_zacas: bool,
     /// Zihintpause: `SpinWait::cpu_relax`'s `pause` (RV_ZIHINTPAUSE).
     pub isa_zihintpause: bool,
-    /// `/cpus/cpu@0` declares Zkr (the `seed` CSR): the `zkr` token. Says
-    /// the hart implements it, not that M-mode let S-mode read it
-    /// (`mseccfg.SSEED`); `azos_arch::seed::select` probes that.
+    /// Every enabled hart declares Zkr. S-mode access to `seed` still depends on `mseccfg.SSEED`.
     pub isa_zkr: bool,
     pub isa_f: bool,
     pub isa_d: bool,
@@ -355,13 +292,7 @@ pub fn isa_prop_has_ext(prop: &[u8], isa_extensions: bool, token: &[u8]) -> bool
     isa_prop_has_token(prop, isa_extensions, token)
 }
 
-/// Does a `compatible` property's byte value name `token` as one of its
-/// (possibly several) NUL-separated strings? A `compatible` list is
-/// exactly the same shape `isa_prop_has_token` already parses for
-/// `riscv,isa-extensions` (`isa_extensions = true`: every segment is
-/// eligible, not just segments after the first) — reused rather than
-/// re-implemented, per this crate's own discipline of one tokenizer for
-/// one shape (see `isa_prop_has_sstc`/`isa_prop_has_zicboz` above).
+/// Both `compatible` and `riscv,isa-extensions` are NUL-separated string lists.
 fn compatible_has(prop: &[u8], token: &[u8]) -> bool {
     isa_prop_has_token(prop, true, token)
 }
@@ -411,25 +342,6 @@ unsafe fn read_be64(base: *const u8, offset: usize) -> u64 {
     let lo = read_be32(base, offset + 4) as u64;
     (hi << 32) | lo
 }
-
-// ---------------------------------------------------------------
-// Bounded C-string helpers
-//
-// EVERY one of these takes an exclusive `end` offset and refuses to read
-// at or past it. WHY — do not "simplify" the bound away:
-// FDT strings (node names in the structure block, property names in the
-// strings block) are length-prefixed by *nothing*; they are terminated by
-// a NUL that a malformed or truncated blob is under no obligation to
-// provide. The blob comes from firmware via the raw `a1` register, so an
-// unbounded scan walks off the end of the DTB and, moments later, off the
-// end of physical RAM — a load access fault before the trap handler is
-// usable, i.e. an unrecoverable board reset under `panic = "abort"`.
-//
-// The offsets are all derived from untrusted u32 header fields, so the
-// address arithmetic uses checked adds too: `overflow-checks = true` turns
-// a wrapping `offset + len` into a panic, which is the same board reset by
-// a different route.
-// ---------------------------------------------------------------
 
 /// Read a NUL-terminated C string starting at `base + offset`, scanning no
 /// further than `end` (exclusive, relative to `base`).
@@ -550,19 +462,15 @@ struct Walker {
     /// Current byte offset inside the structure block (relative to
     /// `struct_off`).
     cursor: usize,
-    /// Nesting depth.
+    /// The root opens at depth 1.
     depth: usize,
-    /// Result being accumulated.
     info: DtbInfo,
 
-    // -- contextual flags while walking ---
-    /// True when we are inside a /memory node at depth 1.
+    // These flags remain set in descendants. Match the depth to read a node's own properties.
     in_memory: bool,
-    /// True when we are inside /cpus at depth 1.
     in_cpus: bool,
-    /// True when we are inside /cpus/cpu@* at depth 2.
     in_cpu_child: bool,
-    /// True when that child is `cpu@0`, whose ISA properties set `isa_sstc`.
+    /// Block sizes come from `cpu@0`. ISA flags are intersected across enabled CPUs.
     in_cpu0: bool,
     /// [`isa_bits`] of the ISA properties of the `cpu@` node being read.
     cpu_isa: Option<u32>,
@@ -575,15 +483,8 @@ struct Walker {
     /// True when we are inside an interrupt-controller node.
     in_intc: bool,
 
-    // -- AIA (APLIC/IMSIC) per-node scratch --
-    //
-    // Buffered and committed at `handle_end_node`, NOT at property-read
-    // time like `uart_base`/`plic_base` above: in QEMU's AIA DTB
-    // (`qemu-system-riscv64 -machine virt,aia=aplic-imsic,dumpdtb=x.dtb`)
-    // every `interrupt-controller@…` node's `reg` comes BEFORE its
-    // `compatible`, so the kind of node is unknown when `reg` is read.
-    // One scratch set suffices because APLIC/IMSIC nodes never nest (they
-    // are siblings under /soc), so only one is ever "open" at a time.
+    // A controller's `reg` may precede its `compatible`. Buffer both until the node closes.
+    // One set of fields suffices because the APLIC and IMSIC nodes are siblings.
     /// 0 = not yet classified, 1 = `riscv,aplic`, 2 = `riscv,imsics`.
     aia_kind: u8,
     /// This node's `reg` (address portion only, via `read_addr` — same as
@@ -622,15 +523,7 @@ struct Walker {
     uart_depth: usize,
     intc_depth: usize,
 
-    /// Raw `reg` cell(s) of every `/cpus/cpu@N` node, in document order —
-    /// aarch64's MPIDR affinity bits (Aff2:Aff1:Aff0, and Aff3 when
-    /// `#address-cells` is 2) or RISC-V's hart id, same property, ISA-
-    /// specific meaning. Populated here (not exposed on [`DtbInfo`]) so
-    /// [`dtb_cpu_regs`] can reuse this walker's exact depth/cells tracking
-    /// instead of a second, easily-divergent implementation. Sized to
-    /// `MAX_CPU_REG`, matching the largest `MAX_HARTS` any board in this
-    /// tree configures; a node past that count is still counted toward
-    /// [`DtbInfo::num_cpus`] but its `reg` is not recorded.
+    /// Enabled CPUs' MPIDRs (aarch64) or hart IDs (RISC-V), in document order.
     cpu_reg: [u64; MAX_CPU_REG],
     /// Number of entries written into `cpu_reg` so far.
     cpu_reg_count: usize,
@@ -646,20 +539,13 @@ struct Walker {
     pci: PciScratch,
     pci_host: Option<PciHost>,
 
-    /// [`dtb_pl011_irq`]'s per-node scratch and result. Compiled out on
-    /// riscv64, which has no PL011 and never calls that function, so the
-    /// riscv64 walker is the same code it was.
     #[cfg(not(target_arch = "riscv64"))]
     con: ConsoleScratch,
     #[cfg(not(target_arch = "riscv64"))]
     pl011: Option<Pl011Irq>,
 }
 
-/// Bound on [`Walker::cpu_reg`] — matches `kernel::MAX_HARTS` (8), the
-/// largest per-hart table any board build in this tree sizes. A DTB
-/// reporting more `cpu@` nodes than this still parses; the extra ones are
-/// counted in [`DtbInfo::num_cpus`] but their `reg` is not recorded, the
-/// same truncate-not-fail shape [`dtb_parse`]'s `compatible` copy uses.
+/// Enabled CPUs beyond this many are counted, but their `reg` values are omitted.
 pub const MAX_CPU_REG: usize = azos_limits::NR_CPUS;
 
 impl Walker {
@@ -673,20 +559,8 @@ impl Walker {
         self.cpu_isa = None;
     }
 
-    /// Read the next big-endian u32 token from the structure block and
-    /// advance the cursor by 4.
-    ///
-    /// # Caller obligation — this method performs NO bounds check
-    /// The caller must already have proved, with checked arithmetic, that
-    /// `struct_off + cursor + 4 <= totalsize`. `walk()` does this before
-    /// reading each token and `handle_prop()` does it for the 8 bytes of
-    /// property header it consumes.
-    ///
-    /// Both the read and the raw `+` below depend on that: an unproved
-    /// call reads outside the blob, and a wrapping `struct_off + cursor`
-    /// panics under `overflow-checks = true` — either way a board reset,
-    /// since this runs before the trap handler is useful. If you add a new
-    /// token handler, you owe it that check.
+    /// # Safety
+    /// The caller must establish `struct_off + cursor + 4 <= totalsize` without overflow.
     #[inline]
     unsafe fn next_u32(&mut self) -> u32 {
         let off = self.struct_off + self.cursor;
@@ -776,7 +650,6 @@ impl Walker {
             Some(l) => l,
             None => return false, // truncated blob — abandon the walk.
         };
-        // Advance past name + NUL, then align to 4.
         let step = match name_len.checked_add(1).and_then(align4_checked) {
             Some(s) => s,
             None => return false,
@@ -797,20 +670,9 @@ impl Walker {
         self.con_begin();
         self.pci_begin();
 
-        // Detect which node we entered.
-        // NOTE: walk() starts at depth=0; entering the FDT_BEGIN_NODE for the
-        // (anonymous) root takes depth → 1. Root's direct children are
-        // therefore at depth 2 (not 1, as an earlier version assumed —
-        // that mistake silently zeroed `mem_base`, `num_cpus`, `timer_freq`
-        // because /memory and /cpus were never recognised).
-        // All of the name comparisons below are bounded by `totalsize`: the
-        // name lives in the structure block and `strlen_bounded` above has
-        // already proved its NUL sits inside the blob, so a needle longer
-        // than the name simply mismatches instead of reading past the end.
         let end = self.totalsize;
 
         if self.depth == 2 {
-            // Root-level children.
             if streq(self.base, name_off, end, b"memory")
                 || starts_with(self.base, name_off, end, b"memory@")
             {
@@ -840,16 +702,12 @@ impl Walker {
             }
         }
 
-        // Interrupt controller.
         if !self.in_intc {
             if starts_with(self.base, name_off, end, b"interrupt-controller")
                 || starts_with(self.base, name_off, end, b"plic")
             {
                 self.in_intc = true;
                 self.intc_depth = self.depth;
-                // Fresh scratch for THIS node — see the struct field docs
-                // on why AIA classification is buffered and committed at
-                // `handle_end_node`, not here.
                 self.aia_kind = 0;
                 self.aia_reg = 0;
                 self.aia_num_field = 0;
@@ -867,8 +725,6 @@ impl Walker {
         #[cfg(not(target_arch = "riscv64"))]
         self.con_end();
         self.pci_end();
-        // Mirrors the depth correction in handle_begin_node: root children
-        // live at depth 2, /cpus/cpu@N at depth 3.
         if self.depth == 2 {
             self.in_memory = false;
             self.in_cpus = false;
@@ -889,13 +745,7 @@ impl Walker {
             self.in_uart = false;
         }
         if self.in_intc && self.depth == self.intc_depth {
-            // Commit this node's buffered AIA scratch now that its own
-            // `compatible` (read somewhere in the middle of its property
-            // list — order is not guaranteed) is known. `== 0` guards
-            // (not `unconditional overwrite`) mean the FIRST matching
-            // node wins if a future machine ever had more than the two
-            // this task's dumped DTBs show, same "first one wins" rule
-            // `uart_base`/`plic_base` already use.
+            // Keep the first matching controller of each kind.
             match self.aia_kind {
                 1 if !self.aia_has_children && self.info.aplic_base == 0 => {
                     self.info.aplic_base = self.aia_reg;
@@ -908,15 +758,11 @@ impl Walker {
                 }
                 _ => {}
             }
-            // Same end-of-node commit for the PLIC: its `compatible` may
-            // follow its `reg`. First PLIC wins.
             if self.intc_is_plic && self.info.plic_base == 0 {
                 self.info.plic_base = self.aia_reg;
             }
             self.in_intc = false;
         }
-        // Restore parent's (address_cells, size_cells) — critical so a
-        // /cpus override of 1/0 doesn't leak into the sibling /memory parse.
         if self.depth > 0 && self.depth < self.cells_stack.len() {
             let (ac, sc) = self.cells_stack[self.depth];
             self.address_cells = ac;
@@ -961,7 +807,6 @@ impl Walker {
             return false;
         }
 
-        // Advance past data, aligned to 4.
         let step = match align4_checked(prop_len) {
             Some(s) => s,
             None => return false,
@@ -975,7 +820,6 @@ impl Walker {
         self.con_prop(nameoff, data_off, prop_len);
         self.pci_prop(nameoff, data_off, prop_len);
 
-        // --- root compatible ---
         if self.depth == 1
             && !self.in_memory
             && !self.in_cpus
@@ -985,12 +829,10 @@ impl Walker {
             for i in 0..copy_len {
                 self.info.compatible[i] = core::ptr::read(self.base.add(data_off + i));
             }
-            // Ensure NUL termination.
             self.info.compatible[copy_len] = 0;
             return true;
         }
 
-        // --- #address-cells / #size-cells (used for reg parsing) ---
         if self.prop_name_eq(nameoff, b"#address-cells") && prop_len == 4 {
             self.address_cells = read_be32(self.base, data_off);
         }
@@ -998,29 +840,11 @@ impl Walker {
             self.size_cells = read_be32(self.base, data_off);
         }
 
-        // --- memory reg ---
-        //
-        // `depth == 2` (not just `in_memory`, which is not itself
-        // depth-scoped — it only turns off again on FDT_END_NODE at depth
-        // 2) restricts this to /memory's OWN `reg`, not a `reg` belonging to
-        // some nested child a hostile blob placed underneath it. Without
-        // this, a `/memory/evil { reg = ...; }` subnode's `reg` — read with
-        // whatever `#address-cells`/`#size-cells` happen to be in scope at
-        // that deeper level — would silently overwrite `mem_base`/
-        // `mem_size` as if it were /memory's own property. Real DTBs never
-        // nest a `reg`-bearing child under `/memory`, so this is no change
-        // for a real blob.
         if self.in_memory && self.depth == 2 && self.prop_name_eq(nameoff, b"reg") {
             self.parse_mem_reg(data_off, prop_len);
             return true;
         }
 
-        // --- timebase-frequency (in /cpus or /cpus/cpu@N) ---
-        // `in_cpus` at depth 2 is /cpus itself; `in_cpu_child` at depth 3 is
-        // a direct `cpu@N` child. Depth-check both for the same reason as
-        // the memory `reg` above — neither flag alone proves we are still
-        // at that exact level, only that we have not yet popped back out of
-        // it.
         if ((self.depth == 2 && self.in_cpus) || (self.depth == 3 && self.in_cpu_child))
             && self.prop_name_eq(nameoff, b"timebase-frequency")
         {
@@ -1032,9 +856,6 @@ impl Walker {
             return true;
         }
 
-        // --- ISA extensions (Sstc, Zicboz) and block sizes of the CPUs ---
-        // The node's own properties only (depth 3), not those of a child such
-        // as its `interrupt-controller`.
         if self.depth == 3 && self.in_cpu_child {
             let isa = self.prop_name_eq(nameoff, b"riscv,isa");
             let list = !isa && self.prop_name_eq(nameoff, b"riscv,isa-extensions");
@@ -1046,25 +867,16 @@ impl Walker {
             }
         }
         if self.depth == 3 && self.in_cpu_child && self.in_cpu0 {
-            // `riscv,cboz-block-size`: one u32 cell, the block size in bytes
-            // `cbo.zero` operates on (Linux device-tree binding, mirrored by
-            // QEMU's `hw/riscv/virt.c` when `-cpu ...,zicboz=true`). A
-            // `prop_len != 4` is a malformed property, not a value to guess
-            // from — left at its zeroed default, which the runtime probe
-            // (`azos_arch::cache::zicboz_select`) treats as "block size
-            // unknown, fast path stays off" regardless of `isa_zicboz`.
             if self.prop_name_eq(nameoff, b"riscv,cboz-block-size") && prop_len == 4 {
                 self.info.cboz_block_size = read_be32(self.base, data_off);
                 return true;
             }
-            // `riscv,cbom-block-size`: the same shape for Zicbom.
             if self.prop_name_eq(nameoff, b"riscv,cbom-block-size") && prop_len == 4 {
                 self.info.cbom_block_size = read_be32(self.base, data_off);
                 return true;
             }
         }
 
-        // --- status of a cpu@ node: only `okay`/`ok` is a CPU (see `cpu_disabled`) ---
         if self.depth == 3 && self.in_cpu_child && self.prop_name_eq(nameoff, b"status") {
             // In the blob by construction: `data_end <= totalsize` above.
             let v = core::slice::from_raw_parts(self.base.add(data_off), prop_len);
@@ -1075,26 +887,12 @@ impl Walker {
             return true;
         }
 
-        // --- cpu reg (MPIDR affinity on aarch64, hart id on RISC-V) ---
-        //
-        // Assumes each `cpu@` node carries exactly one `reg` property —
-        // true for every real and QEMU-generated DTB (the ARM and RISC-V
-        // cpu bindings both require it) — so this stays in document order
-        // with `DtbInfo::num_cpus`'s own per-node increment in
-        // `handle_begin_node` without needing a separate index.
+        // CPU bindings specify one `reg` per node, so appending preserves document order.
         if self.depth == 3
             && self.in_cpu_child
             && self.cpu_reg_count < self.cpu_reg.len()
             && self.prop_name_eq(nameoff, b"reg")
         {
-            // Only 1 or 2 address cells are read — `.max(1)` used to coerce
-            // an untrusted `#address-cells` of 0 into "1 cell" instead of
-            // refusing it; every real `/cpus` node declares 1 (RISC-V hart
-            // id) or 2 (aarch64 cluster'd MPIDR), so requiring exactly that
-            // is no change for a real blob. The bounds check
-            // (`prop_len >= cells * 4`) already made this read safe even
-            // with the old coercion — no OOB here, unlike `parse_mem_reg` —
-            // this is a correctness/consistency fix, not a bounds fix.
             let ac = self.address_cells;
             if matches!(ac, 1 | 2) {
                 let cells = ac as usize;
@@ -1112,15 +910,6 @@ impl Walker {
             return true;
         }
 
-        // --- UART reg (take only the first one found) ---
-        // `depth == uart_depth`, not just `in_uart` (which stays true for
-        // every descendant until we pop back out): a child node nested
-        // under the UART node could otherwise overwrite `uart_base` with
-        // its own unrelated `reg`. `uart_base`/`plic_base` are only ever
-        // logged today (`kernel/src/main.rs` maps MMIO from its own
-        // hardcoded constants, not these fields), so this is a correctness
-        // fix, not a bounds one — kept consistent with the memory/timer
-        // scoping above rather than left as the odd one out.
         if self.in_uart
             && self.depth == self.uart_depth
             && self.info.uart_base == 0
@@ -1130,21 +919,14 @@ impl Walker {
             return true;
         }
 
-        // --- Interrupt-controller reg (PLIC, APLIC, IMSIC) ---
         if self.in_intc
             && self.depth == self.intc_depth
             && self.prop_name_eq(nameoff, b"reg")
         {
-            // Buffered, committed at `handle_end_node` once the node's
-            // `compatible` is known — see the struct field docs. The PLIC
-            // used to take the first interrupt controller's `reg` here,
-            // whatever it was: on `virt,aia=aplic-imsic` that labelled the
-            // APLIC as the PLIC in the `[DTB]` boot line and in `hwbus`.
             self.aia_reg = self.read_addr(data_off, prop_len);
             return true;
         }
 
-        // --- AIA (APLIC/IMSIC) node classification + fields ---
         if self.in_intc && self.depth == self.intc_depth {
             if self.prop_name_eq(nameoff, b"compatible") {
                 let prop = core::slice::from_raw_parts(self.base.add(data_off), prop_len);
@@ -1197,44 +979,8 @@ impl Walker {
         true
     }
 
-    /// Parse a "reg" property for /memory.  Handles #address-cells = 1 or 2,
-    /// #size-cells = 1 or 2 — the only two encodings the reads below
-    /// actually implement.
-    ///
-    /// WHY the explicit `ac`/`sc` match — do not "simplify" back to the old
-    /// `if ac == 2 { .. } else { .. 1 cell .. }` / `if sc == 2 { .. } else
-    /// { .. 1 cell .. }` shape:
-    ///
-    /// `#address-cells`/`#size-cells` are untrusted u32 read straight from
-    /// the blob with no range check on the value itself (see the property
-    /// handler above — any u32 is accepted). The old code's `else` branches
-    /// silently treated *every* value other than 2 — including 0 and
-    /// anything >= 3 — as "1 cell", while `entry_bytes = (ac + sc) * 4` used
-    /// the *actual* (unclamped) `ac`/`sc` to size the bounds check. For
-    /// `#size-cells = 0` specifically (spec-legal — some nodes declare it —
-    /// and reachable simply by placing a `#size-cells` property directly on
-    /// /memory itself, or on any node still flagged `in_memory` at the time
-    /// the `reg` property is seen, `in_memory` not being depth-scoped),
-    /// `entry_bytes` accounted for `ac` cells only, `prop_len == ac * 4`
-    /// passed the check with nothing to spare, and the code then *still*
-    /// unconditionally read a 4-byte size field at `data_off + ac * 4`
-    /// (`sc == 2` is false, so the `else` branch fired) — 4 bytes that were
-    /// never validated to be inside `prop_len`, `data_end` or `totalsize`.
-    /// Put the malformed `reg` property at (or within 4 bytes of) the end of
-    /// the blob and this reads past the whole allocation: a load fault
-    /// before the trap handler is useful (an unconditional board reset
-    /// under `panic = "abort"`) on hardware, or on a host `Vec`-backed blob
-    /// in tests, memory the allocator does not own. `entry_bytes` itself
-    /// also multiplied two untrusted u32-derived values with a raw (not
-    /// checked) `+`/`*`, inconsistent with every other untrusted-length
-    /// computation in this file — moot now that `ac`/`sc` are bounded to
-    /// {1, 2} below, `(2 + 2) * 4` cannot overflow any `usize`.
-    ///
-    /// Refusing anything else (leaving `mem_base`/`mem_size` at their zeroed
-    /// default, exactly like a missing `/memory` node) matches every real
-    /// DTB this parser has ever seen — QEMU and both supported boards always
-    /// declare 1 or 2 cells for `/memory` — so this changes nothing for a
-    /// blob this tree actually boots.
+    /// Only one- and two-cell fields have decoders. Validate both widths before sizing
+    /// the entry so the bounds check covers every byte those decoders read.
     unsafe fn parse_mem_reg(&mut self, data_off: usize, prop_len: usize) {
         let ac = self.address_cells;
         let sc = self.size_cells;
@@ -1260,14 +1006,7 @@ impl Walker {
         self.info.mem_size = size;
     }
 
-    /// Read the first address from a "reg" property, respecting
-    /// #address-cells. Only `#address-cells` of 1 or 2 are read. `0` was
-    /// already refused before this change (`min == 0` below); what is new
-    /// is refusing >= 3, which the old `if ac >= 2 { 8 bytes } else { 4
-    /// bytes }` shape silently mis-decoded as 2 cells instead — mirroring
-    /// [`Self::parse_mem_reg`]'s policy. UART/PLIC nodes in every real DTB
-    /// this parser sees declare 1 or 2, so this is no change in accepted
-    /// behaviour for a real blob.
+    /// Zero if the first address is truncated or its cell width is unsupported.
     unsafe fn read_addr(&self, data_off: usize, prop_len: usize) -> usize {
         let ac = self.address_cells;
         if !matches!(ac, 1 | 2) {
@@ -1820,10 +1559,6 @@ pub fn is_arm_pmu(prop: &[u8]) -> bool {
     })
 }
 
-// ---------------------------------------------------------------
-// Interrupt trigger types
-// ---------------------------------------------------------------
-
 /// The interrupt controller whose lines [`dtb_irq_triggers`] decodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IrqController {
@@ -2168,10 +1903,6 @@ pub unsafe fn dtb_irq_triggers(ptr: *const u8, ctrl: IrqController) -> Option<Ir
     Some(out)
 }
 
-// ---------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------
-
 /// Parse the Flattened Device Tree blob at `ptr` and return a [`DtbInfo`]
 /// with the extracted hardware description.
 ///
@@ -2204,27 +1935,11 @@ pub unsafe fn dtb_parse(ptr: *const u8) -> Option<DtbInfo> {
         return None;
     }
 
-    // ---- Blob-extent validation -------------------------------------
-    // Everything below is the *only* thing standing between a firmware-
-    // supplied u32 and a walker that dereferences it. These are not
-    // redundant with the per-read bounds inside the walker: the walker's
-    // bounds are all expressed relative to `totalsize`, `strings_off` and
-    // `strings_end`, so if those three are nonsense the per-read checks
-    // faithfully permit nonsense.
-    //
-    // Concretely, the bug this closes: with off_dt_strings = 0xFFFF_F000
-    // and size_dt_strings = 0x1000, `strings_end` became 0x1_0000_0000,
-    // `prop_name_eq`'s "off < strings_end" guard passed, and the first
-    // FDT_PROP token resolved its name ~4 GiB past the blob — outside
-    // physical RAM on every target board, so a load access fault during
-    // early boot with no working trap handler.
-
+    // Every subsequent per-read check relies on the extents in this header.
     let totalsize = hdr.totalsize as usize;
-    // A blob smaller than its own header cannot be coherent.
     if totalsize < FDT_HEADER_SIZE {
         return None;
     }
-    // See MAX_DTB_SIZE: clamps how far walk() may ever march.
     if totalsize > MAX_DTB_SIZE {
         return None;
     }
@@ -2308,13 +2023,6 @@ pub unsafe fn dtb_parse(ptr: *const u8) -> Option<DtbInfo> {
 /// `out` — capped at `out.len()`. Returns the total number of `cpu@` nodes
 /// found (which may exceed `out.len()`, mirroring [`DtbInfo::num_cpus`]'s own
 /// truncate-not-fail shape), or `None` if the blob's header is invalid.
-///
-/// A new function rather than a new [`DtbInfo`] field — see [`dtb_probe`]'s
-/// own comment for why: the RISC-V boot path, which never calls this, gets
-/// zero codegen delta, and this crate is `#[path]`-pulled whole into
-/// `tests/host/regression-tests`, where a new struct field would need a matching
-/// `use` at that pull site (`feedback-a-path-pulled-file-needs-a-seam-
-/// entry.md`) — a new function needs none.
 ///
 /// On aarch64, `reg` is the MPIDR affinity bits (`Aff2:Aff1:Aff0` in one
 /// cell, or with `Aff3` folded in when `#address-cells` is 2) — unpack with
@@ -2565,70 +2273,66 @@ pub unsafe fn dtb_bootargs(ptr: *const u8, out: &mut [u8]) -> Option<usize> {
     }
 }
 
+/// Copy the available prefix of `/chosen/rng-seed` and erase its entire value.
+/// Zero bytes are returned when the copied prefix contains no seed material.
+pub fn dtb_take_rng_seed(blob: &mut [u8], out: &mut [u8]) -> usize {
+    if blob.len() < FDT_HEADER_SIZE {
+        return 0;
+    }
+    let total = u32::from_be_bytes(blob[4..8].try_into().unwrap()) as usize;
+    if total > blob.len() {
+        return 0;
+    }
+    // SAFETY: the complete header and its declared extent fit inside blob.
+    let Some((off, len)) = (unsafe { root_child_prop(blob.as_ptr(), b"chosen", b"rng-seed") }) else {
+        return 0;
+    };
+    let value = &mut blob[off..off + len];
+    let n = len.min(out.len());
+    let taken = if value[..n].iter().any(|&b| b != 0) {
+        out[..n].copy_from_slice(&value[..n]);
+        n
+    } else {
+        0
+    };
+    value.fill(0);
+    taken
+}
+
 /// The value of property `prop` of the child of the root named `node`
-/// (`chosen`, `aliases`), as `(offset, length)` into the blob, the trailing
-/// NULs cut. `None` for a malformed blob or no such property.
+/// (`chosen`, `aliases`), as `(offset, length)` into the blob, untrimmed.
+/// `None` for a null pointer, a malformed blob or no such property.
 ///
 /// # Safety
 /// Same precondition as [`dtb_parse`].
 unsafe fn root_child_prop(ptr: *const u8, node: &[u8], prop: &[u8]) -> Option<(usize, usize)> {
-    let hdr = unsafe { parse_header(ptr) }?;
-    if hdr.magic != FDT_MAGIC || hdr.version < 16 {
-        return None;
-    }
-    let end = hdr.totalsize as usize;
-    if end < FDT_HEADER_SIZE || end > MAX_DTB_SIZE {
-        return None;
-    }
-    let mut off = hdr.off_dt_struct as usize;
-    let strings_off = hdr.off_dt_strings as usize;
-    let strings_end = strings_off.checked_add(hdr.size_dt_strings as usize)?;
-    if off >= end || strings_end > end {
-        return None;
-    }
+    // SAFETY: the caller supplies the header and its declared bytes.
+    let mut c = unsafe { TokCursor::new(ptr) }?;
     let (mut depth, mut inside) = (0usize, false);
     loop {
-        if off.checked_add(4)? > end {
-            return None;
-        }
-        let tok = unsafe { read_be32(ptr, off) };
-        off += 4;
-        match tok {
-            FDT_BEGIN_NODE => {
-                let n = unsafe { strlen_bounded(ptr, off, end) }?;
+        // SAFETY: the cursor bounds every token and name against the validated header.
+        match unsafe { c.next() }? {
+            Tok::Begin => {
                 depth += 1;
-                inside = depth == 2 && unsafe { streq(ptr, off, end, node) };
-                off = align4_checked(off + n + 1)?;
-            }
-            FDT_END_NODE => {
                 if depth == 2 {
-                    inside = false;
+                    // SAFETY: next() bounded this node name.
+                    inside = unsafe { c.node_name() } == node;
                 }
+            }
+            Tok::End => {
+                inside &= depth != 2;
                 depth = depth.checked_sub(1)?;
             }
-            FDT_PROP => {
-                if off.checked_add(8)? > end {
-                    return None;
-                }
-                let len = unsafe { read_be32(ptr, off) } as usize;
-                let name = strings_off.checked_add(unsafe { read_be32(ptr, off + 4) } as usize)?;
-                off += 8;
-                if off.checked_add(len)? > end {
-                    return None;
-                }
-                if inside && name < strings_end && unsafe { streq(ptr, name, strings_end, prop) } {
-                    let mut n = len;
-                    while n > 0 && unsafe { *ptr.add(off + n - 1) } == 0 {
-                        n -= 1;
-                    }
-                    return Some((off, n));
-                }
-                off = align4_checked(off + len)?;
-            }
-            FDT_NOP => {}
-            _ => return None,
+            // SAFETY: name_is checks the name offset against the strings block.
+            Tok::Prop(name, off, len) if depth == 2 && inside && unsafe { c.name_is(name, prop) } => return Some((off, len)),
+            Tok::Prop(..) | Tok::Nop => {}
         }
     }
+}
+
+fn trim_trailing_nuls(value: &[u8]) -> &[u8] {
+    let len = value.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    &value[..len]
 }
 
 /// The node `/chosen/stdout-path` names: the console the firmware chose.
@@ -2651,7 +2355,7 @@ pub unsafe fn dtb_stdout_node(ptr: *const u8) -> Option<u32> {
     let (off, len) = unsafe { root_child_prop(ptr, b"chosen", b"stdout-path") }?;
     // SAFETY: `root_child_prop` bounds-checked `off..off + len` against the blob.
     let value = unsafe { core::slice::from_raw_parts(ptr.add(off), len) };
-    let spec = value.split(|&b| b == b':').next()?;
+    let spec = trim_trailing_nuls(value).split(|&b| b == b':').next()?;
     let path = if spec.first() == Some(&b'/') {
         spec
     } else {
@@ -2664,7 +2368,7 @@ pub unsafe fn dtb_stdout_node(ptr: *const u8) -> Option<u32> {
         name[..spec.len()].copy_from_slice(spec);
         let (aoff, alen) = unsafe { root_child_prop(ptr, b"aliases", &name[..spec.len()]) }?;
         // SAFETY: as above.
-        unsafe { core::slice::from_raw_parts(ptr.add(aoff), alen) }
+        trim_trailing_nuls(unsafe { core::slice::from_raw_parts(ptr.add(aoff), alen) })
     };
     unsafe { node_at_path(ptr, path) }
 }
@@ -3025,25 +2729,8 @@ pub unsafe fn dtb_spin_table(ptr: *const u8, out: &mut [SpinCpu]) -> Option<usiz
     }
 }
 
-/// Read just the FDT header's `magic` and `totalsize`, with none of
-/// [`dtb_parse`]'s structure-block walk.
-///
-/// For a boot path that wants to prove "x0 is a real FDT" as its own
-/// checkpoint, independent of whether the full walk below it later
-/// succeeds — aarch64's Image-format boot passes the DTB address in x0
-/// only when QEMU/U-Boot recognise the kernel as an Image, unlike a bare
-/// ELF `-kernel` load (x0 == 0 there); this is the direct way to assert
-/// that handoff happened, without conflating it with `dtb_parse`'s
-/// (unrelated) memory/CPU/ISA extraction succeeding or not.
-///
-/// Added as a new function rather than a new [`DtbInfo`] field so the
-/// RISC-V boot path — which never calls this — has zero code-generation
-/// delta from its addition (see this crate's `riscv64-unknown-elf-objdump`
-/// discipline in the workspace's `tools/gate/ci_check.sh` header comments).
-///
-/// Returns `None` if `ptr` is null or the magic does not match; the same
-/// one precondition [`dtb_parse`] documents applies here (`ptr` must have
-/// at least [`FDT_HEADER_SIZE`] readable bytes).
+/// Probe the firmware handoff without walking the structure block. Returns the magic
+/// and declared size, or `None` for a null pointer or a magic mismatch.
 ///
 /// # Safety
 /// Same as [`dtb_parse`]: `ptr` must point to at least `FDT_HEADER_SIZE`
@@ -3065,10 +2752,6 @@ pub fn dtb_compatible_str(info: &DtbInfo) -> &[u8] {
     }
     &info.compatible[..len]
 }
-
-// ---------------------------------------------------------------
-// simple-framebuffer (the framebuffer a boot loader left configured)
-// ---------------------------------------------------------------
 
 /// A `simple-framebuffer` node as the device tree describes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3206,10 +2889,6 @@ pub unsafe fn dtb_simple_framebuffer(ptr: *const u8) -> Option<SimpleFb> {
         }
     }
 }
-
-// ---------------------------------------------------------------
-// Device nodes (the hardware bus)
-// ---------------------------------------------------------------
 
 /// One enabled node that carries a `compatible` and a `reg`, as the hardware
 /// bus sees it. The slices borrow the blob.
@@ -3591,10 +3270,6 @@ pub unsafe fn dtb_mem_windows(ptr: *const u8, lo: u64, hi: u64, out: &mut [(u64,
     }
     walked.map(|_| n)
 }
-
-// ---------------------------------------------------------------
-// SPI slaves (nodes the device list cannot report)
-// ---------------------------------------------------------------
 
 /// A device on a SPI chip select, as the tree describes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

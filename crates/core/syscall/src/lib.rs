@@ -23,14 +23,20 @@ const _: () = assert!(
 
 pub mod file_ops;
 pub mod file_map;
+pub mod file_lease;
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+mod fork_regions;
 pub mod numbers;
 pub mod handlers;
 pub mod ipc_handlers;
 pub mod ioring_ops;
+pub mod rt_socket;
+pub mod denial_record;
 pub mod ioring_sqpoll;
 pub mod syscall_table;
 pub mod syscall_out;
 pub mod dispatch;
+pub mod trap;
 pub mod fastpath;
 #[cfg(feature = "kheap-census")]
 pub mod kheap_census;
@@ -63,6 +69,7 @@ pub use azos_devhost::sound_host;
 pub use azos_devhost::adc_host;
 pub mod memctl;
 pub mod keys;
+mod login_proof;
 /// The envelope rule of the effects a task asks for (`mic`, `cam`).
 pub use azos_devhost::effect;
 pub use azos_devhost::volume_host;

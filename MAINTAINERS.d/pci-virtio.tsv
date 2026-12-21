@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# pci-virtio: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+kernel/src/boot/dma/hw/ir.rs	pci-virtio
+crates/drivers/{virtio,virtio-proto,virtio-rng}/**	pci-virtio
+crates/drivers/{pci,iommu,dma}/**	pci-virtio
+tests/host/{dma,iommu}-tests/**	pci-virtio
+crates/drivers/pci/**	pci-virtio
+kernel/src/boot/{pci,ahci}.rs	pci-virtio
+crates/drivers/block/src/{nvme,ahci}_boot.rs	pci-virtio
+tests/host/pci-tests/**	pci-virtio
+tools/gate/rows/pci-virtio.{sh,tsv,d/**}	pci-virtio
+tools/gate/ci/area/pci-virtio.sh	pci-virtio
+tools/lint/areas/pci-virtio/**	pci-virtio

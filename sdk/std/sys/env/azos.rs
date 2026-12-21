@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The environment: a copy of the startup block's, edited in place. There is
-//! no environment in the kernel to share with, so `set_var` is this
-//! process's own.
+//! The environment: a copy of the startup block's, edited in place.
+//! There is no environment in the kernel to share with, so `set_var` is this process's own.
 
 pub use super::common::Env;
 use crate::ffi::{OsStr, OsString};
@@ -22,8 +21,7 @@ fn with<R>(f: impl FnOnce(&mut Vec<(OsString, OsString)>) -> R) -> R {
         let mut v = Vec::new();
         let mut i = 0;
         while let Some(s) = azos_stdrt::start::env_at(i) {
-            // KEY=VALUE; the first '=' splits (a key may be empty only in a
-            // malformed block, which is skipped).
+            // KEY=VALUE; the first '=' splits (a key may be empty only in a malformed block, which is skipped).
             if let Some(eq) = s.iter().skip(1).position(|&c| c == b'=') {
                 v.push((os(&s[..eq + 1]), os(&s[eq + 2..])));
             }

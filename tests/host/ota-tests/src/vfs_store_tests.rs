@@ -116,3 +116,52 @@ fn the_volume_of_a_file_is_the_backend_the_vfs_puts_it_on() {
     assert!(core::ptr::addr_eq(vfs::vfs_backend(b"/fat/BOOTMETA"), tmp), "the /fat mount");
     assert!(!core::ptr::addr_eq(vfs::vfs_backend(b"/elsewhere/BOOTMETA"), tmp), "not the /fat mount");
 }
+
+#[test]
+fn promotion_refuses_failed_flush() {
+    let _g = mounted();
+    let staging = volume(false);
+    let failing = volume(true);
+    let tmp = b"/fat/PROMOTE.TMP";
+    let bin = b"/fat/PROMOTE.BIN";
+    let image = b"kernel image spanning several copy chunks";
+    replace_file(&staging, tmp, image).unwrap();
+
+    assert!(!super::receive::promote(
+        tmp, bin, image.len() as u32, super::pure::crc32(image), &mut [0; 8],
+        || failing.sync().is_ok(),
+    ));
+    assert_eq!(failing.syncs.load(SeqCst), 1);
+    let mut store = VfsStore::new(&staging);
+    assert_eq!(read_back(&mut store, tmp).unwrap(), image);
+    store.remove(tmp).unwrap();
+    store.remove(bin).unwrap();
+}
+
+#[test]
+fn promotion_rechecks_size_and_crc() {
+    let _g = mounted();
+    let vol = volume(false);
+    let tmp = b"/fat/VERIFY.TMP";
+    let bin = b"/fat/VERIFY.BIN";
+    let image = b"kernel image";
+    let size = image.len() as u32;
+    let crc = super::pure::crc32(image);
+    replace_file(&vol, tmp, image).unwrap();
+
+    for (size, crc, expected) in [(size - 1, crc, false), (size, crc ^ 1, false), (size, crc, true)] {
+        assert_eq!(
+            super::receive::promote(tmp, bin, size, crc, &mut [0; 8], || vol.sync().is_ok()),
+            expected,
+        );
+    }
+
+    assert!(!super::receive::promote(
+        tmp, bin, size, crc, &mut [0; 8],
+        || replace_file(&vol, bin, b"broken data!").is_ok(),
+    ));
+
+    let mut store = VfsStore::new(&vol);
+    store.remove(tmp).unwrap();
+    store.remove(bin).unwrap();
+}

@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# crate<TAB>api_level<TAB>reason; appended by api_surface.py --update
+sched_core	1	initial snapshot (+183 -0 ~0)
+sched_core	1	Cbs::admitted: the hard server both kernels admit; soft CBS stays host-only arithmetic (+1 -0 ~0)
+sched_core	1	band window: band_window_free, resv_window_ticks, band_cap_unreserved; admitted band reservations are policed by their CBS only (+3 -0 ~0)
+sched_core	1	sole_hart_pin: the affinity a spawned child is created with (+1 -0 ~0)
+sched_core	2	fixed-priority declarations: response-time analysis (rta_response, rta_ok, FpDecl, Interf, envelope), the per-task Budget and Refusal::Unschedulable replace the band window (Band, band_*, resv_window_ticks) (+20 -18 ~1)
+sched_core	3	declared-task budget per period, due set, unbook check, analysis inputs (+14 -1 ~3)

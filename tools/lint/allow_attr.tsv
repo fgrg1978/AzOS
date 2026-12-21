@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Baseline of tools/lint/allow_attr_lint.py: per file, the `allow(..)` attributes and the
+# `expect(..)` attributes with no reason. A file may not rise above its line, and no other file
+# may have one; after a conversion to #[expect(lint, reason = "..")] lower it with
+# `python3 tools/lint/allow_attr_lint.py --update` in the same commit.
+# path	violations

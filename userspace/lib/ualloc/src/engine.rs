@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Slots up to `MAX_SMALL`, then a private mapping. Headers carry a cookie checksum. A freed small chunk waits in quarantine until the budget or a pressure `trim`, and poison is checked when it leaves.
-//! A free is looked up in the mapping table before any read. Blocks stay mapped. Large mappings are unmapped on free. Guard pages, when configured, sit unmapped on both sides.
+//! A free is looked up in the mapping table before any read. Blocks stay mapped. Large mappings are unmapped on free. Guard pages sit unmapped on both sides of every mapping.
 
 use core::mem::size_of;
 
@@ -47,7 +47,7 @@ pub enum Fault {
     FreelistCorrupt,
     /// `free` told a size that is not the one the chunk was allocated with.
     SizeMismatch,
-    /// No kernel entropy and `Config::seed_required`.
+    /// No strong entropy with `Config::seed_required` enabled.
     SeedMissing,
 }
 
@@ -65,20 +65,29 @@ impl Fault {
     }
 }
 
+/// Result of drawing bytes to initialize the heap.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SeedStatus {
+    Strong,
+    Weak,
+    None,
+    /// The generator is contended or the draw crossed a generation change.
+    Busy,
+}
+
 /// What the engine needs from the system. The AzOS implementation is
 /// `native::NativeSys`; the host tests model it.
 pub trait Sys {
     /// The kernel's page size.
     const PAGE: usize;
     /// `len` bytes (a page multiple) of zeroed read-write memory at a page
-    /// aligned address. With `guards`, one reserved unmapped page lies before
-    /// and one after it, so a touch there faults; `None` if the system
-    /// cannot place them.
-    fn map(&mut self, len: usize, guards: bool) -> Option<usize>;
-    /// Give back what [`Sys::map`] returned (same `len`, same `guards`).
-    fn unmap(&mut self, base: usize, len: usize, guards: bool);
-    /// Fill `out` from the kernel entropy pool; `false` if it cannot.
-    fn entropy(&mut self, out: &mut [u8]) -> bool;
+    /// aligned address, with one reserved unmapped page before and one after
+    /// it, so a touch there faults; `None` if the system cannot place them.
+    fn map(&mut self, len: usize) -> Option<usize>;
+    /// Give back what [`Sys::map`] returned (same `len`).
+    fn unmap(&mut self, base: usize, len: usize);
+    /// Fill `out` and report its strength. Only Strong and Weak supply usable bytes.
+    fn entropy(&mut self, out: &mut [u8]) -> SeedStatus;
     /// A one-line diagnostic.
     fn note(&mut self, msg: &[u8]);
     /// Is the program under memory pressure now: is the last level the kernel
@@ -101,7 +110,6 @@ pub struct Config {
     pub block_bytes: usize,
     pub randomize: bool,
     pub poison: bool,
-    pub guard: bool,
     pub seed_required: bool,
 }
 
@@ -123,7 +131,7 @@ pub struct Stats {
     /// Chunks in quarantine now, and their slot bytes.
     pub quarantined: u32,
     pub quarantined_bytes: usize,
-    /// The kernel entropy pool seeded the cookie and the placement.
+    /// A strong draw keyed the cookie and placement.
     pub seeded: bool,
     /// The last fault, set just before [`Sys::fault`] is called.
     pub last_fault: Option<(Fault, usize)>,
@@ -256,7 +264,9 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
     /// what changes is that they are reused before another block is taken.
     /// Returns how many left quarantine.
     pub fn trim(&mut self) -> usize {
-        self.ensure_init();
+        if !self.ensure_init() {
+            return 0;
+        }
         let n = self.qn;
         while self.qn != 0 {
             self.evict();
@@ -283,32 +293,40 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
         self.sys.fault(kind, addr)
     }
 
-    fn ensure_init(&mut self) {
+    fn ensure_init(&mut self) -> bool {
         if self.ready {
-            return;
+            return true;
         }
         self.block = align_up(self.cfg.block_bytes.max(MAX_SMALL), S::PAGE);
         let mut seed = [0u8; 40];
-        if self.sys.entropy(&mut seed) {
-            let w = |i: usize| u64::from_le_bytes(seed[i * 8..i * 8 + 8].try_into().unwrap());
-            self.cookie = w(0) | 1;
-            self.rng = [w(1), w(2), w(3), w(4)];
-            if self.rng == [0; 4] {
-                self.rng[0] = 1;
+        match self.sys.entropy(&mut seed) {
+            SeedStatus::Busy => return false,
+            SeedStatus::Weak | SeedStatus::None if self.cfg.seed_required => self.raise(Fault::SeedMissing, 0),
+            status @ (SeedStatus::Strong | SeedStatus::Weak) => {
+                let w = |i: usize| u64::from_le_bytes(seed[i * 8..i * 8 + 8].try_into().unwrap());
+                self.cookie = w(0) | 1;
+                self.rng = [w(1), w(2), w(3), w(4)];
+                if self.rng == [0; 4] {
+                    self.rng[0] = 1;
+                }
+                self.have_entropy = true;
+                self.stats.seeded = status == SeedStatus::Strong;
+                if status == SeedStatus::Weak {
+                    self.sys.note(b"[ualloc] weak process seed: header key and placement predictable");
+                }
             }
-            self.have_entropy = true;
-            self.stats.seeded = true;
-        } else {
-            if self.cfg.seed_required {
-                self.raise(Fault::SeedMissing, 0);
-            }
-            // Not secret: the checksum still catches accidents.
-            self.cookie = mix(self as *const Self as usize as u64 ^ 0x4157_4f53_414c_4c43) | 1;
-            if self.cfg.randomize {
-                self.sys.note(b"[ualloc] no kernel entropy: placement is not randomized");
+            SeedStatus::None => {
+                // Not secret: the checksum still catches accidents.
+                self.cookie = mix(self as *const Self as usize as u64 ^ 0x4157_4f53_414c_4c43) | 1;
+                if self.cfg.randomize {
+                    self.sys.note(b"[ualloc] no kernel entropy: header key predictable, placement not randomized");
+                } else {
+                    self.sys.note(b"[ualloc] no kernel entropy: header key predictable");
+                }
             }
         }
         self.ready = true;
+        true
     }
 
     fn next_u64(&mut self) -> u64 {
@@ -324,7 +342,7 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
         r
     }
 
-    /// Placement is random: asked for, and the kernel seeded it.
+    /// Shuffle placement when configured and a strong or weak draw supplied the stream.
     fn random(&self) -> bool {
         self.cfg.randomize && self.have_entropy
     }
@@ -406,7 +424,9 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
     /// system refuses. The memory is NOT zeroed (a recycled chunk holds the
     /// poison or old data).
     pub fn alloc(&mut self, size: usize, align: usize) -> *mut u8 {
-        self.ensure_init();
+        if !self.ensure_init() {
+            return core::ptr::null_mut();
+        }
         if align == 0 || !align.is_power_of_two() || align > S::PAGE || size >= 1 << 47 {
             return core::ptr::null_mut();
         }
@@ -459,10 +479,9 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
             if self.sys.pressure() && self.trim() != 0 && self.classes[c].free_len != 0 {
                 return true;
             }
-            let guard = self.cfg.guard;
-            let Some(base) = self.sys.map(self.block, guard) else { return false };
+            let Some(base) = self.sys.map(self.block) else { return false };
             if !self.insert_map(Map { base, len: self.block, class: c as u8 }) {
-                self.sys.unmap(base, self.block, guard);
+                self.sys.unmap(base, self.block);
                 return false;
             }
             self.stats.blocks += 1;
@@ -553,10 +572,9 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
             len = l;
             x_max = (len - room) & !(align - 1);
         }
-        let guard = self.cfg.guard;
-        let Some(base) = self.sys.map(len, guard) else { return 0 };
+        let Some(base) = self.sys.map(len) else { return 0 };
         if !self.insert_map(Map { base, len, class: LARGE }) {
-            self.sys.unmap(base, len, guard);
+            self.sys.unmap(base, len);
             return 0;
         }
         self.stats.large_maps += 1;
@@ -580,8 +598,7 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
         if a == 0 {
             return;
         }
-        self.ensure_init();
-        if a % HDR != 0 {
+        if !self.ensure_init() || a % HDR != 0 {
             self.raise(Fault::InvalidFree, a);
         }
         let Some(mi) = self.find_map(a) else { self.raise(Fault::InvalidFree, a) };
@@ -616,7 +633,7 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
         self.stats.large_unmaps += 1;
         // The range is never mapped again (the kernel's mmap only moves the
         // break up): a stale pointer into it faults.
-        self.sys.unmap(m.base, m.len, self.cfg.guard);
+        self.sys.unmap(m.base, m.len);
     }
 
     fn free_small(&mut self, m: Map, a: usize, h: Hdr) {

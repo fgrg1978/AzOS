@@ -1,27 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// Devices one image tracks. PL022 and DesignWare SSI bind from the tree, in
-/// bind order, unverified on silicon. A VF2, K1 or Pi 5 without them has no
-/// controller (`spacemit,k1-spi` has no register reference). Other builds
-/// simulate two devices.
+/// Devices one image tracks. PL022 and DesignWare SSI bind from the tree, in bind order, unverified on silicon. A VF2, K1 or Pi 5 without them has no controller (`spacemit,k1-spi` has no register reference). Other builds simulate two.
 pub const SPI_MAX_DEVICES: usize = 8;
 
-/// What the data calls (`spi_transfer`, `spi_write`, `spi_read`) return when a
-/// transfer in flight owns the bus: not a fault, the caller may retry.
+/// What `spi_transfer`, `spi_write` and `spi_read` return when a transfer in flight owns the bus: not a fault, the caller may retry.
 pub const SPI_BUSY: i32 = -2;
 
-/// What the data calls return when the caller waited for a bus another
-/// transfer owned and its bound passed (Kconfig `SPI_BUS_WAIT`): the caller
-/// may retry, the transfer was not started.
+/// What the data calls return when a wait for a bus another transfer owned passes its bound (Kconfig `SPI_BUS_WAIT`). The caller may retry, and the transfer was not started.
 pub const SPI_WAIT_TIMEOUT: i32 = -3;
 
-/// The `wait_us` of a caller that takes the build's own bound
-/// (`SPI_BUS_WAIT_US`, `spi_ctl::Policy::wait_bound_us`).
+/// `wait_us` for a caller that takes the build's own bound (`SPI_BUS_WAIT_US`, `spi_ctl::Policy::wait_bound_us`).
 pub const SPI_WAIT_BUILD: u32 = u32::MAX;
 
-/// Whether a refused clock request (`set_speed`) is final: a rate below the
-/// floor is not retried at the port's default clock, which the part may not
-/// take. Any other refusal keeps the clock the port has.
+/// Whether a refused `set_speed` is final. A rate below the floor is not retried at the port's default clock, which the part may not take. Any other refusal keeps the clock the port has.
 pub fn clock_refusal_is_final(code: u32) -> bool {
     code == azos_devif::outcome::BAD_ARGUMENT && !cfg!(feature = "spi-floor-fallback-canary")
 }
@@ -144,7 +135,6 @@ mod sim {
         }
     }
 
-    /// Write-only SPI transaction.
     pub fn spi_write(bus: u8, cs: u8, data: &[u8], _wait_us: u32) -> i32 {
         let mut state = SPI.lock();
         match state.find(bus, cs) {
@@ -172,7 +162,6 @@ mod sim {
         }
     }
 
-    /// Detect whether a device is present at bus/cs.
     pub fn spi_detect(bus: u8, cs: u8) -> bool {
         SPI.lock().find(bus, cs).is_some()
     }
@@ -191,8 +180,7 @@ mod sim {
         Ok(())
     }
 
-    /// The setup the controller holds now; `None` before anything was
-    /// programmed.
+    /// The setup the controller holds now. `None` before anything was programmed.
     pub fn spi_programmed() -> Option<Programmed> {
         SPI.lock().programmed
     }
@@ -243,10 +231,8 @@ mod none {
 #[cfg(all(any(feature = "starfive", feature = "spacemit", feature = "rpi5"), not(any(feature = "spi-pl022", feature = "spi-dw"))))]
 pub use none::*;
 
-// The hardware bus attaches in order: the first node is bus 0. A native chip
-// select frames one FIFO. `SPI_CLOCK_FLOOR` splits a transfer into steps of at
-// most `SPI_MAX_HOLD_US` and refuses a clock below `SPI_MIN_SCLK_HZ`.
-// `SPI_BUS_WAIT` waits for an owned bus, the owner at the waiter's priority.
+// The hardware bus attaches in order: the first node is bus 0. A native chip select frames one FIFO.
+// `SPI_CLOCK_FLOOR` splits a transfer into steps of at most `SPI_MAX_HOLD_US` and refuses a clock below `SPI_MIN_SCLK_HZ`. `SPI_BUS_WAIT` waits for an owned bus, the owner at the waiter's priority.
 
 #[cfg(any(feature = "spi-pl022", feature = "spi-dw"))]
 mod board {
@@ -356,7 +342,6 @@ mod board {
     static BUSES: [SpinLock<Option<Ctl>>; SPI_BUS_COUNT] = [const { SpinLock::new(None) }; SPI_BUS_COUNT];
     static BASES: [AtomicUsize; SPI_BUS_COUNT] = [const { AtomicUsize::new(0) }; SPI_BUS_COUNT];
 
-    /// Why a controller did not become a bus.
     #[derive(Clone, Copy, Debug)]
     pub enum AttachError {
         /// Every bus is taken, or `base` already is one.
@@ -412,7 +397,6 @@ mod board {
         found.map(|f| (bus, f)).ok_or(AttachError::Taken)
     }
 
-    /// How many buses are attached (buses `0..n` exist).
     pub fn spi_buses_attached() -> usize {
         BASES.iter().filter(|b| b.load(Ordering::Acquire) != 0).count()
     }
@@ -486,9 +470,7 @@ mod board {
         .flatten()
     }
 
-    /// Program `cs`'s mode, clock and hold.
-    ///
-    /// Waits for a bus another transfer owns as `spi_transfer` does.
+    /// Program `cs`'s mode, clock and hold. Waits for a bus another transfer owns, as `spi_transfer` does.
     pub fn spi_apply(bus: u8, cs: u8, mode: u8, hz: u32, held: bool, wait_us: u32) -> Result<(), Refusal> {
         let r = owned(gate(bus), POLICY.wait_bound_us(u64::from(wait_us)), || {
             on(bus, |c| with_bus!(c, b => b.apply(cs, mode, hz, held))).unwrap_or(Err(SpiError::NoChipSelect))
@@ -526,8 +508,7 @@ mod board {
 #[cfg(any(feature = "spi-pl022", feature = "spi-dw"))]
 pub use board::*;
 
-// One value per chip select. The host checks the capability's op class
-// (`WRITE` to clock, `EXEC` to configure) and resolves [`SpiPort::from_badge`].
+// One value per chip select. The host checks the capability's op class (`WRITE` to clock, `EXEC` to configure) and resolves [`SpiPort::from_badge`].
 
 use azos_devif::spi::{self, MAX_BYTES, MODES, SPEED_MAX_HZ, SPEED_MIN_HZ};
 use azos_devif::{outcome, Out};
@@ -578,7 +559,6 @@ impl SpiPort {
         SpiPort::new(bus, cs)
     }
 
-    /// `NO_RESOURCE` unless a device answers the chip select.
     fn present(&self) -> Result<(), u32> {
         if spi_detect(self.bus, self.cs) { Ok(()) } else { Err(outcome::NO_RESOURCE) }
     }
@@ -592,8 +572,7 @@ impl SpiPort {
             .unwrap_or(Setup { used: true, bus: self.bus, cs: self.cs, ..Setup::empty() })
     }
 
-    /// Where this chip select's setup lives in `table`: its entry, else a free
-    /// one; `None` when the table is full.
+    /// This chip select's entry in `table`, else a free one. `None` when the table is full.
     fn slot_in(&self, table: &[Setup; SPI_MAX_DEVICES]) -> Option<usize> {
         table
             .iter()
@@ -601,8 +580,7 @@ impl SpiPort {
             .or_else(|| table.iter().position(|s| !s.used))
     }
 
-    /// Program this select, then run `op`, with no table lock across the wire.
-    /// `BUSY` or `TIMEOUT` when another transfer owns the bus; `FAULT` when a setup the controller took is refused.
+    /// Program this select, then run `op`, with no table lock across the wire. `BUSY` or `TIMEOUT` when another transfer owns the bus. `FAULT` when a setup the controller took is refused.
     fn on_bus<T>(&self, op: impl FnOnce() -> Result<T, u32>) -> Result<T, u32> {
         self.present()?;
         let s = self.setup_in(&SETUPS.lock());
@@ -615,8 +593,7 @@ impl SpiPort {
         op()
     }
 
-    /// Program `edit`'s result and keep it only if the controller took it.
-    /// Below the floor is `BAD_ARGUMENT`; an owned bus is `BUSY`.
+    /// Program `edit`'s result and keep it only if the controller took it. Below the floor is `BAD_ARGUMENT`. An owned bus is `BUSY`.
     fn reconfigure(&self, edit: impl FnOnce(&mut Setup)) -> Out<()> {
         if let Err(c) = self.present() {
             return Out::err(c);
@@ -647,7 +624,6 @@ impl SpiPort {
     }
 }
 
-/// The interface's code for a data call that failed.
 pub fn failed(n: i32) -> u32 {
     match n {
         SPI_BUSY => outcome::BUSY,

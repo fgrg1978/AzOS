@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The two re-checks of the reader/producer handshake, each held at the point
-//! where it matters (`azos_cam_ring::pool::race`): a reader that took a
-//! reference on a buffer the producer has already reused, and a producer that
-//! chose a buffer a reader takes a reference on before it is marked filling.
+//! The two re-checks in `azos_cam_ring::pool::race`: a reused buffer under a held id, and a reference taken before the buffer is marked filling.
 
 use azos_cam_ring::pool::race;
 use azos_cam_ring::{FramePool, Policy};
@@ -30,8 +27,7 @@ fn the_pool() -> &'static Ring {
     unsafe { &*POOL.load(Ordering::Acquire) }
 }
 
-/// Is `pool` the one under test? The other tests of this binary reach the
-/// same points on pools of their own.
+/// Other tests in this binary hit the same hooks on their own pools.
 fn mine(pool: usize) -> bool {
     pool == POOL.load(Ordering::Acquire) as usize
 }
@@ -44,8 +40,7 @@ fn put(p: &Ring, byte: u8) -> u64 {
 
 static REUSED: AtomicBool = AtomicBool::new(false);
 
-/// While a reader holds the id of the newest frame (about to take its
-/// reference), the producer writes four more frames, the last into the very buffer the id names.
+/// Runs while the reader holds only the id: four more frames, the last into that buffer.
 fn producer_reuses_the_buffer(pool: usize) {
     if mine(pool) && !REUSED.swap(true, Ordering::SeqCst) {
         let p = the_pool();
@@ -55,12 +50,7 @@ fn producer_reuses_the_buffer(pool: usize) {
     }
 }
 
-/// **A reader whose buffer was reused while it held only the id does not
-/// return the new bytes under the old number.** It sees the buffer's sequence
-/// number differ, gives the reference back and takes the newest frame.
-///
-/// **Canary.** `canary-reader-skips-recheck`: it returns frame 1 with the bytes
-/// of frame 5.
+/// **Canary.** `canary-reader-skips-recheck`: it returns frame 1 with the bytes of frame 5.
 #[test]
 fn reused_buffer_reader_takes_newest() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -111,14 +101,7 @@ fn reader_holds(pool: usize) {
     READER_HOLDS.store(true, Ordering::SeqCst);
 }
 
-/// **A producer that chose a buffer a reader then takes a reference on does
-/// not write into it.** The reader holds the id of frame 1; the producer
-/// commits three more frames and chooses frame 1's buffer; the reader takes its
-/// reference and finds the frame whole; the producer then marks the buffer
-/// filling and sees the reference.
-///
-/// **Canary.** `canary-producer-skips-recheck`: the producer writes into the
-/// buffer the reader holds, and the reader's bytes change.
+/// **Canary.** `canary-producer-skips-recheck`: the producer writes into the buffer the reader holds, and the reader's bytes change.
 #[test]
 fn producer_leaves_newly_taken_buffer() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());

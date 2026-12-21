@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The ring-3 behaviour engine's arbiter (`userspace/services/companion_client/src/behave.rs`).
+//! Ring-3 behaviour arbiter (`userspace/services/companion_client/src/behave.rs`).
 
 use crate::behave::*;
 
@@ -8,9 +8,6 @@ fn at(now_ms: u64) -> Inputs {
     Inputs { now_ms, ..Inputs::default() }
 }
 
-/// **An obstacle outranks the companion**: a close one stops, a nearer-than-turn
-/// one in front turns away, on either rangefinder for the stop.
-///
 /// **Canary.** Check the companion before the obstacle: the first case drives.
 #[test]
 fn an_obstacle_outranks_the_companion() {
@@ -26,9 +23,6 @@ fn an_obstacle_outranks_the_companion() {
     assert_eq!(arbitrate(Layers::ALL, &i), Some(((80, 80), Winner::Remote)));
 }
 
-/// **The companion drives while its command is fresh, clamped**; a stale one
-/// falls to exploring, and exploring needs the session.
-///
 /// **Canary.** Compare the age with `<` against `at_ms` alone: the stale
 /// command still drives.
 #[test]
@@ -42,7 +36,6 @@ fn the_companion_drives_while_fresh_then_explore_needs_the_session() {
     assert_eq!(arbitrate(Layers::ALL, &i), None, "no layer drives: nothing is published");
 }
 
-/// **A disabled layer never wins.**
 #[test]
 fn a_disabled_layer_never_wins() {
     let remote = Some(Remote { left: 50, right: 50, at_ms: 0 });
@@ -55,10 +48,6 @@ fn a_disabled_layer_never_wins() {
     assert_eq!(arbitrate(none, &i), None);
 }
 
-/// **An e-stop replaces the companion's standing command**: after it, the remote
-/// layer asks a stop, never the command that preceded the e-stop, so clearing
-/// the latch does not resume it.
-///
 /// **Canary.** Make `Remote::stop` keep the previous speeds: the drive comes
 /// back.
 #[test]
@@ -70,10 +59,6 @@ fn an_estop_replaces_the_standing_command() {
     assert_eq!(arbitrate(Layers::ALL, &i), Some(((0, 0), Winner::Remote)));
 }
 
-/// **An engine that cannot read its switches never drives**: with only the
-/// obstacle layer, a clear road and a fresh companion command drive nothing,
-/// and an obstacle publishes nothing either (L1 only limits).
-///
 /// **Canary.** Let `AVOID_ONLY` keep the remote layer: the companion drives.
 #[test]
 fn the_fallback_layers_never_drive() {
@@ -88,12 +73,6 @@ fn predicted(left: i32, right: i32, confidence: u8, at_ms: u64) -> Option<Predic
     Some(Predict { left, right, confidence, at_ms })
 }
 
-/// **A prediction changes L1's choice**: a predicted stop widens the
-/// turn-away distance by [`PREDICT_OBSTACLE_MARGIN_MM`] and a predicted turn
-/// by [`PREDICT_TURN_MARGIN_MM`], so the robot turns away from an obstacle
-/// the rangefinders do not yet call close, and a prediction the companion is not
-/// sure of, or that went stale, changes nothing.
-///
 /// **Canary.** Ignore the prediction's confidence: the unsure one turns.
 #[test]
 fn a_prediction_biases_l1() {
@@ -116,12 +95,6 @@ fn a_prediction_biases_l1() {
     assert_eq!(arbitrate(off, &stop), Some(((80, 80), Winner::Remote)), "with L1 off there is nothing to bias");
 }
 
-/// **A prediction never raises speed**: over every prediction, every distance
-/// and every driver, each wheel of the command is in the direction of, and no
-/// faster than, what the layers chose without it; a cycle that would not
-/// drive still does not, and a stop stays a stop. (The kernel's cap and the
-/// envelope sit under whatever this publishes either way.)
-///
 /// **Canary.** Return the hinted wheel as it is from `under`: the turn at 60
 /// replaces a companion command of 30, red.
 #[test]
@@ -163,8 +136,6 @@ fn a_prediction_never_raises_speed() {
     assert!(changed, "the sweep never exercised a changing prediction");
 }
 
-/// The payload: an actuator command and a confidence byte; an emergency, a
-/// short channel list and a wrong length are not predictions.
 #[test]
 fn a_prediction_decodes_from_its_payload() {
     let mut p = vec![ACTUATOR_DIFF_DRIVE, 2, 0];
@@ -183,11 +154,6 @@ fn a_prediction_decodes_from_its_payload() {
     assert_eq!(Predict::decode(&[], 7), None);
 }
 
-/// **The model's turn never starts motion or raises a wheel**: with no layer
-/// driving, a `Turn` verdict publishes nothing; with the companion at (20,20) it
-/// stays at (20,20) or below, wheel by wheel; and over a sweep it never exceeds
-/// what the layers chose without it.
-///
 /// **Canary.** Return `TURN` for `Ml::Turn` before the layers are asked (the
 /// old `avoid`): the first assertion drives, red.
 #[test]
@@ -218,9 +184,6 @@ fn a_model_turn_only_limits() {
     }
 }
 
-/// **A prediction never turns a spin into motion forward**: (100,-100) with a
-/// predicted stop stops the command instead of (60,0).
-///
 /// **Canary.** Drop the reversal rule from `bounded`: (60,0) drives, red.
 #[test]
 fn a_prediction_never_turns_a_spin_into_forward_motion() {

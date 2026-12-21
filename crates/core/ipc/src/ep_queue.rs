@@ -41,7 +41,7 @@
 //! behind the `target_os = "none"` switch, so `tests/host/ipc-fast-tests`
 //! runs its tests on the host with the substitutes at the bottom.
 
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 use crate::port_link::{LinkSet, PortLink};
 
@@ -957,7 +957,7 @@ pub const V1_ACCEPT: i32 = azos_abi::error::Status::MsgForm.to_syscall_ret() as 
 /// which must still hold generation `gen` served by `owner` (task slot
 /// `owner_idx`). Returns the call's handle, or `None`: the endpoint is gone
 /// or changed server, or the caller's record is still in a call.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per field of the IPC record")]
 #[inline]
 pub fn call(
     caller_idx: usize,
@@ -978,7 +978,7 @@ pub fn call(
 /// ([`set_call_link`]), [`PortLink::NONE`] otherwise. Canaries
 /// `port-calls-canary` (host) and `canary=port-calls-none` (boot): never a
 /// link.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per field of the IPC record")]
 #[inline]
 pub fn call_linked(
     caller_idx: usize,
@@ -1043,6 +1043,9 @@ pub type Accepted = (u64, u32, [u64; WORDS], u32);
 /// record.
 #[inline(always)]
 fn v1_refuses(i: usize, t: u64) -> bool {
+    if CHAIN && CEILINGS.get(i).is_some_and(|c| c.gen.load(Ordering::Relaxed) == tag_gen(t)) {
+        return !CANARY_V1_TAKES_V2.load(Ordering::Relaxed);
+    }
     BADGES.get(i).is_some_and(|b| b.gen.load(Ordering::Relaxed) == tag_gen(t))
         && !V2MSGS.get(i).is_some_and(|m| {
             m.gen.load(Ordering::Relaxed) == tag_gen(t) && m.counts.load(Ordering::Relaxed) & FITS_REGS != 0
@@ -1183,7 +1186,7 @@ fn lock_rec(i: usize) -> Option<(usize, u64, impl core::ops::DerefMut<Target = Q
 /// none): written before the state is published, because a collect reads
 /// the record without the lock.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per field of the IPC record")]
 fn reply_locked(_q: &mut Queue, i: usize, t: u64, g: u64, replier: u32, privileged: bool, words: [u64; WORDS], keep_donee: bool) -> Reply {
     let r = rec(i);
     if tag_state(t) != S_ACCEPTED {
@@ -1324,7 +1327,7 @@ static DEPOSIT: [AtomicU64; RECS] = [const { AtomicU64::new(NO_DEPOSIT) }; RECS]
 /// server has no call queued on any endpoint (its ready mask is empty: FIFO),
 /// the caller's record is free, and `claim` of `owner_idx` succeeded.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per field of the IPC record")]
 pub fn fast_call(
     caller_idx: usize,
     caller: u32,
@@ -1549,6 +1552,39 @@ pub fn abandon_unanswered(handle: u64, caller: u32) -> Settled {
     match withdraw(handle, caller, true) {
         (true, _) => Settled::Answered,
         (false, a) => Settled::Abandoned(a),
+    }
+}
+
+/// A bounded call wait either collects the answer or withdraws its own record.
+pub fn wait_for_reply(
+    handle: u64, caller: u32, turns: u32, mut park: impl FnMut(u32),
+    mut expired: impl FnMut() -> bool, canceled: impl FnOnce(usize, u64),
+) -> Result<Collected, (Abandoned, bool)> {
+    let mut timed_out = false;
+    for turn in 0..turns {
+        park(turn);
+        let answer = collect(handle, caller);
+        if answer != Collected::Nothing {
+            return Ok(answer);
+        }
+        if wait_state(handle, caller) == 0 {
+            break;
+        }
+        timed_out = expired();
+        if timed_out {
+            break;
+        }
+    }
+
+    let served = handle_rec(handle).and_then(in_service_call).filter(|&(_, h)| h == handle);
+    match abandon_unanswered(handle, caller) {
+        Settled::Answered => Ok(collect(handle, caller)),
+        Settled::Abandoned(a) => {
+            if let Some((ep, h)) = served {
+                canceled(ep, h);
+            }
+            Err((a, timed_out))
+        }
     }
 }
 
@@ -1820,21 +1856,45 @@ const CHAIN: bool = azos_limits::IPC_DEADLINE_CHAIN;
 const CHAIN: bool = true;
 
 /// No warrant held.
-const NO_HOLD: u64 = u64::MAX;
+const NO_HOLD: u64 = 0;
 
-/// Per task slot: the handle of the deadline warrant the task is working
-/// under, the last one it accepted with the descriptor form, or [`NO_HOLD`].
-/// Written by the task's own accept (and by a delegate for the thread that
-/// receives the warrant); never cleared: a handle whose generation moved on
-/// is not live, so the register-form reply path needs no store.
+/// Per task slot, one word so every update is one atomic step: the record of the
+/// deadline warrant the task last took (high half, plus one), [`OWED`], [`HOLD_GEN`]
+/// and how many it holds ([`HOLD_COUNT`]). The count is exact through the descriptor form; a call that ends
+/// another way (a withdrawn caller) leaves it high, and a count above one is checked
+/// against the records ([`live_warrants`]). Too high costs a rescan; too low loses a hold.
 static HOLDING: [AtomicU64; RECS] = [const { AtomicU64::new(NO_HOLD) }; RECS];
 
-/// Per task slot: how many deadline warrants the task holds, as a hint. It
-/// is exact when a task accepts, replies and delegates only through the
-/// descriptor form; a call that ends another way (the register-form reply, a
-/// withdrawn caller) leaves it high, and a count above one is then checked
-/// against the records ([`live_warrants`]) before it decides anything.
-static HOLDING_N: [AtomicU8; RECS] = [const { AtomicU8::new(0) }; RECS];
+/// Set when a rescan lowered the count: the slot's own `unhold` of a warrant the rescan
+/// already left out may still come (one at most: only the slot's task unholds it), so the
+/// next `unhold` is absorbed. If none was pending the count stays one high, which is safe.
+const OWED: u64 = 1 << 31;
+
+/// At the cap the count sticks (an unhold leaves it); only a rescan, which writes the
+/// live count, lowers it, so the count is never below the live warrants.
+const HOLD_COUNT: u64 = 0xFF;
+
+/// Advanced by every write but an unhold, which only lowers the word: the word never
+/// returns to a value a reader saw (until the generation wraps), so a reader's
+/// compare-exchange fails on a record reused meanwhile. `ipc-hold-gen-canary` keeps it.
+const HOLD_GEN: u64 = (OWED - 1) & !HOLD_COUNT;
+
+#[inline(always)]
+const fn next_gen(w: u64) -> u64 {
+    let g = w & HOLD_GEN;
+    if cfg!(feature = "ipc-hold-gen-canary") { g } else { (g + HOLD_COUNT + 1) & HOLD_GEN }
+}
+
+#[inline(always)]
+const fn hold_word(rec: usize, n: u32) -> u64 {
+    let n = if n as u64 > HOLD_COUNT { HOLD_COUNT } else { n as u64 };
+    ((rec as u64 + 1) << 32) | n
+}
+
+#[inline(always)]
+const fn hold_parts(w: u64) -> (Option<usize>, u32) {
+    (((w >> 32) as usize).checked_sub(1), (w & HOLD_COUNT) as u32)
+}
 
 /// What [`held`] found. Canaries: `ipc-ceiling-stale-canary` ([`ceiling_of`]
 /// does not look at the record's current generation) and
@@ -1850,13 +1910,12 @@ pub enum Held {
     Live { handle: u64, ceiling: u64 },
 }
 
-/// Is `handle` an unanswered call whose reply warrant `holder` holds?
+/// The handle of record `i`'s call when it is unanswered and `holder` holds its reply warrant.
 #[inline(always)]
-fn warrant_held_by(handle: u64, holder: u32) -> bool {
-    let Some(i) = handle_rec(handle) else { return false };
+fn held_in(i: usize, holder: u32) -> Option<u64> {
     let r = rec(i);
     let t = r.tag.load(Ordering::Acquire);
-    tag_state(t) == S_ACCEPTED && tag_gen(t) == handle_gen(handle) && r.server.load(Ordering::Relaxed) == holder
+    (tag_state(t) == S_ACCEPTED && r.server.load(Ordering::Relaxed) == holder).then(|| make_handle(i, tag_gen(t)))
 }
 
 /// The unanswered calls with a ceiling `holder` holds the warrant of: how many,
@@ -1884,33 +1943,36 @@ fn live_warrants(holder: u32) -> (u8, u64, u64) {
 
 /// The task in slot `slot` (TID `holder`) accepted the call `handle` with the
 /// descriptor form, and it carries a deadline: it works under that warrant
-/// from now on.
+/// from now on. `ipc-hold-recount-canary` recounts from the records instead, which a
+/// pending `unhold` of an answered warrant then takes one below the truth.
 pub fn hold(slot: usize, holder: u32, handle: u64) {
     if !CHAIN {
         return;
     }
-    let (Some(h), Some(n)) = (HOLDING.get(slot), HOLDING_N.get(slot)) else { return };
-    let was = n.load(Ordering::Relaxed);
-    h.store(handle, Ordering::Release);
-    n.store(if was == 0 { 1 } else { live_warrants(holder).0.max(1) }, Ordering::Relaxed);
+    let (Some(h), Some(i)) = (HOLDING.get(slot), handle_rec(handle)) else { return };
+    let _ = h.fetch_update(Ordering::AcqRel, Ordering::Acquire, |w| {
+        let n = if cfg!(feature = "ipc-hold-recount-canary") { live_warrants(holder).0 as u32 } else { hold_parts(w).1.saturating_add(1) };
+        Some(hold_word(i, n.max(1)) | (w & OWED) | next_gen(w))
+    });
 }
 
 /// The task in slot `slot` answered a deadline call through the descriptor
 /// form: one warrant fewer; none left, nothing held.
 pub fn unhold(slot: usize) {
-    if let (Some(n), Some(h)) = (HOLDING_N.get(slot), HOLDING.get(slot)) {
-        let left = n.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(1))).map_or(0, |v| v.saturating_sub(1));
-        if left == 0 {
-            h.store(NO_HOLD, Ordering::Release);
-        }
+    if let Some(h) = HOLDING.get(slot) {
+        let _ = h.fetch_update(Ordering::AcqRel, Ordering::Acquire, |w| match hold_parts(w) {
+            _ if w & OWED != 0 => Some(w & !OWED),
+            (Some(_), n) if n as u64 == HOLD_COUNT => None,
+            (Some(i), n) if n > 1 => Some(hold_word(i, n - 1) | (w & HOLD_GEN)),
+            _ => Some(w & HOLD_GEN),
+        });
     }
 }
 
 /// The task in slot `slot` is gone or exiting: it holds nothing.
 pub fn clear_hold(slot: usize) {
-    if let (Some(n), Some(h)) = (HOLDING_N.get(slot), HOLDING.get(slot)) {
-        n.store(0, Ordering::Relaxed);
-        h.store(NO_HOLD, Ordering::Release);
+    if let Some(h) = HOLDING.get(slot) {
+        h.fetch_and(HOLD_GEN, Ordering::Release);
     }
 }
 
@@ -1940,36 +2002,55 @@ pub fn held(slot: usize, holder: u32) -> Held {
         return Held::None;
     }
     match HOLDING.get(slot) {
-        Some(h) if h.load(Ordering::Acquire) != NO_HOLD => held_slow(slot, holder),
+        Some(h) if hold_parts(h.load(Ordering::Acquire)).0.is_some() => held_slow(slot, holder),
         _ => Held::None,
     }
 }
 
 #[inline(never)]
 fn held_slow(slot: usize, holder: u32) -> Held {
-    let handle = HOLDING[slot].load(Ordering::Acquire);
-    let n = HOLDING_N[slot].load(Ordering::Relaxed);
-    // The last warrant accepted is the only one held, and live: the common case
+    let w = HOLDING[slot].load(Ordering::Acquire);
+    let (Some(i), n) = hold_parts(w) else { return Held::None };
+    // The last warrant taken is the only one held, and live: the common case
     // (the canary trusts the last one whatever the count).
-    if cfg!(feature = "ipc-hold-count-canary") || (n == 1 && warrant_held_by(handle, holder)) {
-        if !warrant_held_by(handle, holder) {
+    if cfg!(feature = "ipc-hold-count-canary") || n == 1 {
+        if let Some((handle, ceiling)) = held_in(i, holder).and_then(|h| Some((h, ceiling_of(h)?))) {
+            return Held::Live { handle, ceiling };
+        }
+        if cfg!(feature = "ipc-hold-count-canary") {
             return Held::None;
         }
-        let Some(ceiling) = ceiling_of(handle) else { return Held::None };
-        return Held::Live { handle, ceiling };
     }
     // Several warrants, or the last one was answered (out of order) while an earlier
     // one is still held: the records say which are live, and the earliest ceiling
     // among them binds.
-    let (count, h, c) = live_warrants(holder);
-    HOLDING_N[slot].store(count, Ordering::Relaxed);
-    if count == 0 {
-        HOLDING[slot].store(NO_HOLD, Ordering::Release);
-        return Held::None;
-    }
-    HOLDING[slot].store(h, Ordering::Release);
-    Held::Live { handle: h, ceiling: c }
+    settle(slot, w, live_warrants(holder))
 }
+
+/// The reader is not the slot's only writer: a word that changed after `seen` was read wins.
+/// The count drops to the live warrants, so a count left high costs one rescan, not one per
+/// call; lowering it marks [`OWED`] (`ipc-hold-owed-canary` does not).
+fn settle(slot: usize, seen: u64, (count, h, c): (u8, u64, u64)) -> Held {
+    #[cfg(test)]
+    GAP.run(true);
+    let lowered = seen & OWED != 0 || hold_parts(seen).1 > count as u32;
+    let owed = if lowered && !cfg!(feature = "ipc-hold-owed-canary") { OWED } else { 0 };
+    let to = match handle_rec(h) {
+        Some(i) if count > 0 => hold_word(i, count as u32),
+        _ => NO_HOLD,
+    } | owed
+        | next_gen(seen);
+    if cfg!(feature = "ipc-held-store-canary") {
+        HOLDING[slot].store(to, Ordering::Release);
+    } else {
+        let _ = HOLDING[slot].compare_exchange(seen, to, Ordering::AcqRel, Ordering::Relaxed);
+    }
+    if count == 0 { Held::None } else { Held::Live { handle: h, ceiling: c } }
+}
+
+/// The host tests' interleaving point in [`settle`]: another CPU's step, run once.
+#[cfg(test)]
+static GAP: crate::port_link::TestHook = crate::port_link::TestHook::new();
 
 // ── The v2 message beyond the record's four words ────────────
 
@@ -2324,9 +2405,7 @@ mod tests {
         for h in HOLDING.iter() {
             h.store(NO_HOLD, Ordering::Relaxed);
         }
-        for n in HOLDING_N.iter() {
-            n.store(0, Ordering::Relaxed);
-        }
+        GAP.set(None);
         for c in CEILINGS.iter() {
             c.gen.store(NO_BADGE_GEN, Ordering::Relaxed);
         }
@@ -2625,6 +2704,22 @@ mod tests {
     }
 
     #[test]
+    fn last_wake_collects_racing_reply() {
+        let _e = env();
+        let (idx, tid) = client(0);
+        for expired in [false, true] {
+            let h = call(idx, tid, EP, GEN, SERVER, SERVER_IDX, REQ, 0, NO_DONEE).unwrap();
+            accept(SERVER_IDX, SERVER).unwrap();
+            let result = wait_for_reply(h, tid, 1, |turn| assert_eq!(turn, 0), || {
+                assert!(matches!(reply(h, SERVER, false, RSP), Reply::Woke { .. }));
+                expired
+            }, |_, _| panic!("answered call canceled"));
+            assert_eq!(result, Ok(Collected::Reply(RSP, NO_DONEE)));
+            assert_eq!(collect(h, tid), Collected::Nothing);
+        }
+    }
+
+    #[test]
     fn a_first_answer_beats_timeout() {
         let _e = env();
         let (idx, tid) = client(0);
@@ -2804,6 +2899,20 @@ mod tests {
         h
     }
 
+    #[test]
+    fn ceiling_call_needs_descriptor_accept() {
+        let _e = env();
+        let (idx, tid) = client(0);
+        stamp_ceiling(idx, D1);
+        let h = call(idx, tid, EP, GEN, SERVER, SERVER_IDX, REQ, 0, NO_DONEE).unwrap();
+        assert_eq!(accept(SERVER_IDX, SERVER), None);
+        assert_eq!(collect(h, tid), Collected::Done(V1_ACCEPT, NO_DONEE));
+
+        let h = deadline_call(0, D2);
+        assert_eq!(warrant_peer(h, SERVER), Some((tid, false)));
+        assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: h, ceiling: D2 });
+    }
+
     /// **The ceiling belongs to its call**: readable by the handle while the
     /// call is open, gone when the record moves to the next call, and never
     /// there for a call that carried no deadline.
@@ -2835,7 +2944,7 @@ mod tests {
     /// is unanswered**; after its answer the warrant is not held, though
     /// nothing cleared the slot.
     ///
-    /// **Canary.** Make `warrant_held_by` ignore the record's state: `held`
+    /// **Canary.** Make `held_in` ignore the record's state: `held`
     /// still reports the answered call.
     #[test]
     fn a_server_works_under_its_unanswered_deadline_warrant() {
@@ -2868,7 +2977,24 @@ mod tests {
         assert!(matches!(reply_warrant(a, SERVER, RSP), Reply::Woke { .. }));
         unhold(SERVER_IDX);
         assert_eq!(held(SERVER_IDX, SERVER), Held::None);
-        assert_eq!(HOLDING[SERVER_IDX].load(Ordering::Relaxed), NO_HOLD, "the slot is cleared at zero");
+        assert_eq!(hold_parts(HOLDING[SERVER_IDX].load(Ordering::Relaxed)), (None, 0), "the slot is cleared at zero");
+    }
+
+    /// The last warrant's record, answered and reused by a call with no deadline the server
+    /// also accepted, is not a hold: the earlier live warrant still binds.
+    #[test]
+    fn reused_record_keeps_earlier_ceiling() {
+        let _e = env();
+        let a = deadline_call(0, D2);
+        let b = deadline_call(1, D1);
+        let (idx, tid) = client(1);
+        assert!(matches!(reply_warrant(b, SERVER, RSP), Reply::Woke { .. }));
+        unhold(SERVER_IDX);
+        assert_eq!(collect(b, tid), Collected::Reply(RSP, NO_DONEE));
+        let c = call(idx, tid, EP, GEN, SERVER, SERVER_IDX, REQ, 0, SERVER).unwrap();
+        assert_eq!(accept_v2(SERVER_IDX, SERVER).unwrap().0, c);
+        assert_eq!(handle_rec(c), handle_rec(b), "the call reuses the answered warrant's record");
+        assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: a, ceiling: D2 }, "the reused record hid a live ceiling");
     }
 
     /// **A warrant delegated away leaves the other one held**: A and B accepted, B
@@ -2884,6 +3010,124 @@ mod tests {
         assert_eq!(held(WORKER_IDX, WORKER), Held::Live { handle: b, ceiling: D1 });
     }
 
+    /// Another task (the io_ring poller) rescans the server's slot while the server accepts:
+    /// its scan, older than the hold, must not erase it. `ipc-held-store-canary` stores it over.
+    #[test]
+    fn held_survives_a_stale_rescan() {
+        let _e = env();
+        let a = deadline_call(0, D1);
+        assert!(matches!(reply_warrant(a, SERVER, RSP), Reply::Woke { .. }));
+        let seen = HOLDING[SERVER_IDX].load(Ordering::Acquire);
+        let scan = live_warrants(SERVER);
+        assert_eq!(scan.0, 0, "the scan saw no live warrant");
+        let b = deadline_call(1, D2);
+        assert_eq!(settle(SERVER_IDX, seen, scan), Held::None, "the late reader answers what it scanned");
+        assert_eq!(hold_parts(HOLDING[SERVER_IDX].load(Ordering::Relaxed)).0, handle_rec(b), "the stale scan erased the hold");
+        assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: b, ceiling: D2 });
+    }
+
+    static RACED: AtomicU64 = AtomicU64::new(0);
+
+    fn accept_third() {
+        RACED.store(deadline_call(2, D1), Ordering::Relaxed);
+    }
+
+    /// A hold between a rescan's read and its write must keep the count it raised: one too low
+    /// lets a later `unhold` clear the slot while a warrant is live.
+    #[test]
+    fn rescan_keeps_a_raced_count() {
+        let _e = env();
+        let x = deadline_call(0, D1);
+        let a = deadline_call(1, D2);
+        assert!(matches!(reply_warrant(x, SERVER, RSP), Reply::Woke { .. }));
+        GAP.set(Some(accept_third));
+        assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: a, ceiling: D2 });
+        let b = RACED.load(Ordering::Relaxed);
+        assert!(hold_parts(HOLDING[SERVER_IDX].load(Ordering::Relaxed)).1 >= 2, "the rescan lowered the count under a live warrant");
+        assert!(matches!(reply_warrant(b, SERVER, RSP), Reply::Woke { .. }));
+        unhold(SERVER_IDX);
+        assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: a, ceiling: D2 }, "the slot was cleared while a was live");
+    }
+
+    fn reuse_first() {
+        unhold(SERVER_IDX);
+        assert_eq!(collect(RACED.load(Ordering::Relaxed), client(0).1), Collected::Reply(RSP, NO_DONEE));
+        RACED.store(deadline_call(0, D2), Ordering::Relaxed);
+    }
+
+    /// Between a rescan's read and its write the answered warrant is unheld and its record
+    /// taken by the next call and held: the word's bits come back the same, the generation
+    /// does not. `ipc-hold-gen-canary` goes red.
+    #[test]
+    fn reused_record_survives_a_rescan() {
+        let _e = env();
+        let a = deadline_call(0, D1);
+        assert!(matches!(reply_warrant(a, SERVER, RSP), Reply::Woke { .. }));
+        RACED.store(a, Ordering::Relaxed);
+        GAP.set(Some(reuse_first));
+        assert_eq!(held(SERVER_IDX, SERVER), Held::None, "the reader answers what it scanned");
+        let c = RACED.load(Ordering::Relaxed);
+        assert_eq!(handle_rec(c), handle_rec(a), "the call reuses the answered record");
+        assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: c, ceiling: D2 }, "the rescan erased the reused hold");
+    }
+
+    #[test]
+    fn hold_count_sticks_at_cap() {
+        let _e = env();
+        let a = deadline_call(0, D1);
+        for _ in 0..HOLD_COUNT {
+            hold(SERVER_IDX, SERVER, a);
+        }
+        unhold(SERVER_IDX);
+        assert_eq!(hold_parts(HOLDING[SERVER_IDX].load(Ordering::Relaxed)).1 as u64, HOLD_COUNT, "an unhold lowered a saturated count");
+        assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: a, ceiling: D1 });
+        assert_eq!(hold_parts(HOLDING[SERVER_IDX].load(Ordering::Relaxed)).1, 1, "the rescan writes the live count");
+    }
+
+    /// The server moves a warrant into the worker's slot after the worker answered its own and
+    /// before that answer's `unhold`: a recount at the hold would drop the answered one twice.
+    /// `ipc-hold-recount-canary` goes red.
+    #[test]
+    fn moved_hold_outlives_late_unhold() {
+        let _e = env();
+        let first = deadline_call(0, D2);
+        assert_eq!(delegate(first, SERVER, WORKER, |_| true, |_| {}), Delegated::Moved);
+        move_hold(SERVER_IDX, WORKER_IDX, WORKER, first);
+        let second = deadline_call(1, D1);
+        assert!(matches!(reply_warrant(first, WORKER, RSP), Reply::Woke { .. }));
+        assert_eq!(delegate(second, SERVER, WORKER, |_| true, |_| {}), Delegated::Moved);
+        move_hold(SERVER_IDX, WORKER_IDX, WORKER, second);
+        unhold(WORKER_IDX);
+        assert_eq!(held(WORKER_IDX, WORKER), Held::Live { handle: second, ceiling: D1 }, "the moved warrant was dropped");
+        assert_eq!(held(SERVER_IDX, SERVER), Held::None);
+    }
+
+    /// A rescan between a reply and its `unhold` (the tick reading `call_key_of`) must not take
+    /// the count below the warrants still live: the `unhold` would then clear a live hold.
+    /// `ipc-hold-owed-canary` goes red.
+    #[test]
+    fn rescan_before_unhold_keeps_hold() {
+        let _e = env();
+        let a = deadline_call(0, D2);
+        let b = deadline_call(1, D1);
+        assert!(matches!(reply_warrant(b, SERVER, RSP), Reply::Woke { .. }));
+        assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: a, ceiling: D2 });
+        unhold(SERVER_IDX);
+        assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: a, ceiling: D2 }, "the late unhold cleared a live hold");
+    }
+
+    /// A count left high (a register-form reply, no `unhold`) is brought down by the first
+    /// rescan, so the next call takes the single-warrant shortcut instead of rescanning again.
+    #[test]
+    fn rescan_lowers_leaked_count() {
+        let _e = env();
+        let a = deadline_call(0, D1);
+        assert!(matches!(reply_warrant(a, SERVER, RSP), Reply::Woke { .. }));
+        let b = deadline_call(1, D2);
+        assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: b, ceiling: D2 });
+        assert_eq!(hold_parts(HOLDING[SERVER_IDX].load(Ordering::Relaxed)).1, 1, "the leaked count stays high: every call rescans");
+    }
+
     /// **The count is a hint, not the truth**: a call that ended without a
     /// descriptor reply (the register-form reply, a withdrawn caller) leaves it
     /// high, and the records decide.
@@ -2894,7 +3138,7 @@ mod tests {
         // Answered through the register form: no `unhold`.
         assert!(matches!(reply_warrant(a, SERVER, RSP), Reply::Woke { .. }));
         let b = deadline_call(1, D2);
-        assert_eq!(HOLDING_N[SERVER_IDX].load(Ordering::Relaxed), 1, "the dead warrant is not counted at the hold");
+        assert_eq!(hold_parts(HOLDING[SERVER_IDX].load(Ordering::Relaxed)).1, 2, "the hold counts; the records decide");
         assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: b, ceiling: D2 });
     }
 

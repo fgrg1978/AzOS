@@ -5,7 +5,6 @@
 //! corpus there).
 #![no_main]
 
-#[allow(dead_code)]
 #[path = "../../../host/pkg-tests/src/fuzz_entry.rs"]
 mod fuzz_entry;
 

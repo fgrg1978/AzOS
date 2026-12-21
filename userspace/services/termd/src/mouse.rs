@@ -20,12 +20,12 @@ pub const CLIP_MAX: usize = 1024;
 pub const ROW_MAX: usize = 512;
 
 pub trait Sink {
-    /// Bytes typed (a paste).
+    /// Typed input, a paste included.
     fn push(&mut self, bytes: &[u8]);
     fn report(&mut self, bytes: &[u8]) {
         self.push(bytes);
     }
-    /// The secure-attention chord (Ctrl+Alt+Del). The chord makes no bytes: no program ever reads it.
+    /// The secure-attention chord (Ctrl+Alt+Del). It produces no bytes, so no program can read it.
     fn attention(&mut self) {}
 }
 
@@ -36,7 +36,7 @@ enum Gran {
     Line,
 }
 
-/// The cell class a double click groups by.
+/// Character class a double click uses to grow a word.
 fn class(c: u8) -> u8 {
     match c {
         b' ' | 0 => 0,
@@ -48,7 +48,7 @@ fn class(c: u8) -> u8 {
 
 #[derive(Clone, Copy, Debug)]
 struct Selection {
-    /// The selection, view cell indices, `lo <= hi`, inclusive.
+    /// Selected range as view cell indices, inclusive, with `lo <= hi`.
     lo: u32,
     hi: u32,
 }
@@ -59,7 +59,7 @@ pub struct Mouse {
     visible: bool,
     buttons: u8,
     sel: Option<Selection>,
-    /// A press is down and may become a selection.
+    /// A press is down and the gesture may become a selection.
     drag: Option<(Gran, (u32, u32))>,
     view_off: u32,
     seq: u32,
@@ -113,7 +113,7 @@ impl Mouse {
         }
     }
 
-    /// Did the overlay change since the last call? (Clears the flag.)
+    /// Whether the overlay changed since the last call. Clears the flag.
     pub fn take_dirty(&mut self) -> bool {
         core::mem::take(&mut self.dirty)
     }
@@ -128,7 +128,7 @@ impl Mouse {
         self.sel.is_some()
     }
 
-    /// A new content sequence means the cells moved under a selection, and output brings the view back to the live screen.
+    /// A new content sequence means the cells under a selection moved. Output also pulls the view back to the live screen.
     pub fn sync(&mut self, scr: &Viewer) {
         let (cols, rows) = scr.dims();
         if (cols, rows) != (self.cols, self.rows) {
@@ -157,7 +157,7 @@ impl Mouse {
         self.drag = None;
     }
 
-    /// A key was pressed: hide the pointer and return to the live screen.
+    /// Typing hides the pointer and jumps back to the live screen.
     pub fn key_pressed(&mut self) {
         if self.visible || self.view_off != 0 {
             self.visible = false;
@@ -169,13 +169,13 @@ impl Mouse {
         }
     }
 
-    /// Relative motion in device counts.
+    /// Relative motion, in device counts.
     pub fn rel(&mut self, axis: u16, delta: i32, scr: &Viewer, mods: &Mods, sink: &mut impl Sink) {
         if self.cols == 0 {
             return;
         }
         match axis {
-            // `delta` is device data, any i32: saturate, then clamp.
+            // `delta` is raw device data and can be any i32. Saturate, then clamp.
             REL_X => self.x = self.x.saturating_add(delta).clamp(0, self.cols as i32 * MICKEYS_X - 1),
             REL_Y => self.y = self.y.saturating_add(delta).clamp(0, self.rows as i32 * MICKEYS_Y - 1),
             _ => return,
@@ -183,7 +183,7 @@ impl Mouse {
         self.moved(scr, mods, sink);
     }
 
-    /// Absolute position (a tablet), `0..=ABS_MAX`.
+    /// Absolute position from a tablet, in `0..=ABS_MAX`.
     pub fn abs(&mut self, axis: u16, value: u32, scr: &Viewer, mods: &Mods, sink: &mut impl Sink) {
         if self.cols == 0 {
             return;
@@ -272,8 +272,8 @@ impl Mouse {
         }
     }
 
-    /// Events may have been lost (a full ring): release every button held, as if it were released now.
-    /// The selection a held left button was dragging is finished and copied. A program told of a press is told of the release.
+    /// Events may have been lost on a full ring. Release every button still held, as if it came up now.
+    /// Finish and copy a selection the left button was dragging. A program that was told of a press is told of the release.
     pub fn release_all(&mut self, now_ns: u64, scr: &Viewer, mods: &Mods, sink: &mut impl Sink) {
         for (code, bit) in [(BTN_LEFT, 1u8), (BTN_MIDDLE, 2), (BTN_RIGHT, 4)] {
             if self.buttons & bit != 0 {
@@ -318,7 +318,7 @@ impl Mouse {
             Gran::Line => (self.index(0, row), self.index(self.cols - 1, row)),
         };
         let (lo, hi) = (anchor.0.min(plo), anchor.1.max(phi));
-        // A click that has not left its cell selects nothing.
+        // A click that never left its cell is not a selection.
         let sel = if gran == Gran::Cell && lo == hi { None } else { Some(Selection { lo, hi }) };
         if sel.map(|s| (s.lo, s.hi)) != self.sel.map(|s| (s.lo, s.hi)) {
             self.sel = sel;
@@ -326,7 +326,7 @@ impl Mouse {
         }
     }
 
-    /// The cells of the word at (`col`, `row`), as view cell indices.
+    /// Cells of the word at (`col`, `row`), as view indices.
     fn word_bounds(&self, scr: &Viewer, col: u32, row: u32) -> (u32, u32) {
         let mut buf = [0u8; ROW_MAX];
         let Some((n, _)) = self.view_row(scr, row, &mut buf) else {
@@ -349,7 +349,7 @@ impl Mouse {
         scr.row(row as i32 - self.view_off as i32, out)
     }
 
-    /// The wheel turned: positive scrolls up (back into the scrollback).
+    /// Wheel motion. Positive scrolls up, back into the scrollback.
     pub fn wheel(&mut self, v: i32, scr: &Viewer, mods: &Mods, sink: &mut impl Sink) {
         if v == 0 || self.cols == 0 {
             return;
@@ -363,7 +363,7 @@ impl Mouse {
             return;
         }
         let max = scr.sb_count();
-        // `v` is device data, any i32 (`unsigned_abs` of `i32::MIN` is 2^31).
+        // `v` is raw device data, any i32. `unsigned_abs` of `i32::MIN` is 2^31.
         let step = WHEEL_LINES.saturating_mul(v.unsigned_abs());
         let off = if v > 0 { self.view_off.saturating_add(step).min(max) } else { self.view_off.saturating_sub(step) };
         if off != self.view_off {
@@ -383,7 +383,7 @@ impl Mouse {
             let Some((len, wrapped)) = self.view_row(scr, r, &mut buf) else { break };
             let from = if r == r0 { c0 as usize } else { 0 };
             let mut to = if r == r1 { (c1 as usize + 1).min(len) } else { len };
-            // A row that ends here for good loses its trailing blanks when the selection reaches its end. A wrapped row's blanks are text.
+            // A row that really ends here drops trailing blanks once the selection reaches that end. Blanks on a wrapped row are text.
             if !wrapped && (r != r1 || c1 as usize + 1 >= len) {
                 while to > from && buf[to - 1] == b' ' {
                     to -= 1;
@@ -409,7 +409,7 @@ impl Default for Mouse {
     }
 }
 
-/// `b` is 0 left, 1 middle, 2 right, 3 none/release, 32+ motion, 64/65 wheel. Modifiers are added from `mods`.
+/// `b` is 0 left, 1 middle, 2 right, 3 none or release, 32+ motion, 64/65 wheel. Modifier bits come from `mods`.
 fn report(sink: &mut impl Sink, mode: u32, b: u8, col: u32, row: u32, press: bool, mods: &Mods) {
     let b = b + 4 * mods.shift() as u8 + 8 * mods.alt() as u8 + 16 * mods.ctrl() as u8;
     let mut out = [0u8; 24];
@@ -427,7 +427,7 @@ fn report(sink: &mut impl Sink, mode: u32, b: u8, col: u32, row: u32, press: boo
         put_num(&mut put, row + 1);
         put(if press { b"M" } else { b"m" });
     } else {
-        // The X10 form carries each value as one byte past 32: it ends at 223.
+        // X10 encodes each value as one byte past 32, so it stops at 223.
         if col + 1 > 222 || row + 1 > 222 {
             return;
         }

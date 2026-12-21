@@ -75,10 +75,25 @@ hv = []
 # and branches to the resident monitor's entry (`.hyp` section) instead of
 # installing the stub vectors or dropping to EL1. Mutually exclusive with `hv`.
 hyp-monitor = []
+# Kconfig BOOT_SELFTESTS, and the probes of the split image: the checks of `ext/boot_checks.rs` each needs.
+boot-selftests = []
+hyp-pt-probe = []
+hyp-cost-probe = []
+hyp-pin-probe = []
+# Host-test canaries of `ext/boot_checks.rs` (tests/host/arch-tests pulls the file in):
+# each breaks one rule of a boot check so the test that guards it goes red. Never enabled in a build.
+boot-dma-parsed-canary = []
+boot-map-cleanup-canary = []
+boot-ttbr0-restore-canary = []
+boot-simd-ticks-canary = []
 # The timer PPI is listed again over one the guest is handling.
 canary-ppi-listed-twice = []
 # Each vCPU of a VM gets its own CNTVOFF_EL2.
 canary-cntvoff-per-vcpu = []
+# Host-test canaries of `ext/hv/{stage2,clock}.rs`: a mapping over a live leaf overwrites it;
+# a second entrant of a VM takes an epoch of its own. Never enabled in a build.
+s2-overlap-overwrite-canary = []
+vmclock-epoch-canary = []
 # An asserted guest timer leaves the physical PPI enabled for the run.
 canary-ppi-not-silenced = []
 # Gate canary for the TLB shootdown: non-broadcast TLBI (see api_impl.rs).

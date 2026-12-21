@@ -138,7 +138,9 @@ fn vet_firmware_ram(start: usize, size: usize, image: (usize, usize), fdt: bool,
             halt();
         }
     }
-    match azos_mm::pmm::vet_range(start, size, ceiling, image, azos_limits::FW_MEM_VET, &windows[..found]) {
+    use azos_memory_api::FirmwareRam;
+
+    match azos_mm::pmm::Pmm::vet_range(start, size, ceiling, image, azos_limits::FW_MEM_VET, &windows[..found]) {
         Ok(v) => {
             if v.clamped {
                 azos_records::kwarn!("[MM] firmware RAM {:#x} + {} MiB cut to the ceiling of {} MiB (FW_MEM_CEILING_MIB)",
@@ -162,6 +164,7 @@ fn vet_firmware_ram(start: usize, size: usize, image: (usize, usize), fdt: bool,
 /// guards), heap, then the ISA's interrupt controller, console interrupt,
 /// timer and self-tests. Returns what `kernel_main` needs past this point.
 pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
+    super::entropy_pool::install_pool();
     let a = &ARCH_ENTRY;
     // The boot CPU is logical CPU 0, whatever hardware id it has
     // (`boot_hw_id`: riscv64's `mhartid`, 0 on the other ISAs): the hooks
@@ -238,7 +241,7 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     // the canary above), printed now rather than at the ktest runner or the
     // `log-flush` task. The boot hart alone runs: the one drainer.
     if azos_sync::lockdep::ON {
-        crate::lockdep_log::reports("# ");
+        azos_sched::lockdep_log::reports("# ");
     }
     // The boot protocol, from the table itself: an FDT (riscv64, aarch64) or
     // not (x86_64's PVH start_info). Only an FDT has a `totalsize` to keep
@@ -267,6 +270,7 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
         found: mem.cpu_count,
         source: mem.cpu_source,
     });
+    super::entropy_pool::install_environment();
     let (mem_start, mem_size) = (mem.mem_start, mem.mem_size);
     // The PCI host bridge's ECAM and `ranges`, for `kernel_main`'s PCI block.
     // Read now, through the boot's own mapping of the blob: on aarch64 the low
@@ -286,7 +290,7 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     a.firmware_done(fw_table, num_cpus);
 
     // ---- Page allocator ----
-    let kernel_end = unsafe { &crate::_kernel_end as *const u8 as usize };
+    let kernel_end = &raw const crate::_kernel_end as usize;
     let kernel_end_aligned = (kernel_end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
     // `pmm` manages PHYSICAL frames (the table's `/memory` range is physical);
     // `kernel_end_aligned` is the image's own VA, which the W^X sweep below
@@ -350,14 +354,13 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     // is reserved (ktest `mm_fdt_reserved`).
     let fw_range = if cfg!(feature = "fw-device-tree") && fw_is_fdt {
         unsafe { azos_dtb::dtb_probe(fw_table as *const u8) }
-            .map(|(_, total)| (fw_table, fw_table + total as usize))
+            .and_then(|(_, total)| Some((fw_table, fw_table.checked_add(total as usize)?)))
     } else {
         None
     };
-    if let Some((start, end)) = fw_range {
-        if !canary!("fdt-reserve-skip") {
-            reserve_fdt(start, end);
-        }
+    let reserved_fdt = fw_range.filter(|_| !canary!("fdt-reserve-skip"));
+    if let Some((start, end)) = reserved_fdt {
+        reserve_fdt(start, end);
     }
     #[cfg(feature = "ktest")]
     crate::ktest::note_fdt(fw_range);
@@ -646,6 +649,22 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
         Some(n) => kprintln!("[KASAN] shadow {} KiB, checking on", n / 1024),
         None => kprintln!("[KASAN] no free run for the shadow: not checking"),
     }
+    #[cfg(feature = "fw-device-tree")]
+    if let Some((start, end)) = reserved_fdt {
+        // On DT boots the image, boot tables and frame descriptors occupy one span.
+        let descriptors_end = pmm_floor + azos_mm::frame::table_bytes(azos_mm::pmm::total_pages());
+        if start >= mem_start && end <= crate::mem_range_end(mem_start, mem_size)
+            && (end <= kernel_start_pa || start >= descriptors_end)
+        {
+            let ptr = azos_mm::addr::phys_to_virt(start) as *mut u8;
+            // SAFETY: the boot CPU owns the reserved FDT in the writable RAM map.
+            let blob = unsafe { core::slice::from_raw_parts_mut(ptr, end - start) };
+            super::entropy::install_dt_seed(blob);
+        } else {
+            azos_records::kwarn!("[ENTROPY] device tree outside reserved writable RAM, skipping rng-seed");
+        }
+    }
+    super::entropy::install_jitter();
     azos_mm::kheap::init(crate::HEAP_SIZE);
     kprintln!("[MM] Heap: on demand, ceiling {} KiB", crate::HEAP_SIZE / 1024);
     kprintln!("[MM] Heap initialized");

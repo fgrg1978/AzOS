@@ -2,58 +2,31 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #![no_std]
 
-//! The kernel event tracer (TRACE; Kconfig `KTRACE`).
-//!
-//! One lock-free single-producer/single-consumer ring per CPU, all in one
-//! kernel-owned shared-memory region (`azos_ipc::trace` creates it at boot
-//! and maps it for a reader holding `Cap<Trace>`). Each CPU is the only
-//! producer of its ring; the ring-3 reader (`tracectl`) the only consumer.
-//! The layout, the producer and the consumer are `azos_rings::region::trace`; this
-//! crate is the kernel's side: the per-CPU producers, the runtime class mask
-//! and the tracepoints.
-//!
-//! # What a tracepoint costs
-//!
-//! * `KTRACE` off, or its class off (`KTRACE_CLASS_*`): nothing. Every
-//!   tracepoint is an `#[inline(always)]` test of `azos_limits` constants
-//!   that folds to no instruction at all.
-//! * Compiled in, class masked off at run time: one load of the mask, an
-//!   `and` and a branch (the mask sits alone on its cache line, read-mostly).
-//! * Recording: [`record`], out of line: interrupts masked (the ring is
-//!   per CPU, so masking them is the whole of its mutual exclusion: an
-//!   interrupt's own tracepoint cannot land in the middle of a record), the
-//!   CPU from `tp` / `TPIDR_EL1` / `%gs:0`, the timestamp, five stores into the
-//!   record's own cache line, and interrupts restored. No lock, no atomic
-//!   read-modify-write, no division, and the shared tail is read only when
-//!   the producer's cached copy says the ring is full.
-//!
-//! Masking uses the CSR / DAIF / RFLAGS directly, not `azos_arch`'s `Interrupts`
-//! trait, whose `LAT_TRACE` hooks would otherwise measure (and, through
-//! the `lat` class, trace) the tracer itself.
+//! The kernel owns the shared trace region and hands out mappings through `Cap<Trace>`.
+//! Each CPU is the only producer on its ring. The ring-3 reader is the only consumer.
+//! Interrupts stay masked while a record is written, so a tracepoint cannot nest.
+//! CSR, DAIF, and RFLAGS are touched directly, so the tracer does not trip `LAT_TRACE`.
 
 use azos_abi::trace::*;
 use azos_rings::region::trace::{region_init, TraceProducer, TraceRecord, POLICY_DROP, POLICY_OVERWRITE, TS_CYCLES, TS_TIMEBASE};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-/// Per-CPU producer slots: the CPU ceiling (Kconfig `NR_CPUS`). The kernel
-/// asserts it equals the scheduler's hart bound (`azos_sync::isr_depth::
-/// MAX_HARTS`) where it creates the region; a hart at or above it never
-/// records. The region layout's own bound, `TRACE_MAX_CPUS`, is the ABI
-/// ceiling `tracectl` validates against and may not be exceeded.
+/// Same bound as the scheduler, and no higher than the ABI ceiling `TRACE_MAX_CPUS`.
+/// A CPU at or past this bound never records.
 pub const MAX_CPUS: usize = azos_limits::NR_CPUS;
 const _: () = assert!(MAX_CPUS <= azos_rings::region::trace::TRACE_MAX_CPUS as usize, "NR_CPUS exceeds the trace region's ring bound");
 
-/// Is the tracer compiled in?
+/// True when `KTRACE` compiled the tracer in.
 pub const ENABLED: bool = azos_limits::KTRACE;
 
-/// Are tracepoints patched branches (Kconfig `KTRACE_STATIC_KEYS`)?
+/// Patched-branch tracepoints (`KTRACE_STATIC_KEYS`).
 pub const STATIC_KEYS: bool = ENABLED && azos_limits::KTRACE_STATIC_KEYS;
 
 pub mod jump;
 pub mod prof;
 
-/// The classes compiled in, as a mask.
+/// Classes compiled in, as a bitmask.
 pub const CLASSES: u32 = if !ENABLED {
     0
 } else {
@@ -67,13 +40,13 @@ pub const CLASSES: u32 = if !ENABLED {
         | (azos_limits::PROFILER as u32) << TRACE_CLASS_PROF
 };
 
-/// The ring policy (Kconfig choice): overwrite, else drop.
+/// Ring policy from Kconfig: overwrite, otherwise drop.
 pub const OVERWRITE: bool = azos_limits::KTRACE_POLICY_OVERWRITE;
-/// The timestamp source (Kconfig choice): the cycle counter, else the timebase.
+/// Timestamp source from Kconfig: the cycle counter, otherwise the timebase.
 pub const TS_IS_CYCLES: bool = azos_limits::KTRACE_TS_CYCLES;
-/// Records per CPU ring, as configured (the boot may halve it to fit).
+/// Records per CPU ring. Boot may halve this so the region fits.
 pub const RING_ENTRIES: u32 = azos_limits::KTRACE_RING_ENTRIES as u32;
-/// The runtime mask at boot, restricted to the compiled classes.
+/// Class mask installed at boot, already cut down to [`CLASSES`].
 pub const BOOT_MASK: u32 = azos_limits::KTRACE_BOOT_MASK as u32 & CLASSES;
 
 const _: () = assert!(!ENABLED || RING_ENTRIES.is_power_of_two(), "KTRACE_RING_ENTRIES must be a power of two");
@@ -85,44 +58,34 @@ struct Producer(UnsafeCell<TraceProducer>);
 // (`record`), or by `install` before any other CPU can record.
 unsafe impl Sync for Producer {}
 
-/// Each CPU's producer (the ring control: head, drops, its ring's address),
-/// in its per-CPU area (NRCPUS), one cache line a CPU. All-zero is
-/// `TraceProducer::empty()`, a producer that is not live and records nothing.
-///
-/// Scope: a bare `PerCpuRemote` for now: written by its own CPU only
-/// (`PerCpu`), read racily by statistics and the panic dump from any CPU.
+/// Per-CPU producers. The owning CPU writes. Statistics and panic dumps read racily.
 static CPUS: azos_percpu::PerCpuRemote<Producer> =
     // SAFETY: all-zero bytes are `Producer(UnsafeCell::new(TraceProducer::empty()))`.
     unsafe { azos_percpu::PerCpuRemote::zeroed() };
 
-/// The per-CPU variables this crate keeps in the areas, for the kernel's
-/// `setup_per_cpu_areas`.
+/// Hands each per-CPU variable to `setup_per_cpu_areas`.
 pub fn for_each_percpu_var(f: &mut dyn FnMut(&'static dyn azos_percpu::PerCpuVar)) {
     if ENABLED {
         f(&CPUS);
     }
 }
 
-/// CPU `cpu`'s producer, or `None` if it has no area (past `nr_cpu_ids`, or
-/// before the areas are attached at boot).
 #[inline(always)]
 fn producer(cpu: usize) -> Option<&'static Producer> {
     // SAFETY: an attached slot lives as long as the kernel.
     CPUS.attached(cpu).then(|| unsafe { &*CPUS.ptr(cpu) })
 }
 
-/// The runtime mask, alone on its line: every tracepoint reads it, only
-/// `set_mask` writes it.
+/// Separate cache line. Every tracepoint reads the mask, and only `set_mask` writes it.
 #[repr(C, align(64))]
 struct Mask(AtomicU32);
 static MASK: Mask = Mask(AtomicU32::new(0));
 
-/// The region (kernel address), its rings and their entries, once installed.
+/// Kernel address of the region once installed. `NCPU` and `ENTRIES` sit beside it.
 static REGION: AtomicUsize = AtomicUsize::new(0);
 static NCPU: AtomicU32 = AtomicU32::new(0);
 static ENTRIES: AtomicU32 = AtomicU32::new(0);
 
-// ── ISA primitives (inline, no hooks) ───────────────────────────────────────
 
 #[cfg(target_arch = "riscv64")]
 mod isa {
@@ -155,10 +118,7 @@ mod isa {
         }
         t
     }
-    /// The runtime mask, loaded where it is tested: an `asm!` the compiler
-    /// cannot hoist, so a function with two tracepoints does not keep the
-    /// mask's address in a callee-saved register (which cost a save and a
-    /// restore on every syscall, tracing on or off). Same as a relaxed load.
+    /// Relaxed load the compiler cannot hoist, so the syscall path does not spill a callee-saved register.
     #[inline(always)]
     pub fn mask_now() -> u32 {
         let m: u32;
@@ -202,7 +162,7 @@ mod isa {
         }
         t
     }
-    /// See the riscv64 twin.
+    /// Same load as riscv64 `mask_now`: the compiler must not hoist it or spill.
     #[inline(always)]
     pub fn mask_now() -> u32 {
         let m: u32;
@@ -237,15 +197,12 @@ mod isa {
     }
     use azos_arch::ARCH;
     use azos_arch_api::{Cpu, Pmu};
-    /// The dense CPU id (`Cpu::hart_id`, at `%gs:0`).
+    /// Dense CPU id from `Cpu::hart_id`, stored at `%gs:0`.
     #[inline(always)]
     pub fn cpu() -> usize {
         ARCH.hart_id()
     }
-    /// The core cycle counter (`Pmu::cycles`), or the TSC scaled to the
-    /// `TIMER_FREQ` the region publishes and the vDSO reads
-    /// (`Cpu::now_ticks_inline`): a raw TSC is not the timebase a reader
-    /// converts with.
+    /// Cycle counter, or the TSC scaled to `TIMER_FREQ` so the reader can convert it.
     #[inline(always)]
     pub fn ts() -> u64 {
         if super::TS_IS_CYCLES {
@@ -254,7 +211,7 @@ mod isa {
             ARCH.now_ticks_inline()
         }
     }
-    /// See the riscv64 twin.
+    /// Asm load, as on riscv64, so this stays a relaxed read with no spill.
     #[inline(always)]
     pub fn mask_now() -> u32 {
         let m: u32;
@@ -269,13 +226,11 @@ mod isa {
     }
 }
 
-/// A kernel needs its ISA's primitives above: the host's would record every
-/// CPU into ring 0 at time 0, with interrupts on.
+/// A kernel cannot use the host stubs. They would record on CPU 0 at time 0 and leave interrupts on.
 #[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64"))))]
 compile_error!("azos_trace: no tracer primitives (mod isa) for this kernel ISA");
 
-/// The host (unit tests of code that calls a tracepoint): no CPU state to
-/// touch; a recording host build writes ring 0 at time 0. Never a kernel.
+/// Host tests: ring 0, time 0, and no CPU state.
 #[cfg(not(any(target_arch = "riscv64", target_os = "none")))]
 mod isa {
     pub fn irq_save() -> usize { 0 }
@@ -287,12 +242,9 @@ mod isa {
     }
 }
 
-// ── Set-up and control ──────────────────────────────────────────────────────
 
-/// Lay the rings out in the region at kernel address `base`
-/// (`azos_rings::region::trace::region_bytes(ncpu, entries)` long, zeroed or not),
-/// attach every CPU's producer and start recording the boot mask. Called
-/// once, at boot, while only the boot CPU runs.
+/// Call once at boot, while only the boot CPU runs.
+/// `base` is a kernel address covering `region_bytes(ncpu, entries)` bytes. It need not be zeroed.
 pub fn install(base: usize, ncpu: u32, entries: u32, ts_hz: u64) {
     if !ENABLED || ncpu == 0 || ncpu as usize > MAX_CPUS || !entries.is_power_of_two() {
         return;
@@ -316,20 +268,18 @@ pub fn install(base: usize, ncpu: u32, entries: u32, ts_hz: u64) {
     set_mask(BOOT_MASK);
 }
 
-/// The region's kernel address, rings and entries per ring, once installed.
+/// Kernel address, ring count, and entries per ring, after `install`.
 pub fn region() -> Option<(usize, u32, u32)> {
     let b = REGION.load(Ordering::Acquire);
     (b != 0).then(|| (b, NCPU.load(Ordering::Relaxed), ENTRIES.load(Ordering::Relaxed)))
 }
 
-/// The runtime class mask.
+/// Classes enabled right now.
 pub fn mask() -> u32 {
     MASK.0.load(Ordering::Relaxed)
 }
 
-/// Set the runtime class mask (bits of classes not compiled in are
-/// dropped) and return the previous one. Nothing records before
-/// [`install`], whatever the mask.
+/// Previous mask. Uncompiled classes are dropped. Nothing is recorded until [`install`].
 pub fn set_mask(m: u32) -> u32 {
     let base = REGION.load(Ordering::Acquire);
     let m = if base == 0 { 0 } else { m & CLASSES };
@@ -340,18 +290,15 @@ pub fn set_mask(m: u32) -> u32 {
     prev
 }
 
-// ── The record path ─────────────────────────────────────────────────────────
 
-/// Is `class` compiled in (`compiled`, its `KTRACE_CLASS_*`) and switched
-/// on at run time? Folds to `false` with no instruction when not compiled.
+/// An uncompiled class becomes constant false, with no instructions left. A compiled class tests the live mask.
 #[inline(always)]
 pub fn on(class: u32, compiled: bool) -> bool {
     ENABLED && compiled && isa::mask_now() & (1 << class) != 0
 }
 
-/// Write one record into this CPU's ring. Out of line, and deliberately not
-/// `#[cold]`: a cold callee reshapes its hot caller. Callers test [`on`]
-/// first (every tracepoint below does).
+/// The caller tests `on` first. Masking IRQs is what keeps this CPU's writer out of a nested tracepoint.
+/// Out of line, and not `#[cold]`, so the hot caller keeps its shape.
 #[inline(never)]
 pub fn record(event: u16, a0: u32, a1: u32, a2: u32, a3: u32) {
     let s = isa::irq_save();
@@ -360,15 +307,15 @@ pub fn record(event: u16, a0: u32, a1: u32, a2: u32, a3: u32) {
         let p = unsafe { &mut *slot.0.get() };
         if p.is_live() {
             let ts = isa::ts();
+            // The shared tail is reloaded only when the cached tail says the ring is full.
             p.push::<OVERWRITE>(ts, event, [a0, a1, a2, a3]);
         }
     }
     isa::irq_restore(s);
 }
 
-/// The last `n` records CPU `cpu` wrote, oldest first, from the producer's
-/// own view (never the reader's tail): the panic path's dump. Racy against
-/// that CPU if it is still running; a record being rewritten is skipped.
+/// The last `n` records, oldest first, ignoring the reader's tail.
+/// This races a live CPU. A record mid-rewrite is skipped.
 pub fn for_each_recent(cpu: usize, n: u32, mut f: impl FnMut(&TraceRecord)) {
     let Some(slot) = producer(cpu) else { return };
     // SAFETY: read-only; see the doc.
@@ -385,8 +332,7 @@ pub fn for_each_recent(cpu: usize, n: u32, mut f: impl FnMut(&TraceRecord)) {
     }
 }
 
-/// `(records written, drops)` of CPU `cpu`'s ring, for statistics. Racy by
-/// nature against that CPU.
+/// `(records written, drops)` for `cpu`. Racy against that CPU's producer.
 pub fn cpu_stats(cpu: usize) -> (u32, u32) {
     match producer(cpu) {
         // SAFETY: read-only snapshot of two words.
@@ -398,11 +344,9 @@ pub fn cpu_stats(cpu: usize) -> (u32, u32) {
     }
 }
 
-// ── Static keys (Kconfig `KTRACE_STATIC_KEYS`) ─────────────────────────────
 
-/// The site emitter. `branch!(CLASS)` is one instruction, linked as a branch
-/// to the class's mask test and recorded in `.azos_keys` (see [`jump`]); the
-/// fall-through (a patched nop) answers `false`.
+/// One-instruction class branch, plus its `.azos_keys` entry.
+/// Patching the branch to a NOP falls through and returns false.
 // arch-only: patched-branch static keys exist per ISA; an ISA without them
 // keeps KTRACE_STATIC_KEYS off and tests the mask.
 #[cfg(any(target_arch = "riscv64", all(any(target_arch = "aarch64", target_arch = "x86_64"), target_os = "none")))]
@@ -414,10 +358,7 @@ mod keys {
             // the mask test, correct whichever word the site holds.
             unsafe {
                 core::arch::asm!(
-                    // 4-byte, 4-aligned, and never relaxed to `c.j` by the
-                    // linker: the patcher swaps one aligned 32-bit word. The
-                    // alignment can cost a 2-byte `c.nop` of padding before
-                    // the site (Linux's riscv sites pay the same).
+                    // The patcher swaps one aligned 32-bit word, so this must not relax into `c.j`.
                     ".option push",
                     ".option norelax",
                     ".option norvc",
@@ -469,9 +410,7 @@ mod keys {
             // SAFETY: as riscv64's.
             unsafe {
                 core::arch::asm!(
-                    // Spelled as bytes: the assembler would relax a near
-                    // target to the two-byte `jmp rel8`, and the site is
-                    // patched to the five-byte nop and back.
+                    // Five bytes wide, so the assembler must not shrink this to `jmp rel8`.
                     "2: .byte 0xe9",
                     ".4byte {on} - 3f",
                     "3:",
@@ -494,7 +433,7 @@ mod keys {
     pub(crate) use branch;
 }
 
-/// Every static-key site the kernel links (empty on the host).
+/// Every static-key site the kernel linked. Empty on the host.
 pub fn key_sites() -> &'static [jump::KeySite] {
     #[cfg(target_os = "none")]
     {
@@ -517,14 +456,11 @@ pub fn key_sites() -> &'static [jump::KeySite] {
     }
 }
 
-// ── Tracepoints ─────────────────────────────────────────────────────────────
 
 macro_rules! class_on {
     ($fn:ident, $class:expr, $kconfig:ident) => {
-        /// Is this class recording now? Use before computing arguments that
-        /// cost something; folds to `false` when compiled out. With
-        /// `KTRACE_STATIC_KEYS` it is one patched instruction (a nop while
-        /// the class is masked off, a branch to the mask test otherwise).
+        /// Test this before building expensive arguments. An uncompiled class is constant false.
+        /// With static keys: a NOP while the class is masked, or a branch to the mask test while it is on.
         #[inline(always)]
         pub fn $fn() -> bool {
             if !(ENABLED && azos_limits::$kconfig) {
@@ -644,8 +580,7 @@ pub fn proc_exit(tid: u32, code: i32) {
     }
 }
 
-/// A signal delivered to a Linux task (action 0 discarded, 1 handler,
-/// 2 terminated).
+/// Signal delivered to a Linux task. `action` is 0 if discarded, 1 for a handler, 2 if the task was terminated.
 #[inline(always)]
 pub fn proc_signal(tid: u32, signo: u32, sender: u32, action: u32) {
     if proc_on() {
@@ -653,8 +588,7 @@ pub fn proc_signal(tid: u32, signo: u32, sender: u32, action: u32) {
     }
 }
 
-/// A new longest masked window on this CPU (`LAT_TRACE`): `preempt` false
-/// for interrupts masked, true for preemption disabled.
+/// Longest masked stretch. `preempt` is false when interrupts were masked, true when preemption was off.
 #[inline(always)]
 pub fn lat_window(preempt: bool, ticks: u64, open_site: usize, close_site: usize) {
     if lat_on() {
@@ -662,12 +596,11 @@ pub fn lat_window(preempt: bool, ticks: u64, open_site: usize, close_site: usize
     }
 }
 
-/// An interrupt's dispatch as a scope: the entry record now, the exit
-/// record when dropped (a handler with several returns).
+/// Interrupt entry now. Exit runs when this value is dropped.
 pub struct IrqScope(u32);
 
 impl IrqScope {
-    /// Record the entry of interrupt `irq`.
+    /// Open a scope for interrupt `irq`.
     #[inline(always)]
     pub fn enter(irq: u32) -> IrqScope {
         irq_entry(irq);
@@ -683,9 +616,7 @@ impl Drop for IrqScope {
 }
 
 
-/// The tracepoints without their class test, for a call site that has
-/// already asked `*_on()` (because computing an argument costs something)
-/// and must not pay the mask load twice.
+/// Tracepoints for callers that already called `*_on()`.
 pub mod raw {
     use super::*;
 
@@ -761,15 +692,13 @@ pub mod raw {
         record(TRACE_EV_PROC_EXIT, tid, code as u32, 0, 0);
     }
 
-    /// A signal delivered to a Linux task (action 0 discarded, 1 handler,
-    /// 2 terminated).
+    /// Signal delivered to a Linux task. `action` is 0 if discarded, 1 for a handler, 2 if the task was terminated.
     #[inline(always)]
     pub fn proc_signal(tid: u32, signo: u32, sender: u32, action: u32) {
         record(TRACE_EV_PROC_SIGNAL, tid, signo, sender, action);
     }
 
-    /// A new longest masked window on this CPU (`LAT_TRACE`): `preempt` false
-    /// for interrupts masked, true for preemption disabled.
+    /// Longest masked stretch. `preempt` is false when interrupts were masked, true when preemption was off.
     #[inline(always)]
     pub fn lat_window(preempt: bool, ticks: u64, open_site: usize, close_site: usize) {
         let ev = if preempt { TRACE_EV_LAT_PREEMPTOFF } else { TRACE_EV_LAT_IRQSOFF };

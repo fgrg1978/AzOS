@@ -1,18 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 /*
- * Linux counterpart of the AzOS `lat:` rows (kernel/src/lat_smoke.rs), as
- * /init of an initramfs (tools/bench/lat_linux/run.sh). Same shape, same QEMU
- * (-smp 1 -icount shift=0,sleep=off): a SCHED_FIFO task sleeps to absolute
- * deadlines PERIOD_NS apart (clock_nanosleep TIMER_ABSTIME, CLOCK_MONOTONIC)
- * for PERIODS periods and records now - deadline. Load on the same CPU, all
- * below it (SCHED_OTHER), paced by the measurer as on AzOS: a printer
- * writes a ~100-byte console line every SPAM_EVERY periods, a reader does an
- * 8-sector O_DIRECT read of /dev/vda every period (virtio-blk request and
- * completion interrupt), and a hog never blocks. Kicks go through pipes.
- * One line: `[LATLX] isa=... max_ns=... p99_ns=... p50_ns=... min_ns=...`,
- * then `[LATLX] load ...`, then power-off. Static, no C library, raw
- * syscalls of the generic table riscv64 and aarch64 share.
+ * Linux counterpart of the AzOS `lat:` rows (kernel/src/lat_smoke.rs), /init of an initramfs (run.sh). Same QEMU
+ * (-smp 1 -icount shift=0,sleep=off). A SCHED_FIFO task sleeps to absolute deadlines PERIOD_NS apart (CLOCK_MONOTONIC,
+ * TIMER_ABSTIME) for PERIODS periods and records now minus deadline. The load shares the CPU, below it (SCHED_OTHER),
+ * paced by the measurer through pipe kicks as on AzOS: a printer writes a ~100-byte console line every SPAM_EVERY
+ * periods, a reader does an 8-sector O_DIRECT read of /dev/vda every period, a hog never blocks.
+ * Output: `[LATLX] isa=... max_ns=... p99_ns=... p50_ns=... min_ns=...`, then `[LATLX] load ...`, then power-off.
+ * Static, no C library, raw syscalls of the generic table riscv64 and aarch64 share.
  */
 typedef unsigned long u64;
 typedef long i64;
@@ -105,7 +100,7 @@ int main_(void)
 {
 	char line[256], *p;
 	pin0();
-	/* /dev for the disk: devtmpfs, if the kernel has it. */
+	/* devtmpfs on /dev, if the kernel has it. */
 	sc(SYS_MKDIRAT, AT_FDCWD, (i64)"/dev", 0755, 0, 0);
 	i64 mnt = sc(SYS_MOUNT, (i64)"devtmpfs", (i64)"/dev", (i64)"devtmpfs", 0, 0);
 	int kick_spam[2], kick_disk[2], stat_spam[2], stat_disk[2];
@@ -168,7 +163,7 @@ int main_(void)
 	}
 	sc(SYS_WRITE, kick_disk[1], (i64)"q", 1, 0, 0);
 	sc(SYS_WRITE, kick_spam[1], (i64)"q", 1, 0, 0);
-	/* Insertion sort is enough for 2000 values. */
+	/* 2000 samples. Insertion sort is enough. */
 	for (int i = 1; i < PERIODS; i++) {
 		u64 v = samples[i]; int j = i - 1;
 		while (j >= 0 && samples[j] > v) { samples[j + 1] = samples[j]; j--; }

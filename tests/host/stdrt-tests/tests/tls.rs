@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The thread registry and the keyed thread-local storage of `azos_stdrt::tls`,
-//! driven on the host: the stack pointer is a parameter, the block allocator
-//! counts what it hands out, and a destructor logs what it was called with.
+//! Host tests for `azos_stdrt::tls`: the stack pointer is a parameter, the
+//! allocator counts blocks, and a destructor logs `(tag, value)`.
 //!
-//! Canaries (each one was made to fail by breaking the line it guards):
-//! * the key generation checks in `key_get` / `live`: a destroyed-then-recreated
-//!   key must not see, or destruct, the previous owner's value;
-//! * `release` clearing `hi` before `lo` (fails with the window between the two stores widened): a claim racing a release must keep its
+//! Canaries (fail if the guarded line breaks):
+//! * a recreated key must not see or destruct the previous owner's value;
+//! * `release` clears `hi` before `lo`, so a claim racing a release keeps its
 //!   range (`slot_churn_keeps_every_range`);
-//! * the block free at the end of `run_dtors` (`live_blocks()` returns to 0).
+//! * `run_dtors` frees the block (`live_blocks()` returns to 0).
 
 use azos_stdrt::tls::{Dtor, Registry, DTOR_ROUNDS, KEYS_MAX, MAX_THREADS};
 use std::alloc::{alloc, dealloc, Layout};
@@ -84,8 +82,7 @@ fn a_stack_pointer_finds_its_own_block() {
     assert!(r.key_set(A.0 + 0x100, k, v(0xa1)));
     assert!(r.key_set(B.0 + 0x100, k, v(0xb1)));
     assert!(r.key_set(MAIN_SP, k, v(0x11)));
-    // Anywhere inside the range is the same thread; the ends: `lo` is in,
-    // `hi` is out.
+    // Anywhere inside is that thread: `lo` is in, `hi` is out.
     assert_eq!(r.key_get(A.0, k), v(0xa1));
     assert_eq!(r.key_get(A.0 + A.1 - 1, k), v(0xa1));
     assert_eq!(r.key_get(B.0 + 0x3fff, k), v(0xb1));
@@ -117,17 +114,14 @@ fn a_reused_slot_starts_empty_and_the_old_range_is_main() {
     r.release(s);
     assert_eq!(calls(), vec![(b'a', 0x1)]);
     assert_eq!(live_blocks(), 0);
-    // The old stack is nobody's now: its sp is the main thread's.
     assert!(r.key_get(A.0 + 8, k).is_null());
     assert!(r.key_set(A.0 + 8, k, v(0x2)));
     assert!(r.key_get(MAIN_SP, k) == v(0x2));
-    // The slot is handed out again, for another range, with no block.
     assert_eq!(r.claim(B.0, B.1), Some(s));
     assert!(r.key_get(B.0 + 8, k).is_null());
     assert!(r.key_set(B.0 + 8, k, v(0x3)));
     assert_eq!(r.key_get(B.0 + 8, k), v(0x3));
     assert_eq!(r.key_get(MAIN_SP, k), v(0x2));
-    // And the same range again after a release is a fresh thread too.
     r.run_dtors(B.0 + 8);
     r.release(s);
     assert_eq!(r.claim(B.0, B.1), Some(s));
@@ -158,23 +152,19 @@ fn a_destroyed_then_recreated_key_does_not_see_the_old_value() {
     assert!(r.key_set(sp, k1, v(0xdead)));
     assert!(r.key_set(MAIN_SP, k1, v(0xbeef)));
     r.key_destroy(k1);
-    // The index is reused with another destructor.
     let k2 = r.key_create(Some(dtor_b as Dtor)).unwrap();
     assert_eq!(k1 & 0xff, k2 & 0xff, "the lowest free index is reused");
     assert_ne!(k1, k2, "but not the handle");
-    // The new key sees nothing on either thread; the old handle sees nothing.
     assert!(r.key_get(sp, k2).is_null());
     assert!(r.key_get(MAIN_SP, k2).is_null());
     assert!(r.key_get(sp, k1).is_null());
-    // The old handle cannot write into the new key's slot.
     assert!(!r.key_set(sp, k1, v(0x66)));
     assert!(r.key_get(sp, k2).is_null());
-    // Exit: neither destructor runs on the stale values (type confusion).
+    // Neither destructor runs on the stale values (type confusion).
     r.run_dtors(sp);
     r.run_dtors(MAIN_SP);
     assert_eq!(calls(), vec![]);
     assert_eq!(live_blocks(), 0);
-    // The new key works, and its destructor gets its own value only.
     assert!(r.key_set(sp, k2, v(0x42)));
     r.run_dtors(sp);
     assert_eq!(calls(), vec![(b'b', 0x42)]);
@@ -250,8 +240,7 @@ fn destructors_run_in_rounds_and_the_rounds_are_bounded() {
     assert!(r.key_set(sp, ka, v(0xa0)));
     assert!(r.key_set(sp, kr, v(0x100)));
     r.run_dtors(sp);
-    // `ka` runs once (round 1); the re-arming one is called DTOR_ROUNDS times
-    // and the value it leaves after the last round is dropped, the block freed.
+    // `ka` once; the re-arming dtor `DTOR_ROUNDS` times, then its last value is dropped and the block freed.
     let c = calls();
     assert_eq!(c.iter().filter(|e| e.0 == b'a').count(), 1);
     let rs: Vec<usize> = c.iter().filter(|e| e.0 == b'r').map(|e| e.1).collect();
@@ -268,7 +257,6 @@ fn a_destructor_that_sets_another_keys_value_gets_it_destructed_next_round() {
     REARM.with(|a| a.set(Some((r, MAIN_SP, kb))));
     assert!(r.key_set(MAIN_SP, kr, v(0x10)));
     r.run_dtors(MAIN_SP);
-    // The re-arm destructor (index 0) set `kb`'s value; round 2 ran `dtor_b` on it.
     assert_eq!(calls(), vec![(b'r', 0x10), (b'b', 0x11)]);
     assert_eq!(live_blocks(), 0);
 }
@@ -302,10 +290,7 @@ fn an_allocation_failure_is_a_false_not_a_crash() {
 
 #[test]
 fn slot_churn_keeps_every_range() {
-    // Claims and releases of many threads at once, each with its own range
-    // and a unique value: if a release could wipe the `hi` of a claim that
-    // took the slot meanwhile, that thread's sp would resolve to the main
-    // block, where the others' values land too.
+    // If a release wiped the `hi` of a claim that took the slot, that sp would resolve to the main block.
     let r: &'static Registry = reg();
     let k = r.key_create(None).unwrap();
     let hs: Vec<_> = (0..8usize)
@@ -333,6 +318,5 @@ fn slot_churn_keeps_every_range() {
     for h in hs {
         h.join().unwrap();
     }
-    // Nothing leaked into the main block.
     assert!(r.key_get(MAIN_SP, k).is_null());
 }

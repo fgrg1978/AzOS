@@ -146,7 +146,7 @@ pub(crate) fn recover_persistent_state() {
             }
         }
 
-        // No runtime flag. `link-provisioning-enforced` refuses a keyless boot. Every build records the refusal.
+        // Every build records the missing key. LINK_PROVISIONING_ENFORCED also halts boot.
         #[cfg(feature = "use-robot")]
         {
             if !link_keyed {

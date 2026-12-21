@@ -22,10 +22,7 @@ mod imp {
             return;
         }
         let mut buf = [0u8; KEY_BYTES];
-        // The pool's spin lock does not mask interrupts. An interrupt that drew from the pool while this held it would spin on this hart for good.
-        let saved = azos_arch::ARCH.disable_all();
-        let seeded = azos_crypto::entropy::fill(&mut buf);
-        azos_arch::ARCH.restore(saved);
+        let seeded = azos_crypto::rng::fill(&mut buf);
         let keys = cfi::fresh_user_keys(seeded.then_some(&buf), cfi::kernel_key(), cfi::counter(), slot as u64);
         TABLE.draw(slot, &keys);
         // The random bytes are the keys: do not leave them on the stack.

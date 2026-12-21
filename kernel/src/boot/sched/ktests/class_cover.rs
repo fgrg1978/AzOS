@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+
+// The classes through the paths a task reaches them by: SYS_SCHEDCTL moves the caller out of fair, and a class that is compiled
+// out refuses and behaves as the contract says. The fair class shares by weight.
+// Cargo-feature canary `eevdf-weight-canary` (every entity pays the same): `fair_share_follows_the_weights` is `not ok`.
+// Cargo-feature canary `rt-self-declare-unowned-canary` (a task that declares itself is not booked as the one running):
+// `a_self_declared_spinner_is_demoted_and_cannot_declare_again` is `not ok`.
+
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
+
+use azos_abi::cap::CapPerms;
+use azos_abi::error::Status;
+use azos_abi::syscall_nr::{SCHEDCTL_CLASS_DL, SCHEDCTL_CLASS_FAIR, SCHEDCTL_CLASS_RT};
+use azos_sched::sc::Class;
+use azos_syscall::schedctl::sys_schedctl;
+
+const LEVEL: u64 = 5;
+const Q_US: u64 = 500;
+const T_US: u64 = 10_000;
+/// The probe's declared budget has to outlast the console line of its refused repeat and the admission behind it, which a TCG guest runs in more than `Q_US`.
+const PROBE_Q_US: u64 = 10_000;
+const PROBE_T_US: u64 = 200_000;
+const WAKES: u32 = 20;
+const SLEEP_US: u64 = 2_000;
+/// A fair wake behind a running better-weighted hog waits for the hog to give way, a tick or more; a class that preempts is far under this.
+const LATE_BOUND_US: u64 = 5_000;
+/// A host that stalls the hart makes the wake that falls inside the stall late whatever the class. The class is wrong when more than this many of the wakes are late.
+const LATE_ALLOWED: u32 = WAKES / 4;
+const NOT_RUN: i64 = i64::MIN;
+
+static STOP: AtomicBool = AtomicBool::new(false);
+static DONE: AtomicBool = AtomicBool::new(false);
+static CLASS_AFTER: AtomicU8 = AtomicU8::new(u8::MAX);
+static LATE_COUNT: AtomicU32 = AtomicU32::new(0);
+static GRANTED: AtomicBool = AtomicBool::new(false);
+static R: [AtomicI64; 6] = [const { AtomicI64::new(NOT_RUN) }; 6];
+
+fn us(us: u64) -> u64 {
+    azos_time::TIMER_FREQ.saturating_mul(us) / 1_000_000
+}
+
+fn hog(_: usize) {
+    let mut x = 0x9E37_79B9u32;
+    while !STOP.load(Ordering::Acquire) {
+        for _ in 0..1_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+        }
+        core::hint::black_box(x);
+    }
+}
+
+/// `kind` is the class asked for. Records what each call returned and the class the caller ends in, then how many of its wakes beside a hog are late.
+fn probe(kind: usize) {
+    let tid = azos_sched::current_task_tid();
+    let Some(cap) = azos_ipc::endpoint::kernel_endpoint_cap(tid, CapPerms::WRITE, azos_devif::key::TIME, 0) else {
+        DONE.store(true, Ordering::Release);
+        return;
+    };
+    GRANTED.store(true, Ordering::Release);
+    let w = cap.raw().0 as u64;
+    let class = u64::from(kind as u32);
+    R[0].store(sys_schedctl(0, class, LEVEL, 0, PROBE_T_US, w), Ordering::Relaxed);
+    R[1].store(sys_schedctl(0, class, 12, PROBE_Q_US, PROBE_T_US, w), Ordering::Relaxed);
+    R[2].store(sys_schedctl(0, class, LEVEL, PROBE_T_US + 1, PROBE_T_US, w), Ordering::Relaxed);
+    R[3].store(sys_schedctl(0, class, LEVEL, PROBE_Q_US, PROBE_T_US, w), Ordering::Relaxed);
+    R[4].store(sys_schedctl(0, class, LEVEL, PROBE_Q_US, PROBE_T_US, w), Ordering::Relaxed);
+    R[5].store(sys_schedctl(0, SCHEDCTL_CLASS_FAIR, 16, 0, 0, w), Ordering::Relaxed);
+    let idx = azos_sched::idx_for_tid(tid).unwrap_or(usize::MAX);
+    CLASS_AFTER.store(azos_sched::classes::class_of(idx).map_or(u8::MAX, |c| c.rank()), Ordering::Relaxed);
+    let mut late = 0;
+    for _ in 0..WAKES {
+        let due = azos_time::now() + us(SLEEP_US);
+        while azos_time::now() < due {
+            azos_sched::task_block(azos_sched::WaitReason::Timer(due));
+        }
+        late += u32::from(azos_time::now() - due > us(LATE_BOUND_US));
+    }
+    LATE_COUNT.store(late, Ordering::Relaxed);
+    DONE.store(true, Ordering::Release);
+}
+
+fn reset() {
+    STOP.store(false, Ordering::Release);
+    DONE.store(false, Ordering::Release);
+    GRANTED.store(false, Ordering::Release);
+    CLASS_AFTER.store(u8::MAX, Ordering::Relaxed);
+    LATE_COUNT.store(0, Ordering::Relaxed);
+    for r in &R {
+        r.store(NOT_RUN, Ordering::Relaxed);
+    }
+}
+
+fn is(r: usize, s: Status) -> bool {
+    R[r].load(Ordering::Relaxed) == s.to_syscall_ret()
+}
+
+/// One class: a fair task at the least favoured fair priority, beside a fair hog at the most favoured, asks for `class` through the
+/// syscall. Its call lands (and its first repeat is `Busy`) when the class is built in and is `Unsupported` when it is not.
+fn move_through_syscall(class: u64, on: bool, want: Class) -> Result<(), &'static str> {
+    let cpu = (azos_percpu::nr_cpu_ids() - 1) as i8;
+    reset();
+    azos_sched::task_create_affinity("cls-hog", hog, 0, azos_sched::RT_PRIORITY_THRESHOLD, cpu);
+    azos_sched::task_create_affinity("cls-probe", probe, class as usize, azos_sched::IDLE_PRIORITY - 1, cpu);
+    let finished = crate::ktest::until(|| DONE.load(Ordering::Acquire));
+    STOP.store(true, Ordering::Release);
+    if !finished {
+        return Err("the probe never finished");
+    }
+    if !GRANTED.load(Ordering::Acquire) {
+        return Err("the probe got no time warrant");
+    }
+    if !is(1, Status::Invalid) {
+        return Err("a level outside the band was not Invalid");
+    }
+    if on {
+        if !is(0, Status::Invalid) || !is(2, Status::Invalid) {
+            return Err("a zero or a malformed time was not Invalid");
+        }
+        if R[3].load(Ordering::Relaxed) != 0 {
+            return Err("SYS_SCHEDCTL refused a class that is built in");
+        }
+        if !is(4, Status::Busy) {
+            return Err("a second request for the class was not Busy");
+        }
+        if !is(5, Status::Busy) {
+            return Err("fair from the class was not Busy");
+        }
+        if CLASS_AFTER.load(Ordering::Relaxed) != want.rank() {
+            return Err("the caller is not in the class its call returned 0 for");
+        }
+        if LATE_COUNT.load(Ordering::Relaxed) > LATE_ALLOWED {
+            return Err("the caller, beside a running fair hog, woke later than a class that preempts allows");
+        }
+    } else {
+        if !is(0, Status::Unsupported) || !is(2, Status::Unsupported) || !is(3, Status::Unsupported) {
+            return Err("SYS_SCHEDCTL took a class that is compiled out");
+        }
+        if CLASS_AFTER.load(Ordering::Relaxed) != Class::Fair.rank() {
+            return Err("a refused call moved the caller out of fair");
+        }
+    }
+    Ok(())
+}
+
+// The success path of the syscall to RT, observed by the class the SC holds, by the book the kernel keeps for the declaration,
+// and by a wake that preempts a running fair task.
+azos_ktest::ktest_late! {
+    fn schedctl_moves_a_fair_caller_into_rt() {
+        move_through_syscall(SCHEDCTL_CLASS_RT, azos_limits::SCHED_CLASS_RT, Class::Rt)
+    }
+}
+
+azos_ktest::ktest_late! {
+    fn schedctl_moves_a_fair_caller_into_dl() {
+        move_through_syscall(SCHEDCTL_CLASS_DL, azos_limits::SCHED_CLASS_DL, Class::Dl)
+    }
+}
+
+// `SCHED_CLASS_DL=n`: a reservation is refused with `ClassOff`, so no hart ever holds one. `SCHED_CLASS_RT=n`: a declaration is
+// refused likewise and a task at a band level is a fair task. With the class on, the same two calls are the ones that land.
+azos_ktest::ktest_late! {
+    fn a_class_compiled_out_refuses_and_runs_as_fair() {
+        use azos_sched::rt::{self, Reservation};
+        let me = azos_sched::classes::current().ok_or("the late runner is not a task")?;
+        let r = Reservation { runtime_us: Q_US, period_us: T_US, deadline_us: 0, cpu_mask: 0, band: true, level: LEVEL as u32 };
+        if !azos_limits::SCHED_CLASS_DL {
+            if rt::reserve(me, r) != Err(azos_sched::rt_core::Refusal::ClassOff) {
+                return Err("a reservation was not refused with class-off while SCHED_CLASS_DL is off");
+            }
+            if rt::task_reservation(me).is_some() {
+                return Err("a refused reservation left a booking");
+            }
+        }
+        if !azos_limits::SCHED_CLASS_RT {
+            if rt::declare(me, LEVEL as u32, Q_US, T_US) != Err(azos_sched::rt_core::Refusal::ClassOff) {
+                return Err("a declaration was not refused with class-off while SCHED_CLASS_RT is off");
+            }
+            static SEEN: AtomicU32 = AtomicU32::new(u32::MAX);
+            SEEN.store(u32::MAX, Ordering::Release);
+            fn band_task(_: usize) {
+                let idx = azos_sched::idx_for_tid(azos_sched::current_task_tid()).unwrap_or(usize::MAX);
+                SEEN.store(azos_sched::classes::class_of(idx).map_or(u32::MAX - 1, |c| u32::from(c.rank())), Ordering::Release);
+            }
+            azos_sched::task_create_affinity("cls-band", band_task, 0, LEVEL as u32, (azos_percpu::nr_cpu_ids() - 1) as i8);
+            if !crate::ktest::until(|| SEEN.load(Ordering::Acquire) != u32::MAX) {
+                return Err("the band-level task never ran");
+            }
+            if SEEN.load(Ordering::Acquire) != u32::from(Class::Fair.rank()) {
+                return Err("a task at a band level is not a fair task while SCHED_CLASS_RT is off");
+            }
+        }
+        Ok(())
+    }
+}
+
+// A fair-priority task that holds a deadline reservation pins its memory like a band task; it stops when the reservation ends.
+// Canary `pin-reserved-canary`: a reservation does not pin.
+azos_ktest::ktest_late! {
+    fn a_reservation_pins_memory_at_a_fair_priority() {
+        use azos_sched::rt::{self, Reservation};
+        if !azos_limits::SCHED_CLASS_DL {
+            return Ok(());
+        }
+        let me = azos_sched::classes::current().ok_or("the late runner is not a task")?;
+        let tid = azos_sched::current_task_tid();
+        if azos_sched::thread_pins_memory(tid) {
+            return Err("the runner pins memory before it holds a reservation: the case proves nothing");
+        }
+        if azos_sched::thread_has_guarantee(tid) {
+            return Err("the runner holds a guarantee before it holds a reservation");
+        }
+        let r = Reservation { runtime_us: Q_US, period_us: T_US, deadline_us: 0, cpu_mask: 0, band: false, level: azos_sched::task::DEFAULT_PRIORITY };
+        rt::reserve(me, r).map_err(|_| "the reservation was refused")?;
+        let pinned = azos_sched::thread_pins_memory(tid);
+        let guaranteed = azos_sched::thread_has_guarantee(tid);
+        rt::ktest_release(me);
+        if !guaranteed {
+            return Err("a task with a deadline reservation holds no guarantee");
+        }
+        if !pinned {
+            return Err("a task with a deadline reservation does not pin its memory");
+        }
+        if azos_sched::thread_pins_memory(tid) {
+            return Err("the pin outlived the reservation");
+        }
+        if azos_sched::thread_has_guarantee(tid) {
+            return Err("the guarantee outlived the reservation");
+        }
+        Ok(())
+    }
+}
+
+static SHARE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+fn counter(slot: usize) {
+    let mut x = 0x9E37_79B9u32;
+    while !STOP.load(Ordering::Acquire) {
+        for _ in 0..1_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+        }
+        core::hint::black_box(x);
+        SHARE[slot].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+// Two fair tasks on one CPU, the favoured one four levels above the other, run for two seconds: the chunks each got stand as the
+// weights do, within 8 points of the share.
+azos_ktest::ktest_late! {
+    fn fair_share_follows_the_weights() {
+        use azos_sched::eevdf_core::weight_of_prio;
+        const HI: u32 = 12;
+        const LO: u32 = 16;
+        let cpu = (azos_percpu::nr_cpu_ids() - 1) as i8;
+        STOP.store(false, Ordering::Release);
+        SHARE[0].store(0, Ordering::Relaxed);
+        SHARE[1].store(0, Ordering::Relaxed);
+        azos_sched::task_create_affinity("fair-hi", counter, 0, HI, cpu);
+        azos_sched::task_create_affinity("fair-lo", counter, 1, LO, cpu);
+        azos_syscall::sleep::sleep_ms(2_000);
+        STOP.store(true, Ordering::Release);
+        let (a, b) = (SHARE[0].load(Ordering::Relaxed), SHARE[1].load(Ordering::Relaxed));
+        if a == 0 || b == 0 {
+            return Err("a fair task never ran");
+        }
+        let (wa, wb) = (u64::from(weight_of_prio(HI, azos_sched::task::DEFAULT_PRIORITY)), u64::from(weight_of_prio(LO, azos_sched::task::DEFAULT_PRIORITY)));
+        let want = wa * 100 / (wa + wb);
+        let got = a * 100 / (a + b);
+        if got.abs_diff(want) > 8 {
+            azos_records::kprintln!("# fair share: favoured task got {}% of {} chunks, weights say {}%", got, a + b, want);
+            return Err("the favoured fair task's share is not the weights' share");
+        }
+        Ok(())
+    }
+}
+
+const SPIN_LIMIT_US: u64 = 100_000;
+static SPIN: [AtomicI64; 5] = [const { AtomicI64::new(NOT_RUN) }; 5];
+
+/// Declares itself through the syscall, as a ring-3 task does, and runs without stopping until it is a fair task again.
+fn self_declarer(_: usize) {
+    let tid = azos_sched::current_task_tid();
+    let Some(cap) = azos_ipc::endpoint::kernel_endpoint_cap(tid, CapPerms::WRITE, azos_devif::key::TIME, 0) else {
+        DONE.store(true, Ordering::Release);
+        return;
+    };
+    GRANTED.store(true, Ordering::Release);
+    let w = cap.raw().0 as u64;
+    let idx = azos_sched::idx_for_tid(tid).unwrap_or(usize::MAX);
+    let before = azos_sched::rt::stats().0;
+    SPIN[0].store(sys_schedctl(0, SCHEDCTL_CLASS_RT, LEVEL, Q_US, T_US, w), Ordering::Relaxed);
+    let t0 = azos_time::now();
+    let limit = t0 + us(SPIN_LIMIT_US);
+    let mut x = 0x9E37_79B9u32;
+    loop {
+        for _ in 0..200 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+        }
+        core::hint::black_box(x);
+        let now = azos_time::now();
+        let rt = azos_sched::classes::class_of(idx).is_some_and(|c| c.rank() == Class::Rt.rank());
+        if !rt || now > limit {
+            SPIN[1].store((now - t0) as i64, Ordering::Relaxed);
+            break;
+        }
+    }
+    SPIN[2].store(i64::from(azos_sched::rt::stats().0.wrapping_sub(before)), Ordering::Relaxed);
+    SPIN[3].store(sys_schedctl(0, SCHEDCTL_CLASS_RT, LEVEL, Q_US, T_US, w), Ordering::Relaxed);
+    SPIN[4].store(azos_sched::classes::class_of(idx).map_or(-1, |c| i64::from(c.rank())), Ordering::Relaxed);
+    DONE.store(true, Ordering::Release);
+}
+
+// A task declares itself and never stops: it is the task running when it declares, so its budget is charged from that call. It is
+// demoted to fair within the budget and a tick, once; asking again at once is refused (the latch holds it out for a few periods).
+azos_ktest::ktest_late! {
+    fn a_self_declared_spinner_is_demoted_and_cannot_declare_again() {
+        if !azos_limits::SCHED_CLASS_RT {
+            return Ok(());
+        }
+        reset();
+        for r in &SPIN {
+            r.store(NOT_RUN, Ordering::Relaxed);
+        }
+        let cpu = (azos_percpu::nr_cpu_ids() - 1) as i8;
+        azos_sched::task_create_affinity("cls-spin", self_declarer, 0, azos_sched::IDLE_PRIORITY - 1, cpu);
+        if !crate::ktest::until(|| DONE.load(Ordering::Acquire)) {
+            return Err("the spinner never finished");
+        }
+        if !GRANTED.load(Ordering::Acquire) {
+            return Err("the spinner got no time warrant");
+        }
+        if SPIN[0].load(Ordering::Relaxed) != 0 {
+            return Err("the declaration was refused");
+        }
+        let tick_us = 1_000_000 / azos_limits::SCHED_HZ as u64;
+        if SPIN[1].load(Ordering::Relaxed) as u64 > us(Q_US + 2 * tick_us + 1_000) {
+            return Err("a declared task that never stops ran past its budget and a tick as a band task");
+        }
+        if SPIN[2].load(Ordering::Relaxed) != 1 {
+            return Err("the overrun was not demoted exactly once");
+        }
+        if SPIN[4].load(Ordering::Relaxed) != Class::Fair.rank() as i64 {
+            return Err("the demoted task is not a fair task");
+        }
+        if SPIN[3].load(Ordering::Relaxed) != Status::Busy.to_syscall_ret() {
+            return Err("a demoted task could declare again at once");
+        }
+        Ok(())
+    }
+}

@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The producer's side of the pool, for a camera driver other than the CSI task (the UVC
-//! driver in `azos_usb::class::uvc`): [`FrameSink::wanted`] stops it streaming for nobody.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameFormat {
     /// Baseline JPEG, what [`FramePool::commit`](crate::FramePool::commit) assumes.
     Jpeg,
-    /// YUY2: `Y0 U Y1 V` per two pixels, `2 * width * height` bytes.
     Yuyv,
 }
 
@@ -47,11 +44,9 @@ impl FrameInfo {
 pub trait FrameSink {
     /// A driver streams only while someone reads.
     fn wanted(&self) -> bool;
-    /// The caller's until commit or abort. `None`: the pool refuses a frame now (its policy, or
-    /// another producer); the driver drops it.
-    #[allow(clippy::mut_from_ref)]
+    /// Held until commit or abort. `None`: the pool refuses a frame now (its policy, or another producer), so the driver drops it.
+    #[allow(clippy::mut_from_ref, reason = "the claim is exclusive until commit or abort")]
     fn claim(&self) -> Option<&mut [u8]>;
-    /// `len` bytes of kind `info`, acquired at `stamp` (the producer's clock).
     fn commit(&self, len: usize, stamp: u64, info: FrameInfo);
     fn abort(&self);
 }

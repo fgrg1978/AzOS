@@ -1,22 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What the kernel reads from the host bridge's device-tree node before
-//! calling a controller's `init`: which controller it is, its named `reg`
-//! ranges, and the `ranges` / `dma-ranges` windows. Pure functions over the
-//! raw property bytes (big-endian cells), so the cell arithmetic host-tests
-//! against fixture nodes; finding the node and mapping the windows are the
-//! kernel's (`kernel/src/boot/pci.rs`).
+//! Big-endian host-bridge properties, decoded before the controller is programmed.
+//! No MMIO in here, so a host fixture can feed the same bytes the boot path uses.
 
 use super::{plda, InboundWindow, MemSpace, OutboundWindow};
 use crate::HostWindow;
 
-/// DT `compatible` of the JH7110 PLDA root port.
+/// `compatible` string of the JH7110 PLDA root port.
 pub const PLDA_COMPATIBLE: &str = "starfive,jh7110-pcie";
-/// DT `compatible` of the BCM2712 root complex (the Raspberry Pi 5's, which
-/// leads to the RP1).
+/// `compatible` string of the BCM2712 root complex.
 pub const BRCMSTB_COMPATIBLE: &str = "brcm,bcm2712-pcie";
 
-/// Which bring-up flow a node needs.
+/// Which controller a DT node selects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Controller {
     Plda,
@@ -24,7 +19,7 @@ pub enum Controller {
 }
 
 impl Controller {
-    /// The controller a `compatible` string names.
+    /// Controller named by a `compatible` string.
     pub fn from_compatible(c: &str) -> Option<Controller> {
         match c {
             PLDA_COMPATIBLE => Some(Controller::Plda),
@@ -41,11 +36,8 @@ impl Controller {
     }
 }
 
-/// The order the boot tries a tree's SoC bridges in, as indices into the
-/// first `n` of `described` (`described[i]`: bridge `i`'s node has a child,
-/// so what sits behind it is described, as the Raspberry Pi 5's `pcie2`
-/// describes the RP1): the described ones first, then the others, each group
-/// in tree order. The first one whose link comes up is the one enumerated.
+/// A bridge is described when its DT node has a child.
+/// Described bridges come first. Order within each group stays as given.
 pub fn bring_up_order<const N: usize>(described: &[bool; N], n: usize) -> ([usize; N], usize) {
     let n = n.min(N);
     let mut order = [0; N];
@@ -61,7 +53,7 @@ pub fn bring_up_order<const N: usize>(described: &[bool; N], n: usize) -> ([usiz
     (order, k)
 }
 
-/// STG syscon block of a PLDA controller, from DT `linux,pci-domain`.
+/// PLDA STG syscon block for DT `linux,pci-domain` 0 or 1.
 pub fn plda_stg_base(domain: u32) -> Option<u32> {
     match domain {
         0 => Some(plda::STG_PCIE0_BASE),
@@ -70,13 +62,12 @@ pub fn plda_stg_base(domain: u32) -> Option<u32> {
     }
 }
 
-/// Why a property could not be read.
+/// A DT property could not be decoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DtError {
-    /// Not a whole number of entries, or a cell count the flow cannot read
-    /// (an address or size wider than two cells).
+    /// Truncated entry, or an address or size wider than two cells.
     Malformed,
-    /// More entries than the caller has room for.
+    /// More entries than the caller has room to store.
     TooMany,
 }
 
@@ -85,7 +76,6 @@ fn cell(v: &[u8], i: usize) -> Option<u32> {
     Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
 }
 
-/// `count` (1 or 2) cells from cell `first`, as one number.
 fn cells(v: &[u8], first: usize, count: usize) -> Option<u64> {
     match count {
         1 => cell(v, first).map(u64::from),
@@ -94,10 +84,8 @@ fn cells(v: &[u8], first: usize, count: usize) -> Option<u64> {
     }
 }
 
-/// `(base, size)` of the `reg` entry named `name`. The cell counts are the
-/// parent's. With no `reg-names` the entry is the first one if `name` is the
-/// controller's only register block, which is the caller's to know: pass
-/// `None` for `names` and index 0 is returned.
+/// `(base, size)` of the named `reg` entry, using the parent's cell counts.
+/// Pass `names == None` only when the controller has a single block; that selects index 0.
 pub fn reg_named(
     reg: &[u8],
     names: Option<&[u8]>,
@@ -122,9 +110,8 @@ pub fn reg_named(
     Some((base, size))
 }
 
-/// One decoded `ranges` / `dma-ranges` entry of a PCI node: three child
-/// address cells (flags, then a 64-bit PCI address), the parent address and
-/// the size.
+/// One `ranges` or `dma-ranges` record. The PCI child address is three cells:
+/// flags, then the two halves of the 64-bit address. Parent address and size follow.
 struct Entry {
     hi: u32,
     pci: u64,
@@ -152,9 +139,7 @@ fn entries<'a>(
     }))
 }
 
-/// The memory windows of a PCI node's `ranges`, in order; the I/O window and
-/// the configuration space entry are not memory and are skipped. Returns how
-/// many were written to `out`.
+/// Fill `out` with memory windows, in order, skipping I/O and config space.
 pub fn parse_ranges(
     ranges: &[u8],
     parent_addr_cells: usize,
@@ -163,8 +148,7 @@ pub fn parse_ranges(
 ) -> Result<usize, DtError> {
     let mut n = 0;
     for e in entries(ranges, parent_addr_cells, size_cells)? {
-        // Bits 25:24 of the first cell are the address space: 0 config,
-        // 1 I/O, 2 32-bit memory, 3 64-bit memory.
+        // Bits 25:24: 0 config, 1 I/O, 2 32-bit memory, 3 64-bit memory.
         let space = match (e.hi >> 24) & 3 {
             2 => MemSpace::Mem32,
             3 => MemSpace::Mem64,
@@ -179,8 +163,7 @@ pub fn parse_ranges(
     Ok(n)
 }
 
-/// A PCI node's `dma-ranges`: PCI address `[bus_base, bus_base + size)` is
-/// CPU memory at `cpu_base`. Returns how many were written to `out`.
+/// Fill `out` with windows mapping PCI `[bus_base, bus_base + size)` onto `cpu_base`.
 pub fn parse_dma_ranges(
     dma_ranges: &[u8],
     parent_addr_cells: usize,
@@ -198,9 +181,7 @@ pub fn parse_dma_ranges(
     Ok(n)
 }
 
-/// The DMA mask a device behind the bridge has: every bus address one of the
-/// inbound windows covers fits in it. No window means the block's reset
-/// translation (the JH7110's): no limit from the bridge.
+/// Mask covering every inbound window. With none, the bridge imposes no limit.
 pub fn dma_mask(inbound: &[InboundWindow]) -> u64 {
     let top = inbound.iter().map(|w| w.bus_base.saturating_add(w.size)).max().unwrap_or(0);
     if top <= 1 {

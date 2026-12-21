@@ -40,8 +40,12 @@ def record(args, root):
     name = os.path.basename(out).rsplit("-", 1)[0]
     d = os.path.join(root, target, name)
     os.makedirs(d, exist_ok=True)
+    # The system-image relink supplies its own layout and entry. Rustc removes
+    # the target spec's materialized script after this invocation.
     kept = []
-    for a in args:
+    script = next((i for i, (flag, path) in enumerate(zip(args, args[1:]))
+                   if flag == "--script" and os.path.basename(path).startswith("rustc-") and path.endswith("-linkfile.ld")), len(args))
+    for a in args[:script] + args[script + 2:]:
         if a.endswith(".o") and os.path.isfile(a):
             dst = os.path.join(d, hashlib.sha256(os.path.abspath(a).encode()).hexdigest()[:8] + "-" + os.path.basename(a))
             with open(a, "rb") as src, open(dst, "wb") as f:

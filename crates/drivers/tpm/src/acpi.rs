@@ -1,18 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The ACPI `TPM2` table (TCG ACPI Specification), enough to pick the driver.
-//!
-//! Layout: the 36-byte ACPI header, `PlatformClass` u16, 2 reserved bytes,
-//! `ControlAreaAddress` u64, `StartMethod` u32, then start-method parameters
-//! this driver does not read. Start method 6 is the memory-mapped TIS/FIFO
-//! interface; 7 is the Command Response Buffer started by its `CTRL_START`
-//! register, 2 and 8 the CRB started through ACPI as well ([`crate::crb`]).
-//!
-//! The table carries no window: the TPM device's `_CRS` does, and reading it takes an AML
-//! interpreter. So the windows come from the table alone: the PC-client TIS window is fixed at
-//! [`TIS_DEFAULT_BASE`]; a CRB's control area is `ControlAreaAddress`, its locality registers the
-//! PTP layout puts 0x40 below it ([`crate::crb::head_for`]), and its buffers the addresses the
-//! control area holds.
+//! The TCG `TPM2` table selects the driver. Without AML to read `_CRS`, TIS uses the fixed PC-client base.
+//! CRB uses `ControlAreaAddress`, locality registers at control area minus 0x40, and buffer addresses from the control area.
 
 use crate::crb::StartMethod;
 
@@ -25,17 +14,19 @@ const MIN_LEN: usize = 52;
 
 /// CRB, started through ACPI (the TCG ACPI table's "ACPI start method").
 pub const START_METHOD_ACPI: u32 = 2;
+/// TCG start method for the memory-mapped TIS/FIFO interface.
 pub const START_METHOD_MMIO: u32 = 6;
+/// TCG start method for CRB with the command started by CTRL_START.
 pub const START_METHOD_CRB: u32 = 7;
+/// TCG start method for CRB with the command started through ACPI.
 pub const START_METHOD_CRB_ACPI: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tpm2Error {
-    /// Shorter than the fixed fields, or the length field does not fit.
+    /// Input is shorter than the fixed fields, or the declared length falls outside the supplied bytes.
     Short,
-    /// Not a `TPM2` table.
     Signature,
-    /// The bytes do not sum to zero.
+    /// The bytes in the declared ACPI table length must sum to zero modulo 256.
     Checksum,
 }
 
@@ -47,18 +38,18 @@ pub struct Tpm2Table {
     pub start_method: u32,
 }
 
-/// Which driver the table asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Interface {
-    /// TIS/FIFO over MMIO at this base.
+    /// TIS/FIFO interface at this physical MMIO base.
     Tis { base: u64 },
-    /// Command Response Buffer at this control area, started as `start` says.
+    /// `control_area` is the physical CRB control area. `start` selects the command-start mechanism.
     Crb { control_area: u64, start: StartMethod },
-    /// Any other start method.
     Unsupported(u32),
 }
 
 impl Tpm2Table {
+    /// After the 36-byte ACPI header, read PlatformClass (u16), skip two reserved bytes,
+    /// then read ControlAreaAddress (u64) and StartMethod (u32). Later parameters are unused.
     pub fn parse(t: &[u8]) -> Result<Tpm2Table, Tpm2Error> {
         if t.len() < MIN_LEN {
             return Err(Tpm2Error::Short);

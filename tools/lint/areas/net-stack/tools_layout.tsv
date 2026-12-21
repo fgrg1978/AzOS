@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Tools of this area: role, TAB, entry, TAB, state, TAB, why (tools/lint/tools_layout.py).
+gate	ipv6_tcp_row.sh	placed	-
+gate	link_peer.py	placed	-
+gate	link_v3.py	placed	-
+gate	net_pair_smoke.sh	placed	-
+gate	netboot/	placed	-
+dev	tftp_serve.py	placed	-
+gate	ipv6_fw_row.sh	incoming	-

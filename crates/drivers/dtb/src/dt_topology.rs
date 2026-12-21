@@ -3,12 +3,7 @@
 
 use super::*;
 
-// ---------------------------------------------------------------
-// CPU topology: /cpus/cpu-map and capacity-dmips-mhz
-// ---------------------------------------------------------------
-
-/// CPU nodes [`dtb_cpu_topology`] records, in document order (the same bound
-/// as [`MAX_CPU_REG`]).
+/// CPU nodes [`dtb_cpu_topology`] records, in document order. Same bound as [`MAX_CPU_REG`].
 pub const DT_TOPO_CPUS: usize = MAX_CPU_REG;
 /// A level the `cpu-map` does not name.
 pub const DT_TOPO_NONE: u32 = u32::MAX;
@@ -20,27 +15,19 @@ pub struct DtCpuTopo {
     pub reg: u64,
     /// `capacity-dmips-mhz`, 0 if absent.
     pub capacity_dmips_mhz: u32,
-    /// Ordinal of its `socketN` node among all of them, [`DT_TOPO_NONE`] when
-    /// the map has no socket level.
+    /// Ordinal of its `socketN` among socket nodes, or [`DT_TOPO_NONE`] when the map has no socket level.
     pub socket: u32,
-    /// Ordinal of the innermost `clusterN` node holding it, or
-    /// [`DT_TOPO_NONE`]. (The binding nests clusters; the innermost is the one
-    /// whose cores share what a cluster shares.)
+    /// Ordinal of the innermost `clusterN` holding it, or [`DT_TOPO_NONE`]. Clusters nest. The innermost is the one whose cores share a cluster.
     pub cluster: u32,
-    /// Ordinal of its `coreN` node. Hardware threads (`threadN` children of
-    /// one core) have the same one. [`DT_TOPO_NONE`] when the CPU is not in
-    /// the map.
+    /// Ordinal of its `coreN`. Hardware threads (`threadN` under one core) share it. [`DT_TOPO_NONE`] when the CPU is not in the map.
     pub core: u32,
 }
 
-/// Everything [`dtb_cpu_topology`] read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DtTopology {
     /// CPU nodes, document order.
     pub cpus: [DtCpuTopo; DT_TOPO_CPUS],
-    /// Entries used in `cpus`.
     pub n_cpus: usize,
-    /// The DTB has a `/cpus/cpu-map`.
     pub has_cpu_map: bool,
     /// More CPU nodes, or `cpu-map` leaves, than fit were present.
     pub truncated: bool,
@@ -50,11 +37,9 @@ impl DtTopology {
     const EMPTY_CPU: DtCpuTopo =
         DtCpuTopo { reg: 0, capacity_dmips_mhz: 0, socket: DT_TOPO_NONE, cluster: DT_TOPO_NONE, core: DT_TOPO_NONE };
 
-    /// Nothing read.
     pub const EMPTY: Self =
         Self { cpus: [Self::EMPTY_CPU; DT_TOPO_CPUS], n_cpus: 0, has_cpu_map: false, truncated: false };
 
-    /// The CPUs read.
     pub fn cpus(&self) -> &[DtCpuTopo] {
         &self.cpus[..self.n_cpus]
     }
@@ -63,8 +48,6 @@ impl DtTopology {
 /// Deepest nesting [`dtb_cpu_topology`] follows.
 const TOPO_SCAN_DEPTH: usize = 16;
 
-/// What a node of the scan is, by name: `cpus`, `cpu-map` under it, and the
-/// four kinds of node under `cpu-map`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TopoKind {
     Other,
@@ -101,20 +84,9 @@ impl TopoNode {
     };
 }
 
-/// Read where `/cpus/cpu-map` puts each CPU, and each CPU's
-/// `capacity-dmips-mhz`.
-///
-/// The map is a tree of `socketN` / `clusterN` / `coreN` / `threadN` nodes
-/// (the same for riscv64 and arm); a leaf names its CPU with `cpu = <phandle>`.
-/// Each socket, cluster and core node gets the next ordinal in document order,
-/// so two CPUs share a level exactly when their ordinals at it are equal.
-/// A leaf directly in a cluster (the binding does not allow it) is a core of
-/// its own. A DTB with no map gives every CPU all [`DT_TOPO_NONE`]. CPU nodes
-/// are recognised by `device_type`, the map by node names (it has no
-/// `compatible`), through the same bounded [`TokCursor`] [`dtb_energy`] uses.
-/// Phandles are resolved here: a CPU without a `phandle`, or one no leaf names,
-/// is not in the map.
-///
+/// Where `/cpus/cpu-map` puts each CPU, and its `capacity-dmips-mhz`.
+/// `socketN` / `clusterN` / `coreN` / `threadN` (riscv64 and arm). A leaf's `cpu` property is a phandle. Ordinals are document order, so equal ordinals share a level. A leaf directly in a cluster (the binding does not allow it) is a core of its own. No map means every level is [`DT_TOPO_NONE`].
+/// CPUs match `device_type`. The map matches node names (it has no `compatible`). A CPU with no `phandle`, or none a leaf names, is not in the map.
 /// # Safety
 /// Same precondition as [`dtb_parse`].
 pub unsafe fn dtb_cpu_topology(ptr: *const u8) -> Option<DtTopology> {

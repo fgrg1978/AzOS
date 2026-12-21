@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Admission and relocation of a verified module's object.
+//! Admit a verified module object, then relocate it.
 
 use azos_drvkit::az::{self, grant, Note};
 use azos_relobj::{Isa, Layout, Loaded, Module, Window};
@@ -9,7 +9,7 @@ use crate::binding::Slot;
 use crate::stubs::{self, STUB_LEN, WORD_LEN};
 use crate::Refusal;
 
-/// The kit's import table as this host serves it.
+/// Kit import table, as this host serves it.
 #[cfg(not(feature = "kit-grown-fixture"))]
 pub(crate) const TABLE: &[az::Symbol] = az::SYMBOLS;
 #[cfg(feature = "kit-grown-fixture")]
@@ -35,8 +35,7 @@ const fn sorted_by_minor(t: &[az::Symbol]) -> bool {
 }
 const _: () = assert!(sorted_by_minor(TABLE));
 
-/// The symbols a module gets stubs for: the table up to its note's minor, so
-/// a symbol the kit adds later leaves its text as signed.
+/// Stubs stop at the note's minor. A kit symbol added later must not change text that was already signed.
 fn stub_symbols(note: &Note) -> &'static [az::Symbol] {
     if cfg!(feature = "kit-stubs-all-canary") {
         return TABLE;
@@ -44,9 +43,7 @@ fn stub_symbols(note: &Note) -> &'static [az::Symbol] {
     &TABLE[..TABLE.iter().take_while(|s| s.since <= note.kit_minor).count()]
 }
 
-/// An object the host may load: the parsed object, what its note says, the
-/// regions it needs (its own and the kit's stubs and table) and where in
-/// them the stubs and the table start.
+/// An object the host may load, plus its note and the offsets where stubs and the kit table start.
 #[derive(Clone, Copy, Debug)]
 pub struct Admitted<'a> {
     pub module: Module<'a>,
@@ -58,19 +55,18 @@ pub struct Admitted<'a> {
 }
 
 impl Admitted<'_> {
-    /// The kit symbols the module has stubs for, in stub order.
+    /// Kit symbols this module has stubs for, in the order the stubs sit in the text.
     pub fn stubs(&self) -> &'static [az::Symbol] {
         self.stubs
     }
 
-    /// Where in the text the stub of the kit's `i`th symbol is.
     pub fn stub_offset(&self, i: usize) -> Option<u64> {
         (i < self.stubs.len()).then(|| self.stubs_at + i as u64 * STUB_LEN)
     }
 }
 
-/// The text and data `(address, page-rounded bytes)` of a module in `slot`
-/// of the window `(base, size, page)`, split in [`crate::SLOTS`] equal slots.
+/// Text and data `(address, page-rounded bytes)` for `slot` of window `(base, size, page)`.
+/// The window is split into [`crate::SLOTS`] equal slots.
 pub fn place(adm: &Admitted<'_>, window: (u64, u64, u64), slot: usize) -> Result<((u64, u64), (u64, u64)), Refusal> {
     let (base, size, page) = window;
     let part = size / crate::SLOTS as u64 / page * page;
@@ -80,13 +76,10 @@ pub fn place(adm: &Admitted<'_>, window: (u64, u64, u64), slot: usize) -> Result
     Ok(((p.text_base, p.text_len), (p.data_base, p.data_len)))
 }
 
-/// What the binding record says of `slot` of `window` for `obj`: where its
-/// text and data go and the SHA-256 of its text once relocated there. The
-/// signing tool's computation, and the host's check before it asks the
-/// kernel: the same placement and relocation as a load. `text` and `data`
-/// are scratch at least as long as the placement's regions.
+/// Binding for `slot` of `window`: where text and data sit, and the SHA-256 of the relocated text.
+/// The signing tool and the host both use this placement and relocation. The host checks it before asking the kernel. `text` and `data` are scratch for those regions.
 pub fn bind_slot(obj: &[u8], isa: Isa, window: (u64, u64, u64), slot: usize, text: &mut [u8], data: &mut [u8]) -> Result<Slot, Refusal> {
-    // Either loaded placement binds the same text.
+    // Ring 3 and the kernel relocate to the same text, so either admission can bind the slot.
     let adm = admit(obj, isa, az::place::RING3, u32::MAX).or_else(|_| admit(obj, isa, az::place::KERNEL, u32::MAX))?;
     let (t, d) = place(&adm, window, slot)?;
     let (tb, db) = (text.get_mut(..t.1 as usize).ok_or(Refusal::Window)?, data.get_mut(..d.1 as usize).ok_or(Refusal::Window)?);
@@ -98,8 +91,7 @@ fn rd32(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(at..at.checked_add(4)?)?.try_into().ok()?))
 }
 
-/// The one note of the module section: owner [`az::NOTE_OWNER`], type
-/// [`az::NOTE_TYPE`], and nothing after it.
+/// Exactly one module note: owner [`az::NOTE_OWNER`], type [`az::NOTE_TYPE`], and nothing after it.
 fn note_of(m: &Module<'_>) -> Result<Note, Refusal> {
     let mut found = None;
     for i in 0..m.section_count() {
@@ -122,12 +114,8 @@ fn note_of(m: &Module<'_>) -> Result<Note, Refusal> {
     Note::decode(&b[desc_at..desc_end]).ok_or(Refusal::Note)
 }
 
-/// Admit a verified payload built for `isa` into a host of `placement`
-/// ([`az::place`]) holding the grants `held`: the note allows that placement
-/// (never a load for a class that must be linked in), its kit ABI is this kit's major and at most its minor,
-/// every grant it asks for is one the host holds and serves, and every
-/// undefined symbol is a kit function of the declared minor whose grant the
-/// note declares. Nothing is copied or relocated.
+/// Admit a verified payload for `isa` at `placement` ([`az::place`]) holding grants `held`. Nothing is copied or relocated.
+/// The note has to allow that placement, so a class that must be linked in is refused. Kit major must match, minor must not be newer than this host, and every import's grant must be declared.
 pub fn admit(payload: &[u8], isa: Isa, placement: u8, held: u32) -> Result<Admitted<'_>, Refusal> {
     let module = Module::parse(payload, Some(isa)).map_err(|_| Refusal::Object)?;
     let note = note_of(&module)?;
@@ -176,12 +164,8 @@ pub fn admit(payload: &[u8], isa: Isa, placement: u8, held: u32) -> Result<Admit
     Ok(Admitted { module, note, layout, stubs, stubs_at, table_at })
 }
 
-/// Copy and relocate an admitted module into `text` (at `text_base`) and
-/// `data` (at `data_base`): an import resolves to its kit stub, and the
-/// stub's table word holds `kit(name)`, the host's address of that kit
-/// function, asked for every name the module has a stub for; an import the host
-/// does not serve is refused. Returns the loaded module and the address of
-/// its entry ([`az::ENTRY`]).
+/// Copy and relocate into `text` at `text_base` and `data` at `data_base`. Each import lands on its kit stub.
+/// That stub's table word receives `kit(name)`. An import this host does not serve is refused. Returns the loaded module and [`az::ENTRY`].
 pub fn load<'a>(
     adm: &Admitted<'a>,
     text: &mut [u8],

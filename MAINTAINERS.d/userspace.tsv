@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# userspace: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+userspace/**	userspace
+crates/core/{libsys,libsys-macros,stdrt}/**	userspace
+sdk/**	userspace
+tests/host/{libsys,stdrt}-tests/**	userspace
+tools/lint/{user_entry_lint,user_stacks}.py	userspace
+tools/build/{gen_userspace_kconfig,test_gen_userspace_kconfig,user_link_args,test_user_isa,sdk_build,sdk_cargo,sdk_std,test_sdk_build}.py	userspace
+tools/image/test_user_images.py	userspace
+userspace/image_hashes.py	userspace
+tools/gate/rows/userspace.{sh,tsv,d/**}	userspace
+tools/gate/ci/area/userspace.sh	userspace
+tools/lint/areas/userspace/**	userspace

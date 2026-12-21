@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The GPIO edge counter (`gpio.rs`, a fan's tachometer) on the simulated
-//! backend QEMU runs: edges come from `gpio_inject`, both edges count, and a
-//! take answers pulses (edge pairs) and keeps an odd edge for the next.
 
 use super::gpio;
 
-/// **Canary** (`gpio-count-canary`): a take answers edges, not pulses.
+/// Canary (`gpio-count-canary`): a take answers edges, not pulses.
 #[test]
 fn a_counted_pin_answers_pulses_and_keeps_an_odd_edge() {
     assert_eq!(gpio::gpio_count_take(52), None, "not counted yet");

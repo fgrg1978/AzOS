@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `MemCtl` interface: its registry row, its op table (one capability
-//! entry per op: the memory object) and the generated client and dispatcher
-//! over a mock that remembers which object each op named.
+//! `MemCtl`: registry row, one capability entry per op, and the generated client over a mock.
 
 use azos_devif::memctl::VolatileMem;
 use azos_devif::{
@@ -23,8 +21,7 @@ impl Transport for &Loop<'_> {
     }
 }
 
-/// The owner's objects: handle 7 is volatile and was purged, handle 8 is
-/// volatile and whole; every other handle is no volatile object.
+/// Handle 7 is volatile and was purged, handle 8 is volatile and whole. Every other handle is no volatile object.
 #[derive(Default)]
 struct Mock {
     seen: Vec<(&'static str, u32)>,
@@ -50,8 +47,6 @@ impl MemCtl for Mock {
     }
 }
 
-/// The row: key 24, after `display`, the id "MCTL", no resource spelling.
-///
 /// **Canary.** Move the key, or give the row a resource: red.
 #[test]
 fn the_memctl_row_is_registered_after_net_and_names_no_resource() {
@@ -65,11 +60,7 @@ fn the_memctl_row_is_registered_after_net_and_names_no_resource() {
     assert_eq!(azos_devif::IFACES.iter().filter(|f| f.id == MEMCTL_ID).count(), 1);
 }
 
-/// Each op names exactly one memory object (the table is what the host-side
-/// `takes_caps` relies on), and both can be asked again: setting a state twice
-/// is setting it once.
-///
-/// **Canary.** An op with no capability parameter: `req_caps` red.
+/// Setting a state twice is setting it once. **Canary.** An op with no capability parameter: `req_caps` red.
 #[test]
 fn each_op_carries_one_capability_entry() {
     assert_eq!(MemCtlIdl::ID, MEMCTL_ID);
@@ -82,12 +73,8 @@ fn each_op_carries_one_capability_entry() {
     }
 }
 
-/// Through the generated client and dispatcher: the object each op named
-/// arrives as the handle the client sent, the answer says whether it was
-/// purged, and a refusal keeps its code.
-///
-/// **Canary.** Swap the two ops in the trait: the `seen` list reads the wrong
-/// names.
+/// The handle sent comes back, the answer says whether it was purged, and a refusal keeps its code.
+/// **Canary.** Swap the two ops in the trait: the `seen` list reads the wrong names.
 #[test]
 fn the_client_and_the_dispatcher_carry_both_ops() {
     let mock = RefCell::new(Mock::default());

@@ -1,18 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Safety smokes: reflex, envelope, geofence, companion-lies, capability denial
-//! (with its exec-refusal read-back and seccomp audit task), and the shared
-//! on-disk safety-record lookups.
+//! Safety smokes and the shared on-disk safety-record scan.
 
 use crate::*;
 
-/// cap-deny-smoke: prove an exec refusal is RECORDED, not only printed.
-///
-/// Called by `autorun_task` on its refusal path, after the durable write, with
-/// the first four bytes of the refused digest: only a record carrying them
-/// counts. It reads the log back a few times with a flush between reads instead
-/// of once, to absorb a slow block device. Every scenario boots a freshly made
-/// image, so a record found is this boot's.
+/// Prove an exec refusal was recorded, not only printed. Only a record carrying `digest_head` counts. A slow device needs several flushes.
 #[cfg(feature = "cap-deny-smoke")]
 pub(crate) fn exec_refusal_readback(digest_head: u32) {
     const ATTEMPTS: u32 = 20;
@@ -39,16 +31,8 @@ pub(crate) fn exec_refusal_readback(digest_head: u32) {
     }
 }
 
-/// cap-deny-smoke: prove a syscall an audit-mode image profile let through is
-/// RECORDED on disk.
-///
-/// Spawned by `autorun_task` only when the image it is about to exec runs in
-/// audit mode, with the one syscall number that image issues outside its row
-/// (`tests/host/seccomp-tests`, `AUDITED_PROBES`): 116, the retired
-/// `SYS_CAP_GRANT`, for `CAPTEST.ELF` on the `userspace: denial RECORDED` boot.
-/// Only a `SAFETY_SECCOMP_AUDIT` record, action 0, whose detail is that number
-/// counts. Polls like `cap_deny_smoke_task`: 60 s of CLINT time, one disk read
-/// every half second.
+/// Prove a syscall an audit-mode profile let through was recorded.
+/// Only a `SAFETY_SECCOMP_AUDIT` record, action 0, whose detail is that number counts.
 #[cfg(feature = "cap-deny-smoke")]
 pub(crate) fn seccomp_audit_smoke_task(expected_nr: usize) {
     const ATTEMPTS: u32 = 120;
@@ -75,24 +59,15 @@ pub(crate) fn seccomp_audit_smoke_task(expected_nr: usize) {
     }
 }
 
-// ISA-neutral: `rangefinder::us_set_distance`/`us_read_mm` simulate the sensor in
-// software (QEMU has no real rangefinder either way) and carry no
-// `target_arch` branch.
+// ISA-neutral: the rangefinder is simulated in software and has no `target_arch` branch.
 #[cfg(feature = "reflex-smoke")]
 pub(crate) fn reflex_smoke_task(_arg: usize) {
     use azos_drv_sensor::rangefinder;
     use azos_syscall::sleep::sleep_ms;
 
-    // Each step is a sleep on the counter. It was a count of `task_yield()`s
-    // (2,000,000 on riscv64, 40,000,000 on aarch64, where the riscv64 count
-    // placed and cleared the obstacle inside one of reflex's 25 ms polls): a
-    // yield count is real time only relative to how fast QEMU-TCG runs this
-    // ISA on this host at that moment. reflex itself sleeps 25 ms between
-    // polls (`REFLEX_PERIOD_MS`), so 1 s per step is 40 polls.
-    /// Time for the autorun task to load REFLEX.ELF from FAT32 and reach its
-    /// main loop.
+    // Sleep on the counter, not a yield count: that is real time only relative to how fast QEMU-TCG runs this ISA right now. reflex sleeps 25 ms between polls (`REFLEX_PERIOD_MS`).
+    /// Time for the autorun task to load REFLEX.ELF and reach its main loop.
     const LOAD_MS: u64 = 20_000;
-    /// Obstacle held, then road held clear.
     const STEP_MS: u64 = 1_000;
 
     sleep_ms(LOAD_MS);
@@ -110,58 +85,15 @@ pub(crate) fn reflex_smoke_task(_arg: usize) {
     kprintln!("[REFLEXSMOKE] DONE");
 }
 
-/// envelope-smoke: prove the motor envelope actually refuses a command
-/// the companion had no right to issue, at the real MotorCmd -> PWM chokepoint.
-///
-/// Sequence, all observed on the console:
-///   1. publish (100,-100) on `CH_MOTOR_CMD` — above the wheeled cap of 80
-///      (`SAFETY_WHEELED_MAX_SPEED_PCT`) — expect
-///      `[ENVELOPE] refused: asked (100,-100) applied (80,-80)`
-///   2. publish (50,-50), inside the envelope — expect
-///      `[ENVELOPE] within bounds again`
-///
-/// **Why it publishes in a loop rather than once.** RT-MOTOR's watchdog trips
-/// at 500 ms of silence and switches to SAFE STOP, which skips the envelope
-/// branch entirely. A single publish would therefore prove nothing: the
-/// command has to keep arriving for the chokepoint to keep running.
-///
-/// The second phase matters as much as the first. A monitor that clamps
-/// everything forever is not a safety envelope, it is a broken robot — so the
-/// scenario also asserts the command is released once it is legal again.
-///
-/// **Expect the console to alternate.** The motor command has two task
-/// publishers — the local control loop at the `motor_cmd_publish(sl, sr)` site
-/// and this smoke, serialised by the writer lock — plus the stop latch the
-/// safety paths set (`motor_cmd_zero`), and only the latest one counts. So an over-cap command from this task is repeatedly interleaved with
-/// in-envelope commands from elsewhere, and the edge trigger fires on each
-/// genuine transition. That is the arbitration behaving as built, not a fault
-/// in the envelope.
-/// Scan the flight recorder on disk for one safety record.
-///
-/// Returns `(found, records_seen)`. Matches on BOTH the violation code and the
-/// action byte, because several codes are only meaningful with it — the
-/// unknown-packet record carries the packet type there, so a match on the code
-/// alone would pass on a record about a different frame.
-///
-/// **Extracted.** This scan was written inline twice inside
-/// `envelope_smoke_task` (once for the envelope refusal, once for the e-stop)
-/// and a third smoke probe was about to copy it again. It is not incidental
-/// code: it decodes the on-disk format, so three copies are three places for
-/// the reader to drift from `LogRecord::decode`.
-///
-/// Opens `LOG00000.BIN` specifically. Every smoke scenario boots a freshly
-/// made image, so serial 0 is the only file that exists; a probe that ran long
-/// enough to rotate would need `make_log_path`, and none does.
+/// `(found, records_seen)`. Match the action byte too: some codes stash a type there, so the code alone can hit a different frame.
+/// Opens `LOG00000.BIN`. A fresh image has no later serial.
 #[cfg(any(feature = "envelope-smoke", feature = "companion-lies-smoke", feature = "cap-deny-smoke",
           feature = "fence-refuse-smoke"))]
 pub(crate) fn find_safety_record_on_disk(code: u8, action: u8) -> (bool, u32) {
     find_safety_record_detail_on_disk(code, action, None)
 }
 
-/// [`find_safety_record_on_disk`], and with `detail` set only a record whose
-/// detail word equals it counts: for a probe that knows which event it waits
-/// for, not only which kind (the seccomp audit record of syscall 116, the exec
-/// refusal of one digest).
+/// [`find_safety_record_on_disk`], and with `detail` set only a record whose detail word equals it counts.
 #[cfg(any(feature = "envelope-smoke", feature = "companion-lies-smoke", feature = "cap-deny-smoke",
           feature = "disk-part-row", feature = "rc-failsafe-smoke",
           feature = "fence-refuse-smoke"))]
@@ -177,8 +109,7 @@ pub(crate) fn find_safety_record_detail_on_disk(code: u8, action: u8, detail: Op
         kprintln!("[LOGSCAN] no log file on disk");
         return (false, 0);
     };
-    // Header, then fixed-size records, one at a time: the point is to find a
-    // record, not to put the whole log on the kernel stack.
+    // One record at a time. The whole log does not fit on the kernel stack.
     let mut hdr = [0u8; azos_behavior::logger::LOG_FILE_HEADER_BYTES];
     let _ = azos_fs::fat32_read(file, &mut hdr);
     loop {
@@ -209,15 +140,11 @@ pub(crate) fn find_safety_record_detail_on_disk(code: u8, action: u8, detail: Op
 #[cfg(feature = "envelope-smoke")]
 pub(crate) fn envelope_smoke_task(_arg: usize) {
     use azos_syscall::sleep::{ms_to_ticks, sleep_ms};
-    /// How long RT-MOTOR gets to reach its loop, and how long each phase
-    /// publishes, in ms of counter time. Both were 200,000 yields: a count,
-    /// whose duration followed host load.
+    /// Counter time, in ms. A yield count follows host load.
     const SETTLE_MS: u64 = 2_000;
     const PHASE_MS: u64 = 1_500;
 
-    /// Publish `(l, r)` every millisecond for `PHASE_MS`. The sleep, not a
-    /// yield, is what gives RT-MOTOR (and every lower-priority task on this
-    /// hart) its turns.
+    /// Sleep, not yield, so RT-MOTOR and every lower-priority task on this hart get a turn. Its watchdog trips at 500 ms of silence and skips the envelope.
     fn publish_for_phase(l: i32, r: i32) {
         let end = azos_time::now().saturating_add(ms_to_ticks(PHASE_MS));
         while azos_time::now() < end {
@@ -226,27 +153,16 @@ pub(crate) fn envelope_smoke_task(_arg: usize) {
         }
     }
 
-    // Let RT-MOTOR reach its loop first.
     sleep_ms(SETTLE_MS);
 
+    // Above the wheeled cap of 80 (`SAFETY_WHEELED_MAX_SPEED_PCT`). In-envelope commands from the other publisher interleave, and only the latest counts.
     kprintln!("[ENVSMOKE] asking for (100,-100); wheeled cap is 80");
     publish_for_phase(100, -100);
 
     kprintln!("[ENVSMOKE] asking for (50,-50), inside the envelope");
     publish_for_phase(50, -50);
 
-    // ── The record half of the thesis sentence ───────────────────────────
-    //
-    // Asserting on the console line proves the kernel REFUSED. It says nothing
-    // about whether it RECORDED, and the thesis requires both — "no motor moves
-    // outside a safety envelope ... and without a record". So read the record
-    // back off the disk it was supposed to reach, rather than trusting that the
-    // call was made.
-    //
-    // A flush first, because safety events are rare and the ring only spills
-    // itself when it is half full; `sys-wdt` also flushes every ~500 ms, but
-    // waiting on another task's cadence would make this scenario time-dependent
-    // for no reason.
+    // Flush first. The ring spills only when half full, and waiting on `sys-wdt`'s ~500 ms cadence would make this time-dependent.
     let _ = azos_behavior::logger::logger_flush();
 
     let (found, records) = find_safety_record_on_disk(
@@ -260,37 +176,7 @@ pub(crate) fn envelope_smoke_task(_arg: usize) {
                    envelope refusal", records);
     }
 
-    // ── Durability, which the periodic flush cannot demonstrate ─────────
-    //
-    // Everything above proves the record REACHES the disk. It does not prove
-    // it reaches the disk in time, and for an e-stop that is the whole
-    // question: the event is the one most likely to be followed within
-    // milliseconds by a reset, a power cut, or a human pulling the plug. A
-    // record that is still in RAM when that happens is a record of nothing.
-    //
-    // So: write an e-stop record through the durable path and read it straight
-    // back, with NO `logger_flush` and NO watchdog cycle in between. If the
-    // durability is really in `log_safety_violation_durable` this finds it; if
-    // it silently regresses to the deferred variant, this is the only thing in
-    // the tree that would notice.
-    //
-    // Honest about what this does NOT cover. Four e-stop sources, three of
-    // them now driven end to end, each asserted on the LATCH rather than on a
-    // console line — a handler that stops the wheels without latching still
-    // prints "envelope latched", measured:
-    //
-    //   ring 3 via motor.estop  — `userspace: ring-3 e-stop`
-    //   companion over TCP  (PKT_ESTOP) — `safety: companion e-stop (tcp)`
-    //   the physical GPIO switch    — `safety: kill switch (gpio)`
-    //   companion over UART (PKT_ESTOP) — NOT COVERABLE HERE, see below
-    //
-    // The UART one is not a gap waiting to be filled: the bridge is
-    // `cfg(feature = "starfive")`, `bridge_is_ready()` is a literal `false` in every
-    // QEMU build, and it reads UART1 at 0x10010000, which `-machine virt` does
-    // not have and cannot be given. Its DECISION is covered on the host
-    // instead (`tests/host/behavior-tests`, module `remote_actuation`), shared with
-    // the TCP path so the two cannot drift again; its TRANSPORT waits for the
-    // board.
+    // No `logger_flush` and no watchdog cycle. An e-stop is often followed at once by a reset, so the record has to already be on disk.
     let _ = azos_behavior::logger::log_safety_violation_durable(
         azos_behavior::logger::SAFETY_ESTOP, 7, 0xE570_0000);
 
@@ -308,27 +194,7 @@ pub(crate) fn envelope_smoke_task(_arg: usize) {
     kprintln!("[ENVSMOKE] DONE");
 }
 
-/// geofence-smoke: prove the on-board geofence (E03) acts on the kernel's own
-/// GPS fix, both ways, through the snapshot the behavior loop takes.
-///
-/// Sequence, all observed on the console:
-///   1. wait for `sensor-ahrs` to carry the simulated fix onto `SENSOR_BUS`
-///   2. arm a 100 m fence centred on it — expect `[GEOFENCE] inside: Inside`
-///   3. feed the GPS driver a checksummed GGA sentence ~1 km north, quality 1
-///      with 4 satellites (the weakest fix the fence trusts), through
-///      `gps_feed_byte`, and wait for it to reach the bus — expect
-///      `[GEOFENCE] outside: GeofenceViolation`, read from `safety_check`,
-///      the function L0 calls
-///   4. disarm the fence, so the rest of the boot is not held at zero
-///
-/// Any other reading prints `[GEOFENCE] FAILED:` with what was read, so a
-/// higher-priority L0 verdict masking the fence is told apart from a fix that
-/// never reached it.
-/// A GGA fix ~1 km north of the simulated one (Munich): 48°08.6460' N
-/// (48.1441°), 0.009° north at the same longitude, quality 1 with 4
-/// satellites (the weakest fix the fence trusts). `*59` is the XOR of every
-/// byte between `$` and `*`. Shared by `geofence-smoke` and
-/// `fence-refuse-smoke` (`smokes/rc_fence.rs`).
+/// GGA ~1 km north of the simulated fix (Munich): 48°08.6460' N (48.1441°), quality 1 with 4 satellites, the weakest fix the fence trusts. `*59` is the XOR of every byte between `$` and `*`.
 #[cfg(any(feature = "geofence-smoke", feature = "fence-refuse-smoke",
           all(feature = "ktest", feature = "geofence")))]
 pub(crate) const OUTSIDE_GGA: &[u8] =
@@ -338,9 +204,7 @@ pub(crate) const OUTSIDE_GGA: &[u8] =
 pub(crate) const OUTSIDE_LAT_UDEG: i32 = 48_144_100;
 
 #[cfg(any(feature = "geofence-smoke", all(feature = "ktest", feature = "geofence")))]
-/// The geofence scenario's outcome, for the ktest verdict
-/// ([`safety_geofence_breach_latches_estop`]): `[GEOFENCE] FAILED` lines
-/// printed, and whether the breach held the e-stop.
+/// `[GEOFENCE] FAILED` lines printed, for [`safety_geofence_breach_latches_estop`].
 static GEOFENCE_FAILS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 #[cfg(any(feature = "geofence-smoke", all(feature = "ktest", feature = "geofence")))]
 static GEOFENCE_HELD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -368,7 +232,6 @@ pub(crate) fn geofence_smoke_task(_arg: usize) {
         s
     }
 
-    // 1. The simulated fix, through the bus.
     let mut s = poll();
     let mut polls: u32 = 1;
     while s.gps_fix == 0 && polls < MAX_POLLS { s = poll(); polls += 1; }
@@ -378,7 +241,6 @@ pub(crate) fn geofence_smoke_task(_arg: usize) {
         return;
     }
 
-    // 2. A fence around the driver's own fix, in the bus's unit.
     let centre = azos_gps::CH_GPS.read().val;
     geofence_set(deg7_to_udeg(centre.lat_deg7), deg7_to_udeg(centre.lon_deg7), RADIUS_M);
     // A fix goes stale (reads as none) while the host keeps its publisher off.
@@ -401,14 +263,7 @@ pub(crate) fn geofence_smoke_task(_arg: usize) {
     }
     kprintln!("[GEOFENCE] inside: {:?}", status);
 
-    // 3. A fix outside it, through the driver's byte feed.
-    // Read BEFORE the breach exists. The behaviour task watches this same
-    // fence on its own loop and may latch the e-stop between the injection
-    // and the read below; `safety_check` then answers RemoteEstop, because
-    // L0 outranks the geofence layer -- correct behaviour, and for five gates
-    // this probe simply won the race and never saw it. This stamp is what
-    // makes "the loop latched THIS breach" different from "something else
-    // had already stopped the machine".
+    // Stamp the e-stop before the breach exists. The behaviour loop may latch first, and L0 then answers RemoteEstop. The stamp tells this breach from an earlier stop.
     let estop_before = azos_behavior::safety::estop_is_active();
 
     let mut accepted = false;
@@ -424,36 +279,16 @@ pub(crate) fn geofence_smoke_task(_arg: usize) {
     while (s.gps_lat_udeg != OUTSIDE_LAT_UDEG || s.gps_fix == 0) && polls < MAX_POLLS { s = poll(); polls += 1; }
     let status = geofence_status(&s);
     let verdict = safety_check(&s);
-    // Either outcome proves the GPS path reached the fence: L0 says
-    // GeofenceViolation, or the behaviour loop got there first and L0 now
-    // reports the latch it set. The second only counts when the e-stop was
-    // CLEAR before the injection and the reading says Outside now -- an
-    // e-stop from any other source still fails this probe.
+    // L0 says GeofenceViolation, or the loop latched first. The latch counts only if the e-stop was clear before the injection and the fix reads Outside.
     let loop_latched = !estop_before
         && status == GeofenceStatus::Outside
         && azos_behavior::safety::estop_is_active();
     if verdict.violation == SafetyViolation::GeofenceViolation || loop_latched {
         kprintln!("[GEOFENCE] outside: {:?} (behaviour loop latched first: {})",
                   verdict.violation, loop_latched);
-        // The latch, on the same path the behaviour task uses: a breach must
-        // hold the machine after the reading stops saying Outside, not only
-        // while it says it. When the loop already latched it, this call
-        // returns None by design -- the latch is its own guard -- so the
-        // overshoot is measured directly instead.
+        // A breach must hold after the reading leaves Outside. If the loop already latched, this returns None (the latch is its own guard) and the overshoot is read directly.
         let latched = azos_behavior::safety::geofence_breach_latch(&s).or_else(|| {
-            // Re-read the latch HERE, instead of trusting the `loop_latched`
-            // computed above.
-            //
-            // Gate 77 failed on exactly that: the production
-            // behaviour loop latched in the window between that computation and
-            // this call, so `geofence_breach_latch` correctly returned `None`
-            // (the latch is its own guard) while `loop_latched` was a stale
-            // `false` — and the probe reported "the breach latched nothing"
-            // about a breach the log shows was handled ("motors stopped,
-            // envelope latched, 899 m beyond the fence"). The machine was held;
-            // only the probe was wrong. Whoever wins the race, what matters is
-            // the same: the e-stop was clear before the injection, the reading
-            // says Outside, and it is active now.
+            // Re-read the latch here. The behaviour loop can latch after `loop_latched` was computed, and that flag would be a stale false.
             let held_now = !estop_before
                 && status == GeofenceStatus::Outside
                 && azos_behavior::safety::estop_is_active();
@@ -478,18 +313,7 @@ pub(crate) fn geofence_smoke_task(_arg: usize) {
                     GEOFENCE_FAILS.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
                     kprintln!("[GEOFENCE] FAILED: a held latch was recorded twice");
                 }
-                // This probe no longer releases the
-                // latch it set, even though it is the one that set it. Only a
-                // verified operator authority may clear the latch now (see
-                // `safety::ReleaseAuthority`'s module note) — the old comment
-                // here ("released only because THIS probe latched it") was
-                // exactly the self-release shape the decision closes, just with
-                // a kernel-internal caller instead of the companion. `estop_deactivate`
-                // is gone (private, `estop_deactivate_unchecked`); the probe has
-                // no proof to construct one, and does not get a bypass. The gate
-                // row only reads the `[GEOFENCE] latched: true` line above, which
-                // is unaffected — nothing after this point in the boot depends on
-                // the latch being clear.
+                // The probe does not clear the latch. Only a verified operator authority may (`safety::ReleaseAuthority`).
             }
             None => { GEOFENCE_FAILS.fetch_add(1, core::sync::atomic::Ordering::SeqCst); kprintln!("[GEOFENCE] FAILED: the breach latched nothing") }
         }
@@ -501,30 +325,18 @@ pub(crate) fn geofence_smoke_task(_arg: usize) {
                   s.gps_fix, s.gps_satellites);
     }
 
-    // 4. Disarm.
     geofence_disable();
     kprintln!("[GEOFENCE] DONE");
 }
 
-// L0 sees the GPS: a fence armed around the simulated fix reads Inside; a
-// checksummed GGA sentence ~1 km outside it, fed through the driver's byte
-// feed, is a GeofenceViolation (or the behaviour loop latched it first), the
-// breach latches the e-stop exactly once and the e-stop holds (the row
-// `safety: geofence sees GPS`, `[GEOFENCE] latched: true`; the latch, not
-// the verdict, since a breach stops the motors). It leaves the e-stop latched for the rest of the boot:
-// the tests after it in name order (`sensors_*`, `sync_*`, `tlb_*`) do not
-// read it.
+// Leaves the e-stop latched for the rest of the boot. Later tests do not read it.
 #[cfg(feature = "ktest")]
 azos_ktest::ktest_late! {
     #[cfg(feature = "geofence")]
     fn safety_geofence_breach_latches_estop() {
-        // Gate canary `sensor-ts-freeze` (rows `ktest IMU frozen-stamp
-        // canary`): the IMU's samples go stale for good, and once a stale
-        // stretch passes IMU_INCOHERENT_AFTER_TICKS L0 answers
-        // SensorIncoherent ahead of the fence, so whether the probe sees
-        // GeofenceViolation or the loop's latch first is a race with the
-        // behaviour task. Not evidence either way under that canary: the
-        // rows expect this test not ok.
+        // Gate canary `sensor-ts-freeze` (rows `ktest IMU frozen-stamp canary`): the IMU's samples go stale for good, and past IMU_INCOHERENT_AFTER_TICKS L0 answers SensorIncoherent ahead of the fence.
+        // Under that canary, whether the probe sees GeofenceViolation or the loop's latch first is a race with the behaviour task.
+        // Not evidence either way under that canary: the rows expect this test not ok.
         if cfg!(feature = "sensor-ts-freeze") {
             return Err("canary sensor-ts-freeze: a stale IMU outranks the fence in L0, the probe is not run");
         }
@@ -540,36 +352,13 @@ azos_ktest::ktest_late! {
 }
 
 /// Read `SAFETY_UNKNOWN_PKT` back off the flight recorder.
-///
-/// **What was missing.** `fake_companion.py` sends a fourth frame carrying a
-/// packet type this build does not act on, and the dispatch's `else` arm
-/// records `SAFETY_UNKNOWN_PKT` instead of dropping it in silence. The gate
-/// exercised that arm — the frame is sent on every run — but asserted nothing
-/// about the RECORD, because `log_safety_violation` writes the flight recorder
-/// and not the console. `ci_check.sh` said so in a comment and named the fix:
-/// a kernel-side smoke feature, the way `envelope-smoke` does it.
-///
-/// **Polls rather than sleeps.** The record depends on a peer over TCP: the
-/// robot must dial out, the frames arrive 0.5 s apart, and the fourth is the
-/// one that matters. A fixed wait would either be too short on a loaded host
-/// or waste the scenario's budget on every green run. So this flushes and
-/// scans on a cadence until it finds the record or runs out of attempts, and
-/// says which.
-///
-/// The action byte is matched too, not just the violation code: the record
-/// carries the packet type there (`0x7F`, `PKT_UNKNOWN_PROBE` in
-/// `tools/gate/fake_companion.py`), so a match on the code alone would pass on a
-/// record about some other frame.
+/// The record depends on a peer over TCP. Frames arrive 0.5 s apart, so this polls instead of sleeping a fixed wait.
+/// The dispatch records `SAFETY_UNKNOWN_PKT` instead of dropping it in silence. Match the action byte too: it carries the packet type.
 #[cfg(feature = "companion-lies-smoke")]
 pub(crate) fn companion_lies_smoke_task(_arg: usize) {
-    /// `PKT_UNKNOWN_PROBE` in `tools/gate/fake_companion.py`. Deliberately not a type
-    /// the kernel handles — if a future build starts acting on 0x7F this
-    /// scenario must fail rather than quietly test nothing, and it will,
-    /// because the record would stop being written.
+    /// Deliberately not a type the kernel handles. If a build starts acting on 0x7F the record stops and this fails.
     const UNKNOWN_PKT_TYPE: u8 = 0x7F;
-    /// One flush-and-scan every half second for 60 s of wall time, measured on
-    /// the CLINT rather than in yields: how long a yield takes depends on what
-    /// else shares the hart. The scenario stops waiting at the verdict line.
+    /// Half-second polls on the CLINT, not yields. A yield's length depends on what else shares the hart.
     const ATTEMPTS: u32 = 120;
     const INTERVAL: u64 = azos_time::TIMER_FREQ / 2;
 
@@ -577,8 +366,7 @@ pub(crate) fn companion_lies_smoke_task(_arg: usize) {
         let dl = azos_time::now() + INTERVAL;
         azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
 
-        // Safety events are rare and the ring only spills when half full, so
-        // without this the record can sit in RAM for the whole scenario.
+        // The ring spills only when half full, so flush or the record sits in RAM.
         let _ = azos_behavior::logger::logger_flush();
 
         let (found, records) = find_safety_record_on_disk(
@@ -597,25 +385,13 @@ pub(crate) fn companion_lies_smoke_task(_arg: usize) {
                unknown-packet event for type {:#04x}", records, UNKNOWN_PKT_TYPE);
 }
 
-/// cap-deny-smoke: prove a capability refusal is RECORDED, not only refused.
-///
-/// `captest` writes through a gpio endpoint it holds read-only, on purpose,
-/// and its scenario asserts the refusal. The outcome proves the kernel
-/// refused; the thesis also requires a record, and nothing ever read that
-/// record back -- `SAFETY_CAP_DENIED_TYPED` was wired and host-tested and
-/// never observed on a disk. This polls the flight recorder for exactly that
-/// record: code `SAFETY_CAP_DENIED_TYPED`, action
-/// `CapKind::Endpoint.denial_code()` (a kernel-hosted interface refuses under
-/// the endpoint).
-///
-/// Polls rather than waiting on a marker: the kernel cannot see ring 3's
-/// console verdict, and the refusal lands whenever the autorun reaches it.
+/// Prove a capability refusal was recorded, not only refused.
+/// `SAFETY_CAP_DENIED_TYPED` on the flight recorder.
+/// Record code `SAFETY_CAP_DENIED_TYPED`, action `CapKind::Endpoint.denial_code()` (a kernel-hosted interface refuses under the endpoint).
+/// The kernel cannot see ring 3's verdict, so this polls until autorun reaches the refusal.
 #[cfg(feature = "cap-deny-smoke")]
 pub(crate) fn cap_deny_smoke_task(_arg: usize) {
-    /// One disk read every half second for 60 s of wall time, measured on the
-    /// CLINT rather than in yields: how long a yield takes depends on what else
-    /// shares the hart, and a slow ELF load must not run the probe out of time.
-    /// The scenario waits 120 s for the verdict.
+    /// Half-second reads on the CLINT, not yields. A slow ELF load must not run the probe out of time.
     const ATTEMPTS: u32 = 120;
     const INTERVAL: u64 = azos_time::TIMER_FREQ / 2;
     let endpoint = azos_abi::cap::CapKind::Endpoint.denial_code();

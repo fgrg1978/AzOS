@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# userspace-shell: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+userspace/services/{famtools,toolbox,coreutil,sh}/**	userspace-shell
+userspace/lib/coreutils/**	userspace-shell
+tests/host/{coreutils,sh,shell}-tests/**	userspace-shell
+tests/fuzz/sh-fuzz/**	userspace-shell
+tools/gate/rows/userspace-shell.{sh,tsv,d/**}	userspace-shell
+tools/lint/areas/userspace-shell/**	userspace-shell

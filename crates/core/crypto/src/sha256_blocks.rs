@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The riscv64 SHA-256 block functions (Zbb rotates, Zknh sigma
-//! instructions), the arch backends `sha256::select_riscv` installs over the
-//! portable `sha2::compress256`. Their template also builds, on any target,
-//! [`blocks_wide`]: the same arithmetic with portable rotates, so the host
-//! tests run it against the FIPS vectors.
+//! riscv64 SHA-256 blocks (Zbb rotates, Zknh sigmas) and portable [`blocks_wide`] for the host FIPS vectors.
 
-/// Round constants K[0..63].
 static K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,
     0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -29,47 +24,25 @@ static K: [u32; 64] = [
 /// Block size in bytes (512 bits).
 const BLOCK_SIZE: usize = 64;
 
-// ---------------------------------------------------------------------------
-// Compression function (FIPS 180-4 §6.2.2)
-// ---------------------------------------------------------------------------
-//
-// One template, `blocks_with`, instantiated per path (rv64 instructions a
-// block: Zbb 2,362, Zknh 1,463). What makes it fast:
-// - fully unrolled with constant indices: no round counter, no bounds or
-//   overflow checks;
-// - two passes a block (see `blocks_with`), so neither pass spills;
-// - the block loop runs inside the (target-feature) function, so the
-//   prologue is paid once per call;
-// - `maj` as `b ^ ((a ^ b) & (b ^ c))`, carrying this round's `a ^ b` as the
-//   next round's `b ^ c`; `ch` as `g ^ (e & (f ^ g))`: three ops each;
-// - word loads (a u64 at a time when 8-aligned, a u32 when 4-aligned);
-// - K read through an opaque pointer: one load, not a two-instruction
-//   immediate.
+// Compression function, FIPS 180-4 §6.2.2.
 
-/// How the four sigma functions are computed.
 const SIG_ROT: u8 = 0; // `rotate_right`: a native rotate (aarch64, x86, riscv64 Zbb)
-// arch-only: an optional riscv64 extension path (Zbb/Zknh), probed at boot;
-// every other ISA takes the portable code or the select_hook path
-// (aarch64 SHA2 CE, x86_64 SHA-NI).
+// arch-only: optional riscv64 Zbb/Zknh path, probed at boot. Other ISAs use portable code or select_hook.
 #[cfg(all(target_arch = "riscv64", not(feature = "no-bitmanip")))]
 const SIG_ZKNH: u8 = 2; // riscv64 Zknh: one instruction each
 
-/// The Zbb/Zknh word loads (u64 + byte swap when aligned) with portable
-/// rotates, for the host tests (install it with `select_hook`). Not an API.
+/// Zbb/Zknh word loads with portable rotates, for host tests via `select_hook`.
 #[doc(hidden)]
 pub fn blocks_wide(state: &mut [u32; 8], blocks: &[u8]) {
     blocks_with::<SIG_ROT>(state, blocks);
 }
 
-// arch-only: an optional riscv64 extension path (Zbb/Zknh), probed at boot;
-// every other ISA takes the portable code or the select_hook path
-// (aarch64 SHA2 CE, x86_64 SHA-NI).
+// arch-only: optional riscv64 Zbb/Zknh path, probed at boot. Other ISAs use portable code or select_hook.
 #[cfg(all(target_arch = "riscv64", not(feature = "no-bitmanip")))]
 pub(super) mod rv {
     use super::*;
 
-    /// The template compiled with Zbb: each `rotate_right` is one `roriw`
-    /// (rv64imac has no rotate), each aligned u64 swap one `rev8`.
+    /// Zbb: `rotate_right` is `roriw` (rv64imac has none) and an aligned u64 swap is `rev8`.
     #[target_feature(enable = "zbb")]
     pub(crate) unsafe fn blocks_zbb(state: &mut [u32; 8], blocks: &[u8]) {
         blocks_with::<SIG_ROT>(state, blocks)
@@ -86,10 +59,7 @@ pub(super) mod rv {
             #[inline(always)]
             pub(super) fn $name(x: u32) -> u32 {
                 let r: u32;
-                // SAFETY: a register-only Zknh instruction, reached only
-                // after `select_riscv` saw the extension declared. It reads
-                // bits 31:0 only, so `x` goes in as a 32-bit operand (no
-                // zero-extension: two instructions per call saved).
+                // SAFETY: register-only Zknh, reached only after `select_riscv` saw the extension. Bits 31:0 only, so `x` is a 32-bit operand (no zero-extension).
                 unsafe {
                     core::arch::asm!(".option push", ".option arch, +zknh", concat!($insn, " {0}, {1}"), ".option pop",
                         out(reg) r, in(reg) x, options(pure, nomem, nostack));
@@ -104,9 +74,7 @@ pub(super) mod rv {
     zknh_op!(sig1, "sha256sig1");
 }
 
-/// The sixteen big-endian message words of `block`. `align` is the
-/// block's address mod 8 (the same for every block of one call): 0 and 4
-/// take word loads, anything else four byte loads a word.
+/// Big-endian message words. `align` is the block address mod 8 for the whole call: 0 and 4 use word loads.
 #[inline(always)]
 fn load_words(block: &[u8; BLOCK_SIZE], align: usize) -> [u32; 16] {
     let mut w = [0u32; 16];
@@ -119,9 +87,7 @@ fn load_words(block: &[u8; BLOCK_SIZE], align: usize) -> [u32; 16] {
         be!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
         return w;
     }
-    // SAFETY (every read below): `align` says `block` starts 8-aligned (0)
-    // or 4-aligned (4), the read is of that width or narrower, and all 64
-    // bytes are in bounds.
+    // SAFETY: `align` 0 is 8-aligned and 4 is 4-aligned. Each read is that width or narrower, and all 64 bytes are in bounds.
     if align == 0 {
         let p = block.as_ptr() as *const u64;
         for i in 0..8 {
@@ -138,25 +104,17 @@ fn load_words(block: &[u8; BLOCK_SIZE], align: usize) -> [u32; 16] {
     w
 }
 
-/// Whole blocks into `state`; `blocks.len()` a multiple of 64 (a tail is
-/// ignored, as `chunks_exact` did).
-///
-/// Two passes a block. The message schedule runs first with its 16-word
-/// window in registers and stores `W[t] + K[t]` for all 64 rounds; the
-/// rounds then hold only the eight working variables and load one word
-/// each. A single interleaved pass needs ~30 live values, more than rv64
-/// has registers, and the spills cost more than the 64 stores and loads.
+/// Whole blocks into `state`. A tail shorter than 64 bytes is ignored.
+/// Two passes: the schedule stores `W[t] + K[t]`, then the rounds reload one word. One pass needs ~30 live values and spills on rv64.
 #[inline(always)]
 fn blocks_with<const SIG: u8>(state: &mut [u32; 8], blocks: &[u8]) {
     let align = blocks.as_ptr() as usize & 7;
     let (chunks, _) = blocks.as_chunks::<BLOCK_SIZE>();
     for block in chunks {
-        // Every word is written by the schedule below before it is read; no
-        // initialisation (a 256-byte memset a call).
+        // The schedule writes every word before a read, so skip the 256-byte zeroing.
         let mut wk = core::mem::MaybeUninit::<[u32; 64]>::uninit();
         let wp = wk.as_mut_ptr() as *mut u32;
-        // Opaque per block: otherwise the 64 loads are hoisted out of the
-        // block loop and spilled.
+        // Opaque per block, or the 64 K loads are hoisted out of the loop and spilled.
         let k: &[u32; 64] = core::hint::black_box(&K);
         let mut w = load_words(block, align);
         macro_rules! sched {
@@ -184,8 +142,7 @@ fn blocks_with<const SIG: u8>(state: &mut [u32; 8], blocks: &[u8]) {
         sched16!(16);
         sched16!(32);
         sched16!(48);
-        // The rounds below must load `wk` from memory, not take the stored
-        // values from registers (that would be the one-pass shape again).
+        // Rounds must reload `wk` from memory, or this is the one-pass shape again.
         barrier(wp);
         // SAFETY: the 64 steps above wrote all 64 words.
         let wk = unsafe { wk.assume_init_ref() };
@@ -233,16 +190,11 @@ fn blocks_with<const SIG: u8>(state: &mut [u32; 8], blocks: &[u8]) {
     }
 }
 
-/// Keeps a message-schedule word's computation in its step: an empty asm
-/// statement (no instruction) that the compiler must order. Without it the
-/// unrolled schedule is hoisted and interleaved freely, and the extra live
-/// words spill.
+/// Empty asm the compiler must order, so the unrolled schedule is not hoisted into extra spills.
 #[inline(always)]
 fn pin(x: &mut u32) {
-    // SAFETY (each arm): an empty template; it only claims to read and
-    // write `x`.
-    // arch-only: a codegen barrier (spills), not correctness: an ISA without
-    // an arm here computes the same hash.
+    // SAFETY: empty template on each arm. It only claims to read and write `x`.
+    // arch-only: codegen barrier against spills, not correctness. An ISA without an arm hashes the same.
     #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
     unsafe {
         core::arch::asm!("/* {0} */", inout(reg) *x, options(nomem, nostack, preserves_flags));
@@ -257,8 +209,7 @@ fn pin(x: &mut u32) {
     }
 }
 
-/// An empty asm statement that may read and write `*m`: the compiler must
-/// complete the stores to it before and reload it after.
+/// Empty asm: stores to `*m` finish before it is reloaded.
 #[inline(always)]
 fn barrier(m: *mut u32) {
     #[cfg(any(target_arch = "riscv32", target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64"))]
@@ -270,11 +221,8 @@ fn barrier(m: *mut u32) {
     let _ = core::hint::black_box(m);
 }
 
-// ---------------------------------------------------------------------------
-// SHA-256 sigma functions (FIPS 180-4 §4.1.2)
-// ---------------------------------------------------------------------------
+// SHA-256 sigma functions, FIPS 180-4 §4.1.2.
 
-/// Σ0 = ROTR2 ^ ROTR13 ^ ROTR22.
 #[inline(always)]
 fn sum0<const S: u8>(x: u32) -> u32 {
     // arch-only: riscv64 Zknh; S is never SIG_ZKNH elsewhere.
@@ -285,7 +233,6 @@ fn sum0<const S: u8>(x: u32) -> u32 {
     x.rotate_right(2) ^ x.rotate_right(13) ^ x.rotate_right(22)
 }
 
-/// Σ1 = ROTR6 ^ ROTR11 ^ ROTR25.
 #[inline(always)]
 fn sum1<const S: u8>(x: u32) -> u32 {
     // arch-only: riscv64 Zknh; S is never SIG_ZKNH elsewhere.
@@ -296,7 +243,6 @@ fn sum1<const S: u8>(x: u32) -> u32 {
     x.rotate_right(6) ^ x.rotate_right(11) ^ x.rotate_right(25)
 }
 
-/// σ0 = ROTR7 ^ ROTR18 ^ SHR3.
 #[inline(always)]
 fn sig0<const S: u8>(x: u32) -> u32 {
     // arch-only: riscv64 Zknh; S is never SIG_ZKNH elsewhere.
@@ -307,7 +253,6 @@ fn sig0<const S: u8>(x: u32) -> u32 {
     x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3)
 }
 
-/// σ1 = ROTR17 ^ ROTR19 ^ SHR10.
 #[inline(always)]
 fn sig1<const S: u8>(x: u32) -> u32 {
     // arch-only: riscv64 Zknh; S is never SIG_ZKNH elsewhere.

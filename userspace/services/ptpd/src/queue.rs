@@ -1,29 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The NIC queue the daemon's row may grant it (`nicq.eth<N>.0`, Kconfig
-//! `PTPD_NIC_QUEUE`): the two rings it makes, the attach that takes the queue
-//! from the kernel's stack (`azos_abi::nic_queue`), and the send and receive
-//! the Ethernet transport runs on.
-//!
-//! Every frame comes with the queue's stamp, read where the frame crossed the
-//! driver (or the NIC's own, where the driver reads it): the daemon's poll
-//! period no longer lands in the measurement, as it does over UDP. A send
-//! asks for its departure stamp; the kernel's kick sends the frame and puts
-//! the stamp on the receive ring before it returns, behind any frame that
-//! arrived meanwhile, which waits in [`Stash`] for the next drain.
+//! NIC queue the row may grant (`nicq.eth<N>.0`, Kconfig `PTPD_NIC_QUEUE`). The daemon builds two rings and attaches them, which takes the queue off the kernel stack (`azos_abi::nic_queue`). Ethernet send and receive run there.
+//! Each frame carries a stamp taken where it crossed the driver, or the NIC's own stamp when the driver reads that. The daemon's poll period stays out of the measurement. A send asks for a departure stamp. The kick transmits the frame and posts that stamp on the receive ring before it returns, behind any frame that arrived in between. Those frames wait in [`Stash`] until the next drain.
 
 use azos_abi::nic_queue::{self as nq, Desc};
 use azos_abi::syscall_nr::{SHM_CREATE_KIND_SHIFT, SHM_KIND_CONTIG};
 use azos_libsys as sys;
 use sys::{BytesProducer, Publish, RingSleep, RingStep, SpscBytes};
 
-/// The longest frame the daemon reads or sends: a PTP message and its
-/// Ethernet header (and a VLAN tag).
+/// Longest frame read or sent: a PTP message, its Ethernet header, and a VLAN tag.
 pub const FRAME_MAX: usize = crate::RX_MAX + crate::l2::HDR + 4;
-/// Frames held while a send waits for its stamp.
+/// Frames held while a send waits on its stamp.
 const STASH: usize = 4;
 
-/// Frames popped while a send looked for its stamp, oldest first.
+/// Frames popped while a send hunted for its stamp. Oldest first.
 struct Stash {
     frames: [[u8; FRAME_MAX]; STASH],
     lens: [usize; STASH],
@@ -37,7 +27,7 @@ impl Stash {
         Stash { frames: [[0; FRAME_MAX]; STASH], lens: [0; STASH], stamps: [0; STASH], head: 0, n: 0 }
     }
 
-    /// Keep a frame; dropped when full (the receive ring's own policy).
+    /// Hold the frame. A full stash drops it, same as the receive ring.
     fn put(&mut self, f: &[u8], stamp: u64) {
         if self.n == STASH {
             return;
@@ -63,46 +53,42 @@ impl Stash {
     }
 }
 
-/// One popped item of the receive ring.
 enum Item {
     Frame(usize, u64),
     Done(Desc, u64),
 }
 
-/// The attached queue.
 pub struct Queue {
     rings: sys::device::NicRings,
     rx: SpscBytes,
     tx: BytesProducer,
-    /// The interface's MAC: the source of every frame sent.
+    /// Interface MAC. Source of every frame sent.
     pub mac: [u8; 6],
     stash: Stash,
     slot: [u8; nq::SLOT_PAYLOAD],
 }
 
-/// Why the row's queue is not in use.
+/// Why the row's queue stays unused.
 pub enum Unused {
-    /// The row grants none.
+    /// The row grants no queue.
     NotGranted,
-    /// A ring region could not be made or mapped.
+    /// A ring region could not be created or mapped.
     NoMemory,
     /// The kernel refused the attach.
     Refused(sys::call_error::DeviceError),
 }
 
-/// The bytes of a ring region of `slots` frames.
 fn region_bytes(slots: u32) -> usize {
     nq::ring_bytes(slots).div_ceil(sys::PAGE_SIZE) * sys::PAGE_SIZE
 }
 
-/// A ring region of `bytes` bytes, read-write and contiguous.
+/// Read-write contiguous ring region, `bytes` long. The NIC queue requires both.
 fn region(bytes: usize) -> Option<sys::Cap<sys::targets::Shm>> {
     sys::mem::create((bytes / sys::PAGE_SIZE) as u64, sys::SHM_RW | SHM_KIND_CONTIG << SHM_CREATE_KIND_SHIFT).ok()
 }
 
 impl Queue {
-    /// The first interface whose queue 0 the row grants, attached on two rings
-    /// of `slots` frames.
+    /// Attach queue 0 on the first interface the row grants, using two rings of `slots` frames.
     pub fn open(slots: u32) -> Result<Queue, Unused> {
         let queue = (1..=azos_limits::NET_MAX_INTERFACES as u8)
             .find_map(|ifx| sys::device::nicq(nq::resource(ifx, 0)).ok())
@@ -114,8 +100,7 @@ impl Queue {
         Ok(Queue { rings, rx, tx, mac, stash: Stash::new(), slot: [0; nq::SLOT_PAYLOAD] })
     }
 
-    /// Pop one item of the receive ring into `out` (a frame) or its
-    /// descriptor (a completion); `None` when it is empty.
+    /// One receive-ring item. A frame is copied into `out`; a completion comes back as its descriptor. `None` if the ring is empty.
     fn pop(&mut self, out: &mut [u8]) -> Option<Item> {
         let (step, info) = self.rx.try_pop(&mut self.slot);
         if step == RingStep::Blocked {
@@ -132,8 +117,7 @@ impl Queue {
         Some(Item::Frame(k, info.acq_ns))
     }
 
-    /// Send `msg` in a frame to the PTP group; its departure stamp (ns of the
-    /// monotonic clock), or `None` when it did not leave.
+    /// Send `msg` to the PTP group. Departure stamp in monotonic ns, or `None` if the frame did not leave.
     pub fn send(&mut self, msg: &[u8]) -> Option<u64> {
         let mut item = [0u8; nq::DESC_BYTES + FRAME_MAX];
         item[..nq::DESC_BYTES].copy_from_slice(&Desc { kind: nq::DESC_TX, flags: nq::TX_STAMP, tx_seq: 0 }.encode());
@@ -145,8 +129,7 @@ impl Queue {
         if sys::device::nicq_kick(self.rings.queue()).is_err() {
             return None;
         }
-        // The kick answered our slot on the receive ring before it returned;
-        // what arrived meanwhile is ahead of it and is kept for the drain.
+        // Kick posts our completion on the receive ring before it returns. Frames that arrived meanwhile sit ahead of it; hold them for the drain.
         let mut f = [0u8; FRAME_MAX];
         loop {
             match self.pop(&mut f)? {
@@ -160,8 +143,7 @@ impl Queue {
         }
     }
 
-    /// The next frame that arrived, into `out`: its length and its arrival
-    /// stamp (ns of the monotonic clock).
+    /// Next arrived frame, written to `out`: length and arrival stamp (monotonic ns).
     pub fn recv(&mut self, out: &mut [u8]) -> Option<(usize, u64)> {
         if let Some(f) = self.stash.take(out) {
             return Some(f);
@@ -169,13 +151,13 @@ impl Queue {
         loop {
             match self.pop(out)? {
                 Item::Frame(k, stamp) => return Some((k, stamp)),
-                // A completion nobody waits for any more.
+                // A completion with no waiter left.
                 Item::Done(..) => {}
             }
         }
     }
 
-    /// Sleep until a frame arrives or `ms` pass.
+    /// Sleep until a frame is waiting, or `ms` milliseconds pass. A stashed frame returns at once.
     pub fn wait(&mut self, ms: u64) {
         if self.stash.n != 0 {
             return;

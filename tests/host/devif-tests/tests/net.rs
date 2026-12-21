@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Net` interface: its registry row, its op table, the bounded types it
-//! carries (a name, an address, the client's status) and the generated client
-//! and dispatcher over a mock stack.
+//! `Net`: registry row, ops, wire types, and the client over a mock stack.
 
 use azos_devif::net::{FAMILY_V4, FAMILY_V6, NAME_MAX, NAME_WORDS};
 use azos_devif::{
@@ -24,7 +22,6 @@ impl Transport for &Loop<'_> {
     }
 }
 
-/// A stack with one name and one status.
 struct Mock;
 
 impl Net for Mock {
@@ -46,8 +43,6 @@ impl Net for Mock {
     }
 }
 
-/// The row: key 22, after `vcpu`, the id "NET ", no resource spelling.
-///
 /// **Canary.** Move the key, or give the row a resource: red.
 #[test]
 fn the_net_row_is_registered_after_vcpu_and_names_no_resource() {
@@ -61,9 +56,6 @@ fn the_net_row_is_registered_after_vcpu_and_names_no_resource() {
     assert!(parse_target("net2").is_none());
 }
 
-/// Both ops can be retried (a lookup and a read of a counter change nothing),
-/// and a request fills the message exactly: header, family and length, the
-/// name's six words.
 #[test]
 fn the_ops_are_idempotent_and_the_request_fills_the_message() {
     for o in NetIdl::OPS.iter() {
@@ -75,8 +67,6 @@ fn the_ops_are_idempotent_and_the_request_fills_the_message() {
     assert_eq!(NetIdl::REP_WORDS_NTP_STATUS, 8, "status, outcome and the six words of NtpStatus");
 }
 
-/// A name of 1..=48 bytes is a query, and comes back byte for byte; a longer
-/// one, or none, is not.
 #[test]
 fn a_query_carries_a_name_of_up_to_forty_eight_bytes() {
     for len in [1usize, 7, 8, 9, 47, 48] {
@@ -88,14 +78,12 @@ fn a_query_carries_a_name_of_up_to_forty_eight_bytes() {
     }
     assert!(Query::new(FAMILY_V4, b"").is_none());
     assert!(Query::new(FAMILY_V4, &[b'a'; NAME_MAX + 1]).is_none());
-    // A length larger than the words hold is clamped when read, not trusted.
+    // A length past what the words hold is clamped on read, not trusted.
     let q = Query { family: FAMILY_V4, n: u32::MAX, w: [u64::MAX; NAME_WORDS] };
     let mut out = [0u8; NAME_MAX];
     assert_eq!(q.name(&mut out), NAME_MAX);
 }
 
-/// The family and the length share the first word of a query; nothing else
-/// is lost on the wire.
 #[test]
 fn a_query_round_trips_with_family_and_length_in_one_word() {
     let q = Query::new(FAMILY_V6, b"www.example.org").unwrap();
@@ -111,7 +99,6 @@ fn a_query_round_trips_with_family_and_length_in_one_word() {
     assert_eq!(Query::get(&mut r), q);
 }
 
-/// An address keeps its length and its bytes, network order.
 #[test]
 fn an_address_round_trips_for_both_families() {
     let v4 = Address::v4([10, 0, 2, 3]);
@@ -132,9 +119,6 @@ fn an_address_round_trips_for_both_families() {
     assert_eq!(Address::default().bytes(&mut b), 0, "no address says so");
 }
 
-/// Through the generated client and dispatcher: both families and the
-/// refusals come back as the mock gave them, and the status keeps its six
-/// fields.
 #[test]
 fn the_client_and_the_dispatcher_carry_both_ops() {
     let mock = RefCell::new(Mock);

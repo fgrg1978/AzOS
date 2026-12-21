@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 """Host tests of tools/sign/check_board_keys.py.  Run: python3 tests/host/gate-tools-tests/test_check_board_keys.py"""
 import ast
+import builtins
 import os
 import sys
 import unittest
@@ -21,8 +22,9 @@ class HelperPaths(unittest.TestCase):
 
     def test_no_unbound_names(self):
         """Every name a function reads is a parameter, local, global or builtin (the `here` rot)."""
-        tree = ast.parse(open(SRC, encoding="utf-8").read())
-        known = set(dir(__builtins__)) | {"__doc__", "__file__", "__name__"}
+        with open(SRC, encoding="utf-8") as src:
+            tree = ast.parse(src.read())
+        known = set(dir(builtins)) | {"__doc__", "__file__", "__name__"}
         for n in tree.body:
             if isinstance(n, (ast.FunctionDef, ast.ClassDef)):
                 known.add(n.name)

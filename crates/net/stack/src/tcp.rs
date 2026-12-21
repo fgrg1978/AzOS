@@ -9,6 +9,10 @@ use super::{ip, ipv6};
 pub use azos_limits::TCP_MAX_CONNS;
 use wcet_macro::wcet;
 
+#[path = "tcp/cookie.rs"]
+mod cookie;
+use cookie::{cookie_accept, cookie_synack};
+
 /// One end of a connection. The family is fixed at open. Only the pseudo-header, the frame, the MSS, and IPv4 ARP look at it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum IpAddr {
@@ -184,48 +188,45 @@ const SACK_MAX_BLOCKS_TS: usize = 3;
 /// Kconfig `TCP_TIMESTAMPS`: offer and accept the Timestamps option.
 const TCP_TIMESTAMPS: bool = azos_limits::TCP_TIMESTAMPS;
 
-/// ISN secret (RFC 6528). A key known from the binary makes every ISN predictable.
-/// `isn_secret_seed` XORs in the boot mtime. `isn_secret_from_pool` replaces it when a pool is installed.
-/// 32 bits through FNV-1a is a bijection, so one ISN minus the time term recovers a short key. 32 bytes is past the RFC's 128-bit floor.
-const ISN_SECRET_DEFAULT: [u8; 32] = [
-    // Non-zero so an unseeded board is not an all-zero key. The mtime seed covers the first four bytes. The pool overwrites the key.
-    0xA5, 0xF0, 0x3C, 0x7B, 0x91, 0xE2, 0x6D, 0x14,
-    0x58, 0xB3, 0x2A, 0xC7, 0xF1, 0x09, 0x84, 0xDE,
-    0x33, 0x7A, 0xC1, 0x5E, 0x9B, 0x02, 0x6F, 0xD8,
-    0x41, 0xBE, 0x77, 0x1C, 0xA9, 0x50, 0xE3, 0x8F,
-];
+const ISN_EMPTY: u8 = 0;
+const ISN_WEAK: u8 = 1;
+const ISN_SEEDED: u8 = 2;
 
-static ISN_SECRET: SpinLock<[u8; 32]> = SpinLock::new(ISN_SECRET_DEFAULT);
+static ISN_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(ISN_EMPTY);
+// The generation invalidates cookies made before the key changed.
+static ISN_SECRET: SpinLock<([u8; 32], u32)> = SpinLock::new(([0; 32], 0));
 
-/// Pool bytes, or the published default plus 32 bits of boot time. Enough for an ISN, not a key an off-path peer can verify.
-static ISN_SECRET_DRAWN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+fn isn_secret_from_pool(reinitialize: bool) -> bool {
+    use core::sync::atomic::Ordering::{Acquire, Release};
 
-/// Bumped on every draw: a cookie made under an earlier key fails its MAC.
-static ISN_SECRET_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-
-/// Replace the secret from `crate::net_random_fill`. `false`, and the secret unchanged, when nothing is seeded.
-fn isn_secret_from_pool() -> bool {
-    use core::sync::atomic::Ordering::{Release};
-    let mut s = [0u8; 32];
-    if !crate::net_random_fill(&mut s) {
-        return false;
+    let state = ISN_STATE.load(Acquire);
+    if !reinitialize && state == ISN_SEEDED {
+        return true;
     }
-    {
-        let mut k = ISN_SECRET.lock();
-        *k = s;
-        ISN_SECRET_GEN.fetch_add(1, Release);
-        ISN_SECRET_DRAWN.store(true, Release);
+    // Keep the first weak key stable across connections until a strong one is available.
+    if state != ISN_EMPTY && !crate::net_random_fill(&mut []) {
+        return state == ISN_SEEDED;
     }
-    true
+    let mut key = ISN_SECRET.lock();
+    let current = ISN_STATE.load(Acquire);
+    if current != state {
+        return current == ISN_SEEDED;
+    }
+    let mut bytes = [0; 32];
+    let seeded = crate::net_random_fill(&mut bytes);
+    if seeded || current == ISN_EMPTY {
+        *key = (bytes, key.1.wrapping_add(1));
+        ISN_STATE.store(if seeded { ISN_SEEDED } else { ISN_WEAK }, Release);
+    }
+    azos_crypto::ct::secure_zero(&mut bytes);
+    seeded || current == ISN_SEEDED
 }
 
-/// Pool-drawn, drawing now if the pool was seeded after `init`. The ring-3 feed lands after the network is up.
 fn isn_secret_ready() -> bool {
-    use core::sync::atomic::Ordering::Acquire;
-    #[cfg(feature = "tcp-isn-static-canary")]
-    { return ISN_SECRET_DRAWN.load(Acquire); }
-    #[cfg(not(feature = "tcp-isn-static-canary"))]
-    { ISN_SECRET_DRAWN.load(Acquire) || isn_secret_from_pool() }
+    if cfg!(feature = "tcp-isn-static-canary") {
+        return ISN_STATE.load(core::sync::atomic::Ordering::Acquire) == ISN_SEEDED;
+    }
+    isn_secret_from_pool(false)
 }
 
 /// Whether SYN cookies may be used: configured, and keyed by pool bytes.
@@ -235,31 +236,14 @@ fn cookies_allowed() -> bool {
 
 /// The key and its generation, read together.
 fn isn_key() -> ([u8; 32], u32) {
-    isn_secret_ready();
-    let k = ISN_SECRET.lock();
-    (*k, ISN_SECRET_GEN.load(core::sync::atomic::Ordering::Acquire))
+    *ISN_SECRET.lock()
 }
 
-/// Host tests: back to the state of a board whose pool was never seeded.
 #[doc(hidden)]
 pub fn reset_isn_secret() {
-    use core::sync::atomic::Ordering::Release;
-    let mut k = ISN_SECRET.lock();
-    *k = ISN_SECRET_DEFAULT;
-    ISN_SECRET_DRAWN.store(false, Release);
-}
-
-/// XOR `entropy` into the first four bytes (`net_init`). A later seed adds to an earlier one. The ephemeral cursor moves too, so a reboot does not redial a 4-tuple the peer may still hold.
-pub fn isn_secret_seed(entropy: u32) {
-    let eb = entropy.to_le_bytes();
-    {
-        let mut s = ISN_SECRET.lock();
-        for i in 0..4 {
-            s[i] ^= eb[i];
-        }
-    }
-    let mut t = TCP.lock();
-    t.eph_next ^= entropy;
+    let mut key = ISN_SECRET.lock();
+    key.0 = [0; 32];
+    ISN_STATE.store(ISN_EMPTY, core::sync::atomic::Ordering::Release);
 }
 
 /// Initial retransmission timeout, milliseconds (RFC 6298).
@@ -999,7 +983,7 @@ struct TcpLayer {
     our_ip:       [u8; 4],
     /// Slot `find_conn` matched last. A `TcpConn` is far larger than a cache line, and bursts share a 4-tuple. `TCP_MAX_CONNS` means none yet.
     last_matched: usize,
-    /// Next offset into the ephemeral range. Seeded from boot entropy by [`isn_secret_seed`].
+    /// Next offset into the ephemeral range. Drawn at interface initialization.
     eph_next:     u32,
 }
 
@@ -1023,26 +1007,19 @@ impl TcpLayer {
         }
     }
 
-    fn find_conn(&mut self, local_port: u16, remote_ip: &IpAddr, remote_port: u16) -> Option<usize> {
+    fn find_conn(&mut self, local_ip: &IpAddr, local_port: u16, remote_ip: &IpAddr, remote_port: u16) -> Option<usize> {
+        let matches = |c: &TcpConn| c.state != TcpState::Closed
+            && &c.local_ip == local_ip && c.local_port == local_port
+            && &c.remote_ip == remote_ip && c.remote_port == remote_port;
         if self.last_matched < TCP_MAX_CONNS {
             FIND_CONN_SLOT_TOUCHES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            let c = &self.conns[self.last_matched];
-            if c.state != TcpState::Closed
-                && c.local_port == local_port
-                && &c.remote_ip == remote_ip
-                && c.remote_port == remote_port
-            {
+            if matches(&self.conns[self.last_matched]) {
                 return Some(self.last_matched);
             }
         }
         for i in 0..self.conns.len() {
             FIND_CONN_SLOT_TOUCHES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            let c = &self.conns[i];
-            if c.state != TcpState::Closed
-                && c.local_port == local_port
-                && &c.remote_ip == remote_ip
-                && c.remote_port == remote_port
-            {
+            if matches(&self.conns[i]) {
                 self.last_matched = i;
                 return Some(i);
             }
@@ -1116,14 +1093,21 @@ impl TcpLayer {
         r.idx < self.conns.len() && r.gen.map_or(true, |g| self.conns[r.idx].gen == g)
     }
 
+    /// Slot `idx` if it still holds generation `gen` in `state`: what a timer pass read, released the lock over, and now writes back.
+    fn still(&mut self, idx: usize, gen: u32, state: TcpState) -> Option<&mut TcpConn> {
+        let c = &mut self.conns[idx];
+        (c.gen == gen && c.state == state).then_some(c)
+    }
+
     /// A free ephemeral port, or `None` when the range is taken. Any slot that is not `Closed` holds its port, `TimeWait` included.
     /// The cursor moves past every port handed out, so two connects never share a port (Linux `__inet_hash_connect`).
-    fn ephemeral_port(&mut self) -> Option<u16> {
+    fn ephemeral_port(&mut self, exclude: Option<u16>) -> Option<u16> {
         let span = EPHEMERAL_SPAN;
         for _ in 0..span {
             let p = EPHEMERAL_MIN.wrapping_add((self.eph_next % span) as u16);
             #[cfg(not(feature = "tcp-ephemeral-port-canary"))]
             { self.eph_next = self.eph_next.wrapping_add(1); }
+            if Some(p) == exclude { continue; }
             #[cfg(not(feature = "tcp-ephemeral-port-canary"))]
             if self.conns.iter().any(|c| c.state != TcpState::Closed && c.local_port == p) {
                 continue;
@@ -1298,167 +1282,6 @@ fn inbound_dropped(queue: bool, local: &IpAddr, remote: &IpAddr, lport: u16, rpo
 
 /// Kconfig `TCP_OUTBOUND_RESERVE`: free slots no inbound handshake may take.
 const OUTBOUND_RESERVE: usize = azos_limits::TCP_OUTBOUND_RESERVE as usize;
-
-/// A cookie's clock period: 64 s, Linux's. A cookie is valid in the period it
-/// was made and the next one, 64 to 128 s, a SYN-ACK retransmission budget
-/// with room to spare (`SYN_MAX_RETRIES` x `SYN_RETRY_INTERVAL_MS`).
-const COOKIE_PERIOD_TICKS: u64 = 64 * azos_time::TIMER_FREQ;
-
-/// The MSS a cookie can say, by its two-bit index: the common values, Linux's
-/// table with 1220 for the IPv6 minimum MTU. The peer's MSS is rounded down to
-/// one of them.
-const COOKIE_MSS: [u16; 4] = [536, 1220, 1440, 1460];
-
-/// Layout of a cookie, the ISS of our cookie SYN-ACK: 5 bits of the period
-/// counter, 2 of MSS index, 25 of keyed MAC over the 4-tuple, the peer's ISN,
-/// the counter and the index. A forged ACK passes with odds of 2^-25 a guess.
-const COOKIE_T_SHIFT: u32 = 27;
-const COOKIE_MSS_SHIFT: u32 = 25;
-const COOKIE_MAC_MASK: u32 = (1 << COOKIE_MSS_SHIFT) - 1;
-
-/// Without Timestamps a cookie carries only the MSS: the SYN-ACK offers
-/// nothing else, because nothing else would be remembered. With them, the
-/// low bits of our TSval (echoed back in the ACK's TSecr) carry the rest:
-/// bits 0-3 the peer's Window Scale shift (`COOKIE_NO_WSCALE`: none), bit 4
-/// SACK, bit 5 ECN (Linux's `cookie_init_timestamp`).
-const COOKIE_TS_BITS: u32 = 6;
-const COOKIE_TS_MASK: u32 = (1 << COOKIE_TS_BITS) - 1;
-const COOKIE_NO_WSCALE: u32 = 0xF;
-const COOKIE_TS_SACK: u32 = 1 << 4;
-const COOKIE_TS_ECN: u32 = 1 << 5;
-
-/// When the last cookie left, plus one; 0 while none has. A cookie ACK is
-/// checked only within two periods of it: a listener that is not under a
-/// flood does not hand out connections to whoever guesses a MAC.
-static COOKIE_SENT_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-/// The period counter at `now`.
-fn cookie_period(now: u64) -> u32 {
-    (now / COOKIE_PERIOD_TICKS) as u32
-}
-
-/// The 25-bit MAC of a cookie: HMAC-SHA256 under the ISN secret, over a label
-/// of its own (no cookie equals the HMAC of an ISN), the 4-tuple, the peer's
-/// ISN, the period counter and the MSS index.
-fn cookie_mac(local: &IpAddr, remote: &IpAddr, lport: u16, rport: u16,
-              peer_isn: u32, period: u32, mss_idx: u32) -> u32 {
-    let (secret, key_gen) = isn_key();
-    let mac = azos_crypto::hkdf::hmac_sha256(
-        &secret,
-        &[b"azos-tcp-syncookie", local.octets(), &lport.to_be_bytes(), remote.octets(),
-          &rport.to_be_bytes(), &peer_isn.to_be_bytes(), &period.to_be_bytes(),
-          &[mss_idx as u8], &key_gen.to_be_bytes()],
-    );
-    u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]) & COOKIE_MAC_MASK
-}
-
-/// The cookie for a SYN from `remote:rport` with ISN `peer_isn` that offered
-/// `mss`, made at `now`.
-fn cookie_make(local: &IpAddr, remote: &IpAddr, lport: u16, rport: u16,
-               peer_isn: u32, mss: u16, now: u64) -> u32 {
-    let idx = COOKIE_MSS.iter().rposition(|&m| m <= mss).unwrap_or(0) as u32;
-    let t = cookie_period(now);
-    ((t & 0x1F) << COOKIE_T_SHIFT) | (idx << COOKIE_MSS_SHIFT)
-        | cookie_mac(local, remote, lport, rport, peer_isn, t, idx)
-}
-
-/// The MSS a cookie (SEG.ACK - 1 of the third leg) carries, if it is one this
-/// listener made for this 4-tuple and this peer ISN (SEG.SEQ - 1) in the
-/// current period or the one before.
-fn cookie_check(local: &IpAddr, remote: &IpAddr, lport: u16, rport: u16,
-                peer_isn: u32, cookie: u32, now: u64) -> Option<u16> {
-    let idx = (cookie >> COOKIE_MSS_SHIFT) & 0x3;
-    let t = cookie_period(now);
-    [t, t.wrapping_sub(1)].into_iter()
-        .filter(|p| p & 0x1F == cookie >> COOKIE_T_SHIFT)
-        .any(|p| cookie_mac(local, remote, lport, rport, peer_isn, p, idx)
-             == cookie & COOKIE_MAC_MASK)
-        .then_some(COOKIE_MSS[idx as usize])
-}
-
-/// Answer a SYN to listening port `lport` with a cookie SYN-ACK: no slot is
-/// taken. What the SYN offered is kept only as far as the cookie can say it.
-fn cookie_synack(mac: &[u8; 6], local: &IpAddr, remote: &IpAddr, lport: u16, rport: u16,
-                 peer_isn: u32, flags: u8, opts: &SynOptions, now: u64) {
-    let iss = cookie_make(local, remote, lport, rport, peer_isn, opts.mss, now);
-    let ecn = TCP_ECN && flags & (TCP_ECE | TCP_CWR) == TCP_ECE | TCP_CWR;
-    let (offer, ece) = match (TCP_TIMESTAMPS, opts.ts) {
-        (true, Some(tsval)) => {
-            let bits = opts.wscale.map_or(COOKIE_NO_WSCALE, |s| s as u32)
-                | if opts.sack_ok { COOKIE_TS_SACK } else { 0 }
-                | if ecn { COOKIE_TS_ECN } else { 0 };
-            // Our clock with its low bits replaced, never ahead of it: the
-            // TSvals that follow on the connection must not go backwards.
-            let off = generate_isn(local, remote, lport, rport).1;
-            let now_ts = ts_clock(now).wrapping_add(off);
-            let mut ts = (now_ts & !COOKIE_TS_MASK) | bits;
-            if (ts.wrapping_sub(now_ts) as i32) > 0 { ts = ts.wrapping_sub(1 << COOKIE_TS_BITS); }
-            (SynOffer { wscale: opts.wscale.is_some(), sack: opts.sack_ok, ts: Some((ts, tsval)) }, ecn)
-        }
-        _ => (SynOffer { wscale: false, sack: false, ts: None }, false),
-    };
-    COOKIE_SENT_AT.store(now.wrapping_add(1), core::sync::atomic::Ordering::Relaxed);
-    let flags = TCP_SYN | TCP_ACK | if ece { TCP_ECE } else { 0 };
-    send_syn_segment(mac, local, remote, lport, rport, flags, iss, peer_isn.wrapping_add(1), offer);
-}
-
-/// The third leg of a cookie handshake, an ACK to a listening port that
-/// matches no connection: a connection, Established, when SEG.ACK - 1 is a
-/// cookie this listener made for the 4-tuple and SEG.SEQ - 1. Its slot index,
-/// or `None` (not a cookie, too old, no cookie sent lately, no free slot).
-fn cookie_accept(local: &IpAddr, remote: &IpAddr, lport: u16, rport: u16, seq: u32,
-                 ack_num: u32, peer_win: u16, ts: Option<(u32, u32)>, now: u64) -> Option<usize> {
-    use core::sync::atomic::Ordering::Relaxed;
-    let sent = COOKIE_SENT_AT.load(Relaxed);
-    if sent == 0 || now.wrapping_sub(sent.wrapping_sub(1)) >= 2 * COOKIE_PERIOD_TICKS {
-        return None;
-    }
-    let iss = ack_num.wrapping_sub(1);
-    let mss = cookie_check(local, remote, lport, rport, seq.wrapping_sub(1), iss, now)?;
-    let ts_off = generate_isn(local, remote, lport, rport).1;
-    let mut t = TCP.lock();
-    if t.accept_queue_full(lport) {
-        drop(t);
-        inbound_dropped(true, local, remote, lport, rport);
-        return None;
-    }
-    let Some(idx) = t.alloc_inbound() else {
-        drop(t);
-        inbound_dropped(false, local, remote, lport, rport);
-        return None;
-    };
-    let c = &mut t.conns[idx];
-    c.local_ip    = *local;
-    c.local_port  = lport;
-    c.remote_ip   = *remote;
-    c.remote_port = rport;
-    c.reset_conn_state();
-    c.set_iss(ack_num);
-    c.ack         = seq;
-    c.remote_mss  = mss;
-    c.ts_off      = ts_off;
-    // With Timestamps the ACK echoes the TSval whose low bits hold the rest.
-    if let (true, Some((tsval, tsecr))) = (TCP_TIMESTAMPS, ts) {
-        let bits = tsecr & COOKIE_TS_MASK;
-        c.ts_ok        = true;
-        c.ts_recent    = tsval;
-        c.ts_recent_at = now;
-        if bits & COOKIE_NO_WSCALE != COOKIE_NO_WSCALE {
-            c.wscale_ok  = true;
-            c.snd_wscale = ((bits & COOKIE_NO_WSCALE) as u8).min(TCP_WSCALE_MAX);
-            c.rcv_wscale = RCV_WSCALE;
-        }
-        c.sack_ok = bits & COOKIE_TS_SACK != 0;
-        c.ecn_ok  = TCP_ECN && bits & COOKIE_TS_ECN != 0;
-    }
-    c.state         = TcpState::Established;
-    // What our SYN-ACK advertised (unscaled), as on the stateful path.
-    c.rcv_adv       = c.ack.wrapping_add(TCP_WINDOW_SIZE as u32);
-    c.remote_window = (peer_win as u32) << c.snd_wscale;
-    c.ts_last_ack   = c.ack;
-    c.open_window();
-    Some(idx)
-}
 
 /// What a peer's SYN or SYN-ACK offered.
 #[derive(Clone, Copy)]
@@ -1645,8 +1468,11 @@ fn update_rtt(conn: &mut TcpConn, measured_ticks: u64) {
 
 /// Configure the TCP layer with our addresses.
 pub fn init(mac: [u8; 6], ip: [u8; 4]) {
-    isn_secret_from_pool();
+    isn_secret_from_pool(true);
+    let mut eph = [0; 4];
+    crate::net_random_fill(&mut eph);
     let mut t = TCP.lock();
+    t.eph_next = u32::from_le_bytes(eph);
     t.our_mac = mac;
     t.our_ip  = ip;
 }
@@ -1664,7 +1490,7 @@ pub(crate) fn port_in_use(port: u16) -> bool {
 
 /// Listen on `port`. Returns the slot index or -1. By slot: for this crate's
 /// host tests; everything else holds a [`TcpHandle`] ([`TcpHandle::listen`]).
-#[allow(dead_code)]
+#[allow(dead_code, reason = "only cfg(test) drives the slot-index listener")]
 pub(crate) fn listen(port: u16) -> i32 {
     listen_h(port, false).map_or(-1, |h| h.slot as i32)
 }
@@ -1698,7 +1524,7 @@ fn listen_h(port: u16, v6: bool) -> Option<TcpHandle> {
 /// Start a connection. The index, or -1. Not established until `Established`.
 /// -1 also when another slot holds the 4-tuple outside `TimeWait`. Does not block on ARP: a queued SYN can be retransmitted before it leaves. [`connect_with_yield`] resolves first.
 /// `src_port == 0` picks an ephemeral port under the same lock hold. -1 when the range is exhausted.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "only cfg(test) drives the slot-index connector")]
 pub(crate) fn connect<A: Into<IpAddr>>(dst_ip: A, dst_port: u16, src_port: u16) -> i32 {
     connect_h(dst_ip, dst_port, src_port).map_or(-1, |h| h.slot as i32)
 }
@@ -1717,13 +1543,15 @@ fn connect_h<A: Into<IpAddr>>(dst_ip: A, dst_port: u16, src_port: u16) -> Option
         }
     };
     let mac = t.our_mac;
-    let src_port = if src_port == 0 { t.ephemeral_port()? } else { src_port };
+    // A looped-back SYN with identical endpoints would complete a simultaneous open with itself.
+    let src_port = if src_port == 0 { t.ephemeral_port((ip == dst_ip).then_some(dst_port))? } else { src_port };
 
     // A live connection already holds this 4-tuple (RFC 793 §2.7, §3.9). A second slot would not be the one `find_conn` returns. TIME-WAIT is reclaimed below.
     for c in t.conns.iter() {
         if c.state != TcpState::Closed
             && c.state != TcpState::Listen
             && c.state != TcpState::TimeWait
+            && c.local_ip == ip
             && c.local_port == src_port
             && c.remote_ip == dst_ip
             && c.remote_port == dst_port
@@ -1736,6 +1564,7 @@ fn connect_h<A: Into<IpAddr>>(dst_ip: A, dst_port: u16, src_port: u16) -> Option
     let mut iss_floor: Option<u32> = None;
     for c in t.conns.iter_mut() {
         if c.state == TcpState::TimeWait
+            && c.local_ip == ip
             && c.local_port == src_port
             && c.remote_ip == dst_ip
             && c.remote_port == dst_port
@@ -1748,6 +1577,7 @@ fn connect_h<A: Into<IpAddr>>(dst_ip: A, dst_port: u16, src_port: u16) -> Option
 
     let idx = t.alloc()?;
     let h = t.handle(idx);
+    if cfg!(feature = "tcp-isn-draw-under-lock-canary") { isn_secret_ready(); }
     let (mut seq, ts_off) = generate_isn(&ip, &dst_ip, src_port, dst_port);
     if let Some(floor) = iss_floor {
         if !seq_lt(floor, seq) {
@@ -1764,10 +1594,10 @@ fn connect_h<A: Into<IpAddr>>(dst_ip: A, dst_port: u16, src_port: u16) -> Option
     t.conns[idx].set_iss(seq);
     t.conns[idx].ts_off = ts_off;
     let tsval = t.conns[idx].ts_val(azos_time::now());
-
+    // A SYN to our own address is answered before `send_syn_segment` returns, by code that takes this lock.
+    drop(t);
     send_syn_segment(&mac, &ip, &dst_ip, src_port, dst_port, ECN_SETUP_SYN, seq, 0,
                      SynOffer::all(tsval));
-    drop(t);
     // The SYN's retransmission needs `tcp_tick`, and this runs in the
     // caller's context, not the poller's: tell the poller.
     timer_kick();
@@ -1775,7 +1605,7 @@ fn connect_h<A: Into<IpAddr>>(dst_ip: A, dst_port: u16, src_port: u16) -> Option
 }
 
 /// [`connect`] after the peer's MAC is cached. A queued SYN can be retransmitted before it leaves. Falls back after [`CONNECT_ARP_BUDGET_US`].
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the slot-index connector is retained alongside the handle-based ARP retry API")]
 pub(crate) fn connect_with_yield<A: Into<IpAddr>, F: FnMut()>(
     dst_ip:   A,
     dst_port: u16,
@@ -1832,6 +1662,7 @@ fn resolve_peer_mac<F: FnMut()>(
     our_mac: &[u8; 6], our_ip: &[u8; 4], dst_ip: &[u8; 4],
     budget_us: u64, mut yield_fn: F,
 ) -> bool {
+    if ip::loopback_endpoint(our_mac, our_ip, dst_ip).is_some() { return true; }
     // Solicited and fresh only: an unsolicited entry would aim the SYN at a forger. Stale gets a unicast re-check (`ARP_REACHABLE_TICKS`).
     if crate::arp::lookup_solicited_verified(our_mac, our_ip, dst_ip).is_some() { return true; }
     // Arm before the request leaves, so the reply can wake this task.
@@ -2143,32 +1974,29 @@ pub(crate) fn abort(r: impl Into<Ref>) {
 /// FIN and move Established to FinWait1, or CloseWait to LastAck. True iff a FIN was sent. Other states stay for the caller.
 fn send_fin_and_advance(r: Ref) -> bool {
     let idx = r.idx;
-    let (mac, ip, state, seq, ack_val, dst_ip, src_port, dst_port, win, opts) = {
+    let (mac, ip, seq, ack_val, dst_ip, src_port, dst_port, win, opts) = {
         let mut t = TCP.lock();
         if !t.live(r) { return false; }
         let mac = t.our_mac;
         let c = &mut t.conns[idx];
+        // Loopback can acknowledge the FIN inside send_segment.
+        c.state = match c.state {
+            TcpState::Established => TcpState::FinWait1,
+            TcpState::CloseWait   => TcpState::LastAck,
+            _ => return false,
+        };
+        c.fin_seq = c.seq;
+        // Data in flight already has a timer. Its last ACK starts the FIN timer.
+        if c.flight() == 0 {
+            c.retx_time = azos_time::now();
+            c.retx_count = 0;
+        }
         let opts = c.seg_opts(azos_time::now(), false);
-        (mac, c.local_ip, c.state, c.seq, c.ack, c.remote_ip, c.local_port, c.remote_port,
+        (mac, c.local_ip, c.seq, c.ack, c.remote_ip, c.local_port, c.remote_port,
          c.advertise(), opts)
-    };
-    let next_state = match state {
-        TcpState::Established => TcpState::FinWait1,
-        TcpState::CloseWait   => TcpState::LastAck,
-        _ => return false,
     };
     send_segment(&mac, &ip, &dst_ip, src_port, dst_port, TCP_FIN | TCP_ACK | opts.flags, seq,
                  ack_val, &[], win, opts.get());
-    let mut t = TCP.lock();
-    // Freed under us while the FIN was in flight: the new owner keeps its state.
-    if !t.live(r) { return true; }
-    t.conns[idx].fin_seq = seq;
-    t.conns[idx].state   = next_state;
-    // Arm the retx timer only on an empty flight. While bytes remain those fields time the data. `process_ack` starts the FIN's when the last is acked.
-    if t.conns[idx].flight() == 0 {
-        t.conns[idx].retx_time  = azos_time::now();
-        t.conns[idx].retx_count = 0;
-    }
     true
 }
 
@@ -2185,7 +2013,7 @@ pub(crate) fn close(r: impl Into<Ref>) {
 }
 
 /// Accept on `local_port`. Slot index, or -1. Marks the slot so it is not accepted twice. Host tests use the slot. Everyone else holds a [`TcpHandle`].
-#[allow(dead_code)]
+#[allow(dead_code, reason = "only cfg(test) drives the slot-index acceptor")]
 pub(crate) fn accept(local_port: u16) -> i32 {
     accept_h(local_port, false).map_or(-1, |h| h.slot as i32)
 }
@@ -2343,14 +2171,15 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
     // RFC 7323 §3.2: (TSval, TSecr). Meaningful only if timestamps were negotiated.
     let ts_in     = parse_ts(&data[TCP_HDR_MIN..off]);
 
-    // Answer from our address. A broadcast `dst_ip` must not be the source of the reply.
+    // Answer from the address the segment was sent to when an interface owns it, else from the primary. A broadcast `dst_ip` is owned by none, so it is never the source of the reply.
+    let owned = match dst_ip { IpAddr::V4(d) => ip::iface_owning(d).is_some(), IpAddr::V6(_) => true };
     let (mac, ip) = {
         let t = TCP.lock();
-        (t.our_mac, if dst_ip.is_v6() { *dst_ip } else { IpAddr::V4(t.our_ip) })
+        (t.our_mac, if owned { *dst_ip } else { IpAddr::V4(t.our_ip) })
     };
     let now = azos_time::now();
 
-    let idx_opt = { TCP.lock().find_conn(dst_port, src_ip, src_port) };
+    let idx_opt = { TCP.lock().find_conn(&ip, dst_port, src_ip, src_port) };
 
     // Bare SYN for a listening 4-tuple in TIME-WAIT: the peer is reconnecting. RFC 1122 §4.2.2.13 takes it only past the old RCV.NXT. The TIME-WAIT arm answers only FINs.
     let idx_opt = match idx_opt {
@@ -2731,7 +2560,7 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
         if flags & TCP_RST != 0 { return; }
         if flags & TCP_ACK != 0 {
             // Cookie handshake, third leg (RFC 4987 §3.6): the slot is made now and this segment is its first.
-            if cookies_allowed() && flags & TCP_SYN == 0 && cookie_budget_allows(now)
+            if flags & TCP_SYN == 0 && cookies_allowed() && cookie_budget_allows(now)
                 && cookie_accept(&ip, src_ip, dst_port, src_port, seq, ack_num, peer_win,
                                  ts_in, now).is_some()
             {
@@ -2759,9 +2588,9 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                 }
                 n
             };
-            // Cookies when half-open slots or the table are full. The SYN-ACK is stateless. Never with the published default key: anyone could mint an accepted connection. Past the budget, reap instead. No HMAC, and a real peer is still heard.
-            if cookies_allowed()
-                && (half_open >= MAX_HALF_OPEN_PER_LISTENER || !TCP.lock().has_inbound_slot())
+            // Cookies when half-open slots or the table are full. The SYN-ACK is stateless. The key must come from a seeded pool. Past the budget, reap instead. No HMAC, and a real peer is still heard.
+            if (half_open >= MAX_HALF_OPEN_PER_LISTENER || !TCP.lock().has_inbound_slot())
+                && cookies_allowed()
                 && cookie_budget_allows(now)
             {
                 let peer_opts = parse_syn_options(data, off);
@@ -2798,6 +2627,7 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                 return;
             }
             if let Some(mut new_idx) = new_idx_opt {
+                isn_secret_ready();
                 let (our_seq, ts_off) = generate_isn(&ip, src_ip, dst_port, src_port);
                 let peer_opts = parse_syn_options(data, off);
                 // Echo only what the SYN offered (RFC 7323 §2.2). An option one side never offered is one the other cannot honour.
@@ -3722,19 +3552,19 @@ fn tcp_timers() {
     let mac = { let t = TCP.lock(); t.our_mac };
 
     for idx in 0..TCP_MAX_CONNS {
-        let (state, outstanding, retx_time, rto, retx_count, last_act, ka_probes,
+        let (gen, state, outstanding, retx_time, rto, last_act,
              conn_seq, ack_val, lp, rp, rip, lip, our_win,
-             remote_win, persist_time, persist_ticks, persist_probes) = {
+             remote_win, persist_time, persist_ticks) = {
             let t = TCP.lock();
             let c = &t.conns[idx];
-            (c.state, c.flight() != 0, c.retx_time, c.rto_ticks, c.retx_count,
-             c.last_activity, c.keepalive_probes,
+            (c.gen, c.state, c.flight() != 0, c.retx_time, c.rto_ticks,
+             c.last_activity,
              c.seq, c.ack, c.local_port, c.remote_port, c.remote_ip, c.local_ip,
              c.adv_window(),
-             c.remote_window, c.persist_time, c.persist_ticks, c.persist_probes)
+             c.remote_window, c.persist_time, c.persist_ticks)
         };
         // Taken only when a segment is sent. Building them records Last.ACK.sent (RFC 7323 §4.3).
-        let opts = || TCP.lock().conns[idx].seg_opts(now, false);
+        let opts = |c: &mut TcpConn| c.seg_opts(now, false);
 
         if state == TcpState::Closed || state == TcpState::Listen {
             continue;
@@ -3745,31 +3575,29 @@ fn tcp_timers() {
             let interval = SYN_RETRY_INTERVAL_MS * TICKS_PER_MS;
             if now.saturating_sub(retx_time) >= interval {
                 timer_fired(retx_time + interval, now);
-                if retx_count >= SYN_MAX_RETRIES {
-                    let mut t = TCP.lock();
-                    let c = &mut t.conns[idx];
-                    c.state        = TcpState::Closed;
-                    c.clear_send_queue();
-                    c.retx_count   = 0;
-                    c.was_accepted = false;
-                    continue;
-                }
                 // `conn_seq` is still the ISS. A SYN retry asks for no ECN. Options match the first send: dropping Window Scale would make the peer scale windows we read unscaled.
-                let (syn_flags, syn_ack, offer) = {
+                // The retry is counted before it leaves: the reply can be handled inside the send, and the handshake's window depends on the count (RFC 5681 §3.1).
+                let syn = {
                     let mut t = TCP.lock();
-                    let c = &mut t.conns[idx];
+                    let Some(c) = t.still(idx, gen, state) else { continue };
+                    if now.saturating_sub(c.retx_time) < interval { continue; }
+                    if c.retx_count >= SYN_MAX_RETRIES {
+                        c.state        = TcpState::Closed;
+                        c.clear_send_queue();
+                        c.retx_count   = 0;
+                        c.was_accepted = false;
+                        continue;
+                    }
+                    c.retx_count = c.retx_count.saturating_add(1);
+                    c.retx_time  = now;
                     if state == TcpState::SynSent {
                         (TCP_SYN, 0, SynOffer::all(c.ts_val(now)))
                     } else {
                         (c.synack_flags(), ack_val, c.synack_offer(now))
                     }
                 };
+                let (syn_flags, syn_ack, offer) = syn;
                 send_syn_segment(&mac, &lip, &rip, lp, rp, syn_flags, conn_seq, syn_ack, offer);
-
-                let mut t = TCP.lock();
-                let c = &mut t.conns[idx];
-                c.retx_count = c.retx_count.saturating_add(1);
-                c.retx_time  = now;
             }
             // Nothing below applies to a half-open connection.
             continue;
@@ -3780,10 +3608,10 @@ fn tcp_timers() {
         // FinWait2: the peer owes a FIN. Nothing of ours is left to retransmit. Our FIN was ACKed.
         if state == TcpState::FinWait2 {
             if now.saturating_sub(retx_time) >= FIN_WAIT2_TIMEOUT_MS * TICKS_PER_MS {
-                let mut t = TCP.lock();
-                let c = &mut t.conns[idx];
-                c.state = TcpState::Closed;
-                c.clear_send_queue();
+                if let Some(c) = TCP.lock().still(idx, gen, state) {
+                    c.state = TcpState::Closed;
+                    c.clear_send_queue();
+                }
             }
             continue;
         }
@@ -3792,22 +3620,24 @@ fn tcp_timers() {
         if (state == TcpState::FinWait1 || state == TcpState::LastAck) && !outstanding {
             let interval = SYN_RETRY_INTERVAL_MS * TICKS_PER_MS;
             if now.saturating_sub(retx_time) >= interval {
-                if retx_count >= SYN_MAX_RETRIES {
+                // Use `fin_seq`. It matches `seq` until SND.NXT moves over the FIN, which RFC 793 wants. Counted before it leaves, as the SYN retry.
+                let fin = {
                     let mut t = TCP.lock();
-                    let c = &mut t.conns[idx];
-                    c.state      = TcpState::Closed;
-                    c.clear_send_queue();
-                    c.retx_count = 0;
-                    continue;
-                }
-                // Use `fin_seq`. It matches `seq` until SND.NXT moves over the FIN, which RFC 793 wants.
-                let fin_seq = { TCP.lock().conns[idx].fin_seq };
-                let o = opts();
+                    let Some(c) = t.still(idx, gen, state) else { continue };
+                    if now.saturating_sub(c.retx_time) < interval || c.flight() != 0 { continue; }
+                    if c.retx_count >= SYN_MAX_RETRIES {
+                        c.state      = TcpState::Closed;
+                        c.clear_send_queue();
+                        c.retx_count = 0;
+                        continue;
+                    }
+                    c.retx_time  = now;
+                    c.retx_count = c.retx_count.saturating_add(1);
+                    (c.fin_seq, opts(c))
+                };
+                let (fin_seq, o) = fin;
                 send_segment(&mac, &lip, &rip, lp, rp, TCP_FIN | TCP_ACK | o.flags,
                              fin_seq, ack_val, &[], our_win, o.get());
-                let mut t = TCP.lock();
-                t.conns[idx].retx_time  = now;
-                t.conns[idx].retx_count = t.conns[idx].retx_count.saturating_add(1);
             }
             continue;
         }
@@ -3824,57 +3654,60 @@ fn tcp_timers() {
             let started = if persist_time == 0 { now } else { persist_time };
 
             if persist_time == 0 {
-                let mut t = TCP.lock();
-                t.conns[idx].persist_time  = now;
-                t.conns[idx].persist_ticks = interval;
-            } else if now.saturating_sub(started) >= interval {
-                // Checked before sending. The peer has had PERSIST_MAX_UNANSWERED chances. One more probe into silence buys nothing.
-                if persist_probes >= PERSIST_MAX_UNANSWERED {
-                    let mut t = TCP.lock();
-                    t.conns[idx].state          = TcpState::Closed;
-                    t.conns[idx].clear_send_queue();
-                    t.conns[idx].persist_time   = 0;
-                    t.conns[idx].persist_ticks  = 0;
-                    t.conns[idx].persist_probes = 0;
-                    continue;
+                if let Some(c) = TCP.lock().still(idx, gen, state) {
+                    c.persist_time  = now;
+                    c.persist_ticks = interval;
                 }
-                let seq_val = { TCP.lock().conns[idx].seq.wrapping_sub(1) };
-                let o = opts();
+            } else if now.saturating_sub(started) >= interval {
+                let probe = {
+                    let mut t = TCP.lock();
+                    let Some(c) = t.still(idx, gen, state) else { continue };
+                    // Checked before sending. The peer has had PERSIST_MAX_UNANSWERED chances. One more probe into silence buys nothing.
+                    if c.remote_window != 0 || c.persist_time != persist_time { continue; }
+                    if c.persist_probes >= PERSIST_MAX_UNANSWERED {
+                        c.state          = TcpState::Closed;
+                        c.clear_send_queue();
+                        c.persist_time   = 0;
+                        c.persist_ticks  = 0;
+                        c.persist_probes = 0;
+                        continue;
+                    }
+                    c.persist_time   = now;
+                    c.persist_ticks  = (interval * 2).min(PERSIST_MAX_MS * TICKS_PER_MS);
+                    c.persist_probes = c.persist_probes.saturating_add(1);
+                    (c.seq.wrapping_sub(1), opts(c))
+                };
+                let (seq_val, o) = probe;
                 send_segment_with_window(&mac, &lip, &rip, lp, rp, TCP_ACK | o.flags,
                                          seq_val, ack_val, &[],
                                          our_win, o.get(), 0);
-                let mut t = TCP.lock();
-                t.conns[idx].persist_time  = now;
-                t.conns[idx].persist_ticks =
-                    (interval * 2).min(PERSIST_MAX_MS * TICKS_PER_MS);
-                t.conns[idx].persist_probes =
-                    t.conns[idx].persist_probes.saturating_add(1);
             }
             continue;
         }
 
         // Window reopened. Clear persist before the retransmission timer, which continues. A stall's backoff must not survive into the next close.
         if persist_ticks != 0 && remote_win != 0 {
-            let mut t = TCP.lock();
-            t.conns[idx].persist_time   = 0;
-            t.conns[idx].persist_ticks  = 0;
-            t.conns[idx].persist_probes = 0;
+            if let Some(c) = TCP.lock().still(idx, gen, state) {
+                c.persist_time   = 0;
+                c.persist_ticks  = 0;
+                c.persist_probes = 0;
+            }
         }
 
         // Retransmission timer (RFC 6298 §5.4 to §5.6). Also FinWait1 and LastAck while data is in flight.
         if outstanding && now.saturating_sub(retx_time) >= rto {
             timer_fired(retx_time + rto, now);
-            if retx_count >= RETX_MAX_ATTEMPTS {
-                let mut t = TCP.lock();
-                t.conns[idx].state = TcpState::Closed;
-                t.conns[idx].clear_send_queue();
-                continue;
-            }
-
             let mut retx_copy = [0u8; TCP_MSS];
-            let (retx_seq, retx_len) = {
+            let (retx_seq, retx_len, o) = {
                 let mut t = TCP.lock();
-                let c = &mut t.conns[idx];
+                let Some(c) = t.still(idx, gen, state) else { continue };
+                // An ACK since the look above can have emptied the flight or restarted the timer.
+                if c.flight() == 0 || now.saturating_sub(c.retx_time) < c.rto_ticks { continue; }
+                if c.retx_count >= RETX_MAX_ATTEMPTS {
+                    c.state = TcpState::Closed;
+                    c.clear_send_queue();
+                    continue;
+                }
                 // The PMTU_BLACKHOLE_RTOS-th timeout in a row, of a resend one full SMSS long, halves the path MSS before this resend is cut. Every segment leaves with DF set, so a silent drop would otherwise time out the same segment until the connection dies.
                 if c.retx_count.saturating_add(1) >= PMTU_BLACKHOLE_RTOS
                     && c.flight() >= c.smss()
@@ -3909,11 +3742,10 @@ fn tcp_timers() {
                 c.retx_count = c.retx_count.saturating_add(1);
                 c.retx_time  = now;
                 c.rto_ticks  = c.rto_ticks.saturating_mul(2).min(RTO_MAX_MS * TICKS_PER_MS);
-                (c.snd_una, len)
+                (c.snd_una, len, opts(c))
             };
 
             // Live window, as in `send_data`. Not-ECT: a retransmission is never marked (RFC 3168 §6.1.5).
-            let o = opts();
             send_segment_with_window(&mac, &lip, &rip, lp, rp,
                          TCP_ACK | o.flags, retx_seq, ack_val, &retx_copy[..retx_len],
                          our_win, o.get(), 0);
@@ -3921,12 +3753,12 @@ fn tcp_timers() {
         }
 
         if state == TcpState::TimeWait {
-            let tw_start = { TCP.lock().conns[idx].time_wait_start };
-            let tw_duration = TIME_WAIT_MS * TICKS_PER_MS;
-            if now.saturating_sub(tw_start) >= tw_duration {
-                let mut t = TCP.lock();
-                t.conns[idx].state = TcpState::Closed;
-                t.conns[idx].clear_send_queue();
+            let mut t = TCP.lock();
+            if let Some(c) = t.still(idx, gen, state) {
+                if now.saturating_sub(c.time_wait_start) >= TIME_WAIT_MS * TICKS_PER_MS {
+                    c.state = TcpState::Closed;
+                    c.clear_send_queue();
+                }
             }
             continue;
         }
@@ -3935,25 +3767,23 @@ fn tcp_timers() {
         if (state == TcpState::Established || state == TcpState::CloseWait) && !outstanding {
             if now.saturating_sub(last_act) >= KEEPALIVE_INTERVAL_TICKS {
                 timer_fired(last_act + KEEPALIVE_INTERVAL_TICKS, now);
-                if ka_probes >= KEEPALIVE_MAX_PROBES {
-                    let mut t = TCP.lock();
-                    t.conns[idx].state = TcpState::Closed;
-                    t.conns[idx].clear_send_queue();
-                    continue;
-                }
-
                 // Keep-alive: ACK with seq = snd.nxt - 1.
-                let seq_val = {
-                    let t = TCP.lock();
-                    t.conns[idx].seq.wrapping_sub(1)
+                let probe = {
+                    let mut t = TCP.lock();
+                    let Some(c) = t.still(idx, gen, state) else { continue };
+                    if c.flight() != 0 || now.saturating_sub(c.last_activity) < KEEPALIVE_INTERVAL_TICKS { continue; }
+                    if c.keepalive_probes >= KEEPALIVE_MAX_PROBES {
+                        c.state = TcpState::Closed;
+                        c.clear_send_queue();
+                        continue;
+                    }
+                    c.keepalive_probes = c.keepalive_probes.saturating_add(1);
+                    c.last_activity    = now;
+                    (c.seq.wrapping_sub(1), opts(c))
                 };
-                let o = opts();
+                let (seq_val, o) = probe;
                 send_segment(&mac, &lip, &rip, lp, rp, TCP_ACK | o.flags, seq_val, ack_val, &[],
                              our_win, o.get());
-
-                let mut t = TCP.lock();
-                t.conns[idx].keepalive_probes = t.conns[idx].keepalive_probes.saturating_add(1);
-                t.conns[idx].last_activity    = now;
             }
         }
     }
@@ -4379,8 +4209,8 @@ pub fn icmp_frag_needed(msg: &[u8], our_ip: &[u8; 4]) {
 
     let (mac, ip_addr, idx) = {
         let mut t = TCP.lock();
-        let (mac, ip_addr) = (t.our_mac, IpAddr::V4(t.our_ip));
-        let idx = match t.find_conn(local_port, &IpAddr::V4(remote_ip), remote_port) {
+        let (mac, ip_addr) = (t.our_mac, IpAddr::V4(*our_ip));
+        let idx = match t.find_conn(&ip_addr, local_port, &IpAddr::V4(remote_ip), remote_port) {
             Some(i) => i,
             None => {
                 s.foreign.fetch_add(1, Relaxed);

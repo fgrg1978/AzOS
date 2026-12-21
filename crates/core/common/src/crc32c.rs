@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! CRC-32C (Castagnoli, reflected, polynomial 0x82F63B78). azvol blocks and
-//! ext4 `metadata_csum` both use it. `pstore.rs` and the partition parser
-//! carry IEEE CRC-32 instead. Castagnoli is the polynomial with a hardware
-//! instruction on all three ISAs (SSE4.2 `crc32`, ARMv8 `crc32c*`, Zbc on
-//! RISC-V), so the mount path can swap this table for the instruction without
-//! a format change.
+//! ext4 `metadata_csum` use it. `pstore.rs` and the partition parser use IEEE
+//! CRC-32. Castagnoli has a hardware instruction on all three ISAs (SSE4.2
+//! `crc32`, ARMv8 `crc32c*`, Zbc), so the mount path can swap this table for
+//! the instruction without a format change.
 //!
 //! The table is 1 KiB of `.rodata`, built at compile time. Every block read
-//! pays for this checksum, so a bitwise loop is the wrong trade. The boot-time
-//! IEEE copies can stay bitwise. They run once.
+//! pays for this checksum, so a bitwise loop is the wrong trade. The IEEE
+//! copies run once at boot and can stay bitwise.
 
 const fn make_table() -> [u32; 256] {
     let mut t = [0u32; 256];
@@ -38,7 +37,7 @@ pub fn crc32c_update(crc: u32, data: &[u8]) -> u32 {
     !c
 }
 
-/// CRC-32C of `data`. `crc32c(b"123456789") == 0xE3069283`.
+/// Check value: `crc32c(b"123456789") == 0xE3069283`.
 pub fn crc32c(data: &[u8]) -> u32 {
     crc32c_update(0, data)
 }

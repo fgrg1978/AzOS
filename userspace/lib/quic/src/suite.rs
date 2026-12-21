@@ -165,8 +165,6 @@ use aes_gcm::KeyInit;
 
 /// Provider TLS 1.3 suite with `alg` as its QUIC protection. Leaked, so it lives for the whole program, like the provider's own.
 fn with_quic(suite: SupportedCipherSuite, alg: &'static dyn quic::Algorithm) -> SupportedCipherSuite {
-    // Only a build that also enables rustls' tls12 feature has the other variant.
-    #[allow(irrefutable_let_patterns)]
     let SupportedCipherSuite::Tls13(base) = suite else { unreachable!("the TLS 1.3 constants of the provider") };
     SupportedCipherSuite::Tls13(Box::leak(Box::new(Tls13CipherSuite {
         common: CipherSuiteCommon {
@@ -188,13 +186,8 @@ fn suites() -> (SupportedCipherSuite, SupportedCipherSuite) {
     )
 }
 
-/// The provider's own loader tries RSA first. `azos_tls::NoRsaKeys` does not, which is what `deny.toml`'s RUSTSEC-2023-0071 exception relies on.
-/// The `canary-rsa-keys` build keeps the provider's loader.
 fn build(cipher_suites: Vec<SupportedCipherSuite>) -> Arc<CryptoProvider> {
-    let p = CryptoProvider { cipher_suites, ..rustls_rustcrypto::provider() };
-    #[cfg(not(feature = "canary-rsa-keys"))]
-    let p = CryptoProvider { key_provider: &azos_tls::NoRsaKeys, ..p };
-    Arc::new(p)
+    Arc::new(CryptoProvider { cipher_suites, ..azos_tls::provider().as_ref().clone() })
 }
 
 /// ChaCha20-Poly1305 first on riscv64, whose baseline has no AES instructions (bitsliced AES is several times slower than ChaCha20 in software).

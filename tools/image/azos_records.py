@@ -14,7 +14,7 @@ record, the topology counter floor) one sector each, in TAIL_SECTORS sectors
                              `GPT_RECORDS_GUID`)
 
 A GPT laid out to its end keeps its backup table where the tail would be, so
-the provisioning tools (`link_key_provision.py`, `seed_provision.py`,
+the provisioning tools (`companion_pin_provision.py`, `seed_provision.py`,
 `device_provision.py`) ask `records_start` instead of computing the tail: a
 GPT image without a records partition is refused rather than having its
 backup header overwritten.

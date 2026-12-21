@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Paths of the lints of this area (tools/lint/lint_select.py): label, TAB, globs.
+gate image cache	tools/gate/** tools/build/** @k2c
+gate rows manifest	*
+gate driver generated	@gaterows @mutate tools/lint/lint_select.py tools/lint/lint_touched.sh tools/gate/ci_check.sh tools/gate/gate_tier.sh tools/lint/areas/*/gate_lints.sh tools/gate/ci/** tools/gate/gen_driver.py tools/gate/ci_split.py tools/gate/ci_shell.py tools/gate/driver_equiv.py tools/gate/row_layout.py tools/gate/rows/*.sh
+console judge lint	tools/gate/** @kconfig @defconfigs @gaterows
+skip allowlist lint	tools/gate/**
+executed-rows ledger lint	tools/gate/** tools/lib/azos_tools.py @gaterows @k2c
+ci split	tools/gate/ci_split.py tools/gate/ci_shell.py tools/gate/ci/SPLIT.md tests/host/gate-tools-tests/test_ci_split.py tools/gate/gen_driver.py tools/gate/ci/ci_check.sh.in tools/gate/ci/*.sh tools/gate/ci/area/*.sh tools/gate/rows/*.sh tools/gate/rows/*.d/*.sh @gaterows

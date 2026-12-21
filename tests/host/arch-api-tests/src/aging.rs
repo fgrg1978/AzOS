@@ -10,7 +10,7 @@ const PAGE: usize = 4096;
 const L1_SPAN: usize = 2 << 20;
 
 #[repr(align(4096))]
-#[allow(dead_code)] // owns the table memory, which is read through raw addresses
+#[expect(dead_code, reason = "the fixture owns the page accessed through its table address")]
 struct Page([AtomicU64; 512]);
 
 /// A table's physical address is its host address; `table_word` dereferences it.

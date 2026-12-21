@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Seccomp whitelist and the creation-time parameters. No reference to the TCB.
 
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8};
+use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+
 /// Maximum number of allowed syscalls per process. [`Self::allow`] drops entries past the bound in silence, and a dropped allow leaves the syscall denied.
 pub const SYSCALL_FILTER_MAX: usize = azos_limits::SYSCALL_FILTER_MAX;
 
@@ -15,6 +18,7 @@ const _: () = assert!(SYSCALL_FILTER_BITMAP_BITS % 32 == 0, "the bitmap is whole
 /// `allowed` is the list. `bits` is the same set, and the dispatcher reads that. [`Self::allow`] writes both in one step. Exec replaces the address space and leaves this field. Fork copies the whole struct.
 #[repr(C)]
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct SyscallFilter {
     pub enabled: bool,
     pub allowed: [u16; SYSCALL_FILTER_MAX],
@@ -76,6 +80,123 @@ pub enum FilterVerdict {
     Deny,
     /// Filter word 0: a non-native personality, or a foreign-mode trap to reflect. Only `scheduler::current_syscall_verdict` returns it, and only with `PERSONALITY_LINUX` or `PERSONALITY_FOREIGN`. [`SyscallFilter::verdict_for`] never does.
     Personality,
+}
+
+/// Full copies use the slot lock. A forced stop can tighten a running task's filter during an in-place verdict.
+#[repr(C)]
+pub struct SlotFilter {
+    enabled: AtomicBool,
+    allowed: [AtomicU16; SYSCALL_FILTER_MAX],
+    count: AtomicU8,
+    audit: AtomicBool,
+    bits: [AtomicU32; BITMAP_WORDS],
+    ifaces: AtomicU32,
+    ops: [AtomicU16; FILTER_OP_KINDS],
+}
+
+const _: () = assert!(core::mem::size_of::<SlotFilter>() == SYSCALL_FILTER_SIZE);
+
+impl SlotFilter {
+    #[cfg(test)]
+    pub(crate) const fn disabled() -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            allowed: [const { AtomicU16::new(0) }; SYSCALL_FILTER_MAX],
+            count: AtomicU8::new(0),
+            audit: AtomicBool::new(false),
+            bits: [const { AtomicU32::new(0) }; BITMAP_WORDS],
+            ifaces: AtomicU32::new(0),
+            ops: [const { AtomicU16::new(0) }; FILTER_OP_KINDS],
+        }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled.load(Acquire)
+    }
+
+    pub(crate) fn snapshot(&self) -> SyscallFilter {
+        SyscallFilter {
+            enabled: self.enabled(),
+            allowed: core::array::from_fn(|i| self.allowed[i].load(Relaxed)),
+            count: self.count.load(Relaxed),
+            audit: self.audit.load(Relaxed),
+            bits: core::array::from_fn(|i| self.bits[i].load(Relaxed)),
+            ifaces: self.ifaces.load(Relaxed),
+            ops: core::array::from_fn(|i| self.ops[i].load(Relaxed)),
+        }
+    }
+
+    pub(crate) fn store(&self, f: &SyscallFilter) {
+        for (dst, &src) in self.allowed.iter().zip(&f.allowed) {
+            dst.store(src, Relaxed);
+        }
+        for (dst, &src) in self.bits.iter().zip(&f.bits) {
+            dst.store(src, Relaxed);
+        }
+        for (dst, &src) in self.ops.iter().zip(&f.ops) {
+            dst.store(src, Relaxed);
+        }
+        self.count.store(f.count, Relaxed);
+        self.audit.store(f.audit, Relaxed);
+        self.ifaces.store(f.ifaces, Relaxed);
+        self.enabled.store(f.enabled, Release);
+    }
+
+    pub(crate) fn force_stop(&self) {
+        self.count.store(0, Relaxed);
+        self.audit.store(false, Relaxed);
+        for word in &self.bits {
+            word.store(0, Relaxed);
+        }
+        self.enabled.store(true, Release);
+    }
+
+    #[inline]
+    pub(crate) fn verdict_for(&self, num: u64) -> FilterVerdict {
+        if !self.enabled() {
+            return FilterVerdict::Allow;
+        }
+        let listed = if num < SYSCALL_FILTER_BITMAP_BITS as u64 {
+            self.bits[num as usize / 32].load(Relaxed) & (1 << (num & 31)) != 0
+        } else if num > u16::MAX as u64 {
+            return FilterVerdict::Deny;
+        } else {
+            let n = usize::from(self.count.load(Relaxed)).min(SYSCALL_FILTER_MAX);
+            self.allowed[..n].iter().any(|a| u64::from(a.load(Relaxed)) == num)
+        };
+        self.verdict(listed)
+    }
+
+    #[inline]
+    pub(crate) fn iface_verdict(&self, key: u16) -> FilterVerdict {
+        if !self.enabled() {
+            return FilterVerdict::Allow;
+        }
+        if key >= FILTER_IFACE_KEYS {
+            return FilterVerdict::Deny;
+        }
+        self.verdict(self.ifaces.load(Relaxed) & (1 << key) != 0)
+    }
+
+    #[inline]
+    pub(crate) fn op_verdict(&self, kind: u8, class: u8) -> FilterVerdict {
+        if !self.enabled() {
+            return FilterVerdict::Allow;
+        }
+        let listed = self.ops.get(kind as usize).is_some_and(|w| w.load(Relaxed) & (1 << (class & 15)) != 0);
+        self.verdict(listed)
+    }
+
+    #[inline]
+    fn verdict(&self, listed: bool) -> FilterVerdict {
+        if listed {
+            FilterVerdict::Allow
+        } else if self.audit.load(Relaxed) {
+            FilterVerdict::Audit
+        } else {
+            FilterVerdict::Deny
+        }
+    }
 }
 
 impl SyscallFilter {
@@ -228,7 +349,7 @@ pub struct TaskInit {
     pub class_raw: Option<u8>,
     /// `0` for none. Set under the same `POOL_LOCK`, after `exit_note::admits`.
     pub parent: u32,
-    /// A spawned child is switched to in `fork_child_entry` before its hand-off is published.
+    /// The ABI to install before first dispatch.
     pub abi: u8,
     /// `0` unless the task is a thread and shares its creator's.
     #[cfg(feature = "personality-state")]

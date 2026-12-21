@@ -1,14 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! TIS over SPI (TCG PTP, SPI hardware protocol).
-//!
-//! A transaction is a 4-byte header (bit 7 of the first byte: 1 = read; bits
-//! 5:0: length - 1, at most 64 bytes; then the 24-bit address
-//! `0xD40000 | locality << 12 | reg`), an optional wait state in which the
-//! TPM answers `0x00` on the last header byte and then `0x00` bytes until one
-//! has bit 0 set, and the data. Chip select stays asserted from the header to
-//! the end of the data, so a transaction holds it (`hold_cs`) on the
-//! [`SpiCall`] the host binds to the chip select.
+//! TIS over SPI (TCG PTP, SPI hardware protocol). A transaction is a 4-byte header (bit 7 of the first byte: 1 = read, bits 5:0: length - 1, at most 64 bytes, then the 24-bit address `0xD40000 | locality << 12 | reg`), an optional wait state, and the data.
+//! In the wait the TPM answers `0x00` on the last header byte and then `0x00` bytes until one has bit 0 set. Chip select stays asserted from the header to the end of the data, so a transaction holds it (`hold_cs`) on the [`SpiCall`] the host binds to the chip select.
 
 use crate::tis::{TisRegs, REG_DATA_FIFO};
 use crate::BusError;
@@ -25,16 +18,11 @@ const ADDR_HI: u8 = 0xD4;
 /// Why a `tcg,tpm_tis-spi` node is not probed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotProbed {
-    /// The board's SPI master has no driver: a byte sent there would reach
-    /// a window nothing maps, or another controller's registers.
+    /// The board's SPI master has no driver: a byte sent there would reach a window nothing maps, or another controller's registers.
     NoController,
-    /// The controller has no such chip select.
     NoChipSelect,
 }
 
-/// Whether the host probes a TPM on a SPI chip select: only behind a driven
-/// controller (`controller_driven`), and only on a chip select it has
-/// (`cs_exists`, not asked otherwise).
 pub fn may_probe(controller_driven: bool, cs_exists: impl FnOnce() -> bool) -> Result<(), NotProbed> {
     if !controller_driven && !cfg!(feature = "canary-spi-gate") {
         return Err(NotProbed::NoController);
@@ -58,7 +46,7 @@ impl<S: SpiCall> SpiTis<S> {
         self.spi
     }
 
-    /// One transaction of `len` (1..=64) bytes. `data` is `Some` for a write.
+    /// One transaction of `len` (1..=64) bytes.
     fn transaction(
         &mut self, locality: u8, reg: u16, read: Option<&mut [u8]>, write: Option<&[u8]>, len: usize,
     ) -> Result<(), BusError> {
@@ -70,8 +58,7 @@ impl<S: SpiCall> SpiTis<S> {
             addr as u8,
         ];
         let mut hdr_rx = [0u8; 4];
-        // Without the hold the controller releases the chip select between
-        // calls and every transaction would be torn.
+        // Without the hold the controller releases the chip select between calls and every transaction would be torn.
         outcome::served(self.spi.hold_cs(true)).map_err(|_| BusError)?;
         let r = self.run(&hdr_tx, &mut hdr_rx, read, write, len);
         let _ = self.spi.hold_cs(false);

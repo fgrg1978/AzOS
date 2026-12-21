@@ -1,16 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The split virtqueue (virtio 1.x, section 2.7), device side.
-//!
-//! Everything in guest memory is the guest's to forge, so [`Virtq::pop`]
-//! trusts none of it: the avail index may claim more entries than the queue
-//! holds, a head or `next` may name a descriptor past the table, a chain may
-//! loop, a descriptor may point (or, by wrapping, claim to point) outside RAM,
-//! and a device-readable buffer may follow a device-writable one. Each is
-//! refused with a [`VqError`], and the transport answers by flagging the
-//! device as needing a reset, never by following the data any further. A
-//! chain is collected whole (at most [`MAX_CHAIN`] descriptors) before a
-//! device sees any of it.
+//! Split virtqueue (virtio 1.x, section 2.7), device side.
+//! Guest memory is untrusted. Overrun, a bad index, a loop, a wrap outside RAM, and a readable after a writable are [`VqError`]s. The chain is collected whole, at most [`MAX_CHAIN`], before a device sees it.
 
 use azos_virtio_proto::{
     virtq_avail_bytes, virtq_used_bytes, VIRTQ_AVAIL_ALIGN, VIRTQ_AVAIL_IDX_OFF, VIRTQ_AVAIL_RING_OFF, VIRTQ_DESC_ALIGN,
@@ -82,9 +73,7 @@ impl Chain {
         self.descs().iter().filter(|d| d.write).map(|d| d.len as u64).sum()
     }
 
-    /// Copy device-readable bytes `[off, off + out.len())` (counting the
-    /// readable descriptors as one run) into `out`. `Err` when the run is
-    /// shorter.
+    /// Copy readable bytes `[off, off + out.len())`, one run across descriptors. `Err` if the run is shorter.
     pub fn read_at(&self, mem: &dyn GuestMem, off: u64, out: &mut [u8]) -> Result<(), VqError> {
         self.walk(false, off, out.len(), |d_addr, range| {
             mem.read(d_addr, &mut out[range]).map_err(VqError::from)
@@ -98,8 +87,7 @@ impl Chain {
         })
     }
 
-    /// Visit the pieces of the `want`-byte span at `off` of the readable
-    /// (`write == false`) or writable run: `f(address, range of the span)`.
+    /// `f(address, range)` over the `want`-byte span at `off` of the readable (`write == false`) or writable run.
     fn walk(
         &self,
         write: bool,
@@ -147,13 +135,11 @@ pub struct Virtq {
 impl Virtq {
     pub const EMPTY: Virtq = Virtq { num: 0, ready: false, desc: 0, avail: 0, used: 0, last_avail: 0, used_idx: 0 };
 
-    /// Back to the state after a device reset.
     pub fn reset(&mut self) {
         *self = Virtq::EMPTY;
     }
 
-    /// May the driver turn this queue on? A power-of-two size within
-    /// [`QUEUE_MAX`] and the three areas aligned (16, 2, 4) and wholly in RAM.
+    /// Power-of-two size within [`QUEUE_MAX`], areas aligned (16, 2, 4) and wholly in RAM.
     pub fn valid(&self, mem: &dyn GuestMem) -> bool {
         let n = self.num as u64;
         self.num != 0
@@ -226,8 +212,7 @@ impl Virtq {
         }
     }
 
-    /// Return `chain` to the driver with `written` bytes put in its writable
-    /// buffers.
+    /// Hand `chain` back with `written` bytes in its writable buffers.
     pub fn push_used(&mut self, mem: &mut dyn GuestMem, chain: &Chain, written: u32) -> Result<(), VqError> {
         if self.num == 0 {
             return Err(VqError::BadIndex);

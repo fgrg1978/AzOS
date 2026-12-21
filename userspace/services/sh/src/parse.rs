@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Command-line parsing for the user shell: words, quoting,
-//! `$VAR` expansion, pipelines and redirections.
+//! Words, quoting, `$VAR`, pipelines, and redirections.
 //!
-//! Pure: no syscalls, no heap. A line becomes a [`Pipeline`] whose words live
-//! in its own arena. `tests/host/sh-tests` pulls this file in with `#[path]`.
+//! No syscalls and no heap. A line becomes a [`Pipeline`] whose words sit in
+//! its arena. `tests/host/sh-tests` includes this file with `#[path]`.
 //!
-//! Grammar, one pipeline per line:
+//! One pipeline per line:
 //!
 //! ```text
 //! line     := pipeline [ '&' ] [ '#' comment ]
@@ -16,75 +15,74 @@
 //! word     := { plain | '\' char | "'" ... "'" | '"' ... '"' }
 //! ```
 //!
-//! Inside double quotes `\"`, `\\` and `\$` are escapes and `$NAME`,
-//! `${NAME}` and `$?` expand; inside single quotes nothing does. An unset
-//! variable expands to nothing. `;`, `&&`, `||` and `$(..)` are refused, not
-//! guessed at.
+//! In double quotes, `\"`, `\\`, and `\$` escape, and `$NAME`, `${NAME}`, and
+//! `$?` expand. Single quotes expand nothing. An unset variable expands to
+//! empty. `;`, `&&`, `||`, and `$(..)` are refused rather than guessed.
 
-/// Most commands in one pipeline.
+/// Commands one pipeline may hold.
 pub const MAX_STAGES: usize = 4;
-/// Most words of one command, its name included.
+/// Words one command may hold, its name included.
 pub const MAX_ARGS: usize = 16;
-/// Bytes of expanded words one line may produce.
+/// Expanded text one line may produce, in bytes.
 pub const ARENA: usize = 1024;
 /// Longest variable name.
 pub const VAR_NAME_MAX: usize = 32;
 
-/// A word in a [`Pipeline`]'s arena.
+/// One word, stored in a [`Pipeline`] arena.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Span {
-    /// Offset in the arena.
+    /// Byte offset of the word in the arena.
     pub at: u16,
-    /// Length.
+    /// Byte length of the word.
     pub len: u16,
 }
 
-/// Where an output stream goes.
+/// Where one output stream is sent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Redir {
-    /// Inherited: the console, or the next pipe.
+    /// Inherited: the console, or the pipe to the next stage.
     #[default]
     None,
-    /// A file, truncated (`>`) or appended to (`>>`).
+    /// A file. `>` truncates it, `>>` appends.
     File {
-        /// The path as typed.
+        /// Path as typed, not yet resolved.
         path: Span,
-        /// `>>`.
+        /// Set when the operator was `>>`.
         append: bool,
     },
-    /// `2>&1`: wherever standard output goes.
+    /// `2>&1`. Same destination as standard output.
     ToStdout,
 }
 
-/// One command of a pipeline.
+/// One stage of a pipeline.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Cmd {
-    /// Its words; `argv[0]` is the command name.
+    /// Words of the stage. `argv[0]` is the command name.
     pub argv: [Span; MAX_ARGS],
-    /// Words used.
+    /// How many entries of `argv` are live.
     pub argc: usize,
-    /// `< path`.
+    /// `< path`, when one was given.
     pub stdin: Option<Span>,
-    /// `>`/`>>`.
+    /// `>` or `>>`.
     pub stdout: Redir,
-    /// `2>`/`2>>`/`2>&1`.
+    /// `2>`, `2>>`, or `2>&1`.
     pub stderr: Redir,
 }
 
-/// A parsed line.
+/// One parsed line.
 pub struct Pipeline {
-    /// The commands, `n` of them.
+    /// Stages. Only the first `n` are live.
     pub cmds: [Cmd; MAX_STAGES],
-    /// Commands used. 0 for an empty or comment-only line.
+    /// How many stages were parsed. 0 when the line was empty or only a comment.
     pub n: usize,
-    /// Ended with `&`.
+    /// The line ended in `&`.
     pub background: bool,
     arena: [u8; ARENA],
     used: usize,
 }
 
 impl Pipeline {
-    /// An empty pipeline.
+    /// A pipeline with no stages.
     pub const fn new() -> Self {
         const C: Cmd = Cmd {
             argv: [Span { at: 0, len: 0 }; MAX_ARGS],
@@ -96,12 +94,12 @@ impl Pipeline {
         Self { cmds: [C; MAX_STAGES], n: 0, background: false, arena: [0; ARENA], used: 0 }
     }
 
-    /// The bytes of `s`.
+    /// Bytes `s` names in the arena.
     pub fn word(&self, s: Span) -> &[u8] {
         &self.arena[s.at as usize..(s.at + s.len) as usize]
     }
 
-    /// Word `i` of command `c`.
+    /// Word `i` of stage `c`.
     pub fn arg(&self, c: usize, i: usize) -> &[u8] {
         self.word(self.cmds[c].argv[i])
     }
@@ -122,38 +120,37 @@ impl Default for Pipeline {
     }
 }
 
-/// Variables a line may expand.
+/// Values a line's `$VAR` references can expand to.
 pub trait Vars {
-    /// The value of `name` (`?` is the last status), or `None` if unset.
+    /// Value of `name`. `?` is the last status. `None` when unset.
     fn get(&self, name: &[u8]) -> Option<&[u8]>;
 }
 
-/// Why a line did not parse.
+/// Why a line was rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParseError {
-    /// A quote with no closing quote.
+    /// A quote that never closed.
     Unterminated,
-    /// `|` with nothing before or after it.
+    /// `|` with no command on one side.
     EmptyCommand,
-    /// More than [`MAX_ARGS`] words.
+    /// More words than [`MAX_ARGS`].
     TooManyArgs,
-    /// More than [`MAX_STAGES`] commands.
+    /// More stages than [`MAX_STAGES`].
     TooManyStages,
-    /// A redirection with no file after it.
+    /// A redirection with no file named after it.
     MissingTarget,
-    /// The words do not fit the arena.
+    /// Expanded words do not fit the arena.
     TooLong,
-    /// `&` before the end of the line.
+    /// `&` appeared before the end of the line.
     MisplacedAmp,
-    /// A redirection given twice for one stream, or `<` on a stage that reads
-    /// a pipe.
+    /// The same stream redirected twice, or `<` on a stage that already reads a pipe.
     Conflict,
-    /// `;`, `&&`, `||`, `$(`, a backquote or `${` without `}`.
+    /// `;`, `&&`, `||`, `$(`, a backquote, or `${` with no closing `}`.
     Unsupported,
 }
 
 impl ParseError {
-    /// A message for the user.
+    /// Text the shell can print for this error.
     pub fn message(self) -> &'static [u8] {
         match self {
             ParseError::Unterminated => b"unterminated quote",
@@ -169,7 +166,6 @@ impl ParseError {
     }
 }
 
-/// What the next token is.
 enum Tok {
     Word(Span),
     Pipe,
@@ -213,7 +209,7 @@ impl<V: Vars> Lexer<'_, V> {
         Ok(())
     }
 
-    /// `$` was just consumed: expand what follows into the arena.
+    /// `$` is already consumed. Expand what follows into the arena.
     fn expand(&mut self, p: &mut Pipeline) -> Result<(), ParseError> {
         let mut name = [0u8; VAR_NAME_MAX];
         let mut n = 0;
@@ -257,7 +253,7 @@ impl<V: Vars> Lexer<'_, V> {
                     self.i += 1;
                 }
             }
-            // A lone `$` is literal.
+            // A bare `$` is left as itself.
             _ => return self.push(p, b"$"),
         }
         if let Some(v) = self.vars.get(&name[..n]) {
@@ -266,8 +262,7 @@ impl<V: Vars> Lexer<'_, V> {
         Ok(())
     }
 
-    /// Read one word starting at the cursor (which is on a non-space,
-    /// non-special byte).
+    /// Cursor sits on a non-space, non-special byte. Read one word from there.
     fn word(&mut self, p: &mut Pipeline) -> Result<Span, ParseError> {
         let start = p.used;
         while let Some(b) = self.peek() {
@@ -382,12 +377,12 @@ impl<V: Vars> Lexer<'_, V> {
     }
 }
 
-/// Parse `line` into `out`, expanding variables from `vars`.
+/// Fill `out` from `line`, expanding `$VAR` through `vars`.
 pub fn parse<V: Vars>(line: &[u8], vars: &V, out: &mut Pipeline) -> Result<(), ParseError> {
     out.reset();
     let mut lx = Lexer { s: line, i: 0, vars };
     let mut cur = Cmd::default();
-    let mut started = false; // the current command has a word or a redirect
+    let mut started = false; // this stage already has a word or a redirect
     loop {
         let tok = lx.next(out)?;
         match tok {
@@ -400,10 +395,7 @@ pub fn parse<V: Vars>(line: &[u8], vars: &V, out: &mut Pipeline) -> Result<(), P
                 started = true;
             }
             Tok::In | Tok::Out { .. } | Tok::Err { .. } => {
-                // A target that expands to nothing (`< $UNSET`, `> ""`) is
-                // refused, as bash's "ambiguous redirect": an empty path names
-                // no file, and the open it led to failed later and less
-                // clearly (found by tests/fuzz/sh-fuzz).
+                // An expansion that names no file (`< $UNSET`, `> ""`) is refused, same as bash.
                 let target = match lx.next(out)? {
                     Tok::Word(w) if w.len > 0 => w,
                     _ => return Err(ParseError::MissingTarget),
@@ -449,7 +441,7 @@ pub fn parse<V: Vars>(line: &[u8], vars: &V, out: &mut Pipeline) -> Result<(), P
                 out.n += 1;
                 cur = Cmd::default();
                 started = false;
-                // A pipe must be followed by a command.
+                // Whatever follows the pipe has to be a command.
                 let save = lx.i;
                 let save_used = out.used;
                 match lx.next(out)? {
@@ -484,13 +476,13 @@ pub fn parse<V: Vars>(line: &[u8], vars: &V, out: &mut Pipeline) -> Result<(), P
         out.cmds[out.n] = cur;
         out.n += 1;
     }
-    // A stage after the first reads the pipe: `<` there conflicts.
+    // Stages after the first already read the pipe, so `<` on them conflicts.
     for c in &out.cmds[1..out.n.max(1)] {
         if c.stdin.is_some() {
             return Err(ParseError::Conflict);
         }
     }
-    // Every stage but the last writes the pipe: `>` there conflicts.
+    // Every stage but the last already writes the pipe, so `>` on them conflicts.
     if out.n > 1 {
         for c in &out.cmds[..out.n - 1] {
             if c.stdout != Redir::None {

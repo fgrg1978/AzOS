@@ -9,7 +9,7 @@
 // encoders, the answer and EDID parsers and the damage rectangle run here over
 // fixed bytes.
 #[cfg(test)]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host tests exercise GPU wire structures without submitting commands")]
 #[path = "../../../../crates/drivers/virtio/src/virtio/gpu_proto.rs"]
 mod gpu_proto;
 

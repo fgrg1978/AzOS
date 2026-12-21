@@ -291,7 +291,7 @@ _secondary_start:
     mv a0, s0
     call azos_cpu_resume_check
     beqz a0, 1f
-    j azos_cpu_resume_restore
+    tail azos_cpu_resume_restore
 1:
     # Call Rust secondary_main(hart_id), the one secondary entry every ISA
     # reaches (kernel/src/boot/smp.rs)

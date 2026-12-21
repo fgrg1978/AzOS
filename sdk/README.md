@@ -19,7 +19,7 @@ the three ISAs and runs its host tests.
 
 | Path | What |
 |---|---|
-| `sdk/targets/*.json` | The one target spec per ISA (`os = "azos"`), of every native image, `std` or not: it carries the layout too (image base, page size, entry `_azos_entry`, a static PIE), so no image has a linker script. The ISA baseline beyond them comes from Kconfig. |
+| `sdk/targets/*.json` | One target spec per ISA for native images. It carries the codegen baseline, image layout flags, and shared linker script that sets `_azos_entry`. Kconfig supplies the selected ISA level. |
 | `sdk/std/sys/**` | The files of the port, copied into `library/std/src/sys/` of the library source. Each is thin: a call into `azos_stdrt`. |
 | `crates/core/stdrt` | The port layer: traps, startup block, vDSO clock, threads, futexes, the hardened allocator, console, entropy. |
 | `tools/build/sdk_std.py` | Assembles `$AZOS_OUT/build/sdk/rust-src/library` from the toolchain's `rust-src` plus `std/sys` and the dispatch edits. |
@@ -49,8 +49,7 @@ returns errno values, numbers its startup handles 0..=7 and has `dup2`, and
   working directory. fds 0..2 are the block's handles, or the console.
 - **Memory.** `std::alloc::System` is `azos_ualloc`'s engine (size classes,
   checksummed headers, quarantine, guard pages, randomized placement) over
-  `SYS_MO_MAP`, keyed from the kernel entropy pool through the `Entropy`
-  interface. Its knobs are Kconfig `USER_ALLOC_*`.
+  `SYS_MO_MAP`, keyed by the process generator. Its knobs are Kconfig `USER_ALLOC_*`.
 - **Threads.** `SYS_THREAD_CREATE` on a stack the port maps with guard pages;
   `join` waits on the word the kernel clears at exit. `std`'s locks, condition
   variables, `Once` and the parker are futex based (`SYS_FUTEX_*`). Thread-local
@@ -116,9 +115,8 @@ strip = "symbols"    # the loader reads at most 128 KiB of file
 
 `fn main` is the entry. A program that is not on `std` (`#![no_std]
 #![no_main]`) writes `#[azos::main(panic_exit = 70)] fn main() -> i32` after
-`use azos_libsys as azos;` and gets the entry and the panic handler. Its
-topology row grants the `entropy` capability and its seccomp row lists the
-entropy interface (a std program draws on the pool from its first allocation);
+`use azos_libsys as azos;` and gets the entry and the panic handler. A strong startup seed serves SDK draws until the vDSO generation changes.
+Rekeying requires the `entropy` grant and permission to call the interface.
 `tests/host/seccomp-tests` derives the std baseline of a row from `stdrt`.
 
 Source: `crates/core/libsys`, `crates/core/libsys-macros`.

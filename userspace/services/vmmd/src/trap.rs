@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The device-model protocol: what a guest's access to a device window looks
-//! like to vmmd, and the answer.
-//!
-//! The wire form (the records and the page they travel on) is
-//! `azos_hv::trapwire`, one file both this program and the kernel's monitor
-//! include, so the layout has one source; see there for the layout. This
-//! module is vmmd's end: the consumer of the trap ring and the producer of the
-//! completion ring.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -16,16 +8,13 @@ pub use crate::wire::{
     TRAP_TAIL,
 };
 
-/// vmmd's end of the two rings over the shared page.
 pub struct Rings {
     page: *mut u8,
 }
 
 impl Rings {
     /// # Safety
-    /// `page` is the start of [`PAGE_BYTES`] bytes, 4-aligned, valid for reads
-    /// and writes for as long as the `Rings` lives, whose other end follows
-    /// the layout above.
+    /// `page` is the start of [`PAGE_BYTES`] bytes, 4-aligned, valid for reads and writes for as long as the `Rings` lives, whose other end follows the layout above.
     pub unsafe fn new(page: *mut u8) -> Rings {
         Rings { page }
     }
@@ -35,12 +24,10 @@ impl Rings {
         unsafe { &*(self.page.add(off) as *const AtomicU32) }
     }
 
-    /// Take the oldest trap.
     pub fn pop_trap(&mut self) -> Option<Trap> {
         let head = self.word(TRAP_HEAD).load(Ordering::Relaxed);
         let tail = self.word(TRAP_TAIL).load(Ordering::Acquire);
-        // A producer that claims more than the ring holds is wrong; read
-        // nothing from it.
+        // A producer that claims more than the ring holds is wrong. Read nothing from it.
         if tail == head || tail.wrapping_sub(head) > TRAPS {
             return None;
         }
@@ -54,7 +41,6 @@ impl Rings {
         Some(Trap::decode(&b))
     }
 
-    /// Answer a trap. `false` when the completion ring is full.
     pub fn push_completion(&mut self, c: &Completion) -> bool {
         let tail = self.word(CPL_TAIL).load(Ordering::Relaxed);
         let head = self.word(CPL_HEAD).load(Ordering::Acquire);

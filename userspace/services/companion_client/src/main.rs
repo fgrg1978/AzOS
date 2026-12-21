@@ -1,59 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Companion Client — userspace ELF that bridges sensor data to the companion server.
-//!
-//! Runs as a user-mode process on the VF2. Reads sensors via syscalls,
-//! builds companion protocol packets, sends over TCP to the macOS companion server,
-//! receives ActuatorCmd packets, and applies motor commands.
-//!
-//! Flow:
-//!   loop {
-//!     (1-5: one io_ring submit of `Sensor::read` calls, typed calls without a ring)
-//!     1. sensor read (IMU)         → accel/gyro
-//!     2. sensor read (ODOM)        → distance/heading
-//!     3. sensor read (ENC)         → encoder ticks
-//!     4. sensor read (RANGE)       → front/right mm
-//!     5. sensor read (BATT)        → battery mV
-//!     6. Build SensorPacket (64 bytes)
-//!     7. Frame it: MAGIC + TYPE + LEN + PAYLOAD + CRC8
-//!     8. seal it (encrypted-link record, HMAC envelope inside), TCP send
-//!     9. TCP recv → open records → verify envelope → parse ActuatorCmd
-//!    10. the `motor` endpoints' speed / direction, per wheel; a forward
-//!        command also as two io_ring `OP_CALL` entries, one per wheel
-//!    11. yield / sleep
-//!   }
-//!
-//! Every connection starts with the encrypted-link handshake (`link.rs`): the companion
-//! speaks first, this client answers as the responder, with a fresh
-//! ephemeral key from the kernel entropy pool. No handshake, no link.
+//! Userspace bridge from the sensors to the companion server.
+//! Every connection starts with the handshake. The ephemeral key is a fresh draw from the kernel pool. No handshake, no link.
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 use azos_libsys as sys;
 use sys::dev::{BehaviorCall, MotorCall, MotorClient, MotorRing, Regs, Sample, SensorRing};
 
-// The companion link, client side: the same Noise session as the kernel's own link
-// (Noise since D9). Every frame this client sends
-// or receives is a message of that session, so there is no second MAC.
+// The kernel's Noise session. Every frame is one message, so there is no second MAC.
 mod link;
-// The companion protocol's frame around a payload (pure, host-tested).
 mod wire;
 use wire::{build_frame, crc8, put_u16_le, FRAME_OVERHEAD, MAGIC};
-// The camera on the companion link: pacing and framing (pure, host-tested).
 mod camera;
-// What a lost session arms per robot profile; the kernel compiles the same file.
-#[allow(dead_code)]
+// What a lost session arms, per robot profile. The kernel compiles this same file.
+#[expect(dead_code, reason = "The companion reuses the kernel containment policy without its full control interface")]
 #[path = "../../../../crates/domains/robot/behavior/src/containment.rs"]
 mod containment;
-// The behaviour engine's choice of layer and speed (pure, host-tested).
 mod behave;
-// Its inference client: the policy (pure, host-tested) and the helper thread
-// that makes the call.
+// The policy, and the helper thread. The inference call has no timeout of its own.
 mod ml;
 mod mlcall;
 
-// ── Protocol constants (must match companion_protocol.rs + protocol.py) ──────────
 const PKT_SENSOR: u8 = 0x01;
 const PKT_ACTUATOR: u8 = 0x80;
 const PKT_STATUS: u8 = 0x03;
@@ -63,62 +36,32 @@ const PKT_LINK_STATE: u8 = 0x8C;
 const STATUS_PAYLOAD_SIZE: usize = 8;
 /// How often the engine reads the kernel's layer switches (ms).
 const LAYERS_POLL_MS: u64 = 1_000;
-/// The status frame's robot-type byte: this engine does not know the kernel's
-/// configured type, and says so.
+/// Status-frame robot-type byte. This engine does not know the kernel's configured type, and says so.
 const ROBOT_TYPE_UNREPORTED: u8 = 0xFF;
 
 const SENSOR_PAYLOAD_SIZE: usize = 64;
-const SENSOR_FRAME_SIZE: usize = SENSOR_PAYLOAD_SIZE + FRAME_OVERHEAD; // 70
+const SENSOR_FRAME_SIZE: usize = SENSOR_PAYLOAD_SIZE + FRAME_OVERHEAD;
 
-// Sensor types — re-exported from libsys
 use sys::{
     SENSOR_TYPE_IMU, SENSOR_TYPE_ODOM, SENSOR_TYPE_ENCODER,
     SENSOR_TYPE_RANGE, SENSOR_TYPE_BATTERY, SENSOR_TYPE_GPIO_FLAGS,
 };
 
-// Actuator command layout
 const ACT_HDR_SIZE: usize = 3;          // type(1) + n_channels(1) + flags(1)
 const FLAG_EMERGENCY: u8 = 0x01;
 
-// Timing
 const SENSOR_PERIOD_MS: u64 = 50;       // 20 Hz sensor rate
-const CONNECT_RETRY_MS: u64 = 2000;     // retry connection every 2s
-/// The WIRE buffer one `recv` fills: sealed frames, reassembled across reads
-/// by `link::feed`, so this bounds a read, not a frame.
+const CONNECT_RETRY_MS: u64 = 2000;
+/// Bytes one `recv` fills. `link::feed` reassembles sealed frames across reads, so this bounds a read, not a frame.
 const RECV_RAW_SIZE: usize = 512;
-// Wall-clock rekey interval: one hour, the kernel link's default.
-// CONFIG.INI may only SHORTEN it (`companion_client_rekey_secs`); the clamp is
-// `azos_crypto::secure_channel::rekey_interval_secs`, host-tested there.
-
-// Motor IDs
 const MOTOR_LEFT: u64 = 0;
 const MOTOR_RIGHT: u64 = 1;
 
-// ── Motor capabilities ──────────────────────────────────────────────────────
-
-/// The two `motor` endpoint handles, looked up once at startup.
-///
-/// Looked up once rather than per command: `cap_lookup` is a syscall, and the
-/// actuation path runs at the 20 Hz sensor rate with a companion round trip inside
-/// it. A handle does not go stale while its holder lives - the generation
-/// field exists so that a handle to a REVOKED slot is detected, and nothing
-/// revokes these.
-///
-/// The caps come from the topology's `autorun` task
-/// (`crates/core/topology/src/builder.rs:45-46`, `motor.0` / `motor.1`), minted
-/// into this task's table by the boot seed at `kernel/src/tasks/loader.rs`.
-/// companion_client is the autorun ELF of `$AZOS_OUT/build/disk-compcli.img`
-/// (`Makefile:331`), so the seed runs for this process.
+/// Both motor handles, looked up once. `cap_lookup` would be a syscall on the 20 Hz path. A handle does not go stale while its holder lives, and nothing revokes these.
 static mut CAP_LEFT: u32 = 0;
 static mut CAP_RIGHT: u32 = 0;
 
-/// Look up the motor capabilities. Returns false if either is missing.
-///
-/// **No fallback.** A silent fallback would make
-/// the typed path untestable - a boot would look identical whether or not
-/// `motor.speed` works - and it would hide the one condition that
-/// must not be silent: a client that accepts actuator commands it cannot
-/// carry out, including the emergency stop.
+/// `false` if either motor capability is missing. No fallback: a client that cannot carry out a command, including the e-stop, must not look as if it can.
 fn motor_caps_init() -> bool {
     let (Some(l), Some(r)) = (
         sys::dev::lookup(sys::dev::key::MOTOR, MOTOR_LEFT as u32),
@@ -135,7 +78,7 @@ fn motor_caps_init() -> bool {
     true
 }
 
-/// Stop the drivetrain: the command (0, 0), which the kernel always carries out.
+/// `(0, 0)`, which the kernel always carries out.
 fn motor_stop() {
     // SAFETY: written once by `motor_caps_init`, read by value so no
     // reference to a `static mut` is ever formed.
@@ -143,19 +86,14 @@ fn motor_stop() {
     let _ = MotorClient::new(Regs(l)).command(0, 0);
 }
 
-/// Publish `(left, right)` to the drivetrain's effect loop in the kernel.
+/// Publish `(left, right)` into the kernel's drivetrain effect loop.
 fn motor_command(left: i32, right: i32) {
     // SAFETY: as in `motor_stop`.
     let l = unsafe { CAP_LEFT };
     let _ = MotorClient::new(Regs(l)).command(left, right);
 }
 
-// ── The kernel's authority ──────────────────────────────────────────────────
-
-/// The `authority` endpoint: the companion frames that ask for the kernel's
-/// authority (e-stop, degraded mode, the operator's release, payload and
-/// configuration effects) are handed there, and the kernel decides. 0: the
-/// topology granted none.
+/// Companion frames that need the kernel's authority: e-stop, degraded mode, the operator's release, payload, configuration. 0 means the topology granted none.
 static mut CAP_AUTHORITY: u32 = 0;
 
 fn authority_init() {
@@ -170,12 +108,12 @@ fn authority_init() {
     }
 }
 
-/// Tell the kernel the state of the companion link (`containment::LINK_*`).
+/// Tell the kernel the companion-link state (`containment::LINK_*`).
 fn report_link(state: u8) {
     let _ = authority_submit(PKT_LINK_STATE, &[state]);
 }
 
-/// Hand frame `kind` to the kernel. `false` when it did not reach it.
+/// `false` when frame `kind` did not reach the kernel.
 static mut AUTHORITY_REFUSED_SAID: bool = false;
 
 fn authority_submit(kind: u8, payload: &[u8]) -> bool {
@@ -201,11 +139,7 @@ fn authority_submit(kind: u8, payload: &[u8]) -> bool {
     }
 }
 
-// ── Sensor capabilities ─────────────────────────────────────────────────────
-
-/// The `sensor` endpoint handles `read_all` reads, looked up once at startup, the
-/// way the motor handles are. -1 for a sensor the topology did not grant,
-/// which is then left unread instead of refused and recorded every tick.
+/// Handles for the `read_all` sensors, looked up once, like the motors. -1 was not granted, and is left unread instead of refused every tick.
 static mut CAP_IMU: isize = -1;
 static mut CAP_ODOM: isize = -1;
 static mut CAP_ENC: isize = -1;
@@ -227,7 +161,7 @@ fn sensor_caps_init() {
     }
 }
 
-/// The sensors `read_all` reads, in its order.
+/// `read_all`'s sensors, in `sensor_caps` order.
 const SENSORS: usize = 6;
 
 fn sensor_caps() -> [isize; SENSORS] {
@@ -236,10 +170,7 @@ fn sensor_caps() -> [isize; SENSORS] {
     unsafe { [CAP_IMU, CAP_ODOM, CAP_ENC, CAP_RANGE, CAP_BATT, CAP_FLAGS] }
 }
 
-/// One reading of every granted sensor, `None` for one never granted or not
-/// ready. Through the ring: one `Sensor::read` `OP_CALL` entry per granted
-/// sensor, all in one submit. Without a ring, or when its submit is refused:
-/// one typed call each.
+/// One reading of every granted sensor. `None` if it was never granted or is not ready. One `OP_CALL` per sensor in a single submit, or one typed call each when there is no ring or the submit is refused.
 struct Readings([Option<Sample>; SENSORS]);
 
 impl Readings {
@@ -258,7 +189,6 @@ impl Readings {
     }
 
     fn through_ring(ring: &sys::ring::Ring, caps: &[isize; SENSORS]) -> Option<Readings> {
-        // Sensor `i`'s stub: its endpoint, and its own window of the ring.
         let stub = |i: usize| {
             sys::CapRef::from_raw(caps[i].max(0) as u32).map(|ep| SensorRing::new(sys::ring::CallSlot::new(ring, ep, sensor_window(i))))
         };
@@ -279,7 +209,7 @@ impl Readings {
                 served += 1;
             }
         });
-        // Once: what the ring answered for the sensors on its first submit.
+        // Once, on the first submit: how many were asked, and how many the ring answered.
         // SAFETY: single-threaded ring-3 program.
         if ok && unsafe { !SENSORS_REPORTED } {
             unsafe { SENSORS_REPORTED = true };
@@ -291,13 +221,11 @@ impl Readings {
             line.push(b"\n");
             sys::print(line.bytes());
         }
-        // A ring that served nothing (a row without the interface, say) is no
-        // reading: the typed calls are.
+        // A ring that served nothing is not a reading. The typed calls are.
         if !ok || served == 0 {
             return None;
         }
-        // A sensor the SQ had no room for, or the ring would not serve (one on
-        // a bus that sleeps), is read by its typed call.
+        // A sensor the submission queue could not hold, or one on a bus that sleeps, is read by its typed call.
         for (i, &c) in caps.iter().enumerate() {
             if c >= 0 && !answered[i] {
                 out[i] = sys::dev::sensor_read(c as u32, &mut []).ok();
@@ -306,8 +234,7 @@ impl Readings {
         Some(Readings(out))
     }
 
-    /// The record of sensor `i` copied into `buf`: its byte count, or -1 for
-    /// none.
+    /// Byte count copied from sensor `i`, or -1 when there is none.
     fn get(&self, i: usize, buf: &mut [u8]) -> isize {
         match self.0[i] {
             Some(s) => {
@@ -321,21 +248,13 @@ impl Readings {
 
 static mut SENSORS_REPORTED: bool = false;
 
-// ── The io_ring: the sensor reads, the motor entries and the receive poll ──
-//
-// One ring carries them all. The ring page is `io_ring::IoRing` in
-// `crates/core/ipc/src/io_ring.rs`; `sys::ring::Ring` is the ring-3 view of
-// it (its entries trap nothing: every submit below is `sys::ring::enter`).
-
-/// `user_data` tags: a completion says which entry it is. A motor entry is
-/// `TAG_MOTOR + wheel`, a sensor read `TAG_SENSOR + its index in `SENSORS`.
+/// Completion tag. A motor entry is `TAG_MOTOR + wheel`. A sensor read is `TAG_SENSOR` plus its index in `SENSORS`.
 const TAG_MOTOR: u64 = 1;
 const TAG_RECV: u64 = 3;
 const TAG_REGISTER: u64 = 4;
 const TAG_SENSOR: u64 = 8;
 
-/// The message windows of the `OP_CALL` entries in the data buffer: one per
-/// entry in flight, the wheels first, then the sensors.
+/// Message windows of the `OP_CALL` entries: one per entry in flight, the wheels first, then the sensors.
 fn motor_window(wheel: usize) -> u32 {
     (wheel * sys::ring::CALL_WINDOW) as u32
 }
@@ -344,10 +263,8 @@ fn sensor_window(i: usize) -> u32 {
     ((2 + i) * sys::ring::CALL_WINDOW) as u32
 }
 
-/// The ring, set once by `motor_ring_init`; `None` means there is no ring.
 static mut RING: Option<sys::ring::Ring> = None;
 
-/// The ring, if there is one.
 fn ring() -> Option<&'static sys::ring::Ring> {
     // SAFETY: written once by `motor_ring_init` before `run()` reaches its
     // connect loop, and only read after.
@@ -364,9 +281,7 @@ fn cqe_flags(c: &sys::ring::Cqe) -> i64 {
     c.refused() as i64 | (c.queued() as i64) << 1 | (c.durable() as i64) << 2
 }
 
-/// Create the ring. On failure print a `FAILED:` line and carry on
-/// without it: the typed calls carry every command, the emergency stop
-/// included, so exiting would remove the path that actually has to work.
+/// On failure print a `FAILED:` line and carry on. The typed calls, including the e-stop, are the path that has to work.
 fn motor_ring_init() {
     let mut line = Line::new();
     match sys::ring::setup() {
@@ -385,13 +300,8 @@ fn motor_ring_init() {
     sys::print(line.bytes());
 }
 
-/// Submit what is pushed and take the completion tagged `tag`:
-/// `Some(completion)`, or `None` for a submit the kernel
-/// refused or no such completion. **Every completion is consumed, every
-/// time**, the ones of other tags (an entry an earlier refused submit left
-/// behind) included. The kernel runs an entry only if its completion has room
-/// (`cq_tail - cq_head < 32`), so a client that never advanced `cq_head` would
-/// drive for 32 commands and then stop executing entries at all.
+/// `None` if the submit was refused or the tagged completion is absent.
+/// Every completion is consumed, including ones an earlier refused submit left behind. The kernel runs an entry only while `cq_tail - cq_head < 32`.
 fn ring_submit(ring: &sys::ring::Ring, tag: u64) -> Option<sys::ring::Cqe> {
     let mut mine = None;
     ring_drain(ring, |cqe| {
@@ -402,8 +312,7 @@ fn ring_submit(ring: &sys::ring::Ring, tag: u64) -> Option<sys::ring::Cqe> {
     mine
 }
 
-/// Submit what is pushed and hand every completion to `each`. `false` for a
-/// submit the kernel refused (printed).
+/// `false` when the kernel refused the submit.
 fn ring_drain(ring: &sys::ring::Ring, mut each: impl FnMut(sys::ring::Cqe)) -> bool {
     if let Err(e) = sys::ring::enter(ring) {
         let mut line = Line::new();
@@ -419,15 +328,8 @@ fn ring_drain(ring: &sys::ring::Ring, mut each: impl FnMut(sys::ring::Cqe)) -> b
     true
 }
 
-/// Submit the companion's command as one `Motor::command` `OP_CALL` entry on the
-/// left wheel's endpoint and print its completion, when it differs from the
-/// last one, as `[companion_client] ioring command status=<s> outcome=<o> flags=<f>`.
-///
-/// The kernel decides the entry the way it decides the typed call: this
-/// image's row must list the `motor` interface, the table must carry WRITE on
-/// both wheels, and both wheels' effects go through the gate, so a latched
-/// e-stop answers `REFUSED` for motion (served: status 0, flags 0). `false`
-/// when there is no ring, and the caller uses the typed call.
+/// One `Motor::command` `OP_CALL` on the left wheel. `false` when there is no ring, and the caller uses the typed call.
+/// The row must list `motor`, the table must carry WRITE on both wheels, and both effects go through the gate. A latched e-stop answers `REFUSED` for motion.
 fn command_ring_submit(left: i32, right: i32) -> bool {
     let Some(ring) = ring() else { return false };
     // SAFETY: written once by `motor_caps_init`; read by value.
@@ -442,7 +344,7 @@ fn command_ring_submit(left: i32, right: i32) -> bool {
         }
         let (result, flags) = (cqe_word(&c), cqe_flags(&c));
         let outcome = if c.refused() { -1 } else { ring.reply(motor_window(0))[1] as i64 };
-        // On a change only: the command goes out every period.
+        // Print only when the result changes. The command goes out every period.
         use core::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
         static LAST_STATUS: AtomicI64 = AtomicI64::new(i64::MIN);
         static LAST_OUTCOME: AtomicI64 = AtomicI64::new(i64::MIN);
@@ -465,20 +367,12 @@ fn command_ring_submit(left: i32, right: i32) -> bool {
     true
 }
 
-// ── The receive buffer: registered once, named by slot ─────────────────────
-
-/// The registered buffer's slot and the address it is mapped at here; 0 for
-/// none (`recv_buf_init` failed, and the poll uses the typed call).
+/// Receive slot, and its mapping in `RECV_VA`. A zero `RECV_VA` means `recv_buf_init` failed and the poll uses the typed call.
 const RECV_SLOT: u16 = 0;
 static mut RECV_VA: usize = 0;
 
-/// Register the receive buffer: one page this task creates and maps,
-/// `RECV_RAW_SIZE` bytes of it pinned on the ring as slot [`RECV_SLOT`]. The
-/// kernel then fills it on every `OP_NET_RECV` entry with no user range
-/// checked and nothing copied; this task reads the bytes where they land.
-///
-/// On failure print a `FAILED:` line and keep the typed poll, loudly: the link
-/// must keep receiving commands.
+/// Register one page, `RECV_RAW_SIZE` of it pinned as slot [`RECV_SLOT`]. The kernel fills it on `OP_NET_RECV` with no user range checked and nothing copied.
+/// On failure print a `FAILED:` line and keep the typed poll. The link still has to receive commands.
 fn recv_buf_init() {
     let Some(ring) = ring() else { return };
     let mut line = Line::new();
@@ -525,10 +419,7 @@ fn recv_buf_init() {
     }
 }
 
-/// Poll the companion link without waiting: one `OP_NET_RECV` entry into the
-/// registered buffer. `Some(n)`: `n` bytes are in [`recv_bytes`], or `n <= 0`
-/// as `sys::recv_typed` answers (nothing queued, or a link that ended); `None`
-/// when there is no registered buffer and the caller polls with the typed call.
+/// Non-blocking `OP_NET_RECV` into the registered buffer. `Some(n)` matches `sys::recv_typed`, `n <= 0` included, and the bytes are in [`recv_bytes`]. `None` means there is no registered buffer.
 fn recv_ring(sock: u32) -> Option<isize> {
     // SAFETY: written once by `recv_buf_init`; read by value.
     if unsafe { RECV_VA } == 0 {
@@ -540,7 +431,7 @@ fn recv_ring(sock: u32) -> Option<isize> {
         return Some(-1);
     }
     Some(match ring_submit(ring, TAG_RECV) {
-        // A refusal carries `-Status` as its result: negative, as the typed call's.
+        // A refusal carries `-Status`, negative, the same shape as the typed call.
         Some(c) => cqe_word(&c) as isize,
         None => -1,
     })
@@ -554,8 +445,7 @@ fn recv_bytes(n: isize) -> &'static [u8] {
     unsafe { core::slice::from_raw_parts(RECV_VA as *const u8, (n.max(0) as usize).min(RECV_RAW_SIZE)) }
 }
 
-/// One console line assembled in a buffer, so it goes out in a single
-/// `write()` — see `run()` for how a line built from several prints is sliced.
+/// One console line in a buffer, so it goes out in a single `write()`.
 struct Line {
     buf: [u8; 96],
     n: usize,
@@ -601,8 +491,6 @@ impl Line {
     }
 }
 
-// ── Little-endian helpers ────────────────────────────────────────────────────
-
 fn put_i32_le(buf: &mut [u8], off: usize, v: i32) {
     let b = v.to_le_bytes();
     buf[off..off + 4].copy_from_slice(&b);
@@ -621,8 +509,6 @@ fn put_i64_le(buf: &mut [u8], off: usize, v: i64) {
 fn get_i16_le(buf: &[u8], off: usize) -> i16 {
     i16::from_le_bytes([buf[off], buf[off + 1]])
 }
-
-// ── Sensor reading ──────────────────────────────────────────────────────────
 
 struct SensorData {
     accel_mg: [i32; 3],
@@ -658,7 +544,6 @@ impl SensorData {
 
     fn read_all(&mut self) {
         let readings = Readings::take();
-        // IMU: 24 bytes = 6 × i32 LE
         let mut imu_buf = [0u8; 24];
         if readings.get(0, &mut imu_buf) >= 24 {
             for i in 0..3 {
@@ -673,7 +558,6 @@ impl SensorData {
             }
         }
 
-        // Odometry: 16 bytes = dist_mm(i64) + heading_cdeg(i64)
         let mut odom_buf = [0u8; 16];
         if readings.get(1, &mut odom_buf) >= 16 {
             let dist = i64::from_le_bytes([
@@ -688,7 +572,6 @@ impl SensorData {
             self.odom_heading_cdeg = hdg as i32;
         }
 
-        // Encoders: 16 bytes = enc_l(i64) + enc_r(i64)
         let mut enc_buf = [0u8; 16];
         if readings.get(2, &mut enc_buf) >= 16 {
             self.enc_left = i64::from_le_bytes([
@@ -701,7 +584,6 @@ impl SensorData {
             ]);
         }
 
-        // Rangefinder: 4 bytes = front_mm(u16) + right_mm(u16)
         let mut range_buf = [0u8; 4];
         self.range_fresh = readings.get(3, &mut range_buf) >= 4;
         if self.range_fresh {
@@ -709,13 +591,11 @@ impl SensorData {
             self.range_right = u16::from_le_bytes([range_buf[2], range_buf[3]]);
         }
 
-        // Battery: 2 bytes = mv(u16)
         let mut batt_buf = [0u8; 2];
         if readings.get(4, &mut batt_buf) >= 2 {
             self.battery_mv = u16::from_le_bytes([batt_buf[0], batt_buf[1]]);
         }
 
-        // GPIO sensor flags (PIR/sound/IR)
         let mut flags_buf = [0u8; 2];
         if readings.get(5, &mut flags_buf) >= 2 {
             self.sensor_flags = u16::from_le_bytes([flags_buf[0], flags_buf[1]]);
@@ -725,33 +605,28 @@ impl SensorData {
     }
 }
 
-// ── Packet building ─────────────────────────────────────────────────────────
-
-/// Build SensorPacket payload (64 bytes, matches companion_protocol.rs).
 fn build_sensor_payload(buf: &mut [u8; SENSOR_PAYLOAD_SIZE], sensors: &SensorData) {
     let ts_ms = sys::uptime() as u64;
 
-    // Common header (34 bytes)
-    put_u64_le(buf, 0, ts_ms);                    // timestamp_ms
-    put_i32_le(buf, 8, sensors.accel_mg[0]);       // accel_x
-    put_i32_le(buf, 12, sensors.accel_mg[1]);      // accel_y
-    put_i32_le(buf, 16, sensors.accel_mg[2]);      // accel_z
-    put_i32_le(buf, 20, sensors.gyro_mdps[0]);     // gyro_x
-    put_i32_le(buf, 24, sensors.gyro_mdps[1]);     // gyro_y
-    put_i32_le(buf, 28, sensors.gyro_mdps[2]);     // gyro_z
-    put_u16_le(buf, 32, sensors.battery_mv);       // battery_mv
+    put_u64_le(buf, 0, ts_ms);
+    put_i32_le(buf, 8, sensors.accel_mg[0]);
+    put_i32_le(buf, 12, sensors.accel_mg[1]);
+    put_i32_le(buf, 16, sensors.accel_mg[2]);
+    put_i32_le(buf, 20, sensors.gyro_mdps[0]);
+    put_i32_le(buf, 24, sensors.gyro_mdps[1]);
+    put_i32_le(buf, 28, sensors.gyro_mdps[2]);
+    put_u16_le(buf, 32, sensors.battery_mv);
 
-    // Wheeled extra (30 bytes)
-    put_i32_le(buf, 34, sensors.odom_dist_mm);     // odom_dist_mm
-    put_i32_le(buf, 38, sensors.odom_heading_cdeg); // odom_hdg_cdeg
-    put_i64_le(buf, 42, sensors.enc_left);         // encoder_l
-    put_i64_le(buf, 50, sensors.enc_right);        // encoder_r
-    put_u16_le(buf, 58, sensors.range_front);      // range_front
-    put_u16_le(buf, 60, sensors.range_right);      // range_right
-    put_u16_le(buf, 62, sensors.sensor_flags);     // sensor_flags
+    put_i32_le(buf, 34, sensors.odom_dist_mm);
+    put_i32_le(buf, 38, sensors.odom_heading_cdeg);
+    put_i64_le(buf, 42, sensors.enc_left);
+    put_i64_le(buf, 50, sensors.enc_right);
+    put_u16_le(buf, 58, sensors.range_front);
+    put_u16_le(buf, 60, sensors.range_right);
+    put_u16_le(buf, 62, sensors.sensor_flags);
 }
 
-/// Parse a received frame. Returns (pkt_type, payload_start, payload_len) or None.
+/// `(packet type, payload start, payload length)`, or nothing if the magic, length, or CRC does not hold.
 fn parse_frame(buf: &[u8], len: usize) -> Option<(u8, usize, usize)> {
     if len < FRAME_OVERHEAD {
         return None;
@@ -765,7 +640,6 @@ fn parse_frame(buf: &[u8], len: usize) -> Option<(u8, usize, usize)> {
     if len < expected_total {
         return None;
     }
-    // Verify CRC
     let crc_idx = 5 + payload_len;
     let computed = crc8(&buf[..crc_idx]);
     if computed != buf[crc_idx] {
@@ -773,8 +647,6 @@ fn parse_frame(buf: &[u8], len: usize) -> Option<(u8, usize, usize)> {
     }
     Some((pkt_type, 5, payload_len))
 }
-
-// ── ActuatorCmd decode ──────────────────────────────────────────────────────
 
 fn apply_actuator_cmd(payload: &[u8], now_ms: u64) -> Option<behave::Remote> {
     if payload.len() < ACT_HDR_SIZE {
@@ -786,35 +658,24 @@ fn apply_actuator_cmd(payload: &[u8], now_ms: u64) -> Option<behave::Remote> {
     let _ = authority_submit(PKT_ACTUATOR, payload);
 
     if flags & FLAG_EMERGENCY != 0 {
-        // **An emergency, told to the kernel AS an emergency**: `estop`
-        // latches, stops the drivetrain, disarms and records. An ordinary
-        // zero does not latch, and leaves no record of the companion's call.
+        // `estop` latches, stops the drivetrain, disarms, and records. An ordinary zero does none of that.
         // SAFETY: written once by `motor_caps_init`; read by value.
         let cap_l = unsafe { CAP_LEFT };
         let _ = MotorClient::new(Regs(cap_l)).estop();
-        // The stop as a fallback if the kernel refused the call; a no-op once
-        // the latch is on.
+        // Fallback if the kernel refused the call. A no-op once the latch is on.
         motor_stop();
         return Some(behave::Remote::stop(now_ms));
     }
     let ch_data = &payload[ACT_HDR_SIZE..];
     if n_channels >= 2 && ch_data.len() >= 4 {
-        // Signed percent per wheel; the command carries the sign itself.
         let (left, right) = (get_i16_le(ch_data, 0) as i32, get_i16_le(ch_data, 2) as i32);
         return Some(behave::Remote { left, right, at_ms: now_ms });
     }
     None
 }
 
-// ── Main loop ───────────────────────────────────────────────────────────────
-
-/// Open the companion link as a `Cap<Socket>` and return the raw handle, or -1.
-///
-/// A handle rather than a socket index: every call below takes it, the kernel
-/// refuses an untyped shutdown of the socket behind it, and closing the same
-/// handle twice is refused as stale instead of closing whatever socket took
-/// the number next. This client reconnects forever, which is exactly the
-/// program that used to leak a socket per reconnect.
+/// Raw `Cap<Socket>` handle, or -1.
+/// A handle, not a socket index. Closing it twice is refused as stale instead of closing whatever socket took the number next.
 fn connect_to_companion(ip: [u8; 4], port: u16) -> isize {
     let cap = sys::socket_typed(sys::SocketKind::TCP4, None);
     if cap < 0 {
@@ -829,9 +690,7 @@ fn connect_to_companion(ip: [u8; 4], port: u16) -> isize {
     cap
 }
 
-/// One exchange with the companion: the sensor frame out, every frame in. A drive
-/// command updates `remote`; a frame asking for authority goes to the kernel;
-/// the predictive channel updates `predict`. `false` when the session ended.
+/// Sensor frame out, then the frames that came in. `false` when the session ended.
 fn exchange(sock: u32, sensors: &SensorData, remote: &mut Option<behave::Remote>,
             predict: &mut Option<behave::Predict>, now_ms: u64, last_rx: &mut u64,
             recv_raw: &mut [u8; RECV_RAW_SIZE]) -> bool {
@@ -839,16 +698,12 @@ fn exchange(sock: u32, sensors: &SensorData, remote: &mut Option<behave::Remote>
     let mut frame = [0u8; SENSOR_FRAME_SIZE];
     build_sensor_payload(&mut payload, sensors);
     let frame_len = build_frame(&mut frame, PKT_SENSOR, &payload);
-    // The send never waits: a camera frame still owed goes first, and this
-    // cycle's sensor frame is then dropped and counted, not queued behind it.
-    // What the engine reads below is never held back by a send.
+    // A camera frame still owed goes first. This cycle's sensor frame is dropped and counted, not queued behind it. The receive is not held for the send.
     if link::queue_frame(&frame[..frame_len], now_ms).is_err() || link::pump(sock, now_ms) == link::Pump::Failed {
         sys::print(b"[companion_client] Send failed or stalled, disconnecting\n");
         return false;
     }
-    // Frames are opened in `link::feed` BEFORE this client's own
-    // MAGIC/TYPE/LEN/CRC8 framing sees a byte; a frame that fails the AEAD
-    // ends the session.
+    // `link::feed` opens frames before this client's own framing sees a byte. A frame that fails the AEAD ends the session.
     let (n, wire): (isize, &[u8]) = match recv_ring(sock) {
         Some(n) => (n, recv_bytes(n)),
         None => {
@@ -875,8 +730,7 @@ fn exchange(sock: u32, sensors: &SensorData, remote: &mut Option<behave::Remote>
             }
             PKT_PREDICT => *predict = behave::Predict::decode(body, now_ms),
             PKT_ESTOP => {
-                // The companion's standing command and prediction do not survive
-                // its e-stop.
+                // The companion's standing command and prediction do not survive its e-stop.
                 *remote = Some(behave::Remote::stop(now_ms));
                 *predict = None;
                 // An e-stop the kernel did not take is still carried out here.
@@ -885,7 +739,7 @@ fn exchange(sock: u32, sensors: &SensorData, remote: &mut Option<behave::Remote>
                     let _ = MotorClient::new(Regs(unsafe { CAP_LEFT })).estop();
                 }
             }
-            // The engine's own report to the kernel: a companion cannot send it.
+            // The engine's own report. A companion cannot send this.
             PKT_LINK_STATE => {}
             other => {
                 let _ = authority_submit(other, body);
@@ -903,7 +757,6 @@ fn exchange(sock: u32, sensors: &SensorData, remote: &mut Option<behave::Remote>
     true
 }
 
-/// Dial the companion, run the encrypted handshake and send the status frame.
 fn dial(ip: [u8; 4], port: u16, rekey_secs: u64, now_ms: u64) -> Option<u32> {
     sys::print(b"[companion_client] Connecting to companion server...\n");
     let sock = connect_to_companion(ip, port);
@@ -913,9 +766,11 @@ fn dial(ip: [u8; 4], port: u16, rekey_secs: u64, now_ms: u64) -> Option<u32> {
     }
     sys::println(b"[companion_client] Connected!");
     // SAFETY: written once before the engine loop; read by value.
-    let (statics, pinned) = unsafe { (LINK_STATICS, COMPANION_PK) };
-    let Some((kernel_sk, xx_pk)) = statics else { sys::exit(1) };
-    if !link::handshake(sock as u32, unsafe { ENTROPY_CAP }, &kernel_sk, &xx_pk, pinned.as_ref(),
+    let (ep, pinned) = unsafe { (LINK_EP, COMPANION_PK) };
+    let Some(ep) = ep else { sys::exit(1) };
+    let Some(dh) = link::LinkDh::acquire(ep) else { sys::exit(1) };
+    let Some(pinned) = pinned else { sys::exit(1) };
+    if !link::handshake(sock as u32, unsafe { ENTROPY_CAP }, dh, &pinned,
                         rekey_secs.saturating_mul(1_000_000_000)) {
         link::end();
         sys::close_typed(sock as u32);
@@ -931,11 +786,7 @@ fn dial(ip: [u8; 4], port: u16, rekey_secs: u64, now_ms: u64) -> Option<u32> {
     Some(sock as u32)
 }
 
-/// The layers the kernel's switches enable (`behavior enable|disable`,
-/// CONFIG.INI `behavior_l1_enabled` .. `_l3_` at boot), read through the
-/// `Behavior` interface: bit `n` for layer `n`. A refused or failed read keeps
-/// `last`; with no grant, only the obstacle layer, which can only stop or turn
-/// away: an engine that cannot read its switches never drives on its own.
+/// Bit `n` is the kernel's switch for layer `n`. A refused read keeps `last`. With no grant, only the obstacle layer: an engine that cannot read its switches never drives on its own.
 fn layers_now(last: behave::Layers) -> behave::Layers {
     // SAFETY: single-threaded; written once before the engine loop.
     let cap = unsafe { CAP_BEHAVIOR };
@@ -954,14 +805,9 @@ fn layers_now(last: behave::Layers) -> behave::Layers {
 /// The `behavior` endpoint, 0 for none.
 static mut CAP_BEHAVIOR: u32 = 0;
 
-// ── The camera on the companion link ────────────────────────────────────────────
-
-/// The camera message in progress, sealed from here into the link's transmit
-/// buffer. In .bss, not on the 16 KiB user stack.
+/// The camera message being sealed into the link's transmit buffer. In `.bss`, not on the 16 KiB user stack.
 static mut CAMERA_MSG: [u8; camera::MSG_MAX] = [0; camera::MSG_MAX];
 
-/// The engine's reading of the camera: the frame endpoint, the buffer the
-/// kernel copies a frame into and the pace.
 struct Camera {
     ep: u32,
     buf: sys::dev::FrameBuffer,
@@ -993,9 +839,7 @@ impl Camera {
         })
     }
 
-    /// One engine cycle on a session: send what the socket owes, and when a
-    /// frame is due and nothing is owed, take the newest and queue it. `false`
-    /// ends the session.
+    /// Send what the socket already owes. If a frame is due and nothing is owed, queue the newest. `false` ends the session.
     fn step(&mut self, sock: u32, now_ms: u64) -> bool {
         if link::pump(sock, now_ms) == link::Pump::Failed {
             sys::println(b"[companion_client] camera: the socket took nothing, ending the session");
@@ -1048,15 +892,13 @@ impl Camera {
         link::pump(sock, now_ms) != link::Pump::Failed
     }
 
-    /// The session ended: stop reading, so the kernel stops capturing, and
-    /// start the next one with a frame due.
+    /// Stop reading so the kernel stops capturing, and start the next session with a frame due.
     fn end_session(&mut self) {
         let _ = sys::dev::frame_close(self.ep);
         self.pacer.reset();
     }
 }
 
-/// One line when the kind of the model's answer changes, not one per cycle.
 fn report_ml(o: Option<ml::MlOutcome>) {
     let Some(o) = o else { return };
     let mut line = Line::new();
@@ -1081,9 +923,7 @@ fn layer_name(w: behave::Winner) -> &'static [u8] {
     }
 }
 
-/// The link to the companion (or its verdict) is lost: what the profile does
-/// at once, then the report that arms the kernel's side. A drone's engine
-/// leaves the drive alone; the flight failsafe takes over.
+/// Lost link or verdict: the profile's immediate action, then the report that arms the kernel. A drone leaves the drive to the flight failsafe.
 fn lose_link(profile: containment::Profile, state: u8) {
     if profile.effects().stop_drive {
         motor_stop();
@@ -1091,12 +931,6 @@ fn lose_link(profile: containment::Profile, state: u8) {
     report_link(state);
 }
 
-/// The engine: every period read the sensors, exchange with the companion while
-/// a session is up (dialling again every `CONNECT_RETRY_MS` while none is and
-/// the link has its keys, `companion`),
-/// choose a layer and publish its command to the drivetrain's effect loop.
-/// The companion's command goes through the io_ring when there is one. A
-/// change of winner prints `[behave] <layer> drives (l,r)`.
 fn engine(companion: Option<([u8; 4], u16)>, rekey_secs: u64) -> ! {
     let mut sensors = SensorData::new();
     let mut recv_raw = [0u8; RECV_RAW_SIZE];
@@ -1167,8 +1001,6 @@ fn engine(companion: Option<([u8; 4], u16)>, rekey_secs: u64) -> ! {
             behave::range_reading(sensors.range_front, sensors.range_fresh),
             behave::range_reading(sensors.range_right, sensors.range_fresh),
         );
-        // L1 asks the model on two fresh distances; without them the verdict is
-        // missing and L1 stops.
         let (ml, ml_outcome) = ml::verdict_for(layers.avoid, front_mm, right_mm, |f, r| mlcall::ask(ml_link, f, r));
         if ml_outcome.is_some() && last_ml != Some(ml_outcome) {
             report_ml(ml_outcome);
@@ -1214,12 +1046,7 @@ fn engine(companion: Option<([u8; 4], u16)>, rekey_secs: u64) -> ! {
     }
 }
 
-/// Parse `behavior_server_ip` / `behavior_server_port` out of
-/// `/fat/CONFIG.INI`. Returns `None` if the file cannot be read or the keys
-/// are absent, so the caller can keep its compiled-in default.
-/// Format `[companion_client] Companion server A.B.C.D:PORT (CONFIG.INI|default)\n`
-/// into `out`, returning the byte count. Built as one buffer so it can go out
-/// in a single `write()` and cannot be interleaved mid-line.
+/// The address line in `out`. One buffer, so one `write()` cannot be sliced mid-line.
 fn fmt_addr_line(out: &mut [u8; 96], ip: [u8; 4], port: u16, from_cfg: bool) -> usize {
     let mut n = 0usize;
     let push = |b: u8, n: &mut usize, out: &mut [u8; 96]| {
@@ -1247,20 +1074,11 @@ fn fmt_addr_line(out: &mut [u8; 96], ip: [u8; 4], port: u16, from_cfg: bool) -> 
     n
 }
 
-// ── V1.9: the auth envelope's key, read the same way the kernel reads it ──
-
-/// The entropy endpoint's handle, looked up once by [`entropy_init`].
+/// Looked up once by [`entropy_init`], before the first dial.
 static mut ENTROPY_CAP: u32 = 0;
 
-/// Look up the entropy endpoint and prove the pool answers, before the first
-/// dial.
-///
-/// Returns the refusal's outcome code on failure: `NO_RESOURCE` when the task
-/// holds no capability to the kernel-hosted `entropy` endpoint, `NOT_READY`
-/// when the pool is unseeded (no entropy source fed it at boot, and nothing
-/// seeds it later in the same boot), or what the interface answered. Every
-/// handshake draws its ephemeral key from this pool, so without it there is
-/// no link to run.
+/// Prove the entropy pool answers before the first dial.
+/// A missing capability is `NO_RESOURCE`, an unseeded pool is `NOT_READY`, otherwise the interface's own code. Every handshake draws its ephemeral key from this pool.
 fn entropy_init() -> Result<(), u32> {
     let Some(ep) = sys::dev::lookup(sys::dev::key::ENTROPY, 0) else {
         return Err(sys::dev::outcome::NO_RESOURCE);
@@ -1277,84 +1095,49 @@ fn entropy_init() -> Result<(), u32> {
     Ok(())
 }
 
-/// The link's two statics, once loaded by [`link_key_init`]: the robot's static
-/// private key and the public key a `Noise_XX` companion must show, both derived
-/// by the kernel. The board key they come from never reaches this task. `None`
-/// until then (or if the task holds no `linkkey` endpoint, or the kernel holds no
-/// key) -- `run()` refuses to start the receive loop in that case; see its own
-/// call site.
-static mut LINK_STATICS: Option<([u8; 32], [u8; 32])> = None;
+/// The `linkkey` endpoint that holds the robot's static key. The board key and the static private key never reach this task. `None` until [`link_key_init`], or if there is no endpoint or no key.
+static mut LINK_EP: Option<u32> = None;
 
-/// The companion's pinned static Noise key from the signed topology's
-/// `[peer.companion]` row, loaded with the link key. `None`: nothing pinned, the
-/// link is `Noise_XX`.
+/// The companion's static Noise key, pinned by the signed topology. `None` until [`link_key_init`] finds one; without it the link does not start.
 static mut COMPANION_PK: Option<[u8; 32]> = None;
 
-/// Load the link's static keys, derived from the SAME reserved sector the
-/// kernel's own link reads (`kernel/src/main.rs`), and the companion's pinned
-/// static key from the same endpoint.
-///
-/// this used to open `/fat/LINK.KEY` directly — the
-/// SAME bytes the kernel's own load read, back off the exported FAT volume
-/// the reserved sector exists to take them off of. The kernel stopped
-/// keeping a FAT copy that day (`kernel/src/reserved_tail.rs`,
-/// `LINK_KEY`), so this now goes through
-/// the kernel-hosted `linkkey` endpoint instead: look up the endpoint the
-/// topology grants the autorun task (singleton, like the motor/sensor caps
-/// above — resource `0`), then read through it.
-///
-/// Returns `false` if the task holds no `linkkey` endpoint, the kernel answers
-/// short, or the key is all-zero (the same zero-key trap
-/// `safety::operator_authority_init` already refuses — a provisioning step
-/// that silently no-ops must not make this EASIER to bypass than a real key
-/// would).
+/// Check the link's static key answers, and load the companion's pinned key through the `linkkey` endpoint.
+/// `false` if the task holds no endpoint, the kernel answers short, the key is all zeros, or the topology pins no companion key. An all-zero key must not be easier to pass than a real one.
 fn link_key_init() -> bool {
     let Some(ep) = sys::dev::lookup(sys::dev::key::LINK_KEY, 0) else { return false };
-    let (mut sk, mut xx_pk) = ([0u8; 32], [0u8; 32]);
-    if sys::dev::link_statics_read(ep, &mut sk, &mut xx_pk).is_err() || sk.iter().all(|&b| b == 0) {
-        link::wipe(&mut sk);
+    if link::LinkDh::acquire(ep).is_none() {
         return false;
     }
-    // A failed call is not "nothing pinned": it would downgrade `IK` to `XX`.
     let Ok(pinned) = sys::dev::companion_pk_read(ep) else { return false };
+    let Some(pinned) = pinned else {
+        sys::println(b"[companion_client] link: no companion pin in the topology");
+        return false;
+    };
     // SAFETY: single-threaded process; written once here, before
     // `companion_client_loop` (the only reader) can run.
     unsafe {
-        LINK_STATICS = Some((sk, xx_pk));
-        COMPANION_PK = pinned;
+        LINK_EP = Some(ep);
+        COMPANION_PK = Some(pinned);
     }
     true
 }
 
 fn read_companion_addr() -> Option<([u8; 4], u16)> {
-    // The trailing NUL is load-bearing: the kernel reads this path with
-    // copy_cstr_from_user, i.e. it scans for a terminator rather than using
-    // the slice length. Without one the kernel walks past the literal into
-    // whatever the linker put next.
-    //
-    // `sys::cstr!` appends it at compile time so it cannot be forgotten
-    // again; the open also rejects an unterminated slice outright instead of
-    // letting the kernel scan.
-    //
-    // The open hands back a `Cap<File>` with READ, read through and closed
-    // when it is dropped: NODE_OPENAT, NODE_READ and SYS_CAP_CLOSE, so this
-    // file and the companion-link socket cannot be mistaken for each other.
+    // The trailing NUL is load-bearing. The kernel scans for a terminator (`copy_cstr_from_user`) instead of using the slice length, and walks past the literal without one.
     let mut buf = [0u8; 1024];
     let n = read_config(&mut buf);
     if n == 0 { return None; }
     let data = &buf[..n];
 
     let ip = find_value(data, b"behavior_server_ip").and_then(parse_ipv4)?;
-    // A missing port is not fatal: the IP is the part that was wrong.
+    // A missing port defaults to 9000. The address is the part that has to be right.
     let port = find_value(data, b"behavior_server_port")
         .and_then(parse_u16)
         .unwrap_or(9000);
     Some((ip, port))
 }
 
-/// `companion_client_rekey_secs` from `/fat/CONFIG.INI`, through
-/// `azos_crypto::secure_channel::rekey_interval_secs`: the one-hour default when the
-/// key is absent or unreadable, never longer, never under its 5 s floor.
+/// `companion_client_rekey_secs` from `/fat/CONFIG.INI`. Absent or unreadable means the one-hour default. Never longer, never under the 5 s floor.
 fn rekey_interval_from_config() -> u64 {
     use azos_crypto::secure_channel::rekey_interval_secs;
     let mut buf = [0u8; 1024];
@@ -1366,23 +1149,20 @@ fn rekey_interval_from_config() -> u64 {
     rekey_interval_secs(requested)
 }
 
-/// The first read of `/fat/CONFIG.INI` into `buf`: its byte count, 0 when it
-/// does not open.
+/// Bytes read from `/fat/CONFIG.INI`, or 0 when it does not open.
 fn read_config(buf: &mut [u8]) -> usize {
     let Ok(file) = sys::fs::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ) else { return 0 };
     sys::fs::read(file.as_ref(), buf).unwrap_or(0)
 }
 
-/// Value of `key=` on its own line, up to end-of-line. Whitespace-trimmed.
+/// Text after `key=` on its own line, whitespace-trimmed.
 fn find_value<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
     let mut i = 0usize;
     while i < data.len() {
-        // Start of a line.
         let line_start = i;
         while i < data.len() && data[i] != b'\n' { i += 1; }
         let mut line_end = i;
-        if i < data.len() { i += 1; } // step over the newline
-        // Trim trailing CR/space.
+        if i < data.len() { i += 1; }
         while line_end > line_start
             && (data[line_end - 1] == b'\r' || data[line_end - 1] == b' ')
         {
@@ -1440,40 +1220,23 @@ fn parse_u16(v: &[u8]) -> Option<u16> {
 fn run() {
     sys::println(b"[companion_client] Starting the behaviour engine and companion protocol client");
 
-    // Before the network, before anything: every motor write below - the
-    // emergency stop, the disconnect stop, the panic-handler stop - now goes
-    // through the typed call, which needs a handle. Without one this process
-    // would accept actuator packets and carry none of them out, and its panic
-    // handler would stop nothing while the log still said it had. Refusing to
-    // start is the only honest outcome.
+    // Every motor write, the panic handler included, needs a handle. Without one this process would accept commands it cannot carry out.
     sensor_caps_init();
     if !motor_caps_init() {
         sys::println(b"[companion_client] FATAL no motor capabilities - refusing to run");
         sys::exit(1);
     }
-    // After the motor capabilities: every entry on the ring is checked
-    // against them.
+    // After the motor capabilities. Every ring entry is checked against them.
     motor_ring_init();
     recv_buf_init();
 
-    // refuse to start without the link key (or without the companion's
-    // pinned key, when the topology pins one). The link is only ever a Noise
-    // session keyed from it; without it there is nothing to run, and this is
-    // the gate's autorun and the one ring-3 network client that drives the
-    // motors, so "refuse to start" is the honest outcome here, same
-    // reasoning as the motor capability check two lines up.
-    // No key, no entropy: no companion link (never in plaintext), but the engine
-    // still chooses for the layers that need no companion.
+    // No key: no companion link, and never in plaintext. The engine still chooses for the layers that need no companion.
     let mut companion = link_key_init();
     if !companion {
         sys::println(b"[companion_client] link key (or the companion key) unavailable - the companion link stays down");
     }
 
-    // Every connection runs the Noise handshake with an
-    // ephemeral key drawn from the kernel entropy pool. An unseeded pool is
-    // refused by the kernel (`NOT_READY`) and does not become seeded later in
-    // the boot, so the only honest outcome is not to run the link — the same
-    // rule the kernel's own handshake applies on an enforced build.
+    // Every handshake draws an ephemeral key from the kernel pool. An unseeded pool returns `NOT_READY` and is not seeded later in this boot, so the link stays down.
     if let Err(rc) = entropy_init() {
         let mut line = Line::new();
         line.push(b"[companion_client] entropy refused outcome=");
@@ -1484,25 +1247,9 @@ fn run() {
     }
     let rekey_secs = rekey_interval_from_config();
 
-    // Companion server address, read from /fat/CONFIG.INI.
-    //
-    // This used to be a hardcoded 192.168.1.2 with a "TODO: read from
-    // CONFIG.INI" beside it, which meant the client could never reach
-    // anything under QEMU (SLIRP puts the host at 10.0.2.2) and silently
-    // burned its retry loop against an address that does not exist. The
-    // symptom was misleading in a specific way: the log said "Connected!"
-    // and then "Send failed", which reads like a transport bug rather than
-    // a client aimed at the wrong place.
-    //
-    // Falls back to the old literal if the file is missing or unparseable,
-    // so a deployment that relied on the compiled-in default still behaves
-    // as before.
     let from_cfg = read_companion_addr();
     let (companion_ip, companion_port) = from_cfg.unwrap_or(([192, 168, 1, 2], 9000));
-    // One write() for the whole line. The UART guard the kernel takes covers
-    // a single write; a line assembled from several print calls can still be
-    // sliced by another hart's kprintln between them, which is exactly how
-    // this line first came out as "Companion server [IPC] service_heartbeat = 0".
+    // One `write` for the whole line. The kernel's UART guard covers a single write, and another hart can slice a line built from several prints.
     {
         let mut line = [0u8; 96];
         let n = fmt_addr_line(&mut line, companion_ip, companion_port, from_cfg.is_some());

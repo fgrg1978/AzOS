@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Adc` interface the kernel hosts (`adc.<n>`): one-shot reads and sample
-//! batches into a client's queue. Without `BOARD_IO` no `Adc` is served.
+//! Kernel-hosted `Adc` (`adc.<n>`): one-shot reads and sample batches into a client's queue. Without `BOARD_IO` no `Adc` is served.
 
 use azos_abi::cap::CapPerms;
 use azos_devif::adc::{self, Record, RecordSink, SampleQueue};
@@ -32,7 +31,6 @@ impl RecordSink for RecordRing {
     }
 }
 
-/// One channel's port and the queue its batch fills.
 struct AdcHost {
     port: AdcPort,
     queue: Option<QueueEnd>,
@@ -48,7 +46,7 @@ macro_rules! adc_hosts {
 
 static ADC: SpinLock<[AdcHost; adc::CHANNELS as usize]> = SpinLock::new(adc_hosts!(0 1 2 3 4 5 6 7));
 
-/// End the channel's batch (the lock is held); the samples the queue took.
+/// End the channel's batch (the caller holds the lock). Returns the samples the queue took.
 fn end_batch(host: &mut AdcHost) -> Out<u32> {
     host.queue = None;
     host.gen = host.gen.wrapping_add(1);
@@ -104,8 +102,7 @@ pub(crate) fn pump(now_ns: u64, poll_ns: u64) -> Option<u64> {
     next
 }
 
-/// The `Adc` interface for one caller, channel `adc.<badge>`. `set_rate` is
-/// `EXEC`: it retunes the converter every channel shares.
+/// `Adc` for one caller, channel `adc.<badge>`. `set_rate` is `EXEC`: it retunes the converter every channel shares.
 pub struct AdcServer(pub Caller);
 
 impl AdcServer {
@@ -182,5 +179,4 @@ impl azos_devif::Adc for AdcServer {
     }
 }
 
-/// The row of `Adc` in the kernel's endpoint table.
 pub const ROW: crate::row::Hosted = crate::hosted!(azos_devif::key::ADC, azos_devif::AdcIdl, AdcServer);

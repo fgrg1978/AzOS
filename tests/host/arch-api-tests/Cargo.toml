@@ -18,6 +18,12 @@ azos_arch_api = { path = "../../../arch/api", features = ["lat-trace"] }
 # it seeds (`entropy_tests`).
 azos_crypto = { path = "../../../crates/core/crypto" }
 
+[dev-dependencies]
+azos_abi = { path = "../../../crates/core/abi" }
+azos_mm = { path = "../syscall-tests/shims/mm", package = "syscall_test_mm" }
+mm_test_arch = { path = "../mm-tests/shims/arch" }
+syscall_test_arch = { path = "../syscall-tests/shims/arch" }
+
 # `aarch64_its` (below, pulled via `#[path]`) carries
 # `#[cfg(feature = "its-skip-mapti")]` — declared here too, mirroring
 # `arch/aarch64/Cargo.toml`'s own feature of the same name, purely

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `crates/drivers/baro/src/chip.rs`, the BMP280 over an `I2cCall`, against a
-//! register file served as the `I2c` interface, with the calibration and the
-//! worked example of the Bosch datasheet (section 3.12).
+//! Bosch BMP280 datasheet section 3.12: the calibration block and the worked example.
 
 #[path = "../../../../crates/drivers/baro/src/chip.rs"]
 mod chip;
@@ -30,8 +28,7 @@ fn bmp() -> Dev {
     d
 }
 
-/// Init reads the id and the 26-byte calibration block, then writes the
-/// configuration, forced mode last.
+/// Forced mode is written last.
 #[test]
 fn probe_reads_the_calibration_then_configures() {
     let d = bmp();
@@ -43,7 +40,6 @@ fn probe_reads_the_calibration_then_configures() {
     );
 }
 
-/// A BME280 (0x60) is accepted, anything else refused before the calibration.
 #[test]
 fn probe_accepts_the_bme280_and_refuses_other_parts() {
     let d = bmp();
@@ -55,8 +51,7 @@ fn probe_accepts_the_bme280_and_refuses_other_parts() {
     assert_eq!(d.log(), [Op::Read(0xD0, 1)]);
 }
 
-/// **A NAK is an error, never a value**, at every step of the probe.
-/// **Canary:** the NAK check in `azos_devif::i2c::{read_regs, write_bytes}`
+/// Canary: the NAK check in `azos_devif::i2c::{read_regs, write_bytes}`
 /// returns `Ok` whatever the code: these go red.
 #[test]
 fn a_nak_is_reported_at_every_step_of_probe() {
@@ -73,7 +68,7 @@ fn a_nak_is_reported_at_every_step_of_probe() {
     }
 }
 
-/// The datasheet's example: 25.08 C and 100653 Pa.
+/// Datasheet example: 25.08 C and 100653 Pa.
 #[test]
 fn compensation_reproduces_the_datasheet_example() {
     let d = bmp();
@@ -84,8 +79,7 @@ fn compensation_reproduces_the_datasheet_example() {
     assert_eq!(r.pressure_pa, 100653);
 }
 
-/// A read triggers a forced measurement, polls STATUS while it is measuring
-/// (bit 3), then reads the six data registers in one burst.
+/// STATUS bit 3 is measuring. The six data registers are one burst.
 #[test]
 fn a_read_triggers_polls_and_reads_one_burst() {
     let d = bmp();
@@ -107,8 +101,6 @@ fn a_read_triggers_polls_and_reads_one_burst() {
     );
 }
 
-/// A sensor that never finishes is given up on after the bound, and the
-/// burst that follows is read as it is.
 #[test]
 fn a_wedged_measuring_bit_is_bounded() {
     let d = bmp();
@@ -120,8 +112,6 @@ fn a_wedged_measuring_bit_is_bounded() {
     assert_eq!(polls as u32, MEASURING_POLL_MAX_ITERS);
 }
 
-/// A read whose trigger, status poll or burst is not acknowledged is the
-/// outcome code, not the previous conversion's bytes.
 #[test]
 fn a_nak_during_a_read_is_not_data() {
     for step in 0..3 {
@@ -133,9 +123,7 @@ fn a_nak_during_a_read_is_not_data() {
     }
 }
 
-/// The host keeps the calibration between reads and hands it back: a chip
-/// built from it reads what the probed one does, and an unprobed (zero)
-/// calibration publishes no pressure rather than dividing by zero.
+/// A zero calibration publishes no pressure rather than dividing by zero.
 #[test]
 fn a_host_that_keeps_the_calibration_reads_the_same() {
     let d = bmp();

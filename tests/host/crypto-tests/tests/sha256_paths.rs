@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Every portable SHA-256 block path against FIPS 180-4 vectors and the
-//! padding boundaries: the generic path (`sha2::compress256`), then the
-//! riscv64 Zbb/Zknh template with portable rotates (`blocks_wide`)
-//! installed through `select_hook`. One test, in its own binary: the
-//! selection is process-global.
+//! Portable SHA-256 paths against FIPS 180-4 and the padding boundaries.
+//! One test in its own binary: `select_hook` is process-global.
 
 use azos_crypto::sha256::{backend, blocks_wide, select_hook, sha256, Sha256};
 
@@ -57,8 +54,7 @@ fn vectors(path: &str) {
     assert_eq!(h.finalize(), hex("cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"),
         "{path}: one million 'a'");
 
-    // `u64` storage: offsets 0, 4 and 1 are 8-aligned, 4-aligned and odd,
-    // so every branch of the word-load alignment test runs.
+    // Offsets 0, 4 and 1 are 8-aligned, 4-aligned and odd, so each word-load branch runs.
     let mut store = vec![0u64; 1100 / 8 + 2];
     // SAFETY: a u64 buffer viewed as its bytes.
     let bytes = unsafe { core::slice::from_raw_parts_mut(store.as_mut_ptr() as *mut u8, store.len() * 8) };
@@ -69,8 +65,7 @@ fn vectors(path: &str) {
         for &(n, want) in PATTERN {
             let m = &bytes[off..off + n];
             assert_eq!(sha256(m), hex(want), "{path}: {n} bytes at offset {off}");
-            // Streamed in uneven pieces: partial-buffer fills, a whole block
-            // straight from the input, and a tail.
+            // Uneven pieces: a partial fill, a whole block from the input, and a tail.
             let mut h = Sha256::new();
             let mut rest = m;
             for step in [1usize, 7, 64, 63, 65, 128].iter().cycle() {

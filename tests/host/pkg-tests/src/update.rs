@@ -70,6 +70,8 @@ fn bundle(epoch: u32, fw: u32, platform: u8, parts: &Parts, key: &SigningKey) ->
     b.extend_from_slice(&[0, 0, 0]);
     b.extend_from_slice(&(parts.len() as u16).to_le_bytes());
     b.extend_from_slice(&64u16.to_le_bytes());
+    b.extend_from_slice(&ISSUED.to_le_bytes());
+    b.extend_from_slice(&EXPIRES.to_le_bytes());
     for (kind, name, bytes) in parts {
         b.push(*kind);
         b.extend_from_slice(&[0, 0, 0]);
@@ -128,8 +130,26 @@ fn an_update_is_staged_into_the_inactive_slot_and_the_decision_is_journalled() {
     assert_eq!(j[0].image_hash_prefix, reply[1], "the record names the manifest");
     assert_eq!((j[0].n[0], j[0].n[1], j[0].n[2]), (7, 0, 5 << 8 | 2), "7 parts, no signer, epoch 5, slot B + 1");
     // The manifest's id is the first eight bytes of its signature.
-    let sig_at = 24 + 7 * 52;
+    let sig_at = azos_packages::update::HEAD_LEN + 7 * 52;
     assert_eq!(reply[1], u64::from_be_bytes(b[sig_at..sig_at + 8].try_into().unwrap()));
+}
+
+#[test]
+fn expired_update_refused() {
+    let mut r = rig();
+    for (wall, want) in [(EXPIRES, "update expired"), (EXPIRES + DAY, "update expired")] {
+        r.vol.borrow_mut().wall = wall;
+        let b = good(5);
+        let (cap, len) = r.put(7, &b);
+        assert_eq!(step_name(r.service().update(cap, len)[0]), want, "clock {wall}");
+        assert!(!has_marker(&r, 'B'));
+        assert_eq!(r.vol.borrow().journal().last().map(|j| j.verdict), Some(Verdict::Refuse as u8), "on record");
+    }
+    r.vol.borrow_mut().wall = EXPIRES - DAY;
+    let b = good(5);
+    let (cap, len) = r.put(7, &b);
+    assert_eq!(r.service().update(cap, len)[0], 0);
+    assert!(has_marker(&r, 'B'));
 }
 
 #[test]
@@ -293,6 +313,7 @@ fn every_update_refusal_prints_the_name_of_its_step() {
         (Refusal::Extra, "update extra file"),
         (Refusal::KernelSig, "update kernel signature"),
         (Refusal::Envelope, "update held by envelope"),
+        (Refusal::Expired, "update expired"),
     ];
     assert_eq!(cases.len() as u64, STEPS);
     for (r, name) in cases {
@@ -542,7 +563,7 @@ fn made_by_the_tool(epoch: u32, fw: u32, ps: &Parts) -> Option<Vec<u8>> {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("key.bin"), [0x5a; 32]).unwrap();
-    let mut args: Vec<String> = ["bundle", "out.azu", "--epoch", &epoch.to_string(), "--fw-version", &fw.to_string(), "--priv", "key.bin"]
+    let mut args: Vec<String> = ["bundle", "out.azu", "--epoch", &epoch.to_string(), "--fw-version", &fw.to_string(), "--priv", "key.bin", "--issued", &ISSUED.to_string(), "--valid-days", "30"]
         .iter()
         .map(|s| s.to_string())
         .collect();

@@ -123,8 +123,10 @@ pub struct SignedFiles<'a> {
     pub sched: &'a [u8],
 }
 
-/// What the loader checks the binding against, and how strictly (Kconfig
-/// `TOPOLOGY_BIND_DEVICE`, `TOPOLOGY_COUNTER_FLOOR`).
+/// What the loader checks the binding against, and how strictly. The kernel
+/// and the package installer always bind ([`DeviceContext::bound`]); an image
+/// with no device record and no floor store (the micro kernel, whose files
+/// are linked in) checks the signature and SCHED.TOM's hash only.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DeviceContext {
     /// This device's id (the device record CONFIG.SIG v2 uses), if any.
@@ -138,14 +140,9 @@ pub struct DeviceContext {
 }
 
 impl DeviceContext {
-    /// The Kconfig policy, with this device's id and floor.
-    pub const fn kconfig(device_id: Option<[u8; DEVICE_ID_LEN]>, floor: u64) -> Self {
-        Self {
-            device_id,
-            floor,
-            bind_device: azos_limits::TOPOLOGY_BIND_DEVICE,
-            enforce_floor: azos_limits::TOPOLOGY_COUNTER_FLOOR,
-        }
+    /// `device` and `counter` required, against this device's id and floor.
+    pub const fn bound(device_id: Option<[u8; DEVICE_ID_LEN]>, floor: u64) -> Self {
+        Self { device_id, floor, bind_device: true, enforce_floor: true }
     }
 }
 

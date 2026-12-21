@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The host of `INA219.AZ` (feature `az`, Kconfig
-//! `DRV_INA219_PLACEMENT_MODULE`): the chip logic is the signed module, loaded
-//! from the boot volume through `azos_azmod::Host`, and [`Chip`] calls its
-//! class exports (`azos_devif::powermon::module`) where the linked host calls
-//! `Ina219`. The module reaches the chip only through the kit functions
-//! below, over the one I2C endpoint this task's row grants.
+//! The signed INA219.AZ module reaches the chip only through kit calls over the one granted I2C endpoint.
 
 use crate::CapBus;
 use azos_azmod::{Host, Platform, Refusal};
@@ -36,8 +31,7 @@ const ISA: azos_relobj::Isa = azos_relobj::Isa::X86_64;
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("ina_drv: a .az module host needs its ISA's relocation set");
 
-/// The bus a module call is made with: set for the length of one call into
-/// the module, which runs on the caller's thread under the caller's lock.
+/// Set only during module execution on the caller's thread, under the caller's lock.
 static BUS: AtomicPtr<CapBus> = AtomicPtr::new(core::ptr::null_mut());
 
 fn on_bus<R>(f: impl FnOnce(&mut CapBus) -> R) -> Option<R> {
@@ -150,7 +144,7 @@ impl Platform for Proc {
     }
 }
 
-/// The module as the sampling loop and the endpoint thread use the chip.
+/// The module as the sampler thread and the main thread (which serves the endpoints) use the chip.
 pub struct Chip {
     host: Host<Proc>,
     stats: [u64; 4],

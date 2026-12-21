@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// PID Controller — port of robot/pid.c
-///
-/// Fixed-point Q16.16 arithmetic PID controller.
-/// Used for motor speed and angle control.
 
 /// Q16.16 fixed-point: 1.0 = 65536
 pub type Fixed = i64;
@@ -22,7 +18,6 @@ pub fn fixed_mul(a: Fixed, b: Fixed) -> Fixed {
     (a * b) >> 16
 }
 
-/// PID controller state.
 #[derive(Clone, Copy)]
 pub struct Pid {
     pub kp:         Fixed,
@@ -47,7 +42,6 @@ impl Pid {
         }
     }
 
-    /// Initialize with floating-point gains.
     pub fn init(&mut self, kp: i32, ki: i32, kd: i32) {
         self.kp         = kp as Fixed * FIXED_ONE;
         self.ki         = ki as Fixed * FIXED_ONE;
@@ -56,16 +50,14 @@ impl Pid {
         self.prev_error = 0;
     }
 
-    /// Compute PID output given current error and time delta (in ms, as Fixed).
+    /// Output for `error` and `dt_ms` (milliseconds, as Fixed).
     pub fn update(&mut self, error: Fixed, dt_ms: Fixed) -> Fixed {
-        // Proportional
         let p = fixed_mul(self.kp, error);
 
-        // Integral (with anti-windup clamping)
+        // Integrator shares the output limits, so it cannot wind past a value the output can deliver.
         self.integral += fixed_mul(fixed_mul(self.ki, error), dt_ms);
         self.integral = self.integral.clamp(self.out_min, self.out_max);
 
-        // Derivative
         let d = if dt_ms > 0 {
             let diff = error - self.prev_error;
             fixed_mul(self.kd, diff / (dt_ms >> 16).max(1))
@@ -79,7 +71,6 @@ impl Pid {
         out.clamp(self.out_min, self.out_max)
     }
 
-    /// Reset integral and derivative state.
     pub fn reset(&mut self) {
         self.integral   = 0;
         self.prev_error = 0;

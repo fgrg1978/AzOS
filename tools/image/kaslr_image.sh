@@ -133,6 +133,9 @@ case "$isa" in
             RUSTFLAGS="-C link-arg=-Tarch/x86_64/boot/linker-x86_64.ld -C relocation-model=static --cfg curve25519_dalek_backend=\"serial\" $(python3 tools/build/kconfig_to_cargo.py --rustflags "$cfg")" \
             "$cargo" build --release -p azos_kernel $(python3 tools/build/kconfig_to_cargo.py "$cfg" | tr -s ' ') >&2
         reloc_lint "$tdir/x86_64-unknown-none/release/kernel" R_X86_64_RELATIVE
+        if [ "$mode" = slid ]; then
+            python3 tools/lint/elf_page_perms.py --mixed-only "$tdir/x86_64-unknown-none/release/kernel" >&2
+        fi
         echo "$tdir/x86_64-unknown-none/release/kernel"
         ;;
 esac

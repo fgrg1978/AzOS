@@ -1,26 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// How many channels a backend here will drive.
-///
-/// The QEMU build keeps them in memory. VF2 is the JH7110 PWM, real MMIO,
-/// programmed with the SiFive register layout below. K1 is the SpacemiT
-/// `spacemit,k1-pwm` (the PXA PWM), one controller per channel, with the
-/// register core in [`crate::pwm_k1`].
+/// Channels a backend here drives. QEMU keeps them in memory. VF2 programs the SiFive layout below. K1 is one PXA controller per channel ([`crate::pwm_k1`]).
 pub const PWM_MAX_CHANNELS: usize = 8;
 
-// `pwm_domain` is the ownership shape the capability layer checks ("do you
-// hold every channel this write reaches?"). It cannot name the constants
-// below. Host tests pull that file in on its own (`tests/host/drivers-tests`),
-// so the counts are tied together here. If either one moves, the build fails
-// instead of the domain describing a shape the driver no longer has.
+// The capability layer checks `pwm_domain`: every channel a write reaches. It cannot name these constants, so the counts are asserted here. Otherwise the gate can describe a shape this driver no longer has.
 const _: () = assert!(
     crate::pwm_domain::PWM_DOMAIN_INDEPENDENT_8.channels as usize == PWM_MAX_CHANNELS,
     "pwm_domain::PWM_DOMAIN_INDEPENDENT_8.channels must equal PWM_MAX_CHANNELS"
 );
 
-/// May a duty or configuration write sleep? No backend does. The simulation
-/// stores atomics. VF2 and K1 write registers, the K1 under a spinlock. An
-/// io_ring pass may serve the `Pwm` interface and the wheels it drives.
+/// No backend sleeps on a duty or configuration write: the simulation stores atomics, VF2 and K1 write registers (K1 under a spinlock). An io_ring pass may serve `Pwm` and the wheels it drives.
 pub const fn write_may_sleep() -> bool {
     false
 }
@@ -51,10 +40,7 @@ mod sim {
     use azos_sync::SpinLock;
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-    // One atomic triple per channel. A duty write is a single store, so
-    // `pwm_set_duty_pct_panic` (panic handler, and the motor safe-state
-    // entry) takes no lock and cannot tear another field. The stop holds
-    // the channel (`crate::pwm_hold`).
+    // One atomic per field, so `pwm_set_duty_pct_panic` is a single store: no lock, and it cannot tear another field.
     struct Chan { enabled: AtomicBool, period_ns: AtomicU32, duty_ns: AtomicU32 }
 
     impl Chan {
@@ -70,20 +56,15 @@ mod sim {
 
     static CHANNELS: [Chan; PWM_MAX_CHANNELS] = [const { Chan::new() }; PWM_MAX_CHANNELS];
 
-    /// Period and duty move under this lock, so a range check never sees the
-    /// other field's previous value. The kernel stop does not take it. Its
-    /// duty is a percentage of whatever period is already stored.
+    /// Period and duty move under this lock, so a range check never sees a stale other field. The stop does not take it: its duty is a percentage of the period already stored.
     static CONFIG_LOCKS: [SpinLock<()>; PWM_MAX_CHANNELS] = [const { SpinLock::new(()) }; PWM_MAX_CHANNELS];
 
-    /// Channels the kernel stop is holding.
     static HOLD: ChanHold = ChanHold::new();
 
-    /// `pct` percent of the channel's period, in nanoseconds.
     fn duty_of(c: &Chan, pct: u32) -> u32 {
         (c.period_ns.load(Ordering::Acquire) as u64 * pct.min(100) as u64 / 100) as u32
     }
 
-    /// Duty percent the stored nanoseconds make.
     fn pct_now(c: &Chan) -> u32 {
         PwmChannel { enabled: true, period_ns: c.period_ns.load(Ordering::Acquire), duty_ns: c.duty_ns.load(Ordering::Acquire) }.duty_pct()
     }
@@ -98,7 +79,7 @@ mod sim {
         CHANNELS[ch as usize].enabled.store(false, Ordering::Release); 0
     }
 
-    /// [`pwm_disable`] for the panic handler. One atomic store, no lock.
+    /// [`pwm_disable`] for the panic handler: one atomic store, no lock.
     pub fn pwm_disable_panic(ch: u32) -> i32 {
         if ch as usize >= PWM_MAX_CHANNELS { return -1; }
         #[cfg(feature = "pwm-disable-panic-lock-canary")]
@@ -112,8 +93,7 @@ mod sim {
         CONFIG_LOCKS[ch as usize].lock()
     }
 
-    /// A held channel keeps its duty percentage across the new period. Any
-    /// other period shorter than the current duty is `OUT_OF_RANGE`.
+    /// A held channel keeps its duty percentage across the new period. Any other period shorter than the current duty is `OUT_OF_RANGE`.
     pub fn pwm_set_period(ch: u32, period_ns: u32) -> i32 {
         if ch as usize >= PWM_MAX_CHANNELS { return -1; }
         let c = &CHANNELS[ch as usize];
@@ -127,8 +107,7 @@ mod sim {
         0
     }
 
-    /// -1 on a held channel unless this is the duty the stop holds.
-    /// `OUT_OF_RANGE` for a duty past the period.
+    /// -1 on a held channel unless this is the duty the stop holds. `OUT_OF_RANGE` for a duty past the period.
     pub fn pwm_set_duty(ch: u32, duty_ns: u32) -> i32 {
         if ch as usize >= PWM_MAX_CHANNELS { return -1; }
         let c = &CHANNELS[ch as usize];
@@ -146,7 +125,7 @@ mod sim {
         }
     }
 
-    /// -1 on a held channel too, unless `pct` is the duty the stop holds.
+    /// -1 when the channel is held, unless `pct` is the duty the stop holds.
     pub fn pwm_set_duty_pct(ch: u32, pct: u32) -> i32 {
         match write_pct(ch, pct) {
             Some((_, true)) => 0,
@@ -154,23 +133,13 @@ mod sim {
         }
     }
 
-    /// [`pwm_set_duty_pct`], plus the duty percent this call stored. Not a
-    /// later read of the channel. `None` means there is no such channel, so
-    /// a caller cannot mistake that for 0%.
-    ///
-    /// The percent has to be computed in here. `rt_motor_task` drives the
-    /// same wheels a syscall commands, and a write followed by a separate
-    /// `pwm_get` can observe the other writer. Taking the percent from the
-    /// value this call stored closes that window.
-    ///
-    /// On a channel the kernel stop holds, a duty that would change it is
-    /// refused and the number is the held duty.
+    /// [`pwm_set_duty_pct`], plus the percent this call stored, not a later read. `None` means no such channel, so a miss is not reported as 0%.
+    /// A later `pwm_get` can see another writer. A held channel refuses a change and reports the held duty.
     pub fn pwm_set_duty_pct_reporting(ch: u32, pct: u32) -> Option<u32> {
         write_pct(ch, pct).map(|(applied, _)| applied)
     }
 
-    /// Shared by the two percent writers. The duty the channel holds as of
-    /// the store, and whether the hold let the command stand.
+    /// Percent stored, and whether the hold let that command stand.
     fn write_pct(ch: u32, pct: u32) -> Option<(u32, bool)> {
         if ch as usize >= PWM_MAX_CHANNELS { return None; }
         let c = &CHANNELS[ch as usize];
@@ -186,10 +155,8 @@ mod sim {
         Some((PwmChannel { enabled: true, period_ns, duty_ns }.duty_pct(), true))
     }
 
-    /// Duty write for the panic handler and the kernel safe-state drive.
-    /// One store to this channel's atomic, no lock, so it does not wait on a
-    /// stalled writer and does not tear another field. The channel stays at
-    /// `pct` until [`pwm_release`].
+    /// Panic and safe-state duty: one store to this channel's atomic, no lock, so it does not wait on a stalled writer or tear another field.
+    /// The channel stays at `pct` until [`pwm_release`].
     pub fn pwm_set_duty_pct_panic(ch: u32, pct: u32) -> i32 {
         if ch as usize >= PWM_MAX_CHANNELS { return -1; }
         let c = &CHANNELS[ch as usize];
@@ -225,24 +192,10 @@ mod sim {
 #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 pub use sim::*;
 
-// VisionFive 2 / JH7110.
-//
-// This module programs the SiFive PWM v0 layout (`drivers/pwm/pwm-sifive.c`,
-// one shared `PWMCFG` plus a per-channel `PWMCMP`). The JH7110's DT
-// compatible is `"starfive,jh7110-pwm", "opencores,pwm-v1"`, an OpenCores
-// PTC core with its own `CNTR`/`HRC`/`LRC`/`CTRL` block per channel and no
-// shared control register. See `PWM_DOMAIN_INDEPENDENT_8` in `pwm_domain.rs`.
-// There is no merged Linux driver for `opencores,pwm-v1` to check the
-// registers against. The base `pwm_attach` gets from the `pwm@120d0000`
-// node is the right address. The stores below are the SiFive model, and
-// they still write a shared `PWMCFG` while that domain says the real part
-// has none.
-//
-//   +0x00        PWMCFG    shared: scale [3:0], sticky (8), zero-cmp (9),
-//                          deglitch (10), en-always (12), en-once (13)
-//   +0x08        PWMCOUNT  shared free-running counter (unused here)
-//   +0x10        PWMS      shared scaled counter, read-only (unused here)
-//   +0x20+4*i    PWMCMP(i) per-channel compare, i = 0..3
+// VisionFive 2 / JH7110. The stores below follow SiFive PWM v0 (`drivers/pwm/pwm-sifive.c`): one shared `PWMCFG`, per-channel `PWMCMP`.
+// The DT compatible is `"starfive,jh7110-pwm", "opencores,pwm-v1"`. That part is an OpenCores PTC: its own `CNTR`/`HRC`/`LRC`/`CTRL` per channel, and no shared control register.
+// No merged Linux driver for `opencores,pwm-v1` to check against. The `pwm@120d0000` base is right. These stores are still the SiFive model, including a shared `PWMCFG`. `PWM_DOMAIN_INDEPENDENT_8` says the real part has none.
+// `PWMCFG` +0x00, shared: scale [3:0], sticky (8), zero-cmp (9), deglitch (10), en-always (12), en-once (13). `PWMCOUNT` +0x08 and `PWMS` +0x10 are shared and unused here. `PWMCMP(i)` is +0x20+4*i, i = 0..3.
 
 #[cfg(feature = "starfive")]
 pub mod mmio {
@@ -251,41 +204,28 @@ pub mod mmio {
     use azos_drvkit::Mmio;
     use azos_drv_base::window::{Taken, Window};
 
-    /// The `starfive,jh7110-pwm` window, attached when the hardware bus binds
-    /// the node (`pwm_attach`). Unbound, there is no PWM. Every entry point
-    /// answers -1 or `None`, and the registers are not touched.
+    /// The `starfive,jh7110-pwm` window. Unbound, every entry point answers -1 or `None` and the registers are not touched.
     static WINDOW: Window = Window::new();
 
-    // SiFive PWM v0 map, from Linux `drivers/pwm/pwm-sifive.c`
-    // (`PWM_SIFIVE_PWMCFG`, `PWMCOUNT`, `PWMS`, `PWMCMP`, and the
-    // `PWM_SIFIVE_PWMCFG_*` bits). `PWMCFG` is one register for all four
-    // channels. Scale is a bitfield in that register, not its own
-    // `PWMSCALE`. Only `PWMCMP` is per-channel, and only for indices 0..3.
+    // `PWMCFG` is one register for all four channels. Scale is a bitfield there, not its own `PWMSCALE`. Only `PWMCMP` is per-channel, indices 0..3.
     const PWMCFG:   usize = 0x00; // shared: enable + scale bitfield
-    // In the map. Nothing here reads the free-running counter or the scaled view.
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "nothing reads the free-running counter or the scaled view")]
     const PWMCOUNT: usize = 0x08; // shared free-running counter
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "nothing reads the free-running counter or the scaled view")]
     const PWMS:     usize = 0x10; // shared scaled counter, read-only
 
     #[inline(always)]
     fn pwmcmp_offset(ch: u32) -> usize { 0x20 + 4 * ch as usize }
 
-    // `PWMCFG` bits (`PWM_SIFIVE_PWMCFG_*`).
     const CFG_SCALE_MASK:  u32 = 0x0F;      // bits [3:0], prescaler
     const CFG_ZERO_CMP:    u32 = 1 << 9;    // reset counter on compare match
     const CFG_EN_ALWAYS:   u32 = 1 << 12;   // continuous PWM output
 
-    /// Channels in this model. Only `PWMCMP0`..`3` exist. Separate from
-    /// `PWM_MAX_CHANNELS` (8), which the simulation and the K1 share.
+    /// Only `PWMCMP0`..`3` exist here. Separate from `PWM_MAX_CHANNELS` (8).
     const PWM_MMIO_CHANNELS: usize = 4;
 
-    // The capability layer gates these writes on `pwm_domain::PWM_DOMAIN`,
-    // which on `vf2` is `PWM_DOMAIN_VF2_DRIVER`: the SiFive layout this
-    // module programs, one `PWMCFG` for the instance. The real part is
-    // `PWM_DOMAIN_INDEPENDENT_8` (8 independent channels). The asserts keep
-    // the gate on the driver that is compiled, so a holder of some other
-    // channel cannot reach the motors through the shared `PWMCFG`.
+    // The capability gate is `pwm_domain::PWM_DOMAIN` (`PWM_DOMAIN_VF2_DRIVER`: one `PWMCFG`).
+    // The real part is `PWM_DOMAIN_INDEPENDENT_8`. The asserts pin the gate to this driver: another channel's holder must not reach the motors through the shared `PWMCFG`.
     const _: () = assert!(
         crate::pwm_domain::PWM_DOMAIN.channels as usize == PWM_MMIO_CHANNELS,
         "pwm_domain::PWM_DOMAIN must describe the channels this driver programs"
@@ -298,19 +238,14 @@ pub mod mmio {
     // 16-bit compare. The JH7110 counter width is not in a TRM we have.
     const CMP_MAX: u32 = 0xFFFF;
 
-    // The only clock input is "apb" (`JH7110_SYSCLK_PWM_APB` in
-    // `clk-starfive-jh7110-sys.c`), gated from `APB_BUS = STG_AXIAHB / 8`.
-    // `WDT_CLK_HZ` (`crates/drivers/base/src/platform.rs`) is the 24 MHz
-    // crystal with no divider. `STG_AXIAHB` is chosen by boot firmware and
-    // has no fixed rate in the Linux clock driver. 24 MHz here is unverified.
+    // The only clock is "apb" (`JH7110_SYSCLK_PWM_APB`), gated from `APB_BUS = STG_AXIAHB / 8`.
+    // `WDT_CLK_HZ` is the 24 MHz crystal, undivided. Boot firmware chooses `STG_AXIAHB`, and that rate is not fixed. 24 MHz here is unverified.
     const PWM_CLK_HZ: u64 = 24_000_000;
 
-    /// An unbound read is 0 and an unbound write goes nowhere. The entry
-    /// points check `bound()` first and answer "absent".
+    /// An unbound read is 0 and an unbound write goes nowhere. Entry points check `bound()` first and answer absent.
     #[inline(always)]
     fn regs() -> Option<azos_drvkit::Window> {
-        // SAFETY: the base the bus bound and the kernel mapped; every offset
-        // used is one of the controller's word registers.
+        // SAFETY: the base the bus bound and the kernel mapped; every offset used is one of the controller's word registers.
         WINDOW.base().map(|b| unsafe { azos_drvkit::Window::new(b) })
     }
 
@@ -331,13 +266,12 @@ pub mod mmio {
         WINDOW.base().is_some()
     }
 
-    /// A controller is attached (the tree had the node and the bus bound it).
+    /// A controller is attached (the bus bound the node).
     pub fn pwm_has_hardware() -> bool {
         bound()
     }
 
-    /// Bring up the controller the bus bound at `base`, stopped.
-    /// `Err` when a controller is already attached.
+    /// Bring up the controller bound at `base`, stopped. `Err` when one is already attached.
     pub fn pwm_attach(base: usize) -> Result<(), Taken> {
         WINDOW.attach(base)?;
         // One shared instance, so disable once, not once per channel.
@@ -345,23 +279,14 @@ pub mod mmio {
         Ok(())
     }
 
-    // Enable and scale live in one `PWMCFG` for all four channels, so
-    // `pwm_enable`, `pwm_disable` and `pwm_set_period` are instance-wide
-    // whatever channel they name. They do not touch `PWMCMP`, so another
-    // channel's last duty is live again the moment the shared bit flips.
-    //
-    // The `Pwm` interface refuses such a write by its reach, not by the
-    // channel the caller named. `pwm_domain` says a write named for any
-    // channel reaches all four, and the op is refused when any channel in
-    // that reach is a motor's (`pwm_control_reaches_a_motor`). This driver
-    // cannot see the caller's capability table, so an in-kernel caller still
-    // gets the instance-wide update. The gate matches this SiFive programming
-    // (`PWM_DOMAIN_VF2_DRIVER`). The board's OpenCores part does not
-    // (`PWM_DOMAIN_INDEPENDENT_8`).
+    // Enable, disable, and period all land in the one `PWMCFG`. The channel argument does not limit the write.
+    // `PWMCMP` is left alone, so flipping the shared enable brings the other channels' last duties back.
+    // The `Pwm` gate refuses by reach (`pwm_control_reaches_a_motor`) when any reached channel belongs to a motor.
+    // This driver cannot see the capability table. An in-kernel caller still updates the whole instance.
+    // The gate follows this SiFive programming (`PWM_DOMAIN_VF2_DRIVER`). The board's OpenCores part is `PWM_DOMAIN_INDEPENDENT_8`.
     pub fn pwm_enable(ch: u32) -> i32 {
         if ch as usize >= PWM_MMIO_CHANNELS || !bound() { return -1; }
-        // Instance-wide. Read-modify-write so the scale bits survive.
-        // `PWMCMP` is per-channel and this store does not touch it.
+        // Read-modify-write. A plain store would clear the scale bits.
         let cfg = reg_read(PWMCFG) | CFG_EN_ALWAYS | CFG_ZERO_CMP;
         reg_write(PWMCFG, cfg);
         0
@@ -369,32 +294,21 @@ pub mod mmio {
 
     pub fn pwm_disable(ch: u32) -> i32 {
         if ch as usize >= PWM_MMIO_CHANNELS || !bound() { return -1; }
-        // Clears the shared enable, so all four outputs stop. This layout
-        // has no way to disable one channel and leave another running.
+        // Clears the shared enable, so all four outputs stop. This layout cannot disable one channel and leave another running.
         let cfg = reg_read(PWMCFG) & !CFG_EN_ALWAYS;
         reg_write(PWMCFG, cfg);
         0
     }
 
-    /// [`pwm_disable`] for the panic handler. Reads `PWMCFG` and writes it
-    /// back with the enable bit clear. No lock.
-    ///
-    /// The enable bit is shared, so a wheel's channel goes off too. That is
-    /// acceptable in a panic. The stop already wrote that compare to 0%, and
-    /// a disabled output stays stopped.
-    ///
-    /// A `PWMCFG` writer on another hart can put the enable bit back if it
-    /// read before this store and writes after it. The compare registers are
-    /// still at 0%.
+    /// [`pwm_disable`] for the panic handler: clear the shared enable in `PWMCFG`, no lock. Every channel stops, which a panic accepts. The compares stay at the stop's 0%.
+    /// Another hart can put the enable bit back if it read `PWMCFG` before this store and writes after. The compare registers are still at 0%.
     pub fn pwm_disable_panic(ch: u32) -> i32 {
         if ch as usize >= PWM_MMIO_CHANNELS || !bound() { return -1; }
         reg_write(PWMCFG, reg_read(PWMCFG) & !CFG_EN_ALWAYS);
         0
     }
 
-    /// Set the shared period, in nanoseconds, by programming `PWMCFG`'s scale
-    /// field. `ch` is unused. Every channel on this instance shares one
-    /// period. The motor call sites still pass a channel.
+    /// Shared period, in nanoseconds, via `PWMCFG`'s scale field. `ch` is unused: every channel on this instance shares one period.
     pub fn pwm_set_period(ch: u32, period_ns: u32) -> i32 {
         if ch as usize >= PWM_MMIO_CHANNELS || period_ns == 0 || !bound() { return -1; }
         let period_cycles = PWM_CLK_HZ * period_ns as u64 / 1_000_000_000;
@@ -406,19 +320,16 @@ pub mod mmio {
         }
         let cfg = (reg_read(PWMCFG) & !CFG_SCALE_MASK) | (scale & CFG_SCALE_MASK);
         reg_write(PWMCFG, cfg);
-        let _ = counts; // scale is the only period control. Nothing else takes this count.
+        let _ = counts; // the scale field is the only period control; this count is not programmed
         0
     }
 
-    /// Always -1. A nanosecond duty needs the shared period to become a
-    /// compare count, and this module does not cache that period. Use
-    /// `pwm_set_duty_pct`.
+    /// Always -1. A nanosecond duty needs the shared period, which this module does not cache. Use `pwm_set_duty_pct`.
     pub fn pwm_set_duty(_ch: u32, _duty_ns: u32) -> i32 {
         -1
     }
 
-    /// Duty as a percentage of `CMP_MAX`, written only to this channel's
-    /// `PWMCMP`. -1 when the channel is held and `pct` is not the held duty.
+    /// Percent of `CMP_MAX`, written only to this channel's `PWMCMP`. -1 when the channel is held and `pct` is not the held duty.
     pub fn pwm_set_duty_pct(ch: u32, pct: u32) -> i32 {
         match write_pct(ch, pct) {
             Some((_, true)) => 0,
@@ -426,22 +337,18 @@ pub mod mmio {
         }
     }
 
-    /// Channels the kernel stop is holding (`crate::pwm_hold`).
     static HOLD: ChanHold = ChanHold::new();
 
-    /// `PWMCMP` value of `pct` percent.
     fn cmp_of(pct: u32) -> u32 {
         (CMP_MAX as u64 * pct.min(100) as u64 / 100) as u32
     }
 
-    /// `PWMCMP` of `ch`, read back, as a percent.
     fn pct_now(ch: u32) -> u32 {
         let back = reg_read(pwmcmp_offset(ch)).min(CMP_MAX);
         ((back as u64 * 100 + CMP_MAX as u64 / 2) / CMP_MAX as u64) as u32
     }
 
-    /// Shared by `pwm_set_duty_pct` and the reporting form. The readback, and
-    /// whether the hold let the command stand (before the store and after).
+    /// Readback percent, and whether the hold let the command stand. Checked before the store and again after.
     fn write_pct(ch: u32, pct: u32) -> Option<(u32, bool)> {
         if ch as usize >= PWM_MMIO_CHANNELS || !bound() { return None; }
         if let Some(h) = HOLD.held(ch).filter(|&h| h != pct.min(100)) { return Some((h, false)); }
@@ -456,29 +363,15 @@ pub mod mmio {
         Some((pct_now(ch), stands))
     }
 
-    /// [`pwm_set_duty_pct`], plus the duty `PWMCMP` holds after the write,
-    /// read straight back. `None` means the channel does not exist. On a
-    /// channel the kernel stop holds, a duty that would change it is refused
-    /// and the readback is the held duty.
-    ///
-    /// The percent is recovered from the compare value, so it is the
-    /// hardware's number rather than the argument echoed back. A scale change
-    /// that clamps the compare, or a write that does not land, shows up as a
-    /// different percent.
-    ///
-    /// Not atomic with the write, unlike the simulation. No software lock
-    /// covers this MMIO path. Another writer of the same channel can land
-    /// between the two register accesses. On a board `PWMCMP` has one owner
-    /// per wheel. This is a readback, not a claim that the two accesses
-    /// exclude anyone else.
+    /// [`pwm_set_duty_pct`], plus the duty `PWMCMP` holds after the write. `None` if the channel does not exist.
+    /// A held channel refuses a change, and the readback is the held duty.
+    /// Decoded from the compare, so a clamp or a dropped write shows up. No software lock on this path: another writer of this channel can land between the store and the read.
+    /// On a board, `PWMCMP` has one owner per wheel. The readback does not claim those two accesses exclude anyone else.
     pub fn pwm_set_duty_pct_reporting(ch: u32, pct: u32) -> Option<u32> {
         write_pct(ch, pct).map(|(applied, _)| applied)
     }
 
-    /// Duty write for the panic handler and the kernel safe-state drive.
-    /// No software lock on this MMIO path, same as `gpio::gpio_write_panic`,
-    /// so the update is one store. The channel stays at `pct` until
-    /// [`pwm_release`].
+    /// Panic and safe-state duty. No software lock on this path, so the update is one store. The channel stays at `pct` until [`pwm_release`].
     pub fn pwm_set_duty_pct_panic(ch: u32, pct: u32) -> i32 {
         if ch as usize >= PWM_MMIO_CHANNELS || !bound() { return -1; }
         HOLD.hold(ch, pct);
@@ -503,7 +396,7 @@ pub mod mmio {
         let cfg = reg_read(PWMCFG);
         Some(PwmChannel {
             enabled:   cfg & CFG_EN_ALWAYS != 0,
-            period_ns: 0, // recovering ns needs the scale field and the assumed clock
+            period_ns: 0, // ns needs the scale field and the clock we assumed
             duty_ns:   0,
         })
     }
@@ -513,28 +406,13 @@ pub mod mmio {
 #[cfg(all(feature = "starfive", not(feature = "spacemit")))]
 pub use mmio::*;
 
-// SpacemiT K1, `spacemit,k1-pwm`.
-//
-// One device-tree node per channel, each a PXA PWM with its own window.
-// `pwm_k1.rs` has the registers, the period arithmetic, and the function
-// clock, which belongs to the platform. The channel number is the hardware
-// PWM number, taken from the node's address (`pwm_k1::channel_of`), so a
-// channel keeps its number whichever nodes the tree enables. The motors are
-// channels 0 and 1, the gripper is 4, the buzzer is 5 (`pwm0`, `pwm1`,
-// `pwm4`, `pwm5`). The kernel drives the first `PWM_MAX_CHANNELS`, the
-// contiguous block `pwm0`..`pwm7`. A node outside that block is refused at
-// attach.
-//
-// The channels are independent, and this module programs
-// `PWM_DOMAIN_INDEPENDENT_8`. There is no shared control register, so a
-// `Pwm` capability for channel `n` reaches channel `n` only. There is no
-// enable bit. A channel is enabled when `PWMDCR` holds the duty and disabled
-// when it holds 0, which is what Linux `pxa_pwm_apply` does for a disabled
-// state, and the output sits inactive. A channel starts disabled at duty 0,
-// so `pwm_enable` before any duty leaves it low. Absolute nanosecond duty
-// works because the period is cached per channel. The period range is the
-// function clock's, 78 ns to 5.12 ms. A longer period, such as a 50 Hz
-// servo, is refused with -1. See `pwm_k1.rs`.
+// SpacemiT K1, `spacemit,k1-pwm`. One device-tree node per channel, each a PXA PWM with its own window.
+// The channel number is the hardware PWM number, from the node's address (`pwm_k1::channel_of`), so it stays put whichever nodes the tree enables.
+// Motors are 0 and 1, the gripper is 4, the buzzer is 5 (`pwm0`, `pwm1`, `pwm4`, `pwm5`). The kernel drives `pwm0`..`pwm7`. A node outside that block is refused at attach.
+// Independent channels (`PWM_DOMAIN_INDEPENDENT_8`): no shared control register, so a `Pwm` capability for `n` reaches only `n`. There is no enable bit.
+// Enabled means `PWMDCR` holds the duty. Disabled means it holds 0 and the output sits inactive, same as Linux `pxa_pwm_apply`.
+// A channel starts at duty 0, so `pwm_enable` before any duty leaves it low.
+// Nanosecond duty works because the period is cached per channel. The function clock allows 78 ns to 5.12 ms. A longer period, such as a 50 Hz servo, is refused with -1.
 
 #[cfg(feature = "spacemit")]
 pub mod k1 {
@@ -543,11 +421,8 @@ pub mod k1 {
     use azos_drv_base::window::{Taken, Window};
     use azos_sync::SpinLock;
 
-    // The channels this module drives are the contiguous block's.
     const _: () = assert!(PWM_MAX_CHANNELS <= pwm_k1::BLOCK_CHANNELS, "PWM_MAX_CHANNELS exceeds pwm0..pwm7");
-    // What the capability layer gates on. Independent channels, unless the
-    // JH7110 driver is in the image too, in which case the gate is the
-    // stricter shared-control domain.
+    // Capability gate for this image. Independent channels, or the stricter shared-control domain when the JH7110 driver is linked in too.
     #[cfg(not(feature = "starfive"))]
     const _: () = assert!(
         !crate::pwm_domain::PWM_DOMAIN.shared_control
@@ -555,28 +430,22 @@ pub mod k1 {
         "pwm_domain::PWM_DOMAIN must describe independent channels: each K1 PWM has its own registers"
     );
 
-    /// Each channel's window, attached when the hardware bus binds the node
-    /// (`pwm_attach`). Unbound, the channel is absent. Every entry point
-    /// answers -1 or `None`, and no register is touched.
+    /// Each channel's window. Unbound, the channel is absent: entry points answer -1 or `None`, and no register is touched.
     static WINDOWS: [Window; PWM_MAX_CHANNELS] = [const { Window::new() }; PWM_MAX_CHANNELS];
 
-    /// Last command for each channel (`pwm_k1::ChanState`).
+    /// Last commanded enable, period, and duty.
     static CHANNELS: [ChanState; PWM_MAX_CHANNELS] = [const { ChanState::new() }; PWM_MAX_CHANNELS];
 
-    /// Serializes one channel's multi-register configuration. A period change
-    /// and a duty change are three stores. The stop path does not take it.
+    /// Serializes one channel's multi-register configuration. A period change and a duty change are three stores. The stop path does not take it.
     static CONFIG_LOCKS: [SpinLock<()>; PWM_MAX_CHANNELS] = [const { SpinLock::new(()) }; PWM_MAX_CHANNELS];
 
-    /// The controller whose window the bus bound at `base`.
     #[inline(always)]
     fn at(base: usize) -> PxaPwm<azos_drvkit::Window> {
-        // SAFETY: the base the bus bound and the kernel mapped; the driver
-        // touches only the block's three registers (below 0x10).
+        // SAFETY: the base the bus bound and the kernel mapped; the driver touches only the block's three registers (below 0x10).
         PxaPwm::new(unsafe { azos_drvkit::Window::new(base) })
     }
 
-    /// Channel `ch`'s controller. `None` when `ch` does not exist or no node
-    /// is bound to it.
+    /// `None` when `ch` is out of range, or no node is bound to it.
     #[inline(always)]
     fn controller(ch: u32) -> Option<PxaPwm<azos_drvkit::Window>> {
         WINDOWS.get(ch as usize)?.base().map(at)
@@ -587,9 +456,7 @@ pub mod k1 {
         WINDOWS.iter().any(|w| w.base().is_some())
     }
 
-    /// Bring up the controller the bus bound at `base`, stopped (`PWMDCR` 0).
-    /// `Err` when `base` is not one of the block's windows, or that channel
-    /// is already attached.
+    /// Bring up the controller bound at `base`, stopped (`PWMDCR` 0). `Err` when `base` is outside the block, or that channel is already attached.
     pub fn pwm_attach(base: usize) -> Result<(), Taken> {
         let ch = pwm_k1::channel_of(base).filter(|&c| c < PWM_MAX_CHANNELS).ok_or(Taken)?;
         WINDOWS[ch].attach(base)?;
@@ -610,17 +477,13 @@ pub mod k1 {
         CHANNELS[ch as usize].disable(&pwm)
     }
 
-    /// [`pwm_disable`] for the panic handler. [`ChanState::disable`] without
-    /// the configuration lock (one atomic store, one register store).
-    /// `stop_to` tolerates a racing disable.
+    /// [`pwm_disable`] for the panic handler: [`ChanState::disable`] without the configuration lock (one atomic store, one register store). `stop_to` tolerates a racing disable.
     pub fn pwm_disable_panic(ch: u32) -> i32 {
         let Some(pwm) = controller(ch) else { return -1 };
         CHANNELS[ch as usize].disable(&pwm)
     }
 
-    /// Set this channel's period. -1 when it needs a prescale past the 6-bit
-    /// field. At the 12.8 MHz function clock that is outside 78 ns..5.12 ms
-    /// (`pwm_k1`).
+    /// -1 when the prescale does not fit the 6-bit field: outside 78 ns..5.12 ms at the 12.8 MHz function clock.
     pub fn pwm_set_period(ch: u32, period_ns: u32) -> i32 {
         let Some(pwm) = controller(ch) else { return -1 };
         let _guard = CONFIG_LOCKS[ch as usize].lock();
@@ -639,27 +502,16 @@ pub mod k1 {
         CHANNELS[ch as usize].set_duty_pct(&pwm, pct)
     }
 
-    /// [`pwm_set_duty_pct`], plus the duty percent the registers describe
-    /// after the write (`ChanState::set_duty_pct_reporting`). `None` when the
-    /// channel does not exist, has no controller, or its period is outside
-    /// the clock's range.
-    ///
-    /// Not atomic with the write. Another writer of the same channel can land
-    /// between the two register accesses. The config lock orders the
-    /// configuration writers. It does not make this readback exclusive.
+    /// [`pwm_set_duty_pct`], plus the percent the registers describe after the write. `None` when the channel is missing, unbound, or its period is outside the clock.
+    /// Another writer of the same channel can land between the accesses. The config lock orders configuration writers. It does not make this readback exclusive.
     pub fn pwm_set_duty_pct_reporting(ch: u32, pct: u32) -> Option<u32> {
         let pwm = controller(ch)?;
         let _guard = CONFIG_LOCKS[ch as usize].lock();
         CHANNELS[ch as usize].set_duty_pct_reporting(&pwm, pct)
     }
 
-    /// Duty write for the panic handler and the kernel safe-state drive.
-    /// No lock. A stalled writer, or a panic on another hart, would make a
-    /// lock wait forever. One register store (`ChanState::stop_to`). The stop
-    /// is recorded in the channel first, so a writer inside the locked
-    /// `configure` stores it again, and a later `pwm_enable` or
-    /// `pwm_set_period` does not put the pre-stop duty back. The channel
-    /// stays at the stop duty until [`pwm_release`].
+    /// Panic and safe-state duty, no lock. A stalled writer, or a panic on another hart, would wait forever. One register store (`ChanState::stop_to`).
+    /// The stop is recorded first, so a writer inside the locked `configure` stores it again, and a later `pwm_enable` or `pwm_set_period` does not put the pre-stop duty back. Stays until [`pwm_release`].
     pub fn pwm_set_duty_pct_panic(ch: u32, pct: u32) -> i32 {
         let Some(pwm) = controller(ch) else { return -1 };
         CHANNELS[ch as usize].stop_to(&pwm, pct);
@@ -689,10 +541,7 @@ pub mod k1 {
 #[cfg(all(feature = "spacemit", not(feature = "starfive")))]
 pub use k1::*;
 
-// Both SoC drivers in one image. Same split as `azos_drv_gpio::gpio`. The
-// kernel attaches whichever node it has (`jh7110::pwm_attach`,
-// `k1::pwm_attach`). Every other entry point uses the JH7110 when that
-// controller is attached, and the K1 otherwise.
+// Both SoC drivers in one image. The kernel attaches whichever node it has. Every other entry point uses the JH7110 when that controller is attached, and the K1 otherwise.
 #[cfg(all(feature = "starfive", feature = "spacemit"))]
 pub use mmio as jh7110;
 #[cfg(all(feature = "starfive", feature = "spacemit"))]

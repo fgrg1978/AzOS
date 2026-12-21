@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Effect leases (`crates/core/actuation/src/lease.rs`): the table alone, no gate.
 //! Canary `lease-never-expires-canary`: a lapsed lease is never fired, so
 //! `a_lease_lapses_one_tick_after_its_period` must go red.
 
@@ -18,7 +17,6 @@ fn check(t: &T, now: Option<u64>) -> Vec<Fire> {
     v
 }
 
-/// At `armed + period` the lease holds; one tick later it has lapsed, once.
 #[test]
 fn a_lease_lapses_one_tick_after_its_period() {
     let t = T::new();
@@ -51,7 +49,6 @@ fn a_call_deadline_shorter_than_the_period_expires_the_lease_first() {
     assert!(check(&t, Some(120)).is_empty());
     let f = check(&t, Some(121));
     assert_eq!((f.len(), f[0].cause, f[0].deadline), (1, Cause::Call, 120));
-    // A longer call deadline leaves the period alone, and a renewal can raise it again.
     let h2 = t.arm(1, 1, 0, 10, 2, 1, Some(200), Some(5000)).unwrap();
     assert_ne!(h, h2);
     assert_eq!(check(&t, Some(211))[0].cause, Cause::Period);
@@ -84,7 +81,6 @@ fn many_leases_expire_each_once_and_in_the_slots_they_held() {
     }
     assert!(seen.iter().all(|&n| n == 1), "{seen:?}");
     assert_eq!(t.live(), 0);
-    // The slots are reusable.
     assert!(t.arm(1, 1, 0, 5, 1, 0, Some(100), None).is_ok());
 }
 
@@ -98,7 +94,6 @@ fn time_saturates_instead_of_wrapping() {
     let t = T::new();
     arm(&t, 1, 10, u64::MAX - 3);
     assert!(check(&t, Some(1_000_000)).is_empty());
-    // Sequence numbers wrap harmlessly.
     let t = T::new();
     let h = t.arm(1, 1, 0, 5, 1, u32::MAX, Some(0), None).unwrap();
     t.renew(h, Some(1), 0, None).unwrap();
@@ -110,7 +105,6 @@ fn no_clock_means_no_expiry_by_time_but_a_stamp_at_the_first_clock() {
     let t = T::new();
     t.arm(1, 1, 0, 50, 1, 0, None, None).unwrap();
     assert!(check(&t, None).is_empty());
-    // The clock appears: the period starts there.
     assert!(check(&t, Some(1000)).is_empty());
     assert!(check(&t, Some(1050)).is_empty());
     assert_eq!(check(&t, Some(1051)).len(), 1);
@@ -143,7 +137,6 @@ fn a_stale_generation_is_ignored() {
     let t = LeaseTable::<1>::new();
     let old = t.arm(1, 1, 0, 5, 1, 0, Some(0), None).unwrap();
     assert_eq!(check_one(&t, 6), 1);
-    // The slot is the next lease's now.
     let new = t.arm(2, 1, 0, 100, 1, 0, Some(10), None).unwrap();
     assert_ne!(old, new);
     assert_eq!(t.renew(old, Some(11), 9, None), Err(RenewError::Stale));
@@ -166,7 +159,6 @@ fn touch_arms_once_then_renews() {
     assert_eq!(t.live(), 1);
     let f = check(&t, Some(21));
     assert_eq!((f.len(), f[0].last_seq), (1, 2));
-    // After the fire the next command arms a fresh one.
     t.touch(1, 1, 0, 10, 2, 3, Some(30), None).unwrap();
     assert_eq!(t.live(), 1);
     assert_eq!(t.arm(1, 1, 0, 0, 2, 0, Some(0), None), Err(ArmError::BadPeriod));
@@ -179,7 +171,6 @@ fn the_tick_is_one_compare_when_nothing_is_due() {
     arm(&t, 1, 0, 100);
     assert_eq!(t.next_due(), 100);
     assert_eq!(t.expire_check(Some(50), |_| panic!("early")), 0);
-    // A sweep that found nothing due leaves the hint at the earliest deadline.
     assert_eq!(t.expire_check(Some(101), |_| {}), 1);
     assert_eq!(t.next_due(), u64::MAX);
 }

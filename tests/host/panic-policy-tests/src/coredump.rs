@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The core file of a killed ring-3 task (`crates/core/recovery/src/coredump.rs`,
-//! the real source pulled with `#[path]`): an ELF64 core with the registers in
-//! `NT_PRSTATUS`, the writable runs as `PT_LOAD`, the stack run first and from
-//! the stack pointer's page, and the budget honoured to the byte.
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the suite inspects ELF core records without the panic path")]
 #[path = "../../../../crates/core/recovery/src/coredump.rs"]
 mod core_elf;
 
@@ -21,7 +17,6 @@ fn u64at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
 }
 
-/// The task's memory: byte `i` of the run starting at `base` is `i as u8 ^ tag`.
 fn mem(addr: u64, buf: &mut [u8]) -> usize {
     for (i, b) in buf.iter_mut().enumerate() {
         *b = (addr as usize + i) as u8;
@@ -81,7 +76,7 @@ fn only_writable_runs_are_dumped_and_the_stack_goes_first_from_its_page() {
     assert_eq!(loads[0].2, 0x7fff_8000, "the stack run starts at the stack pointer's page");
     assert_eq!(loads[0].3, 0x8000_0000 - 0x7fff_8000);
     assert_eq!(loads[1].2, DATA.start);
-    // The bytes are the task's: byte at vaddr 0x20010 is its low address byte.
+    // Byte at vaddr 0x20010 is the low 8 bits of that address.
     let at = loads[1].1 as usize + 0x10;
     assert_eq!(f[at], 0x10);
     assert_eq!(w.dropped, 0);

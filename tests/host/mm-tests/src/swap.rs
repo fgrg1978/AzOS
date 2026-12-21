@@ -286,18 +286,19 @@ macro_rules! rig_impl {
             fn storm(&self, swap: &RefCell<S<'d>>, max: u32) -> Result<SwapRecord, SwapError> {
                 swap_out_storm(&self.pool, swap, &self.heap, false, max, &|| false)
             }
-
-            #[allow(dead_code)]
-            /// Segments the rig's heap holds: the resident ones, nothing else
-            /// once a swap step is over.
-            fn outstanding(&self) -> isize {
-                self.heap.out.get()
-            }
         }
     };
 }
 rig_impl!(P);
 rig_impl!(Tight);
+
+impl Rig<'_, P> {
+    /// Segments the rig's heap holds: the resident ones, nothing else
+    /// once a swap step is over.
+    fn outstanding(&self) -> isize {
+        self.heap.out.get()
+    }
+}
 
 #[test]
 fn a_full_segment_is_written_whole_and_every_page_comes_back() {
@@ -1021,7 +1022,7 @@ fn a_storm_cannot_write_the_slot_being_discarded() {
 /// **Canary.** One shared mark instead of one per slot: the second swap-in
 /// clears it, the storm writes the first slot, and this row goes red.
 #[test]
-fn a_second_swap_in_does_not_free_the_slot_the_first_is_discarding() {
+fn second_swapin_preserves_discarding_slot() {
     if azos_limits::BLK_DISCARD_OFF {
         return;
     }

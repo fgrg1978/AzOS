@@ -56,6 +56,7 @@ SECTIONS
         . = ALIGN(8);
         KEEP(*(.secure_boot_pubkey))
     } > RAM
+    .azos_image_id : { QUAD(0) QUAD(0) QUAD(0) QUAD(0) } > RAM
     /* KEEP: nothing references an entry. Empty with the hook off. */
     .azos_patch : ALIGN(8)
     {
@@ -82,6 +83,7 @@ SECTIONS
         *(.data .data.*)
         *(.sdata .sdata.*)
     } > RAM
+    .dynamic : ALIGN(8) { *(.dynamic) } > RAM
     _data_end = .;
 
     .bss : ALIGN(4K)

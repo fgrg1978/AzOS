@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// The universal receipt's full form (version 2, 152 bytes): the layout the
-// design table fixes, the decoder's refusals, and what a record with no group
-// captured looks like. The offsets are written out here, apart from the
-// crate's own constants, so a change to either side goes red.
+// Offsets are written out here, apart from the crate's constants, so a change on either side goes red.
 
 use azos_decision::{Cite, ProvError, PRESENT_ROW, ProvenanceRecord, PROVENANCE_SIZE, PROVENANCE_VERSION, PROVENANCE_WORDS};
 use azos_decision::{PRESENT_AUTHORITY, PRESENT_CLOCK, PRESENT_IMAGE, PRESENT_SITE, PRESENT_SLACK};
@@ -41,9 +38,8 @@ fn sentinel() -> ProvenanceRecord {
     p
 }
 
-/// The table of the design, section 2.2: the sizes, and each field at its offset.
-/// **Canary.** Swap two offsets in the encoder: the field the assertion names
-/// goes red.
+/// The design table, section 2.2: sizes and each field's offset.
+/// **Canary.** Swap two encoder offsets: the field the assertion names goes red.
 #[test]
 fn receipt_full_form_matches_the_design_table() {
     assert_eq!((PROVENANCE_SIZE, PROVENANCE_WORDS, PROVENANCE_VERSION), (152, 19, 1));
@@ -82,8 +78,7 @@ fn receipt_full_form_matches_the_design_table() {
     assert_eq!(offset_of!(ProvenanceRecord, cites), 104);
 }
 
-/// Bytes, words and the record are one thing. **Canary.** Order two words of
-/// `to_words` differently from the bytes: the word loop goes red.
+/// **Canary.** Order two words of `to_words` differently from the bytes: the word loop goes red.
 #[test]
 fn receipt_round_trips_through_bytes_and_words() {
     let p = sentinel();
@@ -96,9 +91,7 @@ fn receipt_round_trips_through_bytes_and_words() {
     }
 }
 
-/// A reader refuses a layout it does not know, and a non-zero reserved field.
-/// **Canary** (`provenance-version-skip-canary`: the decoder accepts any
-/// version): the first loop goes red.
+/// **Canary** (`provenance-version-skip-canary`: the decoder accepts any version): the first loop goes red.
 #[test]
 fn receipt_decoder_refuses_another_version_and_reserved_bytes() {
     let good = sentinel().to_bytes();
@@ -115,7 +108,6 @@ fn receipt_decoder_refuses_another_version_and_reserved_bytes() {
     assert_eq!(ProvenanceRecord::from_bytes(&good[..151]), Err(ProvError::Short));
 }
 
-/// A record nothing was captured on: no group bit, every group field zero.
 /// **Canary.** Let `new` set a bit or a default: the assertions go red.
 #[test]
 fn receipt_without_a_group_is_zero_outside_the_core() {
@@ -131,8 +123,7 @@ fn receipt_without_a_group_is_zero_outside_the_core() {
     }
 }
 
-/// Each setter marks its own group, and a clock of 0 (none installed) is not a
-/// captured clock. **Canary.** Drop the `present |=` of `set_authority`: red.
+/// A clock of 0 is not a captured clock. **Canary.** Drop the `present |=` of `set_authority`: red.
 #[test]
 fn receipt_setters_mark_their_group() {
     let mut p = ProvenanceRecord::new(1, 1, 7, [0; 3]);
@@ -149,8 +140,6 @@ fn receipt_setters_mark_their_group() {
     assert_eq!((p.warrant, p.parent, p.topology_row_id, p.signer, p.site), (3, 4, 5, 6, 9));
 }
 
-// ── the builder ─────────────────────────────────────────────────────────────
-
 use azos_decision::{Receipt, Rule, Verdict};
 use crate::tests::guard;
 
@@ -159,8 +148,7 @@ fn held(id: u64) -> ProvenanceRecord {
     azos_decision::lookup(id).expect("the refusal is in the journal")
 }
 
-/// What two writes of one decision must share: everything but the id and the
-/// clock.
+/// Two writes of one decision share everything but the id and the clock.
 fn same_decision(mut p: ProvenanceRecord) -> ProvenanceRecord {
     p.seq = 0;
     p.set_clock(0);
@@ -169,8 +157,7 @@ fn same_decision(mut p: ProvenanceRecord) -> ProvenanceRecord {
     p
 }
 
-/// `record`, `record_receipt` and `record_keyed` are the builder: the record
-/// each leaves is the one `Receipt::new(..).write()` leaves. **Canary**
+/// **Canary**
 /// (`receipt-wrapper-diverges-canary`): `record_keyed` names an image.
 #[test]
 fn receipt_wrappers_write_what_the_builder_writes() {
@@ -186,8 +173,7 @@ fn receipt_wrappers_write_what_the_builder_writes() {
     assert_eq!(via_keyed, via_builder);
 }
 
-/// The image prefix and the row a caller names reach the journal with their
-/// bits; a placement names its own row. **Canary**
+/// The image and the row reach the journal with their bits. **Canary**
 /// (`receipt-builder-drops-origin-canary`): the setters store nothing.
 #[test]
 fn receipt_builder_keeps_the_image_and_the_row() {
@@ -199,10 +185,7 @@ fn receipt_builder_keeps_the_image_and_the_row() {
     assert_eq!(bare.present & (PRESENT_ROW | PRESENT_IMAGE), 0, "a group the caller did not name is not captured");
 }
 
-/// RECEIPT_PROVENANCE decides what the setters keep. On: the authority, the
-/// signer and the site a caller names are captured, with their bits. Off: the
-/// same calls leave them 0 with the bits clear, and the row (which is not
-/// behind the symbol) stays. The gate runs it under a configuration of each.
+/// RECEIPT_PROVENANCE on captures authority, signer and site. Off leaves them 0. The row is not behind the symbol.
 /// **Canaries** (`receipt-authority-skip-canary`, with the symbol on: the
 /// authority setter stores nothing; `receipt-provenance-leak-canary`, with it
 /// off: the setters store anyway).

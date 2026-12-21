@@ -71,7 +71,7 @@ capability sweep has confirmed that no warrant names it, then
 So a reference between domains never revives. A stale handle, which only the
 domain owning the table can present, is refused for 65,534 grants of its slot
 and can name that slot's occupant at the 65,535th. A grant that finds no slot is
-refused with `-EMFILE` and a `cap-table-full` record, which counts live and
+refused with `TableFull` and a `cap-table-full` record, which counts live and
 parked slots. Generation `0` never appears on a granted slot.
 
 Tables are indexed by Domain slot, not by task id. The table records which
@@ -120,14 +120,14 @@ discharges an `OP_MASK` caveat. Every resolve of the syscall layer is a
 op of its class (`azos_syscall::invoke::class_op`).  `get` is what is left for
 a resolve that has no op; it refuses a capability that carries an op mask.
 
-| `CapError`    | Raised when                                              | `errno_cap` result |
+| `CapError`    | Raised when                                              | `errno_cap` answer |
 |---------------|----------------------------------------------------------|--------------------|
-| `Stale`       | null handle, free slot, or generation mismatch           | `ECAPSTALE`        |
-| `Revoked`     | warrant expired, quota spent, or an ancestor was revoked | `ECAPSTALE`        |
-| `WrongKind`   | the slot holds another type                              | `ECAPKIND`         |
-| `MissingPerms`| rights or caveats do not allow the use                   | `ECAPPERMS`        |
-| `Contained`   | contained degrade level and the use needs `WRITE`        | `E_CONTAINED`      |
-| `NoSpace`     | the receiving table, caveat pool or chain depth is full  | `EMFILE`           |
+| `Stale`       | null handle, free slot, or generation mismatch           | `CapStale`         |
+| `Revoked`     | warrant expired, quota spent, or an ancestor was revoked | `CapStale`         |
+| `WrongKind`   | the slot holds another type                              | `CapKind`          |
+| `MissingPerms`| rights or caveats do not allow the use                   | `CapPerms`         |
+| `Contained`   | contained degrade level and the use needs `WRITE`        | `Again`            |
+| `NoSpace`     | the receiving table, caveat pool or chain depth is full  | `TableFull`        |
 
 `CapError::code` gives each a stable number for the flight recorder. Every
 error except `Contained` is a capability denial; `Contained` is the safety
@@ -148,7 +148,7 @@ it (`azos_devif`).
 |-----------|-------|----------------------------------------------------------------------------------------|
 | `Null`    | 0     | none; marks a free slot                                                                |
 | `Endpoint`| 1     | `ty::ENDPOINT` (0): the right to send a request to a task-hosted or kernel-hosted endpoint |
-| `MemObj`  | 2     | `ty::SHM` (0): a shared-memory region                                                  |
+| `MemObj`  | 2     | `ty::SHM` (0): a shared-memory region; `ty::FILE_MAP` (1): the kernel's lease of a shared file mapping, never granted by a topology row; the kernel mints it into the caller's own table, so `CAP_INFO_LOOKUP` and `CAP_INFO_QUERY` can show its handle, and revoke, derive, dup and send refuse it |
 | `Queue`   | 3     | `ty::IORING` (0): an io_ring; `ty::NIC_QUEUE` (1): a queue of a NIC the kernel drives, to run from ring 3 (`nicq.eth<N>.<queue>`) |
 | `Port`    | 4     | `ty::PORT` (0): an event port                                                          |
 | `Domain`  | 5     | `ty::TASK` (0): the right to see every task (resource 0, `READ`); `ty::DOMAIN` (2): a child Domain the holder created, by key; `DOMAIN_INFO` and `DOMAIN_NARROW` need Kconfig `DOMAIN_CAP` |
@@ -191,10 +191,10 @@ Source: `crates/core/abi/src/cap.rs` (`CapPerms`).
 
 | Syscall          | Effect                                                                                      |
 |------------------|---------------------------------------------------------------------------------------------|
-| `SYS_CAP_INFO`   | reads what the caller holds without using it. Queries: `CAP_INFO_LOOKUP` (find a handle by type and resource), `CAP_INFO_QUERY` (type, rights, badge, expiry of a handle), `CAP_INFO_ENDPOINT` (the handle on the endpoint of a given name with the rights asked for; `-ENOENT` when the caller's row grants none, `-ECAPSTALE` when it grants one the caller does not hold). Needs no right and is not subject to containment. |
+| `SYS_CAP_INFO`   | reads what the caller holds without using it. Queries: `CAP_INFO_LOOKUP` (find a handle by type and resource), `CAP_INFO_QUERY` (type, rights, badge, expiry of a handle), `CAP_INFO_ENDPOINT` (the handle on the endpoint of a given name with the rights asked for; `NotFound` when the caller's row grants none, `CapStale` when it grants one the caller does not hold). Needs no right and is not subject to containment. |
 | `SYS_CAP_CLOSE`  | deletes a handle and releases the object it names by type (io_ring, port, memory object, file, socket or endpoint); copies derived from it stay alive. Closing the last `READ` (serving) capability of an endpoint the caller serves ends its role as a server's death does: queued calls end `PEER_DIED`, a named endpoint stays unclaimed, an anonymous one is freed |
-| `SYS_CAP_DERIVE` | mints a badged, optionally dated copy of an endpoint capability that holds `DUP`; the copy is a child of the source in the warrant tree. A kernel-hosted endpoint refuses it, because its badge is the resource. An expiry already past is refused with `EDEADLINE` before anything is minted (`Rule::DeadlineExpired`). |
-| `SYS_CAP_REVOKE` | revokes every capability derived from a handle and keeps the handle; returns the replacement handle, and the old value is stale |
+| `SYS_CAP_DERIVE` | mints a badged, optionally dated copy of an endpoint capability that holds `DUP`; the copy is a child of the source in the warrant tree. A kernel-hosted endpoint refuses it, because its badge is the resource. An expiry already past is refused with `Deadline` before anything is minted (`Rule::DeadlineExpired`). |
+| `SYS_CAP_REVOKE` | revokes every capability derived from a handle and keeps the handle; returns the replacement handle, and the old value is stale. The sweep's hooks (unmapping shares and file mappings on every hart) have run when it returns; the replacement with `CAP_REVOKE_PENDING` (bit 32) set says another hart's hook is still running: the revoke stands, and the caller asks again before it relies on the unmaps |
 
 Capabilities also move between Domains in an IPC message. Each capability entry
 of a message descriptor (`CapDesc`) is a MOVE (the sender's handle goes stale)
@@ -264,6 +264,8 @@ copies of a deleted slot hang under that slot's own parent (a root's copies
 become roots) and keep their rights, deadline, quota and caveats. Only an
 explicit revoke takes copies back.
 
+**Leases.** A shared file mapping holds a `ty::FILE_MAP` slot, a child of the `Cap<File>` it was made from, with no rights, caveats or deadline. `cap_store::derive_lease` mints it into the caller's own table; the sweep that frees it runs the lease hook, which unmaps the mapping. Closing the file capability re-parents its leases to its own parent first, so a mapping outlives `close(fd)` and a revoke of an ancestor still reaches it; a file opened by `NODE_OPENAT` is a root, so after its close only the unmap, exit or containment end the mapping. A `Cap<File>` bound by a deadline or a `QUOTA`, `EXPIRY` or `RECEIPT` caveat (its warrant keeps every caveat of its ancestors) is refused a lease, so `NODE_MMAP` through it answers `ECAPPERMS`, with a `cap-denial` record: the lease carries no such check, and the mapping would outlive the bound that was checked once at the map. A `Cap<File>` with a lease does not move. The lease is not a typed capability: revoke, derive, dup and send refuse it. `NODE_MMAP` mints the lease before it books or reserves any page: one lease per `Cap<File>` and Domain stands for every cache window mapped through it, shared or private, and a revoke that lands while the call runs fails the call with the capability error and leaves nothing mapped. The last `munmap` of those windows or the Domain's exit returns the slot. A private mapping copies a page from the cache at its first touch only while the lease lives: after the revoke an untouched page faults with a typed error, and the pages already copied stay, as the bytes of a `read()` do. A forked child's private mappings stay in the parent's group, one hold per mapping record, and the fork mints the child a lease of its own for each group they name (`cap_store::copy_lease`): a sibling of the file capability, hanging under that capability's parent, so it outlives the owner's table. One revoke of an ancestor ends the untouched pages of every process of the group, after the owner has exited as before it, and an unmap or exit of one process leaves the group of the others alone. A fork whose child cannot take the lease is refused. A lease inherited this way stays in the child's table until its exit or a revoke; a file with no ancestor above its holder (opened by `NODE_OPENAT`) has no revoker but the holder's own. Groups are counted per Domain, not per process: a Domain owns at most a quarter of its table's slots in groups, and past a small share of its own it is served only while a reserve of the pool is untouched, so one Domain cannot leave the others without a group. A leased mapping with no lease hook installed reads nothing. Lock order: the group table is a leaf, taken under a space's lock by the fault's install check and under the group's `mm_lock`, never above either; the capability table is locked only after it is released.
+
 **Revoking a subtree.** An explicit revoke (`SYS_CAP_REVOKE`) of a slot that has
 descendants revokes all of them, across Domains. `cap_store::sweep` finds them:
 one pass over the tables frees every slot whose parent was revoked (and hangs
@@ -319,7 +321,7 @@ device, a `(host key, badge)` pair, 0 until it is first bumped. The kernel stamp
 32..48 of the extension word of every device capability it grants
 (`CapExt::gen`, `kernel_endpoint_cap_ops`); a copy or a derive keeps it.
 `khost::admit` refuses a call whose stamp is not the device's current
-generation: `Stale`, answered `-ECAPSTALE`, with the typed `cap-denial` record,
+generation: `Stale`, answered `CapStale`, with the typed `cap-denial` record,
 except the ops of `Motor` that can be a stop (`estop`, `speed`, `drive`,
 `direction`, `command`): those pass (a `cap-denial` record with verdict `Admit`)
 and the effect gate's caller refuses what is not toward rest. A build without
@@ -351,14 +353,12 @@ into it by any minter is weak. Each use the mask refuses returns
 `MissingPerms` and is counted per table; the count is recorded as
 `Rule::ShadowRefusal` (verdict `Refuse`, with the rights asked and the type of
 the slot) when it reaches a power of two, so a loop refused a million times
-leaves a bounded number of records. With Kconfig `CAP_WEAK` off, no weak
-warrant is ever published and a shadow row is seeded with no capabilities.
+leaves a bounded number of records. The mask is in every build.
 
 Source: `crates/core/abi/src/cap.rs` (`slot_word::WEAK`,
 `slot_word::WEAK_KEEPS`, `slot_word::perms`), `crates/core/caps/src/cap.rs`
 (`Warrant::WEAK`, `CapTable::mark_weak`, `CapTable::shadow_refusal`),
-`crates/core/topology/src/types.rs` (`shadow`), `config/kernel/Kconfig.ipc`
-(`CAP_WEAK`).
+`crates/core/topology/src/types.rs` (`shadow`).
 
 ## Per-root revocation epoch (a considered alternative)
 
@@ -428,9 +428,9 @@ Rules for the interaction of caveats:
   spent one gives back those already taken. A copy starts with what its source has left and counts on its own.
   The take is one compare-and-swap of the caveat's word, so concurrent users
   never spend more than is left, and a window quota refills in the same swap
-  when the window's index changes. A spent count is `Revoked` (`-ECAPSTALE`,
+  when the window's index changes. A spent count is `Revoked` (answered `CapStale`,
   the capability is dead, cause 1 in the record); a spent window is
-  `Contained` (`-EAGAIN`, the next window refills it, cause 2). Exhaustion refuses the use (`Revoked`) and
+  `Contained` (answered `Again`, the next window refills it, cause 2). Exhaustion refuses the use (`Revoked`) and
   writes a `cap-quota` record (`Refuse`, at powers of two of the table's
   count) whose first number names the caveat kind, its place in the list and
   the cause. Where it is charged depends on who knows the op: a typed handler's
@@ -477,8 +477,8 @@ Rules for the interaction of caveats:
   are in no mask. A capability to a task-hosted endpoint that carries a mask
   still resolves nothing. A topology grant of a kernel-hosted interface says
   the ops with its `ops` key (`design/static-topology.md`); `RPCSRV.ELF` and
-  `MCPD.ELF` hold `READ` on `linkkey` masked to `node_key`, so their own node
-  identity is all they can ask of the key sector, and `SSHD.ELF` holds `READ` and
+  `MCPD.ELF` hold `READ` on `linkkey` masked to `node_dh`, so a Diffie-Hellman
+  under their own node key is all they can ask of the key sector, and `SSHD.ELF` holds `READ` and
   `WRITE` on `keys` masked to `generate`, `public` and `sign`, so the host key is
   all it can ask of the keystore.
 - `DECLASSIFY` is the one caveat that grants instead of restricting. A derive
@@ -533,7 +533,7 @@ ends, the children are re-attached to its parent and its subtree limits are
 folded into their `floor`, which the walk applies as part of the Domain itself,
 so a limit outlives the Domain that carried it.
 
-A refusal answers `EACCES` and writes a `Rule::SubtreePolicy` record (verdict
+A refusal answers `Denied` and writes a `Rule::SubtreePolicy` record (verdict
 `Refuse`; the numbers are the Domain whose limit refused, how many levels above
 the actor it is, and the refused action). `creation_gate` in
 `crates/core/syscall/src/families.rs` is the single check the three creation
@@ -575,7 +575,10 @@ signed topology, and the grant is as narrow as the action.
   `watchdog_ms` and `ota rollback` on the config and OTA endpoints. The ring-3
   tools are checked per op by the kernel-hosted interface they call, over the
   caller's own capability. Under `CONSOLE_LOCKDOWN` the console is seeded with
-  none of these capabilities, so every row is refused and recorded.
+  none of these capabilities, so every row is refused and recorded. A command that
+  asks for a check and has no row is refused too (`may_proceed`); a host test
+  reads every `check_power_row` call of the recovery console and fails when its
+  command has no row.
 - **Task policies.** The subtree policy above is the other administrative
   lever: a parent's `subtree` row bounds every Domain beneath it.
 - **The pledge.** A program can narrow, one way, which syscall cases and
@@ -588,7 +591,7 @@ signed topology, and the grant is as narrow as the action.
   the `keys` interface's `login` op arms for the caller's Domain when a
   credential matches a `[login.NAME]` row of the signed topology. The grant
   lapses after Kconfig `LOGIN_GRANT_TTL_S` (default 20 s); without it the
-  spawn is refused with `EACCES` and one `exec-grant` refusal record (basis 4,
+  spawn is refused with `Denied` and one `exec-grant` refusal record (basis 4,
   digest prefix 0).
 
 Source: `crates/core/topology/src/builder.rs` (`TASK_VIEW_CAP`,
@@ -654,7 +657,7 @@ Source: `userspace/lib/rpc/src/lib.rs`, `userspace/lib/rpc/src/wire.rs`
 (`Token`, `cav`), `userspace/lib/rpc/src/session.rs` (`Remint`, `Refusal`,
 `Budget`, `Quota`), `userspace/lib/rpc/src/engine.rs` (`warrant`,
 `revoke_export`), `crates/core/abi/src/invoke.rs` (`ENDPOINT_DERIVE`),
-`config/subsys/Kconfig.rpc` (`RPC_REVOKE_BOUND_MS`).
+`userspace/services/rpcsrv/Kconfig.rpc` (`RPC_REVOKE_BOUND_MS`).
 
 ## The `azos_caps` contract
 

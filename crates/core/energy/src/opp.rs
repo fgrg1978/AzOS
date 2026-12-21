@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The seam that puts an OPP onto a clock (and a regulator, where the SoC needs one). The governor and the thermal framework only decide an index.
+//! Writes an OPP to a clock, and to a regulator when the SoC has one. The governor and the thermal path only pick an index.
 //!
-//! A board with no clock control uses [`NoActuator`], which refuses, so the decision is still recorded and thermal degrades instead of capping. [`Dvfs`] remembers the current OPP, skips a request that changes nothing and counts refusals. It does not own the actuator: one hardware object (a mailbox that also reads temperature) is passed into each call.
+//! A board with no clock control uses [`NoActuator`], which refuses. The decision is still recorded, and thermal degrades instead of capping a clock it cannot move. [`Dvfs`] remembers the current OPP, skips a request that changes nothing, and counts refusals. It does not own the actuator. The caller passes that object in. One mailbox may also be the temperature reader.
 
 use crate::model::{EnergyModel, Opp, MAX_DOMAINS};
 
@@ -19,7 +19,7 @@ pub enum ActuateError {
 
 /// Something that can put a performance domain at an operating point.
 pub trait OppActuator {
-    /// Run `domain` at `opp`. On `Ok` the clock has been requested at `opp.freq_khz` (and the supply, if the board has one, is at the matching voltage); a failure leaves the domain where it was.
+    /// Run `domain` at `opp`. On `Ok` the clock was requested at `opp.freq_khz`, and the supply is at the matching voltage when the board has one. A failure leaves the domain where it was.
     fn set_opp(&mut self, domain: usize, opp: &Opp) -> Result<(), ActuateError>;
 }
 
@@ -42,7 +42,7 @@ pub enum Applied {
     Changed,
 }
 
-/// "Not known yet" in the per-domain current-OPP table.
+/// Sentinel in the per-domain current-OPP table: not known yet.
 const UNKNOWN: u8 = u8::MAX;
 
 /// The current OPP of each domain, and what the actuator did.
@@ -53,12 +53,12 @@ pub struct Dvfs {
 }
 
 impl Dvfs {
-    /// No domain's OPP is known: the first [`Dvfs::set`] of each always goes to the actuator, unless [`Dvfs::assume`] says where firmware left it.
+    /// No domain OPP is known yet. The first [`Dvfs::set`] on a domain always reaches the actuator, unless [`Dvfs::assume`] already recorded where firmware left it.
     pub const fn new() -> Self {
         Self { cur: [UNKNOWN; MAX_DOMAINS], changed: 0, refused: 0 }
     }
 
-    /// Record that `domain` boots at OPP `idx` (read back from firmware).
+    /// Record that `domain` comes out of firmware already at OPP `idx`.
     pub fn assume(&mut self, domain: usize, idx: usize) {
         if let Some(c) = self.cur.get_mut(domain) {
             *c = idx.min(UNKNOWN as usize - 1) as u8;
@@ -73,7 +73,7 @@ impl Dvfs {
         }
     }
 
-    /// Put `domain` at its OPP number `idx` through `act`. `Err(Refused)` for a domain or index the model does not have; otherwise the actuator's answer.
+    /// Put `domain` on OPP `idx` through `act`. `Err(Refused)` when the model has no such domain or index. Otherwise the actuator's own answer.
     pub fn set<A: OppActuator>(
         &mut self,
         act: &mut A,
@@ -119,7 +119,7 @@ impl Default for Dvfs {
     }
 }
 
-// The governor decides in the tick, where a mailbox or an I2C rail must not run. The board's task applies later and acknowledges. A choice still open after the deadline is overdue ([`apply_overdue`]): the apply path stopped, or the clock refuses. No actuator is not a failure.
+// The governor picks an OPP in the tick. A mailbox or an I2C rail must not run there, so the board task applies later and acknowledges. A choice still open past the deadline is overdue ([`apply_overdue`]): apply stopped, or the clock refused. Having no actuator is not a clock failure.
 
 /// What became of the governor's choice for one domain at one apply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,7 +136,7 @@ pub enum GovApply {
     Unapplied(ActuateError),
 }
 
-/// Judge `r` from the apply of `target`, which may be below the governor's `want` (heat) or above it (a floor).
+/// Classify `r` for an apply of `target`. `target` may sit below the governor's `want` (heat) or above it (a floor).
 pub fn check_applied(want: usize, target: usize, r: Result<Applied, ActuateError>) -> GovApply {
     match r {
         Err(_) if cfg!(feature = "apply-canary") => GovApply::Applied,
@@ -156,7 +156,7 @@ impl GovApply {
         matches!(self, GovApply::Applied | GovApply::Capped | GovApply::Raised)
     }
 
-    /// Record code: 0 applied, 1 capped, 2 raised, 3 no actuator, 4 refused, 5 transport fault. Overdue is [`APPLY_OVERDUE`], not a variant.
+    /// Record code: 0 applied, 1 capped, 2 raised, 3 no actuator, 4 refused, 5 transport fault. Overdue is [`APPLY_OVERDUE`], a separate number.
     pub const fn code(self) -> u32 {
         match self {
             GovApply::Applied => 0,
@@ -172,7 +172,7 @@ impl GovApply {
 /// [`GovApply::code`]'s number for a choice no apply step answered by the deadline.
 pub const APPLY_OVERDUE: u32 = 6;
 
-/// `decided` still unanswered after `deadline`. `acked` is the last answer, any outcome: a refusal is reported by the answer, not as overdue.
+/// True when `decided` is still unanswered once `deadline` has passed. `acked` is the last answer, whatever the outcome. A refusal shows up in that answer, not as overdue.
 pub fn apply_overdue(decided: u8, acked: u8, since: u64, now: u64, deadline: u64) -> bool {
     if cfg!(feature = "apply-overdue-canary") {
         return false;
@@ -180,7 +180,7 @@ pub fn apply_overdue(decided: u8, acked: u8, since: u64, now: u64, deadline: u64
     decided != acked && now.saturating_sub(since) > deadline
 }
 
-/// The first apply that misses the clock after one that hit it, and the first that hits it again. Anything else is only counted, so a clock that keeps refusing leaves one record.
+/// The edge between reaching the clock and missing it. A clock that keeps refusing leaves one record. Later repeats are only counted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApplyRecord {
     /// Nothing to record.

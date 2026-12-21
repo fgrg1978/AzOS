@@ -1,38 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Where pixels are read from and written to, as rows of bytes.
+//! Where pixels come from and go to: rows of bytes.
 //!
-//! The compositor never sees an address range. A display surface is a set of
-//! bands (separate memory objects that each hold whole rows,
-//! `azos_devif::display`) and a client's image may be too, so a [`Sink`] and a
-//! [`Source`] answer one ROW at a time and the server decides what is behind
-//! a row. [`Image`] and [`ImageMut`] are the plain case: one slice.
+//! The compositor never sees an address range. A display surface is bands,
+//! separate objects that each hold whole rows (`azos_devif::display`). A
+//! client image may be split the same way, so [`Source`] and [`Sink`] return
+//! one row and the server picks the memory behind it. [`Image`] and
+//! [`ImageMut`] are one slice.
 
 use crate::pixel::Format;
 
-/// An image the compositor reads: a client's buffer.
+/// A client buffer the compositor reads.
 pub trait Source {
     /// Pixels per row.
     fn width(&self) -> u32;
     /// Rows.
     fn height(&self) -> u32;
     fn format(&self) -> Format;
-    /// Row `y`: at least `width * bytes` bytes, `None` when it cannot be read.
+    /// Row `y`: at least `width * bytes` bytes. `None` when it cannot be read.
     fn row(&self, y: u32) -> Option<&[u8]>;
 }
 
-/// The image the compositor writes: a display surface.
+/// A display surface the compositor writes.
 pub trait Sink {
     fn format(&self) -> Format;
-    /// Row `y`: at least the output's `width * bytes` bytes, `None` when it
-    /// cannot be written (a band that is not attached). A frame counts it in
-    /// [`crate::Frame::missing`].
+    /// Row `y`: at least the output's `width * bytes` bytes. `None` when the
+    /// band is not attached. A frame counts that in [`crate::Frame::missing`].
     fn row_mut(&mut self, y: u32) -> Option<&mut [u8]>;
 }
 
-/// The size a row slice must have: `None` when the geometry is not one an
-/// image can have (an empty side, a row shorter than its pixels, a slice that
-/// does not reach the last pixel).
+/// Byte length of one pixel row. `None` when this geometry cannot be an image.
 fn check(len: usize, width: u32, height: u32, stride: usize, format: Format) -> Option<usize> {
     let row = (width as usize).checked_mul(format.bytes())?;
     if width == 0 || height == 0 || stride < row {
@@ -42,7 +39,7 @@ fn check(len: usize, width: u32, height: u32, stride: usize, format: Format) -> 
     if len < need { None } else { Some(row) }
 }
 
-/// One slice as a [`Source`].
+/// One slice, read as a [`Source`].
 #[derive(Clone, Copy)]
 pub struct Image<'a> {
     data: &'a [u8],
@@ -80,7 +77,7 @@ impl Source for Image<'_> {
     }
 }
 
-/// One slice as a [`Sink`].
+/// One slice, written as a [`Sink`].
 pub struct ImageMut<'a> {
     data: &'a mut [u8],
     height: u32,

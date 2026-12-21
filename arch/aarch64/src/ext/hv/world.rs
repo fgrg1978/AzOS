@@ -158,9 +158,7 @@ pub mod off {
     pub const HOST_FP: usize = HOST + offset_of!(Host, fp);
 }
 
-// The assembly pairs registers (`stp` / `ldp` reach 504 bytes from a base, so
-// each region is addressed from its own base) and uses `add` immediates of
-// at most 4095.
+// `stp` / `ldp` reach only 504 bytes from a base, so each region has its own. `add` immediates stop at 4095.
 const _: () = {
     assert!(off::GPR == 0);
     assert!(off::PC == 32 * 8 && off::PSTATE == off::PC + 8);
@@ -330,7 +328,7 @@ impl Block {
         self.pc = self.pc.wrapping_add(a.insn_len as u64);
     }
 
-    /// `Resume` was handled here. `Report` goes to the monitor, and a store sets `mmio_value`.
+    /// `Resume` means the exit was handled here. `Report` goes to the monitor. A store fills `mmio_value`.
     pub fn after_exit(&mut self, mmio_value: &mut u64) -> Step {
         let exit = decode_esr(self.esr, self.far, self.hpfar);
         match exit {

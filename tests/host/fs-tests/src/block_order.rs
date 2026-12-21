@@ -5,7 +5,8 @@
 
 #![cfg(test)]
 
-#[allow(dead_code, unused_imports)]
+#[expect(dead_code, reason = "the block ordering tests reuse azvol for its commit path")]
+#[expect(unused_imports, reason = "the block ordering tests reuse azvol for its commit path")]
 #[path = "../../../../crates/fs/src/azvol/mod.rs"]
 mod azvol;
 

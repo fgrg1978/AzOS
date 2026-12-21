@@ -12,7 +12,7 @@ status.
 | `tools/gate/repro_check.sh` | Does building the same sources twice, in different directories, give byte-identical binaries? | No |
 | `deny.toml` with `cargo-deny` | Do the dependencies obey the licence, ban and source policy? | Only for the advisory database |
 | `third_party/vendor` with `third_party/VENDOR_PIN` | Is the vendored registry tree exactly the one that was reviewed? | No |
-| `REUSE.toml` with `tools/lint/spdx_headers.py` | Does every file state its licence? | No |
+| `REUSE.toml` with `tools/lint/spdx_headers.py` | Does every file state its licence and authors, with the licence text in the tree? | No |
 
 `tools/gate/sbom.sh` and `tools/gate/repro_check.sh` are rows of the full gate
 (`make ci`, `tools/gate/ci_check.sh`: "supply chain: SBOM", which also checks the
@@ -152,7 +152,7 @@ What the file says:
 | `licenses` | Allowed: MIT, BSD-3-Clause, BSD-2-Clause, ISC, Unicode-3.0, Zlib, CC0-1.0. The project is licensed `Apache-2.0 OR GPL-2.0-only`, so every dependency must be usable under both: a dependency licensed Apache-2.0 alone is refused, and `MIT OR Apache-2.0` passes through its MIT option. Workspace crates are `publish = false` and skipped. The confidence threshold is 0.8. |
 | `bans` | Wildcard version requirements are denied (path dependencies between workspace crates are allowed); multiple versions of a crate only warn. `openssl`, `openssl-sys` and `ring` are banned: the project uses pure-Rust cryptography, and `ring` brings assembly that would need vetting per ISA. |
 | `sources` | Unknown registries and unknown git sources are denied; only the crates.io index is allowed. |
-| `advisories` | Yanked crates denied; the RustSec database is read from `~/.cargo/advisory-db`. Two advisories of the vendored TLS provider are ignored with a written reason: RUSTSEC-2023-0071 (`rsa`, Marvin timing attack, no fix exists: the crate only verifies signatures with public keys, and `userspace/lib/tls` and `userspace/lib/quic` load keys only through `azos_tls::NoRsaKeys`, which accepts no RSA private key; `tests/host/tls-tests/tests/rsa.rs` and `tests/host/quic-tests/src/rsa.rs` check it, each with a canary row) and RUSTSEC-2024-0436 (`paste`, unmaintained: a build-time proc-macro). |
+| `advisories` | Yanked crates denied; the RustSec database is read from `~/.cargo/advisory-db`. An advisory that does not apply to any AzOS build is ignored only through the `ignore` list of the `[advisories]` block, which gives each one its reason. Most concern the vendored TLS provider: `userspace/lib/tls` and `userspace/lib/quic` build every configuration from `azos_tls::provider()`, which keeps only X25519 key exchange, Ed25519 signature checks and Ed25519 private keys, and the host tests in `tests/host/tls-tests` and `tests/host/quic-tests` check that RSA private keys, NIST-curve key exchange and ECDSA keys and signatures are refused. |
 
 Advisories are not part of the offline run, because the RustSec database is a
 git download. With a network, once and by hand:
@@ -237,12 +237,41 @@ Every tracked source file (`.rs`, `.S`, `.ld`, `.py`, `.sh`, `.mk`, `Makefile`)
 outside `third_party/` and `crates/drivers/lx/glue/` carries an `SPDX-License-Identifier` and `SPDX-FileCopyrightText` header.
 `tools/lint/spdx_headers.py` adds a missing one; with `--check` it writes nothing,
 lists the files that lack one and exits 1, which is a row of the gate's first
-tier. Files that cannot take a comment (documentation, data, images, keys, lock
-files) are covered by `REUSE.toml`: a catch-all annotation gives every path the
-project licence unless the file has its own header, `crates/drivers/lx/glue/**` is
-GPL-2.0-only and the relibc patches under `userspace/lib/relibc-azos/patches/`
-are MIT. That no GPL-only source or symbol leaves `crates/drivers/lx/glue/` and
+tier.
+
+`REUSE.toml` labels the rest. Its first table is a catch-all: a project file
+without a header of its own (documentation, data, images, keys, lock files) gets
+the project licence. Later tables label other material, and when several tables
+match a file the last one wins, as the REUSE specification says:
+
+- `crates/drivers/lx/glue/**` is GPL-2.0-only, the relibc patches under
+  `userspace/lib/relibc-azos/patches/` are MIT and the Raspberry Pi device-tree
+  fixtures derived from Linux are GPL-2.0-only.
+- Between the `# BEGIN third-party packages` and `# END third-party packages`
+  markers, `spdx_headers.py` writes one table per package under
+  `third_party/vendor`, `third_party/ports` and `third_party/patches`, with the
+  licence and authors from its `Cargo.toml`; ports and patches add the copyright
+  of the AzOS changes.
+- Hand-written tables after that block cover kibi's `src/azos.rs` (project
+  licence), the nix test module, in both vendored nix versions, whose header
+  uses a deprecated identifier (GPL-2.0-or-later OR MIT) and the RustSec
+  advisory-db snapshot (CC0-1.0 AND CC-BY-4.0).
+
+`--check` also fails when the generated block no longer matches the packages
+in the tree, or when a licence named in `REUSE.toml` has no `LICENSES/<id>.txt`;
+`python3 tools/lint/spdx_headers.py` rewrites the block. `--notices OUT` writes
+the copyright and licence notices of every third-party package. The image build
+writes it once as `THIRD-PARTY.txt` in the build output and copies it onto each
+volume as `THIRDPTY.TXT`, next to `NOTICE.TXT` and `LICENSES/`. The x86_64 PC
+boot partition also carries Limine's licence as `LIMINE.TXT`, and a volume with
+BusyBox carries its written offer of source (`BUSYBOX.TXT`) and its
+configuration (`BUSYBOX.CFG`).
+
+That no GPL-only source or symbol leaves `crates/drivers/lx/glue/` and
 `third_party/` is checked by `tools/lint/lx_license_lint.py` ([linux.md](../linux.md)).
 
-Source: `REUSE.toml`, `tools/lint/spdx_headers.py`, `tools/gate/gate_tier.sh`,
-`tools/lint/lx_license_lint.py`.
+Source: `REUSE.toml` (path, precedence and order of the tables),
+`tools/lint/spdx_headers.py` (`reuse_block`, `missing_texts`, `notices`,
+`third_party`), `NOTICE`, `mk/images.mk` (`volume_notices`, `busybox_volume`,
+the `THIRD-PARTY.txt` rule), `mk/system.mk`, `mk/qemu.mk` (`x86-pc-esp`),
+`tools/gate/gate_tier.sh`, `tools/lint/lx_license_lint.py`.

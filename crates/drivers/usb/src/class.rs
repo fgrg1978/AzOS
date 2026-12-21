@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Class-driver IDL, kernel or ring 3: the driver holds only the interface it claimed. A claim is `slot << 40 | interface << 32 | generation` (a stale generation names nothing).
+//! Class-driver IDL, kernel or ring 3. The driver holds only the interface it claimed.
+//! A claim is `slot << 40 | interface << 32 | generation`. A stale generation names nothing.
 //! [`WHOLE_DEVICE`] (`0xff`) may only read descriptors. Data moves on the pipe rings, not these calls.
 
 use azos_devif::Out;
@@ -16,9 +17,9 @@ pub mod smsc95xx;
 #[cfg(feature = "uvc")]
 pub mod uvc;
 
-/// The interface id of [`UsbClass`] (ASCII "USBC").
+/// [`UsbClass`] id, ASCII "USBC".
 pub const USB_CLASS_ID: u32 = 0x5553_4243;
-/// The interface id of [`UsbDevice`] (ASCII "USBD").
+/// [`UsbDevice`] id, ASCII "USBD".
 pub const USB_DEVICE_ID: u32 = 0x5553_4244;
 
 pub const WHOLE_DEVICE: u8 = 0xff;
@@ -45,17 +46,17 @@ impl Claim {
     }
 }
 
-/// What a class driver serves. `attach` returning anything but `OK` declines, and the next matching driver is asked.
+/// `attach` other than `OK` declines, and the next matching driver is asked.
 #[azos_interface(id = 0x5553_4243, level = 1)]
 pub trait UsbClass {
-    /// `vid_pid` is `vendor << 16 | product`, `triple` is `c << 16 | s << 8 | p` (interface, or the device descriptor at device scope).
+    /// `vid_pid` is `vendor << 16 | product`. `triple` is `c << 16 | s << 8 | p` (interface, or the device descriptor at device scope).
     /// `speed_port` is `speed << 8 | root port` (slot-context speeds: 1 full, 2 low, 3 high, 4 super, 5 super plus). `OK` takes the claim.
     fn attach(&mut self, claim: u64, vid_pid: u32, triple: u32, speed_port: u32) -> Out<u32>;
-    /// The device is gone or its configuration changed. Outstanding transfers completed as disconnected; close the pipes and drop the claim.
+    /// The device is gone, or its configuration changed. Outstanding transfers completed as disconnected. Close the pipes and drop the claim.
     fn detach(&mut self, claim: u64) -> Out<u32>;
 }
 
-/// What the core serves for one claim. `READ` observes; `EXEC` opens and closes pipes.
+/// One claim, served by the core. `READ` observes. `EXEC` opens and closes pipes.
 #[azos_interface(id = 0x5553_4244, level = 1)]
 pub trait UsbDevice {
     /// 0 `vendor << 16 | product`, 1 `class << 16 | subclass << 8 | protocol` (device descriptor at device scope), 2 speed, 3 `bcdUSB << 16 | bcdDevice`.
@@ -67,10 +68,10 @@ pub trait UsbDevice {
     fn endpoint(&self, index: u32) -> Out<u64>;
     /// Open endpoint `ep` (address, bit 7 = IN; 0 is control). Bits 15:8 are the alternate (0: the interface table, [`info`](UsbDevice::info) 6). Returns the pipe number; the driver then takes that pipe's ring ends.
     fn pipe_open(&mut self, ep: u32) -> Out<u32>;
-    /// Close one of the claim's pipes. Transfers still queued are dropped.
+    /// Close one pipe of this claim. Transfers still queued are dropped.
     fn pipe_close(&mut self, pipe: u32) -> Out<u32>;
-    /// Strike the device's physical port. Strikes survive replug and, repeated, ignore the port.
-    /// 1 if the port is now ignored, 0 if not (or `USB_FAULT_BAN` is off). A device-scope claim is refused.
+    /// Strike the device's physical port. Strikes survive replug. Enough of them ignore the port.
+    /// 1 when the port is now ignored, otherwise 0. Also 0 when `USB_FAULT_BAN` is off. A device-scope claim is refused.
     fn misbehaved(&mut self) -> Out<u32>;
 }
 
@@ -83,7 +84,7 @@ pub struct DeviceFacts {
     pub composite_conflict: bool,
 }
 
-/// Session, DMA memory and admission facts besides the pipes. `Usb` hosts a kernel driver, `ring3::Port` a ring-3 one.
+/// Session, DMA memory, and admission, aside from the pipes. `Usb` hosts a kernel driver. `ring3::Port` hosts a ring-3 one.
 pub trait Host<'q> {
     type Mem: Memory;
     type Session<'a>: UsbDevice
@@ -91,13 +92,13 @@ pub trait Host<'q> {
         Self: 'a;
     fn session(&mut self, claim: Claim) -> Self::Session<'_>;
     fn mem(&self) -> &Self::Mem;
-    /// The highest bus address the controller reaches.
+    /// Highest bus address the controller can reach.
     fn dma_mask(&self) -> u64;
-    /// The device behind `claim`, if it is still the one the claim names.
+    /// The device behind `claim`, when that claim still names it.
     fn facts(&self, claim: Claim, conflicting: fn(u8) -> bool) -> Option<DeviceFacts>;
 }
 
-/// A strike owed on [`UsbDevice::misbehaved`]. Noted where the driver drops the device (often with no session); paid on the next turn that has one.
+/// A strike owed to [`UsbDevice::misbehaved`]. Noted where the driver drops the device, often with no session. Paid on the next turn that has one.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Owed(Option<Claim>);
 
@@ -120,14 +121,14 @@ impl Owed {
     }
 }
 
-/// Whole devices (a watcher; many may attach) or one interface (one driver owns it).
+/// Device scope is a watcher: many may attach. Interface scope has one owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
     Device,
     Interface,
 }
 
-/// The ids a driver answers to. `None` matches anything.
+/// Ids a driver answers to. `None` matches any value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Match {
     pub scope: Scope,
@@ -153,7 +154,7 @@ impl Match {
     }
 }
 
-/// Registered class drivers, in registration order. Lent to [`crate::usbcore::Usb::service`] for the call.
+/// Class drivers in registration order. Lent to [`crate::usbcore::Usb::service`] for the call.
 pub struct Registry<'d> {
     entries: [Option<Entry<'d>>; MAX_CLASS_DRIVERS],
 }
@@ -172,7 +173,7 @@ impl<'d> Registry<'d> {
         Registry { entries: [const { None }; MAX_CLASS_DRIVERS] }
     }
 
-    /// Register `driver` under `id`, unique in this registry. The core remembers an interface's driver by it.
+    /// `id` is unique in this registry. The core remembers an interface's driver by it.
     pub fn register(&mut self, id: u8, rule: Match, driver: &'d mut dyn UsbClassCall) -> Result<(), RegistryFull> {
         let slot = self.entries.iter_mut().find(|e| e.is_none()).ok_or(RegistryFull)?;
         *slot = Some(Entry { id, rule, driver });

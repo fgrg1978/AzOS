@@ -23,8 +23,8 @@ fn config_with(key: &[u8]) -> Result<(), rustls::Error> {
 #[test]
 fn the_server_refuses_an_rsa_private_key() {
     assert!(RSA_KEY.len() > 1000, "the fixture is a 2048-bit RSA key");
-    // The same setup with the ECDSA key succeeds, so the refusal is the key type.
-    config_with(GOOD_KEY).expect("an ECDSA P-256 key is accepted");
+    // The same setup with the Ed25519 key succeeds, so the refusal is the key type.
+    config_with(GOOD_KEY).expect("an Ed25519 key is accepted");
     config_with(RSA_KEY).expect_err("an RSA key must be refused");
 }
 

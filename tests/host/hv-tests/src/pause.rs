@@ -1,23 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Holding a vCPU: the record's two flags, the loop that stops entering the
-//! guest until it is let go, and what each ISA does with the time the guest
-//! was held.
-//!
-//! WHY. A pause that loses a register, an interrupt line or the access the
-//! guest is waiting for is a guest that resumes into a hang; one that lets the
-//! guest's clock run on is a guest that wakes into a time jump (a timer storm,
-//! a watchdog); one that does not serve the fences other vCPUs wait for is a
-//! deadlock of the whole guest. The loop is shared by the three ISAs, so it
-//! runs once against a scripted guest, and then against the real entry of
-//! riscv64 (`begin`, the `htimedelta` the hart loads), aarch64 (the offset of
-//! the virtual count) and x86_64 (the VMCB's TSC offset).
+//! A pause that drops a register, a line, a fence or the guest's clock hangs the guest or jumps its time.
 
 use crate::fakes::ScriptHv;
 use crate::glue::arm::inject::GuestIrq;
 use crate::glue::rv::guest::{self, VcpuState};
 use crate::monitor::{access, ready, table, view};
 use crate::rv_enter::{ctx as rv_ctx, FakeHart, Step};
+use azos_arch_api::clock_scale::Scale;
 use azos_arch_api::{Exit, GuestCtx, RemoteFence, Stage2Root};
 use azos_hv::run::{self, fault, PostError, RunHost, Stop};
 use azos_hv::trapwire::{Completion, Trap};
@@ -27,25 +17,18 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-/// The kernel's end of the loop, scripted: when the holds happen, how long
-/// they last (in looks of the parked thread), and what happens meanwhile.
+/// Scripted kernel side of the loop: when holds happen and how many looks they last.
 #[derive(Default)]
 struct PHost {
     entries: u32,
-    /// `(entry, looks)`: once `entry` entries were made, a pause is asked and
-    /// a resume follows after `looks` looks of the held thread.
+    /// `(entry, looks)`: after `entry` entries, pause, then resume after `looks` looks of the held thread.
     holds: VecDeque<(u32, u32)>,
-    /// Stop is asked once this many entries were made.
     stop_at_entry: Option<u32>,
-    /// Stop is asked at this look (counted over all the holds).
     stop_at_look: Option<u32>,
-    /// A fence from another vCPU arrives at this look.
     fence_at_look: Option<u32>,
-    /// Line 5 is raised at this look.
     line_at_look: Option<u32>,
     pause: bool,
-    /// Between `freeze` and `thaw`: a `park` is then a look of the hold, not
-    /// the guest's own wait.
+    /// Between `freeze` and `thaw`. A `park` then counts as a look of the hold, not the guest's wait.
     holding: bool,
     stop: bool,
     hold_left: u32,
@@ -53,15 +36,12 @@ struct PHost {
     waits: u32,
     clock: u64,
     per_look: u64,
-    /// The host tick the current hold began at.
     since: u64,
-    /// What the VM has lost: the sum of the holds.
     lost: u64,
     frozen: u32,
     thaws: u32,
     pending: u64,
     fences: VecDeque<RemoteFence>,
-    /// Whether each fence handed out was taken during the hold.
     fence_taken_held: Vec<bool>,
 }
 
@@ -152,8 +132,6 @@ fn spin(n: usize) -> Vec<(Exit, u64)> {
     v
 }
 
-// ── the record ──────────────────────────────────────────────────────────
-
 #[test]
 fn a_vcpu_is_held_only_while_a_thread_runs_it_and_a_hold_is_asked_once() {
     let mut vms = table("full", 0);
@@ -189,32 +167,25 @@ fn a_vcpu_that_ends_or_restarts_keeps_no_hold_and_the_clock_stays_the_vms() {
     vms.freeze(0, 0, 10);
     vms.thaw(0, 0, 35);
     assert_eq!(vms.lost(0), 25);
-    // The thread ends while it holds the guest.
     vms.freeze(0, 0, 40);
     vms.ended(0, 0, None, 50);
     let c = vms.vcpu(0, 0).unwrap();
     assert_eq!((c.pause_requested(), c.is_paused()), (false, false));
     assert_eq!(vms.lost(0), 25, "no vCPU was left to read the clock: the 10 ticks held until the end are not lost time");
-    // The clock is the VM's: a restarted vCPU does not begin a clock of its own.
     vms.start(0, 0, true, 0b1111, 0, 60).unwrap();
     assert_eq!(vms.lost(0), 25, "a new run finds the clock the guest has");
-    // A stop asked of a held thread is served like any other.
     vms.vcpu_mut(0, 0).unwrap().request_pause().unwrap();
     vms.freeze(0, 0, 70);
     assert!(vms.stop(0, 0).is_ok());
     assert!(vms.vcpu(0, 0).unwrap().stop_requested());
     vms.thaw(0, 0, 80);
     vms.ended(0, 0, None, 80);
-    // Destroying the VM gives back what admission made: a recreated guest starts a clock.
     vms.destroyed(0).unwrap();
     assert_eq!(vms.lost(0), 0);
     let c = vms.vcpu(0, 0).unwrap();
     assert_eq!((c.pause_requested(), c.is_paused()), (false, false));
 }
 
-// ── the VM's clock ──────────────────────────────────────────────────────
-
-/// A two-vCPU VM with both running, at host tick 0.
 fn running_pair() -> VmTable {
     let mut vms = table("full", 0);
     ready(&mut vms);
@@ -226,27 +197,22 @@ fn running_pair() -> VmTable {
 #[test]
 fn the_guests_clock_stops_only_while_every_running_vcpu_holds_it() {
     let mut vms = running_pair();
-    // One held while the other runs: a vCPU reads the clock, so it runs on.
     vms.freeze(0, 0, 100);
     vms.thaw(0, 0, 150);
     assert_eq!(vms.lost(0), 0, "the held one finds the time when it thaws, as a vCPU the host did not schedule would");
-    // Both held: the interval opens when the second freezes (the first froze
-    // earlier but the clock was still read until then) and closes at the
-    // first thaw: nothing reads the clock inside it.
+    // Opens when the second freezes (the clock was still read until then) and closes at the first thaw.
     vms.freeze(0, 0, 200);
     assert_eq!(vms.lost(0), 0);
     vms.freeze(0, 1, 230);
     vms.thaw(0, 1, 300);
     assert_eq!(vms.lost(0), 70);
-    // The other thaws later: the clock runs from the first thaw, nothing more is lost.
     vms.thaw(0, 0, 320);
     assert_eq!(vms.lost(0), 70);
 }
 
 #[test]
 fn a_tick_that_reaches_the_table_out_of_order_adds_nothing_instead_of_wrapping() {
-    // Two threads read the clock, then take the lock in the other order: the
-    // thaw carries a tick from before the freeze it follows.
+    // The thaw carries a tick from before the freeze it follows.
     let mut vms = running_pair();
     vms.freeze(0, 0, 100);
     vms.freeze(0, 1, 101);
@@ -260,7 +226,6 @@ fn a_vcpu_that_starts_while_the_others_hold_ends_the_hold() {
     ready(&mut vms);
     vms.start(0, 0, true, 0b1111, 0, 0).unwrap();
     vms.freeze(0, 0, 100);
-    // The monitor starts the other vCPU of a paused guest: the clock runs again.
     vms.start(0, 1, true, 0b1111, 0, 160).unwrap();
     assert_eq!(vms.lost(0), 60);
     vms.thaw(0, 0, 400);
@@ -271,8 +236,6 @@ fn a_vcpu_that_starts_while_the_others_hold_ends_the_hold() {
 fn a_vcpu_that_ends_leaves_the_rest_holding_a_clock_that_stops() {
     let mut vms = running_pair();
     vms.freeze(0, 0, 100);
-    // The one that ran ends: the one that is left is held, and the clock stops
-    // from that instant.
     vms.ended(0, 1, None, 130);
     vms.thaw(0, 0, 200);
     assert_eq!(vms.lost(0), 70);
@@ -295,8 +258,6 @@ fn a_clock_survives_what_ends_every_vcpu_but_not_the_vms_destruction() {
     vms.destroyed(0).unwrap();
     assert_eq!(vms.lost(0), 0);
 }
-
-// ── the loop ────────────────────────────────────────────────────────────
 
 #[test]
 fn a_held_vcpu_does_not_enter_until_it_is_let_go_and_carries_the_time_held() {
@@ -353,8 +314,7 @@ fn a_stop_ends_a_hold_and_the_guest_does_not_run_again() {
 
 #[test]
 fn a_fence_another_vcpu_asked_is_carried_out_while_this_one_is_held() {
-    // A vCPU that asked this one for a fence waits for it: a hold that did not
-    // serve it would deadlock the asker.
+    // The asker waits on the fence, so a hold must serve it or the guest deadlocks.
     let hv = ScriptHv::new(spin(3));
     let mut host = PHost::new();
     host.holds.push_back((2, 5));
@@ -367,8 +327,7 @@ fn a_fence_another_vcpu_asked_is_carried_out_while_this_one_is_held() {
 
 #[test]
 fn what_the_guest_was_in_the_middle_of_and_what_was_raised_meanwhile_wait_for_the_resume() {
-    // The guest's load was answered (no device there reads 0) and the hold
-    // begins before the entry that would complete it.
+    // The load was answered (no device there reads 0) and the hold begins before the entry that would complete it.
     let load = Exit::Mmio(access(0x10, false, 4));
     let hv = ScriptHv::new(vec![(load, 0), (Exit::HostInterrupt, 0), (Exit::Shutdown, 0)]);
     let mut host = PHost::new();
@@ -401,7 +360,6 @@ fn a_guest_that_waits_for_an_interrupt_is_held_like_any_other() {
 fn a_vcpu_started_after_a_hold_takes_all_the_lost_time_at_its_first_entry_and_no_more() {
     let hv = ScriptHv::new(spin(2));
     let mut host = PHost::new();
-    // The VM lost 40 ticks before this vCPU started, and 30 more are lost while it runs.
     host.lost = 40;
     host.holds.push_back((2, 3));
     let mut c = ctx();
@@ -410,16 +368,13 @@ fn a_vcpu_started_after_a_hold_takes_all_the_lost_time_at_its_first_entry_and_no
     assert_eq!(skips, [40, 0, 30], "all of it once at the start; what the hold added after it");
 }
 
-/// The kernel's end of the loop over a real [`VmTable`], for the vCPU `k` of
-/// the VM: the table decides what is held and what the VM has lost, the clock
-/// is one the test moves.
+/// Kernel side over a real [`VmTable`]. The table decides the hold and the lost time, and the test moves the clock.
 struct TblHost {
     vms: Rc<RefCell<VmTable>>,
     now: Rc<Cell<u64>>,
     k: usize,
     entries: u32,
-    /// `(entry, looks)`: a pause is asked at that entry and a resume follows
-    /// `looks` looks of the held thread later.
+    /// `(entry, looks)`: a pause is asked at that entry and a resume follows `looks` looks of the held thread later.
     holds: VecDeque<(u32, u32)>,
     hold_left: u32,
     holding: bool,
@@ -479,10 +434,7 @@ impl RunHost for TblHost {
     fn yield_now(&mut self) {}
 }
 
-/// Run vCPU 0 of a two-vCPU guest through a hold of 40 ticks, start vCPU 1
-/// while vCPU 0 still runs (a guest's `hart_start`, `CPU_ON`, SIPI), and run
-/// it. What each entry of the two was told to take off its clock
-/// (`GuestCtx::time_skip`), through the real loop and the real table.
+/// `GuestCtx::time_skip` for vCPU 0 held 40 ticks, then vCPU 1 started while it still runs (`hart_start`, `CPU_ON`, SIPI).
 pub(crate) fn skips_of_a_vcpu_started_after_a_pause() -> (Vec<u64>, Vec<u64>) {
     let vms = Rc::new(RefCell::new(table("full", 0)));
     ready(&mut vms.borrow_mut());
@@ -492,7 +444,7 @@ pub(crate) fn skips_of_a_vcpu_started_after_a_pause() -> (Vec<u64>, Vec<u64>) {
     let mut c0 = ctx();
     run::run(&hv0, &mut c0, &view("full"), &mut TblHost::new(&vms, &now, 0, &[(2, 4)]));
     assert_eq!(vms.borrow().lost(0), 40);
-    // vCPU 0 ran on: the guest starts the other one a while later.
+    // vCPU 0 ran on. The guest starts the other one later.
     now.set(now.get() + 500);
     vms.borrow_mut().start(0, 1, true, 0b1111, 0, now.get()).unwrap();
     let hv1 = ScriptHv::new(spin(2));
@@ -510,8 +462,6 @@ fn a_vcpu_started_after_a_pause_is_told_the_time_the_running_one_was_told() {
     assert_eq!(second, [40, 0, 0], "the vCPU the guest starts later takes the 40 at its first entry");
     assert_eq!(first.iter().sum::<u64>(), second.iter().sum::<u64>());
 }
-
-// ── the ISAs ────────────────────────────────────────────────────────────
 
 #[test]
 fn riscv64_takes_the_time_held_off_the_guests_time_and_keeps_it_off() {
@@ -537,7 +487,6 @@ fn riscv64_loads_the_delta_into_the_hart_and_a_restarted_vcpu_starts_from_none()
         c.started = true;
     }
     assert_eq!(h.0, [0, 0u64.wrapping_sub(100), 0u64.wrapping_sub(100), 0u64.wrapping_sub(140)]);
-    // The vCPU stops and starts again: a new guest clock, then the time held.
     c.started = false;
     c.time_skip = 7;
     unsafe { guest::enter_vcpu(&mut h, &mut c, 0) };
@@ -546,24 +495,20 @@ fn riscv64_loads_the_delta_into_the_hart_and_a_restarted_vcpu_starts_from_none()
 
 #[test]
 fn aarch64_moves_the_count_offset_so_the_guests_timer_fires_later_by_the_time_held() {
-    // Virtual count = physical - offset. The guest armed its timer for
-    // virtual count 1000 with the offset at 5000: due at physical 6000.
+    // Virtual count = physical - offset. Armed for virtual 1000 at offset 5000, so due at physical 6000.
     let mut g = GuestIrq::new(4, 5000);
     g.after_exit(&[], 1, 1000);
     assert_eq!(g.wake_at(), Some(6000));
     assert_eq!(g.cntvoff(), 5000);
-    // Held for 500 physical counts.
-    g.skip_time(500);
+    g.skip_time(250, Scale::new(1000, 2000).unwrap());
     assert_eq!(g.cntvoff(), 5500, "the count the guest reads resumes where it stopped");
     assert_eq!(g.wake_at(), Some(6500), "and so does the timer: later by the time held");
-    // At physical 6200 the guest's count is 700: not due. Without the skip it was.
     let plan = g.pre_entry(0, 6200);
     assert!(!plan.silence_ppi, "the timer's line is not asserted");
     let mut no_hold = GuestIrq::new(4, 5000);
     no_hold.after_exit(&[], 1, 1000);
     assert!(no_hold.pre_entry(0, 6200).silence_ppi, "the same timer without the hold is due");
-    // Nothing held, nothing moved.
-    g.skip_time(0);
+    g.skip_time(0, Scale::IDENTITY);
     assert_eq!(g.cntvoff(), 5500);
 }
 
@@ -584,7 +529,6 @@ impl guest::Hart for Rec {
     }
 }
 
-/// The `htimedelta` the hart loaded at each entry of vCPU `k`, told `skips`.
 fn rv_deltas(k: u8, skips: &[u64]) -> Vec<u64> {
     let mut h = Rec(vec![]);
     let mut c = rv_ctx(k);
@@ -612,11 +556,23 @@ fn aarch64_a_vcpu_started_after_a_pause_reads_the_count_the_running_one_reads() 
     let at = |skips: &[u64]| {
         let mut g = GuestIrq::new(4, 5000);
         g.after_exit(&[], 1, 1000);
-        skips.iter().for_each(|&s| g.skip_time(s));
+        skips.iter().for_each(|&s| g.skip_time(s, Scale::IDENTITY));
         g
     };
     let (a, b) = (at(&first), at(&second));
     assert_eq!(a.cntvoff(), 5040, "the running vCPU's count lags by the 40 held");
     assert_eq!(b.cntvoff(), a.cntvoff(), "one CNTVOFF for the VM: the vCPU started later reads the same count");
     assert_eq!(b.wake_at(), a.wake_at(), "and its timer, set to the same count, is due at the same physical count");
+}
+
+#[test]
+fn fractional_pauses_share_offset() {
+    let scale = Scale::new(2, 3).unwrap();
+    let mut running = GuestIrq::new(4, 100);
+    running.skip_time(1, scale);
+    running.skip_time(1, scale);
+    let mut late = GuestIrq::new(4, 100);
+    late.skip_time(2, scale);
+    assert_eq!(running.cntvoff(), 103);
+    assert_eq!(running.cntvoff(), late.cntvoff());
 }

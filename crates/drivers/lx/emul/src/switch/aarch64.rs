@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-//! aarch64 (AAPCS64): x19 to x28, the frame pointer x29, the link register
-//! x30 and, when the build has FP registers, the low halves d8 to d15.
-//! x18 is never touched: Darwin reserves it, and elsewhere it is
-//! caller-saved.
+//! aarch64 (AAPCS64): x19 to x28, x29, x30 and, when the build has FP registers, the low halves d8 to d15.
+//! The switch leaves x18 alone because its role is platform-specific.
 
 use super::Entry;
 use core::arch::naked_asm;
@@ -40,8 +38,7 @@ macro_rules! fp_load {
     };
 }
 
-/// Save the callee-saved registers on this stack, store sp in `*save`,
-/// switch to `load` and pop what was saved there (see the module docs).
+/// Save the callee-saved registers on this stack, store sp in `*save`, switch to `load` and pop what was saved there.
 #[unsafe(naked)]
 pub(crate) unsafe extern "C" fn switch(save: *mut usize, load: usize, ctx: *mut u8) {
     naked_asm!(
@@ -80,7 +77,6 @@ unsafe extern "C" fn trampoline() -> ! {
 /// Write the first frame below `top` (16-byte aligned); returns its sp.
 ///
 /// # Safety
-///
 /// `[top - FRAME, top)` must be writable and unused.
 pub(super) unsafe fn prepare(top: usize, entry: Entry, ctx: *mut u8, arg: usize) -> usize {
     let sp = top - FRAME;

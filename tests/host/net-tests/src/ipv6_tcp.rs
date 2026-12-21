@@ -670,6 +670,8 @@ fn link_local_never_reads_torn() {
     let (la, lb) = (ipv6::eui64_link_local(&a), ipv6::eui64_link_local(&b));
     let stop = std::sync::atomic::AtomicBool::new(false);
     let torn = std::sync::atomic::AtomicU32::new(0);
+    // The reader starts after a write, so the address `begin` set is never a state it can see.
+    ipv6::ipv6_init(&a);
     std::thread::scope(|s| {
         s.spawn(|| {
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1232,7 +1234,7 @@ impl Drop for Unfiltered {
 fn firewall(inbound: Verdict, rules: &[FwRule]) -> Unfiltered {
     filter::reset_for_test();
     let fw: &'static Firewall = Box::leak(Box::new(Firewall::new()));
-    assert_eq!(fw.load(inbound, rules.iter().copied(), 0x5EED_0006), Some(rules.len()));
+    assert_eq!(fw.load(inbound, rules.iter().copied()), Some(rules.len()));
     filter::set_filter(fw);
     Unfiltered
 }

@@ -36,9 +36,14 @@
 1	azos_arch
 1	azos_arch_aarch64
 1	azos_arch_api
+1	azos_memory_api
+1	azos_syscall_api
+1	azos_irq_time_api
+1	azos_caps_ipc_api
 1	azos_arch_riscv64
 1	azos_arch_x86_64
 1	azos_chaos
+1	azos_crng
 1	azos_crypto
 1	azos_decision
 1	azos_hyp_api
@@ -55,6 +60,7 @@
 2	azos_drv_api
 2	azos_drvkit
 2	azos_dtb
+2	azos_ecdh
 2	azos_energy
 2	azos_ext_api
 2	azos_hwbus
@@ -62,6 +68,8 @@
 2	azos_iommu
 2	azos_irq
 2	azos_linux_abi
+2	azos_linux_vdso
+2	lxvdso
 2	azos_mm
 2	azos_soc
 2	azos_sync

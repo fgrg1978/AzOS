@@ -1,67 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `POWER.ELF`: the power policy server, and the user shell's power tool.
-//!
-//! Policy is decided here and the kernel only enforces limits. The server
-//! applies a profile (a built-in table per preset, `policy.rs`) through the
-//! kernel's `Power` interface (`azos_devif`): one call per setter on the
-//! `power` endpoint its topology row grants, found with `SYS_CAP_INFO`. The kernel answers each call with a verdict (applied, or
-//! refused by a limit it keeps: the real-time deadline floor, the safety
-//! path's WCET floor, the setters' hard ranges). A refusal is recorded by the
-//! kernel; here it is logged and answered by the decision table
-//! (`policy::fallback`). Without the capability the kernel still answers, and
-//! refuses.
-//!
-//! `serve` also keeps the devices' runtime power (`devices.rs`): it applies the
-//! preset's idle timeout to each ring-3 driver that serves `DevicePower`
-//! (re-applying it to a driver that restarted) and logs the records each
-//! driver kept: suspends, resumes, wakelocks granted, released, lapsed or
-//! refused. A device whose endpoint the row does not grant is reported once
-//! and left alone.
-//!
-//! Beyond the clock, `serve` decides the machine's budget (`policy::Budget`):
-//! each domain's power cap (the kernel turns milliwatts into an OPP ceiling
-//! through its model), the parked CPUs and the domains each QoS class may run
-//! on. The kernel refuses what would break a floor (the deadline floor of an
-//! admitted reservation, the WCET floor of the safety path, the last CPU of a
-//! domain, CPU 0) and records the refusal; `policy::budget_fallback` is the
-//! answer.
-//!
-//! The battery (`battery.rs`) is read from the monitor (`sensor.9`) each
-//! period and turned into a charge; the topology's `[degrade.NAME]` rows
-//! (`degrade.rs`, read back from the kernel) choose the degrade level for it,
-//! with the rows' hysteresis. A level raises the preset to its floor, caps the
-//! power (a share derived from the row's threshold and the kernel's reserve,
-//! `policy::Levels`), parks the CPUs the share needs and shortens the devices'
-//! idle timeouts (`policy::plan`, `devices::idle_ms_at`), and is reported to
-//! the kernel with the charge: the
-//! kernel records the change (`Rule::BatteryDegrade`) and holds its own
-//! reserve (it takes the clocks to the lowest legal OPP at and below the
-//! reserve, Kconfig `ENERGY_BATTERY_RESERVE_PCT`, whatever this server asks).
-//! The kernel also ages this server's reports: one older than Kconfig
-//! `ENERGY_BATTERY_REPORT_TIMEOUT_MS` holds the same reserve until the next
-//! accepted report, so a stalled or restarted server is covered.
-//!
-//! The preset is the signed topology's `[energy] mode` (`performance`,
-//! `balanced`, `endurance`), read from the kernel, unless one is named.
-//!
-//! Usage:
-//!
-//! * `power serve [PRESET]`: apply the profile, then stay resident and
-//!   re-apply it when another client moved the policy. Logs every decision.
-//! * `power apply [PRESET]`: apply once.
-//! * `power state`: print the policy state, the battery and the statistics.
-//! * `power devices`: print the runtime power of each tracked device.
-//! * `power suspend | reboot | shutdown | sched_hz [HZ]`: the recovery
-//!   console's commands as a client of the same capability. `reboot` and
-//!   `shutdown` sync every filesystem first (`Power::sync`).
-//!
-//! Exit 0 on success, 1 when the kernel refused or a call failed, 2 on a
-//! usage error.
+//! `POWER.ELF` is the power policy server and the shell's power tool. Decisions are made here. The kernel enforces the limits.
+//! Timing floors belong to the kernel, and it keeps CPU 0 and the last CPU of every domain online.
+//! A battery report older than `ENERGY_BATTERY_REPORT_TIMEOUT_MS` holds the kernel reserve until a fresh report is accepted.
 
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 mod battery;
 mod degrade;
@@ -75,25 +24,21 @@ use azos_power::*;
 use devices::{Change, DeviceLink, Spec, Tracked, DEVICES, MAX_DEVICES};
 use policy::{Decision, Levels, Machine, Outcome, Preset, Step};
 
-/// Milliseconds between two looks at the policy by `serve`.
 const SERVE_PERIOD_MS: u64 = 2_000;
 
-/// The kernel's `Power` interface through the endpoint the row grants: the
-/// policy logic's [`PowerPolicy`] over the generated client stub.
 struct Kernel {
     c: sys::dev::PowerClient<sys::dev::Ep>,
 }
 
 impl Kernel {
     fn new() -> Self {
-        // No endpoint (a row without the grant): call handle 0, which no call
-        // resolves; every op then answers `NO_SERVER`.
+        // Handle 0 never resolves. A missing grant then comes back as `NO_SERVER`.
         let ep = sys::dev::lookup(sys::dev::key::POWER, 0).unwrap_or(0);
         Kernel { c: sys::dev::PowerClient::new(sys::dev::Ep(ep)) }
     }
 }
 
-/// A setter's answer as the verdict word the policy logic reads.
+/// Packed verdict: the failure bit plus the kernel's refusal reason.
 fn verdict(r: Result<sys::dev::Out<u32>, sys::dev::IdlError>) -> u32 {
     match r {
         Ok(o) => verdict_of(o.code, o.value),
@@ -101,7 +46,6 @@ fn verdict(r: Result<sys::dev::Out<u32>, sys::dev::IdlError>) -> u32 {
     }
 }
 
-/// A reader's answer as the word the policy logic reads.
 fn word(r: Result<sys::dev::Out<u64>, sys::dev::IdlError>) -> u64 {
     match r {
         Ok(o) => word_of(o.code, o.value),
@@ -145,8 +89,6 @@ impl PowerPolicy for Kernel {
     }
 }
 
-/// One device's `DevicePower` through the endpoint its row grants; without
-/// the grant every call answers nothing.
 struct Device {
     c: Option<Client>,
 }
@@ -159,9 +101,7 @@ impl Device {
     }
 }
 
-/// The tracked devices' endpoints, found once by the key their rows stamped
-/// ([`devices::resolve`]): one look at the endpoint capabilities this task
-/// holds, not one per period.
+/// Resolve endpoints by stamped key once, at startup. Later polls should not walk the capability pool again.
 fn open_devices() -> [Device; MAX_DEVICES] {
     devices::resolve(|i| {
         let h = sys::cap_lookup(sys::ty::ENDPOINT.raw(), i);
@@ -227,8 +167,6 @@ fn put_str(to: Role, s: &str) {
     put(to, s.as_bytes());
 }
 
-/// One decision, as a log line: `[power] set_opp_range d0 0..2 -> refused
-/// (safety-floor) ...`.
 fn log_decision(d: &Decision) {
     put(Role::Out, b"[power] ");
     if d.retry {
@@ -312,7 +250,6 @@ fn log_outcome(preset: Preset, level: u8, o: &Outcome) {
     put(Role::Out, if o.failed { b", FAILED\n" } else { b"\n" });
 }
 
-/// The preset named on the command line, else the kernel's mode.
 fn preset_from(k: &Kernel, arg: Option<&[u8]>) -> Result<Preset, i32> {
     match arg {
         Some(name) => Preset::from_name(name).ok_or_else(|| {
@@ -326,26 +263,20 @@ fn preset_from(k: &Kernel, arg: Option<&[u8]>) -> Result<Preset, i32> {
     }
 }
 
-/// Apply the plan of `base` at degrade `level`, logging every call.
 fn apply_plan(k: &mut Kernel, base: Preset, level: u8, levels: &Levels, machine: Option<&Machine>) -> Outcome {
     let (plan, o) = policy::apply_plan(k, base, level, levels, machine, &mut log_decision);
     log_outcome(plan.preset, level, &o);
     o
 }
 
-/// One look at every tracked device under `preset` at degrade `level`,
-/// logging what changed.
 fn poll_devices(tracked: &mut [Tracked; MAX_DEVICES], devs: &mut [Device; MAX_DEVICES], preset: Preset, level: u8) {
     for ((spec, t), dev) in DEVICES.iter().zip(tracked.iter_mut()).zip(devs.iter_mut()) {
         t.poll(dev, devices::idle_ms_at(preset, spec.class, level), &mut |c| log_change(spec, c));
     }
 }
 
-/// The power monitor's `sensor.9` endpoint (`SENSOR_TYPE_POWER`).
 const SENSOR_POWER: u32 = 9;
 
-/// The monitor's last sample; `None` when the row grants no `sensor.9`, the
-/// monitor has nothing yet or the record is short.
 fn read_sample() -> Option<battery::Sample> {
     let ep = sys::dev::lookup(sys::dev::key::SENSOR, SENSOR_POWER)?;
     let mut rec = [0u8; battery::RECORD_BYTES];
@@ -381,9 +312,6 @@ fn log_change(spec: &Spec, c: Change) {
     }
 }
 
-/// One look at the battery (`degrade::watch` on the monitor's sample), logging
-/// a refused report, each change of level and each edge of the kernel's
-/// reserve (`reserve` remembers the last). The level to hold from now on.
 fn watch_battery(
     k: &mut Kernel,
     rows: &degrade::Rows,
@@ -425,8 +353,6 @@ fn watch_battery(
     w.level
 }
 
-/// What each degrade level asks of the power, derived from the topology's
-/// rows and the kernel's battery reserve (`policy::Levels`).
 fn levels_of(k: &Kernel, rows: &degrade::Rows) -> Levels {
     let mut entries = [(0u8, 0u8); degrade::MAX_ROWS];
     for (e, r) in entries.iter_mut().zip(rows.rows()) {
@@ -436,7 +362,6 @@ fn levels_of(k: &Kernel, rows: &degrade::Rows) -> Levels {
     Levels::derive(&entries[..rows.rows().len().min(entries.len())], reserve)
 }
 
-/// `power apply|serve [PRESET]`.
 fn apply_cmd(serve: bool) -> i32 {
     if sys::arg(3).is_some() {
         return usage();
@@ -462,19 +387,14 @@ fn apply_cmd(serve: bool) -> i32 {
     let mut tracked = [Tracked::new(); MAX_DEVICES];
     let mut devs = open_devices();
     poll_devices(&mut tracked, &mut devs, policy::preset_at(preset, level), level);
-    // Resident: the policy is whatever this server last applied. Another
-    // client moving it (an operator, the shell) is re-applied over, once per
-    // change, not once per period.
+    // Re-apply when another client changes the policy. The period alone does not.
     let signatures = |k: &Kernel| (policy::signature(k), machine.as_ref().map(|m| policy::budget_signature(k, m)));
     let mut sig = signatures(&k);
-    // A housekeeping loop nobody waits on: say so, and the kernel may fire its
-    // period late to share another sleeper's wake-up (its row,
-    // `timer_slack = true`, lets that apply where the product opts rows in).
-    // A hint, not a request that can fail the server: the answer is ignored.
+    // Background QoS, so a row that enables timer slack may wake us late.
     let _ = sys::sched::qos(sys::sched::Qos::Background);
     loop {
         sys::sleep(SERVE_PERIOD_MS);
-        // The battery first: a new level changes the plan the rest follows.
+        // Battery first. The level from this report has to cover the rest of the pass.
         let next = watch_battery(&mut k, &rows, &mut est, level, &mut reserve);
         if next != level {
             level = next;
@@ -488,7 +408,6 @@ fn apply_cmd(serve: bool) -> i32 {
         }
         poll_devices(&mut tracked, &mut devs, policy::preset_at(preset, level), level);
         if o.no_model {
-            // Nothing to govern, but the devices are still looked after.
             continue;
         }
         let now = signatures(&k);
@@ -503,7 +422,6 @@ fn apply_cmd(serve: bool) -> i32 {
     }
 }
 
-/// `power state`.
 fn state_cmd() -> i32 {
     if sys::arg(2).is_some() {
         return usage();
@@ -565,7 +483,6 @@ fn state_cmd() -> i32 {
     0
 }
 
-/// `power devices`: each tracked device's state and counters.
 fn devices_cmd() -> i32 {
     if sys::arg(2).is_some() {
         return usage();
@@ -608,8 +525,6 @@ fn devices_cmd() -> i32 {
     if any { 0 } else { 1 }
 }
 
-/// Report a refusal or an error and return the exit code: `what` was refused
-/// with the interface's outcome `code` (`azos_devif::outcome`).
 fn refused(what: &[u8], code: u32) -> i32 {
     put(Role::Log, b"power: ");
     put(Role::Log, what);
@@ -619,9 +534,7 @@ fn refused(what: &[u8], code: u32) -> i32 {
     1
 }
 
-/// A `#[once_only]` op that did not come back served: a refusal is reported
-/// as one, but `NO_SERVER` (no endpoint, or the call was lost) leaves the
-/// outcome unknown, and the op is not sent again.
+/// `NO_SERVER` on a `#[once_only]` op leaves the outcome unknown. Do not send it again.
 fn unanswered(what: &[u8], code: u32) -> i32 {
     if code != sys::dev::outcome::NO_SERVER {
         return refused(what, code);
@@ -632,9 +545,8 @@ fn unanswered(what: &[u8], code: u32) -> i32 {
     1
 }
 
-/// Before a reboot or power-off: every filesystem made durable
-/// (`Power::sync`). A failure is said and the
-/// power-off goes on: the kernel's orderly path syncs again after this one.
+/// Sync filesystems before reboot or power-off.
+/// Keep going if that fails. The kernel syncs again on the orderly shutdown path.
 fn sync_first(k: &mut Kernel) {
     match k.c.sync() {
         Ok(o) if o.is_ok() => {
@@ -653,7 +565,6 @@ fn sync_first(k: &mut Kernel) {
     }
 }
 
-/// An op that answers only the outcome: `Ok` when served.
 fn served(r: Result<sys::dev::Out<()>, sys::dev::IdlError>) -> Result<(), u32> {
     match r {
         Ok(o) if o.is_ok() => Ok(()),
@@ -662,9 +573,7 @@ fn served(r: Result<sys::dev::Out<()>, sys::dev::IdlError>) -> Result<(), u32> {
     }
 }
 
-/// `power cpu N online|offline`: take CPU `N` offline or bring it back
-/// (`Power::cpu_online`). A refusal carries the scheduler's reason code
-/// (`azos_sched::smp::hart_set::HotplugReason`) and was recorded by the kernel.
+/// A hotplug refusal's value is the scheduler `HotplugReason`. The kernel has already recorded it.
 fn cpu_cmd() -> i32 {
     let (Some(n), Some(dir)) = (sys::arg(2).and_then(parse), sys::arg(3)) else { return usage() };
     let on = match dir {
@@ -697,6 +606,7 @@ fn cpu_cmd() -> i32 {
 }
 
 #[sys::main(panic_exit = 70)]
+/// 0 on success, 1 when a call is refused or fails, 2 on bad usage.
 fn run() -> i32 {
     let op_name = sys::arg(1).unwrap_or(b"");
     match op_name {
@@ -722,13 +632,11 @@ fn run() -> i32 {
     if sys::arg(3).is_some() {
         return usage();
     }
-    // The endpoint 0 stands for when the row grants none: no call resolves
-    // it, and the kernel refuses and records it.
     let mut k = Kernel::new();
     match (op_name, hz) {
         (b"suspend", _) => match k.c.suspend() {
             Ok(o) if o.is_ok() => put(Role::Out, b"power: resumed\n"),
-            // A suspend the sequence refused carries its reason (`Reason::code`).
+            // A refused suspend's value is `Reason::code`.
             Ok(o) if o.code == sys::dev::outcome::REFUSED => {
                 put(Role::Log, b"power: suspend refused: reason ");
                 put_num(Role::Log, false, o.value as u64);
@@ -738,8 +646,7 @@ fn run() -> i32 {
             Ok(o) => return refused(op_name, o.code),
             Err(_) => return refused(op_name, sys::dev::outcome::NO_SERVER),
         },
-        // `#[once_only]` ops: sent once. A served power-off does not answer, so
-        // no answer is not a failure to retry, and nothing here sends it again.
+        // `#[once_only]` power-off may get no answer. Do not send it again.
         (b"reboot", _) => {
             sync_first(&mut k);
             if let Err(c) = served(k.c.reboot()) {

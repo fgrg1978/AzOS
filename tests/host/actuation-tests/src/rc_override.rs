@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The RC override's record (`effect_gate::record_unrefused`): a human taking
-//! control is recorded where the enforcer publishes the sticks, on the stop's
-//! admission. Recorded when there is room, never refused, never a flush.
-//!
+//! Recorded where the enforcer publishes the sticks, on the stop's admission: when there is room, never refused, never a flush.
 //! **Canary** `unrefused-refusable-canary`: the record takes the effect limit
 //! of a reversible one, so a queue a command filled refuses it, red.
 
@@ -36,9 +33,7 @@ fn effects_on_medium() -> Vec<Effect> {
     out
 }
 
-/// A queue a command stream filled to its effect limit refuses the next
-/// command, and still takes the override's record, with the class it has, no
-/// flush and nothing evicted. Canary `unrefused-refusable-canary`: red.
+/// Canary `unrefused-refusable-canary`: red.
 #[test]
 fn override_recorded_past_effect_limit() {
     let _g = fresh();
@@ -57,8 +52,6 @@ fn override_recorded_past_effect_limit() {
     assert_eq!(got.last(), Some(&sticks(40)));
 }
 
-/// Past the stop limit of every queue the record is lost, not forced in:
-/// `false`, and no record of the stops is evicted.
 #[test]
 fn override_lost_past_stop_limit() {
     let _g = fresh();
@@ -79,7 +72,6 @@ fn override_lost_past_stop_limit() {
     cpu_for_test(None);
 }
 
-/// With no recorder there is nothing to record into, and nothing refuses.
 #[test]
 fn no_recorder_leaves_override_unrecorded() {
     let _g = fresh();
@@ -88,15 +80,10 @@ fn no_recorder_leaves_override_unrecorded() {
     assert_eq!(logger_ring_len(), 0);
 }
 
-/// Lines of `src` that are code, not comments.
 fn code(src: &str) -> String {
     src.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n")
 }
 
-/// The override takes its record where it enters (the enforcer, before the
-/// sticks are published, with the gate built in), through the unrefused
-/// admission and the command channel's own wheel mapping; the control loop
-/// that drives from it never calls the gate.
 #[test]
 fn rc_override_records_at_ingress() {
     let enforce = code(include_str!("../../../../crates/domains/robot/safety-core/src/enforce.rs"));

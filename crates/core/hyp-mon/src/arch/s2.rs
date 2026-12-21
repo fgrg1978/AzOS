@@ -1,14 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host stage-2: a permissive identity map with the monitor's own memory a
-//! hole, turned on with `HCR_EL2.VM`. A stage-2 abort is recorded and reflected
-//! back to EL1. The lock adds the restrictive text, rodata, and table mappings.
-//!
-//! The descriptor encoder and table mapper are the kernel's, shared by
-//! `#[path]`.
+//! Host stage-2. A permissive identity map first, with the monitor's memory left a hole (`HCR_EL2.VM`), then the locked map.
 
 #[path = "../../../../../arch/aarch64/src/ext/hv/stage2.rs"]
-#[allow(dead_code)] // reason: shared by source with the hosted stub (ext/hv), which uses the rest
+#[allow(dead_code, reason = "shared by source with the hosted stub (ext/hv), which uses the rest")]
 pub mod stage2;
 
 use crate::state::{SpinLock, HYP};
@@ -20,17 +15,14 @@ use azos_hyp_api::{
 use core::sync::atomic::{AtomicU64, Ordering};
 use stage2::{ExecOnly, MemType, S2Attrs, Stage2, TableMem, VtcrConfig};
 
-/// Span around the monitor where the boot map keeps blocks to [`SPLIT_BLOCK`].
-/// A `guard_pages` before the lock then breaks a 2 MiB block, not a gigabyte a
-/// stream with DMA in flight may be using.
+/// Near the monitor the boot map stops at [`SPLIT_BLOCK`]. `guard_pages` then breaks a 2 MiB block. A gigabyte block may still have DMA in flight.
 const SPLIT_WINDOW: u64 = 2 << 30;
 const SPLIT_BLOCK: u64 = 2 << 20;
 
-/// The boot map and the locked map, built side by side, and the tables the
-/// block splits of `guard_pages` take.
+/// Tables for the boot map, the locked map beside it, and the splits `guard_pages` makes.
 const POOL_TABLES: usize = 80;
 
-// 8 KiB: a 40-bit IPA root is two concatenated tables and must be aligned to its size.
+// 8 KiB. A 40-bit IPA root is two concatenated tables, so it has to be aligned to its own size.
 #[repr(align(8192))]
 struct Pool([[u64; 512]; POOL_TABLES]);
 static mut POOL: Pool = Pool([[0; 512]; POOL_TABLES]);
@@ -40,7 +32,6 @@ struct PoolMem;
 
 impl TableMem for PoolMem {
     fn alloc_tables(&mut self, tables: u64) -> Option<u64> {
-        // Contiguous, a run aligned to its own size (the pool is 8 KiB aligned).
         let start = bump_tables(&POOL_NEXT, tables, POOL_TABLES as u64)?;
         Some(unsafe { core::ptr::addr_of!(POOL.0[start as usize]) as u64 })
     }
@@ -54,27 +45,23 @@ impl TableMem for PoolMem {
     }
 }
 
-/// Monitor image `[start, end)`. 0 until [`build_and_enable`].
+/// Monitor image `[start, end)`. Stays 0 until [`build_and_enable`].
 static HOLE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static IPA_CFG: AtomicU64 = AtomicU64::new(0);
 static BOOT_ROOT: AtomicU64 = AtomicU64::new(0);
 static LOCKED_ROOT: AtomicU64 = AtomicU64::new(0);
-/// Serializes everything that rewrites live stage-2 entries after the first
-/// PE is up: the guard calls, and the fault path that waits for them.
+/// One writer at a time for live stage-2 edits once the first PE is up. Guard calls take it, and the fault path waits on it.
 static GUARD_LOCK: SpinLock = SpinLock::new();
-/// What was donated, and the RAM the lock named (none before it). Both are
-/// read and written under `GUARD_LOCK`.
+/// Pages donated so far, and the RAM the lock named (empty before the lock). Both move only under `GUARD_LOCK`.
 static mut GUARDED: Guarded = Guarded::new();
 static mut RAM: [[u64; 2]; LOCK_RAM_MAX] = [[0; 2]; LOCK_RAM_MAX];
 static NRAM: AtomicU64 = AtomicU64::new(0);
 static mut IMAGE: [[u64; 2]; 3] = [[0; 2]; 3];
 static IMAGE_SET: AtomicU64 = AtomicU64::new(0);
-/// The kernel VAs of the three image ranges, for the pool lock's walk.
 static IMAGE_VA: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 static RO_RANGE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static LOCK_ONCE: AtomicU64 = AtomicU64::new(0);
-/// The sites the lock listed, sorted by PA (`NSITES` of them), and the text
-/// range they were checked against.
+/// Sites the lock listed, sorted by PA. `NSITES` is the count. Each one was checked against the text range.
 static mut SITES: [TextSite; TEXT_SITES_MAX] = [TextSite::ZERO; TEXT_SITES_MAX];
 static NSITES: AtomicU64 = AtomicU64::new(0);
 static RO_ONCE: AtomicU64 = AtomicU64::new(0);
@@ -85,15 +72,14 @@ fn parange() -> u8 {
     (v & 0xf) as u8
 }
 
-/// FEAT_XNX (`ID_AA64MMFR1_EL1.XNX`, bits 31:28): stage 2 can split execute
-/// by level. Without it user code would have to be executable at EL1 too.
+/// FEAT_XNX (`ID_AA64MMFR1_EL1.XNX`, bits 31:28). Stage 2 can split execute
+/// by level. On a CPU without it, user code is executable at EL1 as well.
 fn has_xnx() -> bool {
     let v: u64;
     unsafe { core::arch::asm!("mrs {}, ID_AA64MMFR1_EL1", out(reg) v) };
     (v >> 28) & 0xf != 0
 }
 
-/// Record which setup step refused and give back `INVALID`.
 fn fail(why: u64) -> i64 {
     record_setup(why);
     INVALID
@@ -105,8 +91,6 @@ fn record_setup(why: u64) {
     crate::record(Kind::SetupFailed, (mpidr & 0xff) as u32, why, 0, 0);
 }
 
-/// This PE's stage-2 registers set to `vtcr`/`vttbr` and `HCR_EL2.VM` on, with
-/// this PE's own TLB cleared. Per-PE state: every PE that runs the host needs it.
 fn enable_on_this_pe(vtcr: u64, vttbr: u64) {
     unsafe {
         core::arch::asm!(
@@ -128,16 +112,14 @@ fn enable_on_this_pe(vtcr: u64, vttbr: u64) {
     }
 }
 
-/// Set once a PE other than the first has attached. The lock is refused after:
-/// `install` writes this PE's registers only.
+/// Set once any PE other than the first has attached. The lock is refused from then on, because `install` writes only this PE's registers.
 static ATTACHED: AtomicU64 = AtomicU64::new(0);
 
-/// Install the live host stage-2 on this PE before EL1 runs here: a secondary
-/// coming up, or a PE back from power-down. Without it `HCR_EL2.VM` stays
-/// clear. Canary `hyp-secondary-s2-canary`: the attach is skipped.
+/// Put the live host stage-2 on this PE before EL1 runs here. Otherwise `HCR_EL2.VM` stays clear.
+/// Canary `hyp-secondary-s2-canary`: the attach is skipped.
 pub fn attach_host_s2() {
     if cfg!(feature = "hyp-secondary-s2-canary") { return; }
-    // The root read here cannot be replaced before this PE has it.
+    // The root cannot be swapped until this PE has read it.
     GUARD_LOCK.lock();
     ATTACHED.store(1, Ordering::Release);
     let root = active_root();
@@ -149,7 +131,7 @@ pub fn attach_host_s2() {
         _ => None,
     };
     GUARD_LOCK.unlock();
-    // No map to attach: this PE must not run the host unconfined.
+    // No map to attach. This PE must not run the host with stage-2 off.
     let Some((vtcr, vttbr)) = regs else {
         loop {
             // SAFETY: parks this PE.
@@ -178,13 +160,11 @@ fn install(vttbr: u64, vtcr: u64) {
 const TEXT: S2Attrs = S2Attrs { read: true, write: cfg!(feature = "hyp-text-rw-canary"), exec: true, mem: MemType::NormalWb, only: ExecOnly::El1 };
 const RODATA: S2Attrs = S2Attrs { read: true, write: false, exec: false, mem: MemType::NormalWb, only: ExecOnly::Both };
 const USER_RAM: S2Attrs = S2Attrs { read: true, write: true, exec: true, mem: MemType::NormalWb, only: ExecOnly::El0 };
-/// A redistributor's first frame (and its GICv4 VLPI frame): readable, a write traps to `its::rd_write`.
+/// A redistributor's first frame, and its GICv4 VLPI frame. Readable. A write traps into `its::rd_write`.
 const RD_RO: S2Attrs = S2Attrs { read: true, write: false, exec: false, mem: MemType::DeviceNgnre, only: ExecOnly::Both };
 const RO_DATA_RW: S2Attrs = S2Attrs { read: true, write: true, exec: false, mem: MemType::NormalWb, only: ExecOnly::Both };
 
-/// `lock_kernel_image(desc_pa)`: build the locked map beside the boot one and
-/// switch to it. Refused after the first use, with a second PE up, without
-/// FEAT_XNX, or when `lock_desc_error` refuses the descriptor.
+/// Build the locked map beside the boot map and switch to it. Refused on a later call, with another PE up, on a CPU that lacks FEAT_XNX, or when `lock_desc_error` rejects the descriptor.
 pub fn lock_kernel_image(desc_pa: u64) -> i64 {
     GUARD_LOCK.lock();
     let r = lock_locked(desc_pa);
@@ -194,8 +174,7 @@ pub fn lock_kernel_image(desc_pa: u64) -> i64 {
 
 fn lock_locked(desc_pa: u64) -> i64 {
     let mut taken = None;
-    // Taken once the descriptor and the site table are accepted. A refusal of
-    // what the kernel passed leaves the lock free.
+    // Taken only after the descriptor and the site table pass. A bad argument from the kernel leaves the lock free.
     if let Some(e) = latch_after(&LOCK_ONCE, || {
         if crate::PES_UP.load(Ordering::Acquire) > 1 || ATTACHED.load(Ordering::Acquire) != 0 { return Some(DENIED); }
         if !has_xnx() { return Some(NOT_SUPPORTED); }
@@ -205,7 +184,7 @@ fn lock_locked(desc_pa: u64) -> i64 {
         // SAFETY: under `GUARD_LOCK`.
         let guarded = unsafe { *core::ptr::addr_of!(GUARDED) };
         if lock_desc_error(&d, hole, hole_end, guarded.as_slice()).is_some() { record_setup(cause::LOCK_DESC); return Some(INVALID); }
-        // Copied into the monitor before anything is locked.
+        // Copy into the monitor before any of it is locked.
         let n = d.nsites as usize;
         // SAFETY: one PE runs (checked above); the copy is the monitor's own.
         let sites = unsafe { &mut *core::ptr::addr_of_mut!(SITES) };
@@ -229,7 +208,7 @@ fn lock_locked(desc_pa: u64) -> i64 {
     let mut mem = PoolMem;
     let mut s2 = match Stage2::new(cfg, &mut mem) { Ok(s) => s, Err(_) => return fail(cause::LOCK_ROOT) };
     let top = 1u64 << cfg.ipa_bits();
-    // Devices: everything outside the RAM ranges.
+    // MMIO covers everything outside the RAM ranges.
     let mut ram = d.ram;
     ram[..d.nram as usize].sort_unstable_by_key(|r| r[0]);
     let mut at = 0u64;
@@ -238,8 +217,7 @@ fn lock_locked(desc_pa: u64) -> i64 {
         at = at.max(r[1]);
     }
     if at < top && s2.map_run(at, at, top - at, S2Attrs::MMIO).is_err() { return fail(cause::LOCK_DEVICE_MAP); }
-    // RAM, cut around the monitor, the guarded pages, and the three locked
-    // ranges. An unused slot is 0..0, which no RAM run meets.
+    // RAM, with holes for the monitor, the guarded pages, and the three locked ranges. An unused cut is 0..0 and meets no RAM run.
     let mut cuts: [(u64, u64, Option<S2Attrs>); 4 + GUARD_RANGES_MAX] = [(0, 0, None); 4 + GUARD_RANGES_MAX];
     cuts[..4].copy_from_slice(&[(hole, hole_end, None), (d.text[0], d.text[1], Some(TEXT)),
                                 (d.rodata[0], d.rodata[1], Some(RODATA)), (d.ro_after_init[0], d.ro_after_init[1], Some(RO_DATA_RW))]);
@@ -252,7 +230,7 @@ fn lock_locked(desc_pa: u64) -> i64 {
             if lo > p && s2.map_run(p, p, lo - p, USER_RAM).is_err() { return fail(cause::LOCK_RAM_MAP); }
             if let Some(a) = a {
                 let ok = if a == RO_DATA_RW {
-                    // Pages, so `lock_ro_data` can rewrite them in place.
+                    // A page at a time, so `lock_ro_data` can flip each one in place.
                     let mut q = lo;
                     let mut ok = true;
                     while q < hi { ok &= s2.map_page(q, q, a).is_ok(); q += stage2::S2_PAGE; }
@@ -266,7 +244,7 @@ fn lock_locked(desc_pa: u64) -> i64 {
         }
         if p < r[1] && s2.map_run(p, p, r[1] - p, USER_RAM).is_err() { return fail(cause::LOCK_RAM_MAP); }
     }
-    // The SMMU registers are the monitor's alone from here.
+    // From here the SMMU registers belong to the monitor.
     let (wlo, whi) = super::smmu::window();
     if !cfg!(feature = "hyp-smmu-window-canary") {
         let mut q = wlo;
@@ -275,9 +253,7 @@ fn lock_locked(desc_pa: u64) -> i64 {
             q += stage2::S2_PAGE;
         }
     }
-    // The ITS control frame is unmapped. Each redistributor's first frame, and
-    // its VLPI frame on GICv4, is read-only; [`super::its::rd_write`] carries
-    // out a write that is not an LPI table pointer.
+    // Unmap the ITS control frame. Each redistributor's first frame, and its GICv4 VLPI frame, stays read-only. [`super::its::rd_write`] performs a write that is not an LPI table pointer.
     let (ilo, ihi) = super::its::ctl_window();
     let (rd, stride, ncpu) = super::its::rd_frames();
     if !cfg!(feature = "hyp-its-window-canary") {
@@ -322,8 +298,7 @@ fn lock_locked(desc_pa: u64) -> i64 {
     OK
 }
 
-/// `lock_ro_data()`: the `ro_after_init` pages the lock mapped become
-/// read-only. One-shot, after `lock_kernel_image`.
+/// The `ro_after_init` pages from the lock become read-only. Once, after `lock_kernel_image`.
 pub fn lock_ro_data() -> i64 {
     let root = LOCKED_ROOT.load(Ordering::Acquire);
     if root == 0 || RO_ONCE.swap(1, Ordering::AcqRel) != 0 { return DENIED; }
@@ -341,8 +316,7 @@ pub fn lock_ro_data() -> i64 {
     OK
 }
 
-/// Run `f` on what was donated and the monitor's own range, with `guard_pages`
-/// held off.
+/// Run `f` on the donated pages and the monitor's own range. `guard_pages` stays out for the call.
 pub fn with_guard<R>(f: impl FnOnce(&Guarded, u64, u64) -> R) -> R {
     GUARD_LOCK.lock();
     // SAFETY: under `GUARD_LOCK`.
@@ -351,7 +325,7 @@ pub fn with_guard<R>(f: impl FnOnce(&Guarded, u64, u64) -> R) -> R {
     r
 }
 
-/// Like [`with_guard`], with the RAM the lock named (empty before it).
+/// Same as [`with_guard`], plus the RAM the lock named. Empty before the lock.
 pub fn with_guard_ram<R>(f: impl FnOnce(&Guarded, &[[u64; 2]], u64, u64) -> R) -> R {
     GUARD_LOCK.lock();
     // SAFETY: under `GUARD_LOCK`.
@@ -363,25 +337,23 @@ pub fn with_guard_ram<R>(f: impl FnOnce(&Guarded, &[[u64; 2]], u64, u64) -> R) -
     r
 }
 
-/// The locked image ranges (text, rodata, `ro_after_init`); empty ranges before the lock.
+/// Locked image ranges: text, rodata, `ro_after_init`. Empty until the lock.
 pub fn image() -> [[u64; 2]; 3] {
     if IMAGE_SET.load(Ordering::Acquire) == 0 { return [[0; 2]; 3]; }
     // SAFETY: written once at the lock, before `IMAGE_SET` was published.
     unsafe { *core::ptr::addr_of!(IMAGE) }
 }
 
-/// The kernel VAs of the image ranges the lock named (text, rodata, `ro_after_init`).
+/// Kernel VAs for the locked image ranges: text, rodata, `ro_after_init`.
 pub fn image_va() -> [u64; 3] {
     [IMAGE_VA[0].load(Ordering::Relaxed), IMAGE_VA[1].load(Ordering::Relaxed), IMAGE_VA[2].load(Ordering::Relaxed)]
 }
 
-/// The monitor's own range.
 pub fn monitor_range() -> (u64, u64) {
     (HOLE[0].load(Ordering::Relaxed), HOLE[1].load(Ordering::Relaxed))
 }
 
-/// The `VTCR_EL2` and the root of the stage 2 the host runs on now, which a
-/// stream's stage 2 shares.
+/// `VTCR_EL2` and the root of the stage-2 the host is using. A stream's stage-2 is this same one.
 pub fn host_s2() -> Option<(u64, u64)> {
     let cfg = s2_cfg()?;
     match active_root() {
@@ -390,12 +362,10 @@ pub fn host_s2() -> Option<(u64, u64)> {
     }
 }
 
-/// Has `lock_kernel_image` built the locked map?
 pub fn locked() -> bool {
     LOCKED_ROOT.load(Ordering::Acquire) != 0
 }
 
-/// The root the live stage-2 walks: the locked map once there is one.
 fn active_root() -> u64 {
     match LOCKED_ROOT.load(Ordering::Acquire) {
         0 => BOOT_ROOT.load(Ordering::Acquire),
@@ -407,19 +377,13 @@ fn s2_cfg() -> Option<VtcrConfig> {
     VtcrConfig::new(40, IPA_CFG.load(Ordering::Relaxed) as u8).ok()
 }
 
-/// Drop every cached stage-1 and stage-2 translation of the host, on all PEs,
-/// and wait for it.
 fn flush_host() {
     unsafe { core::arch::asm!("dsb ishst", "tlbi vmalls12e1is", "dsb ish", "isb") };
     super::smmu::host_s2_changed();
 }
 
-/// Unmap `n` pages at `pa` from the host stage-2, for good. A block that holds
-/// them is split with break-before-make; a PE that walks the entry meanwhile
-/// takes a fault that [`fault`] retries once this call drops `GUARD_LOCK`.
-/// Refused when the pages are not RAM, overlap the monitor or a guarded page,
-/// or the pool cannot cover the splits. Canary `hyp-guard-skip-canary`:
-/// everything but the unmap.
+/// Unmap `n` pages at `pa` from the host stage-2 for good. A covering block is split with break-before-make. A PE that walks the hole faults, and [`fault`] retries once this call drops `GUARD_LOCK`.
+/// Refused when the pages are not RAM, overlap the monitor or a guarded page, or the pool cannot cover the splits. Canary `hyp-guard-skip-canary`: everything but the unmap.
 pub fn guard_pages(pa: u64, n: u64) -> i64 {
     GUARD_LOCK.lock();
     let r = guard_locked(pa, n);
@@ -439,7 +403,7 @@ fn guard_locked(pa: u64, n: u64) -> i64 {
     let ram = &ram[..NRAM.load(Ordering::Acquire) as usize];
     let image = &image[..3 * IMAGE_SET.load(Ordering::Acquire) as usize];
     if guard_error(pa, n, ram, image, hole, hole_end, super::pt::pool_range(), guarded).is_some() { return INVALID; }
-    // At most a 2 MiB table and a 1 GiB table per 2 MiB the range touches.
+    // At most one 2 MiB table and one 1 GiB table for each 2 MiB the range touches.
     let splits = 2 * (n.div_ceil(512) + 1);
     if POOL_NEXT.load(Ordering::Acquire) + splits > POOL_TABLES as u64 { return NOT_SUPPORTED; }
     let end = pa + n * stage2::S2_PAGE;
@@ -463,9 +427,7 @@ fn guard_locked(pa: u64, n: u64) -> i64 {
     OK
 }
 
-/// Make `len` bytes at `pa` read-only for the host, splitting the blocks that
-/// hold them. From here the pool's tables are written from EL2 alone; the
-/// walker's accesses stay reads (the leaves carry AF).
+/// Make `len` bytes at `pa` read-only for the host, splitting blocks that cover them. After this, only EL2 writes the pool tables. The walker only reads, because the leaves carry AF.
 pub fn pool_read_only(pa: u64, len: u64) -> i64 {
     GUARD_LOCK.lock();
     let r = pool_read_only_locked(pa, len);
@@ -494,9 +456,7 @@ fn pool_read_only_locked(pa: u64, len: u64) -> i64 {
     OK
 }
 
-/// A fault on an address a guard call is remapping. The entry was invalid for
-/// one break-before-make. Taking `GUARD_LOCK` waits for the call; a page that
-/// translates again is retried, not recorded.
+/// Fault while a guard call is remapping this address. Break-before-make left the entry invalid for a moment. Taking `GUARD_LOCK` waits that call out. If the page translates again, retry it and do not record a fault.
 fn transient(esr: u64, ipa: u64) -> bool {
     if esr & 0x3c != 0x04 { return false; }
     let Some(cfg) = s2_cfg() else { return false };
@@ -508,9 +468,7 @@ fn transient(esr: u64, ipa: u64) -> bool {
     live
 }
 
-/// Build a permissive identity stage-2 over `[0, ram_top)` with
-/// `[hole_pa, hole_pa + hole_len)` left unmapped, and turn stage-2 on.
-/// Primary only, before any secondary enables it.
+/// Permissive identity stage-2 over `[0, ram_top)`, leaving `[hole_pa, hole_pa + hole_len)` unmapped, then turn stage-2 on. Primary only, before any secondary enables it.
 ///
 /// # Safety
 /// Called once at EL2 with EL2 stage-1 already on.
@@ -532,8 +490,7 @@ pub unsafe fn build_and_enable(hole_pa: u64, hole_len: u64, ram_top: u64) {
         Err(_) => return record_setup(cause::BOOT_ROOT),
     };
 
-    // Permissive: RAM is read/write/execute. The hole is a gap, so a host access
-    // to the monitor aborts. Around the monitor, no block bigger than 2 MiB.
+    // The hole is unmapped, so a host access to the monitor aborts. In the window around the monitor, blocks stay at most 2 MiB.
     let hole_end = hole_pa + hole_len;
     let win_lo = hole_pa & !(SPLIT_WINDOW / 2 - 1);
     let win_hi = (win_lo + SPLIT_WINDOW).min(ram_top);
@@ -556,8 +513,7 @@ pub unsafe fn build_and_enable(hole_pa: u64, hole_len: u64, ram_top: u64) {
     HYP.set_invariant(INV_HOST_S2);
 }
 
-/// Stage-2 abort from EL1. Record it and reflect a synchronous abort into EL1.
-/// The write never reached memory.
+/// Stage-2 abort from EL1. Record it, and reflect a synchronous abort into EL1. The store did not reach memory.
 pub fn fault(regs: *mut u64, esr: u64, is_instr: bool) {
     let far: u64;
     let hpfar: u64;
@@ -569,7 +525,7 @@ pub fn fault(regs: *mut u64, esr: u64, is_instr: bool) {
         core::arch::asm!("mrs {}, ELR_EL2", out(reg) elr);
         core::arch::asm!("mrs {}, SPSR_EL2", out(reg) spsr);
     }
-    // HPFAR holds IPA bits [47:12]; FAR supplies the page offset.
+    // HPFAR carries IPA bits [47:12]. FAR supplies the offset inside the page.
     let ipa = ((hpfar & !0xf) << 8) | (far & 0xfff);
     if transient(esr, ipa) { return; }
     if !is_instr && super::its::rd_write(regs, esr, ipa) { return; }
@@ -582,9 +538,7 @@ pub fn fault(regs: *mut u64, esr: u64, is_instr: bool) {
     reflect_to_el1(elr, spsr, far, is_instr);
 }
 
-/// Reflect the abort into EL1: fault registers, then `eret` to the synchronous
-/// vector that context would have taken ([`super::sysreg::reflect_target`]),
-/// so a user fault stays a user fault.
+/// Reflect into EL1 at the synchronous vector that context would have taken ([`super::sysreg::reflect_target`]). A user fault stays a user fault.
 fn reflect_to_el1(elr: u64, spsr: u64, far: u64, is_instr: bool) {
     let (offset, esr_el1) = super::sysreg::reflect_target(spsr, is_instr);
     let vbar: u64;
@@ -594,14 +548,13 @@ fn reflect_to_el1(elr: u64, spsr: u64, far: u64, is_instr: bool) {
         core::arch::asm!("msr ESR_EL1, {}", in(reg) esr_el1);
         core::arch::asm!("msr ELR_EL1, {}", in(reg) elr);
         core::arch::asm!("msr SPSR_EL1, {}", in(reg) spsr);
-        // Resume EL1 at that vector, EL1h, DAIF masked.
+        // Enter EL1 at that vector, in EL1h, with DAIF masked.
         core::arch::asm!("msr ELR_EL2, {}", in(reg) vbar + offset);
         core::arch::asm!("msr SPSR_EL2, {}", in(reg) 0x3C5u64);
     }
 }
 
-/// `text_patch(pa, word)`: one of a listed site's two forms, written from EL2
-/// (stage-2 does not apply here) and made visible to instruction fetch.
+/// One of the two forms a listed site allows. Written from EL2, where stage-2 does not apply, then made visible to instruction fetch.
 /// Canary `hyp-text-site-skip-canary`: any word anywhere in text.
 pub fn text_patch(pa: u64, word: u64) -> i64 {
     if LOCKED_ROOT.load(Ordering::Acquire) == 0 { return DENIED; }

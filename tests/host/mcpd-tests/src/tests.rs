@@ -306,7 +306,7 @@ fn a_call_is_one_warrant_and_returns_its_receipt() {
     assert_eq!(s.k.warrants.len(), 1);
     let w = s.k.warrants[0];
     assert_eq!(w.badge, AGENT);
-    assert_eq!(w.life_ns, 500_000_000, "the client's warrant bounds the kernel's");
+    assert_eq!(w.expiry_ns, T0 + 500_000_000, "the client's warrant bounds the kernel's");
     assert_eq!(w.deadline_ns, 500_000_000);
 }
 
@@ -321,11 +321,90 @@ fn the_receipt_is_this_calls_derive_not_a_neighbours() {
 }
 
 #[test]
+fn another_domains_derive_with_our_expiry_is_not_our_receipt() {
+    let mut s = session();
+    s.k.foreign_same_expiry = Some(OTHER_SLOT);
+    let w = agent(AGENT, LAMP.id, &[GET], T0 + 500_000_000);
+    let a = s.call("lamp.get", "{}", Some(&w));
+    let rec = s.k.journal.iter().find(|p| p.seq as i64 == receipt(&a)).unwrap();
+    assert_eq!(rec.subject, DOMAIN, "the copy's slot and generation tell ours from the other Domain's");
+}
+
+#[test]
+fn a_copy_only_the_domain_tells_apart_is_matched_by_the_learnt_domain() {
+    let mut s = session();
+    let w = agent(AGENT, LAMP.id, &[GET], T0 + 500_000_000);
+    s.k.foreign_same_expiry = Some(COPY_SLOT);
+    let first = s.call("lamp.get", "{}", Some(&w));
+    assert_eq!(receipt(&first), 0, "two Domains' copies match: no receipt rather than another's");
+    s.k.foreign_same_expiry = None;
+    let named = s.call("lamp.get", "{}", Some(&w));
+    assert_eq!(s.k.journal.iter().find(|p| p.seq as i64 == receipt(&named)).unwrap().subject, DOMAIN);
+    s.k.foreign_same_expiry = Some(COPY_SLOT);
+    let a = s.call("lamp.get", "{}", Some(&w));
+    let rec = s.k.journal.iter().find(|p| p.seq as i64 == receipt(&a)).unwrap();
+    assert_eq!(rec.subject, DOMAIN, "the other Domain's record comes first and carries our slot, generation and expiry");
+    assert!(s.k.journal.iter().any(|p| p.subject == DOMAIN + 2 && p.n[2] == rec.n[2] && p.warrant as u32 == rec.warrant as u32));
+}
+
+#[test]
+fn a_call_that_lapses_during_the_receipt_query_keeps_its_quota() {
+    let mut s = session();
+    let w = agent_token(AGENT, EPOCH, LAMP.id, &[(cav::EXPIRY, T10), (cav::OP_MASK, mask(&[GET])), (cav::QUOTA, 1)]);
+    s.k.query_ns = config().warrant_max_ns + 1;
+    assert_eq!(reason(&s.call("lamp.get", "{}", Some(&w))), Refusal::Lapsed.name());
+    assert_eq!(s.k.invokes, 0);
+    s.k.query_ns = 0;
+    let a = s.call("lamp.get", "{}", Some(&w));
+    assert_eq!(status(&a), "served", "the one use is still there: {a:?}");
+    assert_eq!(s.k.invokes, 1);
+}
+
+#[test]
+fn a_commit_that_lapses_during_the_receipt_query_stays_committable() {
+    let mut s = session();
+    let (id, digest) = propose(&mut s, 5);
+    assert_eq!(status(&confirm(&mut s, id, &digest, &human(HUMAN, id, T10))), "confirmed");
+    let w = agent_token(AGENT, EPOCH, LAMP.id, &[(cav::EXPIRY, T10), (cav::OP_MASK, mask(&[SET])), (cav::QUOTA, 1)]);
+    s.k.query_ns = config().warrant_max_ns + 1;
+    let a = commit(&mut s, id, &w);
+    assert_eq!(reason(&a), Refusal::Lapsed.name(), "{a:?}");
+    assert_eq!((s.k.invokes, s.k.lamp.sets), (0, 0));
+    s.k.query_ns = 0;
+    let b = commit(&mut s, id, &w);
+    assert_eq!(status(&b), "served", "neither the proposal nor the quota was spent: {b:?}");
+    assert_eq!((s.k.invokes, s.k.lamp.sets, s.k.lamp.level), (1, 1, 5));
+    assert_eq!(reason(&commit(&mut s, id, &w)), "already-committed");
+}
+
+#[test]
 fn the_kernel_warrant_is_capped() {
     let mut s = session();
     let w = agent(AGENT, LAMP.id, &[GET], T0 + 3_600_000_000_000);
     assert_eq!(status(&s.call("lamp.get", "{}", Some(&w))), "served");
-    assert_eq!(s.k.warrants[0].life_ns, config().warrant_max_ns);
+    assert_eq!(s.k.warrants[0].expiry_ns, T0 + config().warrant_max_ns);
+}
+
+#[test]
+fn a_slow_receipt_query_does_not_stretch_the_warrant() {
+    let mut s = session();
+    s.k.query_ns = 100_000_000;
+    let w = agent(AGENT, LAMP.id, &[GET], T0 + 500_000_000);
+    assert_eq!(status(&s.call("lamp.get", "{}", Some(&w))), "served");
+    let w = s.k.warrants[0];
+    assert_eq!(w.expiry_ns, T0 + 500_000_000, "the client's expiry, whatever the query took");
+    assert_eq!(w.deadline_ns, 400_000_000, "the time left after the query");
+}
+
+#[test]
+fn a_warrant_that_lapses_during_the_receipt_query_calls_nothing() {
+    let mut s = session();
+    s.k.query_ns = 600_000_000;
+    let w = agent(AGENT, LAMP.id, &[GET], T0 + 500_000_000);
+    let a = s.call("lamp.get", "{}", Some(&w));
+    assert_eq!(status(&a), "refused", "{a:?}");
+    assert_eq!(structured(&a).get("reason").and_then(Value::as_str), Some(Refusal::Lapsed.name()));
+    assert_eq!(s.k.invokes, 0, "the server is not reached through a lapsed warrant");
 }
 
 #[test]
@@ -351,6 +430,9 @@ fn a_refusal_by_the_kernel_returns_the_refusal_as_the_receipt() {
     s.k.keep_admits = false;
     let a = s.call("lamp.get", "{}", Some(&w));
     assert_eq!((status(&a), receipt(&a)), ("served", 0));
+    s.k.fail_next_query = true;
+    let a = s.call("lamp.get", "{}", Some(&w));
+    assert_eq!((status(&a), receipt(&a)), ("served", 0), "a lost mark cannot reuse the previous refusal");
 }
 
 #[test]
@@ -398,7 +480,7 @@ fn an_irreversible_op_is_proposed_not_run() {
     assert_eq!(s.k.invokes, 0);
     assert_eq!((s.k.lamp.sets, s.k.lamp.level), (0, 0));
     assert!(field_i64(&a, "proposal") > 0);
-    assert_eq!(structured(&a).get("digest").and_then(Value::as_str).unwrap().len(), 16);
+    assert_eq!(structured(&a).get("digest").and_then(Value::as_str).unwrap().len(), 2 * crate::bridge::DIGEST_BYTES);
     assert_eq!(field_i64(&a, "now_ns"), T0 as i64);
     assert_eq!(field_i64(&a, "control_interface"), CONTROL_ID as i64);
     assert_eq!(receipt(&a), 0, "a proposal touches no kernel object");
@@ -442,7 +524,7 @@ fn propose_confirm_commit_runs_the_op_once() {
     assert_eq!(s.k.warrants.len(), 1);
     assert_eq!(s.k.warrants[0].badge, AGENT);
     assert_eq!(s.k.warrants[0].deadline_ns, 50_000_000);
-    assert!(s.k.warrants[0].life_ns <= config().warrant_max_ns);
+    assert!(s.k.warrants[0].expiry_ns <= T0 + config().warrant_max_ns);
 
     let again = commit(&mut s, id, &w);
     assert_eq!((status(&again), reason(&again)), ("refused", "already-committed"));
@@ -573,7 +655,7 @@ fn the_commit_takes_the_agents_use() {
 }
 
 #[test]
-fn calls_over_the_rate_are_busy() {
+fn over_rate_calls_are_busy() {
     let mut cfg = config();
     cfg.call_rate = 2;
     let mut s = session_with(cfg, keys(), exports());
@@ -619,7 +701,7 @@ fn messages_are_newline_delimited_lines() {
 }
 
 #[test]
-fn a_batch_is_answered_as_a_batch() {
+fn batch_answered_as_batch() {
     let mut s = session();
     s.line(
         r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/cancelled"},{"jsonrpc":"2.0","id":2,"method":"tools/list"}]"#,
@@ -632,7 +714,7 @@ fn a_batch_is_answered_as_a_batch() {
 }
 
 #[test]
-fn a_new_link_keeps_proposals_and_spent_quotas() {
+fn new_link_keeps_proposals_quotas() {
     let mut s = session();
     let (id, digest) = propose(&mut s, 5);
     s.bridge.reset();
@@ -650,7 +732,7 @@ fn warrant_of(a: &Value) -> String {
 }
 
 #[test]
-fn the_operator_issues_an_agents_warrant_that_works() {
+fn operator_issues_working_warrant() {
     let mut s = session();
     let op = admin(OPERATOR, T10);
     let a = s.call(
@@ -706,7 +788,7 @@ fn only_the_operators_warrant_grants() {
 }
 
 #[test]
-fn a_grant_names_its_ops_and_is_capped() {
+fn grant_names_ops_capped() {
     let mut s = session();
     let op = admin(OPERATOR, T10);
     let g = |s: &mut Session, args: &str| s.call("azos.grant_agent", args, Some(&op));
@@ -738,7 +820,7 @@ fn a_grant_names_its_ops_and_is_capped() {
 }
 
 #[test]
-fn the_bridge_issues_every_warrant_of_the_irreversible_path() {
+fn bridge_issues_irreversible_warrants() {
     let mut s = session();
     s.k.lamp.level = 3;
     let op = admin(OPERATOR, T0 + 3_600_000_000_000);
@@ -781,6 +863,23 @@ fn effect_class_decides_proposal() {
     assert!(catalog::proposed(&set) && !catalog::proposed(&get), "undeclared: once_only");
     assert!(catalog::exposed(&wipe));
     assert!(!catalog::exposed(&later));
+}
+
+/// An op that declares no effect class is treated as irreversible whatever its delivery: it is proposed, never run by an agent warrant alone.
+/// **Canary.** `proposed-once-only-canary`: the delivery decides again and `peek` and `nudge` are run.
+#[test]
+fn undeclared_effect_is_proposed() {
+    let [peek, nudge, burn] = BareIdl::OPS;
+    for op in [&peek, &nudge, &burn] {
+        assert_eq!(op.effect_class(), azos_idl::EFFECT_UNDECLARED, "{}", op.name);
+        assert!(catalog::exposed(op), "{}", op.name);
+        assert!(catalog::proposed(op), "{} must be proposed", op.name);
+    }
+    assert!(catalog::has_irreversible(&[catalog::Export { iface: &BARE, endpoint: 0 }]));
+    let tool = catalog::mcp_tool(&BARE, &peek);
+    let d = tool.get("description").and_then(Value::as_str).unwrap();
+    assert!(d.contains("IRREVERSIBLE"), "{d}");
+    assert_eq!(tool.get("annotations").and_then(|a| a.get("destructiveHint")).and_then(Value::as_bool), Some(true));
 }
 
 /// **Canary.** `mcpd-console-canary`: it is printed whatever Kconfig says.

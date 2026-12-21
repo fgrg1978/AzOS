@@ -4,34 +4,34 @@
 # and what ran: make defconfig, make build and make qemu reached the selected shell and answered, on a console tools/gate/console_judge.py found clean.
 # An experimental line says why the cell fails, or that it was not run; PRESET_BOOT_ALL=1 runs every cell, which is how one earns its green.
 automotive	riscv64	green	preset boot: automotive riscv64: make defconfig, build and qemu reached the native shell and answered, console clean (u3-presets 2026-10-30)
-automotive	aarch64	green	preset boot: automotive aarch64: make defconfig, build and qemu reached the native shell and answered, console clean (u3-presets 2026-10-30)
+automotive	aarch64	experimental	red since the 2026-12-16 gate: make build stops in busybox-check (the +linux cells default the console to BUSYBOX_SH, third_party/busybox is not fetched); green again when make defconfig is native (Q19, build-gate-16); last green u3-presets 2026-10-30
 automotive	x86_64	green	preset boot: automotive x86_64: make defconfig, build and qemu reached the native shell and answered, console clean (u3-presets 2026-10-30)
 desktop	riscv64	green	preset boot: desktop riscv64: make defconfig, build and qemu reached the native shell and answered, console clean (u3-presets 2026-10-30)
-desktop	aarch64	green	preset boot: desktop aarch64: make defconfig, build and qemu reached the native shell and answered, console clean (u3-presets 2026-10-30)
+desktop	aarch64	experimental	red since the 2026-12-16 gate: make build stops in busybox-check (the +linux cells default the console to BUSYBOX_SH, third_party/busybox is not fetched); green again when make defconfig is native (Q19, build-gate-16); last green u3-presets 2026-10-30
 desktop	x86_64	green	preset boot: desktop x86_64: make defconfig, build and qemu reached the native shell and answered, console clean (u3-presets 2026-10-30)
 firmware	riscv64	green	preset boot: firmware riscv64: make defconfig, build and qemu reached the recovery console (no console program) and answered, console clean (u3-presets 2026-10-30)
-firmware	aarch64	green	preset boot: firmware aarch64: make defconfig, build and qemu reached the recovery console (no console program) and answered, console clean (u3-presets 2026-10-30)
+firmware	aarch64	experimental	red since the 2026-12-16 gate: make build stops in busybox-check (the +linux cells default the console to BUSYBOX_SH, third_party/busybox is not fetched); green again when make defconfig is native (Q19, build-gate-16); last green u3-presets 2026-10-30
 firmware	x86_64	green	preset boot: firmware x86_64: make defconfig, build and qemu reached the recovery console (no console program) and answered, console clean (u3-presets 2026-10-30)
 gateway	riscv64	green	preset boot: gateway riscv64: make defconfig, build and qemu reached the native shell and answered, console clean (u3-presets 2026-10-30)
-gateway	aarch64	green	preset boot: gateway aarch64: make defconfig, build and qemu reached the native shell and answered, console clean (u3-presets 2026-10-30)
+gateway	aarch64	experimental	red since the 2026-12-16 gate: make build stops in busybox-check (the +linux cells default the console to BUSYBOX_SH, third_party/busybox is not fetched); green again when make defconfig is native (Q19, build-gate-16); last green u3-presets 2026-10-30
 gateway	x86_64	green	preset boot: gateway x86_64: make defconfig, build and qemu reached the native shell and answered, console clean (u3-presets 2026-10-30)
 generic	riscv64	green	preset boot: generic riscv64: make defconfig, build and qemu reached the native shell and answered, console clean (u3-presets 2026-10-30)
-generic	aarch64	green	preset boot: generic aarch64: make defconfig, build and qemu reached the native shell and answered, console clean (u3-presets 2026-10-30)
+generic	aarch64	experimental	red since the 2026-12-16 gate: make build stops in busybox-check (the +linux cells default the console to BUSYBOX_SH, third_party/busybox is not fetched); green again when make defconfig is native (Q19, build-gate-16); last green u3-presets 2026-10-30
 generic	x86_64	green	preset boot: generic x86_64: make defconfig, build and qemu reached the native shell and answered, console clean (u3-presets 2026-10-30)
 industrial	riscv64	green	preset boot: industrial riscv64: make defconfig, build and qemu reached the native shell and answered, console clean (u3-presets 2026-10-30)
-industrial	aarch64	green	preset boot: industrial aarch64: make defconfig, build and qemu reached the native shell and answered, console clean (u3-presets 2026-10-30)
+industrial	aarch64	experimental	red since the 2026-12-16 gate: make build stops in busybox-check (the +linux cells default the console to BUSYBOX_SH, third_party/busybox is not fetched); green again when make defconfig is native (Q19, build-gate-16); last green u3-presets 2026-10-30
 industrial	x86_64	green	preset boot: industrial x86_64: make defconfig, build and qemu reached the native shell and answered, console clean (u3-presets 2026-10-30)
 iot_hmi	riscv64	green	preset boot: iot_hmi riscv64: make defconfig, build and qemu reached the native shell and answered, console clean (u3-presets 2026-10-30)
-iot_hmi	aarch64	green	preset boot: iot_hmi aarch64: make defconfig, build and qemu reached the native shell and answered, console clean (u3-presets 2026-10-30)
+iot_hmi	aarch64	experimental	red since the 2026-12-16 gate: make build stops in busybox-check (the +linux cells default the console to BUSYBOX_SH, third_party/busybox is not fetched); green again when make defconfig is native (Q19, build-gate-16); last green u3-presets 2026-10-30
 iot_hmi	x86_64	green	preset boot: iot_hmi x86_64: make defconfig, build and qemu reached the native shell and answered, console clean (u3-presets 2026-10-30)
 robot	riscv64	green	preset boot: robot riscv64: make defconfig, build and qemu reached the native shell and answered, console clean (u3-presets 2026-10-30)
-robot	aarch64	green	preset boot: robot aarch64: make defconfig, build and qemu reached the native shell and answered, console clean (u3-presets 2026-10-30)
+robot	aarch64	experimental	red since the 2026-12-16 gate: make build stops in busybox-check (the +linux cells default the console to BUSYBOX_SH, third_party/busybox is not fetched); green again when make defconfig is native (Q19, build-gate-16); last green u3-presets 2026-10-30
 robot	x86_64	green	preset boot: robot x86_64: make defconfig, build and qemu reached the native shell and answered, console clean (u3-presets 2026-10-30)
 server	riscv64	green	preset boot: server riscv64: make defconfig, build and qemu reached the native shell and answered, console clean (u3-presets 2026-10-30)
-server	aarch64	green	preset boot: server aarch64: make defconfig, build and qemu reached the native shell and answered, console clean (u3-presets 2026-10-30)
+server	aarch64	experimental	red since the 2026-12-16 gate: make build stops in busybox-check (the +linux cells default the console to BUSYBOX_SH, third_party/busybox is not fetched); green again when make defconfig is native (Q19, build-gate-16); last green u3-presets 2026-10-30
 server	x86_64	green	preset boot: server x86_64: make defconfig, build and qemu reached the native shell and answered, console clean (u3-presets 2026-10-30)
 wearable	riscv64	green	preset boot: wearable riscv64: make defconfig, build and qemu reached the recovery console (no console program) and answered, console clean (u3-presets 2026-10-30)
-wearable	aarch64	green	preset boot: wearable aarch64: make defconfig, build and qemu reached the recovery console (no console program) and answered, console clean (u3-presets 2026-10-30)
+wearable	aarch64	experimental	red since the 2026-12-16 gate: make build stops in busybox-check (the +linux cells default the console to BUSYBOX_SH, third_party/busybox is not fetched); green again when make defconfig is native (Q19, build-gate-16); last green u3-presets 2026-10-30
 wearable	x86_64	green	preset boot: wearable x86_64: make defconfig, build and qemu reached the recovery console (no console program) and answered, console clean (u3-presets 2026-10-30)
 microvm	riscv64	experimental	not run yet: the row is written (preset boot: microvm riscv64), the cell compiles (make check CHECK_PRESET=microvm)
 microvm	aarch64	experimental	not run yet: the row is written (preset boot: microvm aarch64), the cell compiles (make check CHECK_PRESET=microvm)

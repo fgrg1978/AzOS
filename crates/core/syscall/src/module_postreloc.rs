@@ -35,8 +35,7 @@ pub fn digest<'a>(chunks: impl IntoIterator<Item = &'a [u8]>) -> [u8; 32] {
     h.finalize()
 }
 
-// The canary feature is the host suite's (`tests/host/lx-loader-tests` declares it); no crate that ships declares it.
-#[allow(unexpected_cfgs)]
+#[allow(unexpected_cfgs, reason = "the canary feature is the host suite's and the gate canary's")]
 pub fn judge(table: &[Row], name: &[u8], got: &[u8; 32]) -> Verdict {
     match row(table, name) {
         None => Verdict::NoRow,
@@ -57,8 +56,7 @@ pub enum Outcome {
 pub const TAMPER_EXIT_STATUS: i32 = 128 + 31;
 
 /// Only a digest mismatch ends the task. A missing row or a bad placement is refused.
-// The canary feature is the host suite's (`tests/host/lx-loader-tests` declares it); no crate that ships declares it.
-#[allow(unexpected_cfgs)]
+#[allow(unexpected_cfgs, reason = "the canary feature is the host suite's and the gate canary's")]
 pub fn outcome(v: Verdict) -> Outcome {
     match v {
         Verdict::Match => Outcome::Admit,

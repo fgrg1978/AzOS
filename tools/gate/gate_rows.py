@@ -9,7 +9,10 @@ the kernel features it builds, the QEMU options it passes, and the hazards
 that keep it out of a shared boot (a peer or fixed host port, a disk, a
 network, fault injection, wall-clock judgement, more than one boot).
 
-  gate_rows.py --write   regenerate tools/gate/gate_rows.tsv (tier + deps per row),
+  gate_rows.py --check-areas   verify shell and TSV placement against MAINTAINERS.d/
+  gate_rows.py --check-functions
+                         no column-0 function is defined twice across the gate's sources
+  gate_rows.py --write   regenerate tools/gate/rows/*.tsv (tier + deps per row),
                          keeping the tier and deps of rows already listed and
                          adding the sources each row demonstrably reads
                          (required_deps: its suite, scripts, fixtures, image,
@@ -18,10 +21,16 @@ network, fault injection, wall-clock judgement, more than one boot).
                          every QEMU row whose deps name the robot domain
                          builds a robot kernel (its features close over
                          `use-robot`), and every row's deps cover what it
-                         demonstrably reads (--check-deps)
+                         demonstrably reads (--check-deps), and every
+                         host_canary_row / host_feature_row filter names a
+                         test fn of its suite (--check-filters)
   gate_rows.py --check-deps
                          that last check alone: one line per row and source
                          its deps miss, with the rule that found it
+  gate_rows.py --check-filters
+                         that filter check alone
+  gate_rows.py --check-row-paths  reject new shared log and image paths in par rows
+  gate_rows.py --write-row-paths  regenerate the legacy shared artifact baseline
   gate_rows.py --robot-features
                          the kernel features whose closure in kernel/Cargo.toml
                          names `use-robot`: the gate builds a kernel that asks
@@ -33,6 +42,8 @@ network, fault injection, wall-clock judgement, more than one boot).
                          candidates for GATE_JOBS above 4)
   gate_rows.py --needs   read row keys on stdin, print them and, after them,
                          every row they need (tools/gate/gate_needs.tsv), transitively
+  gate_rows.py --isa    read row keys on stdin, print `<isa>\t<key>` for each:
+                         rv, arm, x86, host (a host job) or any (no `par` row)
   gate_rows.py --selfbuild rv|arm
                          rows whose own function builds that ISA's kernel
                          (kbuild/kq, a64_kbuild): under CI_TIER=rows the gate
@@ -56,22 +67,29 @@ when any row failed or the log holds no row. The gate prints
 `  <label>...  ok|FAIL|skipped (..)|SKIP (..)` and `bash tools/gate/ci_check.sh | tee
 LOG; gate_rows.py --ktap LOG` converts it; the gate's own output is unchanged.
 
-The manifest is tools/gate/gate_rows.tsv: `key<TAB>tier<TAB>deps`, where tier is
+The manifests in tools/gate/rows/*.tsv contain `key<TAB>tier<TAB>deps`, where tier is
 n1 (may run in `make check1` when the diff maps to it) or n2 (full gate only),
 and deps is a space-separated list of path globs (tools/gate/rows_for_diff.py).
 """
 
 import os
+from collections import Counter
+from pathlib import Path
 import re
 import shlex
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
+import ci_split  # noqa: E402
+import row_layout  # noqa: E402
 
 ROOT = azos_tools.ROOT
-MANIFEST = os.path.join(ROOT, "tools/gate/gate_rows.tsv")
+MANIFEST = row_layout.ROWS + "/*.tsv"
+MANIFEST_GLOBS = (MANIFEST, row_layout.ROWS + "/*.d/*.tsv")
 NEEDS = os.path.join(ROOT, "tools/gate/gate_needs.tsv")
+ROW_PATHS = Path(ROOT) / "tools/gate/row_paths.tsv"
 
 PAR_RE = re.compile(r"^\s*((?:[A-Z_][A-Z0-9_]*=(?:\"[^\"]*\"|'[^']*'|\S*)\s+)*)(par|par_row|host_job)\s+(.*)$")
 FOR_RE = re.compile(r'^(\s*)for\s+(\w+)\s+in\s+([^;$`()]+?)\s*;\s*do\s*$')
@@ -133,7 +151,7 @@ ARCH_DEPS = {
 }
 # Classes that keep a row out of a shared boot, and the evidence for each.
 HAZARDS = [
-    ("peer", r"fake_companion|hostfwd|guestfwd|9000|peer|socket,|-s\b|gdb|ota_server|serve"),
+    ("peer", r"fake_companion|hostfwd|guestfwd|9000|peer|socket,|-s\b|gdb|ota_server|\bserve\b"),
     # A stock image (file=build/<x>.img, a private copy per boot) is part of
     # the group key, not a hazard; an image the row makes or edits is.
     ("disk", r"fresh_disk|make_disk|mcopy|mtools|dd if=|truncate|mkfs"),
@@ -142,7 +160,7 @@ HAZARDS = [
     ("wallclock", r"date \+%s|SECONDS|wall.?clock|-rtc|latbench|per second|/s\b"),
     ("stdin", r"fifo|exec 9>|printf .*>&9"),
 ]
-QEMU_RE = re.compile(r'"\$QEMU"|qemu-system-|qemu_run|a64_qemu_run|entseed_boot|kq ')
+QEMU_RE = re.compile(r'"\$QEMU"|"\$QEMU_A64"|qemu-system-|qemu_run|a64_qemu_run|entseed_boot|kq ')
 
 
 def joined_lines(text):
@@ -196,6 +214,24 @@ def split_tolerant(text):
         toks.append(t)
 
 
+def par_args(verb, rest):
+    toks = split_tolerant(rest.split(" #", 1)[0])
+    flags = []
+    if verb != "host_job":
+        while toks and toks[0].startswith("-") and len(toks[0]) == 2:
+            flag = toks.pop(0)
+            if flag == "-n" and toks:
+                flag += " " + toks.pop(0)
+            flags.append(flag)
+    if len(toks) < 2:
+        return None, None, [], flags
+    if verb == "host_job":
+        return toks[1], toks[0], toks[1:], ["-a", "-h"]
+    if verb == "par_row":
+        return toks[1], toks[0], toks[1:], flags
+    return toks[0], toks[1], toks[2:], flags
+
+
 def _vars_in(*texts):
     return {a or b for t in texts for a, b in VAR_RE.findall(t)}
 
@@ -237,6 +273,79 @@ def called_bodies(body, fns):
                 out.append(fns[name][2])
                 todo.append(fns[name][2])
     return "\n".join(out)
+
+
+# Match artifact path words, including assignments, redirects and QEMU file= options.
+ARTIFACT_RE = re.compile(
+    r'''(?:^|[\s='"<>,])((?:\$\{[^}\n]*\}|[\w/.$:+@%~-])+\.(?:log|img|qcow2|raw))(?=$|[\s'";,):])'''
+)
+PRIVATE_PATH = re.compile(r"^(?:\$ROW_DIR|\$\{ROW_DIR\})/")
+SHELL_COMMAND = re.compile(
+    r"(?:^|&&|[;|(])\s*(?:(?:if|elif|then|else|do|!|\{)\s+|\w+=\S+\s+)*([a-zA-Z_]\w*)\b"
+)
+
+
+def shared_row_paths(text):
+    fns = functions(text)
+    for line in text.splitlines():
+        match = FN_RE.match(line)
+        if match and line.rstrip().endswith("}"):
+            fns[match[2]] = (0, 0, line[match.end():])
+    pending = set()
+    paths = Counter()
+
+    def scan(owner, line):
+        if line.lstrip().startswith("#"):
+            return
+        for path in ARTIFACT_RE.findall(line.split(" #", 1)[0]):
+            if not PRIVATE_PATH.match(path) or ".." in path.split("/"):
+                paths[owner, path] += 1
+
+    for _, line in joined_lines(text):
+        call = PAR_RE.match(line)
+        if not call:
+            continue
+        _, verb, rest = call.groups()
+        _, fn, _, _ = par_args(verb, rest)
+        if fn:
+            pending.add(fn)
+            scan(f"{fn} (call)", line)
+    seen = set()
+    while pending:
+        fn = pending.pop()
+        if fn in seen or fn not in fns:
+            continue
+        seen.add(fn)
+        for _, line in joined_lines(fns[fn][2]):
+            scan(fn, line)
+            pending.update(SHELL_COMMAND.findall(line.split(" #", 1)[0]))
+    return paths
+
+
+def check_row_paths(text=None, baseline=ROW_PATHS):
+    allowed = Counter()
+    for line in baseline.read_text().splitlines():
+        if line and not line.startswith("#"):
+            fn, path, count = line.split("\t")
+            allowed[fn, path] = int(count)
+    actual = shared_row_paths(azos_tools.gate_text() if text is None else text)
+    added, removed = actual - allowed, allowed - actual
+    for fn, path in sorted(added):
+        print(f"gate_rows: {fn}: shared row artifact {path}; use $ROW_DIR")
+    for fn, path in sorted(removed):
+        print(f"gate_rows: {fn}: lower the baseline for {path} in {baseline.name}")
+    return int(bool(added or removed))
+
+
+def write_row_paths():
+    paths = shared_row_paths(azos_tools.gate_text())
+    ROW_PATHS.write_text(
+        "# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only\n"
+        "# SPDX-FileCopyrightText: 2026 Fernando Rodriguez\n"
+        "# Generated by gate_rows.py --write-row-paths. Remove entries as rows move to $ROW_DIR.\n"
+        "# Legacy shared artifacts in par rows: function, path, occurrences.\n"
+        + "".join(f"{fn}\t{path}\t{count}\n" for (fn, path), count in sorted(paths.items()))
+    )
 
 
 def rows(text=None):
@@ -295,24 +404,9 @@ def rows(text=None):
         if not m or line.lstrip().startswith("#"):
             continue
         env, verb, rest = m.group(1), m.group(2), m.group(3)
-        toks = split_tolerant(rest.split(" #", 1)[0])
-        flags = []
-        if verb == "host_job":
-            if len(toks) < 2:
-                continue
-            key, fn, args, flags = toks[1], toks[0], toks[1:], ["-a", "-h"]
-        else:
-            while toks and toks[0].startswith("-") and len(toks[0]) == 2:
-                f = toks.pop(0)
-                if f == "-n" and toks:
-                    f += " " + toks.pop(0)
-                flags.append(f)
-            if len(toks) < 2:
-                continue
-            if verb == "par_row":
-                fn, key, args = toks[0], toks[1], toks[1:]
-            else:
-                key, fn, args = toks[0], toks[1], toks[2:]
+        key, fn, args, flags = par_args(verb, rest)
+        if not fn:
+            continue
         if "$" in key:
             used = _vars_in(key) | _vars_in(*args) | {c[1] for c in conds}
             variants, seen_keys = [], set()
@@ -425,15 +519,77 @@ def tier_of(r):
     return "n1"
 
 
-def read_manifest():
-    m = {}
-    if os.path.exists(MANIFEST):
-        for line in open(MANIFEST):
-            if line.startswith("#") or not line.strip():
-                continue
-            p = line.rstrip("\n").split("\t")
-            m[p[0]] = (p[1] if len(p) > 1 else "n2", p[2] if len(p) > 2 else "")
+def manifest_files(root=ROOT):
+    """(part, path) of every manifest table: `<area>` or a drop-in `<area>.d/<name>`, in the order of the .sh parts."""
+    base = Path(root) / row_layout.ROWS
+    found = {str(p.relative_to(base))[:-len(".tsv")]: p for g in MANIFEST_GLOBS for p in Path(root).glob(g)}
+    return sorted(found.items(), key=lambda kv: str(kv[1]))
+
+
+def manifest_entries(root=ROOT):
+    """(part, key, tier, deps) of every manifest line; the part is `<area>` or `<area>.d/<name>`."""
+    files = manifest_files(root)
+    legacy = Path(root) / "tools/gate/gate_rows.tsv"
+    if not files and legacy.is_file():
+        files = [(legacy.stem, legacy)]
+    for part, path in files:
+        for n, line in enumerate(path.read_text().splitlines(), 1):
+            if line and not line.startswith("#"):
+                fields = line.split("\t")
+                if len(fields) != 3:
+                    raise ValueError(f"{path}:{n}: expected key, tier and deps")
+                yield part, *fields
+
+
+def read_manifest(root=ROOT):
+    m, where = {}, {}
+    for part, key, tier, deps in manifest_entries(root):
+        if key in m:
+            raise ValueError(f"duplicate manifest key {key} in {where[key]}.tsv and {part}.tsv")
+        m[key] = (tier, deps)
+        where[key] = part
     return m
+
+
+def part_of(rel):
+    return row_layout.part_name(rel) if rel.startswith(row_layout.ROWS + "/") else None
+
+
+def check_areas(root=ROOT):
+    if (Path(root) / "tools/gate/gate_rows.tsv").exists():
+        raise ValueError("unexpected unsplit gate_rows.tsv alongside area files")
+    directory = Path(root) / row_layout.ROWS
+    if {part_of(rel) for rel in azos_tools.gate_sources(root)[1:]} != {part for part, _ in manifest_files(root)}:
+        raise ValueError("each gate area and each drop-in needs a matching .sh and .tsv")
+    sections = list(azos_tools.gate_sections(root))
+    text = "".join(line for _, _, lines in sections for line in lines)
+    paths = [rel for rel, _, lines in sections for _ in lines]
+    rs = rows(text)
+    manifest = read_manifest(root)
+    if {r["key"] for r in rs} != manifest.keys():
+        print("gate_rows: shell and manifest row keys disagree")
+        return 1
+    owners = row_layout.row_areas(root, rs, manifest)
+    tables = {key: part for part, key, _, _ in manifest_entries(root)}
+    bad = 0
+    first = {}
+    for r in rs:
+        key, line = r["key"], r["line"]
+        owner = owners[line]
+        part = part_of(paths[line - 1])
+        if part is None or row_layout.part_area(part) != owner or tables[key] != part:
+            print(f"gate_rows: {key!r} belongs in rows/{owner}.* or rows/{owner}.d/* "
+                  f"(found {paths[line - 1]} and rows/{tables[key]}.tsv)")
+            bad = 1
+        if paths[first.setdefault(key, line) - 1] != paths[line - 1]:
+            print(f"gate_rows: row {key!r} is defined in {paths[first[key] - 1]} and in {paths[line - 1]}")
+            bad = 1
+    for i, _, area, label, _ in row_layout.direct_sites(root, text, rs):
+        part = part_of(paths[i])
+        if part is None or row_layout.part_area(part) != area:
+            print(f"gate_rows: {label!r} belongs in rows/{area}.sh or rows/{area}.d/* (found {paths[i]})")
+            bad = 1
+    return bad
 
 
 HEADER = """# Gate rows: key, tier, deps (tools/gate/gate_rows.py --write keeps listed rows, and
@@ -445,23 +601,33 @@ HEADER = """# Gate rows: key, tier, deps (tools/gate/gate_rows.py --write keeps 
 
 def write_manifest():
     old = read_manifest()
-    seen, lines = set(), []
-    for r in rows():
-        if r["key"] in seen:
+    manifest = {}
+    rs = rows()
+    for r in rs:
+        key = r["key"]
+        if key in manifest:
             continue
-        seen.add(r["key"])
-        tier, deps = old.get(r["key"], (tier_of(r), deps_of(r)))
-        # A listed row keeps its globs, hand-written ones included; what the
-        # row demonstrably reads and they miss is added after them (and its
-        # markers' files, see required_deps).
+        tier, deps = old[key] if key in old else (tier_of(r), deps_of(r))
+        # Keep hand-written globs, adding uncovered dependencies and marker files.
         globs = deps.split()
         globs += sorted(g for g, (cause, _) in required_deps(r).items()
                         if g not in globs and (cause == "marker" or not glob_covered(g, globs)))
-        lines.append("%s\t%s\t%s\n" % (r["key"], tier, " ".join(globs)))
-    with open(MANIFEST, "w") as f:
-        f.write(HEADER)
-        f.writelines(lines)
-    return len(lines)
+        manifest[key] = tier, " ".join(globs)
+    areas = row_layout.row_areas(ROOT, rs, manifest)
+    by_key = {}
+    for r in rs:
+        part = part_of(azos_tools.gate_locate(r["line"], ROOT)[0])
+        by_key.setdefault(r["key"], part if ".d/" in (part or "") else areas[r["line"]])
+    tables = {}
+    for key, (tier, deps) in manifest.items():
+        tables.setdefault(by_key[key], []).append(f"{key}\t{tier}\t{deps}\n")
+    directory = Path(ROOT) / row_layout.ROWS
+    for area in tables.keys() | {part for part, _ in manifest_files(ROOT)}:
+        path = directory / (area + ".tsv")
+        new = HEADER + "".join(tables.get(area, []))
+        if not path.exists() or path.read_text() != new:
+            path.write_text(new)
+    return len(manifest)
 
 
 def check_manifest():
@@ -491,7 +657,23 @@ CARGO_TOML = os.path.join(ROOT, "kernel", "Cargo.toml")
 GATE_ROBOT = "use-robot"
 # A row that depends on the robot domain (its deps name these): the gate runs
 # it on the robot cell, so its kernel features must close over `use-robot`.
-ROBOT_DEPS = ("crates/domains/robot/", "crates/drivers/rc-esc/", "crates/lib/control/", "config/subsys/Kconfig.robot")
+ROBOT_DEPS = ("crates/domains/robot/", "crates/drivers/rc-esc/", "crates/lib/control/", "/Kconfig.robot")
+
+
+def robot_deps_of(deps):
+    """The deps a robot-domain row is judged by: the robot Kconfig files that
+    only configure a driver (every driver row reads them) do not make a row a
+    robot row; the robot symbols file (Kconfig.robot, wherever the tree keeps
+    it) does."""
+    return " ".join(d for d in deps.split()
+                    if "/Kconfig." not in d or d.endswith("/Kconfig.robot")) + " "
+
+
+def kconfig_at(*places):
+    """Where the tree keeps a Kconfig file a row reads: the first of PLACES
+    that is a file (beside its code in a tree laid out that way, under config/
+    in the older one); the first when none is."""
+    return next((p for p in places if os.path.isfile(os.path.join(ROOT, p))), places[0])
 
 
 def cargo_features(path):
@@ -587,9 +769,9 @@ def check_robot_rows(rs=None, man=None, robot=None):
             continue
         seen.add(r["key"])
         deps = man.get(r["key"], ("", ""))[1]
-        if not any(d in deps for d in ROBOT_DEPS):
+        if not any(d in robot_deps_of(deps) for d in ROBOT_DEPS):
             continue
-        if not row_features(r) & robot:
+        if not row_features(r) & robot and "$ROBOT_AARCH64_CONFIG" not in r["body"]:
             bad.append(r["key"])
     for k in bad:
         print("gate_rows: row '%s' depends on the robot domain but builds no robot kernel "
@@ -626,6 +808,34 @@ def printed_label(r):
 
     label = re.sub(r"\$\{(\w+)\}|\$(\w+)", lambda v: val(v.group(1) or v.group(2)), m.group(1))
     return None if unknown or "$" in label else label
+
+
+def duplicate_functions(sources):
+    """name -> [(path, line)] of each column-0 function defined more than once in {path: text}."""
+    seen = {}
+    for path, text in sources.items():
+        for n, line in enumerate(text.splitlines(), 1):
+            m = ci_split.DEF.match(line)
+            if m:
+                seen.setdefault(m[1], []).append((path, n))
+    return {name: where for name, where in seen.items() if len(where) > 1}
+
+
+def check_functions(root=ROOT):
+    """The gate's sources define each function once: a second definition replaces the first from the
+    moment it runs, so the rows between the two use one body and the rows after it the other."""
+    sources = {rel: (Path(root) / rel).read_text() for rel in azos_tools.gate_sources(root)}
+    # gate_sources enumerates row fragments. The driver also loads shell libraries.
+    main = azos_tools.GATE_MAIN
+    for base, path in re.findall(r'^\. "\$(CI_GATE_SRC|REPO_ROOT|\{REPO_ROOT\})/([^"$\n]+\.sh)"', sources[main], re.M):
+        rel = str(Path(main).parent / path) if base == "CI_GATE_SRC" else path
+        if rel not in sources:
+            sources[rel] = (Path(root) / rel).read_text()
+    bad = 0
+    for name, where in sorted(duplicate_functions(sources).items()):
+        print(f"gate_rows: function {name} is defined {len(where)} times: " + ", ".join(f"{p}:{n}" for p, n in where))
+        bad = 1
+    return bad
 
 
 def check_labels(rs=None):
@@ -674,8 +884,8 @@ def check_labels(rs=None):
 #            elsewhere). A canary's plant in shared code (fat32.rs, 40 hooks)
 #            is the canary, and counts;
 #   marker   a quoted string the row waits for or greps (in its call, or in
-#            the body of a function at most MARKER_FN_ROWS rows run), printed
-#            by at most MARKER_MAX_SOURCES source files: those files. `--write`
+#            the body of a function at most MARKER_FN_ROWS rows run), found in
+#            the code (not the comments) of at most MARKER_MAX_SOURCES files. `--write`
 #            names them even under a dir glob that already covers them:
 #            tools/gate/rows_for_diff.py ranks a row by its most specific glob, so
 #            the row that reads a file's output outranks the rows that only
@@ -696,6 +906,25 @@ PATH_RE = re.compile(r"(?<![\w.$/-])(?:\$\{?REPO_ROOT\}?/)?((?:tools|tests|users
 IMG_RE = re.compile(r"\b(disk[\w-]*)\.img\b")
 STR_RE = re.compile(r'"((?:[^"\\$`]|\\.)*)"|\'([^\']*)\'')
 WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{3,}")
+DOUBLE_QUOTED = r'"(?:[^"\\]|\\[\s\S])*"'
+
+
+def comment_re(*line_comments):
+    return r"(?P<comment>//[^\n]*|/\*" + "".join("|" + c for c in line_comments) + ")"
+
+
+RUST_TOKENS = re.compile(
+    r'(?<!\w)[bc]?r(?P<hashes>#*)"[\s\S]*?"(?P=hashes)|'
+    r"'(?:[^'\\\n]|\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|[^\n]))'|"
+    + DOUBLE_QUOTED + "|" + comment_re()
+)
+C_TOKENS = re.compile(r"'(?:[^'\\\n]|\\[^\n])*'|" + DOUBLE_QUOTED + "|" + comment_re())
+ASM_TOKENS = re.compile(DOUBLE_QUOTED + "|" + comment_re(r"#[^\n]*"))
+ARM_ASM_TOKENS = re.compile(DOUBLE_QUOTED + "|" + comment_re(r"(?m:^[ \t]*#[^\n]*)"))
+SHELL_TOKENS = re.compile(
+    r"\\[\s\S]|(?P<comment>(?:^|(?<=[\s;|&()<>]))#[^\n]*)|'[^']*'|" + DOUBLE_QUOTED
+)
+BLOCK_DELIMITER = re.compile(r"/\*|\*/")
 DEP_SEC_RE = re.compile(r"^\[(?:target\.[^\]]*\.)?(?:dev-|build-)?dependencies(?:\.([\w-]+))?\]$")
 INCLUDE_RE = re.compile(r'#\[path\s*=\s*"([^"]+)"\]|include(?:_str|_bytes)?!\(\s*"([^"]+)"')
 
@@ -806,6 +1035,14 @@ def dep_dir(crate, name, path, ws):
     return q
 
 
+def pulled_files(path, src, fileset):
+    """The repository files a Rust source pulls in with `#[path]` or `include!`, comments aside."""
+    here = os.path.dirname(path)
+    found = (os.path.normpath(os.path.join(here, m.group(1) or m.group(2)))
+             for m in INCLUDE_RE.finditer(_uncommented(path, src)))
+    return {q for q in found if q in fileset}
+
+
 def crate_graph():
     """crate dir -> the crate dirs it depends on, and `file:<path>` for a
     file its sources pull in from outside it (`#[path]`, `include!`)."""
@@ -831,10 +1068,7 @@ def crate_graph():
                                         and (dep_dir(c, n, p, w) or "").startswith("crates/domains/")))
                     if d}
             for f in by_crate.get(c, ()):
-                for m in INCLUDE_RE.finditer(_read(f)):
-                    q = os.path.normpath(os.path.join(os.path.dirname(f), m.group(1) or m.group(2)))
-                    if q in fileset and not q.startswith(c + "/"):
-                        deps.add("file:" + q)
+                deps |= {"file:" + q for q in pulled_files(f, _read(f), fileset) if not q.startswith(c + "/")}
             graph[c] = deps
         return graph
     return _cached("graph", build)
@@ -899,25 +1133,52 @@ def image_dirs(stem, seen=()):
     return out
 
 
+def _uncommented(path, src):
+    """The source with its comments removed; strings and character literals stay."""
+    ext = os.path.splitext(path)[1]
+    if ext == ".S":
+        tokens = ARM_ASM_TOKENS if "aarch64" in path.split("/") else ASM_TOKENS
+    else:
+        tokens = {".rs": RUST_TOKENS, ".sh": SHELL_TOKENS}.get(ext, C_TOKENS)
+    code, start, end = [], 0, 0
+    while match := tokens.search(src, end):
+        end = match.end()
+        if match["comment"] is None:
+            continue
+        code.append(src[start:match.start()])
+        if match[0] == "/*":
+            depth = 1
+            for delimiter in BLOCK_DELIMITER.finditer(src, end):
+                if delimiter[0] == "*/":
+                    depth -= 1
+                elif ext == ".rs":
+                    depth += 1
+                if depth == 0:
+                    end = delimiter.end()
+                    break
+            else:
+                end = len(src)
+        start = end
+    code.append(src[start:])
+    return " ".join(code)
+
+
 def _sources():
-    """Product sources (path -> text) and a word index over them, for markers
-    and cfg(feature) lookups."""
+    """Product code (no comments), its word index and the cfg(feature) sites."""
     def build():
-        src = {}
+        code, index, feat_files = {}, {}, {}
         for f in repo_files()[0]:
-            if f.startswith(SRC_ROOTS) and f.endswith((".rs", ".c", ".h", ".S")):
-                src[f] = _read(f)
-        index = {}
-        for f, t in src.items():
-            for w in set(WORD_RE.findall(t)):
+            if not f.startswith(SRC_ROOTS) or not f.endswith((".rs", ".c", ".h", ".S", ".ld", ".sh")):
+                continue
+            t = _read(f)
+            code[f] = _uncommented(f, t)
+            for w in set(WORD_RE.findall(code[f])):
                 index.setdefault(w, set()).add(f)
-        feat_files = {}
-        for f, t in src.items():
-            if 'feature' in t:
+            if f.endswith((".rs", ".c", ".h", ".S")) and 'feature' in t:
                 c = owning_crate(f)
                 for feat in set(re.findall(r'feature\s*=\s*"([\w-]+)"', t)):
                     feat_files.setdefault((c, feat), set()).add(f)
-        return src, index, feat_files
+        return code, index, feat_files
     return _cached("src", build)
 
 
@@ -933,10 +1194,8 @@ def _literal_runs(marker):
 
 
 def producers(marker):
-    """The source files that hold a marker's longest literal run (10 chars or
-    more; a regex's specials, digits and shell expansions split it), or
-    None when more than MARKER_MAX_SOURCES do (a common string marks no
-    one source)."""
+    """Files whose code (comments excluded) holds the longest marker run of at
+    least 10 characters, or None if more than MARKER_MAX_SOURCES files do."""
     frag = max(_literal_runs(marker), key=len, default="").strip()
     return _cached("marker:" + frag, lambda: _producers(frag)), frag
 
@@ -945,7 +1204,7 @@ def _producers(frag):
     words = WORD_RE.findall(frag)
     if len(frag) < 10 or not words:
         return []
-    src, index, _ = _sources()
+    code, index, _ = _sources()
     cand = None
     for w in sorted(words, key=lambda w: len(index.get(w, ()))):
         cand = index.get(w, set()) if cand is None else cand & index.get(w, set())
@@ -953,7 +1212,7 @@ def _producers(frag):
             break
     hits = []
     for f in sorted(cand):
-        if frag in src[f]:
+        if frag in code[f]:
             hits.append(f)
             if len(hits) > MARKER_MAX_SOURCES:
                 return None
@@ -1163,7 +1422,26 @@ def required_deps(r):
         add(ARCH_DEPS[isa_of(r)].split(), "arch", "the row builds this ISA's kernel")
     if re.search(STD_ROW_RE, r["key"].lower()):
         add(STD_DEPS.split(), "std", "a std program (the SDK) is built from the port layer, the std overlay and the vendored crates")
-    if r["fn"] in ("host_canary_row", "host_feature_row", "host_group_row") and len(r["args"]) > 1:
+    if (r["fn"] == "entropy_process_row" or r["key"].endswith(": sdktest boots")
+            or r["key"].startswith("linux: static ELF under the personality")
+            or r["key"] == "x86_64 linux: hosted by the ring-3 runtime"):
+        add(["crates/core/crypto/**", "kernel/src/boot/entropy_pool.rs", "crates/core/mm/src/vdso.rs",
+             "crates/core/abi/**", "crates/core/libsys/**",
+             kconfig_at("kernel/src/boot/Kconfig.entropy", "config/subsys/Kconfig.entropy")], "entropy", "the image consumes the kernel generator")
+    if r["fn"] == "entropy_process_row":
+        add(["crates/core/sched/**", "crates/core/libsys/**", "crates/core/topology/**",
+             "crates/core/abi/**", "crates/core/syscall/**", "crates/core/caps/src/seccomp.rs",
+             "kernel/src/boot/seams.rs", "arch/api/**", "mk/images.mk", "mk/userspace.mk"],
+            "entropy", "native startup and endpoint authority")
+        if r["args"][-1] == "C":
+            add(["userspace/tests/relibc/**", "userspace/lib/relibc-azos/**", "third_party/relibc",
+                 "config/axes/Kconfig.libc", "crates/core/pkg/**", "kernel/src/boot/pkg*.rs"], "relibc", "signed C probe")
+    if r["key"] == "relibc: random counts flags and errno":
+        add(["userspace/lib/relibc-azos/overlay/src/platform/azos/random.rs"], "relibc", "compiled into the host suite")
+    if r["fn"] == "process_random_bench_row":
+        add(["crates/core/crypto/**", "tests/host/crypto-tests/**"], "bench", "the timed draw paths")
+    if r["fn"] in ("host_canary_row", "host_feature_row", "host_group_row", "opt_s_canary_row",
+                   "opt_s_group_row", "opt_2_group_row") and len(r["args"]) > 1:
         suite = r["args"][1] if "/" in r["args"][1] else "tests/host/" + r["args"][1]
         add(_path_globs(suite), "crate", "suite " + suite)
     if r["fn"] == "mutant_row" and len(r["args"]) > 1:
@@ -1227,6 +1505,72 @@ def check_deps(rs=None, man=None, quiet=False):
     return 1 if bad else 0
 
 
+FILTER_ROWS = ("host_canary_row", "host_feature_row")
+PATH_ATTR_RE = re.compile(r'#\[path\s*=\s*"([^"]+)"\]|(?<!\w)include!\(\s*"([^"]+\.rs)"')
+RUST_COMMENT_LINE_RE = re.compile(r"^\s*//.*$", re.M)
+
+
+MOD_DECL_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;", re.M)
+
+
+def suite_sources(suite, root=ROOT):
+    """The .rs text a host suite's tests can come from: its own tree plus every
+    file it pulls in with #[path], and the `mod x;` files below those (a
+    #[path] file's children sit beside it, or below `<stem>/` for a non-mod.rs file,
+    nested by inline modules)."""
+    top = os.path.join(root, suite if "/" in suite else "tests/host/" + suite)
+    todo = [(os.path.join(d, f), False) for d, _, fs in os.walk(top) for f in fs if f.endswith(".rs")]
+    seen, text = set(), []
+    while todo:
+        p, pulled = todo.pop()
+        if p in seen:
+            continue
+        seen.add(p)
+        with open(p, encoding="utf-8", errors="replace") as f:
+            src = f.read()
+        text.append(src)
+        here = os.path.dirname(p)
+        for m in PATH_ATTR_RE.finditer(src):
+            q = os.path.normpath(os.path.join(here, m.group(1) or m.group(2)))
+            if os.path.isfile(q):
+                todo.append((q, True))
+        if pulled:
+            name = os.path.basename(p)
+            below = [] if name in ("mod.rs", "lib.rs", "main.rs") else [d for d, _, _ in os.walk(os.path.join(here, name[:-3]))]
+            for m in MOD_DECL_RE.finditer(src):
+                todo += [(q, True) for d in [here] + below
+                         for q in (os.path.join(d, m.group(1) + ".rs"), os.path.join(d, m.group(1), "mod.rs"))
+                         if os.path.isfile(q)]
+    return "\n".join(text)
+
+
+def names_test(src, filt):
+    """The filter's last path segment is a test fn, or a macro-made test `name: fn`."""
+    name = re.escape(filt.split("::")[-1])
+    return bool(re.search(r"\bfn\s+%s\b|^\s*%s\s*:" % (name, name), RUST_COMMENT_LINE_RE.sub("", src), re.M))
+
+
+def check_filters(rs=None, sources=suite_sources, quiet=False):
+    """Every host_canary_row / host_feature_row filter names a test fn of its
+    suite: a filter that matches nothing runs zero tests."""
+    rs = rs if rs is not None else rows()
+    bad, seen, cache = 0, set(), {}
+    for r in rs:
+        if r["fn"] not in FILTER_ROWS or len(r["args"]) < 4 or r["key"] in seen:
+            continue
+        seen.add(r["key"])
+        suite, filt = r["args"][1], r["args"][3]
+        if "$" in suite or "$" in filt:
+            continue
+        if suite not in cache:
+            cache[suite] = sources(suite)
+        if not names_test(cache[suite], filt):
+            if not quiet:
+                print("gate_rows: row '%s' filters on '%s', which is no test fn of %s" % (r["key"], filt, suite))
+            bad = 1
+    return bad
+
+
 def read_needs():
     """tools/gate/gate_needs.tsv: row key -> the keys it needs, in file order."""
     out = {}
@@ -1273,6 +1617,16 @@ def selfbuild(isa):
             if r["key"] not in out:
                 out.append(r["key"])
     return out
+
+
+def isa_lines(keys, text=None):
+    """`<isa>\t<key>` per key: rv, arm or x86 for a QEMU row, host for a host
+    job, any for a key no `par` call names (a build row, a lint) or that two
+    calls name with different ISAs."""
+    by = {}
+    for r in rows(text):
+        by.setdefault(r["key"], set()).add("host" if "-h" in r["flags"] else isa_of(r))
+    return ["%s\t%s" % (min(by[k]) if len(by.get(k, ())) == 1 else "any", k) for k in keys]
 
 
 def groups():
@@ -1423,7 +1777,7 @@ def tier_lints_check(text=None):
     """tools/gate/gate_tier.sh's lints (`make check0`, and so the full gate's "n0
     lints" row) run this tool's --check after its --self-test."""
     text = _read("tools/gate/gate_tier.sh") if text is None else text
-    units = re.findall(r'^\[ "\$lints" = 1 \] &&.*$|^if \[ "\$lints" = 1 \]; then\n(?:.*\n)*?fi$', text, re.M)
+    units = re.findall(r'^lint "[^"]*" &&.*$|^if lint "[^"]*"; then\n(?:.*\n)*?fi$', text, re.M)
     return any(re.search(r"gate_rows\.py --self-test.*gate_rows\.py --check\b", u, re.S) for u in units)
 
 
@@ -1460,6 +1814,12 @@ def self_test():
     # Canaries: the validator and the parser must discriminate.
     expect("canary: truncated stream accepted", ktap_check(lines[:5]) != [])
     expect("canary: wrong plan accepted", ktap_check([lines[0], "1..9"] + lines[2:]) != [])
+
+    twice = duplicate_functions({"ci_check.sh": "a() { :; }\nhyp() {\n}\n", "rows/x.sh": "g() {\nhyp() { :; }\n}\n  hyp() { :; }\n"})
+    expect("canary: a function defined in two files not found: %r" % twice, twice == {"hyp": [("ci_check.sh", 2), ("rows/x.sh", 2)]})
+    unique = duplicate_functions({"a.sh": "f() { :; }\n  f() { :; }\ng() { :; }\n"})
+    expect("a function defined once, or indented, is reported: %r" % unique, not unique)
+    expect("the gate's own sources define a function twice", check_functions() == 0)
     expect("canary: renumbered result accepted",
            ktap_check([l.replace("ok 2 -", "ok 7 -") for l in lines]) != [])
     expect("canary: a FAIL parsed as ok", sum(r[0] == "fail" for r in res) == 1)
@@ -1498,6 +1858,25 @@ def self_test():
                check_robot_rows([row], man, ["a", "use-robot"]) == 1)
         expect("a robot-domain row with a robot kernel fails",
                check_robot_rows([dict(row, body='kbuild "qemu,a"')], man, ["a", "use-robot"]) == 0)
+        for lay, sym, drv in (("beside its code", "crates/domains/robot/Kconfig.robot", "crates/domains/robot/Kconfig.sensors"),
+                              ("under config/", "config/subsys/Kconfig.robot", "config/subsys/Kconfig.estop")):
+            expect("a driver row reading a robot Kconfig file is no robot row (%s)" % lay,
+                   check_robot_rows([row], {"r": ("n2", drv + " crates/drivers/**")}, ["a", "use-robot"]) == 0)
+            expect("canary: the robot symbols file makes a row a robot row (%s)" % lay,
+                   check_robot_rows([row], {"r": ("n2", sym)}, ["a", "use-robot"]) == 1)
+    saved_root = ROOT
+    with tempfile.TemporaryDirectory() as tree:
+        globals()["ROOT"] = tree
+        try:
+            places = ("kernel/src/boot/Kconfig.k", "config/subsys/Kconfig.k")
+            expect("a Kconfig file in neither place is named at the first", kconfig_at(*places) == places[0])
+            for want in reversed(places):
+                os.makedirs(os.path.join(tree, os.path.dirname(want)), exist_ok=True)
+                open(os.path.join(tree, want), "w").close()
+                expect("the Kconfig file is named where the tree has it (%s)" % want, kconfig_at(*places) == want)
+                os.remove(os.path.join(tree, want))
+        finally:
+            globals()["ROOT"] = saved_root
     # Labels: a function that prints a label built from its isa alone is run by
     # two keys with one isa; that is the defect, and `${label}` is the cure.
     lab = dict(key="a", fn="f_row", args=["rv", "qemu,x"], prior=None, flags=[], boots="",
@@ -1541,8 +1920,62 @@ def self_test():
                not required_deps(prefix))
         expect("canary: a commented path is a dep",
                not required_deps(dict(syn, body="  # python3 tools/gate/fake_companion.py\n  true # tools/gate/fake_companion.py")))
+    pulls = '#[path = "../../x/a.rs"]\nmod a;\ninclude_str!("b.txt");\n// #[path = "../../x/ghost.rs"]\n/* include!("c.rs") */\n'
+    got = pulled_files("crates/d/src/lib.rs", pulls,
+                       {"crates/x/a.rs", "crates/d/src/b.txt", "crates/x/ghost.rs", "crates/d/src/c.rs"})
+    expect("#[path] and include_str! files are pulled in: %r" % sorted(got), got == {"crates/x/a.rs", "crates/d/src/b.txt"})
+    expect("canary: a commented #[path] or include! is no dependency", not got & {"crates/x/ghost.rs", "crates/d/src/c.rs"})
+    qrow = dict(syn, body='"$QEMU_A64" -M virt -kernel k')
+    expect("canary: a row booting through $QEMU_A64 is a QEMU row", is_qemu_row(qrow))
+    expect("canary: two $QEMU_A64 boots are a multiboot hazard",
+           "multiboot" in hazards(dict(qrow, body=qrow["body"] + '\n' + qrow["body"], flags=[], args=[], env="")))
+    expect("canary: reserved/preserve/server are not the peer hazard",
+           "peer" not in hazards(dict(qrow, body='reserved preserve server observe', args=[], env="")))
+    expect("canary: a --serve flag is the peer hazard",
+           "peer" in hazards(dict(qrow, body="fake_companion.py --serve", args=[], env="")))
+    with contextlib.redirect_stdout(io.StringIO()):
+        cfg = dict(qrow, key="a", body='"$QEMU_A64" x; cat "$ROBOT_AARCH64_CONFIG"; a64_kbuild "qemu"')
+        expect("canary: a robot-config arm row without use-robot passes the robot check",
+               check_robot_rows([cfg], {"a": ("n1", "crates/domains/robot/**")}, ["use-robot"]) == 0)
+        expect("an arm row on a generic config fails the robot check",
+               check_robot_rows([dict(cfg, body='"$QEMU_A64" x; a64_kbuild "qemu"')],
+                                {"a": ("n1", "crates/domains/robot/**")}, ["use-robot"]) == 1)
     expect("canary: an escaped bracket stays in the marker's literal run",
            max(_literal_runs(r'grep "\[TAG\] gave up after [0-9]+"'), key=len) == "[TAG] gave up after ")
+    from unittest.mock import patch
+    sources = {
+        "kernel/marker.rs": (
+            '/// "doc comment marker"\n'
+            '/* /* nested */ "nested comment marker" */\n'
+            r"""fn emit<'a>(_: &'a str) { let quote = '"'; log!("\"literal // marker {}\"", quote); }"""
+            '\nlog!(r##"raw /* "# inside raw marker"##); // "line comment marker"\n'
+            "ktest_late! { fn identifier_marker_name() {} } // fn comment_identifier_name\n"
+        ),
+        "kernel/marker.S": '.asciz "assembly marker" // "assembly comment marker"\n',
+        "kernel/marker.ld": 'ASSERT(0, "linker marker") /* "linker comment marker" */\n',
+        "kernel/marker.sh": "printf '%s\\n' 'shell # marker' # \"shell comment marker\"\n",
+    }
+    with patch.dict(_REPO), patch(__name__ + "._read", side_effect=sources.__getitem__):
+        _REPO.pop("src", None)
+        _REPO["files"] = (list(sources), set(sources), set(), set())
+        for marker, path in [
+            ("doc comment marker", None),
+            ("nested comment marker", None),
+            ("line comment marker", None),
+            ("assembly comment marker", None),
+            ("linker comment marker", None),
+            ("shell comment marker", None),
+            ("comment_identifier_name", None),
+            ("identifier_marker_name", "kernel/marker.rs"),
+            ("literal // marker", "kernel/marker.rs"),
+            ("inside raw marker", "kernel/marker.rs"),
+            ("assembly marker", "kernel/marker.S"),
+            ("linker marker", "kernel/marker.ld"),
+            ("shell # marker", "kernel/marker.sh"),
+        ]:
+            deps = required_deps(dict(syn, call='par_row qemu_run "syn" "%s" 180' % marker))
+            expect("marker %r resolved to %r" % (marker, sorted(deps)),
+                   set(deps) == ({path} if path else set()))
     x86 = dict(syn, key="soak (x86)", fn="soak_row", args=[], flags="", body="", call="")
     expect("an x86 row does not need arch/x86_64", "arch/x86_64/**" in required_deps(x86))
     expect("canary: a riscv64 row needs arch/x86_64",
@@ -1565,8 +1998,39 @@ def self_test():
            not tier_lints_check('if [ "$tier" = n0 ]; then\n  python3 tools/gate/gate_rows.py --self-test'
                                 ' && python3 tools/gate/gate_rows.py --check\nfi'))
     expect("an if-block lint is not read",
-           tier_lints_check('if [ "$lints" = 1 ]; then\n  python3 tools/gate/gate_rows.py --self-test\n'
+           tier_lints_check('if lint "gate rows manifest"; then\n  python3 tools/gate/gate_rows.py --self-test\n'
                             '  python3 tools/gate/gate_rows.py --check\nfi'))
+    frow = dict(syn, fn="host_canary_row", args=["syn", "ipc-tests", "f", "ports_share_no_lock"])
+    expect("a filter naming a test fn of its suite passes the check", check_filters([frow]) == 0)
+    for what, filt in (("a typo", "ports_share_no_lockk"), ("a prefix", "ports_share"), ("a missing fn", "no_such_test")):
+        expect("canary: a filter that is %s passes the check" % what,
+               check_filters([dict(frow, args=["syn", "ipc-tests", "f", filt])], quiet=True) == 1)
+    expect("a path-qualified macro-made test is a test fn", check_filters(
+        [dict(frow, args=["syn", "usb-hid-tests", "f", "ring3::unadmitted_not_bound"])]) == 0)
+    expect("canary: a commented-out fn is a test fn",
+           check_filters([frow], lambda s: "    // fn ports_share_no_lock()", True) == 1)
+    with tempfile.TemporaryDirectory() as td:
+        os.makedirs(os.path.join(td, "tests/host/s/src"))
+        os.makedirs(os.path.join(td, "crates/d/src/v/snd/tests"))
+        for rel, body in (("tests/host/s/src/lib.rs", '#[path = "../../../../crates/d/src/v/mod.rs"]\npub mod v;\n'),
+                          ("crates/d/src/v/mod.rs", 'pub mod snd;\n// mod ghost;\nmod t {\n    include!("inc.rs");\n}\n'),
+                          ("crates/d/src/v/inc.rs", "fn included_test() {}\n"),
+                          ("crates/d/src/v/snd.rs", "fn child_test() {}\nmod tests {\n    mod fault;\n}\n"),
+                          ("crates/d/src/v/snd/tests/fault.rs", "fn grandchild_test() {}\n"),
+                          ("crates/d/src/v/ghost.rs", "fn ghost_test() {}\n")):
+            with open(os.path.join(td, rel), "w") as f:
+                f.write(body)
+        got = suite_sources("s", td)
+        expect("a `mod x;` below a #[path] file is a source of the suite", "child_test" in got)
+        expect("canary: a commented-out `mod x;` is not a source", "ghost_test" not in got)
+        expect("a file `include!`d into the suite's sources is a source", "included_test" in got)
+        expect("a `mod x;` inside an inline module of a non-mod.rs file is a source", "grandchild_test" in got)
+    gate_line = next(l for l in tier.splitlines() if 'lint "gate rows manifest"' in l)
+    expect("the gate rows manifest lint prints every failure line", "sed -n 1," not in gate_line)
+    isa_text = ('for i in rv arm; do\n    par "boot ($i)" boot_row "$i"\ndone\n'
+                'par "two" boot_row rv\npar "two" boot_row arm\nhost_job host_row "unit" suite\n')
+    got = isa_lines(["boot (rv)", "boot (arm)", "two", "unit", "a lint"], isa_text)
+    expect("--isa: %r" % got, got == ["rv\tboot (rv)", "arm\tboot (arm)", "any\ttwo", "host\tunit", "any\ta lint"])
     for b in bad:
         print("gate_rows self-test: FAIL " + b)
     if not bad:
@@ -1576,7 +2040,9 @@ def self_test():
 
 def main(argv):
     if "--self-test" in argv:
-        return self_test()
+        import subprocess
+        return self_test() or max(subprocess.call([sys.executable, os.path.join(ROOT, "tests/host/gate-tools-tests", t)])
+                                  for t in ("test_split_rows.py", "test_rows_dropin.py"))
     if "--ktap" in argv:
         i = argv.index("--ktap")
         src = argv[i + 1] if i + 1 < len(argv) and not argv[i + 1].startswith("--") else None
@@ -1591,19 +2057,37 @@ def main(argv):
             return 2
         print("\n".join(dry_run(tier, opt("--match"))[1]))
         return 0
+    if "--layer-audit" in argv:
+        import skip_allow
+        return skip_allow.layer_audit(argv[argv.index("--layer-audit") + 1], [r["key"] for r in rows()])
     if "--write" in argv:
         print("gate_rows: %d rows written to %s" % (write_manifest(), MANIFEST))
         return 0
+    if "--write-row-paths" in argv:
+        write_row_paths()
+        return 0
     if "--check-deps" in argv:
         return check_deps()
+    if "--check-areas" in argv:
+        return check_areas()
+    if "--check-functions" in argv:
+        return check_functions()
+    if "--check-filters" in argv:
+        return check_filters()
+    if "--check-row-paths" in argv:
+        return check_row_paths()
     if "--check" in argv:
-        return check_manifest() | check_needs() | check_robot_rows() | check_labels() | check_deps()
+        return (check_manifest() | check_areas() | check_functions() | check_needs() | check_robot_rows() | check_labels() | check_deps()
+                | check_filters() | check_row_paths())
     if "--robot-features" in argv:
         print("\n".join(robot_features()))
         return 0
     if "--selfbuild" in argv:
         for k in selfbuild(argv[argv.index("--selfbuild") + 1]):
             print(k)
+        return 0
+    if "--isa" in argv:
+        print("\n".join(isa_lines([l.rstrip("\n") for l in sys.stdin if l.strip()])))
         return 0
     if "--needs" in argv:
         keys = [l.rstrip("\n") for l in sys.stdin if l.strip()]
@@ -1623,4 +2107,7 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError, ValueError) as error:
+        sys.exit(f"gate_rows: {error}")

@@ -3,8 +3,7 @@
 //! aarch64 `azos_arch_api`. Asm is `cfg(target_arch = "aarch64")` because the workspace default target is RISC-V.
 
 #![no_std]
-// aarch64-only items have no user on the RISC-V workspace target, and that build denies warnings.
-#![cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+#![cfg_attr(not(target_arch = "aarch64"), allow(dead_code, reason = "aarch64-only items have no user on the RISC-V workspace target, and that build denies warnings"))]
 
 pub use azos_arch_api::{
     Boot, Cpu, HartStartError, InterruptState, Interrupts, Mmu, MmuError,

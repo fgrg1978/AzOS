@@ -1,0 +1,380 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# crates/core/ipc/Kconfig.ipc — IPC, the syscall entry and capabilities
+
+config SRV_CALL_BATCH
+    int "Ring-3 server runtime: calls taken in one turn"
+    range 1 64
+    default 8
+    help
+      A server (userspace/lib/srv) takes at most this many queued calls
+      before it looks at its port again, so a storm of calls cannot starve
+      its interrupts, timers and doorbells. A larger batch raises call
+      throughput per wake and lengthens the latency of the other sources
+      by up to one batch of handler time.
+
+      Cost: none.
+
+config IPC_FASTPATH
+    bool "IPC fast path: a call or reply to a parked peer skips the dispatch"
+    default y
+    help
+      Chain E stage (a), crates/core/syscall/src/fastpath.rs. A fast call
+      (SYS_IPC_CALL) or reply-and-accept (SYS_IPC_REPLY_ACCEPT)
+      whose peer is parked in the matching wait is finished from the trap
+      entry, after the syscall filter, without the syscall table: the call
+      writes its record as already ACCEPTED and leaves its handle in the
+      server's per-task-slot deposit, the reply writes the answer into the
+      record, and either switches straight to the peer it claimed. The
+      peer's resume finds the deposit (or the answer) and skips the accept,
+      the collect retry loop and the endpoint queue. Any precondition that
+      does not hold (a capability moved, a donation needed, calls already
+      queued, the peer not parked, preemption disabled, a kill pending)
+      leaves the call to the ordinary path, unchanged. The
+      fast call records the caller's wait-graph edge as the ordinary call
+      does, and only when it stays lazy (no boost, no chain, no cycle check:
+      no graph lock); a call the graph must act on, and a reply to one, take
+      the ordinary path.
+      Runtime canary `canary=ipc-force-slow` turns it off for one boot.
+      Cost: RAM per task slot (MAX_TASKS: the deposit word and two per-task
+      hit counters). It cuts the instructions of a call and its reply on every
+      ISA (vsbench ipc-roundtrip; the ordinary path is
+      `canary=ipc-force-slow`). The deadline chain (IPC_DEADLINE_CHAIN) leaves
+      this path alone.
+
+config IPC_FASTPATH_RESUME
+    bool "IPC fast path: finish a parked peer's syscall and start it at its exit"
+    depends on IPC_FASTPATH
+    default y
+    help
+      Chain E commit 9, crates/core/syscall/src/fastpath.rs ("Resume
+      points"). A task that blocks in the fast path's hand-off leaves a
+      resume point: its trap frame and its ISA's resume stub. The fast call
+      or reply that claims it next finishes its syscall for it under the
+      endpoint lock, as seL4's fast path does: the request or the answer goes
+      straight into its registers (no deposit, no REPLIED record to collect;
+      a call with a donation still goes through the record), and its saved
+      context is pointed at the stub, which leaves through the syscall exit
+      without returning through the hand-off, the fast path, the dispatch and
+      the trap handler, whether the claim switches to it or queues it on
+      another hart. Any other wake (an ordinary call or reply, a drain, a
+      kill, the scheduler) resumes it where it blocked, as before; so does a
+      claim while syscall tracing is on, Linux signal work is pending or the
+      task has an exec hand-off. Compiled out with `switch-census` and
+      `ipc-census`. Runtime canaries `canary=ipc-resume-off` (no resume point
+      is left) and `canary=ipc-resume-stale` (a task resumed where it blocked
+      is left holding one). Cost: RAM per task slot (MAX_TASKS). It cuts the
+      instructions of a call and its reply (vsbench ipc-roundtrip, on one CPU
+      and with client and server pinned to two harts).
+
+config IPC_RESOLVE_CACHE
+    bool "IPC: per-task cache of the last endpoint a fast call resolved"
+    default y
+    help
+      Chain E commit 5, crates/core/ipc/src/endpoint.rs (resolve_cache).
+      SYS_IPC_CALL (the fast path and the ordinary arm) and
+      SYS_IPC_CALL resolve their endpoint capability through a per-task
+      slot entry: the capability handle, the capability slot word and the
+      endpoint's identity word a full resolution accepted. A call hits when
+      both words are unchanged (so a revoke, a re-grant, a rights change, an
+      endpoint destroyed, reused or served by another task all miss on their
+      own) and containment is off; any miss is the full
+      resolution, with its denial recording. Cleared at task exit and exec.
+      Cost: RAM per task slot (MAX_TASKS).
+
+config IPC_DEADLINE_CHAIN
+    bool "IPC: a call made while serving a call with a deadline is held to that deadline"
+    default y if !MICRO && (PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_SERVER || PRESET_DESKTOP)
+    default y if !MICRO && (PRESET_GENERIC || PRESET_AUTOMOTIVE || PRESET_FIRMWARE || PRESET_GATEWAY || PRESET_MICROVM)
+    default n
+    help
+      crates/core/syscall/src/ipc_deadline.rs (chain), crates/core/ipc/src/ep_queue.rs
+      (ceiling and holding). A task that accepts a call with a deadline works
+      under that call's reply warrant until it answers. A call it makes
+      meanwhile is held to the warrant's ceiling, the deadline the kernel keeps
+      for it: with no deadline it takes the ceiling (and lends the first
+      caller's reservation on to the next server), with a later one it is
+      refused Admission with the ceiling as the counter-offer and a decision
+      record, with an earlier one it keeps its own. A ceiling already past is
+      Deadline. A task that holds several live warrants at once, or none, is
+      treated as the first caller of a chain: its own deadline, as before.
+      An answer given after the ceiling carries MSG_LATE in the descriptor its
+      caller reads and writes one decision record.
+      Off: no ceiling is kept, a call carries only the deadline its caller
+      wrote, and the accept, reply and delegate hooks compile to nothing.
+      Runtime canaries `canary=ipc-chain-canary` (the ceiling is ignored) and
+      `canary=ipc-late-canary` (no answer is late), for one boot.
+      Cost: RAM per task slot (MAX_TASKS: the ceiling and its generation, the
+      warrant a task works under, and the count). On the register-form call
+      path, one load of the task's hold word (a compare and a not-taken branch
+      while it holds no warrant); a call made under a ceiling takes the timed
+      path, as a descriptor call does.
+
+config IPC_CALL_BUDGET_ENFORCE
+    bool "IPC: a server's budget per call bounds the reservation it runs on"
+    depends on IPC_DEADLINE_CHAIN
+    default y
+    help
+      crates/core/sched/src/rt.rs (the dispatch tail and the proxy walk),
+      crates/core/sched-core/src/rt_core.rs (CallMeter). A passive server declares
+      the time one call may spend on a borrowed reservation (donate_budget_us of its
+      topology row; call_budget_us stays the budget admission and placement read) and, while
+      it works on a call with a deadline, runs on its caller's reservation
+      (proxy execution). The scheduler meters each such call: every run of the
+      server on the caller's reservation is added to the call's total, the
+      timer is armed for the sooner of the reservation's budget and the call's,
+      and when the call has used its budget the donation stops: the server runs
+      at its own priority from then on, and what is left of the caller's budget
+      stays with it. The server is told (a notice on its endpoint with code
+      CALL_NOTICE_BUDGET) and one decision record is written (verdict Admit,
+      kind 2). Without it the budget is only admitted against: a server that
+      works longer than it declared spends the caller's whole reservation, and
+      the caller is throttled for it.
+      Runtime canary `canary=ipc-budget-canary` turns it off for one boot.
+      Cost: RAM per task slot (the meter), and a few instructions in the
+      dispatch tail while a proxy runs on a reservation; none for a task
+      without one. No instruction on the register-form call path.
+
+config IPC_LABELS
+    bool "IPC: provenance labels, and the effect gate's meet over them"
+    default y if !HWCLASS_EMBEDDED
+    default n
+    help
+      Innovation B4, crates/core/ipc/src/endpoint.rs (label). Every task has
+      a principal (the kind its SCHED.TOML class declares: system, service,
+      user, agent) and a scope (the label of the data it works on); a message
+      carries its sender's scope with the sender's principal ORed in, on the
+      v2 descriptor and on the register fast path alike. A server works in
+      the scope of the request it accepted, a caller absorbs the label of
+      every answer, and the effect gate holds a reversible effect to the
+      meet (the most restrictive) of the envelopes of the kinds in the label
+      of the task that issues it. A one-shot DECLASSIFY warrant, minted by a
+      task whose principal is user, takes bits off one message.
+      Off: no task has a principal or a scope, a descriptor whose label word
+      is not 0 is refused (-EINVAL), no DECLASSIFY warrant can be minted,
+      the gate holds an effect to nothing but its own record and deadline,
+      and the hooks on the send, accept, reply and fast paths compile to
+      nothing. Not on a small board (HWCLASS_EMBEDDED): its topology has one
+      class per device and no agent, so there is no principal to tell apart.
+      Cost: RAM per task slot (MAX_TASKS: principal and scope), per call
+      record (the label beside the words) and per principal kind, and a few
+      loads and one OR on the send, accept and reply of an IPC.
+
+config IDL_UNSTABLE_OPS
+    bool "IDL: serve the ops an interface marks #[unstable]"
+    default n
+    help
+      An IDL op marked #[unstable] (crates/core/idl: today Infer::attach and
+      Infer::detach, whose command and completion queues no service drives
+      yet) is outside the ABI of its interface's level and numbered from
+      UNSTABLE_OP_BASE. Off, the generated dispatcher and direct stub answer
+      it Unsupported before the implementation runs, and the ML service
+      gives back what the request moved. On, the ML service (MLSRV.ELF) is
+      built with azos_idl's `unstable` feature and dispatches them. For a
+      front that finishes such an op; no preset turns it on.
+      Cost: none either way (a constant branch the compiler folds).
+
+config SYSCALL_LEAN_ENTRY
+    bool "Native syscalls save only what the native ABI preserves"
+    default y
+    help
+      Chain E commit 8. The native syscall ABI (crates/core/abi/src/
+      syscall_nr.rs, "Register contract"): on return from a native syscall
+      ring 3 may rely only on the callee-saved registers, sp/gp/tp (and
+      their per-ISA equivalents), the link register and the call's output
+      registers; every other register is clobbered. With this on, a native
+      task's syscall takes a trap-entry path that does not store the
+      clobbered registers and returns them zeroed: riscv64 t0-t6, a7;
+      aarch64 x10-x17; x86_64 rcx and r11, which `sysret` loads with the
+      return RIP and RFLAGS. A Linux-personality task keeps the full save and restore
+      (riscv64/aarch64 tag its trap frame at its first entry to user mode;
+      the x86_64 Linux ABI clobbers rcx/r11 too), and so does every trap
+      that is not a syscall. Off: every syscall saves and restores the whole
+      register file, as before. The contract, and the clobbers every ring-3
+      stub declares, are the same either way. Instructions, one CPU, vsbench
+      (before -> after, the stubs' clobbers included): syscall-floor riscv64
+      180 -> 168, aarch64 152 -> 146, x86_64 139 -> 127; ipc-roundtrip
+      1,794 -> 1,778, 1,549 -> 1,544, 1,717 -> 1,693.
+
+config IPC_PORT_NOTICES
+    bool "Endpoint no-senders and source-gone notices on event ports"
+    default y
+    help
+      Counts, per endpoint, the send capabilities that exist anywhere (a
+      Cap<Endpoint> with WRITE and without READ), kept exact through every
+      grant, move, revoke, fork copy and the table wipe at a task's exit. A
+      server that binds its endpoint to a port (PORT_BIND, source
+      3) gets PORT_EVENT_NO_SENDERS (code ENOSENDERS) when the count falls
+      to zero. A channel, io_ring, endpoint or IRQ bound to a port that is
+      destroyed, or whose owner dies, reports one PORT_EVENT_SOURCE_GONE
+      (code EREVOKED or EPEERDIED) instead of leaving its waiter waiting.
+
+      n: nothing is counted or reported; PORT_BIND refuses
+      source 3 (an endpoint) with -EINVAL, and a gone source stays bound
+      and silent, as before.
+
+      Cost: RAM per endpoint (IPC_ENDPOINTS) and per task slot (MAX_TASKS); on
+      a capability grant, revoke or move a compare of the slot's kind (an
+      atomic add when it is a send capability); a task exit whose table holds
+      a send capability walks its used slots once. The fast call itself is
+      untouched (a call that moves no capability runs no capability
+      operation).
+
+config CAP_SLOT_EXT
+    bool "Capability slots are 128 bits: badge and rights width"
+    default y
+    help
+      Each capability slot gets a second 64-bit word beside the one every
+      check reads (crates/core/caps/src/cap.rs, CapExt): the badge a server
+      sees on a v2 call through an endpoint capability (ext_of), and a
+      reserved field (eight more rights bits). The parent link and the
+      expiry live in the slot's warrant (WARRANT_DEPTH_MAX). Two words make
+      the slot the 128 bits of a CHERI capability (owner Q9). The v1 fast
+      call never reads the second word.
+
+      n: slots stay one word, every capability reads as unbadged, and
+      minting a badged endpoint capability (CapTable::mint_badged) is
+      refused, so a v2 server cannot tell its clients apart by badge. The
+      kernel-hosted device interfaces name their resource by badge (a pin,
+      an I2C address, a PWM channel, a wheel), so without this a topology
+      row for a device other than resource 0 is not granted.
+
+      Cost: RAM per slot per task slot, as much again as MAX_CAPS_PER_TASK
+      costs; the same on every ISA. A grant pays one more store and a fence; a
+      v2 call one more load and a fence. Turn it off on a board whose RAM
+      cannot carry it and whose servers do not need badges.
+
+config NAMES_LEND_TTL_MS
+    int "Lifetime of a capability the name server lends (ms, 0 = the server's own)"
+    range 0 86400000
+    default 0 if HWCLASS_EMBEDDED
+    default 600000 if HWCLASS_SERVER
+    default 3600000
+    help
+      The name server (NAMESD.ELF) stamps every endpoint it lends with
+      `now + this`: the transfer descriptor's `expiry_ns`, which the kernel
+      turns into the deadline of the borrower's copy in the warrant tree (the
+      earlier of it and the server's own, so a lease never outlives its
+      parent). When it passes, a call through the copy fails as stale and the
+      borrower asks the name server again (azos_names::Renewing). 0 lends
+      with no deadline of its own: the copy lives as long as the server's
+      capability, which a static wiring (EMBEDDED) has no use to shorten.
+
+      A shorter lease bounds how long a revoked or re-routed service stays
+      reachable through an old copy; each renewal is one more name-server
+      call per lease, so a very short one costs a lookup every few calls.
+      Cost: no RAM; one clock read per lookup. The same on every ISA: it is a
+      wall-clock lifetime, not a cycle count.
+
+config DOMAIN_CAP
+    bool "A Cap<Domain> also describes and narrows the child (DOMAIN_INFO, DOMAIN_NARROW)"
+    default y if !MICRO && (PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_SERVER || PRESET_DESKTOP)
+    default y if !MICRO && (PRESET_GENERIC || PRESET_AUTOMOTIVE || PRESET_FIRMWARE || PRESET_GATEWAY || PRESET_MICROVM)
+    default n
+    help
+      Every kernel that spawns mints a handle to the child's Domain
+      (ty::DOMAIN, READ | WRITE) for SYS_SPAWN_EX (SpawnReq major 5) and
+      writes it to SpawnReq::domain_cap before the child runs, and SYS_STOP
+      stops a Domain through it (WRITE): the handle is the authority, the
+      caller's ancestry is not the proof. That part has no option, so a
+      supervisor (compmgr, sh, logind) can always stop what it started. A
+      handle names a Domain by index and generation, so it answers
+      CapStale once the Domain has ended and never names the next one that
+      takes its slot.
+
+      y adds the ops of class 2 of the Domain kind: DOMAIN_INFO describes the
+      Domain and DOMAIN_NARROW lowers its creation limits and its frame page
+      limit, one way, for it and every Domain beneath it. The Domain's death
+      can then be watched too (DOMAIN_DEATH_NOTICE).
+
+      n: those ops answer Unsupported on the handle and PORT_BIND of a Domain
+      refuses; minting and SYS_STOP are unchanged.
+
+      Default per domain: on for robot, industrial, server and desktop, whose
+      supervisors inspect and confine the Domains they start; off for IoT/HMI
+      and wearable, a fixed component set that only starts and stops. The
+      other presets keep it on. Not on AzOS-micro, which has no spawn.
+
+      Cost: the code of the two ops (and of the death notice it allows); no
+      memory per task or per Domain, which the handle and the limits keep
+      either way.
+
+config DOMAIN_DEATH_NOTICE
+    bool "A Domain's end is a port source (PORT_SRC_DOMAIN)"
+    depends on IPC_PORT_NOTICES && DOMAIN_CAP
+    default y
+    help
+      A holder of a Cap<Domain> with READ binds it to an event port
+      (PORT_BIND, source PORT_SRC_DOMAIN) and gets one PORT_EVENT_SOURCE_GONE
+      event, code EPEERDIED, with the Domain's exit code as the event's
+      source_id, when the last member of the Domain ends. A thread's exit is not
+      the Domain's end. The event rides in the binding's own slot of the port's
+      table: it is never dropped for a full queue. Revoking or closing the
+      handle drops the binding with it. The component manager waits on the
+      port instead of polling DOMAIN_WAIT.
+
+      n: PORT_BIND of that source answers -EINVAL and the Domain's last exit
+      posts nothing.
+
+      Cost: one atomic load on the exit of a Domain's last member when nothing
+      is bound; with a binding, one read of the hints of each of the MAX_PORTS
+      ports and one lock hold per port that has a source.
+
+config LAZY_START
+    bool "Lazy start: a row with start = \"lazy\" is started by its first call"
+    depends on INSPECT
+    default y if PRESET_DESKTOP || PRESET_SERVER
+    default n
+    help
+      A best-effort row that says `start = "lazy"` is not started at boot.
+      The component manager keeps it dormant until a call arrives on an
+      endpoint the row serves (the endpoint exists and is unclaimed), then
+      spawns it with the authority of its own row, as for `start = true`.
+      The caller does not park forever: a call to an unclaimed lazy
+      endpoint must be the descriptor-form call and carry a deadline
+      (`MsgDesc::deadline`); without one it is refused as for any unserved
+      endpoint, with nothing woken. With one, the call sleeps until the
+      server claims the endpoint and answers `Deadline` when the deadline
+      passes first; a stop request ends the wait with `Interrupted`.
+      Nothing polls: the first call, or the lend of a capability to the
+      endpoint by the name server, posts one `PORT_EVENT_LAZY` to the port
+      the component manager waits on, and the claim wakes the callers.
+
+      Refused at topology parse, whatever the option: a lazy row with a
+      scheduling profile (a deadline or a reservation), one that serves an
+      interface with a `#[once_only]` op, one that serves no endpoint (nothing could wake it), the component
+      manager itself, a row of Linux class and a row hosted by the kernel.
+      A row that starts on demand cannot promise a start time, an actuation
+      cannot wait for a service to boot, and a caller must be able to give up.
+
+      Needs INSPECT: the component manager reads its plan and the calls that
+      woke a row from the introspection tree.
+
+      Off: `start = "lazy"` is refused at parse (the signed topology and the
+      build disagree, which is a mistake to show, not to read as `true`),
+      and every row starts as its `start` key says.
+
+      Default on for the desktop and server presets: many services there
+      are used rarely or never in a session, and not starting them saves
+      their frames and their boot time. Off for the robot, industrial,
+      automotive, firmware, IoT/HMI, wearable, gateway and microvm presets:
+      a fixed component set must be up and admitted at boot, so that its
+      latency is the same on the first call as on the thousandth.
+
+      Cost: one flag per task row; a branch in the cold unserved-endpoint
+      path of the descriptor-form call and one in the claim of an endpoint.
+      Nothing on a served call. A first call waits for the manager to wake
+      and start the image.
+
+config LAZY_START_WAITERS
+    int "Lazy start: calls that may wait for a dormant row's server at once"
+    depends on LAZY_START
+    range 1 256
+    default 16
+    help
+      A call with a deadline to the endpoint of a dormant lazy row sleeps
+      until the row's server claims the endpoint, the deadline passes or it
+      is stopped; each such call takes one seat here. A call that finds
+      every seat taken is refused as for any unserved endpoint. 16 seats is
+      one page of the kernel's data for a handful of services that start
+      on demand; raise it for a desktop with many clients starting at once.

@@ -1,0 +1,20 @@
+[package]
+name = "lxvdso"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "The Linux personality's vDSO: a one-page shared object exporting __vdso_getrandom (crates/core/linux-vdso), linked position-independent with no relocations and no writable data. The kernel embeds it and maps it into every Linux process (AT_SYSINFO_EHDR)."
+
+[dependencies]
+azos_linux_vdso = { path = ".." }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+codegen-units = 1
+
+# Not a member of the workspace above: the object is built by its own make rule for each ISA.
+[workspace]
+

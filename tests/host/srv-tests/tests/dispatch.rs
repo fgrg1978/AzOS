@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The runtime's dispatch over the kernel's call queues (see the crate doc).
-//! An integration test, so `ep_queue.rs`'s own suite (`tests/host/ipc-fast-tests`)
-//! is not compiled in beside it to race on the same queues.
+//! Dispatch over the kernel call queues. Not compiled beside `tests/host/ipc-fast-tests`, which races on the same queues.
 
 use azos_srv_tests::ep_queue::{self, Collected, NO_DONEE};
 use azos_srv_tests::port_link::{LinkSet, PortLink};
@@ -22,7 +20,6 @@ const CALLS_KEY: u64 = 0xCA11;
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
-/// The stand-in port and the kernel calls the runtime makes.
 #[derive(Default)]
 struct Fake {
     /// Queued events: interrupts.
@@ -35,13 +32,11 @@ struct Fake {
     /// Waits that found nothing and had no deadline: a sleep in the kernel.
     slept: usize,
     accepts: usize,
-    /// The deadline of every wait, in order.
     deadlines: Vec<u64>,
     /// Accepts to refuse (`Fault`) before the next one is served.
     refuse: usize,
     /// Replies to refuse (`-EINVAL`) before the next one is answered.
     refuse_replies: usize,
-    /// What `reply_failed` was told.
     reported: Vec<IpcError>,
 }
 
@@ -138,7 +133,6 @@ struct Echo {
     irqs: Vec<u64>,
     timers: Vec<u64>,
     doorbells: Vec<u64>,
-    /// A doorbell's sleep is announced before every wait.
     announced: usize,
     /// Work left after `idle`: the next wait polls.
     busy: bool,
@@ -174,21 +168,18 @@ impl Handler<Fake> for Echo {
 struct Scene {
     srv: Server<Fake>,
     h: Echo,
-    /// Task slots of this test's callers start here (a slot's call record
-    /// is its own, so tests do not share one).
+    /// Caller task slots start here. Each slot's call record is its own, so tests do not share one.
     base: usize,
     _g: MutexGuard<'static, ()>,
 }
 
 impl Scene {
-    /// A fresh endpoint whose calls are bound to the port.
     fn new(base: usize) -> Self {
         let mut s = Self::unbound(base);
         s.bind();
         s
     }
 
-    /// A fresh endpoint, not bound yet.
     fn unbound(base: usize) -> Self {
         let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         ep_queue::close(EP);
@@ -197,8 +188,7 @@ impl Scene {
         Scene { srv: Server::new(Fake::default()), h: Echo::default(), base, _g: g }
     }
 
-    /// The bind (`PORT_BIND` of `PORT_SRC_CALLS`): a call queued before it is
-    /// signalled by the binder.
+    /// Bind (`PORT_BIND` of `PORT_SRC_CALLS`): a call queued before it is signalled by the binder.
     fn bind(&mut self) {
         if let Ok(LinkSet::Stored { ready: true }) = ep_queue::set_call_link(EP, GEN, SERVER, LINK, PortLink::NONE) {
             self.srv.kernel.calls = true;
@@ -209,8 +199,7 @@ impl Scene {
         (self.base + i, 1000 + (self.base + i) as u32)
     }
 
-    /// Client `i` calls with `w0`; the link it hands back signals the port
-    /// (`fastcall::call`'s `port_signal`).
+    /// Client `i` calls with `w0`. The link it hands back signals the port (`fastcall::call`'s `port_signal`).
     fn call(&mut self, i: usize, w0: u64) -> u64 {
         let (idx, tid) = self.client(i);
         let (h, link) = ep_queue::call_linked(idx, tid, EP, GEN, SERVER, SERVER_IDX, [w0, 0, 0, 0], 0, NO_DONEE)
@@ -228,8 +217,7 @@ impl Scene {
         }
     }
 
-    /// Turn until `done` or `turns` run out (the timeout of a server that
-    /// would sleep for ever).
+    /// Turn until `done` or `turns` run out. That is the timeout when a server would sleep for ever.
     fn turn_until(&mut self, turns: usize, done: impl Fn(&Echo) -> bool) -> bool {
         for _ in 0..turns {
             if done(&self.h) {
@@ -241,8 +229,7 @@ impl Scene {
     }
 }
 
-/// The F14 row on the host: one thread serves a call and an interrupt
-/// that reach one port. **Canary** `port-calls-canary`: the call never
+/// **Canary** `port-calls-canary`: the call never
 /// signals the port, the server sleeps, and the timeout fails the test.
 #[test]
 fn a_call_and_an_irq_on_one_port_are_served_by_one_thread() {
@@ -257,11 +244,8 @@ fn a_call_and_an_irq_on_one_port_are_served_by_one_thread() {
     assert_eq!(s.srv.kernel.slept, 1);
 }
 
-/// A handler fills `words` and `n_words` of the reply and nothing else (the
-/// `ipc-roundtrip-port` server, found hanging its caller): the runtime hands
-/// it a descriptor of the current version, because the kernel refuses any
-/// other (`-EINVAL`) and the caller then waits for ever on a call that was
-/// accepted and never answered. **Canary** `reply-version-canary`: the reply
+/// The runtime supplies the current version. Any other is `-EINVAL`, the call was accepted, and the caller waits for ever.
+/// **Canary** `reply-version-canary`: the reply
 /// starts at version 0, the refusal is not seen by the handler, and the call
 /// has no answer.
 #[test]
@@ -273,9 +257,8 @@ fn a_handler_that_sets_no_version_is_still_answered() {
     assert_eq!(s.answer(0, h), Some(8), "the call was accepted and its reply refused");
 }
 
-/// A reply the kernel refuses leaves its caller waiting, so the runtime counts
-/// it and says so once, however many follow (and trips a debug assertion,
-/// caught here). **Canary** `reply-error-ignored-canary`: nothing is counted or
+/// A refused reply leaves the caller waiting. Count every one, say so once, and the debug assertion is caught here.
+/// **Canary** `reply-error-ignored-canary`: nothing is counted or
 /// said.
 #[test]
 fn a_refused_reply_is_reported() {
@@ -290,8 +273,7 @@ fn a_refused_reply_is_reported() {
     assert_eq!(s.srv.kernel.reported, [IpcError::Invalid], "and the first is reported, once");
 }
 
-/// Calls are served in the order they were queued, all of them on one
-/// event: `MSG_MORE` says one is behind, and no empty accept is paid.
+/// `MSG_MORE` means one call is behind, so the queue drains on one event and no empty accept is paid.
 #[test]
 fn queued_calls_are_served_in_order_without_an_empty_accept() {
     let mut s = Scene::new(20);
@@ -309,7 +291,6 @@ fn queued_calls_are_served_in_order_without_an_empty_accept() {
     assert_eq!(s.answer(5, h), Some(8));
 }
 
-/// Calls queued before the bind are reported by it.
 #[test]
 fn a_call_queued_before_the_bind_is_served() {
     let mut s = Scene::unbound(30);
@@ -320,9 +301,7 @@ fn a_call_queued_before_the_bind_is_served() {
     assert_eq!(s.answer(0, h), Some(6));
 }
 
-/// A storm of calls does not starve a timer, and a storm of interrupts
-/// does not starve the calls: each turn takes one port event and at most
-/// a batch of calls, and the port alternates its two classes.
+/// Each turn takes one port event and at most a batch of calls. The port alternates its two classes.
 #[test]
 fn neither_calls_nor_interrupts_starve_the_other() {
     let mut s = Scene::new(40);
@@ -345,8 +324,7 @@ fn neither_calls_nor_interrupts_starve_the_other() {
     assert!(s.turn_until(60, |e| e.irqs.len() == 50));
 }
 
-/// A call withdrawn between the event and the accept costs one empty
-/// accept, and the server sleeps again instead of blocking in it.
+/// Withdrawn between the event and the accept: one empty accept, then sleep on the port instead of blocking in it.
 #[test]
 fn a_withdrawn_call_leaves_the_server_waiting_on_its_port() {
     let mut s = Scene::new(70);
@@ -361,8 +339,7 @@ fn a_withdrawn_call_leaves_the_server_waiting_on_its_port() {
     assert_eq!(s.h.doorbells, [0xD], "and another source still reaches it");
 }
 
-/// The handler's `idle` runs before every wait; work it leaves makes the
-/// wait a poll.
+/// `idle` runs before every wait. Work it leaves makes the wait a poll.
 #[test]
 fn work_left_by_idle_makes_the_wait_a_poll() {
     let mut s = Scene::new(80);
@@ -374,7 +351,6 @@ fn work_left_by_idle_makes_the_wait_a_poll() {
     assert_eq!(s.h.announced, 2);
 }
 
-/// A backstop deadline from `idle` bounds the wait, unless calls are owed.
 #[test]
 fn a_deadline_from_idle_bounds_the_wait_and_owed_calls_poll() {
     let mut s = Scene::new(90);
@@ -390,8 +366,7 @@ fn a_deadline_from_idle_bounds_the_wait_and_owed_calls_poll() {
     }
 }
 
-/// A server with no source but its calls sleeps in the accept, never on a
-/// port, and still serves its queue in batches with `MSG_MORE`.
+/// With no source but its calls, the server sleeps in the accept, never on a port, and still serves its queue in batches with `MSG_MORE`.
 #[test]
 fn a_calls_only_server_sleeps_in_the_accept() {
     let mut s = Scene::unbound(110);
@@ -412,9 +387,8 @@ fn a_calls_only_server_sleeps_in_the_accept() {
     }
 }
 
-/// A refused accept (a fault writing the descriptor) says nothing of the
-/// queue: the calls stay owed and the next turn polls for them instead of
-/// sleeping. **Canary** `owed-drop-canary`: the refusal clears them, the
+/// A fault writing the descriptor leaves the calls owed, so the next turn polls instead of sleeping.
+/// **Canary** `owed-drop-canary`: the refusal clears them, the
 /// queued call announces nothing more, and the server sleeps.
 #[test]
 fn a_refused_accept_keeps_the_calls_owed() {

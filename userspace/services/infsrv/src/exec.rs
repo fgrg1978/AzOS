@@ -1,69 +1,65 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The backends: the two ways this service runs a GGUF variant in process.
+//! Two ways to run a GGUF variant in process.
 //!
-//! * `cpu-ggml`: `azos_ml::ggml_nano`, whose dot product is the sequential
-//!   loop. On every ISA.
-//! * `rvv`: the same layers (same dequantisers, same loop over the output
-//!   rows) with the dot product taken by the RISC-V vector unit, 16 floats at
-//!   a time at VLEN 128. Only on riscv64, only when the vDSO's hardware
-//!   capability word says the hart implements V
-//!   (`azos_libsys::hwcap::HWCAP_RV_V`: what the CPU has and ring 3 may use),
-//!   and only after the vector dot product has agreed with the sequential one
-//!   on a probe vector ([`Exec::probe`]); a disagreement leaves the service on
-//!   `cpu-ggml` and says so.
+//! `cpu-ggml` is `azos_ml::ggml_nano` with a sequential dot product, on every
+//! ISA. `rvv` keeps the same layers, the same dequantisers, and the same loop
+//! over output rows. The dot product runs on the RISC-V vector unit, 16 floats
+//! at a time at VLEN 128. Only riscv64, only when the vDSO capability word says
+//! the hart implements V (`azos_libsys::hwcap::HWCAP_RV_V`: the CPU has it and
+//! ring 3 may use it), and only after [`Exec::probe`] sees the vector result
+//! match the sequential one. A mismatch stays on `cpu-ggml`, and the startup
+//! line says so.
 //!
-//! Both are one backend of the bundle: a variant says `BACKEND_GGUF`, a file
-//! the CPU runs; which kernel runs it is this machine's business, not the
-//! publisher's, and a vector kernel only makes a run shorter than the signed
-//! worst case. (A machine without it may be slower than the figure the
-//! publisher measured; the overrun is charged back, [`crate::broker`].)
+//! Both are the bundle's `BACKEND_GGUF`: a file the CPU runs. This machine
+//! picks the kernel. The vector kernel only makes a run shorter than the
+//! signed worst case. Without the vector unit a run can be slower than the
+//! publisher measured, and that overrun is charged back ([`crate::broker`]).
 //!
 //! A tensor is `f32`, little-endian, `n * 4` bytes, `n <= MAX_WIDTH`.
 
 use azos_ml::ggml_nano::{gguf_mlp_infer, gguf_mlp_infer_with, MAX_WIDTH};
 use azos_ml::gguf::GgufFile;
 
-/// Elements of the biggest tensor either backend takes.
+/// Largest tensor either backend accepts, in elements.
 pub const MAX_ELEMS: usize = MAX_WIDTH;
 
-/// Which dot product a run uses.
+/// Dot product a run uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kernel {
-    /// The sequential loop (`cpu-ggml`).
+    /// Sequential loop (`cpu-ggml`).
     Scalar,
-    /// The vector unit (`rvv`).
+    /// Vector unit (`rvv`).
     Rvv,
 }
 
-/// The backend a service runs its variants on.
+/// Backend this service runs its variants on.
 #[derive(Clone, Copy, Debug)]
 pub struct Exec {
     kernel: Kernel,
 }
 
-/// Why the vector kernel was not taken, for the start-up line.
+/// Why the vector kernel is on or off. Printed at startup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RvvVerdict {
-    /// Taken.
+    /// Vector kernel selected.
     On,
-    /// This ISA has none.
+    /// This ISA has no vector unit.
     NotThisIsa,
-    /// The hart does not implement V, or ring 3 may not use it.
+    /// The hart lacks V, or ring 3 may not use it.
     NoHardware,
-    /// The vector dot product disagreed with the sequential one: not trusted.
+    /// Vector and sequential results disagreed, so the vector kernel stays off.
     Mismatch,
 }
 
 impl Exec {
-    /// The scalar backend, which every ISA has.
+    /// Scalar backend. Every ISA has one.
     pub const fn scalar() -> Exec {
         Exec { kernel: Kernel::Scalar }
     }
 
-    /// The best backend this hart has. `hart_has_v`: the capability word
-    /// says V (ignored off riscv64). Returns the backend and why the vector
-    /// kernel is on or off.
+    /// Best backend on this hart. `hart_has_v` is the capability word's V bit,
+    /// ignored off riscv64. Also returns why the vector kernel is on or off.
     pub fn probe(hart_has_v: bool) -> (Exec, RvvVerdict) {
         #[cfg(target_arch = "riscv64")]
         {
@@ -82,15 +78,15 @@ impl Exec {
         }
     }
 
-    /// The kernel in use.
+    /// Kernel selected for runs.
     pub const fn kernel(&self) -> Kernel {
         self.kernel
     }
 
-    /// Run the GGUF `blob` on `input`, writing `output`. Both are `f32`
-    /// tensors in little-endian bytes. `false` when the blob is not a
-    /// two-layer MLP of these sizes (it was checked at load, so this is the
-    /// service failing, not the caller).
+    /// Run GGUF `blob` on `input` into `output`. Both are little-endian `f32`
+    /// tensors. `false` when `blob` is not a two-layer MLP of these sizes.
+    /// Load already rejected that shape, so `false` here is the service
+    /// failing, not the caller.
     pub fn run(&self, blob: &[u8], input: &[u8], output: &mut [u8]) -> bool {
         match self.kernel {
             Kernel::Scalar => run_with(dot_seq, blob, input, output),
@@ -102,9 +98,8 @@ impl Exec {
     }
 }
 
-/// The sequential dot product, the `cpu-ggml` kernel (the one
-/// `azos_ml::gguf_mlp_infer` uses, written out so [`run_with`] can take it as
-/// a value).
+/// Sequential dot product for `cpu-ggml`. Same arithmetic as
+/// `azos_ml::gguf_mlp_infer`, written out so [`run_with`] can take it as a value.
 pub fn dot_seq(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let mut acc = 0.0f32;
@@ -114,8 +109,8 @@ pub fn dot_seq(a: &[f32], b: &[f32]) -> f32 {
     acc
 }
 
-/// [`Exec::run`] with the dot product named: how the tests prove the kernel is
-/// the one that is used, and how the vector kernel is plugged in.
+/// [`Exec::run`] with the dot product passed in. Tests use this to show which
+/// kernel ran, and the vector kernel plugs in here.
 pub fn run_with(dot: impl Fn(&[f32], &[f32]) -> f32 + Copy, blob: &[u8], input: &[u8], output: &mut [u8]) -> bool {
     let (n_in, n_out) = (input.len() / 4, output.len() / 4);
     if input.len() % 4 != 0 || output.len() % 4 != 0 || n_in > MAX_ELEMS || n_out > MAX_ELEMS {
@@ -136,11 +131,10 @@ pub fn run_with(dot: impl Fn(&[f32], &[f32]) -> f32 + Copy, blob: &[u8], input: 
     true
 }
 
-/// Whether `blob` is a model this service can run as the bundle says: a
-/// two-layer MLP from `in_bytes` to `out_bytes` of `f32`. Checked once, at
-/// load, by running it on zeros with the sequential kernel (the checks of
-/// `gguf_mlp_infer` are the dimension checks), so a call never meets a model
-/// of the wrong shape.
+/// Whether `blob` is what the bundle claims: a two-layer `f32` MLP from
+/// `in_bytes` to `out_bytes`. Checked once at load, on zeros, with the
+/// sequential kernel. The dimension checks live in `gguf_mlp_infer`, so a
+/// call never meets a model of the wrong shape.
 pub fn fits(blob: &[u8], in_bytes: u32, out_bytes: u32) -> bool {
     let (n_in, n_out) = ((in_bytes / 4) as usize, (out_bytes / 4) as usize);
     if in_bytes % 4 != 0 || out_bytes % 4 != 0 || n_in == 0 || n_out == 0 || n_in > MAX_ELEMS || n_out > MAX_ELEMS {
@@ -153,9 +147,9 @@ pub fn fits(blob: &[u8], in_bytes: u32, out_bytes: u32) -> bool {
 }
 
 // arch-only: the probe of the RISC-V vector kernel; other ISAs have no `Kernel::Rvv` to check
-/// A probe vector whose sums every order of addition gets exactly right (small
-/// integers), long enough for a vector length that is not a multiple of the
-/// register: the vector dot product must give the sequential one's answer.
+/// Probe of 37 small integers. Every addition order is exact, and the length
+/// is not a multiple of the vector register. The vector dot product has to
+/// match the sequential one.
 #[cfg(target_arch = "riscv64")]
 fn agrees(dot: impl Fn(&[f32], &[f32]) -> f32) -> bool {
     let (mut a, mut b) = ([0.0f32; 37], [0.0f32; 37]);
@@ -167,9 +161,8 @@ fn agrees(dot: impl Fn(&[f32], &[f32]) -> f32) -> bool {
 }
 
 // arch-only: the RISC-V vector unit has no counterpart in this program on other ISAs (they run the sequential kernel)
-/// The RISC-V vector dot product. The same instruction sequence the kernel's
-/// own (`arch/riscv/src/fp.rs`, `dot_f32_rvv`) uses, in this
-/// program: LMUL 4, `vfredusum` into element 0 of v16.
+/// RISC-V vector dot product. Same instructions as the kernel's `dot_f32_rvv`
+/// in `arch/riscv/src/fp.rs`: LMUL 4, `vfredusum` into element 0 of v16.
 #[cfg(target_arch = "riscv64")]
 mod rvv {
     use core::arch::asm;

@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `PKG.ELF`: install signed application packages.
-//!
-//! The ring-3 face of the package installer. Its topology row is its whole
-//! authority: a call capability (`WRITE`) on `endpoint.packages`, the endpoint
-//! `PKGD.ELF` serves the `Packages` object on (`userspace/lib/packages`). It
-//! reads the package file it is told to into a memory object and hands the
-//! installer THAT capability and the length; it decides nothing, and prints
-//! what the installer answered.
+//! `PKG.ELF`: install signed application packages. Its authority is a `WRITE` call capability on `endpoint.packages` (`PKGD.ELF`, `userspace/lib/packages`). It reads the named file into a memory object, hands the installer that capability and the length, and prints the answer.
 //!
 //! ```text
 //! pkg admit FILE     would the device take the package in FILE? changes nothing
@@ -19,11 +12,14 @@
 //! pkg list           the staged packages, by id
 //! pkg remove ID      unstage the package whose id is ID (64 hex digits)
 //! ```
-//! Exit 0, 1 when the installer refused, 2 on a usage error, no endpoint or
-//! no such file, 3 when the installer failed.
+//! Exit 0. 1 when the installer refused. 2 on a usage error, no endpoint, or no such file. 3 when the installer failed.
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 use azos_libsys as sys;
 use azos_packages::cli::{self, Fail, Opener};
@@ -38,9 +34,7 @@ impl Transport for Ep {
     }
 }
 
-/// Reads the file into a new memory object. The object's capability goes to
-/// the installer in the call (a MOVE: this program keeps its mapping and no
-/// handle), and the installer releases it.
+/// Reads the file into a new memory object. The call moves that capability to the installer. This program keeps the mapping and no handle. The installer releases it.
 struct Files;
 
 impl Opener for Files {
@@ -59,9 +53,7 @@ impl Opener for Files {
         let va = if obj > 0 { sys::shm_map_typed(obj as u32) } else { -1 };
         let mut ok = va > 0;
         if ok {
-            // SAFETY: the kernel mapped `ceil(len / 4096)` pages at `va`,
-            // read-write, for this task; the slice ends before the call
-            // that hands the object on.
+            // SAFETY: the kernel mapped `ceil(len / 4096)` pages at `va`, read-write, for this task. The slice ends before the call that hands the object on.
             let dst = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, len as usize) };
             let mut at = 0;
             while at < dst.len() {
@@ -85,8 +77,7 @@ impl Opener for Files {
     }
 }
 
-/// Output, written in whole pieces: a line is one `write`, so another task's
-/// output does not land in the middle of it.
+/// Output in whole pieces: a line is one `write`, so another task's output cannot land in the middle of it.
 struct Out {
     b: [u8; 256],
     n: usize,
@@ -116,8 +107,7 @@ impl core::fmt::Write for Out {
     }
 }
 
-/// The `Cap<Endpoint>` this row holds (its only endpoint; the topology
-/// declares which). Ring 3 has no by-name lookup, so scan the pool indexes.
+/// The row's `Cap<Endpoint>` (its only one; the topology says which). Ring 3 has no by-name lookup, so this scans pool indexes.
 fn find_endpoint() -> Option<u32> {
     (0..16u32).find_map(|i| {
         let h = sys::cap_lookup(sys::ty::ENDPOINT.raw(), i);

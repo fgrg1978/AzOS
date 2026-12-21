@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Unsafe core (tools/lint/unsafe_location.py): the only modules that may carry
+# unsafe code, each behind a safe API. MAINTAINERS.tsv glob syntax; every
+# matched file with unsafe must be owned by AREA.
+# glob	area	reason
+crates/core/mm/src/{pt,vmm_walk,vmm_boot}.rs	mm	page-table entries, walks and boot mappings
+crates/core/mm/src/{frame,pmm}.rs	mm	physical frames and the physical window
+crates/core/mm/src/{kheap,slab}.rs	mm	kernel allocators behind GlobalAlloc
+crates/core/mm/src/uaccess.rs	mm	fault-guarded copies across the user boundary
+crates/core/mm/src/text_poke.rs	mm	kernel text patching
+crates/core/mm/src/kasan.rs	mm	shadow memory and the compiler sanitizer hooks

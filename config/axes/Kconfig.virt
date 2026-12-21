@@ -152,7 +152,8 @@ config HYP_ACCEPT_DMA_HOLE
       `iommu-map`, the known Ethernet, USB, SD, SATA and DMA-engine blocks) that
       name no `iommus`, prints the count by kind, and says so on the boot line.
       n: a confidential posture (SECURITY_CONFIDENTIAL) refuses to boot with
-      any. y: it boots, and the line says the hole was accepted. Any other
+      any, and also when the device tree cannot be read (coverage unknown).
+      y: it boots in both cases and the line says so. Any other
       posture prints the line and boots either way. The list names the
       controllers the supported boards carry; a master it does not name is a
       hole this walk cannot see.
@@ -206,10 +207,9 @@ config HV_MAX_VCPUS
       runs, a kernel thread. The built-in row of VMMD.ELF is granted an
       endpoint for each of the first 16 (the most one monitor serves).
 
-      Cost: 32 B of RAM per vCPU on riscv64 and x86_64; on aarch64 also
-      about 3 KiB of static RAM per vCPU (the world-switch block and the
-      virtual interrupt controller's queue, arch/aarch64
-      `ext/hv/vcpu.rs`).
+      The vCPU records use RAM on all three ISAs. On aarch64 the static
+      world-switch blocks and virtual interrupt controller queues also
+      grow with this limit (arch/aarch64 `ext/hv/vcpu.rs`).
 
 config HV_EXAMPLE_GUEST
     bool "Declare an example guest in the built-in topology"
@@ -228,8 +228,9 @@ config HV_EXAMPLE_GUEST
       Without the files the guest is declared and never started. A product
       declares its guests in the signed CAPS.TOML (format 7), not here.
 
-      Cost: 40 B plus 16 B per TOPOLOGY_GUEST_DEVICES of RAM, and the guest's
-      RAM from the free frames when the guest starts.
+      The guest record uses RAM, and device metadata grows with
+      TOPOLOGY_GUEST_DEVICES. The guest takes free frames for its own RAM
+      when it starts.
 
 config HV_EXAMPLE_GUEST_MEM_MIB
     int "RAM of the example guest (MiB)"

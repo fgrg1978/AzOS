@@ -513,7 +513,7 @@ fn descend<M: TableMem>(mem: &mut M, root: usize, levels: usize, va: usize,
 }
 
 /// `leaf_level` 0 is 4 KiB, 1 is 2 MiB, 2 is 1 GiB. `gb` is the 1 GiB capability.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per walk input")]
 pub fn map<M: TableMem>(mem: &mut M, root: usize, levels: usize, va: usize, pa: usize,
                         leaf_level: usize, perms: PagePerms, gb: bool) -> Result<(), WalkError> {
     if va & (level_size(leaf_level.min(MAX_LEAF_LEVEL)) - 1) != 0 {

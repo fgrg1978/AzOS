@@ -11,16 +11,27 @@
 # `-Zbuild-std` (.cargo/config.toml) builds core/alloc from rust-src, so no
 # target has to be installed. RUSTFLAGS is set only when the ISA has baseline
 # flags: an empty one would override riscv64's build.rustflags.
-# CHECK_PRESET picks the gate cell: generic (the default, the image the gate
-# is about), robot (the robot worked example, which links crates/domains/robot/)
-# or microvm (a virtual machine's kernel: no Linux personality and no GUI, so
-# its cell has the QEMU overlay alone).
+# Desktop and server use their own hardware classes. The other gate cells use SBC.
 CHECK_PRESET ?= generic
+CHECK_BASE_PRESET := $(CHECK_PRESET)
+ifeq ($(CHECK_PRESET),pci-selftests)
+CHECK_BASE_PRESET := generic
+CHECK_IOMMU_riscv64 := iommu-riscv
+CHECK_IOMMU_aarch64 := iommu-smmuv3
+CHECK_IOMMU_x86_64 := iommu-vtd,iommu-amdvi
+override CHECK_SELECT += pci,boot-selftests,$(CHECK_IOMMU_$(ARCH))
+endif
 CHECK_OVERLAYS_microvm := qemu
+CHECK_OVERLAYS_server := qemu+linux
 CHECK_OVERLAYS = $(or $(CHECK_OVERLAYS_$(CHECK_PRESET)),qemu+linux+gui)
-CHECK_DEFCONFIG_riscv64 = config/defconfigs/$(CHECK_PRESET)-sbc-riscv64-dev+$(CHECK_OVERLAYS).config
-CHECK_DEFCONFIG_aarch64 = config/defconfigs/$(CHECK_PRESET)-sbc-aarch64-dev+$(CHECK_OVERLAYS).config
-CHECK_DEFCONFIG_x86_64  = config/defconfigs/$(CHECK_PRESET)-sbc-x86_64-dev+$(CHECK_OVERLAYS).config
+ifeq ($(filter desktop server,$(CHECK_PRESET)),)
+CHECK_DEFCONFIG_$(ARCH) ?= config/defconfigs/$(CHECK_BASE_PRESET)-sbc-$(ARCH)-dev+$(CHECK_OVERLAYS).config
+endif
+ifneq ($(CHECK_DEFCONFIG_$(ARCH)),)
+check_seed = cp "$(CHECK_DEFCONFIG_$(ARCH))" "$(CHECK_KCONFIG)"
+else
+check_seed = $(PYTHON) tools/build/gen_defconfigs.py --print "$(CHECK_PRESET)-$(CHECK_PRESET)-$(ARCH)-dev+$(CHECK_OVERLAYS)" > "$(CHECK_KCONFIG)"
+endif
 CHECK_KCONFIG := $(OUT_BUILD)/check-$(ARCH)-$(CHECK_PRESET).config
 # The image table the kernel `include!`s, made only when missing: a type-check
 # never waits for a userspace rebuild (`make` refreshes the table). An order-only
@@ -31,6 +42,10 @@ CHECK_KCONFIG := $(OUT_BUILD)/check-$(ARCH)-$(CHECK_PRESET).config
 CHECK_TABLE_riscv64 := $(IMAGE_HASHES)
 CHECK_TABLE_aarch64 := $(IMAGE_HASHES_AARCH64)
 CHECK_TABLE_x86_64  := $(OUT_BUILD)/image_hashes_x86_64.rs $(THIRDPARTY_HASHES_X86_64)
+# The Linux vDSO object the kernel embeds under PERSONALITY_LINUX (every cell the overlays name has it): made when missing.
+CHECK_VDSO_riscv64 := $(LXVDSO_SO)
+CHECK_VDSO_aarch64 := $(LXVDSO_SO_AARCH64)
+CHECK_VDSO_x86_64  := $(LXVDSO_SO_X86_64)
 
 .PHONY: check
 # CHECK_SELECT is a selection on the cell (`make check CHECK_SELECT=ktest`,
@@ -45,38 +60,57 @@ CHECK_APPEND ?=
 # `make check0 COMPILE_ONLY=1` and `make check-compile` use. Neither emits code.
 CHECK_PROFILE ?= release
 CHECK_PROFILE_FLAG = $(if $(filter release,$(CHECK_PROFILE)),--release,--profile $(CHECK_PROFILE))
-# The target dir of the type-check: one per preset under the output root, or
-# one per ISA and preset under AZOS_SHARED_TARGET (tools/gate/validate_env.sh) so
-# that build-std and the crates.io dependencies are built once for every checkout.
+# The target dir of the type-check: one per preset under the output root, except in the
+# validate profile, where every checkout shares one per ISA and preset
+# (tools/lib/out_dir.py --shared-target; AZOS_SHARED_TARGET=0 turns it off): build-std and
+# the crates.io dependencies are built once, and the units of this checkout's own
+# packages are tagged (`--cfg azos_wt=<id>`), so no two checkouts share a unit (cargo's
+# staleness check compares mtimes and would take another checkout's older artifact for
+# fresh). The tag changes the code, so only a profile that emits none may use it.
 # One per preset because a target dir keeps one run of each build script: the
 # cells (and `make build`) give azos_limits different KCONFIG_CONFIGs, and in one
 # dir each cell reran it and rebuilt every crate above it.
-CHECK_TARGET_DIR ?= $(if $(AZOS_SHARED_TARGET),$(AZOS_SHARED_TARGET)/check-$(ARCH)-$(CHECK_PRESET),$(OUT_TARGET)/check-$(CHECK_PRESET))
-# With a shared target dir the units of this checkout's packages are tagged, so no two checkouts share one.
-CHECK_CARGO_CONFIG = $(if $(and $(AZOS_SHARED_TARGET),$(filter validate,$(CHECK_PROFILE))),-Zprofile-rustflags --config 'profile.validate.rustflags=["--cfg"$(comma)"azos_wt=\"$(AZOS_WT_TAG)\""]' --config 'profile.validate.package."*".rustflags=[]')
-check: | $(filter-out $(wildcard $(CHECK_TABLE_$(ARCH))),$(CHECK_TABLE_$(ARCH)))
-	@test -n "$(CHECK_DEFCONFIG_$(ARCH))" || { echo "[CHECK] unknown ARCH=$(ARCH) (riscv64, aarch64, x86_64)"; exit 1; }
+SHARED_TARGET := $(shell AZOS_SHARED_TARGET='$(AZOS_SHARED_TARGET)' python3 "$(CURDIR)/tools/lib/out_dir.py" --shared-target)
+CHECK_SHARED := $(and $(SHARED_TARGET),$(filter validate,$(CHECK_PROFILE)))
+AZOS_WT_TAG ?= $(notdir $(realpath $(CURDIR)))-$(shell printf %s '$(realpath $(CURDIR))' | shasum | cut -c1-8)
+CHECK_TARGET_DIR ?= $(if $(CHECK_SHARED),$(SHARED_TARGET)/check-$(ARCH)-$(CHECK_PRESET),$(OUT_TARGET)/check-$(CHECK_PRESET))
+CHECK_CARGO_CONFIG = $(if $(CHECK_SHARED),-Zprofile-rustflags --config 'profile.validate.rustflags=["--cfg"$(comma)"azos_wt=\"$(AZOS_WT_TAG)\""]' --config 'profile.validate.package."*".rustflags=[]')
+check: | $(filter-out $(wildcard $(CHECK_TABLE_$(ARCH)) $(CHECK_VDSO_$(ARCH))),$(CHECK_TABLE_$(ARCH)) $(CHECK_VDSO_$(ARCH)))
+	@test -n "$(filter riscv64 aarch64 x86_64,$(ARCH))" || { echo "[CHECK] unknown ARCH=$(ARCH) (riscv64, aarch64, x86_64)"; exit 1; }
 	@mkdir -p $(OUT_BUILD)
-	cp "$(CHECK_DEFCONFIG_$(ARCH))" "$(CHECK_KCONFIG)"
+	$(check_seed)
 	@if [ -n "$(CHECK_APPEND)" ]; then printf '%s\n' "$(CHECK_APPEND)" >> "$(CHECK_KCONFIG)"; fi
 	KCONFIG_CONFIG="$(CHECK_KCONFIG)" $(PYTHON) -m olddefconfig
 	$(call kernel_select,$(CHECK_KCONFIG),$(CHECK_SELECT),$(CHECK_KCONFIG:.config=-sel.config)); \
 	rf="$$(python3 tools/build/kconfig_to_cargo.py --rustflags "$(CHECK_KCONFIG)")"; \
 	if [ -n "$$rf" ]; then export RUSTFLAGS="$$rf"; else unset RUSTFLAGS; fi; \
 	env -u CARGO_BUILD_RUSTFLAGS CARGO_TARGET_DIR="$(CHECK_TARGET_DIR)" KCONFIG_CONFIG="$(CHECK_KCONFIG:.config=-sel.config)" \
-	    $(CARGO) check $(CHECK_PROFILE_FLAG) $(CHECK_CARGO_CONFIG) -p azos_kernel $$args
+	    $(BUILDQ_BIN) $(CARGO) check $(CHECK_PROFILE_FLAG) $(CHECK_CARGO_CONFIG) -p azos_kernel $$args
+
+.PHONY: check-image-id
+check-image-id: $(SYSTEM_KERNEL)
+	$(PYTHON) tools/sign/test_image_id.py
+	$(PYTHON) tools/sign/image_id.py --verify $(KERNEL_ELF)
 
 .PHONY: check-deps
 # The kernel's dependency set for the type-check's cell (`cargo tree`, no
 # build): one package name a line. tools/lint/profile_cut_lint.py reads it.
 check-deps:
-	@test -n "$(CHECK_DEFCONFIG_$(ARCH))" || { echo "[CHECK] unknown ARCH=$(ARCH) (riscv64, aarch64, x86_64)"; exit 1; }
+	@test -n "$(filter riscv64 aarch64 x86_64,$(ARCH))" || { echo "[CHECK] unknown ARCH=$(ARCH) (riscv64, aarch64, x86_64)"; exit 1; }
 	@mkdir -p $(OUT_BUILD)
-	@cp "$(CHECK_DEFCONFIG_$(ARCH))" "$(CHECK_KCONFIG)"
+	@$(check_seed)
 	@KCONFIG_CONFIG="$(CHECK_KCONFIG)" $(PYTHON) -m olddefconfig >/dev/null
 	@$(call kernel_select,$(CHECK_KCONFIG),$(CHECK_SELECT),$(CHECK_KCONFIG:.config=-sel.config)); \
 	env -u CARGO_BUILD_RUSTFLAGS KCONFIG_CONFIG="$(CHECK_KCONFIG:.config=-sel.config)" \
 	    $(CARGO) tree -p azos_kernel $$args -e normal --prefix none --format '{p}'
+
+# The generated files: tools/gate/ci_check.sh, tools/gate/gate_tier.sh and the three generated documents. A branch edits
+# their sources; land.py runs this after it replays a branch and commits what changed.
+regen:
+	@python3 tools/gate/gen_driver.py --write
+	@python3 tools/build/gen_config_index.py
+	@python3 tools/build/gen_feature_matrix.py
+	@python3 tools/build/gen_domain_matrix.py
 
 # ── CI: build all feature combinations (0 errors, 0 warnings). ───────────────
 ci:
@@ -101,19 +135,31 @@ check0-nocompanion:
 # tools/gate/compile_plan.py) and of the host suites it reaches; no lints, no
 # budgets, nothing boots. `make check0 COMPILE_ONLY=1` is the batch form: check0's
 # lints and host suites with the type-checks and the suites' builds in the validate
-# profile. AZOS_SHARED_TARGET=<dir> shares build-std and the dependencies between
-# checkouts (tools/gate/validate_env.sh).
+# profile; the validate type-checks share build-std and the dependencies between
+# checkouts (CHECK_TARGET_DIR above).
 # Both profiles are for validation only: the size budget, vsbench and every
 # measurement row stay on `release`.
 .PHONY: check-compile
 check-compile:
 	@env -u CARGO_TARGET_DIR bash tools/gate/gate_tier.sh compile
 
+# The iteration check of a batch of edits: `cargo check` of the kernel cells and host suites that own
+# the given paths or crate names (tools/gate/check_compile.sh), not queued.
+#   make check-crate CHECK_FOR="kernel/src/sched azos_abi" [CHECK_ISA=aarch64]
+.PHONY: check-crate
+check-crate:
+	@env -u CARGO_TARGET_DIR bash tools/gate/check_compile.sh $(CHECK_FOR) $(CHECK_ISA)
+
 # Every lint of the tree and nothing else, no build (the lint role's one entry
 # point; check0 runs the same list after its per-ISA checks).
 .PHONY: lint
 lint:
 	@env -u CARGO_TARGET_DIR bash tools/gate/gate_tier.sh lints
+
+# Only the lints the branch's paths reach (tools/lint/lint_touched.sh; GATE_BASE, GATE_DRY=1).
+.PHONY: lint-touched
+lint-touched:
+	@env -u CARGO_TARGET_DIR bash tools/lint/lint_touched.sh
 
 # The contract tier: the API surface lint and the contract tests (tools/gate/gate_tier.sh).
 .PHONY: check-contracts
@@ -135,8 +181,14 @@ check-presets:
 check-neverallow:
 	@$(PYTHON) tools/lint/check_neverallow.py
 
+# Every Kconfig help `Cost` figure is computed from tools/lint/kconfig_cost.tsv or
+# listed in tools/lint/kconfig_cost_known.tsv (tools/lint/kconfig_cost.py).
+check-kconfig-cost:
+	@$(PYTHON) tools/lint/kconfig_cost.py --self-test
+	@$(PYTHON) tools/lint/kconfig_cost.py lint
+
 # The two `unsafe` ratchets (tools/lint/unsafe_budget.py, baseline
-# tools/lint/unsafe_budget.tsv): per crate the unsafe count and whether it forbids
+# tools/lint/areas/*/unsafe_budget.tsv): per crate the unsafe count and whether it forbids
 # unsafe code, per kernel crate and in total the share of code lines in files
 # with unsafe. The gate's n0 tier and tools/gate/ci_check.sh run it too.
 .PHONY: unsafe-budget
@@ -144,6 +196,10 @@ unsafe-budget:
 	@$(PYTHON) tools/lint/unsafe_budget.py --self-test
 	@$(PYTHON) tools/lint/unsafe_budget.py
 
+# The size cells are built with KERNEL_LTO_THIN (the release choice) and also run the
+# symbol check (tools/lint/kernel_symbols.py: the asm entries and the context switch
+# survive LTO on every ISA): `make size-check` for riscv64, `make size-check-microvm`
+# for the other two. A link that breaks under thin LTO fails these rows.
 # The size budget (tools/lint/size_budget.py, baseline tools/lint/size_budget.tsv): the
 # .text/.rodata/.data/.bss of the kernel `make build` makes, built from
 # config/defconfigs/robot-sbc-riscv64-dev+qemu+linux+gui.config as shipped (neither the developer's .config nor
@@ -174,6 +230,7 @@ SIZE_MV_OUT     := $(AZOS_OUT)/sel-size-microvm
 $(SIZE_KCONFIG): $(SIZE_DEFCONFIG) FORCE
 	@mkdir -p $(dir $@)
 	@cp $(SIZE_DEFCONFIG) $@.new
+	@echo CONFIG_KERNEL_LTO_THIN=y >> $@.new
 	@KCONFIG_CONFIG=$@.new $(PYTHON) -m olddefconfig >/dev/null
 	@if cmp -s $@.new $@; then rm -f $@.new; else mv $@.new $@; fi
 
@@ -184,11 +241,14 @@ size-kernel: $(SIZE_KCONFIG)
 	env -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS KCONFIG_CONFIG="$(SIZE_KCONFIG)" AZOS_OUT=$(SIZE_OUT) \
 	    $(BUILDQ_BIN) $(CARGO) build --release --target-dir $(SIZE_TARGET_DIR) -p azos_kernel \
 	    $${isa:+--config "$$isa"} $$(python3 tools/build/kconfig_to_cargo.py $(SIZE_KCONFIG))
+	$(EMBED_IMAGE_ID) $(SIZE_ELF)
 	@$(MAKE) --no-print-directory prune
 
 size-check: size-kernel
 	@$(PYTHON) tools/lint/size_budget.py --self-test
 	@$(PYTHON) tools/lint/size_budget.py $(SIZE_LABEL)=$(SIZE_ELF)
+	@$(PYTHON) tools/lint/kernel_symbols.py --self-test
+	@$(PYTHON) tools/lint/kernel_symbols.py riscv64=$(SIZE_ELF)
 
 # The sealed system image (Kconfig SHARED_SYSIMAGE), label riscv64-sysimage:
 # SYSIMG.ELF's .rodata and .text as tools/image/sysimage_system.sh builds the
@@ -209,8 +269,7 @@ size-update: size-kernel
 	@$(PYTHON) tools/lint/size_budget.py --update --reason "$(REASON)" $(SIZE_LABEL)=$(SIZE_ELF)
 
 # The microvm cells' size budget (labels x86_64-microvm and aarch64-microvm in
-# tools/lint/size_budget.tsv): each ISA's kernel as `make x86_64` / `make
-# aarch64` builds it from config/defconfigs/microvm-sbc-<isa>-dev+qemu.config,
+# tools/lint/size_budget.tsv) builds each ISA's kernel from config/defconfigs/microvm-sbc-<isa>-dev+qemu.config,
 # with the image table of that configuration, into target dirs of their own.
 # `make size-update-microvm REASON=".."` moves both lines. Each microvm sub-make has an SDK directory of its
 # own: its ring-3 allocator knobs differ from the generic cell's, and one shared SDK would flip its key.
@@ -224,15 +283,16 @@ size-kernel-microvm:
 	@for isa in x86_64 aarch64; do \
 	    k="$(OUT_BUILD)/size-$$isa-microvm.config"; \
 	    cp "config/defconfigs/microvm-sbc-$$isa-dev+qemu.config" "$$k.new"; \
+	    echo CONFIG_KERNEL_LTO_THIN=y >> "$$k.new"; \
 	    KCONFIG_CONFIG="$$k.new" $(PYTHON) -m olddefconfig >/dev/null; \
 	    if cmp -s "$$k.new" "$$k"; then rm -f "$$k.new"; else mv "$$k.new" "$$k"; fi; \
 	done
-	KCONFIG_CONFIG="$(OUT_BUILD)/size-x86_64-microvm.config" $(MAKE) --no-print-directory AZOS_OUT=$(SIZE_MV_OUT) x86_64 \
+	KCONFIG_CONFIG="$(OUT_BUILD)/size-x86_64-microvm.config" $(MAKE) --no-print-directory AZOS_OUT=$(SIZE_MV_OUT) kernel-x86_64 KERNEL_LTO=THIN \
 	    X86_64_DEFCONFIG=config/defconfigs/microvm-sbc-x86_64-dev+qemu.config \
 	    X86_64_KCONFIG=$(OUT_BUILD)/size-x86_64-microvm.config X86_64_TARGET_DIR=$(SIZE_MV_DIR)/x86_64 \
 	    X86_64_IMG=$(OUT_BUILD)/size-kernel-x86_64-microvm.elf \
 	    SDK_DIR_x86_64=$(AZOS_OUT)/sdk/x86_64-microvm
-	KCONFIG_CONFIG="$(OUT_BUILD)/size-aarch64-microvm.config" $(MAKE) --no-print-directory AZOS_OUT=$(SIZE_MV_OUT) aarch64 \
+	KCONFIG_CONFIG="$(OUT_BUILD)/size-aarch64-microvm.config" $(MAKE) --no-print-directory AZOS_OUT=$(SIZE_MV_OUT) kernel-aarch64 KERNEL_LTO=THIN \
 	    AARCH64_DEFCONFIG=config/defconfigs/microvm-sbc-aarch64-dev+qemu.config \
 	    AARCH64_KCONFIG=$(OUT_BUILD)/size-aarch64-microvm.config AARCH64_USER_KCONFIG=$(OUT_BUILD)/size-aarch64-microvm.config \
 	    AARCH64_KTARGET_ENV='CARGO_TARGET_DIR=$(SIZE_MV_DIR)/aarch64' AARCH64_ELF=$(SIZE_MV_ELF_aarch64) \
@@ -241,6 +301,8 @@ size-kernel-microvm:
 
 size-check-microvm: size-kernel-microvm
 	@$(PYTHON) tools/lint/size_budget.py $(SIZE_MV_LABELS)
+	@$(PYTHON) tools/lint/kernel_symbols.py --self-test
+	@$(PYTHON) tools/lint/kernel_symbols.py x86_64=$(SIZE_MV_ELF_x86_64) aarch64=$(SIZE_MV_ELF_aarch64)
 
 size-update-microvm: size-kernel-microvm
 	@test -n "$(REASON)" || { echo 'make size-update-microvm REASON="why the image moved"'; exit 1; }
@@ -271,6 +333,7 @@ native-kernel-riscv64: $(NATIVE_RV_KCONFIG)
 	env -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS KCONFIG_CONFIG="$(NATIVE_RV_KCONFIG)" AZOS_OUT=$(NATIVE_RV_OUT) \
 	    $(BUILDQ_BIN) $(CARGO) build --release --target-dir $(NATIVE_RV_DIR) -p azos_kernel \
 	    $${isa:+--config "$$isa"} $$(python3 tools/build/kconfig_to_cargo.py $(NATIVE_RV_KCONFIG))
+	$(EMBED_IMAGE_ID) $(NATIVE_RV_ELF)
 	@$(MAKE) --no-print-directory prune
 
 native-not-unix: size-kernel-microvm native-kernel-riscv64 size-kernel
@@ -290,6 +353,19 @@ advisories-update:
 # userspace (abitest) boot, judged by tools/gate/check_fast.py. CI_JOBS ISAs at once.
 check-fast:
 	@env -u CARGO_TARGET_DIR bash tools/gate/check_fast.sh
+
+# One host suite (SUITE= its name or tests/host/<name>) under the gate's configuration (tools/test/host_env.sh), or the Python gate-tool tests.
+.PHONY: host-test
+host-test:
+	@test -n "$$SUITE" || { echo "usage: make host-test SUITE=<suite> (a name under tests/host, or its path) [TEST_ARGS=...]" >&2; exit 2; }
+	@suite=$${SUITE#./}; suite=$${suite#tests/host/}; suite=$${suite%/}; \
+	case "$$suite" in ''|.|..|*/*) echo "host-test: invalid suite $$SUITE" >&2; exit 2 ;; esac; \
+	test -d "tests/host/$$suite" || { echo "host-test: no suite tests/host/$$suite" >&2; exit 2; }; \
+	if [ "$$suite" = gate-tools-tests ]; then \
+	    $(PYTHON) tools/build/gen_userspace_kconfig.py && $(PYTHON) -B -m unittest discover -s "tests/host/$$suite" $(TEST_ARGS); \
+	else \
+	    cd "tests/host/$$suite" && CARGO_TARGET_DIR="$(OUT_TGT)/tests/host/$$suite" bash ../../../tools/test/host_env.sh $(CARGO) test --release $(TEST_ARGS); \
+	fi
 
 # The host-suite reds of REV (default main); OTHER=<rev> lists those new or gone against REV, CELL=tier
 # builds with gate_tier.sh's configuration (tools/test/main_baseline.sh).

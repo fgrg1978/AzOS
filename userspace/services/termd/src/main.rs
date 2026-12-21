@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! One client on `endpoint.term`. The keyboard is the console's only while nobody holds the focus.
-//! Serial bytes are not arbitrated. No call moves an input event: the console wait is also the wait for the ring.
+//! One client on `endpoint.term`. The keyboard stays the console's while nobody holds the focus.
+//! Serial bytes are not arbitrated. No call moves an input event, so waiting on the console also waits for the ring.
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 mod disc;
-// The editor's cursor and history-size accessors are for the host tests.
-#[allow(dead_code)]
+// Cursor and history-size accessors in the editor exist for the host tests.
+#[expect(dead_code, reason = "The editor exposes cursor and history inspection for the host suite")]
 mod edit;
 mod input;
 mod keys;
@@ -26,12 +30,12 @@ use azos_term::MsgDesc;
 use input::Input;
 use service::{Console, Gate, LoginRight, Service};
 
-/// The kernel console for its input owner, and this server's `endpoint.term` (the source of a job's badged right).
+/// Kernel console for its input owner, and this server's `endpoint.term`, where a job's badged right is minted.
 struct Uart {
     term: u32,
 }
 
-/// Rights of the badged copy a job's terminal is lent from: the call right, plus `DUP` and `TRANSFER`.
+/// Rights on the badged copy a job's terminal is lent from: the call right, plus `DUP` and `TRANSFER`.
 const JOB_SOURCE_RIGHTS: u8 = CapPerms::WRITE.union(CapPerms::DELEGATE).bits();
 
 impl Console for Uart {
@@ -48,7 +52,7 @@ impl Console for Uart {
     }
 
     fn refresh(&mut self) {
-        // NUL: the serial line and the text grid take it for nothing. The console's mirror draws the overlay on the write.
+        // NUL is a no-op on the serial line and the text grid. The console mirror draws the overlay because of the write.
         let _ = sys::console_write(sys::STDOUT, &[0]);
     }
 
@@ -58,14 +62,14 @@ impl Console for Uart {
     }
 
     fn revoke_job(&mut self, handle: u32) {
-        // Everything derived from it goes (the job's copy, wherever the shell moved it). The replacement handle is not wanted, and the drop closes it.
+        // Every derived copy goes with it, including the job's copy wherever the shell moved it. The replacement handle is unused, and dropping it closes the cap.
         if let Some(mut h) = sys::Cap::<sys::targets::Endpoint>::from_raw(handle) {
             let _ = sys::caps::revoke(&mut h);
         }
     }
 }
 
-/// Map the memory object the row grants under `key`. Returns `(base, bytes)`.
+/// Map the memory object the row grants under `key`.
 fn map_region(key: u32) -> Option<(usize, usize)> {
     let cap = sys::cap_lookup(sys::ty::SHM.raw(), key);
     if cap < 0 {
@@ -80,10 +84,10 @@ fn map_region(key: u32) -> Option<(usize, usize)> {
     (va > 0).then_some((va as usize, pages * sys::PAGE_SIZE))
 }
 
-/// The input consumer, when the row grants the ring. The screen is optional.
+/// The input consumer, if the row grants the ring. The screen is optional.
 fn open_input() -> Option<Input<SpscRing>> {
     let (ring, len) = map_region(SHM_INPUT_EVENTS)?;
-    // The drop counter is after the ring: a region too short is not ours.
+    // The drop counter sits past the ring. A shorter region is not this one.
     if len < REGION_BYTES {
         return None;
     }
@@ -93,7 +97,7 @@ fn open_input() -> Option<Input<SpscRing>> {
 }
 
 /// Login over the call right on `endpoint.login`. The kernel mints that right only on a gated console (the signed topology enrols a user).
-/// No right: no gate and no question. The shell is the component manager's, and a down login service cannot take the console. No answer, or a right the row grants that this server does not hold (`LoginRight::Missing`), keeps the console locked.
+/// No right means no gate and no question. The shell is the component manager's, and a down login service must not take the console. No answer, or a right the row grants that this server does not hold (`LoginRight::Missing`), leaves the console locked.
 struct LoginGate {
     right: LoginRight,
 }
@@ -106,7 +110,7 @@ impl azos_login::Transport for Ep {
     }
 }
 
-/// Times the first question is asked again while the login service has not reached its accept.
+/// Retries of the first question while login has not reached accept.
 const GATE_TRIES: u32 = 20_000;
 
 impl Gate for LoginGate {
@@ -128,7 +132,7 @@ impl Gate for LoginGate {
     }
 
     fn end(&mut self) -> bool {
-        // Anything but a clear "none left" (including a service that does not answer) is a session that may still run.
+        // Only a clear "none left" finishes the session. Silence, or anything else, means one may still be running.
         let LoginRight::Held(ep) = self.right else { return self.right == LoginRight::NotGranted };
         matches!(LoginClient::new(Ep(ep)).end(), Ok(ended::OK))
     }
@@ -141,7 +145,7 @@ unsafe impl Sync for ServiceCell {}
 static SERVICE: ServiceCell =
     ServiceCell(core::cell::UnsafeCell::new(Service::with_gate(Uart { term: 0 }, LoginGate { right: LoginRight::NotGranted })));
 
-/// `Busy`: another task owns console input.
+/// `Busy`: some other task already owns console input.
 const E_BUSY: isize = -(sys::Status::Busy as isize);
 
 #[sys::main(panic_exit = 70)]
@@ -149,7 +153,7 @@ fn main() -> ! {
     // SAFETY: the one reference, for the life of the program.
     let svc = unsafe { &mut *SERVICE.0.get() };
 
-    // Claim console input now, not at the first read. A zero-timeout wait claims it (the claim is inside any wait with a buffer) and returns at once. A byte already typed is kept.
+    // Claim console input now, not on the first real read. Any wait with a buffer claims it, so a zero timeout claims and returns at once. A byte already typed is kept.
     let mut one = [0u8; 1];
     let n = sys::console_wait(&mut one, 0);
     if n == E_BUSY {
@@ -160,7 +164,7 @@ fn main() -> ! {
         svc.d.push(&one[..n as usize]);
     }
     svc.inp = open_input();
-    // Each right by the endpoint it names, not by its rights or its slot.
+    // Match each right by the endpoint it names, not by its rights or its slot.
     svc.gate.right = LoginRight::of(sys::cap_lookup_endpoint(b"login", CapPerms::WRITE.bits(), CapPerms::READ.bits()));
     let src = sys::cap_lookup_endpoint(b"term", CapPerms::WRITE.union(CapPerms::DUP).bits(), CapPerms::READ.bits());
     svc.con.term = if src > 0 { src as u32 } else { 0 };
@@ -174,7 +178,7 @@ fn main() -> ! {
         );
     }
 
-    // Behind a login nobody is served until a user has logged in.
+    // With a login gate, nobody is served until a user has logged in.
     svc.locked_loop();
     if svc.locked() {
         sys::exit(1);
@@ -183,7 +187,7 @@ fn main() -> ! {
     loop {
         let mut req = MsgDesc::default();
         let Ok(Some(call)) = sys::ipc::accept_msg(&mut req) else {
-            // Nothing arrived (a spurious wake): wait again.
+            // Spurious wake. Nothing arrived.
             sys::yield_now();
             continue;
         };
@@ -192,7 +196,7 @@ fn main() -> ! {
         let _ = sys::ipc::reply_msg(call, &rep);
         if let Some(status) = svc.hung_up {
             if svc.guarded() {
-                // Behind a login the shell's end is the session's: the user is logged out and the console waits for the next one.
+                // With a login gate, the shell exiting ends the session. Log the user out and wait for the next one.
                 if !svc.session_ended() {
                     sys::exit(1);
                 }
@@ -203,10 +207,10 @@ fn main() -> ! {
                 continue;
             }
             // The client is done. Exit with its status, which releases console input.
-            // 0 gives the console back to the kernel's recovery shell. Anything else is a failed session the supervisor restarts.
+            // 0 hands the console back to the kernel's recovery shell. Anything else is a failed session the supervisor restarts.
             sys::exit(status);
         }
-        // The person gave up the prompt the secure-attention key opened.
+        // The person dismissed the prompt the secure-attention key opened.
         if svc.locked() {
             svc.locked_loop();
             if svc.locked() {

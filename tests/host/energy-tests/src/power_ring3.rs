@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The limits the kernel keeps for the ring-3 power service (owner plan,
-//! Energy section 8): per-domain power caps, core parking, the QoS mapping and
-//! the battery report with its reserve, all in `azos_energy::policy`. The
-//! service decides; each setter here is a limit check that refuses what would
-//! break a floor, records the refusal, and leaves the old value in force.
-//!
-//! Wired into the suite by `mod power_ring3;` in `src/lib.rs`.
+//! A setter that would break a floor is refused, the refusal is recorded, and the old value stays (Energy section 8).
 //!
 //! Canaries (`Cargo.toml`): `pl-limit-canary` removes the floors and
 //! structural checks of the three setters and the report's required level,
@@ -15,7 +9,7 @@
 //! tests; `pl-stale-canary` never lets a report go stale and must fail the
 //! `stale_*` tests (and `reserve_a_service_that_died_in_it_*`, which needs the
 //! hold of a died service as well as the reserve);
-//! `pl-record-canary` (the existing one) now also silences these refusals'
+//! `pl-record-canary` silences these refusals'
 //! records, which `a_new_refusal_is_recorded` pins.
 
 use azos_abi::power::*;
@@ -28,10 +22,8 @@ fn opp(f: u32, c: u16, p: u32) -> Opp {
     Opp { freq_khz: f, capacity: c, power_mw: p }
 }
 
-/// Two domains: `little` (CPUs 0 and 1, capacity up to 512, 30 .. 400 mW) and
-/// `big` (CPUs 2 and 3, capacity up to 1024, 100 .. 1800 mW). The default
-/// machine's WCET references put the safety floor at `little`'s top OPP and at
-/// OPP 2 of `big`; [`lax`] puts both at OPP 0.
+/// `little` is CPUs 0 and 1, `big` is CPUs 2 and 3. WCET references put the safety floor at `little`'s top OPP and at OPP 2 of `big`.
+/// [`lax`] puts both at OPP 0.
 fn machine_with(little_wcet_khz: u32, big_wcet_khz: u32) -> EnergyModel {
     let mut little = PerfDomain::new(0b0011);
     for o in [opp(300_000, 100, 30), opp(600_000, 250, 100), opp(1_000_000, 400, 220), opp(1_400_000, 512, 400)] {
@@ -64,12 +56,9 @@ fn fresh() -> Policy {
     Policy::new(Governor::DeadlineFloor)
 }
 
-/// The decision the deadline-floor governor takes for domain `d` of `m`.
 fn decision(m: &EnergyModel, d: usize, util: u32, ppm: u32) -> Decision {
     Governor::DeadlineFloor.target_opp(&m.domains()[d], util, 3, ppm, HEADROOM_PCT).unwrap()
 }
-
-// ── per-domain power cap ────────────────────────────────────────────────────
 
 #[test]
 fn a_power_cap_becomes_the_highest_opp_within_it() {
@@ -77,12 +66,10 @@ fn a_power_cap_becomes_the_highest_opp_within_it() {
     // `big`: 100, 300, 900, 1800 mW. 1000 mW allows OPP 2.
     assert_eq!(p.set_power_cap(&m, 1, 1_000, 0), Ok(()));
     assert_eq!(p.power_cap(1), (1_000, 2));
-    // Exactly an OPP's power allows that OPP.
     assert_eq!(p.set_power_cap(&m, 1, 900, 0), Ok(()));
     assert_eq!(p.power_cap(1), (900, 2));
     assert_eq!(p.set_power_cap(&m, 1, 899, 0), Ok(()));
     assert_eq!(p.power_cap(1), (899, 1), "one mW under OPP 2 allows OPP 1");
-    // The other domain is untouched.
     assert_eq!(p.power_cap(0), (0, NONE_U8));
 }
 
@@ -106,8 +93,7 @@ fn the_power_cap_bounds_the_governor_and_the_floors_win_again() {
     assert_eq!(dec.schedutil, 3);
     assert_eq!(p.clamp(1, dec).opp, 2);
     assert_eq!(p.floor_wins(), 0);
-    // The cap was legal; 70 % of the machine is admitted since. Capacity
-    // needed: OPP 3. The deadline floor beats the cap, and it is counted.
+    // 70% of the machine admitted needs OPP 3. The deadline floor beats the cap, and it is counted.
     let dec = decision(&m, 1, 0, 700_000);
     assert_eq!(dec.deadline, 3);
     assert_eq!(p.clamp(1, dec).opp, 3);
@@ -128,8 +114,7 @@ fn a_power_cap_is_a_ceiling_beside_the_opp_range() {
 #[test]
 fn limits_a_power_cap_below_the_safety_floor_is_refused() {
     let (m, p) = (machine(), fresh());
-    // `big`'s safety floor is OPP 2 (900 mW): 300 mW would cap at OPP 1; and
-    // `little`'s is its top.
+    // `big`'s safety floor is OPP 2 (900 mW). `little`'s is its top.
     assert_eq!(azos_energy::governor::safety_floor_opp(&m.domains()[1]), 2);
     assert_eq!(p.set_power_cap(&m, 1, 300, 0), Err(Refusal::SafetyFloor));
     assert_eq!(p.set_power_cap(&m, 0, 100, 0), Err(Refusal::SafetyFloor));
@@ -156,8 +141,6 @@ fn a_power_cap_below_the_slowest_opp_or_on_nothing_is_refused() {
     assert_eq!(p.set_power_cap(&EnergyModel::NONE, 0, 500, 0), Err(Refusal::NoModel));
     assert_eq!(p.refused(), 3);
 }
-
-// ── core parking ────────────────────────────────────────────────────────────
 
 #[test]
 fn parking_applies_and_unparking_is_always_allowed() {
@@ -190,8 +173,6 @@ fn limits_parking_a_cpu_with_admitted_real_time_work_is_refused() {
     assert_eq!(p.parked(), 0, "a refusal changes nothing");
     assert_eq!(p.set_parked(&m, 0b0100, &ppm), Ok(()), "the other CPU of `big` is free");
 }
-
-// ── the QoS mapping ─────────────────────────────────────────────────────────
 
 const DEFAULT: u32 = 0;
 const LATENCY: u32 = 1;
@@ -232,8 +213,6 @@ fn limits_the_default_and_latency_classes_keep_the_fastest_domain() {
     assert_eq!(p.set_qos_domains(&m, THROUGHPUT, 0b01), Ok(()), "throughput may be exiled");
 }
 
-// ── the battery ─────────────────────────────────────────────────────────────
-
 fn rows() -> [DegradeRow; 3] {
     [
         DegradeRow { level: 1, battery_pct: 30, clear_pct: 35 },
@@ -242,8 +221,7 @@ fn rows() -> [DegradeRow; 3] {
     ]
 }
 
-/// A 10 % reserve and a report older than 1000 ticks is stale (what a build
-/// with the Kconfig defaults hands over, in other units).
+/// A 10% reserve. A report older than 1000 ticks is stale (Kconfig defaults, in other units).
 const RESERVE_PCT: u32 = 10;
 const TIMEOUT: u64 = 1_000;
 const LIMITS: BatteryLimits = BatteryLimits { reserve_pct: RESERVE_PCT as u8, report_timeout_ticks: TIMEOUT };
@@ -323,7 +301,6 @@ fn reserve_is_held_at_and_below_the_floor_and_lifted_above_it() {
 fn reserve_takes_every_domain_to_its_lowest_legal_opp_whatever_the_policy_asked() {
     let m = machine();
     let p = with_rows();
-    // The service asked for the fastest everywhere and a governor that does not govern.
     assert_eq!(p.set_governor(&m, POLICY_GOV_FIXED as u32), Ok(()));
     assert_eq!(p.set_opp_range(&m, 1, 3, 3, 0), Ok(()));
     assert_eq!(p.governor(), Governor::Fixed);
@@ -339,13 +316,10 @@ fn reserve_takes_every_domain_to_its_lowest_legal_opp_whatever_the_policy_asked(
     // And an admitted reservation still wins over the reserve.
     let rt = decision(&m, 1, 0, 700_000);
     assert_eq!(p.clamp(1, rt).opp, 3, "I1 holds in the reserve");
-    // The reserve lifts: the range is back.
     assert_eq!(p.report_battery(60, 0), Ok(Some(LevelChange { soc_pct: 60, from: 3, to: 0 })));
     assert_eq!(p.effective_governor(), Governor::Fixed);
     assert_eq!(p.clamp(1, full).opp, 3);
 }
-
-// ── the words the service reads ─────────────────────────────────────────────
 
 fn word(p: &Policy, m: &EnergyModel, sel: u64) -> Option<u64> {
     p.state_word(m, EnergyMode::Balanced, |_| 255, sel)
@@ -362,7 +336,6 @@ fn the_state_words_describe_the_machine_and_the_new_limits() {
     // OPP 3 of `big`: 1800 mW, capacity 1024.
     assert_eq!(word(&p, &m, POLICY_STATE_OPP_BASE + POLICY_STATE_OPP_STRIDE + 3), Some(1_800 | 1_024 << 32));
     assert_eq!(word(&p, &m, POLICY_STATE_OPP_BASE + 4), None, "`little` has four OPPs");
-    // Power cap, parking, QoS.
     assert_eq!(p.set_power_cap(&m, 1, 1_000, 0), Ok(()));
     assert_eq!(word(&p, &m, POLICY_STATE_POWER_CAP_BASE + 1), Some(1_000));
     assert_eq!(p.set_parked(&m, 0b1000, &[0; 32]), Ok(()));
@@ -404,8 +377,6 @@ fn reserve_follows_the_configured_percent_not_a_constant() {
     assert_eq!(word(&q, &m, POLICY_STATE_BATTERY).unwrap() >> 40, 10);
 }
 
-// ── the age of the report ───────────────────────────────────────────────────
-
 /// An accepted report at `at`, as the scheduler hook follows it.
 fn report_at(p: &Policy, at: u64, soc: u32, level: u32) {
     p.report_battery(soc, level).unwrap();
@@ -439,12 +410,10 @@ fn stale_the_next_accepted_report_ends_the_hold() {
     let (m, p) = (machine(), with_rows());
     report_at(&p, 0, 80, 0);
     assert!(p.check_report_age(TIMEOUT + 1));
-    // The service came back with a pack that is fine: out of the hold.
     report_at(&p, 3 * TIMEOUT, 79, 0);
     assert!(!p.stale() && !p.reserve_active());
     assert!(!p.check_report_age(3 * TIMEOUT + TIMEOUT), "the age restarted");
     assert_eq!(word(&p, &m, POLICY_STATE_BATTERY).unwrap() >> 16 & 1, 0);
-    // And the next silence is a second entry.
     assert!(p.check_report_age(3 * TIMEOUT + TIMEOUT + 1));
     assert_eq!(p.stale_entries(), 2);
 }
@@ -456,7 +425,6 @@ fn reserve_a_service_that_died_in_it_does_not_leave_by_itself_but_can() {
     assert!(p.reserve_active() && !p.stale());
     assert!(p.check_report_age(TIMEOUT + 1));
     assert!(p.reserve_active() && p.stale());
-    // Back from a restart with the pack recharged: the reserve is lifted.
     report_at(&p, 5 * TIMEOUT, 70, 0);
     assert!(!p.reserve_active());
     // Back with the pack still low: the charge holds it, not the age.
@@ -515,11 +483,8 @@ fn stale_shows_in_the_state_and_stats_words() {
     assert_eq!(p.stats_word(0, 0, POLICY_STATS_RESERVE_ENTRIES), Some(0));
 }
 
-// ── records ─────────────────────────────────────────────────────────────────
-
-/// A refusal of each new setter is counted by reason and leaves a record with
-/// the setter's number and the argument as it travels. (The refusals chosen
-/// are structural ones, so this test pins the record and no limit.)
+/// A refusal is counted by reason and recorded with the setter's number and the argument.
+/// Structural refusals, so this pins the record and no limit.
 #[test]
 fn a_new_refusal_is_recorded() {
     let (m, p) = (machine(), with_rows());

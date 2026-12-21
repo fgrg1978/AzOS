@@ -9,10 +9,10 @@ use core::arch::global_asm;
 // `bl _azos_drop_to_el1` from EL2. Preserves LR, ERETs to it at EL1h.
 // Clobbers x10-x12.
 //
-// Feature `hv`: EL2 stays. `VBAR_EL2` is the stub, `SP_EL2` is 0 (the stub
-// tells a host HVC from a guest trap by it), `azos_hv_state` records that
-// EL2 was kept. Every PE that enters at EL2 takes this path. Without `hv`,
-// EL2 is dropped and the stub is not in the image.
+// Feature `hv`: EL2 stays. `VBAR_EL2` points at the stub. `SP_EL2` is 0, which
+// is how the stub tells a host HVC from a guest trap. `azos_hv_state` records
+// that EL2 was kept. Every PE that enters at EL2 takes this path. Without
+// `hv`, EL2 is dropped and the stub is not in the image.
 //
 // Order: VBAR_EL2 and SP_EL2 (hv only); HCR_EL2.RW plus API/APK, other bits
 // 0 (a stale TGE/E2H); CPTR_EL2 = 0x22FF (RES1, FP/SVE/SME not trapped);
@@ -25,9 +25,8 @@ use core::arch::global_asm;
 // (EL1h, DAIF masked; boot.S sets PAN); ELR_EL2 = LR; eret.
 /// `CNTVOFF_EL2` as `_azos_drop_to_el1` leaves it: 0 — and a large nonzero
 /// offset under `cntvoff-canary`, the stand-in for firmware or a hypervisor
-/// that set one. A kernel stamping with the physical count while ring 3's
-/// vDSO reads the virtual one then disagrees with itself by this much,
-/// which the captest sensor-stamp row and the tick row both see.
+/// that set one. A stamp from the physical count then disagrees with the
+/// vDSO's virtual count by this offset.
 #[cfg(target_arch = "aarch64")]
 const CNTVOFF_INIT: u64 = if cfg!(feature = "cntvoff-canary") { 2_000_000 } else { 0 };
 
@@ -252,7 +251,7 @@ _azos_drop_to_el1:
     tcr2en = const crate::mmu::ptwin::HCRX_TCR2EN,
 );
 
-// The immediate above is the top halfword of the constant.
+// `npor_hw` is only the top halfword. Any other bit in the constant would be lost.
 #[cfg(target_arch = "aarch64")]
 const _: () = assert!(crate::mmu::ptwin::HFGXTR_NPOR_EL1 & !(0xFFFF << 48) == 0);
 
@@ -265,8 +264,8 @@ const _: () = assert!(!(cfg!(feature = "hv") && cfg!(feature = "hyp-monitor")));
 #[cfg(target_arch = "aarch64")]
 const _: () = assert!(!(cfg!(all(feature = "hv", target_os = "none")) && !azos_limits::A64_POE_NEVER));
 
-// Nor TCR2_EL1 and the PIR registers, and the split monitor zeroes TCR2_EL1:
-// A64_S1PIE is in neither image (Kconfig: depends on !HV && !HYP_MONITOR).
+// The stub does not save the PIR registers either, and the split monitor
+// zeroes TCR2_EL1. A64_S1PIE is in neither image (Kconfig: depends on !HV && !HYP_MONITOR).
 #[cfg(target_arch = "aarch64")]
 const _: () = assert!(
     !((cfg!(feature = "hv") || cfg!(feature = "hyp-monitor")) && cfg!(target_os = "none") && !azos_limits::A64_S1PIE_NEVER)

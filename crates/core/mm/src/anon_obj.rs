@@ -129,7 +129,7 @@ pub fn free_chunk(root: usize, va: usize) {
 }
 
 fn free_page(root: usize, va: usize) {
-    let _ = pmm::free_page(PhysAddr::new(virt_to_phys(va)));
+    pmm::free_page(PhysAddr::new(virt_to_phys(va)));
     let _ = vmm::table_charge(root, TableCharge::Return);
 }
 

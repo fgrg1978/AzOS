@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Tools of this area: role, TAB, entry, TAB, state, TAB, why (tools/lint/tools_layout.py).
+build	defconfig_menu.py	placed	-
+build	test_preset_prompt.py	placed	-
+gate	asym_dtb.sh	placed	-
+lint	check_presets.py	placed	-
+image	check_board_disk.py	placed	-
+image	gen_board_manifest.py	placed	-
+image	test_board_manifest.py	placed	-
+sign	check_board_keys.py	placed	-
+dev	dev_dfu_recovery.sh	manual	USB DFU recovery of a VF2/K1 held in its boot ROM: needs the board (kept until it)
+dev	dev_uart.py	manual	relays a board's serial console to a person: needs the board (kept until it)
+dev	esp32_bridge/	manual	ESP32 sketch, flashed with the Arduino tools: needs the board (kept until it)
+build	gen_defconfigs.py	incoming	-

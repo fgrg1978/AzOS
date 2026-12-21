@@ -13,6 +13,9 @@ kit-dma-no-zero-canary = []
 # Canary: the block device stays polled (its waiters spin) even
 # where the kernel wires its interrupt line.
 blk-poll-canary = []
+# Host canary (tests/host/drivers-tests): a refused interrupt line is reported as taken, so the
+# caller enables a line the handler does not recognise.
+blk-irq-open-canary = []
 # Gate canary only: virtio-blk credits no stalled guest time, so a command's
 # budget is wall-clock again and a paused guest latches the disk dead; the
 # `blk: guest stop` canary rows must then see the disk disabled.
@@ -35,10 +38,16 @@ iommu-tx-canary = []
 virtio-cap-bounds-canary = []
 # Gate canary only: a virtio-pci queue address is written as one 64-bit access.
 virtio-64-whole-canary = []
+# Host canary: a virtio-pci reset reads as done without status reading back 0.
+virtio-reset-nowait-canary = []
 # Gate canary only: a stuck virtio-snd is not reset before its arena goes back.
 snd-no-reset-canary = []
 # Host canary (tests/host/drivers-tests): an arena map the unit did not confirm answers a plain fault.
 virtio-map-fault-canary = []
+# Host canary (tests/host/drivers-tests): virtio-net TX reclaim walks the device-writable `flags`/`next` again.
+virtio-net-desc-walk-canary = []
+# Host canary (tests/host/drivers-tests): a completed chain is freed by walking the device-writable table again, and its head is not checked.
+virtio-chain-table-walk-canary = []
 # The SoC driver sets, forwarded by the kernel's `starfive` / `spacemit` (Kconfig SOC_STARFIVE, SOC_SPACEMIT).
 starfive = []
 spacemit = []

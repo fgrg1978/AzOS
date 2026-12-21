@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Runtime hooks defined in files of this area (tools/lint/hooks_lint.py).
+arch/api/src/lat.rs	NEW_MAX_HOOK	-	const	latency instrumentation, no contract: a debug probe, not a layer seam
+arch/api/src/lat.rs	set_new_max_hook	kernel/src/main.rs	const	latency instrumentation, no contract: a debug probe, not a layer seam

@@ -1,20 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `signal_retarget_on_thread_detach`: a process-directed
-//! signal pending on a thread that is not its process's leader goes back to
-//! the process when the thread's signal state is detached (its exit; Linux
-//! keeps it in the shared pending set), and a thread-directed one ends with
-//! the thread.
-//!
-//! Deterministic, with no userspace: the ktest's own task is the leader and
-//! blocks the signal, a parked kernel task is the other member (a
-//! `ktest_group` group), so `post` can only land on the member; the test
-//! then calls `signal::detach` on it directly. The userspace row (LXHELLO
-//! `stage_sig_retarget`) cannot reach this path since a futex wait ends with
-//! Interrupted on a deliverable signal (N9): its thread runs the handler first.
-//!
-//! Canary `canary=sig-exit-drop`: `detach` drops the process's signal with
-//! the thread, `not ok`.
+//! Canary `canary=sig-exit-drop`: `detach` drops the process's signal with the thread, `not ok`.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -39,7 +25,7 @@ fn sleep_ms(ms: u64) {
     azos_sched::task_block(azos_sched::WaitReason::Timer(due));
 }
 
-/// Parks until the go (a post wakes its timer wait early; it waits again).
+/// A post wakes the timer wait early, so it waits again.
 fn member(_: usize) {
     MEMBER_TID.store(azos_sched::scheduler::current_task_tid(), Ordering::Release);
     for _ in 0..10_000 {
@@ -68,7 +54,6 @@ fn retarget(lead: u32, t: u32) -> Result<(), &'static str> {
     if sig::pending_of(lead) & bit(SIGUSR1) == 0 {
         return Err("the member's detach dropped the process's pending signal");
     }
-    // A thread-directed signal ends with its thread.
     if !sig::attach(t, 0, 0) {
         return Err("attach refused the member again");
     }
@@ -92,8 +77,7 @@ azos_ktest::ktest_late! {
         crate::ktest::wait("the member task never started", || MEMBER_TID.load(Ordering::Acquire) != 0)?;
         let t = MEMBER_TID.load(Ordering::Acquire);
         let r = retarget(lead, t);
-        // Undone whatever failed: no group and no signal state outlive the
-        // test (a group changes every later lookup of the two slots).
+        // A leftover group changes every later lookup of the two slots.
         sig::detach(t);
         azos_sched::group::ktest_ungroup(lead, t);
         sig::detach(lead);
@@ -103,13 +87,7 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── `rt_sigsuspend` keeps its saved mask per thread ─────────────────────────
-//
-// Two threads suspended at once each get their own mask back. The ktest's task
-// and a kernel task each save a mask; each takes its own once, and a second
-// take finds nothing. Canary `canary=sigsuspend-shared`: the cell is one for
-// every task (the old per-process field), so the first to take gets the
-// other's mask: `not ok`.
+// Canary `canary=sigsuspend-shared`: the cell is one for every task (the old per-process field), so the first to take gets the other's mask: `not ok`.
 
 const MASK_LEAD: u64 = 0x00AA_00AA;
 const MASK_MEMBER: u64 = 0x0055_0055;

@@ -29,7 +29,7 @@ x86_64). A driver written once can be hosted in either place (see
 | One kernel image, `kernel_main` | `kernel/src/main.rs` |
 | Kernel targets | `riscv64imac-unknown-none-elf`, `aarch64-unknown-none-softfloat`, `x86_64-unknown-none` (`mk/vars.mk`) |
 | Ring-3 programs | `userspace/`; Rust `std` targets `*-unknown-azos` in `sdk/targets/` |
-| Second, separate kernel for MMU-less parts | `micro/` (riscv32imac, M-mode, PMP); it compiles the main kernel's scheduling, topology and ABI sources rather than copies |
+| Second, separate kernel for MMU-less parts | `micro/` (riscv32imac, M-mode, PMP); its own deadline, real-time and idle scheduler (`micro/src/sched.rs`) runs on `sc`, `rt_core` and `pi_attr`, shared with the main kernel through `azos_sched_core`, and it links the shared topology and ABI crates rather than copies |
 | Application domains are optional features | `config/axes/Kconfig.use`, `crates/domains/robot/` |
 
 AzOS is a general-purpose kernel with application domains on top. The `robot`
@@ -49,7 +49,7 @@ its own capability table.
 
 - **Handle format.** A handle is a `u32`: a 6-bit type tag (4-bit kind plus
   2-bit class), a 16-bit generation and a 10-bit slot index. A stale handle is
-  refused (`-ECAPSTALE`); a slot past its last generation restarts behind a sweep.
+  refused (`CapStale`); a slot past its last generation restarts behind a sweep.
 - **Kinds.** `CapKind` has nine kinds plus `Null`: `Endpoint`, `MemObj`, `Queue`, `Port`,
   `Domain`, `Node`, `Device`, `Log`, `Thread`.
 - **Rights.** `CapPerms` has six bits: `READ`, `WRITE`, `EXEC`, `DUP`,
@@ -87,8 +87,10 @@ Next: [capabilities.md](capabilities.md), [security.md](security.md).
 
 The native table has 30 calls, numbered densely from 1
 (`crates/core/abi/src/syscall_nr.rs`). Everything else is an op of one generic
-call, `SYS_INVOKE`, selected by the type of the handle it is invoked on. A call
-that merely moves data does not need the kernel at all.
+call, `SYS_INVOKE`, selected by the type of the handle it is invoked on. Data
+that two tasks exchange through a ring or a shared memory object moves with no
+call. Native file data goes through `SYS_INVOKE` ops, one per transfer;
+`libsys` has no wrapper for `NODE_MMAP`.
 
 | Family | Calls |
 |---|---|
@@ -251,7 +253,7 @@ The same kernel crate builds for riscv64, aarch64 and x86_64.
   cannot leave a step out silently; only `pmm_floor` and
   `reserve_firmware_table` have defaults, for the case riscv64 and aarch64 share. Hooks are `#[inline(always)]` on a zero-sized type:
   no `dyn`, no table.
-- **One trap layer.** `kernel/src/trap/` holds the syscall flow, fault policy
+- **One trap layer.** `crates/core/syscall/src/trap/` holds the syscall flow, fault policy
   and interrupt bracket once; each ISA supplies its frame, trap entry asm and
   interrupt controller under `kernel/src/entry/<isa>/`.
 - **One layout.** The three ISAs share a file layout, with ISA-only code under
@@ -262,7 +264,7 @@ The same kernel crate builds for riscv64, aarch64 and x86_64.
   `rax`/`rdi, rsi, rdx, r10, r8, r9` on x86_64).
 
 Source: `arch/api/src/contract.rs`, `arch/facade/src/lib.rs`,
-`kernel/src/boot/early.rs`, `kernel/src/trap/mod.rs`,
+`kernel/src/boot/early.rs`, `crates/core/syscall/src/trap/mod.rs`,
 `crates/core/abi/src/syscall_nr.rs`, `tools/lint/arch_layout_lint.py`.
 Next: [hal.md](hal.md).
 
@@ -281,8 +283,8 @@ What the code does not try to be:
   the kernel delivers no signals; `std` on `*-unknown-azos` maps to handles,
   threads, futexes and the vDSO clock (`sdk/README.md`). The native runtime
   still carries POSIX-shaped conveniences that are being replaced: `libsys`
-  returns errno values, numbers its startup handles 0..=7 and has `dup2`, and
-  `SYS_ALERT` takes a signal number. A task that
+  returns errno values, and relibc keeps the descriptor table with `dup2`
+  (`userspace/lib/relibc-azos/overlay/src/platform/azos/fdtab.rs`). A task that
   needs Linux behaviour gets it from the Linux personality, which uses Linux
   numbers translated by `crates/core/linux-abi` or the ring-3 runtime
   `userspace/lib/linux_rt`. Those numbers are not in the native table.

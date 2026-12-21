@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host test for the handover of the screen: a display server retires the
-//! text console, the console keeps its text but stops drawing, and when the
-//! server lets go the whole grid is drawn again.
-//!
-//! One test: the framebuffer registry and the console are process-wide.
+//! Retiring the console stops drawing; resume redraws the whole grid. The framebuffer registry and the console are process-wide.
 
 use azos_fb::font::{self, CELL_H, CELL_W};
 use azos_fb::pixel::PixelFormat;
@@ -12,7 +8,6 @@ use azos_fb::{console, console_retired, register, resume_console, retire_console
 
 #[test]
 fn retire_keeps_the_text_and_resume_draws_all_of_it() {
-    // No framebuffer yet: nothing to retire, nothing to resume.
     assert!(!retire_console() && !console_retired());
     assert!(!resume_console());
 
@@ -36,12 +31,10 @@ fn retire_keeps_the_text_and_resume_draws_all_of_it() {
     };
     assert!(cell_is(&mem, 0, 0, b'a') && cell_is(&mem, 1, 0, b'b'));
 
-    // The display server claims the screen.
     assert!(retire_console());
     assert!(!retire_console(), "once");
     assert!(console_retired());
 
-    // It draws its own picture; the console's text goes to the grid only.
     let server = 0x00AB_CDEFu32.to_le_bytes();
     for p in mem.chunks_exact_mut(4) {
         p.copy_from_slice(&server);
@@ -51,8 +44,6 @@ fn retire_keeps_the_text_and_resume_draws_all_of_it() {
     console::mirror(b"ef", false);
     assert_eq!(mem, picture, "a retired console draws nothing, interrupt context or not");
 
-    // The server lets go. The next line prints the whole grid, including what
-    // was written while the server held the screen and the server's picture is gone.
     assert!(resume_console());
     assert!(!resume_console(), "once");
     assert!(!console_retired());

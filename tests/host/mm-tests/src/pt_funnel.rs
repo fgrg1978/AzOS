@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A pool word stored directly after the lock faults at stage 2. A word outside the pool sent to the monitor is refused.
 
-use super::pt::{pt_cas, pt_set, pt_store};
+use super::pt::{pt_cas, pt_set, pt_store, pt_update};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 #[test]
@@ -15,6 +15,48 @@ fn the_plain_funnel_is_the_store_and_the_swap() {
     // SAFETY: an aligned, live word.
     unsafe { pt_set(&w as *const AtomicU64 as *mut u64, 13) };
     assert_eq!(w.load(Ordering::Acquire), 13);
+}
+
+const HINT: u64 = 1 << 9;
+const A_BIT: u64 = 1 << 6;
+
+/// The MMU sets accessed between the load and the compare-and-swap.
+/// Canary: `pt_update` giving up after one compare-and-swap leaves the hint set.
+#[test]
+fn update_retries_on_mmu_change() {
+    let w = AtomicU64::new(HINT | 5);
+    let raced = std::cell::Cell::new(false);
+    let replaced = pt_update(
+        &w,
+        |x| x & HINT != 0,
+        |x| {
+            if !raced.replace(true) {
+                w.fetch_or(A_BIT, Ordering::AcqRel);
+            }
+            x & !HINT
+        },
+    );
+    assert_eq!(replaced, Some(HINT | 5 | A_BIT), "the word replaced is the one found after the race");
+    assert_eq!(w.load(Ordering::Acquire), 5 | A_BIT, "the hint is gone and the MMU's bit stays");
+}
+
+#[test]
+fn update_stops_when_unwanted() {
+    let w = AtomicU64::new(HINT | 5);
+    let raced = std::cell::Cell::new(false);
+    let replaced = pt_update(
+        &w,
+        |x| x & HINT != 0,
+        |x| {
+            if !raced.replace(true) {
+                w.store(7, Ordering::Release);
+            }
+            x | 1 << 20
+        },
+    );
+    assert_eq!(replaced, None);
+    assert_eq!(w.load(Ordering::Acquire), 7, "another writer's word is left as it is");
+    assert_eq!(pt_update(&AtomicU64::new(3), |x| x & HINT != 0, |x| x), None);
 }
 
 #[cfg(feature = "pt-pool")]
@@ -103,15 +145,15 @@ mod pool {
         assert_eq!(ptpool::take(0).unwrap(), spare);
 
         // A page of the pool never reaches the page allocator.
-        assert_eq!(crate::pmm::free_page(root), Err(azos_common::error::KernelError::PermissionDenied));
+        assert_eq!(crate::pmm::try_free_page(root), Err(azos_common::error::KernelError::PermissionDenied));
 
         // Nor does a run or a block that overlaps it, from any side.
         let pfn = crate::frame::Pfn::from_phys(base);
-        assert_eq!(crate::pmm::free(pfn, 0), Err(azos_common::error::KernelError::PermissionDenied));
-        assert_eq!(crate::pmm::free(pfn, 3), Err(azos_common::error::KernelError::PermissionDenied));
-        assert_eq!(crate::pmm::free_run(crate::addr::PhysAddr::new(base), 1), Err(azos_common::error::KernelError::PermissionDenied));
-        assert_eq!(crate::pmm::free_run(crate::addr::PhysAddr::new(base - 4 * PAGE_SIZE), 5), Err(azos_common::error::KernelError::PermissionDenied));
-        assert_eq!(crate::pmm::free_run(crate::addr::PhysAddr::new(base + (ptpool::MAX_PAGES - 1) * PAGE_SIZE), 4), Err(azos_common::error::KernelError::PermissionDenied));
+        assert_eq!(crate::pmm::try_free(pfn, 0), Err(azos_common::error::KernelError::PermissionDenied));
+        assert_eq!(crate::pmm::try_free(pfn, 3), Err(azos_common::error::KernelError::PermissionDenied));
+        assert_eq!(crate::pmm::try_free_run(crate::addr::PhysAddr::new(base), 1), Err(azos_common::error::KernelError::PermissionDenied));
+        assert_eq!(crate::pmm::try_free_run(crate::addr::PhysAddr::new(base - 4 * PAGE_SIZE), 5), Err(azos_common::error::KernelError::PermissionDenied));
+        assert_eq!(crate::pmm::try_free_run(crate::addr::PhysAddr::new(base + (ptpool::MAX_PAGES - 1) * PAGE_SIZE), 4), Err(azos_common::error::KernelError::PermissionDenied));
         assert!(!ptpool::overlaps(base + ptpool::MAX_PAGES * PAGE_SIZE, PAGE_SIZE) && !ptpool::overlaps(base - PAGE_SIZE, PAGE_SIZE));
 
         // The pool is finite.

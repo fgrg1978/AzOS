@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The monitor's end of the trap and completion rings ([`crate::trapwire`]).
-//!
-//! [`RawPage`] produces traps and consumes completions. [`Mailbox`] delivers
-//! each completion to its vCPU: one ring serves every vCPU of a VM. Indexes
-//! and records are untrusted. A completion is taken only when the producer's
-//! index is within [`crate::trapwire::TRAPS`] of the consumer's; one for a
-//! vCPU that is not waiting is dropped.
+//! Indexes and records are untrusted. One ring serves every vCPU of a VM.
+//! A completion is taken only when the producer's index is within [`crate::trapwire::TRAPS`] of the consumer's.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -15,13 +10,10 @@ use crate::trapwire::{
     TRAP_TAIL,
 };
 
-/// Trap sequence number: `counter << 8 | vcpu`. [`Mailbox`] finds the waiter
-/// from the low byte.
 pub const fn seq_of(counter: u32, vcpu: u8) -> u32 {
     counter << 8 | vcpu as u32
 }
 
-/// The vCPU a sequence number belongs to.
 pub const fn seq_vcpu(seq: u32) -> u8 {
     seq as u8
 }
@@ -30,7 +22,6 @@ pub const fn seq_vcpu(seq: u32) -> u8 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Full;
 
-/// The shared page, as the monitor reads and writes it.
 pub struct RawPage {
     page: *mut u8,
 }
@@ -48,12 +39,11 @@ impl RawPage {
         unsafe { &*(self.page.add(off) as *const AtomicU32) }
     }
 
-    /// Post a trap. [`Full`] when [`TRAPS`] are waiting.
+    /// [`Full`] while [`TRAPS`] are still waiting.
     pub fn post_trap(&mut self, t: &Trap) -> Result<(), Full> {
         let tail = self.word(TRAP_TAIL).load(Ordering::Relaxed);
         let head = self.word(TRAP_HEAD).load(Ordering::Acquire);
-        // A consumer index past the producer's is wrong; the ring is then
-        // treated as full rather than overwritten.
+        // A consumer index ahead of the producer is corrupt. Treat the ring as full instead of overwriting a slot.
         if tail.wrapping_sub(head) >= TRAPS {
             return Err(Full);
         }
@@ -66,7 +56,6 @@ impl RawPage {
         Ok(())
     }
 
-    /// Take the oldest completion.
     pub fn take_completion(&mut self) -> Option<Completion> {
         let head = self.word(CPL_HEAD).load(Ordering::Relaxed);
         let tail = self.word(CPL_TAIL).load(Ordering::Acquire);
@@ -86,14 +75,11 @@ impl RawPage {
     pub const BYTES: usize = PAGE_BYTES;
 }
 
-/// Completions not yet collected, one slot per pool vCPU (at most one trap
-/// in flight). A VM's vCPU `k` is slot `first_vcpu + k`.
+/// One slot per pool vCPU, and at most one trap in flight. vCPU `k` of a VM is slot `first_vcpu + k`.
 #[derive(Clone, Copy, Debug)]
 pub struct Mailbox {
     slots: [Option<Completion>; crate::vm::MAX_VCPUS],
-    /// Traps numbered so far, per vCPU: the counter in the next sequence number.
     counters: [u32; crate::vm::MAX_VCPUS],
-    /// Traps posted and not yet answered, per vCPU: the sequence number.
     waiting: [Option<u32>; crate::vm::MAX_VCPUS],
 }
 
@@ -102,9 +88,7 @@ impl Mailbox {
         Mailbox { slots: [None; crate::vm::MAX_VCPUS], counters: [0; crate::vm::MAX_VCPUS], waiting: [None; crate::vm::MAX_VCPUS] }
     }
 
-    /// Next trap sequence for vCPU `vcpu` of the VM whose slots start at `base`.
-    /// The counter survives stop and start and restarts only in [`Mailbox::reset`],
-    /// so a late answer from an earlier run matches no wait of this one.
+    /// Survives stop and start. Only [`Mailbox::reset`] restarts it, so a late answer from an older run matches no wait here.
     pub fn next_seq(&mut self, base: usize, vcpu: u8) -> u32 {
         match self.counters.get_mut(base + vcpu as usize) {
             Some(c) => {
@@ -115,7 +99,6 @@ impl Mailbox {
         }
     }
 
-    /// vCPU `k` has posted trap `seq` and now waits for its answer.
     pub fn expect(&mut self, k: usize, seq: u32) {
         if let Some(w) = self.waiting.get_mut(k) {
             *w = Some(seq);
@@ -125,10 +108,7 @@ impl Mailbox {
         }
     }
 
-    /// Move completions for the VM at slot `base` (`vcpus` of them) onto the
-    /// waiter. A completion whose sequence is not the one that vCPU waits for
-    /// is dropped, and so is one whose vCPU byte is past this VM: `base + byte`
-    /// would land in the next VM's slot.
+    /// Drop a completion for some other sequence. A vCPU byte past this VM would index the next VM's slot, so drop that too.
     pub fn fill(&mut self, page: &mut RawPage, base: usize, vcpus: usize) {
         while let Some(c) = page.take_completion() {
             let v = seq_vcpu(c.seq) as usize;
@@ -142,14 +122,13 @@ impl Mailbox {
         }
     }
 
-    /// vCPU `k`'s answer, if it is here; the vCPU then waits for nothing.
     pub fn take(&mut self, k: usize) -> Option<Completion> {
         let c = self.slots.get_mut(k)?.take()?;
         self.waiting[k] = None;
         Some(c)
     }
 
-    /// Forget slot `k` entirely: nothing it waited for, no numbering.
+    /// Drop the wait and the sequence numbering for slot `k`.
     pub fn reset(&mut self, k: usize) {
         self.forget(k);
         if let Some(c) = self.counters.get_mut(k) {
@@ -157,7 +136,7 @@ impl Mailbox {
         }
     }
 
-    /// Forget a vCPU that stopped while it waited.
+    /// It stopped mid-wait. Leave the sequence counter alone.
     pub fn forget(&mut self, k: usize) {
         if let Some(w) = self.waiting.get_mut(k) {
             *w = None;

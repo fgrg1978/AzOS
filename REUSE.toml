@@ -54,3 +54,1542 @@ path = ["tests/host/dtb-tests/fixtures/rpi5-bcm2712.dts", "tests/host/dtb-tests/
 precedence = "override"
 SPDX-FileCopyrightText = "The Linux kernel device-tree authors (bcm2712 .dts/.dtsi)"
 SPDX-License-Identifier = "GPL-2.0-only"
+
+# BEGIN third-party packages (tools/lint/spdx_headers.py writes this block)
+
+[[annotations]]
+path = "third_party/patches/grep/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Andrew Gallant", "2026 Fernando Rodriguez (AzOS changes)"]
+SPDX-License-Identifier = "Unlicense OR MIT"
+
+[[annotations]]
+path = "third_party/patches/rustls-rustcrypto/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers", "2026 Fernando Rodriguez (AzOS changes)"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/ports/fd-find/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["David Peter", "2026 Fernando Rodriguez (AzOS changes)"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/ports/kibi/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Ilaï Deutel", "2026 Fernando Rodriguez (AzOS changes)"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/ports/ripgrep/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Andrew Gallant", "2026 Fernando Rodriguez (AzOS changes)"]
+SPDX-License-Identifier = "Unlicense OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/addr2line/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The addr2line authors"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/adler2/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Jonas Schievink", "oyvindln"]
+SPDX-License-Identifier = "0BSD OR MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/aead/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/aes/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/aes-gcm/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/aho-corasick/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Andrew Gallant"]
+SPDX-License-Identifier = "Unlicense OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/anstream/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The anstream authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/anstyle/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The anstyle authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/anstyle-parse/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The anstyle-parse authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/anstyle-query/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The anstyle-query authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/anstyle-wincon/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The anstyle-wincon authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/anyhow/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["David Tolnay"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/argmax/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["David Peter"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/autocfg/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Josh Stone"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/base16ct/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/base64ct/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/bitflags/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Rust Project Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/bitflags-1.3.2/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Rust Project Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/block-buffer/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/block2/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Mads Marquart"]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "third_party/vendor/bstr/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Andrew Gallant"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/bumpalo/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Nick Fitzgerald"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/bytes/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Carl Lerche", "Sean McArthur"]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "third_party/vendor/cc/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The cc authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/cc-1.2.0/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Alex Crichton"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/cfg-if/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Alex Crichton"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/cfg-if-1.0.4/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Alex Crichton"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/cfg_aliases/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Zicklag"]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "third_party/vendor/chacha20/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/chacha20-0.9.1/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/chacha20poly1305/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/cipher/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/clap/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The clap authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/clap_builder/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The clap_builder authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/clap_derive/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The clap_derive authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/clap_lex/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The clap_lex authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/colorchoice/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The colorchoice authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/const-oid/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/core_detect/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Thom Chiovoloni"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/cpufeatures/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/cpufeatures-0.2.17/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/crossbeam-channel/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The crossbeam-channel authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/crossbeam-deque/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The crossbeam-deque authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/crossbeam-epoch/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The crossbeam-epoch authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/crossbeam-utils/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The crossbeam-utils authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/crypto-bigint/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/crypto-common/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/ctr/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/ctrlc/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Antti Keränen"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/curve25519-dalek/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Isis Lovecruft", "Henry de Valence"]
+SPDX-License-Identifier = "BSD-3-Clause"
+
+[[annotations]]
+path = "third_party/vendor/curve25519-dalek-derive/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The curve25519-dalek-derive authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/der/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/digest/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/dispatch2/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Mads Marquart", "Mary"]
+SPDX-License-Identifier = "Zlib OR Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/dlmalloc/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Alex Crichton"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/ecdsa/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/ed25519/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/ed25519-dalek/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["isis lovecruft", "Tony Arcieri", "Michael Rosenberg"]
+SPDX-License-Identifier = "BSD-3-Clause"
+
+[[annotations]]
+path = "third_party/vendor/elliptic-curve/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/encoding_rs/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Henri Sivonen"]
+SPDX-License-Identifier = "(Apache-2.0 OR MIT) AND BSD-3-Clause"
+
+[[annotations]]
+path = "third_party/vendor/encoding_rs_io/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Andrew Gallant"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/errno/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Chris Wong", "Dan Gohman"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/etcetera/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The etcetera authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/faccess/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Thomas Hurst"]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "third_party/vendor/ff/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Sean Bowe", "Jack Grigg"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/fiat-crypto/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Fiat Crypto library authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0 OR BSD-1-Clause"
+
+[[annotations]]
+path = "third_party/vendor/find-msvc-tools/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The find-msvc-tools authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/foldhash/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Orson Peters"]
+SPDX-License-Identifier = "Zlib"
+
+[[annotations]]
+path = "third_party/vendor/fortanix-sgx-abi/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Fortanix, Inc."]
+SPDX-License-Identifier = "MPL-2.0"
+
+[[annotations]]
+path = "third_party/vendor/futures-core/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The futures-core authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/futures-task/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The futures-task authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/futures-util/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The futures-util authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/generic-array/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Bartłomiej Kamiński", "Aaron Trent"]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "third_party/vendor/getopts/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Rust Project Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/getrandom/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Rand Project Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/getrandom-0.2.17/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Rand Project Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/ghash/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/gimli/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The gimli authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/globset/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Andrew Gallant"]
+SPDX-License-Identifier = "Unlicense OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/grep-cli/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Andrew Gallant"]
+SPDX-License-Identifier = "Unlicense OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/grep-matcher/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Andrew Gallant"]
+SPDX-License-Identifier = "Unlicense OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/grep-printer/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Andrew Gallant"]
+SPDX-License-Identifier = "Unlicense OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/grep-regex/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Andrew Gallant"]
+SPDX-License-Identifier = "Unlicense OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/grep-searcher/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Andrew Gallant"]
+SPDX-License-Identifier = "Unlicense OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/group/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Sean Bowe", "Jack Grigg"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/hashbrown/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Amanieu d'Antras"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/heck/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The heck authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/hermit-abi/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Stefan Lankes"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/hkdf/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/hmac/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/ignore/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Andrew Gallant"]
+SPDX-License-Identifier = "Unlicense OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/inout/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/is_terminal_polyfill/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The is_terminal_polyfill authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/itoa/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["David Tolnay"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/jiff/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Andrew Gallant"]
+SPDX-License-Identifier = "Unlicense OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/jiff-core/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Andrew Gallant"]
+SPDX-License-Identifier = "Unlicense OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/jiff-static/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Andrew Gallant"]
+SPDX-License-Identifier = "Unlicense OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/jiff-tzdb/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Andrew Gallant"]
+SPDX-License-Identifier = "Unlicense OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/jiff-tzdb-platform/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Andrew Gallant"]
+SPDX-License-Identifier = "Unlicense OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/js-sys/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The wasm-bindgen Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/lazy_static/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Marvin Löbel"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/lexopt/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Jan Verbeek"]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "third_party/vendor/libc/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The libc authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/libc-0.2.178/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Rust Project Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/libm/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Alex Crichton", "Amanieu d'Antras", "Jorge Aparicio", "Trevor Gross"]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "third_party/vendor/linux-raw-sys/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Dan Gohman"]
+SPDX-License-Identifier = "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/log/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Rust Project Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/lru-slab/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Benjamin Saunders"]
+SPDX-License-Identifier = "MIT OR Apache-2.0 OR Zlib"
+
+[[annotations]]
+path = "third_party/vendor/lscolors/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["David Peter"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/memchr/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Andrew Gallant", "bluss"]
+SPDX-License-Identifier = "Unlicense OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/memchr-2.7.6/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Andrew Gallant", "bluss"]
+SPDX-License-Identifier = "Unlicense OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/memmap2/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Dan Burkert", "Yevhenii Reizner", "The Contributors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/miniz_oxide/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Frommi", "oyvindln", "Rich Geldreich richgel99@gmail.com"]
+SPDX-License-Identifier = "MIT OR Zlib OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/moto-rt/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Motor OS Project Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/multiversion_no_op/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Henri Sivonen"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/nix/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The nix authors"]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "third_party/vendor/nix-0.30.1/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The nix-rust Project Developers"]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "third_party/vendor/normpath/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["dylni"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/nu-ansi-term/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["ogham@bsago.me", "Ryan Scheel (Havvy)", "Josh Triplett", "The Nushell Project Developers"]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "third_party/vendor/num-bigint-dig/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["dignifiedquire", "The Rust Project Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/num-integer/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Rust Project Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/num-iter/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Rust Project Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/num-traits/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Rust Project Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/objc2/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Mads Marquart"]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "third_party/vendor/objc2-encode/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Mads Marquart"]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "third_party/vendor/object/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The object authors"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/once_cell/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Aleksey Kladov"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/once_cell_polyfill/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The once_cell_polyfill authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/opaque-debug/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/p256/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/p384/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers", "Frank Denis"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/paste/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["David Tolnay"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/pem-rfc7468/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/pin-project-lite/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The pin-project-lite authors"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/pkcs1/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/pkcs5/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/pkcs8/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/poly1305/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/polyval/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/portable-atomic/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The portable-atomic authors"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/portable-atomic-util/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The portable-atomic-util authors"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/ppv-lite86/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The CryptoCorrosion Contributors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/primeorder/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/proc-macro2/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["David Tolnay", "Alex Crichton"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/quinn-proto/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The quinn-proto authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/quote/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["David Tolnay"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/r-efi/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The r-efi authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0 OR LGPL-2.1-or-later"
+
+[[annotations]]
+path = "third_party/vendor/r-efi-5.3.0/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The r-efi authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0 OR LGPL-2.1-or-later"
+
+[[annotations]]
+path = "third_party/vendor/r-efi-alloc/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The r-efi-alloc authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0 OR LGPL-2.1-or-later"
+
+[[annotations]]
+path = "third_party/vendor/rand/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Rand Project Developers", "The Rust Project Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/rand-0.8.8/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Rand Project Developers", "The Rust Project Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/rand-0.9.2/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Rand Project Developers", "The Rust Project Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/rand_chacha/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Rand Project Developers", "The Rust Project Developers", "The CryptoCorrosion Contributors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/rand_core/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Rand Project Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/rand_core-0.6.4/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Rand Project Developers", "The Rust Project Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/rand_core-0.9.3/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Rand Project Developers", "The Rust Project Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/rand_pcg/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Rand Project Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/rand_xorshift/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Rand Project Developers", "The Rust Project Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/regex/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Rust Project Developers", "Andrew Gallant"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/regex-automata/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Rust Project Developers", "Andrew Gallant"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/regex-syntax/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Rust Project Developers", "Andrew Gallant"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/rfc6979/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/ring/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The ring authors"]
+SPDX-License-Identifier = "Apache-2.0 AND ISC"
+
+[[annotations]]
+path = "third_party/vendor/rsa/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers", "dignifiedquire"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/rustc-demangle/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Alex Crichton"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/rustc-hash/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Rust Project Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/rustc-literal-escaper/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The rustc-literal-escaper authors"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/rustc_version/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The rustc_version authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/rustix/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Dan Gohman", "Jakub Konka"]
+SPDX-License-Identifier = "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/rustls/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The rustls authors"]
+SPDX-License-Identifier = "Apache-2.0 OR ISC OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/rustls-pki-types/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The rustls-pki-types authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/rustls-webpki/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The rustls-webpki authors"]
+SPDX-License-Identifier = "ISC"
+
+[[annotations]]
+path = "third_party/vendor/rustversion/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["David Tolnay"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/same-file/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Andrew Gallant"]
+SPDX-License-Identifier = "Unlicense OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/scopeguard/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["bluss"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/sec1/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/semver/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["David Tolnay"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/serde/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Erick Tryzelaar", "David Tolnay"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/serde_core/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Erick Tryzelaar", "David Tolnay"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/serde_derive/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Erick Tryzelaar", "David Tolnay"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/serde_json/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The serde_json authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/sha2/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/shlex/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["comex", "Fenhl", "Adrian Taylor", "Alex Touchet", "Daniel Parks", "Garrett Berg"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/shlex-1.3.0/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["comex", "Fenhl", "Adrian Taylor", "Alex Touchet", "Daniel Parks", "Garrett Berg"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/signature/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/simdutf8/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Hans Kratz"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/slab/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Carl Lerche"]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "third_party/vendor/smallvec/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Servo Project Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/spin/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Mathijs van de Nes", "John Ericson", "Joshua Barretto"]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "third_party/vendor/spki/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/strsim/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Danny Guo", "maxbachmann"]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "third_party/vendor/subtle/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Isis Lovecruft", "Henry de Valence"]
+SPDX-License-Identifier = "BSD-3-Clause"
+
+[[annotations]]
+path = "third_party/vendor/syn/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["David Tolnay"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/syn-2.0.119/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["David Tolnay"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/termcolor/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Andrew Gallant"]
+SPDX-License-Identifier = "Unlicense OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/terminal_size/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Andrew Chin"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/textwrap/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The textwrap authors"]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "third_party/vendor/thiserror/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["David Tolnay"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/thiserror-impl/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["David Tolnay"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/tinyvec/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Lokathor"]
+SPDX-License-Identifier = "Zlib OR Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/tracing/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Eliza Weisman", "Tokio Contributors"]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "third_party/vendor/tracing-core/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Tokio Contributors"]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "third_party/vendor/typenum/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The typenum authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/unicode-ident/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["David Tolnay"]
+SPDX-License-Identifier = "(MIT OR Apache-2.0) AND Unicode-3.0"
+
+[[annotations]]
+path = "third_party/vendor/unicode-width/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["kwantam", "Manish Goregaokar"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/universal-hash/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["RustCrypto Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/untrusted/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Brian Smith"]
+SPDX-License-Identifier = "ISC"
+
+[[annotations]]
+path = "third_party/vendor/unwinding/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Gary Guo"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/utf8parse/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Joe Wilm", "Christian Duerr"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/version_check/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Sergio Benitez"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/vex-sdk/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Tropical"]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "third_party/vendor/walkdir/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Andrew Gallant"]
+SPDX-License-Identifier = "Unlicense OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/wasi/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Cranelift Project Developers"]
+SPDX-License-Identifier = "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/wasi-0.11.1+wasi-snapshot-preview1/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The Cranelift Project Developers"]
+SPDX-License-Identifier = "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/wasm-bindgen/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The wasm-bindgen Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/wasm-bindgen-macro/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The wasm-bindgen Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/wasm-bindgen-macro-support/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The wasm-bindgen Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/wasm-bindgen-shared/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The wasm-bindgen Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/web-time/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The web-time authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/winapi/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Peter Atashian"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/winapi-i686-pc-windows-gnu/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Peter Atashian"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/winapi-util/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Andrew Gallant"]
+SPDX-License-Identifier = "Unlicense OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/winapi-x86_64-pc-windows-gnu/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Peter Atashian"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/windows-link/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The windows-link authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/windows-sys/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The windows-sys authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/windows-sys-0.52.0/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Microsoft"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/windows-sys-0.60.2/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Microsoft"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/windows-targets/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The windows-targets authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/windows-targets-0.52.6/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Microsoft"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/windows_aarch64_gnullvm/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The windows_aarch64_gnullvm authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/windows_aarch64_gnullvm-0.52.6/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Microsoft"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/windows_aarch64_msvc/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The windows_aarch64_msvc authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/windows_aarch64_msvc-0.52.6/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Microsoft"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/windows_i686_gnu/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The windows_i686_gnu authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/windows_i686_gnu-0.52.6/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Microsoft"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/windows_i686_gnullvm/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The windows_i686_gnullvm authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/windows_i686_gnullvm-0.52.6/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Microsoft"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/windows_i686_msvc/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The windows_i686_msvc authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/windows_i686_msvc-0.52.6/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Microsoft"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/windows_x86_64_gnu/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The windows_x86_64_gnu authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/windows_x86_64_gnu-0.52.6/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Microsoft"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/windows_x86_64_gnullvm/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The windows_x86_64_gnullvm authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/windows_x86_64_gnullvm-0.52.6/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Microsoft"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/windows_x86_64_msvc/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The windows_x86_64_msvc authors"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/windows_x86_64_msvc-0.52.6/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Microsoft"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "third_party/vendor/wit-bindgen/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Alex Crichton"]
+SPDX-License-Identifier = "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/x25519-dalek/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["Isis Lovecruft", "DebugSteven", "Henry de Valence"]
+SPDX-License-Identifier = "BSD-3-Clause"
+
+[[annotations]]
+path = "third_party/vendor/zerocopy/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The zerocopy authors"]
+SPDX-License-Identifier = "BSD-2-Clause OR Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/zerocopy-derive/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The zerocopy-derive authors"]
+SPDX-License-Identifier = "BSD-2-Clause OR Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/zeroize/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["The RustCrypto Project Developers"]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "third_party/vendor/zmij/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["David Tolnay"]
+SPDX-License-Identifier = "MIT"
+# END third-party packages

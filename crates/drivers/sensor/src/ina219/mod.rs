@@ -1,25 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! INA219 power monitor: the kernel API, in either placement.
-//!
-//! One chip-logic source, `crates/drivers/ina219`, and two hosts that serve
-//! the `PowerMon` interface (`azos_devif::powermon`):
-//!
-//! * `ring3`: `userspace/drivers/ina_drv` (`INADRV.ELF`) on
-//!   `endpoint.powermon`, started from its topology row; a call is an
-//!   endpoint call through [`PowerMonClient`] over the transport the kernel
-//!   registers at [`init`].
-//! * `kernel`: [`kernel_host`] — a kernel task samples the chip over
-//!   `azos_drv_bus::i2c` and publishes the chip state; a call is a direct read
-//!   of that state, no message, no wake-up.
-//!
-//! The row's `place` says which one runs ([`init`] is told by the kernel after
-//! it read the row); the callers (the sensor syscall, the gate smokes) hold a
-//! [`PowerMonPlaced`] and do not know. The record is the same from either.
-//!
-//! Not read by any safety decision (the only consumer is the sensor syscall),
-//! which is what allows the ring-3 placement at all; the drivers a safety
-//! decision reads have no placement switch (config/subsys/Kconfig.drivers).
+//! INA219 power monitor in the kernel or in ring 3. Callers see one [`PowerMonPlaced`]; the record is the same either way.
+//! Nothing safety-critical reads it, which is what allows ring 3. A kernel call reads published state; ring 3 is an endpoint call and may block.
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -34,18 +16,15 @@ use kernel_host::KernelPowerMon;
 #[cfg(feature = "kmodule")]
 pub use azos_ina219::{INA219_ADDR, INA219_BUS};
 
-/// Bytes of one power record: voltage_mv u16, current_ma u16, mah_used u32,
-/// capacity_pct u8, sag u8, failsafe u8, pad u8 (all LE).
+/// Bytes of one power record: voltage_mv u16, current_ma u16, mah_used u32, capacity_pct u8, sag u8, failsafe u8, pad u8 (all LE).
 pub const POWER_DATA_SIZE: usize = RECORD_BYTES;
 
 /// How often either host samples the chip.
 pub use azos_ina219::INA219_POLL_HZ;
 
-/// The chip-logic source (`AZOS-CHIP-SRC ina219 <hex>`), which the kernel
-/// host prints at start (`tools/lint/chip_source_check.py`).
+/// Chip-logic source marker (`AZOS-CHIP-SRC ina219 <hex>`), printed by the kernel host at start.
 pub const SOURCE_MARKER: &[u8] = &azos_ina219::SOURCE_MARKER;
 
-/// Where the INA219 runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
     Kernel,
@@ -68,15 +47,12 @@ const IN_RING3: u8 = 2;
 
 static PLACEMENT: AtomicU8 = AtomicU8::new(NOWHERE);
 
-/// One endpoint call: the kernel's `kcall` through a capability on
-/// `endpoint.powermon` (this crate sits below the syscall layer and cannot
-/// name it).
+/// One endpoint call on `endpoint.powermon`. This crate sits below the syscall layer and cannot name `kcall`.
 pub type EndpointCall = fn(&mut MsgDesc) -> IdlResult;
 
 static ENDPOINT_CALL: SpinLock<Option<EndpointCall>> = SpinLock::new(None);
 
-/// The kernel read the row: the driver is placed at `placement`, and a call to
-/// the ring-3 host goes through `call`.
+/// The kernel read the row: place the driver at `placement`, and send ring-3 calls through `call`.
 pub fn init(placement: Placement, call: EndpointCall) {
     *ENDPOINT_CALL.lock() = Some(call);
     PLACEMENT.store(match placement { Placement::Kernel => IN_KERNEL, Placement::Ring3 => IN_RING3 }, Ordering::Release);
@@ -91,7 +67,6 @@ pub fn placement() -> Option<Placement> {
     }
 }
 
-/// The ring-3 host's transport.
 pub struct Ring3;
 
 impl Transport for Ring3 {
@@ -110,14 +85,8 @@ fn stub() -> Option<Stub> {
     }
 }
 
-/// The last sample into `buf` and its acquisition time (vDSO-clock
-/// nanoseconds, the host read right after the register transfers behind it):
-/// `(POWER_DATA_SIZE, acq_ns)`, or `(0, 0)` without a configured chip or an
-/// answering host.
-///
-/// Blocks the caller for a ring-3 host's reply, at most the kernel's reply
-/// budget (`kernel/src/powermon.rs`): never call from an interrupt handler or
-/// with a lock held.
+/// Last sample and the vDSO-clock nanoseconds taken right after the register transfers: `(POWER_DATA_SIZE, acq_ns)`, or `(0, 0)` if none.
+/// Blocks on a ring-3 reply, at most the kernel reply budget. Never call from an interrupt handler or with a lock held.
 pub fn ina219_read_power_stamped(buf: &mut [u8]) -> (usize, u64) {
     if buf.len() < POWER_DATA_SIZE {
         return (0, 0);
@@ -129,13 +98,10 @@ pub fn ina219_read_power_stamped(buf: &mut [u8]) -> (usize, u64) {
     }
 }
 
-/// [`ina219_read_power_stamped`] without the stamp.
 pub fn ina219_read_power(buf: &mut [u8]) -> usize {
     ina219_read_power_stamped(buf).0
 }
 
-/// The power monitor as a sensor instance: the last sample of whichever host
-/// runs, read when asked.
 struct PowerChip;
 
 impl SensorChip for PowerChip {
@@ -147,8 +113,7 @@ impl SensorChip for PowerChip {
         }
     }
 
-    /// A ring-3 host's reply is waited for, and the chip behind either host is
-    /// on a bus whose transfers may wait.
+    /// A ring-3 reply is waited for, and the chip behind either host is on a bus whose transfers may wait.
     fn may_sleep(&self) -> bool {
         placement() == Some(Placement::Ring3) || azos_drv_bus::i2c::transfer_may_sleep()
     }

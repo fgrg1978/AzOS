@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! vCPU control: affinity, pending virtual interrupts, and run state.
-//!
-//! Real-time harts never run a vCPU. [`allowed`] strips every hart that holds
-//! a deadline reservation, whatever mask the caller asked for. The guest
-//! thread is [`crate::run`], placed by [`pick_hart`].
+//! Real-time harts never run a vCPU. [`allowed`] clears every hart with a deadline reservation, whatever mask the caller asked for.
 
 use azos_arch_api::RemoteFence;
 
@@ -13,51 +9,46 @@ use azos_arch_api::RemoteFence;
 pub enum RunState {
     /// No thread: never started, stopped, or given back by `destroy`.
     Stopped = 0,
-    /// A thread runs it (or is on its way to).
+    /// A thread runs it, or is on its way to.
     Running = 1,
-    /// The thread ended on an exit the loop does not serve; [`Vcpu::fault`]
-    /// says which.
+    /// Ended on an exit the loop does not serve. [`Vcpu::fault`] says which.
     Faulted = 2,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PauseError {
-    /// No thread runs the vCPU: there is nothing to hold.
+    /// No thread is running this vCPU.
     NotRunning,
-    /// A pause is already asked (or taken).
+    /// A pause is already asked, or already taken.
     AlreadyPaused,
-    /// No pause is asked: there is nothing to resume.
+    /// No pause has been asked.
     NotPaused,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Vcpu {
-    /// Which VM, and which of its CPUs.
     pub vm: u8,
     pub index: u8,
     /// Harts it may run on: [`allowed`] of what the caller asked for.
     pub affinity: u64,
-    /// The affinity admission gave it; [`Vcpu::reset`] restores it.
+    /// The affinity admission gave it. [`Vcpu::reset`] restores it.
     home: u64,
-    /// Virtual interrupt lines raised and not yet taken by the guest.
+    /// Virtual lines raised and not yet taken by the guest.
     pending_irqs: u64,
     run: RunState,
-    /// `stop` was asked while the thread runs; the thread ends at its next exit.
+    /// `stop` was asked while the thread runs. The thread ends at its next exit.
     stop_req: bool,
-    /// Why the thread faulted: the exit as [`crate::run::fault_code`] words it.
+    /// The exit [`crate::run::fault_code`] reported, once the thread has faulted.
     fault: u64,
-    /// The fences other vCPUs asked this one to carry out before its next
-    /// entry: instruction fetch, translations (see [`Vcpu::request_fence`]).
+    /// Fences owed before the next entry. They collapse to one instruction fetch and one translation flush ([`Vcpu::request_fence`]).
     fence_insn: bool,
     fence_tlb: bool,
-    /// The guest's timer: the deadline (guest ticks) and the line it asserts.
+    /// Guest timer: deadline in guest ticks, and the line it asserts.
     timer: u64,
     timer_line: u8,
-    /// `pause` was asked and `resume` has not been: the thread holds the guest
-    /// at its next look, keeping every register.
+    /// Pause asked, resume not yet. Next time the thread looks, it holds the guest and keeps every register.
     pause_req: bool,
-    /// The thread has taken the hold: the guest is out of guest mode and will
-    /// not enter again until `resume`.
+    /// Out of guest mode, and it will not enter again until `resume`.
     paused: bool,
 }
 
@@ -86,7 +77,7 @@ impl Vcpu {
         }
     }
 
-    /// Raise virtual interrupt line `irq` (0..64).
+    /// `irq` is a line in 0..64.
     pub fn inject(&mut self, irq: u32) -> Result<(), BadIrq> {
         if irq >= 64 {
             return Err(BadIrq);
@@ -104,8 +95,7 @@ impl Vcpu {
         core::mem::take(&mut self.pending_irqs)
     }
 
-    /// Ask for `fence` before the next guest entry. Translation fences coalesce
-    /// into one flush of the whole address space; instruction fences into one.
+    /// Owed before the next entry. Translation fences collapse to one flush of the whole address space. Instruction fences collapse to one.
     pub fn request_fence(&mut self, fence: RemoteFence) {
         match fence {
             RemoteFence::Insn => self.fence_insn = true,
@@ -113,8 +103,6 @@ impl Vcpu {
         }
     }
 
-    /// The next fence to carry out, if one was asked. A translation fence is
-    /// the whole address space.
     pub fn take_fence(&mut self) -> Option<RemoteFence> {
         if core::mem::take(&mut self.fence_insn) {
             return Some(RemoteFence::Insn);
@@ -126,18 +114,17 @@ impl Vcpu {
         self.fence_insn || self.fence_tlb
     }
 
-    /// Arm the only timer: at guest tick `deadline`, line `line` is asserted.
+    /// The one timer. At guest tick `deadline`, assert line `line`.
     pub fn arm_timer(&mut self, deadline: u64, line: u32) {
         self.timer = deadline;
         self.timer_line = (line & 63) as u8;
     }
 
-    /// The timer's deadline ([`TIMER_NEVER`]: none).
     pub fn timer_deadline(&self) -> u64 {
         self.timer
     }
 
-    /// Level lines the monitor derives at guest time `now`: the timer's, once due.
+    /// The timer's line, once `now` has reached its deadline.
     pub fn levels(&self, now: u64) -> u64 {
         if self.timer != TIMER_NEVER && now >= self.timer { 1 << self.timer_line } else { 0 }
     }
@@ -146,7 +133,7 @@ impl Vcpu {
         self.run
     }
 
-    /// The exit a faulted thread ended on (0 while it has not faulted).
+    /// The exit a faulted thread ended on, or 0 if it has not faulted.
     pub fn fault(&self) -> u64 {
         self.fault
     }
@@ -155,8 +142,7 @@ impl Vcpu {
         self.stop_req
     }
 
-    /// Ask the running thread to hold the guest at its next look: stop entering,
-    /// keep registers and pending lines. Nothing to hold if it is not running.
+    /// At the next look, stop entering. Keep registers and pending lines.
     pub fn request_pause(&mut self) -> Result<(), PauseError> {
         if self.run != RunState::Running {
             return Err(PauseError::NotRunning);
@@ -168,7 +154,7 @@ impl Vcpu {
         Ok(())
     }
 
-    /// Let the held thread enter again (or cancel a pause it has not taken).
+    /// Let the held thread enter again, or cancel a pause it has not taken.
     pub fn request_resume(&mut self) -> Result<(), PauseError> {
         if self.run != RunState::Running {
             return Err(PauseError::NotRunning);
@@ -188,7 +174,6 @@ impl Vcpu {
         self.paused
     }
 
-    /// The thread took the hold. The VM clock stops in [`crate::vm::VmTable::freeze`].
     pub(crate) fn freeze(&mut self) {
         self.paused = true;
     }
@@ -228,8 +213,7 @@ impl Vcpu {
         }
     }
 
-    /// Back to the admission state: no pending interrupt, the original affinity.
-    /// `destroy` does this, so a recreated VM inherits nothing.
+    /// Admission state again: no pending interrupt, the original affinity. A recreated VM inherits nothing.
     pub fn reset(&mut self) {
         self.pending_irqs = 0;
         self.fence_insn = false;
@@ -244,19 +228,16 @@ impl Vcpu {
     }
 }
 
-/// An interrupt line past the 64 a vCPU tracks.
+/// A line past the 64 a vCPU tracks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BadIrq;
 
-/// Harts of `affinity` that are online and hold no deadline reservation.
-/// Offline and real-time bits are cleared whatever `affinity` says.
+/// Online harts in `affinity` that hold no deadline reservation.
 pub const fn allowed(affinity: u64, online: u64, rt: u64) -> u64 {
     if cfg!(feature = "canary-rt-hart") { affinity & online } else { affinity & online & !rt }
 }
 
-/// Hart vCPU `index` is created on: the `index`-th of its [`allowed`] harts,
-/// modulo how many, so one VM's vCPUs spread. `None` if none remain: refused,
-/// never placed on a real-time hart.
+/// The `index`-th [`allowed`] hart, wrapping so one VM's vCPUs spread. `None` when none remain.
 pub fn pick_hart(affinity: u64, online: u64, rt: u64, index: u8) -> Option<u8> {
     let mask = allowed(affinity, online, rt);
     let n = mask.count_ones();

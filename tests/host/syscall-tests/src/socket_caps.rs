@@ -490,3 +490,148 @@ fn an_op_mask_gates_each_socket_op_by_its_class() {
     assert_eq!(super::sys_close_typed(ctl), 0);
     assert_eq!(azos_net::socket_owner(fd), None, "the allowed close left the socket held");
 }
+
+// ── Real-time callers ─────────────────────────────────────────────────────
+
+/// Clears the real-time mark, the guarantee and the denial bound on the way out.
+struct Realtime(u32);
+
+impl Realtime {
+    fn on(tid: u32) -> Self {
+        super::__cap_deny_limiter_clear_for_tests();
+        azos_sched::shim_set_realtime(tid, true);
+        Realtime(tid)
+    }
+
+    fn guaranteed(tid: u32) -> Self {
+        azos_sched::shim_set_guarantee(tid, true);
+        Self::on(tid)
+    }
+}
+
+impl Drop for Realtime {
+    fn drop(&mut self) {
+        azos_sched::shim_set_realtime(self.0, false);
+        azos_sched::shim_set_guarantee(self.0, false);
+        super::__cap_deny_limiter_clear_for_tests();
+    }
+}
+
+/// `cap-denial` records of a real-time socket wait written for `tid`.
+fn rt_socket_records(tid: u32) -> Vec<azos_decision::Record> {
+    let mut v = Vec::new();
+    azos_decision::for_each(|r| {
+        if r.rule == azos_decision::Rule::CapDenial as u8 && r.subject == tid && r.n[1] == crate::rt_socket::DENIAL_REALTIME_SOCKET_WAIT {
+            v.push(*r);
+        }
+    });
+    v
+}
+
+/// **A real-time task, with or without a guarantee, creates sockets and runs
+/// every op of the table to the handler's own answer; none leaves a record.**
+///
+/// **Mutations.** Refuse a real-time caller in `sys_socket_bound` or
+/// `socket_fd_for` (`rt-socket-open-canary`): the first create or the `NODE_*`
+/// rows read `RtProxy`. Record at every op instead of at a wait: the count goes
+/// red.
+#[test]
+fn rt_socket_ops_are_open() {
+    const TID: u32 = 6520;
+    let _g = serial();
+    let _s = ring3_caller(TID);
+    let raw = udp_typed();
+    assert!(raw >= 0, "a task that is not real-time creates a socket");
+    let h = raw as u64;
+    let fd = socket_of(TID, raw);
+    let before = rt_socket_records(TID).len();
+    for guaranteed in [false, true] {
+        let _rt = if guaranteed { Realtime::guaranteed(TID) } else { Realtime::on(TID) };
+        let refused = err(Status::RtProxy);
+        let second = udp_typed();
+        assert!(second >= 0, "create, guaranteed={guaranteed}");
+        assert!(udp_plain() >= 0, "create plain, guaranteed={guaranteed}");
+        let answers = [
+            ("bind", super::sys_bind_typed(h, 0, 24)),
+            ("connect", super::sys_connect_typed(h, 0, 24, u64::MAX)),
+            ("send", super::sys_send_typed(h, 0, 4)),
+            ("sendto", super::sys_sendto_typed(h, 0, 4, 0)),
+            ("recv", super::sys_recv_typed(h, 0, 4)),
+            ("recvfrom", super::sys_recvfrom_typed(h, 0, 4, 0)),
+            ("listen", super::sys_listen_typed(h)),
+            ("accept", super::sys_accept_typed(h)),
+            ("mcast join", super::sys_mcast_join_typed(h, 0)),
+            ("mcast leave", super::sys_mcast_leave_typed(h, 0)),
+        ];
+        for (op, got) in answers {
+            assert_ne!(got, refused, "{op}, guaranteed={guaranteed}");
+        }
+        assert_eq!(super::sys_send_typed(h, 0, 4), -1, "the send's own answer for no buffer");
+        assert_eq!(super::sys_recv_typed(h, 0, 4), -1, "the receive's own answer for no buffer");
+    }
+    assert_eq!(rt_socket_records(TID).len(), before, "an op that did not wait left a record");
+    let _rt = Realtime::on(TID);
+    assert_eq!(super::sys_close_typed(h), 0, "a real-time task may close its socket");
+    assert_eq!(azos_net::socket_owner(fd), None);
+}
+
+/// **A task with a guarantee that waits on a socket leaves one `cap-denial`
+/// record naming the wait, whatever the number of waits in the call; the wait
+/// itself runs every time. A real-time task with no guarantee, and a task with
+/// neither, leave none.**
+///
+/// **Mutations.** Return early from `note_socket_wait` for every task
+/// (`rt-socket-wait-unrecorded-canary`): the guaranteed row goes red. Drop the
+/// guarantee test: the two control rows go red. Note on every wait instead of
+/// the first: the count of three goes red. Skip the wait in `noting_wait`: the
+/// wait count goes red.
+#[test]
+fn guaranteed_socket_wait_recorded_once() {
+    const TID: u32 = 6522;
+    let _g = serial();
+    let _s = ring3_caller(TID);
+    let before = rt_socket_records(TID).len();
+    let mut waits = 0;
+    {
+        let _rt = Realtime::guaranteed(TID);
+        let mut wait = crate::rt_socket::noting_wait(|| waits += 1);
+        for _ in 0..3 {
+            wait();
+        }
+        drop(wait);
+        let recs = rt_socket_records(TID);
+        assert_eq!(recs.len() - before, 1, "one record for the call");
+        let r = recs.last().unwrap();
+        assert_eq!((r.verdict, r.n[0]), (azos_decision::Verdict::Deny as u8, u64::from(ty::SOCKET.denial_code())));
+    }
+    assert_eq!(waits, 3, "the wait ran every time");
+    let after = rt_socket_records(TID).len();
+    crate::rt_socket::noting_wait(|| ())();
+    {
+        let _rt = Realtime::on(TID);
+        crate::rt_socket::noting_wait(|| ())();
+    }
+    assert_eq!(rt_socket_records(TID).len(), after, "a task without a guarantee left a record");
+}
+
+/// **A guaranteed task's wait records are bounded per window like its other
+/// socket denials: every wait still runs, the records stop at the bound.**
+///
+/// **Mutation.** Record without asking `admit_denial_record_for`: the count
+/// goes past the bound.
+#[test]
+fn rt_waits_recorded_per_window() {
+    const TID: u32 = 6521;
+    let _g = serial();
+    let _s = ring3_caller(TID);
+    let _rt = Realtime::guaranteed(TID);
+    super::set_cap_deny_limiter(|| 0, u64::MAX, |_, _| {});
+    let bound = azos_limits::CAP_DENIAL_RECORDS_PER_WINDOW as usize;
+    let before = rt_socket_records(TID).len();
+    let mut waits = 0;
+    for _ in 0..bound + 5 {
+        crate::rt_socket::noting_wait(|| waits += 1)();
+    }
+    assert_eq!(waits, bound + 5);
+    assert_eq!(rt_socket_records(TID).len() - before, bound);
+}

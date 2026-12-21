@@ -44,6 +44,8 @@
 # azos_syscall::fastpath::RESUME: a saved context may start at
 # `riscv64_ipc_resume_stub` (see restore_new_task).
 .equ IPC_RESUME_POINTS,      {ipc_resume_points}
+.equ SSTATUS_SUM_BIT,        {sstatus_sum}
+.equ SUM_SWITCH_CANARY,      {sum_switch_canary}
 
 .section .text
 .align 4
@@ -96,6 +98,11 @@ save_old_task:
     sb   zero, TASK_CTX_SAVING_OFFSET(a0)
 
 restore_new_task:
+    # A UserAccess window never outlives its task: the next one starts with user memory closed.
+.if SUM_SWITCH_CANARY == 0
+    li   t3, SSTATUS_SUM_BIT
+    csrc sstatus, t3
+.endif
     # Restore callee-saved registers from new->context
     ld sp,  CTX_SP(a1)
     # Chain E commit 9 (Kconfig IPC_FASTPATH_RESUME): a context the IPC fast

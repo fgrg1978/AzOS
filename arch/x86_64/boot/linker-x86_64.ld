@@ -44,6 +44,7 @@ SECTIONS
         . = ALIGN(8);
         KEEP(*(.secure_boot_pubkey))
     }
+    .azos_image_id : AT(ADDR(.azos_image_id) - KERNEL_VA_OFFSET_LITERAL) { QUAD(0) QUAD(0) QUAD(0) QUAD(0) }
     .eh_frame_hdr : AT(ADDR(.eh_frame_hdr) - KERNEL_VA_OFFSET_LITERAL) { *(.eh_frame_hdr) }
     .eh_frame : AT(ADDR(.eh_frame) - KERNEL_VA_OFFSET_LITERAL) { KEEP(*(.eh_frame)) }
     . = ALIGN(4K);
@@ -51,9 +52,6 @@ SECTIONS
     .azos_keys : AT(ADDR(.azos_keys) - KERNEL_VA_OFFSET_LITERAL) { KEEP(*(.azos_keys)) }
     __azos_keys_end = .;
 
-    .azos_ktest : AT(ADDR(.azos_ktest) - KERNEL_VA_OFFSET_LITERAL) {
-        __start_azos_ktest = .; KEEP(*(azos_ktest)) __stop_azos_ktest = .;
-    }
     /* KEEP: nothing references an entry. */
     . = ALIGN(8);
     .azos_patch : AT(ADDR(.azos_patch) - KERNEL_VA_OFFSET_LITERAL)
@@ -75,19 +73,23 @@ SECTIONS
     .gnu.hash : AT(ADDR(.gnu.hash) - KERNEL_VA_OFFSET_LITERAL) { *(.gnu.hash) }
     .hash     : AT(ADDR(.hash) - KERNEL_VA_OFFSET_LITERAL)     { *(.hash) }
     .dynstr   : AT(ADDR(.dynstr) - KERNEL_VA_OFFSET_LITERAL)   { *(.dynstr) }
-    .dynamic  : AT(ADDR(.dynamic) - KERNEL_VA_OFFSET_LITERAL)  { *(.dynamic) }
+    /* Relocatable entries carry SHF_WRITE. Put them on their own pages within the boot's RO range. */
+    .azos_ktest : AT(ADDR(.azos_ktest) - KERNEL_VA_OFFSET_LITERAL) ALIGN(4K) {
+        __start_azos_ktest = .; KEEP(*(azos_ktest)) __stop_azos_ktest = .;
+    }
     _rodata_end = .;
 
     . = ALIGN(4K);
     _data_start = .;
-    /* Before `.data`, or that glob takes the input section. Page-aligned at both ends so the seal does not touch a neighbour. */
-    .data.ro_after_init : AT(ADDR(.data.ro_after_init) - KERNEL_VA_OFFSET_LITERAL) ALIGN(4K)
+    /* Before `.data`, or that glob takes the input section. Page-aligned at both ends so the seal does not touch a neighbour. The dynamic table is writable by flag and nothing reads it once the slide is applied: it is sealed with the rest. */
+    __ro_after_init_start = .;
+    .dynamic : AT(ADDR(.dynamic) - KERNEL_VA_OFFSET_LITERAL) { *(.dynamic) }
+    .data.ro_after_init : AT(ADDR(.data.ro_after_init) - KERNEL_VA_OFFSET_LITERAL)
     {
-        __ro_after_init_start = .;
         *(.data.ro_after_init)
         . = ALIGN(4K);
-        __ro_after_init_end = .;
     }
+    __ro_after_init_end = .;
     .got : AT(ADDR(.got) - KERNEL_VA_OFFSET_LITERAL) { *(.got .got.*) }
     .data : AT(ADDR(.data) - KERNEL_VA_OFFSET_LITERAL) { *(.data .data.*) }
     _data_end = .;

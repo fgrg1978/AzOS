@@ -328,7 +328,7 @@ Source: `config/arch/Kconfig.platform` (`SYSTEM_SUSPEND`),
 
 Source: `crates/core/sched/src/energy.rs`, `crates/core/energy/src/seams.rs`,
 `crates/core/energy/src/opp.rs`, `crates/drivers/thermal/src/runtime.rs`,
-`config/kernel/Kconfig.energy` (`THERMAL`).
+`crates/core/energy/Kconfig.energy` (`THERMAL`).
 
 - The governor decision reaches a clock only through the thermal task, on a
   board whose thermal runtime has a clock actuator; elsewhere it is recorded

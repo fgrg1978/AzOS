@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The trap: one call with six argument words and `invoke`.
+//! One trap with six argument words, plus `invoke`.
 //!
-//! The register discipline is `azos_libsys`'s (its `syscall6` and `invoke`;
-//! the `sysabi` gate rows hold it): the kernel preserves the callee-saved
-//! registers and the argument registers it does not reply in, and clobbers
-//! the rest, which the `asm!` blocks declare. This is the std side's own copy
-//! because `azos_libsys` cannot be part of the std build graph (it depends on
-//! a proc-macro crate through `azos_idl`); the two are kept equal by
-//! `tests/host/stdrt-tests` (the same text-level check as the libsys one).
+//! Saved and clobbered registers match `azos_libsys` (`syscall6` and `invoke`;
+//! the `sysabi` gate rows hold the contract). The kernel keeps callee-saved
+//! registers and the argument registers it does not reply in, and clobbers the
+//! rest. The `asm!` blocks name those clobbers. This file is a separate copy:
+//! `azos_libsys` pulls in a proc-macro crate through `azos_idl` and cannot sit
+//! in the std build graph. `tests/host/stdrt-tests` checks the text stays equal.
 
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("stdrt sys: no trap sequence for this ISA: a new ISA names its `syscall6`, `invoke` and `trap` here");
@@ -18,8 +17,8 @@ use core::arch::asm;
 pub use azos_abi::ipc_msg::MsgDesc;
 use azos_abi::syscall_nr::{SYS_INVOKE, SYS_IPC_CALL};
 
-/// A trap with up to six argument words (`a0..a5`; the unused ones are 0).
-/// Returns the first reply register as the signed result.
+/// Trap with up to six argument words (`a0`..`a5`; unused ones are 0).
+/// The first reply register comes back as the signed result.
 #[inline(always)]
 pub unsafe fn syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> isize {
     let ret: isize;
@@ -79,11 +78,10 @@ pub unsafe fn syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
     ret
 }
 
-/// Invoke op `op` on `handle` in the register form (`azos_abi::invoke`): the
-/// words go in `a2..a5`, the value comes back in `a0` and four reply words
-/// in `a1..a4`. The replies land in argument registers, so they are declared
-/// written (a helper that declared `a1..a6` as plain inputs would let rustc
-/// assume them intact across the trap).
+/// Invoke `op` on `handle` in register form (`azos_abi::invoke`): words in
+/// `a2`..`a5`, the value back in `a0`, four reply words in `a1`..`a4`.
+/// Replies land in argument registers, so those are marked written. Plain
+/// inputs would let rustc treat them as intact across the trap.
 #[inline(always)]
 pub fn invoke(handle: u32, op: u16, w: [u64; 4]) -> (isize, [u64; 4]) {
     let opw = op as u64 | azos_abi::invoke::INVOKE_REGS;
@@ -125,8 +123,8 @@ pub fn invoke(handle: u32, op: u16, w: [u64; 4]) -> (isize, [u64; 4]) {
             out("x30") _,
             options(nostack),
         );
-        // x86_64: arguments in rdi rsi rdx r10 r8 r9 (a0..a5); a1..a6 come
-        // back in rdx rsi rdi r8 r9 r10 (the kernel's `SYSCALL_OUT` order).
+        // x86_64: args in rdi, rsi, rdx, r10, r8, r9 (a0..a5). a1..a6 come
+        // back in rdx, rsi, rdi, r8, r9, r10 (the kernel's `SYSCALL_OUT` order).
         #[cfg(target_arch = "x86_64")]
         asm!(
             "lea r12, [rip + 2f]",
@@ -149,13 +147,13 @@ pub fn invoke(handle: u32, op: u16, w: [u64; 4]) -> (isize, [u64; 4]) {
     (ret, [r1, r2, r3, r4])
 }
 
-/// The v2 endpoint call (`SYS_IPC_CALL`): the request in `*msg`, the reply
-/// written over it. 0 when answered, else a negative code.
+/// v2 endpoint call (`SYS_IPC_CALL`). Request in `*msg`, reply written over it.
+/// 0 when answered, otherwise a negative code.
 pub fn ipc_call(ep: u32, msg: &mut MsgDesc) -> isize {
     unsafe { syscall6(SYS_IPC_CALL, ep as u64, msg as *mut MsgDesc as u64, 0, 0, 0, 0) }
 }
 
-/// A trap instruction: the kernel ends the task with a fault status.
+/// Trap instruction. The kernel ends the task with a fault status.
 #[inline(always)]
 pub fn trap() -> ! {
     // SAFETY: a trap instruction; the kernel ends the task.

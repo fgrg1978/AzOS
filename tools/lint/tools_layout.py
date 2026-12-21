@@ -11,8 +11,9 @@
   tools_layout.py --callers    print each tool and what calls it
   tools_layout.py --self-test  canaries for the rewrite rules and the checks
 
-ROLES below is the layout (INCOMING places what other branches are adding): every file under tools/ belongs to one entry of one
-role (an entry is a file, or a directory moved whole). tools/keys/ is not part
+ROLES is the layout, read from tools/lint/areas/*/tools_layout.tsv (INCOMING places what other branches are adding): every
+file under tools/ belongs to one entry of one role (an entry is a file, or a directory moved whole), and its row sits in the
+file of the area that owns it. tools/keys/ is not part
 of it: it holds the key files, outside git, at a path other checkouts and the
 owner use.
 
@@ -51,11 +52,12 @@ import subprocess
 import sys
 import tempfile
 
+import area_tables
+
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."))
 SELF = "tools/lint/tools_layout.py"
 
-# role -> entries (a trailing "/" marks a directory moved whole). The role
-# directories, and what starts each role:
+# The roles, and what starts each role:
 #   build  what make runs while it builds (mk/*.mk, the build scripts): `make`
 #   gate   the gate, its tiers and its row helpers: `make check0|check1|ci`
 #   lint   checks of the tree and of built images: `make lint`
@@ -66,92 +68,41 @@ SELF = "tools/lint/tools_layout.py"
 #   lib    modules the other tools import (out_dir, azos_tools)
 #   forensic  checks of what a device recorded: `make seclog-verify`
 #   test   mutation testing, canaries applied from outside the code: the gate's mutant rows; host-suite baselines of a commit
-ROLES = {
-    "build": [
-        "busybox_cc.sh", "defconfig_menu.py", "export_kernel_consts.py", "fetch.py", "gen_config_index.py", "gen_feature_matrix.py",
-        "gen_userspace_kconfig.py", "hyp_mon.sh", "kconfig_dropped.py", "kconfig_to_cargo.py", "limits_split.py", "lx_device_table.py", "lx_kbuild/", "lx_module_map.py", "gen_domain_matrix.py", "az_module.py",
-        "make_help.txt", "micro_topology.py", "module_hashes.py", "prune_build.py", "relibc_build.sh",
-        "relibc_cc.sh", "sdk_build.py", "sdk_cargo.py", "sdk_std.py", "syscall_defs.py", "test_gen_userspace_kconfig.py", "test_kernel_canary_refusal.py", "wcet_points.py",
-        "test_kconfig_to_cargo.py", "test_az_module_window.py", "test_sdk_build.py", "test_preset_prompt.py", "test_user_isa.py", "third_party_fetch.sh", "user_link_args.py",
-        "sysimage_ld.py", "sysimage_link.py", "test_sysimage_static.py",
-    ],
-    "gate": [
-        "check_fast.py", "check_fast.sh", "ci_cargo.py", "ci_check.sh", "ci_full.sh",
-        "reclaim_row.py", "accel_row.py", "console_allow.tsv", "console_judge.py", "console_splice_count.sh", "core_check.py", "coverage.sh", "debug_row.py", "estop_inject.py", "fake_companion.py", "fuzz.sh", "gate_needs.tsv", "compmgr_up_row.py", "sysimage_boot_row.sh",
-        "gate_pgroup.sh", "gate_pgroup_selftest.sh", "step_timeout.py", "step_timeout_selftest.sh", "step_timeouts.tsv", "gate_rows.py", "gate_rows.tsv", "gate_tier.sh",
-        "asym_dtb.sh", "compile_plan.py", "validate_env.sh", "hyp_refusal_row.py", "image_header.py", "ipv6_tcp_row.sh",
-        "kaslr_boot_row.sh", "ktest_registry.py", "land_bisect.sh", "link_peer.py",
-        "net_pair_smoke.sh", "nocompanion_check.sh",
-        "netboot/", "nvme_dma_mask_row.sh", "preset_boot_green.tsv", "qemu_a64.py", "qemu_sendkeys.py", "qemu_tap.py", "repro_check.sh", "rows_for_diff.py",
-        "lazy_start_row.sh", "sbom.sh", "text_equiv.py", "triage.py", "vmmd_withhold_row.sh", "volume_stale_selftest.sh",
-    ],
-    "lint": ["abi_snapshot.py", "abi_snapshot.tsv", "api_surface.py", "api/", "companion_dep_lint.py", "profile_cut_lint.py", "gate_select_lint.py", "limits_presence_lint.py", "build_script_paths_lint.py",
-        "aarch64_fp_free_check.sh", "advisories.sh", "arch_cfg_lint.baseline", "arch_cfg_lint.py",
-        "arch_layout_lint.py", "boot_seq_lint.baseline", "boot_seq_lint.py",
-        "check_livepatch_layout.py", "check_make_help.sh", "check_neverallow.py", "check_presets.py",
-        "crypto_source_lint.baseline", "crypto_source_lint.py", "dep_direction.baseline", "dep_direction_lint.py", "hooks.tsv", "hooks_lint.py", "hw_rows_pending.py", "hw_rows_pending.tsv", "layers.tsv", "maintainers_lint.py", "native_lx_free_lint.py",
-        "mmio_accessors.py", "qemu_accel_lint.py", "mmio_accessors.tsv", "mmio_register_traits.tsv", "mmio_direct.tsv", "net_batch_bound_check.py", "pt_writes_lint.py", "pt_writes.tsv", "bti_pads_lint.py", "bti_pads.tsv",
-        "chip_source_check.py", "claims_check.sh", "doc_lint.py", "elf_page_perms.py", "elf_relocs.py", "extension_lint.py", "kconfig_lint.py",
-        "host_paths_lint.py", "hwbus_id_files.py", "lx_license_lint.py", "lx_limits.py", "lx_limits.tsv", "driver_env_lint.py", "out_dir_lint.py", "req_trace.py", "size_budget.py", "size_budget.tsv", "public_docs_lint.py", "public_docs_lint.tsv", "safety_core_trace.py", "safety_core.tsv", "safety_core_reviews.tsv", "host_cfg_features.py", "native_not_unix.py", "native_not_unix.tsv",
-        "spdx_headers.py", "stack_chain.py", "stack_frames.py", "stack_scrub_check.py", "tcb_check.sh", "third_party_versions.py", "tools_layout.py", "comment_ratio.py", "comment_ratio.tsv", "test_names.py", "test_names.tsv", "domain_scope.tsv", "domain_scope_lint.py",
-        "trap_lint.py", "unsafe_budget.py", "unsafe_budget.tsv", "unsafe_core.tsv", "unsafe_debt.tsv", "unsafe_location.py", "user_entry_lint.py", "user_stacks.py", "vdso_entry_lint.py",
-        "x86_64_direct_calls_check.sh", "x86_64_simd_free_check.sh",
-    ],
-    "image": [
-        "sysimage_pack.py", "test_sysimage_pack.py", "sysimage_system.sh",
-        "azpkg.py", "azpkg_licences.txt", "blklog_crash_image.py", "boot.cmd", "check_board_disk.py",
-        "gen_board_manifest.py", "kaslr_image.sh", "make_ext4_fixture.py", "make_gguf.py", "make_mbl.py", "make_parted_disk.py",
-        "mkazvol.py", "ota_delta.py", "test_board_manifest.py", "test_user_images.py",
-    ],
-    "sign": [
-        "check_board_keys.py", "check_prod_key.sh", "corrupt_sig.py", "device_provision.py",
-        "gen_config_sig.py", "gen_dev_key.py", "gen_prod_key.py", "gen_test_key.py", "keyset_record.py", "link_key_provision.py",
-        "seed_provision.py", "sigalg.py", "sign_ota.py", "test_sign_ota_epoch.py",
-    ],
-    "bench": [
-        "chain_linux.sh", "hyp_cost.py", "hyp_cost_selftest.py", "lat_linux/", "limits_cost.py", "linux_seccomp_launch/", "net_lane_baseline.tsv", "net_lane_gate.py", "net_lane_gate_selftest.py",
-        "vsbench_aarch64.sh", "vsbench_compare.sh", "vsbench_cost.sh", "vsbench_linux.conf", "vsbench_linux_image.sh", "vsbench_linux_in.sh",
-        "vsbench_split.sh", "vsbench_tcp_pcap.py", "vsbench_tcp_peer.py", "vsbench_x86_64.sh", "xcore_linux/",
-    ],
-    "dev": [
-        "buildq", "debug_script.py", "dev_dfu_recovery.sh", "dev_uart.py", "esp32_bridge/", "farm/",
-        "gdb/", "install_merge_drivers.sh", "merge_gate_rows.py", "merge_generated.py", "ota_send.py", "perfetto_export.py", "qemu.sh", "qemu_hvf.sh",
-        "rename_tests.py", "rr_qemu.py", "rr_replay.sh", "rr_row.sh", "run_guest.sh", "split_proof.py", "stall_attach.py",
-        "symbolize_bt.py", "test_debug.py", "test_farm.py", "test_merge_tools.py", "test_rr.py", "test_stall_attach.py",
-        "tftp_serve.py", "worktree_seed.py",
-    ],
-    "lib": ["azos_tools.py", "companion_dir.sh", "driver_envs.py", "out_dir.py", "qemu_count.sh", "rust_channel.sh", "rustc_cache.sh", "volume_stale.sh"],
-    "forensic": ["decision_replay/", "seclog_verify/"],
-    "test": ["main_baseline.sh", "mutate.py", "mutants.tsv"],
-}
+ROLE_NAMES = ("build", "gate", "lint", "image", "sign", "bench", "dev", "lib", "forensic", "test")
+LAYOUT = "tools/lint/tools_layout.tsv"
+STATES = ("placed", "incoming", "manual")
 
-# Entries in flight on other branches: placed here so that --apply
-# on a tree where they have landed moves them too. An absent one is no finding.
-INCOMING = {
-    "build": ["gen_defconfigs.py", "kconfig_to_cargo.golden"],
-    "gate": ["azos_sim/", "ipv6_fw_row.sh"],
-    "lint": ["compile_time_hooks.tsv", "dead_code_lint.py", "feature_source_lint.py", "isa_neutral_names.py",
-             "task_place_lint.baseline", "task_place_lint.py"],
-    "image": ["azos_records.py", "fat_damage_image.py", "mk_ucode.py"],
-}
 
-# The tools a person runs by hand, on purpose: nothing in the tree calls them,
-# and each line says why it stays manual (owner batch IV; the other
-# tools that had no caller were wired, merged, moved out or deleted).
-NO_CALLER = {
-    "lazy_start_row.sh": "the QEMU row of lazy start, written and not run: it needs a lazy test row and a caller with a deadline, which the tree does not have yet",
-    "chain_linux.sh": "the Linux side of the deadline-chain lanes, a measurement a person runs against a vsbench build",
-    "merge_generated.py": "settles a merge's conflicts in the regenerated files and the budget baselines: run by hand in a stopped merge",
-    "coverage.sh": "host-suite region coverage: an occasional measurement, minutes of instrumented builds",
-    "dev_dfu_recovery.sh": "USB DFU recovery of a VF2/K1 held in its boot ROM: needs the board (kept until it)",
-    "dev_uart.py": "relays a board's serial console to a person: needs the board (kept until it)",
-    "esp32_bridge/": "ESP32 sketch, flashed with the Arduino tools: needs the board (kept until it)",
-    "gen_prod_key.py": "generates the production signing key: never automated, on purpose",
-    "text_equiv.py": "compares two kernels' .text: an A/B a person picks the two builds for",
-    "qemu.sh": "interactive QEMU launcher (console, gdb): a person at the terminal",
-    "limits_cost.py": "RAM cost of a sizing option: two builds per option a person chooses to price",
-    "xcore_linux/": "the Linux side of the in-kernel cross-CPU lines (KTEST_BENCH): a person runs it on a Linux machine or guest next to a ktest-bench boot",
-}
+def row_subject(fields):
+    """The file a layout row is about (a directory entry is probed by a file inside it)."""
+    return ["tools/%s/%s" % (fields[0], fields[1] + ("x" if fields[1].endswith("/") else ""))]
+
+
+def load_layout(root=ROOT):
+    """(ROLES, INCOMING, NO_CALLER) from the rows ROLE, ENTRY, STATE, WHY of every area's tools_layout.tsv.
+
+    ENTRY is a file, or a directory with a trailing "/" moved whole; the row sits in the area that owns it.
+    placed: an entry of ROLES. incoming: one other branches are adding (absent is no finding).
+    manual: a placed entry nothing in the tree calls, because a person runs it by hand: WHY says why
+    (the owner's list to decide; `-` for the other states)."""
+    roles = {r: [] for r in ROLE_NAMES}
+    incoming, manual = {}, {}
+    if not area_tables.exists(os.path.join(root, LAYOUT)):
+        return roles, incoming, manual
+    for part, n, f in area_tables.rows(os.path.join(root, LAYOUT)):
+        if len(f) != 4 or f[0] not in roles or f[2] not in STATES or not all(f):
+            raise ValueError("%s:%d: want ROLE (%s) ENTRY STATE (%s) WHY, got %r"
+                             % (part, n, "|".join(ROLE_NAMES), "|".join(STATES), "\t".join(f)))
+        (incoming.setdefault(f[0], []) if f[2] == "incoming" else roles[f[0]]).append(f[1])
+        if f[2] == "manual":
+            manual[f[1]] = f[3]
+    return roles, incoming, manual
+
+
+try:
+    ROLES, INCOMING, NO_CALLER = load_layout()
+except ValueError as e:
+    raise SystemExit("tools_layout: %s" % e)
 
 # Files that are data or a self-contained unit's own parts: called through the
 # entry that reads them (checked as part of their directory entry).
@@ -427,7 +378,9 @@ def callers(root=ROOT):
 
 def check(root=ROOT):
     ents = entries()
-    errs = []
+    errs = area_tables.misplaced(root, LAYOUT, row_subject)
+    if not area_tables.exists(os.path.join(root, LAYOUT)):
+        errs.append("%s: no per-area file" % LAYOUT)
     for p in unplaced(root):
         errs.append("%s: ROLES places no such entry" % p)
     for p in tracked(root):
@@ -579,6 +532,31 @@ def self_test():
         eq("make rewritten", read_text(os.path.join(d, "Makefile")), "x:\n\tpython3 tools/build/kconfig_to_cargo.py\n")
         eq("anchor rewritten", read_text(os.path.join(d, "tools/build/kconfig_to_cargo.py")),
            'import os\nR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../..")\n')
+    with tempfile.TemporaryDirectory() as d:
+        def put(rel, text):
+            os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
+            with open(os.path.join(d, rel), "w") as f:
+                f.write(text)
+        put("MAINTAINERS.tsv", "**\tbuild-gate\ntools/dev/**\tdevx\n")
+        put("tools/lint/areas/build-gate/tools_layout.tsv", "lib\ta.py\tplaced\t-\ndev\tb.py\tplaced\t-\nlib\tc/\tmanual\twhy\n")
+        put("tools/lint/areas/devx/tools_layout.tsv", "dev\td.py\tincoming\t-\n")
+        eq("layout rows: placed, incoming and manual", load_layout(d),
+           ({**{r: [] for r in ROLE_NAMES}, "lib": ["a.py", "c/"], "dev": ["b.py"]}, {"dev": ["d.py"]}, {"c/": "why"}))
+        wrong = area_tables.misplaced(d, LAYOUT, row_subject)
+        eq("a layout row in the wrong area is refused", len(wrong) == 1 and "row of build-gate, belongs to devx" in wrong[0], True)
+        put("tools/lint/areas/devx/tools_layout.tsv", "dev\ta.py\tplaced\t-\n")
+        put("tools/lint/areas/build-gate/tools_layout.tsv", "lib\ta.py\tplaced\t-\nlib\ta.py\tplaced\t-\n")
+        try:
+            load_layout(d)
+            eq("a layout row twice across files is refused", "accepted", "ValueError")
+        except ValueError:
+            pass
+        put("tools/lint/areas/build-gate/tools_layout.tsv", "lib\ta.py\tmaybe\t-\n")
+        try:
+            load_layout(d)
+            eq("a layout row with an unknown state is refused", "accepted", "ValueError")
+        except ValueError:
+            pass
     print("tools_layout self-test: %s" % ("ok" if not fails else "%d FAILED" % fails))
     return 1 if fails else 0
 

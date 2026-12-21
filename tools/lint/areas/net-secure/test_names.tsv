@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Tests over the name limit (tools/lint/test_names.py: 5 words, 40 characters)
+# per file. A file may not have more; tools/dev/rename_tests.py shortens them
+# and `test_names.py --write` records the drop in the same commit.
+# file	over
+tests/host/quic-tests/src/handshake.rs	6
+tests/host/quic-tests/src/link.rs	8
+tests/host/quic-tests/src/relay.rs	3
+tests/host/quic-tests/src/rpc.rs	4
+tests/host/quic-tests/src/rsa.rs	2
+tests/host/sshd-tests/src/interop.rs	7
+tests/host/sshd-tests/src/t_auth.rs	23
+tests/host/sshd-tests/src/t_conn.rs	39
+tests/host/sshd-tests/src/t_kex.rs	7
+tests/host/sshd-tests/src/t_packet.rs	8
+tests/host/sshd-tests/src/t_policy.rs	9
+tests/host/sshd-tests/src/t_session.rs	24
+tests/host/sshd-tests/src/t_wire.rs	2
+tests/host/tls-tests/tests/data.rs	8
+tests/host/tls-tests/tests/installer.rs	3
+tests/host/tls-tests/tests/remote.rs	10
+tests/host/tls-tests/tests/rsa.rs	2
+tests/host/tls-tests/tests/tls.rs	9
+userspace/lib/tls-probe/tests/loopback.rs	5

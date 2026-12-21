@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Loading a bundle: the signature gates everything, only variants of a
-//! backend the machine has are kept, and what is kept is what the manifest
-//! signed.
+//! The signature gates a load. Only variants of a backend this machine has are kept, and only what the manifest signed.
 
 use azos_infsrv_tests::*;
 use infsrv::load::{Arena, Fate, LoadError};
@@ -12,13 +10,7 @@ fn fate_of(r: &infsrv::load::Report, id: u32) -> Fate {
     r.fates.iter().find(|(i, _)| *i == id).unwrap().1
 }
 
-/// A bundle under its key loads whatever the file system's read size is, and
-/// the variants come out in the publisher's order with their signed rows and
-/// the model's reference.
-///
-/// **Canary.** Fill `slots` in the table's order instead of the fallback order
-/// in `load`: `variants()` of a bundle written with `--fallback 3,1,2` comes
-/// out 1,2,3 and the order row is red.
+/// **Canary.** Fill `slots` in the table's order instead of the fallback order in `load`: `variants()` of a bundle written with `--fallback 3,1,2` comes out 1,2,3 and the order row is red.
 #[test]
 fn a_signed_bundle_loads_in_the_publishers_order_at_any_read_size() {
     let (file, k) = bundle(
@@ -48,12 +40,7 @@ fn a_signed_bundle_loads_in_the_publishers_order_at_any_read_size() {
     }
 }
 
-/// Nothing is kept of a bundle whose manifest does not verify: one flipped bit
-/// of the manifest (a cost row), the wrong key, a file that is not a bundle,
-/// a file that ends inside the manifest.
-///
-/// **Canary.** Skip the verifier in `load` (`|_, _| true`): the first three
-/// rows load.
+/// **Canary.** Skip the verifier in `load` (`|_, _| true`): the first three rows load.
 #[test]
 fn a_bundle_that_does_not_verify_is_refused() {
     let (file, k) = three();
@@ -69,12 +56,7 @@ fn a_bundle_that_does_not_verify_is_refused() {
     assert_eq!(load_with(&file[..100], k, &mut Arena::new(&mut buf), 512).err(), Some(LoadError::Truncated));
 }
 
-/// A variant of a backend this machine does not have is skipped (its bytes are
-/// read past and dropped, taking no arena), and the GGUF variant after it
-/// still loads whichever order the blobs lie in the file.
-///
-/// **Canary.** Reserve the arena for every variant (drop the backend test in
-/// `load`): the arena row (2 KiB, room for the GGUF blob alone) is red.
+/// **Canary.** Reserve the arena for every variant (drop the backend test in `load`): the arena row (2 KiB, room for the GGUF blob alone) is red.
 #[test]
 fn only_the_backends_the_machine_has_take_the_arena() {
     let spirv = Var { backend: "spirv", id: 7, blob: vec![0x5A; 5000], wcet_us: 100, energy_uj: 300, mem_bytes: 1 << 20 };
@@ -89,19 +71,13 @@ fn only_the_backends_the_machine_has_take_the_arena() {
     assert_eq!(ar.free(), 2048 - model().len());
 }
 
-/// A blob is believed only after its digest checks: a flipped byte, a blob the
-/// file ends in the middle of, and a blob that is not a model of the manifest's
-/// tensor sizes each leave their variant unavailable, and the others load.
-///
-/// **Canary.** Drop the `check_blob` in `load`: the digest row loads the
-/// corrupted blob (and its output is wrong).
+/// **Canary.** Drop the `check_blob` in `load`: the digest row loads the corrupted blob (and its output is wrong).
 #[test]
 fn a_blob_that_is_not_what_was_signed_is_not_kept() {
     let (file, k) = three();
     let mlen = azos_ml::bundle::manifest_len(3) + 64;
     let mut buf = vec![0u8; 64 * 1024];
 
-    // The last byte of the third blob.
     let mut bad = file.clone();
     let n = bad.len();
     bad[n - 1] ^= 0xFF;
@@ -109,7 +85,6 @@ fn a_blob_that_is_not_what_was_signed_is_not_kept() {
     assert_eq!((fate_of(&r, 1), fate_of(&r, 2), fate_of(&r, 3)), (Fate::Loaded, Fate::Loaded, Fate::BadDigest));
     assert!(r.model.variants().iter().find(|s| s.v.id == 3).unwrap().span.is_none());
 
-    // The file ends inside the last blob.
     let r = load_with(&file[..file.len() - 5], k, &mut Arena::new(&mut buf), 512).unwrap();
     assert_eq!((fate_of(&r, 2), fate_of(&r, 3)), (Fate::Loaded, Fate::Short));
     assert!(file.len() > mlen);
@@ -124,8 +99,7 @@ fn a_blob_that_is_not_what_was_signed_is_not_kept() {
     assert_eq!(fate_of(&load_with(&file, k, &mut Arena::new(&mut buf), 512).unwrap(), 1), Fate::BadModel);
 }
 
-/// The arena is shared by what loads into it: the second blob that does not
-/// fit is `NoRoom` and takes nothing, the first is kept.
+/// The second blob that does not fit is `NoRoom` and takes nothing. The first is kept.
 #[test]
 fn an_arena_that_is_full_leaves_the_variant_unavailable() {
     let (file, k) = three();
@@ -134,15 +108,11 @@ fn an_arena_that_is_full_leaves_the_variant_unavailable() {
     let mut ar = Arena::new(&mut buf);
     let r = load_with(&file, k, &mut ar, 512).unwrap();
     assert_eq!((fate_of(&r, 1), fate_of(&r, 2), fate_of(&r, 3)), (Fate::Loaded, Fate::Loaded, Fate::NoRoom));
-    // The two that fit are intact.
     for s in r.model.variants().iter().filter_map(|s| s.span) {
         assert_eq!(ar.bytes(s), model().as_slice());
     }
 }
 
-/// `Arena::reset` points the arena at other storage and empties it: what was
-/// reserved before is free again, and the bytes are the new storage's.
-///
 /// **Canary.** Leave `used` alone in `reset`: the free space is the old one.
 #[test]
 fn an_arena_reset_onto_new_storage_is_empty() {

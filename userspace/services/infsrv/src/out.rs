@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Console lines with numbers (libsys prints bytes only), and the whole-file
-//! read the start-up uses.
+//! Console lines with numbers, because libsys prints bytes only.
 
 use azos_libsys as sys;
 
@@ -61,8 +60,7 @@ impl Line {
     }
 }
 
-/// Read a whole (small) file into `buf`. `None` when it cannot be opened or
-/// read; otherwise the bytes read, up to `buf.len()`.
+/// Read a small file into `buf`. `None` if it cannot be opened or read; otherwise the byte count, at most `buf.len()`.
 pub fn read_file(path: &[u8], buf: &mut [u8]) -> Option<usize> {
     let file = sys::fs::open_own(sys::name_beneath(crate::volume::OWN, path)?, sys::OpenFlags::READ).ok()?;
     let mut n = 0usize;

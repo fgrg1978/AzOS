@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! ChaCha20 block (RFC 8439 §2.3.2), Poly1305 (§2.5.2), AEAD (§2.8.2), plus
-//! tag/ciphertext digests at the block-boundary lengths computed with an
-//! independent implementation (pyca/cryptography) and the failure paths.
+//! ChaCha20 block (RFC 8439 §2.3.2), Poly1305 (§2.5.2), AEAD (§2.8.2).
+//! Block-boundary tag and ciphertext digests come from pyca/cryptography.
 
 mod common;
 use azos_crypto::chachapoly::*;
@@ -62,7 +61,6 @@ fn every_tampered_input_is_rejected_and_leaves_the_buffer_alone() {
     let ct = unhex(SUN_CT);
     let tag: [u8; 16] = unhex(SUN_TAG).try_into().unwrap();
 
-    // One flipped bit anywhere in the ciphertext.
     for i in 0..ct.len() {
         let mut b = ct.clone();
         b[i] ^= 1 << (i % 8);
@@ -70,14 +68,12 @@ fn every_tampered_input_is_rejected_and_leaves_the_buffer_alone() {
         assert!(!open(&key, &nonce, &aad, &mut b, &tag), "ct bit {i}");
         assert_eq!(b, before, "buffer must not be decrypted on failure");
     }
-    // One flipped bit anywhere in the tag.
     for i in 0..16 {
         let mut t = tag;
         t[i] ^= 0x80;
         let mut b = ct.clone();
         assert!(!open(&key, &nonce, &aad, &mut b, &t), "tag byte {i}");
     }
-    // AAD, nonce, key, truncated AAD.
     let mut b = ct.clone();
     let mut a2 = aad.clone();
     a2[3] ^= 1;
@@ -90,16 +86,14 @@ fn every_tampered_input_is_rejected_and_leaves_the_buffer_alone() {
     k2[0] ^= 1;
     assert!(!open(&key.map(|x| x ^ 1), &nonce, &aad, &mut b, &tag));
     assert!(!open(&k2, &nonce, &aad, &mut b, &tag));
-    // Ciphertext truncated by one byte.
     let mut short = ct[..ct.len() - 1].to_vec();
     assert!(!open(&key, &nonce, &aad, &mut short, &tag));
-    // And the untouched triple still opens.
+    // The untouched triple still opens.
     let mut ok = ct.clone();
     assert!(open(&key, &nonce, &aad, &mut ok, &tag));
 }
 
-/// (len, tag, sha256(ciphertext)) for key=(i*7+3), nonce=(i*5+1),
-/// aad=(i*3) (21 bytes), plaintext=(i*31+7): generated with pyca/cryptography.
+/// (len, tag, sha256(ciphertext)) for key `i*7+3`, nonce `i*5+1`, 21-byte aad `i*3`, plaintext `i*31+7`. From pyca/cryptography.
 const DIFF: &[(usize, &str, &str)] = &[
     (0, "087de0b598fa79e62bc0aa0b2198d050", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
     (1, "c95910078c60a8c539e8e5ba3f128962", "cdb4ee2aea69cc6a83331bbe96dc2caa9a299d21329efb0336fc02a82e1839a8"),

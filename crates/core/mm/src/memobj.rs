@@ -11,6 +11,13 @@ use azos_abi::cap::CapError;
 use azos_common::slot_ref::{self, Layout};
 use crate::aspace::SpaceRef;
 use crate::pager::{PageBacking, PageIoError, PageKey};
+#[path = "memobj/holder.rs"]
+mod holder;
+pub use holder::{memobj_paged_frame_mapped_ref, memobj_publish_leaf_ref};
+use holder::{end_write_mapping_locked, note_mapping_locked, take_mapping_locked, take_mapping_root_locked};
+#[path = "memobj/containment.rs"]
+mod containment;
+pub use containment::memobj_contain_writable_shared;
 
 /// How a `Cap<Shm>` packs `(index, generation)`: 8 + 24 bits (`objref::SHM`).
 const LAYOUT: Layout = slot_ref::SHM;
@@ -250,6 +257,9 @@ pub struct MemObj {
     /// `i`. Cleared per page by [`memobj_cow_break`]; a mapping for write
     /// breaks every set bit first.
     pub cow_shared: u64,
+    /// A kernel view: the object whose frames these are. The view owns none; it holds a
+    /// kernel reference on that object, given back with the view's last one. `0`: owns its frames.
+    view_of: u32,
     /// This object's own packed `(index, generation)` reference, which names it in
     /// the compressed pool and in the age table. `0` while the slot is free.
     ident: u32,
@@ -343,6 +353,7 @@ impl MemObj {
             charge_key: 0,
             meta_key: 0,
             cow_shared: 0,
+            view_of: 0,
             ident: 0,
             paged: None,
             purge: PurgeState::Held,
@@ -376,6 +387,9 @@ struct MemObjTable {
     /// Bumped when a mapping is recorded, the only event that fills a gap.
     /// A "no mapping" entry is good only while this has not moved.
     map_epoch: u64,
+    /// Containment is on: a shared file mapping books and faults read-only, and a writable one
+    /// is being brought down ([`memobj_contain_writable_shared`]). Read in the section that books or publishes.
+    contained: bool,
 }
 
 /// Ways of [`MemObjTable::resolved`]: `tid % RESOLVE_WAYS`.
@@ -492,6 +506,7 @@ static MEMOBJS: MemObjCell = MemObjCell(SpinLock::new(MemObjTable {
     next_gen: [1u32; MAX_MEMOBJS],
     resolved: [[ResolveEntry::EMPTY; 2]; RESOLVE_WAYS],
     map_epoch: 0,
+    contained: false,
 }));
 
 /// Make the headers now. Boot stops when the memory is not there.
@@ -772,7 +787,7 @@ fn create_core(
         return Err(MemObjError::NoMem);
     }
 
-    let page = azos_arch::PAGE_SIZE;
+    let page = PAGE_BYTES;
     let mut pages = [0usize; MAX_MEMOBJ_PAGES];
     let key = charge_key_of(owner_task);
     if !charge_region(key, page_count) {
@@ -840,12 +855,14 @@ pub fn memobj_create_kernel(page_count: usize, spec: &MemSpec) -> Option<(u32, u
 /// A second kernel object over pages `first..first + count` of kernel object `r`:
 /// the same frames, so a direct-map write shows in both. `None` unless `r` is a
 /// live kernel-owned Contig object holding the range. The view takes no frame and
-/// charges nobody; neither object is released, so neither frees the frames.
+/// charges nobody; it holds a kernel reference on `r`, so `r` outlives it and the
+/// view's last reference frees nothing.
 pub fn memobj_create_kernel_view(r: u32, first: usize, count: usize, perms: MemPerms) -> Option<u32> {
     let mut pages = [0usize; MAX_MEMOBJ_PAGES];
     {
-        let regions = MEMOBJS.lock();
-        let o = &regions[live_index(&regions, r).ok()?];
+        let mut regions = MEMOBJS.lock();
+        let i = live_index(&regions, r).ok()?;
+        let o = &mut regions[i];
         let kernels = o.owner_key == MEMOBJ_KERNEL_OWNER || cfg!(feature = "memobj-kernel-view-any-owner-canary");
         if !kernels || o.kind != MemKind::Contig || count == 0 || first.checked_add(count)? > o.page_count {
             return None;
@@ -853,8 +870,14 @@ pub fn memobj_create_kernel_view(r: u32, first: usize, count: usize, perms: MemP
         for (k, p) in pages.iter_mut().enumerate().take(count) {
             *p = o.frame(first + k)?;
         }
+        acquire_locked(o, MEMOBJ_KERNEL_OWNER)?;
     }
-    claim_slot(MEMOBJ_KERNEL_OWNER, &pages[..count], &MemSpec::contig(perms, false), charge_key_of(MEMOBJ_KERNEL_OWNER))
+    let view = claim_slot(MEMOBJ_KERNEL_OWNER, &pages[..count], &MemSpec::contig(perms, false), charge_key_of(MEMOBJ_KERNEL_OWNER));
+    match view {
+        Some(v) => MEMOBJS.lock()[LAYOUT.idx(v) as usize].view_of = r,
+        None => memobj_frames_unpin(r),
+    }
+    view
 }
 
 /// Under quota, and a free slot that is not mid-sweep. Counted under the lock
@@ -873,7 +896,7 @@ fn owns_fewer_than_quota(regions: &MemObjTable, owner_key: u32) -> bool {
 /// Return frames allocated but never published.
 fn free_frames(pages: &[usize]) {
     for &p in pages {
-        let _ = crate::pmm::free_page(crate::addr::PhysAddr::new(p));
+        crate::pmm::free_page(crate::addr::PhysAddr::new(p));
     }
 }
 
@@ -1087,6 +1110,7 @@ pub fn memobj_note_mapping_at_ref(
     if va == 0 || pages == 0 {
         return Ok(false);
     }
+    let access = MapAccess { write: access.write && !(regions.contained && regions[i].paged.is_some() && !cfg!(feature = "contain-booked-as-given-canary")), ..access };
     let noted = note_mapping_locked(&mut regions[i], key, space, va, off, pages, access);
     // A new mapping can fill a cached gap.
     // Canary `memobj-resolve-stale-canary`: it does not move the epoch.
@@ -1266,17 +1290,17 @@ fn inherit_commit(
     if !o.holders.iter().any(|h| h.refs > 0 && h.key == child && h.building && h.map_va == 0) {
         return Err(MemObjError::Closed);
     }
-    let mut access = o
+    let (mut access, off) = o
         .holders
         .iter()
         .find(|h| parent.maps(h) && h.map_va == va && h.map_pages == pages)
-        .map(|h| MapAccess { write: h.map_write, max_write: h.map_max_write })
+        .map(|h| (MapAccess { write: h.map_write, max_write: h.map_max_write }, h.map_off))
         .ok_or(MemObjError::Closed)?;
     if access.write && o.cow_shared != 0 {
         return Err(MemObjError::Busy);
     }
-    let page = azos_arch::PAGE_SIZE;
-    if pages > o.page_count || pages > MAX_MEMOBJ_PAGES {
+    let page = PAGE_BYTES;
+    if off.checked_add(pages).is_none_or(|end| end > o.page_count) || pages > MAX_MEMOBJ_PAGES {
         return Err(MemObjError::Closed);
     }
     // A swappable object may have pages with no leaf (out, or restored by
@@ -1284,7 +1308,7 @@ fn inherit_commit(
     // object's frame.
     let sparse = o.attrs & ATTR_SWAPPABLE != 0 && !cfg!(feature = "swap-inherit-dense-canary");
     if (0..pages).any(|k| match leaves.leaf(va + k * page) {
-        Some((f, _)) => Some(f) != o.frame(k),
+        Some((f, _)) => Some(f) != o.frame(off + k),
         None => !sparse,
     }) {
         return Err(MemObjError::Closed);
@@ -1296,7 +1320,7 @@ fn inherit_commit(
         access.write = false;
         leaves.set_write(false);
     }
-    if !leaves_agree(leaves, va, pages, access.write, sparse) || !note_mapping_locked(o, child, space, va, 0, pages, access) {
+    if !leaves_agree(leaves, va, pages, access.write, sparse) || !note_mapping_locked(o, child, space, va, off, pages, access) {
         return Err(MemObjError::Closed);
     }
     regions.map_epoch += u64::from(!cfg!(feature = "memobj-resolve-stale-canary"));
@@ -1342,26 +1366,6 @@ impl MapAccess {
     pub const RO: MapAccess = MapAccess { write: false, max_write: false };
 }
 
-fn note_mapping_locked(region: &mut MemObj, key: u32, space: SpaceRef, va: usize, off: usize, pages: usize, access: MapAccess) -> bool {
-    for i in 0..MAX_MEMOBJ_HOLDERS {
-        let h = &mut region.holders[i];
-        if h.refs > 0 && h.key == key {
-            if h.map_va != 0 {
-                return false; // already mapped — see memobj_has_mapping()
-            }
-            h.map_va = va;
-            h.map_pages = pages;
-            h.map_off = off;
-            h.map_space = Some(space);
-            h.map_write = access.write;
-            h.map_max_write = access.max_write;
-            h.building = false;
-            return true;
-        }
-    }
-    false
-}
-
 /// Clear and return `tid`'s recorded mapping of `shm_id` as `(va, pages)`.
 /// Call this before `memobj_release` and unmap the range: a reference dropped
 /// while the dropper still has PTEs would return pages to the PMM under a live mapping.
@@ -1391,26 +1395,7 @@ pub fn memobj_take_mapping_ref(tid: u32, r: u32) -> Result<Option<(usize, usize)
     Ok(take_mapping_locked(&mut regions[i], m))
 }
 
-/// Clear and return the mapping record `m` names: its Domain's, in its space.
-fn take_mapping_locked(region: &mut MemObj, m: Mapper) -> Option<(usize, usize)> {
-    let h = region.holders.iter_mut().find(|h| m.maps(h))?;
-    let out = (h.map_va, h.map_pages);
-    h.clear_mapping();
-    Some(out)
-}
-
-/// [`take_mapping_locked`] with the page-table root the mapping lives in.
-fn take_mapping_root_locked(region: &mut MemObj, key: u32) -> Option<(usize, usize, usize)> {
-    for i in 0..MAX_MEMOBJ_HOLDERS {
-        let h = &mut region.holders[i];
-        if h.refs > 0 && h.key == key && h.map_va != 0 {
-            let out = (h.root(), h.map_va, h.map_pages);
-            h.clear_mapping();
-            return Some(out);
-        }
-    }
-    None
-}
+const PAGE_BYTES: usize = azos_arch::PAGE_SIZE;
 
 /// The region `tid` maps at `va`: `(packed reference, byte offset)`, or `None`
 /// when nothing covers it or the kernel may not read the page (Paged and not
@@ -1649,7 +1634,7 @@ fn mapped_word_locked(region: &MemObj, i: usize, h: usize, m: Mapper, va: usize)
 /// The physical address of page `page_idx` of the region a packed reference
 /// names: `Ok(None)` past the region's last page, and for a page of a Paged
 /// object that is not in the cache (it has no frame: a map must not install
-/// address 0; [`memobj_paged_frame_ref`] brings it in).
+/// address 0; [`memobj_paged_frame_mapped_ref`] brings it in).
 pub fn memobj_page_phys_ref(r: u32, page_idx: usize) -> Result<Option<usize>, MemObjError> {
     let regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
@@ -1723,8 +1708,7 @@ pub fn memobj_with_span_ref<R>(r: u32, bytes: usize, f: impl FnOnce(usize) -> R)
     let region = &regions[i];
     let pages = bytes.div_ceil(page);
     let hidden = region.attrs & KERNEL_BLIND != 0 && !cfg!(feature = "memobj-no-kernel-map-canary");
-    let shared = pages.min(64) as u32;
-    let shared_mask = if shared >= 64 { u64::MAX } else { (1u64 << shared) - 1 };
+    let shared_mask = all_pages(pages);
     if bytes == 0
         || pages > region.page_count
         || hidden
@@ -1755,8 +1739,7 @@ pub fn memobj_write_pin(r: u32, bytes: usize, out: &mut [usize]) -> Result<Optio
     let region = &mut regions[i];
     let pages = bytes.div_ceil(page);
     let hidden = region.attrs & ATTR_NO_KERNEL_MAP != 0 && !cfg!(feature = "memobj-no-kernel-map-canary");
-    let shared = pages.min(64) as u32;
-    let shared_mask = if shared >= 64 { u64::MAX } else { (1u64 << shared) - 1 };
+    let shared_mask = all_pages(pages);
     if bytes == 0
         || pages > region.page_count
         || pages > out.len()
@@ -1767,9 +1750,6 @@ pub fn memobj_write_pin(r: u32, bytes: usize, out: &mut [usize]) -> Result<Optio
         || region.all_resident(pages) != Some(true)
     {
         return Ok(None);
-    }
-    if region.purge == PurgeState::Purged {
-        return Err(MemObjError::Purged);
     }
     acquire_locked(region, MEMOBJ_KERNEL_OWNER).ok_or(MemObjError::Closed)?;
     for (k, slot) in out[..pages].iter_mut().enumerate() {
@@ -1920,9 +1900,12 @@ fn drop_refs_locked(region: &mut MemObj, idx: usize, n: u32) -> Reclaim {
         // naming this region is stale from here on, whichever table holds it.
         // A frame a clone still shares (`cow_shared`) goes back only when the
         // last sharer lets go of it.
-        for i in 0..region.page_count {
-            freed.take(region, i);
+        if region.view_of == 0 {
+            for i in 0..region.page_count {
+                freed.take(region, i);
+            }
         }
+        freed.unpin = region.view_of;
         // Given back to the Domain that holds the charge, from whichever task
         // drops the last reference (the budget is atomic).
         // A page that is out gave its charge back when it left. Canary
@@ -1956,11 +1939,13 @@ struct Reclaim {
     /// The object whose pages are in the compressed pool, which ended: their
     /// entries go with it. 0: none.
     forget: u32,
+    /// A view's parent, whose kernel reference goes back after the lock. 0: none.
+    unpin: u32,
 }
 
 impl Reclaim {
     const fn new() -> Self {
-        Self { frames: [0; MAX_MEMOBJ_PAGES], shared: 0, n: 0, forget: 0 }
+        Self { frames: [0; MAX_MEMOBJ_PAGES], shared: 0, n: 0, forget: 0, unpin: 0 }
     }
 
     fn is_full(&self) -> bool {
@@ -1991,8 +1976,11 @@ impl Reclaim {
         }
         for (k, &p) in self.frames[..self.n].iter().enumerate() {
             if self.shared & (1u64 << k) == 0 || crate::cow::page_decref(p) {
-                let _ = crate::pmm::free_page(crate::addr::PhysAddr::new(p));
+                crate::pmm::free_page(crate::addr::PhysAddr::new(p));
             }
+        }
+        if self.unpin != 0 {
+            memobj_frames_unpin(self.unpin);
         }
     }
 }
@@ -2045,8 +2033,14 @@ fn forget_space(key: u32, root: usize) {
     let mut regions = MEMOBJS.lock();
     for region in regions.regions.iter_mut().filter(|r| r.active) {
         let any_space = cfg!(feature = "memobj-mapping-by-domain-canary");
-        for h in region.holders.iter_mut().filter(|h| h.refs > 0 && h.key == key && h.map_va != 0 && (any_space || h.root() == root)) {
-            h.clear_mapping();
+        for hi in 0..MAX_MEMOBJ_HOLDERS {
+            let h = &region.holders[hi];
+            if h.refs > 0 && h.key == key && h.map_va != 0 && (any_space || h.root() == root) {
+                if !cfg!(feature = "file-forget-space-no-dirty-canary") {
+                    end_write_mapping_locked(region, hi);
+                }
+                region.holders[hi].clear_mapping();
+            }
         }
     }
 }
@@ -2062,11 +2056,13 @@ fn drop_last_mapping(id: usize, key: u32, own: usize) {
     if !region.active {
         return;
     }
-    let Some(h) = region.holders.iter_mut().find(|h| h.refs > 0 && h.key == key) else { return };
-    h.building = false;
-    if h.map_va == 0 {
+    let Some(hi) = region.holders.iter().position(|h| h.refs > 0 && h.key == key) else { return };
+    region.holders[hi].building = false;
+    if region.holders[hi].map_va == 0 {
         return;
     }
+    end_write_mapping_locked(region, hi);
+    let h = &mut region.holders[hi];
     let (root, va, pages) = (h.root(), h.map_va, h.map_pages);
     h.clear_mapping();
     if own != 0 && root != own && !cfg!(feature = "memobj-last-release-no-unmap-canary") {
@@ -2102,7 +2098,8 @@ pub fn memobj_domains_share(from: u32, to: u32) -> bool {
 
 /// The Domain `from` was left for `to`: holdings, ownership and charge become
 /// `to`'s, mapping records included. A row of an object `to` already holds is
-/// left ([`memobj_domains_share`]). Metadata is charged to `to`, best effort.
+/// left ([`memobj_domains_share`]). Metadata follows its record to `to`: a
+/// refused charge cannot undo the swap, and the ledger's discharge stops at what it holds.
 ///
 /// Canary `memobj-rekey-skipped-canary`: nothing is moved.
 #[cfg(feature = "driver-swap")]
@@ -2110,7 +2107,7 @@ pub fn memobj_rekey(from: u32, to: u32) {
     if from == to || from == 0 || to == 0 || cfg!(feature = "memobj-rekey-skipped-canary") {
         return;
     }
-    let mut charged = 0u32;
+    let mut metas = 0u32;
     {
         let mut regions = MEMOBJS.lock();
         for r in regions.regions.iter_mut().filter(|r| r.active) {
@@ -2119,7 +2116,10 @@ pub fn memobj_rekey(from: u32, to: u32) {
             }
             if r.charge_key == from {
                 r.charge_key = to;
-                charged += 1;
+            }
+            if r.meta_key == from {
+                r.meta_key = to;
+                metas += 1;
             }
             if r.holders.iter().any(|h| h.refs > 0 && h.key == to) {
                 continue;
@@ -2131,7 +2131,7 @@ pub fn memobj_rekey(from: u32, to: u32) {
         // Cached answers name the old key.
         regions.map_epoch += 1;
     }
-    for _ in 0..charged {
+    for _ in 0..metas {
         let _ = host().meta_charge(to, MEMOBJ_KMEM_BYTES);
     }
 }
@@ -2245,6 +2245,10 @@ pub fn memobj_protect_ref(tid: u32, r: u32, write: bool) -> Result<(), MemObjErr
     let region = &mut regions[i];
     reclaim_sole_frames(region);
     let shared = region.cow_shared != 0;
+    // A file's mapping is written or not by its record alone: containment owns the difference between `map_write` and `map_max_write`.
+    if region.paged.is_some() && !cfg!(feature = "file-protect-reaches-canary") {
+        return Err(MemObjError::BadArg);
+    }
     let h = region
         .holders
         .iter_mut()
@@ -2269,6 +2273,9 @@ pub fn memobj_protect_ref(tid: u32, r: u32, write: bool) -> Result<(), MemObjErr
 /// alone again (count back to "one holder"), so the mark goes. The
 /// compare-and-swap tells a sole owner from one a fresh clone just joined.
 fn reclaim_sole_frames(region: &mut MemObj) {
+    if region.cow_shared == 0 {
+        return;
+    }
     for page in 0..region.page_count {
         let bit = 1u64 << page;
         if region.cow_shared & bit != 0 {
@@ -2338,7 +2345,7 @@ pub fn memobj_cow_break(r: u32, page: usize) -> Result<(), MemObjError> {
     });
     let Some(i) = still else {
         drop(regions);
-        let _ = crate::pmm::free_page(fresh);
+        crate::pmm::free_page(fresh);
         return Err(MemObjError::Busy);
     };
     let o = &mut regions[i];
@@ -2351,7 +2358,7 @@ pub fn memobj_cow_break(r: u32, page: usize) -> Result<(), MemObjError> {
     drop(regions);
     // Our share of `old` is given up; the last sharer frees it.
     if crate::cow::page_decref(old) {
-        let _ = crate::pmm::free_page(crate::addr::PhysAddr::new(old));
+        crate::pmm::free_page(crate::addr::PhysAddr::new(old));
     }
     Ok(())
 }
@@ -2395,68 +2402,16 @@ pub fn memobj_clone(tid: u32, src: u32, owner_task: u32, perms: MemPerms) -> Res
     let uncharge = || uncharge_region(key, n);
 
     let mut pages = [0usize; MAX_MEMOBJ_PAGES];
-    // One hold: a reference for `tid`, the decision, and the share.
-    let lazy = {
-        let mut regions = MEMOBJS.lock();
-        let i = match live_index(&regions, src) {
-            Ok(i) => i,
-            Err(e) => {
-                drop(regions);
-                uncharge();
-                return Err(e);
-            }
-        };
-        // Purged since the look above: the frames the copy would read are gone.
-        if regions[i].purge == PurgeState::Purged {
-            drop(regions);
+    let lazy = match clone_begin(src, holder, &mut pages[..n]) {
+        Ok(lazy) => lazy,
+        Err(e) => {
             uncharge();
-            return Err(MemObjError::Purged);
-        }
-        // A page that is out has no frame to share or copy. A leaf an install
-        // wrote and has not yet covered may still be writable after a protect,
-        // which `may_write_frames` cannot see: no snapshot until it is.
-        // Canary `clone-install-ignored-canary`: installs in flight are not asked.
-        let installing = regions[i].installing.iter().any(|&n| n != 0) && !cfg!(feature = "clone-install-ignored-canary");
-        if away_pages(&regions[i]) != 0 || installing {
-            drop(regions);
-            uncharge();
-            return Err(MemObjError::Busy);
-        }
-        if acquire_locked(&mut regions[i], holder).is_none() {
-            drop(regions);
-            uncharge();
-            return Err(MemObjError::Closed);
-        }
-        let o = &mut regions[i];
-        let writable_somewhere = o.holders.iter().any(MemHolder::may_write_frames);
-        for (k, slot) in pages[..n].iter_mut().enumerate() {
-            *slot = o.frame(k).unwrap_or(0);
-        }
-        if !writable_somewhere && o.kind == MemKind::Anon {
-            let mut shared = 0usize;
-            for &p in &pages[..n] {
-                if crate::cow::page_addref(p).is_err() {
-                    break;
-                }
-                shared += 1;
-            }
-            if shared == n {
-                o.cow_shared |= if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
-                true
-            } else {
-                for &p in &pages[..shared] {
-                    let _ = crate::cow::page_decref(p);
-                }
-                false
-            }
-        } else {
-            false
+            return Err(e);
         }
     };
 
     let result = if lazy {
-        let mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
-        claim_slot_cow(owner_key, &pages[..n], &spec, key, mask, None).ok_or(MemObjError::NoMem).inspect_err(|_| {
+        claim_slot_cow(owner_key, &pages[..n], &spec, key, all_pages(n), None).ok_or(MemObjError::NoMem).inspect_err(|_| {
             for &p in &pages[..n] {
                 let _ = crate::cow::page_decref(p);
             }
@@ -2464,23 +2419,94 @@ pub fn memobj_clone(tid: u32, src: u32, owner_task: u32, perms: MemPerms) -> Res
     } else {
         copy_into_new(&pages[..n], owner_key, &spec, key)
     };
-    // The temporary reference goes back whichever way it ended. `tid` may
-    // have had none before (then its holder entry goes with it) or others.
-    {
-        let mut regions = MEMOBJS.lock();
-        let freed = live_index(&regions, src).ok().and_then(|i| {
-            let idx = (0..MAX_MEMOBJ_HOLDERS).find(|&k| regions[i].holders[k].refs > 0 && regions[i].holders[k].key == holder)?;
-            Some(drop_refs_locked(&mut regions[i], idx, 1))
-        });
-        drop(regions);
-        if let Some(f) = freed {
-            f.free();
-        }
-    }
+    clone_end(src, holder, !lazy, lazy && result.is_err());
     if result.is_err() {
         uncharge();
     }
     result
+}
+
+/// The bit of page `idx`; none past the 64th, which no object has.
+fn page_bit(idx: usize) -> u64 {
+    if idx < 64 { 1u64 << idx } else { 0 }
+}
+
+/// Bits of the first `n` pages.
+fn all_pages(n: usize) -> u64 {
+    u64::MAX.checked_shr(64u32.saturating_sub(n as u32)).unwrap_or(0)
+}
+
+/// Take `tid`'s temporary reference and snapshot the frames of `src` into
+/// `pages`. `true`: they are shared copy-on-write. `false`: the caller copies, and
+/// the kernel's reference keeps the frames in place until [`clone_end`].
+fn clone_begin(src: u32, holder: u32, pages: &mut [usize]) -> Result<bool, MemObjError> {
+    let mut regions = MEMOBJS.lock();
+    let i = live_index(&regions, src)?;
+    if regions[i].purge == PurgeState::Purged {
+        return Err(MemObjError::Purged);
+    }
+    // A page that is out has no frame to share or copy. A leaf an install
+    // wrote and has not yet covered may still be writable after a protect,
+    // which `may_write_frames` cannot see: no snapshot until it is.
+    // Canary `clone-install-ignored-canary`: installs in flight are not asked.
+    let installing = regions[i].installing.iter().any(|&n| n != 0) && !cfg!(feature = "clone-install-ignored-canary");
+    if away_pages(&regions[i]) != 0 || installing {
+        return Err(MemObjError::Busy);
+    }
+    let o = &mut regions[i];
+    acquire_locked(o, holder).ok_or(MemObjError::Closed)?;
+    let writable_somewhere = o.holders.iter().any(MemHolder::may_write_frames);
+    for (k, slot) in pages.iter_mut().enumerate() {
+        *slot = o.frame(k).unwrap_or(0);
+    }
+    let is_pipe = pipe_header(o).is_some();
+    if !writable_somewhere && !is_pipe && o.kind == MemKind::Anon && share_frames(o, pages) {
+        return Ok(true);
+    }
+    // Purge and swap leave an object the kernel holds.
+    if acquire_locked(o, MEMOBJ_KERNEL_OWNER).is_none() {
+        let freed = holder_index(o, holder).map(|idx| drop_refs_locked(o, idx, 1));
+        drop(regions);
+        if let Some(f) = freed {
+            f.free();
+        }
+        return Err(MemObjError::Busy);
+    }
+    Ok(false)
+}
+
+/// One more sharer on each frame of `pages`, all or none; the object's pages are then copy-on-write.
+fn share_frames(o: &mut MemObj, pages: &[usize]) -> bool {
+    let shared = pages.iter().take_while(|&&p| crate::cow::page_addref(p).is_ok()).count();
+    if shared == pages.len() {
+        o.cow_shared |= all_pages(pages.len());
+        return true;
+    }
+    for &p in &pages[..shared] {
+        let _ = crate::cow::page_decref(p);
+    }
+    false
+}
+
+/// Give back what [`clone_begin`] took, whichever way the clone ended. `tid` may
+/// have had no reference before (then its holder entry goes with it) or others.
+/// `reclaim`: a failed share left the pages marked shared with nobody.
+fn clone_end(src: u32, holder: u32, pinned: bool, reclaim: bool) {
+    let mut regions = MEMOBJS.lock();
+    let freed = live_index(&regions, src).ok().and_then(|i| {
+        if reclaim {
+            reclaim_sole_frames(&mut regions[i]);
+        }
+        let idx = holder_index(&regions[i], holder)?;
+        Some(drop_refs_locked(&mut regions[i], idx, 1))
+    });
+    drop(regions);
+    if let Some(f) = freed {
+        f.free();
+    }
+    if pinned {
+        memobj_frames_unpin(src);
+    }
 }
 
 /// The eager half of [`memobj_clone`]: a fresh frame per page of `src_pages`
@@ -2813,10 +2839,12 @@ impl PipeWakes {
 fn pipe_header(region: &MemObj) -> Option<azos_bytepipe::Header> {
     // A Paged object is a file's pages: never a pipe (a file may hold the magic
     // word, and the header's recovery writes), and its first page may not be in
-    // the cache at all (no frame to read).
+    // the cache at all (no frame to read). A page a clone shares is never
+    // written: the header's counts would change under the clone too.
     if region.page_count == 0
         || region.attrs & KERNEL_BLIND != 0
         || region.kind == MemKind::Paged
+        || region.cow_shared & 1 != 0
     {
         return None;
     }
@@ -2971,7 +2999,9 @@ fn pipe_drop_all_ref_key(key: u32, r: u32) {
 
 /// The kernel's view of the region `r` for a pipe call it makes itself: each
 /// page's direct-map address, written to `out`, and the page count. The region
-/// must be read-write; `ATTR_NO_KERNEL_MAP` or longer than `out` is `BadArg`.
+/// must be Anon or Contig and read-write with every page resident; `ATTR_NO_KERNEL_MAP`
+/// or longer than `out` is `BadArg`, and a page a clone shares is `Busy`: the
+/// kernel writes through these addresses.
 /// The kernel takes a reference booked to no task so the frames outlive a
 /// holder that lets go; [`memobj_frames_unpin`] gives it back.
 pub fn memobj_frames_pin(r: u32, out: &mut [usize]) -> Result<usize, MemObjError> {
@@ -2979,6 +3009,7 @@ pub fn memobj_frames_pin(r: u32, out: &mut [usize]) -> Result<usize, MemObjError
     let i = live_index(&regions, r)?;
     let region = &mut regions[i];
     if region.attrs & KERNEL_BLIND != 0
+        || !matches!(region.kind, MemKind::Anon | MemKind::Contig)
         || region.perms != MemPerms::ReadWrite
         || region.page_count == 0
         || region.page_count > out.len()
@@ -2988,10 +3019,14 @@ pub fn memobj_frames_pin(r: u32, out: &mut [usize]) -> Result<usize, MemObjError
     if region.purge == PurgeState::Purged {
         return Err(MemObjError::Purged);
     }
-    acquire_locked(region, MEMOBJ_KERNEL_OWNER).ok_or(MemObjError::Closed)?;
-    for (k, slot) in out.iter_mut().enumerate().take(region.page_count) {
-        *slot = crate::addr::phys_to_virt(region.frame(k).unwrap_or(0));
+    reclaim_sole_frames(region);
+    if region.cow_shared & all_pages(region.page_count) != 0 {
+        return Err(MemObjError::Busy);
     }
+    for (k, slot) in out.iter_mut().enumerate().take(region.page_count) {
+        *slot = crate::addr::phys_to_virt(region.frame(k).ok_or(MemObjError::BadArg)?);
+    }
+    acquire_locked(region, MEMOBJ_KERNEL_OWNER).ok_or(MemObjError::Closed)?;
     Ok(region.page_count)
 }
 
@@ -3183,7 +3218,7 @@ fn paged_page_in(r: u32, idx: usize) -> Result<(), PagedError> {
     // SAFETY: allocated just above and published nowhere yet.
     let bytes = unsafe { frame_bytes(frame.as_usize()) };
     if let Err(e) = crate::pager::fill_page(backing, &key, off, size, bytes) {
-        let _ = crate::pmm::free_page(frame);
+        crate::pmm::free_page(frame);
         return Err(PagedError::Io(e));
     }
     let mut regions = MEMOBJS.lock();
@@ -3194,27 +3229,26 @@ fn paged_page_in(r: u32, idx: usize) -> Result<(), PagedError> {
         }
         other => {
             drop(regions);
-            let _ = crate::pmm::free_page(frame);
+            crate::pmm::free_page(frame);
             other.map(|_| ()).map_err(PagedError::from)
         }
     }
 }
 
 /// Frame of page `idx` of the Paged object `r`, filled from the file if uncached.
-/// `write` dirties it. The frame belongs to the cache; a drop of a clean page
-/// removes the PTE, so a mapper records, installs, then asks again.
+/// `write` dirties it. The frame belongs to the cache and a clean-page drop may
+/// free it at once: only the tests, which drop nothing, hold it unpinned.
 /// `Obj(Cap(MissingPerms))` for `write` on read-only, `Obj(BadArg)` past the
 /// window or not Paged, `Obj(Busy)` if the page keeps being dropped, `Io` if the
 /// file cannot be read, `Obj(NoMem)` without a frame.
-pub fn memobj_paged_frame_ref(r: u32, idx: usize, write: bool) -> Result<usize, PagedError> {
+#[cfg(test)]
+fn memobj_paged_frame_ref(r: u32, idx: usize, write: bool) -> Result<usize, PagedError> {
     paged_frame(r, idx, write, false)
 }
 
-/// [`memobj_paged_frame_ref`] for a fault that installs the leaf at once.
-/// Drops leave the frame alone until [`memobj_install_done_ref`], so the leaf
-/// never names a frame freed between the lookup and the install. The pin is
-/// taken in the hold that reads the frame, and only when it returns one.
-pub fn memobj_paged_frame_pinned_ref(r: u32, idx: usize, write: bool) -> Result<usize, PagedError> {
+/// [`memobj_paged_frame_mapped_ref`] with no holder asked, for the tests.
+#[cfg(test)]
+fn memobj_paged_frame_pinned_ref(r: u32, idx: usize, write: bool) -> Result<usize, PagedError> {
     paged_frame(r, idx, write, true)
 }
 
@@ -3477,7 +3511,7 @@ pub fn memobj_paged_writeback_ref(r: u32) -> Result<usize, PagedError> {
             st.flushing |= bit;
             (st.backing, st.key, paged_file_off(st, idx), st.size, phys)
         };
-        // SAFETY: pinned by `flushing`, which the drop and the kernel's write honour.
+        // SAFETY: `flushing` is honoured by the clean drop, the forget, the close and the kernel's write; the caller's reference keeps the object, so no last release frees the frame.
         let src = unsafe { frame_bytes(phys) };
         let res = crate::pager::write_back_page(backing, &key, off, size, src);
         {
@@ -3647,17 +3681,33 @@ pub fn memobj_paged_forget_ref(r: u32, from: u64) -> Result<(), PagedError> {
     Ok(())
 }
 
+/// The first page a resize of the cache to `new_size` drops.
+fn set_size_from(o: &MemObj, st: &PagedState, new_size: u64) -> usize {
+    if new_size > st.size { paged_page_of(o, st, st.size) } else { 0 }
+}
+
 /// Attach Paged object `r` to a file of `new_size` bytes. The same size is a no-op.
 /// A longer file drops the old-end page (zeros past it are file bytes now) and
 /// the pages after it; a shorter file drops every page. Dirty pages are written
-/// back first, at the old size. `Obj(Busy)` if a page that must go stays dirty
-/// or in write-back; `Io` if write-back fails (nothing changed).
+/// back first, at the old size, and a writable mapping of a page that must go is
+/// revoked before that, so a write after the write-back faults and shows as dirty.
+/// `Obj(Busy)` if a page that must go stays dirty or in write-back; `Io` if
+/// write-back fails (nothing changed).
 pub fn memobj_paged_set_size_ref(r: u32, new_size: u64) -> Result<(), PagedError> {
     for _ in 0..PAGED_TRIES {
         let old = {
             let regions = MEMOBJS.lock();
             let i = paged_slot(&regions, r)?;
-            regions[i].paged.map_or(0, |st| st.size)
+            let o = &regions[i];
+            let size = o.paged.map_or(0, |st| st.size);
+            if let Some(st) = o.paged.filter(|_| size != new_size) {
+                for idx in set_size_from(o, &st, new_size)..o.page_count {
+                    if o.frame(idx).is_some() && writable_mapped(o, idx) {
+                        unmap_frame_in(o, idx);
+                    }
+                }
+            }
+            size
         };
         if old == new_size {
             return Ok(());
@@ -3670,7 +3720,7 @@ pub fn memobj_paged_set_size_ref(r: u32, new_size: u64) -> Result<(), PagedError
         if st.size != old {
             continue; // attached at another size meanwhile: decide again
         }
-        let from = if new_size > old { paged_page_of(o, &st, old) } else { 0 };
+        let from = set_size_from(o, &st, new_size);
         // Dirtied since the write-back: the loop writes it at the old size.
         if (from..o.page_count).any(|idx| st.dirty & (1u64 << idx) != 0) {
             continue;
@@ -3771,25 +3821,23 @@ pub fn memobj_pin_for_map(r: u32) -> Result<bool, MemObjError> {
 }
 
 /// May reclaim take this object's frames now? `mem_locked` answers whether a
-/// Domain key is on a `mem = "locked"` row.
-fn purgeable(o: &MemObj, mem_locked: fn(u32) -> bool) -> bool {
-    // Canary `memobj-purge-held-canary`: an object in use is taken too.
-    let volatile = o.purge == PurgeState::Volatile || (cfg!(feature = "memobj-purge-held-canary") && o.purge == PurgeState::Held);
-    // Canary `memobj-purge-kernel-held-canary`: the kernel's own reference
+/// Domain key is on a `mem = "locked"` row. Frames a gone clone shared are
+/// sole again first.
+fn purgeable(o: &mut MemObj, mem_locked: fn(u32) -> bool) -> bool {
+    reclaim_sole_frames(o);
+    // Canaries: `memobj-purge-held-canary` takes an object in use too;
+    // `memobj-purge-kernel-held-canary`: the kernel's own reference
     // (`memobj_frames_pin`: direct-map addresses of the frames; a guest's RAM)
-    // does not stop the purge.
-    let kernel_held = o.holders.iter().any(|h| h.refs > 0 && h.key == MEMOBJ_KERNEL_OWNER)
-        && !cfg!(feature = "memobj-purge-kernel-held-canary");
-    // Canary `memobj-purge-locked-canary`: a `mem = "locked"` Domain's object
-    // is taken like any other.
-    let locked = o.charge_key != 0 && mem_locked(o.charge_key) && !cfg!(feature = "memobj-purge-locked-canary");
+    // does not stop the purge; `memobj-purge-locked-canary`: a `mem = "locked"`
+    // Domain's object is taken like any other. The Domain is asked last:
+    // `mem_locked` scans the tasks.
     o.active
         && o.attrs & ATTR_VOLATILE != 0
-        && volatile
+        && (o.purge == PurgeState::Volatile || (cfg!(feature = "memobj-purge-held-canary") && o.purge == PurgeState::Held))
         && o.cow_shared == 0
         && !any_pinned(o)
-        && !kernel_held
-        && !locked
+        && !(o.holders.iter().any(|h| h.refs > 0 && h.key == MEMOBJ_KERNEL_OWNER) && !cfg!(feature = "memobj-purge-kernel-held-canary"))
+        && !(o.charge_key != 0 && mem_locked(o.charge_key) && !cfg!(feature = "memobj-purge-locked-canary"))
 }
 
 /// Take the frames of volatile object `o`: unmap it from every holder, take the
@@ -3833,7 +3881,7 @@ pub fn memobj_purge_volatile(max_pages: usize, mem_locked: fn(u32) -> bool) -> u
     let mut from = 0usize;
     while freed < max_pages {
         let mut regions = MEMOBJS.lock();
-        let Some(i) = (from..MAX_MEMOBJS).find(|&i| purgeable(&regions[i], mem_locked)) else { break };
+        let Some(i) = (from..MAX_MEMOBJS).find(|&i| purgeable(&mut regions[i], mem_locked)) else { break };
         from = i + 1;
         let (key, pages, frames) = purge_locked(&mut regions[i]);
         drop(regions);
@@ -3862,12 +3910,13 @@ pub fn container_ident(container: u64) -> Option<u32> {
 /// object is taken like an opted-in one. Canary `object-mapper-pin-canary`:
 /// only the object's owner is asked whether its memory is pinned, not each
 /// mapper.
-fn swap_candidate(o: &MemObj, key: u32) -> bool {
+fn swap_candidate(o: &mut MemObj, key: u32) -> bool {
     swap_eligible(o, key) && pinning_holder(o).is_none()
 }
 
 /// The object is the storm's by owner, kind and opt-in, whoever maps it.
-fn swap_eligible(o: &MemObj, key: u32) -> bool {
+fn swap_eligible(o: &mut MemObj, key: u32) -> bool {
+    reclaim_sole_frames(o);
     let opted = o.attrs & ATTR_SWAPPABLE != 0 || cfg!(feature = "swappable-ignored-canary");
     o.active
         && key != 0
@@ -3921,8 +3970,8 @@ pub struct AgedObject {
 /// pages, and pages mappers used since the last pass. `harvest` runs under the
 /// table lock. `None` when no object is left.
 pub fn memobj_age_next(key: u32, from: usize, harvest: &dyn Fn(usize, usize, usize) -> u64) -> Option<AgedObject> {
-    let regions = MEMOBJS.lock();
-    let i = (from..MAX_MEMOBJS).find(|&i| swap_candidate(&regions[i], key))?;
+    let mut regions = MEMOBJS.lock();
+    let i = (from..MAX_MEMOBJS).find(|&i| swap_candidate(&mut regions[i], key))?;
     let o = &regions[i];
     let mut resident = 0u64;
     for idx in 0..o.page_count {
@@ -3944,8 +3993,8 @@ pub fn memobj_age_next(key: u32, from: usize, harvest: &dyn Fn(usize, usize, usi
 /// ask for pages? For the age table's walk, which keeps Domains apart.
 pub fn memobj_swap_owned(container: u64, key: u32) -> bool {
     let Some(r) = container_ident(container) else { return false };
-    let regions = MEMOBJS.lock();
-    live_index(&regions, r).is_ok_and(|i| swap_candidate(&regions[i], key))
+    let mut regions = MEMOBJS.lock();
+    live_index(&regions, r).is_ok_and(|i| swap_candidate(&mut regions[i], key))
 }
 
 /// Take page `idx` of `ident` out of every mapping for Domain `key`'s storm.
@@ -3955,7 +4004,7 @@ pub fn memobj_swap_take(ident: u32, idx: usize, key: u32) -> Take {
     let mut regions = MEMOBJS.lock();
     let Ok(i) = live_index(&regions, ident) else { return Take::Not };
     let o = &mut regions[i];
-    let bit = 1u64 << idx;
+    let bit = page_bit(idx);
     if idx >= o.page_count || !swap_eligible(o, key) {
         return Take::Not;
     }
@@ -4015,7 +4064,7 @@ pub fn memobj_swap_publish(ident: u32, idx: usize) -> bool {
     let mut regions = MEMOBJS.lock();
     let Ok(i) = live_index(&regions, ident) else { return false };
     let o = &mut regions[i];
-    let bit = 1u64 << idx;
+    let bit = page_bit(idx);
     if idx >= o.page_count || o.transit & bit == 0 || o.out & bit != 0 {
         return false;
     }
@@ -4031,7 +4080,7 @@ pub fn memobj_swap_put_back(ident: u32, idx: usize, frame: usize) -> bool {
     let mut regions = MEMOBJS.lock();
     let Ok(i) = live_index(&regions, ident) else { return false };
     let o = &mut regions[i];
-    let bit = 1u64 << idx;
+    let bit = page_bit(idx);
     if idx >= o.page_count || o.transit & bit == 0 || o.out & bit != 0 || o.frame(idx).is_some() {
         return false;
     }
@@ -4075,7 +4124,7 @@ pub fn memobj_fault_look(r: u32, root: usize, idx: usize) -> ObjLook {
         o.booking_waited |= booking;
         return if booking { ObjLook::Wait } else { ObjLook::Gone };
     };
-    let bit = 1u64 << idx;
+    let bit = page_bit(idx);
     if idx >= o.page_count {
         return ObjLook::Gone;
     }
@@ -4095,28 +4144,6 @@ pub fn memobj_fault_look(r: u32, root: usize, idx: usize) -> ObjLook {
             ObjLook::Frame { frame, write }
         }
     }
-}
-
-/// Does address space `root`'s record still reach page `idx` of `r` as `frame`?
-/// From the moment this holds under the table lock, an unmap, a revoke or a take
-/// finds that leaf. A `write` leaf must be one the record still allows.
-/// Canary `swap-access-unchecked-canary`: the access is not compared.
-pub fn memobj_maps_frame(r: u32, root: usize, idx: usize, frame: usize, write: bool) -> bool {
-    // Canary `swap-cover-unchecked-canary`: a leaf is never found uncovered.
-    if cfg!(feature = "swap-cover-unchecked-canary") {
-        return true;
-    }
-    let regions = MEMOBJS.lock();
-    live_index(&regions, r).is_ok_and(|i| {
-        let o = &regions[i];
-        let bit = 1u64 << idx.min(63);
-        let allowed = |h: &MemHolder| {
-            !write || cfg!(feature = "swap-access-unchecked-canary") || (h.map_write && o.perms == MemPerms::ReadWrite && o.cow_shared & bit == 0)
-        };
-        idx < o.page_count
-            && o.frame(idx) == Some(frame)
-            && o.holders.iter().any(|h| h.is_mapped() && h.root() == root && h.maps_page(idx) && allowed(h))
-    })
 }
 
 /// What [`memobj_claim_restore`] found.
@@ -4208,7 +4235,7 @@ pub fn memobj_restore_install(r: u32, idx: usize, frame: usize) -> bool {
     let mut regions = MEMOBJS.lock();
     let Ok(i) = live_index(&regions, r) else { return false };
     let o = &mut regions[i];
-    let bit = 1u64 << idx;
+    let bit = page_bit(idx);
     if idx >= o.page_count || o.transit & bit == 0 || o.out & bit == 0 || o.frame(idx).is_some() {
         return false;
     }
@@ -4283,6 +4310,7 @@ pub fn __memobj_reset_for_tests() {
     }
     regions.resolved = [[ResolveEntry::EMPTY; 2]; RESOLVE_WAYS];
     regions.map_epoch = 0;
+    regions.contained = false;
     drop(regions);
     // Every record of a mapping of the emptied table is stale.
     note_stale();
@@ -4374,6 +4402,13 @@ mod tests {
         let regions = MEMOBJS.lock();
         let i = live_index(&regions, r).expect("a live object");
         regions[i].holders.iter().filter(|h| h.refs > 0).count()
+    }
+
+    /// `tid` runs in the address space `root` until `f` returns, and its exit ends that space.
+    fn in_space(tid: u32, root: usize, f: impl FnOnce()) {
+        azos_sched::shim_set_space(tid, root);
+        f();
+        azos_sched::shim_set_space(tid, 0);
     }
 
     /// `thread` is a second thread of `leader`'s Domain until dropped.
@@ -4763,9 +4798,11 @@ mod tests {
         let earlier = memobj_clone(A, buffer, A, MemPerms::ReadOnly).expect("clone");
         let f = frame(buffer);
         let mut addrs = [0usize; 1];
-        assert_eq!(memobj_frames_pin(buffer, &mut addrs), Ok(1));
-        assert_eq!(memobj_cow_break_all(buffer), Err(MemObjError::Busy), "a break under the kernel's addresses");
-        assert_eq!(frame(buffer), f);
+        assert_eq!(memobj_frames_pin(buffer, &mut addrs), Err(MemObjError::Busy), "addresses of frames a clone shares");
+        assert_eq!(memobj_cow_break_all(buffer), Ok(()));
+        assert_ne!(frame(buffer), f);
+        assert_eq!(memobj_frames_pin(buffer, &mut addrs), Ok(1), "after the break the frames are its own");
+        assert_eq!(memobj_cow_break_all(buffer), Ok(()), "nothing is shared any more");
         assert_eq!(memobj_release_ref(A, earlier), Ok(()));
         memobj_frames_unpin(buffer);
 
@@ -5281,14 +5318,14 @@ mod tests {
         let _g = setup();
         let old = memobj_create_ref(A, 1, MemPerms::ReadWrite).expect("create");
         let p = memobj_page_phys_ref(old, 0).expect("live").expect("page 0");
-        unsafe { core::ptr::write_bytes(p as *mut u8, 0xAA, azos_arch::PAGE_SIZE) };
+        unsafe { core::ptr::write_bytes(crate::addr::phys_to_virt(p) as *mut u8, 0xAA, azos_arch::PAGE_SIZE) };
         assert_eq!(memobj_release_ref(A, old), Ok(()), "the last reference");
         assert_eq!(azos_mm::shim_free_count(p), 1, "the region's page went back");
 
         let new = memobj_create_ref(B, 1, MemPerms::ReadWrite).expect("create");
         let q = memobj_page_phys_ref(new, 0).expect("live").expect("page 0");
         assert_eq!(q, p, "precondition: the new region got the poisoned page back");
-        let bytes = unsafe { core::slice::from_raw_parts(q as *const u8, azos_arch::PAGE_SIZE) };
+        let bytes = unsafe { core::slice::from_raw_parts(crate::addr::phys_to_virt(q) as *const u8, azos_arch::PAGE_SIZE) };
         assert!(bytes.iter().all(|&b| b == 0), "a new region shows the previous owner's bytes");
     }
 
@@ -5524,8 +5561,8 @@ mod tests {
         let p0 = memobj_page_phys_ref(src, 0).unwrap().unwrap();
         let p1 = memobj_page_phys_ref(src, 1).unwrap().unwrap();
         unsafe {
-            core::ptr::write_bytes(p0 as *mut u8, 0x11, page);
-            core::ptr::write_bytes(p1 as *mut u8, 0x22, page);
+            core::ptr::write_bytes(crate::addr::phys_to_virt(p0) as *mut u8, 0x11, page);
+            core::ptr::write_bytes(crate::addr::phys_to_virt(p1) as *mut u8, 0x22, page);
         }
 
         let clone_cap = memobj_clone_cap(A, src_cap, MemPerms::ReadWrite, 0).expect("clone");
@@ -5546,16 +5583,16 @@ mod tests {
 
         let c0 = memobj_page_phys_ref(clone, 0).unwrap().unwrap();
         assert_ne!(c0, p0, "the break gave the clone a frame");
-        assert_eq!(unsafe { *(c0 as *const u8) }, 0x11, "with the same bytes");
+        assert_eq!(unsafe { *(crate::addr::phys_to_virt(c0) as *const u8) }, 0x11, "with the same bytes");
         assert!(azos_mm::cow::page_is_sole(p0), "the source is the frame's only holder again");
-        unsafe { core::ptr::write_bytes(c0 as *mut u8, 0x99, page) };
-        assert_eq!(unsafe { *(p0 as *const u8) }, 0x11, "the clone's write reached the source");
+        unsafe { core::ptr::write_bytes(crate::addr::phys_to_virt(c0) as *mut u8, 0x99, page) };
+        assert_eq!(unsafe { *(crate::addr::phys_to_virt(p0) as *const u8) }, 0x11, "the clone's write reached the source");
         assert_eq!(memobj_page_phys_ref(clone, 1), Ok(Some(p1)), "page 1 is still shared");
 
         assert_eq!(memobj_cow_break_all(clone), Ok(()));
         assert_eq!(memobj_describe_ref(clone).unwrap().cow_shared, 0);
         release(A, src_cap).expect("source released");
-        assert_eq!(unsafe { *(memobj_page_phys_ref(clone, 1).unwrap().unwrap() as *const u8) }, 0x22);
+        assert_eq!(unsafe { *(crate::addr::phys_to_virt(memobj_page_phys_ref(clone, 1).unwrap().unwrap()) as *const u8) }, 0x22);
         release(A, clone_cap).expect("clone released");
         assert_eq!(azos_mm::shim_pages_in_use(), 0, "every frame went back exactly once");
         assert_eq!(azos_sched::shim_charged(A), 0);
@@ -5588,12 +5625,12 @@ mod tests {
         let src_cap = memobj_create_cap(A, 1, &MemSpec::anon(MemPerms::ReadWrite)).unwrap();
         let src = cap_store::get(A, src_cap, CapPerms::READ).unwrap();
         let p = memobj_page_phys_ref(src, 0).unwrap().unwrap();
-        unsafe { *(p as *mut u8) = 0x5a };
+        unsafe { *(crate::addr::phys_to_virt(p) as *mut u8) = 0x5a };
         assert_eq!(memobj_note_mapping_ref(A, src, sp(ROOT_A), VA, 1, MapAccess::RW), Ok(true));
         let c = memobj_clone_cap(A, src_cap, MemPerms::ReadOnly, 1).expect("clone");
         let cr = cap_store::get(A, c, CapPerms::READ).unwrap();
         assert_ne!(memobj_page_phys_ref(cr, 0).unwrap().unwrap(), p, "a writable source is copied, not shared");
-        assert_eq!(unsafe { *(memobj_page_phys_ref(cr, 0).unwrap().unwrap() as *const u8) }, 0x5a);
+        assert_eq!(unsafe { *(crate::addr::phys_to_virt(memobj_page_phys_ref(cr, 0).unwrap().unwrap()) as *const u8) }, 0x5a);
         assert_eq!(memobj_describe_ref(cr).unwrap().cow_shared, 0);
         assert_eq!(memobj_clone_cap(A, src_cap, MemPerms::ReadOnly, 7).err(), Some(MemObjError::BadArg), "a wrong size");
         azos_sched::shim_set_limit(A, 2);
@@ -6068,6 +6105,8 @@ mod tests {
         fail_writes: AtomicBool,
         /// Run (with no lock of ours held) inside every write-back.
         in_write: StdMutex<Option<fn(u32)>>,
+        /// Run (with no lock of ours held) after the page was copied out, before the write-back returns.
+        after_write: StdMutex<Option<fn(u32)>>,
         cur: AtomicU32,
         /// Pins and unpins the regions made (`PageBacking::pin`).
         pins: AtomicU32,
@@ -6090,7 +6129,10 @@ mod tests {
             }
             let d = self.data.lock().unwrap();
             let off = off as usize;
-            let n = dst.len().min(d.len().saturating_sub(off));
+            if off >= d.len() {
+                return Ok(0);
+            }
+            let n = dst.len().min(d.len() - off);
             dst[..n].copy_from_slice(&d[off..off + n]);
             Ok(n)
         }
@@ -6108,6 +6150,11 @@ mod tests {
             let off = off as usize;
             assert!(off + src.len() <= d.len(), "a write-back lengthened the file");
             d[off..off + src.len()].copy_from_slice(src);
+            drop(d);
+            let hook = *self.after_write.lock().unwrap();
+            if let Some(f) = hook {
+                f(self.cur.load(Ordering::SeqCst));
+            }
             Ok(())
         }
     }
@@ -6122,6 +6169,7 @@ mod tests {
             fail_reads: AtomicBool::new(false),
             fail_writes: AtomicBool::new(false),
             in_write: StdMutex::new(None),
+            after_write: StdMutex::new(None),
             cur: AtomicU32::new(0),
             pins: AtomicU32::new(0),
             unpins: AtomicU32::new(0),
@@ -6129,6 +6177,7 @@ mod tests {
     }
 
     const FKEY: PageKey = PageKey([7; PAGE_KEY_LEN]);
+    const PAGE: usize = azos_arch::PAGE_SIZE;
 
     /// The cache's frame of page `i`, which must be in the cache.
     fn cached(r: u32, i: usize) -> &'static mut [u8] {
@@ -6382,7 +6431,9 @@ mod tests {
         assert_eq!(memobj_paged_drop_clean(8), 0);
         assert!(UNMAPS.lock().unwrap().is_empty());
         assert_eq!(memobj_take_mapping_ref(A, r), Ok(Some((VA, 3))));
-        assert_eq!(memobj_paged_drop_clean(8), 2, "clean once the mapping is gone");
+        assert_eq!(memobj_paged_drop_clean(8), 0, "the ended writable mapping leaves its pages to one more flush");
+        assert_eq!(memobj_paged_writeback_ref(r), Ok(2));
+        assert_eq!(memobj_paged_drop_clean(8), 2, "clean once flushed");
         assert_eq!(azos_mm::shim_pages_in_use(), 0);
 
         // The holder's reference keeps the object, so the kernel's close waits.
@@ -6625,7 +6676,10 @@ mod tests {
         (cap, cap_store::get(tid, cap, CapPerms::READ).expect("resolves"))
     }
 
+    static LOCKED_ASKED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
     fn nobody_is_locked(_key: u32) -> bool {
+        LOCKED_ASKED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         false
     }
 
@@ -6740,7 +6794,9 @@ mod tests {
         let _h = Hooks::install();
 
         let (cap, r) = create_volatile(A, 1);
+        LOCKED_ASKED.store(0, core::sync::atomic::Ordering::Relaxed);
         assert_eq!(memobj_purge_volatile(8, nobody_is_locked), 0, "an object in use was purged");
+        assert_eq!(LOCKED_ASKED.load(core::sync::atomic::Ordering::Relaxed), 0, "the locked scan ran for an object in use");
 
         assert_eq!(memobj_set_volatile_ref(A, r, true), Ok(false));
         let mut out = [0usize; 2];
@@ -6752,13 +6808,7 @@ mod tests {
         assert_ne!(memobj_describe_ref(r).unwrap().cow_shared, 0, "precondition: the frames are shared");
         assert_eq!(memobj_purge_volatile(8, nobody_is_locked), 0, "an object a clone shares was purged");
         release(A, copy).expect("the clone goes");
-        let _ = memobj_describe_ref(r);
-        // (`cow_shared` clears when the sharer is gone and the object is next written or protected.)
-        {
-            let mut regions = MEMOBJS.lock();
-            let i = live_index(&regions, r).unwrap();
-            reclaim_sole_frames(&mut regions[i]);
-        }
+        assert_ne!(memobj_describe_ref(r).unwrap().cow_shared, 0, "the mark outlives the clone");
 
         assert_eq!(memobj_pin_ref(A, r), Ok(true));
         assert_eq!(memobj_purge_volatile(8, nobody_is_locked), 0, "an object with a pinned holder was purged");
@@ -6929,9 +6979,10 @@ mod tests {
         drop(t);
         azos_sched::shim_pin_domain(key, A);
         let candidate = || {
-            let regions = MEMOBJS.lock();
+            let mut regions = MEMOBJS.lock();
             let i = live_index(&regions, r).unwrap();
-            swap_candidate(&regions[i], regions[i].charge_key)
+            let key = regions[i].charge_key;
+            swap_candidate(&mut regions[i], key)
         };
         assert!(!candidate(), "the Domain pins it after the acquiring thread is gone");
         azos_sched::shim_pin_domain(key, 0);
@@ -6967,4 +7018,261 @@ mod tests {
         memobj_release_all(B);
         assert_eq!((refs(LAYOUT.idx(r)), refs(LAYOUT.idx(shared))), (None, None), "the last member released both");
     }
+
+    /// **Canaries (by hand).** Without the kernel reference `clone_begin` takes
+    /// for a copy, "purged under the copy" and "taken under the copy" go red.
+    #[test]
+    fn clone_copy_pins_its_source() {
+        let _g = setup();
+        let _h = Hooks::install();
+        let holder = holder_key(A).unwrap();
+        let mut pages = [0usize; 2];
+
+        let (_cap, vol) = create_volatile(A, 2);
+        assert_eq!(memobj_set_volatile_ref(A, vol, true), Ok(false));
+        assert_eq!(memobj_note_mapping_ref(A, vol, sp(ROOT_A), VA, 2, MapAccess::RW), Ok(true));
+        assert_eq!(clone_begin(vol, holder, &mut pages), Ok(false), "a writable mapping: the clone copies");
+        assert_eq!(memobj_purge_volatile(8, nobody_is_locked), 0, "purged under the copy");
+        clone_end(vol, holder, true, false);
+        assert_eq!(memobj_purge_volatile(8, nobody_is_locked), 2, "the copy ended: reclaim may take it");
+
+        let swappable = MemSpec { attrs: ATTR_SWAPPABLE, ..MemSpec::anon(MemPerms::ReadWrite) };
+        let sw = memobj_create_spec(A, 2, &swappable).expect("create");
+        let key = memobj_describe_ref(sw).unwrap().charge_key;
+        assert_eq!(memobj_note_mapping_ref(A, sw, sp(ROOT_A), VA + 0x10_0000, 2, MapAccess::RW), Ok(true));
+        assert_eq!(clone_begin(sw, holder, &mut pages), Ok(false));
+        assert_eq!(memobj_swap_take(sw, 0, key), Take::Not, "taken under the copy");
+        clone_end(sw, holder, true, false);
+        let Take::Frame(f) = memobj_swap_take(sw, 0, key) else { panic!("the copy ended: the storm may take it") };
+        assert!(memobj_swap_put_back(sw, 0, f));
+    }
+
+    /// **Canaries (by hand).** Dropping `is_pipe` from `clone_begin`: the frames
+    /// of the pipe are shared. Dropping the `cow_shared` test in `pipe_header`: the
+    /// count of the shared page changes.
+    #[test]
+    fn clone_copies_a_pipe_region() {
+        const READERS: usize = 16;
+        let _g = setup();
+        azos_sched::shim_set_current(A, 0x1000);
+        let cap = memobj_create_cap(A, 1, &MemSpec::anon(MemPerms::ReadWrite)).unwrap();
+        let r = cap_store::get(A, cap, CapPerms::READ).unwrap();
+        let p = memobj_page_phys_ref(r, 0).unwrap().unwrap();
+        let header = crate::addr::phys_to_virt(p);
+        // SAFETY: the first page of a live region of this test, page aligned.
+        unsafe { azos_bytepipe::BytePipe::init(header, azos_arch::PAGE_SIZE as u32) }.expect("a pipe header");
+
+        let copy = memobj_clone_cap(A, cap, MemPerms::ReadWrite, 0).expect("clone");
+        let c = cap_store::get(A, copy, CapPerms::READ).unwrap();
+        assert_ne!(memobj_page_phys_ref(c, 0).unwrap().unwrap(), p, "a pipe's page is copied, not shared");
+        assert_eq!((memobj_describe_ref(r).unwrap().cow_shared, memobj_describe_ref(c).unwrap().cow_shared), (0, 0));
+
+        let set_shared = |bits| {
+            let mut regions = MEMOBJS.lock();
+            let i = live_index(&regions, r).unwrap();
+            regions[i].cow_shared = bits;
+        };
+        // SAFETY: a word of the header page, read.
+        let readers = || unsafe { *((header + READERS) as *const u32) };
+        assert_eq!(readers(), 1);
+        set_shared(1);
+        assert_eq!(memobj_pipe_drop(A, r, PIPE_END_READ), Ok(()));
+        assert_eq!(readers(), 1, "a header on a page a clone shares was written");
+        set_shared(0);
+    }
+
+    /// **Canaries (by hand).** Dropping the `cow_shared` test in
+    /// `memobj_frames_pin`: the `Busy` row goes red. Dropping the kind test: the
+    /// page cache's row. Back to `unwrap_or(0)`: the hole row.
+    #[test]
+    fn frames_pin_refuses_unowned_frames() {
+        let _g = setup();
+        let mut out = [0usize; 4];
+        let r = memobj_create_ref(A, 2, MemPerms::ReadWrite).expect("create");
+        let clone = memobj_clone(A, r, A, MemPerms::ReadOnly).expect("clone");
+        assert_ne!(memobj_describe_ref(r).unwrap().cow_shared, 0, "precondition: shared");
+        assert_eq!(memobj_frames_pin(r, &mut out), Err(MemObjError::Busy), "addresses the kernel may write");
+        assert_eq!(memobj_release_ref(A, clone), Ok(()));
+        assert_eq!(memobj_frames_pin(r, &mut out), Ok(2), "the sharer went");
+        memobj_frames_unpin(r);
+
+        let (_, paged, _) = window();
+        assert_eq!(memobj_frames_pin(paged, &mut out), Err(MemObjError::BadArg), "a page cache with no page in");
+        for idx in 0..3 {
+            memobj_paged_frame_ref(paged, idx, false).unwrap();
+        }
+        assert_eq!(memobj_frames_pin(paged, &mut out), Err(MemObjError::BadArg), "a page cache's frames are the cache's");
+
+        let hole = |r, idx: usize, frame: Option<usize>| {
+            let mut regions = MEMOBJS.lock();
+            let i = live_index(&regions, r).unwrap();
+            let old = regions[i].frame(idx);
+            match frame {
+                Some(f) => regions[i].set_frame(idx, f),
+                None => regions[i].clear_frame(idx),
+            }
+            old
+        };
+        let kept = hole(r, 1, None);
+        assert_eq!(memobj_frames_pin(r, &mut out), Err(MemObjError::BadArg), "physical page 0 is no buffer");
+        assert_eq!(memobj_info(LAYOUT.idx(r)).map(|i| i.1), Some(1), "a refusal took no reference");
+        hole(r, 1, kept);
+    }
+
+    /// **Canary (by hand).** Dropping the `reclaim_sole_frames` calls in
+    /// `swap_eligible` and `purgeable`: the sections after the clone's release go red.
+    #[test]
+    fn freed_clone_unpins_source() {
+        let _g = setup();
+        let _h = Hooks::install();
+        let swappable = MemSpec { attrs: ATTR_SWAPPABLE, ..MemSpec::anon(MemPerms::ReadWrite) };
+        let cap = memobj_create_cap(A, 1, &swappable).expect("create");
+        let r = cap_store::get(A, cap, CapPerms::READ).unwrap();
+        let key = memobj_describe_ref(r).unwrap().charge_key;
+        let copy = memobj_clone_cap(A, cap, MemPerms::ReadWrite, 0).expect("clone");
+        assert_eq!(memobj_swap_take(r, 0, key), Take::Not, "a clone shares the frame");
+        release(A, copy).expect("the clone goes");
+        assert_ne!(memobj_describe_ref(r).unwrap().cow_shared, 0, "the mark outlives the clone");
+        let Take::Frame(f) = memobj_swap_take(r, 0, key) else { panic!("the frame is the source's alone again") };
+        assert_eq!(memobj_describe_ref(r).unwrap().cow_shared, 0);
+        assert!(memobj_swap_put_back(r, 0, f));
+
+        let (vcap, v) = create_volatile(A, 1);
+        assert_eq!(memobj_set_volatile_ref(A, v, true), Ok(false));
+        let vcopy = memobj_clone_cap(A, vcap, MemPerms::ReadWrite, 0).expect("clone");
+        assert_eq!(memobj_purge_volatile(8, nobody_is_locked), 0, "a clone shares the frame");
+        release(A, vcopy).expect("the clone goes");
+        assert_eq!(memobj_purge_volatile(8, nobody_is_locked), 1);
+    }
+
+    /// **Canaries (by hand).** The view freeing its frames: the first count goes
+    /// red. Dropping the view's reference on its parent: the last one.
+    #[test]
+    fn kernel_view_owns_no_frames() {
+        let _g = setup();
+        let (kr, _) = memobj_create_kernel(2, &MemSpec::contig(MemPerms::ReadWrite, false)).expect("kernel object");
+        let in_use = azos_mm::shim_pages_in_use();
+        let v = memobj_create_kernel_view(kr, 0, 1, MemPerms::ReadOnly).expect("a view");
+        memobj_frames_unpin(v);
+        assert_eq!(azos_mm::shim_pages_in_use(), in_use, "the view's last reference freed the parent's frame");
+        assert_eq!(memobj_info(LAYOUT.idx(v)), None);
+        assert_eq!(memobj_info(LAYOUT.idx(kr)).map(|i| i.1), Some(1), "the view's hold on the parent is gone with it");
+
+        let v = memobj_create_kernel_view(kr, 1, 1, MemPerms::ReadOnly).expect("a view");
+        memobj_frames_unpin(kr);
+        assert_eq!(azos_mm::shim_pages_in_use(), in_use, "the parent was freed under a live view");
+        assert!(memobj_page_phys_ref(v, 0).unwrap().is_some());
+        memobj_frames_unpin(v);
+        assert_eq!(azos_mm::shim_pages_in_use(), in_use - 2, "the last of the two frees both frames");
+    }
+
+    /// **Canary.** `memobj-rekey-skipped-canary`, and by hand: leaving `meta_key`
+    /// out of the rekey: the joined Domain keeps a record's bytes after the object ends.
+    #[test]
+    #[cfg(feature = "driver-swap")]
+    fn rekey_gives_back_meta_charge() {
+        use crate::cap_store::{kmem_fake, KMEM_MEMOBJ_META};
+        let _g = setup();
+        let _h = Hooks::install();
+        kmem_fake::install();
+        let (from, to) = (holder_key(B).unwrap(), holder_key(A).unwrap());
+        kmem_fake::forget(from);
+        kmem_fake::forget(to);
+        azos_sched::shim_set_current(B, 0x1000);
+        let r = memobj_create_ref(B, 1, MemPerms::ReadWrite).expect("create");
+        assert_eq!(kmem_fake::used(from, KMEM_MEMOBJ_META), MEMOBJ_KMEM_BYTES);
+        memobj_rekey(from, to);
+        assert_eq!(kmem_fake::used(to, KMEM_MEMOBJ_META), MEMOBJ_KMEM_BYTES, "the record is the joined Domain's");
+        azos_sched::shim_set_shared(A, Some(false));
+        memobj_release_all(A);
+        assert_eq!(memobj_info(LAYOUT.idx(r)), None);
+        assert_eq!(kmem_fake::used(to, KMEM_MEMOBJ_META), 0, "given back to the Domain that was charged");
+        kmem_fake::forget(from);
+        kmem_fake::forget(to);
+    }
+
+    /// **Canary (by hand).** Dropping the revoke in `memobj_paged_set_size_ref`:
+    /// no unmap before the first write-back.
+    #[test]
+    fn resize_revokes_dropped_maps() {
+        use std::sync::Mutex as M;
+        static AT_WRITE: M<Vec<usize>> = M::new(Vec::new());
+        fn inside(_r: u32) {
+            AT_WRITE.lock().unwrap().push(UNMAPS.lock().unwrap().len());
+        }
+        let _g = setup();
+        let _h = Hooks::install();
+        let page = azos_arch::PAGE_SIZE;
+        let (f, r, _) = window();
+        memobj_acquire_ref(A, r).expect("acquire");
+        assert_eq!(memobj_note_mapping_ref(A, r, sp(ROOT_A), VA, 3, MapAccess::RW), Ok(true));
+        for idx in 0..3 {
+            memobj_paged_frame_ref(r, idx, false).unwrap();
+        }
+        grow_file(f, 200);
+        for (new_size, gone) in [(7 * page as u64 + 300, 1), (6 * page as u64 + 50, 3)] {
+            UNMAPS.lock().unwrap().clear();
+            AT_WRITE.lock().unwrap().clear();
+            for idx in 0..3 {
+                memobj_paged_frame_ref(r, idx, false).unwrap();
+            }
+            *f.in_write.lock().unwrap() = Some(inside);
+            assert_eq!(memobj_paged_set_size_ref(r, new_size), Ok(()));
+            *f.in_write.lock().unwrap() = None;
+            let seen = AT_WRITE.lock().unwrap().clone();
+            assert_eq!(seen.first(), Some(&gone), "the pages that go were not revoked before the first write-back");
+        }
+        memobj_release_all(A);
+        UNMAPS.lock().unwrap().clear();
+        assert_eq!(memobj_paged_close_ref(r), Ok(()));
+    }
+
+    /// **Canary (by hand).** Back to `o.frame(k)` and offset 0 in `inherit_commit`: `Closed`.
+    #[test]
+    fn an_inherited_window_keeps_offset() {
+        let _g = setup();
+        const VA: usize = 0x4000_0000;
+        const CHILD_ROOT: usize = 0xB000;
+        let r = memobj_create_ref(A, 3, MemPerms::ReadWrite).expect("create");
+        assert_eq!(memobj_note_mapping_at_ref(A, r, sp(0x1000), VA, 1, 2, MapAccess::RW), Ok(true));
+        assert!(memobj_acquire_ref(B, r).is_ok());
+        let mut leaves = ModelLeaves::of(r, 3);
+        leaves.frames.remove(0);
+        leaves.leaves.truncate(2);
+        assert_eq!(memobj_inherit_ref(A, B, r, sp(CHILD_ROOT), VA, 2, &mut leaves), Ok(MapAccess::RW));
+        let off = |tid| {
+            let regions = MEMOBJS.lock();
+            let i = live_index(&regions, r).unwrap();
+            regions[i].holders.iter().find(|h| h.refs > 0 && h.key == holder_key(tid).unwrap()).map(|h| h.map_off)
+        };
+        assert_eq!((off(A), off(B)), (Some(1), Some(1)), "the child maps what the parent maps");
+    }
+
+    #[test]
+    fn a_misaligned_record_is_refused() {
+        let _g = setup();
+        let r = memobj_create_ref(A, 2, MemPerms::ReadWrite).expect("create");
+        let page = azos_arch::PAGE_SIZE;
+        assert_eq!(memobj_note_mapping_ref(A, r, sp(ROOT_A), VA + 8, 2, MapAccess::RW), Ok(false), "an unaligned address");
+        assert_eq!(memobj_note_mapping_ref(A, r, sp(ROOT_A), VA, 3, MapAccess::RW), Ok(false), "past the object");
+        assert_eq!(memobj_note_mapping_at_ref(A, r, sp(ROOT_A), VA, 2, 1, MapAccess::RW), Ok(false), "a window past the end");
+        assert_eq!(memobj_note_mapping_at_ref(A, r, sp(ROOT_A), VA, usize::MAX, 2, MapAccess::RW), Ok(false), "an offset that wraps");
+        assert_eq!(memobj_note_mapping_at_ref(A, r, sp(ROOT_A), VA + page, 1, 1, MapAccess::RW), Ok(true));
+    }
+
+    #[test]
+    fn far_page_index_is_refused() {
+        let _g = setup();
+        let swappable = MemSpec { attrs: ATTR_SWAPPABLE, ..MemSpec::anon(MemPerms::ReadWrite) };
+        let r = memobj_create_spec(A, 1, &swappable).expect("create");
+        let key = memobj_describe_ref(r).unwrap().charge_key;
+        assert_eq!(memobj_swap_take(r, 64, key), Take::Not);
+        assert!(!memobj_swap_publish(r, 70));
+        assert!(!memobj_swap_put_back(r, 64, 0x1000));
+        assert!(!memobj_restore_install(r, 100, 0x1000));
+        assert_eq!(all_pages(64), u64::MAX);
+        assert_eq!((all_pages(0), all_pages(1), all_pages(5)), (0, 1, 31));
+    }
+
+    include!("memobj_file_tests.rs");
 }

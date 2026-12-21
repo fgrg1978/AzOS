@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kit as a `.az` module sees it in either ring: the kit traits over the
-//! imported functions of [`crate::az::SYMBOLS`], and [`az_note!`], the note
-//! every module carries. Nothing here is linked into a kernel or a host.
+//! Kit surface for a `.az` module in either ring: traits over [`crate::az::SYMBOLS`],
+//! and [`az_note!`]. Nothing here is linked into a kernel or a host.
 
 use crate::az::Grant;
 use crate::I2cDev;
@@ -15,12 +14,12 @@ extern "C" {
     fn azk_abort(code: u32) -> !;
 }
 
-/// The I2C device of an [`crate::az::grant::I2C`] grant.
+/// I2C device behind an [`crate::az::grant::I2C`] grant.
 #[derive(Clone, Copy)]
 pub struct KitI2c(u32);
 
 impl KitI2c {
-    /// The device of `g`, when `g` is an I2C grant.
+    /// `Some` when `g` is an I2C grant.
     pub fn of(g: &Grant) -> Option<Self> {
         (g.kind == crate::az::grant::I2C).then_some(KitI2c(g.handle))
     }
@@ -40,32 +39,31 @@ impl I2cDev for KitI2c {
     }
 }
 
-/// The host's monotonic clock, in microseconds.
+/// Host monotonic clock, in microseconds.
 #[inline]
 pub fn now_us() -> u64 {
     // SAFETY: no argument; the host's clock read.
     unsafe { azk_now_us() }
 }
 
-/// One line on the host's log.
+/// One line for the host log.
 #[inline]
 pub fn log(msg: &[u8]) {
     // SAFETY: the host reads `len` bytes at `msg`.
     unsafe { azk_log(msg.as_ptr(), msg.len()) }
 }
 
-/// End the module (and its host): what a module's panic handler calls.
+/// Ends the module and its host. A module panic handler calls this.
 #[inline]
 pub fn abort(code: u32) -> ! {
     // SAFETY: never returns; the host ends.
     unsafe { azk_abort(code) }
 }
 
-/// The grants the entry was handed, as a slice.
+/// Grants the entry point was given.
 ///
 /// # Safety
-/// `grants` points to `n` grants that live for the call, as the host's
-/// entry call guarantees.
+/// `grants` points at `n` grants that live for this call, which is what the host entry ABI promises.
 pub unsafe fn grants<'a>(grants: *const Grant, n: usize) -> &'a [Grant] {
     if n == 0 {
         return &[];
@@ -74,9 +72,7 @@ pub unsafe fn grants<'a>(grants: *const Grant, n: usize) -> &'a [Grant] {
     unsafe { core::slice::from_raw_parts(grants, n) }
 }
 
-/// The module's note (`.note.azos.module`, [`crate::az::Note`]): its name,
-/// the kit ABI it was built against, the grants it asks for, its class, the
-/// placements it allows and its latency figures, e.g.
+/// ELF note `.note.azos.module` ([`crate::az::Note`]) for this module, e.g.
 ///
 /// ```ignore
 /// az_note!(name: "INA219", caps: az::grant::I2C, class: az::class::NORMAL,
@@ -88,10 +84,9 @@ macro_rules! az_note {
     (name: $name:literal, caps: $caps:expr, class: $class:expr, placements: $places:expr,
      budget_us: $budget:expr, irq_hz: $irq:expr, ops: $ops:expr $(,)?) => {
         const _: () = assert!($name.len() >= 1 && $name.len() <= $crate::az::NAME_MAX);
-        // The fields are checked in every build, the note emitted in the module's.
+        // Forces the field types to be checked in host builds too.
         const _: (u32, u8, u8, u32, u32, u32) = ($caps, $class, $places, $budget, $irq, $ops);
-        // Only in the module object: a host test build of the same source
-        // has no ELF note to carry.
+        // A host test build of this source has no ELF note to carry.
         #[cfg(target_os = "none")]
         ::core::arch::global_asm!(
             ".pushsection .note.azos.module,\"\",%note",

@@ -263,7 +263,6 @@ pub mod ntb {
         }
 
         /// Next datagram as `(offset, length)` from the start of the block, or `None`. An error ends the block. What was already yielded stands.
-        #[allow(clippy::type_complexity)]
         pub fn next<B: Bytes + ?Sized>(&mut self, b: &B) -> Result<Option<(usize, usize)>, NtbError> {
             loop {
                 if self.ndp == 0 {
@@ -417,7 +416,7 @@ pub mod ntb {
 
         /// Where a datagram at `pos` starts, and the block length if it were the last.
         fn place(&self, len: usize) -> (usize, usize) {
-            #[cfg_attr(feature = "canary-ntb-align", allow(unused_variables))]
+            #[cfg_attr(feature = "canary-ntb-align", expect(unused_variables, reason = "the alignment canary bypasses the negotiated divisor"))]
             let d = self.p.divisor;
             #[cfg(not(feature = "canary-ntb-align"))]
             let off = self.pos + (d + self.p.remainder - self.pos % d) % d;
@@ -1487,7 +1486,7 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
         let (Some(region), Some(i)) = (self.region, self.free_tx()) else { return Err(SendError::QueueFull) };
         let off = self.tx_off(i);
         region.write_bytes(off, frame);
-        #[cfg_attr(feature = "canary-zlp-pad", allow(unused_mut))]
+        #[cfg_attr(feature = "canary-zlp-pad", expect(unused_mut, reason = "the padding canary leaves the Ethernet frame length unchanged"))]
         let mut n = frame.len();
         // A frame that ends on a packet boundary needs a short packet. The core queues no ZLP, so one pad byte.
         #[cfg(not(feature = "canary-zlp-pad"))]
@@ -1550,7 +1549,7 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
         self.retry_stuck()?;
         let (Some(region), Some(i)) = (self.region, self.tx_open) else { return Ok(()) };
         let base = self.tx_off(i);
-        #[cfg_attr(feature = "canary-zlp-pad", allow(unused_mut))]
+        #[cfg_attr(feature = "canary-zlp-pad", expect(unused_mut, reason = "the padding canary leaves the NTB transfer length unchanged"))]
         let mut n = self.tx16.finish(&mut |off, b| region.write_bytes(base + off, b));
         self.tx_open = None;
         // The block states its own length. The pad that ends it on a packet boundary sits outside it.

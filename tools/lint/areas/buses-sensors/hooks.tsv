@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Runtime hooks defined in files of this area (tools/lint/hooks_lint.py).
+crates/drivers/bus/src/i2c.rs	SERVICE_KICK	-	trait-pending	WaitSeam of azos_sync
+crates/drivers/gpio/src/gpio.rs	EDGE_WAKER	-	trait-pending	WaitSeam of azos_sync
+crates/drivers/bus/src/spi.rs	CAN_SLEEP	-	trait-pending	WaitSeam of azos_sync
+crates/drivers/bus/src/spi.rs	set_can_sleep_hook	kernel/src/boot/rt/mod.rs	trait-pending	WaitSeam of azos_sync

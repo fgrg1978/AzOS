@@ -142,6 +142,12 @@ impl Clock {
         self.initial.wrapping_add(self.now_ns / NSEC_PER_JIFFY)
     }
 
+    /// Jiffy a relative timeout of `timeout` jiffies ends on: at least that many jiffies after now, never early.
+    pub fn jiffies_after(&self, timeout: Jiffies) -> Jiffies {
+        let next = self.initial.wrapping_add(self.now_ns.div_ceil(NSEC_PER_JIFFY));
+        next.wrapping_add(timeout.min(MAX_JIFFY_OFFSET))
+    }
+
     /// Monotonic time at which `jiffies` reaches `expires` (already, if it has): what the loop sleeps until.
     pub fn deadline_ns(&self, expires: Jiffies) -> u64 {
         let d = expires.wrapping_sub(self.jiffies()) as i64;
@@ -396,6 +402,17 @@ mod tests {
     }
 
     #[test]
+    fn a_relative_timeout_is_never_shorter_than_asked() {
+        let mut c = Clock::with_initial_jiffies(100);
+        c.set_now_ns(8 * NSEC_PER_JIFFY);
+        assert_eq!(c.jiffies_after(3), 111, "on a jiffy: exactly the timeout");
+        c.set_now_ns(8 * NSEC_PER_JIFFY + 1);
+        assert_eq!(c.jiffies_after(3), 112, "one ns into a jiffy: the next jiffy, then the timeout");
+        assert!(c.deadline_ns(c.jiffies_after(3)) >= c.now_ns() + 3 * NSEC_PER_JIFFY);
+        assert_eq!(c.jiffies_after(u64::MAX), c.jiffies_after(MAX_JIFFY_OFFSET));
+    }
+
+    #[test]
     fn a_time_source_moves_the_clock_forward_only() {
         fn src() -> u64 {
             7 * NSEC_PER_JIFFY
@@ -522,7 +539,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_handle_cannot_touch_the_slots_next_owner() {
+    fn stale_handle_spares_next_owner() {
         let mut c = ctx();
         let old = c.t.setup(record, 1).unwrap();
         c.t.mod_timer(old, 10).unwrap();

@@ -12,7 +12,7 @@ Related pages: [drivers.md](drivers.md) covers the device side (buses, DMA, inte
 | ISA crates | `arch/riscv`, `arch/aarch64`, `arch/x86_64` | One implementation of the contract per ISA, plus ISA-only modules under `ext/`. |
 | Facade | `arch/facade` (`azos_arch`) | Re-exports the active ISA crate and names its singleton `ARCH` and its type `ArchImpl`. |
 | Kernel entry | `kernel/src/entry/<isa>/` | Boot assembly, the trap stub, the register-frame decode and the `ArchEntry` hooks for that ISA. |
-| Generic trap policy | `kernel/src/trap/` | Syscall, fault and interrupt policy, written once. |
+| Generic trap policy | `crates/core/syscall/src/trap/` | Syscall, fault and interrupt policy, written once. |
 
 Source: `arch/api/src/lib.rs`, `arch/facade/src/lib.rs`.
 
@@ -55,6 +55,7 @@ Most `ArchPlatform` and `ArchEntry` methods are required, so a new ISA learns wh
 | `ArchPlatform::publish_user_root`, `flush_tlb_all_contexts_local` | No-op |
 | `ArchPlatform::tlb_space_key`, `user_root_frame` | 0, and `tlb_space_key`, respectively |
 | `ArchEntry::CONSOLE_MMIO` | `true` (the console UART is a memory-mapped window) |
+| `ArchEntry::THREADS_KERNEL_LINES`, `kernel_line_bottom_half` | `false` and no-op: the kernel's own lines stay in the interrupt handler (a chip that loses an edge arriving on a masked line cannot hand them to the irq thread) |
 | `ArchEntry::pmm_floor` | The end of the kernel image |
 | `ArchEntry::reserve_firmware_table` | No-op (`early_main` reserves a device tree itself) |
 | `Cpu::qos_max_partition`, `set_qos_tag` | 0 and `false`: no partition tagging |
@@ -93,9 +94,9 @@ Source: `arch/api/src/lib.rs`, `contract.rs`, `isa.rs`, `spin.rs`, `tlb_gen.rs`,
 | SMP | `smp_probe`, `wake_secondaries`, `enter_scheduler`, and the secondary-CPU hooks `secondary_tlb_online`, `secondary_irq_init`, `secondary_timer_init`, `secondary_publish_online` |
 | vDSO clock | `timebase_hz`, `vdso_clock`, `vdso_counter_scale` |
 
-A secondary CPU loads the boot CPU's translation root and controls and never writes a table another CPU walks; one whose committed facts differ from the boot CPU's is parked before it schedules (`refuse_if_it_differs`, `kernel/src/boot/smp.rs`). On aarch64 it walks the boot CPU's identity tables, writes `TCR_BOOT_VALUE` as it attaches the upper half, and halts if it lacks a translation control the boot CPU set (`kernel/src/entry/aarch64/mod.rs`). On riscv64 it installs the kernel root the boot CPU published at paging-on (`AZOS_RV64_KERNEL_SATP`) before its stack or any Rust, and parks if none was published; a slid image uses the boot root only for the jump to its slid address (`kernel/src/entry/riscv64/asm/boot.S`).
+A secondary CPU loads the boot CPU's translation root and controls and never writes a table another CPU walks; one whose committed facts differ from the boot CPU's is parked before it schedules (`refuse_if_it_differs`, `kernel/src/boot/smp.rs`). On x86_64 the facts include each of SMEP, SMAP and UMIP whose Kconfig policy is `require` (the Hardened, Separation and Confidential postures default SMAP and UMIP to it), so a CPU that lacks one stays offline. On aarch64 it walks the boot CPU's identity tables, writes `TCR_BOOT_VALUE` as it attaches the upper half, and halts if it lacks a translation control the boot CPU set (`kernel/src/entry/aarch64/mod.rs`). On riscv64 it installs the kernel root the boot CPU published at paging-on (`AZOS_RV64_KERNEL_SATP`) before its stack or any Rust, and parks if none was published; a slid image uses the boot root only for the jump to its slid address (`kernel/src/entry/riscv64/asm/boot.S`).
 
-`MsiHooks` is the table of MSI vector ops (`supported`, `alloc`, `free`, `enable`, `message`) the kernel installs once into the ring-3 line table; the wired lines go through the `IrqChip` contract (`azos_irq`) instead, with one zero-sized implementer per ISA, chosen at build time (`azos_irq::CHIP`). `FirmwareMemory` is the RAM and CPU summary `firmware_memory` returns.
+`MsiHooks` is the table of MSI vector ops (`supported`, `alloc`, `free`, `enable`, `message`) the kernel installs once into the ring-3 line table; `message` takes the requester id of the function that will write the message (`MSI_RID_NONE` when the caller cannot name it): riscv64 and aarch64 ignore it, x86_64 binds a remapping-table entry to it once interrupt remapping is on; the wired lines go through the `IrqChip` contract (`azos_irq`) instead, with one zero-sized implementer per ISA, chosen at build time (`azos_irq::CHIP`). `FirmwareMemory` is the RAM and CPU summary `firmware_memory` returns.
 
 Source: `arch/api/src/contract.rs`, `kernel/src/boot/early.rs`, `kernel/src/boot/smp.rs`, `kernel/src/main.rs`.
 
@@ -183,6 +184,7 @@ A module name is the stem of `foo.rs` or `foo.S`, or a directory `foo/`.
 | riscv64 | kernel entry | `fp` | FP state is saved by the ISA crate's `fp` and `context_switch.S`; no entry hook |
 | aarch64 | ISA crate | `tlb` | TLBI sequences live in `mmu` and `api_impl` |
 | aarch64 | ISA crate | `trap` | The `TrapFrame` lives in `kernel/src/entry/aarch64/mod.rs` |
+| aarch64 | kernel entry | `board_map` | The windows come from `arch/aarch64/src/ext/board_map.rs` (`azos_arch::ext::board_map`) |
 | x86_64 | ISA crate | `api_impl` | The `Cpu`, `Interrupts` and `Mmu` impls are inline in `lib.rs` |
 | x86_64 | ISA crate | `cache` | x86 DMA is cache-coherent; no maintenance operations to host |
 | x86_64 | kernel entry | `board_map` | The memory map comes from Limine (`entry/x86_64/ext/limine.rs`) and ACPI, not a board table |
@@ -209,28 +211,29 @@ Source: `arch/*/src/lib.rs`, `arch/*/src/ext/mod.rs`, `kernel/src/entry/*/ext/mo
 
 ## Generic trap layer
 
-What the kernel does when the hardware traps is written once in `kernel/src/trap/` and instantiated per ISA by generics. A build has one frame type and one services type, so there is one instantiation of each function and no virtual call on the syscall path. The same sources compile on the host against fake frames and services (`tests/host/trap-tests`).
+What the kernel does when the hardware traps is written once in `crates/core/syscall/src/trap/` (`azos_syscall::trap`) and instantiated per ISA by generics. A build has one frame type and one services type, so there is one instantiation of each function and no virtual call on the syscall path. The same sources compile on the host against fake frames and services (`tests/host/trap-tests`). The services traits and the types they return are the syscall contract crate, `crates/core/syscall-api/src/services.rs`: `SyscallServices`, `FaultServices`, `IrqServices`, `EntryKind`, `Cow`, `Demand`, `Disposition`.
 
 | File | Policy |
 |---|---|
-| `frame.rs` | `Frame` (the common view of a saved frame), `TrapClass`, `KernelFault`, `EntryKind`, `Cow`, `Disposition`, and the services traits `SyscallServices`, `FaultServices`, `IrqServices` |
 | `syscall.rs` | The syscall flow `enter` and its `prologue` (entry tracepoint, entry counted by foundational case in the running domain, and the domain's pledge mask) |
 | `fault.rs` | Page-fault policy `page_fault`, exception policy `exception`, the fatal tail `fatal_note` |
 | `irq.rs` | The interrupt bracket `arm`, the shared tick work `tick_work`, the reschedule point `resched_exit` and the per-CPU `Resched` flags |
 | `kernel.rs` | `Kernel`, the one implementation of the services over scheduler, memory manager, tracer and console; `ArchFrame`; the static `RESCHED` |
 | `crash.rs` | The ring-3 crash dump (cargo feature `crashdump`) |
 
-`frame.rs`, `syscall.rs`, `fault.rs` and `irq.rs` name nothing outside `core` and `azos_abi`; everything else they need is a method of a services trait, implemented once in `kernel.rs`.
+`syscall.rs`, `fault.rs` and `irq.rs` are in the syscall crate (`crates/core/syscall/src/trap/`); `kernel.rs` and `crash.rs` are in `kernel/src/trap/`, which also holds the foreign-ABI return work.
 
-**What an ISA supplies.** `Frame` is the decode: `class`, `came_from_user`, `fault_cause`, `fault_addr`, `fault_is_write`, `pc`, `syscall_number`, `syscall_arg`, `set_syscall_return`, `skip_syscall`, `user_kill_status` (the signal a bad instruction earns), and the register dump `print` and `print_kernel_fault`. `ArchFrame` adds the parts that name kernel types: how the IPC fast path reads the frame, how the argument list and the fork snapshot are built, how an `exec` frame is laid out, how signals are delivered. The assembly stub (`asm/trap_entry.S`, with its control-flow landing pads), the cause decode and the interrupt controller (`irq.rs`: claim, end-of-interrupt, the line ladder) stay in `kernel/src/entry/<isa>/`. ISA-specific cases come back through `FaultServices::arch_page_fault`, which returns whether it handled the fault, and `arch_exception`, which returns a `Disposition` (`Resume`, `Default`, `Fatal`, `Kill`).
+`syscall.rs`, `fault.rs` and `irq.rs` name nothing outside `core`, `azos_abi`, `azos_limits`, `azos_arch_api` (`Frame` and `TrapClass`, the arch contract in `arch/api/src/frame.rs`) and `azos_syscall_api`; everything else they need is a method of a services trait, implemented once in `kernel.rs`.
+
+**What an ISA supplies.** `Frame` (`azos_arch_api`, implemented by the ISA crate for a frame it owns, as `azos_arch_riscv64` does) is the decode: `class`, `came_from_user`, `fault_cause`, `fault_addr`, `fault_is_write`, `fault_is_fetch`, `pc`, `syscall_number`, `syscall_arg`, `set_syscall_return`, `skip_syscall`, `user_kill_status` (the signal a bad instruction earns). `ArchFrame` adds the parts that name kernel types: the register dump `print` and `print_kernel_fault` (reached through `FaultServices::print` and `print_kernel_fault`), how the IPC fast path reads the frame, how the argument list and the fork snapshot are built, how an `exec` frame is laid out, how signals are delivered. The assembly stub (`asm/trap_entry.S`, with its control-flow landing pads), the cause decode and the interrupt controller (`irq.rs`: claim, end-of-interrupt, the line ladder) stay in `kernel/src/entry/<isa>/`. ISA-specific cases come back through `FaultServices::arch_page_fault`, which returns whether it handled the fault, and `arch_exception`, which returns a `Disposition` (`Resume`, `Default`, `Fatal`, `Kill`).
 
 **Rules the policy implements.**
 
-- Syscall flow, in order: interrupts on; the seccomp filter verdict; the prologue, whose pledge mask can refuse the call with `EACCES`; the call (a number-only shortcut, the IPC fast path, or the dispatch); result, exit tracepoint and the step over the trap instruction; at the return to user mode, an `exec`'s new frame and signal work. A Linux task's number is not in the native table, so its entry is counted in slot 0 with no case.
+- Syscall flow, in order: interrupts on; the seccomp filter verdict; the prologue, whose pledge mask can refuse the call (`Denied` for a native task); the call (a number-only shortcut, the IPC fast path, or the dispatch); result, exit tracepoint and the step over the trap instruction; at the return to user mode, an `exec`'s new frame and signal work. A Linux task's number is not in the native table, so its entry is counted in slot 0 with no case.
 - Faults: a fault from user mode kills that task, never the kernel; a fault from the kernel is fatal. A page fault from user mode tries copy-on-write (for a write), then demand paging, then setting the Accessed bit on a CPU that does not set it in hardware (`FaultServices::accessed`); what none resolves ends the task with `SIGSEGV`. A fault that lost a race to another install (the leaf now allows the access, judged as a read, a write or an instruction fetch: `azos_abi::fault::Access`) is retried, not the task's; a fetch from a mapped page that is not executable is the task's fault.
 - Interrupts: a handler runs on the hart's interrupt stack and may only raise the reschedule flag (`Resched::request`); `resched_exit` spends it from the entry assembly once `sp` is back on the interrupted task's own stack.
 
-Source: `kernel/src/trap/mod.rs`, `frame.rs`, `syscall.rs`, `fault.rs`, `irq.rs`, `kernel.rs`, `crash.rs`; per-ISA `kernel/src/entry/<isa>/trap.rs` and `asm/trap_entry.S`.
+Source: `arch/api/src/frame.rs`, `crates/core/syscall/src/trap/{mod,syscall,fault,irq}.rs`, `kernel/src/trap/{mod,kernel,crash,foreign}.rs`; per-ISA `kernel/src/entry/<isa>/trap.rs` and `asm/trap_entry.S`.
 
 ## Lints
 
@@ -240,7 +243,7 @@ Three scripts under `tools/` keep the structure above from eroding. Each has a `
 |---|---|
 | `tools/lint/arch_cfg_lint.py` | Shared code must neither vanish on a new ISA nor reach past the facade. Two ratchets. |
 | `tools/lint/arch_layout_lint.py` | The three ISAs expose the same module set (table above). |
-| `tools/lint/trap_lint.py` | Dispatch logic stays in `kernel/src/trap/`, out of `kernel/src/entry/<isa>/`. |
+| `tools/lint/trap_lint.py` | Dispatch logic stays in `crates/core/syscall/src/trap/`, out of `kernel/src/entry/<isa>/`. |
 
 ### `arch_cfg_lint.py`
 
@@ -285,7 +288,7 @@ Fails when:
 1. a source in `kernel/src/entry/<isa>/` names a syscall number (`SYS_*`);
 2. an entry source calls the fault policy (copy-on-write and demand-paging handlers, the kill and fatal-tail functions) or the syscall filter and dispatch entry points;
 3. a syscall number in `crates/core/abi/src/syscall_nr.rs` has no foundational case row in `SYSCALL_CASE` (`CASE_AUTHORITY` or `CASE_BLOCK_WAKE`), or a row names a number that does not exist, or a row's case is not one of the two;
-4. one of the host-testable files (`frame.rs`, `syscall.rs`, `fault.rs`, `irq.rs`) names a kernel crate: they may name `core` and `azos_abi` only.
+4. one of the host-testable files (`syscall.rs`, `fault.rs`, `irq.rs`, `foreign.rs`) names a kernel crate: they may name `core`, `azos_abi`, `azos_limits`, `azos_arch_api` and `azos_syscall_api` only.
 
 Comments and string literals are not scanned. A line meant to break a rule anyway carries `trap-lint: ok` in a trailing comment.
 

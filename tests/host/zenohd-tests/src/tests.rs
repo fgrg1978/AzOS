@@ -293,7 +293,7 @@ fn the_receipt_is_this_gateways_not_another_tasks() {
     let a = answer(&wire.take());
     let p = record(&mut k, a.words[1]);
     assert_eq!((p.rule, p.subject), (Rule::CapDerive as u8, DOMAIN), "the gateway's own derive");
-    assert_eq!(p.n[2], k.now + k.warrants[0].life_ns, "told by the expiry it asked for");
+    assert_eq!(p.n[2], k.warrants[0].expiry_ns, "told by the expiry it asked for");
     assert!(k.journal.iter().any(|r| r.subject == ME + 1) && k.journal.iter().any(|r| r.subject == DOMAIN + 1),
         "the other task's refusal and derive are in the journal, after ours, and not taken");
     // Canary: the same run with the gateway believing it is the other task
@@ -314,7 +314,46 @@ fn another_tasks_derive_older_than_ours_is_not_taken_for_ours() {
     g.on_bytes(&mut k, &mut wire, &request(1, "azos/lamp/get", &[], None, None));
     let p = record(&mut k, answer(&wire.take()).words[1]);
     assert_eq!(p.subject, DOMAIN, "ours, though the other task's derive comes first in the journal");
-    assert_eq!(p.n[2], k.now + k.warrants[0].life_ns);
+    assert_eq!(p.n[2], k.warrants[0].expiry_ns);
+}
+
+#[test]
+fn another_domains_derive_with_our_expiry_is_not_our_receipt() {
+    let (mut g, mut k, mut wire) = up();
+    k.foreign_same_expiry = true;
+    g.on_bytes(&mut k, &mut wire, &request(1, "azos/lamp/get", &[], None, None));
+    let p = record(&mut k, answer(&wire.take()).words[1]);
+    assert_eq!(p.subject, DOMAIN, "the copy's slot tells ours from the other Domain's");
+}
+
+#[test]
+fn the_query_timeout_counts_from_its_arrival() {
+    let (mut g, mut k, mut wire) = up();
+    k.query_ns = 2_000_000;
+    g.on_bytes(&mut k, &mut wire, &request(1, "azos/lamp/set", &[4], Some(1), None));
+    let a = answer(&wire.take());
+    assert_eq!((a.err, a.words[0], a.words[3] as i64), (true, code::REFUSED, azos_abi::error::Status::Deadline.to_syscall_ret()));
+    assert_eq!((k.invokes, k.lamp.sets), (0, 0), "the 1 ms query lapsed during the 2 ms mark: nothing runs");
+    k.query_ns = 100_000_000;
+    let t1 = k.now;
+    g.on_bytes(&mut k, &mut wire, &request(2, "azos/lamp/get", &[], Some(500), None));
+    assert_eq!(answer(&wire.take()).words[0], code::SERVED);
+    let w = k.warrants[0];
+    assert_eq!(w.expiry_ns, t1 + 500_000_000, "the query's timeout from its arrival, whatever the mark took");
+    assert_eq!(w.deadline_ns, 400_000_000, "the time left after the mark");
+}
+
+#[test]
+fn queries_received_together_share_an_arrival_time() {
+    let (mut g, mut k, mut wire) = up();
+    k.query_ns = 1_000_000;
+    let mut bytes = request(1, "azos/lamp/get", &[], None, None);
+    bytes.extend(request(2, "azos/lamp/set", &[4], Some(2), None));
+    g.on_bytes(&mut k, &mut wire, &bytes);
+    let a = answer(&wire.take());
+    assert_eq!(a.finals, [1, 2]);
+    assert_eq!(a.words[0], code::REFUSED);
+    assert_eq!((k.invokes, k.lamp.sets), (1, 0));
 }
 
 #[test]
@@ -360,10 +399,11 @@ fn the_warrant_is_the_gateways_id_of_the_query_and_the_querys_lifetime() {
         assert_eq!(x.badge, i as u32 + 1, "the gateway counts its queries");
     }
     assert!(w.iter().all(|x| x.badge != 0), "badge 0 is no badge");
-    assert_eq!(w[0].life_ns, 300_000_000, "the query's own timeout bounds the warrant");
-    assert_eq!(w[3].life_ns, 2_000_000_000, "no timeout: the Kconfig limit");
-    assert_eq!(w[4].life_ns, 2_000_000_000, "a timeout over the limit is cut to it");
-    assert!(w.iter().all(|x| x.deadline_ns <= x.life_ns), "the call never outlives its warrant");
+    let t = k.now;
+    assert_eq!(w[0].expiry_ns, t + 300_000_000, "the query's own timeout bounds the warrant");
+    assert_eq!(w[3].expiry_ns, t + 2_000_000_000, "no timeout: the Kconfig limit");
+    assert_eq!(w[4].expiry_ns, t + 2_000_000_000, "a timeout over the limit is cut to it");
+    assert!(w.iter().all(|x| t + x.deadline_ns <= x.expiry_ns), "the call never outlives its warrant");
 }
 
 #[test]
@@ -581,7 +621,7 @@ fn a_key_names_the_op_by_its_last_chunk_in_the_first_export_that_includes_it() {
 }
 
 #[test]
-fn an_export_with_no_op_of_the_name_does_not_shadow_a_later_one() {
+fn export_without_op_no_shadow() {
     static EMPTY: crate::route::Iface = crate::route::Iface { id: 1, level: 1, ops: &[] };
     let ex = vec![
         crate::route::Export { iface: &EMPTY, endpoint: 1, key: "a/**".to_string() },
@@ -591,7 +631,7 @@ fn an_export_with_no_op_of_the_name_does_not_shadow_a_later_one() {
 }
 
 #[test]
-fn the_catalog_op_table_matches_the_request_words_the_gateway_builds() {
+fn catalog_op_table_matches_gateway() {
     let set = LAMP.op("set").unwrap();
     let mut m = MsgDesc { version: azos_idl::MSG_VERSION, n_words: set.req_words, ..MsgDesc::default() };
     m.words[0] = header(LAMP.id, LAMP.level, set.op);
@@ -608,7 +648,7 @@ const LEND: u16 = 0b1010;
 /// **Canary.** Make `sole_lendable` count a `READ`-only or a `WRITE`-only endpoint (compare with `!= 0` instead of the whole mask): the second row finds two and goes red.
 /// Return the first match instead of counting: the "more than one" row goes red.
 #[test]
-fn the_gateway_lends_from_exactly_one_endpoint() {
+fn gateway_lends_from_one_endpoint() {
     assert_eq!(sole_lendable([].into_iter(), LEND), Err(0));
     assert_eq!(sole_lendable([(0, 0b0010), (1, 0b1000), (2, 0b0001)].into_iter(), LEND), Err(0));
     assert_eq!(sole_lendable([(0, 0b0010), (3, 0b1011), (5, 0b0001)].into_iter(), LEND), Ok(3));

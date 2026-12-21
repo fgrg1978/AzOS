@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# fs: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+crates/fs/**	fs
+kernel/src/pstore.rs	fs
+kernel/src/boot/persist.rs	fs
+kernel/src/boot/term_regions.rs	fs
+tests/host/fs-tests/**	fs
+tests/fuzz/fs-fuzz/**	fs
+userspace/lib/{logstore,term}/**	fs
+userspace/services/termd/**	fs
+tests/host/term-tests/**	fs
+kernel/src/boot/fs/**	fs
+tools/gate/rows/fs.{sh,tsv,d/**}	fs
+tools/lint/areas/fs/**	fs

@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Dead-reckoning odometry — Phase 17 + G2.
-//!
-//! Phase G2: uses `encoder::ticks_per_m()` / `encoder::wheel_base_mm()`
-//! runtime getters instead of compile-time constants.
-//!
-//! Gated on `target_pointer_width = "64"`: the RV32 build carries stubs.
+//! Dead-reckoning odometry. The RV32 build carries empty stubs.
 
 #[cfg(target_pointer_width = "64")]
 mod inner {
@@ -40,9 +35,8 @@ mod inner {
         w.publish(f(STATE.latest().1));
     }
 
-    /// [`odom_update`] from encoder counts read at timebase tick `acq`. The
-    /// estimate's acquisition time is then the counts', published with the
-    /// distance and heading it stamps.
+    /// [`odom_update`] from counts read at timebase tick `acq`. That tick is the
+    /// estimate's acquisition time, published with the distance and heading.
     pub fn odom_update_at(ticks_l: i64, ticks_r: i64, acq: u64) {
         update(|o| Odom { acq, ..step(o, ticks_l, ticks_r) });
     }
@@ -90,7 +84,6 @@ mod inner {
 #[cfg(target_pointer_width = "64")]
 pub use inner::{odom_update, odom_update_at, odom_get, odom_get_stamped, odom_reset};
 
-// RV32 stubs
 #[cfg(target_pointer_width = "32")]
 pub fn odom_update(_ticks_l: i64, _ticks_r: i64) {}
 #[cfg(target_pointer_width = "32")]

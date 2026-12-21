@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-"""The public documentation names only paths that exist.
+"""Check public documentation paths and isolation claims.
 
 Checks, over `Documentation/**/*.md`, `ARCHITECTURE.md` and `README.md`:
 
@@ -13,9 +13,13 @@ Checks, over `Documentation/**/*.md`, `ARCHITECTURE.md` and `README.md`:
     a path and is skipped, and so is everything inside a fenced code block;
   * every relative link target (`[text](target)`) exists, resolved from the
     file that holds the link; URLs and `#anchor`-only links are skipped;
+  * every row of a pipe table has as many cells as its header; a `|` inside a
+    cell must be escaped (`\\|`), also inside a code span, or the table breaks
+    when rendered;
   * no path names `rfcs/` or `docs/`, which are not part of the public tree;
   * `Documentation/README.md` exists and links every other file in
-    `Documentation/` (a link target or a code span that names it).
+    `Documentation/` (a link target or a code span that names it);
+  * the isolation summaries scope the image digest and the x86_64 DMA opt-in.
 
 "Exists" is judged on the tracked files and the untracked files git does not
 ignore (a clean clone sees the same set); outside a git checkout, on the files
@@ -49,6 +53,7 @@ REF_DEF = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*<?(\S+?)>?(?:\s+.*)?$")
 FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 NOT_A_PATH = re.compile(r"[*?<>{}$|=\\]|\.\.\.|\u2026|://|@")
+TABLE_DELIM = re.compile(r"^\s{0,3}\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$")
 SUFFIX = re.compile(r"(::[A-Za-z_].*|:\d+(-\d+)?)$")
 
 
@@ -122,6 +127,49 @@ def scan(text):
             yield no, "link", r.group(1)
 
 
+def table_cells(line):
+    body = line.strip()
+    if body.startswith("|"):
+        body = body[1:]
+    if body.endswith("|") and not body.endswith("\\|"):
+        body = body[:-1]
+    return len(re.split(r"(?<!\\)\|", body))
+
+
+def table_findings(rel, text):
+    lines = text.splitlines()
+    fence = None
+    width = None
+    out = []
+    for no, line in enumerate(lines, 1):
+        m = FENCE.match(line)
+        if m:
+            mark = m.group(1)[0] * 3
+            if fence is None:
+                fence = mark
+            elif mark == fence:
+                fence = None
+            width = None
+            continue
+        if fence is not None:
+            continue
+        if width is not None:
+            if "|" not in line or not line.strip():
+                width = None
+            elif table_cells(line) != width:
+                out.append("%s:%d: table row has %d cells, its header has %d (escape a `|` inside a cell)"
+                           % (rel, no, table_cells(line), width))
+            continue
+        nxt = lines[no] if no < len(lines) else ""
+        if "|" in line and "-" in nxt and TABLE_DELIM.match(nxt) and "|" in nxt + line:
+            if table_cells(line) == table_cells(nxt):
+                width = table_cells(line)
+            else:
+                out.append("%s:%d: table header has %d cells, its delimiter row %d"
+                           % (rel, no, table_cells(line), table_cells(nxt)))
+    return out
+
+
 def span_paths(token, tree):
     """The repo-relative path candidates of one code span."""
     for word in token.split():
@@ -136,9 +184,30 @@ def span_paths(token, tree):
         yield w
 
 
+def isolation_findings(rel, text):
+    if rel == "README.md":
+        section = re.search(r"^## Isolation\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+        summary = " ".join(section[1].split()) if section else ""
+        if ("binds the syscall profile to the program's image digest" not in summary
+                or "holds only the capabilities its signed topology row grants" in summary
+                or "(Documentation/security.md#isolation-model)" not in summary):
+            yield ("README.md: Isolation must scope the digest claim to the syscall profile "
+                   "and link to the isolation model")
+    elif rel == "Documentation/security.md":
+        section = re.search(r"^## Isolation model\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+        dma = re.search(r"^- \*\*DMA\.\*\* (.*(?:\n  .+)*)", section[1], re.M) if section else None
+        summary = " ".join(dma[1].split()) if dma else ""
+        condition = ("without it, writable access to a PCI bus master's registers from ring 3 requires "
+                     "the `DMA_RING3_WITHOUT_IOMMU` kernel-trust opt-in even with DMA translation active")
+        if condition not in summary:
+            yield f"{rel}: Isolation model must state the x86_64 DMA kernel-trust condition"
+
+
 def check_file(rel, tree, findings):
     with open(os.path.join(tree.root, rel), encoding="utf-8", errors="replace") as fh:
         text = fh.read()
+    findings.extend(isolation_findings(rel, text))
+    findings.extend(table_findings(rel, text))
     here = os.path.dirname(rel)
     for no, kind, token in scan(text):
         if kind == "span":
@@ -205,8 +274,7 @@ def _write(root, rel, text=""):
 def _clean_tree(root):
     _write(root, "crates/core/abi/src/lib.rs", "//! abi\n")
     _write(root, "mk/host.mk", "doc:\n")
-    _write(root, "Documentation/README.md",
-           "# Documentation\n\n* [API](api.md)\n* `guide/deep.md`\n")
+    _write(root, INDEX, "# Documentation\n\n* [API](api.md)\n* `guide/deep.md`\n* [Security](security.md)\n")
     _write(root, "Documentation/api.md",
            "# API\n\nSee `crates/core/abi/src/lib.rs:12`, `crates/core/abi/src/lib.rs::item`,\n"
            "`crates/core/abi/`, `mk/host.mk`, [the index](README.md#top) and\n"
@@ -216,7 +284,15 @@ def _clean_tree(root):
            "```sh\ncd crates/core/missing && make nothing/here.mk\n```\n")
     _write(root, "Documentation/guide/deep.md", "# Deep\n\n[up](../api.md)\n")
     _write(root, "ARCHITECTURE.md", "# Architecture\n\n`mk/host.mk`\n")
-    _write(root, "README.md", "# AzOS\n\n[docs](Documentation/README.md)\n")
+    _write(root, "README.md",
+           "# AzOS\n\n[docs](Documentation/README.md)\n\n## Isolation\n\n"
+           "The kernel binds the syscall profile to the program's image digest.\n"
+           "See [isolation](Documentation/security.md#isolation-model).\n")
+    _write(root, "Documentation/security.md",
+           "## Isolation model\n\n"
+           "- **DMA.** x86_64 takes interrupt isolation from VT-d interrupt remapping; without it,\n"
+           "  writable access to a PCI bus master's registers from ring 3 requires the\n"
+           "  `DMA_RING3_WITHOUT_IOMMU` kernel-trust opt-in even with DMA translation active.\n")
 
 
 def self_test():
@@ -225,12 +301,7 @@ def self_test():
     def expect(label, root, needle):
         nonlocal ok
         got = lint(root)
-        hit = [g for g in got if needle in g]
-        if needle is None:
-            hit = [] if not got else got
-            good = not got
-        else:
-            good = bool(hit)
+        good = not got if needle is None else any(needle in finding for finding in got)
         print("  %-52s %s" % (label, "ok" if good else "FAIL"))
         if not good:
             ok = False
@@ -251,6 +322,25 @@ def self_test():
     with tempfile.TemporaryDirectory() as root:
         _clean_tree(root)
         expect("clean tree is green", root, None)
+    with tempfile.TemporaryDirectory() as root:
+        _clean_tree(root)
+        _write(root, "README.md",
+               "## Isolation\n\n"
+               "A ring-3 program holds only the capabilities its signed topology row grants. It\n"
+               "runs under a system-call filter bound to its image digest and inherits nothing\n"
+               "else from its creator. The native ABI has no uid, root or setuid, so a\n"
+               "compromised program has no privileged identity to escalate to.\n"
+               "[`Documentation/security.md`, Isolation model](Documentation/security.md#isolation-model)\n"
+               "states what this boundary covers, how it compares with a Linux system, and its\n"
+               "current limits.\n")
+        expect("old README isolation claim with a valid link", root, "scope the digest claim")
+    with tempfile.TemporaryDirectory() as root:
+        _clean_tree(root)
+        _write(root, "Documentation/security.md",
+               "## Isolation model\n\n"
+               "- **DMA.** x86_64 takes interrupt isolation from VT-d interrupt remapping. A translating IOMMU\n"
+               "  domain constrains device memory accesses. See [DMA](#dma).\n")
+        expect("DMA bullet missing the kernel-trust condition", root, "x86_64 DMA kernel-trust condition")
     variant("missing path in a code span",
             {"Documentation/api.md": "\n`crates/core/abi/src/gone.rs`\n"}, "gone.rs")
     variant("missing path with :line suffix",
@@ -269,6 +359,12 @@ def self_test():
             {"Documentation/api.md": "\n`rfcs/anything.md`\n"}, "private path")
     variant("private docs/ link",
             {"Documentation/api.md": "\n[x](/docs/anything.md)\n"}, "private path")
+    variant("table row with a raw pipe in a code span",
+            {"Documentation/api.md": "\n| a | b |\n|---|---|\n| `x|y` | z |\n"}, "table row has 3 cells")
+    variant("table row missing a cell",
+            {"Documentation/api.md": "\n| a | b |\n|---|---|\n| only |\n"}, "table row has 1 cells")
+    variant("table with escaped pipe stays green",
+            {"Documentation/api.md": "\n| a | b |\n|---|---|\n| `x\\|y` | z |\n\ntext\n"}, None)
     variant("file the index does not list",
             {"Documentation/extra.md": "# Extra\n"}, "does not list Documentation/extra.md")
     variant("index missing", {"Documentation/README.md": None}, "missing")

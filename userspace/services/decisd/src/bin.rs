@@ -1,19 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The server's [`Source`]: the kernel's decision records decoded.
-//!
-//! The kernel publishes the decisions it still holds as
-//! [`PROVENANCE_SIZE`]-byte `ProvenanceRecord::to_bytes` records, oldest
-//! first, the newest `DECISION_VIEW_ROWS` (`decisions/records/<n>` of the admin introspection
-//! region); `main.rs` copies them back to back and [`BinSource::load`] decodes
-//! them into a fixed table; nothing here reads the tree, so the host
-//! suite (`tests/host/decisions-tests`) pulls this file in with `#[path]` and
-//! drives it through the generated stubs. The sealed security log's ring,
-//! when the row is granted it, is any [`SecRing`] (`main.rs` maps the
-//! kernel's; the suite hands its own). The receipts the kernel handed to ring
-//! 3 (`decisions/owned/<n>`, [`OWNED_SIZE`] bytes each) are decoded the same
-//! way ([`BinSource::load_owned`]) and answer `resolve`.
-use azos_decisions::{Filter, Mark, MsgDesc, Owned, ProvenanceRecord, SecRing, Source, OWNED_SIZE, PROVENANCE_SIZE};
+//! Decoded decision and receipt snapshots, with an optional sealed-log ring.
+use azos_decisions::{DecisionsIdl, Filter, Mark, MsgDesc, Owned, ProvenanceRecord, SecRing, Service, Source, OWNED_SIZE, PROVENANCE_SIZE};
 
 /// Is `req` a call through a gateway's export-only right?
 pub fn export_only(req: &MsgDesc) -> bool {
@@ -23,12 +11,22 @@ pub fn export_only(req: &MsgDesc) -> bool {
     req.flags & azos_abi::ipc_msg::MSG_BADGED != 0 && req.badge & u64::from(azos_abi::cap::DECISIONS_EXPORT_BADGE) != 0
 }
 
-/// Records the table holds: the kernel publishes as many (Kconfig
-/// `DECISION_VIEW_ROWS`, `kernel/src/boot/inspect_views.rs`).
+/// Capacity matches the kernel's Kconfig `DECISION_VIEW_ROWS`.
 pub const MAX: usize = azos_decisions::VIEW_ROWS;
 
-/// The decoded snapshot, oldest first, and the sealed log's ring if the row
-/// holds it.
+/// Answers `req` from the view its badge selects. `read(path, size, buf)` packs that admin-region directory's `size`-byte entries into `buf` and returns the bytes written.
+pub fn serve<R: SecRing>(svc: &mut Service<BinSource<R>>, req: &MsgDesc, rep: &mut MsgDesc, file: &mut [u8], mut read: impl FnMut(&str, usize, &mut [u8]) -> usize) {
+    let export = export_only(req);
+    let n = read(if export { "decisions/export" } else { "decisions/records" }, PROVENANCE_SIZE, file);
+    svc.0.load(&file[..n]);
+    svc.0.set_export_only(export);
+    let mut owned = [0u8; MAX * OWNED_SIZE];
+    let n = read("decisions/owned", OWNED_SIZE, &mut owned);
+    svc.0.load_owned(&owned[..n]);
+    let _ = DecisionsIdl::dispatch(svc, req, rep);
+}
+
+/// Decoded snapshot, oldest first, and the optional sealed-log ring.
 pub struct BinSource<R> {
     recs: [ProvenanceRecord; MAX],
     n: usize,
@@ -50,8 +48,8 @@ impl<R: SecRing> BinSource<R> {
         self.export_only = on;
     }
 
-    /// Replace the receipts with the whole entries in `bytes` (empty ones and
-    /// a partial tail skipped, entries past [`MAX`] dropped). The count kept.
+    /// Read back-to-back `OWNED_SIZE`-byte receipts; skip empty and partial entries and keep up to [`MAX`].
+    /// These are the kernel's `decisions/owned/<n>` entries used to resolve receipts.
     pub fn load_owned(&mut self, bytes: &[u8]) -> usize {
         self.n_owned = 0;
         for c in bytes.chunks_exact(OWNED_SIZE) {
@@ -71,17 +69,15 @@ impl<R: SecRing> BinSource<R> {
         self.ring = Some(ring);
     }
 
-    /// Replace the snapshot with the whole records in `bytes` (a partial tail
-    /// is ignored, records past [`MAX`] are dropped, oldest first). The count
-    /// kept.
+    /// Read back-to-back `PROVENANCE_SIZE`-byte records in oldest-first order.
+    /// Ignore a partial tail and keep the newest [`MAX`].
     pub fn load(&mut self, bytes: &[u8]) -> usize {
         let whole = bytes.len() / PROVENANCE_SIZE;
-        // Keep the newest if there are more than the table holds.
         let skip = whole.saturating_sub(MAX);
         self.n = 0;
         for i in skip..whole {
             if let Ok(p) = ProvenanceRecord::from_bytes(&bytes[i * PROVENANCE_SIZE..(i + 1) * PROVENANCE_SIZE]) {
-                // A record with no id was never stored: not a decision.
+                // An entry without an ID was never stored.
                 if p.seq != 0 {
                     self.recs[self.n] = p;
                     self.n += 1;
@@ -100,8 +96,7 @@ impl<R: SecRing> Source for BinSource<R> {
 
     fn query(&self, f: &Filter, out: &mut [u64]) -> usize {
         let mut k = 0;
-        // Ids ascend in the records; sorted anyway, so a reordered set still
-        // answers oldest first.
+        // Sort even if the records arrive reordered, to answer oldest first.
         let mut last = f.after;
         while k < out.len() {
             let next = self.recs[..self.n]

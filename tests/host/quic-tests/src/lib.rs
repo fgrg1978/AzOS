@@ -12,3 +12,5 @@ mod relay;
 mod rpc;
 #[cfg(test)]
 mod rsa;
+#[cfg(test)]
+mod space;

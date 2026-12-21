@@ -1,0 +1,28 @@
+# The kernel's compile-time test hooks (kernel/Cargo.toml features named as
+# a smoke, canary, probe, ... that no Kconfig symbol owns): what a build
+# selection may still add by name (tools/build/kconfig_to_cargo.py --select). F6
+# moves each `pending` one to a runtime name armed by the kernel command line
+# (`canary=`, kernel/src/canary_rt.rs), so its row boots the base row's kernel
+# instead of building one; the target is about 40 compile-time features left.
+#
+# The classes that stay compile-time (tools/lint/kconfig_lint.py HOOK_CLASSES):
+# `const` (the canary changes a constant an asm block or a const item takes),
+# `secure-boot` (its kernel enforces secure boot, where canary= is compiled
+# out), `host-shared` (a host-test crate builds the same source with the same
+# feature), and
+# `hot`: a site on the trap, interrupt, syscall, IPC, context-switch, TLB or
+# allocator path, where a runtime `canary!` costs on every pass: one load, one
+# bit test and a branch (3 instructions on riscv64), against a null syscall
+# of 334 instructions (bench-minimal under -icount: 0.9 % a site)
+# and an IPC round trip of about 1,933 (riscv64, Chain E: 0.16 % a
+# site); a cargo feature compiles to nothing. Each such line names the path. tools/lint/kconfig_lint.py checks this list against
+# kernel/Cargo.toml in both directions: a new hook is a runtime name, or a
+# `hot` line here.
+#
+# feature<TAB>class<TAB>why
+guard-fault-probe-null	pending	
+kstack-overflow-probe	pending	
+guard-fault-probe-stack	pending	
+mm-quota-as-segv-canary	host-shared	crates/core/syscall/src/trap/fault.rs: trap-tests builds the same source with the same feature
+spin-service-canary	pending	
+kstack-ovf-open-canary	host-shared	arch/api/src/kstack_slots.rs: arch-tests builds the same source with the same feature

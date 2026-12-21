@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `VSEIP` and `VSTIP` are levels the guest cannot write, so they are recomputed. `VSSIP` is an edge and is not.
-//! A guest file stays on the hart that owns it. With Sstc a deadline that passes off-hart is invisible to the host, so the monitor arms its own timer.
+//! `VSEIP` and `VSTIP` are levels the guest cannot write, so they are recomputed. `VSSIP` is an edge and is left alone.
+//! A guest file stays on the hart that owns it. With Sstc, a deadline that passes while the vCPU is off this hart is invisible to the host, so the monitor arms its own timer.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
@@ -11,7 +11,7 @@ use super::vscsr::{Caps, VsCsrs};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VsIrq {
     Software,
-    /// Without Sstc. With Sstc the hart owns this bit.
+    /// Used when Sstc is absent. With Sstc the hart owns this bit.
     Timer,
     External,
 }
@@ -32,15 +32,15 @@ pub const fn hvip_without(hvip: u64, irq: VsIrq) -> u64 {
     hvip & !hvip_bit(irq)
 }
 
-/// Level interrupts only. Other `hvip` bits are left alone.
+/// Level interrupts only. Every other `hvip` bit stays as it is.
 pub const fn hvip_level(hvip: u64, irq: VsIrq, asserted: bool) -> u64 {
     if asserted { hvip_with(hvip, irq) } else { hvip_without(hvip, irq) }
 }
 
-/// Compare value that never fires.
+/// Compare value that never comes due.
 pub const VSTIMECMP_NEVER: u64 = u64::MAX;
 
-/// Guest time is `time + htimedelta`, so the compare moves by the same delta. [`VSTIMECMP_NEVER`] stays never.
+/// Guest time is `time + htimedelta`, so the compare shifts by the same amount. [`VSTIMECMP_NEVER`] stays never.
 pub const fn guest_deadline(host_deadline: u64, htimedelta: u64) -> u64 {
     if host_deadline == VSTIMECMP_NEVER {
         VSTIMECMP_NEVER
@@ -49,7 +49,7 @@ pub const fn guest_deadline(host_deadline: u64, htimedelta: u64) -> u64 {
     }
 }
 
-/// Host `time` at which a saved `vstimecmp` expires.
+/// Host `time` when a saved `vstimecmp` comes due.
 pub const fn host_deadline(vstimecmp: u64, htimedelta: u64) -> u64 {
     if vstimecmp == VSTIMECMP_NEVER {
         VSTIMECMP_NEVER
@@ -95,16 +95,16 @@ pub unsafe fn set_guest_timer(host_deadline: u64, htimedelta: u64) {
 /// All off until [`wire`]: no Sstc guest timer, no `hstateen0`, no guest file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Wiring {
-    /// Every VM runs with `henvcfg.STCE`. Taken from the host timer's own selection.
+    /// Every VM runs with `henvcfg.STCE`. Follows whatever the host timer itself selected.
     pub sstc: bool,
-    /// `hstateen0` exists. A guest may touch only what it grants.
+    /// `hstateen0` is present. A guest may touch only the bits this grants.
     pub smstateen: bool,
-    /// IMSIC identities. 0 means no guest file is handed out.
+    /// IMSIC identities in a guest file. 0 means no file is handed out.
     pub guest_ids: u32,
 }
 
 impl Wiring {
-    /// Without H everything stays off. Guest files need `imsic_guest_files` > 0.
+    /// Without H everything stays off. Guest files also need `imsic_guest_files` > 0.
     pub const fn resolve(
         h: bool,
         host_sstc: bool,
@@ -127,7 +127,7 @@ static SSTC: AtomicBool = AtomicBool::new(false);
 static SMSTATEEN: AtomicBool = AtomicBool::new(false);
 static GUEST_IDS: AtomicU32 = AtomicU32::new(0);
 
-/// Once. Harts of one machine are taken to be uniform.
+/// Call once. Harts of one machine are taken to match.
 pub fn wire(w: Wiring) {
     SSTC.store(w.sstc, Ordering::Relaxed);
     SMSTATEEN.store(w.smstateen, Ordering::Relaxed);
@@ -149,28 +149,28 @@ pub fn caps(guest_file: bool) -> Caps {
     Caps { sstc: w.sstc, smstateen: w.smstateen, aia: w.guest_ids != 0, guest_file }
 }
 
-/// `deadline` is guest time, as a `stimecmp` write would store it. The call clears the timer interrupt.
+/// `deadline` is guest time, the value a `stimecmp` write would store. Also drops the timer interrupt.
 pub fn set_timer_sstc(vs: &mut VsCsrs, deadline: u64) {
     vs.vstimecmp = deadline;
     vs.hvip = hvip_without(vs.hvip, VsIrq::Timer);
 }
 
 
-/// First `GuestCtx::irqs` line that is an IMSIC identity. Lines below are `hvip` bits.
+/// Lowest `GuestCtx::irqs` bit that carries an IMSIC identity. Lower bits are `hvip`.
 pub const MSI_LINE_BASE: u32 = 16;
-/// Identity 0 does not exist, so the range is `1..=MSI_IDS`.
+/// Identity 0 is not a real interrupt, so valid ids are `1..=MSI_IDS`.
 pub const MSI_IDS: u32 = u64::BITS - MSI_LINE_BASE;
 pub const fn msi_line(id: u32) -> Option<u32> {
     if id >= 1 && id <= MSI_IDS { Some(id + MSI_LINE_BASE - 1) } else { None }
 }
 
-/// `eip0` bit `id`. The shift by one skips identity 0, which does not exist.
+/// Bit `id` of `eip0`. Shifted by one because identity 0 does not exist.
 pub const fn msi_bits(irqs: u64) -> u64 {
     (irqs >> MSI_LINE_BASE) << 1
 }
 
 
-/// Selects file `gei`. 0 selects none. Every other field is unchanged.
+/// Puts `gei` into `VGEIN`. 0 selects no file. Other `hstatus` fields stay.
 pub const fn hstatus_with_vgein(hstatus: u64, gei: u32) -> u64 {
     (hstatus & !csr::HSTATUS_VGEIN) | (((gei as u64) << csr::HSTATUS_VGEIN_SHIFT) & csr::HSTATUS_VGEIN)
 }
@@ -181,17 +181,17 @@ pub const fn vgein_of(hstatus: u64) -> u32 {
 }
 
 
-/// `siselect`, `sireg`, `stopei`, `stopi`. The `vs*` copies while V=1.
+/// `siselect`, `sireg`, `stopei`, `stopi`. While V=1 these are the `vs*` CSRs.
 const AIA_CSRS: [u64; 4] = [0x150, 0x151, 0x15C, 0xDB0];
 
-/// `stval` of a virtual-instruction trap, and it names an S-level AIA CSR.
+/// True when `stval` from a virtual-instruction trap names an S-level AIA CSR.
 pub const fn is_aia_csr_access(insn: u64) -> bool {
     let i = insn & 0xFFFF_FFFF;
     if i & 3 != 3 || i & 0x7F != 0x73 {
         return false;
     }
     let f3 = (i >> 12) & 7;
-    // 0: ecall/ebreak/sret/..; 4: reserved.
+    // funct3 0 is ecall, ebreak, sret, and the rest. funct3 4 is reserved.
     if f3 == 0 || f3 == 4 {
         return false;
     }
@@ -206,23 +206,23 @@ pub const fn is_aia_csr_access(insn: u64) -> bool {
     false
 }
 
-/// `stval` 0 is treated as a file access once. Hardware may leave `stval` clear. A second trap is a fault.
+/// A zero `stval` counts as a file access once. Hardware may leave `stval` clear. The next trap is a fault.
 pub const fn adoptable(stval: u64) -> bool {
     stval == 0 || is_aia_csr_access(stval)
 }
 
 
-/// `VGEIN` is 6 bits. `hgeie` has a bit per file.
+/// `VGEIN` is 6 bits, and `hgeie` has one bit per file, so 63 is the top.
 pub const GEI_MAX: u32 = 63;
 
-/// No more files than `VGEIN` can name, and no more than there are vCPUs to hold them.
+/// Capped by both what `VGEIN` can name and how many vCPUs can hold a file.
 pub const POOL_FILES: usize = if (azos_limits::HV_MAX_VCPUS as usize) < GEI_MAX as usize {
     azos_limits::HV_MAX_VCPUS as usize
 } else {
     GEI_MAX as usize
 };
 
-/// Bit 0 of `hgeie` is read-only zero, so the highest bit left after writing ones is the file count.
+/// Bit 0 of `hgeie` is hardwired zero. After writing ones, the index of the highest bit left is the file count.
 pub const fn geilen_from_readback(hgeie: u64) -> u32 {
     let n = (u64::BITS - hgeie.leading_zeros()).saturating_sub(1);
     if n > GEI_MAX { GEI_MAX } else { n }
@@ -236,7 +236,7 @@ const fn key(root: u64, vcpu: u8) -> u64 {
     USED | (vcpu as u64) << 48 | (root & ROOT_MASK)
 }
 
-/// The VM's stage-2 root names it for as long as the VM exists.
+/// Named by the VM's stage-2 root, which lives as long as the VM does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Owner {
     pub root: u64,
@@ -244,7 +244,7 @@ pub struct Owner {
 }
 
 impl Owner {
-    /// Never 0. The high bit is set so a free slot (0) cannot match a holder.
+    /// Never 0. The high bit keeps a free slot (0) from matching a holder.
     pub const fn key(self) -> u64 {
         key(self.root, self.vcpu)
     }
@@ -252,17 +252,17 @@ impl Owner {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindError {
-    /// No IMSIC guest files, GEILEN is 0, or the hart has not been probed.
+    /// Nothing to bind: no IMSIC guest files, GEILEN is 0, or this hart has not been probed.
     NoFiles,
     Full,
-    /// Hart id past the pool.
+    /// Hart index does not fit the pool.
     BadHart,
 }
 
-/// 0 is free. A vCPU restarted by `CPU_ON` after `CPU_OFF` gets the same file, cleared again at its entry.
+/// 0 is a free slot. A vCPU brought back with `CPU_ON` after `CPU_OFF` keeps the same file, cleared again at entry.
 pub struct FilePool<const HARTS: usize, const FILES: usize> {
     slots: [[AtomicU64; FILES]; HARTS],
-    /// [`UNPROBED`] until the first entry reads it.
+    /// Stays [`UNPROBED`] until the first entry samples it.
     geilen: [AtomicU8; HARTS],
 }
 
@@ -283,7 +283,7 @@ impl<const HARTS: usize, const FILES: usize> FilePool<HARTS, FILES> {
         }
     }
 
-    /// `None` until [`Self::set_geilen`].
+    /// `None` until [`Self::set_geilen`] has run for this hart.
     pub fn geilen(&self, hart: usize) -> Option<u32> {
         match self.geilen.get(hart)?.load(Ordering::Acquire) {
             UNPROBED => None,
@@ -341,7 +341,7 @@ impl<const HARTS: usize, const FILES: usize> FilePool<HARTS, FILES> {
         (k != 0).then_some(Owner { root: k & ROOT_MASK, vcpu: (k >> 48) as u8 })
     }
 
-    /// Returns the armed pending files so the caller can disarm them.
+    /// Armed files that were pending, so the caller can disarm them.
     pub fn wake(&self, hart: usize, hgeip: u64, hgeie: u64, mut f: impl FnMut(Owner)) -> u64 {
         let mask = hgeip & hgeie & !1;
         let mut m = mask;

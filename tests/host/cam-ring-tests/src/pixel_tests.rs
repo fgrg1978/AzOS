@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests for the raw-pixel helpers of `azos_cam_ring`.
 
 #[test]
 fn yuyv_luma_every_other_byte() {
@@ -34,8 +33,6 @@ fn bad_yuyv_size_gives_nothing() {
     assert_eq!(yuyv_luma(&[0; 16], 2, 4, &mut dst[..7], 8, 8), None, "dst too small");
     assert_eq!(yuyv_luma(&[0; 16], 2, 4, &mut dst, 0, 8), None);
 }
-
-// ---- JPEG size ----
 
 /// SOI, an APP0 and a DQT segment, then SOF0 for `w` x `h`.
 fn jpeg_head(w: u16, h: u16) -> Vec<u8> {

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests for `azos_cam_ring::FramePool`: one producer, readers with their
-//! own cursors, references on lent buffers, both lag policies.
+//! Host tests for `azos_cam_ring::FramePool`: one producer, per-reader cursors, references on lent buffers, both lag policies.
 
 use azos_cam_ring::{FrameFormat, FrameInfo, FramePool, FrameSink, NoRoom, Policy};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,8 +12,7 @@ const TX: usize = 0;
 const STREAM: usize = 1;
 type Ring = FramePool<N, SZ, 2>;
 
-/// A pool with `N` buffers lent from the heap, as the kernel lends memory
-/// objects.
+/// `N` buffers lent from the heap, as the kernel lends memory objects.
 fn pool(policy: Policy) -> Ring {
     let p = Ring::new(policy);
     let bufs: Vec<usize> = (0..N).map(|_| Box::leak(vec![0u8; SZ].into_boxed_slice()).as_mut_ptr() as usize).collect();
@@ -22,8 +20,7 @@ fn pool(policy: Policy) -> Ring {
     p
 }
 
-/// Frame `seq`'s content: its length and every byte derive from `seq`, so a
-/// reader can tell a torn or wrong frame.
+/// Length and every byte derive from `seq`, so a reader can tell a torn or wrong frame.
 fn fill(buf: &mut [u8], seq: u64) -> usize {
     let len = 8 + (seq as usize % (SZ - 8));
     for (i, b) in buf[..len].iter_mut().enumerate() {
@@ -43,7 +40,6 @@ fn stamp_of(seq: u64) -> u64 {
     1_000 + seq * 7
 }
 
-/// Produce one frame; returns its sequence number, `None` if refused.
 fn produce(r: &Ring) -> Option<u64> {
     let next = r.last_seq() + 1;
     let slot = r.claim()?;
@@ -58,8 +54,7 @@ fn empty_pool_claims_nothing() {
     assert!(r.claim().is_none());
     assert!(!r.attach(TX));
     assert!(!r.any_attached());
-    // Fewer buffers than a reader and the newest and the one being written
-    // need: the pool takes none of them.
+    // Fewer buffers than a reader, the newest, and the one being written need: the pool takes none of them.
     let one = Box::leak(vec![0u8; SZ].into_boxed_slice()).as_mut_ptr() as usize;
     assert_eq!(r.install(&[one; N - 1]), Err(NoRoom));
     assert!(!r.ready());
@@ -73,13 +68,12 @@ fn overwrite_oldest_latest_wins() {
     let r = pool(Policy::OverwriteOldest);
     r.attach(TX);
     r.attach(STREAM);
-    // Nobody reads: 20 frames into 4 slots.
     for want in 1..=20 {
         assert_eq!(produce(&r), Some(want), "the producer must never be refused");
     }
     assert_eq!(r.refused(), 0);
     assert_eq!(r.produced(), 20);
-    // 20 frames, 4 slots: 16 overwritten before either reader took them.
+    // 20 frames, 4 slots, nobody reading: 16 overwritten before either reader took them.
     assert_eq!(r.overwritten(), 16);
     let f = r.acquire_latest(TX).expect("the newest frame");
     assert_eq!(f.seq(), 20);
@@ -96,13 +90,11 @@ fn readers_keep_own_cursors() {
     let mut tx_seen = Vec::new();
     for k in 1..=12u64 {
         produce(&r).unwrap();
-        // The stream takes every frame as it is committed.
         let f = r.acquire_latest(STREAM).expect("stream: a new frame");
         assert_eq!((f.seq(), f.skipped(), f.stamp()), (k, 0, stamp_of(k)));
         check(f.bytes(), k);
         drop(f);
         assert!(r.acquire_latest(STREAM).is_none(), "stream: nothing new after taking it");
-        // The sender takes the newest every third frame.
         if k % 3 == 0 {
             let f = r.acquire_latest(TX).expect("tx: a new frame");
             check(f.bytes(), f.seq());
@@ -123,7 +115,6 @@ fn lagging_reader_skips_to_newest() {
     for _ in 0..10 {
         produce(&r).unwrap();
     }
-    // Each reader goes straight to frame 10, the nine before it skipped.
     for c in [TX, STREAM] {
         let f = r.acquire_latest(c).unwrap();
         assert_eq!((f.seq(), f.skipped()), (10, 9));
@@ -145,8 +136,7 @@ fn referenced_frame_never_overwritten() {
         produce(&r).unwrap();
         r.acquire_latest(STREAM).unwrap()
     };
-    // Both readers hold a frame; the producer runs on, 100 frames, never
-    // refused and never into a referenced slot.
+    // Both readers hold a frame. The producer runs on for 100 frames, never refused and never into a referenced slot.
     for _ in 0..100 {
         assert!(produce(&r).is_some());
     }
@@ -165,19 +155,14 @@ fn backpressure_waits_slowest_owed() {
     for want in 1..=4 {
         assert_eq!(produce(&r), Some(want));
     }
-    // The slot of frame 1 is free (not newest, not referenced) but TX and
-    // STREAM have not taken it: refused.
+    // Frame 1's slot is free (not newest, not referenced) but TX and STREAM have not taken it: refused.
     assert_eq!(produce(&r), None);
     assert_eq!(r.refused(), 1);
-    // The stream takes frame 1; TX still holds it back.
     assert_eq!(r.acquire(STREAM).unwrap().seq(), 1);
     assert_eq!(produce(&r), None);
-    // TX takes it too: capture resumes, and nothing an owed reader had not
-    // taken was overwritten.
     assert_eq!(r.acquire(TX).unwrap().seq(), 1);
     assert_eq!(produce(&r), Some(5));
     assert_eq!(r.overwritten(), 0, "backpressure never overwrites a frame a reader is owed");
-    // Every frame comes in order, none skipped.
     for want in 2..=5 {
         for c in [TX, STREAM] {
             let f = r.acquire(c).unwrap();
@@ -208,10 +193,7 @@ fn attach_newest_detach_idempotent() {
     assert!(!r.any_attached());
 }
 
-/// One producer thread, two reader threads:
-/// every frame a reader gets is whole (its bytes and stamp match its
-/// sequence number) and sequence numbers only grow, whatever the
-/// interleaving. The producer is never refused.
+/// Every frame a reader gets is whole (bytes and stamp match its sequence) and sequence numbers only grow, whatever the interleaving. The producer is never refused.
 #[test]
 fn readers_never_see_torn_frame() {
     const FRAMES: u64 = 200_000;
@@ -242,8 +224,7 @@ fn readers_never_see_torn_frame() {
     };
     let a = reader(TX);
     let b = reader(STREAM);
-    // At least FRAMES frames, and on until each reader took 1000 (the
-    // threads may start late), capped at 100 x FRAMES.
+    // At least FRAMES frames, and on until each reader took 1000 (the threads may start late), capped at 100 x FRAMES.
     let mut want = 0;
     while want < FRAMES
         || (want < 100 * FRAMES
@@ -258,10 +239,6 @@ fn readers_never_see_torn_frame() {
     assert!(ga >= 1000 && gb >= 1000, "both readers took frames ({ga}, {gb})");
 }
 
-// ---- The sink hook: a camera driver other than the capture task ----
-
-/// What a class driver does with a ring, through the trait alone: wait for a
-/// reader, claim, append payloads, commit.
 fn write_through_sink(sink: &dyn FrameSink, payloads: &[&[u8]], stamp: u64, info: FrameInfo) -> bool {
     let Some(slot) = sink.claim() else { return false };
     let mut off = 0;
@@ -283,8 +260,7 @@ fn sink_frame_carries_format_size() {
     assert_eq!(f.info(), FrameInfo::JPEG);
     assert_eq!(f.stamp(), 11);
     drop(f);
-    // A raw frame of another size: the next frame does not inherit the info
-    // of the slot's previous frame.
+    // A raw frame of another size: the next frame does not inherit the info of the slot's previous frame.
     write_through_sink(&r, &[&[1, 2, 3, 4, 5, 6, 7, 8]], 22, FrameInfo::yuyv(2, 2));
     let f = r.acquire_latest(TX).expect("the raw frame");
     assert_eq!(f.info(), FrameInfo { format: FrameFormat::Yuyv, width: 2, height: 2 });
@@ -325,8 +301,7 @@ fn aborted_sink_frame_publishes_nothing() {
 fn second_producer_cannot_claim() {
     let r = pool(Policy::OverwriteOldest);
     r.attach(TX);
-    // The USB driver holds a slot across turns of its task; the capture task
-    // finds the ring taken and writes nothing, instead of racing it.
+    // The USB driver holds a slot across turns of its task. The capture task finds the ring taken and writes nothing, instead of racing it.
     let held = r.claim().expect("the first producer");
     held[0] = 0xaa;
     assert!(r.claim().is_none(), "a claim inside another's window must be refused");
@@ -341,8 +316,7 @@ fn second_producer_cannot_claim() {
 
 #[test]
 fn producers_never_share_slot() {
-    // Real threads: each producer writes its own byte over a whole slot
-    // between claim and commit; the reader must never see a mixed frame.
+    // Each producer writes its own byte over the whole slot between claim and commit. The reader must never see a mixed frame.
     let r = Arc::new(pool(Policy::OverwriteOldest));
     r.attach(TX);
     let stop = Arc::new(AtomicBool::new(false));
@@ -378,9 +352,6 @@ fn producers_never_share_slot() {
     assert!(seen > 0);
 }
 
-
-// ---- The guarantees of the class ----
-
 #[test]
 fn one_commit_serves_all_readers() {
     let r = pool(Policy::OverwriteOldest);
@@ -405,7 +376,7 @@ fn slow_reader_never_blocks_producer() {
     let r = pool(Policy::OverwriteOldest);
     r.attach(TX);
     r.attach(STREAM);
-    // The stream reader never reads, the sender holds one frame the whole run.
+    // The stream reader never reads. The sender holds one frame the whole run.
     produce(&r).unwrap();
     let held = r.acquire_latest(TX).unwrap();
     for k in 2..=500u64 {
@@ -426,8 +397,6 @@ fn backpressure_keeps_owed_frame() {
     for want in 1..=N as u64 {
         assert_eq!(produce(&r), Some(want));
     }
-    // The producer is refused, counted, and the oldest frame is still there
-    // for the reader that never took it.
     for _ in 0..5 {
         assert_eq!(produce(&r), None);
     }
@@ -441,7 +410,7 @@ fn backpressure_keeps_owed_frame() {
 fn unowed_reader_never_blocks_producer() {
     let r = pool(Policy::Backpressure);
     r.attach_owed(TX);
-    // The stream reader attaches plainly, takes nothing and does not go away.
+    // The stream reader attaches plainly, takes nothing, and does not go away.
     r.attach(STREAM);
     for want in 1..=50u64 {
         assert_eq!(produce(&r), Some(want), "frame {want}: a quiet reader stalled the producer");
@@ -462,7 +431,6 @@ fn detached_reader_holds_nothing_back() {
         assert_eq!(produce(&r), Some(want));
     }
     assert_eq!(produce(&r), None);
-    // Both readers go away (a task that exited): capture resumes.
     r.detach(TX);
     r.detach(STREAM);
     assert!(!r.any_attached());
@@ -478,8 +446,7 @@ fn reader_cannot_change_shared_frame() {
     let a = r.acquire_latest(TX).unwrap();
     let before = a.bytes().to_vec();
     check(&before, 1);
-    // The first reader reads it as often as it likes; the second still gets
-    // the bytes the producer committed.
+    // The first reader reads it as often as it likes. The second still gets the bytes the producer committed.
     for _ in 0..3 {
         assert_eq!(a.bytes(), &before[..]);
     }

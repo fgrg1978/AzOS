@@ -1,0 +1,21 @@
+[package]
+name = "azos_crng"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "The fast-key-erasure ChaCha20 generator behind every random draw: one copy of the ChaCha20 block function and one slot type. no_std, no dependencies; rustc-dep-of-std for the std port layer."
+
+[dependencies]
+core = { version = "1.0.0", optional = true, package = "rustc-std-workspace-core" }
+
+[features]
+rustc-dep-of-std = ["core"]
+# Canary of tests/host/crypto-tests/crng_tests: `Slot::subkey` leaves the key as it was, so a draw does not erase it.
+canary-key-kept = []
+# Canary: `Subkey::expand` leaves the subkey in the caller's memory.
+canary-subkey-kept = []
+# Canary: the block's working state (initial and permuted words) is left in memory when it drops.
+canary-block-state-kept = []
+# Canary: `scrub_area` zeroes nothing, so a call's locals stay below the stack pointer.
+canary-no-stack-scrub = []

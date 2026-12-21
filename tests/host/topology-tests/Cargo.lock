@@ -70,11 +70,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_crng"
+version = "0.1.0"
+
+[[package]]
 name = "azos_crypto"
 version = "0.1.0"
 dependencies = [
  "aes",
  "azos_common",
+ "azos_crng",
  "chacha20",
  "chacha20poly1305",
  "ctr",
@@ -92,6 +97,7 @@ name = "azos_decision"
 version = "0.1.0"
 dependencies = [
  "azos_common",
+ "azos_crng",
  "azos_limits_core",
  "azos_records",
  "azos_seclog",
@@ -169,6 +175,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_image"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+]
+
+[[package]]
 name = "azos_ina219"
 version = "0.1.0"
 dependencies = [
@@ -206,6 +219,23 @@ version = "0.1.0"
 dependencies = [
  "azos-config",
  "azos_limits_core",
+]
+
+[[package]]
+name = "azos_linux_abi"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_image",
+]
+
+[[package]]
+name = "azos_linux_rt"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_limits_core",
+ "azos_linux_abi",
 ]
 
 [[package]]
@@ -306,6 +336,8 @@ dependencies = [
  "azos_idl",
  "azos_ina219",
  "azos_limits",
+ "azos_linux_abi",
+ "azos_linux_rt",
  "azos_login",
  "azos_names",
  "azos_packages",

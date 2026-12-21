@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The conversions between `std`'s socket types and the native ones. They name
-//! `std` only through `crate::net` and `crate::io`, so `tests/host/stdrt-tests`
-//! builds this very file against the host's `std` (which has the same types)
-//! and pins the layout and the error kinds.
+//! Names `std` only through `crate::net` and `crate::io`, so `tests/host/stdrt-tests`
+//! builds this file against the host `std` and pins the layout and the error kinds.
 
 use crate::io;
 use crate::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};

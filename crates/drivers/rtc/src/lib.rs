@@ -2,38 +2,13 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #![no_std]
 #![forbid(unsafe_code)]
-//! Real-time clock drivers: the [`Rtc`] trait and the four chips behind it.
-//!
-//! | Chip | Where | Time as | Module |
-//! |---|---|---|---|
-//! | goldfish RTC (`google,goldfish-rtc`) | QEMU `virt`, riscv64 | 64-bit nanoseconds | [`goldfish`] |
-//! | PL031 (`arm,pl031`) | QEMU `virt`, aarch64 | 32-bit seconds | [`pl031`] |
-//! | MC146818 CMOS clock | every PC, x86_64 | BCD or binary calendar | [`mc146818`] |
-//! | PCF8563 | boards, over I2C | BCD calendar | [`pcf8563`] |
-//!
-//! Every chip reads and sets **UTC seconds since 1970-01-01** (the same count
-//! `azos_abi::time` calls the Unix second); a chip that keeps a calendar goes
-//! through [`civil`]. A sub-second part is dropped on a read and zero on a set:
-//! an RTC is the clock the machine had before any reference, good for seconds.
-//!
-//! One source for both placements (Kconfig `DRV_RTC_PLACEMENT`); the ring-3
-//! host carries [`SOURCE_MARKER`].
-//!
-//! The crate is pure: no unsafe, no statics, no allocation, no clock. The
-//! environment hands each chip what it reaches the hardware through: an
-//! [`Mmio`](azos_drvkit::Mmio) window (goldfish, PL031), the
-//! [`PortIo`](azos_drvkit::PortIo) of a PC (MC146818) or an
-//! [`azos_devif::I2cCall`] bound to the chip (PCF8563). The kernel's adapters are `kernel/src/boot/rtc.rs`;
-//! `tests/host/drivers-tests` runs each chip against a model that behaves like
-//! it.
-//!
-//! **What a chip says about itself is the chip's; what the time is worth is
-//! not.** A chip that knows its time is gone (a PCF8563 whose oscillator
-//! stopped, a CMOS whose battery died, a calendar that is not a date) answers
-//! [`Error::Lost`]. A chip that holds a wrong but valid-looking time (a dead
-//! battery that reset it to 2000, a clock nobody ever set) is read as it is:
-//! the floor under which the kernel does not believe it is Kconfig
-//! `RTC_FLOOR_YEAR`, applied by the boot step, not here.
+//! UTC seconds since 1970-01-01. A sub-second is dropped on read and written as zero.
+//! Goldfish (`google,goldfish-rtc`, QEMU virt, riscv64) counts 64-bit nanoseconds.
+//! PL031 (`arm,pl031`, QEMU virt, aarch64) counts 32-bit seconds.
+//! MC146818 (PC, BCD or binary) and PCF8563 (I2C, BCD) go through [`civil`].
+//! [`Error::Lost`] is a chip that knows its time is gone. A valid wrong time is returned as read.
+//! `RTC_FLOOR_YEAR` is applied by the boot step, not here.
+//! Both placements share one generated source (`DRV_RTC_PLACEMENT`); the ring-3 host carries [`SOURCE_MARKER`].
 
 include!(concat!(env!("OUT_DIR"), "/chip_source.rs"));
 
@@ -43,29 +18,26 @@ pub mod mc146818;
 pub mod pcf8563;
 pub mod pl031;
 
-/// Why a chip did not give or take a time.
+/// Why a read or a set failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The chip says its time cannot be trusted (power lost, oscillator
-    /// stopped, a register that is not a date), or has none to give.
+    /// The chip says its time is gone (power lost, oscillator stopped, not a date), or has none.
     Lost,
-    /// The bus did not complete the transfer, or the chip never settled.
+    /// The transfer did not finish, or the chip never settled.
     Bus,
-    /// The time does not fit the chip: before 1970, past the year the chip
-    /// counts to, or a calendar chip outside 2000..=2099.
+    /// Before 1970, past the chip's last year, or a calendar chip outside 2000..=2099.
     Range,
     /// The window answers, but not as this chip.
     NoDevice,
 }
 
-/// A real-time clock.
+/// Read and set UTC seconds since 1970-01-01.
 pub trait Rtc {
-    /// The chip's name, for the boot line.
+    /// Shown on the boot line.
     fn name(&self) -> &'static str;
     /// UTC seconds since 1970-01-01.
     fn read(&mut self) -> Result<u64, Error>;
-    /// Set the chip to `unix_secs`. The chip counts on from the instant of the
-    /// write.
+    /// The chip counts on from the instant of the write.
     fn set(&mut self, unix_secs: u64) -> Result<(), Error>;
 }
 

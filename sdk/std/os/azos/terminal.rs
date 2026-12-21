@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The terminal of this program's job: the call capability its shell lent it
-//! as fd 0 (`azos_stdrt::terminal`), answered only while the job has the
-//! focus. Raw mode, echo and the size; the input is `std::io::stdin`. The
-//! terminal server puts the shell's mode back when the job loses the focus,
-//! so a program that ends without restoring it leaves nothing behind.
+//! The shell's lent terminal (fd 0, `azos_stdrt::terminal`), answered only while this job has focus. Input is `std::io::stdin`. The server puts the shell's mode back when focus is lost, so exiting without restoring leaves nothing behind.
 
 use crate::io;
 use azos_stdrt::{console, sys, terminal};
@@ -18,13 +14,11 @@ fn refused() -> io::Error {
     io::const_error!(io::ErrorKind::PermissionDenied, "the terminal refused: the job does not have the focus")
 }
 
-/// Raw (`true`: bytes as typed, no editing) or cooked (lines) input.
 pub fn set_raw(raw: bool) -> io::Result<()> {
     let h = lent()?;
     terminal::set_mode(&mut |m| sys::ipc_call(h, m), raw).then_some(()).ok_or_else(refused)
 }
 
-/// Echo typed input, or not.
 pub fn set_echo(on: bool) -> io::Result<()> {
     let h = lent()?;
     terminal::set_echo(&mut |m| sys::ipc_call(h, m), on).then_some(()).ok_or_else(refused)

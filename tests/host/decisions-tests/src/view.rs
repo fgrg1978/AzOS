@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The record's word form, the tick scale and the record handed to the view.
 
 use azos_decision::{Cite, ProvenanceRecord, PROVENANCE_SIZE, PROVENANCE_WORDS};
 
@@ -38,11 +37,8 @@ fn random_record(g: &mut Rng) -> ProvenanceRecord {
     p
 }
 
-/// **The word form is the byte form read as little-endian words**, for a
-/// record with every field set to something different, and for the common
-/// record with most fields clear.
-/// **Canary** `prov-words-swap-canary`: the word form swaps the topology row
-/// and the node id.
+/// The word form is the byte form read as little-endian words, for a record with every field set to something different and for the common record with most fields clear.
+/// **Canary** `prov-words-swap-canary`: the word form swaps the topology row and the node id.
 #[test]
 fn words_are_the_byte_form() {
     let mut g = Rng(0x9E37_79B9_7F4A_7C15);
@@ -62,11 +58,8 @@ fn words_are_the_byte_form() {
     assert_eq!(PROVENANCE_SIZE, PROVENANCE_WORDS * 8);
 }
 
-/// **A timebase tick scales to the same nanoseconds as the 128-bit division**,
-/// down to the clamp, for the timebases of the three ISAs' boards and QEMU, a
-/// timebase that does not divide a second, and one past the 64-bit split.
-/// **Canary** `ticks-ns-truncate-canary`: the remainder of a tick count past
-/// whole seconds is dropped.
+/// A timebase tick scales to the same nanoseconds as the 128-bit division, down to the clamp, for the three ISAs' boards and QEMU, a timebase that does not divide a second, and one past the 64-bit split.
+/// **Canary** `ticks-ns-truncate-canary`: the remainder of a tick count past whole seconds is dropped.
 #[test]
 fn ticks_scale_exactly() {
     let _g = crate::tests::guard();
@@ -87,11 +80,8 @@ fn ticks_scale_exactly() {
     azos_decision::set_clock(|| 1, 1);
 }
 
-/// **The view is handed what `lookup` answers.** A record only the ring holds
-/// reaches the view hook as its word form, with its clock, so the hook never
-/// reads the ring back.
-/// **Canary** `view-record-no-clock-canary`: the hook is handed the record
-/// without its clock.
+/// The view is handed what `lookup` answers. A record only the ring holds reaches the hook as its word form, with its clock, so the hook never reads the ring back.
+/// **Canary** `view-record-no-clock-canary`: the hook is handed the record without its clock.
 #[cfg(feature = "ring")]
 #[test]
 fn the_view_gets_lookups_words() {

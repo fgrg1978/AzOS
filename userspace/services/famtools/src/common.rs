@@ -6,7 +6,7 @@
 //! own family's syscall (`tests/host/seccomp-tests` derives each profile
 //! from its binary's files).
 
-#![allow(dead_code)]
+#![allow(dead_code, reason = "Only the behavior binary uses every helper in the shared command module")]
 
 use azos_libsys as sys;
 pub use sys::roles::Role;

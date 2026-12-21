@@ -59,16 +59,16 @@ pub struct Prompt {
     pass: [u8; PASSPHRASE_MAX],
     plen: usize,
     esc: Esc,
-    /// The last byte was a CR: a LF right after it is the same Enter.
+    /// The previous byte was CR, so a following LF is the same Enter.
     after_cr: bool,
 }
 
-/// May `b` be in a user name: the alphabet of a `[login.NAME]` row.
+/// `b` may appear in a user name when it is in the `[login.NAME]` alphabet.
 pub const fn name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
-/// Overwrite `b` so that the compiler cannot take the stores for dead.
+/// Overwrite `b`. The compiler must not drop these stores as dead.
 pub fn wipe(b: &mut [u8]) {
     for x in b.iter_mut() {
         // SAFETY: `x` is a valid, aligned byte of the slice.
@@ -77,7 +77,7 @@ pub fn wipe(b: &mut [u8]) {
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
-/// [`wipe`] for words (the credential on its way to the login service).
+/// [`wipe`] over words, for the credential on its way to login.
 pub fn wipe_words(w: &mut [u64]) {
     for x in w.iter_mut() {
         // SAFETY: `x` is a valid, aligned word of the slice.
@@ -119,7 +119,7 @@ impl Prompt {
     }
 
     pub fn feed(&mut self, b: u8, echo: &mut Echo) -> Step {
-        // Escape sequences (arrow keys, function keys) are not text.
+        // Arrows and function keys arrive as escape sequences and are not text.
         match self.esc {
             Esc::Seen => {
                 self.esc = match b {

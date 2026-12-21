@@ -3,20 +3,11 @@
 
 use super::*;
 
-// ---------------------------------------------------------------
-// Energy model tables: operating-points-v2, idle-states
-// ---------------------------------------------------------------
-
-/// CPUs [`dtb_energy`] records, in document order (the same bound as
-/// [`MAX_CPU_REG`]).
+/// CPUs [`dtb_energy`] records, in document order (the same bound as [`MAX_CPU_REG`]).
 pub const DT_ENERGY_CPUS: usize = MAX_CPU_REG;
-/// OPP tables it records.
 pub const DT_ENERGY_TABLES: usize = 4;
-/// OPPs per table it records.
 pub const DT_ENERGY_OPPS: usize = 16;
-/// Idle-state nodes it records.
 pub const DT_ENERGY_IDLE: usize = 8;
-/// `cpu-idle-states` entries per CPU it records.
 pub const DT_ENERGY_CPU_IDLE: usize = 4;
 /// Bytes of an `idle-state-name` it keeps.
 pub const DT_ENERGY_NAME: usize = 16;
@@ -24,10 +15,7 @@ pub const DT_ENERGY_NAME: usize = 16;
 /// One enabled `device_type = "cpu"` node, as far as the energy model cares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DtCpuEnergy {
-    /// Its `reg`: the hart id on riscv64, the MPIDR affinity on aarch64 (one
-    /// or two cells). The kernel turns it into the logical CPU the energy
-    /// model's masks name: a node's place in the document is not its logical
-    /// number (the boot CPU is logical 0).
+    /// Its `reg`: the hart id on riscv64, the MPIDR affinity on aarch64 (one or two cells). The kernel turns it into the logical CPU. A node's place in the document is not that number (the boot CPU is logical 0).
     pub reg: u64,
     /// Phandle its `operating-points-v2` names, 0 if it has none.
     pub opp_table: u32,
@@ -46,24 +34,19 @@ pub struct DtOpp {
     pub hz: u64,
     /// `opp-microwatt`, summed over its cells (one per supply); 0 if absent.
     pub microwatt: u64,
-    /// `opp-microvolt`, first supply: the target voltage, microvolts; 0 if
-    /// absent or malformed (not one cell, nor three or more). The lower
-    /// bound cell is not kept: an OPP is run at its target.
+    /// `opp-microvolt`, first supply: the target voltage, microvolts. 0 if absent or malformed (not one cell, nor three or more). The lower bound cell is not kept: an OPP is run at its target.
     pub uv: u32,
-    /// The first supply's upper bound, the ceiling this OPP may be run under;
-    /// equal to `uv` for a one-cell property.
+    /// The first supply's upper bound, the ceiling this OPP may be run under. Equal to `uv` for a one-cell property.
     pub uv_max: u32,
 }
 
 impl DtOpp {
-    /// All zero.
     pub const EMPTY: Self = Self { hz: 0, microwatt: 0, uv: 0, uv_max: 0 };
 }
 
 /// One node whose `compatible` names `operating-points-v2`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DtOppTable {
-    /// Its phandle.
     pub phandle: u32,
     /// `opp-shared`: every CPU naming the table shares its clock.
     pub shared: bool,
@@ -78,25 +61,17 @@ pub struct DtOppTable {
 /// One node whose `compatible` names `arm,idle-state` or `riscv,idle-state`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DtIdleState {
-    /// Its phandle.
     pub phandle: u32,
     /// `idle-state-name`, truncated; empty if absent.
     pub name: [u8; DT_ENERGY_NAME],
     /// Bytes used in `name`.
     pub name_len: u8,
-    /// `entry-latency-us`.
     pub entry_latency_us: u32,
-    /// `exit-latency-us`.
     pub exit_latency_us: u32,
-    /// `min-residency-us`.
     pub min_residency_us: u32,
-    /// `arm,psci-suspend-param` / `riscv,sbi-suspend-param`: the PSCI
-    /// `power_state` / the SBI HSM `suspend_type` that enters the state. Both
-    /// bindings make it mandatory, so `None` (absent, or not one cell) is a
-    /// state the firmware cannot be asked to enter.
+    /// `arm,psci-suspend-param` / `riscv,sbi-suspend-param`: the PSCI `power_state` / the SBI HSM `suspend_type` that enters the state. Both bindings make it mandatory, so `None` (absent, or not one cell) is a state the firmware cannot be asked to enter.
     pub suspend_param: Option<u32>,
-    /// `local-timer-stop`: the CPU's local timer stops in this state, so a
-    /// wake-up armed on it is lost.
+    /// `local-timer-stop`: the CPU's local timer stops in this state, so a wake-up armed on it is lost.
     pub local_timer_stop: bool,
 }
 
@@ -139,7 +114,6 @@ impl DtEnergy {
         suspend_param: None,
         local_timer_stop: false,
     };
-    /// Nothing read.
     pub const EMPTY: Self = Self {
         cpus: [Self::EMPTY_CPU; DT_ENERGY_CPUS],
         n_cpus: 0,
@@ -150,27 +124,21 @@ impl DtEnergy {
         truncated: false,
     };
 
-    /// The CPUs read.
     pub fn cpus(&self) -> &[DtCpuEnergy] {
         &self.cpus[..self.n_cpus as usize]
     }
-    /// The tables read.
     pub fn tables(&self) -> &[DtOppTable] {
         &self.tables[..self.n_tables as usize]
     }
-    /// The idle states read.
     pub fn idle_states(&self) -> &[DtIdleState] {
         &self.idle[..self.n_idle as usize]
     }
 }
 
-/// Deepest node nesting [`dtb_energy`] follows; a deeper node ends the scan
-/// with what was read so far.
+/// Deepest node nesting [`dtb_energy`] follows. A deeper node ends the scan with what was read so far.
 pub(super) const ENERGY_SCAN_DEPTH: usize = 16;
 
-/// What one open node has said so far. An FDT puts every property of a node
-/// before its first subnode, so a node's kind is settled by the time a child
-/// opens (which is how an OPP is told apart: a child of a table).
+/// What one open node has said so far. An FDT puts every property before the first subnode, so a node's kind is settled when a child opens (an OPP is a child of a table).
 #[derive(Clone, Copy)]
 struct EnergyNode {
     is_cpu: bool,
@@ -224,24 +192,7 @@ impl EnergyNode {
     };
 }
 
-/// Read the tables an energy model is built from: every enabled CPU node's
-/// `reg`, `operating-points-v2`, `capacity-dmips-mhz` and `cpu-idle-states`; every
-/// `operating-points-v2` table (its `phandle`, `opp-shared`, and per enabled
-/// OPP child `opp-hz`, `opp-microwatt` and `opp-microvolt`); every `arm,idle-state` /
-/// `riscv,idle-state` node (`phandle`, `idle-state-name`,
-/// `entry-latency-us`, `exit-latency-us`, `min-residency-us`,
-/// `arm,psci-suspend-param` / `riscv,sbi-suspend-param`, `local-timer-stop`).
-/// Phandles are left unresolved; `azos_energy::dt` resolves them.
-///
-/// Nodes are recognised by their properties (`device_type = "cpu"`,
-/// `compatible`), not their names, through the same bounded [`TokCursor`]
-/// [`dtb_irq_triggers`] uses. Not read: `opp-supported-hw` filtering,
-/// `dynamic-power-coefficient` (no power is derived from it), the supplies
-/// after the first of an `opp-microvolt`, `domain-idle-states`. `None` only for a blob this cannot read; a DTB
-/// with none of these nodes gives an empty [`DtEnergy`].
-///
-/// Not called by any default build: only the kernel's `energy` feature
-/// reaches it, so the default image's code is unchanged by its existence.
+/// Phandles stay unresolved. Nodes are recognised by `device_type` and `compatible`, not their names. Not read: `opp-supported-hw`, `dynamic-power-coefficient`, supplies after the first `opp-microvolt`, `domain-idle-states`. `None` only for a blob this cannot read.
 ///
 /// # Safety
 /// Same precondition as [`dtb_parse`].
@@ -291,8 +242,7 @@ pub unsafe fn dtb_energy(ptr: *const u8) -> Option<DtEnergy> {
                     }
                     pending_depth = usize::MAX;
                 } else if n.is_cpu && !n.disabled {
-                    // A disabled CPU (the JH7110's S7 monitor core) is no CPU
-                    // of this boot, as `dtb_cpu_regs` drops it too.
+                    // A disabled CPU (the JH7110's S7 monitor core) is no CPU of this boot.
                     if (out.n_cpus as usize) < DT_ENERGY_CPUS {
                         out.cpus[out.n_cpus as usize] = DtCpuEnergy {
                             reg: n.reg,
@@ -373,8 +323,7 @@ pub unsafe fn dtb_energy(ptr: *const u8) -> Option<DtEnergy> {
                         }
                         n.uw = s;
                     } else if c.name_is(name, b"opp-microvolt") {
-                        // `<target>` or `<target min max>` per supply; the
-                        // first supply is the one read.
+                        // `<target>` or `<target min max>` per supply. The first supply is the one read.
                         n.uv = match len / 4 {
                             1 => [c.be32(off, 0); 3],
                             0 | 2 => [0; 3],

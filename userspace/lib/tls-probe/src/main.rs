@@ -4,6 +4,10 @@
 //! Entropy is the kernel pool: getrandom 0.2 (rand_core's `OsRng`, used by the provider) and getrandom 0.4 (quinn-proto) both reach it through the std port's random source, so the program's row needs the `entropy` capability.
 
 #![cfg_attr(target_os = "azos", feature(random))]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};

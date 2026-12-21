@@ -21,8 +21,7 @@ fn all_formats() -> [PtFormat; 5] {
 
 #[test]
 fn a_mapping_is_laid_out_level_by_level() {
-    // Sv39, IOVA 0x8000_1000: VPN[2] = (iova >> 30) & 0x1ff = 2,
-    // VPN[1] = (iova >> 21) & 0x1ff = 0, VPN[0] = (iova >> 12) & 0x1ff = 1.
+    // Sv39 IOVA 0x8000_1000: VPN[2]=2, VPN[1]=0, VPN[0]=1.
     let mem = TestMem::leak();
     let f = PtFormat::new(PtKind::RiscvSv, 3);
     let mut pt = IoPageTable::new(f, mem).unwrap();
@@ -46,13 +45,10 @@ fn lookup_unmap_and_remap_for_every_format() {
         let mut pt = IoPageTable::new(f, mem).unwrap();
         let iova = 0x8765_4000;
         assert_eq!(pt.lookup(mem, iova), None, "{f:?} empty");
-        // A page that was not present changes too: a unit in caching mode
-        // may hold the "not present".
+        // A new page is a change: a caching unit may still hold the not-present entry.
         assert_eq!(pt.map_page(mem, iova, iova, RO), Ok(true), "{f:?}");
         assert_eq!(pt.lookup(mem, iova), Some((iova, RO)), "{f:?}");
-        // The same entry again is not a change.
         assert_eq!(pt.map_page(mem, iova, iova, RO), Ok(false));
-        // A different permission replaces a present translation.
         assert_eq!(pt.map_page(mem, iova, iova, RW), Ok(true), "{f:?}");
         assert_eq!(pt.lookup(mem, iova), Some((iova, RW)));
         // Another page elsewhere is untouched by the unmap.
@@ -93,8 +89,7 @@ fn running_out_of_pages_leaves_no_half_linked_table() {
     let mut pt = IoPageTable::new(f, mem).unwrap();
     mem.set_limit(2); // the root and one more
     assert_eq!(pt.map_page(mem, 0x8000_1000, 0x8000_1000, RW), Err(PtError::NoMemory));
-    // The level-1 table was linked (its page exists and is empty); the leaf
-    // table was not, so a lookup finds nothing rather than a bad pointer.
+    // Level-1 is linked and empty. The leaf is not, so lookup finds nothing.
     assert_eq!(pt.lookup(mem, 0x8000_1000), None);
     mem.set_limit(usize::MAX);
     assert_eq!(pt.map_page(mem, 0x8000_1000, 0x8000_1000, RW), Ok(true));

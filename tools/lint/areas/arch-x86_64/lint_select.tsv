@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Files a lint of this area reads that its gate_tier.sh block does not name: path, TAB, lint.
+tools/lint/x86_64_direct_calls_check.sh	gate selections
+tools/lint/x86_64_direct_calls_check.sh	kconfig_to_cargo golden
+tools/lint/x86_64_direct_calls_check.sh	neverallow presets
+tools/lint/x86_64_direct_calls_check.sh	presets
+tools/lint/x86_64_simd_free_check.sh	gate selections
+tools/lint/x86_64_simd_free_check.sh	kconfig_to_cargo golden
+tools/lint/x86_64_simd_free_check.sh	neverallow presets
+tools/lint/x86_64_simd_free_check.sh	presets

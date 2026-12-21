@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! SoC PCIe host-controller bring-up (`azos_pci::host`) against a register
-//! trace: the order of the init sequence, the windows programmed from fixture
-//! DT `ranges` / `dma-ranges` cells, and the refusal of a link that stays
-//! down. The mock models only what the sequences read back: a link status
-//! that turns up at a virtual time, an MDIO acknowledge, and plain registers.
+//! SoC PCIe host bring-up against a register trace. The mock answers link
+//! status that turns up at a virtual time, an MDIO ack, and plain registers.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -20,8 +17,7 @@ enum Ev {
     Perst(bool),
 }
 
-/// Link status model: reading `(region, off)` returns `bits` ORed in once the
-/// virtual clock has reached `up_at_us`.
+/// Reading `(region, off)` ORs in `bits` once the virtual clock reaches `up_at_us`.
 struct Link {
     region: Region,
     off: u32,
@@ -126,13 +122,7 @@ fn rd(region: Region, off: u32) -> impl Fn(&Ev) -> bool {
     move |e| *e == Ev::Rd(region, off)
 }
 
-// ---------------------------------------------------------------------
-// Fixture DT cells
-// ---------------------------------------------------------------------
-
-/// `ranges` of a PCI host node: `phys.hi phys.mid phys.lo`, the CPU address
-/// in `parent_ac` cells, the size in two cells. Space code in bits 25:24 of
-/// `phys.hi`.
+/// `ranges`: `phys.hi phys.mid phys.lo`, CPU address in `parent_ac` cells, size in two. Space code is bits 25:24 of `phys.hi`.
 fn decode_ranges(cells: &[u32], parent_ac: usize) -> Vec<OutboundWindow> {
     let n = 3 + parent_ac + 2;
     cells
@@ -149,8 +139,7 @@ fn decode_ranges(cells: &[u32], parent_ac: usize) -> Vec<OutboundWindow> {
         .collect()
 }
 
-/// `dma-ranges` of a PCI host node: child (`phys.hi phys.mid phys.lo`),
-/// parent (two cells), size (two cells).
+/// `dma-ranges`: child `phys.hi phys.mid phys.lo`, parent in two cells, size in two cells.
 fn decode_dma_ranges(cells: &[u32]) -> Vec<InboundWindow> {
     cells
         .chunks_exact(7)
@@ -161,32 +150,23 @@ fn decode_dma_ranges(cells: &[u32]) -> Vec<InboundWindow> {
         .collect()
 }
 
-/// VisionFive 2 (`jh7110.dtsi`, `pcie1`): `reg` "cfg" `<0x9 0xc0000000 0x0
-/// 0x10000000>`; `ranges` below. [verify] against the board's DTB.
+/// VisionFive 2 (`jh7110.dtsi`, `pcie1`) cfg `reg` and `ranges`. [verify] against the board's DTB.
 const VF2_CFG_BASE: u64 = 0x9_c000_0000;
 const VF2_CFG_SIZE: u64 = 0x1000_0000;
-/// PCI bus address the bridge's APB block answers at (an inbound window the
-/// board sets up); fixture value.
+/// PCI bus address of the bridge APB block (board inbound window). Fixture value.
 const VF2_MSI_DOORBELL: u64 = 0x2c00_0000;
 const VF2_RANGES: [u32; 14] = [
     0x8200_0000, 0x0, 0x3800_0000, 0x0, 0x3800_0000, 0x0, 0x0800_0000,
     0xc300_0000, 0x9, 0x8000_0000, 0x9, 0x8000_0000, 0x0, 0x4000_0000,
 ];
 
-/// Raspberry Pi 5 RP1 root complex (`bcm2712.dtsi`, `pcie2`): representative
-/// values, [verify] against the board's DTB. Mem32 maps CPU `0x1f_0000_0000`
-/// to bus 0; the second window is shifted by 1 MiB to exercise the field
-/// masks.
+/// Pi 5 RP1 (`bcm2712.dtsi`, `pcie2`), [verify] against the board DTB. The second window is shifted 1 MiB to exercise the field masks.
 const PI5_RANGES: [u32; 14] = [
     0x0200_0000, 0x0, 0x0000_0000, 0x1f, 0x0000_0000, 0x0, 0xffff_fffc,
     0x4300_0000, 0x4, 0x0010_0000, 0x1b, 0x8010_0000, 0x0, 0x4000_0000,
 ];
 /// `dma-ranges`: bus `0x10_0000_0000` -> CPU 0, 64 GiB.
 const PI5_DMA_RANGES: [u32; 7] = [0x0200_0000, 0x10, 0x0, 0x0, 0x0, 0x10, 0x0];
-
-// ---------------------------------------------------------------------
-// PLDA / JH7110
-// ---------------------------------------------------------------------
 
 const STG: u32 = plda::STG_PCIE1_BASE; // 0x1f8
 const STG_LNKSTA: u32 = STG + 0x170;
@@ -244,8 +224,7 @@ fn plda_windows_programmed_from_fixture_ranges() {
     let m = plda_mock(0);
     plda::init(&m, &plda_cfg(&out, &[])).unwrap();
 
-    // Entry 0: the ECAM window, configuration-type, translated to PCI 0.
-    // 256 MiB -> size field 27 -> (27 << 1) | enable.
+    // Entry 0: ECAM, configuration-type, PCI 0. 256 MiB -> size field 27 -> (27 << 1) | enable.
     assert_eq!(m.reg(Region::Apb, 0x810), 1);
     assert_eq!(m.reg(Region::Apb, 0x800), 0xc000_0000 | (27 << 1) | 1);
     assert_eq!(m.reg(Region::Apb, 0x804), 0x9);
@@ -308,8 +287,7 @@ fn plda_msi_hookup_point() {
     let m = plda_mock(0);
     let r = plda::init(&m, &plda_cfg(&[], &[])).unwrap();
     let msi = r.msi.unwrap();
-    // The doorbell is the configured bus address, never a register offset,
-    // and it is what the bridge was told to decode (IMSI_ADDR, written once).
+    // Doorbell is the bus address (IMSI_ADDR), written once, not a register offset.
     assert_eq!((msi.doorbell, msi.vectors, msi.data_base), (VF2_MSI_DOORBELL, 32, 0));
     assert_eq!(m.writes(Region::Apb, 0x190), vec![VF2_MSI_DOORBELL as u32]);
     assert_eq!((msi.status_off, msi.ack_off), (0x194, 0x194));
@@ -336,8 +314,7 @@ fn plda_link_down_does_not_write_the_msi_doorbell() {
 
 #[test]
 fn plda_link_up_late_reports_the_wait() {
-    // The first check is at 200 ms; the link is up from 250 ms; checks are
-    // 90 ms apart, so it is seen at 290 ms.
+    // First check at 200 ms, link up from 250 ms, checks 90 ms apart: seen at 290 ms.
     let m = plda_mock(250_000);
     let r = plda::init(&m, &plda_cfg(&[], &[])).unwrap();
     assert_eq!(r.link_wait_us, 90_000);
@@ -388,16 +365,11 @@ fn plda_refuses_bad_windows_without_touching_a_register() {
     assert_eq!(plda::init(&m, &c).unwrap_err(), HostError::BadConfigWindow);
     assert!(m.log().is_empty());
 
-    // Inbound.
     let inb = [InboundWindow { bus_base: 0x1000, cpu_base: 0, size: 0x2000 }];
     let m = plda_mock(0);
     assert_eq!(plda::init(&m, &plda_cfg(&good, &inb)).unwrap_err(), HostError::BadInbound(0));
     assert!(m.log().is_empty());
 }
-
-// ---------------------------------------------------------------------
-// brcmstb / BCM2712
-// ---------------------------------------------------------------------
 
 const BR_STATUS: u32 = 0x4068;
 
@@ -439,8 +411,7 @@ fn brcm_init_sequence_order() {
         ("config settle", &|e| *e == Ev::Delay(100_000)),
         ("link poll", &rd(Region::Apb, BR_STATUS)),
     ]);
-    // Read-modify-write kept the neighbours: SCB access, UR mode, 512 B burst,
-    // RCB MPS and 64 B modes.
+    // RMW kept the neighbours: SCB access, UR mode, 512 B burst, RCB MPS, 64 B modes.
     assert_eq!(m.reg(Region::Apb, 0x4008), 0x1000 | 0x2000 | (2 << 20) | 0x400 | 0x80);
     assert_eq!(m.reg(Region::Apb, 0x4304), 0x1);
 }
@@ -452,15 +423,12 @@ fn brcm_windows_programmed_from_fixture_ranges() {
     let m = br_mock(0);
     brcmstb::init(&m, &br_cfg(&out, &inb)).unwrap();
 
-    // Window 0: CPU 0x1f_0000_0000.. (0xfffffffc bytes) -> bus 0. In MiB the
-    // base is 0x1f000 (low 12 bits 0, high 0x1f), the limit 0x1ffff (0xfff,
-    // 0x1f).
+    // Window 0: CPU 0x1f_0000_0000 size 0xfffffffc -> bus 0. MiB base 0x1f000 (low 12 bits 0, high 0x1f), limit 0x1ffff (0xfff, 0x1f).
     assert_eq!((m.reg(Region::Apb, 0x400c), m.reg(Region::Apb, 0x4010)), (0, 0));
     assert_eq!(m.reg(Region::Apb, 0x4070), 0xfff0_0000);
     assert_eq!(m.reg(Region::Apb, 0x4080), 0x1f);
     assert_eq!(m.reg(Region::Apb, 0x4084), 0x1f);
-    // Window 1: CPU 0x1b_8010_0000 + 1 GiB -> bus 0x4_0010_0000. Base MiB
-    // 0x1b801 (0x801, 0x1b), limit MiB 0x1bc00 (0xc00, 0x1b).
+    // Window 1: CPU 0x1b_8010_0000 + 1 GiB -> bus 0x4_0010_0000. Base MiB 0x1b801 (0x801, 0x1b), limit MiB 0x1bc00 (0xc00, 0x1b).
     assert_eq!((m.reg(Region::Apb, 0x4014), m.reg(Region::Apb, 0x4018)), (0x0010_0000, 0x4));
     assert_eq!(m.reg(Region::Apb, 0x4074), (0xc00 << 20) | (0x801 << 4));
     assert_eq!(m.reg(Region::Apb, 0x4088), 0x1b);
@@ -468,8 +436,7 @@ fn brcm_windows_programmed_from_fixture_ranges() {
     // Windows 2, 3 untouched.
     assert!(m.writes(Region::Apb, 0x401c).is_empty() && m.writes(Region::Apb, 0x4078).is_empty());
 
-    // Inbound: RC BAR1, 64 GiB (size code 36 - 15 = 21) at bus 0x10_0000_0000,
-    // UBUS remap to CPU 0 with access enabled.
+    // Inbound RC BAR1: 64 GiB, size code 36 - 15 = 21, bus 0x10_0000_0000, UBUS remap to CPU 0.
     assert_eq!(m.reg(Region::Apb, 0x402c), 21);
     assert_eq!(m.reg(Region::Apb, 0x4030), 0x10);
     assert_eq!(m.reg(Region::Apb, 0x40ac), 1);
@@ -537,8 +504,7 @@ fn brcm_msi_doorbell_avoids_inbound_windows() {
 
 #[test]
 fn brcm_link_up_late_reports_the_wait() {
-    // 100 ms PERST# hold, 200 + 200 + 200 us of setup, 100 ms settle: the
-    // first check is at 200.6 ms. Up from 230 ms: seen after six 5 ms steps.
+    // PERST# 100 ms, setup 600 us, settle 100 ms: first check at 200.6 ms. Up from 230 ms, seen after six 5 ms steps.
     let m = br_mock(230_000);
     let r = brcmstb::init(&m, &br_cfg(&[], &[])).unwrap();
     assert_eq!(r.link_wait_us, 30_000);
@@ -612,10 +578,6 @@ fn brcm_refuses_bad_windows_without_touching_a_register() {
     assert_eq!(run(&[], &inb), HostError::TooManyInbound);
 }
 
-// ---------------------------------------------------------------------
-// Config access
-// ---------------------------------------------------------------------
-
 #[test]
 fn ecam_port_reads_the_cfg_window() {
     let m = Mock::new().with_reg(Region::Cfg, 0x10_0000, 0x1234_1af4);
@@ -630,8 +592,7 @@ fn ecam_port_reads_the_cfg_window() {
 
 #[test]
 fn ecam_port_refuses_a_bus_past_the_window() {
-    // A 16 MiB window covers buses 0..=15 (the JH7110 sizing); bus 16 would
-    // read 16 MiB past the mapping.
+    // A 16 MiB window covers buses 0..=15 (JH7110). Bus 16 would read past the mapping.
     let size = 16u64 << 20;
     let m = Mock::new().with_reg(Region::Cfg, 0xf0_0000, 0x1234_1af4);
     let mut port = ConfigPort::new(&m, ConfigAccess::Ecam { size });
@@ -641,7 +602,6 @@ fn ecam_port_refuses_a_bus_past_the_window() {
         assert_eq!(port.read32(bdf, 0), u32::MAX, "{bdf}");
         port.write32(bdf, 4, 7);
     }
-    // The last dword of the last function is inside; the next one is not.
     assert_eq!(port.read32(Bdf::new(15, 31, 7), 4092), u32::MAX);
     assert_eq!(m.log(), vec![Ev::Rd(Region::Cfg, 0xf0_0000 + (31 << 15) + (7 << 12) + 4092)]);
     // A window smaller than a bus: only what fits.
@@ -663,7 +623,7 @@ fn indirect_port_goes_through_index_and_data() {
     assert_eq!(port.read32(Bdf::new(0, 0, 0), 0), 0x2712_14e5);
     assert_eq!(m.log(), vec![Ev::Rd(Region::Apb, 0)]);
 
-    // Bus 1 device 0: index = bus << 20 | dev << 15 | fn << 12, then data.
+    // Index = bus << 20 | dev << 15 | fn << 12, then the data port.
     m.log.borrow_mut().clear();
     assert_eq!(port.read32(Bdf::new(1, 0, 2), 0), 0x2712_14e4);
     assert_eq!(m.log(), vec![Ev::Wr(Region::Apb, 0x9000, (1 << 20) | (2 << 12)), Ev::Rd(Region::Apb, 0x8000)]);

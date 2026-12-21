@@ -107,7 +107,10 @@ the capability the call came through (`MSG_BADGED` set), the deadline, the
 clock id and the label. A register-form accept names four words and one
 capability: it takes a descriptor-form call that fits them (at most four
 words, at most one capability, no deadline, no label bit of its own; the badge
-is not reported) and refuses any other with `MsgForm`.
+is not reported) and refuses any other with `MsgForm`. The register-form call
+carries no badge, so one made through a badged endpoint capability is refused
+with `MsgForm` before anything is queued: a badged capability calls in the
+descriptor form.
 
 While containment is armed, the capability resolve of a call on a task-hosted
 endpoint is refused, so a contained task cannot open new service requests; a
@@ -205,6 +208,14 @@ the descriptor it reads back: word 0 the receipt, word 1 the kind of the offer,
 word 2 its value, and `deadline` the deadline offered. A caller that takes the
 offer copies it into its request and calls again.
 
+A kernel task that calls a ring-3 server and waits at most `W` carries the deadline
+`post + W`, so the time left at admission is always below `W`: a server whose
+reservation has a relative deadline of `W` or more is refused every such call. A
+reservation an in-kernel caller waits for therefore declares at most `W / 2`
+(`azos_topology::builder::proxy_server_deadline_us`; the INA219 host takes it from
+`PROXY_REPLY_TIMEOUT_MS`), and a build whose wait cannot hold the reservation's
+budget fails.
+
 | Kind | Offer |
 |---:|---|
 | 1 | a later deadline, absolute nanoseconds |
@@ -232,18 +243,24 @@ meanwhile is held to it:
 
 A server forgetting to pass the deadline on is therefore safe, and one that
 inflates it is refused. The rule needs to know which warrant a task works
-under. A task that holds one live warrant with a deadline is held to its
-ceiling; one that holds none, or holds several at once (a server that accepted
-a second call before answering the first), is treated as the first caller of a
-chain: its own deadline, as before. An explicit "under this warrant" selector for
-such servers is the extension if one needs it.
+under. A task that holds live warrants with a deadline (a server that accepted
+a second call before answering the first holds two) is held to the earliest of
+their ceilings; one that holds none is treated as the first caller of a chain:
+its own deadline, as before. Another task, such as the io_ring poller, may read
+which warrants a task holds while it accepts or answers: the reader rescans the
+call records and writes its result back only if the task's hold word is unchanged,
+and every write but a release advances a generation in that word, so a record
+answered and reused meanwhile does not pass for the one it read. The generation
+has 23 bits and the held count saturates at 255, after which only a rescan lowers it.
 
-**What the caller learns afterwards.** The kernel adds no timer to a call: the
-promise is admission, the reservation's throttling and a signal at the answer.
-An answer given after the ceiling of its call (a descriptor-form
-`SYS_IPC_REPLY`) carries `MSG_LATE` in the flags of the descriptor the caller
-reads, and the kernel writes one `call-admission` record with verdict Admit,
-kind 4 (late) and the numbers ceiling, instant and server, so `why` can explain
+**What the caller learns afterwards.** A call with a deadline waits on the
+deadline's timer and is withdrawn there (`Deadline`) unless an answer is already
+published, so a reply that comes after the withdrawal reaches nobody. The rest of
+the promise is admission, the reservation's throttling and a signal at the
+answer. An answer published after the ceiling of its call but before the woken
+caller settles (a descriptor-form `SYS_IPC_REPLY`) carries `MSG_LATE` in the
+flags of the descriptor the caller reads, and the kernel writes one
+`call-admission` record with verdict Admit, kind 4 (late) and the numbers ceiling, instant and server, so `why` can explain
 a late answer. What a late answer is worth is the caller's business: a control
 loop drops the sample, a file server ignores the flag. A server cannot set the
 flag; a register-form reply, which carries no deadline, never has it.
@@ -264,9 +281,9 @@ used its budget:
   `CALL_NOTICE_BUDGET`, and one `call-admission` record (verdict Admit, kind 2,
   numbers budget and time spent in microseconds, server) is written.
 
-The holder stays blocked until the answer, the cancel or `PeerDied`: what the
-kernel keeps is the holder's budget, not its deadline. If the ceiling has passed
-when the answer comes, the answer carries `MSG_LATE`. The protection of a root
+The holder stays blocked until the answer, its call's deadline, the cancel or
+`PeerDied`: what the kernel keeps is the holder's budget, not its deadline. An
+answer published after the ceiling, before the holder settles, carries `MSG_LATE`. The protection of a root
 against a server that hoards is therefore the server's row (the budget it
 declares, and `on_failure`), the notice and the record, and the bound: a server
 cannot drain more than the one call's budget from a reservation.
@@ -311,8 +328,10 @@ still lands. A call to a kernel-hosted interface, and the kernel's own call by n
 The ceiling and the warrant a task works under are kernel state in `.bss`
 (`crates/core/ipc/src/ep_queue.rs`), valid by the generation of the call
 record, so a call that ends in any way leaves nothing to clean up. Kconfig
-`IPC_DEADLINE_CHAIN` switches the rule off. The register-form call and reply
-carry no deadline and are not touched.
+`IPC_DEADLINE_CHAIN` switches the rule off. A register-form call made by a task
+that holds a ceiling is held to it like a descriptor-form call (`Admission`,
+`Deadline`, the wait ends at the ceiling) and its server must take it with the
+descriptor-form accept; a register-form reply carries no deadline.
 
 ## Derived capabilities and caveats
 
@@ -601,8 +620,12 @@ Events from rings are edge-triggered and coalesced: one event stands for at
 least one completion since the last event, so the receiver drains the
 completion queue after each. A timer is evaluated lazily by every poll and wait
 against the caller's clock. Interrupt events queue on the port's bounded queue
-(`PORT_MAX_SOURCES` deep; a delivery that finds it full is dropped and still
-wakes). Queued events and table sources alternate when both are ready, so a
+(`PORT_MAX_SOURCES` deep; a delivery that finds it full is dropped, counted
+and still wakes). A dropped interrupt event is ACKed at the controller, so its
+line fires again once the owner has drained the queue (a line of a throttled
+owner stays held until the replenishment). The kernel does so eight times in
+a row at most: a line whose owner does not drain stays masked and in service
+after that, and the owner's own ACK gives it back. Queued events and table sources alternate when both are ready, so a
 storm on one class does not starve the other. A port holds at most
 `PORT_MAX_SOURCES` sources (Kconfig `MAX_PORT_SOURCES`, default 16). The
 no-senders event is level at bind: binding an endpoint that has no sender
@@ -612,7 +635,8 @@ source is destroyed or its owner dies, and frees the source's slot.
 its caller: `source_id` the low 32 bits of the call's handle, code `Canceled`
 (the caller withdrew, was killed or exited) or `TimedOut` (the reservation the
 caller lent ran out while the server, running on it as a passive server, worked
-on the call). It rides the bounded queue, as an interrupt's event does.
+on the call). It rides the bounded queue, as an interrupt's event does, and a
+full queue drops it: the call is already over.
 The calls source is reported by the call that finds the endpoint's queue
 empty (and at bind when one is queued already), once: the server takes calls
 with the poll accept until `MSG_MORE` is clear or the accept answers `Again`
@@ -651,7 +675,7 @@ program one poll to give memory back. It exists only with Kconfig
 | 0 | 8 | key, as bound |
 | 8 | 1 | source type (`PORT_EVENT_*`) |
 | 9 | 1 | CPU (`PORT_EVENT_CPU_OFFSET`): for `PORT_EVENT_IRQ`, the CPU the line is routed to; 0 for every other event |
-| 10 | 2 | code (`PORT_EVENT_CODE_OFFSET`): a positive errno for a notice (`NoSenders`, `Revoked`, `PeerDied`), 0 for an ordinary event |
+| 10 | 2 | code (`PORT_EVENT_CODE_OFFSET`): a positive status code for a notice (`NoSenders`, `Revoked`, `PeerDied`), 0 for an ordinary event |
 | 12 | 4 | source id |
 
 `SYS_PORT_WAIT(a0 = port handle with READ, a1 = 16-byte buffer, a2 = deadline)`
@@ -659,7 +683,9 @@ takes the deadline as absolute nanoseconds (`u64::MAX` none; an instant already
 passed polls). It returns 16 with the event written, 0 when the deadline passed
 with nothing ready, or a negative code: `Invalid` (null buffer), the handle's
 `CapStale` / `CapKind` / `CapPerms`, `Fault` (checked before anything is
-dequeued), `CapStale` if the port is destroyed during the wait, `TableFull` when
+dequeued; a write that still faults puts the event back at the head of the
+port's queue, and when that queue is full the newest queued event is dropped,
+as an arrival at a full queue is), `CapStale` if the port is destroyed during the wait, `TableFull` when
 the port has its maximum number of waiters, `Busy` when the scheduler refused
 to block. `PORT_POLL` is the non-blocking form (`Again` when empty).
 
@@ -724,17 +750,17 @@ submission), `result` i32 at 8 (bytes, or a negative code), `flags` u32 at 12:
 | `OP_NOP` | 0 | completes with 0 |
 | `OP_NET_SEND` | 8 | queue a send on a socket handle (`WRITE`); completes `CQE_F_QUEUED` with the bytes taken: a stream takes up to the connection's MSS, a datagram longer than the link carries is refused (`-1`), never cut |
 | `OP_NET_RECV` | 9 | receive from a socket handle (`READ`) without waiting: the byte count, `Again` with nothing queued on a datagram socket (`0` there is an empty datagram; on a stream `0` is nothing queued), `-1` for a socket that cannot receive, `Invalid` for a zero-length window, `Eof` once a stream has ended |
-| `OP_BUF_REGISTER` | 10 | pin a range of a `MemObj` this task maps as registered buffer `reg`: `param0` a `Cap<Shm>` handle (`READ | WRITE | MAP`), `param1` the byte offset, `param2` the length |
+| `OP_BUF_REGISTER` | 10 | pin a range of a `MemObj` this task maps as registered buffer `reg`: `param0` a `Cap<Shm>` handle (`READ \| WRITE \| MAP`), `param1` the byte offset, `param2` the length |
 | `OP_BUF_UNREGISTER` | 11 | give back the pin of registered buffer `reg` |
 | `OP_FILE_READ` | 12 | `NODE_READ` on a file handle into a data buffer window; completes from the io_ring worker, never in the submit (Kconfig `IORING_ASYNC`) |
 | `OP_FILE_WRITE` | 13 | `NODE_WRITE` on a file handle from a data buffer window; completes `CQE_F_QUEUED` from the io_ring worker |
 | `OP_CALL` | 14 | an IDL call on a kernel-hosted endpoint (below) |
 | `OP_TIMER` | 16 | complete at an absolute deadline; 1 if already passed, otherwise parked and completes with 0 in the first pass at or after it |
 | `OP_NOTIFY_WAIT` | 17 | complete when a futex word in a `Cap<Shm>` region changes (1 if it already differs) |
-| `OP_SQPOLL_START` | 18 | start a kernel poller that consumes the queue without a syscall; allowed only when the owner's topology row declares `sqpoll_idle_ms`, else `Refused` |
+| `OP_SQPOLL_START` | 18 | start a kernel poller that consumes the queue without a syscall; allowed only when the owner's topology row declares `sqpoll_idle_ms`, else `Refused`. The poller runs at the owner's base priority in the fair range; a real-time owner gets none (`NoMemory`, recorded as a refused class, site `SITE_SQPOLL_RT_OWNER`) and keeps submitting |
 | `OP_FSYNC` | 19 | make the writes queued before it durable; completes with `CQE_F_DURABLE` after the flush, never by waiting in the submit |
-| `OP_BLOCK_READ` | 20 | read sectors of a partition into the data buffer; `param0` is the `block` endpoint's badge (partition `n` is `n + 1`), `param2` a multiple of 512. Queued on the block request layer and parked; the bytes land in the window when the completion is posted |
-| `OP_BLOCK_WRITE` | 21 | write sectors of a partition from the data buffer (copied at the submit). Queued and parked; completes `CQE_F_QUEUED` (completed by the device with no flush behind it, not yet durable) |
+| `OP_BLOCK_READ` | 20 | read sectors of a partition into the data buffer; `param0` is the `block` endpoint's badge (partition `n` is `n + 1`), `param2` a multiple of 512. Queued on the block request layer and parked; the bytes land in the window when the completion is posted. A real-time owner's entry, and one a real-time thread runs for its process, is refused `RtProxy` at the submit with an `rt-block-io` record, in every build: the worker is fair |
+| `OP_BLOCK_WRITE` | 21 | write sectors of a partition from the data buffer (copied at the submit). Queued and parked; completes `CQE_F_QUEUED` (completed by the device with no flush behind it, not yet durable). Refused for a real-time owner as `OP_BLOCK_READ` is |
 
 **Registered buffers.** The data buffer of the ring page is 2 KiB, and every
 entry that moves bytes through a user pointer pays to validate that range and

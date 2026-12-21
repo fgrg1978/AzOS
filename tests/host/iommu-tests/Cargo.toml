@@ -28,7 +28,16 @@ park-drop-canary = ["azos_dma/park-drop-canary"]
 map-keeps-frames-canary = ["azos_iommu/map-keeps-frames-canary"]
 attach-assumed-canary = ["azos_iommu/attach-assumed-canary"]
 translate-assumed-canary = ["azos_iommu/translate-assumed-canary"]
-storage-pass-through-canary = ["azos_iommu/storage-pass-through-canary"]
+declared-dma-ignored-canary = ["azos_iommu/declared-dma-ignored-canary"]
+translate-starts-open-canary = ["azos_iommu/translate-starts-open-canary"]
+fail-closed-ignored-canary = ["azos_iommu/fail-closed-ignored-canary"]
+amd-block-mode-zero-canary = ["azos_iommu/amd-block-mode-zero-canary"]
+# A strict domain defers its flushes (`strict_unmap_flushes_at_once` goes red).
+lazy-always-canary = ["azos_iommu/lazy-always-canary"]
+
+batch-unbounded-canary = ["azos_iommu/batch-unbounded-canary"]
+owed-empty-canary = ["azos_iommu/owed-empty-canary"]
+owed-kept-canary = ["azos_iommu/owed-kept-canary"]
 
 [profile.release]
 overflow-checks = true

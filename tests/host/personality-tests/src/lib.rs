@@ -1,14 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The personality contract's generated dispatch (`azos_personality::
-//! personalities!`) over a list like the kernel's: native first, then a
-//! personality behind a feature (`fake`, as Linux is behind `personality-linux`).
-//!
-//! With `fake` on, its arm exists and takes its own id; with it off, the type
-//! is not compiled (so the list cannot name it unless the arm goes with it)
-//! and its id falls to the `else` answer. Canary:
-//! `personality-first-arm-canary` (every id takes the first arm) turns
-//! `each_id_takes_its_own_arm` red.
+//! `azos_personality::personalities!` dispatches a kernel-like list: native first, then `fake` behind a feature.
+//! The `fake` feature mirrors the kernel's `personality-linux`. It enables both the stand-in type and its dispatch arm.
+//! With the feature off, the same list still compiles and the Linux id takes the `else` branch.
+//! Canary: `personality-first-arm-canary` (every id takes the first arm) turns `each_id_takes_its_own_arm` red.
 #![cfg(test)]
 
 use azos_abi::error::Status;
@@ -37,8 +32,7 @@ impl Call for Native {
 #[cfg(feature = "fake")]
 struct Fake;
 
-/// The list checks a listed personality's name and id against the known
-/// rows, so the stand-in takes Linux's row, as the kernel's list does.
+/// The list checks a personality's name and id against known rows, so this stand-in uses Linux's row.
 #[cfg(feature = "fake")]
 const FAKE: PersonalityId = PersonalityId::LINUX;
 
@@ -74,8 +68,7 @@ mod dispatch {
         assert_eq!(encode_status(PersonalityId::NATIVE, Status::Denied), Status::Denied.to_syscall_ret());
     }
 
-    /// **The registry**: the native personality is always built; an id no
-    /// listed personality has is not.
+    /// The native personality is always built, and an id no listed personality has is not.
     #[test]
     fn the_registry_answers_what_the_list_builds() {
         assert!(built(PersonalityId::NATIVE));
@@ -83,8 +76,7 @@ mod dispatch {
         assert_eq!(built(PersonalityId::LINUX), cfg!(feature = "fake"));
     }
 
-    /// **The names rows use**: every known name reads back to its id, and a
-    /// name that is no personality reads as none.
+    /// Every known name reads back to its id, and a name that is no personality reads as none.
     #[test]
     fn a_row_name_resolves_to_its_id() {
         for &(n, id) in PersonalityId::KNOWN {
@@ -103,7 +95,7 @@ mod dispatch {
         assert_eq!(encode_status(PersonalityId(200), Status::Denied), i64::MIN);
     }
 
-    /// **Each enabled personality's arm exists and takes its own id.**
+    /// Each enabled personality's arm exists and takes its own id.
     #[cfg(feature = "fake")]
     #[test]
     fn each_id_takes_its_own_arm() {
@@ -112,8 +104,7 @@ mod dispatch {
         assert_eq!(call(PersonalityId::NATIVE, 9), Reached::Native(9));
     }
 
-    /// **A disabled personality compiles out**: its type does not exist in this
-    /// build, the list still expands, and its id is no arm's.
+    /// A disabled personality compiles out: its type is absent, the list still expands, and no arm takes its id.
     #[cfg(not(feature = "fake"))]
     #[test]
     fn a_disabled_personality_has_no_arm() {

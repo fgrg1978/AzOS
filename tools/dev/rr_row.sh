@@ -74,8 +74,8 @@ done
 case "$runs" in ''|*[!0-9]*|0) die "--runs must be a positive integer, not '$runs'" ;; esac
 [ -z "${STALL_WATCH:-}" ] || { echo "rr_row: REFUSED: STALL_WATCH is set; the stall watcher's monitor and gdb sockets cannot be recorded (unset it)" >&2; exit 3; }
 [ -n "${AZOS_OUT:-}" ] || die "AZOS_OUT is not set (the gate's output directory, outside iCloud)"
-awk -F'\t' -v l="$label" '$1 == l { f = 1 } END { exit !f }' "$REPO/tools/gate/gate_rows.tsv" \
-    || die "no gate row labelled '$label' in tools/gate/gate_rows.tsv"
+awk -F'\t' -v l="$label" '$1 == l { f = 1 } END { exit !f }' "$REPO"/tools/gate/rows/*.tsv \
+    || die "no gate row labelled '$label' in the gate row manifests"
 for t in riscv64 aarch64 x86_64; do command -v "qemu-system-$t" >/dev/null || die "qemu-system-$t is not on PATH"; done
 out="${out:-$AZOS_OUT/rr}"
 mkdir -p "$out" || die "cannot make $out"

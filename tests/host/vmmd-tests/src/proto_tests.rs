@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The trap records and rings, the NIC ring pair, and the disk over a file
-//! that cannot seek.
+//! Trap records and rings, the NIC ring pair, and a disk over a file that cannot seek.
 
 use crate::blk::{Blk, BlockStore, IoError};
 use crate::harness::*;
@@ -73,7 +72,7 @@ fn a_monitor_that_claims_more_traps_than_the_ring_holds_is_not_believed() {
     let mut p = Page::new();
     p.set(4, TRAPS + 1);
     assert_eq!(p.rings().pop_trap(), None);
-    // And a tail behind the head (wrapped garbage) reads as too many, not as a trap.
+    // A tail behind the head is wrapped garbage: too many, not a trap.
     let mut p = Page::new();
     p.set(0, 10);
     p.set(4, 3);
@@ -103,7 +102,7 @@ fn completions_are_posted_until_the_ring_is_full() {
         assert!(r.push_completion(&Completion { seq: i, status: 0, data: i as u64 }), "{i}");
     }
     assert!(!r.push_completion(&Completion { seq: 99, status: 0, data: 0 }), "full");
-    // The monitor takes two; room for two.
+    // The monitor has taken two, so two slots are free.
     p.set(8, 2);
     assert!(r.push_completion(&Completion { seq: 100, status: 0, data: 0 }));
     assert!(r.push_completion(&Completion { seq: 101, status: 0, data: 0 }));
@@ -151,7 +150,6 @@ fn a_length_the_other_end_lied_about_is_skipped_not_read() {
     let (mut mem, mut guest, peer) = link();
     assert!(peer.give(&[1; 40]));
     assert!(peer.give(&[2; 40]));
-    // Corrupt the first slot's length to more than a frame (in-ring at SLOTS * SLOT_BYTES).
     let bytes = unsafe { std::slice::from_raw_parts_mut(mem.as_mut_ptr() as *mut u8, REGION_BYTES) };
     let first_in = 0x1000 + SLOTS as usize * SLOT_BYTES;
     bytes[first_in..first_in + 2].copy_from_slice(&60_000u16.to_le_bytes());
@@ -169,9 +167,8 @@ struct Seq {
     rewinds: u32,
     syncs: u32,
     fail_after: Option<u32>,
-    /// Bytes read from the file so far, skipped or not.
+    /// Bytes read from the file so far, including bytes skipped over.
     bytes_read: usize,
-    /// Writes fail with this.
     refuse_writes: Option<IoError>,
 }
 
@@ -249,7 +246,7 @@ fn going_backward_reopens_and_going_forward_reads_through() {
         s.read(sec, &mut buf).unwrap();
         assert_eq!(buf, want[sec as usize * SECTOR..][..SECTOR], "sector {sec}");
     }
-    // 20 -> 3 (back), 3 -> 3 (back: the read consumed it), 3 -> 30 (fwd), 30 -> 0 (back), 0 -> 31 (fwd).
+    // Back, back (the read consumed sector 3), forward, back, forward. Three rewinds.
     assert_eq!(s.rewinds, 3);
 }
 
@@ -261,7 +258,6 @@ fn writes_land_where_asked_and_are_read_back() {
     let mut back = vec![0u8; 2 * SECTOR];
     s.read(5, &mut back).unwrap();
     assert_eq!(back, pat);
-    // And the neighbours are as they were.
     let want = Seq::new(16).data;
     let mut n = vec![0u8; SECTOR];
     s.read(4, &mut n).unwrap();
@@ -286,7 +282,6 @@ fn a_failure_leaves_the_position_unknown_and_the_next_access_starts_over() {
 
 #[test]
 fn reading_past_the_end_of_the_file_is_an_error_not_zeros() {
-    // The disk claims 16 sectors but the file has 8.
     let mut s = SeqStore::new(Seq::new(8), (16 * SECTOR) as u64, false);
     let mut buf = vec![0u8; SECTOR];
     assert_eq!(s.read(12, &mut buf), Err(IoError::Device));
@@ -321,10 +316,10 @@ fn statuses_mean_what_the_authority_and_the_medium_mean() {
 
 #[test]
 fn the_store_stops_at_its_budget_and_goes_on_from_there() {
-    let mut s = store(1024); // 512 KiB
+    let mut s = store(1024);
     let want = Seq::new(1024).data;
     let mut buf = vec![0u8; SECTOR];
-    // Sector 1000 is 125 chunks in; one budget is 16.
+    // Sector 1000 is 125 chunks in. One budget is 16.
     let mut calls = 0;
     loop {
         calls += 1;
@@ -348,12 +343,12 @@ fn the_store_stops_at_its_budget_and_goes_on_from_there() {
 fn a_budget_that_ends_in_a_backward_jump_does_not_rewind_twice() {
     let mut s = store(1024);
     let mut buf = vec![0u8; SECTOR];
-    s.read(900, &mut buf).ok(); // may take several calls; finish it
+    s.read(900, &mut buf).ok();
     while s.read(900, &mut buf) == Err(IoError::Again) {
         s.refill();
     }
     let before = s.rewinds;
-    // Back to 10: one reopen, then forward in pieces.
+    // Back to sector 10: one reopen, then forward in pieces.
     while s.read(10, &mut buf) == Err(IoError::Again) {
         s.refill();
     }
@@ -361,7 +356,7 @@ fn a_budget_that_ends_in_a_backward_jump_does_not_rewind_twice() {
     assert_eq!(buf, Seq::new(1024).data[10 * SECTOR..11 * SECTOR]);
 }
 
-/// A disk over a [`Seq`] file, driven through the transport.
+/// A disk on a [`Seq`] file, driven through the transport.
 struct SeqDisk {
     t: Transport<Blk<SeqStore<Seq>>>,
     ram: Ram,
@@ -377,7 +372,7 @@ fn seq_disk(sectors: usize) -> SeqDisk {
 }
 
 impl SeqDisk {
-    /// Post a read of one sector; `(status byte address, data address)`.
+    /// Post a one-sector read. Returns `(status address, data address)`.
     fn post_read(&mut self, sector: u64) -> (u64, u64) {
         let mut h = [0u8; 16];
         h[8..16].copy_from_slice(&sector.to_le_bytes());
@@ -408,7 +403,6 @@ fn a_far_request_does_not_hold_the_loop_and_those_behind_it_wait_their_turn() {
         assert!(passes < 20);
     }
     assert!(passes >= 5, "{passes} passes");
-    // Both are answered, the far one first.
     assert_eq!(d.q.used_idx(&d.ram), 2);
     assert_eq!(d.q.used(&d.ram, 0).0, 0, "the far request was the first chain");
     assert_eq!(d.ram.get(st_far, 1), [0]);
@@ -443,7 +437,6 @@ fn containment_is_counted_apart_from_a_failing_medium() {
     kick(&mut d.t, &mut d.ram, 0);
     assert_eq!(d.ram.get(st, 1), [1], "the guest sees IOERR");
     assert_eq!((d.t.dev.contained, d.t.dev.errors), (1, 0));
-    // A medium that fails is an error and not containment.
     d.t.dev.store.file_mut().refuse_writes = Some(IoError::Device);
     let st2 = d.ram.put(&[0xEE]);
     d.q.post(&mut d.ram, &[(hdr, 16, false), (buf, SECTOR as u32, false), (st2, 1, true)]);

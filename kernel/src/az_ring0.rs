@@ -1,14 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `.az` driver modules loaded into ring 0 (Kconfig `AZ_MODULES_KERNEL`,
-//! placement `d`): the kernel's side of `azos_azmod::ring0::Ring0`.
-//!
-//! The module verifies as in ring 3 (`module_ops::verify_az_kernel`: module
-//! key, key role, rollback floor) and a driver a safety decision reads is
-//! refused by name. It runs in a slot of the pool `azos_mm::vmm` reserved
-//! at boot, written while read-write, then sealed read-execute. Its kit
-//! imports become direct branches to the functions below, the kit's kernel
-//! backend over the kernel's own drivers: no table, no trait object.
+//! `.az` modules in ring 0 (Kconfig `AZ_MODULES_KERNEL`, placement `d`): the kernel side of `azos_azmod::ring0::Ring0`.
+//! Verified as in ring 3, then run from the boot pool: written read-write, sealed read-execute. A driver a safety decision reads is refused by name.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -24,11 +17,9 @@ pub(crate) const ISA: azos_azmod::Isa = match azos_azmod::Isa::of_machine(<azos_
     None => panic!("a kernel ISA the module loader does not know"),
 };
 
-/// The build defences this kernel was built with, which a ring-0 module
-/// must have too: tools/build/kconfig_to_cargo.py's `cfi_rustflags` and
-/// `x86_mitigation_rustflags` read the same choices.
+/// Build defences this kernel was built with. A ring-0 module must have them too.
 const HARDENING: u8 = {
-    use azos_arch_api::isa::{aarch64, x86_64, ExtPolicy};
+    use azos_arch_api::isa::{aarch64, riscv64, x86_64, ExtPolicy};
     use azos_drvkit::az::hardening::{INDIRECT_THUNK, LANDING_PADS, RETURN_SIGNED};
     const fn bit(on: bool, b: u8) -> u8 {
         if on { b } else { 0 }
@@ -38,7 +29,7 @@ const HARDENING: u8 = {
         azos_azmod::Isa::X86_64 => {
             bit(x86_64::CET_IBT.allowed(), LANDING_PADS) | bit(matches!(x86_64::MIT_SPECTRE_V2, ExtPolicy::Probe), INDIRECT_THUNK)
         }
-        azos_azmod::Isa::Riscv64 => 0,
+        azos_azmod::Isa::Riscv64 => bit(riscv64::ZICFILP.allowed(), LANDING_PADS),
     }
 };
 
@@ -46,8 +37,7 @@ const HARDENING: u8 = {
 const I2C_HANDLE: u32 = 1;
 /// The granted device `(bus << 8 | address) + 1`, 0 while none is.
 static I2C_GRANT: AtomicU32 = AtomicU32::new(0);
-/// The clock just after the first register read that succeeded since
-/// [`stamp_clear`], ns.
+/// Nanoseconds of the first successful register read since [`stamp_clear`]. 0 before that.
 static FIRST_READ_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Reserve the pool: boot, once, before the secondaries.
@@ -63,7 +53,6 @@ fn clock_ns() -> u64 {
     azos_abi::time::ticks_to_ns(now(), TIMER_FREQ)
 }
 
-/// The device of a live I2C grant.
 fn granted(dev: u32) -> Option<(u8, u8)> {
     match I2C_GRANT.load(Ordering::Acquire) {
         0 => None,
@@ -100,8 +89,7 @@ extern "C" fn kit_log(msg: *const u8, len: usize) {
     kprintln!("[AZ] module: {}", core::str::from_utf8(m).unwrap_or("?"));
 }
 
-/// The module's panic. Its grant is gone at once; the task that called it
-/// ends, and its supervisor's restart finds the pool reset ([`reset`]).
+/// The module's panic: its grant is dropped at once, the calling task ends, and a restart finds the pool reset.
 extern "C" fn kit_abort(code: u32) -> ! {
     I2C_GRANT.store(0, Ordering::Release);
     kwarn!("[AZ] ring-0 module aborted ({}): its grant is revoked, its host ends", code);
@@ -125,23 +113,19 @@ pub(crate) fn stamp() -> u64 {
     FIRST_READ_NS.load(Ordering::Relaxed)
 }
 
-/// Every page of the pool read-write, not executable and zeroed, and no
-/// grant live: what a host finds when it starts, also after one that ended
-/// inside its module.
+/// Pool pages read-write, not executable, and zeroed, with no grant live. What a host starts from, also after a module abort.
 pub(crate) fn reset() -> bool {
     I2C_GRANT.store(0, Ordering::Release);
     let Some((va, len)) = azos_mm::vmm::kmod_pool() else { return false };
     if !azos_mm::vmm::kmod_set_exec(va, va + len, false) {
         return false;
     }
-    // SAFETY: the whole pool, read-write after the call above; no module of
-    // it runs (the one host of the pool is the caller).
+    // SAFETY: the whole pool, read-write after the call above; no module of it runs (the one host of the pool is the caller).
     unsafe { core::ptr::write_bytes(va as *mut u8, 0, len) };
     true
 }
 
-/// The kernel as a ring-0 module host, for the module granted the I2C
-/// device `i2c` (`(bus, address)`).
+/// The kernel as a ring-0 module host, for the module granted the I2C device `i2c` (`(bus, address)`).
 pub(crate) struct KernelSide {
     i2c: (u8, u8),
     sealed: [Option<(u64, u64)>; SLOTS],
@@ -165,9 +149,8 @@ fn in_pool(at: u64, len: u64) -> bool {
 impl Kernel for KernelSide {
     fn verify(&mut self, file: &[u8], name: &[u8]) -> Result<u32, Refusal> {
         let epoch = azos_syscall::module_ops::verify_az_kernel(file, name)?;
-        // A driver a safety decision reads is linked into the kernel and never
-        // loaded, whatever its note says: judged by the signed name, which
-        // the verdict made equal to the file's.
+        // A driver a safety decision reads stays linked into the kernel and is never loaded, whatever its note says.
+        // Judged by the signed name, which the verdict made equal to the file's.
         let stem = name.strip_suffix(azos_azmod::SUFFIX).and_then(|s| core::str::from_utf8(s).ok());
         if stem.is_none_or(azos_topology::placement::safety_read) {
             kwarn!("[AZ] ring-0 load REFUSED: {} is read by a safety decision", stem.unwrap_or("?"));
@@ -191,9 +174,7 @@ impl Kernel for KernelSide {
         if !ok || self.overlaps_sealed(text.0, data.0 + data.1 - text.0) {
             return None;
         }
-        // SAFETY: two disjoint ranges of the pool, read-write and not
-        // executable (none overlaps a sealed text), that only this host
-        // touches, for as long as the borrow of `self` lasts.
+        // SAFETY: two disjoint pool ranges, read-write and not executable (none overlaps a sealed text), touched only by this host for the borrow of `self`.
         unsafe {
             Some((
                 core::slice::from_raw_parts_mut(text.0 as usize as *mut u8, text.1 as usize),
@@ -265,9 +246,7 @@ impl Kernel for KernelSide {
     }
 
     fn enter(&mut self, addr: u64, grants: &[Grant]) -> i32 {
-        // SAFETY: `addr` is the module's entry, a landing pad in text the
-        // kernel sealed after it matched its signed record, with the
-        // signature the kit documents.
+        // SAFETY: `addr` is the module's entry, a landing pad in text sealed after it matched its signed record, with the signature the kit documents.
         let entry: unsafe extern "C" fn(*const Grant, usize) -> i32 = unsafe { core::mem::transmute(addr as usize) };
         // SAFETY: the grants live for the call.
         unsafe { entry(grants.as_ptr(), grants.len()) }
@@ -327,10 +306,7 @@ pub(crate) enum Request {
 
 static REQUEST: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
-/// Ask the ring-0 host to replace its module with the file now on the volume
-/// (verified and prepared in the other slot while the old one runs), or to
-/// unload it. Taken at the host's next period. Its one caller today is the
-/// gate's drivers smoke; an administrator's surface is an IDL op still to add.
+/// Ask the host to replace its module (verified in the other slot while the old one runs) or unload it. Taken at the next period.
 #[cfg(feature = "ring3-drv-smoke")]
 pub(crate) fn request(r: Request) {
     REQUEST.store(r as u8, Ordering::Release);

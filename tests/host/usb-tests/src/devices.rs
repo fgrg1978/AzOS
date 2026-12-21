@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 pub type DevRef = Rc<RefCell<MockDev>>;
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "The fixture assigns each USB descriptor field directly")]
 pub fn device_desc(bcd: u16, class: u8, sub: u8, proto: u8, mps0: u8, vid: u16, pid: u16, imfr: u8, iprod: u8) -> Vec<u8> {
     let mut d = vec![18, 1];
     d.extend(bcd.to_le_bytes());
@@ -139,7 +139,7 @@ pub struct MockDev {
     /// Fixed answers, checked before the generic arms: (bmRequestType, bRequest, answer).
     pub canned: Vec<(u8, u8, Vec<u8>)>,
     /// Vendor requests (bmRequestType type 2), answered by the test's chip model.
-    #[allow(clippy::type_complexity)]
+    #[expect(clippy::type_complexity, reason = "The mock callback models a vendor control request and its response")]
     pub vendor: Option<Box<dyn FnMut([u8; 8], &[u8]) -> Result<Vec<u8>, ()>>>,
 }
 

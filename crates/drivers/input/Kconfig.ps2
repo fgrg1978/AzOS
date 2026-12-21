@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# crates/drivers/input/Kconfig.ps2 — PS/2
+
+config DRV_PS2
+    # cargo-feature: ps2
+    bool "PS/2 keyboard and mouse (i8042 controller, PC)"
+    depends on ARCH_X86_64
+    default n if PRESET_MICROVM
+    default n if HWCLASS_EMBEDDED
+    default n if USE_ROBOT || USE_INDUSTRIAL
+    default y
+    help
+      Kernel feature `ps2` (crates/drivers/input/src/ps2.rs over the pure
+      controller, scancode and packet code beside it, wired by
+      kernel/src/boot/ps2_irq.rs): a PC with no virtio keyboard gets
+      console input. The boot looks for the controller only where the ACPI
+      FADT says there is one (IAPC_BOOT_ARCH bit 1, the 8042 flag; an ACPI
+      1.0 table has no such flag and is taken as a PC AT) and then runs
+      the controller's own self-test; a machine with neither (QEMU
+      microvm, a hardware-reduced platform) skips it with one boot line
+      and nothing else changes. The keyboard is put on scancode set 2 and
+      decoded (US keymap, shift, ctrl, caps lock, Enter, Backspace) into
+      bytes in the console's RX ring, the same ring as the UART and
+      virtio-input; the mouse's three-byte packets (four with a wheel: the
+      bring-up asks the mouse for it) become relative-axis, wheel and button
+      events. Keys with no byte, the modifier keys and every mouse event are
+      published into the ring shared with virtio-input, which the ring-3
+      terminal server drains. IRQ1 and IRQ12 arrive through
+      the IOAPIC (the MADT overrides honoured) on the boot CPU. Default y
+      except for the Robot and Industrial domains, which are not machines
+      with a keyboard, and for a small board (HWCLASS_EMBEDDED). A USB keyboard reaches this driver only through
+      the firmware's legacy PS/2 emulation, which the same FADT flag
+      announces; the native USB keyboard is the USB_HID driver, which ends
+      in the same two rings. n: the boot wiring and the interrupt arm are
+      not compiled.
+
+config PS2_WAIT_SPINS
+    int "PS/2: status reads a controller wait gives up after"
+    range 1000 10000000
+    default 100000
+    help
+      crates/drivers/input/src/i8042.rs. Every step of the controller
+      bring-up (it takes a command, answers a self-test, a device
+      acknowledges) polls the status port at most this many times; the
+      result of a device reset (its self-test runs first) waits 8 times as
+      many. A status read is one port I/O
+      (about a microsecond on a real ISA-compatible bus, a VM exit under a
+      hypervisor), so the default is 100 ms per step on hardware. A machine
+      with no controller answers 0xFF and fails at once without waiting.
+      Too small fails a slow controller or keyboard and leaves the PC with
+      no keyboard; too large only lengthens a boot that had no controller
+      to find. Costs no RAM. The wait is bounded in reads, not in time, so
+      it moves with the bus.

@@ -42,7 +42,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             self.mark_connect(port, false);
             return;
         }
-        // Only a connection nobody has tried yet: the reset's own change bits are not one.
+        // Enumerate only a connect still marked waiting. Change bits from our own reset are not a new connect.
         if self.root_dev[port as usize - 1] != 0 || !self.mark_connect(port, false) {
             return;
         }
@@ -92,13 +92,13 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             }
             self.hc.clock().delay_us(1_000);
         }
-        // Ack the reset's change bits here; the events they raised then find nothing to do.
+        // Ack the reset's change bits now, so events already queued find nothing left to do.
         let st = self.hc.port_status(port);
         self.hc.port_ack(port, st.changes());
         if !st.connected() {
             return Err(UsbError::Port);
         }
-        // A USB 3 port enables when its link trains; a USB 2 port with the reset.
+        // A USB 3 port enables once its link trains. A USB 2 port enables with the reset.
         let deadline = self.hc.clock().now_us() + LINK_TIMEOUT_US;
         let mut st = self.hc.port_status(port);
         while !st.enabled() {
@@ -133,7 +133,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             {
                 route = h.route | (port.min(15) as u32) << (4 * h.tier as u32);
             }
-            // Low/full behind a high-speed hub uses that hub's translator; behind a full-speed hub it inherits the hub's.
+            // Low or full speed behind a high-speed hub uses that hub's translator. Behind a full-speed hub, inherit the hub's.
             if speed <= Speed::Full {
                 if h.speed == Speed::High {
                     (tt_slot, tt_port) = (h.slot, port);
@@ -202,7 +202,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
 
     fn read_device(&mut self, slot: u8, mut d: Device) -> Result<Device, UsbError> {
         let mut buf = [0u8; 256];
-        // The first 8 bytes carry endpoint 0's real max packet; full speed may differ from the guess.
+        // The first 8 bytes hold endpoint 0's real max packet. Full speed may differ from the guess.
         let n = self.control(slot, Setup::get_descriptor(DT_DEVICE, 0, 0, 8), &[], &mut buf)?;
         if n < 8 || buf[1] != DT_DEVICE {
             return Err(desc::DescError::Truncated.into());
@@ -214,7 +214,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         let n = self.control(slot, Setup::get_descriptor(DT_DEVICE, 0, 0, 18), &[], &mut buf)?;
         d.desc = desc::parse_device(&buf[..n])?;
 
-        // BOS exists from USB 2.01; the device may stall the request anyway.
+        // BOS exists from USB 2.01 on. The device may stall the request anyway.
         if d.desc.bcd_usb >= 0x0201 {
             if let Ok(n) = self.control(slot, Setup::get_descriptor(DT_BOS, 0, 0, 5), &[], &mut buf) {
                 if let Ok(total) = desc::bos_total_len(&buf[..n]) {
@@ -238,7 +238,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             _ => return Err(UsbError::NoConfig),
         }
 
-        // Strings, if any: English (0x0409), as many bytes as fit.
+        // Strings are read in English (0x0409), truncated to what fits.
         d.manufacturer = self.string(slot, d.desc.i_manufacturer);
         d.product = self.string(slot, d.desc.i_product);
 
@@ -306,7 +306,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         }
     }
 
-    /// Remove the device, children first. Pipes complete as disconnected, drivers are told, the slot is released.
+    /// Remove the device, children first. Pipes finish as disconnected, drivers are told, then the slot is released.
     pub(crate) fn remove_device(&mut self, reg: &mut Registry<'_>, slot: u8) {
         let ix = slot as usize - 1;
         #[cfg(not(feature = "canary-unplug"))]

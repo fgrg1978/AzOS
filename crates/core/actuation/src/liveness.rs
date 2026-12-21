@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A safety task's heartbeat as the hardware-watchdog feed judges it, and the
-//! feed rule over the two heartbeats it watches.
+//! A safety task's heartbeat as the hardware-watchdog feed judges it.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
-/// One heartbeat's state. Read and written from one CPU only (the feeder).
+/// Read and written from one CPU only (the feeder).
 pub struct Liveness {
     last: AtomicU32,
     stalled: AtomicU32,
@@ -17,9 +16,7 @@ impl Liveness {
         Self { last: AtomicU32::new(0), stalled: AtomicU32::new(0), advanced_at: AtomicU64::new(0) }
     }
 
-    /// One feed decision for heartbeat `hb` at counter time `now`: alive while
-    /// it has never run (0), has advanced since the last call, or has stood
-    /// still for at most `limit` calls or `grace` counter ticks.
+    /// Alive while `hb` has never run (0), has advanced since the last call, or has stood still for at most `limit` calls or `grace` counter ticks.
     #[inline]
     pub fn alive(&self, hb: u32, now: u64, limit: u32, grace: u64) -> bool {
         if hb != self.last.load(Relaxed) {
@@ -38,8 +35,7 @@ impl Liveness {
     }
 }
 
-/// The hardware watchdog is fed only while the control loop AND the
-/// enforcement task advance: either one stalled lets the board reset.
+/// The hardware watchdog is fed only while the control loop and the enforcement task advance. Either one stalled lets the board reset.
 pub struct Feed {
     pub control: Liveness,
     pub enforce: Liveness,

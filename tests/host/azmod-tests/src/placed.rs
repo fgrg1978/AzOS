@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! One driver source, two placements: the INA219 linked in (`y`, the chip
-//! logic over a bus the host implements) and built as a module (`m`, the
-//! module glue over the kit's imports, which this test provides as the
-//! ring-3 host does) answer the same chip with the same records.
+//! One INA219 source, two placements: linked in (`y`) and a module (`m`). This test is the ring-3 host for `m`. Both must return the same records.
 
 use azos_drvkit::az::{grant, Grant};
 use azos_ina219::{Bus, Ina219, POWER_DATA_SIZE};
 use std::cell::RefCell;
 
-/// An INA219 that answers fixed bus voltage and current words and records
-/// every write.
+/// Fixed bus-voltage and current words, plus a log of every write.
 #[derive(Default, Clone)]
 struct Chip {
     writes: Vec<Vec<u8>>,
@@ -38,7 +34,7 @@ impl Bus for Chip {
     }
 }
 
-/// The module's state is one per process, as in its host: one test at a time.
+/// Module state is one per process, as on the host, so tests run one at a time.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 thread_local! {

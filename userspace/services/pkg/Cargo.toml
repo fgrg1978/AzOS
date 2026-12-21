@@ -10,7 +10,7 @@ description = "The AzOS pkg tool: asks the package installer (Packages on endpoi
 azos_abi = { path = "../../../crates/core/abi" }
 azos_libsys = { path = "../../../crates/core/libsys" }
 azos_idl = { path = "../../../crates/core/idl" }
-azos_packages = { path = "../../lib/packages" }
+azos_packages = { path = "../../lib/packages", features = ["azos_limits"] }
 
 [profile.release]
 opt-level = "s"

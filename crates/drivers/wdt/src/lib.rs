@@ -1,87 +1,68 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Hardware watchdog timer driver — Phase D.
+//! Hardware watchdog.
 //!
-//! # Platform mapping
+//! QEMU has no watchdog block. The calls write nothing, and the software
+//! watchdog is the only one running.
 //!
-//! | Platform | Hardware | Base address | Kick sequence |
-//! |----------|----------|--------------|---------------|
-//! | QEMU     | none (soft only) | — | no-op |
-//! | VF2 (JH7110) | `starfive,jh7110-wdt` (WDT-L, NOT DesignWare) | the node's `reg` (`0x1307_0000` on the stock tree), handed over by [`wdt_attach`] | unlock → `INTCLR=1` → lock |
-//! | K1 (SpacemiT) | **none** — no watchdog node anywhere in mainline `k1.dtsi` | — | [`wdt_has_hardware`] is `false` |
-//! | Arm SBSA/BSA machines | the Generic Watchdog, `arm,sbsa-gwdt` (Kconfig `WDT_SBSA`) | the node's two `reg` frames, handed over by [`sbsa_attach`] | write `WRR` (`wdt_sbsa`) |
-//! | Raspberry Pi (BCM2835/6/7) | the PM block, `brcm,bcm2835-pm` / `brcm,bcm2835-pm-wdt` (Kconfig `WDT_BCM2835_PM`) | the node's first `reg`, handed over by [`pm_attach`] | `WDOG` rewritten, `RSTC.WRCFG` = full reset (`azos_drv_power::bcm2835_pm`) |
-//! | AMD Zen (FCH) | the FCH watchdog ("SP5100 TCO"), found by its SMBus function `1022:790b` (Kconfig `WDT_SP5100_TCO`) | the FCH's own window, decoded by [`sp5100_decode`], handed over by [`sp5100_attach`] | `CONTROL.trigger` (`wdt_sp5100`) |
+//! VF2 (JH7110) is `starfive,jh7110-wdt`: StarFive WDT-L, not DesignWare.
+//! [`wdt_attach`] gets the node's `reg` (`0x1307_0000` on the stock tree).
+//! `0x1301_0000` has no watchdog node in mainline `jh7110.dtsi`, and `LOAD`
+//! counts ticks rather than a `TOP` exponent. The map matches
+//! `starfive-wdt.c` (JH7110 variant). Boot-loop protection in
+//! `crates/core/actuation/src/watchdog.rs` treats a kick as proof the
+//! watchdog is real, so the kick has to hit this block.
 //!
-//! The SBSA, FCH and Raspberry Pi PM watchdogs are [`Found`] backends: the
-//! bus finds at most one, and the public calls below drive it besides the
-//! VF2's own path. No board selects one: the device tree or the PCI bus says
-//! which is there.
+//! K1 (SpacemiT) has no watchdog node in mainline `k1.dtsi`.
+//! [`wdt_has_hardware`] stays false. `0xD401_5000` is `syscon_apbc`
+//! (`platform.rs`), not a watchdog. Arming a DesignWare sequence there
+//! would feed the same boot-loop check a kick that reaches nothing.
 //!
-//! The PM block is also how a Pi reboots and powers off: its firmware has no
-//! PSCI, so [`pm_reset`] is the reset handler the kernel installs for the arch
-//! layer when the bus binds the node (`kernel/src/boot/hwbus.rs`).
+//! Arm SBSA/BSA machines have the Generic Watchdog, `arm,sbsa-gwdt`
+//! (`WDT_SBSA`). [`sbsa_attach`] takes the node's two `reg` frames. The
+//! kick writes `WRR` (`wdt_sbsa`).
 //!
-//! The window is the hardware bus's: the kernel binds the `wdt` driver to the
-//! `starfive,jh7110-wdt` node right after the SoC frameworks (so its clocks
-//! and reset are on), long before [`wdt_init`] arms it. A tree without the
-//! node leaves the window unbound: [`wdt_has_hardware`] is `false`, the
-//! software watchdog is all there is, and nothing is written.
+//! A Raspberry Pi (BCM2835/6/7) uses the PM block, `brcm,bcm2835-pm` /
+//! `brcm,bcm2835-pm-wdt` (`WDT_BCM2835_PM`). [`pm_attach`] takes the node's
+//! first `reg`. A kick rewrites `WDOG` and sets `RSTC.WRCFG` to a full
+//! reset (`azos_drv_power::bcm2835_pm`). The firmware has no PSCI, so this
+//! block is also reset and power-off: [`pm_reset`] is what the kernel
+//! installs for the arch layer when the bus binds the node
+//! (`kernel/src/boot/hwbus.rs`).
 //!
-//! **U05-3 correction.** This file used to model a Synopsys
-//! DesignWare WDT (`CR`/`TORR`/`CCVR`/`CRR`) at `platform::hw::WDT_BASE`,
-//! which the header above claimed was `0x1301_0000`. Nothing at that
-//! address is a watchdog: mainline `jh7110.dtsi` has no node there at all.
-//! The real device is `watchdog@13070000`, `compatible =
-//! "starfive,jh7110-wdt"` — a different IP (StarFive's own "WDT-L"), with a
-//! different register map (`LOAD`/`VALUE`/`CONTROL`/`INTCLR`/`LOCK`, a
-//! lock/unlock gate, and a plain tick-count `LOAD` register instead of a
-//! `TOP`-exponent timeout scale), confirmed against Linux mainline
-//! `drivers/watchdog/starfive-wdt.c`'s `starfive_wdt_jh7110_variant`. Every
-//! `wdt_init`/`wdt_kick`/`wdt_disable` call before this fix wrote to an
-//! address with no watchdog behind it: the DW-WDT sequence below armed
-//! nothing, and `wdt_has_hardware()` claimed a real watchdog `crates/
-//! core/actuation/src/watchdog.rs`'s boot-loop protection depends on.
+//! AMD Zen (FCH) has the "SP5100 TCO" watchdog, named by SMBus `1022:790b`
+//! (`WDT_SP5100_TCO`). [`sp5100_decode`] enables the FCH's own window and
+//! [`sp5100_attach`] takes it. The kick sets `CONTROL.trigger`
+//! (`wdt_sp5100`).
 //!
-//! K1 has no watchdog node in mainline `k1.dtsi` at all (`0xD401_5000`,
-//! this file's old K1 target, is `syscon_apbc`, not a WDT — see
-//! the K1 block of `platform.rs`). [`wdt_has_hardware`] now says so
-//! honestly instead of arming the same (wrong) DW-WDT sequence against that
-//! address.
+//! SBSA, the FCH, and the Pi PM block are [`Found`] backends. The bus keeps
+//! at most one. Init, kick, and disable drive that backend, plus the VF2
+//! path when the VF2 window is bound. No board defconfig picks a backend.
+//! The device tree or the PCI bus does.
 //!
-//! ## Usage
+//! On VF2 the kernel binds `starfive,jh7110-wdt` right after the SoC
+//! frameworks, with clocks and reset already on, and long before
+//! [`wdt_init`] arms the counter. With no node, the window stays unbound:
+//! [`wdt_has_hardware`] is false, nothing is written, and the software
+//! watchdog is all that is left.
+//!
+//! WDT-L registers are 32-bit. The base is the bound node ([`wdt_attach`]).
 //!
 //! ```text
-//! // Boot:
-//! wdt_init(WDT_TIMEOUT_MS);   // configure & start watchdog
-//!
-//! // In RT tick handler (~1 ms):
-//! wdt_kick();                  // reset the counter before timeout
-//!
-//! // Watchdog fires if wdt_kick() is not called within WDT_TIMEOUT_MS.
-//! ```
-//!
-//! ## WDT-L register map (VF2 only — see [`wdt_has_hardware`] for K1)
-//!
-//! All registers are 32-bit, base from the bound node ([`wdt_attach`]). Confirmed
-//! against `drivers/watchdog/starfive-wdt.c`'s JH7110 variant.
-//!
-//! ```text
-//! 0x000  LOAD    — down-counter reload value: ticks = timeout_s * WDT_CLK_HZ
-//! 0x004  VALUE   — current counter value (read-only)
-//! 0x008  CONTROL — bit0 = EN, bit1 = RST_EN (reset-on-timeout)
-//! 0x00C  INTCLR  — write 1 to clear the interrupt AND reload the counter
-//! 0xC00  LOCK    — write UNLOCK_KEY (0x1ACC_E551) to unlock registers
-//!                  above for one access window; write !UNLOCK_KEY to
-//!                  re-lock. Every write to LOAD/CONTROL/INTCLR must sit
-//!                  between an unlock and a lock.
+//! 0x000  LOAD     down-counter reload, ticks = timeout_s * WDT_CLK_HZ
+//! 0x004  VALUE    current count, read-only
+//! 0x008  CONTROL  bit0 EN, bit1 RST_EN (reset on timeout)
+//! 0x00C  INTCLR   write 1: clear the interrupt and reload the counter
+//! 0xC00  LOCK     UNLOCK_KEY (0x1ACC_E551) opens one access window;
+//!                 !UNLOCK_KEY locks it. LOAD, CONTROL, and INTCLR writes
+//!                 belong between the unlock and the lock.
 //! ```
 
 
 #![no_std]
-#![allow(dead_code)]
+#![cfg_attr(not(feature = "starfive"), expect(dead_code, reason = "the WDT-L register map is used only by the StarFive backend"))]
 
-// The register logic of the watchdogs this crate drives as found backends.
+// Register sequences live in the backend modules. Mapped windows stay here.
 #[cfg(feature = "wdt-sbsa")]
 pub mod wdt_sbsa;
 #[cfg(feature = "wdt-sp5100")]
@@ -97,23 +78,16 @@ const WDT_CTRL_EN:      u32 = 1 << 0;
 const WDT_CTRL_RST_EN:  u32 = 1 << 1;
 const WDT_UNLOCK_KEY:   u32 = 0x1ACC_E551;
 
-/// Pure arithmetic, host-tested (see the bottom of this file):
-/// `starfive_wdt_lock` writes the bitwise NOT of the unlock key to re-lock —
-/// confirmed against `starfive-wdt.c`'s `writel(~wdt->variant->unlock_key,
-/// ...)`. Any other post-unlock write is documented nowhere as re-locking,
-/// so this is the one value this driver may write to `WDT_LOCK` to close
-/// the access window.
+/// `starfive-wdt.c` locks with `writel(~unlock_key)`. No other value is
+/// documented to close the window, so `WDT_LOCK` only ever stores this word.
 #[inline(always)]
 const fn wdt_lock_value() -> u32 {
     !WDT_UNLOCK_KEY
 }
 
-// ── MMIO helpers ──────────────────────────────────────────────────────────────
-
 #[cfg(any(feature = "starfive", feature = "spacemit"))]
 use azos_drvkit::Mmio;
 
-/// The watchdog's registers at `base`.
 #[inline(always)]
 #[cfg(any(feature = "starfive", feature = "spacemit"))]
 fn regs(base: usize) -> azos_drvkit::Window {
@@ -146,37 +120,33 @@ fn wdt_lock(base: usize) {
     wr32(base, WDT_LOCK, wdt_lock_value());
 }
 
-/// The `starfive,jh7110-wdt` window, attached when the hardware bus binds the
-/// node ([`wdt_attach`]). Unbound: no hardware watchdog.
+/// `starfive,jh7110-wdt` window from [`wdt_attach`]. Empty means no hardware
+/// watchdog.
 #[cfg(feature = "starfive")]
 static WINDOW: azos_drv_base::window::Window = azos_drv_base::window::Window::new();
 
-/// Hand the driver the watchdog the hardware bus bound at `base`. Nothing is
-/// written: the counter stays as the firmware left it until [`wdt_init`] arms
-/// it. `Err` when a watchdog is already attached.
+/// Record the window the bus bound at `base`. The counter stays as firmware
+/// left it until [`wdt_init`] arms it. `Err` if a window is already stored.
 #[cfg(feature = "starfive")]
 pub fn wdt_attach(base: usize) -> Result<(), azos_drv_base::window::Taken> {
     WINDOW.attach(base)
 }
 
-// ── Watchdogs the hardware bus found (SBSA, AMD FCH) ────────────────────────
-
-/// A hardware watchdog the bus found and handed over: what [`wdt_init`],
-/// [`wdt_kick`] and [`wdt_disable`] drive.
+/// Watchdog the bus handed over. [`wdt_init`], [`wdt_kick`], and
+/// [`wdt_disable`] all go through it.
 pub struct Found {
-    /// The driver, for the boot log.
+    /// Name printed in the boot log.
     pub name: &'static str,
-    /// Arm for a timeout in ms; the timeout actually armed (the counter's
-    /// range clamps the request), which the idle keepalive follows.
+    /// Arm for a timeout in ms. Returns the clamped timeout.
+    /// Idle keepalive follows that value, not the request.
     arm: fn(u32) -> u32,
-    /// Restart the count. The timer interrupt calls it.
+    /// Called from the timer interrupt.
     kick: fn(),
-    /// Stop the count.
     disarm: fn(),
 }
 
-/// The backends this image compiles, in a fixed order: [`FOUND`] holds one
-/// plus the index of the one the bus found, 0 for none.
+/// Backends compiled into this image, fixed order. [`FOUND`] stores
+/// `index + 1`, or 0 when the bus found nothing.
 static BACKENDS: &[&Found] = &[
     #[cfg(feature = "wdt-sbsa")]
     &sbsa::FOUND,
@@ -188,7 +158,7 @@ static BACKENDS: &[&Found] = &[
 
 static FOUND: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
-/// The backend the bus found, if any.
+/// Backend the bus installed, if any.
 #[inline(always)]
 pub fn found() -> Option<&'static Found> {
     match FOUND.load(Ordering::Acquire) as usize {
@@ -197,8 +167,7 @@ pub fn found() -> Option<&'static Found> {
     }
 }
 
-/// Make `w` the hardware watchdog. Refused when one is already installed:
-/// the bus found a second.
+/// Refused when a watchdog is already installed: the bus found a second.
 #[cfg(any(feature = "wdt-sbsa", feature = "wdt-sp5100", feature = "wdt-bcm2835-pm"))]
 fn install(w: &'static Found) -> Result<(), azos_drv_base::window::Taken> {
     let i = BACKENDS.iter().position(|b| core::ptr::eq(*b, w)).ok_or(azos_drv_base::window::Taken)? + 1;
@@ -206,7 +175,6 @@ fn install(w: &'static Found) -> Result<(), azos_drv_base::window::Taken> {
         .map(|_| ()).map_err(|_| azos_drv_base::window::Taken)
 }
 
-/// The SBSA Generic Watchdog (`wdt_sbsa`): its two frames.
 #[cfg(feature = "wdt-sbsa")]
 mod sbsa {
     use super::Ordering;
@@ -220,7 +188,7 @@ mod sbsa {
 
     fn at(ctrl: usize, refresh: usize) -> Gwdt {
         // SAFETY: `ctrl` and `refresh` are the control and refresh frames the
-        // bus mapped (`sbsa_attach`, at least `FRAME_BYTES` each), and every
+        // bus mapped (`sbsa_attach`, at least `SBSA_FRAME_MIN_BYTES` each), and every
         // register `wdt_sbsa` touches lies inside its frame.
         unsafe { g::Frames { ctrl: azos_drvkit::Window::new(ctrl), refresh: azos_drvkit::Window::new(refresh) } }
     }
@@ -229,7 +197,7 @@ mod sbsa {
         Some(at(CTRL.base()?, REFRESH.base()?))
     }
 
-    /// The architecture version, read once at attach.
+    /// Architecture version, sampled once at attach and reused from then on.
     pub(super) static VERSION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
     fn arm(ms: u32) -> u32 {
@@ -259,10 +227,9 @@ mod sbsa {
     }
 }
 
-/// Hand the driver the SBSA Generic Watchdog the bus bound: `ctrl` and
-/// `refresh`, the node's two frames, mapped. Nothing is armed until
-/// [`wdt_init`]. Refused when either window is 0 or a watchdog is already
-/// installed. The architecture version, for the boot log.
+/// Keep the control and refresh frames the bus mapped. [`wdt_init`] arms
+/// them later. `Err` when either base is 0 or a watchdog is already
+/// installed. Returns the architecture version for the boot log.
 #[cfg(feature = "wdt-sbsa")]
 pub fn sbsa_attach(ctrl: usize, refresh: usize) -> Result<u32, azos_drv_base::window::Taken> {
     if ctrl == 0 || refresh == 0 || found().is_some() {
@@ -276,7 +243,6 @@ pub fn sbsa_attach(ctrl: usize, refresh: usize) -> Result<u32, azos_drv_base::wi
     Ok(v)
 }
 
-/// The AMD FCH watchdog (`wdt_sp5100`): its window.
 #[cfg(feature = "wdt-sp5100")]
 mod sp5100 {
     use crate::wdt_sp5100 as t;
@@ -284,15 +250,15 @@ mod sp5100 {
 
     pub(super) static WINDOW: Window = Window::new();
 
-    /// The watchdog's window: what `sp5100_attach` mapped (`WDT_BYTES`), which
-    /// holds the two registers `wdt_sp5100` touches.
+    /// Watchdog window from `sp5100_attach`, `WDT_BYTES` long. Both registers
+    /// `wdt_sp5100` touches live here.
     pub(super) fn wdt(base: usize) -> azos_drvkit::Window {
         // SAFETY: as the doc says.
         unsafe { azos_drvkit::Window::new(base) }
     }
 
-    /// The FCH PM window the kernel mapped (`PM_BYTES`), which holds the byte
-    /// registers `wdt_sp5100` touches.
+    /// FCH PM window the kernel mapped, `PM_BYTES` long. The byte registers
+    /// `wdt_sp5100` touches live here.
     pub(super) fn pm(base: usize) -> azos_drvkit::Window {
         // SAFETY: as the doc says.
         unsafe { azos_drvkit::Window::new(base) }
@@ -320,17 +286,17 @@ mod sp5100 {
     pub(super) static FOUND: super::Found = super::Found { name: "sp5100-tco", arm, kick, disarm };
 }
 
-/// Turn on the decode of the FCH watchdog's window through the PM registers
-/// at `pm` (mapped `wdt_sp5100::PM_PHYS`, `PM_BYTES`). `Ok`: the kernel may
-/// map `wdt_sp5100::WDT_PHYS` and call [`sp5100_attach`].
+/// Decode the FCH watchdog window through PM registers at `pm` (mapped at
+/// `wdt_sp5100::PM_PHYS`, `PM_BYTES`). `Ok` means the kernel can map
+/// `wdt_sp5100::WDT_PHYS` and call [`sp5100_attach`].
 #[cfg(feature = "wdt-sp5100")]
 pub fn sp5100_decode(pm: usize) -> Result<(), crate::wdt_sp5100::Refused> {
     crate::wdt_sp5100::enable_decode(&sp5100::pm(pm))
 }
 
-/// Set the FCH watchdog up (1 s resolution, reset action, stopped) and hand it
-/// to the driver: `pm` and `wdt`, both mapped. `Ok(fired)`: whether the last
-/// reset was the watchdog's. Nothing is armed until [`wdt_init`].
+/// Set a 1 s count and a reset, leave the watchdog stopped, and keep it.
+/// Both `pm` and `wdt` are mapped. `Ok(fired)` means it caused the last
+/// reset. [`wdt_init`] is what starts the count.
 #[cfg(feature = "wdt-sp5100")]
 pub fn sp5100_attach(pm: usize, wdt: usize) -> Result<bool, crate::wdt_sp5100::Refused> {
     use crate::wdt_sp5100::Refused;
@@ -343,31 +309,28 @@ pub fn sp5100_attach(pm: usize, wdt: usize) -> Result<bool, crate::wdt_sp5100::R
     Ok(fired)
 }
 
-// ── BCM2835 PM block (the Raspberry Pis, Kconfig WDT_BCM2835_PM) ────────────
-
-/// The PM block (`azos_drv_power::bcm2835_pm`): its window, and the countdown
-/// [`wdt_init`] armed, in watchdog ticks (every kick reloads it).
+/// Pi PM block (`azos_drv_power::bcm2835_pm`): the mapped window, and the
+/// tick count [`wdt_init`] stored. Each kick reloads that same count.
 #[cfg(feature = "wdt-bcm2835-pm")]
 mod pm {
     use super::{AtomicU32, Ordering};
     use azos_drv_base::window::Window;
     use azos_drv_power::bcm2835_pm as pm;
 
-    /// The `brcm,bcm2835-pm` window, attached when the hardware bus binds the
-    /// node ([`super::pm_attach`]). Unbound: no PM block, nothing is written.
+    /// `brcm,bcm2835-pm` window from [`super::pm_attach`]. Empty means no PM
+    /// block and no writes.
     pub(super) static WINDOW: Window = Window::new();
     static TICKS: AtomicU32 = AtomicU32::new(0);
 
-    /// The bound PM block's registers: the window the bus mapped for the node
-    /// (`pm_attach`), which holds `bcm2835_pm::MIN_WINDOW`, as the probe
-    /// checked.
+    /// Registers of the bound PM block. `pm_attach` mapped this window. The
+    /// probe checked that it covers `bcm2835_pm::MIN_WINDOW`.
     pub(super) fn regs(base: usize) -> azos_drvkit::Window {
         // SAFETY: as the doc says; every register the driver touches lies
         // inside `MIN_WINDOW`.
         unsafe { azos_drvkit::Window::new(base) }
     }
 
-    /// Arm for `ms` (clamped to the 16 s the counter holds); the timeout armed.
+    /// Arm for `ms`. The counter holds at most 16 s. Returns the timeout armed.
     fn arm(ms: u32) -> u32 {
         let Some(base) = WINDOW.base() else { return 0 };
         let ms = ms.min(pm::MAX_TIMEOUT_MS);
@@ -377,8 +340,7 @@ mod pm {
         ms
     }
 
-    /// The timer interrupt calls this: a watchdog `wdt_init` never armed is a
-    /// plain return.
+    /// Timer-interrupt path. Returns at once if [`wdt_init`] has not armed.
     fn kick() {
         if let (Some(base), t @ 1..) = (WINDOW.base(), TICKS.load(Ordering::Relaxed)) {
             pm::arm(&regs(base), t);
@@ -395,18 +357,17 @@ mod pm {
     pub(super) static FOUND: super::Found = super::Found { name: "bcm2835-pm", arm, kick, disarm };
 }
 
-/// Hand the driver the PM block the hardware bus bound at `base`. Nothing is
-/// written: the watchdog stays as the firmware left it until [`wdt_init`] arms
-/// it, and only with Kconfig WDT_BCM2835_PM_ARM. `Err` when a block is already
-/// attached or another watchdog was found.
+/// Record the PM block the bus bound at `base`. Writes nothing. Firmware
+/// state stands until [`wdt_init`], and only when `WDT_BCM2835_PM_ARM` is
+/// on. `Err` if this block is already stored or another watchdog was found.
 #[cfg(feature = "wdt-bcm2835-pm")]
 pub fn pm_attach(base: usize) -> Result<(), azos_drv_base::window::Taken> {
     if found().is_some() {
         return Err(azos_drv_base::window::Taken);
     }
     pm::WINDOW.attach(base)?;
-    // Kconfig WDT_BCM2835_PM_ARM = n: the block is the reset handler only, and
-    // no hardware watchdog is armed (QEMU raspi3b resets on the arming write).
+    // WDT_BCM2835_PM_ARM off: the block is only the reset handler.
+    // QEMU's raspi3b resets on the arming write, so leave the watchdog alone.
     if cfg!(feature = "wdt-bcm2835-pm-arm") {
         install(&pm::FOUND)
     } else {
@@ -414,11 +375,11 @@ pub fn pm_attach(base: usize) -> Result<(), azos_drv_base::window::Taken> {
     }
 }
 
-/// Reset the SoC through the PM block: `halt` false reboots, true leaves the
-/// firmware halted (boot partition 63), which is a Pi's power-off. The reset
-/// comes about 150 us after the write; the call waits a millisecond for it
-/// and returns only when no block is bound or the reset did not come, so the
-/// caller can try the next way.
+/// Reset through the PM block. `halt == false` reboots; `true` parks the
+/// firmware on boot partition 63, which is how a Pi powers off. No bound
+/// block returns immediately. The reset lands about 150 us after the write,
+/// so spin a millisecond before returning. If the machine is still up, the
+/// caller can try another path.
 #[cfg(feature = "wdt-bcm2835-pm")]
 pub fn pm_reset(halt: bool) {
     use azos_drv_power::bcm2835_pm as p;
@@ -431,37 +392,33 @@ pub fn pm_reset(halt: bool) {
     }
 }
 
-// ── Public API ────────────────────────────────────────────────────────────────
-
-/// Initialise the hardware watchdog with the given timeout in milliseconds.
+/// Arm the hardware watchdog for `timeout_ms`.
 ///
-/// On QEMU and K1 (no hardware WDT — see [`wdt_has_hardware`]) this is a
-/// no-op; the software watchdog in the kernel scheduler provides equivalent
-/// protection.
+/// QEMU and K1 have no block to arm ([`wdt_has_hardware`]), so this writes
+/// nothing there. The scheduler's software watchdog covers those machines.
 pub fn wdt_init(timeout_ms: u32) {
     #[cfg(feature = "starfive")]
-    hw_wdt_init(timeout_ms);
-    // A found watchdog's counter may hold less: what is armed is what the
-    // keepalive follows.
-    let timeout_ms = found().map_or(timeout_ms, |w| (w.arm)(timeout_ms));
-    if wdt_has_hardware() || cfg!(feature = "wdt-sim") {
-        azos_time::set_watchdog_armed_ms(timeout_ms);
+    let starfive_ms = hw_wdt_init(timeout_ms);
+    let armed_ms = found().map(|w| (w.arm)(timeout_ms));
+    #[cfg(feature = "starfive")]
+    let armed_ms = armed_ms.into_iter().chain(starfive_ms).min();
+    if let Some(ms) = armed_ms.or_else(|| cfg!(feature = "wdt-sim").then_some(timeout_ms)) {
+        azos_time::set_watchdog_armed_ms(ms);
     }
 }
 
-/// The timeout of the armed watchdog, ms; 0 while none is armed (QEMU, K1,
-/// before [`wdt_init`], after [`wdt_disable`]). `azos_time` derives hart 0's
-/// idle keepalive from it: with nothing armed an idle hart 0 takes no
-/// periodic interrupt. Feature `wdt-sim` (gate row only) records the timeout
-/// on a machine with no watchdog, so QEMU can show the keepalive.
+/// Armed timeout in ms. Zero while nothing is armed: QEMU, K1, before
+/// [`wdt_init`], after [`wdt_disable`]. `azos_time` builds hart 0's idle
+/// keepalive from this, so an idle hart 0 takes no periodic interrupt when
+/// the value is zero. `wdt-sim` (the gate row) records the timeout on a
+/// machine with no watchdog so QEMU can still show that keepalive.
 #[inline]
 pub fn armed_timeout_ms() -> u32 {
     azos_time::watchdog_armed_ms()
 }
 
-/// Kick (restart) the watchdog counter.
-///
-/// Call from the real-time tick handler at ≤ `timeout_ms / 2` intervals.
+/// Reload the counter. The real-time tick needs an interval of
+/// `timeout_ms / 2` or shorter.
 #[inline(always)]
 pub fn wdt_kick() {
     #[cfg(feature = "starfive")]
@@ -471,7 +428,7 @@ pub fn wdt_kick() {
     }
 }
 
-/// Disable the watchdog (use only during graceful shutdown).
+/// Stop the watchdog. Only on a graceful shutdown.
 pub fn wdt_disable() {
     #[cfg(feature = "starfive")]
     hw_wdt_disable();
@@ -481,18 +438,14 @@ pub fn wdt_disable() {
     azos_time::set_watchdog_armed_ms(0);
 }
 
-/// Returns true if the platform has a hardware watchdog this driver can
-/// actually arm: a VF2 whose tree has the `starfive,jh7110-wdt` node (bound
-/// by the hardware bus, [`wdt_attach`]), or a [`Found`] watchdog (SBSA, AMD
-/// FCH). A machine without one is the software watchdog alone, not a fault.
+/// A real watchdog can be armed when a `starfive,jh7110-wdt` window is bound
+/// ([`wdt_attach`]), or a [`Found`] backend is installed. Otherwise only the
+/// software watchdog is running.
 ///
-/// **K1 corrected: always `false`.** Mainline `k1.dtsi`
-/// has no watchdog node at all (`grep -i "watchdog\|wdt" k1.dtsi` → no
-/// match) — the address this file used to arm under `feature = "spacemit"`
-/// (`platform::hw::WDT_BASE`, `0xD401_5000`) is `syscon_apbc`, an unrelated
-/// system controller. Claiming hardware that does not exist is worse than
-/// claiming none: `crates/core/actuation/src/watchdog.rs`'s boot-loop
-/// protection would otherwise trust a kick that reaches nothing.
+/// K1 is always false. Mainline `k1.dtsi` has no watchdog node, and
+/// `0xD401_5000` (`platform::hw::WDT_BASE` on `feature = "spacemit"`) is
+/// `syscon_apbc`. A kick into that space would look like a live watchdog to
+/// boot-loop protection (`crates/core/actuation/src/watchdog.rs`).
 pub fn wdt_has_hardware() -> bool {
     #[cfg(feature = "starfive")]
     if WINDOW.base().is_some() {
@@ -501,17 +454,15 @@ pub fn wdt_has_hardware() -> bool {
     found().is_some()
 }
 
-// ── StarFive WDT-L implementation (VF2 only — see `wdt_has_hardware`) ───────
-
 #[cfg(feature = "starfive")]
-fn hw_wdt_init(timeout_ms: u32) {
-    let Some(base) = WINDOW.base() else { return };
-    let count = wdt_count_for_ms(timeout_ms, azos_limits::WDT_JH7110_CLK_HZ as u64);
-    LAST_TIMEOUT_MS.store(timeout_ms, Ordering::Relaxed);
+fn hw_wdt_init(timeout_ms: u32) -> Option<u32> {
+    let base = WINDOW.base()?;
+    let (count, armed_ms) = jh7110_timeout::program(timeout_ms, azos_limits::WDT_JH7110_CLK_HZ as u64);
+    LAST_COUNT.store(count, Ordering::Relaxed);
 
     wdt_unlock(base);
-    // Disable first so we can safely reconfigure (starfive_wdt_start does
-    // the same: unlock, disable, enable_reset, clear int, set count, enable).
+    // Stop the counter before rewriting LOAD and the reset bit.
+    // `starfive_wdt_start` uses the same order.
     let ctrl = rd32(base, WDT_CONTROL) & !WDT_CTRL_EN;
     wr32(base, WDT_CONTROL, ctrl | WDT_CTRL_RST_EN);
     wr32(base, WDT_INTCLR, 1);
@@ -519,18 +470,18 @@ fn hw_wdt_init(timeout_ms: u32) {
     let ctrl = rd32(base, WDT_CONTROL) | WDT_CTRL_EN;
     wr32(base, WDT_CONTROL, ctrl);
     wdt_lock(base);
+    Some(armed_ms)
 }
 
 #[cfg(feature = "starfive")]
 #[inline(always)]
 fn hw_wdt_kick() {
-    // The timer interrupt calls this: an unbound window (no node) is a plain
-    // return, never an address.
+    // Timer interrupt. No bound window means no node, so return without
+    // inventing an address.
     let Some(base) = WINDOW.base() else { return };
-    let count = wdt_count_for_ms(LAST_TIMEOUT_MS.load(Ordering::Relaxed), azos_limits::WDT_JH7110_CLK_HZ as u64);
+    let count = LAST_COUNT.load(Ordering::Relaxed);
     wdt_unlock(base);
-    // INTCLR also reloads the down-counter on this variant (starfive-wdt.c's
-    // `starfive_wdt_keepalive`: unlock, int_clr, set_reload_count, lock).
+    // On this IP, INTCLR reloads the down-counter (`starfive_wdt_keepalive`).
     wr32(base, WDT_INTCLR, 1);
     wr32(base, WDT_LOAD, count);
     wdt_lock(base);
@@ -545,25 +496,14 @@ fn hw_wdt_disable() {
     wdt_lock(base);
 }
 
-/// `timeout_ms` remembered across `wdt_init`→`wdt_kick` calls: the WDT-L
-/// `LOAD` register must be rewritten with the SAME tick count on every kick
-/// (it is a plain down-counter, not a "reload from TOP" scheme like the
-/// DW-WDT this file used to model), and `wdt_kick` takes no argument.
+/// Last `LOAD` programmed. Each kick writes this same count back.
 #[cfg(feature = "starfive")]
-static LAST_TIMEOUT_MS: AtomicU32 = AtomicU32::new(0);
+static LAST_COUNT: AtomicU32 = AtomicU32::new(0);
 
-/// `ticks = timeout_ms/1000 * clk_hz`, confirmed against `starfive-
-/// wdt.c`'s `starfive_wdt_set_timeout` (`count = timeout * wdt->freq`,
-/// `wdt->freq` = the `core` clock this file's `WDT_CLK_HZ` already models).
-/// Saturating: a `timeout_ms` large enough to overflow u64 arithmetic here
-/// would need `clk_hz` in the GHz range, which no board declares.
 #[cfg(feature = "starfive")]
-const fn wdt_count_for_ms(timeout_ms: u32, clk_hz: u64) -> u32 {
-    let ticks = (timeout_ms as u64).saturating_mul(clk_hz) / 1000;
-    if ticks > u32::MAX as u64 { u32::MAX } else { ticks as u32 }
-}
+mod jh7110_timeout;
 
-/// Current watchdog counter value (hardware only; 0 on QEMU/K1).
+/// Hardware count, or 0 when no WDT-L window is bound. QEMU and K1 never bind one.
 #[cfg(feature = "starfive")]
 pub fn wdt_counter() -> u32 {
     WINDOW.base().map_or(0, |base| rd32(base, WDT_VALUE))
@@ -572,56 +512,53 @@ pub fn wdt_counter() -> u32 {
 #[cfg(not(feature = "starfive"))]
 pub fn wdt_counter() -> u32 { 0 }
 
-// ── F11.3: Crash counter (boot-loop detection) ──────────────────────────
+// Boots that nobody has marked good. With `panic = "abort"` a reset zeroes
+// this `.bss` word. What survives is OTA BOOTMETA `boot_count`
+// (`crates/core/ota`), the only unconfirmed-boot counter on the device.
+// `ota_boot_validate` reads it and writes it back plus one, because this
+// boot is still unconfirmed. `kernel/src/boot/ota.rs` loads that value with
+// `crash_counter_set`. After `OTA_BOOT_GOOD_DELAY_S` of uptime,
+// `ota_mark_boot_good` writes 0 and calls `crash_counter_reset`. A panic,
+// hang, or power loss before that leaves the incremented value for the next
+// boot. The panic handler bumps only this memory copy, for its log line,
+// and writes nothing.
 //
-// `CRASH_COUNTER` counts consecutive boots that were never marked good. It
-// is `.bss`, so with `panic = "abort"` it is zeroed by every reset; the
-// durable copy is OTA BOOTMETA's `boot_count` (`crates/core/ota`), the one
-// unconfirmed-boot counter on the device. `ota_boot_validate` reads it and
-// writes it + 1 back (this boot is unconfirmed), and `kernel/src/boot/ota.rs`
-// loads the value read here with `crash_counter_set`. `ota_mark_boot_good`
-// (sys-wdt, after `OTA_BOOT_GOOD_DELAY_S` of uptime) writes 0 and calls
-// `crash_counter_reset`. A boot that panics, hangs or loses power in between
-// leaves the incremented value for the next boot. The panic handler only
-// increments this in-memory copy, for its own log line; it writes nothing.
-//
-// A board with no FAT32 volume has no durable copy: the counter then starts
-// at 0 on every boot, as before.
+// No FAT32 volume means no durable copy, so the count starts at 0 each boot.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-/// In-memory crash counter: loaded from BOOTMETA's `boot_count` at boot,
-/// incremented on panic, reset when OTA marks the boot good.
+/// Unconfirmed-boot count in memory. Loaded from BOOTMETA `boot_count`,
+/// bumped on panic, cleared when OTA marks the boot good.
 pub static CRASH_COUNTER: AtomicU32 = AtomicU32::new(0);
 
-/// Number of consecutive crashes that trigger safe mode.
+/// Unconfirmed boots in a row that mean safe mode.
 const CRASH_BOOT_LOOP_THRESHOLD: u32 = 3;
 
-/// Increment the crash counter. Called from the panic handler.
+/// Bump the in-memory count. The panic handler calls this.
 ///
-/// Returns the new counter value. If it equals or exceeds
-/// `CRASH_BOOT_LOOP_THRESHOLD`, the caller should enter safe mode.
+/// Returns the count after the bump. At or above `CRASH_BOOT_LOOP_THRESHOLD`,
+/// the caller should enter safe mode.
 pub fn crash_counter_increment() -> u32 {
     CRASH_COUNTER.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-/// Reset the crash counter. Called by `ota_mark_boot_good` (clean boot).
+/// Clear the in-memory count. `ota_mark_boot_good` does this on a clean boot.
 pub fn crash_counter_reset() {
     CRASH_COUNTER.store(0, Ordering::Relaxed);
 }
 
-/// Load the persisted count of unconfirmed boots. Called once per boot, when
-/// BOOTMETA has been read (`ota_boot_validate`).
+/// Store the persisted unconfirmed-boot count. Once per boot, after
+/// `ota_boot_validate` has read BOOTMETA.
 pub fn crash_counter_set(count: u32) {
     CRASH_COUNTER.store(count, Ordering::Relaxed);
 }
 
-/// Read the current crash counter value.
+/// In-memory unconfirmed-boot count. BOOTMETA holds the durable copy.
 pub fn crash_counter_get() -> u32 {
     CRASH_COUNTER.load(Ordering::Relaxed)
 }
 
-/// Returns true if the boot-loop threshold has been reached.
+/// True once unconfirmed boots reach `CRASH_BOOT_LOOP_THRESHOLD`.
 pub fn crash_counter_is_boot_loop() -> bool {
     CRASH_COUNTER.load(Ordering::Relaxed) >= CRASH_BOOT_LOOP_THRESHOLD
 }

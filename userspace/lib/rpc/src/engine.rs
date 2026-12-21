@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Both roles of a node in one state machine.
+//! Both roles of a node, in one state machine.
 //!
-//! [`Rpc::begin`] / [`Rpc::poll`] send a local call and finish it (resends, the
-//! deadline, a broken session). [`Rpc::on_frame`] runs a peer's request on the
-//! real endpoint through the peer's warrant. Only `Host::call` blocks, for at
-//! most `rto * (retries + 1)`. A link or peer failure is an ordinary IDL status
+//! A call into the real service waits no longer than the caller would have waited.
+//! Only `Host::call` blocks, and for at most `rto * (retries + 1)`.
+//! A dead link or a dead peer comes back as an IDL status
 //! (`NoConnection`, `PeerDied`, `DeadlineExpired`, `Refused`).
 
 use azos_abi::cap::CapPerms;
@@ -27,7 +26,8 @@ use crate::wire::{
 use crate::policy::PEERS_MAX;
 use crate::{Config, Host, Link, NodeId, IFACES_MAX, MAX_SESSIONS, MINTED_CAP, WARRANTS_MAX};
 
-/// Failed key agreements in one `rto` window, over every peer, before a Hello needs a cookie. Without `RPC_COOKIE`, it waits for the next window.
+/// Failed key agreements allowed in one `rto` window, across every peer, before a Hello needs a cookie.
+/// With `RPC_COOKIE` off, a Hello past this waits for the next window.
 const DH_FAIL_BUDGET: u8 = 4;
 
 const _: () = assert!(chan::HELLO_MIN + 1 + 4 * IFACES_MAX + MAC1_BYTES + MAC2_BYTES <= HELLO_MAX, "the largest Hello and its macs fit");
@@ -36,7 +36,7 @@ const _: () = assert!(chan::ACK_OVERHEAD + 8 + 1 + 4 * IFACES_MAX + ACK_MAC_BYTE
 const RW: u16 = CapPerms::RW.bits() as u16;
 const WRITE: u16 = CapPerms::WRITE.bits() as u16;
 
-/// An outstanding local call, between [`Rpc::begin`] and the [`Rpc::poll`] that finishes it.
+/// A local call still in flight, from [`Rpc::begin`] until the [`Rpc::poll`] that finishes it.
 #[derive(Clone, Copy)]
 pub struct Call {
     session: u32,
@@ -45,35 +45,34 @@ pub struct Call {
     delivery: Delivery,
     attempts: u8,
     next_ns: u64,
-    /// Absolute ns on this clock, 0 for none.
+    /// Absolute time on this clock, in ns. 0 means no deadline.
     deadline_ns: u64,
-    /// Interface called. Objects in the reply are tagged with it.
+    /// Interface that was called. Reply objects are tagged with it.
     iface: u32,
 }
 
-/// A revocation notice sent to a peer and not yet acknowledged.
+/// Revocation notice sent to a peer, still waiting on the ack.
 #[derive(Clone, Copy)]
 struct Notice {
     used: bool,
-    /// The interface whose authority was withdrawn.
     iface: u32,
-    /// Notice number: the frame's `seq`, echoed by the ack.
+    /// Notice number. Goes out as the frame's `seq` and comes back on the ack.
     nonce: u64,
-    /// When it was first sent. The bound counts from here.
+    /// First send. The bound is measured from here.
     sent_ns: u64,
-    /// When it was last sent. Resent every `rto`.
+    /// Last send. Resent every `rto`.
     tx_ns: u64,
-    /// Handles this node closed on its own side when it withdrew.
+    /// Handles this node closed locally when it withdrew the export.
     closed: u32,
 }
 
 const NO_NOTICE: Notice = Notice { used: false, iface: 0, nonce: 0, sent_ns: 0, tx_ns: 0, closed: 0 };
 
-/// What [`Rpc::begin`] made of a request.
+/// What [`Rpc::begin`] did with the request.
 pub enum Started {
-    /// Answered at once (refused, no session, deadline already passed): the local caller's reply.
+    /// Answered immediately: refused, no session, or the deadline has already passed. The local caller's reply.
     Done(MsgDesc),
-    /// Sent; poll it.
+    /// On the wire. Keep polling.
     Pending(Call),
 }
 
@@ -85,51 +84,51 @@ struct Pend {
     len: usize,
 }
 
-/// A node's RPC server.
 pub struct Rpc<H: Host, L: Link> {
     pub host: H,
     pub link: L,
     cfg: Config,
     policy: Policy,
-    /// `None` (all zeros) until [`Rpc::set_catalog`].
+    /// `None`, stored as all zeros, until [`Rpc::set_catalog`].
     catalog: Option<&'static [Service]>,
     sessions: [Session; MAX_SESSIONS],
     pending: [Pending; MAX_SESSIONS],
     floors: [HelloFloor; PEERS_MAX],
-    /// Start of the current `rto` window, over every peer. `dh_fail_n` failed in it, `dh_n` were begun.
+    /// Start of the current `rto` window, shared by every peer.
+    /// `dh_fail_n` failed inside it. `dh_n` were started.
     dh_fail_ns: u64,
     dh_fail_n: u8,
     dh_n: u8,
-    /// When this node was last under load (0: never).
+    /// Last time this node was under load. 0 means never.
     load_ns: u64,
-    /// Root of this boot's cookie secrets. `pairs` holds each peer's cookie key.
+    /// Root secret for this boot's cookies. `pairs` holds each peer's cookie key.
     cookie_root: [u8; 32],
     cookie_root_set: bool,
     pairs: [cookie::Pair; PEERS_MAX],
-    /// Hellos refused or dropped since the last line logged.
+    /// Hellos refused or dropped since the last log line.
     hello_unlogged: u32,
-    /// When that line was written. Valid once `hello_logged`.
+    /// When that line was written. Meaningful once `hello_logged` is set.
     hello_log_ns: u64,
     hello_logged: bool,
     journal: Journal,
     tx: [u8; FRAME_MAX],
-    /// The fragment just opened.
+    /// Fragment just opened.
     plain: [u8; FRAG_BODY],
-    /// Request being sent, kept so a resend can repeat it.
+    /// Request body, kept so a resend can repeat the same bytes.
     enc: [u8; MSG_CAP],
     enc_len: usize,
-    /// The answer received for the outstanding call.
+    /// Reply body for the call in flight.
     rep: [u8; MSG_CAP],
-    /// Scratch for an answer being built, or a Hello's body.
     rsp: [u8; MSG_CAP],
     pend: Pend,
     next_session: u32,
-    /// Revocation notices in flight, per session. At most one per interface: a withdrawn one is no longer granted.
+    /// Revocation notices still in flight, one row per session.
+    /// At most one per interface. Once withdrawn, that interface is no longer granted.
     notices: [[Notice; IFACES_MAX]; MAX_SESSIONS],
     next_notice: u64,
-    /// How long a notice may go unanswered before the session breaks. 0 means `rto * (retries + 1)`.
+    /// How long a notice may sit unanswered before the session breaks. 0 means `rto * (retries + 1)`.
     revoke_bound_ns: u64,
-    /// The interface each live [`Session::minted`] object came in over.
+    /// Interface each live [`Session::minted`] object arrived on.
     minted_iface: [[u32; MINTED_CAP]; MAX_SESSIONS],
 }
 
@@ -141,12 +140,12 @@ fn status_desc(e: IdlError) -> MsgDesc {
 
 fn put_status(e: IdlError, out: &mut [u8]) -> usize {
     let mut at = 0;
-    // A status always fits.
+    // A status descriptor always fits in the buffer.
     let _ = put_desc(&status_desc(e), out, &mut at);
     at
 }
 
-/// Send `body` as message `h`, one sealed frame per fragment. Each takes a new counter, so a resend is a new packet.
+/// Each fragment takes a fresh counter, so a resend is a different packet.
 fn send_msg<L: Link>(link: &mut L, tx: &mut [u8; FRAME_MAX], chan: &mut Channel, peer: NodeId, h: &Header, body: &[u8]) -> bool {
     let cnt = frags_for(body.len());
     debug_assert!(cnt <= FRAGS_MAX);
@@ -193,15 +192,15 @@ fn u32_le(b: &[u8]) -> Option<u32> {
 }
 
 impl<H: Host, L: Link> Rpc<H, L> {
-    /// A server over `link`, carrying the interfaces of `catalog`.
     pub const fn new(host: H, link: L, catalog: &'static [Service]) -> Self {
         let mut rpc = Self::empty(host, link);
         rpc.catalog = Some(catalog);
         rpc
     }
 
-    /// No interfaces until [`Rpc::set_catalog`]. [`Rpc::configure`] and [`Rpc::set_policy`] fill in the rest;
-    /// until then it exports nothing and knows no peer. Every field starts zero, so a `static` costs nothing in the image.
+    /// No interfaces until [`Rpc::set_catalog`]. Before [`Rpc::configure`] and [`Rpc::set_policy`],
+    /// nothing is exported and no peer is known.
+    /// Every field starts at zero, so a `static` value adds nothing to the image.
     pub const fn empty(host: H, link: L) -> Self {
         Rpc {
             host,
@@ -251,7 +250,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         }
     }
 
-    /// The interfaces this node carries; once, before the first frame.
+    /// Interfaces this node carries. Call once, before the first frame.
     pub fn set_catalog(&mut self, catalog: &'static [Service]) {
         self.catalog = Some(catalog);
     }
@@ -260,12 +259,12 @@ impl<H: Host, L: Link> Rpc<H, L> {
         self.catalog.unwrap_or(&[])
     }
 
-    /// The node's id and timings (see [`Config`]); once, before the first frame.
+    /// Node id and timings. Call once, before the first frame.
     pub fn configure(&mut self, cfg: Config) {
         self.cfg = cfg;
     }
 
-    /// Replace the topology view. With mac1 or the cookie, every pinned peer's pair key is computed here, so a Hello does not pay for it.
+    /// With mac1 or the cookie on, every pinned peer's pair key is computed here, so a Hello does not pay for it.
     pub fn set_policy(&mut self, p: Policy) {
         self.policy = p;
         for p in &mut self.pairs {
@@ -287,7 +286,8 @@ impl<H: Host, L: Link> Rpc<H, L> {
         }
     }
 
-    /// How long a revocation notice may go unanswered before the session breaks (Kconfig `RPC_REVOKE_BOUND_MS`). 0 means `rto * (retries + 1)`.
+    /// How long a revocation notice may go unanswered before the session breaks (Kconfig `RPC_REVOKE_BOUND_MS`).
+    /// 0 means `rto * (retries + 1)`.
     pub fn set_revoke_bound(&mut self, ns: u64) {
         self.revoke_bound_ns = ns;
     }
@@ -299,12 +299,12 @@ impl<H: Host, L: Link> Rpc<H, L> {
         }
     }
 
-    /// The provenance this node has recorded.
+    /// Provenance this node has recorded.
     pub fn journal(&self) -> &Journal {
         &self.journal
     }
 
-    /// The session with `peer`, if one is not free.
+    /// Session with `peer`, when that slot is in use.
     pub fn session_with(&self, peer: NodeId) -> Option<&Session> {
         self.sessions.iter().find(|s| s.state != State::Free && s.peer == peer)
     }
@@ -325,7 +325,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         self.sessions.iter().position(|s| s.state == State::Up && s.id == id)
     }
 
-    /// Interface ids exported to `class` whose endpoint this task holds.
+    /// Interface ids exported to `class` whose endpoint this task actually holds.
     fn grants_for(&mut self, class: &Name) -> ([u32; IFACES_MAX], u8) {
         let mut ids = [0u32; IFACES_MAX];
         let mut n = 0;
@@ -343,7 +343,8 @@ impl<H: Host, L: Link> Rpc<H, L> {
         (ids, n as u8)
     }
 
-    /// Dial `peer` when this node has the lower id (so two nodes never open two sessions), nothing is open, and the topology pins its key.
+    /// Dial `peer` when this node has the lower id, so the two sides never open two sessions.
+    /// Does nothing if a session is already open, or the topology has no key for `peer`.
     pub fn connect(&mut self, peer: NodeId) {
         if self.cfg.node >= peer || self.si_by_peer(peer).is_some() {
             return;
@@ -351,10 +352,9 @@ impl<H: Host, L: Link> Rpc<H, L> {
         let Some(class) = self.policy.class_of(peer) else { return };
         let Some(pk) = self.policy.noise_pk(peer).copied() else { return };
         let Some(si) = self.sessions.iter().position(|s| s.state == State::Free) else { return };
-        let Some(mut sk) = self.host.static_key() else { return };
+        let Some(dh) = self.host.static_dh() else { return };
         let mut eph = [0u8; 32];
         if !self.host.entropy(&mut eph) {
-            chan::wipe(&mut sk);
             return;
         }
         let now = self.host.now_ns();
@@ -364,8 +364,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         let pn = put_ids(&granted[..ng as usize], &mut payload);
         let pro = chan::prologue(self.cfg.node, peer, self.cfg.epoch, nonce);
         let mut hello = [0u8; HELLO_MAX];
-        let dialed = chan::dial(&sk, &pk, &pro, &eph, &payload[..pn], &mut hello);
-        chan::wipe(&mut sk);
+        let dialed = chan::dial(dh, &pk, &pro, &eph, &payload[..pn], &mut hello);
         let Some((_, n)) = dialed else {
             chan::wipe(&mut eph);
             return;
@@ -389,7 +388,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         self.send_hello(si);
     }
 
-    /// Send or resend the Hello in slot `si`, with mac1 and mac2, or zeros for a mac it does not carry.
+    /// Send or resend the Hello in slot `si`. mac1 and mac2 are filled in, or left zero when this Hello does not carry that mac.
     fn send_hello(&mut self, si: usize) {
         let (peer, nonce, n, has_cookie, cookie) = {
             let s = &self.sessions[si];
@@ -414,14 +413,12 @@ impl<H: Host, L: Link> Rpc<H, L> {
         self.link.send(peer, &self.tx[..m2 + MAC2_BYTES]);
     }
 
-    /// Pair key for `peer` (static `pk`), computed once and kept, including a `pk` that gives none.
+    /// Pair key for `peer` under static `pk`. Computed once and kept, including a `pk` that yields nothing.
     fn pair(&mut self, peer: NodeId, pk: &[u8; 32]) -> Option<[u8; 32]> {
         if let Some(p) = self.pairs.iter().find(|p| p.used && p.peer == peer && p.pk == *pk) {
             return p.key_ok.then_some(p.key);
         }
-        let mut sk = self.host.static_key()?;
-        let key = cookie::pair_key(&sk, pk);
-        chan::wipe(&mut sk);
+        let key = cookie::pair_key(&self.host.static_dh()?, pk);
         if key.is_none() && cfg!(feature = "rpc-pair-refusal-canary") {
             return None;
         }
@@ -438,9 +435,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
 
     fn cookie_for(&mut self, src: &[u8], node: NodeId, now: u64) -> Option<[u8; cookie::COOKIE_BYTES]> {
         if !self.cookie_root_set {
-            let mut sk = self.host.static_key()?;
-            self.cookie_root = cookie::root_key(&sk);
-            chan::wipe(&mut sk);
+            self.cookie_root = cookie::root_key(&self.host.static_dh()?)?;
             self.cookie_root_set = true;
         }
         let period = if cfg!(feature = "rpc-cookie-rotate-canary") { 0 } else { now / self.cfg.cookie_rotate_ns.max(1) };
@@ -478,9 +473,9 @@ impl<H: Host, L: Link> Rpc<H, L> {
     }
 
     /// Answer Hello `h` from `src` when the topology pins this key to that node.
-    /// The session stays pending until the dialer proves the keys; one already up is left alone.
+    /// The new session stays pending until the dialer proves the keys. A session already up is left alone.
     fn on_hello(&mut self, src: &[u8], frame: &[u8], h: &Header, body: &[u8]) {
-        // The higher node answers; a Hello from a higher node is not for us.
+        // The higher id answers. A Hello from a higher id is not for this node.
         if self.cfg.node <= h.node {
             return;
         }
@@ -492,7 +487,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         let Some(split) = body.len().checked_sub(MAC1_BYTES + MAC2_BYTES) else { return };
         let (noise, macs) = body.split_at(split);
         let (mac1, mac2) = macs.split_at(MAC1_BYTES);
-        // mac1 uses the pair key shared only with the named node: a forgery costs one MAC.
+        // mac1 uses the pair key shared only with the named node. A forgery costs one MAC.
         if (self.cfg.mac1 || cfg!(feature = "rpc-hello-mac1-off-canary")) && !cfg!(feature = "rpc-hello-mac1-canary") {
             let holds = self.pair(h.node, &pk).is_some_and(|k| ct_eq(&cookie::mac1(&k, &frame[..HEADER_BYTES], noise), mac1));
             if !holds {
@@ -507,7 +502,8 @@ impl<H: Host, L: Link> Rpc<H, L> {
                 return;
             }
         }
-        // A Hello already answered is resent as the same bytes, with no handshake. One the live session came from, or older, is ignored.
+        // A Hello already answered is resent as the same bytes, with no new handshake.
+        // One the live session came from, or an older one, is ignored.
         if let Some(p) = self.pending.iter().find(|p| p.used && p.peer == h.node && p.peer_epoch == h.epoch && p.nonce == h.seq) {
             let rh = Header::new(Kind::HelloAck, p.id, p.nonce, self.cfg.node, self.cfg.epoch);
             let (ack, n) = (p.ack, p.ack_len as usize);
@@ -535,8 +531,8 @@ impl<H: Host, L: Link> Rpc<H, L> {
         if split < chan::HELLO_MIN && !cfg!(feature = "rpc-hello-short-canary") {
             return;
         }
-        // Not keyed by plaintext claims: one agreement per peer per `rto` after a verified handshake,
-        // and under load only a mac2 that proves the node id. A forgery does not close that peer's window.
+        // Not keyed off plaintext claims. One agreement per peer per `rto`, after a verified handshake.
+        // Under load, a key agreement runs only for a mac2 that proves the node id. A forgery does not close that peer's window.
         // Without the cookie, every Hello past the failure budget waits out the `rto`.
         let window = self.cfg.rto_ns;
         let canary = cfg!(feature = "rpc-hello-rate-canary");
@@ -549,7 +545,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
             self.dh_fail_n = 0;
             self.dh_n = 0;
         }
-        // Each Hello under load extends it, so a stream of forgeries pays for no further key agreement.
+        // Each Hello under load stretches that window, so a run of forgeries buys no further key agreement.
         let loaded = self.cookie_on() && self.under_load(now);
         if loaded {
             self.load_ns = now.max(1);
@@ -574,10 +570,9 @@ impl<H: Host, L: Link> Rpc<H, L> {
             let i = self.floor_slot(h.node);
             self.floors[i].dh_ns = now.max(1);
         }
-        let Some(mut sk) = self.host.static_key() else { return };
+        let Some(dh) = self.host.static_dh() else { return };
         let mut eph = [0u8; 32];
         if !self.host.entropy(&mut eph) {
-            chan::wipe(&mut sk);
             return;
         }
         self.dh_n = self.dh_n.saturating_add(1);
@@ -591,12 +586,11 @@ impl<H: Host, L: Link> Rpc<H, L> {
         let pro = chan::prologue(h.node, self.cfg.node, h.epoch, h.seq);
         let mut ack = [0u8; HELLO_MAX];
         let mut payload = [0u8; 64];
-        let r = chan::answer(&sk, &pk, &pro, noise, &eph, &reply[..rn], &mut ack, &mut payload);
-        chan::wipe(&mut sk);
+        let r = chan::answer(dh, &pk, &pro, noise, &eph, &reply[..rn], &mut ack, &mut payload);
         chan::wipe(&mut eph);
         let Some((channel, an, pn)) = r else {
             self.dh_fail_n = self.dh_fail_n.saturating_add(1);
-            // A valid mac2 means the named peer holds the key, so the failure is charged to that peer.
+            // A valid mac2 means the named peer holds the key. The failure is charged to that peer.
             if vouched && !cfg!(feature = "rpc-cookie-charge-canary") {
                 let i = self.floor_slot(h.node);
                 self.floors[i].dh_ns = now.max(1);
@@ -634,7 +628,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         self.send_ack(h.node, &rh, &ack[..an]);
     }
 
-    /// Send `peer` HelloAck `rh` carrying Noise answer `msg`, ending in its ack mac, or zeros without mac1.
+    /// Send `peer` HelloAck `rh` around Noise answer `msg`. The ack mac follows, or zeros when mac1 is off.
     fn send_ack(&mut self, peer: NodeId, rh: &Header, msg: &[u8]) {
         let pair = if self.cfg.mac1 { self.policy.noise_pk(peer).copied().and_then(|pk| self.pair(peer, &pk)) } else { None };
         put_header(rh, &mut self.tx);
@@ -658,7 +652,8 @@ impl<H: Host, L: Link> Rpc<H, L> {
         if cfg!(feature = "rpc-hello-floors-small-canary") { MAX_SESSIONS } else { PEERS_MAX }
     }
 
-    /// Slot of `peer`'s floor: a free one, or the oldest agreement. The policy never lists more than [`PEERS_MAX`] peers.
+    /// Floor slot for `peer`: a free one, or else the oldest agreement.
+    /// The policy never names more than [`PEERS_MAX`] peers.
     fn floor_slot(&mut self, peer: NodeId) -> usize {
         if let Some(i) = self.floor_find(peer) {
             return i;
@@ -674,7 +669,8 @@ impl<H: Host, L: Link> Rpc<H, L> {
         i
     }
 
-    /// Log a refused Hello at most once per `ping`, and never faster than `rto`. The rest are counted into the next line.
+    /// Log a refused Hello at most once per `ping`, and never faster than `rto`.
+    /// The rest are counted into the next line.
     fn hello_note(&mut self, line: &[u8]) {
         let now = self.host.now_ns();
         let window = self.cfg.ping_ns.max(self.cfg.rto_ns);
@@ -698,7 +694,8 @@ impl<H: Host, L: Link> Rpc<H, L> {
         self.hello_log_ns = now;
     }
 
-    /// A cookie whose tag holds: resend the Hello with that mac2 at once. Not one of the dial's tries; a cookie already taken changes nothing.
+    /// A cookie whose tag holds: resend the Hello with that mac2 at once.
+    /// This send is not one of the dial's tries. A cookie already taken changes nothing.
     fn on_cookie(&mut self, frame: &[u8], h: &Header, body: &[u8]) {
         if !self.cookie_on() || body.len() != cookie::REPLY_BYTES {
             return;
@@ -722,8 +719,8 @@ impl<H: Host, L: Link> Rpc<H, L> {
         self.send_hello(si);
     }
 
-    /// Finish the handshake if the answerer holds the pinned key. An answer that does not verify is ignored.
-    /// The ack mac is checked first: a stranger's answer costs one MAC, not a key agreement.
+    /// Finish the handshake if the answerer holds the pinned key. An answer that fails to verify is ignored.
+    /// The ack mac is checked first. A stranger's answer costs one MAC, and no key agreement.
     fn on_ack(&mut self, frame: &[u8], h: &Header, body: &[u8]) {
         let Some(si) = self.sessions.iter().position(|s| s.state == State::Dialing && s.peer == h.node && s.nonce == h.seq)
         else {
@@ -743,8 +740,8 @@ impl<H: Host, L: Link> Rpc<H, L> {
                 return;
             }
         }
-        let Some(mut sk) = self.host.static_key() else { return };
-        // The handshake is a pure function of its inputs, so the same ephemeral key rebuilds the Hello's state.
+        let Some(dh) = self.host.static_dh() else { return };
+        // The handshake is a pure function of its inputs. The same ephemeral key rebuilds the Hello's state.
         let (nonce, eph, granted, ng) = {
             let s = &self.sessions[si];
             (s.nonce, s.eph, s.granted, s.n_granted)
@@ -753,8 +750,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         let pn = put_ids(&granted[..ng as usize], &mut payload);
         let pro = chan::prologue(self.cfg.node, h.node, self.cfg.epoch, nonce);
         let mut scratch = [0u8; HELLO_MAX];
-        let dialed = chan::dial(&sk, &pk, &pro, &eph, &payload[..pn], &mut scratch);
-        chan::wipe(&mut sk);
+        let dialed = chan::dial(dh, &pk, &pro, &eph, &payload[..pn], &mut scratch);
         let Some((hs, _)) = dialed else { return };
         let mut reply = [0u8; 64];
         let Some((channel, rn)) = chan::finish_dial(hs, &pk, body, &mut reply) else {
@@ -763,7 +759,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         };
         let (Some(id), Some(epoch)) = (u32_le(&reply[..rn]), reply[..rn].get(4..).and_then(u32_le)) else { return };
         let Some((ids, n)) = reply[..rn].get(8..).and_then(get_ids) else { return };
-        // The header says nothing the keys did not already say: it must agree.
+        // The header may only repeat what the keys already established. The two have to agree.
         if id == 0 || id != h.session || epoch != h.epoch {
             return;
         }
@@ -786,11 +782,12 @@ impl<H: Host, L: Link> Rpc<H, L> {
         s.chan = channel;
         s.confirmed = false;
         chan::wipe(&mut s.eph);
-        // The first sealed frame lets the answerer replace the old session: send it now.
+        // The first sealed frame is what lets the answerer replace the old session. Send it now.
         self.ping(si, now);
     }
 
-    /// Confirm pending handshake `pi`. It replaces the peer's session and revokes what that session minted. Returns the slot now up.
+    /// Confirm pending handshake `pi`. Replaces that peer's session and revokes what the old one minted.
+    /// Returns the slot that is now up.
     fn promote(&mut self, pi: usize) -> Option<usize> {
         let peer = self.pending[pi].peer;
         let si = match self.si_by_peer(peer) {
@@ -843,8 +840,8 @@ impl<H: Host, L: Link> Rpc<H, L> {
         send_msg(&mut self.link, &mut self.tx, &mut self.sessions[si].chan, peer, &p, &[]);
     }
 
-    /// End session `si`, closing every warrant and re-minted object and the copies derived from them.
-    /// `notify` sends a Bye. A waiting call is told `NoConnection`.
+    /// End session `si`. Closes every warrant and re-minted object, and the copies derived from them.
+    /// `notify` sends a Bye. A call still waiting is told `NoConnection`.
     pub fn break_session(&mut self, si: usize, notify: bool) {
         let now = self.host.now_ns();
         let (peer, id, was_up) = {
@@ -885,7 +882,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         let slot = match self.sessions[si].minted.iter().position(|m| !m.live) {
             Some(k) => k,
             None => {
-                // Evict the soonest expiry. 0 means never, so it lapses last.
+                // Evict whichever expires soonest. 0 means never, so it sorts last.
                 let k = (0..MINTED_CAP)
                     .min_by_key(|&k| match self.sessions[si].minted[k].expiry_ns {
                         0 => u64::MAX,
@@ -900,8 +897,8 @@ impl<H: Host, L: Link> Rpc<H, L> {
         self.minted_iface[si][slot] = iface;
     }
 
-    /// Close an object [`Rpc::track_minted`] recorded and drop the record, so a reused handle is never closed later.
-    /// An object the table already evicted is not closed again.
+    /// Close an object [`Rpc::track_minted`] still tracks, and drop the row, so a reused handle is never closed later.
+    /// An object the table already evicted is not closed a second time.
     fn release_minted(&mut self, si: usize, handle: u32) {
         if let Some(k) = self.sessions[si].minted.iter().position(|m| m.live && m.handle == handle) {
             self.sessions[si].minted[k].live = false;
@@ -909,8 +906,8 @@ impl<H: Host, L: Link> Rpc<H, L> {
         }
     }
 
-    /// Live warrant for `iface` with exactly `g`'s caveats that does not outlive the token.
-    /// A longer-lived warrant would run under an expiry the token never had.
+    /// Live warrant for `iface` with exactly `g`'s caveats, and which does not outlive the token.
+    /// A longer-lived warrant would run past an expiry the token never granted.
     fn warrant_slot(&self, si: usize, iface: u32, g: &Remint) -> Option<usize> {
         self.sessions[si].warrants.iter().position(|w| {
             let outlives = g.expiry_ns != 0 && (w.expiry_ns == 0 || w.expiry_ns > g.expiry_ns);
@@ -918,8 +915,9 @@ impl<H: Host, L: Link> Rpc<H, L> {
         })
     }
 
-    /// Warrant for `iface` under `g`'s caveats: the live one, or a child of `ep` renewed in its last quarter,
-    /// lapsing at `g.expiry_ns` (0 never). `QUOTA`s are counted by [`Session::spend`], so eviction or renewal never refreshes a count.
+    /// Warrant for `iface` under `g`'s caveats. The live one, or a child of `ep` renewed in its last quarter.
+    /// It lapses at `g.expiry_ns` (0 means never).
+    /// [`Session::spend`] owns the `QUOTA` counts, so eviction and renewal do not refresh one.
     fn warrant(&mut self, si: usize, iface: u32, ep: u32, now: u64, seq: u64, g: &Remint) -> Option<u32> {
         let ttl = self.cfg.warrant_ttl_ns;
         if let Some(k) = self.warrant_slot(si, iface, g) {
@@ -948,7 +946,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
             Ok(h) => h,
             Err(e) => {
                 self.sessions[si].warrants[k].live = false;
-                // The endpoint itself is gone: the export is withdrawn, not just this derive.
+                // The endpoint itself is gone, so the export is withdrawn. Failing this one derive is not enough.
                 if e == Status::CapStale.to_syscall_ret() || e == Status::Revoked.to_syscall_ret() {
                     self.revoke_export(iface);
                 }
@@ -967,7 +965,8 @@ impl<H: Host, L: Link> Rpc<H, L> {
         }
     }
 
-    /// A local caller invoked a proxy with `req`. `subject` is its badge in the provenance. Every capability in the request is consumed.
+    /// A local caller invoked a proxy with `req`. `subject` is that caller's badge in the provenance.
+    /// Every capability in the request is consumed.
     pub fn begin(&mut self, req: &MsgDesc, subject: u32) -> Started {
         let now = self.host.now_ns();
         let refuse = |this: &mut Self, e: IdlError| {
@@ -981,7 +980,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         let Some(svc) = policy::find(self.catalog(), id) else { return refuse(self, IdlError::BadInterface) };
         let Some(info) = svc.op(op) else { return refuse(self, IdlError::BadOp) };
         let Some(delivery) = info.delivery() else {
-            // An op that says nothing about being resent crosses no link.
+            // An op that says nothing about delivery never crosses a link.
             self.journal.refuse(now, 0, 0, 0, subject, [id as u64, op as u64, IdlError::Refused.status()]);
             return refuse(self, IdlError::Refused);
         };
@@ -989,14 +988,15 @@ impl<H: Host, L: Link> Rpc<H, L> {
             return refuse(self, IdlError::Refused);
         }
         let Some(si) = self.sessions.iter().position(|s| s.state == State::Up && s.offers(id)) else {
-            // Connected to every peer: the service is not exported here. Otherwise the missing peer might serve it.
+            // Every peer is up, so the service is not exported here. A peer that is still down might be the one that serves it.
             let all_up = self.policy.nodes().all(|n| self.sessions.iter().any(|s| s.state == State::Up && s.peer == n));
             return refuse(self, if all_up { IdlError::Refused } else { IdlError::NoConnection });
         };
         if req.deadline != 0 && req.deadline <= now {
             return refuse(self, IdlError::DeadlineExpired);
         }
-        // Descriptor as it is, expiries as time remaining, then each MemObj's pages. Only a MOVE crosses.
+        // The descriptor goes across as it stands. Expiries become time remaining, then each MemObj's pages.
+        // Only a MOVE is allowed on the wire.
         let mut wire = *req;
         let mut at = 0;
         for c in wire.caps.iter_mut().take(req.n_caps as usize) {
@@ -1012,8 +1012,8 @@ impl<H: Host, L: Link> Rpc<H, L> {
         if put_desc(&wire, &mut self.enc, &mut at).is_none() {
             return refuse(self, IdlError::Malformed);
         }
-        // Warrant started here and narrowed to the peer, so a replay at a third node fails.
-        // No `EXPIRY`: a resend repeats these bytes, and a time-left caveat would be re-anchored on arrival.
+        // The warrant is minted here and narrowed to this peer, so a replay on a third node fails.
+        // No `EXPIRY`. A resend repeats these bytes, and a time-left caveat would be anchored again on arrival.
         let peer_node = self.sessions[si].peer;
         let Some(mut tok) = self.sessions[si].issue(self.cfg.node, id) else { return refuse(self, IdlError::NoConnection) };
         if tok.attenuate(Caveat::new(cav::NODE, u64::from(peer_node))).is_err()
@@ -1033,7 +1033,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
             at += 4 + n;
         }
         self.enc_len = at;
-        // The pages are in the message, so the objects are consumed.
+        // The pages are in the message now, so the objects are consumed.
         self.consume(req);
 
         let s = &mut self.sessions[si];
@@ -1065,7 +1065,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         }
     }
 
-    /// Advance an outstanding call. `Some(reply)` when it has finished; `None` while it waits.
+    /// Move `call` forward. `Some(reply)` once it has finished. `None` while it is still waiting.
     pub fn poll(&mut self, call: &mut Call) -> Option<MsgDesc> {
         let now = self.host.now_ns();
         let live = self.si_up_by_id(call.session);
@@ -1095,7 +1095,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
             self.transmit(&c, now);
             return None;
         }
-        // No answer and no tries left: the outcome is unknown. A once-only op is never retried.
+        // No answer, and no tries left. The outcome is unknown. A once-only op is never sent again.
         self.pend.active = false;
         let s = &mut self.sessions[si];
         s.misses += 1;
@@ -1105,7 +1105,8 @@ impl<H: Host, L: Link> Rpc<H, L> {
         Some(status_desc(IdlError::NoConnection))
     }
 
-    /// Local reply from `self.rep`. Each MemObj is re-minted and lent as a copy that lapses with the warrant TTL; the parent stays so a break revokes it.
+    /// Local reply built from `self.rep`. Each MemObj is minted again and lent as a copy that lapses with the warrant TTL.
+    /// The parent stays, so breaking the session revokes it.
     fn reply_to_local(&mut self, si: usize, call: &Call, now: u64) -> MsgDesc {
         let body_len = self.pend.len;
         let mut at = 0;
@@ -1134,9 +1135,10 @@ impl<H: Host, L: Link> Rpc<H, L> {
         d
     }
 
-    /// A datagram from `src` (opaque address bytes, compared and never parsed). `asm` belongs to the thread that reads the link.
-    /// Handshake frames are Hello, CookieReply and HelloAck. Every other frame must open under the named session,
-    /// or a pending handshake, which it then confirms. Anything else is dropped.
+    /// A datagram from `src`. Those bytes are an opaque address: compared, never parsed.
+    /// `asm` belongs to the thread that reads the link.
+    /// Hello, CookieReply, and HelloAck are the handshake. Any other frame has to open under the named session,
+    /// or under a pending handshake, which that frame then confirms. Anything else is dropped.
     pub fn on_frame(&mut self, asm: &mut Asm, src: &[u8], frame: &[u8]) {
         let Some((h, rest)) = get_header(frame) else { return };
         if h.node == 0 || h.node == self.cfg.node {
@@ -1199,7 +1201,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         self.finish_rep(si, h, n, record);
     }
 
-    /// Send `self.rsp[..n]` as the answer to `h`. When `record`, keep it for a repeat of the call.
+    /// Send `self.rsp[..n]` back as the answer to `h`. When `record` is set, keep those bytes for a repeat of the call.
     fn finish_rep(&mut self, si: usize, h: &Header, n: usize, record: bool) {
         if record {
             self.sessions[si].dedupe.record(h.seq, Some(&self.rsp[..n]));
@@ -1231,7 +1233,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         if h.clock != 0 {
             return self.reply_status(si, h, IdlError::Refused, false);
         }
-        // Verified under the session key and re-minted. A token that does not hold, or names another interface, refuses the call.
+        // Checked under the session key, then re-minted. A token that does not hold, or that names another interface, refuses the call.
         let ttl = self.cfg.warrant_ttl_ns;
         let grant = match self.sessions[si].remint(&tok, self.cfg.node, now, ttl) {
             Ok(r) if r.iface == id && r.usable() => Some(r),
@@ -1241,7 +1243,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
             self.journal.refuse(now, peer, session, h.seq, session, refuse_n);
             return self.reply_status(si, h, IdlError::Refused, false);
         };
-        // Not idempotent: a repeat is answered from the kept reply, or refused when the outcome is unknown.
+        // Not idempotent. A repeat is answered from the kept reply, or refused when the outcome is unknown.
         let dedupe = !matches!(delivery, Delivery::Idempotent);
         if dedupe {
             let r = self.header(Kind::Rep, h.session, h.seq);
@@ -1255,7 +1257,8 @@ impl<H: Host, L: Link> Rpc<H, L> {
                 Seen::Fresh => {}
             }
         }
-        // `Host::call` blocks this thread. It waits at most as long as the caller would, `rto * (retries + 1)`, whatever deadline the frame carried.
+        // `Host::call` blocks this thread. It waits at most as long as the caller would have,
+        // `rto * (retries + 1)`, whatever deadline the frame carried.
         let abs_deadline = {
             let patience = self.cfg.rto_ns.saturating_mul(u64::from(self.cfg.retries) + 1);
             let cap = if patience == 0 { 0 } else { now.saturating_add(patience) };
@@ -1267,13 +1270,13 @@ impl<H: Host, L: Link> Rpc<H, L> {
         };
         let class = self.sessions[si].class;
         let Some(ep) = self.policy.export(svc.name, &class).and_then(|e| self.host.endpoint(e.index)) else {
-            // Granted at the handshake, but the endpoint is gone: withdraw it.
+            // It was granted at the handshake, but the endpoint is gone. Withdraw it.
             self.revoke_export(id);
             return self.reply_status(si, h, IdlError::Refused, false);
         };
         let lend_until = grant.expiry_ns;
 
-        // Pages become objects lent to the server as copies that lapse. The parents stay with the session.
+        // Pages become objects lent to the server, as copies that lapse. The parents stay with the session.
         let mut made = 0usize;
         let mut failed = None;
         for k in 0..desc.n_caps as usize {
@@ -1308,7 +1311,8 @@ impl<H: Host, L: Link> Rpc<H, L> {
             return self.reply_status(si, h, e, false);
         }
 
-        // Every `QUOTA` on the token, all or none, refused when one is spent. A resend of a call that already paid takes nothing more.
+        // Every `QUOTA` on the token, all of them or none. One spent budget refuses the call.
+        // A resend of a call that already paid takes nothing more.
         let budgets = grant.budget_list();
         let rerun = self.cfg.rto_ns.saturating_mul(u64::from(self.cfg.retries) + 1);
         let paid = if cfg!(feature = "rpc-quota-resend-canary") {
@@ -1334,14 +1338,14 @@ impl<H: Host, L: Link> Rpc<H, L> {
         desc.badge = 0;
         desc.deadline = abs_deadline;
         desc.clock_id = 0;
-        // No local label on data from another node; the kernel adds this server's principal.
+        // Data from another node carries no local label. The kernel adds this server's principal.
         desc.label = 0;
         let saved = desc;
         let mut rc = match self.warrant(si, id, ep, now, h.seq, &grant) {
             Some(w) => self.host.call(w, &mut desc),
             None => Status::Refused.to_syscall_ret(),
         };
-        // The warrant lapsed under the call: derive one fresh warrant. The quota was already counted.
+        // The warrant lapsed during the call. Derive a fresh one. The quota was already counted.
         if rc == Status::Refused.to_syscall_ret() || rc == Status::CapStale.to_syscall_ret() {
             if let Some(k) = self.warrant_slot(si, id, &grant) {
                 self.host.close(self.sessions[si].warrants[k].handle);
@@ -1368,8 +1372,8 @@ impl<H: Host, L: Link> Rpc<H, L> {
         self.finish_rep(si, h, n, dedupe);
     }
 
-    /// The real server's answer for the caller. A capability that is not a MemObj makes the answer `Refused`.
-    /// The server's copies are closed once the pages are in the message.
+    /// The real server's answer, packed for the caller. A capability that is not a MemObj makes the answer `Refused`.
+    /// The server's copies are closed once their pages are in the message.
     fn encode_reply(&mut self, d: &MsgDesc) -> usize {
         let mut wire = *d;
         let mut at = 0;
@@ -1379,7 +1383,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         });
         let mut ok = fits;
         for c in wire.caps.iter_mut().take(d.n_caps as usize) {
-            // The far side re-mints, and lends for its own TTL.
+            // The far side mints its own object and lends it under its own TTL.
             c.mode = CAP_MODE_MOVE;
             c.expiry_ns = 0;
             ok &= self.host.mo_size(c.handle).is_some();
@@ -1413,7 +1417,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
     pub fn revoke_export(&mut self, iface: u32) {
         let now = self.host.now_ns();
         for si in 0..MAX_SESSIONS {
-            // A dialing session granted this in its Hello; it is checked once the session is up.
+            // A dialing session named this in its Hello. The check waits until the session is up.
             if self.sessions[si].state != State::Up || !self.sessions[si].grants(iface) {
                 continue;
             }
@@ -1424,7 +1428,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
                 s.granted[k] = s.granted[s.n_granted as usize];
             }
             let Some(slot) = self.notices[si].iter().position(|n| !n.used) else {
-                // An untracked notice cannot be bounded, so the session is broken.
+                // A notice with no slot cannot be bounded, so the session is broken.
                 self.break_session(si, true);
                 continue;
             };
@@ -1435,7 +1439,6 @@ impl<H: Host, L: Link> Rpc<H, L> {
         }
     }
 
-    /// Close session `si`'s warrants and re-minted objects for `iface`. Returns how many handles.
     fn close_iface(&mut self, si: usize, iface: u32) -> u32 {
         let mut closed = 0;
         for k in 0..WARRANTS_MAX {
@@ -1463,8 +1466,9 @@ impl<H: Host, L: Link> Rpc<H, L> {
         send_msg(&mut self.link, &mut self.tx, &mut self.sessions[si].chan, peer, &h, &iface.to_le_bytes());
     }
 
-    /// The peer withdrew the interface in `body`. Stop offering it, close objects re-minted from its replies (lent copies die with them), and ack.
-    /// A repeat finds nothing left and is acked the same.
+    /// The peer withdrew the interface named in `body`. Stop offering it, close objects re-minted from its replies
+    /// (the lent copies die with them), and ack.
+    /// A repeat finds nothing left and is acked the same way.
     fn on_revoke(&mut self, si: usize, h: &Header, body: &[u8]) {
         let Some(iface) = u32_le(body).filter(|&i| i != 0 && body.len() == 4) else { return };
         let (peer, id, epoch) = (self.sessions[si].peer, self.sessions[si].id, self.sessions[si].peer_epoch);
@@ -1491,7 +1495,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         send_msg(&mut self.link, &mut self.tx, &mut self.sessions[si].chan, peer, &r, &iface.to_le_bytes());
     }
 
-    /// The peer ran notice `h.seq`. The revocation has taken effect as of `now`.
+    /// The peer carried out notice `h.seq`. As of `now`, that revocation is in effect.
     fn on_revoke_ack(&mut self, si: usize, h: &Header, body: &[u8], now: u64) {
         let Some(iface) = u32_le(body).filter(|_| body.len() == 4) else { return };
         let Some(k) = self.notices[si].iter().position(|n| n.used && n.nonce == h.seq && n.iface == iface) else { return };
@@ -1501,7 +1505,8 @@ impl<H: Host, L: Link> Rpc<H, L> {
         self.journal.remote_revoke(now, peer, id, n.nonce, [iface as u64, n.closed as u64, epoch as u64]);
     }
 
-    /// Resend notices of session `si` that are due. `false` when the bound ran out and the session was broken.
+    /// Resend the notices for session `si` that are due.
+    /// `false` if the bound ran out and the session was broken.
     fn chase_notices(&mut self, si: usize, now: u64) -> bool {
         if self.sessions[si].state != State::Up {
             return false;
@@ -1526,8 +1531,8 @@ impl<H: Host, L: Link> Rpc<H, L> {
         true
     }
 
-    /// Withdraw any interface granted on session `si` whose endpoint this task no longer holds.
-    /// A local server restart is a withdrawal: the peer is told, and gets the new endpoint only from a new handshake.
+    /// Withdraw any interface session `si` still grants whose endpoint this task no longer holds.
+    /// A local server restart counts as a withdrawal. The peer is told, and learns the new endpoint only from a later handshake.
     fn check_exports(&mut self, si: usize) {
         let (ids, n, class) = {
             let s = &self.sessions[si];
@@ -1543,7 +1548,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         }
     }
 
-    /// Housekeeping, about every `rto`: resend Hellos, probe or break sessions, close what lapsed, dial peers.
+    /// Housekeeping. The caller runs this about every `rto`.
     pub fn tick(&mut self) {
         let now = self.host.now_ns();
         for si in 0..MAX_SESSIONS {
@@ -1567,7 +1572,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
                         continue;
                     }
                     let s = &self.sessions[si];
-                    // Unconfirmed: the Ping may have been lost, so resend every `rto` rather than every `ping`.
+                    // Still unconfirmed, so the Ping may have been lost. Retry on `rto`.
                     let every = if s.confirmed { self.cfg.ping_ns } else { self.cfg.rto_ns };
                     if now.saturating_sub(s.heard_ns.max(s.probed_ns)) >= every {
                         if s.probed_ns > s.heard_ns {
@@ -1582,7 +1587,8 @@ impl<H: Host, L: Link> Rpc<H, L> {
                 }
             }
         }
-        // A handshake the dialer never confirmed is forgotten. A lost Ping is resent; a replayed Hello is not.
+        // A handshake the dialer never confirmed is dropped. A lost Ping is sent again.
+        // A replayed Hello does not bring the handshake back.
         let lapse = self.cfg.ping_ns.max(self.cfg.rto_ns.saturating_mul(u64::from(self.cfg.retries) + 2));
         for p in self.pending.iter_mut().filter(|p| p.used) {
             if now.saturating_sub(p.born_ns) >= lapse {
@@ -1620,7 +1626,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
     }
 }
 
-/// `v` in decimal, in the tail of `out`.
+/// Decimal digits of `v`, written into the tail of `out`.
 fn dec(mut v: u32, out: &mut [u8; 10]) -> &[u8] {
     let mut i = out.len();
     loop {

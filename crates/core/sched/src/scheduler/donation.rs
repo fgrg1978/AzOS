@@ -102,7 +102,7 @@ static KTEST_BOOST_WAKE: AtomicUsize = AtomicUsize::new(0);
 unsafe fn ktest_boost_window(idx: usize) {
     if KTEST_BOOST_WAKE.load(Ordering::Relaxed) == idx + 1 {
         KTEST_BOOST_WAKE.store(0, Ordering::Relaxed);
-        wq_wake_by_tid(unsafe { task_ref(idx) }.tid);
+        wq_wake_by_tid(unsafe { task_ref(idx) }.tid());
     }
 }
 
@@ -204,7 +204,7 @@ pub(super) fn note_pi_boost(idx: usize, floored: bool) {
     if !floored {
         return;
     }
-    let target = unsafe { task_ref(idx) }.tid;
+    let target = unsafe { task_ref(idx) }.tid();
     if !slot_holds(idx, target) || FLOOR_RECORDED_TID[idx].swap(target, Ordering::Relaxed) == target {
         return;
     }

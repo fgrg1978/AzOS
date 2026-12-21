@@ -68,9 +68,7 @@ fn main() {
     if a.len() == 9 {
         let (caps, caps_sig, sched) = (read(&a[6]), read(&a[7]), read(&a[8]));
         let files = azos_topology::signed::SignedFiles { caps: &caps, caps_sig: &caps_sig, sched: &sched };
-        let ctx = azos_topology::signed::DeviceContext {
-            device_id: Some(id), floor: 0, bind_device: true, enforce_floor: true,
-        };
+        let ctx = azos_topology::signed::DeviceContext::bound(Some(id), 0);
         // A `Topology` is sized by the limits; keep it off the main stack.
         let mut topo = Box::new(azos_topology::Topology::empty());
         match azos_topology::signed::load_signed(&mut topo, &files, &TRUSTED_PUBKEY, &ctx) {

@@ -9,9 +9,7 @@ pub struct Dtb(*const u8);
 
 impl Dtb {
     /// # Safety
-    /// `ptr` is 0 or a flattened device tree readable for its own
-    /// `totalsize` for as long as this value lives (the precondition of
-    /// `azos_dtb::dtb_parse`).
+    /// `ptr` is 0 or a flattened device tree readable for its own `totalsize` for as long as this value lives (the precondition of `azos_dtb::dtb_parse`).
     pub unsafe fn new(ptr: *const u8) -> Self {
         Dtb(ptr)
     }
@@ -54,8 +52,7 @@ impl Dtb {
         }
         // SAFETY: as above.
         let cell = |prop: &[u8]| unsafe { azos_dtb::dtb_node_u32(self.0, node, prop) };
-        // A compatible this crate does not list, on a node that states the
-        // 16550 binding's stride or width, is taken as a 16550.
+        // A compatible this crate does not list, but that states the 16550 stride or width, is taken as a 16550.
         let (base, irq, kind) = match found? {
             (base, irq, None) if cell(b"reg-shift").is_some() || cell(b"reg-io-width").is_some() => (base, irq, ConsoleKind::Ns16550),
             (base, irq, Some(kind)) => (base, irq, kind),
@@ -75,9 +72,7 @@ impl Dtb {
         if base == 0 {
             return None;
         }
-        // SAFETY: `new`'s precondition. A context map that does not read is an
-        // empty one: every hart then has no S-mode context, rather than one
-        // guessed from another machine's layout.
+        // SAFETY: `new`'s precondition. A context map that does not read is empty: every hart has no S-mode context, rather than one guessed from another machine's layout.
         let Some(c) = (unsafe { azos_dtb::dtb_plic_contexts(self.0) }) else {
             return Some(Plic { base: base as u64, ndev: 0, s_context: [(0, 0); crate::PLIC_HARTS], harts: 0 });
         };
@@ -110,8 +105,7 @@ impl BoardSource for Dtb {
             timebase_hz: info.timer_freq,
             memory: MemRange { base: info.mem_base as u64, size: info.mem_size as u64 },
             console: self.console(),
-            // The PLIC is riscv64's (and the host tests'): no other kernel
-            // links its reader.
+            // Only riscv64 and the host tests link the PLIC reader.
             plic: if cfg!(any(target_arch = "riscv64", not(target_os = "none"))) { self.plic(info.plic_base) } else { None },
         })
     }

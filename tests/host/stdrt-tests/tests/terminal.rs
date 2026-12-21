@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `azos_stdrt::terminal` is the hand-written client of the `Terminal`
-//! interface a job reads its lent terminal through. It is run here against the
-//! generated dispatcher (`azos_term::TerminalIdl`), so a change of the
-//! interface's id, level, op numbers or wire form fails this file; and its
-//! `Reader` is checked for what `std::io::stdin` reads: a line whole with its
-//! newline (however many chunks it takes), raw bytes as typed, a short buffer
-//! across calls, the end of input, and a refusal.
+//! Hand-written client of the `Terminal` interface, run against the generated dispatcher so that a
+//! change of id, level, op numbers or wire form fails here. Its `Reader` matches `std::io::stdin`.
 
 use azos_idl::MsgDesc;
 use azos_stdrt::terminal::{self, Read, Reader};
@@ -16,8 +11,8 @@ use azos_term::{
 };
 use std::collections::VecDeque;
 
-/// A terminal that answers from a script of events, holds the last line for
-/// `line_chunk`, and records the mode and echo it was set to and the waits.
+/// A terminal that answers from a script of events and records the mode, echo and waits it is
+/// set to.
 #[derive(Default)]
 struct Term {
     events: VecDeque<Event>,
@@ -85,10 +80,7 @@ fn through(t: &mut Term) -> impl FnMut(&mut MsgDesc) -> isize + '_ {
     }
 }
 
-/// **The ids are the generated ones.**
-///
-/// **Canary.** Change `terminal::OP_READ_EVENT` to 8: this goes red, and so
-/// does every read below (the dispatcher answers another op).
+/// **Canary.** Change `terminal::OP_READ_EVENT` to 8: this goes red.
 #[test]
 fn ids_are_the_generated_ones() {
     assert_eq!(terminal::TERMINAL_ID, azos_term::TERMINAL_ID);
@@ -115,10 +107,8 @@ fn mode_echo_and_size_reach_the_server() {
     assert_eq!(t.raw, Some(false));
 }
 
-/// **A line comes whole, with its newline**: a 200-byte line is the inline
-/// chunk and three more, and a buffer shorter than the line takes it across
-/// reads without asking the terminal again.
-///
+/// **A line comes whole, with its newline**; a short buffer takes it across reads without
+/// asking again.
 /// **Canary.** Stop fetching after the inline chunk (`while got < len` →
 /// `while false`): the line is cut at 48 bytes and this goes red.
 #[test]

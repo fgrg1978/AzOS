@@ -4,8 +4,8 @@
 use azos_drvkit::Mmio;
 use core::ptr;
 
-/// Offsets are bytes from the capability registers. A 64-bit register is two 32-bit writes, low first
-/// ([`Mmio::write64_lo_hi`]): xHCI allows it, so a bus that cannot store 64 bits needs no special case.
+/// Offsets are bytes from the capability registers. A 64-bit register is two 32-bit writes, low half first
+/// ([`Mmio::write64_lo_hi`]). xHCI allows the split, so a bus that cannot store 64 bits needs nothing extra.
 pub trait Regs: Mmio {}
 
 impl<M: Mmio + ?Sized> Regs for M {}
@@ -15,7 +15,7 @@ pub trait Clock {
     fn delay_us(&self, us: u32);
 }
 
-/// CPU address, bus address and length. Whoever allocated it frees it.
+/// CPU address, bus address, and length. Whoever allocated the block frees it.
 #[derive(Clone, Copy, Debug)]
 pub struct DmaBuf {
     cpu: *mut u8,
@@ -97,14 +97,14 @@ impl DmaBuf {
 }
 
 pub trait Memory {
-    /// Zeroed, contiguous `len` bytes (a multiple of 4 KiB), aligned to `align`, mapped and under `mask`.
+    /// Zeroed, contiguous `len` bytes, a multiple of 4 KiB. Aligned to `align`, mapped, and under `mask`.
     /// Cleaned so a non-snooping device sees the zeroes. `None` when none is free.
     fn alloc_region(&self, len: usize, align: usize, mask: u64) -> Option<DmaBuf>;
-    /// Give a block back (unmapped first).
+    /// Hand the block back. Unmap it first.
     fn free_region(&self, b: DmaBuf);
-    /// The controller died without proof it stopped: `free_region` leaks until reboot.
+    /// The controller died with no proof it stopped. `free_region` leaks the block until reboot.
     fn quarantine(&self);
-    /// Start enforcing the DMA domain, once, before the controller runs. `false`: it would not start.
+    /// Arm the DMA domain once, before the controller runs. `false` means it would not start.
     fn enable(&self) -> bool;
     /// Clean `[cpu, cpu + len)` before the device reads it. A no-op when the device is coherent.
     fn to_device(&self, cpu: *const u8, len: usize);
@@ -115,10 +115,10 @@ pub trait Memory {
     }
 }
 
-/// One arena page: the xHCI minimum, and what every context, ring and table below fits in.
+/// One arena page. 4 KiB is the xHCI minimum, and every context, ring, and table below fits in one.
 pub const PAGE: usize = 4096;
 
-/// Arena pages: fixed controller tables, then a device context and endpoint-0 ring per device, and one transfer ring per pipe.
+/// Fixed controller tables, then a device context and an endpoint-0 ring per device, plus one transfer ring per pipe.
 pub const ARENA_PAGES: usize = 8 + 2 * crate::MAX_DEVICES + crate::MAX_PIPES;
 const ARENA_WORDS: usize = ARENA_PAGES.div_ceil(64);
 
@@ -135,7 +135,7 @@ impl Arena {
         Some(Arena { base: region, used: [0; ARENA_WORDS] })
     }
 
-    /// One zeroed page, cleaned so a non-snooping controller cannot see a stale TRB cycle bit. `None` when all are in use.
+    /// One zeroed page. Cleaned so a non-snooping controller cannot see a stale TRB cycle bit. `None` when every page is taken.
     pub fn page<M: Memory>(&mut self, m: &M) -> Option<DmaBuf> {
         for p in 0..ARENA_PAGES {
             let (w, b) = (p / 64, p % 64);
@@ -153,7 +153,7 @@ impl Arena {
         None
     }
 
-    /// Give a page back. A page that is not in use is ignored, so a double free cannot free someone else's.
+    /// Return a page. One that is not held is ignored, so a double free cannot release another owner's page.
     pub fn release(&mut self, page: DmaBuf) {
         let off = page.bus().wrapping_sub(self.base.bus()) as usize;
         if off % PAGE != 0 || off / PAGE >= ARENA_PAGES {

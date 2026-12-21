@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use azos_libsys as sys;
 
-use crate::engine::{Config, Fault, Heap, Stats, Sys};
+use crate::engine::{Config, Fault, Heap, SeedStatus, Stats, Sys};
 
 pub struct NativeSys {
     /// None: never.
@@ -31,10 +31,7 @@ fn munmap(base: usize, len: usize) {
 impl Sys for NativeSys {
     const PAGE: usize = sys::PAGE_SIZE;
 
-    fn map(&mut self, len: usize, guards: bool) -> Option<usize> {
-        if !guards {
-            return mmap(len, sys::mem::Prot::READ_WRITE);
-        }
+    fn map(&mut self, len: usize) -> Option<usize> {
         for _ in 0..MAP_ATTEMPTS {
             let before = mmap(Self::PAGE, sys::mem::Prot::NONE);
             let body = mmap(len, sys::mem::Prot::READ_WRITE);
@@ -50,14 +47,23 @@ impl Sys for NativeSys {
         None
     }
 
-    fn unmap(&mut self, base: usize, len: usize, _guards: bool) {
+    fn unmap(&mut self, base: usize, len: usize) {
         // The guards hold no page; only the body is unmapped.
         munmap(base, len);
     }
 
-    fn entropy(&mut self, out: &mut [u8]) -> bool {
-        sys::dev::lookup(sys::dev::key::ENTROPY, 0)
-            .is_some_and(|ep| sys::dev::entropy_read(ep, out).is_ok())
+    fn entropy(&mut self, out: &mut [u8]) -> SeedStatus {
+        let draw = if CFG.seed_required {
+            sys::rand::fill(out).map(|()| true)
+        } else {
+            sys::rand::fill_any(out)
+        };
+        match draw {
+            Ok(true) => SeedStatus::Strong,
+            Ok(false) => SeedStatus::Weak,
+            Err(sys::rand::Error::Busy) => SeedStatus::Busy,
+            Err(_) => SeedStatus::None,
+        }
     }
 
     fn note(&mut self, msg: &[u8]) {
@@ -107,7 +113,6 @@ const CFG: Config = Config {
     block_bytes: azos_limits::USER_ALLOC_BLOCK_KB * 1024,
     randomize: azos_limits::USER_ALLOC_RANDOMIZE,
     poison: azos_limits::USER_ALLOC_POISON_FREED,
-    guard: azos_limits::USER_ALLOC_GUARD_PAGES,
     seed_required: azos_limits::USER_ALLOC_SEED_REQUIRED,
 };
 
@@ -140,7 +145,7 @@ impl UserAlloc {
         r
     }
 
-    /// Null when the heap cannot map a block.
+    /// Null when the seed draw is busy or the heap cannot satisfy the allocation.
     pub fn malloc(&self, size: usize, align: usize) -> *mut u8 {
         self.with(|h| h.alloc(size, align))
     }

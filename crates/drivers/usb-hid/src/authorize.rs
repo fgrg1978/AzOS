@@ -21,7 +21,7 @@ impl Policy {
     };
 }
 
-/// The third number of the record.
+/// Third number stored in the authorize record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Reason {

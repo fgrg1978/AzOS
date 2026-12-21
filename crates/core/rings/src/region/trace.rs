@@ -19,13 +19,12 @@
 //!         [16..32)    four u32 arguments
 //! ```
 //!
-//! Unlike [`super::SpscBytes`], there is no shared head and no doorbell.
-//! A record is published by a Release store of its own `seq`, the index it
-//! was written at. In the steady state the producer writes that record's line
-//! and nothing else. Its head, and a cached copy of the consumer's tail, live
-//! in producer memory. The shared tail is re-read only when the cached copy
-//! says the ring is full. The reader polls. A wake decision on every event
-//! would cost more than the events.
+//! No shared head and no doorbell, unlike [`super::SpscBytes`]. Publishing is
+//! a Release store of the record's own `seq`, the index it was written at.
+//! In the steady state the producer writes that line and nothing else. Head,
+//! and a cached copy of the consumer's tail, live in producer memory. The
+//! shared tail is re-read only when that copy says the ring is full. The
+//! reader polls. A wake check on every event would cost more than the events.
 //!
 //! A slot's `seq` starts at `index - entries`, the previous lap. A reader at
 //! tail `t` sees `seq == t` exactly when record `t` is published. `entries`
@@ -33,24 +32,24 @@
 //! does not divide.
 //!
 //! [`POLICY_DROP`] is the default. A full ring refuses the newest record and
-//! counts it in `drops`, for the same reason as the stream rings: dropping
-//! the oldest would race the reader on its slot. The producer never writes a
-//! slot the reader has not released, so a record that is read is not torn.
+//! counts it in `drops`. Same reason as the stream rings: dropping the oldest
+//! would race the reader on its slot. The producer never writes a slot the
+//! reader has not released, so a record that comes out is not torn.
 //!
 //! [`POLICY_OVERWRITE`] is the flight recorder. The producer does not refuse.
-//! It marks the slot in progress first (`seq = index ^ 1`, which no reader
-//! expects at that slot), then writes, then publishes. The reader checks
-//! `seq` again after the copy, counts a record overwritten underneath it as
+//! It marks the slot in progress first (`seq = index ^ 1`, a value no reader
+//! is waiting for there), then writes, then publishes. After the copy the
+//! reader loads `seq` again, counts a record overwritten underneath it as
 //! lost, and skips to the oldest record still there. `drops` counts unread
-//! records the producer overwrote. That is one more store and a store-store
-//! fence per record.
+//! records the producer overwrote. One extra store and a store-store fence
+//! on each record.
 //!
-//! The reader maps the region read-write so it can store its tails, and the
-//! producer trusts nothing in the region. The tail is only a number. Garbage
+//! The reader maps the region read-write because it stores its tails. The
+//! producer trusts nothing in the region. The tail is only a number: garbage
 //! reads as full and costs drops. Every slot address comes from the
-//! producer's own `slots` base and mask. Nothing read from the region is used
-//! as an address or a length. A hostile reader can lose its own events, and
-//! nothing else.
+//! producer's own `slots` base and mask. Nothing loaded from the region is
+//! used as an address or a length. A hostile reader can lose its own events,
+//! and nothing else.
 
 use azos_abi::version::Version;
 use core::sync::atomic::{fence, AtomicU32, Ordering};
@@ -114,12 +113,12 @@ pub const TS_TIMEBASE: u32 = 0;
 /// rate unknown. [`HDR_TS_HZ`] is 0.
 pub const TS_CYCLES: u32 = 1;
 
-/// Header plus `ncpu` rings of `entries` records each.
+/// Header, then `ncpu` rings, each ring's own header included.
 pub const fn region_bytes(ncpu: u32, entries: u32) -> usize {
     HDR_BYTES + ncpu as usize * ring_stride(entries)
 }
 
-/// Bytes from the start of one ring to the start of the next.
+/// One ring header plus `entries` records of [`TRACE_REC_BYTES`].
 pub const fn ring_stride(entries: u32) -> usize {
     RING_HDR_BYTES + entries as usize * TRACE_REC_BYTES
 }
@@ -146,10 +145,9 @@ fn word(addr: usize) -> &'static AtomicU32 {
     super::atomic_at(addr, 0)
 }
 
-/// Write the header and reset every ring at `base` (`region_bytes(ncpu,
-/// entries)` long, 64-byte aligned). Tails and drops go to 0. Each slot's
-/// `seq` is set to its previous lap. Once, by the kernel, before any producer
-/// runs and before the region can be mapped.
+/// Header and rings at `base` (`region_bytes(ncpu, entries)` long, 64-byte
+/// aligned). Each slot's `seq` starts on its previous lap. Once, from the
+/// kernel, before any producer runs and before the region can be mapped.
 pub fn region_init(base: usize, ncpu: u32, entries: u32, policy: u32, ts_hz: u64, ts_source: u32, classes: u32) {
     debug_assert!(entries.is_power_of_two() && base % 64 == 0);
     let w = |off: usize, v: u32| word(base + off).store(v, Ordering::Relaxed);
@@ -180,8 +178,8 @@ pub fn region_init(base: usize, ncpu: u32, entries: u32, policy: u32, ts_hz: u64
     word(base + HDR_MAGIC).store(TRACE_MAGIC, Ordering::Release);
 }
 
-/// Producing side of one ring, kept in kernel memory. Head, the cached reader
-/// tail and the drop count never live in the region.
+/// Producer for one ring, kept in kernel memory. Head, cached tail, and the
+/// drop count never live in the region.
 #[derive(Debug)]
 pub struct TraceProducer {
     /// Address of record 0 of this ring.
@@ -208,8 +206,7 @@ impl TraceProducer {
         TraceProducer { slots: 0, ring: 0, mask: 0, mask_bytes: 0, head: 0, ctail: 0, drops: 0, cpu_meta: 0 }
     }
 
-    /// Attach to ring `cpu` of the region at `base`. [`region_init`] has already
-    /// run.
+    /// Ring `cpu` of the region at `base`. [`region_init`] has already run.
     pub fn attach(base: usize, cpu: u32, entries: u32) -> Self {
         let ring = base + HDR_BYTES + cpu as usize * ring_stride(entries);
         TraceProducer {
@@ -239,20 +236,20 @@ impl TraceProducer {
         self.drops
     }
 
-    /// Write one record. `OVERWRITE` is the policy, a constant at every call
-    /// site, so the other policy is not compiled in. Returns whether the
-    /// record was stored. Under overwrite that is always.
+    /// `OVERWRITE` is the policy, a constant at each call site, so the other
+    /// branch is compiled out. Returns whether the record was stored. Under
+    /// overwrite, it always was.
     ///
-    /// The address arithmetic wraps instead of checking. Every address is a
-    /// producer-owned base plus a masked offset, inside the region by
-    /// construction. A checked add would be a compare and a branch on every
-    /// store, and this runs on every event.
+    /// Addresses wrap instead of being checked. Each one is a producer-owned
+    /// base plus a masked offset, inside the region by construction. A checked
+    /// add would be a compare and a branch on every store, and this runs on
+    /// every event.
     #[inline(always)]
     pub fn push<const OVERWRITE: bool>(&mut self, ts: u64, event: u16, args: [u32; 4]) -> bool {
         let h = self.head;
         if h.wrapping_sub(self.ctail) > self.mask {
-            // The cached tail says full, so load the reader's real one. It is
-            // untrusted. Garbage looks full (`h - garbage` is large), not like room.
+            // Cached tail says full, so load the real one. It is untrusted:
+            // garbage looks full (`h - garbage` is large), not like free space.
             self.ctail = word(self.ring.wrapping_add(RING_TAIL_OFF)).load(Ordering::Acquire);
             if h.wrapping_sub(self.ctail) > self.mask {
                 self.drops = self.drops.wrapping_add(1);
@@ -291,9 +288,9 @@ impl TraceProducer {
         true
     }
 
-    /// Record `i` as this producer wrote it, when it is still in the ring
-    /// (`head - entries <= i < head`) and not mid-overwrite. The kernel's
-    /// post-mortem dump reads its own view, not the reader's tail.
+    /// Record `i` as this producer wrote it, if it is still in the ring
+    /// (`head - entries <= i < head`) and not mid-overwrite. The post-mortem
+    /// dump reads this view, not the reader's tail.
     pub fn peek(&self, i: u32) -> Option<TraceRecord> {
         let back = self.head.wrapping_sub(i);
         if back == 0 || back > self.mask + 1 {
@@ -334,7 +331,7 @@ pub enum Pop {
     Lost(u32),
 }
 
-/// Reading side of one ring. This is the ring-3 half.
+/// Ring-3 reader of one ring.
 #[derive(Clone, Copy, Debug)]
 pub struct TraceConsumer {
     slots: usize,
@@ -440,8 +437,8 @@ impl TraceConsumer {
         self.tail
     }
 
-    /// Take the next published record. Does not give the slot back. Call
-    /// [`TraceConsumer::release`] after a batch.
+    /// Next published record. The slot stays taken until
+    /// [`TraceConsumer::release`], once per batch.
     pub fn pop(&mut self) -> Pop {
         let t = self.tail;
         let s = self.slots + ((t & self.mask) as usize) * TRACE_REC_BYTES;
@@ -475,7 +472,7 @@ impl TraceConsumer {
         Pop::Rec(TraceRecord { seq: t, ..r })
     }
 
-    /// Give every slot read so far back to the producer. One store per batch.
+    /// Hand the slots read so far back to the producer. One store for the batch.
     pub fn release(&self) {
         word(self.ring + RING_TAIL_OFF).store(self.tail, Ordering::Release);
     }

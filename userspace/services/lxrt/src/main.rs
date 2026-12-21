@@ -1,41 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The Linux runtime image (Kconfig `PERSONALITY_LINUX_RUNTIME`): `userspace/lib/linux_rt`
-//! over the native ABI, linked at `azos_abi::foreign`'s runtime window and
-//! embedded in the kernel image (`kernel/src/boot/seams.rs`).
-//!
-//! The kernel maps it into a Linux process's address space at spawn and
-//! starts the process **here**, with the stack pointer at the Linux initial
-//! stack it laid out (argc, argv, envp, the auxiliary vector), the second
-//! argument register at the startup block of the spawn request (the
-//! descriptors and working directory; 0 for a spawn with no request) and
-//! every other register zero. `_start` registers [`lxrt_trap_entry`] with
-//! `SYS_FOREIGN_ENTRY`, then resumes the program at its entry (`AT_ENTRY`)
-//! with that same stack pointer and every register zero, which is exactly the
-//! state a Linux process starts in. From then on each Linux system call the
-//! program makes traps into [`lxrt_trap_entry`]: the kernel has pushed the
-//! program's registers on its stack and passes their address (in `a0`/`x0`
-//! and as the stack pointer). [`lxrt_trap`] answers the call, stores the
-//! result in the frame, and resumes the program.
-//!
-//! Everything here runs on the program's own stack, between two of its
-//! instructions, so it is built without floating point (riscv64imac,
-//! `aarch64-unknown-none-softfloat`, and `x86_64-unknown-none`, which is
-//! soft-float and names no SSE register): the program's FP/SIMD registers are
-//! live the whole time.
-//!
-//! On x86_64 the program's calls are Linux's x86-64 ones (another table, other
-//! argument registers, other `struct stat`): [`lxrt_trap`] hands the frame to
-//! [`Runtime::dispatch_x86_64`], which translates it to the call the runtime
-//! answers (`azos_linux_abi::x86_64`). The kernel starts the process with the
-//! startup block's address in `rsi` and reflects a trap with the frame's
-//! address in `rdi` and as `rsp`, 16-byte aligned, below the program's red
-//! zone.
+//! Linux runtime image (Kconfig `PERSONALITY_LINUX_RUNTIME`): `userspace/lib/linux_rt`
+//! over the native ABI, linked at `azos_abi::foreign`'s runtime window and embedded
+//! in the kernel image (`kernel/src/boot/seams.rs`).
+//! Mapped into a Linux process at spawn and started here: `sp` at the initial stack
+//! (argc, argv, envp, the auxiliary vector), the second argument register at the spawn
+//! startup block (descriptors and working directory, or 0), every other register zero.
+//! `_start` registers [`lxrt_trap_entry`] with `SYS_FOREIGN_ENTRY`, then resumes at
+//! `AT_ENTRY` with that stack and every register zero, exactly the state a Linux process
+//! starts in. Later syscalls trap there: the kernel has pushed the program's registers
+//! and passes their address in `a0`/`x0` and as `sp`. [`lxrt_trap`] answers, stores the result, and resumes.
+//! Runs on the program's stack between two of its instructions, so no floating point
+//! (riscv64imac, `aarch64-unknown-none-softfloat`, and `x86_64-unknown-none`, which is soft-float and names no SSE register): its FP/SIMD registers stay live.
+//! On x86_64 the calls are Linux's x86-64 ones (another table, other argument registers, other `struct stat`): [`lxrt_trap`] hands the frame to [`Runtime::dispatch_x86_64`] (`azos_linux_abi::x86_64`).
+//! The startup block's address is in `rsi`; a trap's frame is in `rdi` and as `rsp`, 16-byte aligned, below the program's red zone.
 
 #![no_std]
 #![no_main]
+#![cfg_attr(any(target_os = "azos", target_os = "none"), feature(cfg_overflow_checks))]
 
-// The runtime's entry assembly exists for the ISAs that have the personality.
+#[cfg(any(target_os = "azos", target_os = "none"))]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
+
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("lxrt: riscv64, aarch64 or x86_64 only (the ISAs that host the Linux personality)");
 
@@ -45,13 +31,10 @@ use azos_linux_abi::at;
 use azos_abi::ushell::{StartupBlock, STARTUP_BLOCK_SIZE};
 use azos_linux_rt::{Native, NativeIds, NativeMem, PipeReady, Runtime, Startup, NAME_BYTES};
 
-/// The native calls, over `azos_libsys`.
 struct Sys;
 
-/// The domain's wait op in the words Linux's `wait4` is translated from:
-/// the child's id, `TimedOut` while it runs, another negative status when it
-/// can never answer. A pid is this personality's name: `tid` 0 is any child,
-/// another is waited on through its Domain handle ([`child_domain`]).
+/// `wait4`'s words: the child's id, `TimedOut` while it runs, another negative status when it can never answer.
+/// A pid is this personality's name: `tid` 0 is any child, another is waited on through its Domain handle ([`child_domain`]).
 fn domain_wait(tid: u32, code: &mut i32, timeout_ns: u64) -> isize {
     use azos_abi::invoke::{DOMAIN_SELF, DOMAIN_WAIT};
     let (handle, kept) = if tid == 0 {
@@ -72,10 +55,8 @@ fn domain_wait(tid: u32, code: &mut i32, timeout_ns: u64) -> isize {
     r
 }
 
-/// The Domain handle of the child `tid`: the one its spawn gave, else the one
-/// the kernel gives the parent of a child it forked (also once that child has
-/// ended and waits to be reaped), kept for the next call. `false` with it when
-/// the table is full: the caller uses it once and closes it.
+/// Domain handle of `tid`: the one its spawn gave, else the kernel's for a fork (also once that child has ended and waits to be reaped), kept for the next call.
+/// `false` when the table is full: the caller uses it once and closes it.
 fn child_domain(tid: u32) -> Result<(u32, bool), isize> {
     if let Some(h) = CHILDREN.lock().iter().find(|c| c.0 == tid).map(|c| c.1) {
         return Ok((h, true));
@@ -88,8 +69,7 @@ fn child_domain(tid: u32) -> Result<(u32, bool), isize> {
 }
 
 impl NativeMem for Sys {
-    // The runtime shares the program's address space: a copy is the
-    // program's own load or store, and a bad pointer faults the program.
+    // Shared address space: a copy is the program's own load or store, and a bad pointer faults the program.
     fn copy_out(&self, ptr: u64, bytes: &[u8]) -> bool {
         // SAFETY: the program's own memory.
         unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len()) };
@@ -121,7 +101,6 @@ impl NativeIds for Sys {
     }
 }
 
-/// A typed transfer as the native word the runtime translates.
 fn io_word(r: Result<usize, sys::call_error::IoError>) -> i64 {
     r.map_or_else(|e| -(e.code() as i64), |n| n as i64)
 }
@@ -137,8 +116,7 @@ impl Native for Sys {
         sys::clock_now(id)
     }
     fn console_write(&self, buf: &[u8]) -> i64 {
-        // A descriptor the runtime made the console: the console itself,
-        // whatever the spawner lent as `Out`.
+        // The console itself, or whatever the spawner lent as `Out`.
         sys::console_write(sys::STDOUT, buf) as i64
     }
     fn file_open(&self, path: &[u8], flags: sys::OpenFlags) -> i64 {
@@ -157,9 +135,7 @@ impl Native for Sys {
     fn handle_close(&self, h: u32) -> i64 {
         sys::close_typed(h) as i64
     }
-    // Pipes are byte rings in shared regions (`azos_libsys::pipe`); an end is
-    // a token, which `handle_close` above already serves (`libsys` routes a
-    // token to its pipe).
+    // Pipes are byte rings in shared regions; an end is a token, which `handle_close` already routes.
     fn pipe(&self, ends: &mut [u32; 2]) -> i64 {
         match sys::pipe::create() {
             Ok(t) => {
@@ -215,9 +191,7 @@ impl Native for Sys {
     fn sleep_until_ns(&self, deadline_ns: u64) {
         let _ = sys::time::sleep_until(deadline_ns);
     }
-    // The child holds every pipe end the parent does, and shares the regions
-    // (the kernel's fork rule for a `Cap<Shm>`, which counts the child's ends
-    // in the same step).
+    // The child holds every pipe end the parent does and shares the regions (fork of a `Cap<Shm>` counts the child's ends in that step).
     fn fork(&self) -> i64 {
         sys::foreign_fork() as i64
     }
@@ -240,7 +214,6 @@ impl Native for Sys {
     fn exit(&self, code: i32) -> ! {
         sys::exit(code)
     }
-    // x86-64 `arch_prctl(ARCH_SET_FS)`, the only caller: `successor` below.
     fn handle_seek(&self, h: u32, offset: i64, whence: u32) -> i64 {
         sys::posix::file_seek_typed(h, offset, u64::from(whence)) as i64
     }
@@ -282,9 +255,7 @@ impl Native for Sys {
         if newsp < size + 256 {
             return azos_abi::error::Status::Invalid.to_syscall_ret();
         }
-        // The hand-over block goes just below the new stack pointer, where the
-        // thread's trampoline runs: the program's own use of that stack begins
-        // only after the trampoline has resumed it.
+        // Hand-over block sits just below the new sp, where the trampoline runs; the program uses that stack only after the trampoline has resumed it.
         let at = (newsp - size) & !15;
         // SAFETY: the new thread's stack, which nothing runs on yet.
         unsafe { core::ptr::write(at as *mut ThreadStart, ThreadStart { frame: *start, tid, settid }) };
@@ -317,17 +288,13 @@ impl Native for Sys {
         }
         tp
     }
-    // The pipe ends are shared (the region's capability goes in the list, the
-    // kernel counts the end the role names: a read end only as `In`, a write
-    // end as any other role), the files are moved. The console on descriptor
-    // 0 is console input lent (`SPAWN_F_CONSOLE_IN`), on 1 or 2 the console
-    // lent (`Role::Console`): the personality's numbering, undone here.
+    // Pipe ends are shared (the region cap goes in the list; the kernel counts the end the role names: a read end only as `In`, a write end as any other role) and the files are moved.
+    // Console fd 0 is input lent (`SPAWN_F_CONSOLE_IN`), fd 1 or 2 the console lent (`Role::Console`): the personality's numbering, undone here.
     fn spawn_image(&self, img: &azos_linux_rt::SpawnImage) -> i64 {
         use azos_abi::ushell::{Move, Role, SpawnReq, SPAWN_F_CONSOLE_IN, SPAWN_F_DIE_WITH_PARENT, SPAWN_F_DOMAIN_CAP, SPAWN_REQ_VERSION};
         let mut req = SpawnReq {
             version: SPAWN_REQ_VERSION,
-            // A signal that ends this process (it is the pid the caller's parent
-            // knows) ends the image with it.
+            // A signal that ends this process (the pid the caller's parent knows) ends the image with it.
             flags: SPAWN_F_DIE_WITH_PARENT | SPAWN_F_DOMAIN_CAP,
             argv_ptr: if img.argv.is_empty() { 0 } else { img.argv.as_ptr() as u64 },
             argv_bytes: img.argv.len() as u32,
@@ -388,8 +355,7 @@ impl Native for Sys {
         {
             successor::start(frame, tp)
         }
-        // The thread pointer is a register ring 3 writes itself here: the
-        // runtime is never asked.
+        // Ring 3 writes the thread pointer itself here; the runtime is never asked.
         #[cfg(not(target_arch = "x86_64"))]
         {
             let _ = (frame, tp);
@@ -405,10 +371,8 @@ mod successor {
     use super::{sys, ForeignFrame};
     use azos_abi::syscall_nr::{SLEEP_RELATIVE, SYS_SLEEP_UNTIL, SYS_THREAD_CREATE};
 
-    /// The successor's stack: used from its first instruction to its resume
-    /// of the program, by one successor at a time (x86_64 has no Linux-thread
-    /// rows yet: two threads of one program calling `arch_prctl(ARCH_SET_FS)`
-    /// at once would share it).
+    /// Successor stack, from its first instruction until it resumes the program, one at a time.
+    /// x86_64 has no Linux-thread rows yet: two `arch_prctl(ARCH_SET_FS)` calls at once would share it.
     const STACK_BYTES: usize = 4096;
     #[repr(C, align(16))]
     struct Stack(core::cell::UnsafeCell<[u8; STACK_BYTES]>);
@@ -416,10 +380,7 @@ mod successor {
     unsafe impl Sync for Stack {}
     static STACK: Stack = Stack(core::cell::UnsafeCell::new([0; STACK_BYTES]));
 
-    // The successor starts here with `rsp` at its stack's (aligned) top and
-    // the frame in `rdx`: realign for a call and resume. A section of its
-    // own, padded to 16 bytes: code the linker places after it (the runtime's
-    // `_start`) keeps its alignment, and the kernel refuses an odd entry.
+    // Successor entry: `rsp` at its stack's aligned top, frame in `rdx`. Own section, padded to 16: `_start` after it keeps its alignment, and the kernel refuses an odd entry.
     core::arch::global_asm!(
         ".pushsection .text.lxrt_successor,\"ax\",@progbits",
         ".p2align 4",
@@ -436,13 +397,9 @@ mod successor {
         fn lxrt_successor_entry();
     }
 
-    /// Start the successor of the calling thread with FS base `tp`, resuming
-    /// `frame`, and park the caller for good; the native error when no thread
-    /// could be made. The frame and the program's stack below it are the
-    /// program's again the moment the successor runs, so nothing may touch
-    /// the stack after the create: the park loop is registers only, and the
-    /// parked thread is ended with the process (the successor's
-    /// `exit_group`).
+    /// Start the caller's successor with FS base `tp`, resuming `frame`, and park the caller for good; the native error when no thread could be made.
+    /// The frame and the program's stack below it are the program's again the moment the successor runs, so nothing may touch the stack after the create.
+    /// The park loop is registers only, and the parked thread is ended with the process (the successor's `exit_group`).
     pub(super) fn start(frame: &ForeignFrame, tp: u64) -> i64 {
         let top = STACK.0.get() as usize + STACK_BYTES;
         // The program's thread moves to the successor, and its PI name with it.
@@ -487,8 +444,7 @@ mod successor {
         r
     }
 
-    /// The successor: resume the program's frame, which carries the call's
-    /// result, on this thread and its FS base.
+    /// Resume the program's frame (it carries the call's result) on this thread and its FS base.
     ///
     /// # Safety
     /// `frame` is the frame of the trap [`start`] answered; the thread that
@@ -503,8 +459,7 @@ mod successor {
 }
 
 
-/// What a Linux thread's creator leaves on the new stack for the thread's
-/// first instructions: the registers to resume and the words to store its id in.
+/// Registers to resume and the words to store its id in, left on the new stack for the thread's first instructions.
 #[repr(C)]
 struct ThreadStart {
     frame: ForeignFrame,
@@ -513,9 +468,7 @@ struct ThreadStart {
     settid: [u64; 2],
 }
 
-/// A Linux thread starts here (`SYS_THREAD_CREATE`'s entry: `(0, stack, start)`),
-/// stores its id where `clone` asked and resumes the program on the creator's
-/// registers with the result 0.
+/// `SYS_THREAD_CREATE` entry `(0, stack, start)`: store the id where `clone` asked and resume the creator's registers with result 0.
 extern "C" fn lxrt_thread_start(_zero: u64, _stack: u64, start: u64) -> ! {
     // SAFETY: `Sys::thread_create` wrote the block at `start` before the
     // thread could run.
@@ -534,20 +487,16 @@ extern "C" fn lxrt_thread_start(_zero: u64, _stack: u64, start: u64) -> ! {
 
 static RT: Runtime<Sys> = Runtime::new(Sys);
 
-/// A typed answer as the word the runtime's native calls answer: 0 or the
-/// negated status.
+/// 0, or the negated status: the word the runtime's native calls answer.
 fn status_word(r: Result<(), azos_abi::error::Status>) -> i64 {
     r.map_or_else(|e| e.to_syscall_ret(), |()| 0)
 }
 
-/// The Domain handle of each child this process spawned or forked and has not
-/// reaped, by TID: a stop (`SYS_STOP`) and a wait name a Domain. A forked
-/// child's is asked for at the first stop or wait. The runtime refuses a fork
-/// while the table's slots are all taken, so a live child always has one.
+/// Domain handle of each child this process spawned or forked and has not reaped, by TID: a stop (`SYS_STOP`) and a wait name a Domain.
+/// A forked child's is asked for at the first stop or wait. Fork is refused while every slot is taken, so a live child always has one.
 static CHILDREN: sys::Lock<[(u32, u32); azos_linux_rt::CHILDREN]> = sys::Lock::new([(0, 0); azos_linux_rt::CHILDREN]);
 
-/// Remember the handle of the child `tid`; `false` when the table is full
-/// and the handle stays the caller's.
+/// Remember the handle of child `tid`. `false` when the table is full: the handle stays the caller's.
 fn hold_child(tid: u32, handle: u32) -> bool {
     match CHILDREN.lock().iter_mut().find(|c| c.0 == 0) {
         Some(slot) => {
@@ -569,10 +518,8 @@ fn forget_child(tid: u32) {
     }
 }
 
-// The two entries. `_start`: the kernel starts the process here, `sp` at the
-// Linux initial stack. `lxrt_trap_entry`: the kernel reflects a trap here with
-// the frame's address in the first argument register and as `sp`; every
-// register of the program is in the frame, so these may clobber any.
+// `_start`: the kernel starts the process here, `sp` at the Linux initial stack. `lxrt_trap_entry`: frame address in the first argument register and as `sp`.
+// Every register of the program is in the frame, so these may clobber any.
 #[cfg(target_arch = "riscv64")]
 core::arch::global_asm!(
     ".section .text._start,\"ax\",@progbits",
@@ -596,10 +543,8 @@ core::arch::global_asm!(
     "    bl lxrt_trap",
 );
 
-// x86_64: `rsp` is the Linux initial stack, 16-byte aligned, and `rsi` the
-// startup block, as the System V calling convention takes the first two
-// arguments in `rdi` and `rsi`. A trap is entered with `rsp` = `rdi` = the
-// frame (16-byte aligned), so the `call` leaves the stack as a callee expects.
+// x86_64: `rsp` is the Linux initial stack, 16-byte aligned, and `rsi` the startup block (SysV takes the first two arguments in `rdi` and `rsi`).
+// A trap is entered with `rsp` = `rdi` = the frame (16-byte aligned), so the `call` leaves the stack as a callee expects.
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     ".section .text._start,\"ax\",@progbits",
@@ -614,9 +559,8 @@ core::arch::global_asm!(
     "    ud2",
 );
 
-// What a handler without `SA_RESTORER` returns to: `rt_sigreturn` (139 on the
-// asm-generic ISAs). x86-64 has no handler frames here, so its stub is never
-// entered.
+// A handler without `SA_RESTORER` returns to `rt_sigreturn` (139 on the asm-generic ISAs).
+// x86-64 has no handler frames here, so its stub is never entered.
 #[cfg(target_arch = "riscv64")]
 core::arch::global_asm!(
     ".section .text.lxrt_sigreturn,\"ax\",@progbits",
@@ -642,15 +586,11 @@ core::arch::global_asm!(
 );
 
 unsafe extern "C" {
-    /// The trap entry above.
     fn lxrt_trap_entry();
     /// `rt_sigreturn`'s trampoline.
     fn lxrt_sigreturn();
 }
 
-/// The Linux process starts: set the runtime up from the initial stack,
-/// register the trap entry and resume the program at its entry point.
-///
 /// # Safety
 /// `sp` is the stack pointer the kernel started the process with: the Linux
 /// initial stack (`azos_linux_abi::layout_initial_stack`). `startup` is the
@@ -680,8 +620,7 @@ unsafe extern "C" fn lxrt_start(sp: *const u64, startup: u64) -> ! {
     if entry == 0 {
         sys::exit(127);
     }
-    // The image's name, for `/proc/self/exe`: what the kernel put in
-    // `AT_EXECFN` (the first argument).
+    // Image name for `/proc/self/exe`: what the kernel put in `AT_EXECFN` (the first argument).
     let mut name = [0u8; 64];
     let mut n = 0;
     if execfn != 0 {
@@ -693,9 +632,7 @@ unsafe extern "C" fn lxrt_start(sp: *const u64, startup: u64) -> ! {
             }
         }
     }
-    // The spawn request's descriptors and working directory. A block that is
-    // not the one this ABI writes is the kernel's bug, not a reason to run
-    // the program on descriptors it did not ask for.
+    // The spawn request's descriptors and working directory. A block this ABI did not write is the kernel's bug, not a reason to run the program on descriptors it did not ask for.
     let block = if startup == 0 {
         None
     } else {
@@ -712,8 +649,7 @@ unsafe extern "C" fn lxrt_start(sp: *const u64, startup: u64) -> ! {
         Some(b) if b.cwd != 0 => unsafe { core::slice::from_raw_parts(b.cwd as *const u8, b.cwd_bytes as usize) },
         _ => &[][..],
     };
-    // A pipe end the spawn shared arrives as a region: map it as the end its
-    // role names (`azos_libsys::pipe::adopt_startup`).
+    // A pipe end the spawn shared arrives as a region: map it as the end its role names.
     let mut roles = block.as_ref().map_or([azos_abi::ushell::RoleEntry::default(); azos_abi::ushell::STARTUP_ROLES], |b| b.roles);
     sys::pipe::adopt_startup(&mut roles);
     let given = block.as_ref().map(|b| Startup { roles: &roles, flags: b.flags, cwd });
@@ -729,8 +665,7 @@ unsafe extern "C" fn lxrt_start(sp: *const u64, startup: u64) -> ! {
     sys::exit(125)
 }
 
-/// A Linux system call, reflected by the kernel: answer it and resume the
-/// program.
+/// A Linux system call, reflected by the kernel: answer it and resume the program.
 ///
 /// # Safety
 /// `frame` is the address of the frame the kernel pushed on the program's

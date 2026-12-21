@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `azos_pcspk` against a model of the PC's speaker: PIT channel 2's mode and
-//! counter, and port 0x61 with the bits a write must keep.
+//! PIT channel 2, and port 0x61 whose other bits a write must keep.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -10,8 +9,7 @@ use azos_buzzer::{Driver, Pwm, DUTY_PCT};
 use azos_drvkit::PortIo;
 use azos_pcspk::{divisor, PcSpeaker, PIT_HZ, PORT_CH2, PORT_GATE, PORT_MODE};
 
-/// Port 0x61 as firmware leaves it: the NMI enables (bits 2, 3) and the
-/// refresh toggle (bit 4) set, which no write may lose.
+/// Port 0x61 at reset: NMI enables (bits 2, 3) and the refresh toggle (bit 4) set. No write may lose them.
 const GATE_RESET: u8 = 0b0001_1100;
 
 #[derive(Default)]
@@ -19,16 +17,13 @@ struct Pit {
     mode: Vec<u8>,
     counter: Vec<u8>,
     gate: u8,
-    /// `OUT2` levels the next reads of 0x61 return while the gate is on,
-    /// then low forever.
+    /// `OUT2` levels the next reads of 0x61 return while the gate is on, then low forever.
     out2: Vec<bool>,
     /// Every port touched: the driver must touch only its three.
     ports: Vec<u16>,
-    /// Every value written to port 0x61.
     writes_to_gate: Vec<u8>,
 }
 
-/// The model, shared between the driver (its ports) and the test.
 #[derive(Clone)]
 struct Bus(Rc<RefCell<Pit>>);
 
@@ -82,8 +77,7 @@ fn divisor_is_the_rounded_period() {
     }
 }
 
-/// A tone: channel 2 in mode 3 with the divisor lobyte first, then both
-/// gate bits on; off clears exactly those two. The other bits of 0x61 stay.
+/// Channel 2 in mode 3, divisor low byte first, then both gate bits. Off clears those two and keeps the rest of 0x61.
 #[test]
 fn a_tone_programs_channel_two_and_gates_it() {
     let b = bus(vec![]);
@@ -112,11 +106,7 @@ fn only_fifty_percent_duty() {
     assert!(!s.set_period_ns(1), "a period no divisor gives");
 }
 
-/// The self-check: silent (the speaker bit stays clear), true only once
-/// `OUT2` was seen high and low, and the gate is off afterwards.
-///
-/// **Canary.** Make `counter_runs` return after the first read: the
-/// floating-bus case (always high) passes and this test fails.
+/// Canary: returning after the first read lets always-high (a floating bus) pass. Silent, and true only once both `OUT2` levels were seen.
 #[test]
 fn the_counter_check_needs_both_levels() {
     let b = bus(vec![true, true, false]);
@@ -130,8 +120,7 @@ fn the_counter_check_needs_both_levels() {
     assert!(b.0.borrow().writes_to_gate.iter().all(|&v| v & 0b10 == 0));
 }
 
-/// The buzzer chip logic over the speaker: a beep is a programmed tone, then
-/// silence when its time is up.
+/// A beep is a programmed tone, then silence when its time is up.
 #[test]
 fn the_buzzer_plays_on_the_speaker() {
     use azos_devif::Buzzer;

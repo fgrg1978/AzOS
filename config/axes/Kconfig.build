@@ -20,13 +20,12 @@ choice
       $AZOS_OUT/build/qemu-dev.config, and `make vf2 BUILD_TYPE=DEV`): secure boot
       and mandatory OTA signatures start off (unsigned boot); gate canaries armed from
       the command line (CANARY_RUNTIME), fault injection (CHAOS), the
-      in-kernel tests (KTEST) and the real-time block-I/O check
-      (RT_BLOCK_IO_CHECK) may be enabled, and the image may embed the TEST
+      in-kernel tests (KTEST) may be enabled, and the image may embed the TEST
       signing key (tools/keys/test_pub.bin, the `dev-key` feature every
       QEMU kernel uses).
 
       Release (the default; the embedded, fleet, robot-embedded,
-      robot-fleet, vf2, k1 and rpi5 defconfigs): those four
+      robot-fleet, vf2, k1 and rpi5 defconfigs): those
       options are forced off (a `ktest` or `chaos` cargo feature on a
       release .config does not compile), the build refuses the TEST key
       (the `dev-key` fallback in crates/core/topology/build.rs; every
@@ -56,6 +55,126 @@ choice
     config BUILD_TYPE_CERTIFIABLE
         bool "Certifiable: release, with secure boot and signed OTA forced on"
         depends on !BOARD_QEMU
+
+endchoice
+
+# ---------------------------------------------------------------------------
+# Kernel link-time optimisation
+# ---------------------------------------------------------------------------
+
+choice
+    prompt "Kernel LTO"
+    default KERNEL_LTO_OFF if BUILD_TYPE_DEV
+    default KERNEL_LTO_THIN
+    help
+      How the release profile links the kernel's crates (cargo's
+      `lto` for `-p azos_kernel`; every make recipe and tools/build/cargo_lto.sh
+      read it from this configuration, one .config per ISA). Correctness does
+      not depend on the choice: the asm entries and the context switch must
+      survive every one (tools/lint/kernel_symbols.py, run by `make size-check`
+      and `make size-check-microvm`).
+
+      Off: each crate is optimised alone (one codegen unit each). Development
+      builds, host suites and anything cargo builds without this
+      configuration use it; it is the default of a development .config.
+
+      Thin: cross-crate inlining across the whole kernel, one codegen unit
+      per crate, the default of a release .config. Measured against off on
+      the size cells: x86_64 .text +2.1 %, aarch64 .text -6.8 %, `irq::arm`
+      +1..5 % instructions; the last link unit takes about 2.2 times as
+      long, a clean build about the same.
+
+      Fat: one merged module. Smaller on aarch64 (.text -10.3 %), but
+      `irq::arm` grows +116 % on x86_64, +70 % on aarch64 and +200 % on
+      riscv64, past the 2x flag of the hot-function size check, and the last
+      link unit takes about 3.5 times as long as off. For a measurement only.
+
+    config KERNEL_LTO_OFF
+        bool "Off: per-crate optimisation"
+
+    config KERNEL_LTO_THIN
+        bool "Thin: cross-crate inlining, one codegen unit per crate"
+
+    config KERNEL_LTO_FAT
+        bool "Fat: one merged module (a measurement, not a release)"
+
+endchoice
+
+choice
+    prompt "Ring-3 LTO: hot drivers"
+    depends on !SHARED_SYSIMAGE
+    default USER_LTO_DRIVERS_HOT_THIN if BUILD_TYPE_RELEASE || BUILD_TYPE_CERTIFIABLE
+    default USER_LTO_DRIVERS_HOT_OFF
+    help
+      NIC, NVMe and virtio drivers in ring 3. Off: each program is optimised alone. Thin: cross-crate inlining
+      inside each program, for more build time. The gate row "bench: ring-3 LTO vs Linux"
+      records binary sizes and the net, disk and ipc vsbench lanes for both.
+      Sealed system-image clients require LTO off for their native-object relink.
+      Not offered with SHARED_SYSIMAGE: the shared runtime is never copied into each binary.
+
+    config USER_LTO_DRIVERS_HOT_OFF
+        bool "Hot drivers: off"
+
+    config USER_LTO_DRIVERS_HOT_THIN
+        bool "Hot drivers: thin"
+
+endchoice
+
+choice
+    prompt "Ring-3 LTO: network stack"
+    depends on !SHARED_SYSIMAGE
+    default USER_LTO_NET_STACK_THIN if BUILD_TYPE_RELEASE || BUILD_TYPE_CERTIFIABLE
+    default USER_LTO_NET_STACK_OFF
+    help
+      Ring-3 network protocol services. Off: each program is optimised alone. Thin: cross-crate inlining
+      inside each program, for more build time. The gate row "bench: ring-3 LTO vs Linux"
+      records binary sizes and the net, disk and ipc vsbench lanes for both.
+      Sealed system-image clients require LTO off for their native-object relink.
+      Not offered with SHARED_SYSIMAGE: the shared runtime is never copied into each binary.
+
+    config USER_LTO_NET_STACK_OFF
+        bool "Network stack: off"
+
+    config USER_LTO_NET_STACK_THIN
+        bool "Network stack: thin"
+
+endchoice
+
+choice
+    prompt "Ring-3 LTO: HMI"
+    depends on !SHARED_SYSIMAGE
+    default USER_LTO_HMI_OFF
+    help
+      Ring-3 compositor and audio programs. Off: each program is optimised alone. Thin: cross-crate inlining
+      inside each program, for more build time. The gate row "bench: ring-3 LTO vs Linux"
+      records binary sizes and the net, disk and ipc vsbench lanes for both.
+      Sealed system-image clients require LTO off for their native-object relink.
+      Not offered with SHARED_SYSIMAGE: the shared runtime is never copied into each binary.
+
+    config USER_LTO_HMI_OFF
+        bool "HMI: off"
+
+    config USER_LTO_HMI_THIN
+        bool "HMI: thin"
+
+endchoice
+
+choice
+    prompt "Ring-3 LTO: other programs"
+    depends on !SHARED_SYSIMAGE
+    default USER_LTO_OTHER_OFF
+    help
+      Other ring-3 programs built by Cargo. Off: each program is optimised alone. Thin: cross-crate inlining
+      inside each program, for more build time. The gate row "bench: ring-3 LTO vs Linux"
+      records binary sizes and the net, disk and ipc vsbench lanes for both.
+      Sealed system-image clients require LTO off for their native-object relink.
+      Not offered with SHARED_SYSIMAGE: the shared runtime is never copied into each binary.
+
+    config USER_LTO_OTHER_OFF
+        bool "Other programs: off"
+
+    config USER_LTO_OTHER_THIN
+        bool "Other programs: thin"
 
 endchoice
 

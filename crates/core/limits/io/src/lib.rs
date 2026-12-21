@@ -4,4 +4,5 @@
 #![forbid(unsafe_code)]
 
 pub use azos_limits_netdev::*;
+#[cfg(limits_split)]
 pub use azos_limits_storage::*;

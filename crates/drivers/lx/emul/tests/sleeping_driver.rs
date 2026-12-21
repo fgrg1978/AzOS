@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-//! A sleeping driver through the public API, shaped like an imx219 probe.
-//!
-//! Init runs in a kernel thread. The probe `usleep_range`s after releasing
-//! reset, before the first I2C read, then queues stream-on work that
-//! `msleep`s and `wait_event_timeout`s for the frame irq. A poller sleeps
-//! until `kthread_stop` from module exit. The loop is the server's: the
-//! deadline from `run_once`, or the frame notification, whichever is first.
+//! Exercise sleeping driver operations through the server loop.
 
 use lx_emul::irq::{IrqChip, IrqReturn, IRQF_TRIGGER_RISING};
 use lx_emul::lock::{Mutex, WaitQueueHead};
@@ -20,16 +14,14 @@ use std::cell::{Cell, RefCell};
 
 const MS: u64 = 1_000_000;
 const US: u64 = 1_000;
-/// imx219's XCLR (reset release) to first I2C access delay.
+/// IMX219 minimum delay from XCLR release to the first I²C access.
 const XCLR_DELAY_US: u64 = 6_200;
 const CHIP_ID: u16 = 0x0219;
-/// When the sensor delivers its first frame (port notification).
 const FRAME_IRQ_AT: u64 = 40 * MS;
-/// The frame interrupt's Linux irq number (the server's event key).
+/// Linux IRQ number used as the server's frame-notification event key.
 const FRAME_IRQ: u32 = 7;
 
 struct Sensor {
-    /// I2C adapter bus lock.
     bus: Mutex,
     frame_wq: WaitQueueHead,
     frame_done: Cell<bool>,
@@ -81,7 +73,6 @@ fn i2c_read16(env: &mut Env, reg: u16) -> u16 {
 
 fn probe(env: &mut Env, _dev: DeviceHandle) -> i32 {
     let s = sensor();
-    // XCLR released; the delay below is before the first I2C access.
     s.powered_at.set(env.clock.now_ns());
     env.usleep_range(XCLR_DELAY_US, XCLR_DELAY_US + 10).unwrap();
     if i2c_read16(env, 0x0000) != CHIP_ID {
@@ -141,8 +132,8 @@ fn module_exit(env: &mut Env, _: usize) -> i32 {
     0
 }
 
-/// Server loop: the deadline, or the next notification. Bounded, so a
-/// scheduler bug fails the test instead of hanging it.
+/// Advance to the earlier of the next scheduler deadline and frame notification.
+/// Bound the loop so a stalled scheduler fails the test without hanging it.
 fn run_until_idle(env: &mut Env, irq_at: &mut Option<u64>, until: u64) {
     let mut t = now();
     for pass in 0.. {
@@ -162,6 +153,7 @@ fn run_until_idle(env: &mut Env, irq_at: &mut Option<u64>, until: u64) {
     }
 }
 
+/// Exercise an IMX219-style sleeping probe, frame-IRQ wakeup, and poller shutdown through the server loop.
 #[test]
 fn a_sensor_driver_that_sleeps_probes_streams_and_unloads() {
     let mut env = Box::new(Env::new());

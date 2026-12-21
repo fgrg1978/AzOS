@@ -80,6 +80,8 @@
 .equ IPC_FAST_LO,      {ipc_fast_lo}
 
 .equ SYSCALL_ABI_CANARY, {syscall_abi_canary}
+.equ SUM_ENTRY_CANARY, {sum_entry_canary}   # canary `rv-sum-entry-canary`: no SUM clear
+.equ SSTATUS_SUM_BIT,  {sstatus_sum}
 .equ SYSCALL_ABI_CANARY_A1, {syscall_abi_canary_a1}
 .equ TASK_REAP_OFFSET, {task_reap_off}  # Task::reap_on_resume (Chain E commit 9)
 .equ RESUME_EXIT_CALL, {resume_exit_call}  # azos_sched::scheduler::IPC_FAST_EXIT_CALL
@@ -307,6 +309,13 @@ save_csrs:
     sd t0, TF_SEPC(sp)
 
     sd t5, TF_SSTATUS(sp)
+
+    # The frame keeps the SUM the trap interrupted (the return restores it);
+    # the handler, and any task it switches to, runs with user memory closed.
+.if SUM_ENTRY_CANARY == 0
+    li t0, SSTATUS_SUM_BIT
+    csrc sstatus, t0
+.endif
 
     csrr t0, stval
     sd t0, TF_STVAL(sp)

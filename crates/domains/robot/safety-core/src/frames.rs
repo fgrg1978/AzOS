@@ -1,24 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel's answer to the companion-protocol frames that ask for authority:
-//! an e-stop, degraded mode and the semantic level, a mode change (the
-//! operator's signed e-stop release and device-hold release), a payload or
-//! configuration effect, and the low-confidence flag of an actuator command.
-//! The ring-3 behaviour engine parses the link and hands each such frame's
-//! payload here (`Authority`); the UART bridge's e-stop comes here directly.
-//! The checks, the effects and their records are the kernel's.
-//!
-//! **Tightening is always admitted, relaxing needs the operator.** An e-stop,
-//! arming degraded mode, raising the semantic level and setting the
-//! low-confidence cap can only stop or slow the machine. Clearing degraded
-//! mode (which also lifts the low-confidence cap), lowering the level, and,
-//! while contained, a payload or configuration frame that turns something on
-//! or moves it (spray, buzzer and camera power off stay unsigned) need the operator's
-//! warrant in the frame (`companion_protocol::relax_body_len`: the body, a nonce,
-//! the signature), verified like an e-stop release
-//! (`estop::verify_operator_relax`); without one the frame is refused with a
-//! decision record. A frame of a type the protocol does not define is
-//! recorded.
+//! Tightening is always admitted: an e-stop, arming degraded mode, a higher semantic level, the low-confidence cap.
+//! Clearing degraded mode, lowering the level, or, while contained, a payload or config frame that turns something on or moves it, needs the operator's warrant, checked like an e-stop release. Spray, buzzer, and camera power off stay unsigned.
 
 use azos_behavior::companion_protocol::*;
 use azos_behavior::logger;
@@ -26,33 +9,26 @@ use azos_behavior::safety;
 use azos_records::kprintln;
 
 azos_common::ro_hook! {
-    /// The board's buzzer as a configuration frame drives it, set by the
-    /// kernel at boot: a beep.
     static BUZZER_BEEP_FN: fn() -> bool;
 }
 azos_common::ro_hook! {
-    /// The siren.
     static BUZZER_SIREN_FN: fn() -> bool;
 }
 azos_common::ro_hook! {
-    /// Silence.
     static BUZZER_OFF_FN: fn() -> bool;
 }
 
-/// Install the buzzer's three calls (the kernel, at boot, once).
+/// The buzzer's three calls. The kernel sets them once, at boot.
 pub fn set_buzzer(beep: fn() -> bool, siren: fn() -> bool, off: fn() -> bool) {
     BUZZER_BEEP_FN.set(beep);
     BUZZER_SIREN_FN.set(siren);
     BUZZER_OFF_FN.set(off);
 }
 
-/// The `Authority` interface's handler: a frame the ring-3 behaviour engine
-/// submits (`azos_syscall::authority_host`).
 pub fn submitted(kind: u8, payload: &[u8], _tid: u32) {
     authority_frame(kind, payload);
 }
 
-/// Answer frame `kind` with `payload`.
 pub fn authority_frame(kind: u8, payload: &[u8]) {
     let contained = azos_caps::cap::degraded_active();
     let body = match relax_body_len(kind, payload, contained, azos_caps::cap::degrade_level()) {
@@ -69,8 +45,7 @@ pub fn authority_frame(kind: u8, payload: &[u8]) {
     match kind {
         PKT_ACTUATOR => {
             azos_behavior::link_watch::LINK.heard(azos_time::now());
-            // The companion's own doubt only ever tightens: it sets the cap, and
-            // only the operator's degrade clear lifts it.
+            // The companion's own doubt only tightens. It sets the cap. Only the operator's degrade clear lifts it.
             if decode_actuator_cmd(body).is_some_and(|c| c.is_low_confidence()) {
                 safety::cmd_set_low_confidence(true);
             }
@@ -115,8 +90,7 @@ pub fn authority_frame(kind: u8, payload: &[u8]) {
     }
 }
 
-/// The first `n` bytes of `payload` when the operator's warrant that follows
-/// them (nonce, signature) verifies for `kind` and exactly those bytes.
+/// The first `n` bytes, once the nonce and signature that follow verify for `kind` and exactly those bytes.
 fn warranted(kind: u8, payload: &[u8], n: usize) -> Option<&[u8]> {
     if payload.len() < n + safety::RELEASE_PROOF_BYTES {
         return None;
@@ -153,11 +127,8 @@ fn config(cfg: ConfigCmd) {
     }
 }
 
-/// The engine's report of the companion link. Reports of loss arm the
-/// profile's containment; a session reported up arms the silence watch
-/// (`link_tick`), and a new session after one that ended lets a drone's flight
-/// handoff lapse. It never lifts a
-/// containment: that stays the operator's signed degrade clear.
+/// A loss report arms the profile's containment. A session reported up arms the silence watch (`link_tick`).
+/// A new session after one that ended lets a drone's flight handoff lapse. Containment stays up until the operator's signed degrade clear.
 fn link_state(body: &[u8]) {
     let now = azos_time::now();
     let report = azos_behavior::link_watch::LINK.report(body, now);
@@ -169,7 +140,7 @@ fn link_state(body: &[u8]) {
     }
 }
 
-/// A session reported up that stopped being reported: the engine is gone.
+/// A session that was reported up and then went quiet: the engine is gone.
 pub fn link_tick(now: u64) {
     let silence = azos_behavior::containment::LINK_SILENCE_MS * azos_time::TIMER_FREQ / 1000;
     if let Some(loss) = azos_behavior::link_watch::LINK.tick(now, silence) {
@@ -177,16 +148,13 @@ pub fn link_tick(now: u64) {
     }
 }
 
-/// Arm what the robot type's profile does on a lost link
-/// (`azos_behavior::containment`). An unknown type is contained as a ground
-/// robot.
+/// An unknown robot type is contained as a ground robot.
 fn companion_lost(loss: azos_behavior::link_watch::Loss, now: u64) {
     contain(now);
     azos_records::kwarn!("[COMPANION] link lost ({:?}): containment armed", loss);
     logger::log_safety_violation(logger::SAFETY_DEGRADE, 1, DEGRADE_REASON_COMPANION_LOST as u32);
 }
 
-/// Arm the robot type's containment: what a lost operator means for it.
 pub(crate) fn contain(now: u64) {
     use azos_behavior::containment::Profile;
     let fx = Profile::from_id(safety::safety_robot_type()).unwrap_or(Profile::Wheeled).effects();
@@ -201,14 +169,11 @@ pub(crate) fn contain(now: u64) {
     }
 }
 
-/// The humanoid's posture hold. No posture code exists: the hold stops the
-/// joints, which the degraded mode `companion_lost` arms next does for every
-/// drive through the motor gate. A posture controller attaches here.
+/// Humanoid posture hold. There is no posture code. Degraded mode, which `companion_lost` arms next, stops every drive through the motor gate.
 fn hold_posture() {}
 
-/// Degraded mode: any reason arms it (a missing reason byte arms it as
-/// malformed); `DEGRADE_CLEAR`, which reaches here only with the operator's
-/// warrant, lifts it and the low-confidence cap.
+/// Any reason arms degraded mode. A missing reason byte counts as malformed.
+/// `DEGRADE_CLEAR` reaches here only with the operator's warrant, and lifts degraded mode and the low-confidence cap.
 fn degrade(body: &[u8]) {
     let malformed = body.is_empty();
     let reason = body.first().copied().unwrap_or(DEGRADE_REASON_MALFORMED);
@@ -229,13 +194,12 @@ fn degrade(body: &[u8]) {
     }
 }
 
-/// A mode change: the e-stop clears only with the operator's verified
-/// release proof. A mode change never lifts degraded mode: that is the signed
-/// `PKT_DEGRADE` clear's alone, and the attempt is refused and recorded.
+/// The e-stop clears only with the operator's verified release proof.
+/// A mode change does not lift degraded mode. Only the signed `PKT_DEGRADE` clear does. The attempt is refused and recorded.
 fn mode(m: ModeCmd, payload: &[u8]) {
     if let Some((should_clear, action_code)) = mode_estop_record(m.mode_id, safety::estop_is_active()) {
         if should_clear {
-            // The warrant names the arming it releases and is signed over it.
+            // The warrant names the arming it releases, and the signature covers that name.
             let mut arming = 0u64;
             let released = if payload.len() >= 1 + safety::LATCH_PROOF_BYTES {
                 arming = u64::from_be_bytes(payload[1..9].try_into().unwrap());
@@ -283,12 +247,9 @@ fn mode(m: ModeCmd, payload: &[u8]) {
     }
 }
 
-/// A `PKT_MODE` frame that releases a device the kernel holds in its safe
-/// state: the reserved reset mode id, then the operator's release proof and
-/// the device (`safe_state::release_from_frame`). `true` when the frame was
-/// one; it then touches neither the e-stop latch nor degraded mode. The
-/// release and each refusal are `Rule::SafeState` records; this only prints
-/// the outcome, a refusal metered like a refused e-stop clear.
+/// Reserved reset mode id, then the operator's release proof and the device (`safe_state::release_from_frame`).
+/// Returns `true` when the frame was one of those. The e-stop latch and degraded mode stay untouched.
+/// `Rule::SafeState` records the release and each refusal. Printing only. A refusal is metered like a refused e-stop clear.
 #[cfg(feature = "effect-gate")]
 fn hold_release_frame(payload: &[u8]) -> bool {
     use azos_actuation::safe_state::ReleaseError;

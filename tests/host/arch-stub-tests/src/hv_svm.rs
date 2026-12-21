@@ -657,7 +657,7 @@ mod probe_tests {
     }
 
     #[test]
-    fn the_record_round_trips_every_verdict() {
+    fn record_round_trips_every_verdict() {
         let _g = super::record_lock();
         assert_eq!(record(), Choice { kind: Kind::None, why: Status::Off }, "before the probe ran");
         for c in [
@@ -675,7 +675,7 @@ mod probe_tests {
     }
 
     #[test]
-    fn the_host_stub_reads_nothing_present() {
+    fn host_stub_reads_nothing_present() {
         // Off bare-metal x86_64 the CPUID words are zero: nothing to probe.
         let p = probe::probe(true, true);
         assert_eq!(p.choice(), Choice { kind: Kind::None, why: Status::Absent });

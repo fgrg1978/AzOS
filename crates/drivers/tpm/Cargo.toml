@@ -16,6 +16,8 @@ SPI bus and the clock; tests/host/tpm-tests drives it against a scripted TPM.
 """
 
 [dependencies]
+azos_ecdh = { workspace = true }
+azos_crypto = { workspace = true }
 azos_devif = { workspace = true }
 # The TIS and CRB windows.
 azos_drvkit = { workspace = true }
@@ -26,3 +28,6 @@ azos_drvkit = { workspace = true }
 canary-crb-start = []
 # A TPM node is probed on a board whose SPI master has no driver.
 canary-spi-gate = []
+# Tpm::pcr_event, pcr_image_id, pcr_extend and unsealed: the password transcript, which
+# authenticates nothing. Host tests only; the kernel measures through Sealed.
+test-support = []

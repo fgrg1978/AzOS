@@ -146,7 +146,7 @@ impl Buddy {
         self.tail[order] = new_tail;
     }
 
-    /// The panic names the descriptor and the list (Kconfig `SLAB_HARDENED`).
+    /// The panic names the descriptor and the list.
     #[cold]
     #[inline(never)]
     fn corrupt(what: &str, idx: usize, order: usize) -> ! {
@@ -191,19 +191,17 @@ impl Buddy {
         let d = t.at(idx);
         let n = d.next.load(Ordering::Relaxed);
         let p = d.prev.load(Ordering::Relaxed);
-        if azos_limits::SLAB_HARDENED {
-            // Safe unlink: the neighbours must point back, and the descriptor must name this list's order.
-            let (lim, ord) = (t.len(), d.order.load(Ordering::Relaxed));
-            if ord != order as u32 { Self::corrupt("descriptor names another order", idx, order); }
-            if (p != NIL && p as usize >= lim) || (n != NIL && n as usize >= lim) {
-                Self::corrupt("link outside the table", idx, order);
-            }
-            let back = if p == NIL { self.head[order] == idx as u32 }
-                       else { t.at(p as usize).next.load(Ordering::Relaxed) == idx as u32 };
-            let fwd = if n != NIL { t.at(n as usize).prev.load(Ordering::Relaxed) == idx as u32 }
-                      else { !azos_limits::ALLOC_RANDOM || self.tail[order] == idx as u32 };
-            if !back || !fwd { Self::corrupt("neighbour does not link back", idx, order); }
+        // Safe unlink: the neighbours must point back, and the descriptor must name this list's order.
+        let (lim, ord) = (t.len(), d.order.load(Ordering::Relaxed));
+        if ord != order as u32 { Self::corrupt("descriptor names another order", idx, order); }
+        if (p != NIL && p as usize >= lim) || (n != NIL && n as usize >= lim) {
+            Self::corrupt("link outside the table", idx, order);
         }
+        let back = if p == NIL { self.head[order] == idx as u32 }
+                   else { t.at(p as usize).next.load(Ordering::Relaxed) == idx as u32 };
+        let fwd = if n != NIL { t.at(n as usize).prev.load(Ordering::Relaxed) == idx as u32 }
+                  else { !azos_limits::ALLOC_RANDOM || self.tail[order] == idx as u32 };
+        if !back || !fwd { Self::corrupt("neighbour does not link back", idx, order); }
         if p != NIL {
             t.at(p as usize).next.store(n, Ordering::Relaxed);
         } else {

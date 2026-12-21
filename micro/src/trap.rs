@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The M-mode entry: reset vector, trap vector, and the Rust handler they
-//! call.
+//! M-mode entry: reset vector, trap vector, and the Rust handler they call.
 //!
-//! `mscratch` holds the address of the running task's [`Frame`] while the
-//! task runs. A trap swaps it with `t6`, saves the other 30 registers into
-//! the frame, runs [`micro_trap`] on the kernel stack and restores from the
-//! frame it returns, which is the same task's or another's. Tasks run in
-//! U-mode, so a trap from M-mode is a kernel fault and stops the machine.
+//! While a task runs, `mscratch` holds the address of its [`Frame`].
+//! A trap swaps that with `t6`, saves the other 30 registers, and runs [`micro_trap`] on the kernel stack.
+//! Restore uses the frame that comes back. It may be another task's.
+//! Tasks run in U-mode. A trap from M-mode is a kernel fault, and the machine stops.
 
 use core::arch::{asm, global_asm};
 
@@ -150,8 +148,7 @@ restore:
 
 static mut KERNEL: Kernel<'static> = Kernel::new();
 
-/// The kernel. Never aliased: one hart, and the trap handler is the only
-/// caller once the first task runs.
+/// The kernel. One hart, so this is never aliased. After the first task runs, only the trap handler calls it.
 ///
 /// # Safety
 /// Not re-entrant: a caller must not hold the reference across a trap.
@@ -159,7 +156,7 @@ pub unsafe fn kernel() -> &'static mut Kernel<'static> {
     &mut *core::ptr::addr_of_mut!(KERNEL)
 }
 
-/// Run the first task: the entry that never returns.
+/// Start the first task. This does not return.
 ///
 /// # Safety
 /// The kernel is booted, and the machine is in M-mode with interrupts off.
@@ -182,7 +179,7 @@ pub unsafe fn enter() -> ! {
     asm!("mv t6, {0}", "j restore", in(reg) frame, options(noreturn));
 }
 
-/// The trap handler, called by `trap_entry` with the saved frame.
+/// Trap handler. `trap_entry` passes the saved frame.
 ///
 /// # Safety
 /// Only `trap_entry` calls it.
@@ -204,7 +201,7 @@ pub unsafe extern "C" fn micro_trap(frame: *mut Frame, cause: usize, tval: usize
     k.frame(next) as *mut Frame
 }
 
-/// A trap taken in M-mode: the kernel itself faulted. Print where and stop.
+/// Trap taken in M-mode. The kernel itself faulted. Print the site and stop.
 ///
 /// # Safety
 /// Only `kernel_trap` calls it.

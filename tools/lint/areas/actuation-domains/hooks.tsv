@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Runtime hooks defined in files of this area (tools/lint/hooks_lint.py).
+crates/core/actuation/src/effect_gate.rs	ENVELOPE	-	trait-pending	effect-gate Provider and sink trait of azos_actuation
+crates/core/actuation/src/effect_gate.rs	PROVENANCE	-	trait-pending	effect-gate Provider and sink trait of azos_actuation
+crates/core/actuation/src/estop.rs	RELEASE_PROBE	-	trait-pending	effect-gate Provider and sink trait of azos_actuation
+crates/core/actuation/src/logger.rs	PASS_HOOK	-	trait-pending	effect-gate Provider and sink trait of azos_actuation
+crates/core/actuation/src/logger.rs	RT_CALLER_FN	-	trait-pending	effect-gate Provider and sink trait of azos_actuation
+crates/core/actuation/src/sys_wdt.rs	BOOT_GOOD_HOOK	-	trait-pending	effect-gate Provider and sink trait of azos_actuation
+crates/core/actuation/src/sys_wdt.rs	DENIAL_FLUSH_HOOK	-	trait-pending	effect-gate Provider and sink trait of azos_actuation
+crates/core/actuation/src/sys_wdt.rs	set_boot_good_hook	kernel/src/boot/ota.rs	trait-pending	effect-gate Provider and sink trait of azos_actuation
+crates/core/actuation/src/sys_wdt.rs	set_denial_flush_hook	crates/core/actuation/src/gate.rs	trait-pending	effect-gate Provider and sink trait of azos_actuation
+crates/drivers/rc-esc/src/esc.rs	THROTTLE_GATE	-	extension	robot provider through azos_ext_api
+crates/drivers/rc-esc/src/esc.rs	WHEEL_CHANNEL	-	extension	robot provider through azos_ext_api

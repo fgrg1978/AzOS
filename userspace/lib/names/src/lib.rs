@@ -1,37 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Names` object: how a task obtains the endpoint of a service it was
-//! wired to, without a global name space.
+//! The `Names` object: how a task gets the endpoint of a service it was wired to, without a
+//! global name space.
 //!
-//! **A name is never authority; the handle is.** Nothing here lets a task
-//! reach a service because it knows a string. The signed topology says which
-//! rows may ask for which names (`imports = [...]` in a `[task.NAME]` row,
-//! CAPS.TOML) and which row holds the endpoint behind each name; the
-//! kernel hands an importing row one capability, the call right on
-//! `endpoint.names`, stamped with the row's identity (the badge). The name
-//! server (`userspace/services/namesd`) holds, from ITS row, the endpoint
-//! capabilities it may lend, and answers:
+//! **A name is never authority; the handle is.** A string reaches nothing by itself. The signed
+//! topology says which
+//! rows may ask for which names (`imports` in a `[task.NAME]` row) and which row holds each
+//! endpoint. The kernel hands
+//! an importing row one call right on `endpoint.names`, stamped with its identity. The name server
+//! (`userspace/services/namesd`) lends from its own endpoint capabilities:
 //!
-//! * [`Names::lookup`]: for a name the caller's row imports, a **derived,
-//!   attenuated** capability (`Lent`): a child of the server's own in the
-//!   warrant tree, with the call right only (not `DUP`, so the borrower cannot
-//!   pass it on), revoked with the server's. For any other name, nothing is
-//!   lent and the refusal is recorded by the server.
-//! * [`Names::who_serves`]: for a name the caller's row imports, the name of
-//!   the task serving it (its image's row), packed like a name; all zero when
-//!   nobody serves it yet. The image hash is not here: it is a kernel fact
-//!   (`IMAGE_HASHES`), and a ring-3 server has no authority over it.
+//! * [`Names::lookup`]: for an imported name, a derived, attenuated capability (`Lent`): a
+//! child of the server's own with
+//!   the call right only (no `DUP`), revoked with the server's. Any other name lends nothing,
+//! and the refusal is recorded.
+//! * [`Names::who_serves`]: for an imported name, the task serving it, packed like a name; zero
+//! when nobody does. The
+//!   image hash is not here: it is a kernel fact (`IMAGE_HASHES`).
 //!
-//! **A lent capability is a lease.** The server stamps the entry it lends with
-//! a deadline (`CapDesc::expiry_ns`, `now + NAMES_LEND_TTL_MS`; none when that
-//! is 0) and the kernel derives the borrower's copy with the earlier of that
-//! and the server's own. When it passes, a call through the copy is refused
-//! and the borrower asks again: [`Renewing`] is the transport that does so,
-//! once per failed call, and closes the lapsed handle.
+//! **A lent capability is a lease.** The server stamps the entry with a deadline
+//! (`CapDesc::expiry_ns`, from
+//! `NAMES_LEND_TTL_MS`), and the kernel caps the borrower's copy at the earlier of it and the
+//! server's own. A call through
+//! a lapsed copy is refused, and [`Renewing`] asks again, once per failed call.
 //!
-//! A name crosses the wire as three words (the 24 bytes of
-//! `ENDPOINT_NAME_MAX`), packed by [`pack_name`]; the lint of the IDL refuses
-//! text, and a name is a key into the server's table, not a path.
+//! A name crosses the wire as three words (`ENDPOINT_NAME_MAX`), packed by [`pack_name`]. The
+//! IDL lint refuses text: a
+//! name is a key into the server's table, not a path.
 #![no_std]
 #![forbid(unsafe_code)]
 

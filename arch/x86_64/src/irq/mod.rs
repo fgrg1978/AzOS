@@ -4,3 +4,4 @@
 pub mod apic;
 pub mod ioapic;
 pub mod encode;
+pub mod remap;

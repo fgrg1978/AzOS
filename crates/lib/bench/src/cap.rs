@@ -1,14 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Capability subsystem microbenchmarks — the typed cap table.
-//!
-//! `CapTable::get` is on the hot path of every cap-checked syscall (W3+),
-//! so its per-dereference cost is a first-class number.  All benches use
-//! their own `CapTable` so they don't touch the live kernel topology.
-//!
-//! That table is a static wiped at the start of each bench, not a local: a
-//! fleet table (MAX_CAPS_PER_TASK slots, 128 bits each with Kconfig
-//! CAP_SLOT_EXT) is over 8 KiB, past the gate's 8192 B frame limit.
+//! Private `CapTable`, wiped each bench. A fleet table is over 8 KiB, past the 8192 B frame limit, and these benches must not touch the live kernel table.
 
 use crate::{BenchResult, report, best_of};
 use azos_wcet::read_cycles;
@@ -18,15 +10,12 @@ use azos_caps::cap::targets::Port;
 /// The benches' private table; every slot word is atomic, so it is `Sync`.
 static BENCH_TABLE: CapTable = CapTable::empty();
 
-/// The bench table, wiped (generations included) so each run starts empty.
 fn fresh_table() -> &'static CapTable {
     BENCH_TABLE.clear_all();
     &BENCH_TABLE
 }
 
-/// Cap dereference + verify — `CapTable::get` (the `#[wcet(20_us)]` path).
-/// Slot index range check + occupancy + generation + kind + perms.  The
-/// success path touches all five checks, so this is the worst-case verify.
+/// `CapTable::get` on the success path: index, occupancy, generation, kind and perms (`#[wcet(20_us)]`).
 pub fn bench_cap_get_verify(iters: u64) -> BenchResult {
     let t = fresh_table();
     let cap = match t.grant::<Port>(CapPerms::RW, 42) {
@@ -42,9 +31,7 @@ pub fn bench_cap_get_verify(iters: u64) -> BenchResult {
     BenchResult::from_total(start, end, iters)
 }
 
-/// Cap allocation churn — `grant` then `revoke` on the same slot.  Each
-/// iter frees slot 0 again so `grant`'s free-slot scan stays O(1); measures
-/// the pack/unpack + generation-bump cost, not the table scan.
+/// `grant` then `revoke` on the same slot, so the free-slot scan stays out of the measurement.
 pub fn bench_cap_grant_revoke(iters: u64) -> BenchResult {
     let t = fresh_table();
 
@@ -58,8 +45,7 @@ pub fn bench_cap_grant_revoke(iters: u64) -> BenchResult {
     BenchResult::from_total(start, end, iters)
 }
 
-/// `CapTable::occupied` — full O(MAX_CAPS_PER_TASK) occupancy scan.  Used by
-/// quota enforcement; cost scales with table size, not occupancy.
+/// Full occupancy scan. Cost follows `MAX_CAPS_PER_TASK`, not how many slots are live.
 pub fn bench_cap_occupied(iters: u64) -> BenchResult {
     let t = fresh_table();
     let _ = t.grant::<Port>(CapPerms::RW, 1);

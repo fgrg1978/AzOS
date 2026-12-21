@@ -1,17 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `crates/core/actuation/src/liveness.rs`: the hardware watchdog is fed only
-//! while both safety heartbeats advance.
+//! The hardware watchdog is fed only while both safety heartbeats advance.
 
 use crate::liveness::Feed;
 
 const LIMIT: u32 = 4;
 const GRACE: u64 = 400;
 
-/// **A stalled enforcer stops the feed**, as a stalled control loop does, once
-/// past both grace bounds; a heartbeat that never ran does not stall it, and
-/// one that advances again resumes it.
-///
 /// **Canary.** Feed on the control heartbeat alone: the enforcer's stall feeds.
 #[test]
 fn a_stalled_enforcer_stops_the_watchdog_feed() {
@@ -44,7 +39,6 @@ fn a_stalled_enforcer_stops_the_watchdog_feed() {
     }
 }
 
-/// Within the grace window a pause is not a stall: four calls or 400 ticks.
 #[test]
 fn a_pause_inside_the_grace_feeds() {
     let f = Feed::new();

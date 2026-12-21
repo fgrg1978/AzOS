@@ -1,31 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Quadrotor plant for closed-loop tests with no airframe attached.
-//!
-//! Motor commands lag, thrust is the sum of squared outputs, and drag
-//! opposes horizontal speed. The accelerometer reads specific force.
-//! Tilt is ignored, so thrust stays on the NED Z axis. Units are mm,
-//! mm/s, and centi-degrees.
+//! Quadrotor plant for closed-loop tests, with no airframe attached.
+//! Motor commands lag, thrust is the sum of squared outputs, and drag opposes horizontal speed. The accelerometer reads specific force.
+//! Tilt is ignored, so thrust stays on the NED Z axis. Units are mm, mm/s, and centi-degrees.
 
-/// Vehicle mass in grams. Half a kilogram, a typical 5" quad.
+/// Mass in grams. A typical 5" quad.
 pub const SITL_MASS_G: i32 = 500;
-/// Peak thrust of one motor, in milli-newtons.
 pub const SITL_MAX_THRUST_MN: i32 = 300;
 /// Drag coefficient × 1000, picked by hand for this plant.
 pub const SITL_DRAG_COEFF: i32 = 50;
-/// Motor lag time constant, in milliseconds.
 pub const SITL_MOTOR_TC_MS: i32 = 30;
 /// Gravity, mm/s².
 const SITL_G: i32 = 9_810;
 
-/// Simulated vehicle state.
 #[derive(Clone, Copy, Default)]
 pub struct SitlState {
-    /// NED position, mm.
     pub pos: [i32; 3],
-    /// NED velocity, mm/s.
     pub vel: [i32; 3],
-    /// Roll, pitch, yaw, centi-degrees.
     pub att: [i32; 3],
     /// Roll, pitch, yaw rates, milli-degrees per second.
     pub rates: [i32; 3],
@@ -33,12 +24,9 @@ pub struct SitlState {
     pub motor_actual: [i16; 4],
 }
 
-/// IMU sample as the flight controller would read it.
 #[derive(Clone, Copy, Default)]
 pub struct SitlImu {
-    /// Specific force, milli-g, body frame.
     pub accel_mg:  [i32; 3],
-    /// Angular rate, milli-degrees per second, body frame.
     pub gyro_mdps: [i32; 3],
 }
 
@@ -52,7 +40,6 @@ static SITL: SpinLock<SitlState> = SpinLock::new(SitlState {
     motor_actual: [0; 4],
 });
 
-/// Park the plant at `start_pos_mm` (NED, mm) with zero speed and attitude.
 pub fn sitl_reset(start_pos_mm: [i32; 3]) {
     let mut s = SITL.lock();
     *s = SitlState {
@@ -64,9 +51,6 @@ pub fn sitl_reset(start_pos_mm: [i32; 3]) {
     };
 }
 
-/// Step the plant `dt_ms` milliseconds.
-///
-/// `motors` is the commanded output, 0..=1000. Returns the IMU sample for the step.
 pub fn sitl_step(dt_ms: u32, motors: &[u16; 4]) -> SitlImu {
     let mut s = SITL.lock();
     let dt = dt_ms as i32;
@@ -86,8 +70,7 @@ pub fn sitl_step(dt_ms: u32, motors: &[u16; 4]) -> SitlImu {
         total_thrust_mn += m * m * SITL_MAX_THRUST_MN as i64 / 1_000_000;
     }
 
-    // NED Z is down, so gravity adds and thrust subtracts. Roll and pitch
-    // are left out. A tilted quad still thrusts straight up.
+    // NED Z is down, so gravity adds and thrust subtracts. Roll and pitch are left out. A tilted quad still thrusts straight up.
     let gravity_force = SITL_MASS_G as i64 * SITL_G as i64 / 1_000; // mN
     let net_z_mn = gravity_force - total_thrust_mn;
 
@@ -126,14 +109,11 @@ pub fn sitl_step(dt_ms: u32, motors: &[u16; 4]) -> SitlImu {
     imu
 }
 
-/// NED position, mm.
 pub fn sitl_position() -> [i32; 3] { SITL.lock().pos }
 
-/// NED velocity, mm/s.
 pub fn sitl_velocity() -> [i32; 3] { SITL.lock().vel }
 
 /// Height above the ground, mm. NED Z points down, so this negates it.
 pub fn sitl_altitude_mm() -> i32 { -SITL.lock().pos[2] }
 
-/// Copy of the plant state.
 pub fn sitl_state() -> SitlState { *SITL.lock() }

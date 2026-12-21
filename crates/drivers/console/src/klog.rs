@@ -1,16 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Structured kernel log. Each `kerr!`, `kwarn!`, `kinfo!`, `kdebug!` and
-//! `kprintln!` line is a `{ts, level, module, msg}` record in the
-//! `azos_records` kernel-log ring. Ring 3 maps that ring and reads it.
-//!
-//! [`uart::kernel_log`](crate::uart::kernel_log) pushes the record, then
-//! prints the same bytes. A durable sink reads the record instead of the
-//! console bytes. `userspace/services/logd` drains this ring, the decision
-//! ring and the telemetry ring into a file under its directory grant
-//! (Kconfig `LOGD_*`). The toolbox `log` reads the file. Payload and text
-//! layout are [`wire`]. The early ring and the boot handover live in
-//! `azos_records::attach`.
+//! `{ts, level, module, msg}` records live in the `azos_records` kernel-log ring. Ring 3 maps that ring and reads it. [`uart::kernel_log`](crate::uart::kernel_log) pushes the record, then prints the same bytes. Payload layout is [`wire`].
 
 pub mod wire;
 
@@ -27,9 +17,7 @@ pub fn cpu_tag() -> u8 {
     azos_arch::ARCH.hart_id() as u8
 }
 
-/// Record one kernel line. `msg` is the formatted line without its newline.
-/// `partial` means the line had none (a `kprint!` fragment). `truncated`
-/// means formatting stopped at the console's pre-format buffer.
+/// One kernel line. `msg` has no newline. `partial` is a `kprint!` fragment. `truncated` means formatting hit the pre-format buffer.
 #[inline]
 pub fn record(level: usize, module: &'static str, msg: &[u8], partial: bool, truncated: bool) {
     if !ENABLED {
@@ -63,14 +51,11 @@ pub fn record(level: usize, module: &'static str, msg: &[u8], partial: bool, tru
     }
 }
 
-/// Gate canary `canary=record-stale`: the first line after the boot's
-/// handover to the shared region is written under a stale sequence, which
-/// every reader must drop (and `logd` counts). Armed after the handover, so
-/// how many lines the boot printed before it cannot push it out.
+/// Gate canary `canary=record-stale`: the first line after handover is published with a stale sequence. Readers drop it. Armed only after handover, so boot lines cannot push it out.
 static STALE_CANARY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static STALE_ASKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Ask for the `record-stale` canary (the kernel, at boot, from the command line).
+/// Ask for the `record-stale` canary.
 pub fn set_stale_canary() {
     STALE_ASKED.store(true, core::sync::atomic::Ordering::Relaxed);
 }
@@ -82,8 +67,7 @@ pub fn arm_stale_canary() {
     }
 }
 
-/// [`azos_records::FLAG_CLOCK_UNCALIBRATED`] while [`azos_time::now`] is not
-/// running at `TIMER_FREQ` (x86_64, before `timer_probe`).
+/// [`azos_records::FLAG_CLOCK_UNCALIBRATED`] while [`azos_time::now`] is not running at `TIMER_FREQ` (x86_64, before `timer_probe`).
 #[inline]
 pub fn stamp_flags() -> u8 {
     if azos_time::calibrated() { 0 } else { azos_records::FLAG_CLOCK_UNCALIBRATED }

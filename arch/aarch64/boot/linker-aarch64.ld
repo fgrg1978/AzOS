@@ -145,7 +145,7 @@ SECTIONS
     {
         *(.text .text.*)
     } > RAM_VMA AT> RAM_LMA
-    /* Live-update patch pool (Kconfig LIVEPATCH_POOL_KIB, config/kernel/Kconfig.livepatch):
+    /* Live-update patch pool (Kconfig LIVEPATCH_POOL_KIB, kernel/src/boot/Kconfig.livepatch):
      * RX room inside the image's text range, so the W^X and no-exec-outside-
      * the-image checks (_text_start.._text_end) cover it. The size reaches
      * the linker as --defsym=__patch_pool_bytes (tools/build/kconfig_to_cargo.py
@@ -210,6 +210,7 @@ SECTIONS
         . = ALIGN(8);
         KEEP(*(.secure_boot_pubkey))
     } > RAM_VMA AT> RAM_LMA
+    .azos_image_id : { QUAD(0) QUAD(0) QUAD(0) QUAD(0) } > RAM_VMA AT> RAM_LMA
     /* Live-update site table (.azos_patch): 8-byte entries, the address of a
      * patchable function entry (the compiler's __patchable_function_entries,
      * LIVEPATCH_ENTRY_NOPS > 0) or of a hand-registered site. KEEP: nothing

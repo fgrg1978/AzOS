@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Kernel GS base is this CPU's [`PerCpu`]. The id is the first word: `mov %gs:0`.
-//! `swapgs` swaps it with `IA32_KERNEL_GS_BASE`. The entry decides from the saved CS, never from the current GS.
+//! The kernel GS base is this CPU's [`PerCpu`]. The id is the first word: `mov %gs:0`.
+//! `swapgs` exchanges it with `IA32_KERNEL_GS_BASE`. Entry code looks at the saved CS, never at the GS base currently loaded.
 
 pub mod features;
+
+pub mod guards;
 
 pub mod idle;
 
@@ -17,14 +19,14 @@ use crate::trap::gdt::{Tss, GDT_ENTRIES};
 
 #[repr(C, align(64))]
 pub struct PerCpu {
-    /// Offset 0: `mov %gs:0`.
+    /// At offset 0, so `mov %gs:0` reads it.
     pub cpu_id: u64,
-    /// So code holding only GS can form a pointer.
+    /// Address of this block, for code that has only GS.
     pub self_ptr: u64,
     pub kernel_rsp: u64,
     pub user_rsp: u64,
     pub fp_live: u64,
-    /// Keeps `gdt` 64-byte aligned. The live CR3 is `tlb::AZOS_HART_CR3`, not here.
+    /// Padding so `gdt` stays 64-byte aligned. The live CR3 is `tlb::AZOS_HART_CR3`, not a field here.
     pub _reserved: [u64; 3],
     pub gdt: [u64; GDT_ENTRIES],
     pub tss: Tss,
@@ -66,7 +68,7 @@ pub const IA32_LSTAR: u32 = 0xC000_0082;
 pub const IA32_FMASK: u32 = 0xC000_0084;
 pub const IA32_FS_BASE: u32 = 0xC000_0100;
 pub const IA32_KERNEL_GS_BASE: u32 = 0xC000_0102;
-/// `rdtscp` (ECX) and `rdpid`. A #GP without either instruction.
+/// Value `rdtscp` returns in ECX, and the value `rdpid` returns. With neither instruction, the MSR raises #GP.
 pub const IA32_TSC_AUX: u32 = 0xC000_0103;
 
 pub const EFER_SCE: u64 = 1 << 0;
@@ -81,13 +83,14 @@ pub const RFLAGS_AC: u64 = 1 << 18;
 /// Bit 1 of RFLAGS reads as 1.
 pub const RFLAGS_FIXED: u64 = 1 << 1;
 
-/// IF: entry stays masked. TF: a single-step cannot trap the first instruction. DF: C ABI. AC: ring 3 cannot open the SMAP window. NT/IOPL/RF stay out of ring 0.
+/// IF stays masked across entry. TF is cleared so a single-step cannot trap the first instruction. DF matches the C ABI.
+/// AC is cleared so ring 3 cannot open the SMAP window. NT, IOPL and RF stay out of ring 0.
 pub const SYSCALL_RFLAGS_MASK: u64 =
     RFLAGS_IF | RFLAGS_TF | RFLAGS_DF | RFLAGS_IOPL | RFLAGS_NT | RFLAGS_RF | RFLAGS_AC;
 
 pub const USER_RFLAGS_INIT: u64 = RFLAGS_IF | RFLAGS_FIXED;
 
-/// Bits 63:47 equal. `sysretq` to a non-canonical RIP faults in ring 0 on Intel with the user RSP already loaded (CVE-2012-0217).
+/// Bits 63:47 are equal. On Intel, `sysretq` to a non-canonical RIP faults in ring 0 after the user RSP is already loaded (CVE-2012-0217).
 pub const fn is_canonical_user(va: u64) -> bool {
     va < (1 << 47)
 }
@@ -127,7 +130,8 @@ pub fn set_percpu(id: usize) {
     wrmsr(IA32_GS_BASE, area as u64);
 }
 
-/// `lldt` null: with an LDT loaded, a DPL-3 FS/GS selector can name a base other than 0. FS and GS are not reloaded: a selector load resets their bases.
+/// `lldt` of a null selector. While an LDT is loaded, a DPL-3 FS or GS selector can name a base other than 0.
+/// FS and GS are not reloaded: loading a selector resets their bases.
 ///
 /// # Safety
 /// `gdt` must stay mapped and unchanged for as long as the CPU runs, and
@@ -160,7 +164,7 @@ pub unsafe fn load_gdt_and_tss(gdt: *const [u64; GDT_ENTRIES]) {
     }
 }
 
-/// `TR` again from `gdt`, with the descriptor's full limit. `ltr` refuses a busy descriptor, so the busy bit is cleared first.
+/// Reload `TR` from `gdt`, using the descriptor's full limit. `ltr` refuses a busy descriptor, so the busy bit is cleared first.
 ///
 /// # Safety
 /// `gdt` is the calling CPU's live GDT, loaded by [`load_gdt_and_tss`]; interrupts are off.
@@ -197,7 +201,7 @@ pub fn enable_syscall(entry: u64) {
     wrmsr(IA32_EFER, rdmsr(IA32_EFER) | EFER_SCE);
 }
 
-/// The low 12 bits. No NUMA node is stored above them.
+/// Only the low 12 bits are stored. No NUMA node sits above them.
 pub const fn tsc_aux_value(cpu: usize) -> u64 {
     cpu as u64
 }
@@ -229,7 +233,7 @@ pub fn read_cr2() -> u64 {
 }
 
 pub const IA32_GS_BASE: u32 = 0xC000_0101;
-/// Port 0xF4 on a real PC is not this.
+/// QEMU's debug-exit device. A real PC does not implement it at this port.
 pub const DEBUG_EXIT_PORT: u16 = 0xF4;
 
 #[cfg(target_arch = "x86_64")]
@@ -362,7 +366,7 @@ pub fn halt_forever() -> ! {
     }
 }
 
-/// An empty IDT, then an exception: the CPU cannot deliver it, nor the #DF that follows.
+/// Load an empty IDT and raise an exception. The CPU cannot deliver it, nor the #DF that follows.
 #[cfg(target_arch = "x86_64")]
 pub fn triple_fault() -> ! {
     let idtr = [0u16; 5];
@@ -385,7 +389,7 @@ pub fn user_selectors() -> u32 {
     fs as u32 | (gs as u32) << 16
 }
 
-/// Interrupts off: GS is loaded between two `swapgs`, so a null load clears the user's base, not the kernel's.
+/// Interrupts stay off. GS is loaded between two `swapgs`, so a null load clears the user's base, not the kernel's.
 #[cfg(target_arch = "x86_64")]
 #[cold]
 #[inline(never)]

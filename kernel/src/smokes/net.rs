@@ -4,43 +4,19 @@
 
 use crate::*;
 
-/// Boot-time DHCP smoke (opt-in via `--features dhcp-smoke`).
-///
-/// QEMU's user-mode backend runs a DHCP server on the gateway, so
-/// `-netdev user,...` is all the infrastructure this needs. Asserts we
-/// actually reach the Bound state and end up with a non-zero address in the
-/// 10.0.2.x pool SLIRP hands out — not merely that `dhcp_start()` returned.
-///
-/// Must run after [`install_net`]/`net_init()` (needs a live transport) and
-/// before the scheduler starts preempting (it busy-polls synchronously, not
-/// through a task).
-///
-/// Shared between both `kernel_main`s: the body is pure `crates/net/stack` API
-/// (`dhcp::dhcp_start`, `net_poll`, `net_set_ip`, `net_get_ip`/
-/// `net_get_gateway`), none of it RISC-V-specific — riscv64 had this
-/// inlined directly in its own body; aarch64 gets the identical scenario
-/// through the same call rather than a second copy.
-///
-/// `#[inline(always)]`: same codegen-preservation rule as `install_net`
-/// above, applied even though this only affects the opt-in `dhcp-smoke`
-/// build, not the default gate build.
+/// QEMU user-mode DHCP. After `install_net`, before preemption: it busy-polls, not as a task.
+/// Not RISC-V-specific.
 #[cfg(feature = "dhcp-smoke")]
 #[inline(always)]
 pub(crate) fn run_dhcp_smoke() {
-    // `dhcp_start` takes a `fn()` it calls once per receive attempt, and
-    // only polls once itself per iteration. Pre-scheduler there is nothing
-    // to yield TO, so the hook does the waiting instead: 200 attempts x 20k
-    // polls is ~1.7s per phase at this placement, which is ample for a
-    // server on the same host and still bounded.
+    // `dhcp_start` polls once per try, and nothing can be yielded to yet. 200 tries x 20k polls is about 1.7s here.
     fn dhcp_smoke_wait() {
         for _ in 0..20_000 { azos_net::net_poll(); }
     }
 
-    // Start from a deliberately wrong address so a PASS cannot be the
-    // CONFIG.INI value surviving untouched.
+    // Start from a wrong address so a pass cannot be CONFIG.INI left untouched.
     azos_net::net_set_ip([0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]);
-    // virtio-pci IRQ mode: the NIC's per-vector MSI counts around the
-    // exchange (RX is read only after an RX MSI there).
+    // virtio-pci IRQ mode reads RX only after an RX MSI. The counts bracket the exchange.
     azos_drv_virtio::virtio::net::print_msi_counts("before dhcp");
 
     if !azos_net::dhcp::dhcp_start(dhcp_smoke_wait) {
@@ -51,8 +27,7 @@ pub(crate) fn run_dhcp_smoke() {
         if ip == [0, 0, 0, 0] {
             kprintln!("[DHCPSMOKE] FAIL bound-but-no-address");
         } else if ip[0] != 10 || ip[1] != 0 || ip[2] != 2 {
-            // Not fatal in principle, but on QEMU user-mode it means we
-            // parsed something other than the lease we were offered.
+            // On QEMU user-mode, anything else is not the lease we were offered.
             kprintln!("[DHCPSMOKE] FAIL unexpected-subnet {}.{}.{}.{}",
                       ip[0], ip[1], ip[2], ip[3]);
         } else {
@@ -63,37 +38,20 @@ pub(crate) fn run_dhcp_smoke() {
     azos_drv_virtio::virtio::net::print_msi_counts("after dhcp");
 }
 
-/// DEV01.5's two-node TCP smoke over a QEMU `socket` link (opt-in via
-/// `--features net-smoke`): the client sends a 256-byte pattern, the server
-/// echoes it and the client compares every byte, with one verdict line,
-/// `[NETSMOKE] PASS` or `[NETSMOKE] FAIL <reason>`. Its call site, in the
-/// network bring-up, says why it runs there. Inlined, as every boot phase
-/// (see `boot`'s module doc).
+/// Two-node TCP echo over a QEMU `socket` link (feature `net-smoke`).
 #[cfg(feature = "net-smoke")]
 #[inline(always)]
 pub(crate) fn net_pair_smoke() {
     const PORT:     u16   = 9100;
     const LEN:      usize = 256;
     const SERVER:   [u8; 4] = [10, 0, 0, 1];
-    /// Patience budget, in POLLS — not in seconds. MUST be recomputed
-    /// whenever this block moves, because the poll rate here varies by two
-    /// orders of magnitude: after `sched::start()` the polling context is
-    /// starved to ~20k polls/s, while here — before the scheduler preempts
-    /// — it runs at ~2.4M/s. The previous 600_000 was sized for the starved
-    /// regime (~30 s) and silently became ~0.25 s when the block moved, so
-    /// the server gave up before a loaded machine could boot its peer.
-    /// ~100M ≈ 40 s at the current placement.
+    /// Polls, not seconds. Recompute if this block moves. About 2.4M polls/s before the scheduler preempts, about 20k/s after `sched::start()`. 100M is about 40s.
     const POLLS:    u32   = 100_000_000;
 
-    /// Deterministic, position-dependent and non-repeating within a
-    /// byte: a length error, a duplicated segment or a reordered one
-    /// all change the bytes, unlike a constant fill.
+    /// Position-dependent, so a short, duplicated, or reordered segment changes the bytes.
     fn pat(i: usize) -> u8 { (i as u8).wrapping_mul(31).wrapping_add(7) }
 
-    /// One line per side stating what the handshake negotiated, asserted
-    /// by `tools/gate/net_pair_smoke.sh`. A 256-byte round trip passes whether
-    /// or not Window Scale, SACK-Permitted, Timestamps and ECN were agreed, so
-    /// without this line the negotiation has no QEMU coverage at all.
+    /// Negotiated options. The byte check ignores them. `tools/gate/net_pair_smoke.sh` asserts this line.
     fn report_opts(fd: i32) {
         match azos_net::socket_tcp_conn(fd) {
             Some(h) => {
@@ -132,7 +90,6 @@ pub(crate) fn net_pair_smoke() {
                 kprintln!("[NETSMOKE] FAIL no-client");
             } else {
                 report_opts(cfd);
-                // Echo until we have bounced LEN bytes back.
                 let mut buf  = [0u8; LEN];
                 let mut seen = 0usize;
                 for _ in 0..POLLS {
@@ -156,14 +113,9 @@ pub(crate) fn net_pair_smoke() {
     } else {
         let fd = azos_net::socket_create(azos_abi::net::SocketKind::TCP4);
         let a = azos_net::SockAddr::v4(SERVER, PORT);
-        // Resolve ARP first. `tcp::connect` does no address resolution:
-        // on a cache miss the SYN is simply dropped and never retried,
-        // so connecting cold would hang in SynSent forever. Pinging
-        // until it succeeds both primes the cache and gives the peer
-        // time to finish booting — and exercises ARP + ICMP on the way.
+        // `tcp::connect` does no resolution. A cache miss drops the SYN and never retries, so ping until ARP hits and the peer has booted.
         let mut arp_ok = false;
-        // Same rate caveat as POLLS: 3000 x 20k is ~25 s at this
-        // placement, where the old 300 x 1k was ~0.12 s.
+        // 3000 x 20k polls is about 25s at this placement.
         for _ in 0..3_000 {
             if azos_net::net_ping(SERVER) == 0 { arp_ok = true; break; }
             for _ in 0..20_000 { azos_net::net_poll(); }
@@ -172,17 +124,14 @@ pub(crate) fn net_pair_smoke() {
         if !arp_ok {
             kprintln!("[NETSMOKE] FAIL arp");
         } else if azos_net::socket_connect(fd, &a, 40000) < 0 {
-            // Only reports failure to *start* connecting (no free slot);
-            // the handshake itself completes asynchronously below.
+            // This only fails to start the connect (no free slot). The handshake finishes below.
             kprintln!("[NETSMOKE] FAIL connect-start");
         } else {
             let mut tx = [0u8; LEN];
             for i in 0..LEN { tx[i] = pat(i); }
-            // `socket_send` refuses until the connection is established,
-            // so retrying it while polling is how we wait out the
-            // three-way handshake without a state-query API.
+            // `socket_send` refuses until the connection is up, so this retry waits out the handshake.
             let mut sent = false;
-            // Also a poll count, also rate-dependent — see POLLS.
+            // Poll count. Same rate dependence as `POLLS`.
             for _ in 0..20_000_000 {
                 azos_net::net_poll();
                 if azos_net::socket_send(fd, &tx) >= 0 { sent = true; break; }

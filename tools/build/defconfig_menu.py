@@ -19,10 +19,12 @@ tools/build/gen_defconfigs.py:
     (config/axes/Kconfig.hwclass), read from Kconfig, not listed here;
   * the build is dev and the image is the QEMU one, so `make build && make
     qemu` boots it; +gui is added when the preset's USE is the desktop;
-  * the Linux personality is on in a dev image, as +linux-dev has it: without the
-    gate's pins (+linux), so BusyBox and, on x86_64, the ring-3 runtime that
-    hosts it take their Kconfig defaults, which are on; not for microvm, a
-    guest that runs native services only (NO_LINUX_PRESETS).
+  * the Linux personality is on only where Kconfig's USERLAND default is both
+    (config/axes/Kconfig.personality: desktop and server), as +linux-dev has
+    it: without the gate's pins (+linux), so BusyBox and, on x86_64, the
+    ring-3 runtime that hosts it take their Kconfig defaults, which are on.
+    Every other preset is an appliance: the native userland, nothing Linux,
+    no BusyBox, and nothing on the image a small board cannot hold.
 
 --after NAME prints what was chosen and what to run next; it marks the choice
 green when tools/gate/preset_boot_green.tsv names a green boot row for the
@@ -30,7 +32,7 @@ green when tools/gate/preset_boot_green.tsv names a green boot row for the
 the gate's preset boot rows (tools/gate/ci_check.sh), which run the green cells
 and skip the experimental ones. A green line names its gate row,
 `preset boot: PRESET ISA` (row_key), which the self-test finds in
-tools/gate/gate_rows.tsv.
+tools/gate/rows/*.tsv.
 """
 
 import os
@@ -44,12 +46,10 @@ import azos_tools  # noqa: E402
 REPO = azos_tools.ROOT
 PRESETS_DIR = os.path.join(REPO, "config", "fragments", "presets")
 GREEN_FILE = os.path.join(REPO, "tools/gate/preset_boot_green.tsv")
-ROWS_FILE = os.path.join(REPO, "tools/gate/gate_rows.tsv")
 ISAS = ("riscv64", "aarch64", "x86_64")
 HOST_ISA = {"arm64": "aarch64", "aarch64": "aarch64", "x86_64": "x86_64", "amd64": "x86_64", "riscv64": "riscv64"}
 DEFAULT_PRESET = "generic"
 OVERLAYS_BY_PRESET = {"desktop": ("gui",)}  # the preset whose USE gets the compositor's inputs
-NO_LINUX_PRESETS = ("microvm",)  # a guest that runs native services only
 STATUSES = ("green", "experimental")
 
 
@@ -110,9 +110,13 @@ def row_key(preset, isa):
     return f"preset boot: {preset} {isa}"
 
 
-def evidence_problems(green, rows_path=ROWS_FILE):
+def evidence_problems(green, rows_path=None):
     """Each green cell's evidence names its gate row, and the gate has that row."""
-    keys = {l.split("\t")[0] for l in open(rows_path, encoding="utf-8").read().splitlines()}
+    if rows_path is None:
+        import gate_rows
+        keys = gate_rows.read_manifest().keys()
+    else:
+        keys = {l.split("\t")[0] for l in open(rows_path, encoding="utf-8").read().splitlines()}
     out = []
     for (p, i), (status, evidence) in sorted(green.items()):
         if status != "green":
@@ -120,12 +124,16 @@ def evidence_problems(green, rows_path=ROWS_FILE):
         if row_key(p, i) not in evidence:
             out.append(f"{p} on {i} is green but its evidence does not name the row {row_key(p, i)!r}")
         if row_key(p, i) not in keys:
-            out.append(f"{p} on {i} is green but gate_rows.tsv has no row {row_key(p, i)!r}")
+            out.append(f"{p} on {i} is green but the gate manifest has no row {row_key(p, i)!r}")
     return out
 
 
-def hwclass_of(preset):
-    """The HWCLASS Kconfig defaults to under `preset` (config/axes/Kconfig.hwclass)."""
+def preset_facts(preset):
+    """(hardware class, Linux userland) Kconfig defaults to under `preset`.
+
+    The class is the HWCLASS (config/axes/Kconfig.hwclass); the Linux userland is
+    whether the USERLAND choice defaults to both (config/axes/Kconfig.personality).
+    """
     import kconfiglib
     old = os.getcwd()
     os.chdir(REPO)
@@ -134,15 +142,16 @@ def hwclass_of(preset):
         k.syms["PRESET_" + preset.upper()].set_value(2)
         chosen = [s.name[len("HWCLASS_"):].lower() for s in k.syms.values()
                   if s.name.startswith("HWCLASS_") and s.str_value == "y"]
+        linux = k.syms["USERLAND_BOTH"].str_value == "y"
     finally:
         os.chdir(old)
     if len(chosen) != 1:
         raise Refused(f"preset {preset}: Kconfig selects {len(chosen)} hardware classes ({chosen})")
-    return chosen[0]
+    return chosen[0], linux
 
 
-def defconfig_name(preset, isa, hwclass):
-    overlays = ("qemu",) + OVERLAYS_BY_PRESET.get(preset, ()) + (() if preset in NO_LINUX_PRESETS else ("linux-dev",))
+def defconfig_name(preset, isa, hwclass, linux):
+    overlays = ("qemu",) + OVERLAYS_BY_PRESET.get(preset, ()) + (("linux-dev",) if linux else ())
     return f"{preset}-{hwclass}-{isa}-dev+" + "+".join(overlays)
 
 
@@ -192,7 +201,8 @@ def after(name):
     parts = name.split("-")
     preset, hwclass, isa = parts[0], parts[1], parts[2]
     status, evidence = read_green()[(preset, isa)]
-    print(f"Chosen: {preset} on {isa} (hardware class {hwclass}, dev build, QEMU image, Linux personality with BusyBox"
+    print(f"Chosen: {preset} on {isa} (hardware class {hwclass}, dev build, QEMU image, "
+          f"{'Linux personality with BusyBox' if '+linux-dev' in name else 'native userland'}"
           f"{', GUI inputs' if '+gui' in name else ''}).")
     if status == "green":
         print(f"Boot row: green ({evidence}).")
@@ -206,6 +216,7 @@ def self_test():
     gen_defconfigs on all presets x ISAs."""
     import tempfile
     import gen_defconfigs
+    import kconfig_dropped
     fails = []
 
     def refused(text, why):
@@ -254,9 +265,9 @@ def self_test():
     os.chdir(REPO)
     k = kconfiglib.Kconfig("Kconfig", warn_to_stderr=False)
     for p in presets():
-        hw = hwclass_of(p)
+        hw, linux = preset_facts(p)
         for isa in ISAS:
-            name = defconfig_name(p, isa, hw)
+            name = defconfig_name(p, isa, hw, linux)
             try:
                 text = gen_defconfigs.assemble(name)
             except gen_defconfigs.Refused as e:
@@ -271,16 +282,16 @@ def self_test():
                 os.unlink(t.name)
             for w in k.warnings[warned:]:
                 fails.append(f"{name}: Kconfig drops an assignment: {w.strip()}")
-            linux = p not in NO_LINUX_PRESETS
+            for sym, dep in kconfig_dropped.dropped(k):
+                fails.append(f"{name}: CONFIG_{sym}=y is refused (depends on {dep}), which `make defconfig` stops on")
             for sym in (f"PRESET_{p.upper()}", f"HWCLASS_{hw.upper()}", f"ARCH_{isa.upper()}",
                         "BUILD_TYPE_DEV") + (("PERSONALITY_LINUX", "USERSPACE_GPL") if linux else ()):
                 if k.syms[sym].str_value != "y":
                     fails.append(f"{name}: expands without {sym}")
             if not linux and k.syms["PERSONALITY_LINUX"].str_value != "n":
                 fails.append(f"{name}: a preset without the Linux personality expands with PERSONALITY_LINUX")
-            unhosted = isa == "x86_64" and hw == "embedded"   # no ring-3 runtime there, so no BusyBox
-            for sym in ("BUSYBOX",) + (("PERSONALITY_LINUX_RUNTIME",) if isa == "x86_64" else ()):
-                want = "n" if unhosted or not linux else "y"
+            for sym in ("BUSYBOX", "USERSPACE_GPL", "RELIBC") + (("PERSONALITY_LINUX_RUNTIME",) if isa == "x86_64" else ()):
+                want = "y" if linux else "n"
                 if k.syms[sym].str_value != want:
                     fails.append(f"{name}: {sym} is {k.syms[sym].str_value}, want {want}")
             if (k.syms["INPUTD"].str_value == "y") != (p in OVERLAYS_BY_PRESET):
@@ -315,7 +326,7 @@ def main(argv):
             after(after_name)
             return 0
         arch, preset = choose(arch, preset, sys.stdin.isatty())
-        print(defconfig_name(preset, arch, hwclass_of(preset)))
+        print(defconfig_name(preset, arch, *preset_facts(preset)))
         return 0
     except Refused as e:
         print("make defconfig:", e, file=sys.stderr)

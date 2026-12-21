@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# tools/lint/mmio_accessors.py: the raw volatile accesses of the tree, per file:
+# <count><TAB><file><TAB><what they touch>. Edited by hand: memory, or a device
+# register the ISA crate or the EL2 monitor reaches itself; a driver's register
+# goes through azos_drvkit::Mmio instead.
+6	crates/core/mm/src/cow.rs	page table entries
+1	crates/core/mm/src/image_frames.rs	a page table entry
+4	crates/core/mm/src/kasan.rs	the sanitiser's statics
+2	crates/core/mm/src/pager_fault.rs	page table entries
+1	crates/core/mm/src/pt.rs	a page table entry (the funnel)
+2	crates/core/mm/src/slab.rs	per-CPU cache counts, in RAM
+8	crates/core/mm/src/text_poke.rs	page table entries and kernel text
+12	crates/core/mm/src/uaccess.rs	user pages
+10	crates/core/mm/src/vmm.rs	page table entries and user pages
+20	crates/core/mm/src/vmm_boot.rs	page table entries and user pages
+14	crates/core/mm/src/vmm_fault.rs	page table entries and user pages
+16	crates/core/mm/src/vmm_user.rs	page table entries and user pages
+31	crates/core/mm/src/vmm_walk.rs	page table entries and user pages
+3	kernel/src/boot/stacks.rs	stack paint and magic words
+2	userspace/tests/mempress/src/main.rs	test pages

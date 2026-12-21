@@ -1,16 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests for the `metrics/` subtree of the introspection tree
-//! (`kernel/src/boot/inspect_metrics.rs`, its plain-Rust half, included by
-//! path) and for the text `toolbox inspect` prints from it
-//! (`userspace/services/toolbox/src/metrics_view.rs`) and `why woke` prints
-//! from `metrics/wake` (`userspace/services/why/src/woke.rs`).
-//!
-//! What the kernel half reads (the subsystems' counters) is not here; the
-//! shape of the subtree, what a refresh publishes, the monotonicity of the
-//! counters and the consistency under concurrent readers are.
+//! Host tests for the `metrics/` subtree and for the text `toolbox inspect` and `why woke` print.
+//! The subsystems' counters are not here. These pin the shape, what a refresh publishes, monotonicity, and concurrent readers.
 
-#![allow(dead_code)]
+#![expect(dead_code, reason = "the fixture links kernel publishing and reader code without their entry points")]
 
 #[path = "../../../../kernel/src/boot/inspect_metrics.rs"]
 pub(crate) mod km;
@@ -27,8 +20,7 @@ use azos_inspect_lib::Inspector;
 use km::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 
-/// The decision rules the fixture publishes: every rule of the real table,
-/// so a rule added to `azos_decision::Rule` is a by-rule node here too.
+/// Every rule of the real table, so a rule added to `azos_decision::Rule` is a by-rule node here too.
 fn rule_count() -> usize {
     azos_decision::RULES.len()
 }
@@ -38,8 +30,7 @@ fn rule_name(i: usize) -> &'static str {
     azos_decision::RULES.get(i).map_or("?", |r| r.name)
 }
 
-/// The sites of bounded sleeps the fixture publishes (the kernel's are
-/// `azos_sync::waitstat::Site::ALL`; the node names are the only contract).
+/// Bounded-sleep sites the fixture publishes. The kernel's are `azos_sync::waitstat::Site::ALL`; the node names are the only contract.
 const SITE_NAMES: [&str; 9] = [
     "block_done", "block_space", "fat_sector", "fat_writeback", "claim", "dev_queue", "ads1115", "pager_store", "pager_swap",
 ];
@@ -52,8 +43,7 @@ fn words(pages: usize) -> Vec<AtomicU64> {
     (0..pages * 512).map(|_| AtomicU64::new(0)).collect()
 }
 
-/// The sources of a wake the fixture names: the kernel's are
-/// `azos_sched::wake_log::Src::ALL`; the list in `wake/sources` is the contract.
+/// Wake sources the fixture names. The kernel's are `azos_sched::wake_log::Src::ALL`; the list in `wake/sources` is the contract.
 const WAKE_SOURCE_NAMES: [&str; 4] = ["timer", "irq", "ipc_call", "reap"];
 /// Slots of the wake ring the fixture publishes (Kconfig `WAKE_RING_ENTRIES`'s default).
 const WAKE_SLOTS: usize = 32;
@@ -89,7 +79,7 @@ fn build(w: &Writer<'_>, shape: Shape) -> (Result<(), Error>, Option<Metrics>) {
     (r, m)
 }
 
-/// The nodes (directories included) `shape` adds, below the root.
+/// Nodes `shape` adds below the root, directories included.
 fn expected_nodes(s: &Shape) -> usize {
     let mut n = 1; // metrics
     if s.trace {
@@ -140,8 +130,6 @@ fn val(r: &Reader<'_>, path: &str) -> Option<u64> {
         _ => None,
     }
 }
-
-// ── layout ─────────────────────────────────────────────────────────────────
 
 #[test]
 fn the_subtree_has_the_pinned_layout() {
@@ -210,7 +198,6 @@ fn the_subtree_has_the_pinned_layout() {
         Value::Str(t) => assert_eq!(t.as_str(), "timer irq ipc_call reap"),
         _ => panic!("sources is not a string"),
     }
-    // Every node is a counter or gauge the walk finds once, and only those.
     let mut n = 0;
     rd.walk(&mut |_, _| n += 1).unwrap();
     assert_eq!(n - 1, expected_nodes(&shape), "nodes below the root");
@@ -222,11 +209,10 @@ fn the_subtree_has_the_pinned_layout() {
     assert!(all.iter().all(|p| p.starts_with("metrics/")));
 }
 
-/// **Every Domain's decision counts are in the admin region only:** the
-/// public tree the kernel builds has no `metrics/decisions`, and the admin
-/// region's (`DecisionIds`) holds the counts, the newest record id among them,
-/// for a reader of that region. **Canary** `decision-metrics-public-canary`:
-/// the public tree carries them.
+/// Every Domain's decision counts are in the admin region only: the public tree has no
+/// `metrics/decisions`, and the admin region's (`DecisionIds`) holds the counts, the newest
+/// record id among them, for a reader of that region.
+/// **Canary** `decision-metrics-public-canary`: the public tree carries them.
 #[test]
 fn public_tree_has_no_decisions() {
     let v = words(12);
@@ -317,12 +303,8 @@ fn every_rule_name_fits_a_node_name() {
 
 #[test]
 fn the_subtree_fits_the_default_region_next_to_the_base_tree() {
-    // INSPECT_PUBLIC_PAGES defaults to 24 (config/kernel/Kconfig.trace; 12
-    // when this test was written, which 16 CPUs and the 75 rules of the table
-    // now overflow by a few nodes). The base tree is about 40 nodes plus two
-    // per CPU (kernel/src/boot/inspect.rs); stand-ins for it come first; the
-    // by-rule nodes are the whole decision table's, as in the kernel, and the
-    // wake ring is the default's.
+    // INSPECT_PUBLIC_PAGES defaults to 24 (crates/core/trace/Kconfig.trace). The base tree is about 40 nodes plus two per CPU; stand-ins for it come first.
+    // By-rule nodes are the whole decision table's, as in the kernel, and the wake ring is the default's.
     for cpus in [1, 4, 8, 16] {
         let v = words(24);
         let w = Writer::init(Region::from_atomics(&v), Class::Public).unwrap();
@@ -342,8 +324,6 @@ fn the_subtree_fits_the_default_region_next_to_the_base_tree() {
     let rd = Reader::open(Region::from_atomics(&v), Class::Public).unwrap();
     assert!(rd.lookup("metrics/sched").unwrap().is_some() || rd.lookup("metrics").unwrap().is_some());
 }
-
-// ── publishing ─────────────────────────────────────────────────────────────
 
 fn snap(k: u64) -> Snapshot {
     let mut s = Snapshot::ZERO;
@@ -444,8 +424,6 @@ fn values_of_a_part_that_is_off_are_not_written() {
     assert_eq!(val(&rd, "metrics/sched/switches_preempted"), Some(10));
 }
 
-// ── counters never decrease ────────────────────────────────────────────────
-
 #[test]
 fn a_32_bit_counter_widens_across_a_wrap() {
     let mut w = Widen::<2>::new();
@@ -489,13 +467,11 @@ fn rules_are_counted_once_each_across_refreshes() {
     let ring = 8;
     let log: Vec<u8> = vec![3, 3, 0, 1, 3, 40]; // record seq = index + 1; 40 is no rule
     let mut t = RuleTally::new();
-    // First refresh sees 4 records.
     t.walk(4, ring, 35, |s| log.get(s as usize - 1).copied());
     assert_eq!((t.counts[3], t.counts[0], t.counts[1]), (2, 1, 1));
     // Second sees all 6; the first four are not counted again.
     t.walk(6, ring, 35, |s| log.get(s as usize - 1).copied());
     assert_eq!((t.counts[3], t.counts[0], t.counts[1], t.unknown, t.lost), (3, 1, 1, 1, 0));
-    // Nothing new: nothing changes.
     t.walk(6, ring, 35, |s| log.get(s as usize - 1).copied());
     assert_eq!((t.counts[3], t.unknown), (3, 1));
 }
@@ -539,8 +515,7 @@ fn counters_in_the_tree_never_decrease_over_many_refreshes() {
     let counters: Vec<String> = paths(&rd)
         .into_iter()
         .filter(|p| !p.contains("/opp") && !p.contains("/eth") && !p.contains("/zones/") && !p.contains("/zpool/"))
-        // The ring's slots are histograms, the newest wakes and not counters; the
-        // source names are a string.
+        // The ring's slots are histograms of the newest wakes, not counters; `metrics/wake/sources` is a string.
         .filter(|p| !p.starts_with("metrics/wake/r") && p != "metrics/wake/sources")
         .collect();
     assert!(counters.len() > 60);
@@ -632,8 +607,6 @@ fn readers_follow_a_writer_publishing_in_a_loop() {
     let rd = Reader::open(Region::from_atomics(&v), Class::Public).unwrap();
     assert_eq!(val(&rd, "metrics/sched/switches_voluntary"), Some(7 * 20_000));
 }
-
-// ── what toolbox prints ────────────────────────────────────────────────────
 
 fn published() -> Vec<AtomicU64> {
     let v = words(12);
@@ -763,16 +736,13 @@ fn flat_prints_every_kind() {
     assert_eq!(s, "a = -3\nb = legacy\nc = 1,2,3\n");
 }
 
-// ── kernel entries per Domain ──────────────────────────────────────────────
-
 /// A fake Domain table: slot -> (key, entries by case).
 fn table(rows: &[(usize, u32, [u64; 3])]) -> impl Fn(usize) -> Option<(u32, [u64; 3])> + '_ {
     move |slot| rows.iter().find(|r| r.0 == slot).map(|r| (r.1, r.2))
 }
 
-/// **A Domain that has entered the kernel is shown, by case, under the key
-/// that names it; a Domain that never has is not shown at all.** The numbers
-/// are read back through the tree, where a reader finds them.
+/// A Domain that has entered the kernel is shown, by case, under the key that names it.
+/// One that never has is not shown. The numbers are read back through the tree.
 #[test]
 fn the_entries_of_a_domain_are_published_by_case() {
     let v = words(12);
@@ -796,8 +766,6 @@ fn the_entries_of_a_domain_are_published_by_case() {
     assert_eq!(val(&rd, "metrics/syscalls/unshown"), Some(0));
 }
 
-/// **A group keeps its Domain while it lives, follows the table when the Domain
-/// ends, and the Domains past the groups are counted, not lost.**
 #[test]
 fn a_group_keeps_its_domain_frees_with_it_and_overflow_is_counted() {
     let mut g = DomainGroups::new();
@@ -823,8 +791,8 @@ fn a_group_keeps_its_domain_frees_with_it_and_overflow_is_counted() {
     assert_eq!(unshown, 2);
 }
 
-/// A slot taken again by another Domain: its group shows the new key and the
-/// new Domain's entries, which start from zero. The group is a gauge.
+/// A slot taken again by another Domain shows the new key and that Domain's entries, from zero.
+/// The group is a gauge.
 #[test]
 fn a_slot_taken_by_another_domain_restarts_its_group() {
     let mut g = DomainGroups::new();
@@ -840,9 +808,8 @@ fn ledger(rows: &[(usize, u32, u64)]) -> impl Fn(usize) -> Option<(u32, [u64; 1]
     move |slot| rows.iter().find(|r| r.0 == slot).map(|r| (r.1, [r.2]))
 }
 
-/// **The bytes written for a Domain are published under the key that names it,
-/// next to the device total and the part no live Domain owns; a Domain that
-/// never wrote is not shown.** Read back through the tree.
+/// Bytes written for a Domain are published under the key that names it, next to the device total
+/// and the part no live Domain owns. A Domain that never wrote is not shown.
 #[test]
 fn the_bytes_written_for_a_domain_are_published_with_the_totals() {
     let v = words(12);
@@ -870,8 +837,6 @@ fn the_bytes_written_for_a_domain_are_published_with_the_totals() {
     assert_eq!(val(&rd, "metrics/syscalls/d0/domain"), Some(0));
 }
 
-/// The ledger's groups overflow like the entries': the Domains past them are
-/// counted in `storage/unshown`.
 #[test]
 fn the_ledger_counts_the_domains_past_its_groups() {
     let mut g = DomainGroups::new();
@@ -881,8 +846,6 @@ fn the_ledger_counts_the_domains_past_its_groups() {
     assert_eq!(unshown, 2);
     assert_eq!(groups[0], [0x10001, 512]);
 }
-
-// ── the wake attribution ───────────────────────────────────────────────────
 
 #[test]
 fn the_source_names_are_joined_by_spaces_and_cut_at_a_whole_name() {
@@ -942,8 +905,7 @@ fn wake(seq: u64, at_us: u64, src: u8, line: u32, waker: u32, tid: u32, domain: 
     WakeEntry { seq, at_us, src, line, waker, tid, domain, cpu, from_cpu }
 }
 
-/// The two regions of a kernel that logged `entries` (the newest first): the
-/// public one, and the admin one when `admin`, as `inspect.rs` publishes them.
+/// The public region, and the admin one when `admin`, of a kernel that logged `entries` (the newest first), as `inspect.rs` publishes them.
 fn regions(entries: &[WakeEntry], total: u64, now_us: u64, admin: bool) -> (Vec<AtomicU64>, Option<Vec<AtomicU64>>) {
     let v = words(12);
     let w = Writer::init(Region::from_atomics(&v), Class::Public).unwrap();
@@ -974,7 +936,6 @@ fn regions(entries: &[WakeEntry], total: u64, now_us: u64, admin: bool) -> (Vec<
     (v, a)
 }
 
-/// `why woke`'s report over `regions`.
 fn woke_view(entries: &[WakeEntry], total: u64, now_us: u64, want: usize, admin: bool) -> Result<woke::Report, woke::ReadError> {
     let (v, a) = regions(entries, total, now_us, admin);
     let mut view = Inspector::new(Region::from_atomics(&v), a.as_ref().map(|a| Region::from_atomics(a))).unwrap();
@@ -993,9 +954,8 @@ fn render(r: &woke::Report) -> String {
     out
 }
 
-/// Wakes of three Domains (a program's own, another's and a kernel task's), by
-/// sources that name a waker and by those that do not, every task ID a number
-/// that no other field holds.
+/// Wakes of three Domains (a program's own, another's, and a kernel task's), by sources that name a waker and by those that do not.
+/// Every task ID is a number no other field holds.
 fn wakes_of_three_domains() -> Vec<WakeEntry> {
     const SRC_IRQ: u8 = 1;
     const SRC_IPC: u8 = 2;
@@ -1031,6 +991,33 @@ fn why_woke_prints_each_wake_with_its_source_target_and_age() {
 }
 
 #[test]
+fn why_woke_retries_rows_shifted_during_a_read() {
+    use azos_inspect_lib::{Source, Value};
+
+    let rows = wakes_of_three_domains();
+    let (old, _) = regions(&rows[1..], 41, 10_000_000, false);
+    let (new, _) = regions(&rows, 42, 10_001_000, false);
+    let mut old = Inspector::new(Region::from_atomics(&old), None).unwrap();
+    let mut new = Inspector::new(Region::from_atomics(&new), None).unwrap();
+    let mut shifted = false;
+    let mut report = woke::Report::new();
+    woke::read_with(|path| {
+        if shifted {
+            // Also model publication before the refresh's change in total is visible.
+            if path == "metrics/wake/total" {
+                return Ok(Some((Source::Public, Value::U64(41))));
+            }
+            return new.read(path);
+        }
+        let result = old.read(path);
+        shifted = path == "metrics/wake/r0";
+        result
+    }, 3, &mut report).unwrap();
+    assert_eq!(report.now_us, 10_001_000);
+    assert_eq!(report.rows[..report.n].iter().map(|row| row.seq).collect::<Vec<_>>(), [41, 40, 39]);
+}
+
+#[test]
 fn why_woke_reads_the_admin_view_when_it_holds_the_log() {
     let rows = wakes_of_three_domains();
     let r = woke_view(&rows, 42, 10_000_000, 16, true).unwrap();
@@ -1050,8 +1037,6 @@ fn why_woke_reads_the_admin_view_when_it_holds_the_log() {
     assert_eq!(r.groups[0].domain, 0x0001_0002);
 }
 
-/// An admin region the view holds but the log is not in (the tree was cut) is
-/// the public view, and says so.
 #[test]
 fn an_admin_region_without_the_log_is_the_public_view() {
     let (v, _) = regions(&wakes_of_three_domains(), 42, 10_000_000, false);
@@ -1069,11 +1054,10 @@ fn region_words(v: &[AtomicU64]) -> Vec<u64> {
     v.iter().map(|w| w.load(Relaxed)).collect()
 }
 
-/// A program without the admin right sees no task of
-/// another Domain, at the source. The public region is one for every reader, so
-/// the test is on its words: the same wakes with other task IDs publish the same
-/// region, no word of it is a task ID, and a reader of it (`why woke`) has none.
-/// The admin region carries them all.
+/// A program without the admin right sees no task of another Domain, at the source.
+/// The public region is one for every reader, so the test is on its words: the same wakes with
+/// other task IDs publish the same region, no word of it is a task ID, and a reader of it
+/// (`why woke`) has none. The admin region carries them all.
 #[test]
 fn a_public_reader_never_sees_a_task_id() {
     let wakes = wakes_of_three_domains();
@@ -1168,7 +1152,7 @@ fn a_source_the_kernel_did_not_list_prints_a_question_mark() {
 }
 
 #[test]
-fn why_woke_on_a_kernel_without_the_ring_says_it_is_off() {
+fn why_woke_reports_ring_off() {
     let v = words(12);
     let w = Writer::init(Region::from_atomics(&v), Class::Public).unwrap();
     let (r, _m) = build(&w, Shape { wake: 0, wake_sources: 0, ..full(2) });

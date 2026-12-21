@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The build scripts of `azos_limits` and its group crates: the configuration
-//! resolved by `tools/build/limits_split.py`. A group crate watches only
-//! `<config>.limits/<group>.config` when the build wrote it; without it core holds everything.
+//! Build-script helpers for `azos_limits` and the group crates.
+//! `tools/build/limits_split.py` resolves the configuration. A group crate
+//! watches `<config>.limits/<group>.config` only when the build wrote that
+//! file. With no split, core holds every constant.
 
 use crate::{emit_consts, parse_config, parse_config_text, ConfigMap};
 use std::env;
@@ -11,14 +12,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// `KCONFIG_CONFIG`, else `<root>/.config`, read at run time: cargo reuses a
-/// build-script binary another checkout compiled into a shared target dir.
+/// `KCONFIG_CONFIG` if it is set, otherwise `<root>/.config`.
+/// Read at run time. Cargo reuses a build-script binary that another checkout
+/// compiled into a shared target dir.
 pub fn config_path(root: &Path) -> PathBuf {
     println!("cargo:rerun-if-env-changed=KCONFIG_CONFIG");
     env::var_os("KCONFIG_CONFIG").map(PathBuf::from).unwrap_or_else(|| root.join(".config"))
 }
 
-/// The directory of per-group files beside `config`.
+/// Per-group files live in `<config>.limits`.
 pub fn split_dir(config: &Path) -> PathBuf {
     let mut s = config.as_os_str().to_owned();
     s.push(".limits");
@@ -35,7 +37,7 @@ fn splitter(root: &Path, args: &[&OsStr]) -> std::process::Output {
         .unwrap_or_else(|e| panic!("azos_limits: cannot run python3 {}: {e}", script.display()))
 }
 
-/// limits_split.py's resolved lines; its `# rerun-if-changed:` lines become cargo's.
+/// Text from limits_split.py. `# rerun-if-changed:` lines become cargo directives.
 fn resolved(root: &Path, args: &[&OsStr]) -> ConfigMap {
     let out = splitter(root, args);
     if !out.status.success() {
@@ -55,13 +57,14 @@ fn resolved(root: &Path, args: &[&OsStr]) -> ConfigMap {
     parse_config_text(&body).unwrap_or_else(|e| panic!("azos_limits: limits_split.py output: {e}"))
 }
 
-/// The whole configuration with the symbols it leaves out filled in.
+/// Whole configuration. Symbols the file left out are filled in.
 pub fn resolve(root: &Path, config: &Path) -> ConfigMap {
     println!("cargo:rerun-if-changed={}", config.display());
     resolved(root, &[OsStr::new("resolve"), config.as_os_str()])
 }
 
-/// One group of the configuration, filled in as [`resolve`] does (without a split: all of it in core).
+/// One group, filled in the same way as [`resolve`].
+/// With no split, core holds every constant.
 pub fn group(root: &Path, config: &Path, name: &str) -> ConfigMap {
     let dir = split_dir(config);
     if dir.is_dir() {
@@ -77,8 +80,21 @@ pub fn group(root: &Path, config: &Path, name: &str) -> ConfigMap {
     resolved(root, &[OsStr::new("resolve"), config.as_os_str(), OsStr::new(name)])
 }
 
-/// Fails the build when the per-group files do not match `config`, after
-/// rewriting them: the group crates of this build read the old ones.
+/// `cfg(limits_split)` for a crate that re-exports two group crates.
+/// Without the per-group files, each one only has core's constants, so the
+/// second re-export adds nothing.
+pub fn emit_split_cfg(root_rel: &str) {
+    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
+    let config = config_path(&manifest.join(root_rel));
+    println!("cargo:rerun-if-changed={}", config.display());
+    println!("cargo:rustc-check-cfg=cfg(limits_split)");
+    if split_dir(&config).is_dir() {
+        println!("cargo:rustc-cfg=limits_split");
+    }
+}
+
+/// Fail the build when the per-group files disagree with `config`.
+/// The checker rewrites them, but this build's group crates already read the old copies.
 pub fn check_split(root: &Path, config: &Path) {
     if !split_dir(config).is_dir() {
         return;
@@ -89,8 +105,9 @@ pub fn check_split(root: &Path, config: &Path) {
     }
 }
 
-/// `names` for another build script: from (and watching) the group files
-/// that hold them, else the configuration as written; `None` without one.
+/// `names` for another build script.
+/// Read them from the group files that hold them, and watch those files.
+/// With no split, use the configuration as written. `None` when that file is missing.
 pub fn lookup(root: &Path, names: &[&str]) -> Option<ConfigMap> {
     let config = config_path(root);
     let dir = split_dir(&config);
@@ -120,7 +137,7 @@ pub fn lookup(root: &Path, names: &[&str]) -> Option<ConfigMap> {
             read.push(f);
         }
     }
-    // A name no group holds may appear in any of them later.
+    // A name no group holds yet may land in any of those files later.
     let watch = if names.iter().all(|n| out.contains_key(*n)) { read } else { files.iter().collect() };
     for f in watch {
         println!("cargo:rerun-if-changed={}", f.display());
@@ -128,8 +145,8 @@ pub fn lookup(root: &Path, names: &[&str]) -> Option<ConfigMap> {
     Some(out)
 }
 
-/// The build script of the group crate `name`, whose manifest directory is
-/// `root_rel` below the workspace root: `generated.rs` in OUT_DIR.
+/// Build script for group crate `name`. The manifest is `root_rel` below the
+/// workspace root. Writes `generated.rs` into OUT_DIR.
 pub fn build_group(name: &str, root_rel: &str) {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
     let root = manifest.join(root_rel);
@@ -160,12 +177,13 @@ fn get_u64(cfg: &ConfigMap, key: &str) -> Option<u64> {
     }
 }
 
-/// `KHEAP_SLAB_CLASS_LIST`: KHEAP_SLAB_CLASSES trimmed to KHEAP_SLAB_MAX_CLASS,
-/// checked here as a Kconfig `string` has no range.
+/// `KHEAP_SLAB_CLASS_LIST`: `KHEAP_SLAB_CLASSES` cut at `KHEAP_SLAB_MAX_CLASS`.
+/// A Kconfig `string` has no range, so the check lives here.
 pub fn emit_kheap_slab_classes(cfg: &ConfigMap, out: &mut String) {
     let Some(raw) = cfg.get("KHEAP_SLAB_CLASSES") else { return };
     let raw = raw.trim_matches('"');
-    let max = get_u64(cfg, "KHEAP_SLAB_MAX_CLASS").unwrap_or(4096);
+    let max = get_u64(cfg, "KHEAP_SLAB_MAX_CLASS")
+        .unwrap_or_else(|| panic!("validation FAIL: KHEAP_SLAB_CLASSES is set but KHEAP_SLAB_MAX_CLASS is not."));
     let mut list: Vec<u64> = Vec::new();
     for tok in raw.split(|c: char| c == ' ' || c == ',').filter(|t| !t.is_empty()) {
         let v: u64 = tok.parse().unwrap_or_else(|_| {
@@ -197,9 +215,9 @@ pub fn emit_kheap_slab_classes(cfg: &ConfigMap, out: &mut String) {
     ));
 }
 
-/// `PRESET_PROMPT`: the PRESET choice (config/axes/Kconfig.preset) as the name
-/// its fragment has (config/fragments/presets/<name>.frag), then `> `: the
-/// recovery console's prompt.
+/// Recovery-console prompt. The PRESET choice (`config/axes/Kconfig.preset`)
+/// is lowercased to its fragment name (`config/fragments/presets/<name>.frag`),
+/// then `> ` is appended.
 pub fn emit_preset_prompt(cfg: &ConfigMap, out: &mut String) {
     let on: Vec<String> = cfg
         .iter()
@@ -214,4 +232,27 @@ pub fn emit_preset_prompt(cfg: &ConfigMap, out: &mut String) {
         "/// The recovery console's prompt: the PRESET choice in lower case, then `> ` (limits build.rs).\n\
          pub const PRESET_PROMPT: &str = \"{name}> \";\n"
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(pairs: &[(&str, &str)]) -> ConfigMap {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn classes_are_cut_at_maximum() {
+        let mut out = String::new();
+        let c = cfg(&[("KHEAP_SLAB_CLASSES", "\"16 32 64 128\""), ("KHEAP_SLAB_MAX_CLASS", "64")]);
+        emit_kheap_slab_classes(&c, &mut out);
+        assert!(out.contains("&[16, 32, 64]"), "{out}");
+    }
+
+    #[test]
+    #[should_panic(expected = "KHEAP_SLAB_MAX_CLASS is not")]
+    fn missing_maximum_is_refused() {
+        emit_kheap_slab_classes(&cfg(&[("KHEAP_SLAB_CLASSES", "\"16 32\"")]), &mut String::new());
+    }
 }

@@ -33,6 +33,8 @@ canary-no-validity = []
 canary-rsa-keys = []
 # The client speaks TLS 1.2 although it was asked for 1.3 only.
 canary-tls12 = []
+# The provider keeps P-256, P-384, ECDSA and RSA verification, and loads ECDSA keys.
+canary-nist = []
 
 # rustls-rustcrypto 0.0.2-alpha pulls rustls-webpki 0.102 (RustSec); the local copy takes the
 # algorithm identifiers from rustls-pki-types instead (third_party/patches/rustls-rustcrypto).

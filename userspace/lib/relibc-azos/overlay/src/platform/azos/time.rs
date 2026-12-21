@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Clocks and sleeping: the vDSO's clocks (no trap) and `SYS_SLEEP_UNTIL`.
+//! Clocks come from the vDSO, so a read does not trap. Sleep is `SYS_SLEEP_UNTIL`.
 //!
-//! The vDSO serves the boot-relative monotonic clock and three that are that
-//! clock plus an offset the kernel publishes (`azos_abi::time::ClockId`:
-//! `REAL`, `TAI`, `BOOT`; `azos_libsys::clock_now`). A POSIX clock id picks
-//! one with `ClockId::from_posix`, the table the Linux personality reads too.
-//! Until a time source has set the wall clock, `CLOCK_REALTIME` and
-//! `CLOCK_TAI` read as time since boot.
+//! Monotonic time counts from boot. `REAL`, `TAI`, and `BOOT` add an offset the
+//! kernel publishes (`ClockId`, `azos_libsys::clock_now`). A POSIX id selects
+//! one with `ClockId::from_posix`. Until a time source sets the wall clock,
+//! `CLOCK_REALTIME` and `CLOCK_TAI` also count from boot.
 
 use azos_abi::time::{ClockId, NS_PER_SEC};
 
@@ -26,7 +24,7 @@ use crate::{
     platform::types::clockid_t,
 };
 
-/// Now on the monotonic clock, nanoseconds.
+/// Monotonic time, in nanoseconds.
 pub(crate) fn now_ns() -> u64 {
     azos_libsys::vdso_now_ns()
 }
@@ -35,8 +33,7 @@ fn split(ns: u64) -> timespec {
     timespec { tv_sec: (ns / NS_PER_SEC) as _, tv_nsec: (ns % NS_PER_SEC) as _ }
 }
 
-/// The served native clock a POSIX id names; `None` for any other id (the
-/// CPU-time clocks, which the caller answers `ENOSYS`, and unknown ones).
+/// Served native clock for a POSIX id. CPU-time clocks and unknown ids are `None`.
 fn native_clock(clk_id: clockid_t) -> Option<ClockId> {
     u64::try_from(clk_id).ok().and_then(ClockId::from_posix)
 }
@@ -60,8 +57,7 @@ pub(crate) fn clock_gettime(clk_id: clockid_t, mut tp: Out<timespec>) -> Result<
 
 pub(crate) fn clock_getres(clk_id: clockid_t, res: Option<Out<timespec>>) -> Result<()> {
     if native_clock(clk_id).is_some() {
-        // Nanoseconds are the unit of the ABI; the counter ticks at its own
-        // rate (azos_libsys::vdso_timebase_hz), which is the real resolution.
+        // The ABI unit is a nanosecond. The counter's own rate is the real resolution.
         if let Some(mut r) = res {
             let hz = azos_libsys::vdso_timebase_hz().max(1);
             r.write(split(NS_PER_SEC.div_ceil(hz)));

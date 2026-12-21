@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `azos-config` — build-time Kconfig reader and Rust const emitter
+//! Read a Kconfig `.config` at build time and emit Rust consts.
 //!
-//! Phase C2 implementation of the Kconfig-style configuration.
-//!
-//! # Usage (Phase C2 onwards)
+//! # Usage
 //!
 //! In `crates/core/limits/build.rs`:
 //!
@@ -25,18 +23,16 @@ use std::collections::HashMap;
 
 pub mod limits;
 
-/// Key→value map of all `CONFIG_*` entries from a `.config` file.
-///
-/// Keys are stored **without** the `CONFIG_` prefix (stripped on parse).
-/// Values are unquoted strings (e.g. `"y"`, `"512"`, `"edge"`, `"10.0.2.2"`).
+/// `CONFIG_*` entries from a `.config`. The `CONFIG_` prefix is not part of the key.
+/// Values are unquoted: `"y"`, `"512"`, `"edge"`, `"10.0.2.2"`.
 pub type ConfigMap = HashMap<String, String>;
 
-/// Error type for configuration parsing failures.
+/// Reading the file failed, or a line was not a config assignment.
 #[derive(Debug)]
 pub enum ConfigError {
     /// The `.config` file could not be opened or read.
     Io(std::io::Error),
-    /// A line in the file does not conform to `CONFIG_KEY=value` format.
+    /// A line was not `CONFIG_KEY=value`.
     ParseError { line: usize, text: String },
 }
 
@@ -59,25 +55,21 @@ impl From<std::io::Error> for ConfigError {
     }
 }
 
-/// Parse a kconfiglib-generated `.config` file into a [`ConfigMap`].
+/// Parse a kconfiglib `.config` into a [`ConfigMap`].
 ///
-/// Each non-comment, non-blank line must be either:
-/// - `CONFIG_FOO=value`  — a set option.
-/// - `# CONFIG_FOO is not set` — an unset bool option (stored as `"n"`).
-///
-/// Keys are stored **without** the `CONFIG_` prefix.
-/// String values have surrounding double-quotes stripped.
-/// Bool `y` options store `"y"`; unset bools store `"n"`.
+/// A set option is `CONFIG_FOO=value`. An unset bool is written
+/// `# CONFIG_FOO is not set` and stored as `"n"`. Keys drop the `CONFIG_`
+/// prefix. Quotes around strings come off. `y` stays `"y"`.
 ///
 /// # Errors
 ///
-/// Returns [`ConfigError::Io`] if the file cannot be read, or
-/// [`ConfigError::ParseError`] if an unexpected line format is found.
+/// [`ConfigError::Io`] when the file cannot be read.
+/// [`ConfigError::ParseError`] when a line is neither form above.
 pub fn parse_config(path: &str) -> Result<ConfigMap, ConfigError> {
     parse_config_text(&std::fs::read_to_string(path)?)
 }
 
-/// [`parse_config`] of the text of a `.config`.
+/// Same rules as [`parse_config`], on text you already have.
 pub fn parse_config_text(text: &str) -> Result<ConfigMap, ConfigError> {
     let mut cfg = ConfigMap::new();
 
@@ -85,26 +77,23 @@ pub fn parse_config_text(text: &str) -> Result<ConfigMap, ConfigError> {
         let line_num = idx + 1;
         let trimmed = line.trim();
 
-        // Skip blank lines
         if trimmed.is_empty() {
             continue;
         }
 
-        // Handle "# CONFIG_FOO is not set" — unset bool, store as "n"
+        // kconfig writes an unset bool as "# CONFIG_FOO is not set". Store "n".
         if let Some(rest) = trimmed.strip_prefix("# CONFIG_") {
             if let Some(key) = rest.strip_suffix(" is not set") {
                 cfg.insert(key.to_string(), "n".to_string());
             }
-            // Other comment lines (section headers, etc.) are silently skipped.
+            // Any other `# CONFIG_...` line is a comment, not a hard error.
             continue;
         }
 
-        // Skip other comment lines (e.g. `# Deployment Profile`)
         if trimmed.starts_with('#') {
             continue;
         }
 
-        // Parse CONFIG_KEY=value
         if !trimmed.starts_with("CONFIG_") {
             return Err(ConfigError::ParseError {
                 line: line_num,
@@ -121,7 +110,7 @@ pub fn parse_config_text(text: &str) -> Result<ConfigMap, ConfigError> {
         let key = &body[..eq_pos];
         let raw_val = &body[eq_pos + 1..];
 
-        // Strip outer double-quotes from string values (kconfiglib format).
+        // kconfiglib wraps string values in double quotes.
         let value = if raw_val.starts_with('"') && raw_val.ends_with('"') && raw_val.len() >= 2 {
             raw_val[1..raw_val.len() - 1].to_string()
         } else {
@@ -134,36 +123,15 @@ pub fn parse_config_text(text: &str) -> Result<ConfigMap, ConfigError> {
     Ok(cfg)
 }
 
-// ---------------------------------------------------------------------------
-// Type inference for Rust const emission
-// ---------------------------------------------------------------------------
 
-/// Determine the Rust integer type for a config key based on its name suffix.
-///
-/// Mapping (longest-suffix-first to avoid false matches):
-/// - `_HZ`         → `u32`    (scheduler/timer frequencies)
-/// - `_MS`         → `u64`    (millisecond durations)
-/// - `_US`         → `u64`    (microsecond durations)
-/// - `_TICKS`      → `u64`    (hardware timer ticks; can exceed u32)
-/// - `_BYTES`      → `usize`  (buffer sizes)
-/// - `_KB`         → `usize`  (sizes in KiB, before ×1024 expansion)
-/// - `_MB`         → `usize`  (sizes in MiB, before ×1024×1024 expansion)
-/// - `_SIZE`       → `usize`  (generic size)
-/// - `_COUNT`      → `usize`  (table / slot counts)
-/// - `_ATTEMPTS`   → `u32`    (retry counters)
-/// - `_PROBES`     → `u32`    (keepalive probe count)
-/// - `_MULT`       → `u32`    (multipliers)
-/// - `_MM`         → `u32`    (millimetre measurements)
-/// - `_FREQ`       → `u32`    (hardware frequencies)
-/// - `_CPUS`       → `u32`    (CPU counts)
-/// - default       → `usize`
+// `_TICKS` is `u64` because a hardware timer can pass `u32`.
+// `_KB` and `_MB` stay in those units. Byte expansion is a second const.
 fn infer_int_type(key: &str) -> &'static str {
-    // Array lengths named like counts: `NR_CPUS` sizes every per-CPU table
-    // and must not take the `_CPUS` suffix's u32 below.
+    // `NR_CPUS` sizes per-CPU tables. It must stay `usize`, not the `_CPUS` `u32`.
     if key == "NR_CPUS" {
         return "usize";
     }
-    // Longest-suffix-first to avoid partial matches.
+    // Longest suffix wins. `_CPUS` also ends in `_US`.
     let suffixes: &[(&str, &str)] = &[
         ("_ATTEMPTS", "u32"),
         ("_PROBES", "u32"),
@@ -189,43 +157,26 @@ fn infer_int_type(key: &str) -> &'static str {
     "usize"
 }
 
-/// Options whose values must be multiplied before emission.
-///
-/// Returns `(rust_name, scale_factor)`.  The scale is applied to the raw
-/// integer value before writing the const literal.
-///
-/// Handles the config/limits/Kconfig.limits pattern where `KERNEL_HEAP_SIZE` is stored
-/// in KiB but consumers want bytes.
 fn byte_expanded_key(key: &str) -> Option<(&'static str, u64)> {
     match key {
-        // KERNEL_HEAP_SIZE is declared in KiB in config/limits/Kconfig.limits
+        // config/limits/Kconfig.limits stores this in KiB. The key name has no unit.
         "KERNEL_HEAP_SIZE"    => Some(("KERNEL_HEAP_SIZE_BYTES",    1024)),
-        // Explicit KB suffixed stack sizes
         "USER_STACK_SIZE_KB"        => Some(("USER_STACK_SIZE_BYTES",        1024)),
         "USER_STACK_MAX_KB"         => Some(("USER_STACK_MAX_BYTES",         1024)),
         "KERNEL_STACK_SIZE_KB"      => Some(("KERNEL_STACK_SIZE_BYTES",      1024)),
         "INTERRUPT_STACK_SIZE_KB"   => Some(("INTERRUPT_STACK_SIZE_BYTES",   1024)),
         "SECONDARY_STACK_SIZE_KB"   => Some(("SECONDARY_STACK_SIZE_BYTES",   1024)),
-        // OTA image size
         "OTA_MAX_IMAGE_SIZE_MB"     => Some(("OTA_MAX_IMAGE_SIZE_BYTES", 1024 * 1024)),
         _ => None,
     }
 }
 
-/// Emit a Rust source file containing `pub const` declarations for every
-/// option in `cfg`.
+/// Write one `pub const` per option in `cfg`.
+/// Keys that scale to bytes (heap, stacks, OTA image) also get a `_BYTES` const
+/// next to the raw value.
 ///
-/// - Int options → `pub const FOO: <type> = <value>;`
-/// - Bool options → `pub const FOO: bool = true/false;`
-/// - Hex options (0x…) → `pub const FOO: usize = 0x…;`
-/// - String options → `pub const FOO: &str = "<value>";`
-/// - Byte-expanded keys (KERNEL_HEAP_SIZE, stack sizes, OTA size) emit
-///   an *additional* `_BYTES` constant with the expanded value, alongside
-///   the raw constant.
-///
-/// The `config_sha12` parameter is the first 12 hex characters of the
-/// SHA-256 of the `.config` file, embedded in the header comment so
-/// audit logs can match a binary to a config snapshot.
+/// `config_sha12` is the first 12 hex digits of the `.config` SHA-256. It goes
+/// in the header so an audit log can match a binary to that snapshot.
 pub fn emit_rust(cfg: &ConfigMap, out: &mut String, config_sha12: &str) {
     out.push_str("// GENERATED by crates/core/azos-config from .config — DO NOT EDIT.\n");
     out.push_str(&format!(
@@ -235,14 +186,13 @@ pub fn emit_rust(cfg: &ConfigMap, out: &mut String, config_sha12: &str) {
     out.push_str("// Each Kconfig integer/bool/string option becomes a `pub const`.\n");
     out.push_str("// Change values via `make menuconfig` or `make defconfig-<profile>`.\n");
     out.push('\n');
-    // Note: inner attributes (#![...]) are not valid inside include!().
-    // Consumers suppress dead_code at the use site or in lib.rs.
+    // `#![...]` is invalid inside `include!()`. Suppress `dead_code` at the use site or in lib.rs.
 
 
     emit_consts(cfg, out);
 }
 
-/// The `pub const` lines of [`emit_rust`] alone, in key order.
+/// The `pub const` lines [`emit_rust`] would write, sorted by key.
 pub fn emit_consts(cfg: &ConfigMap, out: &mut String) {
     let mut keys: Vec<&String> = cfg.keys().collect();
     keys.sort();
@@ -251,14 +201,12 @@ pub fn emit_consts(cfg: &ConfigMap, out: &mut String) {
     }
 }
 
-/// Emit a single `pub const` (or a pair for byte-expanded keys).
 fn emit_single_const(key: &str, val: &str, out: &mut String) {
-    // Hex values (0x… prefix)
     if val.starts_with("0x") || val.starts_with("0X") {
-        // Parse as u64 to avoid overflow; emit as usize (addresses/bases).
+        // Parse as `u64` so a wide address does not overflow a smaller integer.
+        // The emitted literal stays in hex, typed as `usize` (addresses and bases).
         match u64::from_str_radix(&val[2..], 16) {
             Ok(_n) => {
-                // Emit raw hex literal for readability
                 out.push_str(&format!("pub const {key}: usize = {val};\n"));
             }
             Err(_) => {
@@ -268,19 +216,16 @@ fn emit_single_const(key: &str, val: &str, out: &mut String) {
         return;
     }
 
-    // Bool values: "y" → true, "n" → false
     if val == "y" || val == "n" {
         let bool_val = val == "y";
         out.push_str(&format!("pub const {key}: bool = {bool_val};\n"));
         return;
     }
 
-    // Integer values (pure decimal)
     if let Ok(n) = val.parse::<u64>() {
         let rust_type = infer_int_type(key);
         out.push_str(&format!("pub const {key}: {rust_type} = {n};\n"));
 
-        // Emit additional byte-expanded const if this key needs it.
         if let Some((expanded_name, scale)) = byte_expanded_key(key) {
             let expanded_val = n.saturating_mul(scale);
             out.push_str(&format!("pub const {expanded_name}: usize = {expanded_val};\n"));
@@ -288,15 +233,10 @@ fn emit_single_const(key: &str, val: &str, out: &mut String) {
         return;
     }
 
-    // String values (everything else)
-    // Escape any remaining double-quotes or backslashes in the value.
     let escaped = val.replace('\\', "\\\\").replace('"', "\\\"");
     out.push_str(&format!("pub const {key}: &str = \"{escaped}\";\n"));
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -306,12 +246,12 @@ mod tests {
     fn parse_str(content: &str) -> ConfigMap {
         use std::time::{SystemTime, UNIX_EPOCH};
         let dir = std::env::temp_dir();
-        // Use a unique file name per call to avoid races between parallel tests.
+        // One file per call. Parallel tests would race on a shared path.
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .subsec_nanos();
-        // Include thread ID for uniqueness when multiple tests run simultaneously.
+        // Nanoseconds can collide. The thread id breaks the tie.
         let tid = std::thread::current().id();
         let path = dir.join(format!("azos_config_test_{ts}_{tid:?}.config"));
         let mut f = std::fs::File::create(&path).unwrap();
@@ -343,7 +283,6 @@ mod tests {
     #[test]
     fn test_parse_string_unquoted() {
         let cfg = parse_str("CONFIG_COMPANION_SERVER_IP_DEFAULT=\"10.0.2.2\"\n");
-        // Quotes must be stripped
         assert_eq!(cfg["COMPANION_SERVER_IP_DEFAULT"], "10.0.2.2");
     }
 
@@ -352,7 +291,6 @@ mod tests {
         let content = "\n# Architecture\nCONFIG_ARCH_RISCV64=y\n\n# end of Architecture\n";
         let cfg = parse_str(content);
         assert_eq!(cfg["ARCH_RISCV64"], "y");
-        // Comment header lines should not appear as keys
         assert!(!cfg.contains_key("Architecture"));
     }
 
@@ -404,7 +342,7 @@ mod tests {
     #[test]
     fn test_emit_kernel_heap_size_expanded() {
         let mut cfg = ConfigMap::new();
-        cfg.insert("KERNEL_HEAP_SIZE".to_string(), "32768".to_string()); // 32 MiB in KiB
+        cfg.insert("KERNEL_HEAP_SIZE".to_string(), "32768".to_string()); // 32768 KiB = 32 MiB
         let mut out = String::new();
         emit_rust(&cfg, &mut out, "000000000000");
         assert!(out.contains("pub const KERNEL_HEAP_SIZE: usize = 32768;"));

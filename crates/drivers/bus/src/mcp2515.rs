@@ -1,32 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Microchip MCP2515, a stand-alone CAN 2.0B controller on one SPI chip select.
+//! Microchip MCP2515, a stand-alone CAN 2.0B controller on one SPI chip select (DS20001801 §§3-7, 10-12, bit timing §5.3).
 //!
-//! Instructions, the register map, bit timing (§5.3), buffers, errors,
-//! interrupts and modes are DS20001801 §§3–7, 10–12. Nothing here has been
-//! checked on a chip. One [`SpiCall`] transfer is one instruction: chip-select
-//! rise completes it. Oscillator and the interrupt come from the
-//! `microchip,mcp2515` binding.
-//!
-//! [`hw_filters`] programs a superset of the `Can` contract; the caller keeps
-//! the exact match. RXB0 takes standard frames, RXB1 extended; a full RXB0
-//! rolls into RXB1. TXP is the top arbitration bits inverted ([`tx_priority`]).
-//! A frame is queued only below every pending buffer of the same TXP, so one
-//! identifier never overtakes itself. The chip sends the highest TXP first,
-//! and of equal TXP the higher-numbered buffer.
-//!
-//! It starts listen-only (no ACK, no transmit) and joins after one clean
-//! frame, or when a client sets the bitrate or recovers. Until then a send is
-//! `Listening`, and every frame is let through so the first one proves the
-//! rate. On bus-off it is held in configuration: the chip would otherwise
-//! rejoin after 128×11 recessive bits and send frames still queued.
+//! One [`SpiCall`] transfer is one instruction; chip-select rise completes it. Not checked on a chip.
+//! [`hw_filters`] programs a superset; the caller keeps the exact match. RXB0 is standard, RXB1 extended, and a full RXB0 rolls into RXB1.
+//! TXP is the top arbitration bits inverted. A frame is queued only below pending buffers of the same TXP, so one id never overtakes itself.
+//! Equal TXP: the higher-numbered buffer goes first. The chip sends the highest TXP first.
+//! Starts listen-only (no ACK, no transmit) until one clean frame, a bitrate change, or recover. Until then send is `Listening` and every frame passes.
+//! On bus-off it stays in configuration: otherwise the chip rejoins after 128×11 recessive bits and sends what is still queued.
 
 use azos_devif::can::{Frame, FLAG_EXTENDED, FLAG_RTR};
 use azos_devif::i2c::Bytes;
 use azos_devif::{outcome, SpiCall};
 
-/// The register map, the instruction encodings and the bit fields: the one
-/// table every access below goes through.
 pub mod map {
     // Instructions (Table 12-1).
     pub const INS_RESET: u8 = 0xC0;
@@ -35,27 +21,23 @@ pub mod map {
     pub const INS_BIT_MODIFY: u8 = 0x05;
     pub const INS_READ_STATUS: u8 = 0xA0;
     pub const INS_RX_STATUS: u8 = 0xB0;
-    /// `0x90 | n << 2`: read RXBn from SIDH; the RXnIF flag clears when the
-    /// chip select rises.
+    /// `0x90 | n << 2`: read RXBn from SIDH. The RXnIF flag clears when chip select rises.
     pub const INS_READ_RX: u8 = 0x90;
     /// `0x40 | n << 1`: load TXBn from SIDH.
     pub const INS_LOAD_TX: u8 = 0x40;
     /// `0x80 | 1 << n`: request to send TXBn.
     pub const INS_RTS: u8 = 0x80;
 
-    // READ STATUS answer bits.
     pub const ST_RX0IF: u8 = 1 << 0;
     pub const ST_RX1IF: u8 = 1 << 1;
     /// TXBn's TXREQ is bit `2 + 2n`.
     pub const ST_TXREQ0: u8 = 1 << 2;
 
-    // RX STATUS answer fields.
     pub const RXS_MSG_SHIFT: u8 = 6;
     pub const RXS_TYPE_SHIFT: u8 = 3;
     pub const RXS_FILTER_MASK: u8 = 0x07;
 
-    // Registers (Table 11-1). The filters and masks are four bytes each:
-    // SIDH, SIDL, EID8, EID0.
+    // Registers (Table 11-1). Filters and masks are four bytes: SIDH, SIDL, EID8, EID0.
     pub const RXF0: u8 = 0x00;
     pub const RXF1: u8 = 0x04;
     pub const RXF2: u8 = 0x08;
@@ -91,14 +73,12 @@ pub mod map {
     /// CANCTRL after a reset: configuration mode, CLKOUT on, divide by 8.
     pub const CANCTRL_RESET: u8 = 0x87;
 
-    // CNF1: SJW in 7:6, BRP in 5:0. CNF2: BTLMODE, SAM, PHSEG1 in 5:3,
-    // PRSEG in 2:0. CNF3: SOF, WAKFIL, PHSEG2 in 2:0. Each field holds the
-    // length minus one.
+    // CNF1: SJW in 7:6, BRP in 5:0. CNF2: BTLMODE, SAM, PHSEG1 in 5:3, PRSEG in 2:0. CNF3: SOF, WAKFIL, PHSEG2 in 2:0.
+    // Each field holds the length minus one.
     pub const CNF1_SJW_SHIFT: u8 = 6;
     pub const CNF2_BTLMODE: u8 = 1 << 7;
     pub const CNF2_PHSEG1_SHIFT: u8 = 3;
 
-    // CANINTE / CANINTF.
     pub const INT_RX0: u8 = 1 << 0;
     pub const INT_RX1: u8 = 1 << 1;
     pub const INT_TX0: u8 = 1 << 2;
@@ -108,7 +88,6 @@ pub mod map {
     pub const INT_WAK: u8 = 1 << 6;
     pub const INT_MERR: u8 = 1 << 7;
 
-    // EFLG.
     pub const EFLG_EWARN: u8 = 1 << 0;
     pub const EFLG_RXWAR: u8 = 1 << 1;
     pub const EFLG_TXWAR: u8 = 1 << 2;
@@ -122,14 +101,12 @@ pub mod map {
     pub const TXB_TXREQ: u8 = 1 << 3;
     pub const TXB_TXP_MASK: u8 = 0x03;
 
-    // RXBnCTRL: RXM in 6:5 (0b11: masks and filters off, every frame), BUKT
-    // (RXB0 rolls over into RXB1).
+    // RXBnCTRL: RXM in 6:5 (0b11: masks and filters off, every frame), BUKT (RXB0 rolls into RXB1).
     pub const RXB_RXM_ANY: u8 = 0b11 << 5;
     pub const RXB_RXM_FILTERED: u8 = 0b00 << 5;
     pub const RXB0_BUKT: u8 = 1 << 2;
 
-    // SIDL: SID2:0 in 7:5, SRR (a standard remote frame, received), IDE/EXIDE,
-    // EID17:16 in 1:0. DLC: RTR in bit 6, the length in 3:0.
+    // SIDL: SID2:0 in 7:5, SRR (a standard remote frame, received), IDE/EXIDE, EID17:16 in 1:0. DLC: RTR in bit 6, length in 3:0.
     pub const SIDL_SRR: u8 = 1 << 4;
     pub const SIDL_IDE: u8 = 1 << 3;
     pub const DLC_RTR: u8 = 1 << 6;
@@ -140,8 +117,7 @@ pub mod map {
     pub const OSC_MAX_HZ: u32 = 25_000_000;
     /// The fastest SPI clock the part takes, Hz.
     pub const SPI_MAX_HZ: u32 = 10_000_000;
-    /// BRP: 1..=64. Bit-time segments (5.3): PropSeg 1..=8, PS1 1..=8,
-    /// PropSeg + PS1 3..=16, PS2 2..=8; a bit is 6..=25 quanta.
+    /// BRP 1..=64. Segments (5.3): PropSeg 1..=8, PS1 1..=8, PropSeg + PS1 3..=16, PS2 2..=8. A bit is 6..=25 quanta.
     pub const BRP_MAX: u32 = 64;
     pub const SEG_MAX: u32 = 8;
     pub const TSEG1_MIN: u32 = 3;
@@ -149,8 +125,7 @@ pub mod map {
     pub const PS2_MIN: u32 = 2;
     pub const TQ_MIN: u32 = 6;
     pub const TQ_MAX: u32 = 25;
-    /// Bits a frame can take on the wire: 29-bit identifier, eight bytes,
-    /// worst-case stuffing, the interframe space.
+    /// Bits a frame can take on the wire: 29-bit id, eight bytes, worst-case stuffing, interframe space.
     pub const FRAME_BITS_MAX: u64 = 160;
 
     /// Hardware filters behind each mask: RXM0 has RXF0-1, RXM1 RXF2-5.
@@ -166,12 +141,11 @@ use map::*;
 const STD_MAX: u32 = azos_devif::can::STD_ID_MAX;
 const EXT_MAX: u32 = azos_devif::can::EXT_ID_MAX;
 
-/// Microseconds since some fixed point, for the bounded waits.
+/// Microseconds since a fixed point, for the bounded waits.
 pub trait Clock {
     fn now_us(&mut self) -> u64;
 }
 
-/// Why the chip did not do what was asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// A transfer failed: the bus, not the chip.
@@ -192,8 +166,7 @@ pub enum Error {
     Listening,
 }
 
-/// The CNF1-CNF3 fields of one bit rate (5.3): `brp` 1..=64, the segments
-/// in time quanta.
+/// CNF1-CNF3 for one bit rate (§5.3): `brp` 1..=64, segments in time quanta.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timing {
     pub brp: u32,
@@ -204,7 +177,6 @@ pub struct Timing {
 }
 
 impl Timing {
-    /// Quanta per bit.
     pub fn quanta(&self) -> u32 {
         1 + self.prop + self.ps1 + self.ps2
     }
@@ -226,10 +198,8 @@ impl Timing {
     }
 }
 
-/// The bit timing for `bitrate` from an `osc_hz` oscillator: an exact
-/// divider (a quantum is `2 * brp / osc_hz`), the sample point nearest 87.5 %
-/// (CiA 301), the most quanta among equals; `None` when no exact setting
-/// exists.
+/// Exact divider (a quantum is `2 * brp / osc_hz`), sample point nearest 87.5% (CiA 301), most quanta among equals.
+/// `None` when no exact setting exists.
 pub fn timing(osc_hz: u32, bitrate: u32) -> Option<Timing> {
     if !(OSC_MIN_HZ..=OSC_MAX_HZ).contains(&osc_hz) || bitrate == 0 {
         return None;
@@ -267,8 +237,7 @@ pub fn timing(osc_hz: u32, bitrate: u32) -> Option<Timing> {
     best.map(|(_, t)| t)
 }
 
-/// A frame's TXP: the top two bits of its 11-bit arbitration field
-/// inverted, so a lower identifier is sent first.
+/// TXP: the top two bits of the 11-bit arbitration field, inverted, so a lower id is sent first.
 pub fn tx_priority(f: &Frame) -> u8 {
     if cfg!(feature = "mcp2515-tx-priority-canary") {
         return 0;
@@ -277,7 +246,7 @@ pub fn tx_priority(f: &Frame) -> u8 {
     3 - ((base >> 9) & 3) as u8
 }
 
-/// The four identifier bytes of a buffer, a filter or a mask.
+/// Four identifier bytes of a buffer, a filter, or a mask.
 fn id_bytes(id: u32, extended: bool) -> [u8; 4] {
     if extended {
         let sid = id >> 18;
@@ -288,7 +257,7 @@ fn id_bytes(id: u32, extended: bool) -> [u8; 4] {
     }
 }
 
-/// A frame out of a buffer's 13 bytes from SIDH.
+/// A frame from a buffer's 13 bytes at SIDH.
 fn frame_of(b: &[u8; BUF_BYTES]) -> Frame {
     let sid = (b[0] as u32) << 3 | (b[1] >> 5) as u32;
     let extended = b[1] & SIDL_IDE != 0;
@@ -312,8 +281,7 @@ pub struct Group<const N: usize> {
     pub ids: [u32; N],
 }
 
-/// What the chip's masks and filters are programmed with; `None` when the
-/// contract has no filter and both buffers take every frame.
+/// Masks and filters programmed into the chip. `None`: no contract filter, both buffers take every frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HwFilters {
     /// RXM0, RXF0-1: standard frames.
@@ -322,12 +290,8 @@ pub struct HwFilters {
     pub ext: Group<RXB1_FILTERS>,
 }
 
-/// The widest `(mask, ids)` of one format whose filters accept every frame
-/// one of `filters` accepts: the bits every mask keeps, the ids under that
-/// mask, and while there are more distinct ids than filters, the highest bit
-/// the ids differ in dropped from the mask. A format no filter can accept a
-/// frame of still gets one exact filter: a hardware filter cannot refuse
-/// everything, and the caller's match drops what it lets through.
+/// Widest `(mask, ids)` that still accepts every frame one of `filters` accepts. Extra ids drop the highest bit they differ in.
+/// A format nothing accepts still gets one exact filter: hardware cannot refuse every frame, and the caller drops the rest.
 fn group<const N: usize>(filters: &[(u32, u32)], width: u32) -> Group<N> {
     let usable = || filters.iter().filter(move |(id, mask)| id & mask & !width == 0);
     let mut mask = width;
@@ -367,8 +331,7 @@ fn group<const N: usize>(filters: &[(u32, u32)], width: u32) -> Group<N> {
     }
 }
 
-/// The chip's filters for the contract's `filters` (each `(id, mask)`: an
-/// identifier `x` passes when `x & mask == id & mask`).
+/// Chip filters for the contract. `(id, mask)` passes `x` when `x & mask == id & mask`.
 pub fn hw_filters(filters: &[(u32, u32)]) -> Option<HwFilters> {
     if filters.is_empty() {
         return None;
@@ -376,16 +339,13 @@ pub fn hw_filters(filters: &[(u32, u32)]) -> Option<HwFilters> {
     Some(HwFilters { std: group(filters, STD_MAX), ext: group(filters, EXT_MAX) })
 }
 
-/// Counters the driver keeps and the chip's error state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
-    /// Frames read out of the receive buffers.
     pub rx: u32,
     /// Frames handed to a transmit buffer.
     pub tx: u32,
     /// Frames the chip lost because both receive buffers were full.
     pub overflow: u32,
-    /// Bus-off events.
     pub bus_off: u32,
     /// The transmit and receive error counters at the last error interrupt.
     pub tec: u8,
@@ -403,14 +363,12 @@ impl Stats {
     }
 }
 
-/// The chip on the bus, or not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Active,
     BusOff,
 }
 
-/// What one service pass found.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Serviced {
     pub received: u32,
@@ -418,7 +376,6 @@ pub struct Serviced {
     pub bus_off: bool,
 }
 
-/// One MCP2515.
 pub struct Mcp2515<S: SpiCall, C: Clock> {
     spi: S,
     clock: C,
@@ -488,8 +445,7 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
         if self.joined { MODE_NORMAL } else { MODE_LISTEN }
     }
 
-    /// Leave listen-only mode: the filters take effect and the chip
-    /// acknowledges and transmits.
+    /// Leave listen-only: filters apply, and the chip acknowledges and transmits.
     fn join(&mut self) -> Result<(), Error> {
         self.joined = true;
         let r = self.program_rx_mode().and_then(|()| self.set_mode(MODE_NORMAL));
@@ -549,16 +505,14 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
         Ok(b[1])
     }
 
-    /// RX STATUS: which buffers hold a frame (bits 7:6), its format (4:3)
-    /// and the filter it matched (2:0).
+    /// RX STATUS: buffers holding a frame (bits 7:6), its format (4:3), the filter matched (2:0).
     pub fn rx_status(&mut self) -> Result<u8, Error> {
         let mut b = [INS_RX_STATUS, 0];
         self.xfer(&mut b)?;
         Ok(b[1])
     }
 
-    /// The longest a mode change waits: the chip finishes the frame on the
-    /// wire first, so two frames at the bitrate and a millisecond.
+    /// Longest a mode change waits: the chip finishes the frame on the wire first (two frames plus a millisecond).
     fn mode_wait_us(&self) -> u64 {
         2 * FRAME_BITS_MAX * 1_000_000 / self.bitrate.max(1) as u64 + 1000
     }
@@ -575,9 +529,7 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
         }
     }
 
-    /// Request `mode` and wait for it. A request that does not land in
-    /// time is taken back (REQOP set to the mode CANSTAT reports), so the chip
-    /// does not change mode later behind the driver's back.
+    /// Request `mode` and wait. A request that misses is taken back (REQOP set to the mode CANSTAT reports).
     fn set_mode(&mut self, mode: u8) -> Result<(), Error> {
         self.modify(CANCTRL, MODE_MASK, mode << MODE_SHIFT)?;
         let r = self.wait_mode(mode);
@@ -588,8 +540,7 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
         r
     }
 
-    /// Bit timing, interrupts, receive buffers and filters; the chip must be
-    /// in configuration mode, the only mode CNF and the filters take writes in.
+    /// Bit timing, interrupts, buffers, and filters. CNF and the filters take writes only in configuration mode.
     fn configure(&mut self, t: &Timing) -> Result<(), Error> {
         let [c3, c2, c1] = t.cnf();
         self.write(CNF3, &[c3, c2, c1, INT_RX0 | INT_RX1 | INT_ERR])?;
@@ -599,8 +550,7 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
         self.program_filters()
     }
 
-    /// RXB0/RXB1's mode: every frame while listening or with no filter,
-    /// else the masks and filters.
+    /// Every frame while listening or with no filter; otherwise the masks and filters.
     fn program_rx_mode(&mut self) -> Result<(), Error> {
         let rxm = if self.filters.is_some() && self.joined { RXB_RXM_FILTERED } else { RXB_RXM_ANY };
         self.write(RXB0CTRL, &[rxm | RXB0_BUKT])?;
@@ -640,10 +590,8 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
         }
     }
 
-    /// Run `f` in configuration mode and go back to the mode it ran in. The chip is
-    /// off the bus meanwhile: frames on the wire are not received. The chip
-    /// enters configuration mode only once its pending transmissions are
-    /// done; `Mode` when they outlast the wait, and nothing was changed.
+    /// Run `f` in configuration mode, then return to the previous mode. Frames on the wire are missed meanwhile.
+    /// Configuration starts only after pending transmits finish; `Mode` if they outlast the wait, and nothing changed.
     fn in_config(&mut self, f: impl FnOnce(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
         if self.state == State::BusOff {
             return f(self);
@@ -654,8 +602,7 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
         r
     }
 
-    /// Program a new bitrate. A client that sets it says it is the bus's, so
-    /// a chip still listening joins.
+    /// A client that sets the bitrate says it is the bus's, so a chip still listening joins.
     pub fn set_bitrate(&mut self, bitrate: u32) -> Result<(), Error> {
         let t = timing(self.osc_hz, bitrate).ok_or(Error::Bitrate)?;
         self.in_config(|c| c.configure(&t))?;
@@ -680,9 +627,8 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
         r
     }
 
-    /// The transmit buffer `f` goes into: free, and below every pending
-    /// buffer of its TXP (the chip sends the higher-numbered of two equal
-    /// ones first); the highest such, so the next frame of that TXP has room.
+    /// A free buffer below every pending one of this TXP (equal TXP sends the higher number first).
+    /// The highest such, so the next frame of that TXP still has room.
     fn pick_buffer(&self, status: u8, txp: u8) -> Option<usize> {
         let pending = |n: usize| status & (ST_TXREQ0 << (2 * n)) != 0;
         if cfg!(feature = "mcp2515-tx-order-canary") {
@@ -692,8 +638,7 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
         (0..floor).rev().find(|&n| !pending(n))
     }
 
-    /// Put `f` in a transmit buffer and ask the chip to send it: READ STATUS,
-    /// a BIT MODIFY of TXP when the buffer holds another, LOAD TX BUFFER, RTS.
+    /// Put `f` in a transmit buffer and ask the chip to send it.
     pub fn send(&mut self, f: &Frame) -> Result<(), Error> {
         if self.state == State::BusOff {
             return Err(Error::BusOff);
@@ -789,9 +734,8 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
         Ok(done)
     }
 
-    /// Bring the chip back to normal mode after bus-off. It rejoins the bus
-    /// once its own recovery sequence (128 times 11 recessive bits) is done.
-    /// A chip still listening joins the bus: the client vouches for the rate.
+    /// Back to normal after bus-off. The chip rejoins once its own sequence (128 times 11 recessive bits) finishes.
+    /// A chip still listening joins: the client vouches for the rate.
     pub fn recover(&mut self) -> Result<(), Error> {
         if self.state == State::Active {
             return if self.joined { Ok(()) } else { self.join() };
@@ -818,8 +762,7 @@ impl Concat8 for [[u8; 4]; 2] {
     }
 }
 
-/// The chip's interrupt output, active low, read through the `Gpio`
-/// interface of the pin it is wired to.
+/// The chip's interrupt output, active low.
 pub struct IntLine<G: azos_devif::GpioCall> {
     pin: G,
 }
@@ -829,35 +772,27 @@ impl<G: azos_devif::GpioCall> IntLine<G> {
         IntLine { pin }
     }
 
-    /// Is the chip asking for service? `None` when the pin cannot be read
-    /// (the caller then services anyway).
+    /// `None` when the pin cannot be read (the caller then services anyway).
     pub fn asserted(&mut self) -> Option<bool> {
         let low = if cfg!(feature = "mcp2515-int-polarity-canary") { 1 } else { 0 };
         outcome::served(self.pin.read()).ok().map(|level| level == low)
     }
 }
 
-/// What the device tree says of one MCP2515 (the Linux binding,
-/// `Documentation/devicetree/bindings/net/can/microchip,mcp251x.yaml`):
-/// `reg` is the chip select, `clocks` (or a `clock-frequency` of its own) the
-/// oscillator, `spi-max-frequency` the SPI clock, `interrupts` the INT line
-/// on its `interrupt-parent`.
+/// One node's binding (`microchip,mcp251x.yaml`): `reg` is the chip select, `clocks` or `clock-frequency` the oscillator,
+/// `spi-max-frequency` the SPI clock, `interrupts` the INT line on `interrupt-parent`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Binding {
     pub cs: u32,
-    /// The oscillator, Hz; 0 when the tree gives none (the chip is not
-    /// started: a guessed rate puts error frames on a live bus).
+    /// Oscillator, Hz. 0 when the tree gives none: a guessed rate puts error frames on a live bus.
     pub osc_hz: u32,
-    /// The SPI clock: the node's `spi-max-frequency` capped at the part's
-    /// 10 MHz.
+    /// SPI clock: `spi-max-frequency` capped at the part's 10 MHz.
     pub spi_hz: u32,
-    /// The INT line: the interrupt parent and the specifier; `None` when
-    /// the node names no parent of its own (the chip is then polled).
+    /// INT parent and specifier. `None` when the node names no parent (the chip is then polled).
     pub int: Option<IntSpec>,
 }
 
-/// An interrupt specifier: the parent's phandle and up to three cells (as
-/// many as the parent's `#interrupt-cells` says; the caller reads that).
+/// Parent phandle and up to three cells (as many as the parent's `#interrupt-cells`; the caller reads that).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IntSpec {
     pub parent: u32,
@@ -877,8 +812,7 @@ impl IntSpec {
 }
 
 impl Binding {
-    /// Read the binding from the node's properties (`prop`) and a reader of
-    /// another node's `clock-frequency` by phandle (`clock_rate`).
+    /// `prop` reads this node's properties. `clock_rate` reads another node's `clock-frequency` by phandle.
     pub fn decode<'a>(
         prop: impl Fn(&str) -> Option<&'a [u8]>, clock_rate: impl Fn(u32) -> Option<u32>,
     ) -> Option<Binding> {
@@ -903,6 +837,5 @@ impl Binding {
     }
 }
 
-/// The compatibles the driver takes: the MCP2515 and the MCP25625 (the same
-/// controller with a transceiver in the package).
+/// MCP2515, and MCP25625 (the same controller with a transceiver in the package).
 pub const COMPATIBLES: [&str; 2] = ["microchip,mcp2515", "microchip,mcp25625"];

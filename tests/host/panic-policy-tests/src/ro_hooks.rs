@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `azos_common::hook`: the set-once
-//! semantics of a hook, and the linker-script half of the read-only seal.
-//!
-//! The seal itself (a hook set after it panics) lives in
-//! `tests/ro_hooks_seal.rs`: sealing is process-global, so it gets a process
-//! of its own and cannot turn the checks below into refusals.
+//! Set-once hooks, and the linker-script half of the read-only seal.
+//! Sealing is process-global (`tests/ro_hooks_seal.rs`), so it gets a process of its own and cannot turn the checks below into refusals.
 
 use azos_common::hook::{Hook, SetError};
 
@@ -30,8 +26,7 @@ fn the_first_installer_wins_and_is_called_back() {
     assert_eq!(h.get().unwrap()(1), 2);
 }
 
-/// The canary of the whole type: a second, different function is refused and
-/// the first stays. If `try_set` were a plain store this reads 3.
+/// The canary: a second, different function is refused and the first stays. If `try_set` were a plain store this reads 3.
 #[test]
 fn a_second_different_installer_is_refused() {
     let h: Hook<F> = Hook::new("t");
@@ -48,8 +43,6 @@ fn installing_the_same_function_again_is_a_no_op() {
     assert_eq!(h.get().unwrap()(1), 2);
 }
 
-/// Hosted builds (this one) replace on `set`: the suites reinstall per test.
-/// `try_set` stays strict, which is what the refusal tests above hold.
 #[test]
 fn a_hosted_set_replaces_but_try_set_does_not() {
     let h: Hook<F> = Hook::new("t");
@@ -64,7 +57,6 @@ fn a_hosted_set_replaces_but_try_set_does_not() {
 #[test]
 fn the_macro_declares_a_usable_static() {
     azos_common::ro_hook! {
-        /// A hook declared the way the kernel declares them.
         static DECLARED: fn() -> u8;
     }
     fn seven() -> u8 { 7 }
@@ -74,8 +66,6 @@ fn the_macro_declares_a_usable_static() {
     assert_eq!(DECLARED.name(), "DECLARED");
 }
 
-/// The relaxed reader returns the same function: the cheaper load changes
-/// the ordering, not the value.
 #[test]
 fn the_relaxed_reader_agrees() {
     let h: Hook<F> = Hook::new("t");
@@ -84,18 +74,12 @@ fn the_relaxed_reader_agrees() {
     assert_eq!(h.get_relaxed().unwrap()(1), 3);
 }
 
-/// A hook is a word, its name and a zero-sized marker: the kernel carries
-/// about eighty of them in one page.
+/// A word, its name and a zero-sized marker: the kernel carries about eighty of them in one page.
 #[test]
 fn a_hook_is_small() {
     assert_eq!(core::mem::size_of::<Hook<fn()>>(), core::mem::size_of::<usize>() + core::mem::size_of::<&str>());
 }
 
-// ── The linker scripts ────────────────────────────────────────────────────
-
-/// Every kernel linker script, as the build selects them (kernel/Makefile
-/// rules: `linker.ld` riscv64 QEMU and boards, `-fleet`/`-embedded` the
-/// riscv64 profiles, `-aarch64`, `-x86_64` and its Limine twin).
 const SCRIPTS: [(&str, &str); 6] = [
     ("linker.ld", include_str!("../../../../arch/riscv/boot/linker.ld")),
     ("linker-fleet.ld", include_str!("../../../../arch/riscv/boot/linker-fleet.ld")),
@@ -105,8 +89,7 @@ const SCRIPTS: [(&str, &str); 6] = [
     ("linker-x86_64-limine.ld", include_str!("../../../../arch/x86_64/boot/linker-x86_64-limine.ld")),
 ];
 
-/// The scripts on disk are all of them: a seventh kernel script added without
-/// the section fails here instead of linking an unprotected kernel.
+/// The scripts on disk are all of them: a seventh kernel script added without the section fails here instead of linking an unprotected kernel.
 #[test]
 fn every_kernel_linker_script_is_covered() {
     let arch = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../arch");
@@ -123,28 +106,44 @@ fn every_kernel_linker_script_is_covered() {
     assert_eq!(on_disk, listed, "arch/*/boot/linker*.ld and SCRIPTS disagree");
 }
 
+/// `ALIGN(` followed by a page-size argument, at the start of `s`.
+fn page_align_at(s: &str) -> bool {
+    ["ALIGN(4K)", "ALIGN(AZOS_PAGE_SIZE)"].iter().any(|a| s.starts_with(a))
+}
+
+/// The start symbol is either the first statement of a page-aligned output section, or sits right after a page
+/// re-align of the location counter with no output section in between; the end symbol follows a page re-align that
+/// comes after the input rule. Both layouts are in use (x86_64 seals `.dynamic` too, so its symbols sit outside).
 #[test]
 fn every_kernel_linker_script_has_the_section_page_aligned_at_both_ends() {
     for (name, ld) in SCRIPTS {
-        let at = ld.find(".data.ro_after_init :")
-            .or_else(|| ld.find(".data.ro_after_init : "))
-            .unwrap_or_else(|| panic!("{name}: no .data.ro_after_init output section"));
-        let body = &ld[at..];
-        let close = body.find('}').unwrap_or_else(|| panic!("{name}: section unterminated"));
-        let sect = &body[..close];
-        assert!(sect.contains("ALIGN("), "{name}: the section start is not aligned");
-        let start = sect.find("__ro_after_init_start = .;").unwrap_or_else(|| panic!("{name}: no start symbol"));
-        let input = sect.find("*(.data.ro_after_init)").unwrap_or_else(|| panic!("{name}: no input rule"));
-        let realign = sect.rfind(". = ALIGN(").unwrap_or_else(|| panic!("{name}: the end is not aligned"));
-        let end = sect.find("__ro_after_init_end = .;").unwrap_or_else(|| panic!("{name}: no end symbol"));
-        assert!(start < input && input < realign && realign < end,
-            "{name}: start symbol, input, re-align and end symbol are out of order");
+        let find = |pat: &str| ld.find(pat).unwrap_or_else(|| panic!("{name}: no `{pat}`"));
+        let at = find(".data.ro_after_init :");
+        let start = find("__ro_after_init_start = .;");
+        let input = find("*(.data.ro_after_init)");
+        let end = find("__ro_after_init_end = .;");
+        assert!(start < input && at < input && input < end, "{name}: start symbol, section, input rule and end symbol are out of order");
+
+        if start > at {
+            let brace = at + ld[at..].find('{').unwrap_or_else(|| panic!("{name}: section has no body"));
+            let header = &ld[at..brace];
+            let align = header.find("ALIGN(").unwrap_or_else(|| panic!("{name}: the section start is not aligned"));
+            assert!(page_align_at(&header[align..]), "{name}: the section is not page-aligned");
+            assert!(brace < start && ld[brace + 1..start].trim().is_empty(), "{name}: the start symbol is not the first statement of the section");
+        } else {
+            let realign = ld[..start].rfind(". = ALIGN(").unwrap_or_else(|| panic!("{name}: nothing aligns the start symbol"));
+            assert!(page_align_at(&ld[realign + 4..]), "{name}: the start symbol is not page-aligned");
+            assert!(!ld[realign..start].contains(['{', '}']), "{name}: an output section between the page re-align and the start symbol");
+        }
+
+        let realign = ld[..end].rfind(". = ALIGN(").unwrap_or_else(|| panic!("{name}: the end is not aligned"));
+        assert!(input < realign, "{name}: the end is not re-aligned after the input rule");
+        assert!(page_align_at(&ld[realign + 4..]), "{name}: the end is not page-aligned");
+        assert!(!ld[realign..end].contains("*("), "{name}: an input rule between the re-align and the end symbol");
     }
 }
 
-/// The discriminating check: `.data`'s own glob (`*(.data .data.*)`) would
-/// take `.data.ro_after_init` input first if the section were listed after
-/// it, and the hooks would be written into plain `.data`, never sealed.
+/// `.data`'s glob `*(.data .data.*)` would take `.data.ro_after_init` if this section were listed after it, and the hooks would land in plain `.data`, never sealed.
 #[test]
 fn the_section_precedes_the_data_glob_and_sits_in_the_data_range() {
     for (name, ld) in SCRIPTS {

@@ -1,23 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The JH7110 board controllers (GPIO, I2C, PWM, watchdog, temperature
-//! sensor) bind to their device-tree nodes through the hardware
-//! bus: the real `crates/drivers/*/hwbus.ids` rows decide, the node gives the
-//! window and the interrupt, and the SoC frameworks give the node its
-//! resources before the driver is asked.
-//!
-//! This covers the row-to-device mapping and the order of the calls. The
-//! kernel's record probes (`kernel/src/boot/driver_records.rs`: map the window, hand the
-//! base to `gpio_attach` / `i2c_attach` / ...) are board territory; the
-//! window bookkeeping they end in is `tests/host/drivers-tests`'
-//! `window_tests`.
-//!
-//! Canary (removes what a row relies on, the named rows must FAIL): take the
-//! `boot` word off a line of `crates/drivers/{gpio,bus,actuator,sys}/hwbus.ids`
-//! and `a_topology_only_image_still_binds_the_controllers_the_kernel_drives`
-//! goes red; put the sys pad controller back in `crates/drivers/soc/hwbus.ids`
-//! and every row here stops at the table builder, which refuses an id with two
-//! owners.
+//! Board controllers bind through hardware bus rows, with SoC resources provided before probing.
+//! Canary: removing a `boot` word prevents binding; duplicate ownership makes the table builder refuse the id.
 use crate::bind_tests::{Rig, JH};
 use crate::support::*;
 use azos_hwbus::{
@@ -32,9 +16,7 @@ use azos_soc::NodeId;
 
 const RESET: u8 = effect::KIND_RESET;
 
-/// Every native row the tree's `hwbus.ids` files carry, read from the files
-/// themselves with every `if=` condition taken as met (the image these rows
-/// are for: a VisionFive 2 with the thermal framework).
+/// Read native `hwbus.ids` rows with every `if=` condition met.
 fn native_table() -> Vec<NativeEntry> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../crates/drivers");
     let mut files: Vec<_> = std::fs::read_dir(&dir)
@@ -66,9 +48,7 @@ fn native_table() -> Vec<NativeEntry> {
     out
 }
 
-/// A node of the controllers' tree: where it is, what it is, its interrupt and
-/// the reset line it asks for (a distinct one each, so the log says whose
-/// resources were given; ids the JH7110 SYS CRG has as lines).
+/// Distinct reset lines identify each node’s resources in the log.
 struct Node {
     name: &'static str,
     compat: &'static [&'static str],
@@ -83,15 +63,13 @@ const I2C2: Node = Node { name: "i2c@10050000", compat: &["snps,designware-i2c"]
 const I2C5: Node = Node { name: "i2c@12050000", compat: &["snps,designware-i2c"], base: 0x1205_0000, size: 0x1_0000, irq: 41, reset: 22 };
 const PWM: Node = Node { name: "pwm@120d0000", compat: &["starfive,jh7110-pwm", "opencores,pwm-v1"], base: 0x120d_0000, size: 0x1_0000, irq: 0, reset: 23 };
 const WDT: Node = Node { name: "watchdog@13070000", compat: &["starfive,jh7110-wdt"], base: 0x1307_0000, size: 0x1_0000, irq: 92, reset: 26 };
-/// The general-purpose AXI DMA controller: no row claims it (no kernel code
-/// moves data through it).
+/// No row claims the general-purpose AXI DMA controller.
 const DMA: Node = Node { name: "dma-controller@16050000", compat: &["starfive,jh7110-axi-dma"], base: 0x1605_0000, size: 0x1_0000, irq: 73, reset: 27 };
 const TEMP: Node = Node { name: "temperature-sensor@120e0000", compat: &["starfive,jh7110-temp"], base: 0x120e_0000, size: 0x1_0000, irq: 122, reset: 29 };
 /// The crypto engine's ARM PL080 (`sdma@16008000`): nothing claims it.
 const SDMA: Node = Node { name: "dma-controller@16008000", compat: &["arm,pl080", "arm,primecell"], base: 0x1600_8000, size: 0x1_0000, irq: 29, reset: 31 };
 
-/// A JH7110-shaped tree with the nodes given (document order), plus a node a
-/// board leaves `status = "disabled"` (the SoC's i2c0).
+/// Nodes in document order, plus the disabled i2c0 node.
 fn tree(nodes: &[&Node]) -> Vec<u8> {
     let mut b = Builder::new();
     b.cells("#address-cells", &[2]).cells("#size-cells", &[2]);
@@ -127,8 +105,7 @@ fn tree(nodes: &[&Node]) -> Vec<u8> {
     b.finish()
 }
 
-/// What the kernel does with the blob (`enumerate_firmware`): one device per
-/// enabled node, in document order, with the node it came from.
+/// Enumerate enabled nodes in document order.
 fn enumerate(blob: &[u8], bus: &mut hw::Bus) -> Vec<Handle> {
     let mut hs = Vec::new();
     // SAFETY: `blob` is a well-formed tree the builder made.
@@ -148,11 +125,8 @@ impl hw::Sink for Quiet {
     fn event(&mut self, _ev: &hw::Event<'_>) {}
 }
 
-/// The kernel's driver registry over a rig: the node's resources before the
-/// driver (except for a driver whose node the SoC framework drives itself, the
-/// `gpio` of the pad controller: `NO_RESOURCES` in `kernel/src/boot/hwbus.rs`),
-/// and the probe recorded. The record-only driver (`soc`: the clock controller
-/// the kernel brought up before the bus) neither asks for resources nor probes.
+/// Supply the node's resources before probing. The pad controller is already driven by the framework.
+/// The SoC framework also has a record-only driver entry.
 struct Registry<'r, 'p, 'f> {
     rig: &'r mut Rig<'p>,
     fdt: &'r Fdt<'f>,
@@ -194,7 +168,6 @@ fn rules<'a>(native: &'a [NativeEntry], policy: Policy) -> hw::Rules<'a> {
     hw::Rules::new(native, &[], policy)
 }
 
-/// Run `f` over a registry on the rig for `blob`.
 fn with_registry<R>(blob: &[u8], f: impl FnOnce(&mut hw::Bus, &mut Registry<'_, '_, '_>, &[Handle]) -> R) -> R {
     let fdt = Fdt::parse(blob).unwrap();
     let mut st = Storage::new();
@@ -246,8 +219,7 @@ fn the_resources_come_first_for_every_controller_but_the_pad_controllers_gpio() 
 #[test]
 fn a_node_the_tree_does_not_have_is_an_absent_driver_not_a_fault() {
     let native = native_table();
-    // No watchdog, no PWM, no DMA controller, no sensor; the SoC's disabled
-    // i2c0 is in the tree and not a device.
+    // Keep the disabled I2C0 node in the fixture to exercise skipping it during discovery.
     let blob = tree(&[&GPIO, &I2C2]);
     with_registry(&blob, |bus, reg, hs| {
         bus.bind_all(&rules(&native, Policy::Auto), reg, &mut Quiet);
@@ -271,14 +243,13 @@ fn a_node_that_is_not_the_controller_the_driver_is_for_binds_nothing() {
     });
 }
 
+/// Canary: remove a `boot` tag from a controller row in gpio, bus, actuator or sys/hwbus.ids.
 #[test]
 fn a_topology_only_image_still_binds_the_controllers_the_kernel_drives() {
     let native = native_table();
     with_registry(&all_nodes(), |bus, reg, hs| {
         bus.bind_all(&rules(&native, Policy::TopologyOnly), reg, &mut Quiet);
-        // The six controllers and the clock controller's record (the SoC
-        // frameworks' own `boot` row) bind; the AXI DMA controller and the
-        // PL080 have no row and none is refused by the policy.
+        // Expect six driver probes and one SoC framework boot record. The two DMA nodes have no native rows.
         let bound = hs.iter().filter(|h| bus.get(**h).unwrap().state == State::Bound).count();
         assert_eq!(bound, 7, "{:?}", reg.calls);
         assert_eq!(reg.probed.len(), 6);
@@ -286,6 +257,7 @@ fn a_topology_only_image_still_binds_the_controllers_the_kernel_drives() {
     });
 }
 
+/// Canary: add the SYS pad controller to soc/hwbus.ids and the duplicate owner must be refused.
 #[test]
 fn the_pad_controller_is_the_gpio_not_a_record() {
     let native = native_table();
@@ -305,7 +277,7 @@ fn the_safety_read_drivers_bind_in_their_own_stage_before_the_rest() {
     let native = native_table();
     with_registry(&all_nodes(), |bus, reg, hs| {
         let rules = rules(&native, Policy::TopologyOnly);
-        // Stage 1 (after the SoC frameworks): the e-stop GPIO and the watchdog.
+        // The first stage follows the SoC frameworks and binds the e-stop GPIO and watchdog.
         let stage = |names: &'static [&'static str]| move |_: &Device, v: &Verdict<'_>| {
             matches!(v, Verdict::Bind(Choice::Native(n)) if names.contains(n))
         };
@@ -313,7 +285,7 @@ fn the_safety_read_drivers_bind_in_their_own_stage_before_the_rest() {
         let first: Vec<&str> = reg.probed.iter().map(|p| p.0.as_str()).collect();
         assert_eq!(first, ["gpio", "wdt"]);
         assert_eq!(bus.get(hs[2]).unwrap().state, State::Detected, "the I2C waits for the board hardware stage");
-        // Stage 2 (`install_board_hw`): the rest.
+        // Board hardware installation binds the remaining controllers in the second stage.
         bus.bind_where(&rules, reg, &mut Quiet, &stage(&["i2c", "pwm", "sfctemp"]));
         let all: Vec<&str> = reg.probed.iter().map(|p| p.0.as_str()).collect();
         assert_eq!(all, ["gpio", "wdt", "i2c", "i2c", "pwm", "sfctemp"]);
@@ -321,40 +293,20 @@ fn the_safety_read_drivers_bind_in_their_own_stage_before_the_rest() {
     });
 }
 
-// ── The device-window budget ───────────────────────────────────────────────
 
 fn repo_file(rel: &str) -> String {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").join(rel);
     std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
 }
 
-/// The upper bound of the device windows a VisionFive 2 image records
-/// (`vmm::map_mmio_region`, one record each), counted from the sources that
-/// create them:
-///
-/// - the console UART and the PLIC (`early_main`), plus the windows the
-///   StarFive drivers brought up outside the bus's stages map from their
-///   nodes with every optional feature on (`map_window(&..)`/`map_reg(&..)`
-///   under a `starfive` or `hdmi` cfg: the MAC, the UART bridge, the
-///   display's two);
-/// - the SoC frameworks' register windows, at most `MAX_WINDOWS_JH7110` (a CRG that
-///   is clock and reset provider shares one, so the bound is loose);
-/// - one window per `map_window` probe of the driver records that a `vf2` image
-///   compiles (the PL022 SPI master, `spi-pl022`, among them; the pad
-///   controller's own, even though the framework maps it too: the record
-///   de-duplicates, but the bound assumes the frameworks failed), and the I2C
-///   arm once per bus it can attach.
+/// Budget early UART and PLIC, framework windows, driver probes, and one I2C mapping per bus.
+/// Include the pad controller's driver mapping in case the framework did not get it.
 fn vf2_window_bound() -> usize {
-    // The probes are the driver records'; the helpers some of them call, and
-    // the windows mapped outside the bus's stages, are the bus's and the
-    // network bring-up's.
+    // Include the driver records, their mapping helpers, and bring-up that maps windows outside the bus stages.
     let probes = repo_file("kernel/src/boot/hwbus.rs")
         + &repo_file("kernel/src/boot/driver_records.rs")
         + &repo_file("kernel/src/boot/net.rs");
-    // Only what a VisionFive 2 image compiles: the `#[cfg(..)]` line above
-    // names `starfive` (or `hdmi`, which needs it), or `i2c-dw` or
-    // `spi-pl022`, which BOARD_VF2 defaults on (the Raspberry Pi mailbox and the K1's sensor and
-    // SD hosts are other boards' windows).
+    // Count `starfive`/`hdmi`, `i2c-dw`, and `spi-pl022` paths because VisionFive 2 can compile them.
     let mut cfg = "";
     let (mut arms, mut fixed) = (0, 0);
     for l in probes.lines().map(str::trim) {
@@ -392,15 +344,10 @@ fn vf2_window_default() -> usize {
         .expect("a `default N if BOARD_VF2` line")
 }
 
+/// Canary: remove or lower `default 32 if BOARD_VF2` for MAX_MMIO_REGIONS, or add a mapping past its headroom.
+/// An exhausted record table can leave the GPIO e-stop line absent.
 #[test]
 fn the_vf2_window_budget_fits_the_kconfig_default() {
-    // **Canary.** Delete the `default 32 if BOARD_VF2` line of MAX_MMIO_REGIONS
-    // (the generic 16 is what the board had): the lookup finds none and this
-    // row goes red; set it to 16 and the bound exceeds it. Add a `map_window`
-    // probe to `kernel/src/boot/driver_records.rs` past the headroom: red as well. The
-    // failure it guards: a full record makes the bind of a later controller
-    // `Failed`, and when that controller is the GPIO the e-stop line is
-    // silently absent.
     let (bound, default) = (vf2_window_bound(), vf2_window_default());
     assert!(bound <= default, "a VisionFive 2 can record {bound} device windows, MAX_MMIO_REGIONS defaults to {default}");
 }

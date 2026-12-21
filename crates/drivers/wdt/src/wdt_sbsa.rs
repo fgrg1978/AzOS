@@ -1,38 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The Arm SBSA Generic Watchdog (Kconfig `WDT_SBSA`): the register logic,
-//! over two frames the caller maps. `wdt.rs` holds the windows and hands this
-//! module to the system watchdog.
+//! Arm SBSA Generic Watchdog (`WDT_SBSA`). The caller maps both frames.
+//! The parent module holds the windows and installs this as the system
+//! watchdog.
 //!
-//! Found as a device-tree node `arm,sbsa-gwdt` whose `reg` is the control
-//! frame first and the refresh frame second (Linux `sbsa_gwdt.c`:
-//! platform resources 0 and 1). The ACPI description (GTDT watchdog entries)
-//! needs an aarch64 ACPI table walk the kernel does not have yet.
+//! Device tree node `arm,sbsa-gwdt`: `reg` is the control frame, then the
+//! refresh frame (Linux `sbsa_gwdt.c`, resources 0 and 1). ACPI GTDT
+//! watchdog entries need an aarch64 table walk this kernel does not do yet.
 //!
-//! **Two stages, one reset.** The counter compares the system counter
-//! against `WCV`; an expiry raises WS0 and reloads `WCV` with `WOR` more
-//! ticks, and a second expiry without a refresh raises WS1, which the
-//! platform wires to its reset. Nothing here takes the WS0 interrupt, so the
-//! reset comes two `WOR` periods after the last refresh: `WOR` is half the
-//! timeout (Linux's single-stage mode, `action=0`, the default).
+//! Two stages, one reset. The counter is compared with `WCV`. The first
+//! expiry raises WS0 and adds `WOR` ticks to `WCV`. A second expiry with no
+//! refresh raises WS1, which the platform wires to reset. WS0 is left
+//! alone, so reset comes two `WOR` periods after the last refresh. `WOR`
+//! is half the requested timeout (Linux single-stage mode, `action=0`,
+//! the default).
 //!
-//! **The counter runs at the system counter's rate**, `CNTFRQ_EL0`, read
-//! live by the caller (`timebase::freq`), never the Kconfig `TIMER_FREQ`.
+//! The counter runs at the system counter rate, `CNTFRQ_EL0`. The caller
+//! reads it (`timebase::freq`) and passes it in. Kconfig `TIMER_FREQ` is
+//! the wrong clock.
 //!
 //! Control frame:
 //!
 //! ```text
 //! 0x000  WCS     bit 0 EN, bit 1 WS0, bit 2 WS1 (status)
-//! 0x008  WOR     offset: 32 bits (architecture version 0), 48 bits over
-//!                0x008/0x00C (version 1, low word first); a write refreshes
-//! 0xFCC  W_IIDR  bits 19:16 the architecture version
+//! 0x008  WOR     32 bits on architecture version 0; 48 bits across
+//!                0x008 and 0x00C on version 1, low word first. A write
+//!                refreshes the watchdog.
+//! 0xFCC  W_IIDR  bits 19:16 are the architecture version
 //! ```
 //!
-//! Refresh frame: `0x000 WRR`, any write refreshes.
+//! Refresh frame: any write to `0x000 WRR` refreshes.
 
 use azos_drvkit::Mmio;
 
-/// The two frames of one watchdog.
+/// Control frame and refresh frame of one watchdog.
 pub struct Frames<C, R> {
     pub ctrl: C,
     pub refresh: R,
@@ -45,24 +46,22 @@ pub const WRR: usize = 0x000;
 
 pub const WCS_EN: u32 = 1 << 0;
 
-/// The smallest window either frame must have: `W_IIDR` sits at 0xFCC.
-pub const FRAME_BYTES: u64 = 0x1000;
+/// Both frames are at least this long. `W_IIDR` sits at 0xFCC.
+pub const SBSA_FRAME_MIN_BYTES: u64 = 0x1000;
 
-/// The architecture version (`W_IIDR` bits 19:16): 0 has a 32-bit `WOR`,
-/// 1 and later a 48-bit one.
+/// Version 0 has a 32-bit `WOR`. Later versions have 48 bits.
 pub fn version(f: &Frames<impl Mmio, impl Mmio>) -> u32 {
     (f.ctrl.read32(W_IIDR) >> 16) & 0xF
 }
 
-/// The largest `WOR` the version holds.
+/// Largest `WOR` this architecture version can hold.
 pub const fn wor_max(version: u32) -> u64 {
     if version == 0 { u32::MAX as u64 } else { (1 << 48) - 1 }
 }
 
-/// `WOR` for a reset `timeout_ms` after the last refresh at `cntfrq` Hz
-/// (half the timeout, see the module note), and the timeout that `WOR`
-/// actually gives, ms: the request clamped to what the version's `WOR` can
-/// hold. At least one tick.
+/// `WOR` for a reset `timeout_ms` after the last refresh, at `cntfrq` Hz.
+/// Half the timeout: WS1 is the second stage. Clamped to what this version's
+/// `WOR` can hold, and at least one tick. Also returns that timeout in ms.
 pub fn wor_for_ms(timeout_ms: u32, cntfrq: u64, version: u32) -> (u64, u32) {
     let max = wor_max(version);
     let wor = (cntfrq.saturating_mul(timeout_ms as u64) / 2000).clamp(1, max);
@@ -70,7 +69,7 @@ pub fn wor_for_ms(timeout_ms: u32, cntfrq: u64, version: u32) -> (u64, u32) {
     (wor, armed)
 }
 
-/// Arm: stop, load `WOR` (which refreshes), refresh, enable.
+/// Program `WOR` while stopped. That write refreshes; then `WRR`, then enable.
 pub fn arm(f: &Frames<impl Mmio, impl Mmio>, wor: u64, version: u32) {
     f.ctrl.write32(WCS, 0);
     f.ctrl.write32(WOR, wor as u32);
@@ -81,12 +80,12 @@ pub fn arm(f: &Frames<impl Mmio, impl Mmio>, wor: u64, version: u32) {
     f.ctrl.write32(WCS, WCS_EN);
 }
 
-/// Refresh: the counter starts a new first stage.
+/// Starts a new first stage.
 pub fn kick(f: &Frames<impl Mmio, impl Mmio>) {
     f.refresh.write32(WRR, 0);
 }
 
-/// Stop the counter.
+/// Clearing `WCS` stops the counter.
 pub fn disarm(f: &Frames<impl Mmio, impl Mmio>) {
     f.ctrl.write32(WCS, 0);
 }

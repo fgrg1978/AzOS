@@ -2,8 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Host tests for `azos_cam_ring`.
 //!
-//! A reader cannot write a frame. This must not compile, because a frame's
-//! bytes are a shared slice:
+//! A reader cannot write a frame. Its bytes are a shared slice, so this must not compile.
 //!
 //! ```compile_fail,E0594
 //! use azos_cam_ring::{FramePool, Policy};
@@ -12,8 +11,7 @@
 //! f.bytes()[0] = 1;
 //! ```
 //!
-//! Nor can it keep a frame past its reference: the frame borrows the pool and
-//! ends with the read.
+//! Nor can it keep a frame past its reference. The frame borrows the pool and ends with the read.
 //!
 //! ```compile_fail,E0597
 //! use azos_cam_ring::{FramePool, Policy};
@@ -25,7 +23,7 @@
 //! let _ = bytes;
 //! ```
 //!
-//! The control for both: the same calls, reading and not keeping, build.
+//! The same calls, reading and not keeping, build.
 //!
 //! ```
 //! use azos_cam_ring::{FramePool, Policy};

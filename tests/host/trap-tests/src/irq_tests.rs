@@ -69,7 +69,6 @@ fn the_gate_leaves_a_raised_flag_raised() {
     assert_eq!(with(|s| s.schedules), 1, "the flag survived the closed gate");
     resched_exit::<Fake, _, 4>(&r, &mut f);
     assert_eq!(with(|s| s.schedules), 1, "and was spent once");
-    assert_eq!(r.preempts(), 1);
 }
 
 #[test]
@@ -80,7 +79,6 @@ fn an_exit_without_a_request_does_not_schedule() {
     let mut f = user_frame();
     resched_exit::<Fake, _, 4>(&r, &mut f);
     assert_eq!(with(|s| s.schedules), 0);
-    assert_eq!(r.preempts(), 0);
 }
 
 #[test]

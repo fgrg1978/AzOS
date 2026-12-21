@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Driver records: the generated ids, unbind and rebind through a record, the
-//! post-unbind check, and the order a system suspend takes devices down in.
-//!
-//! The environment is a fake with books: which device holds which interrupt
-//! line, live DMA and its window. A line is held by one device at a time, so a
-//! rebind whose earlier unbind left the line bound is refused, as the kernel's
-//! line binding refuses it.
+//! A line is held by one device at a time, so a rebind after a leaked unbind is refused.
 
 use super::{rules, virtio, Recorder, NATIVE_FIX};
 use azos_hwbus::pattern::first_overlap;
@@ -25,14 +19,11 @@ struct FakeEnv {
     irq: BTreeMap<u32, u32>,
     dma: Vec<u32>,
     window: Vec<u32>,
-    /// Devices whose suspend fails.
     refuse_suspend: Vec<u32>,
-    /// Lines enabled on an interrupt-controller context (a hart), as
-    /// `(line, hart)`; each device's line is booked with the hart it was
-    /// enabled on.
+    /// Lines enabled on an interrupt-controller context, as `(line, hart)`.
+    /// Each device's line is booked with the hart it was enabled on.
     enabled: Vec<(u32, u32)>,
     booked_hart: BTreeMap<u32, u32>,
-    /// The hart the op runs on.
     hart: u32,
     log: Vec<String>,
 }
@@ -50,8 +41,7 @@ impl Env for FakeEnv {
     }
 }
 
-/// A line another device holds is refused; one this device still holds (a
-/// re-probe after a leaked unbind) is kept.
+/// A line another device holds is refused. One this device still holds, after a leaked unbind, is kept.
 fn probe(env: &mut FakeEnv, h: Handle, dev: &Device) -> Result<(), ProbeError> {
     if env.irq.get(&dev.irq).is_some_and(|&o| o != h.0) {
         return Err(ProbeError::Busy);
@@ -65,13 +55,12 @@ fn probe(env: &mut FakeEnv, h: Handle, dev: &Device) -> Result<(), ProbeError> {
     Ok(())
 }
 
-/// Another driver for the NIC: what a later topology may choose.
+/// A second NIC driver, the one a later topology may choose.
 fn probe_b(env: &mut FakeEnv, h: Handle, _dev: &Device) -> Result<(), ProbeError> {
     env.log.push(format!("probe-b {}", h.0));
     Ok(())
 }
 
-/// DMA stopped, window forgotten, then the line.
 fn unbind(env: &mut FakeEnv, h: Handle, dev: &Device) -> Result<(), ProbeError> {
     env.dma.retain(|&x| x != h.0);
     env.window.retain(|&x| x != h.0);
@@ -82,7 +71,6 @@ fn unbind(env: &mut FakeEnv, h: Handle, dev: &Device) -> Result<(), ProbeError> 
     Ok(())
 }
 
-/// Forgets the interrupt line.
 fn leaky_unbind(env: &mut FakeEnv, h: Handle, _dev: &Device) -> Result<(), ProbeError> {
     env.dma.retain(|&x| x != h.0);
     env.window.retain(|&x| x != h.0);
@@ -106,7 +94,6 @@ fn record_only(_env: &mut FakeEnv, _h: Handle, _dev: &Device) -> Result<(), Prob
     Ok(())
 }
 
-/// Enables its line on the hart it runs on and books that hart.
 fn probe_on_hart(env: &mut FakeEnv, h: Handle, dev: &Device) -> Result<(), ProbeError> {
     probe(env, h, dev)?;
     env.enabled.push((dev.irq, env.hart));
@@ -114,14 +101,12 @@ fn probe_on_hart(env: &mut FakeEnv, h: Handle, dev: &Device) -> Result<(), Probe
     Ok(())
 }
 
-/// Masks the line on the context it was enabled on.
 fn unbind_booked_hart(env: &mut FakeEnv, h: Handle, dev: &Device) -> Result<(), ProbeError> {
     let hart = env.booked_hart[&h.0];
     env.enabled.retain(|&e| e != (dev.irq, hart));
     unbind(env, h, dev)
 }
 
-/// Masks the line on the hart the unbind runs on.
 fn unbind_this_hart(env: &mut FakeEnv, h: Handle, dev: &Device) -> Result<(), ProbeError> {
     let hart = env.hart;
     env.enabled.retain(|&e| e != (dev.irq, hart));
@@ -136,16 +121,16 @@ static CLEAN: Ops<Fake> = Ops {
 static LEAKY: Ops<Fake> = Ops { unbind: Unbind::<Fake>::Op(leaky_unbind), ..CLEAN };
 static NO_PM: Ops<Fake> = Ops { power: Power::Unsupported, ..CLEAN };
 static NET_B_OPS: Ops<Fake> = Ops { probe: probe_b, ..CLEAN };
-static NET_B: DriverIds = DriverIds { name: "other-net", ids: &[Pattern::pci(0x8086, 0x1234)], boot: false };
+static NET_B: DriverIds = DriverIds { name: "other-net", ids: &[Pattern::pci(0x8086, 0x1234)], boot: false, dma: false };
 static ON_HART: Ops<Fake> = Ops { probe: probe_on_hart, unbind: Unbind::<Fake>::Op(unbind_booked_hart), ..CLEAN };
 static THIS_HART: Ops<Fake> = Ops { probe: probe_on_hart, unbind: Unbind::<Fake>::Op(unbind_this_hart), ..CLEAN };
 static PINNED: Ops<Fake> = Ops { probe: record_only, unbind: Unbind::Pinned, power: Power::Stateless };
 
-static BLK: DriverIds = DriverIds { name: "virtio-blk", ids: &[Pattern::Virtio(2)], boot: false };
-static NET: DriverIds = DriverIds { name: "virtio-net", ids: &[Pattern::Virtio(1)], boot: false };
+static BLK: DriverIds = DriverIds { name: "virtio-blk", ids: &[Pattern::Virtio(2)], boot: false, dma: false };
+static NET: DriverIds = DriverIds { name: "virtio-net", ids: &[Pattern::Virtio(1)], boot: false, dma: false };
 static NET_PCI: DriverIds =
-    DriverIds { name: "virtio-net-pci", ids: &[Pattern::pci(0x1af4, 0x1041)], boot: false };
-static UART: DriverIds = DriverIds { name: "uart", ids: &[Pattern::Dt("ns16550a")], boot: true };
+    DriverIds { name: "virtio-net-pci", ids: &[Pattern::pci(0x1af4, 0x1041)], boot: false, dma: false };
+static UART: DriverIds = DriverIds { name: "uart", ids: &[Pattern::Dt("ns16550a")], boot: true, dma: false };
 
 fn table(net: &'static Ops<Fake>) -> [Record<Fake>; 4] {
     [
@@ -168,8 +153,7 @@ fn net_pci(irq: u32) -> Device {
     d
 }
 
-/// A bus with a disk (line 5), a NIC (6), a PCI NIC (7) and the console (10),
-/// bound in that order through `recs`.
+/// Disk on line 5, NIC on 6, PCI NIC on 7, console on 10, bound in that order.
 fn bound(recs: &[Record<Fake>], env: &mut FakeEnv) -> (Bus, Vec<Handle>) {
     let mut bus = Bus::new();
     let mut sink = Recorder::default();
@@ -193,10 +177,6 @@ fn name_of(bus: &Bus, h: Handle) -> String {
     }
 }
 
-// ── The generated records ───────────────────────────────────────────────
-
-/// One record's ids per driver name, every native id in its driver's record,
-/// and no id of one driver overlapping another driver's.
 #[test]
 fn the_generated_records_are_one_per_driver_and_every_id_has_one_owner() {
     assert!(!DRIVERS.is_empty());
@@ -221,8 +201,6 @@ fn the_generated_records_are_one_per_driver_and_every_id_has_one_owner() {
     assert_eq!(ids, NATIVE.len(), "an id is in no record or in two");
 }
 
-/// `native_drivers!` lists every record, in order, by index and identifier:
-/// what a host's record table is built from.
 #[test]
 fn the_record_list_macro_names_every_generated_record() {
     macro_rules! listed {
@@ -238,10 +216,7 @@ fn the_record_list_macro_names_every_generated_record() {
     }
 }
 
-// ── Unbind and rebind ───────────────────────────────────────────────────
-
-/// Each bound driver lets go once (its line, DMA and window all given back)
-/// and binds again, holding its line anew. Fails under `leak-canary`.
+/// Line, DMA and window are given back, then the driver binds again. Fails under `leak-canary`.
 #[test]
 fn unbind_and_rebind_each_bound_driver_once_and_the_device_is_driven_after() {
     let mut env = FakeEnv::default();
@@ -260,9 +235,8 @@ fn unbind_and_rebind_each_bound_driver_once_and_the_device_is_driven_after() {
     assert_eq!(probes, 6, "{:?}", env.log);
 }
 
-/// The canary's own row, permanent: an unbind that forgets the interrupt line
-/// is not taken on the driver's word. The device stays bound, the bus says
-/// what it holds, and the rebind is refused. Fails under `unbind-canary`.
+/// The canary's own row: an unbind that forgets the interrupt line is not taken.
+/// The device stays bound and the rebind is refused. Fails under `unbind-canary`.
 #[test]
 fn a_record_whose_unbind_leaves_the_irq_bound_keeps_its_device_and_the_rebind_fails() {
     let mut env = FakeEnv::default();
@@ -277,10 +251,7 @@ fn a_record_whose_unbind_leaves_the_irq_bound_keeps_its_device_and_the_rebind_fa
     assert!(!bus.rebind(hs[1], "virtio-net", &mut d, &mut sink));
 }
 
-/// A rebind to another driver after a leaked unbind never probes the new
-/// driver over hardware the old one still drives: the old driver is asked to
-/// bind again and keeps the device, its binding intact. Red with the rebind
-/// continuing on `Leaked`, or with no bound-device guard in the bind plan.
+/// Red if rebind continues on `Leaked`, or the bind plan has no bound-device guard. The old driver keeps the device.
 #[test]
 fn a_leaked_unbind_probes_the_old_driver_again_and_never_the_new_one() {
     let mut env = FakeEnv::default();
@@ -302,8 +273,6 @@ fn a_leaked_unbind_probes_the_old_driver_again_and_never_the_new_one() {
     assert_eq!(env.log, [format!("probe {n}")], "{:?}", sink.lines);
 }
 
-/// A bind decision is not made again for a device that is bound: no probe,
-/// no change of owner.
 #[test]
 fn a_bound_device_is_not_decided_again() {
     let mut env = FakeEnv::default();
@@ -330,7 +299,6 @@ fn a_pinned_record_keeps_its_device() {
     assert_eq!(sink.lines, ["unbind-refused uart0 uart"]);
 }
 
-/// A name the table has no record for is no driver.
 #[test]
 fn a_driver_without_a_record_is_not_probed() {
     let mut env = FakeEnv::default();
@@ -343,10 +311,7 @@ fn a_driver_without_a_record_is_not_probed() {
     assert!(sink.lines.iter().any(|l| l.ends_with("virtio-net NoSuchDriver")), "{:?}", sink.lines);
 }
 
-// ── System suspend ──────────────────────────────────────────────────────
-
-/// Bound in an order that is not slot order: the PCI NIC first, then the disk,
-/// then the NIC (and the console, bound before them all at boot).
+/// Bind order is not slot order: PCI NIC, then the disk, then the NIC. The console was bound at boot.
 fn staged(recs: &[Record<Fake>], env: &mut FakeEnv) -> (Bus, Vec<Handle>) {
     let mut bus = Bus::new();
     let mut sink = Recorder::default();
@@ -364,7 +329,7 @@ fn staged(recs: &[Record<Fake>], env: &mut FakeEnv) -> (Bus, Vec<Handle>) {
     (bus, hs)
 }
 
-/// Down newest bind first, up oldest first; the console has nothing to save.
+/// The console has nothing to save, so it is absent from the log.
 #[test]
 fn a_suspend_takes_devices_down_newest_bind_first_and_brings_them_back_oldest_first() {
     let mut env = FakeEnv::default();
@@ -391,8 +356,7 @@ fn a_suspend_takes_devices_down_newest_bind_first_and_brings_them_back_oldest_fi
     assert!(sink.lines.is_empty(), "{:?}", sink.lines);
 }
 
-/// All or nothing: the disk refuses, the NIC already down comes back, the PCI
-/// NIC is never asked, and the suspend is refused with one blocker.
+/// The disk refuses, the NIC already down comes back, and the PCI NIC is never asked.
 #[test]
 fn a_device_that_will_not_go_down_brings_the_others_back_and_refuses_the_suspend() {
     let mut env = FakeEnv::default();
@@ -409,7 +373,6 @@ fn a_device_that_will_not_go_down_brings_the_others_back_and_refuses_the_suspend
     assert_eq!(sink.lines, ["suspend-refused virtio@10001000 virtio-blk Busy"]);
 }
 
-/// A bound driver with no power ops blocks the suspend.
 #[test]
 fn a_driver_without_power_ops_refuses_the_suspend() {
     let mut env = FakeEnv::default();
@@ -420,8 +383,7 @@ fn a_driver_without_power_ops_refuses_the_suspend() {
     assert_eq!(sink.lines, ["suspend-refused virtio@10002000 virtio-net Unsupported"]);
 }
 
-/// The fixtures bind through the records the test table names, not the
-/// generated one: the fixture table is the one `rules` reads.
+/// The fixtures bind through the test table, the one `rules` reads, not the generated records.
 #[test]
 fn the_fixture_drivers_are_the_fixture_table_s() {
     for r in table(&CLEAN).iter() {
@@ -429,10 +391,7 @@ fn the_fixture_drivers_are_the_fixture_table_s() {
     }
 }
 
-/// A line enabled on one hart's context and given back from another: masked
-/// on the context it was enabled on, the unbind is clean; masked only on the
-/// hart the unbind runs on, the line is still live on the first and the bus
-/// keeps the device (the riscv PLIC / IMSIC case).
+/// Masked on the context it was enabled on, the unbind is clean. Masked only on the unbind's hart, the PLIC or IMSIC line stays live and the bus keeps the device.
 #[test]
 fn a_line_is_given_back_on_the_context_it_was_enabled_on() {
     for (ops, clean) in [(&ON_HART, true), (&THIS_HART, false)] {

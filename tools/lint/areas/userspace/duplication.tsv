@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Baseline of tools/lint/duplication_lint.py: the clusters of duplicated code, one line per pair of
+# files that share clones (the same file twice for a clone inside it): the tokens of the first file
+# inside a clone shared with the second, biggest first. A cluster may not grow and no new one may
+# appear; when one shrinks or goes, lower it in the same commit with
+# `python3 tools/lint/duplication_lint.py --update`.
+# tokens	file	file
+2289	crates/core/libsys/src/lib.rs	crates/core/libsys/src/lib.rs
+1657	crates/core/libsys/src/lib.rs	crates/core/stdrt/src/sys.rs
+286	crates/core/stdrt/src/net.rs	crates/core/stdrt/src/net.rs
+220	crates/core/stdrt/src/sys.rs	crates/core/stdrt/src/sys.rs
+155	crates/core/stdrt/src/alloc.rs	userspace/lib/ualloc/src/native.rs

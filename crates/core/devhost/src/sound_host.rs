@@ -1,25 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! virtio-sound period streams, device 0 (`azos_devif::sound`).
-//!
-//! One stream each way; a second `open` is `BUSY`. Queues re-resolve in
-//! place, so a freed region ends the stream. The arena is a pinned `Contig`
-//! the device DMAs until `close`; a device that will not reset keeps the pin.
-//!
-//! [`pump`] also polls (`ready` has no doorbell). [`release_all`] only marks
-//! a dead stream: close talks to the device, and the exit hook must not wait.
-//!
-//! Capture needs the requester's `mic` effect (default-deny), recorded every
-//! attempt. The requester is the caller or the task `on_behalf` names; a
-//! warrant the caller lacks is `MIC_NO_REQUEST`. The server's class is not
-//! asked. The console line is written before the device. `AUDIO_CAPTURE`
-//! off: capture `open` is `UNSUPPORTED` and unrecorded.
+//! Device 0 virtio-sound, one stream each way (`BUSY` on a second `open`). A freed queue region ends the stream, and a device that will not reset keeps the pin. [`pump`] polls because `ready` has no doorbell. [`release_all`] only marks a dead stream, so the exit hook does not wait on the device.
+//! Capture needs the requester's `mic` effect (default-deny), not the server's class, and every attempt is recorded: a refusal at the gate, `MIC_OPEN_FAILED` when a later check or the device fails, `MIC_ADMITTED` once the stream is open (before it can start), `MIC_ENDED` when it closes. The requester is the caller or the task `on_behalf` names, and a warrant the caller lacks is `MIC_NO_REQUEST`. The console line is written before the device and at every log level. `AUDIO_CAPTURE` off: capture `open` is `UNSUPPORTED` and unrecorded.
 
 use azos_abi::cap::CapPerms;
 use azos_decision::{Rule, Verdict};
 use azos_devif::sound::{
-    self as snd, capture_reason, Info, Opened, Params, Period, Status, DIR_CAPTURE, DIR_PLAYBACK, MIC_ADMITTED, MIC_NO_REQUEST,
-    NO_PERIOD, PERIOD_CANCELLED, PERIOD_END, SLOT_WORDS,
+    self as snd, capture_reason, Info, Opened, Params, Period, Status, DIR_CAPTURE, DIR_PLAYBACK, MIC_ADMITTED, MIC_ENDED, MIC_NO_REQUEST,
+    MIC_OPEN_FAILED, NO_PERIOD, PERIOD_CANCELLED, PERIOD_END, SLOT_WORDS,
 };
 use azos_devif::{outcome, Lent, Out};
 use azos_drv_virtio::virtio::snd as dev;
@@ -44,17 +32,16 @@ const fn dir_of(d: usize) -> u32 {
 /// Periods moved from `ready` in one pass, so a flood cannot starve the other stream.
 const FEED_MAX: usize = snd::PERIODS_MAX as usize;
 
-/// A stream a task opened.
 struct Hosted {
     /// Who the stream is for. A server's capture names the client; `OWNER` names the opener.
     subject: u32,
+    rate_hz: u32,
     geo: snd::Geometry,
     ready: QueueEnd,
     done: QueueEnd,
     /// The arena, by packed reference; the kernel holds a pinned reference.
     arena: u32,
-    /// A playback drain is under way: the end marker comes when everything
-    /// posted has played.
+    /// Playback drain in progress. The end marker comes once everything posted has played.
     draining: bool,
     /// An end marker `done` had no room for; retried every pass.
     end_owed: bool,
@@ -69,7 +56,7 @@ struct Host {
 /// The streams. A sleeping lock: a control request waits for the device.
 static HOST: Mutex<Host> = Mutex::new(Host { s: [None, None] });
 
-/// Owner of each direction (0: none), readable without [`HOST`] by `status` and the exit hook.
+/// Owner of each direction (0: none), readable without [`HOST`].
 static OWNER: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 
 /// Directions whose owner exited: bit `d`. The pump closes them.
@@ -90,13 +77,11 @@ pub fn mic_admitted(envelopes: &[azos_topology::EnvelopeSpec<'_>], class: &azos_
     crate::effect::admitted(azos_topology::EffectKind::Mic, envelopes, class)
 }
 
-/// Grant the `mic` effect to every task (host suites only).
 #[cfg(test)]
 pub fn grant_mic_to_all() {
     crate::effect::grant_all(azos_topology::EffectKind::Mic);
 }
 
-/// Withhold the `mic` effect from `tid` (host suites only).
 #[cfg(test)]
 pub fn withhold_mic(tid: u32) {
     crate::effect::withhold(azos_topology::EffectKind::Mic, tid);
@@ -112,24 +97,22 @@ fn mic_effect(tid: u32) -> bool {
     crate::effect::task_has(azos_topology::EffectKind::Mic, tid)
 }
 
-/// The task whose unanswered call `call` names, when `server` is serving it:
-/// who a capture is opened for. `None` for any other warrant.
+/// Who a capture is opened for: the task whose unanswered call `call` names, while `server` is serving it. `None` for any other warrant.
 fn call_requester(server: u32, call: u64) -> Option<u32> {
     azos_ipc::fastcall::warrant_peer(call, server).map(|(caller, _)| caller)
 }
 
 /// Tell the person a microphone is live. The console is the indicator every build has.
 fn indicator_on(tid: u32) {
-    azos_records::kwarn!("[AUDIO] microphone LIVE: capture stream opened by tid {}", tid);
+    crate::effect::indicate(format_args!("[AUDIO] microphone LIVE: capture stream opened by tid {}", tid));
 }
 
 fn indicator_off(tid: u32) {
-    azos_records::kwarn!("[AUDIO] microphone off: capture stream of tid {} ended", tid);
+    crate::effect::indicate(format_args!("[AUDIO] microphone off: capture stream of tid {} ended", tid));
 }
 
-/// Whether the indicator can be shown: always, the console being the channel.
-const fn indicator_available() -> bool {
-    true
+fn capture_record(verdict: Verdict, subject: u32, rate_hz: u32, reason: u32) {
+    azos_decision::record(Rule::AudioCapture, verdict, subject, [0, rate_hz as u64, reason as u64]);
 }
 
 impl Hosted {
@@ -158,7 +141,6 @@ impl Hosted {
         }
     }
 
-    /// Move the device's completed periods to `done`.
     fn deliver(&mut self, dir: u32) -> bool {
         while let Some(p) = dev::take_done(dir) {
             if !self.give(p) {
@@ -168,8 +150,7 @@ impl Hosted {
         true
     }
 
-    /// Take periods from `ready` while the device has room. `None` when a queue
-    /// is gone; otherwise whether `ready` was empty (a drain may end).
+    /// Take periods from `ready` while the device has room. `None` when a queue is gone, otherwise whether `ready` was empty (a drain may end).
     fn feed(&mut self, dir: u32) -> Option<bool> {
         for _ in 0..FEED_MAX {
             if !dev::room(dir) {
@@ -198,8 +179,7 @@ impl Hosted {
         Some(false)
     }
 
-    /// Return every period still in `ready` as cancelled: they are posted,
-    /// so the server holds them (`stop` and a capture drain give back all).
+    /// Return every period still in `ready` as cancelled. They are posted, so the server holds them.
     fn cancel_ready(&mut self, dir: u32) -> bool {
         for _ in 0..self.geo.queue_slots {
             let w = match self.ready.pop::<SLOT_WORDS>() {
@@ -219,8 +199,7 @@ impl Hosted {
     }
 }
 
-/// End direction `d`'s stream (host lock held): the device lets go and the pin
-/// returns. `ArenaHeld` keeps the pin.
+/// End direction `d`'s stream (host lock held). The pin returns unless the device answers `ArenaHeld`.
 fn close_locked(h: &mut Host, d: usize) {
     let Some(s) = h.s[d].take() else { return };
     if dev::close(dir_of(d)) != Err(dev::Error::ArenaHeld) {
@@ -228,6 +207,7 @@ fn close_locked(h: &mut Host, d: usize) {
     }
     OWNER[d].store(0, Ordering::Release);
     if d == REC {
+        capture_record(Verdict::Admit, s.subject, s.rate_hz, MIC_ENDED);
         indicator_off(s.subject);
     }
 }
@@ -261,7 +241,7 @@ pub fn pump(now_ns: u64, poll_ns: u64) -> Option<u64> {
             }
         }
         if ok && s.draining && empty && dev::drained(dir) {
-            // Everything posted has played: stop, return what is left, and the end marker.
+            // Everything posted has played.
             ok = dev::finish_drain(dir).is_ok() && s.deliver(dir) && s.give_end();
             s.draining = false;
         }
@@ -289,8 +269,7 @@ pub fn release_all(tid: u32) {
     }
 }
 
-/// The `Sound` interface for one caller, device 0. `open` and `start` are
-/// contained; `stop`, `drain` and `close` are honoured either way.
+/// `Sound` for one caller, device 0. `open` and `start` are contained. `stop`, `drain`, and `close` are honoured either way.
 pub struct Server(pub Caller);
 
 impl Server {
@@ -307,7 +286,75 @@ impl Server {
         Err(Out::err(outcome::DENIED))
     }
 
-    /// The direction this task holds a stream in.
+    /// The checks that need the device or the caller's objects, then the stream itself. `raw` is `ready`, `done`, `arena`. A capture stream's `Admit` is recorded under the host lock, after the device accepted it and before `start` can run.
+    fn open_stream(&self, params: &Params, geo: snd::Geometry, raw: [u32; 3], d: usize, subject: u32) -> Result<Opened, u32> {
+        let who = self.0;
+        let Some(caps) = dev::caps() else { return Err(outcome::NOT_READY) };
+        if caps.dirs & params.dir == 0
+            || caps.formats & snd::format_bit(params.format) == 0
+            || params.rate_hz != caps.rate_hz
+            || params.channels != caps.channels
+        {
+            return Err(outcome::UNSUPPORTED);
+        }
+        // The capabilities and the objects first, with the host lock free.
+        let ready_end = QueueEnd::resolve::<SLOT_WORDS>(&who, raw[0], CapPerms::READ)?;
+        let done_end = QueueEnd::resolve::<SLOT_WORDS>(&who, raw[1], CapPerms::WRITE)?;
+        // Each queue holds the periods and the end marker, and they are two regions.
+        if ready_end.region == done_end.region || ready_end.slots < geo.queue_slots || done_end.slots < geo.queue_slots {
+            return Err(outcome::BAD_ARGUMENT);
+        }
+        let need = if d == REC { CapPerms::WRITE } else { CapPerms::READ };
+        let obj = resolve::<targets::Shm>(&who, raw[2], need)?;
+        if obj == ready_end.region || obj == done_end.region {
+            return Err(outcome::BAD_ARGUMENT);
+        }
+        let phys = arena_object(obj, geo.arena_bytes)?;
+        let mut h = HOST.lock();
+        let open = h.s.iter().flatten().count();
+        if h.s[d].is_some() || self.dir().is_some() || open >= azos_limits::AUDIO_MAX_STREAMS as usize {
+            return Err(outcome::BUSY);
+        }
+        pin(obj)?;
+        if d == REC {
+            indicator_on(subject);
+            #[cfg(feature = "mic-admit-before-open-canary")]
+            capture_record(Verdict::Admit, subject, params.rate_hz, MIC_ADMITTED);
+        }
+        if let Err(e) = dev::open(params.dir, params, &geo, phys as u64) {
+            if e != dev::Error::ArenaHeld {
+                unpin(obj);
+            }
+            if d == REC {
+                indicator_off(subject);
+            }
+            return Err(code_of(e));
+        }
+        h.s[d] = Some(Hosted {
+            subject,
+            rate_hz: params.rate_hz,
+            geo,
+            ready: ready_end,
+            done: done_end,
+            arena: obj,
+            draining: false,
+            end_owed: false,
+            lost: 0,
+        });
+        OWNER[d].store(who.tid, Ordering::Release);
+        #[cfg(not(feature = "mic-admit-before-open-canary"))]
+        if d == REC {
+            capture_record(Verdict::Admit, subject, params.rate_hz, MIC_ADMITTED);
+        }
+        drop(h);
+        if !kick_pump() {
+            // No task to move the periods: the stream would never run.
+            close_locked(&mut HOST.lock(), d);
+            return Err(outcome::NO_RESOURCE);
+        }
+        Ok(Opened { period_bytes: geo.period_bytes, latency_frames: 0 })
+    }
+
     fn dir(&self) -> Option<usize> {
         (0..2).find(|&d| OWNER[d].load(Ordering::Acquire) == self.0.tid)
     }
@@ -350,13 +397,11 @@ impl snd::Sound for Server {
         if let Err(c) = self.device() {
             return Out::err(c);
         }
-        let who = self.0;
         let geo = match params.check() {
             Ok(g) => g,
             Err(c) => return Out::err(c),
         };
-        // Lent: the entries name the caller's own capabilities, which stay
-        // in its table.
+        // Lent: the entries name the caller's own capabilities, which stay in its table.
         let (Some(ready), Some(done), Some(arena)) = (ready.get(), done.get(), arena.get()) else {
             return Out::err(outcome::BAD_ARGUMENT);
         };
@@ -367,7 +412,7 @@ impl snd::Sound for Server {
         }
         let d = if params.dir == DIR_PLAYBACK { PLAY } else { REC };
         // Playback names no call: `on_behalf` is capture only.
-        let mut subject = who.tid;
+        let mut subject = self.0.tid;
         if d == PLAY && on_behalf != 0 {
             return Out::err(outcome::BAD_ARGUMENT);
         }
@@ -375,86 +420,30 @@ impl snd::Sound for Server {
             if !azos_limits::AUDIO_CAPTURE {
                 return Out::err(outcome::UNSUPPORTED);
             }
-            // The requester's effect, never the messenger's: a task without it
-            // learns nothing of the device.
-            let reason = match snd::capture_subject(who.tid, on_behalf, |call| call_requester(who.tid, call)) {
+            // The requester's effect, never the messenger's. A task without it learns nothing of the device.
+            let reason = match snd::capture_subject(self.0.tid, on_behalf, |call| call_requester(self.0.tid, call)) {
                 Some(requester) => {
                     subject = requester;
                     let held = OWNER[REC].load(Ordering::Acquire) != 0;
-                    capture_reason(mic_effect(requester), indicator_available(), held)
+                    capture_reason(mic_effect(requester), crate::effect::indicator_available(), held)
                 }
                 None => MIC_NO_REQUEST,
             };
-            let verdict = if reason == MIC_ADMITTED { Verdict::Admit } else { Verdict::Refuse };
-            // Device 0 is the one the kernel drives. The record names the
-            // requester, or the caller when there is none.
-            azos_decision::record(Rule::AudioCapture, verdict, subject, [0, params.rate_hz as u64, reason as u64]);
             if reason != MIC_ADMITTED {
+                // Device 0 is the one the kernel drives. The record names the requester, or the caller when there is none.
+                capture_record(Verdict::Refuse, subject, params.rate_hz, reason);
                 return Out::err(outcome::REFUSED);
             }
         }
-        let Some(caps) = dev::caps() else { return Out::err(outcome::NOT_READY) };
-        if caps.dirs & params.dir == 0
-            || caps.formats & snd::format_bit(params.format) == 0
-            || params.rate_hz != caps.rate_hz
-            || params.channels != caps.channels
-        {
-            return Out::err(outcome::UNSUPPORTED);
-        }
-        // The capabilities and the objects first, with the host lock free.
-        let ready_end = match QueueEnd::resolve::<SLOT_WORDS>(&who, ready.raw(), CapPerms::READ) {
-            Ok(e) => e,
-            Err(c) => return Out::err(c),
-        };
-        let done_end = match QueueEnd::resolve::<SLOT_WORDS>(&who, done.raw(), CapPerms::WRITE) {
-            Ok(e) => e,
-            Err(c) => return Out::err(c),
-        };
-        // Each queue holds the periods and the end marker, and they are two regions.
-        if ready_end.region == done_end.region || ready_end.slots < geo.queue_slots || done_end.slots < geo.queue_slots {
-            return Out::err(outcome::BAD_ARGUMENT);
-        }
-        let need = if d == REC { CapPerms::WRITE } else { CapPerms::READ };
-        let obj = match resolve::<targets::Shm>(&who, arena.raw(), need) {
-            Ok(o) => o,
-            Err(c) => return Out::err(c),
-        };
-        if obj == ready_end.region || obj == done_end.region {
-            return Out::err(outcome::BAD_ARGUMENT);
-        }
-        let phys = match arena_object(obj, geo.arena_bytes) {
-            Ok(p) => p,
-            Err(c) => return Out::err(c),
-        };
-        let mut h = HOST.lock();
-        let open = h.s.iter().flatten().count();
-        if h.s[d].is_some() || self.dir().is_some() || open >= azos_limits::AUDIO_MAX_STREAMS as usize {
-            return Out::err(outcome::BUSY);
-        }
-        if let Err(c) = pin(obj) {
-            return Out::err(c);
-        }
-        if d == REC {
-            indicator_on(subject);
-        }
-        if let Err(e) = dev::open(params.dir, &params, &geo, phys as u64) {
-            if e != dev::Error::ArenaHeld {
-                unpin(obj);
+        match self.open_stream(&params, geo, [ready.raw(), done.raw(), arena.raw()], d, subject) {
+            Ok(o) => Out::ok(o),
+            Err(c) => {
+                if d == REC {
+                    capture_record(Verdict::Refuse, subject, params.rate_hz, MIC_OPEN_FAILED);
+                }
+                Out::err(c)
             }
-            if d == REC {
-                indicator_off(subject);
-            }
-            return Out::err(code_of(e));
         }
-        h.s[d] = Some(Hosted { subject, geo, ready: ready_end, done: done_end, arena: obj, draining: false, end_owed: false, lost: 0 });
-        OWNER[d].store(who.tid, Ordering::Release);
-        drop(h);
-        if !kick_pump() {
-            // No task to move the periods: the stream would never run.
-            close_locked(&mut HOST.lock(), d);
-            return Out::err(outcome::NO_RESOURCE);
-        }
-        Out::ok(Opened { period_bytes: geo.period_bytes, latency_frames: 0 })
     }
 
     fn start(&mut self) -> Out<()> {
@@ -556,8 +545,8 @@ impl snd::Sound for Server {
     }
 }
 
-/// The arena: read-write `Contig` (one bus address), not reclaimable, on the
-/// direct map, at least `bytes` long. The physical address of its first frame.
+/// Read-write `Contig` arena (one bus address), not reclaimable, on the direct map, at least `bytes` long.
+/// Returns the physical address of its first frame.
 fn arena_object(obj: u32, bytes: u64) -> Result<usize, u32> {
     let d = memobj_describe_ref(obj).map_err(|_| outcome::BAD_ARGUMENT)?;
     if d.perms != MemPerms::ReadWrite
@@ -570,5 +559,4 @@ fn arena_object(obj: u32, bytes: u64) -> Result<usize, u32> {
     memobj_kernel_page_phys_ref(obj, 0).ok().flatten().ok_or(outcome::BAD_ARGUMENT)
 }
 
-/// The row of `Sound` in the kernel's endpoint table.
 pub const ROW: crate::row::Hosted = crate::hosted!(azos_devif::key::SOUND, azos_devif::SoundIdl, Server);

@@ -1,7 +1,7 @@
 # Machine-checked proofs (D2)
 
-The proof list for the safety path, one subsystem at a time, in the order
-latch, gate, caps, IPC, admission arithmetic. Each proof runs on the shipped
+The proof list for the safety path, one subsystem at a time, each in its own
+numbered section; section 1 is the e-stop latch. Each proof runs on the shipped
 Rust, pulled in with `#[path]`, never on a model of it.
 
 Method: [Kani](https://model-checking.github.io/kani/) (bounded model

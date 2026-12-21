@@ -3,7 +3,6 @@
 //! Fair load balance on a model of N CPUs. `take` refuses a task the receiver may not run, a locked sender is `Busy`, and the scan budget is charged per entry.
 
 #[path = "../../../../crates/core/sched/src/scheduler/balance.rs"]
-#[allow(dead_code)]
 mod subject;
 
 use subject::*;

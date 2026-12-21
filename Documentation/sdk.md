@@ -41,7 +41,7 @@ passing summary.
 
 | Path | What |
 |---|---|
-| `sdk/targets/*.json` | The one target spec per ISA, of every native image (`std` or not): codegen baseline and the image layout (image base, page size, entry `_azos_entry`, a static PIE). No image has a linker script. The ISA baseline beyond them comes from Kconfig. |
+| `sdk/targets/*.json` | One target spec per ISA for native images. It carries the codegen baseline, layout flags for static PIE, and shared linker script that sets `_azos_entry`. Kconfig supplies the selected ISA level. |
 | `sdk/std/sys/**` | The files of the port, copied into `library/std/src/sys/` of the library source. Each is thin: a call into `azos_stdrt`. |
 | `crates/core/stdrt` | The port layer (`azos_stdrt`): traps, startup block, vDSO clock, threads, futexes, the hardened allocator, console, entropy, sockets. |
 | `tools/build/sdk_std.py` | Assembles `$AZOS_OUT/build/sdk/rust-src/library` from the toolchain's `rust-src`, `sdk/std/sys` and the dispatch edits to `std`. |
@@ -64,12 +64,12 @@ the port. The module list of `crates/core/stdrt/src/lib.rs` is the map.
 | `std` area | Native object | Where |
 |---|---|---|
 | Entry and arguments | The ELF entry is `_azos_entry` (`start`); the startup block of `SYS_SPAWN_EX` gives `std::env::args`, the environment and the working directory. fds 0..2 are handles from the block, or the console. | `crates/core/stdrt/src/start.rs` |
-| Memory | `std::alloc::System` is the engine of `azos_ualloc` (size classes, checksummed headers, quarantine, guard pages, randomized placement) over `SYS_MO_MAP`, keyed from the kernel entropy pool through the `Entropy` interface. Its knobs are Kconfig `USER_ALLOC_*`. | `crates/core/stdrt/src/alloc.rs`, `crates/core/stdrt/src/mem.rs`, `userspace/lib/ualloc/src/lib.rs` |
+| Memory | `std::alloc::System` is the engine of `azos_ualloc` (size classes, checksummed headers, quarantine, guard pages, randomized placement) over `SYS_MO_MAP`, keyed by the process generator from its startup seed or a granted `Entropy` endpoint. Its knobs are Kconfig `USER_ALLOC_*`. | `crates/core/stdrt/src/alloc.rs`, `crates/core/stdrt/src/mem.rs`, `userspace/lib/ualloc/src/lib.rs` |
 | Threads | `SYS_THREAD_CREATE` on a stack the port maps with guard pages; `join` waits on the word the kernel clears at thread exit. Locks, condition variables, `Once` and the parker are futex based. Thread-local storage is keyed: the image has no `PT_TLS`, and a registry finds the running thread's block from its stack pointer. | `crates/core/stdrt/src/thread.rs`, `crates/core/stdrt/src/futex.rs`, `crates/core/stdrt/src/tls.rs` |
 | Time | `Instant` is the vDSO clock (no trap where ring 3 may read the counter); `sleep` is `SYS_SLEEP_UNTIL`. `SystemTime::now` is the real-time clock the vDSO publishes (the monotonic clock plus the offset a time source set), so it reads the uptime since 1970 until a source has set it. | `crates/core/stdrt/src/time.rs` |
 | Output | stdout and stderr are the console handle's `WRITE` op, or `NODE_WRITE` on a handle the spawner passed. The console has no read: console input belongs to the terminal server (`termd`). | `crates/core/stdrt/src/console.rs` |
 | Input | stdin is `NODE_READ` on a handle the spawner passed, or, when fd 0 is the terminal the shell lent the program's job (an endpoint call capability, `SYS_SPAWN_EX` `MOVE_KIND_ENDPOINT`), the `Terminal` interface's `read_event` in short waits: a line with its newline in cooked mode, bytes in raw mode. Without either, stdin is at its end. | `crates/core/stdrt/src/console.rs`, `crates/core/stdrt/src/terminal.rs` |
-| Randomness | The kernel pool through the `Entropy` interface (`HashMap` keys, the allocator seed). | `crates/core/stdrt/src/entropy.rs` |
+| Randomness | `std::random` requires strong process-generator bytes. `HashMap` keys are never fixed and never come from a weak startup seed: an unseeded generator is refused at once with `ENTROPY_UNSEEDED_FAIL_CLOSED`, otherwise the first map waits up to `ENTROPY_UNSEEDED_WAIT_MS` for the pool to seed (one-time diagnostic) and is then refused. A process with no `Entropy` grant, or with no clock to bound the wait, is refused at once. | `crates/core/stdrt/src/entropy.rs` |
 | Errors | `io::ErrorKind` is derived from the negative native result, never from an `errno`. | `sdk/std/sys/pal/azos/mod.rs` |
 
 ### std::os::azos
@@ -89,7 +89,7 @@ Source: `sdk/std/os/azos/terminal.rs`, `crates/core/stdrt/src/terminal.rs`.
 call on it is one `invoke` op. The socket ops do not block, so a blocking read or
 write is a poll with an absolute sleep (`SYS_SLEEP_UNTIL`) between looks, and the
 timeouts and the nonblocking flag belong to the port layer. Only `NODE_CONNECT`
-blocks inside the kernel. The end of a stream is the kernel's own code (`-EEOF`);
+blocks inside the kernel. The end of a stream is the kernel's own code (`Eof`);
 a bare `-1` is a refusal. A socket is closed only once no call holds its handle,
 so `shutdown(Both)` on a shared `TcpStream` cannot reach a recycled handle.
 
@@ -135,9 +135,8 @@ of a std program, and `userspace/tests/sdktest/src/main.rs` exercises the port. 
 python3 tools/build/sdk_cargo.py --isa riscv64 --kconfig <expanded .config> --sdk $AZOS_OUT/sdk/riscv64 -- build --release --manifest-path userspace/services/why/Cargo.toml
 ```
 
-A std program needs the `entropy` capability in its topology row (the allocator
-draws on the pool from its first allocation), and its system-call filter row lists
-the entropy interface. `tests/host/seccomp-tests` derives the std baseline of a row
+A strong startup seed serves local draws until the vDSO generation changes.
+Rekeying requires the topology row’s `entropy` grant and permission to call the interface. `tests/host/seccomp-tests` derives the std baseline of a row
 from `stdrt`.
 
 ### Tests of user code
@@ -187,7 +186,7 @@ Modules:
 
 | Module | What |
 |---|---|
-| `dev` | Clients of the interfaces the kernel hosts and of driver endpoints (`azos_devif`). `dev::lookup(key, badge)` finds the endpoint capability the task's row grants. `Ep` is the v2 call and `Regs` the register form (`SYS_IPC_CALL`, four words each way) for an interface declared `words = 4`. Helpers such as `entropy_read`, `link_statics_read` and `sensor_read` wrap one interface. |
+| `dev` | Clients of the interfaces the kernel hosts and of driver endpoints (`azos_devif`). `dev::lookup(key, badge)` finds the endpoint capability the task's row grants. `Ep` is the v2 call and `Regs` the register form (`SYS_IPC_CALL`, four words each way) for an interface declared `words = 4`. Helpers such as `entropy_read`, `link_dh` and `sensor_read` wrap one interface. |
 | `ring` | The io_ring: `setup`, `enter` and `destroy` are the traps; the `Ring`'s entry builders (`nop`, `timer`, `read`, `write`, `send`, `recv`, `block`, `register`, `call`) and `pop` work on the shared page and enter nothing, so every system call a program makes is a visible `sys::ring::NAME(..)` call. A `Cqe` carries its tag, its result as `Result<u32, IoError>` and its flags. A `CallSlot` (a ring, an endpoint, a message window) is the transport of a generated `<Name>Ring` stub, so a typed IDL call is queued as one `call` entry and its reply decoded from the window. |
 | `port` | Event ports: a `Cap<Port>` gathers calls, rings, timers, doorbells, a child Domain's end and memory pressure (`Source`); `wait` and `poll` answer `Option<Event>`. |
 | `device` | Devices, failures as `DeviceError`: `open` (a `Device`: the view of a bus device's grant and the bus's handle) and `mmio_map`; `irq` (the view of a line's grant), `irq_bind`, `irq_unbind`, `irq_ack` on it and a port; a device, a line and a NIC queue are topology grants held for the task's life, so their handles are `CapRef<'static, _>` views that no drop closes; `dma_map` (a `DmaMapping` that borrows the device and the region and unmaps on drop) and `dma_unmap`; `ioport_open` (an `IoPorts`, closed on drop), `ioport_enable`, `ioport_close`; `nicq` (the view of a queue's grant), `nicq_attach` (a `NicRings` over two regions, detached on drop) and `nicq_kick`. |
@@ -245,8 +244,8 @@ tools/build/relibc_build.sh cc <isa> OUT.elf SRC.c...
 `make relibc` builds `hello.elf` and `tinybox.elf` from
 `userspace/tests/relibc/hello.c` and `userspace/tests/relibc/tinybox.c` under
 `$AZOS_OUT/build/relibc/<isa>/`. `cc` compiles with `-D__azos__`, the relibc headers,
-`-nostdlib -static`, the layout of the ISA's target spec (`tools/build/user_link_args.py
---driver`: a static executable at the same image base and entry, no linker script) and
+`-nostdlib -static`, the layout and entry script of the ISA's target spec (`tools/build/user_link_args.py
+--driver`: a static executable at the same image base and entry) and
 `libc.a`. It needs `zig` and
 `cbindgen` (see [building.md](building.md)). To move the pin, change
 the gitlink (`git update-index --cacheinfo 160000,<commit>,third_party/relibc`), run

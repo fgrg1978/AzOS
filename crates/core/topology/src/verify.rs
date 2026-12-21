@@ -34,7 +34,7 @@ use azos_crypto::sig::{dsig_signature, key_array, SigAlg, DSIG_FILE_MAX, KEY_LEN
 // `TRUSTED_PUBKEY_BYTES: &[u8]` (empty if no key file was found), checked
 // against the configured algorithm's key length by `key_array`; the module
 // has no doc comments, which the crate's `#![deny(missing_docs)]` requires.
-#[allow(missing_docs)]
+#[allow(missing_docs, reason = "the generated file has no doc comments, which `#![deny(missing_docs)]` requires")]
 mod generated_pubkey {
     include!(concat!(env!("OUT_DIR"), "/topology_pubkey.rs"));
 }

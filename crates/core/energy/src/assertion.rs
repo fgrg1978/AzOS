@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A task's claim that the machine must not enter system suspend: owner, `POWER_ASSERT_REASON_*` (recorded, never interpreted) and a timeout.
-//!
-//! Bounded by a per-owner quota and by [`MAX_ASSERTIONS`]. A forgotten assertion lapses at its timeout ([`Ledger::reap`]). No clock and no lock: the caller passes milliseconds and holds the ledger. Suspend refuses while [`Ledger::live`] is not zero.
+//! The caller owns the ledger and the millisecond clock. Expired assertions sit until they are reaped.
+//! `POWER_ASSERT_REASON_*` is stored and never read. Suspend stays refused while any assertion is live.
 
-/// Assertions the ledger holds at once, every owner together.
+/// Total concurrent assertions across all owners, in addition to each owner's quota.
 pub const MAX_ASSERTIONS: usize = 16;
 
-/// What the ledger grants: the quota of its warrants.
+/// Caps the ledger will actually grant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Quota {
     /// Live assertions one owner may hold (1..=[`MAX_ASSERTIONS`]).
@@ -33,7 +32,7 @@ impl Quota {
 /// One live assertion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Assertion {
-    /// Its id (non-zero), the handle its owner releases it by.
+    /// Non-zero id. The owner passes this to release.
     pub id: u32,
     /// The task that took it.
     pub owner: u32,
@@ -41,7 +40,7 @@ pub struct Assertion {
     pub reason: u32,
     /// The timeout it was granted for, milliseconds.
     pub ttl_ms: u32,
-    /// When it lapses, on the caller's clock (milliseconds).
+    /// Deadline on the caller's clock, milliseconds.
     pub expiry_ms: u64,
 }
 
@@ -62,7 +61,7 @@ pub enum AssertError {
     NoAssertion,
 }
 
-/// Counters, never reset.
+/// Counts since boot. Never cleared.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Counters {
     /// Assertions granted.
@@ -80,7 +79,7 @@ pub struct Ledger {
     quota: Quota,
     slots: [Assertion; MAX_ASSERTIONS],
     next_id: u32,
-    /// What it has done.
+    /// Grants, releases, expiries, and refusals since boot.
     pub counters: Counters,
 }
 
@@ -95,7 +94,7 @@ impl Ledger {
         }
     }
 
-    /// Drop assertions expired at `now_ms`, handing each to `lapsed` first.
+    /// Drop assertions expired at `now_ms`. `lapsed` sees each one before the slot is cleared.
     pub fn reap(&mut self, now_ms: u64, mut lapsed: impl FnMut(&Assertion)) {
         for slot in self.slots.iter_mut() {
             if slot.id != 0 && slot.expiry_ms <= now_ms {
@@ -106,7 +105,7 @@ impl Ledger {
         }
     }
 
-    /// Live at `now_ms`. Expired ones are not counted; [`Ledger::reap`] drops them.
+    /// How many are still live at `now_ms`. Expired ones are not counted. [`Ledger::reap`] drops them.
     pub fn live(&self, now_ms: u64) -> u32 {
         self.slots.iter().filter(|a| a.id != 0 && a.expiry_ms > now_ms).count() as u32
     }
@@ -116,7 +115,7 @@ impl Ledger {
         self.slots.iter().filter(|a| a.id != 0 && a.owner == owner && a.expiry_ms > now_ms).count() as u32
     }
 
-    /// Grant `owner` an assertion; returns its id. Call [`Ledger::reap`] first, or a lapsed one still holds a slot and counts against the quota.
+    /// Grant `owner` an assertion and return its id. Reap first. A lapsed assertion still occupies a slot and still counts against the quota.
     pub fn hold(&mut self, owner: u32, reason: u32, ttl_ms: u32, now_ms: u64) -> Result<u32, AssertError> {
         let refused = |l: &mut Ledger, e| {
             l.counters.refused = l.counters.refused.wrapping_add(1);
@@ -146,7 +145,7 @@ impl Ledger {
         Ok(id)
     }
 
-    /// `owner` releases `id`. Another task's id is not a capability it can spend.
+    /// `owner` releases `id`. Another task's id is not a capability.
     pub fn release(&mut self, owner: u32, id: u32) -> Result<Assertion, AssertError> {
         let Some(slot) = self.slots.iter_mut().find(|a| a.id != 0 && a.id == id && a.owner == owner) else {
             return Err(AssertError::NoAssertion);

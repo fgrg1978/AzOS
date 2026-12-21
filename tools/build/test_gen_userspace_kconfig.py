@@ -9,16 +9,15 @@ of the Kconfig tree and of the program metadata under userspace/:
      program is the native shell on edge and none on embedded; a small board
      (HWCLASS_EMBEDDED) builds only the images its topology starts (DECISD
      with the decision records) and the ones its config names;
-  2. a program directory added under userspace/ appears in the menu
-     (default n); it is never a console program, and naming it as one is
-     dropped;
+  2. a new program is offered in the console choice only when it opts in and
+     its image is enabled on the target ISA;
   3. deleted again: olddefconfig drops its symbols and the console program
      falls back to the default (native sh on edge);
   4. a bad metadata line removes the generated file, so the next parse fails
      instead of reading a stale menu;
   5. every console program the choice offers has its effect: its image in
      CONSOLE_PATH, its argv in CONSOLE_ARGS, and
-     the choice offers exactly those (native sh, BusyBox sh, none);
+     the choice offers the fixed choices and the declared console images;
   6. every USERLAND choice has its effect on PERSONALITY_LINUX, USERSPACE_GPL, BUSYBOX
      and the console program, per preset default, ISA and build type.
 
@@ -170,7 +169,20 @@ def main():
               and v.get("CONSOLE_PROGRAM_SH") == "y" and v.get("CONSOLE_PATH") == '"/fat/TERMD.ELF"',
               "added dir: naming it as the console program is dropped, native sh stays")
 
-        # 3. Delete it again.
+        with open(os.path.join(dummy, "Cargo.toml"), "a") as f:
+            f.write('\n[package.metadata.azos]\nconsole = "DUMMYPRG.ELF"\ndepends = "ARCH_X86_64"\n')
+        for arch, enabled, wanted in (("X86_64", False, False), ("RISCV64", True, False), ("X86_64", True, True)):
+            with open(cfg, "w") as f:
+                f.write(f"CONFIG_ARCH_{arch}=y\nCONFIG_BUILD_TYPE_DEV=y\nCONFIG_CONSOLE_PROGRAM_DUMMYPRG=y\n")
+                if enabled:
+                    f.write("CONFIG_USERSPACE_DUMMYPRG=y\n")
+            rc, log = olddefconfig(tmp, cfg)
+            v = values(cfg)
+            path = '"/fat/DUMMYPRG.ELF"' if wanted else '"/fat/TERMD.ELF"'
+            check(rc == 0 and (v.get("CONSOLE_PROGRAM_DUMMYPRG") == "y") == wanted and v.get("CONSOLE_PATH") == path,
+                  f"declared console image: {arch}, volume selection {enabled}, resolves to {path}")
+
+        # 3. Delete the selected program.
         shutil.rmtree(dummy)
         rc, log = olddefconfig(tmp, cfg)
         v = values(cfg)
@@ -189,15 +201,22 @@ def main():
         rc, log = olddefconfig(tmp, cfg)
         check(rc != 0 and not os.path.exists(os.path.join(tmp, "config", "Kconfig.userspace")),
               "bad metadata: generated file removed, olddefconfig fails")
+        for image in ("ABSENT.ELF", "NONE.ELF"):
+            with open(os.path.join(bad, "azos.toml"), "w") as f:
+                f.write(f'[azos]\nimages = ["NONE.ELF"]\nconsole = "{image}"\n')
+            rc, log = olddefconfig(tmp, cfg)
+            check(rc != 0 and "console must name a non-reserved image" in log
+                  and not os.path.exists(os.path.join(tmp, "config", "Kconfig.userspace")),
+                  f"bad console metadata: {image} is refused (missing or reserved)")
 
-        # 5. Every console program has its effect, and the choice offers no other.
+        # 5. Every console program has its effect.
         shutil.rmtree(bad)
         olddefconfig(tmp, cfg)
         gen = open(os.path.join(tmp, "config", "Kconfig.userspace")).read()
         choice = gen[gen.index("choice CONSOLE_PROGRAM"):gen.index("endchoice")]
         members = set(re.findall(r"^config CONSOLE_PROGRAM_(\w+)$", choice, re.M))
-        check(members == {"SH", "BUSYBOX_SH", "NONE"},
-              f"the choice offers native sh, BusyBox sh and none ({sorted(members)})")
+        check({"SH", "BUSYBOX_SH", "NONE", "HELLO"} <= members,
+              f"the choice includes the three fixed members and HELLO ({sorted(members)})")
         cases = (
             ("SH", "generic-sbc-riscv64-dev+qemu+linux+gui", '"/fat/TERMD.ELF"', '""'),
             ("BUSYBOX_SH", "generic-sbc-riscv64-dev+qemu+linux+gui", '"/fat/BUSYBOX.ELF"', '"sh"'),
@@ -292,6 +311,11 @@ def main():
                   and v.get("USERSPACE_GPL") is None and v.get("PERSONALITY_LINUX_RUNTIME") is None
                   and v.get("CONSOLE_PROGRAM_SH") == "y",
                   f"{arch} native: no Linux personality, no BusyBox, native console")
+            rc, v = userland(base + isa + ["CONFIG_USERLAND_NATIVE=y", "CONFIG_USERSPACE_HELLO=y",
+                                           "CONFIG_CONSOLE_PROGRAM_HELLO=y"])
+            check(rc == 0 and v.get("CONSOLE_PROGRAM_HELLO") == "y" and v.get("USERSPACE_HELLO") == "y"
+                  and v.get("CONSOLE_PATH") == '"/fat/HELLO.ELF"' and v.get("CONSOLE_ARGS") == '""',
+                  f"{arch} HELLO: selected native image is on the volume with its own path and no extra arguments")
             rc, v = userland(base + isa + ["CONFIG_USERLAND_LINUX=y"])
             bb = arch != "X86_64"
             check(rc == 0 and v.get("PERSONALITY_LINUX") == "y" and v.get("USERSPACE_GPL") == "y" and v.get("BUSYBOX") == "y"

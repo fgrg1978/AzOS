@@ -73,6 +73,10 @@ the panicking hart. The kernel is built without frame pointers, so `bt` can stop
 early; read the return addresses on the stack instead. The panic report's backtrace (Kconfig `PROFILER`) becomes function, file and line
 with `python3 tools/dev/symbolize_bt.py <kernel ELF> <console log>`.
 
+The reset path prints a panic message only when it is a literal. A kernel stack overflow (riscv64, aarch64) panics with
+`kernel stack overflow` and the next line carries `pc`, `sp`, the stack slot below which `sp` fell, and the fault address;
+`pc` goes to `addr2line` or gdb's `info symbol`.
+
 ## After a hang
 
 Stop the CPUs (`Ctrl-C` in gdb, `process interrupt` in lldb), then in this order:

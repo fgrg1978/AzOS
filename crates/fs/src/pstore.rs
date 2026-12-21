@@ -1,20 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Panic record kept in a reserved RAM region across a warm reboot
-//! (pstore/ramoops-like).
+//! Panic record in a reserved RAM region that survives a warm reboot (pstore/ramoops-like).
 //!
-//! The panic handler cannot always write `/fat/CRASH.LOG`: it skips the
-//! write when the VFS or FAT32 locks are held, so a panic inside the
-//! filesystem used to leave no record. The handler now also writes the same
-//! entry line into a RAM region that the kernel never hands to the page
-//! allocator (`kernel/src/pstore.rs` reserves it). Main memory keeps its
-//! contents across a warm reset, so the next boot finds the record, checks
-//! it, appends it to `/fat/CRASH.LOG` through the normal file path and
-//! clears it.
+//! The panic handler writes the line here before attempting `/fat/CRASH.LOG`.
+//! If a filesystem lock prevents the append, the RAM copy is available on the next boot.
+//! The kernel never gives this region to the page allocator. RAM keeps it across a warm reset.
+//! A successful log write clears the RAM copy. Boot recovery retries a valid record left in RAM.
 //!
-//! This file is the record format only: plain functions over a byte slice,
-//! no lock, no allocation, no `cfg(feature)` (it is `#[path]`-pulled into
-//! `tests/host/fs-tests`, which runs with warnings as errors).
+//! Record format only: functions over a byte slice, with no lock, no allocation and no `cfg(feature)`.
+//! Host tests compile this file with warnings as errors.
 //!
 //! Layout, little-endian:
 //!
@@ -27,11 +21,8 @@
 //!  24   n  payload
 //! ```
 //!
-//! The magic is written last, after a release fence, so a record torn by a
-//! reset in the middle of the write has no magic and reads as empty. A
-//! region that holds the magic but fails the length or CRC check is a
-//! record that was damaged after it was written (or a bit flip in RAM): it
-//! is reported, never copied.
+//! The writer clears the magic before changing the record and restores it after a release fence.
+//! Recovery treats missing magic as empty and rejects records whose length or CRC fails validation.
 
 use core::sync::atomic::{fence, Ordering};
 
@@ -58,8 +49,7 @@ pub enum Reject {
 /// What a region holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Record<'a> {
-    /// No magic: nothing was written, the record was cleared, or a write
-    /// was cut short before its last step.
+    /// No magic: nothing was written, the record was cleared, or the write was cut off before the magic.
     Empty,
     /// A complete record; the slice is its payload.
     Valid(&'a [u8]),
@@ -67,9 +57,8 @@ pub enum Record<'a> {
     Rejected(Reject),
 }
 
-/// IEEE CRC-32 (reflected, polynomial 0xEDB88320), bitwise: no table, so
-/// nothing to initialise and nothing in `.rodata` for the panic path to
-/// depend on. Pass `0` as `crc` to start; feed the result back to continue.
+/// IEEE CRC-32, reflected, polynomial 0xEDB88320, computed bitwise without a lookup table.
+/// Pass `0` as `crc` to start, and pass the result back to continue.
 pub fn crc32(crc: u32, data: &[u8]) -> u32 {
     let mut c = !crc;
     for &b in data {
@@ -91,12 +80,8 @@ fn record_crc(version_and_len: &[u8], payload: &[u8]) -> u32 {
     crc32(crc32(0, version_and_len), payload)
 }
 
-/// Write `payload` as a record into `region`, truncated to the region's
-/// capacity. Returns the payload bytes stored, or 0 if the region is too
-/// small to hold a header (nothing is written then).
-///
-/// Order: clear the magic, payload, header, CRC, release fence, magic. A
-/// reset at any point before the last store leaves no magic.
+/// Write `payload` into `region`, cut to capacity. Returns bytes stored, or 0 when the header does not fit.
+/// Nothing is written in that case. Order: clear magic, payload, header, CRC, release fence, magic.
 pub fn encode(region: &mut [u8], payload: &[u8]) -> usize {
     if region.len() < PSTORE_HEADER_LEN {
         return 0;
@@ -143,8 +128,8 @@ pub fn decode(region: &[u8]) -> Record<'_> {
     Record::Valid(payload)
 }
 
-/// Forget the record: magic first (so a reset mid-clear reads as empty),
-/// then the rest of the header. The payload bytes are left as they are.
+/// Clear the record, magic first, so a reset mid-clear reads as empty.
+/// Then the rest of the header. Payload bytes stay.
 pub fn clear(region: &mut [u8]) {
     let h = region.len().min(PSTORE_HEADER_LEN);
     let m = h.min(8);
@@ -187,14 +172,9 @@ fn put_dec(out: &mut [u8], pos: usize, mut v: u64) -> usize {
     put(out, pos, &tmp[i..])
 }
 
-/// The line the recovery path appends to `/fat/CRASH.LOG` for `rec`, built
-/// into `out`; returns its length (0 for `Empty`). Always ends in `\n` when
-/// `out` has room for one.
-///
-/// A valid record becomes `[pstore] <payload>`. A rejected one becomes a
-/// note that a record was found and discarded, with the reason: random RAM
-/// at power-on does not carry the 8-byte magic, so a rejected record means
-/// a panic did happen and its text was lost.
+/// The `/fat/CRASH.LOG` line for `rec`, written into `out`.
+/// Returns its length, 0 for `Empty`, and ends in `\n` when `out` has room.
+/// A valid record is `[pstore] <payload>`. A rejected one says the record was discarded and why.
 pub fn recovery_line(rec: &Record<'_>, out: &mut [u8]) -> usize {
     let mut p = 0;
     match *rec {

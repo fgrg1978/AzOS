@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The MMIO and SPI register adapters: addresses, framing, wait states.
-
 use crate::fake::*;
 use crate::*;
 use azos_devif::spi::SpiDirect;
@@ -157,8 +155,7 @@ fn spi_refuses_locality_above_four() {
     assert!(model(t.into_inner()).frames.is_empty());
 }
 
-/// A bus whose exchanges are refused after `ok` of them, and whose chip
-/// select hold may be refused.
+/// Refuses exchanges after `ok` of them, and may refuse to hold chip select.
 struct Nak {
     ok: usize,
     refuse_hold: bool,
@@ -193,9 +190,7 @@ impl Spi for Nak {
     }
 }
 
-/// An exchange the bus refuses is `BusError` at whichever transfer it hits
-/// (the header, the wait state, the data), never a register value, and the
-/// chip select is given back.
+/// A refused exchange is `BusError`, never a register value, and the chip select is released.
 #[test]
 fn spi_refused_exchange_releases_cs() {
     for ok in 0..2 {
@@ -208,8 +203,7 @@ fn spi_refused_exchange_releases_cs() {
     }
 }
 
-/// A controller that will not hold the chip select would tear every
-/// transaction: nothing is clocked.
+/// A controller that will not hold the chip select would tear every transaction.
 #[test]
 fn spi_refused_hold_clocks_nothing() {
     let mut t = SpiTis::new(SpiDirect(Nak { ok: 100, refuse_hold: true, clocked: 0, holds: Vec::new() }));
@@ -219,8 +213,7 @@ fn spi_refused_hold_clocks_nothing() {
     assert_eq!(t.into_inner().0.clocked, 0);
 }
 
-/// A transfer longer than the interface carries is several calls under one
-/// hold.
+/// A transfer longer than the interface carries is several calls under one hold.
 #[test]
 fn spi_long_transaction_one_hold() {
     let mut t = SpiTis::new(SpiDirect(Nak { ok: 100, refuse_hold: false, clocked: 0, holds: Vec::new() }));

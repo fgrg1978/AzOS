@@ -4,17 +4,17 @@
 
 use azos_arch_api::Hypervisor;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the harness exercises RISC-V virtualization through host stubs")]
 #[path = "../../../../arch/riscv/src/ext/hv/mod.rs"]
 pub mod rv;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the harness exercises Arm virtualization through host stubs")]
 #[path = "../../../../arch/aarch64/src/ext/hv/mod.rs"]
 pub mod arm;
 
 pub use azos_arch_x86_64::hv as x86;
 
-/// Every implementation, by name: the fake first.
+/// The fake is first, so `real` can skip it.
 pub fn all() -> Vec<(&'static str, Box<dyn Hypervisor>)> {
     vec![
         ("fake", Box::new(crate::fakes::FakeHv::default())),
@@ -24,7 +24,6 @@ pub fn all() -> Vec<(&'static str, Box<dyn Hypervisor>)> {
     ]
 }
 
-/// The three real ones.
 pub fn real() -> Vec<(&'static str, Box<dyn Hypervisor>)> {
     all().into_iter().skip(1).collect()
 }

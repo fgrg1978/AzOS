@@ -143,7 +143,7 @@ fn race(copy: fn(usize) -> bool, change: fn(usize) -> u32, fill_reissued: fn(*mu
     let freed = unmapper.join().expect("unmapper");
     azos_mm::uaccess::shim_set_hook(None);
     for p in held {
-        let _ = azos_mm::pmm::free_page(p);
+        azos_mm::pmm::free_page(p);
     }
     azos_sched::set_current_user_pt(0);
     Outcome { freed_under_copy, reissued, copied, freed, frame }

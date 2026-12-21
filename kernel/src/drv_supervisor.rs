@@ -979,7 +979,7 @@ mod smoke {
     use super::*;
     use azos_devif::powermon::ENDPOINT_NAME;
     use azos_devif::{PowerMonCall as _, PowerMonClient};
-    use azos_syscall::kcall::{self, KernelEndpoint};
+    use azos_syscall::kcall::{self, KernelEndpoint, KernelNamed, Purpose};
 
     /// How long the host may take to be serving at boot (the launcher reads
     /// the manager's ELF off FAT32, and the manager starts the driver).
@@ -1009,9 +1009,24 @@ mod smoke {
         crate::powermon::ring3_host_tid()
     }
 
-    /// A read through the kernel's power API (by the endpoint's name).
+    /// The call's own deadline: longer than any reservation a ring-3 host holds
+    /// (an admitted call must leave the server its whole deadline).
+    const CALL_BOUND_MS: u64 = 1_000;
+
+    /// A call by the endpoint's name that gives up after `CALL_BOUND_MS`.
+    struct Bounded;
+
+    impl azos_devif::Transport for Bounded {
+        fn call(&self, msg: &mut azos_devif::MsgDesc) -> azos_devif::IdlResult {
+            let now = azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ);
+            msg.deadline = now + CALL_BOUND_MS * 1_000_000;
+            KernelNamed(ENDPOINT_NAME.as_bytes(), Purpose::Observe).call(msg)
+        }
+    }
+
+    /// A read through the endpoint's name.
     fn answers() -> bool {
-        azos_drv_sensor::ina219::ina219_stats().is_some()
+        matches!(PowerMonClient::new(Bounded).stats(), Ok(o) if o.is_ok())
     }
 
     /// A call through the capability `h`, held since before the first kill.

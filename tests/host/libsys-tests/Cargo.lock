@@ -11,6 +11,19 @@ name = "azos_common"
 version = "0.1.0"
 
 [[package]]
+name = "azos_crng"
+version = "0.1.0"
+
+[[package]]
+name = "azos_devif"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_idl",
+ "azos_rings",
+]
+
+[[package]]
 name = "azos_dma"
 version = "0.1.0"
 dependencies = [
@@ -50,6 +63,8 @@ name = "azos_libsys_tests"
 version = "0.1.0"
 dependencies = [
  "azos_abi",
+ "azos_crng",
+ "azos_devif",
  "azos_drvkit",
  "azos_idl",
  "azos_ktest",

@@ -40,6 +40,17 @@ def kconfig_tree(canary, td):
     for name in ("Kconfig", "config"):
         src = os.path.join(ROOT, name)
         (shutil.copytree if os.path.isdir(src) else shutil.copy)(src, os.path.join(td, name))
+    # Kconfig files sourced from beside their code (crates/, arch/, ...).
+    for top in sorted(os.listdir(ROOT)):
+        if top in ("Kconfig", "config", ".git", "target") or not os.path.isdir(os.path.join(ROOT, top)):
+            continue
+        for dirpath, dirnames, files in os.walk(os.path.join(ROOT, top)):
+            dirnames[:] = [d for d in dirnames if d not in ("target", ".git", "node_modules")]
+            for f in files:
+                if f.startswith("Kconfig"):
+                    rel = os.path.relpath(os.path.join(dirpath, f), ROOT)
+                    os.makedirs(os.path.join(td, os.path.dirname(rel)), exist_ok=True)
+                    shutil.copy(os.path.join(ROOT, rel), os.path.join(td, rel))
     for rel in ("config/axes/Kconfig.virt", "config/axes/Kconfig.security"):
         path = os.path.join(td, rel)
         with open(path, encoding="utf-8") as fh:

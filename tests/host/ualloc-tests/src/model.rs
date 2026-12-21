@@ -3,7 +3,7 @@
 //! The model of the kernel side: `map` hands out page-aligned zeroed memory
 //! with the guard pages as bookkeeping, `fault` is a catchable panic.
 
-use azos_ualloc::engine::{Config, Fault, Heap, Sys};
+use azos_ualloc::engine::{Config, Fault, Heap, SeedStatus, Sys};
 use std::alloc::{alloc_zeroed, Layout};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -15,12 +15,13 @@ pub struct Faulted(pub Fault, pub usize);
 pub struct Model {
     /// Entropy handed out, `None` = the pool refuses.
     pub entropy: Option<u64>,
+    pub seed_status: SeedStatus,
     pub notes: Vec<String>,
-    /// Every body mapped: (base, len, guards).
-    pub mapped: Vec<(usize, usize, bool)>,
+    /// Every body mapped: (base, len).
+    pub mapped: Vec<(usize, usize)>,
     /// Every guard page handed out.
     pub guard_pages: Vec<usize>,
-    pub unmapped: Vec<(usize, usize, bool)>,
+    pub unmapped: Vec<(usize, usize)>,
     /// Refuse a map after this many (to test the failure paths).
     pub map_budget: usize,
     /// Really free on unmap (the benchmark); tests keep stale memory readable.
@@ -33,51 +34,49 @@ pub struct Model {
 
 impl Model {
     pub fn new(seed: Option<u64>) -> Model {
-        Model { entropy: seed, notes: vec![], mapped: vec![], guard_pages: vec![], unmapped: vec![], map_budget: usize::MAX, release: false, pressure: false, pressure_asked: 0 }
+        Model { entropy: seed, seed_status: SeedStatus::Strong, notes: vec![], mapped: vec![], guard_pages: vec![], unmapped: vec![], map_budget: usize::MAX, release: false, pressure: false, pressure_asked: 0 }
     }
 }
 
 impl Sys for Model {
     const PAGE: usize = PAGE;
 
-    fn map(&mut self, len: usize, guards: bool) -> Option<usize> {
+    fn map(&mut self, len: usize) -> Option<usize> {
         if self.map_budget == 0 {
             return None;
         }
         self.map_budget -= 1;
         assert_eq!(len % PAGE, 0, "map length is a page multiple");
-        let total = len + if guards { 2 * PAGE } else { 0 };
+        let total = len + 2 * PAGE;
         // SAFETY: non-zero size, valid power-of-two alignment.
         let p = unsafe { alloc_zeroed(Layout::from_size_align(total, PAGE).unwrap()) } as usize;
         assert_ne!(p, 0);
-        let body = if guards { p + PAGE } else { p };
-        if guards {
-            self.guard_pages.push(p);
-            self.guard_pages.push(body + len);
-        }
-        self.mapped.push((body, len, guards));
+        let body = p + PAGE;
+        self.guard_pages.push(p);
+        self.guard_pages.push(body + len);
+        self.mapped.push((body, len));
         Some(body)
     }
 
-    fn unmap(&mut self, base: usize, len: usize, guards: bool) {
-        assert!(self.mapped.contains(&(base, len, guards)), "unmap of something that was mapped, same shape");
-        self.unmapped.push((base, len, guards));
+    fn unmap(&mut self, base: usize, len: usize) {
+        assert!(self.mapped.contains(&(base, len)), "unmap of something that was mapped, same shape");
+        self.unmapped.push((base, len));
         // Tests leak on purpose: a stale pointer must read the model, not
         // crash the harness.
         if self.release {
-            let (p, total) = if guards { (base - PAGE, len + 2 * PAGE) } else { (base, len) };
+            let (p, total) = (base - PAGE, len + 2 * PAGE);
             // SAFETY: the pointer and layout `map` allocated.
             unsafe { std::alloc::dealloc(p as *mut u8, Layout::from_size_align(total, PAGE).unwrap()) };
         }
     }
 
-    fn entropy(&mut self, out: &mut [u8]) -> bool {
-        let Some(mut s) = self.entropy else { return false };
+    fn entropy(&mut self, out: &mut [u8]) -> SeedStatus {
+        let Some(mut s) = self.entropy else { return SeedStatus::None };
         for b in out.iter_mut() {
             s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             *b = (s >> 33) as u8;
         }
-        true
+        self.seed_status
     }
 
     fn pressure(&mut self) -> bool {
@@ -98,11 +97,11 @@ pub type H = Heap<Model, 64, 16>;
 pub type Big = Heap<Model, 4096, 256>;
 
 pub fn plain() -> Config {
-    Config { quarantine_bytes: 0, block_bytes: 16 * 1024, randomize: false, poison: false, guard: true, seed_required: false }
+    Config { quarantine_bytes: 0, block_bytes: 16 * 1024, randomize: false, poison: false, seed_required: false }
 }
 
 pub fn hardened() -> Config {
-    Config { quarantine_bytes: 4096, block_bytes: 16 * 1024, randomize: true, poison: true, guard: true, seed_required: false }
+    Config { quarantine_bytes: 4096, block_bytes: 16 * 1024, randomize: true, poison: true, seed_required: false }
 }
 
 pub fn heap(cfg: Config, seed: Option<u64>) -> H {

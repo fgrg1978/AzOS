@@ -434,7 +434,10 @@ pub struct Dwmac<M: Mmio, T: Ticks, D: DmaOps> {
     tx_head: usize,
     tx_tail: usize,
     tx_inflight: usize,
-    tx_unannounced: bool,
+    /// The newest `tx_unannounced` frames are not covered by the tail pointer yet.
+    tx_unannounced: usize,
+    /// A completion arrived for a frame the device was never given: down until reboot.
+    dead: bool,
     /// Posted descriptors are `rx_next..rx_post`, always `RX_N - 1` of them. `rx_post` is the tail.
     rx_next: usize,
     rx_post: usize,
@@ -447,6 +450,9 @@ pub struct Dwmac<M: Mmio, T: Ticks, D: DmaOps> {
 
 // SAFETY: `mem` points at the `DmaMem` the owner of the `Dwmac` was given exclusively for its lifetime.
 unsafe impl<M: Mmio + Send, T: Ticks + Send, D: DmaOps + Send> Send for Dwmac<M, T, D> {}
+
+/// The canary lets a completion on an unannounced frame through (host row only).
+const ANNOUNCED_CANARY: bool = cfg!(all(test, feature = "dwmac-tx-announced-canary"));
 
 /// MDC is idle between frames; give a transaction this long.
 const MDIO_TIMEOUT_US: u64 = 10_000;
@@ -500,7 +506,8 @@ impl<M: Mmio, T: Ticks, D: DmaOps> Dwmac<M, T, D> {
             tx_head: 0,
             tx_tail: 0,
             tx_inflight: 0,
-            tx_unannounced: false,
+            tx_unannounced: 0,
+            dead: false,
             rx_next: 0,
             rx_post: 0,
             rx_buf_of: [0; RX_N],
@@ -672,7 +679,7 @@ impl<M: Mmio, T: Ticks, D: DmaOps> Dwmac<M, T, D> {
     pub fn rx_harvest(&mut self, out: &mut [(u16, u16)]) -> (usize, usize) {
         let mut frames = 0;
         let mut used = 0;
-        while frames < out.len() && used < RX_BUFS {
+        while frames < out.len() && used < RX_BUFS && !self.dead {
             let d = (self.rx_next + used) % RX_N;
             match rx_status(self.des3(self.rx_desc(d))) {
                 RxStatus::Device => break,
@@ -727,7 +734,7 @@ impl<M: Mmio, T: Ticks, D: DmaOps> Dwmac<M, T, D> {
 
     /// Whether the next RX descriptor holds something. No state change.
     pub fn rx_ready(&self) -> bool {
-        rx_status(self.des3(self.rx_desc(self.rx_next))) != RxStatus::Device
+        !self.dead && rx_status(self.des3(self.rx_desc(self.rx_next))) != RxStatus::Device
     }
 
     fn tx_reclaim(&mut self) {
@@ -735,6 +742,10 @@ impl<M: Mmio, T: Ticks, D: DmaOps> Dwmac<M, T, D> {
             let d3 = self.des3(self.tx_desc(self.tx_tail));
             if d3 & desc::TDES3_OWN != 0 {
                 break;
+            }
+            if self.tx_inflight <= self.tx_unannounced && !ANNOUNCED_CANARY {
+                self.latch();
+                return;
             }
             if d3 & desc::TDES3_ES != 0 {
                 self.stats.tx_errors += 1;
@@ -744,9 +755,26 @@ impl<M: Mmio, T: Ticks, D: DmaOps> Dwmac<M, T, D> {
         }
     }
 
+    /// The device handed back a descriptor it was never given. A reset would not explain that: both engines stop and the NIC stays down.
+    #[cold]
+    fn latch(&mut self) {
+        self.dead = true;
+        let tx = self.hw.read32(reg::DMA_CH0_TX_CONTROL);
+        self.hw.write32(reg::DMA_CH0_TX_CONTROL, tx & !dma::TX_CTRL_ST);
+        let rx = self.hw.read32(reg::DMA_CH0_RX_CONTROL);
+        self.hw.write32(reg::DMA_CH0_RX_CONTROL, rx & !dma::RX_CTRL_SR);
+        let c = self.hw.read32(reg::MAC_CONFIGURATION);
+        self.hw.write32(reg::MAC_CONFIGURATION, c & !(mac::CFG_TE | mac::CFG_RE));
+        azos_records::kerr!("[ETH] dwmac: transmit completion on a descriptor never handed over: the NIC is down until reboot");
+    }
+
+    pub fn is_dead(&self) -> bool {
+        self.dead
+    }
+
     /// Queue `frame` (a whole Ethernet frame without FCS) for transmission.
     pub fn post(&mut self, frame: &[u8]) -> Result<usize, NetError> {
-        if !self.link.up {
+        if !self.link.up || self.dead {
             return Err(NetError::NotReady);
         }
         if frame.is_empty() || frame.len() > ETH_FRAME_MAX {
@@ -755,6 +783,9 @@ impl<M: Mmio, T: Ticks, D: DmaOps> Dwmac<M, T, D> {
         // One slot stays empty: the device reads head == tail as idle.
         if self.tx_inflight >= TX_N - 1 {
             self.tx_reclaim();
+            if self.dead {
+                return Err(NetError::NotReady);
+            }
             if self.tx_inflight >= TX_N - 1 {
                 return Err(NetError::QueueFull);
             }
@@ -771,17 +802,17 @@ impl<M: Mmio, T: Ticks, D: DmaOps> Dwmac<M, T, D> {
         self.tx_head = (i + 1) % TX_N;
         self.tx_inflight += 1;
         self.stats.tx_frames += 1;
-        self.tx_unannounced = true;
+        self.tx_unannounced += 1;
         Ok(frame.len())
     }
 
     /// Announce everything [`Self::post`] queued with one tail write.
     pub fn ring(&mut self) {
-        if self.tx_unannounced {
+        if self.tx_unannounced != 0 && !self.dead {
             azos_dma::order::io_wmb();
             let tail = self.tx_desc_bus + (self.tx_head * DESC_STRIDE) as u64;
             self.hw.write32(reg::DMA_CH0_TXDESC_TAIL, tail as u32);
-            self.tx_unannounced = false;
+            self.tx_unannounced = 0;
         }
     }
 

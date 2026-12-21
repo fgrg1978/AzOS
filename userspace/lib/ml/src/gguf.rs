@@ -1,17 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Minimal GGUF v1–v3 parser — `no_std`, zero allocation.
+//! GGUF v1–v3 parser. `no_std`, no allocation.
 //!
-//! Parses the header and tensor-info sections of a GGUF file from a byte
-//! slice (e.g. a file read from FAT32 into a static buffer).
-//! KV metadata is skipped (length-counted) so the parser stays small.
-//!
-//! # Limits (static sizing, no heap)
-//!
-//! - `MAX_TENSORS` = 32 tensors per file.
-//! - `MAX_KLEN`    = 64 bytes per tensor name.
-//!
-//! # GGUF file layout (v3)
+//! Header and tensor info only, over a borrowed slice (a FAT32 file in a static
+//! buffer, for example). KV metadata is skipped by its length.
 //!
 //! ```text
 //! [4]  magic      : "GGUF"
@@ -20,20 +12,16 @@
 //! [8]  n_kv       : u64le
 //! KV metadata × n_kv  (variable, skipped)
 //! Tensor info  × n_tensors (name, n_dims, dims[], type, offset)
-//! Padding to 32-byte alignment
-//! ── Tensor data section ─────────────────────────────────────────────────────
+//! Padding to alignment (32 bytes on v3, 64 on v1 and v2)
+//! Tensor data
 //! ```
 
-#![allow(dead_code)]
-
-/// Maximum tensors tracked per GGUF file.
+/// Most tensors one file may contain.
 pub const MAX_TENSORS: usize = 32;
-/// Maximum tensor-name length in bytes.
+/// Longest tensor name, in bytes.
 pub const MAX_KLEN: usize = 64;
 
-// ── GGML quantisation types ───────────────────────────────────────────────────
-
-/// GGML tensor element type.
+/// GGML type tag. Values this parser does not know stay [`GgmlType::Unknown`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum GgmlType {
@@ -69,25 +57,23 @@ impl GgmlType {
         }
     }
 
-    /// Total byte size for `n` elements of this type.
+    /// Bytes for `n` elements, rounded up to a whole block.
     pub fn byte_size(self, n: usize) -> usize {
         let (blk, bpb) = self.block_params();
         (n.saturating_add(blk - 1) / blk).saturating_mul(bpb)
     }
 }
 
-// ── TensorInfo ────────────────────────────────────────────────────────────────
-
-/// Parsed metadata for one tensor inside a GGUF file.
+/// One tensor's fields from the file header.
 #[derive(Clone, Copy)]
 pub struct TensorInfo {
     pub name:      [u8; MAX_KLEN],
     pub name_len:  usize,
     pub n_dims:    u32,
-    /// Dimensions in ggml order: dims[0] = innermost (columns), dims[1] = rows, …
+    /// ggml axis order. `dims[0]` is innermost (columns), `dims[1]` is rows.
     pub dims:      [u64; 4],
     pub ggml_type: GgmlType,
-    /// Byte offset from the start of the tensor-data section.
+    /// From the start of the tensor-data section, not from byte 0 of the file.
     pub offset:    u64,
 }
 
@@ -102,7 +88,7 @@ impl TensorInfo {
 
     pub fn name_bytes(&self) -> &[u8] { &self.name[..self.name_len] }
 
-    /// Total number of elements (product of all dims).
+    /// Product of the first `n_dims` axes.
     pub fn n_elements(&self) -> usize {
         let mut n = 1usize;
         for i in 0..self.n_dims as usize { n = n.saturating_mul(self.dims[i] as usize); }
@@ -110,19 +96,17 @@ impl TensorInfo {
     }
 }
 
-// ── GgufFile ──────────────────────────────────────────────────────────────────
-
-/// A parsed GGUF file (borrows the underlying byte slice).
+/// Parsed header. The tensor bytes stay in the borrowed slice.
 pub struct GgufFile<'a> {
     data:        &'a [u8],
-    /// Byte offset of the first tensor data byte (past header + padding).
+    /// First tensor byte, after the header and the alignment padding.
     data_offset: usize,
     tensors:     [TensorInfo; MAX_TENSORS],
     pub n_tensors: usize,
 }
 
 impl<'a> GgufFile<'a> {
-    /// Parse a GGUF file from a byte slice.  Returns `None` on any error.
+    /// `None` when the magic, version, a count, or a walked field is bad.
     pub fn parse(data: &'a [u8]) -> Option<Self> {
         if data.len() < 24 { return None; }
         if &data[0..4] != b"GGUF" { return None; }
@@ -136,12 +120,11 @@ impl<'a> GgufFile<'a> {
 
         let mut pos = 24usize;
 
-        // Skip all KV metadata (we only need tensor data for inference).
+        // KV metadata is not read during inference.
         for _ in 0..n_kv {
             pos = skip_kv(data, pos)?;
         }
 
-        // Parse tensor info entries.
         let mut tensors = [TensorInfo::empty(); MAX_TENSORS];
         for i in 0..n_tensors {
             let (info, next) = parse_tensor_info(data, pos)?;
@@ -149,23 +132,22 @@ impl<'a> GgufFile<'a> {
             pos = next;
         }
 
-        // Tensor data starts at the next 32-byte boundary (v3) or 64-byte (v1/v2).
+        // v3 aligns tensor data to 32 bytes. v1 and v2 use 64.
         let align = if version >= 3 { 32usize } else { 64usize };
         let data_offset = (pos + align - 1) / align * align;
 
         Some(GgufFile { data, data_offset, tensors, n_tensors })
     }
 
-    /// Return the raw bytes, element type, and element count for a named tensor.
-    ///
-    /// Returns `None` if the tensor is not found or its data extends past EOF.
+    /// Raw bytes, element type, and element count for `name`.
+    /// `None` if the name is absent or the span runs off the end of the slice.
     pub fn tensor_data(&self, name: &[u8]) -> Option<(&'a [u8], GgmlType, usize)> {
         for i in 0..self.n_tensors {
             let t = &self.tensors[i];
             if t.name_bytes() != name { continue; }
             let n     = t.n_elements();
             let bytes = t.ggml_type.byte_size(n);
-            // Checked: `offset`/`bytes` come from the file and could overflow.
+            // `offset` and `bytes` come from the file, so either add can wrap.
             let start = self.data_offset.checked_add(t.offset as usize)?;
             let end   = start.checked_add(bytes)?;
             if end > self.data.len() { return None; }
@@ -174,14 +156,12 @@ impl<'a> GgufFile<'a> {
         None
     }
 
-    /// Return metadata for a named tensor.
+    /// Header fields for `name`, when that tensor exists.
     pub fn tensor_info(&self, name: &[u8]) -> Option<&TensorInfo> {
         (0..self.n_tensors).find(|&i| self.tensors[i].name_bytes() == name)
                            .map(|i| &self.tensors[i])
     }
 }
-
-// ── GGUF KV type constants ────────────────────────────────────────────────────
 
 const GGUF_TYPE_UINT8:   u32 = 0;
 const GGUF_TYPE_INT8:    u32 = 1;
@@ -207,7 +187,6 @@ fn kv_scalar_size(typ: u32) -> Option<usize> {
     })
 }
 
-/// Skip a GGUF length-prefixed string (u64 len + bytes).
 fn skip_string(data: &[u8], pos: usize) -> Option<usize> {
     if pos + 8 > data.len() { return None; }
     let len = u64_le(&data[pos..]) as usize;
@@ -216,12 +195,11 @@ fn skip_string(data: &[u8], pos: usize) -> Option<usize> {
     Some(end)
 }
 
-/// Skip one complete KV pair.
 fn skip_kv(data: &[u8], pos: usize) -> Option<usize> {
     let pos = skip_string(data, pos)?;          // key
     if pos + 4 > data.len() { return None; }
     let vtype = u32_le(&data[pos..]);
-    let pos = pos + 4;                          // past type tag
+    let pos = pos + 4;
 
     match vtype {
         GGUF_TYPE_STRING => skip_string(data, pos),
@@ -236,13 +214,11 @@ fn skip_kv(data: &[u8], pos: usize) -> Option<usize> {
                 Some(p)
             } else {
                 let esz = kv_scalar_size(elem_type)?;
-                // The multiply was checked and the ADD was not. `count` is a
-                // raw `u64` from the file: with `count = u64::MAX` and a
-                // one-byte element type, `checked_mul` answers
-                // `Some(usize::MAX)` and `pos + that` overflows. The release
-                // profile sets `overflow-checks = true` beside
-                // `panic = "abort"`, so that is a board reset, from a file the
-                // kernel reads at every boot.
+                // `count` is a raw file `u64`. With `count = u64::MAX` and a one-byte
+                // element, `checked_mul` returns `Some(usize::MAX)` and a bare
+                // `pos + that` overflows. Release sets `overflow-checks = true`
+                // and `panic = "abort"`, so the add resets the board. The kernel
+                // reads this file at every boot.
                 let end = pos.checked_add(count.checked_mul(esz)?)?;
                 if end > data.len() { return None; }
                 Some(end)
@@ -250,19 +226,14 @@ fn skip_kv(data: &[u8], pos: usize) -> Option<usize> {
         }
         _ => {
             let sz = kv_scalar_size(vtype)?;
-            // Checked for the same reason as the array arm above, though this
-            // one cannot overflow today (`pos <= data.len()`, `sz <= 8`): the
-            // next reader re-validates, so an unchecked add here is safe by a
-            // property held somewhere else. Making it local costs nothing and
-            // removes the question.
+            // Cannot overflow today (`pos` stays in the slice, `sz` is at most 8).
+            // Still checked, so this line does not rely on a later reader rejecting the span.
             pos.checked_add(sz)
         }
     }
 }
 
-/// Parse one tensor-info entry; returns (info, next_pos).
 fn parse_tensor_info(data: &[u8], pos: usize) -> Option<(TensorInfo, usize)> {
-    // name: string
     if pos + 8 > data.len() { return None; }
     let name_len = u64_le(&data[pos..]) as usize;
     let pos = pos + 8;
@@ -273,33 +244,27 @@ fn parse_tensor_info(data: &[u8], pos: usize) -> Option<(TensorInfo, usize)> {
     info.name_len = name_len;
     let pos = pos + name_len;
 
-    // n_dims: u32
     if pos + 4 > data.len() { return None; }
     let n_dims = u32_le(&data[pos..]);
-    if n_dims as usize > info.dims.len() { return None; } // dims is [u64; 4]
+    if n_dims as usize > info.dims.len() { return None; }
     info.n_dims = n_dims;
     let pos = pos + 4;
 
-    // dims: [u64; n_dims]
     let nd = n_dims as usize;
     if pos + 8 * nd > data.len() { return None; }
     for i in 0..nd.min(4) { info.dims[i] = u64_le(&data[pos + i * 8..]); }
     let pos = pos + 8 * nd;
 
-    // ggml_type: u32
     if pos + 4 > data.len() { return None; }
     info.ggml_type = GgmlType::from_u32(u32_le(&data[pos..]));
     let pos = pos + 4;
 
-    // offset: u64
     if pos + 8 > data.len() { return None; }
     info.offset = u64_le(&data[pos..]);
     let pos = pos + 8;
 
     Some((info, pos))
 }
-
-// ── Parsing helpers ───────────────────────────────────────────────────────────
 
 #[inline(always)]
 pub(crate) fn u32_le(b: &[u8]) -> u32 {

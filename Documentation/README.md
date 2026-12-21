@@ -65,6 +65,7 @@ is a one-file map that links into the pages below.
 | [os-feature-matrix.md](os-feature-matrix.md) | Every Kconfig switch and choice with its value in each defconfig; generated. |
 | [domain-matrix.md](domain-matrix.md) | Which Kconfig options are available, and on by default, in each domain (preset); generated. |
 | [building.md](building.md) | The build system, outputs, images and checks. |
+| [vsbench.md](vsbench.md) | The comparison against Linux on the same ring-3 work: its rules, columns and lanes, and the readings it refuses. |
 | [api-reference.md](api-reference.md) | Where each public API is defined. |
 
 ## Design notes
@@ -92,6 +93,7 @@ and its limits. Authors start from the two templates.
 | [design/proofs.md](design/proofs.md) | The machine-checked proofs of the safety path (Kani): what is proved, the bound, the assumptions. |
 | [design/rederivable-decisions.md](design/rederivable-decisions.md) | Replaying the decision log on the host, and the slack of a refusal. |
 | [design/trap-and-switch-cost.md](design/trap-and-switch-cost.md) | The cost of traps and address-space switches and how it is kept small. |
+| [design/overhead-index.md](design/overhead-index.md) | Proposal: what the system pays for a piece of work over the least it needs, one ratio per axis. |
 | [design/page-size.md](design/page-size.md) | The base page per ISA and the larger-translation mechanisms. |
 | [design/az-modules.md](design/az-modules.md) | Native driver modules (`.az`): one driver source, placed linked, loaded in ring 3 or in the kernel; the signed format, the kit contract and the lifecycle. |
 | [design/lx-driver-slices.md](design/lx-driver-slices.md) | Linux driver slices in ring 3: the module sources each needs and what running the ext4 module set in a ring-3 server requires. |

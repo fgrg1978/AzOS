@@ -10,6 +10,31 @@ use azos_idl::{header, MsgDesc, Writer, MSG_VERSION};
 use crate::khost::Caller;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+#[test]
+fn vdso_publishes_first_credited_reseed() {
+    use azos_crypto::entropy::SEED_BYTES;
+    use azos_crypto::rng::{Env, Rng, Slot};
+    use azos_mm::vdso;
+    use std::sync::atomic::AtomicU64;
+
+    let _g = serial();
+    static CLOCK: AtomicU64 = AtomicU64::new(0);
+    static SLOTS: [Slot; 1] = [Slot::new()];
+    let env = Env { cpu: || 0, tick_ms: &CLOCK, publish: vdso::vdso_set_rng, slots: &SLOTS };
+    let rng = Rng::new();
+    assert!(!rng.draw(Some(&env), &mut [0], false));
+    assert_eq!(vdso::rng_state(), None);
+
+    vdso::vdso_init();
+    let initial = rng.generation();
+    assert_ne!(initial, 0);
+    vdso::vdso_set_rng(initial, rng.seeded());
+    rng.mix(Some(&env), &[0; SEED_BYTES - 1], SEED_BYTES - 1);
+    assert_eq!(vdso::rng_state(), Some((initial, false)));
+    rng.mix(Some(&env), &[0], 1);
+    assert_eq!(vdso::rng_state(), Some((initial + 1, true)));
+}
+
 /// Cap-store pool slot for this file; no other file in this crate binds 44.
 const SLOT: usize = 44;
 
@@ -24,6 +49,7 @@ static RECORDED_TID: AtomicU32 = AtomicU32::new(0);
 
 /// A seeded pool: byte `i` is `0xA0 ^ i`.
 fn seeded_fill(out: &mut [u8]) -> bool {
+    if out.is_empty() { return true; }
     FILLS.fetch_add(1, Ordering::SeqCst);
     for (i, b) in out.iter_mut().enumerate() {
         *b = 0xA0 ^ (i as u8);
@@ -41,7 +67,8 @@ fn mix(bytes: &[u8], tid: u32) {
 }
 
 /// An unseeded pool: writes nothing, refuses.
-fn unseeded_fill(_out: &mut [u8]) -> bool {
+fn unseeded_fill(out: &mut [u8]) -> bool {
+    assert!(out.is_empty(), "unseeded read generated output");
     FILLS.fetch_add(1, Ordering::SeqCst);
     false
 }
@@ -49,6 +76,7 @@ fn unseeded_fill(_out: &mut [u8]) -> bool {
 /// A fill that wrote a prefix and then refused (`Pool::fill` across the
 /// reseed interval). Nothing it wrote may reach the caller.
 fn partial_fill(out: &mut [u8]) -> bool {
+    if out.is_empty() { return true; }
     FILLS.fetch_add(1, Ordering::SeqCst);
     for b in out.iter_mut() {
         *b = 0x5A;
@@ -172,6 +200,7 @@ fn unseeded_pool_refuses_and_records_once() {
     }
     assert_eq!(RECORDED.load(Ordering::SeqCst), 1, "one record per boot, not one per call");
     assert_eq!(RECORDED_TID.load(Ordering::SeqCst), tid, "the record names the caller");
+    assert_eq!(FILLS.load(Ordering::SeqCst), 3, "one readiness probe per refused read");
     assert_eq!(crate::entropy::entropy_refusals(), 3, "every refusal is counted");
     crate::entropy::__entropy_clear_for_tests();
 }
@@ -186,6 +215,7 @@ fn a_partial_fill_leaks_nothing() {
     let out = server(tid, CapPerms::READ).draw(6);
     assert_eq!(out, Out::err(outcome::NOT_READY));
     assert!(out.value.iter().all(|w| *w == 0));
+    assert_eq!(FILLS.load(Ordering::SeqCst), 1, "the draw refused after a successful probe");
     crate::entropy::__entropy_clear_for_tests();
 }
 

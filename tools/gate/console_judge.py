@@ -36,13 +36,16 @@ CLASSES = (
     ("warn", r"\bWARN(ING)?\b"),
     ("recovery", r"recovery fallback|falling back"),
     ("bail-out", r"Bail out!"),
+    ("self-test-failed", r"^\[[A-Z][A-Z0-9_-]*\] .*(\bFAILED\b|selftest error)"),
 )
 # Lines that match a class and are not a warning: the "guest did not run" line
 # is the virtio/NVMe/AHCI driver telling that the HOST stalled the guest (an
 # info line that counts host load); lockdep's summary and hold table are
 # reports of a clean run, and a hold over the limit is a note, not a violation.
 # A TAP failure's reason is the test's verdict, which the row judges by name; a
-# canary's name on its arming lines is not lockdep speaking.
+# canary's name on its arming lines is not lockdep speaking. The user-space test
+# programs (ABITEST, SYSCALL_TEST, CAPTEST, IPCTEST) print their own FAILED
+# summary, which the rows that run them read by name.
 NOT_WARNINGS = (
     ("did-not-run", r"\] guest did not run for \d+ ms"),
     ("did-not-run", r"^not ok \d+ - "),
@@ -53,11 +56,11 @@ NOT_WARNINGS = (
     ("lockdep", r"# lockdep: violations=0 "),
     ("lockdep", r"# lockdep: hold "),
     ("lockdep", r"lockdep: .*\(note[,)]"),
+    ("self-test-failed", r"^\[(ABITEST|SYSCALL_TEST|CAPTEST|IPCTEST)\] "),
 )
 CLASS_RE = {n: re.compile(r) for n, r in CLASSES}
 NOT_RE = [(n, re.compile(r)) for n, r in NOT_WARNINGS]
 DEFAULT_ALLOW = os.path.join(os.path.dirname(os.path.abspath(__file__)), "console_allow.tsv")
-DEFAULT_ROWS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gate_rows.tsv")
 
 
 class AllowError(Exception):
@@ -141,6 +144,9 @@ def judge(reg, row, allow_path, keep=None):
 
 
 def row_keys(path):
+    if path is None:
+        import gate_rows
+        return gate_rows.read_manifest().keys()
     return [l.split("\t")[0] for l in open(path, encoding="utf-8").read().splitlines() if l and not l.startswith("#")]
 
 
@@ -148,10 +154,11 @@ def check(allow_path, rows_path):
     """Every row-specific entry names a row of the gate; returns the problems."""
     allow = read_allow(allow_path)
     keys = row_keys(rows_path)
+    rows_name = os.path.basename(rows_path or "rows/*.tsv")
     problems = []
     for r, cls, t, _ in allow:
         if r.pattern != ".*" and not any(r.fullmatch(k) for k in keys):
-            problems.append(f"{allow_path}: row pattern {r.pattern!r} matches no row of {os.path.basename(rows_path)}")
+            problems.append(f"{allow_path}: row pattern {r.pattern!r} matches no row of {rows_name}")
     return problems
 
 
@@ -191,6 +198,65 @@ def self_test():
     expect("a canary's name on the command line", cls("[CMDLINE] canary=lockdep-hold"), [])
     expect("x86's command line", cls("[BOOT] cmdline: canary=rcu-free-no-grace,lockdep-rcu-sleep"), [])
     expect("ordinary line", cls("[BOOT] Starting scheduler on boot CPU"), [])
+    expect("a kernel self-test that failed", cls("[PCI] msix 00:01.0 delivery FAILED: used=1 but vec1 lpis=0"), ["self-test-failed"])
+    expect("a self-test that could not run", cls("[PCI] msix 00:03.0 selftest error: NoMsix"), ["self-test-failed"])
+    expect("a boot check that failed", cls("[SCHED] FAILED: task A and B did not interleave"), ["self-test-failed"])
+    expect("a self-test that passed", cls("[PCI] msix 00:01.0 enabled=y vectors=3 target=0x1 tx used=1"), [])
+    expect("a user-space test program's summary is its row's to judge", cls("[ABITEST] FAILED: 2 check(s)"), [])
+    expect("a driver's lower-case tag is not a kernel self-test", cls("[inadrv] FAILED: INA219.AZ refused"), [])
+    expect("a failed test's TAP line is the test's verdict", cls("not ok 4 - msix_delivery # FAILED"), [])
+    shipped = read_allow(DEFAULT_ALLOW)
+    msix = "[PCI] msix 00:01.0 delivery FAILED: used=1 but vec1 lpis=0"
+    expect("the msix canary breaks delivery on purpose",
+           judge_text(msix, "its: msix canary (no MAPTI)", shipped)[0], [])
+    def short(n):
+        return f"[ENTROPY] WARNING: key generation, TLS, DNS, NTP, NAT and firewall keys wait for the seed (credited {n} of 48 bytes)"
+
+    def verdict(row, n):
+        return judge_text(short(n), row, shipped)[0]
+
+    expect("an arm row may be short by the device-tree seed alone", verdict("aarch64: OTA boot good", 32), [])
+    expect("an arm row with no source at all is not excused", verdict("aarch64: OTA boot good", 0), [("warn", short(0))])
+    expect("an arm row that lost part of the device-tree seed is not excused", verdict("hung: restart action (arm)", 31), [("warn", short(31))])
+    expect("another ISA is not excused by the arm guest's missing instruction", verdict("riscv64: OTA boot good", 32), [("warn", short(32))])
+    expect("the raspi3b has no source at all", verdict("aarch64 raspi3b boots to the shell", 0), [])
+    stale = "[SCHED] FAILED: task with pattern 0xa5a500000000a001 ran on hart 1 (expected 0)"
+    expect("the stale exit hart canary strands a boot task on purpose", judge_text(stale, "aarch64 threads: stale exit hart", shipped)[0], [])
+    expect("another row is not excused for a task on the wrong hart", judge_text(stale, "aarch64 threads: native groups", shipped)[0], [("self-test-failed", stale)])
+    other_failure = msix.replace("lpis=0", "lpis=1")
+    expect("the msix canary only excuses a missing delivery",
+           judge_text(other_failure, "its: msix canary (no MAPTI)", shipped)[0], [("self-test-failed", other_failure)])
+    negative = (
+        ("ktest tcr canary (arm)", "[SMP] FAILED: hart 1 TCR_EL1=0x10 expected the boot CPU's 0x20"),
+        ("ktest boot tables canary (arm)", "[SMP] FAILED: a secondary wrote the boot identity tables while they were live"),
+        ("mm: failed W^X read-back halts (rv)", "[MM] W^X FAILED: 512 pages checked, 3 W+X, 0 wrong-flags, 0 unmapped, 0 unsplit-mega, first bad 0x80200000"),
+        ("ktest canaries (arm)", "[MM] NX FAILED: 4 MiB still executable outside the image (2 megapages, 0 pages, first 0x40000000)"),
+        ("mm: failed W^X read-back halts (arm)", "[MM] W^X FAILED: 512 pages checked, 3 W+X, 0 wrong-flags, 0 unmapped, 0 unsplit-mega, first bad 0x80200000"),
+        ("mm: read-back halt canary (rv)", "[MM] W^X FAILED: 512 pages checked, 3 W+X, 0 wrong-flags, 0 unmapped, 0 unsplit-mega, first bad 0x80200000"),
+        ("mm: failed NX read-back halts (rv)", "[MM] NX FAILED: 4 MiB still executable outside the image (2 megapages, 0 pages, first 0x40000000)"),
+        ("mm: failed NX read-back halts (arm)", "[MM] NX FAILED: 4 MiB still executable outside the image (2 megapages, 0 pages, first 0x40000000)"),
+        ("mm: failed data-alias read-back halts (rv)", "[MM] FAILED: image data alias in the RAM map: 4 of 4 pages still mapped, first 0x1000"),
+        ("mm: failed data-alias read-back halts (arm)", "[MM] FAILED: image data alias in the RAM map: 4 of 4 pages still mapped, first 0x1000"),
+        ("ktest data alias canary (x86)", "[MM] FAILED: image data alias in the RAM map: 4 of 4 pages still mapped, first 0x1000"),
+        ("topology: infeasible deadlines", "[TOPO] Topology install FAILED: Admission(Deadline(NoCpuFits { task: 3 })) \u2014 halting"),
+        ("aarch64: PPI 30 canary (no tick)", "[TIMER] FAILED: only 0 of 5 ticks arrived in 500 ms (expected ~50 ms)"),
+        ("hyp: R11 pt check canary (arm)", "[HYP] PROBE FAILED: pt_set refused [0, 0, 0, 0, 0] and recorded 0"),
+    )
+    for row, line in negative:
+        expect(f"{row}: its own diagnostic is allowed", judge_text(line, row, shipped)[0], [])
+        expect(f"{row}: the same line fails an ordinary boot",
+               [c for c, _ in judge_text(line, "aarch64 kernel boots (EL1)", shipped)[0]], ["self-test-failed"])
+    for row, line in (
+        ("topology: infeasible deadlines", "[TOPO] Topology install FAILED: Admission(Deadline(TooManyProfiles)) — halting"),
+        ("mm: failed W^X read-back halts (rv)", "[MM] W^X FAILED: 512 pages checked, 0 W+X, 0 wrong-flags, 1 unmapped, 0 unsplit-mega, first bad 0x80200000"),
+    ):
+        expect(f"{row}: a different cause must fail", judge_text(line, row, shipped)[0], [("self-test-failed", line)])
+    alias = "[MM] FAILED: image data alias in the RAM map: 4 of 4 pages still mapped, first 0x1000"
+    for other in ("ktest tcr canary (arm)", "mm: failed W^X read-back halts (rv)", "ktest data alias canary (rv)"):
+        expect(f"{other}: another row's diagnostic is not its own",
+               [c for c, _ in judge_text(alias, other, shipped)[0]], ["self-test-failed"])
+    expect("any other row must not boot past a failed delivery",
+           [c for c, _ in judge_text(msix, "its: msix -> lpi (aarch64)", shipped)[0]], ["self-test-failed"])
     expect("no substring match on 'warning' words in lower case", cls("[NET] warning-free link"), [])
 
     allow_text = ("# a comment\n"
@@ -244,6 +310,12 @@ def self_test():
         expect("judge: evidence kept", os.path.isfile(os.path.join(keep, "other-row.console.log")), True)
         os.unlink(log)
         expect("judge: a vanished console is reported, not passed as judged", judge(reg, "other row", ap), 3)
+    real = read_allow(DEFAULT_ALLOW)
+    degraded = "[SMP] WARNING: only 1/4 harts started \u2014 degraded to 1 online CPU(s)"
+    expect("the leaked-slot canary starts one hart on purpose",
+           judge_text(degraded, "hyp: M-2 leaked slot canary (arm)", real)[0], [])
+    expect("the row that must start every hart is not excused",
+           [c for c, _ in judge_text(degraded, "hyp: M-2 refused CPU_ONs leave no slot behind (arm)", real)[0]], ["warn"])
     for f in fails:
         print("FAIL " + f)
     print(f"console_judge self-test: {'FAIL' if fails else 'ok'}")
@@ -262,7 +334,7 @@ def main():
     j.add_argument("--keep")
     c = sub.add_parser("check")
     c.add_argument("--allow", default=DEFAULT_ALLOW)
-    c.add_argument("--rows", default=DEFAULT_ROWS)
+    c.add_argument("--rows", default=None)
     a = ap.parse_args()
     try:
         if a.cmd == "judge":

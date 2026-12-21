@@ -1,50 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What the reference auditor does with the security ring: every record, in
-//! order, appended to its own ring of files ([`FILES`]) in the line `logd`
-//! writes, one append a period. Pure: the volume is a trait and the clock an
-//! argument, so the host tests (`tests/host/audit-tests`) run this file as it
-//! ships, and check what they write with the forensic verifier.
-//!
-//! **Where it resumes.** After a restart the newest file's last security line
-//! is compared with the same record rendered from the ring
-//! (`azos_logstore::store::Tail::matches`): equal, the reader resumes after
-//! it; anything else (a new boot, a ring that lapped it) starts at the ring's
-//! oldest record behind a seam, as `logd` does.
-//!
-//! **Its own losses.** When the producers lap the reader, or it gives up on a
-//! record a producer never finished, it writes a line saying which records
-//! (`lapped from N count M`, `unfinished record N given up`) under its own
-//! module. That is its word, not the kernel's: the chain declares the losses
-//! of `logd` alone, and the verifier reports the records this reader lost as
-//! missing.
+//! Resume only if the last file's security line matches the rendered ring record.
+//! On a mismatch (reboot or lap), resume from the oldest held record behind a seam.
+//! The verifier sees this reader's lapped or unfinished records as missing.
+//! Only logd's losses are declared in the sealed chain.
 
 use azos_audit::{Envelope, Reader, Step, PAYLOAD};
 use azos_logstore::stall::Stall;
 use azos_logstore::store::{Anchor, Files, Store, Vol, START_FRESH, STORE_MODULE};
 use azos_logstore::wire::{self, Record, LINE_MAX};
 
-/// The auditor's files: `SECn.TXT`, resumed by the security records.
+/// The auditor uses its own `SECn.TXT` rotation and resumes from a security record.
 #[cfg(not(feature = "audref-shares-klog-files-canary"))]
 pub const FILES: Files = Files { stem: b"SEC", anchor: Anchor::Security };
 #[cfg(feature = "audref-shares-klog-files-canary")]
 pub const FILES: Files = Files { stem: b"KLOG", anchor: Anchor::Security };
 
-/// The module of the auditor's own lines (its losses).
+/// Module name for this reader's own loss reports in the exported log.
 pub const MODULE: &str = "audref";
 
-/// Bytes of one batch: the lines a period's write carries at most.
+/// Maximum encoded log bytes in one batch.
 pub const BATCH: usize = 4096;
 
-/// The auditor's state: the files, the reader, and how far the files hold.
-/// The batch is the caller's (`.bss` in the image: a period's lines are no
-/// business of the stack).
+/// The caller owns the batch buffer, which is too large for the stack.
 pub struct Sink<'b, V: Vol> {
     vol: V,
     store: Store,
     rd: Reader,
-    /// The reader's cursor as of the last write the files hold: a write the
-    /// volume refused puts the reader back to it.
+    /// Restore this cursor if a write fails.
     committed: u64,
     stall: Stall,
     hz: u64,
@@ -53,11 +36,8 @@ pub struct Sink<'b, V: Vol> {
 }
 
 impl<'b, V: Vol> Sink<'b, V> {
-    /// Recover the files on `vol` (`keep` of at most `limit` bytes), and
-    /// resume `rd` after their last record when the ring still is the stream
-    /// it came from (true), or start it at the ring's oldest record behind a
-    /// seam, writing into `batch`. `hz` is the ring's timebase, `ts` now in
-    /// it.
+    /// Recover up to `limit` bytes per file and resume after a matching tail, or start behind a seam.
+    /// `hz` is the ring timebase and `ts` is in that timebase; `true` means the tail matched.
     #[inline(never)]
     pub fn open(mut vol: V, mut rd: Reader, batch: &'b mut [u8; BATCH], hz: u64, keep: u8, limit: u64, ts: u64) -> (Sink<'b, V>, bool) {
         let (store, tail) = Store::recover(&mut vol, &FILES, keep, limit);
@@ -91,13 +71,11 @@ impl<'b, V: Vol> Sink<'b, V> {
         (s, resumed)
     }
 
-    /// The reader (the host tests').
     #[cfg(test)]
     pub fn reader(&self) -> &Reader {
         &self.rd
     }
 
-    /// The volume (the host tests').
     #[cfg(test)]
     pub fn vol(&mut self) -> &mut V {
         &mut self.vol
@@ -110,7 +88,6 @@ impl<'b, V: Vol> Sink<'b, V> {
         self.n += wire::line(&r, self.hz, &mut self.batch[n..]);
     }
 
-    /// A line of the auditor's own: `what` and, after each, a number.
     fn note(&mut self, ts: u64, parts: &[(&[u8], u64)]) {
         let mut m = [0u8; 96];
         let mut k = 0;
@@ -122,8 +99,7 @@ impl<'b, V: Vol> Sink<'b, V> {
         self.line(MODULE, seq, ts, &m[..k]);
     }
 
-    /// Write the batch, at `ts`. False (and the reader back at the last
-    /// write) when the volume refused.
+    /// Returns false and restores the last written cursor if the volume refuses the batch.
     fn flush(&mut self, ts: u64) -> bool {
         if self.n == 0 {
             self.committed = self.rd.cursor();
@@ -139,8 +115,7 @@ impl<'b, V: Vol> Sink<'b, V> {
         ok
     }
 
-    /// One period at `ts`: every record the ring has, in as few writes as fit.
-    /// False when the volume refused a write.
+    /// Drain the currently held records in as few writes as fit; return false if a write is refused.
     pub fn drain(&mut self, ts: u64) -> bool {
         let (mut env, mut p) = (Envelope::default(), [0u8; PAYLOAD]);
         loop {

@@ -1,17 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Native driver modules on the host: the real `INA219.AZ` of every ISA
-//! through `azos_azmod::Host` over a fake platform that keeps every mapping
-//! and grant, so a test can say what stays mapped after each step.
-//!
-//! The kernel's half is the fake's `verify`: it calls `azos_azmod::verify`
-//! with the test module key as the module key and the test topology key as
-//! another role's, the check `DOMAIN_MODULE_VERIFY` makes. A modified module
-//! is re-signed with `tools/keys/test_module_priv.bin` where the test is about
-//! what the signature does not cover.
+//! The fake's `verify` checks the test module key and treats the topology key as another role, matching `DOMAIN_MODULE_VERIFY`.
+//! A modified module is re-signed, because those tests are about bytes the signature does not cover.
 
 #![cfg(test)]
 
+mod kconfig;
 mod placed;
 mod ring0;
 
@@ -21,8 +15,7 @@ use azos_drvkit::az::{self, grant, Grant};
 use azos_relobj::Isa;
 use std::path::PathBuf;
 
-/// The window `make az` binds a module to: Kconfig's defaults of
-/// AZ_MODULE_WINDOW_BASE and AZ_MODULE_WINDOW_SIZE, 4 KiB pages.
+/// The window `make az` binds a module to: Kconfig's `AZ_MODULE_WINDOW_BASE` and `AZ_MODULE_WINDOW_SIZE`, 4 KiB pages.
 const WINDOW: (u64, u64, u64) = (0x0400_0000, 0x0200_0000, 4096);
 const KIT_BASE: u64 = 0x3fff_0000;
 const EXPORTS: [&[u8]; 4] = azos_devif::powermon::module::EXPORTS;
@@ -35,7 +28,6 @@ fn key(name: &str) -> [u8; 32] {
     std::fs::read(keys_dir().join(name)).unwrap_or_else(|e| panic!("tools/keys/{name}: {e} (tools/sign/gen_test_key.py)")).try_into().unwrap()
 }
 
-/// The test module key.
 fn public() -> [u8; 32] {
     key("test_module_pub.bin")
 }
@@ -44,12 +36,12 @@ fn seed() -> [u8; 32] {
     key("test_module_priv.bin")
 }
 
-/// The test topology key: another role's, which never signs a module.
+/// Another role's key, which never signs a module.
 fn topology() -> [u8; 32] {
     key("test_pub.bin")
 }
 
-/// What the kernel trusts a module by: the module key, never the topology key.
+/// The kernel trusts the module key, never the topology key.
 fn verdict(file: &[u8]) -> Result<u32, Refusal> {
     let (modules, topo) = (public(), topology());
     azos_azmod::verify(file, &azos_azmod::Trust { modules: &modules, others: [&topo, &[0; 32]] }).map(|v| v.0)
@@ -67,7 +59,6 @@ fn payload(file: &[u8]) -> Vec<u8> {
     azos_azmod::split(file).expect("framing").1.to_vec()
 }
 
-/// `payload` signed with the test module key as `kind`, epoch `epoch`.
 fn sign(payload: &[u8], kind: RsigKind, epoch: u32) -> Vec<u8> {
     sign_with(&seed(), &public(), payload, kind, epoch)
 }
@@ -92,7 +83,7 @@ fn find(hay: &[u8], needle: &[u8]) -> usize {
     hay.windows(needle.len()).position(|w| w == needle).expect("pattern in the object")
 }
 
-/// What `make az` builds each ISA's object with (tools/build/az_module.py).
+/// The hardening `make az` builds into each ISA's object.
 fn built_hardening(isa: Isa) -> u8 {
     use az::hardening::{INDIRECT_THUNK, LANDING_PADS, RETURN_SIGNED};
     match isa {
@@ -102,7 +93,6 @@ fn built_hardening(isa: Isa) -> u8 {
     }
 }
 
-/// The note's descriptor offset in `obj`.
 fn note_desc(obj: &[u8]) -> usize {
     find(obj, b"AzOS\0") + 8
 }
@@ -114,8 +104,7 @@ struct Fake {
     bound: u32,
     entered: Vec<(u64, Vec<Grant>)>,
     tokens: u64,
-    /// The kernel's rollback floors by module name, and the epoch the last
-    /// verify admitted, raised into them when its text is made executable.
+    /// Rollback floors by module name. The epoch just verified is raised into them when its text is made executable.
     floors: std::collections::HashMap<Vec<u8>, u32>,
     verified: Option<(Vec<u8>, u32)>,
 }
@@ -231,9 +220,6 @@ fn stub_word(isa: Isa, text: &[u8], at: usize, va: u64) -> u64 {
     }
 }
 
-/// A call into the kit lands on its stub at the end of the text, and the
-/// stub jumps through the table word that holds the host's address of that
-/// function. Checked on every ISA by decoding the stub the loader wrote.
 #[test]
 fn kit_calls_reach_the_kit() {
     for (name, isa) in ISAS {
@@ -254,8 +240,7 @@ fn kit_calls_reach_the_kit() {
     }
 }
 
-/// The text the host made executable is the one the signed binding record
-/// names for its slot, whatever the host's kit addresses are.
+/// The text made executable is the slot the signed binding names, whatever the host's kit addresses are.
 #[test]
 fn text_is_the_bound_one() {
     for (name, isa) in ISAS {
@@ -270,9 +255,8 @@ fn text_is_the_bound_one() {
     }
 }
 
-/// A module bound for another window (or another page size) is refused by
-/// the host before it asks the kernel; one whose record names other text is
-/// refused once relocated. **Canary** `text-unbound-canary`: the second loads.
+/// Another window is refused before the kernel is asked. A record that names other text is refused once relocated.
+/// **Canary** `text-unbound-canary`: the second loads.
 #[test]
 fn unbound_text_is_refused() {
     for (name, isa) in ISAS {
@@ -309,8 +293,6 @@ fn a_tampered_module_is_refused() {
     }
 }
 
-/// The kernel's check takes a module signature only: the same bytes signed
-/// as a livepatch are refused.
 #[test]
 fn a_livepatch_signature_is_refused() {
     let p = payload(&module("riscv64"));
@@ -318,9 +300,8 @@ fn a_livepatch_signature_is_refused() {
     assert_eq!(verdict(&sign(&p, RsigKind::Livepatch, 0)).err(), Some(Refusal::BadSignature));
 }
 
-/// A module key is a key of its own: the same bytes signed with the topology
-/// key are refused, and so are they when the module keys hold the topology
-/// key's bytes. **Canary** `key-role-canary`.
+/// The same bytes signed with the topology key are refused, and so are they when the module keys hold that key's bytes.
+/// **Canary** `key-role-canary`.
 #[test]
 fn topology_signed_module_refused() {
     let p = payload(&module("riscv64"));
@@ -334,8 +315,7 @@ fn topology_signed_module_refused() {
     assert_eq!(h.load(&by_topology, b"INA219.AZ", &EXPORTS).err(), Some(Refusal::KernelRefused));
 }
 
-/// **Canary** `import-any-canary`: the host resolves a name outside the
-/// kit's table, and the module loads.
+/// **Canary** `import-any-canary`: the host resolves a name outside the kit's table, and the module loads.
 #[test]
 fn an_unknown_import_is_refused() {
     for (name, isa) in ISAS {
@@ -376,9 +356,7 @@ fn newer_kit_minor_is_refused() {
     );
 }
 
-/// A module of this kit minor, loaded by a host whose table has grown a
-/// symbol since (`kit-grown-fixture`), has stubs for its own minor's symbols
-/// only: the text it was bound and signed with. **Canary**
+/// Stubs cover only that minor's symbols, the text it was bound and signed with. **Canary**
 /// `kit-stubs-all-canary`.
 #[test]
 fn older_minor_keeps_its_text() {
@@ -394,8 +372,7 @@ fn older_minor_keeps_its_text() {
     }
 }
 
-/// The kit table's published order: a stub's index is part of every signed
-/// module's text, so an entry never moves and a new one only ever follows.
+/// A stub's index is part of every signed module's text, so an entry never moves and a new one only ever follows.
 #[test]
 fn kit_table_is_frozen() {
     const PUBLISHED: [(&str, u16); 9] = [
@@ -413,8 +390,8 @@ fn kit_table_is_frozen() {
     assert_eq!(&table[..PUBLISHED.len()], &PUBLISHED[..]);
 }
 
-/// A note of kit minor 0 has no kit symbol to import: every import is
-/// refused before any stub exists. **Canary** `import-since-ignored-canary`.
+/// Minor 0 has no kit symbol to import, so every import is refused before any stub exists.
+/// **Canary** `import-since-ignored-canary`.
 #[test]
 fn minor_zero_imports_refused() {
     for (name, isa) in ISAS {
@@ -429,7 +406,6 @@ fn minor_zero_imports_refused() {
     }
 }
 
-/// The note declares what `make az` built the object with.
 #[test]
 fn module_declares_its_build() {
     for (name, isa) in ISAS {
@@ -440,8 +416,7 @@ fn module_declares_its_build() {
     }
 }
 
-/// Byte 10 of the note is the hardening bits, byte 11 stays zero, and a bit
-/// this kit does not know refuses the note.
+/// Byte 10 of the note is the hardening bits, byte 11 stays zero, and an unknown bit refuses the note.
 #[test]
 fn hardening_byte_round_trips() {
     let p = payload(&module("aarch64"));
@@ -533,8 +508,7 @@ fn a_second_load_is_busy() {
     assert_eq!(h.platform.maps.len(), 2, "the first module's text and data only");
 }
 
-/// **Canary** `replace-unloads-first-canary`: the old module is gone before
-/// the new one is judged.
+/// **Canary** `replace-unloads-first-canary`: the old module is gone before the new one is judged.
 #[test]
 fn a_bad_replace_keeps_old() {
     for (name, isa) in ISAS {
@@ -584,9 +558,8 @@ fn auto_placement_follows_the_budget() {
     assert_eq!(azos_azmod::auto(&rt, 6_000_000, 10), None, "a ring-0 need never falls back to ring 3");
 }
 
-/// A module's epoch may not go below the highest one that ran under its
-/// name: a newer epoch raises the floor, an older one is refused by the
-/// kernel and the running module stays. **Canary** `floor-ignored-canary`.
+/// The epoch may not go below the highest that ran under that name. A newer one raises the floor and the running module stays.
+/// **Canary** `floor-ignored-canary`.
 #[test]
 fn rolled_back_module_is_refused() {
     for (name, isa) in ISAS {

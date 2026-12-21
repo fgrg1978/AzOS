@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The device models of this suite keep register files behind inherent
-//! methods of their own; these make them the kit's `Mmio`. A width the model
-//! has no method for panics: a driver that reads a 32-bit register as a byte
-//! is wrong, and the model says so.
+//! Turn a model's register methods into the kit's `Mmio`. A width with no method panics.
 
-/// A model whose registers are all 32 bits wide: `$read(off) -> u32` and
-/// `$write(off, u32)`, at address 0 or at the `$base()` the model names.
+/// All registers 32-bit: `$read(off) -> u32`, `$write(off, u32)`, base 0 or `$base()`.
 macro_rules! registers32 {
     ($m:ty, $read:ident, $write:ident) => {
         registers32!($m, $read, $write, |_: &$m| 0usize);
@@ -31,8 +27,7 @@ macro_rules! registers32 {
     };
 }
 
-/// A model with 8, 16 and 32-bit registers: `$r8`, `$r16`, `$r32` and
-/// `$w8`, `$w16`, `$w32`, at the `$base()` the model names.
+/// Widths 8, 16 and 32: `$r8`, `$r16`, `$r32`, `$w8`, `$w16`, `$w32`, at `$base()`.
 macro_rules! registers {
     ($m:ty, $r8:ident, $r16:ident, $r32:ident, $w8:ident, $w16:ident, $w32:ident, $base:ident) => {
         impl azos_drvkit::Mmio for $m {

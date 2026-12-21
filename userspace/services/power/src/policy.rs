@@ -1,31 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The power policy server's decisions, pure: the profile table, the steps
-//! that apply a profile through [`PowerPolicy`], and what to do when the
-//! kernel refuses one. No syscall here (`main.rs` implements the trait over
-//! the kernel's `Power` interface), so the host suite (`tests/host/power-tests`) drives
-//! the same code with a scripted kernel.
+//! Decisions for the power policy server. This file makes no syscalls.
+//! Profiles, the steps that push one through [`PowerPolicy`], and the reply to a refusal.
+//! `main.rs` implements the trait on the kernel `Power` interface.
+//! `tests/host/power-tests` runs this same code against a scripted kernel.
 //!
-//! Policy is here and the limits are the kernel's: a profile asks, the kernel
-//! answers with a verdict, and [`fallback`] is the whole of what this program
-//! decides about a refusal.
+//! A profile asks. The kernel answers with a verdict. [`fallback`] is the only
+//! choice this program makes about a refusal.
 
 use azos_power::*;
 
-/// The three presets; the signed topology's `[energy] mode` names one
-/// (`POLICY_STATE_MODE`).
+/// Three presets. The signed topology's `[energy] mode` names one (`POLICY_STATE_MODE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preset {
-    /// Today's behaviour: no frequency request, nothing capped.
+    /// No frequency request, nothing capped. The machine's ordinary behaviour.
     Performance,
-    /// Schedutil with the deadline and safety floors.
+    /// Schedutil, bounded by the deadline and safety floors.
     Balanced,
-    /// Balanced with a lower OPP cap, less headroom and a slower governor.
+    /// Balanced, with a lower OPP cap, less headroom, and a slower governor.
     Endurance,
 }
 
 impl Preset {
-    /// The preset the kernel's mode word (`POLICY_STATE_MODE`) means.
+    /// Preset the kernel mode word (`POLICY_STATE_MODE`) names.
     pub fn from_mode(w: u64) -> Option<Self> {
         match w {
             0 => Some(Self::Performance),
@@ -34,7 +31,7 @@ impl Preset {
             _ => None,
         }
     }
-    /// The preset a command line names.
+    /// Preset named on the command line.
     pub fn from_name(s: &[u8]) -> Option<Self> {
         match s {
             b"performance" => Some(Self::Performance),
@@ -43,8 +40,7 @@ impl Preset {
             _ => None,
         }
     }
-    /// How much energy the preset saves: 0 performance, 1 balanced, 2
-    /// endurance (the kernel's mode word).
+    /// Saving rank, same numbering as the kernel mode word: 0 performance, 1 balanced, 2 endurance.
     pub const fn rank(self) -> u32 {
         match self {
             Self::Performance => 0,
@@ -52,7 +48,7 @@ impl Preset {
             Self::Endurance => 2,
         }
     }
-    /// Its name.
+    /// Name used on the command line and in logs.
     pub fn name(self) -> &'static str {
         match self {
             Self::Performance => "performance",
@@ -62,27 +58,27 @@ impl Preset {
     }
 }
 
-/// The kernel's boot values (what `Performance` restores).
+/// Headroom the kernel boots with, percent. `Performance` puts this back.
 pub const DEFAULT_HEADROOM_PCT: u32 = 25;
-/// The kernel's boot rate limit, microseconds.
+/// Rate limit the kernel boots with, microseconds.
 pub const DEFAULT_RATE_LIMIT_US: u32 = 4_000;
 
-/// What a preset asks for.
+/// What a preset asks the kernel for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {
     /// `POLICY_GOV_*`.
     pub governor: u32,
-    /// OPP cap of every domain, percent of its table (100 = none).
+    /// OPP cap for every domain, percent of its table. 100 means no cap.
     pub cap_pct: u32,
     /// Schedutil headroom, percent.
     pub headroom_pct: u32,
-    /// Evaluation interval, microseconds.
+    /// How often the governor runs, microseconds.
     pub rate_limit_us: u32,
-    /// Deepest idle state ([`POLICY_IDLE_UNLIMITED`] = any).
+    /// Deepest idle state allowed. [`POLICY_IDLE_UNLIMITED`] means any.
     pub idle_depth: u32,
 }
 
-/// The built-in table.
+/// Profile baked in for this preset.
 pub const fn profile(p: Preset) -> Profile {
     match p {
         Preset::Performance => Profile {
@@ -109,8 +105,8 @@ pub const fn profile(p: Preset) -> Profile {
     }
 }
 
-/// The index of the OPP at `pct` percent of a table of `n` points, rounded up
-/// (so a cap never lands below what it asked for).
+/// OPP index at `pct` percent of an `n`-point table, rounded up.
+/// Rounding up keeps the cap from landing under the request.
 pub const fn cap_index(n: u32, pct: u32) -> u32 {
     if n == 0 {
         0
@@ -119,25 +115,25 @@ pub const fn cap_index(n: u32, pct: u32) -> u32 {
     }
 }
 
-/// One domain, as `POLICY_STATE_DOMAIN_BASE + d` reports it.
+/// One domain, unpacked from `POLICY_STATE_DOMAIN_BASE + d`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DomainInfo {
-    /// OPPs in the table.
+    /// How many OPPs the table holds.
     pub n_opps: u32,
-    /// The OPP last decided (255 before the first decision).
+    /// Last chosen OPP. 255 until the first decision.
     pub cur: u32,
-    /// The user range now.
+    /// User minimum in force.
     pub min: u32,
-    /// Ditto (255 = no cap).
+    /// User maximum in force. 255 means no cap.
     pub max: u32,
-    /// The kernel's safety floor.
+    /// Kernel safety floor, as an OPP index.
     pub safety: u32,
-    /// Idle states.
+    /// How many idle states the domain has.
     pub n_idle: u32,
 }
 
 impl DomainInfo {
-    /// Unpack the state word.
+    /// Split one domain state word.
     pub const fn of(w: u64) -> Self {
         Self {
             n_opps: (w & 0xFF) as u32,
@@ -174,7 +170,7 @@ pub enum Step {
     PowerCap {
         /// Domain index.
         domain: u32,
-        /// Milliwatts (0 lifts the cap).
+        /// Milliwatts. 0 lifts the cap.
         mw: u32,
     },
     /// `set_parked`.
@@ -183,50 +179,47 @@ pub enum Step {
     QosDomains {
         /// QoS class.
         class: u32,
-        /// Domains the class may be placed on (bit d = domain d).
+        /// Domains this class may run on. Bit d is domain d.
         domains: u32,
     },
 }
 
-/// What the server logs for each call it made.
+/// One call, as the server logs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Decision {
-    /// The call.
+    /// The setter that ran.
     pub step: Step,
-    /// What the kernel answered.
+    /// Kernel verdict for that setter.
     pub verdict: Verdict,
-    /// This call was the fallback for a refused one.
+    /// Set when this call is the fallback for a refusal.
     pub retry: bool,
 }
 
-/// How a run went.
+/// Totals for one apply.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
-    /// Calls applied (fallbacks included).
+    /// Calls the kernel applied, fallbacks included.
     pub applied: u32,
-    /// Calls the kernel refused (fallbacks included).
+    /// Calls the kernel refused, fallbacks included.
     pub refused: u32,
-    /// Fallbacks tried.
+    /// Fallback calls attempted.
     pub fallbacks: u32,
-    /// The machine has no energy model: nothing was asked.
+    /// The machine has no energy model, so nothing was asked.
     pub no_model: bool,
-    /// A call failed outright (no capability, no `energy` in the kernel) or a
-    /// state read did: the run stopped.
+    /// A call or a state read failed outright: no capability, or no `energy` in the kernel.
+    /// The run stopped.
     pub failed: bool,
 }
 
-/// The decision table for a refusal: what to ask instead, or `None` to leave
-/// it. One level only: a refused fallback is not retried.
+/// What to ask after a refusal, or `None` to leave the previous value.
+/// One try only. A refused fallback is not sent again.
 ///
-/// | Refused | Instead |
-/// |---|---|
-/// | OPP range, safety floor | the cap raised to the kernel's safety floor |
-/// | OPP range, deadline floor | no cap (the table's top) |
-/// | OPP range, other | nothing: the range itself was wrong |
-/// | governor, no model | nothing |
-/// | governor, other | `Fixed` (today's behaviour) |
-/// | headroom / rate limit | the boot value |
-/// | idle depth | no limit |
+/// An OPP range refused for the safety floor is raised to that floor.
+/// Refused for the deadline floor, the cap comes off (top of the table).
+/// Any other range refusal is left alone: the range itself was wrong.
+/// A governor refusal with no model is left alone. Any other governor refusal
+/// falls back to `Fixed`. Headroom and the rate limit fall back to the boot
+/// value. Idle depth falls back to no limit.
 pub fn fallback(step: Step, why: u32, info: Option<DomainInfo>) -> Option<Step> {
     if cfg!(feature = "pw-fallback-canary") {
         return None;
@@ -246,8 +239,7 @@ pub fn fallback(step: Step, why: u32, info: Option<DomainInfo>) -> Option<Step> 
         (Step::Headroom(h), _) => (h != DEFAULT_HEADROOM_PCT).then_some(Step::Headroom(DEFAULT_HEADROOM_PCT)),
         (Step::RateLimit(r), _) => (r != DEFAULT_RATE_LIMIT_US).then_some(Step::RateLimit(DEFAULT_RATE_LIMIT_US)),
         (Step::IdleDepth(d), _) => (d != POLICY_IDLE_UNLIMITED).then_some(Step::IdleDepth(POLICY_IDLE_UNLIMITED)),
-        // The budget's steps answer a refusal in [`budget_fallback`], which
-        // knows the machine.
+        // Budget steps are answered in [`budget_fallback`], which has the machine.
         (Step::PowerCap { .. } | Step::Parked(_) | Step::QosDomains { .. }, _) => None,
     }
 }
@@ -272,8 +264,8 @@ fn domain<P: PowerPolicy + ?Sized>(p: &P, d: u32) -> Option<DomainInfo> {
     }
 }
 
-/// One call, its verdict logged, and the answer to a refusal (`fallback_of`)
-/// tried once. `false` when the call failed outright and the run should stop.
+/// Log one call. On refusal, try `fallback_of` once.
+/// `false` when the call failed outright and the run should stop.
 fn run_step<P: PowerPolicy + ?Sized>(
     p: &mut P,
     first: Step,
@@ -310,10 +302,9 @@ fn run_step<P: PowerPolicy + ?Sized>(
     }
 }
 
-/// Apply `prof`: the governor, headroom, rate limit and idle depth, then each
-/// domain's OPP cap. Every call and its verdict goes to `log`; a refusal is
-/// answered by [`fallback`]. Stops at a call that failed outright, and does
-/// nothing on a machine with no energy model.
+/// Governor, headroom, rate limit, idle depth, then each domain's OPP cap.
+/// Every call is logged. [`fallback`] answers a refusal.
+/// An outright failure stops the run. With no energy model, nothing is asked.
 pub fn apply<P: PowerPolicy + ?Sized>(p: &mut P, prof: &Profile, log: &mut dyn FnMut(&Decision)) -> Outcome {
     let mut out = Outcome::default();
     let n = match p.state(POLICY_STATE_DOMAINS as u32) {
@@ -354,10 +345,9 @@ pub fn apply<P: PowerPolicy + ?Sized>(p: &mut P, prof: &Profile, log: &mut dyn F
     out
 }
 
-/// The words a profile governs, as the kernel reports them now. The serve
-/// loop remembers the signature after [`apply`] and re-applies when it moves
-/// (another client changed the policy), not when the kernel turned a request
-/// into a fallback.
+/// Profile words as the kernel reports them now.
+/// The serve loop stores this after [`apply`] and re-applies when it changes.
+/// Another client moving the policy counts. A fallback the kernel substituted does not.
 pub fn signature<P: PowerPolicy + ?Sized>(p: &P) -> [u64; 4] {
     [
         p.state(POLICY_STATE_GOVERNOR as u32),
@@ -367,35 +357,31 @@ pub fn signature<P: PowerPolicy + ?Sized>(p: &P) -> [u64; 4] {
     ]
 }
 
-// ---------------------------------------------------------------------------
-// The budget: power caps, parked CPUs and QoS placement
-// ---------------------------------------------------------------------------
-
-/// Most domains the kernel's model holds (`azos_energy::model::MAX_DOMAINS`).
+/// Upper bound on domains in the kernel model (`azos_energy::model::MAX_DOMAINS`).
 pub const MAX_DOMAINS: usize = 4;
-/// QoS classes (`QOS_DEFAULT` 0, `QOS_LATENCY`, `QOS_THROUGHPUT`,
-/// `QOS_BACKGROUND` 3).
+/// QoS classes: `QOS_DEFAULT` is 0, then `QOS_LATENCY`, `QOS_THROUGHPUT`,
+/// and `QOS_BACKGROUND` at 3.
 pub const QOS_CLASSES: u32 = 4;
-/// The QoS class of work nobody waits on.
+/// QoS class for work nobody is waiting on.
 pub const QOS_BACKGROUND: u32 = 3;
-/// The QoS class of work that wants throughput, not latency.
+/// QoS class for work that wants throughput.
 pub const QOS_THROUGHPUT: u32 = 2;
 
-/// What the machine asks of the power service besides the clock (the
-/// [`Profile`]): how much of each domain's power it may draw, how many CPUs
-/// stay parked and which QoS classes are kept off the fastest domain.
+
+/// What the machine asks for beyond the clock [`Profile`]: power per domain,
+/// how many CPUs stay parked, and which QoS classes stay off the fastest domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
-    /// Power cap of every domain, percent of its top OPP's power (100: none).
+    /// Power cap of every domain, percent of its top OPP. 100 means no cap.
     pub power_cap_pct: u32,
-    /// CPUs parked (the highest-numbered; CPU 0 and the last CPU of a domain
-    /// never): a count, as many as the rules allow when it is larger.
+    /// How many CPUs to park, highest numbers first.
+    /// CPU 0 and a domain's last CPU stay online. A larger count parks as many as those rules allow.
     pub park: u32,
     /// QoS classes kept off the fastest domain, one bit per class.
     pub efficient_qos: u32,
 }
 
-/// The built-in table: what a preset adds to its profile.
+/// Budget a preset adds on top of its profile.
 pub const fn budget(p: Preset) -> Budget {
     match p {
         Preset::Performance => Budget { power_cap_pct: 100, park: 0, efficient_qos: 0 },
@@ -406,62 +392,51 @@ pub const fn budget(p: Preset) -> Budget {
     }
 }
 
-/// The deepest degrade level (`DEGRADE_LEVEL_CONTAINED`); a larger number is
-/// the same level (fail-closed, as the degrade vocabulary itself is).
+
+/// Deepest degrade level (`DEGRADE_LEVEL_CONTAINED`). A larger number is this same level: fail closed.
 pub const LEVEL_MAX: u8 = 3;
 
-/// What the kernel's reserve is taken to be when the state word cannot be
-/// read: the largest `ENERGY_BATTERY_RESERVE_PCT` allows, so that an unknown
-/// reserve makes every level ask for less power, never more.
+/// Stand-in for the kernel reserve when the state word cannot be read.
+/// The largest `ENERGY_BATTERY_RESERVE_PCT` allows, so an unknown reserve makes every level ask for less power.
 pub const RESERVE_UNKNOWN_PCT: u8 = 50;
 
-/// The least a level may ask of a domain's power, percent of its top OPP's.
+/// Least power a level may ask, percent of the domain's top OPP.
 const SHARE_MIN_PCT: u32 = 1;
 
-/// The power share of each degrade level, derived from the machine's own
-/// declarations instead of chosen.
+/// Power share of each degrade level, taken from the machine's own numbers.
 ///
-/// **Derivation.** The kernel keeps the last `reserve` percent of the pack for
-/// the safe stop (Kconfig `ENERGY_BATTERY_RESERVE_PCT`; at and below it every
-/// domain is held at its lowest legal OPP). Only the charge above it is the
-/// mission's. A full pack spends `100 - reserve` percent at full power in some
-/// time `T`. A level is entered at the charge `b` its topology row declares
-/// (`[degrade.NAME] battery_pct`); there `b - reserve` percent is left, and
-/// spending it at the share
+/// The kernel holds the last `reserve` percent of the pack for a safe stop
+/// (`ENERGY_BATTERY_RESERVE_PCT`). At or below that, every domain sits on its
+/// lowest legal OPP. Charge above the reserve is what's left to spend. A full
+/// pack can burn `100 - reserve` percent of capacity at full power for some
+/// time `T`. A level entered at charge `b` (`[degrade.NAME] battery_pct`) has
+/// `b - reserve` left. Spending that remainder at
 ///
 /// ```text
 /// share = (b - reserve) / (100 - reserve)
 /// ```
 ///
-/// of full power lasts the same `T`: the machine keeps at the level's entry
-/// the endurance it had at full charge. The capacity of the pack cancels (it
-/// is the same energy on both sides), so the model needs neither it nor the
-/// machine's top power; the topology's rows and the kernel's reserve are all
-/// it reads. The deeper the level, the lower its threshold, the smaller the
-/// share: the tightening the levels promise falls out of the rows' order
-/// (the topology requires a more restrictive level to have a strictly lower
-/// threshold).
+/// lasts the same `T`. Pack capacity cancels, so the rows and the reserve are
+/// the only inputs. A deeper level declares a lower threshold, and the share
+/// shrinks with it: the topology requires a stricter level to declare a
+/// strictly lower threshold.
 ///
-/// A level no row declares takes the tightest threshold any row declares (no
-/// row at all: the reserve itself, the least a level may ask). The kernel's
-/// floors bound whatever a level asks: a share below the slowest OPP's power
-/// is answered with that power (`budget_fallback`), and the CPUs parked for
-/// the rest of the reduction ([`Machine::park_for`]) never include CPU 0 or a
-/// domain's last.
+/// A level with no row uses the lowest threshold any row declares. No rows
+/// at all means the reserve, the smallest ask. A share under the slowest OPP
+/// is raised to that OPP in `budget_fallback`. CPUs parked for the rest
+/// ([`Machine::park_for`]) skip CPU 0 and each domain's last CPU.
 ///
-/// What this does not model: the mission's draw is not a constant fraction of
-/// the machine's power, and a pack's usable energy shrinks with its load and
-/// its age. It keeps the power policy proportional to the charge that is
-/// left, which is the one thing the rows and the reserve say.
+/// Mission draw is not a fixed fraction of machine power, and usable pack
+/// energy falls with load and age. The share follows charge left above the
+/// reserve, which is all the rows and the reserve record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Levels {
-    /// Percent of full power each level asks, by level (0 asks all of it).
+    /// Percent of full power each level asks. Level 0 asks for all of it.
     share_pct: [u32; LEVEL_MAX as usize + 1],
 }
 
 impl Levels {
-    /// The shares for rows entered at `entries` (`(level, battery_pct)`, any
-    /// order) over a kernel that keeps `reserve_pct`.
+    /// Shares for rows `(level, battery_pct)`, in any order, against a kernel reserve of `reserve_pct`.
     pub fn derive(entries: &[(u8, u8)], reserve_pct: u8) -> Levels {
         let reserve = reserve_pct.min(99) as u32;
         let share_at = |b: u32| -> u32 {
@@ -479,14 +454,14 @@ impl Levels {
         Levels { share_pct }
     }
 
-    /// Percent of full power `level` asks.
+    /// Percent of full power this level asks for.
     pub fn share_pct(&self, level: u8) -> u32 {
         self.share_pct[level.min(LEVEL_MAX) as usize]
     }
 }
 
-/// The lightest preset a degrade level runs: one rung of the preset ladder
-/// (`Preset::rank`) per level, the last rung for every level past it.
+/// Lightest preset a degrade level may run.
+/// One rung of [`Preset::rank`] per level, then the last rung for anything deeper.
 pub const fn floor(level: u8) -> Preset {
     match level {
         0 => Preset::Performance,
@@ -495,27 +470,26 @@ pub const fn floor(level: u8) -> Preset {
     }
 }
 
-/// The preset in force at degrade `level` when the machine runs `base`: a
-/// level only ever asks for more saving than the preset, never less.
+/// Preset in force for `base` at degrade `level`.
+/// A level may only move the machine toward more saving.
 pub const fn preset_at(base: Preset, level: u8) -> Preset {
     let f = floor(level);
     if f.rank() > base.rank() { f } else { base }
 }
 
-/// A preset and the budget it runs with at a degrade level.
+/// A preset plus the budget it runs at a degrade level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan {
-    /// The preset in force: the base one, or the level's floor if that saves
-    /// more.
+    /// Preset in force: the base one, or the level's floor when that saves more.
     pub preset: Preset,
-    /// Its budget, with the level's cap and parking.
+    /// Budget for that preset, including the level's cap and parking.
     pub budget: Budget,
 }
 
-/// The plan for `base` at degrade `level` on machine `m` (`None`: the kernel
-/// has no model, so there is no budget to size): the level's derived power
-/// share ([`Levels`]) as the cap of every domain, and as many CPUs parked as
-/// the share needs beyond what the slowest OPP gives ([`Machine::park_for`]).
+/// Plan for `base` at degrade `level`.
+/// `m` is `None` when the kernel has no model and there is no budget to size.
+/// The level's share ([`Levels`]) caps every domain. Parked CPUs are whatever
+/// that share still needs past the slowest OPP ([`Machine::park_for`]).
 pub fn plan(base: Preset, level: u8, levels: &Levels, m: Option<&Machine>) -> Plan {
     let preset = preset_at(base, level);
     let mut b = budget(preset);
@@ -527,34 +501,33 @@ pub fn plan(base: Preset, level: u8, levels: &Levels, m: Option<&Machine>) -> Pl
     Plan { preset, budget: b }
 }
 
-/// The machine as the kernel's model describes it, as far as the budget needs.
+/// The machine, as far as the budget needs it, from the kernel model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Machine {
-    /// Domains.
+    /// How many domains the model has.
     pub domains: usize,
-    /// CPUs of each domain.
+    /// CPUs belonging to each domain.
     pub cpus: [u64; MAX_DOMAINS],
     /// Power of each domain's top OPP, milliwatts.
     pub top_mw: [u32; MAX_DOMAINS],
     /// Capacity of each domain's top OPP.
     pub top_capacity: [u32; MAX_DOMAINS],
-    /// The kernel's safety floor of each domain (an OPP index).
+    /// Kernel safety floor of each domain, as an OPP index.
     pub safety: [u32; MAX_DOMAINS],
-    /// Power of each domain's safety-floor OPP, milliwatts.
+    /// Power of that safety-floor OPP, milliwatts.
     pub safety_mw: [u32; MAX_DOMAINS],
-    /// Power of each domain's slowest OPP, milliwatts: the least a cap can ask.
+    /// Power of each domain's slowest OPP, milliwatts. The least a cap can ask.
     pub low_mw: [u32; MAX_DOMAINS],
 }
 
 impl Machine {
-    /// The domain with the most capacity at its top OPP (the lowest index on
-    /// a tie, as the kernel picks it).
+    /// Domain with the most capacity at its top OPP.
+    /// The lowest index wins a tie, matching the kernel.
     pub fn fastest(&self) -> usize {
         (0..self.domains).fold(0, |best, d| if self.top_capacity[d] > self.top_capacity[best] { d } else { best })
     }
 
-    /// Read the machine from the kernel. `None` when it has no model or a
-    /// read failed.
+    /// Read the machine from the kernel. `None` with no model, or when a read fails.
     pub fn read<P: PowerPolicy + ?Sized>(p: &P) -> Option<Machine> {
         let n = match p.state(POLICY_STATE_DOMAINS as u32) {
             WORD_ERR | 0 => return None,
@@ -589,19 +562,18 @@ impl Machine {
         Some(m)
     }
 
-    /// CPUs to park so that the domains draw `share_pct` percent of their top
-    /// power, beyond what the power cap alone reaches. A cap goes no lower than
-    /// the slowest OPP (`low_mw`); under it the rest of the reduction is taken
-    /// from the CPUs, taking a domain's power to scale with the CPUs it keeps:
-    /// `ceil(cpus * share / (low_mw / top_mw))` stay, at least one. The sum
-    /// over the domains; [`park_mask`](Self::park_mask) applies the rules (CPU
-    /// 0 and a domain's last CPU never park).
+    /// CPUs to park so domains land near `share_pct` percent of top power,
+    /// past what the cap can do alone. The cap stops at the slowest OPP
+    /// (`low_mw`); the rest comes off the CPUs. Power is taken to scale with
+    /// the CPUs still up: keep `ceil(cpus * share / (low_mw / top_mw))`, and
+    /// at least one. Sum across domains. [`park_mask`](Self::park_mask) then
+    /// leaves CPU 0 and each domain's last CPU online.
     pub fn park_for(&self, share_pct: u32) -> u32 {
         let mut total = 0;
         for d in 0..self.domains {
             let (cpus, top, low) = (self.cpus[d].count_ones() as u64, self.top_mw[d] as u64, self.low_mw[d] as u64);
             let want = share_pct as u64 * top;
-            // The cap alone reaches it (`share * top >= 100 * low`).
+            // The cap already reaches this (`share * top >= 100 * low`).
             if cpus == 0 || top == 0 || want >= 100 * low {
                 continue;
             }
@@ -611,9 +583,8 @@ impl Machine {
         total
     }
 
-    /// The CPUs `count` asks to park (as many as allowed when it is larger): the
-    /// highest-numbered ones, never CPU 0, a CPU in no domain, or the last
-    /// CPU of a domain.
+    /// Mask of the CPUs `count` asks to park, highest numbers first, and only as many as the rules allow.
+    /// CPU 0, a CPU in no domain, and the last CPU of a domain stay online.
     pub fn park_mask(&self, count: u32) -> u64 {
         let covered = self.cpus[..self.domains].iter().fold(0, |a, c| a | c);
         let mut mask = 0u64;
@@ -633,9 +604,9 @@ impl Machine {
         mask
     }
 
-    /// The domains QoS class `class` is placed on under `b`: every domain,
-    /// or every domain but the fastest for a class the budget keeps efficient
-    /// (a machine with one domain has no other to keep it on).
+    /// Domains QoS class `class` may use under `b`.
+    /// Every domain, except the fastest when the budget keeps that class efficient.
+    /// One domain leaves nowhere else to put the class.
     pub fn qos_domains(&self, class: u32, b: &Budget) -> u32 {
         let all = (1u32 << self.domains) - 1;
         if b.efficient_qos >> class & 1 != 0 && self.domains > 1 {
@@ -645,7 +616,7 @@ impl Machine {
         }
     }
 
-    /// Domain `d`'s power cap under `b`, milliwatts (0: none).
+    /// Domain `d`'s power cap under `b`, milliwatts. 0 means no cap.
     pub fn cap_mw(&self, d: usize, b: &Budget) -> u32 {
         if b.power_cap_pct >= 100 {
             0
@@ -655,27 +626,25 @@ impl Machine {
     }
 }
 
-/// The decision table for a refusal of a budget step: what to ask instead, or
-/// `None` to leave it. One level only, like [`fallback`].
+/// What to ask after a budget step is refused, or `None` to leave it.
+/// One try, same rule as [`fallback`].
 ///
-/// | Refused | Instead |
-/// |---|---|
-/// | power cap, safety floor | the cap raised to the power of the safety-floor OPP |
-/// | power cap, deadline floor | no cap |
-/// | power cap, below the slowest OPP's power | the cap raised to the lowest power allowed (that OPP's, or the safety floor's if higher) |
-/// | power cap, other | nothing: the cap itself was wrong |
-/// | parking, any | nothing parked (an admitted real-time reservation lives on a CPU the mask names) |
-/// | QoS placement | nothing: the kernel's mapping limits are not negotiable |
+/// A power cap refused for the safety floor is raised to that OPP's power.
+/// Refused for the deadline floor, the cap comes off. Below the slowest OPP,
+/// it is raised to the lowest power the kernel allows: that OPP, or the safety
+/// floor when the floor draws more. Any other cap refusal is left alone.
+/// Parking, for any reason, falls back to parking nothing. An admitted
+/// real-time reservation may sit on a CPU the mask names. QoS placement is
+/// left alone. The kernel's mapping limits are fixed.
 pub fn budget_fallback(step: Step, why: u32, m: &Machine) -> Option<Step> {
     if cfg!(feature = "pw-budget-canary") {
         return None;
     }
     match (step, why) {
         (Step::PowerCap { domain, mw }, POLICY_REFUSED_RANGE) => {
-            // The lowest power the kernel can allow: the slowest OPP's, or the
-            // safety floor's if that is higher. A derived level share can be
-            // under both ([`Levels`]), and a second refusal would leave the
-            // level without a cap.
+            // Lowest power the kernel will allow: the slowest OPP, or the safety
+            // floor when that draws more. A share from [`Levels`] can sit under
+            // both, and a second refusal would leave the level with no cap.
             let low = (*m.low_mw.get(domain as usize)?).max(*m.safety_mw.get(domain as usize)?);
             (low > mw).then_some(Step::PowerCap { domain, mw: low })
         }
@@ -691,10 +660,9 @@ pub fn budget_fallback(step: Step, why: u32, m: &Machine) -> Option<Step> {
     }
 }
 
-/// Apply `b` on machine `m`: each domain's power cap, the parked CPUs, then
-/// the QoS placement of every class. Every call and its verdict goes to `log`;
-/// a refusal is answered by [`budget_fallback`]. Stops at a call that failed
-/// outright.
+/// Each domain's power cap, then the parked CPUs, then QoS placement for every class.
+/// Calls are logged. [`budget_fallback`] answers a refusal.
+/// An outright failure stops the run.
 pub fn apply_budget<P: PowerPolicy + ?Sized>(
     p: &mut P,
     b: &Budget,
@@ -721,9 +689,8 @@ pub fn apply_budget<P: PowerPolicy + ?Sized>(
     out
 }
 
-/// The words the budget governs, as the kernel reports them now: the parked
-/// mask, a fold of the domains' power caps and one of the QoS placements.
-/// Compared like [`signature`]: the serve loop re-applies when it moves.
+/// Budget words as the kernel reports them: the parked mask, the power caps folded together, the QoS placements folded together.
+/// Compared the same way as [`signature`]. The serve loop re-applies when it moves.
 pub fn budget_signature<P: PowerPolicy + ?Sized>(p: &P, m: &Machine) -> [u64; 3] {
     let mut caps = 0u64;
     for d in 0..m.domains {
@@ -736,9 +703,8 @@ pub fn budget_signature<P: PowerPolicy + ?Sized>(p: &P, m: &Machine) -> [u64; 3]
     [p.state(POLICY_STATE_PARKED as u32), caps, qos]
 }
 
-/// Apply the plan of `base` at degrade `level`: the profile, then the budget
-/// (when the machine has a model to describe it and the profile found one).
-/// Every call goes to `log`. Returns the plan and what it took.
+/// Profile for `base` at degrade `level`, then the budget when the machine has a model and the profile found one.
+/// Every call goes to `log`.
 pub fn apply_plan<P: PowerPolicy + ?Sized>(
     p: &mut P,
     base: Preset,

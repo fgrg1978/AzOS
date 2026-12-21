@@ -941,7 +941,7 @@ fn acquire_slow(c: &LockClass, addr: usize, kind: Kind, irqsave: bool, site: &'s
     acquire_full(c, addr, kind, irqsave, site, check, 0, false);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per fact of the acquire")]
 fn acquire_full(c: &LockClass, addr: usize, kind: Kind, irqsave: bool, site: &'static Location<'static>,
                 check: bool, level: u8, paired: bool) {
     use azos_arch::Interrupts as _;

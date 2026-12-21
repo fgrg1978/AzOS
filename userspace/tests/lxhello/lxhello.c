@@ -1,24 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//
-// lxhello: a static Linux binary for the Linux personality.
-//
-// It is an ordinary static Linux ELF for riscv64 or aarch64: it reads argc,
-// argv, envp and the auxiliary vector from the initial stack, and talks to
-// the kernel only through Linux syscall numbers (asm-generic table) in
-// a7/x8. Nothing here knows about AzOS. It needs no C library: the few
-// calls it makes are issued directly, so the same source builds with any
-// Linux-targeting C compiler and no sysroot (`make $AZOS_OUT/build/lxhello.elf`).
-//
-// Each check prints `lx: <what> ok` or `lx: <what> FAIL ...`; the last line
-// is `lx: done failures=N`. The gate rows (`tools/gate/ci_check.sh`, "linux:")
-// run it from the user shell and read those lines.
-//
-// Calls go through lx_sc*(NR_<name>, ...): `tests/host/seccomp-tests`
-// derives this image's profile from those names, mapping each through the
-// personality's table (crates/core/linux-abi) to the native numbers it
-// reaches. A number issued raw, with no NR_ name, is a probe the
-// personality must refuse on its own.
+
+// The gate parses the `lx:` result lines from this freestanding Linux ELF.
+// seccomp-tests derives its syscall profile from lx_sc* calls with NR_ names.
+// Raw numbers probe calls the personality must refuse.
 
 typedef unsigned long u64;
 typedef long i64;
@@ -64,6 +49,8 @@ typedef unsigned char u8;
 #define NR_mmap            222
 #define NR_mprotect        226
 #define NR_wait4           260
+#define NR_getrandom       278
+#define GRND_INSECURE      4
 #define NR_prctl           167
 #define NR_umask           166
 
@@ -133,8 +120,7 @@ static i64 lx_sc6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f)
 #define lx_sc3(n, a, b, c)          lx_sc6((n), (i64)(a), (i64)(b), (i64)(c), 0, 0, 0)
 #define lx_sc4(n, a, b, c, d)       lx_sc6((n), (i64)(a), (i64)(b), (i64)(c), (i64)(d), 0, 0)
 
-// The compiler may lower a struct copy or a zeroed array to these two even
-// when freestanding; a static binary with no C library provides them.
+// Freestanding compilers can emit calls to memcpy and memset.
 void *memset(void *d, int c, unsigned long n);
 void *memcpy(void *d, const void *s, unsigned long n);
 void *memset(void *d, int c, unsigned long n)
@@ -151,9 +137,6 @@ void *memcpy(void *d, const void *s, unsigned long n)
     return d;
 }
 
-// ── Output ─────────────────────────────────────────────────────────────────
-
-
 static int seq(const char *a, const char *b)
 {
     while (*a && *a == *b) { a++; b++; }
@@ -167,8 +150,7 @@ static int mem_eq(const void *a, const void *b, u64 n)
     return 1;
 }
 
-// One line is built here and written with one call, so a line never splits
-// around another writer's.
+// A single write keeps concurrent writers from splitting a result line.
 static char line[256];
 static u64 llen;
 
@@ -205,13 +187,62 @@ static void check(const char *what, int ok, const char *detail, i64 v)
     flush();
 }
 
-// ── The checks ─────────────────────────────────────────────────────────────
-
 #define AT_NULL   0
 #define AT_PHDR   3
 #define AT_PHNUM  5
 #define AT_PAGESZ 6
 #define AT_RANDOM 25
+#define AT_SYSINFO_EHDR 33
+#if defined(__aarch64__)
+#define VDSO_GETRANDOM "__kernel_getrandom"
+#else
+#define VDSO_GETRANDOM "__vdso_getrandom"
+#endif
+
+// The vDSO the kernel names in AT_SYSINFO_EHDR: the address of `want` from its dynamic section (DT_HASH, DT_STRTAB, DT_SYMTAB), or 0.
+static u64 vdso_symbol(u64 base, const char *want)
+{
+    if (*(u32 *)base != 0x464c457f) return 0;
+    u64 phoff = *(u64 *)(base + 32), bias = 0, dyn = 0;
+    u16 phentsize = *(u16 *)(base + 54), phnum = *(u16 *)(base + 56);
+    int have_load = 0;
+    for (u16 i = 0; i < phnum; i++) {
+        u64 ph = base + phoff + (u64)i * phentsize;
+        if (*(u32 *)ph == 1 && !have_load) { bias = base - *(u64 *)(ph + 16); have_load = 1; }
+        if (*(u32 *)ph == 2) dyn = bias + *(u64 *)(ph + 16);
+    }
+    u64 hash = 0, strtab = 0, symtab = 0;
+    for (u64 *d = (u64 *)dyn; dyn && d[0] != 0; d += 2) {
+        if (d[0] == 4) hash = bias + d[1];
+        if (d[0] == 5) strtab = bias + d[1];
+        if (d[0] == 6) symtab = bias + d[1];
+    }
+    if (!hash || !strtab || !symtab) return 0;
+    for (u32 i = 0, n = ((u32 *)hash)[1]; i < n; i++) {
+        u64 sym = symtab + (u64)i * 24;
+        const char *name = (const char *)(strtab + *(u32 *)sym);
+        u64 k = 0;
+        while (want[k] && name[k] == want[k]) k++;
+        if (!want[k] && !name[k] && *(u64 *)(sym + 8)) return bias + *(u64 *)(sym + 8);
+    }
+    return 0;
+}
+
+// What a C library does with the vDSO's `getrandom`: look it up by its ISA's name, call it, and take the syscall where it
+// answers -ENOSYS. This vDSO has no state to seed from (it never traps), so it must say so and write nothing.
+static void check_vdso(u64 sysinfo)
+{
+    typedef i64 (*getrandom_fn)(void *, u64, u32, void *, u64);
+    u64 at = sysinfo ? vdso_symbol(sysinfo, VDSO_GETRANDOM) : 0;
+    u8 buf[32] = {0}, zero[32] = {0};
+    i64 none = -1, flags = -1;
+    if (at) {
+        none = ((getrandom_fn)at)(buf, sizeof buf, 0, 0, 0);
+        flags = ((getrandom_fn)at)(buf, sizeof buf, 8, 0, 0);
+    }
+    check("vdso getrandom", at != 0 && none == -38 /* ENOSYS */ && flags == -22 /* EINVAL */ && mem_eq(buf, zero, 32),
+          "symbol/fallback/flags", at ? none : 0);
+}
 
 struct timespec { i64 sec, nsec; };
 
@@ -224,12 +255,8 @@ static i64 mono_ns(void)
 
 static char big[2048] __attribute__((aligned(8)));
 
-// ── Stage 3: FP state, fork, execve ────────────────────────────────────────
-
-// Fill f0..f31 (riscv64) / d0..d31 (aarch64) from `seed`, sleep across
-// several context switches, and check every register still holds its value.
-// The kernel keeps a Linux task's FP file per task; two tasks doing this at
-// once on one hart (parent and fork child) catch a file not switched.
+// Distinct parent and child register patterns expose a missed context switch
+// even when both tasks run on the same hart.
 #if defined(__riscv)
 #define FP_SET(i) "fmv.d.x f" #i ", %[v]\n addi %[v], %[v], 1\n"
 #define FP_GET(i) "fmv.x.d t0, f" #i "\n sub t0, t0, %[v]\n or %[bad], %[bad], t0\n addi %[v], %[v], 1\n"
@@ -246,8 +273,6 @@ static char big[2048] __attribute__((aligned(8)));
 #define FP_ALL(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7) M(8) M(9) M(10) M(11) M(12) M(13) M(14) M(15) \
                   M(16) M(17) M(18) M(19) M(20) M(21) M(22) M(23) M(24) M(25) M(26) M(27) M(28) M(29) M(30) M(31)
 
-// Also the thread pointer (tp / TPIDR_EL0), which musl points at its thread
-// descriptor: set to a per-task value and checked after the switches.
 // Returns 0, or bit 0 for an FP register lost, bit 1 for the thread pointer.
 static int fp_hold(u64 seed)
 {
@@ -274,13 +299,8 @@ static int fp_hold(u64 seed)
 
 static char *const exec_argv[] = { "lxhello", "exec-child", 0 };
 
-// execve(path, argv, NULL) with a pattern (0x5EC0... + k) in every
-// general-purpose register k but the stack pointer, the three arguments and
-// the number, and (aarch64) in TPIDR_EL0: the exec'd image must find none of
-// them at its entry (`exec_entry_dirty`). Linux arm64 and x86_64 zero every
-// register at execve; AzOS does on every ISA. One asm block, so nothing the
-// compiler does sits between the patterns and the trap; it never returns
-// (a failed execve exits 99, as the caller would).
+// Keep the register patterns and execve trap in one asm block so the compiler
+// cannot overwrite evidence of register state leaking into the new image.
 #if defined(__riscv)
 #define EXP(r, k) "li " #r ", 0x5EC00000000000" #k "\n"
 #else
@@ -321,12 +341,10 @@ static void __attribute__((noreturn)) exec_dirty(const char *path, char *const *
     __builtin_unreachable();
 }
 
-// What `_start` found in the general-purpose registers (riscv64 slot k = xk,
-// slots 0 and 2 (sp) zero; aarch64 slot k = xk for x0..x30, slot 31 =
-// TPIDR_EL0), before any C ran.
+// _start saves registers before entering C. RISC-V slots 0 and 2 are zero.
+// AArch64 slot 31 holds TPIDR_EL0.
 static u64 entry_regs[32];
 
-// The first entry slot an exec'd image must find zero and does not, or -1.
 static int exec_entry_dirty(void)
 {
     for (int k = 0; k < 32; k++)
@@ -334,15 +352,9 @@ static int exec_entry_dirty(void)
     return -1;
 }
 
-// Fork and what it must keep: the FP file and the thread pointer per task,
-// the row's authority in the child, a shared file offset. (The ring-3
-// runtime answers these too: `lxhello rt` runs them.)
 static void stage_fork(void)
 {
-    // Round 48: an inherited descriptor shares its open file description
-    // (one offset) with the parent, as in Linux. The child writes "a", the
-    // parent then writes "b": the file is "ab", not "b". In the row's
-    // scratch, which the component manager makes.
+    // Parent and child share one open file description, including its offset.
     i64 sf = lx_sc4(NR_openat, AT_FDCWD, "/tmp/LXHELLO/LXFORK", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     i64 pid = sf >= 0 ? lx_sc6(NR_clone, 17, 0, 0, 0, 0, 0) : -1;
     if (pid == 0) {
@@ -359,12 +371,8 @@ static void stage_fork(void)
     put("lx: inherited file reads ["); put(big); put("]"); flush();
     check("fork shares the file offset", sf >= 0 && pid > 0 && wb == 1 && rn == 2 && mem_eq(big, "ab", 2), "bytes", rn);
 
-    // Fork, second: under the ring-3 runtime the first fork of a row seeds
-    // its child through the row's minters and records the row's template
-    // (`foreign_fork`); this child is seeded from that template, so its authority
-    // check is the template's. It holds its own FP pattern while the parent
-    // holds another, tries a create its row does not allow, and exits with a
-    // code that says what it saw.
+    // The first fork caches the topology row's authority template. A second
+    // fork must enforce the same restrictions when it reuses that template.
     pid = lx_sc6(NR_clone, 17 /* SIGCHLD */, 0, 0, 0, 0, 0);
     if (pid == 0) {
         int code = fp_hold(0x1111000000000000UL) << 2;
@@ -386,7 +394,6 @@ static void stage_fork(void)
 static void stage3(void)
 {
     stage_fork();
-    // execve of this same image (its own row) in a fork child.
     i64 pid = lx_sc6(NR_clone, 17, 0, 0, 0, 0, 0);
     if (pid == 0) {
         exec_dirty("/proc/self/exe", exec_argv);
@@ -394,12 +401,10 @@ static void stage3(void)
     int st = 0;
     i64 w = lx_sc4(NR_wait4, pid, &st, 0, 0);
     check("execve", w == pid && ((st >> 8) & 0xff) == 7, "status", (st >> 8) & 0xff);
-    // 8: the exec'd image found a register of the old one's (it printed which).
+    // Exit 8 identifies a register inherited from the old image.
     check("execve: the new image starts with every register zero but sp",
           w == pid && ((st >> 8) & 0xff) != 8, "status", (st >> 8) & 0xff);
 }
-
-// ── Signals ───────────────────────────────────────────────────────
 
 #define SIGUSR1 10
 #define SIGUSR2 12
@@ -410,8 +415,7 @@ static void stage3(void)
 #define SA_RESTORER 0x04000000UL
 #define SA_RESTART  0x10000000UL
 
-// The kernel `struct sigaction`: handler, flags, restorer (aarch64 only:
-// riscv64 has no SA_RESTORER and returns through the kernel's page), mask.
+// RISC-V returns through the kernel trampoline and omits the restorer field.
 struct ksa {
     void (*handler)(int, void *, void *);
     u64 flags;
@@ -464,8 +468,7 @@ static i64 set_disp(int s, u64 h)
     return lx_sc4(NR_rt_sigaction, s, &a, 0, 8);
 }
 
-// The child's exit code, or 1000 + the signal that killed it (WIFSIGNALED:
-// the low 7 bits of the status), as Linux reports it; -1 if wait4 failed.
+// Return the exit code, 1000 plus the terminating signal, or -1 on wait failure.
 static int wait_status(i64 pid)
 {
     int st = 0;
@@ -479,8 +482,6 @@ static void stage_signals(void)
 {
     i64 me = lx_sc0(NR_getpid);
 
-    // A handler runs at the kill's own return, with siginfo, and the
-    // interrupted code (FP file included) continues as it was.
     i64 r = set_handler(SIGUSR1, on_sig, 0);
     u64 v = 0x1234000000000000UL, bad = 0;
     __asm__ volatile(FP_PRE FP_ALL(FP_SET) FP_POST : [v] "+r"(v) : : "memory");
@@ -492,7 +493,6 @@ static void stage_signals(void)
     check("signal handler", r == 0 && k == 0 && sig_seen == SIGUSR1 && sig_info_signo == SIGUSR1, "sig", sig_seen);
     check("sigreturn restores fp", bad == 0, "bad", (i64)bad);
 
-    // Blocked: pending, not run; unblocked: run at that call's return.
     set_handler(SIGUSR2, on_sig, 0);
     u64 set = 1UL << (SIGUSR2 - 1), pend = 0;
     sig_seen = 0;
@@ -503,8 +503,7 @@ static void stage_signals(void)
     lx_sc4(NR_rt_sigprocmask, 1 /* SIG_UNBLOCK */, &set, 0, 8);
     check("signal mask", before == 0 && (pend & set) && sig_seen == SIGUSR2, "seen", sig_seen);
 
-    // SIGCHLD reaches the parent when a child exits (the earlier signal
-    // state check left it blocked).
+    // An earlier check left SIGCHLD blocked.
     set_handler(SIGCHLD, on_sig, SA_RESTART);
     u64 chld = 1UL << (SIGCHLD - 1);
     lx_sc4(NR_rt_sigprocmask, 1 /* SIG_UNBLOCK */, &chld, 0, 8);
@@ -519,7 +518,6 @@ static void stage_signals(void)
     check("sigchld", cs == 0 && sig_seen == SIGCHLD, "seen", sig_seen);
     set_disp(SIGCHLD, 0);
 
-    // A default action ends the task with 128 + signo.
     pid = lx_sc6(NR_clone, 17, 0, 0, 0, 0, 0);
     if (pid == 0) {
         lx_sc2(NR_kill, lx_sc0(NR_getpid), SIGTERM);
@@ -530,8 +528,6 @@ static void stage_signals(void)
     check("default action", cs == 1000 + SIGTERM, "status", cs);
     check("wait4 reports a signalled child WIFSIGNALED", cs == 1000 + SIGTERM, "status", cs);
 
-    // SIGPIPE: ignored, the write answers -EPIPE; by default it ends the
-    // writer with 128 + 13.
     int pf[2];
     lx_sc2(NR_pipe2, pf, 0);
     lx_sc1(NR_close, pf[0]);
@@ -581,22 +577,9 @@ static void stage_signals(void)
     check("signal delivered at an interrupt", cs == 9, "status", cs);
 }
 
-// ── VI: signals across an exec from a thread that is not the
-// leader ──────────────────────────────────────────────────────────────────
-//
-// POSIX (and Linux's de_thread): the exec'ing thread goes on as the process,
-// under its PID; pending signals are kept (the process's and the thread's
-// own), the thread's mask is kept, caught signals go back to SIG_DFL and
-// ignored ones stay ignored. A fork child C: its leader catches SIGUSR1,
-// ignores SIGHUP, blocks {SIGUSR2, SIGALRM} and has SIGUSR2 posted to the
-// process (pending at the leader: every member blocks it). A thread T (raw
-// CLONE_THREAD) sets its own mask {SIGUSR2, SIGPROF}, has SIGPROF posted to
-// itself, and execs this image (`exec-sig`). The new image checks each
-// property and then waits for SIGWINCH, which the parent keeps sending to
-// C's PID: a signal to the original PID reaches the new image. Its exit code
-// is 0x40 plus a bit per failed property.
-// Canary `exec-sig-handover-canary`: the leader's pending set is not handed
-// to the exec'ing thread (bit 1).
+// When a nonleader execs, it takes the original PID and keeps its signal mask.
+// Queue one process-directed and one thread-directed signal to test both sets.
+// Canary `exec-sig-handover-canary`: the new image loses the process-directed signal.
 
 #define SIGHUP   1
 #define SIGALRM 14
@@ -649,8 +632,6 @@ static void on_winch(int s, void *info, void *uc) { (void)info; (void)uc; if (s 
 
 static u64 sigbit(int s) { return 1UL << (s - 1); }
 
-// T, the thread that is not the leader: its own mask and pending signal,
-// then the exec. Never returns.
 static void exsig_thread(void)
 {
     u64 m = sigbit(SIGUSR2) | sigbit(SIGPROF);
@@ -661,7 +642,6 @@ static void exsig_thread(void)
     lx_sc1(NR_exit_group, 0x30);
 }
 
-// The image T exec'd. Never returns.
 static void exsig_image(void)
 {
     int bits = 0;
@@ -709,7 +689,7 @@ static void stage_exec_signals(void)
         // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD
         i64 t = lx_thread_spawn(0x10f00, exsig_stack + sizeof exsig_stack, exsig_thread);
         if (t <= 0) lx_sc1(NR_exit_group, 0x32);
-        // The leader waits to be ended by T's exec.
+        // The leader must stay alive until the other thread execs.
         i64 end = mono_ns() + 10000000000L;
         while (mono_ns() < end) {
             struct timespec d = { 0, 10 * 1000000L };
@@ -735,21 +715,10 @@ static void stage_exec_signals(void)
     check("exec-sig: a thread's exec keeps the PID, its pending signals and mask", code == EXSIG_OK, "status", code);
 }
 
-// ── Robust futex lists at a thread's exit ────────────────────────
-//
-// Linux's `exit_robust_list`: a thread that ends holding a robust lock has
-// its word marked FUTEX_OWNER_DIED (keeping FUTEX_WAITERS) and one waiter
-// woken, so the next locker sees EOWNERDEAD instead of sleeping forever.
-// musl's pthread_exit walks the list itself, so a pthread test proves
-// nothing about the kernel: the thread here ends with a raw SYS_exit. In a
-// fork child C, thread T registers a list (word at entry - 8, as musl's
-// `_m_lock` before `_m_next`): E1 held by T and contended by C (C sets
-// FUTEX_WAITERS and sleeps on it, 3 s timeout), E2 held by another TID,
-// E3 held by T and linked to itself (the walk must end at the limit), and
-// E4 held by T as `list_op_pending` only (handled after the walk: it
-// changes only if the walk ended). Exit code 0x50 plus a bit per failure.
-// Canary `robust-list-canary` (the list is never walked): C's wait times
-// out and every word stays held.
+// musl walks the robust list in pthread_exit, so use raw thread exit to test
+// kernel cleanup. E3 links to itself to exercise the walk limit. E4 is only
+// in list_op_pending and can change only after the walk finishes.
+// Canary `robust-list-canary`: exit skips cleanup and the waiter times out.
 
 #define FUTEX_WAIT_PRIVATE 128
 #define FUTEX_WAITERS    0x80000000u
@@ -769,7 +738,6 @@ static void nap(long ms)
     lx_sc2(NR_nanosleep, &d, 0);
 }
 
-// T: take the four words, register the list, wait to be contended, end.
 static void rb_thread(void)
 {
     u32 me = (u32)lx_sc0(NR_gettid);
@@ -789,7 +757,7 @@ static void rb_thread(void)
     i64 end = mono_ns() + 5000000000L;
     while (!(rb_e1.lock & FUTEX_WAITERS) && mono_ns() < end)
         nap(2);
-    // Let C reach its futex wait, then end this thread alone.
+    // Give the waiter time to enter the kernel before releasing the robust locks.
     nap(30);
     lx_sc1(NR_exit, 0);
     for (;;) {}
@@ -835,17 +803,9 @@ static void stage_robust(void)
     check("robust: a thread's exit releases the robust locks it held", code == ROBUST_OK, "status", code);
 }
 
-// ── A process signal pending on a thread that ends ───────────────
-//
-// A process-directed signal is the process's, not the thread's it was
-// handed to: Linux keeps it in the shared pending set, so a thread that
-// ends without taking it leaves it to the others. In a fork child C, the
-// leader catches SIGUSR1 but blocks it; thread T unblocks it and parks on a
-// futex. C's kill(getpid(), SIGUSR1) can land only on T. C then execs this
-// image (`exec-retarget`), which ends T. The signal must not be lost:
-// either T ran its handler (it writes a byte to a pipe the parent holds) or
-// the signal is pending in the new image (the exec keeps C's mask). Canary
-// `canary=sig-exit-drop` (ktest `signal_retarget_on_thread_detach`): T's exit drops it.
+// Exec ends the only thread eligible to take SIGUSR1. Either its handler
+// wrote to the pipe before exec, or the new image must find SIGUSR1 pending.
+// Canary `canary=sig-exit-drop` (ktest `signal_retarget_on_thread_detach`) drops it.
 
 #define RETARGET_OK 0x60
 static volatile int rt_ready, rt_wfd = -1;
@@ -866,7 +826,6 @@ static void rt_thread(void)
         lx_sc4(NR_futex, &rt_park, FUTEX_WAIT_PRIVATE, 0, 0);
 }
 
-// The image C exec'd into. Never returns.
 static void retarget_image(void)
 {
     u64 pend = 0;
@@ -911,13 +870,8 @@ static void stage_sig_retarget(void)
           code == RETARGET_OK || (n == 1 && code == RETARGET_OK + 1), "status", code);
 }
 
-// ── An undefined instruction ends the task ─────────────────────────
-//
-// A Linux task's frame tag is 0, which equals ESR_EL1.EC of a `udf`: the
-// lean `svc` slot has to test the class itself, or the task runs the syscall
-// in x8 at the faulting PC forever. The child executes the undefined
-// instruction; it must be killed with SIGILL (1004; 132 if reported as an
-// exit code). A child still alive after 3 s is killed and reported as -1.
+// On AArch64, UDF's exception class and the Linux frame tag are both zero.
+// Checking only the tag can dispatch x8 as a syscall at the faulting PC.
 // Canary `udf-lean-canary` (aarch64: the slot trusts the tag alone).
 static void stage_udf(void)
 {
@@ -951,13 +905,10 @@ static void stage_udf(void)
 static volatile u64 bench_hits;
 static void on_bench(int s, void *info, void *uc) { (void)s; (void)info; (void)uc; bench_hits++; }
 
-// Lanes that run on a machine with other tasks in it (the clock counts what
-// they execute inside the window) report the best of this many 1000-call runs.
+// Take the fastest run because the clock also counts time spent in other tasks.
 #define BENCH_REPS 5
 
-// The cost of a read: 1000 one-byte reads of this image, timed as the getpid
-// lane is. The bytes come from the file cache, so this is the call's own path
-// (the lane the Linux personality's per-call cost is compared on).
+// Read cached bytes to measure syscall overhead.
 static void bench_read(void)
 {
     i64 fd = lx_sc4(NR_openat, AT_FDCWD, "/fat/LXHELLO.ELF", O_RDONLY | O_CLOEXEC, 0);
@@ -977,10 +928,8 @@ static void bench_read(void)
     lx_sc1(NR_close, fd);
 }
 
-// The signal lanes, the same binary on AzOS (under the
-// personality) and on Linux (as an initramfs's /init). Under
-// `-icount shift=0` a nanosecond is an instruction: each line reads as
-// instructions per 1000 operations plus the loop.
+// With `-icount shift=0`, elapsed nanoseconds count guest instructions,
+// including the loop. Linux and the AzOS personality run the same binary.
 static void bench(void)
 {
     i64 me = lx_sc0(NR_getpid);
@@ -1002,12 +951,8 @@ static void bench(void)
     put("lx: bench sigprocmask x1000 ns="); putn(b1 - b0); flush();
 }
 
-// An orphan goes to its nearest ancestor marked a child subreaper,
-// as on Linux. A child S marks itself, forks M, M forks C and exits; C waits
-// (clock deadline) for getppid() to name S and exits 0x5A (0x5B if it never
-// does); S reaps M by pid, then C with wait4(-1), and exits with a bit per
-// failed step. Canary `orphan-reparent-canary`: C's parent stays the dead M,
-// its exit notice is dropped, and S's wait4(-1) finds no child.
+// The nearest subreaper inherits an orphan and must be able to reap it.
+// Canary `orphan-reparent-canary`: wait4 finds no child.
 static void stage_orphans(void)
 {
     i64 s = lx_sc6(NR_clone, 17, 0, 0, 0, 0, 0);
@@ -1046,17 +991,9 @@ static void stage_orphans(void)
           "bits", (st >> 8) & 0xff);
 }
 
-// `lxhello rt`: the calls the ring-3 runtime (Kconfig PERSONALITY_LINUX_RUNTIME) answers
-// over the native ABI today, and nothing else: fork and wait4 but no thread,
-// no execve, no signal delivery, no lseek, no mprotect, no console input. The same checks run under the
-// in-kernel personality, which answers all of them as well, so one stage
-// tells the two implementations apart by their cost and not by their
-// answers. Prints `lx: rt done failures=N`.
-// The calls the ring-3 runtime closed after the first stage: lseek,
-// mprotect, futex wait and wake, and kill with a handler. The handler is
-// plain integer code: the runtime does not save the FP file in its frame.
 static volatile int rt_sig_seen, rt_sig_info, rt_sig_count;
 
+// The ring-3 runtime signal frame does not save FP registers. Keep this handler integer-only.
 static void rt_on_sig(int s, void *info, void *uc)
 {
     (void)uc;
@@ -1125,9 +1062,7 @@ static void stage_rt_gaps(void)
           && cst == 1000 + 9 && ks == -3 /* ESRCH */, "child", cst);
 }
 
-// The runtime's threads and execve (C2-11). `lx_clone_thread` is a thread
-// `clone` (flags, stack top, ptid, tls, ctid) that runs `fn` on the new stack
-// and ends the thread with `exit` when it returns.
+// The child starts on stack_top and exits the thread when fn returns.
 i64 lx_clone_thread(u64 flags, void *stack_top, void *ptid, void *tls, void *ctid, void (*fn)(void));
 #if defined(__riscv)
 __asm__(".globl lx_clone_thread\n"
@@ -1185,7 +1120,6 @@ static void th_group_exit(void)
     lx_sc1(NR_exit_group, 5);
 }
 
-// Wait (futex, bounded) until `*w` reads 0.
 static int th_join(volatile u32 *w)
 {
     struct timespec to = { 0, 50 * 1000000L };
@@ -1218,7 +1152,6 @@ static void stage_rt_threads(void)
     int cst = c > 0 ? wait_status(c) : -1;
     check("rt: thread exit", joined2 && th_tid_seen == t2 && cst == 5, "status", cst);
 
-    // execve of this same image in a fork child: the exec'd image exits 7.
     char *const xargv[] = { "lxhello", "exec-child", 0 };
     c = lx_sc6(NR_clone, 17, 0, 0, 0, 0, 0);
     if (c == 0) {
@@ -1296,7 +1229,6 @@ static void stage_rt(void)
     check("rt: pipe", r == 0 && r2 == 9 && w == 10 && n == 10 && mem_eq(big, "pipe-bytes", 10), "read", n);
     check("rt: close twice", lx_sc1(NR_close, 9) == -EBADF, "rc", lx_sc1(NR_close, 9));
 
-    // A file: this binary itself, by size and magic (no seek is offered).
     i64 fd = lx_sc4(NR_openat, AT_FDCWD, "/fat/LXHELLO.ELF", O_RDONLY | O_CLOEXEC, 0);
     u64 st[16] = { 0 };
     i64 size = -1;
@@ -1374,11 +1306,8 @@ static void stage_rt(void)
     lx_sc1(NR_exit_group, failures ? 1 : 0);
 }
 
-// `lxhello spawn`: what the spawn request handed this process (the
-// move list and working directory, which a Linux child receives the same way a
-// native one does): the working directory, what descriptor 0 is, and what
-// comes in on it until end of file. The runner pipes or redirects descriptor 0
-// and redirects descriptor 1, so the lines below reach the file the shell named.
+// The shell redirects stdin and captures stdout to verify which descriptors
+// and working directory the child inherited.
 static void stage_spawn(void)
 {
     i64 r = lx_sc2(NR_getcwd, big, sizeof big);
@@ -1437,11 +1366,7 @@ static void run(i64 *sp)
         put("lx: exec child argc="); putn(argc); put(" ok"); flush();
         lx_sc1(NR_exit_group, 7);
     }
-    // `lxhello orphan` forks a grandchild of the shell and exits at
-    // once. The grandchild waits (clock deadline) for its parent link to
-    // move off this dead task, prints where it went, and exits 90 when it
-    // was adopted (91 when its parent became nobody). The shell, a child
-    // subreaper, adopts it and its reap prints the status.
+    // The shell is the subreaper and reports the adopted grandchild's status.
     if (argc == 2 && seq(argv[1], "orphan")) {
         i64 me = lx_sc0(NR_getpid);
         i64 c = lx_sc6(NR_clone, 17, 0, 0, 0, 0, 0);
@@ -1467,14 +1392,13 @@ static void run(i64 *sp)
     flush();
     for (char **p = envp; *p; p++) { put("lx: env "); put(*p); flush(); }
 
-    // The auxiliary vector: the page size, 16 random bytes, and program
-    // headers that are really this image's (a PT_LOAD of type 1 among them).
-    u64 pagesz = 0, phdr = 0, phnum = 0, random = 0;
+    u64 pagesz = 0, phdr = 0, phnum = 0, random = 0, sysinfo = 0;
     for (u64 *a = auxv; a[0] != AT_NULL; a += 2) {
         if (a[0] == AT_PAGESZ) pagesz = a[1];
         if (a[0] == AT_PHDR) phdr = a[1];
         if (a[0] == AT_PHNUM) phnum = a[1];
         if (a[0] == AT_RANDOM) random = a[1];
+        if (a[0] == AT_SYSINFO_EHDR) sysinfo = a[1];
     }
     int loads = 0;
     for (u64 i = 0; phdr && i < phnum; i++)
@@ -1482,13 +1406,18 @@ static void run(i64 *sp)
     int rnd = 0;
     for (int i = 0; random && i < 16; i++) rnd |= ((u8 *)random)[i];
     check("auxv", pagesz >= 4096 && loads > 0 && rnd != 0, "pagesz/PT_LOADs/random", (i64)pagesz);
+    u8 first[32] = {0}, second[32] = {0};
+    i64 random_n1 = lx_sc3(NR_getrandom, first, sizeof first, GRND_INSECURE);
+    i64 random_n2 = lx_sc3(NR_getrandom, second, sizeof second, GRND_INSECURE);
+    check("getrandom", random_n1 == 32 && random_n2 == 32 && !mem_eq(first, second, 32)
+          && lx_sc3(NR_getrandom, 0, 1, GRND_INSECURE) == -14 /* EFAULT */
+          && lx_sc3(NR_getrandom, 0, 0, 8) == -22 /* EINVAL */, "count", random_n1);
+    check_vdso(sysinfo);
 
-    // set_tid_address answers the caller's thread id: its pid here.
     i64 pid = lx_sc0(NR_getpid);
     check("getpid", pid > 0 && lx_sc1(NR_set_tid_address, 0) == pid, "pid", pid);
     check("getppid", lx_sc0(NR_getppid) > 0, "ppid", lx_sc0(NR_getppid));
 
-    // uname: "Linux", and the machine this binary was built for.
     static char uts[390];
     i64 r = lx_sc1(NR_uname, uts);
 #if defined(__aarch64__)
@@ -1498,8 +1427,6 @@ static void run(i64 *sp)
 #endif
     check("uname", r == 0 && seq(uts, "Linux") && seq(uts + 4 * 65, machine), "rc", r);
 
-    // umask: the personality's one body keeps it, and a fork's child takes
-    // the parent's (it exits 0 when it finds 027).
     i64 m0 = lx_sc1(NR_umask, 027);
     i64 mpid = lx_sc6(NR_clone, 17 /* SIGCHLD */, 0, 0, 0, 0, 0);
     if (mpid == 0) lx_sc1(NR_exit_group, lx_sc1(NR_umask, 022) == 027 ? 0 : 1);
@@ -1509,38 +1436,30 @@ static void run(i64 *sp)
     check("umask kept, and a fork's child inherits it",
           m0 == 022 && m1 == 027 && mw == mpid && ((mst >> 8) & 0xff) == 0, "umask", m0);
 
-    // getcwd: 17 was a native spawn and getcwd here.
     r = lx_sc2(NR_getcwd, big, sizeof big);
     check("getcwd", r > 0 && big[0] == '/', "rc", r);
     put("lx: cwd "); put(big); flush();
 
-    // Time: monotonic, and a 20 ms nanosleep that takes at least 20 ms.
     i64 t0 = mono_ns();
     struct timespec d = { 0, 20 * 1000000L };
     r = lx_sc2(NR_nanosleep, &d, 0);
     i64 t1 = mono_ns();
     check("nanosleep", r == 0 && t0 > 0 && t1 - t0 >= 20 * 1000000L, "elapsed ns", t1 - t0);
 
-    // brk: grow by two pages and use them.
     u64 cur = (u64)lx_sc1(NR_brk, 0);
     u64 want = cur + 8192;
     u64 got = (u64)lx_sc1(NR_brk, want);
     if (got == want) { ((volatile u8 *)cur)[0] = 1; ((volatile u8 *)cur)[8191] = 2; }
     check("brk", cur != 0 && got == want, "got", (i64)got);
 
-    // mmap: anonymous, private, read-write; touch it; unmap it.
     u64 m = (u64)lx_sc6(NR_mmap, 0, 16384, 3, 0x22, -1, 0);
     int mok = (i64)m > 0;
     if (mok) { ((volatile u8 *)m)[0] = 7; ((volatile u8 *)m)[16383] = 9; mok = ((volatile u8 *)m)[16383] == 9; }
     check("mmap", mok && lx_sc2(NR_munmap, m, 16384) == 0, "addr", (i64)m);
 
-    // PROT_READ/PROT_WRITE are exact. A store to a
-    // PROT_READ page kills the storer with SIGSEGV (wait status 11); mprotect
-    // makes a read-write page read-only and back, a PROT_NONE mapping usable,
-    // and refuses PROT_EXEC. Canary `mmap-prot-canary`: the stores succeed.
+    // Canary `mmap-prot-canary`: the stores to read-only pages succeed.
     {
-        // Killed by SIGSEGV: a signal status, or (until signal delivery
-        // lands) the exit status 128+11 the kernel reports for a fault.
+        // Accept either a signal wait status or the kernel fault exit code.
 #define SEGV(st) (((st) & 0x7f) == 11 || (((st) >> 8) & 0xff) == 139)
         u64 ro = (u64)lx_sc6(NR_mmap, 0, 4096, 1 /* PROT_READ */, 0x22, -1, 0);
         int st = -1;
@@ -1566,11 +1485,8 @@ static void run(i64 *sp)
         i64 p3 = (i64)nn > 0 ? lx_sc3(NR_mprotect, nn + 4096, 4096, 3) : -1;
         if (p3 == 0) ((volatile u8 *)nn)[4096 + 1] = 4;
         check("mprot: a PROT_NONE mapping made read-write", p3 == 0 && ((volatile u8 *)nn)[4097] == 4, "rc", p3);
-        // A fork shares a read-only page with its child
-        // as it is. The child's mprotect(RW) and store must land on a copy of
-        // its own: the parent's byte stays, the child reads its write.
-        // Canary `mprotect-shared-canary`: the store lands in the parent's
-        // frame.
+        // A fork child's writable mapping needs its own frame. With
+        // Canary `mprotect-shared-canary`: the write reaches the parent.
         u64 sh = (u64)lx_sc6(NR_mmap, 0, 4096, 3, 0x22, -1, 0);
         if ((i64)sh > 0) ((volatile u8 *)sh)[0] = 0x5a;
         i64 p4 = (i64)sh > 0 ? lx_sc3(NR_mprotect, sh, 4096, 1) : -1;
@@ -1585,11 +1501,8 @@ static void run(i64 *sp)
         check("mprot: a fork child's mprotect(RW) write is its own", p4 == 0 && c > 0 && st == 0, "status", st);
         check("mprot: the parent's read-only page is unchanged",
               (i64)sh > 0 && ((volatile u8 *)sh)[0] == 0x5a, "byte", (i64)sh > 0 ? ((volatile u8 *)sh)[0] : -1);
-        // The vDSO page (VDSO_USER_BASE, 0x20000000) is
-        // the kernel's, ONE frame every process maps read-only. mprotect(RW)
-        // is refused and a store to it still faults. Canary
-        // `vdso-write-canary`: the mprotect is granted (in place while the
-        // frame has no other counted holder) and the child's store lands.
+        // Every process maps the same kernel-owned vDSO frame.
+        // Canary `vdso-write-canary`: allows mprotect to make that frame writable.
         {
             u64 vd = 0x20000000;
             i64 pv = lx_sc3(NR_mprotect, vd, 4096, 3);
@@ -1606,15 +1519,12 @@ static void run(i64 *sp)
         if ((i64)nn > 0) lx_sc2(NR_munmap, nn, 8192);
     }
 
-    // The console is a terminal: TIOCGWINSZ and TCGETS answer.
     u16 ws[4] = { 0 };
     u32 tio[9] = { 0 };
     r = lx_sc3(NR_ioctl, 1, 0x5413, ws);
     i64 r2 = lx_sc3(NR_ioctl, 1, 0x5401, tio);
     check("ioctl tty", r == 0 && ws[0] > 0 && ws[1] > 0 && r2 == 0 && (tio[3] & 2), "rc", r);
 
-    // Signal state: install SIG_IGN for SIGINT and read it back; block
-    // SIGCHLD and read the mask back.
     u64 act[4] = { 1, 0, 0, 0 }, old[4] = { 0 };
     u64 sa = sizeof(u64) * 3;
 #if defined(__aarch64__)
@@ -1628,7 +1538,6 @@ static void run(i64 *sp)
     i64 r4 = lx_sc4(NR_rt_sigprocmask, 0, 0, &oldset, 8);
     check("signals", r == 0 && r2 == 0 && old[0] == 1 && r3 == 0 && r4 == 0 && oldset == set, "rc", r);
 
-    // A pipe: write through a dup3'd end, read it back.
     int fds[2] = { -1, -1 };
     r = lx_sc2(NR_pipe2, fds, O_CLOEXEC);
     i64 w = -1, n = -1;
@@ -1643,8 +1552,6 @@ static void run(i64 *sp)
     check("pipe", r == 0 && r2 == 9 && w == 10 && n == 10 && mem_eq(big, "pipe-bytes", 10), "read", n);
     check("close twice", lx_sc1(NR_close, 9) == -EBADF, "rc", lx_sc1(NR_close, 9));
 
-    // A file: this binary itself. fstat size, ELF magic, lseek to the end
-    // and back, and the same 4 bytes again.
     i64 fd = lx_sc4(NR_openat, AT_FDCWD, "/fat/LXHELLO.ELF", O_RDONLY | O_CLOEXEC, 0);
     u64 st[16] = { 0 };
     i64 size = -1, end = -1, again = -1;
@@ -1668,13 +1575,11 @@ static void run(i64 *sp)
     check("ioctl on a file", fd < 0 || lx_sc3(NR_ioctl, fd, 0x5413, ws) == -ENOTTY, "fd", fd);
     if (fd >= 0) lx_sc1(NR_close, fd);
 
-    // newfstatat by path, relative to the working directory the shell gave.
     for (u64 i = 0; i < 16; i++) st[i] = 0;
     r = lx_sc4(NR_newfstatat, AT_FDCWD, "/fat/LXHELLO.ELF", st, 0);
     check("newfstatat", r == 0 && (i64)st[6] == size, "rc", r);
     check("missing file", lx_sc4(NR_openat, AT_FDCWD, "/fat/NOSUCH.TXT", O_RDONLY, 0) == -ENOENT, "", 0);
 
-    // getdents64 over /fat finds this image.
     i64 dfd = lx_sc4(NR_openat, AT_FDCWD, "/fat", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
     int found = 0, entries = 0;
     for (;;) {
@@ -1691,32 +1596,23 @@ static void run(i64 *sp)
     check("getdents64", dfd >= 0 && found && n == 0, "entries", entries);
     if (dfd >= 0) lx_sc1(NR_close, dfd);
 
-    // writev to the console.
     struct { const char *b; u64 n; } iov[2] = { { "lx: writev ", 11 }, { "ok\n", 3 } };
     r = lx_sc3(NR_writev, 1, iov, 2);
     if (r != 14) check("writev", 0, "rc", r);
 
-    // wait4 with no child: ECHILD.
     check("wait4", lx_sc4(NR_wait4, -1, 0, 0, 0) == -ECHILD, "", 0);
 
-    // fcntl F_GETFD on stdout.
     check("fcntl", lx_sc2(NR_fcntl, 1, 1) >= 0, "", 0);
 
-    // The capability canary. This image's row grants no write authority on
-    // /fat, so creating a file there must be refused by the native check
-    // (the tree gate), and recorded; the personality must not get around it.
+    // The capability canary: the topology row grants no write authority on /fat.
     r = lx_sc4(NR_openat, AT_FDCWD, "/fat/LXDENY.TXT", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     put("lx: create outside caps -> "); putn(r); flush();
     check("create outside caps refused", r == -EACCES, "rc", r);
     if (r >= 0) lx_sc1(NR_close, r);
 
-    // A call the personality does not answer: ENOSYS, never a native call.
     r = lx_sc0(1000);
     check("unanswered call", r == -ENOSYS, "rc", r);
 
-    // The cost of the cheapest translated call: 1000 getpid, timed by the
-    // monotonic clock. Under `-icount shift=0` a nanosecond is an
-    // instruction, so this reads as instructions per call plus the loop.
     i64 b0 = mono_ns();
     for (int i = 0; i < 1000; i++) lx_sc0(NR_getpid);
     i64 b1 = mono_ns();
@@ -1734,8 +1630,7 @@ static void run(i64 *sp)
     lx_sc1(NR_exit_group, failures ? 1 : 0);
 }
 
-// The entry point: sp holds argc. Store every register as the kernel handed
-// it over below sp (`entry_regs`), then align and hand both to C.
+// Capture the entry registers before C or stack alignment can clobber them.
 #if defined(__riscv)
 __asm__(".globl _start\n"
         "_start:\n"

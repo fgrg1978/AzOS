@@ -46,7 +46,7 @@ t0=$SECONDS
 # kernels share its build cache, with Kconfig BOOT_SELFTESTS on, as the gate
 # turns it on.
 cfg() { # cfg <defconfig> <out>
-    local tmp rc=0; tmp="$(mktemp -d)" || return 1
+    local tmp rc=0; tmp="$(mktemp -d "${TMPDIR:-/tmp}/check-fast.XXXXXX")" || return 1
     mkdir -p "$(dirname "$2")"
     { cat "config/defconfigs/$1"; echo "CONFIG_BOOT_SELFTESTS=y"; echo "CONFIG_BOARD_IO=y"; python3 tools/build/gen_userspace_kconfig.py --all-on; } >"$tmp/c" \
         && KCONFIG_CONFIG="$tmp/c" python3 -m olddefconfig >/dev/null 2>&1 || rc=1
@@ -146,7 +146,7 @@ boot() {
         arm) tools/gate/qemu_a64.py $([ "$kind" = system ] || echo --tcg) -M virt,gic-version=3 -cpu max,pauth=on -smp "$([ "$kind" = system ] && echo 2 || echo 4)" -nographic \
                 -semihosting-config enable=on,target=native -kernel "$k" \
                 ${dev[@]+-global virtio-mmio.force-legacy=false} ${ap[@]+"${ap[@]}"} ${dev[@]+"${dev[@]}"} </dev/null >"$log" 2>&1 & ;;
-        x86) qemu-system-x86_64 -M microvm -cpu max -m 256M -nographic -no-reboot \
+        x86) tools/gate/qemu_x86.py --tcg -M microvm -cpu max -m 256M -nographic -no-reboot \
                 -device isa-debug-exit,iobase=0xf4,iosize=0x04 -smp "$([ "$kind" = system ] && echo 2 || echo 4)" \
                 ${ap[@]+"${ap[@]}"} ${dev[@]+"${dev[@]}"} -kernel "$k" </dev/null >"$log" 2>&1 & ;;
     esac

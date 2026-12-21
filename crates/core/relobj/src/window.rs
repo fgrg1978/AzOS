@@ -1,31 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Where a host puts each module: its text and data regions, one after the
-//! other, inside its module window (the native hosts': Kconfig
-//! `AZ_MODULE_WINDOW_BASE` and `AZ_MODULE_WINDOW_SIZE`; a foreign
-//! environment's row gives its own).
-//!
-//! The kernel maps a region only at an exact address inside the window
-//! (`SYS_MO_MAP` with `MAP_FIXED_NOREPLACE`) and makes text executable only
-//! there (`DOMAIN_MODULE_MAP_X`); the build checks that the window lies
-//! within every relocation's reach of the host image on all three ISAs
-//! (`crates/core/sched/src/process.rs`). This planner decides the addresses:
-//!
-//! * text first, at the next page (or the text's alignment, if larger);
-//! * data at the first page after the text, so no page holds both: text
-//!   becomes read-execute and data stays read-write, and a page cannot be
-//!   both (W^X);
-//! * one unmapped guard page after the data, so a module's overrun faults
-//!   instead of reaching the next module's text.
-//!
-//! Addresses are never reused: a host loads its modules once, at start.
-//!
-//! The build can fix the addresses ahead: [`Window::place`] run once over a
-//! whole module set gives each module a **slot**, and a host then places
-//! the modules it loads with [`Window::place_in`], each at its own slot
-//! whatever subset it loads. A module's relocated text then depends only on its
-//! own slot and its dependencies' (themselves slotted), so the digest the
-//! build computed for it holds for any subset.
+//! Text and data sit on separate pages (W^X), with an unmapped guard after data. An address is never reused.
+//! Map at exact addresses inside the window relocations can reach. A fixed slot keeps the relocated digest stable across subsets.
 
 use crate::Layout;
 
@@ -42,16 +18,14 @@ pub struct Placement {
     pub data_len: u64,
 }
 
-/// [`Window`] refusals.
+/// Why [`Window`] refused a placement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowError {
-    /// The window or the page size is not page-aligned or not a power of
-    /// two, the window is empty, or it wraps the address space.
+    /// The window or page size is invalid, empty, misaligned, or wraps the address space.
     Misaligned,
     /// The module does not fit in what is left of the window.
     Full,
-    /// The slot is outside the window, misaligned for the module, or too
-    /// small for it.
+    /// The slot is outside the window, misaligned for the module, or too small.
     Slot,
 }
 
@@ -97,10 +71,8 @@ impl Window {
         Ok(Placement { text_base, text_len, data_base, data_len })
     }
 
-    /// Place a module of this layout at `slot`, a placement [`Window::place`]
-    /// gave a module of at least this size. The module takes the slot's bases
-    /// and its own page-rounded lengths; nothing else moves, so the result does
-    /// not depend on what else is placed.
+    /// Fit this layout into a slot from [`Window::place`] that is at least as large.
+    /// The slot's bases stay put, so relocated text does not depend on the loaded subset.
     pub fn place_in(&self, slot: &Placement, l: &Layout) -> Result<Placement, WindowError> {
         let bad = WindowError::Slot;
         let page = self.page;

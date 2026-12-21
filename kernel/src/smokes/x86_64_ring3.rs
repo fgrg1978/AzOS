@@ -1,39 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! x86_64: ring 3 without a user image (ktest `x86_ring3_syscall_fork_fp`).
-//!
-//! There are no x86_64 user images yet, so this test builds an address space
-//! by hand: one page of code (the `x86_ring3_code` block below, copied to a
-//! fresh frame), one page of stack and one result page, then a kernel task
-//! takes that table as its own and enters ring 3 through the ordinary first
-//! entry (`sret_to_user`). The code checks, in ring 3:
-//!
-//! Every call goes through its vDSO entry (the code page is mapped too), so
-//! the test runs with Kconfig SYSCALL_VDSO_ONLY on as well as off.
-//!
-//!   1. `SYS_GETPID` returns (the `syscall` entry and the `sysretq` return,
-//!      or `iretq` with Kconfig `X86_SYSRET=n`), and XMM0 survives it;
-//!   2. the process registers a foreign entry (a fork is the foreign-ABI
-//!      family's: only a thread with an entry may ask for one) and forks: the
-//!      child's XMM0 is the parent's (the fork snapshot carries the XSAVE
-//!      image) and it exits 42;
-//!   3. the domain's `wait` op writes that status to the parent's stack, a page the
-//!      fork made copy-on-write (the kernel's write through SMAP's window
-//!      breaks it).
-//!
-//! The parent writes what it saw to the result page, which is a physical range
-//! of its address space (at `LOCKED_ARENA_VA`): fork neither shares nor copies
-//! it, so the parent's stores reach this frame, and the space's end does not
-//! free it. The test reads it back.
+//! Calls go through the vDSO, so `SYSCALL_VDSO_ONLY` is covered either way. Fork's XSAVE image keeps the child's XMM0. `wait` writes through SMAP and breaks the COW stack page.
+//! The result page is `LOCKED_ARENA_VA`: fork neither shares nor copies it, and tearing the space down does not free it.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use azos_arch::PagePerms;
 use azos_mm::{addr, pmm, vmm};
 
-/// The code page: in the user half, which holds no kernel RAM (the kernel
-/// links and maps RAM at `KERNEL_VA_OFFSET`), outside every table the
-/// kernel shares.
+/// User half, which holds no kernel RAM (`KERNEL_VA_OFFSET`), outside every table the kernel shares.
 const CODE_VA: usize = 0x4000_0000;
 const STACK_TOP: usize = azos_sched::process::USER_STACK_TOP;
 const RESULT_VA: usize = azos_sched::process::LOCKED_ARENA_VA;
@@ -164,7 +140,6 @@ unsafe extern "C" {
 static ROOT: AtomicUsize = AtomicUsize::new(0);
 static RESULT_FRAME: AtomicUsize = AtomicUsize::new(0);
 
-/// The task that becomes the ring-3 process.
 fn user_task(_: usize) {
     use azos_arch::ArchPlatform;
     let root = ROOT.load(Ordering::Acquire);
@@ -176,9 +151,8 @@ fn user_task(_: usize) {
         let _ = azos_mm::pager::reserve_phys(space, RESULT_VA, RESULT_VA + page, true, frame, azos_arch_api::MemType::WB, false);
     }
     azos_sched::set_current_user_info(word as u64, space, 0);
-    // SAFETY: `root` maps the code and stack pages USER and every kernel
-    // entry; this kernel task never returns to its kernel stack.
-    unsafe { azos_sched::sret_to_user(CODE_VA, STACK_TOP, word) }
+    // SAFETY: `root` maps the code and stack pages USER and every kernel entry; this kernel task never returns to its kernel stack.
+    unsafe { azos_sched::sret_to_user(CODE_VA, STACK_TOP, word, 0) }
 }
 
 fn result(i: usize) -> u64 {
@@ -192,8 +166,7 @@ fn setup() -> Result<(), &'static str> {
     let (code, stack, res) = (page(0)?, page(1)?, page(2)?);
     let start = (&raw const x86_ring3_code_start) as usize;
     let len = (&raw const x86_ring3_code_end) as usize - start;
-    // SAFETY: a fresh frame, mapped in the kernel's RAM map; the code block
-    // is `len` bytes of .rodata.
+    // SAFETY: a fresh frame, mapped in the kernel's RAM map; the code block is `len` bytes of .rodata.
     unsafe { core::ptr::copy_nonoverlapping(start as *const u8, addr::phys_to_virt(code) as *mut u8, len) };
     let root = vmm::create_pagetable().map_err(|_| "no page table")?;
     let ps = azos_arch::PAGE_SIZE;
@@ -206,8 +179,7 @@ fn setup() -> Result<(), &'static str> {
     {
         return Err("could not map the user pages");
     }
-    // Kernel entries last: the task's own tables exist first, and nothing of
-    // theirs may sit where a kernel entry must go (the loader's order).
+    // Kernel entries last (the loader's order): nothing of the task's own tables may sit where a kernel entry must go.
     if vmm::kernel_entry_collision(root).is_some() {
         return Err("the hand-built table collides with a kernel entry");
     }

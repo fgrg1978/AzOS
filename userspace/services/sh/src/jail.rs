@@ -1,35 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `jail [-w] DIR command args...`: run a command with only the subdirectory
-//! `DIR` as its root. The shell mints a `Cap<Dir>` for `DIR` with the rights
-//! the command needs (`READ`, and `WRITE` with `-w`) and lends it as
-//! `Role::Dir`; the command's libsys root is that directory, so its absolute
-//! names are beneath it and nothing above is reachable.
-//!
-//! Pure: [`split`] reads the words of the stage. The mint and the lend are the
-//! shell's.
+//! The shell lends `DIR` as `Role::Dir`, read-only unless write was asked.
+//! That directory is the child's libsys root, so absolute paths resolve under it.
 
 use azos_abi::cap::CapPerms;
 
-/// What the words of a `jail` stage ask for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Jail<'a> {
-    /// The directory, as typed (resolved against the shell's place).
+    /// Directory as typed. Not resolved yet; still relative to the shell's place.
     pub dir: &'a [u8],
-    /// The rights of the minted handle.
     pub rights: CapPerms,
-    /// How many leading words are `jail`'s own: the command is the next.
+    /// Words that belong to `jail` itself. The command starts at this index.
     pub skip: usize,
 }
 
-/// Why a `jail` stage is refused before anything is minted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JailError {
-    /// No directory named.
     NoDir,
-    /// No command after the directory.
     NoCommand,
-    /// An option `jail` does not have.
     BadOption,
 }
 
@@ -43,8 +31,7 @@ impl JailError {
     }
 }
 
-/// The words of a stage whose first word is `jail`. The default is `READ`
-/// alone: the least the command can be given, and `-w` adds `WRITE`.
+/// Word 0 is `jail` and is not inspected here. Rights start at `READ`; `-w` adds `WRITE`.
 /// Canary `jail-writable-canary`: always both.
 pub fn split<'a>(words: &[&'a [u8]]) -> Result<Jail<'a>, JailError> {
     let mut at = 1;

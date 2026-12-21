@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Always-on system tasks: the per-hart idle task (one per ISA) and the shell.
+//! Always-on tasks: one idle task per hart, and the shell.
 
 use azos_arch::{ArchEntry as _, Cpu as _};
 // Only `idle_task`'s `ipc-census` block names a crate-root item (`kprintln!`).
 #[cfg(all(target_arch = "riscv64", feature = "ipc-census"))]
 use crate::*;
 
-/// Folds to the bare wait. The next armed timer is computed only when the governor asks.
+/// Bare wait. The next armed timer is read only when the governor asks for it.
 #[cfg(not(feature = "energy"))]
 #[inline(always)]
 fn idle_wait() {
@@ -21,75 +21,63 @@ fn idle_wait() {
     }
 }
 
-/// The boot-selected governor. Measured sleep feeds the next choice.
+/// Governor chosen at boot. The measured sleep feeds the next choice.
 #[cfg(feature = "energy")]
 #[inline(always)]
 fn idle_wait() {
     azos_sched::energy::idle_wait(azos_sched::smp::current_cpu_id(), |depth| azos_arch::ARCH.cpu_idle(depth));
 }
 
-/// A wake by IPI or device interrupt. Hart 0 has no keepalive unless a watchdog is armed, so the page must not stay at the last timer interrupt.
+/// After an IPI or a device interrupt. Hart 0 has no keepalive unless a watchdog is armed, so the page must not keep the previous timer interrupt.
 #[inline(always)]
 fn vdso_refresh_on_wake() {
-    // The ISA's clock source (`ArchEntry::vdso_clock`): riscv64 `rdtime` at
-    // the fixed `TIMER_FREQ` and the watchdog tick; aarch64 `CNTVCT_EL0` at
-    // the live `CNTFRQ_EL0` once known.
+    // `ArchEntry::vdso_clock`. riscv64 reads `rdtime` at the fixed `TIMER_FREQ`
+    // and the watchdog tick. aarch64 reads `CNTVCT_EL0` at the live `CNTFRQ_EL0`.
     if let Some((ticks, ms)) = crate::ARCH_ENTRY.vdso_clock() {
         azos_mm::vdso::vdso_update(ticks, ms);
     }
 }
 
-/// Idle task, one per CPU, pinned: runs when no other task is ready on this
-/// CPU. The same body on every ISA; only the `ipc-census` wake-latency
-/// report is riscv64's (CLINT counters with no aarch64 equivalent).
+/// Idle task, one per CPU, pinned. Runs when nothing else is ready on this CPU.
+/// Same body on every ISA. The `ipc-census` wake-latency report is riscv64 only. CLINT counters have no aarch64 equivalent.
 pub(crate) fn idle_task(_arg: usize) {
     loop {
-        // QSBR (Kconfig RCU_QSBR): an idle CPU is in an extended
-        // quiescent state, so a tickless one never holds a grace period.
-        // Gate canary `canary=rcu-idle-qs-skip`: it never says so, and the
-        // stall detector must catch it (ktest `rcu_idle_cpu_is_quiescent`).
+        // QSBR (`RCU_QSBR`): an idle CPU is in an extended quiescent state, so a
+        // tickless CPU does not hold a grace period open.
+        // Gate canary `canary=rcu-idle-qs-skip` never reports that. The stall
+        // detector has to catch it (`rcu_idle_cpu_is_quiescent`).
         if !canary!("rcu-idle-qs-skip") {
             azos_sync::qsbr::idle_enter();
         }
         idle_wait();
         azos_sync::qsbr::idle_exit();
         vdso_refresh_on_wake();
-        // **The yield is not optional.** `wfi` returns as soon as any
-        // interrupt is pending -- including the software IPI a remote hart
-        // rings after enqueueing a task here. Without a reschedule right
-        // after, this loop goes straight back to `wfi` and the newly-ready
-        // task waits for the next 100 Hz timer tick instead. Measured with
-        // the bare loop: an IPC round trip cost 13 ms, ~8000x the syscall
-        // floor, with the doorbell firing correctly the whole time -- the
-        // wake arrived, and idle slept through it.
+        // `wfi` returns for any pending interrupt, including the IPI a remote
+        // hart sends after enqueueing a task here. Skip the reschedule and
+        // this loop goes straight back to `wfi`. The new task then waits for
+        // the next 100 Hz tick. A bare loop made an IPC round trip cost 13 ms,
+        // about 8000 times the syscall floor, while the doorbell fired the whole time.
         azos_sched::task_yield();
 
-        // A console residual a budget-limited release left with no later
-        // writer to drain it: on a quiet system only idle runs, and hart 0's
-        // 100 ms keepalive brings it here. One relaxed load when nothing is
-        // stranded (`uart::console_idle_drain`).
+        // A budget-limited release can leave console bytes with nobody left
+        // to drain them. On a quiet system only idle runs, and hart 0's
+        // 100 ms keepalive lands here. One relaxed load when nothing is waiting.
         azos_console::uart::console_idle_drain();
 
-        // The K-C25 reaper's safety net (w14): a full walk here, never in the
-        // tick, for a stamp whose waker forgot the flag. One load when no
-        // stamp was made since the last walk; a wake it delivers is run
-        // before `wfi` (`scheduler::reap_idle_sweep`).
+        // Reaper safety net: a full walk here, never in the tick, for a stamp
+        // whose waker forgot the flag. One load when nothing was stamped since
+        // the last walk. A wake it finds runs before the next `wfi`.
         if azos_sched::scheduler::reap_idle_sweep() {
             azos_sched::task_yield();
         }
 
-        // Wake-latency report (vsbench, the 5-15 ms `ipc-rt` max).
+        // Wake-latency report for vsbench (the 5-15 ms `ipc-rt` max).
         //
-        // **Printed from here on purpose.** The census task does not exist
-        // in a `bench-minimal` build without `ipc-census`, which is how the
-        // gate column of vsbench is built (the product column
-        // runs the full daemon set) -- a first attempt to read these counters from the census
-        // produced four empty lines and no error. `idle` is the one task that
-        // always exists, and it is about to `wfi` anyway, so a UART write costs
-        // nothing that was going to be used.
-        //
-        // Rate-limited to changes: printing on every idle pass would perturb
-        // the very latency being measured.
+        // Printed here because a `bench-minimal` build has no census task
+        // (that is the vsbench gate column). Idle always exists, and it is
+        // about to `wfi`, so the UART time was not going to run anything else.
+        // Print only when the counters change. Every pass would move the latency
+        // being measured.
         #[cfg(all(target_arch = "riscv64", feature = "ipc-census"))]
         {
             use core::sync::atomic::{AtomicU32, Ordering};
@@ -111,20 +99,18 @@ pub(crate) fn idle_task(_arg: usize) {
     }
 }
 
-/// Recovery console task: the kernel console on the UART.
-/// It runs only once `console_mode` says no user shell has the console, and
-/// it owns console input (`uart::CONSOLE_RX`) from then on.
+/// Kernel console on the UART. Runs once `console_mode` says no user shell
+/// holds the console, and owns `uart::CONSOLE_RX` from then on.
 pub(crate) fn recovery_task(_arg: usize) {
     crate::console_mode::wait_for_recovery();
     azos_recovery::recovery_run()
 }
 
-/// The `bench-boot` task (`qemu` robot images that keep info lines): the
-/// `[BENCH-RES]` sweep once, then the WCET and jitter report every
-/// `WCET_REPORT_INTERVAL_S`, which the bench harness collects. The sweep never
-/// blocks (about 17 s of virtual time at `-icount shift=3`), so it runs here at
-/// `BOOT_BENCH_PRIORITY`, below every boot task, and never in a control or
-/// safety task.
+/// `bench-boot` on qemu robot images that keep info lines. One `[BENCH-RES]`
+/// sweep, then WCET and jitter every `WCET_REPORT_INTERVAL_S` for the harness.
+/// The sweep does not block (about 17 s of virtual time at `-icount shift=3`),
+/// so it runs at `BOOT_BENCH_PRIORITY`, under every boot task, and outside any
+/// control or safety task.
 #[cfg(all(feature = "qemu", feature = "use-robot"))]
 pub(crate) fn bench_boot_task(_arg: usize) {
     const WCET_REPORT_INTERVAL_S: u64 = 10;

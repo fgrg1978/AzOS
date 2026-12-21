@@ -9,9 +9,13 @@
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
 
-// The raw fork in `spawn` selects its trap instruction per ISA; on
-// an ISA with no branch the build stops here instead of losing the trap.
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
+
+// `spawn` picks its trap instruction per ISA. An ISA with none stops the
+// build here, instead of dropping the trap.
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("ipctest: no syscall instruction for this ISA (riscv64, aarch64, x86_64)");
 
@@ -21,13 +25,11 @@ use sys::call_error::PortError;
 use azos_libsys as sys;
 use azos_idl::{self as idl, azos_interface, IdlError, MsgDesc, Transport};
 
-// ── Test bookkeeping ────────────────────────────────────────────────────────
+mod runner;
+mod window;
+static RESULTS: runner::Results = runner::Results::new();
 
-static mut FAILURES: u32 = 0;
-static mut CHECKS: u32 = 0;
-
-/// A typed result as the word the kernel answered: the value `ok` names, or
-/// `-errno`.
+/// Kernel word for a typed result: the `ok` value, or `-errno`.
 trait Wire {
     fn word(&self) -> isize;
 }
@@ -50,15 +52,15 @@ fn answer<T, E: Wire>(r: &Result<T, E>, ok: impl FnOnce(&T) -> isize) -> isize {
     }
 }
 
-/// The endpoint a word names, for a call: any nonzero word, since the kernel
-/// checks what it names; a typed handle is never CAP_NULL.
+/// Endpoint a word names. Any nonzero word is enough: the kernel checks it.
+/// A typed handle is never `CAP_NULL`.
 fn ep_ref(ep: u32) -> Option<sys::CapRef<'static, sys::targets::Endpoint>> {
     // SAFETY: not zero.
     (ep != 0).then(|| unsafe { sys::CapRef::from_raw_unchecked(ep) })
 }
 
-/// A call through the endpoint word `ep`: the reply, or the answer's `-errno`
-/// (CAP_NULL reaches no one and gets the refusal the kernel gives it, `-1`).
+/// Reply words, or `-errno`. `CAP_NULL` reaches nobody; the kernel refuses
+/// it with `-1`.
 fn call_ep_status(ep: u32, words: [u64; 4]) -> Result<[u64; 4], isize> {
     match ep_ref(ep) {
         Some(ep) => sys::ipc::call(ep, words).map_err(|e| e.word()),
@@ -66,15 +68,14 @@ fn call_ep_status(ep: u32, words: [u64; 4]) -> Result<[u64; 4], isize> {
     }
 }
 
-/// [`call_ep_status`]'s first reply word, or `None` when the call was refused.
 fn call_ep(ep: u32, words: [u64; 4]) -> Option<u64> {
     call_ep_status(ep, words).ok().map(|w| w[0])
 }
 
-/// What an event-taking port call answers when it took one: the event's size.
+/// Bytes a port call returns when it took an event.
 const EVENT_BYTES: isize = 16;
 
-/// A poll as its old word: [`EVENT_BYTES`] for an event, `Again` for none.
+/// Poll as the old integer word: [`EVENT_BYTES`], or `Again` when empty.
 fn poll_word(port: &sys::Cap<sys::targets::Port>) -> isize {
     match sys::port::poll(port.as_ref()) {
         Ok(Some(_)) => EVENT_BYTES,
@@ -83,8 +84,6 @@ fn poll_word(port: &sys::Cap<sys::targets::Port>) -> isize {
     }
 }
 
-/// A wait with a deadline as `(answer, key, source type)`: [`EVENT_BYTES`] and
-/// the event's, or 0 and zeros when the deadline passed.
 fn wait_word(port: &sys::Cap<sys::targets::Port>, deadline_ns: u64) -> (isize, u64, u8) {
     match sys::port::wait(port.as_ref(), deadline_ns) {
         Ok(Some(ev)) => (EVENT_BYTES, ev.key, ev.source_type),
@@ -93,8 +92,8 @@ fn wait_word(port: &sys::Cap<sys::targets::Port>, deadline_ns: u64) -> (isize, u
     }
 }
 
-/// `SYS_RING_ENTER` on a bare word: the typed call needs the `Ring` that holds
-/// the word, which a handle this task does not hold cannot be made into.
+/// `SYS_RING_ENTER` on a bare word. The typed call needs a `Ring` this task
+/// does not hold, and the handle cannot be rebuilt into one.
 fn ring_enter_word(word: u32) -> isize {
     use azos_abi::syscall_nr::SYS_RING_ENTER;
     let ret: isize;
@@ -145,22 +144,16 @@ fn ring_enter_word(word: u32) -> isize {
     ret
 }
 
-/// A fast reply as its old word: 0 delivered, `-errno` refused.
 fn reply_word(handle: u64, words: [u64; 4]) -> isize {
     answer(&sys::ipc::reply(handle, words), |_| 0)
 }
 
-/// One log line, assembled in a stack buffer and emitted with a **single**
-/// `write`.
+/// One log line, one `write`.
 ///
-/// The first version of this file printed each line as five or six separate
-/// `sys::print` calls. With nine tasks running on four harts the kernel
-/// interleaved them mid-line and the log came out as
-/// `A/forked all clients rc=[IPCTEST] child=8` — two different tasks spliced
-/// into one line. Progress output whose only job is to say *which* child
-/// wedged *where* is worthless if the child index and the sequence number can
-/// come from different tasks. One syscall per line makes each line atomic at
-/// the UART.
+/// Nine tasks on four harts interleave separate `sys::print` calls mid-line
+/// (`A/forked all clients rc=[IPCTEST] child=8`). A hang line is useless when
+/// the child index and the sequence number come from different tasks. One
+/// syscall per line keeps the UART line in one piece.
 struct Line {
     buf: [u8; 128],
     n: usize,
@@ -179,9 +172,8 @@ impl Line {
         self
     }
 
-    /// Signed decimal. The `i64` widening keeps `isize::MIN` from overflowing
-    /// on negation — `overflow-checks = true` plus `panic = "abort"` makes
-    /// that a board reset, not a wrong number.
+    /// Signed decimal. Widen to `i64` so negating `isize::MIN` does not
+    /// overflow. `overflow-checks` plus `panic = "abort"` would reset the board.
     fn i(&mut self, v: isize) -> &mut Self {
         if v < 0 {
             self.s(b"-");
@@ -213,151 +205,113 @@ fn report(name: &[u8], ok: bool, rc: isize) {
     l.s(if ok { b"[IPCTEST]   ok   " } else { b"[IPCTEST]  FAIL  " });
     l.s(name).s(b" rc=").i(rc);
     l.flush();
-    // `overflow-checks = true` and `panic = "abort"`: a wrapping increment
-    // here would reset the board. Saturating cannot.
-    unsafe {
-        CHECKS = CHECKS.saturating_add(1);
-        if !ok {
-            FAILURES = FAILURES.saturating_add(1);
-        }
-    }
+    RESULTS.record(ok);
 }
 
-/// The kernel must return exactly `want`.
 fn expect_eq(name: &[u8], rc: isize, want: isize) {
     report(name, rc == want, rc);
 }
 
-/// The kernel must reject this call.
-fn expect_err(name: &[u8], rc: isize) {
-    report(name, rc < 0, rc);
-}
-
-/// The kernel must return something strictly positive.
 fn expect_pos(name: &[u8], rc: isize) {
     report(name, rc > 0, rc);
 }
 
-/// This task's id, or the negative status of the refusal.
 fn self_tid() -> isize {
     sys::domain::self_id().map_or_else(|e| -(e.code() as isize), |t| t.raw() as isize)
 }
 
-/// A plain boolean assertion; `rc` is printed for context either way.
 fn expect_true(name: &[u8], ok: bool, rc: isize) {
     report(name, ok, rc);
 }
 
-/// `Status` values from the typed path (`azos_abi::error`). libsys does not
-/// re-export them (it deliberately does not depend on `abi` at that layer), so
-/// the ones this file asserts on are named here.
+/// `Status` values this file asserts. libsys does not re-export them; that
+/// layer does not depend on `abi`.
 const E_ECAPSTALE: isize = -(sys::Status::CapStale as isize);
 const E_EFAULT: isize = -(sys::Status::Fault as isize);
 const E_EBUSY: isize = -(sys::Status::Busy as isize);
 const E_EAGAIN: isize = -(sys::Status::Again as isize);
 const E_EPERM: isize = -1;
 
-// ── Child → parent mailbox, over fast IPC ────────────────────────────────────
+// Children report with a fast call on root's endpoint. Direct children
+// inherit that capability at fork (`ROOT_EP_INDEX`).
 //
-// Every child reports its verdicts to the parent with a fast call on root's
-// endpoint, whose capability every direct child inherits at fork (see
-// `ROOT_EP_INDEX`).
+// A post is `[MBOX_MAGIC | tag, value, 0, 0]`. `pump()` accepts one, files
+// it, and replies 0. Phase A's server loop files the same posts, so a
+// verdict and a phase-A call share one accept path.
 //
-// A post is one call carrying `[MBOX_MAGIC | tag, value, 0, 0]`. The parent is
-// the fast-IPC server: `pump()` accepts one post, files it into the
-// mailbox, and replies `0` to unblock the child. Phase A's own server loop
-// files posts the same way, so a child's verdict and a phase-A protocol call
-// share one accept path.
-//
-// The accept blocks until some task calls this TID, so a child that dies
-// without posting would leave the parent blocked for good. A heartbeat child
-// (`heartbeat_main`) calls the parent every `HB_PERIOD_MS`, which bounds every
-// such accept: `wait_tag` and phase A's server loop both read their deadline
-// at least once per period.
+// Accept blocks until some task calls this TID. A child that dies without
+// posting would wedge the parent. `heartbeat_main` calls every
+// `HB_PERIOD_MS`, so `wait_tag` and phase A's loop re-read their deadline
+// at least once a period.
 
-/// Budget for one child verdict, in milliseconds of real `mtime`. Generous
-/// on purpose: this kernel runs a benchmark suite, a companion-link handshake
-/// spinning at ~400k yields per two seconds, and a telemetry task alongside
-/// the test, and a starved child that eventually answers must not be reported
-/// as a dead one. The QEMU scenario's own 180 s ceiling is the real backstop.
+/// Milliseconds of real `mtime` for one child verdict. The board also runs
+/// a benchmark, a companion-link handshake (~400k yields / 2 s), and
+/// telemetry. A starved child that still answers must not look dead. The
+/// QEMU scenario's 180 s ceiling is the real backstop.
 const WAIT_MS: u32 = 20_000;
 
-/// How often the heartbeat child calls the parent, in milliseconds: how late
-/// a blocked accept notices that a deadline has passed.
+/// Heartbeat period, milliseconds. A blocked accept notices a passed
+/// deadline about this late.
 const HB_PERIOD_MS: u64 = 500;
-/// Consecutive refused heartbeat calls after which the heartbeat child exits.
-/// A call to an exited parent is refused at once, so this ends the child with
-/// the run.
+/// Refused heartbeat calls before the child exits. An exited parent refuses
+/// at once, so the child ends with the run.
 const HB_GIVE_UP: u32 = 40;
-/// Wait between refused heartbeat calls, in milliseconds.
 const HB_RETRY_MS: u64 = 50;
 
 const MBOX_LEN: usize = 32;
 
-/// Top bits of a mailbox post's word 0, above every value a phase-A request
-/// word (`REQ_MAGIC` = 0x0011_xxxx) or reply word (`REPLY_MAGIC` =
-/// 0x0022_xxxx) can hold, so the parent's one accept path tells a verdict from
-/// a protocol call by inspection. The tag is in the low bits.
+/// Top of a mailbox post's word 0, above any phase-A request
+/// (`REQ_MAGIC` = 0x0011_xxxx) or reply (`REPLY_MAGIC` = 0x0022_xxxx).
+/// One accept path tells a verdict from a protocol call by looking. The tag
+/// sits in the low bits.
 const MBOX_MAGIC: u64 = 0x00AB_0000;
 const MBOX_TAG_MASK: u64 = 0x0000_FFFF;
 
 const TAG_S2_TID: u8 = 3;
 const TAG_S2_RC: u8 = 4;
 const TAG_CLIENT_GOT: u8 = 5;
-/// Tightness probe (phase B): 1 if a capability at a slot the
-/// fork grant never touched resolved to anything, 0 if it was correctly
-/// refused. See `phase_b_client`.
+/// Phase B tightness: 1 if a slot the fork grant never touched still
+/// resolved, 0 if it was refused.
 const TAG_CLIENT_TIGHT: u8 = 1;
 const TAG_GUESS_SHM: u8 = 6;
 const TAG_GUESS_PORT: u8 = 7;
 const TAG_GUESS_RING: u8 = 8;
 const TAG_T_TID: u8 = 9;
 const TAG_T_MASK: u8 = 10;
-/// Phase E: server TID, what the server saw, and the client's TID + reply.
 const TAG_E_SRV_TID: u8 = 12;
 const TAG_E_SRV_SAW: u8 = 13;
 const TAG_E_CLI_TID: u8 = 14;
 const TAG_E_CLI_GOT: u8 = 15;
-/// Phase A clients report at `TAG_CHILD_BASE + child_index`; the base is
-/// above every fixed tag and `TAG_CHILD_BASE + RT_CHILDREN` stays inside
-/// `MBOX_LEN`.
+/// Phase A clients report at `TAG_CHILD_BASE + child_index`. The base sits
+/// above the fixed tags, and `TAG_CHILD_BASE + RT_CHILDREN` fits in `MBOX_LEN`.
 const TAG_CHILD_BASE: u8 = 16;
-/// Gap 2, the CALL direction: 1 if `phase_b_client`'s raw-TID call
-/// straight to root — its GRANDPARENT, not its parent — was ever accepted, 0
-/// if it was refused. See `phase_b_client`'s ancestor-call probe.
+/// 1 if `phase_b_client`'s call to root (its grandparent, not its parent)
+/// was accepted, 0 if refused.
 const TAG_CLIENT_ANCESTOR_CALL: u8 = 24;
-/// Phase H: server TID, what the server saw, and the client's verdict.
 const TAG_H_SRV_TID: u8 = 25;
 const TAG_H_SRV_SAW: u8 = 26;
 const TAG_H_CLI: u8 = 27;
-/// Phase R: the futex-word server's verdict mask.
 const TAG_R: u8 = 28;
 /// Verdict of the `fork()` register canary.
 const TAG_CANARY: u8 = 11;
-/// Heartbeat calls ride the mailbox path under this tag: filed like any post,
-/// never awaited.
+/// Heartbeat posts use the mailbox path. Filed like any other post, never awaited.
 const TAG_HEARTBEAT: u8 = 2;
 
 static mut MBOX: [u32; MBOX_LEN] = [0; MBOX_LEN];
 static mut MSEEN: [u8; MBOX_LEN] = [0; MBOX_LEN];
 
-/// The parent's TID, set in `_start` before any `fork()`. Every child posts
-/// to it.
+/// Parent TID, written in `_start` before any `fork()`. Children post to it.
 static mut PARENT_TID: u32 = 0;
 
-// **The mailbox is addressed by capability** (which retired the
-// raw-TID call, syscall 108). Root creates an endpoint in `_start`, before
-// the first fork, and every direct child inherits a capability to it
-// (`endpoint_inherit_at_fork`) — found again by its pool
-// index, `ROOT_EP_INDEX`. A grandchild (`phase_b_client`, `phase_e_client`,
-// ...) holds only its own parent's endpoint, so it posts there and that
-// parent relays the post on to root (`relay_one`).
+// Mailbox calls go through an endpoint capability. Root creates it in
+// `_start`, before the first fork, and every direct child inherits it
+// (`endpoint_inherit_at_fork`), then finds it again by pool index
+// `ROOT_EP_INDEX`. A grandchild holds only its parent's endpoint, posts
+// there, and that parent relays to root (`relay_one`).
 
 
-// `addr_of!` rather than plain indexing: these statics are written by this
-// task only, but taking a reference to a `static mut` is a lint the CI
-// warning gate treats as a failure. Raw-pointer access says what is meant and
-// keeps the build clean.
+// `addr_of!`, not indexing. A reference to `static mut` fails the CI warning
+// gate. This task is the only writer.
 fn mbox_set(tag: usize, v: u32) {
     if tag >= MBOX_LEN {
         return;
@@ -381,9 +335,8 @@ fn mbox_get(tag: usize) -> Option<u32> {
     }
 }
 
-/// True if `word0` is a mailbox post; files it when so. Shared by `pump` and
-/// phase A's server loop, so a verdict that lands on either accept path is
-/// recorded exactly once.
+/// File `word0` when it is a mailbox post. Shared by `pump` and phase A's
+/// server loop, so a verdict on either path is recorded once.
 fn file_if_mailbox(word0: u64, word1: u64) -> bool {
     if word0 & !MBOX_TAG_MASK == MBOX_MAGIC {
         mbox_set((word0 & MBOX_TAG_MASK) as usize, word1 as u32);
@@ -393,16 +346,9 @@ fn file_if_mailbox(word0: u64, word1: u64) -> bool {
     }
 }
 
-/// Post one verdict through the endpoint capability `ep` and block until it
-/// is filed. Retries a refused call (server not yet in a state to accept)
-/// rather than losing the verdict: a dropped verdict reads as a timeout,
-/// i.e. as a hang that did not happen.
-///
-/// The mailbox is addressed by capability (the raw-TID call,
-/// syscall 108, is retired). A direct child of root posts through root's
-/// endpoint, inherited at fork ([`post`]); a grandchild holds only its own
-/// parent's endpoint and posts there, and that parent relays the post on to
-/// root (`relay_one`).
+/// Post one verdict through `ep` and wait until it is filed. Retry a refusal:
+/// the server may not be accepting yet. A dropped verdict looks like a
+/// timeout, which looks like a hang.
 fn post_to_ep(ep: u32, tag: u8, v: u32) {
     let words = [MBOX_MAGIC | tag as u64, v as u64, 0, 0];
     let mut tries = 0u32;
@@ -412,17 +358,15 @@ fn post_to_ep(ep: u32, tag: u8, v: u32) {
     }
 }
 
-/// Child side: post one verdict to root through root's endpoint.
-///
-/// Only valid for a DIRECT child of root (it holds root's endpoint through
-/// `endpoint_inherit_at_fork`) — a grandchild posts to its own parent with
-/// [`post_to_ep`] and [`inherited_endpoint_handle`].
+/// Post one verdict to root. Only a direct child holds root's endpoint
+/// (`endpoint_inherit_at_fork`). A grandchild uses [`post_to_ep`] and
+/// [`inherited_endpoint_handle`].
 fn post(tag: u8, v: u32) {
     post_to_ep(root_endpoint_handle(), tag, v)
 }
 
-/// One request, not a drain. Accept blocks when nothing is pending, and the only waker is a fast call to this TID.
-/// A loop that accepts until the queue is empty therefore never returns once
+/// One request, not a drain. Accept blocks when the queue is empty, and only
+/// a fast call to this TID wakes it. Draining until empty therefore never returns once
 /// it is: the canary's post was filed, the next accept blocked with every
 /// child gone, and `wait_tag` never read its deadline.
 fn pump() {
@@ -432,7 +376,8 @@ fn pump() {
     }
 }
 
-/// Relays one mailbox post to root. A fast call reaches only the caller's parent, so a grandchild cannot post to root itself.
+/// Relay one mailbox post to root. A fast call reaches only the caller's
+/// parent, so a grandchild cannot post to root itself.
 fn relay_one() {
     if let Some(req) = sys::ipc::accept() {
         reply_word(req.handle, [0, 0, 0, 0]);
@@ -444,16 +389,14 @@ fn relay_one() {
     }
 }
 
-/// Heartbeat child: call the parent every `HB_PERIOD_MS` for the whole run.
+/// Call the parent every `HB_PERIOD_MS` for the whole run.
 ///
-/// Every accept the parent blocks in (`pump`, phase A's server loop) returns
-/// at the next heartbeat, so their deadlines are read even when the child
-/// they wait for died without posting. The call is a mailbox post under
-/// `TAG_HEARTBEAT`, so both accept paths file it and neither counts it.
+/// A blocked accept (`pump`, phase A's loop) returns on the next heartbeat,
+/// so a deadline is read even if the awaited child died without posting.
+/// The post uses `TAG_HEARTBEAT`: both paths file it, neither counts it.
 ///
-/// The child makes one call at a time, which `hb_hold` relies on. A call to
-/// an exited parent is refused at once, so `HB_GIVE_UP` consecutive refusals
-/// end the child with the run.
+/// One call at a time, which `hb_hold` relies on. An exited parent refuses
+/// at once, so `HB_GIVE_UP` refusals in a row end the child with the run.
 fn heartbeat_main() -> ! {
     let srv = root_endpoint_handle();
     let words = [MBOX_MAGIC | TAG_HEARTBEAT as u64, 0, 0, 0];
@@ -475,16 +418,14 @@ fn heartbeat_main() -> ! {
     }
 }
 
-/// Parent side: accept the heartbeat child's next call and hold it, unreplied.
-/// Returns the held request, or `None` if no heartbeat arrived within four
-/// periods.
+/// Accept the heartbeat's next call and hold it, unreplied. `None` if none
+/// arrives within four periods.
 ///
-/// Phase B's impostor sweep replies to every slot index. This task is the
-/// server of a heartbeat call, so a reply landing on that slot would be
-/// accepted — correctly — and counted as an impostor success. Holding the call
-/// pins it: the heartbeat makes one call at a time, so while this one is held
-/// no other heartbeat call exists, and the sweep skips the held slot. Posts
-/// that arrive before the heartbeat are filed and answered as usual.
+/// Phase B's impostor sweep replies to every slot. This task is the server
+/// of the heartbeat call, so a reply on that slot would be a real accept
+/// and would count as an impostor hit. Holding the call pins the slot: one
+/// heartbeat call at a time, so no other exists, and the sweep skips it.
+/// Posts that arrive first are filed and answered.
 fn hb_hold() -> Option<sys::ipc::Request> {
     let deadline = sys::uptime() + 4 * HB_PERIOD_MS as isize * ticks_per_ms();
     while sys::uptime() < deadline {
@@ -499,63 +440,35 @@ fn hb_hold() -> Option<sys::ipc::Request> {
     None
 }
 
-/// Ticks per millisecond of the [`sys::uptime`] counter — read LIVE from the
-/// vDSO page's published `timebase_hz` (`sys::vdso_timebase_hz`), never a
-/// compile-time constant.
+/// Ticks per millisecond of [`sys::uptime`], from the vDSO `timebase_hz`.
+/// Not a compile-time constant.
 ///
-/// **This replaced a hardcoded `10_000`, documented as "CLINT ticks per
-/// millisecond on QEMU virt (`mtime` runs at 10 MHz)" — true for riscv64's
-/// CLINT, which really is a fixed 10 MHz
-/// (`crates/core/time/src/lib.rs`: `TIMER_FREQ`), and silently wrong for
-/// aarch64.** `sys::uptime()` there is `CNTVCT_EL0`
-/// (`arch/aarch64/src/timer.rs::now_ticks`), ticking at whatever
-/// `CNTFRQ_EL0` reads LIVE at boot
-/// (`kernel/src/entry/aarch64/boot_hooks.rs`, `arch_timer::freq_hz()`) — on
-/// this QEMU build measured at 1 GHz (`[TIMER] CNTFRQ_EL0: 1000000000 Hz`),
-/// not 10 MHz. Every `WAIT_MS`-based deadline in this file (`wait_tag`,
-/// `hb_hold`, phase A's stall bound) multiplied its millisecond budget by the
-/// wrong constant, so a nominal 20 s budget was actually enforced as ~200 ms
-/// of real time on aarch64 — 100x short. `phase_b`'s sequencing alone
-/// (`B_CLIENT_DELAY` + `B_IMPOSTOR_DELAY` + `B_SERVER_HOLD` = 650 ms of
-/// deliberate `sys::sleep`s before the client can even post its verdict)
-/// exceeds that shrunk budget outright, which is why `wait_tag(TAG_CLIENT_GOT,
-/// ..)` — the first blocking wait phase B takes after the sweep — timed out
-/// deterministically (5/5 hand runs) and every later `wait_tag` in
-/// the same phase passed: by the time those ran, the mailbox already held the
-/// answer (`mbox_get` is checked before blocking), so their own shrunk budget
-/// never mattered. **Not a lost cross-hart wake** — `tools/gate/ci_check.sh`'s
-/// `aarch64_ipctest_row` comment and this project's own standing lesson ["a
-/// tick count is a per-board number"] both already said so; this was the one
-/// place in this binary that still baked one in as if it were a global
-/// constant, on top of a userspace-facing `sys::uptime()` this project has
-/// documented, elsewhere, as ISA- and board-specific for exactly this reason.
+/// RISC-V CLINT `mtime` is fixed at 10 MHz. aarch64 `CNTVCT_EL0` ticks at
+/// `CNTFRQ_EL0`, read at boot — 1 GHz on this QEMU build. A hardcoded
+/// `10_000` made every `WAIT_MS` deadline about 100x short there.
 ///
-/// Falls back to the RISC-V constant only if the vDSO page is absent or
-/// unpublished (`hz == 0`) — should not happen past boot on either ISA today,
-/// kept only to avoid a divide-by-zero.
+/// If the vDSO page is missing or unpublished (`hz == 0`), use the RISC-V
+/// constant so the division is not by zero.
 fn ticks_per_ms() -> isize {
     let hz = sys::vdso_timebase_hz();
     if hz == 0 { 10_000 } else { (hz / 1000) as isize }
 }
 
-/// Parent side: wait up to `ms` for a tagged verdict. Returns `None` on
-/// timeout.
+/// Wait up to `ms` for a tagged verdict. `None` on timeout.
 ///
-/// The mailbox is read BEFORE accepting: phase A's server loop may already
-/// have filed the verdict, and an accept with no post coming blocks.
+/// Read the mailbox before accepting. Phase A's loop may already have filed
+/// the verdict, and an accept with nothing pending blocks.
 ///
-/// The `ms` bound comes from the heartbeat child. `pump()` blocks until some
-/// task calls this TID, and the heartbeat calls every `HB_PERIOD_MS`, so the
-/// deadline is read within about one period of passing even when the awaited
-/// child died without posting. If the heartbeat child itself is gone, the
-/// bound falls back to the QEMU scenario's 180 s ceiling ("no verdict
-/// printed").
+/// The bound depends on the heartbeat. `pump()` blocks until some task calls
+/// this TID, and the heartbeat calls every `HB_PERIOD_MS`, so the deadline
+/// is checked within about one period even if the child died without
+/// posting. If the heartbeat is gone too, the QEMU scenario's 180 s ceiling
+/// is what ends the run.
 ///
-/// The deadline is read from `uptime()` rather than accumulated from the
-/// `sleep()` argument. Under load this kernel's timer jitter reaches whole
-/// seconds (`[JITTER] timer_isr max_ns 2003100000`), so counting nominal
-/// milliseconds turns a 5 s budget into an unpredictable wall-clock wait —
-/// which is how a starved child gets misreported as a dead one.
+/// The deadline comes from `uptime()`, not from adding up `sleep()`
+/// arguments. Timer jitter under load reaches whole seconds
+/// (`[JITTER] timer_isr max_ns 2003100000`), so nominal milliseconds are not
+/// wall time. That is how a starved child gets reported dead.
 fn wait_tag(tag: u8, ms: u32) -> Option<u32> {
     let deadline = sys::uptime() + ms as isize * ticks_per_ms();
     loop {
@@ -570,48 +483,37 @@ fn wait_tag(tag: u8, ms: u32) -> Option<u32> {
     }
 }
 
-// ── fork(), and the register state it does not give the child ──────────────
+// `fork_child_entry` enters the child through `sret_to_user`
+// (`crates/core/sched/src/process.rs:412`). That restores `pc`, `sp` and
+// `satp` and zeroes `a0`..`a7`. Nothing copies `ra`, `gp`, `tp`, `t0`-`t6`
+// or `s0`-`s11`, so the child resumes with whatever the kernel task left
+// in those registers.
 //
-// **KERNEL DEFECT, found by this probe.** `fork_child_entry` enters the child
-// through `sret_to_user` (`crates/core/sched/src/process.rs:412`), which restores
-// only `pc`, `sp` and `satp` and explicitly zeroes `a0`..`a7`. Nothing copies
-// the parent's `ra`, `gp`, `tp`, `t0`-`t6` or `s0`-`s11`: the child resumes
-// user code with whatever those registers held in the *kernel* task that ran
-// `fork_child_entry`.
+// A callee-saved value is corrupt in the child. Passing the client index as
+// an argument made all eight children print `child=0`: the counter lived in
+// an s-register. `ra` is garbage, so the child must not return from the
+// function that called `fork` — that jump would land in the kernel. The
+// child path below ends in a diverging call.
 //
-// Two consequences, both observed:
-//   * Any value the compiler kept in a callee-saved register is corrupt in
-//     the child. The first version of this file passed each client its index
-//     as a function argument; all eight children printed `child=0`, because
-//     the loop counter lived in an s-register.
-//   * `ra` is garbage, so **the child cannot return from the function that
-//     called `fork`** — it would jump to a kernel address. The child path
-//     below therefore ends in a diverging call and never returns.
-//
-// It is also a kernel-to-ring-3 information leak: whatever the kernel left in
-// s0-s11 is readable from U-mode.
+// Whatever the kernel left in `s0`-`s11` is readable from U-mode.
 //
 // [`fork_reg_canary`] asserts this directly and **is expected to fail until
-// the kernel copies the parent's registers**. It is left red on purpose; the
-// scaffolding below is what lets the *other* phases still run, and it is
-// scaffolding, not a silenced assertion — the defect keeps its own failing
-// check.
+// the kernel copies the parent's registers**. The clobber list below lets
+// the other phases run. It is a workaround, and this check stays red.
 
 /// Value planted in `s11` across the fork ecall by [`fork_reg_canary`].
 const FORK_CANARY: u64 = 0x5AFE_C0DE;
 /// `SYS_FOREIGN_FORK`, issued as raw asm because the canary has to survive in
-/// a specific register across the `ecall`, which a normal wrapper cannot
-/// express. The call is the foreign-ABI family's: only a thread that
-/// registered a trap entry may ask, which [`fork_gate`] is for.
+/// a specific register across the `ecall`, which a wrapper cannot express. Only a thread that registered a
+/// trap entry may issue it ([`fork_gate`]).
 ///
-/// This program forks because its children are copies of it that share its
-/// statics and inherit its endpoint grants (`endpoint_inherit_at_fork`); a
-/// native process is otherwise created by `SYS_SPAWN_EX` alone. Moving these
-/// phases to spawned children needs the endpoints they reach declared in the
-/// topology, which is the rewrite this program is waiting for.
+/// Fork, rather than `SYS_SPAWN_EX`, because the children are copies of this
+/// image: they share its statics and inherit its endpoint grants
+/// (`endpoint_inherit_at_fork`). Spawned children would need those endpoints
+/// declared in the topology.
 
-/// Roles a forked child can take. Passed through **memory**, never through a
-/// register or an argument — see the note above.
+/// Role a forked child takes. Passed through memory, never a register or an
+/// argument: the child does not receive the parent's registers.
 const ROLE_A_CLIENT: u32 = 1;
 const ROLE_B_SERVER: u32 = 2;
 const ROLE_B_CLIENT: u32 = 3;
@@ -631,20 +533,18 @@ const ROLE_P_CLIENT: u32 = 16;
 
 static mut ROLE: u32 = 0;
 static mut ROLE_ARG: u32 = 0;
-/// `s11` as the CHILD sees it after the fork ecall.
+/// Child's view of `s11` after the fork ecall.
 static mut FORK_S11: u64 = 0;
-/// `s11` as the PARENT sees it after the same ecall. Separate static: both
-/// sides run the same code, and a single slot would only ever hold whichever
-/// of the two wrote last — which for a COW fork is neither, since the write
-/// lands in each task's own copy of the page.
+/// Parent's view of `s11` after the same ecall. Both sides run this code.
+/// One static would keep whichever write landed last, and a COW fork puts
+/// that write in each task's own copy of the page.
 static mut FORK_S11_PARENT: u64 = 0;
 
-/// Fork, and run `role` in the child. Returns the child TID to the parent;
-/// **never returns in the child**.
+/// Fork and run `role` in the child. Returns the child TID to the parent.
+/// Does not return in the child.
 ///
-/// `role` and `arg` are written to statics *before* the ecall and re-read
-/// from statics afterwards. Reading the parameters back would read registers
-/// the child never received.
+/// `role` and `arg` are stored before the ecall and read back from those
+/// statics. The parameters themselves sit in registers the child never got.
 fn spawn(role: u32, arg: u32) -> isize {
     unsafe {
         ROLE = role;
@@ -661,41 +561,33 @@ fn spawn(role: u32, arg: u32) -> isize {
             lateout("a0") pid,
             out("a1") _,
             // `inout` on an explicit register: the canary is materialised in
-            // s11 before the ecall and read back after it. In the child that
-            // read returns whatever the kernel left there — which is the
+            // s11 before the ecall and read back after. In the child that read is
+            // whatever the kernel left there — which is the
             // measurement `fork_reg_canary` reports.
             inout("s11") FORK_CANARY => observed,
-            // ── USERSPACE MITIGATION FOR A KERNEL DEFECT — DELETE WHEN FIXED
+            // Clobbering the callee-saved registers makes the compiler spill
+            // them before the ecall and reload after. The stack is inherited
+            // (same `sp`, COW page), so the child gets usable values.
             //
-            // Declaring every callee-saved register clobbered forces the
-            // compiler to spill them to the stack before the ecall and reload
-            // them after. The stack IS inherited correctly (same `sp`, COW
-            // copy of the page), so the child comes back with usable values.
+            // Without the clobbers the child dies on its first memory access.
+            // The compiler hoisted a static's address into `s10` and emitted
+            // `sd s11,24(s10)` after the ecall. In the child `s10` was the
+            // kernel leftover `0x80605000`, the store hit `0x80605018`, and
+            // the kernel printed `[PAGE FAULT] Killing user task`.
             //
-            // Without this the child does not survive its first memory
-            // access. Measured, not guessed: the compiler hoisted the address
-            // of a static into `s10` before the ecall and emitted
-            // `sd s11,24(s10)` after it; in the child `s10` held the kernel's
-            // leftover `0x80605000`, the store went to `0x80605018`, and the
-            // kernel answered `[PAGE FAULT] Killing user task`. Any forked
-            // child is one hoisted base register away from that.
-            //
-            // This is NOT the fix and must not be read as one. The fix is for
-            // `sret_to_user`'s fork path to copy the parent's register file;
+            // Copying the parent's registers in `sret_to_user` is the fix.
             // `fork_reg_canary` stays red until it does. This list only buys
-            // the other phases the chance to run at all — a probe whose every
-            // child is killed before its first instruction measures nothing.
-            // `sp`, `gp` and `tp` cannot be listed (rustc reserves them);
-            // `gp` is safe here only because the image defines no
-            // `__global_pointer$` (no linker script, no `--relax-gp`), so
-            // nothing is gp-relative.
+            // the other phases a chance to run. A child killed before its
+            // first instruction measures nothing.
+            // `sp`, `gp` and `tp` cannot be listed (rustc reserves them).
+            // `gp` is safe only because the image has no `__global_pointer$`
+            // (no linker script, no `--relax-gp`), so nothing is gp-relative.
             out("ra") _,
             out("t0") _, out("t1") _, out("t2") _, out("t3") _,
             out("t4") _, out("t5") _, out("t6") _,
-            // `s0`/`s1` cannot be listed either (LLVM reserves them), which is
-            // why the child's first act is a PC-relative call into
-            // `child_main` rather than a store through a base register that
-            // might have been materialised before the ecall.
+            // `s0`/`s1` cannot be listed either (LLVM reserves them). The
+            // child's first act is a PC-relative call into `child_main`, not
+            // a store through a base register filled in before the ecall.
             out("s2") _, out("s3") _, out("s4") _,
             out("s5") _, out("s6") _, out("s7") _, out("s8") _,
             out("s9") _, out("s10") _,
@@ -704,18 +596,14 @@ fn spawn(role: u32, arg: u32) -> isize {
             lateout("a7") _,
             options(nostack),
         );
-        // aarch64 twin (phase 6 prep). **No aarch64 kernel exec/fork path
-        // exists yet** — this compiles for forward parity only; the defect
-        // this mitigates is documented against the RISC-V `sret_to_user`
-        // fork path above and has no aarch64 counterpart to measure until
-        // that path exists. `x20` stands in for `s11`, the same role: a
-        // callee-saved register the compiler must spill/reload around the
-        // trap rather than assume survives it — NOT `x19`, which LLVM
-        // reserves internally on this target and refuses as an `asm!`
-        // operand (`error: invalid register 'x19'`, measured). `x29` (frame
-        // pointer) and `x18` (platform register) are excluded too, like
-        // RISC-V's `s0`/`s1`/`sp`/`gp`/`tp` — reserved by rustc/LLVM here,
-        // not listable.
+        // aarch64 twin. No kernel exec/fork path exists on aarch64 yet, so
+        // this only has to compile. The defect above is the RISC-V
+        // `sret_to_user` path; there is nothing to measure here until an
+        // aarch64 path exists. `x20` stands in for `s11`: callee-saved, so
+        // the compiler spills it around the trap. Not `x19` — LLVM reserves
+        // it and rejects it as an `asm!` operand. `x29` (frame pointer) and
+        // `x18` (platform register) are reserved too, same as RISC-V
+        // `s0`/`s1`/`sp`/`gp`/`tp`.
         #[cfg(target_arch = "aarch64")]
         core::arch::asm!(
             "blr {entry}",
@@ -734,12 +622,11 @@ fn spawn(role: u32, arg: u32) -> isize {
             lateout("x8") _,
             options(nostack),
         );
-        // x86_64 twin. `r13` stands in for `s11` (`r12` is the link into the
-        // vDSO entry): a callee-saved register the
-        // compiler may not assume survives the trap. `rbx` and `rbp` cannot be
-        // listed (LLVM reserves them), like RISC-V's `s0`/`s1`. Every other
-        // general register is declared clobbered for the same reason as above;
-        // `syscall` itself writes rcx and r11.
+        // x86_64 twin. `r13` stands in for `s11` (`r12` is the vDSO link):
+        // callee-saved, so the compiler must not assume it survives the trap.
+        // `rbx` and `rbp` cannot be listed (LLVM reserves them), like RISC-V
+        // `s0`/`s1`. The other general registers are clobbered for the same
+        // reason; `syscall` itself writes rcx and r11.
         #[cfg(target_arch = "x86_64")]
         core::arch::asm!(
             "lea r12, [rip + 2f]",
@@ -756,32 +643,31 @@ fn spawn(role: u32, arg: u32) -> isize {
         );
     }
     if pid == 0 {
-        // CHILD. Only `pc`, `sp` and `a0` are ours.
+        // Child. Only `pc`, `sp` and `a0` survived.
         //
-        // `observed` is handed on as an ARGUMENT rather than stored here: an
-        // argument travels in `a0`, and the call is a PC-relative `auipc`
-        // +`jalr`, so neither depends on a register the child never received.
-        // Storing it here instead compiled to `sd s11,24(s10)` with `s10`
-        // materialised *before* the ecall — and that store killed the child.
+        // Pass `observed` as an argument. Do not store it here. The argument
+        // rides in `a0`, and the call is PC-relative (`auipc`+`jalr`), so
+        // neither needs a register the child never got. A store here compiled
+        // to `sd s11,24(s10)` with `s10` filled in before the ecall, and that
+        // store killed the child.
         child_main(observed);
     }
     unsafe { FORK_S11_PARENT = observed };
     pid
 }
 
-/// Child entry. Diverges — the child must never return through `ra`, which
-/// holds whatever the kernel left in it.
+/// Child entry. Diverges: `ra` holds whatever the kernel left there, so the
+/// child must not return through it.
 ///
-/// Every static read below is addressed with a `auipc` computed *inside* this
-/// function, i.e. after the fork, so no base register predates the ecall.
+/// Static reads below use an `auipc` computed after the fork, so no base
+/// register predates the ecall.
 fn child_main(observed_s11: u64) -> ! {
     unsafe { FORK_S11 = observed_s11 };
     let role = unsafe { ROLE };
     let arg = unsafe { ROLE_ARG };
-    // Announce before doing anything else. A child that dies between `fork`
-    // and its first useful instruction is otherwise indistinguishable from a
-    // child that was never scheduled, and this kernel does not always print a
-    // fault when it kills one. `ROLE_D_EXIT` is excluded because phase D
+    // Log before any other work. A child that dies between `fork` and its
+    // first useful instruction looks like one that was never scheduled, and
+    // a kill does not always print a fault. Skip `ROLE_D_EXIT`: phase D
     // spawns ninety of them.
     if role != ROLE_D_EXIT {
         let mut l = Line::new();
@@ -816,21 +702,19 @@ fn child_main(observed_s11: u64) -> ! {
     }
 }
 
-/// Does `fork()` hand the child the parent's callee-saved registers?
+/// Does `fork()` give the child the parent's callee-saved registers?
 ///
-/// Expected RED until `sret_to_user`'s fork path copies them. Asserting it
-/// separately is what keeps the workaround above from hiding the defect: the
-/// other phases route their parameters through memory and pass, this one
-/// tests the register file itself and fails.
+/// Stays red until `sret_to_user`'s fork path copies them. The other phases
+/// pass parameters through memory. This one checks the register file, so the
+/// clobber workaround cannot hide the defect.
 fn fork_reg_canary() {
     let pid = spawn(ROLE_CANARY, 0);
     if pid < 0 {
-        expect_err(b"0/fork for canary (unexpected failure)", pid);
+        expect_pos(b"0/fork for canary", pid);
         return;
     }
-    // The parent's own registers are trivially intact; assert it anyway, so a
-    // failure here separates "fork corrupts the CALLER" from "fork does not
-    // populate the CHILD".
+    // The parent's registers should be intact. Check anyway, so a failure
+    // here means the caller was corrupted, distinct from an empty child.
     expect_true(
         b"0/fork preserves the parent's s11",
         unsafe { FORK_S11_PARENT } == FORK_CANARY,
@@ -843,68 +727,50 @@ fn fork_reg_canary() {
     }
 }
 
-// ── Phase A: fast-IPC round trip, N clients × M iterations ─────────────────
+// No delay between accept and reply. `SYS_IPC_FAST_CALL` allocates the
+// slot, wakes the server, then blocks the caller. A server that answers
+// inside that window on another hart wakes a task that is not blocked yet.
+// The wake is lost and the client sleeps forever. A `sleep()` between
+// accept and reply hides that race.
 //
-// Shape taken verbatim from the scenario written at the end of
-// `tests/host/sched-wake-tests/src/lib.rs` by the lane that closed the
-// `wake_pending` half of K-C10. The parent is the SERVER; N forked children
-// are the CLIENTS.
+// Needs `-smp >= 2`. On one hart the interleaving cannot happen. Ring 3
+// cannot read the hart count (`sys_taskinfo` is 0, `SYS_PLATFORM_INFO` is
+// a stub). The log says so, and `tools/gate/ci_check.sh` passes `-smp 4`.
 //
-// **There is NO delay between ACCEPT and REPLY, on purpose.** That is the
-// whole point: `SYS_IPC_FAST_CALL` allocates the slot, wakes the server, and
-// only *then* blocks the caller. A server that answers inside that window on
-// another hart has its client wake land on a task that is not yet
-// blocked, the wake is lost, and the client sleeps forever. A `sleep()`
-// between accept and reply makes the client always reach `task_block` first
-// and hides the bug — a test that hides the bug it exists to find is worse
-// than no test.
-//
-// **This needs `-smp >= 2`.** On one hart the interleaving cannot occur and
-// this phase proves nothing. Ring 3 has no way to read the hart count — there
-// is no syscall for it (`sys_taskinfo` is `0`, `SYS_PLATFORM_INFO` is a stub)
-// — so the requirement is stated in the log and enforced by the `-smp 4` on
-// the QEMU command line in `tools/gate/ci_check.sh`. Naming the gap is the honest
-// option; asserting something ring 3 cannot observe is not.
-//
-// The server reads the request now (`SYS_IPC_ACCEPT` delivers the caller
-// TID and the four words), but this phase does not depend on it: it replies
-// `REPLY_MAGIC + slot_idx`, and each client asserts the word it collects lies
-// in the reply range and is **not** its own request word. That still catches
-// IPC-2 exactly — a client collecting its own question as the answer —
-// because every request word is unique per (child, iteration). A child's
-// final verdict rides the same accept path as a mailbox post; the server
-// files it and does not count it as served.
+// The server does see the request (`SYS_IPC_ACCEPT` delivers the caller
+// TID and the four words). This phase does not depend on that. It replies
+// `REPLY_MAGIC + slot_idx`. Each client checks the word is in the reply
+// range and is not its own request. That catches a client collecting its
+// own question: every request word is unique per child and iteration. A
+// child's final verdict shares the accept path and is filed, not counted.
 
-/// Clients forked for the race. The scenario asks for N ≥ 8.
+/// Clients in the race. The scenario wants at least 8.
 const RT_CHILDREN: u32 = 8;
-/// Calls per client. The scenario asks for M ≥ 200.
+/// Calls per client. The scenario wants at least 200.
 const RT_ITERS: u32 = 200;
-/// Progress cadence, in iterations. Outside any measured batch (nothing is
-/// timed here) and rare enough that the ~160 us cost of a UART write cannot
-/// dominate. Its only job is to make a hang read as "wedged at seq=137".
+/// Progress cadence, in iterations. Nothing here is timed. Rare enough that
+/// a ~160 us UART write does not dominate. A hang should read as
+/// "wedged at seq=137".
 const RT_PROGRESS: u32 = 32;
-/// Server progress cadence. Printed between a reply and the next accept —
-/// never between accept and reply, which would widen exactly the window the
-/// phase is trying to close on.
+/// Server progress cadence. Printed between a reply and the next accept,
+/// never between accept and reply. That gap is the window this phase closes.
 const RT_SRV_PROGRESS: u32 = 256;
 
 const REQ_MAGIC: u64 = 0x0011_0000;
 const REPLY_MAGIC: u64 = 0x0022_0000;
-/// Request words are `REQ_MAGIC + idx * RT_STRIDE + k`, so no two clients and
-/// no two iterations ever share one. `RT_ITERS` must stay below this.
+/// `REQ_MAGIC + idx * RT_STRIDE + k`, so no client or iteration shares a
+/// word. `RT_ITERS` stays below this.
 const RT_STRIDE: u64 = 1024;
 
-/// A refused `fast_ipc_call` that took at least this many CLINT ticks was
-/// almost certainly blocked and then woken with nothing to collect (the
-/// spurious-wake signature); a faster one is an immediate rejection. QEMU
-/// virt's mtime runs at 10 MHz, so this is ~100 us. **Heuristic**, and
-/// labelled as such in the output: `a0` carries the reply word and the error
-/// code in the same register, so ring 3 has no way to tell the two apart
-/// exactly.
+/// A refused call that lasted at least this many `uptime` ticks was probably
+/// blocked, then woken with nothing to collect. A faster refusal is
+/// immediate. On a 10 MHz clock this is ~100 us; aarch64's timebase is not
+/// 10 MHz, so the split is a heuristic. `a0` carries the reply and the error
+/// in the same register, and ring 3 cannot tell them apart exactly.
 const RT_SPURIOUS_TICKS: isize = 1000;
 
-/// Pack a client's four counters into one mailbox word. `RT_ITERS` is 200, so
-/// every field fits in a byte.
+/// Four counters in one mailbox word. `RT_ITERS` is 200, so each field fits
+/// in a byte.
 fn pack4(a: u32, b: u32, c: u32, d: u32) -> u32 {
     (a & 0xFF) | ((b & 0xFF) << 8) | ((c & 0xFF) << 16) | ((d & 0xFF) << 24)
 }
@@ -930,7 +796,7 @@ fn phase_a_client(idx: u32) -> ! {
             Some(w) => {
                 if w == seq {
                     // IPC-2: the slot still held the request when the client
-                    // collected. This is the defect the phase exists for.
+                    // collected. That is the race this phase looks for.
                     echoed = echoed.saturating_add(1);
                 } else if w >= REPLY_MAGIC && w < REPLY_MAGIC + sys::ipc::HANDLE_LOG_SLOTS as u64 {
                     ok = ok.saturating_add(1);
@@ -961,8 +827,8 @@ fn phase_a_client(idx: u32) -> ! {
     sys::exit(0);
 }
 
-/// Phase A's progress check: `true` once `served` has not moved for `stall`
-/// ticks. Reads the clock only when called.
+/// `true` once `served` has sat still for `stall` ticks. The clock is read
+/// only here, so the caller decides how often.
 fn a_stalled(served: u32, seen_served: &mut u32, seen_at: &mut isize, stall: isize) -> bool {
     let now = sys::uptime();
     if served != *seen_served {
@@ -977,14 +843,14 @@ fn phase_a_race() {
     sys::println(b"[IPCTEST] A: fast-IPC race loop (needs -smp >= 2)");
     let me = self_tid();
     if me <= 0 {
-        expect_err(b"A/getpid", me);
+        expect_pos(b"A/getpid", me);
         return;
     }
 
     let mut forked = 0u32;
     while forked < RT_CHILDREN {
-        // Index goes through `ROLE_ARG`, i.e. through memory. Passed as an
-        // argument it arrived as 0 in every child — see the fork note above.
+        // Index goes through `ROLE_ARG` (memory). As an argument it arrived
+        // as 0 in every child: the counter lived in a register `fork` drops.
         let p = spawn(ROLE_A_CLIENT, forked);
         if p < 0 {
             break;
@@ -996,28 +862,23 @@ fn phase_a_race() {
         return;
     }
 
-    // Server loop. Tight on purpose — see the header. A `fast_ipc_call` from a
-    // client is a protocol call (answered `REPLY_MAGIC + slot`, counted); a
-    // child's verdict rides the same path as a mailbox post and is filed, not
-    // counted.
+    // Tight loop. A client call is answered `REPLY_MAGIC + slot` and counted.
+    // A verdict is a mailbox post: filed, not counted.
     let total = forked.saturating_mul(RT_ITERS);
     let mut served = 0u32;
     let mut accept_fail = 0u32;
     let mut reply_fail = 0u32;
-    // Progress deadline: `WAIT_MS` with no call served ends the loop, so a
-    // client that died mid-run costs FAIL lines instead of a hang. Read only
-    // when a mailbox post (a verdict, or the heartbeat at least once per
-    // `HB_PERIOD_MS`) or a failed accept arrives, never per served call: the
-    // loop is tight on purpose.
+    // `WAIT_MS` with nothing served ends the loop, so a dead client is FAIL
+    // lines, not a hang. The clock is read on a mailbox post (verdict or
+    // heartbeat) or a failed accept, not on every served call.
     let stall = WAIT_MS as isize * ticks_per_ms();
     let mut seen_served = 0u32;
     let mut seen_at = sys::uptime();
     let mut stalled = false;
-    // Each answer rides the trap of the next accept (`fast_ipc_reply_accept`,
-    // §C): `owed` holds the reply for the request just taken until
-    // the next turn sends it. A refused reply accepted nothing, so a plain
-    // accept follows it. The last reply has no accept after it and goes out
-    // alone below the loop.
+    // Each answer goes out on the next accept's trap (`fast_ipc_reply_accept`).
+    // `owed` holds the reply until that turn. A refused reply accepted
+    // nothing, so a plain accept follows. The last reply has no accept after
+    // it and is sent below the loop.
     let mut owed: Option<(u64, [u64; sys::ipc::WORDS])> = None;
     let mut combined = 0u32;
     while served < total {
@@ -1037,8 +898,7 @@ fn phase_a_race() {
         match next {
             Some(req) => {
                 if file_if_mailbox(req.words[0], req.words[1]) {
-                    // A child's verdict or the heartbeat. Unblock it on the
-                    // next turn, do not count it.
+                    // Verdict or heartbeat. Unblock it on the next turn. Do not count it.
                     owed = Some((req.handle, [0, 0, 0, 0]));
                     if a_stalled(served, &mut seen_served, &mut seen_at, stall) {
                         stalled = true;
@@ -1046,10 +906,9 @@ fn phase_a_race() {
                     }
                     continue;
                 }
-                // The handle carries a generation tag; the index is decoded
-                // ONLY to compose the magic word the client validates.
-                // Replying with the index instead of the handle would reopen
-                // the ABA.
+                // The handle carries a generation. The index is used only to build
+                // the magic word the client checks. Replying with the index
+                // instead of the handle would reopen the ABA.
                 owed = Some((req.handle, [REPLY_MAGIC + req.slot as u64, 0, 0, 0]));
                 served = served.saturating_add(1);
                 if served % RT_SRV_PROGRESS == 0 {
@@ -1059,8 +918,8 @@ fn phase_a_race() {
                 }
             }
             None => {
-                // A woken-with-nothing-pending accept. Bounded so the server
-                // cannot spin forever if every client has died.
+                // Woken with nothing pending. Bound it, or a dead client spins
+                // the server forever.
                 accept_fail = accept_fail.saturating_add(1);
                 if accept_fail > total {
                     break;
@@ -1118,35 +977,29 @@ fn phase_a_race() {
     l.flush();
 }
 
-// ── Phase B: server impersonation ───────────────────────────────────────────
-
 const GOOD2: u64 = 0x0033_0001;
 const POISON: u64 = 0x0044_0BAD;
 const REQ2: u64 = 0x0055_0002;
 
-/// Milliseconds. The impostor must sweep while the exchange is live: after
-/// the client has called and the server has claimed the slot, but before the
-/// server answers.
+/// Milliseconds. The impostor sweeps while the exchange is live: the client
+/// has called, the server holds the slot, the server has not answered yet.
 const B_CLIENT_DELAY: u64 = 50;
 const B_IMPOSTOR_DELAY: u64 = 200;
 const B_SERVER_HOLD: u64 = 400;
 
-/// Endpoint capabilities root holds before it creates any: its row's. Set
-/// before the first fork.
+/// Endpoint capabilities root holds before it creates any: its row's.
+/// Written before the first fork.
 static mut ROW_EP_COUNT: u32 = 0;
 
-/// How many endpoint pool indexes this task holds a capability on.
 fn count_endpoints() -> u32 {
     (0..64u32).filter(|&i| sys::cap_lookup(sys::ty::ENDPOINT.raw(), i) > 0).count() as u32
 }
 
-/// The endpoint pool index of the endpoint this server created, found by its
-/// own handle, set before it forks a client (the static-before-fork mechanism
-/// `PARENT_TID` uses), so the client can name the grant it inherits.
+/// Pool index of the endpoint this server created, found from its handle.
+/// Written before the client is forked, same as `PARENT_TID`, so the child
+/// can name the grant it inherits.
 static mut OWN_EP_INDEX: u32 = u32::MAX;
 
-/// Find the pool index `ep` (this task's own endpoint) names: the one index
-/// whose lookup answers with exactly that handle.
 fn note_own_endpoint(ep: isize) {
     if ep <= 0 { return; }
     for i in 0..64u32 {
@@ -1157,29 +1010,24 @@ fn note_own_endpoint(ep: isize) {
     }
 }
 
-/// The handle of the endpoint capability the fork grant
-/// (`endpoint_inherit_at_fork`) gave this client on its parent's endpoint,
-/// looked up by that endpoint's index.
+/// Handle of the endpoint the fork grant (`endpoint_inherit_at_fork`) gave
+/// this client on its parent's endpoint, looked up by that endpoint's index.
 ///
-/// It used to be computed as `(slot 0, generation 1)`: the first grant into
-/// an empty table. Since NATFORK a native fork child's table is not
-/// empty when that grant lands: it holds its inherited descriptors at the
-/// parent's handles and its row's capabilities, so the grant takes some
-/// other free slot, and the handle has to be asked for.
+/// The child's table is not empty when the grant lands. Inherited
+/// descriptors sit at the parent's handles, plus the row's capabilities, so
+/// the grant takes some other free slot. The handle has to be looked up.
 fn inherited_endpoint_handle() -> u32 {
     let i = unsafe { OWN_EP_INDEX };
     let h = sys::cap_lookup(sys::ty::ENDPOINT.raw(), i);
     if h > 0 { h as u32 } else { 0 }
 }
 
-/// The endpoint pool index of root's mailbox endpoint, set in `_start`
-/// before the first fork (the static-before-fork mechanism `PARENT_TID`
-/// uses), so every direct child can find the grant it inherits.
+/// Pool index of root's mailbox endpoint. Set in `_start` before the first
+/// fork, so every direct child can find the grant it inherits.
 static mut ROOT_EP_INDEX: u32 = u32::MAX;
 
-/// This task's capability on root's mailbox endpoint, 0 if it holds none
-/// (a grandchild: the fork grant gives a child its own parent's endpoints
-/// only).
+/// This task's capability on root's mailbox endpoint, or 0. A grandchild
+/// has none: the fork grant covers the parent's endpoints only.
 fn root_endpoint_handle() -> u32 {
     let i = unsafe { ROOT_EP_INDEX };
     if i == u32::MAX { return 0; }
@@ -1193,51 +1041,41 @@ fn phase_b_server() -> ! {
     l.s(b"[IPCTEST] B: server tid=").i(me);
     l.flush();
 
-    // The fork grant mints a capability to an endpoint the
-    // PARENT itself owns (`owner_tid == parent_tid`), so this server must
-    // create and own the endpoint, and the client must be forked from THIS
-    // task — not from the root, which would make client and server
-    // siblings, a relation the grant does not cover. Both happen here,
-    // before the client can exist at all.
+    // The fork grant mints a capability only for an endpoint the parent
+    // itself owns (`owner_tid == parent_tid`). This server creates the
+    // endpoint, and the client is forked from this task. Forking both from
+    // root would make them siblings, which the grant does not cover. Both
+    // happen before the client exists.
     let ep = sys::ipc::create_endpoint();
     note_own_endpoint(answer(&ep, |e| e.raw() as isize));
     if ep.is_err() {
         post(TAG_S2_RC, 3);
         sys::exit(0);
     }
-    // `me` rides along as `arg` (the same static-before-fork mechanism
-    // `PARENT_TID` uses): the client is root's GRANDCHILD, so `PARENT_TID` in
-    // its own memory still names root, not this task, and the
-    // CALL-direction check refuses a raw-TID call to anything but the
-    // caller's real parent. The client posts its two mailbox verdicts to
-    // `me` instead of root (`post_to`), and `relay_one` below passes each one
-    // on.
+    // `me` goes along as `arg`, stored before the fork, same as `PARENT_TID`.
+    // The client is root's grandchild, so `PARENT_TID` in its memory still
+    // names root. It posts to `me`, and `relay_one` forwards each post.
     let cp = spawn(ROLE_B_CLIENT, me as u32);
-    // Announced only now — after the client exists — because `phase_b`'s
-    // impostor-sweep window is timed from this post. Announcing any earlier
-    // would let the sweep start before there is anything to sweep around.
+    // Announce only after the client exists. The impostor window is timed
+    // from this post. Earlier, the sweep would start with nothing to sweep.
     post(TAG_S2_TID, me as u32);
     if cp < 0 {
         post(TAG_S2_RC, 4);
         sys::exit(0);
     }
 
-    // **No relay before this accept.** `relay_one`'s own reply is a full
-    // round trip through `post` — it blocks until ROOT pumps it, and root
-    // does not pump between `TAG_S2_TID` and the impostor sweep (it sleeps,
-    // then sweeps). A relay here would leave THIS task parked mid-round-trip
-    // for that whole window, unable to call `fast_ipc_accept()`, so REQ2
-    // would still be sitting `Pending` — not `Accepted` and held — when the
-    // sweep runs, and every `fast_ipc_reply` in it would be refused by the
-    // "never accepted" state gate instead of the ownership gate the sweep
-    // exists to exercise. Still green, proving something weaker. So this
-    // accept is entered exactly where the pre-gap-2 code entered it, and the
-    // client (see `phase_b_client`) does not send ANYTHING here — its three
-    // verdicts are all deferred to after the real reply below, when root is
-    // already in `wait_tag`'s own pump loop and can take the round trip.
+    // No relay before this accept. `relay_one` blocks in `post` until root
+    // pumps, and root does not pump between `TAG_S2_TID` and the sweep (it
+    // sleeps, then sweeps). A relay here would park this task for that whole
+    // window, so it would never reach `fast_ipc_accept`. REQ2 would still be
+    // Pending, not Accepted, and every impostor reply would fail the
+    // "never accepted" check instead of the ownership check. The result
+    // would still be green, and it would prove less. The client sends
+    // nothing until after the real reply, when root is in `wait_tag`'s pump
+    // and can take the round trip.
     match sys::ipc::accept().map(|r| r.handle) {
         Some(handle) => {
-            // Hold the claimed slot open so the impostor gets a real window.
+            // Hold the slot so the impostor has a real window.
             sys::sleep(B_SERVER_HOLD);
             let rc = reply_word(handle, [GOOD2, 0, 0, 0]);
             post(TAG_S2_RC, if rc == 0 { 0 } else { 1 });
@@ -1245,9 +1083,8 @@ fn phase_b_server() -> ! {
         None => post(TAG_S2_RC, 2),
     }
 
-    // The client's three verdicts (tightness probe, real-exchange result,
-    // ancestor-call probe — see `phase_b_client`), all posted only now, in
-    // that order, and all relayed on to root the same way.
+    // The client's three verdicts (tightness, the exchange, the ancestor
+    // call), posted only now, in that order. Each is relayed to root.
     relay_one();
     relay_one();
     relay_one();
@@ -1261,45 +1098,28 @@ fn phase_b_client(_immediate_parent: u32) -> ! {
     l.flush();
     sys::sleep(B_CLIENT_DELAY);
 
-    // Tightness probe: this task holds exactly one endpoint
-    // capability more than its row gives (`ROW_EP_COUNT`, what root holds
-    // before it creates anything): the grant on its parent's own endpoint. A
-    // second one would mean the fork grant minted more than the single
-    // relation it is supposed to — the failure shape of the design reverted
-    // earlier, which inherited by capability CLASS instead of by
-    // ownership. (It probed slot 1 for emptiness once: a native fork
-    // child now holds its row's capabilities and its inherited descriptors,
-    // so slot 1 is no longer necessarily free.)
+    // Tightness: this task should hold exactly one endpoint more than its
+    // row (`ROW_EP_COUNT`, what root held before creating any). That one is
+    // the grant on its parent's endpoint. A second one means the fork grant
+    // minted more than that relation.
     //
-    // Measured now, but NOT posted
-    // yet. Every post below is a full round trip through `phase_b_server`'s
-    // `relay_one` (see there for why), and `phase_b_server` cannot service
-    // one of those until AFTER it has entered `fast_ipc_accept()` for the
-    // real exchange below — posting here, before that, would park this
-    // client mid-round-trip and leave the server unable to accept REQ2 in
-    // time for the impostor sweep to find it held.
+    // Measured now, posted later. Every post is a round trip through
+    // `phase_b_server`'s `relay_one`, and the server cannot service one
+    // until it has entered `fast_ipc_accept` for the exchange below. Posting
+    // here would park this client, and the sweep would not find REQ2 held.
     let leaked = count_endpoints() != unsafe { ROW_EP_COUNT } + 1;
 
-    // This task is `phase_b_server`'s own child, so it
-    // reaches the endpoint through the fork-inherited capability instead of
-    // a guessed TID.
+    // This task is `phase_b_server`'s child, so the call uses the
+    // fork-inherited capability.
     let got = call_ep(inherited_endpoint_handle(), [REQ2, 0, 0, 0]);
 
-    // The three verdicts, posted only now — after the real exchange above
-    // has been accepted, held, and answered. To `phase_b_server`, not root:
-    // this task is root's grandchild and holds only its own parent's
-    // endpoint, so the server relays each one on to root (`relay_one`,
-    // called three times, order-agnostic: it relays whatever it next accepts
-    // under that message's own tag).
-    //
-    // **Send order here does not matter — see `phase_b`'s wait order for the
-    // interaction that does.** There is a pre-existing, documented,
-    // under-investigation aarch64 cross-hart wake gap
-    // (`tools/gate/ci_check.sh`'s `aarch64_ipctest_row`, tolerated as exactly one
-    // failure named `B/client reported at all`). This relay adds two more
-    // round trips where there used to be none, giving that gap more
-    // surface. Reordering these three posts did NOT change which check it
-    // lands on — root's WAIT order is what did; see `phase_b`.
+    // Verdicts go out only after the exchange has been accepted, held, and
+    // answered. They go to `phase_b_server`, not root: this task is a
+    // grandchild and holds only its parent's endpoint. The server relays
+    // each one. Order among these three posts does not matter. Root's wait
+    // order does: an aarch64 cross-hart wake gap (tolerated as the single
+    // failure `B/client reported at all`) lands on the first blocking accept
+    // that a call still in flight has to wake. See `phase_b`.
     post_to_ep(inherited_endpoint_handle(), TAG_CLIENT_TIGHT, if leaked { 1 } else { 0 });
     post_to_ep(inherited_endpoint_handle(),
         TAG_CLIENT_GOT,
@@ -1309,15 +1129,11 @@ fn phase_b_client(_immediate_parent: u32) -> ! {
         },
     );
 
-    // Gap 2, the CALL direction — the probe, not the plumbing
-    // above. Root serves an endpoint and is ALIVE, running a generic accept
-    // loop that answers any delivered call. A fast call is addressed by an
-    // endpoint capability only (the raw-TID call is retired),
-    // and the fork grant gives a child its own parent's endpoints and
-    // nothing wider: this grandchild must hold no capability on root's
-    // endpoint. With one (a fork grant by class, or one inherited past a
-    // hop) the lookup answers a handle, the call is accepted, and the
-    // verdict is 1.
+    // Root is alive and accepts whatever it is handed. A fast call names an
+    // endpoint capability, and the fork grant gives a child its parent's
+    // endpoints only. This grandchild must hold nothing on root's endpoint.
+    // If it does, the lookup returns a handle, the call is accepted, and
+    // the verdict is 1.
     let ancestor_accepted = {
         let h = root_endpoint_handle();
         h != 0 && call_ep(h, [0xDEAD_BEEFu64, 0, 0, 0]).is_some()
@@ -1333,28 +1149,25 @@ fn phase_b_client(_immediate_parent: u32) -> ! {
 fn phase_b() {
     sys::println(b"[IPCTEST] B: server impersonation");
 
-    // Hold the heartbeat's call BEFORE the server exists (the
-    // client is now forked from INSIDE `phase_b_server`, not spawned by
-    // this task after a wait, so this task no longer controls when the
-    // client starts counting down its own `B_CLIENT_DELAY`). `hb_hold`'s own
-    // bound is up to four heartbeat periods (2 s); taking it first keeps it
-    // from running concurrently with the server/client/sweep margins below
-    // (50 ms / 200 ms / 400 ms), all timed from the server's own start. A
-    // hold that ate into those margins could push the sweep past the
-    // legitimate reply — every impostor answer refused on an already-freed
-    // slot, green, and proving nothing.
+    // Hold the heartbeat before the server exists. The client is forked
+    // inside `phase_b_server`, so this task no longer chooses when
+    // `B_CLIENT_DELAY` starts. `hb_hold` can take four heartbeat periods
+    // (2 s). Taking it first keeps it off the 50 / 200 / 400 ms margins,
+    // which are timed from the server's start. A hold that ate into those
+    // margins could push the sweep past the legitimate reply: every impostor
+    // answer refused on a freed slot, green, and it would prove nothing.
     let held = hb_hold();
     expect_true(b"B/heartbeat call held for the sweep", held.is_some(), 0);
     let held_slot = held.as_ref().map(|r| r.slot as usize);
 
     let sp = spawn(ROLE_B_SERVER, 0);
     if sp < 0 {
-        expect_err(b"B/fork-server (unexpected failure)", sp);
+        expect_pos(b"B/fork-server", sp);
         return;
     }
-    // The server posts only after it has created its endpoint AND forked
-    // the client — the "both parties exist, sweep window starts now" signal
-    // this task used to get by spawning the client itself.
+    // The server posts only after it has created its endpoint and forked
+    // the client. That post is the signal that both sides exist and the
+    // sweep window has started.
     match wait_tag(TAG_S2_TID, WAIT_MS) {
         Some(_) => {}
         None => {
@@ -1363,53 +1176,48 @@ fn phase_b() {
         }
     }
 
-    // Impostor half. This task is neither the server nor the client of the
-    // exchange now in flight; every one of these must be refused.
+    // This task is neither server nor client of the exchange in flight.
+    // Every reply below must be refused.
     sys::sleep(B_IMPOSTOR_DELAY);
     let mut accepted = 0u32;
     let mut not_fail_fast = 0u32;
     let mut slot = 0usize;
     while slot < sys::ipc::HANDLE_LOG_SLOTS {
-        // Raw indices = generation 0. They are still well-formed handles, so
-        // this sweep still exercises the ownership gate — and now the
-        // generation gate too, as soon as a slot has been recycled.
-        // The held heartbeat call is this task's own exchange, not an
-        // impostor target.
+        // A raw index is generation 0. It is still a well-formed handle, so
+        // the sweep hits the ownership check, and the generation check once
+        // a slot has been recycled. The held heartbeat is this task's own
+        // exchange, not an impostor target.
         if held_slot != Some(slot) {
             if reply_word(slot as u64, [POISON, 0, 0, 0]) >= 0 {
                 accepted = accepted.saturating_add(1);
             }
-            // The combined call must refuse the reply half the
-            // same way and then accept nothing: -3, at once. A kernel that
-            // went on to the accept would block here, with the heartbeat held
-            // so no call on its way but the legitimate server's post: it takes
-            // that post (counted here, and the server's report never arrives)
-            // or holds the phase to the scenario's deadline.
+            // The combined call must refuse the reply the same way and then
+            // accept nothing: -3, at once. A kernel that continued into the
+            // accept would block here. The heartbeat is held, so the only
+            // call that might arrive is the legitimate server's post. Taking
+            // that post counts here and the server's report never arrives.
+            // Otherwise the phase sits until the scenario's deadline.
             if !matches!(sys::ipc::reply_accept(slot as u64, [POISON, 0, 0, 0]), Err(sys::call_error::IpcError::NotHolder)) {
                 not_fail_fast = not_fail_fast.saturating_add(1);
             }
         }
         slot += 1;
     }
-    // Decision.
     expect_eq(b"B/impostor replies refused", accepted as isize, 0);
     expect_eq(b"B/impostor reply+accept refused, nothing accepted", not_fail_fast as isize, 0);
-    // Let the heartbeat go. Its handle is still live: the sweep skipped its
-    // slot.
+    // Release the heartbeat. Its handle is still live: the sweep skipped
+    // that slot.
     if let Some(req) = held {
         expect_eq(b"B/held heartbeat released", reply_word(req.handle, [0, 0, 0, 0]), 0);
     }
 
-    // Actuation. The half this project keeps skipping: a refused return code
-    // is not proof the payload did not land.
+    // A refused return code does not prove the payload stayed out.
     //
-    // **Waited before the tightness probe below, on purpose — see
-    // `phase_b_client`'s ordering note.** Root's sweep does not pump; its
-    // first blocked accept afterward that must be woken by an incoming call
-    // (rather than one already sitting Pending) is the one the pre-existing
-    // aarch64 cross-hart wake gap catches. Waiting GOT first keeps that first
-    // woken accept where the gate already tolerates it failing
-    // (`B/client reported at all`), not on the tightness probe.
+    // Wait for the client's word before the tightness probe. The sweep does
+    // not pump. The first blocked accept after it that an in-flight call
+    // must wake is the one the aarch64 cross-hart wake gap hits. Waiting
+    // for GOT first keeps that accept on `B/client reported at all`, which
+    // the gate already tolerates, rather than on the tightness probe.
     match wait_tag(TAG_CLIENT_GOT, WAIT_MS) {
         Some(w) if w as u64 == GOOD2 => {
             expect_true(b"B/client got the real reply", true, w as isize)
@@ -1421,8 +1229,8 @@ fn phase_b() {
         None => expect_true(b"B/client reported at all", false, -1),
     }
 
-    // Tightness probe: the child's table must hold exactly
-    // the one capability the relation grants, nothing at any other slot.
+    // The child's table must hold exactly the one capability the relation
+    // grants.
     match wait_tag(TAG_CLIENT_TIGHT, WAIT_MS) {
         Some(v) => expect_eq(b"B/fork grant is tight (nothing at an untouched slot)", v as isize, 0),
         None => expect_true(b"B/client reported the tightness probe", false, -1),
@@ -1432,11 +1240,9 @@ fn phase_b() {
         None => expect_true(b"B/legit server reported at all", false, -1),
     }
 
-    // Gap 2, the CALL direction: a raw-TID call from this
-    // grandchild straight to its GRANDPARENT (root) must be refused —
-    // `fast_ipc_tid_dest_for` allows only the caller's own parent. See the
-    // probe in `phase_b_client` for why root, being alive and already
-    // answering everything it accepts, is what makes this discriminate.
+    // A call from this grandchild straight to root must be refused. Root is
+    // alive and answers what it accepts, so an extra capability would show
+    // up as a completed call. See the probe in `phase_b_client`.
     match wait_tag(TAG_CLIENT_ANCESTOR_CALL, WAIT_MS) {
         Some(v) => expect_eq(
             b"B/grandchild's raw-TID call to its grandparent is refused",
@@ -1447,19 +1253,16 @@ fn phase_b() {
     }
 }
 
-// ── Phase G: reply+accept on a stale handle ─────────────────────────────────
-//
 // `SYS_IPC_REPLY_ACCEPT` answers -2 for a stale handle, apart from the -3
-// phase B sees, and accepts nothing either way. An old handle is
-// not enough to reach -2: `fast_ipc_reply` checks state and ownership before
-// the generation, so a handle to a FREED slot is only refused. This task must
-// be serving that slot again under a newer generation. The heartbeat provides
-// exactly that: its calls come one at a time and `alloc_slot` takes the lowest
-// free slot, so with no other exchange in flight two consecutive heartbeat
-// calls land on one slot, the free between them having advanced the
-// generation.
+// phase B sees, and accepts nothing either way. An old handle is not enough
+// to reach -2: `fast_ipc_reply` checks state and ownership before the
+// generation, so a handle to a freed slot is only refused. This task must
+// be serving that slot again under a newer generation. Heartbeat calls come
+// one at a time and `alloc_slot` takes the lowest free slot, so with no
+// other exchange in flight two consecutive calls land on one slot. The free
+// between them advances the generation.
 
-/// Attempts at two consecutive heartbeat calls on one slot.
+/// Tries at getting two consecutive heartbeat calls on one slot.
 const G_TRIES: u32 = 4;
 
 fn phase_g_stale_reply_accept() {
@@ -1477,48 +1280,42 @@ fn phase_g_stale_reply_accept() {
             None => break,
         };
         if second.slot != first.slot {
-            // Another exchange took the lowest free slot in between. Let this
-            // call go and try again.
+            // Another exchange took the lowest free slot. Let this call go
+            // and try again.
             reply_word(second.handle, [0, 0, 0, 0]);
             continue;
         }
-        // `first.handle` names a slot this task serves, accepted, under the
-        // generation of an exchange that is over.
+        // `first.handle` names a slot this task serves, under the generation
+        // of an exchange that is already over.
         let code = match sys::ipc::reply_accept(first.handle, [POISON, 0, 0, 0]) {
             Ok(Some(_)) => 0,
             Ok(None) => -1,
             Err(e) => e.word(),
         };
         expect_eq(b"G/stale handle answers Over, nothing accepted", code, -(sys::Status::Over as isize));
-        // Neither answered nor disturbed: the live exchange's own handle still
-        // delivers. A reply that ignored the generation would have landed
-        // POISON here, and this reply would be refused.
+        // The live exchange's own handle still delivers. A reply that ignored
+        // the generation would have landed POISON, and this reply would fail.
         expect_eq(b"G/live exchange still answers", reply_word(second.handle, [0, 0, 0, 0]), 0);
         return;
     }
     expect_true(b"G/two heartbeat calls on one slot", false, tries as isize);
 }
 
-// ── Phase C: typed shm / port / io_ring ownership ────────────────────────────
-//
-// The stranger sweep reuses the parent's OWN capability handles, read out of
-// these statics. A forked child holds only its inherited descriptors and its
-// row's capabilities, and a parent handle on a runtime object is stale in it
-// (`foreign_fork`), so every handle must fail to resolve there — that is the
-// property, and `CapStale` is the exact answer for a stale handle.
+// The stranger sweep reuses the parent's own capability handles, read from
+// these statics. A forked child holds its inherited descriptors and its
+// row's capabilities. A parent handle on a runtime object is stale there
+// (`foreign_fork`), so each one must fail with `CapStale`.
 
 /// The parent's typed handles, shared with the forked stranger through memory.
-/// `OWNED_SHM` is a region the parent holds and never maps: a mapped
-/// `Cap<Shm>` is a descriptor and a fork child inherits it (as with the POSIX pipe), an unmapped one is a runtime object and stays
-/// stale in the child.
+/// `OWNED_SHM` is held and never mapped. A mapped `Cap<Shm>` is a descriptor
+/// and a fork child inherits it, the way a POSIX pipe is inherited. An
+/// unmapped one is a runtime object and stays stale in the child.
 static mut OWNED_SHM: u32 = 0;
 static mut OWNED_PORT: u32 = 0;
 static mut OWNED_RING: u32 = 0;
 
 const SHM_MAGIC: u64 = 0x0066_1234_5678_9ABC;
 
-/// Full lifecycle inside one task: create, map, write, read back, reject the
-/// double map, release, and confirm the handle is stale afterwards.
 fn phase_c_cycle() {
     sys::println(b"[IPCTEST] C: typed shm map/write/release cycle");
 
@@ -1535,8 +1332,8 @@ fn phase_c_cycle() {
         return;
     }
 
-    // A store fault here kills the task and the run ends with no verdict, so
-    // announce the address first: the log then says which line faulted.
+    // A store fault here kills the task and the run ends with no verdict.
+    // Log the address first, so the log says which line faulted.
     let mut l = Line::new();
     l.s(b"[IPCTEST] C: writing shm va=").i(va);
     l.flush();
@@ -1551,27 +1348,27 @@ fn phase_c_cycle() {
         (read_back & 0xFFFF) as isize,
     );
 
-    // One mapping per (task, region): a second map of a region this task
+    // One mapping per (task, region). A second map of a region this task
     // already maps answers Busy.
     expect_eq(b"C/second shm_map_typed -EBUSY", sys::shm_map_typed(cap), E_EBUSY);
 
-    // Release unmaps this task's mapping, gives back every reference this task
-    // holds on the region (the creation reference and the map's), which frees
-    // it, and DELETES the capability's slot (W3-F5): a copy shared from it
-    // would stay with its holder.
+    // Release unmaps this task, drops every reference it holds (the create
+    // and the map), which frees the region, and deletes the capability
+    // slot. A copy shared from it would stay with its holder.
     expect_eq(b"C/shm_release_typed", sys::shm_release_typed(cap), 0);
 
-    // The slot was deleted, so the same handle now names an empty slot.
+    // The slot is gone, so the same handle now names an empty slot.
     expect_eq(b"C/shm_map_typed after release [stale]", sys::shm_map_typed(cap), E_ECAPSTALE);
 }
 
-/// Map/release cycles of the largest region, more than the shm/MMIO window
-/// holds if a release never gave its addresses back. The window was one cursor
-/// for the whole board that nothing lowered: about 2,000 cycles used it up and
-/// every later shm and MMIO map failed. Every cycle must map at the first
+/// Map/release cycles of a 256 KiB region, more than the shm/MMIO window
+/// holds if a release never returns its addresses. The window was one cursor
+/// for the whole board, and nothing lowered it: about 2,000 cycles used it
+/// up and later shm and MMIO maps failed. Every cycle must map at the first
 /// cycle's address.
 const WINDOW_CYCLES: usize = 2100;
-const WINDOW_REGION_PAGES: u64 = 64;
+const WINDOW_REGION_PAGES: u64 = (window::WINDOW_REGION_BYTES / sys::PAGE_SIZE) as u64;
+const _: () = assert!(WINDOW_REGION_PAGES >= 1);
 
 fn phase_c_window_reuse() {
     sys::println(b"[IPCTEST] C: shm window addresses reused across map/release cycles");
@@ -1600,14 +1397,13 @@ fn phase_c_window_reuse() {
 }
 
 fn phase_c_guesser() -> ! {
-    // The parent's exact handles. This task holds only its descriptors and its
-    // row's capabilities, so each must be stale here.
+    // The parent's exact handles. This task holds only its descriptors and
+    // its row's capabilities, so each one is stale here.
     let (shm, port, ring) = unsafe { (OWNED_SHM, OWNED_PORT, OWNED_RING) };
     let mut shm_hits = 0u32;
     let mut port_hits = 0u32;
     let mut ring_hits = 0u32;
 
-    // shm: map and release attempts.
     if sys::shm_map_typed(shm) != E_ECAPSTALE {
         shm_hits = shm_hits.saturating_add(1);
     }
@@ -1615,7 +1411,6 @@ fn phase_c_guesser() -> ! {
         shm_hits = shm_hits.saturating_add(1);
     }
 
-    // io_ring: submit and destroy attempts.
     if ring_enter_word(ring) != E_ECAPSTALE {
         ring_hits = ring_hits.saturating_add(1);
     }
@@ -1623,10 +1418,9 @@ fn phase_c_guesser() -> ! {
         ring_hits = ring_hits.saturating_add(1);
     }
 
-    // port: poll, bind and destroy attempts, and — last — a blocking wait.
-    // A wrongly resolved wait cap would block on the port with no event
-    // queued and this child would never report, timing out the tag; the
-    // correct `CapStale` returns at once.
+    // Poll, bind, destroy, and last a blocking wait. A wait that resolved
+    // would block on an empty port and this child would never report. The
+    // right `CapStale` returns at once.
     // SAFETY: the parent's word, not zero; this task does not hold it, so it is
     // never closed here.
     let port = core::mem::ManuallyDrop::new(unsafe { sys::Cap::<sys::targets::Port>::from_raw_unchecked(port) });
@@ -1650,19 +1444,18 @@ fn phase_c_guesser() -> ! {
     sys::exit(0);
 }
 
-/// **The ring page in ring 3, and seccomp per entry.**
+/// The ring page, and seccomp per entry.
 ///
-/// The create's out-word is the address of the ring page in this task. The
-/// ring must execute an entry written there and complete it there: a NOP
-/// tagged with a value only this task wrote comes back in the CQE at that
-/// address, so the page is mapped writable, readable, and is the kernel's.
+/// Create's out-word is the ring page's address in this task. The ring must
+/// run an entry written there and complete it there: a NOP tagged with a
+/// value only this task wrote comes back in the CQE at that address. The
+/// page is mapped writable and readable, and it is the kernel's page.
 ///
-/// IPCTEST's seccomp row does not list the `NODE_RECV` op, and this task
-/// holds no socket. A receive submitted through the ring must complete
-/// **refused by the profile**: `Refused` with the refusal flag, while the
-/// submit itself answers 1. `CapPerms` (-201) there would mean the profile
-/// was never asked per entry and only the capability stopped it — Linux's
-/// `io_uring` gap. Canary for the scenario: list `NODE_RECV` in the row's ops,
+/// IPCTEST's seccomp row does not list `NODE_RECV`, and this task holds no
+/// socket. A receive through the ring must complete refused by the profile:
+/// `Refused` with the refusal flag, while the submit itself answers 1.
+/// `CapPerms` (-201) would mean the profile was never asked per entry and
+/// only the capability stopped it. Canary for the scenario: list `NODE_RECV` in the row's ops,
 /// and this line reads -201.
 fn phase_c_ring(ring: &sys::ring::Ring) {
     let va = ring.page() as usize;
@@ -1688,8 +1481,8 @@ fn phase_c_ring(ring: &sys::ring::Ring) {
     expect_eq(b"C/owner recv entry carries CQE_F_REFUSED", flags & 1, 1);
 }
 
-/// The oldest completion as `(tag, result word, flags)`: bit 0 refused, bit 1
-/// queued, bit 2 durable; all zeros when none is there.
+/// Oldest completion as `(tag, result, flags)`. Bit 0 refused, bit 1 queued,
+/// bit 2 durable. All zeros when the queue is empty.
 fn take_cqe(ring: &sys::ring::Ring) -> (u64, isize, isize) {
     match ring.pop() {
         Some(c) => (
@@ -1707,11 +1500,10 @@ fn take_cqe(ring: &sys::ring::Ring) -> (u64, isize, isize) {
 fn phase_c_gates() {
     sys::println(b"[IPCTEST] C: cross-task ownership gates (typed)");
 
-    // Owner half first — without it this passes against a kernel that denies
-    // everybody, which is the same mistake as validating a decision and never
-    // the actuation.
+    // Owner half first. Without it, a kernel that denies everybody still
+    // passes, which only checks the refusal and never the success path.
     let shm = sys::shm_create_typed(1, sys::SHM_RW);
-    // The stranger's target: held, never mapped (see `OWNED_SHM`).
+    // The stranger's target: held, never mapped. See `OWNED_SHM`.
     let unmapped = sys::shm_create_typed(1, sys::SHM_RW);
     let port = sys::port::create();
     let ring = sys::ring::setup();
@@ -1729,11 +1521,10 @@ fn phase_c_gates() {
         OWNED_PORT = port.raw();
         OWNED_RING = ring.cap().raw();
     }
-    // The owner's handles reach their objects: the map returns a VA, the
-    // empty port polls Again, a timer far in the future binds (and its
-    // removal by key finds it), and the ring executes what is written on its
-    // page. Each is an answer that means "resolved, and the object
-    // answered", never the CapStale the stranger gets.
+    // The owner's handles reach their objects. The map returns a VA, the
+    // empty port polls Again, a far-future timer binds and unbind-by-key
+    // finds it, and the ring runs what was written on its page. Each answer
+    // means the object responded. The stranger gets `CapStale`.
     expect_pos(b"C/owner shm_map_typed", sys::shm_map_typed(shm));
     expect_eq(b"C/owner port_poll_typed -EAGAIN", poll_word(&port), E_EAGAIN);
     expect_eq(
@@ -1748,10 +1539,9 @@ fn phase_c_gates() {
     );
     phase_c_ring(&ring);
 
-    // Stranger half.
     let gp = spawn(ROLE_C_GUESSER, 0);
     if gp < 0 {
-        expect_err(b"C/fork-guesser (unexpected failure)", gp);
+        expect_pos(b"C/fork-guesser", gp);
         return;
     }
     match wait_tag(TAG_GUESS_SHM, WAIT_MS) {
@@ -1767,8 +1557,8 @@ fn phase_c_gates() {
         None => expect_true(b"C/guesser reported ring", false, -1),
     }
 
-    // The owner's objects still work after the stranger's sweep, then are
-    // given back: the pools are 16 deep and phase D creates a lot of tasks.
+    // The owner's objects still work after the sweep, then go back. The
+    // pools are 16 deep and phase D creates a lot of tasks.
     expect_eq(b"C/owner port_poll_typed still resolves", poll_word(&port), E_EAGAIN);
     expect_eq(b"C/owner port_destroy_typed", answer(&sys::port::destroy(port.as_ref()), |_| 0), 0);
     expect_eq(b"C/owner shm_release_typed", sys::shm_release_typed(shm), 0);
@@ -1782,31 +1572,23 @@ fn phase_c_gates() {
     );
 }
 
-// Retired untyped IPC numbers (105/503/506/511 and the rest) are pinned by
-// `abitest`, whose audit-mode profile lets a raw probe reach the dispatcher
-// and be recorded. Under IPCTEST's enforcing profile the filter answers `-1`
-// before the dispatcher, so a probe here could not tell a retired number from
-// a reassigned one — the reason that check lives in `abitest`, not here.
+// Retired untyped IPC numbers (105/503/506/511 and the rest) are pinned in
+// `abitest`. Its audit-mode profile lets a raw probe reach the dispatcher.
+// IPCTEST's enforcing profile answers `-1` before the dispatcher, so a probe
+// here cannot tell a retired number from a reassigned one.
 
-// ── Phase D: typed capability past task 64 ──────────────────────────────────
-
-/// How many short-lived tasks to create before the typed-cap probe. TIDs are
-/// monotone from 1 and the kernel has already used a couple of dozen by the
-/// time userspace runs, so this comfortably clears `MAX_TASKS` = 64 with
-/// margin — but the probe reports the TID it actually got rather than
-/// trusting the arithmetic.
+/// Short-lived tasks before the typed-cap probe. TIDs climb from 1 and the
+/// kernel has already used a couple of dozen by the time userspace runs, so
+/// this clears `MAX_TASKS` (64). The probe still reports the TID it got.
 const D_SPAWNS: u32 = 90;
-/// Milliseconds between spawns, after each child is reaped
-/// ([`D_REAP_MS`]).
 const D_SPAWN_GAP: u64 = 2;
-/// How long phase D waits to reap each child. An exit notice is
-/// kept until the parent reaps it, as a Linux zombie, and holds the place of
-/// a task slot while it waits — 90 unreaped children would leave the rest of
-/// this run no fork at all. Reaping does not undo what the phase is for: the
-/// TIDs stay spent (they are never reused).
+/// How long phase D waits to reap each child. An exit notice is kept until
+/// the parent reaps it, like a Linux zombie, and it holds a task slot the
+/// whole time. 90 unreaped children would leave the rest of the run unable
+/// to fork. Reaping does not reuse the TIDs.
 const D_REAP_MS: u32 = 2_000;
-/// The pool can still be momentarily full; a refused fork is retried, not
-/// treated as fatal, up to this many times.
+/// The pool can still be full for a moment. A refused fork is retried, up
+/// to this many times.
 const D_MAX_REFUSALS: u32 = 40;
 
 const D_BIT_PORT_CREATE: u32 = 1;
@@ -1824,10 +1606,9 @@ fn phase_d_probe() -> ! {
 
     if let Ok(cap) = sys::port::create() {
         mask |= D_BIT_PORT_CREATE;
-        // A port with nothing bound has an empty queue, so the typed poll
-        // must report empty (Again) rather than a cap error. Both are
-        // negative; the point of the check is that the cap *resolved* far
-        // enough to reach the queue at all, which a dead cap table cannot do.
+        // Nothing is bound, so the queue is empty and poll must answer Again,
+        // not a cap error. Both are negative. The check is that the cap
+        // resolved far enough to reach the queue. A dead cap table cannot.
         if poll_word(&cap) < 0 {
             mask |= D_BIT_PORT_POLL_EMPTY;
         }
@@ -1843,7 +1624,7 @@ fn phase_d_probe() -> ! {
         if sys::shm_acquire_typed(shm as u32, &mut info) == sys::SHM_INFO_BYTES as isize {
             mask |= D_BIT_SHM_ACQUIRE;
         }
-        // One release gives back the acquire's reference and the create's.
+        // One release drops the acquire's reference and the create's.
         sys::shm_release_typed(shm as u32);
     }
 
@@ -1874,7 +1655,7 @@ fn phase_d() {
 
     let p = spawn(ROLE_D_PROBE, 0);
     if p < 0 {
-        expect_err(b"D/fork-probe (unexpected failure)", p);
+        expect_pos(b"D/fork-probe", p);
         return;
     }
 
@@ -1885,8 +1666,8 @@ fn phase_d() {
             return;
         }
     };
-    // The whole point of the phase. If this fails the phase proved nothing,
-    // so say so with the number instead of reporting a green mask.
+    // If this fails, the phase proved nothing. Report the TID, not a green
+    // mask.
     expect_true(b"D/probe TID > MAX_TASKS(64)", tid > 64, tid as isize);
 
     match wait_tag(TAG_T_MASK, WAIT_MS) {
@@ -1896,69 +1677,56 @@ fn phase_d() {
     let _ = reap_within(p as u32, D_REAP_MS);
 }
 
-// ── Phase E: fast-IPC carries the REQUEST, not just the wake ────────────────
+// Phase B shows an exchange can finish and that an impostor cannot answer
+// it. The server there replies a constant, so it would also pass if the
+// kernel told the server nothing but "someone called". `SYS_IPC_ACCEPT`
+// used to return only the slot after reading `(slot, caller_tid, words)`.
 //
-// Phase B already proves a fast-IPC exchange can complete and that an
-// impostor cannot answer it. It does **not** prove the exchange transports
-// anything: its server replies a constant, so it would pass unchanged on a
-// kernel that told the server nothing but "someone called you". That is
-// exactly what `SYS_IPC_ACCEPT` did until CARRIL 4 — it read
-// `(slot, caller_tid, words)` from `fast_ipc_accept` and returned only the
-// slot, while its own comment claimed the words were written into the
-// server's trap frame by a waker that does not exist.
+// The client builds its request from its own TID. The server answers a
+// value computed from all four request words. The parent knows the client's
+// TID and computes the same function. A server that never saw the request
+// cannot produce that answer, and neither can a delivery of stale or zeroed
+// registers.
 //
-// This phase closes that hole with an echo *transform*: the client derives
-// its request from its own TID, the server answers a value computed from all
-// four request words, and the parent — which knows the client's TID and can
-// compute the same function independently — asserts the answer. A server
-// that never saw the request cannot produce it, and neither can a kernel
-// that delivers stale or zeroed registers.
-//
-// **Three-way diagnosis, on purpose.** `fast_ipc_accept_req` pre-loads a
-// sentinel into `a1` and reports `delivered = false` when the kernel did not
-// write it back. So a red phase E says *which* of three things is true:
-//   * `E/server received the request payload` FAIL → the trap handler in
-//     `kernel/src/main.rs` still calls `syscall_dispatch` (the shim) instead
-//     of `syscall_dispatch_out`, and the kernel-side delivery is inert;
-//   * that check passes but `E/server saw the exact request words` FAILs →
-//     a real delivery bug;
-//   * nothing reports at all → K-C12, the forked child that never runs.
-// Without the sentinel the first two are the same failing assertion, and a
-// report would have to hedge between them.
+// `fast_ipc_accept_req` preloads a sentinel in `a1` and reports
+// `delivered = false` when the kernel did not write it back. A red phase E
+// then says which failure it is:
+//   * `E/server received the request payload` fails: the trap handler in
+//     `kernel/src/main.rs` still calls `syscall_dispatch` instead of
+//     `syscall_dispatch_out`, so the kernel-side delivery is inert;
+//   * that check passes but `E/server saw the exact request words` fails:
+//     the words that arrived are wrong;
+//   * nothing reports: the forked child got a TID and never ran.
+// Without the sentinel the first two are one assertion.
 
-/// Tag in the top bits of request word 0, so a stray word is not mistaken
-/// for a request.
+/// Top bits of request word 0, so a stray word is not taken for a request.
 const E_REQ_TAG: u64 = 0x00E0_0000;
-/// Tag in the top bits of the reply, same reason.
+/// Top bits of the reply, for the same reason.
 const E_REPLY_TAG: u64 = 0x0070_0000;
-/// What the server answers when the kernel did not hand it the payload.
-/// Distinct from every legal reply, so the client's verdict says "undelivered"
-/// rather than "wrong value".
+/// What the server answers when the kernel handed it no payload. It matches
+/// no legal reply, so the client reports "undelivered" instead of a wrong value.
 const E_UNDELIVERED: u64 = 0x0071_0000;
 
 const E_SAW_DELIVERED: u32 = 1;
 const E_SAW_WORDS: u32 = 2;
 const E_SAW_CALLER: u32 = 4;
-/// Set whenever the accept itself succeeded, delivered or not. Without it
-/// `mask == 0` would mean two different things — "the accept returned None"
-/// and "the accept succeeded but the kernel wrote no payload" — and all three
-/// verdict lines below would print `rc=0` for either. `mask == 0` now means
-/// no accept; `mask == 8` means accepted and undelivered.
+/// Set when accept itself succeeded, delivered or not. Without it,
+/// `mask == 0` would mean both "accept returned None" and "accepted, but
+/// the kernel wrote no payload", and the verdict lines would print `rc=0`
+/// for either. `mask == 0` means no accept. `mask == 8` means accepted and
+/// undelivered.
 const E_SAW_ACCEPTED: u32 = 8;
 
-/// The interface of phase E, in the AzOS IDL (L13): one op, three arguments.
-/// `words = 4` because the call travels the register-only fast path: the
-/// header word and the three arguments are the four request registers, and the
-/// reply is the status and the one return. The hand-written packing this
-/// replaces put the tag in word 0 and the transform's inputs in words 0..3.
+/// Phase E's interface: one op, three arguments. `words = 4` because the
+/// call is the register-only fast path. The header and the three arguments
+/// are the four request registers. The reply is the status and one return.
 #[azos_interface(id = 0x4950_4345, level = 1, words = 4)]
 pub trait FastEcho {
     fn echo(&mut self, a: u64, b: u64, c: u64) -> u64;
 }
 
-/// The IDL transport over the fast path: the request registers are the first
-/// four words, the reply registers come back as four words. No capability
-/// rides this transport.
+/// Fast-path transport. The request registers are the first four words, and
+/// the reply comes back as four words. No capability rides along.
 struct FastEp(u32);
 
 impl Transport for FastEp {
@@ -1976,8 +1744,8 @@ impl Transport for FastEp {
     }
 }
 
-/// The arguments a client with TID `tid` sends. A pure function of the TID, so
-/// the parent can reconstruct the request without a second back-channel.
+/// Arguments a client with TID `tid` sends. A pure function of the TID, so
+/// the parent can rebuild the request without another channel.
 fn e_args(tid: u32) -> [u64; 3] {
     let t = tid as u64;
     [
@@ -1987,17 +1755,17 @@ fn e_args(tid: u32) -> [u64; 3] {
     ]
 }
 
-/// The transform the server applies. Depends on **all three** arguments, so a
-/// server that received only the first cannot produce it either.
+/// The server's transform. It uses all three arguments, so a server that
+/// received only the first cannot produce it.
 ///
-/// Masked into 20 bits and tagged: the result travels back in a reply word and
+/// Masked to 20 bits and tagged. The result comes back in a reply word and
 /// then through the 32-bit mailbox.
 fn e_reply(w: &[u64; 3]) -> u64 {
     E_REPLY_TAG | ((w[0] ^ w[1] ^ w[2]) & 0x000F_FFFF)
 }
 
-/// The implementation the phase's server dispatches into: it records what the
-/// kernel delivered, as the verdict bits `TAG_E_SRV_SAW` carries.
+/// What the phase's server dispatches into. It records what the kernel
+/// delivered, in the bits `TAG_E_SRV_SAW` carries.
 struct EchoServer {
     caller_tid: u32,
     mask: u32,
@@ -2005,10 +1773,9 @@ struct EchoServer {
 
 impl FastEcho for EchoServer {
     fn echo(&mut self, a: u64, b: u64, c: u64) -> u64 {
-        // The client embeds its own `getpid()` in `a`; the kernel reports the
-        // caller TID independently. Agreement between the two is what
-        // verifies the TID half of the delivery -- a constant would verify
-        // nothing.
+        // The client puts its own tid in `a`. The kernel reports the caller
+        // tid on its own. The two agreeing is the tid half of delivery. A
+        // constant would prove nothing.
         if (a & 0xFFFF) == (self.caller_tid as u64 & 0xFFFF) {
             self.mask |= E_SAW_CALLER;
         }
@@ -2025,9 +1792,8 @@ fn phase_e_server() -> ! {
     l.s(b"[IPCTEST] E: server tid=").i(me);
     l.flush();
 
-    // Gap 3, same shape as phase B: this task must own the
-    // endpoint and fork the client itself for the inherited capability to
-    // reach it.
+    // Same shape as phase B: this task owns the endpoint and forks the
+    // client, or the inherited capability does not reach it.
     let ep = sys::ipc::create_endpoint();
     note_own_endpoint(answer(&ep, |e| e.raw() as isize));
     if ep.is_err() {
@@ -2035,8 +1801,8 @@ fn phase_e_server() -> ! {
         post(TAG_E_SRV_SAW, 0);
         sys::exit(0);
     }
-    // `me` as `arg`, same reason as `phase_b_server`: the client is root's
-    // grandchild and cannot post to root directly any more.
+    // `me` as `arg`, same as `phase_b_server`. The client is root's
+    // grandchild and cannot post to root directly.
     let cp = spawn(ROLE_E_CLIENT, me as u32);
     post(TAG_E_SRV_TID, me as u32);
     if cp < 0 {
@@ -2044,15 +1810,15 @@ fn phase_e_server() -> ! {
         sys::exit(0);
     }
 
-    // Relay 1: the client's `TAG_E_CLI_TID` announcement, posted before its
-    // real call — see `phase_b_server`'s `relay_one` for the shape.
+    // The client's `TAG_E_CLI_TID`, posted before its real call. See
+    // `relay_one` in `phase_b_server` for why this relay cannot wait.
     relay_one();
 
     match sys::ipc::accept() {
         Some(req) => {
             let mut mask = E_SAW_ACCEPTED;
             // Undelivered: the registers hold nothing to decode. Refuse in the
-            // interface's own terms; the client sees `Malformed`.
+            // interface's own terms. The client sees `Malformed`.
             let mut reply = [IdlError::Malformed.status(), 0, 0, 0];
             if req.delivered {
                 mask |= E_SAW_DELIVERED;
@@ -2075,15 +1841,15 @@ fn phase_e_server() -> ! {
 
             reply_word(req.handle, reply);
         }
-        // No accept: nothing was claimed, so there is nothing to reply to and
-        // no slot is leaked here. The client, however, is still blocked on
-        // its own slot until its bounded retry gives up — which is why this
-        // phase runs before A rather than sharing tasks with it.
+        // No accept: nothing was claimed, so there is nothing to reply to
+        // and no slot is leaked. The client stays blocked on its own slot
+        // until its bounded retry gives up, which is why this phase runs
+        // before A and does not share tasks with it.
         None => post(TAG_E_SRV_SAW, 0),
     }
 
-    // Relay 2: the client's post-exchange `TAG_E_CLI_GOT` verdict, sent only
-    // after the real call above has already been answered.
+    // The client's `TAG_E_CLI_GOT`, sent only after the call above was
+    // answered.
     relay_one();
 
     sys::exit(0);
@@ -2091,22 +1857,20 @@ fn phase_e_server() -> ! {
 
 fn phase_e_client(_immediate_parent: u32) -> ! {
     let me = self_tid() as u32;
-    // To `phase_e_server`, not root: this task is root's grandchild and
-    // holds only its parent's endpoint; the server relays this on to root.
+    // To `phase_e_server`, not root. This task is a grandchild and holds
+    // only its parent's endpoint. The server relays the post.
     post_to_ep(inherited_endpoint_handle(), TAG_E_CLI_TID, me);
-    // This task is `phase_e_server`'s own child (see
-    // `phase_b_client`'s `inherited_endpoint_handle` for why the handle is
-    // deterministic).
+    // This task is `phase_e_server`'s child. See `inherited_endpoint_handle`
+    // for why the handle is looked up.
     let [a, b, c] = e_args(me);
     let got = FastEchoClient::new(FastEp(inherited_endpoint_handle())).echo(a, b, c);
     post_to_ep(inherited_endpoint_handle(),
         TAG_E_CLI_GOT,
         match got {
             Ok(w) => w as u32,
-            // The call itself failed: no answer at all.
+            // The call itself failed. No answer at all.
             Err(IdlError::Transport(_)) => u32::MAX,
-            // Answered, but the server refused the request (it was not
-            // delivered): the "undelivered" verdict.
+            // Answered, but the server refused: the request was not delivered.
             Err(_) => E_UNDELIVERED as u32,
         },
     );
@@ -2118,11 +1882,11 @@ fn phase_e() {
 
     let sp = spawn(ROLE_E_SERVER, 0);
     if sp < 0 {
-        expect_err(b"E/fork-server (unexpected failure)", sp);
+        expect_pos(b"E/fork-server", sp);
         return;
     }
-    // The server forks the client itself (see phase B), so
-    // this only waits for the server's own announcement now.
+    // The server forks the client itself (see phase B). This only waits
+    // for the server's own announcement.
     match wait_tag(TAG_E_SRV_TID, WAIT_MS) {
         Some(_) => {}
         None => {
@@ -2133,7 +1897,7 @@ fn phase_e() {
     let ctid = match wait_tag(TAG_E_CLI_TID, WAIT_MS) {
         Some(t) => t,
         None => {
-            // K-C12 territory: the child got a positive TID and never ran.
+            // The child got a positive TID and never ran.
             expect_true(b"E/client announced its TID", false, -1);
             return;
         }
@@ -2165,9 +1929,9 @@ fn phase_e() {
         None => expect_true(b"E/server reported at all", false, -1),
     }
 
-    // Actuation: the request reaching the server is only half of an RPC. The
-    // parent recomputes the expected answer from the client's TID alone, so
-    // this passes only if the reply is genuinely a function of the request.
+    // The request reaching the server is half of the exchange. The parent
+    // recomputes the answer from the client's TID alone, so this passes only
+    // when the reply is a function of the request.
     let want = e_reply(&e_args(ctid)) as isize;
     match wait_tag(TAG_E_CLI_GOT, WAIT_MS) {
         Some(w) if w as u64 == E_UNDELIVERED => expect_true(
@@ -2180,20 +1944,17 @@ fn phase_e() {
     }
 }
 
-// ── Phase H: one `Cap<Shm>` region, two tasks ───────────────────────────────
-//
-// Same three-task shape as phase E: root forks the server, the server creates
-// an endpoint and forks the client, the client reaches the server through the
-// fork-inherited endpoint capability and posts its verdict through the server
-// (`relay_one`). What travels is a `Cap<Shm>`, MOVED with the call: the MemObj
-// goes to the server (its references, ownership and charge) and the client's
-// mapping is removed with it (D4/L6); phase R shares instead.
+// Same shape as phase E: root forks the server, the server creates an
+// endpoint and forks the client, the client reaches the server through the
+// inherited endpoint and posts through `relay_one`. What moves is a
+// `Cap<Shm>`. The MemObj goes to the server (references, ownership, charge)
+// and the client's mapping goes with it. Phase R shares instead.
 
 /// Word 0 of the client's call, so the server can tell it from a mailbox post.
 const H_REQ_TAG: u64 = 0x0048_0000;
-/// Written by the client at offset 0 before the call; the server must read it.
+/// Client writes this at offset 0 before the call. The server must read it back.
 const H_WORD_CLIENT: u64 = 0x4B45_524E_4F53_4331;
-/// Written by the server at offset 8 before replying.
+/// Server writes this at offset 8 before it replies.
 const H_WORD_SERVER: u64 = 0x4B45_524E_4F53_5331;
 
 // Server verdict bits (`TAG_H_SRV_SAW`).
@@ -2250,7 +2011,7 @@ fn phase_h_server() -> ! {
     } else {
         post(TAG_H_SRV_SAW, 0);
     }
-    // The client's verdict, posted after the exchange above.
+    // The client's verdict. It is posted only after the exchange above.
     relay_one();
     sys::exit(0);
 }
@@ -2273,7 +2034,7 @@ fn phase_h_client(_immediate_parent: u32) -> ! {
                 Some(ep) => match sys::ipc::call_moving(ep, [H_REQ_TAG, 0, 0, 0], moving) {
                     Ok(w) => Some(w[0]),
                     Err((_, back)) => {
-                        // Not moved: the word stays this task's, as the stale row below needs.
+                        // Not moved. The word stays this task's; the stale check below needs it.
                         let _ = back.into_raw();
                         None
                     }
@@ -2286,15 +2047,14 @@ fn phase_h_client(_immediate_parent: u32) -> ! {
             if got == Some(H_REQ_TAG + 1) {
                 mask |= H_CLI_ANSWERED;
             }
-            // A MOVE takes the sender's mapping with it (MemObj, D4/L6): the
-            // kernel no longer records one at `va`, so a word there is no
-            // shm word and no readable one either: refused with Fault (a touch
-            // would fault and kill this task, and the verdict below would never
-            // be posted).
+            // A move takes the sender's mapping with it. The kernel no longer
+            // records one at `va`, so a word there is not an shm word and is
+            // not readable: Fault. A touch would fault and kill this task,
+            // and the verdict below would never be posted.
             if sys::futex_wake_addr(va as usize, 1) == E_EFAULT {
                 mask |= H_CLI_MAPPING_GONE;
             }
-            // Moved, not copied: the handle this task used is gone.
+            // Moved, not copied. The handle this task used is gone.
             if sys::shm_map_typed(cap) == E_ECAPSTALE {
                 mask |= H_CLI_HANDLE_STALE;
             }
@@ -2309,7 +2069,7 @@ fn phase_h() {
 
     let sp = spawn(ROLE_H_SERVER, 0);
     if sp < 0 {
-        expect_err(b"H/fork-server (unexpected failure)", sp);
+        expect_pos(b"H/fork-server", sp);
         return;
     }
     if wait_tag(TAG_H_SRV_TID, WAIT_MS).is_none() {
@@ -2337,35 +2097,31 @@ fn phase_h() {
     }
 }
 
-// ── Phase R: a futex word of a shared region, across address spaces ───────
-//
-// `SYS_FUTEX_WAIT`/`WAKE` key a word of a shm region by (region, offset), so
-// two tasks that map it at different addresses meet on it. A server forks a
-// client; the client creates a region, writes 0 at its first word and SHARES
-// the `Cap<Shm>` with the server in its v2 call (a DUP entry: a MOVE would
-// take the client's mapping with it, phase H). The server maps it, raises
-// the second word and sleeps on the first with a 10 s deadline (and, when it
-// has looked at the word it was woken for, raises a third: a handshake, so the
-// client does not exit before the server has read the word; the server's copy
-// would outlive the client's exit anyway, delete is not revoke). The client
-// waits on the clock until it sees the second word, then 300 ms more (long
-// enough for the server to be asleep in the kernel, short against its
-// deadline), stores 1 and wakes the word: that wake must find exactly one
-// sleeper, and the server must answer woken (0) with the store visible.
+// `SYS_FUTEX_WAIT`/`WAKE` key a shm word by (region, offset), so two tasks
+// that map it at different addresses meet on it. The client creates a
+// region, writes 0 at the first word, and shares the `Cap<Shm>` (DUP: a
+// MOVE would take the client's mapping, which is phase H). The server maps
+// it, raises the second word, and sleeps on the first for 10 s. After it
+// has read the word it was woken for, it raises a third. That handshake
+// keeps the client from exiting before the read. Delete is not revoke, so
+// the server's copy would outlive the exit anyway. The client waits until
+// it sees the second word, then 300 ms more (long enough for the server to
+// be asleep, short of the server's deadline), stores 1, and wakes. The wake
+// must find one sleeper, and the server must return woken (0) with the
+// store visible.
 //
 // Canary (by hand): key the native calls by process (`futex_word` in
 // `vdso_notify.rs` skipping `memobj_resolve_mapped`): the wake finds nobody,
 // the wait ends `-110` after 10 s, and `R/server woken` fails.
 
 const R_REQ_TAG: u64 = 0x0052_0000;
-/// Server verdict bits.
 const R_ACCEPTED: u32 = 1;
 const R_MAPPED: u32 = 2;
 const R_WOKEN: u32 = 4;
 const R_SAW_STORE: u32 = 8;
 const R_WAKER_FOUND_ONE: u32 = 16;
-/// The wait's own return code rides in bits 16.. (biased by 16, so Again
-/// and friends stay positive): printed on failure.
+/// The wait's return code sits in bits 16 and up, biased by 16 so Again and
+/// the other negatives stay positive. Printed when the check fails.
 const R_RC_SHIFT: u32 = 16;
 /// How long the server sleeps on the word: the canary's failure bound.
 const R_WAIT_NS: u64 = 10_000_000_000;
@@ -2398,7 +2154,7 @@ fn phase_r_server() -> ! {
         } else {
             -1
         };
-        // Answer first: the client waits on the clock for the second word, not on us.
+        // Answer first. The client waits on the clock for the second word.
         let mut rep = MsgDesc { version: sys::ipc_msg_abi::MSG_VERSION, n_words: 1, ..MsgDesc::default() };
         rep.words[0] = R_REQ_TAG + 1;
         let _ = sys::ipc::reply_msg(call, &rep);
@@ -2417,8 +2173,8 @@ fn phase_r_server() -> ! {
             if w.load(Ordering::Acquire) == 1 {
                 mask |= R_SAW_STORE;
             }
-            // Done with the region: the client may exit now (its exit leaves
-            // the share this task holds, and this mapping, alone).
+            // Done with the region. The client may exit. Its exit leaves this
+            // task's share, and this mapping, on their own.
             done.store(1, Ordering::Release);
         }
     }
@@ -2456,17 +2212,17 @@ fn phase_r_client() -> ! {
     if let Some(ep) = ep_ref(inherited_endpoint_handle()) {
         let _ = sys::ipc::call_msg(ep, &mut msg);
     }
-    // The capability was SHARED, not moved: this task's mapping stays.
+    // Shared, not moved. This task's mapping stays.
     let deadline = ms_deadline(WAIT_MS);
     while flag.load(Ordering::Acquire) == 0 && sys::uptime() < deadline {
         sys::sleep(2);
     }
     sys::sleep(300);
     w.store(1, Ordering::Release);
-    // The sleeper is on the same word through ANOTHER mapping of the region.
+    // The sleeper is on the same word through another mapping of the region.
     let woke = sys::futex_wake_addr(addr, 1);
-    // Stay until the server has read the word: the handshake keeps the wake
-    // and the read in order, whatever the exit does to the share.
+    // Stay until the server has read the word. The handshake orders the wake
+    // and the read, whatever exit does to the share.
     let deadline = ms_deadline(WAIT_MS);
     while done.load(Ordering::Acquire) == 0 && sys::uptime() < deadline {
         sys::sleep(2);
@@ -2476,7 +2232,7 @@ fn phase_r_client() -> ! {
 
 fn phase_r() {
     sys::println(b"[IPCTEST] R: futex word of a shared region, wait and wake across address spaces");
-    // The ABI, in this task.
+    // Negative checks in this task, before the two-task run.
     let cap = sys::shm_create_typed(1, sys::SHM_RW);
     let va = sys::shm_map_typed(cap as u32);
     expect_pos(b"R/shm map for the ABI checks", va);
@@ -2489,9 +2245,9 @@ fn phase_r() {
         expect_eq(b"R/futex wait times out [ETIMEDOUT]", sys::futex_wait_addr(a, 0, 2_000_000), sys::FUTEX_ETIMEDOUT);
         expect_eq(b"R/futex wake with no sleeper wakes 0", sys::futex_wake_addr(a, 1), 0);
     }
-    // A capability entry born expired (`expiry_ns` at or before the clock) is
-    // refused before the endpoint is resolved or anything moves; a later
-    // deadline is not (the call then fails on the endpoint, which is not held).
+    // A capability entry born expired (`expiry_ns` already past) is refused
+    // before the endpoint is resolved or anything moves. A later deadline is
+    // not. The call then fails on the endpoint, which this task does not hold.
     if cap > 0 {
         let mut m = MsgDesc { version: sys::ipc_msg_abi::MSG_VERSION, n_words: 1, n_caps: 1, ..MsgDesc::default() };
         m.caps[0] = sys::CapDesc { handle: cap as u32, mode: sys::ipc_msg_abi::CAP_MODE_DUP, _pad: 0, rights: 0, expiry_ns: 1 };
@@ -2515,7 +2271,7 @@ fn phase_r() {
         expect_true(b"R/fork the server", false, -1);
         return;
     }
-    // The server's own wait is up to 10 s; its verdict comes after.
+    // The server's wait is up to 10 s. The verdict comes after that.
     match wait_tag(TAG_R, WAIT_MS + 15_000) {
         Some(v) => {
             let m = v & 0xFFFF;
@@ -2533,11 +2289,11 @@ fn phase_r() {
     }
 }
 
-/// Reap the forked child `cp`, polling on the clock: its exit status, or
-/// `None` past `ms`. No spawn gave a handle for it and a task id names nothing
-/// to wait on, so it is waited on through the handle the Linux personality's
-/// `DOMAIN_CHILD_CAP` gives its parent; a build without the op reaps whichever
-/// child ends until `cp` does (this test has one child at a time).
+/// Reap forked child `cp`, polling the clock. Its exit status, or `None`
+/// past `ms`. Fork gave no waitable handle, and a task id names nothing to
+/// wait on, so this uses the handle `DOMAIN_CHILD_CAP` gives the parent.
+/// A build without that op reaps whichever child ends until `cp` does. This
+/// test has one child at a time.
 fn reap_within(cp: u32, ms: u32) -> Option<i32> {
     let dom = u32::try_from(sys::domain_child_cap(cp)).ok().and_then(sys::CapRef::<sys::targets::Domain>::from_raw);
     let deadline = ms_deadline(ms);
@@ -2557,15 +2313,12 @@ fn reap_within(cp: u32, ms: u32) -> Option<i32> {
     st
 }
 
-// ── Phase P: one port, several sources, one wait with a deadline ────────────
-//
-// `SYS_PORT_WAIT` with a deadline, and the io_ring and
-// timer sources of `PORT_BIND`. The server forks the client and
-// relays its verdict to root. The client (the waiter) creates a port and binds
-// a far timer to it; the timer, re-armed 100 ms ahead, must be the next event,
-// not before its deadline. Then a wait with nothing armed must answer 0 at its
-// deadline, an io_ring completion must be an event, and the ring source is
-// removed by its key.
+// `SYS_PORT_WAIT` with a deadline, plus the io_ring and timer sources of
+// `PORT_BIND`. The server forks the client and relays its verdict to root.
+// The client creates a port and binds a far timer. Re-armed 100 ms ahead,
+// that timer must be the next event, and not before its deadline. A wait
+// with nothing armed must answer 0 at its deadline. An io_ring completion
+// must be an event. The ring source is removed by its key.
 //
 // Canary (`--features portwait-timer-canary`, kernel): a timer bind answers 0
 // and arms nothing, and the timer check reads `FAIL  P/the timer source fired`
@@ -2576,9 +2329,8 @@ const TAG_P_CLI: u8 = 30;
 
 const P_KEY_TIMER: u64 = 0x71AE_0002;
 const P_KEY_RING: u64 = 0x2146_0003;
-/// The outer deadline of the kernel-only waits in this phase (the timer's):
-/// a source that never fires ends the wait here, with a FAIL line, never a
-/// hang.
+/// Outer deadline for the waits that only the kernel can end (the timer).
+/// A source that never fires stops here, with a FAIL line, not a hang.
 const P_OUTER_NS: u64 = 5_000_000_000;
 
 const P_CLI_SETUP: u32 = 1;
@@ -2587,8 +2339,7 @@ const P_CLI_TIMEOUT: u32 = 8;
 const P_CLI_RING: u32 = 16;
 const P_CLI_UNBIND: u32 = 32;
 
-/// The relay: owns the endpoint its forked client posts its verdict to and
-/// passes it on to root.
+/// Owns the endpoint its forked client posts to, and relays that post to root.
 fn phase_p_server() -> ! {
     let me = self_tid();
     let ep = sys::ipc::create_endpoint();
@@ -2602,7 +2353,7 @@ fn phase_p_server() -> ! {
     if cp < 0 {
         sys::exit(0);
     }
-    // The client's verdict, posted after its waits.
+    // The client's verdict, posted after its waits finish.
     relay_one();
     sys::exit(0);
 }
@@ -2619,8 +2370,8 @@ fn phase_p_client(_immediate_parent: u32) -> ! {
         if b_timer == 0 {
             mask |= P_CLI_SETUP;
 
-            // 1. The timer, re-armed 100 ms ahead by its key: the next event,
-            //    never before its deadline.
+            // Re-arm the timer 100 ms ahead, by its key. It must be the next
+            // event, and not before its deadline.
             let deadline = sys::vdso_now_ns().saturating_add(100_000_000);
             let b = answer(&sys::port::bind(port.as_ref(), timer(deadline), P_KEY_TIMER), |_| 0);
             let (rc, key, ty) = wait_word(&port, deadline.saturating_add(P_OUTER_NS));
@@ -2636,7 +2387,7 @@ fn phase_p_client(_immediate_parent: u32) -> ! {
                 mask |= P_CLI_TIMER;
             }
 
-            // 2. Nothing armed and nothing sent: 0 at the deadline.
+            // Nothing armed and nothing sent. The wait answers 0 at the deadline.
             let deadline = sys::vdso_now_ns().saturating_add(50_000_000);
             let (rc, _, _) = wait_word(&port, deadline);
             let t3 = sys::vdso_now_ns();
@@ -2648,7 +2399,7 @@ fn phase_p_client(_immediate_parent: u32) -> ! {
                 mask |= P_CLI_TIMEOUT;
             }
 
-            // 3. An io_ring completion, polled (a passed deadline).
+            // An io_ring completion, polled with a deadline already past.
             if let Ok(ring) = sys::ring::setup() {
                 let b = answer(&sys::port::bind(port.as_ref(), sys::port::Source::Ring(ring.cap()), P_KEY_RING), |_| 0);
                 ring.nop(0x9);
@@ -2664,7 +2415,7 @@ fn phase_p_client(_immediate_parent: u32) -> ! {
                     mask |= P_CLI_RING;
                 }
 
-                // 4. Remove the ring by its key; a second remove finds nothing.
+                // Remove the ring by its key. A second remove finds nothing.
                 if sys::port::unbind(port.as_ref(), sys::port::Kind::Ring, P_KEY_RING).is_ok()
                     && sys::port::unbind(port.as_ref(), sys::port::Kind::Ring, P_KEY_RING) == Err(PortError::NoSource)
                 {
@@ -2679,11 +2430,10 @@ fn phase_p_client(_immediate_parent: u32) -> ! {
 
 fn phase_p() {
     sys::println(b"[IPCTEST] P: multi-source port wait (timer, io_ring, deadline)");
-    let sp = spawn(ROLE_P_SERVER, 0);
-    if sp < 0 {
-        expect_err(b"P/fork-server (unexpected failure)", sp);
-        return;
-    }
+    runner::phase_p(|| spawn(ROLE_P_SERVER, 0), report, phase_p_events);
+}
+
+fn phase_p_events() {
     if wait_tag(TAG_P_SRV_TID, WAIT_MS).is_none() {
         expect_true(b"P/server announced its TID", false, -1);
         return;
@@ -2700,11 +2450,9 @@ fn phase_p() {
     }
 }
 
-// ── Entry ───────────────────────────────────────────────────────────────────
-
-/// The trap entry this program registers to be allowed to fork. It is no
-/// foreign runtime: it never resumes into a foreign program, so no trap is
-/// ever reflected here.
+/// Trap entry registered so this program may fork. It is not a foreign
+/// runtime: it never resumes into another program, so no trap is reflected
+/// here.
 extern "C" fn fork_gate() -> ! {
     sys::exit(1)
 }
@@ -2717,9 +2465,9 @@ pub extern "C" fn _start() -> ! {
         sys::exit(1);
     }
 
-    // The parent's TID is the mailbox address every child posts to, and it
-    // must be set before the first `fork()` so a child that starts before the
-    // parent's next instruction still has it.
+    // The parent's TID is where every child posts. Set it before the first
+    // `fork()`, so a child that runs before the parent's next instruction
+    // still has it.
     let me = self_tid();
     if me <= 0 {
         let mut l = Line::new();
@@ -2730,9 +2478,8 @@ pub extern "C" fn _start() -> ! {
     }
     unsafe { PARENT_TID = me as u32 };
     unsafe { ROW_EP_COUNT = count_endpoints() };
-    // Root's mailbox endpoint (the mailbox is addressed by
-    // capability; the raw-TID call is retired). Created before the first
-    // fork, so every direct child inherits a capability to it.
+    // Root's mailbox endpoint. Created before the first fork, so every
+    // direct child inherits a capability to it.
     let root_ep = sys::ipc::create_endpoint();
     let root_ep_word = answer(&root_ep, |e| e.raw() as isize);
     expect_pos(b"0/root endpoint created", root_ep_word);
@@ -2740,14 +2487,14 @@ pub extern "C" fn _start() -> ! {
     unsafe { ROOT_EP_INDEX = OWN_EP_INDEX };
 
 
-    // First child: the heartbeat that bounds every blocking accept below.
+    // The heartbeat, first, so every blocking accept below has a bound.
     let hb = spawn(ROLE_HEARTBEAT, 0);
     expect_pos(b"0/heartbeat child forked", hb);
 
-    // Phase A runs LAST, deliberately. It is expected to hang today (see the
-    // header), and a hang ends the run: anything scheduled after it would
-    // produce no verdict at all. Ordering the cheap, terminating phases first
-    // means a wedged fast-IPC path costs one phase of coverage, not five.
+    // Phase A runs last. A lost wake there hangs the caller, and a hang ends
+    // the run: anything after it would print no verdict. The phases that
+    // finish go first, so a wedged fast-IPC path costs one phase, not the
+    // rest.
     fork_reg_canary();
     phase_b();
     phase_g_stale_reply_accept();
@@ -2762,34 +2509,32 @@ pub extern "C" fn _start() -> ! {
     phase_k_killed_waits();
     phase_a_race();
 
-    let failed = unsafe { FAILURES };
-    let total = unsafe { CHECKS };
+    let failed = RESULTS.failures();
+    let total = RESULTS.checks();
     let mut l = Line::new();
     l.s(b"[IPCTEST] ").i(total as isize).s(b" check(s) run");
     l.flush();
-    if failed == 0 {
+    let status = RESULTS.exit_status();
+    if status == 0 {
         sys::println(b"[IPCTEST] ALL PASSED");
-        sys::exit(0);
     } else {
         let mut l = Line::new();
         l.s(b"[IPCTEST] FAILED: ").i(failed as isize).s(b" check(s)");
         l.flush();
-        sys::exit(1);
     }
+    sys::exit(status);
 }
 
-// ── Phase K: a forced kill ends a task blocked anywhere (plan item 7) ──────
+// Releases (ports, shared memory, fast-IPC slots, sockets, descriptors) run
+// from the exit hook. A forced kill that leaves its target blocked releases
+// nothing. The kill used to wake only `Timer` waits; notify, port, fast-IPC
+// accept, and sleep went back to sleep. Each child below blocks where
+// nothing else will wake it, and must be reaped with the forced stop's exit
+// within `K_REAP_MS`.
 //
-// Every per-client release (ports, shared memory, fast-IPC slots,
-// sockets, descriptors) runs from the exit hook, so a forced kill that leaves
-// its target blocked releases nothing. The kill used to wake only `Timer`
-// waits, and the notify, port, fast-IPC accept and sleep waits went back to
-// sleep. Each child below blocks where nothing will ever wake it and must be
-// reaped with the forced stop's exit within `K_REAP_MS`.
-//
-// One line for the gate rows: `[IPCTEST] killed waits: notify=402653191 ...`
-// (the word of `Stopped { forced: true, reason: TEST }`), -1 for a child the
-// kill never ended.
+// One line for the gate: `[IPCTEST] killed waits: notify=402653191 ...`
+// (the word of `Stopped { forced: true, reason: TEST }`). -1 means the kill
+// never ended that child.
 //
 // Canaries (the unfixed kernel read -1 for the waits it did not wake):
 // `kill-wake-timer-only-canary` -> port=-1 accept=-1;
@@ -2797,14 +2542,14 @@ pub extern "C" fn _start() -> ! {
 
 /// How long a killed child may take to be reaped.
 const K_REAP_MS: u32 = 3_000;
-/// How long the parent lets a child reach its wait before the kill.
+/// How long the parent waits for the child to reach its wait, before the kill.
 const K_SETTLE_MS: u64 = 50;
-/// A child's exit code when its wait returned before the kill: it never
-/// blocked, so its line proves nothing.
+/// Exit code when the wait returned before the kill. The child never
+/// blocked, so that line proves nothing.
 const K_NOT_BLOCKED: i32 = 0x33;
 
 /// Fork a child that runs `block`, force-kill it, and return the status it
-/// is reaped with (-1: still blocked; -2: no fork; -3: the kill refused).
+/// is reaped with. -1 still blocked, -2 no fork, -3 the kill was refused.
 fn k_kill_blocked(block: fn()) -> isize {
     let pid = sys::foreign_fork();
     if pid == 0 {
@@ -2815,7 +2560,7 @@ fn k_kill_blocked(block: fn()) -> isize {
         return -2;
     }
     sys::sleep(K_SETTLE_MS);
-    // A forked child has no handle from its spawn: the parent is given one.
+    // A forked child has no handle from its spawn. The parent is given one.
     let dom = sys::domain_child_cap(pid as u32);
     if dom < 0 || sys::domain_stop(dom as u32, sys::KILL_FORCE, sys::StopReason::TEST, 0) < 0 {
         return -3;

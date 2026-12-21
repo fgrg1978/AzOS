@@ -1,48 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Signature check for an OTA slot.
-//!
-//! The header still carries CRC-32 so an old image boots. The signature is a
-//! sidecar at the volume root (`/KERN_A.SIG`, `/KERN_B.SIG`), the same place
-//! `tools/image/boot.cmd` loads `KERN_A.BIN`. The file is an `RSIG`
-//! (`azos_crypto::sig`). Another algorithm is malformed. The signer id has to
-//! match the embedded `SECURE_BOOT_PUBKEY` even when the math checks out.
-//! A missing file is `BootTrust::Unverified`, and fatal when
-//! `secure_boot_require_signature()` is set (rollback to `last_good`).
-//!
-//! A dev build embeds an all-zero key, which means no trusted key. Sign
-//! images with `tools/sign/sign_ota.py`.
+//! Sidecar `RSIG` of a slot image. CRC-32 stays in the header so an old image still boots.
+//! An all-zero key is no trusted key. A missing file is `Unverified`, and fatal when `REQUIRE_SIG` is set.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use crate::boot_trust::{BootTrust, REQUIRE_SIG};
 use azos_crypto::sha256::Sha256;
 use azos_crypto::sig::{key_array, KEY_LEN, RSIG_FILE_MAX};
 
 /// Public key length in bytes, for the configured algorithm.
 pub const SECURE_BOOT_PUBKEY_LEN: usize = KEY_LEN;
 
-/// Signature files beside the slot binaries, at the volume root.
-///
-/// These go to `fat32_open()`, which does not strip a `/fat` mount prefix.
-/// A `/fat/...` path would look for a directory named `fat`. `boot.cmd`
-/// loads `KERN_A.BIN` the same way. `OTA_SLOT_A_PATH` stays `/fat`-prefixed
-/// because its callers go through the VFS.
+/// Root-relative. `fat32_open` treats a `/fat` prefix as a directory name.
 pub const SECURE_BOOT_SIG_PATH_A: &[u8] = b"/KERN_A.SIG";
 pub const SECURE_BOOT_SIG_PATH_B: &[u8] = b"/KERN_B.SIG";
-/// Recovery signature. Written when the image is flashed, never by OTA.
+/// Recovery signature. Written at flash time, never by OTA.
 pub const SECURE_BOOT_SIG_PATH_R: &[u8] = b"/KERN_R.SIG";
 
-/// Root-relative image paths for `fat32_open()`. The VFS names stay `/fat`-prefixed.
+/// Root-relative image path for `fat32_open`. VFS names stay `/fat`-prefixed.
 pub const SECURE_BOOT_BIN_PATH_A: &[u8] = b"/KERN_A.BIN";
 pub const SECURE_BOOT_BIN_PATH_B: &[u8] = b"/KERN_B.BIN";
 pub const SECURE_BOOT_BIN_PATH_R: &[u8] = b"/KERN_R.BIN";
 
-/// Staging images. Check the signature here, before promotion.
-///
-/// The inactive slot is usually `last_good`. Promoting a bad image first
-/// destroys the rollback target without flipping `active_slot`. On an
-/// enforced build the next failure of the active slot is then a brick.
-/// Same root-relative spelling as the live images. The VFS staging names
-/// (`OTA_SLOT_*_TMP_PATH`) keep the `/fat` prefix.
+/// Staging image checked before promotion so a failed verification preserves the inactive image.
 pub const SECURE_BOOT_TMP_PATH_A: &[u8] = b"/KERN_A.TMP";
 pub const SECURE_BOOT_TMP_PATH_B: &[u8] = b"/KERN_B.TMP";
 
@@ -57,8 +36,7 @@ fn secure_boot_bin_path(slot: u8) -> &'static [u8] {
     }
 }
 
-/// Staging path for `slot`. Recovery has none, so anything but B is A's.
-/// Callers pass `ota_inactive_slot()`, which is A or B.
+/// Staging path for `slot`. Recovery has none, so anything but B is A.
 #[must_use]
 pub fn secure_boot_tmp_path(slot: u8) -> &'static [u8] {
     match slot {
@@ -67,27 +45,21 @@ pub fn secure_boot_tmp_path(slot: u8) -> &'static [u8] {
     }
 }
 
-/// Largest signature file we will read. The `RSIG` plus a little slack for padding.
+/// Largest sidecar we will read: one `RSIG`, plus slack for padding.
 pub const SECURE_BOOT_SIG_FILE_MAX: usize = RSIG_FILE_MAX + 16;
 
-/// Stack buffer for hashing a slot image. The manifest signs `sha256(image)`,
-/// not the bytes, so the image never has to be resident. Same 4 KiB as the
-/// receive path.
+/// Hash chunk. The manifest signs the digest, so the image stays on disk.
 pub const SECURE_BOOT_READ_CHUNK_SIZE: usize = 4096;
 
-// Bytes from `build.rs` (`tools/keys/prod_pub.bin` or `PROD_PUBKEY_PATH`).
-// All zeros means no trusted key, and every signature stays `Unverified`.
+// All zeros: no trusted key, so every signature stays `Unverified`.
 
 include!(concat!(env!("OUT_DIR"), "/secure_boot_pubkey.rs"));
 
-/// Root of the update key set (Kconfig `KEY_ROTATION`). Only this key may
-/// sign a record that changes the set. From `ROOT_PUBKEY_PATH` or
-/// `tools/keys/root_pub.bin`. All zeros means no record is accepted.
+/// Only this key may sign a record that changes the update key set. All zeros: no record is accepted.
 #[cfg(feature = "key-rotation")]
 pub static ROOT_PUBKEY: [u8; SECURE_BOOT_PUBKEY_LEN] = key_array(ROOT_PUBKEY_BYTES);
 
-/// Anchor for native `.az` modules. A different key from the update and
-/// topology keys. All zeros (no module verifies) when `build.rs` embeds none.
+/// Anchor for native `.az` modules, distinct from the update key. All zeros: no module verifies.
 pub static MODULE_PUBKEY: [u8; SECURE_BOOT_PUBKEY_LEN] = key_array(MODULE_PUBKEY_BYTES);
 
 /// Trusted update key. A production link can override the `.secure_boot_pubkey` section.
@@ -96,72 +68,7 @@ pub static MODULE_PUBKEY: [u8; SECURE_BOOT_PUBKEY_LEN] = key_array(MODULE_PUBKEY
 pub static SECURE_BOOT_PUBKEY: [u8; SECURE_BOOT_PUBKEY_LEN] =
     key_array(SECURE_BOOT_PUBKEY_BYTES);
 
-/// 0 warns and still boots. 1 refuses an unsigned image.
-/// `secure-boot-enforced` starts at 1 so a production binary does not ship
-/// with the check off. The setter below can still flip it at runtime.
-#[cfg(not(feature = "secure-boot-enforced"))]
-pub static CFG_SECURE_BOOT_REQUIRE_SIG: AtomicU32 = AtomicU32::new(0);
-#[cfg(feature = "secure-boot-enforced")]
-pub static CFG_SECURE_BOOT_REQUIRE_SIG: AtomicU32 = AtomicU32::new(1);
-
-#[inline]
-pub fn secure_boot_require_signature() -> bool {
-    CFG_SECURE_BOOT_REQUIRE_SIG.load(Ordering::Relaxed) != 0
-}
-
-#[inline]
-pub fn secure_boot_set_require_signature(require: bool) {
-    CFG_SECURE_BOOT_REQUIRE_SIG.store(u32::from(require), Ordering::Relaxed);
-}
-
-/// `secure-boot-enforced` is compiled in.
-///
-/// Not [`secure_boot_require_signature`]. That one reads an atomic any caller
-/// can flip. Install decisions have to match the boot gate in
-/// `kernel/src/boot/ota.rs`, which is fixed at compile time. If install
-/// trusted the runtime flag, an enforced build could stage an image it will
-/// refuse to boot, and a device whose only recovery is physical access is
-/// stuck. The feature lives on this crate, so `azos_recovery` asks here
-/// instead of writing its own `cfg`.
-#[must_use]
-pub const fn secure_boot_enforced_at_compile_time() -> bool {
-    cfg!(feature = "secure-boot-enforced")
-}
-
-/// What `secure_boot_verify_slot` decided.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BootTrust {
-    /// Signature matches the embedded key.
-    Verified,
-    /// No signature file. A dev build still boots, and warns.
-    Unverified,
-    /// A signature was present and did not check out.
-    Failed,
-}
-
-impl BootTrust {
-    // REQ-006
-    #[must_use] 
-    pub fn is_bootable(self) -> bool {
-        match self {
-            BootTrust::Verified   => true,
-            BootTrust::Unverified => !secure_boot_require_signature(),
-            BootTrust::Failed     => false,
-        }
-    }
-
-    #[must_use] 
-    pub fn as_str(self) -> &'static str {
-        match self {
-            BootTrust::Verified   => "verified",
-            BootTrust::Unverified => "unverified",
-            BootTrust::Failed     => "failed",
-        }
-    }
-}
-
-/// Why a slot was not `Verified`. Console text only. Boot policy reads
-/// [`BootTrust`], not this.
+/// Why a slot was not `Verified`. Boot policy reads [`BootTrust`], not this string.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootTrustReason {
     /// Nothing to report.
@@ -176,16 +83,13 @@ pub enum BootTrustReason {
     PubkeyMismatch,
     /// The kernel image could not be read.
     ImageUnreadable,
-    /// On-disk length is not the signed `payload_size`. Checked before the
-    /// signature so a cut or extended file is not reported as a bad signature.
+    /// On-disk length is not the signed `payload_size`, checked before the signature.
     PayloadSizeMismatch,
     /// Signature does not hold over the image.
     SignatureInvalid,
-    /// Signature holds, but the signed version or the set's epoch is below
-    /// a floor. An older image was put back on the volume.
+    /// Signature holds, but the version or epoch is below a floor. An older image was restored.
     BelowFloor,
-    /// The loader's slot does not match the record, or is missing where this
-    /// build requires it. The file that verified may not be the image running.
+    /// The loader omitted the required slot, so the boot gate cannot identify the running image.
     LoaderSlot,
 }
 
@@ -203,7 +107,7 @@ impl BootTrustReason {
                 "image size on disk does not match the signed manifest's payload_size",
             BootTrustReason::SignatureInvalid     => "signature invalid for image contents",
             BootTrustReason::BelowFloor           => "signed version or epoch below the anti-rollback floor",
-            BootTrustReason::LoaderSlot           => "the loader's slot does not match the record",
+            BootTrustReason::LoaderSlot           => "the loader did not report the required boot slot",
         }
     }
 }
@@ -219,8 +123,7 @@ pub fn secure_boot_sig_path(slot: u8) -> &'static [u8] {
     }
 }
 
-/// Read a signature file into `out`. Length, or 0 if it could not be opened.
-/// One `RSIG`, sometimes followed by padding.
+/// Length of the sidecar, or 0 if it could not be opened. Padding may follow the `RSIG`.
 fn read_sig_file(path: &[u8], out: &mut [u8]) -> usize {
     use azos_fs::{
         fat32_mount_volume, fat32_open, fat32_read, fat32_close, open_flags,
@@ -239,12 +142,7 @@ fn read_sig_file(path: &[u8], out: &mut [u8]) -> usize {
     n
 }
 
-/// SHA-256 of the image at `path`, streamed in stack chunks.
-///
-/// A path, not a slot, because the boot gate hashes the live `KERN_*.BIN`
-/// and the receiver hashes the staged `.TMP` before promotion.
-/// `(digest, total_len)`, or `None` when the file could not be read.
-/// The manifest signs the digest, so the image itself stays on disk.
+/// Digest and length of the image at `path`, or `None` if it could not be read. The manifest signs the digest.
 fn hash_image_file(path: &[u8]) -> Option<(azos_crypto::sha256::Digest, u32)> {
     use azos_fs::{
         fat32_mount_volume, fat32_open, fat32_read, fat32_close, open_flags,
@@ -257,7 +155,10 @@ fn hash_image_file(path: &[u8]) -> Option<(azos_crypto::sha256::Digest, u32)> {
     let mut chunk = [0u8; SECURE_BOOT_READ_CHUNK_SIZE];
     let mut total: u32 = 0;
     loop {
-        let n = fat32_read(file, &mut chunk).unwrap_or(0);
+        let Ok(n) = fat32_read(file, &mut chunk) else {
+            let _ = fat32_close(file);
+            return None;
+        };
         if n == 0 {
             break;
         }
@@ -272,6 +173,11 @@ fn hash_image_file(path: &[u8]) -> Option<(azos_crypto::sha256::Digest, u32)> {
     Some((hasher.finalize(), total))
 }
 
+#[cfg(feature = "boot-slots")]
+pub(crate) fn hash_slot_image(slot: u8) -> Option<(azos_crypto::sha256::Digest, u32)> {
+    hash_image_file(secure_boot_bin_path(slot))
+}
+
 /// Signature verdict for `slot`'s kernel image.
 #[must_use]
 pub fn secure_boot_verify_slot(slot: u8) -> BootTrust {
@@ -279,8 +185,7 @@ pub fn secure_boot_verify_slot(slot: u8) -> BootTrust {
 }
 
 // REQ-006
-/// [`secure_boot_verify_slot`] plus the [`BootTrustReason`] for the console.
-/// The checks live in one place, [`secure_boot_verify_image_detailed_ex`].
+/// [`secure_boot_verify_slot`] plus the reason for the console.
 #[must_use]
 pub fn secure_boot_verify_slot_detailed(slot: u8) -> (BootTrust, BootTrustReason) {
     let (t, r, _fw) = secure_boot_verify_image_detailed_ex(
@@ -290,20 +195,20 @@ pub fn secure_boot_verify_slot_detailed(slot: u8) -> (BootTrust, BootTrustReason
     (t, r)
 }
 
-/// [`secure_boot_verify_slot_detailed`], then the anti-rollback floors in `meta`.
-///
-/// Install asks the floors too, but a signed older image copied back onto the
-/// volume never goes through install. A floor miss is `Failed` / `BelowFloor`,
-/// same as a bad signature.
+/// [`secure_boot_verify_slot_detailed`], then the floors in `meta`.
+/// A signed older image copied onto the volume never goes through install.
 #[must_use]
 pub fn secure_boot_verify_slot_floored(
     slot: u8,
     meta: &crate::BootMeta,
 ) -> (BootTrust, BootTrustReason, Option<crate::pure::BootFloorRefusal>) {
-    let (t, r, fw) = secure_boot_verify_image_detailed_ex(
-        secure_boot_bin_path(slot),
-        secure_boot_sig_path(slot),
-    );
+    let (t, r, fw) = verify_signed_image(secure_boot_sig_path(slot), || {
+        #[cfg(feature = "boot-slots")]
+        if let Some(image) = crate::slots::take_boot_set_image(slot) {
+            return Some(image);
+        }
+        hash_image_file(secure_boot_bin_path(slot))
+    });
     if t != BootTrust::Verified {
         return (t, r, None);
     }
@@ -315,11 +220,8 @@ pub fn secure_boot_verify_slot_floored(
     }
 }
 
-/// Staged `KERN_{A,B}.TMP` against the sidecar its promoted form would use.
-///
-/// Called before promotion, so a refusal leaves the live slot binary alone.
-/// The third value is the `fw_version` bound into the manifest, or 0. Use
-/// that for the floor. The wire header's version is whatever the sender typed.
+/// Staged `.TMP` against the sidecar its promoted form would use, before promotion.
+/// The third value is the manifest `fw_version`. The wire header's version is whatever the sender typed.
 #[must_use]
 pub fn secure_boot_verify_staged_detailed(slot: u8) -> (BootTrust, BootTrustReason, u32) {
     secure_boot_verify_image_detailed_ex(
@@ -329,7 +231,6 @@ pub fn secure_boot_verify_staged_detailed(slot: u8) -> (BootTrust, BootTrustReas
 }
 
 /// Signature of `bin_path` under `sig_path`, without the authenticated version.
-/// The boot gate, and slots other than the one being installed.
 #[must_use]
 pub fn secure_boot_verify_image_detailed(
     bin_path: &[u8],
@@ -339,14 +240,19 @@ pub fn secure_boot_verify_image_detailed(
     (t, r)
 }
 
-/// Both paths are root-relative (`fat32_open`, see `SECURE_BOOT_SIG_PATH_*`).
-/// The third value is the manifest's `fw_version`, or 0 unless `Verified`.
-/// Length is measured while hashing and checked against the signed
-/// `payload_size`, so the caller does not pass a size from BOOTMETA.
+/// Both paths are root-relative. The third value is the manifest `fw_version`, or 0 unless `Verified`.
+/// Length is measured while hashing and checked against the signed `payload_size`, not a size from BOOTMETA.
 #[must_use]
 fn secure_boot_verify_image_detailed_ex(
     bin_path: &[u8],
     sig_path: &[u8],
+) -> (BootTrust, BootTrustReason, u32) {
+    verify_signed_image(sig_path, || hash_image_file(bin_path))
+}
+
+fn verify_signed_image(
+    sig_path: &[u8],
+    image: impl FnOnce() -> Option<(azos_crypto::sha256::Digest, u32)>,
 ) -> (BootTrust, BootTrustReason, u32) {
     // All-zero key: nothing to check against.
     if azos_crypto::sig::TrustedKeys::is_empty(&crate::trusted_keys()) {
@@ -359,16 +265,14 @@ fn secure_boot_verify_image_detailed_ex(
         return (BootTrust::Unverified, BootTrustReason::SignatureAbsent, 0);
     }
 
-    verify_sidecar(&sig_buf[..n], bin_path)
+    verify_sidecar(&sig_buf[..n], image)
 }
 
-/// `sig` over the image at `bin_path`. Shared by the boot gate and the install.
-/// Order is shape, signer, length, then the signature (`pure::ota_sidecar_verdict`).
-/// The signer id is compared in constant time (`Rsig::names_key`). A byte-wise
-/// `!=` would leak the trusted key's id, one byte per boot.
-fn verify_sidecar(sig: &[u8], bin_path: &[u8]) -> (BootTrust, BootTrustReason, u32) {
+/// Shape, then signer, then length, then the signature. The signer id is compared in constant time.
+/// A byte-wise compare would leak the trusted key's id.
+fn verify_sidecar(sig: &[u8], image: impl FnOnce() -> Option<(azos_crypto::sha256::Digest, u32)>) -> (BootTrust, BootTrustReason, u32) {
     use crate::pure::{ota_sidecar_verdict, SidecarVerdict};
-    match ota_sidecar_verdict(sig, &crate::trusted_keys(), || hash_image_file(bin_path)) {
+    match ota_sidecar_verdict(sig, &crate::trusted_keys(), image) {
         SidecarVerdict::Verified(fw) => (BootTrust::Verified, BootTrustReason::Verified, fw),
         SidecarVerdict::Malformed => (BootTrust::Failed, BootTrustReason::SignatureMalformed, 0),
         SidecarVerdict::KeyMismatch => (BootTrust::Failed, BootTrustReason::PubkeyMismatch, 0),
@@ -378,30 +282,17 @@ fn verify_sidecar(sig: &[u8], bin_path: &[u8]) -> (BootTrust, BootTrustReason, u
     }
 }
 
-/// Staged `.TMP` against `sig`, the file that arrived with it.
-/// The live sidecar still describes the rollback image until promotion.
-/// Same verdict and version as [`secure_boot_verify_staged_detailed`].
+/// Staged `.TMP` against the `sig` that arrived with it. The live sidecar still describes the rollback image.
 #[must_use]
 pub fn secure_boot_verify_staged_with_sidecar(slot: u8, sig: &[u8]) -> (BootTrust, BootTrustReason, u32) {
     if azos_crypto::sig::TrustedKeys::is_empty(&crate::trusted_keys()) {
         return (BootTrust::Unverified, BootTrustReason::NoTrustedKey, 0);
     }
-    verify_sidecar(sig, secure_boot_tmp_path(slot))
+    verify_sidecar(sig, || hash_image_file(secure_boot_tmp_path(slot)))
 }
 
-/// Verdict for every slot this boot is not running, so a bad one is not selected.
-///
-/// Indexed by `SLOT_A`, `SLOT_B`, `SLOT_R`. `None` for the active slot (the
-/// caller already hashed it) and for every slot when the trusted key is all
-/// zeros. A dev build must not record verdicts a signed build never agreed with.
-///
-/// `ota_boot_validate_pure` uses these to refuse a rollback onto an image
-/// written into the inactive slot. U-Boot still picks the slot from a file
-/// this kernel does not authenticate. That choice belongs to the loader.
-///
-/// Two extra image reads on an enforced boot, after the active slot is already
-/// accepted. `hash_image_file` uses a stack buffer, so there is no shared
-/// scratch before SMP.
+/// Other slots, so a bad one is not selected. `None` for the active slot and when the key is all zeros.
+/// The loader still picks the slot from a file this kernel does not authenticate.
 #[must_use]
 pub fn secure_boot_verify_other_slots(
     active_slot: u8,
@@ -423,37 +314,23 @@ pub fn secure_boot_verify_other_slots(
     out
 }
 
-/// What [`secure_boot_steer_to_recovery`] managed after an enforced boot failed.
-///
-/// Only `Steered` may reset. Anything else halts. Resetting without a
-/// persisted, verified recovery target turns a halt you can read into a reset
-/// loop, and the flash takes a write every cycle.
+/// What a steer to recovery managed. Only `Steered` may reset. Anything else halts, or a reset loops and wears the
+/// flash.
 #[cfg(feature = "boot-slots")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecoverySteer {
-    /// BOOTMETA read back as slot R. Reset. `boot.cmd` loads `KERN_R.BIN`.
+    /// BOOTMETA read back as slot R. The loader then loads `KERN_R.BIN`.
     Steered,
     /// This boot is already recovery. Pointing R at itself would reset forever.
     AlreadyRecovery,
-    /// Slot R has no signature this build trusts. The next boot would fail
-    /// too, and the log would blame the wrong slot.
+    /// Slot R is not trusted. The next boot would fail too, blamed on the wrong slot.
     RecoveryUnverified(BootTrustReason),
-    /// The write did not read back. The writer returns `()` and only prints
-    /// the failed step, so the readback is the real answer. Resetting on a
-    /// dropped steer boots the same state again.
+    /// The boot selection or its loader projection did not persist.
     SteerDidNotPersist,
 }
 
-/// Point the next boot at the recovery slot. Does not reset.
-///
-/// The caller resets, after the console has drained the explanation. On an
-/// enforced build it is not allowed to keep running.
-///
-/// R is checked by signature, not by `ota_verify_slot`. A CRC says the file
-/// is intact, not that it is ours. The check does not consult `image_size_r`,
-/// so a forged size in BOOTMETA cannot deny recovery.
-///
-/// Same single-hart context as the boot gate. One more streaming hash, nothing concurrent.
+/// Point the next boot at recovery. Does not reset.
+/// R is checked by signature, not CRC or `image_size_r`, so a forged size cannot deny it.
 #[cfg(feature = "boot-slots")]
 #[must_use]
 pub fn secure_boot_steer_to_recovery(active_slot: u8) -> RecoverySteer {
@@ -469,27 +346,14 @@ pub fn secure_boot_steer_to_recovery(active_slot: u8) -> RecoverySteer {
         return RecoverySteer::RecoveryUnverified(reason);
     }
 
-    let mut meta = crate::ota_read_boot_meta();
-    if meta.refused {
-        return if crate::ota_steer_refused_to_recovery() { RecoverySteer::Steered } else { RecoverySteer::SteerDidNotPersist };
+    if crate::slots::persist_recovery_steer() {
+        RecoverySteer::Steered
+    } else {
+        RecoverySteer::SteerDidNotPersist
     }
-    meta.active_slot = crate::SLOT_R;
-    crate::ota_write_boot_meta(&meta);
-
-    // The writes are best-effort. A read-only volume, a full one, or a
-    // filesystem that is not up yet all return success and change nothing.
-    // Read it back. Nothing else touches the volume yet, and a missed write
-    // plus a reset is a loop.
-    if crate::ota_read_boot_meta().active_slot != crate::SLOT_R {
-        return RecoverySteer::SteerDidNotPersist;
-    }
-
-    crate::ota_apply_meta(&meta);
-    RecoverySteer::Steered
 }
 
-/// Signed `fw_version` of the recovery image, when it verifies.
-/// A BOOTMETA repair keeps this as the image's own floor.
+/// Signed `fw_version` of recovery when it verifies, so a BOOTMETA repair can keep that floor.
 #[cfg(feature = "boot-slots")]
 #[must_use]
 pub fn secure_boot_recovery_fw_version() -> Option<u32> {
@@ -514,7 +378,7 @@ pub struct SecureBootInfo {
 pub fn secure_boot_info(slot: u8) -> SecureBootInfo {
     SecureBootInfo {
         trust:   secure_boot_verify_slot(slot),
-        require: secure_boot_require_signature(),
+        require: REQUIRE_SIG,
         pubkey:  SECURE_BOOT_PUBKEY,
     }
 }

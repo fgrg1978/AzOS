@@ -338,11 +338,12 @@ pub const UPDATE_STEP_FIRST: usize = 48;
 /// The names of the update's refusal steps (`update::Refusal::code`), in order
 /// from [`UPDATE_STEP_FIRST`]. Here and not in `update`, because the client of
 /// this interface links none of the update's code and still prints them.
-pub const UPDATE_STEPS: [&str; 19] = [
+pub const UPDATE_STEPS: [&str; 20] = [
     "update truncated", "update format", "update signature", "update reserved field", "update part",
     "update shape", "update platform", "update trial pending", "update epoch floor", "update firmware floor",
     "update slot", "update length", "update kernel too large", "update volume", "update part hash",
     "update not staged", "update extra file", "update kernel signature", "update held by envelope",
+    "update expired",
 ];
 
 /// Why a delta was refused, by `DeltaError::code` minus one.
@@ -355,11 +356,12 @@ pub const DELTA_REASONS: [&str; 8] = [
 pub const FETCH_REASONS: [&str; 6] = ["no source rows", "source rows", "connect", "tls", "http status", "transfer"];
 
 /// Why an index was refused, by `IndexWhy` minus one.
-pub const INDEX_REASONS: [&str; 18] = [
+pub const INDEX_REASONS: [&str; 19] = [
     "index truncated", "index magic", "index format", "index length", "index algorithm", "index signer",
     "index signature", "index text", "index syntax", "index unknown key", "index repeated key", "index value",
     "index missing key", "index too many entries", "index body format", "index older than the stored one",
     "index differs from the stored one at the same serial", "index slot belongs to another signer",
+    "index expired",
 ];
 
 /// Why an upgrade was refused, by `UpgradeWhy` minus one.

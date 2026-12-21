@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Authority` interface the kernel hosts: a ring-3 engine's protocol
-//! frame, answered by the extension that owns it ([`set_handler`]). The base
-//! names no protocol.
+//! A ring-3 protocol frame, answered by the extension installed with [`set_handler`]. The base names no protocol.
 
 use azos_abi::cap::CapPerms;
-use azos_devif::authority::{put_bytes, FRAME_BYTES, PUT_BYTES, PUT_WORDS};
+use azos_devif::authority::{put_bytes, AUTHORITY_PAYLOAD_BYTES, PUT_BYTES, PUT_WORDS};
 use azos_devif::{outcome, Out};
 
 use crate::caller::Caller;
@@ -36,11 +34,11 @@ const SLOTS: usize = 4;
 #[derive(Clone, Copy)]
 struct Stage {
     tid: u32,
-    bytes: [u8; FRAME_BYTES],
+    bytes: [u8; AUTHORITY_PAYLOAD_BYTES],
 }
 
 static STAGES: azos_sync::SpinLock<[Stage; SLOTS]> =
-    azos_sync::SpinLock::new([Stage { tid: 0, bytes: [0; FRAME_BYTES] }; SLOTS]);
+    azos_sync::SpinLock::new([Stage { tid: 0, bytes: [0; AUTHORITY_PAYLOAD_BYTES] }; SLOTS]);
 
 /// A task is exiting: its staged bytes go with it.
 pub fn release(tid: u32) {
@@ -49,12 +47,10 @@ pub fn release(tid: u32) {
     }
 }
 
-/// The `Authority` interface served for one caller.
 pub struct Server(pub Caller);
 
 impl Server {
-    /// `WRITE`, without containment: an e-stop, a degrade and the operator's
-    /// release are what a contained system must still take.
+    /// `WRITE`, and not subject to containment: a contained system must still take an e-stop, a degrade, and the operator's release.
     fn writer(&self) -> Result<(), Out<()>> {
         if self.0.holds(CapPerms::WRITE) {
             Ok(())
@@ -71,7 +67,7 @@ impl azos_devif::Authority for Server {
             return o;
         }
         let off = offset as usize;
-        if off % PUT_BYTES != 0 || off >= FRAME_BYTES {
+        if off % PUT_BYTES != 0 || off >= AUTHORITY_PAYLOAD_BYTES {
             return Out::err(outcome::BAD_ARGUMENT);
         }
         let mut stages = STAGES.lock();
@@ -79,13 +75,13 @@ impl azos_devif::Authority for Server {
             Some(i) => i,
             None => match stages.iter().position(|s| s.tid == 0) {
                 Some(i) => {
-                    stages[i] = Stage { tid: self.0.tid, bytes: [0; FRAME_BYTES] };
+                    stages[i] = Stage { tid: self.0.tid, bytes: [0; AUTHORITY_PAYLOAD_BYTES] };
                     i
                 }
                 None => return Out::err(outcome::NO_RESOURCE),
             },
         };
-        let end = (off + PUT_BYTES).min(FRAME_BYTES);
+        let end = (off + PUT_BYTES).min(AUTHORITY_PAYLOAD_BYTES);
         stages[slot].bytes[off..end].copy_from_slice(&put_bytes(&words)[..end - off]);
         Out::ok(())
     }
@@ -94,11 +90,11 @@ impl azos_devif::Authority for Server {
         if let Err(o) = self.writer() {
             return o;
         }
-        let (Ok(kind), true) = (u8::try_from(kind), len as usize <= FRAME_BYTES) else {
+        let (Ok(kind), true) = (u8::try_from(kind), len as usize <= AUTHORITY_PAYLOAD_BYTES) else {
             return Out::err(outcome::BAD_ARGUMENT);
         };
         let Some(h) = HANDLER.get() else { return Out::err(outcome::UNSUPPORTED) };
-        let mut bytes = [0u8; FRAME_BYTES];
+        let mut bytes = [0u8; AUTHORITY_PAYLOAD_BYTES];
         for s in STAGES.lock().iter_mut().filter(|s| s.tid == self.0.tid) {
             bytes = s.bytes;
             s.tid = 0;
@@ -108,5 +104,4 @@ impl azos_devif::Authority for Server {
     }
 }
 
-/// The row of `Authority` in the kernel's endpoint table.
 pub const ROW: crate::row::Hosted = crate::hosted!(azos_devif::key::AUTHORITY, azos_devif::AuthorityIdl, Server);

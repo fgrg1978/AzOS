@@ -1,78 +1,72 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `why woke [N]`: the last wakes of the machine, each with its source, its
-//! target and its time, and the first Domain groups the tree publishes (in bind order, not ranked).
+//! `why woke [N]` lists the newest wakes (source, target, time) and the first
+//! Domain groups the tree publishes, in bind order.
 //!
-//! Read from the introspection tree (`metrics/wake/`,
-//! `kernel/src/boot/inspect_metrics.rs`; Kconfig `WAKE_RING_ENTRIES`), with
-//! loads, no system call per value:
+//! Values are plain loads from the introspection tree (`metrics/wake/`,
+//! `kernel/src/boot/inspect_metrics.rs`, Kconfig `WAKE_RING_ENTRIES`):
 //!
 //! ```text
-//! metrics/wake/total        wakes since boot (a counter)
-//! metrics/wake/offered      the wakes the ring was offered (a counter)
-//! metrics/wake/now_us       the clock, in microseconds, when the values were written
-//! metrics/wake/sources      the source names, in number order, separated by spaces
-//! metrics/wake/r<K>         the K-th newest wake: [seq, at_us, src, line, domain, cpu, from_cpu]
+//! metrics/wake/total        wakes since boot
+//! metrics/wake/offered      wakes offered to the ring
+//! metrics/wake/now_us       clock in microseconds at the write
+//! metrics/wake/sources      source names in index order, spaces between them
+//! metrics/wake/r<K>         K-th newest wake: [seq, at_us, src, line, domain, cpu, from_cpu]
 //! metrics/wake/d<G>/{domain, wakes, per_s}
-//! wake/now_us               (admin region) the same clock, when the admin tree was written
-//! wake/r<K>                 (admin region) the public row and then [tid, waker]
+//! wake/now_us               admin region: same clock when that tree was written
+//! wake/r<K>                 admin region: the public fields, then [tid, waker]
 //! ```
 //!
-//! Two views, one reader. The public region is one for every task that maps it,
-//! so it carries no task ID: its rows say what woke which Domain, from which
-//! source, and nothing that names a task. A program whose row also holds the
-//! admin region (the task view) reads the entries from there, with the task
-//! woken and its waker; `why woke` takes the admin view when the admin tree
-//! holds the log, else the public one, and says which at the head of the
-//! listing ([`View`]). The counters and the Domain groups are public in both.
+//! Any task may map the public region, so those rows carry source and Domain
+//! and no task id. If this program's row also holds the admin region, and that
+//! tree has the log, the listing adds the woken task and its waker. The header
+//! names the view ([`View`]). Counters and Domain groups stay on the public tree.
 //!
-//! Plain Rust over `core::fmt` and the tree reader, compiled by the host tests
-//! (`tests/host/inspect-tests/src/metrics.rs`) through a `#[path]` include.
+//! Host tests compile this file through `#[path]`
+//! (`tests/host/inspect-tests/src/metrics.rs`).
 
 use core::fmt::{self, Write};
 
-use azos_inspect_lib::{Inspector, Source, Value};
+use azos_inspect_lib::{Error, Inspector, Source, Value};
 
-/// Buckets of a ring entry's node in the public region; the admin node has
-/// [`ADMIN_FIELDS`], the same and then the task woken and its waker.
+/// Buckets in a public ring entry. An admin node is [`ADMIN_FIELDS`]: these, then the woken task and its waker.
 pub const FIELDS: usize = 7;
 pub const ADMIN_FIELDS: usize = FIELDS + 2;
-/// Entries printed by default, and at most.
+/// How many wakes to print when the command gives no count.
 pub const DEFAULT_ROWS: usize = 16;
 pub const ROWS_MAX: usize = 64;
 /// Domain groups the tree has (`DOMAIN_GROUPS`).
 const GROUPS: usize = 4;
 
-/// Which region the entries were read from.
+/// Region the entries came from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum View {
-    /// Without task IDs: all the public region has.
+    /// No task ids. That is all the public region stores.
     #[default]
     Public,
-    /// With the task woken and its waker: the admin region.
+    /// Woken task and its waker, from the admin region.
     Admin,
 }
 
-/// One wake, as the tree holds it.
+/// One ring entry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Row {
     pub seq: u64,
     pub at_us: u64,
     pub src: u8,
-    /// The interrupt line of an `irq` wake, else 0.
+    /// Interrupt line for an `irq` wake. Other sources store 0.
     pub line: u32,
-    /// The Domain key of the task woken; 0 is a kernel task.
+    /// Domain key of the woken task. 0 is a kernel task.
     pub domain: u32,
     pub cpu: u8,
     pub from_cpu: u8,
-    /// The task woken and the task that woke it (0: the source names none).
-    /// Read from the admin region only; 0 in the public view, where they are not.
+    /// Task that was woken. 0 means this source names no task.
+    /// Admin region only. The public view leaves this and `waker` at 0.
     pub tid: u32,
     pub waker: u32,
 }
 
 impl Row {
-    /// A node of the public region (`FIELDS` numbers) or of the admin one.
     fn of(b: &[u64]) -> Option<Row> {
         if b.len() != FIELDS && b.len() != ADMIN_FIELDS {
             return None;
@@ -91,8 +85,7 @@ impl Row {
     }
 }
 
-/// A Domain group of the tree: its key, the wakes it was the target of and the
-/// rate over the last refresh.
+/// A Domain group: its key, wakes aimed at it, and the rate over the last refresh.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Group {
     pub domain: u64,
@@ -100,65 +93,94 @@ pub struct Group {
     pub per_s: u64,
 }
 
-/// What `why woke` read.
+/// Snapshot taken from the wake tree.
 pub struct Report {
     pub view: View,
     pub now_us: u64,
     pub total: u64,
     pub offered: u64,
-    /// Entries read, newest first.
+    /// How many entries were filled. Newest first.
     pub n: usize,
     pub rows: [Row; ROWS_MAX],
     pub groups: [Group; GROUPS],
-    /// Source names separated by spaces (`metrics/wake/sources`), copied.
+    /// Space-separated source names, copied from `metrics/wake/sources`.
     names: [u8; 128],
     names_len: usize,
 }
 
 impl Report {
-    /// The name of source number `n`; `?` for one the kernel did not list.
+    /// Name for source `n`. `?` if the kernel's list has no such entry.
     pub fn source(&self, n: u8) -> &str {
         let all = core::str::from_utf8(&self.names[..self.names_len]).unwrap_or("");
         all.split(' ').nth(n as usize).filter(|s| !s.is_empty()).unwrap_or("?")
     }
 }
 
-/// Why the tree could not be read.
+/// The wake tree could not be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadError {
-    /// The tree has no `metrics/wake` (a kernel with `WAKE_RING_ENTRIES` 0, or
-    /// no introspection at all).
+    /// No `metrics/wake` node. `WAKE_RING_ENTRIES` is 0, or the kernel has no introspection.
     Off,
     Tree,
 }
 
-/// Read up to `want` of the newest wakes and the Domain counters: the entries
-/// from the admin region when the view holds it and the admin tree has the log,
-/// else from the public one.
+/// Newest wakes, up to `want`, and the Domain counters.
+/// Reads the admin ring when this mapping has it and that tree holds the log. Otherwise the public ring.
 pub fn read(view: &mut Inspector<'_>, want: usize, report: &mut Report) -> Result<(), ReadError> {
-    let want = want.min(ROWS_MAX);
+    read_with(|path| view.read(path), want, report)
+}
+
+pub(crate) fn read_with(
+    mut read: impl FnMut(&str) -> Result<Option<(Source, Value)>, Error>,
+    want: usize,
+    report: &mut Report,
+) -> Result<(), ReadError> {
+    let mut read = |path: &str| read(path).map_err(|_| ReadError::Tree);
+    for _ in 0..3 {
+        read_once(&mut read, want.min(ROWS_MAX), report)?;
+        if report.rows[..report.n].windows(2).all(|pair| pair[0].seq > pair[1].seq)
+            && u64_value(read("metrics/wake/total")?) == Some(report.total)
+        {
+            return Ok(());
+        }
+    }
     report.n = 0;
-    let Some(total) = view.read_u64("metrics/wake/total").map_err(|_| ReadError::Tree)? else {
+    Err(ReadError::Tree)
+}
+
+fn u64_value(value: Option<(Source, Value)>) -> Option<u64> {
+    match value {
+        Some((_, Value::U64(v))) => Some(v),
+        _ => None,
+    }
+}
+
+fn read_once(
+    read: &mut impl FnMut(&str) -> Result<Option<(Source, Value)>, ReadError>,
+    want: usize,
+    report: &mut Report,
+) -> Result<(), ReadError> {
+    report.n = 0;
+    let Some(total) = u64_value(read("metrics/wake/total")?) else {
         return Err(ReadError::Off);
     };
     report.total = total;
-    report.offered = view.read_u64("metrics/wake/offered").map_err(|_| ReadError::Tree)?.unwrap_or(0);
-    // The two regions have no path in common, so the node says which it is in.
-    // An admin region that cannot be read (a rebuild that did not settle) is the
-    // public view, which says so.
-    let (prefix, clock) = match view.read("wake/now_us").ok().flatten() {
+    report.offered = u64_value(read("metrics/wake/offered")?).unwrap_or(0);
+    // The two regions share no path, so the node that answers is the region.
+    // Admin unreadable (a rebuild still settling) stays on the public view.
+    let (prefix, clock) = match read("wake/now_us").ok().flatten() {
         Some((Source::Admin, Value::U64(t))) => {
             report.view = View::Admin;
             ("wake/r", t)
         }
         _ => {
             report.view = View::Public;
-            ("metrics/wake/r", view.read_u64("metrics/wake/now_us").map_err(|_| ReadError::Tree)?.unwrap_or(0))
+            ("metrics/wake/r", u64_value(read("metrics/wake/now_us")?).unwrap_or(0))
         }
     };
     report.now_us = clock;
     report.names_len = 0;
-    if let Some((_, Value::Str(s))) = view.read("metrics/wake/sources").map_err(|_| ReadError::Tree)? {
+    if let Some((_, Value::Str(s))) = read("metrics/wake/sources")? {
         let s = s.as_str().as_bytes();
         let n = s.len().min(report.names.len());
         report.names[..n].copy_from_slice(&s[..n]);
@@ -167,10 +189,9 @@ pub fn read(view: &mut Inspector<'_>, want: usize, report: &mut Report) -> Resul
     let mut path = Path::new();
     for k in 0..want {
         let p = path.set(prefix, k);
-        let Some((_, Value::Hist(h))) = view.read(p).map_err(|_| ReadError::Tree)? else { break };
+        let Some((_, Value::Hist(h))) = read(p)? else { break };
         let Some(row) = Row::of(h.buckets()) else { break };
-        // A slot the kernel had no entry for yet (a young boot) is all zeros
-        // with seq 0 and no time: it is not a wake.
+        // Empty slot on a young boot: zeros, seq 0, no timestamp. Not a wake.
         if row.at_us == 0 {
             break;
         }
@@ -181,7 +202,7 @@ pub fn read(view: &mut Inspector<'_>, want: usize, report: &mut Report) -> Resul
         let mut out = Group::default();
         for (leaf, slot) in [("domain", &mut out.domain), ("wakes", &mut out.wakes), ("per_s", &mut out.per_s)] {
             let p = path.group(g, leaf);
-            *slot = view.read_u64(p).map_err(|_| ReadError::Tree)?.unwrap_or(0);
+            *slot = u64_value(read(p)?).unwrap_or(0);
         }
         report.groups[g] = out;
     }
@@ -204,7 +225,7 @@ impl Report {
     }
 }
 
-/// A path built in a stack buffer.
+/// Path kept on the stack, so a read does not allocate.
 struct Path {
     buf: [u8; 40],
     len: usize,
@@ -237,8 +258,7 @@ impl Write for Path {
     }
 }
 
-/// An age in microseconds, in the unit that keeps three digits: `850us`,
-/// `12.3ms`, `4.52s`, `3m07s`.
+/// Age in microseconds, scaled so about three digits show: `850us`, `12.3ms`, `4.52s`, `3m07s`.
 pub fn age(w: &mut dyn Write, us: u64) -> fmt::Result {
     match us {
         0..=999 => write!(w, "{us}us"),
@@ -252,12 +272,11 @@ pub fn age(w: &mut dyn Write, us: u64) -> fmt::Result {
 const HEADER_PUBLIC: &str = "     AGE      SEQ SOURCE     FROM         DOMAIN       CPU\n";
 const HEADER_ADMIN: &str = "     AGE      SEQ SOURCE     FROM         WOKE         DOMAIN       CPU\n";
 
-/// The sources that are the machine's own and name no waker (`azos_sched::wake_log::names_waker`):
-/// the public view prints a dash for them and `(admin)` for a wake a task made.
+/// Sources the machine raises itself, so they name no waker (`azos_sched::wake_log::names_waker`).
+/// The public view prints `-` for these, and `(admin)` when a task did the wake.
 const MACHINE_SOURCES: [&str; 4] = ["timer", "irq", "isr", "reap"];
 
-/// The listing: the view it was read from, the header, a line a wake (newest
-/// first), then the Domains that have been woken.
+/// The listing: which view, a header, newest wake first, then Domains that have been woken.
 pub fn render(r: &Report, w: &mut dyn Write) -> fmt::Result {
     let view = match r.view {
         View::Admin => "admin view",
@@ -266,8 +285,7 @@ pub fn render(r: &Report, w: &mut dyn Write) -> fmt::Result {
     writeln!(w, "{} wakes since boot, {} offered to the ring; the last {} logged below ({view})", r.total, r.offered, r.n)?;
     w.write_str(if r.view == View::Admin { HEADER_ADMIN } else { HEADER_PUBLIC })?;
     for row in &r.rows[..r.n] {
-        // A column is padded through a buffer: `{:>8}` pads a `Display`
-        // that writes in pieces by its first piece only.
+        // Pad from a buffer. `{:>8}` on a `Display` that writes in pieces pads only the first piece.
         let mut col = Col::new();
         age(&mut col, r.now_us.saturating_sub(row.at_us))?;
         let src = r.source(row.src);
@@ -309,7 +327,7 @@ pub fn render(r: &Report, w: &mut dyn Write) -> fmt::Result {
     Ok(())
 }
 
-/// A short text, to pad.
+/// One column, held whole so width padding covers all of it.
 struct Col {
     buf: [u8; 24],
     len: usize,
@@ -333,10 +351,10 @@ impl Write for Col {
     }
 }
 
-/// The line `why` prints before its usage when `woke` was misused.
+/// Printed before the program usage when `woke` is used wrong.
 pub const USAGE: &str = "usage: why woke [N], N from 1 to 64";
 
-/// `why woke [N]`'s arguments: the number of wakes to print.
+/// How many wakes `why woke [N]` should print.
 pub fn parse_count(args: &[&str]) -> Option<usize> {
     match args {
         [] => Some(DEFAULT_ROWS),

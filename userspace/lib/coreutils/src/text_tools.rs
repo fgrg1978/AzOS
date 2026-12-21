@@ -12,8 +12,6 @@ use crate::regex::{contains, Regex};
 use crate::util::*;
 use crate::walk::{Ev, Walk};
 
-/// The `-n N` / `-NUM` count of head and tail, the operands, and the status
-/// of a bad command line.
 struct Counted<'a> {
     count: u64,
     ops: [&'a [u8]; OPERANDS_MAX],
@@ -105,8 +103,8 @@ pub fn tail<H: Host>(h: &mut H, args: &[&[u8]], scratch: &mut [u8]) -> i32 {
         if c.n > 1 {
             banner(h, name, &mut first)?;
         }
-        // The window of the latest input; when it fills, the older half goes,
-        // cut at a line.
+        // Keep only the latest input. When the buffer fills, drop the older
+        // half on a line boundary.
         let mut len = 0;
         loop {
             if len == cap {
@@ -145,7 +143,6 @@ pub fn tail<H: Host>(h: &mut H, args: &[&[u8]], scratch: &mut [u8]) -> i32 {
     })
 }
 
-/// `grep`'s command line.
 struct GrepOpts {
     fold: bool,
     invert: bool,
@@ -296,8 +293,8 @@ fn grep_tree<H: Host>(
     Ok(())
 }
 
-/// One source through the matcher; the name shown is `name` then `suffix`.
-#[allow(clippy::too_many_arguments)]
+/// Shown name is `name` followed by `suffix`.
+#[expect(clippy::too_many_arguments, reason = "The grep loop keeps its source, matching options, and working buffers separate")]
 fn grep_source<H: Host>(
     h: &mut H,
     src: Src<&H::File>,
@@ -387,8 +384,8 @@ fn order(a: &[u8], b: &[u8], numeric: bool) -> Ordering {
     a.cmp(b)
 }
 
-/// The index table of `sort`: `(offset, length)` pairs of u32 at the end of the
-/// buffer, entry 0 the last 8 bytes.
+/// `(offset, length)` pairs of `u32` at the end of the buffer.
+/// Entry 0 is the last 8 bytes.
 struct Index<'a> {
     buf: &'a mut [u8],
 }
@@ -516,7 +513,6 @@ impl Index<'_> {
     }
 }
 
-/// Heap order for `root` among the first `n` entries.
 fn sift(idx: &mut Index, key: &Key, n: usize, mut root: usize) {
     loop {
         let mut child = 2 * root + 1;
@@ -599,7 +595,7 @@ fn flush_run<H: Host>(h: &mut H, line: &[u8], run: u64, count: bool, dups: bool,
     put(h, b"\n")
 }
 
-/// A `tr` set expanded to its bytes: ranges, escapes and classes.
+/// Bytes after ranges, escapes and classes have been expanded.
 struct Set {
     b: [u8; 256],
     n: usize,
@@ -656,7 +652,6 @@ fn expand(spec: &[u8]) -> Option<Set> {
     Some(s)
 }
 
-/// The byte at the start of `s` and the bytes it took (`\n`, `\t`, `\r`, `\\`).
 fn unescape(s: &[u8]) -> (u8, usize) {
     match (s[0], s.get(1)) {
         (b'\\', Some(b'n')) => (b'\n', 2),
@@ -779,7 +774,7 @@ fn ranges(list: &[u8]) -> Option<Ranges> {
 }
 
 impl Ranges {
-    /// Is position `p` (counted from 1) in the list.
+    /// `p` counts from 1.
     fn has(&self, p: usize) -> bool {
         #[cfg(not(feature = "cut-range-canary"))]
         return self.r[..self.n].iter().any(|&(lo, hi)| lo <= p && p <= hi);

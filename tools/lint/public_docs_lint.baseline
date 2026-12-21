@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# tools/lint/public_docs_lint.py ratchet: findings per rule and file that exist today.
+# A count may only go down: fix the text and lower the row.
+# rule<TAB>file<TAB>count
+hist	Documentation/design/TEMPLATE-experiment.md	1
+hist	Documentation/design/actuation-freshness.md	10
+hist	Documentation/design/effect-leases.md	4
+hist	Documentation/design/rederivable-decisions.md	10
+hist	crates/core/actuation/Kconfig.effects	2
+hist	config/kernel/Kconfig.micro	1
+hist	crates/core/mm/Kconfig.mm	1
+hist	kernel/src/tasks/Kconfig.tasks	1
+hist	crates/core/abi/CHANGELOG.md	1
+hist	tests/host/ualloc-tests/Cargo.toml	1
+hist	userspace/lib/rpc/Cargo.toml	1
+hist	userspace/lib/ualloc/Cargo.toml	1
+hist	userspace/services/rpcsrv/Cargo.toml	1
+hist	userspace/tests/hello/Cargo.toml	1
+hist	userspace/tests/syscall_test/Cargo.toml	1
+hist	userspace/tests/uhello/Cargo.toml	1
+priv	crates/core/devif/Cargo.toml	1
+priv	crates/core/pkg/Cargo.toml	1
+priv	crates/drivers/lx/loader/Cargo.toml	1
+priv	crates/lib/control/flight-math/Cargo.toml	2
+priv	tests/host/energy-tests/Cargo.toml	1
+priv	tests/host/flight-math-tests/Cargo.toml	1
+priv	tests/host/flight-sim/Cargo.toml	1
+priv	tests/host/linux-rt-tests/Cargo.toml	1
+priv	tests/host/sched-wake-tests/Cargo.toml	1
+priv	tests/host/sync-tests/Cargo.toml	1

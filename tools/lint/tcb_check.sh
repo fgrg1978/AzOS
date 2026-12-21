@@ -104,7 +104,7 @@ crate_dir() {
 
 CORE_CRATES="
 abi arch/facade arch/api arch/riscv arch/aarch64 arch/x86_64 common sync mm limits
-api base irqchip console wdt gpio kill-switch bus virtio virtio-proto block net sensor actuator power
+api base irq console wdt gpio kill-switch bus virtio virtio-proto block net sensor actuator power
 ina219 buzzer rings records seclog pci dma iommu
 caps ipc sched syscall devhost devhost-api safety-list stack energy
 crypto
@@ -116,7 +116,12 @@ chaos decision
 hv
 hwbus input nvme bytepipe devif idl
 kit image hyp-api
+accel azmod hwbus-match sched-core accel-soft board rtc
+caps-ipc-api irq-time-api memory-api syscall-api
 "
+# `caps-ipc-api`, `irq-time-api`, `memory-api`, `syscall-api` are the KS.02
+# contract crates: the traits and types `ipc`, `irq`, `mm` and the kernel binary
+# call through, linked into the kernel image, so CORE.
 # `actuation` (crates/core/actuation) is the authority
 # every domain shares — e-stop latch, signed release, flight recorder,
 # sys-wdt, the timer-ISR feed — extracted from `safety-core` and `behavior`.
@@ -144,6 +149,8 @@ kit image hyp-api
 # two siblings. `idl` is the IDL runtime (Transport, Wire, Cap<T>) that
 # `syscall`, `devif` and `libsys` build their interfaces on, so by dependency
 # direction it can only be CORE.
+
+# `rtc` is CORE by dependency direction: `devhost-api` (CORE) hosts the RTC chip.
 
 # `devhost` is CORE by dependency direction: `syscall` (CORE) calls the
 # kernel's device hosts and the caller of a hosted op, which it holds.
@@ -218,7 +225,7 @@ SCAFFOLD_CRATES="
 fs camera ota display bench cam-ring telemetry tftp
 ktest
 fb inspect tpm thermal firmware soc recovery
-usb rtc usb-hid usb-msc usb-net scsi pkg
+usb usb-hid usb-msc usb-net scsi pkg
 "
 
 # `usb-hid` and `scsi` joined SCAFFOLD with the USB host: the HID class driver
@@ -229,26 +236,10 @@ usb rtc usb-hid usb-msc usb-net scsi pkg
 # `pkg` is the signed-package container and its admission as a topology delta;
 # only the kernel binary and the ring-3 installer link it, no CORE crate does.
 
-# Crates that never link into the kernel image: the ring-3 ABI wrapper and the
-# SDK's std port layer (linked into separate userspace ELFs), and the
-# host-built proc-macros and the build-time Kconfig reader. They can neither
-# violate nor satisfy the core/scaffold rule, but each must be named here so
-# a new crate cannot appear unclassified.
-# `ethercat` is the EtherCAT master's wire codec: its user is the ring-3
-# fieldbus master (`ecatd`), so it links into a userspace ELF, never the kernel.
-# `hyp-mon` is the EL2 monitor: its own binary, embedded in the kernel image as
-# a blob, never linked as a crate.
-# `pcspk` is the PC speaker's PIT/port logic: its user is the ring-3 buzzer
-# driver (BUZZDRV.ELF, through ring-3 port I/O), never the kernel.
-# `virtio-rng` is the virtio entropy device's logic: its user is the ring-3
-# virtio-rng driver (RNGDRV.ELF, through a mapped window and a DMA object).
-OFF_IMAGE_CRATES="
-libsys libsys-macros stdrt idl-macros azos-config wcet-macro
-ethercat
-pcspk
-virtio-rng
-hyp-mon
-"
+# Crates that never link into the kernel image (tools/lint/tcb_off_image.tsv, CRATE<TAB>reason): they
+# can neither violate nor satisfy the core/scaffold rule, but each must be named so a new crate cannot
+# appear unclassified. The table is data, so a branch that adds a crate carries its own row.
+OFF_IMAGE_CRATES="$(grep -v '^#' "$REPO_ROOT/tools/lint/tcb_off_image.tsv" | cut -f1 | tr '\n' ' ')"
 
 # ── Known violations ────────────────────────────────────────────────────────
 #
@@ -316,14 +307,34 @@ BASELINE_PROFILE_VIOLATIONS=0
 pkg_name() { # pkg_name <name> -> the package name its Cargo.toml declares
     # Read, not derived: the driver class crates (w14) are `azos_drv_<class>`
     # in crates/drivers/<class>, so `azos_<dir>` no longer holds everywhere.
-    sed -n 's/^name *= *"\(.*\)"/\1/p' "$(crate_dir "$1")/Cargo.toml" | sed -n 1p
+    local line v
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            "name = \""*\"|"name=\""*\")
+                v="${line#*\"}"
+                printf '%s' "${v%\"*}"
+                return 0
+                ;;
+        esac
+    done < "$(crate_dir "$1")/Cargo.toml"
 }
 
-is_in() { # is_in <needle> <haystack (space-separated)>
-    local needle="$1" hay="$2" w
-    for w in $hay; do
-        [ "$w" = "$needle" ] && return 0
-    done
+words() { # words <list>: one-space-separated, padded, so a name is matched as " name "
+    local w r=" "
+    for w in $1; do r="$r$w "; done
+    printf '%s' "$r"
+}
+
+pkgs_of() { # pkgs_of <list of crate keys> -> " pkg pkg ... ", one Cargo.toml read per crate
+    local c r=" "
+    for c in $1; do r="$r$(pkg_name "$c") "; done
+    printf '%s' "$r"
+}
+
+is_in() { # is_in <needle> <words list>
+    case "$2" in
+        *" $1 "*) return 0 ;;
+    esac
     return 1
 }
 
@@ -379,6 +390,8 @@ optional_deps_of() { # optional_deps_of <path/to/Cargo.toml>
     done < "$toml"
 }
 
+SCAFFOLD_PKGS="$(pkgs_of "$SCAFFOLD_CRATES")"
+PROFILE_PKGS="$(pkgs_of "$PROFILE_CRATES")"
 violations=0
 findings=""
 gated_findings=""
@@ -395,29 +408,21 @@ for c in $CORE_CRATES; do
     fi
     core_pkg="$(pkg_name "$c")"
     for dep in $(optional_deps_of "$toml"); do
-        for p in $PROFILE_CRATES; do
-            [ "$dep" = "$(pkg_name "$p")" ] && gated_findings="${gated_findings}  ${core_pkg} -> ${dep}\n"
-        done
+        is_in "$dep" "$PROFILE_PKGS" && gated_findings="${gated_findings}  ${core_pkg} -> ${dep}\n"
     done
     for dep in $(deps_of "$toml"); do
-        for s in $SCAFFOLD_CRATES; do
-            scaf_pkg="$(pkg_name "$s")"
-            if [ "$dep" = "$scaf_pkg" ]; then
-                violations=$((violations + 1))
-                findings="${findings}  ${core_pkg} -> ${scaf_pkg}\n"
-            fi
-        done
+        if is_in "$dep" "$SCAFFOLD_PKGS"; then
+            violations=$((violations + 1))
+            findings="${findings}  ${core_pkg} -> ${dep}\n"
+        fi
         # core may not depend on profile, the same shape of rule as
         # core-may-not-depend-on-scaffolding above, checked separately so a
         # scaffolding regression and a profile regression are never confused
         # in the count (they carry different baselines and different owners).
-        for p in $PROFILE_CRATES; do
-            prof_pkg="$(pkg_name "$p")"
-            if [ "$dep" = "$prof_pkg" ]; then
-                profile_violations=$((profile_violations + 1))
-                profile_findings="${profile_findings}  ${core_pkg} -> ${prof_pkg}\n"
-            fi
-        done
+        if is_in "$dep" "$PROFILE_PKGS"; then
+            profile_violations=$((profile_violations + 1))
+            profile_findings="${profile_findings}  ${core_pkg} -> ${dep}\n"
+        fi
     done
 done
 
@@ -491,10 +496,14 @@ tree_crate_keys() {
 unlisted=""
 stale=""
 doubled=""
-tree_keys="$(tree_crate_keys)"
+tree_keys="$(words "$(tree_crate_keys)")"
+core_words="$(words "$CORE_CRATES")"
+scaffold_words="$(words "$SCAFFOLD_CRATES")"
+profile_words="$(words "$PROFILE_CRATES")"
+off_image_words="$(words "$OFF_IMAGE_CRATES")"
 for c in $tree_keys; do
     n=0
-    for list in "$CORE_CRATES" "$SCAFFOLD_CRATES" "$PROFILE_CRATES" "$OFF_IMAGE_CRATES"; do
+    for list in "$core_words" "$scaffold_words" "$profile_words" "$off_image_words"; do
         is_in "$c" "$list" && n=$((n + 1))
     done
     [ "$n" -eq 0 ] && unlisted="${unlisted}  ${c}\n"

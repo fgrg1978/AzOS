@@ -41,13 +41,14 @@ index to the maximum is therefore the same operation as failing closed.
 
 ## Where the pieces live
 
-Source: `crates/domains/robot/degrade-policy/src/lib.rs`, `crates/core/caps/src/cap.rs`, `crates/domains/robot/behavior/src/safety.rs`
+Source: `crates/domains/robot/degrade-policy/src/lib.rs`, `crates/core/caps/src/degrade.rs`, `crates/core/caps/src/cap.rs`, `crates/domains/robot/behavior/src/safety.rs`
 
 Three places hold part of the design, and the split is deliberate.
 
-* **Level state and containment** are in `crates/core/caps/src/cap.rs`:
-  `DEGRADE_LEVEL` (one atomic byte), `degrade_level_set`, `degrade_level`, and
-  the denial inside `CapTable::get`. The capability core is part of the
+* **Level state and containment** are in the capability core: the level, with
+  the level containment was entered from, in one atomic word,
+  `degrade_level_set` and `degrade_level` (`crates/core/caps/src/degrade.rs`),
+  and the denial inside `CapTable::get` (`crates/core/caps/src/cap.rs`). The capability core is part of the
   trusted base, and containment has to be enforced where capabilities are
   dereferenced.
 * **The level-to-speed mapping** is `level_cap_pct` in the dependency-free

@@ -44,6 +44,7 @@ $(OUT_BUILD)/pci-blk0.img $(OUT_BUILD)/pci-nvme0.img:
 build-pci: $(IMAGE_HASHES) .config $(QEMU_DEV_KCONFIG)
 	$(call kernel_select,$(QEMU_DEV_KCONFIG),pci,$(OUT_BUILD)/qemu-dev-pci.config); \
 	KCONFIG_CONFIG="$(OUT_BUILD)/qemu-dev-pci.config" $(BUILDQ_BIN) $(CARGO) build $(CARGO_FLAGS) -p azos_kernel $$args
+	$(EMBED_IMAGE_ID) $(RISCV64_KERNEL_ELF)
 
 qemu-pci: build-pci $(OUT_BUILD)/pci-blk0.img $(OUT_BUILD)/pci-nvme0.img
 	$(QEMU) $(QEMU_FLAGS) $(QEMU_PCI_ARGS) -kernel $(RISCV64_KERNEL_ELF)
@@ -54,6 +55,7 @@ qemu-pci: build-pci $(OUT_BUILD)/pci-blk0.img $(OUT_BUILD)/pci-nvme0.img
 build-nvme: $(IMAGE_HASHES) .config $(QEMU_DEV_KCONFIG)
 	$(call kernel_select,$(QEMU_DEV_KCONFIG),pci$(comma)nvme,$(OUT_BUILD)/qemu-dev-nvme.config); \
 	KCONFIG_CONFIG="$(OUT_BUILD)/qemu-dev-nvme.config" $(BUILDQ_BIN) $(CARGO) build $(CARGO_FLAGS) -p azos_kernel $$args
+	$(EMBED_IMAGE_ID) $(RISCV64_KERNEL_ELF)
 
 qemu-nvme: build-nvme $(OUT_BUILD)/disk.img
 	$(QEMU) -machine virt,aia=aplic-imsic -nographic -bios default -smp 1 -m 256M -kernel $(RISCV64_KERNEL_ELF) \
@@ -110,6 +112,7 @@ qemu-systest: build userspace $(OUT_BUILD)/disk-systest.img
 qemu-dhcp-smoke: $(QEMU_DEV_KCONFIG)
 	$(call kernel_select,$(QEMU_DEV_KCONFIG),dhcp-smoke,$(OUT_BUILD)/qemu-dev-dhcp-smoke.config); \
 	KCONFIG_CONFIG="$(OUT_BUILD)/qemu-dev-dhcp-smoke.config" $(BUILDQ_BIN) $(CARGO) build --release -p azos_kernel $$args
+	$(EMBED_IMAGE_ID) $(OUT_TARGET)/$(RISCV64_TARGET)/release/kernel
 	$(QEMU) $(QEMU_FLAGS) -kernel $(RISCV64_KERNEL_ELF) \
 		-netdev user,id=net0 -device virtio-net-device,netdev=net0
 
@@ -170,6 +173,7 @@ stall: build
 qemu-net-pair: $(QEMU_DEV_KCONFIG)
 	$(call kernel_select,$(QEMU_DEV_KCONFIG),net-smoke,$(OUT_BUILD)/qemu-dev-net-smoke.config); \
 	KCONFIG_CONFIG="$(OUT_BUILD)/qemu-dev-net-smoke.config" $(BUILDQ_BIN) $(CARGO) build --release -p azos_kernel $$args
+	$(EMBED_IMAGE_ID) $(OUT_TARGET)/$(RISCV64_TARGET)/release/kernel
 	QEMU=$(QEMU) bash tools/gate/net_pair_smoke.sh
 
 # The signed microcode image as the PVH boot module of an x86_64 `make qemu`
@@ -186,7 +190,7 @@ X86_64_PCI_IMG := $(OUT_BUILD)/kernel-x86_64-pci.elf
 
 .PHONY: x86_64-pci qemu-pci-x86_64
 x86_64-pci:
-	$(MAKE) x86_64 X86_64_DEFCONFIG=config/defconfigs/robot-sbc-x86_64-dev+qemu+linux+pci.config \
+	$(MAKE) kernel-x86_64 X86_64_DEFCONFIG=config/defconfigs/robot-sbc-x86_64-dev+qemu+linux+pci.config \
 	    X86_64_KCONFIG=$(OUT_BUILD)/x86_64-pci.config \
 	    X86_64_TARGET_DIR=$(OUT_TARGET)/x86_64-pci \
 	    X86_64_IMG=$(X86_64_PCI_IMG)
@@ -215,7 +219,7 @@ X86_64_LIMINE_IMG := $(OUT_BUILD)/kernel-x86_64-limine.elf
 
 .PHONY: x86_64-limine
 x86_64-limine:
-	$(MAKE) x86_64 X86_64_DEFCONFIG=config/defconfigs/robot-sbc-x86_64-dev+qemu+linux+limine.config \
+	$(MAKE) kernel-x86_64 X86_64_DEFCONFIG=config/defconfigs/robot-sbc-x86_64-dev+qemu+linux+limine.config \
 	    X86_64_KCONFIG=$(OUT_BUILD)/x86_64-limine.config \
 	    X86_64_LINKER=arch/x86_64/boot/linker-x86_64-limine.ld \
 	    X86_64_TARGET_DIR=$(OUT_TARGET)/x86_64-limine \
@@ -248,22 +252,31 @@ X86_PC_QEMU_ARGS = $(QEMU_X86_PC_FLAGS) \
 x86-pc-prereq:
 	@missing=""; \
 	test -n "$(LIMINE_DIR)" -a -f "$(LIMINE_DIR)/BOOTX64.EFI" || missing="$$missing\n  \$$(LIMINE_DIR)/BOOTX64.EFI   (tools/build/third_party_fetch.sh limine, or set LIMINE_DIR to a Limine release; BIOS boot is not used here)"; \
+	test -n "$(LIMINE_DIR)" -a -f "$(LIMINE_DIR)/LICENSE" || missing="$$missing\n  \$$(LIMINE_DIR)/LICENSE   (Limine's licence, which the ESP carries with BOOTX64.EFI)"; \
+	test -n "$(LIMINE_DIR)" -a -f "$(LIMINE_DIR)/limine.c" || missing="$$missing\n  \$$(LIMINE_DIR)/limine.c   (the host tool that enrolls limine.conf's hash into BOOTX64.EFI)"; \
 	test -n "$(OVMF_CODE)" -a -f "$(OVMF_CODE)" || missing="$$missing\n  OVMF_CODE (edk2-x86_64-code.fd from QEMU's share directory, or OVMF_CODE.fd)"; \
 	test -n "$(OVMF_VARS)" -a -f "$(OVMF_VARS)" || missing="$$missing\n  OVMF_VARS (edk2-i386-vars.fd, or OVMF_VARS.fd, next to the code file)"; \
 	if [ -n "$$missing" ]; then printf "[X86-PC] cannot boot, missing:$$missing\n"; exit 1; fi
 
-# The ESP directory (Limine, its configuration, the kernel) and the OVMF
-# variable store, for one boot. X86_PC_UCODE: the signed microcode image
-# (`make ucode`) as /UCODE.BIN, a boot module Limine loads (Kconfig
-# X86_UCODE_LOAD).
+# The ESP directory (Limine and its licence, its configuration, the kernel, the
+# notices every volume carries) and the OVMF variable store, for one boot.
+# limine.conf names the kernel (and the module) with its BLAKE2B and its own
+# BLAKE2B is enrolled in BOOTX64.EFI (tools/gate/netboot/stage_x86.sh), so the
+# firmware's PCR 4 measurement of BOOTX64.EFI covers the kernel (Kconfig
+# KEYSTORE_TPM_CHAIN).
+# X86_PC_UCODE: the signed microcode image (`make ucode`) as /UCODE.BIN, a boot
+# module Limine loads (Kconfig X86_UCODE_LOAD).
 X86_PC_UCODE ?=
-x86-pc-esp: x86_64-limine x86-pc-prereq $(X86_PC_UCODE)
-	rm -rf $(X86_PC_ESP)
-	mkdir -p $(X86_PC_ESP)/EFI/BOOT $(X86_PC_ESP)/boot
-	cp "$(LIMINE_DIR)/BOOTX64.EFI" $(X86_PC_ESP)/EFI/BOOT/BOOTX64.EFI
-	cp $(X86_64_LIMINE_IMG) $(X86_PC_ESP)/boot/kernel.elf
-	$(if $(X86_PC_UCODE),cp $(X86_PC_UCODE) $(X86_PC_ESP)/UCODE.BIN)
-	printf 'timeout: 0\nserial: yes\n\n/AzOS\n    protocol: limine\n    path: boot():/boot/kernel.elf\n$(if $(X86_PC_UCODE),    module_path: boot():/UCODE.BIN\n)' > $(X86_PC_ESP)/limine.conf
+x86-pc-esp: x86_64-limine x86-pc-prereq $(X86_PC_UCODE) $(VOLUME_NOTICES)
+	$(if $(X86_PC_UCODE),mkdir -p $(X86_PC_ESP).mod && cp $(X86_PC_UCODE) $(X86_PC_ESP).mod/UCODE.BIN)
+	LIMINE_DIR="$(LIMINE_DIR)" bash tools/gate/netboot/stage_x86.sh $(X86_64_LIMINE_IMG) $(X86_PC_ESP) \
+		$(if $(X86_PC_UCODE),--module $(X86_PC_ESP).mod/UCODE.BIN) >/dev/null
+	mkdir -p $(X86_PC_ESP)/EFI/BOOT $(X86_PC_ESP)/LICENSES
+	mv $(X86_PC_ESP)/BOOTX64.EFI $(X86_PC_ESP)/EFI/BOOT/BOOTX64.EFI
+	cp "$(LIMINE_DIR)/LICENSE" $(X86_PC_ESP)/LIMINE.TXT
+	cp $(LICENSE_TEXTS) $(X86_PC_ESP)/LICENSES/
+	cp NOTICE $(X86_PC_ESP)/NOTICE.TXT
+	cp $(THIRD_PARTY_TXT) $(X86_PC_ESP)/THIRDPTY.TXT
 	cp "$(OVMF_VARS)" $(X86_PC_VARS)
 
 x86-pc-qemu-args:

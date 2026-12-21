@@ -3,13 +3,13 @@
 //! Bit positions from privileged spec 1.12, not from the constants under test.
 //! A missing `U` on a G-stage leaf faults every access. A 9-bit root index aliases the top three quarters.
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host tests exercise H-extension data structures without entering a guest")]
 #[path = "../../../../arch/riscv/src/ext/hv/mod.rs"]
 mod hv;
 
 // The IMSIC driver's pure half (layout, selectors); its CSR half is
 // riscv64-only.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host tests exercise IMSIC layout without programming interrupt files")]
 #[path = "../../../../arch/riscv/src/irq/imsic.rs"]
 mod imsic;
 
@@ -1277,7 +1277,7 @@ mod aia_enter {
     /// (no file yet): the vCPU gets one and the same instruction runs again,
     /// before the monitor sees an exit.
     #[test]
-    fn the_first_imsic_access_of_a_guest_gets_it_a_file_and_is_retried() {
+    fn imsic_first_access_gets_file() {
         let mut h = Fake::new(15, 2, &[(VIRT_INSN, CSRR_SIREG), (ECALL_VS, 0)]);
         let mut c = ctx(0x1050_0000, 0);
         c.irqs = csr::VSEIP;
@@ -1293,7 +1293,7 @@ mod aia_enter {
     }
 
     #[test]
-    fn a_second_trap_after_the_file_is_a_fault_not_a_loop() {
+    fn second_trap_faults_not_loops() {
         let mut h = Fake::new(16, 2, &[(VIRT_INSN, CSRR_SIREG), (VIRT_INSN, CSRR_SIREG), (ECALL_VS, 0)]);
         let mut c = ctx(0x1060_0000, 0);
         assert_eq!(enter(&mut h, &mut c), Exit::Other(csr::EXC_VIRTUAL_INSTRUCTION));
@@ -1301,7 +1301,7 @@ mod aia_enter {
     }
 
     #[test]
-    fn a_trap_that_is_not_an_aia_access_or_a_hart_without_files_is_a_fault() {
+    fn non_aia_or_fileless_faults() {
         let mut h = Fake::new(17, 2, &[(VIRT_INSN, CSRR_SSTATUS)]);
         let mut c = ctx(0x1070_0000, 0);
         assert_eq!(enter(&mut h, &mut c), Exit::Other(csr::EXC_VIRTUAL_INSTRUCTION));
@@ -1315,7 +1315,7 @@ mod aia_enter {
     /// A vCPU the guest restarts (`CPU_OFF`, `CPU_ON`) is a new context for
     /// the same VM and index: it gets its file back, cleared again.
     #[test]
-    fn a_restarted_vcpu_gets_its_own_file_back_cleared() {
+    fn restarted_vcpu_file_back_cleared() {
         let mut h = Fake::new(19, 3, &[(ECALL_VS, 0), (ECALL_VS, 0)]);
         let mut c = ctx(0x1090_0000, 1);
         c.irqs = 1 << 16;
@@ -1330,7 +1330,7 @@ mod aia_enter {
     }
 
     #[test]
-    fn a_new_vcpus_state_has_no_file_and_a_timer_that_never_fires() {
+    fn new_vcpu_fileless_timer_never() {
         let mut h = Fake::new(20, 0, &[(ECALL_VS, 0)]);
         let mut c = ctx(0x10A0_0000, 0);
         c.started = false;
@@ -1342,7 +1342,7 @@ mod aia_enter {
     }
 
     #[test]
-    fn a_hart_that_cannot_read_guest_memory_keeps_the_trap_as_it_came() {
+    fn unreadable_guest_trap_raw() {
         let mut h = Fake::new(21, 2, &[(csr::EXC_STORE_GUEST_PAGE_FAULT, 0)]);
         let mut c = ctx(0x10B0_0000, 0);
         assert_eq!(enter(&mut h, &mut c), Exit::Fault { gpa: 0, access: azos_arch_api::StageAccess::Write });
@@ -1406,7 +1406,7 @@ mod aia_wired {
     /// calls `Wiring::resolve` and `wire`): the switch each Kconfig symbol
     /// (RV_H, RV_SSTC, RV_AIA) and the device tree throw.
     #[test]
-    fn the_boot_turns_each_path_on_only_where_its_inputs_are_there() {
+    fn boot_enables_paths_with_inputs() {
         // QEMU virt with `aia=aplic-imsic,aia-guests=3`, Sstc and Smstateen.
         assert_eq!(
             Wiring::resolve(true, true, true, 255, 3),
@@ -1425,7 +1425,7 @@ mod aia_wired {
     }
 
     #[test]
-    fn a_holder_is_named_by_one_nonzero_word_that_tells_vcpus_of_a_vm_apart() {
+    fn holder_nonzero_word_tells_vcpus() {
         let a = Owner { root: 0x8040_0000, vcpu: 0 };
         let b = Owner { root: 0x8040_0000, vcpu: 1 };
         let c = Owner { root: 0x8050_0000, vcpu: 0 };
@@ -1439,7 +1439,7 @@ mod aia_wired {
     }
 
     #[test]
-    fn the_wiring_decides_what_a_vm_gets_and_defaults_to_nothing() {
+    fn wiring_decides_vm_default_nothing() {
         assert_eq!(wiring(), Wiring::default());
         assert_eq!(caps(false), Caps::default());
         // Not wired: the SBI timer is the monitor's, as before.
@@ -1580,7 +1580,7 @@ mod guest_fetch {
     }
 
     #[test]
-    fn a_store_fault_without_htinst_reads_the_32_bit_store_from_the_guest() {
+    fn store_without_htinst_reads_32() {
         assert_eq!(s_type(8, 14, 15, 2), SW_A4_8_A5);
         let mut g = Guest::new(40, 0, &[trap(EXC_STORE_GUEST_PAGE_FAULT, GVA, 0)]).at(PC, SW_A4_8_A5);
         let mut c = ctx(0x2000_0000);
@@ -1590,7 +1590,7 @@ mod guest_fetch {
     }
 
     #[test]
-    fn a_compressed_store_is_read_with_one_fetch_and_skips_two_bytes() {
+    fn compressed_store_one_fetch() {
         let script = [trap(EXC_STORE_GUEST_PAGE_FAULT, GVA, 0), trap(EXC_ECALL_VS, 0, 0)];
         let mut g = Guest::new(40, 0, &script).at(PC, C_SW_A4_8_A5);
         let mut c = ctx(0x2010_0000);
@@ -1604,7 +1604,7 @@ mod guest_fetch {
     }
 
     #[test]
-    fn a_load_read_back_from_the_guest_completes_with_its_sign() {
+    fn guest_load_completes_with_sign() {
         let lw = i_type(0, 10, 2, 9);
         for (insn, size, len, value, reg_after) in [
             (lw, 4, 4, 0x8000_0000, 0xFFFF_FFFF_8000_0000),
@@ -1629,7 +1629,7 @@ mod guest_fetch {
     }
 
     #[test]
-    fn an_unreadable_or_non_memory_instruction_stays_a_fault() {
+    fn non_memory_or_unreadable_faults() {
         let lw = i_type(0, 10, 2, 9);
         for (scause, code, halves, access) in [
             (EXC_STORE_GUEST_PAGE_FAULT, None, 1, StageAccess::Write),
@@ -1654,7 +1654,7 @@ mod guest_fetch {
     }
 
     #[test]
-    fn a_wfi_read_back_from_the_guest_waits_and_skips_it() {
+    fn guest_wfi_waits_and_skips() {
         let mut g = Guest::new(40, 0, &[trap(EXC_VIRTUAL_INSTRUCTION, 0, 0)]).at(PC, WFI);
         let mut c = ctx(0x2040_0000);
         assert_eq!(enter(&mut g, &mut c), Exit::Wait);
@@ -1663,7 +1663,7 @@ mod guest_fetch {
     }
 
     #[test]
-    fn an_aia_access_read_back_from_the_guest_gets_its_file_and_is_retried() {
+    fn guest_aia_gets_file_retry() {
         let script = [trap(EXC_VIRTUAL_INSTRUCTION, 0, 0), trap(EXC_ECALL_VS, 0, 0)];
         let mut g = Guest::new(41, 2, &script).at(PC, CSRR_SIREG);
         let mut c = ctx(0x2050_0000);
@@ -1675,7 +1675,7 @@ mod guest_fetch {
     }
 
     #[test]
-    fn another_csr_read_back_from_the_guest_is_a_fault_without_a_file() {
+    fn other_csr_faults_no_file() {
         let script = [trap(EXC_VIRTUAL_INSTRUCTION, 0, 0), trap(EXC_ECALL_VS, 0, 0)];
         let mut g = Guest::new(42, 2, &script).at(PC, CSRR_SSTATUS);
         let mut c = ctx(0x2060_0000);
@@ -1684,7 +1684,7 @@ mod guest_fetch {
     }
 
     #[test]
-    fn a_trap_that_names_its_instruction_or_is_not_a_data_access_is_never_read_back() {
+    fn non_data_never_read_back() {
         let given_sw = u64::from(SW_A4_8_A5 & !(0x1F << 15));
         for (t, exit) in [
             (trap(EXC_STORE_GUEST_PAGE_FAULT, GVA, given_sw), Exit::Mmio(mmio(true, 4, 14, 4))),

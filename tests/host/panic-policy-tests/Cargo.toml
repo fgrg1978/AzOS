@@ -12,3 +12,7 @@ description = "Host tests for the kernel panic policy's containment predicate (c
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }
+
+# Reproduce the kernel's release profile.
+[profile.release]
+overflow-checks = true

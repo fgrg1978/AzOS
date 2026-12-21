@@ -136,8 +136,8 @@ struct Rig<T> {
 }
 
 macro_rules! rig_impl {
-    ($t:ty) => {
-        #[allow(dead_code)]
+    ($(#[$attr:meta])* $t:ty) => {
+        $(#[$attr])*
         impl Rig<$t> {
             /// An area of `slots` slots to start with, on a medium of `limit` slots.
             fn new(slots: usize, limit: usize) -> Self {
@@ -211,7 +211,10 @@ macro_rules! rig_impl {
     };
 }
 rig_impl!(PF);
-rig_impl!(PT);
+rig_impl!(
+    #[expect(dead_code, reason = "the tight pool fixture only drives the prebuilt swap area")]
+    PT
+);
 
 
 fn run(lba: u64, sectors: u32) -> Run {

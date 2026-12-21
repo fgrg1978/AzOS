@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A wake preempts a worse class, a higher RT priority, or an earlier deadline. An unread deadline preempts: that number lives on the owner hart, so the target compares it. Fair never preempts here. EEVDF runs on that hart's tick.
-//! The waking hart sets `need_resched`. Its enqueue does not doorbell itself. Another hart was already rung. An IPC hand-off that then blocks must not leave `need_resched`, or the woken task pays a spurious `Preempted`.
+//! A wake preempts a worse class, a higher RT priority, or an earlier deadline.
+//! An unread deadline preempts too. That number lives on the owner hart, so the target is the one that compares it.
+//! Fair does not preempt on this path. EEVDF runs on that hart's tick.
+//! The waking hart sets `need_resched` and does not doorbell itself. Another hart was already rung.
+//! An IPC hand-off that then blocks must not leave `need_resched` set, or the woken task takes a spurious `Preempted`.
 
 use crate::rt_core::{dl_rank, edf_before};
 use crate::sc::Class;
@@ -10,7 +13,7 @@ use crate::sc::Class;
 pub struct Running {
     pub class: Class,
     pub prio: u32,
-    /// `None` when the caller is not the owner hart and could not read it.
+    /// `None` if the caller is not the owner hart and could not read the deadline.
     pub deadline: Option<u64>,
 }
 

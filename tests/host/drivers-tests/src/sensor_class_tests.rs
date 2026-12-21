@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The sensor class (`sensors.rs`), the real file.
-//!
-//! The registry is a process-wide static: only
-//! `the_board_block_is_reserved_and_the_thermal_sensors_follow_it` touches it.
+//! Process-wide registry: only `the_board_block_is_reserved_and_the_thermal_sensors_follow_it` touches it.
 
 use super::sensors::{
     self, stream, value, Channel, Quantity, ReadError, Sample, Sensor, SensorChip, Source, Stream, Unit, POWER_CHANNELS,
@@ -11,8 +8,7 @@ use super::sensors::{
 };
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering::SeqCst};
 
-/// Samples carrying their number in the first word, so a reader can see a gap
-/// the log itself cannot (a sample that was never published).
+/// The sample number sits in the first word, so a gap the log never stored is visible.
 fn numbered(n: u64) -> Sample {
     let mut s = Sample::new(&[0u8; 8], 0, n * 10_000_000);
     s.w[0] = n;
@@ -23,8 +19,6 @@ fn number(s: &Sample) -> u64 {
     s.w[0]
 }
 
-/// An IMU's record: three acceleration axes (mg) and three angular rates
-/// (mdps), signed 32-bit.
 static IMU_SHAPE: [Channel; 6] = [
     Channel::new(Quantity::Acceleration, Unit::MilliG, 4, true, -2000, 2000, 100),
     Channel::new(Quantity::Acceleration, Unit::MilliG, 4, true, -2000, 2000, 100),
@@ -37,15 +31,7 @@ static IMU_SHAPE: [Channel; 6] = [
 static VIRTUAL_LOG: Stream = stream();
 static VIRTUAL: Sensor = Sensor::new(&IMU_SHAPE, Source::Stream(&VIRTUAL_LOG));
 
-/// **A stream loses no sample at the rate it is read.** A virtual IMU is driven
-/// for `TICKS` acquisitions at rate R while one reader drains it every
-/// `STREAM_DEPTH / 2` ticks (a reader that keeps up at half the depth). Every
-/// acquisition reaches the reader, in order, with no gap, and the reader's
-/// overrun count is zero.
-///
-/// **Canary** (`sensor-drop-canary`): the producer drops every 10th sample.
-/// The log's head stays contiguous, so only the comparison with the number of
-/// acquisitions notices: `delivered` is 90 for 100 ticks and the numbers skip.
+/// Canary (`sensor-drop-canary`): a contiguous head hides a dropped sample. Only `delivered` and the numbers show the gap.
 #[test]
 fn a_stream_loses_no_sample_at_the_rate_it_is_read() {
     const TICKS: u64 = 100;
@@ -73,10 +59,7 @@ fn a_stream_loses_no_sample_at_the_rate_it_is_read() {
 static SLOW_LOG: Stream = stream();
 static SLOW: Sensor = Sensor::new(&IMU_SHAPE, Source::Stream(&SLOW_LOG));
 
-/// A reader that falls further behind than the stream's depth is told how many
-/// samples it lost, and goes on from the oldest one kept.
-///
-/// **Canary:** `Reader::next` skips the loss without returning it (rings'
+/// Canary: `Reader::next` skips the loss without returning it (rings'
 /// `canary-no-overrun` path): the count stays 0 and the row goes red.
 #[test]
 fn a_reader_that_falls_behind_counts_what_it_lost() {
@@ -94,8 +77,6 @@ fn a_reader_that_falls_behind_counts_what_it_lost() {
 static LATEST_LOG: Stream = stream();
 static LATEST: Sensor = Sensor::new(&IMU_SHAPE, Source::Stream(&LATEST_LOG));
 
-/// A read of a stream is the newest sample with the time it was acquired;
-/// before the first publish it is not ready.
 #[test]
 fn a_read_of_a_stream_is_the_newest_sample() {
     assert_eq!(LATEST.read(), Err(ReadError::NotReady));
@@ -107,9 +88,7 @@ fn a_read_of_a_stream_is_the_newest_sample() {
     assert_eq!(s.acq_ns, 20_000_000, "stamped when it was acquired");
 }
 
-/// The IMU's record: six little-endian i32, signed, decoded by its channels.
-///
-/// **Canary:** read a signed channel as unsigned: -1000 mg reads back as
+/// Canary: read a signed channel as unsigned: -1000 mg reads back as
 /// 4294966296.
 #[test]
 fn a_channel_decodes_its_value_from_the_record() {
@@ -145,10 +124,7 @@ static BUS: Sensor = Sensor::new(&POWER_CHANNELS, Source::Chip(&BUS_CHIP));
 static REGS: Sensor = Sensor::new(&POWER_CHANNELS, Source::Chip(&REG_CHIP));
 static NONE: Sensor = Sensor::new(&IMU_SHAPE, Source::Unsupported);
 
-/// A chip is read when asked and says whether the read may sleep; a stream
-/// and an unsupported record never do.
-///
-/// **Canary:** answer `false` for a chip: the bus-attached chip is then served
+/// Canary: answer `false` for a chip: the bus-attached chip is then served
 /// from a ring pass.
 #[test]
 fn a_chip_is_read_when_asked_and_says_whether_it_may_sleep() {
@@ -161,8 +137,6 @@ fn a_chip_is_read_when_asked_and_says_whether_it_may_sleep() {
 
 static SCRIPTED: AtomicI32 = AtomicI32::new(0);
 
-/// A thermal zone's sensor: whatever the test scripted, as the board's
-/// temperature channel.
 struct Thermometer;
 
 impl SensorChip for Thermometer {
@@ -180,13 +154,7 @@ static ACCEL: Sensor = Sensor::new(&IMU_SHAPE, Source::Unsupported);
 static CENTI_CHANNELS: [Channel; 1] = [Channel::new(Quantity::Temperature, Unit::CentiDegC, 4, true, -4000, 12_500, 0)];
 static CENTI: Sensor = Sensor::new(&CENTI_CHANNELS, Source::Unsupported);
 
-/// The numbers of the topology's sensor endpoints are reserved before anything
-/// registers, whoever produces them: a vacant one reads nothing, an attached
-/// one is the producer's, and a thermal zone's sensors take the numbers after
-/// the block on every image. A zone reads the temperature of the instance it
-/// names, and only a temperature.
-///
-/// **Canary:** skip the reservation (`reserve_board_block` does nothing): the
+/// Canary: skip the reservation (`reserve_board_block` does nothing): the
 /// thermometer takes instance 0 and the assertion on the block's end fails.
 /// Admit every value in `temperature_mdeg` (skip the range check): the fault
 /// reads as a temperature.
@@ -223,12 +191,7 @@ fn the_board_block_is_reserved_and_the_thermal_sensors_follow_it() {
 
 static THERMOMETERS: [&Sensor; 3] = [&THERMOMETER, &THERMOMETER, &THERMOMETER];
 
-/// **A board whose sensors do not all fit takes no instance.** Three
-/// temperature channels asked of a table with two free slots: refused, and the
-/// slots are still free for a board that fits (no number is left registered
-/// with nobody to use it).
-///
-/// **Canary.** Drop the room check in `Instances::register_boards`: the first
+/// Canary. Drop the room check in `Instances::register_boards`: the first
 /// two are taken before the third is refused, and the small board no longer fits.
 #[test]
 fn a_board_that_does_not_fit_takes_no_instance() {

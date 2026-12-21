@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! L3 masks live in each domain, so every hart writes them before its first tag after the plan changes (SDM Vol. 3B ch. 18.19).
-//! An MSR is written only when CPUID says it exists. There is no MSR fault fixup. RMID stays 0.
+//! L3 masks live in each cache domain, so each CPU writes them before its first tag after the plan changes (SDM Vol. 3B ch. 18.19).
+//! An MSR is written only when CPUID says it exists. There is no fault fixup. RMID stays 0.
 
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering};
 
@@ -78,7 +78,9 @@ pub const fn mba_delay(pct: u32, max_delay: u8) -> Option<u32> {
     Some(if d > max_delay as u32 { max_delay as u32 } else { d })
 }
 
-/// CPUID.(7,0):EDX and CPUID.80000008H:EBX, masked by the Kconfig policies.
+/// Decode flush support from CPUID.(7,0):EDX and CPUID.80000008H:EBX.
+/// Pass `true` for both flags to report hardware support. Pass the
+/// `X86_IBPB` and `X86_L1D_FLUSH` allowances to select the enabled mechanisms.
 pub const fn flush_caps(l7_edx: u32, e8_ebx: u32, ibpb_allowed: bool, l1d_allowed: bool) -> u8 {
     let mut m = 0;
     if ibpb_allowed && (l7_edx & (1 << 26) != 0 || e8_ebx & (1 << 12) != 0) {
@@ -98,7 +100,7 @@ static CAPS: AtomicU8 = AtomicU8::new(0);
 /// The plan generation each CPU last wrote its cache domain's masks for.
 static PROGRAMMED: [AtomicU32; azos_limits::NR_CPUS] = [const { AtomicU32::new(0) }; azos_limits::NR_CPUS];
 
-/// `rdt` is `None` when the Kconfig policy forbids reading it.
+/// Pass `None` when `X86_RDT` disables use of the detected capabilities.
 pub fn select(rdt: Option<Rdt>, caps: u8) -> Rdt {
     let r = rdt.unwrap_or(Rdt::NONE);
     CBM_LEN.store(r.cbm_len, Ordering::Relaxed);

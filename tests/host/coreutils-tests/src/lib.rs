@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests of the native basic utilities. `Mem` is a `Host` over an
-//! in-memory tree, so a tool runs here exactly as it does in `TOOLBOX.ELF`.
+//! Host tests of the native utilities. `Mem` is an in-memory `Host`, so a tool runs as it does in `TOOLBOX.ELF`.
 
 use azos_coreutils::host::*;
 use std::collections::BTreeMap;
@@ -338,7 +337,7 @@ impl Host for Mem {
     }
 }
 
-/// Run `name` with `args` on `m` with the default scratch; the status.
+/// Run `name` with `args` on `m` using the default scratch. Returns the status.
 pub fn run(m: &mut Mem, name: &str, args: &[&str]) -> i32 {
     run_with(m, name, args, azos_coreutils::SCRATCH_BYTES)
 }

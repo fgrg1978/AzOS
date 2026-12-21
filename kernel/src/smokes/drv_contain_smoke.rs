@@ -1,31 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The buzzer's placement through a fault and a deadline (elasticity). Feature `drv-contain-smoke`; the gate row builds it
-//! with Kconfig `PANIC_POLICY_CONTAIN`, on the drivers disk, and with
-//! `DRV_BUZZER_CALL_BUDGET_US` between what a call costs in the kernel and in
-//! ring 3 (a few microseconds) for the deadline half.
-//!
-//! An observer task, from whichever host the driver starts in:
-//!
-//! 1. *Deadline* (starts in ring 3, budget set): it calls until the driver
-//!    has moved into the kernel; the calls broke the row's budget and the
-//!    kernel host's measured cost fit it.
-//! 2. The kernel host does its job: a 50 ms tone, then no call for
-//!    [`ENDED_WAIT_MS`] (a call would also advance it); the tone has ended
-//!    only if the host task advanced it, so the PWM channel is off.
-//! 3. *Fault*: the host is asked to panic (on its next step, holding no lock)
-//!    and woken with a beep. The panic is contained, and the driver must come
-//!    back in ring 3, behind the same endpoint, as a different task; a tone
-//!    ends there too.
-//! 4. *Hold-off* (budget set): ring-3 calls break the budget again and the
-//!    driver is NOT moved back into the code that just faulted.
-//! 5. The decisions: every move and refusal above is a `Rule::Placement`
-//!    record, in the order it happened, with the cause of each refusal.
-//!
-//! One verdict line: `[DRVCONTAIN] PASS ...` or `[DRVCONTAIN] FAIL <why>`.
-//! With the supervisor off (`sup-canary`) the fault is never acted on; with
-//! the panic not contained the machine resets and prints no verdict; with
-//! `placement-norecord-canary` the moves happen and step 5 fails.
+//! Buzzer placement through a fault and a deadline (`drv-contain-smoke`, Kconfig `PANIC_POLICY_CONTAIN`).
+//! With the supervisor off (`sup-canary`) the fault is never acted on. An uncontained panic resets the machine and prints no verdict.
+//! `placement-norecord-canary`: the moves happen and the placement-record check fails.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -35,11 +12,9 @@ use azos_topology::placement::{Cause, Host, Move, Reason};
 use azos_records::kprintln;
 use azos_time::{now, TIMER_FREQ};
 
-/// How long the observer waits for the host (first start, and successor).
 const HOST_WAIT_MS: u64 = 5_000;
-/// How long a 50 ms tone gets to end with no call made.
+/// Longer than the 50 ms tone, and no call is made, so only the serving host can end it.
 const ENDED_WAIT_MS: u64 = 1_500;
-/// Tone length.
 const TONE_MS: u32 = 50;
 
 static PANIC_REQUEST: AtomicBool = AtomicBool::new(false);
@@ -59,8 +34,7 @@ fn sleep_until(deadline: u64) {
     }
 }
 
-/// Wait until a driver serves, in the host `want` (any when `None`), as a
-/// task other than `not`. Its TID.
+/// TID of a serving driver in `want` (`None` is any host), other than `not`.
 fn serving_other_than(not: u32, want: Option<Host>) -> Option<u32> {
     let end = now() + ms(HOST_WAIT_MS);
     while now() < end {
@@ -76,8 +50,6 @@ fn pwm_on() -> bool {
     azos_drv_actuator::pwm::pwm_get(BUZZER_PWM_CHANNEL).is_some_and(|c| c.enabled)
 }
 
-/// A tone that only the serving host can end: `(started, on while playing,
-/// off after ENDED_WAIT_MS)`.
 fn tone_ends() -> (bool, bool, bool) {
     let started = buzzer_tone(440, TONE_MS);
     let on = pwm_on();
@@ -85,8 +57,7 @@ fn tone_ends() -> (bool, bool, bool) {
     (started, on, !pwm_on())
 }
 
-/// Call until the driver has moved to `to`, at most `n` calls (each a timed
-/// call the controller sees). Whether it did.
+/// Each `buzzer_off` is a timed call the controller sees. True once the driver is in `to`.
 fn call_until(to: Host, n: u32) -> bool {
     for _ in 0..n {
         let _ = buzzer_off();
@@ -98,8 +69,7 @@ fn call_until(to: Host, n: u32) -> bool {
     host() == Some(to)
 }
 
-/// The placement decisions from id `after`, oldest first: `(verdict, move,
-/// cause)`.
+/// Decisions after `after`, oldest first: `(verdict, move, cause)`.
 fn placements(after: u64) -> ([(u8, Move, Option<Cause>); 8], usize) {
     let blank = (0u8, Move { from: Host::Kernel, to: Host::Ring3, reason: Reason::Fault }, None);
     let mut out = [blank; 8];
@@ -118,7 +88,6 @@ fn placements(after: u64) -> ([(u8, Move, Option<Cause>); 8], usize) {
     (out, k)
 }
 
-/// Create the observer. Called from `kernel_main` with the other smokes.
 pub(crate) fn spawn() {
     azos_sched::task_create("drvcontain-obs", observer_task, 0,
         azos_sched::DEFAULT_PRIORITY);
@@ -139,7 +108,6 @@ fn observer_task(_: usize) {
     let mut want: [(u8, Move, Option<Cause>); 4] = [(0, Move { from: Host::Kernel, to: Host::Ring3, reason: Reason::Fault }, None); 4];
     let mut n_want = 0;
 
-    // 1. Deadline: ring 3 -> kernel.
     let mut host_tid = first;
     if host() == Some(Host::Ring3) && budget > 0 {
         if !call_until(Host::Kernel, 200) {
@@ -160,12 +128,10 @@ fn observer_task(_: usize) {
         return;
     }
 
-    // 2. The kernel host does its job.
     let before = tone_ends();
     kprintln!("[DRVCONTAIN] kernel host tid={} before: started={} on={} ended={}",
         host_tid, before.0, before.1, before.2);
 
-    // 3. Fault: kernel -> ring 3.
     let contained0 = azos_common::panic_policy::contained_count();
     PANIC_REQUEST.store(true, Ordering::Release);
     // The call wakes the host, whose next step panics.
@@ -178,7 +144,6 @@ fn observer_task(_: usize) {
     want[n_want] = (Verdict::Place as u8, Move { from: Host::Kernel, to: Host::Ring3, reason: Reason::Fault }, None);
     n_want += 1;
 
-    // 4. Hold-off: slow ring-3 calls do not move it back.
     if budget > 0 && heir.is_some() {
         for _ in 0..40 {
             let _ = buzzer_off();
@@ -189,7 +154,6 @@ fn observer_task(_: usize) {
     }
     let stayed = host() == Some(Host::Ring3);
 
-    // 5. The decisions.
     let (got, n_got) = placements(decisions0);
     let _ = azos_actuation::logger::logger_flush();
     let records_ok = n_got == n_want && got[..n_got] == want[..n_want];

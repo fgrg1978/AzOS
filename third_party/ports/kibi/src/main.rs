@@ -1,4 +1,8 @@
 //! # Kibi
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 use kibi::{Error, run, stdin};
 

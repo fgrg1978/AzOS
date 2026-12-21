@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# crates/drivers/virtio/Kconfig.virtio-input-snd — virtio input and sound
+
+config DRV_VIRTIO_INPUT
+    # cargo-feature: virtio-input
+    bool "virtio-input keyboards and mice (QEMU)"
+    default n if PRESET_MICROVM
+    default n if HWCLASS_EMBEDDED
+    default y
+    help
+      Kernel feature `virtio-input` (crates/drivers/virtio/src/virtio/
+      input.rs, wired by kernel/src/boot/input_irq.rs): finds virtio-input
+      devices in the virtio-mmio window (QEMU `-device virtio-keyboard-device`
+      / `virtio-mouse-device` / `virtio-tablet-device`, `-device
+      virtio-keyboard-pci` is not driven) and takes their events by
+      interrupt on riscv64, aarch64 and x86_64 (microvm). A keyboard's key
+      presses become bytes in the console's RX ring (US keymap, shift, ctrl,
+      caps lock, Enter, Backspace), read by the same single owner of console
+      input as the UART: the shell works with no UART input. Mouse and
+      tablet events, the wheel, the modifier keys and keys with no byte
+      (arrows, F-keys) are published into the input event ring that the
+      ring-3 terminal server drains (arrows become escape sequences; the
+      mouse selects, pastes and scrolls the framebuffer console as gpm
+      does). With no such device on
+      the machine nothing prints and nothing changes; a board with no
+      virtio-mmio window (K1) compiles the driver as a stub that
+      touches no address. n: the boot wiring and the interrupt arms are not
+      compiled. Off by default on a small board (HWCLASS_EMBEDDED), which
+      starts only the drivers its topology names; its defconfig sets it
+      to ask for one.
+
+config DRV_VIRTIO_SND
+    # cargo-feature: virtio-snd
+    bool "virtio-sound audio device (QEMU)"
+    default n if PRESET_MICROVM
+    default n if HWCLASS_EMBEDDED
+    default y
+    help
+      Kernel feature `virtio-snd` (crates/drivers/virtio/src/virtio/snd.rs,
+      virtio spec 1.2 section 5.14, wired by kernel/src/boot/snd_irq.rs and
+      served by crates/core/syscall/src/sound_host.rs): finds the virtio
+      sound device in the virtio-mmio window (QEMU `-device
+      virtio-sound-device`) or on the PCI bus (`-device virtio-sound-pci`,
+      with DRV_PCI; one MSI-X vector for the control, transmit and receive
+      queues), reads its PCM streams, jacks and channel maps, and serves the
+      kernel's `Sound` interface (the endpoint `sound.0`, azos_devif::sound)
+      over its one playback stream and one capture stream: a client opens a
+      stream on an arena and two queues of period slots, posts periods and
+      drains. The device DMAs from or into the client's arena itself (a
+      Contig memory object the kernel pins for the stream's life), the
+      completions come by interrupt, and the interrupt handler only wakes
+      the device pump (`dev-pump`). A capture stream also needs AUDIO_CAPTURE
+      and the `mic` effect of the caller's class (userspace/services/audiod/Kconfig.audio). With
+      no such device nothing prints and nothing changes. n: the driver's
+      boot wiring, the interrupt arms and the `Sound` endpoint are not
+      compiled. Off by default on a small board (HWCLASS_EMBEDDED), which
+      has no virtual hardware: native drivers only.
+
+      Cost: the driver's static state, one control queue and two stream
+      queues of 16 entries plus a few request lines, in RAM (the
+      `Device` singleton); the host's two stream records. Not measured yet.

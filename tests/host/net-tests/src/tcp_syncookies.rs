@@ -21,7 +21,10 @@ fn seeded_pool(buf: &mut [u8]) -> bool {
 }
 
 /// Guard from `tcp_rx::begin`, plus the entropy source. Drop clears it: a cookie needs a secret the pool drew.
-struct Run(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+struct Run(
+    #[expect(dead_code, reason = "the guard holds the fixture lock through teardown")]
+    std::sync::MutexGuard<'static, ()>,
+);
 
 impl Drop for Run {
     fn drop(&mut self) {
@@ -34,7 +37,7 @@ fn begin_with(seeded: bool) -> Run {
     let g = tcp_rx_begin();
     tcp::reset_isn_secret();
     tcp::reset_cookie_budget();
-    *super::random::SOURCE.lock().unwrap() = if seeded { Some(seeded_pool) } else { None };
+    *super::random::SOURCE.lock().unwrap() = Some(if seeded { seeded_pool } else { azos_crypto::rng::fill_any });
     Run(g)
 }
 
@@ -163,7 +166,7 @@ fn a_cookie_expires_after_two_periods() {
     assert!(sent().iter().any(|o| o.flags & RST != 0));
 }
 
-/// Unseeded, the key is the published default, so a cookie would be one anyone could compute.
+/// An unseeded draw cannot authenticate a SYN cookie.
 #[test]
 fn an_unseeded_listener_reaps_instead_of_minting_a_cookie() {
     let _g = begin_with(false);
@@ -194,12 +197,34 @@ fn a_pool_seeded_after_init_rekeys_the_isn_and_enables_cookies() {
     let late = dial();
     tcp::reset_isn_secret();
     let reference = dial();
-    assert_ne!(late, unseeded, "the ISN is still keyed by the default after the pool was seeded");
+    assert_ne!(late, unseeded, "the ISN still uses the weak key after the pool was seeded");
     assert_eq!(late, reference, "the late draw is the same key an init-time draw gives");
     let f = flood(7712, 41820);
     let synack = syn(7712, 42712, 0x7400_0000, &mss(1460));
     flood_intact(7712, &f);
     let _ = synack;
+}
+
+/// Below the half-open cap no cookie is drawn: the SYN path itself must rekey.
+#[test]
+fn seeded_pool_rekeys_passive_isn() {
+    let _g = begin_with(false);
+    let answer = || {
+        for idx in 0..TCP_MAX_CONNS { tcp::close(idx); tcp::close(idx); }
+        assert!(tcp::listen(7715) >= 0);
+        wire::clear_sent();
+        deliver(&seg(42715, 7715, 0x7600_0000, 0, SYN, WIN, &mss(1460), &[]));
+        let sa = last();
+        assert_eq!(sa.flags & (SYN | ACK | RST), SYN | ACK, "a SYN-ACK");
+        sa.seq
+    };
+    let unseeded = answer();
+    *super::random::SOURCE.lock().unwrap() = Some(seeded_pool);
+    let late = answer();
+    tcp::reset_isn_secret();
+    let reference = answer();
+    assert_ne!(late, unseeded, "the SYN-ACK still uses the weak key after the pool was seeded");
+    assert_eq!(late, reference, "the late draw is the same key an init-time draw gives");
 }
 
 /// Each cookie is an HMAC for a packet nobody authenticated. Past the budget a SYN reaps, rather than the listener going deaf.

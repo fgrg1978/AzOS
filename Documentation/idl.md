@@ -262,7 +262,7 @@ call is a message in the wire form above on that endpoint.
   holds when a driver can move between the two.
 - **Another node.** An endpoint whose name starts with `rpc-` is a proxy served
   by the RPC server; a lost link surfaces as `IdlError::NoConnection`, and a
-  real-time caller is refused with `-ERTPROXY` ([ipc.md](ipc.md#endpoints)).
+  real-time caller is refused with `RtProxy` ([ipc.md](ipc.md#endpoints)).
 
 A task finds the endpoint capability its topology row grants with
 `azos_libsys::dev::lookup(key, badge)`. An image profile names the device

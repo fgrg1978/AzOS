@@ -48,10 +48,9 @@ PT_GNU_STACK = 0x6474E551
 EM_RISCV, EM_AARCH64, EM_X86_64 = 243, 183, 62
 
 # image -> [(root function, symbol whose size is the stack that thread runs on)]
-# None today: `MLSRV.ELF` served its endpoint on a thread of its own (a 44 KiB
-# static) while its main thread served the driver-server queue; it serves on its
-# main thread now and the main-thread chain covers it.
-THREADS = {}
+# `ina_drv.elf` samples the chip on a thread of its own, on the 8 KiB static
+# `SAMPLER_STACK`; its main thread serves the endpoints on the program's stack.
+THREADS = {"ina_drv.elf": [("ina_drv::sampler_thread", "ina_drv::SAMPLER_STACK")]}
 
 
 def config_kb(path, key, default):
@@ -177,6 +176,7 @@ def self_test():
         expect("config_kb set", config_kb(cfg, "USER_STACK_SIZE_KB", 1), 16)
         expect("config_kb absent", config_kb(cfg, "USER_STACK_MAX_KB", 256), 256)
         expect("config_kb no file", config_kb(os.path.join(d, "missing"), "USER_STACK_SIZE_KB", 7), 7)
+    expect("THREADS keys are built image names", [k for k in THREADS if k != k.lower() or not k.endswith(".elf")], [])
     # aarch64 frames as LLVM writes them: pre-indexed saves and `sub sp` in
     # one or two steps, a `lsl #12` immediate, a reservation after a call
     # (the frame is the deepest point, not the prologue), and a leaf that

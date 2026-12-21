@@ -5,29 +5,28 @@
 //!
 //! # Coordinates
 //!
-//! * A **layer** sits at (`x`, `y`) in LOGICAL pixels, which may be negative or
-//!   past the screen (a window dragged half out). Its buffer is `buf_w` x
-//!   `buf_h` pixels at `buffer_scale` buffer pixels per logical pixel, so its
-//!   logical size is `buf_w / buffer_scale` x `buf_h / buffer_scale`.
-//! * The **output** is `width` x `height` DEVICE pixels, the mode the scanout
-//!   runs, at `scale` device pixels per logical pixel (HiDPI). A layer's origin
-//!   and size in device pixels are the logical ones times `scale`, and its buffer
-//!   is shown at `scale / buffer_scale` (see [`crate::blit`]): a 1x buffer on a
-//!   2x output is doubled, a 2x buffer on a 2x output is copied, a 2x buffer on
-//!   a 1x output is halved by taking every other pixel.
-//! * Damage is always in device pixels, cut to the output, so it is what
+//! * A **layer** sits at (`x`, `y`) in logical pixels. That origin may be
+//!   negative or past the screen (a window dragged half out). The buffer is
+//!   `buf_w` x `buf_h` pixels at `buffer_scale` buffer pixels per logical
+//!   pixel, so the logical size is `buf_w / buffer_scale` x
+//!   `buf_h / buffer_scale`.
+//! * The **output** is `width` x `height` device pixels, the mode the scanout
+//!   runs, at `scale` device pixels per logical pixel (HiDPI). A layer's
+//!   device origin and size are the logical ones times `scale`. The buffer is
+//!   shown at `scale / buffer_scale` (see [`crate::blit`]): 1x on a 2x output
+//!   is doubled, 2x on 2x is copied, 2x on 1x keeps every other pixel.
+//! * Damage is device pixels, cut to the output, which is what
 //!   `Present::new(..).check(..)` accepts.
-//! * The **cursor** is in device pixels: its image is authored for the scale
-//!   in use, and a pointer is a position on the screen, not in a window.
+//! * The **cursor** is device pixels. Its image is authored for the scale in
+//!   use. A pointer is a position on the screen, not inside a window.
 //!
 //! # Frame
 //!
-//! Every change to the scene records the pixels it changes. [`Compositor::frame`]
-//! repaints exactly those: for each damage rectangle it draws the background (or,
-//! when a layer that covers the rectangle exists, starts from the topmost
-//! such layer), then every layer above it in z-order, then the cursor, so
-//! the pixels of a frame depend on the scene alone and not on the order of the
-//! rectangles. It hands the damage back for `Display::present`.
+//! Each scene change records the pixels it changes. [`Compositor::frame`]
+//! repaints just those. For each rectangle it paints the background, or
+//! starts at the topmost layer that covers the rectangle, then every layer
+//! above that, then the cursor. Any order of those rectangles paints the same
+//! pixels. The damage goes back to `Display::present`.
 
 use crate::blit::{blend_argb, blit_scaled, dst_range, fill};
 use crate::damage::Damage;
@@ -35,9 +34,9 @@ use crate::geom::{intersect, Span};
 use crate::image::{Sink, Source};
 use azos_devif::display::Rect;
 
-/// Largest HiDPI factor, for the output and for a buffer.
+/// Largest HiDPI factor, output or buffer.
 pub const SCALE_MAX: u32 = 4;
-/// Largest cursor image side, pixels.
+/// Largest cursor image side, in pixels.
 pub const CURSOR_MAX: usize = 64;
 
 /// What a scene change can refuse.
@@ -62,8 +61,8 @@ pub struct Output {
 }
 
 impl Output {
-    /// `width` x `height` device pixels (each 1..=65535, what a `Rect` holds) at
-    /// `scale` (1..=[`SCALE_MAX`]).
+    /// `width` x `height` device pixels, each 1..=65535 (what a `Rect` holds),
+    /// at `scale` 1..=[`SCALE_MAX`].
     pub const fn new(width: u32, height: u32, scale: u32) -> Option<Output> {
         if width == 0 || height == 0 || width > u16::MAX as u32 || height > u16::MAX as u32 || scale == 0 || scale > SCALE_MAX {
             return None;
@@ -84,7 +83,7 @@ impl Output {
     }
 }
 
-/// One window's place in the scene. `id` is the server's own name for the layer
+/// One window's place in the scene. `id` is the server's name for the layer
 /// (the client it serves), not a Display surface id.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Layer {
@@ -92,7 +91,7 @@ pub struct Layer {
     /// Top left, logical pixels.
     pub x: i32,
     pub y: i32,
-    /// The buffer's size in buffer pixels (each 1..=65535), a multiple of
+    /// Buffer size in buffer pixels, each 1..=65535 and a multiple of
     /// `buffer_scale`.
     pub buf_w: u32,
     pub buf_h: u32,
@@ -107,7 +106,7 @@ impl Layer {
         self.buffer_scale != 0 && self.buffer_scale <= SCALE_MAX && ok(self.buf_w) && ok(self.buf_h)
     }
 
-    /// Where it lands on the screen, device pixels.
+    /// Where the layer lands, in device pixels.
     fn span(&self, scale: u32) -> Span {
         let s = scale as i64;
         let (x0, y0) = (self.x as i64 * s, self.y as i64 * s);
@@ -128,11 +127,11 @@ pub trait Sources {
 /// What [`Compositor::frame`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Frame {
-    /// What was repainted, to present.
+    /// What was repainted, ready to present.
     pub damage: Damage,
-    /// Layers not drawn (no buffer for the id, or one smaller than the layer
-    /// says) and rows the sink or a source could not give. Zero in a server that
-    /// has attached everything it composes.
+    /// Layers left undrawn (no buffer for the id, or a buffer smaller than the
+    /// layer claims) and rows the sink or a source could not give. Zero when
+    /// the server has attached everything it composes.
     pub missing: u32,
 }
 
@@ -149,7 +148,7 @@ struct Cursor {
 }
 
 impl Cursor {
-    /// Its box on the screen, device pixels; empty when hidden or without an image.
+    /// On-screen box, device pixels. `None` when hidden or without an image.
     fn span(&self) -> Option<Span> {
         if !self.visible || self.w == 0 {
             return None;
@@ -171,8 +170,8 @@ pub struct Compositor<const N: usize> {
 }
 
 impl<const N: usize> Compositor<N> {
-    /// An empty scene of `background` (`0x00RRGGBB`) over `out`, all of it
-    /// damaged.
+    /// An empty scene of `background` (`0x00RRGGBB`) over `out`, with the whole
+    /// output damaged.
     pub fn new(out: Output, background: u32) -> Compositor<N> {
         let mut damage = Damage::new();
         damage.add(out.full());
@@ -200,15 +199,15 @@ impl<const N: usize> Compositor<N> {
         &self.damage
     }
 
-    /// Run on another mode (the connector's, after a claim): everything is
-    /// repainted.
+    /// Compose for another mode, the connector's after a claim. The next frame
+    /// repaints everything.
     pub fn set_output(&mut self, out: Output) {
         self.out = out;
         self.damage_all();
     }
 
-    /// Repaint everything at the next frame (the screen was taken and given
-    /// back, so its contents are not ours).
+    /// Damage the whole output for the next frame. The screen was taken and
+    /// given back, so what is on it is not ours.
     pub fn damage_all(&mut self) {
         self.damage.clear();
         self.damage.add(self.out.full());
@@ -218,7 +217,7 @@ impl<const N: usize> Compositor<N> {
         self.layers().iter().position(|l| l.id == id).ok_or(Error::NoLayer)
     }
 
-    /// The on-screen part of layer `i`, if it shows anything.
+    /// On-screen part of `l`, if any of it shows.
     fn shown(&self, l: &Layer) -> Option<Rect> {
         if l.visible { l.span(self.out.scale).clip(self.out.width, self.out.height) } else { None }
     }
@@ -235,7 +234,7 @@ impl<const N: usize> Compositor<N> {
         }
     }
 
-    /// Put a new layer on top of the others.
+    /// Add a layer above the others.
     pub fn add(&mut self, layer: Layer) -> Result<(), Error> {
         if !layer.valid() {
             return Err(Error::Geometry);
@@ -298,7 +297,7 @@ impl<const N: usize> Compositor<N> {
         Ok(())
     }
 
-    /// The client attached a buffer of another size or factor.
+    /// The client attached a buffer with a different size or factor.
     pub fn set_buffer(&mut self, id: u32, buf_w: u32, buf_h: u32, buffer_scale: u32) -> Result<(), Error> {
         let i = self.index(id)?;
         let old = self.layers[i];
@@ -316,14 +315,14 @@ impl<const N: usize> Compositor<N> {
         let i = self.index(id)?;
         if self.layers[i].visible != visible {
             self.layers[i].visible = visible;
-            // Shown or hidden, it is the same rectangle that changes.
+            // Showing or hiding changes the same rectangle.
             self.damage_span(self.layers[i].span(self.out.scale));
         }
         Ok(())
     }
 
-    /// The client drew in `rect` of its buffer (buffer pixels; `None` is all of
-    /// it).
+    /// The client painted `rect` of its buffer, in buffer pixels. `None` means
+    /// the whole buffer.
     pub fn damage_layer(&mut self, id: u32, rect: Option<Rect>) -> Result<(), Error> {
         let i = self.index(id)?;
         let l = self.layers[i];
@@ -339,8 +338,8 @@ impl<const N: usize> Compositor<N> {
         Ok(())
     }
 
-    /// The cursor's image: `w` x `h` straight-alpha `0xAARRGGBB` pixels, the
-    /// pixel (`hot_x`, `hot_y`) of which is the pointer's position.
+    /// Cursor image, `w` x `h` straight-alpha `0xAARRGGBB` pixels. (`hot_x`,
+    /// `hot_y`) is the pixel under the pointer.
     pub fn set_cursor_image(&mut self, w: usize, h: usize, hot_x: i32, hot_y: i32, px: &[u32]) -> Result<(), Error> {
         let fits = w != 0 && h != 0 && w <= CURSOR_MAX && h <= CURSOR_MAX && px.len() == w * h;
         if !fits || hot_x < 0 || hot_y < 0 || hot_x as usize >= w || hot_y as usize >= h {
@@ -356,7 +355,7 @@ impl<const N: usize> Compositor<N> {
         Ok(())
     }
 
-    /// The pointer is at (`x`, `y`), device pixels.
+    /// Put the pointer at (`x`, `y`), device pixels.
     pub fn move_cursor(&mut self, x: i32, y: i32) {
         self.damage_cursor();
         self.cursor.x = x;
@@ -378,7 +377,7 @@ impl<const N: usize> Compositor<N> {
         }
     }
 
-    /// Repaint the damage into `sink` and hand it back for the present.
+    /// Repaint the pending damage into `sink` and return it for the present.
     pub fn frame<S: Sources + ?Sized, K: Sink + ?Sized>(&mut self, sources: &S, sink: &mut K) -> Frame {
         let damage = core::mem::take(&mut self.damage);
         let mut missing = 0;
@@ -388,7 +387,7 @@ impl<const N: usize> Compositor<N> {
         Frame { damage, missing }
     }
 
-    /// The buffer of `l` if it can be drawn.
+    /// Buffer for `l`, when one is attached and at least as big as the layer says.
     fn buffer<'a, S: Sources + ?Sized>(sources: &'a S, l: &Layer) -> Option<&'a dyn Source> {
         let src = sources.source(l.id)?;
         (src.width() >= l.buf_w && src.height() >= l.buf_h).then_some(src)
@@ -396,8 +395,8 @@ impl<const N: usize> Compositor<N> {
 
     fn paint<S: Sources + ?Sized, K: Sink + ?Sized>(&self, sources: &S, sink: &mut K, clip: Rect, missing: &mut u32) {
         let scale = self.out.scale;
-        // Layers are opaque: nothing below the topmost one that covers the
-        // clip shows through.
+        // Layers are opaque. Nothing under the topmost layer that covers the
+        // clip can show through.
         let covering = self.layers().iter().rposition(|l| {
             l.visible && l.span(scale).covers(clip) && Self::buffer(sources, l).is_some()
         });

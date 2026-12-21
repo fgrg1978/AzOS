@@ -33,6 +33,9 @@ pub trait ArchPlatform: Send + Sync + crate::lazy_fp::UserFp {
 
     fn cpu_seed(&self, out: &mut [u8]) -> crate::entropy::CpuSeed;
 
+    /// Seed bytes the boot loader handed over outside the device tree (x86_64: the EFI random-seed table). Taken once; 0 when there are none.
+    fn boot_seed(&self, _out: &mut [u8]) -> usize { 0 }
+
     fn user_root_word(&self, root_phys: usize, asid: u16) -> usize;
 
     fn user_root_asid(&self, _word: usize) -> u16 { 0 }
@@ -143,7 +146,8 @@ pub trait ArchPlatform: Send + Sync + crate::lazy_fp::UserFp {
 
     fn fork_regs_clear_clobbers(&self, r: &mut Self::ForkRegs);
 
-    fn fork_regs_spawn_start(&self, r: &mut Self::ForkRegs, user_sp: u64, arg1: u64);
+    /// Set SP and the startup and tagged seed arguments for a fresh image.
+    fn fork_regs_spawn_start(&self, r: &mut Self::ForkRegs, user_sp: u64, startup: u64, seed_word: u64);
 
     /// x86_64 enters as if called: with `arg`, `rsp` is `stack - 8` and `rsi` holds `stack`.
     fn fork_regs_thread_start(&self, r: &mut Self::ForkRegs, stack: u64, tls: Option<u64>, arg: Option<u64>);
@@ -195,8 +199,13 @@ pub struct MsiHooks {
     pub free: fn(u32),
     /// riscv64: an IMSIC file is enabled by its own hart only.
     pub enable: fn(u32, u32) -> bool,
-    pub message: fn(u32, u32) -> Option<(u64, u32)>,
+    /// Address and data a function writes to raise `vector` on `cpu`. `rid` is its requester id; riscv64 and aarch64 ignore it,
+    /// x86_64 binds a remapping-table entry to it and refuses [`MSI_RID_NONE`] once interrupt remapping is on.
+    pub message: fn(vector: u32, cpu: u32, rid: u32) -> Option<(u64, u32)>,
 }
+
+/// No requester id: the caller cannot name the function that will write the message.
+pub const MSI_RID_NONE: u32 = u32::MAX;
 
 pub trait ArchEntry {
     type Firmware;
@@ -210,6 +219,12 @@ pub trait ArchEntry {
 
     /// False on x86_64 COM1 (port 0x3F8). Mapping that "window" would map physical page 0.
     const CONSOLE_MMIO: bool = true;
+
+    /// True where the interrupt chip latches an edge that arrives while its line is masked (riscv64 PLIC/APLIC, aarch64 GIC), so the kernel's own lines can be served by the irq thread. False where such an edge is lost (x86_64 IOAPIC): the lines stay in the interrupt handler.
+    const THREADS_KERNEL_LINES: bool = false;
+
+    /// The irq thread's body for one kernel line. Only called when `THREADS_KERNEL_LINES`.
+    fn kernel_line_bottom_half(&self, _line: u32) {}
 
     /// aarch64 reads `SCTLR_EL1` here, before the first lock, as proof the MMU is on.
     fn pre_console(&self, fw_table: usize, dt: Option<&Self::DeviceTree>);

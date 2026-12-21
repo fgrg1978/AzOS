@@ -197,6 +197,25 @@ fn a_slot_without_a_set_is_not_a_base() {
     assert_eq!(r.err(), Some(Refusal::Signature));
 }
 
+#[test]
+fn a_manifest_filling_the_buffer_is_a_base_and_one_byte_more_is_not() {
+    let mut s = spec(5, 7);
+    while s.parts.len() < MAX_PARTS {
+        let i = s.parts.len();
+        s.parts.push(part(5, &format!("P{i:02}.ELF"), data(i as u32, 50)));
+    }
+    let (mut st, meta) = running(&s);
+    let mut mb = [0u8; MANIFEST_MAX];
+    let mut msg = [0u8; MSG_MAX];
+    assert_eq!(manifest_with(&s, &signer()).len(), MANIFEST_MAX);
+    let base = SetBase::open(st.clone(), meta.active_slot, &pubkey(), &mut mb, &mut msg).unwrap();
+    assert_eq!(base.len(), bundle(&s).len() as u64);
+    let path = b"/fat/PKG/SYS_B/UPDATE.MAN".to_vec();
+    st.files.get_mut(&path).unwrap().push(0);
+    let r = SetBase::open(st, meta.active_slot, &pubkey(), &mut mb, &mut msg);
+    assert_eq!(r.err(), Some(Refusal::Format));
+}
+
 // ── Round trip ──────────────────────────────────────────────────────────────
 
 #[test]
@@ -473,7 +492,7 @@ fn a_power_cut_at_any_step_of_the_apply_leaves_the_inactive_slot_unswitched() {
 }
 
 #[test]
-fn a_medium_that_corrupts_the_applied_part_is_caught_by_the_read_back() {
+fn read_back_catches_corrupt_medium() {
     let old = spec(5, 7);
     let new = next_gen(&old);
     let (mut st, meta) = running(&old);

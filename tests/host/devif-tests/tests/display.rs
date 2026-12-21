@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Display` interface: its registry row and topology spelling, its op
-//! table, the wire form of its types, the rules the kernel's server applies
-//! before it touches a pixel (surface and damage checks, the claim) and the
-//! generated client and dispatcher over a mock. The server behind the row is
-//! `crates/core/devhost/src/display.rs`, driven by
-//! `tests/host/syscall-tests/src/display_guards.rs`.
+//! Wire form, and the checks applied before a pixel is touched.
 
 use azos_devif::display::{
     self, band_rows, band_take, Claim, ConnectorInfo, Mode, Present, Rect, SurfaceBand, VsyncPort, CONNECTORS,
@@ -59,9 +54,7 @@ fn back<T: Wire>(m: &MsgDesc) -> T {
     T::get(&mut Reader::new(m))
 }
 
-/// The row: key 23 after `net`, the id "DISP", a connector index as the
-/// resource, badge `n + 1`.
-///
+/// Badge `n + 1` names connector `n`. Badge 0 is the unbadged endpoint.
 /// **Canary.** Move the key, spell the bare name, or lift the bound: red.
 #[test]
 fn the_display_row_is_registered_after_net_and_names_a_connector() {
@@ -79,11 +72,7 @@ fn the_display_row_is_registered_after_net_and_names_a_connector() {
     }
 }
 
-/// The op table in the order the trait declares them, with the delivery class
-/// each declares: reads, claim, release, present and the vsync attach can be
-/// repeated; creating a surface, adding a band and destroying a surface cannot.
-/// Present declares the bounds for a frame.
-///
+/// Creating a surface, adding a band, or destroying one cannot be repeated. Present declares the bounds for a frame.
 /// **Canary.** Swap two methods: the numbers a client was built against move.
 #[test]
 fn the_op_table_and_what_each_op_may_repeat() {
@@ -109,8 +98,7 @@ fn the_op_table_and_what_each_op_may_repeat() {
     );
     let present = &DisplayIdl::OPS[7];
     assert_eq!((present.deadline_ns, present.budget_us), (20_000_000, 10_000));
-    // A present fills the message exactly: the header, the surface and count
-    // word and six rectangles.
+    // A present fills the message exactly: the header, the surface and count word, and six rectangles.
     assert_eq!(DisplayIdl::REQ_WORDS_PRESENT, 8);
     assert_eq!(DisplayIdl::REP_WORDS_PRESENT, 1 + 1 + 1, "status, outcome and the frame number");
     assert_eq!(DisplayIdl::REP_WORDS_CONNECTOR, 1 + 1 + 5);
@@ -118,8 +106,6 @@ fn the_op_table_and_what_each_op_may_repeat() {
     assert_eq!(DisplayIdl::OPS[0].req_caps + DisplayIdl::OPS[4].req_caps + DisplayIdl::OPS[7].req_caps, 0);
 }
 
-/// A rectangle is one word and every field keeps its place, whatever the
-/// others hold.
 #[test]
 fn a_rectangle_is_one_word_with_four_independent_fields() {
     for r in [Rect::new(1, 2, 3, 4), Rect::new(u16::MAX, 0, 0, u16::MAX), Rect::new(0, u16::MAX, u16::MAX, 0), Rect::default()] {
@@ -130,11 +116,8 @@ fn a_rectangle_is_one_word_with_four_independent_fields() {
     assert_eq!(words(&Rect::new(1, 2, 3, 4)).words[0], 1 | 2 << 16 | 3 << 32 | 4 << 48);
 }
 
-/// Distinct values in every field of the multi-field types: none is read
-/// from, or written to, another's place.
-///
-/// **Canary.** Swap `width_mm` and `height_mm` in `get`: the connector's
-/// fields differ.
+/// Distinct values in every field, so none is read from or written to another's place.
+/// **Canary.** Swap `width_mm` and `height_mm` in `get`: the connector's fields differ.
 #[test]
 fn the_connector_the_mode_and_a_present_round_trip_field_by_field() {
     let c = ConnectorInfo {
@@ -168,8 +151,7 @@ fn the_connector_the_mode_and_a_present_round_trip_field_by_field() {
     assert_eq!(got.damage(), &rects);
 }
 
-/// A damage list is 1 to [`DAMAGE_MAX`] rectangles; `damage()` never reads
-/// past the array even when `count` lies.
+/// `damage()` never reads past the array even when `count` lies.
 #[test]
 fn a_present_holds_one_to_six_rectangles() {
     let r = Rect::new(0, 0, 1, 1);
@@ -182,12 +164,8 @@ fn a_present_holds_one_to_six_rectangles() {
     assert_eq!(Present { surface: 1, count: 0, rects: [r; DAMAGE_MAX] }.check(&full_hd()), Err(outcome::BAD_ARGUMENT));
 }
 
-/// The damage check: every rectangle non-empty and inside the screen, exactly
-/// at the edge allowed, one pixel past refused, 16-bit sums that would wrap
-/// refused; one bad rectangle refuses the list.
-///
-/// **Canary.** Compute `x + w` in 16 bits: `(65535, 0, 2, 1)` wraps to 1 and
-/// passes.
+/// One pixel past the edge is refused, and so is a 16-bit sum that would wrap. One bad rectangle refuses the list.
+/// **Canary.** Compute `x + w` in 16 bits: `(65535, 0, 2, 1)` wraps to 1 and passes.
 #[test]
 fn damage_must_lie_inside_the_screen() {
     let c = full_hd();
@@ -203,17 +181,12 @@ fn damage_must_lie_inside_the_screen() {
     assert_eq!(ok(Rect::new(0, u16::MAX, 1, u16::MAX)), Err(outcome::BAD_ARGUMENT));
     let mixed = Present::new(1, &[Rect::new(0, 0, 8, 8), Rect::new(1900, 0, 100, 8)]).unwrap();
     assert_eq!(mixed.check(&c), Err(outcome::BAD_ARGUMENT));
-    // A screen wider than 16 bits can name: its full rectangle is cut, and
-    // the rectangle that would reach past 65535 does not exist.
+    // A screen wider than 16 bits can name: its full rectangle is cut, and the rectangle past 65535 does not exist.
     assert_eq!(Rect::full(70_000, 5), Rect::new(0, 0, u16::MAX, 5));
 }
 
-/// What a surface may be: the scanout's format, rows at least a screen row
-/// long, a sane stride; a connector with no display, or a mode with no
-/// pixels, has nothing to feed.
-///
-/// **Canary.** Accept any format: a 565 surface is taken for a 32-bit scanout
-/// and `present` copies two bytes where four belong.
+/// A connector with no display, or a mode with no pixels, has nothing to feed.
+/// **Canary.** Accept any format: a 565 surface is taken for a 32-bit scanout and `present` copies two bytes where four belong.
 #[test]
 fn a_surface_must_match_the_scanout() {
     let c = full_hd();
@@ -234,14 +207,8 @@ fn a_surface_must_match_the_scanout() {
     assert_eq!(rgb.check_surface(1920 * 3 - 1, FORMAT_RGB888), Err(outcome::BAD_ARGUMENT));
 }
 
-/// Bands: an object holds whole rows only (the rest of its last page is
-/// unused), the last band takes what is left, a band that holds no row or
-/// arrives after the surface is complete is refused. The numbers are the
-/// 1920x1080 XRGB8888 surface on a 4 KiB granule, 64 pages (262,144 bytes) a
-/// band: 34 rows of 7,680 bytes, so 32 bands, the last of 22 rows.
-///
-/// **Canary.** Round the rows up instead of down: a band of 34.13 rows
-/// "holds" 35 and the 35th row reads past it.
+/// Whole rows only. 64 pages of 4 KiB hold 34 rows of this 1920x1080 XRGB8888 surface, 32 bands, the last of 22.
+/// **Canary.** Round the rows up instead of down: a band of 34.13 rows "holds" 35 and the 35th row reads past it.
 #[test]
 fn bands_add_whole_rows_until_the_surface_is_complete() {
     let (stride, band) = (1920 * 4, 64 * 4096u64);
@@ -269,11 +236,8 @@ fn bands_add_whole_rows_until_the_surface_is_complete() {
     assert_eq!(bands, 8);
 }
 
-/// The claim: one holder at a time; the holder's repeat is not news; the
-/// drawing ops need the claim and say why they were refused.
-///
-/// **Canary.** Let `claim` overwrite a holder: the second claimant `Ok`s and
-/// the first stops being the holder.
+/// The holder's repeat is not a new claim, and the drawing ops need the claim.
+/// **Canary.** Let `claim` overwrite a holder: the second claimant `Ok`s and the first stops being the holder.
 #[test]
 fn the_claim_has_one_holder() {
     let mut c = Claim::new();
@@ -292,7 +256,7 @@ fn the_claim_has_one_holder() {
     assert_eq!(c.claim(8), Ok(true));
 }
 
-/// A server for the client tests: 1920x1080, two modes, and a claim by tid 1.
+/// Claimed by tid 1.
 struct Mock {
     claim: Claim,
     me: u32,
@@ -367,10 +331,6 @@ impl Display for Mock {
     }
 }
 
-/// Through the generated client and dispatcher: a full present (all six
-/// rectangles) arrives intact, the two capability ops carry one entry each,
-/// the answers keep their values, and refusals come back as the server
-/// gave them.
 #[test]
 fn the_client_and_the_dispatcher_carry_every_op() {
     let mock = RefCell::new(Mock { claim: Claim::new(), me: 1, surfaces: vec![], frames: 0, vsync: None });
@@ -416,8 +376,6 @@ fn the_client_and_the_dispatcher_carry_every_op() {
     assert_eq!(c.present(one).unwrap().code, outcome::NOT_READY, "after the release");
 }
 
-/// A request header for another interface's id, and an op number that is not
-/// the interface's, are refused by the dispatcher and never reach the server.
 #[test]
 fn a_foreign_header_never_reaches_the_server() {
     let mut mock = Mock { claim: Claim::new(), me: 1, surfaces: vec![], frames: 0, vsync: None };

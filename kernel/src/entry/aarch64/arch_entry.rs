@@ -12,8 +12,9 @@ impl ArchEntry for Entry {
     type DeviceTree = azos_dtb::DtbInfo;
     type IrqController = azos_dtb::IrqController;
     type IrqTriggers = azos_dtb::IrqTriggers;
+    const THREADS_KERNEL_LINES: bool = true;
+    fn kernel_line_bottom_half(&self, line: u32) { crate::entry::aarch64::irq::kernel_line_bottom_half(line) }
     const PAGE_TABLES: &'static str = "aarch64 3-level page tables";
-
     #[inline(always)]
     fn pre_console(&self, fw_table: usize, dt: Option<&azos_dtb::DtbInfo>) { crate::boot_hooks::pre_console(fw_table, dt) }
     #[inline(always)]
@@ -51,7 +52,7 @@ impl ArchEntry for Entry {
     fn firmware_done(&self, fw_table: usize, num_cpus: usize) { crate::boot_hooks::firmware_done(fw_table, num_cpus) }
     #[inline(always)]
     fn kernel_mmio_windows(&self) -> impl Iterator<Item = (usize, usize)> {
-        crate::entry::aarch64::board_map::kernel_mmio_windows()
+        azos_arch::ext::board_map::kernel_mmio_windows()
     }
     #[inline(always)]
     fn mmu_enabled(&self) { crate::boot_hooks::mmu_enabled() }
@@ -99,10 +100,9 @@ impl ArchEntry for Entry {
         crate::boot::spin_patch::patch(text_start, text_end)
     }
     fn cpu_commitments(&self) -> (u64, u64) {
-        // Packed once on the boot CPU and applied on every CPU: spin CAS, wait, shootdown range, seed.
+        use azos_arch_api::isa::{aarch64::PAN, ExtPolicy};
         let regs = azos_arch::cpu::features::read_id_regs();
-        let f = regs.features();
-        (0, f.lse as u64 | (regs.wfxt() as u64) << 1 | (regs.tlbirange() as u64) << 2 | (f.rng as u64) << 3)
+        (0, regs.shared_instruction_mask(PAN != ExtPolicy::Never))
     }
 
     fn wake_secondaries(&self, num_cpus: usize) {

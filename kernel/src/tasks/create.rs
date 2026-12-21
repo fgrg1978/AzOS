@@ -49,7 +49,7 @@ pub(crate) fn create_first_tasks(num_cpus: usize) {
         kprintln!("[SCHED] Created smp-migrate-probe task");
 
         // After `NUM_ONLINE_CPUS`, before `wake_harts`. A pin computed earlier sees one CPU.
-        create_sys_wdt_task(place::pin(place::SYS_WDT));
+        create_sys_wdt_task(azos_sched::place::pin(azos_sched::place::SYS_WDT));
     }
 
     if azos_limits::CONSOLE_LOCKDOWN {
@@ -75,6 +75,7 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
         azos_sched::task_create("bench-boot", bench_boot_task, 0, azos_limits::BOOT_BENCH_PRIORITY as u32);
     }
     create_rcu_callback_task();
+    create_contain_task();
     #[cfg(feature = "mm-reclaim")]
     create_reclaim_task();
     #[cfg(feature = "decisions-console")]
@@ -87,9 +88,9 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
     #[cfg(feature = "mmc-flush-smoke")]
     mmc_irq_smoke_spawn();
     #[cfg(feature = "nvme")]
-    wire_nvme_irq();
+    azos_drv_block::nvme_boot::wire_nvme_irq();
     #[cfg(feature = "ahci")]
-    wire_ahci_irq();
+    azos_drv_block::ahci_boot::wire_ahci_irq();
     #[cfg(feature = "usb-hc")]
     boot::usb::start_usb_task();
     #[cfg(feature = "virtio-input")]
@@ -163,9 +164,11 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
     }
 
     #[cfg(feature = "net")]
-    install_net_hooks();
-    #[cfg(feature = "net")]
-    start_net_poll();
+    if boot::network_allowed() {
+        install_net_hooks();
+        start_net_poll();
+        start_net_clients();
+    }
     // The unit's own interrupts stay off.
     #[cfg(any(feature = "iommu-riscv", feature = "iommu-smmuv3", feature = "iommu-vtd", feature = "iommu-amdvi"))]
     if boot::iommu_up() {
@@ -173,19 +176,17 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
                                 azos_limits::TASK_IOMMU_FAULTS_PRIORITY as u32);
         kprintln!("[SCHED] Created iommu-faults task (every {} ms)", azos_limits::IOMMU_FAULT_POLL_MS);
     }
-    #[cfg(feature = "net")]
-    start_net_clients();
-
     #[cfg(feature = "use-robot")]
-    azos_sched::task_create("telemetry", telemetry_task, 0, azos_sched::DEFAULT_PRIORITY);
-    #[cfg(feature = "use-robot")]
-    kprintln!("[SCHED] Created telemetry task (channels→UDP)");
+    if boot::network_allowed() {
+        azos_sched::task_create("telemetry", telemetry_task, 0, azos_sched::DEFAULT_PRIORITY);
+        kprintln!("[SCHED] Created telemetry task (channels→UDP)");
+    }
 
     #[cfg(feature = "boot-slots")]
     install_ota_boot_good_hook();
     // aarch64 already created it. Before `wake_secondaries`.
     #[cfg(not(target_arch = "aarch64"))]
-    create_sys_wdt_task(place::pin(place::SYS_WDT));
+    create_sys_wdt_task(azos_sched::place::pin(azos_sched::place::SYS_WDT));
 
     // Busy workers at DEFAULT_PRIORITY starve the OTA listener and the companion dial.
     #[cfg(feature = "boot-selftests")]
@@ -244,7 +245,7 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
             buf[len] = 0;
             // `exec_user` keeps this priority. Inside the RT band the tick will not preempt it, and it starves `net-poll`.
             azos_sched::task_create_affinity("autorun", autorun_task, len,
-                                        AUTORUN_PRIORITY, place::pin(place::AUTORUN));
+                                        AUTORUN_PRIORITY, azos_sched::place::pin(azos_sched::place::AUTORUN));
             kprintln!("[SCHED] Created autorun task: {}",
                 core::str::from_utf8(&path[..len]).unwrap_or("?"));
         }

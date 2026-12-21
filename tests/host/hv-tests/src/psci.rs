@@ -1,15 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A guest's PSCI/SMCCC on aarch64 (`ext/hv/psci.rs`) over a set of vCPUs, and
-//! the interrupts into it (`ext/hv/inject.rs`): the virtual timer's PPI and
-//! the monitor's device lines through the list registers.
-//!
-//! WHY. A guest PSCI call that reached the firmware would power host CPUs
-//! (`SYSTEM_OFF`: the machine) on behalf of a guest that owns only virtual
-//! ones; a wrong return code makes Linux give up on a secondary CPU without
-//! a message; a timer PPI listed twice, or taken back after the guest took
-//! it, is a lost or spurious tick. No guest runs on aarch64 before the
-//! guest-boot step, so these are the only check until then.
 
 use crate::glue::arm::inject::{self, GuestIrq, TimerRegs, GUEST_PRIO, LINES, SPI_BASE};
 use crate::glue::arm::psci::{self, affinity, func, ret, CpuSet, CpuState, Effect, Reply};
@@ -45,8 +35,6 @@ fn call(s: &mut CpuSet, caller: usize, fid: u32, x: [u64; 3]) -> Reply {
 fn x0(s: &mut CpuSet, fid: u32, x: [u64; 3]) -> u64 {
     call(s, 0, fid, x).x0
 }
-
-// ── PSCI ────────────────────────────────────────────────────────────────
 
 #[test]
 fn version_and_the_discovery_calls_answer_without_touching_the_set() {
@@ -129,7 +117,6 @@ fn cpu_on_starts_the_target_at_the_entry_with_the_context_id() {
     let r = call(&mut s, 0, f64_(func::CPU_ON), [psci::mpidr_of(2), 0x4008_0000, 0xDEAD_BEEF_0000_0001]);
     assert_eq!(r, Reply { x0: 0, effect: Effect::Start { index: 2, entry: 0x4008_0000, context: 0xDEAD_BEEF_0000_0001 } });
     assert_eq!(s.state(2), Some(CpuState::OnPending));
-    // Nobody else moved.
     assert_eq!((s.state(0), s.state(1), s.state(3)), (Some(CpuState::On), Some(CpuState::Off), Some(CpuState::Off)));
 }
 
@@ -156,7 +143,6 @@ fn cpu_on_refuses_with_the_code_the_state_calls_for() {
     // An entry that is not an instruction address.
     assert_eq!(on(&mut s, psci::mpidr_of(1), 0x1002).x0, r64(ret::INVALID_ADDRESS));
     assert_eq!(s.state(1), Some(CpuState::Off), "refusals leave it off");
-    // A CPU that is on, and one that is on its way.
     assert_eq!(on(&mut s, psci::mpidr_of(0), 0x1000).x0, r64(ret::ALREADY_ON));
     assert_eq!(on(&mut s, psci::mpidr_of(1), 0x1000).effect, Effect::Start { index: 1, entry: 0x1000, context: 0 });
     let again = on(&mut s, psci::mpidr_of(1), 0x2000);
@@ -227,7 +213,6 @@ fn cpu_off_ends_the_caller_and_does_not_return_to_a_cpu_that_is_not_on() {
     assert_eq!(r.effect, Effect::CpuOff);
     assert_eq!(s.state(1), Some(CpuState::Off));
     assert_eq!(s.state(0), Some(CpuState::On));
-    // A CPU that is already off cannot ask again.
     assert_eq!(call(&mut s, 1, f32_(func::CPU_OFF), [0; 3]), Reply { x0: r32(ret::DENIED), effect: Effect::None });
 }
 
@@ -279,8 +264,6 @@ fn the_set_clamps_its_size_and_ignores_indices_it_does_not_have() {
     assert_eq!(s.state(5), None);
     assert_eq!(s.state(0), Some(CpuState::Off));
 }
-
-// ── the virtual timer's PPI and the device lines ────────────────────────
 
 fn timer_on(g: &mut GuestIrq, cval: u64) {
     // The registers as read at an exit: enabled, unmasked.
@@ -421,9 +404,7 @@ fn a_guest_that_took_the_ppi_and_masked_the_timer_does_not_get_it_again() {
 
 #[test]
 fn a_mask_the_guest_sets_while_its_interrupt_is_held_is_seen_at_once() {
-    // The case an entry that masked the hardware timer itself could not tell from
-    // its own mask: IMASK set, cval and ENABLE untouched, the interrupt neither
-    // taken nor ended. The entry leaves CNTV_CTL_EL0 alone, so the readback is the guest's.
+    // IMASK set, cval and ENABLE untouched, interrupt neither taken nor ended. CNTV_CTL_EL0 is left alone, so the readback is the guest's.
     let mut g = GuestIrq::new(4, 0);
     timer_on(&mut g, 100);
     g.pre_entry(0, 200);
@@ -563,7 +544,6 @@ fn the_vgic_level_helpers_keep_a_queue_in_order_and_refill_on_a_retract() {
     assert!(v.retract_pending(41));
     assert!(!v.retract_pending(41));
     assert_eq!(v.queued(), 0);
-    // Raising a listed level is a no-op, even for a Pending and Active one.
     assert!(!v.retract_pending(99));
     assert_eq!(QUEUE_CAP, 32);
 }

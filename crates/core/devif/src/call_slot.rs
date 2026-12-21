@@ -1,25 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The state of a kernel call task: the one call posted or under way, the
-//! clients waiting for its answer, and the capabilities to close.
-//!
-//! A kernel component that calls a ring-3 server from the syscall path of any
-//! task hands the call to a task of its own and waits for it with a timer
-//! (`kernel/src/call_task.rs`). This is that hand-off without the scheduler:
-//! every method is a step the caller makes under its lock, so the rules (one
-//! call in flight, who joins it, what an abandoned call costs, how long an
-//! idle task may sleep) are checked on the host.
+//! Each step of the call hand-off runs under the caller's lock.
 
 use azos_abi::ipc_msg::{MsgDesc, MSG_CAPS_MAX};
 use azos_idl::{IdlError, Result as IdlResult};
 
-/// The `Timer` value a call task with nothing posted sleeps on, and that a
-/// client's wake names. One value for every park, whatever the time: a wake
-/// names the value read before the task committed to sleep, and a task that
-/// parked on another by then is found asleep on a reason the wake does not
-/// match and is left asleep. With one value, a wake that comes before the sleep
-/// is kept by the scheduler (a stamp that the commit consumes) and one that
-/// comes after matches.
+/// Use the same timer reason for every park so a wake racing with sleep still matches.
+/// The scheduler saves an early wake as a stamp that sleep commit consumes.
 pub fn park_reason(now: u64) -> u64 {
     if cfg!(feature = "call-slot-park-canary") {
         return now | 1;
@@ -27,16 +14,13 @@ pub fn park_reason(now: u64) -> u64 {
     u64::MAX
 }
 
-/// The absolute tick `ms` from `now`.
+/// The absolute tick `ms` milliseconds from `now`.
 pub fn deadline_in(now: u64, freq: u64, ms: u64) -> u64 {
     now.saturating_add(freq.saturating_mul(ms) / 1000)
 }
 
-/// The deadline a call made through the call task carries to the server, in
-/// nanoseconds on the monotonic clock: the client's own when it set one, else
-/// the instant the first client stops waiting (`until`, in timer ticks). A
-/// call with a deadline lends the caller's priority on to the server; one
-/// without lends nothing.
+/// Send the client's deadline, or the first waiter's tick limit converted to monotonic nanoseconds.
+/// A carried deadline lends the caller's priority to the server.
 pub fn carried_deadline_ns(own_ns: u64, until: u64, freq: u64) -> u64 {
     if cfg!(feature = "call-deadline-canary") || own_ns != 0 {
         return own_ns;
@@ -47,16 +31,13 @@ pub fn carried_deadline_ns(own_ns: u64, until: u64, freq: u64) -> u64 {
 /// What the task that called a ring-3 server does at a wake with no answer yet.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TimedWait {
-    /// Back to sleep: the call's deadline is ahead.
     Sleep,
-    /// The deadline passed: the call is withdrawn unless an answer published
-    /// first (`azos_ipc::ep_queue::abandon_unanswered`), and the task is free.
+    /// At the deadline, settle the wait and withdraw the call unless an answer was already published.
     Settle,
 }
 
-/// The step of a wait bounded by the call's deadline `until`, in timer ticks,
-/// read at `now`. Gate canary `call-wait-untimed-canary` (never in a build): the
-/// wait is never bounded, so a hung server keeps the task inside its call.
+/// `now` and `until` are timer ticks. Keep `call-wait-untimed-canary` out of normal builds.
+/// The canary removes the wait bound, so a hung server can strand its caller.
 pub fn timed_wait_step(now: u64, until: u64) -> TimedWait {
     if now >= until && !cfg!(feature = "call-wait-untimed-canary") {
         TimedWait::Settle
@@ -68,20 +49,14 @@ pub fn timed_wait_step(now: u64, until: u64) -> TimedWait {
 /// How a task that called a ring-3 server waits for the answer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CallWait {
-    /// Blocked on the reply, the server handed the cpu directly: a call with no
-    /// deadline, which nothing ends but the answer.
+    /// A deadline-free call hands the CPU to the server and waits until it replies.
     Handoff,
-    /// Asleep on a timer that the reply also ends, until this tick.
+    /// The reply or this timer tick ends the wait.
     Timer(u64),
 }
 
-/// The wait of a call that carries deadline `eff_ns` on clock `clock_id`
-/// (0: none), for a timer of `freq` ticks per second. Only a deadline on the
-/// monotonic clock can be waited on by the timer; the descriptor checks have
-/// refused any other clock by now. Gate canaries `call-deadline-handoff-canary`
-/// (never in a build: a call with a deadline takes the hand-off, so a hung
-/// server keeps its caller) and `call-wait-always-timed-canary` (a call with no
-/// deadline sleeps on a timer of its own).
+/// Only monotonic deadlines may use a timer. Reject unsupported clocks in descriptor checks.
+/// Gate canaries: `call-deadline-handoff-canary` skips the timer. `call-wait-always-timed-canary` times untimed calls.
 pub fn call_wait_for(eff_ns: u64, clock_id: u32, freq: u64) -> CallWait {
     if cfg!(feature = "call-wait-always-timed-canary") {
         return CallWait::Timer(u64::MAX);
@@ -92,7 +67,6 @@ pub fn call_wait_for(eff_ns: u64, clock_id: u32, freq: u64) -> CallWait {
     CallWait::Timer(azos_abi::time::ns_to_ticks_ceil(eff_ns, freq))
 }
 
-/// The call a client posted, or joined.
 #[derive(Clone, Copy)]
 pub struct Posted {
     /// The waiter's place in the slot, for [`CallSlot::poll`] and [`CallSlot::leave`].
@@ -101,7 +75,6 @@ pub struct Posted {
     pub wake: bool,
 }
 
-/// What a call task takes to make.
 #[derive(Clone, Copy)]
 pub struct Take {
     pub seq: u32,
@@ -111,18 +84,15 @@ pub struct Take {
     pub until: u64,
 }
 
-/// What a waiting client finds.
 pub enum Poll {
     Pending,
     Answer(MsgDesc, IdlResult),
-    /// Its deadline passed. A call nobody took is withdrawn; one under way runs
-    /// to its end and its answer is dropped.
+    /// An untaken call is withdrawn; a call under way finishes and its answer is dropped.
     Expired,
 }
 
-/// Capabilities of the call task's table that nobody is left to keep: the
-/// task's owner closes each once, at once, from any task (nothing queues, so
-/// no server that is slow to answer holds a close back and none can be lost).
+/// The call task's owner can close these unclaimed capabilities from any task.
+/// Close each once and immediately, without waiting on the server.
 #[derive(Clone, Copy)]
 pub struct Caps {
     handles: [u32; MSG_CAPS_MAX],
@@ -146,19 +116,16 @@ impl Caps {
     }
 }
 
-/// Clients to wake once a call is answered: `(tid, deadline)` of each.
+/// Clients to wake, as `(tid, deadline)` pairs.
 pub struct Woken<const W: usize> {
     pub waiters: [(u32, u64); W],
     /// Nobody was waiting: the answer's capabilities have no taker.
     pub orphan: bool,
-    /// The answer's capabilities to close: all of them when nobody waits, and
-    /// in a slot that lends none, where no waiter is given any.
+    /// Close all capabilities if nobody waits or the slot lends none.
     pub close: Caps,
 }
 
-/// May a slot that shares its answer be one that lends capabilities? A
-/// capability is one grant, so an answer given to every joiner would have each
-/// close it: a double close. Never both.
+/// A shared answer cannot lend a capability: joiners would each close the same grant.
 pub const fn composes(share: bool, lends: bool) -> bool {
     !(share && lends) || cfg!(feature = "call-slot-share-lends-canary")
 }
@@ -180,20 +147,15 @@ struct Waiter {
     answer: Option<(MsgDesc, IdlResult)>,
 }
 
-/// One call at a time and at most `W` clients waiting for it.
-///
-/// `SHARE`: a request equal to the one under way joins it and shares its
-/// answer. `LENDS`: the answer carries a capability the client keeps. A slot
-/// is not both (`composes`, checked when it is built), and a slot that does not
-/// lend delivers no capability to any waiter, whatever the server sent.
+/// One call and at most `W` waiters; `SHARE` joins equal requests and `LENDS` gives the answer's capability to the client.
+/// The two modes cannot coexist; a slot that does not lend delivers no capabilities.
 pub struct CallSlot<const W: usize, const SHARE: bool, const LENDS: bool> {
     job: Option<Job>,
     last: u32,
     waiters: [Option<Waiter>; W],
 }
 
-/// The refusal of a call that cannot be posted now: another is under way, or
-/// no place is left to wait.
+/// Another call is under way or no waiter slot is free.
 pub const BUSY: IdlError = IdlError::Transport(azos_abi::error::Status::Busy.to_syscall_ret() as isize);
 
 impl<const W: usize, const SHARE: bool, const LENDS: bool> CallSlot<W, SHARE, LENDS> {
@@ -204,8 +166,7 @@ impl<const W: usize, const SHARE: bool, const LENDS: bool> CallSlot<W, SHARE, LE
         Self { job: None, last: 0, waiters: [None; W] }
     }
 
-    /// Post `msg` (to `node`: `None` is the server's directory), or join the
-    /// call under way when it asks the same and the slot shares.
+    /// Join an equal in-flight request only if this slot shares answers. `node = None` names the server's directory.
     pub fn post(&mut self, tid: u32, deadline: u64, node: Option<u32>, msg: &MsgDesc) -> Result<Posted, IdlError> {
         let Some(waiter) = self.waiters.iter().position(Option::is_none) else { return Err(BUSY) };
         let (seq, wake) = match self.job {
@@ -223,15 +184,13 @@ impl<const W: usize, const SHARE: bool, const LENDS: bool> CallSlot<W, SHARE, LE
         Ok(Posted { waiter, wake })
     }
 
-    /// The call posted and not yet taken, now taken.
     pub fn take(&mut self) -> Option<Take> {
         let j = self.job.as_mut().filter(|j| !j.taken)?;
         j.taken = true;
         Some(Take { seq: j.seq, node: j.node, msg: j.req, until: j.until })
     }
 
-    /// The call `seq` is answered: every client waiting for it has the answer.
-    /// Expired at the slot's deadline while a joiner waits longer, it is posted again for that joiner.
+    /// Deliver the answer to waiters, or repost an expired call for a joiner waiting longer.
     pub fn finish(&mut self, seq: u32, msg: &MsgDesc, res: IdlResult) -> Woken<W> {
         let expired = SHARE && res == Err(IdlError::DeadlineExpired) && !cfg!(feature = "call-slot-joiner-cut-canary");
         let again = self.job.take().filter(|j| expired && j.seq == seq && j.req.deadline == 0).and_then(|j| {
@@ -259,8 +218,7 @@ impl<const W: usize, const SHARE: bool, const LENDS: bool> CallSlot<W, SHARE, LE
         out
     }
 
-    /// A client's look at its wait. `Expired` is a wait that ended, so a
-    /// capability of an answer the client did not read comes back as `Caps`.
+    /// An expired wait returns the capabilities of any unread answer for closing.
     pub fn poll(&mut self, waiter: usize, now: u64) -> (Poll, Caps) {
         let Some(w) = self.waiters[waiter].as_mut() else { return (Poll::Expired, Caps::NONE) };
         if let Some((msg, res)) = w.answer.take() {
@@ -273,10 +231,8 @@ impl<const W: usize, const SHARE: bool, const LENDS: bool> CallSlot<W, SHARE, LE
         (Poll::Pending, Caps::NONE)
     }
 
-    /// A client stops waiting. The call it posted, if nobody took it and
-    /// nobody else waits for it, is withdrawn. The capabilities of an answer
-    /// that had come and that the client did not read are the caller's to close
-    /// (they are in the call task's table).
+    /// Withdraw an untaken call if no one else waits.
+    /// The caller must close any returned capabilities in the call task's table.
     pub fn leave(&mut self, waiter: usize) -> Caps {
         let Some(w) = self.waiters[waiter].take() else { return Caps::NONE };
         let others = self.waiters.iter().flatten().any(|o| o.seq == w.seq);

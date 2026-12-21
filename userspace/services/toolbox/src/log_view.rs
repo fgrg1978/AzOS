@@ -1,40 +1,38 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What `log` prints: the kernel log `logd` keeps (Kconfig KLOG), filtered and
-//! laid out like a kernel ring buffer dump.
+//! What `log` prints from the kernel log `logd` keeps (Kconfig KLOG), in the
+//! shape of a ring-buffer dump.
 //!
 //! ```text
 //! [    1.234567] W ipc::trace: [TRACE] op 0x8407 REFUSED
 //! ```
 //!
-//! Pure (no system call): the files are read by `main.rs`, the line grammar is
-//! `wire.rs`'s (`crates/drivers/console/src/klog/wire.rs`, the source `logd` writes
-//! them with), and the host tests run this file as it ships
-//! (`tests/host/libsys-tests`).
+//! No system call here. `main.rs` reads the files. The line grammar is
+//! `wire.rs` (`crates/drivers/console/src/klog/wire.rs`), the same one `logd`
+//! writes. Host tests compile this file as it ships (`tests/host/libsys-tests`).
 
 use crate::wire::{self, Line};
 
-/// Which lines `log` shows.
+/// Lines `log` is willing to show.
 pub struct Filter<'a> {
-    /// Lines at or below this level (Linux numbering: 3 err .. 7 debug).
+    /// At or below this level. Linux numbering: 3 err .. 7 debug.
     pub max_level: u8,
-    /// Lines whose module starts with this (empty: all).
+    /// Module prefix. Empty keeps every module.
     pub module: &'a [u8],
 }
 
 impl Filter<'_> {
-    /// Does `l` pass? The files' own opening lines (`file N`) never do.
+    /// File-open banners (`file N`) never pass.
     pub fn accepts(&self, l: &Line<'_>) -> bool {
         if wire::head_serial(l).is_some() {
             return false;
         }
-        // An unknown level (`?`) is shown: it is not a level to drop.
+        // Level 0 is `?`. Show it; there is no level there to drop.
         (l.level == 0 || l.level <= self.max_level) && l.module.starts_with(self.module)
     }
 }
 
-/// A level argument: `e`, `w`, `i`, `d` (or the words `err`, `warn`, `info`,
-/// `debug`), or a Linux level 3 to 7.
+/// `e`/`err`, `w`/`warn`, `i`/`info`, `d`/`debug`, or a Linux level 3 to 7.
 pub fn parse_level(a: &[u8]) -> Option<u8> {
     match a {
         b"e" | b"err" => Some(wire::LEVEL_ERR),
@@ -46,7 +44,7 @@ pub fn parse_level(a: &[u8]) -> Option<u8> {
     }
 }
 
-/// Bytes `render` can write at most.
+/// Upper bound on what `render` writes.
 pub const RENDER_MAX: usize = 40 + 4 + wire::MODULE_BYTES + 2 + wire::MSG_BYTES + 1;
 
 fn dec(v: u64, width: usize, out: &mut [u8], n: &mut usize) {
@@ -69,13 +67,13 @@ fn dec(v: u64, width: usize, out: &mut [u8], n: &mut usize) {
     *n += d.len() - i;
 }
 
-/// One line, laid out; returns its length (at most [`RENDER_MAX`], `out` at
-/// least that long). The message is unescaped; a fragment (`I+`) is marked.
+/// One formatted line. Length is at most [`RENDER_MAX`], and `out` must be that long.
+/// The message is unescaped. A partial fragment (`I+`) is marked with `+`.
 pub fn render(l: &Line<'_>, out: &mut [u8]) -> usize {
     let mut n = 0;
     out[n] = b'[';
     n += 1;
-    // Seconds, right-aligned in five columns, as a kernel ring buffer dump.
+    // Seconds, right-aligned in five columns, same layout as a kernel ring dump.
     let secs = l.ts_us / 1_000_000;
     let mut digits = 1;
     let mut t = secs;
@@ -113,8 +111,7 @@ pub fn render(l: &Line<'_>, out: &mut [u8]) -> usize {
     n + 1
 }
 
-/// The slots of the files in reading order: ascending serial. `files` holds
-/// `(serial, slot)` for each file that opened with a serial.
+/// Slots in ascending serial. Each pair is `(serial, slot)` for a file whose opening line had one.
 pub fn reading_order(files: &mut [(u64, u8)]) -> impl Iterator<Item = u8> + '_ {
     files.sort_unstable();
     files.iter().map(|f| f.1)

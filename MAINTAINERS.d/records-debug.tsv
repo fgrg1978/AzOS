@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# records-debug: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+tools/dev/{perfetto_export,symbolize_bt}.py	records-debug
+Documentation/debugging.md	records-debug
+tools/dev/gdb/**	records-debug
+crates/core/recovery/**	records-debug
+kernel/src/{console_mode,panic}.rs	records-debug
+kernel/src/trap/crash.rs	records-debug
+kernel/src/trap/Kconfig.panic	records-debug
+tools/gate/rows/records-debug.{sh,tsv,d/**}	records-debug
+tools/lint/areas/records-debug/**	records-debug

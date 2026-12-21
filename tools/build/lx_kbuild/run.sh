@@ -52,6 +52,21 @@ usable() {
 }
 
 case "${1:-}" in
+bootstrap-image)
+    base="$(sed -n 's/^FROM //p' "$here/Containerfile")"
+    if [[ ! "$base" =~ @sha256:[0-9a-f]{64}$ ]] ||
+        [ "$base" != "$(sed -n 's/^base=//p' "$here/IMAGE")" ]; then
+        echo "lx-kbuild: Containerfile and IMAGE pins disagree" >&2
+        exit 1
+    fi
+    usable
+    if "$podman" image exists "$tag"; then
+        echo "lx-kbuild: image $tag already OK"
+        exit 0
+    fi
+    "$podman" image exists "$base" || "$podman" pull "$base"
+    "$podman" build --pull=never -t "$tag" -f "$here/Containerfile" "$here"
+    ;;
 image)
     usable
     "$podman" build --pull=never -t "$tag" -f "$here/Containerfile" "$here"
@@ -118,5 +133,5 @@ check|build|linux|vsbench)
     cat "$out/SHA256SUMS"
     ;;
 *)
-    echo "usage: $0 image | check | build <outdir> | linux <outdir> | vsbench [<outdir>]" >&2; exit 2 ;;
+    echo "usage: $0 image | bootstrap-image | check | build <outdir> | linux <outdir> | vsbench [<outdir>]" >&2; exit 2 ;;
 esac

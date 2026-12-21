@@ -54,8 +54,7 @@ pub(crate) fn install_topology(num_cpus: usize) {
             install_builtin(num_cpus);
             // Measured boot: the built-in topology is part of the kernel image
             // already measured; the PCR says which topology source ran.
-            #[cfg(feature = "tpm")]
-            super::tpm::measure_topology(None);
+            super::measure::topology(None);
         }
         SourceAction::HaltMissing | SourceAction::HaltInvalid(_) => halt_without_topology(),
     }
@@ -247,15 +246,12 @@ fn signed_source(
     let t0 = azos_time::now();
     let device = super::config_auth::read_device_record();
     let floor = read_topo_floor();
-    let ctx = azos_topology::signed::DeviceContext::kconfig(device.map(|r| r.device_id), floor);
+    let ctx = azos_topology::signed::DeviceContext::bound(device.map(|r| r.device_id), floor);
     let (candidate, caps_len, sched_len, counter) = signed_candidate(num_cpus, &ctx);
     let ticks = azos_time::now().wrapping_sub(t0);
     let ns = ticks_to_ns(ticks);
     // A set that is judged by a floor nothing could read.
-    if !matches!(candidate, azos_topology::signed::Candidate::Absent)
-        && azos_limits::TOPOLOGY_COUNTER_FLOOR
-        && !super::config_auth::tail_writable()
-    {
+    if !matches!(candidate, azos_topology::signed::Candidate::Absent) && !super::config_auth::tail_writable() {
         floor_unreadable();
     }
     let action = decide(policy, candidate);
@@ -269,10 +265,9 @@ fn signed_source(
             // Measured boot: CAPS.TOM as verified (it binds SCHED.TOM's hash).
             // SAFETY: `signed_candidate` read it into this buffer on the boot
             // hart, and nothing writes it after.
-            #[cfg(feature = "tpm")]
-            super::tpm::measure_topology(Some(unsafe { &(&*(&raw const CAPS_BUF))[..caps_len] }));
+            super::measure::topology(Some(unsafe { &(&*(&raw const CAPS_BUF))[..caps_len] }));
             if let Some(c) = counter {
-                if azos_limits::TOPOLOGY_COUNTER_FLOOR && c > floor {
+                if c > floor {
                     raise_topo_floor(floor, c);
                 }
             }
@@ -340,7 +335,7 @@ fn record(action: u8, detail: u32) {
 /// tail is not usable or holds no valid record, as CONFIG.SIG v2 reads an
 /// absent device floor.
 pub(crate) fn read_topo_floor() -> u64 {
-    if !azos_limits::TOPOLOGY_COUNTER_FLOOR || !super::config_auth::tail_writable() {
+    if !super::config_auth::tail_writable() {
         return 0;
     }
     let mut sector = [0u8; 512];
@@ -353,9 +348,9 @@ pub(crate) fn read_topo_floor() -> u64 {
 /// `Rule::Durability` `flush` of a floor that could not be read at all.
 const FLOOR_UNREADABLE: u64 = 2;
 
-/// The counter floor is enforced but the reserved tail is not ours (a
-/// partition or the filesystem reaches it, or its layout is unknown): the
-/// floor is 0 for this boot, which accepts any older validly signed set.
+/// The reserved tail is not ours (a partition or the filesystem reaches it,
+/// or its layout is unknown): the floor is 0 for this boot, which accepts any
+/// older validly signed set.
 /// Said on the console with the tail's verdict and recorded, so the symptom
 /// is diagnosable.
 fn floor_unreadable() {
@@ -620,7 +615,7 @@ fn admit(
             return Err(SignedRefusal::Admission(AdmissionError::Memory(e)));
         }
     }
-    let reserve = kernel_reserve_pages();
+    let reserve = ba::kernel_reserve_pages();
     let free = azos_topology::units_for(azos_mm::pmm::free_pages() as u64, page);
     let headroom = match topo.memory_admission(free, reserve, azos_topology::RING3_DEFAULT_PAGES, &may_fork) {
         Ok(m) => {
@@ -750,7 +745,7 @@ mod dma_contig_canary {
                 while bits != 0 {
                     let i = w * 64 + bits.trailing_zeros() as usize;
                     bits &= bits - 1;
-                    let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(self.base + i * page));
+                    azos_mm::pmm::release_reserved(azos_mm::addr::PhysAddr::new(self.base + i * page), 1);
                     back += 1;
                 }
             }
@@ -841,24 +836,9 @@ fn dma_floor_pages() -> u64 {
     (azos_limits::DMA_POOL_FLOOR_KB as u64).div_ceil(4)
 }
 
-/// The kernel reserve of memory admission, in topology pages: Kconfig
-/// `MEM_KERNEL_RESERVE_KB` plus one vDSO page per task slot.
-fn kernel_reserve_pages() -> u64 {
-    (azos_limits::MEM_KERNEL_RESERVE_KB as u64).div_ceil(4)
-        + azos_topology::units_for(azos_limits::MAX_TASKS as u64, azos_arch_api::PAGE_SIZE as u64)
-}
-
-/// Only a row whose image can fork pays for a COW copy. The image's
-/// seccomp profile decides (`seccomp::profile_can_fork`); the generic
-/// `autorun` row and a row naming no shipped image are assumed to fork, since
-/// any image may run under them.
 fn may_fork(t: &azos_topology::TaskSpec<'_>) -> bool {
-    let name = t.name.as_bytes();
-    if name == azos_topology::AUTORUN_ROW {
-        return true;
-    }
-    azos_caps::seccomp::profile_named(name)
-        .map_or(true, azos_caps::seccomp::profile_can_fork)
+    use azos_caps::seccomp;
+    azos_topology::boot_admission::may_fork(t, |name| seccomp::profile_named(name).map(seccomp::profile_can_fork))
 }
 
 /// `mem_start + mem_size` for display and for the W^X "outside the image"

@@ -1,14 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Frame` interface the kernel hosts (`frame.0`) and its pool.
-//!
-//! The pool starts empty; the boot lends on the first attach. [`LINK`] is the
-//! companion sender; `1..` are ring-3 readers. A first `next` needs the `cam`
-//! effect (default-deny) and learns nothing of the pool without it. Grant,
-//! refusal and the first frame are `cam-capture` records. `close` and
-//! [`release_all`] drop the cursor so a dead reader does not hold capture.
-//! The buffer is checked before a frame is taken. Not on an io_ring: the copy
-//! runs under the region table's lock.
+//! The `Frame` interface the kernel hosts (`frame.0`) and its pool. The pool starts empty; the boot lends on the first attach. [`LINK`] is the companion sender; `1..` are ring-3 readers.
+//! A first `next` needs the `cam` effect (default-deny) and learns nothing of the pool without it, then an indicator it can show (`NO_INDICATOR` otherwise). Grant, refusal and the first frame are `cam-capture` records. `close` and [`release_all`] drop the cursor so a dead reader does not hold capture. The buffer is checked before a frame is taken.
 
 use azos_abi::cap::CapPerms;
 use azos_cam_ring::{FrameFormat, FramePool, Policy};
@@ -21,11 +14,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::caller::Caller;
 
-/// Buffers of the pool.
 pub const SLOTS: usize = azos_limits::FRAME_POOL_SLOTS as usize;
-/// Bytes of a buffer.
 pub const BYTES: usize = azos_limits::FRAME_BYTES as usize;
-/// Ring-3 readers at once.
 pub const RING3_READERS: usize = azos_limits::FRAME_READERS as usize;
 /// The reader the companion link's sender is.
 pub const LINK: usize = 0;
@@ -45,7 +35,6 @@ const _: () = assert!(
 
 pub type Pool = FramePool<SLOTS, BYTES, READERS>;
 
-/// The pool. All zero until the boot lends it buffers, so `.bss`.
 pub static POOL: Pool = Pool::new(POLICY);
 
 azos_common::ro_hook! {
@@ -107,12 +96,10 @@ impl Lender {
 
 static LENDER: Lender = Lender::new();
 
-/// How many lends of the pool's buffers failed.
 pub fn lend_failures() -> u32 {
     LENDER.failures()
 }
 
-/// Whether the pool has its buffers, lending them first if it has none.
 fn lent() -> bool {
     LENDER.ensure(|| POOL.ready(), || {
         if let Some(lend) = LEND.get() {
@@ -145,7 +132,6 @@ struct Holder {
 /// Who holds each ring-3 reader slot. A leaf lock.
 static HOLDERS: SpinLock<[Holder; RING3_READERS]> = SpinLock::new([Holder { tid: 0, read: false }; RING3_READERS]);
 
-/// Does `tid` hold a reader slot?
 fn is_reader(tid: u32) -> bool {
     HOLDERS.lock().iter().any(|h| h.tid == tid)
 }
@@ -174,7 +160,6 @@ fn first_read(tid: u32) -> bool {
     }
 }
 
-/// End `tid`'s reading, if it has any.
 fn end_reading(tid: u32) {
     let ended = {
         let mut h = HOLDERS.lock();
@@ -184,11 +169,10 @@ fn end_reading(tid: u32) {
         })
     };
     if ended.is_some() {
-        azos_records::kwarn!("[CAMERA] frame reader of tid {} ended", tid);
+        crate::effect::indicate(format_args!("[CAMERA] frame reader of tid {} ended", tid));
     }
 }
 
-/// One `cam-capture` decision record.
 fn record(verdict: Verdict, tid: u32, seq: u64, why: u32) {
     #[cfg(not(feature = "frame-unrecorded-canary"))]
     azos_decision::record(Rule::CamCapture, verdict, tid, [0, seq, why as u64]);
@@ -209,7 +193,6 @@ pub(crate) fn release_all(tid: u32) {
     let _ = tid;
 }
 
-/// The `Frame` interface served for one caller.
 pub struct Server(pub Caller);
 
 impl azos_devif::Frame for Server {
@@ -223,8 +206,7 @@ impl azos_devif::Frame for Server {
         Out::ok(BYTES as u32)
     }
 
-    /// `READ`, then the camera, then the `cam` effect for a new reader. The buffer
-    /// is checked first. Grant, refusal and a first frame are `cam-capture` records.
+    /// `READ`, then the camera, then the `cam` effect for a new reader. The buffer is checked first. Grant, refusal and a first frame are `cam-capture` records.
     fn next(&mut self, buf: Cap<frame::FrameBuf>) -> Out<Meta> {
         if let Err(o) = self.0.gate::<Meta>(CapPerms::READ) {
             return o;
@@ -237,6 +219,10 @@ impl azos_devif::Frame for Server {
         #[cfg(not(feature = "frame-effect-ignored-canary"))]
         if newcomer && !crate::effect::task_has(EffectKind::Cam, tid) {
             record(Verdict::Refuse, tid, 0, frame::reason::NO_EFFECT);
+            return Out::err(outcome::REFUSED);
+        }
+        if newcomer && !crate::effect::indicator_available() {
+            record(Verdict::Refuse, tid, 0, frame::reason::NO_INDICATOR);
             return Out::err(outcome::REFUSED);
         }
         #[cfg(not(feature = "frame-check-late-canary"))]
@@ -256,7 +242,7 @@ impl azos_devif::Frame for Server {
         };
         if newcomer {
             record(Verdict::Admit, tid, 0, frame::reason::GRANTED);
-            azos_records::kwarn!("[CAMERA] frame reader opened by tid {}", tid);
+            crate::effect::indicate(format_args!("[CAMERA] frame reader opened by tid {}", tid));
         }
         if !attach(c) {
             return Out::err(outcome::NOT_READY);
@@ -307,5 +293,4 @@ impl azos_devif::Frame for Server {
     }
 }
 
-/// The row of `Frame` in the kernel's endpoint table.
 pub const ROW: crate::row::Hosted = crate::hosted!(azos_devif::key::FRAME, azos_devif::FrameIdl, Server);

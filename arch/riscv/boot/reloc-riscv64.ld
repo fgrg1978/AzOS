@@ -10,4 +10,3 @@
     .gnu.hash : ALIGN(8) { *(.gnu.hash) } > RAM
     .hash     : ALIGN(8) { *(.hash) }     > RAM
     .dynstr   : ALIGN(8) { *(.dynstr) }   > RAM
-    .dynamic  : ALIGN(8) { *(.dynamic) }  > RAM

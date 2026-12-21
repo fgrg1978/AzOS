@@ -41,11 +41,13 @@ impl hwbus::Drivers for Accepting {
     }
 }
 
-/// The handles of the machine: a goldfish RTC, a page of the platform bus (both
-/// nothing drives), and a UART the kernel drives.
+/// The handles of the machine: a goldfish RTC, a page of the platform bus, a
+/// 0x200 slot in the last quarter of a page (all three nothing drives), and a
+/// UART the kernel drives.
 struct Machine {
     rtc: u32,
     bus: u32,
+    slot: u32,
     uart: u32,
 }
 
@@ -54,12 +56,14 @@ fn machine() -> &'static Machine {
     M.get_or_init(|| {
         hwbus::with(|b| {
             let mut q = Quiet;
+            b.set_user_pages(azos_arch::PAGE_SIZE as u64, false);
             let rtc = b.add(hwbus::Device::dt("rtc@101000", b"google,goldfish-rtc\0", 0x0010_1000, 0x1000, 11), &mut q).unwrap();
             let bus = b.add(hwbus::Device::dt("page@4000000", b"vendor,page\0", 0x0400_0000, 0x1000, 0), &mut q).unwrap();
+            let slot = b.add(hwbus::Device::dt("slot@a003c00", b"vendor,slot\0", 0x0a00_3c00, 0x200, 0), &mut q).unwrap();
             let uart = b.add(hwbus::Device::dt("uart@10000000", b"ns16550a\0", 0x1000_0000, 0x100, 10), &mut q).unwrap();
             let rules = hwbus::Rules::new(&[hwbus::NativeEntry { pattern: hwbus::Pattern::Dt("ns16550a"), driver: "uart", boot: true }], &[], hwbus::Policy::Auto);
             b.bind_all(&rules, &mut Accepting, &mut q);
-            Machine { rtc: rtc.0, bus: bus.0, uart: uart.0 }
+            Machine { rtc: rtc.0, bus: bus.0, slot: slot.0, uart: uart.0 }
         })
     })
 }
@@ -148,6 +152,26 @@ fn a_read_write_capability_maps_the_window_writable() {
     assert!(perms.user && perms.write, "RW mapping is not writable");
     // A kernel copy into the window is refused (front uaccess-mmio-buffer).
     assert!(azos_mm::vmm::translate_user(pt, va, false).is_none(), "the user walk accepted a device window");
+}
+
+/// A window that does not start a page (aarch64 `virt` packs eight virtio-mmio
+/// slots in one) maps its page, and the address returned names its registers.
+#[test]
+fn subpage_windows_name_their_registers() {
+    let _g = serial();
+    let pt = ring3();
+    let m = machine();
+    hold(m.slot, CapPerms::RW);
+    let va = map(m.slot as u64, RW);
+    assert!(va > 0, "did not map");
+    let va = va as usize;
+    let page = va & !(azos_arch::PAGE_SIZE - 1);
+    assert_eq!(va - page, 0xc00, "the address does not name the window");
+    let (pa, perms) = leaf(pt, va).expect("window not mapped");
+    assert_eq!(pa, 0x0a00_3c00, "wrong frame");
+    assert!(perms.user && perms.write, "RW slot is not writable");
+    assert!(leaf(pt, page + azos_arch::PAGE_SIZE).is_none(), "mapped past the page");
+    assert!(azos_mm::pager::has_phys(azos_sched::shim_space(pt), page, page + azos_arch::PAGE_SIZE), "no record of the page");
 }
 
 /// A device window is device memory: its leaf is `Device`, never write-back
@@ -344,6 +368,9 @@ mod dma {
             EVENTS.lock().unwrap().push(("unmap", alive()));
             Ok(())
         }
+        fn settle(&self) -> Result<(), DmaError> {
+            Ok(())
+        }
         fn coherent(&self) -> bool {
             true
         }
@@ -359,7 +386,11 @@ mod dma {
     }
     static REC: Rec = Rec;
 
-    fn domain(_dev: u32, _live: bool) -> Option<&'static dyn DmaDomain> {
+    /// The process the hook was last asked for.
+    static ASKED_FOR: AtomicU32 = AtomicU32::new(0);
+
+    fn domain(_dev: u32, _live: bool, owner: u32) -> Option<&'static dyn DmaDomain> {
+        ASKED_FOR.store(owner, Ordering::SeqCst);
         if NO_DOMAIN.load(Ordering::SeqCst) {
             return None;
         }
@@ -400,6 +431,9 @@ mod dma {
             EVENTS.lock().unwrap().push(("unmap", alive()));
             Ok(())
         }
+        fn settle(&self) -> Result<(), DmaError> {
+            Ok(())
+        }
         fn coherent(&self) -> bool {
             true
         }
@@ -418,7 +452,7 @@ mod dma {
     static MAYBE_MAPPED: AtomicBool = AtomicBool::new(false);
     static HANDED: AtomicBool = AtomicBool::new(false);
 
-    fn iommu_domain(_dev: u32, live: bool) -> Option<&'static dyn DmaDomain> {
+    fn iommu_domain(_dev: u32, live: bool, _owner: u32) -> Option<&'static dyn DmaDomain> {
         let empty = *IOMMU.0.lock().unwrap() == 0;
         let ring3_live = live && HANDED.load(Ordering::SeqCst);
         if !azos_dma::bind::reuse_for_ring3(true, empty, ring3_live) {
@@ -509,6 +543,31 @@ mod dma {
             "stopped, out of the domain, then the frames"
         );
         assert!(!alive(), "the frames stayed after the unmap");
+    }
+
+    /// **The domain hook hears the process that binds, and a second process gets no DMA of a device
+    /// the first one holds until that binding ends.**
+    ///
+    /// **Mutation.** Passing the calling thread instead of its process to the hook; booking with
+    /// `claim_user_window` instead of `claim_dma_window` lets the second process bind.
+    #[test]
+    fn one_process_holds_dma() {
+        const OTHER: u32 = 0x5100_0002;
+        let _g = serial();
+        setup();
+        let m = machine();
+        let dev = device(m.bus, CapPerms::RW);
+        let (obj, idx, r) = object(2, SHM_KIND_CONTIG);
+        OBJ.store(idx, Ordering::SeqCst);
+        assert_eq!(op(dev, DEVICE_DMA_MAP, obj, DMA_BIDIRECTIONAL).0, 0);
+        assert_eq!(ASKED_FOR.load(Ordering::SeqCst), azos_sched::group::proc_tid(TID));
+        let seen = EVENTS.lock().unwrap().len();
+        assert_eq!(azos_ipc::dma_bind::map(OTHER, m.bus, r, Direction::Bidirectional), Err(azos_ipc::dma_bind::DmaBindError::NoDomain));
+        assert_eq!(EVENTS.lock().unwrap().len(), seen, "the refusal came before the domain");
+        azos_ipc::dma_bind::release_all(TID);
+        assert_eq!(azos_ipc::dma_bind::map(OTHER, m.bus, u32::MAX, Direction::Bidirectional), Err(azos_ipc::dma_bind::DmaBindError::BadObject));
+        assert_eq!(ASKED_FOR.load(Ordering::SeqCst), azos_sched::group::proc_tid(OTHER), "past the booking, the hook hears the other process");
+        assert_eq!(crate::ipc_handlers::sys_shm_release_typed(obj), 0);
     }
 
     /// **The driver's unmap ends its binding, once; a second one finds none.**

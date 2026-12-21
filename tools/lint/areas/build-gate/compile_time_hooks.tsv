@@ -1,0 +1,104 @@
+# The kernel's compile-time test hooks (kernel/Cargo.toml features named as
+# a smoke, canary, probe, ... that no Kconfig symbol owns): what a build
+# selection may still add by name (tools/build/kconfig_to_cargo.py --select). F6
+# moves each `pending` one to a runtime name armed by the kernel command line
+# (`canary=`, kernel/src/canary_rt.rs), so its row boots the base row's kernel
+# instead of building one; the target is about 40 compile-time features left.
+#
+# The classes that stay compile-time (tools/lint/kconfig_lint.py HOOK_CLASSES):
+# `const` (the canary changes a constant an asm block or a const item takes),
+# `secure-boot` (its kernel enforces secure boot, where canary= is compiled
+# out), `host-shared` (a host-test crate builds the same source with the same
+# feature), and
+# `hot`: a site on the trap, interrupt, syscall, IPC, context-switch, TLB or
+# allocator path, where a runtime `canary!` costs on every pass: one load, one
+# bit test and a branch (3 instructions on riscv64), against a null syscall
+# of 334 instructions (bench-minimal under -icount: 0.9 % a site)
+# and an IPC round trip of about 1,933 (riscv64, Chain E: 0.16 % a
+# site); a cargo feature compiles to nothing. Each such line names the path. tools/lint/kconfig_lint.py checks this list against
+# kernel/Cargo.toml in both directions: a new hook is a runtime name, or a
+# `hot` line here.
+#
+# feature<TAB>class<TAB>why
+a64clk-cntvoff-canary	pending	
+actuation-smoke	pending	
+blk-discard-smoke	pending	
+cap-deny-smoke	pending	
+gpio-badge-canary	host-shared	crates/core/devif/src/gpio.rs (a const fn): devif-tests and syscall-tests build the same source with this feature
+console-route-canary	pending	
+console-splice-smoke	hot	a site on kernel/src/entry/aarch64/irq.rs, kernel/src/entry/riscv64/irq.rs
+cpuid-probe	pending	
+cpuid-probe-canary	pending	
+dhcp-smoke	pending	a smoke kernel_main starts (kernel/src/smokes/): its task, a runtime smoke= name
+disk-part-row	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
+drv-contain-smoke	pending	
+el0-state-canary	pending	
+energy-i1-canary	pending	
+energy-i3-canary	pending	
+energy-validate-canary	pending	
+exec-regs-canary	hot	a site on kernel/src/entry/aarch64/trap.rs, kernel/src/entry/riscv64/trap.rs, kernel/src/entry/x86_64/trap.rs
+fat-barrier-smoke	pending	a smoke kernel_main starts (kernel/src/smokes/): its task, a runtime smoke= name
+fd-private-offset-busybox-canary	pending	
+hyp-hole-mapped-canary	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which separately built monitor image is `.incbin`'d (a link-time choice, no runtime site)
+hyp-mmu-off-canary	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which separately built monitor image is `.incbin`'d (a link-time choice, no runtime site)
+hyp-monitor-row	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which separately built monitor image is `.incbin`'d (a link-time choice, no runtime site)
+hyp-no-secondary-init-canary	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which separately built monitor image is `.incbin`'d (a link-time choice, no runtime site)
+hyp-tsc-off-canary	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which separately built monitor image is `.incbin`'d (a link-time choice, no runtime site)
+hyp-text-rw-canary	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which separately built monitor image is `.incbin`'d (a link-time choice, no runtime site)
+hyp-text-site-skip-canary	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which separately built monitor image is `.incbin`'d (a link-time choice, no runtime site)
+hyp-guard-skip-canary	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which separately built monitor image is `.incbin`'d (a link-time choice, no runtime site)
+hyp-pin-off-canary	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which separately built monitor image is `.incbin`'d (a link-time choice, no runtime site)
+hyp-cost-probe	pending	
+hyp-kdf-salt-canary	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which separately built monitor image is `.incbin`'d (a link-time choice, no runtime site)
+hyp-smmu-window-canary	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which separately built monitor image is `.incbin`'d (a link-time choice, no runtime site)
+hyp-its-window-canary	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which separately built monitor image is `.incbin`'d (a link-time choice, no runtime site)
+hyp-rd-open-canary	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which separately built monitor image is `.incbin`'d (a link-time choice, no runtime site)
+hyp-its-skip-mapti-canary	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which separately built monitor image is `.incbin`'d (a link-time choice, no runtime site)
+ipc-census	hot	a site on crates/core/sched/src/scheduler/wake.rs, crates/core/syscall/src/dispatch.rs, crates/core/syscall/src/fastpath.rs, kernel/src/entry/riscv64/irq.rs
+ipc-trace	hot	a site on crates/core/syscall/src/dispatch.rs, crates/core/syscall/src/fastpath.rs
+irq-in-syscall-probe	hot	a site on kernel/src/entry/aarch64/trap.rs, kernel/src/entry/riscv64/trap.rs
+irq-mask-canary	hot	a site on kernel/src/entry/aarch64/irq.rs, kernel/src/entry/riscv64/irq.rs
+irq-nomem-canary	pending	
+kheap-census	hot	a site on crates/core/mm/src/kheap.rs, crates/core/syscall/src/dispatch.rs, crates/core/syscall/src/fastpath.rs
+lat-irqsoff-canary	pending	
+lat-smoke	pending	a smoke kernel_main starts (kernel/src/smokes/): its task, a runtime smoke= name
+linux-busybox-fork-canary	pending	
+linux-stream-tamper-canary	pending	
+linux-stream-tamper-test	pending	
+mmc-flush-smoke	hot	a site on kernel/src/entry/riscv64/irq.rs
+net-smoke	pending	a smoke kernel_main starts (kernel/src/smokes/): its task, a runtime smoke= name
+nicq-cost-probe	pending	
+nvme-prp-canary	pending	
+oneshot-canary	hot	a site on crates/core/sched/src/scheduler/wake.rs, kernel/src/entry/aarch64/irq.rs
+orderly-reboot-smoke	pending	
+panic-splice-smoke	pending	a smoke kernel_main starts (kernel/src/smokes/): its task, a runtime smoke= name
+pifast-donation-canary	hot	a site on crates/core/syscall/src/dispatch.rs, crates/core/syscall/src/fastpath.rs
+pstore-smoke	pending	
+restart-smoke	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
+ring3-drv-smoke	pending	
+ring3-drv-start-canary	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
+rt-io-canary	pending	
+rt-panic-canary-safety	pending	
+rt-util-cbs-canary	pending	
+rt-util-wake-canary	pending	
+rtwd-window-smoke	pending	
+rvv-isolation-probe	pending	a smoke kernel_main starts (kernel/src/smokes/): its task, a runtime smoke= name
+safe-mode-smoke	pending	
+sched-hooks-smoke	pending	a smoke kernel_main starts (kernel/src/smokes/): its task, a runtime smoke= name
+sched-rt-smoke	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
+sup-smoke	pending	
+supall-smoke	pending	
+hung-smoke	pending	
+udf-lean-canary	const	kernel/src/entry/<isa>/asm.rs: a `const` operand of the trap-entry asm (udf_lean_canary)
+syscall-abi-canary	const	kernel/src/entry/<isa>/asm.rs: a `const` operand of the trap-entry asm (syscall_abi_canary)
+thermal-smoke	hot	a site on kernel/src/entry/x86_64/irq.rs
+tlb-smoke	hot	a site on kernel/src/entry/x86_64/trap.rs
+tpm-crb-canary	pending	
+trace-cost-probe	pending	a smoke kernel_main starts (kernel/src/smokes/): its task, a runtime smoke= name
+trace-wx-canary	pending	
+virtio-input-canary	pending	
+hyp-pt-pool-open-canary	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which separately built monitor image is `.incbin`'d (a link-time choice, no runtime site)
+hyp-pt-check-skip-canary	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which separately built monitor image is `.incbin`'d (a link-time choice, no runtime site)
+hyp-secondary-s2-canary	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which separately built monitor image is `.incbin`'d (a link-time choice, no runtime site)
+hyp-cpu-on-leak-canary	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which separately built monitor image is `.incbin`'d (a link-time choice, no runtime site)
+usb-admit-all-canary	pending

@@ -442,6 +442,11 @@ pub fn ipv6_rx(frame: &[u8], frame_len: usize) {
     let dst: &[u8; 16] = frame[24..40].try_into().unwrap();
     // RFC 4291 §2.7: a multicast source would be the destination of every reply this stack builds.
     if is_multicast(src) { return; }
+    // RFC 4291 §2.5.3: `::1` stays inside a host.
+    if *src == LOOPBACK && !cfg!(feature = "ipv6-loopback-src-canary") {
+        super::ip::note_martian_drop();
+        return;
+    }
     // RFC 4291 §2.5.2: `::` is a source only for ND (DAD, RS). TCP or UDP from it is answered nowhere, and a SYN holds a half-open slot.
     if is_unspecified(src)
         && frame[6] != NEXTHDR_ICMPV6

@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #![no_std]
+#![forbid(unsafe_code)]
 
-//! Kernel half of the behaviour stack: safety checks and the motor envelope,
-//! companion framing, payload drivers, the RC policy, the sensor bus, and
-//! the layer switches. The ring-3 engine
-//! (`userspace/services/companion_client`) reads the switches and chooses
-//! the motion.
+//! Kernel half of the behaviour stack. The ring-3 engine reads the switches and chooses the motion.
 
 pub mod types;
 pub mod switches;
@@ -14,14 +11,11 @@ pub mod containment;
 pub mod link_watch;
 pub mod companion_protocol;
 pub mod safety;
-// RC receiver policy. Present when Kconfig `RC_INPUT` is on.
+// Present when Kconfig `RC_INPUT` is on.
 #[cfg(feature = "rc-input")]
 pub mod rc_link;
 pub mod sensor_bus;
 pub mod payload;
-// Flight recorder and e-stop latch live in `azos_actuation` (they cut
-// across robot types). Re-exported so `crate::logger` and
-// `azos_behavior::logger` still resolve.
 pub use azos_actuation::{estop, logger};
 
 pub use types::*;

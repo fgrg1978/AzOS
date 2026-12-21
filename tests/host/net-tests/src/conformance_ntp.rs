@@ -1,18 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Byte-level wire conformance for NTP (`crates/net/stack/src/ntp.rs`).
-//!
-//! Encode: the client request, compared with the RFC 5905 §7.3 header
-//! layout and RFC 4330 §5 ("all the NTP header fields ... are set to 0,
-//! except the Mode, VN, and optional Transmit Timestamp fields").
-//!
-//! The Transmit Timestamp is the one field not derived by hand: it carries a
-//! runtime nonce by design (`ntp::new_tx_nonce`). Its position and length are
-//! pinned, and so is that each attempt carries a different one.
-//!
-//! Decode: a full server reply built by hand, and a truncated one. Then the
-//! RFC 4330 §3 era rule, on both sides of 2036-02-07T06:28:16Z, and the
-//! RFC 4330 §5 refusal of a zero Transmit Timestamp.
+//! Client requests match RFC 5905 §7.3 and RFC 4330 §5: every field is 0 except Mode, VN, and the Transmit Timestamp.
+//! The Transmit Timestamp is a per-attempt nonce. Replies cover the era rule and a zero timestamp (RFC 4330 §3, §5).
 
 use crate::NET_SERIAL as SERIAL;
 use crate::{arp, inbound, ntp, raw, wire};
@@ -22,21 +11,10 @@ const OUR_IP: [u8; 4] = [10, 0, 0, 2];
 const SERVER_IP: [u8; 4] = [10, 0, 0, 124];
 const SERVER_MAC: [u8; 6] = [0x02, 0x7C, 0x7C, 0x7C, 0x7C, 0x7C];
 
-/// Octets 0..40 of a v4 client request.
-///
+/// These are octets 0..40 of a v4 client request. 0x23 is LI 0, VN 4, Mode 3; the rest is 0 (RFC 4330 §5).
 /// ```text
-/// off 0   LI|VN|Mode           0x23 = 00 100 011: LI 0, VN 4, Mode 3 client
-/// off 1   Stratum              00
-/// off 2   Poll                 00
-/// off 3   Precision            00
-/// off 4   Root Delay           00 00 00 00
-/// off 8   Root Dispersion      00 00 00 00
-/// off 12  Reference ID         00 00 00 00
-/// off 16  Reference Timestamp  8 x 00
-/// off 24  Origin Timestamp     8 x 00
-/// off 32  Receive Timestamp    8 x 00
-/// off 40  Transmit Timestamp   8 octets: the nonce (not in this array)
-/// length 48: no extension fields, no MAC
+/// 0 LI|VN|Mode 23 (00 100 011) | 1 stratum 0 | 2 poll 0 | 3 precision 0 | 4..40 all 0
+/// 40..48 Transmit Timestamp is the nonce, not stored here. Length 48: no extension fields, no MAC.
 /// ```
 const REQUEST_HEAD: [u8; 40] = {
     let mut h = [0u8; 40];
@@ -57,7 +35,7 @@ pub(crate) fn begin() -> std::sync::MutexGuard<'static, ()> {
     g
 }
 
-/// (UDP header, NTP packet) of every datagram sent to port 123.
+/// Every datagram sent to port 123, split into its UDP header and NTP packet.
 fn requests_on_wire() -> Vec<(Vec<u8>, Vec<u8>)> {
     wire::sent()
         .into_iter()
@@ -67,11 +45,8 @@ fn requests_on_wire() -> Vec<(Vec<u8>, Vec<u8>)> {
         .collect()
 }
 
-/// **Encode: the client request, on every attempt.**
-///
-/// Unanswered, `ntp_sync_with_yield` makes `NTP_MAX_RETRIES` = 3 attempts. Each must be
-/// 48 octets in a UDP datagram of length 56 (`00 38`), with octets 0..40 as
-/// derived above and a non-zero Transmit Timestamp that differs per attempt.
+/// Unanswered, `ntp_sync_with_yield` sends `NTP_MAX_RETRIES` (3) requests of 48 octets, UDP length 56 (`00 38`).
+/// Octets 0..40 match the derivation, and each attempt's Transmit Timestamp is non-zero and distinct.
 #[test]
 fn every_client_request_is_byte_exact_rfc_5905() {
     let _g = begin();
@@ -92,27 +67,15 @@ fn every_client_request_is_byte_exact_rfc_5905() {
     assert_eq!(nonces.len(), 3, "each attempt carries its own Transmit Timestamp");
 }
 
-/// A server reply for 2026-09-13T00:00:00Z, as RFC 5905 §7.3 lays it out.
-///
+/// A server reply for 2026-09-13T00:00:00Z, laid out as RFC 5905 §7.3 specifies.
 /// ```text
-/// Unix 1 789 257 600 = 2026-09-13T00:00:00Z
-///   + 2 208 988 800 (1900-01-01 to 1970-01-01) = NTP 3 998 246 400 = 0xEE506600
-///
-/// off 0   LI|VN|Mode           0x24 = 00 100 100: LI 0, VN 4, Mode 4 server
-/// off 1   Stratum              02    secondary server
-/// off 2   Poll                 06    2^6 s
-/// off 3   Precision            EC    -20: about 1 us
-/// off 4   Root Delay           00 00 00 10   16.16 fixed point
-/// off 8   Root Dispersion      00 00 00 20
-/// off 12  Reference ID         C0 A8 01 01   stratum >= 2: the upstream's IPv4 address
-/// off 16  Reference Timestamp  EE 50 65 00 00 00 00 00   256 s before transmit
-/// off 24  Origin Timestamp     the request's Transmit Timestamp, echoed
-/// off 32  Receive Timestamp    EE 50 65 FF 80 00 00 00   half a second before transmit
-/// off 40  Transmit Timestamp   EE 50 66 00 00 00 00 00   2026-09-13T00:00:00.0Z
+/// Unix 1789257600 + 2208988800 (1900-01-01 to 1970-01-01) = NTP 3998246400 = 0xEE506600
+/// 0 LI|VN|Mode 24 (00 100 100: LI 0, VN 4, Mode 4) | 1 stratum 02 | 2 poll 06 (2^6 s) | 3 precision EC (-20)
+/// 4 root delay 00000010 (16.16) | 8 root disp 00000020 | 12 refid C0A80101 (upstream IPv4, stratum >= 2)
+/// 16 ref EE506500 (256 s earlier) | 24 origin = echoed transmit | 32 recv EE5065FF80000000 (0.5 s earlier)
+/// 40 transmit EE50660000000000
 /// ```
-///
-/// The Receive Timestamp's seconds differ from the Transmit Timestamp's, so
-/// a client reading the wrong one of the two cannot return the right time.
+/// Receive and Transmit seconds differ, so reading the wrong one cannot yield this time.
 fn server_reply(origin: &[u8]) -> Vec<u8> {
     let mut p = vec![
         0x24, 0x02, 0x06, 0xEC,
@@ -130,19 +93,18 @@ fn server_reply(origin: &[u8]) -> Vec<u8> {
 
 pub(crate) const UNIX_2026_09_13: u32 = 1_789_257_600;
 
-/// Octets 40..48 of the reply above: `EE 50 66 00`, fraction 0.
+/// Transmit Timestamp of the reply above: seconds `EE 50 66 00`, fraction 0.
 const TS_2026_09_13: [u8; 8] = [0xEE, 0x50, 0x66, 0x00, 0x00, 0x00, 0x00, 0x00];
 
-/// How many octets of the reply the far end sends; `None` answers nothing.
+/// How many octets of the reply are sent; `None` answers nothing.
 static REPLY_LEN: Mutex<Option<usize>> = Mutex::new(None);
-/// The Transmit Timestamp the far end puts at offset 40. The other fields
-/// stay as derived for 2026; the client reads none of them for the time.
+/// The far end writes this Transmit Timestamp at offset 40.
+/// Other fields stay the 2026 reply, and the time comes only from this field.
 static TRANSMIT: Mutex<[u8; 8]> = Mutex::new([0; 8]);
 /// Transmit Timestamps already answered, so each request draws one reply.
 static ANSWERED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
-/// The far end: answer the newest request, once, from port 123 to whatever
-/// source port the request came from.
+/// Answer the newest unanswered request once, from port 123 back to its source port.
 fn answer_newest_request() {
     let len = match *REPLY_LEN.lock().unwrap() {
         Some(n) => n,
@@ -164,14 +126,12 @@ fn answer_newest_request() {
     reply[40..48].copy_from_slice(&*TRANSMIT.lock().unwrap());
     let body = &reply[..len];
 
-    // UDP (RFC 768): source 123, destination the request's source port,
-    // length 8 + body, checksum 0 (none, permitted on IPv4).
+    // UDP checksum 0 means none, which RFC 768 permits on IPv4.
     let mut u = vec![0x00, 0x7B, udp[0], udp[1]];
     u.extend_from_slice(&((8 + body.len()) as u16).to_be_bytes());
     u.extend_from_slice(&[0x00, 0x00]);
     u.extend_from_slice(body);
 
-    // IPv4 (RFC 791), 20 octets; checksum by RFC 1071 below.
     let mut p = vec![0x45, 0x00];
     p.extend_from_slice(&((20 + u.len()) as u16).to_be_bytes());
     p.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 64, 17, 0x00, 0x00]);
@@ -189,8 +149,7 @@ fn answer_newest_request() {
     inbound::push_ipv4(&p);
 }
 
-/// **Decode: a full server reply.** The time adopted is the Transmit
-/// Timestamp's seconds at offset 40, less the 1900-to-1970 offset.
+/// The time set is the Transmit Timestamp's seconds at offset 40, minus the 1900-to-1970 offset.
 #[test]
 fn a_hand_built_server_reply_sets_the_time_from_the_transmit_timestamp() {
     let _g = begin();
@@ -201,8 +160,7 @@ fn a_hand_built_server_reply_sets_the_time_from_the_transmit_timestamp() {
     assert_eq!(requests_on_wire().len(), 1, "answered on the first attempt");
 }
 
-/// **Malformed: a reply one octet short.** 47 octets is not an NTP packet;
-/// it must be refused on every attempt, without reading an octet past it.
+/// 47 octets is short of an NTP packet: every attempt is refused, and no octet past the reply is read.
 #[test]
 fn a_truncated_server_reply_is_refused() {
     let _g = begin();
@@ -220,22 +178,14 @@ pub(crate) fn reply_with(ts: [u8; 8]) {
     inbound::on_poll(answer_newest_request);
 }
 
-/// **Decode: era 1** (RFC 4330 §3: bit 0 clear, "the time is in the range
-/// 2036-2104 and UTC time is reckoned from 6h 28m 16s UTC on 7 February 2036").
-///
+/// Era 1 (RFC 4330 §3): bit 0 clear means 2036-2104, reckoned from 2036-02-07T06:28:16Z.
 /// ```text
-/// 2040-01-01T00:00:00Z = Unix 25 567 d x 86 400 = 2 208 988 800
-///   (70 years, 17 of them leap: 1972 .. 2036)
-/// 2040-03-01T00:00:00Z = + (31 d Jan + 29 d Feb, 2040 is leap) x 86 400
-///                      = Unix 2 214 172 800
-/// + 2 208 988 800 (1900-01-01 to 1970-01-01) = 4 423 161 600 s since 1900
-/// - 4 294 967 296 (2^32: all of era 0)       =   128 194 304 = 0x07A41700
-///
-/// off 40  07 A4 17 00 00 00 00 00   octet 40 = 0x07: bit 0 clear, era 1
+/// 2040-01-01 = Unix 25567 d * 86400 = 2208988800 (70 years, 17 leap years 1972..2036)
+/// 2040-03-01 = + (31 d Jan + 29 d Feb, 2040 is leap) * 86400 = Unix 2214172800
+/// + 2208988800 (1900 to 1970) - 4294967296 (2^32, era 0) = 128194304 = 0x07A41700
+/// off 40: 07 A4 17 00 00 00 00 00 (bit 0 clear)
 /// ```
-///
-/// Read as era 0 this is 1904, below the plausibility floor, so a client
-/// without the era rule refuses it.
+/// Read as era 0 this is 1904, below the plausibility floor, so a client without the era rule refuses it.
 #[test]
 fn an_era_1_reply_sets_the_time_after_2036() {
     let _g = begin();
@@ -244,16 +194,11 @@ fn an_era_1_reply_sets_the_time_after_2036() {
     assert_eq!(requests_on_wire().len(), 1, "answered on the first attempt");
 }
 
-/// **Decode: the first second of era 1 is a time, not a zero timestamp.**
-///
+/// The first second of era 1 is a time. RFC 4330 §5 refuses a Transmit Timestamp of all eight octets zero.
 /// ```text
-/// off 40  00 00 00 00 80 00 00 00   seconds 0 of era 1, fraction 0.5
-///         = 2036-02-07T06:28:16.5Z
-///         = Unix 4 294 967 296 - 2 208 988 800 = 2 085 978 496 (fraction dropped)
+/// off 40: 00 00 00 00 80 00 00 00 = seconds 0 of era 1, fraction 0.5 = 2036-02-07T06:28:16.5Z
+/// Unix 4294967296 - 2208988800 = 2085978496 (fraction dropped)
 /// ```
-///
-/// RFC 4330 §5 refuses a Transmit Timestamp that is zero, and that is all
-/// eight octets: this one's fraction is not.
 #[test]
 fn the_first_second_of_era_1_is_not_a_zero_timestamp() {
     let _g = begin();
@@ -261,16 +206,11 @@ fn the_first_second_of_era_1_is_not_a_zero_timestamp() {
     assert_eq!(ntp::ntp_sync_with_yield(core::hint::spin_loop), 2_085_978_496, "2036-02-07T06:28:16Z");
 }
 
-/// **Decode: era 0 keeps working, up to its last second.**
-///
+/// Era 0 still sets the time through its last second, one second before era 1, with no gap and no overlap.
 /// ```text
-/// off 40  FF FF FF FF 00 00 00 00   bit 0 set, era 0
-///         = 4 294 967 295 s since 1900 = 2036-02-07T06:28:15Z
-///         = Unix 4 294 967 295 - 2 208 988 800 = 2 085 978 495
+/// off 40: FF FF FF FF 00 00 00 00 = bit 0 set, era 0 = 4294967295 s since 1900 = 2036-02-07T06:28:15Z
+/// Unix 4294967295 - 2208988800 = 2085978495
 /// ```
-///
-/// One second before the previous test's time: the two eras meet with no gap
-/// and no overlap. The 2026 reply above is the everyday era-0 case.
 #[test]
 fn the_last_second_of_era_0_still_sets_the_time() {
     let _g = begin();
@@ -278,10 +218,8 @@ fn the_last_second_of_era_0_still_sets_the_time() {
     assert_eq!(ntp::ntp_sync_with_yield(core::hint::spin_loop), 2_085_978_495, "2036-02-07T06:28:15Z");
 }
 
-/// **Refused: an all-zero Transmit Timestamp** (RFC 4330 §5), on every
-/// attempt. Under the era rule its seconds alone would read as
-/// 2036-02-07T06:28:16Z, so only the zero check stands between it and the
-/// clock.
+/// An all-zero Transmit Timestamp is refused on every attempt (RFC 4330 §5).
+/// Its seconds alone would be 2036-02-07T06:28:16Z, so only the zero check keeps it off the clock.
 #[test]
 fn an_all_zero_transmit_timestamp_is_refused() {
     let _g = begin();
@@ -290,21 +228,17 @@ fn an_all_zero_transmit_timestamp_is_refused() {
     assert_eq!(requests_on_wire().len(), 3, "every attempt was answered with zero and refused");
 }
 
-/// The exchanges the sink was handed.
+/// These are the exchanges handed to the sink.
 static PUBLISHED: Mutex<Vec<ntp::Exchange>> = Mutex::new(Vec::new());
 
 fn record_exchange(e: &ntp::Exchange) {
     PUBLISHED.lock().unwrap().push(*e);
 }
 
-/// **A sync delivers its exchange to the installed sink** (the kernel's feeds
-/// the clock discipline), once per success: T3 at the Unix time of the
-/// Transmit Timestamp with its fraction (0.5 s here), T2 the Receive
-/// Timestamp's (one second before it: the derivation's two stamps differ), T4
-/// the monotonic time the reply was taken. A refused reply delivers nothing.
-/// **Canary:** dropping the delivery fails the first row; delivering the
-/// seconds only (no fraction) fails the `+ 500_000_000`; reading the Receive
-/// Timestamp as the Transmit one makes T2 equal T3.
+/// One exchange per success: T3 is Transmit plus its fraction, T2 is Receive one second earlier, T4 is monotonic.
+/// A refused reply delivers nothing.
+/// Canary: dropping the delivery fails the first row; seconds only (no fraction) fails `+ 500_000_000`.
+/// Reading Receive as Transmit makes T2 equal T3.
 #[test]
 fn a_sync_delivers_its_exchange_to_the_sink() {
     let _g = begin();
@@ -327,16 +261,14 @@ fn a_sync_delivers_its_exchange_to_the_sink() {
         assert!(got[0].t1_mono_ns <= got[0].t4_mono_ns, "T1 precedes T4");
     }
 
-    // An all-zero Transmit Timestamp is refused: nothing new is delivered.
     ANSWERED.lock().unwrap().clear();
     reply_with([0; 8]);
     assert_eq!(ntp::ntp_sync_with_yield(core::hint::spin_loop), 0);
     assert_eq!(PUBLISHED.lock().unwrap().len(), 1, "a refused reply delivers nothing");
 }
 
-/// With no server configured the client sends nothing and says so with the
-/// same 0 as any failed sync: the lease's option 42 or the NTP client task's
-/// resolution of `NTP_SERVER` are the only sources of one.
+/// With no server configured the client sends nothing and returns the same 0 as any failed sync.
+/// Only a lease's option 42, or resolution of `NTP_SERVER`, can name a server.
 #[test]
 fn no_exchange_is_sent_before_a_server_is_configured() {
     let _g = begin();
@@ -347,12 +279,9 @@ fn no_exchange_is_sent_before_a_server_is_configured() {
     assert_eq!(ntp::status(), ntp::Status::default(), "and nothing counted");
 }
 
-/// `status` is what the `Net` interface reports: the server, the sync, the
-/// Unix second of the server's reply, and the counts of syncs that succeeded
-/// and of syncs that gave up.
-///
-/// **Canary.** Skip the `exchanges` increment in `ntp_sync_with_yield`: the
-/// success line fails; skip `failures`: the failure line fails.
+/// `status` reports the server, whether the clock is synced, the reply's Unix second, and success and give-up counts.
+/// Canary. Skip the `exchanges` increment in `ntp_sync_with_yield`: the success line fails.
+/// Skip `failures`: the failure line fails.
 #[test]
 fn status_counts_syncs_that_succeeded_and_syncs_that_gave_up() {
     let _g = begin();
@@ -361,12 +290,10 @@ fn status_counts_syncs_that_succeeded_and_syncs_that_gave_up() {
     assert_eq!(ntp::status().server, Some(SERVER_IP));
     assert!(!ntp::status().synced);
 
-    // Nobody answers: three attempts, one failure.
     assert_eq!(ntp::ntp_sync_with_yield(core::hint::spin_loop), 0);
     let st = ntp::status();
     assert_eq!((st.exchanges, st.failures, st.synced), (0, 1, false), "gave up");
 
-    // The server answers.
     raw::reset();
     *REPLY_LEN.lock().unwrap() = Some(48);
     inbound::on_poll(answer_newest_request);
@@ -377,8 +304,7 @@ fn status_counts_syncs_that_succeeded_and_syncs_that_gave_up() {
     assert_eq!(st.server, Some(SERVER_IP));
 }
 
-/// The task's configured server is an address, or a name to resolve; the one
-/// is never taken for the other.
+/// The configured server is an address or a name; `parse_ipv4` accepts only a dotted quad, never a name.
 #[test]
 fn a_dotted_quad_parses_and_nothing_else_does() {
     assert_eq!(ntp::parse_ipv4("162.159.200.1"), Some([162, 159, 200, 1]));
@@ -393,8 +319,7 @@ fn a_dotted_quad_parses_and_nothing_else_does() {
     }
 }
 
-/// A failed exchange is retried after 16 s, 32 s, ... and never later than
-/// one poll period; a short period caps the first wait too.
+/// Retries wait 16 s, then 32 s, and never past one poll period; a short period caps the first wait too.
 #[test]
 fn the_retry_wait_doubles_up_to_the_poll_period() {
     let mut w = ntp::RETRY_FIRST_S;

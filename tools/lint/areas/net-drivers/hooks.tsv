@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Runtime hooks defined in files of this area (tools/lint/hooks_lint.py).
+kernel/src/tasks/net_poll.rs	install_net_hooks	kernel/src/tasks/create.rs	const	the kernel's own installer: the one composition point, not a seam

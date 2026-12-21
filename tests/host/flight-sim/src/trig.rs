@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Integer sine/cosine — exact mirror of slam.rs sin1000/cos1000 (D06).
-//!
-//! Values are scaled × 1000 so 1.000 == 1000 (avoids floating point).
-//! Angle unit: centi-degrees (cdeg); 36000 cdeg = 360°.
+//! Scaled × 1000 so 1.000 == 1000 (avoids floating point). Angles are centi-degrees: 36000 cdeg = 360°.
 
 /// Look-up table: sin(0°..89°) in 1° steps, scaled × 1000.
 const SIN_LUT: [i32; 90] = [
@@ -15,8 +12,6 @@ const SIN_LUT: [i32; 90] = [
     999,999,1000,
 ];
 
-/// Evaluate the LUT for a first-quadrant angle (0 ≤ r < 9000 cdeg).
-/// Returns sin(r) × 1000 with linear interpolation between degree steps.
 fn sin_q0(r: i32) -> i32 {
     let deg  = (r / 100).clamp(0, 89) as usize;
     let frac = r % 100;
@@ -25,16 +20,13 @@ fn sin_q0(r: i32) -> i32 {
     s0 + (s1 - s0) * frac / 100
 }
 
-/// sin(angle_cdeg) × 1000.  Full 360° range.
-///
-/// Uses the identity sin(90°+α) = cos(α) = sin(90°−α) for Q1 and Q3,
-/// so the same 90-entry table covers all quadrants correctly.
+/// sin(angle_cdeg) × 1000.
 pub fn sin1000(cdeg: i32) -> i32 {
     let cdeg = ((cdeg % 36_000) + 36_000) % 36_000;
     let q = cdeg / 9_000;
     let r = cdeg % 9_000;
     match q {
-        0 =>  sin_q0(r),            // sin(r)
+        0 =>  sin_q0(r),
         1 =>  sin_q0(9_000 - r),    // sin(90°+r) = cos(r) = sin(90°−r)
         2 => -sin_q0(r),            // sin(180°+r) = −sin(r)
         _ => -sin_q0(9_000 - r),    // sin(270°+r) = −cos(r)
@@ -43,8 +35,6 @@ pub fn sin1000(cdeg: i32) -> i32 {
 
 /// cos(angle_cdeg) × 1000.  Derived from sin by 90° phase shift.
 pub fn cos1000(cdeg: i32) -> i32 { sin1000(cdeg + 9_000) }
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -95,13 +85,11 @@ mod tests {
 
     #[test]
     fn pythagorean_identity() {
-        // sin²θ + cos²θ ≈ 1 (scaled: (sin1000)² + (cos1000)² ≈ 1_000_000)
         for cdeg_steps in 0..36 {
             let cdeg = cdeg_steps * 1_000;
             let s = sin1000(cdeg);
             let c = cos1000(cdeg);
             let sum_sq = s * s / 1000 + c * c / 1000;
-            // Expect ~1000 (i.e. 1.000 × 1000), allow ±5 for rounding
             assert!((sum_sq - 1000).abs() <= 5,
                 "cdeg={} sin²+cos²={} (expected ~1000)", cdeg, sum_sq);
         }

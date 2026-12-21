@@ -37,7 +37,7 @@ pub const CRCR_CS: u64 = 1 << 1;
 pub const CRCR_CA: u64 = 1 << 2;
 pub const CRCR_CRR: u64 = 1 << 3;
 
-/// Interrupter `n`'s register set.
+/// Byte offset of interrupter `n` inside the runtime registers.
 pub const fn ir(n: usize) -> usize {
     0x20 + 0x20 * n
 }
@@ -78,21 +78,21 @@ pub const PORTSC_W1C: u32 =
     PORTSC_PED | PORTSC_CSC | PORTSC_PEC | PORTSC_WRC | PORTSC_OCC | PORTSC_PRC | PORTSC_PLC | PORTSC_CEC;
 pub const PORTSC_CHANGES: u32 = PORTSC_CSC | PORTSC_PEC | PORTSC_WRC | PORTSC_OCC | PORTSC_PRC | PORTSC_PLC | PORTSC_CEC;
 /// Bits a PORTSC read-modify-write may write back. Never a RW1C bit: that would disable the port or ack a change nobody has seen.
-/// Link state is RWS but taken only with LWS, so it is carried like the rest.
+/// Link state is RWS and applies only with LWS, so writing it back does nothing on its own.
 pub const PORTSC_NEUTRAL: u32 = PORTSC_CCS | PORTSC_OCA | PORTSC_PLS_MASK | PORTSC_PP | PORTSC_SPEED_MASK
     | PORTSC_PIC_MASK | PORTSC_WAKE | PORTSC_DR;
 
-/// Link states: U0, and RxDetect for a USB 3 port with nothing behind it.
+/// U0. RxDetect, just below, is a USB 3 port with nothing attached.
 pub const PLS_U0: u32 = 0;
 pub const PLS_RXDETECT: u32 = 5;
 pub const PLS_POLLING: u32 = 7;
 
 /// Extended capability id: USB Legacy Support (the BIOS/OS ownership handoff).
 pub const XCAP_LEGACY: u32 = 1;
-/// USBLEGSUP: BIOS owned semaphore, OS owned semaphore.
+/// USBLEGSUP ownership semaphores, BIOS then OS.
 pub const LEGSUP_BIOS_OWNED: u32 = 1 << 16;
 pub const LEGSUP_OS_OWNED: u32 = 1 << 24;
-/// USBLEGCTLSTS (the dword after USBLEGSUP): SMI enables the OS clears, and the RW1C status bits.
+/// USBLEGCTLSTS (the dword after USBLEGSUP). SMI enables the OS clears, plus the RW1C status bits.
 pub const LEGCTL_SMI_ENABLES: u32 = 1 << 0 | 1 << 4 | 1 << 13 | 1 << 14 | 1 << 15;
 pub const LEGCTL_SMI_STATUS: u32 = 7 << 29;
 
@@ -119,7 +119,7 @@ pub struct Caps {
 
 impl Caps {
     pub fn decode(cap0: u32, hcs1: u32, hcs2: u32, hcc1: u32, dboff: u32, rtsoff: u32) -> Caps {
-        // Max Scratchpad Buffers is split: bits 25:21 are the high five, bits 31:27 the low five.
+        // Scratchpad count is split: bits 25:21 are the high five, bits 31:27 the low five.
         let hi = (hcs2 >> 21) & 0x1f;
         let lo = (hcs2 >> 27) & 0x1f;
         #[cfg(feature = "canary-scratchpad")]
@@ -150,7 +150,7 @@ impl Caps {
         }
     }
 
-    /// Bytes of one context entry.
+    /// Width of one context entry, 32 or 64 bytes.
     pub fn ctx_size(&self) -> usize {
         if self.csz64 { 64 } else { 32 }
     }
@@ -160,7 +160,7 @@ impl Caps {
     }
 }
 
-/// Default protocol speed ID (PORTSC 13:10 and the slot context). A controller PSI table maps to the nearest (xHCI 1.2 table 7-13).
+/// Default protocol speed ID (PORTSC bits 13:10 and the slot context). A PSI table maps onto the nearest of these (xHCI 1.2 table 7-13).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Speed {
     Low,
@@ -190,7 +190,7 @@ impl Speed {
             Speed::SuperPlus => 5,
         }
     }
-    /// Endpoint-0 max packet before the device descriptor says.
+    /// Endpoint 0 max packet until the device descriptor names one.
     pub fn default_ep0_mps(self) -> u16 {
         match self {
             Speed::Low | Speed::Full => 8,

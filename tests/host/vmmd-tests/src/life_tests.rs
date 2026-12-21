@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The life of a guest's vCPUs (`life`): the boot CPU started, the started
-//! ones watched, stopped and waited for, against a model of the kernel's vCPU
-//! threads.
+//! vCPU life against a model of the kernel's threads: boot, watch, halt.
 
 use crate::life::{boot, halt, watch, Boot, Cpu, Entry, Watch, RUN_FAULTED, RUN_RUNNING, VCPUS};
 
 const ENTRY: Entry = Entry { pc: 0x8020_0000, arg: 0x8000_0000 };
 
-/// One vCPU thread as the kernel keeps it: it ends `lag` looks after a stop.
+/// Ends `lag` polls after a stop.
 #[derive(Default)]
 struct Thread {
     state: u64,
@@ -76,7 +74,6 @@ fn only_the_boot_cpu_starts_and_it_gets_the_entry_and_the_boot_information() {
 
 #[test]
 fn a_vcpu_without_an_endpoint_starts_none() {
-    // The row granted vcpu.0.0 and vcpu.0.2 but not vcpu.0.1.
     let mut cpus = guest(3);
     cpus[1] = None;
     assert_eq!(boot(&mut cpus, 3, ENTRY), Boot::NoEndpoint(1));
@@ -115,10 +112,9 @@ fn a_vcpu_that_left_ends_the_guest_and_a_fault_is_reported() {
 
 #[test]
 fn a_vcpu_the_guest_has_not_asked_for_is_not_a_vcpu_that_left() {
-    // vCPU 0 runs, vCPU 1 was never started: the guest is not over.
     let mut cpus: Vec<_> = (0..VCPUS).map(|k| (k < 2).then(|| if k == 0 { Thread::running() } else { Thread::default() })).collect();
     assert_eq!(watch(&mut cpus, 2, 0b01), Watch::Running);
-    // Once it has been started, its leaving ends the guest.
+    // Once started, leaving ends the guest.
     assert_eq!(watch(&mut cpus, 2, 0b11), Watch::Over { fault: None });
 }
 

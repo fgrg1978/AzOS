@@ -271,7 +271,7 @@ pub enum Verdict {
     Hardware,
     /// The kernel closed it ([`apply_this_cpu`]).
     Mitigated,
-    /// Exposed, and the tree has no mitigation for it yet.
+    /// Exposed. Nothing in the tree closes it.
     Vulnerable(&'static str),
 }
 
@@ -328,7 +328,7 @@ impl Report {
     }
 }
 
-/// Take the decision for `pr` under `pol`. Pure.
+/// Pure. Depends only on `pr` and `pol`.
 pub const fn decide(pr: &Probe, pol: &Policies) -> Report {
     let ordered = pr.in_order();
     let spectre_v2 = match pol.spectre_v2 {
@@ -395,8 +395,8 @@ pub const fn decide(pr: &Probe, pol: &Policies) -> Report {
     Report { spectre_v2, ssb, bhb, bhb_clear, clear_ssbs, fw_ssbd }
 }
 
-/// The count the `_vectors_bhb_loop` entries run: the largest any online CPU needs. It only grows,
-/// and a CPU raises it before it installs those vectors.
+/// Count the `_vectors_bhb_loop` entries use: the largest any online CPU needs.
+/// It only grows. A CPU raises it before installing those vectors.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 #[no_mangle]
 pub static AZOS_BHB_K: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -407,7 +407,7 @@ pub const GUEST_EXIT_SMC_WA3: u64 = 1 << 9;
 pub const GUEST_EXIT_LOOP_MASK: u64 = 0xff;
 
 impl BhbClear {
-    /// `None` where EL2 cannot run it: the firmware call needs EL3, the loop a count `k` this core accepts.
+    /// `None` when EL2 cannot run the clear. Firmware needs EL3. A loop needs a `k` this core accepts.
     pub const fn guest_exit_word(self, conduit_smc: bool, k: u64) -> Option<u64> {
         match self {
             BhbClear::None => Some(0),
@@ -459,7 +459,7 @@ pub fn guest_exit_word() -> Option<u64> {
 /// `SCTLR_EL1.DSSBS` (bit 44): the `PSTATE.SSBS` an exception to EL1 starts with.
 pub const SCTLR_EL1_DSSBS: u64 = 1 << 44;
 
-/// Read what [`decide`] needs from this core's own registers (no firmware call).
+/// This core's registers for [`decide`]. No firmware call.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub fn probe() -> Probe {
     let m = crate::cpu::read_midr();
@@ -512,7 +512,8 @@ pub fn query_firmware(want: [bool; 3]) -> Firmware {
     }
 }
 
-/// `PSTATE.SSBS` = 0 and `SCTLR_EL1.DSSBS` = 0, or `ARCH_WORKAROUND_2(1)`. Idempotent: boot.S has no conduit yet, so the boot CPU runs it again later.
+/// `PSTATE.SSBS` = 0 and `SCTLR_EL1.DSSBS` = 0, or `ARCH_WORKAROUND_2(1)`.
+/// Idempotent. boot.S has no conduit yet, so the boot CPU runs it again later.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub fn apply_this_cpu(r: &Report) {
     if r.clear_ssbs {

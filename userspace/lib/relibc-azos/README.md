@@ -14,7 +14,7 @@ Nothing of relibc is stored in this repository except what AzOS adds to it:
 | `third_party/relibc` | a gitlink (`.gitmodules`, `update = none`): the upstream commit |
 | `tools/build/third_party_fetch.sh relibc` | shallow-fetches that commit into `third_party/relibc` (`$RELIBC_SRC` overrides the tree the build reads), in a checkout outside iCloud Drive |
 | `userspace/lib/relibc-azos/patches/` | the changes to upstream files (MIT, like the tree they patch) |
-| `userspace/lib/relibc-azos/overlay/` | our own files: the `azos` platform module (Apache-2.0 OR GPL-2.0-only); the Rust targets are the native specs (`sdk/targets`) and a C program is linked with their layout (`tools/build/user_link_args.py --driver`), no linker script |
+| `userspace/lib/relibc-azos/overlay/` | our own files: the `azos` platform module (Apache-2.0 OR GPL-2.0-only); the Rust targets are the native specs (`sdk/targets`) and a C program is linked with their layout (`tools/build/user_link_args.py --driver`) |
 | `tools/build/relibc_build.sh` | copies the checkout, applies the patches and the overlay, builds `libc.a` and C programs |
 | `config/axes/Kconfig.libc` | `CONFIG_RELIBC`: the switch, read from each ISA's own configuration |
 | `make relibc` | all of it, for every ISA whose configuration sets `CONFIG_RELIBC=y` (the QEMU defconfigs do) |
@@ -53,6 +53,15 @@ Source: `tools/build/third_party_fetch.sh`, `tools/build/relibc_build.sh`, `conf
   `CLOCK_TAI` and `CLOCK_BOOTTIME` as monotonic plus the offset the kernel
   publishes. `CLOCK_REALTIME` and `CLOCK_TAI` read as time since boot until a
   time source (NTP, PTP) has set the wall clock.
+- **Entropy.** `getrandom` fills the requested buffer and returns its byte count.
+  `getentropy` uses the same strict draw. On all three ISAs the generator starts
+  with the process seed. A vDSO generation change requires a rekey through the
+  process's Entropy capability. An unavailable rekey returns `-1` with `EPERM`.
+  An unseeded strict draw or a busy generator returns `EAGAIN`, including for
+  blocking calls. A zero-length request also checks readiness. `GRND_RANDOM`
+  requests strong bytes. `GRND_INSECURE` permits a weak startup seed only with
+  `CONFIG_ENTROPY_UNSEEDED_FAIL_CLOSED=n`. Unknown bits and the combination of
+  `GRND_RANDOM` and `GRND_INSECURE` return `EINVAL` before drawing.
 - **Entry** (`start.rs`): `_azos_entry` (the entry the target spec names) reads the startup block and lays out the System V
   stack relibc expects. On **x86_64** ring 3 cannot set its FS base, so the first
   thread builds the TCB and hands `main` to a second thread created with it as
@@ -76,6 +85,10 @@ and entry) and `libc.a`.
 
 The programs: `userspace/tests/relibc/hello.c` (the startup), `tinybox.c` (cat, wc,
 ls, mkdir, rm, run, threads, sleep, ...).
+
+`hello.c` runs in QEMU on aarch64 as `HELLOC.ELF` on the `relibc` volume: the gate row "relibc: hello runs (arm)"
+asserts its output (the greeting and its arguments), and a canary row asserts the same text against
+a run with other arguments, which must fail. Its seccomp row is a native one in `crates/core/caps/src/seccomp.rs`.
 
 Source: `tools/build/relibc_build.sh`, `userspace/tests/relibc/`.
 

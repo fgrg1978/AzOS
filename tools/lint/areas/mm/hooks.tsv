@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Runtime hooks defined in files of this area (tools/lint/hooks_lint.py).
+crates/core/mm/src/aspace.rs	CURRENT_HOOK	-	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/aspace.rs	ROOT_HOOK	-	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/aspace.rs	set_current_hook	crates/core/sched/src/scheduler/budget.rs	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/aspace.rs	set_root_hook	crates/core/sched/src/scheduler/budget.rs	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/memobj.rs	HOST	-	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/memobj.rs	LEAF_CLEAR_HOOK	-	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/memobj.rs	PROTECT_HOOK	-	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/memobj.rs	SHOOTDOWN_HOOK	-	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/memobj.rs	UNMAP_HOOK	-	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/memobj.rs	set_protect_hook	kernel/src/boot/ipc/mod.rs	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/memobj.rs	set_take_hooks	crates/core/mm/src/memobj_file_tests.rs,kernel/src/boot/ipc/mod.rs	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/memobj.rs	set_unmap_hook	kernel/src/boot/ipc/mod.rs	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/pager.rs	RESTORE_HOOK	-	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/pager.rs	RESTORE_WAIT_HOOK	-	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/pager.rs	PRIVATE_LEASE_HOOK	-	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/pager.rs	set_restore_hook	kernel/src/tasks/reclaim.rs	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/pager.rs	set_restore_wait_hook	kernel/src/tasks/reclaim.rs	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/pager.rs	set_private_lease_hook	kernel/src/boot/ipc/mod.rs	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/ptpool.rs	POOL_WRITER	-	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/ptpool.rs	set_writer_hook	crates/core/mm/src/vmm_boot.rs,kernel/src/entry/aarch64/ext/hyp_monitor.rs	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/text_poke.rs	WORD_HOOK	-	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/text_poke.rs	set_word_hook	kernel/src/entry/aarch64/ext/hyp_monitor.rs	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/vmm.rs	FAULT_HOOK	-	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/vmm.rs	TABLE_HOOK	-	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/vmm.rs	set_fault_hook	crates/core/sched/src/scheduler/budget.rs	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/vmm.rs	set_table_hook	crates/core/sched/src/scheduler/budget.rs	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/vmm_boot.rs	install_pt_protection_hook	kernel/src/main.rs	trait-pending	MmHooks struct of azos_mm

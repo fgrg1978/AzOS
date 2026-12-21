@@ -1,32 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The enforcement task: every [`azos_ext_api::Enforcer`] the installed
-//! extensions register, each at its period, in one kernel task. What it runs
-//! enforces (latches the e-stop, records why); choosing a motion is ring 3's.
+//! One kernel task runs every installed [`azos_ext_api::Enforcer`] at its period. It latches and records. Choosing a motion is ring 3's.
 
 use azos_time::{freq, now};
 
-/// Its priority: in the real-time band with the system watchdog, below the
-/// effect loops it never preempts.
+/// Real-time band with the system watchdog, below the effect loops it never preempts.
 pub const ENFORCE_PRIORITY: u32 = azos_sched::WATCHDOG_PRIORITY;
 
-/// The most enforcers the task tracks: each manifest asserts its own count
-/// against it at build time (`azos_ext_api::enforcers_in`), the boot their sum.
+/// Most enforcers the task tracks. Each manifest asserts its count at build time, and boot asserts the sum.
 pub const MAX_ENFORCERS: usize = 8;
 
-/// How many enforcers the installed manifests register.
 pub fn enforcer_count() -> usize {
     let mut n = 0;
     crate::providers::each_enforcer(|_| n += 1);
     n
 }
 
-/// The longest the task sleeps, whatever its enforcers' periods: the hardware
-/// watchdog's feed stalls on its heartbeat after 400 ms, four of these.
+/// Longest sleep, whatever the enforcers' periods: the hardware watchdog's feed stalls on this heartbeat after 400 ms, four of these.
 const BEAT_MS: u64 = 100;
 
-/// The task body: run each enforcer when its period is due, sleep to the
-/// soonest next one, and beat the watchdog's heartbeat every pass.
 pub fn enforce_task(_: usize) {
     let mut due = [0u64; MAX_ENFORCERS];
     loop {

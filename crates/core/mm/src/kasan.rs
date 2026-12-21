@@ -4,7 +4,7 @@
 //! The heap guard poisons red zones while a block is live and the whole block in quarantine. Stacks, globals and frames are not poisoned.
 //! A hook calls nothing. `core` is sanitized too, and LLVM will not inline an instrumented function into one with the sanitizer off, so an atomic load or `Ord::min` reenters the hook. State is `static mut`.
 
-#![allow(static_mut_refs)]
+#![allow(static_mut_refs, reason = "a hook calls nothing, so its state is a plain static mut")]
 
 pub const REDZONE: u8 = 0xfa;
 pub const FREED: u8 = 0xfd;

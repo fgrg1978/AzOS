@@ -1,21 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The robot's enforcer (`azos_ext_api::Enforcer`), run by the base's
-//! enforcement task: the safety layer's verdict on the sensor bus (L0: a fall,
-//! a spin, a flat battery, a latched e-stop), which the drivetrain loop applies
-//! as a cap on every motor write whoever issued it ([`l0_cap`]; a stale
-//! verdict is a stop), the UART bridge's e-stop frames, the payload
-//! pulse's deadline, the RC receiver's link loss
-//! and kill switch (Kconfig `RC_INPUT`), and the geofence's home arm and
-//! breach latch (Kconfig `GEOFENCE`). Each latches the e-stop and records
-//! why; none chooses a motion.
+//! Robot enforcer. A check latches the e-stop or caps a motor write. It does not pick a motion.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use azos_actuation::verdict::Stamped;
 use azos_behavior::safety::SafetyAction;
 use azos_behavior::types::SensorState;
 
-/// Its period: the rate the sensor bus and the RC link are judged at.
 const PERIOD_MS: u32 = 100;
 
 pub static ROBOT_ENFORCER: azos_ext_api::Enforcer = azos_ext_api::Enforcer {
@@ -24,28 +15,23 @@ pub static ROBOT_ENFORCER: azos_ext_api::Enforcer = azos_ext_api::Enforcer {
     tick,
 };
 
-/// No cap: the safety layer found nothing.
+/// Sentinel: the safety layer set no cap.
 const NO_CAP: i32 = i32::MAX;
 
-/// How long a published verdict holds: two enforcer periods. Past it the
-/// enforcer has stalled, and what it guards is stopped.
+/// A verdict stays fresh for two periods. Past that the enforcer has stalled, and what it guards stops.
 fn fresh_ticks() -> u64 {
     2 * PERIOD_MS as u64 * azos_time::freq() / 1000
 }
 
-/// The safety layer's latest cap on a wheel's command, in percent: 0 stops,
-/// [`NO_CAP`] leaves the command alone.
+/// Latest wheel cap, in percent. 0 stops the wheel. [`NO_CAP`] leaves the command alone.
 static L0: Stamped = Stamped::new();
 
-/// The cap every motor write gets at tick `now`, whoever issued it: the
-/// safety layer's verdict while it is fresh, 0 (stop) before the first one and
-/// once the enforcer has stalled.
+/// Cap on every motor write at `now`: the fresh verdict, or 0 before the first one and after a stall.
 pub fn l0_cap(now: u64) -> i32 {
     L0.fresh(now, fresh_ticks()).unwrap_or(0)
 }
 
-/// `action` as a cap: a stop, a landing and a return all stop the wheels, a
-/// speed limit bounds them.
+/// Wheel cap for `action`. Stop, land, and return-to-launch force 0. A speed limit clamps.
 pub fn cap_of(action: SafetyAction) -> i32 {
     match action {
         SafetyAction::None => NO_CAP,
@@ -54,25 +40,19 @@ pub fn cap_of(action: SafetyAction) -> i32 {
     }
 }
 
-/// The operator's sticks while the RC receiver is in manual override, packed
-/// `(left << 16) | right` as two `i16`.
+/// Manual-override sticks, packed `(left << 16) | right` as two `i16`.
 static RC_OVERRIDE: Stamped = Stamped::new();
 
-/// The operator's override, while the RC receiver says so and the reading is
-/// fresh: the drive the sticks ask, which the drivetrain loop applies in place
-/// of the behaviour engine's command and without its command watchdog, so the
-/// operator keeps control when the engine dies. A human override is
-/// enforcement, like the e-stop; the safety layer's cap and the envelope still
-/// bound it.
+/// Fresh stick drive in manual override.
+/// The drivetrain uses it instead of the behaviour command, and skips that command's watchdog, so a dead engine does not drop the operator. The safety cap and the envelope still apply.
 pub fn rc_override(now: u64) -> Option<(i32, i32)> {
     let v = RC_OVERRIDE.fresh(now, fresh_ticks())? as u32;
     Some(((v >> 16) as u16 as i16 as i32, v as u16 as i16 as i32))
 }
 
-/// Completed checks, for the smokes that wait for some to pass.
+/// Passes since boot. Smokes wait on this.
 static PASSES: AtomicU32 = AtomicU32::new(0);
 
-/// How many checks have completed.
 pub fn passes() -> u32 {
     PASSES.load(Ordering::Acquire)
 }
@@ -113,7 +93,6 @@ fn tick(now: u64) {
     let _ = PASSES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_add(1)));
 }
 
-/// The receiver's verdict at `now`.
 #[cfg(feature = "rc-input")]
 fn rc_verdict(now: u64) -> azos_behavior::rc_link::RcVerdict {
     use azos_behavior::rc_link::{rc_evaluate, RcPolicy};
@@ -128,9 +107,7 @@ fn rc_verdict(now: u64) -> azos_behavior::rc_link::RcVerdict {
     verdict
 }
 
-/// The receiver's two stop sources, each through the one stop rule on its own
-/// edge (`Held`): a link lost or a kill switch held down latches once, and
-/// arms a latch another source holds once, however many ticks it lasts.
+/// One edge per source (`Held`). Link loss and a held kill switch each latch once. A latch another source still holds is armed again, however long the condition lasts.
 #[cfg(feature = "rc-input")]
 fn rc_stop(src: azos_actuation::estop::Held, asserted: bool, detail: u32, what: &str) {
     if src.stop(asserted, detail) == Some(true) {
@@ -140,8 +117,7 @@ fn rc_stop(src: azos_actuation::estop::Held, asserted: bool, detail: u32, what: 
     }
 }
 
-/// A lost link (Kconfig `RC_FAILSAFE_ESTOP`) and the kill switch latch the
-/// e-stop; any other verdict clears both.
+/// Link loss (`RC_FAILSAFE_ESTOP`) and the kill switch latch the e-stop. Any other verdict clears both edges.
 #[cfg(feature = "rc-input")]
 fn rc_enforce(now: u64) {
     use azos_actuation::estop::Held;
@@ -161,9 +137,7 @@ fn rc_enforce(now: u64) {
     rc_stop(Held::RcKill, kill.is_some(), kill.unwrap_or(0), "kill switch");
 }
 
-/// The operator's sticks while the receiver is in manual override: the
-/// drive they ask, `None` otherwise. `manual` carries the override's state
-/// between calls, for its console lines.
+/// Stick drive in manual override, or `None`. `manual` remembers the previous state so the console logs the edges.
 #[cfg(feature = "rc-input")]
 fn rc_sticks(now: u64, manual: &mut bool) -> Option<(i32, i32)> {
     use azos_behavior::rc_link::RcVerdict;
@@ -180,17 +154,13 @@ fn rc_sticks(now: u64, manual: &mut bool) -> Option<(i32, i32)> {
     if cfg!(feature = "rc-stick-canary") { None } else { sticks }
 }
 
-/// The override's record, taken here at its ingress as a drivetrain command
-/// takes its own (`motor_host`'s control-loop contract): each wheel's effect
-/// when the override starts and whenever the sticks change, on the stop's
-/// admission, so a full queue loses the record and never the operator's
-/// control; a lost one is taken again on the next pass. None is taken while
-/// the halt rule holds (nothing moves, as in `motor_host::through_gate`).
-/// Its end is not an effect: the loop goes back to the command channel.
+/// Same admission path as `motor_host`: each wheel is recorded when the override starts and whenever the sticks change.
+/// A full queue drops the record, not the operator's control. The next pass tries again. Nothing is recorded while halted, because nothing moves (`motor_host::through_gate`).
+/// Leaving override is not an effect. The loop goes back to the command channel.
 #[cfg(all(feature = "rc-input", feature = "effect-gate"))]
 fn rc_record(sticks: Option<(i32, i32)>) {
     use core::sync::atomic::AtomicU64;
-    // Two i16 sticks fill 32 bits, so this is never a pair of them.
+    // Two i16 sticks fit in 32 bits, so this cannot be a real pair.
     const NONE: u64 = u64::MAX;
     static LAST: AtomicU64 = AtomicU64::new(NONE);
     let Some((l, r)) = sticks else {
@@ -212,9 +182,7 @@ fn rc_record(sticks: Option<(i32, i32)>) {
     }
 }
 
-/// The fence arms at the first good fix, and a breach latches the e-stop
-/// with one durable record (its edge, `Held::Geofence`, is the guard against a
-/// second).
+/// Arms on the first good fix. A breach latches the e-stop and writes one durable record. `Held::Geofence` blocks a second latch.
 #[cfg(feature = "geofence")]
 fn fence_tick(state: &SensorState) {
     #[cfg(not(feature = "fence-arm-canary"))]
@@ -229,14 +197,9 @@ fn fence_tick(state: &SensorState) {
     }
 }
 
-/// The UART bridge's e-stop: every `PKT_ESTOP` frame on the line latches,
-/// straight in the kernel, with no ring-3 program and no TCP in the path. The
-/// line is the kernel's from `actuation::install` on and carries nothing else
-/// on a robot: polled at the enforcer's period, its receive ring holds many
-/// e-stop frames between two reads, and each read drains it.
-/// Kconfig `ESTOP_LEGACY_UART`: the frame has no key. With
-/// `ESTOP_INGRESS_UART` the e-stop ingress reads the line at its own period
-/// and hands the bytes here ([`legacy_estop_bytes`]).
+/// Each `PKT_ESTOP` on this line latches in the kernel. No ring-3 program and no TCP sit on the path.
+/// From `actuation::install` the line belongs to the kernel and carries nothing else on a robot. The enforcer polls it; the ring holds several frames between polls, and each poll drains it.
+/// `ESTOP_LEGACY_UART` frames have no key. Under `ESTOP_INGRESS_UART` the ingress reads the line and passes the bytes to [`legacy_estop_bytes`].
 #[cfg(feature = "estop-legacy-uart")]
 fn bridge_estop() {
     use azos_drv_bus::uart_bridge as bridge;
@@ -248,8 +211,7 @@ fn bridge_estop() {
         let mut g = LINE.lock();
         let (buf, len) = &mut *g;
         let mut estops = 0;
-        // A read that leaves room has emptied the ring; the bound keeps a
-        // babbling line from holding the enforcer.
+        // Spare room means the ring is empty. The cap keeps a noisy line from stalling the enforcer.
         for _ in 0..16 {
             let room = buf.len() - *len;
             let n = (bridge::bridge_recv(&mut buf[*len..]).max(0) as usize).min(room);
@@ -267,11 +229,11 @@ fn bridge_estop() {
     }
 }
 
-/// The UART line's receive buffer of the CRC8 `PKT_ESTOP` reader.
+/// Receive buffer for the CRC8 `PKT_ESTOP` reader.
 #[cfg(feature = "estop-legacy-uart")]
 static LINE: azos_sync::SpinLock<([u8; 256], usize)> = azos_sync::SpinLock::new(([0; 256], 0));
 
-/// The CRC8 `PKT_ESTOP` reader over bytes the e-stop ingress read off the line.
+/// CRC8 `PKT_ESTOP` parse of bytes the ingress already took off the line.
 #[cfg(all(feature = "estop-ingress-uart", feature = "estop-legacy-uart"))]
 pub(crate) fn legacy_estop_bytes(mut bytes: &[u8]) {
     use azos_behavior::companion_protocol::take_estop_frames;

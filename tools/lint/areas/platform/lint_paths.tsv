@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Paths of the lints of this area (tools/lint/lint_select.py): label, TAB, globs.
+gate scripts parse	-
+board manifest	tools/image/** tools/sign/**
+presets	@kconfig tools/build/** @k2c
+defconfigs from fragments	@kconfig
+defconfig menu, prompt	@kconfig crates/core/limits/** tools/gate/ci_check.sh @defconfigs @gaterows tools/gate/preset_boot_green.tsv

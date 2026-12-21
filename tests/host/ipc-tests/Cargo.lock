@@ -11,6 +11,15 @@ name = "azos_abi"
 version = "1.0.0"
 
 [[package]]
+name = "azos_arch_api"
+version = "0.1.0"
+dependencies = [
+ "azos_common",
+ "azos_limits_core",
+ "azos_percpu",
+]
+
+[[package]]
 name = "azos_bytepipe"
 version = "0.1.0"
 dependencies = [
@@ -18,7 +27,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_caps_ipc_api"
+version = "0.1.0"
+
+[[package]]
 name = "azos_common"
+version = "0.1.0"
+
+[[package]]
+name = "azos_crng"
 version = "0.1.0"
 
 [[package]]
@@ -26,6 +43,7 @@ name = "azos_decision"
 version = "0.1.0"
 dependencies = [
  "azos_common",
+ "azos_crng",
  "azos_limits_core",
  "azos_records",
 ]
@@ -61,7 +79,9 @@ name = "azos_ipc_tests"
 version = "0.1.0"
 dependencies = [
  "azos_abi",
+ "azos_arch_api",
  "azos_bytepipe",
+ "azos_caps_ipc_api",
  "azos_common",
  "azos_decision",
  "azos_devif",
@@ -74,6 +94,10 @@ dependencies = [
  "ipc_test_sync",
  "wcet-macro",
 ]
+
+[[package]]
+name = "azos_irq_time_api"
+version = "0.1.0"
 
 [[package]]
 name = "azos_limits"
@@ -89,6 +113,13 @@ name = "azos_limits_core"
 version = "0.1.0"
 dependencies = [
  "azos-config",
+]
+
+[[package]]
+name = "azos_percpu"
+version = "0.1.0"
+dependencies = [
+ "azos_limits_core",
 ]
 
 [[package]]
@@ -184,6 +215,7 @@ name = "ipc_test_irq"
 version = "0.1.0"
 dependencies = [
  "azos_decision",
+ "azos_irq_time_api",
  "ipc_test_sync",
 ]
 

@@ -28,6 +28,8 @@
 .equ TASK_CTX_SAVING_OFFSET, {context_saving_off}
 # A saved pc may be `riscv64_ipc_resume_stub`.
 .equ IPC_RESUME_POINTS,      {ipc_resume_points}
+.equ SSTATUS_SUM_BIT,        {sstatus_sum}
+.equ SUM_SWITCH_CANARY,      {sum_switch_canary}
 .equ TASK_TID_OFFSET,        {task_tid_off}
 .equ TASK_SLOT_OFFSET,       {task_slot_off}
 
@@ -83,6 +85,11 @@ rvv_restore_only:
     mv  a1, s0
 
 restore_new_task:
+    # A UserAccess window never outlives its task: the next one starts with user memory closed.
+.if SUM_SWITCH_CANARY == 0
+    li   t3, SSTATUS_SUM_BIT
+    csrc sstatus, t3
+.endif
     ld sp,  CTX_SP(a1)
     # A pc of `riscv64_ipc_resume_stub` reloads ra and s0-s11 from the trap frame. Skip those loads.
     ld t0,  CTX_PC(a1)

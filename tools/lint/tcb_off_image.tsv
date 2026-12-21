@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Crates of tools/lint/tcb_check.sh that never link into the kernel image: CRATE<TAB>reason.
+libsys	ring-3 ABI wrapper, linked into userspace ELFs
+libsys-macros	proc-macro of libsys, host-built
+stdrt	the SDK's std port layer, linked into userspace ELFs
+idl-macros	host-built proc-macro
+azos-config	build-time Kconfig reader
+wcet-macro	host-built proc-macro
+ethercat	EtherCAT master wire codec; its user is the ring-3 fieldbus master (ecatd)
+pcspk	PC speaker PIT/port logic; its user is the ring-3 buzzer driver through port I/O
+virtio-rng	virtio entropy device logic; its user is the ring-3 virtio-rng driver
+hyp-mon	the EL2 monitor: its own binary, embedded in the kernel image as a blob, never linked as a crate
+linux-vdso	the Linux personality ring-3 vDSO code (getrandom): runs in user mode from the vDSO page, no kernel crate links it

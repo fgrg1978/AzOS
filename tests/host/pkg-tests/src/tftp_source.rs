@@ -1,20 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The installer's development package source: `pkg fetch` over TFTP.
-//!
-//! `userspace/services/pkgd/src/tftp.rs` is included unchanged, the same file
-//! the ring-3 installer runs, over a real UDP socket on loopback, with a TFTP
-//! server in a thread of the test. The installer behind it is the real one
-//! (`userspace/lib/packages`) over an in-memory volume, so a package that
-//! arrives is judged against the signers of the device's signed topology and
-//! staged and journalled as one a client handed over.
-//!
-//! What the tests pin: the transport decides nothing. A package signed by the
-//! device's author is installed; the same package with one bit of its
-//! signature changed is refused and journalled (**canary**
-//! `pkg-verify-skip-canary`: the signature check off, and the forgery is
-//! installed). A lost block is asked for again, and a production build does
-//! not take a TFTP source at all.
+//! Real UDP TFTP client: the transport decides nothing. Lost blocks are retried; release builds have no TFTP source.
+//! **Canary** `pkg-verify-skip-canary`: the signature check off, and the forgery is installed.
 
 #[path = "../../../../userspace/services/pkgd/src/tftp.rs"]
 mod tftp;
@@ -22,7 +9,8 @@ mod tftp;
 use super::*;
 use crate::service::{Fake, MemVol, Rig};
 use azos_decision::{Rule, Verdict};
-use azos_packages::{status, step, step_name, step_of, FetchErr, Packages, Remote};
+use azos_packages::update::Manifest;
+use azos_packages::{status, step, step_name, FetchErr, Packages, Remote};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -38,9 +26,7 @@ struct Server {
 }
 
 impl Server {
-    /// Serve `data` as `name`. `lose` is the block whose first transmission is
-    /// lost on the way: it is sent again only when the client asks, by sending
-    /// its last ACK again (the server never retransmits it on its own).
+    /// `lose` drops that block once. The server resends it only after the client repeats its last ACK.
     fn serve(name: &'static str, data: Vec<u8>, lose: Option<u16>) -> Server {
         assert_ne!(data.len() % BLOCK, 0, "the last block is the short one that ends the transfer");
         let listener = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -52,7 +38,7 @@ impl Server {
             // RFC 1350 §5: opcode 1, the file name, a NUL, the mode, a NUL.
             assert_eq!(u16::from_be_bytes([rrq[0], rrq[1]]), 1, "the first datagram is a read request");
             let asked = rrq[2..n].split(|&b| b == 0).next().unwrap();
-            // The reply comes from a port of its own (the TID), as a real server's does.
+            // RFC 1350: the reply uses its own port, the TID.
             let tid = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             tid.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             if asked != name.as_bytes() {
@@ -83,7 +69,7 @@ impl Server {
                             if acked == block {
                                 break;
                             }
-                            // The ACK before it, sent again: the block it asks for was lost.
+                            // A repeated previous ACK means this block was lost.
                             if lost && acked == block.wrapping_sub(1) {
                                 lost = false;
                                 tid.send_to(&pkt, client).unwrap();
@@ -92,8 +78,7 @@ impl Server {
                         Ok(_) => {}
                         Err(_) => {
                             tries += 1;
-                            // A block lost on the way is not sent again by the
-                            // server on its own: only the client's ACK can bring it.
+                            // The lost block is not retransmitted on the server's timeout.
                             if lost || tries > 5 {
                                 return;
                             }
@@ -125,7 +110,7 @@ fn rig_with(rows: &[u8]) -> Rig {
     r
 }
 
-/// A signed package of several blocks: the image is the bulk of it.
+/// Several blocks: the image is the bulk of the package.
 fn package(key: &SigningKey) -> Vec<u8> {
     let mut s = Spec::acme();
     s.images = vec![("ACME.ELF".into(), (0..3000u32).map(|i| (i * 7) as u8).collect())];
@@ -162,8 +147,7 @@ fn rows_that_are_not_a_source_are_refused() {
     assert_eq!(bad(long.as_bytes()), RowError::Value("file"));
 }
 
-/// The honest flow: fetched over TFTP, verified against the device's signers,
-/// admitted, staged and journalled -- as a package a client handed over.
+/// Same admission path as a package a client handed over.
 #[test]
 fn a_package_fetched_over_tftp_is_installed() {
     let bytes = package(&author());
@@ -190,8 +174,7 @@ fn a_sibling_that_is_not_one_path_segment_is_not_asked_for_over_tftp() {
     }
 }
 
-/// `pkg outdated`'s index comes over the same transport: the file beside the
-/// one the rows name.
+/// `pkg outdated` reads the index beside the file the rows name.
 #[test]
 fn the_index_is_fetched_over_tftp_from_the_directory_of_the_named_file() {
     let offered = package(&author());
@@ -205,10 +188,8 @@ fn the_index_is_fetched_over_tftp_from_the_directory_of_the_named_file() {
     assert!(r.vol.borrow().files.contains_key(&slot_path(&author())[..]));
 }
 
-/// **The gate is the signature, not the wire.** One bit of the signature
-/// changed on the server: the package arrives whole and is refused, journalled,
-/// staged nowhere. **Canary** `pkg-verify-skip-canary`: with the signature
-/// check off the forgery is installed, and this test goes red.
+/// One signature bit flipped on the server: the package arrives whole and is refused.
+/// **Canary** `pkg-verify-skip-canary`: signature check off, the forgery is installed, red.
 #[test]
 fn a_forged_package_fetched_over_tftp_is_refused() {
     let mut bytes = package(&author());
@@ -218,29 +199,26 @@ fn a_forged_package_fetched_over_tftp_is_refused() {
     let mut r = rig_with(&server.rows(FILE));
     let reply = r.service_with(TftpRemote::new()).fetch();
     server.thread.join().unwrap();
-    assert_ne!(reply[0], 0, "a forged package must not install");
-    assert_ne!(step_of(reply[0]), step::FETCH as usize, "it arrived whole; the installer refused it");
+    assert_eq!(reply[0], Refusal::Signature.code(), "a forged package must not install");
     assert!(r.vol.borrow().staged().is_empty(), "nothing is staged");
     let j = r.vol.borrow().journal();
     assert_eq!(j.len(), 1, "a refusal is journalled");
     assert_eq!(j[0].verdict, Verdict::Refuse as u8);
 }
 
-/// A package signed by a key the device does not admit is refused the same way.
+/// A stranger's key is refused like a bad signature: journalled, nothing staged.
 #[test]
 fn a_package_signed_by_a_stranger_is_refused_over_tftp() {
     let server = Server::serve(FILE, package(&stranger()), None);
     let mut r = rig_with(&server.rows(FILE));
     let reply = r.service_with(TftpRemote::new()).fetch();
     server.thread.join().unwrap();
-    assert_ne!(reply[0], 0);
+    assert_eq!(reply[0], Refusal::UnknownSigner.code());
     assert!(r.vol.borrow().staged().is_empty());
     assert_eq!(r.vol.borrow().journal()[0].verdict, Verdict::Refuse as u8);
 }
 
-/// UDP drops datagrams. A DATA block lost on the way is asked for again (the
-/// client sends its last ACK once more after a second of silence), and the
-/// package that arrives is whole.
+/// A lost DATA block is re-requested by repeating the last ACK after a second of silence.
 #[test]
 fn a_lost_block_is_asked_for_again() {
     let bytes = package(&author());
@@ -255,8 +233,7 @@ fn a_lost_block_is_asked_for_again() {
     assert_eq!(r.vol.borrow().files[staged[0].as_bytes()], bytes);
 }
 
-/// A server that has not got the file says so; that is a status and records
-/// nothing, like any fetch that brings no package.
+/// A missing file is a status, with no journal record.
 #[test]
 fn a_missing_file_is_a_fetch_status() {
     let server = Server::serve(FILE, vec![1; 100], None);
@@ -268,7 +245,7 @@ fn a_missing_file_is_a_fetch_status() {
     assert!(r.vol.borrow().staged().is_empty());
 }
 
-/// A server that never answers ends the fetch (the deadline), as a status.
+/// Silence ends at the deadline, as a status.
 #[test]
 fn a_silent_server_is_a_fetch_status() {
     let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -281,22 +258,18 @@ fn a_silent_server_is_a_fetch_status() {
     assert!(r.vol.borrow().journal().is_empty());
 }
 
-/// A file larger than the installer's package buffer is the refusal a client's
-/// too-large package gets, not a truncated install.
+/// Larger than the package buffer is `TooLarge`, the same refusal a client's package gets.
 #[test]
 fn a_file_larger_than_the_buffer_is_too_large() {
     let server = Server::serve(FILE, vec![7; 3 * BLOCK + 1], None);
     let mut small = [0u8; 2 * BLOCK];
     let got = TftpRemote::new().get(&server.rows(FILE), &mut small);
     assert_eq!(got, Err(FetchErr::TooLarge));
-    // The client told the server it was ending the transfer; the server's
-    // thread ends on that or on its own timeout.
+    // The client sends an error to end the transfer, so the server thread can exit.
     server.thread.join().unwrap();
 }
 
-/// The development source exists only where the build says so. With it off (a
-/// release build) a `tftp=` row goes to the HTTPS source, which does not know
-/// it, and no datagram leaves; with it on, TFTP takes it and HTTPS is not asked.
+/// Off, a `tftp=` row goes to HTTPS and no datagram leaves; on, TFTP takes it and HTTPS is not asked.
 #[test]
 fn only_a_development_build_takes_a_tftp_source() {
     let probe = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -321,24 +294,21 @@ fn only_a_development_build_takes_a_tftp_source() {
     assert_eq!(dev.https.calls, 1);
 }
 
-// ── A whole-system update bundle over TFTP ──────────────────────────────────
-//
-// `pkg fetch-update`: the same sources, the same installer, a bundle instead of
-// a package. The bundle is staged into the inactive slot as `pkg update FILE`
-// stages one a client hands over, and what decides is the signed manifest and
-// the hash of every part, never the wire.
+// `pkg fetch-update` stages into the inactive slot. The manifest signature and part hashes decide, not the wire.
 
-/// A signed bundle whose length is not a multiple of a block (the transfer's
-/// last block is the short one).
+/// Length is not a multiple of a block, so the last block is short.
 fn bundle_file(epoch: u32) -> Vec<u8> {
     (epoch..epoch + 8).map(super::update::good).find(|b| b.len() % BLOCK != 0).expect("a bundle with a short last block")
 }
 
+fn corrupt_manifest_signature(bundle: &mut [u8]) {
+    let end = Manifest::wire_len(bundle).expect("a bundle manifest");
+    bundle[end - 1] ^= 1;
+}
+
 const MARKER_B: &[u8] = b"/fat/PKG/SYS_B/UPDATE.MAN";
 
-/// The honest flow: fetched over TFTP, the manifest verified against the
-/// trusted key, every part hashed as it is copied, staged into the inactive
-/// slot and journalled -- what `update` does for a client's bundle.
+/// Same checks as `update` on a client's bundle: manifest, part hashes, inactive slot.
 #[test]
 fn a_bundle_fetched_over_tftp_is_staged() {
     let bytes = bundle_file(5);
@@ -362,15 +332,12 @@ fn a_bundle_fetched_over_tftp_is_staged() {
     assert_eq!(j[0].image_hash_prefix, reply[1], "the record names the manifest");
 }
 
-/// **The gate is the manifest's signature, not the wire.** One bit of the
-/// signature changed on the server: the bundle arrives whole and is refused,
-/// journalled, and nothing is written to the slot. **Canary**
-/// `update-canary-sig`: with the signature check off the forgery is staged.
+/// One signature bit flipped: the bundle arrives whole, is refused, and the slot stays empty.
+/// **Canary** `update-canary-sig`: with the signature check off the forgery is staged.
 #[test]
 fn a_forged_bundle_fetched_over_tftp_is_refused() {
     let mut bytes = bundle_file(5);
-    let sig_at = 24 + 7 * 52;
-    bytes[sig_at + 3] ^= 0x01;
+    corrupt_manifest_signature(&mut bytes);
     let server = Server::serve(FILE, bytes, None);
     let mut r = rig_with(&server.rows(FILE));
     let reply = r.service_with(TftpRemote::new()).fetch_update();
@@ -384,18 +351,13 @@ fn a_forged_bundle_fetched_over_tftp_is_refused() {
     assert_eq!(j[0].verdict, Verdict::Refuse as u8);
 }
 
-/// A part changed after the manifest was signed (the manifest is genuine, the
-/// kernel is not): refused at that part, and the slot holds no set -- the
-/// marker, which makes a directory of files a set, is never written.
-/// **Canary** `update-canary-hash`: with the hash check off the tampered
-/// kernel is staged.
+/// A genuine manifest with a changed part is refused, and the set marker is never written.
+/// **Canary** `update-canary-hash`: with the hash check off the tampered kernel is staged.
 #[test]
 fn a_bundle_with_a_tampered_part_fetched_over_tftp_is_refused() {
     let mut bytes = bundle_file(5);
-    // Past the manifest (24 + 7 parts of 52 + the 64-byte signature): the
-    // kernel's bytes.
-    let kernel_at = 24 + 7 * 52 + 64;
-    bytes[kernel_at + 100] ^= 0x80;
+    let kernel_at = Manifest::wire_len(&bytes).expect("a bundle manifest");
+    bytes[kernel_at] ^= 0x80;
     let server = Server::serve(FILE, bytes, None);
     let mut r = rig_with(&server.rows(FILE));
     let reply = r.service_with(TftpRemote::new()).fetch_update();
@@ -409,8 +371,7 @@ fn a_bundle_with_a_tampered_part_fetched_over_tftp_is_refused() {
     assert_eq!(j[0].verdict, Verdict::Refuse as u8);
 }
 
-/// A bundle that does not arrive is a status and records nothing; one larger
-/// than the package buffer is the refusal a client's too-long bundle gets.
+/// No arrival is a status with no record. Too long is the refusal a client's bundle gets.
 #[test]
 fn a_bundle_that_does_not_arrive_is_a_fetch_status_and_a_large_one_is_a_length_refusal() {
     // No source rows.
@@ -419,13 +380,11 @@ fn a_bundle_that_does_not_arrive_is_a_fetch_status_and_a_large_one_is_a_length_r
     assert_eq!(reply, [status(step::FETCH, FetchErr::NoSource.code()), 0, 0, 0]);
     assert!(r.vol.borrow().journal().is_empty());
 
-    // The source breaks.
     let mut r = rig_with(b"tftp=10.0.2.2\nfile=x\n");
     let reply = r.service_with(Fake::new(Err(FetchErr::Connect))).fetch_update();
     assert_eq!(reply, [status(step::FETCH, FetchErr::Connect.code()), 0, 0, 0]);
     assert!(r.vol.borrow().journal().is_empty());
 
-    // Larger than the buffer.
     let mut r = rig_with(b"tftp=10.0.2.2\nfile=x\n");
     let reply = r.service_with(Fake::new(Err(FetchErr::TooLarge))).fetch_update();
     assert_eq!(step_name(reply[0]), "update length");
@@ -434,8 +393,7 @@ fn a_bundle_that_does_not_arrive_is_a_fetch_status_and_a_large_one_is_a_length_r
     assert!(!r.vol.borrow().files.keys().any(|k| k.starts_with(b"/fat/PKG/SYS_")));
 }
 
-/// `pkg fetch-update` through the generated stubs and the installer: prints
-/// where the bundle was staged, and a refusal as `update` prints it.
+/// CLI `fetch-update` prints the slot, and a refusal the way `update` prints it.
 #[test]
 fn pkg_fetch_update_says_where_it_staged() {
     use azos_idl::{MsgDesc, Transport};
@@ -475,7 +433,7 @@ fn pkg_fetch_update_says_where_it_staged() {
     assert!(out.starts_with("staged: update ") && out.contains("epoch 9, into slot B"), "{out}");
 
     let mut forged = super::update::good(9);
-    forged[24 + 7 * 52 + 3] ^= 1;
+    corrupt_manifest_signature(&mut forged);
     let vol = RefCell::new(MemVol::device(&dev(), &owner()));
     vol.borrow_mut().files.insert(b"/fat/PKG/SOURCE.CFG".to_vec(), b"tftp=10.0.2.2\nfile=sys.azu\n".to_vec());
     let mut work = Box::new(Work::new());

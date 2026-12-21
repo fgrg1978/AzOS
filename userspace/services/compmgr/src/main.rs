@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The first ring-3 component, and the only supervisor of the rows that start. The kernel starts and restarts the manager itself.
-//! A child's end is `domain::reap_any(0)`, which does not block. Successors start once, after the whole reap: a session's tasks end together.
+//! First ring-3 component, and the only supervisor of the rows that start.
+//! The kernel starts and restarts the manager itself.
+//! A child's end is `domain::reap_any(0)`, which does not block. Successors
+//! start once, after the whole reap, because a session's tasks end together.
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 mod contracts;
 mod plan;
@@ -19,19 +25,18 @@ use azos_inspect_lib::{Error, Inspector, Source};
 use plan::Plan;
 use tree::{Event, EventKind, Host, Intensity, Row, Tree, ARGS_MAX, DIR_MAX, FAT_DIR, MAX_COMPONENTS, NAME_MAX, PATH_MAX};
 
-/// How long the loop sleeps when no restart is due: the latency of noticing
-/// a child's end.
+/// How long the loop sleeps when no restart is due. A child's end can sit
+/// unnoticed for this long.
 const POLL_NS: u64 = 20_000_000;
-/// The pause between two restarts of one component inside its window.
+/// Pause between two restarts of one component inside its window.
 const COOLDOWN_NS: u64 = 1_000_000_000;
-/// The exit code when the plan cannot be read (sysexits `EX_NOINPUT`); a
-/// panic exits with 70.
+/// Exit code when the plan cannot be read (sysexits `EX_NOINPUT`). A panic
+/// exits with 70.
 const NO_VIEW_EXIT: i32 = 66;
 
-/// A child the manager started: the tree's name for it, the handle to its
-/// Domain, whether the port reports its end, its component's image name, and
-/// whether it has ended. An ended child's handle is kept for the give-up that
-/// may name it (also after a refused respawn) until its component starts again.
+/// A child the manager started. After it ends, the Domain handle stays until
+/// the component starts again, so a give-up can still name it. A refused
+/// respawn leaves that handle in place the same way.
 struct Child {
     tid: u32,
     handle: Option<sys::Cap<sys::targets::Domain>>,
@@ -49,16 +54,16 @@ impl Child {
     }
 }
 
-/// The manager's kernel: the Domain handle of each child it started, by the
-/// id the tree names it with (`SYS_STOP` and the give-up take the handle).
+/// Domain handle of each child, under the id the tree names it with.
+/// `SYS_STOP` and the give-up both take the handle.
 struct Kernel {
-    /// The children running, and each component's last one that ended.
+    /// Children still running, and each component's last one that ended.
     held: [Child; 2 * MAX_COMPONENTS],
-    /// A port the children's ends are reported on (none, or no build that
-    /// reports them): the loop sleeps on it, so an exit is seen when it
-    /// happens and not at the next poll.
+    /// Port the children's ends are reported on. Missing on a build that
+    /// does not report them. The loop sleeps on it, so an exit is seen
+    /// when it happens.
     port: Option<sys::Cap<sys::targets::Port>>,
-    /// Children whose end the port was bound to report.
+    /// How many children's ends the port is bound to report.
     watched: u32,
     /// The port also reports the wake of a lazy row (`PORT_SRC_LAZY`).
     lazy_bound: bool,
@@ -71,12 +76,11 @@ impl Kernel {
         Self { held: [const { Child::NONE }; 2 * MAX_COMPONENTS], port: None, watched: 0, lazy_bound: false, scratch: scratch::List::EMPTY }
     }
 
-    /// Open the port the ends are reported on; without one the loop polls.
+    /// Open the port child ends are reported on. With no port, the loop polls.
     fn open_port(&mut self) {
         self.port = sys::port::create().ok();
     }
 
-    /// Have the kernel report the wake of a lazy row on the port.
     fn bind_lazy(&mut self) {
         self.lazy_bound = self
             .port
@@ -84,8 +88,8 @@ impl Kernel {
             .is_some_and(|p| sys::port::bind(p.as_ref(), sys::port::Source::Lazy, 0).is_ok());
     }
 
-    /// Sleep until `until` (absolute, ns), or until a child's end or the wake
-    /// of a lazy row is reported when any is watched. The lazy row that woke it.
+    /// Sleep until `until` (absolute, ns), or until a watched child's end or
+    /// a lazy-row wake is reported. Returns the lazy row that woke it.
     fn sleep_until(&mut self, until: u64) -> Option<u32> {
         if let (Some(port), true) = (&self.port, self.watched != 0 || self.lazy_bound) {
             if let Ok(ev) = sys::port::wait(port.as_ref(), until) {
@@ -96,8 +100,8 @@ impl Kernel {
         None
     }
 
-    /// Remember the handle of the child `tid` of the component `image`; a
-    /// full table keeps none, and that child can be neither stopped nor given up.
+    /// Remember the handle of child `tid` of component `image`. A full table
+    /// keeps none, and that child can be neither stopped nor given up.
     fn hold(&mut self, tid: u32, image: &[u8], handle: Option<sys::Cap<sys::targets::Domain>>) {
         let Some(handle) = handle else { return };
         let Some(slot) = self.held.iter_mut().find(|h| h.handle.is_none()) else { return };
@@ -111,13 +115,12 @@ impl Kernel {
         self.watched += u32::from(watched);
     }
 
-    /// The running child `tid`.
     fn running(&self, tid: u32) -> Option<&Child> {
         self.held.iter().find(|h| h.handle.is_some() && !h.ended && h.tid == tid)
     }
 
-    /// The child `tid` ended: its handle is kept as its component's last
-    /// ended child, in place of the one before.
+    /// Child `tid` ended. Its handle stays as the component's latest ended
+    /// child, replacing the one before.
     fn ended(&mut self, tid: u32) {
         let Some(i) = self.held.iter().position(|h| h.handle.is_some() && !h.ended && h.tid == tid) else { return };
         self.watched -= u32::from(self.held[i].watched);
@@ -131,7 +134,7 @@ impl Kernel {
         }
     }
 
-    /// Let go of the ended children of the component `image`: it started again.
+    /// Drop ended children of component `image`. It started again.
     fn forget_ended(&mut self, image: &[u8]) {
         for h in self.held.iter_mut().filter(|h| h.ended && h.of(image)) {
             *h = Child::NONE;
@@ -139,8 +142,8 @@ impl Kernel {
     }
 }
 
-/// The plan of the view its row grants, and every row's private scratch. A
-/// view that cannot be mapped or read is no plan, not an empty one: the error.
+/// Plan of the view this row grants, and every row's private scratch.
+/// Map or read failure is [`NoPlan`]. An empty plan is a view that listed no rows.
 fn read_plan(plan: &mut Plan, scratch: &mut scratch::List) -> Result<(), NoPlan> {
     let public = sys::inspect_map(azos_abi::cap::SHM_INSPECT_COMPONENTS).map_err(NoPlan::Map)?;
     // SAFETY: the mapping lives as long as the task, read-only, and the kernel
@@ -150,7 +153,6 @@ fn read_plan(plan: &mut Plan, scratch: &mut scratch::List) -> Result<(), NoPlan>
         .map_err(NoPlan::Tree)
 }
 
-/// `[compmgr] <image>: <why>`, with the error code when there is one.
 fn note(image: &[u8], why: &[u8], code: Option<i64>) {
     let mut l = Line::new();
     l.put(b"[compmgr] ");
@@ -165,15 +167,15 @@ fn note(image: &[u8], why: &[u8], code: Option<i64>) {
     let _ = sys::console_write(sys::STDOUT, l.bytes());
 }
 
-/// Why there is no plan: the view region was not mapped (the errno), or its
-/// tree did not read.
+/// Why there is no plan. `Map` is the errno from the view region. `Tree`
+/// means the bytes did not read.
 enum NoPlan {
     Map(isize),
     Tree(Error),
 }
 
 const _: () = assert!(NAME_MAX <= 128 && DIR_MAX <= 128);
-// The longest module list, after the image's name, is one spawn's arguments.
+// The image name plus the longest module list has to fit in one spawn's arguments.
 const _: () = assert!(
     NAME_MAX + 1 + ARGS_MAX <= azos_abi::ushell::SPAWN_ARGV_MAX
         && azos_limits::LX_MODULES_PER_SERVER < azos_abi::ushell::SPAWN_ARGC_MAX
@@ -251,8 +253,8 @@ impl Host for Kernel {
         let _ = sys::console_write(sys::STDOUT, line.bytes());
         match e.kind {
             EventKind::Start | EventKind::Restart => self.forget_ended(e.name),
-            // Not restarted again: the kernel releases the endpoints it held
-            // for the task that ended and records the give-up.
+            // It will not be restarted. The kernel releases the endpoints it
+            // held for the task that ended, and records the give-up.
             EventKind::GiveUp | EventKind::Escalate if e.tid != 0 => {
                 if let Some(h) = self.held.iter_mut().find(|h| h.ended && h.tid == e.tid) {
                     if let Some(handle) = h.handle.as_ref() {
@@ -270,7 +272,6 @@ impl Host for Kernel {
     }
 }
 
-/// One console line.
 struct Line {
     b: [u8; 96],
     n: usize,
@@ -317,19 +318,19 @@ impl core::fmt::Write for Line {
     }
 }
 
-/// The tree: a static, so its table is not on the stack. The restart limit is
-/// the kernel supervisor's, from the same Kconfig symbols.
+/// Static, so the table stays off the stack. The restart limit is the kernel
+/// supervisor's, from the same Kconfig symbols.
 static TREE: sys::Lock<Tree> = sys::Lock::new(Tree::new(Intensity {
     burst: azos_limits::SUP_RESTART_BURST as u8,
     interval_ns: azos_limits::SUP_RESTART_INTERVAL_S as u64 * 1_000_000_000,
     cooldown_ns: COOLDOWN_NS,
 }));
 
-/// The plan as read: a static, as the tree is (its rows are 24 copies of five
-/// strings, more than a ring-3 stack holds).
+/// The plan, static like the tree. Its rows are 24 copies of five strings,
+/// more than a ring-3 stack holds.
 static PLAN: sys::Lock<Plan> = sys::Lock::new(Plan::EMPTY);
 
-/// The manager's handles: a static, as the tree is (two per component).
+/// Handles, static like the tree. Two per component.
 static HOST: sys::Lock<Kernel> = sys::Lock::new(Kernel::new());
 
 #[sys::main(panic_exit = 70)]
@@ -341,9 +342,9 @@ fn main() -> ! {
     let plan = PLAN.lock().leak();
     let got = read_plan(plan, &mut host.scratch);
     let _ = sys::console_write(sys::STDOUT, b"[compmgr] AzOS component manager\n");
-    // No plan, nothing to supervise: end, so the kernel's supervision of the
-    // manager sees the failure and restarts it, instead of an idle manager
-    // that looks healthy and started nothing.
+    // No plan, so nothing to supervise. Exit, and the kernel's supervision
+    // of the manager sees the failure and restarts it. An idle manager would
+    // look healthy and would have started nothing.
     if let Err(e) = got {
         let mut line = Line::new();
         let _ = match e {
@@ -354,7 +355,7 @@ fn main() -> ! {
         sys::exit(NO_VIEW_EXIT);
     }
     host.scratch.make_all(|image, e| note(image, b"scratch not made", Some(-i64::from(e.code()))));
-    // The rows the kernel starts first, then the ones it will not.
+    // Rows the kernel will start, ahead of the ones it will not.
     let mut rows = [Row { image: b"", restart: b"", serves: b"", needs: b"", dir: b"", args: b"", lazy: false }; MAX_COMPONENTS];
     let listed = || plan.rows[..plan.n].iter().flatten();
     let startable = listed().filter(|p| p.start).count();
@@ -380,7 +381,6 @@ fn main() -> ! {
     tree.start_all(host);
     let mut woke = None;
     loop {
-        // Every child that finished.
         while let Ok((task, note)) = sys::domain::reap_any(0) {
             host.ended(task.raw());
             tree.on_exit(task.raw(), note.code(), host);

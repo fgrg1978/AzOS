@@ -49,7 +49,6 @@ fn consumer_lookup_by_name_and_index() {
     assert_eq!(rs.get(&fdt, u, Sel::Index(1)).unwrap(), Rst { prov: 0, id: 75 });
     assert_eq!(rs.get(&fdt, u, Sel::Name("x")).unwrap_err(), Error::NotFound);
     assert_eq!(rs.get(&fdt, u, Sel::Index(2)).unwrap_err(), Error::NotFound);
-    // A line past the controller's banks.
     let mut b = Builder::new();
     b.begin("ctl").cells("#reset-cells", &[1]).ph(4).end();
     b.begin("dev").cells("resets", &[4, 200]).end();
@@ -64,7 +63,7 @@ fn consumer_lookup_by_name_and_index() {
 #[test]
 fn deassert_clears_the_bit_and_waits_for_the_status() {
     rig!(blob, fdt, log, bus, fx, rs, u);
-    // Lines 74 and 75 (bits 10 and 11 of bank 2) are both held.
+    // Hold both adjacent reset lines to catch writes that accidentally affect a neighboring bit.
     bus.set(ASSERT2, 0x0000_0c01);
     let apb = rs.get(&fdt, u, Sel::Name("apb")).unwrap();
     rs.deassert(&mut fx, apb).unwrap();
@@ -89,7 +88,6 @@ fn assert_sets_the_bit_and_does_not_wait() {
         log.all(),
         [eff(Op::Assert, Class::Safe, 75), Ev::R(ASSERT2), Ev::W(ASSERT2, 0x0000_0801)]
     );
-    // The status bank (the hook's mirror) now reads the line as held.
     assert!(rs.is_asserted(core).unwrap());
 }
 
@@ -144,7 +142,6 @@ fn a_refused_release_writes_nothing_but_an_assert_always_goes_ahead() {
 fn other_banks_and_other_blocks() {
     let log = Log::new();
     let mut fx = Sink::new(&log);
-    // Line 3 of the always-on block: assert 0x38, status 0x3c.
     let bus = TraceBus::new(&log).with(0x1700_003c, 0x8);
     let mut aon = Jh7110Reset::aon(win_at(&bus, 0x1700_0000));
     let mut b = Builder::new();
@@ -158,7 +155,7 @@ fn other_banks_and_other_blocks() {
     bus.set(0x1700_0038, 0x8);
     rs.deassert(&mut fx, r).unwrap();
     assert_eq!(log.writes(), [(0x1700_0038, 0)]);
-    // The system-wide block puts line 33 in its second bank.
+    // SYSCRG reset line 33 exercises the second bank.
     let mut sys = Jh7110Reset::sys(win_at(&bus, 0x1000));
     let mut rs = Resets::new();
     rs.add(by_path(&fdt, "/ctl").unwrap(), &mut sys).unwrap();

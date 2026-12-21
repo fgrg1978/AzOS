@@ -1,19 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The futex table's requeue (Kconfig FUTEX_REQUEUE), every ISA.
-//!
-//! * `futex_requeue_wakes_one_not_the_herd`: kernel tasks wait on a
-//!   condition word (a shared key); a `CMP_REQUEUE` wakes one and moves the
-//!   rest onto the mutex word. The herd counter (tasks that ran) is exactly
-//!   1 until the mutex word is woken, then all of them.
-//!   Canary `canary=futex-requeue-wake-all`: the requeue wakes every waiter
-//!   and moves none, the counter reads the whole herd: `not ok`.
-//! * `futex_look_under_the_table_faults_nothing`: a `CMP_REQUEUE` and a
-//!   `CMP_REQUEUE_PI` of a task with a user address space, on a word nothing
-//!   maps and on a resident one: the calls answer as they must and lockdep,
-//!   whose check is on every user access that may fault, stays silent. Canary
-//!   `canary=futex-look-faults`: the look reads the word as a syscall's copy
-//!   does, under the table, and lockdep reports it.
+//! Futex-table requeue (Kconfig FUTEX_REQUEUE).
+//! Canary `canary=futex-requeue-wake-all`: the requeue wakes every waiter and moves none, the counter reads the whole herd: `not ok`.
+//! Canary `canary=futex-look-faults`: the look reads the word as a syscall's copy does, under the table, and lockdep reports it.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -58,7 +47,6 @@ azos_ktest::ktest_late! {
         }
         crate::ktest::wait("the herd never filed on the condition word",
             || waiting(COND) == HERD as usize)?;
-        // The broadcast: wake one, move the rest to the mutex word.
         let look = || Some((COND, WORD.load(Ordering::Acquire)));
         let (woken, moved) = azos_sched::futex::requeue(&look, &|| false, MUTEX, 1, u32::MAX, Some(0))
             .map_err(|_| "CMP_REQUEUE refused an unchanged word")?;
@@ -80,8 +68,6 @@ azos_ktest::ktest_late! {
         Ok(())
     }
 }
-
-// ── What a look does under the table ────────────────────────────────────────
 
 /// Mapped nowhere in the task's table.
 const NOWHERE: u64 = 0x4100_0000;
@@ -118,8 +104,7 @@ fn look_task(_: usize) {
             azos_mm::vmm::destroy_user_pagetable(pt);
             return Err(3);
         };
-        // The table is this task's for `current_user_pt` only: it keeps
-        // running in the kernel's.
+        // User table is visible to `current_user_pt` only. The task keeps running on the kernel table.
         let satp = azos_sched::kernel_task_satp();
         azos_sched::scheduler::set_current_user_info(satp, Some(space), 0);
         let r = (|| {

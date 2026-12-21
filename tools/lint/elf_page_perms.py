@@ -24,9 +24,9 @@ aarch64 granule of a 16/64 KiB build; 4096 by default):
 
 The lint names each image so a linker change that brings any of these back
 is named here instead of as an exec refused at boot (or not refused at all).
-Cargo does not relink on a `.ld` edit, so a stale image is also caught.
 
   elf_page_perms.py [--page N] ELF...  exit 1 and name each finding
+  elf_page_perms.py --mixed-only ELF...  check kernel PT_LOAD page permissions
   elf_page_perms.py --self-test        each check finds its crafted image
 """
 import struct
@@ -104,12 +104,14 @@ def exec_data_sections(data):
     return out
 
 
-def findings(data, page=PAGE):
+def findings(data, page=PAGE, *, mixed_only=False):
     """Each check's findings as lines; None when not a 64-bit LE ELF."""
     mixed = mixed_pages(data, page)
     if mixed is None:
         return None
     out = [f"page {p:#x} mapped {'+'.join(w)}" for p, w in mixed]
+    if mixed_only:
+        return out
     out += [f"executable segment at {va:#x} maps the ELF headers" for va in exec_headers(data)]
     out += [f"{nm} at {a:#x} lies in an executable segment" for nm, a in exec_data_sections(data)]
     return out
@@ -171,6 +173,9 @@ def self_test():
 def main(argv):
     if argv == ["--self-test"]:
         return self_test()
+    mixed_only = argv[:1] == ["--mixed-only"]
+    if mixed_only:
+        argv = argv[1:]
     page = PAGE
     if argv[:1] == ["--page"]:
         page = int(argv[1])
@@ -178,7 +183,9 @@ def main(argv):
     bad = 0
     for path in argv:
         with open(path, "rb") as f:
-            found = findings(f.read(), page)
+            found = findings(f.read(), page, mixed_only=mixed_only)
+        if found is None and mixed_only:
+            found = ["expected a 64-bit little-endian ELF"]
         if found:
             bad += 1
             for line in found[:3]:

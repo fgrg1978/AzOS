@@ -24,7 +24,7 @@ impl Pfn {
 
 pub const F_FREE: u32 = 1 << 0;
 pub const F_ALLOCATED: u32 = 1 << 1;
-/// `free` still accepts a frame taken with `reserve_range` and given back.
+/// `free` refuses it; `pmm::release_reserved` gives back what `reserve_range` took.
 pub const F_RESERVED: u32 = 1 << 2;
 /// Set only for a locked row's boot-reserved region. `vmm` uses it to tell that level-1 leaf from a promoted block.
 pub const F_PINNED: u32 = 1 << 3;

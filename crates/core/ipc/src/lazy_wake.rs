@@ -12,50 +12,91 @@ const WAITERS: usize = azos_limits::LAZY_START_WAITERS;
 
 #[derive(Clone, Copy)]
 struct Bind {
+    generation: u64,
     port: u32,
     epoch: u32,
     key: u64,
 }
 
 struct State {
+    serial: u64,
     bind: Option<Bind>,
     /// Per endpoint: the row a request named, `NONE` for none.
     want: [u32; MAX_ENDPOINTS],
-    /// Per endpoint: the event for `want` was posted.
-    posted: [bool; MAX_ENDPOINTS],
+    /// ID of the reserved or posted event for each endpoint, zero when unsent.
+    posted: [u64; MAX_ENDPOINTS],
     /// `(endpoint, tid)` of each waiting call; tid 0 is a free seat.
     waiters: [(u32, u32); WAITERS],
 }
 
 static STATE: SpinLock<State> = SpinLock::new(State {
+    serial: 0,
     bind: None,
     want: [NONE; MAX_ENDPOINTS],
-    posted: [false; MAX_ENDPOINTS],
+    posted: [0; MAX_ENDPOINTS],
     waiters: [(0, 0); WAITERS],
 });
 
-fn post(b: Bind, row: u32) -> bool {
-    let ev = PortEvent { key: b.key, source_type: PORT_EVENT_LAZY, source_id: row, ..PortEvent::default() };
-    crate::port::port_queue_event_bound(b.port, b.epoch, ev)
+impl State {
+    fn next_id(&mut self) -> u64 {
+        self.serial = self.serial.wrapping_add(1).max(1);
+        self.serial
+    }
+
+    fn reserve(&mut self, ep: usize) -> Option<Post> {
+        let binding = self.bind?;
+        if self.want[ep] == NONE || self.posted[ep] != 0 {
+            return None;
+        }
+        let id = self.next_id();
+        self.posted[ep] = id;
+        Some(Post { binding, ep, row: self.want[ep], id })
+    }
 }
 
-/// Bind `port` (live at `epoch`) with `key` and post anything asked earlier. A second bind replaces the first.
-pub fn bind(port: u32, epoch: u32, key: u64) {
-    let b = Bind { port, epoch, key };
-    STATE.lock_irqsave().bind = Some(b);
-    loop {
-        let next = {
-            let mut s = STATE.lock_irqsave();
-            let Some(i) = (0..MAX_ENDPOINTS).find(|&i| s.want[i] != NONE && !s.posted[i]) else { return };
-            s.posted[i] = true;
-            (i, s.want[i])
-        };
-        if !post(b, next.1) {
-            let mut s = STATE.lock_irqsave();
-            s.posted[next.0] = false;
-            s.bind = None;
-            return;
+struct Post {
+    binding: Bind,
+    ep: usize,
+    row: u32,
+    id: u64,
+}
+
+impl Post {
+    fn deliver(self) -> bool {
+        let b = self.binding;
+        let ev = PortEvent { key: b.key, source_type: PORT_EVENT_LAZY, source_id: self.row, ..PortEvent::default() };
+        if crate::port::port_queue_event_bound(b.port, b.epoch, ev) {
+            return true;
         }
+        let mut s = STATE.lock_irqsave();
+        if s.bind.is_some_and(|current| current.generation == b.generation) && s.posted[self.ep] == self.id {
+            s.bind = None;
+            s.posted[self.ep] = 0;
+        }
+        false
+    }
+}
+
+/// Bind the supervisor port and replay outstanding requests to it.
+pub fn bind(port: u32, epoch: u32, key: u64) {
+    let generation = {
+        let mut s = STATE.lock_irqsave();
+        let generation = s.next_id();
+        s.bind = Some(Bind { port, epoch, key, generation });
+        s.posted.fill(0);
+        generation
+    };
+    let mut endpoints = 0..MAX_ENDPOINTS;
+    loop {
+        let post = {
+            let mut s = STATE.lock_irqsave();
+            if s.bind.map(|b| b.generation) != Some(generation) {
+                return;
+            }
+            endpoints.find_map(|ep| s.reserve(ep))
+        };
+        let Some(post) = post else { return };
+        post.deliver();
     }
 }
 
@@ -75,28 +116,16 @@ pub fn request(ep: usize, row: usize) -> bool {
     if !azos_limits::LAZY_START || ep >= MAX_ENDPOINTS {
         return false;
     }
-    let b = {
+    let post = {
         let mut s = STATE.lock_irqsave();
         s.want[ep] = row as u32;
-        if s.posted[ep] {
-            return false;
-        }
-        let Some(b) = s.bind else { return false };
-        s.posted[ep] = true;
-        b
+        s.reserve(ep)
     };
-    if post(b, row as u32) {
-        return true;
-    }
-    let mut s = STATE.lock_irqsave();
-    s.posted[ep] = false;
-    s.bind = None;
-    false
+    post.is_some_and(Post::deliver)
 }
 
 /// Endpoint `ep` was claimed. The next dormant period posts again. Returns how many waiters were woken.
-// The canary feature is the host suite's.
-#[allow(unexpected_cfgs)]
+#[allow(unexpected_cfgs, reason = "the canary feature is the host suite's")]
 pub fn claimed(ep: usize) -> usize {
     if !azos_limits::LAZY_START || ep >= MAX_ENDPOINTS {
         return 0;
@@ -108,7 +137,7 @@ pub fn claimed(ep: usize) -> usize {
         // Gate canary: a claim leaves the period open, so the next dormant one posts nothing.
         if !cfg!(feature = "lazy-claim-keeps-posted-canary") {
             s.want[ep] = NONE;
-            s.posted[ep] = false;
+            s.posted[ep] = 0;
         }
         for &(e, t) in s.waiters.iter() {
             if e as usize == ep && t != 0 {
@@ -177,7 +206,7 @@ mod tests {
         let g = crate::harness::serial();
         crate::port::__port_reset_for_tests();
         azos_sched::shim_reset_port_wakes();
-        *STATE.lock_irqsave() = State { bind: None, want: [NONE; MAX_ENDPOINTS], posted: [false; MAX_ENDPOINTS], waiters: [(0, 0); WAITERS] };
+        *STATE.lock_irqsave() = State { serial: 0, bind: None, want: [NONE; MAX_ENDPOINTS], posted: [0; MAX_ENDPOINTS], waiters: [(0, 0); WAITERS] };
         let r = port_create_ref(1).expect("port");
         let epoch = port_live_epoch(r).expect("epoch");
         (g, r, epoch)
@@ -201,6 +230,30 @@ mod tests {
         assert_eq!(port_poll_ref(r).map(|e| e.source_id), Ok(7));
         assert!(request(4, 9), "another endpoint has its own period");
         let _ = port_destroy_ref(r);
+    }
+
+    #[test]
+    fn rebind_replays_outstanding_rows() {
+        if !azos_limits::LAZY_START { return; }
+        let (_g, a, epoch) = setup();
+        bind(a, epoch, 1);
+        assert!(request(3, 7));
+        let in_flight = {
+            let mut s = STATE.lock_irqsave();
+            s.want[4] = 9;
+            s.reserve(4).unwrap()
+        };
+        port_destroy_ref(a).unwrap();
+        let b = port_create_ref(1).unwrap();
+        bind(b, port_live_epoch(b).unwrap(), 2);
+        assert!(!in_flight.deliver());
+        for row in [7, 9] {
+            assert_eq!(port_poll_ref(b).map(|e| (e.key, e.source_id)), Ok((2, row)));
+        }
+        assert!(!request(3, 7));
+        assert_eq!(port_poll_ref(b), Err(PortCapError::Empty));
+        assert!(request(5, 11));
+        assert_eq!(port_poll_ref(b).map(|e| e.source_id), Ok(11));
     }
 
     #[test]

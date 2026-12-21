@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The effect record's frozen numbers: the kinds a later minor reserves and
-//! the payload bytes a reader ignores.
+//! Frozen effect-record numbers: kinds a later minor reserves, and payload bytes a reader ignores.
 
 use crate::effect_gate::{Class, Effect, KIND_ESC, KIND_OS_FIRST, KIND_OS_LAST};
 
@@ -14,8 +13,7 @@ fn effect_kinds_14_to_21() {
     assert_eq!((KIND_ESC, KIND_OS_FIRST, KIND_OS_LAST), (13, 14, 21));
 }
 
-/// **Canary** `canary-effect-tail-compared`: the reader compares bytes
-/// 16..20, red.
+/// **Canary** `canary-effect-tail-compared`: the reader compares bytes 16..20, red.
 #[test]
 fn effect_payload_tail_is_ignored() {
     let e = effect();

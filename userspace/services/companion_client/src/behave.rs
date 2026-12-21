@@ -1,46 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The behaviour engine's choice: which layer drives, and at what speed.
-//! Pure (no syscalls), so the host suite includes it by path.
-//!
-//! The safety layer is not here: the kernel caps every command with its
-//! verdict on the sensor bus, the e-stop and the envelope, and the operator's
-//! RC override replaces the command outright. What is left to choose, in
-//! order: L2 follows the companion's latest command while it is fresh, L3
-//! explores while the companion's session is up, and L1 bounds whichever of the
-//! two asked (the rangefinders are the floor, the model's verdict sits on top
-//! and a missing verdict is a stop). L1 only brakes or limits: it never starts
-//! motion from standstill and never raises a wheel above what was asked. A cycle
-//! with nothing asked publishes nothing, so the drivetrain's watchdog stops the
-//! wheels. The companion's prediction only ever makes L1 more cautious.
-//!
-//! What a lost session does is the profile's (`containment.rs`), not this file's.
+//! Which layer drives, and at what speed. No syscalls. The kernel's safety cap and RC override are not here.
+//! L2 while the companion command is fresh, else L3 while the session is up. L1 only limits those. If nothing asks, nothing is published, and the drivetrain watchdog stops the wheels.
 
-/// A rangefinder reading closer than this stops the robot (mm).
+/// A reading closer than this stops the robot, in mm.
 pub const OBSTACLE_STOP_MM: u16 = 150;
-/// Closer than this, the robot turns away to the right (mm).
+/// Closer than this, L1 limits the command to a right turn, in mm.
 pub const OBSTACLE_TURN_MM: u16 = 400;
-/// The turn L1 limits a command to: left wheel forward, right wheel slow.
+/// L1's turn limit: left wheel forward, right wheel slow, percent.
 pub const TURN: (i32, i32) = (60, 20);
-/// Exploring: slow and straight.
+/// Exploring: slow and straight, percent per wheel.
 pub const EXPLORE: (i32, i32) = (30, 30);
-/// The companion's command drives for this long after it arrives (ms).
+/// How long a companion command still drives, in ms.
 pub const REMOTE_MAX_AGE_MS: u64 = 2_000;
-/// The actuator type of a differential drive (`companion_protocol::ACT_DIFF_DRIVE`).
+/// Differential-drive actuator type (`companion_protocol::ACT_DIFF_DRIVE`).
 pub const ACTUATOR_DIFF_DRIVE: u8 = 0;
-/// A prediction is of the next command: it biases L1 for this long (ms).
+/// How long a prediction of the next command still biases L1, in ms.
 pub const PREDICT_MAX_AGE_MS: u64 = 500;
-/// A prediction the companion is less sure of than this is ignored.
+/// Predictions below this confidence are ignored.
 pub const PREDICT_MIN_CONFIDENCE: u8 = 128;
-/// A predicted stop or reverse widens the turn-away distance by this (mm).
+/// Extra turn-away distance when the prediction is a stop or a reverse, in mm.
 pub const PREDICT_OBSTACLE_MARGIN_MM: u16 = 300;
-/// A predicted turn (the wheels differ by at least [`PREDICT_TURN_DELTA`])
-/// widens it by this (mm).
+/// Extra turn-away distance when the wheels differ by at least [`PREDICT_TURN_DELTA`], in mm.
 pub const PREDICT_TURN_MARGIN_MM: u16 = 150;
-/// Percent between the predicted wheels that makes the prediction a turn.
+/// Wheel-percent gap that makes a prediction a turn.
 pub const PREDICT_TURN_DELTA: i32 = 30;
 
-/// The layers CONFIG.INI enables (`behavior_l1_enabled` .. `_l3_`).
+/// Layers CONFIG.INI enables (`behavior_l1_enabled` through `_l3_`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layers {
     pub avoid: bool,
@@ -49,18 +35,15 @@ pub struct Layers {
 }
 
 impl Layers {
-    /// Every layer on (the host tests' default).
+    /// Every layer on. Host tests use this.
     #[cfg(test)]
     pub const ALL: Layers = Layers { avoid: true, remote: true, explore: true };
-    /// What an engine that cannot read the kernel's switches runs: the layer
-    /// that only brakes or limits, so nothing drives.
+    /// Kernel switches unreadable: only the layer that brakes or limits, so nothing drives.
     pub const AVOID_ONLY: Layers = Layers { avoid: true, remote: false, explore: false };
 }
 
-/// The verdict's loss as the engine reports it: a verdict that had been
-/// coming is missing without a break for [`crate::containment::VERDICT_LOSS_MS`].
-/// A model that never answered (still starting, or refused at boot) is held at
-/// a stop by L1 but is not a loss. Fires once per stretch.
+/// A verdict that had been arriving, then missing for [`crate::containment::VERDICT_LOSS_MS`].
+/// A model that never answered is a stop, not a loss. Fires once per stretch.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VerdictWatch {
     had: bool,
@@ -73,7 +56,7 @@ impl VerdictWatch {
         Self { had: false, missing_since: None, reported: false }
     }
 
-    /// One cycle: `true` the moment the verdict has been missing long enough.
+    /// `true` once the verdict has been missing long enough.
     pub fn step(&mut self, ml: Ml, now_ms: u64) -> bool {
         if ml != Ml::Missing {
             self.had |= matches!(ml, Ml::Go | Ml::Turn | Ml::Stop);
@@ -91,8 +74,7 @@ impl VerdictWatch {
     }
 }
 
-/// A session whose companion has sent nothing since `last_rx_ms` is lost: an
-/// open socket is not a session.
+/// Nothing arrived since `last_rx_ms`: the session is lost. An open socket is not a session.
 pub fn rx_silent(now_ms: u64, last_rx_ms: u64) -> bool {
     if cfg!(feature = "rx-silence-canary") {
         return false;
@@ -100,7 +82,7 @@ pub fn rx_silent(now_ms: u64, last_rx_ms: u64) -> bool {
     now_ms.saturating_sub(last_rx_ms) > crate::containment::LINK_RX_SILENCE_MS
 }
 
-/// The companion's latest drive command and when it arrived.
+/// The companion's latest drive command, and when it arrived.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Remote {
     pub left: i32,
@@ -109,30 +91,26 @@ pub struct Remote {
 }
 
 impl Remote {
-    /// The companion's command after an e-stop: a stop, as of `now_ms`. Once the
-    /// operator clears the latch, the command that preceded the e-stop does
-    /// not resume; the companion has to send a new one.
+    /// A stop at `now_ms` after an e-stop. Clearing the latch does not resume the old command.
     pub const fn stop(now_ms: u64) -> Remote {
         Remote { left: 0, right: 0, at_ms: now_ms }
     }
 }
 
-/// The inference service's verdict for this cycle, as L1 acts on it.
+/// The inference verdict for this cycle, as L1 acts on it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Ml {
-    /// No model is asked: the topology grants no inference endpoint, or a
-    /// rangefinder gave no reading to build the input from.
+    /// No model is asked: no inference endpoint, or no rangefinder reading to build an input from.
     #[default]
     Off,
     Go,
     Turn,
     Stop,
-    /// A verdict was due and none came (late, refused, unsigned model, a
-    /// reply that is not a class): L1 stops.
+    /// A verdict was due and none came. L1 stops.
     Missing,
 }
 
-/// The companion's prediction of its next command and how sure it is.
+/// The companion's prediction of its next command, and how sure it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Predict {
     pub left: i32,
@@ -141,7 +119,6 @@ pub struct Predict {
     pub at_ms: u64,
 }
 
-/// What a prediction asks of L1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bias {
     None,
@@ -150,9 +127,7 @@ pub enum Bias {
 }
 
 impl Predict {
-    /// A `PKT_PREDICT` payload: an actuator command (type, channels, flags,
-    /// one signed 16-bit percent per channel) and one confidence byte. `None`
-    /// for anything else, and for an emergency, which has its own frame.
+    /// A `PKT_PREDICT` payload: diff-drive percents plus one confidence byte. `None` otherwise, including an emergency (`flags & 0x01`).
     pub fn decode(payload: &[u8], now_ms: u64) -> Option<Predict> {
         let n = *payload.get(1)? as usize;
         let flags = *payload.get(2)?;
@@ -177,21 +152,18 @@ impl Predict {
     }
 }
 
-/// What one cycle sees.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Inputs {
     pub now_ms: u64,
-    /// Front and right rangefinders; `None` for no reading.
+    /// Front rangefinder, mm. `None` when this cycle has no reading.
     pub front_mm: Option<u16>,
     pub right_mm: Option<u16>,
     pub remote: Option<Remote>,
-    /// The companion's session is up.
     pub session_up: bool,
     pub ml: Ml,
     pub predict: Option<Predict>,
 }
 
-/// The layer that won.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Winner {
     Avoid,
@@ -199,13 +171,8 @@ pub enum Winner {
     Explore,
 }
 
-/// The command to publish this cycle, percent per wheel, and the layer that
-/// chose it; `None` when no layer drives. Only an upstream command (the
-/// companion's, or L3 exploring under a session) starts motion; L1 only bounds
-/// it, wheel by wheel: a stop, or a turn that is no faster and never the other
-/// way than what was asked. A cycle with nothing upstream publishes nothing,
-/// whatever the rangefinders say, and the drivetrain's watchdog holds the wheels
-/// at standstill.
+/// Percent per wheel, and the layer that chose it. `None` when nothing was asked.
+/// L1 only bounds an upstream command: no faster, and never the other way. It never starts motion on its own.
 pub fn arbitrate(layers: Layers, i: &Inputs) -> Option<((i32, i32), Winner)> {
     if cfg!(feature = "l1-start-canary") && upstream(layers, i).is_none() {
         return layers.avoid.then(|| avoid(i, Bias::None)).flatten().map(|c| (c, Winner::Avoid));
@@ -220,8 +187,7 @@ pub fn arbitrate(layers: Layers, i: &Inputs) -> Option<((i32, i32), Winner)> {
     Some((cmd, if cmd == asked { winner } else { Winner::Avoid }))
 }
 
-/// `limit` bounded by `asked`, wheel by wheel. A wheel that would turn the other
-/// way stops the whole command: a spin must not become motion forward.
+/// A wheel that would reverse stops the whole command. A spin must not become motion forward.
 fn bounded(limit: (i32, i32), asked: (i32, i32)) -> (i32, i32) {
     let reverses = |f: i32, b: i32| f != 0 && b != 0 && (f > 0) != (b > 0);
     if reverses(limit.0, asked.0) || reverses(limit.1, asked.1) {
@@ -230,7 +196,6 @@ fn bounded(limit: (i32, i32), asked: (i32, i32)) -> (i32, i32) {
     (under(limit.0, asked.0), under(limit.1, asked.1))
 }
 
-/// `limit` bounded by `asked`: the same direction and no faster.
 fn under(limit: i32, asked: i32) -> i32 {
     if limit == 0 || asked == 0 || (limit > 0) != (asked > 0) {
         0
@@ -239,8 +204,7 @@ fn under(limit: i32, asked: i32) -> i32 {
     }
 }
 
-/// What the layers above L1 ask: the companion's fresh command, else exploring
-/// while the session is up.
+/// The companion's fresh command, or exploring while the session is up.
 fn upstream(layers: Layers, i: &Inputs) -> Option<((i32, i32), Winner)> {
     if layers.remote {
         if let Some(r) = i.remote {
@@ -255,9 +219,7 @@ fn upstream(layers: Layers, i: &Inputs) -> Option<((i32, i32), Winner)> {
     None
 }
 
-/// L1: the rangefinders are the floor and the model's verdict sits on top; the
-/// more cautious of the two wins. A stop beats a turn. The result is a bound on
-/// what the layers above ask, never a command of its own.
+/// The more cautious of the rangefinders and the model's verdict. A stop beats a turn. A bound, not a command.
 fn avoid(i: &Inputs, bias: Bias) -> Option<(i32, i32)> {
     let near = [i.front_mm, i.right_mm].into_iter().flatten().min();
     let margin = match bias {
@@ -275,9 +237,7 @@ fn avoid(i: &Inputs, bias: Bias) -> Option<(i32, i32)> {
     None
 }
 
-/// A rangefinder reading the engine may act on: this cycle's read succeeded
-/// (a failed read leaves the last distance in place, which is not a reading)
-/// and the sensor gave a distance (0 is none).
+/// A reading this cycle may act on. A failed read leaves the last distance, which is not a reading. 0 is none.
 pub fn range_reading(raw: u16, fresh: bool) -> Option<u16> {
     if cfg!(feature = "range-stale-canary") {
         return (raw != 0).then_some(raw);

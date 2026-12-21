@@ -45,8 +45,8 @@ pub const fn sts_family(v: u32) -> u8 {
 
 pub const MAX_LOCALITY: u8 = 4;
 pub const HEADER_BYTES: usize = 10;
-pub const CMD_MAX: usize = 256;
-pub const RESP_MAX: usize = 256;
+pub const CMD_MAX: usize = 512;
+pub const RESP_MAX: usize = 512;
 
 /// The register file of one TPM, one locality at a time. `reg` is the offset inside the locality
 /// page. A multi-byte read or write at [`REG_DATA_FIFO`] moves successive FIFO bytes; at any other

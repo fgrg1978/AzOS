@@ -12,6 +12,7 @@ name = "azos_irq"
 path = "../../../../../crates/core/irq/src/lib.rs"
 
 [dependencies]
+azos_irq_time_api = { path = "../../../../../crates/core/irq-time-api" }
 azos_sync = { path = "../sync", package = "irq_test_sync" }
 azos_decision = { path = "../../../../../crates/core/decision", features = ["on"] }
 

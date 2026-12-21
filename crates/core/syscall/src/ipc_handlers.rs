@@ -104,10 +104,6 @@ pub fn sys_port_poll_typed(cap_raw: u64, out_ptr: u64) -> i64 {
     if out_ptr == 0 {
         return Status::Invalid.to_syscall_ret();
     }
-    // validated BEFORE `port_poll_cap`, which DEQUEUES the event on
-    // success — the same order `sys_port_wait_typed` (577) already uses.
-    // Without this, a bad `out_ptr` discovered only after the dequeue loses
-    // the event: the caller gets `Fault` and the port never re-delivers it.
     if azos_sched::current_user_pt() != 0
         && !azos_sched::user_range_prepare_write(out_ptr as usize, PORT_EVENT_OUT_BYTES)
     {
@@ -117,11 +113,15 @@ pub fn sys_port_poll_typed(cap_raw: u64, out_ptr: u64) -> i64 {
     let tid = azos_sched::current_task_tid();
     let now_ns = port_now_ns();
     let result = azos_caps::cap_store::with_table(tid, |table| {
-        azos_ipc::port::port_poll_cap_at(table, cap, now_ns, azos_abi::invoke::PORT_POLL)
+        table.get_op(cap, azos_abi::cap::CapPerms::READ, azos_abi::invoke::PORT_POLL)
     });
     match result {
-        Some(Ok(event)) => copy_port_event_out(out_ptr, &event),
-        Some(Err(e)) => errno_for_port_err(e),
+        Some(Ok(r)) => match azos_ipc::port::port_poll_deliver(r, now_ns, |e| copy_port_event_out(out_ptr, e)) {
+            Ok(true) => PORT_EVENT_OUT_BYTES as i64,
+            Ok(false) => Status::Fault.to_syscall_ret(),
+            Err(e) => errno_for_port_err(e),
+        },
+        Some(Err(e)) => errno_for_port_err(azos_ipc::port::PortCapError::Cap(e)),
         None => Status::Invalid.to_syscall_ret(),
     }
 }
@@ -131,10 +131,8 @@ pub fn sys_port_poll_typed(cap_raw: u64, out_ptr: u64) -> i64 {
 const PORT_EVENT_OUT_BYTES: usize = 16;
 
 /// Write `event` through `out_ptr` in the 16-byte ABI-stable encoding (key:u64,
-/// source_type:u8, cpu:u8, code:u16, source_id:u32, little-endian) and return 16, or
-/// `Fault`. Shared by 531 and 577.
-fn copy_port_event_out(out_ptr: u64, event: &azos_ipc::port::PortEvent) -> i64 {
-    use azos_abi::error::Status;
+/// source_type:u8, cpu:u8, code:u16, source_id:u32, little-endian) and report whether the copy succeeded.
+fn copy_port_event_out(out_ptr: u64, event: &azos_ipc::port::PortEvent) -> bool {
     let mut buf = [0u8; PORT_EVENT_OUT_BYTES];
     buf[..8].copy_from_slice(&event.key.to_le_bytes());
     buf[8] = event.source_type;
@@ -144,14 +142,14 @@ fn copy_port_event_out(out_ptr: u64, event: &azos_ipc::port::PortEvent) -> i64 {
     buf[12..16].copy_from_slice(&event.source_id.to_le_bytes());
     if azos_sched::current_user_pt() != 0 {
         if azos_sched::UserPtr::<[u8; PORT_EVENT_OUT_BYTES]>::new(out_ptr).write(&buf).is_err() {
-            return Status::Fault.to_syscall_ret();
+            return false;
         }
     } else {
         unsafe {
             core::ptr::copy_nonoverlapping(buf.as_ptr(), out_ptr as *mut u8, PORT_EVENT_OUT_BYTES);
         }
     }
-    PORT_EVENT_OUT_BYTES as i64
+    true
 }
 
 /// `PORT_DESTROY`: a0=cap_handle. Frees the port slot
@@ -473,7 +471,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
         },
         Source::Ring(g) => {
             let held = || azos_caps::cap_store::with_table(tid, |t| {
-                t.get_op(Cap::<IoRing>::from_raw(handle), CapPerms::READ, bind_op(ty::IORING)) == Ok(g)
+                port::source_still_held(t, Cap::<IoRing>::from_raw(handle), g, bind_op(ty::IORING))
             }) == Some(true);
             bind_object(r, PortSourceKind::Ring(g), source as u32, key, binder, held, |link, replace| {
                 azos_ipc::io_ring::io_ring_set_link(g, link, replace).map_err(errno_for_ioring_err)
@@ -481,7 +479,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
         }
         Source::Endpoint(e) => {
             let held = || azos_caps::cap_store::with_table(tid, |t| {
-                t.get_op(Cap::<Endpoint>::from_raw(handle), CapPerms::READ, bind_op(ty::ENDPOINT)) == Ok(e)
+                port::source_still_held(t, Cap::<Endpoint>::from_raw(handle), e, bind_op(ty::ENDPOINT))
             }) == Some(true);
             bind_object(r, PortSourceKind::Endpoint(e), source as u32, key, binder, held, |link, replace| {
                 azos_ipc::endpoint::endpoint_set_link(e, tid, link, replace).map_err(|err| match err {
@@ -492,7 +490,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
         }
         Source::Calls(e) => {
             let held = || azos_caps::cap_store::with_table(tid, |t| {
-                t.get_op(Cap::<Endpoint>::from_raw(handle), CapPerms::READ, bind_op(ty::ENDPOINT)) == Ok(e)
+                port::source_still_held(t, Cap::<Endpoint>::from_raw(handle), e, bind_op(ty::ENDPOINT))
             }) == Some(true);
             bind_object(r, PortSourceKind::Calls(e), source as u32, key, binder, held, |link, replace| {
                 azos_ipc::endpoint::calls_set_link(e, tid, link, replace).map_err(|err| match err {
@@ -513,7 +511,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
             };
             let r2 = port::port_bind_doorbell(r, obj, offset, source as u32, key, binder);
             let held = azos_caps::cap_store::with_table(tid, |t| {
-                t.get_op(Cap::<Shm>::from_raw(handle), CapPerms::READ, bind_op(ty::SHM)) == Ok(obj)
+                port::source_still_held(t, Cap::<Shm>::from_raw(handle), obj, bind_op(ty::SHM))
             }) == Some(true);
             match r2 {
                 Ok(()) if held => 0,
@@ -531,7 +529,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
                 return errno_for_port_err(e);
             }
             let held = azos_caps::cap_store::with_table(tid, |t| {
-                t.get_op(Cap::<Domain>::from_raw(handle), CapPerms::READ, bind_op(ty::DOMAIN)) == Ok(dom)
+                port::source_still_held(t, Cap::<Domain>::from_raw(handle), dom, bind_op(ty::DOMAIN))
             }) == Some(true);
             if !held {
                 port::port_unbind_kind(r, PortSourceKind::Domain(dom));
@@ -633,11 +631,12 @@ pub fn sys_port_wait(cap_raw: u64, out_ptr: u64, deadline_ns: u64) -> i64 {
     {
         return Status::Fault.to_syscall_ret();
     }
-    let waited = azos_ipc::port::port_wait_until_ref(r, tid, deadline_ns, port_now_ns, |until| {
+    let waited = azos_ipc::port::port_wait_deliver(r, tid, deadline_ns, port_now_ns, |until| {
         task_block_killable(port_block_reason(r, until)) == BlockOutcome::Refused
-    });
+    }, |e| copy_port_event_out(out_ptr, e));
     match waited {
-        Ok(Some(event)) => copy_port_event_out(out_ptr, &event),
+        Ok(Some(true)) => PORT_EVENT_OUT_BYTES as i64,
+        Ok(Some(false)) => Status::Fault.to_syscall_ret(),
         Ok(None) => 0,
         Err(e) => errno_for_port_err(e),
     }

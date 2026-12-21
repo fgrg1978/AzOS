@@ -79,15 +79,13 @@ pub fn exposed(op: &OpInfo) -> bool {
         && op.served()
 }
 
-/// Irreversible, or physical and not toward the safe state. An op that declares no effect class keeps the `#[once_only]` rule.
+/// Irreversible, or physical and not toward the safe state. An op that declares no effect class counts as irreversible.
 pub fn proposed(op: &OpInfo) -> bool {
     if cfg!(feature = "proposed-once-only-canary") {
         return op.once_only();
     }
-    match op.effect_class() {
-        azos_idl::EFFECT_UNDECLARED => op.once_only(),
-        c => c == azos_idl::EFFECT_IRREVERSIBLE || (op.physical() && c != azos_idl::EFFECT_SAFE),
-    }
+    let c = if cfg!(feature = "undeclared-effect-safe-canary") { op.effect_class() } else { op.agent_effect_class() };
+    c == azos_idl::EFFECT_IRREVERSIBLE || (op.physical() && c != azos_idl::EFFECT_SAFE)
 }
 
 pub fn tool_name(iface: &Iface, op: &OpInfo) -> String {

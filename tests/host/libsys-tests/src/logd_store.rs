@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `logd`'s file ring (`userspace/lib/logstore/src/store.rs`) over a scripted
-//! volume: rotation, retention, which file is newest, and the resume test.
-//!
-//! Each test names the change that turns it red.
+//! `logd`'s file ring (`userspace/lib/logstore/src/store.rs`) over a scripted volume.
 
 use crate::store::{self, Files, Store, Tail, Vol};
 use crate::wire::{self, Record, LINE_MAX};
@@ -14,14 +11,13 @@ struct Mem {
     files: HashMap<Vec<u8>, Vec<u8>>,
     /// Refuse every append while set.
     down: bool,
-    /// Appends that reached the volume.
     appends: usize,
 }
 
 impl Vol for Mem {
     fn read_file(&mut self, name: &[u8], f: &mut dyn FnMut(&[u8])) -> bool {
         let Some(data) = self.files.get(name) else { return false };
-        // Chunks that do not align with lines, as the real volume's do.
+        // Chunks that do not align with lines, as the real volume's chunks do.
         for c in data.chunks(7) {
             f(c);
         }
@@ -67,8 +63,7 @@ fn an_empty_volume_starts_a_first_file_with_its_serial() {
     let l = wire::parse(first).unwrap();
     assert_eq!(wire::head_serial(&l), Some(1), "the file opens with `file 1`");
     assert_eq!(f.iter().filter(|&&b| b == b'\n').count(), 4, "head and three records");
-    // Canary: skip the head line in `write` and `recover` finds no serial, so
-    // the next test's newest-file choice goes red.
+    // Canary: skip the head line in `write` and `recover` finds no serial.
 }
 
 #[test]
@@ -80,22 +75,20 @@ fn a_full_file_rotates_and_the_ring_stays_within_its_bound() {
     }
     assert!(v.files.len() <= 3, "never more files than LOGD_FILES_KEEP: {}", v.files.len());
     let biggest = v.files.values().map(|f| f.len()).max().unwrap();
-    // A batch is not split, so a file may pass the limit by at most one.
+    // A batch is not split, so a file may pass the limit by at most one batch.
     assert!(biggest <= 400 + batch(0, 2).len(), "a file holds {biggest} bytes");
-    // The newest records are in the files; the oldest were overwritten.
     let all: Vec<u8> = v.files.values().flatten().copied().collect();
     let text = String::from_utf8_lossy(&all);
     assert!(text.contains("line 79"));
     assert!(!text.contains("line 0\n"));
-    // Canary: rotate on `>=` against `keep + 1` slots and the file count
-    // assertion goes red.
+    // Canary: rotate on `>=` against `keep + 1` slots and the file count assertion goes red.
 }
 
 #[test]
 fn recover_picks_the_highest_serial_not_the_highest_slot_or_sequence() {
     let mut v = Mem::default();
     let (mut s, _) = Store::recover(&mut v, &Files::KLOG, 3, 300);
-    // Enough writes to wrap the ring of three files at least once.
+    // Enough writes to wrap a ring of three files.
     for i in 0..30u64 {
         assert!(s.write(&mut v, &batch(1000 + i, 1001 + i), i, 1_000_000));
     }
@@ -106,16 +99,14 @@ fn recover_picks_the_highest_serial_not_the_highest_slot_or_sequence() {
             wire::head_serial(&wire::parse(first).unwrap()).unwrap()
         })
         .unwrap();
-    // A new boot: sequence numbers start at 0 again, and the next writes land
-    // in the newest file; a recovery by sequence number would pick another.
+    // A new boot restarts sequence numbers at 0. The next writes land in the newest file.
     let (mut s2, tail) = Store::recover(&mut v, &Files::KLOG, 3, 300);
     assert!(s2.write(&mut v, &batch(0, 1), 0, 1_000_000));
     let tail = tail.expect("the newest file has records");
     assert_eq!(tail.rec_seq(), Some(1029), "the newest file's last record");
     let f = &v.files[&name(newest_slot)];
     assert!(String::from_utf8_lossy(f).ends_with("line 0\n"), "the new boot's line was appended to the newest file");
-    // Canary: choose the slot with the greatest sequence number in `recover` and
-    // this goes red as soon as a boot's sequence numbers restart.
+    // Canary: choose the slot with the greatest sequence number in `recover` and this goes red when sequence numbers restart.
 }
 
 #[test]
@@ -123,7 +114,6 @@ fn the_resume_test_is_byte_for_byte() {
     let mut v = Mem::default();
     let (mut s, _) = Store::recover(&mut v, &Files::KLOG, 4, 4096);
     let mut b = batch(10, 13);
-    // A notice of the sink's own after the last kernel record.
     let r = Record::make(12, 99, wire::LEVEL_INFO, 0, 0, "logd", b"start: resumed");
     let mut nb = [0u8; LINE_MAX];
     let n = wire::line(&r, 1_000_000, &mut nb);
@@ -160,10 +150,7 @@ fn the_other_sources_resume_by_their_own_last_line() {
     assert_eq!((tail.last_decision, tail.last_telemetry, tail.last_security), (Some(6), Some(40), Some(3)));
 }
 
-/// A security record line in an older file still names where its ring
-/// resumes: the search back does not stop at the three other sources, so a
-/// restart never writes a security record twice (the verifier would take the
-/// second for a reorder).
+/// The search back does not stop at the three other sources, so a restart never writes a security record twice. The verifier would take the second for a reorder.
 #[test]
 fn a_security_line_in_an_older_file_is_found() {
     let mut v = Mem::default();
@@ -198,9 +185,7 @@ fn a_refused_write_changes_nothing() {
     let all: Vec<u8> = v.files.values().flatten().copied().collect();
     let text = String::from_utf8_lossy(&all);
     assert_eq!(text.matches("line 2\n").count(), 1, "the refused batch left nothing behind");
-    // Canary: update `size` before the append in `write` and a later rotation
-    // happens early (the file assertion in the rotation test) or the count
-    // here is two.
+    // Canary: update `size` before the append in `write` and a later rotation happens early, or the count here is two.
 }
 
 #[test]
@@ -224,7 +209,6 @@ fn files_that_are_not_ours_are_ignored() {
     assert!(String::from_utf8_lossy(&v.files[&name(0)]).starts_with("0 0 0 I logd file 1"), "slot 0 is rewritten");
 }
 
-/// A decision line, as `logd` writes one.
 fn decision_line(seq: u64) -> Vec<u8> {
     let r = Record::make(seq, 5, wire::LEVEL_INFO, 0, 0, core::str::from_utf8(wire::DECISION_MODULE).unwrap(), b"rule=4");
     let mut b = [0u8; LINE_MAX];
@@ -232,14 +216,12 @@ fn decision_line(seq: u64) -> Vec<u8> {
     b[..n].to_vec()
 }
 
-/// After a rotation the newest file may hold no decision line yet: the
-/// decisions resume by the file before it, not from the ring's oldest
-/// record. **Canary.** Drop the look at the previous file in `recover` and
-/// `last_decision` is `None` (red).
+/// After a rotation the newest file may hold no decision line. Resume from the file before it, not the ring's oldest record.
+/// **Canary.** Drop the look at the previous file in `recover` and `last_decision` is `None`.
 #[test]
 fn a_source_missing_from_the_newest_file_resumes_by_the_one_before() {
     let mut v = Mem::default();
-    // Files of 100 bytes: the second batch does not fit the first file.
+    // Files of 100 bytes, so the second batch does not fit the first file.
     let (mut s, _) = Store::recover(&mut v, &Files::KLOG, 4, 100);
     let mut b = batch(10, 11);
     b.extend_from_slice(&decision_line(41));
@@ -252,10 +234,8 @@ fn a_source_missing_from_the_newest_file_resumes_by_the_one_before() {
     assert_eq!(tail.last_decision, Some(41), "the decisions by the file before it");
 }
 
-/// A rare source can be absent from more than the newest file: the decisions
-/// resume by the last file that has one, however many rotations ago.
-/// **Canary** `canary-logd-resume-one-file`: look no further back than the file
-/// before the newest (red).
+/// A rare source resumes from the last file that has its line, however many rotations ago.
+/// **Canary** `canary-logd-resume-one-file`: look no further back than the file before the newest.
 #[test]
 fn a_rare_source_resumes_by_the_last_file_that_has_a_line_of_it() {
     let mut v = Mem::default();
@@ -273,19 +253,16 @@ fn a_rare_source_resumes_by_the_last_file_that_has_a_line_of_it() {
     assert_eq!(tail.unwrap().last_decision, Some(41));
 }
 
-/// A restart that read every ring from its oldest record (a new boot) wrote a
-/// start line; the decisions of the boot before it are another stream, and a
-/// later restart must not resume by them. **Canary**
-/// `canary-logd-resume-across-seam`: the walk crosses the seam (red).
+/// A new boot's start line ends the walk. The previous boot's decisions are another stream. **Canary**
+/// `canary-logd-resume-across-seam`: the walk crosses the seam.
 #[test]
 fn the_walk_back_stops_at_the_first_file_of_the_boot() {
     let mut v = Mem::default();
     let (mut s, _) = Store::recover(&mut v, &Files::KLOG, 4, 100);
-    // Boot A: a decision, then a rotation.
     let mut b = batch(10, 11);
     b.extend_from_slice(&decision_line(41));
     assert!(s.write(&mut v, &b, 0, 1_000_000));
-    // Boot B starts from the oldest record: its start line is in the next file.
+    // The next boot starts from the oldest record, so its start line is in the next file.
     let seam = Record::make(0, 9, wire::LEVEL_INFO, 0, 0, "logd", store::START_FRESH);
     let mut l = [0u8; LINE_MAX];
     let n = wire::line(&seam, 1_000_000, &mut l);
@@ -297,4 +274,27 @@ fn the_walk_back_stops_at_the_first_file_of_the_boot() {
     let tail = tail.unwrap();
     assert_eq!(tail.last_decision, None, "boot A's decision 41 is not boot B's");
     assert_eq!(tail.rec_seq(), Some(3));
+}
+
+#[path = "../../../../userspace/services/logd/src/batch.rs"]
+mod logd_batch;
+
+#[test]
+fn seam_leads_replay_after_failure() {
+    let mut v = Mem { down: true, ..Mem::default() };
+    let (mut store, _) = Store::recover(&mut v, &Files::KLOG, 4, 4096);
+    let seam = b"0 0 0 I logd v1 seam\n";
+    let record = rec_line(5, "replayed");
+    let mut buf = seam.to_vec();
+    let mut startup = buf.len();
+    buf.extend_from_slice(&record);
+    let mut used = buf.len();
+    assert!(!logd_batch::flush(&buf, &mut used, &mut startup, |b| store.write(&mut v, b, 0, 1)));
+    buf.truncate(used);
+    buf.extend_from_slice(&record);
+    used = buf.len();
+    v.down = false;
+    assert!(logd_batch::flush(&buf, &mut used, &mut startup, |b| store.write(&mut v, b, 0, 1)));
+    assert!(v.files[&name(0)].ends_with(&[seam.as_slice(), &record].concat()));
+    assert_eq!((used, startup), (0, 0));
 }

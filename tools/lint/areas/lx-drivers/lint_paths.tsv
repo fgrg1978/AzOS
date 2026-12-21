@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Paths of the lints of this area (tools/lint/lint_select.py): label, TAB, globs.
+lx limits lint	crates/drivers/** userspace/services/** Documentation/lx-limits.md @archcfg
+zbc crc constants	crates/drivers/lx/**

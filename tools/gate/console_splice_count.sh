@@ -19,10 +19,10 @@
 #   * the run contended at all: at least one kernel line in the window.
 set -u
 log="$1"
-clean="$(mktemp)"
+clean="$(mktemp "${TMPDIR:-/tmp}/splice-count.XXXXXX")" || exit 1
 trap 'rm -f "$clean"' EXIT
 # The UART emits "\n\r"; drop the CRs so a line is a line.
-tr -d '\r' <"$log" >"$clean"
+tr -d '\r' <"$log" >"$clean" || exit 1
 fill='abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'
 kfill='ZYXWVUTSRQPONMLKJIHGFEDCBA9876543210zyxwvutsrqponmlkjihgfedcba'
 done_line="$(grep -a '^\[SPLICE\] DONE ' "$clean" | sed -n 1p)"

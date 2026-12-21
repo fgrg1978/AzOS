@@ -1,0 +1,15 @@
+[package]
+name = "azos_syscall_api"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "Syscall service contract: kernel sleep helpers and the trap layer's services traits"
+
+[dependencies]
+azos_abi = { path = "../abi" }
+
+[features]
+# Kernel features of the same names (Kconfig PERSONALITY_LINUX, PERSONALITY_FOREIGN): the return-to-user work hooks of `SyscallServices`.
+personality-linux = []
+personality-foreign = []

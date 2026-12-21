@@ -407,10 +407,8 @@ def main():
         args = list(args)
         out = os.path.join(a.work, name + ".elf")
         args[args.index("-o") + 1] = out
-        if "-e" in args:
-            args[args.index("-e") + 1] = "__sysimg_entry"
         first = next(k for k, x in enumerate(args) if x.endswith(".o"))
-        args = args[:first] + [obj] + args[first:] + ["-T", lds, "--orphan-handling=warn"]
+        args = args[:first] + [obj] + args[first:] + ["-e", "__sysimg_entry", "-T", lds, "--orphan-handling=warn"]
         r = subprocess.run([os.path.join(tools.bin, "rust-lld")] + args, capture_output=True, text=True)
         orphans = [l for l in r.stderr.splitlines() if "is being placed in" in l
                    and not any(f"(.{t}) is" in l for t in ("symtab", "shstrtab", "strtab"))]

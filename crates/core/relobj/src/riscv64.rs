@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! riscv64 relocations (RISC-V ELF psABI, "Relocations" chapter), the subset
-//! kept: everything a `-mcmodel=medany -mno-relax -fno-pic`
-//! object can carry. Written from the psABI's formulas (`S + A - P` and the
-//! instruction-field layouts of the unprivileged ISA manual), not from any
-//! other loader's source.
+//! riscv64 relocations (RISC-V ELF psABI, "Relocations"), the subset a
+//! `-mcmodel=medany -mno-relax -fno-pic` object can carry.
 
 use crate::{fits_signed, get16, get32, get_n, put16, put32, put_n, Error, RelocCtx, SHN_UNDEF};
 
@@ -44,8 +41,7 @@ pub(crate) const R_RISCV_PLT32: u32 = 59;
 pub(crate) const R_RISCV_SET_ULEB128: u32 = 60;
 pub(crate) const R_RISCV_SUB_ULEB128: u32 = 61;
 
-/// Instruction-field encoders: put an immediate into an existing
-/// instruction word, keeping opcode and registers.
+/// Patch an immediate into an existing instruction. Opcode and registers stay.
 pub mod encode {
     /// I-type: imm[11:0] -> bits 31:20 (`addi`, `ld`, `jalr`).
     pub fn i_type(insn: u32, imm: i64) -> u32 {
@@ -102,18 +98,17 @@ pub mod encode {
             | ((o >> 1) & 7) << 3
             | ((o >> 5) & 1) << 2
     }
-    /// The `%pcrel_hi` / `%hi` split of a 32-bit signed value: `(hi20, lo12)`
-    /// with `hi20 << 12 + lo12 == v` once `lo12` is sign-extended.
+    /// `%pcrel_hi` / `%hi` split of a signed 32-bit value: `(hi20, lo12)`.
+    /// Once `lo12` is sign-extended, `hi20 << 12 + lo12 == v`.
     pub fn hi_lo(v: i64) -> (i64, i64) {
         let hi = (v + 0x800) >> 12;
         (hi, v - (hi << 12))
     }
 }
 
-/// A relocation on a section that is not loaded is never applied, but the
-/// two linker-relaxation markers mean the module was built without
-/// `-mno-relax`, so its instruction sequences may assume a relaxing linker
-/// ran: refused wherever they appear.
+/// A relocation on an unloaded section is not applied. `ALIGN` and `RELAX`
+/// are still refused: they mean the object was built without `-mno-relax`,
+/// so the instruction stream may assume a relaxing linker already ran.
 pub(crate) fn check_unplaced<'a>(rtype: u32, _target: usize) -> Result<(), Error<'a>> {
     match rtype {
         R_RISCV_ALIGN | R_RISCV_RELAX => Err(Error::UnsupportedReloc(rtype, _target)),
@@ -121,12 +116,12 @@ pub(crate) fn check_unplaced<'a>(rtype: u32, _target: usize) -> Result<(), Error
     }
 }
 
-/// Whether `v` is reachable by an `auipc` + 12-bit pair.
+/// In range of an `auipc` plus a 12-bit immediate.
 fn fits_pcrel32(v: i64) -> bool {
     (-(1i64 << 31) - 0x800..(1i64 << 31) - 0x800).contains(&v)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per relocation input")]
 pub(crate) fn apply<'a>(
     rtype: u32,
     buf: &mut [u8],
@@ -138,8 +133,8 @@ pub(crate) fn apply<'a>(
     ctx: &mut RelocCtx<'_, 'a, '_>,
     target: usize,
 ) -> Result<(), Error<'a>> {
-    let v = s.wrapping_add(a as u64); // S + A
-    let pc = v.wrapping_sub(p) as i64; // S + A - P
+    let v = s.wrapping_add(a as u64);
+    let pc = v.wrapping_sub(p) as i64;
     use encode::*;
     match rtype {
         R_RISCV_NONE => Ok(()),
@@ -171,9 +166,7 @@ pub(crate) fn apply<'a>(
             put32(buf, at, j_type(i, pc), rtype, off).map_err(widen)
         }
         R_RISCV_CALL | R_RISCV_CALL_PLT => {
-            // `auipc ra, %pcrel_hi(sym); jalr ra, %pcrel_lo(sym)(ra)`: one
-            // relocation patches both words. No PLT: the target must be in
-            // reach of the pair itself (the placement rule).
+            // `auipc` + `jalr`: one relocation writes both words. No PLT, so the pair itself has to reach.
             if pc & 1 != 0 || !fits_pcrel32(pc) {
                 return Err(Error::Overflow(rtype, off));
             }
@@ -191,8 +184,7 @@ pub(crate) fn apply<'a>(
             put32(buf, at, u_type(i, hi_lo(pc).0), rtype, off).map_err(widen)
         }
         R_RISCV_PCREL_LO12_I | R_RISCV_PCREL_LO12_S => {
-            // The symbol of a `%pcrel_lo` names the `auipc`, not the data:
-            // the low part is the one of the PAIRED `PCREL_HI20`'s value.
+            // `%pcrel_lo`'s symbol names the `auipc`, not the data. The low half is the paired `PCREL_HI20`'s.
             let lo = paired_hi_offset(ctx, rtype, off, p, target).map(|hv| hi_lo(hv).1)?;
             let i = get32(buf, at, rtype, off).map_err(widen)?;
             let w = if rtype == R_RISCV_PCREL_LO12_I { i_type(i, lo) } else { s_type(i, lo) };
@@ -225,8 +217,7 @@ pub(crate) fn apply<'a>(
             let i = get16(buf, at, rtype, off).map_err(widen)?;
             put16(buf, at, cj_type(i, pc), rtype, off).map_err(widen)
         }
-        // Label differences (`.eh_frame`-style tables, jump tables): the
-        // field is updated in place, modulo its width.
+        // Label differences (`.eh_frame`, jump tables). Updated in place, modulo the field width.
         R_RISCV_ADD8 | R_RISCV_ADD16 | R_RISCV_ADD32 | R_RISCV_ADD64
         | R_RISCV_SUB8 | R_RISCV_SUB16 | R_RISCV_SUB32 | R_RISCV_SUB64 => {
             let n = match rtype {
@@ -248,23 +239,21 @@ pub(crate) fn apply<'a>(
         R_RISCV_SET16 => put_n(buf, at, 2, v, rtype, off).map_err(widen),
         R_RISCV_SET32 => put_n(buf, at, 4, v, rtype, off).map_err(widen),
         // Refused by name, each for its own reason: GOT_HI20 needs a GOT
-        // (`-fno-pic` never emits it); ALIGN/RELAX mean linker relaxation was
-        // on; the ULEB128 pair only appears in debug/unwind sections, never
-        // in a loaded one; everything else (TLS, dynamic types) is outside
-        // what an ET_REL module may carry here.
+        // (`-fno-pic` never emits it). `ALIGN`/`RELAX` mean relaxation was left on.
+        // ULEB128 shows up in debug and unwind only, never in a loaded section.
         R_RISCV_SET_ULEB128 | R_RISCV_SUB_ULEB128 | R_RISCV_ALIGN | R_RISCV_RELAX | R_RISCV_GOT_HI20 => {
             Err(Error::UnsupportedReloc(rtype, target))
         }
+        // TLS, dynamic types, and the rest of what an ET_REL module must not carry.
         _ => Err(Error::UnsupportedReloc(rtype, target)),
     }
 }
 
-/// `S + A - P` of the `PCREL_HI20` (or `CALL`) relocation the current
-/// `PCREL_LO12_*` relocation pairs with. Its symbol is a label on the
-/// `auipc` in the same section; the pair is found by that address.
+/// `S + A - P` of the `PCREL_HI20` (or `CALL`) this `PCREL_LO12_*` pairs with.
+/// The symbol labels the `auipc` in the same section. The pair is found by that address.
 fn paired_hi_offset<'a>(ctx: &mut RelocCtx<'_, 'a, '_>, rtype: u32, off: u64, p_lo: u64, target: usize) -> Result<i64, Error<'a>> {
     let m = ctx.module;
-    // The LO12 relocation's own symbol: re-read it from the table at `off`.
+    // The LO12's own symbol is not passed in. Read it back from the reloc at `off`.
     let count = (ctx.rela.size / crate::RELA_LEN as u64) as usize;
     let mut label: Option<u64> = None;
     for k in 0..count {

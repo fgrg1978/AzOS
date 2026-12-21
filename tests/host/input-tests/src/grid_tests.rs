@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The framebuffer text grid as the publisher of the screen region and the
-//! renderer of its overlay: what the terminal server reads and what it asks
-//! to have drawn, over a `Vec`-backed surface.
+//! The text grid publishes the screen region and draws the overlay on a `Vec`-backed surface.
 
 use azos_fb::font::{CELL_H, CELL_W};
 use azos_fb::grid::Grid;
@@ -47,7 +45,6 @@ impl Rig {
         self.grid.flush(&self.surf, FG, BG)
     }
 
-    /// The pixels of cell (`c`, `r`).
     fn cell(&self, c: usize, r: usize) -> Vec<u32> {
         let mut out = Vec::new();
         for y in 0..CELL_H {
@@ -66,7 +63,6 @@ impl Rig {
     }
 }
 
-/// What a cell showing `ch` looks like, plain or inverse.
 fn glyph(ch: u8, inverse: bool) -> Vec<u32> {
     let fmt = PixelFormat::XRGB8888;
     let mut mem = vec![0u8; CELL_W * CELL_H * 4];
@@ -152,14 +148,12 @@ fn the_pointer_and_the_selection_are_drawn_in_inverse_video_over_the_text() {
     }
     assert_eq!(g.cell(6, 0), glyph(b'w', false));
     assert_eq!(drawn, COLS, "only the row the overlay touches is redrawn");
-    // The text itself was not written over: the region and the grid are as before.
     assert_eq!(g.row_text(0), "hello wo");
     // Pointer on a selected cell: the two cancel, so it stays findable as a hole.
     g.v.set_overlay(&Overlay { ptr: Some((4, 0)), sel: Some((3, 5)), view_off: 0 });
     g.write(&[0]);
     assert_eq!(g.cell(4, 0), glyph(b'o', false));
     assert_eq!(g.cell(1, 0), glyph(b'e', false), "the old pointer cell is restored");
-    // Gone.
     g.v.set_overlay(&Overlay::default());
     g.write(&[0]);
     for c in 0..COLS {

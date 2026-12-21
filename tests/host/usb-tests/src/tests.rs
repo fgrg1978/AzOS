@@ -146,6 +146,15 @@ fn scratchpad_count_is_the_split_field() {
 }
 
 #[test]
+fn an_untranslating_controller_never_runs() {
+    let hw = Hw::new(Config { scratch: 4, refuse_dma: true, ..cfg() });
+    assert!(matches!(Xhci::new(hw.regs(), hw.mem(), hw.clock(), u64::MAX, false), Err(azos_usb::xhci::Error::Dma)));
+    assert_eq!(hw.fault(), None);
+    assert!(!hw.running());
+    assert_eq!(hw.live_regions(), 0);
+}
+
+#[test]
 fn enumerates_a_device_behind_a_root_port() {
     let mut rig = Rig::new();
     let st = stick();

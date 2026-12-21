@@ -62,6 +62,19 @@ differed from the last build with the same argv (a key part, or the deps
 whose content changed). The gate (tools/gate/ci_check.sh) keeps one run's cache by default, and
 under CI_TIER=rows a cache in $AZOS_OUT/build/kcache that persists between runs, bounded
 by CI_KCACHE_MAX_MB (least recently used entries go first).
+
+The ring-3 image cache (`CI_UCACHE_DIR`; unset means off): a `cargo build
+--release --target <spec>.json` in a standalone crate (mk/userspace.mk) whose
+inputs hash the same as a stored build's gets that build's binaries back. Its
+KEY is the argv, the crate's place, the toolchain, the build environment, and
+the content of the Kconfig file, the rustc wrapper, the target spec, the cargo
+config files, the crate's Cargo.lock and every file of every package it
+reaches by `path =`. An entry also records the files its dep-info names outside
+those packages, the target dir and the toolchain (a `#[path]` source, a config
+under the output root), rehashed at lookup. The repository top and the output
+root are written as placeholders, so an entry serves another worktree; a
+binary that holds either path is never stored, as its bytes name its tree.
+`ci_cargo.py --self-test` checks that each of those inputs, edited, rebuilds.
 """
 
 import hashlib
@@ -81,11 +94,13 @@ import step_timeout  # noqa: E402
 REAL = os.environ.get("CI_REAL_CARGO", "cargo")
 ACC = os.environ.get("CI_BUILD_ACC", "")
 CACHE = os.environ.get("CI_KCACHE_DIR", "")
+UCACHE = os.environ.get("CI_UCACHE_DIR", "")
 # The gate's own bookkeeping: per-row, per-job values that do not reach cargo.
 # The variables a build can read whatever the tree says (see the docstring).
 KEY_ENV_RE = re.compile(r"^(__CARGO|CARGO|RUST|PYTHON|CC|CXX|CFLAGS|CXXFLAGS|CPPFLAGS|"
                         r"LDFLAGS|AR|LD|NM|OBJCOPY|SDKROOT|MACOSX_|DEVELOPER_DIR|PATH$|HOME$)")
 ENV_READ_RE = r'(env!|option_env!|env::var(_os)?)\("[A-Za-z_0-9]+"|rerun-if-env-changed=[A-Za-z_0-9]+'
+ENV_NAME_RE = re.compile(r'(?:env!|option_env!|env::var(?:_os)?)\("([A-Za-z_0-9]+)"|rerun-if-env-changed=([A-Za-z_0-9]+)')
 BIN = "kernel"
 
 
@@ -400,12 +415,12 @@ def clone(src, dst):
         shutil.copy2(src, dst)
 
 
-def evict(keep):
-    """Drop the least recently used entries past CI_KCACHE_MAX_MB."""
-    limit = int(os.environ.get("CI_KCACHE_MAX_MB", "16384")) << 20
+def evict(keep, cache=CACHE, limit_var="CI_KCACHE_MAX_MB"):
+    """Drop the least recently used entries past the limit (MiB) the variable names."""
+    limit = int(os.environ.get(limit_var, "16384")) << 20
     ents = []
-    for e in os.listdir(CACHE):
-        d = os.path.join(CACHE, e)
+    for e in os.listdir(cache):
+        d = os.path.join(cache, e)
         m = os.path.join(d, "meta.json")
         if e == keep or not os.path.exists(m):
             continue
@@ -437,10 +452,186 @@ def default_target_dir(argv):
         os.environ["CARGO_TARGET_DIR"] = td
 
 
+def user_bins(argv):
+    """The binaries a ring-3 image build writes, or None when it is not one."""
+    args = argv[1:] if argv and argv[0].startswith("+") else argv
+    tdir = os.environ.get("CARGO_TARGET_DIR")
+    if not UCACHE or not tdir or not args or args[0] != "build" or "--release" not in args \
+            or os.environ.get("AZOS_SYSIMG_RECORD") or not os.path.isfile("Cargo.toml"):
+        return None
+    if any(a.split("=")[0] in ("-p", "--package", "--bin", "--bins", "--example", "--manifest-path",
+                               "--target-dir", "--keep-going", "--message-format") for a in args):
+        return None
+    spec = args[args.index("--target") + 1] if "--target" in args[:-1] else ""
+    if not spec.endswith(".json"):
+        return None
+    # One binary, the package's own: a crate with more could leave one of them stale on a hit.
+    toml = open("Cargo.toml").read()
+    pkg = re.search(r'^\[package\][^\[]*?^name\s*=\s*"([^"]+)"', toml, re.M | re.S)
+    if not pkg or not os.path.isfile("src/main.rs") or os.path.isdir("src/bin") \
+            or re.search(r"^\[\[bin\]\]|^autobins", toml, re.M):
+        return None
+    return [os.path.join(tdir, os.path.basename(spec)[:-5], "release", pkg.group(1))]
+
+
+def path_packages(start):
+    """The crate's dir and every package dir it reaches through `path = "..."`."""
+    seen, todo = [], [os.path.realpath(start)]
+    while todo:
+        d = todo.pop()
+        if d not in seen:
+            seen.append(d)
+            for q in re.findall(r'\bpath\s*=\s*"([^"]+)"', open(os.path.join(d, "Cargo.toml")).read()):
+                q = os.path.realpath(os.path.join(d, q))
+                if os.path.isfile(os.path.join(q, "Cargo.toml")):
+                    todo.append(q)
+    return sorted(seen)
+
+
+def user_key(argv, norm, pkgs):
+    h, names = hashlib.sha256(), set()
+    for d in pkgs:
+        for root, dirs, files in os.walk(d):
+            dirs[:] = sorted(x for x in dirs if not x.startswith(".") and x != "target")
+            for f in sorted(files):
+                data = open(os.path.join(root, f), "rb").read()
+                h.update(norm(os.path.join(root, f)).encode() + b"\0" + hashlib.sha256(data).digest())
+                if f.endswith(".rs"):
+                    names.update(a or b for a, b in ENV_NAME_RE.findall(data.decode(errors="replace")))
+    env = {k: norm(v) for k, v in os.environ.items() if (KEY_ENV_RE.match(k) or k in names)
+           and k not in ("PATH", "HOME", "CARGO_TARGET_DIR", "RUSTC_WRAPPER")}
+    files = [os.environ.get("KCONFIG_CONFIG", ""), os.environ.get("RUSTC_WRAPPER", ""),
+             argv[argv.index("--target") + 1], "Cargo.lock",
+             os.path.join(os.environ.get("CARGO_HOME", os.path.expanduser("~/.cargo")), "config.toml")]
+    d = os.getcwd()
+    while d != os.path.dirname(d):
+        files += [os.path.join(d, ".cargo", "config"), os.path.join(d, ".cargo", "config.toml")]
+        d = os.path.dirname(d)
+    tc = toolchain(argv)
+    if tc is None:
+        return None
+    for part in [json.dumps([norm(a) for a in argv]), norm(os.getcwd()), json.dumps(sorted(env.items())),
+                 hashlib.sha256(tc).hexdigest()] + [sha_file(f).hexdigest() if f else "unset" for f in files]:
+        h.update(part.encode() + b"\0")
+    return h.hexdigest()
+
+
+def user_extra_deps(argv, bins, pkgs):
+    """Dep-info files outside the packages, the target dir, the toolchain and the registry."""
+    sysroot = subprocess.run(["rustc"] + [a for a in argv[:1] if a.startswith("+")] + ["--print", "sysroot"],
+                             capture_output=True, text=True).stdout.strip()
+    inside = pkgs + [os.path.realpath(x) for x in (os.environ["CARGO_TARGET_DIR"], sysroot,
+                                                    os.path.expanduser("~/.cargo/registry"))]
+    out = set()
+    for b in bins:
+        deps = deps_of(b)
+        if deps is None or not sysroot:
+            return None
+        out.update(p for p in deps if not any(os.path.realpath(p).startswith(d + os.sep) for d in inside))
+    return sorted(out)
+
+
+def user_cached(argv, bins, t0):
+    top, out = os.path.realpath(out_dir.repo_root()), os.path.realpath(out_dir.out_root())
+    pairs = sorted([(top, "<top>"), (out, "<out>")], key=lambda x: -len(x[0]))
+    norm = lambda v: v.replace(*pairs[0]).replace(*pairs[1])
+    real = lambda v: v.replace("<top>", top).replace("<out>", out)
+    try:
+        pkgs = path_packages(os.getcwd())
+        key = user_key(argv, norm, pkgs)
+    except (OSError, ValueError):
+        key = None
+    ent = os.path.join(UCACHE, key or "-")
+    try:
+        m = json.load(open(os.path.join(ent, "meta.json")))
+        if key and all(sha_file(real(p)).hexdigest() == hsh for p, hsh in m["extra"].items()):
+            for b in bins:
+                if os.path.lexists(b):
+                    os.unlink(b)
+                os.makedirs(os.path.dirname(b), exist_ok=True)
+                clone(os.path.join(ent, "bin." + os.path.basename(b)), b)
+            os.utime(os.path.join(ent, "meta.json"))
+            log(time.time() - t0, "uhit", argv)
+            return 0
+    except (OSError, ValueError, KeyError):
+        pass
+    rc = subprocess.call([REAL] + argv)
+    extra = user_extra_deps(argv, bins, pkgs) if key and rc == 0 and all(map(os.path.isfile, bins)) else None
+    if extra is not None and not any(x.encode() in open(b, "rb").read() for b in bins for x in (top, out)):
+        tmp = "%s.tmp.%d" % (ent, os.getpid())
+        os.makedirs(tmp, exist_ok=True)
+        for b in bins:
+            clone(b, os.path.join(tmp, "bin." + os.path.basename(b)))
+        json.dump({"extra": {norm(p): sha_file(p).hexdigest() for p in extra}}, open(os.path.join(tmp, "meta.json"), "w"))
+        shutil.rmtree(ent, ignore_errors=True)
+        os.rename(tmp, ent)
+        evict(key, UCACHE, "CI_UCACHE_MAX_MB")
+    log(time.time() - t0, "umiss", argv)
+    return rc
+
+
+def self_test():
+    import tempfile
+    bad, t = [], os.path.realpath(tempfile.mkdtemp())
+    crate, dep, extra, cfg = (os.path.join(t, n) for n in ("crate", "dep", "extra.rs", "k.config"))
+    files = {crate + "/Cargo.toml": '[package]\nname = "app"\n[dependencies]\nd = { path = "../dep" }\n',
+             crate + "/src/main.rs": "fn main() {}\n", crate + "/Cargo.lock": "# lock\n",
+             dep + "/Cargo.toml": '[package]\nname = "d"\n', dep + "/src/lib.rs": "pub fn f() {}\n",
+             extra: "// a #[path] source\n", cfg: "CONFIG_X=y\n", t + "/u.json": "{}",
+             t + "/cargo": "#!/bin/sh\necho run >>%s/runs\nd=$CARGO_TARGET_DIR/u/release; mkdir -p $d\n"
+                           "cat src/main.rs >$d/app\necho \"$d/app: $PWD/src/main.rs %s\" >$d/app.d\n" % (t, extra)}
+    for f, text in files.items():
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        open(f, "w").write(text)
+    os.chmod(t + "/cargo", 0o755)
+    env = dict(os.environ, CI_REAL_CARGO=t + "/cargo", CI_UCACHE_DIR=t + "/cache", CARGO_TARGET_DIR=t + "/tgt",
+               KCONFIG_CONFIG=cfg, CI_BUILD_ACC="")
+    os.makedirs(t + "/cache")
+    runs = lambda: len(open(t + "/runs").read().split()) if os.path.exists(t + "/runs") else 0
+
+    def build(what, edit, want_run, extra_args=()):
+        if edit:
+            open(edit[0], "a").write(edit[1])
+        if os.path.exists(t + "/tgt/u/release/app"):
+            os.unlink(t + "/tgt/u/release/app")
+        n = runs()
+        subprocess.call([sys.executable, os.path.abspath(__file__), "build", "--release", "--target", t + "/u.json"]
+                        + list(extra_args), cwd=crate, env=env)
+        got = open(t + "/tgt/u/release/app").read() if os.path.exists(t + "/tgt/u/release/app") else None
+        if (runs() > n) != want_run or got != open(crate + "/src/main.rs").read():
+            bad.append("%s: cargo %s, binary %r" % (what, "ran" if runs() > n else "skipped", got))
+    build("first build", None, True)
+    build("same inputs (a hit, the binary put back)", None, False)
+    build("edited crate source", (crate + "/src/main.rs", "// x\n"), True)
+    build("edited path dependency", (dep + "/src/lib.rs", "// x\n"), True)
+    build("new file in a package", (dep + "/src/new.rs", "\n"), True)
+    build("edited dep-info source outside the packages", (extra, "// x\n"), True)
+    build("edited Cargo.lock", (crate + "/Cargo.lock", "# x\n"), True)
+    build("edited Kconfig", (cfg, "CONFIG_Y=y\n"), True)
+    build("other features", None, True, ("--features", "f"))
+    build("unchanged again", None, False, ("--features", "f"))
+    build("a binary naming the tree is never stored", (crate + "/src/main.rs", "// %s\n" % out_dir.repo_root()), True)
+    build("so it builds again", None, True)
+    open(crate + "/src/main.rs", "w").write("fn main() {}\n")
+    build("a crate with a second binary is never served", (crate + "/Cargo.toml", '[[bin]]\nname = "two"\n'), True)
+    build("not even unchanged", None, True)
+    shutil.rmtree(t, ignore_errors=True)
+    for b in bad:
+        print("ci_cargo self-test: FAIL " + b)
+    if not bad:
+        print("ci_cargo self-test: ok (ring-3 image cache: 14 builds, every input edit rebuilds)")
+    return 1 if bad else 0
+
+
 def main():
+    if sys.argv[1:] == ["--self-test"]:
+        return self_test()
     default_target_dir(sys.argv[1:])
     argv = with_kconfig_features(sys.argv[1:])
     t0 = time.time()
+    bins = user_bins(argv)
+    if bins:
+        return user_cached(argv, bins, t0)
     artifact = cacheable(argv) if CACHE else None
     key, parts = key_of(argv) if artifact else (None, None)
     why = None

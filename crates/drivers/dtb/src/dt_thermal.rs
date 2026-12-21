@@ -3,21 +3,11 @@
 
 use super::*;
 
-// ---------------------------------------------------------------
-// Thermal zones: /thermal-zones (the thermal framework)
-// ---------------------------------------------------------------
-
-/// Zones [`dtb_thermal`] records (the SpacemiT K1 tree has five: soc, package,
-/// gpu and one per cluster). `azos_energy::thermal::MAX_ZONES` is held equal to
-/// it by a const assertion there.
+/// Zones [`dtb_thermal`] keeps. `azos_energy::thermal::MAX_ZONES` is asserted equal to this.
 pub const DT_THERMAL_ZONES: usize = 8;
-/// Trips per zone it records.
 pub const DT_THERMAL_TRIPS: usize = 6;
-/// Cooling maps per zone it records.
 pub const DT_THERMAL_MAPS: usize = 6;
-/// Cooling devices per map it records.
 pub const DT_THERMAL_COOLERS: usize = 2;
-/// Bytes of a zone name it keeps.
 pub const DT_THERMAL_NAME: usize = 16;
 /// `type = "passive"`.
 pub const DT_TRIP_PASSIVE: u8 = 0;
@@ -27,79 +17,63 @@ pub const DT_TRIP_ACTIVE: u8 = 1;
 pub const DT_TRIP_HOT: u8 = 2;
 /// `type = "critical"`.
 pub const DT_TRIP_CRITICAL: u8 = 3;
-/// A `type` this reader does not know.
+/// A `type` string this reader does not know.
 pub const DT_TRIP_UNKNOWN: u8 = u8::MAX;
 /// `THERMAL_NO_LIMIT` in a `cooling-device` cell: no bound.
 pub const DT_THERMAL_NO_LIMIT: u32 = u32::MAX;
-/// `compatible = "pwm-fan"` nodes [`dtb_thermal`] records.
 pub const DT_FANS: usize = 4;
-/// Entries of a fan's `cooling-levels` it keeps.
 pub const DT_FAN_LEVELS: usize = 8;
 
-/// One `compatible = "pwm-fan"` node: a fan on a PWM channel, a cooling device
-/// a zone's `cooling-maps` may name.
+/// One `pwm-fan` node: a PWM-channel fan a zone's `cooling-maps` may name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DtFan {
-    /// Its phandle (what a `cooling-device` entry names).
+    /// Phandle a `cooling-device` entry names.
     pub phandle: u32,
-    /// `pwms`: the PWM controller's phandle, 0 if absent.
+    /// `pwms` controller phandle, 0 if absent.
     pub pwm: u32,
-    /// The channel `pwms` names, decoded by the controller's `#pwm-cells`
-    /// (one cell: the period alone, channel 0).
+    /// Channel from `pwms`, by the controller's `#pwm-cells` (one cell is the period alone, so channel 0).
     pub pwm_channel: u32,
-    /// The period `pwms` names, ns (0 when the specifier has none).
+    /// Period from `pwms`, in ns. 0 when the specifier has none.
     pub period_ns: u32,
-    /// The first `reg` address of the PWM controller, 0 when it is not in
-    /// the tree: what the kernel matches against the controller it drives.
+    /// First `reg` address of the PWM controller, 0 if that node is not in the tree.
     pub pwm_base: u64,
-    /// The switched supply's GPIO line: `fan-supply` names a
-    /// `regulator-fixed` whose `gpio` is on a controller of the tree.
+    /// Switched supply's GPIO: `fan-supply` names a `regulator-fixed` whose `gpio` is on a controller in the tree.
     pub supply_gpio: Option<DtGpioLine>,
-    /// The tachometer's line, when the fan's interrupt parent is a GPIO
-    /// controller of the tree (the specifier's first cell is the pin).
+    /// Tachometer line, when the interrupt parent is a GPIO controller in the tree.
     pub tach_gpio: Option<DtGpioLine>,
-    /// `cooling-levels`, each clamped to 255 (the binding's scale).
+    /// `cooling-levels`, each clamped to 255.
     pub levels: [u8; DT_FAN_LEVELS],
-    /// Entries used in `levels`.
     pub n_levels: u8,
     /// `pulses-per-revolution`, 0 if absent.
     pub ppr: u32,
-    /// The node has `interrupts` or `interrupts-extended`: the tachometer's
-    /// line.
+    /// The node has `interrupts` or `interrupts-extended`.
     pub tach: bool,
-    /// `fan-supply`: the switched supply's phandle, 0 if none.
+    /// `fan-supply` phandle, 0 if none.
     pub supply: u32,
     /// More `cooling-levels` than fit.
     pub truncated: bool,
 }
 
-/// A line of a GPIO controller of the tree, as a specifier names it.
+/// A GPIO line of a controller in the tree, as a specifier names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DtGpioLine {
-    /// The first `reg` address of the controller.
+    /// First `reg` address of the controller.
     pub ctrl_base: u64,
-    /// The specifier's cells (the controller's `#gpio-cells`, or the
-    /// interrupt specifier's), at most three.
+    /// Specifier cells (`#gpio-cells`, or the interrupt specifier), at most three.
     pub cells: [u32; 3],
-    /// Cells used.
     pub n_cells: u8,
-    /// The line is on when driven high (a `regulator-fixed`'s
-    /// `enable-active-high`; the binding's default is active low).
+    /// On when driven high. A `regulator-fixed` defaults to active low unless `enable-active-high` is set.
     pub active_high: bool,
 }
 
 impl DtGpioLine {
-    /// The specifier's cells.
     pub fn cells(&self) -> &[u32] {
         &self.cells[..self.n_cells as usize]
     }
 }
 
-/// Controllers and regulators [`dtb_thermal`] keeps to resolve its fans.
 const DT_FAN_PROVIDERS: usize = 8;
 
-/// A node a fan's properties may name: a PWM or GPIO controller, or a
-/// `regulator-fixed`.
 #[derive(Clone, Copy)]
 struct Provider {
     phandle: u32,
@@ -108,7 +82,7 @@ struct Provider {
     pwm_cells: u32,
     gpio_controller: bool,
     regulator: bool,
-    /// A regulator's `gpio`/`gpios`: the controller's phandle and the cells.
+    /// A regulator's `gpio`/`gpios`: the controller phandle, then the cells.
     gpio: [u32; 4],
     gpio_len: u8,
     active_high: bool,
@@ -127,7 +101,6 @@ impl Provider {
     };
 }
 
-/// A fan's raw specifiers, decoded once the providers are known.
 #[derive(Clone, Copy)]
 struct FanRaw {
     pwms: [u32; 4],
@@ -141,7 +114,6 @@ impl FanRaw {
     const EMPTY: Self = Self { pwms: [0; 4], pwms_len: 0, irq_parent: 0, irq: [0; 3], irq_len: 0 };
 }
 
-/// Decode a fan's `pwms` and lines against the providers read.
 fn resolve_fan(f: &mut DtFan, raw: &FanRaw, providers: &[Provider]) {
     let by = |ph: u32| providers.iter().find(|p| ph != 0 && p.phandle == ph);
     let cells = &raw.pwms[1..raw.pwms_len.max(1) as usize];
@@ -168,7 +140,6 @@ fn resolve_fan(f: &mut DtFan, raw: &FanRaw, providers: &[Provider]) {
 }
 
 impl DtFan {
-    /// The duty table read.
     pub fn levels(&self) -> &[u8] {
         &self.levels[..self.n_levels as usize]
     }
@@ -177,7 +148,7 @@ impl DtFan {
 /// One node of a zone's `trips`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DtTrip {
-    /// Its phandle (what a cooling map's `trip` names).
+    /// Phandle a cooling map's `trip` names.
     pub phandle: u32,
     /// `temperature`, milli-degrees Celsius.
     pub temp_mdeg: i32,
@@ -190,7 +161,7 @@ pub struct DtTrip {
 /// One `cooling-device` entry: `<&cpu min max>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DtCooler {
-    /// Phandle of the cooled node (a CPU node).
+    /// Phandle of the cooled node.
     pub phandle: u32,
     /// Lowest cooling state, or [`DT_THERMAL_NO_LIMIT`].
     pub min: u32,
@@ -203,18 +174,16 @@ pub struct DtCooler {
 pub struct DtMap {
     /// Phandle of the trip it applies to.
     pub trip: u32,
-    /// Its `cooling-device` entries (three cells each, `#cooling-cells = <2>`).
+    /// `cooling-device` entries, three cells each (`#cooling-cells = <2>`).
     pub coolers: [DtCooler; DT_THERMAL_COOLERS],
-    /// Entries used in `coolers`.
     pub n_coolers: u8,
 }
 
 /// One child of `/thermal-zones`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DtZone {
-    /// The node name, truncated.
+    /// Node name, truncated.
     pub name: [u8; DT_THERMAL_NAME],
-    /// Bytes used in `name`.
     pub name_len: u8,
     /// `polling-delay-passive`, ms.
     pub poll_passive_ms: u32,
@@ -222,15 +191,13 @@ pub struct DtZone {
     pub poll_ms: u32,
     /// Phandle of the first `thermal-sensors` entry, 0 if none.
     pub sensor: u32,
-    /// The sensor specifier cell after it (which channel of the sensor), 0 if none.
+    /// Sensor specifier cell after that phandle (which channel), 0 if none.
     pub sensor_cell: u32,
     /// Trips, document order.
     pub trips: [DtTrip; DT_THERMAL_TRIPS],
-    /// Entries used in `trips`.
     pub n_trips: u8,
     /// Cooling maps, document order.
     pub maps: [DtMap; DT_THERMAL_MAPS],
-    /// Entries used in `maps`.
     pub n_maps: u8,
     /// A trip or a map did not fit and was dropped.
     pub truncated: bool,
@@ -241,20 +208,14 @@ pub struct DtZone {
 pub struct DtThermal {
     /// Zones not marked `status = "disabled"`, document order.
     pub zones: [DtZone; DT_THERMAL_ZONES],
-    /// Entries used in `zones`.
     pub n_zones: u8,
-    /// Phandle of every `device_type = "cpu"` node, document order (0 for a
-    /// CPU without one). The index is the node's place, not the logical CPU
-    /// the energy model's masks name: `azos_thermal::dt::cpus_by_logical`
-    /// reorders it by `cpu_regs` before the zones are built.
+    /// Phandle of every `device_type = "cpu"` node, document order (0 if it has none). The index is the node's place, not the logical CPU: `azos_thermal::dt::cpus_by_logical` reorders it by `cpu_regs`.
     pub cpus: [u32; MAX_CPU_REG],
-    /// The `reg` of each node in `cpus` (hart id, MPIDR).
+    /// `reg` of each node in `cpus` (hart id, MPIDR).
     pub cpu_regs: [u64; MAX_CPU_REG],
-    /// Entries used in `cpus`.
     pub n_cpus: u8,
     /// `pwm-fan` nodes not marked disabled, document order.
     pub fans: [DtFan; DT_FANS],
-    /// Entries used in `fans`.
     pub n_fans: u8,
     /// A zone, a CPU or a fan did not fit and was dropped.
     pub truncated: bool,
@@ -295,7 +256,6 @@ impl DtThermal {
         supply: 0,
         truncated: false,
     };
-    /// Nothing read.
     pub const EMPTY: Self = Self {
         zones: [Self::EMPTY_ZONE; DT_THERMAL_ZONES],
         n_zones: 0,
@@ -307,45 +267,37 @@ impl DtThermal {
         truncated: false,
     };
 
-    /// The fans read.
     pub fn fans(&self) -> &[DtFan] {
         &self.fans[..self.n_fans as usize]
     }
 
-    /// The zones read.
     pub fn zones(&self) -> &[DtZone] {
         &self.zones[..self.n_zones as usize]
     }
-    /// The CPU phandles read.
     pub fn cpus(&self) -> &[u32] {
         &self.cpus[..self.n_cpus as usize]
     }
 }
 
 impl DtZone {
-    /// The zone's node name.
     pub fn name(&self) -> &[u8] {
         &self.name[..self.name_len as usize]
     }
-    /// The trips read.
     pub fn trips(&self) -> &[DtTrip] {
         &self.trips[..self.n_trips as usize]
     }
-    /// The maps read.
     pub fn maps(&self) -> &[DtMap] {
         &self.maps[..self.n_maps as usize]
     }
 }
 
 impl DtMap {
-    /// The coolers read.
     pub fn coolers(&self) -> &[DtCooler] {
         &self.coolers[..self.n_coolers as usize]
     }
 }
 
-/// What a node of the `thermal-zones` subtree is, told from its parent and
-/// its name (the binding gives these nodes no `compatible`).
+/// Where a node sits under `thermal-zones`. The binding gives these nodes no `compatible`, so the parent and the name decide.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ThermalKind {
     Other,
@@ -366,7 +318,7 @@ struct ThermalNode {
     fan_raw: FanRaw,
     prov: Provider,
     regulator: bool,
-    /// `#address-cells`: how its children's `reg` starts (2 when absent).
+    /// `#address-cells` for a child's `reg`. 2 when the property is absent.
     addr_cells: u8,
     disabled: bool,
     phandle: u32,
@@ -399,28 +351,9 @@ impl ThermalNode {
     };
 }
 
-/// Read the `thermal-zones` binding: per child of the `thermal-zones` node,
-/// `polling-delay-passive`, `polling-delay`, the first `thermal-sensors`
-/// entry, every node of its `trips` (`temperature`, `hysteresis`, `type`,
-/// `phandle`) and of its `cooling-maps` (`trip`, `cooling-device`); plus the
-/// phandle and `reg` of every CPU node, in document order, so a cooling device
-/// can be resolved to the logical CPU the energy model's performance domains
-/// use (`azos_thermal::dt::cpus_by_logical`); and every `pwm-fan` node
-/// (`pwms`, `cooling-levels`, `pulses-per-revolution`, whether it has an
-/// interrupt for its tachometer, `fan-supply`), a cooling device a map may
-/// name like a CPU.
-/// Phandles are left unresolved; `azos_thermal::dt` resolves them.
-///
-/// The binding gives these nodes no `compatible`, so they are recognised by
-/// position: the node named `thermal-zones`, its children, their `trips` and
-/// `cooling-maps` children and the nodes under those.
-///
-/// Not read: `thermal-sensors` past the first entry, `contribution`,
-/// `coefficients`, `sustainable-power` (the power allocator is not a governor
-/// here) and `cooling-device` entries past the second of a map. `None` only
-/// for a blob this cannot read; a DTB with no `thermal-zones` gives an empty
-/// [`DtThermal`].
-///
+/// Read `/thermal-zones` by position (these nodes have no `compatible`): zones, their trips and cooling-maps, every CPU phandle and `reg`, and every `pwm-fan`. Phandles stay unresolved.
+/// Not read: `thermal-sensors` past the first entry, `contribution`, `coefficients`, `sustainable-power`, and `cooling-device` entries past the second of a map.
+/// `None` only when the blob cannot be read. No `thermal-zones` node yields an empty [`DtThermal`].
 /// # Safety
 /// Same precondition as [`dtb_parse`].
 pub unsafe fn dtb_thermal(ptr: *const u8) -> Option<DtThermal> {
@@ -460,7 +393,7 @@ pub unsafe fn dtb_thermal(ptr: *const u8) -> Option<DtThermal> {
                 }
                 let n = st[depth];
                 match n.kind {
-                    // The zone is two levels up: zone > trips|cooling-maps > node.
+                    // The zone is two levels up: zone, then trips or cooling-maps, then this node.
                     ThermalKind::Trip | ThermalKind::Map if depth >= 2 => {
                         let z = &mut st[depth - 2].zone;
                         if n.kind == ThermalKind::Trip {
@@ -592,15 +525,13 @@ pub unsafe fn dtb_thermal(ptr: *const u8) -> Option<DtThermal> {
                     } else if len == 4 && c.name_is(name, b"#address-cells") {
                         n.addr_cells = c.be32(off, 0).min(2) as u8;
                     } else if c.name_is(name, b"reg") && len >= 4 {
-                        // The first address, by the parent's `#address-cells`:
-                        // what a fan's provider is matched by.
+                        // First address, sized by the parent's `#address-cells`. A fan's provider is matched on it.
                         n.prov.base = if parent_cells == 2 && len >= 8 {
                             ((c.be32(off, 0) as u64) << 32) | c.be32(off, 1) as u64
                         } else {
                             c.be32(off, 0) as u64
                         };
-                        // Kept for every node, read only for a CPU's: `reg` may
-                        // come before `device_type` (the JH7110's CPU nodes).
+                        // Kept on every node and read only for a CPU. `reg` can precede `device_type` (JH7110 CPU nodes).
                         if len == 4 || len == 8 {
                             n.reg = if len == 8 {
                                 ((c.be32(off, 0) as u64) << 32) | c.be32(off, 1) as u64

@@ -1,48 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! 2D occupancy grid filled by rangefinder rays.
-//!
-//! Cells are i8 log-odds × 10. Zero is unknown, positive is occupied,
-//! negative is free. A ray decrements the free cells and increments the
-//! hit. Pose is dead reckoning from odometry, with no loop closure.
-//! Each cell is `SLAM_CELL_MM` mm on a side. The grid is `SLAM_GRID`
-//! cells square, centred on the start pose.
+//! Cells are i8 log-odds × 10. Zero is unknown, positive occupied, negative free.
+//! Pose is dead reckoning from odometry, with no loop closure.
 
 use core::sync::atomic::{AtomicI32, Ordering};
 use azos_rings::{Log, Writer};
 use azos_sync::SpinLock;
 
-/// Cells along one side of the grid.
 pub const SLAM_GRID:      usize = 256;
-/// Cell edge, mm.
 pub const SLAM_CELL_MM:   i32   = 100;
-/// Map width and height, mm.
 pub const SLAM_EXTENT_MM: i32   = SLAM_GRID as i32 * SLAM_CELL_MM;
 /// Log-odds added on a hit, stored × 10.
 const SLAM_L_HIT:   i8 = 20;
-/// Log-odds added to each free cell along the ray.
 const SLAM_L_FREE:  i8 = -5;
 /// Keep cells off the i8 rails so one long stare cannot pin them.
 const SLAM_L_MAX:   i8 = 100;
 const SLAM_L_MIN:   i8 = -100;
-/// Ranges shorter than this are dropped, in mm.
 const SLAM_MIN_RANGE_MM: i32 = 50;
 /// At or beyond this, the ray clears free space and records no hit, in mm.
 const SLAM_MAX_RANGE_MM: i32 = 8_000;
 
-/// Robot pose in the plane.
 #[derive(Clone, Copy, Default)]
 pub struct Pose2D {
-    /// East, mm.
     pub x_mm: i32,
-    /// North, mm.
     pub y_mm: i32,
     /// 0 is north, 9000 is east, in centi-degrees.
     pub heading_cdeg: i32,
 }
 
 struct SlamState {
-    /// Positive occupied, negative free, zero unknown.
     grid: [[i8; SLAM_GRID]; SLAM_GRID],
 }
 
@@ -56,9 +42,7 @@ impl SlamState {
 
 static SLAM: SpinLock<SlamState> = SpinLock::new(SlamState::new());
 
-/// Pose and the odometry sums behind it, published as one item.
-/// A reader must not pair one update's x with another's y. Kept out of
-/// the grid lock, which the ray caster holds for a whole scan.
+/// One published pose, so a reader never mixes one update's x with another's y. Not under the grid lock; the ray caster holds that for a whole scan.
 #[derive(Clone, Copy)]
 struct PoseState {
     pose: Pose2D,
@@ -69,7 +53,7 @@ struct PoseState {
 
 const POSE_ZERO: PoseState = PoseState { pose: Pose2D { x_mm: 0, y_mm: 0, heading_cdeg: 0 }, odo_x: 0, odo_y: 0 };
 static POSE: Log<PoseState, 1> = Log::new(POSE_ZERO);
-/// Taken on the first update. The lock makes each read-modify-publish whole and masks preemption for it.
+/// Covers the whole read-modify-publish, and masks preemption while held.
 static POSE_TX: SpinLock<Option<Writer<'static, PoseState, 1>>> = SpinLock::new(None);
 
 fn pose_update(f: impl FnOnce(PoseState) -> PoseState) {
@@ -82,7 +66,6 @@ static SLAM_UPDATES: AtomicI32 = AtomicI32::new(0);
 // Shared with the wind estimator so the two copies of the table cannot drift.
 use crate::trig::{cos1000, sin1000};
 
-/// `None` when `(x_mm, y_mm)` falls outside the grid.
 fn world_to_cell(x_mm: i32, y_mm: i32) -> Option<(usize, usize)> {
     let half = SLAM_EXTENT_MM / 2;
     let xi = (x_mm + half) / SLAM_CELL_MM;
@@ -115,7 +98,6 @@ fn bresenham(x0: i32, y0: i32, x1: i32, y1: i32, mut visit: impl FnMut(i32, i32)
     }
 }
 
-/// Clear the grid, the pose, and the update count.
 pub fn slam_reset() {
     let mut s = SLAM.lock();
     s.grid = [[0i8; SLAM_GRID]; SLAM_GRID];
@@ -123,8 +105,6 @@ pub fn slam_reset() {
     SLAM_UPDATES.store(0, Ordering::Relaxed);
 }
 
-/// Integrate one odometry step.
-///
 /// `dist_mm` is signed, negative when reversing. `heading_cdeg` is 0 north, 9000 east.
 pub fn slam_update_odometry(dist_mm: i32, heading_cdeg: i32) {
     let dx = dist_mm * cos1000(heading_cdeg) / 1_000;
@@ -135,14 +115,8 @@ pub fn slam_update_odometry(dist_mm: i32, heading_cdeg: i32) {
     });
 }
 
-/// Fold one scan into the grid.
-///
-/// `ranges` and `angles_cdeg` are paired beam by beam. Headings are
-/// absolute, in centi-degrees. The beam count is capped at
-/// `azos_flight_math::scan::SLAM_MAX_BEAMS` inside this function. Unlike
-/// `nav`'s `Scan2D`, nothing in the signature bounds the caller, so the
-/// cap has to be applied here. The number itself lives in
-/// `azos_flight_math::scan`, where the host tests can see it.
+/// `ranges` and `angles_cdeg` pair beam by beam. Headings are absolute, centi-degrees.
+/// Beam count is capped here. The signature does not bound the caller.
 pub fn slam_update_scan(ranges: &[u16], angles_cdeg: &[i32]) {
     let (ranges, angles_cdeg) = azos_flight_math::scan::cap_scan(ranges, angles_cdeg);
     let n = ranges.len();
@@ -183,7 +157,7 @@ pub fn slam_update_scan(ranges: &[u16], angles_cdeg: &[i32]) {
 
         let grid = &mut s.grid;
         bresenham(cx0, cy0, cx1, cy1, |cx, cy| {
-            if cx == hit_cx && cy == hit_cy { return; } // endpoint, not free space
+            if cx == hit_cx && cy == hit_cy { return; }
             if cx < 0 || cy < 0 || cx >= SLAM_GRID as i32 || cy >= SLAM_GRID as i32 { return; }
             update_cell(grid, cx as usize, cy as usize, SLAM_L_FREE);
         });
@@ -198,7 +172,7 @@ pub fn slam_update_scan(ranges: &[u16], angles_cdeg: &[i32]) {
     SLAM_UPDATES.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Log-odds at a world point. Positive is occupied, negative is free, zero is unknown or off the map.
+/// Log-odds at a world point. Positive occupied, negative free, zero unknown or off the map.
 pub fn slam_cell_logodds(x_mm: i32, y_mm: i32) -> i8 {
     match world_to_cell(x_mm, y_mm) {
         Some((xi, yi)) => SLAM.lock().grid[xi][yi],
@@ -206,7 +180,6 @@ pub fn slam_cell_logodds(x_mm: i32, y_mm: i32) -> i8 {
     }
 }
 
-/// Log-odds above zero.
 pub fn slam_is_occupied(x_mm: i32, y_mm: i32) -> bool {
     slam_cell_logodds(x_mm, y_mm) > 0
 }

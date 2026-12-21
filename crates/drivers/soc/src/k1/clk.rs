@@ -1,71 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The K1 CPU cluster clocks and the PLL tree under them.
-//!
-//! # What a cluster clock is
-//!
-//! `CLK_CPU_Cn_CORE` (device-tree id 2 for cluster 0, 6 for cluster 1) is an
-//! 8-way mux in `APMU_CPU_Cn_CLK_CTRL` (0x38C, 0x390), field `[2:0]`, with a
-//! frequency-change bit 12 that the hardware clears when the switch is done
-//! (`ccu-k1.c`: `CCU_MUX_FC_DEFINE(cpu_c0_core_clk, ..., BIT(12), 0, 3, ...)`;
-//! `ccu_mix.c`: `ccu_mux_set_parent` writes the field, then
-//! `ccu_mix_trigger_fc` sets the FC bit and polls it clear, 5 us apart, for
-//! at most 10 ms). The mux inputs, in select order (`cpu_c0_clk_parents`):
-//!
-//! | sel | input | rate |
-//! |---|---|---|
-//! | 0 | `pll1_d4_614p4` | 614.4 MHz |
-//! | 1 | `pll1_d3_819p2` | 819.2 MHz |
-//! | 2 | `pll1_d6_409p6` | 409.6 MHz |
-//! | 3 | `pll1_d5_491p52` | 491.52 MHz |
-//! | 4 | `pll1_d2_1228p8` | 1228.8 MHz |
-//! | 5 | `pll3_d3` | PLL3 / 3 |
-//! | 6 | `pll2_d3` | 1000 MHz (PLL2 is 3 GHz) |
-//! | 7 | `cpu_cn_hi` | PLL3 / 2 or PLL3 / 1 (bit 13 of the same register) |
-//!
-//! `CLK_CPU_Cn_HI` (ids 1, 5) is the select between `pll3_d2` (bit 13 = 0)
-//! and `pll3_d1` (1), with no FC bit (`CCU_MUX_DEFINE(cpu_c0_hi_clk, ..., 13,
-//! 1, 0)`). The ACE and TCM dividers (bits 8:6 and 11:9) are not modelled:
-//! no consumer of the DVFS reads or moves them, and Linux's cpufreq does not
-//! either; they stay as the firmware set them.
-//!
-//! # The tree under it
-//!
-//! * a PLL (`ccu_pll.c`): enable is bit 31 of `APBS_PLLn_SWCR3`, lock is a
-//!   bit of `MPMU_POSR` (27, 28, 29 for PLL1..3; `k1-syscon.h`). Its rate is
-//!   not computed: the registers are matched against the rate table
-//!   (`SWCR1` whole, `SWCR3[30:0]`) and an unmatched PLL reports rate 0
-//!   (Linux warns and reports 0). PLL1 and PLL2 have one entry (2457.6 and
-//!   3000 MHz), PLL3 six (1600 .. 3200 MHz); the values are `ccu-k1.c`'s.
-//! * a divider-gate (`CCU_FACTOR_GATE_DEFINE(pll1_d4, ...)`): bit N-1 of
-//!   `APBS_PLLn_SWCR2` gates PLLn / N.
-//! * a plain gate behind it in `MPMU_ACGR` (0x1024), e.g. `pll1_d4_614p4` is
-//!   bit 15 (`CCU_GATE_DEFINE`).
-//!
-//! # What this provider does not do, on purpose
-//!
-//! It never reprograms a PLL. `ccu_pll` carries `CLK_SET_RATE_GATE` (a PLL
-//! must be off while its rate changes) and a cluster may be running from the
-//! PLL being asked about, so a rate change would need the cluster parked on
-//! another source and the PLL relocked first; the K1's 1.6 GHz needs PLL3 at
-//! 1.6 or 3.2 GHz, which is whatever the firmware left. `set_rate` therefore
-//! picks, among the eight inputs, the one whose chain is running (every gate
-//! on it open, its PLL enabled and locked, its rate non-zero) and whose rate
-//! is closest to the request; ties go to the lower rate. If no input is
-//! running it answers [`Error::Constraint`]. The HI select is left as the
-//! firmware set it. This is also what Linux's `ccu_mix_determine_rate` does:
-//! it looks at the parents' current rates and changes no parent.
-//!
-//! The window of a cluster clock is three register blocks, so the provider
-//! owns three windows: the APMU (the node itself), the
-//! PLL block (the node `spacemit,k1-pll`) and the MPMU (the node the PLL
-//! node's `spacemit,mpmu` names; `ccu_common.c`, `spacemit_ccu_probe`).
-//!
-//! [verify] on the board: that every one of the eight inputs the DVFS wants
-//! is running at boot (the gates are left by the firmware); which PLL3 rate
-//! the firmware leaves; whether the ACE clock needs to follow a cluster at
-//! 1.6 GHz; the FC completion time; the order of the HI select against the
-//! core select when both change.
+//! K1 CPU cluster clocks and the PLL tree under them. `set_rate` never reprograms a PLL (`CLK_SET_RATE_GATE`: a PLL must be off to change rate, and the cluster may be running from it). It picks the closest running mux input. Ties take the lower rate. Nothing running is [`Error::Constraint`].
+//! A PLL rate is the `ccu-k1.c` row matching `SWCR1` and `SWCR3[30:0]`, or 0. ACE and TCM dividers (bits 8:6 and 11:9) and the HI select stay as the firmware left them. Linux `ccu_mix_determine_rate` likewise uses the parents' current rates.
 
 use crate::clk::{ClockOps, Parent};
 use crate::fdt::{Fdt, NodeId};
@@ -82,9 +18,7 @@ pub const CLK_CPU_C0_HI: u32 = 1;
 pub const CLK_CPU_C0_CORE: u32 = 2;
 pub const CLK_CPU_C1_HI: u32 = 5;
 pub const CLK_CPU_C1_CORE: u32 = 6;
-/// The device-tree numbering of the APMU controller ends at `CLK_EMMC_BUS`
-/// (61); the ids this provider invents for the tree under the clusters start
-/// above it.
+/// APMU device-tree ids end at `CLK_EMMC_BUS` (61). Ids this provider invents for the tree under the clusters start above that.
 const INTERNAL: u32 = 64;
 
 const PLL1: u32 = INTERNAL;
@@ -131,10 +65,8 @@ const PLL_SWCR3_MASK: u32 = 0x7fff_ffff;
 const MPMU_POSR: usize = 0x0010;
 const MPMU_ACGR: usize = 0x1024;
 
-/// Status reads before an FC switch or a PLL lock reports [`Error::Timeout`]:
-/// Linux polls 5 us apart for 10 ms (`MIX_FC_TIMEOUT_US`) and 3 ms
-/// (`PLL_TIMEOUT_US`); with no delay in the register interface, a read budget
-/// stands for the time.
+/// Status reads before an FC switch or a PLL lock returns [`Error::Timeout`].
+/// Linux polls every 5 us for 10 ms (`MIX_FC_TIMEOUT_US`) or 3 ms (`PLL_TIMEOUT_US`). With no delay here, the read budget stands in for that time.
 pub const POLL_BUDGET: u32 = 20_000;
 
 /// One row of a PLL's rate table (`ccu-k1.c`).
@@ -163,9 +95,7 @@ enum Kind {
     Div { n: u8, bit: u8, div: u32 },
     /// A gate in `MPMU_ACGR`.
     Gate { bit: u8 },
-    /// The HI select of cluster `c`.
     Hi(u8),
-    /// The core mux of cluster `c`.
     Core(u8),
 }
 
@@ -177,8 +107,6 @@ struct Desc {
     parent: Parent,
 }
 
-/// `ccu-k1.c` names in the comments. `pll1_d2` is `BIT(1)` .. `pll1_d6`
-/// `BIT(5)` of `APBS_PLL1_SWCR2`; the MPMU gates are `CCU_GATE_DEFINE`s.
 const TREE: &[Desc] = &[
     Desc { id: CLK_CPU_C0_HI, kind: Kind::Hi(0), parent: Parent::None },
     Desc { id: CLK_CPU_C0_CORE, kind: Kind::Core(0), parent: Parent::None },
@@ -205,8 +133,7 @@ const TREE: &[Desc] = &[
     Desc { id: G_409, kind: Kind::Gate { bit: 0 }, parent: Parent::Local(P1_D6) },
 ];
 
-/// The core mux inputs, by select value (`cpu_c0_clk_parents`); `None`: the
-/// cluster's HI clock.
+/// Core mux inputs in select order (`cpu_c0_clk_parents`). `None` is the cluster's HI clock.
 const CORE_INPUTS: [Option<u32>; 8] =
     [Some(G_614), Some(G_819), Some(G_409), Some(G_491), Some(G_1228), Some(P3_D3), Some(P2_D3), None];
 
@@ -221,7 +148,6 @@ fn hi_of(c: u8) -> u32 {
     if c == 0 { CLK_CPU_C0_HI } else { CLK_CPU_C1_HI }
 }
 
-/// The K1 CPU clock complex: the three register blocks.
 pub struct K1Clk<M> {
     apmu: M,
     pll: M,
@@ -229,17 +155,13 @@ pub struct K1Clk<M> {
 }
 
 impl<M: Mmio> K1Clk<M> {
-    /// A complex over the three windows.
     pub const fn new(apmu: M, pll: M, mpmu: M) -> Self {
         K1Clk { apmu, pll, mpmu }
     }
 
-    /// From `node` if it is the (available) APMU controller: the PLL block
-    /// is the first `spacemit,k1-pll` node, the MPMU the node its
-    /// `spacemit,mpmu` names. All three must have a `reg`.
+    /// Available APMU node. The PLL block is the first `spacemit,k1-pll`. The MPMU is the node its `spacemit,mpmu` names. All three need a `reg`.
     pub fn from_dt(fdt: &Fdt<'_>, node: NodeId, open: &mut impl Open<M>) -> Option<Self> {
-        // Only the first APMU node of the tree is the complex: the window
-        // bound of the boot step counts on one.
+        // Only the first APMU node is this complex. The boot step's window bound counts on one.
         if !fdt.is_available(node)
             || !fdt.is_compatible(node, APMU_COMPATIBLE)
             || fdt.find_compatible(APMU_COMPATIBLE) != Some(node)
@@ -250,8 +172,7 @@ impl<M: Mmio> K1Clk<M> {
         let pll_node: NodeId = fdt.find_compatible(PLL_COMPATIBLE)?;
         let pll = fdt.reg(pll_node)?;
         let mpmu = fdt.reg(fdt.by_phandle(fdt.u32_prop(pll_node, "spacemit,mpmu")?)?)?;
-        // Every window is asked for, so a refusal of one does not hide the
-        // others from the mapping count.
+        // Every window is requested, so one refusal does not hide the others from the mapping count.
         let wins = [apmu, pll, mpmu].map(|(base, size)| open.open(base, size));
         let [Some(apmu), Some(pll), Some(mpmu)] = wins else { return None };
         Some(K1Clk { apmu, pll, mpmu })
@@ -295,9 +216,8 @@ impl<M: Mmio> K1Clk<M> {
         win.write32(off, (v & !mask) | (val & mask));
     }
 
-    /// The rate an input of a core mux makes right now and whether its chain
-    /// is running (every gate open, the PLL enabled and locked). Rate 0 and
-    /// "not running" are both unusable.
+    /// Rate of core-mux input `sel` now, and whether its chain is running (every gate open, the PLL enabled and locked).
+    /// Rate 0 and "not running" are both unusable.
     fn source(&self, c: u8, sel: usize) -> Result<(u64, bool)> {
         let mut cur = match CORE_INPUTS[sel] {
             Some(id) => id,
@@ -332,8 +252,7 @@ impl<M: Mmio> K1Clk<M> {
         Err(Error::Depth)
     }
 
-    /// The select value whose input is running and closest to `rate`, with
-    /// the rate it makes.
+    /// Select whose running input is closest to `rate`, and the rate that input makes.
     fn best(&self, c: u8, rate: u64) -> Result<(usize, u64)> {
         let mut best: Option<(usize, u64)> = None;
         for sel in 0..CORE_INPUTS.len() {
@@ -458,8 +377,7 @@ impl<M: Mmio> ClockOps for K1Clk<M> {
         if (self.apmu.read32(ctrl) & CORE_SEL_MASK) as usize == sel {
             return Ok(hz);
         }
-        // `ccu_mux_set_parent`: the select field, then the FC bit, then wait
-        // for the hardware to clear it.
+        // `ccu_mux_set_parent`: write the select, set the FC bit, then wait for the hardware to clear it.
         Self::rmw(&self.apmu, ctrl, CORE_SEL_MASK, sel as u32);
         Self::rmw(&self.apmu, ctrl, CORE_FC, CORE_FC);
         for _ in 0..POLL_BUDGET {

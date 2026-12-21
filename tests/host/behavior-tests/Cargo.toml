@@ -51,10 +51,12 @@ geofence-latch-only-canary = []
 esc-wheel-channel-canary = []
 # esc_rule.rs: the ESC clamp ignores the halt rule.
 esc-halt-canary = []
-# esc_rule.rs: the ESCs arm even when the flight controller refused the arm.
+# esc_rule.rs: the ESCs arm under a held latch and whatever the controller answered.
 esc-arm-unconditional-canary = []
-# esc_rule.rs: the latch is not read again after the ESCs arm.
+# esc_rule.rs: the latch is not read again after the arm.
 esc-arm-recheck-canary = []
+# esc_rule.rs: the controller arms before the ESCs.
+esc-arm-order-canary = []
 esc-disarm-wheel-canary = []
 # esc.rs: the panic disarm leaves the outputs enabled.
 esc-disarm-panic-enabled-canary = []

@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `Instant` is the monotonic vDSO clock. `SystemTime` is the real-time clock
-//! the vDSO page publishes (`ClockId::REAL`: the monotonic clock plus the offset
-//! a time source, NTP, set; no trap). Until a source has set it the offset is
-//! zero and the clock reads 1970 plus the uptime, which a certificate check
-//! (rustls reads `SystemTime::now`) rightly finds before the certificate's
-//! validity: a program that verifies certificates waits for the sync first.
+//! `Instant` is the monotonic vDSO clock. `SystemTime` is the real-time clock the vDSO page publishes (`ClockId::REAL`: the monotonic clock plus the offset a time source, NTP, set; no trap).
+//! Until a source has set it the offset is zero and the clock reads 1970 plus the uptime, which a certificate check (rustls reads `SystemTime::now`) rightly finds before the certificate's validity: a program that verifies certificates waits for the sync first.
 
 use crate::time::Duration;
 

@@ -85,7 +85,7 @@ const SHORTCUT_SHIFT: u32 = 10;
 /// Shortcut bits 10..14 are bank 1 lines 7, 9, 10, 18, 19. Bits 15..20 are bank 2 lines 21..25 and 30.
 const SHORTCUTS: [u32; 11] = [7, 9, 10, 18, 19, 21, 22, 23, 24, 25, 30];
 
-/// ARM-block line, then a shortcut, then bank 1, then bank 2.
+/// Among lines pending together: a basic ARM line, then a shortcut, then bank 1, then bank 2.
 pub const fn next_armctrl_line(basic: u32, pending1: u32, pending2: u32) -> Option<u32> {
     let valid = basic & (BASIC_ARM | BASIC_BANK1 | BASIC_BANK2 | SHORTCUT1 | SHORTCUT2);
     if valid == 0 {
@@ -111,7 +111,7 @@ pub const fn next_armctrl_line(basic: u32, pending1: u32, pending2: u32) -> Opti
     None
 }
 
-/// Mailbox SGI, then a local timer or the PMU, then the armctrl cascade. An IPI before the tick.
+/// A mailbox SGI wins, then a local timer or the PMU, then the armctrl cascade. IPIs come before the tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Sgi(u32),

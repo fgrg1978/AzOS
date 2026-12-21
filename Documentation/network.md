@@ -169,7 +169,17 @@ A packet is accepted for local delivery when its destination is the
 interface's unicast address, the limited broadcast, the subnet's directed
 broadcast, a multicast group the host has joined (checked at the IP level,
 not left to the NIC), or any address while the host is unconfigured (so a
-DHCP client can hear its server).
+DHCP client can hear its server). TCP is unicast only: a segment to a
+broadcast or multicast destination is dropped (RFC 1122 section 4.2.3.10).
+
+A frame from the wire is dropped when its source address cannot be a peer
+(RFC 1122 section 3.2.1.3): loopback, multicast, class E, the limited or the
+subnet broadcast, an address of one of our interfaces, or `0.0.0.0` (except UDP
+to port 67, the DHCP server's, and IGMP, whose proxy queries a snooping switch
+sends from `0.0.0.0`, RFC 4541 section 2.1.1). An IPv6 source of `::1` is dropped too.
+`ip::handle_wire` makes the check, not `ip::handle`, because loopback delivery
+re-enters `ip::handle` with our own address as source. `ip::martian_drops`
+counts the drops.
 
 ARP keeps one cache per interface, so an answer on one link says nothing
 about another and a flood on one cannot evict another link's gateway. When a
@@ -251,7 +261,8 @@ The TCP implementation (`TCP_MAX_CONNS` connections, Kconfig-sized per
 profile) provides:
 
 - initial sequence numbers (RFC 6528): HMAC-SHA256 of the 4-tuple under a
-  256-bit secret drawn from the entropy pool, plus the clock;
+  256-bit kernel generator draw, plus the clock. A weak boot key is replaced
+  on the first handshake after seeding. SYN cookies require a seeded key;
 - a send queue that holds every unacknowledged byte once, several segments in
   flight, retransmission with RFC 6298 timers;
 - congestion control (RFC 5681) with NewReno recovery (RFC 6582), or
@@ -320,29 +331,54 @@ Operations on the handle (`SYS_INVOKE` with the handle and an op from
 | `NODE_CONNECT` | `WRITE` | Connect; for TCP waits for the handshake, sleeping between polls |
 | `NODE_SEND` | `WRITE` | Send on a connected socket |
 | `NODE_SENDTO` | `WRITE` | Send to an explicit address (unconnected UDP); address 0 means the connected peer |
-| `NODE_RECV` | `READ` | Receive without blocking (0: nothing yet); a TCP stream that ended answers `-EEOF` |
+| `NODE_RECV` | `READ` | Receive without blocking (0: nothing yet); a TCP stream that ended answers `Eof` |
 | `NODE_RECVFROM` | `READ` | Receive and report the sender's address |
 | `NODE_MCAST_JOIN` | `WRITE` | Join an IPv4 group on a UDP socket |
 | `NODE_MCAST_LEAVE` | a live handle | Leave a group; containment does not keep a group joined |
 | `NODE_LISTEN` | `WRITE` | Listen on the TCP port `NODE_BIND` gave the socket; -1 for no port, a port taken or no connection slot |
-| `NODE_ACCEPT` | `READ` | Take one established connection without blocking (`-EAGAIN`: none waiting) as a new `ty::SOCKET` handle with `READ \| WRITE \| DUP \| TRANSFER`, owned by the caller; `-EMFILE` (connection closed) when the capability table is full |
+| `NODE_ACCEPT` | `READ` | Take one established connection without blocking (`Again`: none waiting) as a new `ty::SOCKET` handle with `READ \| WRITE \| DUP \| TRANSFER`, owned by the caller; `TableFull` (connection closed) when the capability table is full |
 
 Choosing where a socket talks to counts as a write. While degraded-mode
 containment is armed, the operations that need `WRITE`, and `NODE_ACCEPT`,
-answer `-EAGAIN`.
+answer `Again`.
 
 A capability refusal of a typed call (anything but containment) is recorded
-as a capability denial (`Rule::CapDenial`), and the errno distinguishes a
-stale handle (`ECAPSTALE`), a handle of the wrong kind (`ECAPKIND`) and missing
-rights (`ECAPPERMS`). An owner-stamp refusal (below) answers a bare -1 and is
+as a capability denial (`Rule::CapDenial`), and the status distinguishes a
+stale handle (`CapStale`), a handle of the wrong kind (`CapKind`) and missing
+rights (`CapPerms`). An owner-stamp refusal (below) answers a bare -1 and is
 not recorded on the typed call path; the io_ring path records it.
 
 A `connect`, and an unconnected `sendto` each time its destination changes,
 asks the effect gate (`KIND_NET_EGRESS`, the Domain's `egress` envelope row;
 see [effects.md](effects.md#storage-and-network-envelopes)) before a socket
-talks to a destination off the node; a refusal answers `-EACCES`. Loopback,
+talks to a destination off the node; a refusal answers `Denied`. Loopback,
 the node's own addresses and kernel-owned sockets are not asked about, and
 with no gate installed every destination is admitted.
+
+IPv4 delivers local packets inside the send call. Replies generated during
+delivery enter a bounded queue, each tagged with the CPU whose delivery made
+it. The stack drains that CPU's replies after the handler returns, and never
+another CPU's. The CPUs share the queue capacity, so one CPU can fill it
+and cause another CPU's reply to be dropped. Exhausting the drain budget
+drops only the remaining replies from the draining CPU. TCP replies from
+the local destination address, using the primary address for broadcasts.
+When the handshake with a local listener finishes in the call, `OP_NET_CONNECT` completes in the
+same ring pass. A local TCP reset can also complete the request in that pass.
+
+A connect claims its socket before the SYN leaves, and the connection is
+handed to the socket only while that claim still holds it: a close, or a new
+socket on the same index, in the meantime gives the connection up. A parked
+`OP_NET_CONNECT` carries the attempt its start answered; its looks and its
+deadline act on that attempt only, never on a later connect of the same
+socket. TCP timer retries (SYN, FIN, window and keep-alive probes,
+retransmissions) are recorded under the connection-table lock before the
+segment leaves, and only while the slot still holds the same connection in
+the same state.
+
+A datagram `connect` claims its socket the same way before it draws an
+ephemeral port: if the socket is closed or made again while the port is being
+bound, the port is released and the new socket gets neither it nor the peer.
+A second `connect` on a socket whose connect is running fails.
 
 Two checks apply, and both are load-bearing:
 
@@ -478,9 +514,11 @@ accepted packet is tracked by its 5-tuple (whole addresses and the family, so
 an IPv4 and an IPv6 flow never share an entry), and once the peer has answered,
 packets of the flow pass in both directions whatever the rules say. The flow
 table has `CT_SLOTS` entries (Kconfig `FIREWALL_CONNTRACK_MAX`, rounded to
-sets of four ways), is hashed with a boot-time key (entropy-pool bytes, or the
-clock when no seeded source exists) so the set index is not in an attacker's
-hands, and never grows. A new flow evicts an expired entry, then the oldest
+sets of four ways) and never grows. It hashes each flow with a key drawn from
+the kernel generator at load. A key drawn before the pool is seeded is
+provisional: the first packet judged after seeding draws a seeded key and moves
+the live flows to their new sets (a flow with no room there is forgotten); the
+key then holds until the next load. A new flow evicts an expired entry, then the oldest
 one nobody has answered or that is closing, so a flood of SYNs cannot push out
 an established flow; a flow whose set holds only live answered flows is
 dropped rather than started untracked. A FIN or RST starts a flow's end but
@@ -520,8 +558,9 @@ both legs, and the translation is the last step before the packet is queued.
 The table has `NAT_SLOTS` mappings (Kconfig `NAT_TABLE_MAX`), four-way
 set-associative, never grown. The translated port is chosen congruent to the
 mapping's set, so one table is indexed from both directions: the outbound
-lookup hashes the 5-tuple (boot-entropy seed) to a set, the inbound lookup
-takes the set from the port. A flow whose set is full of live answered
+lookup hashes the 5-tuple (a key drawn once the entropy pool is seeded) to a
+set, the inbound lookup takes the set from the port. Until the pool is seeded
+no mapping is opened (`Refused::Unseeded`). A flow whose set is full of live answered
 mappings is refused (`Refused::TableFull`); a new flow evicts an expired
 mapping, then the oldest unanswered or closing one. Timeouts are per protocol
 (`NAT_UDP_TIMEOUT_S`, `NAT_TCP_TIMEOUT_S`, `NAT_TCP_TRANSIENT_S`,
@@ -591,7 +630,7 @@ shape (Kconfig `NET_NIC_QUEUES`):
   service runs on, and the interface the route to the link peer (the companion the
   behaviour engine dials, CONFIG.INI `behavior_server_ip`, which carries the
   e-stop) leaves by. The attach is then
-  refused with `-EPERM` and recorded (`Rule::NicQueue`). These checks run at
+  refused (`Refused`) and recorded (`Rule::NicQueue`). These checks run at
   the attach, not at the seed: a NIC can come and go, and a route can change.
 - **The e-stop ingress (Kconfig `ESTOP_INGRESS_ETH`).** Its AZES frames
   (EtherType 0x88B5) are taken in the stack's receive pass, which a taken
@@ -602,6 +641,41 @@ shape (Kconfig `NET_NIC_QUEUES`):
   `ESTOP_INGRESS_UDP` through an interface the stack keeps. The tap also runs after the packet sockets, so a
   ring-3 packet socket sees AZES frames (their tags, the boot id, the
   challenge): nothing in them is a secret, and none of it forges a frame.
+- **The e-stop ingress over UDP (Kconfig `ESTOP_INGRESS_UDP`).** A datagram to
+  `ESTOP_INGRESS_UDP_PORT` goes to the ingress after the IP header, fragment and
+  UDP checksum checks and the packet filter, and before the socket table. The
+  port is the ingress's alone: `bind` to it is refused (as when the port is taken),
+  the resolver never draws it as a source port, and a build whose TCP ephemeral
+  or NAT range holds it does not compile. IP fragments are dropped, not reassembled.
+  A filter rule that drops the port takes the remote stop away; the refusal is counted
+  and recorded like any other. UDP is routable: any sender that reaches the
+  port can send frames, not only a station on the same segment. A frame costs
+  one tag check from a budget per receive pass, and the budget is shared by
+  all senders; the device tag, boot id and challenge a frame needs to reach
+  the tag check are sent in the clear by the robot's status frames. A sender that exhausts it makes the ingress drop the
+  heartbeats, the dead-man fires and the robot stops. That is a stop, never a
+  release: a release needs the operator's signed warrant.
+- **The network transports of the e-stop are best effort.** The receive pass that
+  carries AZES frames, over Ethernet or UDP, is the net-poll task: a fair-class task
+  that shares its hart, drains the NIC ring in order and runs behind any task of a
+  higher class. The time from the wire to the latch is not bounded, and no lane measures it.
+  The bound of a stop that depends on the network is the dead-man
+  (`ESTOP_DEADMAN_LATCH`, the default with a transport): a starved or
+  flooded receive pass is silence, and silence latches the stop. The dead-man
+  arms only after the first heartbeat that answers a current challenge, fires
+  once on silence and stays disarmed until the next such heartbeat. Silence
+  from boot, before any heartbeat, is not a stop on this path: the remote stop
+  of a robot that has never heard its operator rests on the physical e-stop
+  input and on `STOP` frames, not on the dead-man.
+- **A real-time task may hold sockets; a wait on one is not guaranteed.** Opening and using a
+  socket is allowed in every class: create, bind, send, receive, accept, multicast, the
+  `io_ring` net ops and `QUEUE_NICQ_ATTACH` / `QUEUE_NICQ_KICK`. The network is served by
+  net-poll at fair class, so a task that waits on it (a TCP connect, a send that waits for an
+  ARP answer) is served at that class, which no reservation can promise. When a task that holds
+  a reservation or a declared budget waits, the first wait of the call leaves one `cap-denial`
+  record of the task (reason 8, under the task's denial bound); the wait goes ahead. A real-time
+  task with no reservation or budget leaves none. Lending the caller's class through the stack
+  is a later layer.
 - **The attachment ends** with `QUEUE_NICQ_DETACH`, the owner's exit, or a
   ring's region going away, and the queue goes back to the stack.
 - **Who uses it.** The PTP daemon (`PTPD.ELF`, Kconfig `PTPD_NIC_QUEUE`):
@@ -619,6 +693,7 @@ Source: `userspace/lib/tls`, `userspace/lib/quic`, `userspace/lib/tls-probe`,
 Neither protocol is in the kernel. Both are `std` libraries over the std
 port's sockets (`std::net`), built on rustls with the `rustls-rustcrypto`
 provider (no aws-lc-rs, no ring).
+`azos_tls::provider()`, which QUIC also uses, keeps only X25519 key exchange and Ed25519 signatures and loads only Ed25519 keys, so `pkgd` reaches only pinned servers holding Ed25519 keys and never a server with a public-CA web certificate, because public CAs do not issue Ed25519 web certificates.
 
 **`azos_tls`** (`userspace/lib/tls`):
 
@@ -696,9 +771,11 @@ that:
 
 The transaction id and the source port (a fresh port per query from
 1024..=65535, never the mDNS port, the SNTP client port or a bound port) are
-drawn from the entropy pool when it is seeded, otherwise from mixed runtime
-counters, which resist blind guessing less well; the other checks carry the
-weight in that case.
+drawn independently from the kernel generator. With
+`ENTROPY_UNSEEDED_FAIL_CLOSED` (the robot default), an unseeded boot keeps
+network interfaces and services down. Other presets keep the network up, but the
+resolver sends no query (and resolves nothing) until the pool is seeded; the
+SNTP client likewise sends no request and asks again at its next retry.
 
 Ring 3 reaches the resolver through the kernel-hosted `Net` interface
 (`azos_devif::net`, `endpoint = "net"`): `resolve` takes a name of up to 48

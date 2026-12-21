@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The per-VM loop on recorded MMIO traps: a guest's driver is replayed as
-//! the stream of traps the monitor would post, through the trap ring and the
-//! completion ring, and the machine answers.
+//! Replay a guest's MMIO traps through the rings and check what the machine answers.
 
 use crate::blk::Blk;
 use crate::console::Console;
@@ -16,8 +14,7 @@ type M = Machine<MemStore, TestLink, TestTerm>;
 
 const MAC: [u8; 6] = [0x02, 0x41, 0x7A, 0x4F, 0x53, 0x01];
 
-/// The row: console, then disk, then NIC, in `Vm::config`'s backends word
-/// (4 bits each; 3 console, 1 blk, 2 net).
+/// Backends word, 4 bits each: console 3, blk 1, net 2.
 const ROW: u64 = 3 | 1 << 4 | 2 << 8;
 
 fn machine(count: usize) -> M {
@@ -33,7 +30,7 @@ fn machine_of(row: u64, count: usize) -> M {
     )
 }
 
-/// The monitor's end of the two rings, over a page shared with vmmd's.
+/// The monitor's end of the two rings, over one shared page.
 struct Monitor {
     page: Vec<u64>,
     seq: u32,
@@ -63,7 +60,6 @@ impl Monitor {
         self.bytes()[off..off + 4].copy_from_slice(&v.to_le_bytes());
     }
 
-    /// Post a trap; its sequence number.
     fn post(&mut self, mut t: Trap) -> u32 {
         t.seq = self.seq;
         self.seq += 1;
@@ -76,7 +72,6 @@ impl Monitor {
         t.seq
     }
 
-    /// Take every completion posted.
     fn completions(&mut self) -> Vec<Completion> {
         let mut out = vec![];
         let tail = self.u32_at(12);
@@ -101,7 +96,7 @@ impl Monitor {
     }
 }
 
-/// Serve what is posted; the completions and the lines raised.
+/// Completions and the lines raised for what is posted.
 fn run(mon: &mut Monitor, m: &mut M, ram: &mut Ram) -> (Vec<Completion>, u16) {
     let mut rings = mon.rings();
     let raised = m.serve(&mut rings, ram).raised;
@@ -129,7 +124,6 @@ fn every_window_answers_its_own_device_id() {
         assert_eq!(ch.iter().map(|c| c.status).collect::<Vec<_>>(), vec![cpl::OK; 3]);
         assert_eq!(ch.iter().map(|c| c.data).collect::<Vec<_>>(), vec![0x7472_6976, 2, want_id], "window {i}");
     }
-    // The answers carry the sequence numbers of their traps, in order.
     assert!(c.iter().enumerate().all(|(i, c)| c.seq == i as u32));
 }
 
@@ -148,7 +142,7 @@ fn windows_are_what_the_vm_is_asked_for() {
 
 #[test]
 fn the_row_decides_which_kind_sits_at_which_window() {
-    // Disk first, then a backend vmmd has no model for (rng), then the NIC.
+    // Disk, then rng (no model), then the NIC.
     let mut m = machine_of(1 | 4 << 4 | 2 << 8, 3);
     let w: Vec<_> = m.windows().map(|w| w.2).collect();
     assert_eq!(w, vec![0, 2], "no window for the device without a model");
@@ -170,7 +164,6 @@ fn the_vcpus_answered_are_told_to_the_loop_so_it_can_kick_them() {
     }
     let served = m.serve(&mut mon.rings(), &mut ram);
     assert_eq!(served.answered, 1 | 1 << 2 | 1 << 63, "a vCPU past 64 is not named (its thread looks on its own)");
-    // Nothing posted, nobody answered.
     assert_eq!(m.serve(&mut mon.rings(), &mut ram).answered, 0);
 }
 
@@ -208,9 +201,7 @@ fn an_access_size_the_bus_does_not_decode_is_refused() {
     assert!(c.iter().all(|c| c.status == cpl::BAD_ACCESS), "{c:?}");
 }
 
-/// A recorded guest boot of the console device, from the probe to the first
-/// line of output, as traps. The queues are in guest RAM, written by the
-/// guest without trapping; the register traffic is what the monitor sees.
+/// Probe through the first output line, as traps. Queue contents are written into guest RAM, not trapped.
 fn console_boot(mon: &mut Monitor, ram: &mut Ram, b: u64) -> (u32, u32, u32) {
     let (rx, mut tx) = (Queue::new(0, 8), Queue::new(1, 8));
     let msg = ram.put(b"hello from the guest\n");
@@ -253,7 +244,6 @@ fn a_recorded_console_boot_prints_the_guests_line() {
     assert_eq!(raised, 1, "the console's line went up once");
 }
 
-/// The line is raised on the way up, not on every access while it is high.
 #[test]
 fn a_line_is_raised_once_until_the_guest_acknowledges_it() {
     let (mut mon, mut m, mut ram) = (Monitor::new(), machine(3), Ram::new());
@@ -261,10 +251,9 @@ fn a_line_is_raised_once_until_the_guest_acknowledges_it() {
     console_boot(&mut mon, &mut ram, b);
     let (_, raised) = run(&mut mon, &mut m, &mut ram);
     assert_eq!(raised, 1);
-    // The guest queues more output behind the same transmit queue.
     let tx = Queue::new(1, 8);
     let mut tx = tx;
-    // Resume where the boot left the ring: one entry consumed.
+    // The boot already consumed one entry of this ring.
     tx.skip(1);
     for (n, ack, want) in [(1, false, 1), (2, true, 0), (3, false, 1)] {
         let msg = ram.put(format!("line {n}\n").as_bytes());
@@ -287,7 +276,6 @@ fn host_side_events_raise_their_devices_line() {
     let (b0, b2) = (window_base(0), window_base(2));
     console_boot(&mut mon, &mut ram, b0);
     run(&mut mon, &mut m, &mut ram);
-    // The net device up, with one receive buffer offered.
     let (mut rx, tx) = (Queue::new(4, 8), Queue::new(5, 8));
     let buf = ram.put(&[0u8; 2048]);
     rx.post(&mut ram, &[(buf, 2048, true)]);
@@ -307,19 +295,16 @@ fn host_side_events_raise_their_devices_line() {
     let (_, raised) = run(&mut mon, &mut m, &mut ram);
     assert_eq!(raised, 0, "bring-up raises nothing");
 
-    // A frame arrives for the guest.
     let f: Vec<u8> = [&MAC[..], &[2, 0, 0, 0, 0, 9, 8, 0], &[0u8; 40]].concat();
     m.net.as_mut().unwrap().dev.link.inbox.push_back(f.clone());
     assert_eq!(m.poll(&mut ram), 1 << 2, "only the net line");
     assert_eq!(ram.get(buf + 12, f.len()), f);
-    // Nothing more to say: no second raise.
     assert_eq!(m.poll(&mut ram), 0);
 }
 
 #[test]
 fn a_device_gone_bad_does_not_take_the_others_down() {
     let (mut mon, mut m, mut ram) = (Monitor::new(), machine(3), Ram::new());
-    // The disk's guest driver publishes garbage.
     let b = window_base(1);
     let mut q = Queue::new(2, 8);
     mon.store(b + r::STATUS, ACK | DRIVER);
@@ -339,7 +324,6 @@ fn a_device_gone_bad_does_not_take_the_others_down() {
     assert_ne!(c[st as usize].data as u32 & status::NEEDS_RESET, 0);
     assert_eq!(raised, 1 << 1, "the disk's own line");
     assert_eq!(m.blk.as_ref().unwrap().dev.errors, 0);
-    // The console next door still boots and prints.
     console_boot(&mut mon, &mut ram, window_base(0));
     let (_, raised) = run(&mut mon, &mut m, &mut ram);
     assert_eq!(raised, 1);

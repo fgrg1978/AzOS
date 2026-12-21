@@ -1,46 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Relocatable-object loader: an ELF64 `ET_REL` object (sections, a symbol
-//! table and `RELA` relocation tables, nothing linked) turned into code and
-//! data a host can run, in three pure steps:
-//!
-//! 1. [`Module::parse`] checks the header (ELF64, little-endian, `ET_REL`,
-//!    riscv64, aarch64 or x86_64) and every section header against the file
-//!    length.
-//! 2. [`Module::layout`] places every allocated section in one of two
-//!    regions: **text** (`SHF_EXECINSTR`) and **data** (everything else,
-//!    `.rodata` included). The host maps the two regions separately: data
-//!    stays read-write and never executable; text is read-write only until
-//!    the kernel flips it to read-execute (`DOMAIN_MODULE_MAP_X`), never both.
-//!    `.rodata` goes with data, not text: a constant pool that is executable
-//!    is a gadget source, a writable one is merely writable.
-//!    [`Window`] chooses where the two regions go: page-disjoint, inside
-//!    the host's module window.
-//! 3. [`Module::load`] copies the bytes, resolves each undefined symbol
-//!    through the caller's table and applies the relocations.
-//!
-//! **Hooks.** An object format built on this one names its own sections
-//! with a [`Policy`] ([`Module::parse_with`]: sections it reads and never
-//! places, prefixes it refuses), and may transform the copied text before
-//! any symbol is resolved ([`Module::load_with`]). Both are static: a
-//! `&'static` table and a generic closure, no table of function pointers.
-//!
-//! **Scope by construction.** Objects are compiled with
-//! `-mcmodel=medany -mno-relax` (riscv64), the small code model with
-//! `-mgeneral-regs-only` (aarch64) or `-mcmodel=small`/`kernel` with
-//! `-mno-red-zone -mgeneral-regs-only` (x86_64), `-fno-pic -fno-common`. That rules out a
-//! GOT, a PLT, TLS, IFUNC and the dynamic-linking types; the loader refuses
-//! each of them by name instead of mis-applying it. A branch that does not
-//! reach its target (the region was placed too far from the host's text)
-//! is refused, never truncated.
-//!
-//! **What the loader does not decide.** Whether these bytes may run at all is
-//! the kernel's call (`DOMAIN_MODULE_VERIFY`), before any of this runs.
-//!
-//! The crate allocates nothing and holds no state: every buffer is the
-//! caller's, and every function is deterministic, so the host tests
-//! (`tests/host/azmod-tests`, `tests/host/lx-loader-tests`) exercise exactly
-//! the code the hosts run.
+//! ELF64 `ET_REL` loader for riscv64, aarch64 and x86_64.
+//! `SHF_EXECINSTR` is text. Everything else, `.rodata` included, is data: an executable constant pool is a gadget source.
+//! Data stays read-write and never executable. Text is read-write only until `DOMAIN_MODULE_MAP_X`, never both.
+//! [`Window`] places the two regions on separate pages, inside the host's module window.
+//! [`Policy`] names sections the loader reads and never places, and prefixes it refuses.
+//! [`Module::load_with`] may rewrite the copied text before any symbol is resolved.
+//! The policy is a `&'static` table and the rewrite is a generic closure, not a table of function pointers.
+//! Objects are compiled `-mcmodel=medany -mno-relax` (riscv64), the small code model with `-mgeneral-regs-only` (aarch64), or `-mcmodel=small`/`kernel` with `-mno-red-zone -mgeneral-regs-only` (x86_64), and `-fno-pic -fno-common`.
+//! GOT, PLT, TLS, IFUNC and the dynamic-linking types are refused by name. A branch that does not reach is refused, never truncated.
+//! `DOMAIN_MODULE_VERIFY` decides whether the bytes may run, before any of this.
 
 #![no_std]
 #![deny(missing_docs)]
@@ -53,10 +22,8 @@ mod x86_64;
 
 pub use window::{Placement, Window, WindowError};
 
-/// The level of this crate's public surface (tools/lint/api/relobj.tsv).
+/// Public API level.
 pub const API_LEVEL: u16 = 1;
-
-// ── ELF constants (System V gABI, and the three psABIs) ─────────────────────
 
 const ET_REL: u16 = 1;
 /// `e_machine` of RISC-V.
@@ -98,13 +65,10 @@ const SHDR_LEN: usize = 64;
 const SYM_LEN: usize = 24;
 const RELA_LEN: usize = 24;
 
-/// The largest section alignment accepted. A module asks for page alignment
-/// at most; anything larger is a malformed or hostile header, and honouring
-/// it would let one section push the layout past any sane region.
+/// Largest section alignment accepted. A bigger value is a bad or hostile header: honouring it would let one section push the layout out of any bounded region.
 pub const MAX_SECTION_ALIGN: u64 = 4096;
 
-/// The section names an object format reserves beyond the ELF rules. A
-/// `&'static` table, so classifying a section stays a few slice compares.
+/// Section names an object format reserves beyond the ELF rules. A `&'static` table, not function pointers.
 #[derive(Debug)]
 pub struct Policy {
     /// Allocated sections the caller reads and the layout never places.
@@ -124,10 +88,7 @@ impl Policy {
     }
 }
 
-// ── Errors ──────────────────────────────────────────────────────────────────
-
-/// Why a module was refused. Every variant names what the caller would need
-/// to report it; none is ever recovered from by guessing.
+/// Why a module was refused. Each variant carries what a caller reports. None of them is fixed by guessing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error<'a> {
     /// Not an ELF64 little-endian file, or the header is cut short.
@@ -138,40 +99,29 @@ pub enum Error<'a> {
     WrongMachine(u16),
     /// A header, table or string lies outside the file.
     Truncated,
-    /// A section header's values are inconsistent (bad entry size, bad link,
-    /// alignment not a power of two or above [`MAX_SECTION_ALIGN`]).
+    /// A section header's values are inconsistent (bad entry size, bad link, alignment not a power of two or above [`MAX_SECTION_ALIGN`]).
     BadSection(usize),
     /// No `SHT_SYMTAB` section, or more than one.
     NoSymtab,
-    /// A section kind the loader refuses: TLS, `SHT_REL` on an allocated
-    /// section, a name its [`Policy`] refuses, or a section a text pass
-    /// ([`Module::load_with`]) cannot handle.
+    /// TLS, `SHT_REL` on an allocated section, a name [`Policy`] refuses, or a section the text pass ([`Module::load_with`]) cannot handle.
     RefusedSection(&'a [u8]),
-    /// An instruction a text pass ([`Module::load_with`]) refuses:
-    /// `(text section name, offset in it, encoding)`.
+    /// An instruction a text pass ([`Module::load_with`]) refuses: `(text section name, offset in it, encoding)`.
     Privileged(&'a [u8], u64, u32),
-    /// A symbol kind the loader refuses (`STT_TLS`, `STT_GNU_IFUNC`,
-    /// `SHN_COMMON`): the object was not built with the flags above.
+    /// `STT_TLS`, `STT_GNU_IFUNC` or `SHN_COMMON`. The object was not built with the flags this loader accepts.
     RefusedSymbol(&'a [u8]),
     /// An undefined symbol the caller's table does not provide.
     Unresolved(&'a [u8]),
-    /// A relocation type outside the supported subset, on an allocated
-    /// section. `(type, target section index)`.
+    /// A relocation type outside the supported subset, on an allocated section. `(type, target section index)`.
     UnsupportedReloc(u32, usize),
-    /// A relocation's result does not fit its field (a branch out of reach,
-    /// a misaligned target, a 32-bit field overflowing). `(type, offset)`.
+    /// The result does not fit the field (a branch out of reach, a misaligned target, a 32-bit field overflowing). `(type, offset)`.
     Overflow(u32, u64),
     /// A relocation writes outside its section.
     RelocOutOfBounds(u32, u64),
-    /// A `PCREL_LO12` relocation whose paired `PCREL_HI20` is not in the
-    /// same table at the address its symbol names.
+    /// A `PCREL_LO12` whose paired `PCREL_HI20` is not in the same table at the address its symbol names.
     MissingHi20(u64),
-    /// The caller's text or data buffer is smaller than [`Layout`] asked for,
-    /// or a base address is not aligned to the region's alignment.
+    /// The caller's text or data buffer is smaller than [`Layout`], or a base is not aligned to that region.
     RegionTooSmall,
 }
-
-// ── Little-endian readers (bounds-checked) ──────────────────────────────────
 
 fn rd_u16(b: &[u8], off: usize) -> Option<u16> {
     let s = b.get(off..off.checked_add(2)?)?;
@@ -280,27 +230,18 @@ pub struct Module<'a> {
     shnum: usize,
     shstr: Section,
     symtab_index: usize,
-    /// Which of the first 128 sections are placed in text / in data,
-    /// classified once at parse time; `placement` is called for every
-    /// relocation and used to re-classify every section each time (name
-    /// lookups included), which made relocation quadratic in the section
-    /// count. `classified` is false when a module has more than 128
-    /// sections or one the loader refuses: then the original walk runs and
-    /// reports the refusal as before.
+    /// Text bits for the first 128 sections (`data_mask` is the data side). Left unclassified past 128 sections, or when a section is refused, so the walk still reports that refusal.
     text_mask: u128,
     data_mask: u128,
     classified: bool,
-    /// Offset of each classified section in its region (valid where a mask
-    /// bit is set).
+    /// Offset of each classified section in its region. Valid where a mask bit is set.
     offsets: [u32; 128],
-    /// The symbol table and its string table, decoded once: every symbol
-    /// lookup (one or two per relocation) used to re-read both headers.
+    /// Symbol-table header, decoded once at parse.
     symtab_sec: Section,
     strtab_sec: Section,
     policy: &'static Policy,
 }
 
-/// A decoded symbol.
 #[derive(Debug, Clone, Copy)]
 struct Sym {
     name: u32,
@@ -309,7 +250,7 @@ struct Sym {
     value: u64,
 }
 
-/// A symbol table entry, for a caller's own pass over the object.
+/// A symbol-table entry, for a caller walking the object on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Symbol<'a> {
     /// Its name.
@@ -323,9 +264,7 @@ pub struct Symbol<'a> {
 }
 
 impl<'a> Module<'a> {
-    /// Parse and validate `obj` as plain ELF ([`Policy::ELF`]). With
-    /// `expect = Some(isa)`, an object built for another ISA is refused here
-    /// rather than at its first relocation.
+    /// Parse `obj` as plain ELF ([`Policy::ELF`]). With `expect = Some(isa)`, a different machine is refused here, before the first relocation.
     pub fn parse(obj: &'a [u8], expect: Option<Isa>) -> Result<Self, Error<'a>> {
         Self::parse_with(obj, expect, &Policy::ELF)
     }
@@ -350,8 +289,7 @@ impl<'a> Module<'a> {
         let shentsize = rd_u16(obj, 58).ok_or(Error::Truncated)? as usize;
         let shnum = rd_u16(obj, 60).ok_or(Error::Truncated)? as usize;
         let shstrndx = rd_u16(obj, 62).ok_or(Error::Truncated)? as usize;
-        // Extended numbering (shnum == 0 or shstrndx == SHN_XINDEX) only
-        // appears past 65 279 sections; no module has that many.
+        // Extended numbering (`shnum == 0` or `shstrndx == SHN_XINDEX`) only appears past 65 279 sections. No module here is that large.
         if shentsize != SHDR_LEN || shnum == 0 || shstrndx >= shnum || shstrndx == SHN_XINDEX as usize {
             return Err(Error::BadSection(0));
         }
@@ -375,8 +313,7 @@ impl<'a> Module<'a> {
             strtab_sec: Section { name_off: 0, kind: 0, flags: 0, offset: 0, size: 0, link: 0, info: 0, align: 0, entsize: 0 },
             policy,
         };
-        // Every section's bytes (except NOBITS) must lie inside the file, and
-        // its alignment must be sane, before anything trusts an offset.
+        // Bounds and alignment, before any offset is trusted.
         let mut symtabs = 0usize;
         for i in 0..shnum {
             let s = m.section(i)?;
@@ -409,8 +346,7 @@ impl<'a> Module<'a> {
         m.shstr = m.section(shstrndx)?;
         m.symtab_sec = m.section(m.symtab_index)?;
         m.strtab_sec = m.section(m.symtab_sec.link as usize)?;
-        // Second pass now that the symbol table is known: every RELA must
-        // name it (the first pass only checked the link is in range).
+        // Every RELA must name the symbol table. The first pass only checked that the link was in range.
         for i in 0..shnum {
             let s = m.section(i)?;
             if s.kind == SHT_RELA && s.link as usize != m.symtab_index {
@@ -478,7 +414,6 @@ impl<'a> Module<'a> {
         })
     }
 
-    /// A NUL-terminated string at `off` in the string-table section `strtab`.
     fn str_at(&self, strtab: &Section, off: u32) -> Result<&'a [u8], Error<'a>> {
         let start = strtab.offset.checked_add(off as u64).ok_or(Error::Truncated)? as usize;
         let end = (strtab.offset + strtab.size) as usize;
@@ -541,9 +476,7 @@ impl<'a> Module<'a> {
         Ok(Symbol { name: self.sym_name(&s)?, info: s.info, shndx: s.shndx, value: s.value })
     }
 
-    /// Calls `f(name)` for every undefined, non-local symbol: the module's
-    /// imports, which the host's export table must provide. The count is
-    /// the "undefined symbols" figure tracked per module.
+    /// Hand `f` each undefined, non-local symbol. Those are the imports the host must provide.
     pub fn for_each_import(&self, mut f: impl FnMut(&'a [u8])) -> Result<usize, Error<'a>> {
         let mut n = 0;
         for i in 1..self.symbol_count() {
@@ -556,9 +489,7 @@ impl<'a> Module<'a> {
         Ok(n)
     }
 
-    /// Whether section `i` is placed, and in which region; `Ok(None)` for a
-    /// section that is not loaded. Refuses the section kinds the loader does
-    /// not support.
+    /// Where section `i` is placed, or `Ok(None)` if it is not loaded. Kinds this loader does not support are refused.
     fn placement_kind(&self, i: usize) -> Result<Option<Region>, Error<'a>> {
         let s = self.section(i)?;
         if i == 0 || s.flags & SHF_ALLOC == 0 {
@@ -568,23 +499,19 @@ impl<'a> Module<'a> {
         if s.flags & SHF_TLS != 0 || self.policy.refuses(name) {
             return Err(Error::RefusedSection(name));
         }
-        // Notes (`.note.gnu.build-id`) are metadata a toolchain may mark
-        // allocated; no code refers to them, so they are not placed.
+        // A toolchain may mark `.note.gnu.build-id` allocated. Nothing refers to it, so it stays unplaced.
         if self.policy.unplaced.contains(&name) || s.kind == SHT_NOTE {
             return Ok(None);
         }
         match s.kind {
             SHT_PROGBITS | SHT_NOBITS | SHT_INIT_ARRAY | SHT_FINI_ARRAY | SHT_PREINIT_ARRAY => {}
-            // Any other allocated kind (`SHT_REL`, notes the host cannot
-            // interpret as code or data) is refused, not silently dropped.
+            // Any other allocated kind, `SHT_REL` included, is refused. Dropping it would hide the section.
             _ => return Err(Error::RefusedSection(name)),
         }
         Ok(Some(if s.flags & SHF_EXECINSTR != 0 { Region::Text } else { Region::Data }))
     }
 
     /// Region and offset of section `i`, or `None` if it is not placed.
-    /// Recomputed by walking the sections in order: deterministic, no table
-    /// to allocate, and a module has a few dozen sections.
     pub fn placement(&self, i: usize) -> Result<Option<(Region, u64)>, Error<'a>> {
         if self.classified {
             if i >= self.shnum {
@@ -635,12 +562,8 @@ impl<'a> Module<'a> {
         Ok(l)
     }
 
-    /// Copy, resolve and relocate into `text` (at run-time address
-    /// `text_base`) and `data` (at `data_base`). Both buffers are zeroed
-    /// first, so `.bss` and padding are zero. `resolve(name)` returns the
-    /// run-time address of an import, or `None` (then the load fails with
-    /// [`Error::Unresolved`]: an unresolved import is a build-time error, never
-    /// a run-time stub the loader invents).
+    /// Copy, resolve and relocate into `text` at `text_base` and `data` at `data_base`. Both buffers are zeroed first, so `.bss` and padding are zero.
+    /// `resolve` returns an import's run-time address. `None` fails the load with [`Error::Unresolved`]: a missing import is a build error, and the loader invents no stub.
     pub fn load(
         &self,
         text: &mut [u8],
@@ -652,10 +575,8 @@ impl<'a> Module<'a> {
         self.load_with(text, text_base, data, data_base, resolve, |_, _| Ok(())).map(|(l, ())| l)
     }
 
-    /// [`Module::load`] with a pass over the text region right after the
-    /// copy, before any symbol is resolved or relocation applied: what
-    /// `pass` returns comes back with the loaded object, and its error
-    /// refuses the load.
+    /// [`Module::load`] with a pass over the copied text, before any symbol is resolved or any relocation is applied.
+    /// What `pass` returns comes back with the object. Its error refuses the load.
     pub fn load_with<R>(
         &self,
         text: &mut [u8],
@@ -671,10 +592,7 @@ impl<'a> Module<'a> {
         {
             return Err(Error::RegionTooSmall);
         }
-        // Each import is resolved once: relocations name the same few
-        // imports again and again, and the caller's lookup (an export table
-        // walk) is the expensive part. Keyed by the name's address, which is
-        // the same string-table entry for every reference to one symbol.
+        // One lookup per import. The caller's lookup is the slow part, keyed by the name's address: each symbol is one string-table entry.
         let mut cache = [(0usize, 0u64); 64];
         let mut cached = 0usize;
         let outer = resolve;
@@ -700,9 +618,7 @@ impl<'a> Module<'a> {
             dst[at as usize..at as usize + bytes.len()].copy_from_slice(bytes);
         }
         let passed = pass(self, text)?;
-        // Symbols are refused or resolved before any relocation is applied,
-        // so an object with one bad import changes no byte of the regions
-        // beyond the copy and the pass above.
+        // Refuse or resolve every symbol before a relocation is applied, so a bad import changes nothing beyond the copy and the pass.
         for i in 1..self.symbol_count() {
             let s = self.sym(i)?;
             let kind = s.info & 0xf;
@@ -717,8 +633,7 @@ impl<'a> Module<'a> {
         for ri in 0..self.shnum {
             let rs = self.section(ri)?;
             if rs.kind == SHT_REL {
-                // REL (implicit addend) is not what any of the psABIs emits for
-                // relocatable objects; refuse it on a placed target.
+                // The psABIs do not emit REL (implicit addend) for relocatable objects. Refuse it when the target is placed.
                 if self.placement(rs.info as usize)?.is_some() {
                     return Err(Error::RefusedSection(self.section_name(ri)?));
                 }
@@ -738,9 +653,7 @@ impl<'a> Module<'a> {
                 let addend = rd_u64(self.obj, o + 16).ok_or(Error::Truncated)? as i64;
                 let rtype = (r_info & 0xffff_ffff) as u32;
                 let Some((region, sec_at)) = placed else {
-                    // A table for a section that is not loaded (debug
-                    // info): nothing to apply, but a type that is only
-                    // legal in allocated sections is still checked.
+                    // Not loaded (debug info). Nothing to apply, but a type only legal on an allocated section is still checked.
                     self.check_unplaced_reloc(rtype, target)?;
                     continue;
                 };
@@ -773,8 +686,6 @@ impl<'a> Module<'a> {
         }
     }
 
-    /// Run-time value of symbol `idx`: an import's resolved address, a
-    /// placed section's address plus the symbol value, or an absolute.
     fn sym_value(&self, idx: usize, bases: &Bases, resolve: &mut dyn FnMut(&[u8]) -> Option<u64>) -> Result<u64, Error<'a>> {
         let s = self.sym(idx)?;
         if idx == 0 {
@@ -790,22 +701,19 @@ impl<'a> Module<'a> {
             n if n >= SHN_LORESERVE => Err(Error::RefusedSymbol(self.sym_name(&s)?)),
             n => match self.placement(n as usize)? {
                 Some((r, at)) => Ok(bases.of(r).wrapping_add(at).wrapping_add(s.value)),
-                // A symbol in a section that is not loaded (one its policy leaves out)
-                // has no run-time address.
+                // A section the policy does not load has no run-time address.
                 None => Err(Error::RefusedSymbol(self.sym_name(&s)?)),
             },
         }
     }
 
-    /// The section-relative value of symbol `idx` and its section, for the
-    /// riscv64 `PCREL_LO12` pairing (the symbol names the `auipc`).
+    /// `(st_shndx, st_value)`. On riscv64 `PCREL_LO12` the symbol names the `auipc`.
     fn sym_raw(&self, idx: usize) -> Result<(u16, u64), Error<'a>> {
         let s = self.sym(idx)?;
         Ok((s.shndx, s.value))
     }
 }
 
-/// Run-time bases of the two regions.
 #[derive(Debug, Clone, Copy)]
 struct Bases {
     text_base: u64,
@@ -818,8 +726,7 @@ impl Bases {
     }
 }
 
-/// What the ISA modules need from the loader to resolve a relocation that
-/// refers to another relocation (riscv64 `PCREL_LO12_*`).
+/// State for a relocation that names another one (riscv64 `PCREL_LO12_*`).
 struct RelocCtx<'m, 'a, 'r> {
     module: &'m Module<'a>,
     rela: &'m Section,
@@ -845,8 +752,7 @@ impl<'a> Loaded<'a> {
         self.bases.of(r)
     }
 
-    /// Run-time address of the defined, non-local symbol `name`
-    /// (a module's `init` entry point, for instance).
+    /// Run-time address of the defined, non-local symbol `name`.
     pub fn symbol(&self, name: &[u8]) -> Option<u64> {
         let m = &self.module;
         for i in 1..m.symbol_count() {
@@ -862,8 +768,6 @@ impl<'a> Loaded<'a> {
         None
     }
 }
-
-// ── Shared field helpers ────────────────────────────────────────────────────
 
 fn get32(buf: &[u8], at: usize, rtype: u32, off: u64) -> Result<u32, Error<'static>> {
     let s = buf.get(at..at + 4).ok_or(Error::RelocOutOfBounds(rtype, off))?;
@@ -892,14 +796,12 @@ fn put_n(buf: &mut [u8], at: usize, n: usize, v: u64, rtype: u32, off: u64) -> R
     Ok(())
 }
 
-/// Whether the signed value `v` fits in `bits` bits.
 fn fits_signed(v: i64, bits: u32) -> bool {
     let lim = 1i64 << (bits - 1);
     v >= -lim && v < lim
 }
 
-/// Instruction-field encoders, public so the host tests can check them
-/// against hand-assembled encodings independently of a whole module.
+/// Field encoders, public so a host test can check them against hand-assembled encodings without loading a module.
 pub mod encode {
     pub use crate::aarch64::encode as aarch64;
     pub use crate::riscv64::encode as riscv64;

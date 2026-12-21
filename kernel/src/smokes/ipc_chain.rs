@@ -1,49 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The deadline chain, every ISA. Kernel tasks make the descriptor-form calls
-//! through `syscall_dispatch_out`, the arm ring 3 reaches.
-//!
-//! * `ipc_chain_holds_a_nested_call_to_the_ceiling`: a client calls S1 with a
-//!   deadline, S1 calls S2 and S2 calls S3. Each server first asks its callee
-//!   for a deadline later than the one it was given: refused `Admission`, the
-//!   counter-offer kind says ceiling, the offered deadline is the client's, and
-//!   the receipt names a `call-admission` record with the numbers. Then it
-//!   calls with no deadline: the callee reads the client's deadline in the
-//!   descriptor it accepts, three hops down. Canary `canary=ipc-chain-canary`:
-//!   a nested call is not held to the ceiling, the inflated one is queued and
-//!   the test is `not ok`.
-//! * `ipc_late_answer_says_so`: a server that answers after the deadline of the
-//!   call gives its caller `MSG_LATE` and writes one `call-admission` record
-//!   (verdict Admit, kind ALT_LATE); an answer in time carries neither.
-//!   Canary `canary=ipc-late-canary`: no answer is late, `not ok`.
-//! * `ipc_call_budget_stops_the_donation_and_keeps_the_roots_budget`: a root
-//!   with a reservation of 8 ms in 40 ms calls a passive server (2 ms per call)
-//!   that works for 10 ms: the donation stops at the server's budget, one record
-//!   is written, and the root is answered long before its reservation would have
-//!   been replenished. Canary `canary=ipc-budget-canary`: the server spends the
-//!   root's whole reservation and the root is throttled, `not ok`.
-//! * `ipc_chain_demonstrator`: a periodic loop under a reservation calls a
-//!   passive filter, which calls a passive actuator stub, under one deadline per
-//!   period, while a fair-class flood hammers the filter with calls it cannot
-//!   afford. Every answer is in time and carries the loop's own deadline from
-//!   the actuator (the deadline reached the last hop), and every flood refusal
-//!   carries a receipt whose counter-offer, taken, is admitted. Canary
-//!   `canary=ipc-chain-canary`: the actuator reads no deadline, `not ok`.
-//! * `ipc_chain_register_reply_of_a_deadline_call_is_refused`: the register-form reply
-//!   to a call that carries a deadline returns -1 and leaves it accepted; the
-//!   descriptor reply answers it. Canary `canary=ipc-reg-reply-canary`: the register
-//!   reply answers it, `not ok`.
-//! * `ipc_chain_cancel_notice_reaches_the_server`: a caller whose call a server holds
-//!   is withdrawn (its exit hook) and the server's port gets a call notice with code
-//!   Canceled.
-//! * `ipc_chain_stop_lands_under_an_expired_ceiling`: a server holding a call whose
-//!   ceiling has passed calls the motor interface through `SYS_IPC_CALL` and through
-//!   an io_ring `OP_CALL`: a stop lands, a drive is refused by the gate with a
-//!   `Rule::EffectDeadline` record. Canary `canary=ipc-hosted-chain-canary`: the
-//!   stop is refused `Deadline` before the gate, `not ok`.
-//! * `ipc_chain_server_death_ends_the_warrant`: a server dies holding the
-//!   warrant of a deadline call: the caller gets `PeerDied` and the dead
-//!   server holds no live warrant.
+//! Kernel tasks make descriptor-form calls through `syscall_dispatch_out`, the arm ring 3 reaches.
+//! Canary `canary=ipc-chain-canary`: a nested call is not held to the ceiling, the inflated one is queued and the test is `not ok`.
+//! Canary `canary=ipc-late-canary`: no answer is late, `not ok`.
+//! Canary `canary=ipc-budget-canary`: the server spends the root's whole reservation and the root is throttled, `not ok`.
+//! Canary `canary=ipc-chain-canary`: the actuator reads no deadline, `not ok`.
+//! Canary `canary=ipc-reg-reply-canary`: the register reply answers it, `not ok`.
+//! Canary `canary=ipc-hosted-chain-canary`: the stop is refused `Deadline` before the gate, `not ok`.
 
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
@@ -79,18 +42,14 @@ fn serve(name: &[u8]) -> bool {
     azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::READ, name).is_some()
 }
 
-// ── Three hops under one deadline ───────────────────────────────────────────
-
 const HOPS: usize = 3;
 const CH_EPS: [&[u8]; HOPS] = [b"r1.s1", b"r1.s2", b"r1.s3"];
-/// How far past its ceiling an inflating server asks.
 const INFLATE_NS: u64 = 5_000_000_000;
 
 static CH_READY: [AtomicBool; HOPS] = [const { AtomicBool::new(false) }; HOPS];
 /// The deadline each server read in the descriptor it accepted.
 static CH_SEEN: [AtomicU64; HOPS] = [const { AtomicU64::new(0) }; HOPS];
-/// What the inflated nested call of each server but the last returned, the
-/// kind word and the deadline of the descriptor it read back, and its receipt.
+/// Inflated nested call: its return, the kind word and deadline it read back, and its receipt.
 static CH_INFL_RC: [AtomicI64; HOPS] = [const { AtomicI64::new(NOT_YET) }; HOPS];
 static CH_INFL_KIND: [AtomicU64; HOPS] = [const { AtomicU64::new(0) }; HOPS];
 static CH_INFL_DL: [AtomicU64; HOPS] = [const { AtomicU64::new(0) }; HOPS];
@@ -162,9 +121,7 @@ fn ch_client(_: usize) {
     CH_CLIENT_RC.store(rc, Ordering::Release);
 }
 
-/// The timing tests assert microsecond margins that only a deterministic clock keeps. The gate runs
-/// them at one hart under `-icount shift=0,sleep=off`; with more harts online (the real-time sweep)
-/// they report a skip instead of a verdict the host's load would decide.
+/// Timing margins need one hart under `-icount shift=0,sleep=off`. With more harts online the host's load would decide the verdict, so these skip.
 fn deterministic_clock() -> Result<(), &'static str> {
     let online = (0..azos_percpu::nr_cpu_ids()).filter(|&c| azos_percpu::cpu_online(c)).count();
     if online > 1 {
@@ -203,8 +160,7 @@ azos_ktest::ktest_late! {
             }
             let receipt = CH_INFL_RECEIPT[k].load(Ordering::Relaxed);
             if azos_decision::OWN_IDS {
-                // The server's Domain is its own, and this is its first
-                // refusal: receipt 1 whatever the other Domains decided first.
+                // The server's own Domain, and its first refusal: receipt 1, whatever other Domains decided first.
                 if receipt != 1 {
                     return Err("the receipt is not the server's Domain's first");
                 }
@@ -230,13 +186,68 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── A late answer ───────────────────────────────────────────────────────────
+const REG_RELAY: &[u8] = b"r1.reg.relay";
+const REG_LEAF: &[u8] = b"r1.reg.leaf";
+static REG_READY: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+static REG_SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static REG_RESULT: [AtomicI64; 2] = [const { AtomicI64::new(NOT_YET) }; 2];
+static REG_LEAF_DONE: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+
+fn register_chain_server(role: usize) {
+    if !serve([REG_RELAY, REG_LEAF][role]) { return; }
+    REG_READY[role].store(true, Ordering::Release);
+    let mut out = SyscallOut::new();
+    for pass in 0..2 {
+        let mut m = desc(0, 0);
+        let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut _ as u64, 0, 0, 0, 0, 0], &mut out);
+        if h < 0 { return; }
+        if role == 0 {
+            let Some(ep) = client_cap(REG_LEAF) else { return };
+            let args = [ep, 0, 123, 0, 0, 0];
+            let rc = if pass == 0 { dispatch(SYS_IPC_CALL, args, &mut out) }
+                else { super::ipc_fastpath::call(SYS_IPC_CALL, args).0 };
+            REG_RESULT[pass].store(rc, Ordering::Release);
+        } else {
+            REG_SEEN[pass].store(m.deadline, Ordering::Release);
+            sleep_ms(100);
+        }
+        let reply = desc(17, 0);
+        dispatch(SYS_IPC_REPLY, [h as u64, &reply as *const _ as u64, 0, 0, 0, 0], &mut out);
+        if role == 1 { REG_LEAF_DONE[pass].store(true, Ordering::Release); }
+    }
+}
+
+azos_ktest::ktest_late! {
+    fn ipc_nested_register_calls_wait_only_until_the_inherited_deadline() {
+        if !azos_limits::IPC_DEADLINE_CHAIN {
+            return azos_ktest::skip!("deadline chaining is off");
+        }
+        deterministic_clock()?;
+        for (role, name) in ["reg-relay", "reg-leaf"].iter().enumerate() {
+            azos_sched::task_create_affinity(name, register_chain_server, role, PRIO, -1);
+            crate::ktest::wait("server never started", || REG_READY[role].load(Ordering::Acquire))?;
+        }
+        let ep = client_cap(REG_RELAY).ok_or("relay cap")?;
+        for pass in 0..2 {
+            let deadline = now_ns() + 40_000_000;
+            let mut msg = desc(0, deadline);
+            let mut out = SyscallOut::new();
+            dispatch(SYS_IPC_CALL, [ep, &mut msg as *mut _ as u64, 0, 0, 0, 0], &mut out);
+            crate::ktest::wait("leaf never received the nested call", || REG_LEAF_DONE[pass].load(Ordering::Acquire))?;
+            crate::ktest::wait("nested call never returned", || REG_RESULT[pass].load(Ordering::Acquire) != NOT_YET)?;
+            if REG_SEEN[pass].load(Ordering::Acquire) != deadline
+                || REG_RESULT[pass].load(Ordering::Acquire) != Status::Deadline.to_syscall_ret() {
+                return Err("register call escaped the inherited deadline");
+            }
+        }
+        Ok(())
+    }
+}
 
 const LATE_EP: &[u8] = b"r1.late";
-/// How long past its deadline the slow answer is given.
-const LATE_SLEEP_MS: u64 = 60;
-/// The deadline each call gets, from the moment it is made.
 const LATE_WINDOW_NS: u64 = 20_000_000;
+/// How far past the first call's deadline its reply is given.
+const LATE_OVER_NS: u64 = 5_000_000;
 
 static LATE_READY: AtomicBool = AtomicBool::new(false);
 static LATE_SERVER_DONE: AtomicBool = AtomicBool::new(false);
@@ -244,6 +255,7 @@ static LATE_RC: [AtomicI64; 2] = [const { AtomicI64::new(NOT_YET) }; 2];
 static LATE_FLAGS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static LATE_DEADLINE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static LATE_CALLER: AtomicU64 = AtomicU64::new(0);
+static LATE_RETURNED: AtomicU64 = AtomicU64::new(0);
 
 fn sleep_ms(ms: u64) {
     let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
@@ -251,8 +263,6 @@ fn sleep_ms(ms: u64) {
     azos_sched::task_block(azos_sched::WaitReason::Timer(due));
 }
 
-/// Answers two calls: the first after `LATE_SLEEP_MS` (past its deadline), the
-/// second at once.
 fn late_server(_: usize) {
     if !serve(LATE_EP) {
         return;
@@ -265,11 +275,18 @@ fn late_server(_: usize) {
         if h < 0 {
             return;
         }
-        if n == 0 {
-            sleep_ms(LATE_SLEEP_MS);
-        }
+        // The caller's deadline wake withdraws an unanswered call, so the reply is published before it can run.
+        let np = (n == 0).then(|| {
+            let g = azos_sync::critical_section();
+            let past = LATE_DEADLINE[0].load(Ordering::Acquire) + LATE_OVER_NS;
+            while now_ns() <= past {
+                core::hint::spin_loop();
+            }
+            g
+        });
         let r = desc(0x200 + n, 0);
         dispatch(SYS_IPC_REPLY, [h as u64, &r as *const MsgDesc as u64, 0, 0, 0, 0], &mut out);
+        drop(np);
     }
     LATE_SERVER_DONE.store(true, Ordering::Release);
 }
@@ -289,6 +306,9 @@ fn late_client(_: usize) {
         let mut m = desc(n as u64, d);
         let rc = dispatch(SYS_IPC_CALL, [ep, &mut m as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
         LATE_FLAGS[n].store(m.flags as u64, Ordering::Relaxed);
+        if n == 0 {
+            LATE_RETURNED.store(now_ns(), Ordering::Relaxed);
+        }
         LATE_RC[n].store(rc, Ordering::Release);
     }
 }
@@ -304,6 +324,9 @@ azos_ktest::ktest_late! {
         crate::ktest::wait("the server never finished", || LATE_SERVER_DONE.load(Ordering::Acquire))?;
         if LATE_RC.iter().any(|r| r.load(Ordering::Acquire) != 0) {
             return Err("a call was not answered");
+        }
+        if LATE_RETURNED.load(Ordering::Relaxed) <= LATE_DEADLINE[0].load(Ordering::Acquire) {
+            return Err("the first call was answered before its deadline");
         }
         if LATE_FLAGS[0].load(Ordering::Relaxed) & MSG_LATE as u64 == 0 {
             return Err("an answer past its deadline did not carry MSG_LATE");
@@ -328,7 +351,6 @@ azos_ktest::ktest_late! {
     }
 }
 
-/// Admit records of kind `ALT_LATE` in the ring.
 fn late_records() -> usize {
     let mut n = 0;
     azos_decision::for_each(|r| {
@@ -342,8 +364,6 @@ fn late_records() -> usize {
     n
 }
 
-// ── A server that dies holding the warrant ──────────────────────────────────
-
 const DIE_EP: &[u8] = b"r1.die";
 static DIE_READY: AtomicBool = AtomicBool::new(false);
 static DIE_SLOT: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -351,8 +371,6 @@ static DIE_TID: AtomicU64 = AtomicU64::new(0);
 static DIE_HELD: AtomicBool = AtomicBool::new(false);
 static DIE_RC: AtomicI64 = AtomicI64::new(NOT_YET);
 
-/// Takes a deadline call, notes that it works under its warrant, and exits
-/// without answering.
 fn die_server(_: usize) {
     if !serve(DIE_EP) {
         return;
@@ -401,19 +419,14 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── A passive server's per-call budget ──────────────────────────────────────
-
 const BUD_EP: &[u8] = b"r1.budget";
-/// The server's budget per call, microseconds, and how long it works on a call.
 const BUD_CALL_US: u64 = 2_000;
 const BUD_SPIN_US: u64 = 10_000;
-/// In the real-time band, above every fair task of the hart.
 const BUD_SERVER_PRIO: u32 = 8;
 
 static BUD_READY: AtomicBool = AtomicBool::new(false);
 static BUD_SERVER_DONE: AtomicBool = AtomicBool::new(false);
 static BUD_RC: AtomicI64 = AtomicI64::new(NOT_YET);
-/// Nanoseconds the root's call took.
 static BUD_ELAPSED_NS: AtomicU64 = AtomicU64::new(0);
 static BUD_ROOT: AtomicU64 = AtomicU64::new(0);
 static BUD_T_ACCEPT: AtomicU64 = AtomicU64::new(0);
@@ -424,8 +437,7 @@ static BUD_LEFT_AFTER: AtomicU64 = AtomicU64::new(0);
 /// The counter-offer of a refused call: its kind and the low half of its value.
 static BUD_REFUSAL: AtomicU64 = AtomicU64::new(0);
 
-/// A passive server (a budget per call, no reservation) that works on every
-/// call for `BUD_SPIN_US` without sleeping.
+/// Passive: a budget per call and no reservation. It spins, so the work stays on the donated budget.
 fn bud_server(_: usize) {
     let me = azos_sched::current_task_tid();
     if let Some(idx) = azos_sched::idx_for_tid(me) {
@@ -456,11 +468,7 @@ fn bud_server(_: usize) {
     BUD_SERVER_DONE.store(true, Ordering::Release);
 }
 
-/// The root: a hard reservation of 8 ms in 40 ms, which one call to the server
-/// (10 ms of work) would use up if the server ran on it throughout. The numbers
-/// are large against the cost of a call on an emulated hart (the root's own
-/// path through the call takes a millisecond or two of its budget): these tests
-/// run in real time.
+/// 8 ms in 40 ms. The server's 10 ms of work would use that up if it ran on the root's reservation the whole call. The numbers sit above the millisecond or two a call costs on an emulated hart.
 fn bud_root(_: usize) {
     use azos_sched::rt::{self, Reservation};
     let me = azos_sched::idx_for_tid(azos_sched::current_task_tid()).unwrap_or(usize::MAX);
@@ -473,10 +481,7 @@ fn bud_root(_: usize) {
         BUD_RC.store(UNSET, Ordering::Release);
         return;
     };
-    // A reservation is refreshed at a wake only when its period has passed (or
-    // the budget left is too much for the time left): what the task spent since
-    // `reserve` (this very function's logging) would still be charged. Sleep a
-    // period, so the call is made with the budget and the deadline of a full one.
+    // A reservation refreshes on wake only after its period, or when the budget left is too much for the time left. Sleep one period so the call starts from a full one.
     sleep_ms(45);
     BUD_ROOT.store(azos_sched::current_task_tid() as u64, Ordering::Release);
     BUD_LEFT_BEFORE.store(rt::running_reservation(me).map_or(u64::MAX, |(l, _)| l), Ordering::Relaxed);
@@ -498,9 +503,7 @@ azos_ktest::ktest_late! {
             return Err("Kconfig IPC_CALL_BUDGET_ENFORCE is off in this ktest kernel");
         }
         let (stops_before, records_before) = (azos_sched::rt::call_budget_stops(), budget_records());
-        // The server runs above the test runner (and every fair task) once it is no
-        // longer on the root's reservation: at the runner's priority it would wait for
-        // the runner's sleep.
+        // Above the runner, and every fair task, once it is off the root's reservation. At the runner's priority it would wait out the runner's sleep.
         azos_sched::task_create_affinity("r1-bud-srv", bud_server, 0, BUD_SERVER_PRIO, -1);
         crate::ktest::wait("the server never claimed its endpoint", || BUD_READY.load(Ordering::Acquire))?;
         azos_sched::task_create_affinity("r1-bud-root", bud_root, 0, PRIO, -1);
@@ -542,7 +545,6 @@ azos_ktest::ktest_late! {
     }
 }
 
-/// Admit records of kind `ALT_BUDGET` in the ring.
 fn budget_records() -> usize {
     let mut n = 0;
     azos_decision::for_each(|r| {
@@ -556,15 +558,11 @@ fn budget_records() -> usize {
     n
 }
 
-// ── The demonstrator: loop -> filter -> actuator, with a flood ──────────────
-
 const DM_FILTER: &[u8] = b"r1.dm.filter";
 const DM_ACT: &[u8] = b"r1.dm.act";
 const DM_PERIODS: usize = 40;
 const DM_PERIOD_MS: u64 = 20;
-/// The deadline of each period's call, from its release, and the budgets and
-/// work of the servers: sized for an emulated hart in real time, where a call
-/// costs a millisecond or two of its caller's budget.
+/// Sized for an emulated hart in real time, where a call costs a millisecond or two of its caller's budget.
 const DM_WINDOW_NS: u64 = 15_000_000;
 const DM_FILTER_BUDGET_US: u64 = 3_000;
 const DM_ACT_BUDGET_US: u64 = 2_000;
@@ -577,13 +575,12 @@ static DM_ACT_READY: AtomicBool = AtomicBool::new(false);
 static DM_FILTER_READY: AtomicBool = AtomicBool::new(false);
 static DM_STOP: AtomicBool = AtomicBool::new(false);
 static DM_LOOP_DONE: AtomicBool = AtomicBool::new(false);
-/// Periods answered, answered late, answered with the actuator's deadline.
+/// Periods answered, answered late, and answered with the actuator's deadline.
 static DM_OK: AtomicU64 = AtomicU64::new(0);
 static DM_LATE: AtomicU64 = AtomicU64::new(0);
 static DM_REACHED: AtomicU64 = AtomicU64::new(0);
 static DM_LOOP_RC: AtomicI64 = AtomicI64::new(0);
-/// The flood: calls refused, refusals whose receipt is a call-admission record,
-/// offers taken and admitted.
+/// Flood: calls refused, refusals whose receipt is a call-admission record, offers taken and admitted.
 static DM_REFUSED: AtomicU64 = AtomicU64::new(0);
 static DM_RECEIPTS: AtomicU64 = AtomicU64::new(0);
 static DM_TAKEN: AtomicU64 = AtomicU64::new(0);
@@ -608,7 +605,6 @@ fn set_budget(us: u64) {
     }
 }
 
-/// The actuator stub: answers the deadline its call carries.
 fn dm_act(_: usize) {
     set_budget(DM_ACT_BUDGET_US);
     if !serve(DM_ACT) {
@@ -628,8 +624,7 @@ fn dm_act(_: usize) {
     }
 }
 
-/// The filter: works, then calls the actuator without a deadline (it inherits)
-/// and answers what the actuator answered.
+/// Calls the actuator with no deadline of its own, so the call inherits the one it was given.
 fn dm_filter(_: usize) {
     set_budget(DM_FILTER_BUDGET_US);
     let Some(act) = client_cap(DM_ACT) else { return };
@@ -652,9 +647,7 @@ fn dm_filter(_: usize) {
     }
 }
 
-/// A fair-class client that calls the filter with deadlines it cannot afford,
-/// takes the counter-offer of each refusal, and calls again with it. It stops
-/// with the loop: on one hart it outranks the test runner and would starve it.
+/// Stops when the loop does. On one hart it outranks the test runner and would starve it.
 fn dm_flood(_: usize) {
     let Some(ep) = client_cap(DM_FILTER) else { return };
     let me = azos_sched::current_task_slot().map_or(0, |(_, t)| t);
@@ -672,14 +665,11 @@ fn dm_flood(_: usize) {
             if held {
                 DM_RECEIPTS.fetch_add(1, Ordering::Relaxed);
             }
-            // The offer is the deadline the server can meet: its budget past the
-            // instant of the refusal.
+            // The offer is the deadline the server can meet: its budget past the instant of the refusal.
             if m.deadline >= asked_at + DM_FILTER_BUDGET_US * 1_000 {
                 DM_OFFERS_OK.fetch_add(1, Ordering::Relaxed);
             }
-            // Take it. An emulated hart spends more than a server's budget
-            // between the refusal and the next call, so the offer is taken with
-            // a margin for that; the value itself is checked above.
+            // An emulated hart spends more than a server's budget between the refusal and the next call, so the offer is taken with a margin. The value itself is checked above.
             let mut again = desc(1, m.deadline + 10_000_000);
             if dispatch(SYS_IPC_CALL, [ep, &mut again as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out) == 0 {
                 DM_TAKEN.fetch_add(1, Ordering::Relaxed);
@@ -689,12 +679,10 @@ fn dm_flood(_: usize) {
     }
 }
 
-/// The loop: a reservation, one call per period under one deadline.
 fn dm_loop(_: usize) {
     use azos_sched::rt::{self, Reservation};
     let me = azos_sched::idx_for_tid(azos_sched::current_task_tid()).unwrap_or(usize::MAX);
-    // A relative deadline inside the call's window: a call whose deadline is
-    // before its reservation's is refused (the budget is promised only by then).
+    // A relative deadline inside the call's window. A call whose deadline is before its reservation's is refused: the budget is promised only by then.
     let r = Reservation { runtime_us: 6_000, period_us: DM_PERIOD_MS * 1_000, deadline_us: 10_000, cpu_mask: 1, band: false, level: PRIO };
     if rt::reserve(me, r).is_err() {
         DM_LOOP_RC.store(NO_RESERVATION, Ordering::Release);
@@ -779,8 +767,6 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── The register reply of a deadline call ───────────────────────────────────
-
 const RR_EP: &[u8] = b"r1.regreply";
 static RR_READY: AtomicBool = AtomicBool::new(false);
 static RR_REG: AtomicI64 = AtomicI64::new(NOT_YET);
@@ -832,8 +818,6 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── The cancel notice ───────────────────────────────────────────────────────
-
 const CN_EP: &[u8] = b"r1.cancel";
 const CN_KEY: u64 = 0xC4_0001;
 static CN_READY: AtomicBool = AtomicBool::new(false);
@@ -843,8 +827,6 @@ static CN_EVENT: AtomicU64 = AtomicU64::new(u64::MAX);
 static CN_DONE: AtomicBool = AtomicBool::new(false);
 static CN_RELEASED: AtomicBool = AtomicBool::new(false);
 
-/// Holds a deadline call with a port bound to its endpoint; once the test has
-/// withdrawn the caller, reads the notice and wakes the caller.
 fn cn_server(_: usize) {
     let me = azos_sched::current_task_tid();
     let Some(cap) = azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::READ, CN_EP) else { return };
@@ -899,8 +881,6 @@ azos_ktest::ktest_late! {
 mod stop_lands {
     use super::*;
 
-    // ── A stop under an expired ceiling ─────────────────────────────────────────
-
     const SL_EP: &[u8] = b"r1.stoplands";
     const MOTOR_ID: u32 = azos_devif::motor::MOTOR_ID;
     /// The IDL request header word: interface, level, op (`azos_idl::header`).
@@ -911,7 +891,6 @@ mod stop_lands {
     const OP_DRIVE: u16 = 2;
     static SL_READY: AtomicBool = AtomicBool::new(false);
     static SL_DONE: AtomicBool = AtomicBool::new(false);
-    /// What the server saw: 0 = nothing, else a step reached (see the checks).
     static SL_STEP: AtomicU64 = AtomicU64::new(0);
     static SL_RC: [AtomicI64; 4] = [const { AtomicI64::new(NOT_YET) }; 4];
     static SL_STATUS: [AtomicU64; 4] = [const { AtomicU64::new(u64::MAX) }; 4];
@@ -938,9 +917,6 @@ mod stop_lands {
         (rc, m.words[0])
     }
 
-    /// Takes a deadline call whose ceiling is 20 ms away, waits it out, then asks the motor
-    /// interface for a stop and a drive: by `SYS_IPC_CALL` and by an io_ring `OP_CALL`
-    /// pass under an expired deadline.
     fn sl_server(_: usize) {
         let me = azos_sched::current_task_tid();
         SL_TID.store(me as u64, Ordering::Release);
@@ -960,9 +936,7 @@ mod stop_lands {
             return;
         };
         let ep = cap.raw().0 as u64;
-        // Spinning, on the hart its caller is pinned to and above the caller's priority: the
-        // caller's timer wake (which withdraws a call at its deadline, and with it this
-        // server's warrant) cannot run before the calls below.
+        // Spin on the caller's hart, above its priority, so its deadline wake cannot withdraw the call and drop this warrant before the calls below.
         while now_ns() <= m.deadline {
             core::hint::spin_loop();
         }
@@ -977,7 +951,7 @@ mod stop_lands {
         SL_RC[1].store(rc, Ordering::Relaxed);
         SL_STATUS[1].store(st, Ordering::Relaxed);
         SL_RECORDS[1].store(effect_deadline_records(me) - r1, Ordering::Relaxed);
-        // 2, 3: the same two through a ring pass whose deadline has passed.
+        // 2 and 3: the same two calls through a ring pass whose deadline has passed.
         if let Some((id, phys)) = azos_ipc::io_ring::io_ring_create(me as usize) {
             use azos_ipc::io_ring::{IoRing, SqEntry, OP_CALL};
             let ring = azos_mm::addr::phys_to_virt(phys) as *mut IoRing;

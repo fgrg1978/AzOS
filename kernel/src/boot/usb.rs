@@ -25,6 +25,8 @@ mod host {
     use azos_dma::{Direction, DmaDomain, DomainKind};
     use azos_rings::{Consumer, Full, Queue};
     use azos_sync::kmutex::Mutex;
+    use azos_syscall::sleep;
+    use azos_syscall_api::KernelSleep;
     use azos_usb::class::{Registry, UsbClass, UsbClassDirect};
     use azos_usb::hw::{Clock, DmaBuf, Memory};
     use super::LISTER;
@@ -164,6 +166,16 @@ mod host {
 
     /// The arch counter. A wait of a millisecond or more sleeps. A shorter one spins. Before the scheduler exists, sleep spins anyway.
     pub(crate) struct KClock;
+
+    impl KernelSleep for KClock {
+        fn sleep_ms(ms: u64) {
+            sleep::sleep_ms(ms);
+        }
+
+        fn ms_to_ticks(ms: u64) -> u64 {
+            sleep::ms_to_ticks(ms)
+        }
+    }
 
     impl Clock for KClock {
         fn now_us(&self) -> u64 {
@@ -599,12 +611,12 @@ mod host {
     fn nap() {
         #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
         {
-            let ticks = azos_syscall::sleep::ms_to_ticks(nap_ms());
+            let ticks = KClock::ms_to_ticks(nap_ms());
             if crate::boot::blk_block_until(azos_time::now().saturating_add(ticks)) {
                 return;
             }
         }
-        azos_syscall::sleep::sleep_ms(nap_ms());
+        KClock::sleep_ms(nap_ms());
     }
 
     /// `USB_POLL_MS`, or 1 ms while a camera streams. An isochronous camera needs a transfer per service interval, and the queued descriptors last `USB_PIPE_DEPTH` intervals.
@@ -846,6 +858,9 @@ mod host {
     fn nic_turn<F: NetFunction + Send>(nic: &'static UsbNic<F>, turn: NicEvent, who: u8) {
         use azos_drv_api::net::NetQueue;
         use core::sync::atomic::Ordering;
+        if !crate::boot::network_allowed() {
+            return;
+        }
         match turn {
             NicEvent::Up => {
                 let mac = nic.mac();
@@ -884,7 +899,7 @@ mod host {
     }
 
     /// `local-mac-address` or `mac-address` of the `usb424,ec00` node, filled by the Pi firmware from OTP.
-    /// Else a local address from the entropy pool (these chips have no EEPROM), else a fixed local one, said so.
+    /// Else a local address from the entropy pool (these chips have no EEPROM).
     #[cfg(feature = "usb-smsc95xx")]
     fn smsc_mac() -> [u8; 6] {
         let from_tree = dt_blob(|fdt| {
@@ -899,13 +914,11 @@ mod host {
             return m;
         }
         let mut m = [0u8; 6];
-        if azos_crypto::entropy::fill(&mut m) {
-            // Locally administered, unicast.
-            m[0] = (m[0] & !1) | 2;
-            return m;
-        }
-        azos_records::kwarn!("[USB-NET] no MAC address for the LAN95xx and no entropy: a fixed local one");
-        [0x02, 0x41, 0x7a, 0x4f, 0x53, 0x95]
+        // Not a secret, so an unseeded pool's draw is good enough.
+        azos_crypto::rng::fill_any(&mut m);
+        // Locally administered, unicast.
+        m[0] = (m[0] & !1) | 2;
+        m
     }
 
     /// DHCP for a primary interface that appeared with the adapter. The boot's exchange had no NIC to answer it.

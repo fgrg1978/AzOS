@@ -11,7 +11,7 @@ pub const fn may_listen(logins: usize) -> bool {
 /// One record per window: a flood costs one append per window, not one per connection.
 pub struct Refusals {
     pending: u32,
-    /// When the last record was written, ms (`None` before the first).
+    /// Time of the last record, in ms. `None` until one is written.
     last: Option<u64>,
     window_ms: u64,
 }
@@ -31,8 +31,8 @@ impl Refusals {
         Some(core::mem::take(&mut self.pending))
     }
 
-    /// Pending count once the window has elapsed. It outlives the connection,
-    /// so one refusal per connection is still one record a window.
+    /// Count still waiting when the window ends. The counter outlives the
+    /// connection, so a window still produces one record.
     pub fn flush_due(&mut self, now: u64) -> Option<u32> {
         if self.pending == 0 {
             return None;
@@ -45,11 +45,11 @@ impl Refusals {
     }
 }
 
-/// Short from this level: 1 warning (reclaim is due), 2 critical (`azos_libsys::pressure_level`).
+/// Treat the domain as short from here up. `azos_libsys` uses 1 for reclaim and 2 for critical.
 const PRESSURE_WARNING: u8 = 1;
 
-/// Last reported level. The kernel events on a change, so silence is not a return to normal.
-/// A plain `fn` reads this static, hence the atomic.
+/// Last level the kernel reported. It only posts on a change, so silence is not "back to normal".
+/// A free function reads this static, so the level has to live in an atomic.
 pub struct Pressure {
     level: AtomicU8,
 }
@@ -70,13 +70,12 @@ impl Pressure {
 
 pub trait Volume {
     fn append(&mut self, rec: &[u8]) -> bool;
-    /// Keep the full log as the previous one and start a new one. False leaves the log as it was.
+    /// Archive the full log and start a new one. `false` leaves the current log in place.
     fn rotate(&mut self) -> bool;
 }
 
-/// A failed append or rotation stops the log: nothing is written over an unsaved rotation.
-/// `retry` (Kconfig `SSHD_LOG_RETRY`) tries the next connection. Without it the log stays stopped.
-/// A volume that was full or busy for a moment must not leave the process without a durable record.
+/// A failed append or rotation latches the log shut. A later write must not cover a rotation that never landed.
+/// `retry` (`SSHD_LOG_RETRY`) clears the latch on the next connection. A volume that was briefly full still has to leave a durable record.
 pub struct Trail {
     len: usize,
     max: usize,
@@ -99,7 +98,7 @@ impl Trail {
         }
     }
 
-    /// Write `rec`, rotating first when it would pass the limit. True if it reached the file.
+    /// `true` only when `rec` reached the file. Rotate first if this record would pass the cap.
     pub fn record(&mut self, volume: &mut impl Volume, rec: &[u8]) -> bool {
         if self.failed {
             return false;

@@ -15,7 +15,7 @@ with the Rust crate.
     azpkg.py build   package.toml -o X.azpkg  # unsigned container + X.spdx.json (SBOM)
     azpkg.py sign    X.azpkg --key PREFIX.priv [-o Y.azpkg]
     azpkg.py verify  X.azpkg (--signer KEYID ... | --signers FILE) [--sbom X.spdx.json]
-    azpkg.py index   --key PREFIX.priv --serial N -o INDEX.AZX [--floor NAME=VERSION ...] X.azpkg ...
+    azpkg.py index   --key PREFIX.priv --serial N -o INDEX.AZX [--floor NAME=VERSION ...] [--issued SECS] [--valid-days N] X.azpkg ...
     azpkg.py inspect X.azpkg
     azpkg.py lint    package.toml | --sbom X.spdx.json   # licence allowlist
     azpkg.py selftest                          # every refusal, on a package it builds
@@ -65,6 +65,7 @@ import re
 import struct
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
@@ -619,9 +620,11 @@ def index_message(alg: int, body: bytes) -> bytes:
     return INDEX_DOMAIN + struct.pack("<H", alg) + sha(body)
 
 
-def index_body(serial: int, offers: list) -> bytes:
-    """offers: (name, version, floor or None, package id hex, file) sorted by name."""
-    lines = ["format = 1", f"serial = {serial}"]
+def index_body(serial: int, issued: int, expires: int, offers: list) -> bytes:
+    """offers: (name, version, floor or None, package id hex, file) sorted by name. `issued` and `expires`: UTC seconds."""
+    if not 0 <= issued < expires <= 0xFFFF_FFFF:
+        raise Refused("the window must satisfy 0 <= issued < expires <= 2^32 - 1")
+    lines = ["format = 1", f"serial = {serial}", f"issued = {issued}", f"expires = {expires}"]
     names = set()
     for name, version, floor, pid, file in sorted(offers):
         if name in names:
@@ -654,7 +657,8 @@ def cmd_index(a):
                        package_id(p["alg"], p["key"], p["meta"], p["rows"]).hex(), Path(path).name))
     if floors:
         raise Refused(f"--floor names no listed package: {', '.join(sorted(floors))}")
-    body = index_body(a.serial, offers)
+    issued = int(time.time()) if a.issued is None else a.issued
+    body = index_body(a.serial, issued, issued + a.valid_days * 86400, offers)
     sig = priv.sign(index_message(ALG_ED25519, body))
     head = INDEX_MAGIC + struct.pack("<HHHHI", INDEX_FORMAT, ALG_ED25519, len(pub), len(sig), len(body))
     Path(a.out).write_bytes(head + pub + sig + body)
@@ -723,11 +727,11 @@ def cmd_selftest(_):
         expect("unknown algorithm", lambda: check(signed[:6] + b"\x02\x00" + signed[8:], good, sbom))
         expect("foreign section", lambda: rows_ok(b"[operator]\npubkey = \"00\"\n"))
         pid = "ab" * 32
-        index_body(1, [("a", "1.0", "0.9", pid, "A.PKG")])
-        expect("floor without an order", lambda: index_body(1, [("a", "1.0", "1.0-rc1", pid, "A.PKG")]))
-        expect("version without an order", lambda: index_body(1, [("a", "1+b", None, pid, "A.PKG")]))
-        expect("a path as the file", lambda: index_body(1, [("a", "1.0", None, pid, "../A.PKG")]))
-        expect("a package listed twice", lambda: index_body(1, [("a", "1.0", None, pid, "A.PKG")] * 2))
+        index_body(1, 1, 2, [("a", "1.0", "0.9", pid, "A.PKG")])
+        expect("floor without an order", lambda: index_body(1, 1, 2, [("a", "1.0", "1.0-rc1", pid, "A.PKG")]))
+        expect("version without an order", lambda: index_body(1, 1, 2, [("a", "1+b", None, pid, "A.PKG")]))
+        expect("a path as the file", lambda: index_body(1, 1, 2, [("a", "1.0", None, pid, "../A.PKG")]))
+        expect("a package listed twice", lambda: index_body(1, 1, 2, [("a", "1.0", None, pid, "A.PKG")] * 2))
         for what, expr in (("GPL-only package", "GPL-3.0-only"), ("licence ref", "LicenseRef-x"),
                            ("AND with one bad", "MIT AND GPL-3.0-only"), ("empty", ""), ("dangling", "MIT OR")):
             if licence_ok(expr, allowed):
@@ -759,7 +763,10 @@ def main(argv=None):
     s.add_argument("--allow", action="append", default=[]); s.set_defaults(fn=cmd_verify)
     s = sub.add_parser("index"); s.add_argument("packages", nargs="+"); s.add_argument("--key", required=True)
     s.add_argument("--serial", type=int, required=True); s.add_argument("-o", "--out", required=True)
-    s.add_argument("--floor", action="append", default=[], metavar="NAME=VERSION"); s.set_defaults(fn=cmd_index)
+    s.add_argument("--floor", action="append", default=[], metavar="NAME=VERSION")
+    s.add_argument("--issued", type=int, default=None, help="UTC seconds (default: now)")
+    s.add_argument("--valid-days", type=int, default=30, help="days from --issued the device accepts the index")
+    s.set_defaults(fn=cmd_index)
     s = sub.add_parser("inspect"); s.add_argument("package"); s.set_defaults(fn=cmd_inspect)
     s = sub.add_parser("selftest"); s.set_defaults(fn=cmd_selftest)
     a = ap.parse_args(argv)

@@ -104,7 +104,7 @@ impl SpscStream {
         }
         let start = (t & (self.cap - 1)) as usize;
         let first = n.min(self.cap as usize - start);
-        // Published by the producer's Release on head. The consumer's until the tail store below.
+        // The producer's Release on head published these bytes. They stay the consumer's until the tail store.
         get(start, &mut dst[..first]);
         if n > first {
             get(0, &mut dst[first..n]);
@@ -112,7 +112,7 @@ impl SpscStream {
         (n, ring_pop_release_n(self.base, t, n as u32))
     }
 
-    /// Set the flag, then fence. The caller re-checks before it sleeps. A sleeper does not clear it: more than one would hide the others.
+    /// Set the flag, then fence. The caller re-checks before sleeping. Do not clear it here: one sleeper clearing the flag hides another.
     pub fn announce_consumer(&self) {
         ring_word(self.base, RING_CONS_WAIT).store(1, Ordering::Relaxed);
         fence(Ordering::SeqCst);
@@ -137,7 +137,7 @@ pub struct Scatter {
 }
 
 impl Scatter {
-    /// `None` when there is no frame, more than [`SCATTER_MAX`], a first frame not 64-byte aligned, or a page that is not a power of two or cannot hold the ring header alone.
+    /// `None` if `frames` is empty or longer than [`SCATTER_MAX`], the first frame is not 64-byte aligned, or `page` is not a power of two big enough for the ring header.
     pub fn new(page: usize, frames: &[usize]) -> Option<Scatter> {
         if !page.is_power_of_two() || page < RING_SLOTS || frames.is_empty() || frames.len() > SCATTER_MAX || frames[0] % 64 != 0 {
             return None;

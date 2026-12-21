@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! riscv64: the PLIC, or the APLIC in MSI mode with the per-hart IMSIC files
-//! when the device tree describes them (`irqchip::is_aia`, one load).
+//! PLIC, or the APLIC in MSI mode with per-hart IMSIC files when the device
+//! tree describes them (`irqchip::is_aia`).
 
 use crate::{irqchip, user_irq};
 

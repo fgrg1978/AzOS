@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Which decision records `logd` writes (`userspace/services/logd/src/keep.rs`).
+//! How `logd` filters decision records and rate-limits decisions and telemetry.
 
 use crate::keep::{Keep, Sample, VERDICT_DENY, VERDICT_REFUSE};
 
 const ADMIT: u8 = 0;
 const PLACE: u8 = 2;
 
-/// By default a migrating wake's placement (and any admission) stays out of
-/// the files; refusals and denials go in. **Canary.** Make `admit` return true
-/// for every verdict when `all` is off: the first assertion goes red.
+/// By default a migrating wake's placement (and any admission) stays out of the files; refusals and denials go in.
+/// **Canary.** Make `admit` return true for every verdict when `all` is off: the first assertion goes red.
 #[test]
 fn by_default_only_refusals_and_denials_reach_the_files() {
     let mut k = Keep::<4>::new(false, 1000, 5, 1000);
@@ -20,12 +19,11 @@ fn by_default_only_refusals_and_denials_reach_the_files() {
     assert!(all.admit(PLACE) && all.admit(ADMIT), "LOGD_DECISIONS_ALL writes every rule");
 }
 
-/// The rate limit holds back what passes it in a period and counts it, and
-/// the next period starts afresh. **Canary.** Drop the `used >= per_period`
-/// test: nothing is held back (red).
+/// The rate limit holds back what passes it in a period and counts it, and the next period starts afresh.
+/// **Canary.** Drop the `used >= per_period` test: nothing is held back (red).
 #[test]
 fn a_refusal_storm_is_cut_at_the_rate_and_counted() {
-    // 20 a second over 500 ms periods: 10 a period.
+    // 20 a second over 500 ms periods is 10 a period.
     let mut k = Keep::<4>::new(false, 20, 5, 500);
     let kept = (0..100).filter(|_| k.admit(VERDICT_REFUSE)).count();
     assert_eq!(kept, 10);
@@ -51,13 +49,12 @@ fn sample(kind: u16, source: u8, value: u8, seq: u64) -> Sample {
     s
 }
 
-/// Telemetry is cut at the rate per kind and source: a chatty motor uses up
-/// its own budget and not another motor's, a mode change's or an error's, and
-/// what the limit held back is counted. **Canary**
+/// Telemetry is cut at the rate per kind and source, and what the limit held back is counted.
+/// A chatty motor uses up its own budget and not another motor's, a mode change's, or an error's. **Canary**
 /// `canary-logd-telemetry-one-bucket`: one budget for all (red).
 #[test]
 fn a_chatty_motor_does_not_hold_back_another_motor_or_another_kind() {
-    // 4 a second of each over 500 ms periods: 2 a period.
+    // 4 a second of each over 500 ms periods is 2 a period.
     let mut k = Keep::<4>::new(false, 20, 4, 500);
     let kept = (0..50).filter(|&i| k.admit_telemetry(&sample(MOTOR, 0, 0, i))).count();
     assert_eq!(kept, 2);
@@ -71,8 +68,7 @@ fn a_chatty_motor_does_not_hold_back_another_motor_or_another_kind() {
     assert_eq!(k.period(), 0, "the decisions' count is not the telemetry's");
 }
 
-/// What the budget holds back leaves its newest record, written at the end of
-/// the period: the settled value of a ramp survives. **Canary**
+/// At period end, the bucket returns the ramp's last sample and the number of samples it held back. **Canary**
 /// `canary-logd-telemetry-first-wins`: the first held one stays (red).
 #[test]
 fn the_newest_held_value_of_a_budget_survives_the_period() {
@@ -84,8 +80,7 @@ fn the_newest_held_value_of_a_budget_survives_the_period() {
     assert_eq!((newest.payload[1], newest.seq, held), (9, 9, 8), "the last value, and how many were held");
 }
 
-/// A record with no budget to take is dropped and counted, not written
-/// unbounded; budgets are freed with the period.
+/// A record with no budget to take is dropped and counted, not written unbounded; budgets are freed with the period.
 #[test]
 fn records_for_want_of_a_budget_are_counted() {
     let mut k = Keep::<2>::new(false, 20, 4, 500);

@@ -780,7 +780,15 @@ mod abi_version_tests {
         assert_eq!(ABI_VERSION, 1);
         assert_eq!((ABI_NOTE_TYPE, ABI_NOTE_TYPE_PRE_V1), (2, 1));
         assert_eq!(azos_abi::error::STATUS_VERSION, ABI_V1);
-        assert_eq!((azos_abi::vdso::VDSO_LAYOUT, azos_abi::vdso::VDSO_TASK), (ABI_V1, ABI_V1));
+        assert_eq!((azos_abi::vdso::VDSO_LAYOUT, azos_abi::vdso::VDSO_TASK), (Version::new(1, 1), ABI_V1));
+    }
+
+    #[test]
+    fn vdso_rng_layout() {
+        use azos_abi::vdso::*;
+        assert_eq!(VDSO_RNG_GEN_OFFSET, VDSO_CLOCK_WORDS_OFFSET + core::mem::size_of::<azos_abi::time::ClockWords>());
+        assert_eq!(VDSO_RNG_FLAGS_OFFSET, VDSO_RNG_GEN_OFFSET + core::mem::size_of::<u64>());
+        assert_eq!((VDSO_RNG_READY, VDSO_DATA_END), (1, 136));
     }
 
     /// The vDSO word sits after the layout version, 4-aligned, inside the
@@ -1234,6 +1242,16 @@ mod ushell_blocks {
         assert_eq!(m.role(), Some(Role::In));
         assert!(!Move::handle(Role::Grant(1), 5).is_endpoint());
         assert_eq!(Move::console(), Move { role: ROLE_CONSOLE, shape: 0, pad: 0, handle: 0, perms: 0, kind: MOVE_KIND_HANDLE });
+    }
+
+    #[test]
+    fn native_seed_slot_layout() {
+        use core::mem::{align_of, offset_of, size_of};
+        assert_eq!(START_SEED_BYTES, 16);
+        assert_eq!(size_of::<StartSeedSlot>(), 16);
+        assert_eq!(align_of::<StartSeedSlot>(), 16);
+        assert_eq!(offset_of!(StartSeedSlot, bytes), 0);
+        assert_eq!(START_SEED_STRONG, 1);
     }
 
     /// The two blocks' layouts, as the kernel's `Pod` copy and the child's

@@ -4,9 +4,12 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
-description = "Transparent RPC (Phase 9, step 1): the Noise IK handshake and the sealed channel, the transport format (the IDL wire format in frames), the session and its dedupe window, the per-peer warrants a node mints for the endpoints it exports, the provenance both nodes keep, and the engine of the RPC server (userspace/services/rpcsrv). No allocation; no clock, link, key store or kernel of its own (the Host and Link traits); tested on the host over an in-memory link (tests/host/rpc-tests). Standalone, not a member of the root workspace."
+description = "Transparent RPC (Phase 9, step 1): the Noise IK handshake and the sealed channel, the transport format (the IDL wire format in frames), the session and its dedupe window, the per-peer warrants a node mints for the endpoints it exports, the provenance both nodes keep, and the engine of the RPC server (userspace/services/rpcsrv). The engine runs without allocation and obtains its clock, link, keys and kernel operations through the Host and Link traits. The optional endpoint cache uses allocation and finds the decision record of each call it makes. Tested on the host over an in-memory link (tests/host/rpc-tests). Standalone, not a member of the root workspace."
 
 [dependencies]
+azos_libsys = { path = "../../../crates/core/libsys", optional = true }
+# The receipt search of the endpoint cache (`endpoint::Receipts`).
+azos_decisions = { path = "../decisions", optional = true }
 azos_abi = { path = "../../../crates/core/abi" }
 azos_idl = { path = "../../../crates/core/idl" }
 # The record both nodes append: the kernel's own definition of provenance.
@@ -15,6 +18,9 @@ azos_decision = { path = "../../../crates/core/decision" }
 azos_crypto = { path = "../../../crates/core/crypto" }
 
 [features]
+endpoint = ["dep:azos_decisions"]
+peer-socket = ["endpoint", "dep:azos_libsys"]
+mcpd-plain-canary = []
 # Host-suite canaries (tests/host/rpc-tests), never in a shipped build. Each leaves out one
 # check of the Hello handling (`Rpc::on_hello`, the cookie) or one bound of its log, and the
 # test of that check goes red.

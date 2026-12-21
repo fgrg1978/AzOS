@@ -13,7 +13,7 @@
 //! Registered in `lib.rs` by `#[cfg(test)] mod core_sched;`.
 
 #[path = "../../../../crates/core/sched/src/topo.rs"]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The host drives SMT placement without the scheduler's topology setup")]
 mod subject;
 
 use subject::*;

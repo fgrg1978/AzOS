@@ -1,20 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The x86_64 actuator and meter (`azos_thermal::x86`) against a fake CPU: the
-//! MSR layouts word for word, the level an OPP asks for, the order the control
-//! is switched on in, a CPU that gives the OS no control, a request the CPU
-//! does not keep, RAPL across its wrap, and the runtime driving all of it
-//! through the board object (`sensor::Joined`): heat caps the
-//! clock, the floors hold, a CPU with no control raises the level instead.
-//!
-//! Canaries (by hand, each must turn the named test red): drop the `+ den - 1`
-//! in `level_for` -> `the_level_rounds_up_so_a_request_is_never_below_its_opp`;
-//! write the request before the enable in `bring_up` ->
-//! `the_control_is_switched_on_before_its_capabilities_are_read`; skip the
-//! read-back in `request` -> `a_request_the_cpu_does_not_keep_is_refused`;
-//! let `is_remote_msr` accept every MSR ->
-//! `only_the_actuators_registers_may_be_touched_from_another_cpu`; return the
-//! slowest OPP from `boot_khz` -> `the_boot_state_is_the_range_the_firmware_left_open`.
+//! Canaries (by hand, each must turn the named test red).
+//! Drop the `+ den - 1` in `level_for` -> `the_level_rounds_up_so_a_request_is_never_below_its_opp`.
+//! Write the request before the enable in `bring_up` -> `the_control_is_switched_on_before_its_capabilities_are_read`.
+//! Skip the read-back in `request` -> `a_request_the_cpu_does_not_keep_is_refused`.
+//! Let `is_remote_msr` accept every MSR -> `only_the_actuators_registers_may_be_touched_from_another_cpu`.
+//! Return the slowest OPP from `boot_khz` -> `the_boot_state_is_the_range_the_firmware_left_open`.
 
 use azos_energy::model::{EnergyModel, ModelSource, Opp, PerfDomain, MAX_DOMAINS};
 use azos_energy::opp::{ActuateError, OppActuator};
@@ -127,8 +118,7 @@ fn hw(perf: Perf) -> Hw {
     Hw { perf, meter: Meter::Intel }
 }
 
-/// An Intel part with HWP: CPU 0-1 lowest 8 .. highest 40, CPU 2 4 .. 20, HWP
-/// not yet enabled, the firmware's energy preference 0x80.
+/// Intel HWP: CPU 0-1 lowest 8 .. highest 40, CPU 2 4 .. 20, HWP not yet enabled, firmware energy preference 0x80.
 fn intel(online: u32) -> Cpu {
     let mut c = Cpu::new(online);
     for cpu in [0, 1] {
@@ -157,16 +147,13 @@ fn min_max_cppc(v: u64) -> (u8, u8) {
     ((v >> 8) as u8, v as u8)
 }
 
-// ── The arithmetic ───────────────────────────────────────────────────────────
-
 #[test]
 fn the_capability_registers_decode_field_by_field() {
     // Intel: highest 7:0, lowest 31:24 (guaranteed and efficient are neither).
     assert_eq!(PerfRange::from_hwp(hwp_caps(40, 30, 12, 8)), Some(PerfRange { lowest: 8, highest: 40 }));
     // AMD: lowest 7:0, highest 31:24.
     assert_eq!(PerfRange::from_cppc(cppc_caps(10, 40, 100, 200)), Some(PerfRange { lowest: 10, highest: 200 }));
-    // A register of zeros is the firmware keeping the control; so is a range
-    // turned over.
+    // A register of zeros is the firmware keeping the control. So is a range turned over.
     assert_eq!(PerfRange::from_hwp(0), None);
     assert_eq!(PerfRange::from_cppc(0), None);
     assert_eq!(PerfRange::from_hwp(hwp_caps(8, 8, 8, 40)), None);
@@ -196,8 +183,7 @@ fn a_level_lies_on_the_range_and_is_monotonic_in_the_frequency() {
 
 #[test]
 fn the_level_rounds_up_so_a_request_is_never_below_its_opp() {
-    // 1 kHz above the slowest of a 1000 kHz span over 10 levels: 0.01 of a
-    // level, which a rounding down would lose and the deadline floor would pay.
+    // 1 kHz above the slowest of a 1000 kHz span over 10 levels: 0.01 of a level, which a rounding down would lose and the deadline floor would pay.
     let r = PerfRange { lowest: 10, highest: 20 };
     assert_eq!(r.level_for(1_001, 1_000, 2_000), 11);
     assert_eq!(r.level_for(1_100, 1_000, 2_000), 11);
@@ -206,8 +192,7 @@ fn the_level_rounds_up_so_a_request_is_never_below_its_opp() {
 
 #[test]
 fn the_request_words_keep_the_preference_and_clear_package_control() {
-    // HWP: min 7:0, max 15:8, desired 23:16 (zeroed), EPP 31:24 and the
-    // activity window kept, package control (42) cleared.
+    // HWP: min 7:0, max 15:8, desired 23:16 (zeroed), EPP 31:24 and the activity window kept, package control (42) cleared.
     let cur = 0x80u64 << 24 | 0x33 << 16 | 40 << 8 | 8 | 1 << 42 | 0x155 << 32;
     let w = hwp_request(cur, 12, 24);
     assert_eq!(w & 0xFFFF_FFFF, 0x80 << 24 | 24 << 8 | 12);
@@ -247,8 +232,6 @@ fn only_the_actuators_registers_may_be_touched_from_another_cpu() {
         assert!(!is_remote_msr(m), "{m:#x}");
     }
 }
-
-// ── The actuator ─────────────────────────────────────────────────────────────
 
 #[test]
 fn the_slowest_opp_pins_each_cpu_at_its_own_lowest_level_and_the_fastest_releases_the_range() {
@@ -390,7 +373,6 @@ fn a_cpu_that_does_not_answer_fails_the_domain_but_is_not_condemned() {
     let r = st.actuator(Fake(&mut cpu)).set_opp(0, &opp(&m, 0, 0));
     assert!(matches!(r, Err(ActuateError::Fault(_))), "{r:?}");
     assert_eq!(min_max_hwp(cpu.get(0, IA32_HWP_REQUEST)), (8, 8), "the CPU that answered took it");
-    // It answers next time.
     cpu.mute.clear();
     st.actuator(Fake(&mut cpu)).set_opp(0, &opp(&m, 0, 0)).unwrap();
     assert_eq!(min_max_hwp(cpu.get(1, IA32_HWP_REQUEST)), (8, 8));
@@ -419,10 +401,6 @@ fn a_cpu_with_no_level_request_is_the_no_actuator_case() {
     assert_eq!(b.set_opp(MAX_DOMAINS - 1, &opp(&m, 0, 0)), Err(ActuateError::Unsupported), "a domain the model lacks");
     assert!(cpu.log.is_empty(), "nothing was touched");
 }
-
-// ── The sensor ───────────────────────────────────────────────────────────────
-
-// ── The meter ────────────────────────────────────────────────────────────────
 
 #[test]
 fn the_meter_is_found_on_the_first_sample_and_accumulates_after() {
@@ -470,13 +448,10 @@ fn no_meter_or_an_unreadable_one_is_looked_for_once() {
     assert_eq!(cpu.log.len(), n, "not asked again");
 }
 
-// ── The boot state ───────────────────────────────────────────────────────────
-
 #[test]
 fn the_boot_state_is_the_range_the_firmware_left_open() {
     let m = model(0);
-    // A level request leaves the part's whole range to the hardware: the
-    // fastest OPP of each domain is what a cap is lifted back to.
+    // A level request leaves the part's whole range to the hardware: the fastest OPP of each domain is what a cap is lifted back to.
     assert_eq!(boot_khz(hw(Perf::Hwp), &m, 0), Some(3_200_000));
     assert_eq!(boot_khz(hw(Perf::Cppc), &m, 1), Some(2_000_000));
     assert_eq!(boot_khz(hw(Perf::Hwp), &m, 2), None, "a domain the model lacks");
@@ -484,10 +459,7 @@ fn the_boot_state_is_the_range_the_firmware_left_open() {
     assert_eq!(boot_khz(hw(Perf::None), &m, 0), None);
 }
 
-// ── The runtime over the board ───────────────────────────────────────────────
-
-/// The package sensor's MSR: the status word the test sets, read as
-/// `IA32_PACKAGE_THERM_STATUS` (the only MSR the sensor may read).
+/// The status word the test sets, read as `IA32_PACKAGE_THERM_STATUS` (the only MSR the sensor may read).
 struct Status<'a>(&'a Cell<u64>);
 
 impl MsrBus for Status<'_> {
@@ -508,16 +480,13 @@ impl RootComplex for NoRoot {
     }
 }
 
-/// The limit of the Intel sensors below.
 const TJMAX_MDEG: i32 = 100_000;
 
-/// A readout of `c` degrees Celsius.
 fn heat(status: &Cell<u64>, c: i32) {
     status.set(1 << 31 | ((TJMAX_MDEG / 1000 - c) as u64) << 16);
 }
 
-/// The runtime over the sensor's board object paired with this module's
-/// actuator, the zone Kconfig would build (passive 75, hot 85, critical 100).
+/// The zone Kconfig would build: passive 75, hot 85, critical 100.
 struct Rig {
     rt: Runtime,
     st: X86Pstate,
@@ -558,8 +527,7 @@ fn heat_caps_the_clock_through_hwp_and_never_below_the_realtime_floor() {
     }
     assert_eq!(r.rt.dvfs.current(0), Some(2));
     assert_eq!(min_max_hwp(r.cpu.get(2, IA32_HWP_REQUEST)), (4, 20), "the one-OPP domain is not capped");
-    // The heat goes: the cap is released one step per read, and the range
-    // comes back.
+    // The heat goes: the cap is released one step per read, and the range comes back.
     heat(&r.status, 50);
     r.run(&Inputs::IDLE, 8, 12);
     for c in [0, 1] {
@@ -577,7 +545,6 @@ fn a_cpu_with_no_control_raises_the_level_instead_of_running_hot_unannounced() {
     r.run(&Inputs::IDLE, 0, 3);
     assert!(r.rt.last().level >= LEVEL_SLOW, "level {}", r.rt.last().level);
     assert!(r.cpu.log.is_empty(), "nothing was written or read on the CPU");
-    // Cool: nothing was ever moved, and nothing is.
     heat(&r.status, 40);
     r.run(&Inputs::IDLE, 3, 8);
     assert_eq!(r.rt.last().level, 0);
@@ -611,8 +578,7 @@ fn a_cool_machine_with_no_governor_is_not_touched() {
 
 #[test]
 fn the_governors_opp_reaches_the_cpu() {
-    // The WCET reference at the slowest OPP: the safety floor is that OPP, so
-    // the governor's request for it stands.
+    // The WCET reference at the slowest OPP: the safety floor is that OPP, so the governor's request for it stands.
     let mut r = rig(model(800_000), intel(0b011), Perf::Hwp);
     heat(&r.status, 40);
     let mut inp = Inputs::IDLE;

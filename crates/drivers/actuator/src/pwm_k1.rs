@@ -54,7 +54,7 @@ mod reg {
     pub const PWMCR: usize = 0x00;
     pub const PWMDCR: usize = 0x04;
     pub const PWMPCR: usize = 0x08;
-    /// `PWMCR_SD`.
+    /// `PWMCR_SD`. `pxa_pwm_config` sets it together with the prescale.
     pub const CR_SD: u32 = 1 << 6;
     /// Prescale field of `PWMCR`. `prescale > 63` is refused.
     pub const CR_PRESCALE_MASK: u32 = 0x3f;
@@ -62,9 +62,9 @@ mod reg {
     pub const DCR_FD: u32 = 1 << 10;
 }
 
-/// Function clock at the mux's reset selection (`pll1_d192_12p8`), in Hz.
-/// The APBC that selects and gates it is not modelled, so a board whose
-/// firmware left another parent will not match. See the module doc.
+/// Function clock at the mux reset parent (`pll1_d192_12p8`), in Hz.
+/// The APBC mux and gate are not programmed here. A board whose firmware
+/// left another parent will not match these periods.
 pub const FUNC_CLK_HZ: u64 = 12_800_000;
 
 /// `pwm0`'s window, and the step between `pwm0`..`pwm7`. Those eight are
@@ -72,7 +72,7 @@ pub const FUNC_CLK_HZ: u64 = 12_800_000;
 /// does not drive. `k1.dtsi`.
 pub const PWM0_BASE: usize = 0xD401_A000;
 pub const PWM_STRIDE: usize = 0x400;
-/// How many controllers sit in that contiguous block.
+/// Controllers in the `pwm0`..`pwm7` block. `pwm8` starts a second window.
 pub const BLOCK_CHANNELS: usize = 8;
 
 /// Hardware PWM number whose window starts at `base`, if it is in the
@@ -131,7 +131,7 @@ pub fn duty_pct_of(dcr: u32, pcr: u32) -> u32 {
     ((dcr as u64 * 100 + (pv + 1) / 2) / (pv + 1)).min(100) as u32
 }
 
-/// One PXA PWM controller.
+/// One output, one register window.
 pub struct PxaPwm<B> {
     bus: B,
 }
@@ -151,13 +151,12 @@ impl<B: Mmio> PxaPwm<B> {
         self.bus.write32(reg::PWMPCR, t.pv);
     }
 
-    /// One store to `PWMDCR`. The stop path (duty 0) and a duty change that
-    /// leaves the period alone both come through here.
+    /// One store to `PWMDCR`. Stop and disable use it, and leave `PWMCR` and `PWMPCR` alone.
     pub fn set_duty_reg(&self, dcr: u32) {
         self.bus.write32(reg::PWMDCR, dcr);
     }
 
-    /// Duty percent the part is programmed for, from [`duty_pct_of`].
+    /// Duty percent the registers describe, via [`duty_pct_of`].
     pub fn duty_pct(&self) -> u32 {
         let dcr = self.bus.read32(reg::PWMDCR);
         let pcr = self.bus.read32(reg::PWMPCR);
@@ -272,12 +271,11 @@ impl ChanState {
         self.stop_pct.store(NO_STOP, Ordering::SeqCst);
     }
 
-    /// Would `pct` percent move a held channel?
     fn refuses(&self, pct: u32) -> bool {
         matches!(self.held(), Some(h) if h != pct.min(100))
     }
 
-    /// Start driving. A channel that was never given a duty stays low.
+    /// A channel that was never given a duty stays low.
     pub fn enable<B: Mmio>(&self, pwm: &PxaPwm<B>) -> i32 {
         self.enabled.store(true, Ordering::Release);
         self.apply(pwm)
@@ -291,11 +289,10 @@ impl ChanState {
         0
     }
 
-    /// Set the period. -1, and no change, when [`timing_for`] refuses it.
-    /// `OUT_OF_RANGE` when the period is shorter than the duty. Clamping the
-    /// duty down to that period would be full duty. The duty keeps its
-    /// nanoseconds, and a held one keeps its percentage. Caller holds the
-    /// channel's configuration lock.
+    /// -1, and no change, when [`timing_for`] refuses the period.
+    /// `OUT_OF_RANGE` if the period is shorter than the duty. Clamping the
+    /// duty down to fit would be full duty. Unheld duty keeps its nanoseconds.
+    /// A held channel keeps its percentage. Caller holds the channel lock.
     pub fn set_period<B: Mmio>(&self, pwm: &PxaPwm<B>, period_ns: u32) -> i32 {
         if timing_for(period_ns).is_none() {
             return -1;
@@ -310,9 +307,8 @@ impl ChanState {
         self.apply(pwm)
     }
 
-    /// Duty in nanoseconds. `OUT_OF_RANGE` past the period. -1 on a held
-    /// channel unless this is the duty the stop holds. Caller holds the
-    /// channel's configuration lock.
+    /// `OUT_OF_RANGE` past the period. -1 on a held channel unless this is
+    /// the duty the stop holds. Caller holds the channel lock.
     pub fn set_duty<B: Mmio>(&self, pwm: &PxaPwm<B>, duty_ns: u32) -> i32 {
         if !crate::pwm_range::duty_fits(duty_ns, self.period_ns.load(Ordering::Acquire)) {
             return crate::pwm_range::OUT_OF_RANGE;
@@ -334,18 +330,17 @@ impl ChanState {
         }
     }
 
-    /// [`set_duty_pct`](ChanState::set_duty_pct), plus the duty percent the
-    /// registers describe after the write, read straight back
-    /// ([`PxaPwm::duty_pct`]). A write that did not land, or a disabled
-    /// channel, comes back as a different number. `None` when the period is
-    /// out of range. On a held channel a duty that would change it is refused
-    /// and the number is the stop's.
+    /// [`set_duty_pct`](ChanState::set_duty_pct), plus the percent
+    /// [`PxaPwm::duty_pct`] reads back. A write that did not land, or a
+    /// disabled channel, comes back as a different number. `None` when the
+    /// period is out of range. A held channel refuses a change and reports
+    /// the stop's duty.
     pub fn set_duty_pct_reporting<B: Mmio>(&self, pwm: &PxaPwm<B>, pct: u32) -> Option<u32> {
         self.write_pct(pwm, pct).map(|(applied, _)| applied)
     }
 
-    /// Shared by the two percent writers. The applied percent, and whether
-    /// the hold let the command stand (checked before the store and after).
+    /// Applied percent, and whether the hold let the command stand.
+    /// The hold is checked before the store and again after.
     fn write_pct<B: Mmio>(&self, pwm: &PxaPwm<B>, pct: u32) -> Option<(u32, bool)> {
         if let Some(h) = self.held().filter(|&h| h != pct.min(100)) {
             return Some((h, false));
@@ -358,13 +353,12 @@ impl ChanState {
         Some((pwm.duty_pct(), !self.refuses(pct)))
     }
 
-    /// Panic and safe-state duty write. No lock, and one store to `PWMDCR`,
-    /// after the stop is recorded (see the type doc). The cached duty becomes
-    /// the stop duty, and a writer inside [`PxaPwm::configure`] puts it back
-    /// when it finishes. The channel stays there until
-    /// [`release`](ChanState::release). A disabled channel, or one whose
-    /// period is out of range, is recorded as a stop to 0 whatever `pct`
-    /// asks, so this path cannot start an output, including through a later
+    /// Panic and safe-state duty. No lock: one store to `PWMDCR` after the
+    /// stop is recorded. The cached duty becomes the stop duty, and a writer
+    /// inside [`PxaPwm::configure`] puts that duty back when it finishes.
+    /// Stays until [`release`](ChanState::release). A disabled channel, or one
+    /// whose period is out of range, is recorded as a stop to 0 whatever
+    /// `pct` asks, so this path cannot start an output, even on a later
     /// `enable`.
     pub fn stop_to<B: Mmio>(&self, pwm: &PxaPwm<B>, pct: u32) {
         let (enabled, period_ns, _) = self.snapshot();

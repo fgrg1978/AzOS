@@ -126,6 +126,9 @@ fn a_listed_key_is_offered_then_signed_for() {
     assert_eq!((d.rule, d.verdict), (Rule::Login, Verdict::Admit));
     assert_eq!(d.subject, b"root");
     assert_eq!(d.key, Some(pubkey(&user_seed())));
+    let proof = d.report.as_ref().and_then(|r| r.proof.as_ref()).expect("an admission carries the client's signature for the kernel");
+    assert_ne!(proof.signature, [0u8; 64]);
+    assert_ne!(proof.session_id, [0u8; 32]);
 }
 
 #[test]
@@ -148,7 +151,7 @@ fn an_unknown_key_is_refused_and_recorded_with_its_fingerprint() {
     // The unsigned query is no record of the kernel's; the signed attempt is, a wrong secret.
     assert_eq!(
         (r[0].report.clone(), r[1].report.clone()),
-        (None, Some(Report { reason: 1, attempt: 0, user: b"mallory".to_vec() }))
+        (None, Some(Report { reason: 1, attempt: 0, user: b"mallory".to_vec(), proof: None }))
     );
     let line = String::from_utf8(r[0].line()).unwrap();
     assert!(line.contains("login refuse user=mallory key=SHA256:"), "{line}");
@@ -177,7 +180,7 @@ fn a_listed_key_with_someone_elses_signature_is_refused() {
     cl.take_type(MSG_USERAUTH_FAILURE);
     assert!(!srv.is_authenticated());
     assert_eq!(refused(&env)[0].why, "signature does not verify");
-    assert_eq!(refused(&env)[0].report, Some(Report { reason: 1, attempt: 0, user: b"root".to_vec() }));
+    assert_eq!(refused(&env)[0].report, Some(Report { reason: 1, attempt: 0, user: b"root".to_vec(), proof: None }));
 }
 
 #[test]

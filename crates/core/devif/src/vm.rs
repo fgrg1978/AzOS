@@ -1,40 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Vm` and `Vcpu` interfaces: the control plane of a guest.
-//!
-//! A guest is a `[guest.NAME]` row of the signed topology, admitted at boot
-//! (crates/core/hv). Its endpoints are kernel-hosted: `endpoint = "vm.<n>"`
-//! names VM `n` (the row's position; badge `n + 1`), `endpoint =
-//! "vcpu.<n>.<k>"` its virtual CPU `k` (badge `(n + 1) << 8 | k`). The rights
-//! are the usual op classes: `READ` observes, `WRITE` acts on a running guest
-//! (an interrupt, a wake-up), `EXEC` controls its life and layout.
-//!
-//! # What the monitor hands the kernel, and how
-//!
-//! The VM's ring-3 monitor (`VMMD.ELF`) makes the memory a guest uses and
-//! attaches it to the VM; the kernel keeps its own reference on each object
-//! until `destroy`. Every capability in a request is *resolved in place* in
-//! the caller's table (the entries are not moved, as `Uart::attach`'s are
-//! not): it must be a memory object or port the caller made, with the rights
-//! the op says.
-//!
-//! * [`Vm::ram`]: a MemObj becomes guest RAM at a guest-physical address
-//!   (stage-2 mapping over its frames). Repeatable: a MemObj holds at most
-//!   `MAX_MEMOBJ_PAGES` pages, so a guest is many.
-//! * [`Vm::traps`]: the page of the trap and completion rings and the event
-//!   port that wakes the monitor when a guest access needs a device model.
-//! * [`Vm::net`]: the ring region of the guest's NIC; attaching it is the
-//!   guest's egress to the network, so the VM's envelope is asked first.
-//!
-//! The data plane is not calls: a guest's device accesses reach the monitor
-//! on the trap ring (`azos_hv::trapwire`) and nothing a guest does needs a
-//! call on these interfaces. The calls are authority (attach, start, stop)
-//! and the one wake-up a device model owes a vCPU waiting on its answer
-//! ([`Vcpu::kick`]).
-//!
-//! A vCPU is a kernel thread on a hart that holds no deadline reservation.
-//! `start` is `UNSUPPORTED` where the ISA's entry into a guest is not wired
-//! (the guest-boot step, S6): there a VM can be built and served, not run.
+//! Request handles stay in the caller's table. They must name caller-created objects or ports with the required rights.
+//! The kernel retains attachments until `destroy`. The monitor must kick a waiting vCPU after posting a completion.
 
 use crate::outcome::Out;
 use azos_idl::{azos_interface, Cap};
@@ -44,14 +11,11 @@ pub const VM_ID: u32 = 0x564D_0001;
 /// The `Vcpu` interface id (ASCII "VM", then 0002).
 pub const VCPU_ID: u32 = 0x564D_0002;
 
-/// What a `Cap<GuestRam>` names: a memory object the caller made (read-write,
-/// not shared with a clone) that becomes a range of the guest's RAM.
+/// A caller-created read-write memory object not shared with a clone.
 pub struct GuestRam;
-/// What a `Cap<TrapPage>` names: one page, [`TRAP_PAGE_BYTES`] of it laid out
-/// as `azos_hv::trapwire`, shared between the kernel and the monitor.
+/// A shared page with [`TRAP_PAGE_BYTES`] laid out as `azos_hv::trapwire`.
 pub struct TrapPage;
-/// What a `Cap<EventPort>` names: a port (`WRITE`) that gets an event when a
-/// trap is posted. The monitor sleeps on it.
+/// A `WRITE` port notified when a trap is posted.
 pub struct EventPort;
 /// What a `Cap<NicRing>` names: the region of the guest NIC's ring pair.
 pub struct NicRing;
@@ -67,9 +31,8 @@ pub const RUN_RUNNING: u64 = 1;
 /// which (`azos_hv::run::fault_code`).
 pub const RUN_FAULTED: u64 = 2;
 
-/// [`Vcpu::state`], when [`RUN_RUNNING`]: bit set while the thread holds the
-/// guest ([`Vcpu::pause`] was asked and the thread took the hold). The vCPU
-/// still runs in every other sense: it is not stopped, and its state is kept.
+/// With [`RUN_RUNNING`], set only after the vCPU thread has taken the requested pause.
+/// Pausing preserves the vCPU's state.
 pub const RUN_PAUSED: u64 = 1 << 8;
 
 /// [`Vm::window`]'s `space`: guest-physical addresses.
@@ -92,6 +55,8 @@ pub const fn vcpu_badge(n: u32, k: u32) -> u32 {
     (n + 1) << 8 | k
 }
 
+/// `vm.<n>` names signed-topology guest row `n` with badge `n + 1`.
+/// `READ` observes, `WRITE` acts on a running guest, and `EXEC` controls life and layout.
 #[azos_interface(id = 0x564D_0001, level = 1)]
 pub trait Vm {
     /// The VM's life: 0 admitted, 1 created. Needs `READ`.
@@ -128,6 +93,7 @@ pub trait Vm {
     /// such an object or a range outside the window; `BUSY` unless the VM is
     /// created, or while a vCPU runs; `FAULT` when the tables ran out of
     /// memory (nothing of this call stays mapped). Needs `EXEC`.
+    /// Multiple calls are supported because each object holds at most `MAX_MEMOBJ_PAGES` pages.
     fn ram(&mut self, mem: Cap<GuestRam>, gpa: u64) -> Out<()>;
     /// Attach the trap page and the event port `events` (a port with `WRITE`):
     /// a guest access to a window is posted on the page's trap ring and
@@ -146,6 +112,8 @@ pub trait Vm {
     fn net(&mut self, ring: Cap<NicRing>) -> Out<()>;
 }
 
+/// `vcpu.<n>.<k>` uses the VM badge in the high byte and CPU index `k` in the low byte.
+/// A vCPU runs as a kernel thread on a hart with no deadline reservation.
 #[azos_interface(id = 0x564D_0002, level = 1)]
 pub trait Vcpu {
     /// The virtual interrupt lines raised and not yet taken, bit `n` for line

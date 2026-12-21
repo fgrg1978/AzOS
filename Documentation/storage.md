@@ -38,8 +38,8 @@ open-file table (one inode per open file); it holds no directory tree.
 and directories) per instance, with file data on the kernel heap. The bounds
 (Kconfig `TMPFS_MAX_FILES`, `TMPFS_MAX_KB`) apply to each instance:
 
-* A full entry table refuses the next create or `mkdir` with `NoSpace`
-  (`ENOSPC`); nothing is evicted for a slot.
+* A full entry table refuses the next create or `mkdir` with `NoSpace`;
+  nothing is evicted for a slot.
 * A write that would pass `TMPFS_MAX_KB` is refused with `NoSpace` on `/`:
   the system does not drop a file it was asked to keep. `/tmp` is scratch
   space (the bound and the eviction are tmpfs's original design): there the
@@ -84,7 +84,7 @@ below are its synchronous helpers.
 | `Queued` | `blkdev::Queued`, over `crates/drivers/block/src/queue.rs` | Default backend: the device bound to the block request layer. Every method is a request for the caller's Domain that waits for its outcome. |
 | virtio-blk | `crates/drivers/virtio/src/virtio/blk.rs` | A hardware queue (`HwQueue`, `crates/drivers/api/src/block.rs`) the layer is bound to when no NVMe controller or AHCI disk was attached. |
 | NVMe | `crates/drivers/block/src/nvme.rs` | Cargo feature `nvme` (Kconfig `DRV_NVME`), a hardware queue too; bound first when a controller was attached before `blkdev::init`. |
-| AHCI | `crates/drivers/block/src/ahci.rs` | Cargo feature `ahci` (Kconfig `DRV_AHCI`), a hardware queue too: a SATA disk behind an AHCI 1.3 host (PCI class 01:06:01). Bound when no NVMe controller was attached first. One command in the device at a time (NCQ off), READ/WRITE DMA EXT through a PRDT over `AHCI_XFER_KB` of staging pages, FLUSH CACHE EXT (a disk whose IDENTIFY lacks it, or that aborts it, answers a flush `Unsupported`), no FUA (SATA has it only inside NCQ), no discard. Completes by MSI, polled without a route. |
+| AHCI | `crates/drivers/block/src/ahci.rs` | Cargo feature `ahci` (Kconfig `DRV_AHCI`), a hardware queue too: a SATA disk behind an AHCI 1.3 host (PCI class 01:06:01). Bound when no NVMe controller was attached first. READ/WRITE FPDMA QUEUED when the disk and the HBA have NCQ (READ/WRITE DMA EXT one at a time otherwise), through a PRDT over `AHCI_XFER_KB` of staging per slot; FUA where IDENTIFY word 84 has it, TRIM by DATA SET MANAGEMENT where word 169 has it; FLUSH CACHE EXT, or FLUSH CACHE on a disk with only the 28-bit command (a disk with a write cache and neither fails the flush, one without a cache answers `Unsupported`, an aborted flush is an I/O error). The HBA reaches only pages mapped through its function's DMA domain and is told their bus addresses; the domain is enabled before the port's FIS receiver starts. Completes by MSI, polled without a route. |
 | `Mmc` | `crates/drivers/block/src/mmc.rs`, `blkdev::Mmc` | SDHCI SD/eMMC controller driver (the SpacemiT K1, feature `k1`; QEMU's `sdhci-pci` under `mmc-pci`). Data moves by ADMA2 (one descriptor per bounce page, up to 128 sectors per command) and completes by the controller's interrupt through the `irq-thread`; until the line is routed it polls. |
 | `DwMshc` | `crates/drivers/block/src/dwmshc.rs`, `blkdev::DwMshc` | Synopsys DesignWare MSHC SD driver (the VisionFive 2's microSD socket, `starfive,jh7110-mmc`, feature `vf2`), bound from the device-tree node by the hardware bus (`dw-mshc`). Data moves by the controller's IDMAC over a chain of descriptors (one per bounce page, up to 128 sectors per command; the bounce pages and the chain sit below 4 GiB and are bracketed with the DMA domain's cache maintenance); multi-block transfers are closed with an explicit CMD12. The card is identified at 400 kHz, takes 4-bit mode and 25 MHz, then high speed (50 MHz) when CMD6 says it has it; its capacity is read from the CSD. Completion is by the controller's interrupt (the waiter lists itself in a `DeviceWait`, looks again, then sleeps for at most one slice); until the line is routed it polls. Not driven: the eMMC (`non-removable`), UHS modes, tuning. |
 
@@ -120,7 +120,7 @@ The class driver is in [drivers.md](drivers.md).
 | `flush` | `BlockDev::flush` after the real-time check. |
 | `set_read_observer`, `set_write_observer` | Install the single `fn(u64, u32)` observer of each kind (`write_observer.rs`). The FAT32 block cache registers both. |
 | `write_observer::set_account` | The write ledger: a `fn(u32, u64)` called once per write request the device completed (the request layer's completion, and the SD/eMMC backend's write), with the owner Domain and the bytes. The kernel registers `azos_sched::domain::add_written`; the per-Domain and total counters are published under `metrics/storage`. A failed write, a flush and a discard count nothing. |
-| `set_rt_io_check` | Kconfig `RT_BLOCK_IO_CHECK`: a hook run at every entry; the kernel's check panics, naming the task, when a real-time task reaches the block layer. |
+| `set_rt_io_refusal`, `rt_io_check`, `rt_io_refused` | The hook run at every entry: it answers whether the caller is a real-time task. A real-time task is refused with `BlockError::Refused` (`Status::Refused` on the io_ring inline path) before any request exists, in every build; the kernel's hook records `Rule::RtBlockIo` and names the task on the console. `rt_io_refused` counts the refusals since boot. |
 | `io_errors` | Count of failed reads and writes, injected ones included (only with fault injection built in). |
 
 Every entry that runs the real-time check also calls `lockdep::might_wait_device`, so entering the block
@@ -189,10 +189,13 @@ waited for without it.
   device and programs it again over the same rings, once per boot; the next
   one latches the driver failed until reboot (see "A device that stops
   answering"). A completion naming no slot in flight latches it at once.
-* **AHCI** has one slot: the HBA's other 31 are never used, because NCQ is
-  off and the commands used are not queued. `claim` answers `Busy` while the
-  slot is held and the layer keeps the rest queued. The slot owns
-  `AHCI_XFER_KB` of bounce pages named by the command table's PRDT. A fatal
+* **AHCI** uses as many slots as the smallest of the disk's NCQ depth, the
+  HBA's slots and `AHCI_NCQ_DEPTH` (one without NCQ on either side); a flush
+  or a TRIM is not queued and waits for the queue to drain. `claim` answers
+  `Busy` while every slot is held and the layer keeps the rest queued. Each
+  slot owns one physically contiguous run of `AHCI_XFER_KB` of staging,
+  mapped once in the DMA domain and named page by page by the command
+  table's PRDT. A fatal
   port error fails the command and restarts the port; a command past its
   budget resets the HBA and brings the port up again (the same disk, by
   IDENTIFY), once per boot; the next one latches the driver dead.
@@ -221,6 +224,28 @@ waited for without it.
   over the same pages (admin queue, queue count, every I/O pair), once per
   boot; the next one, or a completion naming no command in flight on its
   queue, latches the driver failed.
+* **DMA confinement (NVMe, AHCI).** Both drivers declare
+  `dma=IOMMU_STORAGE_TRANSLATE` in `crates/drivers/block/hwbus.ids`: with that
+  Kconfig symbol and an IOMMU unit, the boot gives each controller's PCI
+  function a translating domain of its own, and the controller reaches only
+  the pages its driver mapped through it, by the bus addresses it is told
+  (`dma_pages::alloc_mapped`). With `DEVICE_FAIL_CLOSED` the function is
+  `Block` from `iommu_init` until the driver enables the domain
+  (`DmaDomain::enable`), so no DMA passes untranslated during bring-up. NVMe
+  maps its admin and I/O queues, every slot's bounce and PRP-list pages and
+  its MSI-X doorbells, enables the domain, then sets `CC.EN`. AHCI maps its
+  command-list page (command list, received-FIS area, IDENTIFY buffer) and
+  its MSI doorbell, enables the domain, then points a port at that page; each
+  slot's command table and staging run are mapped into the live domain before
+  a command names them. A controller reset or a port restart reuses those
+  mappings. A failed bring-up stops the controller, then unmaps and frees its
+  pages; a controller that does not confirm it stopped keeps them mapped and
+  allocated, and a page the domain may still map after a refused map never
+  goes back to the allocator. Without the symbol the function has no domain
+  of its own: the controller is told physical addresses and the function is
+  unconfined (blocked with `DEVICE_FAIL_CLOSED`, in pass-through without it;
+  see `Documentation/drivers.md`). Without an IOMMU unit nothing translates
+  the controller's DMA.
 
 ### The request layer's scheduler (`BLK_IOSCHED`)
 
@@ -256,9 +281,9 @@ free slot behind bulk traffic, is started before every other, and is not
 merged with ordinary ones; the same task's next request is ordinary once the
 record is durable. Hardware command slots are not reserved, so it waits for at
 most the earliest command in flight. A real-time task is not let in by this:
-`blkdev` runs the real-time check before a request exists (it panics only with
-Kconfig `RT_BLOCK_IO_CHECK`, a development-build option), and a real-time
-task's record still reaches the medium through the ring and the log flusher.
+`blkdev` runs the real-time check before a request exists and refuses the
+task with `BlockError::Refused`, in every build; a real-time task's record
+still reaches the medium through the ring and the log flusher.
 
 ### A device that stops answering
 
@@ -607,8 +632,8 @@ Source: `crates/fs/src/fat32.rs`, `crates/fs/src/bcache.rs`,
 
 File data of a filesystem whose `FileSystem::page_cached()` is true goes
 through the unified page cache. FAT32 and tmpfs (`/` and `/tmp`) return true; azvol does not. A file
-of a backend that does not has no page source, so `NODE_MMAP` of it answers
-`-ENODEV`: an azvol file cannot be mapped, on purpose, because azvol's `read`
+of a backend that does not return true has no page source, so `NODE_MMAP` of it answers
+`NoDevice`: an azvol file cannot be mapped, on purpose, because azvol's `read`
 and `write` go to the volume and not through the cache, so a mapping would not
 see them. A backend must also be `streaming()`.
 
@@ -616,8 +641,8 @@ The cache is the one `mmap` maps (see [memory.md](memory.md#page-cache-as-a-page
 one `MemKind::Paged` MemObj per aligned 64-page window of a file, filled and
 written back through `FsPageBacking` (`crates/fs/src/pagecache.rs`), which
 wraps the filesystem's `read_at` and `write_at`. One `FsPageBacking` exists per
-filesystem (`backing_of`, at most 8 distinct), so a `write` and a `MAP_SHARED`
-store meet in one frame.
+filesystem (`backing_of`, at most 8 distinct), so a `write` and a store through a
+shared mapping meet in one frame.
 
 `azos_fs` cannot name the object table, so the kernel installs the cache as a
 table of function pointers, `PageCacheHooks`
@@ -793,7 +818,7 @@ sealed; they hold geometry, allocation state and tags.
   superblock's `key_id` is a second, independent derivation, compared first so a
   wrong key is `Error::WrongKey` before any data is touched. `wrapped_key` stays
   zero. In the kernel the master key of a sealed `[volume.NAME]` row is
-  derived with HKDF from the device seed (`kernel/src/boot/azvol_key.rs`), the seed being the one the
+  derived with HKDF from the device seed (`crates/fs/src/azvol/key.rs`), the seed being the one the
   `LinkKey` endpoint keeps in its reserved sector; it is never handed to ring 3.
 * Entry points: `Volume::format_sealed`, `Volume::mount_sealed`.
 
@@ -896,7 +921,7 @@ Source: `crates/fs/src/azvol/mod.rs`, `crates/fs/src/azvol/layout.rs`,
 `crates/fs/src/azvol/seal.rs`, `crates/fs/src/azvol/check.rs`,
 `crates/fs/src/azvol/mount.rs`, `crates/fs/src/azvol/dev.rs`,
 `crates/fs/src/azvol/verity.rs`,
-`crates/fs/src/probe.rs`, `kernel/src/boot/azvol.rs`, `kernel/src/boot/azvol_key.rs`,
+`crates/fs/src/probe.rs`, `kernel/src/boot/azvol.rs`, `crates/fs/src/azvol/key.rs`,
 `crates/core/topology/src/types.rs`, `tools/image/mkazvol.py`.
 
 ## Directory capabilities and `Cap<Dir>` namespaces
@@ -977,7 +1002,7 @@ a link is refused, not followed).
 
 | Layer | Item |
 |-------|------|
-| Invoke op | `NODE_OPENAT` (`sys_file_openat_typed`): `a0` is the directory capability, `a1` a NUL-terminated relative name, `a2` the flags. It checks `READ` on the directory, copies the name from user space, checks write authority if the flags change the tree, joins, opens, and mints a `Cap<File>` naming the descriptor in the caller's own table. Errors: `-ECAPKIND` for a handle that is not a directory, `-ECAPPERMS` when no held tree with `WRITE` covers the result. |
+| Invoke op | `NODE_OPENAT` (`sys_file_openat_typed`): `a0` is the directory capability, `a1` a NUL-terminated relative name, `a2` the flags. It checks `READ` on the directory, copies the name from user space, checks write authority if the flags change the tree, joins, opens, and mints a `Cap<File>` naming the descriptor in the caller's own table. Errors: `CapKind` for a handle that is not a directory, `CapPerms` when no held tree with `WRITE` covers the result. |
 | Seam | `FileOps::open_at(root, rel, flags)` in `crates/core/syscall/src/file_ops.rs` |
 | VFS | `vfs_open_at(table, root, rel, flags)` joins and opens the resolved path. `vfs_open(table, path, flags)` is `vfs_open_at(ROOT_DIR, ...)` for the kernel's own boot, recovery and spawn reads. |
 | User library | `azos_libsys::fs::open_at(dir: CapRef<Dir>, rel, flags) -> Result<Cap<File>, FsError>` and `fs::root()` in `crates/core/libsys/src/fs.rs` |

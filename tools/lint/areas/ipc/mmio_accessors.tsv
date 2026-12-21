@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# tools/lint/mmio_accessors.py: the raw volatile accesses of the tree, per file:
+# <count><TAB><file><TAB><what they touch>. Edited by hand: memory, or a device
+# register the ISA crate or the EL2 monitor reaches itself; a driver's register
+# goes through azos_drvkit::Mmio instead.
+1	crates/core/ipc/src/io_ring.rs	a submission entry in a user-shared ring
+3	crates/core/ipc/src/trace.rs	kernel text (jump sites)
+5	userspace/tests/ipctest/src/main.rs	shared memory and ring windows

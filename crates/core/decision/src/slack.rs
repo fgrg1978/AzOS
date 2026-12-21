@@ -1,21 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The slack of a decision: the smallest change in one input that would have
-//! flipped its outcome, in a unit the rule names. A refusal's slack is how
-//! much more the input would have had to give ("3 pages over the budget"), an
-//! admission's how much worse it could have been.
-//!
-//! Stored in the full form of the record ([`crate::ProvenanceRecord::slack`],
-//! with `slack_unit`) only with Kconfig `DECISION_SLACK` (cargo feature
-//! `decision-slack`); without it every [`Slack::of`] is [`Slack::NONE`]
-//! and the sites compile to the call they made before. A refusal's slack is
-//! never an input of the verdict: the replay tool recomputes it from the
-//! record's numbers and holds the stored one to it.
+//! Smallest change in one input that would have flipped the outcome, in the rule's unit.
+//! Stored only with `decision-slack`. Replay recomputes it from the record and checks the stored value. It never feeds the verdict.
 
-/// Built in (Kconfig `DECISION_SLACK`).
 pub const ON: bool = cfg!(feature = "decision-slack");
 
-/// What the margin counts.
 pub mod unit {
     pub const NONE: u8 = 0;
     pub const PAGES: u8 = 1;
@@ -24,7 +13,6 @@ pub mod unit {
     pub const NS: u8 = 4;
 }
 
-/// The suffix `why` prints after the margin.
 pub const fn unit_name(u: u8) -> &'static str {
     match u {
         unit::PAGES => "pg",
@@ -35,7 +23,6 @@ pub const fn unit_name(u: u8) -> &'static str {
     }
 }
 
-/// A margin and its unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Slack {
     pub unit: u8,
@@ -45,14 +32,12 @@ pub struct Slack {
 impl Slack {
     pub const NONE: Slack = Slack { unit: unit::NONE, margin: 0 };
 
-    /// A slack of `margin` in `unit`, whatever the build: what the replay tool
-    /// computes.
+    /// Margin in `unit` on every build. Replay uses this.
     pub const fn new(unit: u8, margin: u64) -> Slack {
         Slack { unit, margin }
     }
 
-    /// [`Slack::new`] where the build records slack, [`Slack::NONE`] where it
-    /// does not: what a decision site passes.
+    /// [`Slack::new`] when `ON`, otherwise [`Slack::NONE`]. A decision site passes this.
     #[inline(always)]
     pub const fn of(unit: u8, margin: u64) -> Slack {
         if ON { Slack::new(unit, margin) } else { Slack::NONE }

@@ -15,17 +15,34 @@ static LINUX_RUNTIME_ELF: &[u8] = include_bytes!(concat!(env!("AZOS_OUT"), "/bui
 #[cfg(all(feature = "personality-linux-runtime", not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64"))))]
 compile_error!("Kconfig PERSONALITY_LINUX_RUNTIME hosts the Linux personality on riscv64, aarch64 and x86_64 only");
 
+/// The Linux vDSO object of this ISA (`userspace/services/lxvdso`), embedded so the kernel image's signature covers it.
+#[cfg(all(feature = "personality-linux", target_arch = "riscv64"))]
+static LINUX_VDSO_SO: &[u8] = include_bytes!(concat!(env!("AZOS_OUT"), "/build/linux-vdso-riscv64.so"));
+#[cfg(all(feature = "personality-linux", target_arch = "aarch64"))]
+static LINUX_VDSO_SO: &[u8] = include_bytes!(concat!(env!("AZOS_OUT"), "/build/aarch64/linux-vdso-aarch64.so"));
+#[cfg(all(feature = "personality-linux", target_arch = "x86_64"))]
+static LINUX_VDSO_SO: &[u8] = include_bytes!(concat!(env!("AZOS_OUT"), "/build/x86_64/linux-vdso-x86_64.so"));
+
 /// Ring 3 maps this read-only at `VDSO_USER_BASE`. `timebase_hz` is Kconfig `TIMER_FREQ`.
 /// `VDSO_FLAG_RDTIME_NATIVE`: riscv64 after the boot hart's `time` probe. x86_64 and aarch64 publish `counter_scale` for `rdtsc` or `cntvct_el0`.
 pub(crate) fn install_vdso(timebase_hz: u64, counter_scale: Option<(u64, u64, u64)>) {
     {
+        // Exercise a publication before the page exists, without crediting input.
+        #[cfg(feature = "ktest")]
+        azos_crypto::rng::fill_any(&mut [0]);
         azos_mm::vdso::vdso_init();
+        azos_mm::vdso::vdso_set_rng(azos_crypto::rng::generation(), azos_crypto::rng::seeded());
+        #[cfg(feature = "ktest")]
+        super::entropy_pool::observe_initial_publication();
         // `spawn` maps this into every Linux process.
         #[cfg(feature = "personality-linux-runtime")]
         azos_sched::foreign::set_runtime_image(LINUX_RUNTIME_ELF);
         // The riscv64 sigreturn trampoline Linux handlers return to.
         #[cfg(feature = "personality-linux")]
         azos_mm::vdso::code_page_init(&azos_linux_abi::signal::RV_SIGRETURN_CODE);
+        // `spawn` and `execve` map this into every Linux process and name it in `AT_SYSINFO_EHDR`.
+        #[cfg(feature = "personality-linux")]
+        azos_sched::linux_vdso::set_image(LINUX_VDSO_SO);
         #[cfg(not(feature = "personality-linux"))]
         azos_mm::vdso::code_page_init(&[]);
         if azos_limits::SYSCALL_VDSO_ONLY {
@@ -375,6 +392,8 @@ pub(crate) static FD_TABLE_ADDR: core::sync::atomic::AtomicUsize =
 
 #[inline(always)]
 pub(crate) fn install_ring3_seams() {
+    // Without a registered place no microphone or camera opens: the console is the indicator.
+    azos_devhost::effect::set_indicator(azos_devhost::effect::console_indicator);
     // A hosted op's refusal is recorded by the dispatcher's recorder. The device hosts below it cannot name that.
     azos_devhost::denial::set_sink(azos_syscall::handlers::note_typed_denial_recorded);
     azos_devhost::denial::set_untyped_sink(azos_syscall::handlers::record_cap_denial);

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Block` interface's request descriptor: its wire form and the one
-//! refusal both sides of an endpoint apply (`BlockRequest::check`).
+//! Wire form of a `Block` request, and the refusal both sides apply in `BlockRequest::check`.
 
 use azos_devif::block::*;
 use azos_devif::{outcome, Reader, Wire, Writer};
@@ -36,8 +35,7 @@ fn request_crosses_as_its_eight_words_and_back() {
     assert!(r.finish().is_ok());
 }
 
-/// A word that does not fit its field is a malformed message, not a wrapped
-/// value (a count of 2^32 + 1 must not read as 1).
+/// A word wider than its field is malformed, not wrapped (a count of 2^32 + 1 must not read as 1).
 #[test]
 fn request_word_wider_than_its_field_is_malformed() {
     let mut m = MsgDesc { version: MSG_VERSION, ..MsgDesc::default() };
@@ -52,8 +50,7 @@ fn request_word_wider_than_its_field_is_malformed() {
     assert!(r.finish().is_err());
 }
 
-/// CANARY of the layer: a request that belongs to nobody is refused, before
-/// its shape is looked at.
+/// CANARY: a request that belongs to nobody is refused, before its shape is looked at.
 #[test]
 fn request_without_an_owner_is_refused() {
     let mut r = BlockRequest::rw(false, 8, 1, OWNER_NONE);

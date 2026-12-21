@@ -186,7 +186,7 @@ pub const RTE_MASKED: u64 = 1 << 16;
 pub const RTE_LEVEL: u64 = 1 << 15;
 pub const RTE_ACTIVE_LOW: u64 = 1 << 13;
 
-/// `None` above 255: an IOAPIC carries an 8-bit APIC ID, and remapping is not implemented.
+/// Compatibility format. `None` above 255: the field is an 8-bit APIC ID; [`rte_remapped`] names an IRTE instead.
 pub const fn rte(vector: u8, dest_apic: u32, level: bool, active_low: bool, masked: bool) -> Option<u64> {
     if dest_apic > 0xFF {
         return None;
@@ -202,6 +202,57 @@ pub const fn rte(vector: u8, dest_apic: u32, level: bool, active_low: bool, mask
         w |= RTE_MASKED;
     }
     Some(w | ((dest_apic as u64) << 56))
+}
+
+pub const RTE_REMAP_INDEX15: u64 = 1 << 11;
+pub const RTE_REMAP_FORMAT: u64 = 1 << 48;
+
+/// Remappable format (VT-d, I/OxAPIC programming): format bit 48, `Interrupt_Index[14:0]` in 63:49, `[15]` in bit 11, bits 10:8 zero.
+/// Delivery mode, destination and the delivered vector come from the IRTE; `vector` is the RTE field, which a level EOI matches.
+pub const fn rte_remapped(index: u16, vector: u8, level: bool, active_low: bool, masked: bool) -> u64 {
+    let mut w = RTE_REMAP_FORMAT | vector as u64 | ((index as u64 & 0x7FFF) << 49);
+    if index & 0x8000 != 0 {
+        w |= RTE_REMAP_INDEX15;
+    }
+    if level {
+        w |= RTE_LEVEL;
+    }
+    if active_low {
+        w |= RTE_ACTIVE_LOW;
+    }
+    if masked {
+        w |= RTE_MASKED;
+    }
+    w
+}
+
+/// EOI register of an IOAPIC at version [`IOAPIC_EOI_VERSION`] or later: write the pin, the RTE vector of a remapped line.
+pub const IOAPIC_EOI: usize = 0x40;
+pub const IOAPIC_EOI_VERSION: u32 = 0x20;
+
+/// `ver` is the version register.
+pub const fn ioapic_has_eoi(ver: u32) -> bool {
+    ver & 0xFF >= IOAPIC_EOI_VERSION
+}
+
+/// A level pin needs the EOI register (the RTE vector is the pin, so the LAPIC's broadcast EOI no longer matches), and the IOAPIC needs a requester id.
+pub const fn remap_ok(level: bool, eoi_reg: bool, rid: u32) -> bool {
+    rid != azos_arch_api::MSI_RID_NONE && (!level || eoi_reg)
+}
+
+/// A live compatibility RTE (vector set) that was routed, as opposed to masked and empty.
+pub const fn rte_routed(low: u32) -> bool {
+    low & 0xFF != 0
+}
+
+/// APIC id of a compatibility RTE's high word.
+pub const fn rte_dest(high: u32) -> u32 {
+    high >> 24
+}
+
+/// A routed compatibility RTE rewritten to name table entry `index`: trigger, polarity and mask kept, the pin number as the RTE vector.
+pub const fn rte_to_remapped(low: u32, index: u16, pin: u32) -> u64 {
+    rte_remapped(index, pin as u8, low as u64 & RTE_LEVEL != 0, low as u64 & RTE_ACTIVE_LOW != 0, low as u64 & RTE_MASKED != 0)
 }
 
 

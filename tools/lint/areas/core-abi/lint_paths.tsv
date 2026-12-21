@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Paths of the lints of this area (tools/lint/lint_select.py): label, TAB, globs.
+abi snapshot lint	@kconfig crates/** lx/** userspace/lib/** userspace/tests/**
+kernel consts export	@kconfig tools/gate/ci_full.sh
+service map lint	@cargo @depdir crates/** arch/** kernel/** tools/lint/areas/core-abi/services.tsv tools/lint/service_*
+service hot lint	@cargo @depdir crates/** arch/** kernel/** tools/lint/areas/core-abi/services.tsv tools/lint/service_*

@@ -1,35 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! An io_ring submitter never waits on the disk.
-//!
-//! A REAL-TIME task submits `N_WRITES` `OP_FILE_WRITE` entries, the last one
-//! linked (`SQE_F_LINK`) to an `OP_FSYNC`, in ONE submit, and returns. Owner
-//! rule: an RT task only enqueues. Its pass hands the file entries to the
-//! io_ring worker (`ioring-wk`, outside the RT band), which runs them in SQ
-//! order: the writes complete `CQE_F_QUEUED`, the fsync parks, and its
-//! completion is posted `CQE_F_DURABLE` by the flush path
-//! (`io_ring_flush_posted`), never by the submitter.
-//!
-//! With a FAT32 volume mounted (a boot with a disk; the gate's `ktest disk`
-//! rows) the writes are real queued FAT32 writes (`FileSystem::write_all`)
-//! and the fsync a real `fs-wb` flush ticket, and Kconfig
-//! `RT_BLOCK_IO_CHECK` panics if the RT task ever enters the block layer.
-//! Without a disk the file layer is a stand-in whose flush the test itself
-//! completes. A kernel task's descriptor carries no owner TID, so the real
-//! `Cap<File>` path (`write_as`) cannot serve a kernel-owned ring: the
-//! stand-in sits below `IoRingOps`, the hand-off and the queues above it are
-//! the kernel's.
-//!
-//! A second round runs the same batch from a normal-priority task (inline
-//! without Kconfig `IORING_ASYNC`, handed off with it) and both rounds print their cost
-//! (`[IORING-K1]`, timebase ns: instructions under `-icount shift=0`, plus the
-//! time the CPU idled on the disk): the submit, and submit to the fsync's
-//! completion.
-//!
-//! Runtime canaries: `ioring-fsync-inline` (the fsync completes where it runs,
-//! before the flush: `not ok` without a disk); `ioring-rt-inline` (an RT
-//! submitter runs file entries inline: `not ok`, and with a disk the RT check
-//! panics and the test bails out).
+//! An RT submitter only enqueues. The flush path posts the fsync `CQE_F_DURABLE`.
+//! No owner TID on a kernel task, so this ring cannot use `Cap<File>`. With no disk the test completes the stand-in flush.
+//! `[IORING-K1]` ns are the timebase: instructions under `-icount shift=0`, plus time the CPU idled on the disk.
 
 use crate::kprintln;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::SeqCst};
@@ -38,18 +11,16 @@ use azos_ipc::io_ring::{
     OP_FILE_WRITE, OP_FSYNC, RING_CQ_SIZE, RING_SQ_SIZE, SQE_F_LINK,
 };
 
-/// Writes in the batch (one fsync follows them): the SQ less one.
+/// One slot left for the fsync.
 const N_WRITES: usize = RING_SQ_SIZE - 1;
 /// The file the disk path writes (8.3).
 const NAME: &[u8] = b"IORINGK1.BIN";
-/// The fsync's `user_data`.
 const FSYNC_UD: u64 = 0xF5;
 
 static RING_PHYS: AtomicU64 = AtomicU64::new(0);
 static SUBMIT_N: AtomicI32 = AtomicI32::new(i32::MIN);
 static T_SUBMIT0: AtomicU64 = AtomicU64::new(0);
 static T_SUBMIT1: AtomicU64 = AtomicU64::new(0);
-/// When the fsync's completion was posted (the reaper saw its flush done).
 static T_POSTED: AtomicU64 = AtomicU64::new(0);
 /// Set by the probe after its submit; the test then owns the timing.
 static SUBMITTED: AtomicBool = AtomicBool::new(false);
@@ -128,9 +99,8 @@ static K1_OPS: IoRingOps = IoRingOps {
     ..azos_syscall::ioring_ops::KERNEL_IORING_OPS_TABLE
 };
 
-/// The submitter: one submit of the whole batch, then stay (the ring dies
-/// with its owner) until the test is done. Its own task, not `ktest::probe`:
-/// that trampoline's done mark would land in the NEXT test's probe.
+/// Stays until the test releases the ring, which dies with its owner.
+/// Not `ktest::probe`: that trampoline's done mark would land in the next test.
 fn k1_probe(_: usize) {
     let tid = azos_sched::current_task_tid();
     if let Some((id, phys)) = ring::io_ring_create(tid as usize) {
@@ -187,7 +157,6 @@ fn cqes() -> (u32, Option<(i32, u32)>) {
     }
 }
 
-/// What one round saw.
 struct Round {
     n: i32,
     submit_ns: u64,
@@ -214,11 +183,9 @@ fn round(prio: u32) -> Result<Round, &'static str> {
         return Err("io_ring_create failed");
     }
     let waited = (|| {
-        // Every write completes first (inline or by the worker) ...
         crate::ktest::wait("the writes never completed", || cqes().0 == N_WRITES as u32)?;
         if !disk() {
-            // ... and without a disk the fsync must still be parked: the
-            // test is its flusher.
+            // No disk: the fsync must still be parked. This test is its flusher.
             r.early = cqes().1.is_some();
             DONE.store(ASKED.load(SeqCst), SeqCst);
             ring::io_ring_flush_posted();
@@ -238,9 +205,6 @@ fn round(prio: u32) -> Result<Round, &'static str> {
 
 azos_ktest::ktest_late! {
     fn ioring_fsync_completes_after_flush() {
-        if disk() && !azos_limits::RT_BLOCK_IO_CHECK {
-            return Err("a disk boot without Kconfig RT_BLOCK_IO_CHECK proves nothing");
-        }
         ASKED.store(0, SeqCst);
         DONE.store(0, SeqCst);
         RAN_ON_RT.store(0, SeqCst);

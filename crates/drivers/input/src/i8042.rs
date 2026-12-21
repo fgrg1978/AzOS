@@ -1,40 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The i8042 PS/2 controller: presence, self-test and bring-up.
-//!
-//! Pure over [`PortIo`] (the two I/O ports), so a host test drives it against a
-//! scripted controller. Every wait is a bounded count of status reads
-//! (`spins`, Kconfig `PS2_WAIT_SPINS`): a machine with no controller, or one
-//! that stops answering, fails the step instead of hanging the boot.
-//!
-//! Bring-up, in the order the controller needs it:
-//!
-//! 1. A status byte of `0xFF` is a floating bus: no controller.
-//! 2. Both ports off, output buffer drained, configuration byte read; IRQs
-//!    off and **scancode translation off** (the keyboard's own set 2 is what
-//!    `scancode` decodes).
-//! 3. Controller self-test (`0xAA` answers `0x55`), then the configuration is
-//!    written again (a self-test may reset it).
-//! 4. Second (mouse) port detected by its clock-disable bit going set when it
-//!    is disabled and clear when it is enabled; each port's interface test (`0xAB`, `0xA9` answer 0).
-//! 5. Ports on, each device reset (`0xFF`, ack, `0xAA`), the keyboard put on
-//!    set 2, the mouse asked whether it has a wheel (the sample-rate knock
-//!    200, 100, 80, then its id: 3 means four-byte packets), and both told to
-//!    stream (`0xF4`). A device that does not answer is left off.
-//!
-//! The IRQ bits are NOT set here: the caller routes the lines first and then
-//! calls [`enable_irqs`], so an edge is never raised into a masked entry.
+//! The i8042 PS/2 controller, over [`PortIo`]. Every wait is at most `spins` status reads
+//! (Kconfig `PS2_WAIT_SPINS`); a missing controller fails the step. Translation stays off.
+//! The caller routes the lines, then calls [`enable_irqs`].
+//! [`enable_irqs`], so an edge is never raised into a masked entry.
 
 use azos_drvkit::PortIo;
 
 pub const PORT_DATA: u16 = 0x60;
 pub const PORT_CMD: u16 = 0x64;
 
-/// Status: output buffer full (a byte to read at [`PORT_DATA`]).
+/// Output buffer full: a byte is waiting at [`PORT_DATA`].
 pub const ST_OBF: u8 = 0x01;
-/// Status: input buffer full (the controller has not taken our last byte).
+/// Input buffer full: the controller has not taken the last byte we wrote.
 pub const ST_IBF: u8 = 0x02;
-/// Status: the byte in the output buffer came from the mouse port.
+/// The byte waiting at [`PORT_DATA`] came from the mouse port.
 pub const ST_AUX: u8 = 0x20;
 
 const CMD_READ_CFG: u8 = 0x20;
@@ -66,33 +46,31 @@ const KBD_SET_2: u8 = 0x02;
 const DEV_ENABLE_STREAM: u8 = 0xF4;
 const MOUSE_SET_RATE: u8 = 0xF3;
 const MOUSE_GET_ID: u8 = 0xF2;
-/// The id of a mouse with a wheel (IntelliMouse).
+/// Device id of a wheel mouse (IntelliMouse).
 const MOUSE_ID_WHEEL: u8 = 3;
-/// The sample rates that, set in this order, make an IntelliMouse switch to
-/// four-byte packets.
+/// Sample rates which, in this order, switch an IntelliMouse to four-byte packets.
 const WHEEL_KNOCK: [u8; 3] = [200, 100, 80];
 
-/// Times a device command is resent when it answers 0xFE.
+/// How many times to resend a device command after it answers `0xFE`.
 const RESENDS: u32 = 3;
-/// Output-buffer bytes dropped before giving up draining (the buffer is a
-/// few bytes deep; more means the data port is not a controller's).
+/// Output bytes to discard before giving up. The buffer is only a few deep.
+/// A longer run means this data port is not a controller's.
 const DRAIN_MAX: u32 = 64;
-/// A device reset takes far longer than a command: its self-test runs
-/// first (a keyboard's takes up to about half a second). The wait for its
-/// result is this many times `spins`; a device that is absent never gets
-/// that far, it does not acknowledge the reset.
+/// Extra waits, in multiples of `spins`, for a device to finish reset. A
+/// keyboard self-test can take about half a second. An absent device never
+/// acknowledges the reset, so it never reaches this wait.
 const RESET_WAIT_FACTOR: u32 = 8;
 
-/// Why the controller was not brought up.
+/// Why the controller did not come up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fail {
     /// The status port reads all ones: nothing answers.
     Floating,
     /// A wait ran out.
     Timeout(&'static str),
-    /// The controller self-test answered something but `0x55`.
+    /// Controller self-test answered with something other than `0x55`.
     SelfTest(u8),
-    /// No port passed its interface test (or no device answered its reset).
+    /// No port passed its interface test, or no device acknowledged its reset.
     NoDevice,
 }
 
@@ -107,13 +85,12 @@ impl Fail {
     }
 }
 
-/// What is attached after [`init`], and the configuration byte [`enable_irqs`]
-/// completes.
+/// What is attached after [`init`], plus the configuration byte [`enable_irqs`] writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Found {
     pub kbd: bool,
     pub aux: bool,
-    /// The mouse has a wheel: its packets are four bytes.
+    /// The mouse has a wheel, so its packets are four bytes.
     pub wheel: bool,
     cfg: u8,
 }
@@ -148,7 +125,6 @@ fn send_data<P: PortIo>(p: &P, spins: u32, v: u8) -> Result<(), Fail> {
     Ok(())
 }
 
-/// A command with a one-byte answer.
 fn query<P: PortIo>(p: &P, spins: u32, cmd: u8, what: &'static str) -> Result<u8, Fail> {
     send_cmd(p, spins, cmd)?;
     wait_read(p, spins, what)
@@ -159,7 +135,7 @@ fn write_cfg<P: PortIo>(p: &P, spins: u32, cfg: u8) -> Result<(), Fail> {
     send_data(p, spins, cfg)
 }
 
-/// Drop whatever the output buffer holds. `false`: it never emptied.
+/// Discard whatever the output buffer holds. `false` when it never empties.
 fn drain<P: PortIo>(p: &P) -> bool {
     for _ in 0..DRAIN_MAX {
         if p.inb(PORT_CMD) & ST_OBF == 0 {
@@ -170,8 +146,8 @@ fn drain<P: PortIo>(p: &P) -> bool {
     false
 }
 
-/// One byte to a device (`aux`: the mouse, through `0xD4`), then its
-/// acknowledge, resent on `0xFE`. `false`: no acknowledge.
+/// One byte to a device (`aux`: the mouse, via `0xD4`), then its ack.
+/// A `0xFE` answer is resent. `false` when no ack arrives.
 fn dev_send<P: PortIo>(p: &P, spins: u32, aux: bool, v: u8) -> bool {
     for _ in 0..=RESENDS {
         let sent = (!aux || send_cmd(p, spins, CMD_TO_AUX).is_ok()) && send_data(p, spins, v).is_ok();
@@ -187,8 +163,7 @@ fn dev_send<P: PortIo>(p: &P, spins: u32, aux: bool, v: u8) -> bool {
     false
 }
 
-/// Reset one device: ack, then the self-test result `0xAA`; a mouse then
-/// sends its id byte, which is read and dropped.
+/// Reset one device: ack, then self-test `0xAA`. A mouse then sends its id byte, which is read and dropped.
 fn dev_reset<P: PortIo>(p: &P, spins: u32, aux: bool) -> bool {
     if !dev_send(p, spins, aux, DEV_RESET) {
         return false;
@@ -203,9 +178,8 @@ fn dev_reset<P: PortIo>(p: &P, spins: u32, aux: bool) -> bool {
     true
 }
 
-/// Ask a mouse for its wheel: the sample-rate knock, then its id. Best effort:
-/// a mouse that does not know the commands answers a resend, which
-/// [`dev_send`] gives up on, and stays a three-byte mouse.
+/// The sample-rate knock, then the id byte. A mouse that does not know the
+/// commands answers `0xFE`. [`dev_send`] gives up, and it stays a three-byte mouse.
 fn mouse_has_wheel<P: PortIo>(p: &P, spins: u32) -> bool {
     for rate in WHEEL_KNOCK {
         if !(dev_send(p, spins, true, MOUSE_SET_RATE) && dev_send(p, spins, true, rate)) {
@@ -215,7 +189,6 @@ fn mouse_has_wheel<P: PortIo>(p: &P, spins: u32) -> bool {
     dev_send(p, spins, true, MOUSE_GET_ID) && wait_read(p, spins, "mouse id").ok() == Some(MOUSE_ID_WHEEL)
 }
 
-/// Probe and bring up the controller. See the module doc for the sequence.
 pub fn init<P: PortIo>(p: &P, spins: u32) -> Result<Found, Fail> {
     if p.inb(PORT_CMD) == 0xFF {
         return Err(Fail::Floating);
@@ -226,8 +199,8 @@ pub fn init<P: PortIo>(p: &P, spins: u32) -> Result<Found, Fail> {
         return Err(Fail::Floating);
     }
     let cfg = query(p, spins, CMD_READ_CFG, "configuration byte")?;
-    // The second port was just disabled: only a controller that has one
-    // shows its clock-disable bit set.
+    // Aux was just turned off. A controller with a second port shows that by
+    // setting the aux clock-disable bit.
     let aux_off_seen = cfg & CFG_AUX_CLOCK_OFF != 0;
     let cfg = cfg & !(CFG_KBD_IRQ | CFG_AUX_IRQ | CFG_TRANSLATE);
     write_cfg(p, spins, cfg)?;
@@ -236,11 +209,10 @@ pub fn init<P: PortIo>(p: &P, spins: u32) -> Result<Found, Fail> {
     if st != SELF_TEST_OK {
         return Err(Fail::SelfTest(st));
     }
-    // A self-test may have reset the configuration.
+    // The self-test can clear the configuration byte.
     write_cfg(p, spins, cfg)?;
 
-    // Second port: it exists if disabling it set its clock-disable bit and
-    // enabling it clears the bit again.
+    // A second port is present when disable set the clock-disable bit and enable cleared it.
     send_cmd(p, spins, CMD_AUX_ON)?;
     let dual = aux_off_seen
         && query(p, spins, CMD_READ_CFG, "configuration byte")? & CFG_AUX_CLOCK_OFF == 0;
@@ -272,7 +244,6 @@ pub fn init<P: PortIo>(p: &P, spins: u32) -> Result<Found, Fail> {
     if !kbd && !aux {
         return Err(Fail::NoDevice);
     }
-    // A port with no working device stays off.
     if !kbd {
         send_cmd(p, spins, CMD_KBD_OFF)?;
         cfg |= CFG_KBD_CLOCK_OFF;
@@ -286,9 +257,8 @@ pub fn init<P: PortIo>(p: &P, spins: u32) -> Result<Found, Fail> {
     Ok(Found { kbd, aux, wheel: aux && wheel, cfg })
 }
 
-/// Turn the interrupts of the ports in `found` on (the lines are routed).
-/// Writes only: nothing is read back, so a byte arriving between the two
-/// accesses is left for the handler.
+/// Enable interrupts for the ports in `found`. The lines are already routed.
+/// Writes only. A byte that arrives between the two accesses is left for the handler.
 pub fn enable_irqs<P: PortIo>(p: &P, spins: u32, found: &Found) -> Result<(), Fail> {
     let mut cfg = found.cfg;
     if found.kbd {

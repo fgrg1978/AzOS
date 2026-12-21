@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Runtime hooks defined in files of this area (tools/lint/hooks_lint.py).
+crates/drivers/block/src/blkdev.rs	OWNER_SRC	-	trait-pending	BlockDev contract of azos_drv_api
+crates/drivers/block/src/blkdev.rs	RT_IO_REFUSAL	-	trait-pending	BlockDev contract of azos_drv_api
+crates/drivers/block/src/queue.rs	RT_CLASS_SRC	-	trait-pending	WaitSeam of azos_sync
+crates/drivers/block/src/queue.rs	TIMEOUT_SINK	-	trait-pending	azos_records sink
+crates/drivers/block/src/queue.rs	set_timeout_sink	kernel/src/drv_supervisor.rs	trait-pending	azos_records sink

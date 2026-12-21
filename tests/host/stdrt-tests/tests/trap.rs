@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The std side's trap wrappers are a copy of libsys's (libsys cannot be in
-//! the std build graph). The register discipline is what the `sysabi` gate
-//! rows hold, so the copy must not drift: the bodies are compared as text,
-//! comments and whitespace aside.
+//! The std side's trap wrappers are a copy of libsys's (libsys cannot be in the std build graph).
+//! The `sysabi` gate rows hold the register discipline, so the copy must not drift: bodies are compared as text, comments and whitespace aside.
 
 const LIBSYS: &str = include_str!("../../../../crates/core/libsys/src/lib.rs");
 const STDRT: &str = include_str!("../../../../crates/core/stdrt/src/sys.rs");
 
-/// The body of `fn name`, from its opening brace to the matching one,
-/// without comments and with all whitespace dropped.
 fn body(src: &str, name: &str) -> String {
     let at = src
         .find(&format!("fn {name}("))
@@ -51,8 +47,7 @@ fn invoke_is_libsys_invoke() {
     assert_eq!(body(STDRT, "invoke"), body(LIBSYS, "invoke"));
 }
 
-/// **Canary.** The comparison discriminates: a one-register change in the
-/// copy is a different body.
+/// **Canary.** The comparison discriminates: a one-register change in the copy is a different body.
 #[test]
 fn a_changed_register_list_is_noticed() {
     let drifted = STDRT.replacen("lateout(\"t6\") _", "lateout(\"t5\") _", 1);

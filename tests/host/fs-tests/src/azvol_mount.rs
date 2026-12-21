@@ -4,16 +4,17 @@
 
 #![cfg(test)]
 
-#[allow(dead_code, unused_imports)]
+#[expect(dead_code, reason = "the mount tests reuse azvol to construct volume images")]
+#[expect(unused_imports, reason = "the mount tests reuse azvol to construct volume images")]
 #[path = "../../../../crates/fs/src/azvol/mod.rs"]
 mod azvol;
 
 // `probe.rs` also holds the opt-in inode probe, gated on a feature this suite does not declare.
-#[allow(dead_code, unexpected_cfgs)]
+#[expect(dead_code, reason = "the mount harness exercises only volume probing")]
+#[expect(unexpected_cfgs, reason = "the shared volume probe carries the kernel-only fs-inode-probe feature")]
 #[path = "../../../../crates/fs/src/probe.rs"]
 mod probe;
 
-#[allow(dead_code)]
 #[path = "../../../../crates/fs/src/azvol/mount.rs"]
 mod mount;
 

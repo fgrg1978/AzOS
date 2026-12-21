@@ -1,16 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A FIFO in front of one polled controller, split into submit and wait
-//! (owner rule F1: no mutex across a device wait).
-//!
-//! The ticket taken at [`DevQueue::submit`] owns the controller for the whole
-//! request, including device waits: a second caller must not program
-//! `ARGUMENT`/`COMMAND` while a transfer is in flight, and waits on a
-//! [`WaitQueue`] holding no lock. The [`Mutex`] covers only the ticket take
-//! and [`Turn::program`]. [`Turn::wait`] runs with the lock released.
-//!
-//! A ticket is a `u32`. Past `WAITQUEUE_CAPACITY` a waiter re-checks in a
-//! loop (`wait_if`).
+//! The ticket owns the controller for the full request, including waits. The mutex covers ticket allocation and programming only (F1).
+//! Beyond `WAITQUEUE_CAPACITY`, waiters recheck in a loop with `wait_if`.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -18,29 +9,24 @@ use azos_sync::waitqueue::WaitQueue;
 use azos_sync::waitstat::Site;
 use azos_sync::kmutex::Mutex;
 
-/// Sleep and wake for an interrupt-completed controller: the caller's TID,
-/// block until a wake or `deadline` (timebase ticks; `false` means spin — no
-/// scheduler, or interrupts or preemption off), and wake `tid`.
+/// Block until a wake or a deadline in timebase ticks.
+/// Return false for a spin fallback when no scheduler is available or interrupts or preemption are off.
 pub struct IrqHooks {
     pub tid: fn() -> u32,
     pub block_until: fn(u64) -> bool,
     pub wake: fn(u32),
 }
 
-/// One controller's request queue. Usable as a `static`.
 pub struct DevQueue {
     lock: Mutex<()>,
-    /// Next ticket. Taken under the lock; atomic so [`DevQueue::pending`]
-    /// reads it without the lock.
+    /// Take tickets under the queue lock. The atomic lets [`DevQueue::pending`] sample without that lock.
     next: AtomicU32,
-    /// Ticket that owns the controller. Written by the owner when its
-    /// [`Turn`] drops; waiters read it without the lock.
+    /// Only the owner advances this when its [`Turn`] drops. Waiters read it without the lock.
     serving: AtomicU32,
     turn: WaitQueue,
 }
 
-/// Ownership of the controller for one request. Dropping it hands the
-/// controller to the next ticket.
+/// Dropping a turn hands the controller to the next ticket.
 pub struct Turn<'a> {
     q: &'a DevQueue,
     ticket: u32,
@@ -56,8 +42,7 @@ impl DevQueue {
         }
     }
 
-    /// Queue a request and return when this caller owns the controller.
-    /// The lock is held only to take the ticket.
+    /// Hold the lock only for ticket allocation. Wait for controller ownership with it released.
     pub fn submit(&self) -> Turn<'_> {
         let ticket = {
             let _g = self.lock.lock();
@@ -70,12 +55,12 @@ impl DevQueue {
         Turn { q: self, ticket }
     }
 
-    /// Requests submitted and not finished, including the one being served.
+    /// Counts submitted requests through completion, including the controller's current owner.
     pub fn pending(&self) -> u32 {
         self.next.load(Ordering::Acquire).wrapping_sub(self.serving.load(Ordering::Acquire))
     }
 
-    /// `true` when the programming lock is free (the F1 probe).
+    /// The F1 probe: whether the programming lock is free.
     pub fn lock_free(&self) -> bool {
         self.lock.try_lock().is_some()
     }
@@ -102,7 +87,6 @@ impl Turn<'_> {
         f()
     }
 
-    /// This request's place in queue order.
     pub fn ticket(&self) -> u32 {
         self.ticket
     }

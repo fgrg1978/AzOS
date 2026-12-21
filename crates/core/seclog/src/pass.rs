@@ -1,56 +1,50 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The sealer's pass over the security ring, pure so the kernel's `seclog`
-//! task and the host tests share it.
-//!
-//! It folds new records and declares losses, the rate cap, and sink claims of
-//! records the ring has dropped. It seals on the first pass, every `seal_s`,
-//! `urgent_s` after a high-value record, after a loss, and when forced. An
-//! off-period seal is urgent, from separate daily budgets, so the TPM takes
-//! at most `86400 / seal_s + urgent_per_day + declaration_per_day` seals a day.
+//! The sealer's pass over the security ring. Pure, so the kernel `seclog` task and the host tests share one copy.
+//! A seal runs on the first pass, every `seal_s`, `urgent_s` after a high-value record, after a loss, and when forced.
+//! An off-period seal is urgent and draws on its own daily budget, separate from declarations. A TPM takes at most `86400 / seal_s + urgent_per_day + declaration_per_day` seals in a day.
 
 use crate::ack::{Page, CLAIMS};
 use crate::chain::Sealer;
 use crate::{kind, Event, Hash, Held, Loss, Seal, CLASSES, FLAG_DIVERGED, PAYLOAD};
 use azos_rings::region::record::{Envelope, Read, Ring};
 
-/// The hardware a boot seals to (the TPM's indexes).
+/// TPM indexes a boot seals to.
 pub trait Hw {
-    /// Increment the counter: its value after; `None` when not taken.
+    /// Increment the counter. Returns the value after, or `None` when the device did not take it.
     fn increment(&mut self) -> Option<u64>;
-    /// Extend the anchor with a seal's data; false when not taken.
+    /// Extend the anchor with one seal's data. False when the device did not take it.
     fn extend(&mut self, data: &Hash) -> bool;
-    /// The anchor's value now; `None` when it cannot be read.
+    /// Anchor value as it stands now. `None` when the read fails.
     fn read(&mut self) -> Option<Hash>;
 }
 
 pub trait Host {
-    /// The timebase now.
     fn now(&self) -> u64;
-    /// Copies and what the cap held back, by class, and the subjects held most: `(subject, count)`.
+    /// Copies, and what the cap held back, both by class, plus the subjects held most often as `(subject, count)`.
     fn tally(&self) -> ([u32; CLASSES], [u32; CLASSES], [(u32, u32); Held::SUBJECTS]);
-    /// Publish a record of `kind` to the security ring: its sequence number.
+    /// Publish one record of `kind` on the security ring. Returns its sequence number.
     fn publish(&mut self, kind: u16, payload: &[u8]) -> u64;
-    /// A seal was taken (the console line).
+    /// A seal was taken. The host prints the console line.
     fn sealed(&mut self, seal: &Seal, hardware: bool);
     fn note(&mut self, n: Note);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Note {
-    /// The hardware did not take a seal after every try: later seals this boot are advisory.
+    /// Hardware refused a seal on every try. Later seals this boot are advisory.
     Refused,
-    /// The hardware did not take a seal: retry after a wait, and seal nothing meanwhile.
+    /// Hardware did not take this seal. Wait, then retry. Seal nothing in between.
     Retrying,
-    /// The anchor read back is not the one the extend gives.
+    /// The anchor read back is not the value the extend produces.
     Diverged,
-    /// The sink wrote more claims than its page holds between two passes.
+    /// Between two passes the sink wrote more claims than its page can hold.
     ClaimsLapped,
-    /// An urgent seal was due and the day's budget was spent.
+    /// An urgent seal was due, and today's budget is already spent.
     UrgentBudget,
 }
 
-/// The pass's numbers (Kconfig `SEC_LOG_SEAL_S`, `SEC_LOG_SEAL_URGENT_S`, `SEC_LOG_URGENT_PER_DAY`, the timebase's rate).
+/// Periods and budgets for one pass (`SEC_LOG_SEAL_S`, `SEC_LOG_SEAL_URGENT_S`, `SEC_LOG_URGENT_PER_DAY`, plus the declaration budget), and the timebase rate.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub hz: u64,
@@ -60,14 +54,35 @@ pub struct Config {
     pub declaration_per_day: u32,
 }
 
-/// Tries before seals go advisory, and the wait before the second (seconds), doubled each failure. A busy or rate-limited TPM answers within these tries.
+/// Failures before later seals go advisory. The wait starts at [`HW_BACKOFF_S`] seconds and doubles each time. A busy or rate-limited TPM answers inside this many tries.
 const HW_TRIES: u8 = 5;
 const HW_BACKOFF_S: u64 = 1;
 
-/// Passes a record may stay pending before the sealer declares it lost.
+/// How many passes a record may sit pending before the sealer calls it lost.
 const PENDING_PASSES: u32 = 3;
 
-/// The sealer across passes. `LOG` is how many records' classes are remembered by sequence, so a sink-loss can name them.
+struct Candidate {
+    state: Sealer,
+    counter: u64,
+    declaration: bool,
+}
+
+impl Candidate {
+    fn extend(&self, hw: &mut dyn Hw, retry: bool) -> Option<Hash> {
+        let data = self.state.data(self.counter);
+        let expected = crate::chain::extend(&self.state.anchor(), &data);
+        let readback = !cfg!(feature = "canary-extend-readback");
+        if retry && readback && hw.read()? == expected {
+            return Some(expected);
+        }
+        if hw.extend(&data) {
+            return Some(hw.read().unwrap_or(expected));
+        }
+        (readback && hw.read() == Some(expected)).then_some(expected)
+    }
+}
+
+/// Sealer state carried from pass to pass. `LOG` is how many records keep a class, keyed by sequence, so a sink-loss can name them.
 pub struct Pass<const LOG: usize> {
     s: Sealer,
     cursor: u64,
@@ -78,31 +93,31 @@ pub struct Pass<const LOG: usize> {
     classes: [u8; LOG],
     loss: Option<(u64, u64)>,
     sink_seen: u64,
-    /// Sink claims not yet declared whole: `(first, end)`.
+    /// Sink claims not yet declared in full, stored as `(first, end)`.
     claims: [(u64, u64); CLAIMS],
     nclaims: usize,
     last_seal: u64,
     urgent_since: Option<u64>,
-    /// The urgent seals of the day that began at `day`.
+    /// Start of the day the urgent budget is counting.
     day: u64,
     urgent_used: u32,
     declaration_used: u32,
     sealed: bool,
-    /// A declaration no seal covers yet.
+    /// A declaration is waiting that no seal covers yet.
     uncovered: bool,
     hw_failed: bool,
-    /// Failed tries since the last hardware seal, when the next is due, and a counter whose extend failed. The retry extends under it.
+    /// Failures so far of the hardware operation in progress.
     hw_tries: u8,
     hw_retry_at: u64,
-    hw_counter: Option<u64>,
+    candidate: Option<Candidate>,
     flags: u8,
-    /// The sink's heartbeat as last seen, and when it last moved.
+    /// Last heartbeat value seen. `beat_at` is when it last changed.
     beat: u64,
     beat_at: u64,
 }
 
 impl<const LOG: usize> Pass<LOG> {
-    /// A boot's pass: the sealer, the flags its seals carry (`FLAG_UNDELETABLE`), and the time it starts.
+    /// Open a boot's pass. `flags` are copied onto each seal (`FLAG_UNDELETABLE`). `now` is the start time.
     pub fn new(s: Sealer, flags: u8, now: u64) -> Self {
         Pass {
             s,
@@ -126,7 +141,7 @@ impl<const LOG: usize> Pass<LOG> {
             hw_failed: false,
             hw_tries: 0,
             hw_retry_at: 0,
-            hw_counter: None,
+            candidate: None,
             flags,
             beat: 0,
             beat_at: now,
@@ -141,7 +156,7 @@ impl<const LOG: usize> Pass<LOG> {
         self.beat_at
     }
 
-    /// Fold, declare, and seal if one is due or `force`d. The seal record's sequence number when one was taken.
+    /// Fold, declare, and seal when one is due or `force`d. Returns the seal record's sequence when a seal was taken.
     pub fn run(
         &mut self, ring: &Ring, sink: Option<&Page>, hw: Option<&mut dyn Hw>, host: &mut dyn Host, cfg: &Config, force: bool,
     ) -> Option<u64> {
@@ -149,7 +164,7 @@ impl<const LOG: usize> Pass<LOG> {
         let mut declared = self.drain(ring, host, now);
         declared |= self.declare(ring, sink, host, now, cfg.urgent_s.saturating_mul(cfg.hz));
         if declared {
-            // What it just declared is folded now, so this seal covers it.
+            // The declaration is in the ring now. Fold it before the seal, so the seal covers it.
             self.drain(ring, host, now);
             self.flush_loss(host);
             self.drain(ring, host, now);
@@ -159,7 +174,7 @@ impl<const LOG: usize> Pass<LOG> {
             return None;
         }
         let period = !self.sealed || now.wrapping_sub(self.last_seal) >= cfg.seal_s * cfg.hz;
-        let wanted = self.uncovered || self.urgent_since.is_some_and(|t| now.wrapping_sub(t) >= cfg.urgent_s * cfg.hz);
+        let wanted = self.candidate.is_some() || self.uncovered || self.urgent_since.is_some_and(|t| now.wrapping_sub(t) >= cfg.urgent_s * cfg.hz);
         if !(force || period || wanted) {
             return None;
         }
@@ -175,7 +190,8 @@ impl<const LOG: usize> Pass<LOG> {
             if !spaced {
                 return None;
             }
-            let (used, budget) = if self.uncovered {
+            let declaration = self.candidate.as_ref().map_or(self.uncovered, |c| c.declaration);
+            let (used, budget) = if declaration {
                 (&mut self.declaration_used, cfg.declaration_per_day)
             } else {
                 (&mut self.urgent_used, cfg.urgent_per_day)
@@ -185,11 +201,11 @@ impl<const LOG: usize> Pass<LOG> {
                 return None;
             }
             *used += 1;
-            spent = Some(self.uncovered);
+            spent = Some(declaration);
         }
         let seq = self.seal(hw, host, now, cfg.hz, force);
         if seq.is_none() {
-            // Nothing was sealed: the try does not spend the day's budget.
+            // Nothing was sealed, so this try does not spend the day's budget.
             match spent {
                 Some(true) => self.declaration_used -= 1,
                 Some(false) => self.urgent_used -= 1,
@@ -199,7 +215,7 @@ impl<const LOG: usize> Pass<LOG> {
         seq
     }
 
-    /// Read and fold what the ring holds: whether a loss was declared.
+    /// Read and fold whatever the ring holds now. Returns whether a loss was declared.
     fn drain(&mut self, ring: &Ring, host: &mut dyn Host, now: u64) -> bool {
         let mut declared = false;
         let (mut env, mut p) = (Envelope::default(), [0u8; PAYLOAD]);
@@ -240,7 +256,7 @@ impl<const LOG: usize> Pass<LOG> {
         declared
     }
 
-    /// A loss, merged with the one before when they touch; otherwise the one before is declared now.
+    /// Remember one loss. It merges with the previous loss when the two touch. Otherwise the previous loss is published now.
     fn note_loss(&mut self, l: Option<(u64, u64)>, host: &mut dyn Host) -> bool {
         let Some((first, count)) = l else { return false };
         self.loss = Some(match self.loss {
@@ -260,7 +276,7 @@ impl<const LOG: usize> Pass<LOG> {
         }
     }
 
-    /// The loss, with the classes the producers copied and no pass folded.
+    /// Publish the loss. The class counts are what producers copied, minus what a pass has already folded or declared.
     fn publish_loss(&mut self, (first, count): (u64, u64), host: &mut dyn Host) {
         let (copied, _, _) = host.tally();
         let mut by_class = [0u32; CLASSES];
@@ -271,7 +287,7 @@ impl<const LOG: usize> Pass<LOG> {
         host.publish(kind::LOSS, &Loss { first, count, by_class, sink_alive: false }.encode());
     }
 
-    /// Declare this pass's loss, what the cap held back, and sink claims. A sink loss notes whether the heartbeat moved within `stall`. Returns whether a loss was declared.
+    /// Publish this pass's loss, what the cap held back, and any sink claims. A sink loss records whether the heartbeat moved within `stall`. Returns whether a loss was declared.
     fn declare(&mut self, ring: &Ring, sink: Option<&Page>, host: &mut dyn Host, now: u64, stall: u64) -> bool {
         let mut declared = self.loss.is_some();
         self.flush_loss(host);
@@ -305,7 +321,7 @@ impl<const LOG: usize> Pass<LOG> {
             host.note(Note::ClaimsLapped);
         }
         for &(first, end) in &fresh[..nfresh] {
-            // A claim of records not yet written is no loss.
+            // A claim over records that are not written yet is not a loss.
             if first < head && first < end {
                 if self.nclaims == CLAIMS {
                     self.claims.copy_within(1.., 0);
@@ -316,7 +332,7 @@ impl<const LOG: usize> Pass<LOG> {
                 self.nclaims += 1;
             }
         }
-        // Only what the ring has dropped and the pass has read; the rest of a claim waits.
+        // Declare only the part the ring has dropped and this pass has read. The rest of the claim waits.
         let mut i = 0;
         while i < self.nclaims {
             let (first, end) = self.claims[i];
@@ -339,7 +355,7 @@ impl<const LOG: usize> Pass<LOG> {
     fn publish_sink_loss(&mut self, first: u64, count: u64, sink_alive: bool, host: &mut dyn Host) {
         let next = self.s.next();
         let end = first + count;
-        // The classes the log still has; the rest (index 0) not known.
+        // Classes the log still holds. Whatever falls outside that window is unknown and counted at index 0.
         let known_from = first.max(next.saturating_sub(LOG as u64));
         let known_to = end.min(next);
         let mut by_class = [0u32; CLASSES];
@@ -353,29 +369,22 @@ impl<const LOG: usize> Pass<LOG> {
         host.publish(kind::SINK_LOSS, &Loss { first, count, by_class, sink_alive }.encode());
     }
 
-    /// Take a seal: its record's sequence, or `None` while a retry is due (nothing is sealed; the failed extend's counter is kept). After [`HW_TRIES`], or when `force`d, the seal and later ones are advisory.
+    /// Take a seal. Returns the record's sequence, or `None` while a retry is still due: nothing is published, and the failed extend keeps its counter.
+    /// After [`HW_TRIES`] failures, or when `force`d, this seal and every later one are advisory.
     fn seal(&mut self, hw: Option<&mut dyn Hw>, host: &mut dyn Host, now: u64, hz: u64, force: bool) -> Option<u64> {
         let hw = hw.filter(|_| !self.hw_failed);
         let present = hw.is_some();
-        let (hardware, counter, held) = match hw {
-            Some(h) => match self.hw_counter.or_else(|| h.increment()) {
-                Some(c) => {
-                    let retry = self.hw_counter.replace(c).is_some();
-                    let want = self.s.expected(c);
-                    // An extend the TPM took, whose answer was lost, is not taken again: read the value it holds on a retry and after a failure.
-                    let readback = !cfg!(feature = "canary-extend-readback");
-                    let ok = (readback && retry && h.read() == Some(want))
-                        || h.extend(&self.s.data(c))
-                        || (readback && h.read() == Some(want));
-                    if ok {
-                        self.hw_counter = None;
-                    }
-                    (ok, c, if ok { h.read() } else { None })
-                }
-                None => (false, 0, None),
-            },
-            None => (false, 0, None),
-        };
+        let retry = self.candidate.is_some();
+        let held = hw.and_then(|h| {
+            if self.candidate.is_none() {
+                let counter = h.increment()?;
+                self.candidate = Some(Candidate { state: self.s, counter, declaration: self.uncovered });
+                self.urgent_since = None;
+                self.uncovered = false;
+            }
+            self.candidate.as_ref()?.extend(h, retry)
+        });
+        let hardware = held.is_some();
         if present && !hardware {
             self.hw_tries += 1;
             if !force && self.hw_tries < HW_TRIES && !cfg!(feature = "canary-hw-latch") {
@@ -388,13 +397,22 @@ impl<const LOG: usize> Pass<LOG> {
         } else if present {
             self.hw_tries = 0;
         }
-        let seal = self.s.seal(hardware, counter, held, self.flags);
+        let seal = if let Some(mut candidate) = self.candidate.take() {
+            let covered = candidate.state.unsealed();
+            let seal = candidate.state.seal(hardware, candidate.counter, held, self.flags);
+            self.s.commit_candidate(&seal, covered);
+            seal
+        } else {
+            self.urgent_since = None;
+            self.uncovered = false;
+            self.s.seal(false, 0, None, self.flags)
+        };
         if seal.flags & FLAG_DIVERGED != 0 {
             host.note(Note::Diverged);
         }
         let seq = host.publish(kind::SEAL, &seal.encode());
         host.sealed(&seal, hardware);
-        (self.last_seal, self.urgent_since, self.sealed, self.uncovered) = (now, None, true, false);
+        (self.last_seal, self.sealed) = (now, true);
         Some(seq)
     }
 }

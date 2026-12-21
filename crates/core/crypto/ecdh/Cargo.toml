@@ -1,0 +1,11 @@
+[package]
+name = "azos_ecdh"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "NIST P-256 ECDH over RustCrypto p256, for the TPM's salted sessions: the one place the curve is named. no_std, no allocation."
+
+[dependencies]
+p256 = { version = "0.13.2", default-features = false, features = ["ecdh"] }
+azos_crypto = { path = ".." }

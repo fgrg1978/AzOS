@@ -3,11 +3,11 @@
 //! Interrupts stay masked on the per-CPU magazines, so a handler on this CPU cannot re-enter and the task cannot migrate.
 //! A heap allocation restores the caller's interrupt state first and starts over: the task may have moved CPU.
 //! A caller that arrived already masked never returns slabs. The backing refuses rather than deadlocks on a heap lock this hart holds.
-//! `SLAB_HARDENED` links are `next ^ key ^ byteswap(address)`, one key per slab page. A failed check panics in release builds too.
+//! Free-object links are `next ^ key ^ byteswap(address)`, one key per slab page. A failed check panics in release builds too.
 
 use core::cell::UnsafeCell;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Upper bound on classes (table sizes; Kconfig picks how many are used).
 pub const MAX_CLASSES: usize = 16;
@@ -51,8 +51,8 @@ pub trait Params {
     /// Poison free objects and fill red zones; check both.
     const DEBUG: bool;
     /// Obfuscate the free-object links and validate every pop, free and
-    /// slab-list unlink (Kconfig `SLAB_HARDENED`).
-    const HARDENED: bool = false;
+    /// slab-list unlink. Only host tests turn it off, to show what it catches.
+    const HARDENED: bool = true;
     /// Carve a new slab's objects in a random order (Kconfig `ALLOC_RANDOM`).
     const RANDOM: bool = false;
 }
@@ -77,12 +77,9 @@ pub unsafe trait Backing {
     fn was_on(&self, token: usize) -> bool;
     /// This CPU's index. Called with interrupts off.
     fn cpu(&self) -> usize;
-    /// A random word for a slab page being created, or 0 for none. Called
-    /// with no layer lock held and interrupts as the caller had them
-    /// (`irqs_on`): an implementation whose source takes a lock an interrupt
-    /// handler could hold must not draw from it when `irqs_on` is false.
-    /// Only asked when `P::HARDENED` or `P::RANDOM`.
-    fn entropy(&self, irqs_on: bool) -> u64 { let _ = irqs_on; 0 }
+    /// One word per new hardened or randomized slab, including a valid zero.
+    /// Called outside the class lock, with the caller's interrupt state.
+    fn entropy(&self) -> u64;
 }
 
 /// The per-class numbers derived from [`Params`] at compile time. Index
@@ -268,7 +265,7 @@ impl ClassLock {
     /// Spin for the lock. Only ever taken with interrupts off, so neither
     /// an interrupt nor a preemption can reach it again on this CPU.
     #[inline]
-    #[allow(clippy::mut_from_ref)]
+    #[allow(clippy::mut_from_ref, reason = "the class lock stays held until `unlock`, which makes the borrow exclusive")]
     fn lock(&self) -> &mut ClassState {
         while self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
             while self.locked.load(Ordering::Relaxed) { core::hint::spin_loop(); }
@@ -309,8 +306,6 @@ pub struct Slab<P: Params, B: Backing> {
     cpus: [CpuSlot; MAX_CPUS],
     classes: [ClassLock; NC],
     backing: B,
-    /// Stands in for [`Backing::entropy`] when it has none.
-    fallback: AtomicUsize,
     _p: core::marker::PhantomData<P>,
 }
 
@@ -338,7 +333,6 @@ impl<P: Params, B: Backing> Slab<P, B> {
             }; MAX_CPUS],
             classes: [const { ClassLock::new() }; NC],
             backing,
-            fallback: AtomicUsize::new(0),
             _p: core::marker::PhantomData,
         }
     }
@@ -522,7 +516,7 @@ impl<P: Params, B: Backing> Slab<P, B> {
         if on { self.backing.irq_restore(*t); }
         let sb = Self::G.slab_bytes[MAGC];
         let slab = self.backing.alloc(sb, sb);
-        let seed = self.page_seed(on, slab);
+        let seed = self.page_seed(slab);
         if on { *t = self.backing.irq_off(); }
         if slab.is_null() { return null_mut(); }
         let mc = &self.classes[MAGC];
@@ -647,7 +641,7 @@ impl<P: Params, B: Backing> Slab<P, B> {
             if on { self.backing.irq_restore(t); }
             let sb = g.slab_bytes[c];
             let slab = self.backing.alloc(sb, sb);
-            let seed = self.page_seed(on, slab);
+            let seed = self.page_seed(slab);
             if on { t = self.backing.irq_off(); }
             let st = cl.lock();
             if !slab.is_null() {
@@ -750,18 +744,13 @@ impl<P: Params, B: Backing> Slab<P, B> {
         }
     }
 
-    /// The word a new slab page at `base` is keyed and shuffled from. Drawn
-    /// where the page was allocated, with interrupts as the caller had them
-    /// (`on`) and no lock held, never under the class lock. 0 when neither
-    /// hardening nor randomization is on, or the page is null.
     #[inline(always)]
-    fn page_seed(&self, on: bool, base: *mut u8) -> u64 {
+    fn page_seed(&self, base: *mut u8) -> u64 {
         if !(P::HARDENED || P::RANDOM) || base.is_null() { return 0; }
-        let w = self.backing.entropy(on);
-        if w != 0 { return w; }
-        let n = self.fallback.fetch_add(1, Ordering::Relaxed) as u64;
-        let mut x = (base as u64) ^ n.wrapping_mul(0x2545_f491_4f6c_dd1d);
-        splitmix(&mut x)
+        let word = self.backing.entropy();
+        #[cfg(all(test, feature = "slab-seed-address-canary"))]
+        if word == 0 { return base as u64; }
+        word
     }
 
     /// Restore interrupts, then give back the slabs on `rel`. With
@@ -890,7 +879,7 @@ impl<P: Params, B: Backing> Slab<P, B> {
 
     /// The link `enc` made from the word read at `at`.
     #[inline(always)]
-    #[cfg_attr(feature = "slab-freelist-canary", allow(dead_code))] // the canary reads the link raw
+    #[cfg_attr(feature = "slab-freelist-canary", allow(dead_code, reason = "the canary reads the link raw"))]
     fn dec(h: *const SlabHdr, at: *mut u8, word: usize) -> *mut FreeObj {
         // Xor is its own inverse; plain, the word is the pointer.
         Self::enc_word(h, at, word) as *mut FreeObj

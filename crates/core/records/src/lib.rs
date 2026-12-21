@@ -2,12 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Kernel record rings (log, decisions, telemetry, security), one per source.
 //!
-//! Until [`attach`] they live in `.bss` (no page allocator yet). `attach`
-//! copies them into a kernel-owned object ring 3 maps read-only, keeping each
-//! sequence number. With `KLOG` off that early region is the sink.
-//!
-//! With `DECISD_SEAL_MARK` or `AUDIT` the security ring is its own page-aligned
-//! segment ([`SECURITY_SEGMENT`]) and can be granted alone.
+//! Until [`attach`] they live in `.bss` (no page allocator yet). `attach` copies them into a kernel-owned object ring 3 maps read-only, keeping each sequence number.
+//! With `DECISD_SEAL_MARK` or `AUDIT` the security ring is its own page-aligned segment ([`SECURITY_SEGMENT`]) and can be granted alone.
 
 #![no_std]
 
@@ -21,11 +17,8 @@ pub use azos_rings::region::record::{
     self as record, Head, FLAG_CLOCK_UNCALIBRATED, Payload, CLOCK_TIMEBASE, SOURCE_DECISION, SOURCE_KLOG, SOURCE_SECURITY, SOURCE_TELEMETRY,
 };
 
-/// Kernel log records exist (Kconfig `KLOG`); the shared region exists then.
 pub const KLOG: bool = azos_limits::KLOG;
-/// The decision records keep a ring (Kconfig `DECISION_RECORDS_DEV`).
 pub const DECISIONS: bool = azos_limits::DECISION_RECORDS_DEV;
-/// The security records keep a ring (Kconfig `SEC_LOG`, which needs `KLOG`).
 pub const SECURITY: bool = azos_limits::SEC_LOG && KLOG;
 
 /// Payload bytes of a kernel log record (`azos_console::klog::wire`'s layout).
@@ -34,11 +27,9 @@ pub const KLOG_PAYLOAD: usize = 288;
 pub const DECISION_PAYLOAD: usize = 32;
 /// Payload bytes of a telemetry record (20-byte event, padded to 8).
 pub const TELEMETRY_PAYLOAD: usize = 24;
-/// The telemetry ring's depth (Kconfig `TELEMETRY_RING_ENTRIES`).
 pub const TELEMETRY_ENTRIES: usize = azos_limits::TELEMETRY_RING_ENTRIES as usize;
 /// Payload bytes of a security record (`azos_seclog`'s layout).
 pub const SECURITY_PAYLOAD: usize = azos_seclog::PAYLOAD;
-/// The security ring's depth (Kconfig `SEC_LOG_ENTRIES`).
 pub const SECURITY_ENTRIES: usize = azos_limits::SEC_LOG_ENTRIES as usize;
 
 /// Decision-ring depth: `DECISION_RECORDS_ENTRIES` rounded up to a power of two.
@@ -76,9 +67,7 @@ const fn layout(early: bool) -> ([RingSpec; MAX], usize) {
 
 const EARLY_L: ([RingSpec; MAX], usize) = layout(true);
 const FULL_L: ([RingSpec; MAX], usize) = layout(false);
-/// The rings of the `.bss` region, in order.
 pub const EARLY_RINGS: &[RingSpec] = EARLY_L.0.split_at(EARLY_L.1).0;
-/// The rings of the shared region, in order.
 pub const RINGS: &[RingSpec] = FULL_L.0.split_at(FULL_L.1).0;
 
 /// Page size: the grain a segment of the region is granted in.
@@ -162,10 +151,7 @@ const fn spec_of(rings: &[RingSpec], source: u8) -> Option<RingSpec> {
     }
 }
 
-/// Each source's ring: the early region until [`attach`]. Shared geometry is
-/// a compile-time constant (one load, no select).
-///
-/// Relaxed: written by `attach` on the boot hart before any other hart starts.
+/// Each source's ring base until [`attach`]. Relaxed: `attach` writes it on the boot hart before any other hart starts.
 /// Hart start (SBI HSM, PSCI CPU_ON, INIT-SIPI) orders those stores.
 static BASES: [AtomicPtr<u8>; SOURCES] = {
     let mut b = [const { AtomicPtr::new(core::ptr::null_mut()) }; SOURCES];
@@ -222,7 +208,6 @@ pub fn writer(source: u8) -> Option<Writer> {
     place(source).map(|(p, spec)| unsafe { Writer::at(p, spec) })
 }
 
-/// The ring of `source`, to read.
 #[inline]
 pub fn reader(source: u8) -> Option<Ring> {
     // SAFETY: as `writer`.
@@ -243,9 +228,8 @@ pub struct Handover {
     pub security_lost: u64,
 }
 
-/// Copy early records into `base` (zeroed, page-aligned, kernel-owned, never
-/// freed) under their sequence numbers, then switch producers. `None` without
-/// the kernel log, if `bytes` is short, or on the second call.
+/// Copy early records into `base` (zeroed, page-aligned, kernel-owned, never freed) under their sequence numbers, then switch producers.
+/// `None` without the kernel log, if `bytes` is short, or on the second call.
 ///
 /// # Safety
 /// Boot, once, interrupts masked, no other hart started, so no producer is

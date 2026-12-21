@@ -1,26 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! System suspend (`crates/drivers/power/src/pm.rs` and `pm/suspend.rs`, pulled
-//! in by path, so the code under test is the code the kernel links).
-//!
-//! * `order`: the sequence goes freeze, quiesce, save, enter and comes back in
-//!   reverse; a step that fails undoes the ones before it, newest first.
-//! * `gates`: what refuses before anything is touched, the robot preset (the
-//!   build without `SYSTEM_SUSPEND`) first.
-//! * `boottime`: the sleep the monotonic counter did not count reaches the
-//!   boot offset, and nothing is invented when it did count it or when there
-//!   is no clock that kept running.
-//! * `records`: `Rule::Suspend` is written both ways, through the real decision
-//!   ring, with the numbers the rule names.
-//!
-//! The platform here is a script: it logs each step it is asked for, and every
-//! answer is set by the test. Canaries (run by hand): swapping
-//! `thaw` and `unquiesce` on the way up fails the three tests that read the
-//! full order; dropping the `others > 0` gate fails
-//! `a_second_cpu_online_refuses_before_anything_is_touched`; making `slept_ns`
-//! ignore the monotonic delta fails the BOOTTIME tests (and the two that read
-//! the resume record); dropping the `enabled()` gate fails the two robot-preset
-//! tests.
+//! Suspend tests cover ordering, gates, sleep accounting, and decision records.
+//! Canaries check resume order, CPU and preset gates, and monotonic sleep accounting.
 
 #[path = "../../../../crates/drivers/power/src/pm.rs"]
 pub mod pm;
@@ -58,8 +39,7 @@ fn clocks(mono_ms: u64, persistent_ms: Option<u64>) -> Clocks {
 }
 
 impl Script {
-    /// A machine that suspends: every gate open, every step works, the clock
-    /// that kept running advanced 1000 ms and the monotonic one the same.
+    /// All gates open; both clocks advance 1000 ms.
     fn working() -> Script {
         Script {
             log: Mutex::new(Vec::new()),
@@ -184,6 +164,7 @@ fn run_script(s: &Script) -> Outcome {
 mod order {
     use super::*;
 
+    /// Manual canary: swap `thaw` and `unquiesce` on resume. The full-order tests must fail.
     #[test]
     fn a_suspend_goes_down_in_order_and_comes_back_in_reverse() {
         let s = Script::working();
@@ -204,8 +185,8 @@ mod order {
         assert!(s.records().iter().all(|(subject, _)| *subject == DOMAIN), "every record is about the caller's domain");
     }
 
-    /// A step that fails undoes the ones before it, newest first, and the
-    /// refusal is recorded; nothing after the failing step runs.
+    /// On failure unwind completed steps newest first and record the refusal.
+    /// Run no later suspend steps.
     #[test]
     fn a_freeze_that_fails_undoes_nothing_and_stops() {
         let s = Script { freeze: Err(()), ..Script::working() };
@@ -248,9 +229,7 @@ mod order {
         ]);
     }
 
-    /// The firmware answers with an error instead of suspending: nothing
-    /// slept, so everything is undone, the boot offset is not touched, and
-    /// the firmware's code is in the record.
+    /// Firmware refusal unwinds without adding sleep to BOOTTIME and records the firmware's error code.
     #[test]
     fn a_firmware_that_refuses_is_undone_in_full_and_its_code_recorded() {
         let s = Script { enter: Err(-3), ..Script::working() };
@@ -271,8 +250,7 @@ mod order {
         assert!(s.boot_added.lock().unwrap().is_empty());
     }
 
-    /// A device that does not come back is counted in the resume record; the
-    /// rest of the way up still runs.
+    /// Resume continues after a device fails and records the failure.
     #[test]
     fn a_device_that_does_not_come_back_is_counted_and_the_rest_resumes() {
         let s = Script { unquiesce_failed: 1, ..Script::working() };
@@ -290,8 +268,7 @@ mod order {
 mod partial {
     use super::*;
 
-    /// A wake source that fired on the way down undoes every step: nothing
-    /// slept.
+    /// A wake on the way down unwinds without recording sleep.
     #[test]
     fn pending_wake_undoes_the_steps() {
         let s = Script { wake_pending: true, ..Script::working() };
@@ -303,8 +280,7 @@ mod partial {
         ]);
     }
 
-    /// A partial wake is recorded with its root row, the idle set goes back
-    /// down (REDARK, the time up), and a later full wake comes back up.
+    /// A partial wake records its root row, then redarks and records time awake before a later full resume.
     #[test]
     fn partial_wake_goes_back_down() {
         let s = Script {
@@ -332,9 +308,7 @@ mod partial {
         assert_eq!(states, [STATE_ENTER, STATE_WAKE_PARTIAL | 1 << 8, STATE_RESUME]);
     }
 
-    /// The set went idle but a row it would leave frozen now holds a live
-    /// effect: the redark is refused and recorded, and the machine comes up.
-    ///
+    /// A live effect prevents redark so its row is not left frozen.
     /// **Canary** `suspend-effect-gate-canary`: the machine goes back down, red.
     #[test]
     fn live_effect_refuses_redark() {
@@ -366,18 +340,14 @@ mod gates {
         );
     }
 
-    /// The robot, industrial and automotive images do not have the option
-    /// (Kconfig `SYSTEM_SUSPEND` depends on the preset): the platform says so
-    /// and the suspend is refused with a record, before the firmware is asked
-    /// anything and before any task or device is touched.
+    /// Manual canary: drop the `enabled()` gate. Both disabled-preset tests must fail.
+    /// Robot, industrial and automotive builds omit `SYSTEM_SUSPEND` and must refuse before touching tasks or devices.
     #[test]
     fn a_build_without_the_option_refuses_and_touches_nothing() {
         refused(&Script { enabled: false, ..Script::working() }, Reason::Disabled, 0);
     }
 
-    /// The build's own refusal is the first thing asked: a robot image is
-    /// refused as `Disabled` whatever else is wrong with it, so the record
-    /// never says "no firmware" about a machine that was not allowed to try.
+    /// The build gate takes precedence over other refusal reasons.
     #[test]
     fn the_refusal_comes_first_whatever_else_is_missing() {
         let s = Script { enabled: false, support: Err(Reason::NoFirmware), cpus: 4, wake: 0, ..Script::working() };
@@ -391,8 +361,8 @@ mod gates {
         }
     }
 
-    /// Both firmware calls need every other CPU off; the kernel cannot take
-    /// one off, so a second CPU online refuses, with the count of them.
+    /// Both firmware calls require all other CPUs offline. Report the number still online as the blocker.
+    /// Manual canary: remove the `others > 0` gate. A second online CPU would reach suspend.
     #[test]
     fn a_second_cpu_online_refuses_before_anything_is_touched() {
         refused(&Script { cpus: 2, ..Script::working() }, Reason::CpusOnline, 1);
@@ -401,18 +371,13 @@ mod gates {
         assert!(matches!(run_script(&Script::working()), Outcome::Resumed { .. }));
     }
 
-    /// Wake sources are capabilities: a caller that holds none cannot have the
-    /// machine woken by anything it controls, so the suspend would be a
-    /// shutdown.
+    /// Without a wake capability, suspend would be a shutdown.
     #[test]
     fn a_caller_without_a_wake_source_is_refused() {
         refused(&Script { wake: 0, ..Script::working() }, Reason::NoWakeSource, 1);
     }
 
-    /// A system power assertion is a task's claim that the machine stays
-    /// awake: the suspend is refused before anything is touched, with the
-    /// live assertions as the blockers, and goes ahead once none is live.
-    ///
+    /// Live assertions refuse suspend before any platform step. Record their count as blockers.
     /// **Canary.** Drop the `held > 0` gate in `suspend::run`: red.
     #[test]
     fn a_live_power_assertion_refuses_before_anything_is_touched() {
@@ -439,9 +404,7 @@ mod gates {
         assert_eq!((STATE_ENTER, STATE_RESUME, STATE_WAKE_PARTIAL, STATE_REDARK), (1, 2, 3, 4));
     }
 
-    /// A row the freeze would stop holds a live effect: refused before
-    /// anything is touched, with those rows as the blockers.
-    ///
+    /// Refuse before touching the platform when freeze would stop a row with a live effect. Record those rows as blockers.
     /// **Canary** `suspend-effect-gate-canary`: the gate is skipped, red.
     #[test]
     fn live_effect_refuses_suspend() {
@@ -454,24 +417,22 @@ mod gates {
 mod boottime {
     use super::*;
 
-    /// The counter stopped across the sleep: the persistent clock advanced
-    /// 60 000 ms and the monotonic one 10, so 59 990 ms is the boot offset's.
+    /// Manual canary: omit the monotonic delta from `slept_ns`. BOOTTIME and resume records overcount sleep.
+    /// Only time not counted by the monotonic clock enters the boot offset.
     #[test]
     fn a_sleep_the_counter_did_not_count_reaches_the_boot_offset() {
         let s = Script::working().with_clocks(clocks(1_000, Some(5_000)), clocks(1_010, Some(65_000)));
         let o = run_script(&s);
         assert_eq!(o, Outcome::Resumed { slept_ns: 59_990 * MS, unresumed: 0 });
         assert_eq!(*s.boot_added.lock().unwrap(), [59_990 * MS]);
-        // The boot offset is added before the resume record, which carries the
-        // sleep in milliseconds above the state byte.
+        // Add the boot offset before writing the resume record. It packs sleep milliseconds above the state byte.
         let log = s.log();
         let (boot, rec) = (log.iter().position(|l| l == "boot").unwrap(), log.len() - 1);
         assert!(boot < rec);
         assert_eq!(s.records().last().unwrap().1.state, STATE_RESUME | 59_990 << 8);
     }
 
-    /// The counter kept running: the monotonic clock counted the sleep, so
-    /// BOOTTIME equals MONOTONIC and the offset is left alone.
+    /// When the monotonic clock counts all sleep, leave the BOOTTIME offset unchanged so both clocks agree in this test.
     #[test]
     fn a_sleep_the_counter_counted_adds_nothing() {
         let s = Script::working().with_clocks(clocks(1_000, Some(5_000)), clocks(61_000, Some(65_000)));
@@ -479,8 +440,7 @@ mod boottime {
         assert!(s.boot_added.lock().unwrap().is_empty());
     }
 
-    /// No clock that kept running: the sleep is unknown, and an unknown sleep
-    /// is not invented from the monotonic clock.
+    /// Without a persistent clock, unknown sleep must not be invented.
     #[test]
     fn without_a_persistent_clock_nothing_is_invented() {
         let s = Script::working().with_clocks(clocks(1_000, None), clocks(1_010, None));
@@ -505,15 +465,12 @@ mod boottime {
     }
 }
 
-/// `Rule::Suspend` through the real decision ring and the installed platform
-/// (`pm::pm_suspend`). One test: the platform slot is process-wide and is
-/// installed once, so the phases run in order.
+/// The platform slot is process-wide and installed once, so phases run in order.
 mod records {
     use super::*;
     use azos_decision::{Rule, Verdict as DVerdict};
 
-    /// The platform the kernel would install: shared state behind a mutex, the
-    /// answers set by the test between calls.
+    /// Shared platform state lets the test change answers between calls.
     struct Shared {
         reason: Mutex<Option<Reason>>,
         reenter: Mutex<Option<u32>>,
@@ -593,29 +550,25 @@ mod records {
 
     #[test]
     fn suspend_is_recorded_both_ways_refused_and_guarded() {
-        // Phase 1: a build with no platform (a robot image) refuses and records.
         const NONE: u32 = 0xA001;
         assert_eq!(pm::pm_suspend(1, NONE), Reason::Disabled.code());
         assert_eq!(about(NONE), [(REFUSE, STATE_ENTER, 0, Reason::Disabled.code() as u64)]);
 
-        // Phase 2: the platform is installed (once; a second install is ignored).
+        // The process-wide platform can be installed only once. A second install must be ignored.
         pm::install(&SHARED);
         pm::install(&SHARED);
 
-        // A suspend that works: Admit going down, Admit coming back.
         const OK: u32 = 0xA002;
         assert_eq!(pm::pm_suspend(1, OK), 0);
         assert_eq!(about(OK), [(ADMIT, STATE_ENTER, 0, 0), (ADMIT, STATE_RESUME, 0, 0)]);
 
-        // A refusal names its reason in the third number.
         const NO: u32 = 0xA003;
         *SHARED.reason.lock().unwrap() = Some(Reason::NoResumeEntry);
         assert_eq!(pm::pm_suspend(1, NO), Reason::NoResumeEntry.code());
         assert_eq!(about(NO), [(REFUSE, STATE_ENTER, 0, Reason::NoResumeEntry.code() as u64)]);
         *SHARED.reason.lock().unwrap() = None;
 
-        // A suspend asked while another runs is refused, not queued, and the
-        // first one is not disturbed.
+        // A concurrent suspend is refused without disturbing the first.
         const BUSY: u32 = 0xA004;
         *SHARED.reenter.lock().unwrap() = Some(BUSY);
         assert_eq!(pm::pm_suspend(1, 0xA005), 0);
@@ -623,12 +576,10 @@ mod records {
         assert_eq!(about(BUSY), [(REFUSE, STATE_ENTER, 0, Reason::InProgress.code() as u64)]);
         assert_eq!(about(0xA005), [(ADMIT, STATE_ENTER, 0, 0), (ADMIT, STATE_RESUME, 0, 0)]);
 
-        // And the guard is released: the next one runs.
         assert_eq!(pm::pm_suspend(1, 0xA006), 0);
     }
 
-    /// The rule's table says what the three numbers are, so the record reads
-    /// back the way the console prints it.
+    /// The rule's field names must match the fields the suspend path writes and the console displays.
     #[test]
     fn the_rule_names_the_numbers_the_sequence_writes() {
         let info = &azos_decision::RULES[Rule::Suspend as usize];

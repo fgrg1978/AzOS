@@ -191,6 +191,9 @@ pub enum LoadError {
     Image,
 }
 
+#[path = "start_seed.rs"]
+pub(crate) mod start_seed;
+
 // ── ExecContext ────────────────────────────────────────────────────────────────
 
 /// Loader output: everything `exec_user` needs to install the new address
@@ -252,6 +255,7 @@ pub struct ExecHandoff {
     pub user_sp: u64,
     pub sstatus: u64,
     pub satp:    u64,
+    pub seed_word: u64,
 }
 
 // K-A15: the parent's ecall sepc/user_sp used to be captured into a global
@@ -346,7 +350,7 @@ fn load_image(img: crate::spawn::ElfImage<'_>) -> (Option<ExecContext>, azos_ima
 /// The second half of every exec: admission against the row's budget, then
 /// the address-space switch is published for the trap return. With `stack`,
 /// the initial stack is laid out first and its pointer replaces the image's.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, reason = "the optional stack-setup pair reads better inline than behind an alias")]
 fn exec_install(
     ctx: Option<ExecContext>,
     mem: Option<MemSpec>,
@@ -366,6 +370,7 @@ fn exec_install(
 /// threads (`scheduler::exec_end_other_threads`), so an exec that fails
 /// leaves the process and its threads as they were.
 pub struct PreparedExec {
+    seed_word: u64,
     ctx: ExecContext,
     /// The address space made over `ctx.user_pt`, the object the task takes.
     space: azos_mm::aspace::SpaceRef,
@@ -398,7 +403,7 @@ pub fn exec_prepare_image(
 /// Admission: everything an exec checks before it may replace the caller's
 /// image. The process's limit, lock and row are read through its leader's
 /// slot (`proc_slot`): the caller may be any of its threads.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, reason = "the optional stack-setup pair reads better inline than behind an alias")]
 fn exec_admit(
     ctx: Option<ExecContext>,
     mem: Option<MemSpec>,
@@ -421,6 +426,12 @@ fn exec_admit(
         return None;
     };
     ctx.frames = ctx.frames.saturating_add(map_vdso(space));
+    // Only the Linux execve passes a stack builder: the tag of the Linux vDSO goes with its auxiliary vector.
+    let stack = stack.map(|(aux, fill)| {
+        let (with, built) = crate::linux_vdso::with_vdso(ctx.user_pt as usize, aux);
+        ctx.frames = ctx.frames.saturating_add(built);
+        (with, fill)
+    });
     // Kconfig LOCKED_HUGE_LEAVES: the row's region, mapped now that
     // the address space exists and before anything is charged or
     // claimed, so a refusal leaves nothing behind but the new table.
@@ -457,15 +468,18 @@ fn exec_admit(
         azos_mm::aspace::destroy(space);
         return None;
     }
-    if let Some((aux, f)) = stack {
-        match f(ctx.user_pt as usize, aux) {
-            Some(sp) => ctx.user_sp = sp,
-            None => {
-                azos_mm::aspace::destroy(space);
-                return None;
-            }
-        }
-    }
+    let lazy_stack = cfg!(feature = "mem-locked-canary") && ctx.stack > PAGE_SIZE;
+    // Canary: the task starts below the eager top page, so its first push faults on a reserved page.
+    let native_sp = if lazy_stack { (USER_STACK_TOP - PAGE_SIZE) as u64 } else { ctx.user_sp };
+    let entry_stack = match stack {
+        Some((aux, fill)) => fill(ctx.user_pt as usize, &aux).map(|sp| (sp, 0)),
+        None => start_seed::write_start_seed(ctx.user_pt as usize).map(|word| (native_sp, word)),
+    };
+    let Some((sp, seed_word)) = entry_stack else {
+        azos_mm::aspace::destroy(space);
+        return None;
+    };
+    ctx.user_sp = sp;
     // An exec into a different row becomes one of that row's
     // live instances, refused past its `instances` before the task
     // gives up the image it is running. The count taken here is given
@@ -481,7 +495,7 @@ fn exec_admit(
         azos_mm::aspace::destroy(space);
         return None;
     }
-    if cfg!(feature = "mem-locked-canary") && ctx.stack > PAGE_SIZE {
+    if lazy_stack {
         // The lazy part of the stack (`finish_user_space`), charged with the image.
         let _ = azos_mm::pager::reserve(space, USER_STACK_TOP - ctx.stack, USER_STACK_TOP - PAGE_SIZE, true);
     }
@@ -494,7 +508,7 @@ fn exec_admit(
         azos_mm::aspace::destroy(space);
         return None;
     }
-    Some(PreparedExec { ctx, space, spec, cur_row, row_change, locked_domain })
+    Some(PreparedExec { ctx, seed_word, space, spec, cur_row, row_change, locked_domain })
 }
 
 /// An exec into a `mem = "locked"` row locks its Domain, whose live processes
@@ -533,7 +547,7 @@ pub fn exec_abort(p: PreparedExec) {
 /// `scheduler::exec_end_other_threads`, whose PID hand-over put the process's
 /// state on this slot when a thread that was not the leader execs).
 pub fn exec_commit(p: PreparedExec) -> i64 {
-    let PreparedExec { ctx, space, spec, cur_row, row_change, .. } = p;
+    let PreparedExec { ctx, seed_word, space, spec, cur_row, row_change, .. } = p;
     // K-C22(A): capture the address space this task is abandoning
     // BEFORE `set_current_user_info` overwrites `aspace` with the
     // new one — this is the only moment the old space is still
@@ -565,7 +579,7 @@ pub fn exec_commit(p: PreparedExec) -> i64 {
         crate::scheduler::set_current_mem_row(spec.row);
     }
     crate::scheduler::set_current_task_exec_slots(
-        ctx.entry, ctx.user_sp, ctx.sstatus, ctx.satp, old,
+        ctx.entry, ctx.user_sp, ctx.sstatus, ctx.satp, seed_word, old,
     );
     0
 }
@@ -617,7 +631,7 @@ pub fn take_current_task_exec_ctx() -> Option<ExecHandoff> {
 
 #[inline(never)]
 fn take_current_task_exec_ctx_slow() -> Option<ExecHandoff> {
-    let (entry, user_sp, sstatus, satp, old) =
+    let (entry, user_sp, sstatus, satp, seed_word, old) =
         crate::scheduler::take_current_task_exec_slots()?;
     // Step 1 on both ISAs. aarch64 used to skip it ("no register write here
     // yet") and leave the switch to `trap_entry.S`'s exec hand-off before
@@ -636,7 +650,7 @@ fn take_current_task_exec_ctx_slow() -> Option<ExecHandoff> {
         // success path — nothing ever freed the replaced address space.
         destroy_user_address_space(old);
     }
-    Some(ExecHandoff { entry, user_sp, sstatus, satp })
+    Some(ExecHandoff { entry, user_sp, sstatus, satp, seed_word })
 }
 
 /// tear down an address space that no hart can still be running on.
@@ -1176,12 +1190,9 @@ fn finish_user_space(user_pt: usize, e_entry: u64, brk_va: usize, mut frames: u3
     let mut va = stack_bottom;
     while va < USER_STACK_TOP {
         frames = frames.saturating_add(1);
-        // Canary: every stack page but the top one (where the loader writes
-        // the arguments) is left to a mapping `prepare_exec` reserves, so a
-        // task takes a fault on its first touch of one. A `mem = "locked"`
-        // row must then report faults > 0 and its gate row must fail. Never
-        // in a normal build: the stack is eager, which is why a locked task
-        // does not fault.
+        // Canary: every stack page but the top one (start seed and arguments)
+        // is left to the reservation `exec_admit` makes, so a `mem = "locked"`
+        // task faults and its gate row fails. Never in a normal build.
         if cfg!(feature = "mem-locked-canary") && va < USER_STACK_TOP - PAGE_SIZE {
             va += PAGE_SIZE;
             continue;
@@ -1237,7 +1248,7 @@ fn finish_user_space(user_pt: usize, e_entry: u64, brk_va: usize, mut frames: u3
     vmm::copy_kernel_entries_to_user(user_pt);
 
     let user_satp = crate::asid::new_root_word(user_pt) as u64;
-    let user_sp   = (USER_STACK_TOP - 16) as u64;
+    let user_sp   = start_seed::START_SEED_VA as u64;
     // sstatus: SPP=0 (U-mode), SPIE=1 (enable interrupts after SRET), SIE=0
     let sstatus   = 1u64 << 5; // SPIE
 
@@ -1268,7 +1279,7 @@ const USER_FRAME_TAG_OFF: isize = <azos_arch::ArchImpl as ArchPlatform>::USER_FR
 /// # Safety
 /// Caller must guarantee `entry` and `user_sp` are valid user-space addresses.
 #[cfg(target_arch = "riscv64")]
-pub unsafe fn sret_to_user(entry: usize, user_sp: usize, satp: usize) -> ! {
+pub unsafe fn sret_to_user(entry: usize, user_sp: usize, satp: usize, seed_word: u64) -> ! {
     let tag = ARCH.user_frame_tag(crate::scheduler::current_is_foreign());
     ARCH.user_entry_prepare(satp);
     let sspie: usize = 1 << 5; // SPIE bit — interrupts enabled in U-mode
@@ -1290,7 +1301,7 @@ pub unsafe fn sret_to_user(entry: usize, user_sp: usize, satp: usize) -> ! {
         "csrw  satp, {satp}",       // switch page table
         "sfence.vma zero, zero",
         "mv    sp, {user_sp}",      // switch to user stack
-        // zero EVERY general-purpose register, not just a0-a7.
+        // Clear the register file except for the entry arguments and tp.
         //
         // **WHY the old version was a live kernel-pointer leak.** Only the
         // argument registers were cleared, so a fresh process entered its ELF
@@ -1320,13 +1331,14 @@ pub unsafe fn sret_to_user(entry: usize, user_sp: usize, satp: usize) -> ! {
         "li t0,0","li t1,0","li t2,0","li t3,0","li t4,0","li t5,0","li t6,0",
         "li s0,0","li s1,0","li s2,0","li s3,0","li s4,0","li s5,0",
         "li s6,0","li s7,0","li s8,0","li s9,0","li s10,0","li s11,0",
-        "li a0,0","li a1,0","li a2,0","li a3,0",
+        "li a0,0","li a1,0","li a3,0",
         "li a4,0","li a5,0","li a6,0","li a7,0",
         "sret",
         entry   = in(reg) entry,
         sspie   = in(reg) sspie,
         satp    = in(reg) satp,
         user_sp = in(reg) user_sp,
+        in("a2") seed_word,
         tag     = in(reg) tag,
         tag_off = const USER_FRAME_TAG_OFF,
         options(noreturn),
@@ -1338,7 +1350,7 @@ pub unsafe fn sret_to_user(entry: usize, user_sp: usize, satp: usize) -> ! {
 ///
 /// Delegates to the kernel's `aarch64_enter_user`
 /// (`kernel/src/entry/aarch64.rs`), which builds an ordinary `TrapFrame`
-/// (every GPR zero — the K-C18 property: no kernel register value reaches
+/// (only the seed argument populated — no kernel register value reaches
 /// ring 3, `x18` included; `SPSR_EL1` = EL0t with DAIF clear; `ELR_EL1` =
 /// `entry`; `SP_EL0` = `user_sp`), drops the task's lazy FP state, and
 /// returns through the same `trap_return` tail every trap uses
@@ -1353,29 +1365,28 @@ pub unsafe fn sret_to_user(entry: usize, user_sp: usize, satp: usize) -> ! {
 /// table already installed) names a page table that maps `entry` as
 /// EL0+executable and `user_sp`'s page as EL0+writable.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-pub unsafe fn sret_to_user(entry: usize, user_sp: usize, satp: usize) -> ! {
+pub unsafe fn sret_to_user(entry: usize, user_sp: usize, satp: usize, seed_word: u64) -> ! {
     unsafe extern "C" {
-        fn aarch64_enter_user(entry: u64, user_sp: u64, ttbr0: u64) -> !;
+        fn aarch64_enter_user(entry: u64, user_sp: u64, ttbr0: u64, seed_word: u64) -> !;
     }
-    unsafe { aarch64_enter_user(entry as u64, user_sp as u64, satp as u64) }
+    unsafe { aarch64_enter_user(entry as u64, user_sp as u64, satp as u64, seed_word) }
 }
 
 /// x86_64: delegates to the kernel's `x86_64_enter_user`
-/// (`kernel/src/entry/x86_64.rs`), which builds a `TrapFrame` (every GPR
-/// zero, user selectors, IF set) and returns through `trap_entry.S`'s
+/// (`kernel/src/entry/x86_64.rs`), which builds a `TrapFrame` (seed in RDX, user selectors, IF set) and returns through `trap_entry.S`'s
 /// `trap_return` like every trap: CR3 when `satp != 0`, the initial FP
 /// state, then `iretq`.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub unsafe fn sret_to_user(entry: usize, user_sp: usize, satp: usize) -> ! {
+pub unsafe fn sret_to_user(entry: usize, user_sp: usize, satp: usize, seed_word: u64) -> ! {
     unsafe extern "C" {
-        fn x86_64_enter_user(entry: u64, user_sp: u64, cr3: u64) -> !;
+        fn x86_64_enter_user(entry: u64, user_sp: u64, cr3: u64, seed_word: u64) -> !;
     }
-    unsafe { x86_64_enter_user(entry as u64, user_sp as u64, satp as u64) }
+    unsafe { x86_64_enter_user(entry as u64, user_sp as u64, satp as u64, seed_word) }
 }
 
 /// Any further ISA: not ported.
 #[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64"))))]
-pub unsafe fn sret_to_user(_entry: usize, _user_sp: usize, _satp: usize) -> ! {
+pub unsafe fn sret_to_user(_entry: usize, _user_sp: usize, _satp: usize, _seed_word: u64) -> ! {
     todo!("sret_to_user: not ported to this ISA")
 }
 

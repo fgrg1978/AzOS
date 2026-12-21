@@ -8,6 +8,8 @@ description = "Host-side tests for QUIC in ring 3 (userspace/lib/quic): the cryp
 
 [features]
 canary-rsa-keys = ["azos_quic/canary-rsa-keys"]
+canary-flat-space = ["azos_quic/canary-flat-space"]
+canary-nist = ["azos_quic/canary-nist"]
 
 # Run with:  cd tests/host/quic-tests && cargo test --release
 # Resolves crates.io through ../../../third_party/vendor (.cargo/config.toml): offline, locked.
@@ -17,9 +19,12 @@ azos_quic = { path = "../../../userspace/lib/quic" }
 azos_abi = { path = "../../../crates/core/abi" }
 azos_idl = { path = "../../../crates/core/idl" }
 azos_rpc = { path = "../../../userspace/lib/rpc" }
+azos_crypto = { path = "../../../crates/core/crypto" }
 quinn-proto = { version = "0.11", default-features = false }
 bytes = "1"
 rustls = { version = "0.23", default-features = false, features = ["std"] }
+# The provider as shipped, for peers that use what azos_tls takes out of it.
+rustls-rustcrypto = { version = "0.0.2-alpha", default-features = false, features = ["std"] }
 
 # rustls-rustcrypto 0.0.2-alpha pulls rustls-webpki 0.102 (RustSec); the local copy takes the
 # algorithm identifiers from rustls-pki-types instead (third_party/patches/rustls-rustcrypto).

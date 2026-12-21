@@ -1,52 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The forensic check of an exported security log: `logd`'s files in, a
-//! verdict out. The checks are `azos_seclog::verify`'s; this is the reading
-//! of the files (ordered by the serial each opens with) and the two checks
-//! only a reader off the device can make:
-//!
-//! * `--tpm-anchor` and `--tpm-counter`: the values the TPM's extend index
-//!   and counter index hold now (read with any TPM tool, `tpm2_nvread
-//!   0x01500003`, `tpm2_nvread 0x01500004`). A whole, untouched export ends
-//!   with them (or with a seal the TPM took whose record a crash lost, which
-//!   the export's last records give). A different value: seals are missing
-//!   from the export, or the export was rewritten, however consistent with
-//!   itself.
-//! * `--witness`: a capture of the device's console. Every `seclog: seal`
-//!   line in it (at the start of a line, the kernel's form) must be a seal of
-//!   the export. A task that writes the same console can print such a line
-//!   too: a witness line no seal matches is evidence of a removed seal or of
-//!   a console someone else wrote to, and the report says which seal it is.
-//!
-//! The files' serials must follow each other: a file missing between two the
-//! export has is evidence (the oldest ones rotate out at the start).
-//!
-//! Without either, an export rewritten whole, every head and anchor
-//! recomputed, cannot be refuted, and the report says the export is not
-//! anchored.
+//! File serials must be consecutive; rotation can remove files only from the start.
+//! A wholly rewritten export cannot be refuted without an external anchor or witness.
+//! A witness line without a matching seal can also come from another console writer.
+//! A crash can leave a TPM seal whose record is absent from the export.
+#![forbid(unsafe_code)]
+#![deny(clippy::allow_attributes_without_reason)]
 
 use azos_seclog::text::{self, Parsed};
 use azos_seclog::verify::{By, Finding, Live, Summary, Verifier};
 use azos_seclog::receipt::{self, Receipt};
 use azos_seclog::{kind, Event, Hash, Seal};
 use std::fmt::Write as _;
+use std::collections::{BTreeMap, BTreeSet};
+use azos_seclog::verify::Coverage;
 
-#[allow(dead_code)]
+pub mod measure;
+
+#[allow(dead_code, reason = "The verifier reads records through a subset of the shared wire module")]
 #[path = "../../../../crates/drivers/console/src/klog/wire.rs"]
-mod wire;
+pub mod wire;
 
 /// What a reader off the device brings.
 #[derive(Default, Clone)]
 pub struct Options {
+    /// Current TPM extend index value (`tpm2_nvread 0x01500003`).
     pub tpm_anchor: Option<Hash>,
+    /// Current TPM counter index value (`tpm2_nvread 0x01500004`).
     pub tpm_counter: Option<u64>,
     /// Each seal the console showed.
     pub witness: Vec<Witnessed>,
 }
 
-/// A seal line of the console: the boot's nonce, the seal's number, its head
-/// and anchor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A console seal's boot nonce, number, head and anchor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Witnessed {
     pub nonce: u64,
     pub count: u32,
@@ -57,8 +44,7 @@ pub struct Witnessed {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Verdict {
     Intact,
-    /// Records are missing that the log itself accounts for (rotation, a loss
-    /// the kernel declared, an unsealed tail), or the seals are advisory.
+    /// Accounted-for gaps include rotation, declared loss and an unsealed tail; advisory seals also qualify.
     Incomplete,
     Evidence,
 }
@@ -84,6 +70,7 @@ pub struct Report {
     pub anchored: bool,
     /// The security events the export holds, in order: what a receipt is checked against.
     pub events: Vec<Event>,
+    sealed_events: Vec<Event>,
 }
 
 pub fn hex32(s: &str) -> Option<Hash> {
@@ -102,8 +89,7 @@ fn hex(h: &Hash) -> String {
     h.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The seals a console capture shows: lines that begin `seclog: seal <n>
-/// through <seq> counter <c> nonce <hex> head <hex> anchor <hex> <backend>`.
+/// Parse console lines beginning `seclog: seal <n> through <seq> counter <c> nonce <hex> head <hex> anchor <hex> <backend>`.
 pub fn parse_witness(capture: &str) -> Vec<Witnessed> {
     capture
         .lines()
@@ -127,52 +113,100 @@ fn serial(file: &[u8]) -> Option<u64> {
     wire::head_serial(&wire::parse(first)?)
 }
 
+fn logd_notice(line: &wire::Line<'_>) -> bool {
+    wire::head_serial(line).is_some()
+        || matches!(line.msg, b"start: from the oldest record in the ring" | b"start: resumed after the last record")
+        || logd_count_notice(line.msg)
+}
+
+fn logd_count_notice(msg: &[u8]) -> bool {
+    let msg = [b"klog: ".as_slice(), b"decision: ", b"telemetry: ", b"security: "]
+        .iter().find_map(|prefix| msg.strip_prefix(*prefix)).unwrap_or(msg);
+    [
+        b"records lost: ".as_slice(), b"records dropped (stale sequence): ",
+        b"records held back by LOGD_DECISIONS_PER_SEC: ", b"records held back by LOGD_TELEMETRY_PER_SEC: ",
+        b"records held back for want of LOGD_TELEMETRY_KEYS: ",
+    ].iter().any(|prefix| msg.strip_prefix(*prefix).is_some_and(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit)))
+}
+
 /// Check the files of an export, given their contents, in any order.
 pub fn verify(files: &[Vec<u8>], opts: &Options) -> Report {
-    let mut order: Vec<&Vec<u8>> = files.iter().collect();
-    order.sort_by_key(|f| serial(f).unwrap_or(0));
+    verify_files(files.iter().enumerate().map(|(i, f)| (format!("export file {}", i + 1), f.as_slice())), opts)
+}
+
+/// As [`verify`], with the source name for diagnostics.
+pub fn verify_files<'a>(files: impl Iterator<Item = (String, &'a [u8])>, opts: &Options) -> Report {
+    let mut order: Vec<_> = files.collect();
+    order.sort_by_key(|(_, f)| serial(f).unwrap_or(0));
     let mut external = Vec::new();
-    let serials: Vec<u64> = order.iter().filter_map(|f| serial(f)).collect();
+    let serials: Vec<u64> = order.iter().filter_map(|(_, f)| serial(f)).collect();
     for w in serials.windows(2) {
-        if w[1] > w[0] + 1 {
+        if w[1] == w[0] {
+            external.push(format!("files: duplicate serial {}", w[0]));
+        } else if w[1] - w[0] > 1 {
             external.push(format!("files: serial {} to {} are missing between two files the export has", w[0] + 1, w[1] - 1));
         }
     }
     let mut v = Verifier::new();
     let mut findings = Vec::new();
-    let mut seals: Vec<Seal> = Vec::new();
+    let mut seals: Vec<(u32, Seal)> = Vec::new();
+    let mut copies: BTreeMap<Witnessed, usize> = BTreeMap::new();
     let mut unsupported: Vec<azos_seclog::FormatError> = Vec::new();
     let mut events: Vec<Event> = Vec::new();
-    for f in order {
-        for line in f.split(|&b| b == b'\n') {
-            let Some(l) = wire::parse(line) else { continue };
+    let mut notes = Vec::new();
+    let mut pending = BTreeMap::new();
+    let mut sealed_events = Vec::new();
+    for (name, f) in order {
+        for (index, line) in f.split_inclusive(|&b| b == b'\n').enumerate() {
+            let damaged = || format!("{name}, line {} is malformed", index + 1);
+            let terminated = line.ends_with(b"\n");
+            let parsed = wire::parse(line);
+            if !terminated || parsed.is_none() {
+                notes.push(damaged());
+            }
+            let Some(l) = parsed else { continue };
             let security = l.module == wire::SECURITY_MODULE;
             if !security && l.module != wire::LOGD_MODULE {
                 continue;
             }
             match text::parse(l.msg) {
                 Some(Parsed::Seam) => v.seam(),
-                Some(Parsed::Unsupported(e)) if security => {
+                Some(Parsed::Unsupported(e)) => {
                     if !unsupported.contains(&e) {
                         unsupported.push(e);
                     }
                 }
                 Some(Parsed::Record { env, payload }) if security => {
-                    if env.kind == kind::SEAL {
-                        seals.extend(Seal::decode(&payload[..env.len as usize]));
+                    if let Some(s) = (env.kind == kind::SEAL).then(|| Seal::decode(&payload[..env.len as usize])).flatten() {
+                        *copies.entry(shown(&s)).or_default() += 1;
                     }
                     if env.kind == kind::EVENT {
                         events.extend(Event::decode(&payload[..env.len as usize]));
                     }
-                    v.record(&env, &payload, &mut |x| findings.push(x));
+                    v.record_with_coverage(&env, &payload, &mut |x| findings.push(x), &mut |record| match record {
+                        Coverage::Seal { boot, seal } => seals.push((boot, seal)),
+                        Coverage::Event { boot, seq, event } => { pending.insert((boot, seq), event); }
+                        Coverage::Excluded { boot, first, end } => {
+                            pending.retain(|&(b, seq), _| b == boot && !(first..end).contains(&seq));
+                        }
+                        Coverage::Verified { boot, first, through } => {
+                            let later = pending.split_off(&(boot, through));
+                            sealed_events.extend(pending.range((boot, first)..).map(|(_, e)| *e));
+                            pending = later;
+                        }
+                    });
                 }
+                _ if !security && logd_notice(&l) => {}
+                _ if terminated => notes.push(damaged()),
                 _ => {}
             }
         }
     }
     let summary = v.finish(&mut |x| findings.push(x));
     let opts = if cfg!(feature = "canary-no-external-check") { &Options::default() } else { opts };
-    let mut notes = Vec::new();
+    if opts.tpm_counter.is_some() && opts.tpm_anchor.is_none() {
+        notes.push("tpm: a counter requires an anchor".into());
+    }
     for e in &unsupported {
         notes.push(format!("{e}: unsupported version, those records were not checked"));
     }
@@ -192,18 +226,28 @@ pub fn verify(files: &[Vec<u8>], opts: &Options) -> Report {
             )),
         }
     }
-    for w in &opts.witness {
-        if !seals.iter().any(|s| s.nonce == w.nonce && s.count == w.count && s.head == w.head && s.anchor == w.anchor) {
-            external.push(format!(
-                "witness: the console's seal {} of boot {:016x} (head {} anchor {}) is not in the export",
-                w.count,
-                w.nonce,
-                hex(&w.head),
-                hex(&w.anchor)
-            ));
+    for (_, seal) in &seals {
+        copies.entry(shown(seal)).and_modify(|n| *n = n.saturating_sub(1));
+    }
+    let witnessed = pair_witness(&opts.witness, &seals, copies, &mut external, &mut notes);
+    let mut anchored = opts.tpm_anchor.is_some() || !witnessed.is_empty();
+    if opts.tpm_anchor.is_some() || !opts.witness.is_empty() {
+        let mut tails: BTreeMap<u32, (u64, u32, u32)> = BTreeMap::new();
+        for (boot, s) in &seals {
+            let t = tails.entry(*boot).or_insert((s.nonce, 0, 0));
+            t.1 = t.1.max(s.count);
+            if opts.tpm_anchor.is_some() && s.hardware() {
+                t.2 = t.2.max(s.count);
+            }
+        }
+        for (boot, (nonce, last, by_tpm)) in tails {
+            let count = witnessed.get(&boot).copied().unwrap_or(0).max(by_tpm);
+            if last > count {
+                notes.push(format!("seals after {count} of boot {nonce:016x} are not externally anchored"));
+                anchored = false;
+            }
         }
     }
-    let anchored = opts.tpm_anchor.is_some() || !opts.witness.is_empty();
     let verdict = if summary.evidence > 0 || !external.is_empty() {
         Verdict::Evidence
     } else if !findings.is_empty() || !notes.is_empty() || !anchored {
@@ -211,21 +255,76 @@ pub fn verify(files: &[Vec<u8>], opts: &Options) -> Report {
     } else {
         Verdict::Intact
     };
-    Report { findings, external, notes, summary, verdict, anchored, events }
+    Report { findings, external, notes, summary, verdict, anchored, events, sealed_events }
 }
 
-/// Bytes of a recorder file's header and of one of its records
-/// (`azos_actuation::logger::LOG_FILE_HEADER_BYTES`, `LOG_RECORD_SIZE`, and the
-/// payload at 12: pinned by a host test of `decisions-tests`).
+impl Report {
+    /// The events a verified seal covers, in order: the ones that count as evidence.
+    pub fn sealed(&self) -> &[Event] {
+        &self.sealed_events
+    }
+}
+
+fn shown(s: &Seal) -> Witnessed {
+    Witnessed { nonce: s.nonce, count: s.count, head: s.head, anchor: s.anchor }
+}
+
+/// Pair each console boot (a run of lines with one nonce and rising counts) with one export boot, in capture order:
+/// two boots that printed the same seals need two boots in the export. `rereads` counts the seal copies a `logd`
+/// re-read left that the verifier placed in no boot. Returns the highest witnessed count per export boot.
+fn pair_witness(
+    witness: &[Witnessed],
+    seals: &[(u32, Seal)],
+    mut rereads: BTreeMap<Witnessed, usize>,
+    external: &mut Vec<String>,
+    notes: &mut Vec<String>,
+) -> BTreeMap<u32, u32> {
+    let mut boots_of: BTreeMap<Witnessed, BTreeSet<u32>> = BTreeMap::new();
+    for (boot, s) in seals {
+        boots_of.entry(shown(s)).or_default().insert(*boot);
+    }
+    let mut claimed = BTreeSet::new();
+    let mut witnessed = BTreeMap::new();
+    for run in witness.chunk_by(|a, b| a.nonce == b.nonce && a.count < b.count) {
+        let mut score: BTreeMap<u32, usize> = BTreeMap::new();
+        for w in run {
+            for &b in boots_of.get(w).into_iter().flatten().filter(|b| !claimed.contains(*b)) {
+                *score.entry(b).or_default() += 1;
+            }
+        }
+        let boot = score.iter().max_by(|x, y| x.1.cmp(y.1).then(y.0.cmp(x.0))).map(|(&b, _)| b);
+        claimed.extend(boot);
+        for w in run {
+            match boot.filter(|b| boots_of.get(w).is_some_and(|in_boots| in_boots.contains(b))) {
+                Some(b) => {
+                    let count = witnessed.entry(b).or_insert(0);
+                    *count = w.count.max(*count);
+                }
+                None if rereads.get(w).is_some_and(|&n| n > 0) => {
+                    rereads.entry(*w).and_modify(|n| *n -= 1);
+                    notes.push(format!("witness: seal {} of boot {:016x} is in the export only as a logd re-read; a repeated boot looks the same", w.count, w.nonce));
+                }
+                None => external.push(format!(
+                    "witness: the console's seal {} of boot {:016x} (head {} anchor {}) is not in the export",
+                    w.count,
+                    w.nonce,
+                    hex(&w.head),
+                    hex(&w.anchor)
+                )),
+            }
+        }
+    }
+    witnessed
+}
+
+/// Recorder header and record sizes match the actuation logger's format; payload starts at byte 12.
+/// A decisions host test pins this layout.
 pub const RECORDER_HEADER: usize = 16;
 pub const RECORDER_RECORD: usize = 32;
 const RECORDER_PAYLOAD: usize = 12;
 
-/// The receipts a recorder file (`/LOG/LOGnnnnn.BIN`) holds, in the order of
-/// their heads. A part joins the latest head of its receipt that lacks it, so
-/// the records that landed between the parts change nothing and the ids a new
-/// boot claims again do not mix two receipts; a head whose parts are missing is
-/// no receipt.
+/// Emit complete receipts in head order. Parts join the latest matching head missing that part
+/// so interleaved records and IDs reused after reboot do not mix receipts.
 pub fn recorder_receipts(file: &[u8]) -> Vec<Receipt> {
     let mut groups: Vec<(receipt::Key, u8, Vec<&[u8]>)> = Vec::new();
     for r in file.get(RECORDER_HEADER..).unwrap_or_default().chunks_exact(RECORDER_RECORD) {
@@ -243,18 +342,32 @@ pub fn recorder_receipts(file: &[u8]) -> Vec<Receipt> {
 
 /// Each receipt against the export's chain.
 pub fn check_receipts(r: &Report, receipts: &[Receipt]) -> Vec<(Receipt, receipt::Seal)> {
-    receipts.iter().map(|x| (*x, x.seal(&r.events))).collect()
+    receipts.iter().map(|x| {
+        let status = match x.seal(&r.sealed_events) {
+            receipt::Seal::Unverified if r.events.iter().any(|e| x.is_of(e)) => receipt::Seal::Recorded,
+            status => status,
+        };
+        (*x, status)
+    }).collect()
 }
 
-/// The receipts as text: how many the chain holds, and each one it does not,
-/// which a reader must not take for the kernel's.
+/// Render receipts, marking those outside the chain as unverified.
 pub fn render_receipts(checked: &[(Receipt, receipt::Seal)]) -> String {
     let mut o = String::new();
     let bad: Vec<_> = checked.iter().filter(|c| c.1 == receipt::Seal::Unverified).collect();
     for (x, _) in &bad {
         let _ = writeln!(o, "unverified receipt: id {} rule {} verdict {} subject {} numbers {:?}: no sealed record says it", x.id, x.rule, x.verdict, x.subject, x.n);
     }
-    let _ = writeln!(o, "receipts {}: {} chained, {} unverified", checked.len(), checked.len() - bad.len(), bad.len());
+    let mut recorded = 0;
+    for (r, _) in checked.iter().filter(|c| c.1 == receipt::Seal::Recorded) {
+        recorded += 1;
+        let _ = writeln!(o, "receipt {}: recorded, not sealed", r.id);
+    }
+    let _ = write!(o, "receipts {}: {} chained, {} unverified", checked.len(), checked.len() - bad.len() - recorded, bad.len());
+    if recorded > 0 {
+        let _ = write!(o, ", {recorded} recorded, not sealed");
+    }
+    o.push('\n');
     o
 }
 
@@ -347,8 +460,7 @@ pub fn render(r: &Report) -> String {
     for n in &r.notes {
         let _ = writeln!(o, "note: {n}");
     }
-    // The declared losses of the classes whose loss hides what spyware does,
-    // by class: not evidence (the kernel declared them), never to be missed.
+    // Declared losses are not evidence, but losses of these classes can hide spyware.
     let mut hv: Vec<(u8, bool, bool, u64)> = Vec::new();
     for f in &r.findings {
         if let (true, Finding::ClassLost { class, count, sink, claimed, .. }) = (f.high_value_loss(), f) {

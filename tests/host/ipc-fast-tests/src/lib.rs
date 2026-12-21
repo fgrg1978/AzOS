@@ -11,17 +11,14 @@ pub mod ep_queue;
 pub mod port_link;
 
 
-#[allow(dead_code)]
 #[path = "../../../../crates/core/abi/src/ipc_msg.rs"]
 pub mod ipc_msg;
 
 
-#[allow(dead_code)]
 #[path = "../../../../crates/core/abi/src/version.rs"]
 pub mod version;
 
 // The rights word `ipc_msg` names (Rights S3: `rights.rs` pins its width).
-#[allow(dead_code)]
 #[path = "../../../../crates/core/abi/src/cap.rs"]
 pub mod cap;
 #[cfg(test)]

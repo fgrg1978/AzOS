@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Register-frame and `scause` decode. The policy lives in `crate::trap`.
+//! The kernel half of the riscv64 trap frame (`ArchFrame`) and the trap handlers; the `Frame` decode is in `azos_arch_riscv64`. The policy lives in `crate::trap`.
 
 use azos_arch::Cpu as _;
-use crate::trap::{ArchFrame, Frame, Kernel, TrapClass};
-use crate::trap::frame::{Disposition, KernelFault, SyscallFrame};
+use azos_arch_api::{Frame, SyscallFrame, TrapClass};
+use crate::trap::{ArchFrame, Kernel};
+use azos_syscall_api::services::{Disposition, KernelFault};
 use crate::*;
 use azos_arch::trap;
 
@@ -71,93 +72,6 @@ impl azos_syscall::fastpath::IpcRegs for EcallRegs<'_> {
 
 
 
-fn kill_status_of(cause: usize) -> i32 {
-    use azos_abi::exit_note::code as es;
-    match cause {
-        0 | 4 | 6 => es::FAULT_ALIGN,    // misaligned fetch/load/store
-        1 | 5 | 7 => es::FAULT_SEGV,   // access faults (PMP)
-        3 => es::FAULT_TRAP,           // ebreak
-        _ => es::FAULT_ILL,            // 2 = illegal instruction, rest
-    }
-}
-
-impl Frame for TrapFrame {
-    const ISA: &'static str = "riscv64";
-
-    #[inline]
-    fn class(&self) -> TrapClass {
-        let cause = self.scause as usize;
-        if cause & trap::INTERRUPT_BIT != 0 {
-            TrapClass::Interrupt
-        } else {
-            match cause {
-                trap::TRAP_ECALL_FROM_U | trap::TRAP_ECALL_FROM_S => TrapClass::Syscall,
-                trap::TRAP_INSTR_PAGE_FAULT | trap::TRAP_LOAD_PAGE_FAULT | trap::TRAP_STORE_PAGE_FAULT => {
-                    TrapClass::PageFault
-                }
-                _ => TrapClass::OtherException,
-            }
-        }
-    }
-
-    #[inline]
-    fn came_from_user(&self) -> bool {
-        // SPP bit: 0 = came from U-mode, 1 = came from S-mode.
-        (self.sstatus as usize) & cpu::SSTATUS_SPP == 0
-    }
-
-    #[inline]
-    fn fault_cause(&self) -> u32 {
-        self.scause as u32
-    }
-
-    #[inline]
-    fn fault_addr(&self) -> u64 {
-        self.stval as u64
-    }
-
-    #[inline]
-    fn fault_is_write(&self) -> bool {
-        self.scause as usize == trap::TRAP_STORE_PAGE_FAULT
-    }
-
-    #[inline]
-    fn fault_is_fetch(&self) -> bool {
-        self.scause as usize == trap::TRAP_INSTR_PAGE_FAULT
-    }
-
-    fn user_kill_status(&self) -> Option<i32> {
-        Some(kill_status_of(self.scause as usize))
-    }
-
-    fn print(&self, what: &str) {
-        azos_records::kwarn!();
-        azos_records::kwarn!("[EXCEPTION] CPU {} - {}: {}", azos_arch::ARCH.hart_id(), what,
-            trap::cause_str(self.scause as usize));
-        azos_records::kwarn!("  sepc:   {:#x}", self.sepc);
-        azos_records::kwarn!("  stval:  {:#x}", self.stval);
-        azos_records::kwarn!("  scause: {:#x}", self.scause);
-        azos_records::kwarn!("  regs[1] (ra):  {:#x}", self.regs[1]);
-        azos_records::kwarn!("  regs[2] (sp):  {:#x}", self.regs[2]);
-    }
-
-    fn print_kernel_fault(&self, f: &KernelFault) {
-        azos_records::kerr!();
-        azos_records::kerr!("[PAGE FAULT] CPU {} \u{2014} {} at {:#x}", f.cpu, trap::cause_str(self.scause as usize), self.stval);
-        azos_records::kerr!("  sepc: {:#x}  task: {}", self.sepc, azos_sched::current_task_name());
-        // A fault inside the null guard is refused. The note would otherwise look like an ordinary unmapped page.
-        if f.null_guard {
-            azos_records::kerr!("  null guard: VA < {:#x} is never mapped (null pointer dereference)",
-                azos_mm::vmm::USER_GUARD_LIMIT);
-        }
-        azos_records::kerr!("  resolved so far: {} COW, {} demand", f.resolved.0, f.resolved.1);
-        azos_records::kerr!("[FATAL] Kernel page fault on CPU {} \u{2014} initiating shutdown", f.cpu);
-        azos_records::kerr!("  regs[1] (ra):  {:#x}", self.regs[1]);
-        azos_records::kerr!("  regs[2] (sp):  {:#x}", self.regs[2]);
-        azos_records::kerr!("  regs[8] (s0):  {:#x}", self.regs[8]);
-    }
-}
-
 impl ArchFrame for TrapFrame {
     type Ipc<'a> = EcallRegs<'a>;
 
@@ -206,6 +120,7 @@ impl ArchFrame for TrapFrame {
         self.sepc = ctx.entry as _;
         self.sstatus = ctx.sstatus as _; // SPP=0, SPIE=1
         self.regs[2] = ctx.user_sp as _;
+        self.regs[12] = ctx.seed_word as _;
         ctx.satp
     }
 
@@ -242,6 +157,33 @@ impl ArchFrame for TrapFrame {
         }
         Disposition::Default
     }
+
+    fn print(&self, what: &str) {
+        azos_records::kwarn!();
+        azos_records::kwarn!("[EXCEPTION] CPU {} - {}: {}", azos_arch::ARCH.hart_id(), what,
+            trap::cause_str(self.scause as usize));
+        azos_records::kwarn!("  sepc:   {:#x}", self.sepc);
+        azos_records::kwarn!("  stval:  {:#x}", self.stval);
+        azos_records::kwarn!("  scause: {:#x}", self.scause);
+        azos_records::kwarn!("  regs[1] (ra):  {:#x}", self.regs[1]);
+        azos_records::kwarn!("  regs[2] (sp):  {:#x}", self.regs[2]);
+    }
+
+    fn print_kernel_fault(&self, f: &KernelFault) {
+        azos_records::kerr!();
+        azos_records::kerr!("[PAGE FAULT] CPU {} \u{2014} {} at {:#x}", f.cpu, trap::cause_str(self.scause as usize), self.stval);
+        azos_records::kerr!("  sepc: {:#x}  task: {}", self.sepc, azos_sched::current_task_name());
+        // A fault inside the null guard is refused. The note would otherwise look like an ordinary unmapped page.
+        if f.null_guard {
+            azos_records::kerr!("  null guard: VA < {:#x} is never mapped (null pointer dereference)",
+                azos_mm::vmm::USER_GUARD_LIMIT);
+        }
+        azos_records::kerr!("  resolved so far: {} COW, {} demand", f.resolved.0, f.resolved.1);
+        azos_records::kerr!("[FATAL] Kernel page fault on CPU {} \u{2014} initiating shutdown", f.cpu);
+        azos_records::kerr!("  regs[1] (ra):  {:#x}", self.regs[1]);
+        azos_records::kerr!("  regs[2] (sp):  {:#x}", self.regs[2]);
+        azos_records::kerr!("  regs[8] (s0):  {:#x}", self.regs[8]);
+    }
 }
 
 /// Straight from `riscv64_trap_handler`. 0 keeps the current page table.
@@ -253,7 +195,7 @@ pub(crate) fn handle_ecall(frame: &mut TrapFrame) -> usize {
 /// `FAST` is only `SYS_IPC_CALL` and `SYS_IPC_REPLY_ACCEPT`.
 #[inline(always)]
 pub(crate) fn handle_ecall_as<const FAST: bool>(frame: &mut TrapFrame) -> usize {
-    crate::trap::syscall::enter::<Kernel, TrapFrame, FAST>(frame) as usize
+    azos_syscall::trap::syscall::enter::<Kernel, TrapFrame, FAST>(frame) as usize
 }
 
 /// Never inlined into `riscv64_trap_handler`: that frame is also the U-mode `ecall` path, and the extra registers cost every syscall.
@@ -262,8 +204,8 @@ pub(crate) fn handle_exception(frame: &mut TrapFrame) -> usize {
     match frame.class() {
         // An `ecall` from S-mode (the U-mode one took `handle_ecall` already).
         TrapClass::Syscall => return handle_ecall(frame),
-        TrapClass::PageFault => crate::trap::fault::page_fault::<Kernel, TrapFrame>(frame),
-        _ => crate::trap::fault::exception::<Kernel, TrapFrame>(frame),
+        TrapClass::PageFault => azos_syscall::trap::fault::page_fault::<Kernel, TrapFrame>(frame),
+        _ => azos_syscall::trap::fault::exception::<Kernel, TrapFrame>(frame),
     }
     0
 }

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Shared helpers for the integration tests in this directory.
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each integration test compiles a subset of the shared byte-vector helpers")]
 
 pub fn unhex(s: &str) -> Vec<u8> {
     let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();

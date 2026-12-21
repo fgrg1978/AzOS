@@ -1,27 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Cross-hart TLB shootdown, observed (`tlb-smoke`, -smp >= 3).
-//!
-//! A "toucher" task pinned to one hart is given a private page table P whose
-//! only non-kernel mapping is one page at `VA`, and is switched onto it by the
-//! ordinary scheduler path (it sets its own `task_satp` and sleeps, so the
-//! re-dispatch goes through `context_switch.S`: on riscv64 that is also where
-//! the hart publishes P for the shootdown's mask). With interrupts off — a
-//! tick would switch address spaces and flush, which would make the test pass
-//! for the wrong reason — it reads `VA` (the translation is now in its TLB)
-//! and spins. The runner, on another hart, removes the mapping with the real
-//! `vmm::unmap`, then overwrites the frame the PTE used to name, which is what
-//! reuse of a freed frame looks like. The toucher reads `VA` again through a
-//! fault-catching load:
-//!
-//!   * shootdown working: the load FAULTS → `[TLB-SMOKE] PASS`
-//!   * shootdown missing (`tlb-local-only`, the canary): the stale entry
-//!     still translates and the load returns the NEW bytes of a frame the
-//!     address space no longer owns → `[TLB-SMOKE] STALE READ`, a line only
-//!     that path prints.
+//! Shootdown missing (`tlb-local-only`, the canary): the stale entry still translates and the load returns the new bytes of a frame the address space no longer owns. Only that path prints `[TLB-SMOKE] STALE READ`.
 
-// Every site below has a riscv64, an aarch64 and an x86_64 arm: a fourth
-// ISA must port the probe (its fault-catching load, roots and masks).
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("tlb_probe: no arm for this ISA (port live_root, the probe load, remote_mask, ...)");
 
@@ -32,22 +13,15 @@ use azos_mm::{addr, pmm, vmm};
 
 pub const PROBE_PRIO: u32 = 4;
 
-/// Far from every mapping on both ISAs (riscv64 vpn2 = 128; inside
-/// aarch64's 39-bit TTBR0 range); P is private. Checked at run time anyway.
+/// Far from every mapping (riscv64 vpn2 = 128, inside aarch64's 39-bit TTBR0 range). P is private.
 #[cfg(not(target_arch = "x86_64"))]
 const VA: usize = 0x20_0000_0000;
-/// x86_64: PML4 slot 1 (512 GiB). Slot 0 is the kernel's, copied into P
-/// whole, and a mapping there would land in the kernel's own PDPT.
+/// x86_64: PML4 slot 1 (512 GiB). Slot 0 is the kernel's, copied into P whole, and a mapping there would land in the kernel's own PDPT.
 #[cfg(target_arch = "x86_64")]
 const VA: usize = 0x80_0000_0000;
-/// Second page: removed through `unmap_user_range_and_free`, the batched
-/// path `munmap` takes, where `VA` goes through `vmm::unmap` (shm, io_ring,
-/// mmap unwind, MMIO rollback).
+/// Second page, removed through `unmap_user_range_and_free`, the batched path `munmap` takes. `VA` goes through `vmm::unmap`.
 const VA2: usize = VA + azos_arch::PAGE_SIZE;
-/// The batched path removes this many pages from `VA2` (at least
-/// `A64_TLBIRANGE_MIN_PAGES`, so aarch64 shoots it down with a range
-/// TLBI); the toucher reads the first and the LAST, the one a range with
-/// too small a count would leave behind.
+/// At least `A64_TLBIRANGE_MIN_PAGES`, so aarch64 shoots the range down with a range TLBI. The toucher reads the first page and the last, the one a short count would leave behind.
 const RANGE_PAGES: usize = 8;
 const VA_LAST: usize = VA2 + (RANGE_PAGES - 1) * azos_arch::PAGE_SIZE;
 const OLD: u64 = 0xA5A5_A5A5_A5A5_A5A5;
@@ -64,16 +38,14 @@ static SECOND2_CAUSE: AtomicU64 = AtomicU64::new(u64::MAX);
 static SECOND3: AtomicU64 = AtomicU64::new(0);
 static SECOND3_CAUSE: AtomicU64 = AtomicU64::new(u64::MAX);
 static TOUCH_HART: AtomicUsize = AtomicUsize::new(usize::MAX);
-/// The runner's CPU and the remote mask it computed before the revokes, for
-/// the ktest verdict ([`tlb_shootdown_cross_cpu`]).
+/// The runner's CPU, and the remote mask computed before the revokes.
 static RUNNER_HART: AtomicUsize = AtomicUsize::new(usize::MAX);
 static MASK: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// `Mmu::root_holders(P)` while the toucher spins on P, and after it left.
 static HOLDERS: AtomicUsize = AtomicUsize::new(usize::MAX);
 static HOLDERS_AFTER: AtomicUsize = AtomicUsize::new(usize::MAX);
 static KERNEL_ROOT: AtomicU64 = AtomicU64::new(u64::MAX);
-/// The translation root `ktask` found itself on (`u64::MAX`: it
-/// never ran), and the one the toucher was on when it created it.
+/// The root `ktask` found itself on (`u64::MAX`: it never ran), and the one the toucher was on when it created it.
 static KTASK_ROOT: AtomicU64 = AtomicU64::new(u64::MAX);
 static KTASK_CREATOR_ROOT: AtomicU64 = AtomicU64::new(u64::MAX);
 
@@ -87,11 +59,7 @@ fn live_root() -> u64 {
     { azos_arch::mmu::cr3_root(azos_arch::mmu::cpu::read_cr3()) as u64 }
 }
 
-/// A kernel task created by a task that runs on a user root (the
-/// toucher, on P) must run on the KERNEL's root. It used to inherit the
-/// creator's live `satp` (riscv64), so it ran on a table its creator's
-/// exit frees. Pinned to the toucher's hart, so on a kernel with the bug
-/// no OTHER hart publishes P and the shootdown verdict above is unchanged.
+/// A kernel task created on a user root must run on the kernel's root, not on a table its creator's exit frees. Pinned to the toucher's hart so no other hart publishes P.
 fn ktask(_: usize) {
     KTASK_ROOT.store(live_root(), Ordering::SeqCst);
     azos_sched::task_exit();
@@ -101,15 +69,11 @@ fn ktask(_: usize) {
 struct Load { value: u64, cause: u64 }
 
 unsafe extern "C" {
-    /// One 8-byte load from `va` with the trap vector pointed at a handler
-    /// of its own; `cause` 0 = no fault, else `scause` / `ESR_EL1` / on
-    /// x86_64 `vector << 32 | error code` (the #PF handler's fixup).
-    /// Interrupts are masked for the window and restored. Two-word
-    /// aggregate: returned in a0/a1 (LP64) or x0/x1 (AAPCS64).
+    /// One 8-byte load. `cause` 0 means no fault, else `scause` / `ESR_EL1` / on x86_64 `vector << 32 | error code`.
+    /// Interrupts are masked for the window. Returned in a0/a1 (LP64) or x0/x1 (AAPCS64).
     fn azos_tlb_probe_load(va: usize) -> Load;
 }
 
-// riscv64: the shape of `azos_stimecmp_probe` (drivers/src/clint.rs).
 #[cfg(target_arch = "riscv64")]
 core::arch::global_asm!(
     ".pushsection .text.azos_tlb_probe_load, \"ax\"",
@@ -137,9 +101,7 @@ core::arch::global_asm!(
     ".popsection",
 );
 
-// aarch64: a private vector table (2 KiB aligned) whose current-EL
-// synchronous slots (SP0 at 0x000, SPx at 0x200) resume after the load.
-// Everything else is masked for the window.
+// aarch64: a private vector table (2 KiB aligned). Current-EL synchronous slots (SP0 at 0x000, SPx at 0x200) resume after the load. Everything else is masked for the window.
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
     ".pushsection .text.azos_tlb_probe_load, \"ax\"",
@@ -177,10 +139,7 @@ core::arch::global_asm!(
     ".popsection",
 );
 
-// x86_64: no private IDT. The #PF handler recognises the load's address
-// (`azos_tlb_probe_load_insn`) in a kernel fault and resumes at
-// `azos_tlb_probe_resume` with RAX = 0 and RDX = the cause
-// (`entry::x86_64::trap::tlb_probe_fixup`). Returned in RAX:RDX (SysV).
+// x86_64: no private IDT. The #PF handler recognises `azos_tlb_probe_load_insn` and resumes at `azos_tlb_probe_resume` with RAX = 0 and RDX = the cause. Returned in RAX:RDX (SysV).
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     ".pushsection .text.azos_tlb_probe_load, \"ax\"",
@@ -200,8 +159,7 @@ core::arch::global_asm!(
     options(att_syntax),
 );
 
-/// The value this ISA's context switch installs for "address space rooted
-/// at `root`" (riscv64 `satp`, aarch64 raw `TTBR0_EL1`).
+/// What the context switch installs for an address space rooted at `root` (riscv64 `satp`, aarch64 raw `TTBR0_EL1`).
 fn as_value(root: usize) -> usize {
     #[cfg(target_arch = "riscv64")]
     { azos_arch::mmu::make_satp(root, 0) }
@@ -211,7 +169,6 @@ fn as_value(root: usize) -> usize {
     { azos_arch::ArchPlatform::user_root_word(&azos_arch::ARCH, root, 0) }
 }
 
-/// Does the hart's translation register name `root` right now?
 fn running_on(root: usize) -> bool {
     #[cfg(target_arch = "riscv64")]
     { azos_arch::cpu::read_satp() == azos_arch::mmu::make_satp(root, 0) }
@@ -221,8 +178,7 @@ fn running_on(root: usize) -> bool {
     { azos_arch::mmu::cr3_root(azos_arch::mmu::cpu::read_cr3()) == root }
 }
 
-/// The remote harts the shootdown must reach, read the way it reads them.
-/// aarch64 needs none: `TLBI ...IS` is a hardware broadcast.
+/// Remote harts, read the way the shootdown reads them. aarch64 needs none: `TLBI ...IS` is a hardware broadcast.
 fn remote_mask(root: usize) -> usize {
     #[cfg(target_arch = "riscv64")]
     {
@@ -240,7 +196,6 @@ fn remote_mask(root: usize) -> usize {
     }
 }
 
-/// Is `cause` the translation fault an unmapped page must raise?
 fn is_translation_fault(cause: u64) -> bool {
     #[cfg(target_arch = "riscv64")]
     { cause == 13 } // load page fault
@@ -256,12 +211,7 @@ fn irq_off() -> usize {
     unsafe { core::arch::asm!("csrrci {0}, sstatus, 2", out(reg) saved) };
     #[cfg(target_arch = "aarch64")]
     unsafe { core::arch::asm!("mrs {0}, daif", "msr daifset, #2", out(reg) saved) };
-    // x86_64: the shootdown is a maskable IPI (no firmware does it, as
-    // riscv64's SBI does), so the toucher cannot sit with IF clear: the
-    // runner would wait for its ack forever. Instead the LAPIC's task
-    // priority holds back every class below 15 (the tick, devices) and IF
-    // stays set, so only the system vectors (TLB, call, resched) arrive.
-    // A reschedule IPI in the window is caught by the toucher (`IPI_RECEIVED`).
+    // x86_64: the shootdown is a maskable IPI (no firmware does it, as riscv64's SBI does), so the toucher cannot sit with IF clear. TPR holds back every class below 15 and IF stays set. A reschedule IPI in the window is caught by the toucher (`IPI_RECEIVED`).
     #[cfg(target_arch = "x86_64")]
     {
         let f: usize;
@@ -289,15 +239,14 @@ fn irq_restore(saved: usize) {
 
 /// `SECOND_CAUSE` of a run whose window a reschedule IPI interrupted.
 const VOIDED: u64 = u64::MAX - 2;
-/// Runs the ktest makes before it calls the scenario unmeasurable.
+/// How many runs before the ktest calls the scenario unmeasurable.
 #[cfg(feature = "ktest")]
 const VOIDED_RETRIES: u32 = 4;
 
 /// The task priority that blocks LAPIC classes 0..14 (vectors below 0xF0).
 #[cfg(target_arch = "x86_64")]
 const X86_TPR_SYSTEM_ONLY: u32 = 0xE0;
-/// Reschedule IPIs taken on this CPU (x86_64): one inside the toucher's
-/// window would switch it off P and flush, which reads as a pass.
+/// Reschedule IPIs on this CPU (x86_64). One inside the toucher's window switches it off P and flushes, which reads as a pass.
 fn resched_ipis() -> u64 {
     #[cfg(target_arch = "x86_64")]
     {
@@ -332,7 +281,6 @@ fn sleep_ms(ms: u64) {
     azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
 }
 
-/// Wait (sleeping) for `STAGE >= s`, up to `ms`. False on timeout.
 fn wait_stage(s: u32, ms: u64) -> bool {
     let mut waited = 0;
     while STAGE.load(Ordering::SeqCst) < s {
@@ -345,8 +293,7 @@ fn wait_stage(s: u32, ms: u64) -> bool {
 
 fn toucher(_: usize) {
     let root = P_ROOT.load(Ordering::SeqCst);
-    // A kernel task's own value: the kernel satp on riscv64, 0 ("the
-    // kernel's TTBR0") on aarch64 — see `try_task_create_affinity`.
+    // A kernel task's own value: the kernel satp on riscv64, 0 ("the kernel's TTBR0") on aarch64.
     #[cfg(target_arch = "riscv64")]
     let own = azos_arch::cpu::read_satp() as u64;
     #[cfg(target_arch = "aarch64")]
@@ -354,8 +301,7 @@ fn toucher(_: usize) {
     // x86_64: the kernel PML4's CR3 word (`kernel_task_satp`).
     #[cfg(target_arch = "x86_64")]
     let own = azos_arch::mmu::cpu::read_cr3();
-    // Become a task whose address space is P, then leave the hart so the
-    // scheduler's own switch path installs it.
+    // Leave the hart so the scheduler's own switch path installs P.
     azos_sched::set_current_user_info(as_value(root) as u64, None, 0);
     sleep_ms(20);
     if running_on(root) {
@@ -375,8 +321,7 @@ fn toucher(_: usize) {
         FIRST.store(r.value | r2.value | r3.value, Ordering::SeqCst);
         FIRST_CAUSE.store(r.cause | r2.cause | r3.cause, Ordering::SeqCst);
         STAGE.store(2, Ordering::SeqCst);
-        // A bounded spin for the unmap + overwrite, counted and not on the
-        // clock: the clock runs on while the host keeps the runner's vCPU off.
+        // Counted spin, not the clock: the clock runs while the host keeps the runner's vCPU off.
         let mut spins = 0u64;
         while STAGE.load(Ordering::SeqCst) < 3 && spins < 1 << 32 {
             core::hint::spin_loop();
@@ -401,9 +346,7 @@ fn toucher(_: usize) {
         FIRST_CAUSE.store(u64::MAX - 1, Ordering::SeqCst); // P was never installed
         STAGE.store(2, Ordering::SeqCst);
     }
-    // Back to the kernel's own table through the same switch path before
-    // anyone frees P: the sleep's switch to idle installs the kernel root
-    // (and, on riscv64, publishes it), and nothing brings P back.
+    // Back onto the kernel root, through the same switch path, before anyone frees P. On riscv64 that sleep publishes it, and nothing brings P back.
     azos_sched::set_current_user_info(own, None, 0);
     irq_restore(saved);
     sleep_ms(5);
@@ -412,8 +355,7 @@ fn toucher(_: usize) {
 }
 
 pub fn runner(touch_hart: usize) {
-    // A fresh scenario (the x86_64 ktest runs it again when a reschedule
-    // IPI voided the toucher's window).
+    // A fresh run. The x86_64 ktest calls this again when a reschedule IPI voided the window.
     STAGE.store(0, Ordering::SeqCst);
     for v in [&FIRST, &SECOND, &SECOND2, &SECOND3] { v.store(0, Ordering::SeqCst); }
     HOLDERS.store(usize::MAX, Ordering::SeqCst);
@@ -440,9 +382,7 @@ pub fn runner(touch_hart: usize) {
     }
     let pt = match vmm::create_pagetable() { Ok(p) => p, Err(_) => {
         kprintln!("[TLB-SMOKE] FAILED: no page table"); return; } };
-    // The probe pages first, then the kernel's entries (the loader's order):
-    // under x86_64's LA57 the kernel's whole PML4 would otherwise be copied
-    // into P's root, and `VA` would fall inside a table the kernel owns.
+    // Probe pages first, then the kernel's entries (the loader's order). Under x86_64's LA57 the kernel's whole PML4 would otherwise be copied into P, and `VA` would fall inside a table the kernel owns.
     if vmm::va_is_kernel_mapped(VA) || vmm::va_is_kernel_mapped(VA2)
         || vmm::map(pt, VA, frame, PagePerms::KERNEL_RW).is_err()
         || range_frames.iter().enumerate().any(|(i, &f)| {
@@ -470,16 +410,13 @@ pub fn runner(touch_hart: usize) {
         let _ = wait_stage(4, 3000);
         return;
     }
-    // Who the shootdown will have to reach (recomputed inside it; the
-    // toucher is spinning on P, so this is what it sees).
+    // Who the shootdown must reach. The toucher is spinning on P, so this is what it sees.
     let mask = remote_mask(pt);
     MASK.store(mask, Ordering::SeqCst);
     HOLDERS.store(azos_arch::ARCH.root_holders(pt), Ordering::SeqCst);
     RUNNER_HART.store(me, Ordering::SeqCst);
 
-    // The revokes under test: the production unmap paths. The range call
-    // frees nothing here (a kernel-permission leaf is not a task's own
-    // frame) but clears, batches and shoots down exactly as `munmap` does.
+    // The production unmap paths. The range call frees nothing here (a kernel-permission leaf is not a task's own frame) but clears, batches and shoots down exactly as `munmap` does.
     vmm::unmap(pt, VA);
     let _ = vmm::unmap_user_range_and_free(pt, VA2, VA2 + RANGE_PAGES * azos_arch::PAGE_SIZE);
     // Reuse of the frames the PTEs named.
@@ -491,9 +428,7 @@ pub fn runner(touch_hart: usize) {
         kprintln!("[TLB-SMOKE] FAILED: toucher did not finish");
         return;
     }
-    // The kernel task the toucher created on P (it runs once the toucher
-    // sleeps). Printed BEFORE the shootdown verdict: the aarch64 row stops
-    // reading at the first `TLB-SMOKE]` line.
+    // Printed before the shootdown verdict: the aarch64 row stops reading at the first `TLB-SMOKE]` line.
     let mut waited = 0;
     while KTASK_ROOT.load(Ordering::SeqCst) == u64::MAX && waited < 3000 {
         sleep_ms(5);
@@ -527,18 +462,15 @@ pub fn runner(touch_hart: usize) {
     } else {
         kprintln!("[TLB-SMOKE] FAILED: second read cause={:#x}/{:#x}/{:#x} value={:#x}/{:#x}/{:#x}", c, c2, c3, v, v2, v3);
     }
-    // P is no longer anyone's translation root (the toucher switched away
-    // and exited) — free it.
+    // P is no longer anyone's translation root (the toucher switched away and exited). Free it.
     if after == 0 {
         vmm::destroy_user_pagetable(pt);
-        let _ = pmm::free_page(addr::PhysAddr::new(frame));
-        for &f in &range_frames { let _ = pmm::free_page(addr::PhysAddr::new(f)); }
+        pmm::free_page(addr::PhysAddr::new(frame));
+        for &f in &range_frames { pmm::free_page(addr::PhysAddr::new(f)); }
     }
 }
 
-/// The cause the revoked pages must fault with (the row's pinned value): a
-/// load page fault on riscv64; on aarch64 a same-EL data abort, translation
-/// fault at level 3 (the probe pages are 4 KiB leaves).
+/// Load page fault on riscv64. On aarch64 a same-EL data abort, translation fault at level 3 (the probe pages are 4 KiB leaves).
 #[cfg(feature = "ktest")]
 fn expected_cause() -> u64 {
     // arch-only: the fault encodings are the ISAs' own (scause, ESR_EL1).
@@ -551,9 +483,7 @@ fn expected_cause() -> u64 {
     { 14 << 32 }
 }
 
-/// Who the shootdown must signal: on riscv64 exactly the toucher's CPU (an
-/// IPI per CPU that runs on the root); aarch64 broadcasts TLBI in the inner
-/// shareable domain, so no CPU is signalled.
+/// On riscv64 exactly the toucher's CPU (an IPI per CPU that runs on the root). aarch64 broadcasts TLBI in the inner shareable domain, so no CPU is signalled.
 #[cfg(feature = "ktest")]
 fn expected_mask(touch: usize) -> usize {
     // arch-only: riscv64 shoots down by IPI, aarch64 by broadcast TLBI.
@@ -566,25 +496,14 @@ fn expected_mask(touch: usize) -> usize {
     { 1usize << touch }
 }
 
-// Cross-CPU TLB shootdown, observed: CPU 1 unmaps two pages of a private
-// root (through `vmm::unmap` and through `munmap`'s batched path) while CPU 2
-// runs on it with both translations cached; CPU 2's next reads must fault
-// with a translation fault, and the shootdown must have signalled exactly
-// the CPUs that run on the root. Also: a kernel task created on a user root
-// runs on the kernel root. The same verdict as the rows `tlb: stale access
-// after cross-hart unmap faults` and `aarch64 tlb: stale access faults`
-// pinned in their marker: on riscv64 the remote mask is exactly CPU 2's
-// (`harts signalled=1`), so a toucher that never shared the root cannot
-// pass. Canaries `tlb-local-only` (the remote half of the shootdown compiled
-// out) and, riscv64, `tlb-bound-canary` (the shootdown's scan of published
-// roots notes no started CPU, so CPU 2 is outside it): CPU 2 reads the
-// overwritten frame through the stale entry, `not ok`.
+// On riscv64 the remote mask is exactly CPU 2's (`harts signalled=1`), so a toucher that never shared the root cannot pass.
+// `tlb-local-only` (the remote half of the shootdown compiled out) and, riscv64, `tlb-bound-canary` (the shootdown's scan of published roots notes no started CPU, so CPU 2 is outside it): CPU 2 reads the overwritten frame through the stale entry, `not ok`.
 #[cfg(feature = "ktest")]
 azos_ktest::ktest_late! {
     fn tlb_shootdown_cross_cpu() {
         const TOUCH: usize = 2;
         if azos_percpu::nr_cpu_ids() < 3 {
-            return Err("needs 3 CPUs (runner on CPU 1, toucher on CPU 2)");
+            return azos_ktest::skip!("needs 3 CPUs (runner on CPU 1, toucher on CPU 2)");
         }
         #[cfg(target_arch = "aarch64")]
         if canary!("ttbr0-holders-self") {
@@ -593,8 +512,7 @@ azos_ktest::ktest_late! {
         #[cfg(not(target_arch = "aarch64"))]
         {}
         crate::ktest::probe("tlb-probe", runner, TOUCH, PROBE_PRIO, 1)?;
-        // x86_64: a reschedule IPI inside the toucher's window voids the run
-        // (`resched_ipis`); run it again, a bounded number of times.
+        // x86_64: a reschedule IPI inside the toucher's window voids the run (`resched_ipis`). Run it again, a bounded number of times.
         let mut tries = 1;
         while SECOND_CAUSE.load(Ordering::SeqCst) == VOIDED && tries < VOIDED_RETRIES {
             crate::ktest::probe("tlb-probe", runner, TOUCH, PROBE_PRIO, 1)?;
@@ -620,8 +538,7 @@ azos_ktest::ktest_late! {
         if MASK.load(Ordering::SeqCst) != expected_mask(TOUCH) {
             return Err("the shootdown would signal another CPU set than the toucher's");
         }
-        // The free-time check sees the CPU another CPU's table is live on,
-        // and nobody once it left: the same answer on every ISA.
+        // The free-time check sees the CPU another CPU's table is live on, and nobody once it left. The same answer on every ISA.
         if HOLDERS.load(Ordering::SeqCst) != 1usize << TOUCH {
             return Err("root_holders did not name exactly the CPU running on the root");
         }

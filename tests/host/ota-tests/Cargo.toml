@@ -41,7 +41,11 @@ azos_crypto = { path = "../../../crates/core/crypto" }
 #   cargo test --features trust-canary-off-applies
 #   cargo test --features key-rotation,keyset-canary-bootmeta-floor
 #   cargo test --features update-canary-apply-gate
+#   cargo test --features secure-boot-enforced                 (the boot gate refuses an unsigned image)
+#   cargo test --features secure-boot-enforced,update-canary-require-sig-off
 [features]
+secure-boot-enforced = []
+update-canary-require-sig-off = []
 update-canary-sig = []
 update-canary-epoch = []
 update-canary-hash = []
@@ -88,6 +92,7 @@ update-canary-running-slot = []
 update-canary-boot-floor = []
 # The release-key policy of the build scripts (`release_key.rs`).
 update-canary-release-key = []
+update-canary-expiry-skip = []
 
 [dev-dependencies]
 # The update's store over the VFS (`crates/core/ota/src/vfs_store.rs`), run

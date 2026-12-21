@@ -2,23 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Autorun and the ELF loader: `autorun_task` and `load_and_exec_image`.
 
-use super::loader_admit::{admit, staging_frames, Refusal};
+use azos_topology::loader_admit::{admit, staging_frames, Refusal};
 use crate::*;
 
-/// Phase U4: autorun task — loads and exec's an ELF from the filesystem.
-///
-/// The ELF path is stored in the static `AUTORUN_PATH` buffer (set during boot).
-/// `arg` contains the path length.
-///
-/// **Shared with aarch64 (Phase 6), not a second copy.** Every call this
-/// body makes — `azos_fs::vfs_*`, `azos_caps::seccomp::*`,
-/// `azos_sched::exec_user`/`take_current_task_exec_ctx`,
-/// `azos_sched::sret_to_user` — is already ISA-portable (the loader in
-/// `crates/core/sched::process` and the vmm it calls take no RISC-V-only path;
-/// `sret_to_user` itself is `#[cfg]`'d per ISA inside that crate). This
-/// function used to be `#[cfg(target_arch = "riscv64")]`; removing that
-/// gate is the whole change needed to make aarch64's `kernel_main` able to
-/// call it too.
+/// Load the ELF named by `AUTORUN_PATH` and exec it. `arg` is the path length.
+/// Same body on every ISA. The calls it makes are already portable.
 #[cfg(feature = "autorun")]
 pub(crate) fn autorun_task(arg: usize) {
     let path_len = arg;
@@ -26,8 +14,7 @@ pub(crate) fn autorun_task(arg: usize) {
     load_and_exec_image(&path[..path_len]);
 }
 
-/// The autorun loader's priority (Kconfig TASK_AUTORUN_PRIORITY; its CPU:
-/// TASK_AUTORUN_PLACE).
+/// Loader priority (`TASK_AUTORUN_PRIORITY`). The CPU comes from `TASK_AUTORUN_PLACE`.
 pub(crate) const AUTORUN_PRIORITY: u32 = azos_limits::TASK_AUTORUN_PRIORITY as u32;
 const _: () = assert!(
     AUTORUN_PRIORITY >= azos_sched::RT_PRIORITY_THRESHOLD,
@@ -36,39 +23,34 @@ const _: () = assert!(
 );
 
 /// `SAFETY_EXEC_REFUSED`'s `action_code` for an image the loader could not stage:
-/// it needs more frames than the budget of the row that bounds it, than the allocator
-/// forms in one run, or than are free. `detail` is the frames it needed.
+/// more frames than the row allows, than one allocator run can form, or than
+/// are free. `detail` is how many frames it asked for.
 const REFUSED_ACTION_IMAGE_ROOM: u8 = 7;
 
-/// The staging buffer of one image: a run of frames of exactly the file's
-/// size, given back on drop. There is no buffer of the loader's own: each load
-/// takes what its image needs, so two loads at once (the boot's autorun task
-/// and a supervisor successor) never wait for one another.
+/// Staging for one image: a frame run of the file's exact size, freed on drop.
+/// There is no buffer shared by the loader. Autorun and a supervisor successor
+/// each take what they need, and neither waits on the other.
 ///
-/// The run is NOT charged to a Domain. The loading task is a kernel task whose
-/// Domain carries no limit until `exec_commit` installs the program's (so a
-/// charge here could never refuse), and a charge would raise the Domain's high-water
-/// mark and the census peak (`mm_peak_global`) the budget rows are sized from
-/// with frames that are gone before the program runs. The bound is
-/// [`admit`] against the row's budget ([`staging_limit`]), checked before a
-/// frame is taken; the frames themselves are taken from the free pool for the time
-/// between the read and the copy, and a pool that lacks them refuses the load
-/// ([`Refusal::NoFrames`]).
+/// Not charged to a Domain. This is a kernel task, and its Domain has no limit
+/// until `exec_commit` installs the program's, so a charge here would always
+/// succeed. It would also raise the Domain high-water and `mm_peak_global`
+/// with frames that are gone before the program runs. [`admit`] checks
+/// [`staging_limit`] before a frame is taken. The frames come from the free
+/// pool only between the read and the copy. If the pool cannot spare them,
+/// the load is [`Refusal::NoFrames`].
 struct Staging {
-    /// Physical address of the first frame.
     base: usize,
     frames: usize,
 }
 
 impl Staging {
-    /// `None` when no physically contiguous run of that length is free.
+    /// `None` when no contiguous physical run of that length is free.
     fn take(frames: u32) -> Option<Staging> {
         azos_mm::pmm::alloc_contiguous(frames as usize)
             .ok()
             .map(|pa| Staging { base: pa.as_usize(), frames: frames as usize })
     }
 
-    /// The first `len` bytes of the run (`len` is at most the run's length).
     fn bytes(&mut self, len: usize) -> &mut [u8] {
         assert!(len <= self.frames << PAGE_SHIFT);
         // SAFETY: the frames are this value's alone (`alloc_contiguous` handed
@@ -81,16 +63,16 @@ impl Staging {
 impl Drop for Staging {
     fn drop(&mut self) {
         for i in 0..self.frames {
-            let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(self.base + (i << PAGE_SHIFT)));
+            azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(self.base + (i << PAGE_SHIFT)));
         }
     }
 }
 
 const PAGE_SHIFT: usize = azos_limits::PAGE_SHIFT as usize;
 
-/// The frame budget that stages `path` before its digest names its row: the
-/// row named after the file, else `autorun`. A renamed file is bounded by its
-/// name's row; the exec checks the row its digest names.
+/// Frame budget for staging `path`, before the digest picks a row. The row
+/// is the one named after the file, or `autorun`. A renamed file is bounded
+/// by the name it has now. Exec checks the row the digest names.
 fn staging_limit(path: &[u8]) -> u32 {
     let name = path.rsplit(|&c| c == b'/').next().unwrap_or(path);
     let row = azos_topology::get()
@@ -121,16 +103,8 @@ fn refuse_image_room(path: &str, size: u64, why: Refusal) {
         azos_actuation::logger::SAFETY_EXEC_REFUSED, REFUSED_ACTION_IMAGE_ROOM, why.frames());
 }
 
-/// Load the ELF at `path_slice` from the filesystem, bind it to its seccomp
-/// profile by digest, grant its topology capabilities, exec it on THIS task
-/// and enter ring 3. Returns only if the program could not be started; the
-/// task then exits.
-///
-/// The body of the autorun task, and of every successor the
-/// supervisor creates for a supervised driver: a restart re-reads and
-/// re-hashes the image and applies exactly the policy the first start did.
-/// The first task-hosted endpoint the topology row named after the image of
-/// `path` serves (`READ` on `endpoint.<name>`), if any.
+/// First task-hosted endpoint the row named after this image serves
+/// (`READ` on `endpoint.<name>`), if it serves one.
 fn served_endpoint(path: &[u8]) -> Option<&'static [u8]> {
     let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
     let t = azos_topology::get()?;
@@ -141,10 +115,13 @@ fn served_endpoint(path: &[u8]) -> Option<&'static [u8]> {
         .find_map(azos_topology::types::endpoint_target)
 }
 
+// Autorun, and every successor the supervisor starts for a supervised
+// driver. A restart reads the image again, hashes it again, and applies the
+// same policy. Returns only when the program could not be started.
 pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
-    // defense-in-depth beside gate_speed's
-    // own fail-closed default -- no ring-3 program starts until the actuation
-    // gate is installed, so an ordering bug stops motors instead of moving them.
+    // Beside `gate_speed`'s fail-closed default. No ring-3 program starts
+    // until the actuation gate is installed. An ordering bug stops the
+    // motors instead of moving them.
     if !azos_actuation::gate::gate_installed() {
         azos_records::kwarn!("[AUTORUN] REFUSED: actuation gate is not installed -- \
                    refusing to start any ring-3 program");
@@ -159,9 +136,9 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
         return;
     }
 
-    // A server is a `start = true` row of the component manager, which
-    // restarts it while the kernel holds its endpoints; nothing restarts an
-    // autorun image, and its endpoints would go with it.
+    // A server is a `start = true` row. The component manager restarts it
+    // while the kernel still holds its endpoints. Nothing restarts an autorun
+    // image, so those endpoints would die with it.
     if let Some(ep) = served_endpoint(path_slice) {
         azos_records::kwarn!("[AUTORUN] REFUSED: {} serves endpoint.{}: a server is a start = true row \
                    of the component manager", core::str::from_utf8(path_slice).unwrap_or("?"),
@@ -172,10 +149,9 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
     kprintln!("[AUTORUN] Loading ELF: {}",
         core::str::from_utf8(path_slice).unwrap_or("?"));
 
-    // Size the image first and stage it in a buffer of exactly that size
-    // (`Staging`); refused, with a receipt, when it does not fit the budget of
-    // the row that bounds it (`staging_limit`). The size is only a plan: the read below must return
-    // exactly that many bytes and then end.
+    // Stat first, then stage exactly that many bytes (`Staging`). Over the
+    // row's budget (`staging_limit`), refuse and leave a receipt. The size is
+    // a plan: the read has to return that many bytes and then stop.
     let shown = core::str::from_utf8(path_slice).unwrap_or("?");
     let Some(st) = azos_fs::vfs_stat(path_slice) else {
         kprintln!("[AUTORUN] File not found: {}", shown);
@@ -206,8 +182,8 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
         }
         n += r as usize;
     }
-    // One byte past the planned size: a file that grew since the stat is not
-    // the image that was sized (and a prefix of it must not be hashed).
+    // One byte past the planned size. A file that grew is not the image that
+    // was sized, and a prefix of it must not be hashed.
     let mut probe = 0u8;
     let grew = azos_fs::vfs_read(&mut fd_table, fd, &mut probe, 1) > 0;
     azos_fs::vfs_close(&mut fd_table, fd);
@@ -218,14 +194,12 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
     }
     let buf = &*buf;
 
-    // Bind the program to its seccomp profile by the BYTES read, before it is
-    // granted anything. `image_for_digest` compares the SHA-256 of `buf[..n]`
-    // with the digests the build generated from the exact ELFs it copies onto
-    // the image (`azos_caps::seccomp`, `$AZOS_OUT/build/image_hashes.rs`). The slice
-    // hashed is the slice `exec_user` loads below, from this load's own staging
-    // buffer, so what was checked is what runs. An image no profile is bound
-    // to (replaced, rebuilt after the kernel, never profiled) is not exec'd and
-    // is granted no capability, whatever name it was opened under.
+    // Bind the seccomp profile from the bytes just read, before any grant.
+    // `image_for_digest` checks the SHA-256 of `buf[..n]` against the digests
+    // the build stored for the ELFs it copied (`azos_caps::seccomp`,
+    // `$AZOS_OUT/build/image_hashes.rs`). That slice is the one `exec_user`
+    // loads from this staging buffer. No profile (replaced, rebuilt after the
+    // kernel, never profiled) means no exec and no capability, under any name.
     let digest = azos_caps::seccomp::image_digest(&buf[..n]);
     let Some(profile) = azos_caps::seccomp::image_for_digest(&digest) else {
         let head = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
@@ -240,9 +214,9 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
     };
     kprintln!("[AUTORUN] {} ({} bytes) is {} by its SHA-256",
         core::str::from_utf8(path_slice).unwrap_or("?"), n, profile.image);
-    // Confined before anything is granted: an image never runs under a filter
-    // already in force instead of its own profile (the install keeps that one).
-    // A refusal below leaves the filter on a task that then exits.
+    // Install the profile before any grant. The image must not run under some
+    // other filter that is already in force. Install keeps that filter. A
+    // refusal further down leaves it on a task that is about to exit.
     if azos_caps::seccomp::install_image_profile(profile) != 0 {
         azos_records::kwarn!("[AUTORUN] REFUSED: {} -- a syscall filter is already in force, not its profile -- not exec'd",
             profile.image);
@@ -252,36 +226,27 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
         FILTER_REFUSALS.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         return;
     }
-    // DICE-ID: the digest just matched is the measurement of this Domain's
-    // image; the `linkkey` endpoint derives the node's identity from it.
+    // DICE: the digest that just matched is this Domain's image measurement.
+    // `linkkey` derives the node identity from it.
     if let Some(idx) = azos_sched::idx_for_tid(azos_sched::current_task_tid()) {
         azos_sched::domain::set_measurement(azos_sched::task_domain(idx), digest);
     }
 
-    // Provision the capabilities the process will need BEFORE it runs: the
-    // topology's declarative "autorun" task (`azos_topology::default_minimal`)
-    // minted into this task's capability table.
+    // Grant before the process runs. The topology's `autorun` row
+    // (`azos_topology::default_minimal`) is minted into this task's table.
     //
-    // Every hardware syscall checks the caller's capability table: the typed
-    // calls resolve a handle, the untyped ones ask `cap_check`. Before ring 3
-    // was granted anything, every `sensor_read`/`motor_speed` from ring 3
-    // returned E_PERM, and reflex and companion_client could be started and still
-    // do nothing: reflex treats a failed range read as "no obstacle"
-    // (`range_front > 0` guards the comparison), so a blind daemon and a daemon
-    // on a clear road produce byte-identical output.
+    // Hardware syscalls check that table. Typed calls resolve a handle.
+    // Untyped calls ask `cap_check`. An empty table makes every `sensor_read`
+    // and `motor_speed` from ring 3 return E_PERM. Reflex treats a failed
+    // range read as "no obstacle" (`range_front > 0`), so a blind daemon and
+    // a daemon on a clear road look the same.
     //
-    // This is the only seed. A second one, into the global handle table, stood
-    // here once: ten sensor types READ and motors 0 and 1
-    // READ|WRITE. The topology declares
-    // each of those with the same permissions (`crates/core/topology/src/builder.rs`),
-    // and no capability decision reads the handle table any more.
+    // This is the only seed. No capability check reads the global handle table.
     //
-    // The TID does not change across `exec_user` — the autorun kernel task
-    // becomes the user process — so granting here is granting to the process
-    // that is about to run. See `crates/core/ipc/src/cap_seed.rs` for the bridge and
-    // its ordering contract (this call happens from inside the already-running
-    // autorun task, i.e. strictly after its own pool slot was claimed, which is
-    // exactly the property that contract requires).
+    // The tid does not change across `exec_user`. This kernel task becomes the
+    // user process, so a grant here reaches the process about to run.
+    // `cap_seed` requires this call to come after the task's own pool slot
+    // was claimed. We are already that task.
     {
         let tid = azos_sched::current_task_tid();
         let mut minted = 0u32;
@@ -291,13 +256,23 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
         match azos_topology::get() {
             Some(topo) => match topo.find_task(&azos_topology::MaybeStr::from_bytes(b"autorun")) {
                 Some(task) => {
-                    // The frame budget is no longer read here: the exec
-                    // takes it from the IMAGE's row first, like the class
-                    // and priority, and installs it with the exec below
-                    // (`azos_sched::exec_user_mem`).
-                    //
-                    // The same row decides whether this task may start an
-                    // io_ring SQ poller (off unless it declares an idle time).
+                    // The row's private scratch exists before its program runs: the
+                    // volume may carry no component manager to make it.
+                    if let Some(dir) = azos_topology::builder::scratch_of(topo, task) {
+                        let root = azos_topology::builder::SCRATCH_ROOT;
+                        match azos_fs::vfs::vfs_mkdir_beneath(root, dir) {
+                            Ok(()) => {}
+                            Err(azos_fs::FsErr::Exists) if azos_fs::vfs::vfs_stat_beneath(root, dir).is_ok_and(|s| s.is_dir) => {}
+                            Err(e) => {
+                                azos_records::kwarn!("[AUTORUN] REFUSED: scratch {:?} unavailable: {:?}", core::str::from_utf8(dir), e);
+                                return;
+                            }
+                        }
+                    }
+                    // The frame budget is applied later, from the image's row, along
+                    // with class and priority (`azos_sched::exec_user_mem`).
+                    // Here the row only decides the io_ring SQ poller. Off,
+                    // unless the row names an idle time.
                     if task.sqpoll_idle_ms != 0 {
                         let ok = azos_ipc::io_ring::io_ring_permit_sqpoll(tid, task.sqpoll_idle_ms);
                         kprintln!("[AUTORUN][SQPOLL] tid={} may start io_ring SQ pollers, idle {} ms{}",
@@ -305,13 +280,12 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
                     }
                     for cap in topo.caps_of(task) {
                         let target = cap.target.as_str();
-                        // A kernel-hosted endpoint (the companion-link PSK, the
-                        // entropy pool, ...) goes only to an image whose seccomp
-                        // row LISTS its interface. The topology names the
-                        // `autorun` ROW, not an image, so without this the key
-                        // would go to whichever blessed image CONFIG.INI names
-                        // -- and the audit-mode rows (CAPTEST.ELF, ABITEST.ELF)
-                        // let an unlisted call through, so for them holding the
+                        // A kernel endpoint (link keys, entropy pool) goes
+                        // only to an image whose seccomp row lists that interface.
+                        // The topology names the `autorun` row, not an image, so
+                        // the key would otherwise follow whatever CONFIG.INI
+                        // names. Audit rows (CAPTEST.ELF, ABITEST.ELF) let an
+                        // unlisted call through. For those, holding the
                         // capability would be enough.
                         if azos_syscall::spawn::withheld_by_profile(cap, profile) {
                             skipped += 1;
@@ -325,7 +299,7 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
                         use azos_ipc::cap_seed::SeedOutcome;
                         match azos_ipc::cap_seed::seed_one_cap_ops(
                             tid, cap.kind,
-    // topology grants carry `transfer = true` to be giftable.
+    // Topology grants set `transfer`, so the holder can pass them on.
     cap.grant_perms(),
     target,
     cap.ops,
@@ -338,12 +312,10 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
                                     cap.kind, target, cap.perms, tid, handle.as_raw(),
                                 );
                             }
-                            // The kind HAS a minter and it refused: the program is
-                            // about to run WITHOUT a capability the signed topology
-                            // says it has. Recorded, not just printed — a console
-                            // line is gone by the time anyone asks why an actuation
-                            // was denied, and this used to be reported under the
-                            // "no typed minter" wording, which was false.
+                            // The kind has a minter, and the minter refused. The program
+                            // will run without a capability the signed topology
+                            // gives it. Written down: a console line is gone by
+                            // the time someone asks why an actuation was denied.
                             SeedOutcome::Refused => {
                                 skipped += 1;
                                 let _ = azos_actuation::logger::log_safety_violation_durable(
@@ -374,7 +346,7 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
             },
             None => kprintln!("[AUTORUN][CAP-SEED] topology not installed — nothing minted"),
         }
-        // The console every task is admitted with.
+        // The console is granted to every task, outside the row.
         match azos_ipc::cap_seed::seed_console(tid) {
             Some(_) => minted += 1,
             None => {
@@ -388,14 +360,14 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
         );
     }
 
-    // cap-deny-smoke: read the audit record back off the flight recorder when
-    // this image runs in audit mode. Spawned here, while this is still a
-    // kernel task; the probe waits for the program to issue its unlisted call.
+    // cap-deny-smoke reads the audit record back when this image is in audit
+    // mode. Spawned here, while this is still a kernel task. The probe waits
+    // for the program to make its unlisted call.
     #[cfg(feature = "cap-deny-smoke")]
     {
-        // The one call each audit-mode image issues outside its row
-        // (`tests/host/seccomp-tests`, `AUDITED_PROBES`): the probe counts only a
-        // record carrying that number.
+        // The single call each audit-mode image makes outside its row
+        // (`tests/host/seccomp-tests`, `AUDITED_PROBES`). The probe counts a
+        // record only when it carries that number.
         let expected: usize = match profile.image {
             "CAPTEST.ELF" => 116,
             "ABITEST.ELF" => 999,
@@ -409,13 +381,12 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
         }
     }
 
-    // The program's frame budget, from the row named after its
-    // IMAGE, else the generic `autorun` row (the order the class and priority
-    // use). It covers everything the task holds: the image, stack and page
-    // tables `exec_user_mem` charges below, and every heap, anonymous, demand,
-    // shm and io_ring page after. A `mem = "locked"` row is a reservation and
-    // takes fork and demand paging away; an image whose profile could do
-    // either is refused under one (P2).
+    // Frame budget from the row named after the image, else `autorun`. Same
+    // lookup order as class and priority. It covers the image, the stack, and
+    // the page tables `exec_user_mem` charges below, plus later heap,
+    // anonymous, demand, shm, and io_ring pages. `mem = "locked"` is a
+    // reservation and removes fork and demand paging. A profile that can do
+    // either of those is refused.
     let (mem, mem_row) = azos_syscall::topo_sched::resolve_mem(profile.image, Some("autorun"));
     if !azos_syscall::topo_sched::mem_row_admissible(mem, profile) {
         azos_records::kwarn!("[AUTORUN][MEM] REFUSED: {} runs under the locked row {} but its seccomp \
@@ -439,26 +410,25 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
         azos_records::kerr!("[AUTORUN] exec_user failed");
         return;
     };
-    // The image is copied into its own address space: the staging frames go
-    // back before the switch, so the program never runs beside a second copy
-    // of itself.
+    // The image has been copied into its own address space. Free the staging
+    // frames before the switch, so the program does not run beside a second copy.
     drop(staging);
     azos_sched::process::exec_commit(prepared);
-    // The autorun image is init, the reaper of last resort
-    // for a user task's orphaned children. Both ISAs pass here (aarch64
-    // consumes the exec hand-off in its trap path, not below). A supervised
-    // successor runs this body too and takes the role over.
+    // This image becomes init, the last reaper for orphaned user children.
+    // Both ISAs pass through here. aarch64 takes the exec hand-off in its
+    // trap path, not below. A supervised successor runs this body too and
+    // takes the role over.
     azos_sched::scheduler::set_init_tid(azos_sched::current_task_tid());
     kprintln!("[AUTORUN] tid={} is init (reaper of last resort)", azos_sched::current_task_tid());
     {
-        // What the new address space already costs its budget
-        // (image + stack + page tables), before the program runs a single
-        // instruction.
+        // What the new address space already costs: image, stack, and page
+        // tables, before the program runs an instruction.
         let (used, limit) = azos_sched::current_user_pages();
         kprintln!("[AUTORUN][MEM] exec charged {} pages (image+stack+tables) of {}", used, limit);
     }
-    // An audit-mode profile enforces nothing: a warning. tools/bench/vsbench_compare.sh
-    // reads its absence on a warn-level kernel as "ran under its own profile".
+    // Audit mode enforces nothing, so this is a warning.
+    // `tools/bench/vsbench_compare.sh` reads a missing warning, on a warn-level
+    // kernel, as "ran under its own profile".
     if profile.audit {
         azos_records::kwarn!("[AUTORUN] seccomp: {} runs under the {} profile (audit mode)",
             core::str::from_utf8(path_slice).unwrap_or("?"), profile.image);
@@ -466,19 +436,18 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
         kprintln!("[AUTORUN] seccomp: {} runs under the {} profile",
             core::str::from_utf8(path_slice).unwrap_or("?"), profile.image);
     }
-    // The program's scheduling class and priority, from the signed
-    // topology: the row named after its IMAGE (the key `SYS_SPAWN_EX` uses), else
-    // the generic `autorun` row. Without this, every
-    // autorun program would run at `AUTORUN_PRIORITY` whatever its row declared.
-    // After `exec_user` like the filter, so a failed exec changes nothing; the
-    // loader itself ran at `AUTORUN_PRIORITY` up to here.
+    // Class and priority come from the signed topology: the image's row (the
+    // key `SYS_SPAWN_EX` uses), or else `autorun`. Skip this and every autorun
+    // program stays at `AUTORUN_PRIORITY`. Applied after exec, same as the
+    // filter, so a failed exec changes nothing. The loader itself ran at
+    // `AUTORUN_PRIORITY` up to here.
     {
         use azos_syscall::topo_sched::{self, TopoSched};
         let tid = azos_sched::current_task_tid();
         match topo_sched::resolve_image(profile.image, Some("autorun")) {
             (TopoSched::Apply { priority, class, declared, floored, rt }, row) => {
-                // A band row with a reservation but demand-paged memory never
-                // enters the band: `resolve` already floored it.
+                // A band row that reserved memory but still demand-pages never
+                // enters the band. `resolve` already dropped it to the floor.
                 if topo_sched::row_band_entry(row.as_bytes())
                     == Some(azos_topology::BandEntry::NotLocked)
                 {
@@ -488,8 +457,8 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
                         azos_actuation::logger::SAFETY_TOPO_CLASS_REFUSED,
                         topo_sched::SITE_AUTORUN_RT, tid);
                 }
-                // A profiled row's reservation first, the
-                // band only with it; refused, the floor and a record.
+                // Take the row's reservation first. The band priority applies
+                // only when that succeeds. On refusal: the floor, and a record.
                 let priority = match rt {
                     Some(r) => {
                         let me = azos_sched::idx_for_tid(tid).unwrap_or(usize::MAX);
@@ -532,13 +501,11 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
                 tid, profile.image, azos_sched::task_priority(tid).unwrap_or(0)),
         }
     }
-    // autorun is a kernel task — it cannot rely on the ecall/SRET return path
-    // a user process uses. Like the shell's `exec` command, take the prepared
-    // hand-off (K-C21: published on THIS task's own slot, and the taker has
-    // already installed the new satp — sret_to_user's own write of the same
-    // value is a harmless re-write) and SRET to U-mode directly. Previously
-    // this task simply returned here, hitting task_exit() before the pending
-    // exec was ever applied — so the user process never started.
+    // This task is still a kernel task. It cannot take the ecall/SRET path a
+    // user process uses. Take the hand-off published on this task's own slot.
+    // The new satp is already installed, and `sret_to_user` writes that same
+    // value again. Returning from here would `task_exit` with the exec still
+    // pending, and the user process would never start.
     if let Some(ctx) = azos_sched::take_current_task_exec_ctx() {
         kprintln!("[AUTORUN] SRET to user-space entry={:#x}", ctx.entry);
         unsafe {
@@ -546,26 +513,21 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
                 ctx.entry   as usize,
                 ctx.user_sp as usize,
                 ctx.satp    as usize,
+                ctx.seed_word,
             );
         }
-        // sret_to_user() is -> ! — unreachable
     }
 }
 
-/// Maximum autorun ELF path length (including NUL terminator).
+/// Longest autorun path, counting the NUL.
 ///
-/// This is the SECOND place the autorun path is cut. The first is
-/// `MAX_VAL` in `azos_config`, which counts what it truncates and makes
-/// boot say so; this one is silent, because it can never fire — and it can
-/// never fire only while it is strictly larger than `MAX_VAL`.
-///
-/// That margin is what the assert below holds. Raising `MAX_VAL` past 63
-/// would otherwise bring back an old bug (a 17-byte autorun path cut to
-/// 16, surfacing as "[AUTORUN] File not found") at a cut
-/// point with no counter behind it. The build fails instead.
-// Shared by every ISA — `autorun_task` itself lost its riscv64-only gate for
-// the same reason (see that function's own doc): this buffer and its length
-// constant are pure data, read/written identically by every `kernel_main`.
+/// A second cut, after `MAX_VAL` in `azos_config`. That one counts what it
+/// drops and boot says so. This one is silent, and it stays silent only while
+/// it is strictly longer than `MAX_VAL`. The assert below is that margin.
+/// Push `MAX_VAL` past 63 and a path is cut here with no counter. A 17-byte
+/// path cut to 16 showed up as "[AUTORUN] File not found". The build fails
+/// instead.
+// Pure data, same bytes on every ISA. Every `kernel_main` reads and writes it.
 #[cfg(feature = "autorun")]
 pub(crate) const AUTORUN_PATH_MAX: usize = 64;
 #[cfg(feature = "autorun")]
@@ -575,7 +537,7 @@ const _: () = assert!(
      hold plus its NUL, or the autorun path is cut a second time in silence",
 );
 
-/// Static buffer for autorun ELF path (set during boot, read by autorun_task).
+/// Autorun path. Boot fills it. `autorun_task` reads it.
 #[cfg(feature = "autorun")]
 pub(crate) static mut AUTORUN_PATH: [u8; AUTORUN_PATH_MAX] = [0u8; AUTORUN_PATH_MAX];
 
@@ -595,8 +557,8 @@ fn exec_under_a_filter(_: usize) {
 
 #[cfg(feature = "ktest")]
 azos_ktest::ktest_late! {
-    // Canary: drop the filter refusal in `load_and_exec_image`: the probe execs
-    // the image and never returns.
+    // Canary: drop the filter refusal in `load_and_exec_image` and the probe
+    // execs the image and never comes back.
     fn autorun_refuses_exec_under_a_filter() {
         use core::sync::atomic::Ordering::Acquire;
         if azos_fs::vfs_stat(KTEST_IMAGE).is_none() {

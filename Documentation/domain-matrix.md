@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 989. Domains: 11.
+Options and choices: 1027. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 952 | 249 | 37 | 0 |
-| robot | 985 | 286 | 4 | 32 |
-| industrial | 953 | 273 | 36 | 0 |
-| automotive | 952 | 275 | 37 | 0 |
-| firmware | 905 | 201 | 84 | 0 |
-| iot-hmi | 952 | 275 | 37 | 0 |
-| wearable | 905 | 215 | 84 | 0 |
-| gateway | 952 | 268 | 37 | 0 |
-| desktop | 952 | 289 | 37 | 0 |
-| server | 952 | 283 | 37 | 0 |
-| microvm | 952 | 233 | 37 | 0 |
+| generic | 990 | 259 | 37 | 0 |
+| robot | 1023 | 297 | 4 | 32 |
+| industrial | 991 | 286 | 36 | 0 |
+| automotive | 990 | 288 | 37 | 0 |
+| firmware | 943 | 213 | 84 | 0 |
+| iot-hmi | 990 | 289 | 37 | 0 |
+| wearable | 943 | 227 | 84 | 0 |
+| gateway | 990 | 282 | 37 | 0 |
+| desktop | 990 | 295 | 37 | 0 |
+| server | 990 | 289 | 37 | 0 |
+| microvm | 990 | 245 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -90,7 +90,7 @@ Available in exactly one domain:
 
 On by default in exactly one domain, available in others:
 
-- robot (3): `EFFECT_IRREVERSIBLE_DURABLE`, `EFFECT_WRITE_AHEAD`, `KILL_SWITCH`
+- robot (4): `EFFECT_IRREVERSIBLE_DURABLE`, `EFFECT_WRITE_AHEAD`, `ENTROPY_UNSEEDED_FAIL_CLOSED`, `KILL_SWITCH`
 - iot-hmi (2): `DRV_DISPLAY_RAMFB`, `FB_GENERIC`
 - wearable (1): `USERSPACE_MEMPRESS`
 - gateway (3): `FIREWALL_INBOUND_DROP`, `NET_IP_FORWARD`, `NET_NAT`
@@ -104,6 +104,7 @@ On by default in exactly one domain, available in others:
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `CONSOLE_PROGRAM_BUSYBOX_SH` | BusyBox sh (BUSYBOX.ELF, Linux personality, GPL-2.0-only) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `CONSOLE_PROGRAM_HELLO` | HELLO.ELF | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `CONSOLE_PROGRAM_NONE` | None (the in-kernel shell has the console) | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ | ○ | ○ |
 | `CONSOLE_PROGRAM_SH` | Native shell (SH.ELF, served by TERMD.ELF, named by NAMESD.ELF) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | choice `CONSOLE_PROGRAM` | Console program (started on the console at boot) | ● SH | ● SH | ● SH | ● SH | ● NONE | ● SH | ● NONE | ● SH | ● SH | ● SH | ● SH |
@@ -478,6 +479,9 @@ On by default in exactly one domain, available in others:
 | `X86_IBPB_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_IBPB_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_IBPB_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_INTR_REMAP_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_INTR_REMAP_PROBE` | probe: warn when offered and not enabled | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_INTR_REMAP_REQUIRE` | require: refuse to boot when offered and not enabled | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_INVARIANT_TSC_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_INVARIANT_TSC_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_INVARIANT_TSC_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -589,6 +593,7 @@ On by default in exactly one domain, available in others:
 | choice | INVLPGB (broadcast TLB invalidation) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | INVPCID (targeted TLB invalidation) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | Intel VMX hypervisor (VMX, EPT, VMLAUNCH) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Interrupt remapping (VT-d IR, AMD-Vi interrupt tables) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | Invariant TSC | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | L1D flush (IA32_FLUSH_CMD) for time protection | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | LA57 (5-level paging) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -670,6 +675,9 @@ On by default in exactly one domain, available in others:
 | `CAP_REVOKE_CHAIN_CANARY` | Canary: skip the revoked-ancestor check on a capability's use | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `CHAOS` | Fault injection (chaos=&lt;point&gt;:&lt;rate&gt; on the kernel command line) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `FLIGHT_TOOL_DRIVETRAIN` | Gate kernel: the drivetrain belongs to FLIGHT.ELF | — | ○ | — | — | — | — | — | — | — | — | — |
+| `KERNEL_LTO_FAT` | Fat: one merged module (a measurement, not a release) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KERNEL_LTO_OFF` | Off: per-crate optimisation | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KERNEL_LTO_THIN` | Thin: cross-crate inlining, one codegen unit per crate | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `KTEST` | In-kernel tests (ktest): run every registered test at boot, then power off | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `KTEST_BENCH` | In-kernel microbenchmarks in ktest (spin lock, decision record, IPC across CPUs, ports, wakes) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `KTEST_SEMIHOSTING_EXIT` | ktest runner leaves QEMU through semihosting SYS_EXIT (aarch64) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -681,9 +689,22 @@ On by default in exactly one domain, available in others:
 | `SWITCH_CENSUS` | Census of the yield-and-switch path, phase by phase | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `TIMER_SBI_ONLY` | Gate kernel: program the timer through SBI even with Sstc (riscv64) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `TLB_LOCAL_ONLY` | Gate canary: no remote half in a TLB shootdown | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USER_LTO_DRIVERS_HOT_OFF` | Hot drivers: off | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USER_LTO_DRIVERS_HOT_THIN` | Hot drivers: thin | ● | ● | ● | ● | ● | ● | ● | ● | ○ | ○ | ● |
+| `USER_LTO_HMI_OFF` | HMI: off | ● | ● | ● | ● | ● | ● | ● | ● | ○ | ○ | ● |
+| `USER_LTO_HMI_THIN` | HMI: thin | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USER_LTO_NET_STACK_OFF` | Network stack: off | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USER_LTO_NET_STACK_THIN` | Network stack: thin | ● | ● | ● | ● | ● | ● | ● | ● | ○ | ○ | ● |
+| `USER_LTO_OTHER_OFF` | Other programs: off | ● | ● | ● | ● | ● | ● | ● | ● | ○ | ○ | ● |
+| `USER_LTO_OTHER_THIN` | Other programs: thin | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `VDSO_FORCE_SYSCALL` | Gate kernel: the vDSO clock is never readable from user mode | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_QEMU_DEBUG_EXIT` | Power-off and reset leave QEMU through isa-debug-exit (x86_64) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | Build type | ● RELEASE | ● RELEASE | ● RELEASE | ● RELEASE | ● RELEASE | ● RELEASE | ● RELEASE | ● RELEASE | ● RELEASE | ● RELEASE | ● RELEASE |
+| choice | Kernel LTO | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN |
+| choice | Ring-3 LTO: HMI | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ○ | ○ | ● OFF |
+| choice | Ring-3 LTO: hot drivers | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ○ | ○ | ● THIN |
+| choice | Ring-3 LTO: network stack | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ○ | ○ | ● THIN |
+| choice | Ring-3 LTO: other programs | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ○ | ○ | ● OFF |
 
 ## config/axes/Kconfig.libc
 
@@ -758,7 +779,6 @@ On by default in exactly one domain, available in others:
 | `CONSOLE_LOCKDOWN` | Production console lockdown: no kernel console, unprivileged user shell | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `DEV_RELAXED_ACCESS` | Development access: no console lockdown, no console login, the MCP operator warrant on the console | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `ELF_REFUSE_EXEC_HEADERS` | ELF loader: refuse an executable segment that maps the ELF headers | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `INFER_MODEL_SIG_REQUIRED` | Require an Ed25519 signature on the inference service's model data files | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `MITIGATION_SPECTRE_V1_INDEX` | Spectre v1: mask table indices that come from ring 3 | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `X86_MIT_BHI_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_MIT_BHI_PROBE` | probe: mitigate when the CPU is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -844,7 +864,87 @@ On by default in exactly one domain, available in others:
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `EXT_ROBOT` | Robot: motors, sensors, safety envelope and enforcer | — | ● | — | — | — | — | — | — | — | — | — |
 
-## config/kernel/Kconfig.decisions
+## config/kernel/Kconfig.hardening
+
+### Hardening
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `ALLOC_RANDOM` | Randomize allocation order (slab carve order, buddy list order) | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● |
+| `KASLR_NEVER` | n: link address = run address | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KASLR_PROBE` | probe: slide when the boot finds a seed, else run at the link address | ● | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KASLR_REQUIRE` | require: refuse to boot without a seed | ○ | ○ | ○ | ○ | ○ | ● | ○ | ● | ● | ● | ● |
+| `PT_PROTECTION_SOFT` | Page-table pool: software write window where the CPU has no supervisor key | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `QOS_PARTITION_REFUSE` | Refuse a partitioned row the hardware cannot isolate | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `SYSCALL_VDSO_ONLY` | Native syscalls only from their vDSO entry (call-site check) | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `TIME_PROTECTION` | Time protection between opted-in Domains | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USER_ALLOC_POISON_FREED` | Ring-3 allocator: poison freed chunks and check the poison | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `USER_ALLOC_RANDOMIZE` | Ring-3 allocator: randomize chunk placement | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `USER_ALLOC_SEED_REQUIRED` | Ring-3 allocator: fault when no kernel entropy is available | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| choice | Kernel address-space layout randomization (KASLR) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ○ | ● REQUIRE | ○ | ● REQUIRE | ● REQUIRE | ● REQUIRE | ● REQUIRE |
+
+## config/kernel/Kconfig.micro
+
+### AzOS-micro (MCU kernel)
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `MICRO` | Describe an AzOS-micro build (riscv32, M-mode, PMP) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+
+## config/limits/Kconfig.limits
+
+### Resource Limits
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `EXEC_REMOVABLE_REHASH` | Hash every image spawned from a removable volume (no digest or kept-frame cache) | ○ | ● | ● | ● | — | ○ | — | ● | ● | ● | ○ |
+| `SDK_TEST_PROGRAMS` | Native SDK: build the SDK's own test and the TLS probe with the system | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SHARED_SYSIMAGE` | Sealed shared system image: one read-only copy of the leaf crates | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
+| `SYSIMAGE_CRYPTO` | Crypto crates in the system image | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
+| `SYSIMAGE_LX_CORE` | The lx core (lx_emul, the lx loader) in the system image | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+
+## config/subsys/Kconfig.accel
+
+### Accelerators
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `ACCEL` | Accelerator contract | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ACCEL_BACKEND_SOFT` | Software backend (CPU) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ACCEL_EXAMPLE` | Start the accelerator example at boot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+
+## config/subsys/Kconfig.drivers
+
+### Drivers
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `AZ_MODULES` | Native driver modules (.az) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `AZ_MODULES_KERNEL` | Native driver modules loaded into the kernel (ring 0) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `BOARD_IO` | Board I/O: sensors, PWM, motor PID loop, buzzer | ○ | ● | ● | ● | ○ | ● | ● | ○ | ○ | ○ | ○ |
+| `DRV_BUZZER_PLACEMENT_KERNEL` | kernel | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `DRV_BUZZER_PLACEMENT_RING3` | ring3 | ○ | ● | ● | ● | ○ | ● | ● | ○ | ○ | ○ | ○ |
+| `DRV_INA219_PLACEMENT_KERNEL` | kernel | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `DRV_INA219_PLACEMENT_KMODULE` | kmodule (INA219.AZ in ring 0) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `DRV_INA219_PLACEMENT_MODULE` | module (INA219.AZ in ring 3) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `DRV_INA219_PLACEMENT_RING3` | ring3 | ○ | ● | ● | ● | ○ | ● | ● | ○ | ○ | ○ | ○ |
+| `DRV_RING3_DEFAULT` | Place drivers that support it in ring 3 by default | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice `DRV_BUZZER_PLACEMENT` | Piezo buzzer: starting placement | ○ | ● RING3 | ● RING3 | ● RING3 | ○ | ● RING3 | ● RING3 | ○ | ○ | ○ | ○ |
+| choice `DRV_INA219_PLACEMENT` | INA219 power monitor: placement | ○ | ● RING3 | ● RING3 | ● RING3 | ○ | ● RING3 | ● RING3 | ○ | ○ | ○ | ○ |
+
+## crates/core/actuation/Kconfig.effects
+
+### Effect gate and receipts
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `EFFECT_FRESHNESS` | Freshness at actuation: refuse an effect that cites a stale or reset sensor's sample | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `EFFECT_IRREVERSIBLE_DURABLE` | Durable record before an irreversible effect (unlink, truncate, replace, snapshot drop, OTA switch) | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `EFFECT_LEASES` | Effect leases: a non-Safe effect falls back to a Safe op when its holder stops renewing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `EFFECT_SPECULATION` | Speculative effects: ask the gate first, hold a chain, commit or abort | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `EFFECT_WRITE_AHEAD` | Write-ahead receipts: record a ring-3 motor op before it reaches the wheel | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+
+## crates/core/decision/Kconfig.decisions
 
 ### Decision records
 
@@ -857,19 +957,17 @@ On by default in exactly one domain, available in others:
 | `DECISION_SLACK` | Explainable decision records: the slack of a refusal | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `RECEIPT_PROVENANCE` | Decision receipts: who held the authority, which row signed, which writer | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
-## config/kernel/Kconfig.effects
+## crates/core/devhost/Kconfig.frame
 
-### Effect gate and receipts
+### Drivers / Frame class (the camera's frames)
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `EFFECT_FRESHNESS` | Freshness at actuation: refuse an effect that cites a stale or reset sensor's sample | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `EFFECT_IRREVERSIBLE_DURABLE` | Durable record before an irreversible effect (unlink, truncate, replace, snapshot drop, OTA switch) | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `EFFECT_LEASES` | Effect leases: a non-Safe effect falls back to a Safe op when its holder stops renewing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `EFFECT_SPECULATION` | Speculative effects: ask the gate first, hold a chain, commit or abort | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `EFFECT_WRITE_AHEAD` | Write-ahead receipts: record a ring-3 motor op before it reaches the wheel | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `FRAME_POOL_BACKPRESSURE` | Back-pressure (capture waits for the in-order reader) | — | ○ | — | — | — | — | — | — | — | — | — |
+| `FRAME_POOL_OVERWRITE_OLDEST` | Overwrite the oldest frame (the latest frame wins) | — | ● | — | — | — | — | — | — | — | — | — |
+| choice `FRAME_POOL_POLICY` | Frame class: when the in-order reader lags | — | ● OVERWRITE_OLDEST | — | — | — | — | — | — | — | — | — |
 
-## config/kernel/Kconfig.energy
+## crates/core/energy/Kconfig.energy
 
 ### Energy and thermal
 
@@ -883,35 +981,13 @@ On by default in exactly one domain, available in others:
 | `THERMAL` | Thermal framework: zones, trips and cooling by OPP capping | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ● | ● | ○ |
 | choice | Utilisation tracker (with ENERGY) | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW |
 
-## config/kernel/Kconfig.hardening
-
-### Hardening
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `ALLOC_RANDOM` | Randomize allocation order (slab carve order, buddy list order) | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● |
-| `KASLR_NEVER` | n: link address = run address | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KASLR_PROBE` | probe: slide when the boot finds a seed, else run at the link address | ● | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KASLR_REQUIRE` | require: refuse to boot without a seed | ○ | ○ | ○ | ○ | ○ | ● | ○ | ● | ● | ● | ● |
-| `PT_PROTECTION_SOFT` | Page-table pool: software write window where the CPU has no supervisor key | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `QOS_PARTITION_REFUSE` | Refuse a partitioned row the hardware cannot isolate | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `SLAB_HARDENED` | Harden the slab and buddy free lists (obfuscated links, safe unlink) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `SYSCALL_VDSO_ONLY` | Native syscalls only from their vDSO entry (call-site check) | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `TIME_PROTECTION` | Time protection between opted-in Domains | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USER_ALLOC_GUARD_PAGES` | Ring-3 allocator: guard pages around blocks and large allocations | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `USER_ALLOC_POISON_FREED` | Ring-3 allocator: poison freed chunks and check the poison | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `USER_ALLOC_RANDOMIZE` | Ring-3 allocator: randomize chunk placement | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `USER_ALLOC_SEED_REQUIRED` | Ring-3 allocator: fault when no kernel entropy is available | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Kernel address-space layout randomization (KASLR) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ○ | ● REQUIRE | ○ | ● REQUIRE | ● REQUIRE | ● REQUIRE | ● REQUIRE |
-
-## config/kernel/Kconfig.ipc
+## crates/core/ipc/Kconfig.ipc
 
 ### IPC and capabilities
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `CAP_SLOT_EXT` | Capability slots are 128 bits: badge and rights width | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `CAP_WEAK` | Weak (transitively read-only) capabilities for shadow rows | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `DOMAIN_CAP` | A Cap&lt;Domain&gt; also describes and narrows the child (DOMAIN_INFO, DOMAIN_NARROW) | ● | ● | ● | ● | ● | ○ | ○ | ● | ● | ● | ● |
 | `DOMAIN_DEATH_NOTICE` | A Domain's end is a port source (PORT_SRC_DOMAIN) | ● | ● | ● | ● | ● | ○ | ○ | ● | ● | ● | ● |
 | `IDL_UNSTABLE_OPS` | IDL: serve the ops an interface marks #\[unstable\] | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -925,39 +1001,7 @@ On by default in exactly one domain, available in others:
 | `LAZY_START` | Lazy start: a row with start = "lazy" is started by its first call | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
 | `SYSCALL_LEAN_ENTRY` | Native syscalls save only what the native ABI preserves | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 
-## config/kernel/Kconfig.livepatch
-
-### Live update
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `LIVEPATCH` | Signed kernel livepatch of non-sleeping functions | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `LIVEPATCH_FP` | Live-update frame pointers (-C force-frame-pointers=yes) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-
-## config/kernel/Kconfig.lockdep
-
-### Lock dependency checker
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `LOCKDEP_HOLD_ENFORCE` | Lockdep: a SpinLock held past LOCK_MAX_HOLD_US fails the run | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `LOCKDEP_IRQ_INFERENCE` | Lockdep: infer interrupt safety per class | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `LOCKDEP_KTEST` | In ktest kernels | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `LOCKDEP_N` | Off | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `LOCKDEP_RT_CROSS_CPU` | Lockdep: note a sleeping lock contended by RT tasks on two CPUs | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `LOCKDEP_SCOPE_CHECKS` | Lockdep: check lock scopes (PerCpu, CpuOwned, Object levels) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `LOCKDEP_Y` | In every development kernel | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Lock dependency checker (lockdep-lite) | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N |
-
-## config/kernel/Kconfig.micro
-
-### AzOS-micro (MCU kernel)
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `MICRO` | Describe an AzOS-micro build (riscv32, M-mode, PMP) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-
-## config/kernel/Kconfig.mm
+## crates/core/mm/Kconfig.mm
 
 ### Memory management
 
@@ -979,6 +1023,7 @@ On by default in exactly one domain, available in others:
 | `MM_SWAP_BACKEND_OFF` | off: no swap | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ○ | ○ |
 | `MM_SWAP_BACKEND_PARTITION` | partition: a swap partition (server) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ |
 | `MM_THP_RESV` | Superpage reservations: a 2 MiB run per aligned anonymous region, promoted when full | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
+| `PMM_BAD_FREE_HALT` | Halt on a refused frame free (double free, pinned, reserved or unmanaged frame) | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `PMM_TYPE_ZONES` | Type-isolated physical frames (page tables and io_ring pages) | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `TLB_ASID_SCOPED` | ASID-scoped shootdowns: invalidate only the target address space's ASID | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `TLB_RETAIN` | Keep TLB entries across user address-space switches (ASID/PCID tags) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
@@ -988,23 +1033,34 @@ On by default in exactly one domain, available in others:
 | choice | Memory reclaim (what the kernel does with anonymous pages under pressure) | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ● COMPRESS | ● COMPRESS | ● COMPRESS | ● COMPRESS | ● COMPRESS | ● OFF |
 | choice | Swap: where full compressed segments are written | ○ | ○ | ○ | ○ | ○ | ● FILE | ● OFF | ● OFF | ● FILE | ● PARTITION | ○ |
 
-## config/kernel/Kconfig.panic
+## crates/core/ota/Kconfig.ota
 
-### Panic and crash dump
+### OTA Firmware Updates
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `CRASHDUMP` | Crash dump: a minidump of every ring-3 task a fault kills | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `CRASHDUMP_CORE_KTEST` | In ktest kernels | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `CRASHDUMP_CORE_N` | Off | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `CRASHDUMP_CORE_Y` | In every development kernel | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `PANIC_POLICY_CONTAIN` | Contain (park the culprit task; the control loop keeps running) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `PANIC_POLICY_RESET` | Reset (every panic: safe state, then halt or reboot) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `PANIC_QUIESCE` | Panic: stop the other CPUs and own the console before the report | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| choice | Core file of a ring-3 task a fault kills | ● N | ● N | ● N | ● N | ○ | ● N | ○ | ● N | ● N | ● N | ● N |
-| choice | Panic policy | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET |
+| `BOOT_SLOTS` | A/B boot slots: slot validation, boot counter, recovery mode, boot confirmation | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ○ |
+| `IMAGE_TRUST_LOADER` | The loader vouches for the kernel image (no slot image check) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● |
+| `KEY_ROTATION` | Update key rotation and revocation (a key set with a key epoch) | ○ | ● | ● | ● | ○ | ● | ● | ● | ○ | ○ | ○ |
+| `OTA_FLOOR_BOOTMETA` | BOOTMETA: the FAT volume's boot record only | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `OTA_FLOOR_TPM_NV` | TPM NV: BOOTMETA and a TPM NV index, the higher wins | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `OTA_LOADER_ATTESTS_SLOT` | The loader always names the slot it loaded (azos.slot=) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `OTA_SIG_MANDATORY` | OTA images must be signed (refuse unsigned updates) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ○ |
+| choice | OTA anti-rollback floor (min_sec_epoch) backend | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA |
 
-## config/kernel/Kconfig.sched
+## crates/core/pkg/Kconfig.packages
+
+### Application packages
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `FS_PKG_DIR_RESERVED` | Only the package installer's own tree may change /fat/PKG | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
+| `PKG_BOOT_APPLY` | Apply staged packages at boot | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
+| `PKG_FETCH_TFTP` | Installer may fetch a package from a TFTP server (development builds) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `PKG_SEC_FLOOR_ENFORCE` | Refuse to launch a program of a package installed below its security floor | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
+| `PKG_TLS13_ONLY` | The installer's HTTPS package source speaks TLS 1.3 only | ○ | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
+
+## crates/core/sched/Kconfig.sched
 
 ### Scheduler
 
@@ -1033,7 +1089,22 @@ On by default in exactly one domain, available in others:
 | `SCHED_TIMER_HEAP_PER_CPU` | One timer-sleeper heap per CPU | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | choice | Default dispatch class of a new task (SCHED_DEFAULT) | ● LEGACY | ● LEGACY | ● LEGACY | ● LEGACY | ● LEGACY | ● LEGACY | ● LEGACY | ● LEGACY | ● LEGACY | ● LEGACY | ● LEGACY |
 
-## config/kernel/Kconfig.sync
+## crates/core/sync/Kconfig.lockdep
+
+### Lock dependency checker
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `LOCKDEP_HOLD_ENFORCE` | Lockdep: a SpinLock held past LOCK_MAX_HOLD_US fails the run | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `LOCKDEP_IRQ_INFERENCE` | Lockdep: infer interrupt safety per class | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `LOCKDEP_KTEST` | In ktest kernels | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `LOCKDEP_N` | Off | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `LOCKDEP_RT_CROSS_CPU` | Lockdep: note a sleeping lock contended by RT tasks on two CPUs | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `LOCKDEP_SCOPE_CHECKS` | Lockdep: check lock scopes (PerCpu, CpuOwned, Object levels) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `LOCKDEP_Y` | In every development kernel | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Lock dependency checker (lockdep-lite) | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N |
+
+## crates/core/sync/Kconfig.sync
 
 ### Synchronization
 
@@ -1051,21 +1122,22 @@ On by default in exactly one domain, available in others:
 | `X86_UMWAIT_C02` | x86_64: UMWAIT may enter C0.2 (deeper, slower wake) | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ | ○ | ○ |
 | choice | SpinLock implementation | ● MCS | ● MCS | ● MCS | ● MCS | ● MCS | ● MCS | ● MCS | ● MCS | ● MCS | ● MCS | ● MCS |
 
-## config/kernel/Kconfig.tasks
+## crates/core/topology/Kconfig.topology
 
-### Kernel tasks
+### Signed topology
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `AUTORUN` | autorun: load and become CONFIG.INI's 'autorun' image at boot | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `HUNG_ACTION_NONE` | None (warning and record only) | ● | ○ | ○ | ● | ● | ● | ● | ○ | ● | ○ | ● |
-| `HUNG_ACTION_RESTART` | Restart the server (stop the task a hung caller waits on) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ |
-| `HUNG_ACTION_SAFE_STOP` | Safe stop (latch the e-stop: actuators to their safe state) | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `HUNG_DETECT` | Hung task and stuck CPU detector (a step of the sys-wdt pass) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `KILL_SWITCH` | Physical kill switch: a GPIO line whose press latches the e-stop | — | ● | ○ | — | — | — | — | — | — | — | — |
-| choice | Hung task / stuck CPU: action after the report | ● NONE | ● SAFE_STOP | ● SAFE_STOP | ● NONE | ● NONE | ● NONE | ● NONE | ● RESTART | ● NONE | ● RESTART | ● NONE |
+| `TOPOLOGY_DRIVETRAIN` | The built-in topology may declare the drivetrain | — | ● | — | — | — | — | — | — | — | — | — |
+| `TOPOLOGY_INVALID_FALLBACK` | Fall back to the built-in topology | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `TOPOLOGY_INVALID_HALT` | Halt | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `TOPOLOGY_SOURCE_BUILTIN` | Built-in only (never read the volume) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `TOPOLOGY_SOURCE_SIGNED_OR_BUILTIN` | Signed if present and valid, else built-in | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `TOPOLOGY_SOURCE_SIGNED_REQUIRED` | Signed required (halt without it) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | A signed topology that is present but invalid | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK |
+| choice | Capability topology source | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN |
 
-## config/kernel/Kconfig.trace
+## crates/core/trace/Kconfig.trace
 
 ### Logging, tracing and inspection
 
@@ -1096,7 +1168,6 @@ On by default in exactly one domain, available in others:
 | `LOG_LEVEL_INFO` | info: also boot progress and status lines | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `LOG_LEVEL_WARN` | warn: errors, security refusals, safety warnings | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `PROFILER` | Sampling profiler: timer-driven PC and stack samples | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RT_BLOCK_IO_CHECK` | Panic when a real-time task enters the block layer | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `RT_CONSOLE_WIRE_CHECK` | Panic when a real-time task waits for the console wire | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `SEC_LOG` | Sealed security log: security records hash-chained and sealed | ○ | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `SEC_LOG_IMAGE` | Sealed security log: the full digest of each image a boot admits | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -1108,188 +1179,7 @@ On by default in exactly one domain, available in others:
 | choice | Trace ring policy when a ring is full | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP |
 | choice | Trace timestamp source | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE |
 
-## config/limits/Kconfig.limits
-
-### Resource Limits
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `EXEC_REMOVABLE_REHASH` | Hash every image spawned from a removable volume (no digest or kept-frame cache) | ○ | ● | ● | ● | — | ○ | — | ● | ● | ● | ○ |
-| `SDK_TEST_PROGRAMS` | Native SDK: build the SDK's own test and the TLS probe with the system | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SHARED_SYSIMAGE` | Sealed shared system image: one read-only copy of the leaf crates | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
-| `SYSIMAGE_CRYPTO` | Crypto crates in the system image | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
-| `SYSIMAGE_LX_CORE` | The lx core (lx_emul, the lx loader) in the system image | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-
-## config/subsys/Kconfig.accel
-
-### Accelerators
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `ACCEL` | Accelerator contract | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ACCEL_BACKEND_SOFT` | Software backend (CPU) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ACCEL_EXAMPLE` | Start the accelerator example at boot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-
-## config/subsys/Kconfig.audio
-
-### Audio
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `AUDIOD` | Audio server (AUDIOD.ELF): mixes the clients' streams into the one device stream | ● | ○ | ○ | ● | ○ | ● | ○ | ● | ● | ● | ○ |
-| `AUDIO_CAPTURE` | Audio server: capture streams (the microphone) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-
-## config/subsys/Kconfig.audit
-
-### Security auditors
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `AUDIT` | Auditor contract: rows with the auditor role read the sealed security log | ○ | ○ | ● | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
-
-## config/subsys/Kconfig.console
-
-### Console and login
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `CONSOLE_LOGIN` | Console login: the native shell starts only after a secure-attention login | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `DRIVER_SWAP` | Live update of a supervised server: the recovery console's swap command | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KERNEL_CMDLINE_INIT` | Honour init=/fat/NAME.ELF on the kernel command line (development, secure boot off) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RECOVERY_CONSOLE` | Recovery console: a kernel console task for when ring 3 cannot start | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ | ○ | ○ |
-
-## config/subsys/Kconfig.display
-
-### Display and input
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `COMPOSITOR` | Compositor (COMPSRV.ELF): the sole holder of the Display interface, the trusted path's banner | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `DRV_DISPLAY_HDMI` | HDMI framebuffer (VF2 DC8200 + HDMI TX) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `DRV_DISPLAY_RAMFB` | QEMU ramfb framebuffer | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ | ○ | ○ |
-| `FB_CONSOLE` | Framebuffer text console (mirrors the UART console) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `FB_GENERIC` | Generic framebuffer (virtio-gpu, ramfb, Limine, device-tree simple-framebuffer) | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ | ○ | ○ |
-| `FB_PANIC_SCREEN` | Framebuffer panic screen | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `INPUTD` | Input server (INPUTD.ELF): the focus is a warrant, the Secure Attention Key is a trusted path | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-
-## config/subsys/Kconfig.drivers
-
-### Drivers
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `ADS1115_PIPELINE` | ADS1115 ADC: pipelined battery reading (no conversion polling) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `AZ_MODULES` | Native driver modules (.az) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `AZ_MODULES_KERNEL` | Native driver modules loaded into the kernel (ring 0) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `BOARD_IO` | Board I/O: sensors, PWM, motor PID loop, buzzer | ○ | ● | ● | ● | ○ | ● | ● | ○ | ○ | ○ | ○ |
-| `DRV_AHCI` | SATA disk over PCIe (native AHCI 1.3 host) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `DRV_BUZZER_PLACEMENT_KERNEL` | kernel | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `DRV_BUZZER_PLACEMENT_RING3` | ring3 | ○ | ● | ● | ● | ○ | ● | ● | ○ | ○ | ○ | ○ |
-| `DRV_E1000E` | Intel e1000e Ethernet (82574L, I217/I218/I219) over PCIe | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `DRV_IGC` | Intel I225/I226 2.5 GbE Ethernet (igc) over PCIe | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `DRV_INA219_PLACEMENT_KERNEL` | kernel | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `DRV_INA219_PLACEMENT_KMODULE` | kmodule (INA219.AZ in ring 0) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `DRV_INA219_PLACEMENT_MODULE` | module (INA219.AZ in ring 3) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `DRV_INA219_PLACEMENT_RING3` | ring3 | ○ | ● | ● | ● | ○ | ● | ● | ○ | ○ | ○ | ○ |
-| `DRV_NVME` | NVMe SSD over PCIe (native driver, admin + an I/O queue pair per CPU) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `DRV_PCI` | PCI bus: ECAM enumeration, MSI-X, virtio-pci transport | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `DRV_PS2` | PS/2 keyboard and mouse (i8042 controller, PC) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `DRV_RING3_DEFAULT` | Place drivers that support it in ring 3 by default | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `DRV_RTC` | Real-time clock (seeds the wall clock at boot, written back by a reference) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `DRV_RTC_PCF8563` | RTC: NXP PCF8563 on I2C (boards) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `DRV_RTC_PLACEMENT_KERNEL` | kernel | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `DRV_RTC_PLACEMENT_RING3` | ring3 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `DRV_VIRTIO_INPUT` | virtio-input keyboards and mice (QEMU) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
-| `DRV_VIRTIO_SND` | virtio-sound audio device (QEMU) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
-| `E1000E_EXT_DESC` | e1000e extended descriptors (RFCTL.EXTEN receive, DEXT transmit) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `GPIO_SOFT_EXPANDER` | GPIO: a soft 16-line expander as a second controller (test) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `HWBUS_AUTOBIND_AUTO` | Auto: bind every device a driver table matches | ● | ○ | ○ | ○ | ○ | ● | ○ | ● | ● | ● | ● |
-| `HWBUS_AUTOBIND_TOPOLOGY` | Topology only: bind what the signed topology admits | ○ | ● | ● | ● | ● | ○ | ● | ○ | ○ | ○ | ○ |
-| `PCI_SOC_HOST` | SoC PCIe host controllers: JH7110 (PLDA) and BCM2712 (brcmstb) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `RPI_FIRMWARE` | Raspberry Pi VideoCore firmware mailbox (power domains, and thermal) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `WDT_BCM2835_PM` | Raspberry Pi PM block: hardware watchdog, reboot and power-off (BCM2835/6/7) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `WDT_BCM2835_PM_ARM` | Raspberry Pi PM block: arm it as the hardware watchdog | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `WDT_SBSA` | Arm SBSA Generic Watchdog | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `WDT_SP5100_TCO` | AMD FCH watchdog (SP5100 TCO) on Zen chipsets | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice `DRV_BUZZER_PLACEMENT` | Piezo buzzer: starting placement | ○ | ● RING3 | ● RING3 | ● RING3 | ○ | ● RING3 | ● RING3 | ○ | ○ | ○ | ○ |
-| choice `DRV_INA219_PLACEMENT` | INA219 power monitor: placement | ○ | ● RING3 | ● RING3 | ● RING3 | ○ | ● RING3 | ● RING3 | ○ | ○ | ○ | ○ |
-| choice `DRV_RTC_PLACEMENT` | Real-time clock: placement | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ○ | ● KERNEL | ○ | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL |
-| choice `HWBUS_AUTOBIND` | Hardware bus: which detected devices get a driver (HWBUS_AUTOBIND) | ● AUTO | ● TOPOLOGY | ● TOPOLOGY | ● TOPOLOGY | ● TOPOLOGY | ● AUTO | ● TOPOLOGY | ● AUTO | ● AUTO | ● AUTO | ● AUTO |
-
-### Drivers / CAN bus
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `CAN_LOOPBACK` | CAN: loopback controller (no wire) | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `CAN_MCP2515` | CAN: Microchip MCP2515 on SPI | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-
-### Drivers / DMA and IOMMU
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `DMA_DOMAIN_IDENTITY` | identity: the device is handed physical addresses, unchecked | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `DMA_DOMAIN_SOFT` | software-checked: each mapping must lie in RAM and in the device's reach | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `DMA_NONCOHERENT` | Devices are NOT cache-coherent with the CPU (cache maintenance around every DMA transfer) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `DMA_RING3_WITHOUT_IOMMU` | Let ring 3 master the bus without an IOMMU (kernel-trust) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `IOMMU_AMDVI` | AMD-Vi: confine PCI DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `IOMMU_BYPASS` | IOMMU in pass-through: do NOT confine any device's DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `IOMMU_RISCV` | RISC-V IOMMU (riscv-iommu-pci): confine PCI DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `IOMMU_SMMUV3` | Arm SMMUv3 (QEMU virt iommu=smmuv3): confine PCI DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `IOMMU_STORAGE_TRANSLATE` | Translate NVMe DMA through the IOMMU (the controller reaches only the pages its driver mapped) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `IOMMU_VTD` | Intel VT-d (QEMU q35 intel-iommu): confine PCI DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | DMA domain of a device with no IOMMU in front of it | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT |
-
-### Drivers / Frame class (the camera's frames)
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `FRAME_POOL_BACKPRESSURE` | Back-pressure (capture waits for the in-order reader) | — | ○ | — | — | — | — | — | — | — | — | — |
-| `FRAME_POOL_OVERWRITE_OLDEST` | Overwrite the oldest frame (the latest frame wins) | — | ● | — | — | — | — | — | — | — | — | — |
-| choice `FRAME_POOL_POLICY` | Frame class: when the in-order reader lags | — | ● OVERWRITE_OLDEST | — | — | — | — | — | — | — | — | — |
-
-### Drivers / I2C bus transactions
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `I2C_DESIGNWARE` | I2C: Synopsys DesignWare controllers (VisionFive 2, Raspberry Pi 5 RP1, Intel LPSS) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `I2C_K1_FAST_MODE` | I2C: SpacemiT K1 controllers in fast mode (400 kHz) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `IMU_SAMPLE_POLLED` | Synchronous read in the task | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `IMU_SAMPLE_QUEUED` | Queued read, re-armed from the task's tick (no wait) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| choice | IMU sample source | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED |
-
-### Drivers / SPI bus
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `SPI_BUS_WAIT` | SPI: a bounded wait, with priority inheritance, for a bus another transfer owns | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `SPI_CLOCK_FLOOR` | SPI: a clock floor, and the controller lock held in bounded steps | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `SPI_DESIGNWARE` | SPI: Synopsys DesignWare APB SSI masters (Raspberry Pi 5 RP1) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `SPI_PL022` | SPI: ARM PL022 masters (VisionFive 2) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-
-## config/subsys/Kconfig.entropy
-
-### Entropy and TPM
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `DRV_VIRTIO_RNG_PLACEMENT_KERNEL` | kernel | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `DRV_VIRTIO_RNG_PLACEMENT_RING3` | ring3 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ENTROPY_CPU_SOURCE_CREDIT` | credit: mix and credit (trust the CPU) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `ENTROPY_CPU_SOURCE_MIX` | mix-only: mix, never credit | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ENTROPY_CPU_SOURCE_OFF` | off: never read the CPU's entropy instruction | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ENTROPY_RING3_FEED_CREDIT` | credit: counted in full (trust the ring-3 driver as the kernel's) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ENTROPY_RING3_FEED_MIX` | mix-only: mixed, never credited | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `ENTROPY_TPM_SOURCE_CREDIT` | credit: mix and credit (trust the TPM) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
-| `ENTROPY_TPM_SOURCE_MIX` | mix-only: mix, never credit | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ENTROPY_TPM_SOURCE_OFF` | off: never ask the TPM for random bytes | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `TPM` | TPM 2.0 (entropy, measured boot, OTA rollback floor) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
-| `TPM_CREATE_UNDELETABLE` | Create the undeletable TPM indexes in the platform hierarchy (development) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | CPU entropy instruction as a pool seed source | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT |
-| choice `DRV_VIRTIO_RNG_PLACEMENT` | virtio entropy device (virtio-rng): placement | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL |
-| choice `ENTROPY_RING3_FEED` | Entropy fed by a ring-3 driver: credit | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX |
-| choice | TPM random bytes as a pool seed source | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ○ | ● CREDIT | ○ | ● CREDIT | ● CREDIT | ● CREDIT | ○ |
-
-## config/subsys/Kconfig.estop
+## crates/domains/robot/Kconfig.estop
 
 ### Remote e-stop
 
@@ -1306,101 +1196,7 @@ On by default in exactly one domain, available in others:
 | `ESTOP_LEGACY_UART` | UART e-stop line: the CRC8 PKT_ESTOP frame latches | — | ● | — | — | — | — | — | — | — | — | — |
 | choice | Dead-man: what silence of the operator does | — | ○ | — | — | — | — | — | — | — | — | — |
 
-## config/subsys/Kconfig.fs
-
-### File systems
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `FS_DEFERRED_FREE` | FAT32 write-back: free a truncated or replaced chain once its unlinking entry is durable | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `FS_EXT4_RING3` | ext4 volumes, read-only, parsed and served in ring 3 (EXT4D.ELF) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
-| `FS_SUBDIR_CAPS` | A task mints a Cap&lt;Dir&gt; for a subdirectory it holds and lends it to a child | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `FS_WRITEBACK` | FAT32 write-back block cache (writes queue in RAM; fsync/sync make them durable) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `SHARED_TMP` | The rows that need scratch share /tmp instead of each holding a private directory | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ | ○ | ○ |
-
-## config/subsys/Kconfig.keystore
-
-### Keystore
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `KEYSTORE_TPM_NV` | Keystore: a secret in a TPM NV index as a root (backend tpm_nv) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
-
-## config/subsys/Kconfig.net
-
-### Network
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `FIREWALL_INBOUND_DROP` | Firewall: drop inbound packets no rule accepts | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ |
-| `NET` | TCP/IP stack: bring-up, the net-poll task and the network clients | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `NET_IP_FORWARD` | Forward IPv4 packets between interfaces | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ |
-| `NET_NAT` | NAPT: masquerade forwarded traffic behind the uplink | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ |
-| `NET_NIC_QUEUES` | Ring-3 packet rings on a NIC queue (Cap&lt;NicQueue&gt;, QUEUE_NICQ_\*) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `NET_RX_IRQ` | NIC RX interrupt instead of timer polling | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `NET_TX_BATCH_SELFCHECK` | Boot self-check of virtio-net TX doorbell batching | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `NET_VIRTIO_EVENT_IDX` | virtio-net: negotiate VIRTIO_F_EVENT_IDX on modern transports | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `TCP_DELACK_PASS_FLUSH` | Flush held ACKs at the end of each network poll pass | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `TCP_ECN` | TCP Explicit Congestion Notification (RFC 3168) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `TCP_SYNCOOKIES` | TCP SYN cookies under a SYN flood (RFC 4987) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `TCP_TIMESTAMPS` | TCP timestamps (RFC 7323): RTT measurement and PAWS | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-
-## config/subsys/Kconfig.netsvc
-
-### Network services
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `MCP_BRIDGE` | MCP bridge (MCPD.ELF): the endpoints a row can call as Model Context Protocol tools | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `MCP_OPERATOR_WARRANT_CONSOLE` | MCP bridge: print the operator's warrant on the console at boot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `NTP_CLIENT` | SNTP client task: keep the wall clock steered from a time server | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `PTPD` | PTP daemon (PTPD.ELF): IEEE 1588 slave over UDP or Ethernet steering the wall clock | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SSHD` | SSH server (SSHD.ELF): remote commands over SSH-2, public-key login only | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SSHD_COREUTIL_EXEC` | SSH server: a login may run COREUTIL.ELF (cp mv rm mkdir ...) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SSHD_LOG_RETRY` | SSH server: try the decision log again at the next connection after a failed write | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SSHD_REQUIRE_STRICT_KEX` | SSH server: refuse a client that does not offer strict key exchange | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SSHD_SEALED_REFUSALS` | SSH server: key exchange and session refusals go to the kernel's sealed log | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SSHD_USER_SESSION` | SSH server: a command runs as the user who logged in (a session of that user's Domain) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ZENOH_GW` | Zenoh gateway (ZENOHD.ELF): the decision records as topics, the Decisions ops as queryables | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-
-## config/subsys/Kconfig.ota
-
-### OTA Firmware Updates
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `BOOT_SLOTS` | A/B boot slots: slot validation, boot counter, recovery mode, boot confirmation | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ○ |
-| `IMAGE_TRUST_LOADER` | The loader vouches for the kernel image (no slot image check) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● |
-| `KEY_ROTATION` | Update key rotation and revocation (a key set with a key epoch) | ○ | ● | ● | ● | ○ | ● | ● | ● | ○ | ○ | ○ |
-| `OTA_FLOOR_BOOTMETA` | BOOTMETA: the FAT volume's boot record only | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `OTA_FLOOR_TPM_NV` | TPM NV: BOOTMETA and a TPM NV index, the higher wins | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `OTA_LOADER_ATTESTS_SLOT` | The loader always names the slot it loaded (azos.slot=) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `OTA_SIG_MANDATORY` | OTA images must be signed (refuse unsigned updates) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ○ |
-| choice | OTA anti-rollback floor (min_sec_epoch) backend | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA |
-
-## config/subsys/Kconfig.packages
-
-### Application packages
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `FS_PKG_DIR_RESERVED` | Only the package installer's own tree may change /fat/PKG | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
-| `PKG_BOOT_APPLY` | Apply staged packages at boot | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
-| `PKG_FETCH_TFTP` | Installer may fetch a package from a TFTP server (development builds) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `PKG_SEC_FLOOR_ENFORCE` | Refuse to launch a program of a package installed below its security floor | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
-| `PKG_TLS13_ONLY` | The installer's HTTPS package source speaks TLS 1.3 only | ○ | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
-
-## config/subsys/Kconfig.ports
-
-### Ported programs
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `USERSPACE_FD` | FD.ELF: fd 10.5.2 (third_party/ports/fd-find) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ● | ● | ○ |
-| `USERSPACE_KIBI` | KIBI.ELF: kibi 0.3.3 (third_party/ports/kibi) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ● | ● | ○ |
-| `USERSPACE_RG` | RG.ELF: ripgrep 15.2.0 (third_party/ports/ripgrep) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ● | ● | ○ |
-
-## config/subsys/Kconfig.robot
+## crates/domains/robot/Kconfig.robot
 
 ### Robot
 
@@ -1427,26 +1223,16 @@ On by default in exactly one domain, available in others:
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `MOTOR_COMMANDER_EXIT_STOP` | A dead motor commander's wheels go to a safe stop | — | ● | — | — | — | — | — | — | — | — | — |
 
-## config/subsys/Kconfig.rpc
+## crates/drivers/block/Kconfig.nvme-ahci
 
-### RPC
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `RPC_COOKIE` | Answer Hellos with a cookie under load, not a key agreement | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `RPC_HELLO_MAC1` | Check the mac of every Hello and HelloAck before any key agreement | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `RPC_QUIC` | Carry the RPC link over QUIC (through the rpcquic relay) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-
-## config/subsys/Kconfig.secure-boot
-
-### Secure boot
+### Drivers
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `LINK_PROVISIONING_ENFORCED` | Companion link provisioning: no boot without a link key | — | ● | — | — | — | — | — | — | — | — | — |
-| `SECURE_BOOT_ENFORCED` | Enforce Ed25519 signature verification at boot | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ○ |
+| `DRV_AHCI` | SATA disk over PCIe (native AHCI 1.3 host) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `DRV_NVME` | NVMe SSD over PCIe (native driver, admin + an I/O queue pair per CPU) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
-## config/subsys/Kconfig.storage
+## crates/drivers/block/Kconfig.storage
 
 ### Storage
 
@@ -1467,25 +1253,150 @@ On by default in exactly one domain, available in others:
 | choice | Discard (TRIM) of freed blocks | ● BATCHED | ● BATCHED | ● BATCHED | ● BATCHED | ● OFF | ● BATCHED | ● OFF | ● BATCHED | ● BATCHED | ● BATCHED | ● BATCHED |
 | choice `FS_CHECK_FAILED` | A volume that fails its mount-time check | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY |
 
-## config/subsys/Kconfig.topology
+## crates/drivers/bus/Kconfig.can
 
-### Signed topology
+### Drivers / CAN bus
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `TOPOLOGY_BIND_DEVICE` | The signed topology must name this device | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `TOPOLOGY_COUNTER_FLOOR` | Refuse a signed topology older than the last one accepted | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `TOPOLOGY_DRIVETRAIN` | The built-in topology may declare the drivetrain | — | ● | — | — | — | — | — | — | — | — | — |
-| `TOPOLOGY_INVALID_FALLBACK` | Fall back to the built-in topology | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `TOPOLOGY_INVALID_HALT` | Halt | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `TOPOLOGY_NEVERALLOW` | Refuse a topology that breaks a neverallow rule | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `TOPOLOGY_SOURCE_BUILTIN` | Built-in only (never read the volume) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `TOPOLOGY_SOURCE_SIGNED_OR_BUILTIN` | Signed if present and valid, else built-in | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `TOPOLOGY_SOURCE_SIGNED_REQUIRED` | Signed required (halt without it) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | A signed topology that is present but invalid | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK |
-| choice | Capability topology source | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN |
+| `CAN_LOOPBACK` | CAN: loopback controller (no wire) | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `CAN_MCP2515` | CAN: Microchip MCP2515 on SPI | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
-## config/subsys/Kconfig.usb
+## crates/drivers/bus/Kconfig.i2c
+
+### Drivers / I2C bus transactions
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `I2C_DESIGNWARE` | I2C: Synopsys DesignWare controllers (VisionFive 2, Raspberry Pi 5 RP1, Intel LPSS) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `I2C_K1_FAST_MODE` | I2C: SpacemiT K1 controllers in fast mode (400 kHz) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IMU_SAMPLE_POLLED` | Synchronous read in the task | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IMU_SAMPLE_QUEUED` | Queued read, re-armed from the task's tick (no wait) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| choice | IMU sample source | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED |
+
+## crates/drivers/bus/Kconfig.spi
+
+### Drivers / SPI bus
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `SPI_BUS_WAIT` | SPI: a bounded wait, with priority inheritance, for a bus another transfer owns | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `SPI_CLOCK_FLOOR` | SPI: a clock floor, and the controller lock held in bounded steps | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `SPI_DESIGNWARE` | SPI: Synopsys DesignWare APB SSI masters (Raspberry Pi 5 RP1) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `SPI_PL022` | SPI: ARM PL022 masters (VisionFive 2) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+
+## crates/drivers/console/Kconfig.console
+
+### Console and login
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `CONSOLE_LOGIN` | Console login: the native shell starts only after a secure-attention login | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `DRIVER_SWAP` | Live update of a supervised server: the recovery console's swap command | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KERNEL_CMDLINE_INIT` | Honour init=/fat/NAME.ELF on the kernel command line (development, secure boot off) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RECOVERY_CONSOLE` | Recovery console: a kernel console task for when ring 3 cannot start | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ | ○ | ○ |
+
+## crates/drivers/gpio/Kconfig.gpio
+
+### Drivers
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `GPIO_SOFT_EXPANDER` | GPIO: a soft 16-line expander as a second controller (test) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+
+## crates/drivers/hwbus/Kconfig.hwbus
+
+### Drivers
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `HWBUS_AUTOBIND_AUTO` | Auto: bind every device a driver table matches | ● | ○ | ○ | ○ | ○ | ● | ○ | ● | ● | ● | ● |
+| `HWBUS_AUTOBIND_TOPOLOGY` | Topology only: bind what the signed topology admits | ○ | ● | ● | ● | ● | ○ | ● | ○ | ○ | ○ | ○ |
+| choice `HWBUS_AUTOBIND` | Hardware bus: which detected devices get a driver (HWBUS_AUTOBIND) | ● AUTO | ● TOPOLOGY | ● TOPOLOGY | ● TOPOLOGY | ● TOPOLOGY | ● AUTO | ● TOPOLOGY | ● AUTO | ● AUTO | ● AUTO | ● AUTO |
+
+## crates/drivers/input/Kconfig.ps2
+
+### Drivers
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `DRV_PS2` | PS/2 keyboard and mouse (i8042 controller, PC) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+
+## crates/drivers/iommu/Kconfig.dma-iommu
+
+### Drivers / DMA and IOMMU
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `DEVICE_FAIL_CLOSED` | Refuse a device that cannot be confined instead of passing it through | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `DMA_DOMAIN_IDENTITY` | identity: the device is handed physical addresses, unchecked | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `DMA_DOMAIN_SOFT` | software-checked: each mapping must lie in RAM and in the device's reach | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `DMA_NONCOHERENT` | Devices are NOT cache-coherent with the CPU (cache maintenance around every DMA transfer) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `DMA_RING3_WITHOUT_IOMMU` | Let ring 3 master the bus without an IOMMU (kernel-trust) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IOMMU_AMDVI` | AMD-Vi: confine PCI DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IOMMU_BYPASS` | IOMMU in pass-through: do NOT confine any device's DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IOMMU_LAZY_INVALIDATION` | Batch the IOMMU flush of unmaps (the device keeps reaching unmapped pages until the flush) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IOMMU_RISCV` | RISC-V IOMMU (riscv-iommu-pci): confine PCI DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IOMMU_SMMUV3` | Arm SMMUv3 (QEMU virt iommu=smmuv3): confine PCI DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IOMMU_STORAGE_TRANSLATE` | Translate NVMe and AHCI DMA through the IOMMU (the controller reaches only the pages its driver mapped) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IOMMU_VTD` | Intel VT-d (QEMU q35 intel-iommu): confine PCI DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | DMA domain of a device with no IOMMU in front of it | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT |
+
+## crates/drivers/net/Kconfig.e1000e
+
+### Drivers
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `DRV_E1000E` | Intel e1000e Ethernet (82574L, I217/I218/I219) over PCIe | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+
+## crates/drivers/net/Kconfig.igc
+
+### Drivers
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `DRV_IGC` | Intel I225/I226 2.5 GbE Ethernet (igc) over PCIe | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+
+## crates/drivers/net/Kconfig.nic
+
+### Drivers
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `E1000E_EXT_DESC` | e1000e extended descriptors (RFCTL.EXTEN receive, DEXT transmit) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+
+## crates/drivers/pci/Kconfig.pci
+
+### Drivers
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `DRV_PCI` | PCI bus: ECAM enumeration, MSI-X, virtio-pci transport | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `PCI_ACS_OVERRIDE` | Take every PCIe port and multi-function device as isolating (ACS override) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `PCI_SOC_HOST` | SoC PCIe host controllers: JH7110 (PLDA) and BCM2712 (brcmstb) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+
+## crates/drivers/rtc/Kconfig.rtc
+
+### Drivers
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `DRV_RTC` | Real-time clock (seeds the wall clock at boot, written back by a reference) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `DRV_RTC_PCF8563` | RTC: NXP PCF8563 on I2C (boards) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `DRV_RTC_PLACEMENT_KERNEL` | kernel | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `DRV_RTC_PLACEMENT_RING3` | ring3 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice `DRV_RTC_PLACEMENT` | Real-time clock: placement | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ○ | ● KERNEL | ○ | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL |
+
+## crates/drivers/sensor/Kconfig.ads1115
+
+### Drivers
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `ADS1115_PIPELINE` | ADS1115 ADC: pipelined battery reading (no conversion polling) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+
+## crates/drivers/usb/Kconfig.usb
 
 ### USB
 
@@ -1510,3 +1421,252 @@ On by default in exactly one domain, available in others:
 | `USB_VOLUME_REPAIR` | USB volume: repair a dirty stick at plug | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `USB_XHCI` | xHCI host controller (USB 3.x/2.0/1.1, PCI class 0C0330 and device tree) | ● | ● | ● | ● | — | ● | — | ● | ● | ● | ○ |
 | choice `DRV_USB_HID_PLACEMENT` | USB HID class driver: placement | ● KERNEL | ○ | ○ | ● KERNEL | — | ● KERNEL | — | ● KERNEL | ● KERNEL | ● KERNEL | ○ |
+
+## crates/drivers/virtio/Kconfig.virtio-input-snd
+
+### Drivers
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `DRV_VIRTIO_INPUT` | virtio-input keyboards and mice (QEMU) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
+| `DRV_VIRTIO_SND` | virtio-sound audio device (QEMU) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
+
+## crates/drivers/wdt/Kconfig.wdt
+
+### Drivers
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `RPI_FIRMWARE` | Raspberry Pi VideoCore firmware mailbox (power domains, and thermal) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `WDT_BCM2835_PM` | Raspberry Pi PM block: hardware watchdog, reboot and power-off (BCM2835/6/7) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `WDT_BCM2835_PM_ARM` | Raspberry Pi PM block: arm it as the hardware watchdog | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `WDT_SBSA` | Arm SBSA Generic Watchdog | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `WDT_SP5100_TCO` | AMD FCH watchdog (SP5100 TCO) on Zen chipsets | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+
+## crates/fs/Kconfig.fs
+
+### File systems
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `FS_DEFERRED_FREE` | FAT32 write-back: free a truncated or replaced chain once its unlinking entry is durable | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `FS_EXT4_RING3` | ext4 volumes, read-only, parsed and served in ring 3 (EXT4D.ELF) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
+| `FS_SUBDIR_CAPS` | A task mints a Cap&lt;Dir&gt; for a subdirectory it holds and lends it to a child | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `FS_WRITEBACK` | FAT32 write-back block cache (writes queue in RAM; fsync/sync make them durable) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `SHARED_TMP` | The rows that need scratch share /tmp instead of each holding a private directory | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ | ○ | ○ |
+
+## crates/net/stack/Kconfig.net
+
+### Network
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `FIREWALL_INBOUND_DROP` | Firewall: drop inbound packets no rule accepts | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ |
+| `NET` | TCP/IP stack: bring-up, the net-poll task and the network clients | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `NET_IP_FORWARD` | Forward IPv4 packets between interfaces | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ |
+| `NET_NAT` | NAPT: masquerade forwarded traffic behind the uplink | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ |
+| `NET_NIC_QUEUES` | Ring-3 packet rings on a NIC queue (Cap&lt;NicQueue&gt;, QUEUE_NICQ_\*) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `NET_RX_IRQ` | NIC RX interrupt instead of timer polling | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `NET_TX_BATCH_SELFCHECK` | Boot self-check of virtio-net TX doorbell batching | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `NET_VIRTIO_EVENT_IDX` | virtio-net: negotiate VIRTIO_F_EVENT_IDX on modern transports | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `TCP_DELACK_PASS_FLUSH` | Flush held ACKs at the end of each network poll pass | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `TCP_ECN` | TCP Explicit Congestion Notification (RFC 3168) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `TCP_SYNCOOKIES` | TCP SYN cookies under a SYN flood (RFC 4987) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `TCP_TIMESTAMPS` | TCP timestamps (RFC 7323): RTT measurement and PAWS | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+
+## kernel/src/boot/Kconfig.entropy
+
+### Entropy and TPM
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `DRV_VIRTIO_RNG_PLACEMENT_KERNEL` | kernel | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `DRV_VIRTIO_RNG_PLACEMENT_RING3` | ring3 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_CPU_SOURCE_CREDIT` | credit: mix and credit (trust the CPU) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `ENTROPY_CPU_SOURCE_MIX` | mix-only: mix, never credit | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_CPU_SOURCE_OFF` | off: never read the CPU's entropy instruction | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_DT_SEED_CREDIT` | Mix and credit the boot loader's seed | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `ENTROPY_DT_SEED_MIX` | Mix without credit | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_DT_SEED_OFF` | Wipe without mixing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_EFI_SEED_CREDIT` | Mix and credit the loader's seed | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_EFI_SEED_MIX` | Mix without credit | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_EFI_SEED_OFF` | Wipe without mixing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_JITTER_ASSESSED` | Board has an SP 800-90B assessment for execution-time jitter | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_JITTER_SOURCE_CREDIT` | Mix and credit healthy batches | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_JITTER_SOURCE_MIX` | Mix without credit | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `ENTROPY_JITTER_SOURCE_OFF` | Skip jitter sampling | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_RING3_FEED_CREDIT` | credit: counted in full (trust the ring-3 driver as the kernel's) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_RING3_FEED_MIX` | mix-only: mixed, never credited | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `ENTROPY_SEED_SOURCE_CREDIT` | credit: a provisioned seed may seed the pool after durable rotation | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `ENTROPY_SEED_SOURCE_MIX` | mix-only: mix the persisted seed, never credit | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_SEED_SOURCE_OFF` | off: leave the seed sector untouched | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_TPM_SOURCE_CREDIT` | credit: mix and credit (trust the TPM) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
+| `ENTROPY_TPM_SOURCE_MIX` | mix-only: mix, never credit | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_TPM_SOURCE_OFF` | off: never ask the TPM for random bytes | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_UNSEEDED_FAIL_CLOSED` | Require seeded entropy for networking at boot and Linux processes | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `TPM` | TPM 2.0 (entropy, measured boot, OTA rollback floor) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
+| `TPM_CREATE_UNDELETABLE` | Create the undeletable TPM indexes in the platform hierarchy (development) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | CPU entropy instruction as a pool seed source | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT |
+| choice `DRV_VIRTIO_RNG_PLACEMENT` | virtio entropy device (virtio-rng): placement | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL |
+| choice | Device-tree rng-seed as a pool seed source | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT |
+| choice | EFI random-seed table as a pool seed source | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice `ENTROPY_JITTER_SOURCE` | Execution-time jitter at early boot | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX |
+| choice `ENTROPY_RING3_FEED` | Entropy fed by a ring-3 driver: credit | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX |
+| choice `ENTROPY_SEED_SOURCE` | Persisted entropy seed at boot | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT |
+| choice | TPM random bytes as a pool seed source | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ○ | ● CREDIT | ○ | ● CREDIT | ● CREDIT | ● CREDIT | ○ |
+
+## kernel/src/boot/Kconfig.keystore
+
+### Keystore
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `KEYSTORE_TPM_CHAIN` | A measured boot chain covers the kernel in PCR 4 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KEYSTORE_TPM_NV` | Keystore: a secret in a TPM NV index as a root (backend tpm_nv) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
+| `KEYSTORE_TPM_NV_AUTHORIZE` | Require a signed kernel release approval for the TPM root | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
+| `KEYSTORE_TPM_NV_VACUOUS_REFUSE` | Refuse a TPM root without an external firmware measurement | ○ | ○ | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
+
+## kernel/src/boot/Kconfig.livepatch
+
+### Live update
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `LIVEPATCH` | Signed kernel livepatch of non-sleeping functions | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `LIVEPATCH_FP` | Live-update frame pointers (-C force-frame-pointers=yes) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+
+## kernel/src/boot/Kconfig.secure-boot
+
+### Secure boot
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `LINK_PROVISIONING_ENFORCED` | Companion link provisioning: no boot without a link key | — | ● | — | — | — | — | — | — | — | — | — |
+| `SECURE_BOOT_ENFORCED` | Enforce Ed25519 signature verification at boot | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ○ |
+
+## kernel/src/tasks/Kconfig.ntp
+
+### Network services
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `NTP_CLIENT` | SNTP client task: keep the wall clock steered from a time server | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+
+## kernel/src/tasks/Kconfig.tasks
+
+### Kernel tasks
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `AUTORUN` | autorun: load and become CONFIG.INI's 'autorun' image at boot | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `HUNG_ACTION_NONE` | None (warning and record only) | ● | ○ | ○ | ● | ● | ● | ● | ○ | ● | ○ | ● |
+| `HUNG_ACTION_RESTART` | Restart the server (stop the task a hung caller waits on) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ |
+| `HUNG_ACTION_SAFE_STOP` | Safe stop (latch the e-stop: actuators to their safe state) | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `HUNG_DETECT` | Hung task and stuck CPU detector (a step of the sys-wdt pass) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `KILL_SWITCH` | Physical kill switch: a GPIO line whose press latches the e-stop | — | ● | ○ | — | — | — | — | — | — | — | — |
+| choice | Hung task / stuck CPU: action after the report | ● NONE | ● SAFE_STOP | ● SAFE_STOP | ● NONE | ● NONE | ● NONE | ● NONE | ● RESTART | ● NONE | ● RESTART | ● NONE |
+
+## kernel/src/trap/Kconfig.panic
+
+### Panic and crash dump
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `CRASHDUMP` | Crash dump: a minidump of every ring-3 task a fault kills | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `CRASHDUMP_CORE_KTEST` | In ktest kernels | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `CRASHDUMP_CORE_N` | Off | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `CRASHDUMP_CORE_Y` | In every development kernel | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `PANIC_POLICY_CONTAIN` | Contain (park the culprit task; the control loop keeps running) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `PANIC_POLICY_RESET` | Reset (every panic: safe state, then halt or reboot) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `PANIC_QUIESCE` | Panic: stop the other CPUs and own the console before the report | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| choice | Core file of a ring-3 task a fault kills | ● N | ● N | ● N | ● N | ○ | ● N | ○ | ● N | ● N | ● N | ● N |
+| choice | Panic policy | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET |
+
+## third_party/ports/Kconfig
+
+### Ported programs
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `USERSPACE_FD` | FD.ELF: fd 10.5.2 (third_party/ports/fd-find) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ● | ● | ○ |
+| `USERSPACE_KIBI` | KIBI.ELF: kibi 0.3.3 (third_party/ports/kibi) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ● | ● | ○ |
+| `USERSPACE_RG` | RG.ELF: ripgrep 15.2.0 (third_party/ports/ripgrep) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ● | ● | ○ |
+
+## userspace/services/audiod/Kconfig.audio
+
+### Audio
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `AUDIOD` | Audio server (AUDIOD.ELF): mixes the clients' streams into the one device stream | ● | ○ | ○ | ● | ○ | ● | ○ | ● | ● | ● | ○ |
+| `AUDIO_CAPTURE` | Audio server: capture streams (the microphone) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+
+## userspace/services/audref/Kconfig.audit
+
+### Security auditors
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `AUDIT` | Auditor contract: rows with the auditor role read the sealed security log | ○ | ○ | ● | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
+
+## userspace/services/compositor/Kconfig.display
+
+### Display and input
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `COMPOSITOR` | Compositor (COMPSRV.ELF): the sole holder of the Display interface, the trusted path's banner | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `DRV_DISPLAY_HDMI` | HDMI framebuffer (VF2 DC8200 + HDMI TX) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `DRV_DISPLAY_RAMFB` | QEMU ramfb framebuffer | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ | ○ | ○ |
+| `FB_CONSOLE` | Framebuffer text console (mirrors the UART console) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `FB_GENERIC` | Generic framebuffer (virtio-gpu, ramfb, Limine, device-tree simple-framebuffer) | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ | ○ | ○ |
+| `FB_PANIC_SCREEN` | Framebuffer panic screen | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `INPUTD` | Input server (INPUTD.ELF): the focus is a warrant, the Secure Attention Key is a trusted path | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+
+## userspace/services/mcpd/Kconfig.mcp
+
+### Network services
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `MCP_BRIDGE` | MCP bridge (MCPD.ELF): the endpoints a row can call as Model Context Protocol tools | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `MCP_OPERATOR_WARRANT_CONSOLE` | MCP bridge: print the operator's warrant on the console at boot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+
+## userspace/services/ptpd/Kconfig.ptpd
+
+### Network services
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `PTPD` | PTP daemon (PTPD.ELF): IEEE 1588 slave over UDP or Ethernet steering the wall clock | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+
+## userspace/services/rpcsrv/Kconfig.rpc
+
+### RPC
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `RPC_COOKIE` | Answer Hellos with a cookie under load, not a key agreement | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `RPC_HELLO_MAC1` | Check the mac of every Hello and HelloAck before any key agreement | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `RPC_QUIC` | Carry the RPC link over QUIC (through the rpcquic relay) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+
+## userspace/services/sshd/Kconfig.sshd
+
+### Network services
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `SSHD` | SSH server (SSHD.ELF): remote commands over SSH-2, public-key login only | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SSHD_COREUTIL_EXEC` | SSH server: a login may run COREUTIL.ELF (cp mv rm mkdir ...) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SSHD_LOG_RETRY` | SSH server: try the decision log again at the next connection after a failed write | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SSHD_REQUIRE_STRICT_KEX` | SSH server: refuse a client that does not offer strict key exchange | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SSHD_SEALED_REFUSALS` | SSH server: key exchange and session refusals go to the kernel's sealed log | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SSHD_USER_SESSION` | SSH server: a command runs as the user who logged in (a session of that user's Domain) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+
+## userspace/services/zenohd/Kconfig.zenoh
+
+### Network services
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `ZENOH_GW` | Zenoh gateway (ZENOHD.ELF): the decision records as topics, the Decisions ops as queryables | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |

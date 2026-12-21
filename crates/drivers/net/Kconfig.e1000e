@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# crates/drivers/net/Kconfig.e1000e — Intel e1000e
+
+config DRV_E1000E
+    # cargo-feature: e1000e
+    bool "Intel e1000e Ethernet (82574L, I217/I218/I219) over PCIe"
+    default n
+    depends on DRV_PCI
+    help
+      Kernel feature `e1000e` (crates/drivers/net/src/e1000e.rs). Binds by
+      PCI id through the hardware bus (crates/drivers/net/hwbus.ids) and
+      serves the NIC table of net_queue next to board Ethernet and
+      virtio-net. One RX and one TX ring (E1000E_RX_DESCS, E1000E_TX_DESCS)
+      in the kernel's own memory, 2 KiB buffers, the MAC read from RAL0/RAH0
+      as the controller's NVM load left it, link read from STATUS. Receive
+      interrupts come as one MSI where the machine routes it (riscv64 AIA
+      IMSIC, aarch64 GICv3 ITS, x86_64 local APIC) and are polled
+      otherwise. No offloads, no jumbo frames, one queue for every CPU.
+      Validated on the QEMU model only (`-device e1000e,netdev=...`, an
+      82574L); the I219 needs the PHY/ME bring-up of a real board, which is
+      not done. n: the driver is not compiled and the NIC table holds board
+      Ethernet and virtio-net only.

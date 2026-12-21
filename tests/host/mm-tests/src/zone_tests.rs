@@ -46,7 +46,7 @@ fn a_freed_page_table_frame_is_never_handed_out_as_a_general_page() {
     init();
     let free0 = pmm::free_pages();
     let pt = take(Zone::PageTable);
-    pmm::free_page(pt).expect("a zoned frame frees");
+    pmm::try_free_page(pt).expect("a zoned frame frees");
     assert_eq!(pmm::free_pages(), free0, "the frame is free, counted by its zone");
     let all = drain_general();
     assert!(!all.contains(&pt.as_usize()), "the freed page-table frame came back as a data page");
@@ -60,7 +60,7 @@ fn a_freed_zoned_frame_stays_tagged_and_on_its_zone_list() {
     let pt = take(Zone::PageTable);
     assert_eq!(pmm::frame_zone(pt.as_usize()), Some(Zone::PageTable));
     assert_eq!(pmm::zone_pages(Zone::PageTable), (0, 1));
-    pmm::free_page(pt).unwrap();
+    pmm::try_free_page(pt).unwrap();
     assert_eq!(pmm::frame_zone(pt.as_usize()), Some(Zone::PageTable), "the tag survives the free");
     assert_eq!(pmm::frame_state(pt.as_usize()), Some(F_CACHED), "free, in nobody's buddy list");
     assert_eq!(pmm::zone_pages(Zone::PageTable), (1, 1));
@@ -72,7 +72,7 @@ fn a_zone_takes_its_own_frame_back_zeroed() {
     init();
     let a = take(Zone::Ring);
     unsafe { core::ptr::write_bytes(a.as_usize() as *mut u8, 0xaa, PAGE_SIZE) };
-    pmm::free_page(a).unwrap();
+    pmm::try_free_page(a).unwrap();
     let b = take(Zone::Ring);
     assert_eq!(a, b, "the zone's own frame is what its next allocation gets");
     let page = unsafe { core::slice::from_raw_parts(b.as_usize() as *const u8, PAGE_SIZE) };
@@ -86,10 +86,10 @@ fn a_frame_never_moves_from_one_zone_to_another() {
     let _g = serial();
     init();
     let pt = take(Zone::PageTable);
-    pmm::free_page(pt).unwrap();
+    pmm::try_free_page(pt).unwrap();
     let ring = take(Zone::Ring);
     assert_ne!(ring, pt, "a ring got a freed page-table frame");
-    pmm::free_page(ring).unwrap();
+    pmm::try_free_page(ring).unwrap();
     assert_eq!(take(Zone::PageTable), pt);
     assert_eq!(take(Zone::Ring), ring);
 }
@@ -99,12 +99,12 @@ fn a_zone_serves_its_free_frame_while_the_general_pool_is_dry() {
     let _g = serial();
     init();
     let pt = take(Zone::PageTable);
-    pmm::free_page(pt).unwrap();
+    pmm::try_free_page(pt).unwrap();
     let all = drain_general();
     assert_eq!(pmm::alloc_page(), Err(KernelError::OutOfMemory));
     assert_eq!(pmm::alloc_page_zone(Zone::Ring), Err(KernelError::OutOfMemory), "no frame of its own, none in the buddy lists");
     assert_eq!(take(Zone::PageTable), pt);
-    for p in all { pmm::free_page(PhysAddr::new(p)).unwrap(); }
+    for p in all { pmm::try_free_page(PhysAddr::new(p)).unwrap(); }
 }
 
 #[test]
@@ -117,7 +117,7 @@ fn zone_exhaustion_is_a_refusal_and_frees_make_room() {
     assert_eq!(held.len(), free0);
     assert_eq!(pmm::zone_pages(Zone::PageTable), (0, free0), "a failed allocation grew nothing");
     assert_eq!(pmm::alloc_page_zone(Zone::PageTable), Err(KernelError::OutOfMemory));
-    for p in held.drain(..) { pmm::free_page(p).unwrap(); }
+    for p in held.drain(..) { pmm::try_free_page(p).unwrap(); }
     assert_eq!(pmm::zone_pages(Zone::PageTable), (free0, free0));
     assert_eq!(pmm::free_pages(), free0, "the zone's free frames are free, not leaked");
     assert_eq!(pmm::alloc_page(), Err(KernelError::OutOfMemory), "yet general allocation cannot take them");
@@ -129,8 +129,8 @@ fn a_zoned_frame_cannot_be_freed_twice() {
     let _g = serial();
     init();
     let a = take(Zone::PageTable);
-    pmm::free_page(a).unwrap();
-    assert_eq!(pmm::free_page(a), Err(KernelError::DoubleFree));
+    pmm::try_free_page(a).unwrap();
+    assert_eq!(pmm::try_free_page(a), Err(KernelError::DoubleFree));
     assert_eq!(pmm::zone_pages(Zone::PageTable), (1, 1));
 }
 
@@ -139,7 +139,7 @@ fn init_forgets_the_zones() {
     let _g = serial();
     init();
     let a = take(Zone::Ring);
-    pmm::free_page(a).unwrap();
+    pmm::try_free_page(a).unwrap();
     init();
     assert_eq!(pmm::zone_pages(Zone::Ring), (0, 0));
     assert_eq!(pmm::frame_zone(a.as_usize()), None);

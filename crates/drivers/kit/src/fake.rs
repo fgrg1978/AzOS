@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The host-test side of the kit: a register file, a port space and a clock a
-//! driver is run against, each logging what the driver did.
+//! Register file, port space, and clock a driver can run against on the host. Each logs what the driver did.
 
 use crate::{Mmio, PortIo, Ticks, Width};
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
-/// `impl Mmio` for a test's model of a controller whose registers are all 32
-/// bits: the model has `fn rd(&self, off: usize) -> u32` and
-/// `fn wr(&self, off: usize, val: u32)`, and any other width is a driver bug
-/// the test fails on.
+/// `Mmio` for a model whose registers are all 32-bit (`rd` and `wr` on `u32`). Any other width is a driver bug and fails the test.
 #[macro_export]
 macro_rules! model32 {
     ($t:ty) => {
@@ -30,18 +26,14 @@ macro_rules! model32 {
     };
 }
 
-/// One access a driver made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     Read { off: usize, width: u8, val: u64 },
     Write { off: usize, width: u8, val: u64 },
 }
 
-/// `N` bytes of registers that hold what is written to them, little-endian
-/// like every ISA of the tree. An access wider than a byte is that many bytes
-/// at consecutive offsets, so a driver that reads a register at the wrong
-/// width, offset or byte order sees it. `poke*` and `peek*` are the test's
-/// side: they do not log.
+/// `N` register bytes, little-endian, like every ISA in the tree. A wider access is consecutive bytes, so a wrong width, offset, or byte order shows up.
+/// `poke*` and `peek*` are the test's side. They are not logged.
 pub struct FakeMmio<const N: usize> {
     base: usize,
     bytes: [Cell<u8>; N],
@@ -53,7 +45,7 @@ impl<const N: usize> FakeMmio<N> {
         Self::at(0)
     }
 
-    /// The block as mapped at `base`.
+    /// Block mapped at `base`.
     pub fn at(base: usize) -> Self {
         FakeMmio { base, bytes: [const { Cell::new(0) }; N], log: RefCell::new(Vec::new()) }
     }
@@ -81,12 +73,12 @@ impl<const N: usize> FakeMmio<N> {
         self.get(off, 4) as u32
     }
 
-    /// Everything the driver did, in order, and forget it.
+    /// Accesses the driver made, in order. Clears the log.
     pub fn take_log(&self) -> Vec<Access> {
         core::mem::take(&mut *self.log.borrow_mut())
     }
 
-    /// The offsets and values the driver wrote, in order, and forget the log.
+    /// Offsets and values written, in order. Clears the log.
     pub fn take_writes(&self) -> Vec<(usize, u64)> {
         self.take_log()
             .into_iter()
@@ -126,16 +118,13 @@ impl<const N: usize> Mmio for FakeMmio<N> {
     }
 }
 
-/// A port space where each port holds the last byte written to it, unless the
-/// test queued bytes to read: a port with a queue answers from it (the last
-/// byte then repeats), which scripts a status port that changes.
+/// A port returns the last byte written, unless the test queued reads. Queued bytes come out in order, then the last one sticks, so a status port can move.
 pub struct FakePorts {
     held: RefCell<Vec<(u16, u8)>>,
     queued: RefCell<Vec<(u16, Vec<u8>)>>,
     log: RefCell<Vec<PortAccess>>,
 }
 
-/// One port access a driver made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PortAccess {
     In { port: u16, val: u8 },
@@ -147,7 +136,7 @@ impl FakePorts {
         FakePorts { held: RefCell::new(Vec::new()), queued: RefCell::new(Vec::new()), log: RefCell::new(Vec::new()) }
     }
 
-    /// The next reads of `port` give `bytes` in order, then the last one for good.
+    /// Next reads of `port` return `bytes` in order, then repeat the last byte.
     pub fn queue(&self, port: u16, bytes: &[u8]) {
         self.queued.borrow_mut().push((port, bytes.to_vec()));
     }
@@ -185,8 +174,7 @@ impl PortIo for FakePorts {
     }
 }
 
-/// A clock that has moved `step` ticks further each time it is read, so a
-/// bounded wait on the host ends after a known number of polls.
+/// Each read moves `step` ticks, so a bounded wait on the host ends after a known number of polls.
 pub struct FakeTicks {
     now: Cell<u64>,
     step: u64,
@@ -214,10 +202,8 @@ impl Ticks for FakeTicks {
     }
 }
 
-/// An interrupt the test delivers ([`FakeIrq::deliver`]), with the [`Irq`]
-/// contract: deliveries coalesce until the next wait reports them, one while
-/// masked is dropped, and a wait with none pending answers at once (the test
-/// has no time to wait out).
+/// Deliveries coalesce until the next `wait`. One raised while masked is dropped.
+/// With nothing pending, `wait` returns immediately. The test does not sit out a timeout.
 pub struct FakeIrq {
     pending: Cell<bool>,
     masked: Cell<bool>,
@@ -230,14 +216,13 @@ impl FakeIrq {
         FakeIrq { pending: Cell::new(false), masked: Cell::new(false), acks: Cell::new(0), held: Cell::new(false) }
     }
 
-    /// The device raises the interrupt.
     pub fn deliver(&self) {
         if !self.masked.get() {
             self.pending.set(true);
         }
     }
 
-    /// The next acks answer [`Ack::Held`] (a spent budget) or [`Ack::Live`].
+    /// Later acks return [`Ack::Held`] (budget spent) or [`Ack::Live`].
     pub fn hold(&self, held: bool) {
         self.held.set(held);
     }
@@ -274,15 +259,12 @@ impl crate::Irq for FakeIrq {
     }
 }
 
-/// One sync a driver made on a [`FakeDma`] buffer: which way, the buffer's
-/// bus address, the offset and the length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sync {
     ForDevice { bus: u64, off: usize, len: usize },
     ForCpu { bus: u64, off: usize, len: usize },
 }
 
-/// A buffer of a [`FakeDma`].
 #[derive(Clone, Copy, Debug)]
 pub struct FakeBuf {
     cpu: *mut u8,
@@ -292,7 +274,7 @@ pub struct FakeBuf {
 }
 
 impl FakeBuf {
-    /// No buffer: a driver's state before bring-up.
+    /// No buffer. A driver's state before bring-up.
     pub const IDLE: FakeBuf = FakeBuf { cpu: core::ptr::null_mut(), bus: 0, len: 0, log: core::ptr::null() };
 }
 
@@ -318,9 +300,7 @@ impl crate::DmaBuf for FakeBuf {
     }
 }
 
-/// Host memory as a device's DMA reach: buffers from the heap, bus addresses
-/// counted up from `bus_base` a page apart per buffer, every sync logged, and
-/// at most `cap` bytes out at a time.
+/// Heap buffers a device can DMA. Bus addresses count up from `bus_base`, a page apart. Every sync is logged. At most `cap` bytes are outstanding.
 pub struct FakeDma {
     bus_base: u64,
     next: Cell<u64>,
@@ -332,7 +312,7 @@ pub struct FakeDma {
 }
 
 impl FakeDma {
-    /// Leaked, so the buffers' views of the log stay valid for the test.
+    /// Leaked so each buffer's view of the log stays valid for the test.
     pub fn new(bus_base: u64, cap: usize, coherent: bool) -> &'static FakeDma {
         alloc::boxed::Box::leak(alloc::boxed::Box::new(FakeDma {
             bus_base,
@@ -349,7 +329,6 @@ impl FakeDma {
         core::mem::take(&mut *self.log.borrow_mut())
     }
 
-    /// The bus addresses of the buffers freed so far.
     pub fn freed(&self) -> Vec<u64> {
         self.freed.borrow().clone()
     }
@@ -383,8 +362,7 @@ impl crate::Dma for FakeDma {
     }
 }
 
-/// One function's 4 KiB configuration space, holding what is written to it;
-/// every write is logged as (offset, value).
+/// 4 KiB of config space for one function. Writes stick. Each one is logged as (offset, value).
 pub struct FakePci {
     dwords: [Cell<u32>; 1024],
     writes: RefCell<Vec<(u16, u32)>>,

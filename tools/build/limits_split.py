@@ -29,6 +29,7 @@ configuration, and refreshes a stale split before it fails the build.
 
 import os
 import re
+import shutil
 import sys
 import tempfile
 
@@ -48,11 +49,13 @@ SPLIT_SUFFIX = ".limits"
 # name patterns of a group) places a symbol no group crate reads, and breaks
 # a tie between two groups every reader reaches.
 FORCE = [("KHEAP_*", "core"), ("PRESET_*", "core")]
-GROUPS = [
+# The Kconfig files of a group are listed once per layout of the tree: BESIDE keeps each file next to the code that
+# reads it, CENTRAL keeps the subsystems' files under config/. layout_of picks the one a tree has.
+GROUPS_CENTRAL = [
     ("core", [], []),
     ("sys", [
         "config/subsys/Kconfig.topology", "config/subsys/Kconfig.ota", "config/subsys/Kconfig.packages",
-        "config/subsys/Kconfig.ports", "config/subsys/Kconfig.keystore", "config/subsys/Kconfig.secure-boot",
+        "third_party/ports/Kconfig", "kernel/src/boot/Kconfig.keystore", "kernel/src/boot/Kconfig.secure-boot",
         "config/subsys/Kconfig.netsvc", "config/subsys/Kconfig.rpc", "config/Kconfig.userspace",
     ], ["INFSRV_*", "SDK_*"]),
     ("netdev", [], ["E1000E_*", "IGC_*", "DWMAC_*", "NET_VIRTIO_*"]),
@@ -62,10 +65,54 @@ GROUPS = [
     ]),
     ("drivers", [
         "config/subsys/Kconfig.drivers", "config/subsys/Kconfig.usb", "config/subsys/Kconfig.display",
-        "config/subsys/Kconfig.console", "config/subsys/Kconfig.audio",
+        "config/subsys/Kconfig.console", "userspace/services/audiod/Kconfig.audio",
     ], ["USB_*"]),
     ("robot", ["config/subsys/Kconfig.robot", "config/subsys/Kconfig.estop"], []),
 ]
+GROUPS_BESIDE = [
+    ("core", [], []),
+    ("sys", [
+        "crates/core/topology/Kconfig.topology", "crates/core/ota/Kconfig.ota", "crates/core/pkg/Kconfig.packages",
+        "third_party/ports/Kconfig", "kernel/src/boot/Kconfig.keystore", "kernel/src/boot/Kconfig.secure-boot",
+        "kernel/src/tasks/Kconfig.ntp", "userspace/services/zenohd/Kconfig.zenoh", "userspace/services/ptpd/Kconfig.ptpd",
+        "userspace/services/mcpd/Kconfig.mcp", "userspace/services/sshd/Kconfig.sshd",
+        "userspace/services/rpcsrv/Kconfig.rpc", "config/Kconfig.userspace",
+    ], ["INFSRV_*", "SDK_*"]),
+    ("netdev", [], ["E1000E_*", "IGC_*", "DWMAC_*", "NET_VIRTIO_*"]),
+    ("net", ["crates/net/stack/Kconfig.net"], []),
+    ("storage", ["crates/fs/Kconfig.fs", "crates/drivers/block/Kconfig.storage"], [
+        "VFS_*", "FAT32_*", "FAT_*", "TMPFS_*", "VIRTIO_BLK_*", "NVME_*", "AHCI_*",
+    ]),
+    ("drivers", [
+        "crates/drivers/net/Kconfig.nic", "kernel/src/boot/Kconfig.proxy", "crates/drivers/hwbus/Kconfig.hwbus",
+        "crates/drivers/wdt/Kconfig.wdt-jh7110", "crates/drivers/console/Kconfig.uart",
+        "crates/drivers/pci/Kconfig.pci", "crates/drivers/block/Kconfig.nvme-ahci",
+        "crates/drivers/net/Kconfig.e1000e", "crates/drivers/wdt/Kconfig.wdt", "crates/drivers/net/Kconfig.igc",
+        "crates/drivers/virtio/Kconfig.virtio-input-snd", "crates/drivers/input/Kconfig.ps2",
+        "crates/drivers/rtc/Kconfig.rtc", "crates/drivers/bus/Kconfig.spi", "crates/drivers/bus/Kconfig.can",
+        "config/subsys/Kconfig.drivers", "crates/core/devhost/Kconfig.wakelocks",
+        "crates/drivers/sensor/Kconfig.ads1115", "crates/core/devhost/Kconfig.frame",
+        "kernel/src/tasks/Kconfig.camera", "crates/drivers/gpio/Kconfig.gpio", "crates/drivers/base/Kconfig.sensor",
+        "crates/domains/robot/Kconfig.sensors", "crates/drivers/bus/Kconfig.i2c",
+        "crates/drivers/iommu/Kconfig.dma-iommu", "crates/drivers/usb/Kconfig.usb",
+        "userspace/services/compositor/Kconfig.display",
+        "crates/drivers/console/Kconfig.console", "userspace/services/audiod/Kconfig.audio",
+    ], ["USB_*"]),
+    ("robot", ["crates/domains/robot/Kconfig.robot", "crates/domains/robot/Kconfig.estop"], []),
+]
+GROUPS_BY_LAYOUT = {"beside": GROUPS_BESIDE, "central": GROUPS_CENTRAL}
+
+
+def layout_of(root, by_layout=None):
+    """The layout of GROUPS the tree at root has: the one that lists the fewest Kconfig files the tree lacks (the first of
+    GROUPS_BY_LAYOUT on a tie), so a tree of either layout is read by its own list and a stale entry still shows."""
+    by_layout = by_layout if by_layout is not None else GROUPS_BY_LAYOUT
+    lacking = {name: sum(1 for _, files, _ in groups for f in files if not os.path.isfile(os.path.join(root, f)))
+               for name, groups in by_layout.items()}
+    return min(lacking, key=lacking.get)
+
+
+GROUPS = GROUPS_BY_LAYOUT[layout_of(ROOT)]
 # crates/core/azos-config `byte_expanded_key`: derived const -> source symbol.
 DERIVED = {
     "KERNEL_HEAP_SIZE_BYTES": "KERNEL_HEAP_SIZE",
@@ -483,14 +530,41 @@ def self_test():
     check("LINK_PROVISIONING_ENFORCED" in hb, "a Robot-only switch is filled in a Generic .config")
     check("CONTROL_TXN_TICKS" not in hb, "a top-level switch is always written")
 
-    decl = {"TCP_BUF_SIZE": "config/subsys/Kconfig.net", "NET_MAX_INTERFACES": "config/subsys/Kconfig.net",
-            "MAX_TASKS": "config/limits/Kconfig.limits", "NVME_QUEUES": "config/limits/Kconfig.limits",
-            "USB_ROWS": "config/subsys/Kconfig.usb", "NEW_FS_CAPS": "config/subsys/Kconfig.fs",
-            "KHEAP_X": "config/limits/Kconfig.limits"}
-    check(default_group("TCP_BUF_SIZE", decl) == "net", "an unread symbol takes its file's group")
-    check(default_group("NVME_QUEUES", decl) == "storage", "a name pattern places an unread limit")
-    check(default_group("MAX_TASKS", decl) == "core", "the rest is core")
-    check(default_group("UNDECLARED", decl) == "core", "an undeclared key is core")
+    saved = GROUPS
+    for layout, groups in GROUPS_BY_LAYOUT.items():
+        globals()["GROUPS"] = groups
+
+        def kfile(group):
+            return next(f for g, files, _ in groups if g == group for f in files)
+        decl = {"TCP_BUF_SIZE": kfile("net"), "NET_MAX_INTERFACES": kfile("net"),
+                "MAX_TASKS": "config/limits/Kconfig.limits", "NVME_QUEUES": "config/limits/Kconfig.limits",
+                "USB_ROWS": kfile("drivers"), "NEW_FS_CAPS": kfile("storage"),
+                "KHEAP_X": "config/limits/Kconfig.limits"}
+        check(default_group("TCP_BUF_SIZE", decl) == "net", "an unread symbol takes its file's group (%s)" % layout)
+        check(default_group("NEW_FS_CAPS", decl) == "storage", "an unread symbol of a file listed in two groups' tables (%s)" % layout)
+        check(default_group("NVME_QUEUES", decl) == "storage", "a name pattern places an unread limit (%s)" % layout)
+        check(default_group("MAX_TASKS", decl) == "core", "the rest is core (%s)" % layout)
+        check(default_group("UNDECLARED", decl) == "core", "an undeclared key is core (%s)" % layout)
+    globals()["GROUPS"] = saved
+    check([(g, p) for g, _, p in GROUPS_BESIDE] == [(g, p) for g, _, p in GROUPS_CENTRAL],
+          "both layouts name the same groups with the same patterns")
+    layout_tree = tempfile.mkdtemp(prefix="limits-layout-")
+    try:
+        tables = {"beside": [("g", ["a/Kconfig.x", "b/Kconfig.y"], [])], "central": [("g", ["Kconfig.x", "Kconfig.y"], [])]}
+        check(layout_of(layout_tree, tables) == "beside", "a tree with neither layout's files takes the first layout")
+        for rel in ("Kconfig.x", "Kconfig.y"):
+            open(os.path.join(layout_tree, rel), "w").close()
+        check(layout_of(layout_tree, tables) == "central", "a tree of the central layout is read by its list")
+        for rel in ("a/Kconfig.x", "b/Kconfig.y"):
+            os.makedirs(os.path.join(layout_tree, os.path.dirname(rel)))
+            open(os.path.join(layout_tree, rel), "w").close()
+        check(layout_of(layout_tree, tables) == "beside", "a tree with both layouts' files takes the first")
+        os.remove(os.path.join(layout_tree, "b/Kconfig.y"))
+        for rel in ("Kconfig.x", "Kconfig.y"):
+            os.remove(os.path.join(layout_tree, rel))
+        check(layout_of(layout_tree, tables) == "beside", "a tree of the beside layout minus one file is read by its list")
+    finally:
+        shutil.rmtree(layout_tree, ignore_errors=True)
     reach = {"azos_limits_core": {"core"}, "azos_limits_net": {"core", "net"},
              "azos_limits_sys": {"core", "sys"}, "azos_limits_storage": {"core", "storage"},
              "azos_limits_drivers": {"core", "drivers"},

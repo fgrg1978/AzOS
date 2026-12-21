@@ -1,20 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Generation-checked TCP handles and the ephemeral port allocator.
-//!
-//! **The ABA.** Kernel tasks and the socket table held a bare slot index and
-//! closed it after a wait. A peer's RST frees the slot under its holder, the
-//! next connect takes the same slot, and the old holder's `close` then closes
-//! the NEW connection: vsbench's TCP lane was cut 3/3 that way when the companion
-//! link's connect was refused. A [`tcp::TcpHandle`] carries the generation its
-//! slot had when it was issued, and every operation through a stale handle is
-//! a no-op.
-//!
-//! **The port.** `NODE_CONNECT` chose `0xC000 + fd` as the local port, so a
-//! second connect on the same fd named the previous connection's 4-tuple,
-//! which the peer may still hold in TIME-WAIT and refuse. Local port 0 now
-//! asks the stack for a free port from the ephemeral range.
-//!
+//! Stale [`tcp::TcpHandle`] ops are no-ops, so close cannot hit a reissued slot.
+//! Port 0 is an ephemeral port, not `0xC000 + fd`, so a redial avoids a TIME-WAIT 4-tuple.
 //! Canaries (three buckets): `--cfg 'feature="tcp-handle-gen-canary"'` turns
 //! the stale-handle tests red, `--cfg 'feature="tcp-ephemeral-port-canary"'`
 //! the port tests; a bare slot index passed to `TcpHandle`'s API, or a raw
@@ -70,8 +57,6 @@ fn a_stale_handle_closes_nothing_after_its_slot_is_reissued() {
     b.close();
 }
 
-/// The same hole one layer up: the socket table held the slot, so closing
-/// the old fd closed whatever connection held the slot by then.
 #[test]
 fn closing_an_fd_whose_slot_was_reissued_leaves_the_new_owner_alone() {
     let _g = begin();
@@ -118,7 +103,6 @@ fn two_consecutive_connects_get_different_ephemeral_ports() {
          hold (the old 0xC000 + fd behaviour)");
 }
 
-/// The same through the socket layer, on one fd reused for a second connect.
 #[test]
 fn a_reused_fd_connects_from_a_new_port() {
     let _g = begin();
@@ -136,9 +120,8 @@ fn a_reused_fd_connects_from_a_new_port() {
     assert_ne!(p1, p2, "the reused fd dialled from its previous local port {p1}");
 }
 
-/// A port whose connection sits in TIME-WAIT, to the same peer, is never
-/// handed out again until that connection is gone -- across a whole lap of
-/// the range, so the cursor certainly passes it.
+/// Not handed out again to the same peer until that connection is gone, across
+/// a whole lap of the range so the cursor passes it.
 #[test]
 fn a_port_held_in_time_wait_is_skipped() {
     let _g = begin();
@@ -149,7 +132,6 @@ fn a_port_held_in_time_wait_is_skipped() {
     deliver(&segment(PEER_PORT, p, peer_isn, isn.wrapping_add(1), SYN | ACK, 4096, &[]));
     assert!(a.state() == tcp::TcpState::Established, "precondition: established");
     a.close(); // our FIN: FinWait1
-    // The peer acknowledges our FIN and sends its own: TimeWait.
     deliver(&segment(PEER_PORT, p, peer_isn.wrapping_add(1), isn.wrapping_add(2),
                      FIN | ACK, 4096, &[]));
     assert!(a.state() == tcp::TcpState::TimeWait,
@@ -167,10 +149,6 @@ fn a_port_held_in_time_wait_is_skipped() {
     assert!(a.state() == tcp::TcpState::TimeWait, "the TIME-WAIT connection was left alone");
 }
 
-/// A second listener on a port another holds is refused: it would never see a
-/// connection, and `NODE_LISTEN` answers `AddrInUse` through it (std's
-/// `TcpListener::bind` of a taken port). Another port and the other IP family
-/// are not taken, and the port is free again once its listener is closed.
 /// Canary `listen-dup-canary` (gate row): the second listener is taken.
 #[test]
 fn a_second_listener_on_a_taken_port_is_refused() {

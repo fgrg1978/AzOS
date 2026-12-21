@@ -222,6 +222,11 @@ def isa_features(cfg: dict[str, str], user: bool) -> list[str]:
     return _dedup(feats)
 
 
+# Ring-3 images carry no panic source locations: every checked operation
+# (bounds, overflow, unwrap) otherwise adds a file, line and column record.
+USER_LOCATION_DETAIL = ["-Z", "location-detail=none"]
+
+
 def baseline_rustflags(cfg: dict[str, str], user: bool = False, skip_base: bool = False) -> str:
     """The baseline codegen flags: `-C target-cpu=...` for x86_64's level,
     `-C target-feature=+a,+b` for the others (empty for an Armv8.0 kernel
@@ -233,6 +238,8 @@ def baseline_rustflags(cfg: dict[str, str], user: bool = False, skip_base: bool 
     extra = cfi_rustflags(cfg, user) + ([] if user else livepatch_rustflags(cfg) + x86_mitigation_rustflags(cfg)
                                   + kaslr_rustflags(cfg) + kasan_rustflags(cfg)
                                   + x86_soft_crypto_rustflags(cfg))
+    if user:
+        extra += USER_LOCATION_DETAIL
     if cfg.get("CONFIG_PROFILER") == "y" and "force-frame-pointers=yes" not in extra:
         # The profiler walks frame-pointer chains, kernel and user.
         extra += ["-C", "force-frame-pointers=yes"]
@@ -255,7 +262,7 @@ def x86_soft_crypto_rustflags(cfg: dict[str, str]) -> list[str]:
 
 
 def kasan_rustflags(cfg: dict[str, str]) -> list[str]:
-    """The kernel address sanitizer (config/kernel/Kconfig.mm, KASAN), kernel
+    """The kernel address sanitizer (crates/core/mm/Kconfig.mm, KASAN), kernel
     only: call-form instrumentation (threshold 0) of every load and store, no
     stack or global redzones (the shadow is the heap's). Off: no flag."""
     if cfg.get("CONFIG_KASAN") != "y":
@@ -375,7 +382,7 @@ def kaslr_rustflags(cfg: dict[str, str]) -> list[str]:
 
 
 def livepatch_rustflags(cfg: dict[str, str]) -> list[str]:
-    """The live-update build hooks (config/kernel/Kconfig.livepatch, "Live-update
+    """The live-update build hooks (kernel/src/boot/Kconfig.livepatch, "Live-update
     build hooks"), kernel only: LIVEPATCH_ENTRY_NOPS > 0 is
     `-Z patchable-function-entry=N,0`, LIVEPATCH_FP is
     `-C force-frame-pointers=yes`, and LIVEPATCH_POOL_KIB > 0 reaches the
@@ -588,7 +595,8 @@ KERNEL_CARGO_TOML = os.path.join(REPO_ROOT, "kernel", "Cargo.toml")
 
 def cargo_features(cargo_toml: str) -> dict[str, list[str]]:
     """name -> list of entries, for the `[features]` table of a Cargo.toml."""
-    text = open(cargo_toml, encoding="utf-8").read()
+    with open(cargo_toml, encoding="utf-8") as f:
+        text = f.read()
     sec = re.search(r"^\[features\]\s*$(.*?)(?=^\[|\Z)", text, re.M | re.S)
     out = {}
     for m in re.finditer(r"^([A-Za-z0-9_-]+)\s*=\s*\[(.*?)\]", sec.group(1), re.M | re.S):
@@ -842,7 +850,8 @@ def enabled_features(cfg: dict[str, str]) -> list[str]:
 SDK_ENV_SYMBOLS = (
     "USER_ALLOC_QUARANTINE_KB", "USER_ALLOC_QUARANTINE_SLOTS", "USER_ALLOC_BLOCK_KB",
     "USER_ALLOC_MAX_MAPS", "USER_ALLOC_RANDOMIZE", "USER_ALLOC_SEED_REQUIRED",
-    "USER_ALLOC_POISON_FREED", "USER_ALLOC_GUARD_PAGES", "SDK_THREAD_STACK_KB",
+    "USER_ALLOC_POISON_FREED", "SDK_THREAD_STACK_KB",
+    "ENTROPY_UNSEEDED_FAIL_CLOSED", "ENTROPY_UNSEEDED_WAIT_MS",
 )
 
 

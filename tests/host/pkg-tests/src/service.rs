@@ -22,6 +22,8 @@ pub struct MemVol {
     pub fail_append: bool,
     pub fail_write: bool,
     pub clock: u64,
+    /// The wall clock in UTC seconds.
+    pub wall: u32,
     /// The active and last confirmed slot the OTA endpoint reports; `None` is
     /// an installer whose row grants no OTA endpoint.
     pub slots: Option<(u8, u8)>,
@@ -217,6 +219,9 @@ impl<'a> Volume for Shared<'a> {
         let mut v = self.0.borrow_mut();
         v.clock += 1;
         v.clock
+    }
+    fn wall_secs(&mut self) -> u32 {
+        self.0.borrow().wall
     }
 }
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-"""Git merge driver for the row-keyed tables: tools/gate/gate_rows.tsv and
-tools/lint/compile_time_hooks.tsv.
+"""Git merge driver for the row-keyed tables: tools/gate/rows/*.tsv and
+tools/lint/areas/*/compile_time_hooks.tsv.
 
 Both are a header plus one line per row, the row's key in the first
 tab-separated column. Two branches that add different rows touch the same
@@ -13,7 +13,7 @@ driver merges by key:
   * a row added or changed the same way on both sides is taken once;
   * a row dropped on one side and untouched on the other is dropped;
   * a row changed differently on both sides, or changed on one side and
-    dropped on the other, is a real conflict (with --deps-union, gate_rows.tsv:
+    dropped on the other, is a real conflict (with --deps-union on a gate manifest:
     two sides that kept the same tier and changed only the deps, which are
     globs, merge as a set: both sides' additions, minus what either side
     dropped; only a tier changed to two different values conflicts): the file is left with git's own
@@ -27,7 +27,7 @@ conflict, never lost).
 A union driver (`merge=union`) would bring a dropped row back; this one does
 not, and a duplicate key still fails `gate_rows.py --check`.
 
-For gate_rows.tsv the order is the gate's, which the driver cannot know: it runs
+For a gate manifest the order is the gate's, which the driver cannot know: it runs
 while git is still merging, before tools/gate/ci_check.sh of the result is in the
 tree. Run `merge_gate_rows.py --regen` after the merge (it is `gate_rows.py --write`).
 

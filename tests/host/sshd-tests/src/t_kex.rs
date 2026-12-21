@@ -83,7 +83,7 @@ fn sample_exchange() -> ([u8; 32], Vec<u8>, Vec<u8>, Vec<u8>, [u8; 32], [u8; 32]
 fn exchange_hash_is_the_rfc8731_hash() {
     let (k, i_c, i_s, blob, q_c, q_s) = sample_exchange();
     let want = exchange_hash_ref(&k, &i_c, &i_s, &blob, &q_c, &q_s);
-    let got = crate::kex::exchange_hash(
+    let got = crate::kex::exchange_hash(&exchange_input(
         &Exchange {
             client_version: CLIENT_VERSION,
             server_version: VERSION,
@@ -94,7 +94,7 @@ fn exchange_hash_is_the_rfc8731_hash() {
             server_public: &q_s,
         },
         &k,
-    );
+    ));
     assert_eq!(got, want);
 }
 
@@ -110,7 +110,7 @@ fn the_shared_secret_is_an_mpint_of_the_bytes_as_they_are() {
         let mut k = [0x11u8; 32];
         k[0] = first[0];
         k[1] = first[1];
-        let got = crate::kex::exchange_hash(
+        let got = crate::kex::exchange_hash(&exchange_input(
             &Exchange {
                 client_version: CLIENT_VERSION,
                 server_version: VERSION,
@@ -121,7 +121,7 @@ fn the_shared_secret_is_an_mpint_of_the_bytes_as_they_are() {
                 server_public: &q_s,
             },
             &k,
-        );
+        ));
         assert_eq!(got, exchange_hash_ref(&k, &i_c, &i_s, &blob, &q_c, &q_s), "secret starting {first:02x?}");
     }
 }

@@ -1,115 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `metrics/` subtree of the introspection tree (Kconfig INSPECT): the
-//! counters and gauges the kernel already keeps, as read-only nodes.
+//! Counters and gauges the kernel already keeps, sampled once per `inspect` refresh.
+//! Nothing runs per event. A source that is not compiled in has no node.
 //!
-//! ```text
-//! metrics/trace/cpuN/{records, drops}                  (KTRACE)
-//! metrics/sched/{switches_voluntary, switches_preempted, migrations}
-//! metrics/energy/gov/{evals, changes, schedutil, deadline_floor, safety_floor}   (energy)
-//! metrics/energy/idle/{by_slack, by_history, intercepts, i3_violations, picks/sN}
-//! metrics/energy/domains/dN/opp
-//! metrics/net/{packet/{delivered, dropped}, rx_drops/{..}, arp_txq/{..}, ethN/{mtu, attached, configured}}
-//! metrics/memory/{zones/{pagetable,ring}_{free,total}, zpool/{..}}
-//! metrics/decisions/{recorded, deny_dropped, lost, unknown_rule, by_rule/<rule name>}   (admin region only)
-//! metrics/syscalls/{unshown, dN/{domain, none, authority, block_wake}}
-//! metrics/storage/{written_bytes, unowned_bytes, unshown, dN/{domain, written_bytes}}
-//! metrics/sync/<site>/{expired, lost}                  (bounded sleeps, `azos_sync::waitstat`)
-//! metrics/wake/{total, offered, now_us, unshown, sources, dN/{domain, wakes, per_s}, rN}   (WAKE_RING_ENTRIES)
-//! ```
+//! A counter never decreases. A 32-bit source is widened ([`Widen`]), so a wrap is not a drop.
+//! [`SwitchTally`] adds each task's growth since the last refresh. A task that exits between
+//! refreshes loses its last stretch, so the total is a lower bound. [`RuleTally`] walks records
+//! written since the last walk; one the ring overwrote before the walk is `decisions/lost`.
 //!
-//! # Rate
+//! `syscalls/dN` is a gauge of one Domain: counts restart when it ends, then the group shows the
+//! next (`domain` is the key, low 16 bits the table slot). Domains past the groups are `unshown`.
+//! Nothing is bound when `DOMAIN_ENTRY_COUNTERS` is off. `storage/dN` is that shape for completed
+//! block-write bytes (`written_bytes` the device total). `unowned_bytes` is the kernel's writes
+//! and those of Domains that ended, so both stay meaningful after a Domain ends.
+//! `sync/<site>/{expired,lost}` is bounded sleeps that hit the deadline, and of those the ones
+//! whose condition was already true: a lost wake. A boot with every `lost` at 0 refutes one.
 //!
-//! Nothing here runs per event. The values are read from the counters the
-//! subsystems keep anyway, once per refresh of the `inspect` task
-//! (INSPECT_REFRESH_MS), by [`refresh`]; no source gets a hook, and a source
-//! that is not compiled in (ktrace, energy, the compressed pool) has no node.
+//! `wake/` is every wake of a blocked task. `total` counts them all. `offered` counts the ones
+//! the ring was offered, including a sample of task wakes (`WAKE_RING_SAMPLE_LOG2`); a wake that
+//! found its slot taken is offered and not logged. `rN` is the N-th newest still in the ring
+//! (`r0` the newest): `[seq, at_us, src, line, domain, cpu, from_cpu]`. An empty slot, or one
+//! the ring was lapping, is zeros. `now_us` is the clock at the write, so age is `now_us - at_us`.
+//! `per_s` is the rate over the last refresh. The wake counts are exact; the ring is the last wakes.
 //!
-//! # What is a counter
-//!
-//! A counter node never decreases. Where the source cannot promise that, this
-//! file does:
-//!
-//! * a 32-bit source is widened ([`Widen`]), so a wrap is not a drop;
-//! * the scheduler keeps switch counts per task, and a slot's counts leave
-//!   with its task; [`SwitchTally`] adds each task's growth since the last
-//!   refresh instead of summing the live ones (a task that ran and exited
-//!   between two refreshes loses its last stretch: the count is a lower
-//!   bound, and says so);
-//! * the decision recorder keeps a ring and no per-rule count; [`RuleTally`]
-//!   walks the records written since the previous refresh. A record the ring
-//!   overwrote before the walk got to it is counted in `decisions/lost`,
-//!   never silently dropped.
-//!
-//! The exception is `syscalls/dN`: each is a **group** that shows one Domain
-//! (`domain`: its key, whose low 16 bits are its table slot) and the kernel
-//! entries it has made, by foundational case (`none`: a number with no case, a
-//! Linux task's; `authority`; `block_wake`). It is a gauge of that Domain, not
-//! of the group: the entries start again from zero when the Domain ends, and
-//! the group then shows the next one that enters the kernel (`domain` says which
-//! it is). A Domain is bound to a group the first time a refresh finds it with
-//! entries and keeps it until it ends; the Domains past the groups are counted
-//! in `unshown`. Entries per operation of a service is the measure of the
-//! principle that a syscall is for changing authority or for sleeping (a service
-//! that does one thing per ring entry has a ratio near zero). With Kconfig
-//! `DOMAIN_ENTRY_COUNTERS` off nothing is counted and no group is ever bound.
-//!
-//! `storage/` is the write ledger (`azos_sched::domain::add_written`): the bytes
-//! of block writes the device completed (a failed write, a flush and a discard
-//! count nothing). `written_bytes` is the device total, a counter;
-//! `unowned_bytes` the part of it that belongs to no live Domain (the kernel's
-//! own writes and those of Domains that ended), a counter as well, so the two
-//! stay meaningful when a Domain ends; the part of the live Domains is their
-//! difference. `dN` are groups exactly as under `syscalls`, bound to the Domains
-//! that have written, with the same gauge semantics and their own `unshown`.
-//! This is the per-owner flash write volume that the energy accounting prices.
-//!
-//! `sync/` is the lost-wake evidence of the kernel's bounded sleeps
-//! (`azos_sync::waitstat`, Kconfig `WAIT_SLICE_US`): per site that sleeps on a
-//! deadline, the sleeps that ended at their deadline with no wake (`expired`)
-//! and, of those, the ones whose condition had already become true (`lost`:
-//! the event happened and its wake did not come within a slice). Both are
-//! counters. A board boot that ends with every `lost` at 0 refutes a lost wake
-//! at those sites; a nonzero one names the site.
-//!
-//! `wake/` is the wake attribution (`azos_sched::wake_log`, Kconfig
-//! `WAKE_RING_ENTRIES`): every wake of a blocked task, with its source.
-//! `total` counts them all (a counter: the Domains', the kernel tasks' and those
-//! of the Domains that ended) and `offered` the ones the ring was offered (a
-//! counter: the machine's own wakes, and a sample of the wakes tasks make,
-//! `WAKE_RING_SAMPLE_LOG2`; a wake that found its slot taken by another is
-//! offered and not logged, so the entries' numbers have a gap there). `rN` is
-//! the N-th newest wake still in the ring (`r0` the newest), one histogram node
-//! of [`WAKE_COLS`] numbers `[seq, at_us, src, line, domain, cpu, from_cpu]`:
-//! its number, the clock in microseconds, the source (an index into `sources`,
-//! the names separated by spaces), the interrupt line (for an `irq` wake, else
-//! 0), the key of the Domain of the task woken (0: a kernel task; the same key
-//! as a `dN/domain`), the CPU it was queued on and the CPU that woke it. A slot
-//! that holds no wake yet, or one the ring was lapping while it was read, is
-//! all zeros. `now_us` is the clock when the values were written, so an age is
-//! `now_us - at_us`. `dN` are groups exactly as under `syscalls`, bound to the
-//! Domains that have been woken (the gauge of that Domain: `wakes` of its tasks
-//! since it began, `per_s` the rate over the last refresh), with their own
-//! `unshown`. The wake counts are exact; the ring is the last wakes only.
-//!
-//! **No task ID is in the public region.** The region is one set of words every
-//! task that holds `inspect.public` maps; it cannot show a reader its own
-//! Domain's TIDs and hide the others', so it shows none: not the task woken,
-//! not the waker. They are in the admin region, behind the task view
-//! ([`build_admin_wake`]): `wake/{now_us, rN}` with `rN` of [`WAKE_ADMIN_COLS`]
-//! numbers, the public row's seven and then `[tid, waker]`: the task woken and
-//! the task that woke it (0 when the source names none: a deadline, a line, an
-//! interrupt handler, the reaper). A slot the ring has no entry for is zeros,
-//! as in the public region. [`public_wake_row`] and [`admin_wake_row`] are the
-//! only places a row is made.
-//!
-//! A migration is the `WakePlacement` decision (the scheduler records only a
-//! wake that moved a task to another CPU), so `sched/migrations` is that
-//! rule's count, and is 0 in a build without the recorder.
-//!
-//! The first half of this file is plain Rust over `azos_inspect` and is
-//! compiled by the host tests (`tests/host/inspect-tests/src/metrics.rs`);
-//! the half that reads the kernel exists only on the kernel's target.
+//! No task id is in the public region: every holder of `inspect.public` would see it. The admin
+//! row ([`admin_wake_row`]) adds `[tid, waker]` (waker 0 when the source names none).
+//! `sched/migrations` is the `WakePlacement` count, and 0 without the recorder.
 
 use azos_inspect::{Builder, Error, NodeId, Writer};
 
@@ -124,8 +40,7 @@ pub(crate) const IDLE_STATES: usize = 4;
 pub(crate) const ENERGY_DOMAINS: usize = 4;
 /// Sites of bounded sleeps the sync directory can name.
 pub(crate) const SITES_MAX: usize = 16;
-/// Slots of the wake ring the tree can publish (Kconfig `WAKE_RING_ENTRIES` is
-/// at most this), and the numbers of one (module doc).
+/// Wake-ring slots the tree can publish. `WAKE_RING_ENTRIES` is at most this.
 pub(crate) const WAKE_MAX: usize = 64;
 pub(crate) const WAKE_COLS: usize = 7;
 /// The numbers of one entry in the admin region: [`WAKE_COLS`] and the TIDs.
@@ -149,7 +64,7 @@ const ENTRY_NAMES: [&str; 3] = ["none", "authority", "block_wake"];
 pub(crate) const DOMAIN_GROUPS: usize = 4;
 /// A group's published numbers: the Domain's key, then its entries.
 const GROUP_COLS: usize = 1 + ENTRY_NAMES.len();
-/// The counters a Domain keeps for `storage/dN`.
+/// Deadline hits (`expired`) and, of those, wakes that missed the slice (`lost`).
 const SYNC_NAMES: [&str; 2] = ["expired", "lost"];
 const STORAGE_NAMES: [&str; 1] = ["written_bytes"];
 const STORAGE_COLS: usize = 1 + STORAGE_NAMES.len();
@@ -163,25 +78,23 @@ pub(crate) struct Shape {
     pub energy: bool,
     pub ifaces: usize,
     pub zpool: bool,
-    /// How many decision rules there are, and their names by rule number.
+    /// Decision rules in this build. Names are `rule_name`.
     pub rules: usize,
     pub rule_name: fn(usize) -> &'static str,
-    /// How many sites of bounded sleeps there are, and their names by site number.
+    /// Bounded-sleep sites in this build. Names are `site_name`.
     pub sites: usize,
     pub site_name: fn(usize) -> &'static str,
-    /// Slots of the wake ring to publish (0: no `wake/`), and the sources a wake
-    /// can have with their names by number.
+    /// Wake-ring slots to publish (0: no `wake/`). Sources are `wake_source_name`.
     pub wake: usize,
     pub wake_sources: usize,
     pub wake_source_name: fn(usize) -> &'static str,
-    /// The tree carries `metrics/decisions`: every Domain's decisions counted,
-    /// so the kernel builds it in the admin region ([`DecisionIds`]) and never
-    /// in the public one ([`PUBLIC_DECISIONS`]).
+    /// `metrics/decisions` counts every Domain, so it is admin-only
+    /// ([`DecisionIds`]), unless [`PUBLIC_DECISIONS`].
     pub decisions: bool,
 }
 
-/// Does the public tree carry `metrics/decisions`? Never: its counts are every
-/// Domain's activity (canary `decision-metrics-public-canary`: it does).
+/// Public `metrics/decisions`? Never: those counts are every Domain.
+/// Canary `decision-metrics-public-canary`: it does.
 pub(crate) const PUBLIC_DECISIONS: bool = cfg!(feature = "decision-metrics-public-canary");
 
 /// Everything one refresh publishes. Counters first, then gauges.
@@ -212,17 +125,14 @@ pub(crate) struct Snapshot {
     /// Per group: `[domain key, entries by case]`.
     pub groups: [[u64; GROUP_COLS]; DOMAIN_GROUPS],
     pub unshown: u64,
-    /// The write ledger: device total, the part owned by no live Domain, and
-    /// per group `[domain key, bytes written]`.
+    /// Completed block-write bytes. `written_unowned` is the part with no live Domain.
     pub written: u64,
     pub written_unowned: u64,
     pub storage_groups: [[u64; STORAGE_COLS]; DOMAIN_GROUPS],
     pub storage_unshown: u64,
     /// Per site: `[expired, lost]`.
     pub waits: [[u64; SYNC_NAMES.len()]; SITES_MAX],
-    /// The wake attribution: wakes since boot, the clock (microseconds), the
-    /// newest wakes (rows of [`WAKE_COLS`], newest first), and per group
-    /// `[domain key, wakes]` with the rate of each.
+    /// Wakes since boot. `wake_rows` is newest first.
     pub wake_total: u64,
     pub wake_offered: u64,
     pub wake_now_us: u64,
@@ -301,18 +211,16 @@ impl core::ops::Deref for Num {
     }
 }
 
-/// One logged wake as the ring has it, with what only the admin region may
-/// show told apart from what the public one may.
+/// One logged wake. Task ids stay out of the public row.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct WakeEntry {
     pub seq: u64,
     pub at_us: u64,
     /// The source: an index into `wake/sources`.
     pub src: u8,
-    /// The interrupt line of an `irq` wake, else 0: a number of the hardware.
+    /// Interrupt line of an `irq` wake, else 0.
     pub line: u32,
-    /// The task woken, and the task that woke it (0: the source names none).
-    /// Task IDs: they are not in a public row.
+    /// Task woken. `waker` is 0 when the source names nobody. Neither id is public.
     pub tid: u32,
     pub waker: u32,
     /// The Domain key of the task woken (0: a kernel task).
@@ -330,15 +238,13 @@ pub(crate) fn public_wake_row(e: &WakeEntry) -> [u64; WAKE_COLS] {
     [e.seq, e.at_us, u64::from(e.src), line, u64::from(e.domain), u64::from(e.cpu), u64::from(e.from_cpu)]
 }
 
-/// The row of `wake/rN` in the admin region: the public row, then the TID of the
-/// task woken and the waker's.
+/// Public columns, then `[tid, waker]`. The line column is the hardware line.
 pub(crate) fn admin_wake_row(e: &WakeEntry) -> [u64; WAKE_ADMIN_COLS] {
     let p = public_wake_row(e);
     [p[0], p[1], p[2], u64::from(e.line), p[4], p[5], p[6], u64::from(e.tid), u64::from(e.waker)]
 }
 
-/// The admin tree's wake log: its nodes, built once ([`build_admin_wake`]),
-/// written at every refresh ([`AdminWake::publish`]).
+/// Admin wake-log nodes, built once and written every refresh.
 #[derive(Clone, Copy)]
 pub(crate) struct AdminWake {
     now_us: NodeId,
@@ -350,9 +256,8 @@ impl AdminWake {
     /// No wake log (the ring is off).
     pub(crate) const NONE: AdminWake = AdminWake { now_us: NodeId::ROOT, rows: [NodeId::ROOT; WAKE_MAX], n: 0 };
 
-    /// Write the clock and `rows` (newest first) into the slots, zeros past
-    /// the last: a reader stops at the first slot with no time. The values
-    /// not published.
+    /// Write `now_us` and `rows` (newest first); zeros after the last, where a reader stops.
+    /// Returns how many values were not published.
     pub(crate) fn publish(&self, w: &Writer<'_>, now_us: u64, rows: impl Iterator<Item = [u64; WAKE_ADMIN_COLS]>) -> u32 {
         if self.n == 0 {
             return 0;
@@ -367,9 +272,7 @@ impl AdminWake {
     }
 }
 
-/// The wake log of the admin tree being built: `wake/{now_us, r0 ..}`, one
-/// slot a ring entry (`slots`, at most [`WAKE_MAX`]), all zeros until the
-/// first [`AdminWake::publish`]. Nothing for a ring of no slots.
+/// `wake/{now_us, r0..}` for `slots` ring entries (at most [`WAKE_MAX`]). Nothing if `slots` is 0.
 pub(crate) fn build_admin_wake(b: &mut Builder<'_, '_>, slots: usize) -> Result<AdminWake, Error> {
     let mut a = AdminWake::NONE;
     if slots == 0 {
@@ -384,8 +287,7 @@ pub(crate) fn build_admin_wake(b: &mut Builder<'_, '_>, slots: usize) -> Result<
     Ok(a)
 }
 
-/// The node ids of the subtree; `NodeId::ROOT` marks a node that does not exist
-/// in this shape.
+/// Node ids. [`NodeId::ROOT`] means this shape has no such node.
 pub(crate) struct Metrics {
     shape: Shape,
     trace: [[NodeId; 2]; CPUS_MAX],
@@ -418,8 +320,7 @@ pub(crate) struct Metrics {
 
 const NONE: NodeId = NodeId::ROOT;
 
-/// `decisions/` under a `metrics` directory: the counts of every Domain's
-/// decisions. Built by the kernel in the admin region only.
+/// `decisions/` counts for every Domain. The kernel builds this in the admin region only.
 #[derive(Clone, Copy)]
 pub(crate) struct DecisionIds {
     by_rule: [NodeId; RULES_MAX],
@@ -479,9 +380,7 @@ fn leaves(b: &mut Builder<'_, '_>, dir: NodeId, names: &[&str], out: &mut [NodeI
 }
 
 impl Metrics {
-    /// Add the subtree under the root. Fails (and the caller leaves the
-    /// subtree off) when the region cannot hold it or the shape names more
-    /// than the arrays above.
+    /// Add the subtree. Fails when the region is short or the shape exceeds the arrays; the caller then leaves it off.
     pub(crate) fn build(b: &mut Builder<'_, '_>, shape: Shape) -> Result<Metrics, Error> {
         if shape.cpus > CPUS_MAX
             || shape.ifaces > IFACES_MAX
@@ -617,9 +516,8 @@ impl Metrics {
         Ok(m)
     }
 
-    /// Write every value of `s`; the number of writes that failed (a reader
-    /// of an old epoch cannot cause one: only a rebuild invalidates ids, and
-    /// the kernel does both from one task).
+    /// Write `s`. Returns writes that failed. A reader on an old epoch cannot cause one:
+    /// only a rebuild invalidates ids, and one task does both.
     pub(crate) fn publish(&self, w: &Writer<'_>, s: &Snapshot) -> u32 {
         let sh = &self.shape;
         let mut bad = 0u32;
@@ -720,8 +618,7 @@ impl Metrics {
     }
 }
 
-/// The names of the wake sources, in number order, separated by spaces: the
-/// text of `wake/sources`.
+/// Wake-source names in order, separated by spaces: the text of `wake/sources`.
 pub(crate) struct Joined {
     buf: [u8; WAKE_SOURCES_BYTES],
     len: usize,
@@ -731,8 +628,7 @@ impl Joined {
     pub(crate) fn of(n: usize, name: fn(usize) -> &'static str) -> Joined {
         let mut j = Joined { buf: [0; WAKE_SOURCES_BYTES], len: 0 };
         for i in 0..n {
-            // A list that does not fit is cut at a whole name (the build refuses
-            // a shape past `WAKE_SOURCES_MAX`; the names are short).
+            // Cut at a whole name. The build refuses a shape past `WAKE_SOURCES_MAX`.
             let t = name(i);
             let sep = usize::from(i > 0);
             if j.len + sep + t.len() > WAKE_SOURCES_BYTES {
@@ -767,7 +663,7 @@ impl<const N: usize> Widen<N> {
         Widen { last: [0; N], total: [0; N] }
     }
 
-    /// Counter `i` now reads `raw`; its widened total.
+    /// Widened total after folding in `raw`.
     pub(crate) fn feed(&mut self, i: usize, raw: u32) -> u64 {
         let (Some(last), Some(total)) = (self.last.get_mut(i), self.total.get_mut(i)) else { return 0 };
         *total += raw.wrapping_sub(*last) as u64;
@@ -776,9 +672,7 @@ impl<const N: usize> Widen<N> {
     }
 }
 
-/// Context-switch counts that survive their tasks: each task's growth since
-/// the previous refresh is added to the totals. A slot that now holds another
-/// task (its tid changed) or whose counts went down starts from zero.
+/// Each task's growth since the last refresh. A different tid, or a count that fell, starts from zero.
 pub(crate) struct SwitchTally<const T: usize> {
     seen: [(u32, u64, u64); T],
     voluntary: u64,
@@ -790,8 +684,7 @@ impl<const T: usize> SwitchTally<T> {
         SwitchTally { seen: [(0, 0, 0); T], voluntary: 0, preempted: 0 }
     }
 
-    /// Start of a pass: call [`SwitchTally::task`] for each live slot.
-    /// `slot` is the task slot, `tid` its task.
+    /// One live slot. Call once per slot each pass.
     pub(crate) fn task(&mut self, slot: usize, tid: u32, voluntary: u64, preempted: u64) {
         let Some(s) = self.seen.get_mut(slot) else { return };
         let (v0, p0) = if s.0 == tid && voluntary >= s.1 && preempted >= s.2 { (s.1, s.2) } else { (0, 0) };
@@ -806,8 +699,7 @@ impl<const T: usize> SwitchTally<T> {
     }
 }
 
-/// Per-rule counts of the decision recorder, from the records written since
-/// the previous walk.
+/// Per-rule counts from records written since the previous walk.
 pub(crate) struct RuleTally {
     cursor: u64,
     pub counts: [u64; RULES_MAX],
@@ -820,15 +712,11 @@ impl RuleTally {
         RuleTally { cursor: 0, counts: [0; RULES_MAX], unknown: 0, lost: 0 }
     }
 
-    /// Count the records `cursor+1..=total`. `ring` is the recorder's ring
-    /// size; `get(seq)` the rule of record `seq`, `None` when it is not (or
-    /// no longer) readable. A record unreadable while still inside the ring
-    /// is one a writer has claimed and not finished: the walk stops there and
-    /// the next refresh resumes (so a record is never counted twice, and
-    /// never skipped while it can still appear). Work per call is at most
-    /// `ring` records.
+    /// Count `cursor+1..=total`. `None` still inside the ring: a writer holds it, so stop.
+    /// The next refresh resumes, so a record is not counted twice and not skipped while it can appear.
+    /// `None` behind the ring is lost. At most `ring` records per call.
     pub(crate) fn walk(&mut self, total: u64, ring: u64, rules: usize, mut get: impl FnMut(u64) -> Option<u8>) {
-        // Everything older than the ring is gone whatever happens now.
+        // Anything older than the ring is already lost.
         let oldest = total.saturating_sub(ring.saturating_sub(1)).max(1);
         if self.cursor + 1 < oldest {
             self.lost += oldest - (self.cursor + 1);
@@ -849,7 +737,7 @@ impl RuleTally {
     }
 }
 
-/// Which Domain each group of `metrics/syscalls` shows (module doc).
+/// Which Domain each group shows.
 pub(crate) struct DomainGroups {
     /// The table slot a group is bound to; `None`: free.
     bound: [Option<usize>; DOMAIN_GROUPS],
@@ -860,9 +748,7 @@ impl DomainGroups {
         DomainGroups { bound: [None; DOMAIN_GROUPS] }
     }
 
-    /// One refresh: fill `groups` and `unshown` from the Domain table.
-    /// `slots` is its size and `get(slot)` the Domain alive in a slot, with its
-    /// key and its `C` counters (a group row is the key, then the counters).
+    /// Fill `groups` and `unshown`. A row is the Domain key, then its counters.
     pub(crate) fn pass<const C: usize, const R: usize>(
         &mut self,
         slots: usize,
@@ -877,8 +763,7 @@ impl DomainGroups {
             row[1..].copy_from_slice(&e);
             row
         };
-        // The Domains already shown, as they are now; a Domain that ended frees
-        // its group.
+        // Refresh who is still shown. A Domain that ended frees its group.
         for (slot, row) in self.bound.iter_mut().zip(groups.iter_mut()) {
             *row = [0; R];
             match (*slot).and_then(&get) {
@@ -886,7 +771,7 @@ impl DomainGroups {
                 None => *slot = None,
             }
         }
-        // The Domains that have entered the kernel and are not shown yet.
+        // Not shown yet, and only once it has a non-zero count.
         *unshown = 0;
         for s in 0..slots {
             if self.bound.contains(&Some(s)) {
@@ -904,9 +789,7 @@ impl DomainGroups {
     }
 }
 
-/// The rate of each wake group: wakes per second over the time between two
-/// refreshes. A group that now shows another Domain than the last time, or whose
-/// count went down, has no rate yet (0): a rate is the growth of one Domain.
+/// Wakes per second since the last refresh. Another Domain, or a count that fell, is 0.
 pub(crate) struct WakeRate {
     prev: [(u64, u64); DOMAIN_GROUPS],
     last: [u64; DOMAIN_GROUPS],
@@ -918,9 +801,7 @@ impl WakeRate {
         WakeRate { prev: [(0, 0); DOMAIN_GROUPS], last: [0; DOMAIN_GROUPS], at_ms: None }
     }
 
-    /// One refresh at `now_ms`: the rate of each group of `groups` (`[key, wakes]`).
-    /// A refresh in the same millisecond as the last one is the same interval:
-    /// it answers the rates already found.
+    /// Rates at `now_ms`. The same millisecond returns the rates already found.
     pub(crate) fn pass(&mut self, now_ms: u64, groups: &[[u64; 2]; DOMAIN_GROUPS]) -> [u64; DOMAIN_GROUPS] {
         let dt = self.at_ms.map(|t| now_ms.saturating_sub(t));
         if dt == Some(0) {
@@ -942,8 +823,6 @@ impl WakeRate {
     }
 }
 
-// ── The kernel's half ───────────────────────────────────────────────────────
-
 #[cfg(target_os = "none")]
 mod kernel {
     use super::*;
@@ -953,9 +832,7 @@ mod kernel {
         m: Metrics,
         snap: Snapshot,
         wide: Widen<WIDE>,
-        /// The tally of every task slot: 24 B x `MAX_TASKS`, 98 KB on fleet.
-        /// In a static of its own: held by value here it was built on the
-        /// stack of `build` (`tools/lint/stack_frames.py`, fleet).
+        /// Too big for `build`'s stack (`MAX_TASKS` slots), so it lives in [`SWITCHES`].
         switches: &'static mut SwitchTally<{ azos_sched::MAX_TASKS }>,
         rules: RuleTally,
         groups: DomainGroups,
@@ -973,8 +850,7 @@ mod kernel {
     const _: () = assert!(azos_sched::wake_log::ENTRIES <= WAKE_MAX);
     const _: () = assert!(azos_sched::wake_log::Src::ALL.len() <= WAKE_SOURCES_MAX);
 
-    /// Slots of [`Widen`]: the trace's, then the 32-bit counters of the other
-    /// sources in the order `gather` reads them.
+    /// [`Widen`] slots: trace, then the other 32-bit sources, in the order `gather` reads them.
     const W_TRACE: usize = 0;
     const W_GOV: usize = W_TRACE + 2 * CPUS_MAX;
     const W_IDLE: usize = W_GOV + GOV.len();
@@ -983,14 +859,10 @@ mod kernel {
     const W_ARP: usize = W_RX + RX_DROPS.len();
     const WIDE: usize = W_ARP + ARP_TXQ.len();
 
-    /// Set by `build` at boot; `refresh` runs from the `inspect` task. A
-    /// sleeping mutex, not a spin lock: `gather` walks every task slot (four
-    /// passes over `MAX_TASKS`), the decision ring and the wake ring, which
-    /// must not run with interrupts masked. Nothing in interrupt context
-    /// takes it.
+    /// A sleeping mutex: `gather` walks every task slot and both rings with interrupts enabled.
+    /// Interrupt context does not take it.
     static STATE: Mutex<Option<State>> = Mutex::new(None);
-    /// [`State::switches`]' storage; handed out by `build` (under `STATE`'s
-    /// lock) and used only through the state.
+    /// Storage for [`State::switches`], handed out under `STATE`'s lock.
     static mut SWITCHES: SwitchTally<{ azos_sched::MAX_TASKS }> = SwitchTally::new();
 
     fn rule_name(i: usize) -> &'static str {
@@ -1005,8 +877,7 @@ mod kernel {
         azos_sched::wake_log::Src::ALL.get(i).map_or("?", |s| s.name())
     }
 
-    /// A ring entry, its `detail` told into the line or the waker's TID by the
-    /// source ([`azos_sched::wake_log::names_waker`]).
+    /// `detail` is the irq line, or the waker's tid when the source names one.
     fn wake_entry(w: &azos_sched::wake_log::Entry) -> WakeEntry {
         use azos_sched::wake_log::Src;
         let src = Src::from_u8(w.src);
@@ -1023,9 +894,7 @@ mod kernel {
         }
     }
 
-    /// The wake log of the admin tree being built (`wake/`): a slot a ring
-    /// entry, for the task IDs the public region does not carry. Nothing when
-    /// the ring is off.
+    /// Admin `wake/` slots, including task ids. Nothing when the ring is off.
     pub(crate) fn build_admin(b: &mut Builder<'_, '_>) -> Result<AdminWake, Error> {
         use azos_sched::wake_log;
         let wake = build_admin_wake(b, if wake_log::ENABLED { wake_log::ENTRIES } else { 0 })?;
@@ -1040,8 +909,7 @@ mod kernel {
         Ok(wake)
     }
 
-    /// Write the ring's entries into the admin wake log; the values not
-    /// published.
+    /// Publish the ring into the admin wake log. Returns values not written.
     pub(crate) fn refresh_admin(w: &Writer<'_>, a: &AdminWake) -> u32 {
         use azos_sched::wake_log;
         let mut bad = 0;
@@ -1082,7 +950,7 @@ mod kernel {
         };
         let m = Metrics::build(b, shape)?;
         let mut g = STATE.lock();
-        // The previous state (if any) goes first: it holds the `&mut` to the tally.
+        // Drop the old state first: it holds the `&mut` of the tally.
         *g = None;
         // SAFETY: under `STATE`'s lock, with no state alive, and nothing else
         // names `SWITCHES`. The tally is reset from a constant, in place.
@@ -1182,8 +1050,7 @@ mod kernel {
             &mut snap.storage_groups,
             &mut snap.storage_unshown,
         );
-        // A walk that meets a slot being taken again can read low or high
-        // (`written_totals`): a counter keeps the larger reading.
+        // A slot taken again can read low or high: a counter keeps the larger.
         let (total, unowned) = azos_sched::domain::written_totals();
         snap.written = snap.written.max(total);
         snap.written_unowned = snap.written_unowned.max(unowned);
@@ -1192,8 +1059,7 @@ mod kernel {
             use azos_sched::wake_log;
             let now = azos_time::now();
             snap.wake_now_us = ticks_to_us(now);
-            // The walk of the Domain table can miscount a slot being taken again:
-            // a counter keeps the larger reading.
+            // A slot taken again can be miscounted: a counter keeps the larger reading.
             snap.wake_total = snap.wake_total.max(azos_sched::domain::wakes_total());
             snap.wake_offered = wake_log::RING.offered();
             let mut e = [wake_log::Entry::default(); WAKE_MAX];
@@ -1213,7 +1079,7 @@ mod kernel {
             snap.wake_rate = wake_rate.pass(snap.wake_now_us / 1000, &snap.wake_groups);
         }
 
-        // Counters of u64 that only ever grow: read as they are.
+        // These only grow, and they are already 64-bit.
         for (row, site) in snap.waits.iter_mut().zip(azos_sync::waitstat::Site::ALL) {
             let (expired, lost) = azos_sync::waitstat::stats(site);
             *row = [expired, lost];

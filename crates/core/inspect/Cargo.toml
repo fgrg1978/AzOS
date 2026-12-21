@@ -9,6 +9,9 @@ description = "The introspection tree (Kconfig INSPECT): a versioned tree of typ
 [dependencies]
 
 [features]
+# Gate canary of the admin task list (`tasks.rs`): a change in a task slot is written by the next
+# refresh, not where it happens; `a_change_is_listed_before_the_note_returns` must fail. Never in a real build.
+task-view-stale-canary = []
 # Host canary (inspect-tests), never in a real build: `set_bytes_words` stores
 # the word count, not the byte count, as the node's length.
 bytes-words-len-canary = []

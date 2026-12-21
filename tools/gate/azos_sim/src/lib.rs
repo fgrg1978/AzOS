@@ -1,44 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host dry boot of a topology (`make sim`).
-//!
-//! Replays what `kernel/src/boot/topology.rs` does with a topology before it
-//! reserves a frame, through the same functions
-//! (`azos_topology::boot_admission`): the install-time check
-//! (`admission_check`) and its records, then the deadline step on the CPUs
-//! given and its records (`DeadlineAdmission`, `RtBandCap`), then the
-//! huge-leaf check. On top of that it reports what the boot only finds
-//! later: each `*.ELF` row whose image has no filter row in the build's table
-//! (`crates/core/caps/src/seccomp.rs`, pulled in by `#[path]`), which an exec
-//! site refuses (`SAFETY_EXEC_REFUSED`).
-//!
-//! Not replayed: memory admission, whose free-page count is the board's page
-//! allocator after boot; the signature and the binding of a signed pair
-//! (`signed::fill_signed`), which `make topology-files` and the volume tools
-//! check; the critical chain's slack, which needs per-hop timing that no
-//! topology declares yet.
-//!
-//! [`dry_boot_files`] is the entry for a pair of files (`CAPS.TOM`,
-//! `SCHED.TOM`): parse, then [`dry_boot`]. It never panics on its input,
-//! which makes it the topology parser's fuzz entry too.
+//! Host dry boot of a topology (`make sim`): `admission_check`, the deadline step (`DeadlineAdmission`, `RtBandCap`), then huge leaves.
+//! Also each `*.ELF` row with no filter (`SAFETY_EXEC_REFUSED`). Not memory admission, signed pairs, or chain slack. [`dry_boot_files`] never panics.
 
 use azos_topology::boot_admission::{self as ba, DeadlineOutcome, Receipt};
 use azos_topology::deadline::{profile_density, LevelOrder};
 use azos_topology::{AdmissionError, ParseError, Topology};
 use std::fmt::{self, Write};
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The simulator reads the shared filter layout without installing kernel task filters")]
 #[path = "../../../../crates/core/sched/src/filter.rs"]
 mod filter;
 
-/// `seccomp.rs` says `crate::task::SyscallFilter`, which the kernel's
-/// `task.rs` re-exports from `filter.rs`.
+/// `seccomp.rs` names `crate::task::SyscallFilter`, which `task.rs` re-exports from `filter.rs`.
 mod task {
     pub use crate::filter::SyscallFilter;
 }
 
-/// The two TCB accessors `seccomp::activate_profile` calls. A dry boot runs
-/// no task, so nothing activates a filter.
+/// The two TCB accessors `seccomp::activate_profile` calls. A dry boot runs no task.
 mod scheduler {
     use crate::filter::SyscallFilter;
 
@@ -51,12 +30,11 @@ mod scheduler {
     }
 }
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The simulator checks policy membership without installing the kernel filters")]
 #[path = "../../../../crates/core/caps/src/seccomp.rs"]
 mod seccomp;
 
-/// Why a topology did not install (`admission_check`, or the parse of a
-/// file before it).
+/// `admission_check` refused it, or a file did not parse.
 #[derive(Clone, Copy, Debug)]
 pub enum InstallRefusal {
     /// `SCHED.TOM` (`sched = true`) or `CAPS.TOM` does not parse.
@@ -68,35 +46,29 @@ pub enum InstallRefusal {
 /// One placed real-time row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Placed {
-    /// Its index in the topology.
     pub row: u16,
-    /// Its name.
     pub name: String,
-    /// The CPU admission gave it.
     pub cpu: u8,
-    /// Its density, parts per million of that CPU.
+    /// Parts per million of that CPU.
     pub density_ppm: u32,
 }
 
 /// What a dry boot found.
 #[derive(Clone, Debug)]
 pub struct DryBoot {
-    /// The CPU count the admission ran on.
     pub cpus: usize,
-    /// The topology's row count (0 when it did not install).
+    /// 0 when the topology did not install.
     pub rows: usize,
-    /// `Err` when the topology did not install.
     pub install: Result<(), InstallRefusal>,
-    /// The decision records the boot writes, in order.
+    /// Decision records in the order the boot writes them.
     pub receipts: Vec<Receipt>,
-    /// The deadline step's outcome (`None` when the topology did not install).
+    /// `None` when the topology did not install.
     pub deadline: Option<DeadlineOutcome>,
-    /// Each placed row, in placement order.
+    /// Placed rows, in placement order.
     pub placed: Vec<Placed>,
-    /// The first row declaring `mem_huge_mib` on a kernel without
-    /// `LOCKED_HUGE_LEAVES`: `(row, name, MiB)`.
+    /// First `mem_huge_mib` row without `LOCKED_HUGE_LEAVES`: `(row, name, MiB)`.
     pub huge: Option<(usize, String, u16)>,
-    /// The `*.ELF` rows whose image has no filter row: `(row, name, start)`.
+    /// `*.ELF` rows with no filter row: `(row, name, start)`.
     pub unfiltered: Vec<(usize, String, bool)>,
 }
 
@@ -105,7 +77,6 @@ impl DryBoot {
         Self { cpus, rows: 0, install, receipts: Vec::new(), deadline: None, placed: Vec::new(), huge: None, unfiltered: Vec::new() }
     }
 
-    /// Would the boot go past admission with this topology?
     pub fn boots(&self) -> bool {
         self.install.is_ok() && matches!(self.deadline, Some(DeadlineOutcome::Admitted(_))) && self.huge.is_none()
     }
@@ -117,9 +88,7 @@ fn admission_cpus(cpus: usize) -> usize {
     if cfg!(feature = "sim-cpu-canary") { cpus + 1 } else { cpus }
 }
 
-/// The ISA a dry boot stands for: it decides whether the kernel threads its
-/// lines there (`kernel/src/irq_thread.rs` `THREADS_LINES`), and so whether
-/// boot admission books the IRQ thread's share.
+/// Whether the kernel threads its lines there, which is whether admission books the IRQ thread.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Isa {
     /// riscv64: threads its kernel lines.
@@ -131,7 +100,6 @@ pub enum Isa {
 }
 
 impl Isa {
-    /// The ISA's name as `--isa` takes it.
     pub fn parse(s: &str) -> Option<Isa> {
         match s {
             "riscv64" => Some(Isa::Riscv64),
@@ -141,21 +109,16 @@ impl Isa {
         }
     }
 
-    /// Whether the ISA has kernel lines to thread.
     pub fn threads_lines(self) -> bool {
         self != Isa::X86_64
     }
 }
 
-/// [`dry_boot_on`] for riscv64.
 pub fn dry_boot(topo: &Topology<'_>, cpus: usize) -> DryBoot {
     dry_boot_on(topo, cpus, Isa::Riscv64)
 }
 
-/// Dry-boot `topo`, already filled, on `cpus` CPUs of `isa`: what
-/// `install_topology` and `admit` decide before the first frame is reserved.
-/// The IRQ thread is booked under the kernel's own condition
-/// (`ba::irq_booking`: Kconfig, and the ISA threads lines).
+/// What `install_topology` and `admit` decide before the first frame is reserved. The IRQ thread follows `ba::irq_booking`.
 pub fn dry_boot_on(topo: &Topology<'_>, cpus: usize, isa: Isa) -> DryBoot {
     let ncpus = admission_cpus(cpus);
     let mut d = DryBoot::new(cpus, Ok(()));
@@ -193,13 +156,11 @@ pub fn dry_boot_on(topo: &Topology<'_>, cpus: usize, isa: Isa) -> DryBoot {
     d
 }
 
-/// Parse `SCHED.TOM` then `CAPS.TOM` (the kernel's order) into a fresh
-/// topology and dry-boot it.
+/// Parse `SCHED.TOM` then `CAPS.TOM` (the kernel's order) and dry-boot.
 pub fn dry_boot_files(caps: &[u8], sched: &[u8], cpus: usize) -> DryBoot {
     dry_boot_files_on(caps, sched, cpus, Isa::Riscv64)
 }
 
-/// [`dry_boot_files`] for `isa`.
 pub fn dry_boot_files_on(caps: &[u8], sched: &[u8], cpus: usize, isa: Isa) -> DryBoot {
     let mut t = Box::new(Topology::empty());
     let parsed = azos_topology::parse_sched(sched, &mut t)
@@ -211,8 +172,7 @@ pub fn dry_boot_files_on(caps: &[u8], sched: &[u8], cpus: usize, isa: Isa) -> Dr
     }
 }
 
-/// The report `azos_sim` prints: one line per finding, the records as
-/// `why list` prints them (`ProvenanceRecord::write_line`) after `receipt`.
+/// One line per finding. Records as `why list` prints them, after `receipt`.
 pub fn write_report(d: &DryBoot, w: &mut impl Write) -> fmt::Result {
     match &d.install {
         Ok(()) => writeln!(w, "install: admitted, {} row(s)", d.rows)?,
@@ -258,28 +218,20 @@ pub fn write_report(d: &DryBoot, w: &mut impl Write) -> fmt::Result {
     writeln!(w, "verdict: {}", if d.boots() { "boots" } else { "refused" })
 }
 
-/// What a boot's console says about its admission (the `[TOPO]` lines
-/// `kernel/src/boot/topology.rs` prints), for [`check_boot_log`].
+/// A boot console's admission (`[TOPO]` lines), for [`check_boot_log`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BootLog {
     /// `Topology install FAILED: <InitError>`: the install-time check refused.
     InstallFailed(String),
-    /// Installed: the records the deadline step wrote, rebuilt from the
-    /// console, and the refusal text if the step halted the boot.
+    /// Deadline records rebuilt from the console, and the refusal text if the step halted.
     Admission { receipts: Vec<Receipt>, refusal: Option<String> },
 }
 
-/// The text after `prefix` on the first line holding it.
 fn after<'l>(log: &'l str, prefix: &str) -> Option<&'l str> {
     log.lines().find_map(|l| l.find(prefix).map(|i| l[i + prefix.len()..].trim_end()))
 }
 
-/// Read a boot's console (`cpus` = the harts it booted, QEMU's `-smp`). The
-/// records are rebuilt from what the kernel prints next to writing them: the
-/// row count from `Topology installed`, `placed` from `Deadline admission:
-/// <P> real-time task(s)` (absent when nothing was placed), the verdicts from
-/// the `REFUSED` lines; the band record's cap is this build's
-/// `RT_BAND_CAP_PCT`, the same `KCONFIG_CONFIG`'s.
+/// Rebuild the records from the console. `cpus` is QEMU's `-smp`. The band cap is this build's `RT_BAND_CAP_PCT`.
 pub fn read_boot_log(log: &str, cpus: usize) -> Result<BootLog, String> {
     use azos_decision::{Rule, Verdict};
     const HALT: &str = " — halting";
@@ -312,17 +264,14 @@ pub fn read_boot_log(log: &str, cpus: usize) -> Result<BootLog, String> {
     Ok(BootLog::Admission { receipts, refusal: band })
 }
 
-/// The third number of a refusal record (`DeadlineRefusal::record_row`: the
-/// first row refused plus one, 0 for none) from the refusal as the console
-/// prints it (`{:?}`, `... { task: <row> }`).
+/// Third number of a refusal (`DeadlineRefusal::record_row`: first refused row plus one, 0 for none), from `{:?}` `task: <row>`.
 fn refused_row(why: &str) -> u64 {
     why.split_once("task: ")
         .and_then(|(_, t)| t.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u64>().ok())
         .map_or(0, |t| t + 1)
 }
 
-/// Hold a dry boot to a real boot's console: the same install verdict, the
-/// same records, the same refusal. `Err` names the first difference.
+/// Same install verdict, records and refusal. `Err` names the first difference.
 pub fn check_boot_log(d: &DryBoot, boot: &BootLog) -> Result<(), String> {
     match (boot, &d.install) {
         (BootLog::InstallFailed(k), Err(e)) => {
@@ -332,9 +281,7 @@ pub fn check_boot_log(d: &DryBoot, boot: &BootLog) -> Result<(), String> {
         (BootLog::InstallFailed(k), Ok(())) => Err(format!("the boot refused the install ({k}), the dry boot installed it")),
         (BootLog::Admission { .. }, Err(e)) => Err(format!("the boot installed the topology, the dry boot refused it: {e:?}")),
         (BootLog::Admission { receipts, refusal }, Ok(())) => {
-            // The third number of these two rules is the refused row's, which
-            // the console names in the refusal text compared below; the
-            // records are compared on the rest.
+            // The third number is the refused row, named in the refusal text below.
             let key = |r: &Receipt| (r.rule, r.verdict, r.subject, r.numbers[0], r.numbers[1]);
             if !receipts.iter().map(key).eq(d.receipts.iter().map(key)) {
                 return Err(format!("records: the boot wrote {receipts:?}, the dry boot {:?}", d.receipts));

@@ -1,37 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! RC receiver policy on the safety path. Compiled with Kconfig `RC_INPUT`.
-//!
-//! Pure. Given what `azos_robot_drivers::rc` reports (channels, the failsafe
-//! bit, when the last frame arrived, whether any frame ever did) it returns
-//! one [`RcVerdict`]. The behavior loop (`kernel/src/tasks/rc_safety.rs`)
-//! acts. [`RcVerdict::LinkLoss`] latches the e-stop and writes a durable
-//! record, unless Kconfig `RC_FAILSAFE_ESTOP` is off, the drone default,
-//! whose flight controller returns to launch. [`RcVerdict::Kill`] latches
-//! on every robot type. [`RcVerdict::Manual`] puts the sticks in place of
-//! the companion command for that tick, so they still pass through L0 and
-//! the motor envelope.
-//!
-//! A link that never existed cannot be lost. Until the first frame the
-//! verdict stays [`RcVerdict::NoLink`], and a robot with no transmitter is
-//! not held stopped. The driver counts frames from its byte source, never
-//! the QEMU `Simulated` stand-in, so a plain QEMU boot stays on `NoLink`.
-//!
-//! No clock, globals, or I/O. The host suite (`tests/host/behavior-tests`)
-//! pulls this file in with `#[path]`.
 
-/// Pulse width of a centred stick, in microseconds.
 pub const RC_CENTER_US: i32 = 1500;
 /// Pulse width of a stick at either end, as a deflection from centre.
 pub const RC_HALF_TRAVEL_US: i32 = 500;
 
-/// The receiver policy, from Kconfig (see `config/subsys/Kconfig.robot`, "RC input
-/// and geofence"). Channels are 1-based as on a transmitter; 0 means "none".
+/// Channels are 1-based as on a transmitter; 0 means none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RcPolicy {
-    /// No fresh frame for this many timer ticks is link loss.
     pub link_timeout_ticks: u64,
-    /// Ticks per millisecond, for the age reported in a record.
     pub ticks_per_ms: u64,
     pub mode_channel: u8,
     pub kill_channel: u8,
@@ -43,8 +20,7 @@ pub struct RcPolicy {
 }
 
 impl RcPolicy {
-    /// The policy the .config selected, on a board whose timer runs at
-    /// `timer_freq` Hz.
+    /// `timer_freq` is the board timer in Hz.
     pub const fn from_limits(timer_freq: u64) -> Self {
         let ticks_per_ms = if timer_freq / 1000 == 0 { 1 } else { timer_freq / 1000 };
         RcPolicy {
@@ -64,46 +40,35 @@ impl RcPolicy {
 /// What the receiver says this tick, most urgent first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RcVerdict {
-    /// No frame has arrived this boot: the receiver has no say.
+    /// No frame has arrived this boot.
     NoLink,
-    /// The link is gone: the receiver raised its failsafe bit
-    /// (`age_ms == None`), or no fresh frame for the timeout (`Some(age)`).
+    /// The failsafe bit (`age_ms == None`), or no fresh frame for the timeout (`Some(age)`).
     LinkLoss { age_ms: Option<u32> },
-    /// The kill switch is on; `pulse_us` is its channel's pulse width.
+    /// Kill switch on. `pulse_us` is that channel's pulse width.
     Kill { pulse_us: u16 },
-    /// Link fresh, mode switch off: the companion drives.
+    /// Link fresh and the mode switch is off.
     Passive,
-    /// Link fresh, mode switch on: the sticks ask for `(left, right)` percent.
+    /// Link fresh, mode switch on. `(left, right)` are stick percent.
     Manual { left: i32, right: i32 },
 }
 
-/// The pulse on 1-based channel `ch`, or `None` for channel 0 ("none") or
-/// one beyond the frame.
 fn channel(channels: &[u16; 16], ch: u8) -> Option<u16> {
     if ch == 0 { return None; }
     channels.get(ch as usize - 1).copied()
 }
 
-/// A stick's pulse as a percentage of `full_scale` (signed, deadband applied).
 pub fn stick_pct(pulse_us: u16, deadband_us: u16, full_scale: i32) -> i32 {
     let d = pulse_us as i32 - RC_CENTER_US;
     if d.abs() <= deadband_us as i32 { return 0; }
     (d * full_scale / RC_HALF_TRAVEL_US).clamp(-full_scale, full_scale)
 }
 
-/// Differential mixing: left = drive + steer, right = drive - steer, each
-/// clamped to `full_scale`.
 pub fn mix(drive: i32, steer: i32, full_scale: i32) -> (i32, i32) {
     ((drive + steer).clamp(-full_scale, full_scale),
      (drive - steer).clamp(-full_scale, full_scale))
 }
 
-/// What the receiver means this tick.
-///
-/// `frames_seen` is whether a frame has come through the byte source this
-/// boot. `read` is `rc_read()`, `None` while the driver is not ready.
-/// `last_frame` and `now` are timer ticks. Checked in order: no link, link
-/// loss, kill switch, mode.
+/// `frames_seen` is whether a frame has arrived this boot. `last_frame` and `now` are timer ticks.
 pub fn rc_evaluate(p: &RcPolicy, frames_seen: bool, read: Option<([u16; 16], bool)>,
                    last_frame: u64, now: u64) -> RcVerdict {
     if !frames_seen { return RcVerdict::NoLink; }
@@ -133,8 +98,7 @@ pub fn rc_evaluate(p: &RcPolicy, frames_seen: bool, read: Option<([u16; 16], boo
     }
 }
 
-/// The record `detail` of a [`RcVerdict::LinkLoss`]: 0 for the receiver's
-/// failsafe bit, else the frame age in ms (at least 1).
+/// Record detail: 0 is the failsafe bit, otherwise the frame age in ms (at least 1).
 pub const fn link_loss_detail(age_ms: Option<u32>) -> u32 {
     match age_ms {
         None => 0,

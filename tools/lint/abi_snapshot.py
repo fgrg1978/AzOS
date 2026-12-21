@@ -96,7 +96,7 @@ SURFACES = [
     ("vdso", ["const VDSO_LAYOUT", "const VDSO_TASK"], [Src(A + "vdso.rs")]),
     ("abi_types", [ABI], [Src(A + f) for f in ("time.rs", "types.rs", "foreign.rs", "nic_queue.rs",
                                                 "power.rs", "sensor_sample.rs", "trace.rs", "rt_levels.rs",
-                                                "version.rs", "fs.rs", "mem.rs", "net.rs", "personality.rs", "mobility.rs", "budget.rs")]),
+                                                "version.rs", "fs.rs", "mem.rs", "net.rs", "personality.rs", "mobility.rs", "budget.rs", "keys_ops.rs")]),
     ("libsys", [ABI], [Src("crates/core/libsys/src", kinds="fn,use,const,struct,enum")]),
     ("idl", [ABI, "iface"], [Src("crates/core/idl/src/lib.rs", kinds="const"),
                         Src("", kinds="iface", grep="#[azos_interface(", roots=("crates", "userspace"),
@@ -572,6 +572,8 @@ def kconfig_files(tree):
         b = os.path.basename(p)
         if b.startswith("Kconfig") and b != "Kconfig.userspace" and ".tmp." not in b:
             out.append(p)
+    menu = tree.read("config/Kconfig") or ""
+    out += [p for p in re.findall(r'^source "([^"]+)"', menu, re.M) if not p.startswith("config/") and tree.read(p) is not None]
     return out
 
 

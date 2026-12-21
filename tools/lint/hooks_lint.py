@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-"""Lint: every runtime hook of the kernel is in tools/lint/hooks.tsv, with who installs it.
+"""Lint: every runtime hook of the kernel is in tools/lint/areas/*/hooks.tsv, with who installs it.
 
 A hook is a seam a lower crate leaves for the layer above to fill at run time:
 
@@ -10,7 +10,8 @@ A hook is a seam a lower crate leaves for the layer above to fill at run time:
     `_for_test` ones are test harness and not counted), and
   * a `static NAME` declared inside `azos_common::ro_hook! { }`.
 
-The table has one row per hook, `FILE<TAB>NAME<TAB>INSTALLERS<TAB>KIND<TAB>NOTE`:
+The table has one row per hook, `FILE<TAB>NAME<TAB>INSTALLERS<TAB>KIND<TAB>NOTE`, in the
+file of the area that owns FILE (a row in another area's file fails):
 the file that defines it, its name, the files that install it (comma
 separated; `-` when only its own file does), and what it is meant to become.
 
@@ -44,6 +45,7 @@ import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
+import area_tables  # noqa: E402
 
 ROOT = azos_tools.ROOT
 TABLE = "tools/lint/hooks.tsv"
@@ -123,21 +125,16 @@ def scan(root, files=None):
 
 def read_table(path):
     rows = {}
-    with open(path, encoding="utf-8") as f:
-        for ln, line in enumerate(f, 1):
-            line = line.rstrip("\n")
-            if not line or line.startswith("#"):
-                continue
-            parts = line.split("\t")
-            if len(parts) != 5 or not all(parts):
-                raise ValueError(f"{path}:{ln}: malformed line {line!r} "
-                                 "(want FILE<TAB>NAME<TAB>INSTALLERS<TAB>KIND<TAB>NOTE)")
-            if parts[3] not in KINDS:
-                raise ValueError(f"{path}:{ln}: kind {parts[3]!r} is not one of {', '.join(KINDS)}")
-            key = (parts[0], parts[1])
-            if key in rows:
-                raise ValueError(f"{path}:{ln}: {parts[0]} {parts[1]} listed twice")
-            rows[key] = (set(parts[2].split(",")) - {"-"}, parts[3], parts[4])
+    for part, ln, parts in area_tables.rows(path):
+        if len(parts) != 5 or not all(parts):
+            raise ValueError(f"{part}:{ln}: malformed line {chr(9).join(parts)!r} "
+                             "(want FILE<TAB>NAME<TAB>INSTALLERS<TAB>KIND<TAB>NOTE)")
+        if parts[3] not in KINDS:
+            raise ValueError(f"{part}:{ln}: kind {parts[3]!r} is not one of {', '.join(KINDS)}")
+        key = (parts[0], parts[1])
+        if key in rows:
+            raise ValueError(f"{part}:{ln}: {parts[0]} {parts[1]} listed twice")
+        rows[key] = (set(parts[2].split(",")) - {"-"}, parts[3], parts[4])
     return rows
 
 
@@ -233,6 +230,10 @@ def self_test():
                f3[("crates/core/b/src/lib.rs", "set_tick_hook")] == ["kernel/src/boot/late.rs"]
                and f3[("crates/core/a/src/lib.rs", "set_tick_hook")] == [])
 
+        put(td, "MAINTAINERS.tsv", "**\tbuild-gate\ncrates/core/b/**\tb\n")
+        put(td, "tools/lint/areas/build-gate/hooks.tsv", "crates/core/b/src/lib.rs\tH\t-\tconst\tn\n")
+        report("a row placed in an area that does not own its file goes red",
+               len(area_tables.misplaced(td, TABLE, lambda fields: fields[:1])) == 1)
         tbl = os.path.join(td, "t.tsv")
         for bad in ("a\tb\tc\ttrait-pending\n", "a\tb\t-\tmaybe\tn\n", "a\tb\t-\tconst\tn\na\tb\t-\tconst\tn\n"):
             put(td, "t.tsv", bad)
@@ -256,14 +257,16 @@ def main(argv):
                 print(f"{p}\t{n}\t{','.join(inst) or '-'}")
             return 0
         rows = read_table(os.path.join(ROOT, TABLE))
+        wrong = area_tables.misplaced(ROOT, TABLE, lambda fields: fields[:1])
     except (ValueError, OSError, subprocess.CalledProcessError) as e:
         print(f"hooks_lint: {e}")
         return 2
     errors, notes = judge(found, rows, "--strict" in argv)
+    errors = wrong + errors
     if errors:
         for e in errors[:20]:
             print(e)
-        print(f"a runtime hook is a contract change: add its row to {TABLE} with the trait it becomes "
+        print(f"a runtime hook is a contract change: add its row to tools/lint/areas/<owner of FILE>/hooks.tsv with the trait it becomes "
               "(trait-pending), why it stays a function (const) or the extension that fills it")
         return 1
     print(f"hooks_lint: {len(found)} hooks, every one listed"

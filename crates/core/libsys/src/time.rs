@@ -16,17 +16,7 @@ pub enum Sleep {
     Overrun,
 }
 
-/// Block until `deadline_ns`. A periodic loop keeps its deadline and adds the
-/// period each time, so no drift accumulates:
-///
-/// ```ignore
-/// let mut next = sys::vdso_now_ns() + PERIOD_NS;
-/// loop {
-///     work();
-///     if sys::time::sleep_until(next) == Ok(sys::time::Sleep::Overrun) { missed += 1; }
-///     next += PERIOD_NS;
-/// }
-/// ```
+/// Block until absolute `deadline_ns`. Add the period to a kept deadline so an overrun does not accumulate drift.
 #[inline(always)]
 pub fn sleep_until(deadline_ns: u64) -> Result<Sleep, SleepError> {
     slept(unsafe { syscall2(SYS_SLEEP_UNTIL, deadline_ns, 0) })

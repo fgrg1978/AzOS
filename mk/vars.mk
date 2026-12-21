@@ -52,7 +52,9 @@ ARCH ?= $(KCONFIG_ISA)
 
 QEMU  := qemu-system-riscv64
 QEMU_FLAGS := -machine virt -nographic -bios default
-CARGO := $(shell command -v cargo 2>/dev/null || echo $(HOME)/.cargo/bin/cargo)
+# `$(CARGO)` is tools/build/cargo_lto.sh: the cargo below, with the kernel's LTO mode from Kconfig KERNEL_LTO.
+export AZOS_REAL_CARGO := $(shell command -v cargo 2>/dev/null || echo $(HOME)/.cargo/bin/cargo)
+CARGO := $(CURDIR)/tools/build/cargo_lto.sh
 # `make AZOS_SCCACHE=1 ...`: sccache in front of every rustc when it is on PATH
 # (tools/lib/rustc_cache.sh).
 RUSTC_CACHE_ENV := $(shell AZOS_SCCACHE='$(AZOS_SCCACHE)' sh -c '. "$(CURDIR)/tools/lib/rustc_cache.sh" && rustc_cache_env')
@@ -61,11 +63,11 @@ $(foreach kv,$(RUSTC_CACHE_ENV),$(eval export $(kv)))
 # (tools/dev/buildq: one slot for the landing queue, BUILDQ_CLASS=land, and the rest
 # of the cores in 2-job slots for the fronts); a build already
 # inside a slot (the gate's tiers) runs directly. `make BUILDQ=0 ...` skips the queue.
-# The type-checks (`make check`, check-compile) are not queued.
+# So does the type-check (`make check`).
 BUILDQ ?= 1
 BUILDQ_BIN := $(if $(filter 0,$(BUILDQ)),,"$(CURDIR)/tools/dev/buildq")
 
-# The riscv64 kernel's cargo output (the `riscv64` build, the boards,
+# The riscv64 kernel's cargo output (the configured build, the boards,
 # size-kernel): its triple, its profile's directory and its ELF.
 RISCV64_TARGET := riscv64imac-unknown-none-elf
 PROFILE ?= release
@@ -134,158 +136,116 @@ SH_BUILT      := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/sh
 SH_ELF        := $(OUT_BUILD)/sh.elf
 # The Terminal object (interface + codec) the shell and its server share, and
 # the terminal server (the console program of the native shell session).
-TERM_LIB_SRC  := userspace/lib/term/src/lib.rs userspace/lib/term/Cargo.toml
 # The Names object (interface + view codec): the name server and its clients.
-NAMES_LIB_SRC := userspace/lib/names/src/lib.rs userspace/lib/names/Cargo.toml
 # The Login object (interface and credential): the terminal server, the login
 # service and the component manager's table of contracts.
-LOGIN_LIB_SRC := userspace/lib/login/src/lib.rs userspace/lib/login/Cargo.toml
 # The native basic utilities (cp, grep, sort, ...): COREUTIL.ELF runs them, the
 # shell and the SSH server route to them by name, the toolbox takes its path type.
-COREUTILS_LIB_SRC := $(wildcard userspace/lib/coreutils/src/*.rs) userspace/lib/coreutils/Cargo.toml
-SH_SRC        := $(SH_DIR)/src/main.rs $(SH_DIR)/src/parse.rs $(SH_DIR)/src/ident.rs \
-                 $(SH_DIR)/src/path.rs $(SH_DIR)/src/req.rs $(SH_DIR)/Cargo.toml $(TERM_LIB_SRC) $(NAMES_LIB_SRC) $(COREUTILS_LIB_SRC)
 TERMD_DIR     := userspace/services/termd
 TERMD_BUILT   := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/termd
 TERMD_ELF     := $(OUT_BUILD)/termd.elf
-TERMD_SRC     := $(wildcard $(TERMD_DIR)/src/*.rs) $(TERMD_DIR)/Cargo.toml $(TERM_LIB_SRC) $(LOGIN_LIB_SRC)
 NAMESD_DIR     := userspace/services/namesd
 NAMESD_BUILT   := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/namesd
 NAMESD_ELF     := $(OUT_BUILD)/namesd.elf
-NAMESD_SRC     := $(NAMESD_DIR)/src/main.rs $(NAMESD_DIR)/src/service.rs $(NAMESD_DIR)/Cargo.toml $(NAMES_LIB_SRC) $(SRV_SRC)
 COMPMGR_DIR   := userspace/services/compmgr
 COMPMGR_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/compmgr
 COMPMGR_ELF   := $(OUT_BUILD)/compmgr.elf
-COMPMGR_SRC   := $(wildcard $(COMPMGR_DIR)/src/*.rs) $(COMPMGR_DIR)/Cargo.toml \
-                 $(NAMES_LIB_SRC) $(TERM_LIB_SRC) $(LOGIN_LIB_SRC) $(DECISIONS_LIB_SRC) $(PACKAGES_LIB_SRC)
 TOOLBOX_DIR   := userspace/services/toolbox
 TOOLBOX_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/toolbox
 TOOLBOX_ELF   := $(OUT_BUILD)/toolbox.elf
-TOOLBOX_SRC   := $(wildcard $(TOOLBOX_DIR)/src/*.rs) $(TOOLBOX_DIR)/Cargo.toml $(TOOLBOX_DIR)/build.rs crates/drivers/console/src/klog/wire.rs $(COREUTILS_LIB_SRC)
 COREUTIL_DIR   := userspace/services/coreutil
 COREUTIL_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/coreutil
 COREUTIL_ELF   := $(OUT_BUILD)/coreutil.elf
-COREUTIL_SRC   := $(wildcard $(COREUTIL_DIR)/src/*.rs) $(COREUTIL_DIR)/Cargo.toml $(COREUTILS_LIB_SRC)
 # The ring-3 ext4 server (Kconfig FS_EXT4_RING3) and its read-only parser.
-EXT4_LIB_SRC  := $(wildcard userspace/lib/ext4/src/*.rs) userspace/lib/ext4/Cargo.toml
 EXT4D_DIR     := userspace/services/ext4d
 EXT4D_BUILT   := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/ext4d
 EXT4D_ELF     := $(OUT_BUILD)/ext4d.elf
-EXT4D_SRC     = $(wildcard $(EXT4D_DIR)/src/*.rs) $(EXT4D_DIR)/Cargo.toml $(EXT4D_DIR)/build.rs $(EXT4_LIB_SRC) $(SRV_SRC)
 # The power tool (the kernel-hosted `power` endpoint).
 POWER_DIR     := userspace/services/power
 POWER_BUILT   := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/power
 POWER_ELF     := $(OUT_BUILD)/power.elf
-POWER_LIB_SRC := userspace/lib/power/src/lib.rs userspace/lib/power/Cargo.toml
-POWER_SRC     := $(POWER_DIR)/src/main.rs $(POWER_DIR)/src/policy.rs $(POWER_DIR)/Cargo.toml $(POWER_LIB_SRC)
 # The kernel tracer's reader (`Cap<Trace>`, the tracer's ops).
 TRACECTL_DIR  := userspace/services/tracectl
 TRACECTL_BUILT:= $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/tracectl
 TRACECTL_ELF  := $(OUT_BUILD)/tracectl.elf
-TRACECTL_SRC  := $(TRACECTL_DIR)/src/main.rs $(TRACECTL_DIR)/src/profile.rs $(TRACECTL_DIR)/Cargo.toml $(TRACECTL_DIR)/build.rs crates/core/trace/src/prof.rs
 # The decision query: the server (`Decisions` on `endpoint.decisions`, from
 # the introspection tree's admin records) and `why`, its client tool; both over
 # `userspace/lib/decisions`.
-AUDIT_LIB_SRC := userspace/lib/audit/src/lib.rs userspace/lib/audit/Cargo.toml
-DECISIONS_LIB_SRC := userspace/lib/decisions/src/lib.rs userspace/lib/decisions/Cargo.toml $(AUDIT_LIB_SRC)
 DECISD_DIR := userspace/services/decisd
 DECISD_BUILT:= $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/decisd
 DECISD_ELF := $(OUT_BUILD)/decisd.elf
-DECISD_SRC := $(DECISD_DIR)/src/main.rs $(DECISD_DIR)/src/bin.rs $(DECISD_DIR)/Cargo.toml $(DECISIONS_LIB_SRC) $(SRV_SRC)
 INPUTD_DIR := userspace/services/inputd
 INPUTD_BUILT:= $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/inputd
 INPUTD_ELF := $(OUT_BUILD)/inputd.elf
-INPUTD_SRC := $(INPUTD_DIR)/src/main.rs $(INPUTD_DIR)/src/focus.rs $(INPUTD_DIR)/Cargo.toml crates/core/devif/src/input.rs crates/drivers/input/wire/src/event.rs $(SRV_SRC)
 # The compositor (Kconfig COMPOSITOR): the sole holder of the Display interface and
 # the Secure Attention Key's trusted surface. It links the pixel engine and the
 # protocol library, and includes the framebuffer console's font.
 COMPSRV_DIR := userspace/services/compositor
 COMPSRV_BUILT:= $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/compositor
 COMPSRV_ELF := $(OUT_BUILD)/compsrv.elf
-COMPSRV_SRC := $(wildcard $(COMPSRV_DIR)/src/*.rs) $(COMPSRV_DIR)/Cargo.toml $(wildcard userspace/lib/compositor/src/*.rs userspace/lib/compose/src/*.rs) crates/core/devif/src/input.rs crates/core/devif/src/display.rs crates/drivers/fb/src/font.rs
 # The kernel log's sink (Kconfig KLOG): drains `MemObj klog.ring` into KLOGn.TXT;
 # it shares the ring's wire with the kernel and the toolbox's `log`.
 LOGD_DIR   := userspace/services/logd
 LOGD_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/logd
 LOGD_ELF   := $(OUT_BUILD)/logd.elf
-LOGSTORE_LIB_SRC := $(wildcard userspace/lib/logstore/src/*.rs) userspace/lib/logstore/Cargo.toml crates/drivers/console/src/klog/wire.rs crates/core/seclog/src/lib.rs crates/core/seclog/src/text.rs
-LOGD_SRC   := $(LOGD_DIR)/src/main.rs $(LOGD_DIR)/src/keep.rs $(LOGD_DIR)/Cargo.toml $(LOGD_DIR)/build.rs $(LOGSTORE_LIB_SRC)
 WHY_DIR       := userspace/services/why
 WHY_ELF       := $(OUT_BUILD)/why.elf
 # The ported programs (third_party/ports; `make ports`, mk/userspace.mk): one directory per ISA.
 RG_ELF        := $(OUT_BUILD)/ports/riscv64/rg.elf
 FD_ELF        := $(OUT_BUILD)/ports/riscv64/fd.elf
 KIBI_ELF      := $(OUT_BUILD)/ports/riscv64/kibi.elf
-WHY_SRC       := $(WHY_DIR)/src/main.rs $(WHY_DIR)/src/cli.rs $(WHY_DIR)/Cargo.toml $(DECISIONS_LIB_SRC)
 # Signed application packages: the installer (`Packages` on
 # `endpoint.packages`) and `pkg`, its client tool, over `userspace/lib/packages`
 # and the format/verification/admission in `crates/core/pkg`. The installer
 # verifies the signed topology with the topology key, so it is built twice like
 # the ML service (see MLSRV_KEY_FEATURES below): `build/pkgd.elf` with the test
 # key for the QEMU disks, `build/board/pkgd.elf` with the named key for a board.
-PACKAGES_LIB_SRC := $(shell find userspace/lib/packages/src crates/core/pkg/src -maxdepth 1 -name '*.rs' -not -name '* [0-9]*') \
-               userspace/lib/packages/Cargo.toml crates/core/pkg/Cargo.toml
 PKGD_DIR      := userspace/services/pkgd
-TLS_LIB_SRC   := $(shell find userspace/lib/tls/src -maxdepth 1 -name '*.rs' -not -name '* [0-9]*') userspace/lib/tls/Cargo.toml
 PKGD_ELF      := $(OUT_BUILD)/pkgd.elf
 PKG_DIR       := userspace/services/pkg
 PKG_BUILT     := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/pkg
 PKG_ELF       := $(OUT_BUILD)/pkg.elf
-PKG_SRC       := $(PKG_DIR)/src/main.rs $(PKG_DIR)/Cargo.toml $(PACKAGES_LIB_SRC)
-RPC_LIB_SRC   := $(wildcard userspace/lib/rpc/src/*.rs) userspace/lib/rpc/Cargo.toml
 RPCSRV_DIR    := userspace/services/rpcsrv
 RPCSRV_BUILT  := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/rpcsrv
 RPCSRV_ELF    := $(OUT_BUILD)/rpcsrv.elf
-RPCSRV_SRC    := $(RPCSRV_DIR)/src/main.rs $(RPCSRV_DIR)/Cargo.toml $(RPC_LIB_SRC) $(DECISIONS_LIB_SRC)
 # The Zenoh gateway (Kconfig ZENOH_GW) over the in-tree Zenoh codec.
-ZENOH_LIB_SRC := $(wildcard userspace/lib/zenoh/src/*.rs) userspace/lib/zenoh/Cargo.toml
 ZENOHD_DIR    := userspace/services/zenohd
 ZENOHD_BUILT  := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/zenohd
 ZENOHD_ELF    := $(OUT_BUILD)/zenohd.elf
 # The relay of the QUIC link (Kconfig RPC_QUIC): a std program (userspace/lib/quic), its recipes with the SDK's.
 RPCQUIC_ELF   := $(OUT_BUILD)/rpcquic.elf
-ZENOHD_SRC    := $(wildcard $(ZENOHD_DIR)/src/*.rs) $(ZENOHD_DIR)/Cargo.toml $(ZENOH_LIB_SRC) $(DECISIONS_LIB_SRC) $(UALLOC_SRC)
 # The PTP daemon (Kconfig PTPD).
 PTPD_DIR    := userspace/services/ptpd
 PTPD_BUILT  := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/ptpd
 PTPD_ELF    := $(OUT_BUILD)/ptpd.elf
-PTPD_SRC     := $(wildcard $(PTPD_DIR)/src/*.rs) $(PTPD_DIR)/Cargo.toml $(PTPD_DIR)/build.rs
 
 # The audio server (Kconfig AUDIOD).
 AUDIOD_DIR   := userspace/services/audiod
 AUDIOD_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/audiod
 AUDIOD_ELF   := $(OUT_BUILD)/audiod.elf
-AUDIOD_SRC   := $(wildcard $(AUDIOD_DIR)/src/*.rs) $(AUDIOD_DIR)/Cargo.toml $(SRV_SRC)
 # The MCP bridge (Kconfig MCP_BRIDGE) over the in-tree MCP codec and the RPC
 # transport's warrant token.
-MCP_LIB_SRC   := $(wildcard userspace/lib/mcp/src/*.rs) userspace/lib/mcp/Cargo.toml
 MCPD_DIR      := userspace/services/mcpd
 MCPD_BUILT    := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/mcpd
 MCPD_ELF      := $(OUT_BUILD)/mcpd.elf
-MCPD_SRC      := $(wildcard $(MCPD_DIR)/src/*.rs) $(MCPD_DIR)/Cargo.toml $(MCP_LIB_SRC) $(RPC_LIB_SRC) $(DECISIONS_LIB_SRC) $(UALLOC_SRC)
 # The SSH server (Kconfig SSHD, default n). It pulls in the terminal
 # server's line discipline and the shell's path and spawn-request modules with
 # #[path], so their files are among its sources.
 SSHD_DIR      := userspace/services/sshd
 SSHD_BUILT    := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/sshd
 SSHD_ELF      := $(OUT_BUILD)/sshd.elf
-SSHD_SRC      := $(wildcard $(SSHD_DIR)/src/*.rs) $(SSHD_DIR)/Cargo.toml userspace/services/termd/src/disc.rs userspace/services/termd/src/edit.rs \
-                 userspace/services/sh/src/path.rs userspace/services/sh/src/req.rs $(COREUTILS_LIB_SRC) $(UALLOC_SRC)
 # The login service (Kconfig CONSOLE_LOGIN, default n): the Login object's
 # server. The interface (`LOGIN_LIB_SRC`, above) is a library of its own.
 AUDREF_DIR    := userspace/services/audref
 AUDREF_BUILT  := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/audref
 AUDREF_ELF    := $(OUT_BUILD)/audref.elf
-AUDREF_SRC    := $(wildcard $(AUDREF_DIR)/src/*.rs) $(AUDREF_DIR)/Cargo.toml $(AUDREF_DIR)/build.rs $(AUDIT_LIB_SRC) $(LOGSTORE_LIB_SRC)
 LOGIND_DIR    := userspace/services/logind
 LOGIND_BUILT  := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/logind
 LOGIND_ELF    := $(OUT_BUILD)/logind.elf
-LOGIND_SRC    := $(wildcard $(LOGIND_DIR)/src/*.rs) $(LOGIND_DIR)/Cargo.toml $(LOGIN_LIB_SRC)
 # Hypervisor H1: the ring-3 virtual-machine monitor (the device models of a guest).
 VMMD_DIR      := userspace/services/vmmd
 VMMD_BUILT    := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/vmmd
 VMMD_ELF      := $(OUT_BUILD)/vmmd.elf
-VMMD_SRC      := $(wildcard $(VMMD_DIR)/src/*.rs) $(VMMD_DIR)/Cargo.toml $(VMMD_DIR)/build.rs $(wildcard crates/drivers/virtio-proto/src/*.rs)
 # Kconfig PERSONALITY_LINUX_RUNTIME: the ring-3 half of the Linux personality
 # (userspace/lib/linux_rt behind userspace/services/lxrt). Not a disk image:
 # the kernel embeds it (`include_bytes!` in kernel/src/boot/seams.rs) and maps
@@ -293,9 +253,6 @@ VMMD_SRC      := $(wildcard $(VMMD_DIR)/src/*.rs) $(VMMD_DIR)/Cargo.toml $(VMMD_
 LXRT_DIR      := userspace/services/lxrt
 LXRT_BUILT    := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/lxrt
 LXRT_ELF      := $(OUT_BUILD)/linux_rt.elf
-LXRT_SRC      := $(LXRT_DIR)/src/main.rs $(LXRT_DIR)/Cargo.toml $(LXRT_DIR)/build.rs \
-                 userspace/lib/linux_rt/src/lib.rs userspace/lib/linux_rt/Cargo.toml \
-                 $(wildcard crates/core/linux-abi/src/*.rs) $(wildcard crates/core/abi/src/*.rs)
 LXRT_TARGET_AARCH64 := aarch64-unknown-none-softfloat
 # rustc's own soft-float x86_64 target (no SSE: see lxrt/build.rs).
 LXRT_TARGET_X86_64 := x86_64-unknown-none
@@ -315,10 +272,29 @@ LXRT_UFLAGS_X86_64 = --target $(LXRT_TARGET_X86_64) \
 LXRT_FEATURE_FLAGS = $(if $(LXRT_FEATURES),--features $(LXRT_FEATURES))
 LXRT_FORCE         = $(if $(or $(LXRT_FEATURES),$(LXRT_REBUILD)),FORCE)
 LXRT_NEED     = $(shell grep -qs '^CONFIG_PERSONALITY_LINUX_RUNTIME=y' $(or $(KCONFIG_CONFIG),.config) </dev/null && echo yes)
+# Kconfig PERSONALITY_LINUX: the Linux personality's vDSO, one shared object per ISA
+# (crates/core/linux-vdso/object over crates/core/linux-vdso). Not a disk image: the kernel
+# embeds it (`include_bytes!` in kernel/src/boot/seams.rs), so it joins the prerequisites of
+# the image-hash tables like the runtime above.
+LXVDSO_DIR  := crates/core/linux-vdso/object
+LXVDSO_SO   := $(OUT_BUILD)/linux-vdso-riscv64.so
+LXVDSO_TARGET_RISCV64 := riscv64imac-unknown-none-elf
+LXVDSO_TARGET_AARCH64 := aarch64-unknown-none-softfloat
+LXVDSO_TARGET_X86_64  := x86_64-unknown-none
+# Position-independent code, the code model that suits each ISA's loader, and on x86_64 calls
+# through the PLT (no GOT entry to relocate).
+# The root .cargo/config.toml names rustflags for this very target (the kernel's linker script), and
+# `--config` rustflags merge into them: RUSTFLAGS replaces them, so riscv64 passes its set that way.
+LXVDSO_RUSTFLAGS_RISCV64 = --cfg=azos_stable_metadata_$(USPACE_METADATA_TAG) -C relocation-model=pic -C code-model=medium
+LXVDSO_UFLAGS_RISCV64 = --target $(LXVDSO_TARGET_RISCV64)
+LXVDSO_UFLAGS_AARCH64 = --target $(LXVDSO_TARGET_AARCH64) \
+	--config 'target.$(LXVDSO_TARGET_AARCH64).rustflags=["--cfg=azos_stable_metadata_$(USPACE_METADATA_TAG)","-C","relocation-model=pic","-C","code-model=small"]'
+LXVDSO_UFLAGS_X86_64 = --target $(LXVDSO_TARGET_X86_64) \
+	--config 'target.$(LXVDSO_TARGET_X86_64).rustflags=["--cfg=azos_stable_metadata_$(USPACE_METADATA_TAG)","-C","relocation-model=pic","-C","code-model=small","-Zplt=yes"]'
+LXVDSO_NEED = $(shell grep -qs '^CONFIG_PERSONALITY_LINUX=y' $(or $(KCONFIG_CONFIG),.config) </dev/null && echo yes)
 # The other privileged families' tools, one crate with one binary
 # each (`FLIGHT.ELF`, `BEHAVIOR.ELF`, `CONFIG.ELF`, `OTA.ELF`).
 FAMTOOLS_DIR  := userspace/services/famtools
-FAMTOOLS_SRC  := $(wildcard $(FAMTOOLS_DIR)/src/*.rs $(FAMTOOLS_DIR)/src/bin/*.rs) $(FAMTOOLS_DIR)/Cargo.toml
 FAMTOOLS_OUT  := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release
 FLIGHT_ELF    := $(OUT_BUILD)/flight.elf
 BEHAVIOR_ELF  := $(OUT_BUILD)/behavior.elf
@@ -326,9 +302,11 @@ CONFIG_ELF    := $(OUT_BUILD)/config.elf
 OTA_ELF       := $(OUT_BUILD)/ota.elf
 FAM_ELFS      := $(FLIGHT_ELF) $(BEHAVIOR_ELF) $(CONFIG_ELF) $(OTA_ELF)
 # Every Kconfig file (the root, config/Kconfig, the topic files under
-# config/*/ and the generated config/Kconfig.userspace): an expanded config
-# depends on all of them. iCloud's "NAME 2" duplicates are not sources.
-KCONFIG_FILES := Kconfig $(shell find config -name 'Kconfig*' -not -name '* [0-9]*' | sort)
+# config/*/, the generated config/Kconfig.userspace and the ones config/Kconfig
+# sources from beside their code): an expanded config depends on all of them.
+# iCloud's "NAME 2" duplicates are not sources.
+KCONFIG_FILES := Kconfig $(shell find config -name 'Kconfig*' -not -name '* [0-9]*' | sort) \
+                 $(filter-out config/%,$(shell sed -n 's/^source "\(.*\)"$$/\1/p' config/Kconfig))
 # The hardened ring-3 allocator (userspace/lib/ualloc, Kconfig USER_ALLOC_*):
 # its knobs reach the program through azos_limits, so the configuration is an
 # input of the programs that link it (KCONFIG_CONFIG is defined further down).
@@ -340,14 +318,6 @@ UALLOC_SRC    := $(wildcard userspace/lib/ualloc/src/*.rs) userspace/lib/ualloc/
 LXSRV_DIR     := userspace/services/lxsrv
 LXSRV_BUILT   := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/lxsrv
 LXSRV_ELF     := $(OUT_BUILD)/lxsrv.elf
-LXSRV_SRC     := $(wildcard $(LXSRV_DIR)/src/*.rs) $(LXSRV_DIR)/Cargo.toml \
-                 $(wildcard crates/core/relobj/src/*.rs) crates/core/relobj/Cargo.toml \
-                 $(wildcard crates/drivers/lx/loader/src/*.rs crates/drivers/lx/loader/src/rewrite/*.rs) \
-                 crates/drivers/lx/loader/Cargo.toml \
-                 $(wildcard crates/drivers/lx/emul/src/*.rs crates/drivers/lx/emul/src/switch/*.rs) \
-                 crates/drivers/lx/emul/Cargo.toml \
-                 $(wildcard crates/core/personality/src/*.rs) crates/core/personality/Cargo.toml \
-                 $(UALLOC_SRC)
 # Three more standalone Rust ring-3 ELFs. They compiled and were never once
 # executed: nothing built them (they are absent from the `userspace:` target
 # below), so nothing copied them to a disk image and nothing could exec them.
@@ -433,7 +403,7 @@ comma := ,
 # value builds into its own directories and its own digest table, which the
 # kernel of that granule binds (crates/core/caps/src/seccomp.rs):
 #   make AARCH64_PAGE_SIZE=16384 build/image_hashes_aarch64_16k.rs  -> build/aarch64-16k/*.elf
-#   make AARCH64_PAGE_SIZE=16384 aarch64                            -> build/kernel-aarch64-16k.img
+#   make AARCH64_PAGE_SIZE=16384 kernel-aarch64                            -> build/kernel-aarch64-16k.img
 # With an aarch64 configuration it is the configuration's (CONFIG_PAGE_SHIFT).
 ifeq ($(KCONFIG_ISA),aarch64)
 KCONFIG_PAGE_SHIFT := $(shell sed -n 's/^CONFIG_PAGE_SHIFT=//p' '$(KCONFIG_CONFIG)')
@@ -512,6 +482,7 @@ LOGIND_ELF_AARCH64    := $(AARCH64_DIR)/logind.elf
 AUDREF_ELF_AARCH64    := $(AARCH64_DIR)/audref.elf
 VMMD_ELF_AARCH64      := $(AARCH64_DIR)/vmmd.elf
 LXRT_ELF_AARCH64      := $(AARCH64_DIR)/linux_rt.elf
+LXVDSO_SO_AARCH64    := $(AARCH64_DIR)/linux-vdso-aarch64.so
 FLIGHT_ELF_AARCH64    := $(AARCH64_DIR)/flight.elf
 BEHAVIOR_ELF_AARCH64  := $(AARCH64_DIR)/behavior.elf
 CONFIG_ELF_AARCH64    := $(AARCH64_DIR)/config.elf
@@ -532,6 +503,12 @@ MEMPRESS_ELF_AARCH64  := $(AARCH64_DIR)/mempress.elf
 ACCEL_ELF_AARCH64  := $(AARCH64_DIR)/accel.elf
 SDKTEST_ELF_AARCH64   := $(AARCH64_DIR)/sdktest.elf
 VSBENCH_ELF_AARCH64   := $(AARCH64_DIR)/vsbench.elf
+
+USER_LTO_TABLE := tools/build/user_lto_class.tsv
+USER_LTO_SH := $(CURDIR)/tools/build/user_lto.sh
+# The wrapper resolves the profile during recipe expansion, so make -n shows
+# the same Cargo environment as a real build.
+USER_LTO_ENV = CARGO_PROFILE_RELEASE_LTO=$(or $(shell sh $(USER_LTO_SH) '$(@F)' '$(KCONFIG_CONFIG)' '$(USER_LTO_TABLE)' '$(1)'),$(error No user LTO profile for $@))
 
 # Every Rust ring-3 program links crates/core/libsys. Cargo tracks that path
 # dependency, but only if make invokes cargo at all: without libsys listed as a
@@ -559,22 +536,16 @@ SYSIMG_RECORDS := $(OUT_BUILD)/sysimg/link
 # A program Kconfig SYSIMAGE_STATIC names is built as with the option off
 # (`SYSIMG_CLIENT :=` on its targets, mk/system.mk).
 SYSIMG_CLIENT = $(SYSIMG_ON)
-SYSIMG_ENV = $(if $(SYSIMG_CLIENT),CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 AZOS_SYSIMG_RECORD='$(SYSIMG_RECORDS)' )
+SYSIMG_ENV = $(call USER_LTO_ENV,$(SYSIMG_CLIENT)) $(if $(SYSIMG_CLIENT),CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 AZOS_SYSIMG_RECORD='$(SYSIMG_RECORDS)' )
 SYSIMG_RUSTFLAG = $(if $(SYSIMG_CLIENT),$(comma)"-C"$(comma)"linker=$(CURDIR)/tools/build/sysimage_ld.py")
-# The link mode, a prerequisite of every ring-3 ELF (LIBSYS_SRC): turning the
-# option on or off relinks them all.
+# The ring-3 Cargo builds depend on this stamp so a change to the link modes
+# invokes Cargo again even when the program's sources have not changed.
 SYSIMG_MODE := $(OUT_BUILD)/sysimage.mode
-SYSIMG_MODE_WORD := $(if $(SYSIMG_ON),no-lto cgu=1 sysimage_ld static=$(subst ",,$(shell sed -n 's/^CONFIG_SYSIMAGE_STATIC=//p' '$(KCONFIG_CONFIG)' 2>/dev/null)))
+SYSIMG_MODE_WORD := $(if $(SYSIMG_ON),no-lto cgu=1 sysimage_ld static=$(subst ",,$(shell sed -n 's/^CONFIG_SYSIMAGE_STATIC=//p' '$(KCONFIG_CONFIG)' 2>/dev/null))) \
+    $(shell sed -n '/^CONFIG_USER_LTO_.*=y$$/p' '$(KCONFIG_CONFIG)' 2>/dev/null)
 LIBSYS_DIR := crates/core/libsys
 # The ring-3 server runtime (userspace/lib/srv), for the images built on it.
-SRV_SRC = userspace/lib/srv/Cargo.toml $(wildcard userspace/lib/srv/src/*.rs)
-LIBSYS_SRC := $(LIBSYS_DIR)/Cargo.toml $(LIBSYS_DIR)/src/lib.rs \
-              $(shell find $(LIBSYS_DIR)/src -maxdepth 1 -name '*.rs' -not -name '* [0-9]*') \
-              crates/core/abi/Cargo.toml $(shell find crates/core/abi/src -name '*.rs' -not -name '* [0-9]*') \
-              crates/core/rings/Cargo.toml $(shell find crates/core/rings/src -name '*.rs' -not -name '* [0-9]*') \
-              crates/core/ktest/Cargo.toml $(shell find crates/core/ktest/src -name '*.rs' -not -name '* [0-9]*') \
-              crates/core/libsys-macros/Cargo.toml $(shell find crates/core/libsys-macros/src -name '*.rs' -not -name '* [0-9]*') \
-              Cargo.toml userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
+CRNG_SRC := crates/core/crypto/crng/Cargo.toml $(shell find crates/core/crypto/crng/src -name '*.rs' -not -name '* [0-9]*')
 # (libsys takes `azos_abi` from the root workspace manifest, so the abi
 # sources and that manifest are prerequisites of every ring-3 ELF as well, and
 # so is the rustc wrapper below, which decides their bytes.)
@@ -643,7 +614,8 @@ RV_UFLAGS = --target $(USER_SPECS)/$(TARGET_RISCV64_USER).json \
 SDK_TARGET_DIR := $(OUT_BUILD)/sdk/target
 SDK_SRC := $(shell find sdk -type f -not -name '* [0-9]*') tools/build/sdk_std.py tools/build/sdk_cargo.py tools/build/sdk_build.py \
            crates/core/stdrt/Cargo.toml $(shell find crates/core/stdrt/src -name '*.rs' -not -name '* [0-9]*') \
-           crates/core/libsys/src/pure.rs crates/core/abi/Cargo.toml \
+           tools/build/kconfig_to_cargo.py crates/core/libsys/src/pure.rs crates/core/libsys/src/rand.rs \
+           $(CRNG_SRC) crates/core/abi/Cargo.toml \
            $(shell find crates/core/abi/src -name '*.rs' -not -name '* [0-9]*') \
            userspace/lib/ualloc/Cargo.toml $(shell find userspace/lib/ualloc/src -name '*.rs' -not -name '* [0-9]*') \
            userspace/rustc_stable_metadata.py third_party/VENDOR_PIN
@@ -661,9 +633,9 @@ SDK_KCONFIG_x86_64  = $(X86_64_KCONFIG)
 SDK_PAGE_riscv64    = 4096
 SDK_PAGE_aarch64    = $(AARCH64_PAGE_SIZE)
 SDK_PAGE_x86_64     = 4096
-SDK_CARGO_riscv64   = $(PYTHON) tools/build/sdk_cargo.py --isa riscv64 --kconfig $(SDK_KCONFIG_riscv64) --sdk $(SDK_DIR_riscv64)
-SDK_CARGO_aarch64   = $(PYTHON) tools/build/sdk_cargo.py --isa aarch64 --kconfig $(SDK_KCONFIG_aarch64) --page-size $(SDK_PAGE_aarch64) --sdk $(SDK_DIR_aarch64)
-SDK_CARGO_x86_64    = $(PYTHON) tools/build/sdk_cargo.py --isa x86_64 --kconfig $(SDK_KCONFIG_x86_64) --sdk $(SDK_DIR_x86_64)
+SDK_CARGO_riscv64   = $(if $(filter %.elf,$@),$(call USER_LTO_ENV) )$(PYTHON) tools/build/sdk_cargo.py --isa riscv64 --kconfig $(SDK_KCONFIG_riscv64) --sdk $(SDK_DIR_riscv64)
+SDK_CARGO_aarch64   = $(if $(filter %.elf,$@),$(call USER_LTO_ENV) )$(PYTHON) tools/build/sdk_cargo.py --isa aarch64 --kconfig $(SDK_KCONFIG_aarch64) --page-size $(SDK_PAGE_aarch64) --sdk $(SDK_DIR_aarch64)
+SDK_CARGO_x86_64    = $(if $(filter %.elf,$@),$(call USER_LTO_ENV) )$(PYTHON) tools/build/sdk_cargo.py --isa x86_64 --kconfig $(SDK_KCONFIG_x86_64) --sdk $(SDK_DIR_x86_64)
 SDK_BUILD_riscv64   = $(SDK_CARGO_riscv64) --target-dir $(SDK_TARGET_DIR) -- build --release
 SDK_BUILD_aarch64   = $(SDK_CARGO_aarch64) --target-dir $(SDK_TARGET_DIR)$(AARCH64_PG_SUFFIX) -- build --release
 SDK_BUILD_x86_64    = $(SDK_CARGO_x86_64) --target-dir $(SDK_TARGET_DIR) -- build --release
@@ -774,9 +746,10 @@ IMAGE_HASHES := $(OUT_BUILD)/image_hashes.rs
 BOARD_DIR := $(OUT_BUILD)/board
 # What the signed-topology emitter reads (its targets are
 # near the end of this file, with the rest of the topology rules).
+TOPOLOGY_SRCS := $(shell find crates/core/topology/src -name '* [0-9]*' -prune -o -name '*.rs' -print)
 TOPO_EMIT_DEPS := tests/host/topology-tests/src/bin/topo_emit.rs tests/host/topology-tests/Cargo.toml \
 	crates/core/topology/build.rs crates/core/topology/Cargo.toml kernel/Cargo.toml config/subsys/Kconfig.drivers \
-	$(shell find crates/core/topology/src -maxdepth 1 -name '*.rs' -not -name '* [0-9]*')
+	$(TOPOLOGY_SRCS)
 MLSRV_ELF_BOARD := $(BOARD_DIR)/mlsrv.elf
 PKGD_ELF_BOARD := $(BOARD_DIR)/pkgd.elf
 # A board has no virtio device: the ring-3 virtio-rng driver is not on its volume. Nor is the
@@ -940,7 +913,7 @@ AARCH64_USER_ELFS := $(foreach e,$(IMAGE_ELFS_AARCH64),$(word 2,$(subst =, ,$(e)
 
 # ── aarch64 kernel (QEMU virt) ───────────────────────────────────────────────
 # The aarch64 kernel `make build` builds with an aarch64 configuration (the
-# internal `aarch64` target). Three things differ from RISC-V, and each is
+# internal `kernel-aarch64` target). Three things differ from RISC-V, and each is
 # here on purpose:
 #
 #  * Its own expanded configuration. AARCH64_DEFCONFIG (the .config at
@@ -963,7 +936,7 @@ AARCH64_USER_ELFS := $(foreach e,$(IMAGE_ELFS_AARCH64),$(word 2,$(subst =, ,$(e)
 AARCH64_TARGET   := aarch64-unknown-none-softfloat
 AARCH64_LINKER   := arch/aarch64/boot/linker-aarch64.ld
 AARCH64_KCONFIG  := $(OUT_BUILD)/aarch64$(AARCH64_PG_SUFFIX).config
-# `make aarch64 AARCH64_DEFCONFIG=<file> AARCH64_KCONFIG=<expanded> AARCH64_IMG=<image> ...` builds another
+# `make kernel-aarch64 AARCH64_DEFCONFIG=<file> AARCH64_KCONFIG=<expanded> AARCH64_IMG=<image> ...` builds another
 # configuration beside the default one (`make azos-guest`, the x86_64 `X86_64_DEFCONFIG` shape).
 # With an aarch64 configuration it is that configuration (`make build`).
 ifeq ($(KCONFIG_ISA),aarch64)
@@ -987,7 +960,7 @@ QEMU_AARCH64_KERNEL_FLAGS := -cpu max,pauth=on -smp 2 -nographic
 
 # ── x86_64: build and boot (QEMU microvm, PVH) ─────────────────────────────
 # With an x86_64 configuration `make build` builds the kernel ELF (the internal
-# `x86_64` target) and `make qemu` boots it on `-M microvm` (PVH entry via
+# `kernel-x86_64` target) and `make qemu` boots it on `-M microvm` (PVH entry via
 # -kernel, COM1 on stdio, isa-debug-exit so a stop ends QEMU with a status).
 # X86_64_SELECT is a selection on the configuration (`make x86_64
 # X86_64_SELECT=ktest`, tools/build/kconfig_to_cargo.py --select).
@@ -1110,7 +1083,9 @@ LXHELLO_ELF_X86_64   := $(X86_64_DIR)/lxhello.elf
 # image. `yes` when the x86_64 configuration asks for it (the generated
 # configuration may not exist yet when this is read: its defconfig counts too).
 LXRT_ELF_X86_64      := $(X86_64_DIR)/linux_rt.elf
+LXVDSO_SO_X86_64      := $(X86_64_DIR)/linux-vdso-x86_64.so
 LXRT_NEED_X86_64      = $(shell grep -qs '^CONFIG_PERSONALITY_LINUX_RUNTIME=y' $(X86_64_KCONFIG) $(X86_64_DEFCONFIG) </dev/null && echo yes)
+LXVDSO_NEED_X86_64    = $(shell grep -qs '^CONFIG_PERSONALITY_LINUX=y' $(X86_64_KCONFIG) $(X86_64_DEFCONFIG) </dev/null && echo yes)
 IMAGE_ELFS_X86_64 := HELLO.ELF=$(HELLO_ELF_X86_64) SYSTEST.ELF=$(SYSTEST_ELF_X86_64) UHELLO.ELF=$(UHELLO_ELF_X86_64) EPSRV.ELF=$(EPSRV_ELF_X86_64) ABICHILD.ELF=$(ABICHILD_ELF_X86_64) \
               REFLEX.ELF=$(REFLEX_ELF_X86_64) COMPCLI.ELF=$(COMPCLI_ELF_X86_64) \
               ABITEST.ELF=$(ABITEST_ELF_X86_64) IPCTEST.ELF=$(IPCTEST_ELF_X86_64) MEMPRESS.ELF=$(MEMPRESS_ELF_X86_64) ACCEL.ELF=$(ACCEL_ELF_X86_64) \
@@ -1206,7 +1181,7 @@ secboot_key_env = $(if $(call secboot_dev,$(1)),PROD_PUBKEY_PATH=$(CURDIR)/tools
 SECBOOT_SUFFIX = $(if $(call secboot_dev,$(SYSTEM_KCONFIG)),-signed)
 
 SYSTEM_KCONFIG := $(SYSTEM_KCONFIG_$(KCONFIG_ISA))
-SYSTEM_KERNEL  := $(KCONFIG_ISA)
+SYSTEM_KERNEL  := kernel-$(KCONFIG_ISA)
 SYSTEM_VOLUME   = $(SYSTEM_VOLUME_$(KCONFIG_ISA))
 TARGET         := $(TARGET_$(KCONFIG_ISA))
 USER_TARGET    := $(USER_TARGET_$(KCONFIG_ISA))

@@ -232,7 +232,7 @@ impl DomainReclaim<'_> {
     fn free_obj(&mut self) {
         if let Some(f) = self.held.take() {
             self.ages.evicted(memobj::pool_container(f.ident) as usize, f.idx);
-            let _ = pmm::free_page(f.frame);
+            pmm::free_page(f.frame);
         }
     }
 
@@ -241,7 +241,7 @@ impl DomainReclaim<'_> {
         // The frame is the object's again unless the object ended meanwhile; no leaf is written, the next access faults and installs it.
         let back = f.state == FlightState::Out && memobj::memobj_swap_put_back(f.ident, f.idx, f.frame.as_usize());
         if !back {
-            let _ = pmm::free_page(f.frame);
+            pmm::free_page(f.frame);
         }
         store_ended();
     }
@@ -299,7 +299,7 @@ impl DomainReclaim<'_> {
     fn free_anon(&mut self) {
         if let Some(f) = self.flight.take() {
             self.ages.evicted(f.space.root(), f.va / PAGE_SIZE);
-            let _ = pmm::free_page(f.frame);
+            pmm::free_page(f.frame);
             Self::finish(f);
         }
     }
@@ -326,7 +326,7 @@ impl DomainReclaim<'_> {
             ARCH.flush_tlb_page(f.va);
         } else {
             // The page is gone (unmapped meanwhile): the frame was never anyone else's.
-            let _ = pmm::free_page(f.frame);
+            pmm::free_page(f.frame);
         }
         Self::finish(f);
     }
@@ -479,7 +479,7 @@ const RESV_MIN_FREE_BLOCKS: usize = 4;
 /// Give the frames of a broken reservation that no thread holds back to the allocator.
 fn release_unused(r: resv::Resv) {
     for pa in r.unused() {
-        let _ = pmm::free_page(PhysAddr::new(pa));
+        pmm::free_page(PhysAddr::new(pa));
     }
 }
 
@@ -619,13 +619,13 @@ impl Source {
     pub(super) fn give_back(self, root: usize, block: usize) {
         match self {
             Source::Plain(f) => {
-                let _ = pmm::free_page(f);
+                pmm::free_page(f);
             }
             Source::Held(_) => {}
             Source::Run { run, idx, frame } => {
                 // The reservation takes it back; if it is gone, the frame is this thread's to free.
                 if !RESVS.lock_irqsave().unclaim(root, block, run, idx) {
-                    let _ = pmm::free_page(frame);
+                    pmm::free_page(frame);
                 }
             }
         }
@@ -645,7 +645,7 @@ fn make_reservation(root: usize, block: usize) -> bool {
     if !kept {
         // Full, or another thread's was in first: ours goes back whole.
         for i in 0..resv::BLOCK_PAGES {
-            let _ = pmm::free_page(PhysAddr::new(run.as_usize() + i * PAGE_SIZE));
+            pmm::free_page(PhysAddr::new(run.as_usize() + i * PAGE_SIZE));
         }
         return RESVS.lock_irqsave().find(root, block).is_some();
     }
@@ -757,6 +757,7 @@ pub fn reserve_file(
     shared: bool,
     obj: u32,
     off: usize,
+    lease: u32,
 ) -> Result<(), MapError> {
     if !vmm::user_range_vacant(r.root(), start, end) {
         return Err(MapError::Overlap);
@@ -764,7 +765,7 @@ pub fn reserve_file(
     {
         let mut sp = r.lock().ok_or(MapError::Full)?;
         sp.open();
-        let res = sp.set.insert(Mapping::file(start, end, write, shared, obj, off));
+        let res = sp.set.insert(Mapping::file(start, end, write, shared, obj, off).leased(lease));
         if res.is_err() {
             if sp.set.is_empty() {
                 sp.close();
@@ -881,11 +882,12 @@ pub struct FileRegion {
     /// The page of the object `start` is.
     pub off: usize,
     pub shared: bool,
+    pub lease: u32,
 }
 
 impl FileRegion {
     /// What an array of them starts as.
-    pub const NONE: FileRegion = FileRegion { start: 0, end: 0, obj: 0, off: 0, shared: false };
+    pub const NONE: FileRegion = FileRegion { start: 0, end: 0, obj: 0, off: 0, shared: false, lease: crate::mapping::NO_LEASE };
 }
 
 /// `Invalid` when the range would cut a file mapping. `Full` when `out` is too short. Nothing changes.
@@ -902,7 +904,7 @@ pub fn file_regions_in(r: SpaceRef, s: usize, e: usize, out: &mut [FileRegion]) 
                 if n == out.len() {
                     return Err(MapError::Full);
                 }
-                out[n] = FileRegion { start: m.start, end: m.end, obj, off: m.off, shared };
+                out[n] = FileRegion { start: m.start, end: m.end, obj, off: m.off, shared, lease: m.lease };
                 n += 1;
             }
         }

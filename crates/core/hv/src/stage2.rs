@@ -1,16 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Guest-physical mapping of a memory object's frames into stage-2.
-//!
-//! The kernel passes a [`FrameSource`] (frame `i` at host-physical `a`) and
-//! pins the object until `destroy`. A kernel frame is one translation granule;
-//! stage-2 maps 4 KiB pages, so one frame is `frame_bytes / 4096` guest pages.
+//! A kernel frame is one translation granule. Stage-2 pages are 4 KiB, so one frame covers `frame_bytes / 4096` guest pages.
 
 use azos_arch_api::{Hypervisor, Stage2Root, StageError, StagePerms, StageTableMem, STAGE_PAGE};
 
-/// The frames of one memory object, in order.
 pub trait FrameSource {
-    /// Frames in the object.
     fn frames(&self) -> usize;
     /// Host-physical address of frame `idx`, `None` past the end.
     fn frame(&self, idx: usize) -> Option<u64>;
@@ -18,18 +12,15 @@ pub trait FrameSource {
     fn frame_bytes(&self) -> u64;
 }
 
-/// Why a mapping stopped. Pages mapped before the error are unmapped again,
-/// so a refused `map_frames` leaves the leaf entries as they were. Interior
-/// table pages stay until [`Hypervisor::stage2_destroy`].
+/// On failure the leaves written so far are unmapped again.
+/// Interior table pages stay until [`Hypervisor::stage2_destroy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MapFailure {
     pub err: StageError,
-    /// The guest-physical address of the page that could not be mapped.
     pub at: u64,
 }
 
-/// Map every frame of `src` at consecutive guest-physical addresses from `gpa`.
-/// Returns the bytes mapped.
+/// Consecutive guest pages from `gpa`. Returns the bytes mapped.
 pub fn map_frames(
     hv: &dyn Hypervisor,
     s2: &Stage2Root,
@@ -54,7 +45,7 @@ pub fn map_frames(
     let mut at = gpa;
     for i in 0..src.frames() {
         let Some(base) = src.frame(i) else {
-            // The object shrank under us: what is mapped is a prefix.
+            // The object shrank. Only a prefix got mapped.
             rollback(hv, s2, mem, gpa, at);
             return Err(MapFailure { err: StageError::NotMapped, at });
         };
@@ -71,7 +62,6 @@ pub fn map_frames(
     Ok(at - gpa)
 }
 
-/// Unmap what a failed call had mapped in `[from, to)`.
 fn rollback(hv: &dyn Hypervisor, s2: &Stage2Root, mem: &mut dyn StageTableMem, from: u64, to: u64) {
     if cfg!(feature = "canary-no-rollback") {
         return;
@@ -83,9 +73,8 @@ fn rollback(hv: &dyn Hypervisor, s2: &Stage2Root, mem: &mut dyn StageTableMem, f
     }
 }
 
-/// Unmap `bytes` from `gpa`. Returns how many pages were mapped. A hole is
-/// skipped: a range may have been mapped in pieces. The caller flushes the
-/// guest TLB before reusing the frames.
+/// How many pages were mapped. A hole is skipped.
+/// Flush the guest TLB before reusing the frames.
 pub fn unmap_range(
     hv: &dyn Hypervisor,
     s2: &Stage2Root,

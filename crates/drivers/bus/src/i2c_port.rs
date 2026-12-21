@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `I2c` interface over one device. The bus and address are the port's
-//! state; the kernel, a ring-3 host and a test each supply their own call.
+//! `I2c` for one device. Bus and address are the port's state. The kernel, a ring-3 host and a test each supply their own call.
 
 use azos_devif::i2c::{self, Bytes, MAX_BYTES};
 use azos_devif::{outcome, Out};
 
 use crate::i2c::{i2c_detect, i2c_read, i2c_write};
 
-/// One device on one bus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct I2cPort {
     pub bus: u8,

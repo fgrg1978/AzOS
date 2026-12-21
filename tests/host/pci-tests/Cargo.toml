@@ -22,9 +22,11 @@ azos_virtio_proto = { path = "../../../crates/drivers/virtio-proto" }
 # Mirrors azos_pci's gate canary so the host tests can show it bites.
 msix-enable-canary = ["azos_pci/msix-enable-canary"]
 function-is-dev0-canary = ["azos_pci/function-is-dev0-canary"]
+master-left-on-canary = ["azos_pci/master-left-on-canary"]
 # virtio/pci.rs is pulled in by #[path]: the feature is this crate's too.
 virtio-cap-bounds-canary = []
 virtio-64-whole-canary = []
+virtio-reset-nowait-canary = []
 
 [profile.release]
 overflow-checks = true

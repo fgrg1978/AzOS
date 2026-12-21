@@ -1,188 +1,140 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #![no_std]
-//! Persistent key-value configuration store — Phase 18 + G2.
+//! `KEY=VALUE` store for boot configuration.
 //!
-//! Parses and serialises simple `KEY=VALUE` settings.
+//! The sizes are [`MAX_ENTRIES`], [`MAX_KEY`], and [`MAX_VAL`]. The numbers
+//! stay on the constants. Repeating them here is how this comment still said
+//! `MAX_VAL` was 16 for two years after the constant became 48.
 //!
-//! ## Runtime atomics
+//! A repeated key is fatal. [`cfg_load`] returns [`CfgError::DuplicateKey`]
+//! and leaves the previous entries alone.
 //!
-//! `cfg_apply()` transfers parsed values into `AtomicBool` / `AtomicU32`
-//! globals that can be read safely from concurrent tasks without locking.
-//!
-//! # File format
-//!
-//! ```text
-//! # AzOS Configuration
-//! sched_hz=100
-//! watchdog_ms=500
-//! motor_max_speed=100
-//! ```
-//!
-//! Lines starting with `#` and blank lines are ignored.
-//! Keys and values are byte strings; leading/trailing spaces are stripped.
-//!
-//! # Limits
-//!
-//! The numbers live on the constants; repeating them here is how this block
-//! came to claim a `MAX_VAL` of 16 for two years after it became 48.
-//!
-//! - Up to [`MAX_ENTRIES`] entries — anything past that is dropped and
-//!   counted ([`cfg_dropped_count`]).
-//! - Keys  ≤ [`MAX_KEY`] bytes.
-//! - Values ≤ [`MAX_VAL`] bytes — longer ones are cut and counted
-//!   ([`cfg_truncated_count`]).
-//!
-//! A key that appears on two lines is an error: [`cfg_load`] refuses the whole
-//! file with [`CfgError::DuplicateKey`] and leaves the running configuration
-//! untouched.
-//!
-//! # Thread safety
-//!
-//! `cfg_load` is called once during single-threaded boot (before tasks start).
-//! `cfg_get` / `cfg_set` are only used from the shell task (single writer).
-//! Consumers that need safe concurrent access should copy values into an
-//! `AtomicBool` / `AtomicU32` after `cfg_load` (see `BEHAVIOR_SERVER_PORT` etc.).
+//! [`cfg_load`] runs once, before any task starts. [`cfg_get`] and [`cfg_set`]
+//! have one writer: boot, then the shell. Another task reads the atomics
+//! [`cfg_apply`] fills in.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-// W2-B5: authority-checked load — the caller verifies `CONFIG.SIG`
-// (crypto stays out of this crate, see `signed.rs`'s module doc) and
-// passes the verdict to `signed::cfg_load_verified`.
+// Caller checks `CONFIG.SIG` and passes the verdict in. The signature
+// work stays in `signed`. This crate never holds a key.
 mod signed;
 pub use signed::{
     cfg_load_verified, config_after_rejected, config_authority_decision, AuthorityLoss, ConfigDecision,
     ConfigSigCheck, ConfigTrust, DeviceFloor, ESTOP_GPIO_PIN_FAIL_CLOSED,
 };
 
-// ── Runtime atomics (Phase 18 + G2) ──────────────────────────────────────────
-
-/// Runtime: behavior VLA server IP packed as `(a<<24)|(b<<16)|(c<<8)|d`.
+/// Behavior server IP, packed `(a<<24)|(b<<16)|(c<<8)|d`.
 pub static BEHAVIOR_SERVER_IP: AtomicU32 = AtomicU32::new(0);
 
-/// Runtime: behavior VLA server port (default 0 = disabled).
+/// Behavior server port. 0 leaves the server off.
 pub static BEHAVIOR_SERVER_PORT: AtomicU32 = AtomicU32::new(0);
 
-/// Runtime: behavior layer 1 (avoid-obstacle) enabled.
+/// Layer 1: avoid obstacles.
 pub static BEHAVIOR_L1_ENABLED: AtomicBool = AtomicBool::new(true);
 
-/// Runtime: behavior layer 2 (remote-vla) enabled.
+/// Layer 2: remote VLA.
 pub static BEHAVIOR_L2_ENABLED: AtomicBool = AtomicBool::new(true);
 
-/// Runtime: behavior layer 3 (explore) enabled.
+/// Layer 3: explore.
 pub static BEHAVIOR_L3_ENABLED: AtomicBool = AtomicBool::new(true);
 
-/// Runtime: run the synthetic microbench suite ONCE during early boot, then
-/// halt.  The early-boot window (after subsystem init, before the scheduler
-/// + secondary harts start and before the timer ISR is enabled) is a
-/// quiescent single-active-hart context — no cross-hart `rdcycle` contention
-/// and no timer preemption — giving the cleanest possible measurement under
-/// QEMU TCG (the SMP behavior-task path is too noisy; `-smp 1` full boot
-/// hangs at flight init).  For determinism this is best paired with QEMU
-/// `-icount`.  Used to capture `bench_synth` baselines; NOT for normal boots.
+/// Run `bench_synth` once in early boot, then halt. Off unless `bench_boot=1`.
 ///
-/// CONFIG.INI key: `bench_boot=1`.  Default off.
+/// The window is after subsystem init, before the scheduler, the other harts,
+/// and the timer interrupt. One hart is running: nothing else samples
+/// `rdcycle`, and the timer cannot preempt the loop. Under QEMU TCG the SMP
+/// behavior-task path is too noisy, and a full `-smp 1` boot hangs in flight
+/// init. Add `-icount` when two runs have to match. Leave this off on a
+/// normal boot.
 pub static CFG_BENCH_BOOT: AtomicBool = AtomicBool::new(false);
 
-/// Runtime: PID proportional gain (×1000 fixed-point: 1000 = 1.0).
+/// PID proportional gain, ×1000. 1000 is a gain of 1.0.
 pub static CFG_PID_KP: AtomicU32 = AtomicU32::new(1);
 
-/// Runtime: PID integral gain.
+/// PID integral gain.
 pub static CFG_PID_KI: AtomicU32 = AtomicU32::new(0);
 
-/// Runtime: PID derivative gain.
+/// PID derivative gain.
 pub static CFG_PID_KD: AtomicU32 = AtomicU32::new(0);
 
-/// Runtime: encoder ticks per metre.
+/// Encoder ticks per metre.
 pub static CFG_TICKS_PER_M: AtomicU32 = AtomicU32::new(1000);
 
-/// Runtime: wheel base in millimetres.
+/// Wheel base, in millimetres.
 pub static CFG_WHEEL_BASE_MM: AtomicU32 = AtomicU32::new(200);
 
-/// Runtime: network IP packed as `(a<<24)|(b<<16)|(c<<8)|d`.
+/// Network IP, packed `(a<<24)|(b<<16)|(c<<8)|d`.
 pub static CFG_NET_IP: AtomicU32 = AtomicU32::new(0x0A00_020F); // 10.0.2.15
 
-/// Runtime: network gateway packed.
+/// Network gateway, same packing as [`CFG_NET_IP`].
 pub static CFG_NET_GATEWAY: AtomicU32 = AtomicU32::new(0x0A00_0202); // 10.0.2.2
 
-/// Runtime: network mask packed.
+/// Network mask, same packing as [`CFG_NET_IP`].
 pub static CFG_NET_MASK: AtomicU32 = AtomicU32::new(0xFFFF_FF00); // 255.255.255.0
 
-/// Runtime: DHCP enabled (1 = auto-discover IP at boot, 0 = use static config).
+/// DHCP. 1 discovers an address at boot. 0 keeps the static addresses.
 pub static CFG_NET_DHCP: AtomicU32 = AtomicU32::new(0);
 
-/// Runtime: IMU calibration offset — accel X (signed, milli-g units).
+/// Accel X calibration. Signed milli-g, stored as the `u32` bits.
 pub static CFG_IMU_OFFSET_AX: AtomicU32 = AtomicU32::new(0);
 
-/// Runtime: IMU calibration offset — accel Y.
+/// Accel Y calibration. Same units as [`CFG_IMU_OFFSET_AX`].
 pub static CFG_IMU_OFFSET_AY: AtomicU32 = AtomicU32::new(0);
 
-/// Runtime: IMU calibration offset — accel Z.
+/// Accel Z calibration. Same units as [`CFG_IMU_OFFSET_AX`].
 pub static CFG_IMU_OFFSET_AZ: AtomicU32 = AtomicU32::new(0);
 
-/// Runtime: hardware watchdog timeout in milliseconds.
+/// Hardware watchdog timeout, in milliseconds.
 pub static CFG_WATCHDOG_MS: AtomicU32 = AtomicU32::new(500);
 
-/// Runtime: motor max speed (0-100).
+/// Motor speed cap, from 0 to 100.
 pub static CFG_MOTOR_MAX_SPEED: AtomicU32 = AtomicU32::new(100);
 
-/// Runtime: auto-reboot delay after panic (ms). 0 = disabled (infinite WFI).
+/// How long to wait after a panic before rebooting, in milliseconds.
+/// 0 stays in WFI and does not reboot.
 pub static CFG_PANIC_REBOOT_DELAY_MS: AtomicU32 = AtomicU32::new(0);
 
-/// Runtime: GPIO pin for hardware kill-switch (255 = disabled).
+/// GPIO for the hardware kill switch. 255 means no switch is configured.
 pub static CFG_ESTOP_GPIO_PIN: AtomicU32 = AtomicU32::new(255);
 
-/// Runtime: if non-zero, kernel spawns an OTA listener on this port at boot
-/// (without needing a shell command).  0 = disabled.
+/// Non-zero: listen for OTA on this port from boot, with no shell command.
+/// 0 does not listen.
 pub static CFG_OTA_AUTO_RECV_PORT: AtomicU32 = AtomicU32::new(0);
 
-// ── Q4.2: sched_hz clamp ────────────────────────
+// `sched_hz` lives on removable FAT. It may lower the compiled tick, down to
+// `SCHED_HZ_FLOOR`, and no further. It must not raise the tick above the
+// value this board was built with (`crates/core/sched/Kconfig.sched`).
 //
-// Two sources fed the scheduler tick: Kconfig `SCHED_HZ` (`config/kernel/Kconfig.sched`,
-// the compile-time default for this board/profile) and CONFIG.INI's
-// `sched_hz` key on the removable FAT volume, which used to override it
-// outright (`kernel/src/main.rs`, `if cfg_hz >= 10 { sched_hz_set(...) }` —
-// no upper bound at all). Removable media must not be able to RAISE the
-// tick above what was compiled in for this board. Decision: CONFIG.INI may
-// only LOWER `SCHED_HZ`, within `[SCHED_HZ_FLOOR, SCHED_HZ]`.
-//
-// `SCHED_HZ_FLOOR` is a single constant (`config/kernel/Kconfig.sched`) rather than a
-// paired MIN/MAX: the ceiling is already `SCHED_HZ` itself (board/profile
-// dependent — 100/250/500 across defconfigs), so a separate MAX would just
-// be a second number required to stay in lockstep with the first. Only the
-// floor needs to exist independently.
+// There is no separate MAX. The ceiling is `SCHED_HZ`, and that already
+// changes with the board (100, 250, or 500). A second constant would have
+// to be kept in step with it. The floor is the one extra number.
 
-/// Outcome of resolving a CONFIG.INI `sched_hz` request against the
-/// Kconfig compile-time default and floor.
+/// How a `sched_hz` request landed against the compiled tick and the floor.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SchedHzResolution {
-    /// The value actually applied to the scheduler.
+    /// Tick the scheduler will run with.
     pub effective: u32,
-    /// The raw value `cfg_get_u32(b"sched_hz", compile_default)` returned
-    /// (a non-numeric or absent key already resolves to `compile_default`
-    /// there, before this function ever sees it).
+    /// What `cfg_get_u32(b"sched_hz", compile_default)` returned. A missing
+    /// or non-numeric key is already `compile_default` by then.
     pub requested: u32,
-    /// True if `effective != requested` — the boot log line uses this to
-    /// decide whether to say anything beyond the plain `sched_hz=N`.
+    /// Set when `effective` differs from `requested`. The boot log uses this
+    /// to add a clause after `sched_hz=N`.
     pub clamped: bool,
 }
 
-/// Resolve a requested scheduler tick rate against the Kconfig compile-time
-/// ceiling (`compile_default`, i.e. `azos_limits::SCHED_HZ`) and floor
-/// (`floor`, i.e. `azos_limits::SCHED_HZ_FLOOR`).
+/// Clamp `requested` to `[floor, compile_default]`.
 ///
-/// Three buckets, matching the Q4.2 decision:
-/// - `requested > compile_default`: CONFIG.INI is trying to RAISE the tick.
-///   Refused — clamped down to `compile_default`.
-/// - `requested < floor`: not a deliberate slow-tick request (0, or a typo
-///   like `sched_hz=3`) — treated as garbage and rejected back to
-///   `compile_default`, the same way the caller already had to fall back
-///   for a non-numeric value.
-/// - otherwise: within `[floor, compile_default]` — accepted unchanged,
-///   which is the whole point of letting CONFIG.INI lower the tick.
+/// `compile_default` is `azos_limits::SCHED_HZ`. `floor` is
+/// `azos_limits::SCHED_HZ_FLOOR`.
 ///
-/// Pure function — no atomics, no lock — so the kernel boot path and the
-/// host-side tests in `tests/host/config-tests` exercise identical logic.
+/// A request above the compiled tick is cut back to `compile_default`.
+/// A request below the floor (0, or a typo such as `sched_hz=3`) is not a
+/// slow tick. It falls back to `compile_default`, same as a value that was
+/// not a number. A request inside the range is kept.
+///
+/// No atomics and no lock. Boot and `tests/host/config-tests` call this
+/// same function.
 pub fn resolve_sched_hz(requested: u32, compile_default: u32, floor: u32) -> SchedHzResolution {
     let effective = if requested > compile_default || requested < floor {
         compile_default
@@ -196,7 +148,7 @@ pub fn resolve_sched_hz(requested: u32, compile_default: u32, floor: u32) -> Sch
     }
 }
 
-/// Unpack an IP from packed u32 to `[u8; 4]`.
+/// Packed address to `[u8; 4]`, high octet first.
 pub fn unpack_ip(packed: u32) -> [u8; 4] {
     [
         (packed >> 24) as u8,
@@ -206,44 +158,37 @@ pub fn unpack_ip(packed: u32) -> [u8; 4] {
     ]
 }
 
-/// Unpack server IP from packed u32 to `[u8; 4]`.
+/// [`BEHAVIOR_SERVER_IP`] as four octets.
 pub fn behavior_server_ip_bytes() -> [u8; 4] {
     unpack_ip(BEHAVIOR_SERVER_IP.load(Ordering::Relaxed))
 }
 
-/// Apply loaded configuration to runtime atomic values.
+/// Copy the loaded keys into the atomics.
 ///
-/// Call once after `cfg_load`, still in single-threaded boot.
-/// Subsequent calls (e.g. after `config load` in the shell) are safe because
-/// `AtomicBool::store` with `Release` ordering is visible to any `Acquire` load.
+/// Call it after [`cfg_load`], while boot is still one thread. A later call
+/// from the shell is all right: every store is `Release`, and the readers
+/// load with `Acquire`.
 pub fn cfg_apply() {
     BEHAVIOR_SERVER_PORT.store(cfg_get_u32(b"behavior_server_port", 0), Ordering::Release);
 
-    // Parse behavior_server_ip as dotted-decimal → packed u32.
     if let Some(ip_val) = cfg_get(b"behavior_server_ip") {
         if let Some(packed) = parse_ip_packed(ip_val) {
             BEHAVIOR_SERVER_IP.store(packed, Ordering::Release);
         }
     }
 
-    // Phase G2: behavior layers
     BEHAVIOR_L1_ENABLED.store(cfg_get_u32(b"behavior_l1_enabled", 1) != 0, Ordering::Release);
     BEHAVIOR_L2_ENABLED.store(cfg_get_u32(b"behavior_l2_enabled", 1) != 0, Ordering::Release);
     BEHAVIOR_L3_ENABLED.store(cfg_get_u32(b"behavior_l3_enabled", 1) != 0, Ordering::Release);
-    // Multi-stream opt-in.  Off by default; both sides must set this together.
-    // Early-boot synthetic bench capture.  Off by default.
     CFG_BENCH_BOOT.store(cfg_get_u32(b"bench_boot", 0) != 0, Ordering::Release);
 
-    // PID tuning
     CFG_PID_KP.store(cfg_get_u32(b"pid_kp", 1), Ordering::Release);
     CFG_PID_KI.store(cfg_get_u32(b"pid_ki", 0), Ordering::Release);
     CFG_PID_KD.store(cfg_get_u32(b"pid_kd", 0), Ordering::Release);
 
-    // Robot physical
     CFG_TICKS_PER_M.store(cfg_get_u32(b"ticks_per_m", 1000), Ordering::Release);
     CFG_WHEEL_BASE_MM.store(cfg_get_u32(b"wheel_base_mm", 200), Ordering::Release);
 
-    // Network
     if let Some(v) = cfg_get(b"net_ip") {
         if let Some(p) = parse_ip_packed(v) { CFG_NET_IP.store(p, Ordering::Release); }
     }
@@ -255,24 +200,20 @@ pub fn cfg_apply() {
     }
     CFG_NET_DHCP.store(cfg_get_u32(b"dhcp", 0), Ordering::Release);
 
-    // IMU calibration (signed offsets stored as u32 bit-patterns)
+    // Signed milli-g offsets, stored as the `u32` bit pattern.
     CFG_IMU_OFFSET_AX.store(cfg_get_i32(b"imu_offset_ax", 0) as u32, Ordering::Release);
     CFG_IMU_OFFSET_AY.store(cfg_get_i32(b"imu_offset_ay", 0) as u32, Ordering::Release);
     CFG_IMU_OFFSET_AZ.store(cfg_get_i32(b"imu_offset_az", 0) as u32, Ordering::Release);
 
-    // Watchdog + motor
     CFG_WATCHDOG_MS.store(cfg_get_u32(b"watchdog_ms", 500), Ordering::Release);
     CFG_MOTOR_MAX_SPEED.store(cfg_get_u32(b"motor_max_speed", 100), Ordering::Release);
 
-    // Panic + safety
     CFG_PANIC_REBOOT_DELAY_MS.store(cfg_get_u32(b"panic_reboot_ms", 0), Ordering::Release);
     CFG_ESTOP_GPIO_PIN.store(cfg_get_u32(b"estop_gpio_pin", 255), Ordering::Release);
 
-    // OTA auto-recv (0 = disabled)
     CFG_OTA_AUTO_RECV_PORT.store(cfg_get_u32(b"ota_auto_recv_port", 0), Ordering::Release);
 }
 
-/// Parse "a.b.c.d" into packed u32 `(a<<24)|(b<<16)|(c<<8)|d`.
 fn parse_ip_packed(s: &[u8]) -> Option<u32> {
     let mut octets = [0u8; 4];
     let mut octet  = 0u32;
@@ -311,13 +252,10 @@ pub const MAX_ENTRIES: usize = 32;
 pub const MAX_KEY: usize = 24;
 /// Maximum value length in bytes.
 ///
-/// Was 16, which is exactly the length of
-/// `/fat/GPIODRV.ELF` and `/fat/SYSTEST.ELF` — the two autorun paths in use.
-/// They fit by one byte of luck; a 17-byte autorun path did not, and the
-/// parser silently cut its last byte, so the failure surfaced far
-/// from its cause as "[AUTORUN] File not found". 48 leaves real headroom for
-/// paths, and truncation is now counted rather than silent — see
-/// [`cfg_truncated_count`].
+/// 16 was exactly `/fat/GPIODRV.ELF` and `/fat/SYSTEST.ELF`. A 17-byte
+/// autorun path lost its last byte and later failed as "[AUTORUN] File not
+/// found". 48 leaves room for a longer path, and a cut is counted in
+/// [`cfg_truncated_count`] instead of passing quietly.
 pub const MAX_VAL: usize = 48;
 
 #[derive(Copy, Clone)]
@@ -344,20 +282,17 @@ impl Entry {
 static mut ENTRIES: [Entry; MAX_ENTRIES] = [Entry::new(); MAX_ENTRIES];
 static mut COUNT:   usize                = 0;
 
-// ── Parser ────────────────────────────────────────────────────────────────────
-
 /// Why [`cfg_load`] refused a file.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CfgError {
-    /// The same key appears on two lines. Whichever one wins, the other is a
-    /// setting the operator wrote and the machine does not run, so the file is
-    /// refused as a whole and nothing is stored. `key` holds the first
-    /// `len` bytes of the repeated key (at most [`MAX_KEY`]).
+    /// Same key on two lines. One of the two settings would never run, so the
+    /// whole file is refused and nothing is stored. `key` holds the first
+    /// `len` bytes of that key, at most [`MAX_KEY`].
     DuplicateKey { key: [u8; MAX_KEY], len: u8 },
 }
 
 impl CfgError {
-    /// The repeated key, as it would have been stored.
+    /// The repeated key, cut the way the table stores keys.
     pub fn key(&self) -> &[u8] {
         match self {
             CfgError::DuplicateKey { key, len } => &key[..*len as usize],
@@ -365,16 +300,13 @@ impl CfgError {
     }
 }
 
-/// Walk the `KEY=VALUE` lines of `data`, in order, calling `f(key, value,
-/// raw_value_len)` for each line that has a non-empty key. `key` is cut to
-/// [`MAX_KEY`] and `value` to [`MAX_VAL`] exactly as they are stored;
-/// `raw_value_len` is the length before the cut. Blank lines, `#` comments and
-/// lines without `=` are skipped. One scanner serves the duplicate check and
-/// the load, so the two cannot disagree about what a line is.
+/// Walk each `KEY=VALUE` line once, for both the duplicate check and the load.
+/// One scanner, so the two cannot disagree about what a line is. Blank lines,
+/// `#` lines, and lines with no `=` are skipped. `key` is cut to [`MAX_KEY`]
+/// and `value` to [`MAX_VAL`]; `raw_value_len` is the length before that cut.
 fn scan_lines<'a, F: FnMut(&'a [u8], &'a [u8], usize)>(data: &'a [u8], mut f: F) {
     let mut i = 0;
     while i < data.len() {
-        // Skip blank lines and leading whitespace.
         while i < data.len()
             && (data[i] == b'\r' || data[i] == b'\n'
                 || data[i] == b' '  || data[i] == b'\t')
@@ -383,20 +315,17 @@ fn scan_lines<'a, F: FnMut(&'a [u8], &'a [u8], usize)>(data: &'a [u8], mut f: F)
         }
         if i >= data.len() { break; }
 
-        // Skip comment lines.
         if data[i] == b'#' {
             while i < data.len() && data[i] != b'\n' { i += 1; }
             continue;
         }
 
-        // Scan key up to '=' or end-of-line.
         let key_start = i;
         while i < data.len() && data[i] != b'=' && data[i] != b'\n' { i += 1; }
         if i >= data.len() || data[i] != b'=' { continue; }
         let key_end = rtrim(data, key_start, i);
-        i += 1; // skip '='
+        i += 1;
 
-        // Scan value up to end-of-line.
         let val_start = i;
         while i < data.len() && data[i] != b'\n' && data[i] != b'\r' { i += 1; }
         let val_end = rtrim(data, val_start, i);
@@ -410,7 +339,6 @@ fn scan_lines<'a, F: FnMut(&'a [u8], &'a [u8], usize)>(data: &'a [u8], mut f: F)
     }
 }
 
-/// The key of the `n`-th `KEY=VALUE` line of `data`, if there is one.
 fn nth_key(data: &[u8], n: usize) -> Option<&[u8]> {
     let mut idx = 0usize;
     let mut found = None;
@@ -421,9 +349,8 @@ fn nth_key(data: &[u8], n: usize) -> Option<&[u8]> {
     found
 }
 
-/// First key that appears on two lines of `data`, if any. Quadratic in the
-/// number of lines, which is bounded by the size of the file CONFIG.INI is
-/// read into (1 KiB), and it runs once per load.
+/// First repeated key, if there is one. Quadratic in the line count. CONFIG.INI
+/// is read into 1 KiB, and this runs once per load.
 fn find_duplicate_key(data: &[u8]) -> Option<&[u8]> {
     let mut n = 0usize;
     while let Some(k) = nth_key(data, n) {
@@ -437,16 +364,11 @@ fn find_duplicate_key(data: &[u8]) -> Option<&[u8]> {
     None
 }
 
-/// Load configuration from an INI-format byte slice.
+/// Replace the stored entries with `data`.
 ///
-/// On success it overwrites all previous entries. A key that appears on two
-/// lines is an ERROR ([`CfgError::DuplicateKey`]): the file is refused as a
-/// whole, and the previous configuration is left exactly as it was, so a
-/// caller can neither read a half-loaded store nor mistake one line for the
-/// other. (It used to be that the first line silently won and the second was
-/// ignored.)
-///
-/// Lines starting with `#` and blank lines are silently ignored.
+/// A key on two lines is [`CfgError::DuplicateKey`]. Nothing from this file
+/// is stored, and the previous table stays. A half-loaded store would hide
+/// one of the two lines. `#` lines and blank lines are skipped.
 pub fn cfg_load(data: &[u8]) -> Result<(), CfgError> {
     if let Some(k) = find_duplicate_key(data) {
         let mut key = [0u8; MAX_KEY];
@@ -458,15 +380,12 @@ pub fn cfg_load(data: &[u8]) -> Result<(), CfgError> {
         ENTRIES = [Entry::new(); MAX_ENTRIES];
         COUNT   = 0;
     }
-    // A load replaces the whole configuration, so both tallies belong to this
-    // load and not to whatever was parsed before it.
+    // Both counts belong to this load. A previous parse must not leak into them.
     TRUNCATED_VALUES.store(0, Ordering::Relaxed);
     DROPPED_ENTRIES.store(0, Ordering::Relaxed);
     scan_lines(data, |key, val, raw_vlen| {
-        // A value cut to fit is a configuration the operator did not write.
-        // Silently honouring the prefix is worse than either honouring the
-        // whole thing or refusing it: the symptom appears somewhere else
-        // entirely. Count it so boot can say so out loud.
+        // A cut value is a string the operator did not write. The failure
+        // then shows up somewhere else. Count the cut so boot can report it.
         if raw_vlen > MAX_VAL {
             TRUNCATED_VALUES.fetch_add(1, Ordering::Relaxed);
         }
@@ -481,12 +400,10 @@ pub fn cfg_load(data: &[u8]) -> Result<(), CfgError> {
                 e.used    = true;
                 COUNT    += 1;
             } else {
-                // Past `MAX_ENTRIES` the parser used to drop the line and say
-                // nothing, so a 32-line preamble could push a real key out of
-                // the running configuration with no symptom at the point of
-                // failure — `autorun` missing reads as "no autorun
-                // configured", not as "your file did not fit". Counted for
-                // the same reason truncation is: boot says so out loud.
+                // A line past `MAX_ENTRIES` used to vanish. A long preamble can
+                // push `autorun` out, and the machine then looks like it has
+                // no autorun rather than a file that did not fit. Counted so
+                // boot can say the file did not fit.
                 DROPPED_ENTRIES.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -494,30 +411,27 @@ pub fn cfg_load(data: &[u8]) -> Result<(), CfgError> {
     Ok(())
 }
 
-// ── Accessors ─────────────────────────────────────────────────────────────────
-
-/// Return the value bytes for `key`, or `None` if the key is not found.
-/// Number of `CONFIG.INI` values that were longer than [`MAX_VAL`] and got
-/// cut. Non-zero means the running configuration is not the one on disk.
+/// Values longer than [`MAX_VAL`] that were cut. Non-zero means the table
+/// is not the file on disk.
 static TRUNCATED_VALUES: AtomicU32 = AtomicU32::new(0);
 
-/// How many values the parser had to truncate. Boot prints a warning when
-/// this is non-zero; see `kernel/src/main.rs`.
+/// How many values were cut. Boot warns when this is not zero
+/// (`kernel/src/main.rs`).
 pub fn cfg_truncated_count() -> u32 {
     TRUNCATED_VALUES.load(Ordering::Relaxed)
 }
 
-/// Number of `KEY=VALUE` lines past [`MAX_ENTRIES`] that were dropped. The
-/// same meaning as [`cfg_truncated_count`] one level up: non-zero means the
-/// running configuration is missing lines that are on disk.
+/// Lines past [`MAX_ENTRIES`] that were not stored. Non-zero means the
+/// table is missing lines that are on disk.
 static DROPPED_ENTRIES: AtomicU32 = AtomicU32::new(0);
 
-/// How many entries did not fit. Boot prints a warning when this is non-zero;
-/// see `kernel/src/main.rs`.
+/// How many entries did not fit. Boot warns when this is not zero
+/// (`kernel/src/main.rs`).
 pub fn cfg_dropped_count() -> u32 {
     DROPPED_ENTRIES.load(Ordering::Relaxed)
 }
 
+/// Value bytes for `key`, or `None` when the key is absent.
 pub fn cfg_get(key: &[u8]) -> Option<&'static [u8]> {
     unsafe {
         for i in 0..COUNT {
@@ -530,7 +444,7 @@ pub fn cfg_get(key: &[u8]) -> Option<&'static [u8]> {
     None
 }
 
-/// Return value parsed as `u32`, or `default` if the key is absent / not numeric.
+/// `u32` for `key`, or `default` when the key is missing or not a number.
 pub fn cfg_get_u32(key: &[u8], default: u32) -> u32 {
     match cfg_get(key) {
         None    => default,
@@ -538,8 +452,7 @@ pub fn cfg_get_u32(key: &[u8], default: u32) -> u32 {
     }
 }
 
-/// Return value parsed as `i32`, or `default` if the key is absent / not numeric.
-/// Handles leading `-` for negative values.
+/// `i32` for `key`, or `default` when the key is missing or not a number.
 pub fn cfg_get_i32(key: &[u8], default: i32) -> i32 {
     match cfg_get(key) {
         None    => default,
@@ -547,16 +460,15 @@ pub fn cfg_get_i32(key: &[u8], default: i32) -> i32 {
     }
 }
 
-/// Set (or insert) a key-value pair in memory.
+/// Insert `key`, or replace it when it is already stored.
 ///
-/// Returns `false` if the key or value exceeds the maximum length, or the
-/// table is already full and the key is new.
+/// `false` when `key` or `val` is longer than the table allows, or the table
+/// is full and `key` is new.
 pub fn cfg_set(key: &[u8], val: &[u8]) -> bool {
     if key.len() > MAX_KEY || val.len() > MAX_VAL { return false; }
     let klen = key.len();
     let vlen = val.len();
     unsafe {
-        // Update existing entry if key already present.
         for i in 0..COUNT {
             let e = &mut ENTRIES[i];
             if e.used && &e.key[..e.key_len as usize] == key {
@@ -566,7 +478,6 @@ pub fn cfg_set(key: &[u8], val: &[u8]) -> bool {
                 return true;
             }
         }
-        // Insert new entry.
         if COUNT < MAX_ENTRIES {
             let e = &mut ENTRIES[COUNT];
             e.key[..klen].copy_from_slice(&key[..klen]);
@@ -581,13 +492,12 @@ pub fn cfg_set(key: &[u8], val: &[u8]) -> bool {
     false
 }
 
-/// Returns the current number of loaded entries.
+/// How many entries are stored.
 pub fn cfg_count() -> usize {
     unsafe { COUNT }
 }
 
-/// Retrieve entry at index `i` (0 = first). Returns `(key, value)` slices.
-/// Returns `None` if `i >= cfg_count()`.
+/// Entry `i` as `(key, value)`, or `None` when `i` is past the last entry.
 pub fn cfg_iter(i: usize) -> Option<(&'static [u8], &'static [u8])> {
     unsafe {
         if i >= COUNT { return None; }
@@ -597,8 +507,7 @@ pub fn cfg_iter(i: usize) -> Option<(&'static [u8], &'static [u8])> {
     }
 }
 
-/// Serialise all entries into `buf` as `KEY=VALUE\n` text.
-/// Returns the number of bytes written.
+/// Write the entries into `buf` as `KEY=VALUE\n`. Returns the byte count.
 pub fn cfg_serialize(buf: &mut [u8]) -> usize {
     let mut pos = 0usize;
     unsafe {
@@ -617,46 +526,34 @@ pub fn cfg_serialize(buf: &mut [u8]) -> usize {
     pos
 }
 
-// ── Phase G2: Factory defaults ───────────────────────────────────────────────
-
-/// Populate the config store with factory-default values (22 keys).
-///
-/// Call when CONFIG.INI is missing (first boot) or on `config defaults`.
-/// Overwrites all previous entries.
+/// Factory values, for a missing CONFIG.INI or for `config defaults`.
+/// Replaces whatever was stored.
 pub fn cfg_defaults() {
     // Safety: called during single-threaded boot or from shell (single writer).
     unsafe {
         ENTRIES = [Entry::new(); MAX_ENTRIES];
         COUNT   = 0;
     }
-    // General
     cfg_set(b"sched_hz", b"100");
     cfg_set(b"watchdog_ms", b"500");
     cfg_set(b"motor_max_speed", b"100");
-    // Behavior engine
     cfg_set(b"behavior_server_ip", b"0.0.0.0");
     cfg_set(b"behavior_server_port", b"0");
     cfg_set(b"behavior_l1_enabled", b"1");
     cfg_set(b"behavior_l2_enabled", b"1");
     cfg_set(b"behavior_l3_enabled", b"1");
-    // PID tuning
     cfg_set(b"pid_kp", b"1");
     cfg_set(b"pid_ki", b"0");
     cfg_set(b"pid_kd", b"0");
-    // Robot physical
     cfg_set(b"ticks_per_m", b"1000");
     cfg_set(b"wheel_base_mm", b"200");
-    // Network
     cfg_set(b"net_ip", b"10.0.2.15");
     cfg_set(b"net_gateway", b"10.0.2.2");
     cfg_set(b"net_mask", b"255.255.255.0");
-    // IMU calibration
     cfg_set(b"imu_offset_ax", b"0");
     cfg_set(b"imu_offset_ay", b"0");
     cfg_set(b"imu_offset_az", b"0");
 }
-
-// ── Internal helpers ──────────────────────────────────────────────────────────
 
 fn rtrim(data: &[u8], start: usize, end: usize) -> usize {
     let mut e = end;

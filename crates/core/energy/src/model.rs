@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What each performance domain can run at and what it costs. A domain is CPUs that share a clock: OPPs `{freq_khz, capacity, power_mw}` slowest first, idle states shallowest first. Capacity is on [`CAPACITY_SCALE`] (1024 = the fastest CPU at its fastest OPP).
+//! What each performance domain can run at, and what that costs. A domain is the CPUs that share one clock. OPPs are `{freq_khz, capacity, power_mw}`, slowest first. Idle states are shallowest first. Capacity is on [`CAPACITY_SCALE`]: 1024 is the fastest CPU at its fastest OPP.
 //!
-//! [`resolve`] tries the signed topology, then the DTB, then CPUID core types (only when the DTB has no OPP table), then a firmware clock range. A model that fails [`EnergyModel::validate`] is not used. A topology failure does not fall through: the signed file named it, and a substitute is one its signer never saw.
+//! [`resolve`] tries the signed topology, then the DTB, then CPUID core types (only when the DTB has no OPP table), then a firmware clock range. A model that fails [`EnergyModel::validate`] is dropped. A topology failure does not fall through. The signed file named that model, and a substitute is one the signer never saw.
 
 /// Performance domains one model holds.
 pub const MAX_DOMAINS: usize = 4;
@@ -24,7 +24,7 @@ pub struct Opp {
     pub freq_khz: u32,
     /// Work per unit time at this OPP, on [`CAPACITY_SCALE`].
     pub capacity: u16,
-    /// Power of one CPU of the domain running flat out at this OPP, mW.
+    /// Power of one CPU in the domain, running flat out at this OPP, mW. Not the whole domain.
     pub power_mw: u32,
 }
 
@@ -42,9 +42,9 @@ pub struct IdleState {
     pub exit_latency_us: u32,
     /// Shortest stay for which entering the state saves energy, us.
     pub target_residency_us: u32,
-    /// Power of one CPU in the state, mW. 0 = not known (a DTB does not say).
+    /// Power of one CPU in this state, mW. 0 means unknown. A DTB does not carry it.
     pub power_mw: u32,
-    /// Context is lost. The DTB does not say so (PSCI `power_state` does); boot sets it from what the arch enters. Real-time never enters one ([`crate::idle::allowed`]).
+    /// Context is lost on entry. The DTB does not say so. PSCI `power_state` does, and boot copies that from the state the arch actually enters. Real-time never enters one ([`crate::idle::allowed`]).
     pub loses_context: bool,
 }
 
@@ -77,9 +77,9 @@ impl IdleState {
 /// CPUs sharing one clock, with their OPPs and idle states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PerfDomain {
-    /// The CPUs, bit `n` = CPU `n` (the encoding of a profile's `cpu_mask`).
+    /// Member CPUs. Bit `n` is CPU `n`, the same encoding as a profile's `cpu_mask`.
     pub cpus: u64,
-    /// Clock the WCET bounds were taken at, kHz (I6). 0: the fastest OPP is the floor.
+    /// Clock the WCET bounds were measured at, kHz (I6). 0 means the fastest OPP is the floor.
     pub wcet_ref_khz: u32,
     opps: [Opp; MAX_OPPS],
     n_opps: u8,
@@ -103,12 +103,12 @@ impl PerfDomain {
         Self { cpus, ..Self::EMPTY }
     }
 
-    /// Operating points, in declaration order (validated: slowest first).
+    /// Operating points, in declaration order. [`EnergyModel::validate`] requires slowest first.
     pub fn opps(&self) -> &[Opp] {
         &self.opps[..self.n_opps as usize]
     }
 
-    /// Idle states, in declaration order (validated: shallowest first).
+    /// Idle states, in declaration order. [`EnergyModel::validate`] requires shallowest first.
     pub fn idle_states(&self) -> &[IdleState] {
         &self.idle[..self.n_idle as usize]
     }
@@ -123,7 +123,7 @@ impl PerfDomain {
         Ok(())
     }
 
-    /// Bit `d - 1` of `depths` marks listed state `d` as losing context. Depth 0 (`wfi`) never does. Bits past the domain's states are ignored.
+    /// Bit `d - 1` of `depths` marks listed state `d` as losing context. Depth 0 (`wfi`) never does. Bits past the states this domain has are ignored.
     pub fn mark_context_loss(&mut self, depths: u8) {
         for d in 1..self.n_idle as usize {
             if depths >> (d - 1) & 1 != 0 {
@@ -142,7 +142,7 @@ impl PerfDomain {
         Ok(())
     }
 
-    /// The fastest OPP's capacity (the last one, once validated), 0 if none.
+    /// Capacity of the fastest OPP. Once validated that is the last one. 0 when the domain has none.
     pub fn max_capacity(&self) -> u16 {
         self.opps().last().map_or(0, |o| o.capacity)
     }
@@ -151,20 +151,20 @@ impl PerfDomain {
 /// Where a model came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelSource {
-    /// No model: today's behaviour everywhere.
+    /// No model. Every CPU keeps today's behaviour.
     None,
     /// The signed topology's `[energy.domain.*]` sections.
     Topology,
     /// The DTB's `operating-points-v2` / `idle-states`.
     Dtb,
-    /// CPUID core types (x86 hybrid): capacity by class, power in relative units ([`EnergyModel::from_core_classes`]).
+    /// CPUID core types on a hybrid x86 part. Capacity comes from the class. Power is in relative units ([`EnergyModel::from_core_classes`]).
     Cpuid,
-    /// Firmware clock range (Pi VideoCore mailbox). Power is a placeholder ([`EnergyModel::from_clock_range`]).
+    /// A firmware clock range, from the Pi VideoCore mailbox. Power is a placeholder ([`EnergyModel::from_clock_range`]).
     Firmware,
 }
 
 impl ModelSource {
-    /// Lower-case name, for the boot log.
+    /// Short name for the boot log, in lower case.
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::None => "none",
@@ -195,7 +195,7 @@ impl EnergyModel {
         Self { source, ..Self::NONE }
     }
 
-    /// Whether a model was declared (validated or not).
+    /// Whether any model was declared. Validity is a separate question.
     #[inline]
     pub fn is_present(&self) -> bool {
         !matches!(self.source, ModelSource::None)
@@ -206,7 +206,7 @@ impl EnergyModel {
         &self.domains[..self.n_domains as usize]
     }
 
-    /// Mutable access to the last domain pushed, for a parser filling it in.
+    /// The domain most recently pushed, so a parser can fill it in. `None` when the model is still empty.
     pub fn last_domain_mut(&mut self) -> Option<&mut PerfDomain> {
         match self.n_domains {
             0 => None,
@@ -214,7 +214,7 @@ impl EnergyModel {
         }
     }
 
-    /// [`PerfDomain::mark_context_loss`] on domain `domain`. A missing domain is ignored.
+    /// [`PerfDomain::mark_context_loss`] for domain `domain`. A domain index past the end is ignored.
     pub fn mark_context_loss(&mut self, domain: usize, depths: u8) {
         if domain < self.n_domains as usize {
             self.domains[domain].mark_context_loss(depths);
@@ -231,7 +231,7 @@ impl EnergyModel {
         Ok(())
     }
 
-    /// Total OPPs over all domains (for the boot log).
+    /// How many OPPs the model holds, across every domain. The boot log prints this.
     pub fn opp_count(&self) -> usize {
         self.domains().iter().map(|d| d.opps().len()).sum()
     }
@@ -244,7 +244,7 @@ impl EnergyModel {
         self.domains().iter().find(|d| d.cpus & (1u64 << cpu) != 0)
     }
 
-    /// Check the model against `num_cpus` CPUs. Every CPU is in exactly one domain; OPPs are strictly faster, at least as capable and strictly dearer, and some domain tops out at 1024. Idle exit latency does not fall, residency is at least that latency, and known power does not rise. The first fault, in that order.
+    /// Check the model against `num_cpus` CPUs. Every CPU sits in exactly one domain. OPPs get strictly faster, no less capable, and strictly more expensive, and some domain reaches 1024. Idle exit latency does not fall. Residency is at least that latency. Known idle power does not rise. The first fault is returned, in that order.
     pub fn validate(&self, num_cpus: usize) -> Result<(), ModelFault> {
         if cfg!(feature = "validate-canary") {
             return Ok(());
@@ -328,30 +328,30 @@ impl EnergyModel {
     }
 }
 
-/// Core type from CPUID (Intel leaf 0x1A, AMD leaf 0x80000026).
+/// Core type reported by CPUID. Intel leaf 0x1A, AMD leaf 0x80000026.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoreClass {
-    /// No core type: the CPU does not claim to be part of a hybrid machine.
+    /// The CPU does not claim to be part of a hybrid machine.
     Uniform,
-    /// A performance core (Intel P / Core, AMD Zen 5).
+    /// A performance core. Intel P-core, or AMD Zen 5.
     Performance,
-    /// An efficiency core (Intel E / Atom, AMD Zen 5c).
+    /// An efficiency core. Intel E-core, or AMD Zen 5c.
     Efficiency,
-    /// A core type this code does not know, or none at all (the CPU never came up).
+    /// A core type this code does not recognise, or no answer at all because the CPU never came up.
     Unknown,
 }
 
-/// Efficiency-core capacity on [`CAPACITY_SCALE`]. CPUID names the class, not the speed: about 0.6 of a sibling performance core. A machine that can read the real figure should put it in the topology.
+/// Efficiency-core capacity on [`CAPACITY_SCALE`]. CPUID names the class, not the speed. About 0.6 of a sibling performance core. A machine that can read the real figure should put that number in the topology.
 pub const CPUID_EFFICIENCY_CAPACITY: u16 = 600;
-/// Relative power of one performance core, not milliwatts. CPUID cannot read power; only the ratio with [`CPUID_EFFICIENCY_POWER_MW`] is used, so a power cap in mW means nothing against these.
+/// Relative power of one performance core. Not milliwatts. CPUID cannot read power, so only the ratio against [`CPUID_EFFICIENCY_POWER_MW`] is meaningful. A cap expressed in mW does not apply to these numbers.
 pub const CPUID_PERFORMANCE_POWER_MW: u32 = 6000;
-/// Relative power of one efficiency core. See [`CPUID_PERFORMANCE_POWER_MW`].
+/// Relative power of one efficiency core. Same caveat as [`CPUID_PERFORMANCE_POWER_MW`].
 pub const CPUID_EFFICIENCY_POWER_MW: u32 = 1800;
 
 impl EnergyModel {
-    /// One domain per core class, one OPP at `ref_khz` (the TSC rate: a label, nothing sets the clock). CPUs past [`MAX_MODEL_CPUS`] are dropped.
+    /// One domain per core class, and one OPP at `ref_khz`. That frequency is the TSC rate: a label, not a clock this code sets. CPUs past [`MAX_MODEL_CPUS`] are dropped.
     ///
-    /// `Ok(None)`: symmetric, nothing to add. `Err(CoreClassUnknown)`: some CPU is `Unknown` among CPUs that report a type. Guessing its class could place a task on the wrong kind of core.
+    /// `Ok(None)` means the machine is symmetric and there is nothing to add. `Err(CoreClassUnknown)` means some CPU is `Unknown` among CPUs that do report a type. Guessing the class could put a task on the wrong kind of core.
     pub fn from_core_classes(classes: &[CoreClass], ref_khz: u32) -> Result<Option<Self>, ModelFault> {
         let classes = &classes[..classes.len().min(MAX_MODEL_CPUS)];
         let typed = classes.iter().any(|c| matches!(c, CoreClass::Performance | CoreClass::Efficiency));
@@ -375,14 +375,14 @@ impl EnergyModel {
             (eff, CPUID_EFFICIENCY_CAPACITY, CPUID_EFFICIENCY_POWER_MW),
         ] {
             let mut d = PerfDomain::new(cpus);
-            // One OPP and two domains fit [`MAX_OPPS`] / [`MAX_DOMAINS`].
+            // One OPP and two domains fit inside [`MAX_OPPS`] and [`MAX_DOMAINS`].
             let _ = d.push_opp(Opp { freq_khz: ref_khz, capacity, power_mw });
             let _ = m.push_domain(d);
         }
         Ok(Some(m))
     }
 
-    /// [`Self::from_core_classes`] over CPUs `0..n`. `report` returning `None` is `Unknown`, so the model is refused; `missing` names those CPUs.
+    /// [`Self::from_core_classes`] for CPUs `0..n`. `None` from `report` is treated as `Unknown`, which refuses the model. `missing` names those CPUs.
     pub fn from_core_reports(
         n: usize,
         ref_khz: u32,
@@ -401,27 +401,27 @@ impl EnergyModel {
     }
 }
 
-/// Unmeasured placeholder power at the top of a firmware table, mW (Cortex-A76 class). A signed topology replaces the whole table.
+/// Placeholder top-of-table power, mW, about a Cortex-A76. Nobody measured it. A signed topology replaces the whole table.
 pub const FIRMWARE_PLACEHOLDER_MAX_POWER_MW: u32 = 2000;
 
 impl EnergyModel {
-    /// One domain over `cpus` from a firmware clock range (the Pi mailbox): `min_khz`, then every `step_khz`, `max_khz` last so capacity tops at [`CAPACITY_SCALE`]. A wider range coarsens the step to fit [`MAX_OPPS`].
+    /// One domain over `cpus`, built from a firmware clock range (the Pi mailbox). Points start at `min_khz`, step by `step_khz`, and end on `max_khz` so capacity reaches [`CAPACITY_SCALE`]. A range that will not fit is given a coarser step, down to [`MAX_OPPS`] points.
     ///
-    /// Capacity is linear in the clock. Power is the placeholder, cubic below the top (voltage falls with the clock) and raised so each OPP costs more; it only orders OPPs, and this model has one domain. `Err(ClockRangeDegenerate)` for a zero or inverted range, a zero step, or no CPU.
+    /// Capacity is linear in the clock. Power starts from the placeholder and falls with the cube of the clock, because voltage tracks frequency, then each step is bumped so it costs more than the one below. The figures only order the OPPs. This model has a single domain. `Err(ClockRangeDegenerate)` covers a zero or inverted range, a zero step, or no CPU.
     pub fn from_clock_range(cpus: u64, min_khz: u32, max_khz: u32, step_khz: u32) -> Result<Self, ModelFault> {
         if !cfg!(feature = "firmware-model-canary") && (cpus == 0 || step_khz == 0 || min_khz == 0 || min_khz >= max_khz) {
             return Err(ModelFault::ClockRangeDegenerate);
         }
         let span = u64::from(max_khz.saturating_sub(min_khz));
         let wanted = span.div_ceil(u64::from(step_khz.max(1)));
-        // [`MAX_OPPS`] points are `MAX_OPPS - 1` gaps.
+        // [`MAX_OPPS`] points leave [`MAX_OPPS`] - 1 gaps between them.
         let step = u64::from(step_khz) * wanted.div_ceil((MAX_OPPS - 1) as u64).max(1);
         let mut m = Self::from_source(ModelSource::Firmware);
         let mut d = PerfDomain::new(cpus);
         let mut prev_power = 0u32;
         for i in 0..MAX_OPPS as u64 {
             let grid = u64::from(min_khz) + i * step;
-            // The last OPP is `max_khz` itself, not the grid point past it.
+            // The last OPP is `max_khz` itself, rather than the next grid point past it.
             let top = grid >= u64::from(max_khz);
             let at = if top && !cfg!(feature = "firmware-model-canary") { max_khz } else { grid as u32 };
             let capacity = (u64::from(at) * u64::from(CAPACITY_SCALE) / u64::from(max_khz.max(1))).clamp(1, u64::from(u16::MAX)) as u16;
@@ -442,21 +442,21 @@ impl EnergyModel {
 /// What [`EnergyModel::from_core_reports`] made of the CPUs' reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CoreReports {
-    /// As `resolve` takes it: `None` when the machine is symmetric.
+    /// The shape [`resolve`] expects. `None` when the machine is symmetric.
     pub model: Option<Result<EnergyModel, ModelFault>>,
-    /// CPUs (bit per CPU) that reported nothing.
+    /// CPUs that reported nothing, one bit per CPU.
     pub missing: u64,
 }
 
-// Utilisation is capacity-invariant: [`CAPACITY_SCALE`] is the fastest CPU at its fastest OPP.
+// Utilisation here is capacity-invariant: a share of the fastest CPU at its fastest OPP.
 
-/// A CPU is full at this percent of its domain's fastest OPP (Linux's 80%).
+/// A CPU counts as full at this percent of its domain's fastest OPP. Same 80% Linux uses.
 pub const EAS_FIT_PCT: u64 = 80;
 
-/// Schedutil headroom, so placement predicts the OPP the governor will pick.
+/// Same headroom schedutil uses, so placement predicts the OPP the governor will pick.
 const EAS_HEADROOM_PCT: u64 = crate::governor::HEADROOM_PCT as u64;
 
-/// A move must save more than `1/EAS_STAY_DIV` of the cost of staying. The model does not see the cold cache a move pays.
+/// A migration has to save more than `1/EAS_STAY_DIV` of the cost of staying. The model cannot see the cold cache the move pays for.
 const EAS_STAY_DIV: u64 = 16;
 
 /// What [`EnergyModel::eas_pick`] decided.
@@ -464,11 +464,11 @@ const EAS_STAY_DIV: u64 = 16;
 pub enum EasChoice {
     /// Place the task on this CPU.
     Cpu(usize),
-    /// A candidate is full, or the task fits none: the energy comparison does not hold, and the caller balances load.
+    /// A candidate is already full, or the task fits nowhere. The energy comparison does not hold, and the caller falls back to balancing load.
     Overutilised,
 }
 
-/// Busy fraction `busy` (on [`crate::SCALE`]) of a CPU at capacity `capacity`, as a share of the fastest CPU's fastest OPP.
+/// Busy fraction `busy` (on [`crate::SCALE`]) of a CPU whose capacity is `capacity`, as a share of the fastest CPU at its fastest OPP.
 #[inline]
 pub fn invariant_util(busy: u32, capacity: u16) -> u32 {
     (busy as u64 * capacity as u64 / crate::SCALE as u64) as u32
@@ -479,14 +479,14 @@ fn eas_fits(util: u64, cap: u16) -> bool {
     util * 100 < cap as u64 * EAS_FIT_PCT
 }
 
-/// Utilisation of `cpu` in `util`, 0 for a CPU past the slice.
+/// Utilisation of `cpu` from `util`. A CPU past the end of the slice counts as 0.
 #[inline]
 fn eas_util_of(util: &[u32], cpu: usize) -> u64 {
     util.get(cpu).copied().unwrap_or(0) as u64
 }
 
 impl EnergyModel {
-    /// Two domains whose fastest OPPs differ. Only then does placement change the cost by more than the idle states do.
+    /// True when two domains disagree on their fastest OPP. Only then does placement move the cost by more than the choice of idle state.
     pub fn is_asymmetric(&self) -> bool {
         match self.domains().split_first() {
             Some((first, rest)) => rest.iter().any(|d| d.max_capacity() != first.max_capacity()),
@@ -494,7 +494,7 @@ impl EnergyModel {
         }
     }
 
-    /// Some CPU of `cpus` does not fit its domain's fastest OPP. A CPU in no domain is not judged.
+    /// True when some CPU in `cpus` does not fit on its domain's fastest OPP. A CPU that belongs to no domain is skipped.
     pub fn eas_overutilised(&self, util: &[u32], cpus: u64) -> bool {
         self.domains().iter().any(|d| {
             let mut m = d.cpus & cpus;
@@ -509,15 +509,15 @@ impl EnergyModel {
         })
     }
 
-    /// Cheapest CPU for utilisation `task_util`. `util` is each CPU without the task. Candidates may be chosen; other CPUs are counted in the cost but not judged full.
+    /// Cheapest CPU for a task whose utilisation is `task_util`. `util` is each CPU without that task. Only candidates may be chosen. Other CPUs still count in the cost, but they are not tested for being full.
     ///
-    /// A domain runs at the lowest OPP covering its busiest CPU plus headroom, cost `power(OPP) * sum(util) / capacity(OPP)`. Only the task's domain changes, so only it is compared. Per domain, the roomiest fitting candidate and `prev_cpu` are tried. Moves only above [`EAS_STAY_DIV`]. [`EasChoice::Overutilised`] when a candidate is full or the task fits none.
+    /// A domain runs at the lowest OPP that covers its busiest CPU plus headroom. Cost is `power(OPP) * sum(util) / capacity(OPP)`. Only the task's own domain changes, so only that domain is compared. In each domain the roomiest candidate the task fits, and `prev_cpu`, are tried. A move happens only when the saving beats [`EAS_STAY_DIV`]. [`EasChoice::Overutilised`] when a candidate is full or the task fits nowhere.
     pub fn eas_pick(&self, util: &[u32], task_util: u32, prev_cpu: usize, candidates: u64) -> EasChoice {
         if self.eas_overutilised(util, candidates) {
             return EasChoice::Overutilised;
         }
         let task = task_util as u64;
-        // Cost of `d` with the task on `at`. Each CPU once.
+        // Cost of `d` with the task placed on `at`. Each CPU is counted once.
         let cost = |d: &PerfDomain, at: Option<usize>| -> u64 {
             let (mut max, mut sum) = (0u64, 0u64);
             let mut m = d.cpus;
@@ -541,7 +541,7 @@ impl EnergyModel {
             if reach == 0 {
                 continue;
             }
-            // Roomiest candidate the task fits: it lifts the domain's OPP the least.
+            // Roomiest candidate the task still fits. That choice lifts the domain OPP the least.
             let mut roomiest: Option<(u64, usize)> = None;
             while reach != 0 {
                 let c = reach.trailing_zeros() as usize;
@@ -659,7 +659,7 @@ pub enum ModelFault {
         /// OPP index.
         opp: u8,
     },
-    /// An OPP's power is zero (or, from a DTB, not given).
+    /// An OPP's power is zero. From a DTB, that usually means the property was absent.
     ZeroPower {
         /// Domain index.
         domain: u8,
@@ -703,35 +703,35 @@ pub enum ModelFault {
         /// State index.
         state: u8,
     },
-    /// DTB: an OPP has no `opp-hz`, or one that does not fit kHz in `u32`.
+    /// DTB: an OPP has no `opp-hz`, or the frequency does not fit in kHz in a `u32`.
     DtBadFrequency,
-    /// DTB: a phandle (`operating-points-v2`, `cpu-idle-states`) names no node that was read.
+    /// DTB: a phandle (`operating-points-v2` or `cpu-idle-states`) names no node that was read.
     DtUnknownPhandle,
-    /// DTB: some CPUs have an OPP table and others none.
+    /// DTB: some CPUs name an OPP table and others do not.
     DtPartialTables,
-    /// DTB: a table that was read is overfull (more than the extractor keeps).
+    /// DTB: a table that was read overflowed what the extractor keeps.
     DtTruncated,
-    /// CPUID: this CPU's core type is unknown, or it reports none among CPUs that do ([`EnergyModel::from_core_classes`]).
+    /// CPUID: this CPU's core type is unknown, or it reports none while its siblings do ([`EnergyModel::from_core_classes`]).
     CoreClassUnknown {
         /// The first such CPU.
         cpu: u8,
     },
-    /// Firmware clock range cannot make a table ([`EnergyModel::from_clock_range`]): zero minimum, minimum not below maximum, zero step, or no CPU.
+    /// The firmware clock range cannot make a table ([`EnergyModel::from_clock_range`]). Zero minimum, minimum not below maximum, zero step, or no CPU.
     ClockRangeDegenerate,
 }
 
-/// Energy policy from the signed topology only: no Kconfig symbol and no `CONFIG.INI` key sets it. `Performance` is today's behaviour (I4).
+/// Energy policy. Only the signed topology sets it. No Kconfig symbol and no `CONFIG.INI` key does. `Performance` is today's behaviour (I4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnergyMode {
-    /// No energy decision: today's behaviour (I4).
+    /// No energy decision is taken. Today's behaviour (I4).
     Performance,
-    /// Save energy where it costs no admitted guarantee.
+    /// Save energy only where that costs no admitted guarantee.
     Balanced,
-    /// Favour battery life over throughput.
+    /// Prefer battery life over throughput.
     Endurance,
 }
 
-/// CPU a misfit task moves to, or `None` to stay. `eas` is wake placement (`Some(None)`: fits nothing); move and wake must share it, or the task pays both every period. On `Endurance` a task that fits nothing stays. Capacities are at the present OPP: a big CPU the heat capped may be no bigger.
+/// CPU a misfit task should move to, or `None` to stay. `eas` is the wake placement. `Some(None)` means the task fits nothing. Wake and migration have to agree, or the task pays both costs every period. On `Endurance` a task that fits nothing stays. Capacities are at the current OPP, so heat can leave a big CPU no bigger than the one the task is already on.
 pub fn misfit_policy(
     mode: EnergyMode,
     eas: Option<Option<usize>>,
@@ -776,12 +776,12 @@ impl EnergyMode {
 pub struct EnergySpec {
     /// The energy mode.
     pub mode: EnergyMode,
-    /// The model, [`EnergyModel::NONE`] when the topology declares none.
+    /// The model. [`EnergyModel::NONE`] when the topology declares none.
     pub model: EnergyModel,
 }
 
 impl EnergySpec {
-    /// Performance mode, no model: today's behaviour.
+    /// Performance mode and no model. That is today's behaviour.
     pub const DEFAULT: Self = Self { mode: EnergyMode::Performance, model: EnergyModel::NONE };
 }
 
@@ -790,17 +790,17 @@ impl EnergySpec {
 pub struct Resolution {
     /// The source of the model in use ([`ModelSource::None`] = no model).
     pub source: ModelSource,
-    /// The topology declared a model and it was refused.
+    /// The topology declared a model, and that model was refused.
     pub topology_fault: Option<ModelFault>,
-    /// The DTB carried a model (the topology had none) and it was refused, or could not be built.
+    /// The DTB carried a model, the topology had none, and the DTB model was refused or could not be built.
     pub dtb_fault: Option<ModelFault>,
-    /// Topology and DTB declared none; CPUID core types were refused, or could not be built.
+    /// Topology and DTB declared nothing. CPUID core types were refused, or could not be built.
     pub cpuid_fault: Option<ModelFault>,
-    /// None of the above; the firmware clock range was refused, or could not be built.
+    /// Nothing earlier applied. The firmware clock range was refused, or could not be built.
     pub firmware_fault: Option<ModelFault>,
 }
 
-/// Topology if it declares a valid model (a failure does not fall through); else the DTB; else CPUID; else the firmware clock range (placeholder power: measured figures belong to the signed topology); else none. `None`: that source said nothing. `Some(Err)`: it spoke and the model was refused.
+/// Take the topology when it declares a valid model. A failure there does not fall through. Otherwise the DTB, then CPUID, then the firmware clock range, then none. Firmware power is a placeholder. Measured numbers belong in the signed topology. `None` means that source said nothing. `Some(Err)` means it spoke and the model was refused.
 pub fn resolve(
     topology: &EnergyModel,
     dtb: Option<Result<EnergyModel, ModelFault>>,
@@ -850,7 +850,7 @@ pub fn resolve(
     }
 }
 
-/// CPUID, else the firmware clock range, if valid.
+/// CPUID when it offered a model, otherwise the firmware clock range. Either way, only if it validates.
 fn resolve_reported(
     cpuid: Option<Result<EnergyModel, ModelFault>>,
     firmware: Option<Result<EnergyModel, ModelFault>>,

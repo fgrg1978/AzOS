@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# domains-robot: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+crates/domains/**	domains-robot
+crates/lib/**	domains-robot
+tests/host/flight-tests/**	domains-robot
+tests/host/flight-math-tests/**	domains-robot
+tests/host/flight-sim/**	domains-robot
+tools/gate/rows/domains-robot.{sh,tsv,d/**}	domains-robot
+tools/lint/areas/domains-robot/**	domains-robot

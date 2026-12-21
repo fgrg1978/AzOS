@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! `apply_principal` gives a task the principal its row's CLASS declares. The interactive shell is the one shipped class whose principal is `user`, and that class's only row. Its priority stays inside the class range, and the class survives emit then parse.
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The session tests use class decoding without the scheduler's full policy")]
 #[path = "../../../../crates/core/sched/src/class.rs"]
 mod class;
 
@@ -20,6 +20,9 @@ fn class_of(t: &Topology<'_>, row: &[u8]) -> Vec<u8> {
 #[test]
 fn the_shell_row_is_in_the_class_that_declares_the_user_principal() {
     let t = default_minimal();
+    if crate::optional_row(&t, TASK_SH_IMAGE, azos_limits::USERSPACE_SH).is_none() {
+        return;
+    }
     assert_eq!(class_of(&t, TASK_SH_IMAGE), SESSION);
     let class = t.find_class(&MaybeStr::from_bytes(SESSION)).expect("the shipped topology declares `session`");
     assert_eq!(class.principal, PrincipalKind::User);
@@ -34,12 +37,16 @@ fn only_the_session_class_is_a_user_and_only_the_shell_is_in_it() {
     assert_eq!(non_system, [SESSION], "a shipped class other than `session` declares a principal");
     let rows: Vec<&[u8]> =
         t.tasks().iter().filter(|r| r.class_name.as_bytes() == SESSION).map(|r| r.name.as_bytes()).collect();
-    assert_eq!(rows, [TASK_SH_IMAGE], "a row other than the shell would act as the human");
+    let shell: &[&[u8]] = if azos_limits::USERSPACE_SH { &[TASK_SH_IMAGE] } else { &[] };
+    assert_eq!(rows, shell, "a row other than the shell would act as the human");
 }
 
 #[test]
 fn the_shell_keeps_its_priority_inside_the_session_class() {
     let t = default_minimal();
+    if crate::optional_row(&t, TASK_SH_IMAGE, azos_limits::USERSPACE_SH).is_none() {
+        return;
+    }
     match t.row_sched(TASK_SH_IMAGE) {
         RowSched::Apply { class_name, declared, priority } => {
             assert_eq!(class_name.as_bytes(), SESSION);
@@ -78,6 +85,9 @@ fn the_session_class_survives_the_signed_file() {
 fn the_shell_row_resolves_to_the_interactive_class() {
     use class::SchedClass;
     let t = default_minimal();
+    if crate::optional_row(&t, TASK_SH_IMAGE, azos_limits::USERSPACE_SH).is_none() {
+        return;
+    }
     let RowSched::Apply { class_name, .. } = t.row_sched(TASK_SH_IMAGE) else { panic!("no shell row") };
     let c = SchedClass::from_name(class_name.as_bytes()).expect("the kernel schedules the shell's class");
     assert_eq!(c, SchedClass::Interactive);

@@ -1,25 +1,42 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The hash chain and the sealer's state, pure so the kernel's pass and the
-//! host tests share it.
+//! Hash chain and sealer state. The kernel pass and the host tests share it.
 
-use crate::{canon, kind, Backend, Envelope, Hash, Seal, CANON_MAX, CLASSES, FLAG_DIVERGED, FLAG_HARDWARE};
+use crate::{canon, kind, Anchor, Backend, Envelope, Hash, Reason, Seal, CANON_MAX, CLASSES, FLAG_DIVERGED, FLAG_HARDWARE};
 use azos_crypto::sha256::Sha256;
 
 const TAG: &[u8] = b"azos/seclog/v1";
 const _: () = assert!(TAG[TAG.len() - 1] == b'0' + crate::VERSION && crate::VERSION < 10);
 
+const TAG_NONCE: &[u8] = b"azos/seclog/nonce/v1";
+
 const TAG_FOLD: u8 = 1;
 const TAG_SEAL: u8 = 2;
 const TAG_DECLARATION: u8 = 3;
 
-/// The head before the first record of the boot `boot_anchor` and `nonce` name.
+/// Head before the first record. `boot_anchor` and `nonce` name the boot.
 pub fn genesis(boot_anchor: &Hash, nonce: u64) -> Hash {
     let mut h = Sha256::new();
     h.update(TAG);
     h.update(boot_anchor);
     h.update(&nonce.to_le_bytes());
     h.finalize()
+}
+
+/// Derive a 64-bit boot nonce from a pool draw and monotonic ticks since reset.
+/// A deterministic boot that repeats both inputs repeats the nonce.
+pub fn boot_nonce(pool: &[u8; 16], ticks: u64) -> u64 {
+    let mut h = Sha256::new();
+    h.update(TAG_NONCE);
+    h.update(pool);
+    h.update(&ticks.to_le_bytes());
+    let d = h.finalize();
+    u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
+}
+
+/// The anchor record a boot publishes; its nonce is the one the boot's [`Sealer`] must start from.
+pub fn boot_anchor(backend: Backend, flags: u8, reason: Reason, counter: u64, value: Hash, pool: &[u8; 16], ticks: u64) -> Anchor {
+    Anchor { backend, flags, reason, nonce: boot_nonce(pool, ticks), counter, value }
 }
 
 pub fn fold_canon(head: &Hash, canon: &[u8]) -> Hash {
@@ -36,7 +53,7 @@ pub fn fold(head: &Hash, env: &Envelope, payload: &[u8]) -> Hash {
     fold_canon(head, &c[..n])
 }
 
-/// What a seal commits to the backend besides its boot and head.
+/// What a seal commits besides the boot anchor and the head.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SealNumbers {
     pub count: u32,
@@ -47,7 +64,7 @@ pub struct SealNumbers {
     pub sink_digest: Hash,
 }
 
-/// The running digest of sink-loss declarations after `prev` and one more (`count` from `first`, `by_class`, sink running or not).
+/// Digest of sink-loss declarations through this one. `prev` is the digest so far. This declaration is `count` records from `first`, split by `by_class`, and whether the sink is running.
 pub fn declaration(prev: &Hash, first: u64, count: u64, by_class: &[u32; CLASSES], sink_alive: bool) -> Hash {
     let mut h = Sha256::new();
     h.update(&[TAG_DECLARATION]);
@@ -61,7 +78,7 @@ pub fn declaration(prev: &Hash, first: u64, count: u64, by_class: &[u32; CLASSES
     h.finalize()
 }
 
-/// The digest a seal commits to the backend.
+/// Digest a seal commits to the backend.
 pub fn seal_data(boot_anchor: &Hash, nonce: u64, n: &SealNumbers, head: &Hash) -> Hash {
     let mut h = Sha256::new();
     h.update(&[TAG_SEAL]);
@@ -77,7 +94,6 @@ pub fn seal_data(boot_anchor: &Hash, nonce: u64, n: &SealNumbers, head: &Hash) -
     h.finalize()
 }
 
-/// The digest `s` committed.
 pub fn data_of(s: &Seal) -> Hash {
     let n = SealNumbers {
         count: s.count,
@@ -90,7 +106,7 @@ pub fn data_of(s: &Seal) -> Hash {
     seal_data(&s.boot_anchor, s.nonce, &n, &s.head)
 }
 
-/// The backend's value after `anchor` took `data` (TPM2_NV_Extend of a SHA-256 index).
+/// Value the backend holds after `anchor` is extended with `data`. TPM2_NV_Extend of a SHA-256 index.
 pub fn extend(anchor: &Hash, data: &Hash) -> Hash {
     let mut h = Sha256::new();
     h.update(anchor);
@@ -98,7 +114,7 @@ pub fn extend(anchor: &Hash, data: &Hash) -> Hash {
     h.finalize()
 }
 
-/// The chain's head through the records folded so far, and the backend's value.
+/// Head of the records folded so far, and the value the backend holds.
 #[derive(Clone, Copy, Debug)]
 pub struct Sealer {
     head: Hash,
@@ -115,7 +131,7 @@ pub struct Sealer {
 }
 
 impl Sealer {
-    /// A boot's sealer: the backend, the value it held at boot, and the nonce. It expects sequence 0.
+    /// `boot_anchor` is the value the backend held at boot. The first record is sequence 0.
     pub fn new(backend: Backend, boot_anchor: Hash, nonce: u64) -> Sealer {
         Sealer {
             head: genesis(&boot_anchor, nonce),
@@ -132,7 +148,6 @@ impl Sealer {
         }
     }
 
-    /// The next sequence number it expects.
     pub fn next(&self) -> u64 {
         self.next
     }
@@ -145,7 +160,7 @@ impl Sealer {
         self.backend
     }
 
-    /// The backend's value now: the last seal's anchor, or the boot anchor.
+    /// Anchor of the last seal, or the boot anchor when none has run.
     pub fn anchor(&self) -> Hash {
         self.anchor
     }
@@ -154,24 +169,23 @@ impl Sealer {
         self.nonce
     }
 
-    /// Seals taken this boot.
     pub fn count(&self) -> u32 {
         self.count
     }
 
-    /// Records folded since the last seal, seals excepted: a seal is due.
+    /// Records folded since the last seal. Seal records are not counted. The pass seals only while this is non-zero.
     pub fn unsealed(&self) -> u64 {
         self.unsealed
     }
 
-    /// Records from [`next`](Self::next) up to `seq` were never folded: `(first, count)` to declare, or `None`. The sealer goes on at `seq`.
+    /// Sequences from [`next`](Self::next) up to `seq` were never folded. Returns `(first, count)` to declare, or `None`. Continues at `seq`.
     pub fn skip_to(&mut self, seq: u64) -> Option<(u64, u64)> {
         let loss = (seq > self.next).then(|| (self.next, seq - self.next));
         self.next = self.next.max(seq);
         loss
     }
 
-    /// Fold `env`, `payload` when it is the next record. One before [`next`](Self::next) is not folded twice.
+    /// Fold `env` and `payload` when `env.seq` is the next record. A record already before [`next`](Self::next) is not folded a second time.
     pub fn fold(&mut self, env: &Envelope, payload: &[u8]) -> bool {
         if env.seq < self.next {
             return false;
@@ -184,7 +198,7 @@ impl Sealer {
         true
     }
 
-    /// The sink lost `count` records from `first`; the next seals say so. A loss that continues the sink's start moves that start.
+    /// The sink lost `count` records from `first`. Later seals report it. A loss that continues the sink's start moves that start.
     pub fn sink_lost(&mut self, first: u64, count: u64, by_class: &[u32; CLASSES], sink_alive: bool) {
         self.sink_lost += count;
         self.sink_digest = declaration(&self.sink_digest, first, count, by_class, sink_alive);
@@ -204,18 +218,25 @@ impl Sealer {
         }
     }
 
-    /// What the next seal commits, under the counter after its increment (0 without one).
+    /// Digest the next seal commits. `counter` is the value after the increment, or 0 when the backend has none.
     pub fn data(&self, counter: u64) -> Hash {
         seal_data(&self.boot_anchor, self.nonce, &self.numbers(counter), &self.head)
     }
 
-    /// The backend's value after the next seal's extend, under `counter`.
+    /// Anchor the backend would hold after the next extend, at `counter`.
     pub fn expected(&self, counter: u64) -> Hash {
         extend(&self.anchor, &self.data(counter))
     }
 
-    /// The seal of the head now (`hardware` taken, `counter` it was under, `held` the read-back or `None`).
-    /// The anchor advances either way. A different read-back is the anchor, flagged [`FLAG_DIVERGED`].
+    /// Commit a frozen candidate. Records folded while it was retried stay with the sealer.
+    pub(crate) fn commit_candidate(&mut self, seal: &Seal, covered: u64) {
+        self.count = seal.count;
+        self.anchor = seal.anchor;
+        self.unsealed -= covered;
+    }
+
+    /// `hardware` was taken at `counter` and read back as `held`, or `None` when the read failed.
+    /// The anchor moves either way. A read-back other than the extend becomes the anchor and sets [`FLAG_DIVERGED`].
     pub fn seal(&mut self, hardware: bool, counter: u64, held: Option<Hash>, extra_flags: u8) -> Seal {
         let data = self.data(counter);
         let prev = self.anchor;

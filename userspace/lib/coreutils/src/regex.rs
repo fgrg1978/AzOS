@@ -164,7 +164,7 @@ impl Regex {
         Ok((self.nclasses - 1) as u8)
     }
 
-    /// The class after a `[`: its atom and the bytes used, `]` included.
+    /// Bytes consumed, closing `]` included.
     fn parse_class(&mut self, p: &[u8]) -> Result<(Atom, usize), RegexError> {
         let k = self.new_class()?;
         let mut cls = [0u8; 32];
@@ -219,7 +219,7 @@ impl Regex {
         }
     }
 
-    /// Add the positions reachable by skipping atoms that may match nothing.
+    /// `*` and `?` can match nothing, so the next position is reachable too.
     fn close(&self, mut s: u64) -> u64 {
         for a in 0..self.n {
             if s >> a & 1 == 1 && matches!(self.reps[a], Rep::Star | Rep::Opt) {

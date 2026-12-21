@@ -14,8 +14,9 @@ use azos_sync::SpinLock;
 use crate::addr::{self, PhysAddr};
 use crate::aging;
 use crate::anon_obj::{self, Spare};
-use crate::aspace::{Space, SpaceRef};
-pub use crate::mapping::{Backing, MapError, MapSet, Mapping};
+use crate::aspace::Space;
+pub use crate::aspace::SpaceRef;
+pub use crate::mapping::{Backing, LeaseOp, MapError, MapSet, Mapping, NO_LEASE};
 use crate::slot::{self, PageMarker, Resolve, SlotWords};
 // Core-only, so a host suite can `#[path]` this sibling.
 #[path = "page_backing.rs"]
@@ -109,7 +110,7 @@ impl zpool::Backing for PmmBacking {
     fn free(&self, p: NonNull<u8>, bytes: usize) {
         let base = addr::virt_to_phys(p.as_ptr() as usize);
         for i in 0..bytes / PAGE_SIZE {
-            let _ = pmm::free_page(PhysAddr::new(base + i * PAGE_SIZE));
+            pmm::free_page(PhysAddr::new(base + i * PAGE_SIZE));
         }
     }
 }
@@ -150,6 +151,34 @@ azos_common::ro_hook! {
 /// `mm` cannot name the scheduler. Unset, a restore charges nothing.
 pub fn set_restore_hook(f: fn(usize)) {
     RESTORE_HOOK.set(f);
+}
+
+azos_common::ro_hook! {
+    /// The lease of a private file mapping: asked whether it lives, told when a mapping takes or drops a hold on it (see [`set_private_lease_hook`]).
+    static PRIVATE_LEASE_HOOK: fn(u32, LeaseOp) -> bool;
+}
+
+/// `mm` cannot name the capability layer. Unset, a leased mapping reads nothing from the cache.
+pub fn set_private_lease_hook(f: fn(u32, LeaseOp) -> bool) {
+    PRIVATE_LEASE_HOOK.set(f);
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn __clear_private_lease_hook_for_tests() {
+    PRIVATE_LEASE_HOOK.clear_for_tests();
+}
+
+fn lease_alive(lease: u32) -> bool {
+    lease == NO_LEASE || cfg!(feature = "file-private-lease-ignored-canary") || PRIVATE_LEASE_HOOK.get().is_some_and(|f| f(lease, LeaseOp::Alive))
+}
+
+/// A mapping record that names `lease` appears (`Take`) or goes away with its space (`Drop`).
+fn lease_hold(lease: u32, op: LeaseOp) {
+    if lease != NO_LEASE {
+        if let Some(f) = PRIVATE_LEASE_HOOK.get() {
+            f(lease, op);
+        }
+    }
 }
 
 azos_common::ro_hook! {
@@ -415,7 +444,7 @@ fn zpool_store_at(owner: usize, obj: u64, pg: u64, frame: PhysAddr) -> Result<(u
     if r == Err(zpool::Error::Incompressible) {
         pmm::zero_frame(scratch);
     }
-    let _ = pmm::free_page(scratch);
+    pmm::free_page(scratch);
     // The entry was just inserted under the lock, by the only thread that
     // stores this key: it is there.
     r.and_then(|(n, gen)| gen.map(|g| (n, g)).ok_or(zpool::Error::Corrupt))
@@ -478,7 +507,7 @@ fn zpool_restore_once(obj: u64, pg: u64, kind: PageMarker, gen: Option<u32>) -> 
     let scratch = match alloc() {
         Ok(f) => f,
         Err(e) => {
-            let _ = pmm::free_page(dst);
+            pmm::free_page(dst);
             return Err(e);
         }
     };
@@ -508,18 +537,18 @@ fn zpool_restore_once(obj: u64, pg: u64, kind: PageMarker, gen: Option<u32>) -> 
         Lookup::Parked | Lookup::Gone => Ok(None),
         Lookup::Wrong => Err(zpool::Error::Corrupt),
     };
-    let _ = pmm::free_page(scratch);
+    pmm::free_page(scratch);
     match restored {
         Ok(Some((g, o))) => Ok(Restored::Page(dst, g, o as usize)),
         Ok(None) => {
-            let _ = pmm::free_page(dst);
+            pmm::free_page(dst);
             Ok(if zpool::SWAP && with_pool(|p| p.swapped(obj, pg)).is_some() { Restored::Again } else { Restored::Gone })
         }
         Err(_) => {
             // A pool entry that does not decode, or is not the one the marker
             // names: the page is lost, and the task that touched it dies as it
             // does for any unresolved fault.
-            let _ = pmm::free_page(dst);
+            pmm::free_page(dst);
             Err(KernelError::InvalidArg)
         }
     }

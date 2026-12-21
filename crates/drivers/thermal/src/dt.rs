@@ -1,38 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Zones from `azos_dtb::DtThermal`: phandles resolved, then an
-//! `azos_energy::thermal::Thermal`.
+//! Resolve a `DtThermal` into a `Thermal`.
 //!
-//! `resolve` maps a `thermal-sensors` phandle and cell to the index the
-//! board's [`crate::sensor::SensorBank`] answers. A zone whose sensor does
-//! not resolve is dropped, because nothing could read it. Trip `type` is
-//! passive, active, hot or critical. An unknown type is dropped, and so is
-//! every map that names it. A zone left with no trip is dropped.
+//! A zone is dropped when its sensor does not resolve, or when no trip is left.
+//! An unknown trip type is dropped along with every map that names it.
 //!
-//! `cooling-device = <&cpuN min max>` names a CPU. The CPU number is its
-//! place in `DtThermal::cpus` after [`cpus_by_logical`] has made that place
-//! the logical CPU (boot CPU first, the numbering the energy model's masks
-//! use). The domain is the performance domain whose mask holds that bit.
-//! Cooling state counts OPP steps below the fastest, the same convention as
-//! cpufreq cooling, where state 0 is the full table. `THERMAL_NO_LIMIT` is
-//! 0 at the minimum and the deepest step at the maximum. A bound past the
-//! table is clamped. Several CPUs of one domain in one map collapse to one
-//! map. An unknown CPU, a CPU in no domain, or an unknown trip is dropped
-//! and counted.
+//! `cooling-device = <&cpuN min max>` is a CPU, numbered by its slot in
+//! `DtThermal::cpus` after [`cpus_by_logical`] (boot CPU first). The domain is
+//! the mask that holds that bit. State 0 is the full OPP table.
+//! `THERMAL_NO_LIMIT` is 0 at the minimum and the deepest step at the maximum.
+//! A bound past the table is clamped. CPUs that share a domain collapse to one
+//! map. An unknown CPU, a CPU in no domain, or an unknown trip is counted and
+//! dropped.
 //!
-//! With `fan`, each `pwm-fan` becomes a [`azos_energy::fan::FanSpec`].
-//! Missing `cooling-levels` means off and full. A node with an interrupt
-//! has a tachometer (`pulses-per-revolution`, or 2 when the property is
-//! absent, which is what the binding says). A `fan-supply` that is a
-//! `regulator-fixed` with a GPIO line is a switched supply. A
-//! `cooling-device` that names a fan is a fan map, and its states are
-//! clamped to the fan's table the same way a CPU's are clamped to its OPPs.
-//! A duty table that falls (more heat, less duty) is dropped, and so is
-//! every entry that names that fan.
-//!
-//! A bad map does not take the zone with it. The `critical` trip still
-//! protects the silicon when the cooling maps do not resolve. What was
-//! dropped is in [`Built`].
+//! With `fan`, missing `cooling-levels` means off and full. An interrupt means
+//! a tachometer (`pulses-per-revolution`, or 2 when the property is absent).
+//! A `regulator-fixed` GPIO `fan-supply` is a switched supply. Fan states clamp
+//! to the fan's table. A falling duty table drops that fan and every map that
+//! names it. A bad map leaves the zone, so `critical` still applies.
 
 use azos_dtb::{
     DtThermal, DtZone, DT_THERMAL_NO_LIMIT, DT_TRIP_ACTIVE, DT_TRIP_CRITICAL, DT_TRIP_HOT, DT_TRIP_PASSIVE,
@@ -73,7 +58,6 @@ pub struct Built {
     #[cfg(feature = "fan")]
     pub fans_dropped: u8,
     /// For each fan in the [`Thermal`], its index in `DtThermal::fans`.
-    /// The board object finds the PWM channel, supply and tachometer there.
     #[cfg(feature = "fan")]
     pub fan_nodes: [u8; MAX_FANS],
 }
@@ -104,12 +88,10 @@ fn kind(k: u8) -> Option<TripKind> {
     }
 }
 
-/// Make `dt.cpus[n]` the phandle of logical CPU `n` (0 when no node is that CPU).
+/// Point `dt.cpus[n]` at logical CPU `n`. Zero when no node is that CPU.
 ///
-/// `logical` is the boot map (`boot::smp::cpu_of_dt_reg`) applied to each
-/// node's `reg`. Document order is a different numbering: the boot CPU is
-/// logical 0, and a disabled node still occupies a slot. Same numbering as
-/// `azos_energy::dt::from_dt`. Call once, on a table just read from a DTB,
+/// `logical` maps a node's `reg`. Document order is not logical order: the
+/// boot CPU is 0, and a disabled node still holds a slot. Call once,
 /// before [`build`].
 pub fn cpus_by_logical(dt: &mut DtThermal, logical: &dyn Fn(u64) -> Option<usize>) {
     let mut by = [0u32; azos_dtb::MAX_CPU_REG];
@@ -195,7 +177,7 @@ fn zone_of(
     zone.poll_passive_ms = dz.poll_passive_ms;
     zone.poll_ms = dz.poll_ms;
 
-    // Zone trip index for each DT trip. `None` means that trip was dropped.
+    // `None`: that DT trip was dropped.
     let mut index = [None::<u8>; MAX_TRIPS];
     for (i, t) in dz.trips().iter().enumerate() {
         let pushed = kind(t.kind).and_then(|k| {
@@ -223,7 +205,7 @@ fn zone_of(
             let placed = (|| {
                 let trip = trip?;
                 let cpu = cpu_of(dt, c.phandle)?;
-                // Domain masks are 64 bits (`config/limits/Kconfig.limits`). A higher CPU is in no domain.
+                // Masks are 64 bits (`config/limits/Kconfig.limits`). A higher CPU sits in no domain.
                 let bit = u32::try_from(cpu).ok().and_then(|c| 1u64.checked_shl(c))?;
                 let dom = model.domains().iter().position(|d| d.cpus & bit != 0)?;
                 let deepest = model.domains()[dom].opps().len().checked_sub(1)? as u32;
@@ -233,7 +215,7 @@ fn zone_of(
                 Some(map)
             })();
             match placed {
-                // Same domain under the same trip is one cap, and it is already recorded.
+                // One domain under one trip is a single cap, already recorded.
                 Some(map) if zone.maps().iter().any(|x| x.trip == map.trip && x.domain == map.domain) => {}
                 Some(map) => match zone.push_map(map, model) {
                     Ok(()) => {}
@@ -248,8 +230,6 @@ fn zone_of(
     zone
 }
 
-/// Record cooler `c` as a fan map under `trip`.
-///
 /// False when the trip or the fan was dropped, or the zone has no room left.
 #[cfg(feature = "fan")]
 fn fan_map(zone: &mut Zone, trip: Option<u8>, fan: Option<u8>, c: &azos_dtb::DtCooler, fans: &Fans) -> bool {

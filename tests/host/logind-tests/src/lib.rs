@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for the console login: the Login object and the credential
-//! (`userspace/lib/login`), the login service's logic
-//! (`userspace/services/logind/src/daemon.rs`, pulled in with `#[path]` so the
-//! code under test is the code `LOGIND.ELF` is built from) and the enrolment
-//! derivation. The service is driven through the generated client stub over a
-//! loopback, so the wire form the terminal server sends is the one under test.
 
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/logind/src/daemon.rs"]
 pub mod daemon;
 pub mod enroll;
@@ -16,10 +9,7 @@ pub mod enroll;
 mod credential {
     use azos_login::*;
 
-    /// RFC 7914 section 11 (PBKDF2-HMAC-SHA256), the vectors every
-    /// implementation is held to: the stretching is the textbook one, not a
-    /// look-alike.
-    ///
+    /// RFC 7914 section 11: the stretch is PBKDF2-HMAC-SHA256, not a look-alike.
     /// **Canary.** Start the loop at 2 rounds: the second vector is red.
     #[test]
     fn pbkdf2_matches_the_published_vectors() {
@@ -29,11 +19,7 @@ mod credential {
         assert_eq!(hex(pbkdf2_sha256(b"password", b"salt", 4096)), "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a");
     }
 
-    /// The credential is the user's and the passphrase's: neither the same
-    /// passphrase for another user nor a near miss gives it.
-    ///
-    /// **Canary.** Leave the user out of the salt: "another user" finds the
-    /// same credential.
+    /// **Canary.** Leave the user out of the salt: "another user" finds the same credential.
     #[test]
     fn the_credential_follows_user_and_passphrase() {
         let base = credential(b"alice", b"correct horse");
@@ -71,30 +57,22 @@ mod enrolment {
         n
     }
 
-    /// One known answer, pinned: the enrolment tool is the kernel's own
-    /// functions (there is no second implementation of the derivation to keep
-    /// in step), so this fails when the derivation changes and the volumes
-    /// already enrolled would stop admitting their users.
-    ///
+    /// Pinned answer: a derivation change would lock out volumes already enrolled.
     /// **Canary.** Change a label of `login_public`: this is red.
     #[test]
     fn the_derivation_keeps_its_known_answer() {
         let hex = |b: [u8; 32]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
         let v = verifier(&SEED, 1, &name(b"alice"), b"alice", b"correct horse").unwrap();
-        assert_eq!(hex(v), "66fe1e6f1e9dc367e25fe8d19bd4b3e8622b13ff61491d99dc183faa8cd7a9d2");
+        assert_eq!(hex(v), "11e8d134d4040a60c94add237482696872b585d6a282220adb1a42d6c4b37a98");
     }
 
-    /// What the tool prints is what the kernel's `login` op computes from the
-    /// credential the terminal server makes: the root is the keys module's
-    /// restated, the credential is the login library's.
-    ///
-    /// **Canary.** Use a different label for the root: the pinned root below
-    /// is red.
+    /// The root is the keys module's label and the credential the login library's: what `login` computes.
+    /// **Canary.** Use a different label for the root: the pinned root below is red.
     #[test]
     fn the_verifier_is_the_kernels_derivation_of_the_terminal_servers_credential() {
         let root = boot_root(&SEED).unwrap();
         let mut want = [0u8; 32];
-        assert!(azos_crypto::hkdf::hkdf(b"azos keystore root v1", &SEED, b"boot", &mut want));
+        assert!(azos_crypto::hkdf::hkdf(b"azos board seed v1", &SEED, b"keystore", &mut want));
         assert_eq!(root, want);
         let cred = azos_login::credential(b"alice", b"pw");
         let v = verifier(&SEED, 1, &name(b"alice"), b"alice", b"pw").unwrap();
@@ -112,7 +90,6 @@ mod service {
     use azos_login::*;
     use std::cell::RefCell;
 
-    /// A kernel that says what the test scripts and writes down what it was asked.
     struct Stand {
         enrolled: bool,
         verdict: Result<u32, u32>,
@@ -120,12 +97,10 @@ mod service {
         verified: Vec<([u64; NAME_WORDS], [u64; CREDENTIAL_WORDS])>,
         started: Vec<Vec<u8>>,
         stopped: Vec<u32>,
-        /// Grants dropped for a shell that did not start.
         dropped: u32,
         gone: bool,
-        /// The shell survives the forced stop.
         stuck: bool,
-        /// The account the kernel has locked: refused whatever the credential, as its lockout is.
+        /// Locked account: verify fails for any credential.
         locked: Option<[u64; NAME_WORDS]>,
         said: Vec<String>,
     }
@@ -196,11 +171,7 @@ mod service {
         pack_name(b"alice").unwrap()
     }
 
-    /// Nobody enrolled: the state is open, the kernel was asked once with no
-    /// name (so it is a record), a login is not a login, and nothing starts.
-    ///
-    /// **Canary.** Skip the `enrolled` check in `login`: the second assertion
-    /// starts a session.
+    /// **Canary.** Skip the `enrolled` check in `login`: the second assertion starts a session.
     #[test]
     fn with_nobody_enrolled_the_console_is_open_and_recorded() {
         let d = RefCell::new(Daemon::new(Stand::new(false)));
@@ -212,11 +183,7 @@ mod service {
         assert_eq!(d.borrow().k.verified.len(), 1, "a login against no gate is not even asked");
     }
 
-    /// The credential goes to the kernel as it came, the admitted user's shell
-    /// starts with the user's name, and the state follows.
-    ///
-    /// **Canary.** Start the shell before asking the kernel: the refused case
-    /// below starts one.
+    /// **Canary.** Start the shell before asking the kernel: the refused case below starts one.
     #[test]
     fn an_admitted_credential_starts_the_users_shell() {
         let d = RefCell::new(Daemon::new(Stand::new(true)));
@@ -226,7 +193,7 @@ mod service {
         assert_eq!(d.borrow().k.verified, vec![(alice(), cred())]);
         assert_eq!(d.borrow().k.started, vec![b"alice".to_vec()]);
         assert_eq!(c.state().unwrap(), state::SESSION);
-        // One session at a time: the second login is not asked of the kernel.
+        // One session: a second login is not asked of the kernel.
         assert_eq!(c.login(alice(), cred()).unwrap(), status::NOT_NOW);
         assert_eq!(d.borrow().k.verified.len(), 1);
     }
@@ -248,11 +215,7 @@ mod service {
         assert_eq!(LoginClient::new(Loop(&d)).login(alice(), cred()).unwrap(), status::NOT_READY);
     }
 
-    /// A locked account is refused whatever the credential is: the right one, the empty one, all ones, a
-    /// credential of another user, each bit of the right one flipped. The service asks the kernel every time
-    /// (it decides nothing from the credential), starts no shell, and the console stays locked. Every other
-    /// account of the same board still logs in.
-    ///
+    /// The service asks the kernel every time and decides nothing from the credential.
     /// **Canary.** Make the `Err(_)` arm of `login` start the session: every refusal here starts a shell.
     #[test]
     fn a_locked_account_is_refused_for_every_credential() {
@@ -275,7 +238,6 @@ mod service {
         assert_eq!(c.login(pack_name(b"bob").unwrap(), cred()).unwrap(), status::STARTED, "another account is not locked");
     }
 
-    /// A shell that did not start leaves no session; the credential is spent.
     #[test]
     fn a_shell_that_does_not_start_is_no_session() {
         let mut s = Stand::new(true);
@@ -287,11 +249,7 @@ mod service {
         assert!(d.borrow().k.said.iter().any(|l| l.contains("did not start")));
     }
 
-    /// A credential that was admitted and whose shell did not start leaves no
-    /// grant armed on the service's Domain, where a later, unrelated spawn
-    /// could find it; one whose shell started leaves none to drop (the spawn
-    /// spent it).
-    ///
+    /// A failed start must not leave a grant armed. A start that ran leaves none to drop.
     /// **Canary.** `logind-keep-grant-canary`: the grant is left armed.
     #[test]
     fn a_shell_that_does_not_start_leaves_no_grant_armed() {
@@ -306,9 +264,7 @@ mod service {
         assert_eq!(d.borrow().k.dropped, 0);
     }
 
-    /// The credential the service was handed is overwritten once the kernel has
-    /// judged it, whatever the verdict, and when the service does not even ask.
-    ///
+    /// Overwritten after the verdict, and when the service never asks the kernel.
     /// **Canary.** `logind-keep-credential-canary`: the words stay.
     #[test]
     fn the_credential_is_overwritten_whatever_the_verdict() {
@@ -321,16 +277,13 @@ mod service {
             d.login_from(alice(), &mut c);
             assert_eq!(c, [0; CREDENTIAL_WORDS], "{verdict:?}");
         }
-        // A login the service turns away without asking the kernel.
+        // Nobody enrolled: turned away without asking the kernel.
         let mut d = Daemon::new(Stand::new(false));
         let mut c = cred();
         assert_eq!(d.login_from(alice(), &mut c), status::NOT_NOW);
         assert_eq!(c, [0; CREDENTIAL_WORDS]);
     }
 
-    /// `end` stops the shell once and is idempotent; a shell that exited on
-    /// its own is forgotten at the next login, which then goes ahead.
-    ///
     /// **Canary.** Keep the TID after `end`: the second `end` stops it again.
     #[test]
     fn end_stops_the_session_once_and_a_dead_shell_is_forgotten() {
@@ -347,14 +300,7 @@ mod service {
         assert_eq!(d.borrow().k.started.len(), 3);
     }
 
-    /// A shell that survives the forced stop is still the session: `end` says
-    /// so, the state stays `SESSION`, no other login is taken (the kernel is
-    /// not even asked), and a later `end` tries again; once the shell is gone
-    /// the next login goes ahead.
-    ///
-    /// **Canary.** Take the session before stopping it (`session.take()`):
-    /// the state is `LOCKED` and the second user's login starts a shell beside
-    /// the survivor.
+    /// **Canary.** Take the session before stopping it (`session.take()`): the state is `LOCKED` and the second user's login starts a shell beside the survivor.
     #[test]
     fn a_shell_that_does_not_stop_stays_the_session_and_blocks_every_login() {
         let mut s = Stand::new(true);

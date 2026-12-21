@@ -1,32 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Maintenance for DMA masters that do not snoop the CPU caches.
-//!
-//! A coherent master sees the same bytes the CPU does and needs nothing here.
-//! A non-coherent one (JH7110 DMA on the VisionFive 2 reads RAM from behind
-//! the CPU caches) needs work around each transfer. Before the device runs,
-//! write dirty lines back (`clean`) or it reads stale RAM. For a buffer the
-//! device will write, drop the lines too (`flush`), or a later eviction
-//! overwrites what it stored. After the device has written, drop them again,
-//! or the CPU reads what its cache still holds from before the device wrote.
-//!
-//! A bare invalidate is never used. A buffer that is not aligned to a cache
-//! line shares its edge lines with neighbours, and invalidating those lines
-//! would discard dirty data that is not part of the buffer.
-//!
-//! The arch pair is riscv64 Zicbom `cbo.clean` / `cbo.flush`. A U74 with no
-//! Zicbom uses the SiFive `Flush64` for both halves ([`crate::ccache`] has no
-//! clean-only operation, and flushing where a clean would do only costs a
-//! refill). aarch64 is `dc cvac` / `dc civac`. x86_64 is coherent and installs
-//! nothing. Boot installs the pair only when the hardware has it. On riscv64
-//! that is the Zicbom probe, otherwise the cache controller named in the
-//! device tree.
-//!
-//! Coherence belongs to the master, not the machine. Kconfig `DMA_NONCOHERENT`
-//! is the platform default. A device-tree `dma-coherent` property, recorded
-//! on the hardware bus, turns maintenance off for that device
-//! ([`crate::registry::declare_mmio`]). Drivers call through [`Maintain`],
-//! which is also what the host test models.
+//! A non-coherent master needs `clean` before it reads and `flush` around a
+//! device write, so a stale line or a later eviction cannot hide or overwrite it.
+//! A bare invalidate is never used: an unaligned buffer shares its edge lines,
+//! and dropping them would discard a neighbour's dirty data.
+//! For a device write, the CPU must leave every covered line, including neighbouring
+//! bytes, unwritten from handoff through CPU sync. Writing a neighbour can dirty a
+//! stale copy of the line and write it back over the device's data.
+//! riscv64 is Zicbom `cbo.clean` / `cbo.flush`. A U74 with no Zicbom uses SiFive
+//! `Flush64` for both (no clean-only operation; a flush only costs a refill). aarch64 is
+//! `dc cvac` / `dc civac`. x86_64 installs nothing.
+//! On riscv64, boot probes Zicbom first and falls back to the SiFive controller named in the device tree.
+//! `DMA_NONCOHERENT` sets the platform default. A device marked `dma-coherent` skips maintenance.
 
 use crate::domain::DmaDomain;
 use crate::Direction;
@@ -45,15 +31,13 @@ azos_common::ro_hook! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CacheOp {
     None,
-    /// Write dirty lines back and leave them cached.
+    /// Write dirty lines back. The backend may also evict them.
     Clean,
     /// Write dirty lines back, then drop them.
     Flush,
 }
 
-/// Maintenance before the device starts. `ToDevice` writes dirty lines back.
-/// A buffer the device will write is dropped, so a later eviction cannot
-/// overwrite it.
+/// Before the device starts. A buffer it will write is dropped so a later eviction cannot overwrite it.
 pub const fn op_for_device(dir: Direction) -> CacheOp {
     match dir {
         Direction::ToDevice => CacheOp::Clean,
@@ -61,8 +45,7 @@ pub const fn op_for_device(dir: Direction) -> CacheOp {
     }
 }
 
-/// Maintenance after the device finishes. Lines the device wrote are dropped.
-/// `ToDevice` needs nothing. The CPU already holds those bytes.
+/// After the device finishes. Lines it wrote are dropped. `ToDevice` needs nothing: the CPU already holds those bytes.
 pub const fn op_for_cpu(dir: Direction) -> CacheOp {
     match dir {
         Direction::ToDevice => CacheOp::None,
@@ -70,8 +53,7 @@ pub const fn op_for_cpu(dir: Direction) -> CacheOp {
     }
 }
 
-/// Register the arch pair. Boot calls this once, and only when the CPU can
-/// run the operations.
+/// Register the arch pair. Boot calls this once, and only when the CPU can run the operations.
 pub fn install(clean: CacheFn, flush: CacheFn) {
     CLEAN.set(clean);
     FLUSH.set(flush);
@@ -82,27 +64,21 @@ pub fn installed() -> bool {
     CLEAN.is_set() && FLUSH.is_set()
 }
 
-/// Routines a bracketed transfer runs. The kernel uses the installed arch
-/// pair. A host test passes a model of the caches.
+/// Routines a bracketed transfer runs. The kernel uses the installed pair; a host test passes a cache model.
 pub trait Maintain {
-    /// Write the dirty lines of `[va, va + len)` back and leave them cached.
-    ///
+    /// Write the dirty lines of `[va, va + len)` back. The backend may also evict them.
     /// # Safety
     /// The range must be mapped kernel memory.
     unsafe fn clean(&self, va: usize, len: usize);
     /// Write the dirty lines of `[va, va + len)` back and drop them.
-    ///
     /// # Safety
     /// The range must be mapped kernel memory.
     unsafe fn flush(&self, va: usize, len: usize);
 }
 
-/// The pair [`install`] registered.
-///
-/// With nothing installed the call is dropped. Boot refuses a non-coherent
-/// domain that has no routines, and [`sync_for_device`] / [`sync_for_cpu`]
-/// return before calling here when the domain is coherent. The drop is the
-/// backstop for that coherent case.
+/// The pair [`install`] registered. With nothing installed, the call is dropped.
+/// Boot refuses a non-coherent domain with no routines.
+/// When the domain is coherent, sync returns before calling here.
 struct Installed;
 
 impl Installed {
@@ -123,22 +99,15 @@ impl Maintain for Installed {
     }
 }
 
-/// Write back `[va, va + len)` with the installed routine.
-///
-/// For memory a non-snooping unit reads, such as the IOMMU's tables. The
-/// caller has already decided the machine is non-coherent. Nothing happens
-/// when no routine was installed.
-///
+/// Write back `[va, va + len)` for a non-snooping reader, such as the IOMMU's tables.
+/// Nothing happens when no routine was installed. The caller already decided the machine is non-coherent.
 /// # Safety
 /// `[va, va + len)` must be mapped kernel memory.
 pub unsafe fn clean_installed(va: usize, len: usize) {
     unsafe { Installed.clean(va, len) }
 }
 
-/// Write back and drop `[va, va + len)` with the installed routine.
-///
-/// For memory a non-snooping unit wrote, such as the IOMMU's queues.
-///
+/// Write back and drop `[va, va + len)` for memory a non-snooping unit wrote, such as the IOMMU's queues.
 /// # Safety
 /// `[va, va + len)` must be mapped kernel memory.
 pub unsafe fn flush_installed(va: usize, len: usize) {
@@ -154,7 +123,6 @@ unsafe fn run(m: &dyn Maintain, op: CacheOp, va: usize, len: usize) {
 }
 
 /// [`sync_for_device`] with the caller supplying `m`. Host tests pass a cache model.
-///
 /// # Safety
 /// `[va, va + len)` must be mapped kernel memory.
 pub unsafe fn sync_for_device_with(m: &dyn Maintain, domain: &dyn DmaDomain, va: usize, len: usize, dir: Direction) {
@@ -164,7 +132,6 @@ pub unsafe fn sync_for_device_with(m: &dyn Maintain, domain: &dyn DmaDomain, va:
 }
 
 /// [`sync_for_cpu`] with the caller supplying `m`.
-///
 /// # Safety
 /// `[va, va + len)` must be mapped kernel memory.
 pub unsafe fn sync_for_cpu_with(m: &dyn Maintain, domain: &dyn DmaDomain, va: usize, len: usize, dir: Direction) {
@@ -174,7 +141,6 @@ pub unsafe fn sync_for_cpu_with(m: &dyn Maintain, domain: &dyn DmaDomain, va: us
 }
 
 /// Hand the buffer at `va` to the device of `domain`. A coherent domain does nothing.
-///
 /// # Safety
 /// `[va, va + len)` must be mapped kernel memory.
 pub unsafe fn sync_for_device(domain: &dyn DmaDomain, va: usize, len: usize, dir: Direction) {
@@ -182,7 +148,6 @@ pub unsafe fn sync_for_device(domain: &dyn DmaDomain, va: usize, len: usize, dir
 }
 
 /// Take the buffer at `va` back from the device of `domain`. Coherent domains skip this.
-///
 /// # Safety
 /// `[va, va + len)` must be mapped kernel memory.
 pub unsafe fn sync_for_cpu(domain: &dyn DmaDomain, va: usize, len: usize, dir: Direction) {
@@ -190,7 +155,6 @@ pub unsafe fn sync_for_cpu(domain: &dyn DmaDomain, va: usize, len: usize, dir: D
 }
 
 /// [`write_for_device`] with the caller supplying `m`.
-///
 /// # Safety
 /// `[va, va + len)` must be mapped kernel memory.
 pub unsafe fn write_for_device_with(
@@ -208,14 +172,9 @@ pub unsafe fn write_for_device_with(
     unsafe { sync_for_device_with(m, domain, va, len, dir) }
 }
 
-/// Run `write` into `[va, va + len)` and hand that buffer to the device of
-/// `domain` for a transfer of `dir`, as one step.
-///
-/// On a non-coherent domain those stores sit in the CPU cache as dirty lines.
-/// A later eviction would write them over what the device stored there. Used
-/// when the CPU clears a buffer before the device is started, such as a queue
-/// page, including the clear after a reset.
-///
+/// Run `write`, then hand the buffer to the device.
+/// On a non-coherent domain those stores are dirty, and a later eviction would overwrite what the device stored.
+/// Used when the CPU clears a buffer before the device starts, such as a queue page, including the clear after a reset.
 /// # Safety
 /// `[va, va + len)` must be mapped kernel memory.
 pub unsafe fn write_for_device(domain: &dyn DmaDomain, va: usize, len: usize, dir: Direction, write: impl FnOnce()) {

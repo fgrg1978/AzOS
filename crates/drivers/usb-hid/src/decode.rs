@@ -7,7 +7,7 @@ use azos_input_wire::event::{ABS_MAX, BTN_MOUSE, EV_ABS, EV_KEY, EV_REL};
 use crate::report::{Kind, Layout, MAX_CONTROLS, MAX_IDS};
 use crate::usage::{button_code, is_array_error, is_modifier_code, key_code, MODIFIER_CODES, PAGE_KEYBOARD};
 
-/// Evdev codes the key set holds (keys below 0x100 and 16 buttons from 0x110).
+/// Keys below 0x100, plus 16 buttons from 0x110.
 const CODES: usize = 0x120;
 const WORDS: usize = CODES.div_ceil(64);
 
@@ -39,7 +39,7 @@ impl CodeSet {
     }
 }
 
-/// `size` bits at bit `off`, in the little-endian bit order HID numbers them.
+/// `size` bits from bit `off`. HID numbers bits little-endian.
 fn bits(p: &[u8], off: usize, size: usize) -> Option<u32> {
     if size == 0 || size > 32 || off + size > p.len() * 8 {
         return None;
@@ -62,7 +62,7 @@ pub struct Decoder {
     down: [CodeSet; MAX_IDS],
     /// `i32::MIN`: no position yet.
     last: [i32; MAX_CONTROLS],
-    /// Reports dropped: unknown ID, too short, or a key array that said nothing (rollover).
+    /// Unknown id, a short report, or a key array in rollover.
     pub dropped: u32,
 }
 
@@ -119,7 +119,7 @@ impl Decoder {
                         }
                         let Ok(usage) = u16::try_from(c.base as i64 + (v as i64 - c.lmin as i64)) else { continue };
                         if is_array_error(usage) {
-                            // The keyboard cannot tell which keys are down, so the report changes nothing.
+                            // Rollover: the keyboard cannot say which keys are down, so this report changes nothing.
                             self.drop_one();
                             return;
                         }
@@ -151,7 +151,7 @@ impl Decoder {
         diff(&prev, &now, &mut emit);
     }
 
-    /// Release every key and button still down (the device is gone or its pipe failed).
+    /// Release keys and buttons still held. The device is gone, or its pipe failed.
     pub fn release_all(&mut self, mut emit: impl FnMut(u16, u16, u32)) {
         for d in self.down.iter_mut() {
             diff(d, &CodeSet::EMPTY, &mut emit);
@@ -187,7 +187,7 @@ fn diff(prev: &CodeSet, now: &CodeSet, emit: &mut impl FnMut(u16, u16, u32)) {
     });
 }
 
-/// Typematic for a change-only keyboard: the newest key repeats. Modifiers and buttons do not.
+/// Typematic for a keyboard that reports changes only. The newest key repeats. Modifiers and buttons do not.
 #[derive(Clone, Copy, Debug)]
 pub struct Repeat {
     code: u16,
@@ -203,7 +203,7 @@ impl Repeat {
         code != 0 && code < BTN_MOUSE && !is_modifier_code(code)
     }
 
-    /// `delay_ms` comes before the first repeat of a new key.
+    /// A new key waits `delay_ms` before its first repeat.
     pub fn observe(&mut self, ty: u16, code: u16, value: u32, now_ms: u64, delay_ms: u64) {
         if ty != EV_KEY {
             return;
@@ -216,7 +216,7 @@ impl Repeat {
         }
     }
 
-    /// The next repeat is `period_ms` from now, so a late service repeats once, not in a burst.
+    /// The next repeat is `period_ms` from now, so a late poll fires once.
     pub fn due(&mut self, now_ms: u64, period_ms: u64) -> Option<u16> {
         if self.code != 0 && now_ms >= self.next_ms {
             self.next_ms = now_ms + period_ms;

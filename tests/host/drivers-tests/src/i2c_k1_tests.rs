@@ -1,25 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `i2c_k1.rs` (the SpacemiT K1 I2C master step machine) run on the host over
-//! a register-level model of the controller and its slaves.
-//!
-//! The model is written from `drivers/i2c/busses/i2c-k1.c` (Linux v7.2.9), not
-//! from the driver: its own copy of the register offsets and bit positions,
-//! and the behaviour that file relies on. A byte starts when `ICR.TB` is
-//! written with the unit enabled; the START bit says the byte in `IDBR` is an
-//! address, and the model answers like the controller does: `ISR.ITE` once a
-//! transmitted byte is out, `ISR.IRF` with a received byte in `IDBR`,
-//! `ISR.MSD` once a STOP went out, `ISR.BED` (with `ISR.ACKNAK` level) for a
-//! byte nobody acknowledged, `ISR.ALD` on a lost arbitration. Events are
-//! cleared by writing ones to `ISR`, so a driver that does not clear them
-//! sees them again. It records every byte the driver started, with the
-//! START/STOP/ACKNAK bits it was started with, and every `ICR` write, so a
-//! test asserts on the sequence on the wire, not only on the result.
-//!
-//! What it does NOT know, and the board must confirm (listed in the front's
-//! report): whether a real slave NACK shows as `BED` with `ACKNAK`, `BED`
-//! alone or `ACKNAK` alone; whether `MSD` is raised in polling mode with no
-//! interrupt enabled; the exact moment `ITE` rises relative to the ACK.
+//! Offsets and bits are this file's copy of Linux `drivers/i2c/busses/i2c-k1.c` (v7.2.9), not the driver's.
+//! A board still has to confirm a NACK as `BED` with `ACKNAK`, as `BED` alone, or as `ACKNAK` alone.
+//! Same for whether `MSD` rises while polling with no interrupt enabled, and when `ITE` rises relative to the ACK.
 
 use super::i2c_k1::*;
 use super::i2c_txn::{Completion, I2cBus, SubmitError};
@@ -52,8 +35,7 @@ const M_ITE: u32 = 1 << 19;
 const M_IRF: u32 = 1 << 20;
 const M_BED: u32 = 1 << 22;
 const M_MSD: u32 = 1 << 26;
-/// The write-one-to-clear event bits (i2c-k1.c:62-75): ALD, ITE, IRF, GCAD,
-/// BED, SAD, SSD, MSD, TXDONE, TXE, RXHF, RXF, RXOV.
+/// Write-one-to-clear event bits (i2c-k1.c:62-75).
 const M_EVENTS: u32 = (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21) | (1 << 22) | (1 << 23)
     | (1 << 24) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29) | (1 << 30) | (1 << 31);
 
@@ -61,14 +43,10 @@ const M_NOFIX: u32 = 1 << 7;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Nak {
-    /// The controller raises BED and shows ACKNAK.
     BedAndAcknak,
-    /// BED alone.
     BedOnly,
 }
 
-/// A byte the driver started: the `IDBR` value (for a transmit) and the bits
-/// of the `ICR` write that started it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Started {
     idbr: u8,
@@ -83,10 +61,9 @@ struct Slave {
     ptr: usize,
     /// Write phase: the first byte is the pointer.
     got_ptr: bool,
-    /// Refuse the Nth write byte of a transaction (0 is the pointer byte).
+    /// Refuse the Nth write byte (0 is the pointer byte).
     nak_write: Option<usize>,
     wr_count: usize,
-    /// Every byte this slave accepted, in order.
     received: Vec<u8>,
 }
 
@@ -103,18 +80,15 @@ impl Slave {
 struct Model {
     slaves: RefCell<Vec<Slave>>,
     nak_mode: Cell<Nak>,
-    // The registers.
     icr: Cell<u32>,
     isr: Cell<u32>,
     idbr: Cell<u32>,
     ircr: Cell<u32>,
-    // The wire.
     bus_busy: Cell<bool>,
     cur: Cell<Option<usize>>,
     reading: Cell<bool>,
     nak_level: Cell<bool>,
-    // Knobs.
-    /// `UB`/`IBB` read set for this many more reads of `ISR`.
+    /// `UB`/`IBB` stay set for this many more reads of `ISR`.
     busy_reads: Cell<u32>,
     busy_forever: Cell<bool>,
     /// No event ever rises (a slave that holds SCL, a gated clock).
@@ -126,20 +100,16 @@ struct Model {
     /// `MSD` rises this many reads of `ISR` after the STOP byte.
     msd_delay: Cell<u32>,
     msd_pending: Cell<Option<u32>>,
-    /// A byte's event rises this many reads of `ISR` after `TB` (the byte
-    /// takes wire time).
+    /// `ISR` reads after `TB` before the byte's event rises.
     latency: Cell<u32>,
     /// Events not risen yet, and the reads left before they do.
     pending: Cell<(u32, u32)>,
-    /// `TB` written while the previous byte's event had not risen: the driver
-    /// started a byte on a busy shifter.
+    /// `TB` while the previous byte's event had not risen.
     collisions: Cell<u32>,
-    /// `MSD` rises on the first read after the STOP byte, ahead of the data
-    /// event of that byte.
+    /// `MSD` on the first read after STOP, ahead of that byte's data event.
     msd_first: Cell<bool>,
     /// SDA reads low until this many `RSTREQ` clocks went out.
     sda_low_clocks: Cell<u32>,
-    // Observations.
     bytes: RefCell<Vec<Started>>,
     icr_writes: RefCell<Vec<u32>>,
     isr_clears: RefCell<Vec<u32>>,
@@ -217,7 +187,6 @@ impl Model {
         }
     }
 
-    /// The controller's reaction to `ICR.TB` with the unit enabled.
     fn byte(&self, icr: u32) {
         if self.deaf.get() {
             return;
@@ -340,7 +309,6 @@ impl Model {
                 if self.nak_level.get() {
                     v |= M_ACKNAK_LVL;
                 }
-                // BED-only mode: the level bit stays clear.
                 if self.nak_mode.get() == Nak::BedOnly {
                     v &= !M_ACKNAK_LVL;
                 }
@@ -398,7 +366,7 @@ fn bus() -> I2cBus<D> {
     I2cBus::new(8)
 }
 
-/// Step until `ticket` has a completion; the clock advances one per step.
+/// One clock tick per step, until `ticket` completes.
 fn run(master: &mut K1Master, q: &mut I2cBus<D>, m: &Model, ticket: u32) -> Completion {
     for now in 0..TIMEOUT * 4 {
         master.service(q, m, now, TIMEOUT);
@@ -410,7 +378,6 @@ fn run(master: &mut K1Master, q: &mut I2cBus<D>, m: &Model, ticket: u32) -> Comp
     panic!("transaction {ticket} never finished");
 }
 
-/// Step `n` times from `from`.
 fn steps(master: &mut K1Master, q: &mut I2cBus<D>, m: &Model, from: u64, n: u64) {
     for now in from..from + n {
         master.service(q, m, now, TIMEOUT);
@@ -597,7 +564,6 @@ fn nack_on_the_last_byte_fails_as_an_abort_and_not_a_timeout() {
 
 #[test]
 fn nack_on_the_restart_address_fails_a_read() {
-    // The slave takes the register byte, then refuses its read address.
     let m = Model::with_slave(0x68);
     m.nak_read_addr.set(true);
     let mut q = bus();
@@ -695,8 +661,7 @@ fn a_bus_busy_for_good_times_out_without_a_start() {
 
 #[test]
 fn a_late_master_stop_still_completes_and_an_early_one_is_not_lost() {
-    // `first`: MSD rises before the last byte's own event, so the step that
-    // sees it is not the one that enters the Stop phase (it must be remembered).
+    // `first`: `MSD` before the last byte's event, so Stop has to remember it.
     for (delay, first) in [(0, false), (1, false), (7, false), (0, true)] {
         for (wr, rd) in [(&[0x3Bu8][..], 3usize), (&[0x10, 0x01][..], 0)] {
             let m = Model::with_slave(0x68);

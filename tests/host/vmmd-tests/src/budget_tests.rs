@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What one pass of the device models may cost, and what a guest cannot make
-//! them do: the loop that serves every device reaches its mailbox and the other
-//! devices between two passes only if no pass is unbounded.
+//! Each device pass is bounded so the VM loop can service its control mailbox
+//! and the other devices.
 
 use crate::blk::{Blk, BlockStore, IoError};
 use crate::console::{Console, TX_PASS_BYTES};
@@ -24,9 +23,8 @@ fn hdr(ram: &mut Ram, ty: u32) -> u64 {
     ram.put(&h)
 }
 
-/// Guest RAM whose avail index keeps moving while the device reads it: a second
-/// vCPU that publishes the same valid head again and again. The slots of the
-/// ring all hold head 0 (RAM starts zeroed), so every look finds one more chain.
+/// Guest RAM for a second vCPU whose avail index moves on every read, so the
+/// queue never looks empty. Slots hold head 0 (RAM starts zeroed), so every look finds one more chain.
 struct Endless<'a> {
     ram: &'a mut Ram,
     idx_at: u64,
@@ -74,11 +72,8 @@ impl<D: crate::mmio::Device> NotifyOn for Transport<D> {
     }
 }
 
-/// **A console chain of descriptors that alias all of RAM is served a bounded
-/// piece per pass.** Sixteen descriptors of 15 MiB each over a 1 MiB RAM are
-/// 240 MiB of bytes behind one kick; each pass hands the term at most
-/// `TX_PASS_BYTES`, the device says it is busy, and the chain is finished over
-/// the following polls, answered once.
+/// Sixteen descriptors alias the same 960 KiB of RAM, queuing 15 MiB in one kick.
+/// Each pass sends at most `TX_PASS_BYTES`. The chain completes once, after the last byte.
 ///
 /// **Canary.** Unbound the pass (`canary-vmmd-pass-unbounded`): the first kick
 /// hands the term the whole chain and the first assertion goes red.
@@ -108,9 +103,8 @@ fn a_console_chain_aliasing_ram_is_sent_a_bounded_piece_per_pass() {
     assert_eq!(ram.violations.get(), 0);
 }
 
-/// **A queue that never looks empty does not hold a console pass.** A second
-/// vCPU keeps publishing the same buffer, so the avail index is always ahead:
-/// the pass takes what the ring can hold (`num` chains) and returns, busy.
+/// A second vCPU keeps publishing the same buffer, so the avail index stays ahead.
+/// The pass takes what the ring can hold (`num` chains) and returns busy.
 ///
 /// **Canary.** Unbound the pass: the loop never ends (the model stops it at
 /// 2000 looks) and the test goes red.
@@ -129,8 +123,7 @@ fn a_console_pass_ends_when_the_ring_has_been_served_once() {
     assert!(t.busy(), "more may be waiting: the loop comes back");
 }
 
-/// **A queue that never looks empty does not hold a block pass.** Same race on
-/// the disk's queue: `num` requests per pass, then the device reports busy.
+/// The same avail-index race on the disk queue: `num` requests per pass, then the device reports busy.
 ///
 /// **Canary.** Unbound the pass: the model stops it at 2000 looks and the test
 /// goes red.
@@ -169,10 +162,8 @@ impl SeqFile for Counting {
     }
 }
 
-/// **A guest that posts flushes in a loop is paced at one per pass.** Eight
-/// `T_FLUSH` requests in one kick reach the file's `fsync` once; the rest are
-/// parked and one more is done at each poll, every request answered `OK` in the
-/// end: a flush costs the store a whole work budget.
+/// A kick with eight `T_FLUSH` requests issues one `fsync`. Each poll adds at
+/// most one more until all eight requests complete with `OK`.
 ///
 /// **Canary.** Do not charge the flush to the budget (`canary-flush-unmetered`):
 /// the first kick does all eight and the first assertion goes red.
@@ -205,9 +196,8 @@ fn a_flush_storm_is_paced_at_one_fsync_per_pass() {
     assert!(sts.iter().all(|&s| ram.get(s, 1) == [0]));
 }
 
-/// Guest RAM of 512 MiB of which only the first 1 MiB is real: what a request
-/// names beyond it reads as zeros and writes nowhere, as far as the models can
-/// tell.
+/// Guest RAM of 512 MiB of which only the first 1 MiB is real. Beyond it, a
+/// read is zeros and a write goes nowhere, as far as the models can tell.
 struct Sparse(Ram);
 
 impl GuestMem for Sparse {
@@ -232,7 +222,7 @@ impl GuestMem for Sparse {
     }
 }
 
-/// A disk too big to allocate: every access succeeds and moves nothing.
+/// A disk large enough for the request. Rejection must precede data I/O.
 struct Vast;
 
 impl BlockStore for Vast {
@@ -243,7 +233,7 @@ impl BlockStore for Vast {
         false
     }
     fn read(&mut self, _: u64, _: &mut [u8]) -> Result<(), IoError> {
-        Ok(())
+        panic!("oversized read reached the block store")
     }
     fn write(&mut self, _: u64, _: &[u8]) -> Result<(), IoError> {
         Ok(())
@@ -253,13 +243,11 @@ impl BlockStore for Vast {
     }
 }
 
-/// **A request whose length does not fit the used entry is refused.** Fourteen
-/// data descriptors of 511 MiB over one 512 MiB RAM name 7 GiB: the used
-/// entry's length is 32 bits, so the request is answered `IOERR` and never
-/// reaches the store, instead of reporting a truncated length.
+/// Fourteen overlapping data descriptors name nearly 7 GiB in 512 MiB of RAM.
+/// The byte count exceeds the 32-bit used length, so the device replies `IOERR`
+/// before reading the store.
 ///
-/// **Canary.** Drop the bound in `start` (`canary-blk-len-truncates`): the
-/// request is served and the status assertion goes red.
+/// **Canary.** With `canary-blk-len-truncates`, the first store read panics.
 #[test]
 fn a_request_longer_than_the_used_length_can_say_is_refused() {
     let mut ram = Ram::new();
@@ -275,10 +263,10 @@ fn a_request_longer_than_the_used_length_can_say_is_refused() {
     notify(&mut t, &mut sparse, 0);
     assert_eq!(sparse.0.get(st, 1), [1], "IOERR");
     assert_eq!(q.used_idx(&sparse.0), 1);
+    assert_eq!(q.used(&sparse.0, 0), (0, 1), "only the status byte was written");
 }
 
-/// A driver brings a disk up and offers a queue whose rings sit at 576 KiB;
-/// what `QUEUE_READY` reads back through `mem`.
+/// A driver brings a disk up with rings at 576 KiB; the return is what `QUEUE_READY` reads through `mem`.
 fn ready_with_rings_at_576k(mem: &mut dyn GuestMem) -> u32 {
     let mut t = Transport::new(Blk::new(MemStore::new(4)));
     let mut reg = |t: &mut Transport<Blk<MemStore>>, off: u64, v: u32| {
@@ -300,15 +288,12 @@ fn ready_with_rings_at_576k(mem: &mut dyn GuestMem) -> u32 {
     t.access(r::QUEUE_READY, false, 4, 0, mem) as u32
 }
 
-/// **The models see the guest's memory, not the row's.** A guest built with
-/// 512 KiB of the 1 MiB the row attaches cannot place a queue in the rest:
-/// `QUEUE_READY` for rings at 576 KiB reads back 0 through the view the loop
-/// serves through (`Limited`), and 1 through the whole RAM.
+/// Rings at 576 KiB make `QUEUE_READY` read 0 through a 512 KiB `Limited`
+/// view and 1 through the whole RAM. The VM loop supplies the view in vmmd's
+/// `main.rs`. This host test supplies it directly.
 ///
 /// **Canary.** Let the view report the whole RAM (`canary-vmmd-limited-unbounded`):
-/// the second assertion goes red. That the loop serves through the view is wired
-/// in `main.rs`, which this suite does not build: the QEMU rows and the compile
-/// check cover that.
+/// the second assertion goes red.
 #[test]
 fn a_queue_past_the_guests_memory_is_not_ready_through_the_limited_view() {
     use crate::ctl::Limited;
@@ -318,9 +303,7 @@ fn a_queue_past_the_guests_memory_is_not_ready_through_the_limited_view() {
     assert_eq!(ready_with_rings_at_576k(&mut view), 0);
 }
 
-/// **A backend with no model instance gets no window.** A disk row whose
-/// `DISK.IMG` is missing has no blk model: the machine registers windows for
-/// the console and the NIC only, and the empty slot reads as an empty bus.
+/// With the disk model absent, only the console and NIC get MMIO windows.
 ///
 /// **Canary.** Register a window for every kind in the row
 /// (`canary-vmmd-window-without-model`): the blk index is listed and the test

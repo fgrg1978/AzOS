@@ -285,6 +285,8 @@ choice
       sstatus.SPELP state in the trap path.
       n: no difference. probe: no difference (the boot line only). require: a
       hart whose device tree does not declare it is refused.
+      A ring-0 native module (AZ_MODULES_KERNEL) carries no landing pads, so
+      with probe or require the kernel refuses to load one; n allows it.
 
     config RV_ZICFILP_NEVER
         bool "n: never use it"
@@ -301,9 +303,9 @@ choice
     help
       The vector unit for the camera feature extraction
       (crates/drivers/camera) and the vector state saved on every context
-      switch (`rvv` cargo feature, HAS_RVV). Cost when compiled in: the
-      vector-state save/restore calls on every switch and up to 32 x VLEN/8
-      bytes of state per task. probe: compiled in; the vector state and the
+      switch (`rvv` cargo feature, HAS_RVV). When compiled in, the switch
+      calls the vector save and restore routines, and the per-task state
+      grows with VLEN. probe: compiled in; the vector state and the
       vector kernels are used only when cpu@0 declares V, the scalar ones
       otherwise. n (the default without V hardware): compiled out, scalar
       kernels -- unless a cargo feature composes `rvv` anyway (`make

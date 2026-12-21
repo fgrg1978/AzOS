@@ -62,6 +62,8 @@ pub mod fs;
 pub mod invoke;
 pub mod io_ring;
 pub mod ipc_msg;
+/// The `keys` interface's op numbers and the op masks of its grants.
+pub mod keys_ops;
 /// The words of the memory calls: protection and map flags.
 pub mod mem;
 pub mod mobility;

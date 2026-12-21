@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Tests over the name limit (tools/lint/test_names.py: 5 words, 40 characters)
+# per file. A file may not have more; tools/dev/rename_tests.py shortens them
+# and `test_names.py --write` records the drop in the same commit.
+# file	over
+tests/host/fs-tests/src/beneath_defaults.rs	2
+tests/host/fs-tests/src/block_order.rs	4
+tests/host/fs-tests/src/capdir.rs	10
+tests/host/fs-tests/src/crash_dump.rs	2
+tests/host/fs-tests/src/dir_claim.rs	5
+tests/host/fs-tests/src/dir_cursor.rs	1
+tests/host/fs-tests/src/durability_table.rs	10
+tests/host/fs-tests/src/endpoint_fs.rs	11
+tests/host/fs-tests/src/envelope_delete.rs	5
+tests/host/fs-tests/src/fat_lows.rs	6
+tests/host/fs-tests/src/hole_write.rs	2
+tests/host/fs-tests/src/l11b.rs	28
+tests/host/fs-tests/src/lib.rs	247
+tests/host/fs-tests/src/mmap_file.rs	4
+tests/host/fs-tests/src/name_bytes.rs	2
+tests/host/fs-tests/src/page_cache.rs	6
+tests/host/fs-tests/src/pagecache_hooks.rs	2
+tests/host/fs-tests/src/power_cut/subdirs_cut.rs	6
+tests/host/fs-tests/src/subdirs.rs	11
+tests/host/fs-tests/src/swap_file.rs	5
+tests/host/fs-tests/src/sync_all.rs	5
+tests/host/fs-tests/src/tmpfs_rows.rs	12
+tests/host/fs-tests/src/truncate_grow.rs	3
+tests/host/fs-tests/src/usb_volume.rs	7
+tests/host/term-tests/src/input_tests.rs	40
+tests/host/term-tests/src/lib.rs	51
+tests/host/term-tests/src/login_tests.rs	21

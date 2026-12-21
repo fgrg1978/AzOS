@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! ELF64 core of a ring-3 task a fault killed (Kconfig `CRASHDUMP_CORE_KB`):
-//! what `gdb` and `lldb` open beside the task's image. `why crash` reads the
-//! minidump (`crashdump.rs`), not this file.
+//! ELF64 core of a ring-3 task a fault killed (Kconfig `CRASHDUMP_CORE_KB`), for `gdb` and `lldb`.
 //!
 //! ```text
 //!   ELF header (ET_CORE)      64
@@ -12,19 +10,14 @@
 //!   segment bytes             resident pages of each run
 //! ```
 //!
-//! Only writable runs: the debugger already has the image's code and
-//! read-only data. The run holding `sp` is first, from `sp`'s page up, then
-//! the rest by address. Budget left out is [`Written::dropped`]. A segment
-//! is resident pages only (`p_memsz == p_filesz`: an untouched page is
-//! absent, not zero).
+//! Only writable runs: the debugger has the image's code and read-only data.
+//! The run holding `sp` is first, from that page up, then the rest by address.
+//! A segment is resident pages only (`p_memsz == p_filesz`): an untouched page is absent, not zero.
 //!
 //! Registers follow the ISA `user_regs_struct` (Linux `NT_PRSTATUS`):
 //! riscv64 `pc x1..x31`, aarch64 `x0..x30 sp pc pstate`, x86_64
 //! `r15 r14 r13 r12 rbp rbx r11 r10 r9 r8 rax rcx rdx rsi rdi orig_rax
 //! rip cs eflags rsp ss fs_base gs_base ds es fs gs`.
-//!
-//! Depends on `core` only. The kernel encodes with this file; the host tests
-//! run it unchanged.
 
 pub const EM_RISCV: u16 = 243;
 pub const EM_AARCH64: u16 = 183;
@@ -55,9 +48,7 @@ pub const MAX_REGS: usize = 34;
 /// Longest [`slot_rel`] name.
 pub const REL_MAX: usize = 16;
 
-/// The name of core file slot `slot` (`0..16`) relative to the Domain's tree:
-/// `CORE3.ELF`, an 8.3 name the FAT32 volume takes, next to the `CRASHn.DMP`
-/// ring of the minidump.
+/// Core slot `slot` (`0..16`) in the Domain tree: `CORE3.ELF`, an 8.3 name FAT32 accepts.
 pub fn slot_rel(slot: usize, out: &mut [u8; REL_MAX]) -> usize {
     let d = b"0123456789abcdef"[slot % 16];
     let name = [b'C', b'O', b'R', b'E', d, b'.', b'E', b'L', b'F'];
@@ -65,7 +56,7 @@ pub fn slot_rel(slot: usize, out: &mut [u8; REL_MAX]) -> usize {
     name.len()
 }
 
-/// One mapped run of the task, as `vmm::user_runs` reports it.
+/// One mapped run of the task.
 #[derive(Clone, Copy, Default)]
 pub struct Run {
     pub start: u64,
@@ -73,7 +64,7 @@ pub struct Run {
     pub write: bool,
 }
 
-/// What the file is about.
+/// The faulted task.
 pub struct Task<'a> {
     pub machine: u16,
     pub tid: u32,
@@ -134,9 +125,8 @@ fn put_note(out: &mut [u8], at: usize, name: &[u8], ty: u32, desc: usize) -> usi
     at + 12 + pad4(name.len())
 }
 
-/// The runs worth dumping, in dump order: the writable run holding `sp`
-/// first (from `sp`'s page), then the others by address. Returns how many of
-/// `plan` are filled; `(start, end)` of each.
+/// Writable runs in dump order: the one holding `sp` first, from that page, then the others by address.
+/// Returns how many of `plan` were filled.
 fn plan(runs: &[Run], sp: u64, plan: &mut [(u64, u64); MAX_RUNS]) -> usize {
     let mut n = 0;
     let stack = runs.iter().position(|r| r.write && r.start <= sp && sp < r.end);
@@ -153,10 +143,8 @@ fn plan(runs: &[Run], sp: u64, plan: &mut [(u64, u64); MAX_RUNS]) -> usize {
     n
 }
 
-/// Make the core file of `task` into `out`, at most `out.len()` bytes.
-/// `runs` are the task's runs; `read(addr, buf)` fills `buf` from the task's
-/// memory as far as it is resident and returns how many bytes (it never
-/// commits a page).
+/// Write `task`'s core into `out` (at most `out.len()` bytes).
+/// `read` copies resident bytes only and returns how many; it never commits a page.
 pub fn encode(
     task: &Task,
     runs: &[Run],
@@ -236,7 +224,6 @@ pub fn encode(
         at += got;
         dropped += (want - got) as u64;
     }
-    // The part of the stack run below the stack pointer's page is not in
-    // `chosen`; it is not counted as dropped (the red zone is one page).
+    // Stack below `sp`'s page is omitted and not counted as dropped; the red zone is that one page.
     Ok(Written { len: at, segments: k, dropped })
 }

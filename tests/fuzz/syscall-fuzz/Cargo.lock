@@ -71,6 +71,7 @@ dependencies = [
 name = "azos_arch_riscv64"
 version = "0.1.0"
 dependencies = [
+ "azos_abi",
  "azos_arch_api",
  "azos_common",
  "azos_limits_core",
@@ -109,6 +110,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_caps_ipc_api"
+version = "0.1.0"
+
+[[package]]
 name = "azos_chaos"
 version = "0.1.0"
 dependencies = [
@@ -124,11 +129,16 @@ name = "azos_config"
 version = "0.1.0"
 
 [[package]]
+name = "azos_crng"
+version = "0.1.0"
+
+[[package]]
 name = "azos_crypto"
 version = "0.1.0"
 dependencies = [
  "aes",
  "azos_common",
+ "azos_crng",
  "chacha20",
  "chacha20poly1305",
  "ctr",
@@ -146,6 +156,7 @@ name = "azos_decision"
 version = "0.1.0"
 dependencies = [
  "azos_common",
+ "azos_crng",
  "azos_limits_core",
  "azos_records",
 ]
@@ -237,6 +248,10 @@ name = "azos_input_wire"
 version = "0.1.0"
 
 [[package]]
+name = "azos_irq_time_api"
+version = "0.1.0"
+
+[[package]]
 name = "azos_limits"
 version = "0.1.0"
 dependencies = [
@@ -267,6 +282,10 @@ dependencies = [
  "azos-config",
  "azos_limits_core",
 ]
+
+[[package]]
+name = "azos_memory_api"
+version = "0.1.0"
 
 [[package]]
 name = "azos_percpu"
@@ -791,6 +810,7 @@ dependencies = [
  "azos_abi",
  "azos_arch_api",
  "azos_bytepipe",
+ "azos_caps_ipc_api",
  "azos_chaos",
  "azos_common",
  "azos_decision",
@@ -827,6 +847,7 @@ name = "syscall_test_irq"
 version = "0.1.0"
 dependencies = [
  "azos_decision",
+ "azos_irq_time_api",
  "cap_test_sync",
 ]
 
@@ -842,6 +863,7 @@ dependencies = [
  "azos_crypto",
  "azos_decision",
  "azos_limits",
+ "azos_memory_api",
  "cap_test_sync",
  "syscall_test_arch",
 ]

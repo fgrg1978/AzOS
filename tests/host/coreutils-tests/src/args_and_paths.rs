@@ -128,6 +128,22 @@ fn glob_patterns() {
     assert!(glob_match(b"[a-z]*", b"Q1", true));
 }
 
+#[test]
+fn glob_unclosed_bracket_is_literal() {
+    assert!(glob_match(b"a[b", b"a[b", false));
+    assert!(!glob_match(b"a[b", b"axb", false));
+    assert!(glob_match(b"a[", b"a[", false));
+    assert!(!glob_match(b"a[", b"a", false));
+    assert!(glob_match(b"[abc", b"[abc", false));
+    assert!(!glob_match(b"[abc", b"a", false));
+    assert!(glob_match(b"*[", b"x[", false));
+    assert!(glob_match(b"*[", b"[[", false));
+    assert!(!glob_match(b"*[", b"[x", false));
+    assert!(glob_match(b"a[b", b"A[B", true));
+    assert!(glob_match(b"[!a", b"[!a", false));
+    assert!(glob_match(b"[a-c]x[", b"bx[", false));
+}
+
 fn re(p: &str, fold: bool) -> Regex {
     Regex::compile(p.as_bytes(), fold).unwrap()
 }

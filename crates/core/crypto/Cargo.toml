@@ -25,10 +25,18 @@ fuzz-clone = []
 # Canary of tests/host/crypto-tests' stack-scrub test: `ct::scrub_stack` does
 # nothing, so the key bytes hmac/hkdf leave on the stack survive the call.
 # No kernel or ring-3 build enables it.
-canary-no-stack-scrub = []
+canary-no-stack-scrub = ["azos_crng/canary-no-stack-scrub"]
 # Canary of tests/host/crypto-tests' ring-3 feed test: `FeedCredit::credit`
 # counts every byte whatever the policy. No kernel or ring-3 build enables it.
 ring3-feed-credit-canary = []
+# Canaries of tests/host/crypto-tests' rng tests; no kernel or ring-3 build
+# enables one. `fill_any` reports an unseeded generator as seeded:
+fill-any-canary-claims-seeded = []
+# An empty `fill_any` (the seeded probe) runs a generate:
+fill-any-canary-probe-draws = []
+# Canary of tests/host/crypto-tests' seeded-word test: `SeededWord::read` returns a comparison that overlapped
+# a replacement. No kernel or ring-3 build enables it.
+seeded-word-canary-torn-read = []
 # Canary of tests/host/crypto-tests' signature-kind test: `Rsig::verify` checks
 # every payload kind as a kernel image. No kernel or ring-3 build enables it.
 rsig-canary-kind-ignored = []
@@ -63,6 +71,7 @@ keyset-canary-format-ignored = []
 
 [dependencies]
 azos_common = { path = "../common" }
+azos_crng = { path = "crng" }
 # Vetted X25519 + Ed25519 (tasks #212/#213). `default-features = false`
 # strips std + rand_core; we only need the verifier + scalar-mult paths
 # which are pure no_std.

@@ -35,7 +35,20 @@ pub struct Verified<'p, 'a> {
     pub id: [u8; 32],
 }
 
+/// What a package's programs' services belong to: SHA-256 of the signing key's id and the package's name. Stable across the package's versions, and no other signer or name has it.
+pub fn service_owner(key_id: &[u8; 32], name: &str) -> [u8; 32] {
+    let mut h = azos_crypto::sha256::Sha256::new();
+    h.update(key_id);
+    h.update(name.as_bytes());
+    h.finalize()
+}
+
 impl<'p> Verified<'p, '_> {
+    /// [`service_owner`] of this package.
+    pub fn owner(&self) -> [u8; 32] {
+        service_owner(&self.signer.key_id, self.meta.name)
+    }
+
     /// Bytes of image `i` when the package was read whole. Order follows the
     /// metadata.
     pub fn image(&self, i: usize) -> Option<&'p [u8]> {

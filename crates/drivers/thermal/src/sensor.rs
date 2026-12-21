@@ -12,8 +12,8 @@ pub enum SensorError {
     Absent,
     /// The sensor or its transport failed or timed out.
     Io,
-    /// The part answered, but the value is not a temperature: the conversion
-    /// has not finished, or the reading is outside what it can measure.
+    /// The part answered, but the sample is not a temperature yet, or it sits
+    /// outside what the part can measure.
     Invalid,
 }
 
@@ -23,14 +23,13 @@ pub trait SensorBank {
     fn read_mdeg(&mut self, sensor: u8) -> Result<i32, SensorError>;
 }
 
-/// One board, as the runtime sees it: a temperature source and a clock mover.
+/// Temperature source paired with a clock mover.
 ///
-/// The kernel's source is an instance of the sensor class. Tests pass a
-/// scripted reading instead.
+/// The kernel passes a real sensor. Tests pass a scripted reading.
 pub struct Joined<S, A> {
-    /// Where `read_mdeg` goes.
+    /// Temperature source.
     pub sensor: S,
-    /// Where `set_opp` goes.
+    /// Clock mover.
     pub actuator: A,
 }
 

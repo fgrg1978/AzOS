@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The 8x16 console font, generated at compile time from the classic 5x7
-//! ASCII table (printable 0x20..=0x7E, public domain). Each 5x7 glyph is
-//! stored as five column bytes (bit 0 = top row); [`expand`] places it in an
-//! 8x16 cell: one blank pixel column left and two right, one blank row on top
-//! and one below, every glyph row doubled vertically.
+//! 8x16 cells from the classic 5x7 ASCII table (printable 0x20..=0x7E, public domain).
+//! Five column bytes, bit 0 = top row. [`expand`] pads the cell and doubles every glyph row.
 
 /// Cell size in pixels.
 pub const CELL_W: usize = 8;
@@ -50,13 +47,12 @@ const COLS: [[u8; 5]; COUNT] = [
     [0x00, 0x41, 0x36, 0x08, 0x00], [0x10, 0x08, 0x08, 0x10, 0x08],
 ];
 
-/// Expand the 5x7 columns into 8x16 cells: row `r` of the cell, bit 7 = the
-/// leftmost pixel.
+/// 5x7 columns into 8x16 cells. In a row byte, bit 7 is the leftmost pixel.
 pub const fn expand(cols: &[[u8; 5]; COUNT]) -> [[u8; CELL_H]; COUNT] {
     let mut out = [[0u8; CELL_H]; COUNT];
     let mut g = 0;
     while g < COUNT {
-        let mut gr = 0; // glyph row, 0..7
+        let mut gr = 0;
         while gr < 7 {
             let mut bits = 0u8;
             let mut x = 0;

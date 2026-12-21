@@ -71,7 +71,7 @@ fn warn_user_access_fallbacks(exts: &[Ext]) {
     FALLBACK.store(absent, Ordering::Release);
 }
 
-const ISA_CODE: u64 = match <azos_arch::ArchImpl as azos_arch::ArchPlatform>::ELF_MACHINE {
+pub(crate) const ISA_CODE: u64 = match <azos_arch::ArchImpl as azos_arch::ArchPlatform>::ELF_MACHINE {
     azos_recovery::coredump::EM_RISCV => 0,
     azos_recovery::coredump::EM_AARCH64 => 1,
     azos_recovery::coredump::EM_X86_64 => 2,
@@ -97,6 +97,7 @@ pub(crate) fn record_fallbacks() {
 core::arch::global_asm!(".pushsection .patch_pool_anchor,\"ax\",%progbits", ".popsection");
 
 extern "C" {
+    static __azos_image_id: [u8; 32];
     static _text_start: u8;
     static _text_end: u8;
     static __patch_pool_start: u8;
@@ -108,6 +109,17 @@ extern "C" {
 /// Kernel text `[start, end)`.
 pub(crate) fn text_range() -> (usize, usize) {
     (&raw const _text_start as usize, &raw const _text_end as usize)
+}
+
+pub(crate) fn image_id() -> [u8; 32] {
+    // SAFETY: the linker symbol names the 32 read-only bytes reserved for the post-link image ID.
+    unsafe { __azos_image_id }
+}
+
+pub(crate) fn text_hash() -> [u8; 32] {
+    let (s, e) = text_range();
+    // SAFETY: the kernel's own text, mapped and readable.
+    azos_crypto::sha256::sha256(unsafe { core::slice::from_raw_parts(s as *const u8, e - s) })
 }
 
 /// Live-update patch pool `[start, end)`, from the linker symbols.
@@ -140,9 +152,7 @@ fn compute_build_id() {
     if !azos_limits::LIVEPATCH {
         return;
     }
-    let (s, e) = text_range();
-    // SAFETY: the kernel's own text, mapped and readable at this point.
-    let id = azos_crypto::sha256::sha256(unsafe { core::slice::from_raw_parts(s as *const u8, e - s) });
+    let id = text_hash();
     for (i, w) in BUILD_ID.iter().enumerate() {
         let mut b = [0u8; 8];
         b.copy_from_slice(&id[i * 8..i * 8 + 8]);

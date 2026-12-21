@@ -469,6 +469,21 @@ pub const STARTUP_MIN_SIZE: usize = STARTUP_BLOCK_SIZE;
 /// The header the kernel writes in [`StartupBlock::version`].
 pub const STARTUP_VERSION: Header = Header::new(STARTUP_MAJOR, STARTUP_MINOR, STARTUP_BLOCK_SIZE);
 
+/// Bytes in the kernel-provided seed at native image entry.
+pub const START_SEED_BYTES: usize = 16;
+/// Bit zero of the seed address records whether the pool was seeded at draw time.
+pub const START_SEED_STRONG: usize = 1;
+
+/// Writable slot on the initial user stack. The strength bit lives in the register word.
+#[repr(C, align(16))]
+pub struct StartSeedSlot {
+    /// Seed material the process copies and then wipes at startup.
+    pub bytes: [u8; START_SEED_BYTES],
+}
+
+const _: () = assert!(core::mem::size_of::<StartSeedSlot>() == START_SEED_BYTES);
+const _: () = assert!(core::mem::align_of::<StartSeedSlot>() == 16);
+
 /// One role of a startup block: what the spawner lent the child as `role`.
 /// A slot's POSITION means nothing; the child finds a role by its word.
 #[repr(C)]
@@ -667,7 +682,7 @@ impl StartupBlock {
 /// and the cwd with its NUL, each 8-byte aligned. Returns the bytes used, or
 /// `None` if they do not fit, `base` is misaligned, or a blob is not a
 /// sequence of NUL-terminated strings matching its count.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per startup-block field")]
 pub fn layout_startup(
     out: &mut [u8],
     base: u64,

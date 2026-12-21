@@ -20,15 +20,15 @@ use crate::report::Layout;
 
 /// Interfaces the driver serves at once (Kconfig `USB_HID_MAX_IFACES`).
 pub const MAX_BINDS: usize = azos_limits::USB_HID_MAX_IFACES as usize;
-/// Interrupt transfers kept queued per interface.
+/// Interrupt transfers left queued on one interface.
 pub const IN_DEPTH: usize = if PIPE_DEPTH < 4 { PIPE_DEPTH } else { 4 };
-/// Bytes of the DMA page the control transfers use. A longer report descriptor is not read.
+/// Bytes of the DMA page control transfers may use. A longer report descriptor is not read.
 pub const DESC_MAX: usize = 2048;
-/// Bytes of one interrupt transfer's buffer: the largest packet served.
+/// One interrupt buffer, and the largest packet accepted.
 pub const SLICE: usize = 256;
 /// How long one control transfer may take (USB 2.0, 9.2.6.4: 5 s for the data stage).
 const STAGE_TIMEOUT_MS: u64 = 5_000;
-/// Failed interrupt transfers in a row after which the interface is given up.
+/// Interrupt failures in a row before the interface is dropped.
 const MAX_ERRORS: u8 = 16;
 
 const _: () = assert!(DESC_MAX + IN_DEPTH * SLICE <= PAGE);
@@ -37,7 +37,6 @@ const _: () = assert!(MAX_BINDS >= 1 && IN_DEPTH >= 1);
 /// HID class requests (HID 1.11, 7.2).
 const REQ_SET_IDLE: u8 = 0x0a;
 const REQ_SET_PROTOCOL: u8 = 0x0b;
-/// The report descriptor's descriptor type.
 const DT_REPORT: u16 = 0x22;
 /// `GET_DESCRIPTOR` to an interface.
 const RT_GET_INTERFACE: u8 = 0x81;
@@ -45,7 +44,7 @@ const RT_GET_INTERFACE: u8 = 0x81;
 /// `dev` is the interface's index in the driver's table, stable from `attach` to `gone`.
 pub trait Sink {
     fn event(&mut self, dev: u8, ty: u16, code: u16, value: u32);
-    /// Whatever the sink keeps for `dev` is stale. Keys and buttons still down were released before this call.
+    /// State kept for `dev` is stale. Keys and buttons still down were released before this call.
     fn gone(&mut self, dev: u8);
 }
 
@@ -61,7 +60,7 @@ pub enum State {
     /// `SET_IDLE` was sent.
     Idle,
     Running,
-    /// The policy refused the device.
+    /// Policy refused it. Poll leaves it alone.
     Refused,
     /// Nothing a keyboard or a mouse reports (a vendor collection, a gamepad): left alone.
     Ignored,
@@ -85,7 +84,7 @@ struct Bind<'q> {
     in_len: u16,
     errors: u8,
     since_ms: u64,
-    /// The pipe died with the device: no more transfers.
+    /// The pipe died with the device. Send no more transfers.
     dead: bool,
 }
 
@@ -121,7 +120,7 @@ impl<'q> Bind<'q> {
     }
 }
 
-/// Drain completions before the rings can be taken again.
+/// Empty the completion ring before another pipe can take it.
 fn drop_end(end: &mut Option<PipeEnd<'_>>) {
     if let Some(e) = end.as_mut() {
         while e.cq.pop().is_some() {}
@@ -129,14 +128,14 @@ fn drop_end(end: &mut Option<PipeEnd<'_>>) {
     *end = None;
 }
 
-/// The class driver of every HID interface the policy admits.
+/// Class driver for the HID interfaces the policy admits.
 pub struct HidClass<'q> {
     rings: &'q [PipeRings; MAX_PIPES],
     policy: Policy,
     binds: [Bind<'q>; MAX_BINDS],
-    /// The report descriptor being parsed (one at a time).
+    /// The descriptor being parsed. Only one parse runs at a time.
     scratch: [u8; DESC_MAX],
-    /// Reports decoded since boot, for the owner to show.
+    /// Reports decoded so far, for the owner to show.
     pub reports: u64,
 }
 
@@ -146,7 +145,7 @@ impl<'q> HidClass<'q> {
         HidClass { rings, policy, binds: [const { Bind::free() }; MAX_BINDS], scratch: [0; DESC_MAX], reports: 0 }
     }
 
-    /// The rule to register the driver under: every interface of class 3.
+    /// Match every interface of class 3.
     pub const fn rule() -> Match {
         Match::interface_class(CLASS_HID)
     }
@@ -343,7 +342,7 @@ impl<'q> HidClass<'q> {
     }
 }
 
-/// HID's interface class.
+/// USB interface class code for HID.
 pub const CLASS_HID: u8 = 3;
 
 fn release(b: &mut Bind<'_>, dev: u8, sink: &mut dyn Sink) {
@@ -425,7 +424,7 @@ fn ignore<'q, H: Host<'q>>(usb: &mut H, b: &mut Bind<'_>) {
     abandon(usb, b, State::Ignored);
 }
 
-/// A strike against the port of a device that stalled or garbled a setup stage.
+/// Count a strike on the port. The device stalled or garbled a setup stage.
 fn charge<'q, H: Host<'q>>(usb: &mut H, b: &Bind<'_>) {
     let _ = usb.session(b.claim).misbehaved();
 }

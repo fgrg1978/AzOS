@@ -4,7 +4,8 @@
 
 #![cfg(test)]
 
-#[allow(dead_code, unused_imports)]
+#[expect(dead_code, reason = "the format tests reuse azvol for its on-disk layout")]
+#[expect(unused_imports, reason = "the format tests reuse azvol for its on-disk layout")]
 #[path = "../../../../crates/fs/src/azvol/mod.rs"]
 mod azvol;
 

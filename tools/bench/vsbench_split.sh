@@ -30,16 +30,19 @@
 # 2. System lanes: the ring-3 vsbench lanes of both images (syscall-floor,
 #    ipc-roundtrip, ctxsw-loaded, mmap+munmap, map+touch/pg, thread
 #    create+join, fork+exit, fork+exit+wait).
-# 3. Linux pair, optional: the Linux vsbench of tools/bench/vsbench_aarch64.sh
+# 3. Linux pair: the Linux vsbench of tools/bench/vsbench_aarch64.sh
 #    booted with `kvm-arm.mode=nvhe` and with `kvm-arm.mode=protected` (pKVM) on
 #    the same QEMU line. It needs the initramfs that script leaves
 #    ($VSBENCH_SPLIT_LINUX_INITRAMFS, default its work dir's) and the arm64
 #    Linux of tools/bench/vsbench_linux.conf. That the image has KVM built in,
 #    and that pKVM initialises under TCG, are both unverified.
 #
-# `tools/bench/hyp_cost.py compare` judges the pair and prints the table; read
-# its "how to read" text in the design notes. A kernel lane with no counterpart
-# in Linux says so in its row.
+# Without the Linux image or the initramfs nothing is built or booted: the script
+# names what is missing and exits 3 (NO_LINUX_RC), which the gate row reports as a skip.
+#
+# `tools/bench/hyp_cost.py compare` judges each split lane by the monitor entries
+# it causes (ticks are information, not a verdict) and prints the table. A kernel
+# lane with no counterpart in Linux says so in its row.
 #
 # ## Run
 #
@@ -51,7 +54,9 @@
 # VSBENCH_SPLIT_LINUX_IMAGE, VSBENCH_SPLIT_LINUX_INITRAMFS.
 
 set -u
-AZOS_OUT="${AZOS_OUT:-$(python3 "$(dirname "$0")/../lib/out_dir.py")}"; export AZOS_OUT
+die() { echo "vsbench_split: $*" >&2; exit 1; }
+AZOS_OUT="${AZOS_OUT:-$(python3 "$(dirname "$0")/../lib/out_dir.py")}" || die "could not resolve AZOS_OUT"
+export AZOS_OUT
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 CARGO="${CARGO:-cargo}"
 QEMU_AARCH64="${QEMU_AARCH64:-qemu-system-aarch64}"
@@ -65,15 +70,44 @@ WORK="${VSBENCH_SPLIT_WORK:-$AZOS_OUT/build/vsbench-split}"
 BENCH_MINIMAL_BANNER='[BENCH] bench-minimal: only idle+autorun run; all other tasks parked'
 TRIPLE=aarch64-unknown-none-softfloat
 
-die() { echo "vsbench_split: $*" >&2; exit 1; }
+NO_LINUX_RC=3
+
+LINUX_IMAGE="${VSBENCH_SPLIT_LINUX_IMAGE:-$("$REPO_ROOT/tools/bench/vsbench_linux_image.sh" aarch64)}" \
+    && [ -n "$LINUX_IMAGE" ] || die "could not resolve the aarch64 Linux image path"
+case "$LINUX_IMAGE" in "~/"*) LINUX_IMAGE="$HOME/${LINUX_IMAGE#\~/}" ;; esac
+INITRAMFS="${VSBENCH_SPLIT_LINUX_INITRAMFS:-$AZOS_OUT/build/vsbench-aarch64-compare/initramfs-aarch64.cpio}"
+missing="$(python3 - "$LINUX_IMAGE" "$INITRAMFS" <<'PY'
+import os
+import stat
+import sys
+
+missing = []
+for path, hint in ((sys.argv[1], "make fetch builds the default Image"),
+                   (sys.argv[2], "vsbench_aarch64.sh packs the default initramfs")):
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            sys.exit(f"{path} is not a regular file")
+    except FileNotFoundError:
+        missing.append(f"{path} ({hint})")
+    except OSError as error:
+        sys.exit(str(error))
+print(" and ".join(missing))
+PY
+)" || die "could not check Linux pair"
+if [ -n "$missing" ]; then
+    echo "vsbench_split: the Linux pair needs $missing" >&2
+    exit "$NO_LINUX_RC"
+fi
+
 rm -rf "$WORK"; mkdir -p "$WORK" "$TARGET_DIR"
 
 ( cd "$REPO_ROOT" && make ALL_USER_IMAGES=1 "$AZOS_OUT/build/image_hashes_aarch64.rs" >/dev/null 2>&1 ) \
     || die "could not regenerate image_hashes_aarch64.rs"
 ( cd "$REPO_ROOT" && make "$AZOS_OUT/build/disk-aarch64-vsbench.img" >/dev/null 2>&1 ) \
     || die "could not build disk-aarch64-vsbench.img"
-bash "$REPO_ROOT/tools/build/hyp_mon.sh" aarch64 "$AZOS_OUT/build/aarch64/hyp-mon.bin" >"$WORK/build-monitor.log" 2>&1 \
-    || die "could not build the monitor blob, see $WORK/build-monitor.log"
+bash "$REPO_ROOT/tools/build/hyp_mon.sh" aarch64 "$AZOS_OUT/build/aarch64/hyp-mon-entry-count.bin" entry-count \
+    >"$WORK/build-monitor.log" 2>&1 \
+    || die "could not build the monitor blob hyp-mon-entry-count.bin, see $WORK/build-monitor.log"
 
 CONFIG="$WORK/aarch64.config"
 { grep -v 'LOG_LEVEL' "$REPO_ROOT/config/defconfigs/robot-sbc-aarch64-dev+qemu+linux+gui.config" \
@@ -122,34 +156,32 @@ for n in hosted split; do
     tr -d '\r' <"$WORK/$n-sys.log" | grep -qF "$BENCH_MINIMAL_BANNER" || die "the $n column lacks the bench-minimal banner"
 done
 
-# Linux nvhe and protected, when the pieces are there.
-LINUX_IMAGE="${VSBENCH_SPLIT_LINUX_IMAGE:-$("$REPO_ROOT/tools/bench/vsbench_linux_image.sh" aarch64)}"
-case "$LINUX_IMAGE" in "~/"*) LINUX_IMAGE="$HOME/${LINUX_IMAGE#\~/}" ;; esac
-INITRAMFS="${VSBENCH_SPLIT_LINUX_INITRAMFS:-$AZOS_OUT/build/vsbench-aarch64-compare/initramfs-aarch64.cpio}"
-LINUX_LOGS=()
-if [ -f "$LINUX_IMAGE" ] && [ -f "$INITRAMFS" ]; then
-    L_IMG="$LINUX_IMAGE"
-    if gzip -t "$LINUX_IMAGE" 2>/dev/null; then L_IMG="$WORK/linux-Image"; gzip -dc "$LINUX_IMAGE" >"$L_IMG"; fi
-    for mode in nvhe protected; do
-        cp "$AZOS_OUT/build/disk-aarch64-vsbench.img" "$WORK/disk-linux-$mode.img"
-        "$QEMU_AARCH64" -M "$MACHINE" -cpu "$CPU" -smp 1 $ICOUNT -nographic -kernel "$L_IMG" -initrd "$INITRAMFS" \
-            -global virtio-mmio.force-legacy=false -drive "file=$WORK/disk-linux-$mode.img,if=none,format=raw,id=hd0" \
-            -device virtio-blk-device,drive=hd0 -append "rdinit=/init console=ttyAMA0 kvm-arm.mode=$mode" >"$WORK/linux-$mode.log" 2>&1 &
-        pid=$!; i=0
-        while [ "$i" -lt "${VSBENCH_SPLIT_LINUX_WAIT:-180}" ]; do
-            tr -d '\r' <"$WORK/linux-$mode.log" 2>/dev/null | grep -qE '\[VSBENCH\] side=linux done|Attempted to kill init' && break
-            kill -0 "$pid" 2>/dev/null || break
-            i=$((i + 1)); sleep 1
-        done
-        kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
-        LINUX_LOGS+=("$WORK/linux-$mode.log")
-    done
-else
-    echo "vsbench_split: no Linux pair: needs $LINUX_IMAGE and the initramfs $INITRAMFS (run vsbench_aarch64.sh first); \
-the Linux columns are SKIPPED" >&2
+# Linux nvhe and protected.
+L_IMG="$LINUX_IMAGE"
+if gzip -t "$LINUX_IMAGE" 2>/dev/null; then
+    L_IMG="$WORK/linux-Image"
+    gzip -dc "$LINUX_IMAGE" >"$L_IMG" || die "could not gunzip $LINUX_IMAGE"
 fi
+LINUX_LOGS=()
+for mode in nvhe protected; do
+    log="$WORK/linux-$mode.log"
+    cp "$AZOS_OUT/build/disk-aarch64-vsbench.img" "$WORK/disk-linux-$mode.img" || die "could not copy the Linux disk"
+    "$QEMU_AARCH64" -M "$MACHINE" -cpu "$CPU" -smp 1 $ICOUNT -nographic -kernel "$L_IMG" -initrd "$INITRAMFS" \
+        -global virtio-mmio.force-legacy=false -drive "file=$WORK/disk-linux-$mode.img,if=none,format=raw,id=hd0" \
+        -device virtio-blk-device,drive=hd0 -append "rdinit=/init console=ttyAMA0 kvm-arm.mode=$mode" >"$log" 2>&1 &
+    pid=$!; i=0
+    while [ "$i" -lt "${VSBENCH_SPLIT_LINUX_WAIT:-180}" ]; do
+        grep -aqE '\[VSBENCH\] side=linux done|Attempted to kill init' "$log" && break
+        kill -0 "$pid" 2>/dev/null || break
+        i=$((i + 1)); sleep 1
+    done
+    kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    grep -aqF '[VSBENCH] side=linux done' "$log" || die "Linux/$mode did not finish ($log)"
+    LINUX_LOGS+=("$log")
+done
 
-python3 "$REPO_ROOT/tools/bench/hyp_cost.py" compare "$WORK/split.log" "$WORK/hosted.log" ${LINUX_LOGS[@]+"${LINUX_LOGS[@]}"}
+python3 "$REPO_ROOT/tools/bench/hyp_cost.py" compare "$WORK/split.log" "$WORK/hosted.log" "${LINUX_LOGS[@]}"
 rc=$?
 echo "  Logs kept: $WORK"
+[ "$rc" != "$NO_LINUX_RC" ] || die "hyp_cost.py compare failed (exit $rc)"
 exit "$rc"

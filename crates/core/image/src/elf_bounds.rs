@@ -1,89 +1,80 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Pure bounds checks for the `PT_LOAD` headers of a ring-3 ELF image.
+//! Bounds checks for the `PT_LOAD` headers of a ring-3 ELF.
 //!
-//! Apart from `process.rs` (the scheduler's loader) for one reason: that file
-//! cannot be built for the host (PTE flags, the physical allocator, inline
-//! assembly), so these bounds could not be unit-tested there. Every rejection below fires only on
-//! a malformed or hostile image — exactly the class that a QEMU boot of a
-//! well-formed binary never exercises, so "it boots" was never evidence that
-//! any of them worked. This module depends on nothing but `azos_abi`'s version
-//! rule, which is what lets `tests/host/sched-wake-tests` and the fuzz target
-//! build it as is and probe the edges directly.
+//! Split out of `process.rs` for one reason: that file cannot be built for the host
+//! (PTE flags, the physical allocator, inline assembly). These rejections
+//! fire only on a malformed or hostile image, which a QEMU boot of a good
+//! binary never hits, so "it boots" says nothing about them. The module
+//! depends only on `azos_abi`'s version rule, which is why
+//! `tests/host/sched-wake-tests` and the fuzz target can build it and poke
+//! the edges.
 //!
-//! `process.rs` **calls** this; it does not keep a copy. The three limits
-//! arrive in [`SegLimits`] from their real single-source definitions
-//! (`vmm::USER_GUARD_LIMIT`, `process::USER_LOW_MAX`, `mmu::PAGE_SIZE`) rather
-//! than being redeclared here, so this file can never drift away from them.
+//! The loader calls this. It does not keep a second copy. [`SegLimits`]
+//! carries `vmm::USER_GUARD_LIMIT`, `process::USER_LOW_MAX`, and
+//! `mmu::PAGE_SIZE` from their own definitions.
 //!
-//! Under this build profile (`panic = "abort"`, `overflow-checks = true`) an
-//! arithmetic overflow reboots the board, and `exec` is reachable from ring 3
-//! with a fully attacker-chosen 64-bit `p_vaddr`/`p_memsz`/`p_offset`. So
-//! every addition here is `checked_`/`saturating_`: a rejected image must
-//! return `Reject`, never reset the robot.
+//! `panic = "abort"` and `overflow-checks = true`: a wrapping add reboots
+//! the board. `exec` is reachable from ring 3 with attacker-chosen
+//! `p_vaddr`, `p_memsz`, and `p_offset`. Additions here are `checked_` or
+//! `saturating_`. A bad image returns `Reject` and must not reset the board.
 
 use azos_abi::version::{Version, VersionError};
 
-/// The three address limits the loader enforces, passed in so that this module
-/// owns no constant of its own.
+/// Address limits the loader enforces. Passed in so this module owns none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SegLimits {
-    /// `vmm::USER_GUARD_LIMIT` — lowest VA any legitimate user image uses.
+    /// `vmm::USER_GUARD_LIMIT`: lowest VA a real user image uses.
     pub guard_limit: usize,
-    /// `process::USER_LOW_MAX` — ceiling for the image and the `brk` heap.
+    /// `process::USER_LOW_MAX`: ceiling for the image and the `brk` heap.
     pub low_max: usize,
-    /// `mmu::PAGE_SIZE`. Must be a power of two.
+    /// `mmu::PAGE_SIZE`. A power of two.
     pub page_size: usize,
 }
 
-/// Page range a accepted segment occupies, plus its unaligned end.
+/// Pages an accepted segment occupies, plus its unaligned end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SegRange {
-    /// First page to map (`p_vaddr` rounded down).
+    /// First page to map (`p_vaddr`, rounded down).
     pub va_start: usize,
-    /// One past the last page to map (`p_vaddr + p_memsz` rounded up).
+    /// One past the last page to map (`p_vaddr + p_memsz`, rounded up).
     pub va_end: usize,
-    /// `p_vaddr + p_memsz`, unaligned — the ordering bound for the next
-    /// segment.
+    /// `p_vaddr + p_memsz`, unaligned. The next segment starts at or after this.
     pub seg_end: usize,
 }
 
-/// Why a `PT_LOAD` header was refused. Distinct variants exist so the tests
-/// can assert *which* bound caught a given header, not merely that something
-/// did — a header rejected for the wrong reason means the bound under test is
-/// dead code hiding behind an earlier one.
+/// Why a `PT_LOAD` was refused. One variant per bound, so a test can name
+/// the check that fired. Refused for the wrong reason means the bound
+/// under test never ran.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegReject {
-    /// `p_vaddr` below `guard_limit`: the image wants the null-guard region.
+    /// `p_vaddr` is below `guard_limit` (the null-guard region).
     NullGuard,
-    /// `p_vaddr` at or above `low_max`: kernel MMIO / stack / vDSO territory.
+    /// `p_vaddr` is at or above `low_max` (kernel MMIO, stack, or vDSO).
     StartAboveLowMax,
-    /// `p_vaddr + p_memsz` overflows `usize`, or lands above `low_max`.
+    /// `p_vaddr + p_memsz` overflows `usize`, or lands past `low_max`.
     EndOutOfRange,
-    /// `p_filesz > p_memsz` — unspecified by the ELF spec.
+    /// `p_filesz > p_memsz`. The ELF spec leaves this case unspecified.
     FileSizeOverMemSize,
-    /// `p_offset + p_filesz` overflows, or reads past the end of the blob.
+    /// `p_offset + p_filesz` overflows, or runs past the end of the blob.
     FileRangeOutOfBlob,
-    /// This segment starts below the end of the previous one.
+    /// Starts below the previous segment's end.
     Descending,
-    /// This segment starts on the page the previous one ends on, and the two
-    /// are mapped with different permissions ([`seg_perms`]): one page table
-    /// entry cannot hold both, and their union would make read-only data
-    /// executable or writable.
+    /// Shares the previous segment's last page, with different [`seg_perms`].
+    /// One page-table entry cannot hold both. Their union would make
+    /// read-only data executable or writable.
     SharedPageMixedPerms,
-    /// An executable segment's file range holds a byte of the ELF header or
-    /// the program header table ([`check_exec_headers`]).
+    /// An executable file range covers a byte of the ELF header or the
+    /// program header table ([`check_exec_headers`]).
     ExecMapsHeaders,
 }
 
-/// `PF_X` and `PF_W` of a program header's `p_flags` (ELF spec).
+/// `PF_X` and `PF_W` in a program header's `p_flags`.
 pub const PF_X: u32 = 1;
 pub const PF_W: u32 = 2;
 
-/// The permissions the loader maps a `PT_LOAD` segment with, from its
-/// `p_flags`. Three classes, W^X in both directions: writable is never
-/// executable (an `RWX` header maps read-write), and a read-only segment is
-/// never executable.
+/// Permissions the loader gives a `PT_LOAD`, from `p_flags`. Writable is
+/// never executable (`RWX` maps read-write). Read-only is never executable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegPerms {
     ReadOnly,
@@ -91,7 +82,7 @@ pub enum SegPerms {
     ReadWrite,
 }
 
-/// [`SegPerms`] of a header's `p_flags`.
+/// [`SegPerms`] for a header's `p_flags`.
 pub fn seg_perms(p_flags: u32) -> SegPerms {
     if p_flags & PF_W != 0 {
         SegPerms::ReadWrite
@@ -102,21 +93,19 @@ pub fn seg_perms(p_flags: u32) -> SegPerms {
     }
 }
 
-/// May a segment mapped `perms`, starting at `p_vaddr`, follow one mapped
-/// `prev` that ended (unaligned) at `prev_seg_end`?
+/// May a segment mapped `perms` at `p_vaddr` follow one mapped `prev` that
+/// ended, unaligned, at `prev_seg_end`?
 ///
-/// A page gets exactly the permissions of the one segment it belongs to. A
-/// page both segments touch would need two permission sets in one page table
-/// entry; mapping it with their union (what the loader did) made the
-/// `.rodata` sharing the last `.text` page executable. So a shared page is
-/// accepted only when both segments are mapped alike; otherwise the image is
-/// refused, whatever its header says. Linkers place a segment with other
-/// permissions on a page of its own (lld, which links every native image
-/// with no script, and GNU ld), so no well-formed image is lost. Segments arrive
-/// in ascending order ([`check_pt_load`]), so the previous segment is the
-/// only one that can share this one's first page.
+/// A page takes the permissions of the one segment it belongs to. A page
+/// both segments touch would need two permission sets in one page-table
+/// entry. Mapping that page with their union made `.rodata` on the last
+/// `.text` page executable. A shared page is allowed only when both
+/// segments map the same way. Linkers put a different permission on its
+/// own page (lld with no script, and GNU ld), so a well-formed image still
+/// loads. Segments arrive in ascending order ([`check_pt_load`]), so only
+/// the previous one can share this segment's first page.
 ///
-/// `prev` is `None` for the first loaded segment.
+/// `prev` is `None` on the first loaded segment.
 pub fn check_page_sharing(
     prev_seg_end: usize,
     prev: Option<SegPerms>,
@@ -135,23 +124,21 @@ pub fn check_page_sharing(
     Ok(())
 }
 
-/// May a segment with `p_flags`, file range `p_offset..p_offset+p_filesz`,
-/// be mapped when the ELF header and the program header table end at
-/// `headers_end` in the file?
+/// May a segment with `p_flags` and file range
+/// `p_offset..p_offset+p_filesz` be mapped, when the ELF and program
+/// headers end at `headers_end` in the file?
 ///
-/// A segment the loader maps executable ([`seg_perms`] `ReadExec`) whose
-/// file range covers the headers is refused. The headers are never code: a
-/// text segment that maps them is one a linker built by folding everything
-/// read-only into the RX segment, `.rodata` included (lld `--no-rosegment`,
-/// GNU ld without `-z separate-code`), so the image would run with its
-/// read-only data executable. The program headers are all the loader has
-/// (a streamed exec never sees the section headers), and this is the
-/// signature they carry; a `.rodata` placed inside the text segment by a
-/// script that keeps the headers out is named at build time instead
-/// (tools/lint/elf_page_perms.py). lld's default layout (every native image's)
-/// and GNU ld with `-z separate-code` keep the headers in a read-only
-/// segment or in none. Kconfig ELF_REFUSE_EXEC_HEADERS decides whether the loader
-/// asks.
+/// [`seg_perms`] `ReadExec` whose file range covers the headers is refused.
+/// Headers are not code. A text segment that includes them was built by
+/// folding every read-only byte into the RX segment, `.rodata` included
+/// (lld `--no-rosegment`, GNU ld without `-z separate-code`), so that data
+/// would be executable. A streamed exec never sees section headers, so
+/// the program headers are the only signature available. A script that
+/// keeps the headers out but still puts `.rodata` in the text segment is
+/// caught by `tools/lint/elf_page_perms.py`. lld's default
+/// (every native image) and GNU ld `-z separate-code` leave the headers in
+/// a read-only segment, or in none. Kconfig `ELF_REFUSE_EXEC_HEADERS`
+/// chooses whether the loader asks.
 pub fn check_exec_headers(
     p_flags: u32,
     p_offset: usize,
@@ -164,31 +151,31 @@ pub fn check_exec_headers(
     Ok(())
 }
 
-/// `p_type` of a note segment.
+/// `p_type` of a `PT_NOTE` segment.
 pub const PT_NOTE: u32 = 4;
 
-/// `p_type` of the stack header (`PT_GNU_STACK`). Its `p_memsz` is the stack
-/// the image asks for: lld writes `-z stack-size` there (a native image's
-/// `build.rs`, e.g. `userspace/services/toolbox/build.rs`); an image with no
-/// such header, or with `p_memsz == 0`, takes the default. A Linux image may
-/// carry a toolchain's request (zig links 16 MiB into every binary): see
-/// [`foreign_stack_bytes`].
-/// It sits in the program header table, so a streamed image's first
-/// `STREAM_HDR_BYTES` carry it, which a note in the middle of the file would not.
+/// `p_type` of `PT_GNU_STACK`. `p_memsz` is the stack the image asks for.
+/// lld writes `-z stack-size` there (a native image's `build.rs`, for
+/// example `userspace/services/toolbox/build.rs`). No such header, or
+/// `p_memsz == 0`, means the default. A Linux image may carry a toolchain
+/// default (zig writes 16 MiB into every binary); see [`foreign_stack_bytes`].
+/// The header lives in the program header table, so the first
+/// `STREAM_HDR_BYTES` of a streamed image include it. A note in the middle
+/// of the file would not.
 pub const PT_GNU_STACK: u32 = 0x6474_e551;
 
-/// Why an image's stack request was refused.
+/// Why a stack request was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StackReject {
-    /// The request, rounded up to whole pages, is over the build's ceiling
-    /// (Kconfig `USER_STACK_MAX_KB`); the bytes are the rounded request.
+    /// Rounded up to whole pages, the request is over `USER_STACK_MAX_KB`.
+    /// The value is that rounded size.
     OverMax(usize),
 }
 
-/// The user stack, in bytes, of an image whose `PT_GNU_STACK` asks for
-/// `memsz`: `default` when it asks for nothing (`0`), else the request rounded
-/// up to whole pages, refused above `max`. `memsz` is the image's, so the
-/// rounding saturates ([`page_up`]) and cannot wrap into an acceptable size.
+/// User stack in bytes when `PT_GNU_STACK` asks for `memsz`. `0` selects
+/// `default`. Any other request is rounded up to pages and refused above
+/// `max`. `memsz` comes from the image, so the rounding saturates
+/// ([`page_up`]) and a huge value cannot wrap into a size that would pass.
 pub fn stack_bytes(memsz: usize, page_size: usize, default: usize, max: usize) -> Result<usize, StackReject> {
     if memsz == 0 {
         return Ok(default);
@@ -200,39 +187,38 @@ pub fn stack_bytes(memsz: usize, page_size: usize, default: usize, max: usize) -
     Ok(bytes)
 }
 
-/// The user stack of a foreign image (no AZOS ABI note: a Linux program). Linux
-/// sizes the main thread's stack from `RLIMIT_STACK` and never refuses an exec
-/// over `PT_GNU_STACK`'s size, and toolchains write a default there (zig: 16
-/// MiB in every binary), so the request is clamped to `max`, never refused.
-/// A native image is built for this build, and an over-ceiling request is its
-/// bug: [`stack_bytes`] refuses it.
+/// User stack of a foreign image (no AZOS ABI note: a Linux program).
+/// Linux sizes the main thread from `RLIMIT_STACK` and does not refuse an
+/// exec because of `PT_GNU_STACK`. Toolchains write a default there (zig:
+/// 16 MiB in every binary), so the request is clamped to `max`. A native
+/// image is built for this tree. An over-ceiling request is its bug, and
+/// [`stack_bytes`] refuses it.
 pub fn foreign_stack_bytes(memsz: usize, page_size: usize, default: usize, max: usize) -> usize {
     stack_bytes(memsz.min(max), page_size, default, max).unwrap_or(max)
 }
 
-/// What an image's AZOS ABI note says.
+/// What the image's AZOS ABI note says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AbiNote {
-    /// A note of this ABI's type: the `major.minor` it was built against.
+    /// This ABI's note type: the `major.minor` the image was built against.
     Built(Version),
-    /// A note of the type an image built before the freeze carries, with the
-    /// plain number it names.
+    /// Pre-freeze note type, and the plain number it names.
     PreV1(u32),
-    /// A note named `AZOS` of either type whose descriptor is not 4 bytes.
+    /// Named `AZOS`, either type, but the descriptor is not 4 bytes.
     Malformed,
 }
 
-/// Why the walk refused an image's ABI: each by its name, never a silent
-/// load as a foreign image.
+/// Why the ABI walk refused the image, by name, so it is not loaded as a
+/// foreign image with no report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AbiRefusal {
-    /// Built before the ABI froze at 1.0; its note names this number.
+    /// Built before the ABI froze at 1.0. The note names this number.
     PreFreeze(u32),
-    /// Built against another major.
+    /// Built against a different major.
     Major(Version),
-    /// Built against a newer minor than the kernel serves.
+    /// Built against a newer minor than this kernel serves.
     Newer(Version),
-    /// Its AZOS note does not have the note's shape.
+    /// The AZOS note does not have a note's shape.
     Malformed,
 }
 
@@ -247,10 +233,10 @@ impl core::fmt::Display for AbiRefusal {
     }
 }
 
-/// The ABI note in the `PT_NOTE` program header at byte `ph` of `elf`, if its
-/// notes include one named `AZOS` of type `note_type` or `pre_v1_type`; `None`
-/// for a segment with no such note or one that does not parse. Every offset is
-/// checked: the header is attacker-chosen.
+/// ABI note in the `PT_NOTE` at byte `ph` of `elf`, when some note named
+/// `AZOS` has type `note_type` or `pre_v1_type`. `None` if that note is
+/// absent or the segment does not parse. Every offset is checked: the
+/// header is attacker-chosen.
 pub fn abi_note(elf: &[u8], ph: usize, note_type: u32, pre_v1_type: u32) -> Option<AbiNote> {
     let rd64 = |at: usize| -> Option<u64> {
         let b = elf.get(at..at.checked_add(8)?)?;
@@ -283,8 +269,8 @@ pub fn abi_note(elf: &[u8], ph: usize, note_type: u32, pre_v1_type: u32) -> Opti
     None
 }
 
-/// Does a kernel serving `abi` run an image whose note is `note`?
-/// `Version::serves`: the same major, a minor no newer. Canary
+/// Whether a kernel serving `abi` runs an image whose note is `note`.
+/// Same major, and a minor no newer (`Version::serves`). Canary
 /// `abi-pre-v1-loaded-canary`: a note of the pre-freeze type is read as this
 /// ABI's.
 pub fn abi_served(note: AbiNote, abi: Version) -> Result<(), AbiRefusal> {
@@ -302,8 +288,8 @@ pub fn abi_served(note: AbiNote, abi: Version) -> Result<(), AbiRefusal> {
 }
 
 /// A sealed system image (`azos_abi::SYSIMAGE_NOTE_TYPE`): its SHA-256 and
-/// the window `[base, base + len)` its read-only frames occupy. What a client
-/// image's note names, and what the kernel says it maps.
+/// the window `[base, base + len)` its read-only frames occupy. Both what a
+/// client note names and what the kernel maps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SysImage {
     pub digest: [u8; 32],
@@ -312,28 +298,28 @@ pub struct SysImage {
 }
 
 impl SysImage {
-    /// The window as `usize` bounds, `None` when it wraps.
+    /// `usize` bounds of the window. `None` if the range wraps.
     pub fn window(&self) -> Option<(usize, usize)> {
         let base = usize::try_from(self.base).ok()?;
         Some((base, base.checked_add(self.len as usize)?))
     }
 }
 
-/// Why the walk refused an image that names a system image.
+/// Why an image that names a system image was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SysImageRefusal {
-    /// This kernel maps no system image: built without one, or its file was
+    /// This kernel maps no system image. Built without one, or the file was
     /// missing or refused at boot.
     NoImage,
-    /// The note names another image: digest, base or length differ.
+    /// Digest, base, or length differ.
     Mismatch,
-    /// The descriptor is not the note's shape, its flags are not zero, or a
-    /// second such note follows.
+    /// The descriptor has the wrong shape, the flags are not zero, or a
+    /// second note follows.
     Malformed,
-    /// The note follows a `PT_LOAD` header: every segment must be checked
-    /// against the window, so the window comes first.
+    /// The note follows a `PT_LOAD`. Every segment is checked against the
+    /// window, so the window has to come first.
     AfterLoad,
-    /// A segment of the image overlaps the window.
+    /// Some segment overlaps the window.
     Overlap,
 }
 
@@ -349,8 +335,8 @@ impl core::fmt::Display for SysImageRefusal {
     }
 }
 
-/// The system image a note descriptor names, `None` when it is not
-/// [`azos_abi::SYSIMAGE_NOTE_DESC_LEN`] bytes or its flags are not zero.
+/// System image a note descriptor names. `None` unless the descriptor is
+/// [`azos_abi::SYSIMAGE_NOTE_DESC_LEN`] bytes and the flags are zero.
 pub fn sysimage_note(desc: &[u8]) -> Option<SysImage> {
     if desc.len() != azos_abi::SYSIMAGE_NOTE_DESC_LEN {
         return None;
@@ -378,9 +364,9 @@ pub fn sysimage_served(named: SysImage, loaded: Option<SysImage>) -> Result<SysI
     }
 }
 
-/// The two segments of SYSIMG.ELF as the kernel maps them: read-only data
-/// from `base`, text from `text` up to `base + len`, both whole pages. The
-/// window's bytes sit in the file from offset `page`, page for page.
+/// SYSIMG.ELF as the kernel maps it. Read-only data from `base`, text from
+/// `text` through `base + len`, both whole pages. The window's file bytes
+/// start at offset `page`, one page of file per page of VA.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SysImageFile {
     pub base: usize,
@@ -388,18 +374,18 @@ pub struct SysImageFile {
     pub len: usize,
 }
 
-/// Why the boot refused SYSIMG.ELF: the kernel then maps no image, and every
+/// Why boot refused SYSIMG.ELF. The kernel then maps nothing, and every
 /// client is refused ([`SysImageRefusal::NoImage`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SysImageFileRefusal {
-    /// The build compiled in no digest: it has no system image.
+    /// The build compiled in no digest, so it has no system image.
     NotBuilt,
-    /// The volume has no SYSIMG.ELF, or it does not read whole.
+    /// The volume has no SYSIMG.ELF, or the file does not read whole.
     Missing,
-    /// Its SHA-256 is not the one the build compiled in.
+    /// SHA-256 is not the digest the build compiled in.
     Digest,
-    /// Its headers are not exactly one read-only and one read-execute
-    /// segment, page for page from offset `page`, inside the user range.
+    /// Not exactly one read-only segment and one read-execute segment,
+    /// page for page from offset `page`, inside the user range.
     Layout,
 }
 
@@ -414,8 +400,8 @@ impl core::fmt::Display for SysImageFileRefusal {
     }
 }
 
-/// Is `file` (whose SHA-256 is `digest`) the system image the build sealed
-/// (`expected`), laid out for `machine` with `limits`? Canary
+/// Whether `file` (SHA-256 `digest`) is the system image the build sealed
+/// (`expected`), laid out for `machine` under `limits`. Canary
 /// `sysimage-boot-unverified-canary`: any digest is taken.
 pub fn sysimage_file(
     file: &[u8],
@@ -474,12 +460,12 @@ pub fn sysimage_file(
     Ok(SysImageFile { base, text, len: end - base })
 }
 
-/// `PF_R` of a program header's `p_flags`.
+/// `PF_R` in a program header's `p_flags`.
 pub const PF_R_FLAG: u32 = 4;
 
-/// Every note named `AZOS` in the `PT_NOTE` program header at byte `ph` of
-/// `elf`, in order, as `(type, descriptor)`. `None` when the segment or a
-/// note in it does not parse; the notes before that point were handed to `f`.
+/// Each `AZOS` note in the `PT_NOTE` at byte `ph` of `elf`, in order, as
+/// `(type, descriptor)`. `None` if the segment or a note does not parse.
+/// Earlier notes were already given to `f`.
 fn azos_notes(elf: &[u8], ph: usize, f: &mut dyn FnMut(u32, &[u8]) -> Result<(), WalkReject>) -> Option<Result<(), WalkReject>> {
     let off = usize::try_from(get64(elf, ph.checked_add(8)?)?).ok()?;
     let len = usize::try_from(get64(elf, ph.checked_add(32)?)?).ok()?;
@@ -507,40 +493,36 @@ fn get64(b: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(at..at.checked_add(8)?)?.try_into().ok()?))
 }
 
-/// Verdict for one `PT_LOAD` program header.
+/// Outcome of checking one `PT_LOAD` header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegCheck {
-    /// `p_memsz == 0`: nothing to map, and not an error.
+    /// `p_memsz == 0`. Nothing to map, and not a refusal.
     Empty,
-    /// Accepted; map `va_start..va_end`.
+    /// Accepted. Map `va_start..va_end`.
     Load(SegRange),
-    /// Refuse the whole image.
+    /// Refuse the image, not just this header.
     Reject(SegReject),
 }
 
-/// Round `a` up to the next multiple of `page_size`, saturating.
+/// Round `a` up to a multiple of `page_size`, saturating.
 ///
-/// `a + page_size - 1` wraps for any `a` within one page of `usize::MAX`, and
-/// a wrap here is a panic (`overflow-checks`), i.e. a board reset driven by an
-/// ELF field. Saturating yields `usize::MAX & !(page_size-1)`, which every
-/// caller's range check then rejects.
+/// `a + page_size - 1` wraps when `a` is within a page of `usize::MAX`.
+/// With `overflow-checks` that panic resets the board, and an ELF field
+/// is what trips it. Saturation yields `usize::MAX & !(page_size - 1)`,
+/// which the caller's range check then rejects.
 #[inline]
 pub fn page_up(a: usize, page_size: usize) -> usize {
     debug_assert!(page_size.is_power_of_two());
     a.saturating_add(page_size - 1) & !(page_size - 1)
 }
 
-/// Validate one `PT_LOAD` header against `lim` and the previous segment's end.
+/// Check one `PT_LOAD` against `lim` and the previous segment's end.
 ///
-/// `prev_seg_end` is the `seg_end` of the last segment this loader accepted
-/// (0 for the first). Requiring `p_vaddr >= prev_seg_end` enforces the
-/// ascending, non-overlapping segment order that the page-reuse branch in
-/// `load_elf_into` *documents but never checked*: an out-of-order image could
-/// otherwise have a later segment's file bytes rewrite an earlier segment's
-/// already-mapped page. Verified against every ELF in `$AZOS_OUT/build/` (12 images):
-/// all of them are strictly ascending with no byte-level overlap, several
-/// with a segment starting exactly at the previous one's end — hence `>=`,
-/// not `>`.
+/// `prev_seg_end` is the `seg_end` of the last accepted segment, or 0 for
+/// the first. `p_vaddr >= prev_seg_end` keeps segments ascending and
+/// non-overlapping. The mapper's page-reuse path assumes that order. Out
+/// of order, a later segment's file bytes could overwrite a page already
+/// mapped for an earlier one. Segments may abut, so the test is `>=`.
 pub fn check_pt_load(
     p_offset: usize,
     p_vaddr: usize,
@@ -554,18 +536,14 @@ pub fn check_pt_load(
         return SegCheck::Empty;
     }
 
-    // Lower bound. The rest of the kernel already refuses to *resolve* a fault
-    // below `guard_limit` (`handle_demand_fault` / `handle_cow_fault`), so a
-    // task that jumps through a null pointer dies. That guarantee is only
-    // worth anything if nothing can map the page for real up front: a
-    // `PT_LOAD` at `p_vaddr = 0` is a legal ELF, and without this line the
-    // loader honoured it, handing the process a live, pre-populated page zero
-    // and turning every null dereference in it back into silent success.
-    // Nothing legitimate is lost: a native image starts at its target spec's
-    // image base (`--image-base`, sdk/targets: 0x200000) and a static Linux
-    // image at lld's or the toolchain's, 0x10000 at the lowest — the
-    // comparison must stay `<`, since `0x10000` is both the guard limit and
-    // the lowest such segment.
+    // Faults below `guard_limit` are already refused (`handle_demand_fault`,
+    // `handle_cow_fault`), so a jump through null dies. That holds only if
+    // nothing maps the page first. `p_vaddr = 0` is a legal ELF; loading it
+    // would hand out a live page zero and a null dereference would succeed.
+    // A native image starts at its `--image-base` (sdk/targets: 0x200000).
+    // A static Linux image starts at the toolchain base, 0x10000 at the
+    // lowest. Keep `<`: 0x10000 is both the guard limit and that lowest
+    // segment.
     if p_vaddr < lim.guard_limit {
         return SegCheck::Reject(SegReject::NullGuard);
     }
@@ -595,51 +573,47 @@ pub fn check_pt_load(
     })
 }
 
-// ── The header walk ──────────────────────────────────────────────────────────
-//
-// The loader (`process::load_elf_into`) and the fuzz target (`tests/fuzz/elf-fuzz`)
-// read an image's headers through the code below, and nothing else: it takes
-// every fact it needs from [`ImageParams`], so it names no kernel crate, no
-// Kconfig value and no `cfg(target_arch)`, and one host build runs it for all
-// three ISAs' machine types.
+// `process::load_elf_into` and `tests/fuzz/elf-fuzz` read headers only
+// through the code below. Facts come from [`ImageParams`]: no kernel crate,
+// no Kconfig value, no `cfg(target_arch)`. One host build covers all three
+// machine types.
 
-/// `e_machine` of the three ISAs a native image is built for.
+/// `e_machine` values a native image is built for.
 pub const EM_RISCV: u16 = 0xf3;
 pub const EM_AARCH64: u16 = 0xb7;
 pub const EM_X86_64: u16 = 0x3e;
 
-/// `p_type` of a loadable segment.
+/// `p_type` of a loadable segment (`PT_LOAD`).
 pub const PT_LOAD: u32 = 1;
 
-/// The alignment an entry point must have for `machine`: RISC-V fetches on
-/// 2-byte boundaries (compressed instructions), aarch64 keeps the same check
-/// (its instructions are 4-byte, so 4 would be the tighter value), x86_64
-/// instructions start on any byte (its `_start` is wherever the linker put it,
-/// odd as often as not), so there it constrains nothing.
+/// Alignment `machine` requires of an entry point. RISC-V fetches on 2-byte
+/// boundaries (compressed instructions). AArch64 instructions are 4 bytes;
+/// this check stays at 2, looser than the instruction. x86_64 may start an
+/// instruction on any byte, and `_start` is often odd, so the alignment is 1.
 pub const fn entry_align(machine: u16) -> u64 {
     if machine == EM_X86_64 && !cfg!(feature = "elf-entry-align-canary") { 1 } else { 2 }
 }
 
-/// What the walk is told, none of which it may name itself.
+/// Inputs the walk is given. It does not name these itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageParams {
-    /// The `e_machine` this kernel build runs.
+    /// `e_machine` of this kernel build.
     pub machine: u16,
     pub limits: SegLimits,
-    /// Kconfig `ELF_REFUSE_EXEC_HEADERS` ([`check_exec_headers`]).
+    /// Kconfig `ELF_REFUSE_EXEC_HEADERS`. See [`check_exec_headers`].
     pub refuse_exec_headers: bool,
-    /// The ABI note's type, the type of an image built before the freeze, and
-    /// the version this build serves ([`abi_note`]).
+    /// ABI note type, the pre-freeze type, and the version this build serves.
+    /// See [`abi_note`].
     pub abi_note_type: u32,
     pub abi_note_type_pre_v1: u32,
     pub abi: Version,
-    /// The system-image note's type, and the system image this kernel maps
-    /// (`None`: it maps none, and refuses every image that names one).
+    /// System-image note type, and the image this kernel maps. `None` means
+    /// it maps none and refuses every image that names one.
     pub sysimage_note_type: u32,
     pub sysimage: Option<SysImage>,
 }
 
-/// The fields of the ELF header the loader reads.
+/// ELF header fields the loader reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ElfHeader {
     pub e_type: u16,
@@ -659,13 +633,11 @@ fn rd64(d: &[u8], o: usize) -> u64 {
     u64::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3], d[o + 4], d[o + 5], d[o + 6], d[o + 7]])
 }
 
-/// The ELF header of `elf` (its first bytes at least), or `None` when it is not
-/// a little-endian 64-bit image for `machine` with a program header table
-/// whose entries hold the 56 bytes the walk reads.
+/// ELF header of `elf`, or `None` if it is not a little-endian 64-bit image
+/// for `machine` whose program-header entries hold the 56 bytes the walk reads.
 ///
-/// The machine is matched against the ISA this kernel binary is built for, not
-/// "either machine on both": a RISC-V kernel is never handed an aarch64 image
-/// whatever the file it arrived in was called.
+/// The machine has to be the ISA this kernel was built for. A RISC-V kernel
+/// does not take an AArch64 image, whatever name the file arrived under.
 pub fn parse_header(elf: &[u8], machine: u16) -> Option<ElfHeader> {
     if elf.len() < 64 || elf[0..4] != [0x7f, b'E', b'L', b'F'] {
         return None;
@@ -689,7 +661,7 @@ pub fn parse_header(elf: &[u8], machine: u16) -> Option<ElfHeader> {
     Some(hdr)
 }
 
-/// One accepted `PT_LOAD` segment: its header fields and the pages it maps.
+/// One accepted `PT_LOAD`: its header fields and the pages it maps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Segment {
     pub flags: u32,
@@ -699,18 +671,16 @@ pub struct Segment {
     pub range: SegRange,
 }
 
-/// Why the walk refused an image.
+/// Why the header walk refused an image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalkReject {
-    /// A program header lies (partly) outside the blob, or `e_phoff + i *
-    /// e_phentsize` overflows. The walk refuses the image instead of loading
-    /// the segments that happened to fit: a half-built address space is a far
-    /// worse outcome than a failed exec.
+    /// A program header falls outside the blob, or `e_phoff + i * e_phentsize`
+    /// overflows. The image is refused whole. Loading only the headers that
+    /// happened to fit would leave a half-built address space.
     ProgramTable,
     /// The ABI note names a version this build does not serve.
     Abi(AbiRefusal),
-    /// The image names a system image this kernel does not map, or sits on
-    /// its window.
+    /// Names a system image this kernel does not map, or overlaps its window.
     SysImage(SysImageRefusal),
     /// An `AZOS` note of a critical type (`azos_abi::NOTE_TYPE_OPTIONAL`
     /// clear) this kernel does not know. Canary `note-unknown-ignored-canary`.
@@ -718,33 +688,32 @@ pub enum WalkReject {
     Segment(SegReject),
 }
 
-/// What the headers say once every one has been walked.
+/// What the headers said once the walk has finished.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WalkEnd {
-    /// The entry point lies in the file-backed part of a segment the loader
-    /// maps executable, and has the ISA's instruction alignment. Only a
-    /// segment that passed [`check_pt_load`] sets it, so it is also confined to
-    /// the guard limit..`low_max` window: the one ELF address not checked
-    /// directly, and it goes straight to the return-to-user as the PC.
+    /// The entry lies in the file-backed part of a segment the loader maps
+    /// executable, and it has the ISA's instruction alignment. Only a segment
+    /// that passed [`check_pt_load`] sets this, so the address also sits inside
+    /// guard limit..`low_max`. It is the one ELF address not checked on its
+    /// own, and it becomes the user PC.
     pub entry_ok: bool,
-    /// `p_memsz` of the `PT_GNU_STACK` header: 0 for none or no request.
+    /// `p_memsz` of `PT_GNU_STACK`. 0 means no header, or no request.
     pub stack_req: usize,
-    /// The image carries the ABI note: built for this native ABI, so its stack
+    /// The image carries the ABI note, so it was built for this ABI. Its stack
     /// request is held to the ceiling instead of clamped.
     pub native: bool,
-    /// The system image the image's note names, as this kernel maps it: the
-    /// loader maps its window.
+    /// The system image the note names, as this kernel maps it. The loader
+    /// maps that window.
     pub sysimage: Option<SysImage>,
 }
 
-/// An iterator over the accepted `PT_LOAD` segments of an image, in the order
-/// the loader maps them; the first refusal ends it with an `Err`. Read the
-/// rest of what the headers say with [`finish`](Self::finish) after the last
-/// segment.
+/// Accepted `PT_LOAD` segments, in the order the loader maps them. The first
+/// refusal ends the iterator with `Err`. After the last segment,
+/// [`finish`](Self::finish) has the rest of what the headers said.
 ///
-/// `elf` is the whole image, or its header bytes only when `file_len` is the
-/// length of the file they belong to: every segment's file range is bounded by
-/// `file_len`, every program header by `elf.len()`.
+/// `elf` may be only the header bytes when `file_len` is the real file
+/// length. Each segment's file range is bounded by `file_len`. Each program
+/// header is bounded by `elf.len()`.
 pub struct SegWalk<'a> {
     elf: &'a [u8],
     file_len: usize,
@@ -770,13 +739,13 @@ impl<'a> SegWalk<'a> {
             p,
             next: 0,
             done: false,
-            // `p_vaddr >= prev_seg_end` is the ascending order the page-reuse
-            // branch of the mapper relies on ([`check_pt_load`]).
+            // 0: no previous segment, so the first load is not descending.
+            // Later loads must start at or after this ([`check_pt_load`]).
             prev_seg_end: 0,
             prev_perms: None,
-            // End of the ELF header and the program header table in the file
-            // ([`check_exec_headers`]). Saturating: a bogus `e_phoff` only
-            // widens the range no executable segment may cover.
+            // File offset where the ELF header and program header table end
+            // ([`check_exec_headers`]). Saturating, so a wild `e_phoff` only
+            // widens the span an executable segment must not cover.
             headers_end: hdr
                 .phoff
                 .saturating_add(hdr.phentsize.saturating_mul(hdr.phnum))
@@ -788,7 +757,7 @@ impl<'a> SegWalk<'a> {
         }
     }
 
-    /// What the headers said, after the iterator ran out.
+    /// Header summary once the iterator is exhausted.
     pub fn finish(&self) -> WalkEnd {
         WalkEnd {
             entry_ok: self.entry_ok && self.hdr.entry % entry_align(self.p.machine) == 0,
@@ -798,8 +767,9 @@ impl<'a> SegWalk<'a> {
         }
     }
 
-    /// One `AZOS` note: the ABI note as before, the system-image note checked
-    /// against what this kernel maps, any other critical type refused.
+    /// One `AZOS` note. ABI types are handled on their own. A system-image
+    /// note is checked against what this kernel maps. Any other critical
+    /// type is refused.
     fn note(&mut self, ty: u32, desc: &[u8]) -> Result<(), WalkReject> {
         let p = self.p;
         if ty == p.abi_note_type || ty == p.abi_note_type_pre_v1 {
@@ -827,7 +797,7 @@ impl<'a> SegWalk<'a> {
         while self.next < self.hdr.phnum {
             let i = self.next;
             self.next += 1;
-            // Only 56 bytes are read of each entry, whatever `e_phentsize` says.
+            // Only the first 56 bytes of an entry are read, whatever `e_phentsize` is.
             let ph = i
                 .checked_mul(self.hdr.phentsize)
                 .and_then(|x| self.hdr.phoff.checked_add(x))
@@ -836,10 +806,9 @@ impl<'a> SegWalk<'a> {
                 return Err(WalkReject::ProgramTable);
             }
             let p_type = rd32(elf, ph);
-            // The ABI note: an image of another major, of a newer minor, or
-            // built before the freeze is refused by name (its calls would mean
-            // something else). No note is no refusal: a Linux program or a
-            // hand-assembled test has none.
+            // Another major, a newer minor, or a pre-freeze build is refused
+            // by name: its calls would mean something else. No note is fine.
+            // A Linux program or a hand-assembled test has none.
             if p_type == PT_NOTE {
                 let note = abi_note(elf, ph, self.p.abi_note_type, self.p.abi_note_type_pre_v1);
                 if let Some(n) = note {
@@ -881,12 +850,12 @@ impl<'a> SegWalk<'a> {
             }
             self.prev_seg_end = range.seg_end;
             self.prev_perms = Some(perms);
-            // The entry must sit in the *file-backed* part of a segment the
-            // loader maps executable. `p_memsz` would be too loose (its tail is
-            // zero-filled BSS: an entry there executes zeros), and `PF_X` alone
-            // too (a writable segment is mapped without the execute bit, so an
-            // `RWX` one advertises X in the header and faults on fetch): the
-            // check agrees with the mapper, not with the header.
+            // The entry has to sit in the file-backed part of a segment the
+            // loader maps executable. `p_memsz` is too loose: the tail is
+            // zero-filled BSS, and an entry there would fetch zeros. `PF_X`
+            // alone is too loose: a writable segment is mapped without
+            // execute, so an `RWX` header advertises X and faults on fetch.
+            // Match the mapper, not the header bits.
             if flags & PF_X != 0 && flags & PF_W == 0 {
                 let e = self.hdr.entry as usize;
                 if e >= vaddr && e < vaddr.saturating_add(filesz) {
@@ -920,27 +889,25 @@ impl Iterator for SegWalk<'_> {
     }
 }
 
-/// What the copy loop of the mapper does with the page at `va` of a segment
-/// (`vaddr`, `offset`, `filesz`).
+/// What the mapper's copy loop does with the page at `va` of a segment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageCopy {
-    /// The page holds no file byte of the segment.
+    /// No file byte of the segment falls in this page.
     Nothing,
-    /// `n` bytes from `src` (an offset into the blob) to `dest` (an offset in
-    /// the page).
+    /// `n` bytes, from blob offset `src` to page offset `dest`.
     Copy { dest: usize, src: usize, n: usize },
-    /// The segment has file bytes here but the copy would leave the blob or the
-    /// page (or overflow): the mapper skips it. A segment [`check_pt_load`]
-    /// accepted never gets here.
+    /// File bytes land here, but the copy would leave the blob or the page,
+    /// or it would overflow. The mapper skips the page. A segment
+    /// [`check_pt_load`] accepted never takes this path.
     Skipped,
 }
 
-/// The copy of segment bytes into the page `[va, va + page_size)`, bounded by
-/// the blob of `blob_len` bytes the bytes are read from.
+/// How a segment's file bytes land in `[va, va + page_size)`, limited by a
+/// blob of `blob_len` bytes.
 ///
-/// When a segment starts mid-page (`vaddr > va`, a `.rodata` sharing the
-/// `.text` page), its bytes land at `vaddr - va` in the page, not at offset 0,
-/// which would clobber the preceding segment's code.
+/// If the segment starts mid-page (`vaddr > va`, `.rodata` sharing the last
+/// `.text` page), the bytes go at `vaddr - va`, not at 0. Offset 0 would
+/// overwrite the previous segment's code.
 pub fn page_copy(va: usize, vaddr: usize, offset: usize, filesz: usize, page_size: usize, blob_len: usize) -> PageCopy {
     let page_end = va.saturating_add(page_size);
     let seg_file_end = vaddr.saturating_add(filesz);
@@ -958,17 +925,16 @@ pub fn page_copy(va: usize, vaddr: usize, offset: usize, filesz: usize, page_siz
     }
 }
 
-/// The page-bounded runs through which the bytes `chunk_off..chunk_off + chunk_len`
-/// of an image's file reach the segments the loader mapped: `run(page, in_page,
-/// src, len)` for each, `src` an index into the chunk, `page` the page's base
-/// address, `in_page` the offset in it. Only the segments [`SegWalk`] accepted
-/// have runs: a `PT_LOAD` it skipped (`p_memsz == 0`) or refused maps no page,
-/// so no file byte may be written for it, whatever its `p_filesz` says.
-/// `false` when the walk refuses the headers or `run` does.
+/// Page-bounded runs for file bytes `chunk_off..chunk_off + chunk_len`.
+/// Each call is `run(page, in_page, src, len)`: `page` is the page base,
+/// `in_page` the offset in that page, `src` an index into the chunk. Only
+/// segments [`SegWalk`] accepted get a run. A `PT_LOAD` it skipped
+/// (`p_memsz == 0`) or refused maps no page, so none of its `p_filesz`
+/// bytes are written. Returns false when the walk refuses the headers or
+/// `run` does.
 ///
-/// Used by the streamed fill (`process::fill_elf_segments`) of an image larger
-/// than the exec bounce buffer, after `load_elf_hdr` mapped its pages from the
-/// same headers by the same walk.
+/// `process::fill_elf_segments` uses this for an image larger than the exec
+/// bounce buffer, after `load_elf_hdr` mapped the pages from these headers.
 pub fn fill_runs(
     hdr: &[u8],
     file_len: usize,
@@ -980,7 +946,6 @@ pub fn fill_runs(
 ) -> bool {
     let page = params.limits.page_size;
     let mut seg_runs = |vaddr: usize, offset: usize, filesz: usize| -> bool {
-        // The overlap of this chunk with the segment's file range.
         let lo = chunk_off.max(offset);
         let hi = chunk_off.saturating_add(chunk_len).min(offset.saturating_add(filesz));
         let mut x = lo;
@@ -996,7 +961,7 @@ pub fn fill_runs(
         true
     };
     if cfg!(feature = "elf-fill-canary") {
-        // Every `PT_LOAD` header, as the fill walked them on its own.
+        // Every `PT_LOAD`, walked here rather than through [`SegWalk`].
         for i in 0..header.phnum {
             let Some(ph) = i.checked_mul(header.phentsize).and_then(|x| header.phoff.checked_add(x)) else { return false };
             if ph.checked_add(56).map_or(true, |end| end > hdr.len()) || rd32(hdr, ph) != PT_LOAD {
@@ -1018,33 +983,30 @@ pub fn fill_runs(
     true
 }
 
-// ── The relocation contract ──────────────────────────────────────────────────
-//
-// A native image (one with the ABI note) is one of two classes. `ET_DYN`: a
-// static position-independent executable whose only dynamic relocations are
-// its machine's `R_*_RELATIVE`, each against a word of a writable segment, so
-// it runs at any base: the loader may place it elsewhere and the image's
-// startup adds the displacement to each such word. `ET_EXEC`: a fixed-address
-// image, loaded where it is linked (its segments inside the user range, as the
-// walk checks for every image), never relocated, and it cannot use a system
-// image. Neither asks for a dynamic linker. Nothing relocates today: lld applies these relocations
-// for the link address (`--apply-dynamic-relocs`, sdk/targets) and the loader
-// maps the image there. tools/lint/elf_relocs.py holds every built image to
-// the same rules.
+// A native image (it carries the ABI note) is `ET_DYN` or `ET_EXEC`.
+// `ET_DYN` is a static PIE whose only dynamic relocations are the machine's
+// `R_*_RELATIVE`, each on a word of a writable segment, so it can run at
+// any base. The loader may move it; startup adds the displacement.
+// `ET_EXEC` is fixed, loaded where it was linked (already inside the user
+// range, like every image the walk accepts), never relocated, and it cannot
+// use a system image. Neither asks for a dynamic linker. Load does not
+// apply relocations: lld does, for the link address (`--apply-dynamic-relocs`
+// in sdk/targets), and the loader maps the image there.
+// `tools/lint/elf_relocs.py` holds built images to the same rules.
 
-/// `e_type` of a fixed-address image and of a position-independent one.
+/// `e_type` of a fixed-address image, and of a position-independent one.
 pub const ET_EXEC: u16 = 2;
 pub const ET_DYN: u16 = 3;
-/// `p_type` of the dynamic table, and of a request for a dynamic linker.
+/// `p_type` of the dynamic table, and of a dynamic-linker request.
 pub const PT_DYNAMIC: u32 = 2;
 pub const PT_INTERP: u32 = 3;
 
-/// `*word = base + addend`, the one dynamic relocation of a native image.
+/// `*word = base + addend`. The only dynamic relocation a native image has.
 pub const R_RISCV_RELATIVE: u32 = 3;
 pub const R_AARCH64_RELATIVE: u32 = 1027;
 pub const R_X86_64_RELATIVE: u32 = 8;
 
-/// Size of an `Elf64_Rela` entry and of an `Elf64_Dyn` one.
+/// Bytes in one `Elf64_Rela`, and in one `Elf64_Dyn`.
 const RELA_ENT: usize = 24;
 const DYN_ENT: usize = 16;
 
@@ -1063,7 +1025,7 @@ const DT_RELRSZ: u64 = 35;
 const DT_RELR: u64 = 36;
 const DF_TEXTREL: u64 = 4;
 
-/// The `R_*_RELATIVE` of `machine`; no type matches for another machine.
+/// `R_*_RELATIVE` for `machine`. Any other machine matches nothing.
 pub const fn relative_type(machine: u16) -> u32 {
     match machine {
         EM_RISCV => R_RISCV_RELATIVE,
@@ -1073,21 +1035,21 @@ pub const fn relative_type(machine: u16) -> u32 {
     }
 }
 
-/// Why a native image breaks the relocation contract.
+/// Why a native image fails the relocation contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelocReject {
-    /// Its `e_type` is neither `ET_DYN` nor `ET_EXEC`.
+    /// `e_type` is neither `ET_DYN` nor `ET_EXEC`.
     ElfType(u16),
-    /// It asks for a dynamic linker (`PT_INTERP`); there is none.
+    /// Asks for a dynamic linker (`PT_INTERP`). There isn't one.
     Interp,
-    /// Its dynamic table names another kind of relocation or a library
-    /// (`DT_NEEDED`, PLT, `DT_REL`, `DT_RELR`, text relocations): the tag.
+    /// The dynamic table names some other relocation, or a library
+    /// (`DT_NEEDED`, PLT, `DT_REL`, `DT_RELR`, text relocations). The tag.
     Form(u64),
-    /// A relocation of another type than the machine's `R_*_RELATIVE`.
+    /// Not this machine's `R_*_RELATIVE`.
     Type(u32),
-    /// A relocation whose word lies outside every writable segment.
+    /// The relocated word sits outside every writable segment.
     Target(u64),
-    /// The dynamic or the relocation table cannot be read whole.
+    /// The dynamic table or the relocation table cannot be read whole.
     Table,
 }
 
@@ -1104,14 +1066,13 @@ impl core::fmt::Display for RelocReject {
     }
 }
 
-/// The byte offset of program header `i`, when the whole entry lies in `elf`.
+/// Byte offset of program header `i`, if the whole entry lies in `elf`.
 fn ph_at(elf: &[u8], hdr: ElfHeader, i: usize) -> Option<usize> {
     let ph = i.checked_mul(hdr.phentsize)?.checked_add(hdr.phoff)?;
     (ph.checked_add(56)? <= elf.len()).then_some(ph)
 }
 
-/// The header half of the contract, for an image [`WalkEnd::native`] says
-/// is native: `ET_DYN` or `ET_EXEC`, and no `PT_INTERP`. A foreign image is
+/// Native images ([`WalkEnd::native`]) are `ET_DYN` or `ET_EXEC`, with no `PT_INTERP`. A foreign image is
 /// not held to it. Canary `elf-etype-canary`: any `e_type` passes.
 pub fn check_native_layout(elf: &[u8], hdr: ElfHeader, native: bool) -> Result<(), RelocReject> {
     if !native {
@@ -1129,7 +1090,7 @@ pub fn check_native_layout(elf: &[u8], hdr: ElfHeader, native: bool) -> Result<(
     Ok(())
 }
 
-/// `[at, at + len)` lies in the memory of a writable `PT_LOAD` of `elf`.
+/// `[at, at + len)` sits in a writable `PT_LOAD` of `elf`.
 fn in_writable(elf: &[u8], hdr: ElfHeader, at: u64, len: u64) -> bool {
     (0..hdr.phnum).filter_map(|i| ph_at(elf, hdr, i)).any(|ph| {
         let (va, memsz) = (rd64(elf, ph + 16), rd64(elf, ph + 40));
@@ -1140,9 +1101,9 @@ fn in_writable(elf: &[u8], hdr: ElfHeader, at: u64, len: u64) -> bool {
     })
 }
 
-/// `[va, va + len)` lies in the file-backed part of one `PT_LOAD` of `elf`.
-/// Only such bytes are read: an address the image names is never handed to
-/// `read` until its headers place it in the image.
+/// `[va, va + len)` sits in the file-backed part of one `PT_LOAD`.
+/// Only those bytes are read. An address the image names is not passed to
+/// `read` until the headers place it inside the image.
 fn in_file_backed(elf: &[u8], hdr: ElfHeader, va: usize, len: usize) -> bool {
     (0..hdr.phnum).filter_map(|i| ph_at(elf, hdr, i)).any(|ph| {
         let (seg_va, filesz) = (rd64(elf, ph + 16) as usize, rd64(elf, ph + 32) as usize);
@@ -1152,13 +1113,12 @@ fn in_file_backed(elf: &[u8], hdr: ElfHeader, va: usize, len: usize) -> bool {
     })
 }
 
-/// The relocation half of the contract, for a native (`native`) `ET_DYN`
-/// image: every dynamic relocation of the image whose headers are `elf` is
-/// `machine`'s `R_*_RELATIVE` against a word of a writable segment, and the
-/// dynamic table names no other kind. `read(va, buf)` fills `buf` with the
-/// image's bytes at `va` as loaded, `false` when they are not all there
-/// ([`read_loaded`] for a whole file). A foreign or fixed-address image is
-/// never relocated, so nothing of it is read. The number of relocations on
+/// Native `ET_DYN` only. Every dynamic relocation is `machine`'s
+/// `R_*_RELATIVE` on a writable word, and the dynamic table names no other
+/// kind. `read(va, buf)` copies the loaded bytes at `va` into `buf`, and
+/// returns false when they are not all there ([`read_loaded`] for a whole
+/// file). A foreign or fixed-address image is not relocated, so it is not
+/// read. Returns the count on
 /// success. Canary `elf-reloc-type-canary`: any type passes.
 pub fn check_relocs(
     elf: &[u8],
@@ -1229,8 +1189,8 @@ pub fn check_relocs(
     Ok(relasz / RELA_ENT)
 }
 
-/// [`check_relocs`]'s `read` for a whole image `elf`: the bytes at `va` from
-/// the file-backed part of the one `PT_LOAD` that holds them all.
+/// [`check_relocs`] `read` for a whole image in `elf`. Copies the bytes at
+/// `va` from the one file-backed `PT_LOAD` that holds all of them.
 pub fn read_loaded(elf: &[u8], hdr: ElfHeader, va: usize, out: &mut [u8]) -> bool {
     for ph in (0..hdr.phnum).filter_map(|i| ph_at(elf, hdr, i)) {
         let (off, seg_va, filesz) = (rd64(elf, ph + 8) as usize, rd64(elf, ph + 16) as usize, rd64(elf, ph + 32) as usize);

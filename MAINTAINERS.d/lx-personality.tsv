@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# lx-personality: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+crates/core/linux-vdso/**	lx-personality
+tests/host/linux-vdso-tests/**	lx-personality
+crates/core/{linux-abi,personality}/**	lx-personality
+crates/core/syscall/src/{linux,linux_native,foreign,foreign_fork,personality}.rs	lx-personality
+crates/core/sched/src/{foreign,signal_state}.rs	lx-personality
+kernel/src/trap/foreign.rs	lx-personality
+userspace/lib/linux_rt/**	lx-personality
+userspace/services/lxrt/**	lx-personality
+config/axes/Kconfig.personality	lx-personality
+tests/host/{linux-abi,linux-rt,personality}-tests/**	lx-personality
+userspace/tests/{lxhello,lxthreads}/**	lx-personality
+Documentation/{linux,linux-syscalls}.md	lx-personality
+tools/gate/rows/lx-personality.{sh,tsv,d/**}	lx-personality
+tools/lint/areas/lx-personality/**	lx-personality

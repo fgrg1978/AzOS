@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The crash dump's layout and bounds (`crates/core/recovery/src/crashdump.rs`,
-//! the real source pulled with `#[path]`): what a dump holds, that it cannot
-//! outgrow its bound, that a cut or altered file is refused, and that the file
-//! ring turns over in order.
+//! Layout and bounds of the crash dump.
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the suite exercises dump serialization without the panic path")]
 #[path = "../../../../crates/core/recovery/src/crashdump.rs"]
 mod cd;
 
@@ -55,10 +52,6 @@ fn encoded() -> Vec<u8> {
     out
 }
 
-/// **Every field survives the round trip**, registers, maps, decisions and the
-/// stack window included, and the stack's odd length is not padded into the
-/// data.
-///
 /// **Canary.** Write the maps one entry short: `maps.len()` differs.
 #[test]
 fn the_dump_round_trips() {
@@ -80,10 +73,6 @@ fn the_dump_round_trips() {
     assert_eq!(v.stack(), &s[..]);
 }
 
-/// **The size is exactly what `encoded_len` says, a multiple of 8, and never
-/// above `MAX_BYTES`**, even for the fullest dump the layout allows; no
-/// section may pass its bound.
-///
 /// **Canary.** Let `MAX_STACK` grow without `MAX_BYTES`: the full dump
 /// overruns the bound and `encode` panics on the slice.
 #[test]
@@ -105,9 +94,6 @@ fn a_dump_cannot_outgrow_its_bound() {
     assert!(cd::encoded_len(&small).unwrap() <= cd::max_bytes(64, 4, 2));
 }
 
-/// **A section past its bound is refused whole, and a buffer too small is
-/// refused, never written short.**
-///
 /// **Canary.** Drop the `TooMany` check: 41 registers write over the maps.
 #[test]
 fn an_oversize_dump_is_refused() {
@@ -122,7 +108,7 @@ fn an_oversize_dump_is_refused() {
     assert!(tiny.iter().all(|&b| b == 0), "a refused dump writes nothing");
 }
 
-/// **A long task name is cut to its field, not into the registers.**
+/// A long name is cut to its field, not into the registers.
 #[test]
 fn a_long_name_is_cut() {
     let (r, m, d, s) = sample();
@@ -136,10 +122,6 @@ fn a_long_name_is_cut() {
     assert_eq!(v.reg(0), Some(0x1000));
 }
 
-/// **A file cut short, altered, of another layout or not a dump is refused
-/// with the reason**; a longer file (a slot rewritten by a shorter dump) reads
-/// as its own length.
-///
 /// **Canary.** Skip the CRC: the flipped stack byte decodes.
 #[test]
 fn a_damaged_dump_is_refused() {
@@ -167,8 +149,6 @@ fn a_damaged_dump_is_refused() {
     assert_eq!(cd::decode(&isa).err(), Some(Error::Layout));
 }
 
-/// **The file ring's serial is stamped after the dump is encoded and is not
-/// part of its CRC**; `peek` reads it, and the task, from the first bytes.
 #[test]
 fn the_serial_is_stamped_outside_the_crc() {
     let mut b = encoded();
@@ -182,9 +162,6 @@ fn the_serial_is_stamped_outside_the_crc() {
     assert_eq!(cd::peek(b"not a dump at all, no, not at all"), None);
 }
 
-/// **The file ring takes an empty slot first, then the oldest, and the next
-/// serial follows the newest, across a reboot and across the 32-bit wrap.**
-///
 /// **Canary.** Compare serials as plain numbers: the wrapped case takes the
 /// slot holding the NEWEST dump.
 #[test]
@@ -200,7 +177,6 @@ fn the_file_ring_turns_over_oldest_first() {
     assert_eq!(cd::next_slot(&[Some(5), None, Some(4)]), (1, 6));
     // Across the wrap, 0 is newer than u32::MAX.
     assert_eq!(cd::next_slot(&[Some(u32::MAX), Some(0), Some(u32::MAX - 1)]), (2, 1));
-    // Run it for a while: every slot is rewritten in turn, serials strictly rise.
     let mut slots = [None; 4];
     let mut last = 0;
     for step in 0..40u32 {
@@ -214,9 +190,7 @@ fn the_file_ring_turns_over_oldest_first() {
     }
 }
 
-/// **The slot names are 8.3 names in the tree's root and distinct**, so the
-/// FAT32 volume takes them (its VFS names root-directory files only) and a
-/// crash loop rewrites a fixed set.
+/// 8.3 names in the tree's root: FAT32's VFS names root-directory files only, and a crash loop rewrites a fixed set.
 #[test]
 fn the_slot_names_are_8_3_and_distinct() {
     let mut seen = Vec::new();
@@ -235,9 +209,6 @@ fn the_slot_names_are_8_3_and_distinct() {
     assert_eq!(seen[15], "CRASHf.DMP");
 }
 
-/// **The report names what a reader needs to symbolize**: the signal, the
-/// image's hash, the executable run `pc` is in (its offset), the registers by
-/// name, the maps, the stack and the decisions with the kernel's own names.
 #[test]
 fn the_report_says_where_the_task_died() {
     let mut b = encoded();
@@ -276,7 +247,6 @@ fn the_report_says_where_the_task_died() {
     assert!(out.contains("image   unknown"), "{out}");
 }
 
-/// **A listing is one line per dump.**
 #[test]
 fn a_listing_line_names_task_and_signal() {
     let b = encoded();
@@ -285,7 +255,6 @@ fn a_listing_line_names_task_and_signal() {
     assert_eq!(out, "dump 0 tid 12 WHY.ELF SIGSEGV pc 0x10040 at 123456 ticks\n");
 }
 
-/// **Each ISA names its registers in the order the kernel writes them.**
 #[test]
 fn the_register_names_follow_each_isas_order() {
     assert_eq!((Isa::Riscv64.reg_name(1), Isa::Riscv64.reg_name(2), Isa::Riscv64.reg_name(10)), ("ra", "sp", "a0"));
@@ -293,4 +262,22 @@ fn the_register_names_follow_each_isas_order() {
     assert_eq!((Isa::X86_64.reg_name(0), Isa::X86_64.reg_name(15), Isa::X86_64.reg_name(18)), ("rax", "rsp", "gs_base"));
     assert_eq!(Isa::X86_64.reg_name(19), "?");
     assert_eq!(Isa::from_raw(0), None);
+}
+
+#[test]
+fn minimum_status_formats_unknown_signal() {
+    let mut dump = dump(&[], &[], &[], &[]);
+    dump.status = i32::MIN;
+    let mut bytes = vec![0; cd::MAX_BYTES];
+    let len = cd::encode(&dump, &mut bytes).unwrap();
+    let view = cd::decode(&bytes[..len]).unwrap();
+    let names = cd::Names { rule: |_| "rule", verdict: |_| "verdict" };
+
+    let mut report = String::new();
+    cd::write_report(&view, &names, &mut report).unwrap();
+    assert!(report.contains("killed  signal (status -2147483648)"));
+
+    let mut line = String::new();
+    cd::write_line(&view, &mut line).unwrap();
+    assert!(line.contains("WHY.ELF signal pc"));
 }

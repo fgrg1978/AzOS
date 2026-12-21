@@ -1,22 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `crates/core/trace/src/prof.rs` (the sampling profiler's pure core),
-//! pulled in by `#[path]`: the stack walker on synthetic frames, the sample
-//! records, the aggregation, the ELF symbolization and the two outputs.
 
-#[allow(dead_code)]
 #[path = "../../../../crates/core/trace/src/prof.rs"]
 mod prof;
 
 use prof::*;
 
-// ── A synthetic stack ───────────────────────────────────────────────────────
 
 const BASE: u64 = 0x10_0000;
 const TOP: u64 = BASE + 0x800;
 const TEXT: (u64, u64) = (0x8000_0000, 0x8010_0000);
 
-/// A stack of 256 words at `BASE`, and a reader over it.
 struct Stack {
     w: Vec<u64>,
     reads: usize,
@@ -33,8 +27,7 @@ impl Stack {
         self.reads += 1;
         (a >= BASE && a + 8 <= TOP && a % 8 == 0).then(|| self.w[((a - BASE) / 8) as usize])
     }
-    /// Lay a chain out for `l`: frame `k` at `fp(k)` saves `rets[k]` and the
-    /// next frame pointer (0 after the last). Returns the first frame pointer.
+    /// Frame `k` saves `rets[k]` and the next frame pointer, or 0 at the end.
     fn chain(&mut self, l: &Layout, rets: &[u64]) -> u64 {
         for (k, &r) in rets.iter().enumerate() {
             let fp = fp_of(k);
@@ -45,7 +38,7 @@ impl Stack {
     }
 }
 
-/// Frame `k`'s frame pointer: 16-aligned, ascending, clear of the bottom.
+/// Synthetic frames are 16-byte aligned, ascend, and leave room below the first frame.
 fn fp_of(k: usize) -> u64 {
     BASE + 0x100 + 0x40 * k as u64
 }
@@ -65,7 +58,6 @@ fn go(l: &Layout, s: &mut Stack, fp: u64, depth: usize) -> (Walk, Vec<u64>) {
 
 const ISAS: [(&str, Layout); 3] = [("riscv64", RISCV64), ("aarch64", AARCH64), ("x86_64", X86_64)];
 
-// ── The walker ──────────────────────────────────────────────────────────────
 
 #[test]
 fn return_addresses_follow_the_isa_s_instruction_alignment() {
@@ -107,12 +99,11 @@ fn depth_limit_stops_the_walk_and_says_so() {
         let (w, f) = go(&l, &mut s, fp, 3);
         assert_eq!(w, Walk { depth: 3, stop: Stop::Depth }, "{name}");
         assert_eq!(f, [PC, 0x8000_2000, 0x8000_3000], "{name}");
-        // Exactly the chain's length is not "deeper than the limit".
+        // The depth check precedes the end-of-chain check, so an exact fit still reports `Depth`.
         let (w, _) = go(&l, &mut s, fp, 5);
         assert_eq!(w, Walk { depth: 5, stop: Stop::Depth }, "{name}: the limit is checked first");
         let (w, _) = go(&l, &mut s, fp, 6);
         assert_eq!(w, Walk { depth: 5, stop: Stop::End }, "{name}");
-        // A zero-length output records nothing.
         let (w, _) = go(&l, &mut s, fp, 0);
         assert_eq!(w.depth, 0, "{name}");
     }
@@ -131,7 +122,6 @@ fn no_frame_pointer_is_just_the_pc() {
 #[test]
 fn a_loop_stops_at_the_repeat() {
     for (name, l) in ISAS {
-        // A frame whose saved frame pointer is itself.
         let mut s = Stack::new();
         let fp = s.chain(&l, &[0x8000_2000, 0x8000_3000]);
         s.put(fp.wrapping_add_signed(l.fp_off), fp);
@@ -139,7 +129,6 @@ fn a_loop_stops_at_the_repeat() {
         assert_eq!(w.stop, Stop::NotAscending, "{name}");
         assert_eq!(f, [PC, 0x8000_2000], "{name}: the frame before the repeat is kept");
 
-        // A cycle of two: frame 0 -> frame 1 -> frame 0.
         let mut s = Stack::new();
         let fp = s.chain(&l, &[0x8000_2000, 0x8000_3000, 0x8000_4000]);
         s.put(fp_of(1).wrapping_add_signed(l.fp_off), fp_of(0));
@@ -153,42 +142,36 @@ fn a_loop_stops_at_the_repeat() {
 #[test]
 fn bad_pointers_stop_the_walk_at_the_last_good_frame() {
     for (name, l) in ISAS {
-        // Misaligned from the start (8 is aligned for x86_64, so use 4).
+        // Use 4 because 8 is aligned for x86_64.
         let mut s = Stack::new();
         let fp = s.chain(&l, &[0x8000_2000]);
         let (w, f) = go(&l, &mut s, fp + 4, 8);
         assert_eq!((w.stop, f.len()), (Stop::Misaligned, 1), "{name}");
 
-        // The first frame pointer below the stack: a stale register.
         let (w, f) = go(&l, &mut s, BASE - 0x40, 8);
         assert_eq!((w.stop, f.len()), (Stop::Bounds, 1), "{name}");
 
-        // ... or above it.
         let (w, f) = go(&l, &mut s, TOP + 0x40, 8);
         assert_eq!((w.stop, f.len()), (Stop::Bounds, 1), "{name}");
 
-        // A record straddling the top (x86_64's 8-byte alignment allows it).
+        // x86_64's 8-byte alignment allows a frame record to straddle the stack top.
         if l == X86_64 {
             let (w, _) = go(&l, &mut s, TOP - 8, 8);
             assert_eq!(w.stop, Stop::Bounds, "{name}");
         }
 
-        // The second link wild: frame 0 is good, its saved pointer is not.
         let mut s = Stack::new();
         let fp = s.chain(&l, &[0x8000_2000, 0x8000_3000]);
         s.put(fp.wrapping_add_signed(l.fp_off), 0xdead_beef_0000);
         let (w, f) = go(&l, &mut s, fp, 8);
         assert_eq!((w.stop, f), (Stop::Bounds, vec![PC, 0x8000_2000]), "{name}");
 
-        // The second link below the first.
         let mut s = Stack::new();
         let fp = s.chain(&l, &[0x8000_2000, 0x8000_3000]);
         s.put(fp.wrapping_add_signed(l.fp_off), fp - 0x20);
         let (w, f) = go(&l, &mut s, fp, 8);
         assert_eq!((w.stop, f), (Stop::NotAscending, vec![PC, 0x8000_2000]), "{name}");
 
-        // A return address that is not code (the stack itself, a small
-        // integer): the frame is not believed.
         for bad in [BASE + 0x40, 0x42, u64::MAX] {
             let mut s = Stack::new();
             let fp = s.chain(&l, &[0x8000_2000, bad, 0x8000_4000]);
@@ -196,7 +179,6 @@ fn bad_pointers_stop_the_walk_at_the_last_good_frame() {
             assert_eq!((w.stop, f), (Stop::BadReturn, vec![PC, 0x8000_2000]), "{name} {bad:#x}");
         }
 
-        // A zero return address ends the chain cleanly.
         let mut s = Stack::new();
         let fp = s.chain(&l, &[0x8000_2000, 0, 0x8000_4000]);
         let (w, f) = go(&l, &mut s, fp, 8);
@@ -211,7 +193,7 @@ fn a_failed_read_is_a_read_fault_not_a_panic() {
         let fp = s.chain(&l, &[0x8000_2000, 0x8000_3000]);
         let mut n = 0;
         let mut out = [0u64; 8];
-        // The user-stack case: the second frame's page is not mapped.
+        // Model an unmapped user-stack page after the first frame.
         let w = walk(&l, PC, fp, BASE, TOP, text, |a| {
             n += 1;
             if n > 2 { None } else { s.read(a) }
@@ -238,7 +220,6 @@ fn the_walk_never_reads_outside_the_stack() {
     }
 }
 
-// ── The record format ───────────────────────────────────────────────────────
 
 fn roundtrip(depth: usize, user: bool, stop: Stop, origin: Origin) {
     let frames: Vec<u64> = (0..depth as u64).map(|i| 0xffff_ffff_8000_0000 + i * 0x1234).collect();
@@ -271,7 +252,7 @@ fn a_sample_survives_the_ring() {
 
 #[test]
 fn records_per_sample() {
-    // 16 frames: the header carries the PC, 15 more make 8 records.
+    // The header holds the PC; the other 15 frames of a 16-frame sample need eight records.
     assert_eq!(frame_records(0), 0);
     assert_eq!(frame_records(1), 0);
     assert_eq!(frame_records(2), 1);
@@ -292,8 +273,7 @@ fn every_stop_reason_fits_its_bits() {
     assert_eq!((m & 0xff, m >> 8 & 1, m >> 9), (32, 1, 7));
 }
 
-/// The origin rides in bits 12..=13 next to the stop reason, which keeps
-/// its 3 bits: a stop of 7 does not read as an origin, nor an origin as a
+/// The origin occupies bits 12..=13 without overlapping the 3-bit stop reason.
 /// stop. Canary: shift the origin by 11 and `NoStack` (7) reads as `Pmu`.
 #[test]
 fn every_origin_fits_its_bits() {
@@ -306,12 +286,26 @@ fn every_origin_fits_its_bits() {
     assert_eq!(Origin::from_bits(3), None, "the unused value");
 }
 
-/// A header whose origin is the unused value is torn, never a sample.
+/// The unused origin value makes a sample header torn.
 #[test]
 fn an_unknown_origin_is_torn() {
     let mut asm = Assembler::new();
     let a = [1, meta(1, false, Stop::End, Origin::Tick) | 3 << 12, 0x1000, 0];
     assert!(asm.feed(0, azos_abi::trace::TRACE_EV_PROF_SAMPLE, a).is_none());
+    assert_eq!((asm.torn, asm.samples), (1, 0));
+}
+
+#[test]
+fn an_unfinished_sample_is_torn_at_capture_end() {
+    let frames = [1, 2, 3, 4, 5, 6];
+    let mut recs = Vec::new();
+    encode(1, false, Origin::Tick, Walk { depth: 6, stop: Stop::End }, &frames, |ev, a| recs.push((ev, a)));
+    let mut asm = Assembler::new();
+    for &(ev, a) in &recs[..2] {
+        assert!(asm.feed(0, ev, a).is_none());
+    }
+    asm.finish();
+    asm.finish();
     assert_eq!((asm.torn, asm.samples), (1, 0));
 }
 
@@ -322,19 +316,16 @@ fn a_torn_sample_is_counted_and_never_reported() {
     encode(1, false, Origin::Tick, Walk { depth: 6, stop: Stop::End }, &frames, |ev, a| recs.push((ev, a)));
     assert_eq!(recs.len(), 4);
 
-    // The ring overwrote the head: frame records with no header.
     let mut asm = Assembler::new();
     for (ev, a) in &recs[1..] {
         assert!(asm.feed(0, *ev, *a).is_none());
     }
     assert_eq!((asm.torn, asm.samples), (3, 0));
 
-    // The tail is not written yet, and the next sample starts.
     let mut asm = Assembler::new();
     for (ev, a) in &recs[..2] {
         assert!(asm.feed(0, *ev, *a).is_none());
     }
-    // The next, complete sample is reported intact.
     let mut got = None;
     for (ev, a) in &recs {
         if let Some(s) = asm.feed(9, *ev, *a) {
@@ -345,18 +336,15 @@ fn a_torn_sample_is_counted_and_never_reported() {
     assert_eq!(got.unwrap().frames(), &frames[..]);
     assert_eq!(got.unwrap().ts, 9);
 
-    // A header that claims 0 or too many frames is not a sample.
     let mut asm = Assembler::new();
     assert!(asm.feed(0, azos_abi::trace::TRACE_EV_PROF_SAMPLE, [1, 0, 0, 0]).is_none());
     assert!(asm.feed(0, azos_abi::trace::TRACE_EV_PROF_SAMPLE, [1, 33, 0, 0]).is_none());
     assert_eq!(asm.torn, 2);
 
-    // Other classes' events are not the assembler's business.
     assert!(asm.feed(0, azos_abi::trace::TRACE_EV_SCHED_SWITCH, [1, 2, 3, 4]).is_none());
     assert_eq!(asm.torn, 2);
 }
 
-// ── Aggregation and folded output ───────────────────────────────────────────
 
 struct Buf(Vec<u8>);
 impl Sink for Buf {
@@ -388,7 +376,7 @@ fn the_table_counts_distinct_stacks() {
     assert_eq!(t.add(1, false, &[0x200, 0x100]), Some(0));
     assert_eq!(t.add(2, false, &[0x200, 0x100]), Some(1), "another task");
     assert_eq!(t.add(1, true, &[0x200, 0x100]), Some(2), "another mode");
-    // Deeper than the table keeps: the innermost frames.
+    // Aggregation truncates to the innermost frames so differing outer frames can share a bucket.
     assert_eq!(t.add(1, false, &[1, 2, 3, 4, 5]), Some(3));
     assert_eq!(t.add(1, false, &[1, 2, 3, 9]), Some(3), "same kept frames, same stack");
     assert_eq!(t.add(1, false, &[7]), None, "full");
@@ -414,13 +402,11 @@ fn folded_output_is_outermost_first_with_counts() {
     );
 }
 
-// ── The Perfetto trace ──────────────────────────────────────────────────────
 
-/// Is `s` one JSON value and nothing else? (A recursive-descent check: the
-/// export must load in a strict parser, not just look right.)
+/// The export must load as one JSON value in a strict parser.
 fn json_ok(s: &str) -> bool {
     fn ws(b: &[u8], i: &mut usize) {
-        while *i < b.len() && b[*i].is_ascii_whitespace() {
+        while matches!(b.get(*i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
             *i += 1;
         }
     }
@@ -481,15 +467,40 @@ fn json_ok(s: &str) -> bool {
                 }
             }
             Some(b'"') => string(b, i),
-            Some(c) if c.is_ascii_digit() || *c == b'-' => {
-                let st = *i;
-                while *i < b.len() && (b[*i].is_ascii_digit() || b"-.eE+".contains(&b[*i])) {
-                    *i += 1;
-                }
-                *i > st
-            }
+            Some(b'-' | b'0'..=b'9') => number(b, i),
             _ => false,
         }
+    }
+    fn digits(b: &[u8], i: &mut usize) -> bool {
+        let start = *i;
+        while b.get(*i).is_some_and(u8::is_ascii_digit) {
+            *i += 1;
+        }
+        *i != start
+    }
+    fn number(b: &[u8], i: &mut usize) -> bool {
+        if b.get(*i) == Some(&b'-') {
+            *i += 1;
+        }
+        if b.get(*i) == Some(&b'0') {
+            *i += 1;
+        } else if !digits(b, i) {
+            return false;
+        }
+        if b.get(*i) == Some(&b'.') {
+            *i += 1;
+            if !digits(b, i) {
+                return false;
+            }
+        }
+        if matches!(b.get(*i), Some(b'e' | b'E')) {
+            *i += 1;
+            if matches!(b.get(*i), Some(b'+' | b'-')) {
+                *i += 1;
+            }
+            return digits(b, i);
+        }
+        true
     }
     fn string(b: &[u8], i: &mut usize) -> bool {
         if b.get(*i) != Some(&b'"') {
@@ -502,7 +513,22 @@ fn json_ok(s: &str) -> bool {
                     *i += 1;
                     return true;
                 }
-                b'\\' => *i += 2,
+                b'\\' => {
+                    *i += 1;
+                    match b.get(*i) {
+                        Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => *i += 1,
+                        Some(b'u') => {
+                            *i += 1;
+                            for _ in 0..4 {
+                                if !b.get(*i).is_some_and(u8::is_ascii_hexdigit) {
+                                    return false;
+                                }
+                                *i += 1;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
                 c if c < 0x20 => return false,
                 _ => *i += 1,
             }
@@ -523,6 +549,10 @@ fn the_json_checker_rejects_what_a_parser_would() {
     assert!(!json_ok("{\"a\":1,}"));
     assert!(!json_ok("{\"a\":\"x\"y\"}"));
     assert!(!json_ok("[1,2"));
+    assert!(json_ok(r#"[-0,1.5e-2,"\u00aF\/"]"#));
+    for bad in ["-", "01", "1.", "1e+", r#""\q""#, r#""\u12x4""#] {
+        assert!(!json_ok(bad), "{bad}");
+    }
 }
 
 #[test]
@@ -532,7 +562,6 @@ fn the_perfetto_export_is_valid_json_with_nested_slices() {
     let a = t.add(5, false, &[0x200, 0x100]).unwrap();
     let b = t.add(6, true, &[0x100]).unwrap();
     let c = t.add(5, false, &[0x300, 0x100]).unwrap();
-    // Two CPUs, a 10 ms period.
     log.push(1_000_000_000, 0, a);
     log.push(1_000_500_000, 1, b);
     log.push(1_010_000_000, 0, c);
@@ -545,15 +574,14 @@ fn the_perfetto_export_is_valid_json_with_nested_slices() {
     let s = String::from_utf8(o.0).unwrap();
     assert!(json_ok(&s), "{s}");
     assert!(s.starts_with("{\"traceEvents\":["), "{s}");
-    // Two track names, then root + frames for each of the five samples.
     assert_eq!(s.matches("\"ph\":\"M\"").count(), 2);
     assert_eq!(s.matches("\"ph\":\"X\"").count(), (1 + 2) * 3 + (1 + 1) * 2);
     assert!(s.contains("\"name\":\"kernel tid 5\""), "{s}");
     assert!(s.contains("\"name\":\"user tid 6\""), "{s}");
     assert!(s.contains("\"name\":\"has\\\"quote\\\\\""), "{s}");
-    // A sample lasts until the CPU's next one: cpu 0's first is 10 ms.
+    // A sample ends when the next sample arrives on the same CPU.
     assert!(s.contains("\"ts\":1000000.000,\"dur\":10000.000,\"pid\":0,\"tid\":0"), "{s}");
-    // The last sample of a CPU lasts 1.5 periods at most, not forever.
+    // The last sample on each CPU spans at most 1.5 sampling periods.
     assert!(s.contains("\"ts\":1020000.000,\"dur\":15000.000"), "{s}");
 }
 
@@ -575,7 +603,6 @@ fn the_log_drops_what_does_not_fit_and_says_so() {
     assert_eq!((l.entries().len(), l.dropped), (2, 3));
 }
 
-// ── Symbolization ───────────────────────────────────────────────────────────
 
 fn demangled(s: &str) -> String {
     let mut out = [0u8; 96];
@@ -592,17 +619,14 @@ fn rust_legacy_names_are_demangled() {
         "<T as core::convert::Into<U>>::into"
     );
     assert_eq!(demangled("_ZN4main17h0123456789abcdefE"), "main");
-    // Not Rust's, or malformed: shown as it is.
     assert_eq!(demangled("trap_entry"), "trap_entry");
     assert_eq!(demangled("_ZN99xE"), "_ZN99xE");
     assert_eq!(demangled("_ZN"), "_ZN");
-    // Truncated to the buffer, never past it.
     let mut small = [0u8; 8];
     assert_eq!(demangle(b"_ZN4core3fmt5writeE", &mut small), 8);
 }
 
-/// A minimal ELF64 with a symbol table: `syms` are
-/// `(name, info, shndx, value, size)`.
+/// `syms` are `(name, info, shndx, value, size)`.
 fn elf(syms: &[(&str, u8, u16, u64, u64)], with_symtab: bool) -> Vec<u8> {
     let mut strtab = vec![0u8];
     let mut symtab = vec![0u8; 24];
@@ -723,12 +747,31 @@ fn a_bad_elf_is_an_error_not_a_panic() {
     assert_eq!(r.load(&mut Mem(elf(&[], false))), Err(ElfError::NoSymtab), "stripped");
     let full = symbols();
     assert!(matches!(r.load(&mut Mem(full[..full.len() - 100].to_vec())), Err(ElfError::Truncated)));
-    // A section header whose link is past the table.
     let mut bad = symbols();
     let shoff = u64::from_le_bytes(bad[0x28..0x30].try_into().unwrap()) as usize;
     bad[shoff + 128 + 0x28..shoff + 128 + 0x2c].copy_from_slice(&99u32.to_le_bytes());
     assert_eq!(r.load(&mut Mem(bad)), Err(ElfError::Truncated));
     assert_eq!(r.name_of(0x1000), None);
+}
+
+#[test]
+fn overflowing_elf_section_offset_is_truncated() {
+    const SHOFF: u64 = u64::MAX - 10;
+    struct File(Vec<u8>);
+    impl ReadAt for File {
+        fn read_at(&mut self, off: u64, buf: &mut [u8]) -> usize {
+            match off {
+                0 => buf.copy_from_slice(&self.0[..64]),
+                SHOFF => buf.fill(0),
+                _ => return 0,
+            }
+            64
+        }
+    }
+
+    let mut file = File(symbols());
+    file.0[0x28..0x30].copy_from_slice(&SHOFF.to_le_bytes());
+    assert_eq!(Resolver::<4, 64>::new().load(&mut file), Err(ElfError::Truncated));
 }
 
 #[test]
@@ -738,14 +781,13 @@ fn a_full_resolver_counts_what_it_refused() {
         r.add(a);
     }
     assert_eq!((r.len(), r.overflow), (2, 2));
-    // 16 bytes of pool hold "core::fmt::write" (16) once, not twice.
+    // Identical symbol names must share pool storage even at the pool's capacity.
     assert_eq!(r.load(&mut Mem(symbols())), Ok(1));
     assert_eq!(r.overflow, 3);
 }
 
 #[test]
 fn a_symbol_table_larger_than_one_read_is_walked_whole() {
-    // 300 functions of 16 bytes: ten pieces of 32.
     let names: Vec<String> = (0..300).map(|i| format!("f{i}")).collect();
     let syms: Vec<_> = names.iter().enumerate().map(|(i, n)| (n.as_str(), FUNC, 1u16, 0x1000 + 16 * i as u64, 16u64)).collect();
     // Entry 0 is the null symbol: function 30 ends the first piece, 31 starts the second.
@@ -773,11 +815,8 @@ fn kernel_and_user_addresses_use_their_own_files() {
     assert_eq!(n.name(0x1010 + 0x1000, true), None);
 }
 
-// ── The v0 mangling ─────────────────────────────────────────────────────────
 
-/// Real v0 symbols from the user programs of a riscv64 build (rustc's default
-/// mangling): closures, vtable shims, inherent and trait impls, const and
-/// type generics, backreferences, arrays, slices, tuples, references.
+/// Real rustc v0 symbols cover closures, shims, impls, generics and backreferences.
 const V0: &[&str] = &[
     "_RNvCseQAC5qhML4_8tracectl6stream",
     "_RNvMs_Cs2cHg8s7VmDA_2shNtB4_3Env3get",
@@ -811,8 +850,7 @@ const V0: &[&str] = &[
     "_RNvXs_NvNtNtNtNtCslxWhmXjnUzg_4core4iter6traits8iterator8Iterator10advance_byINtNtNtBe_5slice4iter5SplithNCNvNtCs1ZpbrR1utge_11azos_libsys4pure7cstr_at0ENtB4_13SpecAdvanceBy15spec_advance_byB1L_",
 ];
 
-/// `name` without the generic arguments (`::<…>` and `Type<…>`): what the
-/// profiler leaves out, so the reference demangler's output is comparable.
+/// Strip generic arguments so the reference demangler's output is comparable.
 fn strip_generics(s: &str) -> String {
     let b: Vec<char> = s.chars().collect();
     let mut out = String::new();
@@ -869,7 +907,6 @@ fn v0_names_read_as_rust_paths() {
     assert_eq!(name("_RNCNvCsa5nMVxiemhJ_5lxsrv9run_linuxs_0B3_", 64), "lxsrv::run_linux::{closure#1}");
     assert_eq!(name("_RINvNtCs6UbaMsLSE9O_5power6policy9signatureNtB4_6KernelEB4_", 64), "power::policy::signature");
     assert_eq!(name("_RNvCs1ZpbrR1utge_11azos_libsys11CONSOLE_CAP.0", 64), "azos_libsys::CONSOLE_CAP.0", "a suffix is kept");
-    // The legacy scheme still works beside it.
     assert_eq!(name("_ZN4core3fmt5write17h0123456789abcdefE", 64), "core::fmt::write");
 }
 
@@ -880,9 +917,7 @@ fn nesting_up_to_the_limit_parses() {
 }
 
 #[test]
-fn a_malformed_v0_name_is_shown_raw_and_never_overruns() {
-    // A backreference to itself, or forward; a nesting far past the limit;
-    // numbers that overflow; an identifier longer than the symbol.
+fn malformed_v0_name_shown_safely() {
     // Well formed, and nested far past what a real name is: refused, not recursed into.
     let deep = format!("_R{}C1a{}", "Nv".repeat(500), "1b".repeat(500));
     let long = format!("_RNvCs_{}a", "9".repeat(40));
@@ -896,7 +931,7 @@ fn a_malformed_v0_name_is_shown_raw_and_never_overruns() {
 }
 
 #[test]
-fn every_truncation_and_corruption_of_a_real_name_is_survivable() {
+fn truncated_corrupt_names_are_survivable() {
     for sym in V0 {
         let b = sym.as_bytes();
         for cut in 0..b.len() {

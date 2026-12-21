@@ -758,6 +758,9 @@ mod unmap_and_free {
         fn unmap(&self, _bus: DmaAddr, _len: usize) -> Result<(), DmaError> {
             self.0
         }
+        fn settle(&self) -> Result<(), DmaError> {
+            Ok(())
+        }
         fn coherent(&self) -> bool {
             true
         }
@@ -847,6 +850,9 @@ mod owned {
         }
         fn unmap(&self, bus: DmaAddr, len: usize) -> Result<(), DmaError> {
             self.0.lock().unwrap().unmap(bus, len)
+        }
+        fn settle(&self) -> Result<(), DmaError> {
+            self.0.lock().unwrap().settle()
         }
         fn coherent(&self) -> bool {
             true

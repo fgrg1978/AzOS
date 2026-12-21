@@ -10,7 +10,8 @@
 
 use crate::domain::{self, Door, PledgeError};
 use crate::fakes::*;
-use crate::trap::frame::{EntryKind, Frame};
+use azos_arch_api::Frame;
+use azos_syscall_api::services::EntryKind;
 use crate::trap::syscall;
 use azos_abi::error::Status;
 use azos_abi::invoke::*;

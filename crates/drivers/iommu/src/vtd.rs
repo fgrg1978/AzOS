@@ -1,22 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Intel VT-d (spec rev 4.x, legacy mode; QEMU `-device intel-iommu`).
-//! A root entry per bus points at a context entry per devfn, which names the
-//! second-level table or marks pass-through. Invalidates and faults are
-//! polled registers; the fault-event interrupt stays masked.
-//!
-//! Caching mode (`CAP.CM`, QEMU `caching-mode=on`) may cache not-present
-//! entries, so every new mapping is invalidated, not only a replaced one.
-//!
-//! Root: `P` bit 0, `CTP` 63:12. Context low: `P` 0, `FPD` 1, `TT` 3:2
-//! (0 translate, 2 pass-through), `SLPTPTR` 63:12. High: `AW` 2:0
-//! (1 = 39-bit, 2 = 48-bit), `DID` 23:8.
+//! Intel VT-d (spec rev 4.x, legacy mode; QEMU `-device intel-iommu`). Faults are polled registers; the fault-event interrupt stays masked.
+//! Caching mode (`CAP.CM`, QEMU `caching-mode=on`) may cache not-present entries, so every new mapping is invalidated, not only a replaced one.
+//! Root: `P` bit 0, `CTP` 63:12. Context low: `P` 0, `FPD` 1, `TT` 3:2 (0 translate, 2 pass-through), `SLPTPTR` 63:12. High: `AW` 2:0 (1 = 39-bit, 2 = 48-bit), `DID` 23:8.
 
 use core::sync::atomic::{fence, Ordering};
 
 use crate::pgtable::{PtFormat, PtKind};
+use crate::vtd_ir as ir;
 use crate::{
-    rd64, wait_for, wr64, DmaFault, DomainMode, FaultKind, Flavour, IommuError, IommuUnit, TableMem, Tags, POLL,
+    rd64, wait_for, wr64, DmaFault, DomainMode, FaultKind, Flavour, IntrMsi, IommuError, IommuUnit, TableMem, Tags, POLL,
 };
 use azos_drvkit::Mmio;
 
@@ -165,6 +158,25 @@ const DID_BYPASS: u16 = 1;
 /// First domain id of a translating device. 0 is reserved in caching mode; 1 is [`DID_BYPASS`].
 const DID_FIRST: u16 = 2;
 
+/// The invalidation queue every cache flush goes through once it is on: one page of 128-bit descriptors, each followed by a wait
+/// descriptor whose status write says the unit got there.
+struct Queue {
+    base: u64,
+    tail: usize,
+    status: u64,
+    seq: u32,
+}
+
+const QUEUE_ENTRIES: usize = 4096 / ir::ENTRY_BYTES;
+
+struct IrTable {
+    pa: u64,
+    entries: usize,
+    x2apic: bool,
+    /// One bit per entry in use.
+    used: [u64; 4],
+}
+
 pub struct Vtd<M: Mmio> {
     mmio: M,
     mem: &'static dyn TableMem,
@@ -175,6 +187,8 @@ pub struct Vtd<M: Mmio> {
     root: u64,
     gcmd: u32,
     tags: Tags,
+    queue: Option<Queue>,
+    ir: Option<IrTable>,
 }
 
 impl<M: Mmio> Vtd<M> {
@@ -212,6 +226,8 @@ impl<M: Mmio> Vtd<M> {
             root,
             gcmd: 0,
             tags: Tags::new(DID_FIRST, slots),
+            queue: None,
+            ir: None,
         };
         unit.write_buffer_flush()?;
         // Root table pointer, legacy mode (TTM = 0).
@@ -244,7 +260,12 @@ impl<M: Mmio> Vtd<M> {
         Ok(())
     }
 
+    /// Global context-cache then IOTLB invalidation; once queued invalidation is on the register interface must not be used.
     fn invalidate_all(&mut self) -> Result<(), IommuError> {
+        if self.queue.is_some() {
+            self.submit(ir::context_global())?;
+            return self.submit(ir::iotlb_global());
+        }
         self.mmio.write64(REG_CCMD, CCMD_ICC | CCMD_GLOBAL);
         if !wait_for(POLL, || self.mmio.read64(REG_CCMD) & CCMD_ICC == 0) {
             return Err(IommuError::Timeout("vt-d: context-cache invalidation"));
@@ -255,6 +276,109 @@ impl<M: Mmio> Vtd<M> {
             return Err(IommuError::Timeout("vt-d: IOTLB invalidation"));
         }
         Ok(())
+    }
+
+    /// Queued invalidation on: a 4 KiB queue and a status word the wait descriptors write.
+    fn enable_queue(&mut self) -> Result<(), IommuError> {
+        if self.queue.is_some() {
+            return Ok(());
+        }
+        if self.ecap & ir::ECAP_QI == 0 {
+            return Err(IommuError::Unsupported("vt-d: no queued invalidation"));
+        }
+        let base = self.mem.alloc_page().ok_or(IommuError::NoMemory)?;
+        let status = self.mem.alloc_page().ok_or(IommuError::NoMemory)?;
+        self.mem.clean(base, 4096);
+        self.mem.clean(status, 4096);
+        self.mmio.write64(ir::REG_IQA, ir::iqa(base, 0));
+        self.mmio.write64(ir::REG_IQT, 0);
+        self.gcmd |= ir::GCMD_QIE;
+        self.command(0, ir::GSTS_QIES)?;
+        self.queue = Some(Queue { base, tail: 0, status, seq: 0 });
+        Ok(())
+    }
+
+    /// Queue `desc` and wait until the unit has executed it.
+    fn submit(&mut self, desc: [u64; 2]) -> Result<(), IommuError> {
+        let mem = self.mem;
+        let q = self.queue.as_mut().ok_or(IommuError::Unsupported("vt-d: queued invalidation is off"))?;
+        q.seq = q.seq.wrapping_add(1);
+        let wait = ir::wait_descriptor(q.seq, q.status);
+        for (i, d) in [desc, wait].into_iter().enumerate() {
+            let at = ((q.tail + i) % QUEUE_ENTRIES) * 2;
+            wr64(mem, q.base, at + 1, d[1]);
+            wr64(mem, q.base, at, d[0]);
+        }
+        mem.clean(q.base, 4096);
+        q.tail = (q.tail + 2) % QUEUE_ENTRIES;
+        let (tail, status, seq) = (q.tail, q.status, q.seq);
+        self.mmio.write64(ir::REG_IQT, (tail * ir::ENTRY_BYTES) as u64);
+        let done = wait_for(POLL, || {
+            mem.invalidate(status, 8);
+            rd64(mem, status, 0) as u32 == seq
+        });
+        if done { Ok(()) } else { Err(IommuError::Timeout("vt-d: invalidation queue")) }
+    }
+
+    /// Interrupt remapping on with `2^log2_entries` entries (at most 256, what `intr_route` hands out), every one not present;
+    /// compatibility-format interrupts still pass until [`Vtd::seal_intr_remap`].
+    /// `x2apic` selects extended interrupt mode (32-bit destinations).
+    pub fn enable_intr_remap(&mut self, log2_entries: u8, x2apic: bool) -> Result<(), IommuError> {
+        if self.ecap & ir::ECAP_IR == 0 {
+            return Err(IommuError::Unsupported("vt-d: no interrupt remapping"));
+        }
+        if x2apic && self.ecap & ir::ECAP_EIM == 0 {
+            return Err(IommuError::Unsupported("vt-d: no extended interrupt mode"));
+        }
+        if self.ir.is_some() || !(1..=ir::MAX_LOG2_ENTRIES).contains(&log2_entries) {
+            return Err(IommuError::Unsupported("vt-d: interrupt remapping table size"));
+        }
+        self.enable_queue()?;
+        let entries = 1usize << log2_entries;
+        let pa = self.mem.alloc_aligned(entries * ir::ENTRY_BYTES, 4096).ok_or(IommuError::NoMemory)?;
+        self.mem.clean(pa, entries * ir::ENTRY_BYTES);
+        self.mmio.write64(ir::REG_IRTA, ir::irta(pa, log2_entries, x2apic));
+        self.command(ir::GCMD_SIRTP, ir::GSTS_IRTPS)?;
+        self.submit(ir::iec_global())?;
+        self.gcmd |= ir::GCMD_IRE | ir::GCMD_CFI;
+        self.command(0, ir::GSTS_IRES | ir::GSTS_CFIS)?;
+        self.ir = Some(IrTable { pa, entries, x2apic, used: [0; 4] });
+        Ok(())
+    }
+
+    /// Refuse compatibility-format interrupts: from here every one that reaches the CPU went through an entry.
+    pub fn seal_intr_remap(&mut self) -> Result<(), IommuError> {
+        if self.ir.is_none() {
+            return Err(IommuError::Unsupported("vt-d: interrupt remapping is off"));
+        }
+        self.gcmd &= !ir::GCMD_CFI;
+        self.mmio.write32(REG_GCMD, self.gcmd);
+        if !wait_for(POLL, || self.mmio.read32(REG_GSTS) & ir::GSTS_CFIS == 0) {
+            return Err(IommuError::Timeout("vt-d: compatibility-format interrupts still pass"));
+        }
+        Ok(())
+    }
+
+    /// How many entries the interrupt remapping table has (0: off).
+    pub fn intr_remap_entries(&self) -> usize {
+        self.ir.as_ref().map_or(0, |t| t.entries)
+    }
+
+    /// Install `e` (`vtd_ir::irte`) at `index`, or take the entry away with `[0, 0]`, and flush the entry from the unit's cache. An
+    /// entry in use is not present for a moment while it is rewritten.
+    pub fn set_irte(&mut self, index: usize, e: [u64; 2]) -> Result<(), IommuError> {
+        let t = self.ir.as_ref().ok_or(IommuError::Unsupported("vt-d: interrupt remapping is off"))?;
+        if index >= t.entries {
+            return Err(IommuError::DeviceOutOfRange);
+        }
+        let (pa, at) = (t.pa, index * 2);
+        let slot = pa + (index * ir::ENTRY_BYTES) as u64;
+        wr64(self.mem, pa, at, 0);
+        self.mem.clean(slot, ir::ENTRY_BYTES);
+        wr64(self.mem, pa, at + 1, e[1]);
+        wr64(self.mem, pa, at, e[0]);
+        self.mem.clean(slot, ir::ENTRY_BYTES);
+        self.submit(ir::iec_selective(index as u16, 0))
     }
 
     fn context_slot(&mut self, dev: u32) -> Result<u64, IommuError> {
@@ -314,6 +438,38 @@ impl<M: Mmio + Send> IommuUnit for Vtd<M> {
 
     fn flush(&mut self, _dev: u32) -> Result<(), IommuError> {
         self.invalidate_all()
+    }
+
+    fn intr_remap_enable(&mut self, x2apic: bool) -> Result<(), IommuError> {
+        self.enable_intr_remap(8, x2apic)
+    }
+
+    fn intr_remap_seal(&mut self) -> Result<(), IommuError> {
+        self.seal_intr_remap()
+    }
+
+    fn intr_route(&mut self, rid: u32, vector: u8, dest: u32) -> Result<IntrMsi, IommuError> {
+        let t = self.ir.as_mut().ok_or(IommuError::Unsupported("vt-d: interrupt remapping is off"))?;
+        let index = (0..t.entries).find(|&i| t.used[i / 64] >> (i % 64) & 1 == 0).ok_or(IommuError::Unsupported("vt-d: out of interrupt entries"))?;
+        let d = ir::Delivery { vector, dest, mode: 0, logical: false, level: false };
+        let e = ir::irte(d, rid as u16, t.x2apic);
+        t.used[index / 64] |= 1 << (index % 64);
+        if let Err(err) = self.set_irte(index, e) {
+            if let Some(t) = self.ir.as_mut() {
+                t.used[index / 64] &= !(1 << (index % 64));
+            }
+            return Err(err);
+        }
+        Ok(IntrMsi { address: ir::msi_address(index as u16), data: ir::msi_data(0) })
+    }
+
+    fn intr_unroute(&mut self, _rid: u32, msi: IntrMsi) -> Result<(), IommuError> {
+        let index = ir::msi_index(msi.address);
+        self.set_irte(index as usize, [0, 0])?;
+        if let Some(t) = self.ir.as_mut() {
+            t.used[index as usize / 64] &= !(1 << (index % 64));
+        }
+        Ok(())
     }
 
     fn poll_faults(&mut self, sink: &mut dyn FnMut(DmaFault)) -> usize {

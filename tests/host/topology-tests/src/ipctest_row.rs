@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+//! The QEMU gate's `IPCTEST.ELF` row (feature `ipc-endpoint-canary`). The probe forks about ten live
+//! children, and a fork child counts against its row, so the row declares them.
+
+#[cfg(feature = "ipc-endpoint-canary")]
+use crate::row_gate;
+use azos_topology::{default_minimal, MaybeStr};
+#[cfg(feature = "ipc-endpoint-canary")]
+use azos_topology::TaskSpec;
+
+const IPCTEST: &[u8] = b"IPCTEST.ELF";
+const ON: bool = cfg!(feature = "ipc-endpoint-canary") && azos_limits::USERSPACE_IPCTEST && !cfg!(feature = "vsbench-row");
+/// The heartbeat and eight phase-A clients, with two slots for overlapping teardown.
+const LIVE_CHILDREN: u16 = 11;
+/// The probe's pages at exec, at 4 KiB frames, and the frames any image takes
+/// whatever the base page (text, data, stack, three table levels, slack).
+#[cfg(feature = "ipc-endpoint-canary")]
+const PROBE_EXEC_PAGES: u64 = 21;
+#[cfg(feature = "ipc-endpoint-canary")]
+const IMAGE_MIN_FRAMES: u64 = 8;
+
+/// **The row runs as `autorun` does, holds nothing, and declares its children.**
+#[test]
+fn ipctest_row_declares_fork_children() {
+    let topo = default_minimal();
+    let row = topo.find_task(&MaybeStr::from_bytes(IPCTEST));
+    if !ON {
+        assert!(row.is_none(), "IPCTEST.ELF has a row with the probe disabled");
+        return;
+    }
+    let row = row.expect("ipc-endpoint-canary: no IPCTEST.ELF row");
+    let autorun = topo.find_task(&MaybeStr::from_bytes(b"autorun")).unwrap();
+    assert_eq!((row.class_name, row.priority), (autorun.class_name, autorun.priority));
+    assert!(topo.caps_of(row).is_empty(), "IPCTEST.ELF's caps come from the autorun row");
+    assert!(row.instance_count() > LIVE_CHILDREN, "{} instances", row.instance_count());
+    assert!(!row.start);
+}
+
+/// Free pages at memory admission, the one input only a boot measures: the
+/// lowest the gate's 128 MiB QEMU boots printed (`[TOPO] Memory admission:`)
+/// at this build's base page.
+#[cfg(feature = "ipc-endpoint-canary")]
+const fn qemu_free_pages() -> u64 {
+    match azos_limits::PAGE_SHIFT {
+        14 => 29_308,
+        16 => 28_800,
+        _ => 28_985,
+    }
+}
+
+/// **Each instance's budget holds the probe**: its image and phase C's
+/// window, in frames of this build's base page.
+#[cfg(feature = "ipc-endpoint-canary")]
+#[test]
+fn ipctests_budget_holds_its_window() {
+    if !ON {
+        return;
+    }
+    let topo = default_minimal();
+    let row = topo.find_task(&MaybeStr::from_bytes(IPCTEST)).unwrap();
+    let frame = 1u64 << azos_limits::PAGE_SHIFT;
+    let quota = azos_topology::frames_for(row.mem_pages as u64, frame);
+    let window = (crate::ipctest_window::WINDOW_REGION_BYTES as u64).div_ceil(frame);
+    let image = azos_topology::frames_for(PROBE_EXEC_PAGES, frame).max(IMAGE_MIN_FRAMES);
+    assert!(quota >= window + image, "{quota} frames for a {window}-frame window and a {image}-frame image");
+}
+
+/// **The QEMU topology with the row is still admitted**, with the kernel's
+/// reserve and fork predicate (the shipped seccomp profiles) at this base page.
+#[cfg(feature = "ipc-endpoint-canary")]
+#[test]
+fn qemu_topology_with_ipctest_admitted() {
+    use crate::seccomp::{profile_can_fork, profile_named};
+    use azos_topology::boot_admission::{kernel_reserve_pages, may_fork};
+    if !ON {
+        return;
+    }
+    let topo = default_minimal();
+    let forks = |t: &TaskSpec<'_>| may_fork(t, |n| profile_named(n).map(profile_can_fork));
+    let r = topo
+        .memory_admission(qemu_free_pages(), kernel_reserve_pages(), azos_topology::RING3_DEFAULT_PAGES, &forks)
+        .expect("the QEMU topology is refused with the IPCTEST.ELF row");
+    let row = topo.find_task(&MaybeStr::from_bytes(IPCTEST)).unwrap();
+    let ipctest = row.instance_count() as u64 * row.mem_pages as u64;
+    assert!(r.cow_pages >= ipctest, "IPCTEST.ELF's instances are counted as forking");
+    assert!(r.ceiling_pages >= ipctest);
+}
+
+/// The parent and its fork children share the instance limit of the resolved autorun image.
+#[cfg(feature = "ipc-endpoint-canary")]
+#[test]
+fn fork_gate_admits_ipctest_children() {
+    if !ON {
+        return;
+    }
+    let topo = default_minimal();
+    let mem = topo.row_mem(IPCTEST, Some(azos_topology::AUTORUN_ROW), azos_topology::RING3_DEFAULT_PAGES).unwrap();
+    assert_eq!(mem.row, IPCTEST);
+    let cap = mem.instances;
+    let gate_row = mem.index + 1;
+    assert!(row_gate::row_claim(gate_row, cap), "the parent's own instance");
+    assert_eq!(row_gate::row_cap(gate_row), cap);
+    let mut forked = 0u16;
+    while row_gate::row_claim_for_fork(gate_row) {
+        forked += 1;
+        assert!(forked < cap, "the gate took more children than the row declares");
+    }
+    assert!(forked >= LIVE_CHILDREN, "only {forked} fork children fit");
+    assert_eq!(forked, cap - 1, "the gate refused before the row's count");
+    for _ in 0..=forked {
+        row_gate::row_release(gate_row);
+    }
+    assert_eq!(row_gate::row_live(gate_row), 0);
+}

@@ -1,17 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for `Class::Irreversible` (Kconfig `EFFECT_IRREVERSIBLE_DURABLE`,
-//! feature `effect-irreversible-durable`): an unlink, a cut below a file's
-//! size and the OTA slot switch have their record on the medium before the op
-//! runs, on every envelope row. The medium has a volatile write cache and a
-//! power cut loses it (`medium`), so "durable" here is what `medium::durable()`
-//! holds.
-//!
-//! The option ON is `--features effect-irreversible-durable`; the OFF tests
-//! run in the default build and pin today's behaviour (a reversible effect,
-//! unrecorded on a `full` row).
-//!
-//! **Canaries** (each turns its test red):
+//! "Durable" is what `medium::durable()` holds. The medium's write cache is volatile and a power cut loses it.
+//! The OFF tests run in the default build and pin today's behaviour (a reversible effect, unrecorded on a `full` row).
 //! `irreversible-no-wait-canary`: the record is queued, not waited for.
 //! `irreversible-full-row-canary`: a `full` row skips the record.
 //! `irreversible-ignores-failure-canary`: the op runs though the record is not durable.
@@ -40,7 +30,6 @@ fn issue(e: &Effect, op: impl FnOnce()) -> Result<(), effect_gate::Refusal> {
     effect_gate::issue(e, &Timing::NONE, || (op(), true))
 }
 
-/// Effect records in the bytes that reached the medium proper.
 fn durable_effects() -> Vec<Effect> {
     let mut out = Vec::new();
     for f in medium::durable() {
@@ -54,7 +43,6 @@ fn durable_effects() -> Vec<Effect> {
     out
 }
 
-/// The class byte of an irreversible effect's record reads back.
 #[test]
 fn an_irreversible_record_reads_back_with_its_class() {
     let e = Effect { kind: KIND_OTA_APPLY, class: Class::Irreversible, subject: 2, tid: 5, a0: 1, a1: 0 };
@@ -64,8 +52,7 @@ fn an_irreversible_record_reads_back_with_its_class() {
     assert_eq!(Effect::from_payload(&p), None, "a class this build does not know");
 }
 
-/// A reversible record is still in RAM when its op runs, with the option on or
-/// off: the window `Documentation/effects.md` D1 names for the other classes.
+/// The window `Documentation/effects.md` D1 names for the other classes.
 #[test]
 fn a_reversible_record_is_in_ram_when_its_op_runs() {
     let _g = fresh();
@@ -76,10 +63,7 @@ fn a_reversible_record_is_in_ram_when_its_op_runs() {
     assert_eq!(logger_ring_len(), 1);
 }
 
-/// The boot reads the pstore region into `/fat/CRASH.LOG` only after the
-/// flight recorder starts: a rotation of the log is an irreversible effect,
-/// which is refused while there is no recorder, and the crash record would
-/// stay in RAM.
+/// A log rotation is irreversible and refused with no recorder, so the crash record would stay in RAM.
 #[test]
 fn pstore_recovery_follows_the_recorder() {
     let src = include_str!("../../../../kernel/src/boot/devices.rs");
@@ -101,7 +85,6 @@ mod on {
         3
     }
 
-    /// Which effects are irreversible: every delete op and the OTA switch.
     #[test]
     fn every_delete_op_and_the_ota_switch_are_irreversible_and_nothing_else_is() {
         assert_eq!(class_of(KIND_STORAGE_DELETE, DeleteOp::Unlink as u16), Class::Irreversible);
@@ -113,8 +96,6 @@ mod on {
         assert_eq!(class_of(KIND_NET_EGRESS, 0), Class::Reversible);
     }
 
-    /// On a `full` row (no probe: nothing holds the Domain) the record is on
-    /// the medium when the op runs, and the queue holds nothing.
     /// Canary `irreversible-no-wait-canary` (queued, not waited for) and
     /// `irreversible-full-row-canary` (not recorded at all): red.
     #[test]
@@ -128,8 +109,6 @@ mod on {
         assert_eq!(logger_ring_len(), 0);
     }
 
-    /// The cut model: a power cut at any step, then the medium after the cut.
-    /// Whenever the op ran, the record survived.
     /// Canary `irreversible-no-wait-canary`: the op ran, the record died in RAM.
     #[test]
     fn a_power_cut_after_the_op_keeps_an_irreversible_record() {
@@ -163,8 +142,6 @@ mod on {
         assert!(ran_cut > 0 && ran_whole > 0, "the model must cut after the op and also run whole");
     }
 
-    /// An effect whose record cannot be made durable does not run and is
-    /// refused with a receipt: a failing fsync, and a caller that may not block.
     /// Canary `irreversible-ignores-failure-canary`: the op runs anyway.
     #[test]
     fn an_irreversible_op_does_not_run_when_its_record_cannot_be_made_durable() {
@@ -185,9 +162,7 @@ mod on {
         assert!(!ran.get());
     }
 
-    /// A rename over a file and a snapshot drop are held to the same rule as an
-    /// unlink: a caller that may not block gets `NotDurable`, and the op does
-    /// not run. Canary `irreversible-ignores-failure-canary`: the op runs anyway.
+    /// Canary `irreversible-ignores-failure-canary`: the op runs anyway.
     #[test]
     fn a_replace_and_a_snapshot_drop_do_not_run_when_their_record_cannot_be_made_durable() {
         let _g = fresh();
@@ -210,9 +185,6 @@ mod on {
         }
     }
 
-    /// A queue at its limit is drained by the caller, so a dev image's unlink
-    /// is not refused for a full recorder; when the medium fails the drain
-    /// makes room but the record is not durable, and the op does not run.
     #[test]
     fn a_full_queue_is_drained_by_an_irreversible_caller_before_it_is_refused() {
         let _g = fresh();
@@ -236,8 +208,7 @@ mod on {
         assert!(!ran.get());
     }
 
-    /// An envelope row that forbids the effect refuses it before anything is
-    /// recorded: durability does not widen what a Domain may do.
+    /// Durability does not widen what a Domain may do.
     #[test]
     fn a_contained_row_refuses_an_irreversible_effect_with_no_record() {
         let _g = fresh();
@@ -251,9 +222,7 @@ mod on {
         assert!(durable_effects().is_empty());
     }
 
-    /// With no recorder (no medium opened) an unlink is refused with a receipt
-    /// and does not run, the dry run says the same, and a reversible effect
-    /// still runs. Canary `irreversible-inactive-canary`: red.
+    /// Canary `irreversible-inactive-canary`: red.
     #[test]
     fn no_recorder_refuses_an_unlink() {
         let _g = fresh();
@@ -269,7 +238,6 @@ mod on {
         assert!(ran.get());
     }
 
-    /// The dry run reports route 4 (durable) and changes nothing.
     #[test]
     fn a_dry_run_names_the_durable_route() {
         let _g = fresh();
@@ -284,7 +252,6 @@ mod on {
 mod off {
     use super::*;
 
-    /// Option off: no effect is irreversible, so the effects keep today's class.
     /// Canary `irreversible-off-canary`: red.
     #[test]
     fn with_the_option_off_nothing_is_irreversible() {
@@ -299,7 +266,6 @@ mod off {
         }
     }
 
-    /// Option off, no recorder: an unlink still runs, unrecorded.
     /// Canary `irreversible-off-canary`: red.
     #[test]
     fn no_recorder_still_runs_unlinks() {
@@ -311,8 +277,7 @@ mod off {
         assert!(ran.get());
     }
 
-    /// Option off, a `full` row: the unlink is not recorded (a full queue
-    /// cannot refuse it); under a restricting row it is queued, not flushed.
+    /// A full queue cannot refuse it. A restricting row queues the effect and does not flush.
     #[test]
     fn with_the_option_off_an_unlink_on_a_full_row_leaves_no_record() {
         let _g = fresh();
@@ -332,8 +297,7 @@ mod off {
     }
 }
 
-/// An op's declared effect class is the gate's class plus one, so the IDL's 0
-/// is an op that declares none.
+/// The IDL's 0 is an op that declares no class, so a declared class is the gate's class plus one.
 #[test]
 fn idl_effect_class_plus_one() {
     assert_eq!(azos_idl::EFFECT_SAFE, Class::Safe as u8 + 1);

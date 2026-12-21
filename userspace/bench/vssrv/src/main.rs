@@ -1,24 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `endpoint.bench` server — the `ipc-roundtrip` peer.
-//!
-//! This image exists because the lane's peer used to
-//! be a `fork()`ed child of `vsbench`, and a forked child can never be
-//! addressed by capability: it inherits no capability table
-//! (`sched::process::sys_fork_impl` touches none), and an endpoint's owner is
-//! fixed when the capability is SEEDED, by image name. Retiring
-//! `SYS_IPC_FAST_CALL` therefore required the peer to become an image.
-//!
-//! **The loop itself is not written here.** It is
-//! `userspace/bench/vsbench/src/serve.rs`, pulled in below, so the client and the
-//! server cannot drift into measuring different protocols — which has already
-//! happened to this lane once.
-//!
-//! The bound is the client's own `N_IPC_TOTAL`. It is a backstop: the client
-//! ends with an `IPC_SENTINEL` request, and that is what normally stops this.
+//! `endpoint.bench` server for `ipc-roundtrip`. A fork inherits no capability table, so the peer is its own image. `BOUND` is a backstop; `IPC_SENTINEL` stops the loop.
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 use azos_libsys as sys;
 
@@ -27,9 +16,7 @@ mod ipc_proto;
 #[path = "../../vsbench/src/serve.rs"]
 mod serve;
 
-/// Matches `bench_core::N_IPC_TOTAL`. Not shared through `#[path]` because
-/// pulling `bench_core` here would drag the whole harness in; it is a
-/// backstop, and the sentinel is the real terminator.
+/// Backstop matching `bench_core::N_IPC_TOTAL`. Not shared by `#[path]`: that would pull the harness in. The sentinel is the real stop.
 const BOUND: u64 = u64::MAX;
 
 #[no_mangle]

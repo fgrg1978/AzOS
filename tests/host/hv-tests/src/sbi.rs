@@ -1,15 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The SBI a riscv64 guest calls (`ext/hv/sbi.rs`), against a fake VM of
-//! vCPUs: every call of every extension, the argument checks the
-//! specification asks for, the answer in the guest's registers, what the
-//! fence primitive asks of a hart (a hart that records), and the vCPU loop
-//! routing the outcomes and holding the guest back until its fences are done.
-//!
-//! WHY. The SBI is the first thing a guest kernel runs into: a wrong error
-//! code, a hart mask off by one or a timer that is not cleared is a guest
-//! that hangs in early boot with nothing to say why, and no guest runs here
-//! before the S6 boot (QEMU `h=true`).
+//! A wrong SBI error, a hart mask off by one, or a timer left pending hangs a guest in early boot.
 
 use crate::fakes::FakeHv;
 use crate::glue::rv::{
@@ -25,8 +16,6 @@ use azos_hv::run::{self, PostError, RunHost, RunView, Stop};
 use azos_hv::trapwire::{Completion, Trap};
 use std::collections::VecDeque;
 use std::sync::Mutex;
-
-// ── the fake VM ─────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Call {
@@ -82,7 +71,6 @@ fn call(eid: u64, fid: u64, args: &[u64]) -> SbiCall {
     SbiCall { eid, fid, args: a }
 }
 
-/// Serve `c` made by vCPU `caller`; the answer and its effect.
 fn go(vm: &mut Vm, caller: usize, c: SbiCall) -> (SbiRet, Effect) {
     let h = sbi::handle(&c, caller, vm);
     (h.ret, h.effect)
@@ -96,8 +84,6 @@ fn bad(error: i64) -> SbiRet {
     SbiRet { error, value: 0 }
 }
 
-// ── BASE ────────────────────────────────────────────────────────────────
-
 #[test]
 fn base_answers_version_identity_and_probes() {
     let mut vm = Vm::new(1);
@@ -109,9 +95,7 @@ fn base_answers_version_identity_and_probes() {
         assert_eq!(base(&mut vm, f, 0), ok(0), "fid {f}");
     }
     assert_eq!(base(&mut vm, 7, 0), bad(err::NOT_SUPPORTED));
-    // Exactly the six it serves are there; the legacy calls, the console
-    // extension (DBCN: a guest's console is a device) and a made-up extension
-    // are not.
+    // The six served extensions probe as present. Legacy calls, DBCN (a guest console is a device) and unknown extensions do not.
     for e in [eid::BASE, eid::TIME, eid::IPI, eid::RFENCE, eid::HSM, eid::SRST] {
         assert_eq!(base(&mut vm, fid::BASE_PROBE, e), ok(1), "probe {e:#x}");
     }
@@ -144,8 +128,6 @@ fn what_is_not_served_is_not_supported_and_touches_nothing() {
     assert!(vm.calls.is_empty());
 }
 
-// ── TIME ────────────────────────────────────────────────────────────────
-
 #[test]
 fn set_timer_arms_the_monitors_timer_for_the_caller_on_the_timer_line() {
     let mut vm = Vm::new(2);
@@ -165,8 +147,6 @@ fn the_timer_and_software_lines_are_the_hvip_bits() {
     assert_eq!(sbi::LINE_TIMER, 6);
 }
 
-// ── IPI ─────────────────────────────────────────────────────────────────
-
 fn irqs(vm: &Vm) -> Vec<usize> {
     vm.calls
         .iter()
@@ -183,7 +163,7 @@ fn irqs(vm: &Vm) -> Vec<usize> {
 #[test]
 fn send_ipi_raises_the_software_line_on_each_named_vcpu() {
     let mut vm = Vm::new(4);
-    // Harts 1 and 3 from base 0; harts 2 and 3 from base 2 with bits 0, 1.
+    // Harts 1 and 3 from base 0. Harts 2 and 3 from base 2 with bits 0 and 1.
     assert_eq!(go(&mut vm, 0, call(eid::IPI, fid::IPI_SEND, &[0b1010, 0])).0, ok(0));
     assert_eq!(irqs(&vm), vec![1, 3]);
     vm.calls.clear();
@@ -227,8 +207,6 @@ fn hart_masks() {
     assert_eq!(sbi::targets(0, 99, 2), Some(0), "an empty mask names nobody");
     assert_eq!(sbi::targets(1, 99, 2), None);
 }
-
-// ── RFENCE ──────────────────────────────────────────────────────────────
 
 fn fences(vm: &Vm) -> Vec<(usize, RemoteFence)> {
     vm.calls
@@ -320,23 +298,19 @@ use sbi::vvma_plan;
 
 #[test]
 fn hfence_vvma_is_encoded_like_the_assembler_does() {
-    // `hfence.vvma x0, x0`, `hfence.vvma a0, a1` and `hfence.vvma x0, a1`
-    // (funct7 0010001, opcode SYSTEM), against the encodings of the
-    // privileged specification.
+    // `hfence.vvma x0, x0`, `hfence.vvma a0, a1` and `hfence.vvma x0, a1` (funct7 0010001, opcode SYSTEM), privileged-spec encodings.
     assert_eq!(sbi::hfence_vvma_word(0, 0), 0x2200_0073);
     assert_eq!(sbi::hfence_vvma_word(10, 11), 0x22B5_0073);
     assert_eq!(sbi::hfence_vvma_word(0, 11), 0x22B0_0073);
     assert_eq!(rv::gstage::HFENCE_VVMA, 0x2200_0073);
 }
 
-// ── HSM ─────────────────────────────────────────────────────────────────
-
 #[test]
 fn hart_start_runs_a_stopped_vcpu_at_the_address_with_the_opaque_word() {
     let mut vm = Vm::new(3);
     assert_eq!(go(&mut vm, 0, call(eid::HSM, fid::HSM_START, &[2, 0x8020_0000, 0xDEAD])), (ok(0), Effect::None));
     assert_eq!(vm.calls, vec![Call::Start { vcpu: 2, pc: 0x8020_0000, arg: 0xDEAD }]);
-    // Started now: it reads started, and a second start is refused.
+    // It reads started, and a second start is refused.
     assert_eq!(go(&mut vm, 0, call(eid::HSM, fid::HSM_STATUS, &[2])).0, ok(hart_state::STARTED));
     assert_eq!(go(&mut vm, 0, call(eid::HSM, fid::HSM_START, &[2, 0x8020_0000, 0])).0, bad(err::ALREADY_AVAILABLE));
     assert_eq!(vm.calls.len(), 1, "the second start was not even tried");
@@ -351,7 +325,6 @@ fn hart_start_refusals() {
     assert_eq!(go(&mut vm, 0, call(eid::HSM, fid::HSM_START, &[2, 0x1000, 0])).0, bad(err::INVALID_PARAM));
     assert_eq!(go(&mut vm, 0, call(eid::HSM, fid::HSM_START, &[1 << 40, 0x1000, 0])).0, bad(err::INVALID_PARAM));
     assert!(vm.calls.is_empty());
-    // What the monitor says.
     for (e, want) in [
         (VcpuStartError::BadAddress, err::INVALID_ADDRESS),
         (VcpuStartError::AlreadyRunning, err::ALREADY_AVAILABLE),
@@ -378,8 +351,6 @@ fn hart_get_status() {
     assert_eq!(go(&mut vm, 0, call(eid::HSM, fid::HSM_STATUS, &[2])).0, bad(err::INVALID_PARAM));
 }
 
-// ── SRST ────────────────────────────────────────────────────────────────
-
 #[test]
 fn system_reset_ends_the_guest_with_its_kind_and_reason() {
     let mut vm = Vm::new(1);
@@ -394,9 +365,6 @@ fn system_reset_ends_the_guest_with_its_kind_and_reason() {
     assert_eq!(go(&mut vm, 0, call(eid::SRST, fid::SRST_RESET, &[0x8000_0000, 0])).0, bad(err::INVALID_PARAM));
 }
 
-// ── on the register frame, through the glue ─────────────────────────────
-
-/// A context whose frame is `frame` (the `GuestFrame` laid over it).
 fn ctx_with(vcpu: u8, frame: GuestFrame) -> GuestCtx {
     let mut c = GuestCtx::new(Stage2Root { root: 0, aux: 0 }, 1, vcpu, 0x8000_0000, 0);
     put(&mut c, frame);
@@ -430,7 +398,6 @@ fn the_glue_reads_a7_a6_a0_to_a5_and_answers_in_a0_a1() {
     let f = frame(&c);
     assert_eq!((f.gpr[10], f.gpr[11]), (0, 1));
     assert_eq!(f.sepc, 0x8020_0004, "resumes after the ecall");
-    // The other registers are the guest's own, untouched.
     assert_eq!(f.gpr[17], eid::BASE);
     // An error comes back as the signed word.
     let mut c = ctx_with(0, ecall_frame(0x1000, 0x7777, 0, &[]));
@@ -463,9 +430,6 @@ fn a_call_that_does_not_return_leaves_the_frame_alone() {
     assert_eq!(frame(&c), before);
 }
 
-// ── the fence primitive, on a hart that records ─────────────────────────
-
-/// What the code asked of the hart, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Op {
     Guest(u64),
@@ -505,7 +469,7 @@ fn a_translation_fence_loads_the_guest_then_flushes_the_plan() {
     let tlb = |start, size, asid| RemoteFence::Tlb { start, size, asid };
     assert_eq!(ran(tlb(0, u64::MAX, None)), vec![g.clone(), Op::Vvma { va: None, asid: None }]);
     assert_eq!(ran(tlb(0, u64::MAX, Some(3))), vec![g.clone(), Op::Vvma { va: None, asid: Some(3) }]);
-    // Two pages, per ASID and for all of them, one flush per page in order.
+    // Two pages, per ASID and for all of them. One flush per page, in order.
     assert_eq!(
         ran(tlb(0x1fff, 2, Some(5))),
         vec![
@@ -538,11 +502,7 @@ fn the_glue_flushes_the_guest_of_the_context_not_the_one_the_hart_ran_last() {
     assert_eq!(h.0, vec![Op::FenceI]);
 }
 
-// ── the vCPU loop ───────────────────────────────────────────────────────
-
-/// An ISA whose guest makes the calls of a list, one per entry; it stands for
-/// the riscv64 glue's hypercall and an entry that is wired, which the real
-/// one is not yet. The registers the guest finds at each entry are recorded.
+/// Scripted guest: one SBI call per entry, recording the registers it finds. Stands in for the riscv64 glue's entry.
 struct GuestSbi {
     inner: FakeHv,
     script: Mutex<VecDeque<(u64, u64, Vec<u64>)>>,
@@ -674,8 +634,7 @@ impl RunHost for Rh {
     }
 }
 
-/// A created VM of one guest row (no device windows: nothing here touches a
-/// device), as the loop reads it.
+/// One guest row, no device windows, as the loop reads it.
 fn view() -> RunView {
     use azos_hv::admit::{self, HostFacts, VirtRole};
     use azos_hv::VmTable;
@@ -716,7 +675,7 @@ fn the_loop_answers_calls_and_resumes_the_guest_after_each() {
     assert_eq!(stop, Stop::Requested);
     let seen = hv.seen.lock().unwrap();
     assert_eq!(seen.len(), 3);
-    // At entry 1 the answer to call 0 is in the registers and the PC is past it.
+    // At entry 1 the answer to call 0 is in the registers and the PC is past the ecall.
     assert_eq!((seen[1].gpr[10], seen[1].gpr[11], seen[1].sepc), (0, 0x0200_0000, 0x8000_0004));
     assert_eq!((seen[2].gpr[10], seen[2].gpr[11], seen[2].sepc), (0, 1, 0x8000_0008));
 }
@@ -770,8 +729,6 @@ fn an_isa_that_serves_no_hypercall_leaves_the_fault_as_it_was() {
     assert_eq!(FakeHv::default().hypercall(&mut c, &mut vm), HypercallOutcome::Unserved);
 }
 
-// ── fences in the loop ──────────────────────────────────────────────────
-
 #[test]
 fn fences_asked_of_a_vcpu_run_on_it_before_the_entry_that_follows() {
     let hv = GuestSbi::new(vec![(eid::HSM, fid::HSM_STOP, vec![])]);
@@ -788,10 +745,7 @@ fn the_guest_is_not_resumed_while_a_fence_it_asked_is_outstanding() {
         (eid::RFENCE, fid::RFENCE_FENCE_I, vec![0b10, 0]),
         (eid::HSM, fid::HSM_STOP, vec![]),
     ]);
-    // The vCPU it asked is slow: its fence stays outstanding for two looks.
-    // Meanwhile it asks this one a fence of its own (the two fence each
-    // other), and what it asked is done only once that one has been carried
-    // out here, by the vCPU that waits.
+    // Its fence stays outstanding for two looks. The other vCPU fences back, and the wait ends only after that fence runs here.
     struct Pair {
         rh: Rh,
         looks: u32,
@@ -837,8 +791,7 @@ fn the_guest_is_not_resumed_while_a_fence_it_asked_is_outstanding() {
     }
     let mut host = Pair { rh: Rh::new(Vm::new(2), true), looks: 0, theirs_taken: false };
     assert_eq!(run::run(&hv, &mut guest_ctx(), &view(), &mut host), Stop::Requested);
-    // Looks 1 and 2 waited, look 3 found the fence served: two yields, and the
-    // guest entered again only after the fence ran.
+    // Two yields for the wait, then the guest enters only after the fence ran.
     assert_eq!(host.rh.yields, 2);
     let whole = RemoteFence::Tlb { start: 0, size: u64::MAX, asid: None };
     assert_eq!(*hv.events.lock().unwrap(), vec![Ev::Enter, Ev::Fence(whole), Ev::Enter]);

@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Tests over the name limit (tools/lint/test_names.py: 5 words, 40 characters)
+# per file. A file may not have more; tools/dev/rename_tests.py shortens them
+# and `test_names.py --write` records the drop in the same commit.
+# file	over
+tests/host/ethercat-tests/src/al_tests.rs	10
+tests/host/ethercat-tests/src/dc_tests.rs	6
+tests/host/ethercat-tests/src/frame_tests.rs	6
+tests/host/ethercat-tests/src/process_tests.rs	9
+tests/host/ethercat-tests/src/reg_tests.rs	1
+tests/host/mcp-tests/src/json.rs	1
+tests/host/mcp-tests/src/jsonrpc.rs	3
+tests/host/mcp-tests/src/mcp.rs	1
+tests/host/mcpd-tests/src/tests.rs	31
+tests/host/net-tests/src/conformance_dhcp.rs	7
+tests/host/net-tests/src/conformance_dns.rs	5
+tests/host/net-tests/src/conformance_igmp.rs	14
+tests/host/net-tests/src/conformance_ntp.rs	12
+tests/host/net-tests/src/dhcp_client.rs	6
+tests/host/net-tests/src/dhcp_lease.rs	4
+tests/host/net-tests/src/discipline.rs	5
+tests/host/net-tests/src/dns_names.rs	11
+tests/host/net-tests/src/dns_resolver.rs	14
+tests/host/net-tests/src/envelope_egress.rs	13
+tests/host/net-tests/src/fw_rules.rs	28
+tests/host/net-tests/src/ipv6_tcp.rs	28
+tests/host/net-tests/src/lib.rs	197
+tests/host/net-tests/src/net_ifs.rs	26
+tests/host/net-tests/src/nic_queue_tests.rs	5
+tests/host/net-tests/src/ntp_client.rs	8
+tests/host/net-tests/src/parse_fuzz.rs	20
+tests/host/net-tests/src/pf_hooks.rs	20
+tests/host/net-tests/src/random_source.rs	2
+tests/host/net-tests/src/route_nat.rs	28
+tests/host/net-tests/src/tcp_backlog.rs	3
+tests/host/net-tests/src/tcp_close.rs	6
+tests/host/net-tests/src/tcp_ecn.rs	5
+tests/host/net-tests/src/tcp_handle.rs	6
+tests/host/net-tests/src/tcp_options.rs	26
+tests/host/net-tests/src/tcp_pmtu.rs	9
+tests/host/net-tests/src/tcp_rto_estimate.rs	1
+tests/host/net-tests/src/tcp_rx_stall.rs	3
+tests/host/net-tests/src/tcp_sender.rs	49
+tests/host/net-tests/src/tcp_syncookies.rs	8
+tests/host/net-tests/src/tcp_throughput.rs	2
+tests/host/net-tests/src/tcp_timestamps.rs	7
+tests/host/net-tests/src/tcp_two_flow.rs	1
+tests/host/net-tests/src/tftp.rs	6
+tests/host/net-tests/src/toolbox_views.rs	4
+tests/host/tftp-tests/src/conformance.rs	18
+tests/host/tftp-tests/src/lib.rs	12
+tests/host/zenoh-tests/src/keyexpr.rs	3
+tests/host/zenoh-tests/src/network.rs	10
+tests/host/zenoh-tests/src/transport.rs	5
+tests/host/zenoh-tests/src/vle.rs	1
+tests/host/zenohd-tests/src/tests.rs	27

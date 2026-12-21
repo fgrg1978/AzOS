@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Tests over the name limit (tools/lint/test_names.py: 5 words, 40 characters)
+# per file. A file may not have more; tools/dev/rename_tests.py shortens them
+# and `test_names.py --write` records the drop in the same commit.
+# file	over
+crates/core/abi/src/cap.rs	4
+crates/core/abi/src/error.rs	1
+crates/core/azos-config/src/lib.rs	6
+crates/core/idl-macros/src/tests.rs	14
+crates/core/idl/tests/roundtrip.rs	17
+crates/core/wcet-macro/src/lib.rs	1
+tests/host/abi-tests/src/lib.rs	71
+tests/host/audit-tests/src/audref.rs	5
+tests/host/audit-tests/src/lib.rs	7
+tests/host/bytepipe-tests/src/lib.rs	1
+tests/host/config-tests/src/lib.rs	20
+tests/host/config-tests/src/signed_tests.rs	9
+tests/host/idl-tests/tests/run.rs	1
+tests/host/names-tests/src/lib.rs	10
+tests/host/rings-tests/src/lib.rs	14
+tests/host/rings-tests/src/record.rs	12
+tests/host/rings-tests/src/stamp.rs	6

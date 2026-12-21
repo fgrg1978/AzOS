@@ -143,7 +143,7 @@ fn a_declassify_warrant_cannot_be_copied_or_derived() {
 /// deadline lowers nothing, while one under a live parent still does.
 /// **Canary.** Drop the `usable` test in `take_declassify`: `Some`, red.
 #[test]
-fn a_revoked_or_expired_declassify_warrant_lowers_nothing() {
+fn invalid_warrant_lowers_nothing() {
     let _g = wguard();
     let (a, b, c) = (wtask(44), wtask(45), wtask(46));
     let (gone, kept) = (root(&a, CapPerms::RW_DELEGATE, 5), root(&a, CapPerms::RW_DELEGATE, 6));

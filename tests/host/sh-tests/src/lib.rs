@@ -1,28 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for the user shell's pure modules:
-//! `userspace/services/sh/src/{parse,path,req}.rs` and the task listing of
-//! `userspace/services/toolbox/src/ps_view.rs`, pulled in with `#[path]`
-//! so the code under test is the code `SH.ELF` and `TOOLBOX.ELF` are built from. The request
-//! block the shell builds is checked here against `azos_abi::ushell`'s own
-//! shape check, which is what the kernel runs on it.
+//! Host tests for the shell's pure modules, the same sources `SH.ELF` and `TOOLBOX.ELF` are built from.
+//! The request block is checked with `azos_abi::ushell`'s shape check, which is what the kernel runs.
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported shell and toolbox modules")]
 #[path = "../../../../userspace/services/sh/src/parse.rs"]
 pub mod parse;
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported shell and toolbox modules")]
 #[path = "../../../../userspace/services/sh/src/jail.rs"]
 pub mod jail;
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported shell and toolbox modules")]
 #[path = "../../../../userspace/services/sh/src/ident.rs"]
 pub mod ident;
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported shell and toolbox modules")]
 #[path = "../../../../userspace/services/sh/src/path.rs"]
 pub mod path;
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported shell and toolbox modules")]
 #[path = "../../../../userspace/services/sh/src/req.rs"]
 pub mod req;
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported shell and toolbox modules")]
 #[path = "../../../../userspace/services/toolbox/src/ps_view.rs"]
 pub mod ps_view;
 
@@ -36,9 +32,7 @@ mod identity {
         String::from_utf8(b[..n].to_vec()).unwrap()
     }
 
-    /// A user's session says whose it is, the system's does not; the prompt
-    /// still fits the terminal's.
-    ///
+    /// A user's session names whose it is. The system's does not. The prompt still fits the terminal's.
     /// **Canary.** Ignore `USER`: the first assertion reads `azos$ `.
     #[test]
     fn the_prompt_names_the_user_of_a_session() {
@@ -48,8 +42,7 @@ mod identity {
         assert!(p(Some(b"sixteen-bytes-ok")).len() <= 32);
     }
 
-    /// The environment is the spawner's: what is not a name is not echoed to the terminal.
-    ///
+    /// The environment is the spawner's. What is not a name is not echoed to the terminal.
     /// **Canary.** Copy `USER` as it is: the escape sequence reaches the prompt.
     #[test]
     fn a_user_name_with_control_bytes_is_cut_where_it_stops_being_a_name() {
@@ -116,7 +109,7 @@ mod parser {
     #[test]
     fn variables_expand_and_unset_is_empty() {
         assert_eq!(words(&ok("echo $FOO ${FOO}x $? $NOPE. $"), 0), ["echo", "bar", "barx", "130", ".", "$"]);
-        // No field splitting: a value with a blank stays one word.
+        // No field splitting. A value with a blank stays one word.
         assert_eq!(words(&ok("echo $SP"), 0), ["echo", "a b"]);
     }
 
@@ -176,11 +169,8 @@ mod parser {
         assert_eq!(err("cat >a >b"), ParseError::Conflict);
         assert_eq!(err("cat a | wc <b"), ParseError::Conflict);
         assert_eq!(err("cat a >f | wc"), ParseError::Conflict);
-        // A target that expands to nothing is
-        // refused, as bash's "ambiguous redirect" — an unset variable, an
-        // empty quoted word, for each of `<`, `>`, `>>` and `2>`.
-        // **Canary.** Accept `Tok::Word(w)` whatever its length: these are
-        // parsed with an empty path.
+        // A target that expands to nothing is refused, as bash's "ambiguous redirect": an unset variable or an empty quoted word, for `<`, `>`, `>>` and `2>`.
+        // **Canary.** Accept `Tok::Word(w)` whatever its length: these are parsed with an empty path.
         for line in ["cat < $NOPE", "echo x > $NOPE", "echo x >> \"\"", "cat 2> ''"] {
             assert_eq!(err(line), ParseError::MissingTarget, "{line}");
         }
@@ -336,13 +326,8 @@ mod request_block {
         assert_eq!(r.check_shape(), Ok(()));
     }
 
-    /// The terminal a job is lent goes as an offered endpoint entry under
-    /// `In` (moved only into a row that receives `term`), every other role as
-    /// a handle entry; the kernel's shape check takes both.
-    ///
-    /// **Canary.** Build the terminal as a handle entry (`Lend::Handle`):
-    /// the kind assertion goes red (and the kernel would refuse the
-    /// endpoint with `CapKind`).
+    /// The lent terminal is an offered endpoint under `In` (moved only into a row that receives `term`). Every other role is a handle. The kernel's shape check takes both.
+    /// **Canary.** Build the terminal as a handle entry (`Lend::Handle`): the kind assertion goes red (the kernel would refuse the endpoint with `CapKind`).
     #[test]
     fn the_lent_terminal_is_an_offered_endpoint_entry() {
         use azos_abi::ushell::{MOVE_F_OFFER, MOVE_KIND_ENDPOINT, MOVE_KIND_HANDLE};
@@ -359,9 +344,7 @@ mod request_block {
         assert_eq!(c.kind, MOVE_KIND_HANDLE);
     }
 
-    /// A role lent twice is lent once, as the last lend said (`2>&1` after
-    /// `2> f`); the console is lent once however often it is asked for; and
-    /// the list holds eight lends, the console among them.
+    /// A role lent twice is lent once, as the last lend said (`2>&1` after `2> f`). The console is lent once. The list holds eight lends, the console among them.
     #[test]
     fn a_role_is_lent_once_and_the_list_is_bounded() {
         let mut b = ReqBuilder::new();
@@ -385,13 +368,12 @@ mod request_block {
     }
 }
 
-/// `ps` reads the task list from the introspection tree, not from `/proc`.
+/// `ps` reads the task list from the introspection tree.
 #[cfg(test)]
 mod ps {
     use crate::ps_view::{Leaf, Table, HEADER, ROWS_MAX};
 
-    /// The leaves the kernel's admin tree holds for row `row`, in its order
-    /// (`kernel/src/boot/inspect_tasks.rs`): the TID first.
+    /// The leaves the kernel's admin tree holds for row `row`, in its order, TID first.
     fn task(t: &mut Table, row: u32, tid: u64, parent: u64, pri: u64, state: &str, name: &str) {
         let p = |f: &str| format!("sched/tasks/{row}/{f}");
         t.feed(&p("tid"), Leaf::U64(tid));
@@ -416,8 +398,7 @@ mod ps {
         assert_eq!(HEADER, "  TID  PPID PRI S NAME\n");
     }
 
-    /// A free row (TID 0) is not a task: the kernel's list is a fixed set of
-    /// rows, written where a task is made or freed.
+    /// A free row (TID 0) is not a task. The kernel's list is a fixed set of rows, written where a task is made or freed.
     #[test]
     fn a_free_row_is_not_listed() {
         let mut t = Table::new();
@@ -473,8 +454,7 @@ mod ps {
     }
 }
 
-/// `jail [-w] DIR command`: what the stage asks for, and the request the shell
-/// builds from it.
+/// `jail [-w] DIR command`: what the stage asks for, and the request the shell builds from it.
 #[cfg(test)]
 mod jails {
     use crate::jail::{split, JailError};
@@ -486,11 +466,7 @@ mod jails {
         s.iter().map(|x| x.as_bytes()).collect()
     }
 
-    /// **A jail is read-only unless asked otherwise.** `jail DIR cmd` mints
-    /// `READ`, `jail -w DIR cmd` `READ | WRITE`; the command starts at the word
-    /// after the directory; a missing directory, a missing command and another
-    /// option are refused before anything is minted.
-    ///
+    /// **A jail is read-only unless asked otherwise.** `jail DIR cmd` mints `READ`, `jail -w DIR cmd` mints `READ | WRITE`. The command starts at the word after the directory. A missing directory, a missing command, or another option is refused before anything is minted.
     /// **Canary.** `jail-writable-canary`: the default is writable.
     #[test]
     fn jail_defaults_to_read_only() {
@@ -505,9 +481,7 @@ mod jails {
         assert_eq!(split(&w(&["jail", "-x", "d", "ls"])), Err(JailError::BadOption));
     }
 
-    /// **The directory travels as `Role::Dir`, and the block is one the
-    /// kernel accepts.** The lend list holds the one role with the handle the
-    /// shell minted, beside the console, and passes `SpawnReq::check_shape`.
+    /// The directory travels as `Role::Dir`. The lend list holds that role with the handle the shell minted, beside the console, and passes `SpawnReq::check_shape`.
     #[test]
     fn jail_lends_the_dir_role() {
         let mut rb = ReqBuilder::new();

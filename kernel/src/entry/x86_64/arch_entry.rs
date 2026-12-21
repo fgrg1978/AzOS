@@ -12,6 +12,8 @@ impl ArchEntry for Entry {
     const PAGE_TABLES: &'static str = "x86-64 4-level page tables, 5 under LA57";
     /// COM1 is port I/O.
     const CONSOLE_MMIO: bool = false;
+    /// The IOAPIC loses an edge that arrives while its entry is masked, and the kernel's lines are edge.
+    const THREADS_KERNEL_LINES: bool = false;
 
     fn pre_console(&self, fw_table: usize, dt: Option<&azos_dtb::DtbInfo>) { crate::boot_hooks::pre_console(fw_table, dt) }
     fn trap_init(&self) { crate::boot_hooks::trap_init() }
@@ -70,9 +72,12 @@ impl ArchEntry for Entry {
     }
     fn cpu_commitments(&self) -> (u64, u64) {
         // XCR0 sizes and lays out every saved FP state; PCID and INVPCID key the
-        // address space switch.
-        let f = azos_arch::cpu::features::detect();
-        (azos_arch::fp::xcr0(), f.pcid as u64 | (f.invpcid as u64) << 1)
+        // address space switch. A `require`d SMEP, SMAP or UMIP is a guard every CPU must have.
+        use azos_arch_api::isa::x86_64 as p;
+        let mut f = azos_arch::cpu::features::detect();
+        f.smap &= !(canary!("x86-ap-smap-absent") && ap_is_last());
+        let guards = azos_arch::cpu::guards::required_present(&azos_arch::cpu::guards::user_guards(&f, p::SMEP, p::SMAP, p::UMIP));
+        (azos_arch::fp::xcr0(), f.pcid as u64 | (f.invpcid as u64) << 1 | guards << 2)
     }
 
     fn wake_secondaries(&self, num_cpus: usize) {
@@ -130,4 +135,11 @@ impl ArchEntry for Entry {
             None
         }
     }
+}
+
+/// Gate canary only: the last CPU, which is never the boot CPU.
+fn ap_is_last() -> bool {
+    use azos_arch::Cpu;
+    let cpu = azos_arch::ARCH.percpu_base();
+    cpu != 0 && cpu + 1 == azos_percpu::nr_cpu_ids()
 }

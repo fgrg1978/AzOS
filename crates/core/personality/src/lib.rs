@@ -1,17 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The personality contract.
-//!
-//! A personality is the system-call ABI a task speaks: native, or a foreign
-//! one such as Linux's. Which ones exist is closed at build time (Kconfig), so
-//! a call is routed by a `match` over the enabled ones, generated from one
-//! list by [`personalities!`]: a disabled personality's type, arm and code are
-//! not compiled, and a native task's call meets the native arm first. There
-//! is no table of function pointers and no `dyn`.
-//!
-//! A personality is a zero-sized type with static methods: [`Personality`]
-//! here, and whatever calls the crate that lists them routes (each a trait of
-//! that crate, implemented for the same types).
+//! A personality is the system-call ABI a task speaks.
+//! [`personalities!`] matches the set, which is closed at build time.
+//! A disabled personality is not compiled. There is no function-pointer table and no `dyn`.
+//! The native arm is first. Each one is a zero-sized type: [`Personality`] plus the routing crate's traits.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -21,10 +13,9 @@ pub mod driver_env;
 
 pub use azos_abi::personality::PersonalityId;
 
-/// A personality's per-task state as the word the scheduler keeps in the
-/// task's slot (`azos_sched::task::PersonalityState`). The scheduler stores
-/// it, clears it for a slot's new occupant and copies it to a thread the task
-/// starts; only the personality reads it. All-zero is a fresh task's state.
+/// Per-task state in the scheduler slot word (`azos_sched::task::PersonalityState`).
+/// The scheduler stores it, clears it for a new occupant, and copies it to a thread the task starts.
+/// Only the personality reads it. All-zero is a fresh task.
 pub trait StateWord: Copy + Default + Send + Sync + 'static {
     fn from_word(w: u64) -> Self;
     fn to_word(self) -> u64;
@@ -44,14 +35,11 @@ impl StateWord for () {
 pub trait Personality: 'static {
     /// The id its tasks carry.
     const ID: PersonalityId;
-    /// The row value that names it (`abi = "<name>"`): its row of
-    /// [`PersonalityId::KNOWN`], which the list checks.
+    /// The `abi = "<name>"` row in [`PersonalityId::KNOWN`]. The personality list checks the pair.
     const NAME: &'static str;
     /// What it keeps per task: `()` for one that keeps nothing.
     type State: StateWord;
-    /// A native status as this personality's system-call return word: what a
-    /// refusal the kernel decides before the personality runs (the Domain's
-    /// pledge mask) answers its program.
+    /// A native status as this ABI's return word, when the kernel refuses before the personality runs.
     fn encode_status(s: Status) -> i64;
 }
 
@@ -68,36 +56,20 @@ impl Personality for Native {
     }
 }
 
-/// Does arm `want` take a call of `id`? Out of the macro so the canary is
-/// this crate's feature, whichever crate expands the list.
+/// Does arm `want` take a call of `id`?
+/// Outside the macro so the canary feature stays this crate's, whichever crate expands the list.
 #[doc(hidden)]
 #[inline(always)]
 pub const fn arm(id: PersonalityId, want: PersonalityId) -> bool {
     cfg!(feature = "personality-first-arm-canary") || id.0 == want.0
 }
 
-/// The static dispatch over a list of personalities.
-///
-/// ```ignore
-/// azos_personality::personalities! {
-///     [azos_personality::Native, #[cfg(feature = "personality-linux")] crate::linux::Linux]
-///     /// A call of the task's personality.
-///     pub fn syscall[id](num: u64, a0: u64) -> i64 = syscall(num, a0) else native_default(num);
-///     pub fn encode_status[id](s: Status) -> i64 = encode_status(s) else s.to_syscall_ret();
-/// }
-/// ```
-///
-/// The list also generates `built(id) -> bool` (does this build list `id`?)
-/// and checks each listed personality's `NAME` and `ID` against
-/// [`PersonalityId::KNOWN`].
-///
-/// Each `fn` line generates `fn name(id: PersonalityId, params) -> ret` (the
-/// name in brackets is the id parameter's, which the `else` answer may read), one
-/// `match` arm per listed personality in the list's order (each arm keeps the
-/// attributes written before its type, so `#[cfg]` compiles it out), calling
-/// `<P>::method(args)` through whatever trait the expanding crate implements
-/// for `P`; an id no arm takes answers the `else` expression. One list, so no
-/// call can be routed for a personality another call does not know.
+/// Static dispatch over one list of personalities.
+/// The list also generates `built(id) -> bool` and checks each `NAME` and `ID` against [`PersonalityId::KNOWN`].
+/// A `fn` line becomes `fn name(id, params) -> ret`. The name in brackets is the id parameter, which `else` may read.
+/// Each personality is one `match` arm, in list order, keeping its attributes so `#[cfg]` can omit it.
+/// The arm calls `<P>::method` through the trait the expanding crate implements for `P`.
+/// An id no arm takes runs `else`. One list, so no call is routed for a personality another call does not know.
 #[macro_export]
 macro_rules! personalities {
     (
@@ -112,10 +84,8 @@ macro_rules! personalities {
     };
 }
 
-/// The list's registry: each listed personality's name and id are a row of
-/// [`PersonalityId::KNOWN`] (a build cannot list a personality under a name
-/// rows do not use), and [`built`](self) answers whether an id is one this
-/// build lists, what a spawn asks of a row's personality.
+/// Each listed personality's name and id must be a row of [`PersonalityId::KNOWN`].
+/// [`built`](self) reports whether this build lists an id, which is what a spawn asks of a row.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __personality_registry {

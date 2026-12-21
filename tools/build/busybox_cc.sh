@@ -25,4 +25,6 @@ for a in "$@"; do
     *) args+=("$a") ;;
   esac
 done
-exec "${BUSYBOX_ZIG:-zig}" cc -target "$BUSYBOX_ZIG_TARGET" "${args[@]}"
+. "$(dirname "$0")/zig_repro.sh"
+zig_repro_setup "${BUSYBOX_ZIG:-zig}"
+exec "${BUSYBOX_ZIG:-zig}" cc -target "$BUSYBOX_ZIG_TARGET" "${ZIG_REPRO_FLAGS[@]}" "${args[@]}"

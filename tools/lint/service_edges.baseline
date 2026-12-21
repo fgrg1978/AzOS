@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Private member dependencies: source unit, tab, space-separated destination crates.
+azos_actuation	azos_arch azos_arch_api azos_console azos_decision azos_ext_api azos_ipc azos_net azos_records azos_sched azos_time azos_wdt
+azos_ahrs	azos_baro azos_channel azos_gps azos_imu azos_records azos_time
+azos_azmod	azos_crypto
+azos_baro	azos_records azos_time
+azos_behavior	azos_actuation azos_caps azos_drv_actuator azos_drv_base azos_drv_gpio azos_records azos_time azos_topology azos_wcet
+azos_bench	azos_caps azos_crypto azos_fs azos_ipc azos_mm azos_net azos_ota azos_records azos_sched azos_time azos_wcet
+azos_camera	azos_arch azos_records
+azos_caps	azos_crypto azos_decision azos_devif azos_mm azos_sched azos_wcet
+azos_console	azos_arch azos_records azos_time
+azos_decision	azos_crng azos_seclog
+azos_devhost	azos_arch azos_caps azos_decision azos_ipc azos_mm azos_records azos_robot azos_sched azos_time azos_topology
+azos_devhost_api	azos_libsys azos_rtc
+azos_display	azos_arch azos_mm azos_records azos_time
+azos_drv_actuator	azos_records azos_time
+azos_drv_base	azos_arch azos_time
+azos_drv_block	azos_arch azos_arch_api azos_chaos azos_mm azos_percpu azos_records azos_time
+azos_drv_bus	azos_arch_api azos_records azos_time
+azos_drv_gpio	azos_records azos_time
+azos_drv_net	azos_arch_api azos_mm azos_records azos_time
+azos_drv_power	azos_decision
+azos_drv_sensor	azos_decision azos_records azos_time
+azos_drv_virtio	azos_arch azos_arch_api azos_chaos azos_irq azos_mm azos_records azos_time
+azos_drvkit	azos_arch_api
+azos_flight	azos_channel azos_gps azos_records azos_robot_drivers
+azos_fs	azos_crypto azos_mm azos_records azos_time
+azos_gps	azos_channel azos_records azos_time
+azos_hv	azos_arch_api azos_decision azos_topology
+azos_imu	azos_records azos_time
+azos_ipc	azos_arch azos_arch_api azos_chaos azos_decision azos_devif azos_dma azos_drv_api azos_drv_base azos_drv_block azos_drv_bus azos_irq azos_mm azos_records azos_sched azos_time azos_trace
+azos_irq	azos_arch azos_decision
+azos_kill_switch	azos_drv_gpio azos_ext_api azos_records azos_sched azos_time
+azos_libsys	azos_crng azos_devif azos_drvkit azos_ktest
+azos_mm	azos_arch azos_arch_api azos_chaos azos_crypto azos_decision azos_percpu
+azos_nav	azos_channel azos_gps azos_records
+azos_net	azos_arch azos_crypto azos_decision azos_records azos_time azos_wcet
+azos_ota	azos_decision azos_fs azos_records azos_wdt
+azos_pkg	azos_decision azos_devif
+azos_records	azos_seclog
+azos_recovery	azos_actuation azos_arch azos_caps azos_console azos_fs azos_ipc azos_mm azos_net azos_ota azos_sched azos_time azos_wdt
+azos_robot	azos_channel azos_drv_actuator azos_drv_gpio azos_records azos_time
+azos_robot_bench	azos_ext_api azos_records azos_wcet
+azos_robot_drivers	azos_drv_actuator azos_records azos_time
+azos_robot_sensors	azos_drv_base
+azos_rtc	azos_devif azos_drvkit
+azos_safety_core	azos_actuation azos_arch azos_baro azos_caps azos_channel azos_crypto azos_drv_actuator azos_drv_base azos_drv_bus azos_drv_gpio azos_drv_sensor azos_ext_api azos_gps azos_imu azos_percpu azos_records azos_robot_drivers azos_sched azos_syscall azos_time
+azos_sched	azos_arch azos_arch_api azos_chaos azos_crypto azos_decision azos_devif azos_drv_base azos_energy azos_irq azos_mm azos_percpu azos_records azos_time azos_topology azos_trace azos_wcet
+azos_sync	azos_arch azos_decision azos_percpu azos_sched_core azos_time
+azos_syscall	azos_arch azos_arch_api azos_azmod azos_cam_ring azos_caps azos_console azos_crypto azos_decision azos_devhost azos_devif azos_drv_actuator azos_drv_api azos_drv_base azos_drv_block azos_drv_bus azos_drv_gpio azos_drv_power azos_drv_sensor azos_drv_virtio azos_hv azos_ipc azos_irq azos_linux_rt azos_mm azos_net azos_personality azos_records azos_robot azos_sched azos_time azos_topology azos_trace
+azos_telemetry	azos_gps azos_imu azos_records
+azos_time	azos_arch azos_arch_api azos_drvkit
+azos_topology	azos_decision azos_devif azos_energy azos_hwbus_match
+azos_tpm	azos_crypto azos_ecdh
+azos_trace	azos_arch azos_arch_api azos_percpu
+azos_usb	azos_chaos azos_decision azos_inspect
+azos_usb_hid	azos_decision
+azos_usb_msc	azos_arch azos_records azos_time
+azos_wcet	azos_arch azos_drv_base azos_time
+azos_wdt	azos_drv_base azos_drv_power azos_drvkit
+kernel/src/boot/blk_irq.rs	azos_drv_block azos_drv_virtio azos_ktest
+kernel/src/boot/fan.rs	azos_records
+kernel/src/boot/hv.rs	azos_arch azos_arch_api azos_ipc azos_mm azos_records azos_sched azos_syscall azos_topology
+kernel/src/boot/qos.rs	azos_records
+kernel/src/boot/seal.rs	azos_mm azos_records
+kernel/src/boot/snd_irq.rs	azos_drv_virtio
+kernel/src/boot/stacks.rs	azos_arch azos_records
+kernel/src/boot/usb/serial.rs	azos_syscall
+kernel/src/call_task.rs	azos_devif azos_sched azos_syscall azos_time
+kernel/src/entry/aarch64/ext/hv_vectors.rs	azos_records
+kernel/src/entry/riscv64/ext/sum_entry.rs	azos_ktest
+kernel/src/irq_thread.rs	azos_records azos_topology
+kernel/src/reserved_tail.rs	azos_crypto azos_drv_block azos_records
+kernel/src/tasks/reclaim.rs	azos_arch azos_decision azos_ipc azos_percpu azos_records azos_sched azos_time azos_topology
+wcet-macro	azos_wcet

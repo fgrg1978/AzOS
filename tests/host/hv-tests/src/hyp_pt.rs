@@ -1,16 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What the monitor checks before it writes a word into the kernel half's
-//! tables (crates/core/hyp-mon/src/arch/ptcheck.rs), and the pool calls'
-//! address checks (hyp-api).
-//!
-//! WHY. The checks are the whole of I3: a word they let through is a word the
-//! kernel, once compromised, can use to map memory it must not reach. Each
-//! rule has a case here that fails when the rule goes, and `hyp-pt-check-skip`
-//! style regressions show as the accepting cases below turning into refusals
-//! or the refusing ones into acceptances.
 
-#[allow(dead_code)]
 #[path = "../../../../crates/core/hyp-mon/src/arch/ptcheck.rs"]
 mod ptcheck;
 
@@ -186,8 +176,7 @@ fn rewriting_a_slot_with_the_word_it_holds_is_not_a_change() {
     assert!(write(link, link, 1, 0, tag).is_ok());
 }
 
-/// A three-level tree in a map: the root at POOL, one table per level, and the
-/// pages of an image at `VA` leading to frames from `PA`.
+/// Three-level tree rooted at POOL, one table per level, image pages at VA.
 fn tree(frame: impl Fn(u64) -> u64, flags: u64) -> HashMap<u64, u64> {
     const VA: u64 = 0xffff_0000_0000_0000;
     let mut m = HashMap::new();
@@ -244,7 +233,6 @@ fn a_pe_runs_the_kernel_half_only_on_the_locked_root() {
 fn each_field_that_decides_how_the_half_is_walked_is_compared_and_no_other() {
     let tcr = 25 << 16 | 2 << 30 | 3 << 28 | 1 << 24 | 1 << 26;
     assert_eq!(tcr_error(tcr, tcr), None);
-    // One assert per field: T1SZ, IRGN1, ORGN1, SH1, TG1, DS.
     for (name, bit) in [("T1SZ", 16), ("IRGN1", 24), ("ORGN1", 26), ("SH1", 28), ("TG1", 30), ("DS", 59)] {
         assert_eq!(tcr_error(tcr ^ 1 << bit, tcr), Some("TCR walks the kernel half differently"), "{name}");
     }
@@ -320,7 +308,7 @@ fn a_trapped_write_to_the_walk_registers_is_carried_out_only_when_it_is_the_lock
     assert!(!write_allowed(Vm::Ttbr1, POOL | 1 << 48, locked), "an ASID");
     assert!(write_allowed(Vm::Tcr, LOCKED_TCR | 1 << 37, locked));
     assert!(!write_allowed(Vm::Tcr, LOCKED_TCR ^ 1 << 16, locked), "another T1SZ");
-    // The MMU is turned on with the locked byte order, by a core pinned or not; never off.
+    // The MMU comes on with the locked byte order, pinned or not, and never goes off.
     assert!(write_allowed(Vm::Sctlr, LOCKED_SCTLR | 1 << 15, locked));
     assert!(!write_allowed(Vm::Sctlr, LOCKED_SCTLR & !1, locked), "MMU off");
     assert!(!write_allowed(Vm::Sctlr, LOCKED_SCTLR | 1 << 25, locked), "EE");
@@ -380,8 +368,6 @@ fn hcrx_is_written_on_every_core_that_has_it() {
     assert!(!has_hcrx(0), "no HCX: the register does not exist");
     assert!(!has_hcrx(1 << 44), "other MMFR1 fields are not HCX");
 }
-
-// ── the EL2 stack and resume-context slots (power cycles, DynamIQ, resume of the boot PE) ──
 
 const PRIMARY: u64 = 0x8000_0000;
 

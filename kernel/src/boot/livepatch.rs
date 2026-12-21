@@ -1,37 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Signed kernel livepatch, Level 2 of the live update (Kconfig `LIVEPATCH`;
-//! the plan's "function redirection for non-sleeping functions, bounded by
-//! QSBR"). This file is the half that touches the machine; the blob format,
-//! every check that admits it, the relocations and the redirect encoders are
-//! in `azos_mm::text_poke::patch` and run on the host.
-//!
-//! # One apply
-//!
-//! 1. A `[livepatch.NAME]` row of the signed topology names the blob by the
-//!    SHA-256 of its bytes. The blob is verified against the update key
-//!    (`SECURE_BOOT_PUBKEY`), this kernel's build-id (`isa::build_id`), the
-//!    OTA `sec_epoch` floor, and the allowlist below ([`is_patchable`]) plus
-//!    the compiler's entry slots (`.azos_patch`).
-//! 2. The bodies go into `.text.patch_pool` through the one text writer, so
-//!    the text stays RX. The pool only grows: no byte is handed out twice.
-//! 3. The entry of each function becomes a branch to its body: one `B`
-//!    (aarch64), one `JAL` at the 4-aligned part of the entry slot (riscv64,
-//!    within 1 MiB of the pool), the `int3` sequence (x86_64). A failure
-//!    unwinds the entries already redirected.
-//! 4. One bounded QSBR grace (`LIVEPATCH_GRACE_MS`): when it ends no CPU is
-//!    inside an old body. A miss is recorded, not undone. No CPU is stopped.
-//!
-//! There is no revert: nothing persists across a reboot, and
-//! [`install_livepatch`] applies the rows again from `/fat/PATCH/`, so a cold
-//! boot with the volume removed is the image. The boot is the only caller, so
-//! applies do not overlap today; the entries of an apply are claimed in
-//! [`STATE`] before any byte is written all the same, so that a later caller
-//! cannot make two applies write the same entry.
-//!
-//! Every apply and refusal is a `Rule::Livepatch` record: subject the row (or
-//! `u32::MAX` when no row named the blob), numbers `{first 8 bytes of the
-//! blob's SHA-256, entry of the first function, reason}` (`patch::Reason`).
+//! Signed livepatch (`LIVEPATCH`): pool bodies stay RX and only grow; each entry becomes one branch.
+//! A failed redirect unwinds. A QSBR miss is recorded, not undone; no CPU stops and nothing reverts.
 
 use super::isa;
 use azos_decision::{Rule, Verdict};
@@ -52,9 +22,8 @@ const ISA: u8 = if cfg!(target_arch = "riscv64") {
     patch::ISA_X86_64
 };
 
-// The redirect overwrites one instruction (aarch64: 1 nop; riscv64: a 4-aligned
-// pair of c.nop, which a 2-aligned entry has inside three; x86_64: the
-// five-byte nopl), so the compiler must leave at least that many entry nops.
+// Redirect overwrites one insn, so the entry slot must hold it:
+// aarch64 1 nop; riscv64 a 4-aligned c.nop pair within 3 entry nops; x86_64 a 5-byte nopl.
 const _: () = assert!(!ENABLED || azos_limits::LIVEPATCH_POOL_KIB != 0, "LIVEPATCH needs LIVEPATCH_POOL_KIB");
 const _: () = assert!(
     !ENABLED || azos_limits::BOOT_SLOTS,
@@ -75,25 +44,20 @@ struct State {
 
 static STATE: SpinLock<State> = SpinLock::new(State { used: 0, slots: [patch::Claim::EMPTY; SLOTS] });
 
-/// The function S6's in-QEMU demonstrator replaces: a leaf that never
-/// sleeps, a real symbol (`#[inline(never)]`, no mangling) with an entry
-/// slot. The demonstrator's patch returns another value.
+/// Allowlisted leaf the probe patch replaces: never sleeps, `#[inline(never)]`, unmangled, with an entry slot.
 #[no_mangle]
 #[inline(never)]
 pub(crate) extern "C" fn livepatch_probe_target() -> u32 {
     0x4c50_0001
 }
 
-/// The allowlist baked into the image: the entry points a patch may replace.
-/// A function belongs here once it is `#[inline(never)]`, non-generic, never
-/// sleeps, and is not boot, trap entry, context switch, `text_poke`, the
-/// QSBR hooks or this file (plan, "Never patchable"). Below such an entry the
-/// whole inlined closure is replaced with it.
+/// Entries a patch may replace: `#[inline(never)]`, non-generic, never sleeps.
+/// Not boot, trap, switch, `text_poke`, QSBR, or this file: the inlined closure goes with the entry.
 fn is_patchable(va: u64) -> bool {
     [livepatch_probe_target as *const () as usize as u64].contains(&va)
 }
 
-/// Record and say one outcome. `row` is `u32::MAX` when no row named the blob.
+/// `row` is `u32::MAX` when no row named the blob.
 fn record(row: u32, name: u64, va: u64, reason: Reason) {
     let verdict = if reason.admitted() { Verdict::Admit } else { Verdict::Refuse };
     azos_decision::record(Rule::Livepatch, verdict, row, [name, va, reason.code()]);
@@ -104,7 +68,7 @@ fn record(row: u32, name: u64, va: u64, reason: Reason) {
     }
 }
 
-/// `n` (at most 8) bytes of kernel text at `va`, read through its own RX mapping.
+/// At most 8 bytes of kernel text at `va`, through the RX mapping.
 fn read_text(va: u64, n: usize) -> [u8; 8] {
     let mut b = [0u8; 8];
     for (i, o) in b.iter_mut().enumerate().take(n) {
@@ -116,25 +80,24 @@ fn read_text(va: u64, n: usize) -> [u8; 8] {
     b
 }
 
-/// Put `new` at the entry `va`, which holds `cur`.
+/// Replace the entry at `va` (`cur` must be what is there on x86_64).
 fn swap_entry(va: u64, cur: Redirect, new: Redirect) -> Result<(), Reason> {
     let r = match (cur, new) {
         (_, Redirect::Word(w)) => text_poke::write_words(&[(va as usize, w)]).map(|_| ()),
         (Redirect::Bytes5(old), Redirect::Bytes5(new)) => text_poke::write_bp5(va as usize, &old, &new),
-        // A Word can only be replaced by a Word, and the encoders give one
-        // form per ISA.
+        // Encoders emit one form per ISA, so a Word is never replaced by bytes.
         (Redirect::Word(_), Redirect::Bytes5(_)) => return Err(Reason::Format),
     };
     r.map_err(|_| Reason::Poke)
 }
 
-/// Put an entry this apply redirected back as it was.
+/// Swap a redirected entry back to the bytes saved before the write.
 fn restore_entry(s: &patch::Saved) -> Result<(), Reason> {
     let jmp = patch::redirect(ISA, s.va, s.body)?;
     swap_entry(s.va, jmp, s.restore())
 }
 
-/// The bounded grace period every apply ends with.
+/// On a QSBR miss the apply stays, recorded as `GraceMissed`.
 fn grace(done: Reason) -> Reason {
     if azos_sync::qsbr::synchronize_rcu_for(Some(azos_limits::LIVEPATCH_GRACE_MS as u64)) {
         done
@@ -178,7 +141,7 @@ fn apply_blob(blob: &mut [u8], floor: u32, seen: &mut Seen) -> Result<Reason, Re
         text: (ts as u64, te as u64),
         rows: &rows[..nrows],
         sha256: &|b| azos_crypto::sha256::sha256(b),
-        // No update key installed: nothing verifies (as the OTA refuses).
+        // No update key: refuse, same as OTA.
         verify: &|s, digest| {
             !azos_crypto::sig::TrustedKeys::is_empty(&keys) && s.verify(&keys, azos_crypto::sig::RsigKind::Livepatch, digest)
         },
@@ -195,12 +158,8 @@ fn apply_blob(blob: &mut [u8], floor: u32, seen: &mut Seen) -> Result<Reason, Re
     let pool = isa::patch_pool();
     let (pool, elen) = ((pool.0 as u64, pool.1 as u64), patch::entry_len(ISA));
 
-    // Reserve the pool, a slot and the entries; the pool is given back only
-    // if nothing was written (every refusal below until the first body). The
-    // entries stay claimed through the write phase, so a second apply naming
-    // one of them is refused here instead of passing the entry check against
-    // bytes the first is about to overwrite (on x86_64 `write_bp5` takes the
-    // old bytes as read), and a patch in force keeps them claimed.
+    // Claim pool, slot, and entries before any write. Give pool bytes back only if nothing was written.
+    // Held so a second apply cannot sample bytes `write_bp5` must match. A live patch keeps the claim.
     let mut sites = [0u64; patch::MAX_FUNCS];
     for (o, f) in sites.iter_mut().zip(&v.funcs[..v.nfuncs]) {
         *o = patch::site(ISA, f.old_va);
@@ -225,7 +184,6 @@ fn apply_blob(blob: &mut [u8], floor: u32, seen: &mut Seen) -> Result<Reason, Re
         }
     };
 
-    // Everything that can be refused before a byte is written.
     let mut rec = [patch::Saved::default(); patch::MAX_FUNCS];
     let mut jumps = [Redirect::Word(0); patch::MAX_FUNCS];
     let prep = (|| {
@@ -250,7 +208,6 @@ fn apply_blob(blob: &mut [u8], floor: u32, seen: &mut Seen) -> Result<Reason, Re
         return Err(e);
     }
 
-    // The bodies, then the entries.
     let mut written = false;
     for i in 0..v.nfuncs {
         let f = &v.funcs[i];
@@ -278,8 +235,7 @@ fn apply_blob(blob: &mut [u8], floor: u32, seen: &mut Seen) -> Result<Reason, Re
     Ok(reason)
 }
 
-/// Verify and apply the blob in `blob` (consumed: its relocations are bound
-/// in place). `floor` is the OTA `min_sec_epoch`. Records the outcome.
+/// Verify and apply `blob` (relocations are bound in place). `floor` is the OTA `min_sec_epoch`.
 fn apply(blob: &mut [u8], floor: u32) {
     let name = u64::from_be_bytes(azos_crypto::sha256::sha256(blob)[..8].try_into().unwrap_or([0; 8]));
     let mut seen = Seen { row: u32::MAX, va: 0 };
@@ -287,10 +243,8 @@ fn apply(blob: &mut [u8], floor: u32) {
     record(seen.row, name, seen.va, reason);
 }
 
-/// Boot, after the topology, the volume, the boot record and the text
-/// writer, before any other CPU runs: apply what the signed topology
-/// admits. A row whose blob is not on the volume decides nothing and says
-/// so; with the feature off, each row of this ISA is refused on the record.
+/// After topology, volume, boot record, and the text writer; before any other CPU.
+/// A missing blob is only logged. With the feature off, each row of this ISA is recorded as refused.
 pub(crate) fn install_livepatch() {
     let Some(topo) = azos_topology::get() else { return };
     let rows = topo.livepatches();
@@ -308,7 +262,7 @@ pub(crate) fn install_livepatch() {
             record(i as u32, name, 0, Reason::NoFloor);
             continue;
         };
-        // 8.3 name from the row's own hash: unique per blob, no long names.
+        // 8.3 name from the first 4 hash bytes: one name per blob, fits FAT.
         let mut path = *b"/fat/PATCH/00000000.PCH";
         for (k, b) in row.sha256[..4].iter().enumerate() {
             path[11 + 2 * k] = b"0123456789ABCDEF"[(b >> 4) as usize];
@@ -339,7 +293,7 @@ fn read_blob(path: &[u8]) -> Blob {
         return Blob::Absent;
     }
     let mut buf = alloc::vec::Vec::new();
-    // One byte past the bound tells "exactly full" from "larger".
+    // One byte past the cap separates a full blob from a larger one.
     if buf.try_reserve_exact(max + 1).is_err() {
         azos_fs::vfs_close(&mut fds, fd);
         return Blob::TooLarge;

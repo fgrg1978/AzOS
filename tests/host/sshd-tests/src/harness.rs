@@ -82,6 +82,13 @@ pub struct TestEnv {
     pub no_host_key: bool,
     /// The kernel refuses the report of an admitted login.
     pub refuse_admit: bool,
+    /// The kernel gives no KEXINIT cookie.
+    pub no_kex_cookie: bool,
+    /// The kernel's unspent cookie, as `sign_kex` checks it.
+    pub cookie: Option<[u8; 16]>,
+    /// Hashes the kernel signed through `sign_kex`: the session ids it witnessed.
+    pub kex_signed: Vec<[u8; 32]>,
+    pub host_signs: u32,
 }
 
 impl Env for TestEnv {
@@ -106,7 +113,37 @@ impl Env for TestEnv {
         self.probes.push((user.to_vec(), key));
     }
 
+    fn kex_cookie(&mut self) -> Option<[u8; 16]> {
+        if self.no_kex_cookie {
+            return None;
+        }
+        let mut c = [0u8; 16];
+        self.random(&mut c);
+        self.cookie = Some(c);
+        self.cookie
+    }
+
+    /// As the kernel does: the 4th string is a KEXINIT carrying the cookie, which is spent; the signed hash is kept as the session id.
+    fn sign_kex(&mut self, input: &[u8]) -> Option<[u8; 64]> {
+        let cookie = self.cookie.take()?;
+        let mut fields = Reader::new(input);
+        for _ in 0..3 {
+            fields.string()?;
+        }
+        let i_s = fields.string()?;
+        for _ in 0..4 {
+            fields.string()?;
+        }
+        if fields.remaining() != 0 || i_s.first() != Some(&MSG_KEXINIT) || !i_s[1..].starts_with(&cookie) || self.no_host_key {
+            return None;
+        }
+        let h: [u8; 32] = Sha256::digest(input).into();
+        self.kex_signed.push(h);
+        Some(azos_crypto::ed25519::sign_message(&host_seed(), &h))
+    }
+
     fn sign_host(&mut self, msg: &[u8]) -> Option<[u8; 64]> {
+        self.host_signs += 1;
         (!self.no_host_key).then(|| azos_crypto::ed25519::sign_message(&host_seed(), msg))
     }
 }

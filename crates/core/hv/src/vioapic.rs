@@ -1,28 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Virtual IOAPIC (Intel 82093AA, version 0x20 with the EOI register):
-//! redirection entries, edge and level lines, and the EOI that clears a level
-//! entry's remote IRR.
-//!
-//! Pure model. [`Vioapic::set_irq`] is the pin, [`Vioapic::mmio_read`] /
-//! [`Vioapic::mmio_write`] the window, [`deliver_effect`] a vLAPIC
-//! [`Effect::Eoi`]. What it sends is a [`Msgs`] batch of [`Ipi`]s.
+//! Virtual IOAPIC (Intel 82093AA, version 0x20 with the EOI register).
 
 use crate::vlapic::{route, Delivery, Effect, Fault, Ipi, Shorthand, Vlapic};
 
 /// Where the IOAPIC window sits on a PC.
 pub const IOAPIC_DEFAULT_BASE: u64 = 0xFEC0_0000;
-/// Bytes of the window: `IOREGSEL`, `IOWIN` and the EOI register.
 pub const IOAPIC_WINDOW: u64 = 0x1000;
-/// Interrupt inputs.
 pub const PINS: usize = 24;
 
 const REG_SEL: u64 = 0x00;
 const REG_WIN: u64 = 0x10;
 const REG_EOI: u64 = 0x40;
 
-/// `IOAPICVER`: version 0x20 (the EOI register exists), the highest
-/// redirection entry in bits 23:16.
+/// `IOAPICVER`: version 0x20 (the EOI register exists), the highest redirection entry in bits 23:16.
 const VERSION: u32 = 0x20 | (PINS as u32 - 1) << 16;
 
 const RTE_LOGICAL: u64 = 1 << 11;
@@ -44,7 +35,6 @@ const NO_MSG: Ipi = Ipi {
     shorthand: Shorthand::None,
 };
 
-/// The messages one IOAPIC operation produced: at most one per pin.
 #[derive(Clone, Copy, Debug)]
 pub struct Msgs {
     buf: [Ipi; PINS],
@@ -57,7 +47,7 @@ impl Msgs {
     }
 
     fn push(&mut self, m: Ipi) {
-        // One message per pin per operation: a batch cannot overflow.
+        // At most one message per pin in one call, so `n` stays inside `buf`.
         self.buf[self.n] = m;
         self.n += 1;
     }
@@ -89,7 +79,6 @@ impl Default for Msgs {
     }
 }
 
-/// One VM's IOAPIC.
 #[derive(Clone, Debug)]
 pub struct Vioapic {
     base: u64,
@@ -122,13 +111,10 @@ impl Vioapic {
         self.rte[pin] & RTE_LEVEL != 0
     }
 
-    /// Whether the line is in its active state (polarity applied).
     fn asserted(&self, pin: usize) -> bool {
         self.line[pin] ^ (self.rte[pin] & RTE_LOW_POLARITY != 0) || self.latched >> pin & 1 != 0
     }
 
-    /// Send the entry's message. A level-triggered one stays outstanding
-    /// (remote IRR) until that vector's EOI.
     fn fire(&mut self, pin: usize, out: &mut Msgs) {
         let e = self.rte[pin];
         let Some(delivery) = Delivery::from_bits((e >> 8 & 7) as u32) else { return };
@@ -151,9 +137,8 @@ impl Vioapic {
         });
     }
 
-    /// Drive input `pin` to `level`. An edge sends on the rising active edge; a
-    /// level sends while active and no message is outstanding. A masked entry
-    /// drops an edge and holds a level until unmasked.
+    /// Edge-triggered: send on the rising active edge. Level-triggered: send while active, if no message is outstanding.
+    /// A masked entry drops an edge and holds a level until it is unmasked.
     pub fn set_irq(&mut self, pin: usize, level: bool) -> Msgs {
         let mut out = Msgs::new();
         if pin >= PINS {
@@ -175,9 +160,8 @@ impl Vioapic {
         out
     }
 
-    /// Raise `pin` once, with no line to lower (`Vcpu::inject`). An edge is one
-    /// edge. A level stays active until its message goes out, so two events
-    /// before the EOI are one interrupt and neither is lost.
+    /// Raise `pin` once. There is no line to lower afterwards.
+    /// A level stays active until its message goes out, so two events before the EOI are one interrupt and neither is lost.
     pub fn pulse(&mut self, pin: usize) -> Msgs {
         let mut out = Msgs::new();
         if pin >= PINS {
@@ -195,8 +179,7 @@ impl Vioapic {
         out
     }
 
-    /// A vLAPIC EOI of level-triggered `vector`: those entries are no longer
-    /// outstanding, and one whose line is still active sends again.
+    /// A vLAPIC EOI for level-triggered `vector`. Those entries are no longer outstanding. A line that is still active sends again.
     pub fn eoi(&mut self, vector: u8) -> Msgs {
         let mut out = Msgs::new();
         for pin in 0..PINS {
@@ -244,7 +227,6 @@ impl Vioapic {
                         self.rirr &= !(1 << pin);
                         self.latched &= !(1 << pin);
                     } else if !self.masked(pin) && self.asserted(pin) && self.rirr >> pin & 1 == 0 {
-                        // Unmasking a level entry whose line is active.
                         self.fire(pin, &mut out);
                     }
                 } else {
@@ -264,7 +246,7 @@ impl Vioapic {
         Ok(gpa - self.base)
     }
 
-    /// An `Exit::Mmio` read inside the window (32-bit accesses only).
+    /// A 32-bit read inside the window.
     pub fn mmio_read(&self, gpa: u64, size: u8) -> Result<u32, Fault> {
         Ok(match self.offset(gpa, size)? {
             REG_SEL => self.sel as u32,
@@ -273,7 +255,7 @@ impl Vioapic {
         })
     }
 
-    /// An `Exit::Mmio` write inside the window. Writing an entry can send.
+    /// A write inside the window. Writing a redirection entry can send.
     pub fn mmio_write(&mut self, gpa: u64, size: u8, val: u32) -> Result<Msgs, Fault> {
         Ok(match self.offset(gpa, size)? {
             REG_SEL => {
@@ -287,13 +269,12 @@ impl Vioapic {
     }
 }
 
-/// Route `msgs` to the VM's vCPUs. Mask of vCPUs that received any.
+/// Hand `msgs` to the VM's vCPUs. Bits set are vCPUs that received one.
 pub fn deliver_all(apics: &mut [Vlapic], msgs: &Msgs) -> u64 {
     msgs.as_slice().iter().fold(0, |hit, m| hit | route(apics, None, m))
 }
 
-/// Pulse each set bit of `lines` (bit `n` is pin `n`, as `GuestCtx::irqs`)
-/// and route what that sends. Mask of vCPUs that received a message.
+/// Pulse each set bit of `lines` (bit `n` is pin `n`, same layout as `GuestCtx::irqs`) and route the result. The mask is the vCPUs that got a message.
 pub fn pulse_lines(apics: &mut [Vlapic], ioapic: &mut Vioapic, lines: u64) -> u64 {
     let mut hit = 0;
     for pin in (0..PINS).filter(|&p| lines >> p & 1 != 0) {
@@ -303,9 +284,8 @@ pub fn pulse_lines(apics: &mut [Vlapic], ioapic: &mut Vioapic, lines: u64) -> u6
     hit
 }
 
-/// Apply vCPU `src`'s [`Effect`]: send an IPI, or broadcast a level EOI and
-/// send what that releases. [`Effect::Remapped`] is the handler's (the window
-/// moved) and does nothing here. Mask of vCPUs that received a message.
+/// Send an IPI, or broadcast a level EOI and send what that frees.
+/// [`Effect::Remapped`] belongs to the handler (the window moved) and is ignored here. The mask is which vCPUs received a message.
 pub fn deliver_effect(apics: &mut [Vlapic], ioapic: &mut Vioapic, src: usize, e: Effect) -> u64 {
     match e {
         Effect::None | Effect::Remapped => 0,

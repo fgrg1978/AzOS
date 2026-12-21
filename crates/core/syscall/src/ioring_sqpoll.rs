@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! One kernel task per polled ring, at the owner's priority, only when the topology row declares `sqpoll_idle_ms`. It passes while entries arrive. After `idle_ms` of an empty queue it parks until a submit, the earliest parked timer, or one millisecond while a notify wait is parked. The notify wake does not reach it.
+//! One kernel task per polled ring, at the owner's base priority and never for a real-time owner, only when the topology row declares `sqpoll_idle_ms`. It passes while entries arrive. After `idle_ms` of an empty queue it parks until a submit, the earliest parked timer, or one millisecond while a notify wait is parked. The notify wake does not reach it.
 //! When the ring is destroyed or the owner exits, the pass reads `Gone`. Every entry is decided by `run_pass`, the same as a submitted one.
 
+use azos_records::{kprintln, kwarn};
 use azos_time::{now, TIMER_FREQ};
 use azos_ipc::io_ring::{self, SqpollHooks, SqpollPark, SqpollPass};
 
@@ -15,8 +16,9 @@ pub fn install() {
     io_ring::io_ring_register_sqpoll(&HOOKS);
 }
 
-/// `OP_SQPOLL_START`'s task: named `ioring-sqpoll`, at the owner's priority,
-/// pinned to a hart OTHER than the owner's. Created with
+/// `OP_SQPOLL_START`'s task: named `ioring-sqpoll`, at the owner's base priority (a lent
+/// boost never puts it in the real-time band; a real-time owner is refused, recorded
+/// under `topo_sched::SITE_SQPOLL_RT_OWNER`, and keeps submitting), pinned to a hart OTHER than the owner's. Created with
 /// `try_task_create_affinity`, which is fallible and is also what `fork` uses
 /// from a syscall.
 ///
@@ -29,11 +31,19 @@ pub fn install() {
 /// to the next one after the owner's. `pass` runs in the owner's submit
 /// syscall, so the current hart is the owner's.
 fn spawn(r: u32, owner_tid: u32) -> Option<u32> {
-    let prio = azos_sched::task_priority(owner_tid)?;
+    if azos_sched::thread_is_realtime(owner_tid) && !cfg!(feature = "sqpoll-rt-owner-banded-canary") {
+        crate::topo_sched::record_refusal(crate::topo_sched::SITE_SQPOLL_RT_OWNER, owner_tid);
+        return None;
+    }
+    let prio = if cfg!(feature = "sqpoll-rt-owner-banded-canary") {
+        azos_sched::task_priority(owner_tid)?
+    } else {
+        azos_sched::scheduler::task_base_priority(owner_tid)?
+    };
     let harts = azos_sched::smp::NUM_ONLINE_CPUS.load(core::sync::atomic::Ordering::Acquire);
     if harts < 2 {
         crate::topo_sched::record_refusal(crate::topo_sched::SITE_SQPOLL_SHARED_HART, owner_tid);
-        azos_records::kwarn!(
+        kwarn!(
             "[SQPOLL] refused for tid {}: one online hart, the poller would share it with its owner",
             owner_tid);
         return None;
@@ -104,7 +114,7 @@ fn poller(arg: usize) {
     }
     // Under `-icount` a tick count is an instruction count, so `busy` is the
     // hart time the poller spent in passes and `life` the time it existed.
-    azos_records::kprintln!(
+    kprintln!(
         "[SQPOLL] ring={:#x} passes={} empty={} parks={} ran={} busy_ticks={} life_ticks={} hart={}->{}",
         r, passes, empty, parks, ran, busy, now().wrapping_sub(born),
         first_hart, azos_sched::current_task_hart()

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! HMAC-SHA256 (RFC 4231 case 6, key longer than a block) and HKDF-SHA256
-//! (RFC 5869 appendix A.1 to A.3).
+//! HMAC-SHA256 (RFC 4231 case 6, key longer than a block) and HKDF-SHA256 (RFC 5869 appendix A.1 to A.3).
 
 mod common;
 use azos_crypto::hkdf::{expand, extract, hkdf, hmac_sha256, MAX_OKM};

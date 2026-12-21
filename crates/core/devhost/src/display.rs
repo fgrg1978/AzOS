@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Display` interface the kernel hosts: connector 0.
-//!
-//! The screen is a [`Scanout`](azos_devif::Scanout) ([`set_scanout`]). Claim
-//! retires the text console; release and the holder's exit give it back.
-//!
-//! A surface is bands of read-write `Contig`, each a whole-row run, pinned and
-//! copied from the direct map. `Contig` is one physical run and never
-//! copy-on-write, so the frames stay for the life of the surface. Present
-//! holds no lock across the copy; only the claim holder reaches a surface.
-//! After the copy, one `PORT_EVENT_TIMER` on the attached port.
+//! Kernel `Display` host for connector 0: a [`Scanout`](azos_devif::Scanout) from [`set_scanout`]. Claim retires the text console; release and the holder's exit give it back.
+//! Bands are pinned read-write `Contig`: one physical run, never copy-on-write, so the frames stay for the life of the surface. Whole rows are copied from the direct map. Present holds no lock across the copy. Only the claim holder reaches a surface. After the copy, one `PORT_EVENT_TIMER` on the attached port.
 
 use azos_abi::cap::{CapHandle, CapPerms};
 use azos_abi::invoke::{op, CLASS_CTL};
@@ -25,8 +17,7 @@ use azos_sync::SpinLock;
 
 use crate::caller::Caller;
 
-/// One band of a surface: an object that holds `rows` whole rows, the first
-/// of them screen row `top`.
+/// `rows` whole screen rows, the first of them row `top`.
 #[derive(Clone, Copy)]
 struct Band {
     /// The MemObj, by packed reference; the kernel holds a pinned reference.
@@ -54,7 +45,6 @@ struct Surf {
 impl Surf {
     const FREE: Surf = Surf { live: false, stride: 0, covered: 0, n: 0, bands: [Band::NONE; BANDS_MAX] };
 
-    /// Make the slot a surface of row stride `stride` with no bands.
     fn start(&mut self, stride: u32) {
         self.live = true;
         self.stride = stride;
@@ -62,7 +52,6 @@ impl Surf {
         self.n = 0;
     }
 
-    /// The band that holds screen row `row`.
     fn band_of(&self, row: u32) -> Option<Band> {
         let bands = &self.bands[..self.n];
         let i = bands.partition_point(|b| b.top + b.rows <= row);
@@ -123,8 +112,7 @@ fn describe(tid: u32, st: &State) -> Option<ConnectorInfo> {
     Some(info)
 }
 
-/// Capability `raw` as a `T` with `need`, resolved in place. A missing right is
-/// a typed denial; anything else is `BAD_ARGUMENT`. Attaching pins, so `CTL`.
+/// Capability `raw` as a `T` with `need`, resolved in place. A missing right is a typed denial; anything else is `BAD_ARGUMENT`. Attaching pins, so `CTL`.
 pub(crate) fn resolve<T: CapTarget>(who: &Caller, raw: u32, need: CapPerms) -> Result<u32, u32> {
     let cap: Cap<T> = Cap::from_raw(CapHandle::from_raw(raw));
     match azos_caps::cap_store::with_table(who.tid, |t| t.get_op(cap, need, op(T::TYPE.kind(), CLASS_CTL, 0))) {
@@ -154,7 +142,7 @@ pub(crate) fn unpin(obj: u32) {
     let _ = memobj_release_ref(MEMOBJ_KERNEL_OWNER, obj);
 }
 
-/// Give back the kernel's reference on every band of `s`.
+/// Give back the kernel's reference on every band.
 fn unpin_all(s: &Surf) {
     for b in &s.bands[..s.n] {
         unpin(b.obj);
@@ -191,8 +179,7 @@ fn teardown(st: &mut State, tid: u32) {
     }
 }
 
-/// `tid` is gone: if it held the claim, the console returns. The kernel's pins
-/// are its own, so the order against capability release does not matter.
+/// If `tid` held the claim, the console returns. The kernel's pins are its own, so the order against capability release does not matter.
 pub fn release_all(tid: u32) {
     let mut st = STATE.lock();
     if st.claim.holder() == Some(tid) {
@@ -200,7 +187,6 @@ pub fn release_all(tid: u32) {
     }
 }
 
-/// The `Display` interface served for one caller.
 pub struct Server(pub Caller);
 
 impl Server {
@@ -415,8 +401,7 @@ impl azos_devif::Display for Server {
                 let len = band.rows as usize * stride as usize;
                 // Rows fit 16 bits: they lie inside the screen the rectangle was checked against.
                 let (Ok(y), Ok(h)) = (u16::try_from(row), u16::try_from(take)) else { return Out::err(outcome::FAULT) };
-                // SAFETY: the kernel pins this contiguous run and the direct map covers
-                // it; `rows * stride` bytes are rows by `band_take`. The client writes, so atomics.
+                // SAFETY: the kernel pins this contiguous run and the direct map covers it; `rows * stride` bytes are rows by `band_take`. The client writes, so atomics.
                 let src = unsafe { core::slice::from_raw_parts(src, len) };
                 let copied = sc.copy_rect(src, stride, band.top, Rect { x: r.x, y, w: r.w, h });
                 if !copied {
@@ -468,5 +453,4 @@ impl azos_devif::Display for Server {
     }
 }
 
-/// The row of `Display` in the kernel's endpoint table.
 pub const ROW: crate::row::Hosted = crate::hosted!(azos_devif::key::DISPLAY, azos_devif::DisplayIdl, Server);

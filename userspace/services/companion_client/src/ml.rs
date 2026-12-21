@@ -1,70 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The behaviour engine as a client of the `Infer` interface: the part with no
-//! system call in it, which the host suite includes by path.
-//!
-//! The engine asks the inference service (`MLSRV.ELF`, `endpoint.infer`) for a
-//! class once per cycle and waits for it for a bounded time. Every way a call
-//! can end that is not a class is a missing verdict, and L1 holds a stop on a
-//! missing verdict (`behave::Ml::Missing`): the engine never drives on a
-//! verdict it did not get. The mapping from the ways a call ends to
-//! [`MlOutcome`] is [`outcome_of_code`], [`outcome_of_error`] and
-//! [`Caller`]'s timeout, and nothing else decides.
-//!
-//! # No floating point
-//!
-//! The model takes four `f32` and answers three. The readings are `u16`
-//! millimetres and this program is built without floating point, so the input
-//! is built with integer arithmetic ([`f32_bits_of_milli`], correctly rounded,
-//! equal to `n as f32 / 1000.0` for every `n`) and the class is the argmax of
-//! the logits' bit patterns ([`argmax3_bits`], equal to the float comparison).
-//!
-//! # The tensors are lent, not moved
-//!
-//! `Infer::infer` takes its two tensors as `Cap<Tensor>`, which move: the
-//! caller would lose the object the answer is written in. [`Lending`] turns the
-//! two entries of the request into copies the kernel makes (`CAP_MODE_DUP`,
-//! with the rights a tensor needs and no more), so the engine keeps its two
-//! objects for its life and reads the output from its own end after the reply.
+//! Infer client with no system call, included by path from the host suite. Anything other than a class is a missing verdict, and L1 stops on that.
+//! Millimetre readings become `f32` bits with integer arithmetic. The two tensors are lent (`CAP_MODE_DUP`), not moved.
 
-/// The model the engine runs: the first eight bytes of the SHA-256 of the
-/// manifest of `/fat/BEHAVIOR.MBL` (`azos_devif::infer::model_ref`),
-/// little-endian. The build checks it (`tools/image/make_mbl.py
-/// --expect-ref-from`, `mk/images.mk`), so a bundle built from other weights,
-/// another cost table or another name fails the build until this line says
-/// what it is.
+/// First eight bytes of the SHA-256 of `/fat/BEHAVIOR.MBL`'s manifest, little-endian. The build checks this (`make_mbl.py --expect-ref-from`).
 pub const BEHAVIOR_MODEL_REF: u64 = 0xb51c47d0518116ac;
 
-/// The endpoint the service serves the `Infer` interface on: the name behind
-/// the topology target `endpoint.infer`.
 pub const INFER_ENDPOINT: &[u8] = b"infer";
 
-/// The `MLP`'s classes (`azos_ml::CLASS_NAMES`).
 pub const CLASS_GO: u8 = 0;
 pub const CLASS_TURN: u8 = 1;
 pub const CLASS_STOP: u8 = 2;
-/// Number of classes; anything at or above is malformed.
+/// Anything at or above this is malformed.
 pub const CLASSES: u8 = 3;
 
-/// How one cycle's request ended.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MlOutcome {
-    /// The service answered with this class.
     Verdict(u8),
-    /// No reply within the budget, or the service refused the call because its
-    /// signed worst case does not fit the deadline.
+    /// No reply in the budget, or the signed worst case does not fit the deadline.
     Late,
-    /// The call did not reach a server that could run the model: nobody serves
-    /// the endpoint, or it holds no such model (an unsigned bundle is not
-    /// loaded), is not ready, or is busy.
+    /// Nobody serves the endpoint, it holds no such model, or it is not ready or busy.
     Unavailable,
-    /// It answered, but not with a class (a failed run, a reply of another
-    /// model, logits that are not numbers, a class out of range).
+    /// Answered, but not with a class: failed run, other model, non-numeric logits, or a class out of range.
     Malformed,
 }
 
 impl MlOutcome {
-    /// The outcome as one word, for the helper thread to hand across.
+    /// One word for the helper thread to hand across.
     pub const fn to_word(self) -> u32 {
         match self {
             MlOutcome::Verdict(c) => c as u32,
@@ -74,8 +36,6 @@ impl MlOutcome {
         }
     }
 
-    /// [`MlOutcome::to_word`]'s inverse; a word that is none of them is
-    /// `Malformed`.
     pub const fn from_word(w: u32) -> MlOutcome {
         match w {
             0..=0xFF => MlOutcome::Verdict(w as u8),
@@ -86,21 +46,16 @@ impl MlOutcome {
     }
 }
 
-/// What the topology's grant of the inference endpoint is, from the return of
-/// `cap_lookup_endpoint`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Grant {
     /// The row grants none: no model is asked.
     None,
-    /// The task holds it.
     Held(u32),
-    /// The row grants it and the task does not hold it (or the lookup failed
-    /// some other way): a model was meant to run and cannot, so every verdict
-    /// is missing.
+    /// The row grants it and this task does not hold it: every verdict is missing.
     Unheld,
 }
 
-/// Only `NotFound` is "granted none"; every other failure is [`Grant::Unheld`].
+/// Only `NotFound` is "granted none". Every other failure is [`Grant::Unheld`].
 pub fn grant_of(ret: isize) -> Grant {
     if ret > 0 {
         Grant::Held(ret as u32)
@@ -111,10 +66,8 @@ pub fn grant_of(ret: isize) -> Grant {
     }
 }
 
-/// This cycle's verdict. With L1 on, the model is asked only on two fresh
-/// distances, and a cycle without them has no verdict to wait for: it is
-/// missing, so the robot stops (a dead rangefinder is the case where the floor
-/// is gone, and the model must not turn itself off there). `ask` is the call.
+/// With L1 on, ask only on two fresh distances. Without them the verdict is missing, so the robot stops.
+/// A dead rangefinder is where the floor is gone, and the model must not turn itself off there.
 pub fn verdict_for(
     avoid: bool,
     front_mm: Option<u16>,
@@ -132,7 +85,7 @@ pub fn verdict_for(
     }
 }
 
-/// The verdict L1 acts on for `outcome`.
+/// Non-classes are `Ml::Missing`.
 pub fn verdict_of(outcome: MlOutcome) -> crate::behave::Ml {
     use crate::behave::Ml;
     match outcome {
@@ -149,33 +102,26 @@ use azos_abi::ipc_msg::{CAP_MODE_DUP, CAP_MODE_MOVE};
 use azos_devif::infer::{Done, Tensor, HINT_NONE};
 use azos_devif::{outcome, Cap, IdlError, IdlResult, InferCall, InferClient, MsgDesc, Out, Transport};
 
-/// Bytes of the output tensor: the three logits as `f32`. (The input is
-/// [`input_words`]: four of them, 16 bytes, which is what the bundle's manifest
-/// says.)
+/// Three logits as `f32`. The input is [`input_words`]: four words, 16 bytes.
 pub const OUTPUT_BYTES: usize = 12;
 
 /// `0.5f32`.
 const HALF_BITS: u32 = 0x3F00_0000;
 /// `0.9f32`.
 const NINE_TENTHS_BITS: u32 = 0x3F66_6666;
-/// A quiet NaN: what the output is filled with before a call, so an `OK` that
-/// wrote nothing reads as malformed and never as a class.
+/// Quiet NaN written before the call, so an `OK` that wrote nothing is malformed, never a class.
 pub const POISON_BITS: u32 = 0x7FC0_0000;
 
-/// What the server may do with the input: read it and map it.
 const INPUT_RIGHTS: u16 = CapPerms::READ.union(CapPerms::MAP).bits() as u16;
-/// What the server may do with the output: read, write and map it.
 const OUTPUT_RIGHTS: u16 = CapPerms::RW.union(CapPerms::MAP).bits() as u16;
 
-/// The bit pattern of `n as f32 / 1000.0`, by integer arithmetic only,
-/// rounded to nearest even as the hardware division does.
+/// Bit pattern of `n as f32 / 1000.0`, integer only, rounded to nearest even.
 pub fn f32_bits_of_milli(n: u16) -> u32 {
     if n == 0 {
         return 0;
     }
     let num = n as u64;
-    // The exponent e with 2^e <= n / 1000 < 2^(e + 1): n is 1..=65535, so the
-    // value is 0.001..65.535 and e is -10..=6.
+    // Exponent e with 2^e <= n/1000 < 2^(e+1). n is 1..=65535, so e is -10..=6.
     let mut e: i32 = -10;
     while e < 6 {
         let next = e + 1;
@@ -201,14 +147,11 @@ pub fn f32_bits_of_milli(n: u16) -> u32 {
     (((e + 127) as u32) << 23) | (q as u32 & 0x007F_FFFF)
 }
 
-/// The input tensor for the two range readings, as `f32` bit patterns.
 pub fn input_words(front_mm: u16, right_mm: u16) -> [u32; 4] {
     [f32_bits_of_milli(front_mm), f32_bits_of_milli(right_mm), HALF_BITS, NINE_TENTHS_BITS]
 }
 
-/// The class of the largest of three logits given as `f32` bit patterns: the
-/// first of equal ones, as the float comparison `v[i] > v[best]` takes it. `None` when a logit is
-/// not a finite number (NaN, an infinity): the model did not answer.
+/// Largest of three `f32` bit patterns. Ties keep the first, as `v[i] > v[best]` does. `None` if a logit is not finite.
 pub fn argmax3_bits(l: [u32; 3]) -> Option<u8> {
     // Sign-magnitude to an order-preserving key; -0.0 is +0.0, as in `>`.
     let key = |b: u32| -> Option<u32> {
@@ -228,8 +171,7 @@ pub fn argmax3_bits(l: [u32; 3]) -> Option<u8> {
     Some(best as u8)
 }
 
-/// The transport that lends the request's capabilities instead of moving them
-/// (see the module doc): entry 0 is the input, entry 1 the output.
+/// Duplicates caps requested for transfer, retaining the originals. Entry 0 is the input, entry 1 the output.
 pub struct Lending<T>(pub T);
 
 impl<T: Transport> Transport for Lending<T> {
@@ -245,20 +187,15 @@ impl<T: Transport> Transport for Lending<T> {
     }
 }
 
-/// The loop's two tensor memory objects, as the code that owns them lets this
-/// file touch them.
 pub trait TensorMem {
-    /// Write the input and poison the output. `false`: the objects cannot be
-    /// written (the call is not made).
+    /// Write the input and poison the output. `false`: the call is not made.
     fn prepare(&mut self, input: [u32; 4]) -> bool;
     /// The three logits the server wrote. `None`: the output cannot be read.
     fn output(&mut self) -> Option<[u32; 3]>;
 }
 
-/// Why a call ended as it did, for the loop's one-shot line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
-    /// A class came back.
     Served,
     /// The service answered with this outcome code (`azos_devif::outcome`).
     Code(u32),
@@ -268,12 +205,10 @@ pub enum Why {
     Memory,
     /// `OK`, but the output holds no finite logits.
     BadLogits,
-    /// `OK`, but another model than the one asked for answered
-    /// (the reply's `model_hash`).
+    /// `OK`, but the reply's `model_hash` is not the model asked for.
     WrongModel(u64),
 }
 
-/// One call, finished.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Attempt {
     pub outcome: MlOutcome,
@@ -285,23 +220,14 @@ pub struct Attempt {
 }
 
 impl Attempt {
-    /// A call that produced no class: `outcome` is what the loop is told.
     pub const fn missing(outcome: MlOutcome, why: Why) -> Attempt {
         Attempt { outcome, why, done: Done { model_hash: 0, variant_id: 0, backend: 0, latency_us: 0, energy_uj: 0 }, logits: [0; 3] }
     }
 }
 
-/// The outcome of a service that answered with `code` instead of a run.
-///
-/// `REFUSED` is the broker saying no variant's signed worst case fits the
-/// deadline: the call came too late to be worth running, so it is `Late`. A
-/// service that holds no such model, is not ready, is busy or has no backend
-/// is `Unavailable`. Anything else (a tensor of the wrong size, a failed run,
-/// a capability it would not take, a code this client does not know) is a
-/// service that answered and did not make sense: `Malformed`.
+/// `REFUSED` (no signed worst case fits the deadline) is `Late`. No model, not ready, busy, or no backend is `Unavailable`. Anything else is `Malformed`.
 pub fn outcome_of_code(code: u32) -> MlOutcome {
-    // Canary `infer-refusal-canary` (host suite only, never enabled by a build): a
-    // refusal passes as a class. The suite must catch it.
+    // Canary `infer-refusal-canary` (host suite only, never enabled by a build): a refusal passes as a class. The suite must catch it.
     if cfg!(feature = "infer-refusal-canary") {
         return MlOutcome::Verdict(0);
     }
@@ -314,12 +240,7 @@ pub fn outcome_of_code(code: u32) -> MlOutcome {
     }
 }
 
-/// The outcome of a call that returned an error instead of an answer.
-///
-/// A deadline that had passed (before the call was queued, or on the server's
-/// side) is `Late`. A call that never reached a server (no capability, nobody
-/// serving, the server died, a node that is gone, refused to cross) is
-/// `Unavailable`. A reply that was not the interface's is `Malformed`.
+/// A passed deadline is `Late`. No server reached is `Unavailable`. A reply that is not the interface's is `Malformed`.
 pub fn outcome_of_error(e: IdlError) -> MlOutcome {
     match e {
         IdlError::DeadlineExpired => MlOutcome::Late,
@@ -331,10 +252,7 @@ pub fn outcome_of_error(e: IdlError) -> MlOutcome {
     }
 }
 
-/// One `Infer::infer` of the model `model_ref` on the readings, through
-/// `transport`, before the absolute `deadline_ns` (monotonic clock; the
-/// service reads it from the message and refuses a call it cannot make in
-/// time). `input` and `output` are the loop's two tensor objects.
+/// One `Infer::infer` before absolute `deadline_ns` (monotonic). The service refuses a call it cannot finish in time.
 pub fn infer_once<T: Transport, M: TensorMem>(
     transport: T,
     mem: &mut M,
@@ -356,9 +274,8 @@ pub fn infer_once<T: Transport, M: TensorMem>(
     if code != outcome::OK {
         return Attempt::missing(outcome_of_code(code), Why::Code(code));
     }
-    // A reply from another model than the one asked for: the bundle was
-    // replaced under the loop. Canary `infer-model-canary` (host suite only)
-    // skips the check.
+    // The model bundle can be replaced while this loop runs.
+    // Canary `infer-model-canary` (host suite only) skips the check.
     if done.model_hash != model_ref && !cfg!(feature = "infer-model-canary") {
         return Attempt::missing(MlOutcome::Malformed, Why::WrongModel(done.model_hash));
     }
@@ -371,26 +288,22 @@ pub fn infer_once<T: Transport, M: TensorMem>(
     }
 }
 
-/// The call and its wait, which only the ring-3 helper can do: the service may
-/// never answer, and a blocked call has no timeout of its own.
+/// A blocked call has no timeout of its own, so the caller waits outside it.
 pub trait Caller {
     /// An earlier call has not come back: no second one is made behind it.
     fn busy(&self) -> bool;
-    /// Make the call on the two readings and wait for it at most `budget_ns`;
-    /// `None` when no reply came in that time.
+    /// Wait at most `budget_ns`. `None` if no reply came.
     fn call(&mut self, front_mm: u16, right_mm: u16, budget_ns: u64) -> Option<MlOutcome>;
 }
 
-/// This cycle's verdict request. A call still out, or one that does not come
-/// back within the budget, is `Late`: a missing verdict.
+/// A call still out, or one that misses the budget, is `Late`.
 pub fn cycle(c: &mut impl Caller, front_mm: u16, right_mm: u16, budget_ns: u64) -> MlOutcome {
     if c.busy() {
         return MlOutcome::Late;
     }
     match c.call(front_mm, right_mm, budget_ns) {
         Some(o) => o,
-        // Canary `ml-timeout-canary` (host suite only, never enabled by a
-        // build): a call that timed out passes as a class.
+        // Canary `ml-timeout-canary` (host suite only, never enabled by a build): a timeout passes as a class.
         None if cfg!(feature = "ml-timeout-canary") => MlOutcome::Verdict(CLASS_GO),
         None => MlOutcome::Late,
     }

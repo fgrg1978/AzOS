@@ -1,18 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Stand-in board for Cargo feature `fake`. QEMU has no temperature sensor
-//! and no clock to move, so the `thermal-smoke` gate row gives the kernel's
-//! thermal task these and drives a temperature ramp through them. The task,
-//! the runtime, the governor seam and the floors are the real ones. Only the
-//! two hardware seams are replaced.
-//!
-//! [`FakeSensor`] sensor 0 returns `temp()`. The kernel registers it on the
-//! sensor class, the same way it registers a board sensor. [`FakeBoard`]
-//! stores the last OPP asked of each domain. [`fixture`] is the zone a
-//! machine with no device tree gets: passive, hot and critical, the passive
-//! trip capping every domain, polled every [`POLL_MS`]. With `fan`, an active
-//! trip runs one fan ([`FAN_MDEG`], switched supply, tachometer) which the
-//! kernel wires to a simulated PWM channel and GPIO pins.
+//! Stand-in sensor and clock for a machine with neither. [`fixture`] is the zone when there is no device tree.
 
 use azos_energy::model::{EnergyModel, Opp, MAX_DOMAINS};
 use azos_energy::opp::{ActuateError, OppActuator};
@@ -26,7 +14,7 @@ use crate::sensor::{SensorBank, SensorError};
 pub const PASSIVE_MDEG: i32 = 70_000;
 /// Hot trip: capping was not enough, the machine slows.
 pub const HOT_MDEG: i32 = 90_000;
-/// Critical trip: an orderly shutdown is requested. The gate row stays below.
+/// Critical trip: an orderly shutdown is requested.
 pub const CRITICAL_MDEG: i32 = 110_000;
 /// How far under the passive trip the temperature must fall before the cap releases, milli-degrees.
 pub const PASSIVE_HYST_MDEG: u32 = 2_000;
@@ -40,11 +28,9 @@ pub const FAN_MDEG: i32 = 55_000;
 /// How far under the active trip the fan stays on, milli-degrees.
 #[cfg(feature = "fan")]
 pub const FAN_HYST_MDEG: u32 = 2_000;
-/// Duty steps the fixture fan accepts: off, half, full.
 #[cfg(feature = "fan")]
 pub const FAN_LEVELS: [u8; 3] = [0, 128, 255];
 
-/// Temperature source the `thermal-smoke` row uses in place of a sensor.
 pub struct FakeSensor(fn() -> i32);
 
 impl FakeSensor {
@@ -67,12 +53,10 @@ impl SensorBank for FakeSensor {
 pub struct FakeBoard {
     /// Last frequency asked of each domain, kHz. Zero means nothing has been asked.
     pub khz: [u32; MAX_DOMAINS],
-    /// How many `set_opp` calls were accepted.
     pub sets: u32,
 }
 
 impl FakeBoard {
-    /// No domain has been asked yet.
     pub const fn new() -> Self {
         Self { khz: [0; MAX_DOMAINS], sets: 0 }
     }
@@ -87,11 +71,7 @@ impl OppActuator for FakeBoard {
     }
 }
 
-/// Zone for a machine with no device tree.
-///
-/// Passive caps every domain of `model` down to its deepest state. Hot and
-/// critical sit above it. Polled every [`POLL_MS`]. With `fan`, an active
-/// trip runs the one fan.
+/// Zone for a machine with no device tree: passive caps every domain to its deepest state, then hot and critical.
 pub fn fixture(model: &EnergyModel) -> Thermal {
     let mut z = Zone::new(b"fake-thermal", 0);
     z.poll_ms = POLL_MS;

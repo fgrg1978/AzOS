@@ -3,7 +3,7 @@
 //! Once, before any task. The partition is claimed before any filesystem is mounted, and no capability names it afterwards. The file is pinned, starts empty, and grows by whole segments. Requests are cut along the file's sector runs, so a segment never goes through the filesystem.
 //! FAT32 ends below 4 GiB and is never sparse. azvol's copy on write is why the blocks are fixed first and written only directly afterwards. Quiet block I/O because the partition belongs to no filesystem, and a pinned file's cached copies can go stale unseen. One `Rule::SwapOut` per storm: `Admit` when a segment went out, `Refuse` when none did.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use azos_decision::{Rule, Verdict};
 use azos_records::kwarn;
@@ -33,9 +33,35 @@ impl SwapDev for BlockQueue {
 
 static DEV: BlockQueue = BlockQueue;
 
+static RT_PINNED: [AtomicBool; azos_sched::domain::DOMAINS_MAX] = [const { AtomicBool::new(false) }; azos_sched::domain::DOMAINS_MAX];
+
+/// Reclaim of every kind leaves a Domain alone when its row is locked or one of its tasks is in a real-time class.
+#[cfg(any(feature = "mm-reclaim", feature = "ktest"))]
+pub(crate) fn pins_memory(key: azos_sched::domain::Key) -> bool {
+    azos_sched::domain::mem_locked(key) || (!canary!("reclaim-rt-pin-skip") && azos_sched::domain_pinning_task(key).is_some())
+}
+
+/// The pool lock forbids a task walk per page, so the reclaim task notes each Domain's answer for the swap policy once per round; a class change in between is seen by the next round.
+#[cfg(feature = "mm-reclaim")]
+pub(crate) fn clear_pins() {
+    for p in &RT_PINNED {
+        p.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(any(feature = "mm-reclaim", feature = "ktest"))]
+pub(crate) fn note_pins(key: azos_sched::domain::Key) {
+    RT_PINNED[azos_sched::domain::index(key)].store(pins_memory(key), Ordering::Release);
+}
+
+/// A Domain slot [`pinned`] spares, as of the last [`note_pins`].
+pub(crate) fn slot_pinned(slot: usize) -> bool {
+    azos_sched::domain::slot_mem_locked(slot) || RT_PINNED.get(slot).is_some_and(|p| p.load(Ordering::Acquire))
+}
+
 /// Under the pool's lock. Takes none.
 fn pinned(owner: usize) -> bool {
-    azos_sched::domain::slot_mem_locked(owner) || canary!("reclaim-pin-swap")
+    slot_pinned(owner) || canary!("reclaim-pin-swap")
 }
 
 fn record(r: &SwapRecord) {
@@ -50,13 +76,7 @@ fn tamper(slot: usize) {
 /// `None` while the entropy pool is unseeded: nothing may be written.
 fn boot_key() -> Option<[u8; 32]> {
     let mut key = [0u8; 32];
-    // The entropy pool's own lock does not keep preemption off (its crate
-    // cannot use `azos_sync`), so the caller does.
-    let seeded = {
-        let _cs = azos_sync::critical_section();
-        azos_crypto::entropy::fill(&mut key)
-    };
-    if seeded {
+    if azos_crypto::rng::fill(&mut key) {
         Some(key)
     } else {
         kprintln!("[SWAP] entropy pool not seeded: swap stays off");

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Filled once, on the boot CPU, while boot.S's 0..4 GiB identity map is live. Read-only after.
+//! Written once, on the boot CPU, while boot.S's 0..4 GiB identity map is still up. Read only after that.
 
 use core::cell::UnsafeCell;
 
@@ -36,19 +36,19 @@ pub struct Platform {
     pub cmdline_pa: u64,
     pub cmdline: [u8; CMDLINE_MAX],
     pub cmdline_len: usize,
-    /// The command line's full length (it may have been cut to CMDLINE_MAX).
+    /// Length of the whole command line. The copy in `cmdline` may have been cut at `CMDLINE_MAX`.
     pub cmdline_full_len: usize,
     pub modules: [(u64, u64); MAX_MODULES],
     pub n_modules: usize,
-    /// Modules past `MAX_MODULES`, and entries that could not be read.
+    /// Modules past `MAX_MODULES`, plus module entries that could not be read.
     pub modules_dropped: usize,
     pub acpi: AcpiInfo,
     pub acpi_err: Option<AcpiError>,
     pub rsdp_source: Source,
-    /// Dense CPU number -> APIC ID (index 0 = the boot CPU).
+    /// CPU number to APIC id, with no holes. Index 0 is the boot CPU.
     pub apic_ids: [u32; NR_CPUS],
     pub n_cpus: usize,
-    /// CPUs the MADT listed past NR_CPUS (not started).
+    /// CPUs the MADT listed past `NR_CPUS`. They are not started.
     pub cpus_over_limit: usize,
     pub cpu_source: Source,
     pub bsp_apic_id: u32,
@@ -117,7 +117,7 @@ impl Platform {
     pub fn cpu_of_apic(&self, apic_id: u32) -> Option<usize> {
         self.apic_ids[..self.n_cpus].iter().position(|&a| a == apic_id)
     }
-    /// No MADT override: same number, edge, active-high.
+    /// With no MADT override the GSI equals the ISA irq, edge-triggered and active-high.
     pub fn isa_irq(&self, irq: u8) -> (u32, bool, bool) {
         match self.madt().and_then(|m| m.iso_for(irq)) {
             Some(o) => (o.gsi, o.level().unwrap_or(false), o.active_low().unwrap_or(false)),
@@ -127,7 +127,7 @@ impl Platform {
     pub fn virtio_gsi(&self, base: u64) -> Option<u32> {
         self.virtio().iter().find(|d| d.base == base).map(|d| d.gsi)
     }
-    /// Spans the PMM must not hand out and the trampoline must not overwrite.
+    /// Ranges the PMM must not hand out, and that the trampoline must not overwrite.
     pub fn for_each_boot_span(&self, mut f: impl FnMut(u64, u64)) {
         if self.start_info_pa != 0 {
             f(self.start_info_pa, core::mem::size_of::<HvmStartInfo>() as u64);
@@ -143,12 +143,12 @@ impl Platform {
         for &(_, pa, len) in self.acpi.tables() {
             f(pa, len as u64);
         }
-        // RAM the IOMMU units' devices use (DMAR RMRR, IVRS IVMD).
+        // RAM that devices behind an IOMMU still use (DMAR RMRR, IVRS IVMD).
         self.acpi.for_each_dma_region(|base, len| f(base, len));
     }
 }
 
-/// boot.S: 0..4 GiB, 2 MiB pages.
+/// The map boot.S installs: 0..4 GiB, with 2 MiB pages.
 struct BootIdentity;
 
 const IDENTITY_LIMIT: u64 = 1 << 32;
@@ -200,7 +200,7 @@ pub fn cpuid_max() -> u32 {
     cpuid(0, 0).0
 }
 
-/// Leaf 0xB's 32-bit x2APIC ID when the CPU has it, else leaf 1's 8-bit initial APIC ID.
+/// 32-bit x2APIC id from leaf 0xB when the CPU has that leaf. Otherwise the 8-bit id from leaf 1.
 pub fn cpuid_apic_id() -> u32 {
     if cpuid_max() >= 0xB {
         let (_, ebx, _, edx) = cpuid(0xB, 0);
@@ -211,11 +211,11 @@ pub fn cpuid_apic_id() -> u32 {
     cpuid(1, 0).1 >> 24
 }
 
-/// Read everything at `start_info_pa` and the ACPI tables it points to.
+/// Read the start info at `start_info_pa` and the ACPI tables it names.
 ///
 /// # Safety
-/// Boot CPU only, once, before any other CPU or interrupt; boot.S's identity
-/// map must still be live.
+/// Boot CPU only, once, before any other CPU runs and before interrupts are on.
+/// boot.S's identity map must still be installed.
 pub unsafe fn discover(start_info_pa: usize) {
     // SAFETY: the caller's contract: sole access.
     let p = unsafe { &mut *PLATFORM.0.get() };
@@ -242,7 +242,7 @@ pub unsafe fn discover(start_info_pa: usize) {
         }
         if si.cmdline_paddr != 0 {
             p.cmdline_pa = si.cmdline_paddr;
-            // NUL-terminated: read byte by byte up to a bound past our buffer.
+            // NUL-terminated. Walk one byte at a time, past the buffer, so the full length is known.
             let mut len = 0;
             while len < 64 * 1024 {
                 match mem.read(si.cmdline_paddr + len as u64, 1) {
@@ -320,7 +320,7 @@ pub unsafe fn discover(start_info_pa: usize) {
         p.n_virtio = n;
         p.virtio_source = Source::Cmdline;
     } else if VIRTIO_MAX != 0 && !from_limine {
-        // Limine virtio is PCI. The microvm's fixed MMIO window is not there.
+        // Limine virtio is PCI. The microvm's fixed MMIO window does not apply.
         let second = p.madt().is_some_and(|m| m.ioapics().iter().any(|io| io.gsi_base == 24));
         let (gsi0, count) = bootinfo::microvm_virtio_layout(p.acpi_err.is_none(), second);
         p.n_virtio = count.min(VIRTIO_MAX);
@@ -349,7 +349,7 @@ pub unsafe fn discover(start_info_pa: usize) {
     p.trampoline_pa = bootinfo::pick_trampoline(p.memmap(), &avoid[..na], azos_limits::X86_AP_TRAMPOLINE_PA as u64);
 }
 
-/// A spurious IRQ 7/15 must not land on #DF. Every port written here stays the kernel's.
+/// A spurious IRQ 7 or 15 must not arrive as `#DF`. Every port written here stays reserved to the kernel.
 pub fn mask_8259() {
     for (port, v) in crate::irq::encode::pic_remap(crate::irq::encode::PIC_VECTOR_BASE) {
         azos_arch_api::ioport::reserve(port, port);

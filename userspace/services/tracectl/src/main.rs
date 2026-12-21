@@ -25,7 +25,8 @@
 //!     record CLASSES (default: every class) and stream decoded records
 //!     until N records or MS milliseconds (default 5000 ms), polling every
 //!     -p MS (default 2); -q prints only the summary; -o writes the records
-//!     to FILE (e.g. /fat/TRACE.TXT). The mask is put back as found. A
+//!     to FILE (e.g. /fat/TRACE.TXT). The previous mask is restored if the
+//!     capture mask is still active. A
 //!     change of the runtime mask while it streams opens a segment; the
 //!     summary counts each segment's records per class, those of a masked
 //!     class near a boundary ("late") and past it ("outside", which must be
@@ -42,7 +43,12 @@
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
 
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
+
+mod capture;
 mod profile;
 
 use azos_libsys as sys;
@@ -52,7 +58,6 @@ use sys::{Cap, CapRef};
 use azos_rings::region::trace::{Pop, TraceConsumer, TraceGeometry, TraceRecord};
 use azos_abi::trace::*;
 
-// ── Output ──────────────────────────────────────────────────────────────────
 
 fn put(to: Role, b: &[u8]) {
     let _ = sys::roles::write_all(to, b);
@@ -65,24 +70,38 @@ struct Out {
     /// `Some(file)`: a file; `None`: stdout.
     file: Option<Cap<File>>,
     quiet: bool,
+    error: Option<isize>,
 }
 
 impl Out {
+    fn new(file: Option<Cap<File>>, quiet: bool) -> Self {
+        Self { buf: [0; 2048], len: 0, file, quiet, error: None }
+    }
+
     fn flush(&mut self) {
         if self.len == 0 {
             return;
         }
         match &self.file {
             Some(f) => {
-                let mut done = 0;
-                while done < self.len {
-                    let Ok(r @ 1..) = sys::fs::write(f.as_ref(), &self.buf[done..self.len]) else { break };
-                    done += r;
+                if self.error.is_none() {
+                    self.error = capture::write_file(&self.buf[..self.len], |buf| {
+                        sys::fs::write(f.as_ref(), buf).map_err(|e| -(e.code() as isize))
+                    }).err();
                 }
             }
             None => put(Role::Out, &self.buf[..self.len]),
         }
         self.len = 0;
+    }
+    fn close(&mut self) -> Result<(), isize> {
+        self.flush();
+        if let Some(f) = self.file.take() {
+            if let Err(e) = sys::fs::fsync(f.as_ref()) {
+                self.error.get_or_insert(-(e.code() as isize));
+            }
+        }
+        self.error.take().map_or(Ok(()), Err)
     }
     fn s(&mut self, b: &[u8]) {
         if self.quiet {
@@ -148,7 +167,6 @@ impl Out {
     }
 }
 
-/// Write `v` right-aligned into `d`; the number of digits.
 fn fmt_dec(mut v: u64, d: &mut [u8; 20]) -> usize {
     let mut i = d.len();
     loop {
@@ -175,8 +193,6 @@ const REWRITE: sys::OpenFlags = sys::OpenFlags::WRITE.union(sys::OpenFlags::CREA
 /// beneath it.
 const OWN: &[u8] = b"/fat";
 
-/// The row's own `Cap<Dir>`; the exit code (after saying so) when its row
-/// grants none.
 fn root_dir() -> Result<CapRef<'static, Dir>, i32> {
     sys::fs::own_dir().map_err(|e| err_rc(b"directory", -(e.code() as isize)))
 }
@@ -201,7 +217,7 @@ fn open_beneath(root: CapRef<'_, Dir>, path: &[u8], flags: sys::OpenFlags) -> Re
 }
 
 fn err_rc(what: &[u8], r: isize) -> i32 {
-    let mut o = Out { buf: [0; 2048], len: 0, file: None, quiet: false };
+    let mut o = Out::new(None, false);
     o.s(b"tracectl: ");
     o.s(what);
     if r == -(azos_abi::error::Status::Unsupported as isize) {
@@ -216,7 +232,6 @@ fn err_rc(what: &[u8], r: isize) -> i32 {
     1
 }
 
-// ── Arguments ───────────────────────────────────────────────────────────────
 
 fn parse_dec(a: &[u8]) -> Option<u64> {
     if a.is_empty() || a.len() > 12 {
@@ -267,11 +282,10 @@ fn usage() -> i32 {
     2
 }
 
-// ── The tracer ──────────────────────────────────────────────────────────────
 
 fn cap() -> u32 {
-    // When the row grants none, a tracer handle no slot holds: the kernel's
-    // capability check refuses it and records the refusal.
+    // No grant in the row: a tracer-typed handle that names no slot.
+    // The kernel's capability check refuses the call and records that refusal.
     let found = sys::cap_lookup(sys::ty::TRACE.raw(), 0);
     if found >= 0 {
         found as u32
@@ -284,7 +298,6 @@ fn ctl(cap: u32, op: u16, arg: u64) -> isize {
     sys::trace_ctl(cap, op, arg)
 }
 
-/// The region, mapped, and its geometry.
 fn map(cap: u32) -> Result<(usize, TraceGeometry), i32> {
     let bytes = ctl(cap, sys::invoke_abi::LOG_TRACE_REGION_BYTES, 0);
     if bytes < 0 {
@@ -313,7 +326,7 @@ fn info() -> i32 {
         Ok(v) => v,
         Err(code) => return code,
     };
-    let mut o = Out { buf: [0; 2048], len: 0, file: None, quiet: false };
+    let mut o = Out::new(None, false);
     o.s(b"tracectl:");
     o.kv(b"cpus", g.ncpu as u64);
     o.kv(b"entries", g.entries as u64);
@@ -342,7 +355,7 @@ fn set_mask(mask: u32, what: &[u8]) -> i32 {
         return err_rc(what, prev);
     }
     let now = ctl(c, sys::invoke_abi::LOG_TRACE_GET_MASK, 0);
-    let mut o = Out { buf: [0; 2048], len: 0, file: None, quiet: false };
+    let mut o = Out::new(None, false);
     o.s(b"tracectl: ");
     o.s(what);
     o.kx(b"mask", now.max(0) as u64);
@@ -354,10 +367,10 @@ fn set_mask(mask: u32, what: &[u8]) -> i32 {
 
 /// Mask segments a stream tracks (the first, and one per observed change).
 const MAX_SEGS: usize = 8;
-/// A record of a class outside its segment's mask is "late" (in flight
-/// across the change, or seen before this reader noticed it) when it lies
-/// within this many nanoseconds of a boundary whose other side has the
-/// class; past that it is "outside", which the mask forbids.
+/// A class absent from the segment mask is "late" within this many
+/// nanoseconds of a boundary whose other side has the class: the record
+/// was in flight, or this reader had not noticed the change yet.
+/// Farther out it is "outside", which the mask forbids.
 const SEG_GRACE_NS: u64 = 20_000_000;
 /// With `-m N`: how long to keep reading after the Nth change.
 const SEG_TAIL_MS: u64 = 300;
@@ -370,9 +383,8 @@ struct Seg {
     counts: [u64; TRACE_CLASSES as usize],
     late: u64,
     outside: u64,
-    /// The first "outside" record's time (ns). Printed with the segment's
-    /// start (`at_ns`, the kernel-dated change): what a reader needs to see
-    /// how far past the boundary a stray record was.
+    /// Timestamp of the first "outside" record, in ns. Printed beside `at_ns`
+    /// (the kernel-dated change) so the gap past the boundary is visible.
     first_outside_ns: u64,
 }
 
@@ -382,7 +394,6 @@ impl Seg {
     }
 }
 
-/// Book a record of `class` at `ns` into the segment it falls in.
 fn seg_book(segs: &mut [Seg], class: u32, ns: u64) {
     let Some(k) = segs.iter().rposition(|s| s.start_ns <= ns) else { return };
     let bit = 1u32 << class;
@@ -405,14 +416,11 @@ fn seg_book(segs: &mut [Seg], class: u32, ns: u64) {
 /// Rings this reader drains: the layout's bound (a region never has more).
 const MAX_RINGS: usize = azos_rings::region::trace::TRACE_MAX_CPUS as usize;
 
-/// Records taken per poll before the merge, all rings together: 64 per ring
-/// for the 8 rings this reader was first written for. A region may hold up to
-/// `MAX_RINGS` (64) rings now that the kernel's CPU ceiling is Kconfig
-/// `NR_CPUS`, so the rings share this budget (`per_ring`) instead of each
-/// taking 64 and the buffer growing to 128 KiB.
+/// Records taken per poll, all rings together, before the merge.
+/// Shared across rings (`per_ring`). 64 apiece would be 128 KiB
+/// once a region holds `MAX_RINGS` CPUs (`NR_CPUS`).
 const BATCH_RECORDS: usize = 512;
 
-/// One ring's share of [`BATCH_RECORDS`] for a region of `ncpu` rings.
 fn per_ring(ncpu: usize) -> usize {
     (BATCH_RECORDS / ncpu.max(1)).max(1)
 }
@@ -425,7 +433,7 @@ static BATCH_BUF: Batches = Batches(core::cell::UnsafeCell::new(
     [TraceRecord { ts: 0, seq: 0, event: 0, cpu: 0, flags: 0, args: [0; 4] }; BATCH_RECORDS],
 ));
 
-/// Decode one record as a text line (ftrace-like).
+/// Ftrace-like text line for one record.
 fn emit(o: &mut Out, r: &TraceRecord, hz: u64) {
     o.s(b"[cpu");
     o.dec(r.cpu as u64);
@@ -555,6 +563,12 @@ fn parse_stream_opts() -> Option<Opts> {
     Some(o)
 }
 
+fn restore_mask(c: u32, base: usize, want: u32, prev: isize) {
+    capture::restore_mask(TraceGeometry::mask(base), want, || {
+        ctl(c, sys::invoke_abi::LOG_TRACE_SET_MASK, prev as u64);
+    });
+}
+
 fn stream() -> i32 {
     let Some(opts) = parse_stream_opts() else { return usage() };
     let c = cap();
@@ -591,14 +605,14 @@ fn stream() -> i32 {
             let root = match root_dir() {
                 Ok(r) => r,
                 Err(code) => {
-                    ctl(c, sys::invoke_abi::LOG_TRACE_SET_MASK, prev as u64);
+                    restore_mask(c, base, want, prev);
                     return code;
                 }
             };
             match open_beneath(root, path, REWRITE) {
                 Ok(f) => Some(f),
                 Err(e) => {
-                    ctl(c, sys::invoke_abi::LOG_TRACE_SET_MASK, prev as u64);
+                    restore_mask(c, base, want, prev);
                     return err_rc(b"open", -(e.code() as isize));
                 }
             }
@@ -608,14 +622,14 @@ fn stream() -> i32 {
     // Always printed, `-q` or not: a controller started beside this stream
     // waits for it, so its mask change cannot land before this one.
     {
-        let mut hello = Out { buf: [0; 2048], len: 0, file: None, quiet: false };
+        let mut hello = Out::new(None, false);
         hello.s(b"tracectl: stream");
         hello.kx(b"mask", TraceGeometry::mask(base) as u64);
         hello.kv(b"cpus", ncpu as u64);
         hello.s(b"\n");
         hello.flush();
     }
-    let mut out = Out { buf: [0; 2048], len: 0, file, quiet: opts.quiet };
+    let mut out = Out::new(file, opts.quiet);
     let t0 = sys::vdso_now_ns();
     let mut segs = [Seg::new(0, 0); MAX_SEGS];
     let mut nsegs = 1;
@@ -628,6 +642,7 @@ fn stream() -> i32 {
     let batch = unsafe { &mut *BATCH_BUF.0.get() };
     let mut n = [0usize; MAX_RINGS];
     let per = per_ring(ncpu);
+    let mut unprinted = 0;
     'outer: loop {
         let mut any = false;
         for cpu in 0..ncpu {
@@ -687,6 +702,7 @@ fn stream() -> i32 {
             }
             read += 1;
             if read >= opts.count {
+                unprinted = capture::unprinted(&n[..ncpu], &at[..ncpu]);
                 break 'outer;
             }
         }
@@ -702,18 +718,14 @@ fn stream() -> i32 {
         }
     }
     let elapsed_ms = (sys::vdso_now_ns() - t0) / 1_000_000;
-    // Put the mask back as found.
-    ctl(c, sys::invoke_abi::LOG_TRACE_SET_MASK, prev as u64);
-    out.flush();
-    if let Some(f) = out.file.take() {
-        let _ = sys::fs::fsync(f.as_ref());
-    }
+    restore_mask(c, base, want, prev);
+    let output = out.close();
     let mut drops = 0u64;
     for cpu in 0..ncpu {
         let k = cons[cpu].as_ref().unwrap();
         drops += k.drops().wrapping_sub(drops0[cpu]) as u64;
     }
-    let mut s = Out { buf: [0; 2048], len: 0, file: None, quiet: false };
+    let mut s = Out::new(None, false);
     s.s(b"tracectl: read ");
     s.dec(read);
     s.s(b" records from ");
@@ -724,6 +736,7 @@ fn stream() -> i32 {
     s.kv(b"drops", drops);
     s.kv(b"lost", lost);
     s.kv(b"skipped", stale);
+    s.kv(b"unprinted", unprinted);
     s.s(b"\ntracectl: classes");
     for (cl, v) in per_class.iter().enumerate() {
         if compiled as u32 & (1 << cl) != 0 {
@@ -751,7 +764,7 @@ fn stream() -> i32 {
         }
     }
     s.flush();
-    0
+    capture::output_exit(output, |code| err_rc(b"write", code))
 }
 
 #[sys::main(panic_exit = 70)]

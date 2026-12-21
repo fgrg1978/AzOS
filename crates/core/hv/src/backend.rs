@@ -1,16 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Backends a guest row names, and the envelope ceiling on their effects.
-//!
-//! Device index is the position in the row's `devices` list. A guest store
-//! whose backend [`Reach`] is past [`allows`] is refused at the trap
-//! (`Rule::GuestEgress`) before any device model sees it. Loads are not
-//! egress. [`Reach::Inert`] is always allowed. `contained` allows nothing
-//! else; `slow` stops at the disk, `cautious` at the network, `full` at a pin.
+//! A guest store whose [`Reach`] is past [`allows`] is refused at the trap (`Rule::GuestEgress`) before any device model sees it. Loads are not egress. [`Reach::Inert`] is always allowed.
 
 use azos_topology::Envelope;
 
-/// A backend the guest can be given. The code is its value in [`pack`].
+/// [`pack`] stores this discriminant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Backend {
@@ -32,18 +26,14 @@ pub enum Reach {
     Console = 1,
     /// The guest's disk image.
     Disk = 2,
-    /// The network.
     Net = 3,
-    /// A physical pin.
     Physical = 4,
 }
 
-/// Bits of one kind in [`pack`]: 16 backends per word, the ceiling
-/// `TOPOLOGY_GUEST_DEVICES` has.
+/// Four bits per device in [`pack`]. Sixteen fit, the `TOPOLOGY_GUEST_DEVICES` ceiling.
 pub const KIND_BITS: u32 = 4;
 
 impl Backend {
-    /// Every backend, in code order.
     pub const ALL: [Backend; 6] =
         [Backend::Blk, Backend::Net, Backend::Console, Backend::Rng, Backend::Input, Backend::Gpio];
 
@@ -88,7 +78,7 @@ pub const fn ceiling(envelope: Envelope) -> Option<Reach> {
     }
 }
 
-/// Whether `envelope` permits effects of `reach`. [`Reach::Inert`] always is.
+/// [`Reach::Inert`] is allowed under every envelope.
 pub fn allows(envelope: Envelope, reach: Reach) -> bool {
     if reach == Reach::Inert {
         return true;
@@ -99,8 +89,7 @@ pub fn allows(envelope: Envelope, reach: Reach) -> bool {
     ceiling(envelope).is_some_and(|c| reach <= c)
 }
 
-/// Kinds of a row's backends, 4 bits each, device 0 in the low bits. 0 is an
-/// unknown name; admission refuses that row.
+/// 4 bits each, device 0 in the low bits. 0 is an unknown name; admission refuses that row.
 pub fn pack(devices: &[azos_topology::MaybeStr<'_>]) -> u64 {
     devices.iter().take(16).enumerate().fold(0u64, |w, (i, d)| {
         let code = Backend::from_name(d.as_bytes()).map_or(0, |b| b as u8) as u64;
@@ -108,7 +97,6 @@ pub fn pack(devices: &[azos_topology::MaybeStr<'_>]) -> u64 {
     })
 }
 
-/// Device `index`'s kind in a packed word.
 pub fn kind_at(packed: u64, index: usize) -> Option<Backend> {
     if index >= 16 {
         return None;

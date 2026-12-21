@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `crates/drivers/imu/src/chip.rs`, the MPU-6050 over an `I2cCall`, against a
-//! register file served as the `I2c` interface.
 
 #[path = "../../../../crates/drivers/imu/src/chip.rs"]
 mod chip;
@@ -9,15 +7,14 @@ mod chip;
 use crate::i2c_fake::{Dev, Op};
 use chip::*;
 
-/// The chip as it answers at power-up: WHO_AM_I right.
+/// WHO_AM_I answers the MPU-6050 id, as at power-up.
 fn mpu() -> Dev {
     let d = Dev::new();
     d.set(0x75, &[0x68]);
     d
 }
 
-/// Init reads WHO_AM_I, then writes the five configuration registers in the
-/// order that wakes the chip first.
+/// Config registers are written in the order that wakes the chip first.
 #[test]
 fn init_checks_the_id_then_configures() {
     let d = mpu();
@@ -37,7 +34,6 @@ fn init_checks_the_id_then_configures() {
     );
 }
 
-/// Another part at the address is refused before anything is written.
 #[test]
 fn init_refuses_another_part_and_writes_nothing() {
     let d = Dev::new();
@@ -46,10 +42,7 @@ fn init_refuses_another_part_and_writes_nothing() {
     assert_eq!(d.log(), [Op::Read(0x75, 1)]);
 }
 
-/// **A NAK is an error, never a value.** WHO_AM_I not acknowledged is
-/// `NotFound`; a NAK on each configuration write names that register.
-/// **Canary:** the NAK check in `azos_devif::i2c::{read_regs, write_bytes}`
-/// returns `Ok` whatever the code: these go red.
+/// NAK is an error, never a value: WHO_AM_I gives `NotFound`, a config write names that register. Canary: `read_regs`/`write_bytes` returning `Ok` on NAK turns these red.
 #[test]
 fn a_nak_is_reported_at_every_step_of_init() {
     let names = ["PWR_MGMT_1", "SMPLRT_DIV", "CONFIG", "GYRO_CONFIG", "ACCEL_CONFIG"];
@@ -63,8 +56,6 @@ fn a_nak_is_reported_at_every_step_of_init() {
     }
 }
 
-/// The 14 sample registers are one burst from 0x3B, and a burst the bus
-/// refuses is the outcome code, not bytes.
 #[test]
 fn a_burst_is_one_transfer_and_a_nak_is_not_data() {
     let d = mpu();
@@ -77,9 +68,7 @@ fn a_burst_is_one_transfer_and_a_nak_is_not_data() {
     assert_eq!(imu.read_raw(), Err(azos_devif::outcome::FAULT));
 }
 
-/// +-2 g is 16384 LSB/g, +-250 deg/s is 131 LSB per deg/s, the temperature
-/// is raw/340 + 36.53 C, and the calibration offset comes off the
-/// accelerometer only.
+/// +-2 g is 16384 LSB/g, +-250 deg/s is 131 LSB per deg/s, temperature is raw/340 + 36.53 C. The calibration offset comes off the accelerometer only.
 #[test]
 fn scale_decodes_big_endian_signed_values() {
     let mut raw = [0u8; BURST_LEN];

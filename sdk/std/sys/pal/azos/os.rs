@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Process-level queries. The kernel keeps no working directory and no PATH:
-//! the working directory is the one the spawner put in the startup block (kept by
-//! `azos_stdrt::fs`, which a program may change), and there is no search path.
+//! The kernel keeps no working directory and no PATH: the working directory is the one the spawner put in the startup block (kept by `azos_stdrt::fs`, which a program may change), and there is no search path.
 
 use super::unsupported;
 use crate::ffi::{OsStr, OsString};
@@ -12,8 +10,7 @@ use crate::{fmt, io};
 
 pub fn getcwd() -> io::Result<PathBuf> {
     let cwd = azos_stdrt::fs::getcwd().map_err(super::map_native_error)?.bytes().to_vec();
-    // SAFETY: bytes of the spawner's choosing are a valid OsString on this
-    // platform (the encoding is bytes).
+    // SAFETY: bytes of the spawner's choosing are a valid OsString on this platform (the encoding is bytes).
     Ok(PathBuf::from(unsafe { OsString::from_encoded_bytes_unchecked(cwd) }))
 }
 

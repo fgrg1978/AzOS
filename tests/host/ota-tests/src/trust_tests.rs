@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The update key set as the device holds it (`trust.rs`, Kconfig
-//! `KEY_ROTATION`): the same tests run with the feature `key-rotation` on and
-//! off (`cargo test` and `cargo test --features key-rotation`), each with the
-//! behaviour its build has. The set itself is `azos_crypto::keyset`
-//! (crypto-tests); what is here is what the device does with it.
-//!
-//! Canaries: `trust-canary-off-applies` reads rotation as built in in the off
-//! build, `keyset-canary-bootmeta-floor` lets a cut chain stand in the on build.
+//! Device side of the update key set (`KEY_ROTATION`): the same tests run with
+//! `key-rotation` on and off, each as that build behaves.
+//! Canaries: `trust-canary-off-applies` reads rotation as built in when it is off;
+//! `keyset-canary-bootmeta-floor` lets a cut chain stand when it is on.
 
 use crate::pure::{parse_boot_meta, serialize_boot_meta, BootMeta};
 use crate::trust;
@@ -31,19 +27,18 @@ pub(crate) const B: u8 = 0x44;
 pub(crate) const R: u8 = 0x52;
 
 thread_local! {
-    /// The hash of the record the test built last for each sequence number: what the next number links to.
+    /// Last built record hash per sequence: what the next record links to.
     static BUILT: std::cell::RefCell<std::collections::HashMap<u32, [u8; 32]>> = Default::default();
     /// The module key the test's set embeds (zero: none): the genesis value binds it.
     static MODULE_ANCHOR: std::cell::Cell<[u8; KEY_LEN]> = const { std::cell::Cell::new([0; KEY_LEN]) };
 }
 
-/// A record signed by the root key (`_signer` names who the test thinks of as the author), linked
-/// to the record the test built before it (the genesis value for the first).
+/// Signed by the root. `_signer` is who the test means, not who signs. Links to the previous record.
 pub(crate) fn record(_signer: u8, seq: u32, op: Op, epoch: u32, operand: &[u8]) -> Vec<u8> {
     record_of_role(0, seq, op, epoch, operand)
 }
 
-/// [`record`] for the keys of the role byte `role`.
+/// [`record`] for role byte `role`.
 pub(crate) fn record_of_role(role: u8, seq: u32, op: Op, epoch: u32, operand: &[u8]) -> Vec<u8> {
     let prev = if seq == 1 {
         genesis(&pk(A), &MODULE_ANCHOR.with(std::cell::Cell::get), &pk(R))
@@ -88,8 +83,7 @@ fn the_volumes_key_epoch_is_a_bootmeta_field_written_only_once_raised() {
     assert_eq!(parse_boot_meta(b"active_slot=b\n").min_key_epoch, 0);
 }
 
-/// Rotation off: the embedded key is the whole trust, whatever the volume
-/// holds. **Canary:** `trust-canary-off-applies`.
+/// Rotation off: the embedded key is the whole trust. **Canary:** `trust-canary-off-applies`.
 #[cfg(not(feature = "key-rotation"))]
 #[test]
 fn with_rotation_off_a_chain_is_ignored_and_a_record_is_refused() {
@@ -104,13 +98,11 @@ fn with_rotation_off_a_chain_is_ignored_and_a_record_is_refused() {
     let o = trust::apply(&mut set, &chain, &no_r());
     assert_eq!(o.result, Err(Refusal::Disabled));
     assert!(can_sign(&set, A) && !can_sign(&set, B) && set.seq() == 0);
-    // No chain, nothing to say.
     assert_eq!(trust::replay::<4>(&KeySet::anchor(&pk(A), &pk(R)), &[], 0, &no_r(), |_| {}).stopped, None);
     assert!(!trust::ROTATION);
 }
 
-/// Rotation on: the chain leads to the set, and the volume's raise-only floor
-/// holds when the chain is cut. **Canary:** `keyset-canary-bootmeta-floor`.
+/// Chain leads to the set; a cut chain keeps the volume floor. **Canary:** `keyset-canary-bootmeta-floor`.
 #[cfg(feature = "key-rotation")]
 #[test]
 fn with_rotation_on_the_chain_leads_to_the_set_and_the_volumes_floor_holds() {
@@ -133,50 +125,39 @@ fn with_rotation_on_the_chain_leads_to_the_set_and_the_volumes_floor_holds() {
 fn with_rotation_on_a_record_is_applied_and_the_chain_file_is_bounded() {
     use crate::trust::CHAIN_MAX;
     let mut set = KeySet::<4>::anchor(&pk(A), &pk(R));
-    let o = trust::apply(&mut set, &record(A, 1, Op::Add, 0, &pk(B)), &no_r());
+    let add = record(A, 1, Op::Add, 0, &pk(B));
+    let o = trust::apply(&mut set, &add, &no_r());
     assert_eq!(o.result, Ok(()));
     assert!(can_sign(&set, A) && can_sign(&set, B));
-    assert!(trust::chain_has_room(CHAIN_MAX - 148, 148));
-    assert!(!trust::chain_has_room(CHAIN_MAX - 147, 148));
+    let exact = CHAIN_MAX - add.len();
+    assert!(trust::chain_has_room(exact, add.len()));
+    assert!(!trust::chain_has_room(exact + 1, add.len()));
 }
 
-/// What the update paths do with the set: a manifest signed by a rotated-in
-/// key stages, one by a retired key does not, and the kernel signature that
-/// travels in it must be a current key's too.
+/// A manifest signed by a rotated-in key stages; a retired key does not, nor does its kernel signature.
 #[test]
 fn the_update_paths_follow_the_set() {
     crate::update_tests::staging_follows_the_key_set();
 }
 
-// ── The chain on the volume (KEYSET.A / KEYSET.B) ───────────────────────────
-
 #[cfg(feature = "key-rotation")]
 mod chain {
     use super::*;
     use crate::trust::{floors_to_hold, persist_plan, replay_mirrors, RecoveryRule};
-    use azos_crypto::sig::{manifest_message, RsigKind, SigAlg};
-    use azos_crypto::sha256::sha256;
+    use azos_crypto::sig::RsigKind;
 
     fn mirrors(files: [&[u8]; 2], floor: u32, seq: u32) -> crate::trust::Mirrors<4> {
         replay_mirrors::<4>(&KeySet::anchor(&pk(A), &pk(R)), files, floor, seq, &no_r(), |_| {})
     }
 
     fn rsig_by(who: u8) -> Vec<u8> {
-        let msg = manifest_message(RsigKind::Kernel, SigAlg::Ed25519, 1, 3, &sha256(b"rec"));
-        let mut v = b"RSIG".to_vec();
-        v.extend_from_slice(&1u16.to_le_bytes());
-        v.extend_from_slice(&64u16.to_le_bytes());
-        v.extend_from_slice(&key_id(1, &pk(who)));
-        v.extend_from_slice(&3u32.to_le_bytes());
-        v.extend_from_slice(&1u32.to_le_bytes());
-        v.extend_from_slice(&sk(who).sign(&msg).to_bytes());
-        v
+        let image = b"rec";
+        crate::stream_tests::sidecar(&sk(who), RsigKind::Kernel, 1, image, image.len())
     }
 
-    /// A record is written whole to the mirror that is not kept: whatever byte a power cut stops the
-    /// write at, the device boots on the chain it had, or on the one it gets, and some key verifies.
-    /// The floor BOOTMETA holds already retired the genesis key. **Canary:** `trust-canary-truncating-persist`
-    /// rewrites the kept mirror in place and the cut at byte 0 leaves nothing.
+    /// Written whole to the mirror that is not kept: any power-cut prefix still boots a verifying key.
+    /// BOOTMETA's floor already retired genesis. **Canary:** `trust-canary-truncating-persist`
+    /// rewrites the kept mirror in place; a cut at byte 0 leaves nothing.
     #[test]
     fn a_cut_at_every_byte_of_a_persist_leaves_a_chain_that_verifies() {
         let old = record(A, 1, Op::Rotate, 1, &pk(B));
@@ -197,15 +178,14 @@ mod chain {
         }
     }
 
-    /// A record from another chain, appended to a volume's chain file, is not applied: the replay stops
-    /// at the last record that links, the file's good length ends there, and applying it is refused.
+    /// A foreign record appended to the file is not applied: replay stops at the last link.
     /// **Canary:** `keyset-canary-prev-ignored`.
     #[test]
     fn a_record_from_another_chain_in_the_file_is_not_applied() {
         use azos_crypto::keyset::Refusal;
         let first = record(A, 1, Op::Add, 0, &pk(B));
         let own_second = record(A, 2, Op::Add, 0, &pk(0x43));
-        // The other chain's second record: the root signed it, its number is the next, it links elsewhere.
+        // Other chain's next record: root-signed, next sequence, links elsewhere.
         let _other_first = record(A, 1, Op::Add, 0, &pk(0x45));
         let foreign = record(A, 2, Op::Add, 0, &pk(0x66));
         let mut file = first.clone();
@@ -218,8 +198,7 @@ mod chain {
         assert_eq!(trust::apply(&mut set, &own_second, &no_r()).result, Ok(()));
     }
 
-    /// A partial tail is dropped, not built on: the next record goes where the good bytes end.
-    /// **Canary:** `trust-canary-tail-append`.
+    /// A partial tail is dropped, not built on. **Canary:** `trust-canary-tail-append`.
     #[test]
     fn a_partial_tail_is_not_built_on() {
         let old = record(A, 1, Op::Add, 0, &pk(B));
@@ -230,8 +209,7 @@ mod chain {
         assert_eq!(m.replay.set.seq(), 1);
     }
 
-    /// A chain that replays to less than BOOTMETA remembers was cut: the set it leads to takes no record.
-    /// **Canary:** `trust-canary-cut-chain`.
+    /// Shorter than BOOTMETA remembers means cut: that set takes no record. **Canary:** `trust-canary-cut-chain`.
     #[test]
     fn a_chain_shorter_than_the_volume_remembers_is_cut() {
         let add = record(A, 1, Op::Add, 0, &pk(B));
@@ -242,8 +220,7 @@ mod chain {
         assert!(!mirrors([&add, &full], 0, 2).cut, "the other mirror is whole");
     }
 
-    /// An enforced boot that finds the chain cut holds no key: the shorter chain's set, the embedded
-    /// keys here, would trust the key the cut-off record revoked. Unenforced, the replay's set stands.
+    /// Enforced and cut: no key, or the short chain would trust the revoked one. Unenforced keeps the set.
     /// **Canary:** `trust-canary-cut-keeps-set`.
     #[test]
     fn enforced_cut_leaves_no_key() {
@@ -258,6 +235,38 @@ mod chain {
         assert!(matches!(in_force_after_load(&mirrors([&add, &[]], 0, 1), true), InForce::Set(_)), "not cut");
     }
 
+    /// BOOTMETA zeros do not lower hardware floors: the cut record is noticed, the retired key stays retired.
+    /// **Mutants:** `ota-keyfloor-held-*`.
+    #[test]
+    fn rolled_back_key_floor_refused() {
+        use crate::trust::replay_held;
+        use azos_crypto::keyset::Role;
+        let anchor = KeySet::anchor(&pk(A), &pk(R));
+        let rotate = record(A, 1, Op::Rotate, 1, &pk(B));
+        let (m, _, proven) = replay_held::<4>(&anchor, [&[], &[]], [0; 3], [1, 2, 1], &[], false, |_| {});
+        assert!(m.cut, "the volume lost the record the hardware counted");
+        assert!(!can_sign(&m.replay.set, A), "the key the hardware's epoch retired stays retired");
+        assert_eq!((m.replay.set.floor_of(Role::Module), proven), (2, [1, 2, 0]));
+        let (m, _, proven) = replay_held::<4>(&anchor, [&rotate, &[]], [0; 3], [1, 2, 1], &[], false, |_| {});
+        assert!(!m.cut && can_sign(&m.replay.set, B));
+        assert_eq!(proven, [1, 2, 1]);
+    }
+
+    /// A floor only BOOTMETA claims is not raised into hardware, so a volume cannot ratchet it.
+    /// A record's own raise is what is proven. **Mutants:** `ota-keyfloor-proven-*`.
+    #[test]
+    fn only_chain_proves_key_floors() {
+        use crate::trust::{proven_after, replay_held};
+        let anchor = KeySet::anchor(&pk(A), &pk(R));
+        let rotate = record(A, 1, Op::Rotate, 1, &pk(B));
+        let (m, _, proven) = replay_held::<4>(&anchor, [&rotate, &[]], [5, 3, 1], [0; 3], &[], false, |_| {});
+        assert_eq!((m.replay.set.floor(), proven), (5, [1, 0, 1]));
+        let (m, rule, proven) = replay_held::<4>(&anchor, [&rotate, &[]], [0; 3], [0; 3], &[], false, |_| {});
+        let mut set = m.replay.set;
+        assert_eq!(trust::apply(&mut set, &record(A, 2, Op::Rotate, 2, &pk(0x45)), &rule).result, Ok(()));
+        assert_eq!(proven_after(proven, &m.replay.set, &set), [2, 0, 2]);
+    }
+
     /// The boot's replay asks BOOTMETA to hold what the chain reaches. **Canary:** `trust-canary-load-floors`.
     #[test]
     fn the_floors_a_chain_reaches_are_held() {
@@ -265,10 +274,8 @@ mod chain {
         assert_eq!(floors_to_hold(&m.replay.set), (1, 1));
     }
 
-    /// A record that retires a key, admitted in a build that does not enforce secure boot with no recovery
-    /// signature to check it against, says so in its decision record (`op` carries `RECOVERY_UNCHECKED`), at
-    /// the boot's replay and at the console; an ADD, which retires nothing, does not.
-    /// **Canary:** `trust-canary-unchecked-unrecorded`.
+    /// A retiring record admitted with secure boot off and no recovery signature sets `RECOVERY_UNCHECKED`
+    /// at replay and at the console. An ADD does not. **Canary:** `trust-canary-unchecked-unrecorded`.
     #[test]
     fn a_record_admitted_without_a_recovery_check_says_so_in_its_decision_record() {
         use crate::trust::{Judged, RECOVERY_UNCHECKED};
@@ -284,7 +291,7 @@ mod chain {
         assert!(seen[1].recovery_unchecked, "the rotation was admitted unchecked");
         assert_eq!(seen[1].numbers()[0], 2 | RECOVERY_UNCHECKED);
         assert_eq!(seen[1].outcome.result, Ok(()));
-        // The console: the same record applied to the set before it.
+        // Console path: the same record applied to the set it follows.
         let dev = RecoveryRule::new(&[], 0, false);
         let mut set = mirrors([&add, &[]], 0, 0).replay.set;
         let o = trust::apply(&mut set, &rotate, &dev);
@@ -296,8 +303,7 @@ mod chain {
         assert!(j.outcome.result.is_err() && !j.recovery_unchecked);
     }
 
-    /// After a boot that found the chain claimed, nothing verifies and a record is refused as `Busy`, the
-    /// reason, not as the `Storage` an empty set and the mirrors' set disagreeing would read as.
+    /// After a busy boot nothing verifies and a record is `Busy`, not `Storage` (empty vs mirrors disagree).
     /// **Canary:** `trust-canary-busy-storage`.
     #[test]
     fn after_a_busy_boot_a_record_is_refused_as_busy() {
@@ -328,8 +334,7 @@ mod chain {
         assert_eq!(trust::apply(&mut KeySet::<4>::anchor(&pk(A), &pk(R)), &record(A, 1, Op::Add, 0, &pk(B)), &rule(&by_a)).result, Ok(()));
     }
 
-    /// A rotation of the module keys retires no update key, so the recovery slot's rule lets it pass even
-    /// where it refuses an update rotation; the set's module keys are the new one alone.
+    /// A module-key rotation retires no update key, so recovery allows it; the module set is the new key alone.
     #[test]
     fn a_module_rotation_spares_recovery() {
         use azos_crypto::keyset::Role;
@@ -342,9 +347,8 @@ mod chain {
         assert!(can_sign(&set.of(Role::Module), B) && !can_sign(&set.of(Role::Module), 0x4d));
     }
 
-    /// A chain copied to the volume is judged at boot as the console judges a record: the replay stops at the
-    /// rotation that would retire the recovery slot's signer, the set stands at the record before it, and
-    /// the next record is written where it stopped. **Canary:** `trust-canary-replay-skips-recovery`.
+    /// Boot judges a copied chain like the console: stop at a rotation that retires the recovery signer.
+    /// **Canary:** `trust-canary-replay-skips-recovery`.
     #[test]
     fn a_copied_chain_that_retires_the_recovery_signer_is_refused_at_boot() {
         use azos_crypto::keyset::Refusal;
@@ -359,8 +363,8 @@ mod chain {
         assert_eq!(floors_to_hold(&m.replay.set), (0, 1), "the floor stays where it was");
     }
 
-    /// A rotation BOOTMETA already remembers is not judged again: a recovery signature damaged or
-    /// replaced since cannot take the device back below a floor it runs on. **Canary:** `trust-canary-recovery-rejudged`.
+    /// Already-remembered rotation is not judged again. **Canary:** `trust-canary-recovery-rejudged`.
+    /// A damaged or replaced recovery signature cannot drop the device below that floor.
     #[test]
     fn a_rotation_the_device_already_runs_on_is_not_judged_again() {
         let file = record(A, 1, Op::Rotate, 1, &pk(B));
@@ -372,9 +376,9 @@ mod chain {
         }
     }
 
-    /// A recovery signature that is missing, does not parse or names a key the set does not trust cannot
-    /// say which key to keep: a record that retires none passes; one that retires any is refused when
-    /// secure boot is enforced, and passes, said, when it is not. **Canary:** `trust-canary-recovery-unknown`.
+    /// Missing, unreadable, or untrusted recovery signature names no key to keep. A record that retires
+    /// nothing passes; one that retires any is refused when enforced, and passes (said) when not.
+    /// **Canary:** `trust-canary-recovery-unknown`.
     #[test]
     fn without_a_recovery_signature_an_enforced_build_refuses_a_record_that_retires_a_key() {
         use azos_crypto::keyset::Refusal;

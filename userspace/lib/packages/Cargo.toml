@@ -20,7 +20,7 @@ azos_crypto = { path = "../../../crates/core/crypto", optional = true }
 # The installer's pure half (`service`): the verification, the admission and
 # the volume it runs over. The client (`pkg`) needs only the interface and the
 # command line, and so links none of the topology, whose build wants a key.
-service = ["dep:azos_pkg", "dep:azos_topology", "dep:azos_decision", "dep:azos_limits", "dep:azos_crypto"]
+service = ["azos_limits", "dep:azos_pkg", "dep:azos_topology", "dep:azos_decision", "dep:azos_crypto"]
 
 # Canaries of the whole-system update, which this crate includes from the OTA
 # crate's sources (see `update`): the same names, the same effect. The host suite
@@ -34,6 +34,7 @@ update-canary-hash = []
 update-canary-stale-epoch = []
 update-canary-root-files = []
 update-canary-apply-gate = []
+update-canary-expiry-skip = []
 # Boot confirmation, the kernel-only receive's guards, the loader's slot attestation and
 # the boot's anti-rollback floors (`src/pure.rs`).
 update-canary-confirm-slot = []

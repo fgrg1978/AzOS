@@ -1,62 +1,59 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Ring 3 owns the UART with interrupts on. Kernel lines written in that
-//! window wait in a bounded buffer, and the owner drains them.
+//! Ring 3 owns the UART with interrupts on. Kernel lines written then sit in
+//! a bounded buffer, and the owner drains them.
 //!
 //! Every field is touched only under the caller's lock. In the kernel that
 //! is the UART spinlock (`uart::acquire` / `try_acquire`, interrupts masked).
-//! In the host tests it is a `Mutex`. That lock is what makes each step atomic.
+//! Host tests use a `Mutex`. The lock is what makes each step atomic.
 //!
-//! A kernel line goes straight to the wire when nobody owns the console and
-//! nothing is waiting. Otherwise the bytes are appended, so order holds, and
-//! the caller waits only as long as one of the owner's lock holds (a copy of
-//! at most [`DRAIN_CHUNK`] bytes), never for wire time. The owner never holds
-//! the lock with interrupts on, so an interrupt on the owner's hart cannot
-//! deadlock against it.
+//! With nobody owning the console and nothing waiting, a kernel line goes
+//! straight to the wire. Otherwise it is appended, so order holds. The
+//! caller waits only for one of the owner's lock holds, a copy of at most
+//! [`DRAIN_CHUNK`] bytes, never for wire time. The owner never holds the
+//! lock with interrupts on, so an interrupt on that hart cannot deadlock
+//! against it.
 //!
-//! The owner ([`owner_write`]) takes the console under the lock, drops it,
-//! and writes with interrupts on. It then drains what arrived meanwhile.
-//! Each chunk is copied out under the lock and written with the lock
-//! released. The console is given back in the same hold that sees the buffer
-//! empty, so a kernel byte cannot land after the check and sit behind a
-//! released console.
+//! [`owner_write`] takes the console under the lock, drops it, and writes
+//! with interrupts on, then drains what arrived. Each chunk is copied under
+//! the lock and written with the lock released. The console comes back in
+//! the same hold that sees the buffer empty. A kernel byte cannot land after
+//! the check and sit behind a released console.
 //!
-//! A kernel printer faster than the wire would keep the buffer non-empty and
-//! pin the owner inside `write`. Each drain stops after [`DRAIN_BUDGET`]
-//! bytes and releases with a residual. The next kernel line, or the next
-//! owner, drains that residual first. Nothing is lost or reordered.
+//! A kernel printer faster than the wire would pin the owner inside `write`.
+//! Each drain stops after [`DRAIN_BUDGET`] bytes and releases with a residual.
+//! The next kernel line, or the next owner, drains that residual first.
+//! Nothing is lost or reordered.
 //!
 //! [`kernel_print`] does not flush a residual inside its own lock hold. That
 //! would be up to one buffer of wire time with interrupts masked, about 30 ms
 //! under QEMU and about 0.7 s at 115200 baud. In task context ([`may_own`]:
-//! interrupts were on at entry, no spinlock held) it takes the same ownership
-//! ring 3 takes, the caller's line lock and then `owned`, drains with
-//! interrupts on, writes its own line, and releases in the hold that sees
-//! the buffer empty. From an interrupt handler, with interrupts already
-//! masked, or under a spinlock, it may not own the console. It puts at most
-//! one [`DRAIN_CHUNK`] of the residual on the wire and defers its own line
+//! interrupts on at entry, no spinlock held) it takes the same ownership
+//! ring 3 takes, drains with interrupts on, writes its own line, and releases
+//! in the hold that sees the buffer empty. An interrupt handler, a caller
+//! with interrupts already masked, or a caller under a spinlock may not own.
+//! It puts at most one [`DRAIN_CHUNK`] on the wire and defers its own line
 //! behind the rest. The masked window of a kernel line is one chunk, or its
-//! own direct line, never the residual. A residual left on a quiet system is
-//! drained from the idle loop ([`idle_drain`]).
+//! own direct line, never the residual. A quiet system's leftover is drained
+//! from the idle loop ([`idle_drain`]).
 //!
-//! In the kernel the wire is a TX ring the UART interrupt drains, and a
-//! writer holding the lock may not wait for room. A direct kernel write puts
-//! what fits ([`Wire::put`]) and defers the rest, and everything after it
-//! defers behind that. A line starts on the ring only when [`LINE_RESERVE`]
-//! bytes are free. Otherwise the whole line defers, so its head cannot reach
-//! the wire while a full buffer drops its tail. One line longer than that
-//! can still be cut when the ring and the buffer are both full. That prints
+//! In the kernel the wire is a TX ring the UART interrupt drains. A writer
+//! holding the lock may not wait for room. [`Wire::put`] takes what fits and
+//! defers the rest; later bytes defer behind that. A line starts on the ring
+//! only when [`LINE_RESERVE`] bytes are free. Otherwise the whole line waits,
+//! so its head cannot hit the wire while a full buffer drops its tail. A
+//! line longer than that can still be cut when both are full. That prints
 //! `[CONSOLE] dropped`.
 //!
-//! The buffer is [`crate::uart::DEFER_BYTES`] long in the kernel. An append
-//! that does not fit cuts the partial line at the tail back to the last
-//! newline and drops through the next newline, so the wire never carries
-//! half a kernel line. The dropped count goes out as one line
-//! ([`drop_marker`]) the next time the buffer empties. An interrupt handler
-//! never waits on the owner's wire time. Dropping is its only failure mode.
+//! The kernel buffer is [`crate::uart::DEFER_BYTES`] long. An append that
+//! does not fit cuts the partial line at the tail back to the last newline
+//! and drops through the next newline. The wire never carries half a kernel
+//! line. The count goes out as one [`drop_marker`] the next time the buffer
+//! empties. An interrupt handler never waits on the owner's wire time.
+//! Dropping is its only failure mode.
 //!
-//! No ISA types and no kernel dependencies. `tests/host/drivers-tests` pulls
-//! this file in with `#[path]` and runs the protocol with threads for harts.
+//! No ISA types and no kernel dependencies. `tests/host/drivers-tests`
+//! includes this file with `#[path]` and runs the protocol on threads.
 
 /// Largest number of bytes one drain step copies out under the lock. The
 /// interrupt-masked window of a step is this memcpy, not wire time.
@@ -64,15 +61,14 @@ pub const DRAIN_CHUNK: usize = 128;
 
 /// Bytes one [`owner_drain`] puts on the wire before it stops. This, not the
 /// buffer size, bounds how long a ring-3 `write` spends on other contexts'
-/// lines: about 30 ms under QEMU, about 0.7 s at 115200 baud. Linux
-/// `console_unlock()` charges its caller the same way.
+/// lines: about 30 ms under QEMU, about 0.7 s at 115200 baud. Same charge as
+/// Linux `console_unlock()`.
 pub const DRAIN_BUDGET: usize = 8192;
 
 /// Room [`drop_marker`] needs.
 pub const DROP_MARKER_MAX: usize = 112;
 
-/// Where output goes. The two callers may do different things while the TX
-/// ring is busy.
+/// Where output goes. The two callers can disagree while the TX ring is busy.
 ///
 /// [`put`](Wire::put) runs with the caller's lock held. In the kernel that is
 /// the UART spinlock, interrupts masked. It must not wait. It takes the
@@ -83,11 +79,10 @@ pub const DROP_MARKER_MAX: usize = 112;
 /// [`put_all`](Wire::put_all) runs from an owner with the lock released. It
 /// writes all of `b` and may wait for room.
 ///
-/// Any `FnMut(&[u8])` is a `Wire` that always takes everything. The host
-/// tests use those, and so does the kernel's synchronous halt, panic and
-/// reboot path.
+/// Any `FnMut(&[u8])` is a `Wire` that always takes everything. Host tests
+/// use those, and so does the kernel's synchronous halt, panic, and reboot path.
 ///
-/// [`fits`](Wire::fits), lock held, says whether `put` would take all of `b`.
+/// [`fits`](Wire::fits), lock held, is whether `put` would take all of `b`.
 /// The drop report goes out whole or waits. [`room`](Wire::room), lock held,
 /// is how many wire bytes `put` would take.
 pub trait Wire {
@@ -98,9 +93,9 @@ pub trait Wire {
 }
 
 /// A kernel line starts on the wire only when the wire has this much room.
-/// Otherwise [`ConsoleDefer::kernel_line`] defers the whole line, so a full
-/// buffer cannot put the head on the wire and drop the tail. Holds for every
-/// line up to this long.
+/// Otherwise [`ConsoleDefer::kernel_line`] defers the whole line. A full
+/// buffer must not put the head on the wire and drop the tail. Holds for
+/// every line up to this long.
 pub const LINE_RESERVE: usize = 256;
 
 impl<F: FnMut(&[u8]) + ?Sized> Wire for F {
@@ -179,7 +174,7 @@ impl<const N: usize> ConsoleDefer<N> {
     /// Something is waiting for the wire: bytes, or a drop report.
     pub fn has_residual(&self) -> bool { self.len > 0 || self.dropped_bytes > 0 }
 
-    /// Unowned, with something still deferred. Nobody is draining it. The
+    /// Unowned, and something is still deferred. Nobody is draining it. The
     /// kernel publishes this to a flag the idle loop reads without the lock
     /// ([`idle_drain`]).
     pub fn stranded(&self) -> bool { !self.owned && self.has_residual() }
@@ -197,13 +192,13 @@ impl<const N: usize> ConsoleDefer<N> {
             self.append(bytes);
             return;
         }
-        // The tail of a line that was being dropped when ownership ended is
-        // dropped too: the wire gets whole kernel lines or none.
+        // A line whose tail was already being dropped stays dropped. The wire
+        // gets whole kernel lines or none.
         let rest = self.skip_dropped_tail(bytes);
         // Nothing was deferred, so this is at most the report of the tail
         // just skipped. One short line, ahead of the rest. If the wire has
-        // no room for it, the report stays owed and `rest` is deferred
-        // behind it. The next drain puts both out.
+        // no room, the report stays owed and `rest` waits behind it. The
+        // next drain puts both out.
         if self.dropped_bytes > 0 {
             let mut m = [0u8; DROP_MARKER_MAX];
             let k = drop_marker(self.dropped_bytes, self.dropped_lines, &mut m);
@@ -219,8 +214,8 @@ impl<const N: usize> ConsoleDefer<N> {
     }
 
     /// With nothing waiting, put what the wire takes and defer the rest.
-    /// The caller holds the lock, and the wire may be a full TX ring, so
-    /// this does not wait. A residual already queued goes out first.
+    /// The caller holds the lock. The wire may be a full TX ring, so this
+    /// does not wait. A residual already queued goes out first.
     fn put_or_defer<F: Wire + ?Sized>(&mut self, bytes: &[u8], direct: &mut F) {
         let n = if self.has_residual() { 0 } else { direct.put(bytes) };
         if n < bytes.len() {
@@ -228,10 +223,10 @@ impl<const N: usize> ConsoleDefer<N> {
         }
     }
 
-    /// Unowned, with a residual: put at most one [`DRAIN_CHUNK`] of it on the
-    /// wire inside the caller's lock hold, or the drop report once the bytes
-    /// are gone. One share of the flush per line, for a writer that may not
-    /// own the console ([`kernel_print`]). A wire that takes only part of the
+    /// Unowned, with a residual: put at most one [`DRAIN_CHUNK`] on the wire
+    /// inside the caller's lock hold, or the drop report once the bytes are
+    /// gone. One share of the flush per line, for a writer that may not own
+    /// the console ([`kernel_print`]). A wire that takes only part of the
     /// chunk leaves the rest deferred, in place.
     pub fn help<F: Wire + ?Sized>(&mut self, direct: &mut F) {
         if self.owned {
@@ -253,8 +248,8 @@ impl<const N: usize> ConsoleDefer<N> {
         }
     }
 
-    /// One kernel line in the caller's lock hold: [`help`](Self::help) once,
-    /// then every piece `emit` produces through
+    /// One kernel line inside the caller's lock hold: [`help`](Self::help)
+    /// once, then every piece `emit` produces through
     /// [`kernel_write`](Self::kernel_write).
     pub fn kernel_line<F: Wire + ?Sized, E: FnMut(&mut dyn FnMut(&[u8])) + ?Sized>(
         &mut self,
@@ -263,8 +258,8 @@ impl<const N: usize> ConsoleDefer<N> {
     ) {
         self.help(direct);
         if !self.owned && !self.has_residual() && direct.room() < LINE_RESERVE {
-            // Too little room to start the line on the wire. All of it waits,
-            // the same as when the console is owned (`LINE_RESERVE`).
+            // Too little room to start the line. All of it waits, same as when
+            // the console is owned (`LINE_RESERVE`).
             emit(&mut |b: &[u8]| self.append(b));
         } else {
             emit(&mut |b: &[u8]| self.kernel_write(b, direct));
@@ -282,9 +277,9 @@ impl<const N: usize> ConsoleDefer<N> {
         true
     }
 
-    /// Put everything deferred on the wire, then the drop report. Halt, panic
-    /// and reboot call this. The masked window does not matter there. The
-    /// caller holds the lock, so `direct` must be a synchronous wire whose
+    /// Everything deferred, then the drop report. Halt, panic, and reboot call
+    /// this. The masked window does not matter there. The caller holds the
+    /// lock, so `direct` must be a synchronous wire whose
     /// [`put_all`](Wire::put_all) does not take it.
     pub fn flush_residual<F: Wire + ?Sized>(&mut self, direct: &mut F) {
         while self.len > 0 {
@@ -307,13 +302,13 @@ impl<const N: usize> ConsoleDefer<N> {
     /// that same lock ([`kernel_print`]), so it is not already owned.
     /// True when a residual should be drained first.
     pub fn take(&mut self) -> bool {
-        // A kernel writer that owns the console holds the same line lock.
+        // A kernel writer that owns the console already holds this line lock.
         debug_assert!(!self.owned, "console taken twice");
         self.owned = true;
         self.has_residual()
     }
 
-    /// Next chunk for the owner to put on the wire. Copies at most `out.len()` bytes.
+    /// Next chunk for the owner to put on the wire. At most `out.len()` bytes.
     pub fn owner_step(&mut self, out: &mut [u8]) -> Step {
         if self.len > 0 {
             let mut n = 0;
@@ -333,7 +328,7 @@ impl<const N: usize> ConsoleDefer<N> {
         Step::Empty
     }
 
-    /// Give the console back. Do this in the same lock hold as the
+    /// Give the console back. Do it in the same lock hold as the
     /// [`owner_step`](Self::owner_step) that returned [`Step::Empty`]. After
     /// a spent budget the residual stays, and the next kernel write flushes
     /// it first.
@@ -353,8 +348,8 @@ impl<const N: usize> ConsoleDefer<N> {
         self.total_deferred = self.total_deferred.wrapping_add(bytes.len() as u64);
         for &b in bytes {
             if !self.dropping && self.len == N {
-                // Full: cut the partial line at the tail back to the last
-                // newline and drop through the end of the line being written.
+                // Full. Cut the partial line at the tail back to the last newline
+                // and drop through the end of the line being written.
                 self.truncate_partial_line();
                 self.dropping = true;
             }
@@ -402,9 +397,9 @@ impl<const N: usize> ConsoleDefer<N> {
     }
 }
 
-/// Write `[CONSOLE] dropped B kernel bytes (L lines) while ring 3 held the console\n`
-/// into `out` and return its length. Gate rows match this line as a failure,
-/// so the wording stays fixed.
+/// `[CONSOLE] dropped B kernel bytes (L lines) while ring 3 held the console\n`
+/// into `out`. Length written. Gate rows match this text as a failure, so
+/// the wording stays fixed.
 pub fn drop_marker(bytes: u32, lines: u32, out: &mut [u8; DROP_MARKER_MAX]) -> usize {
     let mut n = 0;
     let mut put = |s: &[u8], n: &mut usize| {
@@ -444,11 +439,11 @@ pub trait DeferLock<const N: usize> {
 }
 
 /// Drain what the kernel deferred, up to [`DRAIN_BUDGET`] bytes and then
-/// through the kernel line in progress. Each chunk is copied out under the
-/// lock and written (`kernel_wire`) with the lock released. With `release`,
-/// give the console back in the hold that saw the buffer empty, or leave the
-/// residual when the budget runs out. True when the budget ran out, which
-/// means a kernel printer outran the wire.
+/// through the kernel line in progress. Each chunk is copied under the lock
+/// and written (`kernel_wire`) with the lock released. With `release`, give
+/// the console back in the hold that saw the buffer empty, or leave the
+/// residual when the budget runs out. True when the budget ran out: a kernel
+/// printer outran the wire.
 pub fn owner_drain<const N: usize, L: DeferLock<N>, K: FnMut(&[u8])>(
     lock: &L,
     kernel_wire: &mut K,
@@ -466,8 +461,8 @@ fn drain<const N: usize, L: DeferLock<N>, K: Wire + ?Sized>(
     drained: &mut usize,
 ) -> bool {
     let mut chunk = [0u8; DRAIN_CHUNK];
-    // The budget may only end a drain between two kernel lines: stopping
-    // inside one would let the owner's next ring-3 line splice into it.
+    // The budget may end a drain only between kernel lines. Stopping inside
+    // one would let the owner's next ring-3 line splice into it.
     let mut mid_line = false;
     loop {
         let spent = *drained >= DRAIN_BUDGET && !mid_line;
@@ -496,8 +491,8 @@ fn drain<const N: usize, L: DeferLock<N>, K: Wire + ?Sized>(
 
 /// A ring-3 write. Take the console, put `bytes` on the wire line by line
 /// through `ring3_wire` with no lock held, drain kernel lines after each of
-/// those lines, and give the console back. True when the final release
-/// stopped on the drain budget and left a residual.
+/// those lines, and give the console back. True when the final release hit
+/// the drain budget and left a residual.
 pub fn owner_write<const N: usize, L: DeferLock<N>, R: FnMut(&[u8]), K: FnMut(&[u8])>(
     lock: &L,
     bytes: &[u8],
@@ -507,7 +502,7 @@ pub fn owner_write<const N: usize, L: DeferLock<N>, R: FnMut(&[u8]), K: FnMut(&[
     if bytes.is_empty() {
         return false;
     }
-    // Older kernel output first.
+    // Older kernel output goes out first.
     if lock.with(|st| st.take()) {
         owner_drain(lock, kernel_wire, false);
     }
@@ -526,37 +521,35 @@ pub fn owner_write<const N: usize, L: DeferLock<N>, R: FnMut(&[u8]), K: FnMut(&[
     owner_drain(lock, kernel_wire, true)
 }
 
-/// One kernel line. A `kprint!` or `kprintln!`, `puts_locked`, a shell write.
-/// `emit` produces the bytes, in as many pieces as it likes, into the sink it
-/// is given, and is called exactly once. `wire` puts bytes on the UART.
+/// One kernel line: `kprint!`, `kprintln!`, `puts_locked`, a shell write.
+/// `emit` produces the bytes, in as many pieces as it likes, exactly once.
+/// `wire` puts them on the UART.
 ///
-/// The usual path is one lock hold. Nobody owns the console and nothing is
+/// Usual path: one lock hold. Nobody owns the console and nothing is
 /// deferred, so the line goes to the wire. Or the console is owned and the
 /// line is appended.
 ///
-/// A residual left by a budget-limited release is not flushed inside this
-/// hold. `may_own` ([`may_own`]: interrupts were on at entry, no spinlock
-/// held) and `try_line` (the lock every ring-3 owner holds across its write,
-/// tried and never waited for) decide who drains it. When both say yes, this
-/// writer becomes the owner, drains with the lock released between
-/// [`DRAIN_CHUNK`]s, writes its own line with no lock held, drains what was
-/// deferred meanwhile, and releases in the hold that sees the buffer empty.
-/// One [`DRAIN_BUDGET`] covers the whole call. If it runs out before this
-/// writer's own line, that line is appended behind the residual and the
-/// console is released with it. Otherwise (an interrupt handler, interrupts
-/// already masked, a spinlock held, or the line lock busy) the writer calls
-/// [`ConsoleDefer::help`] for one chunk and defers the line behind the rest.
+/// A residual from a budget-limited release is not flushed inside that hold.
+/// `may_own` (interrupts were on at entry, no spinlock held) and `try_line`
+/// (the lock every ring-3 owner holds across its write, tried, never waited
+/// for) decide who drains it. When both say yes, this writer becomes the
+/// owner, drains with the lock released between [`DRAIN_CHUNK`]s, writes its
+/// own line unlocked, drains what arrived, and releases in the hold that
+/// sees the buffer empty. One [`DRAIN_BUDGET`] covers the call. If it runs
+/// out first, this line is appended behind the residual and the console is
+/// released with it. Otherwise (an interrupt handler, interrupts already
+/// masked, a spinlock held, or the line lock busy) the writer calls
+/// [`ConsoleDefer::help`] for one chunk and defers the line.
 ///
-/// When the buffer is nearly full and the caller was given `wait_line`, a
-/// writer that may own and holds no sleeping lock ([`may_wait`]) does not
-/// append into less than [`LINE_RESERVE`] free while another context owns
-/// the console or holds the line lock. It waits for the line lock and writes
-/// its line as that lock's holder, after everything deferred. A line up to
-/// [`LINE_RESERVE`] bytes is queued or waited for, never dropped. Callers
-/// that may not sleep drop, and [`drop_marker`] counts that.
+/// Near a full buffer, a caller that may own, was given `wait_line`, and
+/// holds no sleeping lock ([`may_wait`]) will not append into less than
+/// [`LINE_RESERVE`] free while someone else owns the console or holds the
+/// line lock. It waits and writes as that lock's holder, after everything
+/// deferred. A line up to [`LINE_RESERVE`] is queued or waited for, never
+/// dropped. Callers that may not sleep drop, and [`drop_marker`] counts that.
 ///
-/// `try_line` is called without `lock` held. In the kernel it takes a
-/// spinlock of its own, and nothing may nest inside the UART lock.
+/// `try_line` runs without `lock` held. In the kernel it takes its own
+/// spinlock, and nothing may nest inside the UART lock.
 pub fn kernel_print<const N: usize, L, G, T, W, K, E>(
     lock: &L,
     may_own: bool,
@@ -571,14 +564,13 @@ pub fn kernel_print<const N: usize, L, G, T, W, K, E>(
     K: Wire + ?Sized,
     E: FnMut(&mut dyn FnMut(&[u8])) + ?Sized,
 {
-    // `wait_line` (the line lock, waited for) is offered only to a writer
-    // that may own. It runs only on the slow path, a nearly full buffer, and
-    // answers `None` when the writer may not sleep ([`may_wait`]: it holds a
-    // sleeping lock). That writer never drops its own line. With less than
-    // [`LINE_RESERVE`] free while someone else owns the console, it waits
-    // for the owner's release instead of appending into an overflow.
-    // Interrupt handlers, spinlock holders, RT callers and the idle drain
-    // keep the append-and-count path.
+    // `wait_line` (the line lock, waited for) is only for a writer that may
+    // own. It runs on the slow path, a nearly full buffer, and answers `None`
+    // when the writer may not sleep ([`may_wait`]: it holds a sleeping lock).
+    // That writer never drops its own line. With less than [`LINE_RESERVE`]
+    // free while someone else owns the console, it waits for the owner's
+    // release instead of appending into an overflow. Interrupt handlers,
+    // spinlock holders, RT callers, and the idle drain keep the append path.
     let may_wait = may_own && wait_line.is_some();
     enum Next { Done, Take, Wait }
     let next = lock.with(|st| {
@@ -664,16 +656,16 @@ pub fn kernel_print<const N: usize, L, G, T, W, K, E>(
     drop(line);
 }
 
-/// May a kernel writer that passes [`may_own`] also block on the line lock,
-/// instead of dropping its line into a full buffer? Only when it holds no
-/// sleeping lock (`holds_mutex`). The console owner may need one to finish,
-/// and a ring-3 owner's own kernel line, printed while it holds the line
-/// lock, would wait on itself. The idle task never waits.
+/// Can a writer that passes [`may_own`] also block on the line lock, instead
+/// of dropping its line into a full buffer? Only when it holds no sleeping
+/// lock (`holds_mutex`). The console owner may need one to finish, and a
+/// ring-3 owner's own kernel line, printed while it holds the line lock,
+/// would wait on itself. The idle task never waits.
 pub fn may_wait(may_own: bool, holds_mutex: bool) -> bool {
     may_own && !holds_mutex
 }
 
-/// May a kernel writer become the console's owner and drain with interrupts
+/// Can a kernel writer become the console's owner and drain with interrupts
 /// on? Only in task context (`irqs_on` at entry) and holding no spinlock
 /// (`preempt_depth` 0, because every `azos_sync::SpinLock` guard holds a
 /// preemption guard). A writer under a spinlock would otherwise keep that

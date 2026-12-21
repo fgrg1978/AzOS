@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Runtime hooks defined in files of this area (tools/lint/hooks_lint.py).
+crates/core/crypto/src/rng.rs	WITH_POOL	-	const	kernel/src/boot/entropy_pool.rs supplies the IRQ-saving pool lock before the per-CPU environment
+crates/core/crypto/src/rng.rs	ENV	-	const	kernel/src/boot/entropy_pool.rs::install_environment binds the CPU slots, tick clock and vDSO publisher through rng::install
+crates/core/crypto/src/sha256.rs	HOOK	-	const	test hook of the primitive, never set by a layer above
+crates/core/syscall/src/entropy.rs	set_entropy_hooks	kernel/src/boot/entropy.rs	trait-pending	entropy source of azos_crypto
+crates/core/syscall/src/keys.rs	VAULT_KDF	-	trait-pending	azos_crypto key vault backend
+crates/core/syscall/src/keys.rs	VAULT_STORE	-	trait-pending	azos_crypto key vault backend
+crates/core/syscall/src/link_key.rs	set_link_key_read_hook	kernel/src/boot/persist.rs	trait-pending	syscall seam, trait not chosen yet
+kernel/src/boot/seclog.rs	HW	-	const	the kernel's own installer: the one composition point, not a seam
+kernel/src/boot/seclog.rs	SINK	-	const	the kernel's own installer: the one composition point, not a seam
+kernel/src/boot/seclog.rs	install_sink	kernel/src/boot/klog_region.rs	const	the kernel's own installer: the one composition point, not a seam

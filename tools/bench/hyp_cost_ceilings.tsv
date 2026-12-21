@@ -1,0 +1,12 @@
+# Performance bounds of tools/bench/hyp_cost.py: name, integer, source ("chosen" = a claim, "measured" = written by `hyp_cost.py record` from a split boot).
+# lane-after-ns:<pin>:<lane> rows are instructions per op under -icount shift=0; none is recorded until a night run writes them, and a lane without one is reported SKIP.
+control-band-min-permille	700	chosen
+control-band-max-permille	1300	chosen
+syscall-floor-max-permille	1050	chosen
+record-margin-permille	100	chosen
+lane-instr-ceiling:hvc-null	5000	chosen
+lane-instr-ceiling:psci-version	20000	chosen
+lane-instr-ceiling:pt-map-unmap	50000	chosen
+lane-instr-ceiling:pt-set	20000	chosen
+lane-instr-ceiling:text-patch	50000	chosen
+lane-instr-ceiling:ttbr0-write	5000	chosen

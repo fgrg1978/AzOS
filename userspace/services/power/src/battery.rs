@@ -1,53 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The battery model: the state of charge, from the samples of the INA219
-//! power monitor (`sensor.9`, the `SENSOR_TYPE_POWER` record). Pure: no
-//! syscall here, the host suite (`tests/host/power-tests`) feeds it scripted
-//! samples.
-//!
-//! The monitor's own `capacity_pct` assumes the pack was full when the driver
-//! started, so it is right only on the first boot after a charge. The model
-//! here keeps two estimates and lets each correct the other:
-//!
-//! * **Coulomb counting** follows the charge that left the pack since the last
-//!   anchor: the growth of the monitor's `mah_used` against the pack's nominal
-//!   capacity. Smooth, drifts.
-//! * **Open-circuit voltage** reads the charge off the pack's voltage curve.
-//!   Honest only at rest (the pack's own resistance drops the voltage under
-//!   load), so the sample's voltage is first corrected by `current x R_int`,
-//!   and the anchor moves the estimate only after [`REST_SAMPLES`] samples
-//!   under [`REST_MA`] in a row.
-//!
-//! The first sample anchors the estimate on the voltage alone (load-corrected):
-//! a pack that was half full at boot is not reported full.
-//!
-//! The monitor reports the current as a magnitude, so a charger is not seen:
-//! the estimate only falls between rests, and a rested voltage is what raises
-//! it again.
-//!
-//! The pack is the one the driver is sized for (`azos_ina219::chip`): 2S3P,
-//! 3600 mAh. The curve is a generic Li-ion cell's, and `R_INT_MOHM` an estimate
-//! for that pack, not a measurement (the same standing as the degrade speed
-//! caps): both are the model's inputs to replace when the pack is measured.
+//! Charge starts at the load-corrected voltage, then drops by what the INA219 has counted out.
+//! The current sample has no sign. Voltage may raise the estimate only after `REST_SAMPLES` readings under `REST_MA`.
 
-/// Cells in series of the pack (2S3P).
+/// Series cells in the 2S3P pack. Pack voltage is split by this to reach the per-cell curve.
 pub const CELLS: u32 = 2;
-/// Nominal capacity, mAh (`azos_ina219::chip::BATTERY_NOMINAL_MAH`).
+/// Nominal pack capacity, mAh. Same number as `azos_ina219::chip::BATTERY_NOMINAL_MAH`.
 pub const NOMINAL_MAH: u32 = 3_600;
-/// Pack resistance, milliohms. An estimate, not a measurement.
+/// Pack resistance, milliohms. Estimated.
 pub const R_INT_MOHM: u32 = 100;
-/// A sample under this current is at rest, mA.
+/// Below this many milliamps, a sample counts as rest.
 pub const REST_MA: u32 = 50;
-/// Consecutive rest samples before the voltage moves the estimate.
+/// Rest samples in a row before voltage is allowed to move the estimate.
 pub const REST_SAMPLES: u32 = 5;
-/// A rested voltage pulls the estimate by 1/`REST_PULL` of the distance per
-/// sample.
+/// Each rested sample closes 1/`REST_PULL` of the gap to the voltage reading.
 pub const REST_PULL: i32 = 8;
-/// The monitor's `SENSOR_TYPE_POWER` record, bytes.
+/// Length of the monitor's `SENSOR_TYPE_POWER` record, in bytes.
 pub const RECORD_BYTES: usize = 12;
 
-/// Open-circuit voltage of one cell, millivolts, against charge, tenths of a
-/// percent: a generic Li-ion curve, 3.00 V empty to 4.20 V full.
+/// Generic Li-ion open-circuit curve. Cell millivolts map to charge in tenths of a percent.
 const OCV: [(u32, i32); 11] = [
     (3_000, 0),
     (3_300, 50),
@@ -62,20 +33,18 @@ const OCV: [(u32, i32); 11] = [
     (4_200, 1_000),
 ];
 
-/// One sample of the monitor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sample {
     /// Pack voltage, millivolts.
     pub voltage_mv: u32,
-    /// Current magnitude, milliamps.
+    /// Current magnitude, milliamps. The wire format has no charge or discharge sign.
     pub current_ma: u32,
-    /// Charge drawn since the monitor started, mAh (grows).
+    /// Charge drawn since the monitor started, mAh. It grows until the counter rolls back.
     pub mah_used: u32,
 }
 
 impl Sample {
-    /// Read the `SENSOR_TYPE_POWER` record: `voltage_mv u16`, `current_ma
-    /// u16`, `mah_used u32` (little-endian). `None` for a short record.
+    /// Little-endian `SENSOR_TYPE_POWER` body: voltage mV (`u16`), current mA (`u16`), cumulative draw mAh (`u32`).
     pub fn parse(rec: &[u8]) -> Option<Sample> {
         if rec.len() < 8 {
             return None;
@@ -88,7 +57,7 @@ impl Sample {
     }
 }
 
-/// The charge, tenths of a percent, a cell voltage means at rest.
+/// Resting cell voltage, turned into charge in tenths of a percent.
 pub const fn ocv_tenths(cell_mv: u32) -> i32 {
     if cell_mv <= OCV[0].0 {
         return 0;
@@ -105,36 +74,30 @@ pub const fn ocv_tenths(cell_mv: u32) -> i32 {
     1_000
 }
 
-/// The charge, tenths of a percent, a pack sample means at rest: the voltage
-/// corrected for the drop across the pack's resistance, per cell.
+/// Tenths of a percent from pack voltage, after adding the resistive drop back in.
 pub const fn pack_tenths(voltage_mv: u32, current_ma: u32) -> i32 {
     let drop_mv = current_ma * R_INT_MOHM / 1_000;
     ocv_tenths((voltage_mv + drop_mv) / CELLS)
 }
 
-/// The state of charge estimator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Estimator {
-    /// Tenths of a percent; `None` before the first sample.
+    /// Tenths of a percent. `None` until the first sample lands.
     soc: Option<i32>,
-    /// `mah_used` of the last sample.
     last_mah: u32,
-    /// Consecutive rest samples.
     rest: u32,
 }
 
 impl Estimator {
-    /// No sample yet.
     pub const fn new() -> Self {
         Estimator { soc: None, last_mah: 0, rest: 0 }
     }
 
-    /// Take one sample; the charge now, percent (0..=100).
+    /// Fold in one sample. Charge now, percent, held to 0..=100.
     pub fn update(&mut self, s: Sample) -> u8 {
         let anchor = pack_tenths(s.voltage_mv, s.current_ma);
         let mut soc = match self.soc {
-            // The first sample, or a monitor that started over (its count went
-            // back): the voltage alone.
+            // No estimate yet, or the mAh counter went backwards: take the corrected voltage.
             None => anchor,
             Some(_) if s.mah_used < self.last_mah => {
                 self.rest = 0;

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A guest to test against: RAM that checks, a virtio driver in miniature,
-//! and recording doubles for the backends' hosts.
 
 use std::collections::VecDeque;
 
@@ -14,7 +12,7 @@ use crate::net::Link;
 pub const RAM_BASE: u64 = 0x8000_0000;
 pub const RAM_BYTES: usize = 1 << 20;
 
-/// Guest RAM that counts every access outside it (the models are to make none).
+/// Counts every access outside the guest RAM. The models are supposed to make none.
 pub struct Ram {
     pub bytes: Vec<u8>,
     pub violations: std::cell::Cell<u32>,
@@ -23,11 +21,10 @@ pub struct Ram {
 
 impl Ram {
     pub fn new() -> Ram {
-        // The first 0x10000 bytes are the queues'; buffers are allocated above.
+        // Queues live in the first 0x10000 bytes. Buffers start above that.
         Ram { bytes: vec![0; RAM_BYTES], violations: Default::default(), next: RAM_BASE + 0x1_0000 }
     }
 
-    /// A fresh buffer of `len` bytes.
     pub fn alloc(&mut self, len: usize) -> u64 {
         let at = self.next;
         self.next += (len as u64 + 15) & !15;
@@ -35,7 +32,6 @@ impl Ram {
         at
     }
 
-    /// A buffer holding `data`.
     pub fn put(&mut self, data: &[u8]) -> u64 {
         let at = self.alloc(data.len());
         self.write(at, data).unwrap();
@@ -80,7 +76,6 @@ impl GuestMem for Ram {
     }
 }
 
-/// The guest side of one virtqueue.
 pub struct Queue {
     pub num: u16,
     pub desc: u64,
@@ -94,14 +89,13 @@ pub const F_NEXT: u16 = 1;
 pub const F_WRITE: u16 = 2;
 
 impl Queue {
-    /// A queue of `num` entries in the page-aligned slot `slot` of the first
-    /// 64 KiB of RAM.
+    /// `num` entries in page-aligned slot `slot` of the first 64 KiB.
     pub fn new(slot: u64, num: u16) -> Queue {
         let base = RAM_BASE + slot * 0x2000;
         Queue { num, desc: base, avail: base + 0x800, used: base + 0x1000, next_desc: 0, avail_idx: 0 }
     }
 
-    /// Write descriptor `i` raw (the hostile cases build chains by hand).
+    /// Hostile cases build chains by hand.
     pub fn set_desc(&self, ram: &mut Ram, i: u16, addr: u64, len: u32, flags: u16, next: u16) {
         let mut d = [0u8; 16];
         d[0..8].copy_from_slice(&addr.to_le_bytes());
@@ -111,7 +105,6 @@ impl Queue {
         ram.write(self.desc + 16 * i as u64, &d).unwrap();
     }
 
-    /// Publish `head` on the avail ring.
     pub fn publish(&mut self, ram: &mut Ram, head: u16) {
         let slot = (self.avail_idx % self.num) as u64;
         ram.write(self.avail + 4 + 2 * slot, &head.to_le_bytes()).unwrap();
@@ -119,7 +112,7 @@ impl Queue {
         ram.write(self.avail + 2, &self.avail_idx.to_le_bytes()).unwrap();
     }
 
-    /// Make a chain of `(addr, len, device writes)` buffers available; the head.
+    /// Head index of the posted chain. Each buffer is `(addr, len, device writes)`.
     pub fn post(&mut self, ram: &mut Ram, bufs: &[(u64, u32, bool)]) -> u16 {
         let head = self.next_desc;
         for (k, &(addr, len, w)) in bufs.iter().enumerate() {
@@ -133,7 +126,7 @@ impl Queue {
         head
     }
 
-    /// Pretend `n` chains were already posted (a queue another driver used first).
+    /// Advance as if `n` chains were already posted.
     pub fn skip(&mut self, n: u16) {
         self.avail_idx = self.avail_idx.wrapping_add(n);
         self.next_desc = (self.next_desc + n) % self.num;
@@ -143,7 +136,7 @@ impl Queue {
         crate::guest::read_u16(ram, self.used + 2).unwrap()
     }
 
-    /// The `n`-th used entry: `(head, written)`.
+    /// `(head, bytes written)` of used entry `n`.
     pub fn used(&self, ram: &Ram, n: u16) -> (u32, u32) {
         let at = self.used + 4 + 8 * (n % self.num) as u64;
         (crate::guest::read_u32(ram, at).unwrap(), crate::guest::read_u32(ram, at + 4).unwrap())
@@ -179,9 +172,7 @@ pub mod r {
 pub const ACK: u32 = 1;
 pub const DRIVER: u32 = 2;
 
-/// What the driver side of these tests reads off the specification, apart from
-/// the constants the models compile (`azos_virtio_proto`): a model that drifted
-/// from the wire would otherwise agree with itself.
+/// Spec status bits, not the model's. A drifted model must not agree with itself.
 pub mod status {
     pub const DRIVER_OK: u32 = 4;
     pub const FEATURES_OK: u32 = 8;
@@ -191,17 +182,14 @@ pub const F_VERSION_1: u64 = 1 << 32;
 pub const SECTOR: usize = 512;
 pub const HDR: usize = 12;
 
-/// A 32-bit register write.
 pub fn w<D: Device>(t: &mut Transport<D>, ram: &mut Ram, off: u64, v: u32) {
     t.access(off, true, 4, v as u64, ram);
 }
 
-/// A 32-bit register read.
 pub fn rd<D: Device>(t: &mut Transport<D>, ram: &mut Ram, off: u64) -> u32 {
     t.access(off, false, 4, 0, ram) as u32
 }
 
-/// Program queue `sel` with the addresses of `q` (not yet ready).
 pub fn set_queue<D: Device>(t: &mut Transport<D>, ram: &mut Ram, sel: u32, q: &Queue) {
     w(t, ram, r::QUEUE_SEL, sel);
     w(t, ram, r::QUEUE_NUM, q.num as u32);
@@ -213,8 +201,6 @@ pub fn set_queue<D: Device>(t: &mut Transport<D>, ram: &mut Ram, sel: u32, q: &Q
     w(t, ram, r::QUEUE_DEVICE_HIGH, (q.used >> 32) as u32);
 }
 
-/// Bring a device up the way a driver does: features (`extra` beside
-/// `VERSION_1`), the queues, `DRIVER_OK`. Returns the status read back.
 pub fn bring_up<D: Device>(t: &mut Transport<D>, ram: &mut Ram, extra: u64, queues: &[&Queue]) -> u32 {
     w(t, ram, r::STATUS, ACK);
     w(t, ram, r::STATUS, ACK | DRIVER);
@@ -237,7 +223,6 @@ pub fn kick<D: Device>(t: &mut Transport<D>, ram: &mut Ram, q: u32) {
     w(t, ram, r::QUEUE_NOTIFY, q);
 }
 
-/// A disk in memory that records what reached it.
 pub struct MemStore {
     pub data: Vec<u8>,
     pub ro: bool,
@@ -292,7 +277,6 @@ impl BlockStore for MemStore {
     }
 }
 
-/// A link that records what the guest sent and hands back what it is given.
 #[derive(Default)]
 pub struct TestLink {
     pub sent: Vec<Vec<u8>>,
@@ -316,7 +300,6 @@ impl Link for TestLink {
     }
 }
 
-/// A console that records the guest's output and serves scripted input.
 #[derive(Default)]
 pub struct TestTerm {
     pub out: Vec<u8>,

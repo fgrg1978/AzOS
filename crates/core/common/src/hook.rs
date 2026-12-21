@@ -4,6 +4,8 @@
 //! A pointer installed after boot is not a [`Hook`]: a test canary belongs in an [`AtomicFn`], which stays writable.
 //! Hosted builds have no section to protect, so [`Hook::set`] replaces the value there. [`Hook::try_set`] stays strict on every target.
 
+mod ensure;
+
 use core::marker::PhantomData;
 use core::mem::{size_of, transmute_copy};
 use core::ptr::null_mut;

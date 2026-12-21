@@ -5,9 +5,10 @@
 
 use std::sync::Arc;
 
-use rustls::crypto::CryptoProvider;
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::PrivateKeyDer;
 use rustls::sign::SigningKey;
+use rustls::{NamedGroup, SignatureScheme};
 use rustls_rustcrypto::sign;
 
 mod der;
@@ -21,21 +22,33 @@ pub mod server;
 pub mod time;
 pub mod verify;
 
-/// rustcrypto provider whose loader refuses an RSA private key.
-/// `deny.toml` ignores RUSTSEC-2023-0071 because `rsa` only verifies here, and `with_single_cert` would otherwise try RSA first.
+/// The rustcrypto provider cut to X25519 and Ed25519: its P-256/P-384 scalar arithmetic is not constant time
+/// (RUSTSEC-2026-0387), and its RSA keys fall under RUSTSEC-2023-0071.
 pub fn provider() -> Arc<CryptoProvider> {
-    Arc::new(CryptoProvider { key_provider: &NoRsaKeys, ..rustls_rustcrypto::provider() })
+    let p = rustls_rustcrypto::provider();
+    if cfg!(feature = "canary-nist") {
+        return Arc::new(CryptoProvider { key_provider: &Ed25519Keys, ..p });
+    }
+    let ed25519 = p.signature_verification_algorithms.mapping.iter().find(|(s, _)| *s == SignatureScheme::ED25519).expect("the provider verifies Ed25519");
+    Arc::new(CryptoProvider {
+        kx_groups: p.kx_groups.into_iter().filter(|g| g.name() == NamedGroup::X25519).collect(),
+        signature_verification_algorithms: WebPkiSupportedAlgorithms { all: ed25519.1, mapping: std::slice::from_ref(ed25519) },
+        key_provider: &Ed25519Keys,
+        ..p
+    })
 }
 
-/// ECDSA (P-256, P-384) or Ed25519, never RSA. One loader for every crate the RUSTSEC-2023-0071 exception covers.
+/// Loads Ed25519 private keys only.
 #[derive(Debug)]
-pub struct NoRsaKeys;
+struct Ed25519Keys;
 
-impl rustls::crypto::KeyProvider for NoRsaKeys {
+impl rustls::crypto::KeyProvider for Ed25519Keys {
     fn load_private_key(&self, der: PrivateKeyDer<'static>) -> Result<Arc<dyn SigningKey>, rustls::Error> {
         #[cfg(feature = "canary-rsa-keys")]
         return rustls_rustcrypto::provider().key_provider.load_private_key(der);
-        #[cfg(not(feature = "canary-rsa-keys"))]
-        sign::any_ecdsa_type(&der).or_else(|_| sign::any_eddsa_type(&der))
+        #[cfg(feature = "canary-nist")]
+        return sign::any_ecdsa_type(&der).or_else(|_| sign::any_eddsa_type(&der));
+        #[cfg(not(any(feature = "canary-rsa-keys", feature = "canary-nist")))]
+        sign::any_eddsa_type(&der)
     }
 }

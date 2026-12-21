@@ -1,14 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! ARM PL022 SSP as a SPI master (`arm,pl022`), the JH7110's `spi0`..`spi6`.
-//! Unverified on silicon. Map, bits, clock and identity from Linux v6.16-rc7
-//! `spi-pl022.c` and u-boot 2025.07 `pl022_spi.c` (DDI 0194 is not in the tree).
-//!
-//! Polled steps (`spi_ctl::Policy`). Enabled for one transfer and disabled after,
-//! so mode and divider are written to a disabled block, and the RX FIFO is
-//! drained first. Bytes in flight never exceed the FIFO (`pl022.c:585-594`),
-//! so it cannot overflow. A native select (`SSPFSSOUT`) frames one FIFO: how it
-//! behaves between words is not in the tree. `cs-gpios` frames any length.
+//! ARM PL022 SSP as a SPI master (`arm,pl022`), the JH7110's `spi0`..`spi6`. Unverified on silicon.
+//! Map, bits, clock and identity from Linux v6.16-rc7 `spi-pl022.c` and u-boot 2025.07 `pl022_spi.c` (DDI 0194 is not in the tree).
+//! Polled (`spi_ctl::Policy`). Enabled for one transfer and disabled after, so mode and divider are written to a disabled block and the RX FIFO is drained first.
+//! In-flight bytes never exceed the FIFO (`pl022.c:585-594`), so it cannot overflow. Native `SSPFSSOUT` frames one FIFO. How it behaves between words is not in the tree. `cs-gpios` frames any length.
 
 use crate::spi_ctl::{wire_budget_us, Cs, CsGpios, Cursor, Lines, Master, Setup, SpiError};
 use azos_drvkit::{Mmio, Ticks};
@@ -28,16 +23,14 @@ pub mod map {
     /// PeriphID0..3, one byte each in the low bits of four words.
     pub const PID0: usize = 0xFE0;
 
-    // CR0 (pl022.c:94-98): DSS 3:0 is the word size minus one, FRF 5:4 the
-    // frame format (0: Motorola SPI), SPO = CPOL, SPH = CPHA, SCR 15:8.
+    // CR0 (pl022.c:94-98): DSS 3:0 is the word size minus one, FRF 5:4 the frame format (0: Motorola SPI), SPO = CPOL, SPH = CPHA, SCR 15:8.
     pub const CR0_DSS_8: u32 = 8 - 1;
     pub const CR0_FRF_MOTOROLA: u32 = 0 << 4;
     pub const CR0_SPO: u32 = 1 << 6;
     pub const CR0_SPH: u32 = 1 << 7;
     pub const CR0_SCR_SHIFT: u32 = 8;
 
-    // CR1 (pl022.c:112-115): LBM, SSE, MS, SOD. MS set is a slave: the
-    // driver keeps it clear.
+    // CR1 (pl022.c:112-115): LBM, SSE, MS, SOD. MS set is a slave, so the driver keeps it clear.
     pub const CR1_SSE: u32 = 1 << 1;
     pub const CR1_MS: u32 = 1 << 2;
 
@@ -52,9 +45,8 @@ pub mod map {
     pub const ICR_ROR: u32 = 1 << 0;
     pub const ICR_RT: u32 = 1 << 1;
 
-    /// The bit rate is `SSPCLK / (CPSDVSR * (1 + SCR))` (pl022.c:1484,
-    /// u-boot:237-239), CPSDVSR even in 2..=254, SCR 0..=255
-    /// (pl022.c:269-272).
+    /// Bit rate `SSPCLK / (CPSDVSR * (1 + SCR))` (pl022.c:1484, u-boot:237-239).
+    /// CPSDVSR even in 2..=254, SCR 0..=255 (pl022.c:269-272).
     pub const CPSDVSR_MIN: u32 = 2;
     pub const CPSDVSR_MAX: u32 = 254;
     pub const SCR_MAX: u32 = 255;
@@ -65,8 +57,7 @@ pub mod map {
     /// FIFO entries each way, ARM's own PL022 (`vendor_arm`, pl022.c:2084-2086).
     pub const FIFO_DEPTH: usize = 8;
 
-    /// ARM's PL022 as the AMBA bus matches it: id and mask
-    /// (pl022.c:2130-2131; the bytes u-boot:93-96 checks).
+    /// ARM's PL022 id and mask as the AMBA bus matches it (pl022.c:2130-2131; the bytes u-boot:93-96 checks).
     pub const PERIPH_ID: u32 = 0x0004_1022;
     pub const PERIPH_ID_MASK: u32 = 0x000F_FFFF;
 }
@@ -76,33 +67,27 @@ use map::*;
 /// The compatibles the driver takes (`spi-pl022.yaml`).
 pub const COMPATIBLES: [&str; 1] = ["arm,pl022"];
 
-/// What the tree says of a PL022 node.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     /// `SSPCLK` (the `sspclk` clock), Hz.
     pub clk_hz: u32,
-    /// `arm,primecell-periphid`, which the AMBA bus uses instead of the ID
-    /// registers (Linux `drivers/of/platform.c:238`).
+    /// `arm,primecell-periphid`, which the AMBA bus uses instead of the ID registers (Linux `drivers/of/platform.c:238`).
     pub periph_id: Option<u32>,
     /// `cs-gpios`; past its end, the one native line (index 0).
     pub cs: CsGpios,
 }
 
-/// Why a node is not driven.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeError {
     /// The tree gives no rate for `sspclk`.
     NoClock,
-    /// The block's identity is not ARM's PL022.
     NotPl022(u32),
-    /// No chip select at all.
     NoChipSelect,
     /// A GPIO chip select could not be released.
     CsFault,
 }
 
-/// `(CPSDVSR, SCR, rate)` for the fastest rate at or below `hz` from
-/// `clk_hz`; `None` below the slowest.
+/// `(CPSDVSR, SCR, rate)` for the fastest rate at or below `hz`. `None` below the slowest.
 pub fn divider(clk_hz: u32, hz: u32) -> Option<(u32, u32, u32)> {
     if clk_hz == 0 || hz == 0 {
         return None;
@@ -126,7 +111,6 @@ pub fn divider(clk_hz: u32, hz: u32) -> Option<(u32, u32, u32)> {
     best.map(|(cps, scr, div)| (cps, scr, (clk / div) as u32))
 }
 
-/// One PL022.
 pub struct Pl022<M: Mmio, T: Ticks> {
     regs: M,
     ticks: T,
@@ -135,8 +119,7 @@ pub struct Pl022<M: Mmio, T: Ticks> {
 }
 
 impl<M: Mmio, T: Ticks> Pl022<M, T> {
-    /// Check the block is a PL022 and leave it disabled, a master, its
-    /// interrupts and DMA off and every GPIO chip select released.
+    /// Check the block is a PL022 and leave it disabled, a master, interrupts and DMA off, every GPIO chip select released.
     pub fn probe(regs: M, ticks: T, cfg: &Config) -> Result<Self, ProbeError> {
         if cfg.clk_hz == 0 {
             return Err(ProbeError::NoClock);

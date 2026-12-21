@@ -236,7 +236,7 @@ fn fork_cow_inner<const CONCURRENT: bool>(
 
 /// One level-2 table of the parent (`k_l2` is the kernel table beside it, `base` the VA of index 0).
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per input of a level-2 table copy")]
 fn fork_cow_l2<const CONCURRENT: bool>(
     parent_l2: usize,
     k_l2: usize,
@@ -496,7 +496,7 @@ fn cow_break_once(pt: usize, fault_addr: usize) -> KResult<bool> {
     let new_pte = match ARCH.pte_make_leaf(new_phys, ARCH.pte_perms(broken), 0) {
         Ok(w) => w,
         Err(_) => {
-            let _ = pmm::free_page(PhysAddr::new(new_phys));
+            pmm::free_page(PhysAddr::new(new_phys));
             // `EncodeFailed`, not the null-guard `InvalidArg`: the inputs were built here, so the task did nothing wrong.
             return Err(KernelError::EncodeFailed);
         }
@@ -507,12 +507,12 @@ fn cow_break_once(pt: usize, fault_addr: usize) -> KResult<bool> {
     match crate::pager::cow_swap(pt, aligned_addr, slot, pte, new_pte) {
         crate::pager::Swap::Swapped => {}
         crate::pager::Swap::Lost => {
-            let _ = pmm::free_page(PhysAddr::new(new_phys));
+            pmm::free_page(PhysAddr::new(new_phys));
             return Ok(true);
         }
         // A fork holds the space: drop the copy, wait, and fault again.
         crate::pager::Swap::Held(seq) => {
-            let _ = pmm::free_page(PhysAddr::new(new_phys));
+            pmm::free_page(PhysAddr::new(new_phys));
             crate::pager::wait_fork_end(seq);
             return Ok(false);
         }
@@ -522,7 +522,7 @@ fn cow_break_once(pt: usize, fault_addr: usize) -> KResult<bool> {
     crate::vmm::user_shootdown(pt, aligned_addr, PAGE_SIZE);
 
     if page_decref(old_phys) {
-        let _ = pmm::free_page(PhysAddr::new(old_phys));
+        pmm::free_page(PhysAddr::new(old_phys));
     }
 
     Ok(true)

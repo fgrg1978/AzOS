@@ -4,7 +4,7 @@
 """Lint: a kernel task is pinned by a placement class, never by a CPU number.
 
 Which CPU a board has is a fact of the board (the firmware's CPU map), and
-which CPU a kernel task runs on is a Kconfig choice (config/kernel/Kconfig.tasks,
+which CPU a kernel task runs on is a Kconfig choice (kernel/src/tasks/Kconfig.tasks,
 TASK_*_PLACE, resolved by azos_percpu::place). A literal in a task creation
 fixes both in the code: riscv64 pinned net-poll to CPU 3 on every board, so
 under `-smp 2` the scheduler re-pinned it with a warning, and on the K1's

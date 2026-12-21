@@ -31,6 +31,9 @@ mod topo;
 mod balance;
 
 #[cfg(test)]
+mod misfit;
+
+#[cfg(test)]
 mod core_sched;
 
 #[cfg(test)]
@@ -39,6 +42,8 @@ mod nohz;
 mod cpu_power;
 #[cfg(test)]
 mod rt_exactness;
+#[cfg(test)]
+mod rt_declared;
 
 pub use azos_sched_core::rt_core;
 #[path = "../../../../crates/core/sched/src/rt_receipt.rs"]
@@ -51,6 +56,10 @@ pub mod slot_bitmap;
 
 #[path = "../../../../crates/core/sched/src/row_gate.rs"]
 pub mod row_gate;
+#[path = "../../../../crates/core/sched/src/tid_scan.rs"]
+pub mod tid_scan;
+#[cfg(test)]
+mod tid_scan_tests;
 #[path = "../../../../crates/core/sched/src/freeze_rule.rs"]
 pub mod freeze_rule;
 #[cfg(test)]
@@ -202,6 +211,7 @@ mod class_tests {
 mod tid_lookup {
     const SRC: &str = concat!(
         include_str!("../../../../crates/core/sched/src/scheduler/mod.rs"),
+        include_str!("../../../../crates/core/sched/src/scheduler/table.rs"),
         include_str!("../../../../crates/core/sched/src/scheduler/wake.rs"),
         include_str!("../../../../crates/core/sched/src/scheduler/ipc_fast.rs"),
         include_str!("../../../../crates/core/sched/src/scheduler/lifecycle.rs"),
@@ -232,16 +242,33 @@ mod tid_lookup {
     }
 
     #[test]
-    fn the_tid_hint_is_verified_before_it_is_believed() {
+    fn lookup_uses_the_confirmed_scan() {
         let c = code();
         let b = body(&c, "pub fn idx_for_tid(");
         assert!(b.contains("TID_SLOT["), "the hint is no longer read");
-        assert!(b.contains("TASK_VALID[hint]"), "a hinted slot is used without checking it is valid");
-        assert!(
-            b.matches("TASKS[hint].tid == tid").count() >= 2,
-            "the hinted slot's tid must be checked before AND after the acquire fence"
-        );
-        assert!(b.contains("for i in 0..MAX_TASKS"), "the scan that makes a wrong hint harmless is gone");
+        assert!(b.contains("tid_scan::find("), "the lookup no longer goes through the confirmed scan");
+        assert!(!b.contains("TASKS[i].tid"), "a slot's TID is read here outside the scan's two passes");
+    }
+
+    #[test]
+    fn the_tid_publication_names_the_fence_that_pairs_with_it() {
+        let src = include_str!("../../../../crates/core/sched/src/task.rs");
+        let doc_of = |sig: &str| -> String {
+            let at = src.find(sig).unwrap_or_else(|| panic!("`{sig}` moved or was renamed"));
+            let head = &src[..at];
+            head.lines().rev().skip(1).take_while(|l| l.trim_start().starts_with("///") || l.trim_start().starts_with("#[")).collect::<Vec<_>>().join("\n")
+        };
+        for sig in ["pub fn tid(&self)", "pub fn publish_tid("] {
+            assert!(doc_of(sig).contains("tid_scan::confirmed"), "{sig} does not name the Acquire fence that gives its ordering");
+        }
+    }
+
+    #[test]
+    fn exec_swap_uses_the_exchange() {
+        let c = code();
+        let b = body(&c, "unsafe fn exec_take_over(");
+        assert!(b.contains("a.exchange_tid(b)"), "the exec TID swap does not go through `exchange_tid`");
+        assert!(!b.contains("a.tid()"), "a TID is swapped through a temporary");
     }
 
     #[test]
@@ -270,7 +297,7 @@ mod tid_lookup {
             .count();
         assert_eq!(writes, 2, "TID_SLOT is written where the TID is issued and where a scan repairs it, nowhere else");
         let repair = body(&c, "pub fn idx_for_tid(");
-        assert!(repair.contains("TID_SLOT[tid as usize & (TID_SLOT_LEN - 1)].store(i as u16"),
+        assert!(repair.contains("TID_SLOT[tid as usize & (TID_SLOT_LEN - 1)].store(found.idx as u16"),
                 "the repair writes the scanned slot for the looked-up TID");
     }
 }
@@ -360,6 +387,16 @@ mod class_name_tests {
 mod rt_core_tests {
     use super::rt_core::*;
 
+    #[test]
+    fn a_one_hart_mask_pins_the_child() {
+        assert_eq!(sole_hart_pin(0b1), 0);
+        assert_eq!(sole_hart_pin(1 << 5), 5);
+        assert_eq!(sole_hart_pin(1 << 63), 63);
+        assert_eq!(sole_hart_pin(0), -1);
+        assert_eq!(sole_hart_pin(0b11), -1);
+        assert_eq!(sole_hart_pin(u64::MAX), -1);
+    }
+
     /// CPUs 0-1 are class 0, 2-3 class 1: a reservation is admitted only on CPUs of one class.
     #[test]
     fn a_reservation_on_differing_cpus_names_cpus_of_one_class() {
@@ -438,140 +475,6 @@ mod rt_core_tests {
         // Classes: deadline alone.
         assert!(edf_before(dl_rank(true, b.0), b.1, dl_rank(true, a.0), a.1));
         assert!(!edf_before(dl_rank(true, a.0), a.1, dl_rank(true, b.0), b.1));
-    }
-
-    #[test]
-    fn the_cap_is_a_share_of_the_window_and_100_is_no_cap() {
-        assert_eq!(band_cap_ticks(1_000, 95), 950);
-        assert_eq!(band_cap_ticks(10_000_000, 95), 9_500_000);
-        assert_eq!(band_cap_ticks(1_000, 100), u64::MAX);
-        assert_eq!(band_cap_ticks(u64::MAX, 99), ((u64::MAX as u128) * 99 / 100) as u64);
-    }
-
-    /// Charged every 10 ticks of a 1000-tick window at a 95 % cap: exhausted once 950 are used, never before.
-    #[test]
-    fn a_runaway_band_task_exhausts_the_window_at_the_cap() {
-        let (w, cap) = (1_000, band_cap_ticks(1_000, 95));
-        let mut b = Band::NEW;
-        b.win_start = 1;
-        b.start(1);
-        let mut t = 1;
-        while !b.exhausted {
-            t += 10;
-            b.charge(t, w, cap);
-            assert!(t <= 1 + 960, "not exhausted at {t}");
-        }
-        assert_eq!(b.used, 950);
-        assert_eq!(b.exhaust_at(t, cap), t, "nothing left");
-        // The rest of the window belongs to the non-band tasks.
-        b.stop(t, w, cap);
-        assert_eq!(b.since, 0);
-        assert!(b.exhausted);
-        assert_eq!(b.window_end(w), 1 + w);
-        // Nothing is charged while the band does not run, and the window ends on time.
-        assert!(!b.roll(1 + w - 1, w));
-        assert!(b.roll(1 + w, w));
-        assert!(!b.exhausted);
-        assert_eq!(b.used, 0);
-    }
-
-    #[test]
-    fn exhaust_at_agrees_with_charge() {
-        let (w, cap) = (10_000, 950);
-        let mut b = Band::NEW;
-        b.win_start = 100;
-        b.start(100);
-        b.charge(400, w, cap);
-        let at = b.exhaust_at(400, cap);
-        assert_eq!(at, 400 + 650);
-        b.charge(at - 1, w, cap);
-        assert!(!b.exhausted);
-        b.charge(at, w, cap);
-        assert!(b.exhausted);
-    }
-
-    #[test]
-    fn a_band_that_stopped_is_not_charged_for_the_gap() {
-        let (w, cap) = (1_000, 950);
-        let mut b = Band::NEW;
-        b.roll(0, w);
-        b.start(1);
-        b.stop(101, w, cap);
-        assert_eq!(b.used, 100);
-        b.charge(900, w, cap);
-        assert_eq!(b.used, 100, "charged while no band task ran");
-    }
-
-    /// R is level 4, 30 per 100 ticks, released at tick 40. U is level 10 with no reservation. F is fair. Returns R's waits with budget left, and F's least run in a 1000-tick block past the first.
-    fn band_hart(pct: u32, blocks: u64) -> (u64, u64) {
-        const TH: u32 = 12;
-        let (w, q, t) = (1_000u64, 30u64, 100u64);
-        let density = density_ppm(q, t, 0).unwrap();
-        let cap = band_cap_unreserved(band_cap_ticks(w, pct), resv_window_ticks(w, density, q));
-        let mut band = Band::NEW;
-        let mut r = Cbs::admitted(q, t, t, 0, density);
-        r.band = true;
-        let (mut waited, mut f_block, mut f_min) = (0u64, 0u64, u64::MAX);
-        for now in 1..blocks * w {
-            if now % w == 0 {
-                if now / w > 1 {
-                    f_min = f_min.min(f_block);
-                }
-                f_block = 0;
-            }
-            if band.exhausted {
-                band.roll(now, w);
-            }
-            if now == 40 {
-                r.release(now);
-            }
-            r.replenish_if_due(now);
-            let skip = band.exhausted;
-            let r_ready = now >= 40 && r.eligible();
-            let r_runs = r_ready && !band_throttled(4, TH, band_window_free(false, r.band), skip);
-            let u_runs = !r_runs && !band_throttled(10, TH, band_window_free(false, false), skip);
-            if r_ready && !r_runs {
-                waited += 1;
-            }
-            let charged = if r_runs {
-                r.charge_running(1, now + 1);
-                band_charged(4, TH, band_window_free(false, r.band))
-            } else {
-                u_runs && band_charged(10, TH, band_window_free(false, false))
-            };
-            if charged {
-                band.start(now);
-                band.stop(now + 1, w, cap);
-            } else if !r_runs && !u_runs {
-                f_block += 1;
-            }
-        }
-        (waited, f_min)
-    }
-
-    /// `band-resv-canary`: the window polices reservations, and R waits. `RT_BAND_CAP_PCT=100` is no cap.
-    #[test]
-    fn band_window_never_skips_reservations() {
-        for pct in [azos_limits::RT_BAND_CAP_PCT as u32, 95, 100] {
-            let (waited, _) = band_hart(pct, 6);
-            assert_eq!(waited, 0, "cap {pct} %: an admitted band reservation waited {waited} ticks for the window");
-        }
-    }
-
-    /// `band-cap-share-canary`: the fair task starves. It should still get `100 - cap` of every window.
-    #[test]
-    fn band_window_leaves_fair_share() {
-        for pct in [azos_limits::RT_BAND_CAP_PCT as u32, 95] {
-            if pct >= 100 {
-                continue;
-            }
-            let (_, f_min) = band_hart(pct, 6);
-            let share = 1_000 - band_cap_ticks(1_000, pct);
-            assert!(f_min >= share, "cap {pct} %: the fair task got {f_min} of a 1000-tick window, below {share}");
-        }
-        assert_eq!(resv_window_ticks(1_000, 300_000, 30), 330);
-        assert_eq!(band_cap_unreserved(u64::MAX, 330), u64::MAX, "no cap stays no cap");
-        assert_eq!(band_cap_unreserved(950, 2_000), 0);
     }
 
     #[test]
@@ -936,11 +839,11 @@ mod rt_core_tests {
     #[test]
     fn every_refusal_errno_is_an_abi_errno() {
         use azos_abi::error::Status;
-        let all = [Refusal::Malformed, Refusal::NoRoom, Refusal::BandCap, Refusal::Busy, Refusal::Levels, Refusal::ClassOff, Refusal::Envelope, Refusal::CoreClass];
+        let all = [Refusal::Malformed, Refusal::NoRoom, Refusal::BandCap, Refusal::Busy, Refusal::Levels, Refusal::ClassOff, Refusal::Envelope, Refusal::CoreClass, Refusal::Unschedulable];
         // Exhaustive: a new variant does not compile here until it is listed.
         for r in all {
             match r {
-                Refusal::Malformed | Refusal::NoRoom | Refusal::BandCap | Refusal::Busy | Refusal::Levels | Refusal::ClassOff | Refusal::Envelope | Refusal::CoreClass => {}
+                Refusal::Malformed | Refusal::NoRoom | Refusal::BandCap | Refusal::Busy | Refusal::Levels | Refusal::ClassOff | Refusal::Envelope | Refusal::CoreClass | Refusal::Unschedulable => {}
             }
             assert_eq!(Status::from_syscall_ret(r.status().to_syscall_ret()), Some(r.status()), "{}", r.name());
         }
@@ -960,7 +863,7 @@ mod rt_core_tests {
 /// The RT hooks sit at dispatch, tick and switch, and the pick is the class walk alone.
 #[cfg(test)]
 mod rt_wiring {
-    use super::tid_lookup::{body, code};
+    use super::tid_lookup::{body, code, strip};
 
     #[test]
     fn the_dead_edf_path_is_deleted() {
@@ -997,50 +900,25 @@ mod rt_wiring {
     }
 
     #[test]
+    fn the_spawn_creates_its_child_on_the_reserved_hart() {
+        let spawn = include_str!("../../../../crates/core/syscall/src/spawn.rs");
+        assert!(spawn.contains("sole_hart_pin(r.cpu_mask)"), "the spawn does not derive the child's pin from its reservation");
+        assert!(spawn.contains("hosted, pin)"), "the spawn does not hand the pin to spawn_prepare");
+        let sched_spawn = strip(include_str!("../../../../crates/core/sched/src/spawn.rs"));
+        let prepare = body(&sched_spawn, "pub fn spawn_prepare(");
+        assert!(prepare.contains("priority, affinity, init"), "spawn_prepare creates the child on a hart of its own choosing");
+    }
+
+    #[test]
     fn the_direct_switch_defers_to_rt() {
         let c = code();
         assert!(c.contains("deadline_live: rt::holds_direct_switch(claim_cpu, cur, cur_prio, i, prio)"));
     }
 }
 
-/// The kernel safety loops are exempt from the RT band budget (`rt_core::band_throttled` / `band_charged`).
+/// The kernel safety loops are the stop class: only kernel code exempts a task.
 #[cfg(test)]
 mod rt_exemption {
-    use super::rt_core::{band_charged, band_throttled};
-
-    #[test]
-    fn an_exempt_band_task_is_never_throttled_nor_charged() {
-        // rt-motor (8), exempt, while the band is throttled: still runs.
-        assert!(!band_throttled(8, 12, true, true));
-        // The runaway (10), not exempt: skipped.
-        assert!(band_throttled(10, 12, false, true));
-        // Nothing is skipped while the band is not throttled.
-        assert!(!band_throttled(10, 12, false, false));
-        // Outside the band nothing is ever throttled.
-        assert!(!band_throttled(12, 12, false, true));
-        assert!(band_charged(10, 12, false));
-        assert!(!band_charged(8, 12, true), "an exempt loop's run time is outside the cap");
-        assert!(!band_charged(12, 12, false));
-    }
-
-    /// Every place `rt.rs` asks whether the window polices a task goes through `rt_core::band_window_free`, and every band charge reads the hart's own budget.
-    #[test]
-    fn window_sites_use_the_rule() {
-        let rt = include_str!("../../../../crates/core/sched/src/rt.rs");
-        let code: Vec<&str> = rt.lines().map(|l| l.split("//").next().unwrap_or("")).collect();
-        let sites = code.iter().filter(|l| l.contains("band_throttled(") || l.contains("band_charged(")).count();
-        assert_eq!(sites, 4, "the dispatch tail, pick_state, step_dl and the tick");
-        for (i, l) in code.iter().enumerate() {
-            if l.contains("band_throttled(") || l.contains("band_charged(") {
-                let near = code[i.saturating_sub(1)..=i].join(" ");
-                assert!(near.contains("band_window_free("), "line {}: {}", i + 1, l.trim());
-            }
-            if l.contains("WINDOW, ") && l.contains("CAP)") {
-                panic!("line {}: a band charge against the full cap: {}", i + 1, l.trim());
-            }
-        }
-    }
-
     /// The flag is set only by kernel code. No syscall, spawn path or topology code calls the setter.
     #[test]
     fn only_the_kernel_safety_loops_are_exempted() {
@@ -1084,7 +962,7 @@ mod rt_exemption {
     }
 }
 
-/// One CPU's per-CPU area holds the RT band state (`rt::RtCpu`: `SET_CAP` slot words, `SET_CAP` CBS reservations, the owner's band and three words). `SET_CAP` is fixed, so the size does not follow `MAX_TASKS`.
+/// One CPU's per-CPU area holds the RT state (`rt::RtCpu`: `SET_CAP` slot words and CBS reservations, `FP_CAP` slot words and declared tasks, the owner's words). `SET_CAP` is fixed, so the size does not follow `MAX_TASKS`.
 #[cfg(test)]
 mod percpu_area_sizes {
     use core::mem::size_of;
@@ -1094,9 +972,9 @@ mod percpu_area_sizes {
     #[test]
     fn rt_per_cpu_state_is_fixed_size() {
         let cbs = size_of::<super::rt_core::Cbs>();
-        let band = size_of::<super::rt_core::Band>();
-        let rt_cpu = SET_CAP * 8 + SET_CAP * cbs + (band + 3 * 8);
-        println!("[AREA] Cbs {cbs} B, Band {band} B, RtCpu ~{rt_cpu} B");
+        let bucket = size_of::<super::rt_core::Budget>();
+        let rt_cpu = SET_CAP * 8 + SET_CAP * cbs + SET_CAP * 8 + SET_CAP * (bucket + 16) + 8 * 8;
+        println!("[AREA] Cbs {cbs} B, Budget {bucket} B, RtCpu ~{rt_cpu} B");
         // Fixed-size: none of these types is generic over MAX_TASKS.
         assert!(rt_cpu < 4096, "the RT band's per-CPU state grew past a page");
     }
@@ -1278,7 +1156,7 @@ mod sc_tests {
 }
 
 /// The token bucket the durable denial records pass (`azos_decision::deny`), pulled in by path.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The denial limiter is exercised only under cfg(test)")]
 #[path = "../../../../crates/core/decision/src/deny.rs"]
 mod deny_limiter;
 
@@ -1644,10 +1522,10 @@ mod refusal_receipts {
     /// [`REFUSAL_REASONS`] is in the order `Refusal::code` numbers them.
     #[test]
     fn the_decision_crate_names_every_refusal_reason() {
-        for r in [Refusal::Malformed, Refusal::NoRoom, Refusal::BandCap, Refusal::Busy, Refusal::Levels, Refusal::ClassOff, Refusal::Envelope] {
+        for r in [Refusal::Malformed, Refusal::NoRoom, Refusal::BandCap, Refusal::Busy, Refusal::Levels, Refusal::ClassOff, Refusal::Envelope, Refusal::Unschedulable] {
             assert_eq!(azos_decision::REFUSAL_REASONS[r.code() as usize], r.name());
         }
-        assert_eq!(azos_decision::REFUSAL_REASONS.len(), 9);
+        assert_eq!(azos_decision::REFUSAL_REASONS.len(), 10);
     }
 
     /// Task `HELD_TID` sits in a Domain whose `rt_time` row caps one reservation at `ROW_CAP_PPM`. Any other task is in a `full` one. A no writes `Rule::EnvelopeRtTime`.
@@ -1750,13 +1628,23 @@ mod refusal_receipts {
         assert_eq!(GOT.lock().unwrap().len(), 1);
     }
 
+    /// A declaration asks the same row, once, before it takes the admission lock.
+    #[test]
+    fn declare_asks_the_row_first() {
+        let src: String = include_str!("../../../../crates/core/sched/src/rt/declare.rs").split_whitespace().collect();
+        let body = &src[src.find("pubfndeclare(").expect("declare")..];
+        assert_eq!(body.matches("held_by_row(").count(), 1, "one question per declaration");
+        assert!(body.find("held_by_row(").unwrap() < body.find("admit_fit(").unwrap());
+        assert!(body.contains("ifheld{returnErr(Refusal::Envelope);}"));
+    }
+
     /// Whitespace stripped so a reformat does not move the match: `reserve` asks `held_by_row` once, before the critical section and the admission lock.
     #[test]
     fn reserve_asks_the_rt_time_row_once_before_it_takes_any_lock() {
         let src: String = include_str!("../../../../crates/core/sched/src/rt.rs").split_whitespace().collect();
         let body = &src[src.find("pubfnreserve(").expect("reserve")..];
-        // The next item after `reserve` is `release`.
-        let body = &body[..body.find("pub(super)fnrelease(").expect("end of reserve")];
+        // The next item after `reserve` is `interf`.
+        let body = &body[..body.find("fninterf(").expect("end of reserve")];
         assert_eq!(body.matches("held_by_row(").count(), 1, "one question per reservation");
         let ask = body.find("held_by_row(").unwrap();
         let section = body.find("critical_section()").expect("the admission section");
@@ -1855,7 +1743,7 @@ mod percpu_accessor_window {
     #[test]
     fn nothing_indexes_the_per_hart_table_by_an_inline_hart_read() {
         assert!(
-            !code().contains("PER_CPU[current_cpu_id()]"),
+            !["PER_CPU", "CPU_SCHED"].iter().any(|name| code().contains(&format!("{name}[current_cpu_id()]"))),
             "`PER_CPU[current_cpu_id()]` is the two-step in one expression"
         );
     }
@@ -1878,14 +1766,17 @@ mod percpu_accessor_window {
     #[test]
     fn the_filter_verdicts_read_the_word_inside_the_window() {
         let c = code();
+        let table = include_str!("../../../../crates/core/sched/src/scheduler/table.rs");
+        let read = body(table, "fn with_current_filter<");
+        assert!(read.contains("on_this_hart(|cpu| CPU_SCHED[cpu].current_filter.load(Ordering::Relaxed))"));
+        assert!(body(&c, "pub(crate) fn here()").contains("on_this_hart(|cpu| (cpu, table::CPU_SCHED[cpu].current_idx.load("));
         for sig in [
             "pub fn current_syscall_verdict(",
             "pub fn current_iface_verdict(",
             "pub fn current_op_verdict(",
         ] {
             let b = body(&c, sig);
-            assert!(b.contains("on_this_hart(|cpu|"), "{sig} reads the word outside the window: {b}");
-            assert!(b.contains("PER_CPU[cpu].current_filter.load(Ordering::Relaxed)"), "{sig}: {b}");
+            assert!(b.contains("table::with_current_filter("), "{sig}: {b}");
         }
     }
 
@@ -2028,7 +1919,7 @@ mod call_budget_tests {
     /// A server switched away and back adds its runs up, and the bound fires at the total. A new call starts from nothing.
     /// **Canary** `ipc-budget-canary` (`cargo test --features ipc-budget-canary`): no call is ever over its budget and this goes red.
     #[test]
-    fn a_proxys_runs_add_up_to_its_calls_budget_and_a_new_call_starts_over() {
+    fn proxy_runs_sum_to_budget() {
         let mut m = CallMeter::NONE;
         assert!(!call_over(m, KEY, LIMIT), "nothing spent");
         m = m.charge(KEY, 700);
@@ -2050,7 +1941,7 @@ mod call_budget_tests {
 
     /// The enforcement instant is the sooner of the reservation's and the call's, never 0.
     #[test]
-    fn the_bound_is_the_sooner_of_the_reservations_budget_and_the_calls() {
+    fn run_bound_takes_sooner_budget() {
         let m = CallMeter::NONE.charge(KEY, 1_500);
         assert_eq!(proxy_run_bound(10_000, m, KEY, LIMIT), 500, "the call has 500 left, the reservation 10,000");
         assert_eq!(proxy_run_bound(300, m, KEY, LIMIT), 300, "the reservation runs out first");
@@ -2076,7 +1967,7 @@ mod exec_hook {
     use super::tid_lookup::strip as code;
 
     #[test]
-    fn the_exec_commit_calls_the_hook_and_the_kernel_registers_the_object_tables_forget() {
+    fn exec_commit_runs_memobj_hook() {
         let process = code(include_str!("../../../../crates/core/sched/src/process.rs"));
         let from = process.find("pub fn exec_commit").expect("exec_commit moved");
         let body = &process[from..];
@@ -2095,4 +1986,4 @@ mod exec_hook {
     }
 }
 
-const _: () = assert!(azos_sched_core::API_LEVEL == 1);
+const _: () = assert!(azos_sched_core::API_LEVEL == 3);

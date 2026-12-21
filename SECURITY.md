@@ -1,8 +1,7 @@
 # Security policy
 
-AzOS is in early development. It is **not for production or safety-critical
-use**, and no security guarantee is offered. This policy describes how reports
-are handled.
+AzOS is **not for production or safety-critical use**, and no security
+guarantee is offered. This policy describes how reports are handled.
 
 ## Supported versions
 

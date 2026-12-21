@@ -1,23 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The descriptor-form `SYS_IPC_CALL` of a ring-3 (here: kernel-task) caller
-//! that carries a deadline waits on the timer, not for ever.
+//! A descriptor-form `SYS_IPC_CALL` that carries a deadline waits on the timer, not for ever.
 //!
-//! * `a_user_call_with_a_deadline_to_a_hung_server_ends_at_it`: the server
-//!   takes the call and answers nothing; the call returns `Deadline` once the
-//!   deadline has passed, the server's late reply is refused and moves its
-//!   capability nowhere, and the next call (no deadline) is served.
-//!   Canary `call-deadline-handoff-canary`: the wait ignores the deadline.
-//! * `a_user_call_and_its_deadline_settle_once`: a reply that lands around the
-//!   deadline is delivered to the caller or refused to the server, never both
-//!   and never neither. Canary `call-abandon-answered-canary`: a timed-out wait
-//!   withdraws an answer that published first.
-//! * `a_user_call_that_times_out_in_the_queue_gets_its_capability_back`: the
-//!   server has not accepted when the deadline passes; the capability the call
-//!   moved comes back to the caller once. Canary
-//!   `call-timeout-strands-caps` (runtime): it is not given back.
-//! * `a_user_call_without_a_deadline_takes_the_handoff`: no timer is armed for
-//!   it. Canary `call-wait-always-timed-canary`: it sleeps on one.
+//! Canary `call-deadline-handoff-canary`: the wait ignores the deadline.
+//! Canary `call-abandon-answered-canary`: a timed-out wait withdraws an answer that published first.
+//! Canary `call-timeout-strands-caps` (runtime): it is not given back.
+//! Canary `call-wait-always-timed-canary`: it sleeps on one.
 
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 
@@ -45,7 +33,6 @@ const DIRECT: usize = 3;
 const EPS: [&[u8]; 4] = [b"ipcdl.hung", b"ipcdl.race", b"ipcdl.queued", b"ipcdl.direct"];
 
 static READY: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
-/// The server finished: its last reply was sent.
 static DONE: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
 /// The client's call returned: the server may now give its late reply.
 static CALLER_BACK: AtomicBool = AtomicBool::new(false);
@@ -232,8 +219,7 @@ fn race_client(_: usize) {
         RACE_STEP.store(11, Ordering::Release);
         return;
     };
-    // The server answers after RACE_FIRST_MS + round ms: rounds on both sides
-    // of the deadline, and one near it.
+    // The server answers after RACE_FIRST_MS + round ms, so rounds fall on both sides of the deadline.
     let mut step = 1;
     for round in 0..ROUNDS {
         let mut m = request(OP_DELAY, round as u64, now_ns() + DEADLINE_MS * 1_000_000);
@@ -241,8 +227,6 @@ fn race_client(_: usize) {
         if rc == 0 {
             RACE_DELIVERED.fetch_add(1, Ordering::Relaxed);
         }
-        // The server's reply of the round is in: its answer to the caller and
-        // the caller's own code say the same thing.
         let _ = crate::ktest::until_for(2_000, || REPLY_RC[round].load(Ordering::Acquire) != NOT_YET);
         let server = REPLY_RC[round].load(Ordering::Acquire);
         step = match (rc, server) {

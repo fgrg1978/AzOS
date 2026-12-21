@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Monotonic ticks since reset, never wall-clock: nothing steers it, and a
-//! reading does not compare across a reboot. Units are platform-defined
+//! Monotonic ticks since reset, never wall time. Nothing steers this counter,
+//! and a reading does not compare across a reboot. Units are platform-defined
 //! ([`TIMER_FREQ`] converts). Tests shim this crate so flight-recorder bytes
 //! stay stable. [`set_watchdog_armed_ms`] (`azos_wdt`) and
 //! [`set_console_stranded`] (`azos_console::uart`) are the only writers of
-//! the two words published from above.
+//! the two words other crates publish here.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -25,11 +25,11 @@ pub mod clockdisc;
 
 pub use source::TimeSource;
 
-/// The kernel's [`TimeSource`]: ISA counter and comparator, zero-sized so every call inlines.
+/// Kernel [`TimeSource`]: the ISA counter and comparator. Zero-sized, so every call inlines.
 #[derive(Clone, Copy)]
 pub struct ArchTime;
 
-/// The installed source. A `const`, not a hook: one per ISA, chosen at compile time.
+/// The source this build uses. A `const`, not a hook: one per ISA, chosen at compile time.
 pub const SOURCE: ArchTime = ArchTime;
 
 impl TimeSource for ArchTime {
@@ -47,49 +47,49 @@ impl TimeSource for ArchTime {
     }
 }
 
-/// Does [`now`] already run at [`TIMER_FREQ`]? False only on x86_64 before
-/// the TSC is calibrated, when its stamps run fast.
+/// True once [`now`] runs at [`TIMER_FREQ`]. False only on x86_64 before TSC
+/// calibration, while those stamps still run fast.
 #[inline]
 pub fn calibrated() -> bool {
     ARCH.clock_calibrated()
 }
 
-/// Read the monotonic tick counter.
+/// Monotonic tick counter since reset.
 #[inline(always)]
 pub fn now() -> u64 {
     SOURCE.now_ticks()
 }
 
-/// The instant `ns` nanoseconds from now, rounded up.
+/// Instant `ns` nanoseconds from now, rounded up.
 #[inline]
 pub fn deadline_after_ns(ns: u64) -> u64 {
     source::deadline_after_ns(&SOURCE, ns)
 }
 
-/// The instant `ms` milliseconds from now, rounded up.
+/// Instant `ms` milliseconds from now, rounded up.
 #[inline]
 pub fn deadline_after_ms(ms: u64) -> u64 {
     source::deadline_after_ms(&SOURCE, ms)
 }
 
-/// Milliseconds since reset.
+/// Milliseconds since reset, truncated.
 #[inline]
 pub fn now_ms() -> u64 {
     source::now_ms(&SOURCE)
 }
 
-/// [`now`] ticks as vDSO nanoseconds (`azos_abi::sensor_sample`). 0 stays 0, "unknown".
+/// [`now`] as vDSO nanoseconds (`azos_abi::sensor_sample`). 0 stays 0: unknown.
 pub const fn vdso_ns(ticks: u64) -> u64 {
     if ticks == 0 { 0 } else { azos_abi::time::ticks_to_ns(ticks, TIMER_FREQ) }
 }
 
-/// Ticks per second of [`now`]. Per-board, not per-ISA (10 MHz is QEMU's
-/// `virt`; the VF2 and K1 differ), so a raw tick count is not a duration.
-/// Kconfig `TIMER_FREQ` (board tables carry the same number). aarch64 and
+/// Ticks per second of [`now`]. Per board, not per ISA (QEMU `virt` is
+/// 10 MHz; the VF2 and K1 differ), so a raw tick count is not a duration.
+/// Kconfig `TIMER_FREQ`. The board tables carry the same number. aarch64 and
 /// x86_64 scale their counters to it, whatever `CNTFRQ_EL0` or the TSC runs at.
 pub const TIMER_FREQ: u64 = azos_limits::TIMER_FREQ as u64;
 
-/// [`now`] as the clock a kit driver bounds its waits by.
+/// [`now`], as the clock a kit driver bounds its waits by.
 #[derive(Clone, Copy)]
 pub struct Timebase;
 
@@ -111,19 +111,18 @@ pub fn freq() -> u64 {
 }
 
 /// Rate of the raw hardware counter, for readers that do not scale it
-/// (tracer stamps, a device clocked by it).
+/// (tracer stamps, a device clocked by that counter).
 #[inline(always)]
 pub fn counter_freq() -> u64 {
     ARCH.counter_freq()
 }
 
-// Under `azos_sched` because `set_next_tick` reads this rate for the deadline.
+// Lives here rather than in `azos_sched`: `set_next_tick` reads this rate for the deadline.
 
 static SCHED_HZ: AtomicU32 = AtomicU32::new(100);
 
-/// Set the scheduler tick rate in Hz (10..=10_000). Out-of-range is ignored —
-/// a tick rate of 0 would divide by zero in `set_next_tick`, and one of
-/// 10^9 would spend the whole CPU in the timer ISR.
+/// Scheduler tick in Hz. Only 10..=10_000 is stored. 0 would divide by zero
+/// in `set_next_tick`, and 10^9 would spend the CPU in the timer ISR.
 #[inline(always)]
 pub fn sched_hz_set(hz: u64) {
     if (10..=10_000).contains(&hz) {
@@ -131,18 +130,18 @@ pub fn sched_hz_set(hz: u64) {
     }
 }
 
-/// Get the scheduler tick rate in Hz.
+/// Scheduler tick rate in Hz.
 #[inline(always)]
 pub fn sched_hz_get() -> u64 {
     SCHED_HZ.load(Ordering::Relaxed) as u64
 }
 
-// The record is never below the comparator it describes, or [`arm_if_earlier`]
-// skips a write it needed. Write the comparator first, then the record,
-// interrupts masked across both: a timer interrupt in between records its own
-// value and ours would overwrite only the record. A high record costs one
-// extra write. Indexed by the calling hart (`tp` / `TPIDR_EL1`), never the
-// `hart` argument — boot's id need not be the scheduler's index.
+// The record stays at or above the comparator it describes. If it sat lower,
+// [`arm_if_earlier`] would skip a write it needed. Comparator first, then the
+// record, interrupts masked across both. A timer interrupt in the gap stores
+// its own value, and our store would replace only the record. A high record
+// costs one extra write. Index is the calling hart (`tp` / `TPIDR_EL1`),
+// never the `hart` argument: boot's id is not the scheduler's index.
 
 /// One record per CPU id this build can run (Kconfig `NR_CPUS`).
 const ARM_HARTS: usize = azos_limits::NR_CPUS;
@@ -165,23 +164,23 @@ fn record(cpu: usize) -> Option<&'static AtomicU64> {
     PROGRAMMED.get(cpu)
 }
 
-/// Last value each hart programmed ([`timer_arm::NOT_ARMED`] until its first arm).
+/// Last value each hart programmed ([`timer_arm::NOT_ARMED`] until the first arm).
 static PROGRAMMED: [AtomicU64; ARM_HARTS] = [const { AtomicU64::new(timer_arm::NOT_ARMED) }; ARM_HARTS];
 
-/// The one comparator write: `stimecmp` or SBI `set_timer` (riscv64),
+/// The only comparator write: `stimecmp` or SBI `set_timer` (riscv64),
 /// `CNTV_CVAL_EL0` (aarch64), TSC deadline (x86_64). `_hart` is unused.
-/// Only [`program`] and [`arm_if_earlier`] may call it, or a sleeper skips an arm.
+/// Only [`program`] and [`arm_if_earlier`] may call it. Another caller lets a sleeper skip an arm.
 #[inline(always)]
 fn set_timer(_hart: u32, time: u64) {
     SOURCE.arm(time);
 }
 
-/// Program `next` and record it. An equal record is not written again
-/// (block-then-idle computes the same instant twice). `stopped` marks a
-/// stopped tick ([`tick_stopped`]); `false` ends any stop.
+/// Program `next` and record it. Skip the write when the record already
+/// matches (block-then-idle computes the same instant twice). `stopped`
+/// marks a stopped tick ([`tick_stopped`]); `false` ends one.
 #[inline]
 fn program(next: u64, stopped: bool) {
-    // Masked before the hart id is read: a tick between the two would record
+    // Mask before the hart id is read. A tick between the two would file
     // this hart's write under another hart's slot.
     let prev = ARCH.disable_all();
     let cpu = ARCH.hart_id();
@@ -204,12 +203,12 @@ fn program(next: u64, stopped: bool) {
 /// whether it wrote. The common path is a load and a compare.
 ///
 /// Callers run with interrupts masked (block commit, dispatch, tick handlers),
-/// so the hart id stays put; mask around the call if they are not. An interrupt
-/// after the unmasked read programs at most this deadline, and the write
-/// re-checks under one mask.
+/// so the hart id cannot move. Mask around the call if yours are not. An
+/// interrupt after an unmasked read programs at most this deadline. The write
+/// checks again under one mask.
 #[inline]
 pub fn arm_if_earlier(deadline: u64) -> bool {
-    // percpu-hint: contract: every caller runs with interrupts masked (the dispatch, the tick handlers, the wake commit), so the hart cannot change; the record read is not a hint
+    // percpu-hint: every caller is masked (dispatch, tick handlers, wake commit), so the hart cannot move. This read is the record, not a stale-id hint.
     let cpu = ARCH.hart_id();
     let Some(slot) = record(cpu) else { return false };
     if !timer_arm::earlier_than_programmed(slot.load(Ordering::Relaxed), deadline) {
@@ -236,37 +235,37 @@ pub fn program_at(_hart: u32, next: u64) {
     }
 }
 
-/// What the calling hart last programmed ([`timer_arm::NOT_ARMED`] if never).
+/// What this hart last programmed ([`timer_arm::NOT_ARMED`] if it never has).
 pub fn programmed() -> u64 {
-    // percpu-hint: read for a decision its callers take masked (dispatch, tick, idle)
+    // percpu-hint: callers read this before a decision they take masked (dispatch, tick, idle)
     record(ARCH.hart_id())
         .map_or(timer_arm::NOT_ARMED, |s| s.load(Ordering::Relaxed))
 }
 
 azos_common::ro_hook! {
-    /// `fn() -> bool`: may the calling hart's periodic tick stop? Called from
-    /// the tick handler, interrupts off, on that hart. Registered once
-    /// ([`set_tick_stop_hook`]); unset means never.
+    /// `fn() -> bool`. May this hart's periodic tick stop? Called from the
+    /// tick handler, interrupts off, on that hart. Registered once
+    /// ([`set_tick_stop_hook`]). Unset means never.
     static TICK_STOP_HOOK: fn() -> bool;
 }
 
 /// Per hart: the comparator holds a stopped tick. Written only by that hart.
 static STOPPED: [AtomicBool; ARM_HARTS] = [const { AtomicBool::new(false) }; ARM_HARTS];
 
-/// Register the tick-stop hook once isolcpus is known (Kconfig NOHZ_FULL).
+/// Register the tick-stop hook once isolcpus is known (Kconfig `NOHZ_FULL`).
 pub fn set_tick_stop_hook(f: fn() -> bool) {
     TICK_STOP_HOOK.set(f);
 }
 
-/// Whether the calling hart's comparator holds a stopped tick.
+/// Whether this hart's comparator holds a stopped tick.
 #[inline(always)]
 pub fn tick_stopped() -> bool {
-    // percpu-hint: its callers are masked (tick_restart masks, the dispatch and the tick handlers run with interrupts off)
+    // percpu-hint: callers are masked (`tick_restart` masks; dispatch and the tick handlers run with interrupts off)
     STOPPED.get(ARCH.hart_id()).is_some_and(|f| f.load(Ordering::Relaxed))
 }
 
-/// Whether the hook says this hart's tick may stop. The hook advances the
-/// scheduler's per-CPU count of lone ticks, so call this once per re-arm.
+/// Whether the hook allows this hart's tick to stop. The hook advances the
+/// scheduler's per-CPU count of lone ticks, so call it once per re-arm.
 #[inline]
 fn stop_wanted() -> bool {
     if !azos_limits::NOHZ_FULL {
@@ -278,12 +277,12 @@ fn stop_wanted() -> bool {
     }
 }
 
-/// How far out a stopped tick sleeps, in counter ticks: the residual, cut to
-/// hart 0's watchdog keepalive and to [`IDLE_POLL_US`] while idle-poll or a
-/// stranded console asks.
+/// How far out a stopped tick sleeps, in counter ticks. The residual, cut
+/// to hart 0's watchdog keepalive and to [`IDLE_POLL_US`] while idle-poll
+/// or a stranded console asks.
 #[inline]
 fn stop_bound() -> u64 {
-    // percpu-hint: only called by the callers of program(), which are masked (tick handlers, dispatch)
+    // percpu-hint: only `program`'s callers reach this, and they are masked (tick handlers, dispatch)
     let keepalive = if ARCH.hart_id() == 0 { idle_keepalive_ticks() } else { None };
     let poll = if idle_poll_wanted() {
         Some(TIMER_FREQ.saturating_mul(IDLE_POLL_US) / 1_000_000)
@@ -297,13 +296,13 @@ fn stop_bound() -> u64 {
     )
 }
 
-/// End a stopped tick: a task became ready, or the doorbell rang. Arms the
+/// End a stopped tick: a task became ready, or the doorbell rang. Arm the
 /// earlier of the held instant and one period out. No-op while the tick is
-/// running, and safe under the queue's caller: no scheduler state is read.
+/// already running. Safe from the queue's caller: no scheduler state is read.
 #[inline]
 pub fn tick_restart() {
-    // Masked: the flag, the record and the write are this hart's, and a wake
-    // can move this task between them.
+    // Masked. The flag, the record, and the write belong to this hart, and a
+    // wake can move this task between those steps.
     let prev = ARCH.disable_all();
     if tick_stopped() {
         let period_end = now().saturating_add(TIMER_FREQ / sched_hz_get());
@@ -313,7 +312,7 @@ pub fn tick_restart() {
     ARCH.restore(prev);
 }
 
-/// Schedule the next periodic tick at the configured rate (default 100 Hz).
+/// Arm the next periodic tick at [`sched_hz_get`] (default 100 Hz).
 pub fn set_next_tick(_hart: u32) {
     program(now() + TIMER_FREQ / sched_hz_get(), false);
 }
@@ -335,9 +334,9 @@ pub fn set_next_tick_smart(_hart: u32, nearest_deadline: Option<u64>) {
     }
 }
 
-/// Hart 0's idle keepalive in ticks, `None` when no watchdog is armed.
+/// Hart 0's idle keepalive in ticks. `None` when no watchdog is armed.
 /// Only hart 0 feeds it, from its timer interrupt, and only while one is
-/// armed: the period is the timeout over [`timer_arm::KEEPALIVES_PER_TIMEOUT`].
+/// armed. The period is the timeout over [`timer_arm::KEEPALIVES_PER_TIMEOUT`].
 #[inline]
 fn idle_keepalive_ticks() -> Option<u64> {
     timer_arm::keepalive_us(watchdog_armed_ms())
@@ -349,43 +348,43 @@ fn idle_keepalive_ticks() -> Option<u64> {
 static WATCHDOG_ARMED_MS: AtomicU32 = AtomicU32::new(0);
 
 /// A console residual is stranded (a budget-limited release with no later
-/// writer): an idle hart must not sleep to its ceiling.
+/// writer). An idle hart must not sleep out to its ceiling.
 static CONSOLE_STRANDED: AtomicBool = AtomicBool::new(false);
 
-/// Publish the armed watchdog's timeout, 0 when it is disarmed.
+/// Armed watchdog timeout, milliseconds. 0 means disarmed.
 #[inline]
 pub fn set_watchdog_armed_ms(ms: u32) {
     WATCHDOG_ARMED_MS.store(ms, Ordering::Release);
 }
 
-/// The armed watchdog's timeout in ms, 0 with none armed.
+/// Armed watchdog timeout in ms. 0 means none is armed.
 #[inline]
 pub fn watchdog_armed_ms() -> u32 {
     WATCHDOG_ARMED_MS.load(Ordering::Acquire)
 }
 
-/// Publish whether the console holds a stranded residual.
+/// Publish whether the console still holds a stranded residual.
 #[inline]
 pub fn set_console_stranded(stranded: bool) {
     CONSOLE_STRANDED.store(stranded, Ordering::Relaxed);
 }
 
-/// Whether the console holds a stranded residual.
+/// Whether the console still holds a stranded residual.
 #[inline]
 pub fn console_stranded() -> bool {
     CONSOLE_STRANDED.load(Ordering::Relaxed)
 }
 
-/// While the idle-poll hook answers `true`, an idle hart sleeps at most this long.
+/// Longest an idle hart sleeps, in microseconds, while the idle-poll hook is true.
 pub const IDLE_POLL_US: u64 = 100_000;
 
 azos_common::ro_hook! {
-    /// `fn() -> bool`: is a deadline pending that only a timer interrupt will
-    /// observe? Registered once at boot ([`set_idle_poll_hook`]); unset means never.
+    /// `fn() -> bool`. Is a deadline pending that only a timer interrupt will
+    /// see? Registered once at boot ([`set_idle_poll_hook`]). Unset means never.
     static IDLE_POLL_HOOK: fn() -> bool;
 }
 
-/// Register the idle-poll hook (see [`IDLE_POLL_US`]).
+/// Register the idle-poll hook. See [`IDLE_POLL_US`].
 pub fn set_idle_poll_hook(f: fn() -> bool) {
     IDLE_POLL_HOOK.set(f);
 }
@@ -401,46 +400,46 @@ fn idle_poll_wanted() -> bool {
     }
 }
 
-/// Hart 0's idle keepalive in microseconds for the boot log, `None` if no
-/// watchdog is armed.
+/// Hart 0's idle keepalive in microseconds, for the boot log.
+/// `None` when no watchdog is armed.
 pub fn idle_keepalive_us() -> Option<u64> {
     timer_arm::keepalive_us(watchdog_armed_ms())
 }
 
-/// Self-heal for an idle non-0 hart with nothing pending. Wakes come by IPI
-/// (`cpu_enqueue_locked` → `Interrupts::send_ipi`); this only bounds a missed
-/// doorbell, far outside the latency budget.
+/// Backstop for an idle hart other than 0 with nothing pending. Wakes arrive
+/// by IPI (`cpu_enqueue_locked` → `Interrupts::send_ipi`). This only bounds a
+/// missed doorbell, far outside the latency budget.
 const IDLE_HART_CEILING_US: u64 = 60_000_000;
 
-/// Schedule the timer from the caller's own idle test. Returns the deadline
+/// Arm the timer from the caller's own idle test. Returns the deadline
 /// programmed, in [`now`]'s units.
 ///
 /// `nearest_deadline` is `azos_sched::nearest_timer_deadline()`. `hart_idle`
 /// is true when `do_schedule`'s pick, or the task it switched from, has
-/// `IDLE_PRIORITY`, which already proves nothing higher was ready. Not idle:
-/// one period, folded with the nearest sleeper. Idle with a watchdog
-/// keepalive, or with idle-poll or a stranded console: that bound, folded
-/// the same way. Otherwise the nearest sleeper, or [`IDLE_HART_CEILING_US`]
-/// if none (a wake arrives by IPI or a device interrupt). Saturating: an
-/// overflow here panics the timer ISR into a reset.
+/// `IDLE_PRIORITY`. That already means nothing higher was ready. Busy: one
+/// period, folded with the nearest sleeper. Idle with a watchdog keepalive,
+/// or with idle-poll or a stranded console: that bound, folded the same way.
+/// Otherwise the nearest sleeper, or [`IDLE_HART_CEILING_US`] if none (a wake
+/// arrives by IPI or a device interrupt). Saturating: an overflow here would
+/// panic the timer ISR into a reset.
 pub fn set_next_tick_tickless(hart: u32, nearest_deadline: Option<u64>, hart_idle: bool) -> u64 {
     let keepalive = if hart_idle && hart == 0 { idle_keepalive_ticks() } else { None };
-    let poll = hart_idle && keepalive.is_none() && idle_poll_wanted();
+    let bound = nohz::idle_bound(
+        keepalive,
+        hart_idle && idle_poll_wanted(),
+        TIMER_FREQ.saturating_mul(IDLE_POLL_US) / 1_000_000,
+    );
     let cap = if !hart_idle {
         timer_arm::Cap::Busy
-    } else if keepalive.is_some() || poll {
+    } else if bound.is_some() {
         timer_arm::Cap::IdleKeepalive
     } else {
         timer_arm::Cap::IdleCeiling
     };
-    let keepalive = match keepalive {
-        Some(k) => k,
-        None => TIMER_FREQ.saturating_mul(IDLE_POLL_US) / 1_000_000,
-    };
     let next = timer_arm::next_event(
         now(), nearest_deadline, cap,
         TIMER_FREQ / sched_hz_get(),
-        keepalive,
+        bound.unwrap_or(u64::MAX),
         TIMER_FREQ.saturating_mul(IDLE_HART_CEILING_US) / 1_000_000,
     );
     program(next, false);

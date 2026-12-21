@@ -203,12 +203,12 @@ impl Default for Plan {
 /// The plan the boot admission published.
 pub static PLAN: Plan = Plan::new();
 
-/// Time protection: the timing-carrying state a Domain switch cleared or kept
-/// apart, as bits of the record's `mechanism` (0: none).
+/// Time-protection mechanisms used on a Domain switch, as bits of the
+/// record's `mechanism` (0: none).
 pub mod mech {
     /// The L1 data cache was flushed (x86_64 `IA32_FLUSH_CMD`).
     pub const L1D: u8 = 1 << 0;
-    /// Branch predictions were invalidated (x86_64 IBPB, aarch64 FEAT_SPECRES).
+    /// x86_64 executed IBPB or aarch64 completed the FEAT_SPECRES RCTX sequence.
     pub const BRANCH: u8 = 1 << 1;
     /// The two Domains run in distinct isolated cache partitions.
     pub const LLC: u8 = 1 << 2;

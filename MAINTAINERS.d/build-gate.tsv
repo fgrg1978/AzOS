@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# build-gate: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+Kconfig	build-gate
+Makefile	build-gate
+MAINTAINERS.d/**	build-gate
+MAINTAINERS.tsv	build-gate
+.gitmodules	build-gate
+tools/build/zig_repro.sh	build-gate
+tools/build/test_zig_repro.py	build-gate
+tools/build/user_lto.sh	build-gate
+tests/host/gate-tools-tests/test_user_lto.py	build-gate
+tests/host/gate-tools-tests/test_user_lto_bench_row.py	build-gate
+kernel/src/boot/mod.rs	build-gate
+kernel/src/tasks/mod.rs	build-gate
+third_party/ports/Kconfig	build-gate
+mk/**	build-gate
+config/{Kconfig,subsys/Kconfig.ports}	build-gate
+config/extensions/**	build-gate
+config/limits/**	build-gate
+config/axes/{Kconfig.build,Kconfig.libc,Kconfig.preset,Kconfig.structure}	build-gate
+tools/**	build-gate
+kernel/Cargo.toml	build-gate
+kernel/build.rs	build-gate
+tests/fuzz/**	build-gate
+third_party/**	build-gate
+Cargo.toml	build-gate
+Cargo.lock	build-gate
+rust-toolchain.toml	build-gate
+tools/gate/rows/build-gate.{sh,tsv,d/**}	build-gate
+tools/gate/ci/area/build-gate.sh	build-gate
+tools/lint/areas/build-gate/**	build-gate

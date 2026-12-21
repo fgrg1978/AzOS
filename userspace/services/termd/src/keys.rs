@@ -5,7 +5,7 @@
 
 use azos_input_wire::event::*;
 
-/// The modifiers held, by physical key.
+/// Modifiers currently down, one bit per physical key.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mods {
     held: u16,
@@ -27,7 +27,7 @@ impl Mods {
         Self { held: 0 }
     }
 
-    /// A key event; `true` when the key was a modifier.
+    /// One key event. `true` when `code` was a modifier.
     pub fn key(&mut self, code: u16, value: u32) -> bool {
         for (c, bit) in BITS {
             if c == code {
@@ -58,13 +58,13 @@ impl Mods {
         self.held & 0b1100_0000 != 0
     }
 
-    /// xterm's modifier parameter: 1 for none, else 1 + the bits.
+    /// xterm modifier parameter: 1 with nothing held, otherwise 1 plus the bits.
     pub const fn param(&self) -> u8 {
         1 + self.shift() as u8 + 2 * self.alt() as u8 + 4 * self.ctrl() as u8 + 8 * self.meta() as u8
     }
 }
 
-/// The longest sequence: `ESC [ 2 4 ; 1 6 ~`.
+/// Longest sequence we emit: `ESC [ 2 4 ; 1 6 ~`.
 pub const SEQ_MAX: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,7 +124,7 @@ fn form(code: u16) -> Option<Form> {
     })
 }
 
-/// Sequence for `code` with `mods` held, or `None` when the key has none.
+/// Sequence for `code` with `mods` held, or `None` if that key has none.
 pub fn encode(code: u16, mods: &Mods) -> Option<Seq> {
     let f = form(code)?;
     let m = mods.param();

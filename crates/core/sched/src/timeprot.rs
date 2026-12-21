@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Time protection between Domains that opt in (`TIME_PROTECTION`). Threads of a Domain share its group.
-//! A hart remembers the last protected Domain whose state it still holds. The next protected Domain flushes L1D and the branch predictors (`Cpu::time_protect`), counts the cache partition when both hold distinct isolated ones, and pads to `TIME_PROTECTION_PAD_NS`. Idle or an unprotected Domain in between does not clear that memory, so A, idle, B still protects A from B.
+//! A hart remembers the last protected Domain whose state it still holds. The next protected Domain runs the CPU's time-protection operations (`Cpu::time_protect`), counts the cache partition when both hold distinct isolated ones, and pads to `TIME_PROTECTION_PAD_NS`. Idle or an unprotected Domain in between does not clear that memory, so A, idle, B still protects A from B.
 //! `Rule::TimeProtection` is written the first time each mechanism set runs: Admit with the set, Deny with 0 when nothing ran.
 
 use core::sync::atomic::{AtomicU64, Ordering};

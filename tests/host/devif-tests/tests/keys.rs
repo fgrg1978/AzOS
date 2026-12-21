@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Keys` interface: its registry row, its op table (what an `OP_MASK` and
-//! the register budget are held to), the wire form of a policy.
+//! Registry row, op table (`OP_MASK` and the register budget) and policy wire form of `Keys`.
 
 use azos_devif::keys::{self, op, Policy, KEYS_ID, LOGIN_OPS, SIGNER_OPS};
 use azos_devif::{by_key, by_name, key, parse_target, KeysIdl};
 use azos_idl::{MsgDesc, Reader, Wire, Writer, MSG_VERSION};
 
-/// The row: key 25, after `memctl`, the id "KEYS", no resource spelling.
-///
 /// **Canary.** Move the key, or give the row a resource: red.
 #[test]
 fn the_keys_row_is_registered_after_memctl_and_names_no_resource() {
@@ -22,8 +19,6 @@ fn the_keys_row_is_registered_after_memctl_and_names_no_resource() {
     assert_eq!(azos_devif::IFACES.iter().filter(|f| f.id == KEYS_ID).count(), 1);
 }
 
-/// The op numbers an `OP_MASK` names are the trait's order.
-///
 /// **Canary.** Move a method in the trait without moving its constant: red.
 #[test]
 fn the_op_constants_are_the_traits_order() {
@@ -42,6 +37,9 @@ fn the_op_constants_are_the_traits_order() {
         ("login_report", op::LOGIN_REPORT),
         ("login_grant", op::LOGIN_GRANT),
         ("login_drop", op::LOGIN_DROP),
+        ("login_prove", op::LOGIN_PROVE),
+        ("kex_cookie", op::KEX_COOKIE),
+        ("sign_kex", op::SIGN_KEX),
     ];
     assert_eq!(KeysIdl::OPS.len(), want.len());
     for (name, n) in want {
@@ -50,9 +48,6 @@ fn the_op_constants_are_the_traits_order() {
     }
 }
 
-/// A signer's mask admits opening a key, its public part and a signature, and
-/// nothing that makes, wraps or lets go of one.
-///
 /// **Canary.** Add an op to `SIGNER_OPS`: red.
 #[test]
 fn the_signer_mask_is_generate_public_and_sign() {
@@ -64,16 +59,13 @@ fn the_signer_mask_is_generate_public_and_sign() {
     }
 }
 
-/// Every request and reply fits the message (eight words), the only op with a
-/// capability entry is `sign`, and it is the buffer.
-///
-/// **Canary.** Make `seal` take a second 32-byte block: the macro refuses the
-/// trait (it no longer fits), so this file does not build.
+/// Requests and replies fit eight words. The only capability entries are `sign`, `login_prove` and `sign_kex`, and each is the buffer.
+/// **Canary.** Make `seal` take a second 32-byte block: the macro refuses the trait (it no longer fits), so this file does not build.
 #[test]
-fn the_ops_fit_the_message_and_only_sign_carries_a_capability() {
+fn only_buffer_ops_carry_caps() {
     for o in KeysIdl::OPS {
         assert!(o.req_words <= 8 && o.rep_words <= 8, "{}", o.name);
-        assert_eq!(o.req_caps, u8::from(o.name == "sign").into(), "{}", o.name);
+        assert_eq!(o.req_caps, u8::from(matches!(o.name, "sign" | "login_prove" | "sign_kex")).into(), "{}", o.name);
         assert_eq!(o.rep_caps, 0, "{}", o.name);
     }
     let by = |n: &str| KeysIdl::OPS.iter().find(|o| o.name == n).unwrap();
@@ -82,9 +74,7 @@ fn the_ops_fit_the_message_and_only_sign_carries_a_capability() {
     assert_eq!((by("unwrap").req_words, by("wrap").rep_words), (8, 8));
 }
 
-/// The login service's mask admits `login` and the drop of its grant and
-/// nothing else: it makes, uses, wraps and destroys no key.
-///
+/// `LOGIN_OPS` admits `login` and the drop of its grant, and nothing else: it makes, uses, wraps and destroys no key.
 /// **Canary.** Add an op to `LOGIN_OPS`: red.
 #[test]
 fn the_login_mask_is_login_alone() {
@@ -104,7 +94,6 @@ fn encode(p: &Policy) -> MsgDesc {
     d
 }
 
-/// A policy survives the wire, every field in its own place.
 #[test]
 fn a_policy_round_trips() {
     let p = Policy {
@@ -134,9 +123,7 @@ fn a_policy_round_trips() {
     }
 }
 
-/// A policy with a reserved bit set is a malformed message, not a policy the
-/// server would read as something else.
-///
+/// A reserved bit is malformed, not a policy the server would read as something else.
 /// **Canary.** Stop failing the reader on the reserved bits: the cases below go green.
 #[test]
 fn reserved_bits_of_a_policy_are_malformed() {

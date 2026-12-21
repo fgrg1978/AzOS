@@ -1,26 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The text `inspect` prints for a subtree of the introspection tree, and the
-//! Perfetto counter track it writes with `-j`. Plain Rust over `core::fmt`,
-//! compiled by the host tests (`tests/host/inspect-tests/src/metrics.rs`)
-//! through a `#[path]` include.
-//!
-//! * a node's path comes from the walk's depths ([`PathStack`]): the tree
-//!   walk visits a directory before its children and gives each node only its
-//!   name and depth;
-//! * `inspect PREFIX` prints `path = value`, one leaf a line, for the nodes at
-//!   or under PREFIX ([`under`]);
-//! * `inspect -j` samples the `u64` leaves under a prefix every period and
-//!   writes Chrome trace-event JSON, which `ui.perfetto.dev` opens next to a
-//!   `tracectl profile -j` trace: one counter track per node.
+//! Introspection leaves as text lines, or as Chrome trace-event counter tracks.
 
 use core::fmt::{self, Write};
 
-/// Longest path kept, and deepest tree walked.
+/// Longest path kept. A walk past `DEPTH_MAX` is dropped.
 pub const PATH_MAX: usize = 128;
 pub const DEPTH_MAX: usize = 8;
 
-/// The path of the node a pre-order walk is at.
+/// Path of the node a pre-order walk is standing on.
 pub struct PathStack {
     buf: [u8; PATH_MAX],
     ends: [usize; DEPTH_MAX],
@@ -31,9 +19,8 @@ impl PathStack {
         PathStack { buf: [0; PATH_MAX], ends: [0; DEPTH_MAX] }
     }
 
-    /// Enter the node `name` at `depth` (the root's children are at 1) and
-    /// return its path. A node too deep or too long for the buffer has the
-    /// empty path, and nothing matches it.
+    /// Pre-order, parent already entered. Root children are depth 1.
+    /// Too long or too deep comes back empty, and an empty path matches no prefix.
     pub fn enter(&mut self, depth: u32, name: &str) -> &str {
         let d = depth as usize;
         if d == 0 || d > DEPTH_MAX {
@@ -59,9 +46,8 @@ impl PathStack {
     }
 }
 
-/// Is `path` the node `prefix` names or below it? (`metrics/sched` holds
-/// `metrics/sched/migrations`, not `metrics/scheduler`.) An empty prefix holds
-/// every path; an empty path is held by none.
+/// True when `path` is `prefix` or sits under it on a `/` boundary.
+/// An empty prefix matches every nonempty path.
 pub fn under(prefix: &str, path: &str) -> bool {
     if path.is_empty() {
         return false;
@@ -72,17 +58,17 @@ pub fn under(prefix: &str, path: &str) -> bool {
         || (path.len() > prefix.len() && path.starts_with(prefix) && path.as_bytes()[prefix.len()] == b'/')
 }
 
-/// A leaf's value.
+/// One leaf.
 pub enum Val<'a> {
     U(u64),
     I(i64),
     S(&'a str),
     H(&'a [u64]),
-    /// Bytes that are not text, printed as hex.
+    /// Raw bytes, printed in hex.
     B(&'a [u8]),
 }
 
-/// `path = value`, one line.
+/// `path = value` and a newline.
 pub fn flat(out: &mut dyn Write, path: &str, v: Val<'_>) -> fmt::Result {
     write!(out, "{path} = ")?;
     match v {
@@ -107,13 +93,12 @@ pub fn flat(out: &mut dyn Write, path: &str, v: Val<'_>) -> fmt::Result {
     out.write_str("\n")
 }
 
-/// The start of the trace file.
+/// Opening of the trace document.
 pub fn trace_begin(out: &mut dyn Write) -> fmt::Result {
     out.write_str("{\"traceEvents\":[\n{\"name\":\"process_name\",\"ph\":\"M\",\"pid\":0,\"args\":{\"name\":\"azos inspect\"}}")
 }
 
-/// One counter sample: `path` was `v` at `ts_ns` (nanoseconds from the first
-/// sample). Perfetto draws one track per distinct name.
+/// `ts_ns` is nanoseconds since the first sample. Perfetto gives each distinct path its own track.
 pub fn trace_counter(out: &mut dyn Write, path: &str, ts_ns: u64, v: u64) -> fmt::Result {
     write!(
         out,
@@ -124,8 +109,6 @@ pub fn trace_counter(out: &mut dyn Write, path: &str, ts_ns: u64, v: u64) -> fmt
     )
 }
 
-/// A string as JSON string contents: the quote, the backslash and control
-/// characters escaped (a node name may hold any of them).
 struct Json<'a>(&'a str);
 
 impl fmt::Display for Json<'_> {
@@ -142,7 +125,7 @@ impl fmt::Display for Json<'_> {
     }
 }
 
-/// The end of the trace file.
+/// Closing of the trace document.
 pub fn trace_end(out: &mut dyn Write) -> fmt::Result {
     out.write_str("\n]}\n")
 }

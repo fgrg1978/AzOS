@@ -3,17 +3,19 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 """The public documentation describes behaviour, never stage or weakness.
 
-Over `README.md`, `ROADMAP.md`, `CHANGELOG.md`, `formal/README.md` and
-`Documentation/**/*.md`, a line is a finding when it holds:
+Over every `*.md` of the tree (not `third_party/`, not `rfcs/`) and the `description` of every `Cargo.toml`,
+a line is a finding when it holds:
 
   * stage: a maturity or development-stage word (`alpha`, `early`,
     `prototype`, `not yet`, `work in progress`, ...);
   * weak: a weakness-disclosure phrase (`not yet enforced`, `is not checked`,
     `attacker can`, `bypass`, `known limit`, `unfixed`, ...);
-  * link: a reference to the private `rfcs/` folder.
+  * link: a reference to the private `rfcs/` folder;
+  * hist: development-session wording (`this session`, `phase 2`, `round 3`, `this change`): the text says what
+    is, not when it was written.
 
-The same rules, plus `priv`, run over the comments of `formal/**/*.tla` and
-the `help` blocks of every `Kconfig*` file, which are public too:
+The same rules, plus `priv`, run over the comments of `formal/**/*.tla`, the
+`help` blocks of every `Kconfig*` file and the Cargo descriptions, which are public too:
 
   * priv: a private planning reference (an owner date, a decision id such as
     `D4` or `K-C12`, `plan decision`, `stage L0b`, `for now`, ...).
@@ -23,11 +25,16 @@ A justified exception is a row of `tools/lint/public_docs_lint.tsv`:
 file whose line contains `text`. A row with no reason, or one that matches
 nothing, is itself a finding.
 
+`tools/lint/public_docs_lint.baseline` holds the findings that exist today, `rule<TAB>file<TAB>count`: a file may
+not have more findings of a rule than its row, and a row above the real count is a finding, so the list only goes
+down.
+
     python3 tools/lint/public_docs_lint.py              lint the tree
     python3 tools/lint/public_docs_lint.py --self-test  the canary: a forbidden word in
                                                         a fixture must turn the lint red
 """
 
+import collections
 import os
 import re
 import sys
@@ -35,10 +42,12 @@ import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
+import doc_lint  # noqa: E402
 
 ROOT = os.path.realpath(azos_tools.ROOT)
 ALLOW = "tools/lint/public_docs_lint.tsv"
-TOP = ("README.md", "ROADMAP.md", "CHANGELOG.md", "formal/README.md")
+BASELINE = "tools/lint/public_docs_lint.baseline"
+OUTSIDE = ("third_party/", "rfcs/")
 
 RULES = [
     ("stage", re.compile(
@@ -53,6 +62,9 @@ RULES = [
         r"known limits?|\bunfixed\b|todo:? security|no external (review|audit)|"
         r"can be forged|not validated)", re.I)),
     ("link", re.compile(r"\brfcs/")),
+    ("hist", re.compile(
+        r"\b(this|last|previous) session\b|\b(wave|round|sprint|milestone) \d+\b|\bthis (change|commit|patch)\b|"
+        r"\bphases? (?:\d+|(?-i:[A-Z]\d?)\b)", re.I)),
 ]
 PRIV = ("priv", re.compile(
     r"\bowner\b[^.\n]{0,24}\d{4}-\d{2}-\d{2}|\bowner\b[^.\n]{0,24}\d{1,2}-\d{2}\b|"
@@ -106,45 +118,106 @@ def kconfig_help(path):
             indent = len(body) - len(body.lstrip())
 
 
+CARGO_DESCRIPTION = re.compile(r'^description\s*=\s*(?:"""(.*?)"""|"((?:[^"\\\n]|\\.)*)")', re.S | re.M)
+
+
+def cargo_description(path):
+    """Yield (line number, text) for the lines of a `description = "..."` value."""
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    for m in CARGO_DESCRIPTION.finditer(text):
+        group = 1 if m.group(1) is not None else 2
+        for i, line in enumerate(m.group(group).split("\n")):
+            yield text.count("\n", 0, m.start(group)) + 1 + i, line
+
+
+def is_kconfig(rel):
+    return os.path.basename(rel).startswith("Kconfig") and not rel.startswith(OUTSIDE)
+
+
+def public_md(files, changelog=True):
+    """The public markdown files of a file list: not `third_party/`, not `rfcs/`, `CHANGELOG.md` only if asked."""
+    return sorted(f for f in files if f.endswith(".md") and not f.startswith(OUTSIDE)
+                  and (changelog or os.path.basename(f) != "CHANGELOG.md"))
+
+
+def read_text(root, rel):
+    path = os.path.join(root, rel)
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def tsv_rows(rel, text, width, shape, valid=lambda p: True):
+    """([fields], [problem]) of the rows of a tab-separated text: `width` non-empty fields that pass `valid`."""
+    rows, bad = [], []
+    for n, line in enumerate((text or "").split("\n"), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        p = line.split("\t")
+        if len(p) == width and all(x.strip() for x in p) and valid(p):
+            rows.append(p)
+        else:
+            bad.append("%s:%d: a row is %s" % (rel, n, shape))
+    return rows, bad
+
+
+def kconfig_beside_code(root):
+    """The Kconfig files config/Kconfig sources from outside config/: they sit beside the code they configure."""
+    try:
+        with open(os.path.join(root, "config", "Kconfig"), encoding="utf-8") as fh:
+            menu = fh.read()
+    except OSError:
+        return set()
+    return {m for m in re.findall(r'^source "([^"]+)"', menu, re.M) if not m.startswith("config/")}
+
+
 def src_files(root):
     out = []
-    for d, _, fs in os.walk(root):
-        rel = os.path.relpath(d, root)
-        if rel.split(os.sep)[0] in ("target", "rfcs", ".git", "out"):
+    beside = kconfig_beside_code(root)
+    for rel in doc_lint.list_tree(root):
+        f = os.path.basename(rel)
+        if rel in beside:
+            out.append((rel, kconfig_help))
             continue
-        for f in fs:
-            r = os.path.join(rel, f) if rel != "." else f
-            if f.startswith("Kconfig") and (r.startswith("config" + os.sep) or r == f):
-                out.append((r, kconfig_help))
-            elif f.endswith(".tla") and r.startswith("formal" + os.sep):
-                out.append((r, tla_comments))
+        if rel.startswith(OUTSIDE) or rel.split("/")[0] in ("target", ".git", "out"):
+            continue
+        if is_kconfig(rel):
+            out.append((rel, kconfig_help))
+        elif f.endswith(".tla") and rel.startswith("formal/"):
+            out.append((rel, tla_comments))
+        elif f == "Cargo.toml":
+            out.append((rel, cargo_description))
     return sorted(out, key=lambda x: x[0])
 
 
 def doc_files(root):
-    out = [t for t in TOP if os.path.isfile(os.path.join(root, t))]
-    base = os.path.join(root, "Documentation")
-    for d, _, fs in os.walk(base):
-        for f in fs:
-            if f.endswith(".md"):
-                out.append(os.path.relpath(os.path.join(d, f), root))
-    return sorted(out)
+    return public_md(doc_lint.list_tree(root))
 
 
 def load_allow(root):
-    rows, bad = [], []
-    path = os.path.join(root, ALLOW)
-    if not os.path.isfile(path):
-        return rows, bad
-    for n, line in enumerate(open(path, encoding="utf-8"), 1):
-        if not line.strip() or line.startswith("#"):
-            continue
-        p = line.rstrip("\n").split("\t")
-        if len(p) != 4 or not all(x.strip() for x in p) or p[0] not in dict(SRC_RULES):
-            bad.append("%s:%d: a row is rule<TAB>file<TAB>text<TAB>reason with a known rule and a reason" % (ALLOW, n))
-        else:
-            rows.append(p)
-    return rows, bad
+    return tsv_rows(ALLOW, read_text(root, ALLOW), 4, "rule<TAB>file<TAB>text<TAB>reason with a known rule and a reason",
+                    lambda p: p[0] in dict(SRC_RULES))
+
+
+def load_baseline(root):
+    rows, bad = tsv_rows(BASELINE, read_text(root, BASELINE), 3, "rule<TAB>file<TAB>count with a known rule",
+                         lambda p: p[0] in dict(SRC_RULES) and p[2].isdigit() and int(p[2]) > 0)
+    return {(r, f): int(c) for r, f, c in rows}, bad
+
+
+FINDING = re.compile(r"^(.+?):\d+: (\w+): ")
+
+
+def apply_baseline(findings, rows):
+    """Drop the findings of a (rule, file) the baseline covers; a row above the real count is a finding."""
+    keyed = [(FINDING.match(f), f) for f in findings]
+    count = collections.Counter((m.group(2), m.group(1)) for m, _ in keyed if m)
+    out = [f for m, f in keyed if not m or count[(m.group(2), m.group(1))] > rows.get((m.group(2), m.group(1)), 0)]
+    out += ["%s: %s %s lists %d, the file has %d: lower the row" % (BASELINE, rule, rel, n, count[(rule, rel)])
+            for (rule, rel), n in sorted(rows.items()) if count[(rule, rel)] < n]
+    return out
 
 
 def paragraphs(lines):
@@ -187,7 +260,8 @@ def lint(root):
     for i, r in enumerate(rows):
         if i not in used:
             findings.append("%s: unused allowlist row: %s %s %s" % (ALLOW, r[0], r[1], r[2]))
-    return findings
+    base, bad = load_baseline(root)
+    return apply_baseline(findings, base) + bad
 
 
 def _w(root, rel, text):
@@ -220,7 +294,7 @@ def self_test():
     case("weakness phrase", {"Documentation/a.md": "An attacker can bypass it.\n"}, None, "weak")
     case("link into rfcs/", {"Documentation/a.md": "See rfcs/x.md.\n"}, None, "link")
     case("roadmap is scanned", {"ROADMAP.md": "This is alpha.\n"}, None, "ROADMAP.md")
-    case("Kconfig help: stage word", {"config/Kconfig.x": "config X\n\tbool\n\thelp\n\t  An alpha feature.\n"}, None, "Kconfig.x:4: stage")
+    case("Kconfig help: stage word", {"crates/x/Kconfig.x": "config X\n\tbool\n\thelp\n\t  An alpha feature.\n"}, None, "Kconfig.x:4: stage")
     case("Kconfig help: private id", {"config/Kconfig.x": "config X\n\tbool\n\thelp\n\t  Per plan decision D12.\n"}, None, "priv")
     case("Kconfig help: owner date", {"config/Kconfig.x": "config X\n\thelp\n\t  Set by the owner 2026-11-05.\n"}, None, "priv")
     case("Kconfig comment is scanned", {"config/Kconfig.x": "# plan decision D12\nconfig X\n\tbool\n"}, None, "Kconfig.x:1: priv")
@@ -235,6 +309,20 @@ def self_test():
     case("allowlist row without a reason is a finding", {"Documentation/a.md": "A prototype boot stage.\n"},
          "stage\tDocumentation/a.md\tprototype boot\t\n", "reason")
     case("unused allowlist row is a finding", {}, "stage\tDocumentation/a.md\tx\twhy\n", "unused")
+    case("a markdown outside Documentation is scanned", {"sdk/README.md": "An alpha port.\n"}, None, "sdk/README.md:1: stage")
+    case("a markdown under third_party is not", {"third_party/x/README.md": "An alpha port.\n"}, None, None)
+    case("a markdown under rfcs is not", {"rfcs/a.md": "An alpha port.\n"}, None, None)
+    case("hist: this session", {"Documentation/a.md": "Added this session.\n"}, None, "hist")
+    case("hist: phase number", {"Documentation/a.md": "Phase 2 wires the gate.\n"}, None, "hist")
+    case("hist: a link session is not", {"Documentation/a.md": "A frame of an earlier session fails.\n"}, None, None)
+    case("Cargo description is scanned", {"crates/x/Cargo.toml": '[package]\nname = "x"\ndescription = "An alpha crate."\n'}, None, "Cargo.toml:3: stage")
+    case("Cargo multi-line description", {"crates/x/Cargo.toml": 'description = """\nFine.\nPhase 2 prep.\n"""\n'}, None, "Cargo.toml:3: hist")
+    case("Cargo comment is not scanned", {"crates/x/Cargo.toml": "# an alpha note, phase 2\n"}, None, None)
+    case("baseline row covers its findings", {"Documentation/a.md": "Phase 2 here.\nPhase 3 there.\n",
+         BASELINE: "hist\tDocumentation/a.md\t2\n"}, None, None)
+    case("a finding past the baseline count", {"Documentation/a.md": "Phase 2 here.\nPhase 3 there.\n",
+         BASELINE: "hist\tDocumentation/a.md\t1\n"}, None, "a.md:1: hist")
+    case("a baseline row above the count", {"Documentation/a.md": "Fine.\n", BASELINE: "hist\tDocumentation/a.md\t1\n"}, None, "lower the row")
     return ok
 
 

@@ -4,7 +4,8 @@
 
 use crate::fakes::*;
 use crate::trap::fault::{exception, page_fault};
-use crate::trap::frame::{Cow, Disposition, Frame};
+use azos_arch_api::Frame;
+use azos_syscall_api::services::{Cow, Disposition};
 use azos_abi::exit_note::code as es;
 
 fn pf<F: Frame>(f: &mut F) -> Ended {

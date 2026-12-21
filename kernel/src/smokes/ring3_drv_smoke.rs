@@ -1,28 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! DRV1: the functional test of the buzzer and the INA219.
-//!
-//! Both drivers run in ring 3 (`userspace/drivers/buzz_drv`,
-//! `userspace/drivers/ina_drv`), started from their `start = true` rows; the
-//! kernel API of each is its interface on an endpoint (`crate::buzzer`,
-//! `azos_drv_sensor::ina219`), which calls whichever host the driver is in.
-//! The assertions are the ones the in-kernel drivers passed before the move.
-//!
-//! Driven through the kernel API its callers use (`crate::buzzer::*`,
-//! `azos_drv_sensor::ina219::ina219_read_power` behind
-//! `SYS_SENSOR_READ(SENSOR_TYPE_POWER)`), and checked against what the
-//! hardware underneath shows: the simulated PWM channel's state, and the
-//! fixed readings of the simulated INA219 (`i2c::ina219_sim`).
-//!
-//! One verdict line per driver: `[DRV1] <driver> PASS` or
-//! `[DRV1] <driver> FAIL: <what>`. `FAIL:`, not `FAILED:`: the gate's shared
-//! failure pattern matches `FAILED:` in every row, and each driver's row must
-//! go red on its own driver only (each row adds its own `FAIL` pattern).
+//! `[DRV1] <driver> FAIL:`, not `FAILED:`: the gate's shared failure pattern matches `FAILED:` in every row, and each row adds its own `FAIL` pattern.
 
 use crate::kprintln;
 use azos_time::{now, TIMER_FREQ};
 
-/// The buzzer's PWM channel.
 pub const BUZZER_CH: u32 = 5;
 const MS: u64 = TIMER_FREQ / 1000;
 
@@ -36,13 +18,9 @@ fn sleep_ms(ms: u64) {
     }
 }
 
-/// How long a ring-3 driver may take to register: the launcher reads its
-/// ELF off FAT32 after the volume is mounted.
+/// The launcher reads the driver's ELF off FAT32 after the volume is mounted.
 const REGISTER_WAIT_MS: u64 = 60_000;
 
-/// The TID of the ring-3 driver `tid_of` reports, once it has registered.
-/// `None` after `REGISTER_WAIT_MS`: the driver was never started, or
-/// exited before registering.
 fn wait_for_driver(tid_of: fn() -> Option<u32>) -> Option<u32> {
     let deadline = now() + REGISTER_WAIT_MS * MS;
     loop {
@@ -52,22 +30,15 @@ fn wait_for_driver(tid_of: fn() -> Option<u32>) -> Option<u32> {
     }
 }
 
-/// Timebase ticks to microseconds.
 fn us(ticks: u64) -> u64 {
     ticks * 1_000_000 / TIMER_FREQ
 }
 
-/// Calls a proxied op may take to be answered. Generous on purpose: a
-/// driver that never answers fails at any bound, so a wider one costs
-/// only time on failure and keeps host load out of the verdict.
+/// A driver that never answers fails at any bound, so a wider one only costs time and keeps host load out of the verdict.
 const CALL_ATTEMPTS: u32 = 30;
 
-/// Repeat `op` until the driver answers it. A call can end at the proxy's
-/// 100 ms reply timeout while the driver (best_effort, woken from its park
-/// by the submit) waits for a hart; that is counted in `PROXY_TIMEOUTS`
-/// and reported, and the test is about what the driver does once it
-/// answers. The assertions below read the state the ANSWERED call left
-/// (requests are served in order).
+/// A call can end at the proxy's 100 ms reply timeout while the driver (best_effort, woken from its park by the submit) waits for a hart.
+/// The test is what the driver does once it answers. Assertions read that call's state. Requests are served in order.
 fn answered(op: impl Fn() -> bool) -> Result<(), &'static str> {
     for _ in 0..CALL_ATTEMPTS {
         if op() { return Ok(()); }
@@ -76,16 +47,12 @@ fn answered(op: impl Fn() -> bool) -> Result<(), &'static str> {
     Err("none of 30 calls was answered with its PWM writes accepted")
 }
 
-/// Longest a 50 ms tone may take to be switched off. Generous, as
-/// `CALL_ATTEMPTS`: one aarch64 boot at best_effort measured 1578 ms.
+/// Longest a 50 ms tone may take to be switched off. One aarch64 boot at best_effort measured 1578 ms.
 const TONE_END_LIMIT_MS: u64 = 5_000;
-/// Reads of the power record before giving up: each ends at the proxy's
-/// 100 ms reply timeout at most.
+/// Each unread attempt ends at the proxy's 100 ms reply timeout at most.
 const POWER_READ_ATTEMPTS: u32 = 30;
 
-/// `Ok((us, ms))`: how long the `buzzer_on` call took, request to reply,
-/// and after how long the 50 ms tone was seen switched off (wall clock
-/// under TCG: informational; only the 5 s bound is asserted).
+/// `Ok((us, ms))`: how long `buzzer_on` took, request to reply, and when the 50 ms tone was seen off. Wall clock under TCG is informational. Only the 5 s bound is asserted.
 fn buzzer() -> Result<(u64, u64), &'static str> {
     use crate::buzzer as bz;
     use azos_drv_actuator::pwm::pwm_get;
@@ -96,16 +63,13 @@ fn buzzer() -> Result<(u64, u64), &'static str> {
     let c = pwm_get(BUZZER_CH).ok_or("no such PWM channel")?;
     if !c.enabled { return Err("buzzer_on left the channel disabled"); }
     if c.period_ns != 2_272_727 { return Err("buzzer_on(440) did not set a 2272727 ns period"); }
-    // 50% of the period, as `pwm_set_duty_pct` computes it. Not
-    // `duty_pct() == 50`: that divides back and truncates to 49 here.
+    // 50% of the period, as `pwm_set_duty_pct` computes it. Not `duty_pct() == 50`: that divides back and truncates to 49 here.
     if c.duty_ns != (c.period_ns as u64 * 50 / 100) as u32 { return Err("buzzer_on did not set 50% duty"); }
     answered(bz::buzzer_off)?;
     if pwm_get(BUZZER_CH).ok_or("no such PWM channel")?.enabled {
         return Err("buzzer_off left the channel enabled");
     }
-    // The tone must end on its own. The ring-3 driver ends it against
-    // its own clock, at best_effort priority, so WHEN depends on what
-    // else the harts run: polled, bounded, and the time reported.
+    // The tone must end on its own. The ring-3 driver ends it on its own clock, at best_effort, so when it ends depends on what else the harts run: polled, bounded, and the time reported.
     let t0 = now();
     answered(|| bz::buzzer_tone(1000, 50))?;
     let c = pwm_get(BUZZER_CH).ok_or("no such PWM channel")?;
@@ -119,14 +83,10 @@ fn buzzer() -> Result<(u64, u64), &'static str> {
     Ok((call_us, us(now() - t0) / 1000))
 }
 
-/// Window the integrated charge is compared with the clock over.
 const CHARGE_WINDOW_MS: u64 = 3_000;
 
-/// `Ok((mV, mA, %, us, reads, charge %, window ms))`: `us` as for
-/// [`buzzer`], of the read that answered, and how many reads that took;
-/// then the charge the driver integrated over a [`CHARGE_WINDOW_MS`]
-/// window, as a percentage of the simulated current times this task's
-/// measured window, and the samples the driver published in it.
+/// `Ok((mV, mA, %, us, reads, charge %, window ms, samples))`. `us` is the answered read, as for [`buzzer`].
+/// Charge % is the integrated charge over the simulated current times this task's measured window, and `samples` is what the driver published in it.
 fn ina219() -> Result<(u16, u16, u8, u64, u32, u64, u64, u32), &'static str> {
     use azos_drv_bus::i2c::ina219_sim;
     use azos_drv_sensor::ina219::{ina219_read_power, POWER_DATA_SIZE};
@@ -155,11 +115,8 @@ fn ina219() -> Result<(u16, u16, u8, u64, u32, u64, u64, u32), &'static str> {
     if !(90..=100).contains(&pct) { return Err("capacity outside 90..=100% after seconds of 1.5 A"); }
     if sag != 0 { return Err("sag reported on a constant voltage"); }
     if failsafe != 0 { return Err("failsafe level raised on a full battery"); }
-    // The record through `PowerMon::read` carries
-    // when the driver's register reads behind it completed, on the vDSO
-    // clock (the driver reads it in ring 3; the kernel converts its own
-    // counter the same way). The driver samples at 10 Hz, so a stamp is
-    // never ahead of this read and never a second old.
+    // The record through `PowerMon::read` carries when the driver's register reads behind it completed, on the vDSO clock (the driver reads it in ring 3; the kernel converts its own counter the same way).
+    // The driver samples at 10 Hz, so a stamp is never ahead of this read and never a second old.
     {
         use azos_drv_sensor::ina219::ina219_read_power_stamped;
         let ns = |t: u64| azos_abi::time::ticks_to_ns(t, azos_time::TIMER_FREQ);
@@ -174,11 +131,8 @@ fn ina219() -> Result<(u16, u16, u8, u64, u32, u64, u64, u32), &'static str> {
         kprintln!("[DRV1] ina219 sample acquired {} us before the read (driver's vDSO clock)",
                   (after - acq) / 1000);
     }
-    // The charge is integrated over the time the driver
-    // measured, so over a window it is the current times the window, give
-    // or take one sample period at each end (the driver samples at
-    // 10 Hz; a late sample moves charge between windows, never loses it).
-    // The +-50% bound is for those ends and host load, not for the rate.
+    // Integrated over the time the driver measured: current times the window, give or take one 10 Hz sample at each end.
+    // A late sample moves charge between windows, never loses it. The 50..=150% bound is those ends and host load, not the rate.
     use azos_drv_sensor::ina219::ina219_stats;
     const NO_STATS: &str = "no stats reply with the integrated charge";
     let p0 = ina219_stats().ok_or(NO_STATS)?;
@@ -197,14 +151,9 @@ fn ina219() -> Result<(u16, u16, u8, u64, u32, u64, u64, u32), &'static str> {
     Ok((mv, ma, pct, call_us, attempts, charge_pct, window_us / 1000, samples))
 }
 
-/// Calls [`latency`] times.
 const LATENCY_CALLS: usize = 16;
 
-/// Time [`LATENCY_CALLS`] calls of `op` (wall clock under TCG,
-/// informational) and print `<who> proxy round trip over N calls: min=
-/// p50= p90= max= us failed=`. More than half unanswered is a verdict,
-/// `<who> FAIL:`: the driver is parked between calls, so a call is
-/// answered in time only if its submit wakes it.
+/// More than half unanswered is a verdict, `<who> FAIL:`. The driver is parked between calls, so a call is answered in time only if its submit wakes it.
 fn latency(who: &str, op: impl Fn() -> bool) {
     let mut t = [0u64; LATENCY_CALLS];
     let (mut n, mut failed) = (0usize, 0u32);
@@ -223,8 +172,7 @@ fn latency(who: &str, op: impl Fn() -> bool) {
     }
     let s = &mut t[..n];
     s.sort_unstable();
-    // A kernel-placed driver is a direct call, not a proxied one; the buzzer
-    // in ring 3 is an endpoint call.
+    // A kernel-placed driver is a direct call, not a proxied one. The buzzer in ring 3 is an endpoint call.
     let buzzer_in_kernel = crate::buzzer::host() == Some(azos_topology::placement::Host::Kernel);
     let ina_in_kernel = azos_drv_sensor::ina219::placement() == Some(azos_drv_sensor::ina219::Placement::Kernel);
     let what = if (who.ends_with("ina219") && ina_in_kernel) || (who.ends_with("buzzer") && buzzer_in_kernel) {
@@ -236,10 +184,6 @@ fn latency(who: &str, op: impl Fn() -> bool) {
         who, what, n, s[0], s[n / 2], s[(n * 9) / 10], s[n - 1], failed);
 }
 
-/// What the placement itself promises. The INA219 is where its row says
-/// (`kernel/src/powermon.rs` reads it and tells the drivers crate): placed in
-/// the kernel, the kernel host task answers and no ring-3 task owns
-/// `endpoint.powermon`; placed in ring 3, a task owns it.
 fn placement_check() -> Result<(), &'static str> {
     use azos_drv_sensor::ina219::{placement, Placement};
     let row = azos_topology::get().and_then(|t| t.row_place(azos_topology::builder::TASK_INADRV_IMAGE));
@@ -261,9 +205,7 @@ fn placement_check() -> Result<(), &'static str> {
     }
 }
 
-/// [`placement_check`] for the buzzer. Its row is declared in every build,
-/// says the driver is `stateless`, and the driver is in the host the row
-/// says (the smoke runs before anything can have moved it).
+/// The row is declared in every build, says the driver is `stateless`, and the driver is in the host the row says. The smoke runs before anything can have moved it.
 fn buzzer_placement_check() -> Result<(), &'static str> {
     use azos_topology::placement::Host;
     let row = azos_topology::get()
@@ -280,49 +222,30 @@ fn buzzer_placement_check() -> Result<(), &'static str> {
     }
 }
 
-/// Where the INA219 runs, for the log.
 fn placement_str() -> &'static str {
     azos_drv_sensor::ina219::placement().map_or("none", |p| p.as_str())
 }
 
-/// Most wakes a second the ring-3 INA219 host may show while nobody calls
-/// it: its main thread's sampling (`INA219_POLL_HZ`, 10), plus 5 (one per
-/// one-second park, with headroom for stamped wakes). The accept thread
-/// waits in `SYS_IPC_ACCEPT` for a call and adds nothing.
+/// Sampling (`INA219_POLL_HZ`, 10) plus 5: one per one-second park, with headroom for stamped wakes. The accept thread waits in `SYS_IPC_ACCEPT` and adds nothing.
 const INA_IDLE_MAX_PER_S: u64 = azos_drv_sensor::ina219::INA219_POLL_HZ as u64 + 5;
-/// Most kernel entries a second the idle host may make: a sample is two
-/// register reads (one I2C call each) and one park, so 8 a sample leaves
-/// room for a contended lock's yield and a reconfiguration, plus 20 for the
-/// power service's period (a few `DevicePower` calls, each an accept and a
-/// reply) and the like. A loop that turns without blocking makes a syscall a
-/// turn: thousands a second.
+/// A sample is two register reads (one I2C call each) and one park, so 8 a sample leaves room for a contended lock's yield and a reconfiguration, plus 20 for the power service's period.
+/// A few `DevicePower` calls, each an accept and a reply, sit in that 20. A loop that turns without blocking makes a syscall a turn: thousands a second.
 const INA_IDLE_ENTRIES_MAX_PER_S: u64 = azos_drv_sensor::ina219::INA219_POLL_HZ as u64 * 8 + 20;
-/// The quiet window [`ring3_idle`] measures over.
 const IDLE_WINDOW_MS: u64 = 3_000;
 
-/// What the ring-3 INA219 host did over [`IDLE_WINDOW_MS`] in which this task
-/// calls nothing, a second: `wakes` of its threads (a blocked thread made
-/// ready: a sampling loop that parks too often) and kernel `entries` (every
-/// syscall of every thread: a loop that turns without blocking, which is
-/// never woken, shows only here). Both are counted per Domain, and both
-/// threads of the driver are in its Domain. `None` when the host is not in
-/// ring 3; a count the build does not keep (Kconfig `WAKE_RING_ENTRIES` 0,
-/// `DOMAIN_ENTRY_COUNTERS` off) is `None` on its own.
+/// Per second, over a window in which this task calls nothing. `wakes` is a blocked thread made ready. `entries` is every syscall (a loop that turns without blocking is never woken, and shows only here).
+/// Both are counted per Domain, and both threads of the driver are in its Domain. `None` when the host is not ring 3, or the build does not keep the count (`WAKE_RING_ENTRIES` 0, `DOMAIN_ENTRY_COUNTERS` off).
 struct Idle {
     wakes: Option<u64>,
     entries: Option<u64>,
 }
 
-/// Measure [`Idle`].
-///
 /// Canaries: runtime `ina219-idle-busy`, the window is not quiet (the smoke
 /// calls the host back to back), so the wake bound must fail; ina_drv's
 /// cargo feature `serve-spin-canary` (built with `INA_DRV_FEATURES`, by
 /// hand), its sampling loop turns without blocking while every call is still
 /// served, so the reads pass and only the entry bound fails.
-///
-/// `Ok(None)` when the host is not in ring 3; `Err` when its Domain is gone
-/// at the start or ends during the window (a host that died is no idle host).
+/// `Ok(None)` when the host is not in ring 3. `Err` when its Domain is gone at the start or ends during the window.
 fn ring3_idle() -> Result<Option<Idle>, &'static str> {
     const GONE: &str = "idle, the ring-3 host's Domain is gone";
     const ENDED: &str = "idle, the ring-3 host ended during the quiet window";
@@ -338,8 +261,7 @@ fn ring3_idle() -> Result<Option<Idle>, &'static str> {
     } else {
         sleep_ms(IDLE_WINDOW_MS);
     }
-    // Read the entries first: a Domain that ends after them still fails the
-    // liveness test below, never a count read from a reused slot.
+    // Read the entries first: a Domain that ends after them still fails the liveness test below, never a count read from a reused slot.
     let e1 = entries();
     let w1 = azos_sched::domain::wakes(key).ok_or(ENDED)?;
     if crate::powermon::ring3_host_tid() != Some(tid) {
@@ -356,7 +278,6 @@ fn ring3_idle() -> Result<Option<Idle>, &'static str> {
     Ok(Some(idle))
 }
 
-/// The idle verdict: `Err` names the bound the host broke.
 fn idle_check() -> Result<(), &'static str> {
     let Some(i) = ring3_idle()? else { return Ok(()) };
     if i.wakes.is_some_and(|r| r > INA_IDLE_MAX_PER_S) {
@@ -368,16 +289,10 @@ fn idle_check() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Reads timed by [`read_path_cost`].
 const READ_PATH_CALLS: u64 = 256;
 
-/// The cost of one `ina219_read_power` (the call `SYS_SENSOR_READ(POWER)`
-/// makes), in clock ns per read over [`READ_PATH_CALLS`] back-to-back
-/// reads. Under `-icount shift=0` one ns is one guest instruction, so the
-/// line is the read path's instruction count in this placement: a direct
-/// copy of the published state (kernel) against an endpoint round trip to the
-/// ring-3 driver. Informational; the gate's placement-parity row
-/// compares the two boots.
+/// Clock ns per `ina219_read_power` (the call `SYS_SENSOR_READ(POWER)` makes) over [`READ_PATH_CALLS`] back-to-back reads.
+/// Under `-icount shift=0` one ns is one guest instruction: a direct copy of the published state, or an endpoint round trip to the ring-3 driver. Informational.
 fn read_path_cost() {
     use azos_drv_sensor::ina219::{ina219_read_power, POWER_DATA_SIZE};
     let ns = |t: u64| azos_abi::time::ticks_to_ns(t, azos_time::TIMER_FREQ);
@@ -392,20 +307,16 @@ fn read_path_cost() {
         placement_str(), READ_PATH_CALLS, ok, total, total / READ_PATH_CALLS);
 }
 
-/// Each driver is waited for, then tested, independently: a missing
-/// buzzer driver does not stop the INA219 verdict.
+/// A missing buzzer driver does not stop the INA219 verdict.
 pub fn task(_: usize) {
     let buzz = wait_for_driver(crate::buzzer::driver_tid);
     let ina = wait_for_driver(crate::powermon::driver_tid);
-    // The call's spread, request to copied-out reply, for each driver: the
-    // wait a client pays for the driver to notice a request.
     if buzz.is_some() {
         latency("[DRV1] buzzer", crate::buzzer::buzzer_off);
     }
     if ina.is_some() {
         latency("[DRV1] ina219", || azos_drv_sensor::ina219::ina219_stats().is_some());
     }
-    // The buzzer's placement conditions first, as the INA219's below.
     if let Err(e) = buzzer_placement_check() {
         kprintln!("[DRV1] buzzer FAIL: {}", e);
     } else { match buzz {
@@ -419,8 +330,6 @@ pub fn task(_: usize) {
             Err(e) => kprintln!("[DRV1] buzzer FAIL: {}", e),
         },
     } }
-    // The same verdict in either placement, plus the
-    // placement's own conditions and the read path's cost.
     let placement = placement_str();
     if let Err(e) = placement_check() {
         kprintln!("[DRV1] ina219 FAIL: {}", e);

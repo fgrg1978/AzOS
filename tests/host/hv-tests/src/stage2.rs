@@ -23,14 +23,12 @@ fn every_frame_of_the_object_is_mapped_where_the_guest_expects_it() {
         let n = map_frames(&*hv, &s2, &mut mem, GPA, &src, StagePerms::RW).unwrap();
         assert_eq!(n, 5 * STAGE_PAGE, "{isa}");
         for i in 0..5u64 {
-            // The first byte, a middle byte and the last byte of the page.
             for off in [0, 0x123, 0xFFF] {
                 let (hpa, p) = translate(&*hv, &s2, &mem, GPA + i * STAGE_PAGE + off).unwrap_or_else(|| panic!("{isa}: page {i} unmapped"));
                 assert_eq!(hpa, 0x4000_0000 + i * 0x20_0000 + off, "{isa}: page {i}+{off:#x}");
                 assert_eq!(p, StagePerms::RW, "{isa}");
             }
         }
-        // Nothing past the object, nothing before it.
         assert!(translate(&*hv, &s2, &mem, GPA + 5 * STAGE_PAGE).is_none(), "{isa}: one page too many");
         assert!(translate(&*hv, &s2, &mem, GPA - STAGE_PAGE).is_none(), "{isa}: one page too early");
     }
@@ -67,8 +65,7 @@ fn permissions_survive_the_trip_through_each_isas_entry() {
 
 #[test]
 fn a_map_that_runs_out_of_table_memory_leaves_no_page_behind() {
-    // The second 2 MiB of the range needs one more leaf table than the cap
-    // allows: the call fails at page 512 and the 512 it had mapped go.
+    // The second 2 MiB needs another leaf table the cap does not allow, so page 512 fails and the mapped prefix goes.
     for (isa, hv) in glue::real() {
         let pages_for_first_2m = {
             let mut m = Mem::new();
@@ -118,17 +115,13 @@ fn addresses_are_checked_before_a_table_is_touched() {
         let s2 = hv.stage2_create(&mut mem).unwrap();
         let src = Frames::new(1, STAGE_PAGE);
         let live = mem.live_pages();
-        // Not a page.
         let e = map_frames(&*hv, &s2, &mut mem, GPA + 0x10, &src, StagePerms::RW).unwrap_err();
         assert_eq!(e.err, StageError::Misaligned, "{isa}");
-        // Beyond the guest-physical space.
         let e = map_frames(&*hv, &s2, &mut mem, 1u64 << hv.gpa_bits(), &src, StagePerms::RW).unwrap_err();
         assert_eq!(e.err, StageError::OutOfRange, "{isa}");
-        // A range that runs off the end of it.
         let e = map_frames(&*hv, &s2, &mut mem, (1u64 << hv.gpa_bits()) - STAGE_PAGE, &Frames::new(2, STAGE_PAGE), StagePerms::RW)
             .unwrap_err();
         assert_eq!(e.err, StageError::OutOfRange, "{isa}");
-        // A frame that is not a multiple of the stage page.
         let e = map_frames(&*hv, &s2, &mut mem, GPA, &Frames::new(1, 100), StagePerms::RW).unwrap_err();
         assert_eq!(e.err, StageError::Misaligned, "{isa}");
         assert_eq!(mem.live_pages(), live, "{isa}: a refused call allocated tables");
@@ -141,7 +134,6 @@ fn unmapping_a_range_counts_what_was_there_and_skips_holes() {
         let mut mem = Mem::new();
         let s2 = hv.stage2_create(&mut mem).unwrap();
         map_frames(&*hv, &s2, &mut mem, GPA, &Frames::new(4, STAGE_PAGE), StagePerms::RW).unwrap();
-        // Pages 1 and 2 of the four, plus two holes around them.
         let n = unmap_range(&*hv, &s2, &mut mem, GPA + STAGE_PAGE, 2 * STAGE_PAGE).unwrap();
         assert_eq!(n, 2, "{isa}");
         assert!(translate(&*hv, &s2, &mem, GPA + STAGE_PAGE).is_none(), "{isa}");

@@ -1,36 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #![no_std]
-//! DC8200 + Innosilicon HDMI TX framebuffer driver — VF2 only.
+//! DC8200 plus the Innosilicon HDMI transmitter. VF2 only.
 //!
-//! Feature-gated behind `hdmi` (opt-in, not part of the `starfive` feature
-//! bundle — see `kernel/Cargo.toml`), which also enables this crate's own
-//! `starfive` feature (see `Cargo.toml`) gating everything below — without it,
-//! this crate compiles to an empty no-op, since plain `cargo build
-//! --features <anything>` builds every workspace member regardless of
-//! that feature, and this crate's real body drives JH7110-only blocks
-//! constants that don't exist for other boards.
+//! Gated on `hdmi`, outside the `starfive` bundle (see `kernel/Cargo.toml`).
+//! That switch also turns on this crate's `starfive` feature (`Cargo.toml`).
+//! Without it the crate is empty. A workspace build still compiles every
+//! member, and the body names JH7110 blocks other boards do not have.
 //!
-//! Fixed 640x480@60 VESA mode, no EDID negotiation, single plane,
-//! solid-color milestone — deliberate simplifications agreed before
-//! writing any of this, given the real scope of a full display stack.
+//! Fixed 640x480@60 VESA. No EDID, one plane, a solid fill.
 //!
-//! # Status: never validated against real hardware
+//! QEMU has no DC8200 and no HDMI transmitter, so there is no emulator
+//! boot test. `hdmi::phy_init` writes placeholder PHY data. A monitor
+//! stays dark until the TRM or a board supplies real values.
 //!
-//! QEMU has no model for either DC8200 or the HDMI TX — there is no
-//! boot-test path for this driver the way every other fix this session
-//! had. `hdmi::phy_init()` in particular writes placeholder PHY
-//! calibration values that are NOT confirmed correct (see that
-//! function's doc comment) — expect no signal on a real monitor until
-//! that specific gap is closed with real hardware/TRM data.
-//!
-//! # Licensing note
-//!
-//! Register offsets/addresses here are hardware facts, confirmed against
-//! Linux mainline driver source used as primary-source reference (same
-//! footing as a datasheet) — not copied from that GPL-licensed code. This
-//! module's structure, abstractions, and Rust code are written from
-//! scratch for this (Apache-2.0 OR GPL-2.0-only) project.
+//! Offsets come from Linux mainline, used as a datasheet. The driver
+//! itself lives in this tree (Apache-2.0 OR GPL-2.0-only).
 
 #[cfg(feature = "starfive")]
 mod dc8200;
@@ -40,15 +25,11 @@ mod hdmi;
 #[cfg(feature = "starfive")]
 mod imp {
 
-    /// Kconfig-driven framebuffer dimensions (`config/arch/Kconfig.platform`,
-    /// `HDMI_WIDTH`/`HDMI_HEIGHT`). Wiring these through is what makes
-    /// this "configurable at compile time" — but changing them alone
-    /// does NOT give you a different display mode: the CRTC/HDMI timing
-    /// constants in `dc8200.rs`/`hdmi.rs` encode one specific real VESA
-    /// mode (640x480@60), not a formula derived from width/height. The
-    /// assert below makes that constraint a compile error instead of a
-    /// silent mismatch, until this driver grows more than one supported
-    /// mode.
+    /// Kconfig `HDMI_WIDTH` / `HDMI_HEIGHT`
+    /// (`config/arch/Kconfig.platform`). The tables in `dc8200.rs` and
+    /// `hdmi.rs` are fixed 640x480@60 VESA numbers, not a formula of these
+    /// two. The assert fails the build when Kconfig changes and the tables
+    /// do not.
     const FB_WIDTH: usize = azos_limits::HDMI_WIDTH;
     const FB_HEIGHT: usize = azos_limits::HDMI_HEIGHT;
     const _: () = assert!(
@@ -60,39 +41,28 @@ mod imp {
          Kconfig value."
     );
 
-    /// Bytes per pixel — matches `dc8200::FB_CONFIG_FMT_UNCONFIRMED`'s
-    /// assumption of a 32-bit format (XRGB8888-shaped, exact hardware
-    /// enum value still unconfirmed — see that constant's doc comment).
-    /// If the real format turns out to be 16-bit (e.g. RGB565), this and
-    /// the pixel fill below need to change together.
+    /// Four bytes per pixel, the same 32-bit guess as
+    /// `dc8200::FB_CONFIG_FMT_UNCONFIRMED`. A 16-bit format means editing
+    /// this and `fill_solid_color` together.
     const BYTES_PER_PIXEL: usize = 4;
     const STRIDE: usize = FB_WIDTH * BYTES_PER_PIXEL;
     const FB_SIZE_BYTES: usize = FB_WIDTH * FB_HEIGHT * BYTES_PER_PIXEL;
 
-    /// The framebuffer itself — DMA target for DC8200's plane 0. Static
-    /// `.bss` allocation, same pattern as `IMG_BUF`/`ELF_BUF` elsewhere
-    /// in this kernel (large buffer, no heap dependency, zero-initialized
-    /// for free rather than costing image size).
+    /// Plane 0 DMA buffer, in `.bss`. Too big for the stack, and there is
+    /// no heap. The loader zeroes it, so the image does not grow.
     static mut FRAMEBUFFER: [u8; FB_SIZE_BYTES] = [0u8; FB_SIZE_BYTES];
 
-    /// Fill the framebuffer with a fixed solid color (opaque mid-blue) —
-    /// the actual "milestone 1" deliverable: prove pixels reach the
-    /// screen at all, before attempting text/font rendering.
+    /// Opaque mid-blue. A lit panel shows up before any font work.
     fn fill_solid_color(fb: &mut [u8]) {
-        // XRGB8888-shaped bytes, little-endian word: 0x00_40_80_FF (X, R, G, B).
-        // Meaningless if the real pixel format turns out to be different —
-        // see BYTES_PER_PIXEL's doc comment.
+        // XRGB8888, little-endian, word 0x004080FF (X, R, G, B). Another
+        // hardware format paints the wrong pattern. See `BYTES_PER_PIXEL`.
         let pixel: [u8; 4] = [0xFF, 0x80, 0x40, 0x00];
         for chunk in fb.chunks_exact_mut(4) {
             chunk.copy_from_slice(&pixel);
         }
     }
 
-    /// Initialize the display pipeline: fill the framebuffer, bring up
-    /// DC8200's timing/plane, bring up the HDMI TX. Call once, after
-    /// FAT32/UART are already up (matches where other optional-hardware
-    /// init calls sit in `kernel_main`) — never call twice, this driver
-    /// keeps no re-entrancy state.
+    /// Call once, after FAT32 and UART are up. No re-entry state.
     pub fn display_init(dc8200_main: usize, hdmi_tx: usize) {
         azos_records::kprintln!(
             "[DISPLAY] init: {}x{}, {} bytes framebuffer, format UNCONFIRMED (see docs)",
@@ -116,15 +86,14 @@ mod imp {
 #[cfg(feature = "starfive")]
 pub use imp::display_init;
 
-/// No-op without the StarFive driver set — see the module doc comment.
+/// Empty stand-in. Real init is compiled only with `starfive`.
 #[cfg(not(feature = "starfive"))]
 pub fn display_init(_dc8200_main: usize, _hdmi_tx: usize) {}
 
-// ---- QEMU ramfb path: a framebuffer source for `azos_fb` — see ramfb.rs ----
-// Entirely separate from the vf2/`display_init()` path above: different
-// feature (`qemu`, not `vf2`), different device. It allocates the pixel
-// buffer and configures the device; the caller maps it write-combining and
-// registers it with `azos_fb` (kernel/src/boot/fb.rs).
+// QEMU ramfb for `azos_fb` (see `ramfb.rs`). Separate from `display_init`:
+// feature `qemu`, not the VF2 device. Allocates the pixels and programs
+// ramfb. The caller maps the buffer write-combining and registers it
+// with `azos_fb` (`kernel/src/boot/fb.rs`).
 
 #[cfg(feature = "qemu")]
 mod ramfb;
@@ -140,17 +109,16 @@ mod qemu_imp {
     const FB_SIZE_BYTES: usize = FB_WIDTH * FB_HEIGHT * BYTES_PER_PIXEL;
     const _: () = assert!(FB_SIZE_BYTES % 4096 == 0, "whole pages: the kernel remaps them as write-combining");
 
-    /// The pixel buffer: page-aligned `.bss`, so every page is the buffer's
-    /// alone when the kernel rewrites its mapping.
+    /// Page-aligned `.bss`. The kernel remaps these pages write-combining,
+    /// so nothing else may share them.
     #[repr(C, align(4096))]
     struct Buffer([u8; FB_SIZE_BYTES]);
     static mut FRAMEBUFFER: Buffer = Buffer([0u8; FB_SIZE_BYTES]);
 
-    /// Hand the buffer to QEMU's `ramfb` device via `fw_cfg`. `None` without
-    /// `-device ramfb` on the QEMU command line (`ramfb::init` says why).
-    /// The device scans out guest physical memory, so it is handed the
-    /// buffer's physical address: a `.bss` symbol's own address is not that
-    /// once KASLR slid the image (`azos_mm::addr::virt_to_phys`).
+    /// Program QEMU ramfb through `fw_cfg`. `None` if `-device ramfb` is
+    /// missing (`ramfb::init` logs why). The device scans guest physical
+    /// memory. With KASLR the `.bss` symbol is not that address, so the
+    /// pointer goes through `virt_to_phys`.
     pub fn qemu_display_init() -> Option<FbInfo> {
         let va = core::ptr::addr_of_mut!(FRAMEBUFFER) as usize;
         // Gate canary `ramfb-va-canary`: the virtual address again.

@@ -34,11 +34,13 @@ pub struct Config {
     pub bios_owned: bool,
     /// The controller does not snoop the CPU's caches.
     pub noncoherent: bool,
+    /// The DMA domain refuses to translate ([`Memory::enable`] fails).
+    pub refuse_dma: bool,
 }
 
 impl Default for Config {
     fn default() -> Config {
-        Config { ac64: true, csz64: false, scratch: 0, max_slots: 32, ports: 4, ppc: false, pagesize: 1, reset_us: 20_000, bios_owned: false, noncoherent: false }
+        Config { ac64: true, csz64: false, scratch: 0, max_slots: 32, ports: 4, ppc: false, pagesize: 1, reset_us: 20_000, bios_owned: false, noncoherent: false, refuse_dma: false }
     }
 }
 
@@ -173,6 +175,8 @@ pub struct St {
     refuse: Vec<(u8, u8)>,
     /// `free_region` keeps the memory from now on ([`Memory::quarantine`]).
     quarantined: bool,
+    /// [`Memory::enable`] succeeded: the domain translates.
+    dma_enabled: bool,
     /// Regions the driver gave back after the quarantine.
     pub leaked: u32,
     /// Transfer events posted: (slot, dci, completion code).
@@ -860,6 +864,9 @@ impl St {
                 }
                 self.usbcmd = v & !2;
                 if v & 1 != 0 && was & 1 == 0 {
+                    if !self.dma_enabled {
+                        self.fault("set to run before its DMA domain translates".into());
+                    }
                     self.start();
                 }
                 if v & 1 == 0 && was & 1 != 0 {
@@ -1022,6 +1029,7 @@ impl Hw {
                 fault: None,
                 refuse: Vec::new(),
                 quarantined: false,
+                dma_enabled: false,
                 leaked: 0,
                 xfer_events: Vec::new(),
                 td_first: Vec::new(),
@@ -1129,6 +1137,12 @@ impl Hw {
         self.st.borrow_mut().refuse.push((ty, code));
     }
 
+    pub fn running(&self) -> bool {
+        self.st.borrow().usbcmd & 1 != 0
+    }
+    pub fn live_regions(&self) -> usize {
+        self.st.borrow().regions.len()
+    }
     pub fn leaked(&self) -> u32 {
         self.st.borrow().leaked
     }
@@ -1299,7 +1313,9 @@ impl Memory for MockMem {
     }
 
     fn enable(&self) -> bool {
-        true
+        let mut st = self.0.st.borrow_mut();
+        st.dma_enabled = !st.cfg.refuse_dma;
+        st.dma_enabled
     }
 
     fn to_device(&self, cpu: *const u8, len: usize) {

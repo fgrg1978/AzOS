@@ -1,21 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The ARM PrimeCell PL031 (`arm,pl031`), QEMU `virt` on aarch64.
-//!
-//! A free-running 32-bit counter of seconds. `RTCDR` reads it; a write to
-//! `RTCLR` loads it (the count continues from the loaded value), and bit 0 of
-//! `RTCCR` starts it. The match register and the interrupt registers are not
-//! touched. The counter holds seconds since the epoch only until 2106-02-07:
-//! a later time is [`Error::Range`].
+//! ARM PrimeCell PL031 (`arm,pl031`): a free-running 32-bit counter of seconds. A write to `RTCLR` loads it and the count continues. Bit 0 of `RTCCR` starts it.
+//! Match and interrupt registers are not touched. Seconds since the epoch fit until 2106-02-07. A later time is [`Error::Range`].
 
 use crate::{Error, Rtc};
 use azos_drvkit::Mmio;
 
-/// Data register: the current count (read only).
 pub const RTCDR: usize = 0x000;
-/// Load register: writing sets the count.
 pub const RTCLR: usize = 0x008;
-/// Control register: bit 0 starts the counter.
 pub const RTCCR: usize = 0x00c;
 /// PrimeCell peripheral ID 0 and 1 (part number), then the four cell ID bytes.
 const PERIPH_ID0: usize = 0xfe0;
@@ -27,9 +19,7 @@ pub struct Pl031<M: Mmio> {
 }
 
 impl<M: Mmio> Pl031<M> {
-    /// The PL031 behind `m`, after the PrimeCell identification registers
-    /// say it is one (part number 0x031, cell ID 0xB105F00D): a window that
-    /// answers with another peripheral's registers is [`Error::NoDevice`].
+    /// PrimeCell part 0x031 and cell ID 0xB105F00D. Any other window is [`Error::NoDevice`].
     pub fn probe(m: M) -> Result<Self, Error> {
         let id = |off| m.read32(off) & 0xff;
         let part = id(PERIPH_ID0) | (id(PERIPH_ID1) & 0x0f) << 8;
@@ -47,8 +37,7 @@ impl<M: Mmio> Rtc for Pl031<M> {
     }
 
     fn read(&mut self) -> Result<u64, Error> {
-        // A counter nobody started or loaded reads 0 (or where it was loaded):
-        // a time under any floor, which the boot step turns away.
+        // A counter nobody started or loaded reads 0 (or where it was loaded): under any floor, which the boot step turns away.
         Ok(self.m.read32(RTCDR) as u64)
     }
 

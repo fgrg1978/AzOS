@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The rollback floors of native driver modules in BOOTMETA (`pure.rs`
-//! `BootMeta::mod_floor`, `raise_mod_floor`): one line per name, raise-only,
-//! kept across a write and a read, and a store that is full says so.
+//! Native-driver rollback floors in BOOTMETA: one per name, raise-only,
+//! kept across a write and a read; a full store says so.
 
 use crate::pure::{parse_boot_meta, parse_boot_meta_record, serialize_boot_meta, serialize_boot_meta_record, BootMeta, BootMetaRecord, ModFloorsFull, MOD_FLOORS_MAX};
 
-/// A newer epoch raises a name's floor, an older one leaves it, and the
-/// floor survives BOOTMETA's write and read. **Canary:**
-/// `update-canary-mod-floor`.
+/// Survives a BOOTMETA write and read. **Canary:** `update-canary-mod-floor`.
 #[test]
 fn a_module_floor_only_rises() {
     let mut m = BootMeta::default();
@@ -26,19 +23,20 @@ fn a_module_floor_only_rises() {
     assert!(!String::from_utf8_lossy(&buf[..n]).contains("azfloor"), "no floor, no line");
 }
 
-/// Every entry taken: a new name has no floor to keep and is refused, the
-/// names held still rise, and a full record fits BOOTMETA's buffer.
+/// A full table can raise an existing floor. A new positive floor needs a free entry.
 #[test]
 fn a_full_floor_store_refuses() {
     let mut m = BootMeta::default();
+    assert_eq!(m.raise_mod_floor(b"bad=name", 1), Err(ModFloorsFull));
+    assert_eq!(m.raise_mod_floor(&[b'A'; crate::pure::MOD_FLOOR_NAME_MAX + 1], 1), Err(ModFloorsFull));
     for i in 0..MOD_FLOORS_MAX {
-        assert_eq!(m.raise_mod_floor(format!("MODNAME{i}").as_bytes(), u32::MAX), Ok(true));
+        assert_eq!(m.raise_mod_floor(format!("MODNAME{i}").as_bytes(), u32::MAX - 1), Ok(true));
     }
+    assert_eq!(m.raise_mod_floor(b"MODNAME0", u32::MAX), Ok(true));
+    assert_eq!(m.mod_floor(b"MODNAME0"), Some(u32::MAX));
     assert_eq!(m.mod_floor(b"NEWCOMER"), None);
     assert_eq!(m.raise_mod_floor(b"NEWCOMER", 1), Err(ModFloorsFull));
     assert_eq!(m.raise_mod_floor(b"NEWCOMER", 0), Ok(false), "epoch 0 needs no floor");
-    assert_eq!(m.raise_mod_floor(b"bad=name", 1), Err(ModFloorsFull));
-    assert_eq!(m.raise_mod_floor(b"TOOLONGNAME", 1), Err(ModFloorsFull));
     let mut full = BootMeta { min_sec_epoch: u32::MAX, min_key_epoch: u32::MAX, min_key_seq: u32::MAX, min_mod_key_epoch: u32::MAX, ..m };
     full.boot_count = u32::MAX;
     let mut buf = [0u8; crate::pure::META_RECORD_MAX_BYTES];

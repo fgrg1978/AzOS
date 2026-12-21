@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! DesignWare APB SSI as a SPI master (`snps,dw-apb-ssi`), the RP1's blocks.
-//! Unverified on silicon. The databook is not in the tree; the map, divider and
+//! Unverified on silicon. The databook is not in the tree. The map, divider and
 //! FIFO/chip-select probes are from Linux v6.16-rc7 `spi-dw.h`, `spi-dw-core.c`
-//! and `spi-dw-mmio.c`. Binds whatever node of this compatible the firmware gives.
-//!
-//! Polled steps (`spi_ctl::Policy`). Disabled (`SSIENR` 0) while the format or
-//! divider is written, which also empties both FIFOs (`dw.h:267-279`). A native
-//! select (`SER`) drops when the TX FIFO empties, so the frame is loaded whole
-//! before `SER` is set (`dw-core.c:556-573`) and is one FIFO long. With
-//! `cs-gpios` a `SER` bit is still set: the block will not clock without it
-//! (`dw-core.c:96-101`).
+//! and `spi-dw-mmio.c`.
+//! Polled steps (`spi_ctl::Policy`). Disabled (`SSIENR` 0) while the format or divider
+//! is written, which also empties both FIFOs (`dw.h:267-279`). A native select
+//! (`SER`) drops when the TX FIFO empties, so the frame is loaded whole before
+//! `SER` is set (`dw-core.c:556-573`) and is one FIFO long. With `cs-gpios` a
+//! `SER` bit is still set: the block will not clock without it (`dw-core.c:96-101`).
 
 use crate::spi_ctl::{wire_budget_us, Cs, CsGpios, Cursor, Lines, Master, Setup, SpiError};
 use azos_drvkit::{Mmio, Ticks};
@@ -32,9 +30,7 @@ pub mod map {
     pub const VERSION: usize = 0x5c;
     pub const DR: usize = 0x60;
 
-    // CTRLR0 of the APB SSI (dw.h:66-87): DFS 3:0 (word size minus one), or
-    // DFS_32 20:16 on an IP built with 32-bit frames; FRF 5:4 (0: Motorola
-    // SPI), SCPHA, SCPOL, TMOD 9:8 (0: transmit and receive).
+    // CTRLR0 of the APB SSI (dw.h:66-87): DFS 3:0 (word size minus one), or DFS_32 20:16 on an IP built with 32-bit frames. FRF 5:4 (0: Motorola SPI), SCPHA, SCPOL, TMOD 9:8 (0: transmit and receive).
     pub const CTRLR0_DFS_MASK: u32 = 0xF;
     pub const CTRLR0_DFS_SHIFT: u32 = 0;
     pub const CTRLR0_DFS32_SHIFT: u32 = 16;
@@ -52,25 +48,20 @@ pub mod map {
     pub const INT_RXUI: u32 = 1 << 2;
     pub const INT_RXOI: u32 = 1 << 3;
 
-    /// `SCKDV`: the bit rate is `ssi_clk / SCKDV`, SCKDV even, 2..=65534;
-    /// 0 stops the clock (dw.h:244-247, dw-core.c:339-341).
+    /// `SCKDV`: the bit rate is `ssi_clk / SCKDV`, SCKDV even, 2..=65534. 0 stops the clock (dw.h:244-247, dw-core.c:339-341).
     pub const SCKDV_MIN: u32 = 2;
     pub const SCKDV_MAX: u32 = 0xFFFE;
 
-    /// Native chip selects the IP can have (dw-core.c:837-849) and FIFO
-    /// depths (dw-core.c:851-866).
+    /// Native chip selects the IP can have (dw-core.c:837-849) and FIFO depths (dw-core.c:851-866).
     pub const NATIVE_CS_MAX: u32 = 16;
     pub const FIFO_PROBE_MAX: u32 = 256;
 }
 
 use map::*;
 
-/// The compatible the driver takes (`dw-mmio.c:408`). The other entries of
-/// that table are vendor variants with their own glue, and `snps,dwc-ssi`
-/// has another CTRLR0 layout (dw.h:90-96): not driven.
+/// The compatible the driver takes (`dw-mmio.c:408`). The other entries of that table are vendor variants with their own glue, and `snps,dwc-ssi` has another CTRLR0 layout (dw.h:90-96): not driven.
 pub const COMPATIBLES: [&str; 1] = ["snps,dw-apb-ssi"];
 
-/// What the tree says of a node.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     /// `ssi_clk` (the node's first clock, dw-mmio.c:347, 365), Hz.
@@ -83,7 +74,6 @@ pub struct Config {
     pub cs: CsGpios,
 }
 
-/// Why a node is not driven.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeError {
     NoClock,
@@ -91,13 +81,11 @@ pub enum ProbeError {
     IoWidth(u32),
     /// The IP has no FIFO (TXFTLR holds nothing).
     NoFifo,
-    /// No chip select at all.
     NoChipSelect,
     /// A GPIO chip select could not be released.
     CsFault,
 }
 
-/// What the probe found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Found {
     pub version: u32,
@@ -106,8 +94,7 @@ pub struct Found {
     pub dfs32: bool,
 }
 
-/// `(SCKDV, rate)` for the fastest rate at or below `hz`; `None` below the
-/// slowest.
+/// `(SCKDV, rate)` for the fastest rate at or below `hz`. `None` below the slowest.
 pub fn divider(clk_hz: u32, hz: u32) -> Option<(u32, u32)> {
     if clk_hz == 0 || hz == 0 {
         return None;
@@ -117,7 +104,6 @@ pub fn divider(clk_hz: u32, hz: u32) -> Option<(u32, u32)> {
     (div <= SCKDV_MAX).then(|| (div, clk_hz / div))
 }
 
-/// One DesignWare APB SSI.
 pub struct DwSsi<M: Mmio, T: Ticks> {
     regs: M,
     ticks: T,
@@ -127,10 +113,7 @@ pub struct DwSsi<M: Mmio, T: Ticks> {
 }
 
 impl<M: Mmio, T: Ticks> DwSsi<M, T> {
-    /// Reset the block (disabled, interrupts masked and cleared, no slave
-    /// selected), learn its FIFO depth, its native chip selects and its
-    /// frame-size field (dw-core.c:819-890), and release every GPIO chip
-    /// select. Left disabled.
+    /// Reset the block (disabled, interrupts masked and cleared, no slave selected), learn its FIFO depth, native chip selects and frame-size field (dw-core.c:819-890), and release every GPIO chip select. Left disabled.
     pub fn probe(regs: M, ticks: T, cfg: &Config) -> Result<Self, ProbeError> {
         if cfg.clk_hz == 0 {
             return Err(ProbeError::NoClock);

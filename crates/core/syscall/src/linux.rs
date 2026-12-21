@@ -1,66 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The Linux personality: in-kernel
-//! translation of Linux syscalls for the tasks whose signed topology row says
-//! `abi = "linux"`, behind Kconfig `PERSONALITY_LINUX`.
-//!
-//! # Two forms
-//!
-//! With Kconfig `PERSONALITY_LINUX_RUNTIME` a Linux row is hosted by the ring-3 runtime
-//! (`userspace/lib/linux_rt`) and this file answers nothing: the kernel
-//! reflects the trap (`azos_sched::foreign`) and keeps no Linux state for the
-//! task. Both forms are kept; which one a domain runs by default is decided
-//! by measuring them against each other, and until then neither replaces the
-//! other.
-//!
-//! # Where it sits
-//!
-//! `scheduler::current_syscall_verdict` answers `FilterVerdict::Personality`
-//! for a Linux task (its per-CPU filter word is 0, set at the context switch
-//! from `Task::abi`), and the dispatch hands the call to the personality list
-//! (`crate::personality`), whose Linux arm is [`Linux`]. A native task never
-//! reaches this file, and with `PERSONALITY_LINUX` off the arm is not compiled.
-//!
-//! # What is preserved
-//!
-//! - **Authority.** Every call that touches a kernel object goes through the
-//!   native handler that does it for a native task, with the task's own
-//!   capability table: a file is opened by the same tree gate and minted as
-//!   the same `Cap<File>`, a pipe is the same `Cap<Shm>` region with a
-//!   byte ring in it that a native pipe is (`azos_ipc::kpipe`). A Linux row holds
-//!   no hardware capability (the topology refuses one), so a Linux image has
-//!   exactly the authority its row gives it and nothing the translation adds.
-//! - **Seccomp after translation (P5).** Before each native call this asks
-//!   the task's filter about the NATIVE number ([`reach`]), and a refusal
-//!   kills the task as it would a native one. The profile of a Linux image
-//!   lists the native numbers `azos_linux_abi::TABLE` says its calls
-//!   reach; `tests/host/seccomp-tests` derives it from the source.
-//!
-//! # What the personality keeps
-//!
-//! Per Linux process, in a small pool ([`PROCS`]) whose entry the task's
-//! [`State`] names: the descriptor table (small integers onto console /
-//! `Cap<File>` handles / pipe regions / open directories), the working
-//! directory, and the signal actions and mask. The umask is the
-//! personality's one body's (`crate::linux_native`: the hosted runtime's
-//! code, instantiated in the kernel for the calls moved to it). The pool
-//! entry is written at spawn ([`proc_init`], [`proc_set_startup`]) and
-//! dropped at `exit_group`; an entry whose task is gone is reused.
-//!
-//! `clone` in the fork and vfork shapes ([`sys_clone`]: the child is seeded
-//! from its row and shares the parent's open descriptions) and `execve` of
-//! an image of the caller's own row ([`sys_execve`]) are answered. Since
-//! `clone` also makes threads ([`clone_thread`]), with `futex`,
-//! `set_tid_address`, `exit` (the thread) and `exit_group` (the process):
-//! the personality entry is the process's, keyed by its id (the group
-//! leader's TID), and every thread reaches it.
-//!
-//! # Not answered yet
-//!
-//! `posix_spawn`'s `CLONE_VM | CLONE_VFORK` child with a stack, requeue and
-//! priority-inheritance futexes, and everything outside
-//! `azos_linux_abi::TABLE`, which answers `-ENOSYS` and is reported.
-//! (`mprotect`, signal delivery and console input are answered.)
+//! In-kernel translation of Linux syscalls for tasks whose signed topology row says `abi = "linux"`, behind Kconfig `PERSONALITY_LINUX`.
+//! With Kconfig `PERSONALITY_LINUX_RUNTIME` the ring-3 runtime (`userspace/lib/linux_rt`) hosts the row: the kernel answers `getrandom` itself and reflects every other trap (`azos_sched::foreign`), and keeps no Linux state. A native task never reaches this file. With `PERSONALITY_LINUX` off the arm is not compiled.
+//! Every call that touches a kernel object goes through the native handler and the task's own capability table: a file is the same `Cap<File>`, a pipe the same `Cap<Shm>` byte ring (`azos_ipc::kpipe`). A Linux row holds no hardware capability, so the translation adds none.
+//! Seccomp runs after translation. Before each native call [`reach`] asks the filter about the native number, and a refusal kills the task as it would a native one. The profile lists the native numbers `azos_linux_abi::TABLE` says the calls reach.
+//! Per process, the [`PROCS`] entry [`State`] names holds the descriptor table (console, `Cap<File>`, pipe regions, open directories), the working directory, and the signal actions and mask. The umask is `crate::linux_native`'s. The entry is written at spawn ([`proc_init`], [`proc_set_startup`]) and dropped at `exit_group`. An entry whose task is gone is reused.
+//! The entry is the process's, keyed by the group leader's TID, and every thread reaches it. `clone` in the fork and vfork shapes and `execve` of a Linux image are answered. `posix_spawn`'s `CLONE_VM | CLONE_VFORK` child with a stack is not. Anything outside `azos_linux_abi::TABLE` is `-ENOSYS` and is reported.
 
 use azos_abi::cap::{ty, CapHandle};
 use azos_linux_abi as lx;
@@ -90,8 +35,7 @@ const CWD_MAX: usize = azos_limits::LINUX_CWD_MAX;
 const _: () = assert!(CWD_MAX <= u8::MAX as usize, "Proc::cwd_len holds the length");
 /// Longest path an open/stat call resolves (Kconfig `LINUX_PATH_MAX`).
 const PATH_MAX: usize = azos_limits::LINUX_PATH_MAX;
-/// Bytes one read, write, readv or writev moves at most (at most the native
-/// clamp, 4096). Kconfig `LINUX_IO_MAX`.
+/// Bytes one read, write, readv or writev moves at most (at most the native clamp, 4096). Kconfig `LINUX_IO_MAX`.
 const IO_MAX: usize = azos_limits::LINUX_IO_MAX;
 /// Signals with an action slot (1..=64).
 const NSIG: usize = 64;
@@ -106,8 +50,7 @@ enum Kind {
     Console,
     /// A `Cap<File>`.
     Handle,
-    /// One end of a pipe: a `Cap<Shm>` region with a byte ring in it, the end
-    /// named by `accmode` (0 reads, 1 writes).
+    /// One end of a pipe: a `Cap<Shm>` region with a byte ring in it. `accmode` names the end (0 reads, 1 writes).
     Pipe,
     Dir,
 }
@@ -147,16 +90,13 @@ struct Proc {
     cwd: [u8; CWD_MAX],
     cwd_len: u8,
     act: [lx::KSigaction; NSIG],
-    /// The topology row (image name) the task runs under: what a forked
-    /// child is reseeded from, and the only row `execve` may enter.
+    /// Topology row (image name) the task runs under. A forked child is reseeded from it, and it is the only row `execve` may enter.
     row: [u8; 16],
     row_len: u8,
-    /// The image's path, what `/proc/self/exe` names (BusyBox's applets
-    /// re-execute it).
+    /// Image path `/proc/self/exe` names. BusyBox applets re-execute it.
     exe: [u8; EXE_MAX],
     exe_len: u8,
-    /// Unanswered calls reported so far (bounded: a loop over an unanswered
-    /// call must not flood the console).
+    /// Unanswered calls reported so far. Bounded, so a loop on an unanswered call cannot flood the console.
     reported: u8,
 }
 
@@ -178,10 +118,7 @@ const PROC_FREE: Proc = Proc {
 
 static TABLE: SpinLock<[Proc; PROCS]> = SpinLock::new([PROC_FREE; PROCS]);
 
-/// The ISA's layouts. A Linux task reaches this file only on an ISA that has
-/// them: on x86_64 (`None`) spawn refuses a Linux row the ring-3 runtime does
-/// not host (`azos_linux_abi::linux_task_runs`), and this file answers no
-/// hosted task.
+/// The ISA's layouts. This file is reached only on an ISA that has them. On x86_64 (`None`) spawn refuses a Linux row the ring-3 runtime does not host (`azos_linux_abi::linux_task_runs`), and this file answers no hosted task.
 fn arch() -> lx::Arch {
     match lx::Arch::native() {
         Some(a) => a,
@@ -189,10 +126,7 @@ fn arch() -> lx::Arch {
     }
 }
 
-/// What the Linux personality keeps per task ([`Linux`]'s
-/// `Personality::State`): which entry of [`TABLE`] is its process's. Every
-/// thread of a process carries its process's (the scheduler copies it to a
-/// thread the task starts).
+/// Per-task state ([`Linux`]'s `Personality::State`): which [`TABLE`] entry is this process's. Every thread carries its process's. The scheduler copies it onto a thread the task starts.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct State {
     /// The entry's index + 1; 0: none.
@@ -216,9 +150,7 @@ fn my_index() -> Option<usize> {
     usize::from(State::from_word(azos_sched::scheduler::current_personality_state()).proc).checked_sub(1)
 }
 
-/// Run `f` on the current task's entry, the one its [`State`] names. `None`
-/// when it has none (a Linux task always has one: a spawn that cannot give
-/// it one is refused), or when the entry named is no longer its process's.
+/// Run `f` on the entry the current task's [`State`] names. `None` when it has none (a spawn that cannot give a Linux task one is refused), or when the entry named is no longer its process's.
 fn with_me<R>(f: impl FnOnce(&mut Proc) -> R) -> Option<R> {
     let me = azos_sched::current_proc_tid();
     let i = my_index()?;
@@ -226,9 +158,7 @@ fn with_me<R>(f: impl FnOnce(&mut Proc) -> R) -> Option<R> {
     t.get_mut(i).filter(|p| p.tid == me && me != 0).map(f)
 }
 
-/// Give Linux child `tid` of row `row` its personality entry: the
-/// console on descriptors 0, 1 and 2, working directory `/`. `false` when the
-/// pool is full of live Linux tasks; the spawn is then refused.
+/// Give Linux child `tid` of row `row` its personality entry: the console on descriptors 0, 1 and 2, working directory `/`. `false` when the pool is full of live Linux tasks, and the spawn is then refused.
 pub fn proc_init(tid: u32, row: &str, exe: &[u8]) -> bool {
     if row.len() > 16 || exe.len() > EXE_MAX {
         return false;
@@ -253,7 +183,7 @@ pub fn proc_init(tid: u32, row: &str, exe: &[u8]) -> bool {
     p.row_len = row.len() as u8;
     p.exe[..exe.len()].copy_from_slice(exe);
     p.exe_len = exe.len() as u8;
-    // Its signal words, every disposition the default.
+    // Signal words: every disposition the default.
     sigst::attach(tid, 0, ignored_of(&p.act));
     drop(t);
     // Outside `TABLE`: the instance's lock yields while another holds it.
@@ -261,9 +191,7 @@ pub fn proc_init(tid: u32, row: &str, exe: &[u8]) -> bool {
     true
 }
 
-/// The descriptors the roles a `SYS_SPAWN_EX` lend list gave Linux child
-/// `tid` (`azos_linux_abi::startup::fds_from_roles`), and its working
-/// directory. `false` when it has no entry.
+/// Descriptors the `SYS_SPAWN_EX` lend list gave Linux child `tid` (`azos_linux_abi::startup::fds_from_roles`), and its working directory. `false` when it has no entry.
 pub fn proc_set_startup(
     tid: u32,
     roles: &[azos_abi::ushell::RoleEntry; azos_abi::ushell::STARTUP_ROLES],
@@ -276,12 +204,7 @@ pub fn proc_set_startup(
     for (i, f) in azos_linux_abi::startup::fds_from_roles(roles, flags).iter().enumerate() {
         p.fds[i] = match *f {
             FdSource::Console => FD_CONSOLE,
-            // A pipe's region (the shell's, a parent's; a native pipe is an
-            // `Anon` region, which the kernel views page by page): `In`
-            // reads, any other role writes (`Role::reads`, the rule the
-            // kernel counted the child's ends by). A region that is no pipe,
-            // or that the child holds without both rights, answers `EBADF`
-            // on its first read or write (`pipe_open`).
+            // A pipe region (the shell's or a parent's; a native pipe is an `Anon` region, viewed page by page). `In` reads, any other role writes (`Role::reads`). A region that is no pipe, or that the child holds without both rights, answers `EBADF` on its first read or write (`pipe_open`).
             FdSource::Handle(h) if CapHandle::from_raw(h).kind() == ty::SHM.raw() => {
                 FdEnt { kind: Kind::Pipe, handle: h, accmode: (i != 0) as u8, ..FD_CLOSED }
             }
@@ -296,41 +219,17 @@ pub fn proc_set_startup(
     true
 }
 
-/// Does the topology row named `image` say `abi = "linux"`? What `execve`
-/// checks to start a Linux image: only a Linux program's `execve` replaces its
-/// image with another Linux one (a native program starts one by spawn, which
-/// tags it before it runs).
+/// Does the topology row named `image` say `abi = "linux"`? `execve` replaces a Linux image only with another Linux one. A native program starts one by spawn, which tags it before it runs.
 pub fn row_is_linux(image: &str) -> bool {
     azos_topology::get()
         .is_some_and(|t| t.abi_of(image.as_bytes()) == azos_personality::PersonalityId::LINUX)
 }
 
-/// 16 bytes for `AT_RANDOM`: from the kernel entropy pool when it is
-/// seeded. Before that, a mix of the timebase and the TID: `AT_RANDOM`
-/// seeds a stack-protector canary and hash seeds, and an unseeded pool must
-/// not stop a spawn, but those bytes are not secret.
-pub fn random16() -> [u8; 16] {
-    let mut b = [0u8; 16];
-    if crate::entropy::fill_kernel(&mut b) {
-        return b;
-    }
-    let mut x = azos_time::now() ^ ((azos_sched::current_task_tid() as u64) << 32);
-    for chunk in b.chunks_mut(8) {
-        // splitmix64
-        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = x;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
-    }
-    b
+fn random16() -> Option<[u8; 16]> {
+    lx::random::at_random(azos_limits::ENTROPY_UNSEEDED_FAIL_CLOSED, crate::entropy::kernel_fill_hook())
 }
 
-// ── Seccomp after translation ───────────────────────────────────────────────
-
-/// Ask the task's filter about native call `num` before the translation
-/// makes it. Refused, the task is killed exactly as a native task would be.
+/// Ask the task's filter about native call `num` before the translation makes it. Refused, the task is killed exactly as a native task would be.
 fn reach(num: u64) {
     match azos_sched::scheduler::current_native_verdict(num) {
         FilterVerdict::Allow => {}
@@ -342,14 +241,25 @@ fn reach(num: u64) {
     }
 }
 
-// ── Small helpers ───────────────────────────────────────────────────────────
-
 fn neg(e: i64) -> i64 {
     -e
 }
 
 fn put_user(ptr: u64, bytes: &[u8]) -> bool {
     ptr != 0 && azos_sched::UserSlice::<u8>::new(ptr, bytes.len()).write_from(bytes).is_ok()
+}
+
+pub(crate) const GETRANDOM_NR: u64 = match lx::Arch::native() {
+    Some(lx::Arch::Riscv64 | lx::Arch::Aarch64) => nr::GETRANDOM,
+    None => lx::x86_64::nr::GETRANDOM,
+};
+
+/// Both personality modes use checked user copies for this Linux call.
+pub(crate) fn sys_getrandom(ptr: u64, len: u64, flags: u64) -> i64 {
+    lx::random::getrandom::<{ azos_arch::PAGE_SIZE }>(
+        ptr, len, flags as u32, azos_limits::ENTROPY_UNSEEDED_FAIL_CLOSED,
+        crate::entropy::kernel_fill_hook(), put_user,
+    )
 }
 
 fn get_user(ptr: u64, bytes: &mut [u8]) -> bool {
@@ -366,8 +276,6 @@ fn user_path(ptr: u64, buf: &mut [u8; PATH_MAX]) -> Result<usize, i64> {
     if ptr == 0 {
         return Err(neg(le::EFAULT));
     }
-    // A fault, or no NUL within `PATH_MAX`, is `EFAULT` (as it was: the
-    // string copy refuses both).
     match azos_sched::UserCStr::new(ptr).read_into(&mut buf[..]) {
         Ok(0) => Err(neg(le::ENOENT)),
         Ok(n) => Ok(n),
@@ -396,11 +304,9 @@ fn fd_alloc(min: usize, ent: FdEnt) -> Result<usize, i64> {
     .ok_or(neg(le::EMFILE))
 }
 
-/// Resolve `path` against `dirfd` (`AT_FDCWD` or an open directory) into
-/// `out`; the absolute path's length.
+/// Resolve `path` against `dirfd` (`AT_FDCWD` or an open directory) into `out`. Returns the absolute path's length.
 fn resolve(dirfd: u64, path: &[u8], out: &mut [u8; PATH_MAX]) -> Result<usize, i64> {
-    // `/proc` is not mounted for a Linux task; its one name a static
-    // program relies on is its own image.
+    // `/proc` is not mounted for a Linux task. The one name a static program relies on is its own image.
     if path == b"/proc/self/exe" {
         let (e, n) = with_me(|p| (p.exe, p.exe_len as usize)).ok_or(neg(le::EBADF))?;
         if n == 0 {
@@ -427,22 +333,19 @@ fn resolve(dirfd: u64, path: &[u8], out: &mut [u8; PATH_MAX]) -> Result<usize, i
     lx::join_path(&base[..base_len], path, out).ok_or(neg(le::ENAMETOOLONG))
 }
 
-/// The record of `path` beneath the held tree that covers it
-/// (`KpathRoot`): what every stat of a path the personality holds is.
+/// The record of `path` beneath the held tree that covers it (`KpathRoot`). Every stat of a path the personality holds is this.
 fn stat_beneath_held(path: &[u8]) -> Result<azos_abi::fs::Stat, i64> {
     crate::handlers::KpathRoot::covering(path, azos_abi::invoke::NODE_STATAT)?.stat(path)
 }
 
-/// Does `path` list beneath the held tree that covers it? A mount point the
-/// VFS cannot stat is a directory when it does.
+/// Does `path` list beneath the held tree that covers it? A mount point the VFS cannot stat is a directory when it does.
 fn lists_beneath_held(path: &[u8]) -> bool {
     crate::handlers::KpathRoot::covering(path, azos_abi::invoke::NODE_READDIR)
         .and_then(|root| root.readdir(path, 0))
         .is_ok_and(|entry| entry.is_some())
 }
 
-/// Is `path` a directory? `stat` first; a mount point the VFS cannot stat
-/// counts as one when it lists.
+/// Is `path` a directory? `stat` first. A mount point the VFS cannot stat counts as one when it lists.
 fn is_dir(path: &[u8]) -> Result<bool, i64> {
     reach(k::SYS_INVOKE);
     match stat_beneath_held(path) {
@@ -458,10 +361,7 @@ fn is_dir(path: &[u8]) -> Result<bool, i64> {
     }
 }
 
-// ── The dispatcher ──────────────────────────────────────────────────────────
-
-/// The Linux personality, as the personality list routes it
-/// (`crate::personality`).
+/// The Linux personality, as the personality list routes it (`crate::personality`).
 pub struct Linux;
 
 impl azos_personality::Personality for Linux {
@@ -480,8 +380,7 @@ impl crate::personality::Hooks for Linux {
         azos_limits::PERSONALITY_LINUX_RUNTIME
     }
 
-    /// The child's entry in the table, unless the ring-3 runtime hosts it:
-    /// then that state is in its own memory, and the kernel keeps none.
+    /// The child's entry in the table, unless the ring-3 runtime hosts it. Then that state is in its own memory, and the kernel keeps none.
     fn on_spawn(child: &azos_sched::spawn::SpawnPrepared, row: &str, exe: &[u8]) -> bool {
         if child.is_hosted() {
             #[cfg(feature = "spawn-log")]
@@ -494,28 +393,25 @@ impl crate::personality::Hooks for Linux {
         proc_init(child.tid(), row, exe)
     }
 
-    /// The initial stack a static Linux binary's `_start` reads. A hosted
-    /// child gets the startup block of a native child first (its roles and
-    /// working directory, which its runtime keeps); one of the in-kernel
-    /// translation has them put in its entry. A spawn with no request gives
-    /// argv the image's name, no environment, the console on 0..=2, unless
-    /// the caller's hook already laid the stack out.
+    /// The initial stack a static Linux binary's `_start` reads. A hosted child gets the startup block of a native child first (roles and working directory, which its runtime keeps). An in-kernel child has them put in its entry.
+    /// A spawn with no request gives argv the image's name, no environment, and the console on 0..=2, unless the caller's hook already laid the stack out.
     fn exec_layout(child: &mut azos_sched::spawn::SpawnPrepared, st: Option<&crate::personality::Startup<'_>>, name: &[u8]) -> Option<bool> {
+        if st.is_none() && child.linux_stack_written() {
+            return Some(true);
+        }
+        let Some(random) = random16() else { return Some(false) };
         let Some(st) = st else {
-            if child.linux_stack_written() {
-                return Some(true);
-            }
             let mut argv = [0u8; 16];
             let n = name.len().min(argv.len() - 1);
             argv[..n].copy_from_slice(&name[..n]);
-            return Some(child.write_linux_stack(&argv[..n + 1], 1, &[], 0, &random16()));
+            return Some(child.write_linux_stack(&argv[..n + 1], 1, &[], 0, &random));
         };
         let startup = if child.is_hosted() {
             crate::ushell::write_hosted_startup(child, st)
         } else {
             proc_set_startup(child.tid(), st.roles, st.flags, st.cwd)
         };
-        Some(startup && child.write_linux_stack(st.argv, st.argc, st.env, st.envc, &random16()))
+        Some(startup && child.write_linux_stack(st.argv, st.argc, st.env, st.envc, &random))
     }
 }
 
@@ -529,13 +425,9 @@ impl crate::personality::ZeroWord for Linux {
     }
 }
 
-/// Answer Linux call `num` for the current (Linux) task.
-///
-/// The identity calls are answered here, before [`dispatch_slow`], for the
-/// reason `syscall_dispatch_out` has its own fast path: the big `match`
-/// inlines every arm's locals into one frame, and the cheapest call should
-/// not pay its prologue.
-#[allow(clippy::too_many_arguments)]
+/// Answer Linux call `num` for the current Linux task.
+/// Identity calls are answered here, before [`dispatch_slow`]: the big `match` inlines every arm's locals into one frame, and the cheapest call should not pay that prologue.
+#[allow(clippy::too_many_arguments, reason = "one parameter per syscall register")]
 pub fn dispatch(
     num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
     sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs,
@@ -546,8 +438,7 @@ pub fn dispatch(
         // A process is a thread group; its id is its leader's TID.
         nr::GETPID => azos_sched::current_proc_tid() as i64,
         nr::GETTID => azos_sched::current_task_tid() as i64,
-        // The word this thread's exit clears and wakes (musl points it at its
-        // thread-list lock right before a thread exits).
+        // The word this thread's exit clears and wakes. musl points it at its thread-list lock right before a thread exits.
         nr::SET_TID_ADDRESS => {
             azos_sched::group::set_current_clear_tid(a0);
             azos_sched::current_task_tid() as i64
@@ -556,14 +447,11 @@ pub fn dispatch(
         nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID | nr::UNAME | nr::UMASK | nr::GETPPID => one_body(num, a0),
         nr::CLONE => sys_clone(a0, a1, a2, a3, a4, sepc, user_sp, regs),
         nr::RT_SIGRETURN => sys_rt_sigreturn(user_sp),
-        // Out of the big `match`, for the reason the identity calls
-        // are (a mask change is the cheapest signal call, and the most made).
+        // Out of the big `match`, like the identity calls. A mask change is the cheapest signal call, and the most made.
         nr::RT_SIGPROCMASK => sys_rt_sigprocmask(a0, a1, a2, a3),
         _ => {
             let r = dispatch_slow(num, a0, a1, a2, a3, a4, a5);
-            // A restartable call a signal interrupted remembers its
-            // first argument; the delivery at this same return decides
-            // between `-EINTR` and running the call again (`SA_RESTART`).
+            // A restartable call a signal interrupted remembers its first argument. Delivery at this same return chooses `-EINTR` or running the call again (`SA_RESTART`).
             if r == -le::EINTR && matches!(num, nr::READ | nr::READV | nr::WRITE | nr::WRITEV | nr::WAIT4)
                 && sigst::current_deliverable()
             {
@@ -574,24 +462,14 @@ pub fn dispatch(
     }
 }
 
-/// A call of a family moved to the personality's one body
-/// (`crate::linux_native`, the code the hosted runtime runs), answered by the
-/// current process's instance of it. Out of line: `uname`'s record is on its
-/// frame, not [`dispatch`]'s.
+/// A call moved to the personality's one body (`crate::linux_native`, the code the hosted runtime runs), answered by the current process's instance. Out of line so `uname`'s record sits on this frame, not [`dispatch`]'s.
 #[inline(never)]
 fn one_body(num: u64, a0: u64) -> i64 {
     my_index().and_then(|i| crate::linux_native::call(i, num, a0)).unwrap_or_else(|| unanswered(num))
 }
 
-/// Everything but the identity calls. `#[inline(never)]` is structural: see
-/// [`dispatch`].
-///
-/// So is it on the handlers that hold a buffer of 2 KiB or more (`sys_write`,
-/// `sys_read` and `sys_rwv`: an `IO_MAX` bounce; `sys_getdents64`; the image
-/// half of `execve`, [`exec_image`]): each has this one caller, and inlined
-/// here their buffers were in this frame for every Linux call, 5.2 KiB. The
-/// deepest kernel chain was a `close` that touches none of them: `sys_close`,
-/// a TCP FIN, an ICMPv6 error, the NIC.
+/// Everything but the identity calls. `#[inline(never)]` keeps their locals out of [`dispatch`]'s frame.
+/// The same on handlers that hold 2 KiB or more (`sys_write`, `sys_read`, `sys_rwv`'s `IO_MAX` bounce, `sys_getdents64`, [`exec_image`]). Inlined, those buffers sat in this frame for every Linux call, 5.2 KiB, under a `close` that touches none of them.
 #[inline(never)]
 fn dispatch_slow(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
     match num {
@@ -622,8 +500,7 @@ fn dispatch_slow(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64)
         }
         nr::MMAP => sys_mmap(a0, a1, a2, a3, a4, a5),
         nr::MPROTECT => {
-            // Exactly PROT_READ/PROT_WRITE; PROT_EXEC refused. The native
-            // path is `SYS_INVOKE`/`DOMAIN_MPROTECT`.
+            // Native path is `SYS_INVOKE` / `DOMAIN_MPROTECT`. `PROT_EXEC` is refused.
             reach(k::SYS_INVOKE);
             match lx::mman::mprotect_prot(a2) {
                 Ok(p) => lx::errno_from_native(crate::handlers::sys_mprotect(a0, a1, p.bits()), le::ENOMEM),
@@ -653,9 +530,7 @@ fn dispatch_slow(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64)
             }
             sys_tkill(a0 as i64, a1 as i64, a2)
         }
-        // The head of this thread's robust futex list, walked at its
-        // exit (`scheduler::robust_list_exit`). Linux's only length, else
-        // `-EINVAL`; the address is checked when it is walked.
+        // Head of this thread's robust futex list, walked at exit (`scheduler::robust_list_exit`). Linux's only length, else `-EINVAL`. The address is checked when it is walked.
         nr::SET_ROBUST_LIST => {
             if a1 != lx::robust::HEAD_LEN {
                 return neg(le::EINVAL);
@@ -664,9 +539,7 @@ fn dispatch_slow(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64)
             0
         }
         nr::SCHED_GETAFFINITY => {
-            // `sched_getaffinity(pid, size, mask)`: the thread's CPU set (0 =
-            // the caller), padded to the kernel's mask length like Linux's;
-            // the kernel answers the bytes written (a `long`).
+            // `sched_getaffinity(pid, size, mask)`: the thread's CPU set (`0` is the caller), padded to the kernel's mask length like Linux. The answer is the bytes written (a `long`).
             const WORDS: usize = azos_limits::NR_CPUS.div_ceil(64);
             if (a1 as usize) < WORDS * 8 {
                 return neg(le::EINVAL);
@@ -683,11 +556,10 @@ fn dispatch_slow(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64)
             if put_user_words(a2, &words) { (WORDS * 8) as i64 } else { neg(le::EFAULT) }
         }
         nr::PRCTL => match a0 {
-            // PR_SET_NAME, PR_GET_NAME: the task's name is its image's.
+            // PR_SET_NAME, PR_GET_NAME.
             15 => 0,
             16 => if put_user(a1, &[0u8; 16]) { 0 } else { neg(le::EFAULT) },
-            // PR_SET_CHILD_SUBREAPER, PR_GET_CHILD_SUBREAPER: the
-            // same mark as the native `DOMAIN_SUBREAPER`.
+            // `PR_SET_CHILD_SUBREAPER` / `PR_GET_CHILD_SUBREAPER`: the same mark as the native `DOMAIN_SUBREAPER`.
             36 => {
                 reach(k::SYS_INVOKE);
                 azos_sched::scheduler::task_subreaper(Some(a1 != 0));
@@ -704,10 +576,7 @@ fn dispatch_slow(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64)
     }
 }
 
-/// Calls answered `-ENOSYS`, per Linux number: what a real binary asks for
-/// that the table lacks (the evidence a call is added on). Read with
-/// [`not_answered`]; the console gets a line at the first few calls of a task
-/// and at each doubling of a number's count.
+/// Calls answered `-ENOSYS`, per Linux number: what a real binary asks for that the table lacks. Read with [`not_answered`]. The console gets a line at the first few calls of a task and at each doubling of a number's count.
 static NOT_ANSWERED: lx::tally::Tally = lx::tally::Tally::new();
 /// Translated calls a seccomp profile refused, per native number.
 static SECCOMP_REFUSED: lx::tally::Tally = lx::tally::Tally::new();
@@ -722,8 +591,7 @@ pub fn seccomp_refused(num: u64) -> u32 {
     SECCOMP_REFUSED.count(num)
 }
 
-/// A Linux call the personality does not answer: `-ENOSYS`, reported on the
-/// console the first few times per task, never passed to a native handler.
+/// A Linux call the personality does not answer: `-ENOSYS`, reported on the console the first few times per task, never passed to a native handler.
 fn unanswered(num: u64) -> i64 {
     let n = NOT_ANSWERED.record(num);
     let first = with_me(|p| {
@@ -742,8 +610,6 @@ fn unanswered(num: u64) -> i64 {
     }
     neg(le::ENOSYS)
 }
-
-// ── I/O ─────────────────────────────────────────────────────────────────────
 
 #[inline(never)]
 fn sys_write(fd: u64, buf: u64, count: u64) -> i64 {
@@ -779,9 +645,7 @@ fn sys_read(fd: u64, buf: u64, count: u64) -> i64 {
     };
     let n = count.min(IO_MAX as u64);
     match e.kind {
-        // Console input belongs to `SH.ELF` (one owner);
-        // the shell lends it to its foreground Linux job, which reads it
-        // through the line discipline. Anyone else sees end of file.
+        // Console input belongs to `SH.ELF` (one owner). The shell lends it to its foreground Linux job, which reads it through the line discipline. Anyone else sees end of file.
         Kind::Console => console_read(buf, n),
         Kind::Handle => {
             reach(k::SYS_INVOKE);
@@ -808,8 +672,7 @@ fn sys_read(fd: u64, buf: u64, count: u64) -> i64 {
     }
 }
 
-/// The console's line discipline (one console). `seen` is the console
-/// interrupt count the line was edited under: a `^C` since then drops it.
+/// The console's line discipline (one console). `seen` is the console interrupt count the line was edited under. A `^C` since then drops it.
 struct Console {
     ld: sig::LineDisc,
     seen: u32,
@@ -817,18 +680,14 @@ struct Console {
 
 static CONSOLE: SpinLock<Console> = SpinLock::new(Console { ld: sig::LineDisc::new(), seen: 0 });
 
-/// May the current task read the console? Input is lent to it or to one of
-/// its ancestors (the shell's foreground job and what that job runs).
+/// May the current task read the console? Input is lent to it or to one of its ancestors (the shell's foreground job and what that job runs).
 fn console_lent_to_me() -> bool {
     let lendee = azos_console::uart::CONSOLE_RX.lendee();
     let me = azos_sched::current_task_tid();
     lendee != 0 && (lendee == me || azos_sched::scheduler::task_is_ancestor(lendee, me))
 }
 
-/// `read` on a console descriptor. Without the lend, end of file
-/// (as before). With it: complete lines from the canonical line discipline,
-/// typed bytes echoed; blocks on the RX interrupt (a clock ceiling bounds a
-/// lost wake) and ends with `-EINTR` when a signal is to be delivered.
+/// `read` on a console descriptor. Without the lend, end of file. With it, complete lines from the canonical line discipline, typed bytes echoed. Blocks on the RX interrupt (a clock ceiling bounds a lost wake) and ends with `-EINTR` when a signal is to be delivered.
 fn console_read(buf: u64, n: u64) -> i64 {
     let mut out = [0u8; sig::LINE_MAX];
     let want = (n as usize).min(sig::LINE_MAX);
@@ -839,8 +698,7 @@ fn console_read(buf: u64, n: u64) -> i64 {
     r
 }
 
-/// [`console_read`] into a kernel buffer (at most a line): its count, 0 for
-/// end of file, or a negative errno. `readv`'s source too (K2).
+/// [`console_read`] into a kernel buffer, at most a line: its count, 0 for end of file, or a negative errno. `readv`'s source too.
 fn console_read_k(out: &mut [u8]) -> i64 {
     if out.is_empty() || cfg!(feature = "linux-console-eof-canary") || !console_lent_to_me() {
         return 0;
@@ -850,9 +708,7 @@ fn console_read_k(out: &mut [u8]) -> i64 {
     let me = azos_sched::current_task_tid();
     let want = out.len().min(sig::LINE_MAX);
     loop {
-        // At most 16 input bytes per hold of the lock, their echo (at most
-        // 4 bytes each) kept here and written after the lock is dropped: the
-        // console write may wait for the TX ring, never under this lock.
+        // At most 16 input bytes per hold of the lock. Their echo (at most 4 bytes each) is written after the lock is dropped: the console write may wait for the TX ring, never under this lock.
         let mut echo = [0u8; 64];
         let mut ne = 0usize;
         let mut more = false;
@@ -885,8 +741,7 @@ fn console_read_k(out: &mut [u8]) -> i64 {
                 }
             }
             if raised != 0 {
-                // `^C`/`^\\` read here (the RX interrupt was not the one to
-                // see it): the same signal, to the same tasks.
+                // `^C` / `^\\` read here, because the RX interrupt was not the one to see it. The same signal, to the same tasks.
                 drop(c);
                 console_signal(raised as u32);
                 None
@@ -924,9 +779,7 @@ fn console_read_k(out: &mut [u8]) -> i64 {
     }
 }
 
-/// Signal `s` to the task console input is lent to and its descendants (the
-/// foreground job, as a terminal's process group). From the console's RX
-/// interrupt (`^C`), or from a reader that found the character itself.
+/// Signal `s` to the task console input is lent to, and to its descendants (the foreground job, as a terminal's process group). From the console's RX interrupt (`^C`), or from a reader that found the character itself.
 /// Lock-free: the posts are atomics and TID wakes.
 pub fn console_signal(s: u32) {
     let lendee = azos_console::uart::CONSOLE_RX.lendee();
@@ -962,13 +815,8 @@ impl lx::iov::IovMem for UserIov {
     }
 }
 
-/// `readv`/`writev` (K2): ONE transfer per call, as Linux. `writev` gathers
-/// the segments into one bounce of [`IO_MAX`] bytes and makes one typed
-/// write: one console line under the ring-3 writers' lock, one pipe write
-/// (whole or waiting whole up to `PIPE_BUF`), one file write under the
-/// description's position lock. So no other writer of the same description
-/// lands between two segments. `readv` makes one read and scatters it.
-/// The walk itself, and its checks, are `azos_linux_abi::iov`.
+/// `readv` / `writev`: one transfer per call, as Linux. `writev` gathers into one [`IO_MAX`] bounce and makes one typed write (one console line, one pipe write whole or waiting whole up to `PIPE_BUF`, one file write under the position lock), so no other writer of that description lands between two segments. `readv` makes one read and scatters it.
+/// The walk and its checks are `azos_linux_abi::iov`.
 #[inline(never)]
 fn sys_rwv(fd: u64, iov: u64, cnt: u64, write: bool) -> i64 {
     let e = match fd_get(fd) {
@@ -1021,18 +869,9 @@ fn read_kbuf(e: &FdEnt, b: &mut [u8]) -> i64 {
     }
 }
 
-// ── Pipes ───────────────────────────────────────────────────────────────────
-//
-// A pipe is a `Cap<Shm>` region with a byte ring in it (`azos_bytepipe`),
-// the one a native program makes with `azos_libsys::pipe::create`. The two
-// descriptors `pipe2` returns name the one region (`FdEnt::handle`) and differ
-// in the end (`FdEnt::accmode`). The kernel runs the ring itself
-// (`azos_ipc::kpipe`); who holds which end is the kernel's record per process
-// (`memobj_pipe_drop`, a fork's `memobj_pipe_inherit`), so a peer that dies
-// leaves its ends to the exit.
+// A pipe is a `Cap<Shm>` byte ring (`azos_bytepipe`), the one `azos_libsys::pipe::create` makes. Both `pipe2` descriptors name that region (`FdEnt::handle`) and differ in the end (`FdEnt::accmode`). The kernel runs the ring (`azos_ipc::kpipe`). Who holds which end is the per-process record (`memobj_pipe_drop`, a fork's `memobj_pipe_inherit`), so a dead peer's ends go at exit.
 
-/// The packed region reference the pipe descriptor `e` names in this
-/// process's table, the capability held with `need`.
+/// The packed region reference the pipe descriptor `e` names in this process's table, the capability held with `need`.
 fn pipe_region_with(e: &FdEnt, need: azos_abi::cap::CapPerms) -> Result<u32, i64> {
     let cap: azos_caps::cap::Cap<azos_caps::cap::targets::Shm> =
         azos_caps::cap::Cap::from_raw(CapHandle::from_raw(e.handle));
@@ -1048,17 +887,12 @@ fn pipe_region_with(e: &FdEnt, need: azos_abi::cap::CapPerms) -> Result<u32, i64
     .map_err(|_| neg(le::EBADF))
 }
 
-/// The region a descriptor stands on, for bookkeeping that moves no data
-/// (giving an end up, keeping the region across `execve`): `READ` finds it.
+/// The region a descriptor stands on, for bookkeeping that moves no data (giving an end up, keeping the region across `execve`). `READ` finds it.
 fn pipe_region(e: &FdEnt) -> Result<u32, i64> {
     pipe_region_with(e, azos_abi::cap::CapPerms::READ)
 }
 
-/// The kernel view of the pipe a descriptor names, for a `read` or `write`.
-/// The kernel moves the ring's head, tail and data on the caller's behalf,
-/// which a ring-3 task can only do through a writable mapping, so the
-/// capability needs `READ | WRITE`: a descriptor on a read-only derivation
-/// (a moved handle with its rights lowered) is `EBADF`.
+/// The kernel view of the pipe a descriptor names, for a `read` or `write`. The kernel moves the ring's head, tail and data, which a ring-3 task can only do through a writable mapping, so the capability needs `READ | WRITE`. A read-only derivation (a moved handle with its rights lowered) is `EBADF`.
 fn pipe_open(e: &FdEnt) -> Result<azos_ipc::kpipe::KPipe, i64> {
     let r = pipe_region_with(e, azos_abi::cap::CapPerms::RW)?;
     azos_ipc::kpipe::KPipe::open(r).map_err(|_| neg(le::EBADF))
@@ -1072,8 +906,7 @@ fn pipe_errno(e: azos_bytepipe::PipeError) -> i64 {
     }
 }
 
-/// `read` on the read end `e` into the kernel buffer `b`: the bytes read, 0 at
-/// end of file, or a negative Linux errno.
+/// `read` on the read end `e` into the kernel buffer `b`: the bytes read, 0 at end of file, or a negative Linux errno.
 fn pipe_read(e: &FdEnt, b: &mut [u8]) -> i64 {
     if e.accmode != 0 {
         return neg(le::EBADF);
@@ -1088,9 +921,7 @@ fn pipe_read(e: &FdEnt, b: &mut [u8]) -> i64 {
     }
 }
 
-/// `write` of the kernel bytes `b` to the write end `e`. A write to a pipe
-/// nobody reads raises SIGPIPE (its default ends the writer, 128 + 13) and
-/// still answers `-EPIPE`.
+/// `write` of the kernel bytes `b` to the write end `e`. A write to a pipe nobody reads raises SIGPIPE (its default ends the writer, 128 + 13) and still answers `-EPIPE`.
 fn pipe_write(e: &FdEnt, b: &[u8]) -> i64 {
     if e.accmode != 1 {
         return neg(le::EBADF);
@@ -1110,10 +941,7 @@ fn pipe_write(e: &FdEnt, b: &[u8]) -> i64 {
     r
 }
 
-/// The last descriptor naming end `e.accmode` of its pipe closed: this
-/// process gives the end up (the last holder of an end wakes the peers), and,
-/// when no descriptor names the region any more (`region_gone`), lets go of
-/// the region itself.
+/// The last descriptor naming end `e.accmode` of its pipe closed. This process gives the end up (the last holder of an end wakes the peers) and, when no descriptor names the region any more (`region_gone`), lets go of the region itself.
 fn pipe_release(e: &FdEnt, region_gone: bool) -> i64 {
     let tid = azos_sched::current_proc_tid();
     let r = match pipe_region(e) {
@@ -1147,8 +975,7 @@ fn sys_openat(dirfd: u64, path_ptr: u64, flags: u64) -> i64 {
     let accmode = (flags & lx::oflag::O_ACCMODE) as u8;
     let cloexec = flags & lx::oflag::O_CLOEXEC != 0;
 
-    // A directory is the personality's own descriptor, read later through
-    // `readdir`; a create never names one.
+    // A directory is the personality's own descriptor, read later through `readdir`. A create never names one.
     if !req.native.contains(azos_abi::fs::OpenFlags::CREATE) {
         match is_dir(path) {
             Ok(true) => {
@@ -1168,8 +995,7 @@ fn sys_openat(dirfd: u64, path_ptr: u64, flags: u64) -> i64 {
     reach(k::SYS_INVOKE);
     let h = crate::handlers::file_open_typed_kpath(path, req.native);
     if h < 0 {
-        // A refusal by the capability check (the tree gate) has already been
-        // recorded by it; say so, so the refusal is visible where it happened.
+        // A refusal by the capability check (the tree gate) is already recorded. Say so, so it is visible where it happened.
         if h == azos_abi::error::Status::Denied.to_syscall_ret() {
             let me = azos_sched::current_task_tid();
             let recorded = crate::handlers::take_denial_recorded_for(me);
@@ -1215,13 +1041,8 @@ fn sys_close(fd: u64) -> i64 {
         Ok(e) => e,
         Err(r) => return r,
     };
-    // Mark it closed first, then release the handle if no other descriptor
-    // names it (`dup3` aliases share one handle). A pipe's two descriptors
-    // share one region: its end goes with the last descriptor naming that
-    // end, the region with the last naming either.
-    // The slot's transition is the token: a second thread closing the same
-    // descriptor finds it closed and releases nothing (the handle number may
-    // already name another file).
+    // Mark it closed first, then release the handle if no other descriptor names it (`dup3` aliases share one handle). A pipe's two descriptors share one region: the end goes with the last descriptor of that end, the region with the last of either.
+    // The slot's transition is the token. A second thread closing the same descriptor finds it closed and releases nothing (the handle number may already name another file).
     let (named, end_named) = match with_me(|p| {
         if p.fds[fd as usize].kind == Kind::Closed {
             return None;
@@ -1256,8 +1077,7 @@ fn stat_fd(e: FdEnt) -> Result<lx::Stat, i64> {
     match e.kind {
         Kind::Console => {
             st.mode = lx::mode::S_IFCHR | 0o620;
-            // A tty major (4) in the old encoding: what `isatty` checks
-            // through TCGETS anyway.
+            // A tty major (4) in the old encoding: what `isatty` checks through TCGETS anyway.
             st.rdev = 4 << 8;
         }
         Kind::Pipe => {
@@ -1309,8 +1129,7 @@ fn stat_path(path: &[u8]) -> Result<lx::Stat, i64> {
             }
         }
     };
-    // An inode number the path names stably, so `ls -i` and `find -inum`
-    // see one number per file within a boot.
+    // An inode number the path names stably, so `ls -i` and `find -inum` see one number per file within a boot.
     let ino = path.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
     Ok(lx::Stat::from_native(&s, 1, ino))
 }
@@ -1394,8 +1213,7 @@ fn sys_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
     let Some(d) = with_me(|p| p.dirs[e.dir as usize]) else { return neg(le::EBADF) };
     reach(k::SYS_INVOKE);
     let path = &d.path[..d.len as usize];
-    // The covering tree is asked on every call, as a native listing's
-    // directory is: one revoked since the opendir ends the listing.
+    // The covering tree is asked on every call, as a native listing's directory is. One revoked since the opendir ends the listing.
     let root = match crate::handlers::KpathRoot::covering(path, azos_abi::invoke::NODE_READDIR) {
         Ok(r) => r,
         Err(r) => return lx::errno_from_native(r, le::EIO),
@@ -1408,7 +1226,7 @@ fn sys_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
         let (name, _size, is_dir) = match root.readdir(path, idx) {
             Ok(Some(entry)) => entry,
             Ok(None) => break,
-            // What was encoded is answered; the refusal is the next call's.
+            // What was encoded is answered. The refusal is the next call's.
             Err(_) if used > 0 => break,
             Err(r) => return lx::errno_from_native(r, le::EIO),
         };
@@ -1436,12 +1254,11 @@ fn sys_pipe2(fds_ptr: u64, flags: u64) -> i64 {
     if flags & !(lx::oflag::O_CLOEXEC | lx::oflag::O_NONBLOCK) != 0 {
         return neg(le::EINVAL);
     }
-    // `int fds[2]` is 8 bytes; checked before anything is made.
+    // `int fds[2]` is 8 bytes, checked before anything is made.
     if fds_ptr == 0 || !azos_sched::user_range_prepare_write(fds_ptr as usize, 8) {
         return neg(le::EFAULT);
     }
-    // The region is a memory object (the native `SYS_MO_CREATE`'s authority),
-    // under the same creation gate.
+    // The region is a memory object (the native `SYS_MO_CREATE`'s authority), under the same creation gate.
     reach(k::SYS_MO_CREATE);
     if let Err(e) = crate::families::creation_gate(azos_sched::domain::Create::MemObj(azos_ipc::kpipe::PAGES as u32)) {
         return lx::errno_from_native(e, le::EACCES);
@@ -1465,8 +1282,7 @@ fn sys_pipe2(fds_ptr: u64, flags: u64) -> i64 {
             if put_user(fds_ptr, &o) {
                 0
             } else {
-                // The array was checked writable: only a concurrent unmap gets
-                // here. The pipe goes with its descriptors.
+                // The array was checked writable. Only a concurrent unmap gets here. The pipe goes with its descriptors.
                 let _ = sys_close(a as u64);
                 let _ = sys_close(c as u64);
                 neg(le::EFAULT)
@@ -1493,7 +1309,7 @@ fn sys_dup3(old: u64, new: u64, flags: u64) -> i64 {
         return neg(le::EINVAL);
     }
     if e.kind == Kind::Dir {
-        // One directory cursor per descriptor; sharing it is not modelled.
+        // One directory cursor per descriptor. Sharing it is not modelled.
         return neg(le::EINVAL);
     }
     let ent = FdEnt { cloexec: flags & lx::oflag::O_CLOEXEC != 0, ..e };
@@ -1566,8 +1382,7 @@ fn sys_ioctl(fd: u64, req: u64, arg: u64) -> i64 {
         // The console has no size probe: 24 x 80.
         TIOCGWINSZ => ok(put_user(arg, &lx::winsize_bytes(24, 80))),
         TCGETS => ok(put_user(arg, &lx::termios_bytes())),
-        // Accepted, without effect: the native shell owns the line
-        // discipline.
+        // Accepted, without effect. The native shell owns the line discipline.
         TCSETS | TCSETSW | TCSETSF | TIOCSWINSZ => 0,
         TIOCGPGRP => ok(put_user(arg, &(azos_sched::current_task_tid() as i32).to_le_bytes())),
         TIOCSPGRP => 0,
@@ -1611,13 +1426,8 @@ fn sys_chdir(path_ptr: u64) -> i64 {
     0
 }
 
-// ── Process ─────────────────────────────────────────────────────────────────
-
 fn sys_exit_group(code: u64) -> i64 {
-    // The entry goes first: the native exit closes the task's descriptors and
-    // never returns here. Not while other threads of the process still run
-    // They are being stopped, and an entry whose process is gone is
-    // reclaimed by the next `proc_init` anyway.
+    // The entry goes first: the native exit closes the task's descriptors and never returns here. Not while other threads of the process still run. They are being stopped, and an entry whose process is gone is reclaimed by the next `proc_init` anyway.
     let me = azos_sched::current_proc_tid();
     if azos_sched::group::live_members(me) <= 1 {
         let mut t = TABLE.lock();
@@ -1629,8 +1439,7 @@ fn sys_exit_group(code: u64) -> i64 {
     crate::handlers::sys_exit(code & 0xff)
 }
 
-/// `exit(code)`: ends only the calling thread while its process
-/// has others; the process's last thread ends the process.
+/// `exit(code)`: ends only the calling thread while its process has others. The process's last thread ends the process.
 fn sys_exit_thread(code: u64) -> i64 {
     if azos_sched::group::live_members(azos_sched::current_proc_tid()) > 1 {
         reach(k::SYS_EXIT);
@@ -1639,8 +1448,7 @@ fn sys_exit_thread(code: u64) -> i64 {
     sys_exit_group(code)
 }
 
-// The PI futex word (crates/core/sync/src/pi_futex.rs) is Linux's, bit for
-// bit. Its answers are native statuses, which `futex_answer` translates.
+// The PI futex word (`crates/core/sync/src/pi_futex.rs`) is Linux's, bit for bit. Its answers are native statuses, which `futex_answer` translates.
 const _: () = {
     use azos_sync::pi_futex as pf;
     assert!(pf::FUTEX_TID_MASK == lx::robust::FUTEX_TID_MASK);
@@ -1648,35 +1456,21 @@ const _: () = {
     assert!(pf::FUTEX_WAITERS == lx::robust::FUTEX_WAITERS);
 };
 
-/// What a native futex call answered, as Linux's `futex` answers it: a count
-/// or 0 passes, a status is its errno (`lx::STATUS_ERRNO`).
+/// What a native futex call answered, as Linux's `futex` answers it. A count or 0 passes. A status is its errno (`lx::STATUS_ERRNO`).
 fn futex_answer(r: i64) -> i64 {
     lx::errno_from_native(r, le::EPERM)
 }
 
-/// An absolute futex deadline `ns`, on `CLOCK_REALTIME` if `realtime` and on
-/// the monotonic clock otherwise, as the timer ticks the waits count in. The
-/// real clock is the monotonic one plus the published real offset.
+/// An absolute futex deadline `ns`, on `CLOCK_REALTIME` if `realtime` and on the monotonic clock otherwise, in the timer ticks the waits count. The real clock is the monotonic one plus the published real offset.
 fn abs_deadline_ticks(ns: u64, realtime: bool) -> u64 {
     let mono = if realtime { ns.saturating_sub(azos_mm::vdso::clock_offsets().real) } else { ns };
     azos_abi::time::ns_to_ticks_ceil(mono, azos_time::TIMER_FREQ)
 }
 
-/// `futex(uaddr, op, val, timeout, uaddr2, val3)`:
-/// `FUTEX_WAIT`, `FUTEX_WAKE` and their `_BITSET` forms with the full mask,
-/// `FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE` (Kconfig `FUTEX_REQUEUE`).
-/// With `FUTEX_PRIVATE_FLAG` the key is the process's; without it, a word of
-/// a shm region the caller maps is keyed by the region (Kconfig
-/// `FUTEX_SHARED`, the notify calls' key) and any other word is the
-/// process's, as Linux keys a shared futex on private memory by its mm.
-/// `FUTEX_WAIT`'s timeout is relative, `FUTEX_WAIT_BITSET`'s absolute on
-/// the monotonic clock, or on the real one with `FUTEX_CLOCK_REALTIME`. With
-/// Kconfig `FUTEX_PI`,
-/// `FUTEX_LOCK_PI`, `FUTEX_LOCK_PI2`, `FUTEX_TRYLOCK_PI` and
-/// `FUTEX_UNLOCK_PI` too, through `azos_sync::pi_futex`, keyed as the
-/// plain calls (a shm word without the flag by its region), and (N10d)
-/// `FUTEX_WAIT_REQUEUE_PI` / `FUTEX_CMP_REQUEUE_PI`. Wake-op forms are not
-/// answered.
+/// `futex(uaddr, op, val, timeout, uaddr2, val3)`. Answered: `FUTEX_WAIT`, `FUTEX_WAKE` and their `_BITSET` forms with the full mask, `FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE` (Kconfig `FUTEX_REQUEUE`). Wake-op forms are not.
+/// With `FUTEX_PRIVATE_FLAG` the key is the process's. Without it, a shm word the caller maps is keyed by the region (Kconfig `FUTEX_SHARED`, the notify calls' key) and any other word by the process, as Linux keys a shared futex on private memory by its mm.
+/// `FUTEX_WAIT`'s timeout is relative. `FUTEX_WAIT_BITSET`'s is absolute, on the monotonic clock or on the real one with `FUTEX_CLOCK_REALTIME`.
+/// Kconfig `FUTEX_PI`: `FUTEX_LOCK_PI`, `FUTEX_LOCK_PI2`, `FUTEX_TRYLOCK_PI` and `FUTEX_UNLOCK_PI` through `azos_sync::pi_futex`, keyed as the plain calls (a shm word without the flag by its region), plus `FUTEX_WAIT_REQUEUE_PI` / `FUTEX_CMP_REQUEUE_PI`.
 fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64) -> i64 {
     use lx::futex::*;
     let cmd = op & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
@@ -1740,8 +1534,7 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
             // A requeue is a wake that moves the rest: the wake's authority.
             reach(k::SYS_FUTEX_WAKE);
             let cmp = (cmd == FUTEX_CMP_REQUEUE).then_some(val3 as u32);
-            // FUTEX_REQUEUE compares nothing: its source's key alone, found
-            // here because the lookup waits for the region table.
+            // `FUTEX_REQUEUE` compares nothing: its source's key alone, found here because the lookup waits for the region table.
             let from = match cmp {
                 Some(_) => None,
                 None => match futex_word(uaddr, private) {
@@ -1755,8 +1548,7 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
             };
             let settle = || crate::vdso_notify::futex_settle(uaddr);
             match azos_sched::futex::requeue(&look, &settle, to, nr_wake as u32, nr_requeue as u32, cmp) {
-                // Linux answers woken + requeued for both ops. The wake half
-                // rings the source word's doorbell, as a FUTEX_WAKE does.
+                // Linux answers woken + requeued for both ops. The wake half rings the source word's doorbell, as a `FUTEX_WAKE` does.
                 Ok((woken, moved)) => {
                     if nr_wake > 0 {
                         if let Ok((key, _)) = futex_word(uaddr, private) {
@@ -1768,8 +1560,7 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
                 Err(e) => futex_answer(e),
             }
         }
-        // N10d, Kconfig FUTEX_PI (n: ENOSYS below, as before): the
-        // condition variable half of a PI mutex. `uaddr2` is the PI word.
+        // Kconfig `FUTEX_PI` (off: `-ENOSYS` below). The condition-variable half of a PI mutex. `uaddr2` is the PI word.
         FUTEX_WAIT_REQUEUE_PI | FUTEX_CMP_REQUEUE_PI if azos_sync::pi_futex::ENABLED => {
             if uaddr & 3 != 0 || uaddr2 & 3 != 0 || uaddr == uaddr2 {
                 return neg(le::EINVAL);
@@ -1781,7 +1572,7 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
             let look = || futex_look(uaddr, private);
             let settle = || crate::vdso_notify::futex_settle(uaddr);
             if cmd == FUTEX_WAIT_REQUEUE_PI {
-                // Absolute, on the clock the flag names (as FUTEX_LOCK_PI2's).
+                // Absolute, on the clock the flag names, as `FUTEX_LOCK_PI2`'s.
                 let deadline = if timeout == 0 {
                     None
                 } else {
@@ -1798,7 +1589,7 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
                 }
                 return futex_answer(azos_sched::futex::wait_requeue_pi(&look, &settle, to, val as u32, deadline, &word, azos_sync::pi_futex::Names::LinuxTid));
             }
-            // `val` is nr_wake and must be 1; `timeout` carries nr_requeue.
+            // `val` is nr_wake and must be 1. `timeout` carries nr_requeue.
             let nr_requeue = timeout as u32 as i32;
             if val != 1 || nr_requeue < 0 {
                 return neg(le::EINVAL);
@@ -1806,7 +1597,7 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
             reach(k::SYS_FUTEX_WAKE);
             futex_answer(azos_sched::futex::cmp_requeue_pi(&look, &settle, to, nr_requeue as u32, val3 as u32, &word, azos_sync::pi_futex::Names::LinuxTid))
         }
-        // N10, Kconfig FUTEX_PI: n answers ENOSYS (below) as before.
+        // Kconfig `FUTEX_PI`. Off, the answer is `-ENOSYS` below.
         FUTEX_LOCK_PI | FUTEX_LOCK_PI2 | FUTEX_TRYLOCK_PI | FUTEX_UNLOCK_PI if azos_sync::pi_futex::ENABLED => {
             use azos_sync::pi_futex::PiCmd;
             if uaddr & 3 != 0 {
@@ -1816,8 +1607,7 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
             let pcmd = match cmd {
                 FUTEX_TRYLOCK_PI => PiCmd::TryLock,
                 FUTEX_UNLOCK_PI => PiCmd::Unlock,
-                // Absolute: on CLOCK_REALTIME for FUTEX_LOCK_PI, and for
-                // FUTEX_LOCK_PI2 when the flag says so; else on the monotonic one.
+                // Absolute: `CLOCK_REALTIME` for `FUTEX_LOCK_PI`, and for `FUTEX_LOCK_PI2` when the flag says so. Otherwise the monotonic clock.
                 _ if timeout == 0 => PiCmd::Lock { deadline: None },
                 _ => {
                     let mut b = [0u8; 16];
@@ -1831,24 +1621,19 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
             };
             // The native calls these stand for: a lock waits, an unlock wakes.
             reach(if pcmd_is_unlock { k::SYS_FUTEX_WAKE } else { k::SYS_FUTEX_WAIT });
-            // Without FUTEX_PRIVATE_FLAG a word of a shm region is keyed by
-            // the region (N10b), as N9 keys plain shared futexes.
+            // Without `FUTEX_PRIVATE_FLAG` a shm word is keyed by its region, as a plain shared futex is.
             futex_answer(crate::vdso_notify::futex_pi(uaddr, !private, pcmd, azos_sync::pi_futex::Names::LinuxTid))
         }
         _ => unanswered(nr::FUTEX),
     }
 }
 
-/// The key and value of the word at `uaddr` from one look
-/// (`vdso_notify::futex_look`): without `FUTEX_PRIVATE_FLAG` a word of a shm
-/// region (Kconfig `FUTEX_SHARED`) by its region, any other by the process.
+/// Key and value of the word at `uaddr` from one look (`vdso_notify::futex_look`). Without `FUTEX_PRIVATE_FLAG`, a shm word (Kconfig `FUTEX_SHARED`) is keyed by its region, any other by the process.
 fn futex_look(uaddr: u64, private: bool) -> Option<(azos_sched::futex::Key, u32)> {
     crate::vdso_notify::futex_look(uaddr, !private && azos_sched::futex_table::SHARED)
 }
 
-/// The futex-table key of the word at `uaddr`, and whether it is a word of a
-/// shm region, for the calls that compare nothing at it (a wake, a requeue's
-/// target); a call that compares the word keys it by [`futex_look`].
+/// Futex-table key of the word at `uaddr`, and whether it is a shm word, for calls that compare nothing there (a wake, a requeue's target). A call that compares the word keys it by [`futex_look`].
 fn futex_word(uaddr: u64, private: bool) -> Result<(azos_sched::futex::Key, bool), i64> {
     if uaddr & 3 != 0 {
         return Err(neg(le::EINVAL));
@@ -1863,9 +1648,7 @@ fn futex_word(uaddr: u64, private: bool) -> Result<(azos_sched::futex::Key, bool
     azos_sched::futex::private_key(uaddr).map(|key| (key, false)).ok_or(neg(le::EFAULT))
 }
 
-/// The key and word of the PI word at `uaddr` (requeue-PI's `uaddr2`),
-/// keyed as `FUTEX_LOCK_PI` keys it: a shm word without
-/// `FUTEX_PRIVATE_FLAG` by its region, any other by the caller's process.
+/// Key and word of the PI word at `uaddr` (requeue-PI's `uaddr2`), keyed as `FUTEX_LOCK_PI` keys it: a shm word without `FUTEX_PRIVATE_FLAG` by its region, any other by the caller's process.
 fn pi_word(uaddr: u64, private: bool) -> Result<(azos_sched::futex::Key, LxPiWord), i64> {
     if !private && azos_sched::futex_table::SHARED {
         let tid = azos_sched::current_proc_tid();
@@ -1905,10 +1688,7 @@ impl azos_sched::futex::PiWord for LxPiWord {
     }
 }
 
-/// `wait4(pid, wstatus, options, rusage)`: pid > 0 or -1; `WNOHANG` (1);
-/// `WUNTRACED`/`WCONTINUED` accepted (no task is ever stopped here). Blocks
-/// on a clock deadline, never by counting yields, and ends with `-EINTR` when
-/// the task is asked to stop. `rusage` is zeroed (no accounting is offered).
+/// `wait4(pid, wstatus, options, rusage)`. `pid` > 0 or -1. `WNOHANG` is 1. `WUNTRACED` / `WCONTINUED` are accepted (no task is ever stopped here). Blocks on a clock deadline, never by counting yields, and ends with `-EINTR` when the task is asked to stop. `rusage` is zeroed (no accounting is offered).
 fn sys_wait4(pid: u64, status_ptr: u64, options: u64, rusage: u64) -> i64 {
     const WNOHANG: u64 = 1;
     const KNOWN: u64 = 1 | 2 | 8 | 0x4000_0000 | 0x8000_0000;
@@ -1942,9 +1722,7 @@ fn sys_wait4(pid: u64, status_ptr: u64, options: u64, rusage: u64) -> i64 {
             }
         };
         if got > 0 {
-            // A child a signal ended is reported killed by it
-            // (`WIFSIGNALED`), as Linux does: by the signal recorded at its
-            // end, or by the one its exit note maps to.
+            // A child a signal ended is reported killed by it (`WIFSIGNALED`), as Linux does: the signal recorded at its end, or the one its exit note maps to.
             let killed = if cfg!(feature = "linux-wait-exited-canary") { None } else { sigst::take_killed(got as u32) };
             let st = match killed {
                 Some(sig) => lx::wait_status_signalled(sig),
@@ -1968,15 +1746,12 @@ fn sys_wait4(pid: u64, status_ptr: u64, options: u64, rusage: u64) -> i64 {
     }
 }
 
-// ── Memory ──────────────────────────────────────────────────────────────────
-
 fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
     use lx::mman::*;
     if flags & MAP_ANONYMOUS == 0 {
         return sys_mmap_file(len, prot, flags, fd, off);
     }
-    // Anonymous private memory only: shared anonymous mappings are not
-    // answered, and an executable mapping is refused (W^X).
+    // Anonymous private memory only. Shared anonymous mappings are not answered, and an executable mapping is refused (W^X).
     if flags & MAP_SHARED != 0 || flags & MAP_PRIVATE == 0 {
         return neg(le::ENOSYS);
     }
@@ -1987,16 +1762,12 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
         Err(e) => return e,
     };
     reach(k::SYS_MO_MAP);
-    // The hint and `EXACT` are the kernel's to honour
-    // (`handlers::mmap_place`); the pre-commit bits travel too.
+    // The hint and `EXACT` are the kernel's to honour (`handlers::mmap_place`). The pre-commit bits travel too.
     let r = crate::handlers::sys_mmap(addr, len, prot.bits(), flags.bits(), u64::MAX, 0);
     lx::errno_from_native(r, le::ENOMEM)
 }
 
-/// `mmap` of an open file: the page cache's mapping (`NODE_MMAP`,
-/// `crate::file_map`). Exactly one of `MAP_SHARED` / `MAP_PRIVATE`; the address
-/// hint is not honoured and `MAP_FIXED` / `MAP_FIXED_NOREPLACE` are refused
-/// (the kernel places the mapping), and an executable mapping is refused (W^X).
+/// `mmap` of an open file: the page cache's mapping (`NODE_MMAP`, `crate::file_map`). Exactly one of `MAP_SHARED` / `MAP_PRIVATE`. The address hint is not honoured, and `MAP_FIXED` / `MAP_FIXED_NOREPLACE` are refused (the kernel places the mapping). An executable mapping is refused (W^X).
 fn sys_mmap_file(len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
     use lx::mman::*;
     let (prot, flags) = match file_map_flags(len, prot, flags) {
@@ -2018,17 +1789,13 @@ fn sys_mmap_file(len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
     lx::errno_from_native(r, le::ENOMEM)
 }
 
-// ── Time ────────────────────────────────────────────────────────────────────
-
 fn now_ns() -> u64 {
     azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ)
 }
 
 fn sys_clock_gettime(id: u64, ts: u64) -> i64 {
     use azos_abi::time::{clock_now_with, ClockId};
-    // Every clock a Linux task can name is a native one: the timer plus the
-    // offset the vDSO publishes (REALTIME and TAI read as time since boot
-    // until a time source sets them, as Linux's CLOCK_TAI does).
+    // Every clock a Linux task can name is a native one: the timer plus the offset the vDSO publishes. `REALTIME` and `TAI` read as time since boot until a time source sets them, as Linux's `CLOCK_TAI` does.
     let Some(clock) = ClockId::from_posix(id) else { return neg(le::EINVAL) };
     match clock_now_with(clock, now_ns, azos_mm::vdso::clock_offsets) {
         Ok(ns) if put_user(ts, &lx::timespec_bytes(ns)) => 0,
@@ -2061,26 +1828,10 @@ fn sys_nanosleep(req: u64, rem: u64) -> i64 {
     0
 }
 
-// ── Signals ─────────────────────────────────────────────────────────────────
-//
-// The words (pending, mask, discarded set) live in the scheduler
-// (`azos_sched::scheduler::signal`), lock-free, so a signal can be posted
-// from another task, an exit or the console interrupt. The dispositions live
-// here, and a signal is acted on only by its target, at its own return to
-// user mode ([`on_return_to_user`], called by the trap paths when the
-// scheduler's one-load check says there is work).
-//
-// Authority (who may signal whom): the ancestry rule `SYS_STOP` had before it
-// took a Domain handle, kept here as the personality's own, POSIX-shaped one. A task
-// signals itself freely; another task only if it is that task's ANCESTOR
-// (`stop_policy::is_ancestor`, at most 8 steps), and only if its row's
-// profile lists `SYS_STOP` (the native number `kill` reaches). Anything
-// else, absent included, is `-ESRCH`, so a task cannot probe TIDs. No
-// capability widens this today. A native target has no handlers (the native
-// ABI is signal-free): it gets the native stop `lx::stop` maps the signal to.
+// Pending, mask and the discarded set live in `azos_sched::scheduler::signal`, lock-free, so a post can come from another task, an exit or the console interrupt. Dispositions live here. A signal is acted on only by its target, at its own return to user mode ([`on_return_to_user`], when the scheduler's one-load check says there is work).
+// A task signals itself freely. Another task only if this one is its ancestor (`stop_policy::is_ancestor`, at most 8 steps) and its row's profile lists `SYS_STOP` (the native number `kill` reaches). Anything else, absent included, is `-ESRCH`, so a task cannot probe TIDs. No capability widens this. A native target has no handlers (the native ABI is signal-free) and gets the native stop `lx::stop` maps the signal to.
 
-/// The signals a disposition table discards on arrival: `SIG_IGN`, and
-/// `SIG_DFL` where the default is not to end the task.
+/// Signals a disposition table discards on arrival: `SIG_IGN`, and `SIG_DFL` where the default is not to end the task.
 fn ignored_of(act: &[lx::KSigaction; NSIG]) -> u64 {
     let mut m = 0u64;
     for (i, a) in act.iter().enumerate() {
@@ -2138,9 +1889,7 @@ fn sys_rt_sigprocmask(how: u64, set: u64, oset: u64, setsize: u64) -> i64 {
         return neg(le::EINVAL);
     }
     let new = if set != 0 {
-        // One read of the word, in one access section (uaccess-pin: the
-        // former direct pointer to the frame outlived the walk that found
-        // it, and a sibling's `munmap` could free the frame under it).
+        // One read of the word, in one access section. A pointer to the frame must not outlive the walk that found it: a sibling's `munmap` can free the frame under it.
         match get_u64(set) {
             Some(v) => Some(v),
             None => return neg(le::EFAULT),
@@ -2177,9 +1926,7 @@ fn sys_rt_sigpending(set: u64, size: u64) -> i64 {
     if put_user(set, &(sigst::current_pending() & blocked).to_le_bytes()) { 0 } else { neg(le::EFAULT) }
 }
 
-/// `rt_sigsuspend(mask, size)`: wait under `mask` until a signal is
-/// delivered; always `-EINTR`, never restarted. The caller's own mask is
-/// what the handler's frame saves, so it comes back when the handler returns.
+/// `rt_sigsuspend(mask, size)`: wait under `mask` until a signal is delivered. Always `-EINTR`, never restarted. The caller's own mask is what the handler's frame saves, so it comes back when the handler returns.
 fn sys_rt_sigsuspend(mask_ptr: u64, size: u64) -> i64 {
     if size != 8 {
         return neg(le::EINVAL);
@@ -2190,15 +1937,13 @@ fn sys_rt_sigsuspend(mask_ptr: u64, size: u64) -> i64 {
     sigst::set_current_suspend_saved(old);
     sigst::set_current_blocked(mask);
     while !crate::ushell::stop_requested() {
-        // A clock ceiling bounds a lost wake; a post wakes the wait at once.
+        // A clock ceiling bounds a lost wake. A post wakes the wait at once.
         crate::ushell::park_until(azos_time::now().saturating_add(crate::ushell::ms_ticks(100)));
     }
     neg(le::EINTR)
 }
 
-/// `sigaltstack(ss, old_ss)`: no alternate stack is offered. The old one
-/// reads back as disabled; asking to disable it is accepted, installing
-/// one is `-EINVAL`.
+/// `sigaltstack(ss, old_ss)`: no alternate stack is offered. The old one reads back as disabled. Asking to disable it is accepted. Installing one is `-EINVAL`.
 fn sys_sigaltstack(ss: u64, old_ss: u64) -> i64 {
     if old_ss != 0 {
         let mut b = [0u8; 24];
@@ -2219,17 +1964,14 @@ fn sys_sigaltstack(ss: u64, old_ss: u64) -> i64 {
     0
 }
 
-/// May the current process (`me`, its thread `me_thread`) signal process
-/// `p`? Itself, or a descendant (the stop policy's ancestry, at most 8 steps;
-/// a child forked by any of its threads is its child).
+/// May the current process (`me`, its thread `me_thread`) signal process `p`? Itself, or a descendant (the stop policy's ancestry, at most 8 steps). A child forked by any of its threads is its child.
 fn may_signal(me: u32, me_thread: u32, p: u32) -> bool {
     p == me
         || azos_sched::scheduler::task_is_ancestor(me, p)
         || azos_sched::scheduler::task_is_ancestor(me_thread, p)
 }
 
-/// Post `s` to process `p` (thread `thread`: to exactly that thread) on
-/// behalf of process `me`; a native target gets its stop request instead.
+/// Post `s` to process `p` (thread `thread`: to exactly that thread) on behalf of process `me`. A native target gets its stop request instead.
 fn signal_one(me: u32, p: u32, thread: Option<u32>, s: u64) -> bool {
     let r = match thread {
         // Gate canary only: a thread-directed signal is taken as the process's.
@@ -2238,8 +1980,7 @@ fn signal_one(me: u32, p: u32, thread: Option<u32>, s: u64) -> bool {
         None => sigst::post(p, s as u32, me),
     };
     if r == sigst::Posted::NotLinux {
-        // A native task: the stop its ABI has, by the one table (forced for
-        // `SIGKILL`, the signal in the reason's tag).
+        // A native task: the stop its ABI has, by the one table. Forced for `SIGKILL`, the signal in the reason's tag.
         let force = lx::stop::how_of(s) == azos_abi::ushell::KILL_FORCE;
         let _ = azos_sched::scheduler::task_stop(thread.unwrap_or(p), force, lx::stop::reason_of(s));
     }
@@ -2249,10 +1990,7 @@ fn signal_one(me: u32, p: u32, thread: Option<u32>, s: u64) -> bool {
     r == sigst::Posted::Overflow
 }
 
-/// `tkill(tid, sig)` / `tgkill(tgid, tid, sig)` (`tgid` 0: not checked):
-/// thread `tid`, which must be a thread of the caller's process or of a
-/// descendant process (`tgkill` also: of process `tgid`). It takes the signal
-/// itself: if it blocks it, it stays pending on that thread.
+/// `tkill(tid, sig)` / `tgkill(tgid, tid, sig)` (`tgid` 0: not checked). Thread `tid` must be a thread of the caller's process or of a descendant (`tgkill` also: of process `tgid`). It takes the signal itself. If it blocks it, the signal stays pending on that thread.
 fn sys_tkill(tgid: i64, tid: i64, s: u64) -> i64 {
     if s > lx::sig::NSIG_MAX || tid <= 0 || tgid < 0 {
         return neg(le::EINVAL);
@@ -2276,10 +2014,7 @@ fn sys_tkill(tgid: i64, tid: i64, s: u64) -> i64 {
     0
 }
 
-/// `kill(pid, sig)`: a process (any of its threads that does not block the
-/// signal takes it). `pid > 0` one process; `0` the caller's process and its
-/// descendants; `-1` its descendants; `< -1` process `-pid` and its
-/// descendants (the nearest thing to a process group here: there are none).
+/// `kill(pid, sig)`: a process. Any of its threads that does not block the signal takes it. `pid > 0` is one process, `0` the caller's process and its descendants, `-1` its descendants, `< -1` process `-pid` and its descendants (the nearest thing to a process group here: there are none).
 /// `sig == 0` only checks.
 fn sys_kill(pid: i64, s: u64) -> i64 {
     if s > lx::sig::NSIG_MAX {
@@ -2353,8 +2088,7 @@ fn sys_kill(pid: i64, s: u64) -> i64 {
     }
 }
 
-/// The frame being built or read back, as words. One at a time: a frame is
-/// built or read at a return to user mode, short and free of waits.
+/// The frame being built or read back, as words, one at a time. A frame is built or read at a return to user mode, short and free of waits.
 static FRAME_BUF: SpinLock<[u64; sig::FRAME_WORDS_MAX]> = SpinLock::new([0; sig::FRAME_WORDS_MAX]);
 
 fn put_user_words(ptr: u64, w: &[u64]) -> bool {
@@ -2365,18 +2099,13 @@ fn get_user_words(ptr: u64, w: &mut [u64]) -> bool {
     ptr != 0 && azos_sched::UserSlice::<u64>::new(ptr, w.len()).read_into(w).is_ok()
 }
 
-/// End the current task's PROCESS as signal `s`'s default action does: the
-/// whole thread group goes (`exit_group`: the exit path stops every other
-/// member), with the note of a stop it was asked for (`lx::stop`'s reason for
-/// `s`), and a Linux parent's `wait4` sees the child killed by `s`. At a
-/// return to user mode (a safe point: no lock is held).
+/// End the current task's process as signal `s`'s default does. The whole thread group goes (`exit_group` stops every other member), with the note of a stop it was asked for (`lx::stop`'s reason for `s`), and a Linux parent's `wait4` sees the child killed by `s`. At a return to user mode, a safe point where no lock is held.
 fn die_by_signal(s: u32) -> ! {
     let me = azos_sched::current_task_tid();
     let proc_id = azos_sched::current_proc_tid();
     azos_ipc::trace::trace_event(azos_ipc::trace::TRACE_SIGNAL, me, s, 0, 2);
     azos_records::kprintln!("[SIGNAL] tid={} ended by signal {}", me, s);
-    // The entry is the process's: dropped by its last thread only, as
-    // `exit_group` drops it.
+    // The entry is the process's, dropped by its last thread only, as `exit_group` drops it.
     if azos_sched::group::live_members(proc_id) <= 1 {
         let mut t = TABLE.lock();
         if let Some(p) = t.iter_mut().find(|p| p.tid == proc_id && proc_id != 0) {
@@ -2388,26 +2117,14 @@ fn die_by_signal(s: u32) -> ! {
     azos_sched::task_exit_with_code(note.code())
 }
 
-/// `rt_sigreturn()`: the frame at the user stack pointer (where the handler
-/// was entered with it, its own frame popped) is read back and applied at
-/// this call's return to user mode ([`on_return_to_user`]), where the
-/// registers are; a frame that cannot be read ends the task as `SIGSEGV`
-/// would.
+/// `rt_sigreturn()`: the frame at the user stack pointer (where the handler was entered, its own frame popped) is read back and applied at this call's return to user mode ([`on_return_to_user`]), where the registers are. A frame that cannot be read ends the task as `SIGSEGV` would.
 fn sys_rt_sigreturn(user_sp: u64) -> i64 {
     sigst::set_current_restore(user_sp);
     0
 }
 
-/// The current task returns to user mode with signal work counted
-/// (the scheduler's one-load check). `ctx` is its user context as the trap
-/// path holds it; `from_syscall` says it returns from a call (`a0`/`x0` is
-/// that call's result). Applies a pending `rt_sigreturn`, then delivers the
-/// first pending signal its mask lets through: discards it, ends the task,
-/// or builds its handler's frame on the user stack and points `ctx` at the
-/// handler. Returns whether `ctx` changed (the caller writes it back).
-///
-/// The caller supplies the FP file: `fp_save` reads the live one for a frame,
-/// `fp_load` installs one a sigreturn read back.
+/// The current task returns to user mode with signal work counted (the scheduler's one-load check). `ctx` is its user context as the trap path holds it. `from_syscall` says it returns from a call (`a0`/`x0` is that call's result). Applies a pending `rt_sigreturn`, then delivers the first pending signal its mask lets through: discards it, ends the task, or builds the handler's frame on the user stack and points `ctx` at the handler. Returns whether `ctx` changed (the caller writes it back).
+/// The caller supplies the FP file: `fp_save` reads the live one for a frame, `fp_load` installs one a sigreturn read back.
 pub fn on_return_to_user(
     ctx: &mut sig::Context,
     from_syscall: bool,
@@ -2444,26 +2161,20 @@ pub fn on_return_to_user(
         *ctx = r;
         sigst::set_current_blocked(mask);
         changed = true;
-        // The interrupted call's result is the restored a0; nothing to
-        // restart.
+        // The interrupted call's result is the restored `a0`. Nothing to restart.
         restart = None;
     }
     if cfg!(feature = "linux-signal-canary") {
         // Gate canary only: nothing is ever delivered.
         return changed;
     }
-    // A task a forced stop is ending (`SIGKILL`, an `exit_group` or
-    // exec of a sibling) runs no handler, as Linux's `fatal_signal_pending`:
-    // its signals stay pending, so a process-directed one goes back to the
-    // process at its exit (`signal_state::detach`) instead of being taken
-    // into a frame whose handler is cut off by the stop.
+    // A task a forced stop is ending (`SIGKILL`, an `exit_group`, or a sibling's exec) runs no handler, as Linux's `fatal_signal_pending`. Its signals stay pending, so a process-directed one goes back to the process at its exit (`signal_state::detach`) instead of a frame the stop cuts off.
     if azos_sched::scheduler::current_forced_exit().is_some() {
         return changed;
     }
     let me = azos_sched::current_task_tid();
     while let Some((s, sender)) = sigst::take_current() {
-        // The action and, for a handler, the mask its frame saves
-        // (`rt_sigsuspend`'s caller's own), in one look at the table.
+        // The action and, for a handler, the mask its frame saves (`rt_sigsuspend`'s caller's own), in one look at the table.
         let act = with_me(|p| p.act[s as usize - 1]).unwrap_or(KSA_DFL);
         let suspended = if act.handler > lx::sig::SIG_IGN { sigst::take_current_suspend_saved() } else { None };
         match act.handler {
@@ -2479,8 +2190,7 @@ pub fn on_return_to_user(
                 }
             },
             handler => {
-                // The interrupted call: run again with `SA_RESTART`, else
-                // `-EINTR`.
+                // The interrupted call: run again with `SA_RESTART`, else `-EINTR`.
                 if let Some(arg) = restart.take() {
                     if ctx.gpr[a0] as i64 == -le::EINTR && act.flags & sig::sa::RESTART != 0 {
                         ctx.gpr[a0] = arg;
@@ -2517,7 +2227,7 @@ pub fn on_return_to_user(
                     // The frame record {fp, lr} after the ucontext.
                     || put_user_words(base + 8 * sig::a64_frame_record_word() as u64, &[ctx.gpr[29], ctx.gpr[30]]));
                 if !ok {
-                    // The stack cannot take the frame: SIGSEGV's default.
+                    // The stack cannot take the frame: `SIGSEGV`'s default.
                     die_by_signal(11);
                 }
                 ctx.pc = handler;
@@ -2563,19 +2273,9 @@ pub fn on_return_to_user(
     changed
 }
 
-// ── Stage 3: clone (fork shape) and execve ──────────────────────────────────
-
-/// `clone(flags, newsp, ptid, tls, ctid)` in the shape `fork` and `vfork`
-/// take: an exit signal in the low byte, optionally `CLONE_VM | CLONE_VFORK`
-/// with no new stack (served as a fork: the child gets a copy-on-write copy,
-/// which a vfork child may not tell apart); or a thread (
-/// [`clone_thread`]). `posix_spawn`'s shared-memory child (`CLONE_VM |
-/// CLONE_VFORK` with a stack) is not answered.
-///
-/// The child is reseeded from the parent's row, never from the parent's
-/// table: it holds what the row declares and the
-/// descriptors it inherits, nothing the parent acquired otherwise.
-#[allow(clippy::too_many_arguments)]
+/// `clone(flags, newsp, ptid, tls, ctid)` in the `fork` and `vfork` shapes: an exit signal in the low byte, optionally `CLONE_VM | CLONE_VFORK` with no new stack (served as a fork, a copy-on-write copy a vfork child cannot tell apart), or a thread ([`clone_thread`]). `posix_spawn`'s `CLONE_VM | CLONE_VFORK` child with a stack is not answered.
+/// The child is reseeded from the parent's row, never from the parent's table. It holds what the row declares and the descriptors it inherits, nothing the parent acquired otherwise.
+#[allow(clippy::too_many_arguments, reason = "one parameter per syscall register")]
 fn sys_clone(
     flags: u64, newsp: u64, ptid: u64, tls: u64, ctid: u64,
     sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs,
@@ -2594,8 +2294,7 @@ fn sys_clone(
         return unanswered(nr::CLONE);
     }
     reach(k::SYS_FOREIGN_FORK);
-    // A fork from a thread is the process's; its descriptors are
-    // the process's to duplicate.
+    // A fork from a thread is the process's. Its descriptors are the process's to duplicate.
     let _mm = azos_sched::group::mm_lock();
     let parent = azos_sched::current_proc_tid();
     let r = azos_sched::process::sys_fork_impl_hooked(sepc, user_sp, regs, &mut |child| {
@@ -2604,14 +2303,9 @@ fn sys_clone(
     if r < 0 { neg(le::EAGAIN) } else { r }
 }
 
-/// A thread of the caller's process: it resumes after the `clone`
-/// with a 0 return on stack `newsp`, its thread pointer `tls`
-/// (`CLONE_SETTLS`), its TID stored at `ptid` (`CLONE_PARENT_SETTID`) and at
-/// `ctid` (`CLONE_CHILD_SETTID`) before it runs, and `ctid` cleared and woken
-/// at its exit (`CLONE_CHILD_CLEARTID`). It shares the personality entry
-/// (descriptors, working directory, signal state) with every thread of the
-/// process.
-#[allow(clippy::too_many_arguments)]
+/// A thread of the caller's process. It resumes after the `clone` with a 0 return on stack `newsp`, thread pointer `tls` (`CLONE_SETTLS`), its TID stored at `ptid` (`CLONE_PARENT_SETTID`) and at `ctid` (`CLONE_CHILD_SETTID`) before it runs, and `ctid` cleared and woken at its exit (`CLONE_CHILD_CLEARTID`).
+/// It shares the personality entry (descriptors, working directory, signal state) with every thread of the process.
+#[allow(clippy::too_many_arguments, reason = "one parameter per syscall register")]
 fn clone_thread(
     flags: u64, newsp: u64, ptid: u64, tls: u64, ctid: u64,
     sepc: u64, regs: &azos_sched::UserRegs,
@@ -2627,8 +2321,7 @@ fn clone_thread(
         azos_sched::process::resume_pc_after(sepc), newsp, tls, clear, regs, None,
         &mut |child| {
             let id = (child as i32).to_le_bytes();
-            // Its signal words: the creating thread's mask, the process's
-            // dispositions, nothing pending (Linux's thread clone).
+            // Its signal words: the creating thread's mask, the process's dispositions, nothing pending (Linux's thread clone).
             let ign = with_me(|p| ignored_of(&p.act)).unwrap_or(0);
             sigst::attach(child, sigst::current_blocked().unwrap_or(0), ign);
             (flags & CLONE_PARENT_SETTID == 0 || ptid == 0 || put_user(ptid, &id))
@@ -2638,22 +2331,13 @@ fn clone_thread(
     if r < 0 { neg(le::EAGAIN) } else { r }
 }
 
-/// The parent's descriptors as the child sees them, its row's capabilities,
-/// and a copy of the parent's personality state. In the parent's context,
-/// before the child can run.
-///
-/// Only the descriptor slots (192 B), the row and the image
-/// path are read onto the stack. The rest of the parent's entry — 64 signal
-/// actions (2 KiB), the open directories, the working directory — is copied
-/// entry to entry under `TABLE` at the end. The old body took the whole
-/// entry by value as a tuple and then destructured it, which made this
-/// closure the largest frame in the fleet image (5776 B).
+/// The parent's descriptors as the child sees them, its row's capabilities, and a copy of the parent's personality state. In the parent's context, before the child can run.
+/// Only the descriptor slots (192 B), the row and the image path are read onto the stack. The rest of the parent's entry, 64 signal actions (2 KiB), the open directories and the working directory, is copied entry to entry under `TABLE`. Taking the whole entry by value made this closure the largest frame in the fleet image (5776 B).
 fn fork_child_setup(parent: u32, child: u32) -> bool {
     let Some((fds, row, row_len, exe, exe_len)) = with_me(|p| (p.fds, p.row, p.row_len, p.exe, p.exe_len)) else {
         return false;
     };
-    // The child inherits the mask and the dispositions, never a pending
-    // signal (Linux's fork).
+    // The child inherits the mask and the dispositions, never a pending signal (Linux's fork).
     let mask = sigst::current_blocked().unwrap_or(0);
     let Ok(row_str) = core::str::from_utf8(&row[..row_len as usize]) else { return false };
     if !proc_init(child, row_str, &exe[..exe_len as usize]) {
@@ -2670,8 +2354,7 @@ fn fork_child_setup(parent: u32, child: u32) -> bool {
             child, azos_abi::cap::CapKind::Node, azos_abi::cap::CapPerms::RW, "/fat",
         );
     }
-    // Each distinct handle once; aliases (`dup3`) keep sharing it. Outside
-    // `TABLE`: `dup_handle_into` takes the capability and file locks.
+    // Each distinct handle once. Aliases (`dup3`) keep sharing it. Outside `TABLE`: `dup_handle_into` takes the capability and file locks.
     let mut map = [(0u32, 0u32); FDS];
     let mut nmap = 0usize;
     let mut child_fds = fds;
@@ -2718,26 +2401,19 @@ fn fork_child_setup(parent: u32, child: u32) -> bool {
     true
 }
 
-/// Give `child` its own handle on what `parent`'s `handle` names: a handle on
-/// the same pipe region (the child holds the ends the parent does, counted
-/// now), or a duplicate descriptor of the same file. The duplicate shares the parent's
-/// open file description, so the two share one offset as on Linux; each
-/// descriptor keeps its own owner (`set_owner`). `None` if it cannot.
+/// Give `child` its own handle on what `parent`'s `handle` names: the same pipe region (the child holds the ends the parent does, counted now), or a duplicate descriptor of the same file. The duplicate shares the parent's open file description, so the two share one offset as on Linux. Each descriptor keeps its own owner (`set_owner`). `None` if it cannot.
 fn dup_handle_into(parent: u32, child: u32, handle: u32) -> Option<u32> {
-    // A void source (expired, or derived from a revoked capability not yet
-    // swept) is not duplicated.
+    // A void source (expired, or derived from a revoked capability not yet swept) is not duplicated.
     let h = CapHandle::from_raw(handle);
     let (kind, res) = azos_caps::cap_store::with_table(parent, |t| {
         if t.is_void(h) { None } else { t.peek_raw(h).map(|(k, _, r)| (k, r)) }
     })
     .flatten()?;
-    // The child's capability is a copy that keeps the original's place in the
-    // warrant tree (`grant_like`): forking neither sheds a revoke nor a deadline.
+    // The child's capability is a copy that keeps the original's place in the warrant tree (`grant_like`). Forking sheds neither a revoke nor a deadline.
     match kind {
         ty::SHM => {
             use azos_ipc::memobj::{memobj_acquire_ref, memobj_pipe_drop_all_ref, memobj_pipe_inherit, memobj_release_ref};
-            // The child's own reference and the ends the parent holds, counted
-            // in the same step (`azos_bytepipe`).
+            // The child's own reference and the ends the parent holds, counted in the same step (`azos_bytepipe`).
             memobj_acquire_ref(child, res).ok()?;
             if memobj_pipe_inherit(parent, child, res).is_err() {
                 let _ = memobj_release_ref(child, res);
@@ -2772,8 +2448,7 @@ fn dup_handle_into(parent: u32, child: u32, handle: u32) -> Option<u32> {
 /// Most argv and environment bytes an `execve` passes on.
 const EXEC_STRINGS_MAX: usize = 2048;
 
-/// Copy a NULL-terminated array of user string pointers into `out` as
-/// NUL-terminated strings; `(bytes, count)`.
+/// Copy a NULL-terminated array of user string pointers into `out` as NUL-terminated strings. Returns `(bytes, count)`.
 fn user_strv(ptr: u64, out: &mut [u8]) -> Result<(usize, usize), i64> {
     let mut used = 0usize;
     let mut n = 0usize;
@@ -2803,22 +2478,10 @@ fn user_strv(ptr: u64, out: &mut [u8]) -> Result<(usize, usize), i64> {
     }
 }
 
-/// `execve(path, argv, envp)`: replace the image with a Linux image (its
-/// digest bound to a row's profile), keeping the descriptors that are not
-/// close-on-exec, the working directory, the mask and the ignored signals,
-/// as Linux does.
-///
-/// The image may be another Linux row's. It then runs with THAT
-/// row's authority, never the caller's: the caller must hold a launch grant
-/// (`Cap<Launch>` `EXEC`) for it, as `SYS_SPAWN_EX` requires, and the new
-/// image's capability table is the target row's seed plus only the handles
-/// its inherited descriptors stand on; its filter is the target row's
-/// profile. Refused without the grant (recorded, `-EACCES`); entered, it is
-/// said on the console.
+/// `execve(path, argv, envp)`: replace the image with a Linux image (its digest bound to a row's profile), keeping the descriptors that are not close-on-exec, the working directory, the mask and the ignored signals, as Linux does.
+/// The image may be another Linux row's. It then runs with that row's authority, never the caller's: the caller must hold a launch grant (`Cap<Launch>` `EXEC`) for it, as `SYS_SPAWN_EX` requires. The new capability table is the target row's seed plus only the handles its inherited descriptors stand on, and its filter is the target row's profile. Refused without the grant (recorded, `-EACCES`). Entered, it is said on the console.
 fn sys_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i64 {
-    // The descriptors close from this frame, after the image's buffers are
-    // gone: closing a socket sends (a TCP FIN, the NIC), the deepest chain a
-    // Linux call has, and it does not need 3 KiB of path and strings under it.
+    // Descriptors close from this frame, after the image's buffers are gone. Closing a socket sends (a TCP FIN, the NIC), the deepest chain a Linux call has, and it does not need 3 KiB of path and strings under it.
     let closing = match exec_image(path_ptr, argv_ptr, envp_ptr) {
         Ok(c) => c,
         Err(e) => return e,
@@ -2829,9 +2492,7 @@ fn sys_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i64 {
     0
 }
 
-/// [`sys_execve`] up to the descriptors: the new image entered, its path,
-/// actions and mask set; the close-on-exec descriptors to close (`usize::MAX`
-/// in the slots that stay), or the errno.
+/// [`sys_execve`] up to the descriptors: the new image entered, its path, actions and mask set. Returns the close-on-exec descriptors to close (`usize::MAX` in the slots that stay), or the errno.
 #[inline(never)]
 fn exec_image(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Result<[usize; FDS], i64> {
     let mut raw = [0u8; PATH_MAX];
@@ -2856,7 +2517,6 @@ fn exec_image(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Result<[usize; FDS
     let Some(ops) = file_ops() else { return Err(neg(le::EIO)) };
     let Some((row, row_len)) = with_me(|p| (p.row, p.row_len)) else { return Err(neg(le::EFAULT)) };
     reach(k::SYS_INVOKE);
-    let random = random16();
     let Some(mut buf) = crate::handlers::exec_bounce() else { return Err(neg(le::ENOMEM)) };
     let img = match crate::spawn::read_image(ops, &path[..plen], &mut buf[..]) {
         Ok(i) => i,
@@ -2880,13 +2540,11 @@ fn exec_image(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Result<[usize; FDS
         return Err(neg(le::EACCES));
     }
     let verdict = if cross {
-        // The Linux ABI names no grant: the personality names the one the task
-        // holds on the image, and the exec takes the native decision on it.
+        // The Linux ABI names no grant. The personality names the one the task holds on the image, and the exec takes the native decision on it.
         let grant = crate::exec_grant::held_grant(me, profile.image, &img.digest);
         crate::exec_grant::decide(me, crate::exec_grant::Site::Execve, grant, profile.image, &img.digest).map(|_| ())
     } else {
-        // An exec into the caller's own image needs no grant, and still not a
-        // program of a package below its security floor.
+        // An exec into the caller's own image needs no grant, and still not a program of a package below its security floor.
         crate::exec_grant::floor_check(me, crate::exec_grant::Site::Execve, &img.digest).map(|()| {
             crate::exec_grant::record(me, crate::exec_grant::Site::Execve, crate::exec_grant::Basis::OwnRow, &img.digest);
         })
@@ -2912,6 +2570,7 @@ fn exec_image(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Result<[usize; FDS
         return Err(neg(le::EACCES));
     }
     let (argv, env) = strs[..al + el].split_at(al);
+    let random = random16().ok_or(neg(le::EAGAIN))?;
     let prepared = crate::spawn::with_elf(ops, &img, &path[..plen], &mut buf[..], &mut |elf| {
         azos_sched::process::exec_prepare_image(elf, mem, &mut |user_pt, aux| {
             azos_sched::spawn::write_linux_stack_into(
@@ -2921,10 +2580,7 @@ fn exec_image(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Result<[usize; FDS
     });
     drop(buf);
     let Some(prepared) = prepared else { return Err(neg(le::ENOMEM)) };
-    // Every check has passed and the new image is built;
-    // only now do the other threads end (`handlers::exec_end_other_threads`:
-    // a refused execve leaves them running; before, they ran on across it).
-    // A thread that was not the leader holds the process's TID after it.
+    // Every check has passed and the new image is built. Only now do the other threads end (`handlers::exec_end_other_threads`): a refused execve leaves them running. A thread that was not the leader holds the process's TID after it.
     if crate::handlers::exec_end_other_threads().is_err() {
         azos_sched::process::exec_abort(prepared);
         return Err(neg(le::EINTR));
@@ -2937,11 +2593,9 @@ fn exec_image(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Result<[usize; FDS
     if cross {
         enter_row(me, profile, own);
     }
-    // The new image starts without FP state (riscv64; aarch64 resets it on
-    // the exec hand-off).
+    // The new image starts without FP state (riscv64; aarch64 resets it on the exec hand-off).
     azos_sched::fp::exec_reset();
-    // The new image: close-on-exec descriptors closed, caught signals back to
-    // their default (ignored ones stay ignored).
+    // The new image: close-on-exec descriptors closed, caught signals back to their default. Ignored ones stay ignored.
     let mut closing = [usize::MAX; FDS];
     with_me(|p| {
         if plen <= EXE_MAX {
@@ -2963,12 +2617,7 @@ fn exec_image(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Result<[usize; FDS
     Ok(closing)
 }
 
-/// The current task (`me`, a Linux task that has just exec'd an
-/// image of row `profile.image`) takes that row's authority instead of its
-/// own row's (`own`): every capability goes but the pipe regions and open files
-/// its inherited descriptors stand on, the row's grants are seeded, its
-/// profile becomes the task's filter, and the row is what a fork reseeds
-/// from and what `execve` is measured against from now on.
+/// The current task (`me`, a Linux task that has just exec'd an image of row `profile.image`) takes that row's authority instead of its own (`own`). Every capability goes but the pipe regions and open files its inherited descriptors stand on. The row's grants are seeded, its profile becomes the task's filter, and the row is what a fork reseeds from and what `execve` is measured against from now on.
 fn enter_row(me: u32, profile: &'static azos_caps::seccomp::ImageProfile, own: &str) {
     // The regions its pipe descriptors stand on.
     let fds = with_me(|p| p.fds).unwrap_or([FD_CLOSED; FDS]);
@@ -2980,9 +2629,7 @@ fn enter_row(me: u32, profile: &'static azos_caps::seccomp::ImageProfile, own: &
             npipes += 1;
         }
     }
-    // What the old row bound goes with its capabilities: its interrupt lines
-    // (a message-signalled vector is kept for its slot) and the memory its
-    // devices reach.
+    // What the old row bound goes with its capabilities: its interrupt lines (a message-signalled vector is kept for its slot) and the memory its devices reach.
     azos_ipc::irq_bind::irq_release_for_new_row(&azos_irq::CHIP, me);
     azos_ipc::dma_bind::release_all(me);
     let dropped = azos_caps::cap_store::with_table(me, |t| {

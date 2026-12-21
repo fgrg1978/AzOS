@@ -24,7 +24,10 @@ const RST: u8 = 0x04;
 const PROTO_TCP: u8 = ip::IP_PROTO_TCP;
 const PROTO_UDP: u8 = ip::IP_PROTO_UDP;
 
-struct Session(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+struct Session(
+    #[expect(dead_code, reason = "the guard holds the fixture lock through teardown")]
+    std::sync::MutexGuard<'static, ()>,
+);
 
 impl Drop for Session {
     fn drop(&mut self) {
@@ -107,7 +110,8 @@ fn rule(hook: Hook, proto: u8, ports: Option<(u16, u16)>, net: Option<([u8; 4], 
 
 fn firewall(inbound: Verdict, rules: &[FwRule]) -> Firewall {
     let fw = Firewall::new();
-    assert_eq!(fw.load(inbound, rules.iter().copied(), 0x5EED_1234), Some(rules.len()));
+    let _key = crate::random_source::install(crate::random_source::seeded_source, 0x5EED_1234);
+    assert_eq!(fw.load(inbound, rules.iter().copied()), Some(rules.len()));
     fw
 }
 
@@ -218,9 +222,9 @@ fn a_full_rule_table_loads_and_one_more_is_refused_unchanged() {
     let _g = begin();
     let allow = rule(Hook::Ingress, PROTO_UDP, Some((7, 7)), None, Verdict::Accept);
     let fw = Firewall::new();
-    assert_eq!(fw.load(Verdict::Drop, core::iter::repeat(allow).take(filter::MAX_RULES), 1), Some(filter::MAX_RULES));
+    assert_eq!(fw.load(Verdict::Drop, core::iter::repeat(allow).take(filter::MAX_RULES)), Some(filter::MAX_RULES));
     assert_eq!(judge(&fw, Hook::Ingress, &udp(PEER_IP, 9, OUR_IP, 7)), Verdict::Accept);
-    assert_eq!(fw.load(Verdict::Accept, core::iter::repeat(allow).take(filter::MAX_RULES + 1), 1), None);
+    assert_eq!(fw.load(Verdict::Accept, core::iter::repeat(allow).take(filter::MAX_RULES + 1)), None);
     assert_eq!(judge(&fw, Hook::Ingress, &udp(PEER_IP, 9, OUR_IP, 8)), Verdict::Drop, "policy still Drop");
 }
 
@@ -459,8 +463,13 @@ fn an_rst_shortens_the_flow_but_does_not_end_it_outright() {
 }
 
 /// `true` when the datagram was let out.
+/// Port and peer of the `n`th flow [`open_answered_udp`] opens.
+fn nth_flow(n: usize) -> (u16, [u8; 4]) {
+    (1024 + (n % 60000) as u16, [172, 16, (n / 60000) as u8, 1])
+}
+
 fn open_answered_udp(fw: &Firewall, n: usize) -> bool {
-    let (sport, peer) = (1024 + (n % 60000) as u16, [172, 16, (n / 60000) as u8, 1]);
+    let (sport, peer) = nth_flow(n);
     if judge(fw, Hook::Egress, &udp(OUR_IP, sport, peer, 9)) != Verdict::Accept {
         return false;
     }
@@ -507,13 +516,72 @@ fn a_flood_of_unanswered_flows_cannot_push_out_an_established_one() {
     assert_eq!(judge(&fw, Hook::Ingress, &udp(peer, 9, OUR_IP, sport)), Verdict::Accept, "the answered flow stayed");
 }
 
+static SEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DRAWS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// An unseeded source until `SEEDED` is set; every draw's length is kept in `DRAWS`.
+fn seeded_later() -> crate::random_source::Installed {
+    SEEDED.store(false, std::sync::atomic::Ordering::Relaxed);
+    draws();
+    crate::random_source::install(|buf| {
+        DRAWS.lock().unwrap().push(buf.len());
+        let seeded = SEEDED.load(std::sync::atomic::Ordering::Relaxed);
+        buf.fill(if seeded { 0xB5 } else { 0xA5 });
+        seeded
+    }, 0)
+}
+
+fn draws() -> Vec<usize> {
+    core::mem::take(&mut *DRAWS.lock().unwrap())
+}
+
+#[test]
+fn firewall_rekeys_once_seeded() {
+    let _g = begin();
+    let _s = seeded_later();
+    let fw = Firewall::new();
+    assert_eq!(fw.load(Verdict::Drop, core::iter::empty()), Some(0));
+    let peers = (1..=8u8).map(|n| [172, 16, 0, n]);
+    for p in peers.clone() {
+        assert_eq!(judge(&fw, Hook::Egress, &udp(OUR_IP, 4000, p, 9)), Verdict::Accept);
+    }
+    assert_eq!(draws(), [8, 0, 0, 0, 0, 0, 0, 0, 0], "a provisional key, then only readiness probes");
+    SEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
+    for p in peers {
+        assert_eq!(judge(&fw, Hook::Ingress, &udp(p, 9, OUR_IP, 4000)), Verdict::Accept, "a flow was lost in the rekey");
+    }
+    assert_eq!(draws(), [0, 8], "one probe, then one seeded key");
+    assert_eq!(fw.tracked(now()), 8);
+}
+
+#[test]
+fn rekey_keeps_a_full_table() {
+    let _g = begin();
+    let _s = seeded_later();
+    let fw = Firewall::new();
+    assert_eq!(fw.load(Verdict::Drop, core::iter::empty()), Some(0));
+    for n in 0..2 * filter::CT_SLOTS {
+        open_answered_udp(&fw, n);
+    }
+    let held = fw.tracked(now());
+    SEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(judge(&fw, Hook::Ingress, &udp([192, 0, 2, 1], 9, OUR_IP, 1)), Verdict::Drop);
+    let kept = fw.tracked(now());
+    assert!(kept * 4 >= held * 3, "{kept} of {held} flows kept: the rekey dropped flows that had room");
+    let found = (0..2 * filter::CT_SLOTS).filter(|&n| {
+        let (sport, peer) = nth_flow(n);
+        judge(&fw, Hook::Ingress, &udp(peer, 9, OUR_IP, sport)) == Verdict::Accept
+    }).count();
+    assert_eq!(found, kept, "a kept flow is not in its new set");
+}
+
 #[test]
 fn loading_forgets_every_flow() {
     let _g = begin();
     let fw = gateway(&[]);
     assert!(open_answered_udp(&fw, 3));
     assert_eq!(fw.tracked(now()), 1);
-    assert_eq!(fw.load(Verdict::Drop, core::iter::empty(), 7), Some(0));
+    assert_eq!(fw.load(Verdict::Drop, core::iter::empty()), Some(0));
     assert_eq!(fw.tracked(now()), 0);
     assert_eq!(judge(&fw, Hook::Ingress, &udp([172, 16, 0, 1], 9, OUR_IP, 1027)), Verdict::Drop);
 }

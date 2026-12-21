@@ -1,16 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What a driver's identity looks like: a PCI id or class, a device-tree
-//! `compatible`, a virtio device id.
+//! A driver's identity: a PCI id or class, a device-tree `compatible`, or a virtio device id.
 //!
-//! This file is compiled twice, as a module of the crate and by azos_hwbus's `build.rs`
-//! (`#[path]`), which checks the two generated tables against each other with
-//! the same [`Pattern::overlaps`] the crate's tests use. It names only `core`.
+//! The native and Linux driver table build scripts reuse this module to check claims
+//! with [`Pattern::overlaps`] before emitting their tables.
 //!
-//! # Selector text
-//!
-//! One spelling serves the sidecar id files of the drivers, the topology's
-//! `[device.*]` rows and the `mmio.<selector>` grants:
+//! One spelling serves driver id files, topology `[device.*]` rows, and `mmio.<selector>` grants:
 //!
 //! ```text
 //! pci:1af4:1041            vendor:device, hex; `*` for any
@@ -63,13 +58,9 @@ impl<'a> Pattern<'a> {
         Pattern::Pci { vendor: ANY, device: ANY, class, class_mask: mask }
     }
 
-    /// Do two patterns claim the same id? Patterns of the same kind overlap
-    /// when no field tells them apart. Patterns of different kinds never do:
-    /// a device carries one identity of each kind it has, and a table that
-    /// wants both spells both. Within PCI an id (vendor and/or device named)
-    /// and a class (neither named, a class mask) are different claims: a
-    /// function that satisfies both is handed to the id's owner, which is the
-    /// decision order's job, not a conflict.
+    /// Compares claims within a selector kind. DT strings and virtio IDs match by equality.
+    /// PCI compares the specified fields, treating a class-only mask as a separate kind of claim.
+    /// Binding policy chooses the driver when a device matches more than one claim.
     pub const fn overlaps(&self, other: &Pattern<'_>) -> bool {
         match (self, other) {
             (
@@ -140,10 +131,7 @@ fn dec(s: &str) -> Option<u32> {
     Some(v)
 }
 
-/// The first pair `(i, j)` with `pa(&a[i])` overlapping `pb(&b[j])`. The one
-/// check behind "an id has one owner": `build.rs` runs it over the parsed
-/// id files, [`crate::tables::first_conflict`] over the generated tables and
-/// the host rows over fixtures.
+/// The first pair `(i, j)` whose patterns overlap: the check that an id has one owner.
 pub fn first_overlap<A, B, PA, PB>(a: &[A], b: &[B], pa: PA, pb: PB) -> Option<(usize, usize)>
 where
     PA: for<'x> Fn(&'x A) -> Pattern<'x>,

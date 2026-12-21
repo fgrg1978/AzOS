@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Clients of the interfaces the kernel hosts and of driver endpoints
-//! (`azos_devif`, D6 part A).
-//!
-//! A device or a kernel service is an endpoint: the capability a topology row
-//! grants, found with [`lookup`], called through a transport ([`Ep`], the v2
-//! call, or [`Regs`], the register form for an interface declared
-//! `words = 4`) by the generated `<Name>Client`. Nothing here says whether
-//! the kernel or a ring-3 driver serves it.
+//! Endpoint clients for kernel-hosted interfaces and drivers. [`lookup`] finds the capability. [`Ep`] is the v2 call and [`Regs`] the register form (`words = 4`).
 
 pub use azos_devif::*;
 
@@ -15,8 +8,7 @@ use crate::cap_lookup_host;
 use crate::ipc;
 use azos_abi::cap::{targets::Endpoint, CapRef};
 
-/// The descriptor-form call (`SYS_IPC_CALL`) on the endpoint capability
-/// `.0`: any interface.
+/// Descriptor-form `SYS_IPC_CALL` on endpoint `.0`.
 #[derive(Clone, Copy, Debug)]
 pub struct Ep(pub u32);
 
@@ -26,13 +18,11 @@ impl Transport for Ep {
     }
 }
 
-/// The view of an endpoint word, or the refusal a call through another word
-/// would meet.
+/// `CapRef` for an endpoint word. Any other word is `CapKind`, the refusal a call through it would meet.
 fn endpoint(w: u32) -> Result<CapRef<'static, Endpoint>, IdlError> {
     CapRef::from_raw(w).ok_or(IdlError::Transport(-(azos_abi::error::Status::CapKind as isize)))
 }
 
-/// The transport's code: the failed call's word.
 fn transport(e: azos_abi::call_error::IpcError) -> IdlError {
     if matches!(e, azos_abi::call_error::IpcError::Deadline) {
         return IdlError::DeadlineExpired;
@@ -40,11 +30,7 @@ fn transport(e: azos_abi::call_error::IpcError) -> IdlError {
     IdlError::Transport(-(e.code() as isize))
 }
 
-/// The register form (`SYS_IPC_CALL`) on the endpoint capability
-/// `.0`: four words each way, no capability. Only for an interface declared
-/// `words = 4` (a request is the header and up to three arguments; a reply
-/// the status and up to three words): the hot paths of the actuators and the
-/// sensors.
+/// Register-form `SYS_IPC_CALL` on endpoint `.0`: four words each way, no capability. Only an interface declared `words = 4`.
 #[derive(Clone, Copy, Debug)]
 pub struct Regs(pub u32);
 
@@ -66,23 +52,17 @@ impl Transport for Regs {
     }
 }
 
-/// This task's endpoint capability to the kernel-hosted interface `key`
-/// (`azos_devif::key`) that carries `badge`, or `None`: the task's topology
-/// row does not grant it.
+/// This task's endpoint for host key `key` (`azos_devif::key`) and `badge`, or `None` if the topology row does not grant it.
 pub fn lookup(key: u16, badge: u32) -> Option<u32> {
     let h = cap_lookup_host(key, badge);
     (h > 0).then_some(h as u32)
 }
 
-/// Did the call reach the interface, and did the op succeed? The one
-/// question most callers of an actuator interface ask of a reply.
 pub fn succeeded<T>(r: azos_idl::Result<Out<T>>) -> bool {
     matches!(r, Ok(ref o) if o.is_ok())
 }
 
-/// The op's value, or why there is none: the interface's outcome (`DENIED`,
-/// `BAD_ARGUMENT`, `REFUSED`, ...), or [`outcome::NO_SERVER`] when the call
-/// did not reach the interface at all.
+/// The op's value, or the interface outcome (`DENIED`, `BAD_ARGUMENT`, `REFUSED`, ...). [`outcome::NO_SERVER`] when the call did not reach the interface.
 pub fn value<T>(r: azos_idl::Result<Out<T>>) -> Result<T, u32> {
     match r {
         Ok(o) if o.is_ok() => Ok(o.value),
@@ -91,17 +71,13 @@ pub fn value<T>(r: azos_idl::Result<Out<T>>) -> Result<T, u32> {
     }
 }
 
-/// The request header word of an op (`<Name>Idl::ID`, `LEVEL`, `OP_*`), for a
-/// call that travels as words of its own: an io_ring `OP_CALL`
-/// (`crate::ring::Ring::call`).
+/// Request header (`<Name>Idl::ID`, `LEVEL`, `OP_*`) for a call that travels as its own words (an io_ring `OP_CALL`).
 #[inline]
 pub fn header(id: u32, level: u16, op: u16) -> u64 {
     azos_idl::header(id, level, op)
 }
 
-/// [`value`] for a reply that came back as words: the message window of an
-/// io_ring `OP_CALL` (`crate::ring::Ring::reply`), status first.
-/// `NO_SERVER` for a reply whose status is not served or that does not decode.
+/// [`value`] for a word reply (io_ring `OP_CALL` window, status first). `NO_SERVER` if the status is not served or does not decode.
 pub fn reply_value<T: Wire>(words: &[u64; azos_idl::MSG_WORDS_MAX]) -> Result<T, u32> {
     let msg = MsgDesc { version: azos_idl::MSG_VERSION, n_words: words.len() as u8, words: *words, ..MsgDesc::default() };
     let mut r = Reader::new(&msg);
@@ -109,12 +85,7 @@ pub fn reply_value<T: Wire>(words: &[u64; azos_idl::MSG_WORDS_MAX]) -> Result<T,
     value(out.and_then(|o| r.finish().map(|()| o)))
 }
 
-/// Fill `buf` from the kernel entropy pool behind the entropy endpoint `ep`
-/// (`READ`). `Err` is the outcome: `NOT_READY` when the pool is unseeded (no
-/// entropy source fed it at boot, and no ring-3 entropy driver has fed it
-/// since; `buf` is untouched), `DENIED` for a capability
-/// without `READ`, `NO_SERVER` when the call did not reach the kernel's
-/// interface.
+/// Fill `buf` from the entropy pool behind `ep` (`READ`). `NOT_READY` leaves `buf` untouched (pool unseeded). `DENIED` without `READ`. `NO_SERVER` if the call missed the kernel.
 pub fn entropy_read(ep: u32, buf: &mut [u8]) -> Result<(), u32> {
     let mut c = EntropyClient::new(Ep(ep));
     let mut done = 0;
@@ -139,10 +110,7 @@ pub fn entropy_read(ep: u32, buf: &mut [u8]) -> Result<(), u32> {
     Ok(())
 }
 
-/// Mix `bytes`, read from an entropy device, into the kernel pool behind the
-/// entropy endpoint `ep` (`WRITE`), credited: what a ring-3 entropy driver
-/// feeds. `Err` is the outcome: `DENIED` for a capability without `WRITE`,
-/// `NO_SERVER` when the call did not reach the kernel's interface.
+/// Mix `bytes` into the pool behind `ep` (`WRITE`), credited. `DENIED` without `WRITE`. `NO_SERVER` if the call missed the kernel.
 pub fn entropy_feed(ep: u32, bytes: &[u8]) -> Result<(), u32> {
     let mut c = EntropyClient::new(Ep(ep));
     for chunk in bytes.chunks(entropy::FEED_WORDS * 8) {
@@ -163,48 +131,31 @@ pub fn entropy_feed(ep: u32, bytes: &[u8]) -> Result<(), u32> {
     Ok(())
 }
 
-/// The two statics the companion link needs, from the kernel-hosted `linkkey`
-/// endpoint `ep` (`READ`): the robot's static private key (`kernel_static`) and
-/// the public key the `Noise_XX` companion must show (`companion_static_pk`).
-/// The board key they derive from stays in the kernel. `Err` is the outcome:
-/// `NOT_READY` when the kernel holds no key (absent, unprovisioned or all zero),
-/// `DENIED` for a capability without `READ`, `NO_SERVER` when the call did not
-/// reach the kernel's interface.
-pub fn link_statics_read(ep: u32, kernel_sk: &mut [u8; linkkey::KEY_WORDS * 8], companion_xx_pk: &mut [u8; linkkey::KEY_WORDS * 8]) -> Result<(), u32> {
-    let mut c = LinkKeyClient::new(Ep(ep));
-    let mut sk = match c.kernel_static() {
+/// `X25519(link static key, peer)` into `shared` through `ep` (`READ`): the kernel's `LinkKey::link_dh`. The key stays in the kernel; the base point as `peer` gives the link's public key.
+/// `NOT_READY` if the kernel holds no key, `BAD_ARGUMENT` for a low-order `peer`, `DENIED` without `READ`, `NO_SERVER` if the call missed the kernel.
+pub fn link_dh(ep: u32, peer: &[u8; linkkey::KEY_WORDS * 8], shared: &mut [u8; linkkey::KEY_WORDS * 8]) -> Result<(), u32> {
+    let mut words = [0u64; linkkey::KEY_WORDS];
+    for (i, b) in peer.iter().enumerate() {
+        words[i / 8] |= (*b as u64) << (8 * (i % 8));
+    }
+    let mut out = match LinkKeyClient::new(Ep(ep)).link_dh(words) {
         Ok(o) => o,
         Err(_) => return Err(outcome::NO_SERVER),
     };
-    if !sk.is_ok() {
-        return Err(sk.code);
+    if !out.is_ok() {
+        return Err(out.code);
     }
-    for (i, b) in kernel_sk.iter_mut().enumerate() {
-        *b = sk.value[i / 8].to_le_bytes()[i % 8];
+    for (i, b) in shared.iter_mut().enumerate() {
+        *b = out.value[i / 8].to_le_bytes()[i % 8];
     }
-    // The words were the key on this stack: not left behind.
+    // The words were the secret on this stack: not left behind.
     // SAFETY: a valid, aligned `&mut [u64; N]`; volatile so it is not elided.
-    unsafe { core::ptr::write_volatile(&mut sk.value, [0; linkkey::KEY_WORDS]) };
-    let pk = match c.companion_static_pk() {
-        Ok(o) => o,
-        Err(_) => return Err(outcome::NO_SERVER),
-    };
-    if !pk.is_ok() {
-        return Err(pk.code);
-    }
-    for (i, b) in companion_xx_pk.iter_mut().enumerate() {
-        *b = pk.value[i / 8].to_le_bytes()[i % 8];
-    }
+    unsafe { core::ptr::write_volatile(&mut out.value, [0; linkkey::KEY_WORDS]) };
     Ok(())
 }
 
-/// The companion's pinned static Noise public key from the kernel-hosted `linkkey`
-/// endpoint `ep` (`READ`): `Ok(Some(key))` when the signed topology's
-/// `[peer.companion]` row pins one (the link is `Noise_IK` toward it), `Ok(None)`
-/// when nothing is pinned (`Noise_XX`). `Err` is the outcome of a call that
-/// failed: `DENIED` for a capability without `READ`, `NO_SERVER` when the
-/// call did not reach the kernel's interface. A caller must not read an `Err`
-/// as "nothing pinned": that would let a failed call downgrade `IK` to `XX`.
+/// Pinned companion Noise public key from `ep` (`READ`): `Ok(Some)` is the `Noise_IK` pin, `Ok(None)` is nothing pinned (no link).
+/// `Err` (`DENIED`, `NO_SERVER`) is a failed call, not "nothing pinned".
 pub fn companion_pk_read(ep: u32) -> Result<Option<[u8; linkkey::KEY_WORDS * 8]>, u32> {
     let mut c = LinkKeyClient::new(Ep(ep));
     let out = match c.companion_pk() {
@@ -224,29 +175,20 @@ pub fn companion_pk_read(ep: u32) -> Result<Option<[u8; linkkey::KEY_WORDS * 8]>
     }
 }
 
-/// Read the sensor behind the sensor endpoint `ep` (`READ`): the record is
-/// copied into `buf` (as far as it fits) and the sample, with its acquisition
-/// stamp on the clock [`crate::vdso_now_ns`] reads, is returned. `Err` is the
-/// outcome: `NOT_READY` when the driver has nothing yet, `UNSUPPORTED` for the
-/// LiDAR and the camera (their records do not fit a reply), `DENIED`
-/// for a capability without `READ`, `NO_SERVER` when the call did not reach the
-/// kernel's interface.
+/// Read the sensor behind `ep` (`READ`) into `buf`, as far as it fits. The stamp is on [`crate::vdso_now_ns`]'s clock.
+/// `NOT_READY` if the driver has nothing yet. `UNSUPPORTED` for LiDAR and camera. `DENIED` without `READ`. `NO_SERVER` if the call missed the kernel.
 pub fn sensor_read(ep: u32, buf: &mut [u8]) -> Result<Sample, u32> {
     let s = value(SensorClient::new(Ep(ep)).read())?;
     s.copy_to(buf);
     Ok(s)
 }
 
-/// Publish the sensor behind `ep` into this task's vDSO page
-/// ([`crate::vdso_task_map`] first). `Ok(true)`: refreshed at every timer
-/// interrupt; `Ok(false)`: bound, but the type has no interrupt-safe source and
-/// its slot stays unpublished (read it with [`sensor_read`]).
+/// Publish the sensor behind `ep` into this task's vDSO page ([`crate::vdso_task_map`] first). `Ok(false)`: bound, but no interrupt-safe source, so the slot stays unpublished.
 pub fn sensor_bind_vdso(ep: u32) -> Result<bool, u32> {
     value(SensorClient::new(Ep(ep)).bind_vdso())
 }
 
-/// A buffer for [`frame_next`]: an anonymous read-write memory object, mapped
-/// in this task, that the kernel copies a camera frame into. Given back on drop.
+/// Anonymous read-write memory the kernel copies a camera frame into. Released on drop.
 pub struct FrameBuffer {
     cap: u32,
     base: *const u8,
@@ -254,20 +196,14 @@ pub struct FrameBuffer {
 }
 
 impl FrameBuffer {
-    /// The first `len` bytes of the buffer (at most its size): the frame the
-    /// last [`frame_next`] copied, with `len` its [`frame::Meta::len`].
+    /// First `len` bytes, at most the buffer: the last [`frame_next`] copy. `len` is [`frame::Meta::len`].
     pub fn bytes(&self, len: usize) -> &[u8] {
-        // SAFETY: `base` is the start of a mapping of `self.bytes` bytes this
-        // task made and owns until the drop; the kernel writes it only during
-        // `frame_next`, which takes `&mut FrameBuffer`, so no slice from here
-        // is live then.
+        // SAFETY: `base` is the start of a mapping of `self.bytes` bytes this task owns until drop; the kernel writes it only in `frame_next` (`&mut FrameBuffer`), so no slice from here is live then.
         unsafe { core::slice::from_raw_parts(self.base, len.min(self.bytes)) }
     }
 }
 
-/// A [`FrameBuffer`] of at least `bytes` bytes (ask the camera with
-/// [`frame_buffer_bytes`]). `Err` is the outcome: `FAULT` when the object could
-/// not be made or mapped.
+/// A [`FrameBuffer`] of at least `bytes` (ask with [`frame_buffer_bytes`]). `FAULT` if the object could not be made or mapped.
 pub fn frame_buffer(bytes: usize) -> Result<FrameBuffer, u32> {
     let pages = bytes.div_ceil(crate::PAGE_SIZE).max(1);
     let cap = crate::shm_create_typed(pages as u64, crate::SHM_RW);
@@ -289,31 +225,22 @@ impl Drop for FrameBuffer {
     }
 }
 
-/// The least size of the buffer [`frame_next`] takes, from the `frame`
-/// endpoint `ep` (`READ`). `Err` is the outcome (`NO_SERVER` when the call did
-/// not reach the kernel's interface).
+/// Least buffer [`frame_next`] accepts, from `ep` (`READ`). `NO_SERVER` if the call missed the kernel.
 pub fn frame_buffer_bytes(ep: u32) -> Result<u32, u32> {
     value(FrameClient::new(Ep(ep)).buffer_bytes())
 }
 
-/// Copy the camera's newest frame this task has not taken into `buf` (and
-/// become a reader of the camera if this is the first call): what the bytes are
-/// and when they were acquired come back. `Err` is the outcome: `NOT_READY`
-/// while there is no new frame (or no camera), `BUSY` when every reader slot is
-/// taken, `DENIED` without `READ`, `BAD_ARGUMENT` for a buffer too small,
-/// `UNSUPPORTED` for one the kernel cannot write, `REFUSED` when the task's
-/// class has no `cam` effect.
+/// Copy the newest frame this task has not taken into `buf`. The first call joins as a reader.
+/// `NOT_READY` if none yet, `BUSY` if every reader slot is taken, `DENIED` without `READ`, `BAD_ARGUMENT` if too small, `UNSUPPORTED` if the kernel cannot write it, `REFUSED` with no `cam` effect.
 pub fn frame_next(ep: u32, buf: &mut FrameBuffer) -> Result<frame::Meta, u32> {
     value(FrameClient::new(Ep(ep)).next(Cap::<frame::FrameBuf>::from_raw(buf.cap)))
 }
 
-/// End this task's reading of the camera behind `ep`.
 pub fn frame_close(ep: u32) -> Result<(), u32> {
     value(FrameClient::new(Ep(ep)).close())
 }
 
-/// A login name in the keystore interface's words: its bytes, NUL-padded.
-/// `None` for one longer than the interface carries.
+/// Login name as the keystore's words, NUL-padded. `None` if longer than the interface carries.
 fn name_words(user: &[u8]) -> Option<[u64; keys::NAME_WORDS]> {
     let mut b = [0u8; 8 * keys::NAME_WORDS];
     b.get_mut(..user.len())?.copy_from_slice(user);
@@ -321,46 +248,33 @@ fn name_words(user: &[u8]) -> Option<[u64; keys::NAME_WORDS]> {
     Some([w(0), w(8)])
 }
 
-/// Report a decision the caller took to the kernel-hosted `keys` endpoint `ep`
-/// (`WRITE`), which writes its `login` record
-/// ([`azos_devif::Keys::login_report`]): `kind` is one of
-/// [`keys::report_kind`], `user` the login name it is about (empty: none).
+/// Report a login decision to `ep` (`WRITE`). `kind` is a [`keys::report_kind`]. `user` is the name (empty: none).
 pub fn keys_login_report(ep: u32, kind: u32, admitted: bool, attempt: u32, reason: u32, user: &[u8]) -> Result<(), u32> {
-    // A name the interface cannot carry is about nobody: the decision is
-    // reported all the same.
+    // A name the interface cannot carry is about nobody. The decision is reported all the same.
     let user = name_words(user).unwrap_or([0; keys::NAME_WORDS]);
     value(KeysClient::new(Ep(ep)).login_report(kind, admitted as u32, attempt, reason, user))
 }
 
-/// Arm the one-shot grant of this task's Domain for `user`, whose key login
-/// this task reported admitted ([`azos_devif::Keys::login_grant`]): the next
-/// `SPAWN_F_USER` spawn starts an image as that user's session. The root of the
-/// user.
+/// Arm this Domain's one-shot grant for `user`, admitted by this task. The next `SPAWN_F_USER` spawn is that user's session.
 pub fn keys_login_grant(ep: u32, user: &[u8]) -> Result<u32, u32> {
     let user = name_words(user).ok_or(outcome::BAD_ARGUMENT)?;
     value(KeysClient::new(Ep(ep)).login_grant(user))
 }
 
-/// Drop this task's armed grant, and with `end_session` its open key session
-/// too ([`azos_devif::Keys::login_drop`]).
+/// Drop this task's armed grant, and with `end_session` its open key session.
 pub fn keys_login_drop(ep: u32, end_session: bool) -> Result<(), u32> {
     value(KeysClient::new(Ep(ep)).login_drop(end_session as u32))
 }
 
-/// Sign `msg` (1..=[`keys::SIGN_MSG_MAX`] bytes) with the key `key` of the
-/// kernel-hosted `keys` endpoint `ep` (`READ`): the message goes to the kernel
-/// in a memory object made for the call, the signature (Ed25519, 64 bytes)
-/// comes back in the same one, and the object is given back before this
-/// returns. `Err` is the outcome: `DENIED` for a key the caller may not use (its
-/// policy, its owner, its image, its uses), `NO_RESOURCE` for a handle that is
-/// not a key, `BAD_ARGUMENT` for a length outside the range or a key that does not
-/// sign, `FAULT` when the object could not be made or mapped, `NO_SERVER` when
-/// the call did not reach the interface.
-pub fn keys_sign(ep: u32, key: u32, msg: &[u8]) -> Result<[u8; keys::SIG_BYTES], u32> {
-    if msg.is_empty() || msg.len() > keys::SIGN_MSG_MAX {
+/// Run `f` with a read-write memory object the keys server can touch, `input` copied to its start, mapped at the pointer. One page, or the whole pages of a longer input in one contiguous run. Released before return.
+fn with_key_buf<R>(input: &[u8], f: impl FnOnce(*const u8, Cap<keys::KeyBuf>) -> Result<R, u32>) -> Result<R, u32> {
+    use azos_abi::syscall_nr::{SHM_CREATE_KIND_SHIFT, SHM_KIND_CONTIG};
+    if input.len() > keys::KEX_INPUT_MAX {
         return Err(outcome::BAD_ARGUMENT);
     }
-    let cap = crate::shm_create_typed(1, crate::SHM_RW);
+    let pages = input.len().div_ceil(crate::PAGE_SIZE).max(1);
+    let kind = if pages > 1 { SHM_KIND_CONTIG << SHM_CREATE_KIND_SHIFT } else { 0 };
+    let cap = crate::shm_create_typed(pages as u64, crate::SHM_RW | kind);
     if cap <= 0 {
         return Err(outcome::FAULT);
     }
@@ -370,23 +284,69 @@ pub fn keys_sign(ep: u32, key: u32, msg: &[u8]) -> Result<[u8; keys::SIG_BYTES],
         Err(outcome::FAULT)
     } else {
         let base = va as usize as *mut u8;
-        // SAFETY: `base` is the start of a one-page read-write mapping this task
-        // made just now and owns until `shm_release_typed`; the message is at
-        // most `SIGN_MSG_MAX` bytes and the signature `SIG_BYTES`, both within
-        // the page.
-        unsafe { core::ptr::copy_nonoverlapping(msg.as_ptr(), base, msg.len()) };
-        let mut c = KeysClient::new(Ep(ep));
-        match c.sign(key, Cap::<keys::KeyBuf>::from_raw(cap), msg.len() as u32) {
-            Ok(o) if o.is_ok() => {
-                let mut sig = [0u8; keys::SIG_BYTES];
-                // SAFETY: as above; the kernel wrote the signature over the message.
-                unsafe { core::ptr::copy_nonoverlapping(base, sig.as_mut_ptr(), keys::SIG_BYTES) };
-                Ok(sig)
-            }
-            Ok(o) => Err(o.code),
-            Err(_) => Err(outcome::NO_SERVER),
-        }
+        // SAFETY: `base` is the start of a `pages`-page read-write mapping this task owns until `shm_release_typed`, and `input` fits in it.
+        let mapped = unsafe { core::slice::from_raw_parts_mut(base, pages * crate::PAGE_SIZE) };
+        mapped[..input.len()].copy_from_slice(input);
+        let result = f(mapped.as_mut_ptr(), Cap::<keys::KeyBuf>::from_raw(cap));
+        // The exchange input ends with the shared secret, including when signing fails.
+        crate::rand::wipe(&mut mapped[..input.len()]);
+        result
     };
     let _ = crate::shm_release_typed(cap);
     out
+}
+
+/// Sign `msg` (1..=[`keys::SIGN_MSG_MAX`] bytes) with key `key` on `ep` (`READ`). Ed25519, 64 bytes, through a memory object released before return.
+/// `DENIED` (policy, owner, image, or uses), `NO_RESOURCE` if `key` is not a key, `BAD_ARGUMENT`, `FAULT` if the object failed, `NO_SERVER` if the call missed the interface.
+pub fn keys_sign(ep: u32, key: u32, msg: &[u8]) -> Result<[u8; keys::SIG_BYTES], u32> {
+    if msg.is_empty() || msg.len() > keys::SIGN_MSG_MAX {
+        return Err(outcome::BAD_ARGUMENT);
+    }
+    signed(msg, |cap| KeysClient::new(Ep(ep)).sign(key, cap, msg.len() as u32))
+}
+
+/// A fresh cookie for this task's next server KEXINIT (`WRITE`); [`keys_sign_kex`] spends it.
+pub fn keys_kex_cookie(ep: u32) -> Result<[u8; keys::COOKIE_BYTES], u32> {
+    let [a, b] = value(KeysClient::new(Ep(ep)).kex_cookie())?;
+    let mut c = [0u8; keys::COOKIE_BYTES];
+    c[..8].copy_from_slice(&a.to_le_bytes());
+    c[8..].copy_from_slice(&b.to_le_bytes());
+    Ok(c)
+}
+
+/// Sign the SSH exchange hash of `input` (the RFC 4253 section 8 hash input, 1..=[`keys::KEX_INPUT_MAX`] bytes) with `key` (`READ`): the kernel hashes it, finds this task's cookie in the server KEXINIT, and takes the hash as the session id a login proof may name.
+/// `DENIED` with no cookie or one the input does not carry; otherwise as [`keys_sign`].
+pub fn keys_sign_kex(ep: u32, key: u32, input: &[u8]) -> Result<[u8; keys::SIG_BYTES], u32> {
+    if input.is_empty() || input.len() > keys::KEX_INPUT_MAX {
+        return Err(outcome::BAD_ARGUMENT);
+    }
+    signed(input, |cap| KeysClient::new(Ep(ep)).sign_kex(key, cap, input.len() as u32))
+}
+
+fn signed(input: &[u8], call: impl FnOnce(Cap<keys::KeyBuf>) -> azos_idl::Result<Out<u32>>) -> Result<[u8; keys::SIG_BYTES], u32> {
+    with_key_buf(input, |base, cap| match call(cap) {
+        Ok(o) if o.is_ok() => {
+            let mut sig = [0u8; keys::SIG_BYTES];
+            // SAFETY: `base` is the mapping `with_key_buf` holds until it returns; the kernel wrote the signature at its start.
+            unsafe { core::ptr::copy_nonoverlapping(base, sig.as_mut_ptr(), keys::SIG_BYTES) };
+            Ok(sig)
+        }
+        Ok(o) => Err(o.code),
+        Err(_) => Err(outcome::NO_SERVER),
+    })
+}
+
+/// Show the kernel the client's signature of the public-key login of `user` (`WRITE`): the ssh-ed25519 `key`, the SSH session id and the 64-byte signature. Good for the next admitted [`keys_login_report`] of this task, once.
+/// `DENIED` if the key is not the user's or the signature does not verify, `BAD_ARGUMENT` for a name the interface cannot carry.
+pub fn keys_login_prove(ep: u32, user: &[u8], key: &[u8; 32], session_id: &[u8; 32], signature: &[u8; 64]) -> Result<(), u32> {
+    let user = name_words(user).ok_or(outcome::BAD_ARGUMENT)?;
+    let mut proof = [0u8; keys::PROOF_BYTES];
+    proof[..32].copy_from_slice(key);
+    proof[32..64].copy_from_slice(session_id);
+    proof[64..].copy_from_slice(signature);
+    with_key_buf(&proof, |_, cap| match KeysClient::new(Ep(ep)).login_prove(cap, user) {
+        Ok(o) if o.is_ok() => Ok(()),
+        Ok(o) => Err(o.code),
+        Err(_) => Err(outcome::NO_SERVER),
+    })
 }

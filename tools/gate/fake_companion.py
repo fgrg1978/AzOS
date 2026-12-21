@@ -24,11 +24,12 @@ This is the sender for that.
 Not a stand-in for the companion repo. It speaks the wire format and nothing
 else — no perception, no planning — because the point is to be a peer the
 kernel cannot distinguish from a real one at the frame level. That includes the
-link: the kernel's companion link is always a Noise session, so every mode below
+link: the kernel's companion link is always a Noise_IK session, so every mode below
 (except `--reconnect`, which resets connections) first runs the companion side of
-the handshake, with AzOSRobotBrain's `secure_channel.py`, keyed from the link
-key the image carries (`--link-key FILE` or `--image IMG`), and then sends each
-frame as one sealed message.
+the handshake, with AzOSRobotBrain's `secure_channel.py` through `link_v3.py`, toward
+the robot whose pin the image carries (`--robot-pin FILE` or `--image IMG`), and then
+sends each frame as one sealed message. The kernel dials this peer only when its signed
+topology pins the companion's key (`--print-pin`).
 """
 
 import argparse
@@ -93,29 +94,57 @@ DEGRADE_REASON_PROBE = 1
 # green scenario that proves nothing.
 ACT_FLAG_EMERGENCY = 0x01
 
-# The link: companion_client and the kernel's own companion link both run the
-# Noise session. The crypto is AzOSRobotBrain's `secure_channel.py`, imported
-# from the optional companion repo the way `tools/gate/link_peer.py` imports it (found by
-# tools/lib/azos_tools.py), so nothing here restates it. Imported only when a
-# mode needs a session: `--selftest` and `--reconnect` stay free of the sibling
-# repo.
-def load_secure_channel():
-    import os
-    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
-    import azos_tools
-    companion_dir = azos_tools.companion_dir()
-    if companion_dir is None:
-        print("[fake-companion] FAIL import — no AzOSRobotBrain (set AZOS_COMPANION_DIR)", flush=True)
-        sys.exit(4)
-    if companion_dir not in sys.path:
-        sys.path.insert(0, companion_dir)
+# The link: the kernel's companion link is Noise_IK (v3). The Noise state is
+# AzOSRobotBrain's `secure_channel.py`, played here through `tools/gate/link_v3.py`
+# (also `tools/gate/link_peer.py`'s), so nothing here restates it. Imported only when
+# a mode needs a session: `--selftest-framing`, `--print-pin` and `--reconnect` stay
+# free of the sibling repo.
+#
+# The companion's static key is the one the kernel's signed topology pins in its
+# `[peer.companion]` row (`--print-pin` gives the public half); the robot's is the
+# one its board seed derives, whose public half the image carries in ::ROBOT.PIN.
+# Default static key of the companion: a throwaway gate fixture, the key of the host KATs.
+COMPANION_SK = bytes([0x77]) * 32
+
+
+def companion_pin(sk: bytes = COMPANION_SK) -> bytes:
+    """The public half of the companion's static key: what the topology pins."""
     try:
-        import secure_channel  # noqa: E402
-    except ImportError as e:
-        print(f"[fake-companion] FAIL import — AzOSRobotBrain is not importable from {companion_dir}: {e}",
-              flush=True)
-        sys.exit(4)
-    return secure_channel
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+    except ImportError:
+        raise SystemExit("error: the companion pin needs the 'cryptography' package") from None
+    return X25519PrivateKey.from_private_bytes(sk).public_key().public_bytes_raw()
+
+
+def load_link():
+    """`tools/gate/link_v3.py`; exits 4 without the companion repo."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
+    import azos_tools  # noqa: F401
+    import link_v3
+    return link_v3
+
+
+class LinkIdentity:
+    """What the companion's side of one session is made of: its own static key and the
+    robot pin it accepts (any other robot is refused before a reply)."""
+
+    def __init__(self, static_key: bytes, robot_pin: bytes) -> None:
+        self.static_key = static_key
+        self.robot_pin = robot_pin
+
+
+def load_identity(robot_pin: str = None, image: str = None, noise_sk: str = "") -> LinkIdentity:
+    """The robot pin of `--robot-pin FILE` or of `::ROBOT.PIN` in `--image IMG` (mtools),
+    with the companion key of `--noise-sk` (hex) or the fixture."""
+    if not robot_pin and not image:
+        raise SystemExit("error: this mode speaks to the kernel's companion link, which is "
+                         "always a Noise_IK session: give --robot-pin FILE or --image IMG")
+    link = load_link()
+    try:
+        pin = link.robot_pin_from_file(robot_pin) if robot_pin else link.robot_pin_from_image(image)
+    except link.LinkSetupError as e:
+        raise SystemExit(f"error: {e}") from None
+    return LinkIdentity(bytes.fromhex(noise_sk) if noise_sk else COMPANION_SK, pin)
 
 
 class EncPeer:
@@ -125,14 +154,15 @@ class EncPeer:
     The dialer is the robot's behaviour engine (`companion_client`, ring 3), the
     image's one companion link.
 
-    States: `await` (nothing received yet), `hs` (mid-handshake), `est`
-    (session established), `dead`. `role` is None until the first message.
+    States: `hs` (mid-handshake), `est` (session established), `dead`. `role` is
+    None until the first message.
     """
 
-    def __init__(self, sc_mod, psk: bytes):
-        self.sc_mod = sc_mod
-        self.sc = sc_mod.SecureChannel(psk, is_initiator=False)
-        self.state = "await"
+    def __init__(self, link, ident: LinkIdentity):
+        self.link = link
+        self.sc_mod = link.sc_mod
+        self.sc = link.IkChannel(ident.static_key, ident.robot_pin)
+        self.state = "hs"
         self.buf = bytearray()
         self.role = None
         self.sensors = 0
@@ -148,11 +178,6 @@ class EncPeer:
         self.buf += data
         m = self.sc_mod
         out = b""
-        if self.state == "await" and self.buf:
-            first = self.buf[0]
-            del self.buf[:1]
-            self.sc.begin(first)
-            self.state = "hs"
         while self.state == "hs" and len(self.buf) >= m.FRAME_HEAD:
             total = m.handshake_frame_size(bytes(self.buf[:m.FRAME_HEAD]))
             if len(self.buf) < total:
@@ -207,26 +232,6 @@ class EncPeer:
         return self.sc.seal_message(frame)
 
 
-def load_psk(link_key: str = None, image: str = None) -> bytes:
-    """The link key the image carries: raw bytes of `--link-key FILE`, or
-    `::LINK.KEY` of `--image IMG` (mtools)."""
-    if link_key:
-        with open(link_key, "rb") as f:
-            psk = f.read()
-    elif image:
-        try:
-            psk = subprocess.run(["mcopy", "-n", "-i", image, "::LINK.KEY", "-"],
-                                 check=True, capture_output=True, timeout=30).stdout
-        except (OSError, subprocess.SubprocessError) as e:
-            raise SystemExit(f"error: cannot read ::LINK.KEY from {image}: {e}")
-    else:
-        raise SystemExit("error: this mode speaks to the kernel's companion link, which is "
-                         "always a Noise session: give --link-key FILE or --image IMG")
-    if len(psk) != 32:
-        raise SystemExit(f"error: the link key is {len(psk)} bytes, need exactly 32")
-    return psk
-
-
 class SealedConn:
     """A blocking socket carrying the companion side of one Noise session: what
     the kernel-link modes (`kernel_estop`, the lying script) send with
@@ -239,31 +244,15 @@ class SealedConn:
         self._sc = sc
 
     @classmethod
-    def accept(cls, sock, psk: bytes, timeout: float = 15.0):
+    def accept(cls, sock, ident: LinkIdentity, timeout: float = 15.0):
         """Run the responder handshake on `sock`; `None` (with the reason
         printed) when the robot's handshake does not complete."""
-        m = load_secure_channel()
-        sc = m.SecureChannel(psk, is_initiator=False)
+        link = load_link()
+        sc = link.IkChannel(ident.static_key, ident.robot_pin)
         sock.settimeout(timeout)
-
-        def exact(n: int) -> bytes:
-            out = bytearray()
-            while len(out) < n:
-                chunk = sock.recv(n - len(out))
-                if not chunk:
-                    raise OSError("the robot closed the connection")
-                out += chunk
-            return bytes(out)
-
         try:
-            sc.begin(exact(1)[0])
-            while not sc.is_established:
-                head = exact(m.FRAME_HEAD)
-                total = m.handshake_frame_size(head)
-                reply = sc.handle_handshake(head + exact(total - m.FRAME_HEAD))
-                if reply:
-                    sock.sendall(reply)
-        except (OSError, ValueError, PermissionError) as e:
+            link.responder_handshake(sock, sc)
+        except link.HandshakeFailure as e:
             print(f"[fake-companion] FAIL handshake — {e}", flush=True)
             return None
         print(f"[fake-companion] session established sid={sc.session_id.hex()}", flush=True)
@@ -323,7 +312,7 @@ def announce_port(host: str, srv) -> int:
 
 
 def kernel_estop(host: str, port: int, duration: float, gap: float,
-                 psk: bytes, send_estop: bool = True) -> int:
+                 ident: LinkIdentity, send_estop: bool = True) -> int:
     """Drive the KERNEL's own companion link, then `PKT_ESTOP`, then keep driving.
 
     A different target from `--serve`. That mode answers ring 3's
@@ -357,7 +346,7 @@ def kernel_estop(host: str, port: int, duration: float, gap: float,
         print("[fake-companion] FAIL no-robot — nothing connected", flush=True)
         return 2
     print(f"[fake-companion] robot connected from {addr[0]}", flush=True)
-    conn = SealedConn.accept(conn, psk)
+    conn = SealedConn.accept(conn, ident)
     if conn is None:
         return 4
 
@@ -503,7 +492,7 @@ def signed_degrade_clear(priv_key_path, nonce: int, device_id: bytes) -> bytes:
 
 
 def contained_clear(host: str, port: int, wait: float, gap: float,
-                    operator_priv, psk: bytes, device_id: bytes) -> int:
+                    operator_priv, ident: LinkIdentity, device_id: bytes) -> int:
     """Arm containment over the link, stay silent for a while, then send the
     operator's signed clear. The engine's session has to survive the
     containment for the clear to arrive: the robot's other writes are refused
@@ -520,7 +509,7 @@ def contained_clear(host: str, port: int, wait: float, gap: float,
         print("[fake-companion] FAIL no-robot — nothing connected", flush=True)
         return 2
     print(f"[fake-companion] robot connected from {addr[0]}", flush=True)
-    conn = SealedConn.accept(conn, psk)
+    conn = SealedConn.accept(conn, ident)
     if conn is None:
         return 4
     try:
@@ -545,7 +534,7 @@ def contained_clear(host: str, port: int, wait: float, gap: float,
 
 
 def kernel_estop_release(host: str, port: int, duration: float, gap: float,
-                         operator_priv, psk: bytes, device_id: bytes, arming: int = 1) -> int:
+                         operator_priv, ident: LinkIdentity, device_id: bytes, arming: int = 1) -> int:
     """Drive / latch / REQUEST (must not clear) / RELEASE (must clear).
 
     Proves that rule end to end over the same TCP companion
@@ -573,7 +562,7 @@ def kernel_estop_release(host: str, port: int, duration: float, gap: float,
         print("[fake-companion] FAIL no-robot — nothing connected", flush=True)
         return 2
     print(f"[fake-companion] robot connected from {addr[0]}", flush=True)
-    conn = SealedConn.accept(conn, psk)
+    conn = SealedConn.accept(conn, ident)
     if conn is None:
         return 4
 
@@ -632,7 +621,7 @@ def kernel_estop_release(host: str, port: int, duration: float, gap: float,
     return 0
 
 
-def selftest() -> int:
+def selftest_framing() -> int:
     """Prove the framing agrees with the kernel's before trusting a run.
 
     A wrong CRC produces a scenario that fails for the wrong reason: the kernel
@@ -757,7 +746,103 @@ def selftest() -> int:
     except ImportError:
         pass
 
-    print("[fake-companion] selftest ok — framing matches companion_protocol.rs")
+    print("[fake-companion] selftest ok — framing matches companion_protocol.rs", flush=True)
+    return 0
+
+
+def selftest_link() -> None:
+    """The v3 handshake against the Rust vectors, then this peer's own session code
+    (`EncPeer`, `SealedConn`, the robot pin loader) against an initiator in memory, the
+    kernel's role. A prologue or pattern that drifts from the kernel's fails here, not
+    as a QEMU boot that reads like a kernel fault."""
+    import contextlib
+    import io
+    import tempfile
+    import threading
+
+    link = load_link()
+    m = link.sc_mod
+    pin = companion_pin()
+    try:
+        link.vectors_selftest(COMPANION_SK, pin)
+    except (link.LinkSetupError, m.LinkViolation) as e:
+        raise AssertionError(f"the v3 handshake is not the Rust vectors': {e}") from None
+
+    robot_sk = os.urandom(m.DH_LEN)
+    robot_pin = m.public_key(robot_sk)
+    ident = LinkIdentity(COMPANION_SK, robot_pin)
+
+    robot = link.IkChannel(robot_sk, pin, is_initiator=True)
+    peer = EncPeer(link, ident)
+    reply = peer.feed(robot.start_handshake())
+    assert reply is not None and robot.handle_handshake(reply) is None, "no reply to the robot's first message"
+    assert peer.state == "est" and robot.is_established and peer.sc.remote_static == robot_pin
+    robot.request_rekey()
+    with contextlib.redirect_stdout(io.StringIO()):
+        peer.feed(robot.seal_message(build_packet(0x01, bytes(8))))
+    assert (peer.sensors, peer.client_rekeys, peer.rekey_pending) == (1, 1, 0), vars(peer)
+    assert peer.role == "client"
+    drive = build_packet(PKT_ACTUATOR, actuator_payload(60, 60))
+    kind, payload = robot.open_frame(peer.seal(drive))
+    assert (kind, payload) == (m.SecureChannel.RECORD_DATA, drive)
+
+    stranger = link.IkChannel(os.urandom(m.DH_LEN), pin, is_initiator=True)
+    try:
+        EncPeer(link, ident).feed(stranger.start_handshake())
+    except m.LinkViolation:
+        pass
+    else:
+        raise AssertionError("a robot with another static key was accepted")
+
+    def dial(sock, chan):
+        sock.sendall(chan.start_handshake())
+        head = link._recv_exact(sock, m.FRAME_HEAD)
+        chan.handle_handshake(head + link._recv_exact(sock, m.handshake_frame_size(head) - m.FRAME_HEAD))
+
+    a, b = socket.socketpair()
+    robot2 = link.IkChannel(robot_sk, pin, is_initiator=True)
+    t = threading.Thread(target=dial, args=(b, robot2))
+    t.start()
+    conn = SealedConn.accept(a, ident, timeout=5.0)
+    t.join()
+    assert conn is not None and robot2.is_established, "SealedConn.accept did not complete the handshake"
+    conn.sendall(drive)
+    head = link._recv_exact(b, m.FRAME_HEAD)
+    wire = head + link._recv_exact(b, robot2.frame_size(head) - m.FRAME_HEAD)
+    assert robot2.open_frame(wire) == (m.SecureChannel.RECORD_DATA, drive)
+    a.close()
+    b.close()
+
+    a, b = socket.socketpair()
+    stranger = link.IkChannel(os.urandom(m.DH_LEN), pin, is_initiator=True)
+    b.sendall(stranger.start_handshake())
+    with contextlib.redirect_stdout(io.StringIO()):
+        refused = SealedConn.accept(a, ident, timeout=5.0)
+    assert refused is None, "SealedConn.accept took a robot that is not the pinned one"
+    a.close()
+    b.close()
+
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "robot.pin")
+        with open(path, "w", encoding="ascii") as f:
+            f.write(robot_pin.hex() + "\n")
+        loaded = load_identity(path)
+        assert loaded.robot_pin == robot_pin and loaded.static_key == COMPANION_SK
+        with open(path, "w", encoding="ascii") as f:
+            f.write(robot_pin.hex()[:-2] + "\n")
+        try:
+            load_identity(path)
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError("a short robot pin was accepted")
+
+
+def selftest() -> int:
+    """The framing, then the link v3 handshake and session code."""
+    selftest_framing()
+    selftest_link()
+    print("[fake-companion] selftest ok — Noise_IK v3 matches the Rust vectors", flush=True)
     return 0
 
 
@@ -783,7 +868,7 @@ def script_lies() -> list:
     ]
 
 
-def serve(host: str, port: int, duration: float, emergency: bool, psk: bytes) -> int:
+def serve(host: str, port: int, duration: float, emergency: bool, ident: LinkIdentity) -> int:
     """Accept, DRAIN, and answer the ring-3 client with ActuatorCmd frames.
 
     **Why draining is not optional.** An earlier stand-in accepted, read with a
@@ -797,7 +882,7 @@ def serve(host: str, port: int, duration: float, emergency: bool, psk: bytes) ->
     **Why it tells the dialers apart by their first message.** Two dialers
     reach this port — the kernel's own companion link and ring 3's `companion_client`
     — and under QEMU's SLIRP the source port seen here is the translated one.
-    Both run the same Noise session, keyed the same, so the handshake does not
+    Both run the same Noise_IK session, so the handshake does not
     tell them apart either; the first message does (`EncPeer`). The kernel's
     link is drained and never answered, so it cannot race the ring-3 rows'
     ordering assertions with the script. And what each drives is separated
@@ -840,7 +925,7 @@ def serve(host: str, port: int, duration: float, emergency: bool, psk: bytes) ->
 
     conns = {}          # sock -> [addr, step, bytes_in]
     enc = {}            # sock -> EncPeer
-    sc_mod = load_secure_channel()
+    link = load_link()
     retired = []        # EncPeers of closed connections, for the summary
     accepts = 0
     sent = 0
@@ -855,7 +940,7 @@ def serve(host: str, port: int, duration: float, emergency: bool, psk: bytes) ->
             print(f"[fake-companion] accept #{accepts}", flush=True)
             # The client speaks first (on the encrypted link the TCP client is the Noise
             # initiator); this side only answers.
-            enc[c] = EncPeer(sc_mod, psk)
+            enc[c] = EncPeer(link, ident)
         except socket.timeout:
             pass
         except OSError as e:
@@ -1015,7 +1100,11 @@ def main() -> int:
     ap.add_argument("--gap", type=float, default=0.5,
                     help="seconds between frames, so each lands in its own "
                          "behaviour tick (the loop runs at 10 Hz)")
-    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--selftest", action="store_true",
+                    help="the framing, then the Noise_IK v3 handshake against the Rust "
+                         "vectors and this peer's session code (needs AzOSRobotBrain)")
+    ap.add_argument("--selftest-framing", action="store_true",
+                    help="the framing alone, which needs no AzOSRobotBrain")
     ap.add_argument("--serve", action="store_true",
                     help="answer SensorPackets with ActuatorCmd frames instead "
                          "of sending the lying script")
@@ -1049,46 +1138,59 @@ def main() -> int:
                     help="--serve only: append an emergency-stop command. Off "
                          "by default because in the kernel it is designed to "
                          "STICK, so it poisons anything asserted after it")
-    ap.add_argument("--link-key", type=str, default=None, metavar="FILE",
-                    help="the link key as 32 raw bytes at this path (the SAME "
-                         "bytes the robot image carries in its key sector): the "
-                         "Noise session every mode but --reconnect runs, companion "
-                         "side (AzOSRobotBrain's secure_channel). --serve also "
-                         "sends one companion-side REKEY per session")
+    ap.add_argument("--robot-pin", type=str, default=None, metavar="FILE",
+                    help="the robot's static public key as 64 hex digits at this path "
+                         "(`tools/sign/companion_pin_provision.py --robot-pin-out`, for the "
+                         "image the kernel boots): the Noise_IK session every mode but "
+                         "--reconnect runs, companion side (AzOSRobotBrain's secure_channel), "
+                         "accepts only that robot. --serve also sends one "
+                         "companion-side REKEY per session")
     ap.add_argument("--image", type=str, default=None, metavar="IMG",
-                    help="read the link key from ::LINK.KEY of this disk image "
-                         "(mtools) instead of --link-key; --kernel-estop-release "
+                    help="read the robot pin from ::ROBOT.PIN of this disk image "
+                         "(mtools) instead of --robot-pin; --kernel-estop-release "
                          "also signs for the id of its device record")
+    ap.add_argument("--noise-sk", default="",
+                    help="hex of the companion's static private key, whose public half the "
+                         "kernel's signed topology pins ([peer.companion] noise_pk); "
+                         "empty: the gate fixture key")
+    ap.add_argument("--print-pin", action="store_true",
+                    help="print the public half of the companion's static key (what the "
+                         "topology pins) and exit")
     ap.add_argument("--reconnect", action="store_true",
                     help="reset every connection after its first bytes, for "
                          "--duration seconds, so the client has to dial again")
     args = ap.parse_args()
 
+    if args.print_pin:
+        print(companion_pin(bytes.fromhex(args.noise_sk) if args.noise_sk else COMPANION_SK).hex())
+        return 0
+    if args.selftest_framing:
+        return selftest_framing()
     if args.selftest:
         return selftest()
     if args.reconnect:
         return reconnect(args.host, args.port, args.duration)
-    psk = load_psk(args.link_key, args.image)
+    ident = load_identity(args.robot_pin, args.image, args.noise_sk)
     if args.serve:
-        return serve(args.host, args.port, args.duration, args.emergency, psk)
+        return serve(args.host, args.port, args.duration, args.emergency, ident)
     if args.kernel_estop:
-        return kernel_estop(args.host, args.port, args.duration, args.gap, psk)
+        return kernel_estop(args.host, args.port, args.duration, args.gap, ident)
     if args.kernel_drive:
-        return kernel_estop(args.host, args.port, args.duration, args.gap, psk,
+        return kernel_estop(args.host, args.port, args.duration, args.gap, ident,
                             send_estop=False)
     if args.contained_clear:
         if not args.operator_priv:
             print("error: --contained-clear requires --operator-priv PATH", file=sys.stderr)
             return 1
         return contained_clear(args.host, args.port, args.wait, args.gap,
-                               args.operator_priv, psk, load_device_id(args.image))
+                               args.operator_priv, ident, load_device_id(args.image))
     if args.kernel_estop_release:
         if not args.operator_priv:
             print("error: --kernel-estop-release requires --operator-priv PATH",
                   file=sys.stderr)
             return 1
         return kernel_estop_release(args.host, args.port, args.duration,
-                                    args.gap, args.operator_priv, psk,
+                                    args.gap, args.operator_priv, ident,
                                     load_device_id(args.image), args.arming)
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1108,7 +1210,7 @@ def main() -> int:
         return 2
 
     print(f"[fake-companion] robot connected from {addr[0]}", flush=True)
-    conn = SealedConn.accept(conn, psk)
+    conn = SealedConn.accept(conn, ident)
     if conn is None:
         return 4
     with conn:

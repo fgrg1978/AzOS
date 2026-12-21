@@ -1,21 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Driver class traits, with no RISC-V in the crate, so host `cargo test`
-//! (`--target aarch64-apple-darwin`) can build them.
-//!
-//! The impls are `azos_drv_<class>` under `crates/drivers/<class>`, one crate
-//! per class. They pull RISC-V asm through `azos_arch` and do not compile on
-//! the host, which is why the traits and types live here.
-//!
-//! [`block`], [`console`], and [`net`] are the classes with a trait.
-//! [`recovery`] is what a block or network driver does when its device stops
-//! answering. The other classes are IDL interfaces (`azos_devif`), served by
-//! a kernel host or on an endpoint.
+//! No RISC-V in this crate, so host `cargo test` (`--target aarch64-apple-darwin`) can build the traits.
+//! Impls sit in `azos_drv_<class>` and pull RISC-V asm through `azos_arch`. Other classes are `azos_devif` interfaces.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub const API_LEVEL: u16 = 1;
+
+pub const API_LEVEL: u16 = 2;
 
 pub mod block;
 pub mod console;

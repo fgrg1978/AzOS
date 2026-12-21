@@ -72,6 +72,11 @@ pub fn now_ticks() -> u64 {
     Scale { mult: TO_TICKS.load(Ordering::Relaxed) }.apply(counter)
 }
 
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn ticks_to_counter_scale() -> Scale {
+    Scale { mult: TO_COUNTER.load(Ordering::Relaxed) }
+}
+
 /// Counter value at which the clock reaches `deadline`, never earlier. `u64::MAX` if it is out of range.
 #[cfg(target_arch = "aarch64")]
 #[inline]
@@ -81,7 +86,7 @@ pub fn ticks_to_counter(deadline: u64) -> u64 {
     }
     let counter = sysregs::read_cntvct_el0();
     let now = Scale { mult: TO_TICKS.load(Ordering::Relaxed) }.apply(counter);
-    let distance = Scale { mult: TO_COUNTER.load(Ordering::Relaxed) }.apply_ceil(deadline.saturating_sub(now));
+    let distance = ticks_to_counter_scale().apply_ceil(deadline.saturating_sub(now));
     counter.saturating_add(distance)
 }
 

@@ -1,22 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Entry of `tests/fuzz/seclog-fuzz` (`seclog_export`) and its replay in this
-//! suite: the forensic tool's reader and verifier (`seclog_verify::verify`,
-//! over `azos_seclog`'s line parser and `Verifier`) on an export the fuzzer
-//! writes. This file is `#[path]`-included by the fuzz crate.
-//!
-//! Input: a flag byte (bit 0: the live TPM anchor is the next field; bit 1: the
-//! last file is a console capture, not a log file), 32 anchor bytes, then
-//! files separated by NUL (a log line never holds one).
+//! Input: flags (bit 0: live TPM anchor present, bit 1: last file is console), then 32 anchor bytes.
+//! Files are NUL-separated because a log line cannot contain NUL.
 
 use azos_seclog::text::{self, Parsed};
 use seclog_verify::{parse_witness, render, verify, Options, Verdict};
 
 pub const HEADER: usize = 33;
 
-pub fn seclog_export(data: &[u8]) -> Verdict {
+pub fn seclog_export(data: &[u8]) -> (Verdict, usize) {
     if data.len() < HEADER {
-        return Verdict::Incomplete;
+        return (Verdict::Incomplete, 0);
     }
     let mut opts = Options::default();
     if data[0] & 1 != 0 {
@@ -38,18 +32,22 @@ pub fn seclog_export(data: &[u8]) -> Verdict {
         assert_eq!(r.verdict, Verdict::Evidence);
     }
     let _ = render(&r);
+    let mut checked = 0;
     for f in &files {
         for line in f.split(|&b| b == b'\n') {
-            round_trip(line);
+            if let Some(l) = seclog_verify::wire::parse(line) {
+                if l.module == seclog_verify::wire::SECURITY_MODULE && round_trip(l.msg) {
+                    checked += 1;
+                }
+            }
         }
     }
-    r.verdict
+    (r.verdict, checked)
 }
 
-/// A message the parser takes is rendered back to a message that parses to the
-/// same record: nothing a reader accepts changes under a rewrite by `logd`.
-fn round_trip(msg: &[u8]) {
-    let Some(Parsed::Record { env, payload }) = text::parse(msg) else { return };
+/// Accepted messages must survive a render and parse round trip unchanged.
+fn round_trip(msg: &[u8]) -> bool {
+    let Some(Parsed::Record { env, payload }) = text::parse(msg) else { return false };
     let mut out = [0u8; text::MSG_MAX];
     let n = text::render(&env, &payload, &mut out);
     let Some(Parsed::Record { env: e2, payload: p2 }) = text::parse(&out[..n]) else {
@@ -57,6 +55,7 @@ fn round_trip(msg: &[u8]) {
     };
     assert_eq!((env.seq, env.ts, env.clock, env.kind, env.len, env.cpu, env.flags), (e2.seq, e2.ts, e2.clock, e2.kind, e2.len, e2.cpu, e2.flags));
     assert_eq!(payload[..env.len as usize], p2[..env.len as usize]);
+    true
 }
 
 #[cfg(test)]
@@ -73,7 +72,7 @@ mod replay {
         assert!(n >= 3, "{n} inputs");
     }
 
-    /// Each seed that stands for a state of the log gets the verdict that state
+    /// Each seed must receive the verdict for its log state.
     /// has. The tampered ones are red under `canary-no-gap-check` and
     /// `canary-no-chain-check`, the off-device ones under
     /// `canary-no-external-check`.
@@ -81,6 +80,9 @@ mod replay {
     fn the_seeds_keep_the_verdicts_of_what_they_are() {
         let want = [
             ("whole_live_tpm", Verdict::Intact),
+            ("witness_of_a_cut_tail_extended", Verdict::Incomplete),
+            ("torn_tail", Verdict::Incomplete),
+            ("maximal_counters", Verdict::Evidence),
             ("whole_unanchored", Verdict::Incomplete),
             ("dropped_record", Verdict::Evidence),
             ("rewritten_record", Verdict::Evidence),
@@ -90,7 +92,9 @@ mod replay {
         let seeds = azos_fuzz_replay::inputs(DIR, "seclog", "seclog_export");
         for (name, v) in want {
             let (_, b) = seeds.iter().find(|(p, _)| p.ends_with(name)).unwrap_or_else(|| panic!("no seed {name}"));
-            assert_eq!(seclog_export(b), v, "{name}");
+            let (verdict, checked) = seclog_export(b);
+            assert_eq!(verdict, v, "{name}");
+            assert!(checked > 0, "{name} contained no records that round-tripped");
         }
     }
 }

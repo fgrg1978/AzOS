@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The union of what changed, as at most [`DAMAGE_MAX`] rectangles: the most
-//! one `Display::present` carries.
+//! Changed pixels, kept as at most [`DAMAGE_MAX`] rectangles. That is all
+//! one `Display::present` can carry.
 //!
-//! Adding a rectangle drops it when a held one already covers it, drops the
-//! held ones it covers, and when the list is full merges the pair whose
-//! bounding box wastes the fewest pixels: either the new rectangle into a
-//! held one, or two held ones to make room. So the list always covers every
-//! pixel ever added, and what it adds beyond them is the cheapest the greedy
-//! choice finds. The rectangles may overlap; each is copied by the display, so
-//! a pixel in two is copied twice, which is correct and costs little at six.
+//! Drop a rectangle that is already covered, and drop any held rectangle the
+//! new one covers. A full list merges the pair whose box adds the fewest
+//! pixels. Every added pixel stays covered, and the extra area is the
+//! smallest that one merge can get. Rectangles may overlap. The display
+//! copies each of them, so a shared pixel is copied twice. Six rectangles
+//! make that cheap.
 
 use crate::geom::{area, bounds, contains};
 use azos_devif::display::{Rect, DAMAGE_MAX};
@@ -29,7 +28,7 @@ impl Damage {
         self.len == 0
     }
 
-    /// The rectangles, to give to `Present::new`.
+    /// Rectangles to pass to `Present::new`.
     pub fn rects(&self) -> &[Rect] {
         &self.rects[..self.len]
     }
@@ -43,7 +42,8 @@ impl Damage {
         self.len -= 1;
     }
 
-    /// Add `r` (inside the 65535 x 65535 plane; an empty one adds nothing).
+    /// Add `r`. Keep it inside the 65535 x 65535 plane. An empty one adds
+    /// nothing.
     pub fn add(&mut self, r: Rect) {
         if r.is_empty() || self.rects().iter().any(|&h| contains(h, r)) {
             return;
@@ -64,7 +64,7 @@ impl Damage {
         if cfg!(feature = "canary-damage-drop") {
             return;
         }
-        // Full. The cheapest way to make room, in pixels the merge adds.
+        // Full. Merge the pair that adds the fewest pixels.
         let waste = |a: Rect, b: Rect| area(bounds(a, b)) as i64 - area(a) as i64 - area(b) as i64;
         let mut best = (waste(self.rects[0], r), 0usize, None::<usize>);
         for i in 0..self.len {
@@ -87,7 +87,7 @@ impl Damage {
                 self.rects[j] = r;
             }
         }
-        // The grown rectangle may now hold others.
+        // The grown rectangle may now cover others.
         let grown = self.rects[at];
         let mut kept = 0;
         for k in 0..self.len {

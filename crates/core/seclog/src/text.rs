@@ -1,21 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A security record's line in `logd`'s files: every canonical field, so a
-//! reader recomputes the chain from the text alone.
+//! One security record as `logd` writes it. Every canonical field is on the
+//! line, so a reader can rebuild the chain from the text alone.
 //!
 //! ```text
 //! v1 <seq> <ts> <clock> <kind> <cpu> <flags> <payload hex> [<what>]
 //! v1 seam
 //! ```
 //!
-//! Numbers are decimal, the payload lowercase hex (`len` bytes); the suffix is
-//! for eyes only. `seam` is where `logd` resumes from the ring's oldest record
-//! (a new boot, or files that no longer match): the next record may begin a
-//! boot. The tag is `v<major>` or `v<major>.<minor>`; another major is not read.
+//! Numbers are decimal. The payload is lowercase hex, `len` bytes, and the
+//! suffix is for eyes only. `seam` is where `logd` resumes from the ring's
+//! oldest record, after a new boot or files that no longer match. The next
+//! record may start a boot. The tag is `v<major>` or `v<major>.<minor>`.
+//! Another major is left unread.
 
 use crate::{kind, Envelope, Event, FormatError, Seal, Version, PAYLOAD, SURFACE, VERSION, VERSION_OF};
 
-/// Bytes of the longest message.
+/// Bytes of the longest line.
 pub const MSG_MAX: usize = 3 + 6 * 21 + 2 * PAYLOAD + 1 + 64;
 
 const SEAM: &[u8] = b"v1 seam";
@@ -50,7 +51,7 @@ impl Put<'_> {
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
-/// The message of record `env`, `payload` into `out`; its length.
+/// Write the line for `env` and `payload` into `out`. Returns the length.
 pub fn render(env: &Envelope, payload: &[u8], out: &mut [u8]) -> usize {
     let len = (env.len as usize).min(PAYLOAD).min(payload.len());
     let mut p = Put { out, n: 0 };
@@ -97,7 +98,7 @@ pub fn render(env: &Envelope, payload: &[u8], out: &mut [u8]) -> usize {
     p.n
 }
 
-/// The seam message into `out`; its length.
+/// Write the seam line into `out`. Returns the length.
 pub fn render_seam(out: &mut [u8]) -> usize {
     let mut p = Put { out, n: 0 };
     p.bytes(SEAM);
@@ -108,7 +109,7 @@ pub fn render_seam(out: &mut [u8]) -> usize {
 pub enum Parsed {
     Record { env: Envelope, payload: [u8; PAYLOAD] },
     Seam,
-    /// A record or seam of another major: not read.
+    /// Another major's record or seam. Left unread.
     Unsupported(FormatError),
 }
 
@@ -134,7 +135,6 @@ fn nib(c: u8) -> Option<u8> {
     }
 }
 
-/// `v<major>` or `v<major>.<minor>`.
 fn tag(t: &[u8]) -> Option<Version> {
     let t = t.strip_prefix(b"v")?;
     let (major, minor) = match t.iter().position(|&c| c == b'.') {
@@ -144,7 +144,7 @@ fn tag(t: &[u8]) -> Option<Version> {
     Some(Version::new(u16::try_from(major).ok()?, u16::try_from(minor).ok()?))
 }
 
-/// The record or seam a message names. `None`: a field out of range, or a payload of odd or too many digits.
+/// Record or seam the message names. `None` when a field is out of range, or the payload has an odd number of digits or too many.
 pub fn parse(msg: &[u8]) -> Option<Parsed> {
     let mut it = msg.split(|&b| b == b' ');
     let found = tag(it.next()?)?;

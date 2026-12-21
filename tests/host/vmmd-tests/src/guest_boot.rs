@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Booting a guest kernel: the ELF into guest RAM (`loader`), the device tree
-//! of a riscv64 or aarch64 guest read back with `azos_dtb` and by a walker of
-//! its own (`dtb`), the PVH start_info of an x86_64 guest read back with the
-//! x86 platform's own parser (`pvh`), and the three put together
-//! (`life::prepare`, `life::boot`).
+//! Guest boot: an ELF into RAM, the device tree, and PVH start info.
 
 use crate::dtb::{self, Config, DtbError};
 use crate::guest::{GuestMem, OutOfRam};
@@ -14,14 +10,11 @@ use crate::mmio::WINDOW;
 use crate::model::{self, Kind};
 use crate::pvh::{self, PvhError};
 
-/// The x86 platform's own reading of the boot information, the code the
-/// guest kernel runs.
+/// The x86 platform's own reading of the boot record.
 #[path = "../../../../arch/x86_64/src/firmware/bootinfo.rs"]
 mod bootinfo;
 
 const MIB: u64 = 1 << 20;
-
-// ── guest RAM ────────────────────────────────────────────────────────────
 
 /// Guest RAM at `base` that records every write.
 struct Mem {
@@ -70,9 +63,6 @@ impl GuestMem for Mem {
     }
 }
 
-// ── kernel files ─────────────────────────────────────────────────────────
-
-/// A `PT_LOAD` to build.
 #[derive(Clone)]
 struct Seg {
     vaddr: u64,
@@ -95,7 +85,6 @@ struct Elf {
     machine: u16,
     entry: u64,
     segs: Vec<Seg>,
-    /// A `PT_NOTE` holding these bytes.
     note: Option<Vec<u8>>,
     ty: u16,
     class: u8,
@@ -212,8 +201,6 @@ fn rv_kernel() -> (Elf, Vec<u8>, Vec<u8>) {
     (elf, text, data)
 }
 
-// ── the kernel loader ────────────────────────────────────────────────────
-
 #[test]
 fn segments_go_to_their_physical_addresses_and_bss_is_zero() {
     let (elf, text, data) = rv_kernel();
@@ -248,7 +235,6 @@ fn a_segment_that_holds_the_headers_still_gets_them_and_the_bytes_after() {
     let file = elf.build();
     let mut ram = Mem::new(RV_BASE, 4 * MIB);
     loader::load(&mut Bytes::new(file.clone()), &mut ram, Isa::Riscv64, &mut scratch()).unwrap();
-    // The segment's file bytes are the whole prefix of the file.
     let n = 64 + 56 + text.len();
     assert_eq!(ram.get(RV_BASE + 0x20_0000, n), &file[..n]);
     assert_eq!(&ram.get(RV_BASE + 0x20_0000, 4)[..], b"\x7fELF");
@@ -408,9 +394,7 @@ fn an_x86_kernel_without_a_usable_pvh_entry_is_refused() {
     assert_eq!(load_err(&e, Isa::X86_64, &mut ram), LoadError::NoPvhEntry);
 }
 
-// ── the device tree ──────────────────────────────────────────────────────
-
-/// The flattened tree, read by a parser that shares nothing with the builder.
+/// A second parser, sharing nothing with the builder.
 struct Node {
     path: String,
     props: Vec<(String, Vec<u8>)>,
@@ -744,8 +728,6 @@ fn a_configuration_with_no_tree_is_refused() {
     assert_eq!(dtb::build(&cfg(Isa::Aarch64, 1, &too_many, b""), &mut out), Err(DtbError::BadConfig));
 }
 
-// ── PVH ──────────────────────────────────────────────────────────────────
-
 fn pvh_blob(ram: u64, devices: &[(u64, u64, u32)], args: &[u8]) -> Result<Vec<u8>, PvhError> {
     let mut out = vec![0u8; pvh::MAX_BYTES];
     let n = pvh::build(&pvh::Info { ram_bytes: ram, devices, args }, &mut out)?;
@@ -801,8 +783,6 @@ fn the_pvh_blob_is_refused_when_it_cannot_be_right() {
     let mut small = vec![0u8; 100];
     assert_eq!(pvh::build(&pvh::Info { ram_bytes: 8 * MIB, devices: &[], args: b"" }, &mut small), Err(PvhError::Full));
 }
-
-// ── a guest, prepared and started ────────────────────────────────────────
 
 fn setup<'a>(isa: Isa, cpus: usize, args: &'a [u8]) -> Setup<'a> {
     Setup { isa, cpus, timebase_hz: 10_000_000, devices: &ALL, args }

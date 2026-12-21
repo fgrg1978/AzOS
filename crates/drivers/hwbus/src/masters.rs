@@ -1,44 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Which device-tree devices master the bus, by what their `compatible` names.
-//!
-//! A device tree says a node does DMA only sometimes (`dma-coherent`,
-//! `dma-noncoherent`, `iommus`, a `dma-ranges` above it): a non-coherent SoC's
-//! USB host or Ethernet MAC carries none of them. So the node's DMA properties
-//! are one source ([`crate::Device::may_master_bus`]) and this table is the
-//! other: the controllers known to move memory, the peripherals known not to,
-//! and a third answer, *unknown*, which reads as a master. Writing the
-//! registers of a master points it at any memory, so a node nobody classified
-//! is not trusted with a writable window.
-//!
-//! A master token matches as a substring of any `compatible` string, so a
-//! vendor's spelling of a family (`snps,dwc3`, `spacemit,k1-dwc3`) lands in the
-//! same row. A peripheral is known by its whole `compatible` string, never by
-//! a substring: a bare `i2c`, `uart` or `serial` in a name says what the
-//! register block is, not that it has no DMA engine of its own (Qualcomm's
-//! GENI serial engines, a vendor's UART with a built-in controller), so a
-//! name the table does not list is a master, and a device is added to the
-//! table after its binding was read. A master token wins over a peripheral
-//! name: `compatible` lists most specific first, and a node that names a
-//! controller anywhere is one. Only the first compatible decides a peripheral:
-//! a generic fallback after an unknown specific name (`ns16550a` behind
-//! `acme,uart-engine`) proves register compatibility, not the absence of DMA.
+//! `compatible` names a master, a peripheral, or neither. Neither is a master: programming one can point it at any memory, and many nodes carry no DMA property.
+//! A master token matches inside any string and wins. A peripheral matches the whole first string only, so `ns16550a` behind `acme,uart-engine` does not mean the block has no DMA.
+//! A bare `uart`, `i2c` or `serial` is not a peripheral. The register block can still own a DMA engine.
 
-/// What a device's `compatible` list says about its DMA.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DtRole {
-    /// A known bus master.
     Master,
-    /// Known to do no DMA of its own.
     Peripheral,
-    /// Neither list names it: treated as a master.
+    /// Neither list names it, so it is treated as a master.
     Unknown,
 }
 
-/// Controllers that read or write memory on their own: USB, Ethernet, SD/MMC,
-/// DMA engines, storage, GPU, display, video and camera blocks, PCIe hosts,
-/// and the serial engines with a DMA of their own (Qualcomm GENI and QUP,
-/// whose `iommus` sits on the wrapper above them).
+/// Substring match. GENI and QUP are here because their DMA is real even when `iommus` sits on the wrapper above them.
 const MASTERS: &[&str] = &[
     "dwc2", "dwc3", "xhci", "ehci", "ohci", "uhci", "usb", "cdns3", "cdnsp", "musb",
     "ethernet", "gmac", "dwmac", "stmmac", "emac", "eqos", "macb", "genet", "fec",
@@ -51,8 +25,6 @@ const MASTERS: &[&str] = &[
     "geni", "qup", "uartdm",
 ];
 
-/// Peripherals that only answer register accesses, by their whole
-/// `compatible` string.
 const PERIPHERALS: &[&str] = &[
     "arm,pl011", "ns16550a", "ns16550", "ns8250", "brcm,bcm2835-aux-uart",
     "arm,pl031", "google,goldfish-rtc",
@@ -67,7 +39,6 @@ const PERIPHERALS: &[&str] = &[
     "sony,imx219",
 ];
 
-/// The lx skeleton server's soft test nodes: no hardware behind them.
 #[cfg(feature = "foreign")]
 const FOREIGN_FIXTURES: &[&str] = &["azos,lx-test", "azos,lx-xz"];
 #[cfg(not(feature = "foreign"))]
@@ -76,12 +47,7 @@ const FOREIGN_FIXTURES: &[&str] = &[];
 /// Names the old substring rule took for peripherals; kept only for the canary.
 const BARE_TOKENS: &[&str] = &["uart", "serial", "rtc", "gpio", "i2c", "pwm", "wdt", "pinctrl", "thermal"];
 
-/// The role the `compatible` strings `list` (most specific first) give. A
-/// controller named anywhere makes a master. Otherwise the node is what its
-/// first, most specific, compatible says: a generic fallback listed after an
-/// unknown specific name (`"acme,uart-engine", "ns16550a"`) says only that the
-/// block is register-compatible with one, not that it has no DMA engine, so
-/// it is not decisive.
+/// Role of `list`, most specific first. A controller token anywhere is a master. Only the first string can make a peripheral.
 pub fn dt_role<'a>(list: impl Iterator<Item = &'a str>) -> DtRole {
     let (mut master, mut peripheral) = (false, false);
     for (i, c) in list.enumerate() {

@@ -13,6 +13,8 @@
 # cargo features: the allocator is a userspace library, not a kernel feature.
 # Defaults follow the SECURITY posture: every posture but `general` starts
 # with the quarantine, the free-chunk poison and the randomized placement on.
+# The guard pages around every block and large allocation are not a knob:
+# every build has them.
 
 config USER_ALLOC_QUARANTINE_KB
     int "Ring-3 allocator: quarantine of freed small chunks, KiB (0 = off)"
@@ -28,12 +30,12 @@ config USER_ALLOC_QUARANTINE_KB
       order when USER_ALLOC_RANDOMIZE is on, oldest first otherwise. 0
       turns the quarantine off: a freed chunk is reusable at once, and a
       double free is detected only until its chunk is allocated again.
-      Cost: the bytes are resident while held (Scudo's default is 256 KiB
-      per thread cache, this is per process). Large allocations are never
-      quarantined: they are unmapped on free and their address range is
-      never reused (the kernel's mmap only moves the break up and brk does
-      not shrink it; a kernel that lowered the break would void this), so a
-      stale pointer into one faults.
+      Cost: the bytes are resident while held (this is per process, not per
+      thread cache as in Scudo). Large allocations are never quarantined: they
+      are unmapped on free and their address range is never reused (the
+      kernel's mmap only moves the break up and brk does not shrink it; a
+      kernel that lowered the break would void this), so a stale pointer into
+      one faults.
 
 config USER_ALLOC_QUARANTINE_SLOTS
     int "Ring-3 allocator: quarantine entries"
@@ -71,25 +73,20 @@ config USER_ALLOC_RANDOMIZE
     help
       Which free chunk an allocation takes, the order a fresh block is
       handed out in, the position of a large allocation inside its pages
-      and the quarantine eviction order come from the kernel entropy pool
-      (SYS_ENTROPY_READ_TYPED, so the program's row needs the `entropy`
-      capability). Without it the allocator is deterministic: LIFO reuse,
-      fresh chunks in address order, large allocations ending exactly at
-      their guard page (the tightest overflow detection). A program
-      without the capability, or on a boot whose pool is unseeded, runs
-      deterministic and prints one line saying so, unless
-      USER_ALLOC_SEED_REQUIRED.
+      and the quarantine eviction order come from the process random
+      generator. Native programs receive a seed at spawn without an Entropy
+      grant. A permitted weak seed still shuffles placement predictably.
+      Without seed bytes, placement follows address order for fresh chunks
+      and LIFO for reuse. The allocator reports either degraded state once.
 
 config USER_ALLOC_SEED_REQUIRED
-    bool "Ring-3 allocator: fault when no kernel entropy is available"
-    default y if SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
-    default n
+    bool "Ring-3 allocator: fault when no kernel entropy is available" if SECURITY_GENERAL
+    default n if SECURITY_GENERAL
+    default y
     help
-      The header checksum is keyed and the placement randomized from one
-      read of the entropy pool at the first allocation. With this on, a
-      program that cannot get it (no `entropy` capability, unseeded pool)
-      takes a recorded fault there instead of running with a predictable key and
-      placement.
+      Require strong bytes for the header checksum and chunk placement on
+      first allocation. A missing or weak draw faults before mapping any
+      heap memory. Required outside General. General can opt in.
 
 config USER_ALLOC_POISON_FREED
     bool "Ring-3 allocator: poison freed chunks and check the poison"
@@ -99,21 +96,11 @@ config USER_ALLOC_POISON_FREED
       A freed chunk's first 512 bytes are filled with a fixed byte and
       checked when it leaves quarantine (or, without quarantine, when it is
       handed out again): a write through a stale pointer is a recorded
-      fault, not silent corruption. Cost: a fill and a compare of up to 512
-      bytes per free.
+      fault, not silent corruption. Cost: a fill and a compare of that prefix
+      per free.
 
-config USER_ALLOC_GUARD_PAGES
-    bool "Ring-3 allocator: guard pages around blocks and large allocations"
-    default y
-    help
-      Every block and every large allocation is mapped between two
-      PROT_NONE reservations (mmap with prot 0: the range is reserved, no
-      page is mapped, a touch kills the task). Costs address space and two
-      extra mmap calls per mapping, no frames. Off: blocks and large
-      allocations are mapped back to back.
-
-# MITIGATION_SPECTRE_V1_INDEX, INFER_MODEL_SIG_REQUIRED and CONSOLE_LOCKDOWN moved
-# to the Mitigations menu (config/axes/Kconfig.security).
+# MITIGATION_SPECTRE_V1_INDEX and CONSOLE_LOCKDOWN moved to the Mitigations menu
+# (config/axes/Kconfig.security).
 
 # ---------------------------------------------------------------------------
 # Hardware control-flow integrity (plan item I4)
@@ -230,33 +217,9 @@ config PT_PROTECTION
 # ---------------------------------------------------------------------------
 # Allocator hardening (audit findings D and E, allocator side)
 # ---------------------------------------------------------------------------
-
-config SLAB_HARDENED
-    bool "Harden the slab and buddy free lists (obfuscated links, safe unlink)"
-    default y
-    help
-      Slab: the link a freed object keeps in its first word is stored as
-      next ^ secret ^ byteswap(address of the word) (Linux SLAB_FREELIST_
-      HARDENED), with one secret per slab page. Every pop checks that the
-      decoded link is null or the start of an object inside the same slab;
-      every free checks that the pointer is an object of the slab and is not
-      the one freed last. The list of slabs with room is unlinked only if
-      prev->next == self and next->prev == self. Buddy: a block leaves its
-      free list only if both neighbours link back to it and its descriptor
-      still names the order of the list. Each failure panics with the
-      addresses involved (the panic record is the crash-log entry).
-      Release builds included: nothing here is a debug_assert.
-
-      On in every build, certifiable ones too: the checks and the secret
-      never change which object or block an allocation returns, so they
-      cost no determinism. Cost: one xor per link, one range test and one
-      remainder per slab pop and free, two loads per buddy unlink.
-      Secret source: the entropy pool, drawn with interrupts on when a slab
-      page is created and the pool is seeded; before that, or when the page
-      is created with interrupts masked, the timer tick mixed with the
-      page address. A weak secret still defeats a blind overwrite of a link
-      but not an attacker who knows the boot timing; the pool-seeded ones
-      are not guessable.
+#
+# The slab and buddy free-list checks (obfuscated slab links, safe unlink)
+# are not a knob: every build has them (Documentation/memory.md).
 
 config ALLOC_RANDOM
     bool "Randomize allocation order (slab carve order, buddy list order)"
@@ -267,9 +230,8 @@ config ALLOC_RANDOM
       first handed out in a random order (a random start and a random step
       coprime with the object count, drawn per page) instead of ascending
       addresses, so the neighbour of an object cannot be predicted from the
-      allocation sequence. Buddy: once the entropy pool has been drawn
-      (the slab layer feeds the page allocator a word with every slab page
-      it creates), and every block pushed after that goes to the head or
+      allocation sequence. Once the pool is seeded, each new slab feeds a
+      separate word to the buddy allocator. Blocks it pushes go to the head or
       the tail of its list on a random bit. Each free list is also rotated
       once by a random number of blocks, at boot when the entropy pool is
       seeded (no seed at boot: no rotation). Blocks pushed before the first
@@ -335,10 +297,10 @@ choice
 
       The seed is the CPU's source (RNDRRS with A64_RNG, the `seed` CSR with
       RV_ZKR, RDSEED then RDRAND with X86_RDSEED / X86_RDRAND, each unless its
-      own choice is n), mixed with the device tree's `/chosen/kaslr-seed` and
-      `/chosen/rng-seed` when the loader supplies them (x86_64's PVH start-info
-      carries no tree). The boot erases those properties after reading them, as
-      Linux does. The seed is what `probe` looks for and `require` insists on.
+      own choice is n), mixed with the device tree's /chosen/kaslr-seed when
+      supplied. The boot erases that value after reading it. x86_64's PVH
+      start-info carries no tree. The seed is what probe looks for and
+      require insists on.
 
       n: the link address is the run address, the image is not
       position-independent and the boot code is absent. probe: slide when
@@ -347,13 +309,13 @@ choice
       console exists (the PL011 on aarch64, SBI's console on riscv64, COM1 on
       x86_64).
 
-      Cost: the relocation table is part of the image (24 bytes per
-      pointer-bearing word: tens of KiB), the boot applies it once (a few
-      hundred thousand cycles), and position-independent code loads statics
-      through PC-relative addressing as before while function and vtable
-      tables become relocated data. Not a cost at run time otherwise, except
-      that `virt_to_phys` of an address in the image window takes the image's
-      recorded base instead of the one constant (an add and a compare more).
+      Cost: the relocation table is part of the image (one entry per
+      pointer-bearing word), the boot applies it once, and
+      position-independent code loads statics through PC-relative addressing
+      as before while function and vtable tables become relocated data. Not a
+      cost at run time otherwise, except that `virt_to_phys` of an address in
+      the image window takes the image's recorded base instead of the one
+      constant (an add and a compare more).
 
       The default is require for BUILD_TYPE_CERTIFIABLE and for
       SECURITY_HARDENED (an image that runs third-party code, or is certified,
@@ -435,7 +397,7 @@ config QOS_CONTROLLERS_MAX
       partition plan. A controller past this many is said on the console and
       left unprogrammed, so no partition counts as isolated by it: the
       controllers' smallest width and id range is what admission sees, and
-      a missing one would make that a lie. Costs 16 bytes a slot.
+      a missing one would make that a lie. Costs RAM per slot.
 
 config QOS_BW_MAX_PCT
     int "Memory-bandwidth cap of each non-default partition, percent (0: leave it)"

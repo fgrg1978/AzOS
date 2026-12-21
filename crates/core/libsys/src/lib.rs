@@ -1,59 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `libsys` — Userspace syscall wrapper library for azos.
-//!
-//! Provides safe Rust wrappers around the kernel's trap ABI so that
-//! no_std ELF programs can make syscalls without writing inline assembly.
-//!
-//! ABI convention (RISC-V 64):
-//!   a7 = syscall number
-//!   a0..a5 = arguments
-//!   ecall
-//!   a0 = return value (i64, negative = error)
-//!
-//! ABI convention (AArch64):
-//!   x8 = syscall number
-//!   x0..x5 = arguments
-//!   svc #0
-//!   x0 = return value (i64, negative = error)
-//!
-//! ABI convention (x86_64):
-//!   rax = syscall number
-//!   rdi, rsi, rdx, r10, r8, r9 = arguments
-//!   syscall
-//!   rax = return value (i64, negative = error)
-//!
-//! No program issues the trap instruction itself: every primitive loads the
-//! registers above and branches to its number's entry in the vDSO code page
-//! (`azos_abi::vdso::syscall_entry`), which traps and returns through the
-//! link register (`ra`, `x30`, `r12`). With Kconfig SYSCALL_VDSO_ONLY the
-//! kernel refuses a native trap from anywhere else.
-//!
-//! The RISC-V and AArch64 conventions are a direct, register-for-register
-//! analogue of each other (`x0..=x5` for `a0..=a5`, `x8` for `a7`); all three
-//! are documented in full, including what the kernel must preserve/clobber,
-//! in `crates/core/abi/src/syscall_nr.rs`'s "Register convention" section, the
-//! canonical home for this. Every raw `asm!` block below that issues a
-//! trap is `#[cfg(target_arch = ..)]`-selected within a single function
-//! body, so each wrapper is one function on every ISA and the codegen of one
-//! ISA is not touched by the branches of the others.
+//! `libsys`: the native syscall wrappers of AzOS for no_std programs. Every primitive loads the
+//! trap registers (number in a7, x8 or rax; arguments in a0..a5, x0..x5 or rdi rsi rdx r10 r8 r9) and
+//! branches to its number's vDSO entry (`azos_abi::vdso::syscall_entry`); with Kconfig SYSCALL_VDSO_ONLY
+//! the kernel refuses a trap from anywhere else. Register contract: `crates/core/abi/src/syscall_nr.rs`.
 
 #![no_std]
 
-// Every syscall primitive below selects its trap instruction per ISA; on
-// an ISA with no branch the build stops here instead of losing the trap.
+// Every primitive selects its trap per ISA: an ISA with no branch stops here.
 #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("libsys: no syscall instruction for this ISA (riscv32, riscv64, aarch64, x86_64)");
-// The full API (every item outside the rv32 subset) has a branch per 64-bit
-// ISA; a new 64-bit ISA stops here instead of losing those branches.
+// The full API has a branch per 64-bit ISA: a new one stops here.
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64", target_pointer_width = "32")))]
 compile_error!("libsys: the full API has no branch for this 64-bit ISA");
 
-// riscv32 (AzOS-micro) has the small API of `rv32`, the typed modules, and
-// none of the rest: the rest is written in 64-bit words (the rings need
-// 64-bit atomics, the syscall wrappers take `u64`), and truncating those
-// silently is worse than not compiling. `word64!` wraps every item of that API; it is the one cfg for
-// the whole of it.
+// riscv32 (AzOS-micro) has only `rv32`'s API and the typed modules: the rest is written in 64-bit
+// words, and truncating them silently is worse than not compiling. `word64!` gates all of it.
 #[cfg(target_arch = "riscv32")]
 mod rv32;
 #[cfg(target_arch = "riscv32")]
@@ -65,33 +27,39 @@ macro_rules! word64 {
     ($($item:item)*) => { $( #[cfg(not(target_arch = "riscv32"))] $item )* };
 }
 
-// The process entry: the target spec names `_azos_entry` for every native
-// image (`-e`, sdk/targets/*.json). A `std` program gets it from
-// `azos_stdrt` and a C program from relibc (`tools/build/sdk_cargo.py` and
-// `tools/build/relibc_build.sh` build with `--cfg azos_std`); any other
-// program's `_start` is a Rust function, entered from here with the kernel's
-// argument registers untouched (the spawn startup block arrives in the second).
-//
-// riscv64 and aarch64: a tail jump.
+// The process entry the target spec names (`-e _azos_entry`). `std` and C programs take it from
+// stdrt and relibc (`--cfg azos_std`); here it reaches `_start` with the kernel's first two argument registers intact; before `_start`, `rand::init` takes the tagged seed slot in the third.
 #[cfg(all(target_arch = "riscv64", target_os = "azos", not(azos_std)))]
 core::arch::global_asm!(
     ".globl _azos_entry",
     ".type _azos_entry, @function",
     "_azos_entry:",
+    "    addi sp, sp, -16",
+    "    sd a0, 0(sp)",
+    "    sd a1, 8(sp)",
+    "    mv a0, a2",
+    "    call {keep}",
+    "    ld a0, 0(sp)",
+    "    ld a1, 8(sp)",
+    "    addi sp, sp, 16",
     "    j _start",
     ".size _azos_entry, . - _azos_entry",
+    keep = sym rand::init,
 );
 #[cfg(all(target_arch = "aarch64", target_os = "azos", not(azos_std)))]
 core::arch::global_asm!(
     ".globl _azos_entry",
     ".type _azos_entry, %function",
     "_azos_entry:",
+    "    stp x0, x1, [sp, #-16]!",
+    "    mov x0, x2",
+    "    bl {keep}",
+    "    ldp x0, x1, [sp], #16",
     "    b _start",
     ".size _azos_entry, . - _azos_entry",
+    keep = sym rand::init,
 );
-// x86_64 (System V): the kernel starts an image with rsp 16-byte aligned, and
-// a function expects rsp + 8 aligned (a `call` pushed its return address):
-// realign, call `_start`, never return.
+// x86_64: the kernel enters with rsp 16-aligned; a function expects rsp + 8 aligned.
 #[cfg(all(target_arch = "x86_64", target_os = "azos", not(azos_std)))]
 core::arch::global_asm!(
     ".globl _azos_entry",
@@ -99,9 +67,16 @@ core::arch::global_asm!(
     "_azos_entry:",
     "    xor ebp, ebp",
     "    and rsp, -16",
+    "    push rdi",
+    "    push rsi",
+    "    mov rdi, rdx",
+    "    call {keep}",
+    "    pop rsi",
+    "    pop rdi",
     "    call _start",
     "    ud2",
     ".size _azos_entry, . - _azos_entry",
+    keep = sym rand::init,
 );
 
 #[cfg(not(target_arch = "riscv32"))]
@@ -122,9 +97,7 @@ pub use lock::{Lock, LockGuard};
 #[cfg(not(target_arch = "riscv32"))]
 pub mod dev;
 
-// The typed calls: free functions over `Cap<T>` that answer `Result<_, E>`
-// with E the call's family error (`azos_abi::call_error`). One source on every
-// ISA; riscv32 gives them its word layer (`rv32.rs`).
+// The typed calls: free functions over `Cap<T>` answering the call family's error (`azos_abi::call_error`).
 pub mod caps;
 #[cfg(not(target_arch = "riscv32"))]
 pub mod device;
@@ -154,23 +127,14 @@ pub use azos_abi::fs::{NodeKind, OpenFlags, Stat};
 pub use azos_abi::mem::{MapFlags, Prot};
 
 word64! {
+pub mod rand;
 use core::arch::asm;
 
-/// `#[main]` and `#[test]` (`azos_libsys_macros`): a program's entry and panic
-/// handler, and a test for [`utest`]. Import this crate as `azos` to write
-/// `#[azos::main]`.
+/// `#[main]` and `#[test]`; import this crate as `azos` to write `#[azos::main]`.
 pub use azos_libsys_macros::{main, test};
-// The rings over shared memory (`azos_rings::region`, so the kernel can
-// produce into them): every item at this crate's root.
+// The shm rings (`azos_rings::region`), at this crate's root.
 pub use azos_rings::region::*;
 
-// ---------------------------------------------------------------------------
-// Syscall numbers.
-//
-// `crates/core/abi` is the single source of truth (`crates/core/abi/src/syscall_nr.rs`).
-// These names are imported, not restated, so a number can no longer drift
-// between the kernel-facing definition and this userspace wrapper crate.
-// ---------------------------------------------------------------------------
 use azos_abi::syscall_nr::{CAP_INFO_ENDPOINT, CAP_INFO_LOOKUP, CAP_INFO_QUERY};
 use azos_abi::syscall_nr::{
     SYS_EXIT, SYS_INVOKE,
@@ -198,62 +162,23 @@ pub const SENSOR_TYPE_GPIO_FLAGS: u64 = azos_abi::sensor_sample::instance::FLAGS
 pub const SENSOR_TYPE_CAMERA: u64 = azos_abi::sensor_sample::instance::CAMERA as u64;
 pub const SENSOR_TYPE_POWER: u64 = azos_abi::sensor_sample::instance::POWER as u64;
 
-// Untyped shared memory (F00.4). `SYS_IPC_MAP` is gated to the region's
-// creator (`dispatch.rs`, SYS_IPC_MAP arm) — cross-task sharing is the
-// typed `Cap<Shm>` path's job, not this one.
-
-// Cap<T> typed IPC. Numbers come from
-// `crates/core/abi/src/syscall_nr.rs` via the `use` above — no longer mirrored
-// or independently diffed here.
-
 /// The filter profiles of [`domain::filter`].
 pub const PROFILE_UNRESTRICTED: u64 = 0;
 pub const PROFILE_NET: u64 = 1;
 pub const PROFILE_MINIMAL: u64 = 2;
 
-// ---------------------------------------------------------------------------
-// vDSO — zero-ecall kernel time queries
-// ---------------------------------------------------------------------------
-
-/// User-space virtual address of the vDSO page.
-///
-/// Single source: `azos_abi::vdso::VDSO_USER_BASE`. Both `crates/core/mm`
-/// (kernel side, maps the page) and this crate (ring 3, reads it directly
-/// without a syscall) depend on `abi`, so the same numeric value reaches
-/// both compilations without being restated.
+/// The vDSO page's user address (`azos_abi::vdso`).
 use azos_abi::vdso::VDSO_USER_BASE;
 
-/// Read the monotonic uptime tick counter from the vDSO page without issuing
-/// an ecall.
-///
-/// **"falls back to 0" is true only if the page exists and reads bad
-/// magic.** `vdso_read_u64` checks the magic word before trusting the rest of
-/// the page and returns 0 on a mismatch — but that check is itself a read of
-/// byte 0, through the same raw pointer at [`VDSO_USER_BASE`]. If the kernel
-/// never mapped anything there (the vDSO mapping in
-/// `crates/core/sched/src/process.rs` is skipped on VF2/K1 with
-/// DTB-sized real RAM — the `VDSO_FITS_BELOW_USER_CEILING` gate can be false,
-/// or `vdso::vdso_phys()` can be 0), that first read is a load from an unmapped page and the task
-/// takes a page fault. There is **no software fallback for that case**: a
-/// missing PTE faults before any value is available to branch on. Do not
-/// call this (or [`vdso_now_ns`], or [`vdso_rdtime_native`], which reads the
-/// same page unconditionally) on a board that has not itself proven the vDSO
-/// page is mapped this run; [`uptime`] is the one caller in this file for
-/// which that matters and it is not proven safe either (see its own doc).
-/// The real fix is on the kernel side: always map a page at
-/// `VDSO_USER_BASE`, zero-filled (magic 0) when the real one cannot be
-/// placed, so the read this function does is always into mapped memory and
-/// "falls back to 0" becomes true again.
-///
+fn vdso_user_base() -> usize {
+    VDSO_USER_BASE
+}
+
+/// The monotonic uptime tick counter from the vDSO page, with no trap; 0 when the page has bad magic.
 /// # Safety
-/// Reads from a read-only page the kernel is expected, but not guaranteed on
-/// every board, to have mapped into this process. See above.
+/// Faults where the kernel mapped no page at [`VDSO_USER_BASE`]: no software fallback can catch that.
 pub fn vdso_uptime_ticks() -> u64 {
-    // uptime_ticks is at byte offset 16 (magic u32 + kernel_version u32 +
-    // seq u32 + flags u32). Offset 8 is `seq` itself: reading it returned the
-    // seqlock counter, which advances by 2 per publish and so still looks
-    // like a plausible monotonic tick counter — which is why this went
-    // unnoticed. See the layout comment in `vdso_read_u64` below.
+    // Offset 16; offset 8 is the seqlock counter, which also looks monotonic.
     unsafe { vdso_read_u64(16) }
 }
 
@@ -262,39 +187,17 @@ pub fn vdso_uptime_ms() -> u64 {
     unsafe { vdso_read_u64(24) } // uptime_ms at byte offset 24
 }
 
-/// Frequency of the `time` counter, in Hz, or 0 if the kernel does not
-/// publish it.
+/// Frequency of the `time` counter in Hz, or 0 when the kernel publishes none.
 pub fn vdso_timebase_hz() -> u64 {
     unsafe { vdso_read_u64(32) } // timebase_hz at byte offset 32
 }
 
-/// **Exact** monotonic nanoseconds, with no syscall.
-///
-/// **Why this exists when `vdso_uptime_ms` already does.** That value is
-/// refreshed by the timer ISR, so its granularity is the tick period: at
-/// 100 Hz, **10 milliseconds**. Cheap to read and late to arrive.
-///
-/// This does what the Linux vDSO does: read the hardware counter in ring 3
-/// ([`read_time_csr`]: `rdtime`, `scounteren.TM` enabled, on riscv64) and
-/// convert using the frequency the page publishes. The result is exact to the nanosecond for
-/// the price of one CSR read and two divisions.
-///
-/// The division is done in two steps **to avoid overflow**: `ticks *
-/// 1_000_000_000` leaves `u64` in about 30 minutes at 10 MHz, and a monotonic
-/// clock that wraps after half an hour is worse than no clock at all.
-///
-/// Returns 0 if the page publishes no frequency — a kernel older than this, or
-/// one with no vDSO mapped.
-///
-/// Guarded by [`vdso_rdtime_native`], as [`uptime`] is: where the kernel's
-/// probe found the `time` read trapping, the reader takes the `ecall`.
+/// Exact monotonic nanoseconds with no trap: the counter read in ring 3 scaled by the published
+/// frequency ([`vdso_uptime_ms`] moves only per tick). 0 when the page publishes no frequency.
 pub fn vdso_now_ns() -> u64 {
     let hz = vdso_timebase_hz();
     if hz == 0 { return 0; }
-    // riscv64: `rdtime` traps where the kernel's probe said so: honour the
-    // vDSO flag and fall back to the ecall. aarch64: `cntvct_el0` is always EL0-readable
-    // and the vDSO flag is a riscv64 statement — reading through the flag
-    // there sent `uptime_ms`/`sleep` through DOMAIN_UPTIME's units (gate 182c).
+    // aarch64: `cntvct_el0` is always EL0-readable; the vDSO flag is a riscv64 statement.
     #[cfg(target_arch = "aarch64")]
     let ticks = read_time_csr();
     #[cfg(not(target_arch = "aarch64"))]
@@ -302,15 +205,9 @@ pub fn vdso_now_ns() -> u64 {
     ticks_to_ns(ticks, hz)
 }
 
-/// The real, TAI and boot offsets the kernel published in the vDSO page
-/// (`azos_abi::vdso::VDSO_CLOCK_WORDS_OFFSET`), read under their own
-/// seqlock; all zero if no vDSO is mapped (bad magic), when every clock reads
-/// as the monotonic one.
+/// The real, TAI and boot offsets from the vDSO page, under their own seqlock; all zero without a page.
 pub fn vdso_clock_offsets() -> ClockOffsets {
-    // SAFETY: the page is mapped at VDSO_USER_BASE for every user task
-    // (see `vdso_read_u64` for the board where it is not, and the magic
-    // check in `page_clock_offsets`); `ClockWords` only loads here and the
-    // page is 4 KiB.
+    // SAFETY: the vDSO page is mapped (magic checked in `page_clock_offsets`); `ClockWords` fits in it.
     unsafe {
         pure::page_clock_offsets(
             core::ptr::read_volatile(VDSO_USER_BASE as *const u32),
@@ -319,36 +216,20 @@ pub fn vdso_clock_offsets() -> ClockOffsets {
     }
 }
 
-/// Now, in nanoseconds, on clock `id`, with no syscall: the vDSO's monotonic
-/// clock ([`vdso_now_ns`]) plus the published offset of `REAL`, `TAI` or
-/// `BOOT` ([`vdso_clock_offsets`]). `MONO` reads no offset. The other ids
-/// are reserved numbers and return [`ClockError::Unsupported`]. Before a time
-/// source has set the wall clock, `REAL` and `TAI` read as `MONO`.
-///
-/// A deadline in a v2 message (`MsgDesc::deadline`) is read on the clock named
-/// by its `clock_id`, so `clock_now(MONO)` is what a caller adds its budget
-/// to.
+/// Now in ns on clock `id`, no trap: [`vdso_now_ns`] plus the published `REAL`, `TAI` or `BOOT` offset
+/// (zero until the wall clock is set); other reserved ids are [`ClockError::Unsupported`].
 pub fn clock_now(id: ClockId) -> Result<u64, ClockError> {
     clock_now_with(id, vdso_now_ns, vdso_clock_offsets)
 }
 
-/// The clock read in ring 3: the RISC-V `time` CSR (`scounteren.TM` is set in
-/// `trap_init`), on aarch64 the generic timer's virtual counter `cntvct_el0`
-/// and on x86_64 the TSC, both scaled to the kernel clock's ticks.
-///
-/// On aarch64 the kernel sets `CNTKCTL_EL1.EL0VCTEN` at boot (the analogue of
-/// `scounteren.TM`) and publishes the same vDSO page as on the other ISAs, so
-/// [`vdso_now_ns`] reads the counter there unconditionally: the vDSO `flags`
-/// bit [`vdso_rdtime_native`] reads is a RISC-V statement, and `cntvct_el0`
-/// never traps from EL0.
+/// The clock counter read in ring 3: `rdtime` (riscv64), `cntvct_el0` (aarch64) or the TSC (x86_64),
+/// the latter two scaled to the kernel clock's ticks.
 #[inline(always)]
 fn read_time_csr() -> u64 {
     let t: u64;
     #[cfg(target_arch = "riscv64")]
     unsafe { core::arch::asm!("rdtime {}", out(reg) t, options(nomem, nostack)); }
-    // aarch64: the counter turned into the kernel clock's TIMER_FREQ ticks with
-    // the multiplier the kernel published (`azos_abi::vdso::VDSO_COUNTER_MULT_OFFSET`,
-    // written once before any user task: no seqlock); the kernel's `now_ticks`.
+    // aarch64: scaled by the multiplier the kernel published once before any user task.
     #[cfg(target_arch = "aarch64")]
     {
         let c: u64;
@@ -357,10 +238,7 @@ fn read_time_csr() -> u64 {
         let mult = unsafe { core::ptr::read_volatile((VDSO_USER_BASE + azos_abi::vdso::VDSO_COUNTER_MULT_OFFSET) as *const u64) };
         t = ((c as u128 * mult as u128) >> 32) as u64;
     }
-    // x86_64: the TSC (`CR4.TSD` clear, so `rdtsc` runs in ring 3), turned
-    // into the kernel clock's TIMER_FREQ ticks with the conversion the kernel
-    // published, the same arithmetic as its own `now_ticks`.
-    // Only reached when the vDSO says the counter is native.
+    // x86_64: `CR4.TSD` is clear, so `rdtsc` runs in ring 3; scaled as the kernel's `now_ticks`.
     #[cfg(target_arch = "x86_64")]
     {
         let (lo, hi): (u32, u32);
@@ -376,31 +254,15 @@ fn read_time_csr() -> u64 {
     t
 }
 
-/// Does the kernel say `rdtime` works from ring 3 here (vDSO `flags` bit 0)?
-///
-/// The kernel sets the bit when its boot-time trap-probe of the `time` CSR
-/// passes: the read is native, or M-mode firmware answers it (OpenSBI
-/// emulates `time` on a hart without the CSR, which is still cheaper than the
-/// `ecall`, whose handler reads the same CSR). It leaves the bit clear when
-/// the probe trapped and when built to force the trap.
+/// Does the kernel say the `time` CSR reads without a trap here (vDSO `flags` bit 0, its boot probe)?
 pub fn vdso_rdtime_native() -> bool {
-    // `flags` is written once, before any user task runs: no seqlock, like
-    // the timebase and the magic. The bit can only go clear later (x86_64's
-    // TSC demoted, `azos_mm::vdso::vdso_clear_flags`), so it is read on
-    // every call.
+    // Written before any user task, but it can go clear later (x86_64 TSC demoted): read every call.
     unsafe { rdtime_is_native(vdso_read_u32(0), vdso_read_u32(12)) }
 }
 
-
-/// The CPU capabilities ring 3 may use ([`hwcap`]`::HWCAP_*`, numbered per
-/// ISA from 0): the kernel's AT_HWCAP analogue, detected at boot from the ID registers
-/// (aarch64), CPUID (x86_64) or the device tree (riscv64), each under its
-/// Kconfig policy. 0 when no vDSO page is mapped. Written once before any
-/// user task runs: no seqlock. Test a bit before taking an instruction's
-/// path; a clear bit means "take the fallback".
+/// The CPU capabilities ring 3 may use ([`hwcap`]`::HWCAP_*`), the AT_HWCAP analogue; 0 without a vDSO page.
 pub fn vdso_hwcap() -> u64 {
-    // SAFETY: the page is mapped at VDSO_USER_BASE (or zero-filled); the
-    // magic gates the read like every other field.
+    // SAFETY: the page at VDSO_USER_BASE is mapped (or zero-filled); the magic gates the read.
     unsafe {
         if vdso_read_u32(0) != VDSO_MAGIC {
             return 0;
@@ -409,33 +271,24 @@ pub fn vdso_hwcap() -> u64 {
     }
 }
 
-/// The page's layout version (`azos_abi::vdso::VDSO_LAYOUT_VERSION`). Written
-/// once before any user task runs: no seqlock.
+/// The page's layout version (`azos_abi::vdso::VDSO_LAYOUT_VERSION`).
 pub fn vdso_layout_version() -> u32 {
     // SAFETY: the page is mapped at VDSO_USER_BASE; the offset is inside it.
     unsafe { vdso_read_u32(azos_abi::vdso::VDSO_LAYOUT_VERSION_OFFSET) }
 }
 
-/// The version of the native ABI the running kernel implements
-/// (`azos_abi::ABI`), as it publishes it in the vDSO page. 0.0 when no page is
-/// mapped. Written once before any user task runs: no seqlock.
+/// The native ABI version the running kernel publishes in the vDSO page; 0.0 without a page.
 pub fn vdso_abi_version() -> azos_abi::version::Version {
-    // SAFETY: the page is mapped at VDSO_USER_BASE (or zero-filled); the offset
-    // is inside it.
+    // SAFETY: the page at VDSO_USER_BASE is mapped (or zero-filled); the offset is inside it.
     azos_abi::version::Version::from_word(unsafe { vdso_read_u32(azos_abi::vdso::VDSO_ABI_VERSION_OFFSET) })
 }
 
-/// Does the running kernel serve the ABI this program was built against: the
-/// same major, and a minor at least the program's? `false` is the answer a
-/// program refuses to continue on: its calls would mean something else, or
-/// name what this kernel does not have.
+/// Does the running kernel serve this program's ABI (the same major, a minor at least ours)?
 pub fn abi_matches() -> bool {
     kernel_serves(vdso_abi_version())
 }
 
-/// The ELF note that names the ABI version this program was built against. The
-/// kernel's loader reads it from the image's `PT_NOTE` and refuses a mismatch
-/// (see `azos_abi::ABI_VERSION`).
+/// The ELF note naming the ABI this program was built against; the loader refuses a mismatch.
 #[repr(C, align(4))]
 struct AbiNote {
     namesz: u32,
@@ -455,10 +308,7 @@ static ABI_NOTE: AbiNote = AbiNote {
     desc: azos_abi::ABI_VERSION,
 };
 
-/// The second capability word (the AT_HWCAP2 analogue,
-/// `azos_abi::vdso::VDSO_HWCAP2_OFFSET`): where an ISA's bits go once its
-/// [`vdso_hwcap`] word fills. No ISA defines a bit in it yet, so today it
-/// reads 0 everywhere.
+/// The second capability word (the AT_HWCAP2 analogue); no ISA defines a bit in it yet.
 pub fn vdso_hwcap2() -> u64 {
     // SAFETY: as `vdso_hwcap`.
     unsafe {
@@ -466,9 +316,7 @@ pub fn vdso_hwcap2() -> u64 {
     }
 }
 
-/// The bits of [`vdso_hwcap`]. Each ISA numbers its own from 0 and the word
-/// means what the running ISA's table says; `HWCAP_*_ALL` is each table's
-/// union (their meaning and gating: `crates/core/abi/src/vdso.rs`).
+/// The bits of [`vdso_hwcap`], numbered per ISA (`crates/core/abi/src/vdso.rs`).
 pub mod hwcap {
     pub use azos_abi::vdso::{
         HWCAP_A64_AES, HWCAP_A64_ALL, HWCAP_A64_ATOMICS, HWCAP_A64_BTI, HWCAP_A64_CRC32,
@@ -489,36 +337,24 @@ pub fn vdso_kernel_version() -> u32 {
     unsafe { vdso_read_u32(4) } // kernel_version at byte offset 4
 }
 
-/// Internal seqlock-aware u64 read from vDSO page at given byte offset.
-///
+/// Seqlock read of the u64 at `offset` in the vDSO page; 0 on bad magic.
 /// # Safety
 /// `offset` must be within the vDSO page (< 4096).
 #[inline]
 unsafe fn vdso_read_u64(offset: usize) -> u64 {
-    // Verify magic before trusting any data.
     let magic_ptr = (VDSO_USER_BASE) as *const u32;
     if core::ptr::read_volatile(magic_ptr) != VDSO_MAGIC {
         return 0;
     }
-    // VdsoData layout (matches mm/vdso.rs):
-    //   +0  magic:          u32
-    //   +4  kernel_version: u32
-    //   +8  seq:            u32  (seqlock counter)
-    //   +12 flags:          u32  (written once, see `vdso_rdtime_native`)
-    //   +16 uptime_ticks:   u64
-    //   +24 uptime_ms:      u64
-    //   +32 timebase_hz:    u64  (written once; the rest below too)
-    //   +40 hwcap:          u64
-    //   +48 counter_base, +56 ticks_base, +64 counter_mult: u64
-    //   +72 hwcap2:         u64
-    //   +80 layout_version: u32
+    // VdsoData (mm/vdso.rs): +0 magic u32, +4 kernel_version u32, +8 seq u32, +12 flags u32,
+    // +16 uptime_ticks, +24 uptime_ms, +32 timebase_hz, +40 hwcap, +48 counter_base, +56 ticks_base,
+    // +64 counter_mult, +72 hwcap2 (u64), +80 layout_version u32.
     let seq_ptr   = (VDSO_USER_BASE + 8)      as *const u32;
     let data_ptr  = (VDSO_USER_BASE + offset)  as *const u64;
 
     loop {
         let seq1 = core::ptr::read_volatile(seq_ptr);
         if seq1 & 1 != 0 {
-            // Write in progress — spin.
             core::hint::spin_loop();
             continue;
         }
@@ -533,16 +369,13 @@ unsafe fn vdso_read_u64(offset: usize) -> u64 {
     }
 }
 
-/// Internal u32 read from vDSO page at given byte offset (no seqlock — fields
-/// written once at init time so always consistent).
+/// The u32 at `offset` in the vDSO page, no seqlock: those fields are written once at init.
 #[inline]
 unsafe fn vdso_read_u32(offset: usize) -> u32 {
     core::ptr::read_volatile((VDSO_USER_BASE + offset) as *const u32)
 }
 
-// ---------------------------------------------------------------------------
-// The per-task vDSO page, futex waits on ring words, and SPSC rings over shm
-// ---------------------------------------------------------------------------
+// The per-task vDSO page, futex waits on ring words, and SPSC rings over shm.
 
 use azos_abi::vdso::{
     VDSO_TASK_MAGIC, VTP_CPU_TIME, VTP_LAST_READY_SITE, VTP_LAST_SAMPLE, VTP_MAGIC,
@@ -554,12 +387,8 @@ use azos_abi::vdso::{
 /// Where [`vdso_task_map`] mapped this process's per-task page; 0 = not yet.
 static VDSO_TASK_VA: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// Map this task's own vDSO page (`DOMAIN_VDSO_MAP`) and remember
-/// where: the user address. Idempotent.
-///
-/// A forked child does not inherit the mapping (the kernel gives a child no
-/// per-task page), and the remembered address is the
-/// parent's: a child calls this again before reading.
+/// Map this task's own vDSO page (`DOMAIN_VDSO_MAP`) and remember where. A forked child does not
+/// inherit it and calls this again.
 pub fn vdso_task_map() -> Result<usize, call_error::DomainError> {
     match domain_op(invoke_abi::DOMAIN_VDSO_MAP, [0; 4]) {
         r if r > 0 => {
@@ -579,8 +408,7 @@ fn vdso_task_read<T>(mut f: impl FnMut(usize) -> T) -> Option<T> {
     if base == 0 {
         return None;
     }
-    // SAFETY: `base` is the page `vdso_task_map` mapped read-only into this
-    // process; every offset below is inside it.
+    // SAFETY: `base` is the page `vdso_task_map` mapped read-only; every offset is inside it.
     unsafe {
         if core::ptr::read_volatile((base + VTP_MAGIC) as *const u32) != VDSO_TASK_MAGIC {
             return None;
@@ -602,8 +430,7 @@ fn vdso_task_read<T>(mut f: impl FnMut(usize) -> T) -> Option<T> {
     }
 }
 
-/// This task's own counters, from its page. See `VdsoTaskPage` in
-/// `crates/core/mm/src/vdso.rs` for what each is and how fresh.
+/// This task's own counters from its page (`VdsoTaskPage`, `crates/core/mm/src/vdso.rs`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VdsoTaskCounters {
     pub owner_tid: u32,
@@ -637,10 +464,8 @@ pub fn vdso_task_counters() -> Option<VdsoTaskCounters> {
     })
 }
 
-/// The receipt of this task's last refusal answered with one (its Domain's
-/// own number, `VTP_LAST_DECISION`), with the task id it was handed to: the
-/// pair a holder of the record-read authority resolves (`Decisions::resolve`).
-/// `None` before [`vdso_task_map`]; 0 is none yet. No syscall.
+/// The receipt of this task's last refusal and this task's id, the pair `Decisions::resolve` takes.
+/// `None` before [`vdso_task_map`]; 0 is none yet.
 pub fn vdso_last_decision() -> Option<(u32, u64)> {
     vdso_task_read(|b| unsafe {
         (
@@ -659,30 +484,24 @@ pub struct VdsoSensorValue {
     pub len: usize,
     /// Timebase counter when PUBLISHED into the page.
     pub stamp: u64,
-    /// When the value was ACQUIRED, on [`vdso_now_ns`]'s clock — the stamp
-    /// the sensor interface reports for the same read. 0 when unknown,
-    /// including on a page older than layout version 2.
+    /// When the value was acquired, on [`vdso_now_ns`]'s clock; 0 when unknown (layout < 2).
     pub acq_ns: u64,
 }
 
-/// Copy sensor `sensor_type`'s latest published value into `out`, without a
-/// syscall. `None` when the page is not mapped, the type has no slot, or
-/// nothing was published into it (the kernel publishes only bound sensors).
+/// Copy sensor `sensor_type`'s latest published value into `out`, with no trap. `None` without a
+/// page, a slot or a publication (only bound sensors are published).
 pub fn vdso_sensor_read(sensor_type: u32, out: &mut [u8]) -> Option<VdsoSensorValue> {
     if sensor_type as usize >= VTP_SENSOR_SLOTS {
         return None;
     }
     let slot = VTP_SENSORS + sensor_type as usize * VTP_SENSOR_STRIDE;
-    // Whole words inside the seqlock, bytes after it: a `copy_from_slice`
-    // per word here is a `memcpy` call per word, which cost ten times the
-    // read itself in the first measurement of this lane.
+    // Whole words inside the seqlock, bytes after: a `copy_from_slice` per word is a `memcpy` each.
     let mut w = [0u64; VTP_SENSOR_DATA_MAX / 8];
     let (mask, seq, len, stamp, acq_ns) = vdso_task_read(|b| unsafe {
         for (i, x) in w.iter_mut().enumerate() {
             *x = core::ptr::read_volatile((b + slot + VTP_SENSOR_DATA + i * 8) as *const u64);
         }
-        // Inside the seqlock with the payload it stamps; a page of another
-        // layout major reads as "unknown".
+        // A page of another layout major reads the acquire stamp as unknown.
         let page = azos_abi::version::Version::from_word(core::ptr::read_volatile((b + VTP_VERSION) as *const u32));
         let acq = if page.major == azos_abi::vdso::VDSO_TASK.major {
             core::ptr::read_volatile((b + slot + VTP_SENSOR_ACQ_NS) as *const u64)
@@ -697,10 +516,8 @@ pub fn vdso_sensor_read(sensor_type: u32, out: &mut [u8]) -> Option<VdsoSensorVa
             acq,
         )
     })?;
-    // `seq == 0` alone decides, not `mask` too: the KERNEL is what keeps an
-    // unbound sensor out of the page, and a reader that also filtered on the
-    // mask would hide a kernel that published one anyway — which is the
-    // failure `vsbench`'s scope canary exists to catch.
+    // `seq == 0` alone decides: filtering on `mask` too would hide a kernel that published an
+    // unbound sensor, the failure vsbench's scope canary catches.
     let _ = mask;
     if seq == 0 {
         return None;
@@ -715,11 +532,8 @@ pub fn vdso_sensor_read(sensor_type: u32, out: &mut [u8]) -> Option<VdsoSensorVa
     Some(VdsoSensorValue { seq, len: n, stamp, acq_ns })
 }
 
-
-/// [`futex_wait`] on a word named by address: the index words of a shm ring,
-/// which the ring code holds as a `usize` into a region this task maps. The
-/// kernel keys such a word by its region and offset, so the peer that maps the
-/// region elsewhere meets it on the same word.
+/// [`futex_wait`] on a word named by address (a shm ring's index word); the kernel keys it by region
+/// and offset, so a peer that maps the region elsewhere meets the same word.
 pub fn futex_wait_addr(addr: usize, expected: u32, timeout_ns: u64) -> isize {
     unsafe { syscall3(SYS_FUTEX_WAIT, addr as u64, expected as u64, timeout_ns) }
 }
@@ -734,17 +548,14 @@ const fn pi_op(op: u64, flags: u32) -> u64 {
     op << azos_abi::syscall_nr::FUTEX_OP_SHIFT | flags as u64
 }
 
-/// A PI futex call: `nr` on the word at `addr` with operation `op`, its
-/// flags, and the timeout (0 for a wake, which takes none).
+/// A PI futex call `nr` on the word at `addr`; `timeout_ns` 0 for a wake.
 fn pi_trap(nr: u64, addr: usize, op: u64, flags: u32, timeout_ns: u64) -> isize {
     // SAFETY: a plain call; the kernel checks the address.
     unsafe { syscall3(nr, addr as u64, pi_op(op, flags), timeout_ns) }
 }
 
-/// Take the PI word at `addr` (`SYS_FUTEX_WAIT`, `FUTEX_OP_PI_LOCK`): it holds
-/// its owner's native name ([`pi::PiLock`] is the lock built on it); blocks
-/// until this thread owns it, the owner running at least at this thread's
-/// attribute meanwhile. `timeout_ns` relative, 0: none.
+/// Take the PI word at `addr` (`FUTEX_OP_PI_LOCK`, see [`pi::PiLock`]); its owner runs at least at
+/// this thread's attribute meanwhile. `timeout_ns` relative, 0: none.
 pub fn futex_lock_pi_addr(addr: usize, timeout_ns: u64) -> isize {
     pi_trap(SYS_FUTEX_WAIT, addr, azos_abi::syscall_nr::FUTEX_OP_PI_LOCK, 0, timeout_ns)
 }
@@ -754,8 +565,7 @@ pub fn futex_trylock_pi_addr(addr: usize) -> isize {
     pi_trap(SYS_FUTEX_WAIT, addr, azos_abi::syscall_nr::FUTEX_OP_PI_TRYLOCK, 0, 0)
 }
 
-/// Release the PI word at `addr` to its top waiter (`SYS_FUTEX_WAKE`,
-/// `FUTEX_OP_PI_UNLOCK`).
+/// Release the PI word at `addr` to its top waiter (`FUTEX_OP_PI_UNLOCK`).
 pub fn futex_unlock_pi_addr(addr: usize) -> isize {
     pi_trap(SYS_FUTEX_WAKE, addr, azos_abi::syscall_nr::FUTEX_OP_PI_UNLOCK, 0, 0)
 }
@@ -769,9 +579,8 @@ pub(crate) fn status_of(r: isize) -> Result<(), azos_abi::error::Status> {
     }
 }
 
-/// [`futex_lock_pi_addr`] (`try_only`: [`futex_trylock_pi_addr`]) on a word
-/// that holds the names this process's threads gave themselves
-/// ([`futex_pi_name`]): a personality runtime's PI words.
+/// [`futex_lock_pi_addr`] (or the trylock) on a word holding the names this process's threads
+/// gave themselves ([`futex_pi_name`]): a personality runtime's PI words.
 pub fn futex_lock_pi_foreign_addr(addr: usize, timeout_ns: u64, try_only: bool) -> Result<(), azos_abi::error::Status> {
     use azos_abi::syscall_nr::{FUTEX_OP_PI_LOCK, FUTEX_OP_PI_TRYLOCK, FUTEX_PI_FOREIGN};
     let op = if try_only { FUTEX_OP_PI_TRYLOCK } else { FUTEX_OP_PI_LOCK };
@@ -784,8 +593,7 @@ pub fn futex_unlock_pi_foreign_addr(addr: usize) -> Result<(), azos_abi::error::
     status_of(pi_trap(SYS_FUTEX_WAKE, addr, FUTEX_OP_PI_UNLOCK, FUTEX_PI_FOREIGN, 0))
 }
 
-/// Name the calling thread `name` in foreign PI words (`FUTEX_OP_PI_NAME`;
-/// 0 drops the name).
+/// Name the calling thread `name` in foreign PI words (`FUTEX_OP_PI_NAME`; 0 drops it).
 pub fn futex_pi_name(name: u32) -> Result<(), azos_abi::error::Status> {
     status_of(pi_trap(SYS_FUTEX_WAKE, 0, azos_abi::syscall_nr::FUTEX_OP_PI_NAME, name, 0))
 }
@@ -800,17 +608,14 @@ pub struct RingStats {
     pub waits: u64,
     /// `SYS_FUTEX_WAKE` calls (the other side said it may be asleep).
     pub wakes: u64,
-    /// Waits that ended by timeout. A correct pair never times out in a
-    /// running exchange: each one is a wake that did not arrive.
+    /// Waits that ended by timeout: each one is a lost wake.
     pub timeouts: u64,
 }
 
-/// Backstop on every ring sleep. Never reached by a working pair (see
-/// [`RingStats::timeouts`]); it keeps a lost wake from hanging the caller.
+/// Backstop on every ring sleep, so a lost wake cannot hang the caller.
 pub const RING_WAIT_NS: u64 = 1_000_000_000;
 
-/// Sleep as `s` says, then withdraw the announcement (`woke`) whatever
-/// ended the wait.
+/// Sleep as `s` says, then withdraw the announcement (`woke`) whatever ended the wait.
 fn ring_sleep(s: RingSleep, woke: impl FnOnce(), stats: &mut RingStats) {
     if let RingSleep::Wait { addr, expected } = s {
         stats.waits += 1;
@@ -821,17 +626,8 @@ fn ring_sleep(s: RingSleep, woke: impl FnOnce(), stats: &mut RingStats) {
     }
 }
 
-/// Append `v`, sleeping while the ring is full. Enters the kernel only to
-/// sleep on a full ring or to wake a consumer that said it may be asleep.
-///
-/// Chain E commit 8: nothing this function holds lives across a trap but
-/// what the trap preserves. A native syscall clobbers the temporaries
-/// (riscv64 t0-t6/a7, aarch64 x7-x17: crates/core/abi/src/syscall_nr.rs,
-/// "Register contract"), so a body that slept and retried inline kept its
-/// loop's values in callee-saved registers and saved and restored them on
-/// every call, the common no-trap one included (vsbench ring-stream +11% on
-/// riscv64). The wake ends the call, so it stays inline; the sleep-and-retry
-/// loop is `ring_push_blocked`, tail-called.
+/// Append `v`, sleeping while the ring is full; enters the kernel only to sleep or to wake a sleeping
+/// consumer. The retry loop is out of line so the no-trap path spills no callee-saved registers.
 pub fn ring_push(r: &SpscRing, v: u64, stats: &mut RingStats) {
     match r.try_push(v) {
         RingStep::Done => {}
@@ -860,9 +656,7 @@ fn ring_push_blocked(r: &SpscRing, v: u64, stats: &mut RingStats) {
     }
 }
 
-/// Take the oldest item, sleeping while the ring is empty. Enters the kernel
-/// only to sleep on an empty ring or to wake a producer that said it may be
-/// asleep. The sleep is out of line, as in [`ring_push`].
+/// Take the oldest item, sleeping while the ring is empty; the sleep is out of line as in [`ring_push`].
 pub fn ring_pop(r: &SpscRing, stats: &mut RingStats) -> u64 {
     match r.try_pop() {
         (RingStep::Done, v) => v,
@@ -934,31 +728,16 @@ fn slots_pop_blocked<const W: usize>(r: &SpscSlots<W>, out: &mut [u64; W], stats
     }
 }
 
-// ---------------------------------------------------------------------------
-// Error codes returned by the kernel
-// ---------------------------------------------------------------------------
-//
-// WHY these are here: the kernel has TWO "denied" codes and they are not
-// interchangeable, so a caller that hard-codes one will misread the other.
-//   * `crates/core/syscall/src/handlers.rs`'s `E_PERM` (`NotOwner`),
-//     returned by the TID-authority checks inside a handler (gpio, i2c,
-//     pwm, motor).
-//   * `-1` (`Refused`), returned by the seccomp filter and by the capability
-//     checks written directly in the dispatch arms (DOMAIN_MMIO_MAP,
-//     SYS_IPC_MAP, port/ring ownership).
-// Test only for `rc < 0` unless you have checked which of the two applies to
-// the specific syscall number.
+// The kernel has two "denied" codes: a handler's authority check answers `NotOwner`, the seccomp
+// filter and the dispatch arms' capability checks `Refused`. Test `rc < 0` unless you know which.
 
-/// Refused by a handler-side authority check
-/// (`crates/core/syscall/src/handlers.rs`): `NotOwner`.
+/// Refused by a handler-side authority check: `NotOwner`.
 pub const E_PERM_HANDLER: isize = azos_abi::error::Status::NotOwner.to_syscall_ret() as isize;
 
-/// Denied by the dispatcher: seccomp filter, or a capability check written
-/// in the dispatch arm itself (`crates/core/syscall/src/dispatch.rs`).
+/// Denied by the dispatcher (seccomp, or a capability check in the dispatch arm): `Refused`.
 pub const E_PERM_DISPATCH: isize = azos_abi::error::Status::Refused.to_syscall_ret() as isize;
 
-/// `Invalid`, as this library answers before the ecall is issued (see
-/// [`has_nul`]) and as the kernel answers a malformed call.
+/// `Invalid`: what this library answers before the trap (see [`has_nul`]), and the kernel to a malformed call.
 pub const E_INVAL: isize = azos_abi::error::Status::Invalid.to_syscall_ret() as isize;
 /// `BadHandle`: a handle or pipe end the caller does not hold.
 pub const E_BADF: isize = azos_abi::error::Status::BadHandle.to_syscall_ret() as isize;
@@ -967,35 +746,10 @@ pub const E_INTR: isize = azos_abi::error::Status::Interrupted.to_syscall_ret() 
 /// `BrokenPipe`: a write to a pipe with no reader left.
 pub const E_PIPE: isize = azos_abi::error::Status::BrokenPipe.to_syscall_ret() as isize;
 
-// ---------------------------------------------------------------------------
-// NUL-terminated string safety
-// ---------------------------------------------------------------------------
-
 }
 
-/// Build a `&'static [u8; N+1]` from a byte-string literal, with the NUL
-/// terminator appended **at compile time**.
-///
-/// WHY this exists: every path-taking syscall in this kernel is read with
-/// `azos_sched::copy_cstr_from_user` (`crates/core/sched/src/process.rs`),
-/// which scans forward from the pointer until it finds a zero byte — the
-/// slice length this library passes is never seen by the kernel. A caller
-/// writing `sys::fs::open_at(dir, b"CONFIG.INI", flags)` therefore hands the kernel a
-/// pointer into `.rodata` and lets it walk past the literal into whatever the
-/// linker placed next. That is exactly the bug that was found in
-/// `userspace/services/companion_client`.
-///
-/// `cstr!` removes the possibility instead of documenting it:
-///
-/// ```ignore
-/// let f = sys::fs::open_at(dir, sys::cstr!(b"CONFIG.INI"), OpenFlags::READ);
-/// ```
-///
-/// An embedded NUL is a *compile* error (a `const` panic is evaluated at
-/// build time and never reaches the running image, so this is safe under
-/// `panic = "abort"`).
-///
-/// Zero runtime cost: the terminated array is a `const` item in `.rodata`.
+/// A `&'static [u8; N + 1]` from a byte-string literal, the NUL appended at compile time: the kernel
+/// reads a path up to its NUL, never by the slice length. An embedded NUL is a compile error.
 #[macro_export]
 macro_rules! cstr {
     ($lit:literal) => {{
@@ -1005,8 +759,7 @@ macro_rules! cstr {
             let mut out = [0u8; N];
             let mut i = 0;
             while i < SRC.len() {
-                // A NUL inside the literal would silently truncate the path
-                // the kernel actually opens. Refuse at build time.
+                // An embedded NUL would truncate the path the kernel opens.
                 assert!(SRC[i] != 0, "cstr!: embedded NUL in literal");
                 out[i] = SRC[i];
                 i += 1;
@@ -1018,22 +771,8 @@ macro_rules! cstr {
 }
 
 word64! {
-
-
-
-// ---------------------------------------------------------------------------
-// Raw syscall primitives (unsafe, internal)
-// ---------------------------------------------------------------------------
-
-// Each primitive below is ONE function whose `asm!` block, branching to the
-// number's vDSO entry, is `#[cfg(target_arch = ..)]`-selected: one branch per
-// ISA (riscv64 `jalr`, aarch64 `blr` mapping `a0..=a5`/`a7` to
-// `x0..=x5`/`x8` register-for-register, x86_64 `jmp` with the return in
-// `r12`) — see
-// `crates/core/abi/src/syscall_nr.rs`'s "Register convention" section. Keeping
-// one function (not two `#[cfg]`'d functions of the same name) matters for
-// `tests/host/seccomp-tests`, whose `libsys_fns()` scanner would otherwise see
-// two definitions of the same name and refuse to pick one.
+// Raw syscall primitives: one function each, its `asm!` branch per ISA chosen by `#[cfg]` (the
+// seccomp-tests `libsys_fns()` scanner refuses two definitions of one name).
 
 #[inline(always)]
 unsafe fn syscall0(nr: u64) -> isize {
@@ -1062,9 +801,7 @@ unsafe fn syscall0(nr: u64) -> isize {
             out("x30") _,
             options(nostack),
         );
-        // x86_64: `syscall`, number in rax, arguments in rdi rsi rdx r10 r8
-        // r9 (a0..a5; the kernel's `SYSCALL_ARGS`), result in rax. The
-        // instruction itself writes rcx (return RIP) and r11 (RFLAGS).
+        // x86_64: arguments in rdi rsi rdx r10 r8 r9, number and result in rax; `syscall` writes rcx and r11.
         #[cfg(target_arch = "x86_64")]
         asm!(
             "lea r12, [rip + 2f]",
@@ -1108,9 +845,7 @@ unsafe fn syscall1(nr: u64, a0: u64) -> isize {
             out("x30") _,
             options(nostack),
         );
-        // x86_64: `syscall`, number in rax, arguments in rdi rsi rdx r10 r8
-        // r9 (a0..a5; the kernel's `SYSCALL_ARGS`), result in rax. The
-        // instruction itself writes rcx (return RIP) and r11 (RFLAGS).
+        // x86_64: arguments in rdi rsi rdx r10 r8 r9, number and result in rax; `syscall` writes rcx and r11.
         #[cfg(target_arch = "x86_64")]
         asm!(
             "lea r12, [rip + 2f]",
@@ -1157,9 +892,7 @@ unsafe fn syscall2(nr: u64, a0: u64, a1: u64) -> isize {
             out("x30") _,
             options(nostack),
         );
-        // x86_64: `syscall`, number in rax, arguments in rdi rsi rdx r10 r8
-        // r9 (a0..a5; the kernel's `SYSCALL_ARGS`), result in rax. The
-        // instruction itself writes rcx (return RIP) and r11 (RFLAGS).
+        // x86_64: arguments in rdi rsi rdx r10 r8 r9, number and result in rax; `syscall` writes rcx and r11.
         #[cfg(target_arch = "x86_64")]
         asm!(
             "lea r12, [rip + 2f]",
@@ -1209,9 +942,7 @@ unsafe fn syscall3(nr: u64, a0: u64, a1: u64, a2: u64) -> isize {
             out("x30") _,
             options(nostack),
         );
-        // x86_64: `syscall`, number in rax, arguments in rdi rsi rdx r10 r8
-        // r9 (a0..a5; the kernel's `SYSCALL_ARGS`), result in rax. The
-        // instruction itself writes rcx (return RIP) and r11 (RFLAGS).
+        // x86_64: arguments in rdi rsi rdx r10 r8 r9, number and result in rax; `syscall` writes rcx and r11.
         #[cfg(target_arch = "x86_64")]
         asm!(
             "lea r12, [rip + 2f]",
@@ -1264,9 +995,7 @@ unsafe fn syscall4(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> isize {
             out("x30") _,
             options(nostack),
         );
-        // x86_64: `syscall`, number in rax, arguments in rdi rsi rdx r10 r8
-        // r9 (a0..a5; the kernel's `SYSCALL_ARGS`), result in rax. The
-        // instruction itself writes rcx (return RIP) and r11 (RFLAGS).
+        // x86_64: arguments in rdi rsi rdx r10 r8 r9, number and result in rax; `syscall` writes rcx and r11.
         #[cfg(target_arch = "x86_64")]
         asm!(
             "lea r12, [rip + 2f]",
@@ -1322,9 +1051,7 @@ unsafe fn syscall5(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> isiz
             out("x30") _,
             options(nostack),
         );
-        // x86_64: `syscall`, number in rax, arguments in rdi rsi rdx r10 r8
-        // r9 (a0..a5; the kernel's `SYSCALL_ARGS`), result in rax. The
-        // instruction itself writes rcx (return RIP) and r11 (RFLAGS).
+        // x86_64: arguments in rdi rsi rdx r10 r8 r9, number and result in rax; `syscall` writes rcx and r11.
         #[cfg(target_arch = "x86_64")]
         asm!(
             "lea r12, [rip + 2f]",
@@ -1383,9 +1110,7 @@ unsafe fn syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64
             out("x30") _,
             options(nostack),
         );
-        // x86_64: `syscall`, number in rax, arguments in rdi rsi rdx r10 r8
-        // r9 (a0..a5; the kernel's `SYSCALL_ARGS`), result in rax. The
-        // instruction itself writes rcx (return RIP) and r11 (RFLAGS).
+        // x86_64: arguments in rdi rsi rdx r10 r8 r9, number and result in rax; `syscall` writes rcx and r11.
         #[cfg(target_arch = "x86_64")]
         asm!(
             "lea r12, [rip + 2f]",
@@ -1408,16 +1133,7 @@ unsafe fn syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64
     ret
 }
 
-// ===========================================================================
-//  Safe wrappers — grouped by subsystem
-// ===========================================================================
-
-// ---------------------------------------------------------------------------
-//  Console
-// ---------------------------------------------------------------------------
-
-/// `invoke` on the caller's own domain: the op's first reply word is the
-/// result.
+/// `invoke` on the caller's own domain; the op's first reply word is the result.
 #[inline(always)]
 fn domain_op(op: u16, w: [u64; 4]) -> isize {
     invoke(invoke_abi::DOMAIN_SELF.as_raw(), op, w).0
@@ -1428,14 +1144,11 @@ pub fn putchar(c: u8) {
     let _ = console_write(STDOUT, &[c]);
 }
 
-// ---------------------------------------------------------------------------
-//  Process management
-// ---------------------------------------------------------------------------
+// Processes and threads.
 
 /// Terminate the current process with the given exit code.
 pub fn exit(code: i32) -> ! {
     unsafe { syscall1(SYS_EXIT, code as u64); }
-    // Kernel should never return, but satisfy the compiler.
     loop {}
 }
 
@@ -1449,13 +1162,10 @@ pub fn sleep(ms: u64) {
     unsafe { syscall2(SYS_SLEEP_UNTIL, ms.saturating_mul(1_000_000), SLEEP_RELATIVE); }
 }
 
-/// A thread's entry ([`thread::create`]): it is called with
-/// `(0, stack, arg)` and must end with [`thread_exit`] (or [`exit`], which
-/// ends the whole process).
+/// A thread's entry ([`thread::create`]), called with `(0, stack, arg)`; it ends with [`thread_exit`] or [`exit`].
 pub type ThreadEntry = extern "C" fn(u64, u64, u64) -> !;
 
-/// End the calling thread only (`SYS_THREAD_EXIT`). The last
-/// thread ending ends the process; [`exit`] from any thread ends it at once.
+/// End the calling thread only; the last thread's end ends the process.
 pub fn thread_exit(code: i32) -> ! {
     unsafe {
         syscall1(SYS_THREAD_EXIT, code as u64);
@@ -1463,24 +1173,20 @@ pub fn thread_exit(code: i32) -> ! {
     loop {}
 }
 
-/// Wait while the word at `addr` holds `expected` (`SYS_FUTEX_WAIT`),
-/// at most `timeout_ns` nanoseconds (0: no limit). 0 when woken,
-/// `Again` (11) when the word differed, `TimedOut` (110), `Interrupted`.
+/// Wait while `addr` holds `expected`, at most `timeout_ns` (0: no limit): 0 when woken, `Again`
+/// when the word differed, `TimedOut` or `Interrupted`.
 pub fn futex_wait(addr: &core::sync::atomic::AtomicU32, expected: u32, timeout_ns: u64) -> isize {
     unsafe { syscall3(SYS_FUTEX_WAIT, addr.as_ptr() as u64, expected as u64, timeout_ns) }
 }
 
-/// Wake at most `n` threads of this process waiting on `addr`
-/// (`SYS_FUTEX_WAKE`). How many were woken.
+/// Wake at most `n` threads of this process waiting on `addr`; answers how many.
 pub fn futex_wake(addr: &core::sync::atomic::AtomicU32, n: u32) -> isize {
     unsafe { syscall2(SYS_FUTEX_WAKE, addr.as_ptr() as u64, n as u64) }
 }
 
 pub use azos_abi::sensor_sample::{sample_is_fresh_ns, SENSOR_SAMPLE_FLAG_SYNTHETIC};
 
-
-/// The second-argument value on which a `syscall-abi-canary` kernel flips a
-/// callee-saved bit on the native syscall exit (abitest's `sysabi:` check).
+/// The `a1` on which a `syscall-abi-canary` kernel flips a callee-saved bit on the trap exit.
 pub use azos_abi::syscall_nr::SYSCALL_ABI_CANARY_A1;
 
 /// The [`domain::exit_stat`] selectors.
@@ -1490,18 +1196,8 @@ pub use azos_abi::syscall_nr::{
     EXIT_STAT_REUSE_TEARDOWNS,
 };
 
-// ---------------------------------------------------------------------------
-//  Page size
-// ---------------------------------------------------------------------------
-
-/// The base page this image was built for, in bytes: what `brk`/`mmap` round
-/// to, what [`meminfo`] counts, and what the image's `PT_LOAD` segments are
-/// aligned to. 4096 on riscv64 and on the default aarch64 build; an aarch64
-/// image linked for a 16 or 64 KiB granule (`make AARCH64_PAGE_SIZE=...`)
-/// gets that value through `AZOS_PAGE_SIZE` at compile time, the same build
-/// that sets its `-z max-page-size`. The kernel only loads images of its own
-/// granule (each granule has its own digest table), so this is the kernel's
-/// page size too.
+/// The base page this image was built for: 4096, or the aarch64 granule `AZOS_PAGE_SIZE` gives at
+/// build time. The kernel loads only images of its own granule, so it is the kernel's page size too.
 pub const PAGE_SIZE: usize = match option_env!("AZOS_PAGE_SIZE") {
     None => 4096,
     Some(s) => parse_page_size(s.as_bytes()),
@@ -1519,22 +1215,13 @@ const fn parse_page_size(s: &[u8]) -> usize {
     v
 }
 
-// ---------------------------------------------------------------------------
-//  File I/O
-// ---------------------------------------------------------------------------
+// I/O and handles.
 
-/// Largest single transfer honoured by [`posix::file_read_typed`] / [`posix::file_write_typed`]: the kernel
-/// clamps anything longer, so a short count is normal, not an error.
+/// Largest single transfer the kernel takes ([`posix::file_read_typed`]); a short count is normal.
 pub use azos_abi::syscall_nr::IO_MAX_BYTES;
 
-/// Write `buf` to the console: [`STDOUT`] or [`STDERR`], through the console handle's `WRITE` op.
-///
-/// For callers that never write a file — [`print`] among them — so a binary
-/// that only logs names the console and not the file write it has no use for.
-/// Any other `stream` is [`E_INVAL`], without the call.
-///
-/// Returns the clamped count ([`IO_MAX_BYTES`]) the kernel was handed, not the
-/// bytes the UART emitted after LF-to-CRLF translation.
+/// Write `buf` to [`STDOUT`] or [`STDERR`] through the console handle; any other `stream` is
+/// [`E_INVAL`]. Answers the clamped count ([`IO_MAX_BYTES`]), not the bytes the UART emitted.
 pub fn console_write(stream: u64, buf: &[u8]) -> isize {
     if stream != STDOUT && stream != STDERR {
         return E_INVAL;
@@ -1551,12 +1238,9 @@ pub(crate) fn pipe_word<T>(r: Result<T, call_error::IoError>, ok: impl FnOnce(T)
     r.map_or_else(|e| -(e.code() as isize), ok)
 }
 
-/// Revoke a capability and release what it names. Handles `Cap<File>`,
-/// `Cap<Socket>`, `Cap<Endpoint>` (closing the last `READ` capability of an
-/// endpoint the caller serves also ends its role as a server) and a range of
-/// I/O ports (its ports close in every thread that opened them); any other
-/// kind is `CapKind`. A second close of the same handle is `CapStale`. A pipe
-/// token gives up its end ([`pipe::close`]).
+/// Revoke a capability and release what it names: a `File`, `Socket` or `Endpoint` (the last `READ`
+/// one of a served endpoint ends the service) or an I/O port range; other kinds are `CapKind`, a
+/// second close `CapStale`. A pipe token gives up its end ([`pipe::close`]).
 pub fn close_typed(cap: u32) -> isize {
     if pipe::is_token(cap) {
         return pipe_word(pipe::close(cap), |()| 0);
@@ -1564,29 +1248,15 @@ pub fn close_typed(cap: u32) -> isize {
     unsafe { syscall1(SYS_CAP_CLOSE, cap as u64) }
 }
 
-/// The close a dropped `azos_abi::cap::Cap` makes (`SYS_CAP_CLOSE`). A `Cap`
-/// is never a pipe token, so this is the bare call; the answer is dropped with
-/// the handle (a stale word answers `CapStale` and closes nothing).
+/// The close a dropped `Cap` makes: never a pipe token, so the bare call, its answer dropped.
 #[no_mangle]
 pub extern "Rust" fn azos_cap_close(raw: u32) {
     unsafe { syscall1(SYS_CAP_CLOSE, raw as u64) };
 }
 
-// `lseek` was here. `SYS_LSEEK` (24) is retired: it took a DESCRIPTOR, and
-// since `open_at` returns a `Cap<File>` there was no longer a way to name one.
-// No profile granted it and no binary called it, so removing the wrapper
-// costs nothing today. Seek returns as `SYS_FILE_SEEK_TYPED` when a caller
-// needs it.
-
-// ---------------------------------------------------------------------------
-//  Filesystem
-// ---------------------------------------------------------------------------
-
 pub use azos_abi::error::Status;
 
-/// Size of the name buffer [`posix::readdir_at`] must be given. The kernel writes
-/// **exactly** this many bytes, always — including on a short name, where the
-/// tail is zero-padded.
+/// Size of the name buffer [`posix::readdir_at`] takes; the kernel always writes all of it, zero-padded.
 pub use azos_abi::syscall_nr::READDIR_NAME_BYTES;
 
 /// Change the protection of this task's own pages (`DOMAIN_MPROTECT`).
@@ -1599,15 +1269,8 @@ pub fn mprotect(addr: u64, len: u64, prot: Prot) -> isize {
 pub fn set_clear_tid(addr: u64) -> isize {
     domain_op(invoke_abi::DOMAIN_SET_CLEAR_TID, [addr, 0, 0, 0])
 }
-// ---------------------------------------------------------------------------
-//  System info
-// ---------------------------------------------------------------------------
 
-/// Number of **free physical pages**.
-///
-/// `sys_meminfo` (`handlers.rs::sys_meminfo`) is `pmm::free_pages() as i64` — a page
-/// count, not "total memory in bytes" as this doc used to claim. Multiply by
-/// the 4096-byte page size for bytes.
+/// Number of free physical pages (times [`PAGE_SIZE`] for bytes).
 pub fn meminfo() -> Result<u64, call_error::DomainError> {
     match invoke(invoke_abi::DOMAIN_SELF.as_raw(), invoke_abi::DOMAIN_MEMINFO, [0; 4]).0 {
         r if r >= 0 => Ok(r as u64),
@@ -1615,20 +1278,11 @@ pub fn meminfo() -> Result<u64, call_error::DomainError> {
     }
 }
 
-/// Byte count [`taskinfo`] writes — re-exported so a caller can size its
-/// buffer without depending on `azos_abi` directly.
+/// Byte count [`taskinfo`] writes.
 pub use azos_abi::syscall_nr::TASKINFO_BYTES;
 
-/// Facts about the CALLING task: tid, priority, the two context switch
-/// counts, the hart it is running on and its process's parent
-/// (`TASKINFO_PARENT`). Writes [`TASKINFO_BYTES`] into `out`
-/// and answers that many; `Invalid` for a short buffer.
-///
-/// The switch counts are the reason this exists. They are the equivalent of
-/// Linux's `voluntary_ctxt_switches` / `nonvoluntary_ctxt_switches`, and both
-/// sides count SWITCHES, not calls: a yield that found nothing better to run
-/// did not switch and is in neither number. Without that a benchmark cannot
-/// tell "we switch slowly" from "they never switched".
+/// Facts about the calling task: tid, priority, voluntary and preempted switch counts (switches,
+/// not calls), its hart and its parent. Writes [`TASKINFO_BYTES`] into `out`; `Invalid` if short.
 pub fn taskinfo(out: &mut [u8]) -> Result<usize, call_error::DomainError> {
     match invoke(invoke_abi::DOMAIN_SELF.as_raw(), invoke_abi::DOMAIN_TASKINFO, [out.as_mut_ptr() as u64, out.len() as u64, 0, 0]).0 {
         r if r >= 0 => Ok(r as usize),
@@ -1636,18 +1290,8 @@ pub fn taskinfo(out: &mut [u8]) -> Result<usize, call_error::DomainError> {
     }
 }
 
-/// The RISC-V `time` counter — **ticks, not milliseconds**.
-///
-/// Reads the counter with `rdtime`, no trap, when the vDSO page says the read
-/// is native ([`vdso_rdtime_native`]); otherwise issues `DOMAIN_UPTIME`, whose
-/// handler returns the same counter (`timebase::now()`). Both paths give the
-/// same quantity, so a caller cannot tell them apart except by cost. At the
-/// frequency [`vdso_timebase_hz`] publishes (10 MHz on QEMU virt),
-/// milliseconds are `uptime() / (hz / 1000)`; nanoseconds are
-/// [`vdso_now_ns`].
-///
-/// A binary calling this still names `DOMAIN_UPTIME`, so its seccomp row keeps
-/// it: on a machine where the flag is clear the call does trap.
+/// The `time` counter in ticks, not milliseconds: read in ring 3 when [`vdso_rdtime_native`], else
+/// by `DOMAIN_UPTIME`, so a seccomp row keeps that op. Nanoseconds are [`vdso_now_ns`].
 pub fn uptime() -> isize {
     if vdso_rdtime_native() {
         read_time_csr() as isize
@@ -1656,39 +1300,27 @@ pub fn uptime() -> isize {
     }
 }
 
-/// `DOMAIN_UPTIME`, always as a trap. The counter [`uptime`] reads, for a caller
-/// that is measuring or checking the trap itself.
+/// `DOMAIN_UPTIME` always as a trap, for a caller measuring the trap itself.
 pub fn uptime_ecall() -> isize {
     domain_op(invoke_abi::DOMAIN_UPTIME, [0; 4])
 }
 
-// ---------------------------------------------------------------------------
-//  Network (stack-level)
-// ---------------------------------------------------------------------------
+// Network.
 
-/// Current IPv4 address, as `u32::from_be_bytes(addr)` — i.e. the first
-/// octet in the **most significant** byte (`handlers.rs::sys_net_getip`). Feed it
-/// straight back to `net_ping`, which decodes with
-/// `to_be_bytes`.
+/// The current IPv4 address as `u32::from_be_bytes(addr)`, the first octet most significant.
 pub fn net_getip() -> isize {
     invoke(invoke_abi::DOMAIN_SELF.as_raw(), invoke_abi::DOMAIN_NET_GETIP, [0; 4]).0
 }
 
-// ---------------------------------------------------------------------------
-//  Sockets
-// ---------------------------------------------------------------------------
-
-/// What a socket is ([`SocketKind`]) and the one address shape every socket
-/// call takes ([`SockAddr`], both families).
+/// A socket's kind and the address shape every socket call takes (both families).
 pub use azos_abi::net::{SockAddr, SocketKind, SOCKADDR_LEN};
 
 /// [`connect_typed`]'s deadline for "the stack's own handshake budget".
 pub const NO_DEADLINE: u64 = u64::MAX;
 
-/// Largest payload a single [`send_typed`] transmits; longer buffers are clamped,
-/// not rejected (`handlers.rs::sys_send_syscall`).
+/// Largest payload one [`send_typed`] transmits; a longer buffer is clamped, not refused.
 pub const SOCK_SEND_MAX: usize = 1460;
-/// Largest payload a single [`recv_typed`] returns (`handlers.rs::sys_recv_syscall`).
+/// Largest payload one [`recv_typed`] returns.
 pub const SOCK_RECV_MAX: usize = 4096;
 
 #[inline(always)]
@@ -1696,152 +1328,81 @@ fn addr_words(a: Option<&SockAddr>) -> (u64, u64) {
     a.map_or((0, 0), |a| (a as *const SockAddr as u64, SOCKADDR_LEN as u64))
 }
 
-/// Create a socket of `kind`, bound to `bind` when given (one call where
-/// `bind_typed` would be a second), and receive a `Cap<Socket>`
-/// (`READ | WRITE`) for it.
-///
-/// Use it with [`connect_typed`], [`send_typed`], [`recv_typed`] and
-/// [`bind_typed`], [`sendto_typed`], [`recvfrom_typed`] and [`close_typed`].
-///
-/// Returns the raw handle (`>= 0`), `-1` if no socket could be created (the
-/// per-task quota included) or the address could not be taken, `Invalid`,
-/// `Unsupported` or `Denied` for a kind this caller cannot have, or
-/// `TableFull` when the capability table is full.
+/// Create a socket of `kind`, bound to `bind` when given, as a `Cap<Socket>` (`READ | WRITE`): the
+/// handle, `-1` (no socket or address), `Invalid`, `Unsupported`, `Denied` or `TableFull`.
 pub fn socket_typed(kind: SocketKind, bind: Option<&SockAddr>) -> isize {
     let (p, n) = addr_words(bind);
     invoke(invoke_abi::DOMAIN_SELF.as_raw(), invoke_abi::DOMAIN_SOCKET, [kind.word(), p, n, 0]).0
 }
 
-/// Connect through a `Cap<Socket>` to `to`, the handshake finished by
-/// `deadline_ns` (absolute, on the time counter; [`NO_DEADLINE`] for the
-/// stack's own budget): `TimedOut` when it is not, `Deadline` for a deadline
-/// already past. Needs `WRITE`, so it is refused with `Again` while degraded
-/// mode is contained.
+/// Connect a `Cap<Socket>` to `to` by `deadline_ns` (absolute; [`NO_DEADLINE`]: the stack's own),
+/// else `TimedOut` (`Deadline` if already past). Needs `WRITE`: `Again` while contained.
 pub fn connect_typed(cap: u32, to: &SockAddr, deadline_ns: u64) -> isize {
     let (p, n) = addr_words(Some(to));
     invoke(cap, invoke_abi::NODE_CONNECT, [p, n, deadline_ns, 0]).0
 }
 
-/// Send through a `Cap<Socket>`. Needs `WRITE`; refused with `Again` while
-/// degraded mode is contained.
+/// Send through a `Cap<Socket>`. Needs `WRITE`: `Again` while degraded mode is contained.
 pub fn send_typed(cap: u32, buf: &[u8]) -> isize {
     invoke(cap, invoke_abi::NODE_SEND, [buf.as_ptr() as u64, buf.len() as u64, 0, 0]).0
 }
 
-/// Receive through a `Cap<Socket>`. Needs `READ`, which containment leaves
-/// live. Does not block: on a datagram socket `Again` means nothing has
-/// arrived yet and `0` is an empty datagram; on a stream `0` means nothing has
-/// arrived yet. A TCP socket whose connection has ended with nothing left to
-/// read answers `Eof` (the end of the stream); other refusals are negative too.
+/// Receive through a `Cap<Socket>` (`READ`) without blocking: nothing yet is `Again` on a datagram
+/// socket (0 is an empty datagram) and 0 on a stream; a TCP stream that ended answers `Eof`.
 pub fn recv_typed(cap: u32, buf: &mut [u8]) -> isize {
     invoke(cap, invoke_abi::NODE_RECV, [buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0]).0
 }
 
-/// Bind a `Cap<Socket>` to the local address `addr`. Needs `WRITE`. 0, or
-/// negative.
+/// Bind a `Cap<Socket>` to the local `addr`. Needs `WRITE`.
 pub fn bind_typed(cap: u32, addr: &SockAddr) -> isize {
     let (p, n) = addr_words(Some(addr));
     invoke(cap, invoke_abi::NODE_BIND, [p, n, 0, 0]).0
 }
 
-/// Listen on a TCP `Cap<Socket>` at the port its bind gave it. Needs
-/// `WRITE`. 0, or negative (not TCP, no port, the port is taken).
+/// Listen on a bound TCP `Cap<Socket>`. Needs `WRITE`.
 pub fn listen_typed(cap: u32) -> isize {
     invoke(cap, invoke_abi::NODE_LISTEN, [0; 4]).0
 }
 
-/// Take one connection from a listening `Cap<Socket>`: a new `Cap<Socket>`
-/// for it, or `Again` when none is waiting (it does not block). Needs
-/// `READ`. One trap per connection: a ring's `OP_NET_ACCEPT` takes many in one.
+/// Take one connection from a listening `Cap<Socket>` (`READ`) without blocking: a new socket handle
+/// or `Again`. A ring's `OP_NET_ACCEPT` takes many per trap.
 pub fn accept_typed(cap: u32) -> isize {
     invoke(cap, invoke_abi::NODE_ACCEPT, [0; 4]).0
 }
 
-/// Send `buf` on a `Cap<Socket>` to `to`, or to the connected peer when `to`
-/// is `None`. Needs `WRITE`. The bytes sent, or negative; an empty `buf` on a
-/// datagram socket sends an empty datagram.
+/// Send `buf` to `to`, or to the connected peer for `None` (`WRITE`); an empty `buf` is an empty datagram.
 pub fn sendto_typed(cap: u32, buf: &[u8], to: Option<&SockAddr>) -> isize {
     let p = to.map_or(0, |a| a as *const SockAddr as u64);
     invoke(cap, invoke_abi::NODE_SENDTO, [buf.as_ptr() as u64, buf.len() as u64, p, 0]).0
 }
 
-/// Receive on a `Cap<Socket>` into `buf`, the sender into `from` when given.
-/// Needs `READ`. **Does not block**: the bytes received (`0` for an empty
-/// datagram, whose sender is reported too), or negative when nothing is
-/// queued (`Again` on a datagram socket).
+/// Receive into `buf` without blocking, the sender into `from` (`READ`); `Again` when nothing is queued.
 pub fn recvfrom_typed(cap: u32, buf: &mut [u8], from: Option<&mut SockAddr>) -> isize {
     let p = from.map_or(0, |a| a as *mut SockAddr as u64);
     invoke(cap, invoke_abi::NODE_RECVFROM, [buf.as_mut_ptr() as u64, buf.len() as u64, p, 0]).0
 }
 
-/// Join the IPv4 multicast `group` (`[239, 1, 2, 3]`) on a UDP `Cap<Socket>`.
-///
-/// Needs `WRITE`, so it is refused with `Again` while degraded mode is
-/// contained. Delivery is by port: the socket still has to be [`bind_typed`]-ed to
-/// the port the group traffic is sent to. The membership goes back when the
-/// socket is closed, however that happens.
-///
-/// Returns 0 (also for a group this socket already holds), `Invalid` for a
-/// group outside `224.0.0.0/4` or inside `224.0.0.0/24`, or for a socket that
-/// is not UDP, `Quota` when the socket already holds four groups, `NoSpace`
-/// when the kernel's group table is full.
+/// Join the IPv4 multicast `group` on a UDP `Cap<Socket>` bound to the group's port (`WRITE`); its
+/// close leaves it. `Invalid` outside 224.0.0.0/4 or inside 224.0.0.0/24, `Quota` past four groups,
+/// `NoSpace` when the kernel's table is full.
 pub fn mcast_join_typed(cap: u32, group: [u8; 4]) -> isize {
     invoke(cap, invoke_abi::NODE_MCAST_JOIN, [u32::from_be_bytes(group) as u64, 0, 0, 0]).0
 }
 
-/// Leave a group joined with [`mcast_join_typed`] through the same capability.
-/// Needs no permission beyond a live capability, so containment leaves it live.
-/// Returns 0, or `Invalid` for a group this socket does not hold.
+/// Leave a group joined with [`mcast_join_typed`]; needs only a live capability.
 pub fn mcast_leave_typed(cap: u32, group: [u8; 4]) -> isize {
     invoke(cap, invoke_abi::NODE_MCAST_LEAVE, [u32::from_be_bytes(group) as u64, 0, 0, 0]).0
 }
-
-// ---------------------------------------------------------------------------
-//  Memory management
-// ---------------------------------------------------------------------------
-
-
-// ---------------------------------------------------------------------------
-//  Driver registry bridge
-// ---------------------------------------------------------------------------
-
-// ===========================================================================
-//  Convenience helpers
-// ===========================================================================
 
 /// Write a byte string to stdout.
 pub fn print(s: &[u8]) {
     console_write(STDOUT, s);
 }
 
-/// Write a byte string to stdout followed by a newline, in **one** syscall.
-///
-/// # Why the newline is copied instead of written after
-///
-/// This used to be `console_write(STDOUT, s)` then `putchar(b'\n')`. The
-/// kernel's `sys_write` holds the UART guard for the whole of one write
-/// (`crates/core/syscall/src/handlers.rs`), so each of those two calls was
-/// individually atomic — and the gap between them was not. Another task
-/// printing on another hart landed between a line and its newline, producing
-/// output like
-///
-/// ```text
-/// [epsrv] endpoint.demo server running[ABITEST]   ok   spawn(...)
-/// ```
-///
-/// which is what the CI scenarios grep. A spliced marker makes a passing run
-/// look like a failing one, and it has done so twice — gate 101 (aarch64) and
-/// gate 114 (RISC-V), both rows red with the property under test WORKING.
-/// Locking harder in the kernel could not fix it: the splice is between two
-/// syscalls, so the only place it can be closed is here, by not making two.
-///
-/// Lines of `MAX` bytes or longer fall back to the old two-call form rather
-/// than truncate. That is the honest trade — a program that prints a line this
-/// long can still be spliced, and losing its tail would be worse than that.
+/// Write a byte string and a newline to stdout in one call, so another task's output cannot land
+/// between the line and its newline. A line of `MAX` bytes or more takes two calls.
 pub fn println(s: &[u8]) {
-    /// Stack buffer for the copy. Sized for a log line, not for data: every
-    /// marker any ring-3 program in this tree prints is well under it, and it
-    /// is live only for the duration of the call.
+    /// A log line's worth, on the stack for the call only.
     const MAX: usize = 256;
     if s.len() < MAX {
         let mut line = [0u8; MAX];
@@ -1854,77 +1415,43 @@ pub fn println(s: &[u8]) {
     }
 }
 
-// ===========================================================================
-//  Supervision
-// ===========================================================================
+// Supervision and capability lookup.
 
-/// The component manager gives up the row whose task ran in the Domain `dead`
-/// names (its spawn's handle, `WRITE`, kept past the child's end): the kernel
-/// releases the named endpoints it held for the row's restart and records the
-/// give-up (`DOMAIN_SUP_GIVE_UP`). 0, `NotFound`, or the handle's refusal.
+/// The component manager gives up the row whose task ran in the Domain `dead` names: the kernel
+/// releases the endpoints held for its restart and records it. 0, `NotFound`, or the handle's refusal.
 pub fn sup_give_up(dead: CapRef<'_, targets::Domain>) -> isize {
     domain_op(invoke_abi::DOMAIN_SUP_GIVE_UP, [u64::from(dead.raw()), 0, 0, 0])
 }
 
-/// Find the handle of a capability this task already holds.
-///
-/// `kind` is a [`CapType`] ([`ty`]`::SHM.raw()`: a kind and its class) and
-/// `resource` the object it names — an IRQ line, a device of the hardware
-/// bus. Returns the handle as a non-negative value, `NotFound` if the
-/// task holds no such capability.
-///
-/// **This is the call that makes every other `*_typed` usable.** A capability
-/// granted at boot lands in the task's table with no way for the task to learn
-/// its handle, so before this existed the typed hardware syscalls had no
-/// possible caller from ring 3.
-///
-/// It grants nothing: it reads THIS task's table and no other, and a
-/// capability the task does not hold has no handle to return.
+/// The handle of a capability this task holds: `kind` a [`CapType`] raw value, `resource` what it
+/// names (an IRQ line, a bus device). `NotFound` otherwise; it reads only this task's table.
 pub fn cap_lookup(kind: u8, resource: u32) -> isize {
     unsafe { syscall4(SYS_CAP_INFO, 0, CAP_INFO_LOOKUP, kind as u64, resource as u64) }
 }
 
-/// This task's capability on the endpoint called `endpoint.<name>` holding
-/// every right of `need` and none of `deny` (`CapPerms` bits): its handle,
-/// `NotFound` when the task's row grants none, `CapStale` when the row grants
-/// one the task does not hold (`CAP_INFO_ENDPOINT`).
+/// This task's capability on `endpoint.<name>` with every right of `need` and none of `deny`: its
+/// handle, `NotFound` when the row grants none, `CapStale` when the task does not hold the one granted.
 pub fn cap_lookup_endpoint(name: &[u8], need: u8, deny: u8) -> isize {
     unsafe {
         syscall4(SYS_CAP_INFO, name.as_ptr() as u64, CAP_INFO_ENDPOINT, name.len() as u64, need as u64 | (deny as u64) << 8)
     }
 }
 
-/// This task's capability to the kernel-hosted interface with host key `key`
-/// (`azos_devif::key`) that carries `badge` (the resource the topology row
-/// stamped: a pin, a bus and an address, a wheel pair; 0 for an interface
-/// with no resource), or `NotFound`. [`dev::lookup`] is its typed form.
+/// This task's capability to the kernel-hosted interface `key` (`azos_devif::key`) carrying `badge`
+/// (the row's resource, 0 for none), or `NotFound`. [`dev::lookup`] is its typed form.
 pub(crate) fn cap_lookup_host(key: u16, badge: u32) -> isize {
     unsafe { syscall4(SYS_CAP_INFO, 0, CAP_INFO_LOOKUP, ty::ENDPOINT.raw() as u64, (key as u64) << 32 | badge as u64) }
 }
 
-/// The [`CapType`] a [`cap_lookup`] asks about.
-///
-/// Re-exported, not restated: one number, in `crates/core/abi`.
-///
-/// Call it as `cap_lookup(ty::IRQ.raw(), line)`.
+/// The [`CapType`] a [`cap_lookup`] asks about: `cap_lookup(ty::IRQ.raw(), line)`.
 pub use azos_abi::cap::{ty, CapKind, CapType};
-
-// ===========================================================================
-//  `SYS_INVOKE`: the operations on a handle
-// ===========================================================================
 
 /// The ops of every handle type, and the self handles.
 pub use azos_abi::invoke as invoke_abi;
 
-/// Invoke op `op` on `handle` in the register form (`azos_abi::invoke`): the
-/// words go in `a2..a5`, the value comes back in `a0` and four reply words in
-/// `a1..a4`. The reply words are the op's, or the words passed in when the op
-/// replies none.
-///
-/// **Why this is not `syscall6`.** The replies land in argument registers, so
-/// they are declared written here: routing the call through a helper that
-/// declares `a1..a6` as plain inputs would let rustc assume them intact across
-/// the trap (the same rule as the fast IPC call).
+/// Invoke `op` on `handle` in the register form: words in `a2..a5`, the value back in `a0` and four
+/// reply words in `a1..a4` (the words passed in when the op replies none). Its own `asm!` because
+/// the replies land in argument registers, which `syscall6` declares as plain inputs.
 #[inline(always)]
 pub fn invoke(handle: u32, op: u16, w: [u64; 4]) -> (isize, [u64; 4]) {
     let opw = op as u64 | azos_abi::invoke::INVOKE_REGS;
@@ -1966,8 +1493,7 @@ pub fn invoke(handle: u32, op: u16, w: [u64; 4]) -> (isize, [u64; 4]) {
             out("x30") _,
             options(nostack),
         );
-        // x86_64: arguments in rdi rsi rdx r10 r8 r9 (a0..a5); a1..a6 come
-        // back in rdx rsi rdi r8 r9 r10 (the kernel's `SYSCALL_OUT` order).
+        // x86_64: a1..a6 come back in rdx rsi rdi r8 r9 r10 (the kernel's `SYSCALL_OUT`).
         #[cfg(target_arch = "x86_64")]
         asm!(
             "lea r12, [rip + 2f]",
@@ -1990,14 +1516,10 @@ pub fn invoke(handle: u32, op: u16, w: [u64; 4]) -> (isize, [u64; 4]) {
     (ret, [r1, r2, r3, r4])
 }
 
-/// Invoke op `op` on `handle` in the descriptor form: `*desc` carries the
-/// op's words in, and the reply words out.
+/// Invoke `op` on `handle` in the descriptor form: `*desc` carries the words in and the reply out.
 pub fn invoke_desc(handle: u32, op: u16, desc: &mut MsgDesc) -> isize {
-    // `a3..a5` are passed as zeros: the descriptor form refuses an invoke
-    // whose last three words are not (`sys_invoke`), and a three-argument
-    // call leaves those registers to whatever the caller last held in them
-    // (x86_64: `ls` read no directory and the hosted runtime saw an empty
-    // `/fat`, an `Invalid` out of `readdir`).
+    // `a3..a5` must be zero: the descriptor form refuses anything else, and a three-argument call
+    // would leave them to whatever the registers held.
     unsafe { syscall6(SYS_INVOKE, handle as u64, op as u64, desc as *mut MsgDesc as u64, 0, 0, 0) }
 }
 
@@ -2017,15 +1539,6 @@ fn console_cap() -> isize {
     r
 }
 
-// ===========================================================================
-//  Channel API (AQ4) — kernel-mediated message passing
-// ===========================================================================
-
-// ===========================================================================
-//  Port API (AQ5) — multi-source event waiting (like kqueue / Zircon ports)
-// ===========================================================================
-
-// The source and event types live in `azos_abi::syscall_nr` (one home).
 pub use azos_abi::syscall_nr::{
     PORT_EVENT_CALLS, PORT_EVENT_CALL_NOTICE, PORT_EVENT_CODE_OFFSET, PORT_EVENT_DOORBELL, PORT_EVENT_IRQ,
     PORT_EVENT_NO_SENDERS, PORT_EVENT_RING, PORT_EVENT_PRESSURE, PORT_EVENT_SOURCE_GONE, PORT_EVENT_TIMER,
@@ -2033,17 +1546,8 @@ pub use azos_abi::syscall_nr::{
     PORT_SRC_RING, PORT_SRC_TIMER,
 };
 
-// ===========================================================================
-//  Fast-path IPC: the register forms, whose results land in argument registers
-// ===========================================================================
-//
-// `ipc` builds the typed calls on these three. Each has its own `asm!` block
-// because its results land in argument registers, which must be declared
-// `lateout` there: routed through the shared `syscallN` helpers (whose
-// `in("a1")`... operands rustc may assume intact) the kernel's write-back would
-// be undefined behaviour. x86_64: arguments in rdi rsi rdx r10 r8 r9 (a0..a5),
-// the results in the kernel's `SYSCALL_OUT` order, a1..a6 in rdx rsi rdi r8 r9
-// r10 (kernel/src/entry/x86_64.rs); rcx/r11 belong to `syscall`.
+// Fast-path IPC, the typed calls of `ipc`: each has its own `asm!` because its results land in
+// argument registers that must be declared `lateout`. x86_64 returns a1..a6 in rdx rsi rdi r8 r9 r10.
 
 /// Pre-loaded into `a1` before an accept and looked for on return: a TID is a
 /// `u32` widened to 64 bits, so a delivered `a1` is never `u64::MAX`.
@@ -2069,15 +1573,13 @@ pub(crate) fn fast_call_regs(endpoint: u32, words: [u64; 4]) -> (isize, [u64; 4]
             inlateout("a3") words[1] => r3,
             inlateout("a4") words[2] => _,
             inlateout("a5") words[3] => _,
-            // The kernel writes `a6` on every arm that opts into `SyscallOut`;
-            // undeclared, rustc may keep a live value there.
+            // The kernel writes `a6` on every `SyscallOut` arm.
             lateout("a6") _,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
             out("ra") _,
             options(nostack),
         );
-        // aarch64 twin of the riscv64 block above.
         #[cfg(target_arch = "aarch64")]
         asm!(
             "blr {entry}",
@@ -2118,9 +1620,8 @@ pub(crate) fn fast_call_regs(endpoint: u32, words: [u64; 4]) -> (isize, [u64; 4]
     (ret, [ret as u64, r1, r2, r3])
 }
 
-/// The register-form accept (`SYS_IPC_ACCEPT`, `a0 = 0`): a0 (the handle, or
-/// -1 when nothing was pending), a1 (the caller, or the sentinel when nothing
-/// wrote it), a2..a5 (the words), a6 (the handle a moved capability took).
+/// The register-form accept (`a0 = 0`): a0 the handle or -1, a1 the caller or the sentinel, a2..a5
+/// the words, a6 the handle a moved capability took.
 #[inline(always)]
 pub(crate) fn fast_accept_regs() -> (isize, u64, [u64; 4], u64) {
     let ret: isize;
@@ -2149,7 +1650,6 @@ pub(crate) fn fast_accept_regs() -> (isize, u64, [u64; 4], u64) {
             out("ra") _,
             options(nostack),
         );
-        // aarch64: x0..=x6 mirror a0..=a6.
         #[cfg(target_arch = "aarch64")]
         asm!(
             "blr {entry}",
@@ -2213,17 +1713,14 @@ pub(crate) fn fast_reply_accept_regs(handle: u64, words: [u64; 4]) -> (isize, u6
             inlateout("a3") words[1] => w1,
             inlateout("a4") words[2] => w2,
             inlateout("a5") words[3] => w3,
-            // a6 = the handle a capability moved with the NEXT request took
-            // in this task's table. Read, not discarded: a message that moves
-            // a capability reaches a looping server through here, and dropping
-            // it would leak authority.
+            // a6 is read, not discarded: a moved capability reaches a looping server here, and
+            // dropping it would leak authority.
             lateout("a6") moved,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
             out("ra") _,
             options(nostack),
         );
-        // aarch64: x0..=x6 mirror a0..=a6.
         #[cfg(target_arch = "aarch64")]
         asm!(
             "blr {entry}",
@@ -2264,43 +1761,16 @@ pub(crate) fn fast_reply_accept_regs(handle: u64, words: [u64; 4]) -> (isize, u6
     (ret as isize, caller, [w0, w1, w2, w3], moved)
 }
 
-// ===========================================================================
-//  Untyped shared memory (F00.4) — SYS_IPC_SHARE / _MAP / _UNSHARE
-// ===========================================================================
+// Shared memory.
 
 /// Shared-memory access mode for [`shm_create_typed`]. Read-only.
 pub const SHM_RO: u64 = 0;
 /// Shared-memory access mode for [`shm_create_typed`]. Read-write.
 pub const SHM_RW: u64 = 1;
 
-// ===========================================================================
-//  Cap<T> typed syscalls
-// ===========================================================================
-//
-// Every wrapper below takes a raw `CapHandle` (`u32`) minted by one of the
-// `*_create_typed` calls or granted by the kernel's topology, and returns
-// `-Status` from `azos_abi::error::Status` rather than the bare `-1`/`-99`
-// pair the untyped families use. `CapStale` / `CapKind` / `CapPerms` are
-// distinguishable from `BadHandle` / `Again`, which is the whole point of the
-// typed path — but the numeric values live in `crates/core/abi`, which this crate
-// deliberately does not depend on, so assert on `< 0` unless you have looked
-// the value up.
-//
-// The capability tables are indexed by **task pool slot**, not by TID
-// (`crates/core/caps/src/cap_store.rs`). TIDs are monotone and `MAX_TASKS` is 64,
-// so a TID-indexed table made every typed syscall fail permanently once a
-// long-lived board had created its 64th task. `ipctest` pushes past that
-// boundary on purpose.
-
-/// Create a MemObj of `pages` pages with the creation word `perms` and mint a
-/// `Cap<Shm>` for it. The word is the access mode ([`SHM_RO`] / [`SHM_RW`])
-/// alone, or with the fields of `SYS_MO_CREATE` in `azos_abi`
-/// (attributes `SHM_ATTR_*` shifted by `SHM_CREATE_ATTR_SHIFT`; `SHM_CREATE_CLONE`
-/// with the source capability in `63:32` for a copy-on-write snapshot).
-///
-/// Returns the raw cap handle (positive) or `-Status`. On cap-table exhaustion
-/// the region is rolled back, so a failure never leaves a half-created
-/// region behind.
+/// Create a MemObj of `pages` pages as a `Cap<Shm>`: `perms` is [`SHM_RO`] or [`SHM_RW`], with the
+/// `SYS_MO_CREATE` fields of `azos_abi` (attributes, copy-on-write clone). The handle or `-Status`;
+/// a full cap table rolls the region back.
 pub fn shm_create_typed(pages: u64, perms: u64) -> isize {
     unsafe { syscall2(SYS_MO_CREATE, pages, perms) }
 }
@@ -2309,9 +1779,8 @@ pub fn shm_create_typed(pages: u64, perms: u64) -> isize {
 /// (0 = RO, 1 = RW), 3 bytes of padding.
 pub const SHM_INFO_BYTES: usize = 8;
 
-/// Take a reference on the region behind a `Cap<Shm>` and read its geometry
-/// into `out` (≥ [`SHM_INFO_BYTES`]). Requires `READ`. The reference is given
-/// back by the capability's [`shm_release_typed`], with the task's others.
+/// Take a reference on a `Cap<Shm>`'s region and read its geometry into `out` (`READ`); given back by
+/// [`shm_release_typed`].
 pub fn shm_acquire_typed(cap: u32, out: &mut [u8]) -> isize {
     if out.len() < SHM_INFO_BYTES {
         return E_INVAL;
@@ -2319,37 +1788,17 @@ pub fn shm_acquire_typed(cap: u32, out: &mut [u8]) -> isize {
     invoke(cap, invoke_abi::MEMOBJ_ACQUIRE, [out.as_mut_ptr() as u64, 0, 0, 0]).0
 }
 
-/// Map the region behind a `Cap<Shm>` into the caller's address space and
-/// return its base VA.
-///
-/// ABI (`SYS_MO_MAP`): a0 = cap. Needs `READ`, and `WRITE` too
-/// when the region is read-write; the mapping is writable exactly when the
-/// region is. The map takes a reference of its own and records the mapping,
-/// one per task and region.
-///
-/// Returns the VA (positive), or `-Status`: `CapStale` / `CapKind` /
-/// `CapPerms` for the capability, or `Again` for a read-write region
-/// while containment is armed; `Busy` when this task already maps the
-/// region; `BadHandle` when the region has no room for another holder;
-/// `NoMemory` when the pages could not be mapped.
-///
-/// [`shm_release_typed`] removes this task's mapping, then gives back the
-/// map's reference together with the task's others. After an `NoMemory` the
-/// reference stays booked to the task until it exits, since a partial mapping
-/// may remain.
+/// Map a `Cap<Shm>`'s region and answer its address (`READ`, and `WRITE` for a read-write region,
+/// mapped writable exactly then). `Again` for a read-write region under containment, `Busy` when
+/// already mapped here, `BadHandle` when the region has no room for a holder, `NoMemory` (the
+/// reference then stays booked until exit).
 pub fn shm_map_typed(cap: u32) -> isize {
-    // `a1 = 0` selects the map; the kernel reads it, so it is passed, never left
-    // to whatever the register held.
+    // `a1 = 0` selects the map; the kernel reads it.
     unsafe { syscall2(SYS_MO_MAP, cap as u64, 0) }
 }
 
-/// Map the kernel's introspection region `key` (`SHM_INSPECT_PUBLIC` or
-/// `SHM_INSPECT_ADMIN`, `azos_abi::cap`) read-only: its address and size in
-/// bytes. `Err` is the first refusal: no such capability in the caller's
-/// table (its row grants none, the kernel has Kconfig INSPECT off, or the
-/// admin region was refused for want of the task view), or the acquire or the
-/// map failed. One lookup, one acquire and one map; every read after is a load
-/// (`userspace/lib/inspect`).
+/// Map the kernel's introspection region `key` (`SHM_INSPECT_PUBLIC` or `_ADMIN`) read-only: its
+/// address and size, or the first refusal (no such capability, the acquire or the map).
 pub fn inspect_map(key: u32) -> Result<(*const u8, usize), isize> {
     let cap = cap_lookup(ty::SHM.raw(), key);
     if cap < 0 {
@@ -2368,27 +1817,19 @@ pub fn inspect_map(key: u32) -> Result<(*const u8, usize), isize> {
     Ok((va as *const u8, pages * PAGE_SIZE))
 }
 
-/// Give back the region behind a `Cap<Shm>`: this task's mapping is removed
-/// first, then every reference the task holds on the region (the creation
-/// reference, [`shm_acquire_typed`]'s and [`shm_map_typed`]'s), and the
-/// capability is revoked. The backing pages go back to the PMM when no task
-/// holds a reference; another task's references keep the region live.
-/// Requires `READ`. One call per capability: a second answers `CapStale`.
+/// Give back a `Cap<Shm>` (`READ`): unmap it here, drop every reference this task holds on the region
+/// and revoke the capability. A second call answers `CapStale`.
 pub fn shm_release_typed(cap: u32) -> isize {
     unsafe { syscall3(SYS_MO_UNMAP, cap as u64, 0, 0) }
 }
 
-/// Give up the pipe `ends` ([`invoke_abi::SHM_END_READ`], [`invoke_abi::SHM_END_WRITE`])
-/// this process holds on the region behind a `Cap<Shm>` (`MEMOBJ_END_DROP`): the
-/// kernel keeps the end counts, and wakes the peers when this was the last
-/// holder of an end. Requires `READ`.
+/// Give up the pipe `ends` this process holds on a `Cap<Shm>`'s region (`MEMOBJ_END_DROP`); the
+/// kernel wakes the peers when an end loses its last holder.
 pub(crate) fn shm_end_drop_typed(cap: u32, ends: u64) -> isize {
     invoke(cap, invoke_abi::MEMOBJ_END_DROP, [ends, 0, 0, 0]).0
 }
 
-// ===========================================================================
-//  The user shell's calls and the process startup
-// ===========================================================================
+// The user shell's calls and the process startup.
 
 pub use azos_abi::ushell::{
     SpawnReq, Move, Role, RoleEntry, Shape, StartupBlock, MOVE_F_OFFER, MOVE_KIND_ENDPOINT, MOVE_KIND_HANDLE,
@@ -2396,15 +1837,13 @@ pub use azos_abi::ushell::{
     KILL_REQUEST, KILL_FORCE, KILL_SUBTREE, StopReason, CONSOLE_WAIT_FOREVER, SPAWN_REQ_VERSION,
 };
 
-/// What a process knows about itself: its startup block, if it was started
-/// by `SYS_SPAWN_EX`, set once before any thread runs.
+/// What a process knows about itself: its startup block, set once before any thread runs.
 struct ProcState {
     startup: Option<StartupBlock>,
 }
 
 struct ProcCell(core::cell::UnsafeCell<ProcState>);
-// SAFETY: `startup` is written once by `startup_init`, first thing in
-// `_start`, before the program can create a thread; it is only read after.
+// SAFETY: `startup` is written once by `startup_init` before any thread exists, then only read.
 unsafe impl Sync for ProcCell {}
 
 static PROC: ProcCell = ProcCell(core::cell::UnsafeCell::new(ProcState { startup: None }));
@@ -2414,21 +1853,17 @@ fn proc_state() -> &'static mut ProcState {
     unsafe { &mut *PROC.0.get() }
 }
 
-/// Read the startup block `SYS_SPAWN_EX` left for this process. Call it
-/// first thing in `_start(_a0, a1)` with `a1` (`x1`); 0, or a block that
-/// does not validate, leaves the defaults (no arguments, no roles: `Out` and
-/// `Log` the console). Returns whether a block was taken.
+/// Read the startup block `SYS_SPAWN_EX` left (`a1` of `_start`), first thing in `_start`; 0 or an
+/// invalid block leaves the defaults. Whether a block was taken.
 pub fn startup_init(a1: usize) -> bool {
     if a1 == 0 || a1 % 8 != 0 {
         return false;
     }
-    // SAFETY: the kernel wrote the block at `a1` on this process's own stack,
-    // above the stack pointer it started with; nothing has written there.
+    // SAFETY: the kernel wrote the block at `a1` on this process's stack, above its start sp.
     let raw = unsafe { core::slice::from_raw_parts(a1 as *const u8, azos_abi::ushell::STARTUP_BLOCK_SIZE) };
     let Some(sb) = StartupBlock::from_bytes(raw).filter(|b| b.validate()) else { return false };
     let p = proc_state();
-    // A pipe end arrives as a `Cap<Shm>`: it becomes a token (the role says
-    // which end).
+    // A pipe end arrives as a `Cap<Shm>` and becomes a token.
     let mut roles = sb.roles;
     pipe::adopt_startup(&mut roles);
     p.startup = Some(StartupBlock { roles, ..sb });
@@ -2439,8 +1874,7 @@ fn startup_blob(ptr: u64, len: u32) -> &'static [u8] {
     if ptr == 0 || len == 0 {
         return &[];
     }
-    // SAFETY: the pointer and length come from a validated startup block the
-    // kernel laid out on this process's stack, above its stack pointer.
+    // SAFETY: pointer and length come from the validated block the kernel laid on this stack.
     unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) }
 }
 
@@ -2455,9 +1889,8 @@ pub fn arg(i: usize) -> Option<&'static [u8]> {
     cstr_at(startup_blob(b.argv, b.argv_bytes), i)
 }
 
-/// The value the spawner gave for `key` in the startup block's `KEY=VALUE`
-/// list: one lookup in the block, not an environment the program edits (a
-/// C program's `environ` and `getenv` are relibc's, built from [`env_at`]).
+/// The spawner's value for `key` in the startup block's `KEY=VALUE` list (relibc builds `environ`
+/// from [`env_at`]).
 pub fn config(key: &[u8]) -> Option<&'static [u8]> {
     let b = proc_state().startup?;
     env_lookup(startup_blob(b.env, b.env_bytes), key)
@@ -2469,8 +1902,7 @@ pub fn env_at(i: usize) -> Option<&'static [u8]> {
     cstr_at(startup_blob(b.env, b.env_bytes), i)
 }
 
-/// The place the spawner started this process at, as a path beneath its root
-/// directory, `/` if none ([`fs::here`]).
+/// Where the spawner started this process, a path beneath its root; `/` if none ([`fs::here`]).
 pub(crate) fn start_place() -> &'static [u8] {
     match proc_state().startup {
         Some(b) if b.cwd != 0 => startup_blob(b.cwd, b.cwd_bytes),
@@ -2478,25 +1910,19 @@ pub(crate) fn start_place() -> &'static [u8] {
     }
 }
 
-/// The slot the spawner lent this process as `role` (a pipe's region already
-/// adopted into its token), `None` without one.
+/// The slot lent to this process as `role` (a pipe already a token), `None` without one.
 pub(crate) fn startup_role(role: Role) -> Option<RoleEntry> {
     proc_state().startup?.role(role)
 }
 
-/// The roles of the startup block (pipe regions already adopted into their
-/// tokens), `None` without a block.
+/// The startup block's roles (pipes already tokens), `None` without a block.
 pub(crate) fn startup_roles() -> Option<&'static [RoleEntry; azos_abi::ushell::STARTUP_ROLES]> {
     proc_state().startup.as_ref().map(|b| &b.roles)
 }
 
-/// Start the bytes at `path` under the launch grant `launch`
-/// (`SYS_SPAWN_EX`). `req`: arguments,
-/// environment, working directory and move list, or `None` for none. The
-/// pointers in `req` must stay valid for the call. The block is in/out: with
-/// `SPAWN_F_DOMAIN_CAP` the kernel writes the child's Domain handle into
-/// `req.domain_cap` (the caller closes it with `close_typed` when it is done
-/// with the child). Returns the child's TID or a negative errno.
+/// Start the image at `path` under the launch grant (`SYS_SPAWN_EX`); `req` carries arguments,
+/// environment, cwd and moves, valid for the call, and with `SPAWN_F_DOMAIN_CAP` gets the child's
+/// Domain handle back. The child's TID or a negative status.
 pub fn spawn_ex(launch: azos_abi::cap::CapRef<'_, azos_abi::cap::targets::Launch>, path: &[u8], req: Option<&mut SpawnReq>) -> isize {
     if !has_nul(path) {
         return E_INVAL;
@@ -2505,10 +1931,8 @@ pub fn spawn_ex(launch: azos_abi::cap::CapRef<'_, azos_abi::cap::targets::Launch
     unsafe { syscall3(SYS_SPAWN_EX, launch.raw() as u64, r, path.as_ptr() as u64) }
 }
 
-/// Wait for console input or a child's exit (the console's `WAIT` op): bytes
-/// read, 0 on timeout, `E_INTR` for a pending exit notice or a stop request,
-/// `Busy` when another task owns console input. An empty `buf` waits only
-/// for a child's exit or the timeout.
+/// Wait for console input or a child's exit: bytes read, 0 on timeout, `E_INTR` for an exit notice
+/// or stop request, `Busy` when another task owns the input. An empty `buf` waits only for an exit.
 pub fn console_wait(buf: &mut [u8], timeout_ns: u64) -> isize {
     let h = console_cap();
     if h < 0 {
@@ -2517,24 +1941,14 @@ pub fn console_wait(buf: &mut [u8], timeout_ns: u64) -> isize {
     invoke(h as u32, invoke_abi::LOG_CONSOLE_WAIT, [buf.as_mut_ptr() as u64, buf.len() as u64, timeout_ns, 0]).0
 }
 
-/// Ask the Domain `domain` (a handle with `WRITE`, the `SpawnReq::domain_cap`
-/// of a spawn with `SPAWN_F_DOMAIN_CAP`) to stop (`SYS_STOP`): `how` is
-/// `KILL_REQUEST` or `KILL_FORCE`, `reason` why (it goes into the stop record),
-/// `flags` `KILL_SUBTREE` or 0. Tasks told, or a negative errno (`CapStale`
-/// for a Domain that ended, `Unsupported` in a build without Domain handles).
+/// Ask the Domain `domain` (`WRITE`) to stop (`SYS_STOP`): `how` `KILL_REQUEST` or `KILL_FORCE`,
+/// `flags` `KILL_SUBTREE` or 0. Tasks told, or `CapStale`, `Unsupported`.
 pub fn domain_stop(domain: u32, how: u64, reason: StopReason, flags: u64) -> isize {
     unsafe { syscall5(SYS_STOP, domain as u64, how, u64::from(reason.word()), flags, 0) }
 }
 
-/// Ask for a handle to the Domain of the child `tid` (`DOMAIN_CHILD_CAP`): a
-/// child the caller forked or an orphan it adopted, which no spawn gave a
-/// handle for. Only a caller hosting a foreign program has the op (`Invalid`
-/// for any other, and in a build without the Linux personality; a native task
-/// uses the handle its spawn gave it). The handle (`READ | WRITE`) or a
-/// negative status: `NoTask` for a task that is not a live child, `Denied`
-/// once the Domain was given its handle (the relationship mints one), and
-/// `Unsupported` in a build without Domain handles. The caller closes it with
-/// [`close_typed`].
+/// A handle (`READ | WRITE`) to the Domain of child `tid`, forked or adopted, for a host of a foreign
+/// program only (`Invalid` otherwise). `NoTask`, `Denied` once handed out, or `Unsupported`.
 pub fn domain_child_cap(tid: u32) -> isize {
     domain_op(invoke_abi::DOMAIN_CHILD_CAP, [tid as u64, 0, 0, 0])
 }
@@ -2545,11 +1959,8 @@ pub use azos_abi::power;
 /// The kernel tracer's operations, classes and event ids.
 pub use azos_abi::trace as trace_abi;
 
-/// The kernel tracer's control: operation `op`
-/// (`azos_abi::invoke::LOG_TRACE_*`) with argument `arg`, on the `Log` handle
-/// `cap` of the tracer. The operation's value (`LOG_TRACE_MAP`: the region's
-/// address), else a negative errno (`Unsupported` with the tracer compiled out,
-/// `CapPerms` etc. without the capability).
+/// The kernel tracer's control: `LOG_TRACE_*` `op` with `arg` on the tracer's `Log` handle `cap`;
+/// its value, or `Unsupported` (tracer compiled out), `CapPerms`.
 pub fn trace_ctl(cap: u32, op: u16, arg: u64) -> isize {
     invoke(cap, op, [arg, 0, 0, 0]).0
 }
@@ -2557,27 +1968,19 @@ pub fn trace_ctl(cap: u32, op: u16, arg: u64) -> isize {
 /// The descriptor of the call family's descriptor form.
 pub use azos_abi::ipc_msg::{self as ipc_msg_abi, CapDesc, MsgDesc};
 
-/// Mint a copy of the unbadged endpoint capability `ep` carrying `badge`,
-/// with `rights`, lapsing at `expiry_ns` (absolute ns on the MONO clock; 0 none)
-/// (`SYS_CAP_DERIVE`). The new handle, or a negative capability error.
+/// Mint a copy of the unbadged endpoint `ep` with `badge` and `rights`, lapsing at `expiry_ns`
+/// (absolute MONO ns, 0 none): the new handle or a capability error.
 pub fn cap_derive(ep: u32, rights: u16, badge: u32, expiry_ns: u64) -> isize {
     unsafe { syscall4(SYS_CAP_DERIVE, ep as u64, rights as u64, badge as u64, expiry_ns) }
 }
 
-/// Mint a copy of the unbadged endpoint capability `ep` carrying `badge`, with
-/// `rights` (`CapPerms` bits), lapsing at `expiry_ns` (absolute ns on the MONO
-/// clock; 0 none) and the `caveats` (`(kind, argument)`, at most
-/// [`invoke_abi::ENDPOINT_DERIVE_CAVEATS_MAX`]; `azos_caps::cap::caveat` names
-/// the kinds) after the source's (`ENDPOINT_DERIVE`). The new handle, or a
-/// negative error: `Invalid` for more caveats than fit, `CapPerms` for a
-/// kind the kernel does not know.
+/// [`cap_derive`] with `caveats` (`(kind, argument)`, at most [`invoke_abi::ENDPOINT_DERIVE_CAVEATS_MAX`])
+/// added after the source's. `Invalid` for too many, `CapPerms` for an unknown kind.
 pub fn endpoint_derive(ep: u32, rights: u8, badge: u32, expiry_ns: u64, caveats: &[(u8, u64)]) -> isize {
     if caveats.len() > invoke_abi::ENDPOINT_DERIVE_CAVEATS_MAX {
         return E_INVAL;
     }
-    // Seven words, past what the register form takes (`azos_abi::invoke`):
-    // rights, count and badge; the deadline; the kinds, a byte each; the
-    // arguments.
+    // Seven words, past the register form: rights, count and badge; deadline; kinds; arguments.
     let mut d = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, n_words: 7, ..MsgDesc::default() };
     d.words[0] = rights as u64 | (caveats.len() as u64) << 8 | (badge as u64) << 32;
     d.words[1] = expiry_ns;
@@ -2663,26 +2066,19 @@ pub struct CapInfo {
     pub expiry_ns: u64,
 }
 
-/// The flight, behavior, config and OTA families' operations and limits
-///.
+/// The flight, behavior, config and OTA families' operations and limits.
 pub use azos_abi::families;
 
-/// `DOMAIN_MODULE_VERIFY`: ask the kernel to check the module
-/// FILE bytes `module` against its digest table under the 8.3 `name`.
-/// Returns a one-shot token (`> 0`) for [`module_map_x`], `Refused` when the
-/// bytes or the name are not in the table (the kernel records it), or
-/// `Unsupported` on a kernel built without a module loader (`azos_syscall`
-/// feature `module-loader`).
+/// Check module FILE bytes `module` against the kernel's digest table under the 8.3 `name`: a
+/// one-shot token for [`module_map_x`], `Refused`, or `Unsupported` without a module loader.
 pub fn module_verify(module: &[u8], name: &[u8]) -> isize {
     domain_op(invoke_abi::DOMAIN_MODULE_VERIFY, [
         module.as_ptr() as u64, module.len() as u64, name.as_ptr() as u64, name.len() as u64,
     ])
 }
 
-/// `DOMAIN_MODULE_MAP_X`: turn the caller's relocated module
-/// text at `addr` (page-aligned, `len` bytes, the caller's own anonymous
-/// memory) from read-write into read-execute. Consumes `token` whatever the
-/// outcome. `0`, `Refused` (token) or `Invalid` (range).
+/// Turn the caller's relocated module text at `addr` (page-aligned, its own anonymous memory) from
+/// read-write to read-execute, consuming `token`. 0, `Refused` or `Invalid`.
 pub fn module_map_x(token: u64, addr: u64, len: u64) -> isize {
     domain_op(invoke_abi::DOMAIN_MODULE_MAP_X, [token, addr, len, 0])
 }
@@ -2696,10 +2092,8 @@ pub fn foreign_entry(entry: u64) -> i64 {
     unsafe { syscall2(SYS_FOREIGN_ENTRY, entry, 0) as i64 }
 }
 
-/// Copy the calling process for a hosted foreign `fork` (`SYS_FOREIGN_FORK`):
-/// 0 in the child, the child's id in the parent, or a negative errno. Only a
-/// thread that registered a foreign entry may ask (`Refused` otherwise): a
-/// native program creates a process with [`spawn_ex`].
+/// Copy the calling process for a hosted foreign `fork`: 0 in the child, its id in the parent. Only
+/// a thread with a foreign entry may ask; a native program uses [`spawn_ex`].
 pub fn foreign_fork() -> isize {
     let r = unsafe { syscall0(SYS_FOREIGN_FORK) };
     if r == 0 {
@@ -2708,13 +2102,9 @@ pub fn foreign_fork() -> isize {
     r
 }
 
-/// Hand the calling thread back to its foreign program with `frame`
-/// (`SYS_FOREIGN_RESUME`). Does not return on success; the negative errno
-/// otherwise (the thread stays in runtime mode).
-///
+/// Hand the calling thread back to its foreign program with `frame`; returns only on failure.
 /// # Safety
-/// `frame` is read by the kernel, which restores every register in it: the
-/// caller answers for the program counter and stack pointer it contains.
+/// The kernel restores every register of `frame`: the caller answers for its pc and sp.
 pub unsafe fn foreign_resume(frame: *const foreign_abi::ForeignFrame) -> i64 {
     unsafe { syscall1(SYS_FOREIGN_RESUME, frame as u64) as i64 }
 }

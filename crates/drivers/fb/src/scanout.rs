@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The registered framebuffer as the `Display` interface's scanout
-//! (`azos_devif::Scanout`): what the kernel's display server reads the
-//! connector from and draws onto.
-//!
-//! The kernel registers [`SCANOUT`] with the server when a framebuffer
-//! exists. The connector is the framebuffer's geometry and format; its mode
-//! list is that one mode first, then what the display's EDID offers
-//! ([`publish_edid`], parsed by [`crate::edid`]), less the entry that is the
-//! current mode. The framebuffer runs the one mode the platform set at boot:
-//! there is no way to change it, so the other modes are information.
+//! Framebuffer scanout for `azos_devif::Scanout`.
+//! Current mode first, then EDID modes except that one. The platform mode cannot change, so the rest are informational.
 
 use crate::edid::{self, Edid};
 use crate::pixel::PixelFormat;
@@ -20,7 +12,6 @@ use azos_devif::display::{
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-/// The registered framebuffer as a scanout.
 pub struct FbScanout;
 
 /// The one scanout of this build.
@@ -36,7 +27,7 @@ unsafe impl Sync for Slot {}
 
 static EDID: Slot = Slot { lock: AtomicBool::new(false), edid: UnsafeCell::new(None) };
 
-/// The EDID published, copied out.
+/// Published EDID, copied out so the caller does not keep the lock.
 fn published() -> Option<Edid> {
     while EDID.lock.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
         core::hint::spin_loop();
@@ -47,11 +38,7 @@ fn published() -> Option<Edid> {
     e
 }
 
-/// Hand over the EDID of the display behind the framebuffer. The producer is
-/// the virtio-gpu driver's `GET_EDID` answer (`kernel/src/boot/fb.rs`); another
-/// source (a loader's EDID, a DDC read) calls this when it exists. `false` when the blob is
-/// not one [`edid::parse`] trusts; the connector keeps its previous modes
-/// then.
+/// Hand over the display's EDID. `false` when [`edid::parse`] rejects the blob, and the connector keeps its previous modes.
 pub fn publish_edid(blob: &[u8]) -> bool {
     let Ok(e) = edid::parse(blob) else { return false };
     while EDID.lock.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
@@ -63,8 +50,7 @@ pub fn publish_edid(blob: &[u8]) -> bool {
     true
 }
 
-/// `FORMAT_*` of a pixel format, 0 for one the interface does not name (no
-/// surface can then match, and a client sees why).
+/// `FORMAT_*` for this pixel format, or 0 when the interface does not name it.
 fn format_code(f: &PixelFormat) -> u32 {
     if *f == PixelFormat::XRGB8888 {
         FORMAT_XRGB8888
@@ -79,10 +65,8 @@ fn format_code(f: &PixelFormat) -> u32 {
     }
 }
 
-/// The refresh rate the current `width` x `height` mode has. The framebuffer
-/// does not know it (a boot framebuffer is programmed once, at 60 Hz in every
-/// source the kernel has): the EDID entry of that size nearest to 60 Hz, else
-/// [`DEFAULT_REFRESH_MHZ`].
+/// Refresh for `width` x `height`. The framebuffer does not store one.
+/// Use the EDID mode of that size nearest 60 Hz, else [`DEFAULT_REFRESH_MHZ`].
 fn refresh_of(width: u32, height: u32, edid: Option<&Edid>) -> u32 {
     edid.and_then(|e| {
         e.modes()
@@ -93,12 +77,9 @@ fn refresh_of(width: u32, height: u32, edid: Option<&Edid>) -> u32 {
     .map_or(DEFAULT_REFRESH_MHZ, |m| m.refresh_mhz)
 }
 
-/// Mode `index` of a connector whose scanout runs `cur` (width, height,
-/// millihertz): the current mode first, then the EDID's modes in its order,
-/// less the one that is the current mode. `None` past the end.
+/// Mode at `index` for a scanout running `cur` (width, height, millihertz). Index 0 is `cur`. Later indexes are the other EDID modes. `None` past the last.
 fn mode_at(cur: (u32, u32, u32), edid: Option<&Edid>, index: u32) -> Option<Mode> {
     let preferred = edid.and_then(|e| e.preferred());
-    // The current mode is the preferred one exactly when the two are equal.
     let is_pref = |w: u32, h: u32, mhz: u32| {
         preferred.is_some_and(|p| (p.width as u32, p.height as u32, p.refresh_mhz) == (w, h, mhz))
     };
@@ -118,12 +99,10 @@ fn mode_at(cur: (u32, u32, u32), edid: Option<&Edid>, index: u32) -> Option<Mode
         })
 }
 
-/// Modes [`mode_at`] lists.
 fn mode_count(cur: (u32, u32, u32), edid: Option<&Edid>) -> u32 {
     1 + edid.map_or(0, |e| e.modes().iter().filter(|m| (m.width as u32, m.height as u32, m.refresh_mhz) != cur).count() as u32)
 }
 
-/// The scanout's current mode: width, height and refresh.
 fn current(edid: Option<&Edid>) -> Option<(crate::FbInfo, (u32, u32, u32))> {
     let (fb, _) = crate::info()?;
     let cur = (fb.width, fb.height, refresh_of(fb.width, fb.height, edid));
@@ -158,9 +137,7 @@ impl Scanout for FbScanout {
     fn copy_rect(&self, src: &[core::sync::atomic::AtomicU8], stride: u32, top: u32, rect: display::Rect) -> bool {
         let Some(dst) = crate::surface() else { return false };
         let r = crate::Rect { x: rect.x as u32, y: rect.y as u32, w: rect.w as u32, h: rect.h as u32 };
-        // SAFETY: `src` is a live slice for the whole call, so its bytes are
-        // readable and stay mapped; they are atomics, so they may change while
-        // they are read, which is what `copy_rect_raw` allows.
+        // SAFETY: `src` is a live slice for the whole call, so its bytes stay mapped. They are atomics and may change while read, which `copy_rect_raw` allows.
         unsafe { crate::blit::copy_rect_raw(&dst, src.as_ptr().cast::<u8>(), src.len(), stride as usize, top as usize, r) }
             .is_some()
     }

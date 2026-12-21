@@ -3,7 +3,6 @@
 //! `addr`, `pmm`, `vmm` and `cow` are the kernel files. A model page table cannot share L1/L0 tables, which is what the munmap guard exists for: zeroing a user PTE zeroes a kernel PTE.
 //! Physical addresses are raw pointers, so [`shim_reset`] hands `pmm::init` a leaked page-aligned host arena. `sfence.vma` and `satp` are faked. Walks read the PTE array, so a missing TLB shootdown cannot hide a wrong answer.
 
-#[allow(dead_code)]
 extern crate alloc;
 
 #[path = "../../../../../../crates/core/mm/src/addr.rs"]
@@ -11,27 +10,21 @@ pub mod addr;
 
 // The per-Domain page and kernel-memory ledgers: `crates/core/sched/src/domain.rs`
 // (pulled by the sched shim, for the subtree policy) holds one of each.
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/mm/src/budget.rs"]
 pub mod budget;
 
 // The frame descriptors and buddy lists `pmm.rs` is built on.
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/mm/src/frame.rs"]
 pub mod frame;
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/mm/src/buddy.rs"]
 pub mod buddy;
 // The type zones of physical frames (`vmm.rs` and `pmm.rs` use them).
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/mm/src/zone.rs"]
 pub mod zone;
 
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/mm/src/pmm.rs"]
 pub mod pmm;
 
-#[allow(dead_code)]
 // Pulled in because `vmm.rs` uses it: the W^X boundary rule was carved out of
 // `enforce_wx` so the enforcer and the verifier could not drift apart, and it
 // is pure arithmetic over `PteFlags` with no page table behind it.
@@ -53,51 +46,42 @@ pub mod vmm;
 
 // `cow.rs` re-exports the refcount table from here; the real crate declares it
 // in `lib.rs`, so a shim that pulls `cow.rs` in by path has to as well.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The COW shim shares the kernel's reference table without all of its callers")]
 #[path = "../../../../../../crates/core/mm/src/cow_table.rs"]
 mod cow_table;
 
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/mm/src/cow.rs"]
 pub mod cow;
 
 // `vmm.rs` sends unowned faults to the pagers, and the
 // mapping records are the pure seam they keep; an anonymous mapping's object
 // keeps its pages' slot words.
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/mm/src/mapping.rs"]
 pub mod mapping;
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/mm/src/slot.rs"]
 pub mod slot;
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/mm/src/anon_obj.rs"]
 pub mod anon_obj;
 
 // Kconfig `MM_THP_RESV`: `pager.rs` keeps the superpage reservations in this
 // pure table, and `vmm.rs` tells a promoted block from a locked row's region
 // by the frames being pinned.
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/mm/src/resv.rs"]
 pub mod resv;
 
 // Kconfig `MM_RECLAIM_COMPRESS`: the compressed-page pool `pager.rs` stores to
 // and restores from (the host rows are in tests/host/mm-tests).
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/mm/src/zpool.rs"]
 pub mod zpool;
 
 // Kconfig `MM_RECLAIM_COMPRESS`: page generations `pager.rs` ages pages in.
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/mm/src/aging.rs"]
 pub mod aging;
 
 // Kconfig `MM_SWAP_BACKEND`: `pager.rs` faults swapped segments back in through it.
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/mm/src/swap.rs"]
 pub mod swap;
 
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/mm/src/pager.rs"]
 pub mod pager;
 
@@ -107,9 +91,12 @@ pub mod pager;
 pub mod aspace;
 
 // The object table: the pager reaches it, and the ipc shim's capability face sits over it.
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/mm/src/memobj.rs"]
 pub mod memobj;
+
+// The worker's edge counter and turn, over the object table's containment pass.
+#[path = "../../../../../../crates/core/mm/src/contain.rs"]
+pub mod contain;
 
 // Front uaccess-pin: the user-memory access sections the copy loops run in
 // and every user shootdown waits for (`uaccess_race.rs`).
@@ -123,14 +110,12 @@ pub mod image_frames;
 
 // The sealed runs the kept frames and `vmm::kernel_shared_user_frame` ask
 // about (the system image's window is never kept, never made writable).
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/mm/src/sealed.rs"]
 pub mod sealed;
 
 // Pulled only because `vmm::kernel_shared_user_frame` asks it which
 // page backs the vDSO, so that no mapping of it is made writable. Nothing under test calls into it; it is here to keep the
 // real `vmm.rs` compiling unmodified, which is the whole point.
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/mm/src/vdso.rs"]
 pub mod vdso;
 

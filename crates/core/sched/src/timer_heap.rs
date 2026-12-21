@@ -22,7 +22,7 @@ impl<const N: usize> TimerHeap<N> {
     const FITS: () = assert!(N < u16::MAX as usize);
 
     pub const fn new() -> Self {
-        #[allow(clippy::let_unit_value)]
+        #[allow(clippy::let_unit_value, reason = "evaluates the `FITS` assertion")]
         let () = Self::FITS;
         Self { deadline: [0; N], slot: [0; N], pos: [NOT_ARMED; N], rank: [0; N], len: 0 }
     }
@@ -33,7 +33,7 @@ impl<const N: usize> TimerHeap<N> {
     /// # Safety
     /// `p` is valid for writes of one `Self`, aligned, and zeroed.
     pub unsafe fn init_zeroed(p: *mut Self) {
-        #[allow(clippy::let_unit_value)]
+        #[allow(clippy::let_unit_value, reason = "evaluates the `FITS` assertion")]
         let () = Self::FITS;
         // SAFETY: the caller's contract; `pos` is a plain `[u16; N]`.
         unsafe {

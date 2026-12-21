@@ -193,7 +193,7 @@ pub fn spawn_path_ex(
     // Hashed and loaded under one hold of the buffer, before any capability table is touched.
     // Same stamp as a spawn that already verified these bytes: start from the frames it kept. Nothing is read or hashed.
     let stamp = if crate::image_cache::FRAME_BUDGET != 0 { ops.content_stamp(path) } else { None };
-    let (child, plan, sched, hit) = {
+    let (child, plan, sched, hit, digest) = {
         let Some(mut buf) = crate::handlers::exec_bounce() else { return SpawnEx::Failed(-1) };
         // Read twice: once to hash (the plan is the digest), once to copy while hashing again. The spawn goes ahead only if they match.
         let src = match stamp.as_ref().and_then(crate::image_cache::frames_for) {
@@ -301,10 +301,15 @@ pub fn spawn_path_ex(
             return SpawnEx::Failed(azos_abi::error::Status::Denied.to_syscall_ret());
         }
         let hosted = crate::personality::runtime(personality);
+        // Preserve a single-hart row's pin even if its reservation later loses admission.
+        let pin = match sched {
+            crate::topo_sched::TopoSched::Apply { rt: Some(r), .. } => azos_sched::rt_core::sole_hart_pin(r.cpu_mask),
+            _ => -1,
+        };
         let t_elf = census::now();
         cs.add(census::POLICY, t_policy, t_elf);
         let prepare = |elf: azos_sched::spawn::ElfImage<'_>| {
-            azos_sched::spawn::spawn_prepare(elf, plan.filter, plan.profile.image, params, mem, personality, hosted)
+            azos_sched::spawn::spawn_prepare(elf, plan.filter, plan.profile.image, params, mem, personality, hosted, pin)
         };
         let prepared = match &src {
             Source::Kept(p) => prepare(azos_sched::spawn::ElfImage::Cached { pages: &p.pages, kept: p.kept }),
@@ -326,15 +331,17 @@ pub fn spawn_path_ex(
                 }
             }
         }
-        (child, plan, sched, hit)
+        (child, plan, sched, hit, digest)
     };
 
     let t_post = census::now();
     let mut child = child;
     let tid = child.tid();
+    // The node identity derives from this, so it is set before the child can run.
+    crate::link_key::record_image_measurement(tid, digest);
     // The row's `[policy.NAME]` limits bind the child's Domain before it can run.
     crate::families::install_policy(
-        azos_sched::idx_for_tid(tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain),
+        azos_sched::tid_domain(tid).unwrap_or(azos_sched::domain::NONE),
         plan.topology_key,
     );
     // Remembered before the reservation. Recorded after, `rt::reserve` finds no row and every reservation goes.
@@ -396,18 +403,15 @@ pub fn spawn_path_ex(
             "[SPAWN] REFUSED: {} -- its personality ({}) has no room for another task",
             plan.profile.image, child.personality().name(),
         );
-        let _ = azos_sched::spawn::spawn_abort(child);
         return SpawnEx::Failed(azos_abi::error::Status::NoMemory.to_syscall_ret());
     }
     if !before_release(&mut child) {
-        let _ = azos_sched::spawn::spawn_abort(child);
         azos_records::kprintln!("[SPAWN] tid={} {} aborted before its first instruction",
             tid, plan.profile.image);
         return SpawnEx::Aborted;
     }
     // A plain `SYS_SPAWN_EX` gave no stack: the personality's default layout, if it has one.
     if crate::personality::exec_layout(child.personality(), &mut child, None, plan.profile.image.as_bytes()) == Some(false) {
-        let _ = azos_sched::spawn::spawn_abort(child);
         return SpawnEx::Failed(azos_abi::error::Status::NoMemory.to_syscall_ret());
     }
     if !azos_sched::spawn::spawn_release(child) {
@@ -522,7 +526,7 @@ fn has_row(key: &str) -> bool {
     })
 }
 
-/// The child is parked and its slot claimed, so these are the first `cap_store` operations for its TID. The row is remembered: a foreign fork seeds from it again.
+/// The child is held and its slot claimed, so these are the first `cap_store` operations for its TID. The row is remembered: a foreign fork seeds from it again.
 pub(crate) fn seed_caps(tid: u32, key: &str) -> Seeded {
     if azos_topology::get().is_none() {
         return Seeded::NoTopology;
@@ -565,7 +569,7 @@ pub(crate) fn seed_row(tid: u32, row: usize) -> Seeded {
     let Some(topo) = azos_topology::get() else { return Seeded::NoTopology };
     let Some(task) = topo.tasks().get(row) else { return Seeded::NoRow };
     use azos_ipc::cap_seed::SeedOutcome;
-    // Marked weak before the first mint. `CAP_WEAK` off: a shadow task is seeded with nothing.
+    // Marked weak before the first mint; a table that cannot be marked is seeded with nothing.
     if task.shadow && !azos_caps::cap_store::mark_weak(tid) {
         azos_records::kwarn!("[SPAWN][CAP-SEED] row {} is shadow but tid={} cannot be weak: no capabilities seeded", row, tid);
         return Seeded::Caps { minted: 0, skipped: 0 };

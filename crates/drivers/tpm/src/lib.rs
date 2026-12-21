@@ -7,14 +7,21 @@
 //! protocol, or [`crb::Crb`], over `azos_drvkit::Mmio` windows too) carries one command per
 //! `transmit`; [`wire`] checks every size it reads against what is left; [`tpm::Tpm`] is the API.
 //! The caller supplies the window, the bus and the clock.
-//! Not here: the ACPI `_DSM` some CRB start methods want (it needs AML), interrupts,
-//! non-password sessions and key hierarchies.
+//! Not here: the ACPI `_DSM` some CRB start methods want (it needs AML), interrupts
+//! and key hierarchy management.
 #![no_std]
 #![forbid(unsafe_code)]
 
 pub mod acpi;
+pub mod approval;
 pub mod crb;
+pub mod gate;
+pub mod measurement;
 pub mod mmio;
+pub mod policy;
+pub mod root;
+pub mod salted;
+pub mod session;
 pub mod spi;
 pub mod tis;
 pub mod tpm;
@@ -74,7 +81,13 @@ pub enum Error {
     Fatal,
     /// Refused before sending: a PCR above 23, or an NV payload or auth over the buffer.
     BadArgument,
-    /// An existing NV index lacks the attributes, size, name algorithm or empty policy the driver
-    /// would have defined: someone else made it, so it is not the rollback floor.
+    /// An existing NV index lacks the attributes, size, name algorithm or policy the driver
+    /// would have defined: someone else made it, so it is not ours.
     NvMismatch,
+    /// The caller's random source is not seeded: no session is started with guessable values.
+    NoEntropy,
+    /// A response's session HMAC does not verify, or the null hierarchy's key changed.
+    Integrity,
+    /// An approval of another image, or with a floor condition this build does not use.
+    BadApproval,
 }

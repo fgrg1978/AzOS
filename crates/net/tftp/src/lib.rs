@@ -32,7 +32,7 @@ pub const RRQ_FIXED_OVERHEAD_BYTES: usize = 9;
 const RRQ_MODE_BYTES: &[u8] = b"octet";
 
 const OP_RRQ: u16 = 1;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the opcode table reserves the write request in the read-only client")]
 const OP_WRQ: u16 = 2;
 const OP_DATA: u16 = 3;
 const OP_ACK: u16 = 4;

@@ -39,6 +39,10 @@ exactly once (stale).
         deletes the cfgs, the features from the Cargo.toml files that declare or
         forward them, turns the gate's `host_canary_row` for F into
         `host_job mutant_row "<label>" <id>`, and appends the rows
+  mutate.py --operators FILE SUITE [FILTER]
+        a mutant per condition of FILE above `#[cfg(test)]` (spaced `== != < <= > >=
+        && ||` swapped, `!` dropped, `return true|false;` first in a one-line `-> bool`
+        fn), each run against SUITE's tests; lists survivors (no test failed)
   mutate.py --self-test             canaries on a fixture tree with a stub cargo
 """
 
@@ -198,11 +202,16 @@ def sync(root, tree):
     return wrote
 
 
+def test_results(out):
+    results = re.findall(r"^test ([^\n]+?) \.\.\. (ok|FAILED|ignored)\b", out, re.M)
+    return results, [name for name, s in results if s == "FAILED"]
+
+
 def judge(out, test, rc):
     """(ok, line) from cargo test's output."""
-    results = re.findall(r"^test (\S+) \.\.\. (ok|FAILED|ignored)", out, re.M)
+    results, failed = test_results(out)
     mine = [s for name, s in results if name == test or name.endswith("::" + test)]
-    others = [name for name, s in results if s == "FAILED" and not (name == test or name.endswith("::" + test))]
+    others = [name for name in failed if not (name == test or name.endswith("::" + test))]
     if not results and rc != 0:
         err = next((ln for ln in out.splitlines() if ln.startswith("error")), "cargo exited %d" % rc)
         return False, "did not compile: " + err[:200]
@@ -218,7 +227,7 @@ def judge(out, test, rc):
 
 def judge_unmutated(out, test, rc):
     """(ok, line) of the run before the mutant: the test must run and pass."""
-    results = re.findall(r"^test (\S+) \.\.\. (ok|FAILED|ignored)", out, re.M)
+    results, _ = test_results(out)
     mine = [s for name, s in results if name == test or name.endswith("::" + test)]
     if not results and rc != 0:
         err = next((ln for ln in out.splitlines() if ln.startswith("error")), "cargo exited %d" % rc)
@@ -230,16 +239,20 @@ def judge_unmutated(out, test, rc):
     return True, ""
 
 
-def run_test(tree, suite, args, test, key, out_root):
+def run_test(tree, suite, args, test, key, out_root, timeout=None):
     """(output, exit code) of `cargo test --release <args> -- <test>` in the scratch tree."""
     env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(out_root, "target", "mutate", key))
     env.pop("CARGO_MANIFEST_DIR", None)
     cmd = [os.environ.get("CARGO", "cargo"), "test", "--release"] + args + ["--", test]
-    proc = subprocess.Popen(cmd, cwd=os.path.join(tree, suite_dir(suite)), env=env,
+    proc = subprocess.Popen(cmd, cwd=os.path.join(tree, suite_dir(suite)), env=env, start_new_session=bool(timeout),
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     try:
-        out, _ = proc.communicate()
+        out, _ = proc.communicate(timeout=timeout)
         return out, proc.returncode
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        out, _ = proc.communicate()
+        return out + "\n" + TIMEOUT_MARK + "\n", -signal.SIGKILL
     finally:
         if proc.poll() is None:
             proc.terminate()
@@ -249,7 +262,7 @@ def run_test(tree, suite, args, test, key, out_root):
                 proc.kill()
 
 
-def run_mutant(root, mid, rows, out_root, unmutated=None):
+def run_mutant(root, mid, rows, out_root, unmutated=None, judges=(judge_unmutated, judge), timeout=None):
     """`unmutated` caches, per suite, args and test, the verdict of the run without the mutant."""
     suite = rows[0]["suite"]
     for r in rows[1:]:
@@ -263,6 +276,9 @@ def run_mutant(root, mid, rows, out_root, unmutated=None):
     with open(os.path.join(base, "lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         sync(root, tree)
+        paths = [suite_dir(suite)] + [r["file"] for r in rows]
+        if any(not os.path.realpath(os.path.join(tree, p)).startswith(os.path.realpath(tree) + os.sep) for p in paths):
+            return False, "suite and mutant files must be inside the scratch copy"
 
         def text_of(f):
             try:
@@ -277,8 +293,8 @@ def run_mutant(root, mid, rows, out_root, unmutated=None):
         # A test already red would make any mutant look caught.
         ukey = (suite, tuple(args), test)
         if unmutated is None or ukey not in unmutated:
-            out, rc = run_test(tree, suite, args, test, key, out_root)
-            verdict = judge_unmutated(out, test, rc)
+            out, rc = run_test(tree, suite, args, test, key, out_root, timeout)
+            verdict = judges[0](out, test, rc)
             if unmutated is not None:
                 unmutated[ukey] = verdict
         else:
@@ -288,8 +304,8 @@ def run_mutant(root, mid, rows, out_root, unmutated=None):
         try:
             for f, t in mutated.items():
                 write_now(os.path.join(tree, f), t.encode("utf-8"))
-            out, rc = run_test(tree, suite, args, test, key, out_root)
-            return judge(out, test, rc)
+            out, rc = run_test(tree, suite, args, test, key, out_root, timeout)
+            return judges[1](out, test, rc)
         finally:
             for f in mutated:
                 with open(os.path.join(root, f), "rb") as fh:
@@ -358,6 +374,93 @@ def check(root):
         print("mutate: " + e)
     print("mutate: %d mutants, %d rows%s" % (len(group(rows)), len(rows), ", stale or broken: %d" % len(errs) if errs else ""))
     return 1 if errs else 0
+
+
+# ── --operators ──────────────────────────────────────────────────────────────
+
+TIMEOUT_MARK = "mutate: timeout"
+OPS = {"==": ("!=",), "!=": ("==",), "<": ("<=", ">="), "<=": ("<", ">"), ">": (">=", "<="), ">=": (">", "<"),
+       "&&": ("||",), "||": ("&&",)}
+OP_RE = re.compile(r"(?<= )(==|!=|<=|>=|&&|\|\||<|>)(?= )")
+NOT_RE = re.compile(r"(?<![\w)\]!])!(?=[\w(])")
+BOOL_FN_RE = re.compile(r"^\s*(pub(\([^)]*\))? )?(const )?fn \w+.*\) -> bool \{$")
+LIT_RE = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)\'')
+
+
+def operator_sites(text):
+    """[(line, column, what, mutated line)] for operator sites above `#[cfg(test)]`."""
+    out = []
+    for n, line in enumerate(text.split("\n"), 1):
+        s = line.strip()
+        if s == "#[cfg(test)]":
+            break
+        if s.startswith(("//", "/*", "*", "#")):
+            continue
+        lits = [m.span() for m in LIT_RE.finditer(line)]
+        cut = next((i for i in range(len(line) - 1) if line.startswith("//", i)
+                    and not any(a <= i < b for a, b in lits)), len(line))
+        def free(i):
+            return i < cut and not any(a <= i < b for a, b in lits)
+        for m in OP_RE.finditer(line):
+            if free(m.start()) and not line[:m.start()].endswith("move "):
+                for new in OPS[m.group(1)]:
+                    out.append((n, m.start() + 1, "`%s` -> `%s`" % (m.group(1), new), line[:m.start()] + new + line[m.end():]))
+        for m in NOT_RE.finditer(line):
+            if free(m.start()):
+                out.append((n, m.start() + 1, "`!` dropped", line[:m.start()] + line[m.end():]))
+        if BOOL_FN_RE.match(line):
+            for v in ("true", "false"):
+                out.append((n, len(line) + 1, "returns %s first" % v, line + " return %s;" % v))
+    return out
+
+
+def judge_any_unmutated(out, _test, rc):
+    results, failed = test_results(out)
+    if failed:
+        return False, "red without the mutants: " + " ".join(failed[:4])
+    if rc:
+        detail = next((line for line in out.splitlines() if line.startswith("error")), "cargo exited %d" % rc)
+        return False, "baseline failed: " + detail
+    if not any(status == "ok" for _, status in results):
+        return False, "no test ran without the mutants (cargo exited %d)" % rc
+    return True, ""
+
+
+def judge_any(out, _test, rc):
+    """(True killed | False survived | None unviable, line)."""
+    if rc == -signal.SIGKILL and out.endswith("\n" + TIMEOUT_MARK + "\n"):
+        return True, "killed: timeout"
+    results, failed = test_results(out)
+    if failed:
+        return True, "killed by " + failed[0]
+    if rc or not any(status == "ok" for _, status in results):
+        return None, "unviable: incomplete test run (cargo exited %d)" % rc
+    return False, "survived"
+
+
+def operators(root, rel, suite, test="", timeout=300):
+    if not os.path.isfile(os.path.join(root, suite_dir(suite), "Cargo.toml")):
+        print("mutate: no suite %s" % suite)
+        return 2
+    if not os.path.isfile(os.path.join(root, rel)):
+        print("mutate: %s: no such file" % rel)
+        return 2
+    with open(os.path.join(root, rel), encoding="utf-8") as fh:
+        text = fh.read()
+    lines, out_root, unmutated, tally = text.split("\n"), out_dir.out_root(root), {}, {True: 0, False: 0, None: 0}
+    sites = operator_sites(text)
+    for k, (n, column, what, new) in enumerate(sites):
+        snip, rep = unique_snippet(lines, n - 1, n, [new])
+        row = dict(id="op%d" % k, file=rel, snippet=snip, replacement=rep, suite=suite, test=test, args="-", line=n)
+        ok, msg = run_mutant(root, row["id"], [row], out_root, unmutated, (judge_any_unmutated, judge_any), timeout)
+        if not unmutated or not all(v[0] for v in unmutated.values()):
+            print("mutate: operators %s: %s" % (rel, msg))
+            return 1
+        tally[ok] += 1
+        print("mutate: %s:%d:%d: %s: %s" % (rel, n, column, what, msg))
+    print("mutate: operators %s: %d mutants, %d killed, %d survived, %d unviable"
+          % (rel, len(sites), tally[True], tally[False], tally[None]))
+    return 1 if tally[False] or not tally[True] else 0
 
 
 # ── --from-canaries ──────────────────────────────────────────────────────────
@@ -725,6 +828,76 @@ sys.exit(0 if guard == "ok" and "BOTH" not in src else 101)
 '''
 
 
+PRED_RS = """pub fn allowed(level: u32, root: bool) -> bool {
+    if root && level >= 3 {
+        return true;
+    }
+    level > 7 // "a > b" stays
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allowed;
+    #[test]
+    fn root_needs_level_three() {
+        assert!(allowed(3, true) && !allowed(2, true) && !allowed(3, false) && allowed(9, false));
+    }
+}
+"""
+
+
+def operators_self_test(expect):
+    """--operators against the real cargo: the untested `level > 7` boundary survives, the rest is killed."""
+    import contextlib
+    import io
+    sites = [w for _, _, w, _ in operator_sites('if !ok && s != "a == b" { // x < y\n') + operator_sites(
+        "let f = move || a;\n#[cfg(test)]\nif a == b {\n")]
+    expect("operator sites skip strings, comments, closures and tests %r" % sites,
+           sites == ["`&&` -> `||`", "`!=` -> `==`", "`!` dropped"])
+    expect("a partial or all-ignored baseline cannot kill mutants",
+           not judge_any_unmutated("test t ... ok\n", "", 101)[0]
+           and not judge_any_unmutated("test t ... ignored\n", "", 0)[0])
+    with tempfile.TemporaryDirectory() as d:
+        def with_cargo(script, fn, *args):
+            cargo = shutil.which("cargo") or "cargo"
+            if script:
+                cargo = os.path.join(d, "stub")
+                with open(cargo, "w") as fh:
+                    fh.write("#!/bin/sh\n" + script)
+                os.chmod(cargo, 0o755)
+            keep = {k: os.environ.get(k) for k in ("CARGO", "AZOS_OUT")}
+            os.environ.update(CARGO=cargo, AZOS_OUT=os.path.join(d, "out"))
+            try:
+                with contextlib.redirect_stdout(io.StringIO()) as buf:
+                    return fn(*args), buf.getvalue()
+            finally:
+                for k, v in keep.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+        (out, rc), _ = with_cargo("sleep 30\n", run_test, d, d, [], "", "hang", d, 1)
+        expect("canary: a hung mutant is a timeout kill %r" % out, judge_any(out, "", rc) == (True, "killed: timeout"))
+        root, lib = os.path.join(d, "repo"), os.path.join(d, "repo", "crates", "pred", "src", "lib.rs")
+        os.makedirs(os.path.dirname(lib))
+        with open(os.path.join(root, "crates", "pred", "Cargo.toml"), "w") as fh:
+            fh.write('[package]\nname = "pred"\nversion = "0.1.0"\nedition = "2021"\n\n[workspace]\n')
+        with open(lib, "w") as fh:
+            fh.write(PRED_RS)
+        subprocess.run("git init -q && git add -A", shell=True, cwd=root, check=True)
+        rc, o = with_cargo("", operators, root, "crates/pred/src/lib.rs", "crates/pred")
+        expect("operators: the untested boundary survives, the tested ones are killed: %s" % o,
+               rc == 1 and "lib.rs:5:11: `>` -> `>=`: survived" in o and "lib.rs:2:22: `>=` -> `>`: killed" in o
+               and "7 mutants, 6 killed, 1 survived, 0 unviable" in o)
+        with open(lib) as fh:
+            expect("operators leave the checkout alone", fh.read() == PRED_RS)
+        expect("canary: no condition or no file is not a pass", with_cargo("", operators, root, "crates/pred/Cargo.toml",
+               "crates/pred")[0] == 1 and with_cargo("", operators, root, "absent.rs", "crates/pred")[0] == 2)
+        rc, o = with_cargo("echo 'test tests::t ... FAILED'\nexit 101\n", operators, root, "crates/pred/src/lib.rs",
+                           "crates/pred")
+        expect("canary: a suite red without the mutants kills nothing: %s" % o,
+               rc == 1 and "red without the mutants: tests::t" in o and "survived" not in o)
+
 def self_test():
     import contextlib
     import io
@@ -880,6 +1053,7 @@ def self_test():
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+    operators_self_test(expect)
     for b in bad:
         print("mutate self-test: FAIL " + b)
     if not bad:
@@ -905,6 +1079,8 @@ def main(argv):
         ids = [a for a in argv[1:] if a != "--id"]
         if ids and len(ids) * 2 == len(argv):
             return run_ids(root, ids)
+    if argv and argv[0] == "--operators" and len(argv) in (3, 4):
+        return operators(root, *argv[1:])
     if argv and argv[0] == "--from-canaries":
         write = "--write" in argv
         feats = [a for a in argv[1:] if a != "--write"]

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Threads over `SYS_THREAD_CREATE` (azos_stdrt::thread): a stack of our own
-//! with guard pages, joined by the word the kernel clears at exit.
+//! Threads over `SYS_THREAD_CREATE` (`azos_stdrt::thread`): our own stack with guard pages,
+//! joined by the word the kernel clears at exit.
 
 use crate::ffi::CStr;
 use crate::io;
@@ -57,7 +57,7 @@ pub fn set_name(_name: &CStr) {}
 pub fn sleep(dur: Duration) {
     let ns = u64::try_from(dur.as_nanos()).unwrap_or(u64::MAX);
     let deadline = azos_stdrt::time::now_ns().saturating_add(ns);
-    // The call can return early (a stop request); the clock decides.
+    // The call can return early on a stop request. The clock decides.
     while azos_stdrt::time::now_ns() < deadline {
         azos_stdrt::time::sleep_until(deadline);
     }

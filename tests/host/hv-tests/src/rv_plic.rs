@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The PLIC's edge input (`Vplic::pulse`), the one vmmd's device models use:
-//! they report that a device's interrupt went up and never that the guest's
-//! acknowledgement took it down.
-//!
-//! WHY. With only a level input, the line the monitor holds stays high after
-//! the guest completes its claim, so the source pends again at once and the
-//! guest takes interrupts for ever. These tests are what separates the edge
-//! from that storm.
+//! A level line still high after claim pends the source again. The edge input must not.
 
 use azos_hv::vplic::{Change, Vplic, PLIC_DEFAULT_BASE};
 
@@ -20,7 +13,6 @@ fn wr(p: &mut Vplic, off: u64, v: u32) -> Change {
     p.mmio_write(B + off, 4, v).unwrap()
 }
 
-/// Source 3 at priority 1, enabled for context 0, threshold 0.
 fn plic() -> Vplic {
     let mut p = Vplic::new(B, 1);
     wr(&mut p, 4 * 3, 1);
@@ -37,7 +29,6 @@ fn an_edge_pends_the_source_once_and_the_claim_takes_it() {
     assert!(p.line(0));
     assert_eq!(rd(&mut p, CLAIM), 3);
     assert!(!p.line(0));
-    // The guest completes; nothing is left holding the line up.
     assert!(wr(&mut p, CLAIM, 3).is_none());
     assert!(!p.line(0));
     assert_eq!(rd(&mut p, CLAIM), 0, "no storm: the edge was spent by the claim");

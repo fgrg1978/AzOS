@@ -23,3 +23,6 @@ msix-enable-canary = []
 # Host canary (tests/host/pci-tests): a `Function` reaches device 0 of its
 # bus whatever device it was made for.
 function-is-dev0-canary = []
+# Host canary (tests/host/pci-tests): Bus Master Enable is left on although the build fails closed
+# (`master_cleared_when_closed` goes red).
+master-left-on-canary = []

@@ -7,6 +7,7 @@ publish = false
 description = "Explainable decision records (Kconfig DECISION_RECORDS_DEV, DECISION_REFUSALS_DURABLE): admission, placement and refusal paths write one fixed-size record naming the rule, its numbers and the alternative it rejected, into the record substrate's decision ring (azos_records), which the kernel publishes in its introspection tree's admin region and logd reads. Refusals, and capability denials under a per-subject rate limit (DECISION_DENY_DURABLE_PER_SEC), also go to a durable sink the kernel installs. Without the `on` and `durable` features `record` is empty."
 
 [dependencies]
+azos_crng = { workspace = true }
 azos_common = { workspace = true }
 azos_limits = { package = "azos_limits_core", path = "../limits/core" }
 azos_records = { workspace = true, optional = true }
@@ -39,6 +40,8 @@ view-record-no-clock-canary = []
 reserved-rule-known-canary = []
 # Host canary (decisions-tests), never in a real build: a memory kill writes no record.
 mem-kill-unrecorded-canary = []
+# Host canary (decisions-tests), never in a real build: a DMA gate writes no record.
+dma-gate-unrecorded-canary = []
 # Host canaries (decisions-tests), never in a real build: the off build stores
 # the provenance groups anyway; the on build's authority setter stores nothing.
 receipt-provenance-leak-canary = []

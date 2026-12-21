@@ -12,6 +12,13 @@ worktree-seed:
 	@test -n "$(FROM)" || { echo "usage: make worktree-seed FROM=<another worktree>"; exit 2; }
 	@python3 tools/dev/worktree_seed.py $(SEED_ARGS) "$(FROM)"
 
+# A fresh worktree's untracked inputs: .config, config/Kconfig.userspace, the test key pair
+# (tools/dev/wt_prepare.sh; WT_DEFCONFIG=<name> picks the defconfig).
+.PHONY: wt-prepare
+wt-prepare:
+	@test -n "$(WT)" || { echo "usage: make wt-prepare WT=<worktree>"; exit 2; }
+	@bash tools/dev/wt_prepare.sh "$(WT)"
+
 make-gguf $(OUT_BUILD)/policy.gguf: tools/image/make_gguf.py
 	@mkdir -p $(OUT_BUILD)
 	python3 tools/image/make_gguf.py
@@ -96,12 +103,17 @@ doc:
 # `make seclog-verify SECLOG_EXPORT=<dir or KLOGn.TXT files>`, with
 # SECLOG_TPM_ANCHOR=<64 hex digits> and SECLOG_TPM_COUNTER=<n> (the TPM indexes' values now) and/or
 # SECLOG_WITNESS=<console capture>. Exit 0 intact, 1 incomplete, 2 evidence.
+# SECLOG_BOOT_REFERENCE=<stage list> also replays the measured boot, with SECLOG_PCR=<index>=<hex>...,
+# SECLOG_PCR_BASE, SECLOG_SEED=<file> and SECLOG_NO_TPM=1 (Documentation/security.md, "Replaying the measured boot").
 .PHONY: seclog-verify
 seclog-verify:
 	@test -n "$(SECLOG_EXPORT)" || { echo "[SECLOG] SECLOG_EXPORT= names the exported files or their directory"; exit 3; }
 	cd tools/forensic/seclog_verify && CARGO_TARGET_DIR="$(OUT_TGT)/tools/forensic/seclog_verify" \
 		$(CARGO) run -q --release -- $(if $(SECLOG_TPM_ANCHOR),--tpm-anchor $(SECLOG_TPM_ANCHOR)) $(if $(SECLOG_TPM_COUNTER),--tpm-counter $(SECLOG_TPM_COUNTER)) \
-		$(if $(SECLOG_WITNESS),--witness "$(abspath $(SECLOG_WITNESS))") $(foreach f,$(SECLOG_EXPORT),"$(abspath $(f))")
+		$(if $(SECLOG_WITNESS),--witness "$(abspath $(SECLOG_WITNESS))") \
+		$(if $(SECLOG_BOOT_REFERENCE),--boot-reference "$(abspath $(SECLOG_BOOT_REFERENCE))") $(foreach p,$(SECLOG_PCR),--pcr $(p)) \
+		$(if $(SECLOG_PCR_BASE),--pcr-base $(SECLOG_PCR_BASE)) $(if $(SECLOG_SEED),--seed "$(abspath $(SECLOG_SEED))") $(if $(SECLOG_NO_TPM),--no-tpm) \
+		$(foreach f,$(SECLOG_EXPORT),"$(abspath $(f))")
 
 # ── Replay of an exported decision log (tools/forensic/decision_replay) ──────
 # `make decision-replay DECISION_LOG=<files of full-form records>`, with

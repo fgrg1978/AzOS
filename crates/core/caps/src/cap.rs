@@ -57,123 +57,18 @@
 
 use azos_abi::invoke::op_class;
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicU16, Ordering};
 
 pub use azos_abi::cap::{slot_word, targets, ty, CapHandle, CapKind, CapPerms, CapTarget, CapType, CAP_NULL};
 use wcet_macro::wcet;
 
-// ──────────────────────────────────────────────────────────────────────────
-// Graded degraded mode — capability containment + speed ceiling
-// ──────────────────────────────────────────────────────────────────────────
-//
-// Generalises the binary armed/cleared flag into an ordered level
-// so the companion can select a graded restriction. Higher = more restrictive.
-//
-// The level taxonomy is defined here, in the crate that holds the level state
-// and enforces containment at `CapTable::get`. The level -> speed-ceiling
-// mapping is motor policy and stays in the robot domain's dep-free leaf
-// `azos_degrade_policy` (crates/domains/robot/degrade-policy), which declares the
-// same five numbers for its own mapping; `azos_behavior::safety` asserts
-// at compile time that the two agree. Formerly this file
-// re-exported the levels and the speed ceilings from that leaf, so every image
-// linked a robot crate for five constants.
-//
-// The level is *sticky*: it stays until a `PKT_SEMANTIC_LEVEL` or a
-// `PKT_DEGRADE` changes it. Fail-closed-on-link-loss is provided by the
-// existing motor watchdog (500 ms), not by a TTL here — same pattern as
-// `CMD_LOW_CONF` in `safety.rs`.
-//
-// Tightening is anyone's who holds the authority interface (a raise of the
-// level, arming containment); relaxing (a lower level, clearing degraded mode)
-// takes the operator's signed warrant, which the kernel verifies
-// (`azos_safety_core::frames`, `estop::verify_operator_relax`): a companion, or a
-// compromised parser in front of it, can at worst over-contain (fail-safe). It
-// is a global (set at packet ingest, read at each chokepoint); coarse but
-// correct and conservative.
-
-/// No extra restriction — normal operation.
-pub const DEGRADE_LEVEL_FULL: u8 = 0;
-/// Cautious operation.
-pub const DEGRADE_LEVEL_CAUTIOUS: u8 = 1;
-/// Slow operation.
-pub const DEGRADE_LEVEL_SLOW: u8 = 2;
-/// Full containment: every user-task write/actuation capability is denied at
-/// `CapTable::get` (degraded-mode semantics).
-pub const DEGRADE_LEVEL_CONTAINED: u8 = 3;
-/// Maximum valid level; anything above is clamped to it (fail-closed).
-pub const DEGRADE_LEVEL_MAX: u8 = DEGRADE_LEVEL_CONTAINED;
-
-/// The level (low byte) and the level containment was entered from (high
-/// byte), in one word so a clear never pairs one level with another's origin.
-static DEGRADE: AtomicU16 = AtomicU16::new(DEGRADE_LEVEL_FULL as u16);
-
-const fn degrade_word(level: u8, before: u8) -> u16 {
-    (before as u16) << 8 | level as u16
-}
-
-fn degrade_update(f: impl Fn(u8, u8) -> Option<(u8, u8)>) {
-    let _ = DEGRADE.fetch_update(Ordering::AcqRel, Ordering::Acquire, |w| {
-        // Another hart's update lands here, for the unit tests.
-        #[cfg(test)]
-        between_loads::run();
-        f(w as u8, (w >> 8) as u8).map(|(level, before)| degrade_word(level, before))
-    });
-}
-
-/// Set the graded degrade level. Any value greater than
-/// `DEGRADE_LEVEL_MAX` is clamped to `DEGRADE_LEVEL_CONTAINED` (fail-closed on
-/// out-of-range wire input — never panic).
-pub fn degrade_level_set(level: u8) {
-    let clamped = level.min(DEGRADE_LEVEL_MAX);
-    degrade_update(|cur, before| {
-        let entering = clamped == DEGRADE_LEVEL_CONTAINED && cur != DEGRADE_LEVEL_CONTAINED;
-        Some((clamped, if entering { cur } else { before }))
-    });
-}
-
-/// Current graded degrade level. `DEGRADE_LEVEL_FULL` (0) means normal
-/// operation; higher values impose progressively tighter constraints.
-#[inline]
-pub fn degrade_level() -> u8 {
-    DEGRADE.load(Ordering::Acquire) as u8
-}
-
-/// Arm or clear degraded mode. `true` → CONTAINED; `false` leaves CONTAINED
-/// for the level it was entered from (never a jump to FULL) and changes no
-/// other level. Use `degrade_level_set` for graded control.
-pub fn degraded_set(on: bool) {
-    if on {
-        degrade_level_set(DEGRADE_LEVEL_CONTAINED);
-    } else {
-        let full = clear_to_full_canary();
-        degrade_update(|cur, before| {
-            (cur == DEGRADE_LEVEL_CONTAINED).then_some((if full { DEGRADE_LEVEL_FULL } else { before }, before))
-        });
-    }
-}
-
-/// Canary (containment, unit tests only): leaving containment jumps to FULL.
-#[cfg(test)]
-static CANARY_CLEAR_TO_FULL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-#[cfg(test)]
-fn clear_to_full_canary() -> bool {
-    CANARY_CLEAR_TO_FULL.load(Ordering::Relaxed)
-}
-
-#[cfg(not(test))]
-const fn clear_to_full_canary() -> bool {
-    false
-}
-
-// REQ-017
-/// Whether full containment is currently active.
-/// Returns `true` only at `DEGRADE_LEVEL_CONTAINED`; CAUTIOUS and SLOW do NOT
-/// trip cap-denial — they only clamp speed via `motor_envelope`.
-#[inline]
-pub fn degraded_active() -> bool {
-    degrade_level() == DEGRADE_LEVEL_CONTAINED
-}
+#[path = "degrade.rs"]
+mod degrade;
+#[cfg(not(target_os = "none"))]
+pub use degrade::__clear_degrade_edge_hook_for_tests;
+pub use degrade::{
+    degrade_level, degrade_level_set, degraded_active, degraded_set, set_degrade_edge_hook, DegradeEdgeHook,
+    DEGRADE_LEVEL_CAUTIOUS, DEGRADE_LEVEL_CONTAINED, DEGRADE_LEVEL_FULL, DEGRADE_LEVEL_MAX, DEGRADE_LEVEL_SLOW,
+};
 
 // ──────────────────────────────────────────────────────────────────────────
 // Cap<T> — typed handle
@@ -847,6 +742,8 @@ const META_DEPTH_SHIFT: u32 = 56;
 /// The meta word's caveat block: 0 none, else the block's index + 1.
 const META_BLOCK_SHIFT: u32 = 48;
 const META_KIDS: u64 = 1 << 61;
+/// Shared-mapping leases hang under this slot: a revoke owes the sweep, a delete re-parents them itself.
+const META_LEASE: u64 = 1 << 60;
 const META_WEAK: u64 = 1 << 62;
 const META_STAMPED: u64 = 1 << 63;
 
@@ -864,9 +761,7 @@ pub fn canary_weak_drops_mask(on: bool) {
 #[inline(always)]
 fn hot_flags(w: &Warrant) -> u64 {
     let expires = if w.expiry_ns != 0 || !w.caveats.is_empty() { CapSlotCell::EXPIRES } else { 0 };
-    let weak = azos_limits::CAP_WEAK
-        && w.is_weak()
-        && !CANARY_WEAK_DROPS_MASK.load(core::sync::atomic::Ordering::Relaxed);
+    let weak = w.is_weak() && !CANARY_WEAK_DROPS_MASK.load(core::sync::atomic::Ordering::Relaxed);
     expires | if weak { CapSlotCell::WEAK } else { 0 }
 }
 
@@ -1089,6 +984,11 @@ pub fn set_clock(f: fn() -> u64) {
 #[inline]
 fn now_ms() -> u64 {
     now_ns() / 1_000_000
+}
+
+#[inline]
+pub(crate) fn clock_ns() -> u64 {
+    now_ns()
 }
 
 #[inline]
@@ -1418,6 +1318,12 @@ pub fn sweep_epoch() -> u64 {
     REVOCATIONS.cleared.load(core::sync::atomic::Ordering::Acquire)
 }
 
+/// The highest epoch a sweep has confirmed.
+#[inline]
+pub fn swept_epoch() -> u64 {
+    REVOCATIONS.swept.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// A sweep that started at `epoch` ran to a pass that freed nothing: every
 /// revocation counted in `epoch` has had its subtree freed. Sweeps may
 /// overlap, so the mark only moves up.
@@ -1667,6 +1573,8 @@ pub enum Fate {
 /// every host crate that `#[path]`-mounts this file compiles it as well.
 #[path = "objref.rs"]
 pub mod objref;
+#[path = "cap_lease.rs"]
+mod cap_lease;
 
 /// Kconfig CAP_LOOKUP_CACHE: direct-mapped lookup-cache entries per table.
 const LOOKUP_CACHE: usize = azos_limits::CAP_LOOKUP_CACHE as usize;
@@ -1708,104 +1616,8 @@ const _: () = {
     }
 };
 
-/// Send capabilities to endpoints, counted where the slots change (Kconfig
-/// `IPC_PORT_NOTICES`): the count behind an endpoint's
-/// no-senders notice.
-///
-/// A **send capability** is a `Cap<Endpoint>` with `WRITE` and without
-/// `READ`. `READ` is the right to serve (accept), so the server's own `RW`
-/// capability is its receive right and is not counted: otherwise the
-/// creator of every endpoint (`endpoint_create_cap` mints `RW | DELEGATE`) and a
-/// topology server (`RW`, "a server that may also call itself") would hold
-/// a sender for as long as it lives and the count could never reach zero.
-/// The property is the slot's own, so the count needs no holder lookup and
-/// survives a change of serving task.
-///
-/// Every write of a slot goes through [`CapTable`]'s few store and clear
-/// points (`grant_raw`, `install_at`, `clear_at`, `clear_all`), so the count
-/// is exact through every caller: `cap_store`'s grant, revoke, move and exit
-/// wipe, the fork copy (`azos_syscall::foreign_fork`'s `install_at` / `grant_raw` /
-/// `clear_slot`), and an exec's `delete_where`. Each change calls the delta
-/// hook (`endpoint::sender_delta`) with the slot's resource, under the
-/// table's lock; the hook only adjusts an atomic count and, on a fall to
-/// zero, marks the endpoint for a notice. Posting the notice takes the port
-/// pool and wakes a waiter, so it runs later, from [`flush`], which
-/// `cap_store` calls after it releases the table lock.
-pub mod senders {
-    use core::sync::atomic::{AtomicBool, Ordering};
-
-    use super::{ty, CapPerms, CapType};
-
-    /// `fn(resource, delta) -> bool`: apply `delta` (+1 / -1) to the count
-    /// of the endpoint `resource` (its packed reference) names; `true` when
-    /// it fell to zero and a notice is now pending.
-    pub type DeltaHook = fn(u32, i32) -> bool;
-    /// Post the pending notices (no table lock held).
-    pub type FlushHook = fn();
-
-    azos_common::ro_hook! {
-        static DELTA: DeltaHook;
-    }
-    azos_common::ro_hook! {
-        static FLUSH: FlushHook;
-    }
-    /// Some notice is pending: one load is the whole cost of [`flush`]
-    /// otherwise.
-    static PENDING: AtomicBool = AtomicBool::new(false);
-    /// Runtime canary `ipc-no-senders-wipe`: a table wipe (a task's exit)
-    /// forgets to count its send capabilities out.
-    static CANARY_NO_WIPE: AtomicBool = AtomicBool::new(false);
-
-    /// Register the hooks. Boot, once, before the first user task (host
-    /// suites per test). Unregistered, nothing is counted outside the
-    /// tables' own tallies.
-    pub fn set_hooks(delta: DeltaHook, flush: FlushHook) {
-        DELTA.set(delta);
-        FLUSH.set(flush);
-    }
-
-    /// Arm the `ipc-no-senders-wipe` canary (runtime `canary=` flag, boot).
-    pub fn canary_no_wipe() {
-        CANARY_NO_WIPE.store(true, Ordering::Relaxed);
-    }
-
-    #[inline(always)]
-    pub(super) fn canary_armed() -> bool {
-        CANARY_NO_WIPE.load(Ordering::Relaxed)
-    }
-
-    /// Is a slot of `kind` with `perms` a send capability?
-    #[inline(always)]
-    pub const fn counted(kind: CapType, perms: CapPerms) -> bool {
-        kind.raw() == ty::ENDPOINT.raw()
-            && perms.contains(CapPerms::WRITE)
-            && !perms.contains(CapPerms::READ)
-    }
-
-    /// Tell the hook a send capability to `resource` came (`+1`) or went
-    /// (`-1`). Table lock held.
-    #[inline]
-    pub(super) fn delta(resource: u32, d: i32) {
-        if let Some(f) = DELTA.get() {
-            if f(resource, d) {
-                PENDING.store(true, Ordering::Release);
-            }
-        }
-    }
-
-    /// Post the notices pending since the last flush. Called with no table
-    /// lock held (and no pool lock: it takes the endpoint and port pools).
-    /// One load when nothing is pending.
-    #[inline]
-    pub fn flush() {
-        if !PENDING.load(Ordering::Acquire) || !PENDING.swap(false, Ordering::AcqRel) {
-            return;
-        }
-        if let Some(f) = FLUSH.get() {
-            f();
-        }
-    }
-}
+#[path = "senders.rs"]
+pub mod senders;
 
 /// Per-task cap table.
 ///
@@ -1914,14 +1726,14 @@ impl CapTable {
 
     /// Mark this table as the observe-only (`shadow = true`) task `tid`'s:
     /// everything granted into it from now on is weak ([`Warrant::WEAK`]).
-    /// Refused (`false`) for TID 0, with Kconfig CAP_WEAK off, and for a table
-    /// that already holds a capability: the mark comes before the row is
-    /// seeded, and a strong slot made weak afterwards would be counted in
-    /// ([`senders`]) with rights the clear no longer sees. Cleared with the
+    /// Refused (`false`) for TID 0 and for a table that already holds a
+    /// capability: the mark comes before the row is seeded, and a strong slot
+    /// made weak afterwards would be counted in ([`senders`]) with rights the
+    /// clear no longer sees. Cleared with the
     /// table ([`Self::clear_all`]). The caller holds the table's lock.
     pub fn mark_weak(&self, tid: u32) -> bool {
         use core::sync::atomic::Ordering::{Relaxed, Release};
-        if !azos_limits::CAP_WEAK || tid == 0 || self.live().iter().any(|c| CapSlotCell::w_occupied(c.word())) {
+        if tid == 0 || self.live().iter().any(|c| CapSlotCell::w_occupied(c.word())) {
             return false;
         }
         self.shadow_refused.store(0, Relaxed);
@@ -2057,6 +1869,12 @@ impl CapTable {
     fn clear_at(&self, i: usize, cell: &CapSlotCell, mode: Free) {
         let w = cell.word();
         // A delete's row goes into the table while the slot is still alive.
+        if mode == Free::Delete
+            && self.warrant[i].meta.load(core::sync::atomic::Ordering::Relaxed) & META_LEASE != 0
+            && !cfg!(feature = "file-lease-reparent-eager-canary")
+        {
+            self.reparent_leases(i, w);
+        }
         let handed = mode == Free::Delete && self.hand_on(i, w);
         cell.clear();
         self.note_sender(w, -1);
@@ -2119,12 +1937,15 @@ impl CapTable {
         use core::sync::atomic::Ordering::{Relaxed, Release};
         let wc = &self.warrant[i];
         let m = wc.meta.load(Relaxed);
-        if m & META_KIDS != 0 {
-            self.kids.store(self.kids.load(Relaxed).wrapping_sub(1), Relaxed);
+        if m & (META_KIDS | META_LEASE) != 0 {
+            if m & META_KIDS != 0 {
+                self.kids.store(self.kids.load(Relaxed).wrapping_sub(1), Relaxed);
+            }
             // The slot word is already cleared (`clear_at`): hand the children
             // on, or open the window first, then owe the sweep, so a sweep
             // that takes the duty counts this revocation.
             match mode {
+                Free::Delete if m & META_KIDS == 0 => {}
                 Free::Delete => match self.slot_ref(i, w) {
                     Some(from) if handed => forward_commit(from),
                     _ => forward_refused(),
@@ -3950,7 +3771,7 @@ impl CapTable {
         fate: impl Fn(u64) -> Fate,
         mut each: impl FnMut(CapHandle, CapType, CapPerms, u32, u64),
     ) -> (usize, usize, usize) {
-        use core::sync::atomic::Ordering::{Relaxed, Release};
+        use core::sync::atomic::Ordering::Relaxed;
         let live = self.live();
         let (mut cleared, mut moved) = (0, 0);
         for (i, cell) in live.iter().enumerate() {
@@ -3965,43 +3786,15 @@ impl CapTable {
             match fate(parent) {
                 Fate::Keep => {}
                 Fate::Reparent(to) => {
-                    let wc = &self.warrant[i];
-                    wc.parent.store(to, Relaxed);
-                    if to == 0 {
-                        // A root now: out of the table's count, and no links
-                        // below it.
-                        self.derived.store(self.derived.load(Relaxed).wrapping_sub(1), Release);
-                        wc.meta.fetch_and(!(0xf << META_DEPTH_SHIFT), Relaxed);
-                    } else if let Some(under) = crate::cap_store::ref_depth(to) {
-                        // Exactly one link below its new parent: a DELETE
-                        // lifts it a level (the parent is the grandparent), a
-                        // MOVE does not (the parent is the moved slot, as deep
-                        // as the one it left). Never raised: a bound, slots
-                        // below this one keep theirs (never lower than the
-                        // truth, only higher).
-                        let m = wc.meta.load(Relaxed);
-                        let now = ((m >> META_DEPTH_SHIFT) & 0xf) as u8;
-                        let want = if cfg!(feature = "move-lifts-depth-canary") {
-                            now.saturating_sub(1) // a move lifted like a delete: the old understatement
-                        } else {
-                            under.saturating_add(1).min(now)
-                        };
-                        if want != now {
-                            wc.meta.store(
-                                (m & !(0xf << META_DEPTH_SHIFT)) | (want as u64) << META_DEPTH_SHIFT,
-                                Relaxed,
-                            );
-                        }
-                    }
-                    // else: the target went between the lookup and here; the
-                    // depth stays as it was (never lower than the truth).
-
+                    self.reparent_slot(i, to);
                     moved += 1;
                 }
                 Fate::Free => {
                     let s = CapSlotCell::decode(w);
                     self.clear_at(i, cell, Free::Swept);
-                    self.post_notice();
+                    if s.ty != ty::FILE_MAP {
+                        self.post_notice();
+                    }
                     each(CapHandle::pack(s.ty, s.generation, i as u16), s.ty, s.perms, s.resource, parent);
                     cleared += 1;
                 }
@@ -4451,6 +4244,7 @@ mod kani_proofs {
 mod tests {
     use super::targets::{Port, Socket};
     use super::*;
+    use core::sync::atomic::Ordering;
 
     /// `cap_store` makes a table from zeroed memory and writes nothing else:
     /// every field of the empty table reads zero.
@@ -4737,6 +4531,31 @@ mod tests {
         degraded_set(false);
     }
 
+    /// The edge hook runs once per crossing of containment, entering and leaving, and for no other change.
+    /// **Canary (by hand).** The hook called after every update: the middle rows are red.
+    #[test]
+    fn edge_hook_runs_at_edges() {
+        static EDGES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        let _serial = degrade_guard();
+        degrade_level_set(DEGRADE_LEVEL_FULL);
+        EDGES.store(0, Ordering::SeqCst);
+        set_degrade_edge_hook(|| {
+            EDGES.fetch_add(1, Ordering::SeqCst);
+        });
+        degrade_level_set(DEGRADE_LEVEL_SLOW);
+        degrade_level_set(DEGRADE_LEVEL_SLOW);
+        assert_eq!(EDGES.load(Ordering::SeqCst), 0, "a level below containment is no edge");
+        degrade_level_set(DEGRADE_LEVEL_CONTAINED);
+        degrade_level_set(DEGRADE_LEVEL_CONTAINED);
+        assert_eq!(EDGES.load(Ordering::SeqCst), 1, "entering, once");
+        degraded_set(false);
+        assert_eq!(EDGES.load(Ordering::SeqCst), 2, "leaving");
+        degraded_set(false);
+        assert_eq!(EDGES.load(Ordering::SeqCst), 2, "a clear outside containment is no edge");
+        __clear_degrade_edge_hook_for_tests();
+        degrade_level_set(DEGRADE_LEVEL_FULL);
+    }
+
     /// Leaving containment restores the level it was entered from; a clear
     /// outside containment changes nothing.
     fn clears_back_to_the_earlier_level() -> bool {
@@ -4758,9 +4577,9 @@ mod tests {
     fn degraded_set_false_restores_the_level_before_containment() {
         let _serial = degrade_guard();
         assert!(clears_back_to_the_earlier_level());
-        CANARY_CLEAR_TO_FULL.store(true, Ordering::Relaxed);
+        degrade::CANARY_CLEAR_TO_FULL.store(true, Ordering::Relaxed);
         let caught = !clears_back_to_the_earlier_level();
-        CANARY_CLEAR_TO_FULL.store(false, Ordering::Relaxed);
+        degrade::CANARY_CLEAR_TO_FULL.store(false, Ordering::Relaxed);
         assert!(caught, "the canary did not turn the check red");
         assert!(!a_racing_clear_reaches_full(), "an entry racing a clear restored FULL where SLOW was right");
         degrade_level_set(DEGRADE_LEVEL_FULL);

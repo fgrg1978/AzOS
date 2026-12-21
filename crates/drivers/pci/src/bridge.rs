@@ -1,24 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The forwarding windows of PCI-to-PCI bridges.
-//!
-//! A bridge passes a memory access downstream only inside its two windows
-//! (non-prefetchable below 4 GiB, prefetchable up to 64 bits), so a BAR
-//! behind one is unreachable until the bridge's window covers it. Nothing
-//! runs a PCI init step ahead of this kernel on QEMU `virt`, and a board's
-//! firmware may leave bridges dark, so [`place_behind_bridges`] does it: it
-//! sizes each bridge's windows around what sits behind it, carves them out
-//! of the host bridge's windows ([`BarWindow`]), fixes an address for every
-//! BAR behind a bridge inside its bridge's window (the driver that later
-//! asks [`BarWindow::alloc_bar`] gets that address), and programs the
-//! bridges.
-//!
-//! Endpoints on bus 0 are not touched: their BARs are placed on demand, from
-//! what the bridge windows leave.
-//!
-//! A bridge the firmware already opened a window on is left as found, and so
-//! is everything behind it: its endpoints keep the addresses the firmware
-//! gave them.
+//! PCI-to-PCI bridge windows. Non-prefetchable memory stays below 4 GiB. Prefetchable memory may be 64-bit. A BAR behind a bridge is unreachable until that window covers it.
+//! Firmware that already opened a window is left as found, and so is everything behind it. Endpoints on bus 0 are placed later from what those windows leave.
 
 use core::fmt;
 
@@ -38,18 +21,15 @@ const MAX_ITEMS: usize = 64;
 
 /// Non-prefetchable memory base (`+0`) and limit (`+2`).
 const OFF_MEM_BASE: u16 = 0x20;
-/// Prefetchable memory base (`+0`) and limit (`+2`); bit 0 of each is 1 when
-/// the bridge decodes 64 bits.
+/// Prefetchable memory base (`+0`) and limit (`+2`). Bit 0 of each is 1 when the bridge decodes 64 bits.
 const OFF_PREF_BASE: u16 = 0x24;
 const OFF_PREF_BASE_HI: u16 = 0x28;
 const OFF_PREF_LIMIT_HI: u16 = 0x2c;
 
-/// Window classes: non-prefetchable (and everything that must sit below
-/// 4 GiB) and 64-bit prefetchable.
+/// `MEM` is non-prefetchable, and anything that must sit below 4 GiB. `PREF` is 64-bit prefetchable.
 const MEM: usize = 0;
 const PREF: usize = 1;
 
-/// What was programmed into one bridge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BridgeWindows {
     pub bdf: Bdf,
@@ -61,13 +41,11 @@ pub struct BridgeWindows {
     pub pref: Option<(u64, u64)>,
 }
 
-/// What [`place_behind_bridges`] did.
 #[derive(Clone, Debug)]
 pub struct BridgePlan {
     bridges: [Option<BridgeWindows>; MAX_BRIDGES],
     len: usize,
-    /// Bridges left as found: windows the firmware opened (and the bridges
-    /// below them), bridges without buses, bridges past [`MAX_BRIDGES`].
+    /// Bridges left as found: firmware-opened windows (and the bridges below them), bridges without buses, bridges past [`MAX_BRIDGES`].
     pub left_alone: usize,
     /// BARs and windows that did not fit; their devices stay unreachable.
     pub unplaced: usize,
@@ -122,10 +100,8 @@ struct Br {
     ext: [u64; 2],
     /// Where the parent carved each class (`None`: not placed).
     base: [Option<u64>; 2],
-    /// Does a prefetchable window above 4 GiB reach the BARs on this
-    /// bridge's bus: a 64-bit pool exists, this bridge decodes 64 bits
-    /// (low nibble of its prefetchable base is 1) and so does every bridge
-    /// above it? When not, those BARs take the memory window.
+    /// Prefetchable space above 4 GiB reaches this bus when a 64-bit pool exists, this bridge decodes 64 bits (prefetchable base low nibble is 1), and every bridge above does too.
+    /// Otherwise those BARs take the memory window.
     pref64: bool,
 }
 
@@ -141,10 +117,8 @@ struct Item {
     who: Who,
 }
 
-/// The pow2 window that holds `sum` bytes. A sum no window can hold (the
-/// device-controlled sizes overflowed `u64`, or it rounds past 2^63) comes
-/// out as `u64::MAX`, which is no power of two: it is never carved and is
-/// counted as unplaced, never silently dropped.
+/// Power-of-two window that holds `sum` bytes. A sum no window can hold (device-controlled sizes overflowed `u64`, or it rounds past 2^63) is `u64::MAX`.
+/// That value is not a power of two. It is never carved, it is counted unplaced, and it is never silently dropped.
 const fn pow2_window(sum: u64) -> u64 {
     if sum == 0 {
         0
@@ -167,8 +141,7 @@ fn class_of(bar: &Bar, have_pref64: bool) -> Option<usize> {
     }
 }
 
-/// Is a forwarding window programmed: base and limit not both zero (the
-/// reset state) and base not above limit?
+/// A window is programmed when base and limit are not both zero (the reset state) and base is not above limit.
 fn window_open(base: u64, limit: u64) -> bool {
     !(base == 0 && limit == 0) && base <= limit
 }
@@ -198,10 +171,8 @@ fn insertion_sort_desc(items: &mut [Item]) {
     }
 }
 
-/// Place everything that sits on `bus` (its BARs when `with_bars`, and the
-/// windows of the bridges whose parent bus it is) of window class `class`
-/// into `pool`, largest first, so that every item is aligned to its size and
-/// the total is exactly the sum of the sizes.
+/// Place `bus`'s BARs (when `with_bars`) and the windows of bridges whose parent bus it is, class `class`, into `pool`, largest first.
+/// Each item is then aligned to its size, and the total equals the sum of the sizes.
 fn place_bus(
     funcs: &[Option<FunctionInfo>],
     bs: &mut [Option<Br>],
@@ -260,7 +231,6 @@ fn place_bus(
     }
 }
 
-/// Program the non-prefetchable window `[base, base + size)` of `bdf`.
 fn program_mem<C: ConfigSpace>(cfg: &mut C, bdf: Bdf, base: u64, size: u64) -> bool {
     let limit = base + size - 1;
     if limit > u32::MAX as u64 {
@@ -271,9 +241,8 @@ fn program_mem<C: ConfigSpace>(cfg: &mut C, bdf: Bdf, base: u64, size: u64) -> b
     true
 }
 
-/// Program the prefetchable window `[base, base + size)` of `bdf`. The low
-/// nibble of each half says whether the bridge decodes 64 bits and is kept;
-/// a window above 4 GiB needs that.
+/// Program the prefetchable window `[base, base + size)` of `bdf`. The low nibble of each half says whether the bridge decodes 64 bits, and is kept.
+/// A window above 4 GiB needs that.
 fn program_pref<C: ConfigSpace>(cfg: &mut C, bdf: Bdf, base: u64, size: u64) -> bool {
     let limit = base + size - 1;
     let old = cfg.read32(bdf, OFF_PREF_BASE);
@@ -287,10 +256,8 @@ fn program_pref<C: ConfigSpace>(cfg: &mut C, bdf: Bdf, base: u64, size: u64) -> 
     true
 }
 
-/// Size, carve and program the windows of every bridge in `funcs` (as
-/// [`crate::enumerate_tree`] returned them), and fix the address of every BAR
-/// behind one. See the module doc. Memory decode and bus mastering are
-/// turned on for each bridge that gets a window.
+/// Size, carve and program the windows of every bridge in `funcs` (as [`crate::enumerate_tree`] returned them) and fix every BAR address behind one.
+/// Memory decode and bus mastering are turned on for each bridge that gets a window.
 pub fn place_behind_bridges<C: ConfigSpace>(
     cfg: &mut C,
     funcs: &[Option<FunctionInfo>],
@@ -341,8 +308,7 @@ pub fn place_behind_bridges<C: ConfigSpace>(
         }
     }
     plan.left_alone += bs[..n].iter().flatten().filter(|b| b.skip).count();
-    // 64-bit prefetchable reach: the pool exists and every bridge on the
-    // way decodes 64 bits (parents come first).
+    // 64-bit prefetchable reach needs the pool and every bridge on the way decoding 64 bits. Parents come first.
     for i in 0..n {
         let b = bs[i].unwrap();
         let above = b.bdf.bus == 0 || bs[..i].iter().flatten().any(|p| p.sec == b.bdf.bus && p.pref64);
@@ -371,8 +337,7 @@ pub fn place_behind_bridges<C: ConfigSpace>(
         }
     }
 
-    // Carving, parents first: the root pools hand out the windows of the
-    // bridges on bus 0, each bridge's window hands out its bus's.
+    // Carving goes parents first. Root pools hand out the windows of the bridges on bus 0. Each of those windows hands out its own bus.
     let mut pool = window.mem32;
     place_bus(funcs, &mut bs[..n], 0, false, MEM, false, &mut pool, window, &mut plan.unplaced);
     window.mem32 = pool;
@@ -392,7 +357,6 @@ pub fn place_behind_bridges<C: ConfigSpace>(
         }
     }
 
-    // Programming.
     for b in bs[..n].iter().flatten().filter(|b| !b.skip) {
         let mut done = BridgeWindows { bdf: b.bdf, secondary: b.sec, subordinate: b.sub, mem: None, pref: None };
         if let Some(base) = b.base[MEM] {

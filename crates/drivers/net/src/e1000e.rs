@@ -232,15 +232,27 @@ impl TxCursor {
         Some(i)
     }
 
-    pub fn reclaim(&mut self, n: usize, mut done: impl FnMut(u16) -> bool) -> usize {
+    /// Free what `done` reports sent. The last `unannounced` descriptors were never handed to the controller (the tail register
+    /// does not cover them), so a completion there is no frame of ours: `Err`, and `clean` stays on it.
+    pub fn reclaim(&mut self, n: usize, unannounced: u16, mut done: impl FnMut(u16) -> bool) -> Result<usize, ForeignDone> {
         let mut freed = 0;
         while self.clean != self.tail && done(self.clean) {
+            let held = (self.tail as usize + n - self.clean as usize) % n;
+            if held <= unannounced as usize && !ANNOUNCED_CANARY {
+                return Err(ForeignDone);
+            }
             self.clean = ring_next(self.clean, n);
             freed += 1;
         }
-        freed
+        Ok(freed)
     }
 }
+
+/// The controller completed a descriptor it was never given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForeignDone;
+
+const ANNOUNCED_CANARY: bool = cfg!(all(test, feature = "nic-tx-announced-canary"));
 
 /// Station address from `RAL0`/`RAH0` (the NVM load at reset). `None` for all-zero, all-ones, or multicast.
 pub const fn mac_from_ra(ral: u32, rah: u32) -> Option<[u8; 6]> {
@@ -550,7 +562,7 @@ mod tests {
         assert!(c.full(n));
         assert_eq!(c.push(n), None);
         let mut done = [true, true, true, false, false, false, false, false];
-        let freed = c.reclaim(n, |i| done[i as usize]);
+        let freed = c.reclaim(n, 0, |i| done[i as usize]).unwrap();
         assert_eq!(freed, 3);
         assert!(!c.full(n));
         assert_eq!(c.push(n), Some(7));
@@ -558,7 +570,39 @@ mod tests {
         assert_eq!(c.push(n), Some(1));
         assert!(c.full(n));
         done = [false, true, true, false, true, true, true, true];
-        assert_eq!(c.reclaim(n, |i| done[i as usize]), 0, "descriptor 3 is oldest and not done");
+        assert_eq!(c.reclaim(n, 0, |i| done[i as usize]), Ok(0), "descriptor 3 is oldest and not done");
+    }
+
+    /// Five posted, the last two never announced. A completion on an announced one frees it. A completion on an unannounced one is
+    /// refused, and nothing after it is freed.
+    /// Canary `nic-tx-announced-canary`: reclaim stops asking which descriptors the controller was given.
+    #[test]
+    fn foreign_tx_done_is_refused() {
+        let n = 8;
+        let mut c = TxCursor::new();
+        for _ in 0..5 {
+            c.push(n).unwrap();
+        }
+        let all = |_| true;
+        assert_eq!(c.reclaim(n, 2, |i| i < 3), Ok(3), "the announced three complete");
+        assert_eq!(c.clean, 3);
+        assert_eq!(c.reclaim(n, 2, all), Err(ForeignDone), "descriptor 3 was never announced");
+        assert_eq!(c.clean, 3, "it is not freed");
+        assert_eq!(c.reclaim(n, 1, |i| i == 3), Ok(1), "announced after a doorbell, it frees");
+        assert_eq!(c.reclaim(n, 1, all), Err(ForeignDone), "the one still unannounced is the last");
+    }
+
+    /// The ring wraps: the oldest unannounced descriptor sits at a low index while `clean` is high.
+    #[test]
+    fn foreign_done_across_the_wrap() {
+        let n = 8;
+        let mut c = TxCursor { clean: 6, tail: 6 };
+        for _ in 0..4 {
+            c.push(n).unwrap();
+        }
+        assert_eq!(c.reclaim(n, 1, |i| i != 1), Ok(3), "6, 7 and 0 were announced");
+        assert_eq!(c.clean, 1);
+        assert_eq!(c.reclaim(n, 1, |_| true), Err(ForeignDone), "descriptor 1 is the unannounced one");
     }
 
     #[test]
@@ -673,5 +717,16 @@ mod tests {
         assert_eq!(IMS_RUN, 0x80 | 0x10 | 0x40 | 0x04);
         assert!(icr_wakes_rx(ICR_RXT0));
         assert!(!icr_wakes_rx(ICR_LSC), "a link change alone is not a frame");
+    }
+
+    /// pci_nic maps all its DMA through the function's domain; an id without `dma` is blocked when failing closed.
+    #[test]
+    fn every_pci_nic_declares_dma() {
+        let mut n = 0;
+        for line in include_str!("../hwbus.ids").lines().filter(|l| matches!(l.split_whitespace().next(), Some("e1000e" | "igc"))) {
+            assert!(line.split_whitespace().any(|w| w == "dma"), "{line}");
+            n += 1;
+        }
+        assert!(n > 2);
     }
 }

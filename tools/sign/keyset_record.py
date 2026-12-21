@@ -46,6 +46,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
 import sigalg  # noqa: E402
+from sign_ota import floor_in_tpm, floor_max  # noqa: E402
 
 MAGIC = b"KSET"
 FIXED_LEN = 84
@@ -62,12 +63,29 @@ def genesis(alg_id: int, anchor: bytes, module: bytes, root: bytes) -> bytes:
     return hashlib.sha256(GENESIS_DOMAIN + struct.pack("<H", alg_id) + anchor + module + root).digest()
 
 
+def usable_key(key: bytes) -> bool:
+    """Match dalek's decompression and small-order check on public input."""
+    p = 2**255 - 19
+    d = -121665 * pow(121666, -1, p) % p
+    y = (int.from_bytes(key, "little") % 2**255) % p
+    yy = y * y % p
+    denominator = (1 + d * yy) % p
+    if denominator == 0:
+        return False
+    xx = (yy - 1) * pow(denominator, -1, p) % p
+    # For a point of order dividing eight, y or x is zero, or doubling
+    # gives y = 0 (the numerator of the doubled y is x² + y²).
+    return y != 0 and (xx + yy) % p != 0 and pow(xx, (p - 1) // 2, p) == 1
+
+
 def record(signer: "sigalg.Signer", seq: int, op: str, epoch: int, operand: bytes, prev: bytes, role: str = "update") -> bytes:
     """One signed record, `keyset::Record`'s layout byte for byte; `prev` is the hash of the
     record before it (SHA-256 of its bytes) or the genesis value."""
     alg_id, key_len, sig_len = sigalg.info(signer.alg)
     want = {"add": key_len, "rotate": key_len, "revoke": 32, "raise": 0}[op]
     assert len(operand) == want, f"{op}: operand of {len(operand)} bytes, want {want}"
+    if op in ("add", "rotate") and not usable_key(operand):
+        raise ValueError(f"{op}: unusable Ed25519 public key")
     head = (MAGIC + struct.pack("<HH", alg_id, sig_len) + sigalg.key_id(alg_id, signer.public)
             + struct.pack("<IBBHI", seq, OPS[op], ROLES[role], FORMAT, epoch) + prev)
     assert len(head) == FIXED_LEN
@@ -93,6 +111,12 @@ def self_test() -> int:
     first = genesis(sigalg.info(a.alg)[0], anchor, NO_KEY, a.public)
     got = record(a, 1, "add", 1, b.public, first)
     fails = []
+    for bad in (bytes([2]) + bytes(31), bytes(32), bytes([1]) + bytes(31)):
+        try:
+            record(a, 1, "rotate", 1, bad, first)
+            fails.append("signed a rotation to an unusable point")
+        except ValueError:
+            pass
     if got != want:
         fails.append("the ADD record differs from the fixture the device's tests read")
     with_module = record(a, 1, "add", 1, b.public, genesis(1, anchor, module, a.public))
@@ -118,6 +142,8 @@ def self_test() -> int:
 
 def _module(path: str, anchor: bytes) -> bytes:
     module = NO_KEY if path == "none" else _read_pub(path)
+    if module != NO_KEY and not usable_key(module):
+        sys.exit("error: the device cannot hold this module key; name 'none'")
     if module == anchor:
         sys.exit("error: the module key has the update key's bytes; the device holds none: name 'none'")
     return module
@@ -150,6 +176,9 @@ def main() -> int:
     p.add_argument("--module-key", help="the embedded module public key, or 'none' (the first record, seq 1)")
     p.add_argument("--role", choices=sorted(ROLES), default="update", help="whose keys the record changes")
     p.add_argument("--out", required=True)
+    p.add_argument("--kconfig", type=Path,
+                   default=Path(os.environ.get("KCONFIG_CONFIG") or Path(azos_tools.ROOT) / ".config"),
+                   help="the .config of the devices (default: $KCONFIG_CONFIG, then .config)")
     a = p.parse_args()
     signer = sigalg.signer(Path(a.root_priv))
     alg_id = sigalg.info(signer.alg)[0]
@@ -157,6 +186,9 @@ def main() -> int:
         p.error(f"{a.op} needs --key")
     if a.op in ("rotate", "raise") and a.epoch < 1:
         p.error(f"{a.op} needs --epoch above the current floor")
+    if floor_in_tpm(a.kconfig) and max(a.epoch, a.seq) > floor_max():
+        p.error(f"--epoch and --seq must be at most {floor_max()}, what the TPM key floors "
+                f"(OTA_FLOOR_TPM_NV in {a.kconfig}) hold: the device would refuse the record")
     if a.seq == 1:
         if not a.anchor_key or not a.module_key or a.prev_record:
             p.error("the first record (--seq 1) needs --anchor-key, --module-key (a file or 'none') and no --prev-record")
@@ -168,7 +200,11 @@ def main() -> int:
         prev = hashlib.sha256(Path(a.prev_record).read_bytes()).digest()
     operand = {"add": lambda: _read_pub(a.key), "rotate": lambda: _read_pub(a.key),
                "revoke": lambda: sigalg.key_id(alg_id, _read_pub(a.key)), "raise": lambda: b""}[a.op]()
-    Path(a.out).write_bytes(record(signer, a.seq, a.op, 0 if a.op == "revoke" else a.epoch, operand, prev, a.role))
+    try:
+        signed = record(signer, a.seq, a.op, 0 if a.op == "revoke" else a.epoch, operand, prev, a.role)
+    except ValueError as e:
+        p.error(str(e))
+    Path(a.out).write_bytes(signed)
     print(f"{a.out}: {a.op} record {a.seq} of the {a.role} keys, signed by {hashlib.sha256(signer.public).hexdigest()[:8]}...")
     return 0
 

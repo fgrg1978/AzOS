@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Fixtures of the inference service's host suite: real signed bundles (the
-//! writer is `tools/image/make_mbl.py`, the key a throwaway one), a GGUF model
-//! with a known answer, and a [`Platform`] made of host memory with a clock
-//! the tests move. The tests are `tests/*.rs`.
+//! Host-suite fixtures: signed bundles from `tools/image/make_mbl.py` (a throwaway key), a GGUF model with a known answer, and a [`Platform`] of host memory whose clock the tests move.
 
 use azos_abi::ipc_msg::MSG_BADGED;
 use azos_crypto::sig::{dsig_signature, SigAlg};
@@ -22,8 +19,6 @@ use std::rc::Rc;
 
 pub const TOOL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tools/image/make_mbl.py");
 
-// ── a model ──────────────────────────────────────────────────────────────
-
 fn push_string(buf: &mut Vec<u8>, s: &[u8]) {
     buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
     buf.extend_from_slice(s);
@@ -39,8 +34,7 @@ fn push_info(buf: &mut Vec<u8>, name: &[u8], dims: &[u64], off: u64) {
     buf.extend_from_slice(&off.to_le_bytes());
 }
 
-/// A two-layer MLP as a GGUF v3 file: `w1` is `hid x n_in` (row `j` the weights
-/// of hidden neuron `j`), `w2` is `n_out x hid`, all F32.
+/// Two-layer MLP, GGUF v3, all F32. `w1` is `hid x n_in` (row `j` is hidden neuron `j`), `w2` is `n_out x hid`.
 pub fn mlp_gguf(n_in: usize, w1: &[f32], b1: &[f32], w2: &[f32], b2: &[f32]) -> Vec<u8> {
     let (hid, n_out) = (b1.len(), b2.len());
     assert_eq!((w1.len(), w2.len()), (hid * n_in, n_out * hid));
@@ -70,9 +64,7 @@ pub fn mlp_gguf(n_in: usize, w1: &[f32], b1: &[f32], w2: &[f32], b2: &[f32]) -> 
     buf
 }
 
-/// The model every test runs: 4 inputs, 2 hidden, 2 outputs.
-///   y0 = relu(x0) + relu(x1)
-///   y1 = relu(x0) - relu(x1) + 0.5
+/// The model every test runs (4 inputs, 2 hidden, 2 outputs): `y0 = relu(x0) + relu(x1)`, `y1 = relu(x0) - relu(x1) + 0.5`.
 pub fn model() -> Vec<u8> {
     mlp_gguf(
         4,
@@ -99,8 +91,6 @@ pub fn tensor(x: &[f32]) -> Vec<u8> {
 pub fn floats(b: &[u8], n: usize) -> Vec<f32> {
     b[..4 * n].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
 }
-
-// ── a signed bundle ──────────────────────────────────────────────────────
 
 pub struct Tmp(pub PathBuf);
 impl Tmp {
@@ -141,8 +131,7 @@ fn key(dir: &Path) -> (PathBuf, [u8; 32]) {
     (priv_p, std::fs::read(pub_p).unwrap().try_into().unwrap())
 }
 
-/// One variant to write: the backend name `make_mbl.py` takes (`gguf`,
-/// `spirv`, `vendor`), its id, its blob and its signed cost row.
+/// One variant: the backend name `make_mbl.py` takes (`gguf`, `spirv`, `vendor`), its id, blob, and signed cost row.
 pub struct Var {
     pub backend: &'static str,
     pub id: u32,
@@ -187,17 +176,12 @@ pub fn bundle_as(tag: &str, name: &str, (in_bytes, out_bytes): (u32, u32), vars:
     (std::fs::read(out).unwrap(), pub_k)
 }
 
-/// The three-variant bundle most tests use, in the publisher's order: the most
-/// accurate variant is the slowest and hungriest.
-///   id 1  wcet 2000 us  energy 400 uJ  mem 8192
-///   id 2  wcet  800 us  energy 120 uJ  mem 4096
-///   id 3  wcet  300 us  energy  40 uJ  mem 1024
+/// Three variants in the publisher's order: the most accurate is the slowest and hungriest.
 pub fn three() -> (Vec<u8>, [u8; 32]) {
     bundle("three", &[gguf(1, 2000, 400, 8192), gguf(2, 800, 120, 4096), gguf(3, 300, 40, 1024)], Some("1,2,3"))
 }
 
-/// Load `file` streamed `chunk` bytes at a time (a file system hands back what
-/// it likes), verified under `pub_k`.
+/// Load `file` `chunk` bytes at a time (a file system hands back what it likes), verified under `pub_k`.
 pub fn load_with(file: &[u8], pub_k: [u8; 32], arena: &mut Arena<'_>, chunk: usize) -> Result<Report, LoadError> {
     let mut at = 0usize;
     let mut read = |buf: &mut [u8]| {
@@ -209,8 +193,6 @@ pub fn load_with(file: &[u8], pub_k: [u8; 32], arena: &mut Arena<'_>, chunk: usi
     load::load(&mut read, arena, move |m, s| dsig_signature(s).is_some_and(|sig| SigAlg::CONFIGURED.verify(&pub_k, m, sig)), sha256, infsrv::exec::fits)
 }
 
-// ── a platform ───────────────────────────────────────────────────────────
-
 pub const PAGE: usize = 4096;
 
 pub struct Region {
@@ -218,19 +200,16 @@ pub struct Region {
     pub writable: bool,
 }
 
-/// The blob arena as the host platform plays it: what the service did to it,
-/// whether the next `blobs_resume` finds it taken back, and what a rebuild
-/// finds to load and how much storage it is given.
+/// What the service did to the blob arena, whether the next `blobs_resume` finds it taken back, and what a rebuild is given.
 #[derive(Default)]
 pub struct BlobHost {
-    /// `"resume"`, `"park"`, `"give-back"` and `"rebuild"`, in the order the
-    /// service made them.
+    /// `"resume"`, `"park"`, `"give-back"` and `"rebuild"`, in the order the service made them.
     pub log: Vec<&'static str>,
     /// The next `blobs_resume` answers `Lost` (once).
     pub purged: bool,
     /// The next `pressure_rose` answers true (once): the Domain's level rose.
     pub pressure_rose: bool,
-    /// The bundles a rebuild loads, with the key each verifies under.
+    /// Bundles a rebuild loads, each with the key it verifies under.
     pub bundles: Vec<(Vec<u8>, [u8; 32])>,
     /// Bytes of storage a rebuild gets; 0: none could be made.
     pub storage: usize,
@@ -248,12 +227,9 @@ pub struct Host {
     pub run_ns: Rc<Cell<u64>>,
     /// Capabilities released, in order.
     pub released: Rc<RefCell<Vec<u32>>>,
-    /// The first capability of the context logs: context `n`'s object is
-    /// `base + n`, `PAGE` bytes. `None`: the service made no logs.
+    /// First capability of the context logs. Context `n` is `base + n`, `PAGE` bytes. `None`: the service made no logs.
     pub log: Rc<Cell<Option<u32>>>,
-    /// With no `log`: the region each context's object would be (from
-    /// `lazy_regions`), made on its first ask and handed over then; context
-    /// `n`'s capability is `LAZY_CAP + n`.
+    /// No `log`: regions from `lazy_regions`, made on first ask and handed over then. Context `n`'s capability is `LAZY_CAP + n`.
     pub lazy: Rc<RefCell<Vec<(*mut u8, usize)>>>,
     /// The contexts whose object was made, in the order they asked.
     pub made: Rc<RefCell<Vec<usize>>>,
@@ -276,8 +252,7 @@ impl Host {
         }
     }
 
-    /// A tensor pair as a client would move it: capability numbers and the
-    /// input filled.
+    /// A tensor pair as a client would move it: capability numbers, input filled.
     pub fn tensors(&self, base: u32, x: &[f32]) -> (u32, u32) {
         let (i, o) = (base, base + 1);
         let mut input = tensor(x);
@@ -336,8 +311,7 @@ impl Platform for Host {
     }
 
     fn log_region(&mut self, slot: usize) -> Option<LogObject> {
-        // The regions are the test's (`shared_regions`), already given to the
-        // publisher: nothing fresh to hand over.
+        // The test's regions (`shared_regions`) are already with the publisher, so nothing fresh is handed over.
         if let Some(base) = self.log.get() {
             return Some(LogObject { cap: base + slot as u32, bytes: PAGE as u32, fresh: None });
         }
@@ -382,8 +356,7 @@ impl Platform for Host {
         if storage == 0 {
             return;
         }
-        // Leaked on purpose: it stands for a mapping that lives until the
-        // object is let go.
+        // Leaked on purpose: a mapping that lives until the object is let go.
         arena.reset(Box::leak(vec![0u8; storage].into_boxed_slice()));
         for (file, k) in &bundles {
             let rep = load_with(file, *k, arena, 512).expect("the bundle loads again");
@@ -392,8 +365,7 @@ impl Platform for Host {
     }
 }
 
-/// A service over [`Host`], with `models` loaded from `file` and `lim` as its
-/// limits. `arena` is the caller's storage.
+/// A service over [`Host`] with `bundles` loaded and `lim` as its limits. `arena` is the caller's storage.
 pub fn service<'a>(
     arena: &'a mut Vec<u8>,
     host: &Host,
@@ -414,8 +386,7 @@ pub fn limits() -> Limits {
     Limits { work_bytes: 16 * 1024, quota_uj: 0, window_ns: 1_000_000_000 }
 }
 
-/// The calls of a client, delivered to a service in this process with the
-/// badge the kernel would stamp.
+/// A client's calls, delivered in this process with the badge the kernel would stamp.
 pub struct Loopback<'s, 'a> {
     pub svc: &'s RefCell<Service<'a, Host>>,
     pub badge: Option<u32>,
@@ -438,18 +409,14 @@ impl Transport for Loopback<'_, '_> {
     }
 }
 
-/// The verdict logs of the service: one region of host memory per context,
-/// with the alignment of the verdict log, standing in for the memory object the
-/// service and a reader of that context both map, and the publisher that owns
-/// their cells.
+/// One host region per context, aligned like the verdict log, for the service and that context's reader. The publisher owns the cells.
 pub fn shared_regions() -> (Publisher, Vec<(*mut u8, usize)>) {
     let len = infsrv::verdict::region_bytes();
     let layout = std::alloc::Layout::from_size_align(len, infsrv::verdict::region_align()).unwrap();
     let mut publisher = Publisher::new();
     let mut regions = Vec::new();
     for slot in 0..infsrv::config::CONTEXTS {
-        // Leaked on purpose: it stands for a mapping that lives as long as the
-        // program.
+        // Leaked on purpose: a mapping that lives as long as the program.
         let base = unsafe { std::alloc::alloc_zeroed(layout) };
         assert!(!base.is_null());
         // SAFETY: the region is ours alone, aligned, and never freed.
@@ -459,8 +426,7 @@ pub fn shared_regions() -> (Publisher, Vec<(*mut u8, usize)>) {
     (publisher, regions)
 }
 
-/// One zeroed region per context, aligned like a verdict log and given to no
-/// publisher: what `Host::lazy` hands the service when a context first asks.
+/// One zeroed region per context, aligned like a verdict log and given to no publisher. What `Host::lazy` hands over when a context first asks.
 pub fn lazy_regions() -> Vec<(*mut u8, usize)> {
     let len = infsrv::verdict::region_bytes();
     let layout = std::alloc::Layout::from_size_align(len, infsrv::verdict::region_align()).unwrap();
@@ -474,8 +440,7 @@ pub fn lazy_regions() -> Vec<(*mut u8, usize)> {
         .collect()
 }
 
-/// A request header for interface `id`, op `op` (the dispatcher's wire form),
-/// delivered with `badge`.
+/// A request header for interface `id`, op `op` (the dispatcher's wire form), delivered with `badge`.
 pub fn raw_request(id: u32, op: u16, badge: Option<u32>) -> MsgDesc {
     let mut m = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, n_words: 1, ..MsgDesc::default() };
     m.words[0] = azos_idl::header(id, 1, op);

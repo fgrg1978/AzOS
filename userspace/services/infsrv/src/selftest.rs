@@ -1,46 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Startup signature check and inference smoke test for the policy model.
 
 use crate::out::{read_file, Line};
 use crate::volume::{POLICY_PATH, POLICY_SIG_PATH};
 use azos_libsys as sys;
+use infsrv::policy::{self, Signature};
 
 
-/// What [`check_signature`] found for one data file.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Signature {
-    /// The sidecar verified against the trusted key.
-    Verified,
-    /// Signature verification is disabled.
-    NotRequired,
-    /// No sidecar on the volume.
-    Absent,
-    /// A sidecar that is not a `DSIG` of the device's algorithm, or that does
-    /// not verify.
-    Bad,
-}
-
-/// Check `data` against the signature sidecar at `sig_path`.
 fn check_signature(data: &[u8], sig_path: &[u8]) -> Signature {
-    if !azos_limits::INFER_MODEL_SIG_REQUIRED {
-        return Signature::NotRequired;
-    }
-    // One byte more than a sidecar, so a longer one is seen as such.
+    // One byte past the sidecar limit, so an overlong file cannot slip through.
     let mut sig = [0u8; azos_topology::SIDECAR_MAX + 1];
-    match read_file(sig_path, &mut sig) {
-        None => Signature::Absent,
-        Some(n) if n <= azos_topology::SIDECAR_MAX => {
-            match azos_topology::verify_signature(data, &sig[..n], &azos_topology::TRUSTED_PUBKEY) {
-                Ok(()) => Signature::Verified,
-                Err(_) => Signature::Bad,
-            }
-        }
-        Some(_) => Signature::Bad,
-    }
+    let n = read_file(sig_path, &mut sig);
+    policy::check(n.map(|n| &sig[..n]), azos_topology::SIDECAR_MAX, |sidecar| {
+        azos_topology::verify_signature(data, sidecar, &azos_topology::TRUSTED_PUBKEY).is_ok()
+    })
 }
 
-/// Run the policy model's startup smoke test.
 fn gguf_self_test() {
     static mut BUF: [u8; 4096] = [0; 4096];
     // SAFETY: single-threaded program; the only reference to BUF.
@@ -59,7 +34,7 @@ fn gguf_self_test() {
             sys::println(b"[GGUF] /fat/POLICY.GGF REFUSED: bad signature in /fat/POLICY.SIG -- self-test skipped");
             return;
         }
-        Signature::Verified | Signature::NotRequired => {}
+        Signature::Verified => {}
     }
     let Some(gguf) = azos_ml::gguf::GgufFile::parse(&buf[..n]) else {
         sys::println(b"[GGUF] Parse error: invalid GGUF file");
@@ -90,7 +65,7 @@ fn gguf_self_test() {
     Line::new(b"[GGUF] ").num(pass).push(b"/3 tests passed").print();
 }
 
-/// The start-up checks of the model data, as the service always did them.
+/// Startup checks on the model data.
 pub fn prepare() {
     gguf_self_test();
 }

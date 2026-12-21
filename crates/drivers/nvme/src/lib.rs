@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! NVMe wire protocol (NVMe 1.4 base): the arithmetic and encodings, nothing else.
-//!
-//! No MMIO, DMA memory, allocation or `unsafe`, so tests/host/nvme-tests checks every
-//! field layout on the host and the driver (`crates/drivers/block/src/nvme.rs`) holds
-//! no bit-twiddling. Formats other than 512-byte blocks decode, but the driver refuses them.
+//! Wire fields follow NVMe 1.4 and must be testable without MMIO or DMA access.
+//! The driver accepts only 512-byte blocks.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -38,12 +35,10 @@ pub const fn shutdown_complete(csts: u32) -> bool {
     csts & CSTS_SHST_MASK == CSTS_SHST_COMPLETE
 }
 
-/// Linux's ceiling (`nvme_init_ctrl_finish`): RTD3E is 32 bits of microseconds, and a
-/// nonsense value must not hold a power-off for an hour.
+/// RTD3E is 32 bits of microseconds; cap a nonsensical shutdown timeout.
 pub const RTD3E_CAP_MS: u64 = 60_000;
 
-/// RTD3E (`rtd3e_us`, 0 = not reported) in whole milliseconds, clamped to
-/// `floor_ms..=max(floor_ms, RTD3E_CAP_MS)`.
+/// RTD3E (`rtd3e_us`, 0 = not reported) in whole milliseconds, clamped to `floor_ms..=max(floor_ms, RTD3E_CAP_MS)`.
 pub const fn shutdown_timeout_ms(rtd3e_us: u32, floor_ms: u64) -> u64 {
     let rtd3e_ms = (rtd3e_us as u64).div_ceil(1000);
     let cap = if floor_ms > RTD3E_CAP_MS { floor_ms } else { RTD3E_CAP_MS };
@@ -115,8 +110,7 @@ pub const fn sq_used(head: u16, tail: u16, depth: u16) -> u16 {
     if tail >= head { tail - head } else { depth - head + tail }
 }
 
-/// Head and expected phase tag of the next completion: the phase starts at 1 (the
-/// queue memory is zeroed) and flips every time the head wraps.
+/// Completion head and phase; the phase starts at 1 for zeroed memory and flips on wrap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CqCursor {
     pub head: u16,
@@ -304,8 +298,7 @@ pub const fn flush(cid: u16, nsid: u32) -> Sqe {
     Sqe::base(OP_NVM_FLUSH, cid, nsid)
 }
 
-/// Force Unit Access (CDW12 bit 30): durable on completion, whatever the volatile
-/// write cache holds.
+/// Force Unit Access (CDW12 bit 30): durable on completion regardless of the volatile write cache.
 pub const fn with_fua(mut sqe: Sqe) -> Sqe {
     sqe.0[12] |= 1 << 30;
     sqe
@@ -342,10 +335,8 @@ pub const fn pages_spanned(offset: usize, len: usize) -> usize {
     if len == 0 { 0 } else { (offset + len).div_ceil(PAGE_SIZE) }
 }
 
-/// `(prp1, prp2)` for `len` bytes from `first_offset` into `pages[0]`, `pages[i]` being
-/// the physical, page-aligned i-th page touched: `prp2` is 0, the second page, or
-/// `list_pa` with `list` holding `pages[1..]`. Every page after the first is used from
-/// its start, so the device sees one contiguous transfer; only the last may be partial.
+/// Pass physical, page-aligned addresses in transfer order. Only the first page uses `first_offset` and only the tail can end early.
+/// PRP2 is zero, the second page, or `list_pa` pointing to `pages[1..]`.
 pub fn build_prps(
     pages: &[u64],
     first_offset: usize,
@@ -386,8 +377,8 @@ pub struct Controller {
     pub namespaces: u32,
     /// `MDTS`: maximum transfer as a power-of-two multiple of the minimum page, 0 = no limit.
     pub mdts: u8,
-    /// `VWC` bit 0: Flush is meaningful and a write is durable only after it. Without a
-    /// cache, Flush may be answered `Invalid Opcode` and is then a successful no-op.
+    /// VWC bit 0 declares the volatile write cache. Ordinary writes need Flush for durability when it is set.
+    /// With no cache, Invalid Opcode from Flush is a successful no-op.
     pub volatile_write_cache: bool,
     pub dataset_management: bool,
     /// `RTD3E`: expected shutdown time, microseconds; 0 = not reported.
@@ -421,8 +412,7 @@ pub fn decode_namespace(id: &[u8; 4096]) -> Namespace {
     let mut sz = [0u8; 8];
     sz.copy_from_slice(&id[0..8]);
     let flbas = id[26];
-    // FLBAS[3:0] is the format index; with more than 16 formats, [6:5] are
-    // its upper bits.
+    // FLBAS[3:0] is the format index; [6:5] are its upper bits when there are more than 16 formats.
     let idx = (flbas & 0xf) as usize | ((flbas >> 5 & 3) as usize) << 4;
     let o = 128 + 4 * idx;
     let lbaf = u32::from_le_bytes([id[o], id[o + 1], id[o + 2], id[o + 3]]);
@@ -438,9 +428,6 @@ pub const fn granted_queues(dw0: u32) -> (u16, u16) {
     ((dw0 as u16).wrapping_add(1), ((dw0 >> 16) as u16).wrapping_add(1))
 }
 
-// ---------------------------------------------------------------------
-// What the driver decides (the policy `nvme.rs` runs, host-tested here)
-// ---------------------------------------------------------------------
 
 /// What a command of the I/O queue is, for reading its completion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -453,12 +440,8 @@ pub enum CmdKind {
 /// Generic status 0x001: Invalid Command Opcode.
 pub const STATUS_INVALID_OPCODE: u16 = 0x001;
 
-/// Does `status` of a command of kind `kind` mean the controller has no such
-/// command, so there is nothing to do and nothing to wait for? Dataset
-/// Management is optional (`ONCS`). Flush is mandatory in the NVM command
-/// set: a controller that declared a volatile write cache and answers it
-/// Invalid Opcode is broken, not cache-less, and its flush must not be taken
-/// for "nothing to flush".
+/// Invalid Opcode is a successful no-op only for optional operations, including Flush without a volatile cache.
+/// Flush is required when the controller reports VWC.
 pub const fn answers_none(kind: CmdKind, status: u16, volatile_cache: bool) -> bool {
     if status != STATUS_INVALID_OPCODE {
         return false;
@@ -470,20 +453,16 @@ pub const fn answers_none(kind: CmdKind, status: u16, volatile_cache: bool) -> b
     }
 }
 
-/// A controller the driver is about to give pages back to the allocator
-/// behind.
+/// Controller whose pages are about to be returned to the allocator.
 pub trait Quiesce {
     /// Ask the controller to stop (`CC.EN = 0`).
     fn disable(&mut self);
-    /// Wait, bounded, until `CSTS.RDY` is 0. `false`: it did not drop in time
-    /// (or the controller reports a fatal status).
+    /// Wait boundedly for `CSTS.RDY` to clear; return `false` on timeout or fatal status.
     fn stopped(&mut self) -> bool;
 }
 
-/// Stop the controller and, only once it confirmed it (section 7.6.1: the
-/// controller stops its DMA when `RDY` drops, not when `EN` is cleared), run
-/// `free`, which gives back the pages it may have been writing. `false`: it
-/// never confirmed and `free` did not run: the pages are leaked on purpose.
+/// Clearing EN begins shutdown. DMA may continue until RDY drops (NVMe §7.6.1).
+/// Only then run `free`. On failure return false and retain the pages.
 pub fn quiesce_then_free<Q: Quiesce>(c: &mut Q, free: impl FnOnce()) -> bool {
     c.disable();
     if c.stopped() || cfg!(feature = "canary-free-before-rdy") {
@@ -501,9 +480,8 @@ pub const fn span_fits(off: usize, len: usize, total: usize) -> bool {
     }
 }
 
-/// May a submission ring its queue's doorbell? Not while the controller is
-/// being reset: it may be enabled again with only the admin queue, and a
-/// doorbell of a queue it has not been told to create is undefined.
+/// Do not ring an I/O doorbell during reset. The enabled controller may have only the admin queue.
+/// A doorbell for a queue that has not been recreated can fault the controller.
 pub const fn may_ring(resetting: bool, live: bool) -> bool {
     live && (!resetting || cfg!(feature = "canary-ring-while-resetting"))
 }

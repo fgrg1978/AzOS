@@ -1,0 +1,5 @@
+# One row per deny.toml advisory ignore: id, TAB, file, TAB, text the file must still contain (tools/lint/deny_stale_ignore.py).
+RUSTSEC-2023-0071	tests/host/tls-tests/tests/rsa.rs	the_server_refuses_an_rsa_private_key
+RUSTSEC-2024-0436	third_party/vendor/paste/Cargo.toml	proc-macro = true
+RUSTSEC-2026-0387	tests/host/tls-tests/tests/nist.rs	ecdsa_key_is_refused
+RUSTSEC-2026-0620	mk/vars.mk	curve25519_dalek_backend=

@@ -87,7 +87,7 @@ pub(super) mod ns16550a {
         }
     }
 
-    // A DesignWare UART drops an LCR write while busy. USR is index 0x1f, bit 0. Linux dw8250: clear FIFOs, poll, retry once.
+    // A DesignWare UART drops an LCR write while busy. USR is index 0x1f, bit 0. Same recovery as Linux dw8250: clear FIFOs, poll, retry once.
     const REG_USR: usize = 0x1f;
     const USR_BUSY: u8 = 1 << 0;
     const LCR_SPAR: u8 = 1 << 5;
@@ -95,7 +95,7 @@ pub(super) mod ns16550a {
     fn set_lcr(value: u8) {
         write_reg(REG_LCR, value);
         if !DW.load(Ordering::Relaxed) || (read_reg(REG_LCR) & !LCR_SPAR) == (value & !LCR_SPAR) {
-            return; // the write took, which is the common case
+            return; // usual case: the write landed
         }
         let mut retries: u8 = 4;
         loop {
@@ -105,7 +105,7 @@ pub(super) mod ns16550a {
             }
             retries -= 1;
             if retries == 0 {
-                break; // Linux's write_err path gives up the same way, with no error out
+                break; // give up, as Linux dw8250's write_err does; nothing reports the miss
             }
             for _ in 0..256 {
                 core::hint::spin_loop();
@@ -171,8 +171,8 @@ pub(super) mod ns16550a {
 
     /// RX half of the interrupt. True when it moved a byte. Only after
     /// [`enable_irq`] has switched readers to the ring. The same line also
-    /// carries the TX interrupt, and a polled console's bytes have to stay
-    /// in the FIFO for `getc_raw`.
+    /// carries TX, and a polled console's bytes have to stay in the FIFO
+    /// for `getc_raw`.
     pub fn irq_handler() -> bool {
         if !IRQ_MODE.load(Ordering::Relaxed) {
             return false;
@@ -191,7 +191,7 @@ pub(super) mod ns16550a {
 
     /// One FIFO load from `src`, never waiting. THRE with the FIFOs on means
     /// the whole TX FIFO is empty, so up to [`TX_FIFO_DEPTH`] bytes fit.
-    /// Otherwise nothing is written. Returns how many bytes went.
+    /// Otherwise nothing is written. How many bytes went.
     pub fn tx_fill(src: &[u8]) -> usize {
         if read_reg(REG_LSR) & LSR_THR_EMPTY == 0 {
             return 0;
@@ -216,8 +216,7 @@ pub(super) mod ns16550a {
         while read_reg(REG_LSR) & LSR_TEMT == 0 {}
     }
 
-    /// Zero-sized [`super::Console`] over the free functions above. Same
-    /// shape as `VirtioNetQueue` in `virtio/net.rs`.
+    /// Zero-sized [`super::Console`] over the free functions above.
     pub struct Ns16550aConsole;
 
     impl super::Console for Ns16550aConsole {
@@ -344,7 +343,8 @@ pub(super) mod pl011 {
         n
     }
 
-    /// TXRIS fires when the FIFO passes the trigger, so the FIFO is primed first. TXIC is never written: QEMU sets TX after every `DR` write.
+    /// TXRIS fires when the FIFO passes the trigger, so the FIFO is primed
+    /// first. TXIC is never written: QEMU sets TX after every `DR` write.
     pub fn tx_irq_set(on: bool) {
         let imsc = read_reg(REG_IMSC);
         write_reg(REG_IMSC, if on { imsc | INT_TX } else { imsc & !INT_TX });
@@ -415,7 +415,7 @@ pub(super) mod bcm2835_aux {
         write_reg(REG_IO, c as u32);
     }
 
-    /// One `LSR_TXE` test per byte: the register says "one more fits", not
+    /// One `LSR_TXE` test per byte. The register says "one more fits", not
     /// how many, so there is no batch of eight.
     pub fn write_bytes(bytes: &[u8]) {
         for &b in bytes {
@@ -433,8 +433,8 @@ pub(super) mod bcm2835_aux {
         write_reg(REG_IER, read_reg(REG_IER) | IER_RX);
     }
 
-    /// RX half of the interrupt: drain the FIFO into the ring. The RX
-    /// interrupt is level and clears as the FIFO empties.
+    /// RX half of the interrupt: drain the FIFO into the ring. The interrupt
+    /// is level-triggered and clears as the FIFO empties.
     pub fn irq_handler() -> bool {
         if !IRQ_MODE.load(Ordering::Relaxed) {
             return false;
@@ -473,8 +473,8 @@ pub(super) mod bcm2835_aux {
     }
 }
 
-/// The aarch64 console UART: a PL011 at QEMU `virt`'s fixed address until the
-/// boot reads the device tree, then whichever UART its `stdout-path` names
+/// The aarch64 console UART. A PL011 at QEMU `virt`'s fixed address until
+/// boot reads the device tree, then whichever UART `stdout-path` names
 /// ([`select_console`]). One relaxed load picks the back end on each call.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub(super) mod arm_uart {
@@ -497,8 +497,7 @@ pub(super) mod arm_uart {
     pub fn tx_irq_set(on: bool) { if aux() { aux::tx_irq_set(on) } else { pl011::tx_irq_set(on) } }
     pub fn tx_wait_idle() { if aux() { aux::tx_wait_idle() } else { pl011::tx_wait_idle() } }
 
-    /// Zero-sized [`super::Console`] over the free functions above, the same
-    /// shape as `Ns16550aConsole`.
+    /// Zero-sized [`super::Console`] over the free functions above.
     pub struct ArmConsole;
 
     impl super::Console for ArmConsole {
@@ -523,19 +522,18 @@ static CONSOLE_BASE: AtomicUsize = AtomicUsize::new(UART_BASE);
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 static CONSOLE_KIND: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(ConsoleUart::Pl011 as u8);
 
-/// Make the UART at `base` (a physical address, identity-mapped as Device by
-/// the boot) of kind `kind` the console. Boot CPU only, before [`init`]: the
-/// device tree's `stdout-path` decides (`entry::aarch64::boot_hooks::
-/// pre_console`); without one the console stays the PL011 at
-/// `platform::hw::UART_BASE`.
+/// Make the UART at `base` (a physical address the boot identity-maps as
+/// Device) of kind `kind` the console. Boot CPU only, before [`init`]. The
+/// device tree's `stdout-path` decides. Without one, the console stays the
+/// PL011 at `platform::hw::UART_BASE`.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub fn select_console(base: usize, kind: ConsoleUart) {
     CONSOLE_BASE.store(base, Ordering::Relaxed);
     CONSOLE_KIND.store(kind as u8, Ordering::Relaxed);
 }
 
-/// The console UART's register window (its physical address): what the boot
-/// maps as a device window. aarch64: the UART [`select_console`] chose.
+/// The console UART's register window, physical address. What the boot maps
+/// as a device window. On aarch64, the UART [`select_console`] chose.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 #[inline(always)]
 pub fn mmio_base() -> usize {
@@ -558,11 +556,11 @@ pub fn mmio_base() -> usize {
     ns16550a::PORT.load(Ordering::Relaxed) & !(ns16550a::SHIFT | ns16550a::WIDE)
 }
 
-/// No console: a tree that names none this kernel drives, on a machine
-/// whose RAM covers QEMU virt's UART window, where the default would store
-/// into memory. The registers become a word of the kernel's own whose line
-/// status always reads "transmitter empty, no data": output is dropped,
-/// nothing is read, no device window is mapped ([`mmio_base`] is 0).
+/// No console. The tree names none this kernel drives, on a machine whose
+/// RAM covers QEMU virt's UART window, so the default would store into
+/// memory. The registers become a word of the kernel's own. Line status
+/// always reads "transmitter empty, no data": output is dropped, nothing is
+/// read, and no device window is mapped ([`mmio_base`] is 0).
 #[cfg(target_arch = "riscv64")]
 pub fn select_no_console() {
     use ns16550a::{DW, PORT, SINK};
@@ -575,12 +573,12 @@ pub fn select_no_console() {
 static NO_CONSOLE: AtomicBool = AtomicBool::new(false);
 
 /// Make the 16550 at `base` (a physical address the boot maps as a device
-/// window) the console: register `n` at `base + (n << reg_shift)`, accessed
-/// 32 bits wide when `wide`, with the DesignWare LCR retry when `dw`, and its
-/// interrupt `irq` (0: the node names none the boot reads, and line 10 stays).
-/// Boot CPU only, before [`init`]; without a call the
-/// console stays QEMU virt's UART at `platform::hw::UART_BASE`, line 10. A
-/// window that is not 8-aligned, or a stride past 3, is not taken.
+/// window) the console. Register `n` lives at `base + (n << reg_shift)`,
+/// 32 bits wide when `wide`, with the DesignWare LCR retry when `dw`.
+/// `irq` 0 means the node names none the boot reads, and line 10 stays.
+/// Boot CPU only, before [`init`]. Without a call the console stays QEMU
+/// virt's UART at `platform::hw::UART_BASE`, line 10. A window that is not
+/// 8-aligned, or a stride past 3, is refused.
 #[cfg(target_arch = "riscv64")]
 pub fn select_console(base: usize, reg_shift: u8, wide: bool, dw: bool, irq: u32) -> bool {
     use ns16550a::{DW, PORT, SHIFT, WIDE};
@@ -594,7 +592,7 @@ pub fn select_console(base: usize, reg_shift: u8, wide: bool, dw: bool, irq: u32
     }
     true
 }
-/// COM1's port number: x86_64's console is port I/O, never mapped
+/// COM1's port number. x86_64's console is port I/O, never mapped
 /// (`ArchEntry::CONSOLE_MMIO` is false there).
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 #[inline(always)]
@@ -608,10 +606,10 @@ pub fn mmio_base() -> usize {
 
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub(super) mod com16550_pio {
-    //! COM1: polled for the boot banner and the panic path; once the boot
-    //! hook has routed the line, RX by interrupt (`enable_irq`) and TX from
-    //! the console's ring by the THR-empty interrupt (`enable_tx_irq`), one
-    //! FIFO load per interrupt, as the MMIO 16550.
+    //! COM1 is polled for the boot banner and the panic path. Once the boot
+    //! hook has routed the line, RX is by interrupt (`enable_irq`) and TX
+    //! comes from the console ring on THR-empty (`enable_tx_irq`), one FIFO
+    //! load per interrupt, same as the MMIO 16550.
     const COM1: u16 = 0x3F8;
     /// The 16550's eight registers, `COM1..COM1 + 8`.
     const REGS: u16 = 8;
@@ -626,7 +624,7 @@ pub(super) mod com16550_pio {
     const LSR_TEMT: u8 = 0x40;
     const IER_RX_AVAIL: u8 = 0x01;
     const IER_THR_EMPTY: u8 = 0x02;
-    /// The 16550A transmit FIFO (`init` turns it on): THRE with the FIFOs on
+    /// The 16550A transmit FIFO (`init` turns it on). THRE with the FIFOs on
     /// means all of it is free. Kconfig `UART_16550_TX_FIFO_DEPTH`.
     const TX_FIFO_DEPTH: usize = azos_limits::UART_16550_TX_FIFO_DEPTH;
 
@@ -635,8 +633,8 @@ pub(super) mod com16550_pio {
     #[inline(always)]
     fn inb(reg: u16) -> u8 { azos_arch::cpu::inb(COM1 + reg) }
 
-    /// 115200 8N1, FIFOs on, interrupts off (polled). The registers are
-    /// the kernel's from here: no ring-3 grant may open them.
+    /// 115200 8N1, FIFOs on, interrupts off (polled). From here the registers
+    /// belong to the kernel: no ring-3 grant may open them.
     pub fn init() {
         azos_arch::ioport::reserve(COM1, COM1 + REGS - 1);
         outb(REG_IER, 0x00);
@@ -657,7 +655,7 @@ pub(super) mod com16550_pio {
     }
     /// The synchronous path (boot before the ring, panic, halt, reset): one
     /// LSR read per FIFO load, not per byte. Each port access is a VM exit
-    /// under a hypervisor, and on hardware the wait is the line rate.
+    /// under a hypervisor. On hardware the wait is the line rate.
     pub fn write_bytes(bytes: &[u8]) {
         for chunk in bytes.chunks(TX_FIFO_DEPTH) {
             while !can_write() {
@@ -669,14 +667,14 @@ pub(super) mod com16550_pio {
         }
     }
     pub fn getc_raw() -> u8 { inb(REG_THR) }
-    /// RX interrupts on (IER bit 0); MCR OUT2 (set by `init`) gates the
-    /// line to the PIC/IOAPIC on a PC. The IOAPIC route is the boot hook's.
+    /// RX interrupts on (IER bit 0). MCR OUT2, set by `init`, gates the line
+    /// to the PIC or IOAPIC on a PC. The IOAPIC route is the boot hook's.
     pub fn enable_irq() {
         super::IRQ_MODE.store(true, super::Ordering::Release);
         outb(REG_IER, inb(REG_IER) | IER_RX_AVAIL);
     }
-    /// Drain the RX FIFO into the shared ring (the 16550 MMIO back end's
-    /// loop, over port I/O). True if a byte arrived.
+    /// Drain the RX FIFO into the shared ring. The 16550 MMIO loop, over
+    /// port I/O. True if a byte arrived.
     pub fn irq_handler() -> bool {
         if !super::IRQ_MODE.load(super::Ordering::Relaxed) {
             return false;
@@ -692,7 +690,7 @@ pub(super) mod com16550_pio {
         }
         any
     }
-    /// Writes into free FIFO room only (THRE: the whole FIFO is empty).
+    /// Writes into free FIFO room only. THRE means the whole FIFO is empty.
     pub fn tx_fill(src: &[u8]) -> usize {
         if !can_write() {
             return 0;
@@ -703,7 +701,7 @@ pub(super) mod com16550_pio {
         }
         n
     }
-    /// Unmask/mask the THR-empty interrupt (IER bit 1, ETBEI). With THRE
+    /// Unmask or mask the THR-empty interrupt (IER bit 1, ETBEI). With THRE
     /// already set, unmasking raises it at once (16550, and QEMU's model).
     /// Called under the UART lock.
     pub fn tx_irq_set(on: bool) {
@@ -714,11 +712,11 @@ pub(super) mod com16550_pio {
     /// at the IOAPIC, and one 16550 output carries both RX and THR-empty. If
     /// a cause is still pending (a byte arrived after the RX drain while
     /// THR-empty held the line up, or the reverse), the line never fell after
-    /// the edge that was taken, so no new edge will come. The console would
-    /// go deaf and its TX ring would stall. Masking every cause and restoring
-    /// them makes the 16550 drop the output and raise it again for whatever
-    /// is still pending: a fresh edge, taken after the EOI. Nothing pending
-    /// means no write. A level-triggered PLIC or GIC line does not need this.
+    /// the edge that was taken, so no new edge comes. The console goes deaf
+    /// and its TX ring stalls. Masking every cause and restoring them makes
+    /// the 16550 drop the output and raise it again for whatever is still
+    /// pending: a fresh edge, taken after the EOI. Nothing pending means no
+    /// write. A level-triggered PLIC or GIC line does not need this.
     pub fn irq_rearm() {
         let ier = inb(REG_IER);
         let lsr = inb(REG_LSR);

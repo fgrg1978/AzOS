@@ -3,10 +3,11 @@
 //! aarch64 interrupts: the GICv3 claim / EOI and the line ladder (`handle_irq`),
 //! the periodic timer, the console UART's interrupt, and the reschedule point
 //! `trap_entry.S` calls on the IRQ path. The bracket around the arm, the work of
-//! a tick and the reschedule policy are `crate::trap::irq`.
+//! a tick and the reschedule policy are `azos_syscall::trap::irq`.
 
 use super::*;
-use crate::trap::{Frame, Kernel};
+use azos_arch_api::Frame;
+use crate::trap::Kernel;
 
 /// Ask for a reschedule, on THIS core, on the way out of this trap
 /// (`crate::trap::RESCHED`): a handler runs on the hart's IRQ stack and may
@@ -24,7 +25,7 @@ fn request_resched() {
 /// [`aarch64_trap_resched`], on the task's own stack: both can park the task.
 #[inline(never)]
 pub(super) fn irq_arm(frame: &mut TrapFrame) {
-    crate::trap::irq::arm::<Kernel, TrapFrame>(frame, handle_irq);
+    azos_syscall::trap::irq::arm::<Kernel, TrapFrame>(frame, handle_irq);
 }
 
 /// Arm the EL1 virtual timer for periodic ticks and record the period so
@@ -40,44 +41,29 @@ pub fn arm_periodic_timer(period_ticks: u64) {
     azos_time::program_at(0, now.wrapping_add(period_ticks));
 }
 
-/// Task 4c — prove FP/SIMD state survives an interrupt.
-///
-/// Loads [`FP_PROBE_PATTERN`] into `v8`, then busy-waits (via `wfi`) until
-/// EITHER [`TICK_COUNT`] reaches `target_ticks` OR the live `CNTVCT_EL0`
-/// reaches `deadline_cntvct` — whichever comes first, so a timer that ticks too slowly stops after
-/// one deadline — then reads `v8` back. With the line never enabled (or
-/// masked) there is no interrupt to leave the `wfi`, and the deadline is
-/// never compared: the boot parks before this point (the tick check above
-/// it) and this probe is not reached.
-///
-/// **Why one `asm!` block and not "set, then loop in Rust, then read".**
-/// Splitting it across separate `asm!`/Rust statements gives the compiler
-/// license to reuse the physical `v8` register for its own codegen in
-/// between calls — nothing ties a bare `dup v8.2d, ...` to a Rust value
-/// once that `asm!` block ends. A probe built that way could read back a
-/// wrong value for a reason that has nothing to do with trap handling,
-/// which is the opposite of what a canary is for. Keeping "set → wait →
-/// read" as one block means the only thing that can touch `v8` in between
-/// is a real hardware exception — exactly what this probes.
-///
-/// Returns `(v8.d[0], v8.d[1], final tick count)`. Pass = both lanes still
-/// equal `FP_PROBE_PATTERN`.
+/// Keep the pattern live in v8 across local timer interrupts. A single asm
+/// block keeps the compiler from reusing v8 between the write and readback.
+/// Returns the two lanes and the local ticks observed while the pattern was live.
 #[cfg(feature = "boot-selftests")]
 #[inline(never)] // its own symbol: `tools/lint/aarch64_fp_free_check.sh` allows it by name
 pub fn fp_survives_interrupt_probe(target_ticks: u64, deadline_cntvct: u64) -> (u64, u64, u64) {
-    let tick_ptr = &TICK_COUNT as *const AtomicU64 as *const u64;
+    let tick_ptr = TICK_PER_HART[0].as_ptr();
     let out_lo: u64;
     let out_hi: u64;
-    let final_ticks: u64;
+    let local_ticks: u64;
+    // SAFETY: tick_ptr addresses a live, aligned per-CPU counter. The soft-float
+    // kernel leaves v8 to this probe throughout the inline assembly.
     unsafe {
         core::arch::asm!(
             // Soft-float kernel: V registers are named on purpose here.
             ".arch_extension fp",
             ".arch_extension simd",
             "dup v8.2d, {pattern}",
+            "ldr {initial}, [{tick_ptr}]",
             "80:",
             "wfi",
             "ldr {cur}, [{tick_ptr}]",
+            "sub {cur}, {cur}, {initial}",
             "cmp {cur}, {target}",
             "b.hs 81f",
             "mrs {now}, CNTVCT_EL0",
@@ -90,14 +76,15 @@ pub fn fp_survives_interrupt_probe(target_ticks: u64, deadline_cntvct: u64) -> (
             tick_ptr = in(reg) tick_ptr,
             target   = in(reg) target_ticks,
             deadline = in(reg) deadline_cntvct,
-            cur      = out(reg) final_ticks,
+            initial  = out(reg) _,
+            cur      = out(reg) local_ticks,
             now      = out(reg) _,
             lo       = out(reg) out_lo,
             hi       = out(reg) out_hi,
             options(nostack),
         );
     }
-    (out_lo, out_hi, final_ticks)
+    (out_lo, out_hi, local_ticks)
 }
 
 /// The PL011 console's receive/transmit interrupt handler: empty the FIFO
@@ -302,7 +289,7 @@ fn handle_irq(_frame: &mut TrapFrame) {
             slot.fetch_add(1, Ordering::Release);
         }
 
-        // The work every ISA's tick shares (`crate::trap::irq::tick_work`): the
+        // The work every ISA's tick shares (`azos_syscall::trap::irq::tick_work`): the
         // safety watchdog (its own counter, not `TICK_COUNT`: `TICK_COUNT`'s
         // address is handed to `wait_for_ticks` and feeds the vDSO), the vDSO
         // timing page and the running task's own page (skipped while `now ==
@@ -315,7 +302,7 @@ fn handle_irq(_frame: &mut TrapFrame) {
         // `>= 1000`, as `vdso_clock` and x86_64: a bad CNTFRQ below 1 kHz would
         // make the divisor 0 (K1 L11).
         let uptime_ms = (now != 0 && vdso_hz >= 1000).then(|| now / (vdso_hz / 1000));
-        crate::trap::irq::tick_work::<Kernel, TrapFrame>(now, Some(ticks), uptime_ms);
+        azos_syscall::trap::irq::tick_work::<Kernel, TrapFrame>(now, Some(ticks), uptime_ms);
 
         // The nearest remaining timer
         // sleeper, when it is earlier than the tick programmed above — what
@@ -362,7 +349,7 @@ fn handle_irq(_frame: &mut TrapFrame) {
         }
         // The virtio-pci NIC's vectors (kernel_main's `ItsRoute`, token =
         // LPI slot): count, open its RX gate, wake `net_poll_task`.
-        // Kconfig DRV_NVME: the NVMe controller's I/O vectors (`boot::nvme`,
+        // Kconfig DRV_NVME: the NVMe controller's I/O vectors (`azos_drv_block::nvme_boot`,
         // LPI slots 8..): wake the tasks waiting on a command.
         #[cfg(feature = "nvme")]
         if let Some(woke) = azos_drv_block::nvme::msi_irq(slot as u32) {
@@ -372,7 +359,7 @@ fn handle_irq(_frame: &mut TrapFrame) {
             CHIP.complete(cpu as u32, intid);
             return;
         }
-        // Kconfig DRV_AHCI: the SATA host's MSI (`boot::ahci`, LPI slot 19, after
+        // Kconfig DRV_AHCI: the SATA host's MSI (`azos_drv_block::ahci_boot`, LPI slot 19, after
         // the sound function's 18).
         #[cfg(feature = "ahci")]
         if let Some(woke) = azos_drv_block::ahci::msi_irq(slot as u32) {
@@ -479,7 +466,7 @@ fn handle_irq(_frame: &mut TrapFrame) {
 /// Called from `entry/aarch64/asm/trap_entry.S`'s IRQ path, AFTER
 /// `aarch64_trap_entry` returns and `sp` is back on the INTERRUPTED task's own
 /// stack (never on the shared IRQ stack): spend the reschedule flag the
-/// interrupt raised (`crate::trap::irq::resched_exit`). Not called from the
+/// interrupt raised (`azos_syscall::trap::irq::resched_exit`). Not called from the
 /// sync/svc path, nor from a nested IRQ (trap_entry.S's own `91:` label), so an
 /// SVC or a trap-within-a-trap never pays for a call and an atomic swap it can
 /// never need.
@@ -489,5 +476,5 @@ pub extern "C" fn aarch64_trap_resched(frame: &mut TrapFrame) {
     // towards the `eret` (every path below).
     #[cfg(feature = "lat-trace")]
     let _lat_exit = crate::lat_trace::IrqExit(core::panic::Location::caller());
-    crate::trap::irq::resched_exit::<Kernel, TrapFrame, { crate::MAX_HARTS }>(&crate::trap::RESCHED, frame);
+    azos_syscall::trap::irq::resched_exit::<Kernel, TrapFrame, { crate::MAX_HARTS }>(&crate::trap::RESCHED, frame);
 }

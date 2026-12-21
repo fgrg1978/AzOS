@@ -1,19 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Four IOMMUs, one translation stage per device ([`DomainMode`]): block,
-//! pass-through, or a page table. No ATS, PASID, nested translation, or
-//! interrupt remapping; MSI is untouched and fault queues are polled.
-//! Encoders are checked against hand-computed vectors (`tests/host/iommu-tests`),
-//! not these constants. Hardware acceptance is out of scope.
+//! Four IOMMUs, one translation stage per device ([`DomainMode`]): block, pass-through, or a page table. No ATS, PASID, nested translation, or interrupt remapping. MSI is untouched and fault queues are polled.
+//! Encoders are checked against hand-computed vectors, not these constants. Hardware acceptance is out of scope.
 #![no_std]
 #![forbid(unsafe_code)]
 
 pub mod amdvi;
 pub mod domain;
+pub mod group;
 pub mod pgtable;
 pub mod riscv;
 pub mod smmuv3;
 pub mod vtd;
+pub mod vtd_ir;
 
 pub use pgtable::{IoPageTable, Perm, PtFormat, PtKind};
 
@@ -30,30 +29,202 @@ pub enum DomainMode {
     Translate { root_pa: u64 },
 }
 
-/// Whether `driver` maps every DMA through its function's domain. NVMe and AHCI
-/// do only when `storage` is set (`IOMMU_STORAGE_TRANSLATE`); others stay in pass-through.
-pub fn maps_its_dma(driver: &str, storage: bool) -> bool {
+/// When an unmapped page leaves the unit's caches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Invalidation {
+    /// Before `unmap` returns: the device cannot reach the page any more.
+    Strict,
+    /// Up to `batch` unmaps share one flush (or the next map's, or [`domain::IoDomain::flush_deferred`], which the boot calls
+    /// every `flush_ms`). Until then the device can still reach pages it was told are gone.
+    Lazy { batch: u8, flush_ms: u64 },
+}
+
+impl Invalidation {
+    /// How often the boot's periodic task must run: a lazy build also sweeps the owed flushes every `flush_ms`.
+    pub const fn sweep_period_ms(self, poll_ms: u64) -> u64 {
+        match self {
+            Invalidation::Lazy { flush_ms, .. } if poll_ms > flush_ms => flush_ms,
+            _ => poll_ms,
+        }
+    }
+
+    pub const fn of(strict: bool, batch: u8, flush_ms: u64) -> Self {
+        if strict && !cfg!(feature = "lazy-always-canary") {
+            Invalidation::Strict
+        } else {
+            Invalidation::Lazy { batch, flush_ms }
+        }
+    }
+
+    pub const fn is_strict(self) -> bool {
+        matches!(self, Invalidation::Strict)
+    }
+}
+
+/// How the boot places a PCI function behind the unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    /// An explicit opt-out (`IOMMU_BYPASS`) or the unit's own function.
+    Bypass,
+    /// Its driver declared it maps all its DMA: a domain of its own.
+    Translate,
+    /// Its driver hands the device physical addresses.
+    Unconfined,
+    /// No kernel driver.
+    Block,
+}
+
+/// `driver` is `None` with no kernel driver, else whether it declared (`hwbus.ids`) that it maps all its DMA.
+pub const fn place(bypass: bool, own: bool, driver: Option<bool>) -> Placement {
+    if bypass || own {
+        return Placement::Bypass;
+    }
     match driver {
-        "virtio-net-pci" | "virtio-gpu-pci" | "virtio-snd-pci" | "e1000e" | "igc" | "xhci" => true,
-        "nvme" | "ahci" => storage && !cfg!(feature = "storage-pass-through-canary"),
-        _ => false,
+        Some(true) if !cfg!(feature = "declared-dma-ignored-canary") => Placement::Translate,
+        Some(_) => Placement::Unconfined,
+        None => Placement::Block,
+    }
+}
+
+/// What the unit holds a function in from `iommu_init` on. `domain`: a translating domain of its own exists.
+/// A build that fails closed holds even a function with a domain in Block until its driver enables it.
+pub const fn init_mode(p: Placement, domain: bool, fail_closed: bool) -> DomainMode {
+    match p {
+        Placement::Bypass => DomainMode::Bypass,
+        Placement::Block => DomainMode::Block,
+        Placement::Translate if domain && fail_closed && !cfg!(feature = "translate-starts-open-canary") => DomainMode::Block,
+        Placement::Translate if domain => DomainMode::Bypass,
+        Placement::Translate | Placement::Unconfined => unconfined(fail_closed),
+    }
+}
+
+/// Why a function is held in Block, or passed through without a domain of its own. [`Why::code`] is the `why` word
+/// of its decision record (`Rule::DmaGate`, Documentation/observability.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Why {
+    /// No kernel driver took it.
+    NoDriver = 1,
+    /// Its driver hands the device physical addresses.
+    PhysicalAddresses = 2,
+    /// Every domain of the pool (`IOMMU_DOMAINS`) is taken.
+    PoolExhausted = 3,
+    NoPageTableMemory = 4,
+    /// The DMA registry is full, or already holds the function.
+    RegistryFull = 5,
+    /// Its domain is made: blocked until its driver enables it.
+    UntilEnabled = 6,
+    /// A driver bound it and never enabled its domain.
+    NotEnabled = 7,
+    /// No driver bound it.
+    NotBound = 8,
+    /// The unit refused the attach: the function stays as the unit had it.
+    AttachRefused = 9,
+}
+
+impl Why {
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// The reason a boot line gives for a function left without a domain.
+    pub const fn text(self) -> &'static str {
+        match self {
+            Why::NoDriver => "no kernel driver",
+            Why::PhysicalAddresses => "its driver hands the device physical addresses",
+            Why::PoolExhausted => "no translating domain left (IOMMU_DOMAINS)",
+            Why::NoPageTableMemory => "no memory for its page table",
+            Why::RegistryFull => "the domain registry is full or taken",
+            Why::UntilEnabled => "domain ready, DMA blocked until its driver enables it",
+            Why::NotEnabled => "its driver does not translate",
+            Why::NotBound => "its driver did not bind",
+            Why::AttachRefused => "the unit refused it",
+        }
+    }
+}
+
+/// One function at `iommu_init`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Started {
+    /// How it ended up placed: a function that lost its domain is `Unconfined`.
+    pub placed: Placement,
+    /// Why it has no domain of its own: no driver, a driver that hands out physical addresses, or a domain that
+    /// could not be made. `None` for a [`Placement::Translate`] function that has one, and for a bypassed one.
+    pub why: Option<Why>,
+    pub mode: DomainMode,
+    pub attached: Result<(), IommuError>,
+}
+
+impl Started {
+    /// Why the unit holds it in Block now, for its decision record: `None` when it is not blocked, or when the unit
+    /// refused the attach (that refusal is [`Why::AttachRefused`]).
+    pub fn block_why(&self) -> Option<Why> {
+        if self.attached.is_err() || self.mode != DomainMode::Block {
+            return None;
+        }
+        self.why.or(Some(Why::UntilEnabled))
+    }
+}
+
+/// Make the domain of a [`Placement::Translate`] function with `domain`, then attach it in [`init_mode`] and note it.
+/// A function whose domain could not be made is [`Placement::Unconfined`].
+pub fn start_function(
+    unit: &dyn UnitHandle,
+    rid: u32,
+    p: Placement,
+    domain: impl FnOnce() -> Result<(), Why>,
+    fail_closed: bool,
+    note: &mut dyn FnMut(Attached),
+) -> Started {
+    let (placed, why) = match p {
+        Placement::Translate => match domain() {
+            Ok(()) => (p, None),
+            Err(why) => (Placement::Unconfined, Some(why)),
+        },
+        Placement::Unconfined => (p, Some(Why::PhysicalAddresses)),
+        Placement::Block => (p, Some(Why::NoDriver)),
+        Placement::Bypass => (p, None),
+    };
+    let mode = init_mode(placed, placed == Placement::Translate, fail_closed);
+    Started { placed, why, mode, attached: attach_noting(unit, rid, mode, note) }
+}
+
+/// The mode of a function whose DMA no domain of its own confines (none left, or a driver that hands it
+/// physical addresses): blocked when the build fails closed (Kconfig `DEVICE_FAIL_CLOSED`), else pass-through.
+pub const fn unconfined(fail_closed: bool) -> DomainMode {
+    if fail_closed && !cfg!(feature = "fail-closed-ignored-canary") {
+        DomainMode::Block
+    } else {
+        DomainMode::Bypass
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Translating, pass-through the driver accepted, or blocked with no driver.
+/// Translating, pass-through the driver accepted, or blocked.
 pub enum Settled {
     Translating,
     PassThrough,
     Blocked,
 }
 
-/// `bound`: a driver took the function; `enabled`: it pointed the unit at its domain.
-pub const fn settle(bound: bool, enabled: bool) -> Settled {
-    match (bound, enabled) {
-        (false, _) => Settled::Blocked,
-        (true, true) => Settled::Translating,
-        (true, false) => Settled::PassThrough,
+/// `bound`: a driver took the function; `enabled`: it pointed the unit at its domain. A bound function
+/// that does not translate is [`unconfined`].
+pub const fn settle(bound: bool, enabled: bool, fail_closed: bool) -> Settled {
+    match (bound, enabled, unconfined(fail_closed)) {
+        (true, true, _) => Settled::Translating,
+        (true, false, DomainMode::Bypass) => Settled::PassThrough,
+        _ => Settled::Blocked,
+    }
+}
+
+impl Settled {
+    /// Why a [`Settled::Blocked`] function is blocked, for its decision record. `bound`: a driver took it.
+    pub const fn why(self, bound: bool) -> Option<Why> {
+        match (self, bound) {
+            (Settled::Blocked, true) => Some(Why::NotEnabled),
+            (Settled::Blocked, false) => Some(Why::NotBound),
+            _ => None,
+        }
     }
 }
 
@@ -127,8 +298,20 @@ pub fn attach_noting(
     attached
 }
 
-/// Settle `rid` as `s`. `Translating` notes `Translate`. `Blocked` attaches Block
-/// and is noted only if the unit accepts it. Pass-through keeps the boot's note.
+/// Hold requester ids no function owns in Block (the aliases a bridge to conventional PCI may tag requests with): a unit that
+/// passes an unknown id through would let that DMA reach memory. `refused` hears each id the unit would not take; returns how many it did.
+pub fn block_aliases(unit: &dyn UnitHandle, ids: &[u32], refused: &mut dyn FnMut(u32, IommuError)) -> usize {
+    let mut held = 0;
+    for &id in ids {
+        match unit.attach(id, DomainMode::Block) {
+            Ok(()) => held += 1,
+            Err(e) => refused(id, e),
+        }
+    }
+    held
+}
+
+/// `Translating` notes `Translate`. `Blocked` attaches Block and is noted only if the unit accepts it. Pass-through keeps the boot's note.
 pub fn settle_function(
     unit: &dyn UnitHandle,
     rid: u32,
@@ -190,8 +373,7 @@ pub enum IommuError {
     Hardware(&'static str),
 }
 
-/// 4 KiB zeroed pages by physical address. The CPU uses the implementor's
-/// mapping of the same bytes (different on aarch64 and x86_64), one word at a time.
+/// 4 KiB zeroed pages by physical address. The CPU uses the implementor's mapping of the same bytes (different on aarch64 and x86_64), one word at a time.
 pub trait TableMem: Sync {
     fn alloc_page(&self) -> Option<u64>;
     /// `bytes` of zeroed, physically contiguous memory, address a multiple of `align` (a power of two).
@@ -202,10 +384,8 @@ pub trait TableMem: Sync {
     fn write64(&self, pa: u64, idx: usize, val: u64);
     /// Make CPU stores to `[pa, pa + len)` visible to a unit that does not snoop. No-op if the unit is coherent.
     fn clean(&self, pa: u64, len: usize);
-    /// Drop the CPU's cached copy of `[pa, pa + len)` so the next load reads
-    /// what the unit wrote. No-op if coherent. The range must already be clean:
-    /// zeroing leaves dirty lines, so `clean` it once before enable and never
-    /// store to it after (a write-back would cover the unit's record).
+    /// Drop the CPU's cached copy of `[pa, pa + len)` so the next load reads what the unit wrote. No-op if coherent.
+    /// The range must already be clean: zeroing leaves dirty lines, so `clean` it once before enable and never store to it after (a write-back would cover the unit's record).
     fn invalidate(&self, pa: u64, len: usize);
 }
 
@@ -231,10 +411,9 @@ pub(crate) fn wait_for(tries: u32, mut cond: impl FnMut() -> bool) -> bool {
 pub(crate) const POLL: u32 = 2_000_000;
 
 /// Translating devices a unit holds at once.
-pub(crate) const TAGS: usize = 16;
+pub const TAGS: usize = azos_dma::registry::MAX_BOUND;
 
-/// Per-device cache tag (ASID, PSCID, or domain id) over `first..first + len`.
-/// A flush names one tag, given back once the unit has dropped it.
+/// Per-device cache tag (ASID, PSCID, or domain id) over `first..first + len`. A flush names one tag, given back once the unit has dropped it.
 pub(crate) struct Tags {
     first: u16,
     len: usize,
@@ -281,14 +460,22 @@ pub struct DmaFault {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultKind {
-    /// No translation, or it does not permit the access. VT-d reports a non-present
-    /// entry as the missing permission; RISC-V reports a page fault.
+    /// No translation, or it does not permit the access. VT-d reports a non-present entry as the missing permission; RISC-V reports a page fault.
     UnmappedIova,
     /// The device's table entry is missing, invalid, or malformed.
     BadDeviceEntry,
     /// A cause this crate does not name. Still reported, so the fault stays visible.
     Other(u32),
 }
+
+/// What a PCI function is programmed with so its interrupt goes through the unit's remapping table: the MSI address and data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntrMsi {
+    pub address: u64,
+    pub data: u32,
+}
+
+const NO_REMAP: IommuError = IommuError::Unsupported("no interrupt remapping");
 
 pub trait IommuUnit: Send {
     fn flavour(&self) -> Flavour;
@@ -299,6 +486,22 @@ pub trait IommuUnit: Send {
     fn flush(&mut self, dev: u32) -> Result<(), IommuError>;
     /// Hand every pending fault record to `sink`. Returns how many.
     fn poll_faults(&mut self, sink: &mut dyn FnMut(DmaFault)) -> usize;
+    /// Interrupt remapping on, interrupts in the old format still passing. `x2apic`: 32-bit APIC ids.
+    fn intr_remap_enable(&mut self, _x2apic: bool) -> Result<(), IommuError> {
+        Err(NO_REMAP)
+    }
+    /// Refuse interrupts in the old format: every source must be remapped, which is what confines it.
+    fn intr_remap_seal(&mut self) -> Result<(), IommuError> {
+        Err(NO_REMAP)
+    }
+    /// A table entry that delivers `vector` to APIC id `dest` for requester id `rid` only, and the MSI address and data that name it.
+    fn intr_route(&mut self, _rid: u32, _vector: u8, _dest: u32) -> Result<IntrMsi, IommuError> {
+        Err(NO_REMAP)
+    }
+    /// Take away what [`IommuUnit::intr_route`] gave `rid`.
+    fn intr_unroute(&mut self, _rid: u32, _msi: IntrMsi) -> Result<(), IommuError> {
+        Err(NO_REMAP)
+    }
 }
 
 /// A unit shared by domains, behind the kernel's lock.
@@ -306,4 +509,16 @@ pub trait UnitHandle: Sync {
     fn attach(&self, dev: u32, mode: DomainMode) -> Result<(), IommuError>;
     fn flush(&self, dev: u32) -> Result<(), IommuError>;
     fn poll_faults(&self, sink: &mut dyn FnMut(DmaFault)) -> usize;
+    fn intr_remap_enable(&self, _x2apic: bool) -> Result<(), IommuError> {
+        Err(NO_REMAP)
+    }
+    fn intr_remap_seal(&self) -> Result<(), IommuError> {
+        Err(NO_REMAP)
+    }
+    fn intr_route(&self, _rid: u32, _vector: u8, _dest: u32) -> Result<IntrMsi, IommuError> {
+        Err(NO_REMAP)
+    }
+    fn intr_unroute(&self, _rid: u32, _msi: IntrMsi) -> Result<(), IommuError> {
+        Err(NO_REMAP)
+    }
 }

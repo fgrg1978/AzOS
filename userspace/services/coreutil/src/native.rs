@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `azos_coreutils::host::Host` on libsys: files and directories beneath the
-//! directory the spawner placed this task in (`fs::here`: a path is made
-//! absolute against the place by the tool, then named below the directory
-//! here), standard input and
-//! output through the roles the shell lent this task (`In`, `Out`, `Log`).
+//! `azos_coreutils::host::Host` on libsys: files beneath the directory the spawner placed this
+//! task in (`fs::here`),
+//! and standard input and output through the roles the shell lent it (`In`, `Out`, `Log`).
 
 use azos_abi::syscall_nr::STATFS_BYTES;
 use azos_coreutils::host::{Entry, Error, FsInfo, FsKind, Host, Kind, Open, Stat, NAME_MAX};

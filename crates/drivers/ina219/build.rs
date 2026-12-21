@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The source fingerprint both hosts carry (`crates/drivers/chip_source.rs`).
+//! Shared fingerprint both hosts carry.
 
 include!("../chip_source.rs");
 

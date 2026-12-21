@@ -4,16 +4,12 @@
 
 extern crate alloc;
 
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/mcpd/src/bridge.rs"]
 pub mod bridge;
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/mcpd/src/catalog.rs"]
 pub mod catalog;
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/mcpd/src/receipt.rs"]
 pub mod receipt;
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/mcpd/src/warrant.rs"]
 pub mod warrant;
 
@@ -22,3 +18,15 @@ mod world;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod boot_root;
+#[cfg(test)]
+mod digest;
+#[cfg(test)]
+mod endpoint;
+
+#[cfg(test)]
+const SERVICE: &[u8] = azos_rpc::stream::MCP;
+#[cfg(test)]
+mod peer;

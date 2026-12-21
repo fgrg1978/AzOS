@@ -18,7 +18,6 @@ mod panic;
 #[cfg(feature = "ktest")]
 mod ktest;
 // Kconfig LOCKDEP: prints lockdep's reports and hold summary (task context).
-mod lockdep_log;
 // Panic record in reserved RAM, recovered into /fat/CRASH.LOG on the next
 // boot (Kconfig `PSTORE_SIZE_KB`).
 mod pstore;
@@ -64,7 +63,7 @@ const _: () = assert!(
      `use-robot` feature: build with $(python3 tools/build/kconfig_to_cargo.py <config>)",
 );
 // The same rule for the two robot subsystems the .config can turn
-// off (config/subsys/Kconfig.robot RC_INPUT, GEOFENCE). On means compiled in.
+// off (crates/domains/robot/Kconfig.robot RC_INPUT, GEOFENCE). On means compiled in.
 const _: () = assert!(
     !azos_limits::RC_INPUT || cfg!(feature = "rc-input"),
     "the .config selects RC_INPUT but the kernel was built without the `rc-input` feature",
@@ -387,7 +386,7 @@ pub extern "C" fn kernel_main(boot_hw_id: usize, dtb_ptr: usize) -> ! {
     // Init transport drivers first, then the IP/TCP/UDP stack. See
     // `install_net`'s own doc for the conformance-probe reasoning.
     #[cfg(feature = "net")]
-    let nic_present = install_net();
+    let nic_present = boot::network_allowed() && install_net();
     // Then the board NIC, the stack (net_init), the network smokes and the OTA listener.
     boot::start_network();
 

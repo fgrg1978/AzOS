@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! An export written by a later format, read by this verifier: a later minor
-//! is read for what this format knows of it, a trust claim it does not know
-//! is refused, another major is not read at all.
+//! A later minor is read for what this format knows; an unknown trust claim is refused; another major is not read.
 
 use super::{line, tpm_boot, verify, Boot};
 use azos_seclog::text::{self, Parsed};
 use azos_seclog::verify::Finding;
 use azos_seclog::{kind, Class, Event, EventClass, FormatError, Held, Loss, Seal, Version, CLASSES, EVENT_HIGH_VALUE, VERSION_OF};
 
-/// Every line of `b`, tagged as a later minor writes it.
+/// The same lines with the minor bumped to 1.1.
 fn later_minor(b: &Boot) -> Vec<Vec<u8>> {
     b.lines()
         .into_iter()
@@ -24,13 +22,8 @@ fn event(class: EventClass) -> Event {
     Event { class, flags: EVENT_HIGH_VALUE, ..Event::of(9, 7, 4, 3, Class::Microphone, [1, 2, 3]) }
 }
 
-/// What a later minor adds (an event of a class this reader does not know,
-/// kept with every other field, an event with bytes past the 60 it knows, a
-/// record of a kind it does not know) folds into the chain: the seal after
-/// it verifies, nothing is evidence, and the unknown kind is named. The
-/// unknown class says for itself whether it is high value. **Canary**
-/// `canary-unknown-refused`: the later minor's lines, its class or its kind
-/// are refused, red.
+/// Unknown class, extra bytes, and an unknown kind still seal; the class carries its own high-value bit.
+/// **Canary** `canary-unknown-refused`: the later minor's lines, its class, or its kind are refused, red.
 #[test]
 fn compat_a_later_minor_folds_what_it_adds_and_its_seal_verifies() {
     let mut b = tpm_boot([0; 32], 1);
@@ -55,12 +48,8 @@ fn compat_a_later_minor_folds_what_it_adds_and_its_seal_verifies() {
     assert_eq!(Event::decode(&longer).unwrap().class, EventClass::Known(Class::Camera));
 }
 
-/// A trust claim this verifier does not know is refused, not skipped: a seal
-/// with a flag a later minor adds (one that might say the TPM is emulated)
-/// and a record of a critical kind are named as refused and are evidence,
-/// and the refused seal vouches for nothing. **Canary**
-/// `canary-trust-claim-skipped`: the flag is ignored and the seal verifies,
-/// red.
+/// An unknown seal flag or critical kind is refused evidence; that seal vouches for nothing.
+/// **Canary** `canary-trust-claim-skipped`: the flag is ignored and the seal verifies, red.
 #[test]
 fn compat_a_trust_claim_this_verifier_does_not_know_is_refused() {
     let mut b = tpm_boot([0; 32], 1);
@@ -79,9 +68,8 @@ fn compat_a_trust_claim_this_verifier_does_not_know_is_refused() {
     assert!(found.iter().any(|f| matches!(f, Finding::Unsealed { .. })), "the records the refused seal covers are unsealed: {found:?}");
 }
 
-/// A line of another major is not read, a later one or an earlier one: the
-/// refusal names the surface and both versions. **Canary**
-/// `canary-any-major`: it is read as this one, red.
+/// Another major, newer or older, is refused by surface and both versions.
+/// **Canary** `canary-any-major`: it is read as this one, red.
 #[test]
 fn compat_a_line_of_a_later_major_is_refused_by_name() {
     let refused = |major, minor| Some(Parsed::Unsupported(FormatError { surface: "seclog", reader: VERSION_OF, record: Version::new(major, minor) }));
@@ -97,11 +85,8 @@ fn compat_a_line_of_a_later_major_is_refused_by_name() {
     assert_eq!((e.newer(), e.to_string()), (false, "seclog format 0.0 is older than this reader's 1.0".to_string()));
 }
 
-/// The last class slot, 31, is a class like any other: an event of it is
-/// kept, a loss and a held count of it are read back whole, the verifier
-/// names its loss and takes it as high value, and the seal still verifies.
-/// **Canary** `canary-classes-known-only`: the counts are kept for the
-/// classes this build knows only, red.
+/// Class 31's loss and held counts round-trip. The verifier treats its loss as high value.
+/// **Canary** `canary-classes-known-only`: counts kept only for classes this build knows, red.
 #[test]
 fn compat_class_31_round_trips() {
     let mut b = tpm_boot([0; 32], 1);
@@ -123,9 +108,8 @@ fn compat_class_31_round_trips() {
     assert_eq!(Event::decode(&ev.payload).map(|e| e.class), Some(EventClass::Other(31)));
 }
 
-/// The classes 14..=21 are reserved numbers: an event of one is kept as an
-/// opaque class and its counts round-trip, none is a refusal. **Canary**
-/// `canary-classes-known-only`: their counts are dropped, red.
+/// Classes 14..=21 stay opaque: an event and its counts round-trip, and none is a refusal.
+/// **Canary** `canary-classes-known-only`: their counts are dropped, red.
 #[test]
 fn compat_reserved_classes_are_opaque() {
     use azos_seclog::reserved_class::{ACCEL, FIRST, LAST};
@@ -141,8 +125,8 @@ fn compat_reserved_classes_are_opaque() {
     assert_eq!(Loss::decode(&loss.encode()), Some(loss));
 }
 
-/// Backend 3 is named `monitor`, so an anchor of it is not refused; backend 4
-/// is still refused. **Canary** `canary-backend-3-unnamed`: 3 is refused, red.
+/// Backend 3 is named `monitor`, so an anchor of it is kept; backend 4 is refused.
+/// **Canary** `canary-backend-3-unnamed`: 3 is refused, red.
 #[test]
 fn compat_backend_3_is_named() {
     use azos_seclog::{refused, Backend};

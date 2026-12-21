@@ -1,0 +1,534 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+
+# gate-slot: crypto_source_lint_ratchet 10
+gate_rows_crypto_source_lint_ratchet() {
+# One source per crypto primitive (tools/lint/crypto_source_lint.py): outside
+# crates/core/crypto no manifest declares a RustCrypto or dalek crate, no source
+# names one and no file #[path]-includes azos_crypto's sources. Ratchet in
+# tools/lint/crypto_source_lint.baseline; the row also runs the lint's canaries.
+if ci_row_begin "crypto source lint (ratchet)"; then
+printf "  %-26s" "crypto source lint (ratchet)..."
+if csl_out="$(python3 "${REPO_ROOT}/tools/lint/crypto_source_lint.py" --self-test 2>&1)" \
+   && csl_out="$(python3 "${REPO_ROOT}/tools/lint/crypto_source_lint.py" 2>&1)"; then
+    ok
+else
+    bad; printf '%s\n' "$csl_out" | sed -n 1,10p | sed 's/^/      /'
+fi
+fi; ci_row_end
+} # gate rows
+
+# gate-slot: board_volume_row 10
+gate_rows_board_volume_row() {
+board_volume_row() {
+    local label="board: volume = topology"
+    printf "  %-26s" "${label}..."
+    local out
+    rm -f $AZOS_OUT/build/disk-board.img $AZOS_OUT/build/disk-board.img.manifest $AZOS_OUT/build/board_manifest.txt $AZOS_OUT/build/board_elfs.list
+    # A board volume never carries the test key: the board
+    # builds its own ML service from a NAMED key. Two refusals first (no key;
+    # the test key named by path), each bound to the line only the refusal
+    # prints, then the positive build with a key that is not the test key. The
+    # image's MLSRV.ELF is read back and checked by `tools/sign/check_board_keys.py`
+    # (the recipe runs it): embeds no test key, hashes to the board table's row,
+    # is not the QEMU build.
+    mkdir -p $AZOS_OUT/build/board
+    # A throwaway pair, not the test key: the board volume is signed with it and
+    # `check_board_keys.py sigs` re-verifies every signature with the kernel's
+    # own verifier built for the public half.
+    python3 -c 'import os, sys; sys.path.insert(0, "tools/sign"); import check_board_keys as c; b = os.path.join(os.environ["AZOS_OUT"], "build", "board"); s = os.urandom(32); open(os.path.join(b, "gate_priv.bin"), "wb").write(s); open(os.path.join(b, "gate_pub.bin"), "wb").write(c.derive_public(s))'
+    local gate_keys="TOPOLOGY_PUBKEY_PATH=$AZOS_OUT/build/board/gate_pub.bin TOPOLOGY_PRIVKEY_PATH=$AZOS_OUT/build/board/gate_priv.bin"
+    # The gate exports the test key for every other build (line ~39): the
+    # no-key case must not inherit it.
+    out="$(env -u TOPOLOGY_PUBKEY_PATH -u TOPOLOGY_PRIVKEY_PATH make $AZOS_OUT/build/board/mlsrv.elf DEV_KEYS=1 2>&1)" \
+        && { bad; echo "      a board ML service built with DEV_KEYS=1 and no named key"; return; }
+    printf '%s\n' "$out" | qgrep -aq "refusing: no topology/config key" \
+        || { bad; echo "      DEV_KEYS=1 board build failed, but not with the no-key refusal"; return; }
+    out="$(make $AZOS_OUT/build/board/mlsrv.elf TOPOLOGY_PUBKEY_PATH=tools/keys/test_pub.bin 2>&1)" \
+        && { bad; echo "      a board ML service built with the test key named by path"; return; }
+    printf '%s\n' "$out" | qgrep -aq "names the TEST key" \
+        || { bad; echo "      test-key board build failed, but not with the test-key refusal"; return; }
+    out="$(make $AZOS_OUT/build/disk-board.img TOPOLOGY_PUBKEY_PATH="$AZOS_OUT/build/board/gate_pub.bin" TOPOLOGY_PRIVKEY_PATH=tools/keys/test_priv.bin 2>&1)" \
+        && { bad; echo "      a board volume was signed with the test private key"; return; }
+    printf '%s\n' "$out" | qgrep -aq "is the test key\|TEST key" \
+        || { bad; echo "      test-key signing failed, but not with the test-key refusal"; return; }
+    # shellcheck disable=SC2086
+    if ! out="$(make $AZOS_OUT/build/disk-board.img $gate_keys 2>&1)"; then
+        bad; echo "      make $AZOS_OUT/build/disk-board.img failed:"
+        printf '%s\n' "$out" | grep -aE "ORPHAN|disagree|Error|error|check_board_keys" | sed 's|^|        |'
+        return
+    fi
+    # The volume's own manifest (its .config's topology), not the workspace
+    # config's board_manifest.txt.
+    local vman=$AZOS_OUT/build/disk-board.img.manifest
+    if [ ! -s $vman ] || ! grep -aq "\.ELF" $vman; then
+        bad; echo "      $vman is empty — the topology declares no board service"
+        return
+    fi
+    # Manifest lines are `NAME.ELF=build/path.elf`; mdir prints the 8.3 stem
+    # and the long name, so match the NAME before `=` with its `.ELF` dropped.
+    local missing="" line name stem
+    while read -r line; do
+        [ -n "$line" ] || continue
+        name="${line%%=*}"; stem="${name%.ELF}"
+        if ! mdir -i $AZOS_OUT/build/disk-board.img ::/ 2>/dev/null | qgrep -aqi "$stem"; then
+            missing="$missing $name"
+        fi
+    done < $vman
+    if [ -n "$missing" ]; then
+        bad; echo "      manifest entries not on the built image:$missing"
+        return
+    fi
+    printf '%s\n' "$out" | qgrep -aq "^CONFIG.SIG verified" \
+        && printf '%s\n' "$out" | qgrep -aq "^BEHAVIOR.MBL verified" \
+        && printf '%s\n' "$out" | qgrep -aq "^POLICY.GGF verified" \
+        && printf '%s\n' "$out" | qgrep -aq "^CAPS.TOM/SCHED.TOM verified, bound (counter Some(1))" \
+        || { bad; echo "      the board volume's signatures (CONFIG, model data, topology) were not verified under the board key"; return; }
+    ok
+}
+ci_row "board: volume = topology" board_volume_row
+} # gate rows
+
+# gate-slot: topology_key_row 30
+gate_rows_prod_key_script_row() {
+# tools/sign/check_prod_key.sh, which `make vf2/k1/rpi5/build-fleet` run on the
+# fleet update key of a release image: a usable key passes; a missing file, a
+# short one and the all-zero key are each refused. The row is wired to nothing
+# else, so it fails when the script stops telling them apart.
+prod_key_script_row() {
+    printf "  %-26s" "ota key: check_prod_key.sh..."
+    local d why="" f; d="$(mktemp -d)"
+    python3 -c "import os,sys; open(sys.argv[1],'wb').write(os.urandom(32)); open(sys.argv[2],'wb').write(bytes(32)); open(sys.argv[3],'wb').write(b'abc')" "$d/good" "$d/zero" "$d/short"
+    bash "$REPO_ROOT/tools/sign/check_prod_key.sh" "$d/good" >/dev/null 2>&1 || why="a usable key was refused"
+    for f in zero short missing; do
+        [ -z "$why" ] || break
+        if bash "$REPO_ROOT/tools/sign/check_prod_key.sh" "$d/$f" >/dev/null 2>&1; then why="the $f key was accepted"; fi
+    done
+    rm -rf "$d"
+    if [ -z "$why" ]; then ok; else bad; echo "      $why"; fi
+}
+ci_row "ota key: check_prod_key.sh" prod_key_script_row
+} # gate rows
+
+# gate-slot: host_cfg_row 630
+gate_rows_process_random_bench_row() {
+process_random_bench_row() {
+    local out
+    printf "  %-26s" "${1}..."
+    if host_cargo out "$REPO_ROOT/tests/host/crypto-tests" test --release --lib -- --ignored --nocapture --exact rng_bench::rng_bench &&
+       printf '%s\n' "$out" | qgrep -qF 'test result: ok. 1 passed;'; then
+        ok; printf '%s\n' "$out" | sed -n '/^bytes\/call /p; /^[ ]*[0-9][0-9]* |/p'
+    else
+        bad; printf '%s\n' "$out" | tail -6
+    fi
+}
+host_job process_random_bench_row "bench: process random slot and rekey"
+} # gate rows
+
+# gate-slot: host_cfg_row 680
+gate_rows_crypto_jitter_credit_canary() {
+host_job mutant_row "crypto: jitter credit canary" jitter-no-credit
+} # gate rows
+
+# gate-slot: host_cfg_row 870
+gate_rows_seclog_dropped_record_canary() {
+host_job host_canary_row "seclog: dropped record canary" seclog-tests canary-no-gap-check a_dropped_record_is_an_undeclared_gap
+host_job host_canary_row "seclog: rewritten record canary" seclog-tests canary-no-chain-check a_rewritten_record_breaks_the_next_seal
+host_job host_canary_row "seclog: tpm latch canary" seclog-tests canary-hw-latch pass_a_transient_tpm_refusal_is_retried_and_a_persistent_one_goes_advisory
+host_job host_canary_row "seclog: sink claim canary" seclog-tests canary-sink-claim-unmarked pass_a_sink_loss_says_whether_the_sink_was_running
+host_job host_canary_row "seclog: tpm readback canary" seclog-tests canary-extend-readback pass_an_extend_the_tpm_took_with_its_answer_lost_is_not_taken_again
+host_job host_canary_row "seclog: reordered pair canary" seclog-tests canary-no-order-check a_reordered_pair_is_reported
+host_job host_canary_row "seclog: forged head canary" seclog-tests canary-no-anchor-check a_forged_head_breaks_the_link_to_the_next_boot
+host_job host_canary_row "seclog: live anchor canary" seclog-tests canary-no-external-check tool_a_forgery_consistent_with_itself_is_refuted_by_the_live_tpm
+host_job host_canary_row "seclog: unverified receipt canary" seclog-tests canary-receipts-all-chained tool_marks_missing_receipt_unverified
+host_job host_canary_row "seclog: boot digest canary" seclog-tests canary-no-boot-digest-check edited_digest_is_evidence
+# The format's versions (seclog-tests compat.rs): a later minor's class, kind
+# and trailing bytes fold and its seal verifies, a trust claim the verifier
+# does not know is refused, a line of another major is refused by name.
+host_job host_canary_row "seclog: later minor canary" seclog-tests canary-unknown-refused compat_a_later_minor_folds_what_it_adds_and_its_seal_verifies
+host_job host_canary_row "seclog: unknown trust canary" seclog-tests canary-trust-claim-skipped compat_a_trust_claim_this_verifier_does_not_know_is_refused
+host_job host_canary_row "seclog: later major canary" seclog-tests canary-any-major compat_a_line_of_a_later_major_is_refused_by_name
+host_job host_canary_row "seclog: class 31 canary" seclog-tests canary-classes-known-only compat_class_31_round_trips
+host_job host_canary_row "seclog: reserved classes canary" seclog-tests canary-classes-known-only compat_reserved_classes_are_opaque
+host_job host_canary_row "seclog: backend 3 canary" seclog-tests canary-backend-3-unnamed compat_backend_3_is_named
+} # gate rows
+
+# gate-slot: pid_max_dt_row 510
+gate_rows_crypto_key_erasure_canary() {
+# The fast-key-erasure generator behind every random draw: a draw must erase the key it came from and wipe its subkey.
+host_job host_canary_row "crypto: key erasure canary" crypto-tests canary-key-kept draw_erases_its_source_key
+host_job host_canary_row "crypto: subkey wipe canary" crypto-tests canary-subkey-kept a_dropped_subkey_is_wiped
+} # gate rows
+
+# gate-slot: opt_s_canary_row 10
+gate_rows_opt_s_canary_row() {
+opt_s_canary_row() { at_opt_level s host_canary_row "$@"; }
+opt_s_group_row() { at_opt_level s host_group_row "$@"; }
+opt_2_group_row() { at_opt_level 2 host_group_row "$@"; }
+host_job opt_s_canary_row "crypto: block state wipe canary" crypto-tests canary-block-state-kept,canary-no-stack-scrub block_leaves_keyless_stack --test=crng_stack
+host_job opt_s_group_row "crypto: generator stack at opt s" crypto-tests _stack
+host_job opt_2_group_row "crypto: generator stack at opt 2" crypto-tests _stack
+host_job host_canary_row "crypto: generator scrub canary" crypto-tests canary-no-stack-scrub stack_scrub_clears_call_residue --test=crng_stack
+host_job host_canary_row "crypto: rsig kind canary" crypto-tests rsig-canary-kind-ignored a_signature_is_good_for_its_own_payload_kind_only
+# The update key set (Kconfig KEY_ROTATION; crypto-tests keyset_tests, ota-tests
+# trust_tests): a revoked key and a key below the epoch floor verify nothing, a record
+# is the next in sequence and signed by a verifying key, the set is never left empty, and
+# the volume's raise-only floor holds when the chain is cut. Each canary skips one rule
+# and the named test, alone, goes red. The on build's tests (feature key-rotation) pass
+# alone, the off build's run in the suite (the key is the embedded one whatever the
+# volume holds), each with a canary of its own.
+host_job host_canary_row "keyset: revoked canary" crypto-tests keyset-canary-revoked-accepted a_revoked_key_verifies_no_more_and_cannot_be_added_back
+host_job host_canary_row "keyset: epoch canary" crypto-tests keyset-canary-epoch-ignored a_rotation_adds_the_new_key_and_retires_the_old
+host_job host_canary_row "keyset: sequence canary" crypto-tests keyset-canary-seq-ignored a_record_is_the_next_in_sequence_and_signed_by_a_verifying_key
+host_job host_canary_row "keyset: record signature canary" crypto-tests keyset-canary-record-signature a_replay_stops_at_the_first_bad_record_and_says_where_and_why
+host_job host_canary_row "keyset: root-only canary" crypto-tests keyset-canary-root-only a_verifying_key_cannot_sign_a_record
+host_job host_canary_row "keyset: last key canary" crypto-tests keyset-canary-last-key a_record_can_never_leave_no_verifying_key
+host_job host_canary_row "keyset: cut chain canary" crypto-tests keyset-canary-bootmeta-floor a_cut_chain_keeps_the_floor_the_volume_remembers
+} # gate rows
+
+# gate-slot: opt_s_canary_row 40
+gate_rows_keyset_rotate_order_canary() {
+host_job host_canary_row "keyset: rotate order canary" crypto-tests keyset-canary-rotate-order a_rotation_can_re_add_a_key_its_floor_drops_the_tombstone_of
+host_job host_canary_row "keyset: spliced record canary" crypto-tests keyset-canary-prev-ignored a_record_spliced_from_another_chain_is_refused
+host_job host_canary_row "keyset: reordered chain canary" crypto-tests keyset-canary-prev-ignored a_reordered_chain_is_refused
+} # gate rows
+
+# gate-slot: opt_s_canary_row 60
+gate_rows_keyset_key_role_canary() {
+host_job host_canary_row "keyset: key role canary" crypto-tests keyset-canary-role-ignored each_role_verifies_its_own
+# The genesis value binds the module key; a record of another layout is refused (crypto-tests keyset_tests).
+host_job host_canary_row "keyset: genesis module canary" crypto-tests keyset-canary-genesis-module genesis_binds_the_module_key
+host_job host_canary_row "keyset: record format canary" crypto-tests keyset-canary-format-ignored unknown_record_format_refused
+host_job host_canary_row "keyset: genesis held key canary" crypto-tests keyset-canary-genesis-raw genesis_uses_held_module_key
+} # gate rows
+
+# gate-slot: opt_s_canary_row 80
+gate_rows_keyset_record_tool_layout() {
+# The record tool writes the layout the device reads, the hash link included (it checks the fixture crypto-tests reads).
+if ci_row_begin "keyset: record tool layout"; then
+printf "  %-26s" "keyset: record tool layout..."
+if kt_out="$(python3 "${REPO_ROOT}/tools/sign/keyset_record.py" --self-test 2>&1)"; then ok
+else bad; printf '%s\n' "$kt_out" | sed 's/^/      /'; fi
+fi; ci_row_end
+} # gate rows
+
+# gate-slot: opt_s_canary_row 420
+gate_rows_fuzz_seclog_replay_chain_canary() {
+host_job host_canary_row "fuzz: seclog replay chain canary" seclog-tests canary-no-chain-check \
+    the_seeds_keep_the_verdicts_of_what_they_are
+host_job host_canary_row "fuzz: seclog replay anchor canary" seclog-tests canary-no-external-check \
+    the_seeds_keep_the_verdicts_of_what_they_are
+} # gate rows
+
+# gate-slot: lazy_host_row 160
+gate_rows_logind_credential_kept_canary() {
+# logind: the credential is not overwritten after the kernel judged it; a grant the shell did
+# not spend stays armed.
+host_job host_canary_row "logind: credential kept canary" logind-tests logind-keep-credential-canary \
+    the_credential_is_overwritten_whatever_the_verdict
+host_job host_canary_row "logind: grant kept canary" logind-tests logind-keep-grant-canary \
+    a_shell_that_does_not_start_leaves_no_grant_armed
+} # gate rows
+
+# gate-slot: aead_link_enforced 10
+gate_rows_aead_link_enforced() {
+test_host_features "aead-link(enforced)" \
+    "${REPO_ROOT}/tests/host/aead-link-tests" "enforced"
+} # gate rows
+
+# gate-slot: irq_handlers_on_their_own_stack 30
+gate_rows_entropy_policy_row() {
+    entropy_policy_row() { # <label> <closed|general|seeded>
+        local mode="$2" posture=HARDENED closed=y rng=no log="$CI_LOG_DIR/entropy-policy-$2.log"
+        local ENTSEED_RV_KERNEL="$CI_LOG_DIR/entropy-policy-$2.kernel"
+        local disk="$CI_LOG_DIR/entropy-policy-$2.img" src="$AZOS_OUT/build/disk.img"
+        local flags="qemu,net,CONFIG_ENTROPY_DT_SEED_OFF=y,CONFIG_ENTROPY_CPU_SOURCE_OFF=y"
+        flags="$flags,CONFIG_ENTROPY_JITTER_SOURCE_OFF=y,CONFIG_ENTROPY_SEED_SOURCE_OFF=y"
+        if [ "$mode" = general ]; then posture=GENERAL; closed=n; fi
+        [ "$mode" = seeded ] && rng=yes
+        flags="$flags,CONFIG_ENTROPY_UNSEEDED_FAIL_CLOSED=$closed"
+        printf "  %-26s" "${1}..."
+        mkdir -p "$CI_LOG_DIR"
+        kbuild "$flags,CONFIG_SECURITY_$posture=y,CONFIG_ENTROPY_UNSEEDED_WAIT_MS=50" &&
+            cp "$KERNEL" "$ENTSEED_RV_KERNEL" && make_disk "$src" && cp "$src" "$disk" ||
+            { bad; echo "      could not prepare $mode image"; return; }
+        par_ready
+        entseed_boot riscv64 "$disk" "$log" "$rng" 'Starting scheduler on boot CPU' 240 net
+        entseed_log_sane "$log" "$mode" || return
+        grep -aqF 'Starting scheduler on boot CPU' "$log" || { bad; echo "      boot incomplete: $log"; return; }
+        local serial record
+        serial="$(sed -n 's/.*flight recorder resuming at serial \([0-9][0-9]*\).*/\1/p' "$log" | head -1)"
+        [ -n "$serial" ] && record="$(printf '::LOG/LOG%05d.BIN' "$serial")" &&
+            mcopy -o -i "$disk" "$record" "$disk.rec" ||
+            { bad; echo "      could not read this boot's flight recorder: $disk"; return; }
+        if ! python3 - "$disk.rec" "$mode" <<'PYREC'
+import struct, sys
+from pathlib import Path
+data = Path(sys.argv[1]).read_bytes()
+expected = {"closed": [1], "general": [0], "seeded": []}[sys.argv[2]]
+decisions = [struct.unpack_from("<I", data, i + 16)[0] for i in range(16, len(data) - 31, 32)
+             if data[i + 8] == 3 and data[i + 12:i + 14] == bytes((0x14, 2))]
+sys.exit(0 if data.startswith(b"RBL1") and decisions == expected else 1)
+PYREC
+        then bad; echo "      incorrect degraded decision in $record: $disk.rec"; return; fi
+        if [ "$mode" = seeded ]; then
+            grep -aqF '[SEC] Stack canary drawn from the entropy pool' "$log" &&
+                ! grep -aqF '[ENTROPY] DEGRADED' "$log" || { bad; echo "      seeded decision: $log"; return; }
+        else
+            grep -aqF '[ENTROPY] unseeded boot recorded durably' "$log" &&
+                grep -aqF '[SEC] Stack canary drawn from the UNSEEDED pool' "$log" ||
+                { bad; echo "      missing degraded record or weak canary: $log"; return; }
+        fi
+        if [ "$mode" = closed ]; then
+            local elapsed
+            elapsed="$(sed -n 's/.*DEGRADED: pool unseeded after \([0-9]*\) ms; network services off.*/\1/p' "$log")"
+            [ "${elapsed:-0}" -ge 50 ] && [ "$elapsed" -lt 1500 ] && grep -aqF '[NET] off: entropy pool unseeded' "$log" &&
+                ! grep -aqE '\[NET\] Stack ready|Created net-poll task|Auto-recv task created' "$log" ||
+                { bad; echo "      deadline or network suppression: $log"; return; }
+        else
+            grep -aqF '[NET] Stack ready' "$log" && grep -aqF 'Created net-poll task' "$log" ||
+                { bad; echo "      missing NIC or poller: $log"; return; }
+        fi
+        ok; rm -f "$disk" "$disk.rec" "$ENTSEED_RV_KERNEL" "$log"
+    }
+} # gate rows
+
+# gate-slot: irq_handlers_on_their_own_stack 50
+gate_rows_riscv64_entropy_deadline_disables_networking() {
+    par "riscv64: entropy deadline disables networking" entropy_policy_row "riscv64: entropy deadline disables networking" closed
+    par "riscv64: General allows unseeded networking" entropy_policy_row "riscv64: General allows unseeded networking" general
+    par "riscv64: seeded boot allows networking" entropy_policy_row "riscv64: seeded boot allows networking" seeded
+} # gate rows
+
+# gate-slot: login_row 10
+gate_rows_login_row() {
+    login_row() { # login_row <label> <rv|arm> <serial|vkbd> <PASS|FAIL>
+        local label="$1" isa="$2" via="$3" expect="$4" pass="correct horse"
+        printf "  %-26s" "${label}..."
+        local slug log fifo img kimg cfg work sock="" seed pub tisa verdict="" t0 pid
+        slug="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-' | sed 's/--*/-/g; s/^-//; s/-$//')"
+        log="$CI_LOG_DIR/login-${slug}.log"; fifo="$CI_LOG_DIR/login-${slug}.fifo"
+        img="$CI_LOG_DIR/login-${slug}.img"; kimg="$CI_LOG_DIR/login-${slug}-kernel"; work="$CI_LOG_DIR/login-${slug}.d"
+        rm -rf "${work:?}"; mkdir -p "$CI_LOG_DIR" "$work"; rm -f "$log" "$fifo" "$img" "$kimg"
+        cfg="$(login_cfg "$isa")" || { bad; echo "      could not make a config with CONSOLE_LOGIN on"; return; }
+        if [ "$isa" = rv ]; then
+            tisa=riscv64
+            KCONFIG_CONFIG="$cfg" kbuild "qemu" || { bad; echo "      riscv64 kernel (console login) did not build"; return; }
+            cp "$KERNEL" "$kimg"
+            if [ ! -f "$AZOS_OUT/build/disk-sh.img.pristine" ]; then
+                rm -f $AZOS_OUT/build/disk-drvbase.img "$AZOS_OUT/build/disk-sh.img"; make_disk "$AZOS_OUT/build/disk-sh.img"
+            fi
+            cp "$AZOS_OUT/build/disk-sh.img.pristine" "$img"
+        else
+            tisa=aarch64
+            AARCH64_CONFIG="$cfg" a64_kbuild "qemu" || { bad; echo "      aarch64 kernel (console login) did not build"; return; }
+            cp "$A64_IMG" "$kimg"
+            if [ ! -f "$AZOS_OUT/build/disk-aarch64-sh.img.pristine" ]; then
+                rm -f $AZOS_OUT/build/disk-aarch64-drvbase.img "$AZOS_OUT/build/disk-aarch64-sh.img"; make_disk "$AZOS_OUT/build/disk-aarch64-sh.img"
+            fi
+            cp "$AZOS_OUT/build/disk-aarch64-sh.img.pristine" "$img"
+        fi
+        # The board seed of this copy (a link-key record in tail sector 0),
+        # the topology that enrols alice for it.
+        dd if=/dev/urandom of="$work/seed" bs=32 count=1 2>/dev/null \
+            && python3 tools/sign/companion_pin_provision.py "$img" "$work/seed" \
+            || { bad; echo "      could not write a board seed into the volume"; return; }
+        seed="$(od -An -tx1 "$work/seed" | tr -d ' \n')"
+        pub="$(login_enroll --seed "$seed" --user alice --owner 1 --passphrase "$pass")" \
+            || { bad; echo "      login_enroll failed"; return; }
+        par_shared "make topo-volume" || return 1
+        if ! make topo-volume TOPO_IMAGE="$img" TOPO_ISA="$tisa" TOPO_KCONFIG_RISCV64="$cfg" TOPO_KCONFIG_AARCH64="$cfg" \
+                >"$work/topo.log" 2>&1; then
+            bad; echo "      make topo-volume failed; log kept: $work/topo.log"; return
+        fi
+        if ! mcopy -n -i "$img" ::CAPS.TOM "$work/CAPS.TOM" \
+           || ! printf '\n[login.alice]\nssh_key = ["%s"]\n' "$pub" >>"$work/CAPS.TOM" \
+           || ! python3 tools/sign/gen_config_sig.py "$work/CAPS.TOM" --priv tools/keys/test_priv.bin --out "$work/CAPS.SIG" >/dev/null \
+           || ! mcopy -o -i "$img" "$work/CAPS.TOM" ::CAPS.TOM || ! mcopy -o -i "$img" "$work/CAPS.SIG" ::CAPS.SIG; then
+            bad; echo "      could not enrol alice in the volume's signed topology"; return
+        fi
+        if [ "$expect" = FAIL ]; then pass="not the passphrase"; fi
+        if ! mkfifo "$fifo"; then bad; echo "      mkfifo failed: $fifo"; return; fi
+        local vkbd=()
+        if [ "$via" = vkbd ]; then
+            sock="$CI_LOG_DIR/login-${slug}.mon"; rm -f "$sock"
+            vkbd=(-device virtio-keyboard-device -chardev "socket,id=mon0,path=$sock,server=on,wait=off" -mon chardev=mon0,mode=readline)
+        fi
+        par_ready
+        while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+        if [ "$isa" = rv ]; then
+            "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -global virtio-mmio.force-legacy=false \
+                -drive file="$img",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 -device virtio-rng-device \
+                ${vkbd[@]+"${vkbd[@]}"} <"$fifo" >"$log" 2>&1 &
+        else
+            "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kimg" \
+                -global virtio-mmio.force-legacy=false -drive file="$img",if=none,format=raw,id=hd0 \
+                -device virtio-blk-device,drive=hd0 -device virtio-rng-device ${vkbd[@]+"${vkbd[@]}"} <"$fifo" >"$log" 2>&1 &
+        fi
+        pid=$!
+        exec 8>"$fifo"
+        t0=$(date +%s)
+        lg_alive() {
+            kill -0 "$pid" 2>/dev/null || { verdict=exited; return 1; }
+            if grep -aqiE "panic|\[FATAL\]|AARCH64-TRAP\] unhandled" "$log" 2>/dev/null; then verdict=crash; return 1; fi
+            [ $(( $(date +%s) - t0 )) -lt 240 ] || { verdict=timeout; return 1; }
+        }
+        lg_count() { grep -aoE -- "$1" "$log" 2>/dev/null | wc -l | tr -d ' '; }
+        lg_wait() { # lg_wait <ERE> [n]: until the log holds it n times (default 1)
+            while lg_alive && [ "$(lg_count "$1")" -lt "${2:-1}" ]; do sleep 0.5; done
+            [ -z "$verdict" ]
+        }
+        lg_sak() { # the secure-attention key
+            if [ "$via" = vkbd ]; then python3 tools/gate/qemu_sendkeys.py --raw "$sock" ctrl-alt-delete
+            else printf '\035' >&8; fi
+        }
+        lg_type() { # a line, then Enter
+            if [ "$via" = vkbd ]; then python3 tools/gate/qemu_sendkeys.py "$sock" "$1"
+            else local i; for ((i = 0; i < ${#1}; i++)); do printf '%s' "${1:i:1}" >&8; sleep 0.02; done; printf '\r' >&8; fi
+        }
+        # The script. Each step waits for what the one before it should have
+        # made, counted, so an answer from an earlier step is never taken for it.
+        lg_wait '\[logind\] users are enrolled' && lg_wait 'press Ctrl\+Alt\+Del' \
+        && lg_sak && lg_wait 'login: ' 1 && lg_type alice && lg_wait 'passphrase: ' 1 && lg_type "$pass" \
+        && { if [ "$expect" = FAIL ]; then lg_wait 'Login incorrect' 1; else lg_wait 'alice@azos\$ ' 1; fi; } \
+        && { [ "$expect" = FAIL ] || { lg_type exit && lg_wait 'press Ctrl\+Alt\+Del' 2 \
+            && lg_sak && lg_wait 'login: ' 2 && lg_type alice && lg_wait 'passphrase: ' 2 && lg_type "wrong passphrase" \
+            && lg_wait 'Login incorrect' 1 && lg_wait 'login: ' 3 && lg_type alice && lg_wait 'passphrase: ' 3 && lg_type "$pass" \
+            && lg_wait 'alice@azos\$ ' 2 && lg_type 'why list -r login' && lg_wait 'login refuse session=0 method=4 attempt=1 reason=1' 1; }; }
+        sleep 1
+        kill "$pid" 2>/dev/null
+        local k; for k in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+        kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null
+        exec 8>&-
+        rm -f "$fifo" "$img" "$kimg" "$sock"
+        local missing="" m
+        if [ "$expect" = FAIL ]; then
+            # The refusal is there and the shell of the user is not.
+            grep -aqF 'Login incorrect' "$log" || missing="$missing [Login incorrect]"
+            if grep -aqF 'alice@azos$ ' "$log"; then
+                bad; echo "      the canary logged alice in with a wrong passphrase: the row does not discriminate"
+                echo "      log kept: $log"; return
+            fi
+            [ "$verdict" = crash ] && missing="$missing [kernel crash]"
+            if [ -z "$missing" ]; then ok; rm -f "$log"; else bad; echo "      missing:$missing"; echo "      log kept: $log"; fi
+            return
+        fi
+        for m in '[logind] users are enrolled' 'press Ctrl+Alt+Del' 'passphrase: ' 'alice@azos$ ' \
+                 'Login incorrect' 'login admit session=1 method=4 attempt=1 reason=0' \
+                 'login refuse session=0 method=4 attempt=1 reason=1'; do
+            grep -aqF -- "$m" "$log" || missing="$missing [$m]"
+        done
+        # The name is echoed after the prompt. A kernel or service log line can
+        # land in the middle of the echo (`login: ali[VIRTIO-BLK] ...`, then
+        # `ce`; `login: [inputd] focus 0 -> 0 (trusted path)`, the input
+        # server's line for the same chord), so the carriage returns and the
+        # log lines are taken out before the name is looked for.
+        python3 -c 'import re, sys
+t = open(sys.argv[1], "rb").read().decode("latin1")
+t = re.sub(r"\[[A-Za-z][A-Za-z0-9-]*\][^\n]*\n", "", t.replace("\r", ""))
+sys.exit(0 if "login: alice" in t else 1)' "$log" || missing="$missing [login: alice]"
+        # The passphrase is never echoed, never logged.
+        grep -aqF -- "$pass" "$log" && missing="$missing [forbidden: the passphrase is in the console log]"
+        grep -aqE "$RECOVERY_PROMPT_RE" "$log" && missing="$missing [forbidden: the recovery console took the console]"
+        [ "$verdict" = crash ] && missing="$missing [kernel crash]"
+        if [ -z "$missing" ]; then ok; rm -f "$log"; else
+            bad; echo "      missing:$missing (stopped: ${verdict:-script done})"; echo "      log kept: $log"
+        fi
+    }
+} # gate rows
+
+# gate-slot: login_console_serial_login_isa 10
+gate_rows_login_console_serial_login_isa() {
+        par_row login_row "login: console (serial, $login_isa)" "$login_isa" serial PASS
+        par_row login_row "login: console (keyboard chord, $login_isa)" "$login_isa" vkbd PASS
+        par_row login_row "login: wrong passphrase canary ($login_isa)" "$login_isa" serial FAIL
+} # gate rows
+
+# gate-slot: sshd_row 10
+gate_rows_sshd_row() {
+    sshd_row() { # sshd_row <label> <rv|arm> <login|nologin|canary>
+        local label="$1" isa="$2" mode="$3"
+        printf "  %-26s" "${label}..."
+        local slug log img kimg cfg work seed pub tisa pid t0 feats=qemu
+        slug="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-' | sed 's/--*/-/g; s/^-//; s/-$//')"
+        log="$CI_LOG_DIR/sshd-${slug}.log"; img="$CI_LOG_DIR/sshd-${slug}.img"; kimg="$CI_LOG_DIR/sshd-${slug}-kernel"; work="$CI_LOG_DIR/sshd-${slug}.d"
+        rm -rf "${work:?}"; mkdir -p "$CI_LOG_DIR" "$work"; rm -f "$log" "$img" "$kimg"
+        [ "$mode" = canary ] && feats="qemu,azos_topology/sshd-open-canary"
+        if [ "$isa" = rv ]; then
+            tisa=riscv64; cfg="$(sshd_cfg rv)" || { bad; echo "      could not make a config with SSHD on"; return; }
+            KCONFIG_CONFIG="$cfg" kbuild "$feats" || { bad; echo "      riscv64 kernel did not build"; return; }
+            cp "$KERNEL" "$kimg"
+            if [ ! -f "$AZOS_OUT/build/disk-sh.img.pristine" ]; then
+                rm -f $AZOS_OUT/build/disk-drvbase.img "$AZOS_OUT/build/disk-sh.img"; make_disk "$AZOS_OUT/build/disk-sh.img"
+            fi
+            cp "$AZOS_OUT/build/disk-sh.img.pristine" "$img"
+        else
+            tisa=aarch64; cfg="$(sshd_cfg arm)" || { bad; echo "      could not make a config with SSHD on"; return; }
+            AARCH64_CONFIG="$cfg" a64_kbuild "$feats" || { bad; echo "      aarch64 kernel did not build"; return; }
+            cp "$A64_IMG" "$kimg"
+            if [ ! -f "$AZOS_OUT/build/disk-aarch64-sh.img.pristine" ]; then
+                rm -f $AZOS_OUT/build/disk-aarch64-drvbase.img "$AZOS_OUT/build/disk-aarch64-sh.img"; make_disk "$AZOS_OUT/build/disk-aarch64-sh.img"
+            fi
+            cp "$AZOS_OUT/build/disk-aarch64-sh.img.pristine" "$img"
+        fi
+        dd if=/dev/urandom of="$work/seed" bs=32 count=1 2>/dev/null \
+            && python3 tools/sign/companion_pin_provision.py "$img" "$work/seed" \
+            || { bad; echo "      could not write a board seed into the volume"; return; }
+        seed="$(od -An -tx1 "$work/seed" | tr -d ' \n')"
+        pub="$(login_enroll --seed "$seed" --user alice --owner 1 --passphrase "test passphrase")" \
+            || { bad; echo "      login_enroll failed"; return; }
+        par_shared "make topo-volume" || return 1
+        if ! make topo-volume TOPO_IMAGE="$img" TOPO_ISA="$tisa" TOPO_KCONFIG_RISCV64="$cfg" TOPO_KCONFIG_AARCH64="$cfg" \
+                >"$work/topo.log" 2>&1; then
+            bad; echo "      make topo-volume failed; log kept: $work/topo.log"; return
+        fi
+        if ! mcopy -n -i "$img" ::CAPS.TOM "$work/CAPS.TOM"; then
+            bad; echo "      could not read the volume's topology"; return
+        fi
+        if [ "$mode" = login ] && ! printf '\n[login.alice]\nssh_key = ["%s"]\n' "$pub" >>"$work/CAPS.TOM"; then
+            bad; echo "      could not enrol alice"; return
+        fi
+        if ! python3 tools/sign/gen_config_sig.py "$work/CAPS.TOM" --priv tools/keys/test_priv.bin --out "$work/CAPS.SIG" >/dev/null \
+           || ! mcopy -o -i "$img" "$work/CAPS.TOM" ::CAPS.TOM || ! mcopy -o -i "$img" "$work/CAPS.SIG" ::CAPS.SIG; then
+            bad; echo "      could not sign the volume's topology"; return
+        fi
+        par_ready
+        while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+        if [ "$isa" = rv ]; then
+            "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -global virtio-mmio.force-legacy=false \
+                -drive file="$img",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 -device virtio-rng-device </dev/null >"$log" 2>&1 &
+        else
+            "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kimg" \
+                -global virtio-mmio.force-legacy=false -drive file="$img",if=none,format=raw,id=hd0 \
+                -device virtio-blk-device,drive=hd0 -device virtio-rng-device </dev/null >"$log" 2>&1 &
+        fi
+        pid=$!; t0=$(date +%s)
+        while kill -0 "$pid" 2>/dev/null && [ $(( $(date +%s) - t0 )) -lt 150 ]; do
+            grep -aqE "\[sshd\] listening on port|\[sshd\] no \[login.NAME\] row|neverallow rule [0-9]+ \(ssh-row-needs-login\)" "$log" 2>/dev/null && { sleep 3; break; }
+            sleep 0.5
+        done
+        kill "$pid" 2>/dev/null; sleep 1; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+        rm -f "$img" "$kimg"
+        local listening=0 refused=0 sshd_ran=0
+        grep -aq "\[sshd\] no \[login.NAME\] row" "$log" && sshd_ran=1
+        grep -aq "\[sshd\] listening on port 22, 1 authorized key(s)" "$log" && listening=1
+        grep -aq "neverallow rule [0-9]* (ssh-row-needs-login)" "$log" && refused=1
+        case "$mode" in
+            login)   [ "$listening" = 1 ] && [ "$refused" = 0 ] && { ok; rm -f "$log"; return; }
+                     bad; echo "      listening=$listening refused=$refused; log kept: $log" ;;
+            nologin) [ "$listening" = 0 ] && [ "$refused" = 1 ] && { ok; rm -f "$log"; return; }
+                     bad; echo "      listening=$listening refused=$refused; log kept: $log" ;;
+            canary)  [ "$listening" = 0 ] && [ "$refused" = 0 ] && [ "$sshd_ran" = 1 ] && { ok; echo "      canary caught: the admission did not refuse the open row"; rm -f "$log"; return; }
+                     bad; echo "      listening=$listening refused=$refused sshd_ran=$sshd_ran; log kept: $log" ;;
+        esac
+    }
+} # gate rows
+
+# gate-slot: sshd_listens_with_a_login_sshd_isa 10
+gate_rows_sshd_listens_with_a_login_sshd_isa() {
+        par_row sshd_row "sshd: listens with a login ($sshd_isa)" "$sshd_isa" login
+        par_row sshd_row "sshd: row without login refused ($sshd_isa)" "$sshd_isa" nologin
+        par_row sshd_row "sshd: open row canary ($sshd_isa)" "$sshd_isa" canary
+} # gate rows
+

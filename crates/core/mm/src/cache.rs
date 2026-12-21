@@ -11,6 +11,7 @@ use azos_arch::PAGE_SIZE;
 use azos_arch_api::tlb_gen::{SpaceTable, SPACE_SLOTS};
 use azos_sync::SpinLock;
 use crate::addr::{phys_to_virt, virt_to_phys, PhysAddr};
+use crate::boot_cache::BootCaches;
 use crate::{kheap, pmm};
 
 /// Kconfig `MM_PRELOAD_CACHES`, or a `ktest` kernel. Canary `kmem-preload-canary`: never.
@@ -147,7 +148,7 @@ impl<T> Cache<T> {
             }
             if release {
                 self.blocks.fetch_sub(1, Ordering::Relaxed);
-                let _ = pmm::free_run(PhysAddr::new(virt_to_phys(b as usize)), Self::PAGES);
+                pmm::free_run(PhysAddr::new(virt_to_phys(b as usize)), Self::PAGES);
                 kheap::give(Self::PAGES);
             }
         }
@@ -201,3 +202,21 @@ pub fn init_spaces() {
 }
 
 pub fn spaces_sealed() -> bool { SPACE_CACHE.is_sealed() }
+
+pub enum Failed {
+    Provision(&'static str),
+    Preload,
+}
+
+/// After `kheap::init`, before the first user switch.
+pub fn run_boot_caches<C: BootCaches>() -> Result<(), Failed> {
+    init_spaces();
+    C::provision().map_err(Failed::Provision)?;
+    if PRELOAD && !C::preload() {
+        return Err(Failed::Preload);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "ktest")]
+pub fn boot_caches_sealed<C: BootCaches>() -> bool { spaces_sealed() && C::sealed() }

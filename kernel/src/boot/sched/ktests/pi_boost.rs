@@ -144,9 +144,9 @@ fn mm_waiter(_: usize) {
     nap_until(&MM_FINISH);
 }
 
-// A waiter that only yields lets its fair holder run only once the band's budget is spent: half of it is the bound.
+// The band is never throttled, so a waiter that only yields starves its fair holder for good: only the lock's own boost lets it run.
 fn mm_bound_ms() -> u64 {
-    azos_limits::RT_BAND_WINDOW_MS as u64 * azos_limits::RT_BAND_CAP_PCT as u64 / 200
+    500
 }
 
 // The holder is fair and the waiter RT on one CPU.

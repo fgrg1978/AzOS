@@ -91,6 +91,8 @@ pub struct World {
     pub gate: Vec<(u32, bool, u32)>,
     pub lease_calls: Vec<&'static str>,
     pub lease_open_calls: u32,
+    /// The kernel's answer to an open its gate admitted, as when the device refuses it.
+    pub lease_fail: Option<u32>,
     pub lease_status: Status,
     pub lease_active: bool,
 }
@@ -221,6 +223,9 @@ impl Env for Fake {
         w.gate.push((subject.unwrap_or(SERVER_TID), admitted, reason));
         if !admitted {
             return Err(outcome::REFUSED);
+        }
+        if let Some(c) = w.lease_fail {
+            return Err(c);
         }
         let geo = params.check()?;
         w.lease_active = true;

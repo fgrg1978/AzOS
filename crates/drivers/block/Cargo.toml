@@ -55,7 +55,7 @@ nvme-prp-canary = ["nvme", "azos_nvme/canary-prp"]
 
 # Kconfig DRV_AHCI: the native AHCI SATA host (ahci.rs). The PCI half (BAR 5,
 # the MSI message) is the kernel's; this crate gets the mapped ABAR.
-ahci = ["dep:azos_dma", "dep:azos_mm", "dep:azos_arch"]
+ahci = ["azos_drv_virtio/pci", "dep:azos_pci", "dep:azos_dma", "dep:azos_mm", "dep:azos_arch"]
 
 # Host-test canaries of ahci.rs (`tests/host/drivers-tests`), never enabled in a
 # kernel build: each puts back the behaviour one audit finding removed, and
@@ -81,6 +81,17 @@ ahci-no-sync-canary = []
 # The boundary checks of the driver (a PRD length, FUA outside a write, a tag
 # or an offset past the slots, a capacity past 2^48 sectors) are off.
 ahci-no-guards-canary = []
+# The HBA is told physical addresses, not the bus addresses its DMA domain returned.
+ahci-raw-addr-canary = []
+# The domain is enabled only once every slot page is mapped, after the FIS receive and IDENTIFY.
+ahci-late-enable-canary = []
+# A run is given back to the page allocator without being unmapped first.
+ahci-free-mapped-canary = []
+# A bus address past the HBA's limit (4 GiB without `CAP.S64A`) is kept.
+ahci-bus-limit-canary = []
+# Host-test canary of dma_pages.rs (`tests/host/drivers-tests`): the frame
+# allocator is counted in 4 KiB pages instead of the kernel granule.
+dma-pages-4k-unit-canary = []
 
 [dependencies]
 azos_arch_api = { workspace = true }

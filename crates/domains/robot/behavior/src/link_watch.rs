@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Companion link as the ring-3 engine reports it (`PKT_LINK_STATE`), and the
-//! flight handoff a lost link asks of a drone. Atomics and this crate only,
-//! so the host suite can compile the file on its own.
+//! Companion link as the ring-3 engine reports it (`PKT_LINK_STATE`), and the flight handoff a lost link asks of a drone.
+//! Atomics and this crate only, so the host suite can compile the file on its own.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::containment::{LINK_LOST, LINK_UP, LINK_VERDICT_LOST};
 
-/// Why containment is being armed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Loss {
     /// The engine reported the session ended.
@@ -21,18 +19,14 @@ pub enum Loss {
     Malformed,
 }
 
-/// What a report did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Report {
-    /// Containment is to be armed.
     pub loss: Option<Loss>,
-    /// A session is back after one that ended or went silent (not after a
-    /// missing verdict, whose session never ended).
+    /// A session is back after one that ended or went silent. Not after a missing verdict, whose session never ended.
     pub reconnected: bool,
 }
 
-/// When the last sign of a session arrived (clock ticks), 0 while none stands,
-/// and whether a session's end is still unanswered by a new one.
+/// Last sign of a session, in clock ticks (0 while none stands), and whether its end is still unanswered.
 pub struct LinkWatch {
     beat: AtomicU64,
     down: AtomicBool,
@@ -43,9 +37,7 @@ impl LinkWatch {
         Self { beat: AtomicU64::new(0), down: AtomicBool::new(false) }
     }
 
-    /// A `PKT_LINK_STATE` payload at `now`. A loss report arms once per
-    /// reported session; a report the kernel cannot read (none, or an unknown
-    /// state) arms too.
+    /// A loss arms once per reported session. An empty payload, or an unknown state, arms too.
     pub fn report(&self, payload: &[u8], now: u64) -> Report {
         let mut reconnected = false;
         let loss = match payload.first() {
@@ -65,8 +57,7 @@ impl LinkWatch {
         Report { loss, reconnected }
     }
 
-    /// A companion command reached the kernel: a session stands. An engine
-    /// that drives from commands but never reports is watched all the same.
+    /// A companion command reached the kernel, so a session stands. An engine that never reports is watched all the same.
     pub fn heard(&self, now: u64) {
         self.beat.store(now.max(1), Ordering::Release);
     }
@@ -98,8 +89,7 @@ impl LinkWatch {
 
 pub static LINK: LinkWatch = LinkWatch::new();
 
-/// When a drone's flight failsafe was asked to take over (clock ticks), 0 for
-/// no request.
+/// When a drone's flight failsafe was asked to take over, in clock ticks. 0 is no request.
 static FLIGHT_HANDOFF: AtomicU64 = AtomicU64::new(0);
 
 /// Ask the flight failsafe to take over; the first request keeps its time.
@@ -107,7 +97,6 @@ pub fn flight_handoff_request(now: u64) {
     let _ = FLIGHT_HANDOFF.compare_exchange(0, now.max(1), Ordering::AcqRel, Ordering::Acquire);
 }
 
-/// When the handoff was requested, if it stands.
 pub fn flight_handoff_since() -> Option<u64> {
     match FLIGHT_HANDOFF.load(Ordering::Acquire) {
         0 => None,

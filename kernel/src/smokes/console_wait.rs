@@ -1,18 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A task-context kernel line is never dropped behind a console owner (XC).
-//!
-//! The runner holds the console as a ring-3 writer does between two of its
-//! lines (`uart::console_hold`) and fills the deferred buffer until less
-//! than `LINE_RESERVE` is free. A probe task (not RT, no lock held) then
-//! prints one line. Before XC it appended into the full buffer and the line
-//! was dropped (`[CONSOLE] dropped ...`): on x86_64 that took the ktest-late
-//! runner's own `ok N` lines behind the RT console probe, 1 boot in 3. Now
-//! the probe waits for the console's line lock and its line goes out after
-//! the hold. The verdict is the probe's own wait (`uart::console_watch`).
-//!
-//! Runtime canary: `canary=console-drop` takes the wait away from the probe
-//! (only it): its line is dropped and the test says `not ok`.
+//! A non-RT probe with no lock held waits out a full deferred buffer; the verdict is its own `uart::console_watch`.
+//! Runtime canary: `canary=console-drop` takes the wait away from the probe (only it): its line is dropped and the test says `not ok`.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -53,8 +42,7 @@ azos_ktest::ktest_late! {
             }
             azos_sched::task_create_affinity("console-wait-probe", console_wait_probe, 0,
                                              azos_sched::DEFAULT_PRIORITY, -1);
-            // The probe either waits for this hold (the fix) or returns
-            // after dropping its line (the canary).
+            // The probe either waits for this hold or returns after dropping its line (the canary).
             crate::ktest::wait("the probe neither waited for the console nor returned", || {
                 DONE.load(Ordering::Acquire) || azos_console::uart::console_watched_waited()
             })
@@ -63,9 +51,7 @@ azos_ktest::ktest_late! {
         crate::ktest::wait("the probe did not finish after the hold", || DONE.load(Ordering::Acquire))?;
         let waited = azos_console::uart::console_watched_waited();
         azos_console::uart::console_watch(0);
-        // Diagnostic only: lines of contexts that may not wait (interrupt
-        // handlers, RT tasks) can drop during the hold; the probe's cannot
-        // once it waited (it writes as the line lock's holder).
+        // Interrupt handlers and RT tasks may drop during the hold; the probe, once it waited, writes as the line lock's holder.
         let others = azos_console::uart::console_defer_stats().1.wrapping_sub(dropped0);
         if others != 0 {
             azos_records::kprintln!("# console: {} lines of other contexts dropped during the hold", others);

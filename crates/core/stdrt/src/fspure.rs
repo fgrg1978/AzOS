@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The parts of `std::fs` that are arithmetic on bytes: making a path absolute,
-//! the open flags of `OpenOptions`, and the stat record. No call, no allocation,
-//! so `tests/host/stdrt-tests` builds this file on the host.
+//! Path, open-flag, and stat arithmetic on bytes. No call and no allocation, so host tests can build this file.
 
 
-/// Bytes the kernel reads for a path, its NUL included.
+/// Bytes the kernel reads for a path, NUL included.
 pub const PATH_MAX: usize = azos_abi::syscall_nr::PATH_MAX_BYTES;
 
 /// An absolute path, lexically normal, NUL-terminated.
@@ -23,34 +21,29 @@ impl AbsPath {
         AbsPath { buf, len: 1 }
     };
 
-    /// The path without its NUL.
+    /// Path bytes, NUL excluded.
     pub fn bytes(&self) -> &[u8] {
         &self.buf[..self.len]
     }
 
-    /// The path with its NUL.
+    /// Path bytes, NUL included.
     pub fn with_nul(&self) -> &[u8] {
         &self.buf[..self.len + 1]
     }
 }
 
-/// Why a path could not be made absolute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathError {
-    /// The empty path names nothing.
+    /// An empty path names nothing.
     Empty,
-    /// A byte is NUL: the kernel would read the name up to it.
+    /// A NUL byte. The kernel would stop the name there.
     Nul,
-    /// The result, with its NUL, does not fit [`PATH_MAX`].
+    /// Result plus NUL does not fit [`PATH_MAX`].
     TooLong,
 }
 
-/// `path` made absolute against `base` (an absolute path) and lexically normal:
-/// no `.` or doubled `/`, and `..` removes a component and stops at the root.
-///
-/// `..` is resolved lexically because the volumes have no symbolic links; it
-/// can never climb above `/`, so a path cannot name something outside the root
-/// it is opened beneath.
+/// `path` absolute against `base`, lexically normal: no `.` or doubled `/`, and `..` pops a component, stopping at the root.
+/// `..` is lexical because the volumes have no symbolic links. It cannot climb above `/`, so a path cannot name something outside the root it is opened under.
 pub fn normalize(base: &[u8], path: &[u8]) -> Result<AbsPath, PathError> {
     if path.is_empty() {
         return Err(PathError::Empty);
@@ -91,7 +84,7 @@ pub fn normalize(base: &[u8], path: &[u8]) -> Result<AbsPath, PathError> {
     Ok(out)
 }
 
-/// The directory that holds `abs` (`/` for a name directly beneath the root, and for the root).
+/// Directory that holds `abs`. `/` for the root and for a name directly under it.
 pub fn parent_of(abs: &AbsPath) -> AbsPath {
     let mut p = *abs;
     let mut n = p.len;
@@ -105,18 +98,16 @@ pub fn parent_of(abs: &AbsPath) -> AbsPath {
 
 pub use azos_abi::fs::OpenFlags;
 
-/// An `OpenOptions` the native open cannot carry out.
+/// An `OpenOptions` combination the native open cannot carry out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenError {
-    /// The combination `std` itself refuses (no access mode; create or truncate without write).
+    /// `std` refuses this combination: no access mode, or create or truncate without write.
     Invalid,
-    /// `create_new`: the native open creates a missing file but cannot refuse an
-    /// existing one, and a check before it would race with it.
+    /// `create_new`. Native open cannot reject an existing file, and a check-then-create would race.
     CreateNew,
 }
 
-/// The flags of `read`/`write`/`append`/`truncate`/`create`/`create_new`, with
-/// the checks `std` makes of every platform.
+/// Flags for read, write, append, truncate, create, and create_new, with the checks `std` makes on every platform.
 pub fn open_flags(read: bool, write: bool, append: bool, truncate: bool, create: bool, create_new: bool) -> Result<OpenFlags, OpenError> {
     let access = match (read, write || append) {
         (true, true) => OpenFlags::READ_WRITE,
@@ -142,5 +133,5 @@ pub fn open_flags(read: bool, write: bool, append: bool, truncate: bool, create:
     Ok(f)
 }
 
-/// What the native stat record says of a name.
+/// Native stat record for a name.
 pub use azos_abi::fs::Stat;

@@ -1,18 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel half of the foreign-ABI family (`azos_abi::foreign`): per-thread
-//! entry registration, trap reflect, resume, and the placement of the ring-3
-//! runtime into the address space of a hosted process.
-//!
-//! The kernel knows nothing about the ABI it hosts. A thread that registered
-//! an entry is in one of two modes (`scheduler::set_current_foreign_mode`):
-//! in *runtime* mode its traps are native calls; in *foreign* mode the next
-//! trap is reflected. Reflect and resume both finish at the thread's return
-//! to user mode, where the architecture's trap return hook (the one the
-//! Linux signal work already uses) turns the pending request into register
-//! writes on the trap frame. Pending work is counted in
-//! `scheduler::return_work::WORK`, so a thread with none pays the one load
-//! that hook already costs.
+//! Kernel side of `azos_abi::foreign`: per-thread entry, trap reflect, resume, and the ring-3 runtime image.
+//! The kernel does not interpret the hosted ABI. Runtime mode traps are native; foreign mode reflects the next trap.
+//! Reflect and resume finish on return to user mode, where the trap-return hook writes the request into the trap frame.
+//! `scheduler::return_work::WORK` counts pending work, so a thread with none pays only the load that hook already does.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
@@ -27,16 +18,14 @@ use azos_abi::error::Status;
 
 /// The runtime's trap entry per slot (0: none registered).
 static ENTRY: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
-/// Slots with an entry registered, machine-wide: the trap path asks this one
-/// load before it looks at its own slot, so a Linux task of the in-kernel
-/// personality (and a kernel in which nothing has registered) pays one load.
+/// How many slots have an entry. The trap path loads this before it looks at the slot.
+/// A task with nothing registered therefore pays one load.
 static LIVE: AtomicU32 = AtomicU32::new(0);
-/// What waits for the slot's return to user mode ([`PEND_NONE`] ...).
+/// What is waiting for this slot's return to user mode.
 static PEND: [AtomicU8; MAX_TASKS] = [const { AtomicU8::new(PEND_NONE) }; MAX_TASKS];
 /// Reflect: the foreign call's number. Resume: the frame's address.
 static PEND_A: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
-/// Reflect: the value the first argument register held at the trap (the
-/// trap path overwrites it with the call's result).
+/// Reflect: the first argument's value at the trap. The trap path overwrites that register with the call's result.
 static PEND_B: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
 
 const PEND_NONE: u8 = 0;
@@ -46,8 +35,7 @@ const PEND_RESUME: u8 = 2;
 /// What [`take_pending`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pending {
-    /// A trap taken in foreign mode: its call number and the first
-    /// argument register's value.
+    /// A trap taken in foreign mode: the call number and the first argument register.
     Reflect { num: u64, arg0: u64 },
     /// A `SYS_FOREIGN_RESUME`: the user address of the frame to restore.
     Resume { frame: u64 },
@@ -67,15 +55,13 @@ fn set_entry(idx: usize, new: u64) {
     }
 }
 
-/// Has any thread registered an entry? One relaxed load: what the trap path
-/// of a task in foreign mode asks before [`request_reflect`].
+/// Has any thread registered an entry? One relaxed load, which the trap path checks before [`request_reflect`].
 #[inline(always)]
 pub fn any_registered() -> bool {
     LIVE.load(Ordering::Relaxed) != 0
 }
 
-/// A new occupant of slot `idx` has registered nothing and has nothing
-/// pending. Called where the slot's syscall word is published.
+/// A new occupant of slot `idx` has no entry and nothing pending. Called where the slot's syscall word is published.
 pub(crate) fn clear_slot(idx: usize) {
     set_entry(idx, 0);
     if PEND[idx].swap(PEND_NONE, Ordering::AcqRel) != PEND_NONE {
@@ -92,9 +78,8 @@ pub fn current_entry() -> u64 {
     }
 }
 
-/// `SYS_FOREIGN_ENTRY`: register (`entry != 0`) or withdraw the current
-/// thread's trap entry. The thread is in runtime mode while it makes the
-/// call, and stays in it.
+/// `SYS_FOREIGN_ENTRY`: register the current thread's trap entry, or withdraw it when `entry` is 0.
+/// The thread is in runtime mode for the call and stays there.
 pub fn register(entry: u64) -> i64 {
     let Some(idx) = current_slot() else { return Status::Invalid.to_syscall_ret() };
     if entry >= user_va_top() as u64 {
@@ -104,17 +89,14 @@ pub fn register(entry: u64) -> i64 {
     0
 }
 
-/// The ceiling of the user address space: no entry or resumed program
-/// counter may name an address at or above it.
+/// The top of the user address space. No entry or resumed program counter may be at or above it.
 fn user_va_top() -> usize {
     crate::process::USER_STACK_TOP
 }
 
-/// The current thread creates thread `child` (fork, fork-COW, thread
-/// create): the child has its creator's entry. It starts in runtime mode,
-/// as every hosted task does (its syscall word is published from its `abi`
-/// at creation), and returns from the creating call into the runtime.
-/// Before the child is runnable.
+/// The current thread's new child (fork, fork-COW, or thread create) inherits its entry and starts in runtime mode.
+/// Its syscall word is published from its `abi` at creation, and it returns from the creating call into the runtime.
+/// Called before the child is runnable.
 pub(crate) fn inherit_from_current(child: usize) {
     if child >= MAX_TASKS {
         return;
@@ -124,8 +106,7 @@ pub(crate) fn inherit_from_current(child: usize) {
     }
 }
 
-/// The current thread replaced its image: the registration belongs to the
-/// old one. The thread is in runtime mode (it made the call).
+/// The thread replaced its image, so the old entry is cleared. It is in runtime mode, having made the call.
 pub fn on_exec() {
     if let Some(idx) = current_slot() {
         set_entry(idx, 0);
@@ -140,10 +121,9 @@ fn set_pending(idx: usize, kind: u8, a: u64, b: u64) {
     }
 }
 
-/// A trap in foreign mode: reflect it at the return to user mode. `num` is
-/// the call number the thread put in the number register, `arg0` its first
-/// argument register. `false` when the thread has no entry (the caller then
-/// treats the trap as it always did).
+/// A foreign-mode trap: reflect it on return to user mode.
+/// `num` is the call number from the number register, and `arg0` is the first argument's value.
+/// Returns `false` when the thread has no entry, and the caller then handles the trap as usual.
 pub fn request_reflect(num: u64, arg0: u64) -> bool {
     let Some(idx) = current_slot() else { return false };
     if ENTRY[idx].load(Ordering::Relaxed) == 0 {
@@ -153,16 +133,15 @@ pub fn request_reflect(num: u64, arg0: u64) -> bool {
     true
 }
 
-/// `SYS_FOREIGN_RESUME(frame)`: restore the frame at the return to user
-/// mode. `0` is returned to the trap path, which the restore overwrites.
+/// `SYS_FOREIGN_RESUME`: restore `frame` on return to user mode.
+/// The `0` given back to the trap path is what the restore overwrites.
 pub fn request_resume(frame: u64) -> i64 {
     let Some(idx) = current_slot() else { return Status::Invalid.to_syscall_ret() };
     if ENTRY[idx].load(Ordering::Relaxed) == 0 {
         return Status::Invalid.to_syscall_ret();
     }
-    // The frame is read once, at the return to user mode. An unreadable one
-    // ends the thread there, as a fault in the runtime would: the runtime owns
-    // the memory, and a frame it cannot read is a bug in it, not a result.
+    // The frame is read once, on return to user mode. An unreadable frame ends the thread there,
+    // as a runtime fault would: the runtime owns the memory, and a frame it cannot read is its bug, not a result.
     if frame == 0 || frame & 7 != 0 {
         return Status::Fault.to_syscall_ret();
     }
@@ -194,10 +173,9 @@ pub fn read_frame(ptr: u64) -> Option<ForeignFrame> {
     crate::UserPtr::<ForeignFrame>::new(ptr).read().ok()
 }
 
-/// Reflect the current thread's trap: push `frame` below `frame.gpr[REG_SP]`
-/// (and the ABI's red zone), enter runtime mode. The address the frame went
-/// to and the entry to jump to; `None` if the stack cannot take the frame
-/// (the caller ends the thread as a fault would).
+/// Push `frame` below `frame.gpr[REG_SP]` and the ABI red zone, then enter runtime mode.
+/// Returns the entry to jump to and where the frame was stored. `None` if the stack cannot hold it.
+/// The caller then ends the thread as a fault would.
 pub fn reflect(frame: &ForeignFrame) -> Option<(u64, u64)> {
     let idx = current_slot()?;
     let entry = ENTRY[idx].load(Ordering::Relaxed);
@@ -206,35 +184,30 @@ pub fn reflect(frame: &ForeignFrame) -> Option<(u64, u64)> {
     }
     let base = frame_base(frame.gpr[REG_SP])?;
     crate::UserPtr::<ForeignFrame>::new(base).write(frame).ok()?;
-    crate::scheduler::set_current_foreign_mode(false);
+    crate::scheduler::set_current_trap_reflection(false);
     Some((entry, base))
 }
 
-/// Resume the current thread into `frame`: foreign mode. Returns the frame
-/// with its flags reduced to the bits a frame may set, or `None` for a
-/// program counter outside user space.
+/// Resume into `frame` in foreign mode. Flags are reduced to the bits a frame may set.
+/// `None` if the program counter lies outside user space.
 pub fn resume(mut frame: ForeignFrame) -> Option<ForeignFrame> {
     if frame.pc >= user_va_top() as u64 {
         return None;
     }
     frame.flags &= FLAGS_USER_MASK;
-    // Gate canary only (`foreign-regs-canary`): the frame's other registers
-    // are not restored. A program that keeps a value in a register across a
-    // trap (abitest's foreign probe) loses it.
+    // Gate canary only (`foreign-regs-canary`): the frame's other registers are not restored.
+    // A value kept in a register across a trap is lost (abitest's foreign probe).
     if cfg!(feature = "foreign-regs-canary") {
         let (sp, result) = (frame.gpr[REG_SP], frame.gpr[REG_RESULT]);
         frame.gpr = [0; 32];
         frame.gpr[REG_SP] = sp;
         frame.gpr[REG_RESULT] = result;
     }
-    crate::scheduler::set_current_foreign_mode(true);
+    crate::scheduler::set_current_trap_reflection(true);
     Some(frame)
 }
 
-// ── The runtime image ───────────────────────────────────────────────────────
-
-/// The runtime's ELF (the ring-3 half of a hosted ABI), embedded in the
-/// kernel image by the boot code and so covered by the image's signature.
+/// The runtime ELF (ring-3 half of a hosted ABI), embedded by boot code so the kernel image signature covers it.
 static RUNTIME_IMAGE: core::sync::atomic::AtomicPtr<u8> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 static RUNTIME_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
@@ -255,20 +228,17 @@ fn runtime_image() -> Option<&'static [u8]> {
 
 pub use azos_abi::foreign::{RUNTIME_BASE, RUNTIME_LIMIT};
 
-/// The runtime's read-only and read-execute segments, sealed once and mapped
-/// by reference into every task that hosts it (`azos_mm::sealed`): one
-/// physical copy however many Linux tasks run. `(first page, run)` per
-/// segment, in header order; its writable segments are copied per task.
+/// Read-only and read-execute segments are sealed once and mapped by reference (`azos_mm::sealed`).
+/// One physical copy serves every hosted task, stored as `(first page, run)` in header order.
+/// Writable segments are copied into each task.
 const SHARED_SEGS: usize = 2;
 static SHARED: [core::sync::atomic::AtomicUsize; 3 * SHARED_SEGS] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; 3 * SHARED_SEGS];
 /// 0: not sealed, 1: sealing, 2: sealed (SHARED holds what there is).
 static SHARED_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
-/// The sealed run of the read-only segment of the runtime that starts at
-/// `first_page`, sealing every such segment on the first call. `None` when
-/// another task is sealing them right now or they could not be sealed: the
-/// caller copies the segment then, as before.
+/// The sealed run of the read-only segment starting at `first_page`. The first call seals every such segment.
+/// `None` while another task is sealing, or if sealing failed: the caller then copies the segment.
 fn shared_seg(img: &[u8], first_page: usize) -> Option<azos_mm::sealed::Run> {
     use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
     if SHARED_STATE.compare_exchange(0, 1, AcqRel, Acquire).is_ok() {
@@ -320,8 +290,7 @@ fn seal_runtime(img: &[u8]) {
 pub struct Attached {
     /// The runtime's entry point.
     pub entry: u64,
-    /// Data frames it took (counted against the row's budget): the
-    /// writable segments' only, the shared ones are the kernel's.
+    /// Data frames charged to the row's budget: writable segments only. The shared ones are the kernel's.
     pub frames: u32,
 }
 
@@ -344,11 +313,10 @@ fn rd64(b: &[u8], o: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(o..o + 8)?.try_into().ok()?))
 }
 
-/// Map the runtime into the address space `user_pt`, which no task runs on
-/// yet. Each `PT_LOAD` segment is mapped with exactly the permissions it
-/// declares (read-write is never executable; an executable segment is never
-/// writable), inside [`RUNTIME_BASE`]..[`RUNTIME_LIMIT`], on pages of their
-/// own, in ascending order. The caller destroys `user_pt` when this fails.
+/// Map the runtime into `user_pt` before any task runs there. Each `PT_LOAD` gets exactly its declared permissions.
+/// Read-write is never executable, and an executable segment is never writable.
+/// Segments lie inside [`RUNTIME_BASE`]..[`RUNTIME_LIMIT`], on their own pages, in ascending order.
+/// The caller destroys `user_pt` if this fails.
 pub fn attach_runtime(user_pt: usize) -> Option<Attached> {
     let img = runtime_image()?;
     if img.get(0..4)? != b"\x7fELF" || *img.get(4)? != 2 || *img.get(5)? != 1 {
@@ -386,9 +354,8 @@ pub fn attach_runtime(user_pt: usize) -> Option<Attached> {
         let end = va.checked_add(memsz)?;
         let end_page = end.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
         let first_page = va & !(PAGE_SIZE - 1);
-        // A segment may start inside its first page (the linker keeps file
-        // offset and address congruent) but never shares a page with another:
-        // every page gets exactly one segment's permissions.
+        // A segment may begin inside its first page (file offset and address stay congruent) but must not share a page.
+        // Each page gets exactly one segment's permissions.
         if first_page < prev_end || end_page > RUNTIME_LIMIT || filesz > memsz {
             return None;
         }
@@ -425,7 +392,7 @@ pub fn attach_runtime(user_pt: usize) -> Option<Attached> {
                 let _ = pmm::free_page(frame);
                 return None;
             }
-            // The part of this page the segment's file bytes cover.
+            // Where this page overlaps the segment's file bytes.
             let lo = page.max(va);
             let hi = (page + PAGE_SIZE).min(va + filesz);
             if lo < hi {

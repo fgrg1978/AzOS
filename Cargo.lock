@@ -121,6 +121,7 @@ dependencies = [
 name = "azos_arch_riscv64"
 version = "0.1.0"
 dependencies = [
+ "azos_abi",
  "azos_arch_api",
  "azos_common",
  "azos_limits_core",
@@ -252,6 +253,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_caps_ipc_api"
+version = "0.1.0"
+
+[[package]]
 name = "azos_channel"
 version = "0.1.0"
 dependencies = [
@@ -291,11 +296,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_crng"
+version = "0.1.0"
+dependencies = [
+ "rustc-std-workspace-core",
+]
+
+[[package]]
 name = "azos_crypto"
 version = "0.1.0"
 dependencies = [
  "aes",
  "azos_common",
+ "azos_crng",
  "chacha20",
  "chacha20poly1305",
  "ctr",
@@ -313,6 +326,7 @@ name = "azos_decision"
 version = "0.1.0"
 dependencies = [
  "azos_common",
+ "azos_crng",
  "azos_limits_core",
  "azos_records",
  "azos_seclog",
@@ -599,6 +613,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_ecdh"
+version = "0.1.0"
+dependencies = [
+ "azos_crypto",
+ "p256",
+]
+
+[[package]]
 name = "azos_energy"
 version = "0.1.0"
 dependencies = [
@@ -772,6 +794,7 @@ dependencies = [
  "azos_arch_api",
  "azos_bytepipe",
  "azos_caps",
+ "azos_caps_ipc_api",
  "azos_chaos",
  "azos_common",
  "azos_decision",
@@ -799,9 +822,14 @@ version = "0.1.0"
 dependencies = [
  "azos_arch",
  "azos_decision",
+ "azos_irq_time_api",
  "azos_limits_core",
  "azos_sync",
 ]
+
+[[package]]
+name = "azos_irq_time_api"
+version = "0.1.0"
 
 [[package]]
 name = "azos_kernel"
@@ -820,6 +848,7 @@ dependencies = [
  "azos_cam_ring",
  "azos_camera",
  "azos_caps",
+ "azos_caps_ipc_api",
  "azos_chaos",
  "azos_common",
  "azos_config",
@@ -863,6 +892,7 @@ dependencies = [
  "azos_limits",
  "azos_linux_abi",
  "azos_lx_ids",
+ "azos_memory_api",
  "azos_mm",
  "azos_nav",
  "azos_net",
@@ -884,6 +914,7 @@ dependencies = [
  "azos_soc",
  "azos_sync",
  "azos_syscall",
+ "azos_syscall_api",
  "azos_telemetry",
  "azos_thermal",
  "azos_time",
@@ -923,6 +954,7 @@ version = "0.1.0"
 dependencies = [
  "azos_abi",
  "azos_bytepipe",
+ "azos_crng",
  "azos_devif",
  "azos_drvkit",
  "azos_idl",
@@ -976,6 +1008,7 @@ dependencies = [
 name = "azos_limits_io"
 version = "0.1.0"
 dependencies = [
+ "azos-config",
  "azos_limits_netdev",
  "azos_limits_storage",
 ]
@@ -1038,12 +1071,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_linux_vdso"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_crng",
+ "azos_linux_abi",
+]
+
+[[package]]
 name = "azos_lx_ids"
 version = "0.1.0"
 dependencies = [
  "azos-config",
  "azos_hwbus",
 ]
+
+[[package]]
+name = "azos_memory_api"
+version = "0.1.0"
 
 [[package]]
 name = "azos_mm"
@@ -1058,6 +1104,7 @@ dependencies = [
  "azos_crypto",
  "azos_decision",
  "azos_limits_core",
+ "azos_memory_api",
  "azos_percpu",
  "azos_sync",
 ]
@@ -1102,13 +1149,17 @@ name = "azos_ota"
 version = "0.1.0"
 dependencies = [
  "azos-config",
+ "azos_abi",
  "azos_common",
  "azos_config",
  "azos_crypto",
+ "azos_decision",
  "azos_fs",
  "azos_limits_sys",
+ "azos_pkg",
  "azos_records",
  "azos_sync",
+ "azos_topology",
  "azos_wdt",
 ]
 
@@ -1412,9 +1463,17 @@ dependencies = [
  "azos_robot",
  "azos_sched",
  "azos_sync",
+ "azos_syscall_api",
  "azos_time",
  "azos_topology",
  "azos_trace",
+]
+
+[[package]]
+name = "azos_syscall_api"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
 ]
 
 [[package]]
@@ -1474,8 +1533,10 @@ dependencies = [
 name = "azos_tpm"
 version = "0.1.0"
 dependencies = [
+ "azos_crypto",
  "azos_devif",
  "azos_drvkit",
+ "azos_ecdh",
 ]
 
 [[package]]
@@ -1582,6 +1643,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "base16ct"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c7f02d4ea65f2c1853089ffd8d2787bdbc63de2f0d29dedbcf8ccdfa0ccd4cf"
+
+[[package]]
 name = "bitflags"
 version = "2.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1638,12 +1705,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "const-oid"
+version = "0.9.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "crypto-bigint"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0dc92fb57ca44df6db8059111ab3af99a63d5d0f8375d9972e319a379c6bab76"
+dependencies = [
+ "generic-array",
+ "rand_core",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -1693,6 +1778,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "der"
+version = "0.7.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
+dependencies = [
+ "const-oid",
+ "zeroize",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1726,6 +1821,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "elliptic-curve"
+version = "0.13.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5e6043086bf7973472e0c7dff2142ea0b680d30e18d9cc40f267efbf222bd47"
+dependencies = [
+ "base16ct",
+ "crypto-bigint",
+ "digest",
+ "ff",
+ "generic-array",
+ "group",
+ "hkdf",
+ "rand_core",
+ "sec1",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "ff"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0b50bfb653653f9ca9095b427bed08ab8d75a137839d9ad64eb11810d5b6393"
+dependencies = [
+ "rand_core",
+ "subtle",
+]
+
+[[package]]
 name = "fiat-crypto"
 version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1739,6 +1863,18 @@ checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
 dependencies = [
  "typenum",
  "version_check",
+ "zeroize",
+]
+
+[[package]]
+name = "group"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0f9ef7462f7c099f518d754361858f86d8a07af53ba9af0fe635bbccb151a63"
+dependencies = [
+ "ff",
+ "rand_core",
+ "subtle",
 ]
 
 [[package]]
@@ -1781,6 +1917,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
+name = "p256"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9863ad85fa8f4460f9c48cb909d38a0d689dba1f6f6988a5e3e0d31071bcd4b"
+dependencies = [
+ "elliptic-curve",
+ "primeorder",
+]
+
+[[package]]
 name = "poly1305"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1790,6 +1936,15 @@ dependencies = [
  "opaque-debug",
  "universal-hash",
  "zeroize",
+]
+
+[[package]]
+name = "primeorder"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "353e1ca18966c16d9deb1c69278edbc5f194139612772bd9537af60ac231e1e6"
+dependencies = [
+ "elliptic-curve",
 ]
 
 [[package]]
@@ -1811,6 +1966,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rand_core"
+version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
+
+[[package]]
 name = "rustc-std-workspace-core"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1823,6 +1984,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 dependencies = [
  "semver",
+]
+
+[[package]]
+name = "sec1"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3e97a565f76233a6003f9f5c54be1d9c5bdfa3eccfb189469f11ec4901c47dc"
+dependencies = [
+ "base16ct",
+ "der",
+ "generic-array",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]

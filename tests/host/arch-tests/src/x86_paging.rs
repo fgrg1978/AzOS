@@ -2,11 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A wrong PTE bit stays quiet until hardware walks it (PAT read as PS, a dropped NX).
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host tests exercise PTE encoding without installing page tables")]
 #[path = "../../../../arch/x86_64/src/mmu.rs"]
 pub mod mmu;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host tests exercise flush selection without issuing invalidations")]
 #[path = "../../../../arch/x86_64/src/tlb.rs"]
 pub mod tlb;
 

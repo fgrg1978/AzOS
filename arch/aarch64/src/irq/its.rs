@@ -10,7 +10,7 @@ pub use fmt::*;
 #[cfg(any(target_arch = "aarch64", test))]
 use super::gic;
 
-/// PCI RequesterID: `bus<<8 | device<<3 | function`.
+/// PCI Requester ID. Device is five bits and function is three, so neither spills into the bus byte.
 pub const fn device_id(bus: u8, device: u8, function: u8) -> u32 {
     ((bus as u32) << 8) | (((device & 0x1f) as u32) << 3) | ((function & 0x07) as u32)
 }
@@ -21,10 +21,9 @@ pub fn kva_to_pa(va: u64) -> u64 {
 }
 
 /// QEMU virt `VIRT_GIC_ITS`. Not read from the DTB.
-#[cfg(target_arch = "aarch64")]
 pub const ITS_BASE: usize = 0x0808_0000;
 
-/// An infinite wait on a model that never sets the bit hangs boot.
+/// A model that never sets the bit would hang boot if this waited forever.
 #[cfg(target_arch = "aarch64")]
 pub const ITS_MAX_SPINS: u32 = 1_000_000;
 
@@ -38,22 +37,19 @@ const EVENT_ID_BITS_MINUS1: u8 = 2; // log2(8) - 1
 #[cfg(target_arch = "aarch64")]
 const ITT_ENTRY_BYTES_CAP: usize = 32;
 
-// reason: the ITS reads and writes it by physical address; no Rust code does.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "the ITS reads and writes it by physical address; no Rust code does")]
 #[cfg(target_arch = "aarch64")]
 #[repr(align(4096))]
 #[derive(Clone, Copy)]
 struct CmdQueue([u8; 4096]);
 
-// reason: the ITS reads and writes it by physical address; no Rust code does.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "the ITS reads and writes it by physical address; no Rust code does")]
 #[cfg(target_arch = "aarch64")]
 #[repr(align(4096))]
 #[derive(Clone, Copy)]
 struct DeviceTable([u8; 4096]);
 
-// reason: the ITS reads and writes it by physical address; no Rust code does.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "the ITS reads and writes it by physical address; no Rust code does")]
 #[cfg(target_arch = "aarch64")]
 #[repr(align(256))]
 #[derive(Clone, Copy)]
@@ -61,11 +57,11 @@ struct Itt([u8; MAX_EVENTS_PER_DEVICE * ITT_ENTRY_BYTES_CAP]);
 
 #[cfg(target_arch = "aarch64")]
 #[repr(align(4096))]
+#[cfg_attr(feature = "its-skip-mapti", allow(dead_code, reason = "the canary skips MAPTI, the only Rust write; the ITS reads it by physical address"))]
 struct PropTable([u8; gic::lpi_prop_table_size(gic::LPI_ID_BITS)]);
 
 /// `GICR_PENDBASER` bits `[51:16]` force 64 KiB alignment, so the table is that big.
-// reason: the ITS reads and writes it by physical address; no Rust code does.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "the ITS reads and writes it by physical address; no Rust code does")]
 #[cfg(target_arch = "aarch64")]
 #[repr(align(65536))]
 struct PendTable([u8; 65536]);
@@ -125,9 +121,34 @@ pub trait ItsRemote: Sync {
     fn map_vector(&self, slot: usize, event_id: u32, lpi: u32) -> bool;
 }
 
+/// Sole owner of the static command queue and DMA tables. Dropping the driver
+/// leaves them in place: the controller may still be reading those pages.
+#[cfg(any(target_arch = "aarch64", test))]
+pub struct DirectIts(());
+
+#[cfg(any(target_arch = "aarch64", test))]
+impl DirectIts {
+    pub fn take() -> Option<Self> {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        static TAKEN: AtomicBool = AtomicBool::new(false);
+        TAKEN.compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed).ok().map(|_| Self(()))
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub fn bind(self, its_base: usize, rd_base: usize) -> ItsDriver {
+        ItsDriver::new(its_base, Controller::Direct { rd_base })
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+enum Controller {
+    Direct { rd_base: usize },
+    Remote(&'static dyn ItsRemote),
+}
+
 #[cfg(target_arch = "aarch64")]
 pub struct ItsDriver {
-    remote: Option<&'static dyn ItsRemote>,
+    controller: Controller,
     its_base: usize,
     cmd_write_off: usize,
     target: u64,
@@ -137,13 +158,13 @@ pub struct ItsDriver {
 
 #[cfg(target_arch = "aarch64")]
 impl ItsDriver {
-    pub const fn new(its_base: usize) -> Self {
-        ItsDriver { remote: None, its_base, cmd_write_off: 0, target: 0, n_devices: 0, device_ids: [0; MAX_DEVICES] }
+    const fn new(its_base: usize, controller: Controller) -> Self {
+        Self { controller, its_base, cmd_write_off: 0, target: 0, n_devices: 0, device_ids: [0; MAX_DEVICES] }
     }
 
-    /// No register of a monitor-owned ITS is touched from here.
+    /// A monitor owns this ITS. Nothing on this path touches its registers.
     pub const fn with_remote(its_base: usize, remote: &'static dyn ItsRemote) -> Self {
-        ItsDriver { remote: Some(remote), its_base, cmd_write_off: 0, target: 0, n_devices: 0, device_ids: [0; MAX_DEVICES] }
+        Self::new(its_base, Controller::Remote(remote))
     }
 
     fn ctlr_wait_quiescent(&self) {
@@ -159,12 +180,16 @@ impl ItsDriver {
     }
 
     pub fn init(&mut self, rd_base: usize) -> Result<(), ItsError> {
-        if let Some(r) = self.remote {
-            return if r.init(self.its_base, rd_base, gic::GICR_STRIDE, gic::GICR_WALK_MAX_FRAMES) {
-                Ok(())
-            } else {
-                Err(ItsError::Refused)
-            };
+        match self.controller {
+            Controller::Remote(r) => {
+                return if r.init(self.its_base, rd_base, gic::GICR_STRIDE, gic::GICR_WALK_MAX_FRAMES) {
+                    Ok(())
+                } else {
+                    Err(ItsError::Refused)
+                };
+            }
+            Controller::Direct { rd_base: mapped } if mapped != rd_base => return Err(ItsError::Refused),
+            Controller::Direct { .. } => {}
         }
         self.ctlr_wait_quiescent();
 
@@ -205,7 +230,7 @@ impl ItsDriver {
             return Err(ItsError::NoDeviceBaser);
         }
 
-        // HCC == 0: MAPC has nowhere to store the mapping and every LPI stays untranslated.
+        // HCC is 0: MAPC has nowhere to store the mapping, and every LPI stays untranslated.
         if hcc == 0 {
             let ct_pa = kva_to_pa(core::ptr::addr_of!(COLLECTION_TABLE) as u64);
             let mut found = false;
@@ -251,7 +276,7 @@ impl ItsDriver {
     }
 
     pub fn map_device(&mut self, dev: u32) -> Result<usize, ItsError> {
-        if let Some(r) = self.remote {
+        if let Controller::Remote(r) = self.controller {
             return r.map_device(dev).ok_or(ItsError::Refused);
         }
         if self.n_devices >= MAX_DEVICES {
@@ -268,7 +293,7 @@ impl ItsDriver {
     }
 
     pub fn map_vector(&mut self, slot: usize, event_id: u32, lpi_intid: u32) -> Result<(), ItsError> {
-        if let Some(r) = self.remote {
+        if let Controller::Remote(r) = self.controller {
             return if r.map_vector(slot, event_id, lpi_intid) { Ok(()) } else { Err(ItsError::Refused) };
         }
         debug_assert!(slot < self.n_devices);
@@ -435,16 +460,21 @@ mod tests {
     }
 
     #[test]
+    fn direct_tables_have_one_owner() {
+        let owner = DirectIts::take().unwrap();
+        assert!(DirectIts::take().is_none());
+        drop(owner);
+        assert!(DirectIts::take().is_none());
+    }
+
+    #[test]
     fn cmd_inv_clear_discard_share_shape_but_not_opcode() {
         let inv = cmd_inv(9, 1);
         let clear = cmd_clear(9, 1);
         let discard = cmd_discard(9, 1);
-        assert_eq!(inv[0] & 0xff, GITS_CMD_INV as u64);
-        assert_eq!(clear[0] & 0xff, GITS_CMD_CLEAR as u64);
-        assert_eq!(discard[0] & 0xff, GITS_CMD_DISCARD as u64);
-        assert_eq!(inv[0] & !0xffu64, clear[0] & !0xffu64);
-        assert_eq!(inv[1], clear[1]);
-        assert_eq!(clear[0] & !0xffu64, discard[0] & !0xffu64);
+        assert_eq!(inv, [0x0000_0009_0000_000c, 1, 0, 0]);
+        assert_eq!(clear, [0x0000_0009_0000_0004, 1, 0, 0]);
+        assert_eq!(discard, [0x0000_0009_0000_000f, 1, 0, 0]);
     }
 
     #[test]

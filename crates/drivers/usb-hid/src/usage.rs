@@ -24,7 +24,7 @@ pub const CONSUMER_AC_PAN: u16 = 0x238;
 pub const MODIFIER_FIRST: u16 = 0xe0;
 pub const MODIFIER_LAST: u16 = 0xe7;
 
-/// The evdev code of the modifier keys, in the order of usages 0xe0..=0xe7.
+/// Evdev codes for usages 0xe0..=0xe7, in that order.
 pub const MODIFIER_CODES: [u16; 8] = [
     KEY_LEFTCTRL,
     KEY_LEFTSHIFT,

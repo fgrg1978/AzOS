@@ -5,7 +5,6 @@
 /// L0 (kernel safety) plus the three layers the ring-3 engine picks among.
 pub const NUM_LAYERS: usize = 4;
 
-/// A snapshot of the sensor bus.
 #[derive(Clone, Copy)]
 pub struct SensorState {
     pub cam_dist_front: u16,    // milli-units, 0..=1000

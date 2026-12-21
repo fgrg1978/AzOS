@@ -312,7 +312,7 @@ fn the_pmm_gives_a_block_aligned_run_without_zeroing_it() {
     // Dirty a frame, give the run back, take it again: uninit must not clean it.
     unsafe { core::ptr::write_bytes((run + 5 * PAGE_SIZE) as *mut u8, 0xA5, PAGE_SIZE) };
     for i in 0..BLOCK_PAGES {
-        pmm::free_page(super::addr::PhysAddr::new(run + i * PAGE_SIZE)).unwrap();
+        pmm::try_free_page(super::addr::PhysAddr::new(run + i * PAGE_SIZE)).unwrap();
     }
     assert_eq!(pmm::free_pages(), before);
     let again = unsafe { pmm::alloc_contiguous_aligned_uninit(BLOCK_PAGES, BLOCK_SIZE) }.unwrap().as_usize();
@@ -325,7 +325,7 @@ fn the_pmm_gives_a_block_aligned_run_without_zeroing_it() {
     // is only cheaper if it does not. On this arena the same block comes back.
     assert!(dirty || again != run, "the uninit run keeps what RAM held (or is another block)");
     for i in 0..BLOCK_PAGES {
-        pmm::free_page(super::addr::PhysAddr::new(again + i * PAGE_SIZE)).unwrap();
+        pmm::try_free_page(super::addr::PhysAddr::new(again + i * PAGE_SIZE)).unwrap();
     }
     assert_eq!(pmm::free_pages(), before);
 }
@@ -351,19 +351,19 @@ fn the_pmm_accounting_closes_after_a_break() {
     let broken = t.take_overlapping(ROOT, VA, VA + BLOCK_SIZE).unwrap();
     let mut given_back = 0;
     for pa in broken.unused() {
-        pmm::free_page(super::addr::PhysAddr::new(pa)).unwrap();
+        pmm::try_free_page(super::addr::PhysAddr::new(pa)).unwrap();
         given_back += 1;
     }
     assert_eq!(given_back, BLOCK_PAGES - 42);
     assert_eq!(pmm::free_pages(), before - 42, "the 40 installed and the 2 in hand are still out");
     for &i in &installed {
-        pmm::free_page(super::addr::PhysAddr::new(run + i * PAGE_SIZE)).unwrap(); // the sweep
+        pmm::try_free_page(super::addr::PhysAddr::new(run + i * PAGE_SIZE)).unwrap(); // the sweep
     }
     // The two threads in hand find the entry gone and free their own.
     assert!(!t.unclaim(ROOT, VA, run, 200));
-    pmm::free_page(super::addr::PhysAddr::new(run + 200 * PAGE_SIZE)).unwrap();
+    pmm::try_free_page(super::addr::PhysAddr::new(run + 200 * PAGE_SIZE)).unwrap();
     assert!(!t.unclaim(ROOT, VA, run, 201));
-    pmm::free_page(super::addr::PhysAddr::new(run + 201 * PAGE_SIZE)).unwrap();
+    pmm::try_free_page(super::addr::PhysAddr::new(run + 201 * PAGE_SIZE)).unwrap();
     assert_eq!(pmm::free_pages(), before, "every frame of the run is back, none twice");
 }
 
@@ -384,7 +384,7 @@ fn a_filled_block_leaves_the_allocator_the_whole_run_to_the_page_table() {
     assert_eq!(pmm::free_pages(), before - BLOCK_PAGES, "promotion frees nothing but the table");
     // munmap of the promoted block: its 512 frames are freed one by one.
     for i in 0..BLOCK_PAGES {
-        pmm::free_page(super::addr::PhysAddr::new(run + i * PAGE_SIZE)).unwrap();
+        pmm::try_free_page(super::addr::PhysAddr::new(run + i * PAGE_SIZE)).unwrap();
     }
     assert_eq!(pmm::free_pages(), before);
     // And they merge back to a block: another run of the same size is there.

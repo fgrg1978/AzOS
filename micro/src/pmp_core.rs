@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! RISC-V PMP encoding. No CSR is written here. One `pmpcfg` byte (`R`, `W`, `X`, address mode `A` in bits 3..4, `L` in bit 7) and one `pmpaddr` shifted right by two. A power-of-two block aligned to its size is one NAPOT entry. Otherwise a TOR pair: the entry below holds the base, switched off, and the TOR entry the end. M-mode ignores unlocked entries, so nothing here sets `L`.
+//! RISC-V PMP encoding. No CSR is written here.
+//! One `pmpcfg` byte (`R`, `W`, `X`, address mode `A` in bits 3..4, `L` in bit 7) and one `pmpaddr`, shifted right by two.
+//! A power-of-two block aligned to its size is one NAPOT entry.
+//! Anything else is a TOR pair: the entry below holds the base and is switched off, and the TOR entry holds the end.
+//! M-mode ignores unlocked entries, so nothing here sets `L`.
 
 pub const R: u8 = 1;
 pub const W: u8 = 2;
@@ -23,8 +27,7 @@ impl PmpEntry {
     pub const OFF: Self = Self { cfg: A_OFF, addr: 0 };
 }
 
-/// The entries one region costs: one (NAPOT, or NA4 for four bytes) or two
-/// (a TOR pair, base entry first).
+/// What one region costs in entries. One for NAPOT, or NA4 when the region is four bytes. Two for a TOR pair, base entry first.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Cost {
     entries: [PmpEntry; 2],
@@ -32,29 +35,27 @@ pub struct Cost {
 }
 
 impl Cost {
-    /// The entries, lowest index first.
+    /// Entries, lowest PMP index first.
     pub fn entries(&self) -> &[PmpEntry] {
         &self.entries[..self.n as usize]
     }
 
-    /// How many entries.
+    /// Entries used. One or two.
     pub fn count(&self) -> usize {
         self.n as usize
     }
 }
 
-/// Whether `[base, base + size)` is a NAPOT block: a power of two of at
-/// least eight bytes (four is NA4) aligned to its own size.
+/// `[base, base + size)` is a power of two aligned to its own size.
+/// Eight bytes and up can be one NAPOT entry. Four bytes is NA4, which `region` encodes on its own.
 pub const fn napot_fits(base: usize, size: usize) -> bool {
     size >= 4 && size.is_power_of_two() && base & (size - 1) == 0
 }
 
-/// The entries for `[base, base + size)` with rights `perm` (`R|W|X` bits):
-/// NA4 for four bytes, NAPOT for an aligned power of two, else a TOR pair.
-/// `None` when the region is empty, wraps the address space, or `base` or
-/// `size` is not a multiple of the granularity (`1 << grain_log2`): the
-/// hart could not express it exactly, and a region wider than asked is
-/// authority nobody granted.
+/// Entries for `[base, base + size)` with rights `perm` (`R|W|X` bits).
+/// Four bytes is NA4. An aligned power of two is NAPOT. Anything else is a TOR pair.
+/// `None` when the region is empty, wraps the address space, or `base` or `size` is not a multiple of the granule (`1 << grain_log2`).
+/// The hart could not express that range exactly. A wider region would be authority nobody granted.
 pub fn region(base: usize, size: usize, perm: u8, grain_log2: u32) -> Option<Cost> {
     let grain = 1usize << grain_log2;
     if size == 0 || base & (grain - 1) != 0 || size & (grain - 1) != 0 {
@@ -63,8 +64,8 @@ pub fn region(base: usize, size: usize, perm: u8, grain_log2: u32) -> Option<Cos
     let end = base.checked_add(size)?;
     let perm = perm & (R | W | X);
     let mut entries = [PmpEntry::OFF; 2];
-    // NA4 and the smallest NAPOT block need a granularity of four bytes: a
-    // coarser PMP has neither (the spec makes NA4 unavailable when G > 2).
+    // NA4, and the smallest NAPOT block, need a four-byte grain.
+    // A coarser PMP has neither. The spec drops NA4 when G > 2.
     if grain_log2 == 2 && size == 4 {
         entries[0] = PmpEntry { cfg: A_NA4 | perm, addr: base >> 2 };
         return Some(Cost { entries, n: 1 });
@@ -78,15 +79,14 @@ pub fn region(base: usize, size: usize, perm: u8, grain_log2: u32) -> Option<Cos
     Some(Cost { entries, n: 2 })
 }
 
-/// What one region costs in entries, without encoding it.
+/// How many entries one region needs. Does not build the encoding.
 pub fn entries_needed(base: usize, size: usize, grain_log2: u32) -> Option<usize> {
     region(base, size, R, grain_log2).map(|c| c.count())
 }
 
-/// The `pmpcfg` CSR word number `word` holds, from the per-entry bytes:
-/// entry `i` is byte `i % per_word` of CSR `i / per_word` (little-endian
-/// within the word). `per_word` is the entries one CSR holds: the XLEN in
-/// bytes (4 on rv32, 8 on rv64, whose odd-numbered CSRs do not exist).
+/// `pmpcfg` CSR word `word`, packed from the per-entry bytes.
+/// Entry `i` is byte `i % per_word` of CSR `i / per_word`, little-endian in the word.
+/// `per_word` is how many entries one CSR holds: XLEN in bytes, 4 on rv32 and 8 on rv64. On rv64 the odd-numbered CSRs do not exist.
 pub fn pack_cfg(cfgs: &[u8], word: usize, per_word: usize) -> usize {
     let mut v = 0usize;
     for k in 0..per_word {
@@ -96,7 +96,7 @@ pub fn pack_cfg(cfgs: &[u8], word: usize, per_word: usize) -> usize {
     v
 }
 
-/// How many `pmpcfg` CSRs `entries` PMP entries take.
+/// `pmpcfg` CSRs needed to hold `entries` PMP entries.
 pub const fn cfg_words(entries: usize, per_word: usize) -> usize {
     entries.div_ceil(per_word)
 }

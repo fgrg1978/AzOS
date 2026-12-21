@@ -91,7 +91,6 @@ fn no_input_leaves_the_buffers_with_the_guest() {
     assert!(!p.t.irq_level());
 }
 
-/// What a guest's `bytes` come out as on the operator's console.
 fn through_guard(bytes: &[u8]) -> Vec<u8> {
     let mut g = Guarded::new(TestTerm::default());
     g.write(bytes);
@@ -111,8 +110,6 @@ fn a_line_is_marked_as_the_guests_and_text_passes_unchanged() {
 
 #[test]
 fn escape_sequences_and_control_bytes_cannot_reach_the_console() {
-    // Clear screen, move the cursor, ring the bell, forge a kernel line with a
-    // carriage return, delete, a high byte, NUL.
     let out = through_guard(b"\x1b[2J\x1b[H\x07\rKERNEL PANIC\x7f\xc3\xa9\0\n");
     assert!(out.iter().all(|&b| b == b'\n' || (0x20..=0x7e).contains(&b)), "{out:?}");
     assert!(!out.contains(&0x1b));
@@ -132,7 +129,6 @@ fn a_guest_that_prints_in_a_loop_loses_bytes_and_the_console_gets_one_notice() {
     let out = g.inner.out.len() as u64;
     assert!(out <= BURST, "{out} bytes passed in one burst");
     assert!(g.dropped > 15_000, "dropped {}", g.dropped);
-    // Time passes: the bucket refills at the rate and the loss is reported once.
     g.inner.out.clear();
     g.tick(1_100_000_000); // 0.1 s: a few hundred bytes, below the reporting level
     assert!(g.inner.out.is_empty());
@@ -142,7 +138,6 @@ fn a_guest_that_prints_in_a_loop_loses_bytes_and_the_console_gets_one_notice() {
     g.inner.out.clear();
     g.tick(1_800_000_000);
     assert!(g.inner.out.is_empty(), "the notice is not repeated");
-    // And the guest can print again, at the rate.
     g.write(b"back\n");
     assert_eq!(g.inner.out, b"[vm0] back\n");
 }
@@ -153,11 +148,10 @@ fn the_rate_is_what_the_bucket_earns_and_a_long_silence_is_a_burst_no_more() {
     g.tick(5_000_000_000);
     g.write(&vec![b'a'; 4 * BURST as usize]);
     g.inner.out.clear();
-    // One second later: RATE_BPS bytes (capped at the burst), so at most that much passes.
+    // One second: `RATE_BPS` bytes, capped at the burst.
     g.tick(6_000_000_000);
     g.write(&vec![b'b'; 4 * BURST as usize]);
     assert!(g.inner.out.len() as u64 <= BURST.min(RATE_BPS) + 64, "{}", g.inner.out.len());
-    // A very long silence is a full bucket, not a larger one.
     g.inner.out.clear();
     g.tick(500_000_000_000);
     g.write(&vec![b'c'; 8 * BURST as usize]);

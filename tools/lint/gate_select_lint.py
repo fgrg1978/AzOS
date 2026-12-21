@@ -15,7 +15,8 @@ cannot build, which a canary row would otherwise read as its canary biting.
 
   gate_select_lint.py              check; list every refused selection
   gate_select_lint.py --list       also print what each selection sets
-  gate_select_lint.py --self-test  the canaries (a refused and an accepted one)
+  gate_select_lint.py --self-test  the canaries (a refused and an accepted one, and the
+                                   failure-output cut of gate_tier.sh)
 """
 
 import os
@@ -120,7 +121,30 @@ def judge(sels, work, extra, feats, show=False):
     return bad
 
 
+_RED_HEAD = re.compile(r"^red_head\(\) \{.*\}$", re.M)
+
+
+def red_head_test():
+    src = open(OTHERS[0], encoding="utf-8").read()
+    fn = _RED_HEAD.search(src)
+    if not fn:
+        print("gate_select_lint self-test FAILED: gate_tier.sh has no red_head")
+        return 1
+    if re.search(r"sed -n 1,5p \| sed ", src.replace(fn.group(0), "")):
+        print("gate_select_lint self-test FAILED: a gate_tier.sh row cuts its output without red_head")
+        return 1
+    lines = [f"x{i} self-test: ok" for i in range(5)] + [f"red{i}" for i in range(3)]
+    got = subprocess.run(["bash", "-c", fn.group(0) + "\nred_head"], input="\n".join(lines) + "\n",
+                         capture_output=True, text=True, check=False).stdout.split()
+    if got != ["red0", "red1", "red2"]:
+        print(f"gate_select_lint self-test FAILED: red_head gave {got}, want all 3 failure lines")
+        return 1
+    return 0
+
+
 def self_test(work, extra, feats):
+    if red_head_test():
+        return 1
     found = selections('kbuild "qemu,lx-verify-canary" x\npar_row r "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-verify-canary$x"\n'
                        'echo "not a, selection"\nbuild "rvv" --select CONFIG_RV_V_PROBE=y\n', feats)
     want = ["qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-verify-canary", "qemu,lx-verify-canary"]

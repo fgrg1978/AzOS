@@ -14,6 +14,7 @@ description = "Host-side tests for crates/drivers/hwbus (patterns, match tables,
 #            cargo test --features linux-dma-master-canary (the foreign bus-master rows must FAIL)
 #            cargo test --features linux-class-served-canary (the one-device-per-class row must FAIL)
 #            cargo test --features module-list-refusal-canary (the refused-list row must FAIL)
+#            cargo test --features ids-dma-ignored-canary|ids-dma-disagree-canary|ids-dma-unconditional-canary (src/ids.rs)
 
 [dependencies]
 # With the foreign binding: this suite pins the foreign-driver rules (the
@@ -21,6 +22,8 @@ description = "Host-side tests for crates/drivers/hwbus (patterns, match tables,
 # build without it is the one syscall-tests, usb-tests and topology-tests run.
 azos_hwbus = { path = "../../../crates/drivers/hwbus", features = ["foreign"] }
 azos_lx_ids = { path = "../../../crates/drivers/lx/ids" }
+# src/ids.rs reads the real hwbus.ids files as build.rs does.
+azos-config = { path = "../../../crates/core/azos-config" }
 
 [features]
 # Mirrors azos_hwbus's gate canary so the host rows can show they bite.
@@ -30,6 +33,7 @@ dt-unknown-peripheral-canary = ["azos_hwbus/dt-unknown-peripheral-canary"]
 dt-bare-token-canary = ["azos_hwbus/dt-bare-token-canary"]
 dt-fallback-canary = ["azos_hwbus/dt-fallback-canary"]
 window-overlap-canary = ["azos_hwbus/window-overlap-canary"]
+window-unchecked-canary = ["azos_hwbus/window-unchecked-canary"]
 module-set-canary = ["azos_hwbus/module-set-canary"]
 dt-lossy-compatible-canary = ["azos_hwbus/dt-lossy-compatible-canary"]
 dt-inherited-coherent-canary = ["azos_hwbus/dt-inherited-coherent-canary"]
@@ -37,6 +41,11 @@ ports-claim-canary = ["azos_hwbus/ports-claim-canary"]
 linux-dma-master-canary = ["azos_hwbus/linux-dma-master-canary"]
 linux-class-served-canary = ["azos_hwbus/linux-class-served-canary"]
 module-list-refusal-canary = ["azos_hwbus/module-list-refusal-canary"]
+# The hwbus.ids grammar (crates/drivers/hwbus/native_ids.rs, pulled into src/ids.rs): the `dma` option
+# is read as absent; a `dma=SYMBOL` holds whatever the config says; a driver's lines may disagree on it.
+ids-dma-ignored-canary = []
+ids-dma-unconditional-canary = []
+ids-dma-disagree-canary = []
 # The fake virtio-blk record's unbind leaves its interrupt line bound: the
 # unbind/rebind rows must FAIL.
 leak-canary = []

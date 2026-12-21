@@ -49,10 +49,8 @@ import socket
 import struct
 import sys
 import tempfile
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.error import URLError
 from urllib.request import urlopen
 
@@ -92,7 +90,7 @@ def _read_ota_max_image_size() -> int:
                     return int(line.strip().split("=", 1)[1]) * 1024 * 1024
     except (OSError, ValueError):
         pass
-    return 8 * 1024 * 1024  # Kconfig default (config/subsys/Kconfig.ota: OTA_MAX_IMAGE_SIZE_MB default 8)
+    return 8 * 1024 * 1024  # Kconfig default (crates/core/ota/Kconfig.ota: OTA_MAX_IMAGE_SIZE_MB default 8)
 
 
 OTA_MAX_IMAGE_SIZE = _read_ota_max_image_size()
@@ -159,37 +157,52 @@ def load_image(path: str, version: int, platform: str, sig_path=None):
     return header, wire, crc
 
 
-def send_image(host: str, port: int, header: bytes, payload: bytes, timeout_s: int = 120, connected=None):
-    """One transfer: header, payload, then a half-close and a drain. Raises on
-    a connect or send error; `connected()` runs once the connection is up.
+class TcpTransport:
+    """The wire of a real rollout: one TCP transfer per robot and the plain-HTTP
+    health probe. `--self-test` swaps it for an in-memory one, so the test needs
+    no socket."""
 
-    Half-close: signal end-of-stream to the kernel without dropping the
-    connection. The kernel keeps draining its rx buffer until the OTA task
-    reads everything; only then is it safe for us to close. Without SHUT_WR +
-    a final read, the kernel hits FIN with data still in flight and reports
-    INCOMPLETE."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(timeout_s)
-        sock.connect((host, port))
-        if connected:
-            connected()
-        sock.sendall(header)
-        sock.sendall(payload)
-        try:
-            sock.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
-        # Drain any final bytes the kernel might send back (it doesn't, but
-        # this also blocks until the kernel closes its side gracefully).
-        sock.settimeout(60)
-        try:
-            while sock.recv(4096):
+    def send(self, host: str, port: int, header: bytes, payload: bytes, timeout_s: int = 120, connected=None):
+        """One transfer: header, payload, then a half-close and a drain. Raises on
+        a connect or send error; `connected()` runs once the connection is up.
+
+        Half-close: signal end-of-stream to the kernel without dropping the
+        connection. The kernel keeps draining its rx buffer until the OTA task
+        reads everything; only then is it safe for us to close. Without SHUT_WR +
+        a final read, the kernel hits FIN with data still in flight and reports
+        INCOMPLETE."""
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout_s)
+            sock.connect((host, port))
+            if connected:
+                connected()
+            sock.sendall(header)
+            sock.sendall(payload)
+            try:
+                sock.shutdown(socket.SHUT_WR)
+            except OSError:
                 pass
-        except (OSError, socket.timeout):
-            pass
+            # Drain any final bytes the kernel might send back (it doesn't, but
+            # this also blocks until the kernel closes its side gracefully).
+            sock.settimeout(60)
+            try:
+                while sock.recv(4096):
+                    pass
+            except (OSError, socket.timeout):
+                pass
+
+    def healthy(self, ip: str, port: int, timeout: int = 5) -> bool:
+        try:
+            with urlopen(f"http://{ip}:{port}/healthz", timeout=timeout) as r:
+                return r.status == 200
+        except (URLError, OSError):
+            return False
 
 
-def send_one(args):
+TCP = TcpTransport()
+
+
+def send_one(args, transport=TCP):
     header, payload, image_crc = load_image(args.kernel, args.version, args.platform, getattr(args, "sig", None))
     print(f"[OTA] Kernel: {args.kernel}")
     print(f"[OTA] Size:   {len(payload)} bytes")
@@ -198,8 +211,8 @@ def send_one(args):
     print(f"[OTA] Target: {args.platform} (id={PLATFORMS[args.platform]})")
     print(f"[OTA] Connecting to {args.host}:{args.port}...")
     try:
-        send_image(args.host, args.port, header, payload,
-                   connected=lambda: print("[OTA] Connected — sending header + payload..."))
+        transport.send(args.host, args.port, header, payload,
+                       connected=lambda: print("[OTA] Connected — sending header + payload..."))
         print(f"[OTA] Sent {OTA_HEADER_SIZE + len(payload)} bytes total")
         print("[OTA] Done. Run 'ota status' on the robot to verify.")
     except Exception as e:
@@ -216,15 +229,7 @@ def parse_inventory(path: str):
                 for r in csv.DictReader(f)]
 
 
-def health_check(ip: str, port: int, timeout: int = 5) -> bool:
-    try:
-        with urlopen(f"http://{ip}:{port}/healthz", timeout=timeout) as r:
-            return r.status == 200
-    except (URLError, OSError):
-        return False
-
-
-def deploy(args) -> int:
+def deploy(args, transport=TCP) -> int:
     header, payload, crc = load_image(args.kernel, args.version, args.platform, getattr(args, "sig", None))
     inventory = parse_inventory(args.inventory)
     if args.group:
@@ -242,7 +247,7 @@ def deploy(args) -> int:
 
     def send(robot):
         try:
-            send_image(robot[1], robot[2], header, payload)
+            transport.send(robot[1], robot[2], header, payload)
             return robot, True, "sent"
         except Exception as e:
             return robot, False, repr(e)
@@ -265,7 +270,7 @@ def deploy(args) -> int:
         sent_total += len(robots)
         print(f"Waiting {args.health_wait}s for health-check window…")
         time.sleep(args.health_wait)
-        unhealthy = [r for r in robots if not health_check(r[1], args.health_port)]
+        unhealthy = [r for r in robots if not transport.healthy(r[1], args.health_port)]
         if unhealthy:
             print(f"!! {len(unhealthy)} unhealthy after {stage}: " + ", ".join(r[0] for r in unhealthy))
             print("ABORT — fleet kept on previous slot via boot-loop rollback.")
@@ -275,45 +280,30 @@ def deploy(args) -> int:
     return 0
 
 
-# ── --self-test: a localhost receiver and health endpoint ────────────────────
+# ── --self-test: in-memory transport, no socket ──────────────────────────────
+
+class LoopbackTransport:
+    """Stands in for TcpTransport: every send is kept per (host, port) and the
+    health answer of a robot is a status code the test sets."""
+
+    def __init__(self, health=200):
+        self.got = {}
+        self.health = health
+
+    def send(self, host, port, header, payload, timeout_s=120, connected=None):
+        if connected:
+            connected()
+        self.got.setdefault((host, port), []).append(header + payload)
+
+    def healthy(self, ip, port, timeout=5):
+        return self.health == 200
+
+    def sent(self):
+        return [d for ds in self.got.values() for d in ds]
+
 
 def self_test() -> int:
     fails = []
-
-    def receiver(n):
-        """A listening socket that keeps what n connections send."""
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.bind(("127.0.0.1", 0))
-        srv.listen(n)
-        got = []
-
-        def loop():
-            for _ in range(n):
-                c, _ = srv.accept()
-                data = b""
-                while True:
-                    b = c.recv(65536)
-                    if not b:
-                        break
-                    data += b
-                got.append(data)
-                c.close()
-            srv.close()
-        t = threading.Thread(target=loop, daemon=True)
-        t.start()
-        return srv.getsockname()[1], got, t
-
-    def health(code):
-        class H(BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(code if self.path == "/healthz" else 404)
-                self.end_headers()
-
-            def log_message(self, *a):
-                pass
-        h = HTTPServer(("127.0.0.1", 0), H)
-        threading.Thread(target=h.serve_forever, daemon=True).start()
-        return h
 
     def quiet(fn, *a):
         old, sys.stdout = sys.stdout, open(os.devnull, "w")
@@ -334,13 +324,12 @@ def self_test() -> int:
         with open(img, "wb") as f:
             f.write(payload)
         ns = argparse.Namespace(kernel=img, version=7, platform="vf2", group="", canary=1, batch=1,
-                                parallel=2, health_wait=0, seed=0)
+                                parallel=2, health_wait=0, seed=0, health_port=9100)
 
         # One robot: what arrives is the header and the image, byte for byte.
-        port, got, t = receiver(1)
-        quiet(send_one, argparse.Namespace(**vars(ns), host="127.0.0.1", port=port))
-        t.join(10)
-        if got != [want]:
+        tr = LoopbackTransport()
+        quiet(send_one, argparse.Namespace(**vars(ns), host="127.0.0.1", port=1), tr)
+        if tr.sent() != [want]:
             fails.append("single send: the receiver did not get header + image")
 
         # A signed image: the flag is set, the header's size and CRC stay the image's,
@@ -348,35 +337,28 @@ def self_test() -> int:
         sig = os.path.join(d, "k.sig")
         with open(sig, "wb") as f:
             f.write(b"RSIG" + bytes(OTA_SIDECAR_LEN - 4))
-        port, got, t = receiver(1)
-        quiet(send_one, argparse.Namespace(**vars(ns), host="127.0.0.1", port=port, sig=sig))
-        t.join(10)
+        tr = LoopbackTransport()
+        quiet(send_one, argparse.Namespace(**vars(ns), host="127.0.0.1", port=1, sig=sig), tr)
         want_signed = build_header(len(payload), crc32(payload), 7, PLATFORMS["vf2"], OTA_FLAG_SIGNED) + payload + b"RSIG" + bytes(OTA_SIDECAR_LEN - 4)
-        if got != [want_signed]:
+        if tr.sent() != [want_signed]:
             fails.append("signed send: the receiver did not get header (flag SIGNED) + image + signature")
 
-        # A fleet of three, healthy: canary then two batches, every robot served.
-        port, got, t = receiver(3)
-        h = health(200)
         inv = os.path.join(d, "fleet.csv")
         with open(inv, "w") as f:
-            f.write("robot_id,ip,port,group\n" + "".join(f"r{i},127.0.0.1,{port},prod\n" for i in range(3)))
-        rc = quiet(deploy, argparse.Namespace(**vars(ns), inventory=inv, health_port=h.server_address[1]))
-        t.join(10)
-        h.shutdown()
-        if rc != 0 or got != [want] * 3:
-            fails.append(f"fleet, healthy: rc {rc}, {len(got)} of 3 robots got the image")
+            f.write("robot_id,ip,port,group\n" + "".join(f"r{i},10.0.0.{i},9000,prod\n" for i in range(3)))
+        dargs = argparse.Namespace(**vars(ns), inventory=inv)
+
+        # A fleet of three, healthy: canary then two batches, every robot served.
+        tr = LoopbackTransport(200)
+        rc = quiet(deploy, dargs, tr)
+        if rc != 0 or sorted(tr.got) != [(f"10.0.0.{i}", 9000) for i in range(3)] or tr.sent() != [want] * 3:
+            fails.append(f"fleet, healthy: rc {rc}, {len(tr.sent())} of 3 robots got the image")
 
         # CANARY: an unhealthy canary stops the rollout before the batches.
-        port, got, t = receiver(1)
-        h = health(503)
-        with open(inv, "w") as f:
-            f.write("robot_id,ip,port,group\n" + "".join(f"r{i},127.0.0.1,{port},prod\n" for i in range(3)))
-        rc = quiet(deploy, argparse.Namespace(**vars(ns), inventory=inv, health_port=h.server_address[1]))
-        t.join(10)
-        h.shutdown()
-        if rc != 2 or len(got) != 1:
-            fails.append(f"fleet, sick canary: rc {rc} (want 2), {len(got)} robots sent (want 1)")
+        tr = LoopbackTransport(503)
+        rc = quiet(deploy, dargs, tr)
+        if rc != 2 or len(tr.sent()) != 1:
+            fails.append(f"fleet, sick canary: rc {rc} (want 2), {len(tr.sent())} robots sent (want 1)")
     if fails:
         print("ota_send self-test FAILED:\n  " + "\n  ".join(fails))
         return 1

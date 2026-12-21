@@ -354,6 +354,20 @@ fn ring0_refuses_weaker_module() {
     }
 }
 
+/// A riscv64 kernel with Zicfilp not `n` requires landing pads, and no riscv64 module carries any: it refuses it, nothing written; with Zicfilp `n` it loads.
+/// **Canary** `hardening-ignored-canary`.
+#[test]
+fn ring0_riscv64_has_no_pads() {
+    let file = module("riscv64");
+    let mut h = host(Isa::Riscv64, KIT_NEAR);
+    h.platform.kernel.hardening = az::hardening::LANDING_PADS;
+    assert_eq!(h.load(&file, b"INA219.AZ", &EXPORTS).err(), Some(Refusal::Hardening(az::hardening::LANDING_PADS)));
+    let k = &h.platform.kernel;
+    assert!(k.seals.is_empty() && k.mem.iter().all(|&b| b == 0xa5) && k.entered == 0, "nothing written");
+    h.platform.kernel.hardening = 0;
+    assert!(h.load(&file, b"INA219.AZ", &EXPORTS).is_ok());
+}
+
 /// The INA219.AZ of x86_64 with its retpoline renamed away, rebound and
 /// re-signed.
 fn without_retpoline() -> Vec<u8> {

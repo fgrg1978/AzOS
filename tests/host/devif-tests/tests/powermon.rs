@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `PowerMon` interface over the INA219 chip source: its wire form, and the
-//! two hosts agreeing, which is what lets one caller serve both placements.
+//! Both hosts agree, which is what lets one caller serve either placement.
 
 use azos_devif::powermon::{ENDPOINT, ENDPOINT_NAME, RECORD_BYTES};
 use azos_devif::{outcome, Out, PowerMon, PowerMonCall, PowerMonClient, PowerMonDirect, PowerMonIdl, PowerMonPlaced, PowerStats, Sample, POWERMON_ID};
@@ -34,7 +33,6 @@ fn sampled() -> Ina219 {
     chip
 }
 
-/// The kernel host: the chip logic called directly.
 struct KernelHost(Ina219);
 impl PowerMon for KernelHost {
     fn read(&mut self) -> Out<Sample> {
@@ -45,8 +43,7 @@ impl PowerMon for KernelHost {
     }
 }
 
-/// The ring-3 host as `ina_drv` builds it: the same chip logic behind the
-/// generated dispatcher.
+/// Ring-3 host as `ina_drv` builds it: the same chip logic behind the generated dispatcher.
 struct Ring3Host(Ina219);
 impl PowerMon for Ring3Host {
     fn read(&mut self) -> Out<Sample> {
@@ -78,9 +75,6 @@ fn record(s: &Sample) -> [u8; RECORD_BYTES] {
     b
 }
 
-/// The table is the trait in order, both ops may be asked again, and a reply
-/// fits the message.
-///
 /// **Canary.** Drop `#[idempotent]` from `stats`: red.
 #[test]
 fn the_op_table_is_the_trait_and_every_op_may_be_asked_again() {
@@ -92,11 +86,8 @@ fn the_op_table_is_the_trait_and_every_op_may_be_asked_again() {
     assert_eq!(PowerMonIdl::ID, POWERMON_ID);
 }
 
-/// One `PowerMonPlaced` is either host: the same calls give the same record
-/// whether the chip logic is in this address space or behind a message.
-///
-/// **Canary.** Make `Ring3Host::read` add one to the record's first byte: red
-/// (the ring-3 answer is no longer the kernel's).
+/// The same calls give the same record whether the chip logic is in this address space or behind a message.
+/// **Canary.** Make `Ring3Host::read` add one to the record's first byte: red (the ring-3 answer is no longer the kernel's).
 #[test]
 fn the_placed_stub_reads_the_same_sample_in_either_host() {
     let mut direct: PowerMonPlaced<KernelHost, &Loop> = PowerMonPlaced::Direct(PowerMonDirect(KernelHost(sampled())));
@@ -118,8 +109,6 @@ fn the_placed_stub_reads_the_same_sample_in_either_host() {
     assert_eq!(lp.sent.get(), 2, "one message per call");
 }
 
-/// The request is the header alone; the reply carries the record and the
-/// stamp, and the counters of a monitor that has not been configured say so.
 #[test]
 fn the_wire_form_is_the_header_and_an_unconfigured_chip_is_not_ready() {
     let host = RefCell::new(Ring3Host(Ina219::new()));
@@ -133,9 +122,7 @@ fn the_wire_form_is_the_header_and_an_unconfigured_chip_is_not_ready() {
     assert!(!st.configured && st.samples == 0);
 }
 
-/// The kernel finds the endpoint by the name a topology grant gives it in the
-/// pool.
-///
+/// The kernel finds the endpoint by the name a topology grant gives it in the pool.
 /// **Canary.** Change `ENDPOINT_NAME`: red.
 #[test]
 fn the_pool_name_is_the_topology_name_without_its_prefix() {
@@ -143,12 +130,8 @@ fn the_pool_name_is_the_topology_name_without_its_prefix() {
     assert!(ENDPOINT_NAME.len() <= 24, "ENDPOINT_NAME_MAX");
 }
 
-/// Each op says whether it only reads: `read` and `stats` do, and any other
-/// request (another op number, another interface, a new op) is taken to act,
-/// so the kernel's call by name refuses it under containment.
-///
-/// **Canary.** Make `request_observes` answer `true` for any op of the
-/// interface: the unknown op is taken to read and the last two assertions fail.
+/// Any other request is taken to act, so the kernel's call by name refuses it under containment.
+/// **Canary.** Make `request_observes` answer `true` for any op of the interface: the unknown op is taken to read and the last two assertions fail.
 #[test]
 fn only_the_reading_ops_are_observing() {
     use azos_devif::powermon::{request_observes, OBSERVING_OPS};

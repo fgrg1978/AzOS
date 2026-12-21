@@ -46,7 +46,7 @@ pub struct ReadyList {
 }
 
 /// The empty list.
-#[allow(clippy::declare_interior_mutable_const)]
+#[allow(clippy::declare_interior_mutable_const, reason = "the constant is only an array initializer: every use makes a fresh value")]
 pub const EMPTY: ReadyList = ReadyList { head: AtomicU32::new(0), tail: AtomicU32::new(0), count: AtomicU32::new(0) };
 
 /// A stored slot as an index. Through `i32` because riscv64's `lw` already

@@ -1,20 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Per-robot safety checks. They run on the robot with the companion link
-//! down, Wi-Fi dead, or the companion off.
+//! Per-robot safety checks. They still run with the companion link down,
+//! Wi-Fi dead, or the companion off.
 //!
-//! The companion's policy (`policy/safety.py`) is the high-level layer.
-//! This module is the hard limit under it. L0 in the subsumption arbiter
+//! The companion's policy (`policy/safety.py`) is the layer above. These
+//! checks are the hard limit under it. L0 in the subsumption arbiter
 //! consumes the [`SafetyAction`] computed here. The always-on invariant is
 //! stated on the `layer_emergency_stop` call inside `arbitrate()`
 //! (`crates/domains/robot/behavior/src/arbiter.rs`).
-//!
-//! Wheeled checks tilt, battery, obstacle and speed. Drone checks tilt, a
-//! two-tier battery, GPS lock, the altitude ceiling and comms timeout.
-//! Humanoid checks tilt, battery and a fall from accel magnitude. Ackermann
-//! follows wheeled and adds the steering limit.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use crate::types::*;
 
 // Same numbers as `companion_protocol::{ROBOT_WHEELED, ROBOT_DRONE, ROBOT_HUMANOID, ROBOT_ACKERMANN}`.
@@ -31,9 +26,8 @@ pub const SAFETY_MAX_GYRO_MDPS: u32 = 90_000;
 /// of wall time.
 ///
 /// A raw `50_000_000` is 5 s only on the 10 MHz QEMU timer: 7.5 s on VF2
-/// (4 MHz), 1.25 s on K1 (24 MHz). Same class of bug as the tick-unit fix
-/// for `REMOTE_ACTION_MAX_AGE_S` in `layers.rs`. Nothing in the wheeled
-/// profile reads this. That robot has no comms-loss e-stop of its own, only
+/// (4 MHz), 1.25 s on K1 (24 MHz). Nothing in the wheeled profile reads
+/// this. That robot has no comms-loss e-stop of its own, only
 /// `sys_wdt`'s liveness timer and the unlatched, unrecorded stop in
 /// `rt_motor.rs`.
 ///
@@ -138,9 +132,8 @@ pub const SAFETY_MAX_TEMP_CDEG: i32 = 8500;
 pub const SAFETY_WARN_TEMP_CDEG: i32 = 7000;
 
 // Latch, release and safe mode live in `azos_actuation::estop`. Re-exported
-// so existing callers keep their path. `crate::estop` is that module
-// (`lib.rs`), which is also what a host suite sees when it pulls this file
-// in with `#[path]`.
+// so callers keep that path. `crate::estop` is that module (`lib.rs`),
+// which a host suite also sees when it pulls this file in with `#[path]`.
 pub use crate::estop::*;
 
 // Kconfig `ROBOT_TYPE_ID` (Robot menu). 0 is wheeled, and also robot type
@@ -222,21 +215,19 @@ pub fn cmd_low_confidence() -> bool {
 /// Last check between a motor command and PWM, at the `rt_motor_task`
 /// MotorCmd to PID to PWM chokepoint.
 ///
-/// Not unbypassable on its own. `rt_motor_task` is one caller of `motor_set`.
+/// Not the only path to the motors. `rt_motor_task` is one caller of `motor_set`.
 /// `sys_motor_speed` and `sys_motor_enable` reach the motors without this
 /// function. The actuation gate inside `motor_set`
-/// (`crates/domains/robot/robot/src/motor.rs`) is what calls this, and every
+/// (`crates/domains/robot/robot/src/motor.rs`) calls this, and every
 /// command source goes through that gate.
 ///
-/// L0 `safety_check` reacts to the world (obstacle, tilt, battery). This
-/// checks the command's own magnitude: a hard e-stop override, the per-type
+/// L0 `safety_check` reacts to the world (obstacle, tilt, battery). The
+/// check here is the command's own magnitude: a hard e-stop override, the per-type
 /// speed cap
 /// (`SAFETY_*_MAX_SPEED_PCT`), and a tighter cap when the companion marked
 /// the command low-confidence. `(speed_l, speed_r)` are percent, ±100.
-/// Returns the clamped pair.
 ///
-/// A couple of branches and two clamps. The cost is the code, not a
-/// measurement. Runtime assurance, not a formal proof.
+/// The cost is the code, not a measurement. Runtime assurance, not a formal proof.
 pub fn motor_envelope(speed_l: i32, speed_r: i32) -> (i32, i32) {
     // A latched e-stop returns zero, ahead of every cap.
     if estop_is_active() {
@@ -262,8 +253,7 @@ pub fn motor_envelope(speed_l: i32, speed_r: i32) -> (i32, i32) {
     (speed_l.clamp(-cap, cap), speed_r.clamp(-cap, cap))
 }
 
-/// Checks for the current robot type. L0 calls this every tick. The first
-/// violation wins.
+/// L0 calls this every tick. The first violation wins.
 pub fn safety_check(state: &SensorState) -> SafetyResult {
     // A latched e-stop wins, before any sensor check.
     if estop_is_active() {
@@ -286,17 +276,14 @@ pub fn safety_check(state: &SensorState) -> SafetyResult {
     }
 }
 
-/// Grace period on top of `SensorBus::imu_max_age_ns` (200 ms at the default
-/// rate, which is already what `imu_valid` means: a sample arrived and it
-/// is fresh).
+/// Grace on top of `SensorBus::imu_max_age_ns` (200 ms at the default rate,
+/// already what `imu_valid` means: a sample arrived and is fresh).
 ///
-/// With no further check, a dead IMU looks like a robot lying on its side,
-/// or a sensor that died, which is the case the staleness handling in
-/// `sensor_bus.rs` exists for. Treating the first invalid tick as a fault
-/// would stop the robot on a scheduling hiccup, or on the ticks between
-/// boot and the first sample. `check_common` skips the checks that need a
-/// reading for up to this long, then raises
-/// [`SafetyViolation::SensorIncoherent`].
+/// A dead IMU looks like a robot on its side, or like a dead sensor, which
+/// is why `sensor_bus.rs` keeps staleness separate. Stopping on the first
+/// invalid tick would halt the robot on a scheduling hiccup, or in the ticks
+/// before the first sample. `check_common` skips the checks that need a
+/// reading for this long, then raises [`SafetyViolation::SensorIncoherent`].
 pub const IMU_INCOHERENT_AFTER_TICKS: u64 = azos_time::TIMER_FREQ; // about 1 s, scaled per board
 
 /// Tick when the current `!imu_valid` stretch started, or 0 while the IMU
@@ -339,8 +326,7 @@ fn check_common(state: &SensorState) -> SafetyResult {
         };
         let elapsed = now.saturating_sub(since);
         if elapsed < IMU_INCOHERENT_AFTER_TICKS {
-            // Still inside the grace period. Skip the checks that need a
-            // reading. Do not stop yet.
+            // Inside the grace period: skip checks that need a reading. Do not stop yet.
             return SafetyResult::safe();
         }
         if !IMU_INCOHERENT_RECORDED.swap(true, Ordering::Relaxed) {
@@ -352,7 +338,6 @@ fn check_common(state: &SensorState) -> SafetyResult {
             violation: SafetyViolation::SensorIncoherent,
         };
     }
-    // A valid sample ends the stretch.
     IMU_INVALID_SINCE.store(0, Ordering::Relaxed);
     IMU_INCOHERENT_RECORDED.store(false, Ordering::Relaxed);
 
@@ -533,13 +518,13 @@ fn isqrt(n: u64) -> u64 {
 // scales at about 111 km per degree. Longitude uses an integer stand-in for
 // cos of the centre latitude. Usable within about 50 km of the equator.
 //
-// `sensor-ahrs` publishes GPS. `SensorBus::snapshot` writes
-// `SensorState.gps_*` in micro-degrees and zeroes quality and satellite
-// count once a fix is older than `gps_max_age_ns`, so a silent receiver
-// reads `Unknown` rather than its last `Inside`. The behavior loop arms
-// the fence once per boot, at the first trusted fix ([`geofence_arm_home`],
-// radius from Kconfig `GEOFENCE_RADIUS_M`). `geofence_set` has no other
-// production caller, so without that arm the fence stays off.
+// `SensorBus::snapshot` writes `gps_*` in micro-degrees and zeroes quality
+// and satellite count once a fix is older than `gps_max_age_ns`, so a silent
+// receiver reads `Unknown` rather than its last `Inside`. The behavior loop
+// arms the fence once per boot, at the first trusted fix
+// ([`geofence_arm_home`], radius from Kconfig `GEOFENCE_RADIUS_M`).
+// `geofence_set` has no other production caller, so without that arm the
+// fence stays off.
 //
 // On a breach, L0 turns `EmergencyStop` into `MotorOutput::some(0, 0)`
 // (`layers.rs`), [`geofence_breach_latch`] latches the e-stop so the
@@ -558,6 +543,7 @@ pub use self::geofence::*;
 mod geofence {
 use super::*;
 use azos_sync::SpinLock;
+use core::sync::atomic::AtomicU32;
 
 /// Fence centre and radius. The companion updates it under the lock.
 struct GeofenceConfig {
@@ -590,12 +576,12 @@ pub fn geofence_disable() {
     GEOFENCE.lock().radius_m = 0;
 }
 
-/// What a geofence evaluation established.
+/// What one fence check established.
 ///
-/// `Inside` and `Outside` are the only variants that mean a real position
-/// was checked against a real fence. `Disabled` and `Unknown` are separate
-/// so neither can be read as "checked, and inside". A `bool` hides that.
-/// `false` would mean both "inside" and "nobody knows".
+/// `Inside` and `Outside` are the only variants where a real position was
+/// checked against a real fence. `Disabled` and `Unknown` stay separate so
+/// neither can be read as "checked, and inside". A bool would make `false`
+/// mean both "inside" and "nobody knows".
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GeofenceStatus {
     /// No fence configured (`radius_m == 0`).
@@ -622,11 +608,11 @@ fn geofence_eval(lat_udeg: i32, lon_udeg: i32) -> GeofenceStatus {
     }
 }
 
-/// How far the position is from the fence centre and how far the fence
-/// reaches, both squared, in m²; `None` when no fence is configured.
+/// Offset from the centre, and the radius, both squared, in m².
+/// `None` when no fence is configured.
 ///
-/// The distance arithmetic lives here alone so that a verdict and the record
-/// of the breach that produced it cannot be computed two different ways.
+/// The arithmetic lives only here, so a verdict and the breach record
+/// cannot be computed two different ways.
 fn geofence_offsets(lat_udeg: i32, lon_udeg: i32) -> Option<(i64, i64)> {
     /// Metres per degree of latitude. Applied as `udeg * this / 1_000_000`.
     const LAT_M_PER_DEG_UDEG: i64 = 111_000;
@@ -660,8 +646,8 @@ fn geofence_offsets(lat_udeg: i32, lon_udeg: i32) -> Option<(i64, i64)> {
 /// One integer square root of [`geofence_offsets`]. Saturates at `u32::MAX`,
 /// so a nonsense position still records a number. Public so a smoke probe
 /// can report the same distance the latch recorded when
-/// [`geofence_breach_latch`] returns `None` because the behaviour loop
-/// already latched this breach.
+/// [`geofence_breach_latch`] returns `None`: the behaviour loop already
+/// latched this breach.
 pub fn geofence_overshoot_m(lat_udeg: i32, lon_udeg: i32) -> Option<u32> {
     let (dist_sq_m2, radius_m2) = geofence_offsets(lat_udeg, lon_udeg)?;
     let dist = isqrt_u64(dist_sq_m2.max(0) as u64);
@@ -760,7 +746,6 @@ impl PositionFix {
         }
     }
 
-    /// Trusted source, good fix, and still fresh.
     fn usable(&self, trusted: u32) -> bool {
         trusted & self.source.bit() != 0
             && self.quality == FixQuality::Good
@@ -834,10 +819,10 @@ fn current_fixes(state: &SensorState) -> [Option<PositionFix>; PositionSource::A
     out
 }
 
-/// Judge `fixes` against the fence. Any usable fix outside returns
-/// `Outside` and that fix. Otherwise one usable fix inside returns `Inside`.
-/// A stale fix, a poor fix, or a source the fence does not trust is not
-/// evidence, and with nothing else the result is `Unknown`.
+/// Any usable fix outside returns `Outside` and that fix. Otherwise one
+/// usable fix inside returns `Inside`. A stale fix, a poor fix, or a source
+/// the fence does not trust is not evidence; with nothing else the result
+/// is `Unknown`.
 pub fn geofence_judge(fixes: &[Option<PositionFix>], trusted: u32) -> (GeofenceStatus, Option<PositionFix>) {
     let mut verdict = GeofenceStatus::Unknown;
     let mut at = None;
@@ -914,8 +899,8 @@ pub fn geofence_armed() -> bool {
 static HOME_ARM_DONE: AtomicBool = AtomicBool::new(false);
 
 /// Arm the fence on the boot's first trusted fix, radius Kconfig
-/// `GEOFENCE_RADIUS_M`. This is the production caller of [`geofence_set`].
-/// The behavior loop calls it every tick and it acts once.
+/// `GEOFENCE_RADIUS_M`. Production calls [`geofence_set`] from here.
+/// The behavior loop calls it every tick, and it acts once.
 ///
 /// `Some((lat_udeg, lon_udeg, radius_m))` on the tick it arms, so the caller
 /// can report it. `None` before a trusted fix (a measured quality and

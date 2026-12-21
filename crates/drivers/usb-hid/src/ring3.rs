@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Ring-3 HID events. [`crate::HidClass`] is unchanged; its [`Sink`] here is [`RingSink`] (one word per event) and the kernel drains it into the kernel sink.
-//! Admission stays in the kernel (`usb-authorize`): the driver is offered only claims the kernel authorized.
+//! Ring-3 HID events. [`crate::HidClass`] stays as it is. [`RingSink`] is its [`Sink`]: one word per event. The kernel drains those words into the kernel sink.
+//! Admission stays in the kernel (`usb-authorize`). Only a claim the kernel authorized is offered.
 
 use azos_devif::outcome::{NO_RESOURCE, OK, UNSUPPORTED};
 use azos_devif::Out;
@@ -18,7 +18,7 @@ pub const POLICY: Policy = Policy { admit_hid: true, max_tier: u8::MAX, refuse_c
 
 pub const EVENT_CAP: u32 = 256;
 pub const UPPER_BYTES: usize = SpscRing::bytes(EVENT_CAP);
-/// The type byte of a word that says the interface is gone.
+/// Type byte: the interface is gone.
 const GONE: u64 = 0xff;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,7 +31,7 @@ fn pack(dev: u8, ty: u64, code: u16, value: u32) -> u64 {
     dev as u64 | ty << 8 | (code as u64) << 16 | (value as u64) << 32
 }
 
-/// The word's meaning, or `None` for an interface the driver does not have.
+/// What the word means. `None` when it names an interface this driver does not have.
 pub fn unpack(w: u64) -> Option<Item> {
     let (dev, ty, code, value) = (w as u8, (w >> 8) as u8, (w >> 16) as u16, (w >> 32) as u32);
     if dev as usize >= MAX_BINDS && !cfg!(feature = "canary-ring3-event-dev") {
@@ -42,7 +42,7 @@ pub fn unpack(w: u64) -> Option<Item> {
 
 pub struct RingSink {
     ring: SpscRing,
-    /// An event was pushed since the last [`RingSink::take_pushed`]: the kernel is owed a wake.
+    /// A word landed since [`RingSink::take_pushed`]. The kernel still owes a wake.
     pushed: bool,
     pub dropped: u32,
 }
@@ -76,7 +76,7 @@ impl Sink for RingSink {
     }
 }
 
-/// The words are the driver's. One that names no interface counts in `strikes` and is dropped. Returns how many were taken.
+/// The driver's own words. One that names no interface counts in `strikes` and is dropped.
 pub fn drain(ring: &SpscRing, sink: &mut dyn Sink, strikes: &mut u32) -> u32 {
     let mut n = 0;
     while n < EVENT_CAP {
@@ -94,14 +94,14 @@ pub fn drain(ring: &SpscRing, sink: &mut dyn Sink, strikes: &mut u32) -> u32 {
     n
 }
 
-/// Where a claim the kernel was offered stands before the driver sees it.
+/// How far a claim got before the driver is shown it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
     Free,
     /// Taken from the core, not yet looked at.
     New,
     Offered,
-    /// The policy refused the device: nothing more happens until it goes.
+    /// Policy refused it. Held here until the device leaves.
     Refused,
 }
 
@@ -118,14 +118,14 @@ const FREE: Entry = Entry { stage: Stage::Free, claim: Claim(0), vid_pid: 0, tri
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Turn {
-    /// Wake the driver sleeping on the word at this address (`SYS_FUTEX_WAKE`'s kernel twin).
+    /// Address of the word a sleeping driver waits on (`SYS_FUTEX_WAKE`'s kernel twin).
     pub wake_driver: Option<usize>,
     pub events: u32,
-    /// The driver broke the region's contract often enough that it was cut off in this turn: its pipes are closed and it is offered nothing more.
+    /// Cut off this turn after breaking the region contract. Pipes are closed, and nothing more is offered.
     pub cut_off: bool,
 }
 
-/// Kernel stand-in for [`HidClass`]. Admission stays here: the `usb-authorize` record is the kernel's, so only a device the policy accepted is offered.
+/// Kernel stand-in for [`HidClass`]. The `usb-authorize` record is written here, and only a device the policy accepted is offered.
 pub struct Proxy<'q> {
     bridge: Bridge<'q>,
     view: View,
@@ -157,7 +157,7 @@ impl<'q> Proxy<'q> {
         self.entries.iter().filter(|e| e.stage == Stage::Offered).count()
     }
 
-    /// After the core's service. Nothing is offered or served once the driver was cut off.
+    /// After the core's service. A cut-off driver is left alone.
     pub fn poll<R: Regs, M: Memory, C: Clock>(&mut self, usb: &mut Usb<'q, R, M, C>, sink: &mut dyn Sink) -> Turn {
         let mut turn = Turn::default();
         if self.cut {
@@ -193,7 +193,7 @@ impl<'q> Proxy<'q> {
     }
 }
 
-/// Words of the driver's event ring that named no interface, after which it is cut off.
+/// Unknown-interface words accepted before the driver is cut off.
 const MAX_STRIKES: u32 = 8;
 
 impl UsbClass for Proxy<'_> {

@@ -1,0 +1,961 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# crates/net/stack/Kconfig.net — Ethernet and the TCP/IP stack
+#
+# All network constants with defaults matching the
+# current codebase values from crates/net/stack/src/*.
+
+config NET
+    bool "TCP/IP stack: bring-up, the net-poll task and the network clients"
+    # cargo-feature: net
+    default y
+    help
+      Kernel feature `net`. With it, the boot brings the network up (the
+      CONFIG.INI address, the NIC probe, `net_init`, the firewall and static
+      routes of the topology, the OTA receiver when CONFIG.INI names its
+      port, the SNTP client with NTP_CLIENT, the boot's protocol
+      conformance and loopback checks), and creates the net-poll task once a
+      NIC is bound: at boot, or when a NIC comes later (the USB network
+      function). A boot with no NIC has no net-poll task; a loopback
+      connection then has no TCP timers running (no in-tree user opens TCP
+      to its own address without a NIC; UDP loopback is delivered inline).
+
+      Off: none of that is compiled. The stack crate itself (crates/net/stack)
+      is still linked: the syscall, recovery and actuation crates call it
+      without a feature of their own, so a socket call answers as on a
+      machine with no interface (open: a `net` feature for those crates).
+      The NIC drivers stay too (their own Kconfig symbols); their interrupt
+      wakes no task.
+
+      Cost when set: the net-poll task (with its own stack) while a NIC is
+      bound, and the bring-up above. The same on riscv64, aarch64 and x86_64.
+
+# ---------------------------------------------------------------------------
+# Ethernet / IP
+# ---------------------------------------------------------------------------
+config TCP_BUF_SIZE
+    int "TCP per-connection receive and send ring (bytes)"
+    range 8192 1048576
+    default 16384  if HWCLASS_SERVER
+    default 16384  if USE_GATEWAY && (HWCLASS_SBC || HWCLASS_DESKTOP)
+    default 131072
+    help
+      Size of each of the two static rings of one TCP connection, the
+      receive ring and the send ring (crates/net/stack/src/tcp.rs rx_buf and
+      tx_buf).  Must be a power of two, and at least 8192 so that the
+      send ring holds a few full-size segments of headroom for loss
+      recovery; crates/core/limits/build.rs rejects anything else.
+
+      Read from .config: tcp.rs TCP_BUF_SIZE = azos_limits::TCP_BUF_SIZE.
+      Derived from it in tcp.rs: the send ring (TCP_SND_BUF_SIZE), the
+      window of a SYN and of an unscaled connection
+      (min(TCP_BUF_SIZE - 1, 65535)), the window-scale shift a SYN offers
+      (the smallest that covers TCP_BUF_SIZE - 1: 1 at 131072, 0 at 65536
+      or less), the initial ssthresh and the cwnd cap.
+
+      Per profile: 131072 (128 KiB) for edge and embedded, 16384 (16 KiB)
+      for fleet.  One connection is size_of::<TcpConn>() =
+      2 × TCP_BUF_SIZE + 6,168 B, and the table of TCP_MAX_CONNS of them
+      is made at boot from a kernel cache of page frames, not from .data or
+      .bss: 8 × 268,312 B for edge, 4 × 268,312 B for embedded,
+      1024 × 38,936 B = 38.0 MiB for fleet (262 MiB at 131072).
+      Larger rings improve throughput
+      on high-latency links (BDP = RTT × bandwidth).
+
+      Embedded's memory is not budgeted: there is no embedded linker
+      script and no gate build row, and the measured image is 5.6 MiB
+      against the < 1 MiB SRAM HWCLASS_EMBEDDED states.  131072 stays on
+      embedded until that budget (target board and RAM, linker script,
+      gate build row), which is queued, exists.
+
+      At fleet's 16384 the shift this end offers is 0, so a two-node run
+      of a fleet build prints wscale=<peer>/0.
+
+      Memory: the rings are part of the connection table, which is made at
+      boot and is not in the image (the limits_cost.py sweep measures no
+      static growth): 2 x TCP_MAX_CONNS B of RAM per byte of ring, 16 B per
+      byte at edge's 8 connections, so 2 MiB of the 2.05 MiB table is rings.
+      See TCP_MAX_CONNS for the per-connection figures.  Ceiling: a power of
+      two in 8192..1,048,576 (build.rs refuses anything else).
+
+# ---------------------------------------------------------------------------
+# TCP acknowledgements (RFC 1122 4.2.3.2, RFC 5681 4.2) and receive-path waits
+# ---------------------------------------------------------------------------
+config TCP_DELACK_MS
+    int "TCP delayed-ACK bound (ms); 0 = acknowledge every segment at once"
+    range 0 500
+    default 40
+    help
+      Longest an in-order data segment's acknowledgement may be held
+      (crates/net/stack/src/tcp.rs, TCP_DELACK_TICKS). An ACK held this
+      long is sent from tcp_tick; one the receive path sends earlier
+      (TCP_DELACK_SEGS, TCP_DELACK_PASS_FLUSH, out-of-order data, a
+      closing window) or one that rides on our own data leaves sooner.
+      40 ms is Linux's minimum delayed-ACK timeout (TCP_DELACK_MIN);
+      RFC 1122 caps it at 500 ms and RFC 5681 at "less than 500 ms".
+
+      0 restores the earlier behaviour, one pure ACK per in-order
+      segment, and is the canary for the coalescing.
+
+      Cost: .bss per connection (deadline + counters); a pure ACK saved is a
+      frame build, a TX lock and a doorbell. The same on riscv64, aarch64 and
+      x86_64: the bound is a protocol figure, not an ISA one. Lower it when a
+      peer runs Nagle with small writes and no TCP_NODELAY and
+      TCP_DELACK_PASS_FLUSH is n (each small write then waits this long for
+      its ACK).
+
+config TCP_DELACK_SEGS
+    int "Full-sized segments received before an immediate ACK"
+    range 1 16
+    default 2
+    help
+      RFC 1122 4.2.3.2 / RFC 5681 4.2: an ACK SHOULD be generated for at
+      least every second full-sized segment. Once this many SMSS of
+      in-order data are unacknowledged the receive path sends the ACK
+      at once (tcp.rs, process_inbound_payload). 2 is the RFC and Linux
+      figure; 1 acknowledges every full-sized segment (the sender's
+      slow start grows fastest, twice the ACK frames). Higher values
+      cut ACK frames further but slow a sender's congestion window
+      growth (RFC 3465 byte counting is capped at 2 SMSS per ACK).
+
+      Cost: none in RAM; one compare per in-order segment.
+
+config TCP_EPHEMERAL_PORT_MIN
+    int "Lowest local port a TCP connect may pick"
+    range 1024 65535
+    default 49152
+    help
+      A connect that names no local port (NODE_CONNECT, the companion link,
+      the camera link) takes a free one from
+      TCP_EPHEMERAL_PORT_MIN..TCP_EPHEMERAL_PORT_MAX (tcp.rs,
+      TcpLayer::ephemeral_port). A port is free while no connection
+      that is not Closed holds it, TIME-WAIT included, and a cursor
+      seeded from boot entropy walks the range so two consecutive
+      connects never reuse a 4-tuple. 49152..65535 is the IANA dynamic
+      range (RFC 6335); Linux defaults to 32768..60999.
+
+      Cost: no RAM; one connection-table scan per port tried, at
+      connect only. Lower it to widen the range for a fleet node that
+      dials many peers; keep it above every port a service listens on.
+      Same default on every ISA and profile.
+
+config TCP_EPHEMERAL_PORT_MAX
+    int "Highest local port a TCP connect may pick"
+    range 1024 65535
+    default 65535
+    help
+      Upper end of the ephemeral range (see TCP_EPHEMERAL_PORT_MIN);
+      must not be below it (crates/net/stack/src/tcp.rs asserts this at
+      compile time). Cost: none.
+
+config TCP_DELACK_PASS_FLUSH
+    bool "Flush held ACKs at the end of each network poll pass"
+    default y
+    help
+      y: every ACK held during one net_poll pass (one RX drain) leaves
+      when the pass ends, one per connection, so ACK latency is at most
+      one pass and a burst of N segments costs about N / 2 pure ACKs.
+      n: held ACKs wait for our own data to carry them, for
+      TCP_DELACK_SEGS, or for TCP_DELACK_MS (the Linux behaviour; a
+      request/response peer then gets the ACK on our reply).
+
+      Cost: one connection-table scan per pass while any ACK is held
+      (skipped by a flag otherwise). Same default on every ISA and
+      profile until a board measurement says otherwise.
+
+config TCP_WINDOW_UPDATE_SHIFT
+    int "Window update sent at once when the edge moves by ring >> N"
+    range 0 8
+    default 3 if TCP_BUF_SIZE < 32768
+    default 2
+    help
+      crates/net/stack/src/tcp.rs, TCP_WINDOW_UPDATE_BYTES = TCP_BUF_SIZE >> N.
+      A recv() that opens the receive window by at least this much sends
+      the window update as a pure ACK at once; a smaller opening is held
+      like a delayed ACK (TCP_DELACK_MS) and rides on the next data ACK
+      or the end of the next poll pass. Linux's half-window rule
+      (tcp_cleanup_rbuf) also applies.
+
+      Larger N: more, earlier updates; a sender limited by our ring
+      (BDP > TCP_BUF_SIZE) keeps more of it in flight. Smaller N: fewer
+      pure ACKs. Measured on the host stack-to-stack harness (20 ms RTT,
+      ring-limited, tests/host/net-tests tcp_throughput), B/RTT against
+      acknowledging every segment (TCP_DELACK_MS=0): 128 KiB ring, N=2:
+      98.8%; 64 KiB: 97.7%; 32 KiB: 95.4% (N=3 the same); 16 KiB (fleet):
+      N=2 72.9% (a 4 KiB step is under three segments of an eleven-segment
+      window, and the held update stalls the sender), N=3 100% for 0.90
+      pure ACKs per data segment against 1.36. Hence 3 below a 32 KiB ring.
+
+      Cost: none in RAM; one compare per recv() that returns data. The
+      same on riscv64, aarch64 and x86_64.
+
+config TCP_TIMESTAMPS
+    bool "TCP timestamps (RFC 7323): RTT measurement and PAWS"
+    default y
+    help
+      Every SYN this node sends offers the Timestamps option, and a SYN
+      that offers it is answered with it. Once both SYNs carried it, every
+      segment of the connection carries the sender's clock (milliseconds
+      plus a per-connection offset, RFC 7323 §7.1) and echoes the peer's
+      (crates/net/stack/src/tcp.rs, TcpConn::seg_opts):
+      - RTTM: every ACK of new data is an RTT sample, retransmissions
+        included (the echo says which transmission it answers, so Karn's
+        rule is not needed);
+      - PAWS: a segment whose clock is behind the newest one taken is
+        refused (answered with an ACK), so an old duplicate cannot land
+        in the window after the sequence space wraps (4 GiB of traffic).
+      Linux, FreeBSD, Windows and Apple turn it on by default.
+
+      Cost when set: .bss per connection; the option in every segment of a
+      negotiated connection, taken out of its payload, and one option walk per
+      inbound segment. SACK blocks share the option space with it: at most
+      three per ACK instead of four, and the out-of-order queue holds at most
+      three segments so that every one is reported. Off: no SYN offers it and
+      a SYN that does is answered without it. The same on riscv64, aarch64 and
+      x86_64.
+
+config TCP_ECN
+    bool "TCP Explicit Congestion Notification (RFC 3168)"
+    default y
+    help
+      Our SYN asks for ECN (ECE and CWR), a SYN that asks for it is agreed
+      to, and on a connection where both ends did
+      (crates/net/stack/src/tcp.rs):
+      - new data leaves ECT(0), so a router may mark it (CE) instead of
+        dropping it; SYNs, pure ACKs, retransmissions and probes leave
+        Not-ECT (RFC 3168 §6.1.4-6.1.6);
+      - a CE mark is echoed (ECE) on every segment until the sender says
+        it reacted (CWR), and its ACK leaves at once;
+      - an echo halves the congestion window, as a loss would, at most once
+        per window of data and not again inside a loss recovery.
+      A SYN retry asks for no ECN, so a path that drops ECN-setup SYNs
+      still connects (§6.1.1.1). Linux answers ECN by default and asks for
+      it where configured; Apple asks.
+
+      Cost when set: .bss per connection; a compare per inbound segment. Off:
+      no SYN asks for ECN and none is agreed to. The same on riscv64, aarch64
+      and x86_64.
+
+config TCP_SYNCOOKIES
+    bool "TCP SYN cookies under a SYN flood (RFC 4987)"
+    default y
+    help
+      A listener whose half-open connections fill their cap (half the
+      connection table), or a table with no free slot, answers a further
+      SYN with a SYN-ACK whose sequence number is a cookie: a keyed MAC of
+      the 4-tuple, the peer's ISN and a 64 s clock, with the peer's MSS in
+      two bits (crates/net/stack/src/tcp.rs, cookie_make). No slot is taken
+      until the third leg comes back with it, so a flood of spoofed SYNs
+      costs the table nothing. With Timestamps the cookie also carries the
+      Window Scale, SACK and ECN the SYN offered (in our TSval's low bits);
+      without them the connection has the MSS only. A cookie is valid for
+      64 to 128 s, and only while cookies have been sent in the last 128 s.
+      Linux and FreeBSD turn it on by default.
+
+      Off: the listener reaps its oldest half-open connection for the new
+      SYN instead (U06-7): a sustained flood churns the table but never
+      deafens the listener.
+
+      Cost when set: no RAM; one HMAC-SHA256 per SYN under pressure and per
+      third leg that matches no connection. The same on riscv64, aarch64
+      and x86_64.
+
+config TCP_ACCEPT_BACKLOG
+    int "Connections a listener holds that the application has not accepted"
+    range 1 65536
+    default 2 if HWCLASS_EMBEDDED
+    default 8 if HWCLASS_SERVER
+    default 4
+    help
+      A peer that completes the handshake owns a connection slot until the
+      application accepts and closes it. Past this many established,
+      unaccepted connections on one listening port, a further SYN (and a
+      further third leg of a cookie handshake) is dropped, so one port
+      cannot fill the connection table with connections nobody serves.
+      The peer retries; a slot frees when the application accepts.
+
+      Cost: none in RAM or code. Each SYN to a listening port counts the
+      table once (TCP_MAX_CONNS entries). The same on riscv64, aarch64 and
+      x86_64.
+
+config TCP_OUTBOUND_RESERVE
+    int "Connection slots kept for connections this node opens"
+    range 0 65536
+    default 1
+    help
+      The last free slots of the connection table are not given to
+      connections a peer opens (a SYN to a listening port, the third leg of
+      a cookie handshake). The companion link, an update fetch or any
+      other dial of our own always finds a slot, whatever the inbound
+      load. 0 disables the reserve.
+
+      Cost: this many slots less for inbound connections: at the default
+      one of TCP_MAX_CONNS. No RAM or code. The same on riscv64, aarch64
+      and x86_64.
+
+config NET_WAIT_SLOTS
+    int "Tasks that can wait on one kind of network event at once"
+    range 1 64
+    default 2 if HWCLASS_EMBEDDED
+    default 16 if HWCLASS_SERVER
+    default 8
+    help
+      crates/net/stack/src/wait.rs, NET_WAIT_SLOTS: a task waiting for a TCP
+      handshake, an incoming connection, the send window (one queue) or an
+      ARP reply (another) registers its TID here and is woken by the
+      receive path when the event lands, instead of sleeping 1 ms and
+      looking again. A waiter beyond this many falls back to that poll;
+      nothing is lost, only latency and wakes.
+
+      Cost: .bss per slot per queue (2 queues + 1 DNS slot), the same on
+      riscv64, aarch64 and x86_64. A notify with no waiter is one atomic load;
+      with waiters, one scan of the slots and a scheduler wake per waiter.
+
+config NET_DNS_TIMEOUT_MS
+    int "How long one DNS query waits for its answer (ms)"
+    range 100 30000
+    default 2000
+    help
+      crates/net/stack/src/dns.rs, resolve_with_yield: the bound on one
+      query (was a literal 2 s). The resolver is woken by the answer
+      (NET_WAIT_SLOTS), so this is only what an unanswered query costs
+      its caller.
+
+      Cost: none in RAM. The same on every ISA; raise it on slow uplinks.
+
+config TCP_RECV_MAX_PER_CALL
+    int "Most bytes one TCP recv() copies out"
+    range 512 65536
+    default 1024 if HWCLASS_EMBEDDED
+    default 4096
+    help
+      crates/net/stack/src/tcp.rs, TCP_RECV_MAX_PER_CALL: the copy out of
+      the receive ring runs with the TCP lock held, so this bounds that
+      hold (a short read is ordinary TCP; callers loop).
+
+      Cost: none in RAM; up to this many byte copies under the TCP lock
+      per call (~1 instruction per byte on riscv64, aarch64 and x86_64).
+      Raise it for bulk receivers on a core with no other network user.
+
+config NET_RX_DRAIN_PER_POLL
+    int "Frames drained from the NIC per net_poll pass"
+    range 1 1024
+    default 16 if HWCLASS_EMBEDDED
+    default 64
+    help
+      crates/net/stack/src/lib.rs, net_poll: the most frames one pass takes
+      off the receive ring before it ends (and flushes held ACKs, see
+      TCP_DELACK_PASS_FLUSH). 64 is one line-rate burst; a smaller bound
+      shortens the pass on a small core at the price of more passes.
+
+      Cost: none in RAM; bounds the pass at about this many frames' worth
+      of protocol work (~2,000-5,000 instructions each on riscv64,
+      aarch64 and x86_64).
+
+# ---------------------------------------------------------------------------
+# Interfaces, routes and packet sockets (NET-IFS)
+# ---------------------------------------------------------------------------
+
+config NET_MAX_INTERFACES
+    int "Network interfaces the stack can hold"
+    range 1 8
+    default 2 if HWCLASS_EMBEDDED
+    default 4
+    help
+      crates/net/stack/src/ip.rs, MAX_IFS: the interface registry (ifindex 1
+      is the primary one; named eth0, eth1, ... in registration order), and
+      with it the number of ARP caches and outstanding-request tables
+      (crates/net/stack/src/arp.rs). An interface is one NIC the driver
+      layer reports ready; NICs beyond this are left unused.
+
+      Cost: the registry entry per interface (.bss) plus one ARP cache and one
+      outstanding-request table each (ARP_CACHE_SIZE, ARP_PENDING_SIZE), the
+      same on riscv64, aarch64 and x86_64. The static routes
+      (TOPOLOGY_MAX_ROUTES) take an entry each in the routing table. A route
+      lookup scans them all.
+
+config NET_PACKET_SOCKETS
+    int "Raw layer-2 (AF_PACKET) sockets open at once"
+    range 0 8
+    default 1 if HWCLASS_EMBEDDED
+    default 2
+    help
+      crates/net/stack/src/socket.rs, PACKET_SOCKETS: how many AF_PACKET
+      sockets can exist at once, kernel-owned only (a gPTP or LLDP
+      service). Each owns a receive ring of NET_PACKET_RX_SLOTS frames;
+      0 refuses the socket type (the receive pass then costs one relaxed
+      load per frame for it).
+
+      Cost: a small record + NET_PACKET_RX_SLOTS frame buffers of RAM per
+      socket (.bss), the same on riscv64, aarch64 and x86_64.
+
+config NET_PACKET_RX_SLOTS
+    int "Frames queued per AF_PACKET socket"
+    range 1 64
+    default 2 if HWCLASS_EMBEDDED
+    default 4
+    help
+      crates/net/stack/src/socket.rs, PACKET_RX_SLOTS: the receive ring of each
+      packet socket. A frame that arrives with the ring full is counted and
+      dropped (the oldest stays): a reader that falls behind loses the
+      newest traffic, as a UDP socket does.
+
+      Cost: a frame buffer of RAM per slot per socket (.bss), see
+      NET_PACKET_SOCKETS.
+
+config NET_NIC_QUEUES
+    bool "Ring-3 packet rings on a NIC queue (Cap<NicQueue>, QUEUE_NICQ_*)"
+    default y
+    help
+      crates/net/stack/src/nic_queue.rs, crates/core/syscall/src/nicq.rs: a
+      program whose topology row holds a NIC queue (`nicq.eth1.0`) may take
+      it from the kernel's stack and run it on a pair of rings it made, in
+      the netmap and AF_XDP shape: what arrives on the queue is pushed on
+      its receive ring with a timestamp, what it pushes on its transmit ring
+      leaves on a kick (QUEUE_NICQ_KICK). The stack sees nothing of a taken
+      queue. The primary interface and the interface the route to the link
+      peer (the companion, which carries the e-stop) leaves by are never handed
+      over: the attach is refused and recorded (Rule::NicQueue). Every NIC
+      the stack drives has one queue pair, so taking it takes the NIC. The
+      frames of one kick share a doorbell; a frame that asked for a stamp is
+      announced at once. Stamps are
+      the kernel's, read at the driver boundary, and flagged so: no NIC
+      driver in the tree reads the hardware's yet.
+
+      n: the attach answers -ENOSYS.
+
+      Cost: one byte per interface (.bss), one attachment record per
+      interface (.bss, the same on riscv64, aarch64 and x86_64) and, per frame
+      of a taken queue, a copy into the ring instead of the stack's work.
+
+# ---------------------------------------------------------------------------
+# ARP, DNS and UDP tables (were literals in crates/net/stack)
+# ---------------------------------------------------------------------------
+
+config ARP_CACHE_SIZE
+    int "ARP cache entries"
+    range 4 256
+    default 64 if USE_GATEWAY && (HWCLASS_SBC || HWCLASS_DESKTOP)
+    default 16
+    help
+      crates/net/stack/src/arp.rs, ARP_CACHE_SIZE. USE_GATEWAY on the
+      Edge profile starts it at 64.
+
+      Computed cost: 96 B on riscv64, 96 B on aarch64, 96 B on x86_64 of RAM
+      per unit (tools/bench/limits_cost.py).
+
+      The figure covers the cache of every interface (ARP_TABLES, .bss: one
+      cache for each of NET_MAX_INTERFACES).
+
+config ARP_PENDING_SIZE
+    int "Outstanding ARP requests remembered"
+    range 2 64
+    default 16 if USE_GATEWAY && (HWCLASS_SBC || HWCLASS_DESKTOP)
+    default 8
+    help
+      crates/net/stack/src/arp.rs, ARP_PENDING_SIZE: requests whose reply
+      is still eligible to be accepted. USE_GATEWAY on the Edge
+      profile starts it at 16.
+
+      Computed cost: 64 B on riscv64, 64 B on aarch64, 64 B on x86_64 of RAM
+      per unit (tools/bench/limits_cost.py).
+
+      The figure covers the table of every interface (ARP_PENDING, .bss: one
+      table for each of NET_MAX_INTERFACES).
+
+config DNS_CACHE_SIZE
+    int "DNS cache entries"
+    range 1 64
+    default 16 if USE_GATEWAY && (HWCLASS_SBC || HWCLASS_DESKTOP)
+    default 4
+    help
+      crates/net/stack/src/dns.rs, DNS_CACHE_SIZE. USE_GATEWAY on the
+      Edge profile starts it at 16.
+
+      Computed cost: 288 B on riscv64, 288 B on aarch64, 288 B on x86_64 of
+      RAM per unit (tools/bench/limits_cost.py).
+
+      One entry holds a name of up to 253 characters, its address and its
+      expiry (DNS_CACHE, .bss).
+
+config DNS_CACHE_MAX_TTL
+    int "Longest a DNS answer is cached (seconds)"
+    range 1 86400
+    default 300
+    help
+      crates/net/stack/src/dns.rs, cache_result: an answer is kept for the
+      TTL of its record, never longer than this, and not at all for TTL 0.
+      Lower it where names move quickly; raise it on a link where a lookup
+      is dear.
+
+      Cost: none in RAM. The same on every ISA.
+
+config UDP_MAX_SOCKETS
+    int "UDP sockets (bound ports) the stack holds"
+    range 4 64
+    default 8
+    help
+      crates/net/stack/src/udp.rs: the table of bound UDP ports, each with
+      UDP_RX_SLOTS datagram slots. The kernel's own clients (DHCP, DNS, NTP,
+      TFTP, PTP) bind from it too. Dispatch scans the socket identities
+      for each arriving datagram. Each socket also has IPv6 peer storage
+      and a receive ring sized by UDP_RX_SLOTS.
+
+config UDP_RX_SLOTS
+    int "Datagrams queued per UDP socket"
+    range 2 64
+    default 16 if USE_GATEWAY && (HWCLASS_SBC || HWCLASS_DESKTOP)
+    default 4
+    help
+      crates/net/stack/src/udp.rs, UDP_RX_SLOTS: the receive ring of each
+      UDP socket. USE_GATEWAY on the Edge profile starts it at 16.
+      Must be a power of two (the ring index is a mask);
+      crates/core/limits/build.rs refuses any other value.
+
+      Computed cost: 12032 B on riscv64, 12032 B on aarch64, 12032 B on x86_64
+      of RAM per unit (tools/bench/limits_cost.py).
+
+      The figure covers one datagram slot in each of UDP_MAX_SOCKETS sockets
+      (the UDP table, .bss); it does not depend on MAX_SOCKETS.
+
+# ---------------------------------------------------------------------------
+# Firewall (crates/net/stack/src/filter.rs, installed by kernel/src/boot/net.rs)
+# ---------------------------------------------------------------------------
+
+config FIREWALL_INBOUND_DROP
+    bool "Firewall: drop inbound packets no rule accepts"
+    default y if USE_GATEWAY
+    default n
+    help
+      The default policy of the packet filter for packets addressed to this
+      node (and for packets it would route, the forward hook): what happens
+      to a packet no `[firewall.NAME]` row of CAPS.TOML matches. Off: it is
+      accepted. On: it is dropped unless it belongs to a TCP or UDP flow this
+      node opened, or one an accepted rule opened, and the peer has answered.
+      Outbound packets are accepted by default either way; a row can still
+      refuse them. ICMP is stateless: a gateway that wants echo replies or
+      "unreachable" errors back declares a row for them, and so for the DHCP
+      reply (udp port 68) and the IGMP queries (proto any, the router).
+
+      IPv6 gets the same policy. The one exception is Neighbour Discovery:
+      ICMPv6 types 133 (Router Solicitation), 134 (Router Advertisement),
+      135 (Neighbour Solicitation), 136 (Neighbour Advertisement) and 137
+      (Redirect) with hop limit 255 are never dropped by this default, so
+      address resolution and SLAAC keep working; a row can still refuse them.
+      Every other ICMPv6 type, echo included, is dropped like ICMP.
+
+      On by default under USE_GATEWAY. With this off and no row that refuses
+      anything the filter is not installed at all and the stack pays one
+      branch per packet.
+
+      Cost: none in RAM or code size of its own; the tables below.
+
+config FIREWALL_CONNTRACK_MAX
+    int "Firewall: tracked TCP/UDP flows"
+    range 16 8192
+    default 64 if HWCLASS_EMBEDDED
+    default 1024 if USE_GATEWAY
+    default 256
+    help
+      Size of the flow table the firewall keeps so that the answer to a
+      packet this node sent (or to one a rule let in) passes whatever the
+      rules say (crates/net/stack/src/filter.rs, CT_SLOTS). The table is 4-way
+      set-associative, keyed by the 5-tuple with a boot-random seed: the
+      value is rounded down to a multiple of 4, and a flow whose set is full
+      of live entries is refused, never the table grown. Within a set a
+      new flow evicts, in this order, an expired entry, then the oldest one
+      that has not been answered (or is closing), so a flood of new flows
+      cannot push out an established one. The table is kept only when a rule or
+      the inbound policy can refuse something a reply must still pass.
+
+      Cost: RAM per entry (the filter's table, .bss; whole IPv6 addresses),
+      the same on riscv64, aarch64 and x86_64.
+
+config FIREWALL_UDP_TIMEOUT_S
+    int "Firewall: idle timeout of a tracked UDP flow (s)"
+    range 1 3600
+    default 60
+    help
+      A UDP flow with no packet in either direction for this long is
+      forgotten: its answers are judged by the rules again. Every packet in
+      either direction renews it.
+
+      Cost: none.
+
+config FIREWALL_TCP_TIMEOUT_S
+    int "Firewall: idle timeout of an established TCP flow (s)"
+    range 30 86400
+    default 600 if HWCLASS_EMBEDDED
+    default 3600
+    help
+      An established TCP flow with no packet in either direction for this
+      long is forgotten. Set it above the keepalive interval of the
+      applications on the node, or a quiet connection stops passing inbound
+      once its entry is gone. A flow that was never answered, or that has
+      carried a FIN or an RST, is held for 20 s regardless (filter.rs,
+      HALF_OPEN_S).
+
+      Cost: none.
+
+# ---------------------------------------------------------------------------
+# Forwarding and NAT (crates/net/stack/src/ip.rs `forward`, nat.rs)
+# ---------------------------------------------------------------------------
+
+config NET_IP_FORWARD
+    bool "Forward IPv4 packets between interfaces"
+    default y if USE_GATEWAY
+    default n
+    help
+      On: a unicast packet that arrives on one interface for an address no
+      interface of this node holds is routed (the route table of ip.rs) and
+      sent out of the interface the route names: TTL decremented, header
+      checksum rewritten, the packet filter asked at its forward hook. A
+      packet with TTL 1 draws ICMP "time exceeded", one the egress link
+      cannot carry ICMP "fragmentation needed" (the stack does not fragment),
+      one nothing routes ICMP "network unreachable". A packet that would
+      leave by the interface it arrived on is refused (no hairpin, no
+      redirect). Broadcasts and multicast are never forwarded. Off: such a
+      packet is dropped, as on a host.
+
+      On by default under USE_GATEWAY, off elsewhere. Needs at least two
+      interfaces (NET_MAX_INTERFACES) to do anything.
+
+      Cost: none in RAM; stack on the receive path, only while a packet is
+      being forwarded.
+
+config NET_NAT
+    bool "NAPT: masquerade forwarded traffic behind the uplink"
+    depends on NET_IP_FORWARD
+    default y if USE_GATEWAY
+    default n
+    help
+      The uplink is the interface of the best default route (a `[route.NAME]`
+      row for 0.0.0.0/0 or a lease gateway). A packet forwarded from another
+      interface out of the uplink leaves with the uplink's address as source
+      and a port from NAT_PORT_MIN..NAT_PORT_MAX in place of the sender's;
+      the answer that arrives on the uplink for that port from the same
+      remote is translated back and forwarded to the sender. ICMP errors
+      about a translated flow are translated back too. Only a TCP SYN, a UDP
+      datagram or an ICMP echo request opens a mapping; nothing arriving from
+      outside opens one (there is no port forwarding), and a LAN host cannot
+      reach the uplink address through the gateway (hairpin refused).
+      Protocols other than TCP, UDP and ICMP echo are refused.
+
+      A mapping is per 5-tuple, so two flows of one LAN host never share a
+      translated port; one more than the table or its set can hold is refused,
+      never the table grown. Every refusal reaches the packet filter's
+      record (Rule::PacketRefused).
+
+      On by default under USE_GATEWAY. Packets are not fragmented or
+      reassembled, so a fragment is dropped before it gets here.
+
+      Cost: the table below, plus stack while a packet is translated.
+
+config NAT_TABLE_MAX
+    int "NAT: tracked mappings"
+    range 16 8192
+    default 1024 if NET_NAT
+    default 16
+    help
+      Size of the mapping table (crates/net/stack/src/nat.rs, NAT_SLOTS). 4-way
+      set-associative, keyed by the 5-tuple with a boot-random seed: the value
+      is rounded down to a multiple of 4. The translated port of a mapping is
+      chosen so that both directions of it live in the same set, which makes
+      each lookup one set (4 entries) in either direction. A flow whose set
+      is full of live answered mappings is refused. Within a set a new flow
+      evicts, in this order, an expired mapping, then the oldest one nobody
+      has answered (or that is closing). The table is static whatever
+      NET_NAT is; with NAT off it stays at the minimum.
+
+      Needs NAT_PORT_MIN..NAT_PORT_MAX to hold at least 4 ports per set
+      (nat.rs asserts it at compile time).
+
+      Cost: RAM per entry (.bss), the same on riscv64, aarch64 and x86_64,
+      also at the minimum with NAT off.
+
+config NAT_PORT_MIN
+    int "NAT: lowest translated port"
+    range 1024 65535
+    default 32768
+    help
+      Translated ports (and ICMP echo identifiers) come from
+      NAT_PORT_MIN..NAT_PORT_MAX. The range must not overlap the TCP
+      ephemeral range (TCP_EPHEMERAL_PORT_MIN..MAX): a reply to a connection
+      of this node must never be taken for a translated one (nat.rs asserts
+      it at compile time). 32768..49151 sits just below the default TCP range.
+
+      Cost: none.
+
+config NAT_PORT_MAX
+    int "NAT: highest translated port"
+    range 1024 65535
+    default 49151
+    help
+      Upper end of the translated range (see NAT_PORT_MIN). Cost: none.
+
+config NAT_UDP_TIMEOUT_S
+    int "NAT: idle timeout of a UDP mapping (s)"
+    range 1 3600
+    default 30
+    help
+      A UDP mapping with no packet in either direction for this long is
+      forgotten. Every packet in either direction renews it. DNS and NTP
+      finish in a second; raise it for long-lived UDP such as a VPN keepalive
+      (RFC 4787 asks for at least 2 minutes there).
+
+      Cost: none.
+
+config NAT_TCP_TIMEOUT_S
+    int "NAT: idle timeout of an established TCP mapping (s)"
+    range 60 86400
+    default 600 if HWCLASS_EMBEDDED
+    default 7440
+    help
+      An answered TCP mapping with no packet in either direction for this
+      long is forgotten (RFC 5382 REQ-5: no less than 2 h 4 min by default).
+      Set it above the keepalive interval of the applications behind the
+      gateway, or a quiet connection loses its mapping.
+
+      Cost: none.
+
+config NAT_TCP_TRANSIENT_S
+    int "NAT: timeout of an unanswered or closing TCP mapping (s)"
+    range 5 300
+    default 30
+    help
+      A TCP mapping nobody has answered, or that has carried a FIN or an RST,
+      is held this long without a packet, so the closing exchange still
+      passes and a half-open flood frees its entries quickly.
+
+      Cost: none.
+
+config NAT_ICMP_TIMEOUT_S
+    int "NAT: idle timeout of an ICMP echo mapping (s)"
+    range 1 3600
+    default 30
+    help
+      An ICMP echo identifier stays mapped this long without a packet.
+
+      Cost: none.
+
+# ---------------------------------------------------------------------------
+# NIC queues (were VIRTIO_QUEUE_SIZE = 16 and
+# literals in crates/drivers/virtio/src/virtio/net.rs, crates/net/stack/src/lib.rs
+# and kernel/src/tasks/net_poll.rs)
+# ---------------------------------------------------------------------------
+
+config NET_VIRTIO_RXQ_SIZE
+    int "virtio-net RX ring entries (= posted RX buffers)"
+    range 2 256
+    default 16  if HWCLASS_EMBEDDED
+    default 256 if HWCLASS_SERVER
+    default 64
+    help
+      crates/drivers/virtio/src/virtio/net.rs NUM_RX_BUFS: the RX virtqueue
+      size requested from the device (it may grant fewer), and the number
+      of receive buffers posted on it, one descriptor each.  A power of two
+      (split-ring index arithmetic) and at most 256 (one 4 KiB page of
+      descriptors); crates/core/limits/build.rs refuses anything else.
+
+      What it buys: frames the NIC holds while nothing drains it.  In poll
+      mode a 13 ms wake gap was measured (kernel/src/tasks/net_poll.rs):
+      64 buffers carry ~4,900 frames/s across it, 16 carry ~1,200 (the old
+      8 carried ~615).  Raise it for a receive-heavy node.
+
+      Cost: RAM per entry (.bss, the same on every ISA) plus the page-backed
+      ring, a frame buffer per entry. Instructions per frame do not depend on
+      it.
+
+config NET_VIRTIO_TXQ_SIZE
+    int "virtio-net TX ring entries (2 per frame in flight)"
+    range 4 256
+    default 16  if HWCLASS_EMBEDDED
+    default 256 if HWCLASS_SERVER
+    default 64
+    help
+      crates/drivers/virtio/src/virtio/net.rs NUM_TX_BUFS: the TX virtqueue
+      size requested from the device.  Each frame takes two descriptors
+      (virtio-net header, then the frame), so half of it is frames in
+      flight; a send that finds the ring full is refused (QueueFull) and
+      counted.  A power of two, at most 256 (build.rs checks both).
+
+      Cost: RAM per entry (.bss: one staging buffer per descriptor index).
+      Lower it on a node that only sends control traffic; raise it with
+      NET_TX_BATCH_MAX for bulk TCP senders.
+
+# Whether every TX ring in the build holds at least N frames (virtio-net: half
+# its descriptors; the Intel and DesignWare rings: one fewer than their
+# descriptors). They let NET_TX_BATCH_MAX default to the smaller of its class
+# default and what the smallest ring holds, so a preset never fails the bound
+# build.rs checks on an explicit value.
+config NET_TXRING_GE_64
+    def_bool NET_VIRTIO_TXQ_SIZE >= 128 && (!DRV_E1000E || E1000E_TX_DESCS > 64) && (!DRV_IGC || IGC_TX_DESCS > 64) && (!SOC_STARFIVE || DWMAC_TX_DESCS > 64)
+
+config NET_TXRING_GE_32
+    def_bool NET_VIRTIO_TXQ_SIZE >= 64 && (!DRV_E1000E || E1000E_TX_DESCS > 32) && (!DRV_IGC || IGC_TX_DESCS > 32) && (!SOC_STARFIVE || DWMAC_TX_DESCS > 32)
+
+config NET_TXRING_GE_16
+    def_bool NET_VIRTIO_TXQ_SIZE >= 32 && (!DRV_E1000E || E1000E_TX_DESCS > 16) && (!DRV_IGC || IGC_TX_DESCS > 16) && (!SOC_STARFIVE || DWMAC_TX_DESCS > 16)
+
+config NET_TXRING_GE_8
+    def_bool NET_VIRTIO_TXQ_SIZE >= 16 && (!DRV_E1000E || E1000E_TX_DESCS > 8) && (!DRV_IGC || IGC_TX_DESCS > 8) && (!SOC_STARFIVE || DWMAC_TX_DESCS > 8)
+
+config NET_TXRING_GE_4
+    def_bool NET_VIRTIO_TXQ_SIZE >= 8 && (!DRV_E1000E || E1000E_TX_DESCS > 4) && (!DRV_IGC || IGC_TX_DESCS > 4) && (!SOC_STARFIVE || DWMAC_TX_DESCS > 4)
+
+config NET_TXRING_GE_2
+    def_bool NET_VIRTIO_TXQ_SIZE >= 4 && (!DRV_E1000E || E1000E_TX_DESCS > 2) && (!DRV_IGC || IGC_TX_DESCS > 2) && (!SOC_STARFIVE || DWMAC_TX_DESCS > 2)
+
+config NET_TX_BATCH_MAX
+    int "NIC TX frames posted per doorbell inside a batch"
+    range 1 128
+    default 4  if HWCLASS_EMBEDDED && NET_TXRING_GE_4
+    default 64 if HWCLASS_SERVER && NET_TXRING_GE_64
+    default 32 if HWCLASS_SERVER && NET_TXRING_GE_32
+    default 16 if !HWCLASS_EMBEDDED && NET_TXRING_GE_16
+    default 8  if NET_TXRING_GE_8
+    default 4  if NET_TXRING_GE_4
+    default 2  if NET_TXRING_GE_2
+    default 1
+    help
+      crates/drivers/net/src/net_queue.rs, one rule for every NIC (virtio-net,
+      the Intel NICs, the Synopsys MAC, USB): inside a TX batch (one net_poll
+      pass, one TCP send_all_* burst between waits, one NIC-queue kick) frames
+      are posted on the TX ring without ringing the doorbell; it rings once
+      when the batch ends, or after this many frames, whichever comes first,
+      or when the ring is full.  A send outside any batch rings at once, so
+      no frame waits for a flush point that is not coming.  On virtio-net the
+      doorbell is also skipped while the device reports it is already
+      draining the ring (used.flags NO_NOTIFY, virtio 1.x 2.7.10; the legacy
+      transport defines it too).
+
+      1 = one doorbell per frame.  At most the frames the smallest TX ring
+      of the NICs in the build holds (build.rs checks it): NET_VIRTIO_TXQ_SIZE
+      / 2 for virtio-net, E1000E_TX_DESCS - 1, IGC_TX_DESCS - 1,
+      DWMAC_TX_DESCS - 1 on the VisionFive 2; otherwise a batch could fill the
+      ring before announcing it.  The default is the class's value (4, 16,
+      64), lowered to what the smallest of those rings holds, so only a value
+      set by hand can fail that check.
+
+      Cost: nothing in RAM.  A doorbell is an MMIO store that exits to the
+      device model (QEMU) or crosses the bus (hardware); a larger batch
+      trades that per-frame cost for up to this many frames of added
+      latency inside one burst.
+
+config NET_TX_TIMEOUT_MS
+    int "NIC transmit ring budget before the device is reset (ms)"
+    range 100 60000
+    default 5000
+    help
+      virtio-net, e1000e and igc (crates/drivers/api/src/recovery.rs,
+      TxWatch): frames that sit in the transmit ring this long with the
+      device taking none of them are a wedged NIC. The driver then resets
+      it and programs it again, DEVICE_TIMEOUT_RESETS times per boot, and
+      latches it dead after that (net-timeout decision record). Measured in
+      time the guest ran: a host that stopped the guest does not count.
+      Linux's netdev watchdog default is the same 5 s.
+
+      The ring is looked at by every send and, while it holds frames, by
+      the network poller every 25 ms (recovery::TX_LOOK_US, half the stall
+      clock's gap): a sender that sends seldom (a DHCP or TCP retry) gets
+      the same budget as a busy one.
+
+      Cost: nothing in RAM; a clock read and a compare per send, an atomic
+      load per receive pass, and while frames sit in the ring one poller
+      wake per look (recovery::TX_LOOK_US).
+
+config NET_RX_BATCH_MAX
+    int "virtio-net RX frames popped per lock and handed up by reference"
+    range 1 128
+    default 4  if HWCLASS_EMBEDDED
+    default 64 if HWCLASS_SERVER
+    default 16
+    help
+      crates/drivers/virtio/src/virtio/net.rs, reap_rx: one lock pops up
+      to this many received frames, the lock is dropped while the stack
+      handles them in place (no copy out of the RX buffer), and one more
+      lock re-posts the buffers. 1 = a lock pair per frame.
+
+      At most NET_VIRTIO_RXQ_SIZE / 2 (build.rs checks it): the popped
+      buffers are off the ring until the batch has been handled, and the
+      device needs the other half to keep receiving meanwhile.
+
+      Cost: stack per entry in reap_rx; buffers out of the ring for one
+      batch's protocol work. Same on every ISA.
+
+config NET_VIRTIO_EVENT_IDX
+    bool "virtio-net: negotiate VIRTIO_F_EVENT_IDX on modern transports"
+    default y
+    help
+      crates/drivers/virtio/src/virtio/net.rs: offer VIRTIO_F_EVENT_IDX
+      (virtio 1.x 2.7.7) on virtio-mmio version 2 and virtio-pci. The
+      driver then asks for its next interrupt by ring index (used_event)
+      and rings the doorbell only when avail.idx passes the device's
+      avail_event, instead of the NO_INTERRUPT / NO_NOTIFY flags. The
+      legacy virtio-mmio transport keeps the flags either way.
+
+      Cost: no RAM; two 16-bit reads/writes of the ring per doorbell or
+      interrupt decision, where the flags took one. Same on every ISA and
+      profile; turn it off to compare doorbell and interrupt counts
+      (`ifconfig` queues line) or for a device whose EVENT_IDX is broken.
+
+config NET_RX_IRQ
+    bool "NIC RX interrupt instead of timer polling"
+    default y
+    help
+      On the virtio-mmio NIC (QEMU virt on riscv64 and aarch64, microvm on
+      x86_64) take the transport's interrupt line (PLIC/APLIC source, GIC
+      SPI, IOAPIC GSI) and wake the net poll task only on traffic.  The
+      VisionFive 2's Synopsys MAC (gmac0, PLIC source 7) does the same:
+      its handler acknowledges the DMA channel and opens the RX gate.
+      A link change is noticed by the next pass, so with this on and no
+      traffic and no TCP deadline it can take up to NET_IRQ_IDLE_CEILING_MS.
+      For the virtio NIC the handler acknowledges the device and opens the RX gate; the pass
+      switches RX interrupts off while it drains (avail.flags
+      NO_INTERRUPT) and back on once the ring is empty, then looks at the
+      ring once more so a frame landing in between is not missed.  TX
+      completions interrupt only while the TX ring is full.  The
+      virtio-pci NIC with an MSI route was already interrupt-driven.
+
+      n = the poll task wakes every NET_POLL_PERIOD_US whatever the
+      traffic.  Either way TCP timers run at their own deadlines.  Cost of y: an interrupt per RX burst instead of a timer
+      wake per period; a missed interrupt is bounded by
+      NET_IRQ_IDLE_CEILING_MS.
+
+config NET_TX_BATCH_SELFCHECK
+    bool "Boot self-check of virtio-net TX doorbell batching"
+    default y if CANARY_RUNTIME
+    help
+      kernel/src/boot/net.rs: right after the NIC comes up, open a TX batch,
+      queue three broadcast frames of the local experimental EtherType
+      0x88B5 (dropped by any receiver), and check that no doorbell decision
+      was taken inside the batch and exactly one at its end.  Prints
+      `[NET] TX batch self-check: ... PASS` (or FAIL), which the gate rows
+      `network: TX doorbell batching (rv|arm)` read; the runtime canary
+      `canary=net-kick-per-frame` turns it to FAIL.
+
+      Cost: three 60-byte frames on the wire at boot and a few hundred
+      instructions, once.  On by default where runtime canaries are
+      (development images); n in product images.
+
+config NET_POLL_PERIOD_US
+    int "net poll task period while the NIC is polled (us)"
+    range 100 1000000
+    default 1000
+    help
+      kernel/src/tasks/net_poll.rs (was TIMER_FREQ / 1000): how often the
+      net poll task drains the NIC and runs the TCP timers when there is no
+      RX interrupt.  Cost: one task wake per period; RX latency up to one
+      period.
+
+config NET_IRQ_IDLE_CEILING_MS
+    int "net poll task longest sleep with an RX interrupt (ms)"
+    range 10 3600000
+    default 60000
+    help
+      kernel/src/tasks/net_poll.rs (was TIMER_FREQ * 60): with an RX
+      interrupt (or no NIC) and no TCP deadline pending, the longest the
+      poll task sleeps; TCP deadlines (delayed ACK, RTO, persist,
+      keep-alive) wake it on time on the kernel timer.  It bounds a lost
+      RX interrupt: a frame whose interrupt never arrives is still drained
+      within this long.  Cost: one wake per period.

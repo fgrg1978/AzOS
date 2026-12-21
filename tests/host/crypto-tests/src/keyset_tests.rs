@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `azos_crypto::keyset`: the update key set. Each rule has a canary feature of
-//! this crate that skips exactly it (`keyset-canary-*`), and the test that
-//! states the rule goes red.
+//! Each rule has a canary feature of
+//! this crate (`keyset-canary-*`) that skips it, and that test goes red.
 
 use azos_crypto::keyset::{genesis, record_hash, wire_len, KeySet, Op, Refusal, Role, RECORD_DOMAIN, RECORD_FIXED_LEN, RECORD_FORMAT};
 use azos_crypto::sha256::sha256;
@@ -28,26 +27,23 @@ const EVIL: u8 = 0x66;
 /// The root key: the only signer of records.
 const R: u8 = 0x52;
 
-/// Who signs a record the test means to be valid: the root, whatever signer the
-/// call names (the tests keep the names for what a record is about); a stranger stays one.
+/// A valid record is signed by the root. The name in the call is what the record is about. A stranger stays a stranger.
 fn who(s: u8) -> u8 {
     if s == EVIL { s } else { R }
 }
 
 thread_local! {
-    /// The hash of the record the test built last for each sequence number: what the next number links to.
+    /// Hash of the last record built at each sequence number. The next record links to it.
     static BUILT: std::cell::RefCell<std::collections::HashMap<u32, [u8; 32]>> = Default::default();
-    /// The module key of the set the test's chain starts from ([`module_set`] sets it; zero: none).
+    /// Module key the test chain starts from. [`module_set`] sets it. Zero means none.
     static MODULE_ANCHOR: std::cell::Cell<[u8; KEY_LEN]> = const { std::cell::Cell::new([0; KEY_LEN]) };
 }
 
-/// The genesis value of a set anchored at `A`, with this test's module key, under root `R`.
 fn genesis_of_test() -> [u8; 32] {
     genesis(&pk(A), &MODULE_ANCHOR.with(std::cell::Cell::get), &pk(R))
 }
 
-/// The `prev` of the record numbered `seq` in the chain this test is building from anchor `A`
-/// (the hash of the record it built at `seq - 1`; zero when it built none).
+/// `prev` for `seq`: genesis at 1, otherwise the hash built at `seq - 1` (zero if none).
 fn prev_of(seq: u32) -> [u8; 32] {
     if seq == 1 {
         return genesis_of_test();
@@ -55,27 +51,23 @@ fn prev_of(seq: u32) -> [u8; 32] {
     BUILT.with(|b| b.borrow().get(&seq.wrapping_sub(1)).copied().unwrap_or([0; 32]))
 }
 
-/// A record signed by `signer`, naming `named` as its signer in the head, linked to the record the
-/// test built before it.
 fn record_as(signer: u8, named: u8, seq: u32, op: Op, epoch: u32, operand: &[u8]) -> Vec<u8> {
     let rec = record_linked(signer, named, &prev_of(seq), seq, op, epoch, operand);
     BUILT.with(|b| b.borrow_mut().insert(seq, record_hash(&rec)));
     rec
 }
 
-/// A record with an explicit `prev`.
 fn record_linked(signer: u8, named: u8, prev: &[u8; 32], seq: u32, op: Op, epoch: u32, operand: &[u8]) -> Vec<u8> {
     record_of_role(signer, named, prev, seq, op, 0, epoch, operand)
 }
 
-/// A record of the key role byte `role`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "the fixture exposes each signed record field independently")]
 fn record_of_role(signer: u8, named: u8, prev: &[u8; 32], seq: u32, op: Op, role: u8, epoch: u32, operand: &[u8]) -> Vec<u8> {
     record_of_format(signer, named, prev, seq, op, role, RECORD_FORMAT, epoch, operand)
 }
 
 /// A record whose format bytes (46..48) say `format`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "the fixture accepts an explicit wire format for compatibility cases")]
 fn record_of_format(signer: u8, named: u8, prev: &[u8; 32], seq: u32, op: Op, role: u8, format: u16, epoch: u32, operand: &[u8]) -> Vec<u8> {
     let mut v = b"KSET".to_vec();
     v.extend_from_slice(&1u16.to_le_bytes());
@@ -113,7 +105,6 @@ fn raise(signer: u8, seq: u32, epoch: u32) -> Vec<u8> {
     record(signer, seq, Op::Raise, epoch, &[])
 }
 
-/// An `RSIG` of `kind` by key `who`.
 fn rsig(who: u8, kind: RsigKind) -> Vec<u8> {
     let payload = b"the signed payload";
     let msg = manifest_message(kind, SigAlg::Ed25519, 3, payload.len() as u32, &sha256(payload));
@@ -157,7 +148,6 @@ fn the_anchor_is_the_embedded_key_at_epoch_zero() {
     assert!(trusts(&pk(A), A) && !trusts(&pk(A), B) && !trusts(&[0u8; KEY_LEN], A));
 }
 
-/// Rotation: one signed record adds the new key and retires the old.
 /// **Canary:** `keyset-canary-epoch-ignored` (the floor is not asked) leaves the
 /// old key verifying.
 #[test]
@@ -180,13 +170,12 @@ fn an_added_key_serves_beside_the_old_one_until_the_floor_rises() {
     assert!(trusts(&s, A) && trusts(&s, B), "overlap: both verify");
     applied(&mut s, &raise(B, 2, 1));
     assert!(!trusts(&s, A) && trusts(&s, B), "the raise retires what is below it");
-    // The signature names its key: B's signature is not found under A's id.
     let f = rsig(B, RsigKind::Kernel);
     let r = Rsig::parse(&f).unwrap();
     assert!(r.names_key(&s));
 }
 
-/// Revocation removes a key id; the key cannot return. **Canary:**
+/// **Canary:**
 /// `keyset-canary-revoked-accepted` keeps verifying a revoked key.
 #[test]
 fn a_revoked_key_verifies_no_more_and_cannot_be_added_back() {
@@ -203,7 +192,6 @@ fn a_revoked_key_verifies_no_more_and_cannot_be_added_back() {
     refused(&mut s, &record_as(B, B, 3, Op::Add, 0, &pk(C)), Refusal::Signer);
 }
 
-/// Records apply in sequence and only by a verifying key that signed them.
 /// **Canaries:** `keyset-canary-seq-ignored` (a replay is applied),
 /// `keyset-canary-record-signature` (a named signer is enough).
 #[test]
@@ -225,8 +213,7 @@ fn a_record_is_the_next_in_sequence_and_signed_by_a_verifying_key() {
     applied(&mut s, &add(A, 2, C, 0));
 }
 
-/// Only the root key signs records: a key that verifies updates, the genesis key
-/// included, cannot change the set, and a build with no root key accepts none.
+/// A verifying key, the genesis key included, cannot change the set. With no root key, nothing is accepted.
 /// **Canary:** `keyset-canary-root-only`.
 #[test]
 fn a_verifying_key_cannot_sign_a_record() {
@@ -252,7 +239,6 @@ fn a_record_can_never_leave_no_verifying_key() {
     assert!(trusts(&s, A));
 }
 
-/// A rotation frees the slots the retired keys held.
 #[test]
 fn the_set_holds_at_most_n_keys_and_a_rotation_frees_the_retired() {
     let mut s = set::<2>();
@@ -344,8 +330,7 @@ fn a_chain_replays_to_the_set_its_records_lead_to() {
     assert_eq!(seen[1].numbers()[2], 2);
 }
 
-/// What the volume's raise-only `min_key_epoch` is for: a chain cut after a
-/// rotation (or lost) must not bring the retired key back. **Canary:**
+/// The volume's raise-only `min_key_epoch` stops a cut or lost chain from bringing a retired key back. **Canary:**
 /// `keyset-canary-bootmeta-floor` lets the cut chain stand.
 #[test]
 fn a_cut_chain_keeps_the_floor_the_volume_remembers() {
@@ -386,8 +371,6 @@ fn a_replay_stops_at_the_first_bad_record_and_says_where_and_why() {
     assert_eq!(KeySet::<4>::replay(&pk(A), &pk(R), &[], 0, |_| {}).applied, 0);
 }
 
-/// The record tool (`tools/sign/keyset_record.py`) writes what the device parses:
-/// its ADD record of fixed keys equals the bytes built here, and applies.
 #[test]
 fn the_signing_tool_writes_the_records_the_device_reads() {
     let hex = include_str!("../fixtures/keyset_record.hex").trim();
@@ -398,8 +381,7 @@ fn the_signing_tool_writes_the_records_the_device_reads() {
     assert!(trusts(&s, B));
 }
 
-/// ROTATE raises the floor before it looks for a duplicate, so it can bring back a
-/// key whose tombstone the new floor drops. **Canary:** `keyset-canary-rotate-order`.
+/// ROTATE raises the floor before the duplicate check, so a tombstone the new floor drops can return. **Canary:** `keyset-canary-rotate-order`.
 #[test]
 fn a_rotation_can_re_add_a_key_its_floor_drops_the_tombstone_of() {
     let mut s = set::<4>();
@@ -410,8 +392,7 @@ fn a_rotation_can_re_add_a_key_its_floor_drops_the_tombstone_of() {
     assert!(trusts(&s, B) && !trusts(&s, A));
 }
 
-/// A record is bound to its place in one chain: one signed for another chain (or another device's
-/// anchor) is refused even though the root signed it and its number is the next. **Canary:**
+/// Refused even though the root signed it and its number is the next. **Canary:**
 /// `keyset-canary-prev-ignored` applies the spliced record.
 #[test]
 fn a_record_spliced_from_another_chain_is_refused() {
@@ -434,15 +415,12 @@ fn a_record_spliced_from_another_chain_is_refused() {
     refused(&mut set::<4>(), &other_root, Refusal::Prev);
     // A first record that links to nothing (all zero) is not the genesis either.
     refused(&mut set::<4>(), &record_linked(R, R, &[0; 32], 1, Op::Add, 1, &pk(B)), Refusal::Prev);
-    // And the hash covers the whole record: a record chained to another one's body is not the same link.
     let mut tampered = first.clone();
     *tampered.last_mut().unwrap() ^= 1;
     assert_ne!(record_hash(&tampered), record_hash(&first));
 }
 
-/// A chain whose records are out of order stops where the order breaks, and a record moved out of
-/// its place does not apply: the sequence number catches a move across numbers, the hash a splice
-/// that keeps the number.
+/// The sequence number catches a move across numbers. The hash catches a splice that keeps the number.
 #[test]
 fn a_reordered_chain_is_refused() {
     let r1 = add(A, 1, B, 1);
@@ -466,7 +444,6 @@ fn a_reordered_chain_is_refused() {
     assert_eq!(KeySet::<4>::replay(&pk(A), &pk(R), &both, 0, |_| {}).stopped, None);
 }
 
-/// A correct chain of every op passes, and the head after each record is the hash of that record.
 #[test]
 fn a_correct_chain_passes_and_its_head_is_the_last_records_hash() {
     let recs = [add(A, 1, B, 1), revoke(A, 2, B), add(A, 3, C, 1), raise(A, 4, 1)];
@@ -484,7 +461,6 @@ fn a_correct_chain_passes_and_its_head_is_the_last_records_hash() {
 const M: u8 = 0x4d;
 const M2: u8 = 0x4e;
 
-/// A record of the module role, linked into the chain the test builds.
 fn module_record(seq: u32, op: Op, epoch: u32, operand: &[u8]) -> Vec<u8> {
     let rec = record_of_role(R, R, &prev_of(seq), seq, op, Role::Module as u8, epoch, operand);
     BUILT.with(|b| b.borrow_mut().insert(seq, record_hash(&rec)));
@@ -496,8 +472,7 @@ fn module_set() -> KeySet<4> {
     KeySet::anchors(&pk(A), &pk(M), &pk(R))
 }
 
-/// The genesis value binds the module key: a first record signed for a device with another module
-/// key, or with none, is refused there. **Canary:** `keyset-canary-genesis-module`.
+/// A first record for another module key, or for none, is refused. **Canary:** `keyset-canary-genesis-module`.
 #[test]
 fn genesis_binds_the_module_key() {
     let none = [0; KEY_LEN];
@@ -510,8 +485,7 @@ fn genesis_binds_the_module_key() {
     refused(&mut KeySet::<4>::anchor(&pk(A), &pk(R)), &first, Refusal::Prev);
 }
 
-/// A record of another layout (format bytes not [`RECORD_FORMAT`], zero too) is refused before its
-/// length is read from it, signed and linked though it is. **Canary:** `keyset-canary-format-ignored`.
+/// A format other than [`RECORD_FORMAT`], zero included, is refused before the length is read, signed and linked though it is. **Canary:** `keyset-canary-format-ignored`.
 #[test]
 fn unknown_record_format_refused() {
     let mut s = set::<4>();
@@ -524,8 +498,7 @@ fn unknown_record_format_refused() {
     applied(&mut s, &add(A, 1, B, 1));
 }
 
-/// The genesis value hashes the module key the set holds: one with the update key's bytes, or one
-/// a set of a single entry has no room for, is none, as in a build that embeds none.
+/// Genesis is none when the module key is the update key's bytes, or when a one-slot set cannot hold it.
 /// **Canary:** `keyset-canary-genesis-raw`.
 #[test]
 fn genesis_uses_held_module_key() {
@@ -535,7 +508,6 @@ fn genesis_uses_held_module_key() {
     assert_ne!(*KeySet::<4>::anchors(&pk(A), &pk(M), &pk(R)).head(), none);
 }
 
-/// The record tool's first record for a device with a module key binds that key, as the device does.
 #[test]
 fn tool_record_binds_module_key() {
     let hex = include_str!("../fixtures/keyset_record_module.hex").trim();
@@ -558,7 +530,7 @@ fn each_role_verifies_its_own() {
     assert!(KeySet::<4>::anchors(&pk(A), &[0; KEY_LEN], &pk(R)).of(Role::Module).is_empty());
 }
 
-/// Each role has its floor: rotating one role retires none of the other.
+/// Each role has its own floor.
 #[test]
 fn rotation_keeps_the_other_role() {
     let mut s = module_set();
@@ -574,8 +546,8 @@ fn rotation_keeps_the_other_role() {
     assert!(s.of(Role::Module).is_empty() && trusts(&s, B));
 }
 
-/// One key's bytes serve one role, a revoke names its key's role, and the module role may be left
-/// empty (it admits no module) while the update role may not.
+/// One key's bytes serve one role, and a revoke names that role.
+/// The module role may be left empty. The update role may not.
 #[test]
 fn roles_do_not_share_keys() {
     let mut s = module_set();
@@ -587,4 +559,20 @@ fn roles_do_not_share_keys() {
     let mut bad = add(A, 2, B, 1);
     bad[45] = 2;
     assert_eq!(wire_len(&bad), Err(Refusal::Format), "an unknown role");
+}
+
+#[test]
+fn unusable_keys_cannot_replace_anchor() {
+    let mut s = set::<2>();
+    let head = *s.head();
+    let mut invalid = [0; KEY_LEN];
+    invalid[0] = 2;
+    assert!(ed25519_dalek::VerifyingKey::from_bytes(&invalid).is_err());
+    for bad in [invalid, [0; KEY_LEN]] {
+        refused(&mut s, &record(R, 1, Op::Rotate, 1, &bad), Refusal::Format);
+        assert_eq!(s.head(), &head);
+        assert!(trusts(&s, A));
+        assert!(KeySet::<2>::anchor(&bad, &pk(R)).is_empty());
+        assert_eq!(KeySet::<2>::anchors(&pk(A), &bad, &pk(R)).verifying_of(Role::Module), 0);
+    }
 }

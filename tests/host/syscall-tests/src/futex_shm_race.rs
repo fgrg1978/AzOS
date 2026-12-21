@@ -106,7 +106,7 @@ fn race<T: Send + 'static>(access: fn() -> T) -> Outcome<T> {
     azos_sched::set_current_user_pt(0);
     let word_after = unsafe { word.read_volatile() };
     for p in held {
-        let _ = azos_mm::pmm::free_page(p);
+        azos_mm::pmm::free_page(p);
     }
     assert_eq!(taken, Ok(Some((VA, 1))), "the mapping was taken");
     assert_eq!(released, Ok(()), "the last reference was given back");

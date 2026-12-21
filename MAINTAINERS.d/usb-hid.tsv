@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# usb-hid: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+crates/drivers/usb-hid/**	usb-hid
+tests/host/usb-hid-tests/**	usb-hid
+kernel/src/boot/usb_hid.rs	usb-hid
+tools/gate/rows/usb-hid.{sh,tsv,d/**}	usb-hid
+tools/lint/areas/usb-hid/**	usb-hid

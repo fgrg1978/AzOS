@@ -68,7 +68,7 @@ impl StageTableMem for Tables {
 
     fn free(&mut self, pa: u64, pages: usize) {
         for i in 0..Self::frames(pages) {
-            let _ = azos_mm::pmm::free_page(PhysAddr::new(pa as usize + i * azos_arch::PAGE_SIZE));
+            azos_mm::pmm::free_page(PhysAddr::new(pa as usize + i * azos_arch::PAGE_SIZE));
         }
     }
 

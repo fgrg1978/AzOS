@@ -14,11 +14,14 @@ canary-no-pin = ["azos_tls/canary-no-pin"]
 canary-no-validity = ["azos_tls/canary-no-validity"]
 canary-rsa-keys = ["azos_tls/canary-rsa-keys"]
 canary-tls12 = ["azos_tls/canary-tls12"]
+canary-nist = ["azos_tls/canary-nist"]
 
 [dependencies]
 azos_tls = { path = "../../../userspace/lib/tls", features = ["packages"] }
 azos_packages = { path = "../../../userspace/lib/packages", features = ["service"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+# The provider as shipped, for peers that use what azos_tls takes out of it.
+rustls-rustcrypto = { version = "0.0.2-alpha", default-features = false, features = ["std", "tls12"] }
 azos_pkg = { path = "../../../crates/core/pkg" }
 azos_abi = { path = "../../../crates/core/abi" }
 # The installer's pure half pulls the topology in, whose build wants the topology key.

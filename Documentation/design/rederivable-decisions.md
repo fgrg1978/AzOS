@@ -187,7 +187,7 @@ sites compile to the call they made without it. It is off in every preset: the
 margin costs one saturating subtraction per refusal and the replay recomputes it
 without the option, so no preset needs it for the tool to work.
 
-Source: `crates/core/decision/src/slack.rs`, `config/kernel/Kconfig.decisions`
+Source: `crates/core/decision/src/slack.rs`, `crates/core/decision/Kconfig.decisions`
 (`DECISION_SLACK`).
 
 ### Replay tool
@@ -337,4 +337,4 @@ Source: `crates/core/records/src/lib.rs`, `crates/core/pkg/src/receipt.rs`.
 It needs `DECISION_REFUSALS_DURABLE`: the slack lives on the durable path. The
 replay needs no symbol: it is a host tool, built by `make decision-replay`.
 
-Source: `config/kernel/Kconfig.decisions`, `kernel/Cargo.toml` (`decision-slack`).
+Source: `crates/core/decision/Kconfig.decisions`, `kernel/Cargo.toml` (`decision-slack`).

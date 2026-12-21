@@ -47,3 +47,38 @@ fn a_renamed_copy_of_the_test_key_is_still_the_test_key() {
     assert!(release_key_refusal(&[7u8; 32], &d, true).unwrap().contains("other_pub.bin"));
     let _ = fs::remove_dir_all(&d);
 }
+
+#[test]
+fn rotation_checks_signers_and_keys() {
+    use std::process::Command;
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../crates/core");
+    let d = keys_dir("rotation");
+    let manifest = d.join("crates/core/ota");
+    let keys = d.join("tools/keys");
+    fs::create_dir_all(&manifest).unwrap();
+    fs::create_dir_all(&keys).unwrap();
+    for (file, byte) in [("update", 7), ("module", 8), ("root", 9), ("tools/keys/test_root_pub.bin", 10)] {
+        fs::write(d.join(file), [byte; 32]).unwrap();
+    }
+    let config_lib = d.join("libazos_config.rlib");
+    assert!(Command::new("rustc").args(["--edition=2021", "--crate-name=azos_config", "--crate-type=rlib"])
+        .arg(src.join("azos-config/src/lib.rs")).arg("-o").arg(&config_lib).status().unwrap().success());
+    let script = d.join("ota-build");
+    assert!(Command::new("rustc").args(["--edition=2021", "--extern"])
+        .arg(format!("azos_config={}", config_lib.display())).arg(src.join("ota/build.rs"))
+        .arg("-o").arg(&script).status().unwrap().success());
+
+    for release in [false, true] {
+        let config = d.join("config");
+        fs::write(&config, if release { "CONFIG_BUILD_TYPE_RELEASE=y" } else { "CONFIG_BUILD_TYPE_DEV=y" }).unwrap();
+        for (root, allowed) in [("root", true), ("module", false), ("update", false), ("tools/keys/test_root_pub.bin", !release)] {
+            let run = Command::new(&script).env("CARGO_MANIFEST_DIR", &manifest).env("OUT_DIR", &d)
+                .env("CARGO_CFG_TARGET_OS", "none").env("KCONFIG_CONFIG", &config)
+                .env("MODULE_PUBKEY_PATH", d.join("module")).env("PROD_PUBKEY_PATH", d.join("update"))
+                .env("TOPOLOGY_PUBKEY_PATH", d.join("topology")).env("ROOT_PUBKEY_PATH", d.join(root))
+                .output().unwrap();
+            assert_eq!(run.status.success(), allowed, "{root}, release={release}: {}", String::from_utf8_lossy(&run.stderr));
+        }
+    }
+    fs::remove_dir_all(d).unwrap();
+}

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The toolbox's `log` (`userspace/services/toolbox/src/log_view.rs`): what it
-//! shows and how it lays a line out. The file reading is system calls and is
-//! covered by the testing week's boot (a `kerr!` line, then `log`).
+//! What the toolbox `log` shows, and how a line is laid out.
 
 use crate::log_view::{parse_level, render, Filter, RENDER_MAX};
 use crate::wire::{self, Record, LINE_MAX};
@@ -57,8 +55,7 @@ fn a_line_is_laid_out_like_a_ring_buffer_dump() {
 
 #[test]
 fn a_hostile_line_cannot_overrun_the_layout() {
-    // A module longer than the field and a message of escapes only: what the
-    // writer never makes, a damaged file might hold.
+    // The writer never emits a module past the field, or a message of only escapes. A damaged file might.
     let mut text = b"1 2 3 E ".to_vec();
     text.extend(std::iter::repeat(b'm').take(300));
     text.push(b' ');

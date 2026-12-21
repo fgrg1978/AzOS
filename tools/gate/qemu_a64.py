@@ -16,6 +16,7 @@ processes below it.
 TCG is forced, whatever ACCEL says, by what HVF cannot do:
   * `-icount`: virtual time exists only under TCG;
   * a machine that enters at EL2 (`virtualization=on`): HVF has no guest EL2;
+  * a machine with tag storage (`mte=on`): HVF refuses to give the guest MTE;
   * a machine other than `virt` (`raspi3b`), a CPU model other than `max` or
     `host`, a counter frequency set on the CPU (`cntfrq=`);
   * `--tcg`, the tag of a row that needs CPU features the host lacks (the
@@ -26,6 +27,10 @@ An argument list that names `-accel` itself is passed on unchanged.
 import os
 import subprocess
 import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
+import azos_tools  # noqa: E402,F401
+import qemu_accel  # noqa: E402
 
 QEMU = "qemu-system-aarch64"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -42,28 +47,28 @@ def hvf_host():
     return ok
 
 
-def option(args, names):
-    """The value of the last `-name value` in args."""
-    got = None
-    for i, a in enumerate(args[:-1]):
-        if a in names:
-            got = args[i + 1]
-    return got
-
-
 def why_tcg(args, tagged):
     """What forces TCG for this argument list, or None."""
     if tagged:
         return "tagged --tcg"
-    if "-icount" in args:
+    if "-icount" in args or "--icount" in args:
         return "-icount"
-    machine = option(args, ("-M", "-machine"))
-    if machine is not None:
-        if machine.split(",")[0] != "virt":
-            return f"machine {machine.split(',')[0]}"
-        if "virtualization=on" in machine.split(","):
-            return "virtualization=on"
-    cpu = option(args, ("-cpu",))
+    # QEMU merges repeated -M/-machine options, with the last value of each property winning.
+    machine = {}
+    for opt, value in zip(args, args[1:]):
+        if opt in ("-M", "-machine"):
+            for prop in value.split(","):
+                name, sep, val = prop.partition("=")
+                if sep:
+                    machine[name] = val
+                else:
+                    machine["type"] = name
+    if machine and machine.get("type") != "virt":
+        return f"machine {machine.get('type', 'unspecified')}"
+    for name in ("virtualization", "mte"):
+        if machine.get(name) in ("on", "yes", "true", "y"):
+            return f"{name}=on"
+    cpu = qemu_accel.option(args, ("-cpu",))
     if cpu is not None:
         model, *props = cpu.split(",")
         if model not in ("max", "host"):
@@ -75,8 +80,8 @@ def why_tcg(args, tagged):
 
 def decide(args, tagged, accel, hvf):
     """(accelerator or None for 'the arguments name it', why)."""
-    if any(a == "-accel" or a.startswith("-accel=") for a in args):
-        return None, "the row names -accel"
+    if qemu_accel.named_accels(args):
+        return None, "the row names its accelerator"
     forced = why_tcg(args, tagged)
     if forced:
         return "tcg", forced
@@ -94,9 +99,7 @@ def main(argv):
     tagged = bool(argv) and argv[0] == "--tcg"
     if tagged:
         argv = argv[1:]
-    accel = os.environ.get("ACCEL", "auto") or "auto"
-    if accel not in ("auto", "hvf", "tcg"):
-        sys.exit(f"qemu_a64: ACCEL={accel}: auto, hvf or tcg")
+    accel = qemu_accel.requested("hvf", "qemu_a64")
     # A forced TCG row does not ask the host.
     hvf = False if (tagged or why_tcg(argv, False) or accel == "tcg") else hvf_host()
     pick, why = decide(argv, tagged, accel, hvf)
@@ -105,6 +108,7 @@ def main(argv):
         return 0
     if pick == "error":
         sys.exit(f"qemu_a64: {why}")
+    qemu_accel.note("aarch64", pick, argv)
     args = ([] if pick is None else ["-accel", pick]) + argv
     os.execvp(QEMU, [QEMU] + args)
 

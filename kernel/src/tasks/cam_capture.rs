@@ -1,21 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The camera pipeline: one capture task captures and JPEG-encodes each frame
-//! once into the frame class's pool (`azos_syscall::frame_host`); a ring-3
-//! task that opened the `Frame` interface reads it, taking the newest frame it
-//! has not taken; it never waits for a capture.
-//!
-//! With a USB camera (Kconfig `USB_UVC`) the producer is the video class
-//! driver, which writes the camera's own frames into the same pool from the
-//! `usb` task (`azos_cam_ring::FrameSink`); the capture task then stays idle.
-//!
-//! The capture task never waits on a reader: under the default
-//! `FRAME_POOL_OVERWRITE_OLDEST` a slow TCP sender only loses frames it
-//! would have skipped anyway. It captures only while a reader is attached,
-//! every `COMPANION_CAMERA_PERIOD_MS`.
-//!
-//! The pool's buffers are kernel-owned contiguous memory objects made when the
-//! first reader attaches ([`lend_buffers`]); a frame's stamp is the vDSO clock in nanoseconds.
+//! One task JPEG-encodes each frame a single time. A ring-3 `Frame` reader takes the newest frame it has not seen, and does not wait on capture.
+//! With a USB camera (`USB_UVC`) the video class writes the camera's frames into the same pool from the `usb` task (`azos_cam_ring::FrameSink`). This task stays idle.
+//! The task does not wait on a reader. Under `FRAME_POOL_OVERWRITE_OLDEST` a slow TCP sender drops only frames it would have skipped.
 
 use crate::kprintln;
 use azos_cam_ring::{NoRoom, Policy};
@@ -29,26 +16,19 @@ use azos_ipc::memobj::{memobj_create_kernel, MemPerms, MemSpec, MAX_MEMOBJ_PAGES
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-/// What a frame buffer holds: the JPEG, and with a USB camera also a raw YUY2
-/// frame of the JPEG path's capture size.
+/// Has to hold a JPEG, and on USB a YUY2 frame at the JPEG path's capture size.
 const _: () = assert!(frames::BYTES >= JPEG_MAX_SIZE, "FRAME_BYTES is below a JPEG of the capture path");
 #[cfg(feature = "usb-uvc")]
 const _: () = assert!(frames::BYTES >= 2 * csi::JPEG_CAP_W * csi::JPEG_CAP_H, "FRAME_BYTES is below a raw frame of the USB camera");
 
-/// Pages of one frame buffer, and how many buffers one memory object holds.
 const BUFFER_PAGES: usize = frames::BYTES.div_ceil(azos_arch::PAGE_SIZE);
 const _: () = assert!(BUFFER_PAGES <= MAX_MEMOBJ_PAGES, "FRAME_BYTES is more than one memory object holds");
 const PER_OBJECT: usize = MAX_MEMOBJ_PAGES / BUFFER_PAGES;
-/// Memory objects the pool may take from the table: a quarter of it, the rest
-/// being the kernel's own regions and the tasks' objects.
+/// Quarter of the memory-object table. The rest stays with the kernel and with tasks.
 const OBJECT_BUDGET: usize = if azos_mm::memobj::MAX_MEMOBJS >= 4 { azos_mm::memobj::MAX_MEMOBJS / 4 } else { 1 };
 
-/// Lend the pool its buffers when a reader attaches and finds it without
-/// (`frames::set_lend`; a failed lend is tried again by a later attach, up to
-/// `frames::LEND_TRIES`): kernel-owned contiguous memory objects, as many
-/// buffers in each as fit, at most [`OBJECT_BUDGET`] objects. A pool that gets
-/// fewer buffers than its readers need is refused: the objects made are given
-/// back, a `cam-capture` record says so, and the camera has no readers.
+/// On attach, if the pool is empty (`frames::set_lend`), lend up to [`OBJECT_BUDGET`] kernel-owned contiguous objects, packed with as many buffers as fit. A failed lend is retried on a later attach, up to `frames::LEND_TRIES`.
+/// Too few buffers for the readers: give the objects back and leave the camera with no readers.
 fn lend_buffers() {
     let mut bases = [0usize; frames::SLOTS];
     let mut objects = [0u32; OBJECT_BUDGET];
@@ -81,12 +61,10 @@ fn lend_buffers() {
     }
 }
 
-/// The capture task's tid (0 until it runs): an attach wakes it from an
-/// idle block.
+/// 0 until the capture task runs. An attach wakes it out of an idle block.
 static CAPTURE_TID: AtomicU32 = AtomicU32::new(0);
 
-/// A reader attached: a USB camera starts streaming when somebody reads, and
-/// the capture task, idle while nobody reads, wakes with the first reader.
+/// First reader: start USB streaming, and wake the capture task if it is parked.
 fn wake_producers(first: bool) {
     #[cfg(feature = "usb-uvc")]
     crate::boot::usb::uvc_kick();
@@ -97,7 +75,6 @@ fn wake_producers(first: bool) {
     }
 }
 
-/// The kernel's own reader of the pool, the ktest's (`camera_one_encode_per_frame`).
 #[cfg(feature = "ktest")]
 fn camera_consumer_attach() {
     frames::attach(LINK);
@@ -108,12 +85,9 @@ fn camera_consumer_detach() {
     POOL.detach(LINK);
 }
 
-/// The producer's one step: capture and encode a frame into the ring.
-/// `false`: refused (`FRAME_POOL_BACKPRESSURE`) or no frame (camera off,
-/// or its scratch buffer busy).
+/// One frame into the ring. `false` means backpressure (`FRAME_POOL_BACKPRESSURE`), the camera is off, or its scratch buffer is busy.
 pub(crate) fn camera_capture_once() -> bool {
-    // The ring has one source at a time: a USB camera's frames, not a test
-    // pattern next to them.
+    // USB frames only. A test pattern must not sit beside them.
     #[cfg(feature = "usb-uvc")]
     if crate::boot::usb::uvc_is_source() {
         return false;
@@ -134,10 +108,8 @@ pub(crate) fn camera_capture_once() -> bool {
     true
 }
 
-/// The sender's next frame: `f` runs on the JPEG bytes and the frame's
-/// acquisition stamp (vDSO nanoseconds) while the sender holds a reference. The sender
-/// takes the newest frame it has not taken (a lagging sender skips to it).
-/// `None`: nothing new; never waits.
+/// `f` sees the JPEG and its vDSO acquisition stamp while the sender holds a reference. The sender takes the newest frame it has not taken, so a lagging sender skips ahead.
+/// `None` means nothing new. This does not wait.
 #[cfg(feature = "ktest")]
 fn camera_with_frame<R>(f: impl FnOnce(&[u8], u64) -> R) -> Option<R> {
     if canary!("camera-encode-per-consumer") {
@@ -147,8 +119,7 @@ fn camera_with_frame<R>(f: impl FnOnce(&[u8], u64) -> R) -> Option<R> {
     Some(f(frame.bytes(), frame.stamp()))
 }
 
-/// Runtime canary `camera-encode-per-consumer`: the consumer captures and
-/// encodes a frame of its own, as both did before B2.
+/// Canary `camera-encode-per-consumer`: the consumer captures and encodes a frame of its own.
 #[cfg(feature = "ktest")]
 #[cold]
 fn own_encode<R>(f: impl FnOnce(&[u8], u64) -> R) -> Option<R> {
@@ -165,15 +136,13 @@ fn own_encode<R>(f: impl FnOnce(&[u8], u64) -> R) -> Option<R> {
     r
 }
 
-/// Boot: start the capture task. It idles until a reader attaches.
 pub(crate) fn camera_capture_init() {
     frames::set_lend(lend_buffers);
     frames::set_producer_wake(wake_producers);
     azos_sched::task_create("cam-capture", camera_capture_task, 0, azos_sched::DEFAULT_PRIORITY);
 }
 
-/// The producer: while a reader is attached, one capture every
-/// `COMPANION_CAMERA_PERIOD_MS`; otherwise blocked until an attach wakes it.
+/// With a reader attached, one capture every `COMPANION_CAMERA_PERIOD_MS`. Otherwise block until an attach.
 fn camera_capture_task(_: usize) {
     use azos_time::{now, TIMER_FREQ};
     CAPTURE_TID.store(azos_sched::current_task_tid(), Ordering::Release);
@@ -186,8 +155,7 @@ fn camera_capture_task(_: usize) {
                 azos_sched::task_block(azos_sched::WaitReason::Timer(end));
             }
         } else {
-            // No reader: no wake-up until one attaches (the frame class's
-            // attach wakes this).
+            // Parked until a reader attaches. The frame class's attach is the wake.
             while !POOL.any_attached() {
                 azos_sched::task_block(azos_sched::WaitReason::Timer(u64::MAX));
             }
@@ -195,11 +163,7 @@ fn camera_capture_task(_: usize) {
     }
 }
 
-// B2's property: the JPEG is encoded once per frame. The test drives the
-// pipeline's own functions (the producer step and the link read `camera_packet`
-// makes) for four frames and compares the encode counter with the pool's.
-// Runtime canary `camera-encode-per-consumer` (the consumer encodes a frame of
-// its own, as both did before B2): two encodes per frame, `not ok`.
+// Canary `camera-encode-per-consumer`: the consumer encodes a frame of its own. Two encodes per frame fails the test.
 #[cfg(feature = "ktest")]
 azos_ktest::ktest! {
     fn camera_one_encode_per_frame() {

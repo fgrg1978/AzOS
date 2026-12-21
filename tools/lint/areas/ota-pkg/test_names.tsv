@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Tests over the name limit (tools/lint/test_names.py: 5 words, 40 characters)
+# per file. A file may not have more; tools/dev/rename_tests.py shortens them
+# and `test_names.py --write` records the drop in the same commit.
+# file	over
+crates/core/ota/src/recovery.rs	1
+tests/host/ota-tests/src/boot_trust_tests.rs	13
+tests/host/ota-tests/src/delta_tests.rs	11
+tests/host/ota-tests/src/lib.rs	69
+tests/host/ota-tests/src/release_key_tests.rs	3
+tests/host/ota-tests/src/stream_tests.rs	3
+tests/host/ota-tests/src/trust_tests.rs	16
+tests/host/ota-tests/src/update_tests.rs	39
+tests/host/ota-tests/src/vfs_store_tests.rs	4
+tests/host/ota-tests/src/wire.rs	4
+tests/host/ota-tests/tests/floor_without_slots.rs	1
+tests/host/pkg-tests/src/api.rs	2
+tests/host/pkg-tests/src/apply.rs	41
+tests/host/pkg-tests/src/auditor.rs	2
+tests/host/pkg-tests/src/azvol_mount.rs	10
+tests/host/pkg-tests/src/cases.rs	20
+tests/host/pkg-tests/src/format.rs	2
+tests/host/pkg-tests/src/fuzz_entry.rs	2
+tests/host/pkg-tests/src/index.rs	23
+tests/host/pkg-tests/src/loader_admit.rs	10
+tests/host/pkg-tests/src/python.rs	6
+tests/host/pkg-tests/src/rows_version.rs	2
+tests/host/pkg-tests/src/service.rs	17
+tests/host/pkg-tests/src/tftp_source.rs	16
+tests/host/pkg-tests/src/tool.rs	9
+tests/host/pkg-tests/src/update.rs	22
+tests/host/pkg-tests/src/upgrade.rs	14
+tests/host/pkg-tests/src/volume_key.rs	3

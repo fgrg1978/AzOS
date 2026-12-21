@@ -1,38 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `dwmshc.rs` (Synopsys DesignWare MSHC driver: IDMAC chain, command state
-//! machine, interrupt completion, SD init) run on the host over a
-//! register-level model of the controller and an SD card.
-//!
-//! The model is written from U-Boot's `dwmmc.h` / `dw_mmc.c` (the register
-//! offsets and bits; see the driver's module doc for what is the databook's
-//! instead) and the SD Physical Layer spec, not from the driver: its own
-//! offsets, its own IDMAC that walks the descriptor chain the driver built out
-//! of the "physical" pages the driver gave it, a clock unit that applies
-//! CLKDIV/CLKENA only on an update-clock command, and a card that answers the
-//! SD command set the driver uses. It refuses what the controller would refuse
-//! (a command written while START is still set raises HLE, a response CRC
-//! check on the OCR raises RCRC, a data command without the FIFO reset, the
-//! IDMAC or the right CTYPE, a chain whose descriptors are not OWN|CH, FS first
-//! and LD last, a card clock above 25 MHz on a card that is not in high speed)
-//! and records what it saw, so a test asserts on the driver's behaviour, not
-//! on its own bookkeeping.
-//!
-//! Time: a polled waiter makes the model's device progress with every read of
-//! RINTSTS (`latency` reads per event); once the driver has switched the
-//! controller to interrupt completion (CTRL.INT_ENABLE and INTMASK), reads no
-//! longer advance it and the only thing that does is the driver sleeping
-//! (`IrqHooks::block_until` -> `step`), after which the model's line is
-//! asserted and the "interrupt controller" calls `dwmshc::irq_on`. A driver
-//! that polled in interrupt mode would therefore never see its command
-//! complete.
-//!
-//! Canaries (the three buckets): each behaviour has a twin that would go red
-//! if the property did not hold. The read test flips a byte in the model's
-//! DMA (`corrupt_dma`) and the same comparison must then fail; the capacity
-//! test runs two card sizes and the old hardcoded constant fits neither; the
-//! timeout and CRC tests run the identical sequence clean first; the HS test
-//! runs a card that refuses the switch.
+//! DW MSHC model from U-Boot `dwmmc.h` / `dw_mmc.c` and the SD Physical Layer spec, not from the driver. CLKDIV/CLKENA apply only on an update-clock command.
+//! Polled mode advances on RINTSTS reads (`latency` reads per event). After CTRL.INT_ENABLE and INTMASK, only `IrqHooks::block_until` advances the device.
 
 use super::dev_queue::IrqHooks;
 use super::dwmshc::{self, AttachError, Node};
@@ -44,7 +13,6 @@ const LINE: u32 = 0x4A;
 const CIU_HZ: u32 = 100_000_000;
 const FIFO_DEPTH: u32 = 32;
 
-// ---- The model's own register map (U-Boot dwmmc.h) ----
 const R_CTRL: usize = 0x000;
 const R_PWREN: usize = 0x004;
 const R_CLKDIV: usize = 0x008;
@@ -100,8 +68,7 @@ const ID_RI: u32 = 2;
 
 const D_OWN: u32 = 1 << 31;
 const D_DIC: u32 = 1 << 1;
-/// A staged IDSTS value carrying this bit (not an IDSTS bit) is the moment the
-/// pages after the first have actually been moved.
+/// Not an IDSTS bit. When a staged value carries it, the pages after the first have moved.
 const ID_LAND: u32 = 1 << 31;
 const D_CH: u32 = 1 << 4;
 const D_FS: u32 = 1 << 3;
@@ -164,7 +131,6 @@ struct Desc {
     next: u64,
 }
 
-/// One page move the IDMAC has not done yet: bounce page, length, card offset, direction.
 struct Late {
     mem: usize,
     len: usize,
@@ -180,11 +146,9 @@ struct Inner {
     stages: VecDeque<(u32, u32)>,
     poll_reads: u32,
     start_left: u32,
-    // clock unit
     clk_div_applied: u32,
     clk_ena_applied: bool,
     clock_hist: Vec<u32>,
-    // card
     card: Vec<u8>,
     state: u32,
     rca: u32,
@@ -194,7 +158,6 @@ struct Inner {
     width4: bool,
     card_hs: bool,
     busy_reads: u32,
-    // knobs
     latency: u32,
     prg_polls: u32,
     fault: Fault,
@@ -209,12 +172,20 @@ struct Inner {
     write_status_error: u32,
     /// ACMD41 never reports power-up.
     never_ready: bool,
+    /// The CTRL reset bits never clear.
+    ctrl_reset_stuck: bool,
+    /// BMOD.SWR never clears.
+    bmod_reset_stuck: bool,
+    /// An update-clock command never completes (START stays set).
+    clock_update_stuck: bool,
+    /// An update-clock command to a card clock above 25 MHz never completes.
+    fast_clock_stuck: bool,
+    /// The R1 of this command (app, index) carries these error bits.
+    status_error: Option<(bool, u32, u32)>,
     /// Called when a data command starts (the cache test's timeline marker).
     on_data_cmd: Option<fn()>,
-    /// A controller reset also clears the interrupt enables (what the databook
-    /// does not promise either way).
+    /// A controller reset also clears the interrupt enables. The databook does not promise either way.
     reset_clears_irq: bool,
-    // evidence
     cmds: Vec<Cmd>,
     descs: Vec<Desc>,
     ctrl_resets: u32,
@@ -225,8 +196,7 @@ struct Inner {
 
 struct Mock {
     inner: Mutex<Inner>,
-    /// The window's address as the driver sees it (names the controller to
-    /// the DMA domain registry).
+    /// Window address as the driver sees it. Names the controller in the DMA domain registry.
     base: AtomicUsize,
 }
 
@@ -261,8 +231,7 @@ impl Inner {
         if self.cfg.dma64 { R_IDINTEN64 } else { R_IDINTEN32 }
     }
 
-    /// One staged event becomes visible (raw status: whatever the driver
-    /// enabled or not).
+    /// One staged event becomes visible, raw, whether or not the driver enabled it.
     fn release_one(&mut self) -> bool {
         self.poll_reads = 0;
         match self.stages.pop_front() {
@@ -278,7 +247,6 @@ impl Inner {
         }
     }
 
-    /// The IDMAC finishes the pages it was still moving.
     fn land(&mut self) {
         for l in std::mem::take(&mut self.late) {
             let mem = l.mem as *mut u8;
@@ -297,14 +265,20 @@ impl Inner {
         self.regs[R_CTRL / 4] & C_INT_EN != 0 && self.regs[R_INTMASK / 4] != 0
     }
 
+    fn injected(&self, app: bool, idx: u32) -> u32 {
+        match self.status_error {
+            Some((a, i, bits)) if a == app && i == idx => bits,
+            _ => 0,
+        }
+    }
+
     fn r1(&self, errors: u32) -> u32 {
         let ready = if self.state == ST_PRG { 0 } else { 1 << 8 };
         (self.state << 9) | ready | errors
     }
 
     fn respond(&mut self, r: [u32; 4]) {
-        // The long response comes out RESP3 first: word 0 of the 128-bit value
-        // is RESP3.
+        // The long response comes out RESP3 first. Word 0 of the 128-bit value is RESP3.
         self.regs[R_RESP0 / 4 + 3] = r[0];
         self.regs[R_RESP0 / 4 + 2] = r[1];
         self.regs[R_RESP0 / 4 + 1] = r[2];
@@ -335,11 +309,12 @@ impl Inner {
         if v & CMD_UPD_CLK != 0 {
             self.clk_div_applied = self.regs[R_CLKDIV / 4];
             self.clk_ena_applied = self.regs[R_CLKENA / 4] & 1 != 0;
-            if self.clk_ena_applied {
-                let hz = self.card_clock_hz();
-                if self.clock_hist.last() != Some(&hz) {
-                    self.clock_hist.push(hz);
-                }
+            let hz = self.card_clock_hz();
+            if self.clk_ena_applied && self.clock_hist.last() != Some(&hz) {
+                self.clock_hist.push(hz);
+            }
+            if self.clock_update_stuck || (self.fast_clock_stuck && self.clk_ena_applied && hz > 25_000_000) {
+                self.start_left = u32::MAX;
             }
             return;
         }
@@ -472,7 +447,7 @@ impl Inner {
             }
             (_, 7) => {
                 self.state = ST_TRAN;
-                let v = self.r1(0);
+                let v = self.r1(self.injected(app, 7));
                 self.respond_short(v);
                 busy = true;
             }
@@ -480,12 +455,12 @@ impl Inner {
                 if self.cfg.sdhc {
                     self.violation("CMD16 on an SDHC card");
                 }
-                let v = self.r1(0);
+                let v = self.r1(self.injected(app, 16));
                 self.respond_short(v);
             }
             (true, 6) => {
                 self.width4 = arg & 3 == 2;
-                let v = self.r1(0);
+                let v = self.r1(self.injected(true, 6));
                 self.respond_short(v);
             }
             (false, 6) => {
@@ -505,15 +480,15 @@ impl Inner {
                 data = true;
                 dir_read = true;
                 nblk = 0;
-                let v = self.r1(0);
+                let v = self.r1(self.injected(false, 6));
                 self.respond_short(v);
             }
             (_, 12) => {
-                let v = self.r1(0);
+                let v = self.r1(self.injected(app, 12));
                 self.respond_short(v);
                 busy = true;
                 if self.state == ST_PRG {
-                    // The stop ends the transfer; programming continues.
+                    // The stop ends the transfer. Programming state is left alone.
                 }
             }
             (_, 13) => {
@@ -559,6 +534,7 @@ impl Inner {
                 if self.write_status_error != 0 && !dir_read {
                     errors |= self.write_status_error;
                 }
+                errors |= self.injected(app, idx);
                 let v = self.r1(errors);
                 self.respond_short(v);
             }
@@ -603,10 +579,8 @@ impl Inner {
                     stages.push((I_DCRC, 0));
                 }
                 _ => {
-                    // One TI/RI per descriptor without DIC; the last one is the
-                    // chain's end and the moment the late pages have landed. A
-                    // first one comes before the transfer-over event when the
-                    // IDMAC is early, or when several descriptors raise it.
+                    // One TI/RI per descriptor without DIC. The last carries ID_LAND, when the late pages have landed.
+                    // One event precedes transfer-over when the IDMAC is early, or when several descriptors raise it.
                     let evs = self.irq_descs.max(1);
                     let before = if self.dma_first || evs > 1 { 1 } else { 0 };
                     for k in 0..evs {
@@ -635,8 +609,7 @@ impl Inner {
         self.stages.extend(stages);
     }
 
-    /// The IDMAC: walk the chain at DBADDR (the model's own descriptor layout),
-    /// moving `bytes` between the pages it names and the card.
+    /// Walk the chain at DBADDR using the model's own descriptor layout.
     fn run_idmac(&mut self, bytes: usize, dir_read: bool, start: usize, apply: bool, status: Option<[u8; 64]>) -> Result<(), ()> {
         let lo = self.regs[R_DBADDR / 4] as u64;
         let hi = if self.cfg.dma64 { self.regs[R_DBADDRU / 4] as u64 } else { 0 };
@@ -716,7 +689,6 @@ impl Inner {
                     }
                 }
             }
-            // The IDMAC gives the descriptor back.
             let own_cleared = (desc.control & !D_OWN).to_le_bytes();
             // SAFETY: as above, the descriptor is ours to write in the model.
             unsafe { std::ptr::copy_nonoverlapping(own_cleared.as_ptr(), at as *mut u8, 4) };
@@ -769,6 +741,11 @@ impl Mock {
             irq_descs: 0,
             write_status_error: 0,
             never_ready: false,
+            ctrl_reset_stuck: false,
+            bmod_reset_stuck: false,
+            clock_update_stuck: false,
+            fast_clock_stuck: false,
+            status_error: None,
             reset_clears_irq: false,
             on_data_cmd: None,
             cmds: Vec::new(),
@@ -792,7 +769,6 @@ impl Mock {
         self.with(|i| i.release_one())
     }
 
-    /// Is the interrupt line asserted?
     fn irq_asserted(&self) -> bool {
         self.with(|i| {
             let ctrl = i.regs[R_CTRL / 4];
@@ -868,7 +844,8 @@ impl Mock {
                     i.busy_reads = 0;
                 }
                 // The reset bits are self-clearing.
-                i.regs[R_CTRL / 4] = val & !(C_RESET | C_FIFO_RESET | C_DMA_RESET);
+                let keep = if i.ctrl_reset_stuck { C_RESET | C_DMA_RESET } else { 0 };
+                i.regs[R_CTRL / 4] = val & !(C_RESET | C_FIFO_RESET | C_DMA_RESET) | (val & keep);
                 if val & (C_RESET | C_DMA_RESET) != 0 && i.reset_clears_irq {
                     i.regs[R_INTMASK / 4] = 0;
                     let off = i.idinten_off();
@@ -876,7 +853,7 @@ impl Mock {
                     i.regs[R_CTRL / 4] &= !C_INT_EN;
                 }
             }
-            R_BMOD => i.regs[R_BMOD / 4] = val & !1,
+            R_BMOD => i.regs[R_BMOD / 4] = if i.bmod_reset_stuck { val } else { val & !1 },
             R_RINTSTS => i.rint &= !val,
             R_CMD => i.write_cmd(val),
             o if o == i.idsts_off() => i.ids &= !val,
@@ -887,8 +864,6 @@ impl Mock {
 
 registers32!(Mock, rd32, wr32, base);
 
-// ---- Harness ----
-
 static CUR: Mutex<Option<Arc<Mock>>> = Mutex::new(None);
 static BLOCKS: AtomicU32 = AtomicU32::new(0);
 static WAKES: AtomicU32 = AtomicU32::new(0);
@@ -896,9 +871,7 @@ static WOKEN_TID: AtomicU32 = AtomicU32::new(0);
 
 const TEST_TID: u32 = 9;
 
-/// While set, the device finishes (and its interrupt is taken) at the moment
-/// the driver asks who is sleeping: after its last look at the status, before
-/// the waiter is listed, so the handler finds nobody to wake.
+/// The device finishes when the driver asks who is sleeping: after the last status read, before the waiter is listed.
 static EVENT_IN_THE_WINDOW: AtomicBool = AtomicBool::new(false);
 
 fn t_tid() -> u32 {
@@ -911,8 +884,7 @@ fn t_tid() -> u32 {
     TEST_TID
 }
 
-/// The driver sleeps: time passes, the device finishes something, and if it
-/// raised its line the interrupt handler runs.
+/// The driver slept, so the device finishes one event and `irq_on` runs if the line is up.
 fn t_block(_deadline: u64) -> bool {
     BLOCKS.fetch_add(1, Ordering::SeqCst);
     let m = CUR.lock().unwrap().clone().expect("a model is installed");
@@ -931,8 +903,7 @@ static HOOKS: IrqHooks = IrqHooks { tid: t_tid, block_until: t_block, wake: t_wa
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
-/// The DMA cache-maintenance hooks are process-wide: the tests that install
-/// theirs (this file's and `mmc_tests.rs`'s) take this one.
+/// DMA cache hooks are process-wide. Tests that install them share this lock.
 pub(crate) static CACHE_HOOKS: Mutex<()> = Mutex::new(());
 static ATTACH: Once = Once::new();
 
@@ -942,8 +913,7 @@ fn attach_once() {
     });
 }
 
-/// A fresh model with the card initialised through the driver, polled. The
-/// driver's state is process-wide, so the tests run one at a time.
+/// Fresh model, card initialised polled. Driver state is process-wide, so tests run one at a time.
 fn setup(cfg: Cfg) -> (MutexGuard<'static, ()>, Arc<Mock>) {
     let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     attach_once();
@@ -953,6 +923,19 @@ fn setup(cfg: Cfg) -> (MutexGuard<'static, ()>, Arc<Mock>) {
     dwmshc::irq_off_on(&*m);
     assert!(dwmshc::init_on(&*m), "card initialisation");
     (guard, m)
+}
+
+/// Fresh model with `prep` applied before the card is initialised; returns whether `init_on` succeeded.
+fn try_init(cfg: Cfg, prep: impl FnOnce(&mut Inner)) -> (MutexGuard<'static, ()>, Arc<Mock>, bool) {
+    let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    attach_once();
+    azos_mm::pmm::use_low_phys(true);
+    let m = Arc::new(Mock::new(cfg));
+    m.with(prep);
+    *CUR.lock().unwrap() = Some(m.clone());
+    dwmshc::irq_off_on(&*m);
+    let ok = dwmshc::init_on(&*m);
+    (guard, m, ok)
 }
 
 fn pattern(sectors: usize, seed: u8) -> Vec<u8> {
@@ -972,8 +955,6 @@ fn idx_of(m: &Mock) -> Vec<u32> {
     m.with(|i| i.cmds.iter().map(|c| c.idx).collect())
 }
 
-// ---- Pure pieces ----
-
 #[test]
 fn idmac_descriptors_are_the_u_boot_layout() {
     // DES0 OWN|CH|FS|LD, DES1 size, DES2 buffer, DES3 next.
@@ -992,9 +973,9 @@ fn idmac_descriptors_are_the_u_boot_layout() {
 #[test]
 fn the_card_clock_divider_takes_the_highest_rate_not_above_the_target() {
     // card clock = ciu / (2 * div), div 0 = bypass.
-    assert_eq!(dwmshc::clock_divider(100_000_000, 400_000), Some(125)); // exactly 400 kHz
-    assert_eq!(dwmshc::clock_divider(100_000_000, 25_000_000), Some(2)); // 25 MHz
-    assert_eq!(dwmshc::clock_divider(100_000_000, 50_000_000), Some(1)); // 50 MHz
+    assert_eq!(dwmshc::clock_divider(100_000_000, 400_000), Some(125));
+    assert_eq!(dwmshc::clock_divider(100_000_000, 25_000_000), Some(2));
+    assert_eq!(dwmshc::clock_divider(100_000_000, 50_000_000), Some(1));
     assert_eq!(dwmshc::clock_divider(50_000_000, 50_000_000), Some(0), "bypass");
     assert_eq!(dwmshc::clock_divider(30_000_000, 50_000_000), Some(0), "never above what the ciu has");
     // Rounds up, so the card clock never exceeds the target.
@@ -1023,8 +1004,6 @@ fn the_csd_gives_the_card_size_for_both_structures() {
     assert_eq!(dwmshc::csd_sectors(&words(2u128 << 126)), None);
 }
 
-// ---- Attach ----
-
 #[test]
 fn attach_serves_one_controller_and_refuses_an_unusable_node() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1037,8 +1016,6 @@ fn attach_serves_one_controller_and_refuses_an_unusable_node() {
     assert_eq!(dwmshc::attach(Node { fifo_depth: 1 << 20, ..ok }), Err(AttachError::Invalid));
     assert!(dwmshc::attached());
 }
-
-// ---- Init ----
 
 #[test]
 fn init_walks_the_sd_sequence_and_ends_in_high_speed() {
@@ -1066,7 +1043,6 @@ fn init_walks_the_sd_sequence_and_ends_in_high_speed() {
 
 #[test]
 fn a_card_that_refuses_high_speed_stays_at_25_mhz() {
-    // The twin of the test above: the same flow with a card without the function.
     let (_g, m) = setup(Cfg { hs: false, ..Cfg::sdhc() });
     m.with(|i| {
         assert_eq!(i.clock_hist, vec![400_000, 25_000_000], "no 50 MHz");
@@ -1074,7 +1050,6 @@ fn a_card_that_refuses_high_speed_stays_at_25_mhz() {
     });
     assert!(!dwmshc::high_speed());
     assert_eq!(idx_of(&m).iter().filter(|&&c| c == 6).count(), 2, "ACMD6 and the one CMD6 check");
-    // And it works at 25 MHz.
     let mut b = vec![0u8; 512];
     dwmshc::read_on(&*m, 3, 1, &mut b).unwrap();
     clean(&m);
@@ -1082,8 +1057,7 @@ fn a_card_that_refuses_high_speed_stays_at_25_mhz() {
 
 #[test]
 fn the_capacity_is_the_cards_not_a_constant() {
-    // The driver used to report exactly 8 GiB (0x100_0000 sectors) for every
-    // SDHC card: a card of any other size is the canary.
+    // A card of any other size is the canary for a hardcoded 8 GiB (0x100_0000 sectors).
     for sectors in [8192usize, 32768, 1 << 20] {
         let (_g, m) = setup(Cfg { sectors, ..Cfg::sdhc() });
         assert_eq!(dwmshc::capacity(), sectors as u64);
@@ -1149,8 +1123,6 @@ fn an_unpowered_card_is_given_a_second_and_then_refused() {
     assert!(e >= std::time::Duration::from_millis(900) && e < std::time::Duration::from_secs(3), "{e:?}");
 }
 
-// ---- Reads and writes ----
-
 #[test]
 fn a_read_is_one_chained_idmac_transfer_and_stops_the_card_with_cmd12() {
     let (_g, m) = setup(Cfg::sdhc());
@@ -1196,8 +1168,7 @@ fn a_read_is_one_chained_idmac_transfer_and_stops_the_card_with_cmd12() {
 
 #[test]
 fn a_corrupting_dma_is_caught_by_the_same_comparison() {
-    // Canary for the test above: the model flips one byte on its way to
-    // memory; the comparison that passed there must fail here.
+    // Canary: the model flips one byte on the way to memory, so the comparison must fail.
     let (_g, m) = setup(Cfg::sdhc());
     let data = pattern(8, 0x31);
     m.with(|i| { i.card[..8 * 512].copy_from_slice(&data); i.corrupt_dma = true; });
@@ -1243,8 +1214,7 @@ fn a_request_longer_than_the_chain_is_split_into_commands() {
 
 #[test]
 fn an_idmac_that_finishes_before_the_transfer_over_event_is_waited_for_too() {
-    // The TI/RI event may come before or after Data Transfer Over: both orders
-    // complete, and neither is skipped.
+    // TI/RI may come before or after Data Transfer Over. Both orders complete, and neither is skipped.
     let (_g, m) = setup(Cfg::sdhc());
     m.with(|i| i.dma_first = true);
     let data = pattern(4, 0x05);
@@ -1257,9 +1227,7 @@ fn an_idmac_that_finishes_before_the_transfer_over_event_is_waited_for_too() {
 
 #[test]
 fn only_the_last_descriptor_raises_the_event_so_the_read_waits_for_every_page() {
-    // A chain longer than a page: if the first descriptor raised RI, the
-    // driver (which has seen CDONE, DTO and now "DMA done") would copy the
-    // pages out while the IDMAC is still filling the later ones.
+    // If the first descriptor raised RI, the driver would copy while the IDMAC is still filling later pages.
     let (_g, m) = setup(Cfg::sdhc());
     let data = pattern(37, 0x31);
     m.with(|i| i.card[100 * 512..137 * 512].copy_from_slice(&data));
@@ -1280,10 +1248,7 @@ fn only_the_last_descriptor_raises_the_event_so_the_read_waits_for_every_page() 
 
 #[test]
 fn a_chain_whose_first_descriptor_raises_the_event_is_caught() {
-    // Canary for the test above: with the model told the driver's chain has no
-    // DIC (the descriptors are rewritten before the IDMAC walks them), the
-    // first RI satisfies the wait and the driver stops the controller (and
-    // would copy the data out) while later pages are still being moved.
+    // Canary: with DIC cleared before the walk, the first RI ends the wait while later pages are still moving.
     let (_g, m) = setup(Cfg::sdhc());
     let data = pattern(37, 0x31);
     m.with(|i| i.card[100 * 512..137 * 512].copy_from_slice(&data));
@@ -1316,8 +1281,6 @@ fn the_64_bit_idmac_gets_its_own_descriptors_and_registers() {
     });
     clean(&m);
 }
-
-// ---- Faults ----
 
 #[test]
 fn a_command_the_card_never_answers_fails_the_request_and_the_controller_recovers() {
@@ -1364,7 +1327,7 @@ fn a_data_crc_error_fails_a_multi_block_read_and_the_card_is_stopped_anyway() {
     let data = pattern(6, 0x6B);
     m.with(|i| i.card[..6 * 512].copy_from_slice(&data));
     let mut b = vec![0u8; 6 * 512];
-    // Clean twin first.
+    // The same read succeeds before the fault.
     dwmshc::read_on(&*m, 0, 6, &mut b).unwrap();
     assert_eq!(b, data);
 
@@ -1376,7 +1339,7 @@ fn a_data_crc_error_fails_a_multi_block_read_and_the_card_is_stopped_anyway() {
         assert!(i.ctrl_resets >= 1);
         i.violations.clear();
     });
-    // The failed request left no half-copied data visible: the buffer was not touched by a bounce-out.
+    // The failed request left no half-copied data. The buffer was not touched by a bounce-out.
     assert_ne!(b, data);
     dwmshc::read_on(&*m, 0, 6, &mut b).expect("recovered");
     assert_eq!(b, data);
@@ -1387,7 +1350,7 @@ fn a_data_crc_error_fails_a_multi_block_read_and_the_card_is_stopped_anyway() {
 fn a_write_the_card_reports_an_error_for_fails_and_the_flush_reports_it_once() {
     let (_g, m) = setup(Cfg::sdhc());
     let data = pattern(1, 0x66);
-    // Clean twin: the same write and flush succeed.
+    // The same write and flush succeed before the fault.
     dwmshc::write_on(&*m, 5, 1, &data).unwrap();
     dwmshc::flush_on(&*m).expect("clean flush");
 
@@ -1415,8 +1378,6 @@ fn a_command_that_never_completes_gives_up_at_its_deadline() {
     });
     dwmshc::read_on(&*m, 3, 1, &mut b).expect("recovered");
 }
-
-// ---- Interrupt completion ----
 
 #[test]
 fn interrupt_mode_sleeps_instead_of_polling_and_the_handler_wakes_the_waiter() {
@@ -1446,7 +1407,6 @@ fn interrupt_mode_sleeps_instead_of_polling_and_the_handler_wakes_the_waiter() {
     assert_eq!(WOKEN_TID.load(Ordering::SeqCst), TEST_TID, "by TID");
     clean(&m);
 
-    // And back.
     dwmshc::irq_off_on(&*m);
     m.with(|i| {
         assert_eq!(i.regs[R_INTMASK / 4], 0);
@@ -1459,9 +1419,7 @@ fn interrupt_mode_sleeps_instead_of_polling_and_the_handler_wakes_the_waiter() {
 
 #[test]
 fn a_poll_that_the_model_never_advances_would_hang_the_interrupt_test() {
-    // Canary for the test above: in interrupt mode a read of RINTSTS does not
-    // advance the device, so a driver that only polled would run into its
-    // deadline instead of completing. Prove the model really behaves so.
+    // Canary: in interrupt mode a read of RINTSTS does not advance the device, so a driver that only polled hits its deadline.
     let (_g, m) = setup(Cfg::sdhc());
     assert!(dwmshc::set_irq_mode_on(&*m, LINE, &HOOKS));
     let (b0, ..) = counts();
@@ -1498,8 +1456,7 @@ fn an_event_raised_while_the_waiter_lists_itself_is_not_slept_through() {
     EVENT_IN_THE_WINDOW.store(false, Ordering::SeqCst);
     r.expect("flush");
     let (b1, w1, ..) = counts();
-    // The handler ran with nobody listed (no wake), and the waiter, looking
-    // once more after it listed itself, found the event instead of sleeping.
+    // The handler ran with nobody listed, and the waiter saw the event after listing itself.
     assert_eq!(w1, w0, "nobody was listed when the handler ran");
     assert_eq!(b1, b0, "the waiter slept although its event had already happened");
     clean(&m);
@@ -1507,8 +1464,7 @@ fn an_event_raised_while_the_waiter_lists_itself_is_not_slept_through() {
 
 #[test]
 fn after_an_error_in_interrupt_mode_the_next_request_still_completes_by_interrupt() {
-    // A controller reset may take the interrupt enables with it: the recovery
-    // gives the mode back, or the next request would run into its deadline.
+    // A reset may clear the interrupt enables. Recovery puts the mode back, or the next request hits its deadline.
     let (_g, m) = setup(Cfg::sdhc());
     assert!(dwmshc::set_irq_mode_on(&*m, LINE, &HOOKS));
     m.with(|i| { i.reset_clears_irq = true; i.fault = Fault::NoResponse; });
@@ -1553,8 +1509,6 @@ fn requests_before_init_are_refused() {
     assert!(dwmshc::read_on(&*m, 0, 2, &mut vec![0u8; 512]).is_err(), "a buffer shorter than the request");
 }
 
-// ---- Cache maintenance for a controller that is not coherent ----
-
 mod noncoherent {
     use super::*;
 
@@ -1575,7 +1529,7 @@ mod noncoherent {
         m.with(|i| i.on_data_cmd = Some(cmd_marker));
         CALLS.lock().unwrap().clear();
 
-        let data = pattern(16, 0x3C); // two pages
+        let data = pattern(16, 0x3C);
         dwmshc::write_on(&*m, 0, 16, &data).unwrap();
         let w: Vec<&str> = CALLS.lock().unwrap().drain(..).map(|c| c.0).collect();
         // The chain and the two data pages written back before the device reads them; nothing after.
@@ -1587,6 +1541,110 @@ mod noncoherent {
         // The chain cleaned, the data pages flushed before the device writes them and again after.
         assert_eq!(r, vec!["clean", "flush", "flush", "cmd", "flush", "flush"], "{r:?}");
         assert_eq!(back, data);
+        clean(&m);
+    }
+}
+
+#[test]
+fn incomplete_recovery_keeps_ctrl_offline() {
+    type Stick = fn(&mut Inner, bool);
+    let sticks: [(&str, Stick); 3] = [
+        ("CTRL reset", |i, on| i.ctrl_reset_stuck = on),
+        ("IDMAC software reset", |i, on| i.bmod_reset_stuck = on),
+        ("update-clock", |i, on| i.clock_update_stuck = on),
+    ];
+    for (what, stick) in sticks {
+        let (_g, m) = setup(Cfg::sdhc());
+        let data = pattern(2, 0x44);
+        m.with(|i| i.card[7 * 512..9 * 512].copy_from_slice(&data));
+        let mut b = vec![0u8; 2 * 512];
+        dwmshc::read_on(&*m, 7, 2, &mut b).expect("clean read");
+
+        m.with(|i| {
+            stick(i, true);
+            i.fault = Fault::NoResponse;
+        });
+        let before = m.with(|i| i.cmds.len());
+        assert!(dwmshc::read_on(&*m, 7, 2, &mut b).is_err(), "{what}: the failed command");
+        assert_eq!(dwmshc::irq_line(), None, "{what}: the card is down");
+        m.with(|i| {
+            let sent: Vec<u32> = i.cmds[before..].iter().map(|c| c.idx).collect();
+            assert_eq!(sent, vec![18], "{what}: no CMD12 through a controller whose recovery failed");
+        });
+        let (cmds, descs) = m.with(|i| (i.cmds.len(), i.descs.len()));
+        assert!(dwmshc::read_on(&*m, 7, 2, &mut b).is_err(), "{what}: refused while the recovery is incomplete");
+        assert!(dwmshc::write_on(&*m, 7, 2, &data).is_err(), "{what}: writes too");
+        assert!(dwmshc::flush_on(&*m).is_err(), "{what}: and flushes");
+        m.with(|i| {
+            assert_eq!(i.cmds.len(), cmds, "{what}: no command reached the card");
+            assert_eq!(i.descs.len(), descs, "{what}: the chain was not rebuilt under a controller that may still own it");
+            stick(i, false);
+            i.violations.clear();
+        });
+
+        assert!(dwmshc::init_on(&*m), "{what}: init brings it back");
+        b.fill(0);
+        dwmshc::read_on(&*m, 7, 2, &mut b).expect("usable again");
+        assert_eq!(b, data);
+        m.with(|i| i.violations.clear());
+    }
+}
+
+#[test]
+fn card_error_bit_refuses_select() {
+    const ILLEGAL_COMMAND: u32 = 1 << 22;
+    let sdsc = Cfg { sdhc: false, v2: false, sectors: 8192, hs: false, ..Cfg::sdhc() };
+    let cases = [("CMD7", Cfg::sdhc(), (false, 7)), ("CMD16", sdsc, (false, 16)), ("ACMD6", Cfg::sdhc(), (true, 6))];
+    for (what, cfg, (app, idx)) in cases {
+        let (_g, m, ok) = try_init(cfg, |i| i.status_error = Some((app, idx, ILLEGAL_COMMAND)));
+        assert!(!ok, "{what}: the card's refusal fails init");
+        assert_eq!(dwmshc::capacity(), 0, "{what}");
+        assert!(dwmshc::read_on(&*m, 0, 1, &mut vec![0u8; 512]).is_err(), "{what}: no request on a card that is not set up");
+        m.with(|i| {
+            if what == "ACMD6" {
+                assert_eq!(i.regs[R_CTYPE / 4], 0, "the host stays on one bit when the card refused four");
+            }
+            assert!(!i.cmds.iter().any(|c| c.idx == 17 || c.idx == 18), "{what}");
+        });
+    }
+}
+
+#[test]
+fn unprogrammable_hs_clock_fails_init() {
+    let (_g, m, ok) = try_init(Cfg::sdhc(), |i| i.fast_clock_stuck = true);
+    assert!(!ok, "the 50 MHz clock update never completed");
+    assert_eq!(dwmshc::capacity(), 0);
+    assert!(!dwmshc::high_speed());
+    assert!(dwmshc::read_on(&*m, 0, 1, &mut vec![0u8; 512]).is_err(), "no card clock, no request");
+    // The card that merely lacks the function is still served at 25 MHz.
+    drop(_g);
+    let (_g, m, ok) = try_init(Cfg { hs: false, ..Cfg::sdhc() }, |_| {});
+    assert!(ok);
+    assert!(!dwmshc::high_speed());
+    m.with(|i| assert_eq!(i.clock_hist, vec![400_000, 25_000_000]));
+}
+
+#[test]
+fn switch_error_keeps_25_mhz() {
+    let (_g, m, ok) = try_init(Cfg::sdhc(), |i| i.status_error = Some((false, 6, 1 << 7)));
+    assert!(ok);
+    assert!(!dwmshc::high_speed());
+    m.with(|i| assert_eq!(i.clock_hist, vec![400_000, 25_000_000], "no 50 MHz after SWITCH_ERROR"));
+}
+
+#[test]
+fn read_stop_error_bit_fails() {
+    const ERROR: u32 = 1 << 19;
+    for (what, sectors, idx) in [("CMD17", 1u32, 17u32), ("CMD18", 2, 18), ("CMD12 after CMD18", 2, 12)] {
+        let (_g, m) = setup(Cfg::sdhc());
+        let data = pattern(2, 0x21);
+        m.with(|i| i.card[3 * 512..5 * 512].copy_from_slice(&data));
+        let mut b = vec![0u8; sectors as usize * 512];
+        m.with(|i| i.status_error = Some((false, idx, ERROR)));
+        assert!(dwmshc::read_on(&*m, 3, sectors, &mut b).is_err(), "{what}: the card's verdict fails the read");
+        m.with(|i| i.status_error = None);
+        dwmshc::read_on(&*m, 3, sectors, &mut b).unwrap_or_else(|_| panic!("{what}: the card is usable afterwards"));
+        assert_eq!(b, data[..sectors as usize * 512], "{what}");
         clean(&m);
     }
 }

@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The reset framework: lines a provider asserts and deasserts, and the
-//! consumer lookup of `resets` / `reset-names`. A line has one owner at a
-//! time (an exclusive reset): the manager keeps no count, the caller's
-//! driver decides when its device is in reset. Asserting is toward the safe
-//! state (never refused); releasing a reset is the effect that needs its
-//! record.
+//! Exclusive reset lines (`resets` / `reset-names`). The manager keeps no count. The driver decides when its device stays in reset.
+//! Asserting is the safe state and is never refused. Releasing a reset is the change that gets recorded.
 
 use crate::consumer::{self, Entry, Sel};
 use crate::effect::{self, issue, Class, Effect, EffectSink, Op};
@@ -20,15 +16,12 @@ pub struct Rst {
     pub id: u16,
 }
 
-/// One reset controller.
 pub trait ResetOps {
     /// Line ids are `0..count()`.
     fn count(&self) -> u32;
-    /// Hold `id` in reset.
     fn assert(&mut self, id: u32) -> Result<()>;
-    /// Release `id`, and return once the controller reports it released.
+    /// Release `id`. Return only once the controller says the line is released.
     fn deassert(&mut self, id: u32) -> Result<()>;
-    /// Is `id` held in reset now.
     fn is_asserted(&mut self, id: u32) -> Result<bool>;
 }
 
@@ -52,19 +45,17 @@ impl<'p> Resets<'p> {
         Resets { slots: [const { None }; MAX_PROVIDERS] }
     }
 
-    /// Register the controller that is `node`; returns its provider index.
+    /// Register the controller at `node`. Returns its provider index.
     pub fn add(&mut self, node: NodeId, ops: &'p mut dyn ResetOps) -> Result<u8> {
         let i = self.slots.iter().position(|s| s.is_none()).ok_or(Error::Full)?;
         self.slots[i] = Some(Slot { node, ops });
         Ok(i as u8)
     }
 
-    /// The line `sel` of `consumer`'s `resets` property.
     pub fn get(&self, fdt: &Fdt<'_>, consumer: NodeId, sel: Sel<'_>) -> Result<Rst> {
         self.from_entry(&consumer::lookup(fdt, consumer, "resets", "reset-names", "#reset-cells", sel)?)
     }
 
-    /// The line a resolved entry of the list names.
     pub fn from_entry(&self, e: &Entry<'_>) -> Result<Rst> {
         let prov = self
             .slots
@@ -96,7 +87,6 @@ impl<'p> Resets<'p> {
         issue(fx, fx_of(r, Op::Deassert, Class::Reversible), || s.ops.deassert(r.id as u32))
     }
 
-    /// Assert, then release: a reset pulse.
     pub fn pulse(&mut self, fx: &mut dyn EffectSink, r: Rst) -> Result<()> {
         self.assert(fx, r)?;
         self.deassert(fx, r)

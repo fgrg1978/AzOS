@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# crates/drivers/base/Kconfig.sensor — Sensor instances and stream depth
+
+config SENSOR_INSTANCES
+    int "Sensors: most instances the Sensor interface serves"
+    range 16 255
+    default 16
+    help
+      The sensors the kernel keeps for the `Sensor` interface
+      (crates/drivers/base/src/sensors.rs): the board's own come first,
+      in the order the topology's `sensor.<n>` endpoints name them (the
+      IMU is 0, the power monitor 9; the IMU's die temperature follows
+      them: 11), then every temperature sensor a thermal zone reads (the
+      SpacemiT K1's TSEN block has five, the other boards one). 16 is
+      what the largest board needs; a board whose sensors do not fit
+      does not build. A capability on an instance past the limit, or on
+      one not registered, answers BAD_ARGUMENT or NOT_READY. Cost: a
+      registry slot per instance; the streams are the board's nine
+      statics (SENSOR_STREAM_DEPTH samples each).
+
+config SENSOR_STREAM_DEPTH
+    int "Sensors: samples a stream keeps"
+    range 2 1024
+    default 16
+    help
+      Every sensor instance with a stream publishes into a log of this many
+      samples (azos_rings::Log: one writer, any number of readers, each
+      with its own cursor). A reader that falls further behind than this
+      loses the oldest samples and is told how many. At the IMU's rate the
+      default leaves a reader 160 ms. Cost: .bss per sample per stream, nine
+      streams.

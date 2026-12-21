@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `scounteren` and `senvcfg` have no `vs` copy: a guest write would leak into the host.
-//! `vsip` is not saved. Its writable bit aliases `hvip.VSSIP`.
+//! `scounteren` and `senvcfg` have no `vs` copy. A guest write would change the host's values.
+//! `vsip` is not saved. The bit software can write aliases `hvip.VSSIP`.
 
 use core::mem::{offset_of, size_of};
 
@@ -39,7 +39,7 @@ impl Caps {
         }
     }
 
-    /// `senvcfg` always, plus the AIA bits when this vCPU has a guest file. The rest stays denied.
+    /// `senvcfg` always, plus the AIA bits when this vCPU has a guest file. Every other bit stays denied.
     pub const fn hstateen0(&self) -> Option<u64> {
         if !self.smstateen {
             return None;
@@ -72,7 +72,7 @@ macro_rules! vs_csrs {
 
         #[cfg(target_arch = "riscv64")]
         impl VsCsrs {
-            /// A slot `caps` says the hart (or this vCPU) lacks is not read and its field stays 0.
+            /// A slot the hart, or this vCPU, does not have is left unread. The field stays 0.
             ///
             /// # Safety
             /// H must be [`super::probe::available`], and the CSRs must
@@ -118,7 +118,7 @@ vs_csrs! {
 }
 
 impl VsCsrs {
-    /// `vstimecmp` 0 would already be due the moment Sstc is on.
+    /// A zero `vstimecmp` would already be due the moment Sstc is turned on.
     pub fn reset() -> VsCsrs {
         VsCsrs { vstimecmp: u64::MAX, ..VsCsrs::default() }
     }
@@ -129,7 +129,7 @@ pub struct VmCtl {
     pub hgatp: u64,
     pub hedeleg: u64,
     pub hideleg: u64,
-    /// Guest `time` is the host's plus this, wrapping.
+    /// Guest `time` is host `time` plus this. The sum wraps.
     pub htimedelta: u64,
     pub hcounteren: u64,
     pub henvcfg: u64,
@@ -152,7 +152,7 @@ impl VmCtl {
 
 #[cfg(target_arch = "riscv64")]
 impl VmCtl {
-    /// No fence. The caller issues `hfence.gvma` when the VMID's tables changed.
+    /// Does not fence. The caller issues `hfence.gvma` when this VMID's tables changed.
     ///
     /// # Safety
     /// H must be [`super::probe::available`]; `hgatp` must name a live

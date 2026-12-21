@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! aarch64 relocations (ELF for the Arm 64-bit Architecture, "Relocation
-//! codes"), the subset kept for a small-code-model, `-fno-pic`
-//! `ET_REL` object. Written from the ABI's formulas and the A64 encodings,
-//! not from any other loader's source. No veneers: a `CALL26` whose target is
-//! beyond +-128 MiB is refused, and the host places the region within reach.
+//! Relocation subset for small-code-model, non-PIC AArch64 `ET_REL` objects.
+//! The loader emits no veneers, so the host must keep `CALL26` targets inside branch reach.
 
 use crate::{fits_signed, get32, put32, put_n, Error};
 
@@ -33,7 +30,7 @@ pub(crate) const R_AARCH64_LDST32_ABS_LO12_NC: u32 = 285;
 pub(crate) const R_AARCH64_LDST64_ABS_LO12_NC: u32 = 286;
 pub(crate) const R_AARCH64_LDST128_ABS_LO12_NC: u32 = 299;
 
-/// A64 immediate-field encoders, keeping opcode and registers.
+/// A64 immediate encoders. Opcode and registers stay in the word.
 pub mod encode {
     /// `ADR`/`ADRP`: imm[1:0] -> 30:29 (immlo), imm[20:2] -> 23:5 (immhi).
     pub fn adr(insn: u32, imm21: i64) -> u32 {
@@ -66,7 +63,7 @@ pub mod encode {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per relocation input")]
 pub(crate) fn apply<'a>(
     rtype: u32,
     buf: &mut [u8],
@@ -78,8 +75,8 @@ pub(crate) fn apply<'a>(
     target: usize,
 ) -> Result<(), Error<'a>> {
     use encode::*;
-    let v = s.wrapping_add(a as u64); // S + A
-    let pc = v.wrapping_sub(p) as i64; // S + A - P
+    let v = s.wrapping_add(a as u64);
+    let pc = v.wrapping_sub(p) as i64;
     let patch = |buf: &mut [u8], f: &dyn Fn(u32) -> u32| -> Result<(), Error<'a>> {
         let i = get32(buf, at, rtype, off)?;
         put32(buf, at, f(i), rtype, off)?;
@@ -128,8 +125,7 @@ pub(crate) fn apply<'a>(
                 _ => 4,
             };
             let lo = v & 0xfff;
-            // The scaled offset cannot express a misaligned address: the
-            // access would land on a different byte. Refused, not rounded.
+            // A misaligned scaled offset would address a different byte.
             if lo & ((1 << shift) - 1) != 0 {
                 return Err(Error::Overflow(rtype, off));
             }
@@ -171,8 +167,7 @@ pub(crate) fn apply<'a>(
             }
             patch(buf, &|i| imm16(i, v >> (16 * group)))
         }
-        // TLS, GOT, the dynamic types and everything else: not something a
-        // small-model `-fno-pic` ET_REL module carries.
+        // Small-model non-PIC `ET_REL` has no TLS, GOT, or dynamic relocations.
         _ => Err(Error::UnsupportedReloc(rtype, target)),
     }
 }

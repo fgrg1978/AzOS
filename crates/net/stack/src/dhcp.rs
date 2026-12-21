@@ -37,9 +37,6 @@ const MAGIC_COOKIE: [u8; 4] = [99, 130, 83, 99];
 
 const DHCP_MSG_SIZE: usize = 300;
 
-const FNV_OFFSET_BASIS: u32 = 0x811C_9DC5;
-const FNV_PRIME:        u32 = 0x0100_0193;
-
 /// Second stop on the option walk. An all-pad frame must not run unbounded on the RX path.
 const MAX_OPTIONS: usize = 64;
 
@@ -74,45 +71,13 @@ static CUR_XID: AtomicU32 = AtomicU32::new(0);
 /// Set once `CUR_XID` is real. Before that, `xid == 0` matches nothing.
 static XID_VALID: AtomicBool = AtomicBool::new(false);
 
-/// Splits two XIDs drawn in the same timer tick.
-static XID_SEQ: AtomicU32 = AtomicU32::new(0);
-
-/// Fresh XID from the entropy pool, or [`counter_xid`] when nothing is seeded.
 fn new_xid() -> u32 {
-    let mut pool = [0u8; 4];
-    let h = if crate::net_random_fill(&mut pool) {
-        u32::from_le_bytes(pool)
-    } else {
-        counter_xid()
-    };
-    CUR_XID.store(h, Ordering::Release);
+    let mut bytes = [0; 4];
+    crate::net_random_fill(&mut bytes);
+    let xid = u32::from_le_bytes(bytes);
+    CUR_XID.store(xid, Ordering::Release);
     XID_VALID.store(true, Ordering::Release);
-    h
-}
-
-/// Unseeded [`new_xid`]: `rdcycle`, `mtime`, and a boot counter. Not a TRNG.
-/// Avalanched so the live bits are not recoverable from the binary. Boot time still shrinks the search.
-fn counter_xid() -> u32 {
-    let cycles = azos_wcet::read_cycles();
-    let mtime  = azos_time::now();
-    let seq    = XID_SEQ.fetch_add(1, Ordering::Relaxed);
-
-    // Wrapping: `overflow-checks = true`, and a panic here resets the board.
-    let mut h = FNV_OFFSET_BASIS;
-    for b in cycles.to_le_bytes().iter()
-        .chain(mtime.to_le_bytes().iter())
-        .chain(seq.to_le_bytes().iter())
-    {
-        h ^= *b as u32;
-        h = h.wrapping_mul(FNV_PRIME);
-    }
-    // Nearby counter values differ in the low bits.
-    h ^= h >> 16;
-    h  = h.wrapping_mul(0x7FEB_352D);
-    h ^= h >> 15;
-    h  = h.wrapping_mul(0x846C_A68B);
-    h ^= h >> 16;
-    h
+    xid
 }
 
 fn cur_xid() -> Option<u32> {

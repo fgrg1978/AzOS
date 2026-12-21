@@ -137,6 +137,10 @@ impl ArchPlatform for X86_64 {
         seed::fill(out)
     }
 
+    fn boot_seed(&self, out: &mut [u8]) -> usize {
+        crate::ext::bootseed::take(out)
+    }
+
     fn user_root_word(&self, root_phys: usize, asid: u16) -> usize {
         mmu::make_cr3(root_phys, asid, mmu::pcid_on()) as usize
     }
@@ -184,9 +188,10 @@ impl ArchPlatform for X86_64 {
 
 
     #[inline(always)]
-    fn fork_regs_spawn_start(&self, r: &mut crate::fork_regs::TaskForkRegs, user_sp: u64, arg1: u64) {
+    fn fork_regs_spawn_start(&self, r: &mut crate::fork_regs::TaskForkRegs, user_sp: u64, startup: u64, seed_word: u64) {
         r.rsp = user_sp;
-        r.gpr[crate::fork_regs::gpr::RSI] = arg1;
+        r.gpr[crate::fork_regs::gpr::RSI] = startup;
+        r.gpr[crate::fork_regs::gpr::RDX] = seed_word;
     }
 
     /// `rsp`, the FS base, and the `(0, stack, arg)` a native entry is

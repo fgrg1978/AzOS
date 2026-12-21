@@ -1,106 +1,53 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The sampling profiler's pure core (Kconfig `PROFILER`, trace class
-//! `prof`): the stack walker, the sample record format, the aggregation and
-//! the offline symbolization and output.
-//!
-//! Three programs share this file, which is why it touches nothing but
-//! `core` and the event ids of `azos_abi::trace`:
-//!
-//! * the kernel (`kernel/src/prof.rs`) walks the interrupted stack in the
-//!   scheduler tick, or in the PMU sampling counter's overflow interrupt
-//!   ([`walk`]), and writes the sample into the CPU's trace ring
-//!   ([`encode`]), marked with its [`Origin`];
-//! * `tracectl profile` reads the rings back ([`Assembler`]), aggregates
-//!   ([`StackTable`], [`SampleLog`]), symbolizes from ELF files ([`Resolver`])
-//!   and writes folded stacks ([`write_folded`]) and a Perfetto trace
-//!   ([`write_perfetto`]) through a [`Sink`]; it includes this file by path;
-//! * the host test suite (`tests/host/trace-tests`) includes it the same way
-//!   and runs the walker on synthetic stacks.
-//!
-//! # The walk
-//!
-//! Every ISA saves a frame pointer and a return address per call when the
-//! code is built with `-C force-frame-pointers=yes` (the profiler's build
-//! sets it for the kernel and the user images). Where the pair lives
-//! relative to the frame pointer is the whole of an ISA's difference
-//! ([`Layout`]). The first frame is the interrupted PC; each link after it
-//! is a return address. A link is believed only when
-//!
-//! * the frame pointer is non-zero and aligned for the ISA,
-//! * both words of its record lie inside the stack the sample came from
-//!   (`lo..hi`: the interrupted stack pointer up to the stack's top),
-//! * it is above the previous frame's (stacks grow down, so a chain that
-//!   does not climb is a loop or a stale register),
-//! * the memory read succeeds (a user stack page that is not mapped does
-//!   not fault the kernel: the reader is the caller's), and
-//! * the return address is aligned for the ISA's instructions and points into
-//!   code (the caller's predicate).
-//!
-//! The first check that fails ends the walk and the sample says which
-//! ([`Stop`]): a half-truthful stack is better than none, a lying one is
-//! worse than either. A function interrupted before its prologue has set
-//! the frame pointer up (or after the epilogue took it down) skips its
-//! caller: the cost of walking frame pointers rather than unwinding tables.
+//! Sampling profiler (`PROFILER`, class `prof`). Builds pass `-C force-frame-pointers=yes`. [`Layout`] holds the per-ISA offsets. Frame 0 is the interrupted PC; later frames are return addresses.
+//! A frame stays only if its pointer is aligned and climbing inside this sample's stack, `read` succeeds, and the return address is aligned and in code. `read` must not fault the kernel. The caller owns that.
+//! The first miss stops the walk ([`Stop`]). A short stack is better than a wrong one. A call caught before the prologue sets the frame pointer, or after the epilogue clears it, drops its caller.
 
 use azos_abi::trace::{TRACE_EV_PROF_FRAMES, TRACE_EV_PROF_SAMPLE};
 
-// ── The walker ──────────────────────────────────────────────────────────────
-
-/// Where an ISA keeps the caller's frame pointer and the return address, as
-/// byte offsets from the frame pointer, and the alignment a frame pointer
-/// has there.
+/// Offsets from the frame pointer to the return address and the caller's frame pointer, and how those words are aligned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
-    /// The return address (to the caller).
     pub ra_off: i64,
-    /// The caller's frame pointer.
     pub fp_off: i64,
-    /// Frame pointers are multiples of this.
+    /// A frame pointer is a multiple of this.
     pub align: u64,
-    /// Return addresses are multiples of this: the ISA's smallest
-    /// instruction (2 with riscv64's compressed instructions, 4 on aarch64,
-    /// 1 on x86_64, where code is byte-addressed and half the return
-    /// addresses are odd).
+    /// Return addresses are multiples of this: 2 on riscv64 (compressed instructions), 4 on aarch64, 1 on x86_64 (any byte, and half of them are odd).
     pub code_align: u64,
 }
 
-/// riscv64: `fp` is the canonical frame address (the stack pointer at
-/// entry); the return address is saved at `fp - 8`, the caller's `fp` at
-/// `fp - 16`.
+/// riscv64. `fp` is the frame address, the stack pointer at entry. Return address at `fp - 8`, caller `fp` at `fp - 16`.
 pub const RISCV64: Layout = Layout { ra_off: -8, fp_off: -16, align: 16, code_align: 2 };
-/// aarch64: `x29` points at the record `[caller x29, x30]`.
+/// aarch64. `x29` points at `[caller x29, x30]`.
 pub const AARCH64: Layout = Layout { ra_off: 8, fp_off: 0, align: 16, code_align: 4 };
-/// x86_64: `rbp` points at the record `[caller rbp, return address]`. Kernel
-/// assembly stubs keep 8-byte alignment, so no more is asked.
+/// x86_64. `rbp` points at `[caller rbp, return address]`. Kernel stubs are only 8-byte aligned, so that is all we ask.
 pub const X86_64: Layout = Layout { ra_off: 8, fp_off: 0, align: 8, code_align: 1 };
 
-/// Why a walk ended. The values are the record format's (3 bits).
+/// Why a walk stopped. Stored in 3 bits of the record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Stop {
-    /// The chain reached its end: a zero frame pointer or return address.
+    /// Zero frame pointer or return address.
     End = 0,
-    /// The frame limit was reached.
+    /// Hit the frame cap.
     Depth = 1,
-    /// A frame pointer was not aligned.
+    /// Frame pointer was not aligned.
     Misaligned = 2,
-    /// A frame record lies outside the stack.
+    /// Frame record sits outside the stack.
     Bounds = 3,
-    /// A frame pointer did not climb: a loop, or a stale register.
+    /// Frame pointer did not climb. A loop, or a stale register.
     NotAscending = 4,
-    /// A return address is not aligned for the ISA's instructions, or does
-    /// not point into code.
+    /// Return address is misaligned for this ISA, or does not point into code.
     BadReturn = 5,
-    /// A memory read failed (an unmapped user page).
+    /// The read failed. Usually an unmapped user page.
     ReadFault = 6,
-    /// There was no stack to walk (the interrupted stack pointer is not on
-    /// a stack the kernel knows): only the PC is recorded.
+    /// The interrupted SP is not on a stack the kernel knows. Only the PC is kept.
     NoStack = 7,
 }
 
 impl Stop {
-    /// From the 3 bits of a record's `meta`.
+    /// Decode the 3-bit field in a record's `meta`.
     pub const fn from_bits(b: u32) -> Stop {
         match b & 7 {
             0 => Stop::End,
@@ -114,7 +61,7 @@ impl Stop {
         }
     }
 
-    /// The reason as `tracectl` prints it.
+    /// Label `tracectl` prints for this stop.
     pub const fn name(self) -> &'static str {
         match self {
             Stop::End => "end",
@@ -129,21 +76,15 @@ impl Stop {
     }
 }
 
-/// What a walk produced: `out[..depth]` are the frames (the PC first), and
-/// `stop` is why there are no more.
+/// `out[..depth]` holds the frames, PC first. `stop` says why the walk ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Walk {
     pub depth: usize,
     pub stop: Stop,
 }
 
-/// Walk the frame-pointer chain starting at `pc` / `fp`.
-///
-/// `lo..hi` bound the stack the sample was taken on (the interrupted stack
-/// pointer to the stack's top): a frame record must lie wholly inside.
-/// `ret_ok` says whether a return address points into code. `read` loads
-/// the 8-byte word at an address, or `None` when it cannot (it is only
-/// called for addresses inside `lo..hi`). `out[0]` is always `pc`.
+/// Walk frame pointers from `pc` and `fp`. `lo..hi` is the stack, from the interrupted SP up to the top. A frame record has to lie wholly inside.
+/// `ret_ok` accepts a return address that points into code. `read` loads one 8-byte word, or returns `None`, and is only asked for addresses inside `lo..hi`. `out[0]` is always `pc`.
 pub fn walk(
     layout: &Layout,
     pc: u64,
@@ -161,7 +102,6 @@ pub fn walk(
     let mut n = 1;
     let mut cur = fp;
     let mut prev: Option<u64> = None;
-    // A word at `a` lies inside the stack.
     let inside = |a: u64| a >= lo && a.checked_add(8).is_some_and(|e| e <= hi);
     loop {
         if n == out.len() {
@@ -197,28 +137,23 @@ pub fn walk(
     }
 }
 
-// ── The record format ───────────────────────────────────────────────────────
-
-/// Frames a sample can carry (the PC included): Kconfig `PROFILER_DEPTH`'s
-/// ceiling.
+/// Most frames a sample can hold, PC included. Ceiling of Kconfig `PROFILER_DEPTH`.
 pub const MAX_DEPTH: usize = 32;
 
-/// What took a sample. The values are the record format's (2 bits).
+/// What took the sample. Stored in 2 bits of the record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Origin {
-    /// The scheduler tick (every `PROFILER_TICK_DIV`-th).
+    /// Scheduler tick, every `PROFILER_TICK_DIV`-th one.
     Tick = 0,
-    /// The overflow of the CPU's PMU sampling counter (Kconfig
-    /// `PROFILER_PMU`).
+    /// Overflow of the CPU's PMU sampling counter (`PROFILER_PMU`).
     Pmu = 1,
-    /// The tick of a real-time CPU, whose PMU sampling is refused: the
-    /// interrupted PC only, no walk.
+    /// Tick on a real-time CPU. PMU sampling is refused there, so only the interrupted PC is kept.
     RtTick = 2,
 }
 
 impl Origin {
-    /// From the 2 bits of a record's `meta`; `None` for the unused value.
+    /// Decode the 2-bit origin in `meta`. `None` is the unused encoding.
     pub const fn from_bits(b: u32) -> Option<Origin> {
         match b & 3 {
             0 => Some(Origin::Tick),
@@ -229,20 +164,17 @@ impl Origin {
     }
 }
 
-/// `meta` of a sample header: frames (bits 0..=7), user mode (bit 8), the
-/// stop reason (bits 9..=11), the origin (bits 12..=13).
+/// Sample-header `meta`: depth in bits 0..=7, user mode in bit 8, stop in 9..=11, origin in 12..=13.
 pub const fn meta(depth: usize, user: bool, stop: Stop, origin: Origin) -> u32 {
     (depth as u32 & 0xff) | (user as u32) << 8 | (stop as u32) << 9 | (origin as u32) << 12
 }
 
-/// Records after the header for a sample of `depth` frames (two frames a
-/// record; the PC rides in the header).
+/// Frame records after the header. Two frames per record. The PC stays in the header.
 pub const fn frame_records(depth: usize) -> usize {
     depth.saturating_sub(1).div_ceil(2)
 }
 
-/// Turn a walk into trace records: the header, then the frames two a
-/// record. `emit` gets `(event, args)` in ring order.
+/// Header, then frame pairs, in ring order. `emit` receives `(event, args)`.
 pub fn encode(tid: u32, user: bool, origin: Origin, w: Walk, frames: &[u64], mut emit: impl FnMut(u16, [u32; 4])) {
     let depth = w.depth.min(frames.len()).min(MAX_DEPTH);
     if depth == 0 {
@@ -255,10 +187,9 @@ pub fn encode(tid: u32, user: bool, origin: Origin, w: Walk, frames: &[u64], mut
     }
 }
 
-/// One sample, reassembled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sample {
-    /// The time of the header record (the ring's timestamp unit).
+    /// Header timestamp, in the ring's own unit.
     pub ts: u64,
     pub tid: u32,
     pub user: bool,
@@ -269,25 +200,21 @@ pub struct Sample {
 }
 
 impl Sample {
-    /// The frames, innermost first.
+    /// Frames, innermost first.
     pub fn frames(&self) -> &[u64] {
         &self.frames[..self.depth]
     }
 }
 
-/// Reassembles one ring's samples from its records, in ring order. One per
-/// CPU: the kernel writes a sample's records back to back from one
-/// interrupt, so within a ring they never interleave. A sample whose head
-/// the ring overwrote, or whose tail has not been written yet, is counted
-/// ([`Assembler::torn`]) and never reported.
+/// One ring's samples, in ring order. One interrupt writes a sample's records back to back, so they do not interleave inside a ring.
+/// A sample whose head was overwritten, or whose tail is not written yet, counts in [`Assembler::torn`] and is not reported.
 pub struct Assembler {
     cur: Sample,
-    /// Frame records still to come for `cur`; 0 when none is open.
+    /// Frame records still owed for `cur`. Zero when no sample is open.
     missing: usize,
     got: usize,
-    /// Torn samples and orphan frame records seen.
+    /// Torn samples and stray frame records.
     pub torn: u64,
-    /// Samples completed.
     pub samples: u64,
 }
 
@@ -302,15 +229,19 @@ impl Assembler {
         }
     }
 
-    /// Feed one record. Returns the sample it completed, if any; events of
-    /// other classes are ignored.
+    /// Drop an unfinished sample at the end of capture.
+    pub fn finish(&mut self) {
+        if self.missing != 0 {
+            self.torn += 1;
+            self.missing = 0;
+        }
+    }
+
+    /// Take one record. Returns a sample when this record finishes it. Other event classes are ignored.
     pub fn feed(&mut self, ts: u64, event: u16, a: [u32; 4]) -> Option<&Sample> {
         match event {
             TRACE_EV_PROF_SAMPLE => {
-                if self.missing != 0 {
-                    self.torn += 1;
-                    self.missing = 0;
-                }
+                self.finish();
                 let depth = (a[1] & 0xff) as usize;
                 let origin = Origin::from_bits(a[1] >> 12);
                 let Some(origin) = origin.filter(|_| depth != 0 && depth <= MAX_DEPTH) else {
@@ -355,16 +286,14 @@ impl Assembler {
     }
 }
 
-// ── Aggregation ─────────────────────────────────────────────────────────────
-
-/// One distinct stack and how many samples had it.
+/// One distinct stack, and how many samples hit it.
 #[derive(Clone, Copy)]
 pub struct Stack<const D: usize> {
     pub tid: u32,
     pub user: bool,
     pub count: u32,
     pub depth: u8,
-    /// Innermost first.
+    /// Frames, innermost first.
     pub frames: [u64; D],
 }
 
@@ -374,9 +303,7 @@ impl<const D: usize> Stack<D> {
     }
 }
 
-/// Distinct stacks by `(user, tid, frames)`, counted. `S` stacks of at most
-/// `D` frames; a sample deeper than `D` keeps its innermost `D`, and one
-/// that finds the table full is counted in `lost`.
+/// Distinct stacks keyed by `(user, tid, frames)`. `S` slots, at most `D` frames each. A deeper sample keeps its innermost `D`. A sample that finds the table full counts in `lost`.
 pub struct StackTable<const S: usize, const D: usize> {
     stacks: [Stack<D>; S],
     len: usize,
@@ -398,7 +325,7 @@ impl<const S: usize, const D: usize> StackTable<S, D> {
         &self.stacks[..self.len]
     }
 
-    /// Count one sample; its stack's index, or `None` when the table is full.
+    /// Count one sample. Index of its stack, or `None` when the table is full.
     pub fn add(&mut self, tid: u32, user: bool, frames: &[u64]) -> Option<usize> {
         self.samples += 1;
         let f = &frames[..frames.len().min(D)];
@@ -421,21 +348,21 @@ impl<const S: usize, const D: usize> StackTable<S, D> {
     }
 }
 
-/// One logged sample for the timeline export.
+/// One sample kept for the timeline export.
 #[derive(Clone, Copy)]
 pub struct Logged {
-    /// Nanoseconds.
+    /// Timestamp, in nanoseconds.
     pub ts_ns: u64,
     pub cpu: u16,
     /// Index into the [`StackTable`].
     pub stack: u16,
 }
 
-/// The first `N` samples in arrival order, for [`write_perfetto`].
+/// The first `N` samples, in arrival order, for [`write_perfetto`].
 pub struct SampleLog<const N: usize> {
     log: [Logged; N],
     len: usize,
-    /// Samples that did not fit.
+    /// Samples that did not fit in the log.
     pub dropped: u64,
 }
 
@@ -458,14 +385,12 @@ impl<const N: usize> SampleLog<N> {
     }
 }
 
-// ── Output ──────────────────────────────────────────────────────────────────
-
-/// Where text goes: a buffer flushed to a file or the console.
+/// Where text goes. Flushed later to a file or the console.
 pub trait Sink {
     fn put(&mut self, b: &[u8]);
 }
 
-/// The name of an address, or `None` when it is not known.
+/// Name for an address, or `None` when nothing is known.
 pub trait Namer {
     fn name(&self, addr: u64, user: bool) -> Option<&[u8]>;
 }
@@ -502,8 +427,7 @@ fn put_hex(o: &mut dyn Sink, v: u64) {
     o.put(&d[i..]);
 }
 
-/// A frame as text: its name with the characters the format uses as
-/// separators replaced (or escaped, in JSON), or its address.
+/// One frame as text. Separator characters are replaced, or escaped when `json` is set. An unknown address prints as hex.
 fn put_frame(o: &mut dyn Sink, names: &dyn Namer, addr: u64, user: bool, json: bool) {
     match names.name(addr, user) {
         Some(n) => {
@@ -523,8 +447,7 @@ fn put_frame(o: &mut dyn Sink, names: &dyn Namer, addr: u64, user: bool, json: b
     }
 }
 
-/// Folded stacks (Brendan Gregg's flame-graph input): one line per distinct
-/// stack, `mode:tidN;outermost;...;innermost COUNT`.
+/// Folded stacks, Brendan Gregg's flame-graph input. One line per stack: `mode:tidN;outermost;...;innermost COUNT`.
 pub fn write_folded<const S: usize, const D: usize>(t: &StackTable<S, D>, names: &dyn Namer, o: &mut dyn Sink) {
     for s in t.stacks() {
         o.put(if s.user { b"user:tid" } else { b"kernel:tid" });
@@ -539,11 +462,10 @@ pub fn write_folded<const S: usize, const D: usize>(t: &StackTable<S, D>, names:
     }
 }
 
-/// CPUs the timeline export tracks.
+/// How many CPUs the timeline export can tell apart.
 const TL_CPUS: usize = 64;
 
-/// The sampling period the log implies: the mean gap between consecutive
-/// samples on one CPU, over the CPUs with at least two (0 with none).
+/// Mean gap between consecutive samples on one CPU, using CPUs that have at least two. Zero when none do.
 pub fn period_ns<const N: usize>(l: &SampleLog<N>) -> u64 {
     let mut first = [u64::MAX; TL_CPUS];
     let mut last = [0u64; TL_CPUS];
@@ -571,11 +493,8 @@ fn put_us(o: &mut dyn Sink, ns: u64) {
     o.put(&[b'0' + (f / 100) as u8, b'0' + (f / 10 % 10) as u8, b'0' + (f % 10) as u8]);
 }
 
-/// A Perfetto-loadable trace (Chrome trace-event JSON, which
-/// `ui.perfetto.dev` opens): one track per CPU, and every sample is a stack
-/// of nested slices, the root naming the task, lasting until the CPU's next
-/// sample (at most 1.5 sampling periods, so an idle gap does not stretch the
-/// last one).
+/// Chrome trace-event JSON, which `ui.perfetto.dev` opens. One track per CPU. Each sample is a stack of nested slices rooted at the task.
+/// A slice runs until that CPU's next sample, and never longer than 1.5 periods, so an idle gap does not stretch the last slice.
 pub fn write_perfetto<const S: usize, const D: usize, const N: usize>(
     t: &StackTable<S, D>,
     l: &SampleLog<N>,
@@ -605,11 +524,9 @@ pub fn write_perfetto<const S: usize, const D: usize, const N: usize>(
     }
     for (i, e) in ents.iter().enumerate() {
         let Some(s) = t.stacks().get(e.stack as usize) else { continue };
-        // Until the next sample on the same CPU.
         let next = ents[i + 1..].iter().find(|n| n.cpu == e.cpu).map(|n| n.ts_ns);
         let dur = next.map_or(cap, |n| n.saturating_sub(e.ts_ns).min(cap)).max(1000);
-        // Root first, then the frames outermost to innermost: each slice
-        // starts with the same time and duration, so they nest.
+        // Task first, then frames from outermost to innermost. Same start and duration, so the slices nest.
         for depth in 0..=s.frames().len() {
             if !first {
                 o.put(b",\n");
@@ -634,22 +551,19 @@ pub fn write_perfetto<const S: usize, const D: usize, const N: usize>(
     o.put(b"\n]}\n");
 }
 
-// ── Symbolization ───────────────────────────────────────────────────────────
-
-/// Random access to a file's bytes. `read_at` returns how many bytes it
-/// put in `buf` (fewer than asked only at the end of the file; 0 on error).
+/// Random access to a file. `read_at` reports how many bytes landed in `buf`: a short read only at EOF, and 0 on error.
 pub trait ReadAt {
     fn read_at(&mut self, off: u64, buf: &mut [u8]) -> usize;
 }
 
-/// Why a symbol table could not be loaded.
+/// Why a symbol table failed to load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElfError {
-    /// Not a 64-bit little-endian ELF file.
+    /// Not a 64-bit little-endian ELF.
     NotElf,
     /// A header or table runs past the end of the file.
     Truncated,
-    /// The file has no symbol table (it was stripped).
+    /// No symbol table. The file was stripped.
     NoSymtab,
 }
 
@@ -665,31 +579,24 @@ fn le64(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(a)
 }
 
-/// Longest name kept (after demangling).
+/// Longest demangled name we keep.
 const NAME_MAX: usize = 96;
 
-/// The names of up to `N` addresses, looked up in an ELF file's symbol table
-/// (`P` bytes for the names). Add the addresses with [`Resolver::add`], load
-/// once with [`Resolver::load`], then ask [`Resolver::name_of`].
-///
-/// The table is read once, in order, in 768-byte pieces: a symbol with a size
-/// covers the addresses inside it, the innermost wins, and symbols without a
-/// size (assembly labels) are not used. An address no symbol covers stays
-/// unnamed and prints as its hex value.
+/// Names for up to `N` addresses from an ELF symbol table, with `P` bytes of name storage. Call [`Resolver::add`], then [`Resolver::load`] once, then [`Resolver::name_of`].
+/// The table is read once, in order, 768 bytes at a time. A sized symbol covers the addresses it spans, and the innermost wins. Unsized symbols (assembly labels) are skipped. Anything left over stays unnamed.
 pub struct Resolver<const N: usize, const P: usize> {
     addrs: [u64; N],
     n: usize,
-    // Per address, while loading: the best symbol so far (its start and its
-    // name's offset in the string table).
+    // While loading, per address: the best symbol so far, its start and its string-table offset.
     sym_val: [u64; N],
     sym_name: [u32; N],
     found: [bool; N],
-    // After loading: the demangled name in the pool.
+    // After loading: the demangled bytes live in the pool.
     pool: [u8; P],
     pool_len: usize,
     name_at: [u32; N],
     name_len: [u8; N],
-    /// Addresses or names refused for lack of room.
+    /// Addresses or names dropped because there was no room.
     pub overflow: u64,
 }
 
@@ -709,12 +616,11 @@ impl<const N: usize, const P: usize> Resolver<N, P> {
         }
     }
 
-    /// Addresses added so far.
     pub fn len(&self) -> usize {
         self.n
     }
 
-    /// Ask for `addr`'s name.
+    /// Request a name for `addr`.
     pub fn add(&mut self, addr: u64) {
         if let Err(i) = self.addrs[..self.n].binary_search(&addr) {
             if self.n == N {
@@ -728,21 +634,20 @@ impl<const N: usize, const P: usize> Resolver<N, P> {
         }
     }
 
-    /// The name of `addr`, if it was added and some symbol covers it.
+    /// Name of `addr`, if it was added and some symbol covers it.
     pub fn name_of(&self, addr: u64) -> Option<&[u8]> {
         let i = self.addrs[..self.n].binary_search(&addr).ok()?;
         let l = self.name_len[i] as usize;
         (l != 0).then(|| &self.pool[self.name_at[i] as usize..self.name_at[i] as usize + l])
     }
 
-    /// Read `f`'s symbol table and name every added address it covers; how
-    /// many got a name.
+    /// Read the symbol table in `f` and name each added address it covers. Returns how many received a name.
     pub fn load(&mut self, f: &mut dyn ReadAt) -> Result<usize, ElfError> {
         let mut h = [0u8; 64];
         if f.read_at(0, &mut h) < 64 {
             return Err(ElfError::Truncated);
         }
-        // 0x7f ELF, class 64, little endian.
+        // Magic, 64-bit class, little-endian.
         if &h[..4] != b"\x7fELF" || h[4] != 2 || h[5] != 1 {
             return Err(ElfError::NotElf);
         }
@@ -752,12 +657,13 @@ impl<const N: usize, const P: usize> Resolver<N, P> {
         }
         let sh = |f: &mut dyn ReadAt, i: u64| -> Result<[u8; 64], ElfError> {
             let mut s = [0u8; 64];
-            if f.read_at(shoff + i * shentsize, &mut s) < 64 {
+            let off = i.checked_mul(shentsize).and_then(|n| shoff.checked_add(n)).ok_or(ElfError::Truncated)?;
+            if f.read_at(off, &mut s) < 64 {
                 return Err(ElfError::Truncated);
             }
             Ok(s)
         };
-        // SHT_SYMTAB (2) and the string table its link names.
+        // SHT_SYMTAB is 2. Its `link` field names the string table.
         let mut symtab = None;
         for i in 0..shnum {
             let s = sh(f, i)?;
@@ -780,14 +686,15 @@ impl<const N: usize, const P: usize> Resolver<N, P> {
         let mut i = 0u64;
         while i < total {
             let want = (total - i).min(PIECE as u64) as usize;
-            let got = f.read_at(sym_off + i * 24, &mut buf[..want * 24]);
+            let off = i.checked_mul(24).and_then(|n| sym_off.checked_add(n)).ok_or(ElfError::Truncated)?;
+            let got = f.read_at(off, &mut buf[..want * 24]);
             if got < 24 {
                 return Err(ElfError::Truncated);
             }
             for k in 0..got / 24 {
                 let e = &buf[k * 24..k * 24 + 24];
                 let (info, shndx, val, size) = (e[4], le16(e, 6), le64(e, 8), le64(e, 16));
-                // FUNC (2) or NOTYPE (0), defined in a real section, sized.
+                // FUNC (2) or NOTYPE (0), a real section, and a non-zero size.
                 if size == 0 || shndx == 0 || shndx >= 0xff00 || !matches!(info & 0xf, 0 | 2) {
                     continue;
                 }
@@ -795,14 +702,14 @@ impl<const N: usize, const P: usize> Resolver<N, P> {
             }
             i += (got / 24) as u64;
         }
-        // The names.
         let mut named = 0;
         for k in 0..self.n {
             if !self.found[k] {
                 continue;
             }
             let mut raw = [0u8; 256];
-            let got = f.read_at(str_off + self.sym_name[k] as u64, &mut raw);
+            let off = str_off.checked_add(self.sym_name[k] as u64).ok_or(ElfError::Truncated)?;
+            let got = f.read_at(off, &mut raw);
             let end = raw[..got].iter().position(|&c| c == 0).unwrap_or(got);
             if end == 0 {
                 continue;
@@ -822,7 +729,7 @@ impl<const N: usize, const P: usize> Resolver<N, P> {
         Ok(named)
     }
 
-    /// A symbol covering `[val, end)`: the innermost (largest start) wins.
+    /// A symbol covering `[val, end)`. The innermost start wins.
     fn cover(&mut self, val: u64, end: u64, name: u32) {
         let first = self.addrs[..self.n].partition_point(|&a| a < val);
         for k in first..self.n {
@@ -838,7 +745,7 @@ impl<const N: usize, const P: usize> Resolver<N, P> {
     }
 }
 
-/// Kernel and user addresses, resolved against their own files.
+/// Kernel and user addresses, each resolved from its own file.
 pub struct Names<'a, const N: usize, const P: usize> {
     pub kernel: &'a Resolver<N, P>,
     pub user: &'a Resolver<N, P>,
@@ -850,17 +757,14 @@ impl<const N: usize, const P: usize> Namer for Names<'_, N, P> {
     }
 }
 
-/// Demangle a Rust symbol into `out`: the v0 scheme (`_R…`, rustc's default
-/// since 2025) or the legacy one (`_ZN…E`, the hash dropped); generic
-/// arguments are left out, a name is `crate::module::function` or
-/// `<Type as Trait>::function`. Anything else, or a symbol that does not
-/// parse, is copied as it is. The length written (truncated to `out`).
+/// Demangle a Rust symbol into `out`. v0 (`_R…`, rustc's default) or legacy (`_ZN…E`, hash dropped). Generics are omitted. A name looks like `crate::module::function` or `<Type as Trait>::function`.
+/// Anything else, or a symbol that does not parse, is copied unchanged. Returns how many bytes were written, trimmed to `out`.
 pub fn demangle(sym: &[u8], out: &mut [u8]) -> usize {
     if let Some(rest) = sym.strip_prefix(b"_R") {
         let mut v = V0 { s: rest, pos: 0, out, w: 0, depth: 0, steps: 0 };
         v.skip_version();
         if v.path(true).is_some() {
-            // A suffix the compiler or linker added (`.0`, `.llvm.…`).
+            // A suffix the compiler or the linker tacked on (`.0`, `.llvm.…`).
             if v.peek() == Some(b'.') {
                 let tail = &v.s[v.pos..];
                 v.put(tail);
@@ -889,7 +793,7 @@ fn demangle_legacy(sym: &[u8], out: &mut [u8]) -> usize {
         copy(out, &mut w, sym);
         return w;
     };
-    // The segments: length-prefixed identifiers up to `E`.
+    // Length-prefixed identifiers, up to `E`.
     let mut segs = 0;
     loop {
         let digits = rest.iter().take_while(|c| c.is_ascii_digit()).count();
@@ -899,13 +803,13 @@ fn demangle_legacy(sym: &[u8], out: &mut [u8]) -> usize {
         let len = rest[..digits].iter().fold(0usize, |a, &c| a * 10 + (c - b'0') as usize);
         let body = &rest[digits..];
         if len > body.len() {
-            // Not a well-formed name: show it raw.
+            // Ill-formed. Show the original symbol.
             segs = 0;
             break;
         }
         let (seg, tail) = body.split_at(len);
         rest = tail;
-        // `h` and 16 hex digits, last: the hash.
+        // A trailing `h` plus 16 hex digits is the hash. Skip it.
         if seg.len() == 17 && seg[0] == b'h' && seg[1..].iter().all(|c| c.is_ascii_hexdigit()) && rest.first() == Some(&b'E') {
             break;
         }
@@ -922,9 +826,9 @@ fn demangle_legacy(sym: &[u8], out: &mut [u8]) -> usize {
     w
 }
 
-/// One identifier with Rust's `$xx$` escapes and `..` (for `::`) decoded.
+/// One identifier, with `$xx$` escapes and `..` (meaning `::`) decoded.
 fn put_segment(seg: &[u8], put: &mut dyn FnMut(&[u8])) {
-    // `_$` marks an identifier that would start with a `$`.
+    // `_$` means the identifier would have started with `$`.
     let mut s = if seg.starts_with(b"_$") { &seg[1..] } else { seg };
     while let Some(&c) = s.first() {
         if c == b'$' {
@@ -964,14 +868,10 @@ fn put_segment(seg: &[u8], put: &mut dyn FnMut(&[u8])) {
     }
 }
 
-// ── The v0 mangling ─────────────────────────────────────────────────────────
-
-/// A parser of the grammar of rustc's v0 symbol mangling that prints as it
-/// goes (`emit`) or only advances (a backreference's target, a generic
-/// argument). Bounded: nesting by `depth`, work by `steps`, and a
-/// backreference must point before itself.
+/// Parser for rustc's v0 mangling. With `emit` it prints as it goes. Otherwise it only advances, for a backreference target or a generic argument.
+/// `depth` caps nesting, `steps` caps the work, and a backreference has to point before itself.
 struct V0<'a> {
-    /// The mangled name after `_R`; backreferences count from its start.
+    /// Bytes after `_R`. Backreferences are offsets from the start of this slice.
     s: &'a [u8],
     pos: usize,
     out: &'a mut [u8],
@@ -1015,14 +915,14 @@ impl<'a> V0<'a> {
         yes
     }
 
-    /// The optional decimal version after `_R` (none exists yet).
+    /// Digits after `_R` would be a version. None is defined; skip them if they appear.
     fn skip_version(&mut self) {
         while self.peek().is_some_and(|c| c.is_ascii_digit()) {
             self.pos += 1;
         }
     }
 
-    /// `<base-62-number> "_"`: `_` alone is 0, else the digits' value + 1.
+    /// Base-62 digits ended by `_`. A lone `_` is 0. Any other value is the digits plus one.
     fn base62(&mut self) -> Option<u64> {
         let (mut v, mut digits) = (0u64, 0);
         loop {
@@ -1039,10 +939,9 @@ impl<'a> V0<'a> {
         }
     }
 
-    /// `[disambiguator] [u] <decimal> [_] <bytes>`: the identifier, and its
-    /// disambiguator (0 when absent).
+    /// Optional disambiguator, optional `u`, a decimal length, an optional `_`, then that many bytes. Returns the bytes and the disambiguator, 0 if it was omitted.
     fn ident(&mut self) -> Option<(&'a [u8], u64)> {
-        // The disambiguator counts from 1 when written (`s_`), from 0 when not.
+        // An explicit `s` prefix counts from 1. With no prefix the disambiguator is 0.
         let dis = if self.eat(b's') { self.base62()?.checked_add(1)? } else { 0 };
         self.eat(b'u');
         let mut len = 0usize;
@@ -1062,11 +961,10 @@ impl<'a> V0<'a> {
         Some((id, dis))
     }
 
-    /// Follow a backreference (`B` and its number already read) and parse
-    /// there with `f`, then come back.
+    /// `B` is already consumed. Parse at the backreference with `f`, then resume here.
     fn back<T>(&mut self, at: usize, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
         let target = self.base62()? as usize;
-        // It must point strictly before the `B` it is written at.
+        // The target has to sit strictly before this `B`.
         if target >= at || self.depth >= V0_DEPTH {
             return None;
         }
@@ -1170,8 +1068,7 @@ impl<'a> V0<'a> {
         Some(())
     }
 
-    /// `impl-path = [disambiguator] path`: the disambiguator (`s` and a
-    /// number) before the path.
+    /// An impl path may open with an `s` disambiguator, then a path.
     fn eat_impl_disambiguator(&mut self) -> Option<()> {
         if self.eat(b's') {
             self.base62()?;
@@ -1198,9 +1095,7 @@ impl<'a> V0<'a> {
         Some(())
     }
 
-    /// A const generic argument or array length: a placeholder, a
-    /// backreference, or `<type> [n] <hex digits> _`; integers print in
-    /// decimal, anything else as `_`.
+    /// Const generic or array length: a placeholder, a backreference, or `<type> [n] <hex digits> _`. Integers print in decimal. Anything else prints as `_`.
     fn konst(&mut self, emit: bool) -> Option<()> {
         let at = self.pos;
         match self.peek()? {
@@ -1350,7 +1245,7 @@ impl<'a> V0<'a> {
                     while self.peek()? != b'E' {
                         self.path(emit && first)?;
                         first = false;
-                        // Associated-type bindings: `p <ident> <type>`.
+                        // Associated-type binding: `p`, an identifier, then a type.
                         while self.eat(b'p') {
                             self.ident()?;
                             self.ty(false)?;
@@ -1373,7 +1268,7 @@ impl<'a> V0<'a> {
         r
     }
 
-    /// `[G <base-62-number>]`: the lifetimes a binder introduces.
+    /// Optional `G` and a base-62 count: how many lifetimes the binder introduces.
     fn binder(&mut self) -> Option<()> {
         if self.eat(b'G') {
             self.base62()?;

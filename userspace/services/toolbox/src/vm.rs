@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `vm`: launch and end a guest from the shell (Kconfig HV), a client of the
-//! `VmCtl` interface (`azos_devif::vmctl`) that `VMMD.ELF` serves.
+//! `vm` launches and ends a guest from the shell (Kconfig HV). It calls
+//! `VmCtl` (`azos_devif::vmctl`), which `VMMD.ELF` serves.
 //!
 //! ```text
 //! vm list
@@ -12,33 +12,33 @@
 //! vm console <id>
 //! ```
 //!
-//! `start` builds the machine of a signed guest row and starts it: a number
-//! names the row (its kernel is `KERNEL.ELF` beneath the guest directory), a
-//! name is a kernel image beneath that directory (row 0). `--image NAME` is
-//! the name spelled out, for an image whose name is all digits. `--cpus` and
-//! `--mem` make the guest smaller than its row, never larger. A refusal
-//! prints the monitor's receipt (the cause, the number that explains it, the
-//! serial) and exits 1; a start that fails after the machine was built gives
-//! the machine back.
+//! `start` builds the machine of a signed guest row and starts it. A number
+//! names the row (its kernel is `KERNEL.ELF` under the guest directory). A
+//! name is a kernel image under that directory, on row 0. `--image NAME`
+//! spells the name out, for an image whose name is all digits. `--cpus` and
+//! `--mem` shrink the guest relative to its row; they cannot grow it. A
+//! refusal prints the monitor's receipt (the cause, the number that explains
+//! it, the serial) and exits 1. If start fails after the machine was built,
+//! the machine is given back.
 //!
-//! `pause` holds a running guest: its vCPUs stop entering guest mode and keep
-//! their state, and the guest's clock does not count the time held. The hold
-//! is taken within a timer tick; the tool waits briefly for the monitor to
-//! report `paused` and says `pausing` if it did not yet. `resume` lets it run
-//! on. A refusal (the guest does not run, is already paused, is not paused)
-//! prints the receipt like any other.
+//! `pause` holds a running guest. Its vCPUs stop entering guest mode and
+//! keep their state, and the guest clock does not count the time held. The
+//! hold lands within a timer tick. The tool waits briefly for the monitor
+//! to report `paused`, and prints `pausing` if it has not yet. `resume`
+//! lets the guest run on. A refusal (the guest does not run, is already
+//! paused, or is not paused) prints the receipt the same way.
 //!
-//! The tool's authority is its row's `imports = ["vmctl"]`: the name server
-//! lends it the call right on the monitor's endpoint, and nothing else. The
-//! monitor is the one that holds the guest's row, its memory and its devices.
+//! Authority is the row's `imports = ["vmctl"]`. The name server lends the
+//! call right on the monitor's endpoint, and nothing else. The monitor holds
+//! the guest's row, its memory, and its devices.
 //!
 //! `console` maps the ring the monitor lends and copies the guest's console
-//! output to stdout until the monitor closes the ring: the guest is over, or
+//! to stdout until the monitor closes the ring: the guest is over, or
 //! another tool took the console and got a ring of its own
-//! ([`vmctl::ConsoleRing`]). The ring is read with loads and stores; the tool
-//! sleeps between looks, as the monitor offers no wake-up for a reader, and
-//! now and then asks the monitor whether it still answers (a monitor that
-//! died closes nothing).
+//! ([`vmctl::ConsoleRing`]). The ring is read with loads and stores. The
+//! monitor offers no wakeup for a reader, so the tool sleeps between looks,
+//! and now and then asks whether the monitor still answers. A monitor that
+//! died closes nothing.
 
 use super::{fail, put, put_num, Role};
 use azos_devif::vmctl::{self, cause, ImageName, Info, Receipt};
@@ -47,12 +47,12 @@ use azos_libsys as sys;
 use azos_names::{Call, MsgDesc, Renewing};
 use azos_rings::region::SpscStream;
 
-/// The v2 call and the close of a handle, for [`Renewing`].
+/// v2 call and handle close, the two operations [`Renewing`] needs.
 struct SysCall;
 
 impl Call for SysCall {
     fn call(&self, handle: u32, msg: &mut MsgDesc) -> isize {
-        call_word(handle, msg)
+        sys::ipc::call_word(handle, msg).map_or_else(|e| e.word(), |()| 0)
     }
 
     fn close(&self, handle: u32) {
@@ -62,18 +62,16 @@ impl Call for SysCall {
 
 type Client = VmCtlClient<Renewing<SysCall>>;
 
-/// The kernel `start` loads for a row.
+/// Kernel file loaded when `start` is given a row number.
 const DEFAULT_IMAGE: &[u8] = b"KERNEL.ELF";
-/// Milliseconds between two looks at an empty console ring.
+/// Milliseconds between looks at an empty console ring. The monitor does not wake a reader.
 const POLL_MS: u64 = 20;
-/// Looks at an empty ring between two questions to the monitor whether it
-/// still answers.
+/// Empty looks between questions to the monitor. A dead monitor never closes the ring.
 const LOOKS_PER_CHECK: u32 = 50;
 
-/// The client of the monitor, through the name server.
 fn connect() -> Result<Client, &'static [u8]> {
-    // The only endpoint this row holds at start is its call right on the name
-    // server (the kernel gives it to a row that has `imports`).
+    // At start the only endpoint is the call right on the name server.
+    // The kernel gives that to a row which has `imports`.
     let names = (0..16u32)
         .find_map(|i| {
             let h = sys::cap_lookup(sys::ty::ENDPOINT.raw(), i);
@@ -101,11 +99,10 @@ fn text(to: Role, parts: &[&[u8]]) {
     }
 }
 
-/// A refusal, as the monitor receipted it.
 fn refused(op: &[u8], code: u32, r: &Receipt) -> i32 {
     text(Role::Log, &[b"vm: ", op, b" refused: ", cause::text(r.cause)]);
     if r.cause == cause::NONE {
-        // A code with no receipt: the interface's own refusal (`DENIED`, ...).
+        // No receipt on this code. The interface refused the call itself (`DENIED`, and the like).
         text(Role::Log, &[b" (outcome "]);
         put_num(Role::Log, code as u64);
         text(Role::Log, &[b")\n"]);
@@ -180,7 +177,6 @@ fn pad(n: usize) {
 
 const START_USAGE: &[u8] = b"usage: vm start <row|image | --image NAME> [--cpus N] [--mem MIB]";
 
-/// `vm start <row|image | --image NAME> [--cpus N] [--mem MIB]`.
 fn start(c: &mut Client) -> i32 {
     let (mut target, mut named, mut cpus, mut mem) = (None, false, 0u32, 0u32);
     let mut i = 2;
@@ -237,7 +233,7 @@ fn start(c: &mut Client) -> i32 {
         Err(_) => unreachable_monitor(),
         Ok(o) if !o.is_ok() => {
             let rc = refused(b"start", o.code, &o.value);
-            // Do not leave a machine built that nobody started.
+            // Start failed after create. Give the machine back.
             let _ = c.stop(id);
             rc
         }
@@ -250,7 +246,6 @@ fn start(c: &mut Client) -> i32 {
     }
 }
 
-/// The id argument of `stop`, `pause`, `resume` and `console`.
 fn id_arg(usage: &[u8]) -> Option<u32> {
     let id = sys::arg(2).and_then(number);
     if id.is_none() || sys::argc() != 3 {
@@ -274,10 +269,9 @@ fn stop(c: &mut Client) -> i32 {
     }
 }
 
-/// Looks at the table, [`POLL_MS`] apart, for a pause to be taken.
+/// Re-reads of the table, [`POLL_MS`] apart, waiting for the hold to show up.
 const PAUSE_LOOKS: u32 = 50;
 
-/// Has the monitor's table taken the hold of VM `id`?
 fn is_paused(c: &mut Client, id: u32) -> bool {
     matches!(c.list(id), Ok(o) if o.is_ok() && o.value.state == vmctl::STATE_PAUSED)
 }
@@ -317,7 +311,6 @@ fn resume(c: &mut Client) -> i32 {
     }
 }
 
-/// Does the monitor still answer?
 fn answers(c: &mut Client, id: u32) -> bool {
     c.list(id).is_ok()
 }
@@ -354,8 +347,8 @@ fn console(c: &mut Client) -> i32 {
             }
             continue;
         }
-        // The monitor closes the ring after its last byte: what the ring
-        // holds after that look is the rest, and read before this look.
+        // The monitor closes the ring after its last byte. Drain once more:
+        // what is still queued was published before the close.
         if vmctl::ConsoleRing::closed(ring.base) {
             loop {
                 let (n, _) = ring.read(&mut buf);
@@ -376,7 +369,7 @@ fn console(c: &mut Client) -> i32 {
     }
 }
 
-/// `vm <list|start|stop|pause|resume|console> ...`: an exit code.
+/// `vm list|start|stop|pause|resume|console`. Returns an exit code.
 pub fn run() -> i32 {
     let sub = sys::arg(1).unwrap_or(b"");
     if !matches!(sub, b"list" | b"start" | b"stop" | b"pause" | b"resume" | b"console") {
@@ -400,14 +393,5 @@ pub fn run() -> i32 {
         b"pause" => pause(&mut c),
         b"resume" => resume(&mut c),
         _ => console(&mut c),
-    }
-}
-
-/// The descriptor-form call on the endpoint word `ep`: 0, or the failed call's
-/// negative errno (`CapKind` for a word that is no endpoint).
-fn call_word(ep: u32, msg: &mut MsgDesc) -> isize {
-    match sys::CapRef::from_raw(ep) {
-        Some(ep) => sys::ipc::call_msg(ep, msg).map_or_else(|e| -(e.code() as isize), |()| 0),
-        None => -(sys::Status::CapKind as isize),
     }
 }

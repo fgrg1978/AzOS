@@ -1,26 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Virtual local APIC (Intel SDM vol. 3 ch. 12, AMD APM vol. 2 ch. 16):
-//! registers, priority, timer, and IPI, as a pure model. What a write asks of
-//! another vCPU comes back as an [`Effect`]; [`route`] delivers it.
-//! `Err(Fault)` on an MSR is `#GP(0)`. Time is the guest TSC: the host arms
-//! one timer for [`Vlapic::next_deadline`] and calls [`Vlapic::tick`].
-//!
-//! Left out of the SDM: delivery status always reads idle; no focus processor,
-//! EOI-broadcast suppression, or interrupt remapping (the IOAPIC addresses an
-//! 8-bit destination); a periodic timer that missed periods fires once.
+//! Local APIC (Intel SDM vol. 3 ch. 12, AMD APM vol. 2 ch. 16). A write that needs another vCPU comes back as an [`Effect`].
+//! MSR `Err(Fault)` is `#GP(0)`. Time is the guest TSC.
+//! Delivery status always reads idle. No focus processor, no EOI-broadcast suppression, no interrupt remapping. A missed periodic period fires once.
 
 /// `IA32_APIC_BASE`.
 pub const MSR_APIC_BASE: u32 = 0x1B;
 /// `IA32_TSC_DEADLINE`.
 pub const MSR_TSC_DEADLINE: u32 = 0x6E0;
-/// First MSR of the x2APIC register window; MSR `0x800 + (offset >> 4)`.
+/// First MSR of the x2APIC window. The MSR for a register is `0x800 + (offset >> 4)`.
 pub const MSR_X2APIC_FIRST: u32 = 0x800;
 /// One past the last MSR of the x2APIC window.
 pub const MSR_X2APIC_END: u32 = 0x900;
 /// Where the xAPIC page sits after reset.
 pub const APIC_DEFAULT_BASE: u64 = 0xFEE0_0000;
-/// Bytes of the xAPIC register page.
+/// Size of the xAPIC register page, in bytes.
 pub const APIC_PAGE: u64 = 0x1000;
 
 const BASE_BSP: u64 = 1 << 8;
@@ -39,17 +33,15 @@ const LVT_ERROR: usize = 6;
 /// `VERSION`: integrated APIC version 0x14, `LVT_COUNT - 1` in bits 23:16.
 const VERSION: u32 = 0x14 | ((LVT_COUNT as u32 - 1) << 16);
 
-// Error status bits.
 const ESR_SEND_ILLEGAL_VECTOR: u32 = 1 << 5;
 const ESR_RECV_ILLEGAL_VECTOR: u32 = 1 << 6;
 
-// LVT timer mode (bits 18:17).
+// Timer mode field, bits 18:17.
 const TIMER_ONE_SHOT: u32 = 0;
 const TIMER_PERIODIC: u32 = 1;
 const TIMER_DEADLINE: u32 = 2;
 
-/// A guest access the model refuses. The handler injects `#GP(0)` for an MSR
-/// and drops an MMIO access.
+/// The handler turns this into `#GP(0)` on an MSR, and drops the access on MMIO.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fault;
 
@@ -58,13 +50,11 @@ pub struct Fault;
 pub enum Mode {
     /// Globally disabled: neither the page nor the MSRs answer.
     Off,
-    /// The memory-mapped page.
     XApic,
-    /// The MSR window.
     X2Apic,
 }
 
-/// The delivery modes an ICR, an LVT entry or an IOAPIC entry can name.
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Delivery {
@@ -92,7 +82,7 @@ impl Delivery {
     }
 }
 
-/// The ICR destination shorthand.
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shorthand {
     None,
@@ -101,16 +91,14 @@ pub enum Shorthand {
     AllButSelf,
 }
 
-/// One interrupt message on the (virtual) APIC bus: an ICR send or an IOAPIC
-/// redirection.
+/// An ICR send or an IOAPIC redirection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ipi {
     pub vector: u8,
     pub delivery: Delivery,
     /// Destination mode: logical (true) or physical.
     pub logical: bool,
-    /// Level (true) or edge. Level sets the target's TMR bit, so EOI is
-    /// broadcast to the IOAPIC.
+    /// Level (true) or edge. Level sets the target's TMR bit, so EOI is broadcast.
     pub level: bool,
     /// Level assert (ICR bit 14); false only for an INIT level de-assert.
     pub assert: bool,
@@ -120,21 +108,18 @@ pub struct Ipi {
     pub shorthand: Shorthand,
 }
 
-/// What a register write asks of the rest of the VM.
+/// What a register write asks of the rest of the VM. The write does not perform it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect {
     None,
-    /// Send this message ([`route`]).
     Ipi(Ipi),
     /// EOI of a level-triggered vector: broadcast it to the IOAPIC.
     Eoi(u8),
-    /// Mode or page address changed: the handler re-points the window and the
-    /// MSR intercept.
+    /// Mode or page address changed: the handler re-points the window and the MSR intercept.
     Remapped,
 }
 
-/// A non-vector event for the vCPU, in the order [`Vlapic::take_event`]
-/// returns them.
+/// [`Vlapic::take_event`] returns these in this order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     Init,
@@ -144,7 +129,7 @@ pub enum Event {
     ExtInt,
 }
 
-/// The local vector table entries a device model or the platform raises.
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Lvt {
@@ -166,14 +151,12 @@ const EV_EXTINT: u8 = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Timer {
     Off,
-    /// One-shot or periodic: counting since `start`, next expiry at `expiry`
-    /// (guest TSC).
+    /// One-shot or periodic: counting since `start`, next expiry at `expiry` (guest TSC).
     Count { start: u64, expiry: u64 },
     /// TSC-deadline: fire when the guest TSC reaches this value.
     Deadline(u64),
 }
 
-/// One vCPU's local APIC.
 #[derive(Clone, Debug)]
 pub struct Vlapic {
     id: u32,
@@ -199,7 +182,6 @@ pub struct Vlapic {
     sipi_vector: u8,
 }
 
-/// Highest set bit of a 256-bit register, as a vector.
 fn highest(bits: &[u32; 8]) -> Option<u8> {
     for w in (0..8).rev() {
         if bits[w] != 0 {
@@ -222,7 +204,6 @@ fn get_bit(bits: &[u32; 8], v: u8) -> bool {
     bits[v as usize / 32] >> (v as u32 % 32) & 1 != 0
 }
 
-/// The xAPIC offset an LVT entry lives at.
 const fn lvt_offset(i: usize) -> u16 {
     if i == 0 { 0x2F0 } else { 0x310 + 0x10 * i as u16 }
 }
@@ -232,9 +213,8 @@ fn lvt_index(off: u16) -> Option<usize> {
 }
 
 impl Vlapic {
-    /// Power-on: xAPIC at the default address, software-disabled, every LVT
-    /// masked. `tsc_per_tick` is guest TSC cycles per undivided APIC tick
-    /// (TSC frequency over the CPUID leaf 0x15 bus clock).
+    /// Power-on: xAPIC at the default address, software-disabled, every LVT masked.
+    /// `tsc_per_tick` is guest TSC cycles per undivided tick (CPUID leaf 0x15).
     pub fn new(id: u32, bsp: bool, tsc_per_tick: u64) -> Vlapic {
         let mut a = Vlapic {
             id,
@@ -262,8 +242,7 @@ impl Vlapic {
         a
     }
 
-    /// Register state an INIT leaves (not the ID or `IA32_APIC_BASE`). Called
-    /// after [`Event::Init`].
+    /// What an INIT leaves. Not the ID or `IA32_APIC_BASE`.
     pub fn init_reset(&mut self) {
         self.tpr = 0;
         self.ldr = 0;
@@ -280,8 +259,7 @@ impl Vlapic {
         self.divide = 0;
         self.initial = 0;
         self.timer = Timer::Off;
-        // A SIPI already queued follows this INIT in the protocol and must survive
-        // it: the thread may run only after both were sent.
+        // A SIPI queued behind this INIT has to survive it. The thread starts only after both were sent.
         self.events &= EV_SIPI;
     }
 
@@ -301,7 +279,6 @@ impl Vlapic {
         self.base & BASE_ADDR
     }
 
-    /// The APIC takes interrupts: globally and software enabled.
     fn enabled(&self) -> bool {
         self.mode() != Mode::Off && self.svr & SVR_ENABLE != 0
     }
@@ -312,14 +289,12 @@ impl Vlapic {
         if self.tpr & 0xF0 >= isrv & 0xF0 { self.tpr } else { isrv & 0xF0 }
     }
 
-    /// Highest requested vector whose class beats the processor priority.
-    /// Inject it, then [`Vlapic::ack`].
+    /// Highest requested vector in a class above the processor priority. Inject it, then [`Vlapic::ack`].
     pub fn pending(&self) -> Option<u8> {
         let v = highest(&self.irr)?;
         if v & 0xF0 > self.ppr() & 0xF0 { Some(v) } else { None }
     }
 
-    /// The vector was injected: requested -> in service.
     pub fn ack(&mut self) -> Option<u8> {
         let v = self.pending()?;
         set_bit(&mut self.irr, v, false);
@@ -327,7 +302,7 @@ impl Vlapic {
         Some(v)
     }
 
-    /// Any vector or event is pending, deliverable or not. Do not `hlt`.
+    /// Some vector or event is pending, whether or not it can be delivered yet. Do not `hlt`.
     pub fn has_work(&self) -> bool {
         self.irr != [0; 8] || self.events != 0
     }
@@ -343,8 +318,7 @@ impl Vlapic {
         self.raise(Lvt::Error);
     }
 
-    /// Request `vector` (fixed). `level` sets TMR. `report`: an illegal vector
-    /// raises the error LVT, except that LVT's own message.
+    /// `level` sets TMR. `report`: an illegal vector raises the error LVT, except that LVT's own message.
     fn accept(&mut self, vector: u8, level: bool, report: bool) {
         if !self.enabled() {
             return;
@@ -360,7 +334,6 @@ impl Vlapic {
         set_bit(&mut self.tmr, vector, level);
     }
 
-    /// A message addressed to this APIC arrives.
     pub fn deliver(&mut self, ipi: &Ipi) {
         self.deliver_inner(ipi, true);
     }
@@ -374,7 +347,7 @@ impl Vlapic {
             Delivery::Smi => self.events |= EV_SMI,
             Delivery::Nmi => self.events |= EV_NMI,
             Delivery::Init => {
-                // A level de-assert INIT is only a synchronization message.
+                // A level de-assert INIT only synchronizes. It does not reset the APIC.
                 if !(ipi.level && !ipi.assert) {
                     self.events |= EV_INIT;
                 }
@@ -387,7 +360,7 @@ impl Vlapic {
         }
     }
 
-    /// Next non-vector event, in order: INIT, startup, SMI, NMI, ExtINT.
+    /// Next event that is not a vector: INIT, then startup, SMI, NMI, ExtINT.
     pub fn take_event(&mut self) -> Option<Event> {
         for (bit, ev) in [
             (EV_INIT, Event::Init),
@@ -404,8 +377,7 @@ impl Vlapic {
         None
     }
 
-    /// Raise an LVT entry (LINT, performance, thermal, corrected error). A
-    /// masked entry, or a software-disabled APIC, swallows it.
+    /// A masked LVT, or a software-disabled APIC, drops it.
     pub fn raise(&mut self, which: Lvt) {
         let e = self.lvt[which as usize];
         if e & LVT_MASK != 0 || !self.enabled() {
@@ -413,7 +385,7 @@ impl Vlapic {
         }
         let ipi = Ipi {
             vector: e as u8,
-            // The timer and error entries have no delivery mode field.
+            // Timer and error LVTs have no delivery-mode field. They are fixed.
             delivery: if matches!(which, Lvt::Timer | Lvt::Error) {
                 Delivery::Fixed
             } else {
@@ -429,7 +401,6 @@ impl Vlapic {
         self.deliver_inner(&ipi, which != Lvt::Error);
     }
 
-    /// Whether a message with a destination field (no shorthand) is for this APIC.
     pub fn accepts(&self, ipi: &Ipi) -> bool {
         let m = self.mode();
         if m == Mode::Off {
@@ -456,8 +427,7 @@ impl Vlapic {
         }
     }
 
-    /// x2APIC logical ID: cluster in the high half, one-hot position in the low,
-    /// both from the APIC ID.
+    /// High half is the cluster, low half a one-hot position. Both come from the APIC ID.
     fn x2_ldr(&self) -> u32 {
         (self.id >> 4) << 16 | 1 << (self.id & 15)
     }
@@ -466,15 +436,13 @@ impl Vlapic {
         self.lvt[LVT_TIMER] >> 17 & 3
     }
 
-    /// Timer divisor. The divide-configuration encoding (bit 3, bits 1:0) is
-    /// 2, 4, 8, 16, 32, 64, 128, 1.
+    /// Divide configuration, bit 3 plus bits 1:0. The divisors are 2, 4, 8, 16, 32, 64, 128, then 1.
     fn divisor(&self) -> u64 {
         let d = (self.divide & 3) | (self.divide >> 3 & 1) << 2;
         if d == 7 { 1 } else { 2 << d }
     }
 
-    /// Guest TSC cycles per counted tick. TSC math saturates: the guest owns
-    /// its TSC, so `now` can be anything.
+    /// Saturating arithmetic. The guest owns the TSC, so `now` can be anything.
     fn tick_len(&self) -> u64 {
         self.divisor().saturating_mul(self.tsc_per_tick)
     }
@@ -495,8 +463,7 @@ impl Vlapic {
         }
     }
 
-    /// Guest TSC at which [`Vlapic::tick`] next fires, if an unmasked timer is
-    /// armed. The host arms one timer for it.
+    /// Guest TSC when [`Vlapic::tick`] next fires. `None` if the timer is masked or idle.
     pub fn next_deadline(&self) -> Option<u64> {
         if self.lvt[LVT_TIMER] & LVT_MASK != 0 {
             return None;
@@ -508,7 +475,6 @@ impl Vlapic {
         }
     }
 
-    /// Fire the timer if its time has come (guest TSC `now`).
     pub fn tick(&mut self, now: u64) {
         match self.timer {
             Timer::Off => {}
@@ -523,7 +489,7 @@ impl Vlapic {
                     return;
                 }
                 if self.timer_mode() == TIMER_PERIODIC && self.period() != 0 {
-                    // Skip the periods that passed unobserved: one interrupt.
+                    // Periods that passed unseen collapse to one interrupt.
                     let p = self.period();
                     let missed = ((now - expiry) / p).saturating_add(1);
                     let next = expiry.saturating_add(missed.saturating_mul(p));
@@ -564,7 +530,7 @@ impl Vlapic {
             MSR_TSC_DEADLINE => {
                 if self.timer_mode() == TIMER_DEADLINE {
                     self.timer = if val == 0 { Timer::Off } else { Timer::Deadline(val) };
-                    // A deadline already in the past fires at once.
+                    // A deadline already behind `now` fires on this write.
                     self.tick(now);
                 }
                 Ok(Effect::None)
@@ -577,7 +543,7 @@ impl Vlapic {
     }
 
     fn write_base(&mut self, val: u64) -> Result<Effect, Fault> {
-        // Reserved: bits 7:0, 9, and everything above the address field.
+        // Reserved bits: 7:0, bit 9, and everything above the address field.
         if val & !(BASE_ADDR | BASE_BSP | BASE_EXTD | BASE_EN) != 0 {
             return Err(Fault);
         }
@@ -589,13 +555,13 @@ impl Vlapic {
             (true, false) => Mode::XApic,
             (true, true) => Mode::X2Apic,
         };
-        // x2APIC is entered from xAPIC and left through disabled only.
+        // x2APIC is entered only from xAPIC, and left only by disabling the APIC.
         match (old, new) {
             (Mode::Off, Mode::X2Apic) | (Mode::X2Apic, Mode::XApic) => return Err(Fault),
             _ => {}
         }
         let moved = (val ^ self.base) & (BASE_ADDR | BASE_EN | BASE_EXTD) != 0;
-        // The BSP flag is not the guest's to change.
+        // The guest cannot change the BSP flag.
         self.base = val & !BASE_BSP | self.base & BASE_BSP;
         Ok(if moved { Effect::Remapped } else { Effect::None })
     }
@@ -606,7 +572,7 @@ impl Vlapic {
             return Err(Fault);
         }
         let off = gpa - base;
-        // Registers are 32 bits wide on 16-byte boundaries.
+        // Each register is 32 bits, aligned to 16 bytes.
         if size != 4 || off & 0xF != 0 {
             return Err(Fault);
         }
@@ -646,7 +612,7 @@ impl Vlapic {
                 if let Some(i) = lvt_index(off) {
                     self.lvt[i] as u64
                 } else if x2 {
-                    // Write-only, absent, or reserved in x2APIC mode.
+                    // Write-only, missing, or reserved while in x2APIC.
                     return Err(Fault);
                 } else {
                     0
@@ -675,7 +641,7 @@ impl Vlapic {
             0xF0 => {
                 self.svr = v32 & 0x1FF;
                 if self.svr & SVR_ENABLE == 0 {
-                    // Software-disable masks every LVT entry until it is enabled and rewritten.
+                    // Software disable masks every LVT until the guest enables the APIC and writes the entry again.
                     for e in self.lvt.iter_mut() {
                         *e |= LVT_MASK;
                     }
@@ -685,14 +651,14 @@ impl Vlapic {
                 if x2 && val != 0 {
                     return Err(Fault);
                 }
-                // The write latches the errors seen since the last one.
+                // Writing here latches the errors seen since the previous write.
                 self.esr = self.esr_pending;
                 self.esr_pending = 0;
             }
             0x300 => return self.send(val, x2),
             0x310 if !x2 => self.icr_hi = v32,
             0x380 => {
-                // The initial count means nothing in TSC-deadline mode.
+                // TSC-deadline mode ignores the initial count.
                 if self.timer_mode() != TIMER_DEADLINE {
                     self.initial = v32;
                     self.arm_count(now);
@@ -718,10 +684,10 @@ impl Vlapic {
                 if let Some(i) = lvt_index(off) {
                     self.write_lvt(i, v32, now)?;
                 } else if x2 {
-                    // Read-only, absent or reserved in x2APIC mode.
+                    // Read-only, missing, or reserved while in x2APIC.
                     return Err(Fault);
                 }
-                // xAPIC: a write to a read-only register is ignored.
+                // In xAPIC a write to a read-only register is ignored.
             }
         }
         Ok(Effect::None)
@@ -729,10 +695,10 @@ impl Vlapic {
 
     fn write_lvt(&mut self, i: usize, val: u32, now: u64) -> Result<(), Fault> {
         if i == LVT_TIMER {
-            // A masked expiry is lost, not delivered when the guest unmasks.
+            // An expiry while masked is dropped. Unmasking later does not deliver it.
             self.tick(now);
         }
-        // Delivery status (12) and remote IRR (14) are read-only.
+        // Delivery status (bit 12) and remote IRR (bit 14) are read-only.
         let mut v = match i {
             LVT_TIMER => {
                 if val >> 17 & 3 == 3 {
@@ -741,7 +707,7 @@ impl Vlapic {
                 val & (0xFF | LVT_MASK | 3 << 17)
             }
             LVT_ERROR => val & (0xFF | LVT_MASK),
-            // LINT0 / LINT1 also have polarity and trigger mode.
+            // LINT0 and LINT1 also carry polarity and trigger mode.
             4 | 5 => val & (0xFF | 7 << 8 | 1 << 13 | 1 << 15 | LVT_MASK),
             _ => val & (0xFF | 7 << 8 | LVT_MASK),
         };
@@ -749,14 +715,13 @@ impl Vlapic {
             v |= LVT_MASK;
         }
         if i == LVT_TIMER && (v ^ self.lvt[i]) >> 17 & 3 != 0 {
-            // Changing the mode disarms what the old mode armed.
+            // A new timer mode disarms whatever the old mode had armed.
             self.timer = Timer::Off;
         }
         self.lvt[i] = v;
         Ok(())
     }
 
-    /// An ICR write: decode, validate, and return the message to send.
     fn send(&mut self, val: u64, x2: bool) -> Result<Effect, Fault> {
         let (lo, dest, broadcast_dest) = if x2 {
             self.icr = val;
@@ -791,10 +756,7 @@ impl Vlapic {
     }
 }
 
-/// `(tsc cycles per undivided tick, that rate in kHz)` for a guest TSC at
-/// `tsc_khz`, as close to bus clock `want_khz` as the TSC allows.
-/// [`Vlapic::new`] takes the first; CPUID leaf `0x4000_0010` carries the
-/// second. They must agree. Zero in, zero out.
+/// `(TSC cycles per undivided tick, that rate in kHz)`. [`Vlapic::new`] takes the first. CPUID leaf `0x4000_0010` publishes the second. The two have to match. Zero in, zero out.
 pub fn timer_clock(tsc_khz: u32, want_khz: u32) -> (u64, u32) {
     if tsc_khz == 0 || want_khz == 0 {
         return (1, 0);
@@ -803,9 +765,8 @@ pub fn timer_clock(tsc_khz: u32, want_khz: u32) -> (u64, u32) {
     (per_tick, (tsc_khz as u64 / per_tick) as u32)
 }
 
-/// Deliver `ipi` to the VM's vCPUs (`apics[i]` is vCPU `i`). `src` is the
-/// sender, `None` for the IOAPIC. Lowest-priority picks the lowest processor
-/// priority, then the lowest index. Returns a mask (vCPU `i` is bit `i`).
+/// `apics[i]` is vCPU `i`. `src` is the sender, `None` when the IOAPIC sends.
+/// Lowest-priority picks the lowest processor priority, then the lowest index. Bit `i` of the result is vCPU `i`.
 pub fn route(apics: &mut [Vlapic], src: Option<usize>, ipi: &Ipi) -> u64 {
     let n = apics.len().min(64);
     let mut hit = 0u64;

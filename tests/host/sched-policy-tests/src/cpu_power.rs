@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Which CPU may leave, who takes its work, and a model of the offline sequence. An RT CPU, an isolated CPU, or a pinned task refuses the change. The takeover must not name the CPU going down.
 
-#[allow(dead_code)] // the boot-time half of the file (`stranded`) is the wake tests'
+#[expect(dead_code, reason = "The CPU power fixture imports the boot-time checks exercised by the wake suite")]
 #[path = "../../../../crates/core/sched/src/hart_set.rs"]
 mod hart_set;
 

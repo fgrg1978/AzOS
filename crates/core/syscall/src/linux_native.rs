@@ -1,22 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The Linux personality's one body in the kernel: `azos_linux_rt::Runtime`,
-//! the code the hosted runtime runs in ring 3, instantiated here over the
-//! in-kernel native calls ([`KNative`]), one instance per Linux process. A
-//! task's `linux::State` names its process's instance (the same index as its
-//! entry in `linux.rs`'s table), and a call of a family moved to the one
-//! body is answered by it with direct calls: no trap, no reflect.
+//! One `azos_linux_rt::Runtime` per Linux process, over in-kernel [`KNative`]
+//! calls. A task's `linux::State` names its process's instance, the same
+//! index as its entry in `linux.rs`. A family handled here is a direct call,
+//! with no trap and no reflect.
 //!
-//! Moved: the identity calls (`Runtime::identity`: the ids, `uname`,
-//! `umask`) and `getppid` (`Runtime::process_ids`). Every other Linux call is
-//! still `linux.rs`'s; each family moves when the in-kernel native calls it
-//! needs exist ([`KNative`] implements only `NativeMem` and `NativeIds`, so
-//! the runtime's other code is never instantiated here).
+//! This body answers identity calls (the ids, `uname`, `umask`) and
+//! `getppid`. [`KNative`] implements only `NativeMem` and `NativeIds`, so the
+//! rest of the runtime is not instantiated here.
 
 use azos_linux_rt::{NativeIds, NativeMem, Runtime};
 
-/// The in-kernel native calls: the current task's user memory through the
-/// checked user copies, and the scheduler's yield.
+/// Checked copies of the current task's user memory, and the scheduler's yield.
 pub(crate) struct KNative;
 
 impl NativeMem for KNative {
@@ -41,35 +36,30 @@ impl NativeIds for KNative {
     }
 }
 
-/// One instance per entry of `linux.rs`'s table, all-zero until [`start`]
-/// resets one (so the pool is `.bss`, not image).
+/// One runtime per `linux.rs` entry, all-zero until [`start`] so the pool stays in `.bss`.
 static RUNTIMES: [Runtime<KNative>; crate::linux::PROCS] = [const { Runtime::empty(KNative) }; crate::linux::PROCS];
 
-/// Entry `i`'s instance, for process `pid` starting with the console on
-/// 0..=2 and `/`: a spawned or forked child's, before it runs.
+/// Reset entry `i` for a spawned or forked child `pid`, before it runs, with the console on 0..=2 and `/`.
 pub(crate) fn start(i: usize, pid: u32, exe: &[u8]) {
     if let Some(rt) = RUNTIMES.get(i) {
         rt.reset(i64::from(pid), exe);
     }
 }
 
-/// Entry `child`'s instance takes entry `parent`'s process state, as a
-/// fork's copy of the address space gives it to the hosted runtime.
+/// Copy entry `parent`'s process state into entry `child`, as a fork's address-space copy does for the hosted runtime.
 pub(crate) fn fork(child: usize, parent: usize) {
     if let (Some(c), Some(p)) = (RUNTIMES.get(child), RUNTIMES.get(parent)) {
         c.fork_from(p);
     }
 }
 
-/// The current process's instance: the one its state names, if it serves
-/// this process (an entry reused by another process does not).
+/// The runtime at entry `i` when it still serves the current process. A reused entry does not.
 fn mine(i: usize) -> Option<&'static Runtime<KNative>> {
     let me = i64::from(azos_sched::current_proc_tid());
     RUNTIMES.get(i).filter(|rt| me != 0 && rt.pid() == me)
 }
 
-/// A call of a family moved to the one body, for the current process whose
-/// entry is `i`: its answer, or `None` when `num` is no such call.
+/// Answer a call this body handles for the process at entry `i`, or `None` when `num` is not one of them.
 #[inline]
 pub(crate) fn call(i: usize, num: u64, a0: u64) -> Option<i64> {
     let rt = mine(i)?;

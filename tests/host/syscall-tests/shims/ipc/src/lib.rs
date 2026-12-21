@@ -9,19 +9,14 @@ extern crate syscall_test_ipc_drivers as azos_drv_bus;
 extern crate syscall_test_ipc_drivers as azos_drv_block;
 extern crate syscall_test_ipc_drivers as azos_drv_irqchip;
 
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/caps/src/cap.rs"]
 pub mod cap;
 #[path = "../../../../../../crates/core/caps/src/authority_policy.rs"]
 pub mod authority_policy;
 
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/caps/src/cap_store.rs"]
 pub mod cap_store;
 
-#[allow(dead_code)]
-
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/ipc/src/port.rs"]
 pub mod port;
 
@@ -36,7 +31,6 @@ pub mod lazy_wake;
 pub mod endpoint;
 
 pub use azos_mm::memobj as memobj_core;
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/ipc/src/memobj_cap.rs"]
 pub mod memobj_cap;
 pub mod memobj {
@@ -49,7 +43,6 @@ pub mod inspect_region;
 #[path = "../../../../../../crates/core/ipc/src/kregion.rs"]
 pub mod kregion;
 
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/ipc/src/io_ring.rs"]
 pub mod io_ring;
 

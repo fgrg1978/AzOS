@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What the robot adds to the consoles: the bodies of the ring-3 Flight and
-//! Behavior interfaces (`azos_devif::{Flight, Behavior}`, reached through the
-//! kernel's `FamilyOps` seam), and its part of the recovery console through
-//! the extension contract (`BootHook::{SecurityReport, ConfigChanged}`).
-//!
-//! **No authority is checked here**, as in the recovery console's own
-//! bodies: the syscalls check the calling image's table first. Each function
-//! answers as the syscall does: a value or 0, or a negative errno.
+//! The syscall already checked the caller's table.
+//! Same answers as the syscall: a value, 0, or a negative errno.
 
 use azos_abi::error::Status;
 use azos_abi::families::*;
@@ -17,23 +11,19 @@ fn errno(e: Status) -> i64 {
     e.to_syscall_ret()
 }
 
-/// `flight arm` / `flight disarm`: the flight controller's state and the
-/// ESCs. Arming while the e-stop latch holds is refused by the controller
-/// (`Again`), and then the ESC outputs stay as they were; a latch that lands
-/// while the ESCs arm turns them off again and refuses the arm.
+/// Arm or disarm the controller and the ESCs.
+/// A held e-stop latch returns `Again` and leaves the ESC outputs alone.
+/// A latch that closes mid-arm drops both back off and refuses.
 pub fn flight(op: u64) -> i64 {
     match op {
         FLIGHT_OP_ARM => {
-            let accepted = azos_flight::flight_arm();
-            let armed = crate::esc_rule::arm_escs_if_accepted(
-                accepted,
-                azos_robot_drivers::esc::esc_arm,
-                azos_behavior::safety::estop_is_active,
-                azos_robot_drivers::esc::esc_disarm,
-            );
-            if accepted && !armed {
-                azos_flight::flight_disarm();
-            }
+            let armed = crate::esc_rule::arm_escs_then_flight(&crate::esc_rule::ArmSteps {
+                arm_escs: azos_robot_drivers::esc::esc_arm,
+                disarm_escs: azos_robot_drivers::esc::esc_disarm,
+                arm_flight: azos_flight::flight_arm,
+                disarm_flight: azos_flight::flight_disarm,
+                latched: azos_behavior::safety::estop_is_active,
+            });
             if armed { 0 } else { errno(Status::Again) }
         }
         FLIGHT_OP_DISARM => {
@@ -45,8 +35,6 @@ pub fn flight(op: u64) -> i64 {
     }
 }
 
-/// `behavior enable|disable <layer>` (1..`NUM_LAYERS`; layer 0 cannot be
-/// switched) and the enabled-layer mask (`layer` ignored).
 pub fn behavior(op: u64, layer: u64) -> i64 {
     match op {
         BEHAVIOR_OP_STATUS => azos_behavior::layer_mask() as i64,
@@ -62,7 +50,6 @@ pub fn behavior(op: u64, layer: u64) -> i64 {
     }
 }
 
-/// The RT motor watchdog's line in the recovery console's `security`.
 pub fn security_report() {
     if azos_robot::motor_watchdog_fired() {
         azos_records::kconsoleln!("[SEC]  RT watchdog:     FIRED   (motors stopped)");
@@ -72,8 +59,6 @@ pub fn security_report() {
     }
 }
 
-/// The behaviour layers and the encoder's physical parameters, taken again
-/// after a configuration change.
 pub fn config_changed() {
     azos_behavior::layer_set_enabled(1,
         azos_config::BEHAVIOR_L1_ENABLED.load(Ordering::Relaxed));

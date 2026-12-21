@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for `crates/core/linux-abi`: the layouts the
-//! Linux personality writes into a Linux task's memory, read back the way a
-//! static musl binary reads them, and the translation table's invariants.
+//! Host tests for `azos_linux_abi`: what the personality writes into a Linux task, read back as static musl reads it.
 
 #[cfg(test)]
 mod tests {
     use azos_linux_abi::*;
 
-    /// `sched_getaffinity` answers the task's own set: its pin, else every
-    /// online CPU. Canary: always answer `1` (CPU 0) and the pinned and the
-    /// four-CPU asserts fail.
+    /// Canary: answering `1` (CPU 0) always turns the pinned and four-CPU asserts red.
     #[test]
     fn affinity_mask_is_the_pin_or_the_online_prefix() {
         assert_eq!(cpu_set::<1>(-1, 4), [0b1111]);
@@ -25,14 +21,17 @@ mod tests {
         u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
     }
 
-    /// Read the initial stack back as musl's `__init_libc`/`_start_c` does:
-    /// argc, argv until NULL, envp until NULL, then auxv pairs to AT_NULL.
+    /// Reads the stack back as musl's `_start_c` does: argc, argv, envp, then auxv pairs to AT_NULL.
     #[test]
     fn initial_stack_reads_back_as_musl_reads_it() {
         let base = 0x7fff_0000u64;
         let mut buf = [0u8; 1024];
-        let aux = ImageAux { phdr: 0x10040, phent: 56, phnum: 4, entry: 0x10100, pagesz: 4096 };
-        let random = [7u8; 16];
+        let aux = ImageAux { phdr: 0x10040, phent: 56, phnum: 4, entry: 0x10100, pagesz: 4096, sysinfo_ehdr: 0 };
+        const EXPECTED: [u8; 16] = *b"ELF\0random\xFFbytes";
+        let random = random::at_random(true, Some(|out| {
+            out.copy_from_slice(&EXPECTED);
+            true
+        })).expect("seeded draw");
         let sp = layout_initial_stack(&mut buf, base, b"lxhello\0one\0", 2, b"PATH=/fat\0", 1, &random, &aux)
             .expect("fits");
         assert_eq!(sp % 16, 0, "sp is 16-byte aligned at _start");
@@ -67,18 +66,30 @@ mod tests {
         assert_eq!(seen[&at::ENTRY], 0x10100);
         assert_eq!(seen[&at::SECURE], 0);
         let r = seen[&at::RANDOM];
-        assert_eq!(&buf[at(r)..at(r) + 16], &random);
+        assert_eq!(&buf[at(r)..at(r) + 16], &EXPECTED);
         assert_eq!(cstr(seen[&at::EXECFN]), b"lxhello");
         // Everything the block names lies inside the buffer, above sp.
         assert!(p <= at(r), "pointer block does not run into the random bytes");
     }
 
-    /// No program header address is reported when no `PT_LOAD` maps the
-    /// headers: musl would read unmapped memory through `AT_PHDR`.
+    #[test]
+    fn at_random_source_policy() {
+        fn unseeded(out: &mut [u8]) -> bool {
+            out.copy_from_slice(b"unseeded\0output!");
+            false
+        }
+        assert_eq!(random::at_random(false, Some(unseeded)), Some(*b"unseeded\0output!"));
+        assert_eq!(random::at_random(true, Some(unseeded)), None);
+        for require_seeded in [false, true] {
+            assert_eq!(random::at_random(require_seeded, None), None);
+        }
+    }
+
+    /// No `AT_PHDR` unless a `PT_LOAD` maps the headers: musl would read unmapped memory through it.
     #[test]
     fn at_phdr_is_left_out_when_it_is_zero() {
         let mut buf = [0u8; 512];
-        let aux = ImageAux { phdr: 0, phent: 56, phnum: 1, entry: 0x10000, pagesz: 4096 };
+        let aux = ImageAux { phdr: 0, phent: 56, phnum: 1, entry: 0x10000, pagesz: 4096, sysinfo_ehdr: 0 };
         let sp = layout_initial_stack(&mut buf, 0x1000, b"a\0", 1, b"", 0, &[0; 16], &aux).unwrap();
         let mut p = (sp - 0x1000) as usize + 8 + 16 + 8;
         loop {
@@ -149,10 +160,8 @@ mod tests {
         assert_eq!(u64_at(&b, 88), 11);
     }
 
-    /// **`struct stat` is built from the native record**: the type bits from
-    /// the kind, the permission bits from the rights (read is `r--r--r--`,
-    /// write the owner's `w`, a readable directory searchable), one link, no
-    /// owner, the size and its blocks, the times; at the asm-generic offsets.
+    /// Read is `r--r--r--`, write the owner's `w`, a readable directory searchable; one link, no owner;
+    /// at the asm-generic offsets.
     #[test]
     fn stat_layout() {
         use azos_abi::cap::CapPerms;
@@ -206,14 +215,8 @@ mod tests {
         assert!(open_flags(oflag::O_CREAT | oflag::O_EXCL, Arch::Aarch64).is_none());
     }
 
-    /// **The access mode and each change bit become exactly their native
-    /// bit**, on both ISAs, in every combination: `O_RDONLY` 0 is `READ`, 1
-    /// `WRITE`, 2 both; `O_CREAT`, `O_TRUNC`, `O_APPEND` set `CREATE`,
-    /// `TRUNCATE`, `APPEND` and nothing else; the rest of the Linux word
-    /// (`O_CLOEXEC`, `O_NONBLOCK`, `O_DIRECTORY`) reaches no native bit.
-    ///
-    /// **Canary** `append-maps-to-truncate-canary`: `O_APPEND` translates to
-    /// `TRUNCATE`, so an appending writer would wipe the file.
+    /// `O_CLOEXEC`, `O_NONBLOCK` and `O_DIRECTORY` reach no native bit.
+    /// **Canary** `append-maps-to-truncate-canary`: `O_APPEND` as `TRUNCATE` wipes an appending writer's file.
     #[test]
     fn append_maps_to_append() {
         use azos_abi::fs::OpenFlags as F;
@@ -253,8 +256,7 @@ mod tests {
         assert_eq!(errno_from_native(-(N::Deadlock as i64), errno::EIO), -errno::EDEADLK);
     }
 
-    /// Every native status has a Linux errno of its own, a real one (1..=133),
-    /// and that the table and `errno_from_native` agree on it.
+    /// Every native status has a real Linux errno (1..=133), and `errno_from_native` agrees with the table.
     #[test]
     fn every_native_status_maps_to_a_linux_errno() {
         use azos_abi::error::Status as N;
@@ -268,11 +270,7 @@ mod tests {
         }
     }
 
-    /// A negative word that names no native status is refused as `EIO`,
-    /// never handed to the Linux program as it is. The native numbers overlap
-    /// Linux's, so this and the table are the whole guard against a leaked
-    /// word: every reserved number past `LAST`, and the words outside the
-    /// status range, are `EIO`.
+    /// The native numbers overlap Linux's, so a word naming no native status is `EIO`, never passed through.
     #[test]
     fn an_unmapped_native_word_is_refused_not_passed_through() {
         use azos_abi::error::Status as N;
@@ -282,8 +280,6 @@ mod tests {
         assert_eq!(errno_from_native(i64::MIN, errno::ENOENT), -errno::EIO);
     }
 
-    /// A read that meets the end of a stream answers 0, a clean end, as
-    /// Linux's read does; every other word is translated as anywhere else.
     #[test]
     fn a_read_at_the_end_of_a_stream_is_a_clean_end() {
         use azos_abi::error::Status as N;
@@ -294,9 +290,7 @@ mod tests {
         assert_eq!(errno_from_native(N::Eof.to_syscall_ret(), errno::EPERM), -errno::EIO, "outside a read, EIO");
     }
 
-    /// The rows a review settled: integrity is EPERM, a retryable admission
-    /// refusal EAGAIN, a destroyed endpoint a bad descriptor (no SIGPIPE), a
-    /// dead server a broken pipe.
+    /// A revoked endpoint is `EBADF`, not `EPIPE`, so the program gets no SIGPIPE.
     #[test]
     fn the_reviewed_rows_hold() {
         use azos_abi::error::Status as N;
@@ -305,9 +299,7 @@ mod tests {
         }
     }
 
-    /// The table is a translation, not the identity: a status whose number
-    /// is some Linux errno does not come out as that errno by coincidence of
-    /// the numbers (the numbering is free to move without the errnos moving).
+    /// The native numbering may move without the errnos moving, so no status may map to its own number by chance.
     #[test]
     fn the_table_does_not_follow_the_numbers() {
         use azos_abi::error::Status as N;
@@ -329,7 +321,7 @@ mod tests {
                   nr::GETPID, nr::CLOCK_GETTIME, nr::NANOSLEEP] {
             assert!(native_reach(n).is_some(), "{n} not answered");
         }
-        // The canary of the numbering split: 17 was the native spawn and is getcwd here.
+        // The canary of the numbering split: 17 is getcwd here, not a native call number.
         assert_eq!(native_reach(nr::GETCWD), Some(&[][..]));
     }
 
@@ -403,12 +395,7 @@ mod tests {
         w.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
 
-    /// musl's layouts, measured with the toolchain BusyBox is built with
-    /// (`zig cc` for riscv64/aarch64-linux-musl): `ucontext_t` 960 / 4560
-    /// bytes, `uc_sigmask` at 40, `uc_mcontext` at 176; riscv64's FP state
-    /// at 256 into `mcontext_t`; aarch64's `pc` at 264 and `__reserved` at
-    /// 288 into it. A handler reads these offsets; a kernel that writes
-    /// others hands it garbage.
+    /// Offsets measured with `zig cc` for riscv64/aarch64-linux-musl, the toolchain BusyBox is built with.
     #[test]
     fn frame_layout_is_musls() {
         assert_eq!(sg::SIGINFO_SIZE, 128);
@@ -438,9 +425,7 @@ mod tests {
         }
     }
 
-    /// What a handler reads: `si_signo`, `si_pid`, the saved mask, and on
-    /// riscv64 `__gregs[0]` = pc, `__gregs[n]` = xn; on aarch64 `regs[n]`,
-    /// `sp`, `pc`, `pstate` and an `fpsimd_context` head.
+    /// On riscv64 `__gregs[0]` is pc and `__gregs[n]` is xn.
     #[test]
     fn frame_reads_back_where_musl_looks() {
         let info = sg::Info { signo: 10, code: sg::si::USER, pid: 42, status: 0 };
@@ -504,9 +489,8 @@ mod tests {
         }
     }
 
-    /// aarch64's PSTATE comes back as N, Z, C, V only (a frame naming EL1 or
-    /// masking interrupts is not obeyed). **Canary:** drop the
-    /// `& A64_PSTATE_USER_MASK` in `read_frame`: red.
+    /// A frame naming EL1 or masking interrupts is not obeyed.
+    /// **Canary:** dropping `& A64_PSTATE_USER_MASK` in `read_frame` is red.
     #[test]
     fn pstate_from_a_frame_is_flags_only() {
         let mut c = ctx_with();
@@ -620,9 +604,7 @@ mod tests {
         assert!(native_reach(nr::READ).unwrap().contains(&(k::SYS_INVOKE as u16)));
     }
 
-    /// A child a signal ended reads back as glibc/musl's macros read
-    /// it: `WIFSIGNALED`, `WTERMSIG` = the signal; an exit with 128 + n stays
-    /// `WIFEXITED` with that code (an exit is an exit, whatever its code).
+    /// An exit with code 128 + n stays `WIFEXITED`: only a signal reads as `WIFSIGNALED`.
     #[test]
     fn wait_status_tells_killed_from_exited() {
         let wifexited = |s: i32| s & 0x7f == 0;
@@ -637,12 +619,6 @@ mod tests {
     }
 }
 
-/// The robust futex list walked at a Linux thread's exit
-/// (`crates/core/linux-abi/src/robust.rs`), over a sparse fake memory.
-/// Signals as native stops (`azos_linux_abi::stop`): the one table the
-/// in-kernel `kill` and the ring-3 runtime both read.
-/// The Linux faces of a native exit note (`azos_linux_abi::exit_status`): the
-/// one place a note becomes `128 + n` or a `wait4` status.
 #[cfg(test)]
 mod wait4_codes {
     use azos_abi::exit_note::{code, BreachKind, ExitNote, FaultKind, LimitKind};
@@ -653,12 +629,7 @@ mod wait4_codes {
         (((s & 0x7f) + 1) as i8 >> 1 > 0).then_some(s & 0x7f)
     }
 
-    /// **A fault is 139 (`SIGSEGV`), a forced stop or a page limit 137
-    /// (`SIGKILL`), a breach 159 (`SIGSYS`), and an exit its low 8 bits;**
-    /// `wait4` reports the same as `WIFSIGNALED` with that signal.
-    ///
-    /// **Canary.** `faulted-reads-as-exited-canary` (in `azos_abi`): the fault
-    /// reads as an exit, red.
+    /// **Canary.** `faulted-reads-as-exited-canary` (in `azos_abi`): the fault reads as an exit, red.
     #[test]
     fn notes_read_as_the_linux_codes() {
         let forced = ExitNote::Stopped { forced: true, reason: StopReason::SUPERVISOR };
@@ -685,9 +656,6 @@ mod wait4_codes {
         assert_eq!(shell_code(ExitNote::exited(0x1_0105).code()), 5, "8 bits of a 16-bit code");
     }
 
-    /// **A stop reads as the signal it was asked with:** the tag when the
-    /// Linux `kill` put one there, `SIGTERM` for a request and `SIGKILL` for a
-    /// force otherwise.
     #[test]
     fn a_stop_reads_as_its_signal() {
         let asked = |r| ExitNote::Stopped { forced: false, reason: r }.code();
@@ -703,9 +671,6 @@ mod stop_mapping {
     use azos_linux_abi::sig::{SIGINT, SIGKILL, SIGTERM};
     use azos_linux_abi::stop::{how_of, reason_of, signal_of};
 
-    /// **`SIGTERM` is the operator's request, `SIGKILL` its force, any other
-    /// signal a request with its number in the tag; and each comes back as the
-    /// signal it was.**
     #[test]
     fn a_signal_maps_to_one_stop_and_back() {
         assert_eq!((how_of(SIGTERM), reason_of(SIGTERM)), (KILL_REQUEST, StopReason::OPERATOR));
@@ -718,8 +683,6 @@ mod stop_mapping {
         }
     }
 
-    /// **A native stop tells a Linux task `SIGTERM` when asked and `SIGKILL`
-    /// when forced, whatever native reason it carries.**
     #[test]
     fn a_native_reason_reads_as_term_or_kill() {
         for r in [StopReason::SUPERVISOR, StopReason::SHUTDOWN, StopReason::PARENT_ENDED, StopReason::TEST] {
@@ -740,7 +703,7 @@ mod robust_list {
         woken: Vec<u64>,
         /// One CAS on this word sees FUTEX_WAITERS set first (a racing waiter).
         race_waiter_on: Option<u64>,
-        /// N10: what the PI futex hook answers (`None`: PI futexes off).
+        /// What the PI futex hook answers (`None`: PI futexes off).
         pi_hook: Option<bool>,
         pi_calls: Vec<u64>,
     }
@@ -813,10 +776,8 @@ mod robust_list {
         m.put64(HEAD + 16, pending);
     }
 
-    /// N10: a held PI word goes to the PI futex code, which writes it and
-    /// wakes its new owner; the walk neither writes nor wakes. A PI word of
-    /// another owner never reaches the hook; with the hook off (FUTEX_PI n)
-    /// the walk marks the word itself and wakes nobody (no PI sleeper).
+    /// The PI futex code owns a held PI word: the walk neither writes nor wakes it. With the hook off the walk
+    /// marks the word itself and wakes nobody, as no PI sleeper can exist.
     #[test]
     fn a_held_pi_word_is_handed_to_the_pi_futex_code() {
         let mut m = Mem { pi_hook: Some(true), ..Default::default() };
@@ -969,8 +930,6 @@ mod robust_list {
     }
 }
 
-/// `readv`/`writev` as ONE transfer each
-/// (`crates/core/linux-abi/src/iov.rs`), over a sparse fake memory.
 #[cfg(test)]
 mod iov_walk {
     use azos_linux_abi::errno as le;
@@ -1050,11 +1009,8 @@ mod iov_walk {
         m
     }
 
-    /// The property: writer B runs (here: re-entered from inside A's write,
-    /// the instant A's first transfer is on the shared description) and
-    /// still never lands between two of A's segments. Today's code makes
-    /// ONE write per writev; the per-segment loop it replaced (the canary
-    /// `writev-per-segment-canary`) lets B in after "A1-".
+    /// Writer B re-enters from inside A's first transfer. The canary `writev-per-segment-canary`
+    /// (one write per segment) lets B in after "A1-".
     #[test]
     fn a_writev_is_one_transfer_no_other_writer_between_its_segments() {
         let stream = std::cell::RefCell::new(Vec::<u8>::new());
@@ -1169,8 +1125,6 @@ mod iov_walk {
     }
 }
 
-/// The clock ids `clock_gettime` answers, and the native clock each one is
-/// read on (`azos_abi::time::ClockId::from_posix`, the one table).
 #[cfg(test)]
 mod clock_ids {
     use azos_abi::time::ClockId;
@@ -1184,10 +1138,7 @@ mod clock_ids {
         );
     }
 
-    /// **Canary.** TAI and BOOTTIME have their own native clocks (a
-    /// personality that read them on MONO would report time that ignores the
-    /// leap offset and the suspend time); the CPU-time clocks and unknown
-    /// numbers map to nothing, so `clock_gettime` answers `-EINVAL`.
+    /// **Canary.** TAI and BOOTTIME read on MONO would ignore the leap offset and the suspend time.
     #[test]
     fn each_served_linux_clock_maps_to_a_native_one() {
         assert_eq!(ClockId::from_posix(clock::TAI), Some(ClockId::TAI));
@@ -1205,16 +1156,8 @@ mod clock_ids {
 
 #[cfg(test)]
 mod file_mmap_args {
-    //! Rows for `mman::file_map_flags`, the Linux personality's file `mmap`.
-    /// The Linux personality's file `mmap` arguments (`mman::file_map_flags`):
-    /// `MAP_FIXED`, `PROT_EXEC` and a zero length are refused with `-EINVAL`
-    /// before the kernel is asked, and only `MAP_SHARED` / `MAP_PRIVATE`
-    /// travel (the kernel wants exactly one; every other bit is dropped).
-    /// Canaries (by hand): dropping the `MAP_FIXED` test: the
-    /// first assert red; passing `flags` unmasked: the masking asserts red;
-    /// dropping the `len == 0` test: the empty row red; dropping `PROT_EXEC`:
-    /// the W^X row red. Does not discriminate: the order of the three tests
-    /// (each refusal has the same answer).
+    /// Canaries (by hand): dropping any of the three refusals or the flag mask turns its row red;
+    /// their order does not discriminate (each refusal has the same answer).
     #[test]
     fn a_file_mmap_refuses_fixed_exec_and_empty_and_passes_only_the_sharing_flags() {
         use azos_abi::mem::{MapFlags as M, Prot as P};
@@ -1234,20 +1177,7 @@ mod file_mmap_args {
         assert_eq!(file_map_flags(4096, PROT_READ, MAP_PRIVATE | MAP_FIXED_NOREPLACE), einval, "NOREPLACE");
     }
 
-    /// The anonymous `mmap` of both personalities (`mman::anon_map_flags`,
-    /// `linux.rs` and `linux_rt`): plain `MAP_FIXED` (replace what the range
-    /// holds) refused with `-EINVAL`, as are `PROT_EXEC` and a zero length;
-    /// `MAP_FIXED_NOREPLACE`, alone or over `MAP_FIXED`, travels with the
-    /// pre-commit bits, and nothing else does. Canaries (by hand):
-    /// testing `MAP_FIXED` alone (not "without NOREPLACE"): the FIXED|NOREPLACE
-    /// row red; dropping `MAP_FIXED_NOREPLACE` from the mask: both NOREPLACE
-    /// rows red.
-    /// Where both personalities place an anonymous mapping
-    /// (`mman::anon_place`, used by `lxrt` and relibc): the address of a
-    /// plain `mmap` is a hint the native call does not take, so the kernel
-    /// places it; `MAP_FIXED_NOREPLACE` is the exact placement at the address,
-    /// and at 0 is `-EINVAL`.
-    ///
+    /// The native call takes no hint, so a plain `mmap` address is dropped and only `MAP_FIXED_NOREPLACE` places.
     /// **Canary.** `hint-kept-canary`: a hint becomes an exact placement.
     #[test]
     fn an_anonymous_mmap_drops_the_hint_and_places_noreplace_exactly() {
@@ -1260,6 +1190,8 @@ mod file_mmap_args {
         assert_eq!(anon_place(0, M::EXACT), Err(-azos_linux_abi::errno::EINVAL));
     }
 
+    /// Canaries (by hand): testing `MAP_FIXED` alone turns the FIXED|NOREPLACE row red; dropping
+    /// `MAP_FIXED_NOREPLACE` from the mask, both NOREPLACE rows.
     #[test]
     fn an_anonymous_mmap_refuses_replacing_fixed_and_passes_noreplace() {
         use azos_abi::mem::{MapFlags as M, Prot as P};
@@ -1281,7 +1213,6 @@ mod file_mmap_args {
         assert_eq!(anon_map_flags(1, 8, anon), einval, "a protection bit Linux does not define");
     }
 
-    /// `mprotect`'s protection: read and write become the native bits,
     /// `PROT_EXEC` is `-EACCES` (W^X) and an undefined bit `-EINVAL`.
     #[test]
     fn mprotect_takes_read_and_write_and_refuses_exec() {
@@ -1298,18 +1229,8 @@ mod file_mmap_args {
 
 #[cfg(test)]
 mod x86_64_face {
-    //! The ring-3 runtime's x86-64 face (`azos_linux_abi::x86_64`): Linux's
-    //! x86-64 numbers and registers translated to the asm-generic calls the
-    //! runtime answers, and the layouts that differ, read back the way a
-    //! static musl x86_64 binary reads them.
-    //!
-    //! Canaries (by hand, each reverted): `REG_ARGS[3]` = 1 (the
-    //! System V `rcx` where `syscall` has `r10`): the register row red;
-    //! `stat_from_generic` copying the generic bytes unshuffled: the layout
-    //! row red; `nr::OPENAT` removed from the translated set: the snapshot
-    //! row red; `CLONE` without the `tls`/`ctid` swap: the clone row red.
-    //! Does not discriminate: the order of the `match` arms (a number maps to
-    //! one arm).
+    //! Canaries (by hand): `REG_ARGS[3]` = 1 (`rcx`, not `r10`), unshuffled `stat_from_generic`, `OPENAT` untranslated,
+    //! `CLONE` without the `tls`/`ctid` swap, `READ` -> `g::WRITE`, `LSEEK` translated but in `X86_GAP`: each row red.
     use azos_linux_abi as lx;
     use azos_linux_abi::x86_64::{self as x86, nr, Post};
 
@@ -1332,26 +1253,66 @@ mod x86_64_face {
         assert_eq!((nr::READ, nr::WRITE, nr::OPEN, nr::CLOSE), (0, 1, 2, 3));
         assert_eq!((nr::OPENAT, nr::NEWFSTATAT, nr::PIPE2, nr::DUP3), (257, 262, 293, 292));
         assert_eq!((nr::CLOCK_GETTIME, nr::GETDENTS64, nr::EXIT_GROUP, nr::FORK), (228, 217, 231, 57));
-        // What the runtime cannot answer is not translated (and so is reported
-        // under its x86-64 number, not an asm-generic one that means another call).
-        assert!(x86::translate(nr::LSEEK, [0; 6]).is_none(), "no seek in the runtime");
         // arch_prctl has no asm-generic number: the runtime answers it itself.
         assert_eq!(x86::translate(nr::ARCH_PRCTL, [0x1002, 7, 0, 0, 0, 0]).map(|c| (c.num, c.args[1], c.post)),
                    Some((nr::ARCH_PRCTL, 7, x86::Post::ArchPrctl)));
-        assert!(x86::translate(10, [0; 6]).is_none(), "mprotect");
-        assert!(x86::translate(202, [0; 6]).is_none(), "futex");
+    }
+
+    /// (name, musl's x86-64 number, the asm-generic call reached), kept apart from `translate` so a wrong or
+    /// dropped arm is red.
+    const SAME_ARGS: &[(&str, u64, u64)] = &[
+        ("read", 0, lx::nr::READ), ("write", 1, lx::nr::WRITE), ("close", 3, lx::nr::CLOSE),
+        ("mmap", 9, lx::nr::MMAP), ("munmap", 11, lx::nr::MUNMAP), ("brk", 12, lx::nr::BRK),
+        ("rt_sigprocmask", 14, lx::nr::RT_SIGPROCMASK), ("ioctl", 16, lx::nr::IOCTL),
+        ("readv", 19, lx::nr::READV), ("writev", 20, lx::nr::WRITEV), ("sched_yield", 24, lx::nr::SCHED_YIELD),
+        ("dup", 32, lx::nr::DUP), ("nanosleep", 35, lx::nr::NANOSLEEP), ("getpid", 39, lx::nr::GETPID),
+        ("exit", 60, lx::nr::EXIT), ("wait4", 61, lx::nr::WAIT4), ("fcntl", 72, lx::nr::FCNTL),
+        ("getcwd", 79, lx::nr::GETCWD), ("chdir", 80, lx::nr::CHDIR), ("umask", 95, lx::nr::UMASK),
+        ("getuid", 102, lx::nr::GETUID), ("getgid", 104, lx::nr::GETGID), ("geteuid", 107, lx::nr::GETEUID),
+        ("getegid", 108, lx::nr::GETEGID), ("getppid", 110, lx::nr::GETPPID),
+        ("rt_sigpending", 127, lx::nr::RT_SIGPENDING), ("sigaltstack", 131, lx::nr::SIGALTSTACK),
+        ("prctl", 157, lx::nr::PRCTL), ("gettid", 186, lx::nr::GETTID),
+        ("sched_getaffinity", 204, lx::nr::SCHED_GETAFFINITY), ("getdents64", 217, lx::nr::GETDENTS64),
+        ("set_tid_address", 218, lx::nr::SET_TID_ADDRESS), ("clock_gettime", 228, lx::nr::CLOCK_GETTIME),
+        ("exit_group", 231, lx::nr::EXIT_GROUP), ("openat", 257, lx::nr::OPENAT), ("ppoll", 271, lx::nr::PPOLL),
+        ("dup3", 292, lx::nr::DUP3), ("pipe2", 293, lx::nr::PIPE2),
+    ];
+
+    // Generic calls whose x86-64 numbers still return ENOSYS.
+    const X86_GAP: &[(&str, u64, u64)] = &[
+        ("lseek", 8, lx::nr::LSEEK), ("mprotect", 10, lx::nr::MPROTECT),
+        ("execve", 59, lx::nr::EXECVE), ("futex", 202, lx::nr::FUTEX),
+        ("kill", 62, lx::nr::KILL), ("tkill", 200, lx::nr::TKILL), ("tgkill", 234, lx::nr::TGKILL),
+    ];
+
+    const X86_SIGNAL_FRAME_GAP: (&str, u64, u64) = ("rt_sigreturn", 15, lx::nr::RT_SIGRETURN);
+
+    #[test]
+    fn x86_forwards_full_width_args() {
+        let args = [
+            0x0001_0000_0011, 0x0002_0000_0022, 0x0003_0000_0033,
+            0x0004_0000_0044, 0x0005_0000_0055, 0x0006_0000_0066,
+        ];
+        for &(name, x86_nr, generic) in SAME_ARGS {
+            let c = call(x86_nr, args);
+            assert_eq!((c.num, c.args, c.post), (generic, args, x86::Post::None), "`{name}` ({x86_nr}) must reach the generic call with its arguments");
+        }
     }
 
     #[test]
-    fn every_translation_lands_on_a_call_the_personality_answers() {
-        for &n in ANSWERED {
-            let c = call(n, [0; 6]);
-            // arch_prctl keeps its x86-64 number: the runtime answers it itself.
-            if c.post == x86::Post::ArchPrctl {
-                continue;
-            }
-            assert!(lx::native_reach(c.num).is_some(), "x86-64 {n} -> generic {} is not in the personality's table", c.num);
+    fn x86_accounts_for_runtime_calls() {
+        use std::collections::BTreeSet;
+
+        let mut accounted: BTreeSet<_> = ANSWERED.iter().map(|&n| call(n, [0; 6]))
+            // arch_prctl is an x86-64 runtime operation with no generic counterpart.
+            .filter(|c| c.post != Post::ArchPrctl).map(|c| c.num).collect();
+        for &(name, x86_nr, generic) in X86_GAP.iter().chain([&X86_SIGNAL_FRAME_GAP]) {
+            assert!(x86::translate(x86_nr, [0; 6]).is_none(), "`{name}` ({x86_nr}) is now translated");
+            assert!(accounted.insert(generic), "`{name}` already has an x86-64 translation or exception");
         }
+        let expected = lx::TABLE.iter().filter(|e| !super::table_drift::KERNEL_ONLY.contains(&e.nr))
+            .map(|e| e.nr).collect();
+        assert_eq!(accounted, expected, "each generic runtime call needs an x86-64 translation or an explicit exception");
     }
 
     #[test]
@@ -1452,14 +1413,8 @@ mod x86_64_face {
         assert_eq!(u[5 * 65..], rv[5 * 65..]);
     }
 
-    /// `userspace/tests/lxhello/lxhello_x86_64.c` issues x86-64 calls under
-    /// `XNR_` names. Each name's number is the runtime's table's (a program
-    /// that called the asm-generic number would be calling another call), and
-    /// the runtime answers every call the program issues except the two it is
-    /// written to see refused. Canary (by hand, reverted):
-    /// `XNR_pipe` 22 -> 59 (execve there): the number row red; `lseek`
-    /// added to the translated set (so the runtime would answer it): the
-    /// refusal row red.
+    /// lxhello expects the `X86_GAP` calls refused. Canary (by hand): `XNR_pipe` 22 -> 59 turns the number row red;
+    /// `lseek` translated, the refusal row.
     #[test]
     fn the_x86_64_lxhello_issues_the_numbers_the_runtime_translates() {
         let src = include_str!("../../../../userspace/tests/lxhello/lxhello_x86_64.c");
@@ -1474,6 +1429,7 @@ mod x86_64_face {
             ("arch_prctl", nr::ARCH_PRCTL), ("gettid", nr::GETTID), ("getdents64", nr::GETDENTS64),
             ("set_tid_address", nr::SET_TID_ADDRESS), ("clock_gettime", nr::CLOCK_GETTIME),
             ("exit_group", nr::EXIT_GROUP), ("openat", nr::OPENAT), ("newfstatat", nr::NEWFSTATAT),
+            ("getrandom", nr::GETRANDOM),
         ];
         let mut defined = std::collections::BTreeSet::new();
         for l in src.lines() {
@@ -1485,21 +1441,31 @@ mod x86_64_face {
             assert_eq!(n, want, "XNR_{name} is not the x86-64 number of `{name}`");
             defined.insert(name.to_string());
         }
-        let refused = ["lseek"];
         let mut used = std::collections::BTreeSet::new();
+        let mut raw = std::collections::BTreeSet::new();
         for (i, _) in src.match_indices("xsc") {
             let rest = src[i + 3..].trim_start_matches(|c: char| c.is_ascii_digit());
             let Some(rest) = rest.strip_prefix('(') else { continue };
-            let Some(name) = rest.trim_start().strip_prefix("XNR_") else { continue };
-            let name: String = name.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-            assert!(defined.contains(&name), "the program calls XNR_{name}, which it does not define");
-            used.insert(name);
+            let arg = rest.split([',', ')']).next().unwrap().trim();
+            if let Some(name) = arg.strip_prefix("XNR_") {
+                assert!(defined.contains(name), "the program calls XNR_{name}, which it does not define");
+                used.insert(name);
+            } else if let Ok(n) = arg.parse::<u64>() {
+                raw.insert(n);
+            }
         }
         assert!(used.len() >= 25, "found only {used:?}: the scan is broken");
-        for name in &used {
+        // stage_rt expects both of these calls to fail with ENOSYS.
+        assert!(used.contains("lseek"));
+        assert_eq!(raw, [1000].into_iter().collect());
+        for name in used {
             let n = table.iter().find(|t| t.0 == name).unwrap().1;
-            let answered = x86::translate(n, [0; 6]).is_some();
-            assert_eq!(answered, !refused.contains(&name.as_str()), "`{name}` ({n}): answered by the runtime = {answered}");
+            // The kernel answers getrandom on the Linux trap; it is never reflected to the runtime.
+            let answered = n == nr::GETRANDOM || x86::translate(n, [0; 6]).is_some();
+            assert_eq!(answered, name != "lseek", "`{name}` ({n}): guest expectation disagrees with translation");
+        }
+        for n in raw {
+            assert!(x86::translate(n, [0; 6]).is_none(), "guest expects raw syscall {n} to be refused");
         }
     }
 }
@@ -1508,13 +1474,8 @@ mod x86_64_face {
 mod native_table {
     use azos_linux_abi::{linux_task_runs, Arch};
 
-    /// x86_64's Linux ABI is not the asm-generic one, so the in-kernel table
-    /// has no layouts for it (`Arch::native` is `None` there) and a Linux row
-    /// the ring-3 runtime does not host is refused at spawn
-    /// (`azos_sched::spawn::spawn_prepare`), never translated with riscv64's
-    /// numbers. With the runtime it runs on every ISA. Canary
-    /// `x86-in-kernel-table-canary` (x86_64 takes riscv64's layouts again):
-    /// fails.
+    /// x86_64's Linux ABI is not asm-generic, so the in-kernel table must never serve it riscv64's numbers.
+    /// Canary `x86-in-kernel-table-canary` (x86_64 takes riscv64's layouts): red.
     #[test]
     fn x86_64_has_no_in_kernel_table() {
         let x86 = Arch::of_target(true, false, false);
@@ -1546,12 +1507,8 @@ mod stat_and_sigreturn_bounds {
     use azos_linux_abi::signal as sg;
     use azos_linux_abi::*;
 
-    /// A size a ring-3 filesystem server answers near `i64::MAX` is a `stat`,
-    /// not a kernel abort (`overflow-checks` is on): the size saturates and
-    /// the blocks never wrap.
-    ///
-    /// **Canary.** `stat-size-wrap-canary` (the plain cast and the unchecked
-    /// sum): the sum overflows and the test fails.
+    /// A ring-3 server may answer any size, and `overflow-checks` is on: it must saturate, not abort the kernel.
+    /// **Canary.** `stat-size-wrap-canary` (plain cast, unchecked sum): the sum overflows, red.
     #[test]
     fn a_huge_size_does_not_overflow_stat() {
         assert_eq!(size_word(u64::MAX), i64::MAX);
@@ -1567,9 +1524,6 @@ mod stat_and_sigreturn_bounds {
         assert_eq!(st.to_bytes().len(), STAT_SIZE);
     }
 
-    /// `rt_sigreturn` restores a frame whose `pc` is in user space and refuses
-    /// one at or above its end, on both ISAs.
-    ///
     /// **Canary.** `sigreturn-pc-unbounded-canary`: every `pc` is accepted.
     #[test]
     fn a_frame_with_a_kernel_pc_is_not_restored() {
@@ -1590,19 +1544,15 @@ mod stat_and_sigreturn_bounds {
     }
 }
 
-/// The table (`src/table.rs`) is the one source of the Linux calls the
-/// personality answers; these tests fail when what is derived from it, or what
-/// should agree with it, drifts: `Documentation/linux-syscalls.md`, the
-/// `reach(..)` calls of `linux.rs` (audit 11-11 L-1), the ring-3 runtime's
-/// numbers.
-///
-/// Run with `UPDATE_LINUX_SYSCALLS_DOC=1` to rewrite the document.
+/// The table is the one source of the Linux calls; these fail when what derives from it drifts.
+/// `UPDATE_LINUX_SYSCALLS_DOC=1` rewrites the document.
 #[cfg(test)]
 mod table_drift {
     use azos_linux_abi::*;
     use std::collections::BTreeSet;
 
     const DOC: &str = "../../../Documentation/linux-syscalls.md";
+    pub(super) const KERNEL_ONLY: &[u64] = &[nr::RT_SIGSUSPEND, nr::SET_ROBUST_LIST, nr::GETRANDOM];
 
     pub fn render() -> String {
         let mut rows: Vec<&Syscall> = TABLE.iter().collect();
@@ -1638,13 +1588,8 @@ mod table_drift {
         }
     }
 
-    /// The `reach(k::X)` calls of `linux.rs`, per call, are the table's native
-    /// numbers: nothing is reached that the table (so every seccomp profile)
-    /// does not list, and what the table lists is reached by the handler or
-    /// named below with the reason it is not.
-    ///
-    /// **Canary (by hand).** Change a `reach(..)` argument in `linux.rs`, or a
-    /// `native` list in `table.rs`: red.
+    /// Nothing is reached that the table, and so every seccomp profile, does not list.
+    /// **Canary (by hand).** Changing a `reach(..)` argument or a `native` list: red.
     #[test]
     fn the_handlers_reach_what_the_table_lists() {
         let src: String = std::fs::read_to_string("../../../crates/core/syscall/src/linux.rs").expect("linux.rs");
@@ -1693,10 +1638,7 @@ mod table_drift {
         assert_eq!(checked, TABLE.len());
     }
 
-    /// The inverse: every `reach(k::X)` in `linux.rs` sits in a function or arm
-    /// some row names as its handler, and X is in that row's native list.
-    ///
-    /// **Canary (by hand).** Add a `reach(k::SYS_YIELD)` to any other handler: red.
+    /// **Canary (by hand).** A `reach(k::SYS_YIELD)` added to any other handler: red.
     #[test]
     fn every_reach_belongs_to_a_row_that_lists_it() {
         let src = std::fs::read_to_string("../../../crates/core/syscall/src/linux.rs").expect("linux.rs");
@@ -1727,21 +1669,24 @@ mod table_drift {
         assert!(found > 20, "the scan found only {found} reach calls");
     }
 
-    /// The ring-3 runtime answers the table's numbers: each call it names is
-    /// in the table, and each table call it does not name is one only the
-    /// in-kernel table answers.
     #[test]
     fn the_runtime_answers_the_tables_numbers() {
-        let rt = std::fs::read_to_string("../../../userspace/lib/linux_rt/src/lib.rs").expect("linux_rt");
-        let kernel_only = ["rt_sigsuspend", "set_robust_list"];
-        for e in TABLE {
-            let tok = format!("nr::{}", e.name.to_ascii_uppercase());
-            // A whole word: `nr::EXIT` is not `nr::EXIT_GROUP`.
-            let named = rt.match_indices(&tok).any(|(i, _)| {
-                !rt[i + tok.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-            });
-            assert_eq!(!named, kernel_only.contains(&e.name), "{}: the runtime names it = {named}", e.name);
-        }
+        let rt = include_str!("../../../../userspace/lib/linux_rt/src/lib.rs");
+        let (_, dispatch) = rt.split_once("    pub fn dispatch(").unwrap();
+        let (dispatch, _) = dispatch.split_once("\n    }").unwrap();
+        let (_, call) = rt.split_once("    fn call(").unwrap();
+        let (call, _) = call.split_once("\n    }").unwrap();
+        let frame_calls = dispatch.lines()
+            .filter_map(|line| line.trim().strip_prefix("if num == nr::"))
+            .map(|tail| tail.split_whitespace().next().unwrap());
+        let match_calls = call.lines()
+            .filter_map(|line| line.trim().strip_prefix("nr::"))
+            .flat_map(|tail| tail.split("nr::"))
+            .map(|head| head.split_whitespace().next().unwrap());
+        let actual: BTreeSet<_> = frame_calls.chain(match_calls).map(str::to_ascii_lowercase).collect();
+        let expected = TABLE.iter().filter(|e| !KERNEL_ONLY.contains(&e.nr))
+            .map(|e| e.name.to_string()).collect();
+        assert_eq!(actual, expected);
     }
 }
 
@@ -1749,9 +1694,6 @@ mod table_drift {
 mod unanswered_tally {
     use azos_linux_abi::tally::*;
 
-    /// Each number is counted by itself, a number past the table shares the
-    /// last slot, and the console gets a line at each doubling.
-    ///
     /// **Canary.** `tally-unrecorded-canary`: nothing is counted.
     #[test]
     fn the_tally_counts_each_number() {
@@ -1776,12 +1718,8 @@ mod unanswered_tally {
 /// The Linux personality's `socket(2)` translation (`azos_linux_abi::net`).
 #[cfg(test)]
 mod net {
-    /// `socket(2)`'s three words translate to the native kind, and the
-    /// address families to the native address, only here: the native ABI has
-    /// neither. Canaries `socket-proto-ignored-canary` (the protocol is not
-    /// checked against the type and a stream asked for over UDP is a TCP one)
-    /// and `sockaddr-flowinfo-ignored-canary` (flow information is dropped
-    /// instead of refused).
+    /// Canaries `socket-proto-ignored-canary` (a stream over UDP becomes TCP) and
+    /// `sockaddr-flowinfo-ignored-canary` (flow information dropped, not refused).
     #[test]
     fn socket_kinds() {
         use azos_abi::net::{SockAddr, SocketKind};
@@ -1834,19 +1772,14 @@ mod net {
     }
 }
 
-/// `azos_linux_abi::startup`: where a role becomes a descriptor. The
-/// in-kernel personality and the ring-3 runtime build their tables from it.
+/// Both personalities build their descriptor tables from `azos_linux_abi::startup`.
 #[cfg(test)]
 mod startup_fds {
     use azos_abi::ushell::{Role, RoleEntry, SPAWN_F_CONSOLE_IN, STARTUP_ROLES};
     use azos_linux_abi::startup::{fds_from_roles, FdSource};
 
-    /// `In` 0, `Out` 1, `Log` 2, `Grant(n)` 3 + n, whatever slot the role
-    /// sits in; the console on 1 and 2 where it was lent and no handle took
-    /// the role, on 0 only when console input was lent.
-    ///
-    /// **Canary.** `role-index-as-fd-canary` (`azos_abi`): `Out` at slot 0
-    /// is not found, and fd 1 falls to the console.
+    /// The fd follows the role, not its slot.
+    /// **Canary.** `role-index-as-fd-canary` (`azos_abi`): `Out` at slot 0 is not found; fd 1 falls to the console.
     #[test]
     fn the_roles_number_as_linux_reads_them() {
         let mut roles = [RoleEntry::default(); STARTUP_ROLES];
@@ -1879,13 +1812,8 @@ mod startup_fds {
 
 #[cfg(test)]
 mod thread_ids {
-    /// **`gettid` names the thread the call came from, by the stack it runs
-    /// on:** the first thread is the process id; a thread `clone` made is a
-    /// number of the personality's (the native ABI gives it none), unique
-    /// among the live threads, freed with the thread and given again.
-    ///
-    /// **Canary** `gettid-is-pid-canary`: every thread is answered as the
-    /// first, and the per-thread asserts fail.
+    /// The native ABI has no thread id, so the personality numbers `clone`d threads by the stack they run on.
+    /// **Canary** `gettid-is-pid-canary`: every thread answered as the first, red.
     #[test]
     fn a_thread_is_named_by_the_stack_it_runs_on() {
         use azos_linux_abi::tid::ThreadIds;

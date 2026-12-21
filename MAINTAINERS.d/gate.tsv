@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# gate: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+tools/gate/qemu_tap.py	gate
+tools/lint/test_image*	gate
+kernel/src/smokes/**	gate
+tests/qemu_boot.sh	gate
+tests/run_all.sh	gate
+tests/host/gate-tools-tests/**	gate
+tests/host/fuzz-replay/**	gate
+tests/host/latch-proof/**	gate
+tools/gate/azos_sim/**	gate
+tests/host/regression-tests/**	gate
+tools/gate/**	gate
+tools/gate/rows/gate.{sh,tsv,d/**}	gate
+tools/gate/ci/area/gate-{bench,console,core,ledger,rows}.sh	gate
+tools/lint/areas/gate/**	gate

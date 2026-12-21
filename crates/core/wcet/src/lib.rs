@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Worst-case execution time of named points. Min, max and average cycles per measurement point, from the CPU cycle counter. A missing counter reads 0 and figures stay in raw ticks (`cycles_per_us` is 1).
+//! Worst-case execution time statistics in cycles; a missing counter leaves figures in raw ticks.
 
 #![no_std]
 #![forbid(unsafe_code)]
+
+mod bound;
 
 // `build.rs` writes `POINT_<FN>` and `WCET_FN_NAMES` here. Empty annotations still emit `WCET_FN_NAMES`, so the include is always valid.
 include!(concat!(env!("OUT_DIR"), "/wcet_points_generated.rs"));
@@ -36,7 +38,7 @@ pub const WCET_BOUND_PID_US:        u64 = 50;
 pub const WCET_BOUND_SENSOR_US:     u64 = 100;
 /// Context-switch bound, microseconds.
 pub const WCET_BOUND_CTX_SWITCH_US: u64 = 5;
-/// Timer ISR bound, microseconds. 0 under `qemu`: TCG `-smp` runs every hart on one host thread, so `rdcycle` keeps moving while this hart is not scheduled and the bound only spams `[WCET] VIOLATION`. Samples still accumulate.
+/// Timer ISR bound in microseconds; 0 under `qemu` because TCG `-smp` includes descheduled time.
 #[cfg(not(feature = "qemu"))]
 pub const WCET_BOUND_TIMER_ISR_US:  u64 = 10;
 #[cfg(feature = "qemu")]
@@ -44,7 +46,7 @@ pub const WCET_BOUND_TIMER_ISR_US:  u64 = 0;
 /// Actuator-write bound, microseconds.
 pub const WCET_BOUND_ACTUATOR_US:   u64 = 10;
 
-/// Fixed points 0–8. Ids 9+ are scanned from `WCET_FN_NAMES` in [`name_of`] (report paths only; a 512-slot name table would sit in BSS unused).
+/// Fixed points use IDs 0–8; scan generated names on the report path to avoid a large BSS table.
 const WCET_FIXED_NAMES: [&str; 9] = [
     "pid_loop",
     "sensor_read",
@@ -69,7 +71,7 @@ pub fn name_of(id: u8) -> &'static str {
     "unknown"
 }
 
-/// Bounds in microseconds; 0 means do not enforce. Points 5–8 have none. Generated budgets are 0 under `qemu` for the same TCG reason as [`WCET_BOUND_TIMER_ISR_US`].
+/// Bounds in microseconds; 0 disables enforcement, including generated budgets under `qemu`.
 const WCET_BOUNDS_US: [u64; WCET_MAX_POINTS] = {
     let mut a = [0u64; WCET_MAX_POINTS];
     a[0] = WCET_BOUND_PID_US;
@@ -141,7 +143,8 @@ static WCET: WcetTable = WcetTable {
     violations: [const { AtomicU32::new(0) };        WCET_MAX_POINTS],
 };
 
-/// This CPU's cycle counter (`rdcycle`, `PMCCNTR_EL0`, PMU or TSC). 0 where the platform has none: calibration then stores 1, so figures stay raw counts. Not serialising; a narrow counter wraps, so subtract with [`cycles_between`].
+/// Read a non-serialising cycle counter; use [`cycles_between`] to handle a narrow counter's wrap.
+/// If absent, reads yield 0 and calibration leaves the conversion in raw counts.
 #[inline(always)]
 pub fn read_cycles() -> u64 {
     use azos_arch::Pmu as _;
@@ -157,11 +160,12 @@ pub fn cycles_between(start: u64, end: u64) -> u64 {
     azos_arch::pmu::delta(CYCLE_BITS.load(core::sync::atomic::Ordering::Relaxed), start, end)
 }
 
-/// Measured cycles per microsecond, 0 until [`calibrate_cpu_freq`]. The cycle counter runs at the CPU clock, not `TIMER_FREQ`, and the tree has no CPU-frequency constant, so the rate is measured.
+/// The measured CPU clock rate is distinct from the timer timebase; zero until calibrated.
 static CYCLES_PER_US: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
-/// Measure the CPU clock against the timebase, once, before any figure is read. Waits `TIMER_FREQ / 100` of `mtime` (a wall-clock hundredth, from the DTS) and counts cycles across it. The loop exits on `mtime`, so a stopped counter cannot hang it. A zero delta leaves the stored rate at 1 (`cycles_to_us` must not divide by zero).
+/// Calibrate once before reading figures. Wait on the timebase so a stopped cycle counter cannot hang.
+/// A zero cycle delta leaves the rate at 1 to keep conversion defined.
 pub fn calibrate_cpu_freq() {
     use azos_arch::Pmu as _;
     let caps = azos_arch::ARCH.caps();
@@ -177,7 +181,7 @@ pub fn calibrate_cpu_freq() {
     let cycles = cycles_between(c0, read_cycles());
     let ratio = azos_arch::pmu::rate_per_us(cycles, elapsed_us);
     CYCLES_PER_US.store(ratio, core::sync::atomic::Ordering::Release);
-    // Lockdep times spinlock holds with this counter once the rate is known. A counter that did not run (cycles 0) leaves it on the timer.
+    // A stopped counter leaves lockdep timing on the timer.
     if cycles != 0 {
         azos_sync::lockdep::set_cycle_rate(ratio, caps.cycle_bits);
     }
@@ -235,8 +239,9 @@ pub fn wcet_end(point: u8, start: u64) -> u64 {
 
     let bound_us = WCET_BOUNDS_US[idx];
     if bound_us > 0 {
-        let elapsed_us = cycles_to_us(elapsed);
-        if elapsed_us > bound_us {
+        let rate = cycles_per_us();
+        if bound::exceeded(elapsed, rate, bound_us) {
+            let elapsed_us = elapsed.div_ceil(rate);
             WCET.violations[idx].fetch_add(1, Ordering::Relaxed);
             // `try_print`: an interrupt must not spin on the console lock.
             azos_records::log::try_print(format_args!(
@@ -249,7 +254,8 @@ pub fn wcet_end(point: u8, start: u64) -> u64 {
     elapsed
 }
 
-// `#[wcet]` calls these, not `wcet_begin`/`wcet_end` (those stay live for the hand-instrumented points). Off unless feature `wcet`: under QEMU TCG `-smp` a function's `rdcycle` delta includes other harts' time, so the wrappers are no-ops the optimiser deletes. Turn the feature on where the counter is real.
+// The `#[wcet]` wrappers are no-ops without feature `wcet`; manual points still measure.
+// QEMU TCG `-smp` cycle deltas include time spent on other harts.
 
 /// Start of a `#[wcet]` measurement. No-op without feature `wcet`.
 #[cfg(feature = "wcet")]
@@ -356,7 +362,7 @@ pub const JITTER_TIMER_ISR:     u8 = 0;
 /// ISR to actuator-write latency.
 pub const JITTER_ISR_TO_ACT:    u8 = 1;
 
-/// Harts with their own `last` sample. `NUM_CPUS`, so a hart this config actually has is never dropped.
+/// Per-hart sample slots, sized to `NUM_CPUS`.
 const JITTER_MAX_HARTS: usize = azos_drv_base::platform::hw::NUM_CPUS;
 
 struct JitterTable {

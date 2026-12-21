@@ -871,6 +871,7 @@ def _isa(cfg: Path, *flags: str) -> str:
 
 BP = " -Z branch-protection=bti,pac-ret"   # aarch64 with BTI and PAuth not `n`
 CF = " -Z cf-protection=branch"            # x86_64 with CET IBT not `n`
+LOC = " -Z location-detail=none"          # every ring-3 image's flags (never the kernel's)
 KCF = CF + " -C jump-tables=no"           # its kernel: no `notrack jmp` (IA32_S_CET.NO_TRACK_EN clear)
 # The position-independent kernel of a KASLR policy that is not `n` (kernel only):
 # the codegen half; the `-pie` link itself is kernel/build.rs's.
@@ -919,7 +920,7 @@ def test_isa_level_and_require_reach_the_codegen() -> None:
         _expand(["CONFIG_ARCH_AARCH64=y", NO_SLIDE], t, "a.config")
         # No `require`, so no target feature; BTI and PAuth are `probe`, whose
         # landing pads and signed returns are no-ops on a core without them.
-        assert _isa(t / "a.config", "--rustflags") == BP.strip() == _isa(t / "a.config", "--user-rustflags")
+        assert _isa(t / "a.config", "--rustflags") == BP.strip() == _isa(t / "a.config", "--user-rustflags").replace(LOC, "")
         rpi = [l for l in (DEFCONFIGS_DIR / "robot-sbc-aarch64-dev+qemu+linux+gui.config").read_text().splitlines()
                if "BOARD_" not in l] + ["CONFIG_BOARD_RPI5=y"]
         out = _expand(rpi, t, "rpi5.config")
@@ -944,6 +945,19 @@ def test_isa_level_and_require_reach_the_codegen() -> None:
 RT = " -Z retpoline -Z retpoline-external-thunk"
 # The x86_64 kernel's portable chacha20, poly1305 and aes backends (kernel only).
 SOFT = " --cfg chacha20_force_soft --cfg poly1305_force_soft --cfg aes_force_soft"
+
+
+def test_ring3_images_drop_panic_locations_and_the_kernel_keeps_them() -> None:
+    """Ring-3 codegen carries `-Z location-detail=none` (no file/line/column
+    record per checked operation); the kernel's flags never do."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        for isa in ("RISCV64", "AARCH64", "X86_64"):
+            _expand([f"CONFIG_ARCH_{isa}=y", NO_SLIDE], t, "l.config")
+            assert "-Z location-detail=none" in _isa(t / "l.config", "--user-rustflags"), isa
+            assert "location-detail" not in _isa(t / "l.config", "--rustflags"), isa
 
 
 def test_cfi_pads_follow_each_isas_extension_choices() -> None:
@@ -1000,7 +1014,7 @@ def test_x86_64_level_and_require_reach_the_codegen() -> None:
         assert _isa(t / "v4.config", "--rustflags") == \
             "-C target-cpu=x86-64-v4 -C target-feature=+adx,+xsaves" + KCF + RT + SOFT
         assert _isa(t / "v4.config", "--user-rustflags") == \
-            "-C target-cpu=x86-64-v4 -C target-feature=+aes,+adx,+xsaves" + CF
+            "-C target-cpu=x86-64-v4 -C target-feature=+aes,+adx,+xsaves" + CF + LOC
         tf = _isa(t / "v4.config", "--target-features")
         assert "require=cmpxchg16b,lahfsahf,popcnt,bmi1,bmi2,lzcnt,movbe,xsave,adx,xsaves" in tf, tf
         assert "aes" not in tf and "avx" not in tf, tf
@@ -1077,6 +1091,27 @@ def test_kaslr_links_position_independent() -> None:
             out = _expand(["CONFIG_ARCH_X86_64=y", "CONFIG_X86_BOOT_LIMINE=y", *extra], t, "lh.config")
             assert "CONFIG_KASLR_AVAILABLE=y" not in out and "CONFIG_KASLR_REQUIRE=y" not in out, extra
             assert "relocation-model" not in _isa(t / "lh.config", "--rustflags"), extra
+
+
+def test_x86_user_guards_default_to_require_on_the_strict_postures() -> None:
+    """SMEP is `require` everywhere; SMAP and UMIP are `require` on Hardened and Separation and `probe` on
+    General, and an explicit choice still wins on a strict posture (the boot refusal itself is a host test of
+    tests/host/x86-platform-tests `guard_tests` and the QEMU rows `x86_64: Hardened refuses without ...`)."""
+    import tempfile
+
+    def chosen(out: list[str], guard: str) -> str:
+        got = [m for m in ("NEVER", "PROBE", "REQUIRE") if f"CONFIG_X86_{guard}_{m}=y" in out]
+        assert len(got) == 1, (guard, got)
+        return got[0]
+
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        for posture, want in (("HARDENED", "REQUIRE"), ("SEPARATION_STATIC", "REQUIRE"), ("GENERAL", "PROBE")):
+            out = _expand(["CONFIG_ARCH_X86_64=y", f"CONFIG_SECURITY_{posture}=y"], t, "g.config")
+            assert chosen(out, "SMEP") == "REQUIRE", posture
+            assert [chosen(out, "SMAP"), chosen(out, "UMIP")] == [want, want], posture
+        out = _expand(["CONFIG_ARCH_X86_64=y", "CONFIG_SECURITY_HARDENED=y", "CONFIG_X86_SMAP_PROBE=y"], t, "o.config")
+        assert [chosen(out, "SMAP"), chosen(out, "UMIP")] == ["PROBE", "REQUIRE"]
 
 
 def test_page_size_reaches_the_build() -> None:
@@ -1473,28 +1508,31 @@ def test_industrial_preset_starts_with_the_physical_access_threat_model() -> Non
 
 
 def test_microkernel_implies_ring3_placement() -> None:
-    """DRVPLACE: STRUCTURE ring3-drivers implies DRV_RING3_DEFAULT, which every
-    driver placement choice follows, and changes nothing else; the imply can
-    be turned off and each placement set by hand."""
+    """The structure implies the same placements as selecting DRV_RING3_DEFAULT by hand."""
     import tempfile
 
     with tempfile.TemporaryDirectory() as td:
-        t = Path(td)
-        strip = lambda ls: [l for l in ls if "STRUCTURE_" not in l]
-        g = strip(_expand(["CONFIG_BOARD_IO=y"], t, "g.config"))
-        m = strip(_expand(["CONFIG_STRUCTURE_RING3_DRIVERS=y", "CONFIG_BOARD_IO=y"], t, "m.config"))
-        assert "CONFIG_DRV_RING3_DEFAULT=y" in m and "CONFIG_DRV_INA219_PLACEMENT_RING3=y" in m, m
-        assert "# CONFIG_DRV_RING3_DEFAULT is not set" in g, "Generic must not start in ring 3"
-        diff = [l for l in m if l not in g] + [l for l in g if l not in m]
-        assert sorted(diff) == sorted(["CONFIG_DRV_RING3_DEFAULT=y",
-                                       "# CONFIG_DRV_RING3_DEFAULT is not set"]), diff
-        off = _expand(["CONFIG_STRUCTURE_RING3_DRIVERS=y", "# CONFIG_DRV_RING3_DEFAULT is not set",
-                       "CONFIG_BOARD_IO=y"], t, "o.config")
-        assert "# CONFIG_DRV_RING3_DEFAULT is not set" in off, "the imply forced DRV_RING3_DEFAULT"
-        k = _expand(["CONFIG_STRUCTURE_RING3_DRIVERS=y", "CONFIG_BOARD_IO=y", "CONFIG_DRV_INA219_PLACEMENT_KERNEL=y"],
-                    t, "k.config")
-        assert "CONFIG_DRV_INA219_PLACEMENT_KERNEL=y" in k, "a hand-set placement lost to the domain"
-        assert "CONFIG_DRV_BUZZER_PLACEMENT_RING3=y" in m, "the buzzer did not follow DRV_RING3_DEFAULT"
+        for arch in ("RISCV64", "AARCH64", "X86_64"):
+            def expand(*settings: str) -> set[str]:
+                lines = _expand([f"CONFIG_ARCH_{arch}=y", "CONFIG_BOARD_IO=y", *settings], Path(td))
+                return {line for line in lines if "CONFIG_STRUCTURE_" not in line}
+
+            structure = "CONFIG_STRUCTURE_RING3_DRIVERS=y"
+            generic = expand()
+            ring3 = expand(structure)
+            assert "# CONFIG_DRV_RING3_DEFAULT is not set" in generic, arch
+            assert "CONFIG_DRV_RING3_DEFAULT=y" in ring3, arch
+            assert ring3 == expand("CONFIG_DRV_RING3_DEFAULT=y"), arch
+            assert generic == expand(structure, "# CONFIG_DRV_RING3_DEFAULT is not set"), arch
+
+            assert "CONFIG_DRV_USB_HID_PLACEMENT_KERNEL=y" in generic, arch
+            assert "CONFIG_DRV_USB_HID_PLACEMENT_RING3=y" in ring3, arch
+            rtc = "KERNEL" if arch == "X86_64" else "RING3"
+            assert f"CONFIG_DRV_RTC_PLACEMENT_{rtc}=y" in ring3, arch
+            assert "CONFIG_DRV_BUZZER_PLACEMENT_RING3=y" in ring3, arch
+            assert "CONFIG_DRV_INA219_PLACEMENT_RING3=y" in ring3, arch
+            override = "CONFIG_DRV_INA219_PLACEMENT_KERNEL=y"
+            assert override in expand(structure, override), arch
 
 
 def test_presets_set_the_axes_and_certifiable_forces_signing() -> None:
@@ -1824,6 +1862,7 @@ def _run_all_tests() -> int:
     """Run all test_* functions and report results."""
     tests = [
         test_a_module_has_every_kernel_defence,
+        test_kernel_lto_choice_reaches_cargo,
         test_kernel_features_parseable,
         test_no_phantom_features,
         test_all_emitted_features_are_valid,
@@ -1848,6 +1887,7 @@ def _run_all_tests() -> int:
         test_no_defconfig_enables_unimplemented_options,
         test_page_size_reaches_the_build,
         test_isa_level_and_require_reach_the_codegen,
+        test_ring3_images_drop_panic_locations_and_the_kernel_keeps_them,
         test_x86_64_level_and_require_reach_the_codegen,
         test_lx_server_skeleton_reaches_the_build,
         test_profile_defconfigs_generic_robot_variants_robot,
@@ -1911,6 +1951,57 @@ def test_a_module_has_every_kernel_defence() -> None:
         want = {"riscv64": 0, "aarch64": az_module.LANDING_PADS | az_module.RETURN_SIGNED,
                 "x86_64": az_module.LANDING_PADS | az_module.INDIRECT_THUNK}[isa]
         assert kernel == want, f"{isa}: kernel defences {kernel:#x}, az_ring0.rs HARDENING reads {want:#x}"
+
+
+def _expanded(defconfig: str, tmp: Path, extra: str = "") -> Path:
+    """A defconfig expanded the way `make` does (olddefconfig), with `extra` lines appended first."""
+    out = tmp / (defconfig.replace("+", "_") + extra.strip().replace("=", "_").replace("\n", "_") + ".config")
+    out.write_text((DEFCONFIGS_DIR / f"{defconfig}.config").read_text() + extra, encoding="utf-8")
+    r = subprocess.run([sys.executable, "-m", "olddefconfig"], cwd=REPO_ROOT, env={**os.environ, "KCONFIG_CONFIG": str(out)},
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[:300]
+    return out
+
+
+def test_kernel_lto_choice_reaches_cargo() -> None:
+    """Each KERNEL_LTO choice changes what cargo is told: the default per build type, cargo_lto.sh's
+    CARGO_PROFILE_RELEASE_LTO, and the profile cargo resolves for azos_kernel."""
+    import json
+    import tempfile
+    wrapper = TOOLS_DIR / "cargo_lto.sh"
+
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        fake = tmp / "fake_cargo.sh"
+        fake.write_text('#!/bin/sh\necho "lto=${CARGO_PROFILE_RELEASE_LTO-unset}"\n')
+        fake.chmod(0o755)
+        base = {k: v for k, v in os.environ.items() if k != "CARGO_PROFILE_RELEASE_LTO"}
+
+        def via(cfg: Path, args: list, **env) -> str:
+            e = {**base, "AZOS_REAL_CARGO": str(fake), "KCONFIG_CONFIG": str(cfg), **env}
+            return subprocess.run([str(wrapper), *args], env=e, capture_output=True, text=True).stdout.strip()
+
+        def lto(cfg: Path) -> str:
+            return via(cfg, ["build", "--release", "-p", "azos_kernel"]).removeprefix("lto=")
+
+        assert lto(_expanded("generic-sbc-riscv64-dev", tmp)) == "false", "a development .config defaults to LTO off"
+        assert lto(_expanded("generic-server-riscv64+board-generic", tmp)) == "thin", "a release .config defaults to thin"
+        cfgs = {mode: _expanded("generic-sbc-riscv64-dev", tmp, f"CONFIG_KERNEL_LTO_{sym}=y\n")
+                for mode, sym in (("false", "OFF"), ("thin", "THIN"), ("fat", "FAT"))}
+        for mode, cfg in cfgs.items():
+            assert lto(cfg) == mode, (mode, lto(cfg))
+        assert via(cfgs["thin"], ["build", "--release", "-p", "azos_libsys"]) == "lto=unset", "only the kernel build is touched"
+        assert via(cfgs["thin"], ["check", "-p", "azos_kernel"]) == "lto=unset", "only a build is touched"
+        assert via(cfgs["thin"], ["build", "-p", "azos_kernel"], CARGO_PROFILE_RELEASE_LTO="fat") == "lto=fat", "an explicit override wins"
+
+        for mode, cfg in cfgs.items():
+            r = subprocess.run([str(wrapper), "build", "--release", "-p", "azos_kernel", "--unit-graph", "-Z", "unstable-options",
+                                "--target", "riscv64imac-unknown-none-elf"],
+                               env={**base, "KCONFIG_CONFIG": str(cfg), "AZOS_REAL_CARGO": "cargo", "CARGO_NET_OFFLINE": "true"},
+                               cwd=REPO_ROOT, capture_output=True, text=True)
+            assert r.returncode == 0, r.stderr[:300]
+            units = [u for u in json.loads(r.stdout)["units"] if u["target"]["name"] == "kernel"]
+            assert units and all(u["profile"]["lto"] == mode for u in units), (mode, [u["profile"]["lto"] for u in units])
 
 
 if __name__ == "__main__":

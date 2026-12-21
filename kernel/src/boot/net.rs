@@ -59,12 +59,8 @@ pub(crate) fn install_firewall() {
         },
     });
 
-    let mut key = [0u8; 8];
-    if !azos_net::net_random_fill(&mut key) {
-        key = azos_time::now().to_le_bytes();
-    }
     let inbound = if azos_limits::FIREWALL_INBOUND_DROP { Verdict::Drop } else { Verdict::Accept };
-    let Some(n) = FIREWALL.load(inbound, rules, u64::from_le_bytes(key)) else {
+    let Some(n) = FIREWALL.load(inbound, rules) else {
         azos_records::kerr!("[FW] more rules than the table holds: no firewall installed");
         return;
     };

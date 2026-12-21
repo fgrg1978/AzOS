@@ -1,0 +1,182 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# userspace/services/sshd/Kconfig.sshd — SSH server
+
+# ---------------------------------------------------------------------------
+# SSH server (userspace/services/sshd)
+# ---------------------------------------------------------------------------
+config SSHD
+    bool "SSH server (SSHD.ELF): remote commands over SSH-2, public-key login only"
+    default n
+    help
+      Off in every profile, the development one included: a build that wants
+      the remote door says so with this symbol. It is not for the MCU kernel
+      (MICRO: no TCP stack) nor a certifiable build (no remote door in a
+      certified image), and its row (192 pages) does not fit the memory
+      admission of a 16 MiB embedded board.
+
+      A door needs a lock. With this option on, the topology that starts the
+      row must carry at least one `[login.NAME]` row: admission refuses the
+      combination (neverallow rule `ssh-row-needs-login`), so the built-in
+      topology, which enrols nobody, is refused and the node boots a signed
+      topology that enrols users. The server itself also leaves its port closed when it finds no
+      login.
+
+      The built-in topology carries a row for SSHD.ELF: a node can be reached with `ssh`. It
+      listens on SSHD_PORT on the native TCP stack (the ring-3 listening
+      socket: NODE_LISTEN and NODE_ACCEPT on a Cap<Socket>) and speaks SSH-2
+      with nothing downloaded: key exchange curve25519-sha256, host key
+      ssh-ed25519, cipher chacha20-poly1305@openssh.com, all from the in-tree
+      crypto crate. Strict key exchange is offered, and enforced for a client
+      that offers it; SSHD_REQUIRE_STRICT_KEX refuses one that does not.
+
+      There are no passwords and no keyboard-interactive login. A login is a
+      signature by an ssh-ed25519 key that the signed topology lists in a
+      `[login.NAME]` row (the kernel shows the rows to the server in its
+      `inspect.logins` view). With no row nobody can log in and the port stays
+      closed. The host key is a key of the kernel's keystore (the `keys`
+      interface, Documentation/security.md "Keystore"): named, bound to this
+      image and derived from the board seed, so the same image on the same board
+      has the same host key at every boot and nothing is stored on the volume or
+      in any image. The server never holds the secret: it asks the kernel for the
+      public key and has the kernel sign each key exchange. The row holds only
+      the right to open that key, read its public part and sign (READ and WRITE
+      on `keys`, limited to the generate, public and sign ops) and no `linkkey`
+      at all, so a compromised server can neither read the host key, nor the
+      board seed it derives from, nor import or wrap a key. A board with no seed
+      (no key sector) has a host key of one boot only. Its fingerprint is printed
+      on the console at every start.
+
+      A session is one channel: `ssh host command` runs one image of the
+      volume (an applet of TOOLBOX.ELF, or another image the row of SSHD.ELF
+      may start) with the channel as its stdin and stdout; `ssh host` gives a prompt that runs one command per
+      line, with the line editing, history, ^C and ^D of the terminal server.
+      Pipelines, redirections and variables stay with SH.ELF on the console.
+      Port forwarding, subsystems, agent and X11 forwarding are refused. Every
+      refused key exchange, login or session, and every login, is a line on the
+      console and in /fat/SSHAUTH.LOG. One connection is served at a time.
+
+      Cost: one task (SSHD_MEM_PAGES in the topology builder), two small files
+      at the root of the volume and two sockets while a client is connected.
+
+config SSHD_REQUIRE_STRICT_KEX
+    bool "SSH server: refuse a client that does not offer strict key exchange" if SSHD
+    depends on SSHD
+    default y if PRESET_GENERIC || PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER || PRESET_MICROVM
+    help
+      The one cipher the server speaks, chacha20-poly1305@openssh.com, is the
+      suite whose packet sequence numbers a man in the middle can shift in the
+      first key exchange of a client that does not offer
+      kex-strict-c-v00@openssh.com (a message dropped or inserted before the
+      new keys go unnoticed). A client that offers it is protected whichever
+      way this is set; it cannot be stripped from the client's offer, which
+      the exchange hash covers. With this option the server ends the
+      connection at the first KEXINIT of a client that does not offer it and
+      records the refusal (a `kex` refusal in /fat/SSHAUTH.LOG and on the
+      console); without it such a client is served. n lets an old client in
+      (OpenSSH before 9.6, most embedded clients).
+
+      On in every preset that builds the server (the presets that are on an
+      embedded hardware class do not): the clients of an operator who builds
+      a node are the operator's to update. A development image may turn it
+      off to talk to a client that cannot be updated.
+
+config SSHD_PROBE_WINDOW_MS
+    int "SSH server: window over which unsigned key queries are counted into one record (ms, 0: one record each)" if SSHD
+    depends on SSHD
+    range 0 3600000
+    default 10000 if PRESET_GENERIC || PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER || PRESET_MICROVM
+    default 0
+    help
+      A client may ask whether a key would be accepted before it signs with
+      it (a `publickey` request with no signature). For a key that is not
+      authorized the answer is a refusal that is not a failed login, and the
+      client can repeat it up to 24 times a connection, connection after
+      connection, for nothing. Written as one line each, about two hundred
+      of them fill /fat/SSHAUTH.LOG and its rotation and push every real
+      login out of both, writing flash each time. With a window the server
+      counts them and records the count once per window and once when the
+      connection ends, as it does the connections it refuses while it
+      serves one. 0 writes one line each.
+
+      On in the presets that build the server.
+
+config SSHD_LOG_RETRY
+    bool "SSH server: try the decision log again at the next connection after a failed write" if SSHD
+    depends on SSHD
+    default y if PRESET_GENERIC || PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER || PRESET_MICROVM
+    help
+      A failed append or rotation of /fat/SSHAUTH.LOG stops the log writing
+      (a record is never written over a log that a failed rotation did not
+      save). Without this option the log stays stopped for the life of the
+      server and every later refusal exists only on the console. With it the
+      next connection tries again, so a volume that was full or busy for a
+      moment costs the records of that moment and not the rest of the
+      server's life.
+
+      On in the presets that build the server.
+
+config SSHD_SEALED_REFUSALS
+    bool "SSH server: key exchange and session refusals go to the kernel's sealed log" if SSHD
+    depends on SSHD
+    default y if PRESET_GENERIC || PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER || PRESET_MICROVM
+    help
+      The logins the server decides are the kernel's own `login` records
+      (the keys interface's login_report) and so are in the sealed security
+      log. The refusals before a login (a key exchange the server does not
+      offer, a client that does not offer strict key exchange) and the
+      requests it refuses after one (forwarding, subsystems, agent) were only
+      on the console and in the volume's log, which a session of the server
+      could change. With this option they are `login` records too (the
+      method is not allowed on this transport) and name the login row of the
+      user who asked, if any.
+
+      On in the presets that build the server.
+
+config SSHD_USER_SESSION
+    bool "SSH server: a command runs as the user who logged in (a session of that user's Domain)" if SSHD
+    depends on SSHD
+    default y if PRESET_GENERIC || PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER || PRESET_MICROVM
+    help
+      Every key the signed topology lists logs in under a user name, but the
+      server's row is one principal: without this option a command started
+      by `guest` and one started by `admin` run in the server's own Domain
+      and cannot be told apart, and the kernel's sealed record of the login
+      is all there is of who it was. With it the server asks the kernel, once
+      for each command, to arm the one-shot grant for the user it let in and
+      starts the image with SPAWN_F_USER, as the console login does for the
+      shell: the command's Domain belongs to that user's root before it runs
+      one instruction. The kernel arms the grant only for the user of the
+      login this very task reported admitted and still has open, and the
+      grant lapses with LOGIN_GRANT_TTL_S. The command also has USER=name in
+      its environment, with or without this option.
+
+      On in the presets that build the server.
+
+config SSHD_COREUTIL_EXEC
+    bool "SSH server: a login may run COREUTIL.ELF (cp mv rm mkdir ...)" if SSHD
+    depends on SSHD
+    default n
+    help
+      The row of SSHD.ELF grants the right to start TOOLBOX.ELF (the read-only
+      applets: cat, ls, ps, wc ...). With this option it also grants the right
+      to start COREUTIL.ELF, whose own row holds the shell's write authority
+      over the whole volume: a session could then remove the server's log of
+      its refusals, the installer's index and snapshot-delete state and the
+      source it fetches from, or rewrite them. Every user whose key the signed
+      topology lists would hold that authority, whatever their account.
+
+      Off in every preset: a remote session reads, and files are changed from
+      the console. Turn it on by hand for a development node where the one
+      key listed is the developer's.
+
+config SSHD_PORT
+    int "TCP port the SSH server listens on" if SSHD
+    range 1 65535
+    default 22
+    help
+      22 is the port `ssh` dials by default. Another port (a node behind NAT
+      that forwards 22 elsewhere) is chosen here; the client names it with -p.
+      Without SSHD it is not offered but keeps its value: SSHD.ELF is built
+      into every volume (a configuration that does not start it still links
+      the constant), and the topology has no row for it.

@@ -171,3 +171,51 @@ fn the_emitter_writes_the_reader_version() {
     assert!(caps.contains(&exact("")), "{caps}");
     assert_eq!(parse_binding(caps.as_bytes()).map(|b| (b.format, b.minor)), Ok((CAPS_FORMAT_MAX, CAPS_FORMAT_MINOR)));
 }
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+const PK: &str = "0101010101010101010101010101010101010101010101010101010101010101";
+
+fn signed_peer_file(minor: u16, extra: &str) -> Result<Option<u64>, SignedRefusal> {
+    use crate::topo_rows::{dsig, key, DEV};
+    use azos_topology::signed::{load_signed, DeviceContext, SignedFiles};
+    use ed25519_dalek::Signer;
+    let caps = format!(
+        "format = {CAPS_FORMAT_MAX}\nformat_minor = {minor}\ndevice = \"{}\"\ncounter = 1\nsched_sha256 = \"{}\"\n[peer.fleet]\nnodes = [2]\nnoise_pk = [\"{PK}\"]\n{extra}",
+        hex(&DEV),
+        hex(&azos_crypto::sha256::sha256(SCHED.as_bytes())),
+    );
+    let sig = dsig(key().sign(caps.as_bytes()).to_bytes());
+    let files = SignedFiles { caps: caps.as_bytes(), caps_sig: &sig, sched: SCHED.as_bytes() };
+    let ctx = DeviceContext::bound(Some(DEV), 0);
+    let mut loaded = Box::new(Topology::empty());
+    let r = load_signed(&mut loaded, &files, key().verifying_key().as_bytes(), &ctx);
+    if r.is_ok() {
+        assert_eq!(loaded.find_peer(b"fleet").map(|p| p.noise_pks().len()), Some(1));
+    }
+    r
+}
+
+/// A signed file of an older minor that still carries `measurement` loads and the key is dropped; the same key in
+/// the reader's own minor is refused by name.
+#[test]
+fn older_minor_file_still_loads() {
+    let m = format!("measurement = \"{PK}\"\n");
+    for older in 0..CAPS_FORMAT_MINOR {
+        assert_eq!(signed_peer_file(older, &m), Ok(Some(1)), "minor {older}");
+    }
+    let unknown = Err(SignedRefusal::Parse(SignedFile::Caps, ParseError::UnknownField));
+    assert_eq!(signed_peer_file(CAPS_FORMAT_MINOR, &m), unknown);
+    assert_eq!(signed_peer_file(CAPS_FORMAT_MINOR + 1, &m), unknown, "a newer minor skips only opt_ keys");
+    let bad = Err(SignedRefusal::Parse(SignedFile::Caps, ParseError::BadValue));
+    assert_eq!(signed_peer_file(1, &format!("{m}{m}")), bad);
+    assert_eq!(signed_peer_file(1, "measurement = \"xyz\"\n"), bad);
+}
+
+#[test]
+fn peer_grammar_has_own_minor() {
+    assert!(CAPS_FORMAT_MINOR >= azos_topology::parser::LEGACY_PEER_MEASUREMENT_BELOW);
+    assert_eq!(azos_topology::parser::LEGACY_PEER_MEASUREMENT_BELOW, 2);
+}

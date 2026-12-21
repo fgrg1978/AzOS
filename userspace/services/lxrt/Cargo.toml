@@ -38,3 +38,6 @@ panic = "abort"
 # board volume neither carries nor lists it (tools/build/gen_userspace_kconfig.py).
 [package.metadata.azos]
 images = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }

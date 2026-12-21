@@ -11,6 +11,8 @@ description = "Host-side tests for the pure helpers in crates/core/libsys. The s
 # `pure.rs` re-exports the clock conversion from the ABI crate, so the file
 # pulled in below needs it too.
 [dependencies]
+azos_devif = { path = "../../../crates/core/devif" }
+azos_crng = { path = "../../../crates/core/crypto/crng" }
 azos_abi = { path = "../../../crates/core/abi" }
 azos_drvkit = { path = "../../../crates/drivers/kit", features = ["ring3"], optional = true }
 azos_rings = { path = "../../../crates/core/rings" }
@@ -35,6 +37,8 @@ canary-logd-resume-one-file = []
 # The typed spawn hands back the task id as the child's handle
 # (`crates/core/libsys/src/domain.rs`).
 spawned-task-is-tid-canary = []
+# A pending revoke is an error and leaves the stale handle (`crates/core/libsys/src/caps.rs`).
+revoke-pending-keeps-stale-canary = []
 # A completion's tag is its place in the CQ (`crates/core/libsys/src/ring.rs`).
 cqe-tag-mismatch-canary = []
 # An explicit DMA unmap leaves the drop armed (`crates/core/libsys/src/device.rs`).

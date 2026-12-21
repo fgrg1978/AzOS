@@ -209,7 +209,11 @@ fn a_malformed_audio_or_display_row_is_refused() {
     assert_eq!(t.audios()[0].dir.as_str(), "playback");
     // A second display is fine as long as only one is primary.
     let second = DISPLAY.replace("panel", "aux").replace("\"fb0\"", "\"fb1\"").replace("primary = true", "primary = false");
-    assert_eq!(ok(&format!("{DISPLAY}{second}")).displays().len(), 2);
+    if azos_topology::MAX_DISPLAYS >= 2 {
+        assert_eq!(ok(&format!("{DISPLAY}{second}")).displays().len(), 2);
+    } else {
+        assert_eq!(refused(&format!("{DISPLAY}{second}")), dup(RowKind::Display), "a full table");
+    }
 }
 
 #[test]
@@ -249,8 +253,9 @@ fn a_malformed_user_or_key_row_is_refused() {
     ]);
     // Component-wise: a shared string prefix is not nesting.
     let (t, r) = parse8(&two("/home/owner2", "/keys/owner2"));
-    assert_eq!(r, Ok(()));
-    assert_eq!(t.users().len(), 2);
+    let fits = azos_topology::MAX_USERS >= 2;
+    assert_eq!(r, if fits { Ok(()) } else { Err(dup(RowKind::User)) });
+    assert_eq!(t.users().len(), if fits { 2 } else { 1 });
     let ky = |a: &str, b: &str| KEY.replace(a, b);
     all_refused(&[
         (ky("purpose = \"link\"\n", ""), ParseError::MissingField),
@@ -559,9 +564,16 @@ fn a_guest_may_pass_devices_through_and_be_a_static_partition() {
     };
     assert_eq!(refused(&format!("{a}{}", other("b", 8, 1 << 30))), dup(RowKind::Guest), "CPU 3 twice");
     assert_eq!(refused(&format!("{a}{}", other("b", 1, (1 << 20) + (63 << 20)))), dup(RowKind::Guest), "memory overlaps");
-    assert_eq!(ok(&format!("{a}{}", other("b", 1, (1 << 20) + (64 << 20)))).guests().len(), 2, "adjacent is fine");
+    let adjacent = format!("{a}{}", other("b", 1, (1 << 20) + (64 << 20)));
     // A guest that is not static shares freely.
-    assert_eq!(ok(&format!("{a}[guest.dyn]\ncpus = 4\nmem_mib = 64\nenvelope = \"full\"\n")).guests().len(), 2);
+    let shared = format!("{a}[guest.dyn]\ncpus = 4\nmem_mib = 64\nenvelope = \"full\"\n");
+    for pair in [adjacent, shared] {
+        if azos_topology::MAX_GUESTS >= 2 {
+            assert_eq!(ok(&pair).guests().len(), 2, "{pair}");
+        } else {
+            assert_eq!(refused(&pair), dup(RowKind::Guest), "a full table");
+        }
+    }
 }
 
 #[test]
@@ -616,7 +628,7 @@ fn signed_pair(mutate: impl Fn(String) -> String) -> Result<Option<u64>, SignedR
     let sig = dsig(key().sign(caps_out.as_bytes()).to_bytes());
     let caps_in = mutate(caps_out.clone());
     let files = SignedFiles { caps: caps_in.as_bytes(), caps_sig: &sig, sched: sched_out.as_bytes() };
-    let ctx = DeviceContext { device_id: Some(DEV), floor: 0, bind_device: true, enforce_floor: true };
+    let ctx = DeviceContext::bound(Some(DEV), 0);
     let mut loaded = Box::new(Topology::empty());
     let r = load_signed(&mut loaded, &files, key().verifying_key().as_bytes(), &ctx);
     if r.is_ok() {

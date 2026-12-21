@@ -17,7 +17,9 @@ too:
   * abichild: the foreign-mode program, whose traps are reflected;
   * lxrt: the Linux `rt_sigreturn` trampolines, entered in foreign mode;
   * abitest: `raw_getpid` and `unknown_syscall`, the tests that the kernel
-    refuses a raw trap and answers a number with no entry.
+    refuses a raw trap and answers a number with no entry;
+  * captest: `raw_syscall3`, the test that a retired number with no vDSO
+    entry is refused.
 
 Comments and byte strings are not looked at.
 
@@ -38,10 +40,11 @@ SCAN = ("userspace", "crates/core/libsys", "crates/core/stdrt")
 SKIP_DIRS = {"target", "third_party", "vendor", ".git"}
 ALLOWED = {
     "crates/core/libsys/src/rv32.rs": 5,
-    "userspace/bench/vsbench/src/abi_linux.rs": 24,
+    "userspace/bench/vsbench/src/abi_linux.rs": 8,
     "userspace/tests/abichild/src/main.rs": 9,
     "userspace/services/lxrt/src/main.rs": 2,
-    "userspace/tests/abitest/src/main.rs": 3,
+    "userspace/tests/abitest/src/syscall_entry.rs": 3,
+    "userspace/tests/captest/src/main.rs": 3,
 }
 TRAP = r"(?:ecall|svc\s+#?0|syscall)"
 RS_TRAP = re.compile(r'(?<![bA-Za-z0-9_])"\s*' + TRAP + r'\s*(?:;[^"]*|\\n)?"')
@@ -110,6 +113,11 @@ def self_test():
             f.write("    li a7, 1\n    ecall\n")
         if not lint(t):
             print("self-test: a raw trap in a .S passed")
+            return 1
+        os.remove(s)
+        os.truncate(os.path.join(t, "userspace/bench/vsbench/src/abi_linux.rs"), 0)
+        if not lint(t):
+            print("self-test: a stale raw trap allowance passed")
             return 1
     print("vdso_entry_lint self-test: ok")
     return 0

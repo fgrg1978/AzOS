@@ -1,18 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-//! Stack switching for [`crate::sched`]'s cooperative tasks. One file per ISA.
-//!
-//! `switch(save, load, ctx)` pushes the callee-saved registers, stores the
-//! stack pointer in `*save`, loads `load` and pops. `ctx` is unread: passing
-//! the [`crate::Env`] pointer makes the compiler treat the environment as
-//! clobbered. `prepare` writes the frame a first switch pops: a trampoline
-//! that calls `entry(ctx, arg)`, which never returns.
-//!
-//! Only callee-saved registers are saved (caller-saved are already dead).
-//! Floating-point callee-saved registers are saved when `target_feature`
-//! says the build has them. The functions are naked, so the same source
-//! assembles as ELF and as Mach-O.
+//! Only callee-saved registers survive a switch, including FP registers enabled by `target_feature`.
+//! `ctx` is unread by assembly and makes the compiler treat the environment as clobbered.
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
@@ -37,13 +27,11 @@ pub(crate) type Entry = extern "C" fn(*mut u8, usize) -> !;
 /// Word at the low end of every task stack. A change means the task ran past it.
 pub(crate) const CANARY: u64 = 0x6c78_5354_4143_4b21;
 
-/// Stack alignment every ISA's ABI asks for at a call.
+/// Call-site stack alignment required by each supported ISA's ABI.
 pub(crate) const ALIGN: usize = 16;
 
 /// Prepare `[base, base + len)` so the first [`switch`] runs `entry(ctx, arg)`, and write [`CANARY`] at `base`.
-///
 /// # Safety
-///
 /// Writable and unused until the task exits, `base` 8-byte aligned, and `len` at least [`crate::sched::MIN_STACK`].
 pub(crate) unsafe fn prepare(base: usize, len: usize, entry: Entry, ctx: *mut u8, arg: usize) -> usize {
     // SAFETY: the caller hands over [base, base + len), 8-byte aligned.
@@ -53,10 +41,8 @@ pub(crate) unsafe fn prepare(base: usize, len: usize, entry: Entry, ctx: *mut u8
     }
 }
 
-/// Whether the canary at `base` is intact.
-///
+/// Check the canary for a task stack overrun.
 /// # Safety
-///
 /// `base` must be the base of a stack given to [`prepare`].
 pub(crate) unsafe fn canary_intact(base: usize) -> bool {
     // SAFETY: the caller passes a prepared stack's base.

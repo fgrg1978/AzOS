@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-//! Single-thread RCU. The gap between loop items is a quiescent state.
-//!
-//! [`quiescent`] runs callbacks queued before the pass, in order, when the
-//! read depth is zero. An unbalanced unlock, `synchronize_rcu` inside a
-//! read section, or a section left open across a pass is counted.
+//! Between loop items, zero read depth permits a FIFO pass over callbacks queued before that pass.
+//! Count unbalanced unlocks, grace-period requests inside read sections, and read sections spanning a pass.
 
 use core::fmt;
 
@@ -28,13 +25,13 @@ pub enum RcuError {
 /// Misuse counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RcuStats {
-    /// Unbalanced unlocks.
+    /// Counts `rcu_read_unlock` calls without a matching lock.
     pub unbalanced: u32,
-    /// Grace periods requested inside a read section.
+    /// Counts grace-period requests made while a read section is open.
     pub in_read_section: u32,
-    /// `call_rcu` refused for lack of space.
+    /// Counts callbacks refused because the FIFO was full.
     pub full: u32,
-    /// Callbacks run.
+    /// Counts callbacks run by grace periods.
     pub callbacks_run: u64,
 }
 
@@ -44,8 +41,7 @@ struct Cb<C> {
     seq: u64,
 }
 
-// Manual impls: a derive would demand `C: Copy`, but only the fn pointer
-// mentions `C`, and fn pointers are always `Copy`.
+// Only the fn pointer mentions `C`, so deriving `Copy` would add an unnecessary bound.
 impl<C> Clone for Cb<C> {
     fn clone(&self) -> Self {
         *self
@@ -96,7 +92,7 @@ impl<C, const N: usize> Rcu<C, N> {
         Ok(())
     }
 
-    /// Read-side nesting depth (`rcu_read_lock_held` is `depth() > 0`).
+    /// Linux's `rcu_read_lock_held` is true whenever this nesting depth is nonzero.
     pub fn depth(&self) -> u32 {
         self.depth
     }
@@ -118,7 +114,7 @@ impl<C, const N: usize> Rcu<C, N> {
         self.len
     }
 
-    /// Counters.
+    /// Misuse and run counters.
     pub fn stats(&self) -> RcuStats {
         self.stats
     }
@@ -149,7 +145,7 @@ impl<C, const N: usize> Rcu<C, N> {
     }
 }
 
-/// One grace period. A callback that leaves a read section open stops the rest.
+/// Run one grace period; a callback leaving a read section open stops the rest.
 fn grace_period<C, const N: usize>(
     ctx: &mut C,
     get: fn(&mut C) -> &mut Rcu<C, N>,

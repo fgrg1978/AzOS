@@ -324,3 +324,44 @@ fn the_queue_goes_back_to_the_stack_on_detach_exit_and_a_lost_region() {
     assert!(!azos_net::nic_queue::taken(2), "a lost receive ring ends the attachment");
     let _ = c.tx;
 }
+
+/// **Discriminates.** A real-time task's attach, kick and detach of a NIC
+/// queue go through, as a task that is not real-time's do; the attach takes the
+/// queue, the kick sends the frame, and none of them leaves a record.
+/// Canary: `rt-socket-open-canary` refuses a real-time task's attach and kick
+/// with `RtProxy`.
+///
+/// **Mutations.** Refuse in `nicq_op` (`rt-socket-open-canary`): the attach row
+/// goes red. Test `QUEUE_NICQ_ATTACH` only: the kick row goes red. Record at
+/// the attach or the kick: the record counts go red.
+#[test]
+fn rt_nic_queue_open() {
+    struct Realtime(u32);
+    impl Drop for Realtime {
+        fn drop(&mut self) {
+            azos_sched::shim_set_realtime(self.0, false);
+            azos_sched::shim_set_guarantee(self.0, false);
+            crate::handlers::__cap_deny_limiter_clear_for_tests();
+        }
+    }
+    let records = |tid: u32| {
+        let mut n = 0;
+        azos_decision::for_each(|r| {
+            n += usize::from(r.rule == azos_decision::Rule::CapDenial as u8 && r.subject == tid && r.n[1] == crate::rt_socket::DENIAL_REALTIME_SOCKET_WAIT);
+        });
+        n
+    };
+    let s = scene();
+    crate::handlers::__cap_deny_limiter_clear_for_tests();
+    let _rt = Realtime(s.tid);
+    azos_sched::shim_set_realtime(s.tid, true);
+    azos_sched::shim_set_guarantee(s.tid, true);
+    let before = records(s.tid);
+    let a = attach(&s);
+    assert!(azos_net::nic_queue::taken(2), "a real-time attach took the queue");
+    BytesProducer::new(view(a.tx.1, PAGES)).push(0, &tx_item(0, &frame(MAC_B, 64, 1)));
+    assert_eq!(invoke(a.q, QUEUE_NICQ_KICK, 0, 0).0, 1, "a real-time kick sent the frame");
+    assert_eq!(azos_net::shim_take_nicq_sent().len(), 1);
+    assert_eq!(invoke(a.q, QUEUE_NICQ_DETACH, 0, 0).0, 0);
+    assert_eq!(records(s.tid), before, "no wait, no record");
+}

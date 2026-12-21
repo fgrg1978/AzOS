@@ -1,24 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Load an ELF and create the child parked until [`spawn_release`]. Capabilities are minted between the two calls: this crate cannot mint them (`azos_ipc` depends on `azos_sched`).
-//! The child loops in [`fork_child_entry`] until the hand-off is published, so it runs no user instruction while its table is filled.
-//! The filter goes in under `POOL_LOCK`, before the enqueue publishes the slot.
+//! Load an ELF and hold its child off the run queues while the caller prepares it.
 
 use crate::filter::{SyscallFilter, TaskInit};
-use crate::process::{fork_child_entry, load_elf};
+use crate::process::load_elf;
+use crate::process::start_seed::{write_start_seed, START_SEED_VA};
+use crate::scheduler::held::HeldChild;
 use azos_mm::vmm;
 
-/// Dropped without [`spawn_release`], the child stays parked in [`fork_child_entry`].
-#[must_use = "the child stays parked until `spawn_release` publishes its hand-off"]
+/// The creator's one-shot authority to start this image. Dropping it cancels the spawn.
+#[must_use = "release the prepared child to start it"]
 pub struct SpawnPrepared {
-    idx: usize,
-    tid: u32,
+    held: HeldChild,
     entry: u64,
     user_sp: u64,
     satp: u64,
     user_pt: usize,
     /// Handed over in `a1` (`x1`). 0 means none.
     startup: u64,
+    seed_word: u64,
     aux: azos_image::ImageAux,
     /// Kept with the image's frames for the next spawn of the same bytes.
     brk: u64,
@@ -30,8 +30,13 @@ pub struct SpawnPrepared {
 }
 
 impl SpawnPrepared {
+    #[cfg(feature = "ktest")]
+    pub fn ktest_start_args(&self) -> (u64, u64, u64) {
+        (self.user_sp, self.startup, self.seed_word)
+    }
+
     pub fn tid(&self) -> u32 {
-        self.tid
+        self.held.tid()
     }
 
     /// `false` when the block does not fit `max` or the stack pages are not mapped yet (a demand-paged stack under `mem-locked-canary`).
@@ -46,8 +51,8 @@ impl SpawnPrepared {
             return false;
         }
         let mut buf = [0u8; MAX];
-        let base = (crate::process::USER_STACK_TOP as u64 - 16 - max as u64) & !15;
-        let Some(n) = fill(base, &mut buf[..max]) else { return false };
+        let base = (START_SEED_VA as u64 - max as u64) & !15;
+        let Some(n) = fill(base, &mut buf[..max]).filter(|&n| n <= max) else { return false };
         let mut done = 0usize;
         while done < n {
             let va = base as usize + done;
@@ -117,7 +122,7 @@ impl SpawnPrepared {
 
 /// No task runs on `user_pt` yet. `None` when it does not fit or the pages are not mapped.
 #[cfg(feature = "personality-linux")]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per input of the Linux stack layout")]
 pub fn write_linux_stack_into(
     user_pt: usize,
     aux: &azos_image::ImageAux,
@@ -154,9 +159,8 @@ pub fn write_linux_stack_into(
 }
 
 /// Stop the child before it runs a user instruction. The exit path releases what it was given.
-pub fn spawn_abort(child: SpawnPrepared) -> bool {
-    crate::scheduler::task_stop(child.tid, true, azos_abi::ushell::StopReason::RESOURCE);
-    spawn_release(child)
+pub fn spawn_abort(mut child: SpawnPrepared) -> bool {
+    child.held.cancel()
 }
 
 pub enum ElfImage<'a> {
@@ -171,7 +175,7 @@ pub use azos_mm::image_frames::KeptImage;
 
 pub(crate) fn kept_aux(kept: &KeptImage) -> azos_image::ImageAux {
     let a = kept.aux;
-    azos_image::ImageAux { phdr: a[0], phent: a[1], phnum: a[2], entry: a[3], pagesz: a[4] }
+    azos_image::ImageAux { phdr: a[0], phent: a[1], phnum: a[2], entry: a[3], pagesz: a[4], sysinfo_ehdr: 0 }
 }
 
 /// Before anything writes into the child: the pages are still what the loader made of the verified bytes.
@@ -210,6 +214,7 @@ impl From<crate::process::LoadError> for SpawnError {
 }
 
 /// `sched` is `(priority, class_raw)`. `None` is the scheduler default.
+/// `affinity` is the initial pin, or -1. Admission may set the final pin before release.
 /// The ASID `load_elf` took is not returned: `alloc_asid` is a counter with no release.
 pub fn spawn_prepare(
     elf: ElfImage<'_>,
@@ -219,6 +224,7 @@ pub fn spawn_prepare(
     mem: crate::process::MemSpec,
     personality: azos_abi::personality::PersonalityId,
     hosted: bool,
+    affinity: i8,
 ) -> Result<SpawnPrepared, SpawnError> {
     let linux = personality == azos_abi::personality::PersonalityId::LINUX;
     // Refused on an ISA whose Linux ABI the in-kernel table cannot translate, unless the ring-3 runtime hosts it.
@@ -268,6 +274,14 @@ pub fn spawn_prepare(
         ),
     };
     let user_pt = ctx.user_pt as usize;
+    let seed_word = if linux {
+        0
+    } else if let Some(word) = write_start_seed(user_pt) {
+        word
+    } else {
+        vmm::destroy_user_pagetable(user_pt);
+        return Err(SpawnError::NoMemory);
+    };
     // Mapped after the image. Its frames count against the row's budget with the image's.
     #[cfg(feature = "personality-runtime")]
     let rt_entry = if hosted {
@@ -297,6 +311,12 @@ pub fn spawn_prepare(
         return Err(SpawnError::NoMemory);
     };
     ctx.frames = ctx.frames.saturating_add(crate::process::map_vdso(space));
+    let mut aux = aux;
+    if linux {
+        let (with, built) = crate::linux_vdso::with_vdso(user_pt, &aux);
+        aux = with;
+        ctx.frames = ctx.frames.saturating_add(built);
+    }
     // Refused before any task exists for it.
     if mem.limit != 0 && ctx.frames > mem.limit {
         azos_records::kwarn!(
@@ -327,8 +347,6 @@ pub fn spawn_prepare(
     let init = TaskInit {
         syscall_filter: Some(filter),
         class_raw,
-        // Set with the slot, under the exit-notice admission.
-        parent: crate::current_task_tid(),
         abi: if !linux {
             crate::task::ABI_NATIVE
         } else if rt_entry.is_some() {
@@ -339,25 +357,15 @@ pub fn spawn_prepare(
         ..TaskInit::default()
     };
     // `task_create` panics on a full pool, and `SYS_SPAWN_EX` is reachable from ring 3 in a loop.
-    let idx = match crate::try_task_create_init(
-        name, fork_child_entry, 0, priority, -1, init,
-    ) {
-        Some(idx) => idx,
+    let held = match HeldChild::create(name, priority, affinity, init) {
+        Some(held) => held,
         None => {
             azos_mm::aspace::destroy(space);
             crate::scheduler::row_release(mem.row);
             return Err(SpawnError::NoTask);
         }
     };
-    // `fork_child_entry` does not return before a hand-off, and none is published yet.
-    let tid = match crate::tid_for_idx(idx) {
-        Some(tid) => tid,
-        None => {
-            azos_mm::aspace::destroy(space);
-            crate::scheduler::row_release(mem.row);
-            return Err(SpawnError::NoTask);
-        }
-    };
+    let idx = held.slot();
 
     // Published on the slot from here: the child's exit owns the teardown.
     crate::scheduler::set_task_user_info(idx, ctx.satp, Some(space), ctx.brk, 0);
@@ -369,13 +377,13 @@ pub fn spawn_prepare(
     crate::scheduler::set_task_mem_row(idx, mem.row);
 
     Ok(SpawnPrepared {
-        idx,
-        tid,
+        held,
         entry: ctx.entry,
         user_sp: ctx.user_sp,
         satp: ctx.satp,
         user_pt,
         startup: 0,
+        seed_word,
         aux,
         brk: ctx.brk,
         stack: ctx.stack,
@@ -387,11 +395,9 @@ pub fn spawn_prepare(
 
 /// `a0` is zeroed by the hand-off. `false` when the slot no longer belongs to the child.
 /// The page table stays: it was published on the slot, and the exit or the reuse reclaim frees it.
-pub fn spawn_release(child: SpawnPrepared) -> bool {
+pub fn spawn_release(mut child: SpawnPrepared) -> bool {
     // No parent state to replay. Only the entry, the stack pointer, and the start argument.
     let mut regs = crate::task::UserRegs::default();
-    azos_arch::ArchPlatform::fork_regs_spawn_start(&azos_arch::ARCH, &mut regs, child.user_sp, child.startup);
-    crate::scheduler::set_task_fork_ctx(
-        child.idx, child.tid, child.rt_entry.unwrap_or(child.entry), child.user_sp, child.satp, &regs,
-    )
+    azos_arch::ArchPlatform::fork_regs_spawn_start(&azos_arch::ARCH, &mut regs, child.user_sp, child.startup, child.seed_word);
+    child.held.release(child.rt_entry.unwrap_or(child.entry), child.user_sp, child.satp, &regs)
 }

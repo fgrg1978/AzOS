@@ -3,13 +3,12 @@
 //! SBI suspend resumes at a physical address with `satp` = 0. Without a resume address the hart does not come back.
 //! S3's `SLP_TYP` is in the DSDT. There is no AML here, so the answer stays unavailable.
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host tests exercise suspend policy without invoking SBI")]
 #[path = "../../../../arch/riscv/src/firmware.rs"]
 mod rv_firmware;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host tests read suspend tables from in-memory ACPI fixtures")]
 #[path = "../../../../arch/x86_64/src/firmware/acpi.rs"]
 mod acpi;
-#[allow(dead_code)]
 #[path = "../../../../arch/x86_64/src/firmware/suspend.rs"]
 mod x86_s3;
 

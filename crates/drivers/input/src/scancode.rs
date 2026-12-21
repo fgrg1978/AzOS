@@ -1,43 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! PS/2 keyboard scancode set 2 to evdev key events.
-//!
-//! Pure (core only), host-tested. The controller is configured with
-//! translation off (`i8042`), so the keyboard's own set 2 arrives byte for
-//! byte:
-//!
-//! * a key's make code is one byte (`0x1C` for A), or `0xE0` and one byte for
-//!   the extended keys (right Ctrl, arrows, keypad Enter, ...);
-//! * its break code is the make code behind `0xF0` (`0xF0 0x1C`,
-//!   `0xE0 0xF0 0x14`);
-//! * held, the keyboard repeats the make code with no break between, which
-//!   becomes value 2 so [`super::keymap::Keymap`] treats it as a repeat (a
-//!   repeated Caps Lock does not toggle twice);
-//! * Print Screen wraps its make in fake shifts (`E0 12 E0 7C`, and
-//!   `E0 F0 7C E0 F0 12` for the break): `E0 12` has no entry in the extended
-//!   table, so the fake shift gives no key;
-//! * Pause is the eight bytes `E1 14 77 E1 F0 14 F0 77` with no break: it is
-//!   swallowed whole, no event;
-//! * replies of the keyboard itself (`0xFA` ack, `0xFE` resend, `0xAA`
-//!   self-test passed, `0x00`/`0xFF` error) are no key.
-//!
-//! The output is `(code, value)` with the Linux evdev `KEY_*` codes the
-//! keymap and every other input driver speak: value 1 press, 0 release, 2
-//! repeat.
+//! PS/2 scancode set 2, as evdev `(code, value)`: 1 press, 0 release, 2 repeat.
+//! `0xE0` marks an extended key and `0xF0` its break. A second make without a break is a
+//! repeat (value 2). Print Screen's fake shift and the Pause sequence give no event.
+//! Replies `0xFA`, `0xFE`, `0xAA`, `0x00`, and `0xFF` are not keys.
 
-/// Extended-key prefix.
 const PREFIX_EXT: u8 = 0xE0;
-/// Break prefix.
 const PREFIX_BREAK: u8 = 0xF0;
-/// Pause's prefix; 7 more bytes follow.
+/// Pause prefix. Seven more bytes follow and are discarded.
 const PREFIX_PAUSE: u8 = 0xE1;
 const PAUSE_REST: u8 = 7;
-/// F7's make code, the only one above 0x7F.
+/// F7's make code. The only make above `0x7F`.
 const F7_MAKE: u8 = 0x83;
 
 pub const KEY_PRINT: u16 = 99;
 
-/// Set-2 make code to evdev code (0 = none), no prefix.
+/// Set-2 make code to an evdev code, with no prefix. Zero means no key.
 const MAIN: [u16; 0x84] = {
     let pairs: &[(usize, u16)] = &[
         (0x01, 67), (0x03, 63), (0x04, 61), (0x05, 59), (0x06, 60), (0x07, 88),
@@ -65,7 +43,7 @@ const MAIN: [u16; 0x84] = {
     t
 };
 
-/// Set-2 make code behind `0xE0` to evdev code (0 = none).
+/// Set-2 make code after `0xE0`, as an evdev code. Zero means no key.
 const EXT: [u16; 0x7E] = {
     let pairs: &[(usize, u16)] = &[
         (0x11, 100), (0x14, 97), (0x1F, 125), (0x27, 126), (0x2F, 127), (0x4A, 98),
@@ -88,15 +66,14 @@ fn lookup(ext: bool, code: u8) -> u16 {
     table.get(c).copied().unwrap_or(0)
 }
 
-/// Decoder state of one keyboard.
 #[derive(Clone, Copy, Debug)]
 pub struct Decoder {
     ext: bool,
     brk: bool,
-    /// Bytes of a Pause sequence still to swallow.
+    /// Bytes of a Pause sequence still to discard.
     skip: u8,
-    /// Keys held, by (extended, make code): the difference between a press
-    /// and an autorepeat. Bit 127 stands for F7 (0x83); 0x7F is no make code.
+    /// Keys held, by (extended, make code), so a second make is an autorepeat.
+    /// Bit 127 stands for F7 (`0x83`). `0x7F` is not a make code, so that bit is free.
     down: [u128; 2],
 }
 
@@ -105,9 +82,9 @@ impl Decoder {
         Decoder { ext: false, brk: false, skip: 0, down: [0; 2] }
     }
 
-    /// One byte from the keyboard: the key event it completes, if any. A
-    /// byte that is no key (a reply, noise) clears a pending prefix, so a
-    /// lost byte costs one key, not the stream.
+    /// One byte from the keyboard: the key event it completes, if any.
+    /// A byte that is not a key (a reply, or noise) clears a pending prefix,
+    /// so one lost byte costs one key, not the rest of the stream.
     pub fn feed(&mut self, b: u8) -> Option<(u16, u32)> {
         if self.skip != 0 {
             self.skip -= 1;

@@ -1,26 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host stand-in for `azos_mm`, reduced to `pmm::alloc_page`.
-//!
-//! **It returns memory the process actually owns.** `virtq_init` writes the
-//! descriptor, avail and used rings into the pages it gets back, so a stub
-//! handing out a plausible-looking physical address would segfault the suite —
-//! the same trap `mm-tests` hit when it passed a made-up `0x8000_0000`.
-//!
-//! Pages are leaked deliberately: the queue keeps raw pointers into them for
-//! the lifetime of the test binary.
+//! Host stand-in for `azos_mm`: real pages, leaked because callers keep raw pointers.
 
-/// Mirror of `azos_mm::addr` for host tests.
-///
-/// The real crate's offset is zero everywhere except an aarch64 KERNEL
-/// build, and this shim only ever builds for the host, so identity is the
-/// faithful stand-in — not a simplification.
+/// Host `azos_mm::addr`. Identity, because the only non-zero offset is an aarch64 KERNEL build.
 pub mod addr {
-    /// A physical address, as the real `azos_mm::addr::PhysAddr`.
     pub struct PhysAddr(pub usize);
 
-    /// Identity, except for a page `pmm::use_low_phys` handed out: that one
-    /// has a made-up address below 4 GiB, and this finds the memory behind it.
+    /// Identity, except a `use_low_phys` page: a made-up address below 4 GiB, mapped back to its memory.
     #[inline]
     pub fn phys_to_virt(pa: usize) -> usize { crate::pmm::low_phys_to_virt(pa).unwrap_or(pa) }
     #[inline]
@@ -29,58 +15,70 @@ pub mod addr {
 
 pub mod pmm {
     pub use crate::addr::PhysAddr;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::sync::Mutex;
 
     thread_local! {
-        /// Pages from `alloc_page` on this thread get addresses below 4 GiB.
         static LOW: Cell<bool> = const { Cell::new(false) };
     }
 
-    /// The made-up physical range of the low pages and the memory behind it.
+    const PAGE: usize = 4096;
     const LOW_BASE: usize = 0x4000_0000;
     static LOW_PAGES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
-    /// From now on, on this thread, `alloc_page` returns pages a 32-bit
-    /// device can name: a 64-bit host's heap lies above 4 GiB, so the real
-    /// pointer cannot be the "physical" address of a page an ADMA2 descriptor
-    /// must hold. The address is made up; `addr::phys_to_virt` translates it.
+    /// On this thread, the allocator returns addresses a 32-bit device can hold.
+    /// The host heap sits above 4 GiB, so the address is made up and `phys_to_virt` translates it.
     pub fn use_low_phys(on: bool) {
         LOW.with(|l| l.set(on));
     }
 
-    /// The memory behind a made-up low address, if it is one.
+    /// Memory behind a made-up low address, if `pa` is one.
     pub fn low_phys_to_virt(pa: usize) -> Option<usize> {
         if pa < LOW_BASE {
             return None;
         }
         let pages = LOW_PAGES.lock().unwrap();
-        let i = (pa - LOW_BASE) / 4096;
-        pages.get(i).map(|v| v + (pa - LOW_BASE) % 4096)
+        let i = (pa - LOW_BASE) / PAGE;
+        pages.get(i).map(|v| v + (pa - LOW_BASE) % PAGE)
     }
 
     thread_local! {
-        /// Pages `free_page` was given on this thread, in order.
-        static FREED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+        static FREED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+        static RUNS: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+        static ASKED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     }
 
-    /// Give a page back (the real allocator's `free_page`): the host leaks,
-    /// and records what was given back (`freed_pages`).
+    /// Records the page and leaks it. The host has no real free.
     pub fn free_page(pa: PhysAddr) -> Result<(), ()> {
         FREED.with(|f| f.borrow_mut().push(pa.0));
         Ok(())
     }
 
-    /// The pages given back on this thread so far.
+    /// Records the run, and each of its 4 KiB pages in `freed_pages`.
+    pub fn try_free_run(pa: PhysAddr, n: usize) -> Result<(), ()> {
+        if n == 0 {
+            return Err(());
+        }
+        RUNS.with(|r| r.borrow_mut().push((pa.0, n)));
+        FREED.with(|f| f.borrow_mut().extend((0..n).map(|i| pa.0 + i * PAGE)));
+        Ok(())
+    }
+
     pub fn freed_pages() -> Vec<usize> {
         FREED.with(|f| f.borrow().clone())
     }
 
-    /// Carve `n` consecutive pages from one large leaked slab, under one lock.
-    /// Real memory, page-aligned, zeroed (the slab is `vec![0u8; ..]` and
-    /// never reused).
+    pub fn freed_runs() -> Vec<(usize, usize)> {
+        RUNS.with(|r| r.borrow().clone())
+    }
+
+    /// The frame count of each allocation asked on this thread, refused ones included.
+    pub fn asked_frames() -> Vec<usize> {
+        ASKED.with(|a| a.borrow().clone())
+    }
+
+    /// `n` consecutive pages from one leaked slab, under one lock. The slab is never reused.
     fn carve(n: usize) -> Result<PhysAddr, ()> {
-        const PAGE: usize = 4096;
         const SLAB_PAGES: usize = 64;
         static SLAB: Mutex<(usize, usize)> = Mutex::new((0, 0));
         if n == 0 || n > SLAB_PAGES {
@@ -97,23 +95,21 @@ pub mod pmm {
         Ok(PhysAddr(addr))
     }
 
-    /// Hand out a real, page-aligned, zeroed 4 KiB page.
     pub fn alloc_page() -> Result<PhysAddr, ()> {
-        let real = carve(1)?;
+        alloc_contiguous(1)
+    }
+
+    /// `n` physically contiguous pages. Consecutive `alloc_page` calls are not contiguous.
+    /// A low run is `n` consecutive made-up pages over one real run.
+    pub fn alloc_contiguous(n: usize) -> Result<PhysAddr, ()> {
+        ASKED.with(|a| a.borrow_mut().push(n));
+        let real = carve(n)?;
         if !LOW.with(|l| l.get()) {
             return Ok(real);
         }
         let mut pages = LOW_PAGES.lock().unwrap();
-        pages.push(real.0);
-        Ok(PhysAddr(LOW_BASE + (pages.len() - 1) * 4096))
-    }
-
-    /// Hand out `n` physically contiguous, zeroed pages: the legacy
-    /// `virtq_init` path. The real `pmm::alloc_contiguous` guarantees
-    /// contiguity with a run search; consecutive `alloc_page` calls do not
-    /// (see `tests/host/mm-tests`, `consecutive_alloc_page_calls_are_not_
-    /// physically_contiguous`), so the shim no longer pretends they do.
-    pub fn alloc_contiguous(n: usize) -> Result<PhysAddr, ()> {
-        carve(n)
+        let first = pages.len();
+        pages.extend((0..n).map(|i| real.0 + i * PAGE));
+        Ok(PhysAddr(LOW_BASE + first * PAGE))
     }
 }

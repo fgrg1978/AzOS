@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# crates/drivers/pci/Kconfig.pci — PCI bus
+
+# ---------------------------------------------------------------------------
+# Optional drivers and buses (each maps to a kernel cargo feature)
+# ---------------------------------------------------------------------------
+
+config DRV_PCI
+    # cargo-feature: pci
+    bool "PCI bus: ECAM enumeration, MSI-X, virtio-pci transport"
+    default n
+    depends on BOARD_QEMU || SOC_STARFIVE || BOARD_RPI5
+    help
+      Kernel feature `pci` (crates/drivers/pci; virtio-pci modern transport
+      for virtio-net). QEMU, and the boards whose PCIe controller PCI_SOC_HOST
+      brings up. riscv64 and aarch64 `virt`: ECAM from the DTB. x86_64: ECAM from the ACPI MCFG (q35), else
+      X86_PCI_ECAM_BASE (QEMU microvm `pcie=on`: no MCFG and no ports),
+      else the legacy 0xCF8/0xCFC port pair; MSI
+      and MSI-X go straight to the local APIC on a vector from the
+      MSI block above the IOAPIC lines (X86_MSI_VECTORS). Built and
+      booted by the gate's PCI rows. n: the PCI code is not compiled.
+
+config PCI_ACS_OVERRIDE
+    bool "Take every PCIe port and multi-function device as isolating (ACS override)" if SECURITY_GENERAL
+    default n
+    depends on DRV_PCI
+    help
+      n: the boot groups the PCI functions whose DMA can reach each other
+      without the IOMMU seeing it (azos_pci::isolation_groups): the
+      functions of one device without Access Control Services (ACS),
+      everything below a switch or root port that does not redirect
+      peer-to-peer requests upstream, and everything behind a bridge to
+      conventional PCI, whose requests carry the bridge's requester id. The
+      boot turns on the ACS controls each port has. A function that shares
+      its group is never confinable for a ring-3 driver (`[PCI] <bdf>
+      shares isolation group <bdf>`).
+      y: ports and multi-function devices are taken at their word, as
+      Linux's pcie_acs_override does; a bridge to conventional PCI still
+      groups what is behind it. Their devices can then reach each other
+      behind the IOMMU's back. Only the General posture offers it.
+
+config PCI_MAX_FUNCTIONS
+    int "Most PCI functions the boot enumeration keeps"
+    range 8 256
+    default 64 if ARCH_X86_64
+    default 32
+    help
+      The capacity of the table the boot enumeration fills
+      (azos_pci::enumerate_tree, kernel/src/main.rs): every function on
+      bus 0 and behind the bridges, in bus order. A function past it is
+      counted and said ("[PCI] dropped N function(s)") and no driver sees
+      it. QEMU's machines need single digits; a PC is denser (a desktop
+      chipset's root ports, bridges and multi-function devices reach
+      40-60), hence x86_64's 64.
+
+      Cost: boot stack per function while the boot enumerates; nothing after.
+      Not under DRV_PCI: `make qemu-pci` and the gate's ad-hoc PCI kernels
+      build the cargo feature `pci` on a config without it, and the
+      enumeration reads this constant.
+
+config PCI_SOC_HOST
+    # cargo-feature: pci-soc-host
+    bool "SoC PCIe host controllers: JH7110 (PLDA) and BCM2712 (brcmstb)"
+    depends on DRV_PCI && SOC_FRAMEWORKS && (SOC_STARFIVE || BOARD_RPI5)
+    default y
+    help
+      Emits the kernel cargo feature `pci-soc-host`. The PCIe controllers of
+      the VisionFive 2 and the Raspberry Pi 5 are not brought up by their
+      firmware: before the enumeration the kernel finds the bridge node by its
+      `compatible` (`starfive,jh7110-pcie`, `brcm,bcm2712-pcie`), takes the
+      clocks, resets and pin state it names from the SoC frameworks
+      (SOC_FRAMEWORKS), holds the endpoint in reset, programs the windows from
+      the node's `ranges` and `dma-ranges`, releases PERST# and waits for the
+      link (crates/drivers/pci/src/host, kernel/src/boot/pci.rs). The VF2's
+      PERST# is a GPIO of the SYS pad controller (`perst-gpios`). A link that
+      stays down is a boot line and no enumeration. The JH7110's PCIe clocks
+      and PHY are not modelled by the frameworks and are left as the
+      firmware set them. n: the bridge is not brought up and enumeration
+      finds nothing.

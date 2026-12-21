@@ -1,47 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! ktest `copyout_refused_in_kernel_context`: a task with no user page table
-//! (this one, a kernel task) that names a user-range address to a copy helper
-//! is refused, and nothing is stored through it.
-//!
-//! The crash it pins: `[PAGE FAULT] CPU 3 - Store/AMO page fault at 0x14fb8`
-//! in task `thread`, `sepc` in `compiler_builtins`' word copy, `ra` in
-//! `copy_to_user`, then `[FATAL] Kernel page fault` (riscv64 `-smp 4`, the
-//! GPIODRV autorun volume, host load 17-25). A task whose `current_user_pt()` read 0 took the helper's
-//! kernel-context branch, which memcpy'd straight to the user VA the syscall
-//! carried (`sys_ipc_accept_v2`'s `write_desc` into the endpoint thread's
-//! stack, in gpio_drv's image). Two changes close it:
-//!
-//! - `current_user_pt()` reads the hart id and that hart's slot with
-//!   interrupts masked (`scheduler/budget.rs`). The pair was open to a tick
-//!   that moved the task between the two steps, so a ring-3 task could read a
-//!   kernel task's `0`. The race itself needs a migration at one instruction
-//!   and cannot be forced from a ktest; the test pins the part it can see,
-//!   that the call leaves the interrupt state as it found it (enabled stays
-//!   enabled, masked stays masked: it nests), and the `cpuid-probe` gate rows
-//!   (`cpuid matches hardware`, `aarch64 cpuid matches hw`) count any call
-//!   that ended on another hart (`foreign=0` on every line).
-//! - A kernel-context copy to a user-range VA is a refusal
-//!   (`azos_sched::process::KERNEL_CTX_FLOOR`), so a kernel task holding a
-//!   user pointer reads as an Fault and a `[COPYOUT]` line naming the task
-//!   instead of a dead machine.
-//!
-//! It checks, from a kernel task: kernel buffers still copy (the `kcall`
-//! transport depends on it); a user-range VA, and a range that starts below
-//! the user ceiling and crosses it, are refused by all five helpers with
-//! nothing written, and the refusals are counted. The predicates
-//! (`user_range_writable`, `user_range_prepare_write`) are asked first, so a
-//! broken build fails the test by an answer and not by a fault.
-//!
-//! Canary (runtime): `canary=copyout-raw-kernel-ctx` stops enforcing the floor
-//! (the old behaviour): the first predicate says yes for the user-range VA and
-//! the test is `not ok` before any copy runs.
+//! A kernel task that names a user-range address is refused, and nothing is stored through it.
+//! Canary (runtime): `canary=copyout-raw-kernel-ctx` stops enforcing the floor: the first predicate says yes for the user-range VA and the test is `not ok` before any copy runs.
 
 use azos_sched::process::{ktest_raw_kernel_ctx, kernel_ctx_refusals, USER_STACK_TOP};
 use azos_sched::{copy_cstr_from_user, copy_from_user, copy_to_user, user_range_prepare_write, user_range_writable};
 
-/// The address the crash stored to: the endpoint thread's stack in a ring-3
-/// image linked at 0x1_0000.
+/// Endpoint thread stack in a ring-3 image linked at 0x1_0000.
 const USER_VA: usize = 0x14fb8;
 
 /// Puts the floor back whichever way the test ends.
@@ -59,8 +24,7 @@ azos_ktest::ktest_late! {
         }
         let _restore = Restore;
 
-        // `current_user_pt()` masks interrupts across its two-step lookup and
-        // must hand the state back as it found it, in either state.
+        // `current_user_pt()` masks interrupts across the hart-id and slot reads, and must leave that state as it found it. It nests.
         {
             use azos_arch::Interrupts;
             let was_on = azos_arch::ARCH.interrupts_enabled();
@@ -80,8 +44,7 @@ azos_ktest::ktest_late! {
             ktest_raw_kernel_ctx(true);
         }
 
-        // The kernel's own pointers keep working: the transport a kernel task
-        // uses to call a task server passes a descriptor on its stack.
+        // Kernel buffers still copy. A kernel task passes a descriptor on its stack.
         let src = [1u8, 2, 3, 4, 5, 6, 7, 8];
         let mut kdst = [0u8; 8];
         if !user_range_writable(kdst.as_mut_ptr() as usize, kdst.len())
@@ -102,8 +65,7 @@ azos_ktest::ktest_late! {
             return Err("a C string in kernel memory was not read");
         }
 
-        // A user-range address is refused. The questions first: they touch no
-        // memory, so a build that lost the floor fails here, cleanly.
+        // Predicates first. They touch no memory, so a missing floor fails here instead of faulting.
         let before = kernel_ctx_refusals();
         if user_range_writable(USER_VA, 8) {
             return Err("user_range_writable says yes to a user-range VA in kernel context");
@@ -115,8 +77,6 @@ azos_ktest::ktest_late! {
         if user_range_writable(USER_STACK_TOP - 4, 8) {
             return Err("a range crossing the user ceiling was accepted as a kernel range");
         }
-        // The copies: refused, and nothing written. A store through the VA is
-        // the kernel page fault this test exists to prevent.
         if copy_to_user(USER_VA, src.as_ptr(), src.len()) {
             return Err("copy_to_user stored to a user-range VA from a task with no user page table");
         }

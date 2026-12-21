@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for `azos_board`: each board's device tree gives the Board
-//! the facts the kernel used to fix per board (the expected values below are
-//! the old constants).
+//! Each board's device tree supplies the facts `azos_board` publishes.
 
 #[cfg(test)]
 mod tests {
     use azos_board::{Board, BoardError, BoardSource, Console, ConsoleKind, Dtb};
 
     fn probe(blob: &[u8]) -> Board {
-        // The blob is copied to an aligned buffer the parser may read in place.
+        // Aligned copy: the parser may read the blob in place.
         let mut buf = vec![0u64; blob.len().div_ceil(8)];
         let bytes = unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, blob.len()) };
         bytes.copy_from_slice(blob);
@@ -44,8 +42,7 @@ mod tests {
         let b = probe(QEMU_RV_AIA);
         let c = b.console.expect("stdout-path names the UART");
         assert_eq!((c.base, c.reg_shift, c.io_width, c.kind), (0x1000_0000, 0, 1, ConsoleKind::Ns16550));
-        // The APLIC's two-cell specifier gives its source, the line the
-        // AIA rows wire the console on.
+        // The APLIC's two-cell specifier: source 10 is the console line.
         assert_eq!(c.irq, 10);
         assert!(b.plic.is_none(), "an APLIC/IMSIC machine has no PLIC");
     }

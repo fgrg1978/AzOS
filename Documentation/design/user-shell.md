@@ -71,7 +71,7 @@ it starts the image with its row's capabilities, class, priority and memory
 budget. A caller needs three things: its seccomp profile lists the call, the
 file's digest resolves to an image profile, and the handle names a launch
 grant (section 4) on that image. The path only says where the bytes are. The image also needs a topology row;
-without one the call is refused with `-EACCES`.
+without one the call is refused with `Denied`.
 
 ### 3.1 The request block
 
@@ -80,8 +80,8 @@ starting with the version header (`azos_abi::version`).
 
 | Field | Meaning | Limit |
 |---|---|---|
-| `version` | `SPAWN_REQ_VERSION`: another major, an older minor or a short size is `-EINVAL` | a newer minor is read for the fields it shares |
-| `flags` | `SPAWN_F_DIE_WITH_PARENT` (1), `SPAWN_F_CONSOLE_IN` (4), `SPAWN_F_USER` (8), `SPAWN_F_DOMAIN_CAP` (16) | other bits, including 2, are `-EINVAL` |
+| `version` | `SPAWN_REQ_VERSION`: another major, an older minor or a short size is `Invalid` | a newer minor is read for the fields it shares |
+| `flags` | `SPAWN_F_DIE_WITH_PARENT` (1), `SPAWN_F_CONSOLE_IN` (4), `SPAWN_F_USER` (8), `SPAWN_F_DOMAIN_CAP` (16) | other bits, including 2, are `Invalid` |
 | `argv_ptr`, `argv_bytes`, `argc` | NUL-separated arguments | 1024 bytes, 16 strings |
 | `env_ptr`, `env_bytes`, `envc` | NUL-separated `KEY=VALUE` strings | 1024 bytes, 16 strings |
 | `cwd_ptr` | NUL-terminated working directory, or 0 | 64 bytes |
@@ -131,10 +131,10 @@ An endpoint entry (`MOVE_KIND_ENDPOINT`) hands a badged call right under a
 role (the shell lends a job its terminal as `In`), moved only into a row that
 receives the endpoint, or skipped when offered (`MOVE_F_OFFER`).
 
-Anything else is `-ECAPKIND`. Rights may be kept or lowered, never raised
-(`-ECAPPERMS`). One handle lent as two roles (`> f 2>&1`: `Out` and `Log`) is
+Anything else is `CapKind`. Rights may be kept or lowered, never raised
+(`CapPerms`). One handle lent as two roles (`> f 2>&1`: `Out` and `Log`) is
 moved once. A role named twice, a console entry with a handle, or any other
-role without one is `-EINVAL`. A stale handle is `-ECAPSTALE`. All entries
+role without one is `Invalid`. A stale handle is `CapStale`. All entries
 are validated before the first one moves. If a later step fails, what already
 moved is returned to the caller and the child is not released.
 
@@ -150,7 +150,8 @@ magic `"KSB2"`, and carries up to eight
 order, which the child never relies on. A role is found by its word
 (`role_entry`), wherever its slot sits; the console's slot carries no handle.
 `azos_libsys::startup_init` validates it and builds the process state behind
-`argv`, `getenv`, `cwd` and `roles::role`. A program that never reads the
+`argc`/`arg`, `config`/`env_at`, the starting place (`fs::here`) and
+`roles::role`. A program that never reads the
 register is unaffected. The console program the kernel starts gets the
 console lent and `SPAWN_F_CONSOLE_IN` in the block's flags.
 
@@ -162,11 +163,12 @@ Nothing is numbered. The Linux personality alone turns roles into
 descriptors (`Role::linux_fd`: `In` 0, `Out` 1, `Log` 2, `Grant(n)` 3 + n;
 `azos_linux_abi::startup::fds_from_roles` gives 1 and 2 the console where it
 was lent and no handle took the role, and 0 the console when input was
-lent), in the in-kernel personality, the ring-3 runtime and relibc. The
-fd-numbered calls `libsys` still offers read the same numbering from the
-roles until they leave the crate for the C runtime. Without a startup block
-(a program the kernel starts with no request) the console alone is lent, in
-`libsys` (fds 1 and 2) and in `stdrt` (`start::role`) alike.
+lent), in the in-kernel personality, the ring-3 runtime and relibc.
+`libsys` keeps no descriptor table: the fd table, with `dup2`, is relibc's
+(`userspace/lib/relibc-azos/overlay/src/platform/azos/fdtab.rs`). Without a
+startup block (a program the kernel starts with no request) the console alone
+is lent: `roles::write` takes `Out` and `Log` to it in `libsys` and in `stdrt`
+(`start::role`) alike.
 
 ### 3.5 Flags
 
@@ -184,14 +186,14 @@ roles until they leave the crate for the C runtime. Without a startup block
   that the `keys` interface's `login` op armed for its Domain when it admitted a
   credential; the spawn spends it, and the child's Domain (and every Domain
   beneath it) is owned by the user's root (`owner_root`). Without a live grant
-  the spawn is refused with `-EACCES` and nothing starts.
+  the spawn is refused with `Denied` and nothing starts.
 
 Source: `crates/core/abi/src/ushell.rs` (`SpawnReq`, `Move`, `Role`, `Shape`,
 `StartupBlock`, `RoleEntry`, `role_entry`, `layout_startup`, `SPAWN_F_*`),
 `crates/core/linux-abi/src/startup.rs`, `crates/core/abi/src/syscall_nr.rs`
 (`SYS_SPAWN_EX`), `crates/core/syscall/src/ushell.rs`
 (`sys_spawn_ex`, `console_lender`), `crates/core/libsys/src/lib.rs`
-(`startup_init`, `dup`, `dup2`, `getenv`, `cwd`), `crates/core/libsys/src/roles.rs`,
+(`startup_init`, `argc`, `arg`, `config`, `env_at`), `crates/core/libsys/src/roles.rs`,
 `crates/core/libsys-macros/src/lib.rs`,
 `crates/core/sched/src/scheduler/lifecycle.rs` (`set_die_with_parent`,
 `stop_die_with_parent_children`).
@@ -218,10 +220,10 @@ that is no `Cap<Launch>` with `EXEC` is refused with its typed status
 resolves the file's digest to an image name, and for an image of an applied
 package to the package's id, and checks the grant the handle names is on the
 image or on the package (`exec_grant::decide`); a grant on another image is
-`-EACCES`, whatever else the caller holds. The Linux `execve`, whose ABI has
+`Denied`, whatever else the caller holds. The Linux `execve`, whose ABI has
 no handle, names the grant its task holds on the image (`held_grant`) and
 takes the same decision; the ring-3 runtime's goes through `SYS_SPAWN_EX`. The check is against
-what the bytes are, not what the path says. A refusal is `-EACCES` and is logged as a refused spawn
+what the bytes are, not what the path says. A refusal is `Denied` and is logged as a refused spawn
 with a distinct action code. Admitted or refused, the exec is one `exec-grant`
 decision record (a refusal is no `cap-denial` record as well): the digest prefix, the basis (an image grant, a package
 grant, the caller's own row; no grant, bytes bound to no image, a native row,
@@ -257,7 +259,7 @@ and wake, and to give an end up.
   other fd**. A received region carries no role; its position says which end it
   is.
 - End of file is "no writer left and the ring is empty". A write with no reader
-  left reports the broken pipe: a native program sees `-EPIPE`, and the Linux
+  left reports the broken pipe: a native program sees `BrokenPipe`, and the Linux
   runtime raises `SIGPIPE` itself.
 - A write of at most `PIPE_BUF` bytes goes in whole or not at all; a larger
   write may interleave with other writers.
@@ -284,15 +286,15 @@ Source: `crates/core/bytepipe/src/lib.rs`, `crates/core/libsys/src/pipe.rs`
 
 **One reader at a time.** The UART fills one receive ring, and two readers of
 one ring steal bytes from each other, so input has exactly one owner. The first
-console wait with a non-empty buffer claims it; a second claimant gets `-EBUSY`;
+console wait with a non-empty buffer claims it; a second claimant gets `Busy`;
 the owner's exit releases it. The recovery console claims the same owner slot
 as a kernel marker before its first read. The terminal server claims input at
 start with a zero-timeout wait, so bytes typed early are kept, not lost.
 
 **The console wait** is an op of the console capability (`LOG_CONSOLE_WAIT`),
 which every task is seeded with and which an image's profile includes or not.
-Only `TERMD.ELF` lists it. It returns the bytes read, 0 on timeout, `-EINTR` on
-a stop request or a child's exit notice, and `-EBUSY` when another task owns
+Only `TERMD.ELF` lists it. It returns the bytes read, 0 on timeout, `Interrupted` on
+a stop request or a child's exit notice, and `Busy` when another task owns
 input. It parks on the receive interrupt where one is wired and otherwise polls
 every 20 ms inside the call, so ring 3 never polls.
 
@@ -387,12 +389,12 @@ reason (`StopReason`: the shell's is `OPERATOR`) and a flags word (`KILL_SUBTREE
 
 - **Authority is the handle.** Holding it with `WRITE` is the whole right to stop
   the Domain; no ancestry is asked. A word that is no handle answers
-  `-ECAPSTALE`, and a reason outside the native table `-EINVAL`. A task the shell
+  `CapStale`, and a reason outside the native table `Invalid`. A task the shell
   did not start is out of its reach because the shell holds no handle to it.
 - **The reason is recorded** in each target's stop record, and a forced stop
   ends the target with it.
 - **A request** sets a stop flag in the task and wakes any interruptible wait,
-  which returns `-EINTR`. A program that blocks in a read, wait or sleep sees it
+  which returns `Interrupted`. A program that blocks in a read, wait or sleep sees it
   with no setup; one that computes without ever blocking does not, and relies on
   force after a grace period.
 - **Force** marks the task to terminate and also wakes every wait it has. The
@@ -592,7 +594,12 @@ Source: `crates/core/topology/src/builder.rs` (`SH_CAPS`, `SH_CAPS_LOCKDOWN`,
 
 **Choosing the console program.** The Kconfig choice `CONSOLE_PROGRAM` names
 what the kernel starts on the console: the native shell session (the default
-on the edge and fleet profiles), BusyBox `sh` under the Linux personality, or none. The console login (`CONSOLE_LOGIN`) is a layer
+on the edge and fleet profiles), BusyBox `sh` under the Linux personality, an
+enabled image whose program metadata declares it as a console program, or none.
+For example, in `make config` enable `HELLO.ELF` under **Userspace programs → tests**,
+then choose it under **Console program (started on the console at boot)**.
+The component manager starts it, and after it exits the recovery console takes
+over on builds with recovery enabled. The console login (`CONSOLE_LOGIN`) is a layer
 over the native shell: with another console program the build stops
 (`azos_limits`) instead of leaving a login nothing asks for. With secure boot off and
 `KERNEL_CMDLINE_INIT` (default `y`), `init=/fat/NAME.ELF` on the kernel command
@@ -658,7 +665,7 @@ Source: `kernel/src/console_mode.rs`, `kernel/src/boot/launch.rs`
 (`recovery_task`), `kernel/src/tasks/create.rs`, `crates/core/recovery/src/lib.rs`,
 `crates/core/caps/src/authority_policy.rs` (`AUTHORITY_TABLE`),
 `tools/build/gen_userspace_kconfig.py` (`CONSOLE_PROGRAM`),
-`config/subsys/Kconfig.console` (`SH_START_TIMEOUT_S`, `RECOVERY_CONSOLE`,
+`crates/drivers/console/Kconfig.console` (`SH_START_TIMEOUT_S`, `RECOVERY_CONSOLE`,
 `KERNEL_CMDLINE_INIT`).
 
 ## 11. Failure behaviour
@@ -669,8 +676,8 @@ Source: `kernel/src/console_mode.rs`, `kernel/src/boot/launch.rs`
 | The shell faults | The manager restarts the shell within the burst; the terminal server stays up, and the new shell puts the terminal back into cooked mode with echo and the shell in focus. |
 | The terminal server is gone | Console input is released. The manager restarts the server and stops and restarts the shell behind it (a forced stop spends none of the shell's burst). |
 | The restart burst is exhausted | When the shell and the terminal server fail together, the manager gives up on the terminal server (the console program) and the shell is given up on or blocked behind it, whichever end it reaps first. The server's death released console input; nothing takes it within `SH_START_TIMEOUT_S`, and the recovery console takes over (not under lockdown). A shell that alone exhausts its burst while the server lives leaves the server holding console input: the manager does not tell the kernel, so the recovery console does not take over. |
-| The shell image is replaced by one whose digest is unbound | `-EACCES`, recorded; the recovery console takes over. |
-| A job blocked in a pipe read | A stop request wakes it with `-EINTR`; force also wakes it and ends it at the wake. |
+| The shell image is replaced by one whose digest is unbound | `Denied`, recorded; the recovery console takes over. |
+| A job blocked in a pipe read | A stop request wakes it with `Interrupted`; force also wakes it and ends it at the wake. |
 | A job that never blocks | Only force stops it, after the grace. |
 | The console receive ring overflows with no reader | Bytes are dropped. |
 
@@ -682,7 +689,7 @@ Source: `userspace/services/sh/src/main.rs` (`terminal_gone`, `quit`),
 
 - **No process groups, sessions or job stop.** There is no `^Z`, `fg` or `bg`;
   jobs run in the foreground or with `&`. A stop request reaches a program only
-  as `-EINTR` on a wait; a computing loop is ended by force.
+  as `Interrupted` on a wait; a computing loop is ended by force.
 - **No stop word in the task page.** The spawn flag bit that was to map it is
   retired and refused with `Invalid`.
 - **Kill reaches descendants only.** Stopping anything the shell did not start

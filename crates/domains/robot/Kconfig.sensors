@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# crates/domains/robot/Kconfig.sensors — Sensor rates and digital lines
+
+config SENSOR_IMU_HZ
+    int "Sensors: IMU sample rate (Hz)"
+    range 1 1000
+    default 100
+    help
+      The rate of the real-time `imu` task, and the IMU's channel
+      descriptor, which every image carries and ring-3 readers (captest,
+      reflex) derive their age bounds from. A reader judges a sample stale
+      after five periods (never under 200 ms for the IMU), so the rate sets
+      how long a silent IMU takes to hold the safety layer's stop.
+
+config SENSOR_ODOM_HZ
+    int "Sensors: odometry and encoder sample rate (Hz)"
+    range 1 1000
+    default 50
+
+config SENSOR_SLOW_HZ
+    int "Sensors: rangefinder, battery and digital-line sample rate (Hz)"
+    range 1 100
+    default 10
+    help
+      The battery, the rangefinders and the digital lines read 0, "no
+      reading", once their sample is older than five periods (never under
+      500 ms).
+
+config SENSOR_PIR_GPIO
+    int "Sensors: GPIO pin of the PIR motion sensor" if USE_ROBOT
+    range 0 63
+    default 13
+    help
+      Bit 0 of the digital-line sensor (`sensor.7`). Guard mode wires the
+      three lines to these pins.
+
+config SENSOR_IR_GPIO
+    int "Sensors: GPIO pin of the IR sensor" if USE_ROBOT
+    range 0 63
+    default 14
+    help
+      Bit 2 of the digital-line sensor.
+
+config SENSOR_SOUND_GPIO
+    int "Sensors: GPIO pin of the sound sensor" if USE_ROBOT
+    range 0 63
+    default 15
+    help
+      Bit 1 of the digital-line sensor.

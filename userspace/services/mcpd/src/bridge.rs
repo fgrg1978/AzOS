@@ -25,8 +25,8 @@ pub const META_WARRANT: &str = "azos/warrant";
 /// The longest line the bridge reads, bytes.
 pub const LINE_MAX: usize = 16 * 1024;
 pub const PROPOSALS_MAX: usize = 8;
-/// First bytes of a SHA-256 of a proposal, shown in hex.
-pub const DIGEST_BYTES: usize = 8;
+/// The whole SHA-256 of a proposal, shown in hex.
+pub const DIGEST_BYTES: usize = 32;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -45,16 +45,6 @@ pub struct Config {
     pub me: u32,
 }
 
-/// The authority of one call, relative to the moment the host mints it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Warrant {
-    /// The principal's Domain id (never 0), seen as the badge of the call.
-    pub badge: u32,
-    /// How long after minting the warrant lapses. It carries one use.
-    pub life_ns: u64,
-    pub deadline_ns: u64,
-}
-
 pub trait Host {
     fn now_ns(&mut self) -> u64;
     fn log(&mut self, line: &str);
@@ -63,17 +53,8 @@ pub trait Host {
     fn decisions(&mut self, req: &mut MsgDesc) -> Result<(), i64>;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Invoked {
-    /// `Err` is the kernel's negative code: the warrant or the call was refused.
-    pub result: Result<(), i64>,
-    /// Absolute nanoseconds the warrant was minted with. 0 when none was minted.
-    pub expiry_ns: u64,
-}
-
-pub trait Link {
-    fn send(&mut self, bytes: &[u8]) -> bool;
-}
+pub use azos_rpc::endpoint::{Invoked, Minted, Receipts, Warrant};
+pub use azos_rpc::stream::Link;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
@@ -126,7 +107,15 @@ pub struct Bridge {
     next_proposal: u32,
     window_start: u64,
     window_count: u32,
+    receipts: Receipts,
     pub stats: Stats,
+}
+
+/// A call built and timed, not yet made.
+struct Prepared {
+    msg: MsgDesc,
+    mark: Option<u64>,
+    w: Warrant,
 }
 
 fn word_value(w: u64) -> Value {
@@ -186,17 +175,18 @@ fn hex8(d: &[u8; DIGEST_BYTES]) -> String {
     warrant::to_hex(d)
 }
 
-fn digest_of(iface: u32, op: u16, args: &[u64]) -> [u8; DIGEST_BYTES] {
-    let mut b = Vec::with_capacity(6 + args.len() * 8);
+/// Binds the principal, the proposal id and its deadline to the op and its arguments.
+fn digest_of(principal: u32, id: u32, deadline_ns: u64, iface: u32, op: u16, args: &[u64]) -> [u8; DIGEST_BYTES] {
+    let mut b = Vec::from(&b"azos.proposal"[..]);
+    b.extend_from_slice(&principal.to_le_bytes());
+    b.extend_from_slice(&id.to_le_bytes());
+    b.extend_from_slice(&deadline_ns.to_le_bytes());
     b.extend_from_slice(&iface.to_le_bytes());
     b.extend_from_slice(&op.to_le_bytes());
     for a in args {
         b.extend_from_slice(&a.to_le_bytes());
     }
-    let d = sha256(&b);
-    let mut out = [0u8; DIGEST_BYTES];
-    out.copy_from_slice(&d[..DIGEST_BYTES]);
-    out
+    sha256(&b)
 }
 
 fn words_arg(arguments: &Option<Value>, want: usize) -> Result<Vec<u64>, &'static str> {
@@ -293,6 +283,7 @@ impl Bridge {
             next_proposal: 1,
             window_start: 0,
             window_count: 0,
+            receipts: Receipts::new(cfg.me),
             stats: Stats::default(),
         }
     }
@@ -499,7 +490,7 @@ impl Bridge {
         Some(answer.finish(receipt.as_ref()))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "Bridge dispatch passes the requested operation and its authorization inputs separately")]
     fn op_call<H: Host>(
         &mut self,
         host: &mut H,
@@ -524,10 +515,14 @@ impl Bridge {
         if catalog::proposed(op) {
             return (self.propose(tool, e, op, args, &grant, now), None);
         }
+        let call = match self.prepare(host, tool, e, op, &args, &grant, grant.expiry_ns) {
+            Ok(c) => c,
+            Err(a) => return (a, None),
+        };
         if let Err(why) = self.ledger.charge(&grant, now) {
             return (refusal_answer(tool, why), None);
         }
-        self.run(host, tool, e, op, &args, &grant, grant.expiry_ns - now)
+        self.run(host, tool, e, call, &grant)
     }
 
     fn propose(&mut self, tool: &str, e: Export, op: &'static azos_idl::OpInfo, args: Vec<u64>, grant: &Grant, now: u64) -> Answer {
@@ -543,7 +538,7 @@ impl Bridge {
             self.next_proposal = self.next_proposal.wrapping_add(1);
         }
         let deadline_ns = now.saturating_add(self.cfg.proposal_ttl_ns).min(grant.expiry_ns);
-        let digest = digest_of(e.iface.id, op.op, &args);
+        let digest = digest_of(grant.principal, id, deadline_ns, e.iface.id, op.op, &args);
         self.proposals.push(Proposal {
             id,
             principal: grant.principal,
@@ -754,46 +749,50 @@ impl Bridge {
                 return (a.with("reason", Value::str("already-committed")), None);
             }
         }
-        // The proposal lapses at `deadline_ns`. The retain above dropped a lapsed one, so this is the remaining life.
+        // A lapse found while the call is prepared leaves the proposal and the quota as they were.
+        let call = match self.prepare(host, tool, export, op, &self.proposals[i].args, &grant, grant.expiry_ns.min(deadline_ns)) {
+            Ok(c) => c,
+            Err(a) => return (a, None),
+        };
         if let Err(why) = self.ledger.charge(&grant, now) {
             return (refusal_answer(tool, why), None);
         }
         // Spent BEFORE the call: whatever the call does, it is not asked again.
-        let args = {
-            let p = &mut self.proposals[i];
-            p.state = State::Spent;
-            core::mem::take(&mut p.args)
-        };
+        let p = &mut self.proposals[i];
+        p.state = State::Spent;
+        p.args = Vec::new();
         self.stats.committed += 1;
-        let life = (grant.expiry_ns - now).min(deadline_ns - now);
-        let (a, r) = self.run(host, tool, export, op, &args, &grant, life);
+        let (a, r) = self.run(host, tool, export, call, &grant);
         (a.with("proposal", Value::Int(id as i64)), r)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn run<H: Host>(
-        &mut self,
+    /// The call's message, the decision mark and the warrant. `Err` when the warrant lapses during the receipt query.
+    #[expect(clippy::too_many_arguments, reason = "Invocation uses the resolved operation and the grant with its remaining lifetime")]
+    fn prepare<H: Host>(
+        &self,
         host: &mut H,
         tool: &str,
         e: Export,
         op: &'static azos_idl::OpInfo,
         args: &[u64],
         grant: &Grant,
-        life: u64,
-    ) -> (Answer, Option<ProvenanceRecord>) {
-        let life_ns = life.min(self.cfg.warrant_max_ns);
+        lapse_ns: u64,
+    ) -> Result<Prepared, Answer> {
+        let expiry_ns = lapse_ns.min(host.now_ns().saturating_add(self.cfg.warrant_max_ns));
         let mut msg = MsgDesc { version: MSG_VERSION, n_words: op.req_words, ..MsgDesc::default() };
         msg.words[0] = header(e.iface.id, e.iface.level, op.op);
         msg.words[1..=args.len()].copy_from_slice(args);
-        let w = Warrant {
-            badge: grant.principal,
-            life_ns,
-            // The call carries the time it may take. The kernel refuses one whose deadline has passed before it queues anything.
-            deadline_ns: if op.deadline_ns != 0 { op.deadline_ns.min(life_ns) } else { life_ns },
-        };
         let mark = receipt::mark(host);
+        // The receipt query can take long: the expiry is fixed before it and the time left is read after it.
+        // The badge is the principal's Domain id. The kernel refuses a call whose deadline has passed before it queues anything.
+        let w = Warrant::at(grant.principal, expiry_ns, op.deadline_ns, host.now_ns()).ok_or_else(|| refusal_answer(tool, Refusal::Lapsed))?;
+        Ok(Prepared { msg, mark, w })
+    }
+
+    fn run<H: Host>(&mut self, host: &mut H, tool: &str, e: Export, call: Prepared, grant: &Grant) -> (Answer, Option<ProvenanceRecord>) {
+        let Prepared { mut msg, mark, w } = call;
         let inv = host.invoke(e.endpoint, &mut msg, &w);
-        let rec = receipt::find(host, self.cfg.me, mark, inv.expiry_ns);
+        let rec = receipt::find(host, &mut self.receipts, mark, inv.minted);
         let a = match inv.result {
             Err(rc) if rc == Status::PeerDied.to_syscall_ret() || rc == Status::Revoked.to_syscall_ret() => Answer::new(
                 "unknown",

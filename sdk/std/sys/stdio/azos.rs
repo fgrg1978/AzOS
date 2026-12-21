@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The standard streams: the `In`, `Out` and `Log` roles of the startup block,
-//! handles the spawner lent or the console. A stream not lent reads as the end
-//! of input and swallows output, as an unconnected one does elsewhere.
+//! Startup `In`, `Out` and `Log`: handles the spawner lent, or the console. A stream not lent reads as end of input and swallows output.
 
 use crate::io;
 use crate::sys::map_native_error;

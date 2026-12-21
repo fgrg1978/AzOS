@@ -1,19 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The hung-task and stuck-CPU detectors (Kconfig HUNG_DETECT) in the running
-//! kernel, every ISA. Each test drives the watchdog pass's own step
-//! (`azos_actuation::sys_wdt::hung_pass`) on a state of its own with a short
-//! timeout, and reads what it left in the decision journal.
-//!
-//! * `hung_task_detector_reports_a_blocked_owner_wait`: a task parked on a
-//!   mutex whose owner sleeps is reported once, naming the owner; the owner,
-//!   asleep longer on a wait queue that names no owner, is not. Canary
-//!   feature `hung-task-canary`: the scan reads no task, `not ok`.
-//! * `stuck_cpu_detector_names_the_cpu`: a CPU held in a critical section is
-//!   reported once, by its id, and no other CPU is, not even one running a
-//!   preemptible kernel loop. Needs a second CPU
-//!   (`not ok` at one). Canary `canary=hung-cpu-blind`: the scan reads no
-//!   CPU, `not ok`.
+//! Hung-task and stuck-CPU detectors (Kconfig HUNG_DETECT). Each test drives `hung_pass` and reads the decision journal.
+//! Feature `hung-task-canary`: the scan reads no task, `not ok`.
+//! Canary `canary=hung-cpu-blind`: the scan reads no CPU, `not ok`.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -23,9 +12,8 @@ use azos_decision::{Rule, Verdict};
 use azos_sched::hung::{Hung, Kind};
 use azos_sync::kmutex::Mutex;
 
-/// The test's timeout (ms): short, with the pass driven by hand.
+/// Timeout in ms. The test drives the pass itself.
 const TIMEOUT_MS: u64 = 60;
-/// How long a test waits for its report.
 const REPORT_WAIT_MS: u64 = 4000;
 
 static OWNED: Mutex<u32> = Mutex::new(0);
@@ -54,17 +42,15 @@ fn waiter(_: usize) {
     WAITER_DONE.store(true, Ordering::SeqCst);
 }
 
-/// A test's own findings only: a kernel that runs other tasks (a client waiting
-/// for a slow server, a task a canary left blocked) also gets reports the test
-/// did not stage, and those are not its to judge.
+/// This test's findings only. Other tasks also get reports it did not stage,
+/// a task a canary left blocked among them.
 fn own_records(from: u64, mine: impl Fn(u32, [u64; 3]) -> bool) -> u32 {
     let mut n = 0;
     hang_records(from, |subject, _, f| n += mine(subject, f) as u32);
     n
 }
 
-/// The `Rule::Hang` records written since journal position `from`, as
-/// `(subject, verdict, n)`.
+/// `Rule::Hang` records since journal position `from`: subject, verdict, `n`.
 fn hang_records(from: u64, mut each: impl FnMut(u32, u8, [u64; 3])) {
     for seq in from + 1..=azos_decision::total() {
         if let Some(r) = azos_decision::get(seq).filter(|r| r.rule == Rule::Hang as u8) {
@@ -147,8 +133,7 @@ static HOLD_DONE: AtomicBool = AtomicBool::new(false);
 static CPU_HUNG: Hung = Hung::new();
 static SPIN_STARTED: AtomicBool = AtomicBool::new(false);
 
-/// A busy CPU that is not stuck: kernel code in a loop with nothing else to
-/// run, so no switch moves its word, but preemptible at every tick.
+/// Not stuck: a preemptible kernel loop. No switch moves its word, but a tick can.
 fn spinner(_: usize) {
     SPIN_STARTED.store(true, Ordering::SeqCst);
     while !HOLD_RELEASE.load(Ordering::SeqCst) {
@@ -158,7 +143,7 @@ fn spinner(_: usize) {
 }
 static SPIN_DONE: AtomicBool = AtomicBool::new(false);
 
-/// A CPU that cannot schedule: preemption off, in the kernel, until released.
+/// Preemption off, so this CPU cannot schedule until released.
 fn holder(_: usize) {
     HOLD_CPU.store(azos_arch::ARCH.hart_id() as u32, Ordering::SeqCst);
     {
@@ -179,7 +164,7 @@ azos_ktest::ktest_late! {
         let me = azos_arch::ARCH.hart_id();
         let n = azos_percpu::nr_cpu_ids();
         let Some(cpu) = (1..n).map(|d| (me + d) % n).find(|&c| azos_percpu::cpu_online(c)) else {
-            return Err("needs a second CPU");
+            return azos_ktest::skip!("needs a second CPU");
         };
         if canary!("hung-cpu-blind") {
             azos_sched::hung::canary_blind_cpus();

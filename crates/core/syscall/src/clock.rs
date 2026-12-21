@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A slew is a rate and the page holds an offset, so [`tick`] moves the offset a little and never waits for the lock.
 //! A step is recorded after the discipline lock is released.
-//! [`seed_wall`] sets the wall clock from the RTC and leaves the discipline `Unset`, so the first reference still steps. `status` says `STATE_SEEDED`.
+//! [`seed_wall`] sets the wall clock from the RTC. The discipline waits for
+//! agreeing reference samples before stepping it.
 
 use azos_abi::cap::CapPerms;
 use azos_abi::time::ClockId;
@@ -26,9 +27,6 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// The earliest monotonic time the next [`tick`] applies (ns).
 static NEXT_NS: AtomicU64 = AtomicU64::new(0);
-
-/// The wall clock was seeded from the RTC ([`seed_wall`]).
-static SEEDED: AtomicBool = AtomicBool::new(false);
 
 /// What a real-time clock's host can fail with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,7 +75,6 @@ pub fn __clock_reset_for_tests() {
     *DISC.lock_irqsave() = Discipline::new(Params::DEFAULT);
     ACTIVE.store(false, Ordering::Relaxed);
     NEXT_NS.store(0, Ordering::Relaxed);
-    SEEDED.store(false, Ordering::Relaxed);
     *RTC.lock_irqsave() = None;
 }
 
@@ -143,8 +140,7 @@ fn feed(measure: impl FnOnce(u64) -> (i64, u64), source: u32) -> Verdict {
 
 /// Set the wall clock to `unix_secs` from the real-time clock, once at boot,
 /// before any reference. Only a clock nothing has set is seeded (`false`
-/// otherwise: a reference already did better). The discipline is not told
-/// (see the module doc); the step is recorded like any other
+/// otherwise). The step is recorded like any other
 /// (`Rule::ClockStep`, `Admit`, limit 0: it has none).
 pub fn seed_wall(unix_secs: u64) -> bool {
     let Some(target) = unix_secs.checked_mul(1_000_000_000).and_then(|ns| i64::try_from(ns).ok()) else {
@@ -152,14 +148,13 @@ pub fn seed_wall(unix_secs: u64) -> bool {
     };
     let now = mono_ns();
     let delta = {
-        let d = DISC.lock_irqsave();
-        if d.state() != State::Unset || SEEDED.load(Ordering::Relaxed) {
+        let mut d = DISC.lock_irqsave();
+        if !d.seed() {
             return false;
         }
         let wall = now.saturating_add(azos_mm::vdso::clock_offsets().real);
         let delta = target.saturating_sub(i64::try_from(wall).unwrap_or(i64::MAX));
         azos_mm::vdso::vdso_step_wall(now, delta, leaps());
-        SEEDED.store(true, Ordering::Relaxed);
         delta
     };
     record(&Verdict::Stepped { delta_ns: delta, limit_ns: 0 });
@@ -199,7 +194,7 @@ pub fn status() -> ClockStatus {
     let s = DISC.lock_irqsave().snapshot();
     ClockStatus {
         state: match s.state {
-            State::Unset if SEEDED.load(Ordering::Relaxed) => STATE_SEEDED,
+            State::Seeded => STATE_SEEDED,
             State::Unset => STATE_UNSET,
             State::Synced => STATE_SYNCED,
         },

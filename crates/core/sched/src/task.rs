@@ -7,6 +7,7 @@
 pub use azos_limits::MAX_TASKS;
 
 use azos_arch::{ArchImpl, ArchPlatform};
+use core::sync::atomic::{AtomicU16, AtomicU32, Ordering::Relaxed};
 
 /// The `fork()` hand-off register file, the ISA's own shape
 /// (`ArchPlatform::ForkRegs`): riscv64 the trap frame's `[u64; 32]` itself,
@@ -173,6 +174,7 @@ pub enum TaskState {
     Blocked = 2,
     Zombie  = 3,
     Invalid = 4,
+    Held    = 5,
 }
 
 /// K-C26 site tags for [`Task::ready_site`]. Kept next to the field so a new
@@ -271,7 +273,7 @@ pub mod sched_word {
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use super::TaskState;
 
-    /// Bits 0..=2: the `TaskState` discriminant (0..=4).
+    /// Bits 0..=2: the `TaskState` discriminant (0..=5).
     pub const STATE_MASK: u32 = 0b0111;
     /// Bit 3: the K-C9 wake stamp ("a wake arrived before you blocked").
     pub const WAKE_STAMP: u32 = 0b1000;
@@ -311,9 +313,13 @@ pub mod sched_word {
     /// generation (a task that exited without blocking again).
     #[inline(always)]
     pub const fn reused(cur: u32) -> u32 {
+        reused_in(cur, TaskState::Ready)
+    }
+
+    pub(crate) const fn reused_in(cur: u32, initial: TaskState) -> u32 {
         // The canary keeps the generation, as before the reuse had its own.
         let next = if cfg!(feature = "tid-reuse-gen-canary") { cur } else { cur.wrapping_add(GEN_STEP) };
-        moved(next, TaskState::Ready)
+        moved(next, initial)
     }
 
     /// Decode the state field. Never panics: an out-of-range discriminant
@@ -326,6 +332,7 @@ pub mod sched_word {
             1 => TaskState::Running,
             2 => TaskState::Blocked,
             3 => TaskState::Zombie,
+            5 => TaskState::Held,
             _ => TaskState::Invalid,
         }
     }
@@ -345,7 +352,7 @@ pub mod sched_word {
         /// `Blocked` on a non-matching reason. Untouched — deliberately no
         /// stamp; see `wait::wake_action`'s Mismatch rationale.
         Mismatch,
-        /// Not `Blocked` and stamping was not requested (broadcast wakes).
+        /// Held, or not blocked and stamping was not requested (broadcast wakes).
         /// Untouched.
         NotBlocked,
         /// The slot no longer holds the addressee (freed, or reused by another
@@ -527,7 +534,7 @@ pub mod sched_word {
                     return WakeTransition::Dispatched;
                 }
                 // Lost to a competing waker (state moved on) — retry.
-            } else if stamp_if_unblocked {
+            } else if stamp_if_unblocked && state_of(cur) != TaskState::Held {
                 // Idempotent by re-CAS: if the stamp is already set this
                 // rewrites the same value. Release pairs with the blocker's
                 // Acquire consume.
@@ -754,7 +761,7 @@ pub struct Task {
 
     // == task metadata (offset 128 on riscv64; see the struct-level note
     // on `context` above for why this shifts on aarch64) ==
-    pub tid:        u32,
+    tid_word:   core::sync::atomic::AtomicU32,
     /// [`TaskState`] + wake stamp, packed — see [`sched_word`].
     /// Same size and alignment as the plain `TaskState` field it replaced
     /// (`repr(u32)` enum → `AtomicU32`), so the `repr(C)` layout is
@@ -824,7 +831,7 @@ pub struct Task {
     pub wait_reason: WaitCell,
 
     // == Syscall filter (AQ11) ==
-    pub syscall_filter: SyscallFilter,
+    pub syscall_filter: crate::filter::SlotFilter,
 
     // == user-space state (Phase 7 — requires MMU) ==
     pub task_satp: u64,
@@ -954,10 +961,7 @@ pub struct Task {
     /// 800 bytes on aarch64 (50 KiB at `MAX_TASKS` = 64 — the FP/SIMD file
     /// alone is 528 of those bytes), in BSS.
     ///
-    /// Only the fork path uses this. A fresh `exec` still goes through
-    /// `sret_to_user` and still zeroes the argument registers, which is both
-    /// correct (the ELF entry ABI defines nothing) and what keeps that path
-    /// from leaking the same kernel state.
+    /// Spawn builds a fresh frame with only its stack and entry arguments.
     pub fork_regs:       UserRegs,
 
     // == K-C21: exec() hand-off, per-task instead of one global slot ==
@@ -989,6 +993,7 @@ pub struct Task {
     pub exec_user_sp:    u64,
     pub exec_sstatus:    u64,
     pub exec_satp:       u64,
+    pub exec_seed:       u64,
     /// the address space this task is abandoning (its pre-exec
     /// `aspace`; `None` when a kernel task execs for the first time). Carried
     /// through the hand-off because only the CONSUMER may destroy it — after
@@ -1220,25 +1225,46 @@ pub struct TaskMem {
     /// NOT its own yet (exec, spawn and fork build the new one before it is
     /// installed). Taken and charged to the task that receives the address
     /// space (`scheduler::take_current_pt_build`); written only by this task.
-    pub pt_build: u32,
+    pub pt_build: AtomicU32,
     /// Page faults resolved for this task in user mode (COW breaks and
     /// demand faults). A `locked` task must end with 0; the gate reads it.
-    pub faults: u32,
+    pub faults: AtomicU32,
     /// The topology row whose live-instance count this
     /// task holds one of, as row index + 1; `0` holds none (a kernel task, or
-    /// a program with no row of its own, a fork child). Released once, at
+    /// a program with no row of its own). Released once, at
     /// exit (`scheduler::task_exit_with_code`).
-    pub row: u16,
+    pub row: AtomicU16,
 }
 
 impl TaskMem {
     /// The state of a slot that has never held a task.
     pub const fn new() -> Self {
         Self {
-            pt_build: 0,
-            faults: 0,
-            row: 0,
+            pt_build: AtomicU32::new(0),
+            faults: AtomicU32::new(0),
+            row: AtomicU16::new(0),
         }
+    }
+
+    pub(crate) fn reset(&self) {
+        self.pt_build.store(0, Relaxed);
+        self.faults.store(0, Relaxed);
+        self.row.store(0, Relaxed);
+    }
+
+    // Only the running task updates these counters. Other harts may sample them.
+    pub(crate) fn account_pt_frame(&self, returned: bool) {
+        let frames = self.pt_build.load(Relaxed);
+        let frames = if returned { frames.saturating_sub(1) } else { frames.saturating_add(1) };
+        self.pt_build.store(frames, Relaxed);
+    }
+
+    pub(crate) fn take_pt_build(&self) -> u32 {
+        self.pt_build.swap(0, Relaxed)
+    }
+
+    pub(crate) fn record_fault(&self) {
+        self.faults.store(self.faults.load(Relaxed).saturating_add(1), Relaxed);
     }
 }
 
@@ -1284,6 +1310,36 @@ impl Task {
     #[inline(always)]
     pub fn affinity(&self) -> i8 {
         self.cpu_affinity.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The task's TID. Atomic: `idx_for_tid` reads it with no lock while the slot is allocated or freed; 0 is never a live TID.
+    /// Relaxed, not Acquire: the ordering against `publish_tid` comes from the `fence(Acquire)` in `tid_scan::confirmed`. A reader outside that scan gets no ordering from this load.
+    #[inline(always)]
+    pub fn tid(&self) -> u32 {
+        self.tid_word.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Release: what `alloc_slot`'s claim wrote before (domain, filter) is visible to a lookup that finds the TID. It pairs with the `fence(Acquire)` in `tid_scan::confirmed`, because `tid()` loads Relaxed.
+    #[inline(always)]
+    pub fn publish_tid(&self, tid: u32) {
+        self.tid_word.store(tid, core::sync::atomic::Ordering::Release)
+    }
+
+    /// Exec from a thread: the two slots trade TIDs, under the pool lock.
+    #[inline(always)]
+    pub fn exchange_tid(&self, other: &Task) {
+        if cfg!(feature = "tid-exchange-canary") {
+            return;
+        }
+        let held = self.tid();
+        self.set_tid(other.tid());
+        other.set_tid(held);
+    }
+
+    /// Clear the TID of a slot whose publication is ordered by the caller's fence.
+    #[inline(always)]
+    pub fn set_tid(&self, tid: u32) {
+        self.tid_word.store(tid, core::sync::atomic::Ordering::Relaxed)
     }
 
     /// The pinned CPU, one load.
@@ -1557,7 +1613,7 @@ pub fn enqueue_decision(already_queued: bool, count: usize, capacity: usize) -> 
 /// — happened when hart 0's residents never blocked at all. They do now, so
 /// the newcomer gets the gaps between activations rather than nothing.
 pub fn resident_competes(state: TaskState) -> bool {
-    !matches!(state, TaskState::Blocked | TaskState::Zombie)
+    matches!(state, TaskState::Ready | TaskState::Running)
 }
 
 /// What one resident adds to its hart's score, as `(rt_blocking, blocking,
@@ -1663,7 +1719,7 @@ pub fn claim_audit_persistent(prev: u64, cur: u64) -> u64 {
 pub const DEFAULT_SCHED_CLASS_RAW: u8 = 3; // SchedClass::BestEffort
 
 // TaskContext at offset 0; tid follows immediately after.
-const _: () = assert!(core::mem::offset_of!(Task, tid) == core::mem::size_of::<TaskContext>());
+const _: () = assert!(core::mem::offset_of!(Task, tid_word) == core::mem::size_of::<TaskContext>());
 
 pub const TASK_SATP_OFFSET: usize = core::mem::offset_of!(Task, task_satp);
 

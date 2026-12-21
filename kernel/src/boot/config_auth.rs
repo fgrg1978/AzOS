@@ -1,27 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! CONFIG.INI under its signed authority, at boot (Phase G2).
-//!
-//! `CONFIG.INI` decides whether the kill switch is armed, whether the companion
-//! link is encrypted, whether an OTA listener spawns, whether the board halts
-//! into `bench_boot`, and which ELF `autorun` hands the drivetrain to — on a
-//! USB-exposed FAT volume. It is loaded only if `CONFIG.SIG` (format v2,
-//! `azos_topology::verify_config_sig`) verifies against the embedded
-//! key for THIS device's id with a counter no lower than the floor in the
-//! device record (reserved tail sector `reserved_tail::DEVICE`).
-//!
-//! What happens otherwise is `azos_config::config_authority_decision`'s
-//! answer, a pure function the host suite covers:
-//!
-//! * nothing signed was ever accepted on this device (no record, or floor 0):
-//!   factory defaults, kill switch pin forced to the fail-closed value;
-//! * a signed CONFIG.INI WAS accepted here before (floor >= 1) and its
-//!   authority is gone now — the file or its sidecar deleted, tampered, an
-//!   older counter (replay), another device's sidecar, a v1 sidecar: factory
-//!   defaults AND the e-stop latched, with a durable `SAFETY_ESTOP` record
-//!   (action `ESTOP_ACTION_CONFIG_AUTHORITY`). Deleting `CONFIG.SIG` can no
-//!   longer leave a provisioned machine running with an unconfigured kill
-//!   switch and nothing but a boot-log line to say so.
+//! Accept only a v2 `CONFIG.SIG` for this device at or above its stored counter floor.
+//! No prior signed config (floor 0 or no record) means factory defaults and a fail-closed kill switch.
+//! If a previously provisioned device loses signed authority, even by sidecar deletion,
+//! use factory defaults, latch e-stop and record durable `SAFETY_ESTOP` (`ESTOP_ACTION_CONFIG_AUTHORITY`).
 
 use azos_config::{ConfigDecision, ConfigSigCheck, DeviceFloor};
 use azos_records::kprintln;
@@ -29,28 +11,20 @@ use azos_topology::device_record::DeviceRecord;
 
 use super::topology::{read_whole, FileRead};
 
-/// Largest CONFIG.INI read (Kconfig `BOOT_INI_MAX_KB`); a longer file is
-/// refused unverified as `TooLarge`, never verified over its first bytes.
+/// `BOOT_INI_MAX_KB` bounds the whole file; a longer file is `TooLarge` before verification.
 const CFG_READ_MAX: usize = azos_limits::BOOT_INI_MAX_KB * 1024;
 
-/// Largest CONFIG.SIG read: a v2 sidecar and 32 bytes of slack, so anything
-/// longer reads as the wrong length and is refused as malformed.
+/// Largest CONFIG.SIG read, including 32 bytes of slack to detect a wrong length.
 const SIG_READ_MAX: usize = azos_topology::CONFIG_SIG_LEN + 32;
 
-/// Is the records store ours on this boot's medium: the reserved tail with no
-/// partition and no FAT32 volume reaching it, or a GPT medium's verified
-/// records partition (`reserved_tail::verdict`, which its reads and writes
-/// also require).
+/// Require a tail free of partitions and FAT32, or a verified GPT records partition.
 pub(crate) fn tail_writable() -> bool {
     crate::reserved_tail::verdict() == azos_crypto::entropy::SeedTail::Clear
 }
 
-/// The device record, or `None` (no usable tail, unreadable, or no valid
-/// record).
+/// The device record, or `None` if unavailable or invalid.
 pub(crate) fn read_device_record() -> Option<DeviceRecord> {
-    // The id never changes within a boot; the floor in it only changes
-    // through `write_floor`, which updates this copy too. Read once: the
-    // topology install binds to the same id CONFIG.SIG v2 does.
+    // Cache the boot’s device id; `write_floor` also updates this copy.
     // SAFETY: boot hart only, before any other task exists.
     unsafe {
         if let Some(r) = DEVICE_RECORD {
@@ -72,10 +46,8 @@ fn read_device_sector() -> Option<[u8; 512]> {
     Some(sector)
 }
 
-/// This boot's number, counted from 1 over the life of the device: the count
-/// the device sector kept plus one, written and flushed the first time it is
-/// asked. 0 when the device keeps none (no usable tail, a torn count, or the
-/// write was not made durable): a caller then has no ordering of boots to rely on.
+/// Persist and flush the incremented boot number on the first request of the boot.
+/// Numbers start at 1; 0 means callers have no durable boot ordering.
 pub(crate) fn boot_count() -> u64 {
     use core::sync::atomic::{AtomicU64, Ordering};
     static COUNT: AtomicU64 = AtomicU64::new(0);
@@ -116,11 +88,7 @@ pub(crate) const FLOOR_RECORD_TOPOLOGY: u32 = 1;
 /// `Rule::Durability` subject: the CONFIG.SIG counter floor (the device record).
 const FLOOR_RECORD_CONFIG: u32 = 2;
 
-/// A floor written to the reserved tail whose flush the device answered
-/// `Unsupported` (no cache control): not claimed raised, the boot goes on,
-/// and a `Rule::Durability` refusal says so (
-/// `azos_drv_api::block::Durability::Unconfirmed`). `what` names the floor in
-/// the console line.
+/// An `Unsupported` flush is a `Rule::Durability` refusal; the boot continues with the old floor.
 pub(crate) fn floor_unconfirmed(record: u32, what: &str, from: u64, to: u64) {
     azos_records::kwarn!("{} counter floor written ({} -> {}) but NOT claimed raised: the device has no \
                cache control, durability unconfirmed; the floor stays {} for this boot (recorded)",
@@ -128,11 +96,8 @@ pub(crate) fn floor_unconfirmed(record: u32, what: &str, from: u64, to: u64) {
     azos_decision::record(azos_decision::Rule::Durability, azos_decision::Verdict::Refuse, record, [from, to, 1]);
 }
 
-/// Raise the floor to `counter` and flush. The config is already loaded when
-/// this runs; a failed write leaves the old floor, which only means an older
-/// signed file stays acceptable until a later boot raises it. A write the
-/// device cannot confirm durable is not claimed raised either: this boot keeps
-/// the old floor ([`floor_unconfirmed`]).
+/// Raise the floor after loading the config. A failed or unconfirmed flush leaves
+/// older signed files acceptable until the floor is durably raised.
 fn write_floor(rec: DeviceRecord, counter: u64) {
     use azos_drv_api::block::Durability;
     let new = DeviceRecord { floor: counter, ..rec };
@@ -152,9 +117,7 @@ fn write_floor(rec: DeviceRecord, counter: u64) {
     }
 }
 
-/// Latch the e-stop because the config authority this device had is gone, and
-/// record it durably. The flight recorder is armed before Phase G2
-/// (`install_flight_recorder`), so the record is written here, at once.
+/// Latch e-stop and record lost config authority; the flight recorder must already be armed.
 fn latch_for_lost_authority(reason: azos_config::AuthorityLoss) {
     azos_actuation::estop::estop_activate();
     azos_records::kerr!("[CFG] E-STOP LATCHED: config authority lost ({}) on a device that accepted a \
@@ -183,8 +146,7 @@ fn check_of(r: Result<u64, azos_topology::ConfigSigError>) -> ConfigSigCheck {
     }
 }
 
-/// Phase G2's CONFIG.INI load. Leaves the store loaded (verified) or at the
-/// factory defaults, and the kill-switch report printed.
+/// Load verified CONFIG.INI or factory defaults and report the kill switch.
 pub(crate) fn load_signed_config() {
     static mut CFG_BUF: [u8; CFG_READ_MAX] = [0u8; CFG_READ_MAX];
     static mut CFG_SIG_BUF: [u8; SIG_READ_MAX] = [0u8; SIG_READ_MAX];
@@ -205,8 +167,7 @@ pub(crate) fn load_signed_config() {
         }
     };
 
-    // The whole file (one read need not return all of it), or `TooLarge`:
-    // a signature checked over a truncated file would fail as tampering.
+    // One read may be short; obtain the whole file or report `TooLarge` before checking its signature.
     let ini_read = read_whole(b"/fat/CONFIG.INI", buf);
     let n = if let FileRead::Read(n) = ini_read { n } else { 0 };
     let ini = &buf[..n];
@@ -230,9 +191,7 @@ pub(crate) fn load_signed_config() {
         }
     };
 
-    // Measured boot: the CONFIG.INI bytes the signature covered, or `None` for
-    // the factory defaults.
-    #[cfg(feature = "tpm")]
+    // Measure the signed bytes, or `None` for factory defaults.
     let mut measured: Option<&[u8]> = None;
     match azos_config::config_authority_decision(floor, check) {
         ConfigDecision::Load { counter, raise_floor } => {
@@ -243,8 +202,7 @@ pub(crate) fn load_signed_config() {
                     if raise_floor {
                         if let Some(r) = rec { write_floor(r, counter); }
                     }
-                    #[cfg(feature = "tpm")]
-                    { measured = Some(ini); }
+                    measured = Some(ini);
                 }
                 azos_config::ConfigTrust::Rejected(e) => {
                     azos_records::kwarn!("[CFG] WARNING: /fat/CONFIG.INI repeats the key '{}' — \
@@ -258,8 +216,6 @@ pub(crate) fn load_signed_config() {
                     }
                 }
                 azos_config::ConfigTrust::FailClosed => {
-                    // Not reachable with non-empty verified bytes; said for
-                    // completeness rather than left as a silent arm.
                     azos_records::kwarn!("[CFG] WARNING: verified CONFIG.INI was empty — factory defaults");
                 }
             }
@@ -293,21 +249,16 @@ pub(crate) fn load_signed_config() {
             latch_for_lost_authority(reason);
         }
     }
-    #[cfg(feature = "tpm")]
-    super::tpm::measure_config(measured);
+    super::measure::config(measured);
     azos_actuation::providers::config_loaded();
-    // Without the kill switch (Kconfig KILL_SWITCH) a configured pin is read
-    // by nothing, which the operator must hear.
+    // Warn when a configured pin has no kill-switch reader.
     #[cfg(not(feature = "kill-switch"))]
     azos_actuation::estop_pin::report_without_kill_switch(
         azos_config::CFG_ESTOP_GPIO_PIN.load(core::sync::atomic::Ordering::Relaxed));
 
     if ini_read == FileRead::Absent {
-        // First boot: write factory defaults so the next boot finds a file.
-        // NOTE: written WITHOUT a .SIG — the kernel never holds the signing
-        // key. The next boot therefore takes the untrusted branch again,
-        // which re-derives the same defaults; on a device that already
-        // accepted a signed file it latches, as an absent file does now.
+        // Defaults have no signature: the kernel has no signing key.
+        // A later boot re-derives defaults or latches if signed authority was accepted.
         let w = azos_config::cfg_serialize(buf);
         if w > 0 {
             let mut fd_table = azos_fs::ScratchFds::new();

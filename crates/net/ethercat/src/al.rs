@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! EtherCAT application-layer state machine, and the master sequence from INIT to a target state.
-//! [`Bringup`] is sans-I/O: [`Bringup::request`] names the next datagram and [`Bringup::on_reply`] takes the answer. The caller frames, sends, and chooses how long to wait between status polls.
+//! EtherCAT application-layer state machine. The master walks a slave from INIT to a target state.
+//! [`Bringup`] does no I/O. [`Bringup::request`] names the next datagram; [`Bringup::on_reply`] takes the reply.
 
 use crate::frame::{Addr, Cmd};
 use crate::reg::{self, Fmmu, SyncManager};
@@ -47,7 +47,7 @@ impl AlState {
 }
 
 /// Whether the master may request `to` while the slave is in `from` (ETG.1000.6 figure 8).
-/// Forward one step at a time, back any number, BOOT only from and to INIT. Requesting the current state is a no-op and allowed.
+/// One step forward, any number back. BOOT only from INIT, and only back to INIT.
 pub fn transition_allowed(from: AlState, to: AlState) -> bool {
     use AlState::*;
     if from == to {
@@ -66,15 +66,15 @@ pub fn transition_allowed(from: AlState, to: AlState) -> bool {
 pub enum BringupError {
     /// The target must be PRE-OP, SAFE-OP or OP.
     BadTarget,
-    /// Working counter was not 1: the slave does not answer at that station address.
+    /// Working counter was not 1. The slave did not answer at that station address.
     NoResponse,
-    /// The slave raised its error bit instead of entering `want`. `code` is the AL status code. The error was acknowledged.
+    /// The slave raised its error bit instead of entering `want`.
     Refused { want: AlState, code: u16 },
     /// The slave neither entered `want` nor raised an error within the polls.
     Timeout { want: AlState },
 }
 
-/// The datagram [`Bringup::request`] asks the caller to send: a configured-address FPRD or FPWR to this slave.
+/// The datagram [`Bringup::request`] asks the caller to send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Request {
     pub cmd: Cmd,
@@ -100,7 +100,7 @@ impl Request {
     }
 }
 
-/// What [`Bringup::request`] says to do.
+/// Next step from [`Bringup::request`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     /// Send this datagram and feed the answer to [`Bringup::on_reply`].
@@ -126,7 +126,8 @@ enum Phase {
     Failed(BringupError),
 }
 
-/// Walk the slave at its configured station address to `target`, stopping there: INIT (error acknowledge included), PRE-OP, sync managers and FMMUs, SAFE-OP, OP.
+/// Walk the slave at its configured station address to `target`, then stop.
+/// Order is INIT (error acknowledge included), PRE-OP, sync managers and FMMUs, SAFE-OP, OP.
 pub struct Bringup<'a> {
     station: u16,
     target: AlState,
@@ -138,8 +139,8 @@ pub struct Bringup<'a> {
 }
 
 impl<'a> Bringup<'a> {
-    /// `sms` and `fmmus` pair a record with its index. Written once, in PRE-OP, only when `target` is SAFE-OP or OP.
-    /// `max_polls` bounds the AL status reads per state change.
+    /// `sms` and `fmmus` pair a record with its index.
+    /// `max_polls` caps how many times AL status is read for one state change.
     pub fn new(
         station: u16,
         target: AlState,
@@ -188,7 +189,7 @@ impl<'a> Bringup<'a> {
         }
     }
 
-    /// The answer to the datagram last returned by [`Bringup::request`].
+    /// Reply to the datagram from the last [`Bringup::request`].
     pub fn on_reply(&mut self, wkc: u16, data: &[u8]) {
         if matches!(self.phase, Phase::Done | Phase::Failed(_)) {
             return;
@@ -247,7 +248,6 @@ impl<'a> Bringup<'a> {
         };
     }
 
-    /// Next phase once the slave has been confirmed in `s`.
     fn reached(&self, s: AlState) -> Phase {
         if s == self.target {
             return Phase::Done;

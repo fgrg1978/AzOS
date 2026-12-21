@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Azos backend: the same measurements over `libsys`.
-//!
-//! Deliberately thin. Anything clever here — batching, caching, a fast path
-//! that the Linux side does not get — would be measuring this file instead of
-//! the kernel.
+//! Anything the Linux side does not get, batching or a private fast path, would measure this file instead of the kernel.
 
 use super::bench_core::{
-    Abi, Ipc, Mem, Net, Proc, Role, Shell, Vdso, NET_PAYLOAD, NET_POLL_BUDGET, SPAWN_NAP_NS,
+    Abi, Ipc, Mem, Net, Proc, Role, Shell, Vdso, Random, NET_PAYLOAD, NET_POLL_BUDGET, SPAWN_NAP_NS,
 };
 use azos_libsys as sys;
 
@@ -20,10 +17,9 @@ impl super::bench_core::Threads for AzosAbi {
     const AGAIN: i64 = sys::Status::Again.to_syscall_ret();
     fn thread_spawn(entry: extern "C" fn() -> !, stack_top: usize, ctid: &'static core::sync::atomic::AtomicU32) -> i64 {
         ctid.store(u32::MAX, core::sync::atomic::Ordering::Release);
-        // The native entry is called with `(0, stack, arg)`; a body that takes
-        // nothing ignores them (the C ABI passes them in registers).
+        // The native entry is called with `(0, stack, arg)`. A body that takes nothing ignores them. The C ABI passes them in registers.
         let entry: sys::ThreadEntry = unsafe { core::mem::transmute(entry) };
-        // The handle is closed at once: the lane joins through `ctid`.
+        // The handle is dropped at once. The lane joins through `ctid`.
         match sys::thread::create(entry, stack_top, 0, ctid.as_ptr()) {
             Ok(_) => 1,
             Err(e) => -i64::from(e.code()),
@@ -45,8 +41,7 @@ impl super::bench_core::Scale for AzosAbi {
             va => Ok(va as usize),
         }
     }
-    /// The native call on a word of a mapped shm region IS the shared futex
-    /// (the kernel keys it by the mapping it resolves).
+    /// The native call on a word of a mapped shm region is the shared futex. The kernel keys it by the mapping it resolves.
     fn shared_wake(w: &core::sync::atomic::AtomicU32, n: u32) -> i64 { sys::futex_wake(w, n) as i64 }
     fn shared_wait(w: &core::sync::atomic::AtomicU32, val: u32) -> i64 { sys::futex_wait(w, val, 0) as i64 }
     fn map_cycle() -> i64 {
@@ -66,8 +61,7 @@ impl super::bench_core::Scale for AzosAbi {
 }
 
 impl super::bench_core::Handles for AzosAbi {
-    /// Nothing to acquire: the bench endpoint capability is in this task's
-    /// table from boot (`spawn_peer` resolves the same one).
+    /// Nothing to acquire. The bench endpoint capability is in this task's table from boot. `spawn_peer` resolves the same one.
     fn handle_setup(&self) -> Result<u64, i64> {
         match sys::cap_lookup(sys::ty::ENDPOINT.raw(), 1) {
             h if h > 0 => Ok(1),
@@ -82,14 +76,11 @@ impl super::bench_core::Handles for AzosAbi {
 }
 
 impl Abi for AzosAbi {
-    /// `getpid`: this kernel's cheapest ring crossing, and the one `latbench`
-    /// already uses as its floor — so the two benchmarks are quoting the same
-    /// baseline and their numbers can be read side by side.
     #[inline(always)]
     fn ctx_switches(&self) -> Option<(u64, u64)> {
         let mut buf = [0u8; sys::TASKINFO_BYTES];
         if sys::taskinfo(&mut buf) != Ok(sys::TASKINFO_BYTES) { return None; }
-        // Fields 2 and 3 of the blob: voluntary, preempted. See DOMAIN_TASKINFO.
+        // Fields 2 and 3 of the blob: voluntary, preempted.
         let g = |i: usize| u64::from_le_bytes(buf[i * 8..i * 8 + 8].try_into().unwrap());
         Some((g(2), g(3)))
     }
@@ -114,9 +105,7 @@ impl Abi for AzosAbi {
         sys::print(bytes);
     }
 
-    /// The vDSO hwcap word says which counters the kernel opened to ring 3
-    /// (Kconfig PMU_USER) and the probe found live; a bit not set is a read
-    /// that would trap.
+    /// vDSO hwcap bits the kernel opened to ring 3 (Kconfig `PMU_USER`) and the probe found live. A clear bit is a read that would trap.
     fn pmc(&self) -> u8 {
         use super::bench_core::{PMC_CYCLES, PMC_INSTR, PMC_X86_FIXED};
         let h = sys::vdso_hwcap();
@@ -133,12 +122,7 @@ impl Abi for AzosAbi {
             | (if h & f != 0 { PMC_X86_FIXED } else { 0 })
     }
 
-    /// CPU number and preempted count (slots 4 and 3 of `DOMAIN_TASKINFO`). A
-    /// task changes CPU only when it loses the CPU, and a voluntary block that
-    /// wakes on another CPU shows as a different CPU number; a preemption that
-    /// could have moved it away and back shows in the count. Equal stamps:
-    /// one CPU for the whole span (a wake that moved away and back during a
-    /// voluntary block is the one case the stamp cannot see).
+    /// CPU number and preempted count, slots 4 and 3 of `DOMAIN_TASKINFO`. A task changes CPU only when it loses the CPU. A voluntary wake that leaves and returns is the case this stamp cannot see.
     fn placement(&self) -> fn() -> Option<u64> {
         fn stamp() -> Option<u64> {
             let mut buf = [0u8; sys::TASKINFO_BYTES];
@@ -162,91 +146,46 @@ impl Abi for AzosAbi {
 }
 
 impl Ipc for AzosAbi {
-    /// The peer is an **exec'd image**, not a `fork()`ed child, and
-    /// `Role::Server` is therefore never returned on this ABI.
-    ///
-    /// **Why it had to change.** A forked child
-    /// cannot be addressed by capability: it inherits no capability table
-    /// (`sched::process::sys_fork_impl` touches none) and an endpoint's owner
-    /// is fixed when the capability is SEEDED, by image name. Retiring
-    /// `SYS_IPC_FAST_CALL` required this lane to stop naming a TID, and
-    /// that required the peer to become `VSSRV.ELF`.
-    ///
-    /// **This changes what the lane measures**, and not only its addressing:
-    /// the peer is now a separate address space rather than a COW fork of
-    /// this one. The figure is not comparable with the published 2,806 for
-    /// that reason as well.
-    ///
-    /// The returned `u64` is a capability HANDLE, not a TID. `round_trip`
-    /// below is the only reader and passes it to `SYS_IPC_CALL`.
+    /// The peer is exec'd `VSSRV.ELF`, so `Role::Server` is never returned. The `u64` is a capability handle, not a TID.
+    /// A forked child inherits no capability table, and an endpoint's owner is fixed at seed time by image name. The peer is a separate address space, so the figure is not the published 2,806.
     fn spawn_peer(&self) -> Option<Role> {
         let path = sys::cstr!(b"/fat/VSSRV.ELF");
         let launch = sys::domain::launch_for(path).ok()?;
         if sys::spawn_ex(launch, path, None) <= 0 {
             return None;
         }
-        // Pool index 1 is `endpoint.bench`; 0 is `endpoint.demo`. Ring 3 has
-        // no by-name endpoint lookup, so this depends on the order of the
-        // topology rows (the boot creates their endpoints in it before any
-        // spawn) — which `tests/host/topology-tests` asserts, so a
-        // reordering fails a test instead of pointing this benchmark at the
-        // wrong service.
+        // Pool index 1 is `endpoint.bench`. 0 is `endpoint.demo`. Ring 3 has no by-name lookup, so this is the topology row order. A reorder fails the topology test instead of aiming this bench at the wrong service.
         match sys::cap_lookup(sys::ty::ENDPOINT.raw(), 1) {
             h if h > 0 => Some(Role::Client(h as u64)),
             _ => None,
         }
     }
 
-    /// One `SYS_IPC_CALL`: request, block, and collect the reply in a
-    /// single ring crossing. That this is *one* syscall where the Linux side
-    /// needs two is the thing being measured.
-    ///
-    /// `peer` is a `Cap<Endpoint>` handle, not a TID — see `spawn_peer`. The
-    /// kernel resolves it through this task's own capability table, so a
-    /// caller holding no endpoint capability can reach nothing, which is the
-    /// property 108 never had and the reason this lane moved.
+    /// One `SYS_IPC_CALL`: request, block, and the reply. The Linux side needs two syscalls. That difference is what this measures.
+    /// `peer` is a `Cap<Endpoint>` handle, resolved through this task's own capability table. No endpoint capability reaches nothing.
     #[inline(always)]
     fn round_trip(&self, peer: u64, val: u64) -> Result<u64, i64> {
         // SAFETY: `peer` is the non-zero handle `spawn_peer` looked up.
         let ep = unsafe { sys::CapRef::<sys::targets::Endpoint>::from_raw_unchecked(peer as u32) };
-        // The error is not decoded here: a failed round trip is retried and
-        // never timed, and a decode would cost the timed path its frame.
+        // A failed round trip is retried and never timed. Decoding the error here would cost the timed path its frame.
         match sys::ipc::call(ep, [val, 0, 0, 0]) {
             Ok(r) => Ok(r[0]),
             Err(_) => Err(-1),
         }
     }
 
-    /// The server half, written the way a real server is: `SYS_IPC_REPLY_ACCEPT`
-    /// answers one request and takes the next in a single ring crossing, so a
-    /// round trip is TWO traps (the client's call, the server's reply-and-accept)
-    /// rather than three. That is seL4's `Call` + `ReplyRecv` pair, which is the
-    /// figure its published IPC numbers describe; a server that replies and then
-    /// accepts as two calls pays a whole extra trap per exchange for nothing.
-    ///
-    /// **This changed what `ipc-roundtrip` measures.** The server
-    /// used to reply and accept separately (3,706 instructions per round trip at
-    /// one hart, 4,021 before the TID lookup change). Recorded because
-    /// a lane that quietly measures a different protocol is how a "win" is born.
-    /// **Unreachable on this ABI.** Since the peer became
-    /// an exec'd image (`VSSRV.ELF`), so `spawn_peer` never answers
-    /// `Role::Server` and nothing calls this.
-    ///
-    /// It exits rather than serving, and that is the point: carrying the loop
-    /// here would put `SYS_IPC_ACCEPT`, `_REPLY` and `_REPLY_ACCEPT` in
-    /// `VSBENCH.ELF`'s seccomp profile — authority the client does not need,
-    /// which `tests/host/seccomp-tests` correctly refuses to let a row grant.
+    /// Unreachable. `spawn_peer` never returns `Role::Server`. The loop lives in `VSSRV.ELF`.
+    /// Carrying it here would put `SYS_IPC_ACCEPT`, `_REPLY` and `_REPLY_ACCEPT` in this image's seccomp profile, authority the client does not have.
     fn serve(&self, _bound: u64) -> ! {
         sys::println(b"[vsbench] BUG: serve() reached; the peer is VSSRV.ELF");
         sys::exit(2);
-        #[allow(unreachable_code)]
+        #[expect(unreachable_code, reason = "The peer entry keeps a fallback after the exit syscall")]
         loop {}
     }
 }
 
 impl Mem for AzosAbi {
-    /// Anonymous memory placed by the kernel, read-write (the Linux side's
-    /// `PROT_READ | PROT_WRITE`).
+    /// Anonymous memory placed by the kernel, read-write. The Linux side uses `PROT_READ | PROT_WRITE`.
     fn map(&self, len: u64) -> Result<u64, i64> {
         sys::mem::map_anon(len as usize, sys::Prot::READ_WRITE).map(|p| p.as_ptr() as u64).map_err(|e| e.word() as i64)
     }
@@ -263,7 +202,7 @@ impl Proc for AzosAbi {
     }
 
     fn brk_grow(&self, delta: u64) -> Result<u64, i64> {
-        // AzOS has no program break: the heap grows by mapping a page.
+        // There is no program break. The heap grows by mapping a page.
         self.map(delta)
     }
 
@@ -279,8 +218,7 @@ impl Proc for AzosAbi {
     fn exit_child(&self) -> ! { sys::exit(0) }
 
     fn fork_exit(&self) -> Result<(), i64> {
-        // The full cycle, the child's exit inside the caller's window: see
-        // `Proc::fork_exit`.
+        // The child's exit stays inside the caller's window.
         self.fork_exit_wait()
     }
 
@@ -291,20 +229,13 @@ impl Proc for AzosAbi {
             tid if tid > 0 => tid,
             e => return Err(e as i64),
         };
-        // A forked child has no handle (no spawn minted one), so it is reaped by
-        // the wait for any child, which answers its id. This task has this one
-        // child at a time, so that is the Linux side's `wait4(pid, ..)`: another
-        // id would be a notice left by an earlier lane, and is reported.
-        //
-        // `Pending` (`TimedOut`) means "no child has finished yet"; `NotHeld` means there
-        // is no child to wait for, and no amount of polling changes that — so
-        // an unexpected `NotHeld` is reported rather than spun on.
+        // A forked child has no handle, so it is reaped by the wait for any child. This task has one child at a time. Another id is a notice an earlier lane left.
+        // `NotHeld` means there is no child, and polling will not create one.
         for _ in 0..POLL_BOUND {
             match sys::domain::reap_any(0) {
                 Ok((t, _)) if t.raw() == child as u32 => return Ok(()),
                 Ok(_) => return Err(LANE_OTHER_CHILD),
-                // Notices are kept until reaped, so this is a real loss and
-                // not a slow child.
+                // Notices are kept until reaped, so this is a real loss, not a slow child.
                 Err(sys::call_error::WaitError::NotHeld) => return Err(-2003),
                 Err(_) => {}
             }
@@ -314,23 +245,17 @@ impl Proc for AzosAbi {
     }
 }
 
-/// The fork lane reaped a child that is not the one it forked: a notice an
-/// earlier lane left.
+/// The fork lane reaped a child that is not the one it forked. An earlier lane left the notice.
 const LANE_OTHER_CHILD: i64 = -2004;
 /// The spawn lane's spawn gave no Domain handle to wait on.
 const LANE_NO_HANDLE: i64 = -2006;
 
-/// The image the `spawn+wait` lane starts, NUL-terminated for
-/// `SYS_SPAWN_EX`: the shell's multicall tool, which the volume carries for
-/// this lane (`$AZOS_OUT/build/disk-vsbench.img`). `VSBENCH.ELF` runs under the
-/// `autorun` row, which grants `Cap<Launch>` on it in QEMU builds only
-/// (`azos_topology`, feature `ipc-endpoint-canary`).
+/// Image the `spawn+wait` lane starts, NUL-terminated for `SYS_SPAWN_EX`. The autorun row grants `Cap<Launch>` on it in QEMU builds only (feature `ipc-endpoint-canary`).
 const SPAWN_IMAGE: &[u8] = b"/fat/TOOLBOX.ELF\0";
 /// argv: the applet that exits 0 at once.
 const SPAWN_ARGV: &[u8] = b"true\0";
 
-/// The lane's launch grant on [`SPAWN_IMAGE`], looked up once and held, as a
-/// native spawner holds its grants: the lookup is not what the lane measures.
+/// Launch grant on [`SPAWN_IMAGE`], looked up once. The lookup is not what the lane measures.
 static SPAWN_LAUNCH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 fn spawn_launch() -> Result<sys::CapRef<'static, sys::targets::Launch>, i64> {
@@ -342,18 +267,12 @@ fn spawn_launch() -> Result<sys::CapRef<'static, sys::targets::Launch>, i64> {
     Ok(l)
 }
 
-/// The trap entry this program registers to be allowed to fork. The copy of
-/// an address space is the foreign-ABI family's (`SYS_FOREIGN_FORK`): only a
-/// thread that registered an entry may ask, and a native program creates a
-/// process with `SYS_SPAWN_EX`. The lanes below that need a peer which is a
-/// COPY of this process (it shares the pipes and statics it set up before
-/// the fork, the same code on both kernels) register one; it is never
-/// entered, as this program resumes into no foreign program.
+/// Entry registered so `SYS_FOREIGN_FORK` is allowed. Only a thread that registered one may ask. It is never entered.
+/// The lanes that need a copy of this process share the pipes and statics set up before the fork. A native program creates a process with `SYS_SPAWN_EX`.
 extern "C" fn fork_gate_entry() -> ! {
     sys::exit(1)
 }
 
-/// Register [`fork_gate_entry`] once.
 /// A typed pipe transfer as the lane's word: the count, or the negative status.
 fn io_word(r: Result<usize, sys::call_error::IoError>) -> isize {
     r.map_or_else(|e| e.word(), |n| n as isize)
@@ -380,16 +299,13 @@ impl Shell for AzosAbi {
             argc: 1,
             ..sys::SpawnReq::default()
         };
-        // The native idiom: the spawn mints the child's `Cap<Domain>`, the
-        // wait takes it, and the handle is closed after (the Linux side's pid
-        // is freed by its `waitpid`).
+        // The spawn mints the child's `Cap<Domain>` and the wait takes it. The Linux side frees the pid in `waitpid`.
         let child = match sys::domain::spawn(spawn_launch()?, SPAWN_IMAGE, Some(&mut req)) {
             Ok(c) => c,
             Err(e) => return Err(-i64::from(e.code())),
         };
         let Some(task) = child.task.as_ref() else { return Err(LANE_NO_HANDLE) };
-        // Targeted, polled, and a SLEEP between looks (`SPAWN_NAP_NS`): the
-        // child runs below this task's priority.
+        // Sleep between looks (`SPAWN_NAP_NS`). The child runs below this task's priority.
         for _ in 0..POLL_BOUND {
             let r = sys::domain::wait(task.as_ref(), 0);
             if let Ok(status) = r {
@@ -404,8 +320,7 @@ impl Shell for AzosAbi {
     }
 
     fn pipe_open(&self) -> Result<(u64, u64), i64> {
-        // A byte ring in a shared region (`azos_libsys::pipe`): the ends are
-        // tokens, read and written with no kernel entry.
+        // A byte ring in a shared region. The ends are tokens, read and written with no kernel entry.
         match sys::pipe::create() {
             Ok(ends) => Ok((ends[0] as u64, ends[1] as u64)),
             Err(e) => Err(e.word() as i64),
@@ -448,13 +363,11 @@ impl Shell for AzosAbi {
         Ok(())
     }
 
-    /// No native `dup`: a handle is not a number with aliases (the C
-    /// library's `dup` is a copy in its own descriptor table).
+    /// No native `dup`. A handle is not a number with aliases. The C library copies inside its own descriptor table.
     fn file_dup_close(&self, _fd: u64) -> Option<Result<(), i64>> {
         None
     }
 
-    /// `VSBENCH.ELF` opened read-only.
     fn file_hold(&self) -> Result<u64, i64> {
         let h = open_root(b"/fat/VSBENCH.ELF ", sys::OpenFlags::READ);
         if h < 0 {
@@ -468,7 +381,8 @@ impl Shell for AzosAbi {
     }
 
     fn tmp_setup(&self) -> Result<(), i64> {
-        // The tree grant on `/tmp` admits the create.
+        // The autorun row's scratch tree grant is what admits the create.
+        scratch_ready();
         let h = open_root(TMP_PATH, sys::OpenFlags::READ_WRITE | sys::OpenFlags::CREATE);
         if h < 0 {
             return Err(h as i64);
@@ -511,10 +425,21 @@ impl Shell for AzosAbi {
     }
 }
 
-/// `tmp-ord`'s file: tmpfs, under the autorun row's `/tmp` tree grant.
-const TMP_PATH: &[u8] = b"/tmp/VSB.TMP\0";
-/// `uaccess-read-*`'s file: tmpfs, under the same grant.
-const UA_PATH: &[u8] = b"/tmp/VSBUA.TMP\0";
+/// The autorun row's scratch: the tree itself where it is private (the
+/// loader made it), a directory of a shared `/tmp` otherwise, made here.
+const SCRATCH_DIR: &[u8] = b"tmp/captest.d\0";
+/// `tmp-ord`'s file: tmpfs, beneath the scratch.
+const TMP_PATH: &[u8] = b"/tmp/captest.d/VSB.TMP\0";
+/// `uaccess-read-*`'s file, beside it.
+const UA_PATH: &[u8] = b"/tmp/captest.d/VSBUA.TMP\0";
+
+fn scratch_ready() {
+    if let Ok(root) = sys::fs::root() {
+        if sys::fs::stat_at(root, SCRATCH_DIR).is_err() {
+            let _ = sys::fs::mkdir_at(root, SCRATCH_DIR);
+        }
+    }
+}
 /// Bytes per native `read`/`write` call: the ABI's clamp.
 const UA_CALL_MAX: usize = 4096;
 
@@ -525,10 +450,7 @@ impl super::bench_core::Uaccess for AzosAbi {
         sys::futex_wait(w, wrong, 0) as i64
     }
 
-    /// `NODE_STATAT` beneath the root directory, straight: `sys::posix::stat_at`
-    /// first scans the name for its NUL in ring 3, which the Linux side
-    /// (`newfstatat(AT_FDCWD, ..)`) does not do. The kernel copies the whole
-    /// name before it resolves it.
+    /// `NODE_STATAT` under the root. `sys::posix::stat_at` scans for the NUL in ring 3, which Linux `newfstatat` does not. The kernel copies the whole name before it resolves it.
     fn ua_cstr(&self, path: &[u8]) -> i64 {
         let mut st = [0u8; 64];
         let root = match sys::fs::root() {
@@ -540,6 +462,7 @@ impl super::bench_core::Uaccess for AzosAbi {
     }
 
     fn ua_file_setup(&self) -> Result<(), i64> {
+        scratch_ready();
         let h = open_root(UA_PATH, REWRITE);
         if h < 0 {
             return Err(h as i64);
@@ -579,58 +502,49 @@ impl super::bench_core::Uaccess for AzosAbi {
 /// `file-write`: a FAT32 file on the boot disk.
 const DISK_PATH: &[u8] = b"/fat/VSBW.DAT\0";
 
-/// Poll attempts before `fork_exit_wait` gives up.
-///
-/// Sized to be unreachable in a working system and small enough that a broken
-/// one fails in seconds instead of hanging the gate.
+/// Poll attempts before `fork_exit_wait` gives up. Unreachable when healthy, and short enough that a broken run fails the gate.
 const POLL_BOUND: u32 = 100_000;
 
+/// The entropy endpoint, looked up once by `random_open`; 0 before.
+static ENTROPY_EP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+impl Random for AzosAbi {
+    fn random_open(&self) -> bool {
+        let Some(ep) = sys::dev::lookup(sys::dev::key::ENTROPY, 0) else { return false };
+        ENTROPY_EP.store(ep, core::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    #[inline(always)]
+    fn random(&self, buf: &mut [u8]) -> bool {
+        sys::dev::entropy_read(ENTROPY_EP.load(core::sync::atomic::Ordering::Relaxed), buf).is_ok()
+    }
+}
+
 impl Vdso for AzosAbi {
-    /// The page is mapped into every process, and `vdso_uptime_ticks` returns
-    /// 0 if the magic does not match. A 0 here would mean "no vDSO", not "the
-    /// clock reads zero": the counter is monotonic and has already advanced by
-    /// the time this runs.
+    /// `vdso_uptime_ticks` is 0 when the page magic does not match. By the time this runs the counter has advanced, so 0 means there is no vDSO.
     fn vdso_ready(&self) -> bool {
         sys::vdso_uptime_ticks() != 0
     }
 
     #[inline(always)]
     fn clock_vdso(&self) -> u64 {
-        // **Exact nanoseconds**, not the page's cooked value.
-        //
-        // This used to be `vdso_uptime_ms()`, which is cheap (28 ns) and hands
-        // back a number with **10 ms granularity**: refreshed by the ISR at
-        // 100 Hz. Comparing that with Linux's `__vdso_clock_gettime`, which
-        // gives exact nanoseconds, was comparing two different products under
-        // the same label.
-        //
-        // It now does what Linux does: read `rdtime` and convert with the
-        // frequency the page publishes. Same product, so the price can finally
-        // be compared.
+        // Exact nanoseconds: `rdtime` converted with the frequency the page publishes. `vdso_uptime_ms` is 10 ms, refreshed at 100 Hz, which is a different product from Linux `__vdso_clock_gettime`.
         sys::vdso_now_ns()
     }
 
     #[inline(always)]
     fn clock_syscall(&self) -> u64 {
-        // `DOMAIN_UPTIME`: the SAME quantity the page serves, via the trap.
-        // Them being the same quantity is what makes the ratio mean anything:
-        // if one gave ticks and the other milliseconds, the difference would
-        // include the conversion arithmetic and not just the mechanism.
+        // `DOMAIN_UPTIME`, the same quantity the page serves, through the trap. Different units would fold the conversion into the ratio.
         sys::uptime_ecall() as u64
     }
 
-    /// This kernel does not publish CPU identity in the vDSO page.
-    ///
-    /// Reported as absent rather than improvising an equivalent: the Linux
-    /// vDSO serves `getcpu`, and our not doing so is precisely the kind of
-    /// difference this lane exists to show.
+    /// No CPU identity in the vDSO page. Reported absent. The Linux vDSO serves `getcpu`, and a substitute would hide that.
     fn cpu_vdso(&self) -> Option<u64> { None }
     fn cpu_syscall(&self) -> Option<u64> { None }
 }
 
-/// The process's local socket, set by `net_setup`. An `UnsafeCell` rather than
-/// `static mut` to avoid the `static_mut_refs` lint — this tree treats warnings
-/// as failures.
+/// The process's local socket, set by `net_setup`. `UnsafeCell` rather than `static mut`: this tree rejects `static_mut_refs`.
 struct NetSlot(core::cell::UnsafeCell<(isize, bool)>);
 unsafe impl Sync for NetSlot {}
 static NET: NetSlot = NetSlot(core::cell::UnsafeCell::new((-1isize, false)));
@@ -638,14 +552,12 @@ static NET: NetSlot = NetSlot(core::cell::UnsafeCell::new((-1isize, false)));
 static EGRESS: NetSlot = NetSlot(core::cell::UnsafeCell::new((-1isize, false)));
 /// The TCP bulk lanes' stream (`tcp_open`).
 static TCP: NetSlot = NetSlot(core::cell::UnsafeCell::new((-1isize, false)));
-/// How many sends the current TCP bulk stream had refused (see `tcp_send`).
+/// Sends the current TCP bulk stream answered with a refusal. See `tcp_send`.
 static TCP_REFUSED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 impl Net for AzosAbi {
     fn net_ready(&self) -> bool {
-        // With no IP assigned there is no local delivery: the loopback in
-        // `ip::send` is conditioned on `dst == our_ip` and with `0.0.0.0` it is
-        // deliberately off.
+        // With no address there is no local delivery. Loopback in `ip::send` requires `dst == our_ip`, and `0.0.0.0` leaves it off.
         sys::net_getip() > 0
     }
 
@@ -671,9 +583,7 @@ impl Net for AzosAbi {
         let out = [0xA5u8; NET_PAYLOAD];
         if sys::send_typed(fd as u32, &out) != NET_PAYLOAD as isize { return None; }
 
-        // Poll with yield: this kernel's `recv` does not block. The Linux side
-        // does the same with `MSG_DONTWAIT` so the comparison is of one
-        // algorithm and not "blocking versus polling".
+        // `recv` does not block, so this polls and yields. The Linux side uses `MSG_DONTWAIT` for the same algorithm.
         let mut buf = [0u8; NET_PAYLOAD];
         for _ in 0..NET_POLL_BUDGET {
             let n = sys::recv_typed(fd as u32, &mut buf);
@@ -719,15 +629,13 @@ impl Net for AzosAbi {
         super::bench_core::parse_port(&buf[..n as usize])
     }
 
-    /// The source port is the kernel's: `connect` asks for local port 0 and
-    /// the TCP layer picks a free ephemeral one, so back-to-back streams
-    /// never share a 4-tuple.
+    /// `connect` asks for local port 0. The TCP layer picks a free ephemeral port, so back-to-back streams never share a 4-tuple.
     fn tcp_open(&self, port: u16) -> Result<(), i64> {
         use core::sync::atomic::Ordering::Relaxed;
         let fd = sys::socket_typed(sys::SocketKind::TCP4, None);
         if fd < 0 { return Err(-2000 + fd as i64); }
         TCP_REFUSED.store(0, Relaxed);
-        // Blocks until the handshake completes (or fails).
+        // Blocks until the handshake completes or fails.
         let rc = sys::connect_typed(fd as u32, &sys::SockAddr::v4(super::bench_core::TCP_HOST_IP, port), sys::NO_DEADLINE);
         if rc != 0 {
             let _ = sys::close_typed(fd as u32);
@@ -737,18 +645,8 @@ impl Net for AzosAbi {
         Ok(())
     }
 
-    /// 0 when the send window or buffer is full; this kernel copies at most
-    /// 1460 bytes per call.
-    ///
-    /// **-1 is answered as 0 and counted.** `tcp::send_data` answers -1 both
-    /// for a connection that cannot send and for a segment that did not leave
-    /// (`send_segment_with_window` failed, e.g. the NIC's TX ring full: it
-    /// takes the bytes back, so nothing of the call is in the stream and the
-    /// connection is intact). The lane cannot tell them apart from the
-    /// return value, so it does not try: a dead connection is caught by the
-    /// lane's next `recv`, which answers -1 for it, and a stream that stops
-    /// moving fails on `TCP_STALL_NS`. The count is printed with the lane
-    /// (`sends refused`); 0 in every run so far.
+    /// 0 when the send window or buffer is full. This kernel copies at most 1460 bytes per call.
+    /// -1 is answered as 0 and counted. `tcp::send_data` uses -1 both when the connection cannot send and when the segment did not leave (the bytes come back, the connection stays up). The next `recv` catches a dead connection. A stream that stops moving fails on `TCP_STALL_NS`.
     #[inline(always)]
     fn tcp_send(&self, buf: &[u8]) -> isize {
         let (fd, ok) = unsafe { *TCP.0.get() };
@@ -765,8 +663,7 @@ impl Net for AzosAbi {
         TCP_REFUSED.load(core::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Runs the stack's receive path (`net_poll`) first, then reads at most
-    /// 4096 bytes; -1 once the peer has closed and nothing is left.
+    /// Runs the stack's receive path (`net_poll`) first, then at most 4096 bytes. -1 once the peer has closed and nothing is left.
     #[inline(always)]
     fn tcp_recv(&self, buf: &mut [u8]) -> isize {
         let (fd, ok) = unsafe { *TCP.0.get() };

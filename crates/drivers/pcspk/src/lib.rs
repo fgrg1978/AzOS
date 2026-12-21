@@ -1,37 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The PC speaker: every PC's buzzer, as the buzzer chip logic's [`Pwm`]
-//! channel (`crates/drivers/buzzer`).
-//!
-//! The tone is the 8254 PIT's channel 2 in mode 3 (a square wave, 50% duty,
-//! at 1.193182 MHz / divisor), and port 0x61 gates it: bit 0 (`GATE2`) runs
-//! the counter, bit 1 (`SPKR`) connects its output to the speaker. Bit 5
-//! reads the counter's output (`OUT2`), which is how [`PcSpeaker::counter_runs`]
-//! proves the channel ticks without a sound (gate on, speaker off). Linux's
-//! `pcspkr` driver and its `pit_*` helpers drive the same three ports.
-//!
-//! Pure over [`PortIo`] (the two port accessors), so a host test drives it
-//! against a scripted 8254; the ring-3 host (`userspace/drivers/buzz_drv`)
-//! hands it the ports its topology row grants (`ioport.66.2`, PIT channel 2
-//! and the mode register; `ioport.97.1`, port 0x61).
-//!
-//! Port 0x61 also holds the NMI enables for parity and channel errors (bits
-//! 2 and 3) and the refresh toggle (bit 4): every write here keeps the bits
-//! it read except the two it means to change. The mode register (0x43) is
-//! shared with channels 0 and 1: every mode word written here names channel 2.
+//! PC speaker: 8254 PIT channel 2, mode 3, 1.193182 MHz / divisor. Port 0x61 bit 0 gates the counter, bit 1 connects the speaker, bit 5 reads `OUT2`.
+//! Writes to 0x61 keep every other bit (NMI enables in bits 2 and 3, refresh toggle in bit 4). The mode word always names channel 2.
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 use azos_buzzer::{Pwm, DUTY_PCT};
 use azos_drvkit::PortIo;
 
 /// PIT channel 2's counter (lobyte, then hibyte).
 pub const PORT_CH2: u16 = 0x42;
-/// The PIT's mode register.
 pub const PORT_MODE: u16 = 0x43;
-/// The PC's system control port B: the speaker gate and data bits.
+/// System control port B: speaker gate and data, plus the bits a write must leave alone.
 pub const PORT_GATE: u16 = 0x61;
-/// The first port and the count of each range the driver needs.
 pub const RANGE_PIT: (u16, u16) = (PORT_CH2, 2);
 pub const RANGE_GATE: (u16, u16) = (PORT_GATE, 1);
 
@@ -40,20 +22,17 @@ pub const PIT_HZ: u64 = 1_193_182;
 
 /// Mode word: channel 2, lobyte then hibyte, mode 3 (square wave), binary.
 const MODE_CH2_SQUARE: u8 = 0b10_11_011_0;
-/// Port 0x61 bits.
 const GATE2: u8 = 1 << 0;
 const SPKR: u8 = 1 << 1;
 const OUT2: u8 = 1 << 5;
 
-/// The divisor for a period of `period_ns`, rounded to the nearest; `None`
-/// when no divisor gives it (mode 3 counts 2..=65536, written 0 for 65536:
-/// this driver keeps to 2..=65535, 18.2 Hz to 596 kHz).
+/// Nearest divisor for `period_ns`, or `None` if none fits.
+/// Mode 3 counts 2..=65536 (written 0); this driver keeps 2..=65535, 18.2 Hz to 596 kHz.
 pub fn divisor(period_ns: u32) -> Option<u16> {
     let d = (period_ns as u64 * PIT_HZ + 500_000_000) / 1_000_000_000;
     (2..=u16::MAX as u64).contains(&d).then_some(d as u16)
 }
 
-/// The speaker over `P`.
 pub struct PcSpeaker<P: PortIo> {
     ports: P,
 }
@@ -63,7 +42,7 @@ impl<P: PortIo> PcSpeaker<P> {
         PcSpeaker { ports }
     }
 
-    /// The ports back, to give them up (a speaker whose check failed).
+    /// Hand the ports back (a speaker whose check failed).
     pub fn into_ports(self) -> P {
         self.ports
     }
@@ -80,11 +59,8 @@ impl<P: PortIo> PcSpeaker<P> {
         self.ports.outb(PORT_GATE, (v & !clear) | set);
     }
 
-    /// Does channel 2 tick? Programs `period_ns` with the counter gated on
-    /// and the speaker off (no sound), and reads `OUT2` up to `reads` times:
-    /// true once it was seen at both levels. Leaves the gate off. A machine
-    /// with no PIT channel 2 behind port 0x61 (a floating bus reads 0xFF, a
-    /// level that never changes) answers false.
+    /// Programs `period_ns` with the gate on and the speaker off, then reads `OUT2` up to `reads` times.
+    /// True once both levels were seen. Leaves the gate off. No PIT channel 2 behind port 0x61 (a floating bus reads 0xFF, a level that never changes) answers false.
     pub fn counter_runs(&mut self, period_ns: u32, reads: u32) -> bool {
         let Some(d) = divisor(period_ns) else { return false };
         self.gate(0, GATE2 | SPKR);

@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The JH7110 SYS and AON pad controllers against hand-written register
-//! traces. Register positions are the ones of TRM 2.8.7 / 2.8.8 (doen T2-579..
-//! T2-594, dout T2-595..T2-610, sig_in T2-611..T2-633, pad configuration
-//! T2-651.., function select T2-746..T2-751; AON T2-753..T2-755, T2-765..
-//! T2-772, T2-787); the worked examples are TRM 2.7.6.3.2's (UART0 RX on
-//! GPIO11 with GPI 14, SDIO1 data 0 on GPIO12 with GPO 58, GPEN 20, GPI 45).
+//! Register positions are the ones of TRM 2.8.7 / 2.8.8 (doen T2-579..T2-594, dout T2-595..T2-610, sig_in T2-611..T2-633, pad configuration T2-651.., function select T2-746..T2-751; AON T2-753..T2-755, T2-765..T2-772, T2-787).
+//! The worked examples are TRM 2.7.6.3.2's (UART0 RX on GPIO11 with GPI 14, SDIO1 data 0 on GPIO12 with GPO 58, GPEN 20, GPI 45).
 use crate::support::*;
 use azos_soc::consumer::Sel;
 use azos_soc::effect::{Class, Effect, Op, KIND_PINCTRL};
@@ -85,8 +81,7 @@ fn the_default_state_programs_both_blocks_in_the_trace_the_tables_give() {
     let fdt = Fdt::parse(&blob).unwrap();
     let (log, bus) = rig();
     let mut fx = Sink::new(&log);
-    // Registers as the hardware leaves them: the TX pad's doen field is set,
-    // GPIO5 pad config is the reset value of GPIO1..3-like pads (IE, PU).
+    // Registers as the hardware leaves them: the TX pad's doen field is set, GPIO5 pad config is the reset value of GPIO1..3-like pads (IE, PU).
     bus.set(SYS + 0x04, 0x0000_3f00);
     bus.set(SYS + 0x120 + 4 * 5, 0x0000_0009);
     let mut sys = Jh7110Iomux::from_dt(&fdt, fdt.by_phandle(SYS_PH).unwrap(), &mut bus.windows()).unwrap();
@@ -119,13 +114,11 @@ fn the_default_state_programs_both_blocks_in_the_trace_the_tables_give() {
             pe(Op::SetConf, 0, 5, Conf::Schmitt(true).wire()),
             Ev::R(SYS + 0x134),
             Ev::W(SYS + 0x134, 0x0000_0045),
-            // GPIO11 RX. No GPO. sig_in of GPI 14: reg 0x80 + 4 * (14 / 4),
-            // lane 2, 7 bits, value pad + 2 = 13 (TRM 2.7.6.3.2).
+            // GPIO11 RX. No GPO. sig_in of GPI 14: reg 0x80 + 4 * (14 / 4), lane 2, 7 bits, value pad + 2 = 13 (TRM 2.7.6.3.2).
             pe(Op::SetMux, 0, rx, 0),
             Ev::R(SYS + 0x8c),
             Ev::W(SYS + 0x8c, 13 << 16),
-            // doen of GPIO11: reg 0x08, lane 3, value 1 ("input without a
-            // GPEN signal is fixed to 1").
+            // doen of GPIO11: reg 0x08, lane 3, value 1 ("input without a GPEN signal is fixed to 1").
             Ev::R(SYS + 0x08),
             Ev::W(SYS + 0x08, 1 << 24),
             pe(Op::SetBias, 0, 11, Bias::PullUp as u64),
@@ -134,8 +127,7 @@ fn the_default_state_programs_both_blocks_in_the_trace_the_tables_give() {
             pe(Op::SetConf, 0, 11, Conf::InputEnable(true).wire()),
             Ev::R(SYS + 0x120 + 4 * 11),
             Ev::W(SYS + 0x120 + 4 * 11, 0x0000_0009),
-            // AON RGPIO2 (pin 3, index 2): dout reg 0x4 lane 2 (4 bits), GPI 1
-            // reg 0x8 lane 1 (3 bits) value 2 + 2, doen reg 0x0 lane 2 (3 bits).
+            // AON RGPIO2 (pin 3, index 2): dout reg 0x4 lane 2 (4 bits), GPI 1 reg 0x8 lane 1 (3 bits) value 2 + 2, doen reg 0x0 lane 2 (3 bits).
             pe(Op::SetMux, 1, rg, 0),
             Ev::R(AON + 0x4),
             Ev::W(AON + 0x4, 4 << 16),
@@ -203,7 +195,6 @@ fn bias_is_one_write_that_never_has_both_pulls_on() {
     assert_eq!(bus.reg(pad), 0x11);
     sys.set_bias(0, Bias::Disable).unwrap();
     assert_eq!(bus.reg(pad), 0x01);
-    // Every change is one write of the register.
     assert_eq!(log.writes().len(), 3);
     // The pad has no bus-hold.
     assert_eq!(sys.set_bias(0, Bias::BusHold), Err(Error::Unsupported));
@@ -214,7 +205,7 @@ fn bias_is_one_write_that_never_has_both_pulls_on() {
 fn drive_strength_input_enable_and_schmitt_are_their_own_fields() {
     let (_log, bus) = rig();
     let mut sys = Jh7110Iomux::sys(win_at(&bus, SYS));
-    let pad = SYS + 0x120 + 4 * 20; // GPIO20
+    let pad = SYS + 0x120 + 4 * 20;
     bus.set(pad, 0xff); // everything on, DS = 0b11
     for (ma, ds) in [(2u32, 0u32), (4, 1), (8, 2), (12, 3)] {
         sys.set_conf(20, Conf::DriveStrength(ma)).unwrap();
@@ -298,7 +289,6 @@ fn function_select_is_a_field_at_the_place_the_tables_give() {
     assert!(log.writes().is_empty());
 }
 
-/// A controller that implements only what the trait requires.
 struct Bare;
 impl PinctrlOps for Bare {
     fn pin_of(&self, word: u32) -> u32 {
@@ -339,12 +329,9 @@ fn a_refused_configuration_writes_nothing() {
     pc.add(fdt.by_phandle(SYS_PH).unwrap(), &mut sys).unwrap();
     let r = pc.select(&mut fx, &fdt, by_path(&fdt, "/soc/serial@10000000").unwrap(), Sel::Index(0));
     assert_eq!(r, Err(Error::Refused(77)));
-    // The mux (dout, doen) and the bias of the TX pad went ahead; nothing
-    // was written for the refused drive strength or anything after it.
+    // The mux (dout, doen) and the bias of the TX pad went ahead. Nothing was written for the refused drive strength or anything after it.
     assert_eq!(log.writes(), [(SYS + 0x44, 20 << 8), (SYS + 0x04, 0), (SYS + 0x134, 0)]);
 }
-
-// ---- the boot step ----
 
 mod boot {
     use super::*;
@@ -368,13 +355,11 @@ mod boot {
         assert_eq!(windows, [SYS, AON]);
         let mut soc = Soc::build(&mut st, &fdt, &mut azos_soc::regulator::Io { i2c: None }, &mut fx);
         assert_eq!((soc.report.pin_controllers, soc.report.dropped), (2, 0), "{:?}", soc.report);
-        // The manager the boot step built selects the consumer's state.
         soc.pins.select(&mut fx, &fdt, u, Sel::Name("default")).unwrap();
         assert!(log.writes().contains(&(SYS + 0x44, 20 << 8)));
         assert!(log.writes().contains(&(AON + 0x0, 5 << 16)));
 
-        // The always-on window refused: that controller is dropped, and the
-        // state that needs it no longer resolves.
+        // The always-on window refused: that controller is dropped, and the state that needs it no longer resolves.
         let (log, bus) = rig();
         let mut st = Storage::new();
         let w = st.scan(&fdt, Families { jh7110: true, k1: false }, bus.windows_refusing(|base| base == AON));

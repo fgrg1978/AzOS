@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# fs-ext4: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+kernel/src/boot/ext4.rs	fs-ext4
+userspace/lib/ext4/**	fs-ext4
+userspace/services/ext4d/**	fs-ext4
+tests/host/ext4-tests/**	fs-ext4
+tools/image/make_ext4_fixture.py	fs-ext4
+tools/gate/rows/fs-ext4.{sh,tsv,d/**}	fs-ext4
+tools/lint/areas/fs-ext4/**	fs-ext4

@@ -1,27 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `window`: put a window on the screen through the compositor (Kconfig
-//! `COMPOSITOR`), a client of the `Compositor` object (`azos_compositor`) that
-//! `COMPSRV.ELF` serves.
+//! `window` puts a window on the screen through the compositor (Kconfig
+//! `COMPOSITOR`). The object is `azos_compositor`, served by `COMPSRV.ELF`.
 //!
 //! ```text
 //! window show [-n FRAMES] [-s WxH] [-p X,Y]
 //! window status
 //! ```
 //!
-//! `show` makes the window's memory object (a control page and the pixels),
-//! attaches it, draws FRAMES frames (default 3) of colour bars that move one
-//! step each frame, posts the rectangle it changed in the damage ring in the
-//! object's first page after each (no call per frame: the compositor looks at
-//! the ring on its frame timer), holds the last frame long enough to be
-//! presented, and takes the window down through the call right the attach
-//! lent. It prints what it did and the compositor's count of frames presented.
-//! `status` prints the compositor's counters.
+//! `show` builds the window's memory object (a control page and the pixels),
+//! attaches it, and draws FRAMES frames (default 3) of colour bars that step
+//! once per frame. After each frame it posts the changed rectangle into the
+//! damage ring in the object's first page. There is no call per frame: the
+//! compositor reads that ring from its frame timer. The last frame is held
+//! long enough to be presented, then the window comes down through the call
+//! right that attach lent. It prints what it did, and how many frames the
+//! compositor has presented. `status` prints the compositor's counters.
 //!
-//! The tool's authority is its row's call right on `endpoint.compositor` and
-//! nothing else. The row also holds the input server's call right, and both
-//! are unbadged `WRITE` grants on a task-hosted endpoint, so the tool finds the
-//! compositor's by asking each: the one that answers `status` is it.
+//! The only authority is the row's call right on `endpoint.compositor`. The
+//! row also holds the input server's call right. Both are unbadged `WRITE`
+//! grants on a task-hosted endpoint, so each one is asked for `status` and
+//! the one that answers is the compositor.
 
 use super::{fail, put, put_num, Role};
 use azos_compositor::{CompositorCall, CompositorClient, Shape, WindowBuffer, WindowRing, CONTROL_BYTES};
@@ -31,10 +30,10 @@ use azos_abi::cap::CapPerms;
 use azos_devif::Lent;
 use azos_libsys::dev::Ep;
 
-/// Milliseconds between two frames: long enough for the compositor's frame
-/// timer (`COMPOSITOR_FRAME_MS`, 16 by default) to have looked at the ring.
+/// Gap between frames, in milliseconds. Long enough that the compositor's
+/// frame timer (`COMPOSITOR_FRAME_MS`, 16 by default) has looked at the ring.
 const FRAME_MS: u64 = 60;
-/// Milliseconds the last frame is held before the window is taken down.
+/// How long the last frame stays up before the window is taken down.
 const HOLD_MS: u64 = 400;
 const DEFAULT_SIZE: (u32, u32) = (96, 64);
 const DEFAULT_AT: (i32, i32) = (20, 20);
@@ -42,8 +41,7 @@ const USAGE: &[u8] = b"usage: window show [-n FRAMES] [-s WxH] [-p X,Y] | status
 
 type Client = CompositorClient<Ep>;
 
-/// The compositor's endpoint: the call right of the row that answers the
-/// Compositor object's `status`.
+/// The call right that answers Compositor `status`.
 fn connect() -> Option<Client> {
     (0..256u32).find_map(|i| {
         let h = sys::cap_lookup(sys::ty::ENDPOINT.raw(), i);
@@ -72,14 +70,12 @@ fn refused(op: &[u8], code: u32) -> i32 {
     1
 }
 
-/// `n,m` as two numbers split at `sep`.
 fn pair(a: &[u8], sep: u8) -> Option<(u64, u64)> {
     let at = a.iter().position(|&c| c == sep)?;
     Some((super::parse_u64(&a[..at])?, super::parse_u64(&a[at + 1..])?))
 }
 
-/// Frame `f` of the bars: vertical stripes of four colours that step one stripe
-/// per frame, so every frame differs from the last.
+/// Frame `f`: four vertical colours, shifted one stripe each frame, so consecutive frames differ.
 fn draw(base: usize, shape: &Shape, f: u32) {
     const COLOURS: [u32; 4] = [0x00E0_3030, 0x0030_C050, 0x0030_60E0, 0x00E0_C030];
     let px = (base + CONTROL_BYTES) as *mut u32;
@@ -151,7 +147,7 @@ fn show(c: &mut Client) -> i32 {
     let ring = WindowRing { base };
     ring.init();
     draw(base, &shape, 0);
-    // Lent, not moved: this task keeps its capability, so its mapping stays.
+    // Lent, so this task keeps the capability and the mapping stays.
     let rights = CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::MAP).bits() as u16;
     let attached = match c.attach(Lent::<WindowBuffer>::dup(cap as u32, rights), shape) {
         Err(_) => {
@@ -178,8 +174,7 @@ fn show(c: &mut Client) -> i32 {
         if f > 0 {
             draw(base, &shape, f as u32);
         }
-        // Every frame moves the bars across the whole window: the ring carries
-        // what changed.
+        // The bars move across the whole window, so the posted rect covers all of it.
         if ring.post(whole) {
             posted += 1;
         }
@@ -192,7 +187,7 @@ fn show(c: &mut Client) -> i32 {
     }
     let _ = sys::time::sleep_until(sys::vdso_now_ns() + HOLD_MS * 1_000_000);
     let status = c.status().ok().filter(|o| o.is_ok()).map(|o| o.value);
-    // Through the window's own right: the plain one cannot take it down.
+    // Detach uses the right attach lent. The row's own endpoint cannot take the window down.
     let mut w = CompositorClient::new(Ep(right.raw()));
     let detached = matches!(w.detach(), Ok(o) if o.is_ok());
     text(Role::Out, &[b"window: ", if detached { b"detached" } else { b"not detached" }, b", "]);
@@ -227,7 +222,7 @@ fn status(c: &mut Client) -> i32 {
     0
 }
 
-/// `window <show|status> ...`: an exit code.
+/// `window show|status`. Returns an exit code.
 pub fn run() -> i32 {
     let sub = sys::arg(1).unwrap_or(b"");
     if !matches!(sub, b"show" | b"status") {

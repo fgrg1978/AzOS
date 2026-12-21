@@ -2,36 +2,26 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The ring-3 server runtime: one thread, one event port, one wait.
 //!
-//! A server binds everything it serves to one port: its endpoint's queued
-//! calls (`PORT_SRC_CALLS`), its interrupt lines (`PORT_SRC_IRQ`), its
-//! timers (`PORT_SRC_TIMER`, one-shot, re-armed by the handler) and the
+//! A server binds everything it serves to one port: its endpoint's queued calls (`PORT_SRC_CALLS`),
+//! interrupt lines (`PORT_SRC_IRQ`), its timers (`PORT_SRC_TIMER`, one-shot, re-armed by the handler) and the
 //! doorbell words of the shared rings it consumes (`PORT_SRC_DOORBELL`).
-//! [`Server::turn`] waits on the port once and hands what woke it to the
-//! [`Handler`]'s typed entry point; [`Server::run`] turns for ever.
+//! [`Server::turn`] waits on the port once and hands what woke it to the [`Handler`]'s typed entry point;
+//! [`Server::run`] turns for ever.
 //!
-//! **Calls.** The port reports the call that finds the queue empty, once;
-//! the runtime then takes calls with the poll accept until the kernel says
-//! none is queued behind the last one (`MSG_MORE` clear) or the accept finds
-//! nothing (a caller withdrew). At most [`CALL_BATCH`] calls are taken per
-//! turn; while calls are owed the next wait only polls the port, so an
-//! interrupt or a timer is handled between two batches and a storm of
-//! either still leaves a batch of calls per turn. The kernel alternates its
-//! own queued events (interrupts) with its table sources (calls, timers,
-//! doorbells) for the same reason.
+//! The port reports the call that finds the queue empty, once; the runtime then takes calls with the poll
+//! accept until the kernel says none is queued behind the last one (`MSG_MORE` clear) or the accept finds
+//! nothing (a caller withdrew). At most [`CALL_BATCH`] calls are taken per turn; while calls are owed the next
+//! wait only polls the port, so an interrupt or a timer is handled between two batches and a storm of either
+//! still leaves a batch of calls per turn. The kernel alternates its own queued events (interrupts) with its
+//! table sources (calls, timers, doorbells) for the same reason.
 //!
-//! **Doorbells.** A consumer of a shared ring announces its sleep on the
-//! ring's index word before the port wait ([`Handler::idle`]) exactly as it
-//! would before a futex wait; the producer's wake of that word rings the
-//! doorbell. A push between the announcement and the wait is not lost: its
-//! wake marks the source pending and the wait returns at once.
+//! A consumer of a shared ring announces its sleep on the ring's index word before the port wait ([`Handler::idle`])
+//! exactly as it would before a futex wait; the producer's wake of that word rings the doorbell.
+//! A push between the announcement and the wait is not lost: its wake marks the source pending
+//! and the wait returns at once.
 //!
-//! A server with no source but its calls runs the same loop sleeping in the
-//! accept instead ([`Server::calls_only`]), at the cost of the loop it
-//! replaces.
-//!
-//! The kernel side is the [`Kernel`] trait: [`sys::Port`] and [`sys::Calls`]
-//! over libsys (feature `libsys`), a fake in the host suite
-//! (`tests/host/srv-tests`).
+//! A server with no source but its calls runs the same loop sleeping in the accept instead ([`Server::calls_only`]),
+//! at the cost of the loop it replaces.
 
 #![no_std]
 
@@ -51,17 +41,15 @@ const TAKE: usize = if cfg!(feature = "batch-canary") { usize::MAX } else { CALL
 
 /// What the runtime needs of the kernel.
 pub trait Kernel {
-    /// Wait on the server's port until `deadline_ns` (absolute, the time
-    /// counter's nanoseconds; `u64::MAX` none, 0 polls): the event, `None`
-    /// when the deadline passed with nothing ready, or the port's refusal.
+    /// Wait on the server's port until `deadline_ns` (absolute, the time counter's nanoseconds; `u64::MAX` none,
+    /// 0 polls): the event, `None` when the deadline passed with nothing ready, or the port's refusal.
     fn wait(&mut self, deadline_ns: u64) -> Result<Option<Event>, PortError>;
     /// Take a queued call without blocking, writing it into `req`: its
     /// handle, `None` when no call is queued, or the accept's refusal.
     fn accept(&mut self, req: &mut MsgDesc) -> Result<Option<u64>, IpcError>;
-    /// Sleep in the accept until a call is queued and take it, as
-    /// [`Kernel::accept`] answers (`None`: woken with nothing). The wait of a
-    /// server with no source but its calls ([`Server::calls_only`]): the
-    /// IPC fast path hands a call straight to a server parked there.
+    /// Sleep in the accept until a call is queued and take it, as [`Kernel::accept`] answers
+    /// (`None`: woken with nothing). The wait of a server with no source but its calls ([`Server::calls_only`]):
+    /// the IPC fast path hands a call straight to a server parked there.
     fn accept_blocking(&mut self, req: &mut MsgDesc) -> Result<Option<u64>, IpcError>;
     /// Answer call `handle` with `rep`.
     fn reply(&mut self, handle: u64, rep: &MsgDesc) -> Result<(), IpcError>;
@@ -74,8 +62,7 @@ pub trait Kernel {
 
 /// A server's entry points, one per kind of source.
 pub trait Handler<K: Kernel> {
-    /// Serve call `handle`: `req` as accepted, the answer into `rep`, which
-    /// the runtime replies with.
+    /// Serve call `handle`: `req` as accepted, the answer into `rep`, which the runtime replies with.
     fn call(&mut self, k: &mut K, handle: u64, req: &MsgDesc, rep: &mut MsgDesc);
     /// An interrupt on the line bound with `key`, routed to `cpu`.
     fn irq(&mut self, _k: &mut K, _key: u64, _cpu: u8) {}
@@ -99,8 +86,7 @@ pub enum Idle {
     Busy,
     /// Until an event.
     Sleep,
-    /// Until an event or the deadline (absolute, the time counter's ns): a
-    /// backstop for a wake that went astray.
+    /// Until an event or the deadline (absolute, the time counter's ns): a backstop for a wake that went astray.
     Until(u64),
 }
 
@@ -137,18 +123,16 @@ impl<K: Kernel> Server<K> {
         Self { kernel, owed: false, calls_only: false, reply_errors: 0 }
     }
 
-    /// A server with no source but its calls: each turn sleeps in the accept
-    /// (the cost of the loop it replaces, the IPC fast path's hand-off
-    /// included) and serves up to [`CALL_BATCH`] calls. The handler's `idle`
-    /// still runs before each sleep; only its work is done, the sleep is the
-    /// accept's.
+    /// A server with no source but its calls: each turn sleeps in the accept (the cost of the loop it replaces,
+    /// the IPC fast path's hand-off included) and serves up to [`CALL_BATCH`] calls. The handler's `idle`
+    /// still runs before each sleep; only its work is done, the sleep is the accept's.
     pub const fn calls_only(kernel: K) -> Self {
         Self { kernel, owed: false, calls_only: true, reply_errors: 0 }
     }
 
-    /// Wait once (only poll while calls are owed or the handler has work
-    /// left; otherwise until an event or the handler's deadline), dispatch
-    /// the event, then serve up to [`CALL_BATCH`] calls.
+    /// Wait once and serve up to [`CALL_BATCH`] calls. A port server polls while calls are owed or the handler
+    /// has work left, otherwise waits up to the handler's deadline, and dispatches any event before serving calls.
+    /// A [`Server::calls_only`] server runs [`Handler::idle`] and uses a blocking accept regardless of its result.
     pub fn turn<H: Handler<K>>(&mut self, h: &mut H) -> Turn {
         let mut t = Turn::default();
         if self.calls_only {
@@ -201,9 +185,8 @@ impl<K: Kernel> Server<K> {
         }
     }
 
-    /// Take calls until none is queued behind the last (`MSG_MORE` clear) or
-    /// the accept finds none, at most [`CALL_BATCH`]; the first in the
-    /// blocking accept when `sleep`.
+    /// Take calls until none is queued behind the last (`MSG_MORE` clear) or the accept finds none, at most
+    /// [`CALL_BATCH`]; the first in the blocking accept when `sleep`.
     fn serve<H: Handler<K>>(&mut self, h: &mut H, sleep: bool) -> usize {
         for n in 0..TAKE {
             let mut req = MsgDesc::default();
@@ -260,8 +243,7 @@ impl<K: Kernel> Server<K> {
     }
 }
 
-/// The home of a server's state when it is too big for the stack: a static,
-/// written once by the server's one thread before it serves.
+/// Too big for the stack: a static, written once by the server's one thread before it serves.
 pub struct State<T>(core::cell::UnsafeCell<Option<T>>);
 
 // SAFETY: `install` hands out the one reference, to the thread that serves;

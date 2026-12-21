@@ -1,41 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! PID 1 of the Linux+seccomp column of vsbench.
-//!
-//! The initramfs holds two files: this launcher as `/init` and the unchanged
-//! vsbench Linux ELF as `/vsbench`. The launcher
-//!
-//!  1. sets `PR_SET_NO_NEW_PRIVS`,
-//!  2. installs the allow-list of `allow.rs` as a seccomp-bpf filter
-//!     (`bpf.rs`), default `SECCOMP_RET_KILL_PROCESS`,
-//!  3. `execve`s `/vsbench` with its own `argv` (argv[0] replaced by
-//!     `/vsbench`) and `envp`.
-//!
-//! A seccomp filter survives `execve` and is inherited by every `clone`, so
-//! vsbench and all the peers it forks run under it, and vsbench's source is
-//! not touched (the AzOS profile scanner reads that source).
-//!
-//! **`PR_SET_NO_NEW_PRIVS` although PID 1 is root.** Installing a filter needs
-//! either that bit or `CAP_SYS_ADMIN`. PID 1 of an initramfs has the
-//! capability today, but setting the bit makes the install independent of the
-//! capability set the guest happens to boot with. For a static, non-setuid ELF
-//! it changes nothing about the `execve`.
-//!
-//! Same conventions as vsbench's Linux side: raw `ecall`, no libc, no heap,
-//! output on fd 2. Every line starts with `[VSBENCH-SECCOMP]`, which the
-//! compare script's lane parser (`[VSBENCH] linux `) does not match.
-//!
-//! **Canary.** A kernel command-line parameter `VSBENCH_SECCOMP_CANARY=1`
-//! reaches `/init` as an environment variable. With it, the launcher calls
-//! `getppid` (173, not in the list) after installing the filter, and the
-//! process must die by SIGSYS before printing anything else.
+//! PID 1 installs the seccomp allow-list (`SECCOMP_RET_KILL_PROCESS`), then `execve`s `/vsbench`.
+//! The `[VSBENCH-SECCOMP]` prefix lets the comparison script identify launcher failures without changing vsbench.
+//! The filter survives `execve` and is inherited by every `clone`. `PR_SET_NO_NEW_PRIVS` lets the install succeed without `CAP_SYS_ADMIN`.
+//! Canary. `VSBENCH_SECCOMP_CANARY=1` calls `getppid` (173, not in the list) after the filter. The process must die by SIGSYS before printing anything else.
 
 #![no_std]
 #![no_main]
 
-// `Syscall::name`, `Syscall::x86_64` and `VDSO_FALLBACKS` are read by
-// host-tests, not here.
-#[allow(dead_code)]
+// host-tests reads `Syscall::name`, `Syscall::x86_64`, and `VDSO_FALLBACKS`. This binary does not.
+#[expect(dead_code, reason = "The guest filters syscall numbers while the host suite also reads the audit metadata")]
 mod allow;
 mod bpf;
 
@@ -108,7 +82,7 @@ fn fail(step: &[u8], rc: isize, code: usize) -> ! {
     exit(code)
 }
 
-/// Is `want` one of the NUL-terminated strings of the NULL-terminated array?
+/// `want` is a NUL-terminated string in the NULL-terminated array.
 unsafe fn env_has(envp: *const *const u8, want: &[u8]) -> bool {
     let mut e = envp;
     unsafe {
@@ -127,8 +101,7 @@ unsafe fn env_has(envp: *const *const u8, want: &[u8]) -> bool {
     false
 }
 
-/// Naked for the same reason as vsbench's: the first instruction must see the
-/// `sp` the kernel handed over, which points at `argc`, `argv[]`, `envp[]`.
+/// Naked so the first instruction sees the kernel's `sp` (`argc`, `argv[]`, `envp[]`).
 #[unsafe(no_mangle)]
 #[unsafe(naked)]
 pub extern "C" fn _start() -> ! {
@@ -161,8 +134,7 @@ extern "C" fn launch(sp: usize) -> ! {
               &fprog as *const bpf::SockFprog as usize, 0, 0)
     };
     if rc != 0 {
-        // Without the filter there is no column: never exec vsbench unfiltered
-        // under the filtered label.
+        // Filter did not install. Never exec `/vsbench` unfiltered under the filtered label.
         fail(b"seccomp(SECCOMP_SET_MODE_FILTER)", rc, 2);
     }
     say(b"[VSBENCH-SECCOMP] filter installed; execve /vsbench\n");
@@ -173,11 +145,8 @@ extern "C" fn launch(sp: usize) -> ! {
         fail(b"canary getppid returned; the filter did not kill", rc, 3);
     }
 
-    // vsbench's argv[0] is the program it runs as: `/vsbench`, not this
-    // launcher's `/init`. vsbench reads it to start itself again (its
-    // `spawn+wait` lane); handed `/init`, that child would re-run
-    // this launcher, whose `prctl`/`seccomp` the filter kills. The rest of
-    // the argv is passed on unchanged.
+    // argv[0] has to be `/vsbench`. Handed `/init`, the `spawn+wait` child
+    // re-runs this launcher and the filter kills its `prctl`/`seccomp`.
     let mut child_argv = [0usize; 16];
     child_argv[0] = TARGET.as_ptr() as usize;
     let mut n = 1;

@@ -143,6 +143,12 @@ pub static CONTIG_RUN: core::sync::atomic::AtomicUsize = core::sync::atomic::Ato
 /// else in this shim writes.
 pub const CONTIG_HINT: u64 = 1 << 9;
 
+/// Called by `pte_is_contig` with the word it was asked about, when set: lets a
+/// test change a page-table word the way the MMU's accessed/dirty update does,
+/// between a walker's load of it and its compare-and-swap. Copied out of the
+/// lock before the call.
+pub static CONTIG_PROBE_HOOK: std::sync::Mutex<Option<fn(u64)>> = std::sync::Mutex::new(None);
+
 /// Called by `tlb_shootdown` with `(root_phys, va, len)` before it counts,
 /// when set: lets a test look at the page table at the instant the real
 /// shootdown would run. Copied out of the lock before the call.
@@ -220,6 +226,10 @@ impl Mmu for Arch {
     }
 
     fn pte_is_contig(&self, word: u64) -> bool {
+        let probe = *CONTIG_PROBE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = probe {
+            f(word);
+        }
         mmu::Pte(word).is_valid() && word & CONTIG_HINT != 0
     }
 
@@ -393,9 +403,10 @@ impl azos_arch_api::ArchPlatform for Arch {
     type CalleeSaved = ();
     type ForkRegs = [u64; 32];
     fn fork_regs_clear_clobbers(&self, _r: &mut [u64; 32]) {}
-    fn fork_regs_spawn_start(&self, r: &mut [u64; 32], user_sp: u64, arg1: u64) {
+    fn fork_regs_spawn_start(&self, r: &mut [u64; 32], user_sp: u64, startup: u64, seed_word: u64) {
         r[2] = user_sp;
-        r[11] = arg1;
+        r[11] = startup;
+        r[12] = seed_word;
     }
     fn fork_regs_thread_start(&self, r: &mut [u64; 32], stack: u64, tls: Option<u64>, arg: Option<u64>) {
         r[2] = stack;

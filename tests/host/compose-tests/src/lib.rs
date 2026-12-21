@@ -1,21 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests of the compositor's pixel engine (`userspace/lib/compose`).
-//!
-//! The proof has three layers. Golden images (`golden/*.txt`, one character per
-//! pixel through [`PALETTE`]) pin what a scene looks like, so a wrong pixel is
-//! seen where it is. A reference model that shares no code with the engine (a
-//! per-pixel walk over the scene, `floor(d * den / num)` for the source pixel)
-//! must agree with it on random scenes. And the invariant a damage-driven
-//! compositor lives by: a frame that repaints only the damage leaves the
-//! screen exactly as a full repaint would, and changes nothing outside the
-//! damage it hands back.
-//!
-//! Canaries (cargo features of this crate, each planting one bug in the engine):
-//! `canary-damage-drop` must fail `damage_always_covers_everything_added` and
-//! `more_changes_than_a_present_holds_are_merged_not_lost`,
-//! `canary-z-inverted` must fail `layers_stack_in_z_order`, `canary-scale-origin`
-//! must fail `a_layer_cut_by_the_screen_edge_shows_the_right_pixels`.
+//! `canary-damage-drop` must fail `damage_always_covers_everything_added` and `more_changes_than_a_present_holds_are_merged_not_lost`.
+//! `canary-z-inverted` must fail `layers_stack_in_z_order`, `canary-scale-origin` must fail `a_layer_cut_by_the_screen_edge_shows_the_right_pixels`.
 
 #![cfg(test)]
 
@@ -26,10 +12,7 @@ use azos_compose::{Compositor, Damage, Error, Format, Image, ImageMut, Layer, Ou
 use azos_devif::display::{ConnectorInfo, Present, Rect, DAMAGE_MAX};
 use std::collections::BTreeMap;
 
-// ── fixtures ────────────────────────────────────────────────────────────────
-
-/// Every colour is exact in RGB565 too (the channels are 0x00, 0x84 or 0xFF),
-/// so one palette names the pixels of either format.
+/// Channels are 0x00, 0x84 or 0xFF, so one palette names both formats.
 const PALETTE: [(char, u32); 11] = [
     ('.', 0x000000),
     ('n', 0x000084),
@@ -50,7 +33,6 @@ fn colour(c: char) -> u32 {
     PALETTE.iter().find(|p| p.0 == c).unwrap_or_else(|| panic!("no colour {c:?}")).1
 }
 
-/// A buffer the tests own: a client's image, or the screen.
 #[derive(Clone)]
 struct Buf {
     data: Vec<u8>,
@@ -94,7 +76,6 @@ impl Buf {
         ImageMut::new(&mut self.data, self.w, self.h, stride, self.fmt).unwrap()
     }
 
-    /// One character per pixel; a colour the palette lacks is `?`.
     fn dump(&self) -> String {
         let mut s = String::new();
         for y in 0..self.h {
@@ -151,8 +132,6 @@ fn output(w: u32, h: u32, scale: u32) -> Output {
     Output::new(w, h, scale).unwrap()
 }
 
-/// A scene of `layers` over a navy background on a `w` x `h` screen at `scale`,
-/// drawn once.
 fn scene(w: u32, h: u32, scale: u32, fmt: Format, layers: &[(Layer, Buf)]) -> (Compositor<8>, Set, Buf) {
     let mut comp = Compositor::<8>::new(output(w, h, scale), NAVY);
     let mut set = Set::default();
@@ -184,8 +163,6 @@ impl Rng {
 
 const X: Format = Format::Xrgb8888;
 const P: Format = Format::Rgb565;
-
-// ── pixels ──────────────────────────────────────────────────────────────────
 
 #[test]
 fn rgb565_round_trips_every_pixel() {
@@ -243,8 +220,6 @@ fn mix_is_the_rounded_division_by_255() {
     }
 }
 
-// ── images ──────────────────────────────────────────────────────────────────
-
 #[test]
 fn an_image_needs_its_pixels() {
     let data = [0u8; 4 * 3 * 2 + 8];
@@ -272,8 +247,6 @@ fn an_image_hands_out_exact_rows() {
     assert_eq!(sink.row_mut(0).unwrap().len(), 12);
     assert!(sink.row_mut(2).is_none());
 }
-
-// ── damage ──────────────────────────────────────────────────────────────────
 
 fn painted(d: &Damage, side: u16) -> Vec<bool> {
     let mut m = vec![false; side as usize * side as usize];
@@ -323,8 +296,7 @@ fn the_overflowing_rectangle_merges_where_it_wastes_least() {
 #[test]
 fn two_held_rectangles_merge_when_that_wastes_less_than_growing_one_for_the_new() {
     let mut d = Damage::new();
-    // Two neighbours and four loners; the new one is far from everything, so the
-    // cheapest room is the neighbours' pair.
+    // Two neighbours and four loners. The new rectangle is far from all of them, so the cheapest room is the pair.
     d.add(Rect::new(0, 0, 4, 4));
     d.add(Rect::new(4, 0, 4, 4));
     for i in 1..5u16 {
@@ -410,8 +382,6 @@ fn a_damage_range_names_the_destination_pixels_that_show_the_source_ones() {
     }
 }
 
-// ── composition: goldens ────────────────────────────────────────────────────
-
 fn two_windows() -> [(Layer, Buf); 2] {
     let red = Buf::art(X, &["RRRRRRRW", "RYYYYYYR", "RYGGGGYR", "RYYYYYYR", "WRRRRRRR"]);
     let blue = Buf::art(X, &["BBBBBBBB", "BCCCCCCB", "BCMMMMCB", "BCCCCCCB", "BBBBBBBB"]);
@@ -422,8 +392,6 @@ fn two_windows() -> [(Layer, Buf); 2] {
 fn layers_stack_in_z_order() {
     let (mut comp, set, mut fb) = scene(16, 9, 1, X, &two_windows());
     golden("z_order", &fb);
-    // The later layer is on top where they overlap, the background shows where
-    // neither is.
     assert_eq!(fb.get(7, 3), colour('B'));
     assert_eq!(fb.get(0, 0), NAVY);
     comp.raise(1).unwrap();
@@ -503,8 +471,7 @@ fn rgb565_converts_both_ways() {
 
 #[test]
 fn a_covering_layer_hides_what_is_below_without_reading_it() {
-    // The bottom layer has no buffer at all: it is below a layer that covers the
-    // screen, so it is neither drawn nor counted.
+    // The bottom layer has no buffer. A cover over the whole screen neither draws it nor counts it missing.
     let top = Buf::art(X, &["RGBWRGBW"; 4]);
     let mut comp = Compositor::<4>::new(output(8, 4, 1), NAVY);
     let mut set = Set::default();
@@ -525,8 +492,7 @@ fn a_layer_without_a_buffer_is_skipped_and_counted_and_hides_nothing() {
     let mut set = Set::default();
     comp.add(layer(1, 0, 0, &under, 1)).unwrap();
     set.0.insert(1, under);
-    // Layer 2 covers the screen but its client's buffer is gone; layer 3's buffer
-    // is smaller than the layer says.
+    // Layer 2 covers the screen but its buffer is gone. Layer 3's buffer is smaller than the layer says.
     comp.add(Layer { id: 2, x: 0, y: 0, buf_w: 8, buf_h: 4, buffer_scale: 1, visible: true }).unwrap();
     comp.add(Layer { id: 3, x: 1, y: 1, buf_w: 4, buf_h: 4, buffer_scale: 1, visible: true }).unwrap();
     set.0.insert(3, small);
@@ -536,12 +502,10 @@ fn a_layer_without_a_buffer_is_skipped_and_counted_and_hides_nothing() {
     assert!((0..4).all(|y| (0..8).all(|x| fb.get(x, y) == colour('R'))), "layer 1 shows");
 }
 
-// ── cursor ──────────────────────────────────────────────────────────────────
-
 const CURSOR: [u32; 9] = [
-    0xFFFF_0000, 0xFFFF_0000, 0x0000_0000, // opaque red, opaque red, clear
-    0xFFFF_0000, 0x80FF_0000, 0x0000_0000, // opaque red, half red, clear
-    0x0000_0000, 0x0000_0000, 0xFFFF_FFFF, // clear, clear, opaque white
+    0xFFFF_0000, 0xFFFF_0000, 0x0000_0000,
+    0xFFFF_0000, 0x80FF_0000, 0x0000_0000,
+    0x0000_0000, 0x0000_0000, 0xFFFF_FFFF,
 ];
 
 #[test]
@@ -590,8 +554,6 @@ fn a_cursor_image_is_checked() {
     assert_eq!(comp.set_cursor_image(65, 1, 0, 0, &[0; 65]), Err(Error::Geometry));
     assert_eq!(comp.set_cursor_image(64, 64, 63, 63, &[0; 4096]), Ok(()));
 }
-
-// ── scene changes ───────────────────────────────────────────────────────────
 
 #[test]
 fn scene_changes_damage_what_they_change_in_device_pixels() {
@@ -653,10 +615,7 @@ fn changes_that_cannot_be_made_say_why() {
     assert!(Output::new(65_536, 5, 1).is_none() && Output::new(65_535, 65_535, 4).is_some());
 }
 
-// ── a banded sink ───────────────────────────────────────────────────────────
-
-/// A display surface as the Display interface has it: bands of whole rows,
-/// each its own allocation; a band can be missing.
+/// Bands of whole rows, each its own allocation. A band can be missing.
 struct Banded {
     bands: Vec<Option<Vec<u8>>>,
     rows: u32,
@@ -707,12 +666,7 @@ fn fill_paints_only_its_rectangle() {
     golden("fill_565", &fb);
 }
 
-// ── the model ───────────────────────────────────────────────────────────────
-
-/// The scene drawn pixel by pixel from the layers in `order`, sharing nothing
-/// with the engine's row loops: the source pixel of destination pixel `d` is
-/// `floor(d * den / num)`, a pixel is quantised to the screen's format where it
-/// is stored, and the cursor blends with what was stored.
+/// No shared code with the engine. The source pixel of destination `d` is `floor(d * den / num)`, stored in the screen format. The cursor blends with that.
 fn model(w: u32, h: u32, scale: u32, fmt: Format, order: &[Layer], bufs: &BTreeMap<u32, Buf>, cur: Option<(i32, i32, i32, i32, usize, &[u32])>) -> Buf {
     let mut out = Buf::new(w, h, fmt);
     for y in 0..h as i64 {
@@ -840,7 +794,6 @@ impl World {
                 self.comp.set_visible(self.order[i].id, self.order[i].visible).unwrap();
             }
             9 | 10 if n > 0 => {
-                // The client draws in part of its buffer and says where.
                 let i = pick(rng);
                 let l = self.order[i];
                 let (rx, ry) = (rng.range(0, l.buf_w as i32), rng.range(0, l.buf_h as i32));
@@ -916,7 +869,7 @@ fn incremental_frames_equal_a_full_repaint() {
                     assert!(in_damage || before[at..at + bpp] == w.fb.data[at..at + bpp], "world {world} frame {frame}: ({x},{y}) changed outside the damage");
                 }
             }
-            // And it is a present the Display interface accepts.
+            // The damage has to be a present the Display interface accepts.
             if let Some(p) = Present::new(1, f.damage.rects()) {
                 assert_eq!(p.check(&info), Ok(()), "{:?}", f.damage.rects());
             } else {
@@ -950,14 +903,12 @@ impl Buf {
 
 #[test]
 fn the_model_itself_scales_by_floor() {
-    // The model is what the engine is held to: pin its reading of "3 device
-    // pixels for 2 source pixels" with a hand-counted row.
+    // Hand-count of 3 device pixels for 2 source pixels, the ratio the engine is held to.
     let art = Buf::art(X, &["RGBW", "WBGR"]);
     let l = layer(1, 0, 0, &art, 2);
     let mut bufs = BTreeMap::new();
     bufs.insert(1, art);
-    // Output scale 3, buffer scale 2: logical width 2, device 6; destination
-    // pixel d shows source floor(2d/3): 0 0 1 2 2 3.
+    // Output scale 3, buffer scale 2: pixel d shows source floor(2d/3), so 0 0 1 2 2 3.
     let m = model(6, 3, 3, X, &[l], &bufs, None);
     let row: String = (0..6).map(|x| PALETTE.iter().find(|p| p.1 == m.get(x, 0)).unwrap().0).collect();
     assert_eq!(row, "RRGBBW");

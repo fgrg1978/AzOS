@@ -7,6 +7,10 @@ name = "azos-config"
 version = "0.1.0"
 
 [[package]]
+name = "azos_abi"
+version = "1.0.0"
+
+[[package]]
 name = "azos_arch"
 version = "0.1.0"
 dependencies = [
@@ -39,6 +43,7 @@ dependencies = [
 name = "azos_arch_riscv64"
 version = "0.1.0"
 dependencies = [
+ "azos_abi",
  "azos_arch_api",
  "azos_common",
  "azos_limits_core",

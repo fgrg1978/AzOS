@@ -229,7 +229,7 @@ fn psci(set: &mut CpuSet, caller: usize, num: u32, wide: bool, x: [u64; 3]) -> R
         func::MIGRATE_INFO_TYPE => Reply::value(MIGRATE_NOT_REQUIRED),
         func::FEATURES => Reply::value(features(arg(0) as u32)),
         func::CPU_SUSPEND => {
-            // Standby behaves as `wfi`. A power-down state would lose the vCPU's context, which this does not offer.
+            // Standby is a `wfi`. Power-down would drop the vCPU context, and there is nowhere to put it.
             if arg(0) & POWER_STATE_TYPE_DOWN != 0 {
                 Reply::value(code(ret::INVALID_PARAMETERS, wide))
             } else {

@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The reading side: open a mapped region, look nodes up, read values, walk.
 //! Loads only, so the mapping may be read-only.
 
 use crate::format::*;
 use crate::region::Region;
 use core::sync::atomic::{fence, AtomicU64, Ordering};
 
-/// A node's name.
 #[derive(Clone, Copy)]
 pub struct Name {
     len: u8,
@@ -21,7 +19,6 @@ impl Name {
     }
 }
 
-/// A string value.
 #[derive(Clone, Copy)]
 pub struct Str {
     len: u8,
@@ -29,20 +26,18 @@ pub struct Str {
 }
 
 impl Str {
-    /// The empty value.
     pub const EMPTY: Str = Str { len: 0, buf: [0; STR_MAX] };
 
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(&self.buf[..self.len as usize]).unwrap_or("")
     }
 
-    /// The value's bytes (a [`Value::Bytes`] is not text).
+    /// The value's bytes. [`Value::Bytes`] is not text.
     pub fn as_bytes(&self) -> &[u8] {
         &self.buf[..self.len as usize]
     }
 }
 
-/// A histogram value.
 #[derive(Clone, Copy)]
 pub struct Hist {
     n: u8,
@@ -55,7 +50,6 @@ impl Hist {
     }
 }
 
-/// A node's value, read whole.
 #[derive(Clone, Copy)]
 pub enum Value {
     Dir,
@@ -66,13 +60,12 @@ pub enum Value {
     Bytes(Str),
 }
 
-/// What a node is, apart from its value.
 #[derive(Clone, Copy)]
 pub struct NodeInfo {
     pub id: NodeId,
     pub kind: Kind,
     pub name: Name,
-    /// Below the root: the root's children are at 1.
+    /// The root's children are at 1.
     pub depth: u32,
     pub parent: NodeId,
 }
@@ -86,12 +79,8 @@ pub struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    /// Open `region` of class `expect`.
-    ///
-    /// Refused in order: [`Error::BadRegion`], bad magic,
-    /// [`Error::VersionMismatch`], [`Error::WrongClass`] (admin and public
-    /// are not interchangeable), a self-contradictory header. A rebuild in
-    /// progress is [`Error::Contended`].
+    /// Refused in order: [`Error::BadRegion`], bad magic, [`Error::VersionMismatch`], [`Error::WrongClass`] (admin and public are not interchangeable), a self-contradictory header.
+    /// A rebuild in progress is [`Error::Contended`].
     pub fn open(region: Region<'a>, expect: Class) -> Result<Reader<'a>, Error> {
         let w = region.w;
         if w.len() < HEADER_WORDS {
@@ -135,7 +124,7 @@ impl<'a> Reader<'a> {
         self.class
     }
 
-    /// The epoch ids belong to; it grows by two at every rebuild.
+    /// The epoch these ids belong to. It grows by two at every rebuild.
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
@@ -145,7 +134,7 @@ impl<'a> Reader<'a> {
         self.w[H_STAMP].load(Ordering::Acquire)
     }
 
-    /// Run `f`, then fail if the epoch moved. A moved epoch wins over `f`.
+    /// Run `f`, then fail if the epoch moved. The moved epoch wins over `f`.
     fn op<T>(&self, f: impl FnOnce(&Self) -> Result<T, Error>) -> Result<T, Error> {
         let r = f(self);
         fence(Ordering::Acquire);
@@ -188,7 +177,6 @@ impl<'a> Reader<'a> {
         Ok(NodeInfo { id, kind, name: Name { len: len as u8, buf }, depth: hi(p), parent: NodeId(lo(p)) })
     }
 
-    /// A node's kind, name, depth and parent.
     pub fn info(&self, id: NodeId) -> Result<NodeInfo, Error> {
         self.op(|s| s.info_raw(id))
     }
@@ -204,7 +192,7 @@ impl<'a> Reader<'a> {
 
     fn find_raw(&self, parent: NodeId, name: &str) -> Result<Option<NodeId>, Error> {
         let mut cur = self.link(parent, false)?;
-        // A chain longer than the table is a cycle.
+        // Longer than the table means a cycle.
         for _ in 0..self.count()? {
             let Some(id) = cur else { return Ok(None) };
             if self.info_raw(id)?.name.as_str() == name {
@@ -215,8 +203,7 @@ impl<'a> Reader<'a> {
         Err(Error::Corrupt)
     }
 
-    /// The node at `path`: names separated by `/`, empty segments ignored,
-    /// from the root. `None` when a segment is missing.
+    /// Names separated by `/`, empty segments ignored, from the root. `None` when a segment is missing.
     pub fn lookup(&self, path: &str) -> Result<Option<NodeId>, Error> {
         self.op(|s| {
             let mut cur = NodeId::ROOT;
@@ -235,7 +222,12 @@ impl<'a> Reader<'a> {
         let kind = Kind::from_raw(k as u8).ok_or(Error::Corrupt)?;
         let words = ((k >> 16) & 0xffff) as usize;
         let off = hi(k) as usize;
-        if off + words > self.lay.word_cap as usize {
+        let valid_words = match kind {
+            Kind::U64 | Kind::I64 => words == 1,
+            Kind::Str | Kind::Bytes => words >= 1,
+            _ => true,
+        };
+        if !valid_words || off + words > self.lay.word_cap as usize {
             return Err(Error::Corrupt);
         }
         if kind == Kind::Dir {
@@ -249,7 +241,7 @@ impl<'a> Reader<'a> {
                 core::hint::spin_loop();
                 continue;
             }
-            // Copy out; nothing is trusted until the seq is checked.
+            // Nothing is trusted until the seq still matches.
             let mut val = match kind {
                 Kind::U64 => Value::U64(vw(0)),
                 Kind::I64 => Value::I64(vw(0) as i64),
@@ -282,7 +274,7 @@ impl<'a> Reader<'a> {
         Err(Error::Contended)
     }
 
-    /// The node at `path` below `dir`, as [`Reader::lookup`] from the root.
+    /// Like [`Reader::lookup`], starting at `dir`.
     pub fn lookup_in(&self, dir: NodeId, path: &str) -> Result<Option<NodeId>, Error> {
         self.op(|s| {
             let mut cur = dir;
@@ -296,8 +288,7 @@ impl<'a> Reader<'a> {
         })
     }
 
-    /// Children of `dir`, in add order, with values. [`Error::Restructured`]
-    /// means the callback saw part of the old tree.
+    /// Children of `dir`, in add order, with values. [`Error::Restructured`] means the callback saw part of the old tree.
     pub fn children(&self, dir: NodeId, f: &mut dyn FnMut(&NodeInfo, &Value)) -> Result<(), Error> {
         self.op(|s| {
             let mut cur = s.link(dir, false)?;
@@ -310,14 +301,12 @@ impl<'a> Reader<'a> {
         })
     }
 
-    /// A node's value, read whole: a histogram or a string is one instant's.
+    /// One instant: a histogram or a string is not torn across an update.
     pub fn read(&self, id: NodeId) -> Result<Value, Error> {
         self.op(|s| s.read_raw(id))
     }
 
-    /// Depth-first, parents before children (`Value::Dir` for a directory).
-    /// [`Error::Restructured`] means the callback saw part of the old tree:
-    /// refresh and walk again.
+    /// Depth-first, parents before children. [`Error::Restructured`] means the callback saw part of the old tree: refresh and walk again.
     pub fn walk(&self, f: &mut dyn FnMut(&NodeInfo, &Value)) -> Result<(), Error> {
         self.op(|s| {
             let n = s.count()?;
@@ -328,12 +317,17 @@ impl<'a> Reader<'a> {
                 f(&info, &s.read_raw(cur)?);
                 let mut next = s.link(cur, false)?;
                 let mut at = cur;
+                let mut hops = 0;
                 while next.is_none() {
                     if at == NodeId::ROOT {
                         return Ok(());
                     }
                     next = s.link(at, true)?;
                     if next.is_none() {
+                        if hops == DEPTH_MAX + 1 {
+                            return Err(Error::Corrupt);
+                        }
+                        hops += 1;
                         at = s.info_raw(at)?.parent;
                     }
                 }

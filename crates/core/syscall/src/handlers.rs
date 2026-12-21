@@ -9,10 +9,12 @@
 /// when the caller is a user-space process (user_pt != 0). Kernel tasks bypass
 /// the check (they have full access); user tasks hold what the topology seeds.
 
-use azos_abi::cap::{ty, CapType};
-use azos_abi::fs::OpenFlags;
-use azos_abi::mem::{MapFlags, Prot};
+use azos_abi::{cap::{ty, CapType}, fs::OpenFlags, mem::{MapFlags, Prot}};
+use crate::denial_record::{record_denial_decision, running_tid};
 use crate::file_ops::{cstr_to_bytes, file_ops};
+use crate::rt_socket::{noting_wait, rt_socket_open};
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+pub(crate) use crate::fork_regions::fork_regions_to_child;
 use azos_net::{
     socket_recv, socket_close,
     net_get_ip,
@@ -245,13 +247,7 @@ pub fn note_typed_denial_recorded(tid: u32, kind: azos_abi::cap::CapType, e: azo
         }
         // Kconfig DECISION_RECORDS_DEV: the same denial, under the same
         // per-task bound, as an explained decision. Off: nothing.
-        azos_decision::record_keyed(
-            azos_decision::Rule::CapDenial,
-            azos_decision::Verdict::Deny,
-            tid,
-            durable_bucket(tid),
-            [kind.denial_code() as u64, e.code() as u64, 0],
-        );
+        record_denial_decision(tid, kind.denial_code(), e.code() as u64);
         note_denial_recorded(tid);
         return true;
     }
@@ -473,7 +469,7 @@ fn admit_denial_record(kind_code: u8) -> bool {
 }
 
 /// [`admit_denial_record`] for task `tid` rather than the running task.
-fn admit_denial_record_for(tid: u32, kind_code: u8) -> bool {
+pub(crate) fn admit_denial_record_for(tid: u32, kind_code: u8) -> bool {
     let lim = match *CAP_DENY_LIMITER.lock() {
         Some(l) => l,
         None => return true,
@@ -580,18 +576,20 @@ pub fn cap_denial_task_exit(tid: u32) {
     };
     let owed = {
         let mut table = DENIAL_TABLE.lock();
-        match table.iter().position(|b| b.used && b.tid == tid) {
-            Some(i) => {
-                let o = table[i].take_pending();
-                table[i] = DenialBucket::FREE;
-                o
-            }
-            None => Owed::NONE,
-        }
+        let Some(bucket) = table.iter_mut().find(|b| b.used && b.tid == tid) else { return };
+        let pending = bucket.take_pending();
+        *bucket = DenialBucket::FREE;
+        pending
     };
     for &(kind, count) in owed.as_slice() {
         write_out(&lim, kind, count);
     }
+}
+
+/// The task-exit hook of the syscall layer: denial counts and the login exchange end with the task.
+pub fn task_exit(tid: u32) {
+    cap_denial_task_exit(tid);
+    crate::keys::login_task_exit(tid);
 }
 
 // ── Seccomp audit records ─────────────────────────────────────────────────
@@ -949,7 +947,7 @@ const EXEC_MAX_BYTES: usize = 128 * 1024;
 /// read that fills it, a device wait, and a `Mutex` held there boosts a task
 /// that is waiting on the disk. A claim's exchange mutex is held for the
 /// instant of taking and giving it; a contender sleeps with nothing held.
-/// Real-time tasks never read a file (`RT_BLOCK_IO_CHECK`), so no RT waiter
+/// Real-time tasks never read a file (the block layer refuses them), so no RT waiter
 /// needs a boost from its owner.
 /// Never a `SpinLock`: see below. Gate canary `exec-bounce-pi-canary` (kernel
 /// feature): the claim keeps its exchange mutex for as long as it is owned, so
@@ -1224,8 +1222,7 @@ pub fn __exec_refused_recorder_clear_for_tests() {
 /// refused execs is cut at the bound and gets no synchronous write per call.
 /// `detail` is the first four bytes of the digest, big-endian, as the autorun
 /// loader and the shell write it.
-// Used by `tests/host/syscall-tests`; the spawn path checks by digest.
-#[cfg_attr(target_os = "none", allow(dead_code))]
+#[cfg_attr(target_os = "none", allow(dead_code, reason = "used by the host suite; the spawn path checks by digest"))]
 pub(crate) fn exec_image_is_bound(elf: &[u8]) -> bool {
     exec_image_is_bound_by_digest(&azos_caps::seccomp::image_digest(elf))
 }
@@ -1495,7 +1492,7 @@ pub fn sys_subdir_typed(dir_raw: u64, name_ptr: u64, rights: u64) -> i64 {
     };
     let mut path = [0u8; azos_common::path::MAX_PATH];
     let mut root = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
-    #[cfg_attr(feature = "subdir-naive-join-canary", allow(unused_variables))]
+    #[cfg_attr(feature = "subdir-naive-join-canary", allow(unused_variables, reason = "the canary rebuilds the path length, so this one goes unread"))]
     let (n, root_len) = match name_in_root(dir_raw, azos_abi::invoke::NODE_SUBDIR, name_ptr, false, &mut path, &mut root) {
         Ok(r) => r,
         Err(e) => return e,
@@ -2912,6 +2909,9 @@ fn user_socket_kind(kind: u64) -> Result<azos_abi::net::SocketKind, i64> {
 /// standing between a user task and every other task's connection — see
 /// [`socket_access_ok`].
 pub fn sys_socket_bound(kind: u64, bind: Option<&azos_net::socket::WireAddr>) -> i64 {
+    if let Err(e) = rt_socket_open(running_tid()) {
+        return e;
+    }
     let kind = match user_socket_kind(kind) {
         Ok(k) => k,
         Err(e) => return e,
@@ -3000,7 +3000,7 @@ pub fn sys_connect_syscall(fd: u64, addr_ptr: u64, addrlen: u64, deadline_ns: u6
     // completes, and waiting without yielding would burn the hart.
     azos_net::socket::socket_connect_wire_with_yield(
         fd as i32, &addr, src_port, deadline,
-        || crate::sleep::sleep_ms(1),
+        noting_wait(|| crate::sleep::sleep_ms(1)),
     ) as i64
 }
 
@@ -3136,11 +3136,11 @@ pub fn sys_send_syscall(fd: u64, buf_ptr: u64, len: u64, _flags: u64) -> i64 {
             return -1;
         }
         azos_net::socket::socket_send_with_yield(
-            fd as i32, &tmp[..count], azos_sched::task_yield) as i64
+            fd as i32, &tmp[..count], noting_wait(azos_sched::task_yield)) as i64
     } else {
         let data = unsafe { core::slice::from_raw_parts(buf_ptr as *const u8, count) };
         azos_net::socket::socket_send_with_yield(
-            fd as i32, data, azos_sched::task_yield) as i64
+            fd as i32, data, noting_wait(azos_sched::task_yield)) as i64
     }
 }
 
@@ -3230,8 +3230,8 @@ fn errno_for_socket_err(e: azos_caps::cap::CapError) -> i64 {
 /// `SockAddr` to bind to (0: none), a2=its length. Creates a socket like
 /// [`sys_socket_bound`] and mints a `Cap<Socket>` with `READ | WRITE` naming it
 /// into the caller's own table. Returns the raw handle, the kind's or the
-/// address's refusal, `-1` if the socket could not be created or bound,
-/// `TableFull` if the cap table is full.
+/// address's refusal, `-1` if the socket
+/// could not be created or bound, `TableFull` if the cap table is full.
 pub fn sys_socket_typed(kind: u64, addr_ptr: u64, addr_len: u64) -> i64 {
     use azos_abi::cap::CapPerms;
     use azos_abi::error::Status;
@@ -3251,7 +3251,7 @@ pub fn sys_socket_typed(kind: u64, addr_ptr: u64, addr_len: u64) -> i64 {
     if fd < 0 {
         return fd;
     }
-    let tid = azos_sched::current_task_tid();
+    let tid = running_tid();
     // a socket the task opened itself is giftable
     // (DELEGATE); abitest moves one to epsrv over the 582 exchange.
     match azos_caps::cap_store::grant::<Socket>(tid, CapPerms::RW_DELEGATE, fd as u32) {
@@ -3281,8 +3281,9 @@ fn socket_fd_for(cap_raw: u64, need: azos_abi::cap::CapPerms, op: u16) -> Result
     use azos_abi::error::Status;
     use azos_caps::cap::{targets::Socket, Cap};
 
+    let tid = running_tid();
+    rt_socket_open(tid)?;
     let cap: Cap<Socket> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
-    let tid = azos_sched::current_task_tid();
     // The three calls the companion-link exemption reaches: for the holder of
     // the link grant a containment refusal is retried without that step, and the
     // untyped handler they end in decides it. Every other caller is refused here.
@@ -3360,7 +3361,7 @@ pub fn sys_accept_typed(cap_raw: u64) -> i64 {
         return -1;
     }
     let Some(owner) = socket_owner_for_caller() else { return -1 };
-    match accept_into(fd as i32, owner, azos_sched::current_task_tid()) {
+    match accept_into(fd as i32, owner, running_tid()) {
         Ok(h) => h as i64,
         Err(e) => e,
     }
@@ -3538,9 +3539,12 @@ fn mmap_precommit(flags: u64) -> bool {
 /// May a request of the current task grow its Domain's budget past the base
 /// (`azos_sched::mm_charge_request`)? Not a locked or real-time task's: its
 /// memory is sized at admission.
-fn request_may_grow() -> bool {
+pub(crate) fn request_may_grow() -> bool {
     !azos_sched::current_mem_locked() && azos_sched::current_sched_params().1 > RT_CLASS_MAX
 }
+
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+pub(crate) fn chunks_within_base_canary() -> bool { cfg!(feature = "fork-chunks-within-base-canary") }
 
 /// Where a new mapping of `span` bytes (a page multiple) goes: `sys_mmap`'s
 /// and a private file mapping's (`crate::file_map`). The start, or the
@@ -3824,7 +3828,7 @@ pub(crate) fn commit_now(user_pt: usize, base: usize, pages: usize, writable: bo
             return false;
         };
         if azos_mm::vmm::map(user_pt, va, page.as_usize(), flags).is_err() {
-            let _ = azos_mm::pmm::free_page(page);
+            azos_mm::pmm::free_page(page);
             mmap_unwind(user_pt, base, va);
             return false;
         }
@@ -3845,7 +3849,7 @@ fn mmap_unwind(user_pt: usize, base: usize, end: usize) {
     while v < end {
         if let Some(pa) = azos_mm::vmm::translate_user(user_pt, v, false) {
             azos_mm::vmm::unmap(user_pt, v);
-            let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr(pa & !(page_size - 1)));
+            azos_mm::pmm::free_page(azos_mm::addr::PhysAddr(pa & !(page_size - 1)));
         }
         v = v.saturating_add(page_size);
     }
@@ -3965,7 +3969,7 @@ pub fn sys_mprotect(addr: u64, length: u64, prot: u64) -> i64 {
                 let ok = match azos_mm::pmm::alloc_page() {
                     Ok(page) => {
                         let r = azos_mm::vmm::map(user_pt, v, page.as_usize(), flags).is_ok();
-                        if !r { let _ = azos_mm::pmm::free_page(page); }
+                        if !r { azos_mm::pmm::free_page(page); }
                         r
                     }
                     Err(_) => false,
@@ -4022,8 +4026,8 @@ pub fn sys_munmap(addr: u64, length: u64) -> i64 {
     let start = addr as usize & !(page_size - 1);
     if start >= USER_VA_TOP { return -1; }
     if len > azos_mm::pager::MAX_MAP_BYTES { return -1; }
-    let rounded = len.saturating_add(page_size - 1) & !(page_size - 1);
-    let end = match start.checked_add(rounded) {
+    let end = (addr as usize).checked_add(len).and_then(|e| e.checked_add(page_size - 1));
+    let end = match end.map(|e| e & !(page_size - 1)) {
         Some(e) if e <= USER_VA_TOP => e,
         _ => return -1,
     };
@@ -4124,52 +4128,6 @@ pub fn sys_munmap(addr: u64, length: u64) -> i64 {
     drop(_mm);
     crate::file_map::unmap_finish(&files[..nfiles]);
     0
-}
-
-/// A fork's `before_release` step: the child gets
-/// the parent's mappings, its anonymous objects cloned (their resident pages
-/// shared copy-on-write, their compressed ones a share of the pool), and is
-/// charged for the part not committed yet, under the same reserve-time model
-/// as `sys_mmap`, plus the page tables and slot chunks the clone built for it,
-/// all as one request. `false` (the fork is refused) when the child's budget
-/// cannot take it.
-/// Called with the group's `mm_lock` held, before the child can run.
-#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
-pub(crate) fn fork_regions_to_child(child: u32) -> bool {
-    let (Some(parent), Some(child_space)) = (azos_sched::current_aspace(), azos_sched::task_aspace(child)) else {
-        return true;
-    };
-    let cloned = azos_mm::pager::fork_clone(parent, child_space);
-    let built = azos_sched::take_current_pt_build();
-    let owed = match cloned {
-        Ok(n) => n.min(u32::MAX as usize) as u32,
-        Err(e) => {
-            // Not memory pressure: the parent's own records disagree.
-            // Canary `clone-invariant-silent-canary`: it is not reported.
-            if e == azos_mm::mapping::MapError::Invalid && !cfg!(feature = "clone-invariant-silent-canary") {
-                azos_sched::note_clone_invariant();
-            }
-            return false;
-        }
-    };
-    // The reservation and the tables and slot chunks built for it are one
-    // request: the child starts from the row's base limit, and a parent that
-    // grew past it must still be able to fork. Canary
-    // `fork-chunks-within-base-canary`: the tables and chunks must fit the base.
-    let within_base = cfg!(feature = "fork-chunks-within-base-canary");
-    if within_base && !azos_sched::mm_charge_request_tid(child, built, false) {
-        azos_mm::pager::forget(child_space);
-        return false;
-    }
-    let request = if within_base { owed } else { owed.saturating_add(built) };
-    if !azos_sched::mm_charge_request_tid(child, request, request_may_grow()) {
-        if within_base {
-            azos_sched::mm_discharge_tid(child, built);
-        }
-        azos_mm::pager::forget(child_space);
-        return false;
-    }
-    true
 }
 
 // ── Network utility syscalls ─────────────────────────────────────────────────
@@ -4351,7 +4309,7 @@ mod route_report {
 }
 
 #[cfg(not(target_arch = "riscv64"))]
-#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+#[cfg_attr(not(target_os = "none"), allow(dead_code, reason = "only the bare-metal build reports routes"))]
 mod route_report {
     pub(super) fn routed(_irq: u32) -> Option<u32> {
         None

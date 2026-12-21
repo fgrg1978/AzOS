@@ -36,11 +36,11 @@ The boot volume holds two kernel slots and one recovery slot:
 | `BOOTMETA` | The same record as plain INI with no sequence number or CRC, rewritten after every record write for U-Boot (`tools/image/boot.cmd`, `env import -t`), which picks the slot it loads from this file |
 
 **The boot record** (`BootMeta`) is INI text: `active_slot` (`a`, `b` or `r`),
-`boot_count`, `last_good`, per-slot firmware version, image size and CRC-32,
+`boot_count`, the confirmed-boot counter `good`, `last_good`, per-slot firmware version, image size and CRC-32,
 `min_fw_version`, the authenticated firmware version of each slot, `sec_epoch_a`,
-`sec_epoch_b`, `min_sec_epoch`, and a `bad_slots` mask. Each write goes to the
+`sec_epoch_b`, `min_sec_epoch`, `min_issued` (once a set has been switched to), and a `bad_slots` mask. Each write goes to the
 older of the two files with an incremented sequence number and a CRC; a read
-takes the valid file with the higher sequence number. A power loss during a write
+selects the newer valid record using wrapping 32-bit sequence numbers. A power loss during a write
 leaves the other file intact, so a record is replaced atomically.
 
 **Trial and confirmation.** A newly selected slot boots on trial:
@@ -60,8 +60,8 @@ leaves the other file intact, so a record is replaced atomically.
   limit (`ota_void_boot_pure`), and does not confirm the boot either.
 - The console's `ota rollback`, and `OTA.ELF rollback` through the `ota`
   endpoint's `OTA_OP_ROLLBACK` (needs `WRITE`), return to `last_good` at the next
-  boot; they answer `-EACCES` if that slot failed
-  verification.
+  boot; they answer `Denied` if that slot failed
+  verification or the rollback floor forbids it.
 
 **Kernel-only install.** `ota recv <port>` (recovery console) listens on the
 given TCP port (`tools/dev/ota_send.py` sends to `OTA_DEFAULT_PORT`, 8080, by default)
@@ -100,7 +100,7 @@ slot, so the slot boots the volume's root files.
 (`azos_crypto::keyset`, design in [design/key-rotation.md](design/key-rotation.md)):
 the embedded key plus keys added by signed records (`tools/sign/keyset_record.py`),
 kept in the mirrors `/KEYSET.A` and `/KEYSET.B` and replayed at boot, with a key epoch floor (also held,
-raise-only, in BOOTMETA as `min_key_epoch`) and revocation by key id. Each record signs the hash of the one before it, so a chain cannot be spliced or reordered. A signature
+raise-only, in BOOTMETA as `min_key_epoch`, and in the TPM with `OTA_FLOOR_TPM_NV`) and revocation by key id. Each record signs the hash of the one before it, so a chain cannot be spliced or reordered. A signature
 names its key id; a key verifies while it is not revoked and at or above the floor.
 `ota keys` on the recovery console shows the set and `ota keys apply <path>` applies a
 record file; every record accepted or refused is a `key-rotation` decision record.
@@ -126,7 +126,9 @@ line for the slot it loads. The boot compares it with the record's
 boot confirms nothing. A boot with no `azos.slot=` (a direct kernel boot) says so
 and takes the record. The boot-good mark is a compare-and-confirm
 against the mark this boot wrote: if an install moved the record in between,
-nothing is confirmed.
+nothing is confirmed. A BOOTMETA write counts only once the record and its plain
+projection read back as written; a failed write confirms nothing, and the writer
+reports the failure to its caller.
 
 The kernel-only receive keeps the switch's guards: it refuses while the active
 slot is on trial, and while this boot is unconfirmed unless its attempts are
@@ -179,14 +181,16 @@ together because they share one slot.
 3. **Boot** (`ota_install_boot_set`, first thing after the volume mounts). A slot
    with a signed set makes the set's files the ones the root of the volume names,
    but only when BOOTMETA records a non-zero `sec_epoch` for the slot and the
-   signed marker in the directory carries that epoch. A slot that BOOTMETA says has
+   signed marker in the directory carries that epoch, the slot the loader ran is the
+   recorded one, and the manifest's kernel digest and size match the slot's image.
+   A slot that BOOTMETA says has
    a set the volume does not hold runs, but its boot is never confirmed, so it
    counts toward rollback to a slot whose set is intact.
 
 **What the signature covers.** The configured algorithm (Ed25519) over a domain tag
 (`AZOS-SYSUPDATE-V1`) and the manifest body: the algorithm id, the signature
 length, the epoch, the kernel version, the
-platform and, for each part, its kind, its 8.3 name, its size and its SHA-256.
+platform, the window `issued`/`expires` and, for each part, its kind, its 8.3 name, its size and its SHA-256.
 Nothing but the head is interpreted before the signature verifies, and the part
 names are inside the signature, so a part cannot be staged under another name.
 The directory must hold the manifest and its parts and nothing else.
@@ -204,8 +208,24 @@ bytes in table order, built by `tools/sign/sign_ota.py bundle`):
 | 16 | 1 | Platform id |
 | 20 | 2 | Number of parts (at most `MAX_PARTS`) |
 | 22 | 2 | Signature length (the algorithm's) |
-| 24 | 52 each | Part: kind (1 kernel, 2 kernel signature, 3 topology, 4 config, 5 image), size, 8.3 name, SHA-256 |
+| 24 | 4 | `issued`, UTC seconds |
+| 28 | 4 | `expires`, UTC seconds, after `issued` |
+| 32 | 52 each | Part: kind (1 kernel, 2 kernel signature, 3 topology, 4 config, 5 image), size, 8.3 name, SHA-256 |
 | end | signature length | Signature (64 bytes for Ed25519) |
+
+**The signature requirement is a constant.** `boot_trust::REQUIRE_SIG` is `cfg!(feature = "secure-boot-enforced")`:
+boot (`BootTrust::is_bootable`), install and the key-set rules read the same compile-time value, and no
+runtime store can turn the check off.
+
+**Freshness.** A set is refused (`Refusal::Expired`, step 67, journalled as a refusal) when
+the time the device trusts has reached `expires`, at stage and again at switch. That time is the later of the
+wall clock (0 on a device with no clock) and `min_issued`, the BOOTMETA field raised at every switch to the
+`issued` of the set switched to, so a clock set back cannot revive a replayed or frozen set; a device with
+no clock and no earlier switch cannot judge it. Only installing judges expiry: a set already staged
+or booted is not unseated by the clock, and the delta base is read without it. `tools/sign/sign_ota.py bundle`
+takes `--issued` (default now) and `--valid-days` (default 30). The package index carries the same
+`issued`/`expires` pair (`crates/core/pkg/src/index.rs`), judged when the installer refreshes it against
+the clock and the `issued` of the index it stored last (`IndexWhy::Expired`).
 
 `update.rs` is dependency-free apart from `azos_crypto` and `pure.rs`, so the
 ring-3 installer and the host test suite include it by path.
@@ -381,7 +401,7 @@ between servers is not transferred: the successor starts from its image.
 ## Application packages
 
 Source: `crates/core/pkg/src`, `userspace/services/pkgd`, `userspace/services/pkg`,
-`kernel/src/boot/pkg_apply.rs`, `config/subsys/Kconfig.packages`.
+`crates/core/ota/src/pkg_apply.rs`, `crates/core/pkg/Kconfig.packages`.
 
 A package (`.azpkg`, built by `tools/image/azpkg.py`) is images plus the topology rows
 they ask for, signed by a signer the signed topology names. `pkg install FILE`
@@ -392,7 +412,9 @@ trusted by the kernel. At the next boot, before the topology is published,
 the candidate topology and writes its programs to `APPS/` after a snapshot of the
 volume. That boot is a trial judged by the same attempt count as an A/B slot:
 confirmed, or rolled back to the snapshot with the packages removed and a
-`package-install` refusal on record. The limits are Kconfig `PKG_MAX_KB`,
+`package-install` refusal on record. The trial is confirmed only by a boot that
+BOOTMETA's confirmed-boot counter `good` records as good; an orderly reboot before
+the boot-good mark leaves it pending. The limits are Kconfig `PKG_MAX_KB`,
 `PKG_META_MAX_KB`, `PKG_MAX_IMAGES`, `PKG_MAX_STAGED`, `PKG_MAX_API` and
 `PKG_SNAPSHOTS_KEPT`; `PKG_INDEX_MAX_ENTRIES` and `PKG_SEC_FLOOR_ENFORCE` (what is out of
 date and what may no longer launch: `pkg outdated`, `pkg upgrade`, `Documentation/services.md`);
@@ -429,6 +451,12 @@ same number where the volume cannot reach it. The choice is Kconfig
 | `OTA_FLOOR_BOOTMETA` | The `min_sec_epoch` field of the BOOTMETA records | The floor in force is BOOTMETA's |
 | `OTA_FLOOR_TPM_NV` | BOOTMETA and an 8-byte TPM NV bit field | The floor in force is the higher of the two |
 
+`OTA_FLOOR_BOOTMETA` is the default. The record has a CRC and a sequence number
+and no secret, and the volume can be exported over USB mass storage, so whoever
+can write the volume can write an older record back and lower the floor; only
+the signature check is left then. `OTA_FLOOR_TPM_NV` needs a TPM and closes
+that.
+
 The policy is in `floor.rs`, all of it pure:
 
 - **Read side.** `lift(stored)` returns the higher of BOOTMETA's value and the
@@ -441,8 +469,10 @@ The policy is in `floor.rs`, all of it pure:
   confirmation, and BOOTMETA's floor holds meanwhile.
 - **Only upward**, twice: `commit` never asks for a value at or below the known
   one, and the TPM driver reads before it writes (`Tpm::floor_raise`).
-- **The value comes from the slot, not from the floor field.** `commit` is given
-  the epoch the confirmed slot's record holds, not BOOTMETA's `min_sec_epoch`.
+- **The value is the one the boot verified.** `commit` is given the epoch the
+  running slot passed the boot signature and floor check with
+  (`ota_retain_verified_epoch`), not BOOTMETA read again at confirmation and not
+  its `min_sec_epoch`. A boot whose check did not pass hands the hardware no raise.
 - With no TPM found, or one that fails to provision or read, the backend is not
   installed and BOOTMETA's floor holds alone; the boot says so.
 
@@ -453,3 +483,13 @@ a raise is one command whatever the jump. The floor is held by the TPM when the 
 epoch is refused, not wrapped), and `sign_ota.py bundle` refuses to sign an `--epoch` above it when
 the `.config` has `OTA_FLOOR_TPM_NV` (`--kconfig`, default `$KCONFIG_CONFIG`, then `.config`). An index left by an earlier build (ordinary, 4
 bytes) is not adopted: the boot records it and BOOTMETA holds alone.
+
+With `KEY_ROTATION` the backend also holds the key set's floors (`min_key_epoch`,
+`min_mod_key_epoch`, `min_key_seq`), each in its own bit field index (`0x01500005` to
+`0x01500007`, `key_floor.rs`). The replay takes the higher of each and BOOTMETA's
+(`trust::replay_held`): a BOOTMETA written back with lower floors brings no retired key
+back, and a chain shorter than the TPM's sequence is cut. The TPM is raised only to floors
+the chain proves (the replay before BOOTMETA's values are applied, or the record just
+applied), never to a value BOOTMETA alone claims. A record that would leave a floor above 64
+is refused (`Epoch`), and `keyset_record.py` refuses such an `--epoch` or `--seq` when the
+`.config` has `OTA_FLOOR_TPM_NV`.

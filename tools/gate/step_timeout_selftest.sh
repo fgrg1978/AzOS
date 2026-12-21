@@ -13,7 +13,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 ST="$ROOT/tools/gate/step_timeout.py"
-WORK="$(mktemp -d)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/step_timeout_selftest.XXXXXX")"
 verdict=ok
 cleanup() {
     local f p

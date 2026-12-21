@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `resolve_bar_window` and `BarWindow::alloc_bar`: which window a BAR is
-//! placed in, and what firmware's windows become.
-
 use azos_pci::*;
 
 const GIB: u64 = 1 << 30;
@@ -17,8 +14,7 @@ fn hw(cpu: u64, bus: u64, size: u64) -> HostWindow {
     HostWindow { cpu_base: cpu, bus_base: bus, size }
 }
 
-/// QEMU riscv64 `virt`: a 32-bit window at 1 GiB and a 64-bit one at 16 GiB,
-/// both with bus == CPU addresses.
+/// QEMU riscv64 `virt`: a 32-bit window at 1 GiB and a 64-bit one at 16 GiB, both with bus == CPU addresses.
 fn virt() -> FirmwareWindows {
     FirmwareWindows { mem32: Some(hw(0x4000_0000, 0x4000_0000, GIB)), mem64: Some(hw(0x4_0000_0000, 0x4_0000_0000, 4 * GIB)) }
 }
@@ -30,7 +26,6 @@ fn a_64bit_prefetchable_bar_is_placed_in_the_64bit_window() {
     let (mut w, rep) = resolve_bar_window(Some(virt()), "dtb", MEM32, None, REACH);
     assert!(w.has_pref64());
     assert_eq!(w.alloc_bar(BDF, &bar(4, BarKind::Mem64, true, 0x4000)), Some(0x4_0000_0000));
-    // The next one follows, aligned to its own size.
     assert_eq!(w.alloc_bar(BDF, &bar(2, BarKind::Mem64, true, 0x10_0000)), Some(0x4_0010_0000));
     assert_eq!(rep.pref64.unwrap().source, WindowSource::Firmware);
 }
@@ -65,8 +60,7 @@ fn with_no_64bit_window_a_prefetchable_64bit_bar_uses_the_32bit_one() {
     assert_eq!(w.alloc_bar(BDF, &bar(4, BarKind::Mem64, true, 0x4000)), Some(0x4000_0000));
 }
 
-/// A host bridge that translates in both directions: the 32-bit window's bus
-/// addresses sit BELOW their CPU addresses, the 64-bit one's ABOVE.
+/// The 32-bit window's bus addresses sit below their CPU addresses. The 64-bit one's sit above.
 fn translated() -> FirmwareWindows {
     FirmwareWindows {
         mem32: Some(hw(0x6000_0000, 0x4000_0000, GIB)),
@@ -81,10 +75,9 @@ fn a_translated_window_hands_out_bus_addresses_and_maps_them_to_cpu_ones() {
     assert_eq!((rep.mem32.base, rep.mem32.cpu_base, rep.mem32.size), (0x4000_0000, 0x6000_0000, GIB));
     assert!(w.has_pref64());
 
-    // The BAR gets the BUS address ...
     let b32 = w.alloc_bar(BDF, &bar(0, BarKind::Mem32, false, 0x1000)).unwrap();
     assert_eq!(b32, 0x4000_0000);
-    // ... the CPU maps the translated one (bus below cpu: +0x2000_0000).
+    // The CPU maps the translated one (bus below cpu: +0x2000_0000).
     assert_eq!(w.bar_cpu_addr(b32, 0x1000), Some(0x6000_0000));
     let b32b = w.alloc_bar(BDF, &bar(1, BarKind::Mem32, false, 0x2000)).unwrap();
     assert_eq!(w.bar_cpu_addr(b32b, 0x2000), Some(b32b + 0x2000_0000));

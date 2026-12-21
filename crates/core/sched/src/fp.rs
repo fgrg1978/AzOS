@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Linux tasks on riscv64 take the F/D file on first use, then it is reloaded eagerly. A trap after every switch would leave the previous task's registers visible (LazyFP, CVE-2018-3665).
+//! Tasks of every personality on riscv64 take the F/D file on first use, then it is reloaded eagerly. A trap after every switch would leave the previous task's registers visible (LazyFP, CVE-2018-3665).
 //! Save only when `FS = Dirty`. Every task's thread pointer moves with the task.
 
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -12,8 +12,8 @@ pub static USER_FP: LazyFp<ArchImpl, MAX_TASKS> = LazyFp::new();
 
 const TP: ThreadPointer = <ArchImpl as ArchPlatform>::THREAD_POINTER;
 
-/// `PERSONALITY_LINUX` on riscv64 only. Other ISAs compile none of the F/D switch.
-pub const SWITCH_STATE: bool = azos_limits::PERSONALITY_LINUX && cfg!(all(target_arch = "riscv64", target_os = "none"));
+/// riscv64 only. Other ISAs compile none of the F/D switch.
+pub const SWITCH_STATE: bool = cfg!(all(target_arch = "riscv64", target_os = "none"));
 
 /// First switch-in loads 0, never the previous task's pointer. The FP tag is this TID, so the slot's previous state is not reused.
 pub fn reset(idx: usize) {
@@ -46,11 +46,11 @@ fn release_live(cpu: usize, exists: bool) {
     unsafe { USER_FP.release(&ARCH, cpu, exists) }
 }
 
-/// `true` retries the instruction: `FS = Off` on a Linux task is first use of the F/D file. `false` is a real illegal instruction, or a native task.
+/// `true` retries the instruction: `FS = Off` is first use of the F/D file. `false` is a real illegal instruction.
 pub fn first_use(frame: usize, sstatus: u64) -> bool {
     #[cfg(all(target_arch = "riscv64", target_os = "none"))]
     {
-        if !azos_limits::PERSONALITY_LINUX || sstatus & azos_arch::user_fp::SSTATUS_FS_MASK != 0 || !crate::scheduler::current_is_foreign() {
+        if sstatus & azos_arch::user_fp::SSTATUS_FS_MASK != 0 {
             return false;
         }
         let Some(cur) = crate::scheduler::current_task_slot() else { return false };
@@ -73,9 +73,6 @@ pub fn fork_copy(child: usize, child_tid: u32) {
     #[cfg(all(target_arch = "riscv64", target_os = "none"))]
     {
         use azos_arch::Interrupts;
-        if !azos_limits::PERSONALITY_LINUX {
-            return;
-        }
         let irq = ARCH.disable_all();
         let mut state = <ArchImpl as UserFp>::ZERO_STATE;
         // SAFETY: interrupts off; the child is parked until its hand-off.
@@ -90,14 +87,11 @@ pub fn fork_copy(child: usize, child_tid: u32) {
     let _ = (child, child_tid);
 }
 
-/// `None` when this Linux task has not used the F/D file. riscv64 only.
+/// `None` when this task has not used the F/D file. riscv64 only.
 pub fn frame_save() -> Option<[u64; 33]> {
     #[cfg(all(target_arch = "riscv64", target_os = "none"))]
     {
         use azos_arch::Interrupts;
-        if !azos_limits::PERSONALITY_LINUX {
-            return None;
-        }
         let irq = ARCH.disable_all();
         let mut state = <ArchImpl as UserFp>::ZERO_STATE;
         // SAFETY: interrupts off; the task running on this hart.
@@ -116,9 +110,6 @@ pub fn frame_load(a: &[u64; 33]) {
     #[cfg(all(target_arch = "riscv64", target_os = "none"))]
     {
         use azos_arch::Interrupts;
-        if !azos_limits::PERSONALITY_LINUX {
-            return;
-        }
         let irq = ARCH.disable_all();
         // SAFETY: interrupts off; the task running on this hart.
         unsafe {

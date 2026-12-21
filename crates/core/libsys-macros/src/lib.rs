@@ -1,37 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `#[main]` and `#[test]` of `azos_libsys` (the SDK's proc-macros). Use them
-//! through the crate, under whatever name it is imported (`use azos_libsys as
-//! azos;` gives `#[azos::main]`); the expansions name `::azos_libsys`, the
-//! crate's own name, so the dependency must be declared by it.
-//!
-//! The expansions are plain functions over `proc_macro2` tokens, so the unit
-//! tests below check the exact output and the exact error of every refusal.
-//!
-//! ## `#[main]`
-//!
-//! The entry and, if asked, the panic handler of a `#![no_std] #![no_main]`
-//! ring-3 program:
-//!
-//! ```ignore
-//! #[azos::main(panic_exit = 70)]
-//! fn main() -> i32 { /* ... */ 0 }
-//! ```
-//!
-//! generates `_start(_a0, a1)`, which reads the startup block
-//! (`azos_libsys::startup_init(a1)`), calls `main` and ends the process with its
-//! value (`()` is 0; `-> !` never returns), and, with `panic_exit = N`, a
-//! `#[panic_handler]` that ends the process with `N`. Without `panic_exit` the
-//! program writes its own handler. A program on `std` does not use it: `std`
-//! has its own entry (`fn main` is enough).
-//!
-//! ## `#[test]`
-//!
-//! A test of the user-code harness (`azos_libsys::utest`, the ring-3 form of
-//! the kernel's `ktest!`): `fn name()` or `fn name() -> Result<(), &'static
-//! str>`, registered in the `azos_ktest` link section, run in name order by
-//! `azos_libsys::utest::run`, which prints TAP. A program that links one needs
-//! the section bracketed in its linker script (the SDK's scripts do).
+//! `#[main]` and `#[test]` for `azos_libsys`. Expansions call `::azos_libsys`,
+//! so that crate must be a dependency under its own name.
 #![forbid(unsafe_code)]
 
 use proc_macro2::{Span, TokenStream};
@@ -41,13 +11,15 @@ use syn::{
     Type,
 };
 
-/// The entry (and panic handler) of a ring-3 program. See the crate docs.
+/// Entry of a `no_std` ring-3 program: `_start` runs `startup_init`, calls the function, then `exit`.
+/// `panic_exit = N` adds a panic handler that exits with `N`; without it the program supplies its own.
 #[proc_macro_attribute]
 pub fn main(attr: proc_macro::TokenStream, item: proc_macro::TokenStream) -> proc_macro::TokenStream {
     finish(expand_main(attr.into(), item.into()))
 }
 
-/// A test of the user-code harness. See the crate docs.
+/// A user-code harness test (`azos_libsys::utest`): `()` or `Result<(), &'static str>`.
+/// It is registered in the `azos_ktest` section and run in name order. The linker script must keep that section.
 #[proc_macro_attribute]
 pub fn test(attr: proc_macro::TokenStream, item: proc_macro::TokenStream) -> proc_macro::TokenStream {
     finish(expand_test(attr.into(), item.into()))
@@ -60,7 +32,7 @@ fn finish(r: syn::Result<TokenStream>) -> proc_macro::TokenStream {
     }
 }
 
-/// What a function returns, as far as the expansions care.
+/// Classifies the return types `#[main]` and `#[test]` accept.
 #[derive(Debug, PartialEq, Eq)]
 enum Ret {
     Unit,
@@ -160,8 +132,7 @@ pub(crate) fn expand_test(attr: TokenStream, item: TokenStream) -> syn::Result<T
     no_params_no_async(&f, "test")?;
     let name = &f.sig.ident;
     let label = name.to_string();
-    // A test that returns `()` passes unless it panics; the registry's
-    // function type is `fn() -> Result<(), &'static str>`.
+    // A `()` test passes unless it panics; the registry type is `fn() -> Result<(), &'static str>`.
     let (wrapper, run) = match ret_of(&f) {
         Ret::TestResult => (quote! {}, quote! { #name }),
         Ret::Unit => {

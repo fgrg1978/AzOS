@@ -7,6 +7,45 @@ use azos_tpm::crb::StartMethod;
 use azos_tpm::wire::{parse_response, session_params, Cmd, Reader, ST_NO_SESSIONS, ST_SESSIONS};
 use azos_tpm::Error;
 
+use azos_tpm::measurement::KernelSource;
+
+#[test]
+fn kernel_measurement_prefers_embedded_id() {
+    // tools/sign/test_image_id.py's fixture ELF, stamped by image_id.py --embed.
+    let id = crate::fake::h("a0 a8 8b af 5b 68 b7 3d ae 7a 35 e7 b3 77 44 55
+                             fe b5 ee 8e fc 6a 09 3a 24 d9 15 c3 77 b7 96 c1").try_into().unwrap();
+    let (digest, source) = KernelSource::select(id, || Some([0x42; 32]), || [0x73; 32]);
+    assert_eq!((digest, source as u64), (id, 2));
+    let (mut driver, rig) = crate::rig(crate::Kind::Direct, 0);
+    let mut device = crate::model::Sim::new();
+    rig.dev.borrow_mut().responder = Some(Box::new(move |cmd| device.respond(cmd)));
+    assert_eq!(driver.unsealed(|s| source.extend(s, 8, &digest)), Ok(id));
+    // Python hashlib.sha256(bytes(32) + id).digest()
+    let expected = crate::fake::h("dc 3c 5f a5 67 8e cd e2 8c 68 e0 4f e2 6a 96 53
+                                   86 42 aa 0e 1e 36 44 c3 86 2d ef 7c d1 fb e7 db");
+    assert_eq!(driver.pcr_read(8).unwrap().as_slice(), expected);
+    rig.assert_clean();
+}
+
+#[test]
+fn unstamped_kernel_records_hash_source() {
+    for (cached, expected, how) in [(Some([3; 32]), [3; 32], 0), (None, [4; 32], 1)] {
+        let (id, source) = KernelSource::select([0; 32], || cached, || {
+            assert!(cached.is_none());
+            [4; 32]
+        });
+        assert_eq!((id, source as u64), (expected, how));
+        let (mut driver, rig) = crate::rig(crate::Kind::Direct, 0);
+        let mut device = crate::model::Sim::new();
+        rig.dev.borrow_mut().responder = Some(Box::new(move |cmd| device.respond(cmd)));
+        assert_eq!(driver.unsealed(|s| source.extend(s, 8, &id)), Ok(crate::model::h256(&[&id])));
+        rig.assert_clean();
+    }
+    let mut id = [0; 32];
+    id[31] = 1;
+    assert_eq!(KernelSource::select(id, || panic!(), || panic!()), (id, KernelSource::ImageId));
+}
+
 fn table(start_method: u32, control_area: u64) -> Vec<u8> {
     let mut t = vec![0u8; 52];
     t[0..4].copy_from_slice(b"TPM2");
@@ -44,7 +83,6 @@ fn tpm2_table_rejects_bad_tables() {
     sum[40] ^= 1;
     assert_eq!(Tpm2Table::parse(&sum), Err(Tpm2Error::Checksum));
     assert_eq!(Tpm2Table::parse(&good[..40]), Err(Tpm2Error::Short));
-    // Length field larger than the buffer, and smaller than the fixed part.
     let mut big = good.clone();
     big[4..8].copy_from_slice(&200u32.to_le_bytes());
     assert_eq!(Tpm2Table::parse(&big), Err(Tpm2Error::Short));
@@ -76,7 +114,7 @@ fn cmd_builder_patches_size_overflow() {
     let c = c.finish().unwrap();
     assert_eq!(c.bytes_out(), &[0x80, 1, 0, 0, 0, 12, 0, 0, 1, 0x44, 0, 0]);
     let mut c = Cmd::new(ST_SESSIONS, 1);
-    c.bytes(&[0u8; 300]);
+    c.bytes(&[0u8; azos_tpm::tis::CMD_MAX - 9]);
     assert_eq!(c.finish().err(), Some(Error::BadCommand));
 }
 
@@ -95,4 +133,44 @@ fn response_checks() {
     assert_eq!(session_params(&[0, 0, 0, 2, 9, 9, 7]), Ok(&[9u8, 9][..]));
     assert_eq!(session_params(&[0, 0, 0, 9, 9, 9]), Err(Error::Malformed));
     assert_eq!(session_params(&[0, 0]), Err(Error::Malformed));
+}
+
+#[test]
+fn release_policy_matches_wire_vectors() {
+    use azos_tpm::policy::*;
+    let image = core::array::from_fn(|i| i as u8);
+    let key = key_name(&core::array::from_fn(|i| i as u8));
+    let hex = |d: Digest| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    assert_eq!(hex(approved(10, &image, None, &key).unwrap()), "fa366015d487588bd2c8f20d448ca9cf75c1222113e74defae13c4b0f72cfd74");
+    let signed = approval_hash(&approved(10, &image, Some(3), &key).unwrap());
+    assert_eq!(hex(signed), "e59b0aff1b88a1151fd56d449c63dab5a052642f9cb45ff28250513f6adcdbfe");
+    assert_eq!(hex(root(Some(&key), 1 << 7, &[[0x42; 32]]).unwrap()), "5ad5e78ad575f46c4a40609467efa846c3400f8af0e562b207e365ed0788dd45");
+    assert_eq!(root(Some(&key), 3, &[ZERO, [0xff; 32]]), Err(Error::BadArgument));
+    assert_eq!(root(Some(&key), 3, &[[1; 32]]), Err(Error::BadArgument));
+    assert_eq!(approved(24, &image, None, &key), Err(Error::BadArgument));
+    assert_eq!(approved(10, &image, Some(65), &key), Err(Error::BadApproval));
+}
+
+#[test]
+fn approval_requires_exact_record() {
+    use azos_tpm::approval::*;
+    let a = Approval { epoch: NO_EPOCH, image_id: [0x12; 32], signature: [0x34; 64] };
+    let bytes = a.to_bytes();
+    assert_eq!(&bytes[..12], b"TPOL\x01\0\0\0\xff\xff\xff\xff");
+    assert_eq!(&bytes[12..44], &a.image_id);
+    assert_eq!(&bytes[44..], &a.signature);
+    assert_eq!(Approval::parse(&bytes), Ok(a));
+    assert_eq!(a.floor_epoch(), None);
+    let mut epoch = bytes;
+    epoch[8..12].copy_from_slice(&64u32.to_le_bytes());
+    assert_eq!(Approval::parse(&epoch).unwrap().floor_epoch(), Some(64));
+    epoch[8] += 1;
+    assert_eq!(Approval::parse(&epoch), Err(Error::BadApproval));
+    assert_eq!(Approval::parse(&bytes[..BYTES - 1]), Err(Error::Malformed));
+    assert_eq!(Approval::parse(&[0; BYTES + 1]), Err(Error::Malformed));
+    for field in [0, 4, 6] {
+        let mut bad = bytes;
+        bad[field] ^= 1;
+        assert_eq!(Approval::parse(&bad), Err(Error::Malformed));
+    }
 }

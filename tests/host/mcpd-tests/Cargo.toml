@@ -13,7 +13,7 @@ azos_abi = { path = "../../../crates/core/abi" }
 azos_idl = { path = "../../../crates/core/idl" }
 azos_crypto = { path = "../../../crates/core/crypto" }
 azos_mcp = { path = "../../../userspace/lib/mcp" }
-azos_rpc = { path = "../../../userspace/lib/rpc" }
+azos_rpc = { path = "../../../userspace/lib/rpc", features = ["endpoint"] }
 azos_decisions = { path = "../../../userspace/lib/decisions" }
 # `durable`: the records under test go down the durable path, as in every preset.
 azos_decision = { path = "../../../crates/core/decision", features = ["durable"] }
@@ -24,9 +24,13 @@ overflow-checks = true
 [workspace]
 
 [features]
-# Canary: `catalog::proposed` ignores the declared effect class and keeps the
-# `#[once_only]` rule (`effect_class_decides_proposal` goes red).
+mcpd-plain-canary = ["azos_rpc/mcpd-plain-canary"]
+# Canary: `catalog::proposed` ignores the effect class and keeps the
+# `#[once_only]` rule (`effect_class_decides_proposal` and
+# `undeclared_effect_is_proposed` go red).
 proposed-once-only-canary = []
 # Canary: the operator's warrant goes to the console whatever Kconfig says
 # (`warrant_stays_off_console` goes red).
 mcpd-console-canary = []
+# Canary: an op that declares no effect class is not proposed (`undeclared_effect_is_proposed` goes red).
+undeclared-effect-safe-canary = []

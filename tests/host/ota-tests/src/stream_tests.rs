@@ -1,18 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel-only receive's stream (`pure::ota_stream_refused_pure`,
-//! `ota_stream_len`, `ota_split_stream`, `ota_sidecar_verdict`): the image's
-//! signature file travels after the image (header flag SIGNED), is verified
-//! against the staged image, and is not confused with the image's bytes.
-//!
-//! Canaries (cargo features of this crate): `update-canary-recv-sidecar` takes a
-//! stream with no signature where one is required, `update-canary-split-stream`
-//! treats the signature file as image bytes, `update-canary-sidecar-verify` accepts a
-//! signature that names the key without checking it.
+//! Signature file follows the image (`SIGNED`), checked against the staged bytes.
+//! Canaries: `update-canary-recv-sidecar` accepts no signature where one is required;
+//! `update-canary-split-stream` treats the signature file as image bytes;
+//! `update-canary-sidecar-verify` accepts a signature naming the key, unchecked.
 
 use crate::pure::*;
 use azos_crypto::sha256::sha256;
-use azos_crypto::sig::{key_id, manifest_message, RsigKind, SigAlg, RSIG_FILE_MAX};
+use azos_crypto::sig::{key_id, manifest_message, RsigKind, SigAlg, RSIG_FILE_MAX, RSIG_MAGIC};
 use ed25519_dalek::{Signer, SigningKey};
 
 fn key() -> SigningKey {
@@ -27,13 +22,15 @@ fn header(flags: u8) -> OtaHeader {
     OtaHeader { header_version: OTA_HEADER_VERSION, image_size: 1000, image_crc32: 0, fw_version: 3, platform_id: OTA_PLATFORM_QEMU, flags }
 }
 
-fn sidecar(signer: &SigningKey, kind: RsigKind, fw: u32, signed: &[u8], size: usize) -> Vec<u8> {
-    let msg = manifest_message(kind, SigAlg::Ed25519, fw, size as u32, &sha256(signed));
-    let mut v = b"RSIG".to_vec();
-    v.extend_from_slice(&1u16.to_le_bytes());
-    v.extend_from_slice(&64u16.to_le_bytes());
-    v.extend_from_slice(&key_id(1, &signer.verifying_key().to_bytes()));
-    v.extend_from_slice(&(size as u32).to_le_bytes());
+pub(super) fn sidecar(signer: &SigningKey, kind: RsigKind, fw: u32, signed: &[u8], size: usize) -> Vec<u8> {
+    let alg = SigAlg::Ed25519;
+    let size = u32::try_from(size).expect("image size fits the RSIG field");
+    let msg = manifest_message(kind, alg, fw, size, &sha256(signed));
+    let mut v = RSIG_MAGIC.to_vec();
+    v.extend_from_slice(&alg.id().to_le_bytes());
+    v.extend_from_slice(&(alg.sig_len() as u16).to_le_bytes());
+    v.extend_from_slice(&key_id(alg.id(), &signer.verifying_key().to_bytes()));
+    v.extend_from_slice(&size.to_le_bytes());
     v.extend_from_slice(&fw.to_le_bytes());
     v.extend_from_slice(&signer.sign(&msg).to_bytes());
     v
@@ -47,9 +44,7 @@ fn digest_of(img: &[u8]) -> Option<(azos_crypto::sha256::Digest, u32)> {
     Some((sha256(img), img.len() as u32))
 }
 
-/// Where a signature is required the stream has to carry it, before any byte of
-/// the image is taken; where it is not, either form is taken. **Canary:**
-/// `update-canary-recv-sidecar`.
+/// Refuse a required-but-absent signature before image bytes are taken. **Canary:** `update-canary-recv-sidecar`.
 #[test]
 fn a_stream_without_its_signature_is_refused_where_one_is_required() {
     assert!(ota_stream_refused_pure(&header(0), true), "required, none carried");
@@ -58,9 +53,7 @@ fn a_stream_without_its_signature_is_refused_where_one_is_required() {
     assert!(!ota_stream_refused_pure(&header(OTA_FLAG_SIGNED), false), "not required, carried");
 }
 
-/// The stream is the image and, with the flag, exactly one signature file; the
-/// receiver cuts it at the image's end however the TCP segments fall. **Canary:**
-/// `update-canary-split-stream`.
+/// The cut is the image length, not the TCP chunk. **Canary:** `update-canary-split-stream`.
 #[test]
 fn the_signature_file_is_split_from_the_image_however_the_chunks_fall() {
     assert_eq!(ota_stream_len(&header(0), RSIG_FILE_MAX), 1000);
@@ -84,11 +77,7 @@ fn the_signature_file_is_split_from_the_image_however_the_chunks_fall() {
     }
 }
 
-/// The signature that arrived is checked against the image that was staged, by
-/// the trusted key, for a kernel: another key, other bytes, another payload kind,
-/// a cut image, and a file that is no signature each get their own verdict, and
-/// the image is read only when the file has the right shape and names the key.
-/// **Canary:** `update-canary-sidecar-verify`.
+/// Hash the staged image only when the file names the trusted key. **Canary:** `update-canary-sidecar-verify`.
 #[test]
 fn the_staged_image_is_judged_by_the_signature_that_came_with_it() {
     let img = image(2048);

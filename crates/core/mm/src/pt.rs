@@ -14,6 +14,20 @@ pub fn pt_cas(slot: &AtomicU64, seen: u64, new: u64) -> Result<u64, u64> {
     slot.compare_exchange(seen, new, Ordering::AcqRel, Ordering::Acquire)
 }
 
+/// Replaces the word with `new(word)` while `want(word)` holds, again when another writer (the MMU setting accessed or dirty) changed it first.
+/// `Some(word)` is the one replaced, `None` that `want` no longer holds.
+#[inline]
+pub fn pt_update(slot: &AtomicU64, want: impl Fn(u64) -> bool, new: impl Fn(u64) -> u64) -> Option<u64> {
+    let mut w = slot.load(Ordering::Acquire);
+    while want(w) {
+        match pt_cas(slot, w, new(w)) {
+            Ok(_) => return Some(w),
+            Err(now) => w = now,
+        }
+    }
+    None
+}
+
 #[inline(always)]
 pub fn pt_store(slot: &AtomicU64, word: u64, order: Ordering) {
     #[cfg(feature = "pt-pool")]

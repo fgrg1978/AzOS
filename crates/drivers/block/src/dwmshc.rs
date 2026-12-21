@@ -166,9 +166,8 @@ const SWITCH_HS_SUPPORTED: u8 = 0x02;
 /// CCC bit 10 of the CSD: the card implements the switch class (CMD6).
 const CCC_SWITCH: u32 = 1 << 10;
 
-// R1 card status (SD Physical Layer spec): the error bits, as `mmc.rs` lists
-// them, and the state field.
-const R1_ERRORS: u32 = 0xFDF9_8008;
+// R1 card status (SD Physical Layer spec): the error bits (SWITCH_ERROR, bit 7, included) and the state field.
+const R1_ERRORS: u32 = 0xFDF9_8088;
 const R1_READY_FOR_DATA: u32 = 1 << 8;
 const R1_STATE_SHIFT: u32 = 9;
 const R1_STATE_MASK: u32 = 0xF;
@@ -274,7 +273,7 @@ static LINE: AtomicU32 = AtomicU32::new(u32::MAX);
 static CIU_HZ: AtomicU32 = AtomicU32::new(0);
 static FIFO_DEPTH: AtomicU32 = AtomicU32::new(0);
 
-/// What the device-tree node of the controller says (the probe arm reads it).
+/// What the device-tree node of the controller says.
 #[derive(Clone, Copy, Debug)]
 pub struct Node {
     /// The mapped register window (`reg`).
@@ -318,6 +317,9 @@ pub fn attached() -> bool {
 }
 
 static READY: AtomicBool = AtomicBool::new(false);
+/// A controller recovery did not complete, so the IDMAC may still own the chain:
+/// no command is issued until [`init_on`] resets the controller again.
+static OFFLINE: AtomicBool = AtomicBool::new(false);
 static IS_SDHC: AtomicBool = AtomicBool::new(false);
 static RCA: AtomicU32 = AtomicU32::new(0);
 static CAPACITY: AtomicU64 = AtomicU64::new(0);
@@ -357,6 +359,8 @@ fn hooks() -> Option<&'static IrqHooks> {
 
 /// Events harvested and not yet consumed by the request waiting on them.
 static EVENTS: AtomicU32 = AtomicU32::new(0);
+/// Serializes hardware acknowledgement and publication with the next command's clear.
+static EVENT_LOCK: azos_sync::SpinLock<()> = azos_sync::SpinLock::new(());
 /// The interrupt line the controller completes on (`u32::MAX`: polled).
 static IRQ_LINE: AtomicU32 = AtomicU32::new(u32::MAX);
 /// The task sleeping for the controller's next event, listed with the fences
@@ -378,10 +382,9 @@ fn idinten() -> usize {
     if DMA64.load(Ordering::Acquire) { IDINTEN64 } else { IDINTEN32 }
 }
 
-/// Move the controller's pending events into `EVENTS`: read RINTSTS and IDSTS,
-/// write back exactly the bits read (write-1-to-clear), OR them in.
-/// Idempotent across two callers racing on the same bits.
+/// Acknowledge the tracked RINTSTS and IDSTS bits and publish them to the waiter.
 fn harvest<R: Mmio>(r: &R) -> u32 {
+    let _guard = EVENT_LOCK.lock_irqsave();
     let ri = r.read32(RINTSTS) & RI_MASK;
     if ri != 0 {
         r.write32(RINTSTS, ri);
@@ -399,15 +402,14 @@ fn harvest<R: Mmio>(r: &R) -> u32 {
 
 /// Forget everything pending, before a command is issued.
 fn clear_events<R: Mmio>(r: &R) {
+    let _guard = EVENT_LOCK.lock_irqsave();
     r.write32(RINTSTS, 0xFFFF_FFFF);
     r.write32(idsts(), 0xFFFF_FFFF);
     EVENTS.store(0, Ordering::Release);
 }
 
-/// The interrupt handler's arm for `line` (interrupt context, any CPU): `None`
-/// when the line is not the controller's; otherwise harvest its events (which
-/// quiets a level line) and wake the sleeping waiter, `Some(true)` when there
-/// was one.
+/// Interrupt context, any CPU. `None` when `line` is not the controller's.
+/// Otherwise harvest (that quiets a level line) and wake a sleeper, `Some(true)` if one was waiting.
 pub fn irq(line: u32) -> Option<bool> {
     let base = BASE.load(Ordering::Acquire);
     if base == 0 || IRQ_LINE.load(Ordering::Acquire) != line {
@@ -521,8 +523,7 @@ fn wait_not_busy<R: Mmio>(r: &R, timeout_us: u64) -> bool {
     }
 }
 
-/// Spin until the bits in `mask` of register `off` are clear, up to
-/// `timeout_us`.
+/// Spin until the bits in `mask` of register `off` are clear, up to `timeout_us`.
 fn wait_clear<R: Mmio>(r: &R, off: usize, mask: u32, timeout_us: u64) -> bool {
     let deadline = deadline_after_us(timeout_us);
     loop {
@@ -536,18 +537,22 @@ fn wait_clear<R: Mmio>(r: &R, off: usize, mask: u32, timeout_us: u64) -> bool {
     }
 }
 
-/// After an error or a timeout: reset the controller, its FIFO and the IDMAC
-/// (CTRL, then BMOD.SWR), give the card interface its clock settings back (a
-/// reset needs an update-clock command), drop what is pending and restore the
-/// interrupt enables.
+/// Request controller and IDMAC resets, issue update-clock, clear pending events and restore IRQ enables.
+/// A reset or clock update that does not complete takes the controller offline: the card is
+/// unusable until [`init_on`] succeeds again.
 fn recover<R: Mmio>(r: &R) {
     r.write32(CTRL, r.read32(CTRL) | CTRL_RESET_ALL);
-    wait_clear(r, CTRL, CTRL_RESET_ALL, RESET_TIMEOUT_US);
+    let mut ok = wait_clear(r, CTRL, CTRL_RESET_ALL, RESET_TIMEOUT_US);
     r.write32(BMOD, BMOD_SWR);
-    wait_clear(r, BMOD, BMOD_SWR, RESET_TIMEOUT_US);
-    update_clock(r);
+    ok &= wait_clear(r, BMOD, BMOD_SWR, RESET_TIMEOUT_US);
+    ok &= update_clock(r);
     clear_events(r);
     enable_irqs(r);
+    if !ok {
+        azos_records::kerr!("[SDMMC] recovery did not complete: controller offline");
+        READY.store(false, Ordering::Release);
+        OFFLINE.store(true, Ordering::Release);
+    }
 }
 
 /// The interrupt enables of the current mode: nothing when polled.
@@ -563,10 +568,9 @@ fn enable_irqs<R: Mmio>(r: &R) {
     }
 }
 
-/// Take the controller's completions by interrupt on `line` from now on, with
-/// the kernel's sleep and wake `hooks`. Call BEFORE the interrupt controller
-/// enables `line` (the handler, [`irq`], must already recognise it). `false`
-/// where it cannot be (not initialised).
+/// Take completions by interrupt on `line`, using `hooks` to sleep and wake.
+/// Call this before the interrupt controller enables `line`, so [`irq`] already recognises it.
+/// `false` when the card is not initialised.
 pub fn set_irq_mode_on<R: Mmio>(r: &R, line: u32, hooks: &'static IrqHooks) -> bool {
     if !READY.load(Ordering::Acquire) {
         return false;
@@ -600,9 +604,7 @@ pub fn irq_off() {
     }
 }
 
-/// The interrupt-controller source the controller's node names, once the card
-/// is initialised: what the kernel routes and hands to [`set_irq_mode`]. `None`
-/// when the card is not up or the node carried no interrupt.
+/// The node's interrupt, once the card is up, for [`set_irq_mode`]. `None` if the card is down or the node has none.
 pub fn irq_line() -> Option<u32> {
     let line = LINE.load(Ordering::Acquire);
     (READY.load(Ordering::Acquire) && line != u32::MAX && line != 0).then_some(line)
@@ -665,7 +667,6 @@ fn dma_prepare() -> bool {
     d.table_pa.store(tpa, Ordering::Relaxed);
     for p in 0..XFER_PAGES {
         let Some((va, pa)) = alloc_dma_page() else {
-            // Give back what this attempt took.
             for q in 0..p {
                 let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr(d.page_pa[q].load(Ordering::Relaxed) as usize));
             }
@@ -705,11 +706,8 @@ pub fn idmac_desc64(control: u32, size: u32, buf: u64, next: u64) -> [u8; DESC64
     d
 }
 
-/// Describe a transfer of `bytes` over the first pages of the bounce area in
-/// the chain: one chained descriptor per page (first FS, last LD, every one
-/// OWN|CH, the last one as long as what is left). Only the LD descriptor
-/// raises TI/RI (every other one has DIC, as in Linux `dw_mmc`), so that event
-/// means the whole chain has been moved. Returns the page count.
+/// One chained descriptor per page. Only the last (LD, no DIC) raises TI/RI, as in Linux `dw_mmc`,
+/// so that event means the whole chain moved. Returns the page count.
 fn write_chain(bytes: usize) -> usize {
     let d = &DMA;
     let pages = bytes.div_ceil(PAGE);
@@ -862,6 +860,9 @@ fn read_response<R: Mmio>(r: &R, long: bool) -> [u32; 4] {
 /// the busy is not waited for here but by the start of the next command, which
 /// is the only thing that could collide with it.
 fn send_cmd_on<R: Mmio>(r: &R, turn: Option<&Turn<'_>>, cmd: u32, arg: u32, resp: Resp) -> Result<[u32; 4], Fault> {
+    if OFFLINE.load(Ordering::Acquire) {
+        return Err(Fault::Hardware);
+    }
     let abort = cmd == CMD_STOP;
     // A previous write's programming, or an R1b's busy: the controller waits on
     // its own for the data state machine (PRV_DAT_WAIT), but DAT0 is the card's.
@@ -900,6 +901,9 @@ fn send_acmd_on<R: Mmio>(r: &R, turn: Option<&Turn<'_>>, rca: u32, acmd: u32, ar
 /// controller is reset).
 fn data_cmd<R: Mmio>(r: &R, turn: Option<&Turn<'_>>, cmd: u32, arg: u32, write: bool, bytes: usize, blksz: u32) -> Result<u32, Fault> {
     debug_assert!(bytes >= 1 && bytes <= XFER_PAGES * PAGE);
+    if OFFLINE.load(Ordering::Acquire) {
+        return Err(Fault::Hardware);
+    }
     let pages = write_chain(bytes);
 
     // Hand the chain and the pages to the device: a non-coherent controller
@@ -975,9 +979,7 @@ fn data_cmd<R: Mmio>(r: &R, turn: Option<&Turn<'_>>, cmd: u32, arg: u32, write: 
     Ok(r1)
 }
 
-/// One request chunk of `nblk` sectors (1..=`MAX_XFER_BLOCKS`) at card address
-/// `addr`: CMD17/24, or CMD18/25 followed by CMD12. Returns the data command's
-/// R1.
+/// CMD17/24, or CMD18/25 plus CMD12, for `nblk` sectors at `addr`. Returns the data command's R1.
 fn xfer_chunk<R: Mmio>(r: &R, turn: &Turn<'_>, write: bool, addr: u32, nblk: u32) -> Result<u32, Fault> {
     debug_assert!(nblk >= 1 && nblk <= MAX_XFER_BLOCKS);
     let multi = nblk > 1;
@@ -992,19 +994,28 @@ fn xfer_chunk<R: Mmio>(r: &R, turn: &Turn<'_>, write: bool, addr: u32, nblk: u32
         // The card keeps streaming, or keeps waiting for blocks, until CMD12;
         // after a failed transfer too, or it would stay out of `tran`.
         let stop = send_cmd_on(r, Some(turn), CMD_STOP, 0, Resp::R1);
-        if res.is_ok() {
-            stop?;
+        if res.is_ok() && stop?[0] & R1_ERRORS != 0 {
+            return Err(Fault::Hardware);
         }
     }
     res
 }
 
+/// How [`enter_high_speed`] ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HighSpeed {
+    /// The card does not offer it, or the switch was refused: the default speed stands.
+    Unsupported,
+    Active,
+    /// The 50 MHz clock could not be programmed (the card clock may be off).
+    ClockFailed,
+}
+
 /// Switch the card to high speed (CMD6 in two steps, the second one only when
 /// the first said the function is there) and run the clock at 50 MHz.
-/// `false` leaves the card at the default speed.
-fn enter_high_speed<R: Mmio>(r: &R, csd: &[u32; 4]) -> bool {
+fn enter_high_speed<R: Mmio>(r: &R, csd: &[u32; 4]) -> HighSpeed {
     if csd_bits(csd, 95, 84) & CCC_SWITCH == 0 {
-        return false;
+        return HighSpeed::Unsupported;
     }
     let status = |arg: u32| -> Option<[u8; SWITCH_STATUS_BYTES]> {
         let r1 = data_cmd(r, None, CMD_SWITCH_FUNC, arg, false, SWITCH_STATUS_BYTES, SWITCH_STATUS_BYTES as u32).ok()?;
@@ -1019,19 +1030,23 @@ fn enter_high_speed<R: Mmio>(r: &R, csd: &[u32; 4]) -> bool {
     // of the first bounce page.
     match status(SWITCH_CHECK_HS) {
         Some(s) if s[13] & SWITCH_HS_SUPPORTED != 0 => {}
-        _ => return false,
+        _ => return HighSpeed::Unsupported,
     }
     // The function selected in group 1 is the low nibble of byte 16.
     match status(SWITCH_SET_HS) {
         Some(s) if s[16] & 0xF == 1 => {}
-        _ => return false,
+        _ => return HighSpeed::Unsupported,
     }
-    set_clock(r, CLK_HIGH_SPEED_HZ)
+    if set_clock(r, CLK_HIGH_SPEED_HZ) { HighSpeed::Active } else { HighSpeed::ClockFailed }
 }
 
-/// Initialise the SD card behind the attached controller: the full sequence in
-/// the module doc. Safe to call again (it resets the controller first).
-/// Returns `true` with the card selected, in 4-bit mode and at its speed.
+/// The command completed and its R1 carries no error bit.
+fn r1_clean(resp: Result<[u32; 4], Fault>) -> bool {
+    matches!(resp, Ok(r) if r[0] & R1_ERRORS == 0)
+}
+
+/// Initialise the card on the attached controller. Reinitialisation requires exclusive access.
+/// `true` means the card is selected, in 4-bit mode, at its speed.
 pub fn init() -> bool {
     let base = BASE.load(Ordering::Acquire);
     if base == 0 {
@@ -1043,6 +1058,7 @@ pub fn init() -> bool {
 /// [`init`] over `r`.
 pub fn init_on<R: Mmio>(r: &R) -> bool {
     READY.store(false, Ordering::Release);
+    OFFLINE.store(false, Ordering::Release);
     HIGH_SPEED.store(false, Ordering::Release);
     CAPACITY.store(0, Ordering::Release);
     let ciu = CIU_HZ.load(Ordering::Acquire);
@@ -1136,16 +1152,16 @@ pub fn init_on<R: Mmio>(r: &R) -> bool {
         return false;
     };
 
-    if send_cmd_on(r, None, CMD_SELECT, rca << 16, Resp::R1).is_err() {
+    if !r1_clean(send_cmd_on(r, None, CMD_SELECT, rca << 16, Resp::R1)) {
         azos_records::kerr!("[SDMMC] CMD7 (select) failed");
         return false;
     }
-    if !is_sdhc && send_cmd_on(r, None, CMD_SET_BLOCKLEN, 512, Resp::R1).is_err() {
+    if !is_sdhc && !r1_clean(send_cmd_on(r, None, CMD_SET_BLOCKLEN, 512, Resp::R1)) {
         azos_records::kerr!("[SDMMC] CMD16 failed");
         return false;
     }
 
-    if send_acmd_on(r, None, rca, ACMD_SET_BUS_WIDTH, 2, Resp::R1).is_err() {
+    if !r1_clean(send_acmd_on(r, None, rca, ACMD_SET_BUS_WIDTH, 2, Resp::R1)) {
         azos_records::kerr!("[SDMMC] ACMD6 (bus width) failed");
         return false;
     }
@@ -1154,7 +1170,17 @@ pub fn init_on<R: Mmio>(r: &R) -> bool {
     if !set_clock(r, CLK_DEFAULT_HZ) {
         return false;
     }
-    let hs = enter_high_speed(r, &csd);
+    let hs = match enter_high_speed(r, &csd) {
+        HighSpeed::Active => true,
+        HighSpeed::Unsupported => false,
+        HighSpeed::ClockFailed => {
+            azos_records::kerr!("[SDMMC] 50 MHz clock setup failed");
+            return false;
+        }
+    };
+    if OFFLINE.load(Ordering::Acquire) {
+        return false;
+    }
     HIGH_SPEED.store(hs, Ordering::Release);
 
     RCA.store(rca, Ordering::Release);
@@ -1200,18 +1226,19 @@ pub fn read_on<R: Mmio>(r: &R, lba: u64, count: u32, buf: &mut [u8]) -> Result<(
     let mut done = 0u32;
     while done < count {
         let n = (count - done).min(MAX_XFER_BLOCKS);
-        xfer_chunk(r, &turn, false, card_addr(lba + done as u64), n).map_err(|_| ())?;
+        let r1 = xfer_chunk(r, &turn, false, card_addr(lba + done as u64), n).map_err(|_| ())?;
+        if r1 & R1_ERRORS != 0 {
+            return Err(());
+        }
         bounce_out(&mut buf[done as usize * 512..(done + n) as usize * 512]);
         done += n;
     }
     Ok(())
 }
 
-/// Write `count` 512-byte sectors starting at `lba` from `buf`.
-///
-/// Any failure — including an error bit in a CMD24/CMD25 response, which the
-/// card reports once and then clears — also latches `WRITE_FAULT`, so the next
-/// [`flush`] does not confirm durability over it.
+/// Write `count` 512-byte sectors at `lba` from `buf`.
+/// A failed queued write, including a CMD24/CMD25 R1 error, latches `WRITE_FAULT`.
+/// The next [`flush`] then does not confirm durability.
 pub fn write(lba: u64, count: u32, buf: &[u8]) -> Result<(), ()> {
     let base = BASE.load(Ordering::Acquire);
     if base == 0 {

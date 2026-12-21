@@ -1,39 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! One signed manifest, one slot, one switch.
-//!
-//! A slot is a kernel plus the userspace, topology, and configuration that
-//! boot with it. Staging those as separate files would let the device run a
-//! kernel against the wrong topology. [`stage`] copies the bundle into the
-//! inactive slot's directory, hashing every byte against the manifest, and
-//! writes the manifest last. That file is the only "staged" signal. A crash
-//! or a forged part leaves no marker, and no marker means not staged.
-//!
-//! The switch runs [`verify_set`] again. The volume can be written by others,
-//! so the stager's verdict is not a trust anchor. It promotes the kernel and
-//! writes one BOOTMETA record (`pure::ota_switch_pure`). That record is the
-//! only step that changes what boots.
-//!
-//! [`boot_set`] resolves userspace, topology, and configuration through the
-//! set directory only when BOOTMETA records a non-zero `sec_epoch` and the
-//! marker carries that epoch. A kernel-only install zeroes the epoch, so the
-//! slot boots the volume's root files. Confirmation
-//! (`pure::ota_mark_boot_good_pure`) and rollback
-//! (`pure::ota_boot_validate_pure`) then move the whole slot together.
-//! `last_good`'s set was never touched.
-//!
-//! `sec_epoch` is the floor of the set. It advances when a boot is confirmed,
-//! not when a set is installed, so a rolled-back update does not forbid the
-//! next good one. A manifest below the floor is refused whatever its signature.
-//!
-//! The signature covers a domain tag and the manifest body: algorithm, epoch,
-//! kernel version, platform, and each part's kind, 8.3 name, size, and
-//! SHA-256. Only the device's algorithm is read. The head is located before
-//! verify. Nothing else is trusted until the signature holds. Part names are
-//! inside the signature, so a part cannot be staged under another name.
+//! A signed manifest binds the kernel and its companion files to one slot. Staging writes the manifest last.
+//! On the wire, the manifest comes first, followed by each part's bytes in table order.
+//! The switch records the slot's `sec_epoch`. Confirming the boot can raise the `min_sec_epoch` rollback floor.
+//! Stage and switch refuse the set when `max(clock, min_issued) >= expires`. Boot skips the expiry check.
 //!
 //! ```text
-//!   0   4  magic "AZUM"            24 + n*52  sig_len  signature
+//!   0   4  magic "AZUM"            32 + n*52  sig_len  signature
 //!   4   2  format = 1
 //!   6   2  signature algorithm id
 //!   8   4  sec_epoch               part (52 bytes):
@@ -42,14 +15,12 @@
 //!  17   3  zero                      1  3  zero
 //!  20   2  n parts                   4  4  size
 //!  22   2  sig_len                   8 12  name, NUL padded
-//!  24  .. parts                     20 32  SHA-256
+//!  24   4  issued                   20 32  SHA-256
+//!  28   4  expires
+//!  32  .. parts
 //! ```
-//!
-//! The bundle is the manifest, then each part's bytes, in table order.
-//! Depends only on `azos_crypto` and `crate::pure`, so ring 3 and the host
-//! suite `#[path]`-include it.
 
-#![allow(clippy::indexing_slicing)]
+#![allow(clippy::indexing_slicing, reason = "SC-1..SC-10: indexing is behind a length check, or into a buffer the caller passed")]
 
 use azos_crypto::sha256::{Digest, Sha256};
 use azos_crypto::sig::{Rsig, RsigKind, SigAlg, TrustedKeys, RSIG_FILE_MAX};
@@ -63,7 +34,7 @@ pub const MAGIC: [u8; 4] = *b"AZUM";
 /// The format version this build reads.
 pub const FORMAT: u16 = 1;
 /// Bytes of the manifest head.
-pub const HEAD_LEN: usize = 24;
+pub const HEAD_LEN: usize = 32;
 /// Bytes of one part entry.
 pub const ENTRY_LEN: usize = 52;
 /// Bytes of the signature: the configured algorithm's.
@@ -74,24 +45,22 @@ pub const MAX_PARTS: usize = 32;
 pub const NAME_LEN: usize = 12;
 /// The longest manifest.
 pub const MANIFEST_MAX: usize = HEAD_LEN + MAX_PARTS * ENTRY_LEN + SIG_LEN;
-/// The file in a set directory whose presence, and valid signature, is what
-/// "this set is fully staged" means.
+/// Staging completion marker. The switch verifies the files against this signed manifest.
 pub const MARKER: &[u8] = b"UPDATE.MAN";
-/// The part names the set must carry or may carry, by kind.
+/// Kernel image the set must carry.
 pub const KERNEL_NAME: &[u8] = b"KERN.BIN";
 /// The kernel signature part.
 pub const KERNEL_SIG_NAME: &[u8] = b"KERN.SIG";
 /// The signed topology: the three files `azos_topology::signed` reads.
 pub const TOPOLOGY_NAMES: [&[u8]; 3] = [b"CAPS.TOM", b"CAPS.SIG", b"SCHED.TOM"];
-/// The configuration (and its optional signature).
+/// Configuration the set must carry.
 pub const CONFIG_NAME: &[u8] = b"CONFIG.INI";
 /// The configuration's signature.
 pub const CONFIG_SIG_NAME: &[u8] = b"CONFIG.SIG";
 /// Bytes a path of this module needs.
 pub const PATH_MAX: usize = 32;
 
-/// Domain separation: a signature over a manifest is never also one over a
-/// kernel manifest (`manifest_message`), a package or a topology.
+/// Domain separation from a kernel manifest, a package, or a topology.
 const DOMAIN: &[u8] = b"AZOS-SYSUPDATE-V1\0";
 
 /// What a part is.
@@ -153,9 +122,7 @@ impl Part {
     }
 }
 
-/// A manifest whose signature verified and whose parts are well formed. The
-/// parts stay in the bytes they were read from (`'a`), decoded on demand, so a
-/// manifest costs a few words of stack, not its table.
+/// A verified manifest. Parts stay in the source bytes and are decoded on demand.
 #[derive(Clone, Copy, Debug)]
 pub struct Manifest<'a> {
     /// The anti-rollback epoch.
@@ -164,6 +131,10 @@ pub struct Manifest<'a> {
     pub fw_version: u32,
     /// The platform the set is for (`pure::OTA_PLATFORM_*`).
     pub platform: u8,
+    /// UTC seconds the signer issued the set at.
+    pub issued: u32,
+    /// UTC seconds from which the set is no longer installed.
+    pub expires: u32,
     n: usize,
     /// The part table, [`ENTRY_LEN`] bytes per part.
     table: &'a [u8],
@@ -172,9 +143,7 @@ pub struct Manifest<'a> {
 /// Scratch for the signed message: the domain tag and the manifest body.
 pub const MSG_MAX: usize = DOMAIN.len() + MANIFEST_MAX;
 
-/// The buffers the manifest work needs, so that a caller with a small stack
-/// (the kernel) keeps them in a static and one with a big one (the host suite)
-/// keeps them on the stack. Zero-filled: `.bss`.
+/// Caller-owned scratch, so a small stack can keep it in a static. Zero-filled for `.bss`.
 pub struct Work {
     msg: [u8; MSG_MAX],
     mb: [u8; MANIFEST_MAX + 1],
@@ -187,10 +156,7 @@ impl Work {
         Work { msg: [0; MSG_MAX], mb: [0; MANIFEST_MAX + 1], id: 0 }
     }
 
-    /// The id ([`Manifest::id`]) of the last manifest [`stage`] or
-    /// [`verify_set`] verified the signature of, even if it then refused the
-    /// update for another reason; 0 if none had verified. A refusal's decision
-    /// record names the manifest it was about.
+    /// Id of the last successfully parsed manifest. Staging resets this to zero on entry.
     pub fn last_id(&self) -> u64 {
         self.id
     }
@@ -241,8 +207,11 @@ pub enum Refusal {
     Extra,
     /// `KERN.SIG` does not describe the kernel the manifest names.
     KernelSig,
-    /// The requester's Domain is held by its `ota` envelope row: the update
-    /// may not get this far ([`Store::may_apply`]).
+    /// The loader did not establish the recorded slot.
+    LoaderSlot,
+    /// The trusted time has reached the set's `expires`: a replayed or frozen update.
+    Expired,
+    /// The Domain's `ota` row holds the requester ([`Store::may_apply`]).
     Envelope,
 }
 
@@ -273,8 +242,7 @@ pub enum Shape {
 }
 
 impl Refusal {
-    /// The refusal as one number, for a decision record: bits 24.. the step,
-    /// bits 0..24 its detail (a part index, the shape rule).
+    /// One number for a decision record: bits 24.. the step, bits 0..24 the detail.
     pub const fn code(&self) -> u64 {
         let (step, low) = match *self {
             Refusal::Truncated => (48u64, 0u64),
@@ -296,17 +264,17 @@ impl Refusal {
             Refusal::Extra => (64, 0),
             Refusal::KernelSig => (65, 0),
             Refusal::Envelope => (66, 0),
+            Refusal::Expired => (67, 0),
+            Refusal::LoaderSlot => (68, 0),
         };
         step << 24 | low
     }
 }
 
-/// The step number of the first [`Refusal`] in [`Refusal::code`]; the steps
-/// below it are the package installer's, and the installer's own table of step
-/// names (`userspace/lib/packages`) carries one name for each from here.
+/// First [`Refusal::code`] step. Lower steps belong to the package installer.
 pub const STEP_FIRST: u64 = 48;
 /// How many refusal steps there are, from [`STEP_FIRST`].
-pub const STEPS: u64 = 19;
+pub const STEPS: u64 = 20;
 
 fn u16_at(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([b[o], b[o + 1]])
@@ -316,9 +284,7 @@ fn u32_at(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
 
-/// A valid 8.3 name: 1..8 characters of `A-Z 0-9 _`, then optionally a dot and
-/// 1..3 of them. Upper case only, so the name a FAT volume stores is the name
-/// the manifest signed.
+/// Upper case only, so the name a FAT volume stores is the name the manifest signed.
 fn valid_name(n: &[u8]) -> bool {
     let ok = |c: &u8| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_';
     let (base, ext) = match n.iter().position(|&c| c == b'.') {
@@ -331,10 +297,7 @@ fn valid_name(n: &[u8]) -> bool {
 }
 
 impl<'a> Manifest<'a> {
-    /// The bytes the manifest takes, from the head (at least [`HEAD_LEN`]
-    /// bytes): `None` if it is not a manifest head of a format this build
-    /// reads or its table is too long. Reads nothing that is not needed to
-    /// find the signature.
+    /// Manifest length from the head, or `None`. Reads only enough to find the signature.
     pub fn wire_len(head: &[u8]) -> Option<usize> {
         if head.len() < HEAD_LEN || head[..4] != MAGIC || u16_at(head, 4) != FORMAT {
             return None;
@@ -345,9 +308,7 @@ impl<'a> Manifest<'a> {
             .then_some(HEAD_LEN + n * ENTRY_LEN + alg.sig_len())
     }
 
-    /// Verify `bytes` (exactly one manifest) under `key` and parse it. The
-    /// signature is checked before any field but the head is interpreted.
-    /// `msg` is scratch for the signed message.
+    /// Verify one manifest under `key`. The signature is checked before any field but the head.
     pub fn parse(bytes: &'a [u8], key: &impl TrustedKeys, msg: &mut [u8; MSG_MAX]) -> Result<Self, Refusal> {
         if bytes.len() < HEAD_LEN + SIG_LEN {
             return Err(Refusal::Truncated);
@@ -355,9 +316,7 @@ impl<'a> Manifest<'a> {
         if bytes[..4] != MAGIC || u16_at(bytes, 4) != FORMAT {
             return Err(Refusal::Format);
         }
-        // The algorithm and the signature's length are in the head, which the
-        // signature covers; they are read first only to find the signature,
-        // and only the device's own algorithm is read at all.
+        // Head fields are read only to find the signature, and only the device's algorithm is accepted.
         let Some(alg) = SigAlg::accepted(u16_at(bytes, 6)) else {
             return Err(Refusal::Format);
         };
@@ -376,19 +335,22 @@ impl<'a> Manifest<'a> {
             return Err(Refusal::Signature);
         }
 
-        // Signature holds, so the rest of the head can be trusted.
         if bytes[17..20] != [0, 0, 0] {
             return Err(Refusal::Reserved);
         }
-        // Epochs start at 1: BOOTMETA's 0 means "this slot holds no signed
-        // set", which is what the boot reads to decide where its files are.
+        // Epoch 0 means BOOTMETA has no signed set, so the boot uses the volume's root files.
         if u32_at(bytes, 8) == 0 {
             return Err(Refusal::EpochFloor);
+        }
+        if u32_at(bytes, 24) >= u32_at(bytes, 28) {
+            return Err(Refusal::Format);
         }
         let m = Manifest {
             sec_epoch: u32_at(bytes, 8),
             fw_version: u32_at(bytes, 12),
             platform: bytes[16],
+            issued: u32_at(bytes, 24),
+            expires: u32_at(bytes, 28),
             n,
             table: &bytes[HEAD_LEN..body],
         };
@@ -431,9 +393,7 @@ impl<'a> Manifest<'a> {
         self.parts().map(|p| u64::from(p.size)).sum()
     }
 
-    /// An id of the manifest for a decision record: the first eight bytes of
-    /// its signature, which is as unique as the manifest and cannot be chosen
-    /// without the key.
+    /// First eight signature bytes of a complete manifest, used as a short id in decision records.
     pub fn id(bytes: &[u8]) -> u64 {
         let s = &bytes[bytes.len().saturating_sub(SIG_LEN)..];
         u64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
@@ -475,27 +435,28 @@ impl<'a> Manifest<'a> {
 /// What the device knows when an update arrives.
 #[derive(Clone, Copy, Debug)]
 pub struct Device {
-    /// This kernel's platform (`pure::OTA_PLATFORM_*`), or `None` where the
-    /// caller cannot tell (ring 3 has no notion of the board): the switch, which
-    /// runs in the kernel, always knows and checks.
+    /// `pure::OTA_PLATFORM_*`, or `None` when the caller cannot tell the board.
     pub platform: Option<u8>,
     /// The boot record: the slots, the trial state and the floors.
     pub meta: BootMeta,
     /// The largest kernel the slot accepts.
     pub max_kernel_size: u32,
+    /// UTC seconds, 0 if unset. Judged time is the later of this and `meta.min_issued`.
+    pub clock: u32,
 }
 
-/// Is the manifest one this device may install now, and into which slot? The
-/// answer is the inactive slot.
+/// The inactive slot, when the manifest may be installed now.
 pub fn admit(m: &Manifest<'_>, dev: &Device) -> Result<u8, Refusal> {
-    admit_numbers(dev, m.platform, m.kernel().size, m.fw_version, m.sec_epoch)
+    admit_numbers(dev, m.platform, m.kernel().size, m.fw_version, m.sec_epoch, m.expires)
 }
 
-/// [`admit`] from the numbers of a manifest, for the switch, which holds a
-/// [`Verified`] and not the manifest.
-fn admit_numbers(dev: &Device, platform: u8, kernel_size: u32, fw_version: u32, sec_epoch: u32) -> Result<u8, Refusal> {
+/// [`admit`] from manifest numbers, for a caller that holds [`Verified`] only.
+fn admit_numbers(dev: &Device, platform: u8, kernel_size: u32, fw_version: u32, sec_epoch: u32, expires: u32) -> Result<u8, Refusal> {
     if dev.platform.is_some_and(|p| p != platform) {
         return Err(Refusal::Platform);
+    }
+    if !cfg!(feature = "update-canary-expiry-skip") && dev.clock.max(dev.meta.min_issued) >= expires {
+        return Err(Refusal::Expired);
     }
     if kernel_size > dev.max_kernel_size {
         return Err(Refusal::TooLarge);
@@ -522,13 +483,10 @@ pub enum IoErr {
     Io,
 }
 
-/// Bytes of a directory entry name the store hands back: `READDIR_NAME_BYTES` of the native
-/// ABI (`azos_abi::syscall_nr`), which this crate does not depend on; pkgd's store asserts they agree.
+/// Directory entry name buffer. Matches `READDIR_NAME_BYTES` without depending on `azos_abi`.
 pub const NAME_BUF: usize = 256;
 
-/// A step of applying an update that the requester's Domain may be held back
-/// from (`ota` envelope row, `azos_common::envelope::OtaOp`: the numbers are
-/// the same, `azos_ota` checks it at compile time).
+/// A step the Domain's `ota` row may hold back. Numbers match `azos_common::envelope::OtaOp`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum Apply {
@@ -538,15 +496,10 @@ pub enum Apply {
     Switch = 2,
 }
 
-/// What the stager and the switch need of a file system: streams, so a
-/// kernel of megabytes is never resident.
+/// File-system streams, so a kernel of megabytes is never resident.
 pub trait Store {
-    /// May the requester apply `step` of an update for `slot`? Asked once per
-    /// [`stage`] and once per [`switch`], after the manifest or the staged set
-    /// has verified and before the first write, so a refusal changes nothing.
-    /// `false` makes the call answer [`Refusal::Envelope`]. The kernel's store
-    /// asks the effect gate; a store with no Domain to hold (the installer in
-    /// ring 3, the host suites) takes the default and lets every step go.
+    /// Stage checks this after admitting the manifest, switch after verifying and admitting the set.
+    /// A denial returns [`Refusal::Envelope`] before either operation writes.
     fn may_apply(&mut self, _step: Apply, _slot: u8) -> bool {
         true
     }
@@ -558,20 +511,17 @@ pub trait Store {
     fn open_write(&mut self, path: &[u8]) -> Result<u32, IoErr>;
     /// Append `data`.
     fn write(&mut self, h: u32, data: &[u8]) -> Result<(), IoErr>;
-    /// Close. A refused write may only show here (a FAT volume writes the
-    /// directory entry and the data at the close), so it is checked.
+    /// Close the file. On a write-back volume a successful write can still fail at close.
     fn close(&mut self, h: u32) -> Result<(), IoErr>;
     /// Delete the file at `path`.
     fn remove(&mut self, path: &[u8]) -> Result<(), IoErr>;
     /// The directory `path`, made if it is not there.
     fn ensure_dir(&mut self, path: &[u8]) -> Result<(), IoErr>;
-    /// The `index`-th entry of `dir`: its name into `name`, its length; `None`
-    /// past the last.
+    /// The `index`-th name in `dir`, and its length. `None` past the last.
     fn entry(&mut self, dir: &[u8], index: usize, name: &mut [u8; NAME_BUF]) -> Option<usize>;
 }
 
-/// The bundle: the bytes the update arrives in. Read in place from wherever the
-/// client put them; the stager copies each chunk before it trusts it.
+/// The bundle, read in place. The stager copies each chunk before trusting it.
 pub trait Source {
     /// Its length.
     fn len(&self) -> u64;
@@ -579,12 +529,8 @@ pub trait Source {
     fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<usize, IoErr>;
 }
 
-/// The directory a slot's set lives in. Slot R has none: recovery is
-/// factory-flashed and an update never writes it. The boot resolves the
-/// userspace images, topology and configuration of the system it starts
-/// through this, with its active slot ([`boot_set`], then the VFS root overlay,
-/// `azos_ota::ota_install_boot_set`), so a slot switch is also a switch of every
-/// one of those files.
+/// Set directory for a slot. Recovery has none: it is factory-flashed and never written.
+/// Boot resolves images, topology, and config through this directory.
 pub const fn set_dir(slot: u8) -> Option<&'static [u8]> {
     match slot {
         SLOT_A => Some(b"/fat/PKG/SYS_A"),
@@ -623,8 +569,7 @@ fn read_full<R: Source>(src: &mut R, off: u64, buf: &mut [u8]) -> Result<(), IoE
     Ok(())
 }
 
-/// Hash (and, for the kernel, CRC) the file at `path`: its digest, its length
-/// and its CRC-32 (0 unless `crc`).
+/// Digest, length, and CRC-32 of `path`. The CRC is 0 unless `crc`.
 fn digest_file<S: Store>(store: &mut S, path: &[u8], crc: bool, buf: &mut [u8]) -> Result<(Digest, u64, u32), IoErr> {
     let h = store.open_read(path)?;
     let mut sha = Sha256::new();
@@ -648,9 +593,7 @@ fn digest_file<S: Store>(store: &mut S, path: &[u8], crc: bool, buf: &mut [u8]) 
     Ok((sha.finalize(), total, if crc { c.finalize() } else { 0 }))
 }
 
-/// Copy the file `from` to `to` (created, or emptied), in `buf`-sized pieces.
-/// The kernel's promotion into its boot path; the destination is the inactive
-/// slot's, so a copy that fails midway damages nothing that boots.
+/// Copy `from` to `to`. The destination is the inactive slot, so a torn copy does not boot.
 fn promote<S: Store>(store: &mut S, from: &[u8], to: &[u8], buf: &mut [u8]) -> Result<(), IoErr> {
     let src = store.open_read(from)?;
     let dst = match store.open_write(to) {
@@ -676,8 +619,7 @@ fn promote<S: Store>(store: &mut S, from: &[u8], to: &[u8], buf: &mut [u8]) -> R
     r.and(closed)
 }
 
-/// A set that is fully staged and verified: what the switch and the decision
-/// record need of it.
+/// A fully staged, verified set.
 #[derive(Clone, Copy, Debug)]
 pub struct Verified {
     /// The slot whose directory holds it.
@@ -688,6 +630,10 @@ pub struct Verified {
     pub fw_version: u32,
     /// The platform the set is for.
     pub platform: u8,
+    /// When the signer issued the set (UTC seconds).
+    pub issued: u32,
+    /// When the set stops being installable (UTC seconds).
+    pub expires: u32,
     /// The kernel part.
     pub kernel: Part,
     /// How many parts the set has.
@@ -699,11 +645,12 @@ pub struct Verified {
 }
 
 impl Verified {
-    /// The numbers the switch records.
+    /// Numbers recorded for the slot.
     pub fn set(&self) -> StagedSet {
         StagedSet {
             fw_version: self.fw_version,
             sec_epoch: self.sec_epoch,
+            issued: self.issued,
             kernel_size: self.kernel.size,
             kernel_crc: self.kernel_crc,
         }
@@ -714,8 +661,7 @@ fn io(w: Io) -> impl Fn(IoErr) -> Refusal {
     move |_| Refusal::Io(w)
 }
 
-/// Remove every entry of `dir`. An entry that cannot be removed (a directory
-/// nobody put there) is an error: a set directory holds the set and nothing.
+/// Remove every entry. Anything that will not unlink is an error: the directory holds only the set.
 fn clear_dir<S: Store>(store: &mut S, dir: &[u8]) -> Result<(), IoErr> {
     let mut name = [0u8; NAME_BUF];
     // Bounded: a store that keeps listing what it removed must not hang us.
@@ -729,14 +675,8 @@ fn clear_dir<S: Store>(store: &mut S, dir: &[u8]) -> Result<(), IoErr> {
     Err(IoErr::Io)
 }
 
-/// Stage the update in `src` into the inactive slot's set directory.
-///
-/// `key` is the trusted key the manifest must verify under, `w` the manifest
-/// buffers and `buf` the copy buffer (any size; larger is faster on FAT).
-/// Returns the verified set, or why not. On any refusal the marker is gone, so
-/// nothing is staged, and the active slot's set has not been touched: only the
-/// inactive slot's directory is written, and it is only written once the
-/// manifest has verified and the device has admitted it.
+/// Stage `src` into the inactive slot. Refusal before the first write preserves any previously staged set.
+/// Remove the old marker before replacing parts. If the marker write or set verification fails, attempt to remove the marker.
 pub fn stage<S: Store, R: Source>(
     store: &mut S,
     src: &mut R,
@@ -745,15 +685,14 @@ pub fn stage<S: Store, R: Source>(
     w: &mut Work,
     buf: &mut [u8],
 ) -> Result<Verified, Refusal> {
-    // Copy the manifest once. The client can change its mapping, so the
-    // bytes that verify have to be the bytes that are used.
+    w.id = 0;
+    // Copy the manifest once: the client can change its mapping under us.
     let avail = src.len().min(MANIFEST_MAX as u64) as usize;
     read_full(src, 0, &mut w.mb[..avail]).map_err(io(Io::Bundle))?;
     let mlen = Manifest::wire_len(&w.mb[..avail]).ok_or(Refusal::Format)?;
     if avail < mlen {
         return Err(Refusal::Truncated);
     }
-    w.id = 0;
     let Work { msg, mb, id } = w;
     let m = Manifest::parse(&mb[..mlen], key, msg)?;
     *id = Manifest::id(&mb[..mlen]);
@@ -775,7 +714,6 @@ pub fn stage<S: Store, R: Source>(
     }
     clear_dir(store, dir).map_err(io(Io::Dir))?;
 
-    // Parts, each hashed as it is copied.
     let mut off = mlen as u64;
     for (i, p) in m.parts().enumerate() {
         copy_part(store, src, off, &p, dir, buf, i as u16)?;
@@ -808,10 +746,7 @@ fn gate_open<S: Store>(store: &mut S, step: Apply, slot: u8) -> bool {
     cfg!(feature = "update-canary-apply-gate") || store.may_apply(step, slot)
 }
 
-/// Withdraw the staged set of `slot`: delete its marker, which is what makes a
-/// directory of files a set. The files stay until the next stage clears them;
-/// without the marker nothing treats them as one. For a caller whose own
-/// record of the stage could not be written (the installer's journal).
+/// Delete the marker. The files stay until the next stage; without the marker they are not a set.
 pub fn unstage<S: Store>(store: &mut S, slot: u8) -> Result<(), IoErr> {
     let dir = set_dir(slot).ok_or(IoErr::Io)?;
     match store.remove(Path::join(dir, MARKER).bytes()) {
@@ -858,9 +793,7 @@ fn copy_part<S: Store, R: Source>(
     Ok(())
 }
 
-/// Read the set directory's marker into `mb`: exactly one whole manifest, or
-/// why there is none. A marker that is not a whole manifest is a marker that
-/// was never finished (or was cut): nothing is staged.
+/// Read a marker of exactly the length declared by a supported head. A missing or incomplete marker yields [`Refusal::NotStaged`].
 fn read_marker<S: Store>(store: &mut S, dir: &[u8], mb: &mut [u8; MANIFEST_MAX + 1]) -> Result<usize, Refusal> {
     let marker = Path::join(dir, MARKER);
     let h = match store.open_read(marker.bytes()) {
@@ -888,11 +821,7 @@ fn read_marker<S: Store>(store: &mut S, dir: &[u8], mb: &mut [u8; MANIFEST_MAX +
     Ok(n)
 }
 
-/// Verify the set staged in `slot`'s directory against `key`: the marker's
-/// signature, every part's length and SHA-256 as stored, `KERN.SIG` against the
-/// kernel (and that it is the signature of the trusted key over it), and that
-/// the directory holds nothing else. Whoever switches runs
-/// this; the stager's own verdict is not a reason to skip it.
+/// Re-verify the staged set. The volume is writable by others, so the stager's verdict is not enough.
 pub fn verify_set<S: Store>(
     store: &mut S,
     slot: u8,
@@ -941,8 +870,7 @@ pub fn verify_set<S: Store>(
     };
     let _ = store.close(h);
     let sig = if read.is_ok() { Rsig::parse(&sb[..got]) } else { None };
-    // Its signature is checked here, where a bad one costs a refusal: found at
-    // boot, an enforced build would halt on the slot just switched to.
+    // Check the signature here: at boot, an enforced build would halt on the slot just switched to.
     match sig {
         Some(s)
             if s.fw_version == m.fw_version
@@ -970,6 +898,8 @@ pub fn verify_set<S: Store>(
         sec_epoch: m.sec_epoch,
         fw_version: m.fw_version,
         platform: m.platform,
+        issued: m.issued,
+        expires: m.expires,
         kernel: m.kernel(),
         parts: m.n as u16,
         kernel_crc,
@@ -977,11 +907,11 @@ pub fn verify_set<S: Store>(
     })
 }
 
-/// What the boot of a slot that holds a signed set resolves its files through:
-/// the set's directory and the names the signed manifest lists. A root-level
-/// file of the volume (`/fat/NAME`) whose name is in the set is the set's file.
+/// Directory and manifest names the boot resolves. A root file whose name is in the set is the set's file.
 #[derive(Clone, Copy, Debug)]
 pub struct BootSet {
+    /// The manifest entry matched against the live slot image.
+    pub kernel: Part,
     /// The set directory ([`set_dir`]).
     pub dir: &'static [u8],
     /// The set's epoch: the one BOOTMETA records for the slot.
@@ -1000,23 +930,14 @@ impl BootSet {
     }
 }
 
-/// The set the slot that is booting runs with, if it has one.
-///
-/// A slot holds a signed set exactly when BOOTMETA gives it a non-zero
-/// `sec_epoch` (the switch records it, a kernel-only install zeroes it:
-/// [`crate::pure::ota_kernel_install_pure`]). For such a slot the set must be
-/// there: its marker is read, its signature verified under `key`, and its epoch
-/// must be the one the record names, so a marker left by an earlier stage, or
-/// one written by someone who does not hold the key, never stands for the set
-/// that was switched to. The parts are not hashed again: the switch did that,
-/// and each of them is checked where it is used (the topology and the
-/// configuration by their own signatures, an image by its digest-bound filter).
-///
-/// `Ok(None)`: the slot has no set, the boot uses the volume's root files.
-/// `Err`: it should have one and the directory does not hold it. The caller
-/// must not let this boot pass for a confirmed one.
-pub fn boot_set<S: Store>(store: &mut S, meta: &BootMeta, key: &impl TrustedKeys, w: &mut Work) -> Result<Option<BootSet>, Refusal> {
-    let slot = meta.active_slot;
+/// The booting slot's set. A non-zero BOOTMETA `sec_epoch` means it must have one; a kernel-only install zeroes it.
+/// Epoch and kernel image must match before any name reaches the overlay. `Err` must not count as a confirmed boot.
+pub fn boot_set<S: Store>(
+    store: &mut S, meta: &BootMeta, running: crate::pure::RunningSlot,
+    key: &impl TrustedKeys, w: &mut Work,
+    image: impl FnOnce(&mut S, u8) -> Option<(Digest, u32)>,
+) -> Result<Option<BootSet>, Refusal> {
+    let slot = running.confirmable().filter(|&s| s == meta.active_slot).ok_or(Refusal::LoaderSlot)?;
     let epoch = meta.slot_sec_epoch(slot);
     let Some(dir) = set_dir(slot).filter(|_| epoch != 0 && !cfg!(feature = "update-canary-root-files")) else {
         return Ok(None);
@@ -1029,7 +950,12 @@ pub fn boot_set<S: Store>(store: &mut S, meta: &BootMeta, key: &impl TrustedKeys
     if m.sec_epoch != epoch {
         return Err(Refusal::NotStaged);
     }
-    let mut set = BootSet { dir, sec_epoch: epoch, n: m.n, names: [[0; NAME_LEN]; MAX_PARTS] };
+    let kernel = m.kernel();
+    let measured = image(store, slot).ok_or(Refusal::Io(Io::Read))?;
+    if measured != (kernel.sha256, kernel.size) {
+        return Err(Refusal::NotStaged);
+    }
+    let mut set = BootSet { kernel, dir, sec_epoch: epoch, n: m.n, names: [[0; NAME_LEN]; MAX_PARTS] };
     for (slot_name, p) in set.names.iter_mut().zip(m.parts()) {
         *slot_name = p.name;
     }
@@ -1055,13 +981,8 @@ pub enum SwitchError {
     PromotedHash,
 }
 
-/// The switch, up to the one record write: re-verify the staged set of the
-/// inactive slot, admit it against the device's boot record, promote the kernel
-/// and its signature into the slot's boot paths and check what landed there.
-/// Returns the set to record; the caller writes it with
-/// `pure::ota_switch_pure` and persists the record, which is the step that
-/// changes what boots. Until then the active slot is exactly as it was, and
-/// running this again is harmless.
+/// Re-verify, admit, and promote. Does not write BOOTMETA: that record is what changes the boot.
+/// Until the caller writes it, the active slot is unchanged and running this again is harmless.
 pub fn switch<S: Store>(
     store: &mut S,
     dev: &Device,
@@ -1072,16 +993,14 @@ pub fn switch<S: Store>(
 ) -> Result<Verified, SwitchError> {
     let slot = crate::pure::ota_inactive_slot_pure(dev.meta.active_slot);
     let v = verify_set(store, slot, key, w, buf).map_err(SwitchError::Refused)?;
-    // The device's record decides again: the floors it holds are the ones that
-    // count, not whatever the stager could see.
-    let allowed = admit_numbers(dev, v.platform, v.kernel.size, v.fw_version, v.sec_epoch)
+    // Admit again: the record's floors count, not what the stager saw.
+    let allowed = admit_numbers(dev, v.platform, v.kernel.size, v.fw_version, v.sec_epoch, v.expires)
         .map_err(SwitchError::Refused)?;
     if allowed != slot {
         return Err(SwitchError::Refused(Refusal::NotInactive));
     }
     let dir = set_dir(slot).ok_or(SwitchError::Refused(Refusal::NotInactive))?;
-    // The Domain's `ota` row, once the set is known good and before the first
-    // byte is promoted.
+    // The Domain's `ota` row, once the set is known good and before any byte is promoted.
     if !gate_open(store, Apply::Switch, slot) {
         return Err(SwitchError::Refused(Refusal::Envelope));
     }

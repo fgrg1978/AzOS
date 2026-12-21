@@ -10,6 +10,7 @@
   "eh-frame-header": false,
   "executables": true,
   "features": "+sse,+sse2",
+  "link-script": "ENTRY(_azos_entry)\n",
   "linker": "rust-lld",
   "linker-flavor": "gnu-lld",
   "llvm-target": "x86_64-unknown-none-elf",

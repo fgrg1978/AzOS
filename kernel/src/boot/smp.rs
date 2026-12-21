@@ -87,6 +87,8 @@ pub extern "C" fn secondary_main(hart_id: usize) -> ! {
         loop { ARCH.wait_for_interrupt(); }
     }
     super::narrow_hwcap_to_this_cpu(hart_id);
+    #[cfg(feature = "ktest")]
+    azos_crypto::rng::fill_any(&mut [0]);
     secondary_hw_init(hart_id);
 
     ARCH.enable_all();

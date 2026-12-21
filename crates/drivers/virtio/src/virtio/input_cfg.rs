@@ -1,18 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! virtio-input config space: what a device is (virtio 1.x 5.8.5).
-//!
-//! The config space is a query. The driver writes `select` (byte 0) and
-//! `subsel` (byte 1), reads `size` (byte 2), then reads `size` bytes of the
-//! answer at offset 8. Pure (core only): the register access is a closure
-//! the caller supplies, so `tests/host/drivers-tests` runs this against a
-//! fake device.
+//! virtio-input config space (virtio 1.x 5.8.5): write `select` (byte 0) and `subsel` (byte 1), read `size` (byte 2), then `size` bytes at offset 8.
 
-/// `select` values.
 pub const CFG_ID_NAME: u8 = 0x01;
 pub const CFG_EV_BITS: u8 = 0x11;
 
-/// The answer's capacity (the config union is 128 bytes).
 pub const CFG_MAX: usize = 128;
 
 /// `EV_KEY` / `EV_REL` / `EV_ABS`, the `subsel` of an `EV_BITS` query.
@@ -23,7 +15,6 @@ const EV_ABS: u8 = 0x03;
 const KEY_ENTER: usize = 28;
 const KEY_A: usize = 30;
 
-/// What a device is, from its event bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// Letters and Enter: feeds the console.
@@ -32,7 +23,6 @@ pub enum Kind {
     Pointer,
     /// Absolute axes (a tablet, a touch screen).
     Tablet,
-    /// Anything else.
     Other,
 }
 
@@ -47,15 +37,12 @@ impl Kind {
     }
 }
 
-/// Is bit `bit` set in the little-endian bitmap `map`? A bit past the end
-/// is clear (the device reports only as many bytes as its highest bit).
+/// Past the end is clear: the device reports only as many bytes as its highest bit.
 pub fn bit_set(map: &[u8], bit: usize) -> bool {
     map.get(bit / 8).is_some_and(|b| b & (1 << (bit % 8)) != 0)
 }
 
-/// Query `(select, subsel)`: copies the answer into `out` and returns its
-/// length (0 if the device has nothing for that query). `read` is the
-/// device: given the two selectors, the answer's bytes and their count.
+/// Copy the `(select, subsel)` answer into `out`. Length 0 means the device has nothing for that query.
 pub fn query(
     read: &mut dyn FnMut(u8, u8, &mut [u8; CFG_MAX]) -> usize,
     select: u8,
@@ -67,7 +54,6 @@ pub fn query(
     n.min(CFG_MAX)
 }
 
-/// Everything the driver keeps from the config queries.
 #[derive(Clone, Copy, Debug)]
 pub struct Info {
     pub name: [u8; 32],
@@ -81,10 +67,7 @@ impl Info {
     }
 }
 
-/// Classify from the `EV_KEY` code bitmap and whether the device reports any
-/// relative or absolute axis. (A device supports an event type exactly when
-/// the `EV_BITS` query for that type answers with a non-empty bitmap: there is
-/// no query that lists the types.)
+/// A type is supported when its `EV_BITS` bitmap is non-empty. No query lists the types.
 pub fn classify(key_bits: &[u8], has_rel: bool, has_abs: bool) -> Kind {
     if has_abs {
         Kind::Tablet
@@ -97,8 +80,7 @@ pub fn classify(key_bits: &[u8], has_rel: bool, has_abs: bool) -> Kind {
     }
 }
 
-/// Run the queries and build the [`Info`]. The name keeps its printable
-/// ASCII (device-written text goes to the boot log).
+/// Run the queries. The name keeps its printable ASCII (device-written text goes to the boot log).
 pub fn read_info(read: &mut dyn FnMut(u8, u8, &mut [u8; CFG_MAX]) -> usize) -> Info {
     let mut buf = [0u8; CFG_MAX];
     let mut info = Info { name: [0; 32], name_len: 0, kind: Kind::Other };

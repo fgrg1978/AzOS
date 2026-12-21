@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host stand-in for `azos_drv_bus`, reduced to the `I2cPort` the chip drivers
-//! are given (`i2c_port`), over one scripted ADS1115 (S2's tests): a config write with OS set starts
-//! a conversion of the written MUX, which reads "busy" for `busy_polls`
-//! config reads and then latches that channel's result; the config readback
-//! carries the written MUX, as the chip's does. Every transaction is counted,
-//! and an optional hook runs after each one (the interleaving test lets
-//! another thread's unit in there, if the driver's queue allows it).
+//! Scripted ADS1115: a config write with OS set converts the written MUX, stays busy for `busy_polls` config reads, then latches that channel. Config readback carries the written MUX.
 
 pub mod i2c {
     use std::sync::Mutex;
@@ -19,7 +13,6 @@ pub mod i2c {
         pub busy_polls: u32,
         /// Busy reads left for the running conversion.
         pub left: u32,
-        /// The last config word written.
         pub cfg: u16,
         /// A conversion was started and has not latched yet.
         pub running: bool,
@@ -103,8 +96,7 @@ pub mod i2c_port {
     use azos_devif::i2c::Bytes;
     use azos_devif::{outcome, Out};
 
-    /// The chip's one device on one bus; the scripted chip answers whatever
-    /// the bus and address.
+    /// One device on one bus. The scripted chip answers whatever the bus and address.
     pub struct I2cPort;
 
     impl I2cPort {
@@ -114,9 +106,7 @@ pub mod i2c_port {
     }
 
     impl azos_devif::I2c for I2cPort {
-        /// A refused read still carries what the chip would have said, so a
-        /// caller that takes the bytes without the outcome code reads a
-        /// plausible register.
+        /// A refused read still carries the bytes, so ignoring the outcome yields a plausible register.
         fn read(&mut self, reg: u32, len: u32) -> Out<Bytes> {
             let mut buf = [0u8; 2];
             if len as usize != buf.len() {

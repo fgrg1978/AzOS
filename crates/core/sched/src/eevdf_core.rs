@@ -84,6 +84,36 @@ pub fn lag_limit(e: &Ent, tick: u64) -> i64 {
     vdelta(e.slice.saturating_mul(2).max(tick), e.weight).max(1)
 }
 
+/// Wait in timer counts when only the nice-0 runner and its nice-0 peer compete
+/// and picks occur every `pick_period`. [`place_wake`] can put the peer two lag limits
+/// ahead in virtual runtime. The first tick past that point picks the peer.
+pub fn peer_wait_bound(slice: u64, placement_tick: u64, pick_period: u64) -> u64 {
+    let lim = lag_limit(&Ent::new(NICE_0_WEIGHT, slice), placement_tick) as u64;
+    lim.saturating_mul(2).saturating_add(pick_period)
+}
+
+/// One task's loop of the two-task smoke. `iterate` runs one unit of work and returns this task's
+/// count afterwards (`None` aborts). Past `target` the loop goes on until the peer has advanced
+/// or `now()` reaches `give_up`. Returns whether the peer was seen advancing, so a peer that
+/// never runs is a failure and not a pass.
+pub fn pace_until_peer(
+    target: u64,
+    give_up: u64,
+    mut iterate: impl FnMut() -> Option<u64>,
+    mut peer_advanced: impl FnMut() -> bool,
+    mut now: impl FnMut() -> u64,
+) -> bool {
+    let mut saw = false;
+    loop {
+        let Some(count) = iterate() else { return saw };
+        let seen = peer_advanced();
+        saw |= seen;
+        if count >= target && (seen || now() >= give_up) {
+            return saw;
+        }
+    }
+}
+
 #[inline]
 fn clamp_lag(lag: i64, limit: i64) -> i64 {
     // `eevdf-noclamp-canary`: a sleeper keeps whatever lag it left with.

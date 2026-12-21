@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The virtual LAPIC and IOAPIC of an x86 guest: the x2APIC register
-//! interface, interrupt priority and EOI, the timer in its three modes, the
-//! IPI send, and the IOAPIC's routing into the vLAPICs.
-//!
-//! The expected values come from the Intel SDM vol. 3 chapter 12 (register
-//! layout, divide encoding, PPR rule, x2APIC MSR numbers) and the 82093AA
-//! datasheet (redirection entry layout), written out by hand.
+//! Expected values follow Intel SDM vol. 3 chapter 12 and the 82093AA datasheet.
 
 use azos_hv::vioapic::{deliver_all, deliver_effect, Vioapic, IOAPIC_DEFAULT_BASE};
 use azos_hv::vlapic::{
@@ -14,7 +8,7 @@ use azos_hv::vlapic::{
     MSR_TSC_DEADLINE,
 };
 
-/// Guest TSC cycles per undivided timer tick in these tests.
+/// Guest TSC cycles per undivided timer tick.
 const TPT: u64 = 10;
 
 // x2APIC MSRs: 0x800 + (xAPIC offset >> 4).
@@ -42,7 +36,6 @@ const EN: u64 = 1 << 11;
 const EXTD: u64 = 1 << 10;
 const MASK: u64 = 1 << 16;
 
-/// A vCPU's APIC in x2APIC mode, software-enabled.
 fn x2(id: u32) -> Vlapic {
     let mut a = Vlapic::new(id, id == 0, TPT);
     a.msr_write(MSR_APIC_BASE, APIC_DEFAULT_BASE | EN | EXTD | if id == 0 { 1 << 8 } else { 0 }, 0).unwrap();
@@ -62,12 +55,10 @@ fn wr(a: &mut Vlapic, msr: u32, v: u64) {
     assert_eq!(a.msr_write(msr, v, 0), Ok(Effect::None), "wrmsr {msr:#x}");
 }
 
-/// Take the pending vector, as the entry path does.
 fn take(a: &mut Vlapic) -> Option<u8> {
     a.ack()
 }
 
-/// A vCPU `src` writes `icr`; what it asks of the VM is applied.
 fn send(apics: &mut [Vlapic], io: &mut Vioapic, src: usize, icr: u64) -> u64 {
     let e = apics[src].msr_write(ICR, icr, 0).unwrap();
     deliver_effect(apics, io, src, e)
@@ -76,8 +67,6 @@ fn send(apics: &mut [Vlapic], io: &mut Vioapic, src: usize, icr: u64) -> u64 {
 fn io() -> Vioapic {
     Vioapic::new(0, IOAPIC_DEFAULT_BASE)
 }
-
-// ── the register interface ───────────────────────────────────────────────
 
 #[test]
 fn x2apic_registers_read_what_the_manual_says() {
@@ -101,16 +90,13 @@ fn x2apic_refuses_what_the_manual_makes_a_gp() {
     assert_eq!(a.msr_read(SELF_IPI, 0), Err(Fault));
     assert_eq!(a.msr_read(0x831, 0), Err(Fault), "no ICR high half");
     assert_eq!(a.msr_read(0x809, 0), Err(Fault), "no APR");
-    // Read-only registers refuse writes.
     for r in [ID, VER, PPR, LDR, ISR0, IRR0, CURRENT] {
         assert_eq!(a.msr_write(r, 0, 0), Err(Fault), "write of {r:#x}");
     }
-    // Reserved values.
     assert_eq!(a.msr_write(TPR, 0x100, 0), Err(Fault));
     assert_eq!(a.msr_write(EOI, 1, 0), Err(Fault));
     assert_eq!(a.msr_write(ESR, 1, 0), Err(Fault));
     assert_eq!(a.msr_write(SELF_IPI, 0x100, 0), Err(Fault));
-    // Outside the window, and the window of a mode the guest is not in.
     assert_eq!(a.msr_read(0x900, 0), Err(Fault));
     assert_eq!(a.msr_read(0x7FF, 0), Err(Fault));
     assert_eq!(a.msr_read(0x83A, 0), Err(Fault), "a gap in the layout");
@@ -127,7 +113,6 @@ fn the_apic_base_msr_follows_the_mode_transitions_of_the_manual() {
     assert_eq!(a.msr_write(MSR_APIC_BASE, APIC_DEFAULT_BASE | EXTD, 0), Err(Fault));
     assert_eq!(a.msr_write(MSR_APIC_BASE, APIC_DEFAULT_BASE | EN | 1, 0), Err(Fault));
     assert_eq!(a.msr_write(MSR_APIC_BASE, APIC_DEFAULT_BASE | EN | 1 << 9, 0), Err(Fault));
-    // xAPIC -> x2APIC.
     assert_eq!(a.msr_write(MSR_APIC_BASE, APIC_DEFAULT_BASE | EN | EXTD, 0), Ok(Effect::Remapped));
     assert_eq!(a.mode(), Mode::X2Apic);
     assert_eq!(a.msr_read(MSR_APIC_BASE, 0), Ok(APIC_DEFAULT_BASE | EN | EXTD | 1 << 8), "BSP is not the guest's to change");
@@ -138,18 +123,14 @@ fn the_apic_base_msr_follows_the_mode_transitions_of_the_manual() {
     // Disabled -> x2APIC directly is refused; through xAPIC it is not.
     assert_eq!(a.msr_write(MSR_APIC_BASE, APIC_DEFAULT_BASE | EN | EXTD, 0), Err(Fault));
     assert_eq!(a.msr_write(MSR_APIC_BASE, APIC_DEFAULT_BASE | EN, 0), Ok(Effect::Remapped));
-    // Relocating the page is a remap too.
     assert_eq!(a.msr_write(MSR_APIC_BASE, 0xFED0_0000 | EN, 0), Ok(Effect::Remapped));
     assert_eq!(a.mmio_base(), 0xFED0_0000);
-    // A disabled APIC takes no interrupt.
     a.msr_write(MSR_APIC_BASE, 0xFED0_0000, 0).unwrap();
     let ipi = Ipi { vector: 0x40, delivery: Delivery::Fixed, logical: false, level: false, assert: true, dest: 0, broadcast: true, shorthand: Shorthand::None };
     assert!(!a.accepts(&ipi));
     a.deliver(&ipi);
     assert!(!a.has_work());
 }
-
-// ── priority and EOI ────────────────────────────────────────────────────
 
 #[test]
 fn the_highest_priority_class_goes_first_and_in_service_blocks_the_lower() {
@@ -165,10 +146,9 @@ fn the_highest_priority_class_goes_first_and_in_service_blocks_the_lower() {
     assert_eq!(take(&mut a), Some(0x91));
     assert_eq!(rd(&mut a, ISR0 + 4), 1 << 17);
     assert_eq!(rd(&mut a, IRR0 + 4), 0, "requested -> in service");
-    // PPR is now the class in service: 0x90. Lower classes wait.
+    // PPR is the class in service: 0x90. Lower classes wait.
     assert_eq!(rd(&mut a, PPR), 0x90);
     assert_eq!(a.pending(), None);
-    // A higher class interrupts it.
     wr(&mut a, SELF_IPI, 0xA2);
     assert_eq!(take(&mut a), Some(0xA2));
     assert_eq!(rd(&mut a, PPR), 0xA0);
@@ -183,7 +163,6 @@ fn the_highest_priority_class_goes_first_and_in_service_blocks_the_lower() {
     assert_eq!(take(&mut a), None, "0x31 waits behind 0x45 in service");
     wr(&mut a, EOI, 0);
     assert_eq!(take(&mut a), Some(0x31));
-    // EOI with nothing in service is harmless.
     wr(&mut a, EOI, 0);
     wr(&mut a, EOI, 0);
     assert_eq!(a.pending(), None);
@@ -254,11 +233,9 @@ fn errors_are_latched_into_esr_and_raise_the_error_vector() {
     assert_eq!(rd(&mut v[0], ESR), 1 << 5);
     wr(&mut v[0], ESR, 0);
     assert_eq!(rd(&mut v[0], ESR), 0, "the latch is consumed");
-    // An illegal vector arriving.
     wr(&mut v[0], SELF_IPI, 3);
     wr(&mut v[0], ESR, 0);
     assert_eq!(rd(&mut v[0], ESR), 1 << 6);
-    // The error LVT delivers its vector when unmasked.
     wr(&mut v[0], LVT_ERROR, 0xFE);
     send(&mut v, &mut io, 0, 5);
     assert_eq!(v[0].pending(), Some(0xFE));
@@ -269,8 +246,6 @@ fn errors_are_latched_into_esr_and_raise_the_error_vector() {
     wr(&mut v[0], ESR, 0);
     assert_eq!(rd(&mut v[0], ESR), 1 << 5 | 1 << 6);
 }
-
-// ── the timer ──────────────────────────────────────────────────────────
 
 #[test]
 fn the_divide_register_encodes_2_4_8_16_32_64_128_1() {
@@ -308,10 +283,8 @@ fn one_shot_counts_down_fires_once_and_stops() {
     assert_eq!(take(&mut a), Some(0xEF));
     a.tick(99_000);
     assert_eq!(a.pending(), None, "one-shot fires once");
-    // Re-arm: a write of the initial count restarts it.
     a.msr_write(INITIAL, 10, 200_000).unwrap();
     assert_eq!(a.next_deadline(), Some(200_000 + 1600));
-    // Writing zero stops it.
     a.msr_write(INITIAL, 0, 200_100).unwrap();
     assert_eq!(a.next_deadline(), None);
     a.tick(300_000);
@@ -343,10 +316,9 @@ fn periodic_reloads_and_coalesces_the_periods_it_missed() {
 
 #[test]
 fn a_guest_tsc_near_the_top_of_the_range_cannot_overflow_the_timer() {
-    // The guest can WRMSR IA32_TSC to anything, so `now` is guest-chosen.
+    // The guest can WRMSR IA32_TSC to anything, so an expiry near the top saturates
+    // instead of wrapping to a small value (which would fire at once).
     let near = u64::MAX - 10;
-    // One-shot armed near the top: the expiry saturates and does not wrap
-    // to a small value (which would fire at once).
     let mut a = x2(0);
     wr(&mut a, LVT_TIMER, 0xEF);
     wr(&mut a, DIVIDE, 3);
@@ -405,15 +377,12 @@ fn tsc_deadline_fires_at_the_value_and_is_cleared_by_it() {
     assert_eq!(a.next_deadline(), None);
     take(&mut a);
     wr(&mut a, EOI, 0);
-    // A deadline already past fires on the write.
     a.msr_write(MSR_TSC_DEADLINE, 3000, 6000).unwrap();
     assert_eq!(take(&mut a), Some(0xEE));
-    // Zero disarms.
     a.msr_write(MSR_TSC_DEADLINE, 9000, 6000).unwrap();
     a.msr_write(MSR_TSC_DEADLINE, 0, 6001).unwrap();
     assert_eq!(a.next_deadline(), None);
-    // The initial count has no meaning in this mode: it neither arms nor
-    // disarms a deadline.
+    // The initial count neither arms nor disarms a deadline in this mode.
     a.msr_write(INITIAL, 5, 6002).unwrap();
     assert_eq!(a.next_deadline(), None);
     wr(&mut a, EOI, 0);
@@ -455,7 +424,6 @@ fn changing_the_timer_mode_disarms_it_and_the_deadline_msr_needs_its_mode() {
     a.msr_write(MSR_TSC_DEADLINE, 1, 0).unwrap();
     a.tick(100);
     assert_eq!(a.pending(), None);
-    // And the other direction.
     wr(&mut a, DIVIDE, 0xB);
     a.msr_write(INITIAL, 10, 0).unwrap();
     wr(&mut a, LVT_TIMER, 0xEE | 2 << 17);
@@ -483,8 +451,6 @@ fn the_timer_interrupt_waits_for_the_task_priority() {
     assert_eq!(a.pending(), Some(0xEF));
 }
 
-// ── IPIs ───────────────────────────────────────────────────────────────
-
 fn icr(vector: u8, delivery: u64, dest: u32, flags: u64) -> u64 {
     vector as u64 | delivery << 8 | flags | (dest as u64) << 32
 }
@@ -495,9 +461,7 @@ fn a_physical_ipi_reaches_the_one_vcpu_it_names() {
     let mut io = io();
     assert_eq!(send(&mut v, &mut io, 0, icr(0x41, 0, 2, 0)), 1 << 2);
     assert_eq!((v[0].pending(), v[1].pending(), v[2].pending(), v[3].pending()), (None, None, Some(0x41), None));
-    // Broadcast.
     assert_eq!(send(&mut v, &mut io, 1, icr(0x42, 0, 0xFFFF_FFFF, 0)), 0b1111);
-    // A destination that names nobody.
     assert_eq!(send(&mut v, &mut io, 1, icr(0x43, 0, 9, 0)), 0);
 }
 
@@ -585,15 +549,11 @@ fn a_level_triggered_ipi_broadcasts_its_eoi_to_the_ioapic() {
     ioapic_program(&mut io, 3, 0x66 | 1 << 15, 1);
     deliver_all(&mut v, &io.set_irq(3, true));
     assert_eq!(take(&mut v[1]), Some(0x66));
-    // Another level IPI with the same vector from vCPU 0 shares the TMR bit
-    // semantics: its EOI is a broadcast too.
     let e = v[1].msr_write(EOI, 0, 0).unwrap();
     assert_eq!(e, Effect::Eoi(0x66));
     assert_eq!(deliver_effect(&mut v, &mut io, 1, e), 1 << 1, "line still high: sent again");
     assert_eq!(v[1].pending(), Some(0x66));
 }
-
-// ── xAPIC mode through MMIO ──────────────────────────────────────────────
 
 fn xapic(id: u32) -> Vlapic {
     let mut a = Vlapic::new(id, id == 0, TPT);
@@ -684,7 +644,6 @@ fn the_xapic_timer_registers_work_through_the_page() {
 #[test]
 fn local_interrupt_entries_deliver_by_their_mode_when_unmasked() {
     let mut a = x2(0);
-    // LINT0 masked: swallowed.
     a.raise(Lvt::Lint0);
     assert!(!a.has_work());
     // ExtINT (mode 7) and NMI (mode 4) become events; fixed becomes a vector.
@@ -698,8 +657,6 @@ fn local_interrupt_entries_deliver_by_their_mode_when_unmasked() {
     a.raise(Lvt::Lint0);
     assert_eq!(a.pending(), Some(0x90));
 }
-
-// ── the IOAPIC ──────────────────────────────────────────────────────────
 
 const IO_SEL: u64 = IOAPIC_DEFAULT_BASE;
 const IO_WIN: u64 = IOAPIC_DEFAULT_BASE + 0x10;
@@ -717,7 +674,6 @@ fn io_wr(io: &mut Vioapic, idx: u32, v: u32) -> azos_hv::vioapic::Msgs {
     io.mmio_write(IO_WIN, 4, v).unwrap()
 }
 
-/// Program redirection entry `pin`: low dword `lo`, physical destination `dest`.
 fn ioapic_program(io: &mut Vioapic, pin: u32, lo: u32, dest: u8) -> azos_hv::vioapic::Msgs {
     io_wr(io, 0x11 + 2 * pin, (dest as u32) << 24);
     io_wr(io, 0x10 + 2 * pin, lo)
@@ -734,11 +690,9 @@ fn the_ioapic_resets_masked_and_describes_itself() {
         assert_eq!(io_rd(&io, 0x11 + 2 * pin), 0);
     }
     assert_eq!(io_rd(&io, 0x10 + 48), 0, "past the table");
-    // IOREGSEL reads back.
     let mut io = io;
     io.mmio_write(IO_SEL, 4, 0x13).unwrap();
     assert_eq!(io.mmio_read(IO_SEL, 4), Ok(0x13));
-    // Only 32-bit accesses inside the window.
     assert_eq!(io.mmio_read(IO_WIN, 1), Err(Fault));
     assert_eq!(io.mmio_write(IO_WIN, 8, 0), Err(Fault));
     assert_eq!(io.mmio_read(IOAPIC_DEFAULT_BASE + 0x1000, 4), Err(Fault));
@@ -748,8 +702,7 @@ fn the_ioapic_resets_masked_and_describes_itself() {
 #[test]
 fn an_entry_reads_back_with_the_read_only_bits_the_hardware_owns() {
     let mut io = io();
-    // Vector 0x34, delivery mode 1, logical, active low, edge, unmasked;
-    // bits 12 and 14 written 1 must not stick.
+    // Vector 0x34, delivery mode 1, logical, active low, edge. Bits 12 and 14 written 1 must not stick.
     ioapic_program(&mut io, 5, 0x34 | 1 << 8 | 1 << 11 | 1 << 12 | 1 << 13 | 1 << 14, 0x81);
     assert_eq!(io_rd(&io, 0x10 + 10), 0x34 | 1 << 8 | 1 << 11 | 1 << 13);
     assert_eq!(io_rd(&io, 0x11 + 10), 0x81 << 24);
@@ -759,7 +712,6 @@ fn an_entry_reads_back_with_the_read_only_bits_the_hardware_owns() {
     // ID is 4 bits.
     io_wr(&mut io, 0, 0xFF00_0000);
     assert_eq!(io_rd(&io, 0), 0x0F00_0000);
-    // Version is read-only.
     io_wr(&mut io, 1, 0);
     assert_eq!(io_rd(&io, 1), 0x0017_0020);
 }
@@ -774,11 +726,9 @@ fn an_edge_line_reaches_the_vlapic_its_entry_names_once_per_rising_edge() {
     assert_eq!(deliver_all(&mut v, &m), 1 << 1);
     assert_eq!(take(&mut v[1]), Some(0x34));
     assert!(v[0].pending().is_none() && v[2].pending().is_none());
-    // Held high: nothing more. A new edge: one more.
     assert!(io.set_irq(4, true).is_empty());
     assert!(io.set_irq(4, false).is_empty());
     assert_eq!(deliver_all(&mut v, &io.set_irq(4, true)), 1 << 1);
-    // An out-of-range pin is nothing.
     assert!(io.set_irq(24, true).is_empty());
 }
 
@@ -789,9 +739,7 @@ fn a_masked_entry_loses_edges_and_resends_levels_when_unmasked() {
     ioapic_program(&mut io, 2, 0x40 | 1 << 16, 0);
     assert!(io.set_irq(2, true).is_empty());
     assert!(io.set_irq(2, false).is_empty());
-    // Unmasking an edge entry with the line low sends nothing.
     assert!(ioapic_program(&mut io, 2, 0x40, 0).is_empty());
-    // A level entry, line high while masked: sent at unmask.
     ioapic_program(&mut io, 6, 0x50 | 1 << 15 | 1 << 16, 1);
     assert!(io.set_irq(6, true).is_empty());
     let m = ioapic_program(&mut io, 6, 0x50 | 1 << 15, 1);
@@ -810,17 +758,14 @@ fn a_level_entry_stays_outstanding_until_the_eoi_and_resends_if_still_high() {
     deliver_all(&mut v, &m);
     // Remote IRR is visible in the entry.
     assert_eq!(io_rd(&io, 0x10 + 18) & (1 << 14), 1 << 14);
-    // Line toggling while outstanding sends nothing.
     assert!(io.set_irq(9, false).is_empty());
     assert!(io.set_irq(9, true).is_empty());
-    // The guest takes it, then EOIs: the vLAPIC says broadcast; the line is
-    // still high, so it is sent again.
+    // The line is still high, so the EOI broadcast sends it again.
     assert_eq!(take(&mut v[0]), Some(0x50));
     let e = v[0].msr_write(EOI, 0, 0).unwrap();
     assert_eq!(e, Effect::Eoi(0x50));
     assert_eq!(deliver_effect(&mut v, &mut io, 0, e), 1);
     assert_eq!(v[0].pending(), Some(0x50));
-    // Drop the line, EOI again: remote IRR clears and nothing is sent.
     io.set_irq(9, false);
     take(&mut v[0]);
     let e = v[0].msr_write(EOI, 0, 0).unwrap();
@@ -841,10 +786,8 @@ fn the_eoi_register_and_a_switch_to_edge_clear_remote_irr() {
     let m = io.mmio_write(IO_EOI, 4, 0x61).unwrap();
     assert_eq!(m.len(), 1);
     assert_eq!(m.as_slice()[0].vector, 0x61);
-    // Pin 2: reprogrammed as edge, the outstanding level is dropped.
     ioapic_program(&mut io, 2, 0x62, 0);
     assert_eq!(io_rd(&io, 0x10 + 4) >> 14 & 1, 0);
-    // An EOI of a vector nobody has outstanding does nothing.
     assert!(io.mmio_write(IO_EOI, 4, 0x77).unwrap().is_empty());
     // Two pins sharing a vector are both released.
     ioapic_program(&mut io, 7, 0x90 | 1 << 15, 0);

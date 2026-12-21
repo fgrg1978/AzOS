@@ -37,6 +37,7 @@ define system_volume_recipe
 	dd if=/dev/zero of=$@ bs=1M count=32
 	dd if=/dev/zero of=$@ bs=512 count=8 seek=65536 conv=notrunc
 	mkfs.fat -F 32 -n "ROBTOS" $@ 32768
+	$(volume_notices)
 	@printf "Hello from AzOS FAT32!\n" > $@.tmp_hello.txt
 	@printf "$(SYS_INI)autorun=\n" > $@.tmp_config.ini
 	@printf "format=1\nactive_slot=a\nboot_count=0\nlast_good=a\nfw_version_a=0\nfw_version_b=0\n" > $@.tmp_bootmeta
@@ -61,7 +62,7 @@ SYSTEM_VOLUME_BASE_aarch64 = $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-syste
 SYSTEM_VOLUME_BASE_x86_64  = $(OUT_BUILD)/disk-x86_64-system.img
 
 SYSTEM_DATA = $(OUT_BUILD)/policy.gguf $(OUT_BUILD)/policy.sig $(OUT_BUILD)/behavior.mbl \
-              $(TEST_PRIV_KEY) $(CONFIG_SIG_TOOLS) $(USER_ON_STAMP)
+              $(TEST_PRIV_KEY) $(CONFIG_SIG_TOOLS) $(USER_ON_STAMP) $(VOLUME_NOTICES)
 
 $(SYSTEM_VOLUME_BASE_riscv64): SYS_ISA := riscv64
 $(SYSTEM_VOLUME_BASE_riscv64): SYS_INI := $(DISK_INI_riscv64)
@@ -87,20 +88,18 @@ $(SYSTEM_VOLUME_BASE_x86_64): $(IMAGE_ELF_PATHS_X86_64_ON) $(SYSTEM_DATA) $(if $
 # The same volume plus BusyBox (BUSYBOX_ON), which is third-party and has no
 # USERSPACE_ symbol of its own: BUSYBOX is its Kconfig choice.
 define system_busybox_recipe
-	@[ -f "$(SYS_BUSYBOX)" ] || { echo "no $(SYS_BUSYBOX): run make busybox"; exit 1; }
-	cp $< $@
-	mcopy -i $@ "$(SYS_BUSYBOX)" ::BUSYBOX.ELF
+	$(call busybox_volume,$(SYS_BUSYBOX))
 	@echo "[DISK] FAT32 image: $@ (the system volume plus third-party BUSYBOX.ELF)"
 endef
 
 $(OUT_BUILD)/disk-system-busybox.img: SYS_BUSYBOX := $(BUSYBOX_ELF_RISCV64)
-$(OUT_BUILD)/disk-system-busybox.img: $(SYSTEM_VOLUME_BASE_riscv64) $(wildcard $(BUSYBOX_ELF_RISCV64))
+$(OUT_BUILD)/disk-system-busybox.img: $(SYSTEM_VOLUME_BASE_riscv64) $(wildcard $(BUSYBOX_ELF_RISCV64)) $(BUSYBOX_VOLUME_DEPS)
 	$(system_busybox_recipe)
 
 $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-system-busybox.img: SYS_BUSYBOX := $(BUSYBOX_ELF_AARCH64)
-$(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-system-busybox.img: $(SYSTEM_VOLUME_BASE_aarch64) $(wildcard $(BUSYBOX_ELF_AARCH64))
+$(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-system-busybox.img: $(SYSTEM_VOLUME_BASE_aarch64) $(wildcard $(BUSYBOX_ELF_AARCH64)) $(BUSYBOX_VOLUME_DEPS)
 	$(system_busybox_recipe)
 
 $(OUT_BUILD)/disk-x86_64-system-busybox.img: SYS_BUSYBOX := $(BUSYBOX_ELF_X86_64)
-$(OUT_BUILD)/disk-x86_64-system-busybox.img: $(SYSTEM_VOLUME_BASE_x86_64) $(wildcard $(BUSYBOX_ELF_X86_64))
+$(OUT_BUILD)/disk-x86_64-system-busybox.img: $(SYSTEM_VOLUME_BASE_x86_64) $(wildcard $(BUSYBOX_ELF_X86_64)) $(BUSYBOX_VOLUME_DEPS)
 	$(system_busybox_recipe)

@@ -13,7 +13,7 @@ set -u
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$ROOT/tools/lib/volume_stale.sh"
 [ -z "${VOLUME_STALE_CANARY:-}" ] || volume_stale() { [ ! -f "$1" ]; }
-WORK="$(mktemp -d)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/volume_stale_selftest.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 mkdir "$WORK/images"
 : >"$WORK/images/compmgr.elf"; : >"$WORK/images/sh.elf"; : >"$WORK/images/notes.txt"

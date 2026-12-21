@@ -176,7 +176,7 @@ const _: () = assert!(
 
 static UDP_SOCKETS: SpinLock<UdpTable> = SpinLock::new(UdpTable::new());
 
-/// Bind to `port`. The socket index, or -1 when the table is full or `port` is taken. `dispatch` hands a port to the first socket.
+/// Bind to `port`. The socket index, or -1 when the table is full or `port` is taken (the e-stop ingress port always is). `dispatch` hands a port to the first socket.
 pub fn bind(port: u16) -> i32 {
     bind_family(port, false)
 }
@@ -187,6 +187,10 @@ pub fn bind6(port: u16) -> i32 {
 }
 
 fn bind_family(port: u16, v6: bool) -> i32 {
+    #[cfg(feature = "estop-ingress-udp")]
+    if port == ESTOP_INGRESS_PORT && !cfg!(feature = "estop-udp-bind-canary") {
+        return -1;
+    }
     let mut t = UDP_SOCKETS.lock();
     if !cfg!(feature = "udp-dup-bind-canary")
         && t.socks.iter().any(|s| s.bound && s.local_port == port)
@@ -345,9 +349,29 @@ pub fn port_bound(port: u16) -> bool {
     t.socks.iter().any(|s| s.bound && s.local_port == port)
 }
 
-/// Taken by the e-stop ingress before the socket table, and never a DNS query's source port.
+/// Taken by the e-stop ingress before the socket table: no socket binds it and no DNS query leaves from it.
 #[cfg(feature = "estop-ingress-udp")]
 pub const ESTOP_INGRESS_PORT: u16 = azos_limits::ESTOP_INGRESS_UDP_PORT as u16;
+
+/// An ephemeral range `lo..=hi` that held `port` would make every connect race the ingress for it.
+#[cfg(feature = "estop-ingress-udp")]
+pub(crate) const fn port_outside_range(port: u32, lo: u32, hi: u32) -> bool {
+    port < lo || port > hi
+}
+
+#[cfg(feature = "estop-ingress-udp")]
+const _: () = assert!(
+    port_outside_range(
+        azos_limits::ESTOP_INGRESS_UDP_PORT as u32,
+        azos_limits::TCP_EPHEMERAL_PORT_MIN as u32,
+        azos_limits::TCP_EPHEMERAL_PORT_MAX as u32,
+    ) && port_outside_range(
+        azos_limits::ESTOP_INGRESS_UDP_PORT as u32,
+        azos_limits::NAT_PORT_MIN as u32,
+        azos_limits::NAT_PORT_MAX as u32,
+    ),
+    "ESTOP_INGRESS_UDP_PORT must lie outside TCP_EPHEMERAL_PORT_MIN..MAX and NAT_PORT_MIN..MAX",
+);
 
 /// Intercept NTP responses before socket dispatch. The resolver must not pick it as a source port.
 pub(crate) const NTP_CLIENT_PORT: u16 = 1123;
@@ -357,6 +381,7 @@ fn udp_segment(data: &[u8]) -> Option<&[u8]> {
     if data.len() < UDP_HDR_SIZE { return None; }
     let hdr = unsafe { &*(data.as_ptr() as *const UdpHdr) };
     let len = u16::from_be_bytes(hdr.length) as usize;
+    if cfg!(feature = "estop-udp-length-canary") { return Some(data); }
     if len < UDP_HDR_SIZE || len > data.len() { return None; }
     Some(&data[..len])
 }
@@ -368,7 +393,7 @@ pub fn handle_checked(src_ip: &[u8; 4], dst_ip: &[u8; 4], data: &[u8]) {
     // RFC 768: over IPv4 a zero checksum means the sender computed none, and the datagram is accepted. DHCP and TFTP send that way.
     let hdr  = unsafe { &*(seg.as_ptr() as *const UdpHdr) };
     let csum = u16::from_be_bytes(hdr.checksum);
-    if csum != 0 {
+    if csum != 0 && !cfg!(feature = "estop-udp-sum-canary") {
         // The sum includes the stored checksum. A correct datagram folds to 0xFFFF, so the complement is zero. A computed zero is sent as 0xFFFF.
         let pseudo = ip::pseudo_checksum(src_ip, dst_ip, ip::IP_PROTO_UDP, seg.len() as u16);
         if super::tcp::tcp_checksum(pseudo, seg) != 0 { return; }

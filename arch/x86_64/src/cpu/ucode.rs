@@ -1,18 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! CPU microcode updates (Kconfig `X86_UCODE_LOAD`): the containers Intel and
-//! AMD publish, the choice of the patch for this CPU, and the MSR writes that
-//! load it. The kernel half (`kernel/src/entry/x86_64/ext/ucode.rs`) finds the
-//! image among the boot modules, verifies its signature and records the
-//! outcome; everything up to the write is pure and host-tested
-//! (`tests/host/x86-platform-tests`, `ucode_tests.rs`), only the hardware half
-//! at the end executes `wrmsr`.
+//! Microcode updates (Kconfig `X86_UCODE_LOAD`). This file picks the Intel or AMD patch for this CPU and writes it through an MSR.
+//! `kernel/src/entry/x86_64/ext/ucode.rs` finds the image in the boot modules, checks the signature and records the result.
+//! Parsing stays pure. Host tests live in `tests/host/x86-platform-tests` (`ucode_tests.rs`). Only the hardware half runs `wrmsr`.
 //!
 //! # The image
 //!
-//! The boot module (PVH `-initrd`, or `module_path: boot():/UCODE.BIN` on the
-//! Limine ESP; `make ucode`, mk/firmware.mk) is an `RSIG` signature
-//! (`azos_crypto::sig`) followed by the payload it signs:
+//! The boot module (PVH `-initrd`, or `module_path: boot():/UCODE.BIN` on the Limine ESP; `make ucode` in mk/firmware.mk) is an `RSIG` (`azos_crypto::sig`) followed by the payload it signs:
 //!
 //! ```text
 //! payload  0   8  magic "AZUCODE\0"
@@ -25,99 +19,81 @@
 //!         16   n  body, then zero padding to a 16-byte boundary
 //! ```
 //!
-//! The 112-byte Ed25519 `RSIG`, the 16-byte headers and the padding keep every
-//! body 16-byte aligned in a page-aligned module, so every Intel update (its
-//! sizes are multiples of 1 KiB) has its data where `IA32_BIOS_UPDT_TRIG`
-//! wants it, 16-byte aligned.
+//! The Ed25519 `RSIG` is 112 bytes. With the 16-byte headers and the padding, every body stays 16-byte aligned in a page-aligned module. Intel updates are multiples of 1 KiB, so the data sits where `IA32_BIOS_UPDT_TRIG` wants it.
 //!
-//! # The choice (what Linux does, `arch/x86/kernel/cpu/microcode/`)
+//! # Choosing a patch
 //!
-//! * **Intel.** An update names a CPU by its CPUID.1:EAX signature and a mask
-//!   of platform flags (1 << `IA32_PLATFORM_ID[52:50]`), in its header or in a
-//!   row of its extended signature table; the flags are either both 0 or they
-//!   intersect. A matching update passes `intel_microcode_sanity_check`'s
-//!   checks before it is written: header and loader version 1, consistent
-//!   sizes, the dwords of header and data summing to 0, the extended table's
-//!   own sum 0, and each extended row's signature + flags + checksum equal to
-//!   the header's.
-//! * **AMD.** A container's equivalence table maps CPUID.1:EAX to an
-//!   equivalence id; a patch is for the CPUs whose id is its
-//!   `processor_rev_id`, and for the family `0xF + processor_rev_id[15:12]`.
-//!   The AMD CPU checks the patch's own signature; this file checks the
-//!   container's structure.
-//! * The newest patch for the CPU wins, and only when it is newer than the
-//!   revision in force: nothing is ever downgraded.
+//! Linux matches the same way in `arch/x86/kernel/cpu/microcode/`.
+//!
+//! Intel names a CPU by CPUID.1:EAX and a platform-flag mask, `1 << IA32_PLATFORM_ID[52:50]`, in the header or in an extended-signature row. The flags are both 0, or they intersect. A match is written only after the usual checks: header and loader version 1, sizes that agree, header and data dwords summing to 0, the extended table summing to 0, and each extended row's signature + flags + checksum equal to the header's.
+//!
+//! An AMD equivalence table maps CPUID.1:EAX to an id. A patch applies when its `processor_rev_id` is that id, for family `0xF + processor_rev_id[15:12]`. The CPU checks the patch signature. This file checks the container layout.
+//!
+//! The newest patch for this CPU is the one that loads, and only when it is newer than the revision already in force. A downgrade is never written.
 
 use crate::cpu::features::Vendor;
 
-/// The payload's magic.
+/// Magic at the start of the payload, after the `RSIG`.
 pub const MAGIC: [u8; 8] = *b"AZUCODE\0";
-/// The payload format this file reads.
+/// Payload version this parser accepts.
 pub const VERSION: u32 = 1;
-/// Bytes of the payload header.
+/// Size of the payload header.
 pub const HEADER_LEN: usize = 16;
-/// Bytes of a section header; bodies start and end on this boundary.
+/// Section header size. Bodies are padded out to a multiple of this.
 pub const SECTION_LEN: usize = 16;
-/// Section of concatenated Intel updates.
+/// Tag for a section of concatenated Intel updates.
 pub const TAG_INTEL: [u8; 4] = *b"INTL";
-/// Section of concatenated AMD containers.
+/// Tag for a section of concatenated AMD containers.
 pub const TAG_AMD: [u8; 4] = *b"AMDC";
 
-/// What the choice knows about this CPU.
+/// Vendor, signature, platform flag and running revision. Enough to match a patch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CpuSig {
     pub vendor: Vendor,
     /// CPUID.1:EAX.
     pub sig: u32,
-    /// Intel's platform flag, 1 << `IA32_PLATFORM_ID[52:50]`; 0 on a part
-    /// before family 6 model 5, which has no such MSR (and on AMD).
+    /// Intel platform flag: `1 << IA32_PLATFORM_ID[52:50]`. Zero on AMD, and on Intel before family 6 model 5, which has no such MSR.
     pub pf: u32,
-    /// The revision in force: `IA32_BIOS_SIGN_ID[63:32]` (Intel),
-    /// `MSR_AMD64_PATCH_LEVEL[31:0]` (AMD).
+    /// Revision in force. Intel reads `IA32_BIOS_SIGN_ID[63:32]`. AMD reads `MSR_AMD64_PATCH_LEVEL[31:0]`.
     pub rev: u32,
 }
 
-/// A patch for this CPU, in the payload.
+/// One patch in the payload that names this CPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Patch {
-    /// Offset of the update (Intel: its 48-byte header; AMD: the patch
-    /// header that follows the section header) from the payload's start.
+    /// Byte offset from the start of the payload. Intel: the 48-byte update header. AMD: the patch header after the section header.
     pub off: usize,
-    /// Its length.
+    /// Length in bytes.
     pub len: usize,
-    /// The revision it brings.
+    /// Revision the patch installs.
     pub rev: u32,
 }
 
-/// What the payload has for this CPU.
+/// What the payload can do for this CPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Choice {
-    /// The newest patch for this CPU; newer than the revision in force.
+    /// Newest patch that is also newer than the revision in force.
     Load(Patch),
-    /// Patches for this CPU, none newer than the revision in force; `newest`
-    /// is the newest of them.
+    /// This CPU has patches, but none newer than the revision in force. `newest` is the highest of them.
     Current { newest: u32 },
     /// No patch names this CPU.
     None,
 }
 
-/// Why a payload was refused. Any of them refuses the whole image: it was
-/// signed, so a malformed part is a broken build, not a patch to skip.
+/// Why a payload was refused. Any of these rejects the whole image. It was signed, so a bad section is a broken build, not a patch to skip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The payload header or a section header: magic, version, a length past
-    /// the end, an unknown tag, a non-zero reserved word.
+    /// Payload header or a section header. Magic, version, a length past the end, an unknown tag, or a reserved word that was not zero.
     Section,
-    /// An Intel update's header: its versions or sizes.
+    /// An Intel update header failed its version or size check.
     IntelHeader,
-    /// An Intel update whose header and data do not sum to zero.
+    /// An Intel update's header and data do not sum to zero.
     IntelChecksum,
-    /// An Intel update's extended signature table: its size, its count, its
-    /// sum, or a row that does not balance against the header.
+    /// Extended signature table: size, count, checksum, or a row that does not balance against the header.
     IntelExtTable,
-    /// An AMD container: magic, equivalence table type or size.
+    /// AMD container magic, or the equivalence table's type or size.
     AmdContainer,
-    /// An AMD patch section: shorter than a patch header, or past the end.
+    /// An AMD patch section is shorter than a header, or runs past the container.
     AmdPatch,
 }
 
@@ -142,15 +118,14 @@ fn u16_at(b: &[u8], off: usize) -> Option<u16> {
     Some(u16::from_le_bytes(b.get(off..off.checked_add(2)?)?.try_into().ok()?))
 }
 
-/// Call `f(tag, offset, body)` for each section of `payload` (offsets from
-/// the payload's start). Every header is checked before the first call.
+/// Call `f(tag, offset, body)` for every section. Offsets are from the start of `payload`.
+/// Headers are checked, and a bad image is refused, before `f` runs.
 pub fn for_each_section(payload: &[u8], mut f: impl FnMut([u8; 4], usize, &[u8]) -> Result<(), Error>) -> Result<(), Error> {
     if payload.len() < HEADER_LEN || payload[..8] != MAGIC || u32_at(payload, 8) != Some(VERSION) {
         return Err(Error::Section);
     }
     let count = u32_at(payload, 12).ok_or(Error::Section)?;
-    // Two passes: the structure first, so a truncated image is refused
-    // before anything of it is believed.
+    // Structure first. A truncated image is refused before any section is trusted.
     let walk = |f: &mut dyn FnMut([u8; 4], usize, &[u8]) -> Result<(), Error>| -> Result<(), Error> {
         let mut off = HEADER_LEN;
         for _ in 0..count {
@@ -175,15 +150,14 @@ pub fn for_each_section(payload: &[u8], mut f: impl FnMut([u8; 4], usize, &[u8])
     walk(&mut f)
 }
 
-/// The patch for `cpu` in `payload` (the bytes after the `RSIG`). Only the
-/// sections of the CPU's vendor are parsed (Hygon's parts take AMD's).
+/// Patch for `cpu` in `payload` (the bytes after the `RSIG`). Only that vendor's sections are parsed. Hygon takes AMD's.
 pub fn select(payload: &[u8], cpu: &CpuSig) -> Result<Choice, Error> {
     let want = match cpu.vendor {
         Vendor::Intel => TAG_INTEL,
         Vendor::Amd | Vendor::Hygon => TAG_AMD,
         Vendor::Unknown => return for_each_section(payload, |_, _, _| Ok(())).map(|()| Choice::None),
     };
-    // (offset, len, rev) of the newest patch for the CPU, newer or not.
+    // Newest patch for this CPU, whether or not it is newer than the revision in force.
     let mut best: Option<Patch> = None;
     let mut keep = |p: Patch| {
         if best.is_none_or(|b| p.rev > b.rev) {
@@ -207,49 +181,45 @@ pub fn select(payload: &[u8], cpu: &CpuSig) -> Result<Choice, Error> {
     })
 }
 
-/// The CPU's display family from CPUID.1:EAX (the extended family added
-/// when the base is 0xF).
+/// Display family from CPUID.1:EAX. The extended family is added when the base family is 0xF.
 pub const fn family(sig: u32) -> u32 {
     let base = (sig >> 8) & 0xF;
     if base == 0xF { base + ((sig >> 20) & 0xFF) } else { base }
 }
 
-/// The CPU's display model from CPUID.1:EAX.
+/// Display model from CPUID.1:EAX. Family 6 and 0xF fold in the extended model.
 pub const fn model(sig: u32) -> u32 {
     let base = (sig >> 4) & 0xF;
     let f = (sig >> 8) & 0xF;
     if f == 0x6 || f == 0xF { base | ((sig >> 16) & 0xF) << 4 } else { base }
 }
 
-/// Intel's platform flag from `IA32_PLATFORM_ID` (MSR 0x17): bits 52:50
-/// select one bit of the mask. A part before family 6 model 5 has no MSR,
-/// and its flag is 0 (Linux `intel_collect_cpu_info`).
+/// Platform flag from `IA32_PLATFORM_ID` (MSR 0x17). Bits 52:50 pick one bit of the mask.
+/// A part before family 6 model 5 has no such MSR, so the flag is 0. Same rule as Linux `intel_collect_cpu_info`.
 pub const fn intel_platform_flag(sig: u32, platform_id: u64) -> u32 {
     if model(sig) >= 5 || family(sig) > 6 { 1 << ((platform_id >> 50) & 7) } else { 0 }
 }
 
-/// Does Intel's (sig, pf) of this CPU name an update's (`sig2`, `pf2`)?
-/// Processor flags are either both 0 or they intersect.
+/// Whether this CPU's (`sig`, `pf`) names the update's (`sig2`, `pf2`).
+/// Platform flags match when both are 0, or when they share a bit.
 pub const fn intel_sig_matches(sig: u32, pf: u32, sig2: u32, pf2: u32) -> bool {
     sig == sig2 && ((pf == 0 && pf2 == 0) || pf & pf2 != 0)
 }
 
-/// The Intel microcode update format (SDM Vol. 3A §10.11, Linux
-/// `microcode_intel.h`).
+/// Intel update layout. SDM Vol. 3A §10.11, and Linux `microcode_intel.h`.
 pub mod intel {
     use super::{u32_at, Error};
 
-    /// Bytes of the update header.
+    /// Fixed prefix of every Intel update.
     pub const HEADER: usize = 48;
-    /// Data and total size of a header that leaves them 0 (the oldest
-    /// format).
+    /// Sizes used when the header leaves data size and total size at 0, the oldest format.
     const DEFAULT_DATA: usize = 2000;
     const DEFAULT_TOTAL: usize = 2048;
-    /// Bytes of the extended signature table's header and of one row.
+    /// Extended-signature header, and one row, in bytes.
     const EXT_HEADER: usize = 20;
     const EXT_ROW: usize = 12;
 
-    /// The fields of an update header the loader reads.
+    /// Header fields the loader reads.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Header {
         pub rev: u32,
@@ -260,7 +230,7 @@ pub mod intel {
         pub total_size: usize,
     }
 
-    /// The header at the start of `b`, its sizes resolved and bounded by `b`.
+    /// Header at the front of `b`. A size of 0 means the old defaults. The result has to fit in `b`.
     pub fn header(b: &[u8]) -> Result<Header, Error> {
         let w = |off| u32_at(b, off).ok_or(Error::IntelHeader);
         let (hdrver, rev, sig, cksum, ldrver, pf) = (w(0)?, w(4)?, w(12)?, w(16)?, w(20)?, w(24)?);
@@ -276,8 +246,7 @@ pub mod intel {
         Ok(Header { rev, sig, cksum, pf, data_size: data, total_size: total })
     }
 
-    /// The extended signature table of update `u` (header `h`): its bytes,
-    /// empty when the update has none, its structure checked.
+    /// Extended signature table of update `u`, or empty when there is none. The layout is checked.
     fn ext_table<'a>(u: &'a [u8], h: &Header) -> Result<&'a [u8], Error> {
         let t = &u[HEADER + h.data_size..h.total_size];
         if t.is_empty() {
@@ -292,7 +261,7 @@ pub mod intel {
         Ok(t)
     }
 
-    /// The rows `(sig, pf, cksum)` of an extended table [`ext_table`] passed.
+    /// Rows of a table from [`ext_table`], as `(sig, pf, cksum)`.
     fn ext_rows(t: &[u8]) -> impl Iterator<Item = (u32, u32, u32)> + '_ {
         let rows = if t.is_empty() { &t[..0] } else { &t[EXT_HEADER..] };
         rows.chunks_exact(EXT_ROW).map(|r| {
@@ -301,8 +270,7 @@ pub mod intel {
         })
     }
 
-    /// Does update `u` (header `h`) name the CPU (`sig`, `pf`), in its header
-    /// or in its extended table?
+    /// Whether update `u` names (`sig`, `pf`), in the header or in the extended table.
     pub fn matches(u: &[u8], h: &Header, sig: u32, pf: u32) -> Result<bool, Error> {
         if super::intel_sig_matches(sig, pf, h.sig, h.pf) {
             return Ok(true);
@@ -310,14 +278,12 @@ pub mod intel {
         Ok(ext_rows(ext_table(u, h)?).any(|(s, p, _)| super::intel_sig_matches(sig, pf, s, p)))
     }
 
-    /// The sum of the dwords of `b` (a multiple of four bytes long).
+    /// Sum of the dwords in `b`. The length is a multiple of 4.
     fn sum(b: &[u8]) -> u32 {
         b.chunks_exact(4).fold(0u32, |a, w| a.wrapping_add(u32::from_le_bytes([w[0], w[1], w[2], w[3]])))
     }
 
-    /// The checks an update passes before it is written: the dwords of header
-    /// and data sum to 0; the extended table's dwords sum to 0 and each of
-    /// its rows balances against the header (`sig + pf + cksum` equal).
+    /// Checks before a write. Header and data dwords sum to 0. The extended table sums to 0, and each row's `sig + pf + cksum` equals the header's.
     pub fn check(u: &[u8], h: &Header) -> Result<(), Error> {
         // Canary (`x86-ucode-canary`): the checksum is not computed, so an
         // update with a corrupted byte passes; `a_corrupted_update_is_refused`
@@ -339,9 +305,8 @@ pub mod intel {
         Ok(())
     }
 
-    /// Call `f(offset, total_size, rev)` for each update of `body` (the
-    /// concatenated files) that names the CPU and passes [`check`]. Every
-    /// header on the way is checked: one that does not parse refuses the body.
+    /// Call `f(offset, total_size, rev)` for each update in `body` that names this CPU and passes [`check`].
+    /// A header that does not parse fails the whole body.
     pub fn scan(body: &[u8], sig: u32, pf: u32, mut f: impl FnMut(usize, usize, u32)) -> Result<(), Error> {
         let mut off = 0;
         while off < body.len() {
@@ -358,28 +323,25 @@ pub mod intel {
     }
 }
 
-/// The AMD container format (`microcode_amd*.bin`, Linux
-/// `arch/x86/kernel/cpu/microcode/amd.c`).
+/// AMD container layout (`microcode_amd*.bin`). Linux reads the same files in `arch/x86/kernel/cpu/microcode/amd.c`.
 pub mod amd {
     use super::{u16_at, u32_at, Error};
 
-    /// A container's first word.
+    /// First dword of a container.
     pub const MAGIC: u32 = 0x0041_4d44;
-    /// The container header: magic, the equivalence table's type, its size.
+    /// Container header: magic, equivalence-table type, size of that table.
     const CONTAINER_HEADER: usize = 12;
     const EQUIV_TABLE_TYPE: u32 = 0;
-    /// A patch section: type 1, size, then the patch.
+    /// A patch section starts with type 1 and a size, then the patch itself.
     const PATCH_TYPE: u32 = 1;
     const SECTION_HEADER: usize = 8;
-    /// One equivalence-table row: installed CPU (CPUID.1:EAX), the errata
-    /// mask and compare, the equivalence id, a reserved half.
+    /// One equivalence row: installed CPU (CPUID.1:EAX), errata mask, errata compare, equivalence id, reserved half.
     const EQUIV_ROW: usize = 16;
-    /// `struct microcode_header_amd`: `patch_id` at 4, `processor_rev_id`
-    /// at 24.
+    /// AMD patch header (`microcode_header_amd`). `patch_id` is at byte 4, `processor_rev_id` at byte 24.
     pub const PATCH_HEADER: usize = 64;
 
-    /// The equivalence id the table `t` (rows only) gives CPUID.1:EAX `sig`.
-    /// The table ends at its size or at a row whose installed CPU is 0.
+    /// Equivalence id for CPUID.1:EAX `sig` in table `t` (rows only).
+    /// The table ends at its length, or at a row whose installed CPU is 0.
     pub fn equiv_id(t: &[u8], sig: u32) -> Option<u16> {
         t.chunks_exact(EQUIV_ROW)
             .map(|r| (u32::from_le_bytes([r[0], r[1], r[2], r[3]]), u16::from_le_bytes([r[12], r[13]])))
@@ -388,16 +350,14 @@ pub mod amd {
             .map(|(_, id)| id)
     }
 
-    /// The family a patch is for: `0xF + processor_rev_id[15:12]`.
+    /// Family the patch claims: `0xF + processor_rev_id[15:12]`.
     pub const fn patch_family(rev_id: u16) -> u32 {
         0xF + (rev_id as u32 >> 12)
     }
 
-    /// Call `f(offset, len, patch_id)` for each patch of `body` (one or more
-    /// containers back to back) for the CPU of CPUID.1:EAX `sig`: a patch
-    /// whose `processor_rev_id` is the CPU's equivalence id in its container's
-    /// table, for the CPU's family. A container with no row for the CPU is
-    /// walked, not believed, to find the next one.
+    /// Call `f(offset, len, patch_id)` for each patch in `body` (containers packed back to back) that belongs to CPUID.1:EAX `sig`.
+    /// The patch's `processor_rev_id` has to be the CPU's equivalence id, and the family has to match.
+    /// A container with no row for the CPU is still walked, so the next container can be found.
     pub fn scan(body: &[u8], sig: u32, mut f: impl FnMut(usize, usize, u32)) -> Result<(), Error> {
         let family = super::family(sig);
         let mut off = 0;
@@ -412,7 +372,6 @@ pub mod amd {
                 return Err(Error::AmdContainer);
             }
             let id = equiv_id(&c[CONTAINER_HEADER..eq_end], sig);
-            // The patch sections, up to the next container (or the end).
             let mut p = eq_end;
             while p < c.len() && u32_at(c, p) == Some(PATCH_TYPE) {
                 let len = u32_at(c, p + 4).ok_or(Error::AmdPatch)? as usize;
@@ -427,24 +386,20 @@ pub mod amd {
                 }
                 p = end;
             }
-            // Whatever follows must be the next container's header (the
-            // loop's first check) or nothing.
+            // What follows is the next container, or the end. The loop head checks the magic.
             off += p;
         }
         Ok(())
     }
 }
 
-// ── The hardware half (bare-metal x86_64 only) ─────────────────────────────────────────
-
-/// `IA32_PLATFORM_ID`.
+/// Intel platform-id MSR. Bits 52:50 feed [`intel_platform_flag`].
 pub const MSR_IA32_PLATFORM_ID: u32 = 0x17;
-/// `IA32_BIOS_UPDT_TRIG`: the linear address of an Intel update's data.
+/// Intel trigger MSR. Write the linear address of the update data, not the header.
 pub const MSR_IA32_BIOS_UPDT_TRIG: u32 = 0x79;
-/// `IA32_BIOS_SIGN_ID` (Intel) and `MSR_AMD64_PATCH_LEVEL` (AMD): the
-/// revision in force.
+/// Revision in force. Intel calls this `IA32_BIOS_SIGN_ID`. AMD calls it `MSR_AMD64_PATCH_LEVEL`.
 pub const MSR_UCODE_REV: u32 = 0x8B;
-/// `MSR_AMD64_PATCH_LOADER`: the linear address of an AMD patch.
+/// AMD loader MSR. Write the linear address of the patch.
 pub const MSR_AMD64_PATCH_LOADER: u32 = 0xC001_0020;
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -453,14 +408,12 @@ mod hw {
     use crate::cpu::features::{decode_ident, read_cpuid};
     use crate::cpu::{rdmsr, wrmsr};
 
-    /// CPUID.1:ECX[31]: a hypervisor owns the microcode (Linux does not load
-    /// it in a guest either): nothing here touches an MSR then.
+    /// CPUID.1:ECX[31]. A hypervisor owns the microcode, so this path does not touch an MSR. Linux skips the load in a guest too.
     pub fn hypervisor() -> bool {
         read_cpuid().l1_ecx & (1 << 31) != 0
     }
 
-    /// The revision in force on this CPU. Intel: write 0 to
-    /// `IA32_BIOS_SIGN_ID`, execute CPUID.1, read its high half.
+    /// Revision currently loaded. On Intel, write 0 to `IA32_BIOS_SIGN_ID`, run CPUID.1, then read the high half.
     pub fn revision(vendor: Vendor) -> u32 {
         match vendor {
             Vendor::Intel => {
@@ -473,13 +426,12 @@ mod hw {
         }
     }
 
-    /// This CPU, read: vendor and signature from CPUID, Intel's platform flag
-    /// and the revision from their MSRs (both exist on every part the loader
-    /// knows; an unknown vendor reads none).
+    /// This CPU: vendor and signature from CPUID, platform flag and revision from MSRs.
+    /// Both MSRs exist on every part this loader knows. An unknown vendor reads neither.
     pub fn this_cpu() -> CpuSig {
         let r = read_cpuid();
         let vendor = decode_ident(&r).vendor;
-        // The MSR is read only where `intel_platform_flag` says it exists.
+        // `intel_platform_flag(sig, 0)` is non-zero only on parts that have the MSR. Read it only then.
         let pf = match vendor {
             Vendor::Intel if intel_platform_flag(r.l1_eax, 0) != 0 => intel_platform_flag(r.l1_eax, rdmsr(MSR_IA32_PLATFORM_ID)),
             _ => 0,
@@ -487,9 +439,8 @@ mod hw {
         CpuSig { vendor, sig: r.l1_eax, pf, rev: revision(vendor) }
     }
 
-    /// Load the patch at linear address `va` (`len` bytes, the update or
-    /// patch [`select`] chose) and return the revision read back: the
-    /// patch's own when the CPU took it.
+    /// Load the patch at linear address `va` (`len` bytes, what [`select`] chose) and return the revision read back.
+    /// When the CPU accepts the patch, that revision is the patch's own.
     ///
     /// # Safety
     /// `va` is mapped and holds the whole patch; this CPU's interrupts are
@@ -497,17 +448,14 @@ mod hw {
     pub unsafe fn write(vendor: Vendor, va: usize, len: usize) -> u32 {
         match vendor {
             Vendor::Intel => {
-                // Write back and invalidate the caches first (Linux does, for
-                // what the update changes); the MSR takes the data, past the
-                // 48-byte header.
+                // wbinvd first, as Linux does, for state the update rewrites. The MSR takes the data address, past the 48-byte header.
                 // SAFETY: CPL0; wbinvd only costs time.
                 unsafe { core::arch::asm!("wbinvd", options(nostack, preserves_flags)) };
                 wrmsr(MSR_IA32_BIOS_UPDT_TRIG, (va + intel::HEADER) as u64);
             }
             Vendor::Amd | Vendor::Hygon => {
                 wrmsr(MSR_AMD64_PATCH_LOADER, va as u64);
-                // Zen 1/2 keep a stale translation of the patch buffer (Linux
-                // flushes it after the load, family 17h only).
+                // Family 17h (Zen 1 and 2) can keep a stale translation of the patch buffer. Drop it after the load.
                 if family(read_cpuid().l1_eax) == 0x17 {
                     // SAFETY: CPL0; invlpg drops one translation.
                     unsafe { core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags)) };

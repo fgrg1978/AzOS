@@ -1,26 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Stream and verify signed `.MBL` bundles into the fixed blob arena.
+//! Stream signed `.MBL` bundles into the fixed blob arena and verify them.
 
 use azos_ml::bundle::{self, backend_bit, Manifest, Variant, BACKEND_GGUF, HEADER_BYTES, MAX_VARIANTS, SIG_BYTES};
 
-/// The backends this service runs in process: the CPU's GGUF kernels.
+/// In-process backends: the CPU's GGUF kernels.
 pub const BACKENDS: u32 = 1 << BACKEND_GGUF;
 
-/// Bytes of the bounce buffer a bundle streams through.
+/// Bounce buffer a bundle streams through.
 pub const CHUNK: usize = 512;
 
-/// Alignment of a blob in the arena (GGUF tensor data is read as words).
+/// GGUF tensor data is read as words, so blobs are aligned to this.
 const ARENA_ALIGN: usize = 8;
 
-/// A place in the arena: `off .. off + len`.
+/// Range in the arena, `off .. off + len`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
     pub off: u32,
     pub len: u32,
 }
 
-/// Arena for loaded bundle blobs.
+/// Storage for blobs from loaded bundles.
 pub struct Arena<'a> {
     buf: &'a mut [u8],
     used: usize,
@@ -31,13 +31,13 @@ impl<'a> Arena<'a> {
         Arena { buf, used: 0 }
     }
 
-    /// Reset the arena to new storage; existing spans become invalid.
+    /// Point the arena at new storage. Spans into the old buffer are no longer valid.
     pub fn reset(&mut self, buf: &'a mut [u8]) {
         self.buf = buf;
         self.used = 0;
     }
 
-    /// Bytes not yet reserved (before alignment).
+    /// Bytes not yet reserved. Alignment padding is not counted.
     pub fn free(&self) -> usize {
         self.buf.len() - self.used
     }
@@ -52,7 +52,7 @@ impl<'a> Arena<'a> {
         Some(Span { off: off as u32, len: len as u32 })
     }
 
-    /// The bytes of `s`.
+    /// Bytes covered by `s`.
     pub fn bytes(&self, s: Span) -> &[u8] {
         &self.buf[s.off as usize..(s.off + s.len) as usize]
     }
@@ -62,36 +62,36 @@ impl<'a> Arena<'a> {
     }
 }
 
-/// One variant of a [`Model`], in fallback order.
+/// One variant of a [`Model`].
 #[derive(Clone, Copy, Debug)]
 pub struct Slot {
-    /// Signed cost row and file location.
+    /// Signed cost row, and where the blob sits in the file.
     pub v: Variant,
-    /// Arena location, or `None` if unavailable.
+    /// Arena location. `None` when the blob is not available.
     pub span: Option<Span>,
 }
 
 /// A loaded, verified bundle.
 #[derive(Clone, Copy, Debug)]
 pub struct Model {
-    /// Model reference derived from the manifest digest.
+    /// Derived from the manifest digest.
     pub model_ref: u64,
     pub name: [u8; bundle::NAME_BYTES],
     pub in_bytes: u32,
     pub out_bytes: u32,
     pub n: usize,
-    /// Variants in publisher preference order.
+    /// Variants in the publisher's preference order.
     pub slots: [Slot; MAX_VARIANTS],
 }
 
 impl Model {
-    /// The model's name.
+    /// Model name.
     pub fn name(&self) -> &str {
         let used = self.name.iter().position(|&c| c == 0).unwrap_or(self.name.len());
         core::str::from_utf8(&self.name[..used]).unwrap_or("")
     }
 
-    /// The variants in fallback order.
+    /// Variants in fallback order.
     pub fn variants(&self) -> &[Slot] {
         &self.slots[..self.n]
     }
@@ -100,36 +100,35 @@ impl Model {
 /// Why a bundle was not kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadError {
-    /// The manifest or its signature is not a bundle's, or does not verify.
+    /// Manifest or signature is not a bundle's, or does not verify.
     Bundle(bundle::Error),
-    /// The file ended inside the manifest.
+    /// File ended inside the manifest.
     Truncated,
 }
 
-/// What became of one variant's blob.
+/// What happened to one variant's blob.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fate {
-    /// Loaded and verified against the manifest.
+    /// Loaded, and it matches the manifest.
     Loaded,
-    /// Backend is unavailable on this machine.
+    /// This machine has no such backend.
     OtherBackend,
-    /// The arena had no room.
+    /// Arena had no room.
     NoRoom,
-    /// The file ended before the blob did.
+    /// File ended before the blob did.
     Short,
-    /// Blob digest does not match the manifest.
+    /// Digest does not match the manifest.
     BadDigest,
-    /// Blob does not match the manifest's tensor sizes.
+    /// Tensor sizes do not match the manifest.
     BadModel,
 }
 
-/// Loaded model and outcome for each manifest variant.
+/// Loaded model, and a fate for each manifest variant.
 pub struct Report {
     pub model: Model,
     pub fates: [(u32, Fate); MAX_VARIANTS],
 }
 
-/// Fill `dst` until full or `read` returns 0; return bytes received.
 fn fill(read: &mut dyn FnMut(&mut [u8]) -> usize, dst: &mut [u8]) -> usize {
     let mut got = 0;
     while got < dst.len() {
@@ -142,7 +141,7 @@ fn fill(read: &mut dyn FnMut(&mut [u8]) -> usize, dst: &mut [u8]) -> usize {
     got
 }
 
-/// Load a streamed bundle using the supplied signature, digest, and model checks.
+/// Load one streamed bundle. The caller supplies signature, digest, and model checks.
 pub fn load(
     read: &mut dyn FnMut(&mut [u8]) -> usize,
     arena: &mut Arena<'_>,

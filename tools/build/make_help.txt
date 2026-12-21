@@ -19,7 +19,7 @@ Configure
 
 Build
   build                  Build what .config selects (default target): the kernel of its ISA
-                         (CONFIG_ARCH_*), the ring-3 images and the system volume; it prints where they are.
+                         (CONFIG_ARCH_*), the ring-3 images, the system volume and the native Rust std SDK.
   build-rvv              riscv64: the kernel with the vector extension (needs QEMU with -cpu rv64,v=true).
   build-pci              riscv64: the kernel with the PCI bus driver.
   build-fleet            Build the Fleet-profile kernel and its board volume.
@@ -72,21 +72,26 @@ Boards
 Test & gate
   check0                 Quick check after an edit: type-check riscv64, aarch64 and x86_64, run the host tests the diff reaches.
   check-compile          Fastest front check: cargo check (validate profile) of the kernel cells and host suites the diff reaches.
-                         make check0 COMPILE_ONLY=1 is check0 with validate-profile builds; AZOS_SHARED_TARGET=<dir>, AZOS_SCCACHE=1 opt in.
+                         make check0 COMPILE_ONLY=1 is check0 with validate-profile builds. These type-checks share build-std and the dependencies between checkouts in $HOME/azos-out/shared-target (AZOS_SHARED_TARGET=<dir> moves it, =0 turns it off); AZOS_SCCACHE=1 opts in to sccache.
+  check-crate            Cheapest iteration check, never queued: cargo check of what owns CHECK_FOR (paths or crate names) [CHECK_ISA=riscv64|aarch64|x86_64].
   lint                   Every lint of the tree (tools/ layout, Kconfig, docs, unsafe budget, ...); builds nothing.
+  regen                  Regenerate the generated files: tools/gate/ci_check.sh, tools/gate/gate_tier.sh and the config, feature and domain documents.
+  lint-touched           Only the lints the branch's paths reach (tools/lint/areas/*/lint_paths.tsv); GATE_DRY=1 lists them.
   check-presets          Every preset expands on riscv64, aarch64 and x86_64 and the cargo bridge accepts it (no build).
   sdk                    The native SDK of the .config ISA, into $AZOS_OUT/sdk/<isa>: std for <isa>-unknown-azos, rebuilt only when the toolchain, the port layer or a Kconfig value it is built with changes. `make build` runs it first.
   sdk-check              The std port layer type-checks on the three ISAs; its host tests and the proc-macros' run.
   ports                  ripgrep (rg), fd-find (fd) and kibi for the three ISAs from third_party/ports and the vendored crates, into $AZOS_OUT/build/ports/<isa>/; system-volume images by Kconfig USERSPACE_RG, USERSPACE_FD and USERSPACE_KIBI.
   check-neverallow       No preset's, defconfig's or micro's topology breaks a neverallow rule (host builds, no boot).
-  unsafe-budget          Unsafe counts, #![forbid(unsafe_code)] and the kernel's unsafe share against tools/lint/unsafe_budget.tsv.
+  unsafe-budget          Unsafe counts, #![forbid(unsafe_code)] and the kernel's unsafe share against tools/lint/areas/*/unsafe_budget.tsv.
   size-check             Build the riscv64 QEMU defconfig kernel; its section sizes against tools/lint/size_budget.tsv.
   size-update REASON=..  Rebuild it and move tools/lint/size_budget.tsv, recording why.
   size-check-microvm     Build the x86_64 and aarch64 microvm kernels; their sizes against the same file.
   size-update-microvm REASON=..  Rebuild them and move their lines, recording why.
   advisories             RustSec advisories for every registry crate a lockfile resolves, against third_party/advisory-db (offline).
   advisories-update      Network, by hand: fetch the RustSec database and rewrite third_party/advisory-db with its date.
-  fetch                  Network, the only target that downloads: every pinned third-party tree plus the Rust toolchain, host tools (Homebrew; apt/dnf line printed on Linux), cbindgen, Python packages, the RustSec snapshot and the lx-kbuild image; skips what is present, ends with a table. CONFIG=1: only the trees the .config consumes. COMPANION=1 [COMPANION_OPTIONAL=1]: also the AzOSRobotBrain venv.
+  bootstrap              Fetch pinned external sources and build tools. DRY_RUN=1 prints the full plan without
+                         fetching anything. Rolling host packages and owner-managed inputs are separate.
+  fetch                  Network, broad dependency setup: every pinned third-party tree plus the Rust toolchain, host tools (Homebrew; apt/dnf line printed on Linux), cbindgen, Python packages, the RustSec snapshot and the lx-kbuild image; skips what is present, ends with a table. CONFIG=1: only the trees the .config consumes. COMPANION=1 [COMPANION_OPTIONAL=1]: also the AzOSRobotBrain venv.
   fetch-check            Read-only report: each pin, its newest upstream tag, known CVEs, whether an update exists, and the state of the whole inventory (OFFLINE=1 skips git ls-remote).
   fetch-update NAME=<tree> [VERSION=<tag>]  Move one pin (.gitmodules tag, gitlink, MANIFEST.json), fetch it, print what to rebuild and test; does not commit. Trees: busybox limine linux lvgl relibc u-boot.
   check0-nocompanion         check0 with the companion repo hidden, after the checks that nothing else asks for it.
@@ -114,6 +119,7 @@ Maintenance
   clean                  Remove build artifacts.
   prune                  Delete stale build variants (PRUNE_ARGS=--dry-run to only report).
   worktree-seed          Seed a fresh worktree's cargo caches from another (FROM=<worktree>; SEED_ARGS=--dry-run).
+  wt-prepare             A fresh worktree's .config, config/Kconfig.userspace and test key pair (WT=<worktree>; WT_DEFCONFIG=<name>).
   make-gguf              Generate $AZOS_OUT/build/policy.gguf.
 
 Variables

@@ -656,7 +656,7 @@ fn run_validations(cfg: &ConfigMap) {
                 "validation FAIL: SCHED_HZ_FLOOR ({sched_hz_floor}) > SCHED_HZ ({sched_hz}). \
                  CONFIG.INI's sched_hz floor cannot exceed this board/profile's compile-time \
                  ceiling, or every CONFIG.INI request would be rejected as garbage. \
-                 Fix: lower SCHED_HZ_FLOOR in config/kernel/Kconfig.sched or raise SCHED_HZ in .config."
+                 Fix: lower SCHED_HZ_FLOOR in crates/core/sched/Kconfig.sched or raise SCHED_HZ in .config."
             );
         }
     }

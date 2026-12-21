@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `PowerAssert` row of the registry: its own key and topology name, apart
-//! from `power` (whose `WRITE` is the shutdown), with no resource, and the
-//! classes its ops declare. The server is `crates/core/syscall/src/power_assert.rs`
-//! (`tests/host/syscall-tests`, `power_assert_guards`); the ledger behind it is
-//! `azos_energy::assertion` (`tests/host/energy-tests`, `assertion`).
-
 use azos_devif::{by_key, key, parse_target, power_assert, PowerAssertIdl, POWER_ASSERT_ID, POWER_ID};
 
-/// **Canary.** Name the row `power`, or give it `power`'s key: red.
+/// **Canary.** Name the row `power` (whose `WRITE` is the shutdown), or give it `power`'s key: red.
 #[test]
 fn the_assertion_interface_is_not_the_power_interface() {
     assert_eq!(key::POWER_ASSERT, 27);

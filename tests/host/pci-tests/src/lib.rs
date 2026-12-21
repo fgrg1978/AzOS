@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests for `azos_pci` against a fake config space that models
-//! real BAR hardware behaviour (type bits fixed, size mask on an all-1s
-//! write) closely enough to catch sizing/decode bugs, plus a
-//! deliberately hostile capability list to prove the walk terminates.
+//! The fake models BAR sizing and hostile capability lists to catch decode and traversal bugs.
 
 #![cfg(test)]
 
@@ -16,24 +13,22 @@ mod window_test;
 mod soc_host;
 mod host_dt_test;
 mod rp1_test;
+mod master_test;
+mod groups_test;
 
 use azos_pci::*;
 
-/// One function's 4 KiB config space, dword-addressed. BAR registers
-/// (0x10..0x28) get hardware-like behaviour in `write32`; everything
-/// else is a plain byte-array-backed register file.
+/// A 4 KiB config space with hardware-like BAR writes.
 struct FakeFunction {
     dwords: [u32; 1024],
-    /// Fixed low bits per BAR slot (type + prefetchable + io flag) that
-    /// survive an all-1s write, exactly like real BAR decode-bit hardware.
+    /// Fixed BAR type bits survive an all-1s write.
     bar_fixed_bits: [u32; 6],
-    /// True size (bytes) of each BAR slot, used to compute what an
-    /// all-1s probe reads back. 0 = BAR not implemented (reads back 0).
+    /// Size in bytes for an all-1s probe; 0 means unimplemented.
     bar_size: [u64; 6],
     /// An I/O BAR that decodes 16 address bits: its upper half reads 0.
     io16: [bool; 6],
-    /// All-1s BAR writes taken while Memory or I/O Space decode was on: each
-    /// one a window at the top of the address space, live.
+    /// Count all-ones BAR probes made with decode enabled.
+    /// Each can expose a live window at the top of the address space.
     sized_while_decoding: u32,
 }
 
@@ -99,10 +94,7 @@ impl FakeFunction {
     }
 }
 
-/// A tiny "bus" holding one function per device slot 0..32 (the full
-/// range `enumerate_tree` walks on bus 0), function 0 only — multifunction is not
-/// exercised here since the real BDF math is covered by the `ecam_*`
-/// unit tests independently of this fake.
+/// One function per device slot 0..32 on bus 0.
 struct FakeBus {
     funcs: [Option<FakeFunction>; 32],
 }
@@ -123,11 +115,7 @@ impl ConfigSpace for FakeBus {
             Some(f) => {
                 let idx = (offset / 4) as usize;
                 let raw = f.dwords[idx];
-                // BAR slots need the "type bits survive, but only report
-                // the fixed bits (never a stray write) unless the caller
-                // last did the all-1s size probe" behaviour: modelled by
-                // just returning what's stored — `write32` below is what
-                // encodes the hardware trick, so `read32` stays dumb.
+                // BAR readback preserves fixed type bits. An all-ones write leaves the probe mask for the next read.
                 raw
             }
             None => 0xffff_ffff, // absent device: everything reads all-ones
@@ -137,27 +125,18 @@ impl ConfigSpace for FakeBus {
     fn write32(&mut self, bdf: Bdf, offset: u16, val: u32) {
         let Some(f) = &mut self.funcs[bdf.device as usize] else { return };
 
-        // Command/Status dword: Status's upper 16 bits are RW1C on real
-        // hardware (PCI spec) — writing 1 to a Status bit clears it,
-        // writing 0 leaves it alone. `azos_pci::set_command_bits`'s
-        // whole safety argument (a Command write must never clear an
-        // unrelated Status error bit) depends on that; a plain
-        // register-file fake that just stores `val` verbatim would
-        // silently "disprove" a correct implementation by clobbering
-        // Status on every Command write, so this models it explicitly.
+        // Status bits are RW1C, so a Command write must not clear unrelated errors.
         if offset == OFF_COMMAND {
             let idx = (offset / 4) as usize;
             let cur_status = f.dwords[idx] & 0xffff_0000;
             let write_status = val & 0xffff_0000;
-            let remaining_status = cur_status & !write_status; // 1-bits in the write clear that bit.
+            // PCI Status occupies the high halfword. A 1 clears its bit and a 0 preserves it.
+            let remaining_status = cur_status & !write_status;
             f.dwords[idx] = remaining_status | (val & 0xffff);
             return;
         }
 
-        // BAR hardware emulation: an all-1s write yields the size mask
-        // (fixed bits preserved) on the next read; any other write yields
-        // the fixed bits ORed into the caller's address bits, exactly like
-        // real BAR decode logic ignoring the low fixed bits on write.
+        // BAR probes return a size mask while preserving fixed type bits.
         if (OFF_BAR0..OFF_BAR0 + 24).contains(&offset) && offset % 4 == 0 {
             let index = ((offset - OFF_BAR0) / 4) as usize;
 
@@ -190,9 +169,6 @@ impl ConfigSpace for FakeBus {
     }
 }
 
-// -----------------------------------------------------------------------
-// ECAM address math
-// -----------------------------------------------------------------------
 
 #[test]
 fn ecam_offset_matches_spec_layout() {
@@ -218,9 +194,6 @@ fn requester_id_is_bus_device_function_packed() {
     assert_eq!(Bdf::new(0xff, 0, 1).requester_id(), 0xff01);
 }
 
-// -----------------------------------------------------------------------
-// function_exists
-// -----------------------------------------------------------------------
 
 #[test]
 fn absent_function_reads_all_ones_vendor() {
@@ -228,9 +201,8 @@ fn absent_function_reads_all_ones_vendor() {
     assert!(!function_exists(&bus, Bdf::new(0, 0, 0)));
 }
 
-/// A window nothing decodes can read zeros instead of all-ones (QEMU, a
-/// wrong ECAM base): vendor 0 is absent, and a whole such bus enumerates
-/// as empty, not as 32 functions.
+/// An undecoded ECAM window can read as zero (for example, a wrong QEMU ECAM base).
+/// Vendor ID zero must enumerate as absent.
 #[test]
 fn zero_vendor_is_absent_and_a_zeroed_bus_is_empty() {
     let mut bus = FakeBus::new();
@@ -251,10 +223,9 @@ fn present_function_is_detected() {
     assert!(function_exists(&bus, Bdf::new(0, 0, 0)));
 }
 
-// -----------------------------------------------------------------------
 // BAR sizing — this is the canary: RED before the fix, GREEN after.
-// -----------------------------------------------------------------------
 
+/// The probe must read the hardware size mask and restore the original address.
 #[test]
 fn mem32_bar_size_and_address_roundtrip() {
     let mut bus = FakeBus::new();
@@ -270,8 +241,7 @@ fn mem32_bar_size_and_address_roundtrip() {
     assert_eq!(bar.address, 0x4000_0000);
     assert_eq!(bar.size, 0x1000);
 
-    // The probe must restore the original value — a second decode must
-    // see the same address, not the all-1s size-probe value leaking.
+    // A second decode must see the original address after the probe.
     let (bars2, _) = decode_bars(&mut bus, Bdf::new(0, 0, 0));
     assert_eq!(bars2[0].unwrap().address, 0x4000_0000);
 }
@@ -281,9 +251,7 @@ fn mem64_bar_consumes_two_slots_and_reports_one_bar() {
     let mut bus = FakeBus::new();
     let mut f = FakeFunction::new();
     f.set_header(0x1af4, 0x1042);
-    // 64-bit BAR at index 0 (consumes slots 0 and 1), a plain 32-bit BAR
-    // at index 2 right after it — proves the walker skips the high half
-    // instead of misreading it as its own BAR.
+    // The walker must skip the high half of a 64-bit BAR.
     f.configure_mem_bar(0, true, false, 0x1_0000_1000, 0x4000);
     f.configure_mem_bar(2, false, false, 0x5000_0000, 0x2000);
     bus.put(0, f);
@@ -308,9 +276,7 @@ fn unimplemented_bar_slots_are_skipped_entirely() {
     let mut bus = FakeBus::new();
     let mut f = FakeFunction::new();
     f.set_header(0x1af4, 0x1041);
-    // Only BAR0 configured; BARs 1..6 stay all-zero (never sized, size 0
-    // on probe) and must NOT show up as entries — that is what makes the
-    // gate's one-line-per-function output free of `bar1=...+0x0` noise.
+    // Unimplemented BARs must be omitted so the gate's report contains only real windows.
     f.configure_mem_bar(0, false, false, 0x4000_0000, 0x1000);
     bus.put(0, f);
 
@@ -319,13 +285,8 @@ fn unimplemented_bar_slots_are_skipped_entirely() {
     assert_eq!(bars[0].unwrap().size, 0x1000);
 }
 
-/// **Decode is off while a BAR reads all-1s.** A function the firmware left
-/// decoding (a PC's) is sized with Memory and I/O Space cleared, and gets
-/// both back as found.
-/// A host bridge (class 0x0600) is the exception: its decode stays on.
-/// **Canary:** `decode_bars` without the Command clear: the fake counts the
-/// all-1s writes taken while decoding; without the host-bridge test the
-/// bridge's count is 0.
+/// Clear both decode bits while probing and restore them afterward. Host bridges must keep decoding the hierarchy.
+/// Canary: omitting the Command clear permits endpoint decode during all-ones writes.
 #[test]
 fn bars_are_sized_with_decode_off_and_decode_comes_back() {
     let mut bus = FakeBus::new();
@@ -345,8 +306,7 @@ fn bars_are_sized_with_decode_off_and_decode_comes_back() {
     assert_eq!(f.command(), CMD_MEM_SPACE | CMD_IO_SPACE | CMD_BUS_MASTER, "decode back as found");
     assert_ne!(f.dwords[1] & (1 << 29), 0, "a Status error bit survives (RW1C written 0)");
 
-    // A host bridge keeps its decode while its BARs are sized: on a chipset
-    // its Command bits can gate the hierarchy's memory decode (ECAM included).
+    // Host bridge Command bits can gate the hierarchy’s memory decode, including ECAM.
     let mut bus = FakeBus::new();
     let mut f = FakeFunction::new();
     f.set_header(0x8086, 0x29c0);
@@ -369,9 +329,7 @@ fn bars_are_sized_with_decode_off_and_decode_comes_back() {
     assert_eq!(bus.funcs[0].as_ref().unwrap().command(), 0);
 }
 
-/// An I/O BAR that decodes 16 address bits reads its upper half back as 0
-/// (`0x0000_ffe1` for 32 bytes): the size is the lowest decoded bit, 32,
-/// not the complement of the whole word (4 GiB).
+/// A 16-bit I/O BAR’s upper half reads as zero; its size is the lowest decoded bit.
 /// **Canary:** size as `!masked + 1`: 0xffff_0020.
 #[test]
 fn a_sixteen_bit_io_bar_sizes_by_its_lowest_bit() {
@@ -386,9 +344,6 @@ fn a_sixteen_bit_io_bar_sizes_by_its_lowest_bit() {
     assert_eq!((b.kind, b.address, b.size), (BarKind::Io, 0xd000, 0x20));
 }
 
-// -----------------------------------------------------------------------
-// Capability walk — including the hostile / corrupt cases
-// -----------------------------------------------------------------------
 
 #[test]
 fn capability_walk_finds_msi_and_msix() {
@@ -396,14 +351,10 @@ fn capability_walk_finds_msi_and_msix() {
     let mut f = FakeFunction::new();
     f.set_header(0x1af4, 0x1041);
 
-    // MSI at 0x40: id, next=0x50, msg_ctrl with 64-bit + per-vector mask,
-    // 4 vectors capable (MMC=2).
     f.write_u8(0x40, CAP_ID_MSI);
     f.write_u8(0x41, 0x50);
     f.write_u16(0x42, (1 << 7) | (1 << 8) | (2 << 1));
 
-    // MSI-X at 0x50: id, next=0, table size 4 (encoded 3), table BIR=0
-    // offset=0x1000, PBA BIR=0 offset=0x2000.
     f.write_u8(0x50, CAP_ID_MSIX);
     f.write_u8(0x51, 0x00);
     f.write_u16(0x52, 3);
@@ -437,8 +388,7 @@ fn capability_walk_terminates_on_a_self_pointing_loop() {
     let mut f = FakeFunction::new();
     f.set_header(0x1af4, 0x1041);
 
-    // A hostile/corrupt device: cap at 0x40 whose `next` points back at
-    // itself. Without CAP_WALK_MAX_HOPS this spins forever.
+    // A self-referential capability must not make the walk spin forever.
     f.write_u8(0x40, CAP_ID_VENDOR);
     f.write_u8(0x41, 0x40);
     f.set_cap_list(0x40);
@@ -446,9 +396,7 @@ fn capability_walk_terminates_on_a_self_pointing_loop() {
 
     let bdf = Bdf::new(0, 0, 0);
     let caps = walk_capabilities(&bus, bdf);
-    // Must stop — capacity-bounded, not hop-bounded in this particular
-    // case (every hop lands on the same real capability, which the
-    // fixed-size list accepts until it's full), but it MUST terminate.
+    // The fixed-size list bounds this walk even when every hop finds a capability.
     assert!(caps.len() <= MAX_CAPS_PER_FUNCTION);
 }
 
@@ -467,9 +415,7 @@ fn capability_walk_rejects_unaligned_next_pointer() {
     assert_eq!(caps.len(), 1, "the unaligned next pointer must not be followed");
 }
 
-// -----------------------------------------------------------------------
-// Enumeration + one-line format (what the stage-1 gate row greps for)
-// -----------------------------------------------------------------------
+// The stage-1 gate matches this one-line-per-function format.
 
 #[test]
 fn enumerate_and_format_one_line_per_function() {

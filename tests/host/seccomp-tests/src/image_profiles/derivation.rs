@@ -1,0 +1,698 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+use super::*;
+
+// ── The tests ───────────────────────────────────────────────────────
+
+/// `DEV_KEYS` lists every interface of the registry, once, and no other.
+///
+/// **Canary.** Add an interface to `azos_devif::IFACES` without a row
+/// here: red.
+#[test]
+fn the_dev_keys_table_covers_the_registry() {
+    let mut want: Vec<u16> = azos_devif::IFACES.iter().map(|i| i.key).collect();
+    // The keys of the interfaces a ring-3 task serves, which a profile
+    // may list too, are in no registry row.
+    want.push(azos_devif::key::INFER);
+    let mut have: Vec<u16> = DEV_KEYS.iter().map(|k| k.1).collect();
+    want.sort();
+    have.sort();
+    assert_eq!(have, want);
+    assert!(azos_devif::IFACES.len() < crate::filter::FILTER_IFACE_KEYS as usize,
+        "a filter's interface word holds {} keys", crate::filter::FILTER_IFACE_KEYS);
+}
+
+/// **A profile lists exactly the kernel-hosted interfaces its binary
+/// calls.** An interface it lists and never calls is authority a
+/// compromised binary gets for free; one it calls and does not list kills
+/// the task at the first call (and is withheld from its row's grants).
+///
+/// **Canaries.** Add `azos_devif::key::OTA` to `SH.ELF`'s row: red, naming
+/// it. Drop `key::ENTROPY` from `COMPCLI.ELF`'s: red.
+#[test]
+fn every_image_profile_lists_exactly_the_interfaces_its_binary_calls() {
+    for p in IMAGE_PROFILES {
+        let want = derive_ifaces(p.image);
+        let have: BTreeSet<u16> = p.ifaces.iter().copied().collect();
+        assert_eq!(have, want, "{}: the profile's interfaces (left) vs what the source calls (right)", p.image);
+    }
+}
+
+#[test]
+fn gateway_handshake_interfaces() {
+    let needed = BTreeSet::from([azos_devif::key::ENTROPY, azos_devif::key::LINK_KEY]);
+    for image in ["MCPD.ELF", "ZENOHD.ELF"] {
+        assert_eq!(derive_ifaces(image), needed);
+        assert_eq!(row(image).ifaces.iter().copied().collect::<BTreeSet<_>>(), needed);
+    }
+}
+
+#[test]
+fn abichild_rekey_filter() {
+    use azos_abi::syscall_nr::{SYS_CAP_INFO, SYS_IPC_CALL};
+    let row = row("ABICHILD.ELF");
+    let filter = image_filter(row);
+    assert!(filter.enabled && !filter.audit);
+    assert_eq!(filter.verdict(SYS_CAP_INFO as u16), FilterVerdict::Allow);
+    assert_eq!(filter.verdict(SYS_IPC_CALL as u16), FilterVerdict::Allow);
+    assert_eq!(filter.iface_verdict(azos_devif::key::ENTROPY), FilterVerdict::Allow);
+    assert_eq!(row.ifaces, &[azos_devif::key::ENTROPY]);
+}
+
+#[test]
+fn process_rekey_syscalls() {
+    let (_, files) = sources_of("ABITEST.ELF");
+    let adapter = files.iter().find(|(path, _)| *path == "crates/core/libsys/src/rand.rs").unwrap();
+    let (calls, ops) = derive_files("process random", Lang::Rust, std::slice::from_ref(adapter));
+    let nrs = numbers();
+    assert_eq!(calls, BTreeSet::from([nrs["SYS_CAP_INFO"], nrs["SYS_IPC_CALL"]]));
+    assert!(ops.is_empty());
+}
+
+/// `DEV_REACH` describes every public function of `libsys::dev`, and
+/// nothing else (a new client function must say what it issues).
+///
+/// **Canary.** Add `pub fn foo()` to `dev.rs`: red.
+#[test]
+fn the_dev_clients_table_names_every_public_function() {
+    let code = lex(DEV_SRC, false);
+    let ids = idents(&code);
+    let mut public: Vec<&str> = Vec::new();
+    for w in ids.windows(3) {
+        if w[0].1 == "pub" && w[1].1 == "fn" {
+            public.push(w[2].1);
+        }
+    }
+    public.sort();
+    let mut table: Vec<&str> = DEV_REACH.iter().map(|r| r.0).collect();
+    table.sort();
+    assert_eq!(public, table, "libsys/src/dev.rs public functions vs DEV_REACH");
+}
+
+/// The derivation of the pipeline stages finds the shell's tools (and
+/// not the shell, whose pipes are made, not received).
+///
+/// **Canary.** Rename `SH_CAPS` in the topology builder: red.
+#[test]
+fn the_pipe_stages_are_the_images_the_shell_can_start() {
+    let stages = pipe_stages();
+    for tool in ["TOOLBOX.ELF", "COREUTIL.ELF", "POWER.ELF", "FLIGHT.ELF", "BEHAVIOR.ELF", "CONFIG.ELF", "OTA.ELF", "TRACECTL.ELF", "WHY.ELF", "PKG.ELF"] {
+        assert!(stages.iter().any(|s| s == tool), "{tool} is started by the shell and is not a pipe stage: {stages:?}");
+    }
+    assert!(!stages.iter().any(|s| s == "SH.ELF"), "the shell is no stage of its own pipelines");
+}
+
+/// `PIPE_REACH` describes every public function of `libsys/src/pipe.rs`,
+/// and only those.
+///
+/// **Canary.** Add `pub fn foo()` to `pipe.rs`: red.
+#[test]
+fn the_pipe_table_names_every_public_function() {
+    let code = lex(PIPE_SRC, false);
+    let ids = idents(&code);
+    let mut public: Vec<&str> = Vec::new();
+    for w in ids.windows(3) {
+        if w[0].1 == "pub" && w[1].1 == "fn" {
+            public.push(w[2].1);
+        }
+    }
+    public.sort();
+    let mut table: Vec<&str> = PIPE_REACH.iter().map(|r| r.0).collect();
+    table.sort();
+    assert_eq!(public, table, "libsys/src/pipe.rs public functions vs PIPE_REACH");
+}
+
+/// The scanner reproduces the sets verified by hand. Pinned with the ABI
+/// constants, not the scanner's own name table, so a regression in either
+/// half shows here instead of shrinking every profile in step with it.
+#[test]
+fn the_scanner_reproduces_the_hand_verified_sets() {
+    use azos_abi::syscall_nr as nr;
+    let set = |v: &[u64]| v.iter().map(|&n| n as u16).collect::<BTreeSet<u16>>();
+    // The console is a handle looked up once and written through
+    // `SYS_INVOKE`: the lookup is a call of its own.
+    assert_eq!(derive("HELLO.ELF"), set(&[nr::SYS_EXIT, nr::SYS_INVOKE, nr::SYS_CAP_INFO]));
+    assert_eq!(
+        derive("SYSTEST.ELF"),
+        set(&[nr::SYS_EXIT, nr::SYS_GETPID, nr::SYS_INVOKE, nr::SYS_CAP_INFO, nr::SYS_MO_MAP]),
+    );
+    // println = the console write; exit; the panic handler exits; the fast
+    // IPC call is the refusal probe.
+    assert_eq!(
+        derive("UHELLO.ELF"),
+        set(&[nr::SYS_EXIT, nr::SYS_IPC_CALL, nr::SYS_INVOKE, nr::SYS_CAP_INFO]),
+    );
+    // The two raw probes resolve through a fn parameter and a literal.
+    assert!(derive("CAPTEST.ELF").contains(&116));
+    assert!(derive("ABITEST.ELF").contains(&999));
+}
+
+/// **A typed call is followed through its module's body.** A
+/// `sys::MODULE::NAME(..)` call issues what that function names, not
+/// nothing (the scanner once matched only `sys::NAME`); a call that hands
+/// back a handle also issues the close its drop makes.
+#[test]
+fn a_typed_call_is_followed_through_its_module() {
+    use azos_abi::syscall_nr as nr;
+    let set = |v: &[u64]| v.iter().map(|&n| n as u16).collect::<BTreeSet<u16>>();
+    let src = "fn f() { let _ = sys::time::sleep_until(5); let _ = sys::domain::pledge(3); }";
+    let (calls, ops) = derive_files("TYPED.ELF", Lang::Rust, &[("typed.rs", src)]);
+    assert_eq!(calls, set(&[nr::SYS_SLEEP_UNTIL, nr::SYS_INVOKE]));
+    assert_eq!(ops, [azos_abi::invoke::DOMAIN_PLEDGE].into_iter().collect());
+    let src = "fn g() { let _ = sys::domain::spawn(b\"X\\0\", None); }";
+    let (calls, _) = derive_files("TYPED.ELF", Lang::Rust, &[("typed.rs", src)]);
+    assert_eq!(calls, set(&[nr::SYS_SPAWN_EX, nr::SYS_CAP_CLOSE]));
+    let src = "fn h(c: &mut sys::Cap<sys::targets::Endpoint>) { let _ = sys::caps::revoke(c); }";
+    let (calls, _) = derive_files("TYPED.ELF", Lang::Rust, &[("typed.rs", src)]);
+    assert_eq!(calls, set(&[nr::SYS_CAP_REVOKE, nr::SYS_CAP_CLOSE]));
+    // The root directory is looked up through `caps::lookup`; the file the
+    // open mints is closed on drop.
+    let src = "fn r() { let f = sys::fs::open_root(b\"/fat/A\\0\", sys::OpenFlags::READ); }";
+    let (calls, ops) = derive_files("TYPED.ELF", Lang::Rust, &[("typed.rs", src)]);
+    assert_eq!(calls, set(&[nr::SYS_CAP_INFO, nr::SYS_INVOKE, nr::SYS_CAP_CLOSE]));
+    assert_eq!(ops, [azos_abi::invoke::NODE_OPENAT].into_iter().collect());
+}
+
+/// **Every shape of a held handle and of a typed call is seen:** a
+/// turbofish call (`sys::caps::lookup::<T>(..)`, generics nested) issues
+/// what the function issues and, as it hands back a handle, the close of
+/// its drop; `Cap` named through `azos_abi::cap::`, `azos_abi::prelude`
+/// (by name, renamed or by glob) or a `use` list is held. A word that only
+/// contains the letters (`capacity`, `Capture`) is not.
+///
+/// **Canary.** `scan-shapes-narrow-canary` restores the scanner that saw
+/// only `sys::Cap` and `(` right after the name: red.
+#[test]
+fn every_shape_of_a_held_cap_and_a_typed_call_is_seen() {
+    use azos_abi::syscall_nr as nr;
+    let set = |v: &[u64]| v.iter().map(|&n| n as u16).collect::<BTreeSet<u16>>();
+    let lookup_and_close = set(&[nr::SYS_CAP_INFO, nr::SYS_CAP_CLOSE]);
+    for src in [
+        "fn f() { let e = sys::caps::lookup::<sys::targets::Endpoint>(3); }",
+        "fn f() { let e = sys::caps::lookup :: < azos_abi::cap::targets::Endpoint > (3); }",
+        "fn f() { let e = azos_libsys::caps::lookup::<Wrap<Cap<Endpoint>>>(3); }",
+    ] {
+        let (calls, _) = derive_files("TYPED.ELF", Lang::Rust, &[("typed.rs", src)]);
+        assert_eq!(calls, lookup_and_close, "{src}");
+    }
+    let held = set(&[nr::SYS_CAP_CLOSE]);
+    for src in [
+        "fn f(c: azos_abi::cap::Cap<Endpoint>) {}",
+        "fn f() { let c = azos_abi::cap::Cap::<Endpoint>::from_raw(h); }",
+        "use azos_abi::cap::{targets, Cap};\nfn f(c: Cap<targets::Endpoint>) {}",
+        "use azos_abi::prelude::{Cap, CapPerms};\nfn f(c: Cap<E>) {}",
+        "use azos_abi::prelude::*;\nfn f(c: Handle) {}",
+        "use azos_abi::cap::Cap as Handle;\nfn f(c: Handle<E>) {}",
+        "use sys::{Cap, targets::Port};\nfn f(p: Cap<Port>) {}",
+    ] {
+        let (calls, _) = derive_files("TYPED.ELF", Lang::Rust, &[("typed.rs", src)]);
+        assert_eq!(calls, held, "{src}");
+    }
+    for src in [
+        "fn f() { let capacity = 3; struct Capture; let x = Caps::new(); }",
+        "use azos_idl::Cap;\nfn f() { let m = Cap::<sys::dev::memctl::VolatileMem>::from_raw(3); }",
+    ] {
+        let (calls, _) = derive_files("TYPED.ELF", Lang::Rust, &[("typed.rs", src)]);
+        assert!(calls.is_empty(), "{src}: {calls:?}");
+    }
+}
+
+/// A call under a typed module's prefix that libsys does not define stops
+/// the derivation instead of issuing nothing.
+#[test]
+#[should_panic(expected = "which libsys does not define")]
+fn a_typed_call_libsys_does_not_define_is_refused() {
+    let src = "fn f() { let _ = sys::ring::submit(0); }";
+    let _ = derive_files("TYPED.ELF", Lang::Rust, &[("typed.rs", src)]);
+}
+
+/// Every ELF the disk image carries has a row, and every row is an ELF the
+/// image carries. A binary added to the image without a row would run
+/// refused at exec; a row for a binary no longer shipped is a grant
+/// waiting for whatever next takes the name.
+#[test]
+fn every_image_the_disk_ships_has_a_profile_and_nothing_else_does() {
+    let shipped = shipped_images();
+    let rows: BTreeSet<String> = IMAGE_PROFILES.iter().map(|p| p.image.to_string()).collect();
+    let scanned: BTreeSet<String> = SOURCES.iter().map(|s| s.0.to_string()).collect();
+    assert_eq!(rows.len(), IMAGE_PROFILES.len(), "two rows name the same image");
+    assert_eq!(rows, shipped, "IMAGE_PROFILES vs the Makefile's image recipe");
+    assert_eq!(scanned, shipped, "this suite's SOURCES vs the Makefile's image recipe");
+}
+
+/// A third-party image's row (BusyBox, never in the base
+/// image, its source not in this tree) lists only native numbers the
+/// Linux personality's table can reach, names no base image, and is a
+/// Linux row's: no number outside what translation reaches can be in it.
+///
+/// **Canary.** Add `SYS_SPAWN_EX` to `BUSYBOX.ELF`'s row: red.
+#[test]
+fn a_third_party_row_lists_only_what_the_personality_reaches() {
+    let mut reach: BTreeSet<u16> = azos_linux_abi::TABLE.iter().flat_map(|e| e.native.iter().copied()).collect();
+    // ... and the native calls the ring-3 runtime makes for itself.
+    reach.extend(azos_linux_rt::RUNTIME_NATIVE.iter().copied());
+    let base: BTreeSet<&str> = IMAGE_PROFILES.iter().map(|p| p.image).collect();
+    assert!(!THIRDPARTY_PROFILES.is_empty());
+    for p in THIRDPARTY_PROFILES {
+        assert!(!base.contains(p.image), "{} is both a base and a third-party image", p.image);
+        assert!(!p.audit, "{}: a third-party row is never in audit mode", p.image);
+        for n in p.syscalls {
+            assert!(reach.contains(n), "{}: native {} is not reachable through the personality", p.image, n);
+        }
+    }
+}
+
+/// A third-party image on the native ABI (relibc) gets no more than a
+/// package image: its calls and ops are within `package_profile`'s, so no
+/// spawn, signal, scheduling or `SYS_FOREIGN_*` call, and it serves no
+/// kernel-hosted interface.
+///
+/// **Canary.** Add `SYS_FOREIGN_FORK` to `HELLOC.ELF`'s row: red.
+#[test]
+fn native_rows_within_package_bounds() {
+    use azos_abi::invoke::{op_class, op_kind};
+    use azos_abi::syscall_nr as nr;
+    let pkg = package_profile("PKG.ELF", NO_IFACES);
+    let pkg_filter = image_filter(&pkg);
+    let mut names: BTreeSet<&str> = IMAGE_PROFILES.iter().chain(THIRDPARTY_PROFILES).map(|p| p.image).collect();
+    assert!(!THIRDPARTY_NATIVE_PROFILES.is_empty());
+    for p in THIRDPARTY_NATIVE_PROFILES {
+        assert!(names.insert(p.image), "{} has another row", p.image);
+        assert!(!p.audit, "{}: a third-party row is never in audit mode", p.image);
+        assert!(p.ifaces.is_empty(), "{}: lists a kernel-hosted interface", p.image);
+        for n in [nr::SYS_FOREIGN_ENTRY, nr::SYS_FOREIGN_RESUME, nr::SYS_FOREIGN_FORK] {
+            assert!(!p.syscalls.contains(&(n as u16)), "{}: lists personality call {n}", p.image);
+        }
+        for &n in p.syscalls {
+            assert!(pkg.syscalls.contains(&n), "{}: {n} is not in a package row", p.image);
+        }
+        for &o in p.ops {
+            assert!(pkg_filter.op_listed(op_kind(o), op_class(o)), "{}: op {o:#06x} is not in a package row", p.image);
+        }
+    }
+}
+
+/// `HELLOC.ELF` (`userspace/tests/relibc/hello.c`) lists exactly what
+/// relibc's startup, heap, console stdio and exit reach, on every ISA.
+///
+/// **Canary.** Add `SYS_MO_UNMAP` to `HELLOC.ELF`'s row: red.
+#[test]
+fn helloc_row_is_exact() {
+    use azos_abi::syscall_nr as nr;
+    let p = profile_named(b"HELLOC.ELF").expect("HELLOC.ELF row");
+    let got: BTreeSet<u16> = p.syscalls.iter().copied().collect();
+    let want: BTreeSet<u16> = [
+        nr::SYS_EXIT, nr::SYS_INVOKE, nr::SYS_CAP_INFO, nr::SYS_MO_MAP, nr::SYS_GETPID,
+        nr::SYS_FUTEX_WAKE,
+        nr::SYS_THREAD_CREATE, nr::SYS_FUTEX_WAIT,
+    ].into_iter().map(|n| n as u16).collect();
+    assert_eq!(got, want, "HELLOC.ELF's calls");
+    assert_eq!(p.syscalls.len(), want.len(), "HELLOC.ELF lists a call twice");
+    assert_eq!(p.ops, &[azos_abi::invoke::LOG_CONSOLE_WRITE][..], "HELLOC.ELF's ops");
+    assert!(locked_compatible(p) && !profile_can_fork(p), "HELLOC.ELF cannot fork");
+}
+
+/// Resolve a `#[path = "..."]` attribute immediately preceding the
+/// `mod` keyword at `mod_kw_at` in `code` (comments stripped, string
+/// contents KEPT — `lex(src, true)`, so the attribute's literal is
+/// readable). Returns `None` when the declaration uses default
+/// resolution (no attribute, or something else sits before it).
+///
+/// Bounded and textual on purpose, like every other check in this
+/// file: it looks at the exact bytes immediately before `mod`
+/// (skipping whitespace and an optional `pub`), not a general
+/// attribute parser.
+fn path_attr_before(code: &str, mod_kw_at: usize) -> Option<String> {
+    let before = code[..mod_kw_at].trim_end();
+    let before = before.strip_suffix("pub").map(str::trim_end).unwrap_or(before);
+    let before = before.trim_end();
+    if !before.ends_with(']') {
+        return None;
+    }
+    let start = before.rfind("#[path")?;
+    let attr = &before[start..];
+    let after_eq = &attr[attr.find('=')? + 1..];
+    let after_q1 = &after_eq[after_eq.find('"')? + 1..];
+    let end = after_q1.find('"')?;
+    Some(after_q1[..end].to_string())
+}
+
+/// Repo root. `CARGO_MANIFEST_DIR` (a compile-time literal) is this
+/// crate's own root, `tests/host/seccomp-tests` — two levels up, not
+/// three: the `src!` macro's `"../../../"` is relative to
+/// `tests/host/seccomp-tests/src/`, one directory deeper than
+/// `CARGO_MANIFEST_DIR`.
+fn repo_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
+}
+
+/// Collapse `.`/`..` components without touching the filesystem (the
+/// path may not exist yet at the point this runs — it is what we are
+/// about to check).
+fn normalize(p: std::path::PathBuf) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Recursively discover every file `entry_rel` (repo-root-relative)
+/// pulls in via `mod X;` / `#[path = "P"] mod X;`, resolving
+/// default-form declarations against the sibling file `X.rs` (this
+/// tree never uses the `X/mod.rs` form) and `#[path]` ones against
+/// `P` relative to the declaring file's own directory — exactly
+/// `rustc`'s own module resolution. Returns repo-root-relative,
+/// normalized paths, entry included; inline `mod x { .. }` blocks are
+/// not files and are not followed (nothing to discover — their
+/// content is already in the file that declares them).
+///
+/// Real filesystem reads (`std::fs::read_to_string`), deliberately
+/// not `include_str!`: `include_str!` needs a path this function
+/// only learns while running, so it cannot follow a `mod` tree it
+/// has not been told about in advance — which was exactly the gap:
+/// `every_module_a_binary_declares_is_scanned` used to check only
+/// `mod` declarations WITHIN files `SOURCES` already hardcoded, one
+/// level, never asking whether a newly added file — `COMPCLI.ELF`
+/// gaining a `#[path] mod` — was in `SOURCES` at all.
+fn discover_module_tree(entry_rel: &str) -> BTreeSet<String> {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![entry_rel.to_string()];
+    while let Some(rel) = stack.pop() {
+        if visited.contains(&rel) {
+            continue;
+        }
+        let abs = repo_root().join(&rel);
+        let src = match std::fs::read_to_string(&abs) {
+            Ok(s) => s,
+            Err(e) => panic!("{rel}: could not read {}: {e}", abs.display()),
+        };
+        visited.insert(rel.clone());
+        let dir = std::path::Path::new(&rel)
+            .parent()
+            .unwrap_or(std::path::Path::new(""))
+            .to_path_buf();
+        let code = lex(&src, true);
+        let ids = idents(&code);
+        for w in ids.windows(2) {
+            let ((at, kw), (nat, name)) = (w[0], w[1]);
+            if kw != "mod" || next_non_ws(&code, nat + name.len()) != Some(b';') {
+                continue;
+            }
+            let child = match path_attr_before(&code, at) {
+                Some(p) => normalize(dir.join(p)),
+                None => normalize(dir.join(format!("{name}.rs"))),
+            };
+            let child_rel = child.to_string_lossy().into_owned();
+            if !visited.contains(&child_rel) {
+                stack.push(child_rel);
+            }
+        }
+    }
+    visited
+}
+
+/// A module a binary's `mod` tree pulls in — at any depth, `#[path]`
+/// included — and this suite does not account for would hide its
+/// calls from every other test here. Ground truth is a real,
+/// recursive filesystem walk from the entry point (see
+/// `discover_module_tree`), not a hardcoded per-image file list: a
+/// list drifts the moment a binary gains a new module and nobody
+/// remembers to add it here too, which is how a
+/// `#[path]` module of `COMPCLI.ELF` once went unnoticed.
+#[test]
+fn every_module_a_binary_declares_is_scanned() {
+    for &(image, lang, files) in SOURCES {
+        if lang != Lang::Rust && lang != Lang::RustStd {
+            continue;
+        }
+        let entry = files[0].0;
+        let scanned: BTreeSet<&str> = files
+            .iter()
+            .map(|(p, _)| p.rsplit('/').next().unwrap().trim_end_matches(".rs"))
+            .collect();
+        for discovered in discover_module_tree(entry) {
+            let base = discovered.rsplit('/').next().unwrap().trim_end_matches(".rs");
+            let excluded = MODULES_NOT_IN_THE_IMAGE.iter().any(|e| e.0 == image && e.1 == base);
+            assert!(
+                excluded || scanned.contains(base),
+                "{image}: `{discovered}` is reachable from its entry point's `mod` tree but \
+                 is not in SOURCES (and not in MODULES_NOT_IN_THE_IMAGE) — add it, or the \
+                 calls inside it are invisible to every other test in this file"
+            );
+        }
+    }
+}
+
+/// **A libsys function named without a call is followed.** Handed to a
+/// helper as `sys::yield_now`, it is issued wherever the helper calls it
+/// (the compositor's lock waits so); skipping it would drop that call from
+/// the derived set and the image's row.
+///
+/// **Canary.** Skip a qualified name that is not followed by `(` in
+/// `derive_files` again: red.
+#[test]
+fn a_libsys_fn_handed_over_by_name_is_followed() {
+    let src = "fn f() { LOCK.with(sys::yield_now, || ()); let _ = sys::cstr!(\"x\"); }";
+    let (nrs, _) = derive_files("T", Lang::Rust, &[("t.rs", src)]);
+    let n = numbers();
+    assert!(nrs.contains(&n["SYS_YIELD"]), "{nrs:?}");
+}
+
+/// **Complete.** Each row allows every call its binary issues.
+#[test]
+fn every_image_profile_allows_every_call_its_binary_issues() {
+    for p in IMAGE_PROFILES {
+        let f = image_filter(p);
+        for n in expected(p.image) {
+            assert!(
+                f.is_allowed(n),
+                "{} issues syscall {n} and its profile does not allow it: the binary \
+                 would be refused at that call. Add it to its row in \
+                 crates/core/caps/src/seccomp.rs.",
+                p.image,
+            );
+        }
+    }
+}
+
+/// **The x86_64 runtime's own thread calls are listed.** Its
+/// `arch_prctl(ARCH_SET_FS)` successor thread is a `SYS_THREAD_CREATE`
+/// then a `SYS_SLEEP_UNTIL` loop, whatever the program calls: a row
+/// derived from the program's Linux calls plus `RUNTIME_NATIVE` must
+/// carry both. Runs where the host is x86_64 (the list is per target).
+///
+/// **Canary.** Remove either from `RUNTIME_NATIVE`: red.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn the_x86_64_runtime_lists_its_thread_calls() {
+    use azos_abi::syscall_nr::{SYS_SLEEP_UNTIL, SYS_THREAD_CREATE};
+    for nr in [SYS_THREAD_CREATE, SYS_SLEEP_UNTIL] {
+        assert!(azos_linux_rt::RUNTIME_NATIVE.contains(&(nr as u16)), "{nr}");
+    }
+}
+
+/// **A program that writes only through its roles reaches what a lent
+/// role leads to.** `roles::write_all` writes the console, a file or a
+/// pipe: the derivation follows it into `roles.rs`, so an image whose
+/// only output is a role keeps the console's lookup and write and a
+/// file's write, and `wc < f` keeps the file read. A tool whose `Out` the
+/// shell lent as a file is otherwise refused its first write at boot.
+///
+/// **Canary.** Drop `"roles"` from `LIBSYS_MODULES`: the role calls are
+/// unknown and the derivation panics.
+#[test]
+fn a_role_write_reaches_the_console_and_a_file() {
+    let o = op_names();
+    let (nrs, ops) = derive_both("FLIGHT.ELF");
+    assert!(nrs.contains(&(azos_abi::syscall_nr::SYS_CAP_INFO as u16)), "the console's lookup");
+    for op in ["LOG_CONSOLE_WRITE", "NODE_WRITE"] {
+        assert!(ops.contains(&o[op]), "FLIGHT.ELF writes only through roles and misses {op}");
+    }
+    let (_, ops) = derive_both("TOOLBOX.ELF");
+    assert!(ops.contains(&o["NODE_READ"]), "a tool reading In misses NODE_READ");
+}
+
+/// **The runtime's own calls are listed.** A Linux image hosted by the
+/// ring-3 runtime issues, in the program's address space, whatever the
+/// runtime's `Native` implementation (`userspace/services/lxrt`) issues:
+/// every `SYS_INVOKE` op it names must be in `RUNTIME_OPS`, and every
+/// syscall number in `RUNTIME_NATIVE` or among those the personality's
+/// table reaches. One missing is a hosted task killed at that call
+/// (`SYS_CAP_INFO`, the console capability's lookup, was).
+///
+/// **Canary.** Remove `SYS_CAP_INFO` from `RUNTIME_NATIVE`, or
+/// `LOG_CONSOLE_WRITE` from `RUNTIME_OPS`: red.
+#[test]
+fn the_runtime_lists_what_its_image_issues() {
+    let files: &[(&str, &str)] = &[src!("userspace/services/lxrt/src/main.rs")];
+    let (nrs, ops) = derive_files("LXRT", Lang::Rust, files);
+    let mut allowed: BTreeSet<u16> = azos_linux_rt::RUNTIME_NATIVE.iter().copied().collect();
+    for e in azos_linux_abi::TABLE {
+        allowed.extend(e.native.iter().copied());
+    }
+    let n = numbers();
+    let name = |x: u16| n.iter().find(|(_, v)| **v == x).map(|(k, _)| k.clone()).unwrap_or(format!("{x}"));
+    let missing: Vec<String> = nrs.difference(&allowed).map(|&x| name(x)).collect();
+    assert!(missing.is_empty(), "the runtime issues syscalls RUNTIME_NATIVE and the table do not list: {missing:?}");
+    let listed: BTreeSet<u16> = azos_linux_rt::RUNTIME_OPS.iter().copied().collect();
+    let o = op_names();
+    let missing: Vec<String> = ops
+        .difference(&listed)
+        .map(|&x| o.iter().find(|(_, v)| **v == x).map(|(k, _)| k.to_string()).unwrap_or(format!("{x:#x}")))
+        .collect();
+    assert!(missing.is_empty(), "the runtime issues ops RUNTIME_OPS does not list: {missing:?}");
+}
+
+/// **Ops, complete and exact.** Each row lists, for `SYS_INVOKE`, exactly
+/// the (kind, class) pairs the ops its binary's wrappers use belong to: an
+/// op class nothing needs is authority a compromised binary gets for free,
+/// and one it needs and lacks kills it at that call.
+///
+/// **Canary.** Add `LOG_CONSOLE_WAIT` to `TOOLBOX.ELF`'s `ops`: red, naming
+/// the row.
+#[test]
+fn each_image_profile_lists_exactly_the_op_classes_its_binary_uses() {
+    let mut bad = Vec::new();
+    for p in IMAGE_PROFILES {
+        let audited: BTreeSet<(u8, u8)> = AUDITED_OPS
+            .iter()
+            .filter(|a| a.0 == p.image)
+            .map(|a| (azos_abi::invoke::op_kind(a.1), azos_abi::invoke::op_class(a.1)))
+            .collect();
+        let want: BTreeSet<(u8, u8)> = derive_ops(p.image).difference(&audited).copied().collect();
+        let f = image_filter(p);
+        let mut got = BTreeSet::new();
+        for k in 0..azos_abi::invoke::OP_KINDS as u8 {
+            for c in 0..azos_abi::invoke::CLASSES {
+                if f.op_listed(k, c) {
+                    got.insert((k, c));
+                }
+            }
+        }
+        if got != want {
+            bad.push(format!(
+                "{}: the ops its profile lists and the ops its source uses differ \
+                 (profile {got:?}, derived {want:?})",
+                p.image,
+            ));
+        }
+        // The number the ops travel on is listed exactly when any op is used.
+        // A Linux image has no native op of its own: the personality performs
+        // the console's, and its translation table lists the number.
+        let linux = sources_of(p.image).0 == Lang::LinuxC;
+        if !linux && f.is_allowed(azos_abi::syscall_nr::SYS_INVOKE as u16) != !want.is_empty() {
+            bad.push(format!("{}: SYS_INVOKE is listed iff the binary invokes an op", p.image));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// **Exact.** Each row allows nothing its binary does not issue.
+#[test]
+fn no_image_profile_allows_a_call_its_binary_does_not_issue() {
+    for p in IMAGE_PROFILES {
+        let want = expected(p.image);
+        let f = image_filter(p);
+        let got: BTreeSet<u16> = f.allowed[..f.count as usize].iter().copied().collect();
+        assert_eq!(
+            got, want,
+            "{}: the profile and what the source issues differ (left: profile, \
+             right: derived). A grant nothing needs is authority a compromised \
+             binary gets for free.",
+            p.image,
+        );
+    }
+}
+
+/// **Refused, or recorded; never silently allowed.** Every number outside a
+/// row is refused by a row in enforcing mode, and let through and recorded
+/// by a row in audit mode. That includes the never-issued calls and the
+/// probes, which the source names. Every number inside is allowed.
+#[test]
+fn a_call_outside_an_image_profile_is_refused_or_recorded() {
+    let mut outside_checked = 0usize;
+    for p in IMAGE_PROFILES {
+        let want = expected(p.image);
+        let f = image_filter(p);
+        assert!(f.enabled, "{}: an image profile must have the filter ON", p.image);
+        let outside = if p.audit { FilterVerdict::Audit } else { FilterVerdict::Deny };
+        for n in (0..1000u16).chain([u16::MAX]) {
+            if want.contains(&n) {
+                assert_eq!(f.verdict(n), FilterVerdict::Allow, "{} syscall {n}, in its profile", p.image);
+            } else {
+                assert_eq!(f.verdict(n), outside, "{} syscall {n}, outside its profile", p.image);
+                outside_checked += 1;
+            }
+        }
+    }
+    assert!(outside_checked > 10_000, "only {outside_checked} outside calls checked");
+}
+
+/// Audit mode is for the two binaries that probe the kernel with calls it
+/// must refuse on its own, and nothing else: every other shipped binary is
+/// refused outside its row.
+#[test]
+fn only_the_two_probing_test_binaries_run_in_audit_mode() {
+    let audit: BTreeSet<&str> = IMAGE_PROFILES.iter().filter(|p| p.audit).map(|p| p.image).collect();
+    assert_eq!(audit, BTreeSet::from(["ABITEST.ELF", "CAPTEST.ELF"]));
+}
+
+/// The rows that differ from their derivation say why, and each claim is a
+/// real one: the call is named in the source and is outside the row. The
+/// refusal probes are refused by the FILTER, whatever the row's mode: uhello
+/// checks `getpid() == E_PERM_DISPATCH`, which a call let through would
+/// answer with a positive tid.
+#[test]
+fn every_departure_from_the_derivation_is_named_in_source_and_outside_the_row() {
+    let nrs = numbers();
+    for &(image, name, why) in NEVER_ISSUED.iter().chain(REFUSAL_PROBES) {
+        let n = nrs[name];
+        assert!(derive(image).contains(&n), "{image}: {name} is listed ({why}) but not in its source");
+        assert!(!image_filter(row(image)).is_allowed(n), "{image} lists {name}, listed as {why}");
+    }
+    for &(image, name, why) in REFUSAL_PROBES {
+        assert_eq!(image_filter(row(image)).verdict(nrs[name]), FilterVerdict::Deny, "{image}: {name} ({why})");
+    }
+}
+
+/// The audited probes: issued raw by their binary, outside its row, let
+/// through to the dispatcher and recorded. Only numbers that name no syscall
+/// ride that way: if 116 or 999 is ever assigned, the probe would reach that
+/// call's arm instead of a refusal.
+#[test]
+fn the_audit_rows_let_their_raw_probes_through_and_record_them() {
+    let nrs = numbers();
+    for &(image, probe, why) in AUDITED_PROBES {
+        let p = row(image);
+        assert!(p.audit, "{image} carries an audited probe ({why}) and is not in audit mode");
+        assert!(derive(image).contains(&probe), "{image}: {probe} ({why}) is not in its source");
+        assert!(!p.syscalls.contains(&probe), "{image} lists {probe}: it would go through unrecorded");
+        assert_eq!(image_filter(p).verdict(probe), FilterVerdict::Audit, "{image}: {probe}");
+        let names: Vec<&String> = nrs.iter().filter(|(_, v)| **v == probe).map(|(k, _)| k).collect();
+        assert!(names.is_empty(), "{image}: probe {probe} is now {names:?}");
+    }
+    let with_probes: BTreeSet<&str> = AUDITED_PROBES.iter().map(|a| a.0).collect();
+    assert_eq!(with_probes, BTreeSet::from(["ABITEST.ELF", "CAPTEST.ELF"]));
+}
+
+/// The live calls an audit row probes: issued by the binary,
+/// outside its row, let through and recorded, and each a real syscall.
+#[test]
+fn the_audit_rows_probe_live_calls_outside_their_row() {
+    let nrs = numbers();
+    for &(image, n, why) in AUDITED_LIVE_CALLS {
+        let p = row(image);
+        assert!(p.audit, "{image} probes {n} ({why}) and is not in audit mode");
+        assert!(derive(image).contains(&n), "{image}: {n} ({why}) is not in its source");
+        assert!(!p.syscalls.contains(&n), "{image} lists {n}: it would go through unrecorded");
+        assert_eq!(image_filter(p).verdict(n), FilterVerdict::Audit, "{image}: {n}");
+        assert!(nrs.values().any(|v| *v == n), "{image}: {n} ({why}) names no syscall");
+    }
+}

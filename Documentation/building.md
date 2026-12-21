@@ -57,9 +57,14 @@ installed or already OK. The vendored crates are in the tree and need no network
 | `make fetch-check` | Read-only. For each tree: the pin, the checkout state, the newest stable upstream tag (`git ls-remote --tags`; `OFFLINE=1` skips it), the CVEs of `known_cves.tsv` and whether an update exists; the RustSec result for the lockfiles; every inventory item with its state, where it is used, its pinned version, source and checksum. |
 | `make fetch-update NAME=<tree> [VERSION=<tag>]` | Moves one pin: the `tag` in `.gitmodules`, the gitlink, `third_party/MANIFEST.json`; fetches the tree (which verifies the tag peels to the gitlink); prints what changed and what to rebuild and test. It does not commit. `relibc` is a commit pin: `VERSION` is a full commit id, default the upstream `HEAD`. |
 
-A vendored crate is not moved by `fetch-update`: `userspace/lib/tls-probe/vendor.py` has no
-per-crate bump (`regen` rebuilds the tree to the lockfiles), so crates move with `Cargo.lock`
-and a `regen`. `fetch-check` reports their advisories offline through `tools/lint/advisories.sh`.
+A vendored crate is not moved by `fetch-update`. `python3 tools/build/vendor.py bump CRATE VERSION
+FILE.crate [--from OLD]` replaces one package under `third_party/vendor` offline. It records
+the new version and the archive's SHA-256 in `VENDOR_PIN` and in each tracked consumer
+`Cargo.lock` outside the vendor directory that pins the old version. It refuses an unknown or pruned
+crate, a malformed or older version, a `.crate` of another name or version or with a member outside
+its directory, and a lockfile with another checksum. `userspace/lib/tls-probe/vendor.py check` then
+judges the tree; `regen` moves all of it. `fetch-check` reports advisories offline through
+`tools/lint/advisories.sh`.
 
 The inventory is data in `tools/build/fetch.py`. `python3 tools/build/fetch.py self-test`
 (part of the N0 lint tier) checks the config-to-trees mapping, the pin rewrite on a temporary copy,
@@ -91,6 +96,18 @@ to every command. To run a bare `cargo` command, export `AZOS_OUT` and point
 the checkout. `make clean` removes `$AZOS_OUT`; `make prune` deletes stale build variants.
 `AZOS_SCCACHE=1` puts `sccache` (when it is on PATH) in front of rustc for `make` and the gate scripts (`tools/lib/rustc_cache.sh`, cache under `$HOME/azos-out/sccache`); it only reuses a unit built at the same source and target paths.
 
+The validation type-checks (`make check CHECK_PROFILE=validate`, `make check-compile`,
+`make check0 COMPILE_ONLY=1`) use one cargo target directory that every checkout shares,
+`$HOME/azos-out/shared-target/check-<isa>-<preset>` (`python3 tools/lib/out_dir.py
+--shared-target` prints its root), so build-std and the crates.io dependencies are built once.
+The units of each checkout's own crates carry `--cfg azos_wt=<id>`, so no two checkouts share
+one (cargo decides freshness by comparing mtimes). `AZOS_SHARED_TARGET=<dir>` moves it;
+`AZOS_SHARED_TARGET=0` turns it off. The tag changes the code, so only the validate profile
+uses it: release builds, images, ring-3 ELFs and the release-profile `make check` keep their
+target directories under `$AZOS_OUT`. Two cargo runs on the same cell wait for its file lock.
+`make prune` (`tools/build/prune_build.py`) also trims the shared directory: it drops old
+variants and never another checkout's crates.
+
 Keys: a development build embeds the test signing key (the pair is generated in
 the `keys` directory beside `tools/sign/gen_test_key.py` and is not committed; the `dev-key` feature). A release build refuses
 that key and needs `TOPOLOGY_PUBKEY_PATH` to name the fleet public key.
@@ -102,8 +119,9 @@ Source: `Makefile`, `mk/vars.mk` ("The configured system"), `mk/kernel.mk`, `mk/
 
 `make defconfig`, `make config` (or `make defconfig-<name>`) selects; `make build` builds exactly that;
 `make qemu` boots exactly that. The ISA is the configuration's (`CONFIG_ARCH_*`, the
-ARCH choice in `config/arch/Kconfig.isa`); no target names one. `make build` builds
-the SDK, the kernel, the ring-3 images the `.config` enables and the system volume that
+ARCH choice in `config/arch/Kconfig.isa`). `make build` builds the native Rust
+standard library for the selected ISA's SDK, the kernel, the ring-3 images
+the `.config` enables and the system volume that
 carries exactly those, then prints where they are. An image is enabled by its Kconfig
 symbol `USERSPACE_<NAME>` (generated from the program metadata under `userspace/` by
 `tools/build/gen_userspace_kconfig.py`): the console program, the images the topology starts and what
@@ -134,11 +152,11 @@ the ELF's addresses match the running image only after `azos-slide 0x<base>`, th
 `[KASLR] image slid to 0x<base>` line. A panic's backtrace (Kconfig `PROFILER`) becomes function, file and line with
 `python3 tools/dev/symbolize_bt.py <kernel ELF> <console log>`. `make qemu-gdb` is the same target;
 the `az-*` commands the script loads (task table, capabilities, kernel log) are in [debugging.md](debugging.md).
-A target of one ISA refuses when the
-configuration selects another. The internal per-ISA kernel targets (`riscv64`,
-`aarch64`, `x86_64`) are what `make build` and the gate call.
+Use `make build` for all three ISAs. The gate's kernel-only `x86_64` alias
+is available for one release. If `CONFIG_BUSYBOX=y`, the configured build
+also builds BusyBox for the selected ISA and adds it to the system volume.
 
-Each kernel target expands its configuration with `olddefconfig` into a file under
+The build expands its configuration with `olddefconfig` into a file under
 `$AZOS_OUT/build/`, builds with the target and `--features` that `tools/build/kconfig_to_cargo.py`
 prints, and embeds the table of image hashes the seccomp profiles are bound to. Variables:
 
@@ -174,6 +192,8 @@ Other targets:
 | `make lx-kbuild`, `lx-compare` | Linux modules built by Linux's Kbuild in a container; instruction counts against Linux on the same QEMU |
 | `make ota-send`, `tftp-serve`, `boot-scr` | Send firmware over TCP; serve it over TFTP; the U-Boot A/B slot-selection script |
 | `make worktree-seed FROM=<worktree>` | Seed a fresh worktree's cargo caches from another |
+| `make wt-prepare WT=<worktree>` | Put a fresh worktree's untracked inputs in place: `.config` from the gate's riscv64 defconfig (or `WT_DEFCONFIG=<name>`), the userspace Kconfig (`tools/build/gen_userspace_kconfig.py`) and the test key pair (`tools/sign/gen_test_key.py`); what is already there is kept |
+| `make lint-touched` | Only the lints of `make lint` that the changed paths reach (working tree against `git merge-base main HEAD`, or `GATE_BASE`; map in `tools/lint/areas/*/lint_paths.tsv`): one line per lint and a total, non-zero exit on a red; `GATE_DRY=1` lists the selected lints and runs none; `GATE_LINT_JOBS=N` runs N lints at a time (default 1) and the total line gives the wall seconds and the sum of the lints' seconds. A changed file under `tools/`, or a `.tsv` or `.baseline`, that no lint names selects every lint; exit 2 (run the whole `make lint`) when a lint's row in `tools/lint/areas/*/lint_paths.tsv` leaves out a file its scripts read, import or run |
 
 The hypervisor kernels use the `*-hv` defconfigs and QEMU CPU options that expose the
 extension (`-cpu rv64,h=true` on riscv64, `virtualization=on` on aarch64, `-cpu max,svm=on`
@@ -235,18 +255,68 @@ The riscv64 row boots a FIT with `bootm` rather than `booti` on the flat `kernel
 ride on a flat binary. (`booti` would take it: `_start` opens with the Linux RISC-V Image header,
 checked by `tools/gate/image_header.py`, and `tools/image/boot.cmd` and `tools/dev/farm/boot.cmd` boot it that way.)
 
+## Boards: VisionFive 2 and K1
+
+Source: `mk/kernel.mk` (`vf2`, `flash-vf2`, `vf2-console`, `k1`, `flash-k1`, `k1-console`), `mk/vars.mk`,
+`mk/host.mk` (`boot-scr`), `mk/images.mk` (the board volumes), `tools/image/boot.cmd`, `tools/dev/farm/`,
+`tools/dev/dev_uart.py`, `tools/dev/tftp_serve.py`.
+
+Both boards run the riscv64 kernel under U-Boot, as the flat image `booti` starts.
+
+| Command | Writes |
+|---|---|
+| `make vf2` | `$AZOS_OUT/build/kernel-vf2.bin` and its board volume `$AZOS_OUT/build/disk-board.img`, from `config/defconfigs/robot-sbc-riscv64+vf2.config`. A release build: it needs `TOPOLOGY_PUBKEY_PATH` (the fleet's public key; the test key is refused), the fleet update key (`PROD_PUBKEY_PATH`, by default `prod_pub.bin` beside the test keys) and, to sign the volume, `TOPOLOGY_PRIVKEY_PATH`, the private half of that public key |
+| `make vf2 BUILD_TYPE=DEV` | `kernel-vf2-dev.bin` and `disk-board-dev.img`: a development image, signed with the test key pair unless the two variables name others |
+| `make k1` | `$AZOS_OUT/build/kernel-k1.bin` and `disk-board-k1.img`, from `config/defconfigs/robot-sbc-riscv64+k1.config`, with the keys of `make vf2` |
+
+The board volume is FAT32. Its signed `CONFIG.INI` and topology are bound to the device id kept in the
+sectors past the file system (`tools/sign/device_provision.py`), and `tools/image/check_board_disk.py`
+checks that the images on it are exactly those the topology declares.
+
+**Console.** `make vf2-console` (or `k1-console`) opens `VF2_SERIAL` (`K1_SERIAL`) at 115200 baud with
+`picocom`, else `minicom`. `tools/dev/dev_uart.py` reads the same line with a timestamp on every line,
+reconnects after a board reset and keeps each session in `$AZOS_OUT/build/dev_log/`; it needs `pyserial` and
+finds the first `/dev/cu.usbserial-*` unless given `--device`.
+
+**SD card.** U-Boot runs `boot.scr` from the root of the card's first FAT partition. `make boot-scr` compiles
+`tools/image/boot.cmd` into `$AZOS_OUT/build/boot.scr` (with `mkimage`). That script reads only
+`active_slot` from `BOOTMETA` (slot A when the file is missing), loads `KERN_A.BIN`, `KERN_B.BIN` or the
+recovery slot `KERN_R.BIN` from `mmc 0:1`, tries the others in turn when one does not load, and appends
+`azos.slot=a|b|r` to the kernel command line. The slots, their signature files and the boot record are in
+[update.md](update.md#slots-boot-record-and-rollback). `make flash-vf2 VF2_SD=<device>` (`make flash-k1
+K1_SD=<device>`) builds the image and, on a Linux host, mounts `<device>1`, copies the image there as
+`kernel.bin` and unmounts it; the slot script loads the image under its slot's name, `KERN_A.BIN` first.
+
+**TFTP, for development images.** `tools/dev/farm/boot.cmd` replaces the slot script on a development board:
+it takes a DHCP lease, fetches `kernel.bin` from the server the lease names and boots it, unverified, with no
+SD fallback (compile it with the `mkimage` line in its header). `python3 tools/dev/farm/farm.py net-config`
+writes a `dnsmasq` configuration that serves one board (DHCP and TFTP) from the `tftp_root` of the
+board's entry (`tools/dev/farm/boards.ini.example` lists the fields); copying a new `kernel-vf2-dev.bin`
+there as `kernel.bin` and resetting the board boots it without touching the card. `tools/dev/tftp_serve.py --dir <dir>` is a read-only TFTP server (octet
+mode, 512-byte blocks, port 69 unless `--port`) for a host without `dnsmasq`. `make vf2-ktest` and
+`make vf2-pstore` run that loop end to end with a relay in the board's supply: wiring, setup and exit codes
+are in `tools/dev/farm/README.md`.
+
 ## Host tests
 
 Source: `tests/host/`, `tools/gate/rows_for_diff.py`.
 
-Logic that does not need a kernel runs on the host. Each directory under `tests/host/` is a
-standalone crate that pulls the shipped source in by path (for example `libsys-tests`
+Logic that does not need a kernel runs on the host. The Rust suites under `tests/host/` are
+standalone crates that pull the shipped source in by path (for example `libsys-tests`
 includes `crates/core/libsys/src/pure.rs` with `#[path]`), so the code under test is the
 shipped code and not a copy. Run one suite with its own target directory:
 
 ```sh
-cd tests/host/<suite> && CARGO_TARGET_DIR=$AZOS_OUT/tgt/tests/host/<suite> cargo test --release
+make host-test SUITE=<suite> [TEST_ARGS='<test runner arguments>']
 ```
+
+`<suite>` is the name of an immediate subdirectory of `tests/host/` or its path (`tests/host/<suite>`).
+`gate-tools-tests` runs Python unittest discovery and passes `TEST_ARGS` to unittest.
+
+For Rust suites, the target runs `cargo test --release` through `tools/test/host_env.sh`, which expands the gate's
+configuration for the suites (the robot cell) into `$AZOS_OUT/build/host-tests.config` and sets
+`KCONFIG_CONFIG` and the test `TOPOLOGY_PUBKEY_PATH`; a suite run with plain `cargo test` in a fresh
+checkout does not compile. Any other command runs the same way: `tools/test/host_env.sh <command>`.
 
 `tools/gate/rows_for_diff.py --host` prints the suites that a diff reaches: a suite is selected
 when a changed path is in it, in a crate it reaches through `path =` or `workspace = true`
@@ -275,10 +345,35 @@ Tests run in order of phase and then name, not link order. The kernel does not u
 panic ends the run, and the panic handler reports the test that was running as failed. The
 same registry serves ring 3 through `#[azos::test]` ([sdk.md](sdk.md)).
 
+## Build slots
+
+Source: `tools/build/build_slot.sh`, `tools/build/build_slot.py`, `tools/dev/buildq`.
+
+A heavy build runs only while it holds one of the host's build slots, so several checkouts, agents and the landing
+pipeline never compile at the same time beyond what the cores carry:
+
+```sh
+tools/build/build_slot.sh agent <command...>    # anyone's build or test
+tools/build/build_slot.sh land <command...>     # the landing pipeline validating
+tools/build/build_slot.sh --status              # who holds the slots
+```
+
+A slot is an `flock` on `$BUILD_SLOT_DIR/slot.<n>` (default `$HOME/azos-out/build-slots`, `BUILD_SLOT_SLOTS` slots,
+2 by default): the kernel drops it when the holder dies, whatever the signal. A `land` job that finds every slot taken
+waits holding a lock on `wait-land.<pid>`; an `agent` job that sees such a lock held takes no slot until the landing
+job has run. A running job is never preempted. Inside a slot `CARGO_BUILD_JOBS` is the core count divided by the slots
+(`BUILD_SLOT_JOBS` overrides), `BUILD_SLOT_HELD` is set so that a nested call runs directly, and an agent job runs at
+`nice` 10 (`BUILD_SLOT_NICE`). A directory that cannot be written (a sandbox) runs the command with no slot, and a wait
+longer than `BUILD_SLOT_WAIT_S` (3 h) exits 75. Every grant is appended to `waits.tsv` there.
+
+`make` and the gate tiers go through the slots by themselves (`tools/dev/buildq` is the older name of the same
+scheduler; `BUILDQ=0` skips it). A bare `cargo` outside a slot is not counted. `tools/build/build_slot.sh --self-test`
+runs the scheduler's canaries.
+
 ## Check tiers
 
-Source: `mk/lints.mk`, `tools/gate/gate_tier.sh`, `tools/gate/ci_check.sh`, `tools/gate/check_fast.sh`,
-`tools/gate/gate_rows.tsv`, `tools/gate/rows_for_diff.py`, `tools/test/main_baseline.sh`.
+Source: `mk/lints.mk`, `tools/gate/gate_tier.sh`, `tools/gate/ci_check.sh`, `tools/gate/ci/ci_check.sh.in`, `tools/gate/ci/area/*.sh`, `tools/gate/ci/gate_tier.sh.in`, `tools/gate/gen_driver.py`, `tools/gate/check_fast.sh`,
+`tools/gate/rows/*.tsv`, `tools/gate/rows_for_diff.py`, `tools/test/main_baseline.sh`.
 
 | Tier | Command | What it runs |
 |---|---|---|
@@ -291,8 +386,19 @@ Source: `mk/lints.mk`, `tools/gate/gate_tier.sh`, `tools/gate/ci_check.sh`, `too
 | Host baseline | `make host-baseline [REV=<rev>] [OTHER=<rev>] [CELL=tier]` (`tools/test/main_baseline.sh`) | Every host suite, with default features and with each feature set the full gate runs whole, in a scratch worktree of `REV` (default `main`): the status of each test in `results.tsv` and the tests that failed or did not build, by owning area, in `reds.txt`; an existing `results.tsv` is reused. `OTHER` lists those that are new or gone against `REV` and fails on a new one; `CELL=tier` builds with the configuration of `tools/gate/gate_tier.sh` |
 | Presets | `make check-presets` | Every preset expands on every ISA ([config.md](config.md)) |
 | Topology rules | `make check-neverallow` | No preset's, defconfig's or the MCU kernel's topology breaks a `neverallow` rule |
+| Kconfig cost lines | `make check-kconfig-cost` | A help `Cost` figure is a computed one (`tools/lint/kconfig_cost.tsv`), or its symbol is listed in `tools/lint/kconfig_cost_known.tsv`; every measured symbol has exactly one computed paragraph |
 
-`tools/gate/gate_rows.tsv` lists every gate row with its tier (`n1` rows may run in the change
+Regenerate the Kconfig cost table with `python3 tools/lint/kconfig_cost.py table RESULT.json ...`,
+passing the large-step sweep results (`tools/bench/limits_cost.py sweep --arch <isa> --steps large`)
+of the architectures to measure. The tables also record each sweep's base configuration (`#base`
+lines: its name and a content hash); an architecture with no sweep carries an `#excluded` line, and
+the lint requires one of the two for every target `limits_cost.py` can build.
+`python3 tools/lint/kconfig_cost.py helps` rewrites the computed help paragraphs from the table. The
+lint checks the per-unit figures against the recorded RAM symbol deltas. Run
+`python3 tools/lint/kconfig_cost.py unmeasured` for the reason each remaining symbol and architecture
+pair lacks a figure.
+
+Each `tools/gate/rows/<area>.tsv` lists its keyed rows with its tier (`n1` rows may run in the change
 check; `n2` rows run only in the full gate) and the path globs that select it. A row's globs
 must cover what it demonstrably reads (`tools/gate/gate_rows.py` `required_deps`): its host suite
 and that suite's crate closure, the scripts and fixtures its call and functions name, the
@@ -301,6 +407,36 @@ and the files that print the markers it waits for. `python3 tools/gate/gate_rows
 names each row and source a manifest line misses, `--check` runs it with the other manifest
 checks, and `--write` adds the missing globs and keeps every existing one; a source edit that
 moves a marker or a hook turns the check red until `--write` runs.
+
+`tools/gate/ci_check.sh` is generated by `python3 tools/gate/gen_driver.py --write` from the
+engine template `tools/gate/ci/ci_check.sh.in`, the sections of `tools/gate/rows/<area>.sh` and the helper
+functions of `tools/gate/ci/area/<piece>.sh` (an area's helpers sit in its piece, the gate's in `gate-*.sh`;
+`tools/gate/ci_split.py --check` holds the layout of `tools/gate/ci/SPLIT.md`);
+`gen_driver.py --check` (a lint of N0) refuses a hand edit. Add a row to the section in
+`tools/gate/rows/<area>.sh` that runs with the required kernel image and shell variables, and put
+`# gate-slot: <slot> [<seq>]` directly above the section: the slot is a `#@slot <slot>` line of the
+template, where the engine has the kernel and the environment the row needs; the calls of a slot run
+by `<seq>`, then area, then name. The generated file sources the area files in name order and calls
+each section at its slot, so two areas never edit the same file. A row that needs a different engine
+state gets a new `#@slot` in the template. `tools/gate/gate_tier.sh` is generated the same way from
+`tools/gate/ci/gate_tier.sh.in` and the lint blocks of `tools/lint/areas/<area>/gate_lints.sh`: a block is the
+`lint "<label>"` step with the comment above it, opened by `# gate-slot: <slot> [<seq>]`, and the label needs its
+row in `tools/lint/areas/<area>/lint_paths.tsv`. Run `make regen` (the generator and the generated documents), then
+`python3 tools/gate/gate_rows.py --write` to update the area manifests and
+`--check-areas` to verify placement against `MAINTAINERS.d/`. For a cross-area
+row the host suite takes priority, followed by its row script and then the first
+owned manifest path shared by all iterations of the call.
+
+A new row goes to its own drop-in files, so that it never edits a file other changes also append to:
+`tools/gate/rows/<area>.d/<name>.sh` holds the section (same form, `# gate-slot:` line included) and
+`tools/gate/rows/<area>.d/<name>.tsv` holds its manifest lines; `<name>` is lower case letters, digits,
+`_` or `-`, and the pair is created together. The generator sources the drop-ins beside the
+area file and calls their sections at their slots; the manifest reads both. The area is the one
+the row's host suite or scripts belong to (the same rule as for `<area>.sh`, checked by `--check`), and
+`MAINTAINERS.d/` gives `rows/<area>.d/` to that area. A section name or a manifest key that appears
+twice, and a row key defined in two files (area files and drop-ins alike), are refused by
+`gen_driver.py --check` and `gate_rows.py --check`. `gate_rows.py --write` keeps a drop-in's rows in
+its own table.
 
 `tools/gate/rows_for_diff.py --rows` maps a diff to rows: the per-ISA smoke boots first, then the
 rows whose globs name a changed file itself or whose gate code changed (the row with the
@@ -322,6 +458,16 @@ machine that enters at EL2 (`virtualization=on`), a machine other than `virt`, a
 the 64 KiB granule, the ID-register probe). `tools/lint/qemu_accel_lint.py` (n0) fails a gate script that
 names `qemu-system-aarch64` itself or an untagged feature row.
 
+The x86_64 launcher, `tools/gate/qemu_x86.py`, selects KVM when QEMU can initialize a KVM guest on Linux x86_64.
+Otherwise it selects TCG. `ACCEL=tcg` forces TCG. For KVM-eligible rows, `ACCEL=kvm` requires a successful probe.
+A row selects TCG with `-icount`, `--tcg`, a CPU model other than `max` or `host`, or feature properties on `max`.
+The `host` CPU model requires KVM. The gate's x86_64 rows, which need CPU features such as SVM or specific CPUID bits, carry `--tcg`; only the KASLR
+boot row may use KVM. One `ACCEL` covers a mixed-ISA gate: `hvf` and `kvm` apply to their own ISA and read as `auto`
+for the other. The gate counts each launcher-selected accelerator once per row verdict,
+including failed rows. Rows that bypass both launchers contribute no tags. The accelerator lint checks the
+x86_64 table, the `--tcg` tag of every x86_64 start outside the KVM-eligible scripts, and direct QEMU calls in the
+gate scripts, nested directories included.
+
 A QEMU row that reached its marker also fails when its console printed a warning (`tools/gate/console_judge.py`):
 a console program that gave up, a component or program that did not run or is not on the volume, lockdep, a
 `WARN`/`WARNING` line, a recovery fallback, a ktest bail-out. Every row gets this through `ok()`, so no row calls it:
@@ -342,6 +488,13 @@ per-task kernel stacks (`MAX_TASKS` x `KERNEL_STACK_SIZE_KB`) alone do not fit i
 aarch64 image that requires the hypervisor extension (`HV_REQUIRE`, the static-partition postures) is started by
 `make qemu` at EL2.
 
+### Cargo ELF prerequisites
+
+After changing a ring-3 crate's dependency graph, regenerate the Make include
+with `CARGO_NET_OFFLINE=true python3 tools/build/gen_elf_deps.py`. Commit the
+generated include with the manifest change. The gate checks it with
+`python3 tools/build/gen_elf_deps.py --check`.
+
 ### Lints
 
 N0 runs each lint after its own self-test, so a lint that went blind fails.
@@ -354,19 +507,25 @@ N0 runs each lint after its own self-test, so a lint that went blind fails.
 | Trap layer | `python3 tools/lint/trap_lint.py` | the trap layer is written once: no dispatch logic in `entry/<isa>/`, a case for every system-call number |
 | Crypto source | `python3 tools/lint/crypto_source_lint.py` | no crate outside `crates/core/crypto` declares, names or `#[path]`-includes a RustCrypto or dalek crate; the sites left are ratcheted in `tools/lint/crypto_source_lint.baseline` |
 | Dep direction | `python3 tools/lint/dep_direction_lint.py` | a crate depends on its own layer or a lower one (ranks in `tools/lint/layers.tsv`); the upward edges left are ratcheted in `tools/lint/dep_direction.baseline` |
-| Maintainers | `python3 tools/lint/maintainers_lint.py` | every tracked file has exactly one owning subsystem in `MAINTAINERS.tsv`; the most specific glob decides, a tie or no match fails |
-| Hooks | `python3 tools/lint/hooks_lint.py` | every runtime hook (`set_*hook`, `set_*sink`, `install_*hooks`, a `ro_hook!` static) is in `tools/lint/hooks.tsv` with its installer files and what it becomes |
+| Service map | `python3 tools/lint/service_map_lint.py` | the kernel's crates are placed in the 9 service groups (`tools/lint/areas/core-abi/services.tsv`); edges from one group to another group's crate are counted per pair and ratcheted in `tools/lint/service_map.baseline`; a kernel file that wires several groups by nature (boot, entry, driver glue) is a `root` row with its reason and is not counted |
+| Service hot lanes | `python3 tools/lint/service_hot_lint.py` | `dyn` and function-pointer calls reachable by name from the trap, syscall, fault and IRQ lanes, ratcheted in `tools/lint/service_hot.baseline` |
+| Maintainers | `python3 tools/lint/maintainers_lint.py` | every tracked file has exactly one owning subsystem in `MAINTAINERS.d/<area>.tsv`; the most specific glob decides, a tie or no match fails |
+| Hooks | `python3 tools/lint/hooks_lint.py` | every runtime hook (`set_*hook`, `set_*sink`, `install_*hooks`, a `ro_hook!` static) is in `tools/lint/areas/*/hooks.tsv` with its installer files and what it becomes |
 | Arch layout | `python3 tools/lint/arch_layout_lint.py` | the three ISAs share one file layout; ISA-only code is under `ext/` |
 | Kconfig | `python3 tools/lint/kconfig_lint.py` | Kconfig is the only source of the feature set ([config.md](config.md)) |
-| Unsafe budget | `make unsafe-budget` (`python3 tools/lint/unsafe_budget.py`) | a crate carries no more `unsafe` than `tools/lint/unsafe_budget.tsv` says, keeps its `#![forbid(unsafe_code)]`, and a kernel crate's share of code lines in files with `unsafe` (and the kernel's total) does not rise; `--report` prints the shares |
+| Unsafe budget | `make unsafe-budget` (`python3 tools/lint/unsafe_budget.py`) | a crate carries no more `unsafe` than `tools/lint/areas/*/unsafe_budget.tsv` says, keeps its `#![forbid(unsafe_code)]`, and a kernel crate's share of code lines in files with `unsafe` (and the kernel's total) does not rise; `--report` prints the shares |
 | Size budget | `make size-check` | the riscv64 QEMU defconfig kernel's `.text`/`.rodata`/`.data`/`.bss` stay within 0.25% of `tools/lint/size_budget.tsv`; `make size-update REASON=".."` moves it in the commit that changes the image; `python3 tools/lint/size_budget.py --memory [LABEL=ELF[,CONFIG]]` prints an ELF's static memory (sections, per crate, large buffers, board fit) |
 | Presets | `python3 tools/lint/check_presets.py` | every preset expands on every ISA |
 | Domain matrix | `python3 tools/build/gen_domain_matrix.py --check` | `Documentation/domain-matrix.md` is what the Kconfig tree yields for each domain (the canary moves an option to another domain) |
 | Feature matrix | `python3 tools/build/gen_feature_matrix.py --check` | `Documentation/os-feature-matrix.md` is what the Kconfig tree and the defconfigs yield |
 | Make help | `bash tools/lint/check_make_help.sh` | `make help` names no target the Makefile lacks |
 | Documentation | `python3 tools/lint/doc_lint.py` | every path and relative link in the public docs exists; `Documentation/README.md` links every file |
+| Public text | `python3 tools/lint/public_docs_lint.py` | every `*.md`, Kconfig help, `formal/` comment and Cargo description says what the system does, with no stage or weakness wording and no session or phase wording; the findings left are ratcheted in `tools/lint/public_docs_lint.baseline` |
+| Doc references | `python3 tools/lint/doc_refs.py` | a path, `a::b` item or `ALL_CAPS` name in a code span of the public text exists in the tree; the misses left are ratcheted in `tools/lint/doc_refs.baseline`, the justified ones are rows of `tools/lint/doc_refs.tsv` |
+| Negative claims | `python3 tools/lint/neg_claims.py` | a public line that denies a feature is a row of `tools/lint/neg_claims.tsv`, which names the file that backs it |
+| Comment ratio | `python3 tools/lint/comment_ratio.py` | the `//`, `///` and `//!` lines of a crate stay under the per-mille target or its baseline in `tools/lint/comment_ratio.tsv` |
 | Requirement trace | `python3 tools/lint/req_trace.py` | the `// REQ-nnn` tags in the code agree with `formal/INVARIANTS.md` |
-| Gate rows manifest | `python3 tools/gate/gate_rows.py --check` | `tools/gate/gate_rows.tsv` names exactly the gate's rows, and each row's globs cover what it reads; `tools/gate/rows_for_diff.py --self-test` runs first |
+| Gate rows manifest | `python3 tools/gate/gate_rows.py --check` | The area manifests name exactly the gate's keyed rows, and each row's globs cover what it reads; `tools/gate/rows_for_diff.py --self-test` runs first |
 | SPDX headers | `python3 tools/lint/spdx_headers.py --check` | every tracked source file carries its licence header |
 | Conflict markers | `git grep` | no tracked file outside `third_party/` holds a merge-conflict marker line |
 | Config index | `python3 tools/build/gen_config_index.py --check` | `Documentation/config.md`'s option index is what the Kconfig tree declares; `--self-test` runs first |
@@ -379,6 +538,34 @@ N0 runs each lint after its own self-test, so a lint that went blind fails.
 Other checks live in `tools/`: `tools/lint/aarch64_fp_free_check.sh`
 (the kernel names no FP register outside the lazy user-FP save and restore),
 and `tools/lint/lx_license_lint.py` (the licences of the Linux driver layer).
+
+## Moving files
+
+A move of files or directories is its own change: it renames and changes no logic.
+`python3 tools/build/move_paths.py MOVES.tsv --apply` takes `SOURCE<TAB>DESTINATION[<TAB>OWNER]` lines
+(a directory ends in `/`), runs `git mv`, and rewrites in the same step every path that names a moved
+one: tables and baselines, gate rows, the service map, the ownership table, Cargo.toml `path`,
+`include!` and `#[path]` (recomputed from the new place), Kconfig `source`, and docs. A moved file keeps
+its owner unless the third column names the new one; baseline rows follow the owner to its area. `--check
+[--against REV]` fails when a moved path is still named, a baseline key names no file, or a counter
+differs from the one at REV once re-keyed. `--replay BRANCH --base REV --onto REV` replays a branch cut
+before the move on the moved tree, and `--docs FILE...` rewrites files outside the tree. Moving a file
+into another crate also needs `mod` lines, visibility and dependencies: that part is a change of its own.
+
+## What a change affects
+
+`python3 tools/build/affected.py --rev <branch>` prints what validating a diff has to cover: the workspace crates to
+type-check (the changed ones and everything that depends on them), the ISAs whose kernel is built, the host suites and
+gate rows it reaches, and a lane. A Kconfig or preset edit narrows to the files that name the symbols whose value it
+moves (`azos_limits::NAME`, `CONFIG_NAME`, the cargo feature of a `# cargo-feature:` tag, and the symbols that depend
+on or select them) plus the `azos_limits` crate; a lock edit narrows to the workspace crates that resolve a changed
+package; a manifest edit narrows unless a line that can move the dependency graph changed (any line outside
+`[features]` and `[lints]`, and a feature entry `dep:`), and such an edit of a host suite no crate depends on stays on
+that suite, its lane joined by the path dependencies it adds. The build-wide files (`Makefile`, `mk/` except the
+image, host and lint rules, `kernel/build.rs`, the linker script, the root manifest, `third_party/`), such an edit of
+the kernel manifest, an edit the parse cannot place and a change reaching more than `AFFECTED_MAX_CRATES` (60) crates
+take the whole tree.
+`python3 tools/build/affected.py --self-test` runs the canaries.
 
 ## A usual order
 

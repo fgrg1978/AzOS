@@ -86,7 +86,7 @@ def parse_cves(path):
     return rows, errs
 
 
-def check_manifest(root, manifest):
+def check_manifest(root, manifest, *, check_checkout=True):
     errs = []
     mods, links = submodules(root), gitlinks(root)
     trees = manifest.get("trees", [])
@@ -116,7 +116,7 @@ def check_manifest(root, manifest):
         elif v is not None:
             errs.append(f"{n}: version {v} with no tag (a commit pin has version null)")
         sub = os.path.join(root, path)
-        if os.path.exists(os.path.join(sub, ".git")):
+        if check_checkout and os.path.exists(os.path.join(sub, ".git")):
             head = git(sub, "rev-parse", "HEAD")
             if head != t.get("commit"):
                 errs.append(f"{n}: checkout HEAD {head} != manifest {t.get('commit')}")

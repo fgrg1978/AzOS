@@ -11,8 +11,7 @@
 //!               data[len], wkc u16 LE
 //! ```
 //!
-//! The frame is padded with zeros to the 60-byte Ethernet minimum (FCS is the
-//! NIC's); the EtherCAT length field does not count the padding.
+//! The frame is zero-padded to the 60-byte Ethernet minimum. The NIC owns the FCS.
 
 use crate::Error;
 
@@ -20,7 +19,7 @@ use crate::Error;
 pub const ETHERTYPE: u16 = 0x88A4;
 /// Ethernet II header: dst, src, type.
 pub const ETH_HDR_LEN: usize = 14;
-/// The u16 EtherCAT frame header.
+/// EtherCAT frame header (one `u16`).
 pub const ECAT_HDR_LEN: usize = 2;
 /// Datagram header: cmd, idx, address, len/flags, irq.
 pub const DG_HDR_LEN: usize = 10;
@@ -28,11 +27,11 @@ pub const DG_HDR_LEN: usize = 10;
 pub const WKC_LEN: usize = 2;
 /// Fixed bytes a datagram costs on top of its data.
 pub const DG_OVERHEAD: usize = DG_HDR_LEN + WKC_LEN;
-/// Most datagram bytes one frame carries (1500 minus the EtherCAT header).
+/// Maximum datagram bytes in one frame (1500 minus the EtherCAT header).
 pub const MAX_PAYLOAD: usize = 1498;
 /// Largest frame this codec produces, without FCS.
 pub const MAX_FRAME: usize = ETH_HDR_LEN + ECAT_HDR_LEN + MAX_PAYLOAD;
-/// Ethernet minimum frame without FCS; shorter frames are zero padded.
+/// Smallest Ethernet frame, FCS not included. Anything shorter is zero-padded.
 pub const MIN_FRAME: usize = 60;
 /// Offset of the first datagram in a frame.
 pub const FIRST_DG_OFFSET: usize = ETH_HDR_LEN + ECAT_HDR_LEN;
@@ -173,7 +172,7 @@ impl Addr {
     }
 }
 
-/// One datagram as parsed out of a frame.
+/// A datagram parsed from a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Datagram<'a> {
     pub cmd: Cmd,
@@ -201,7 +200,7 @@ pub struct Frame<'a> {
 }
 
 impl<'a> Frame<'a> {
-    /// Iterate the datagram chain, checking it against the frame length.
+    /// Walk the datagram chain. Each datagram is checked against the frame length.
     pub fn datagrams(&self) -> Datagrams<'a> {
         Datagrams { buf: self.payload, pos: 0, done: self.payload.is_empty() }
     }
@@ -233,7 +232,7 @@ pub fn parse(buf: &[u8]) -> Result<Frame<'_>, Error> {
     Ok(Frame { dst, src, payload: &buf[FIRST_DG_OFFSET..end] })
 }
 
-/// Iterator over the datagrams of a [`Frame`]. After the first error it ends.
+/// Datagrams of a [`Frame`]. Stops after the first error.
 pub struct Datagrams<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -290,18 +289,17 @@ impl<'a> Datagrams<'a> {
     }
 }
 
-/// Builds one frame in a caller buffer. Every byte the frame covers is written,
-/// so the buffer need not be clean.
+/// Builds one frame in the caller's buffer.
 pub struct FrameBuilder<'a> {
     buf: &'a mut [u8],
-    /// Datagram bytes so far (the value of the EtherCAT length field).
+    /// Datagram bytes so far. This is what the EtherCAT length field gets.
     dg_len: usize,
     /// Offset of the last datagram's header, to set its "more" bit.
     last_hdr: Option<usize>,
 }
 
 impl<'a> FrameBuilder<'a> {
-    /// Start a frame from `src` to `dst` (masters use [`BROADCAST_MAC`]).
+    /// Start a frame from `src` to `dst`. Masters use [`BROADCAST_MAC`].
     pub fn new(buf: &'a mut [u8], dst: [u8; 6], src: [u8; 6]) -> Result<Self, Error> {
         if buf.len() < MIN_FRAME {
             return Err(Error::BufferTooSmall);
@@ -312,16 +310,14 @@ impl<'a> FrameBuilder<'a> {
         Ok(FrameBuilder { buf, dg_len: 0, last_hdr: None })
     }
 
-    /// Append a datagram with `data` (for a pure read the content is ignored
-    /// by slaves; pass zeros). Returns the offset of its data in the frame.
+    /// Append a datagram with `data`. On a pure read the slave ignores those bytes; pass zeros.
     pub fn push(&mut self, cmd: Cmd, idx: u8, addr: Addr, data: &[u8]) -> Result<usize, Error> {
         let off = self.reserve(cmd, idx, addr, data.len())?;
         self.buf[off..off + data.len()].copy_from_slice(data);
         Ok(off)
     }
 
-    /// Append a datagram whose `len` data bytes are zero: a read, or a write of
-    /// zeros. Returns the offset of its data in the frame.
+    /// Append a datagram of `len` zero bytes: a read, or a write of zeros.
     pub fn push_zeroed(&mut self, cmd: Cmd, idx: u8, addr: Addr, len: usize) -> Result<usize, Error> {
         let off = self.reserve(cmd, idx, addr, len)?;
         self.buf[off..off + len].fill(0);
@@ -351,8 +347,7 @@ impl<'a> FrameBuilder<'a> {
         Ok(hdr + DG_HDR_LEN)
     }
 
-    /// Seal the frame: write the EtherCAT header, zero-pad to the Ethernet
-    /// minimum, return the frame length.
+    /// Write the EtherCAT header and zero-pad to the Ethernet minimum.
     pub fn finish(self) -> Result<usize, Error> {
         if self.last_hdr.is_none() {
             return Err(Error::Empty);

@@ -1,8 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only */
 /* SPDX-FileCopyrightText: 2026 Fernando Rodriguez */
-/* crypt() and crypt_r() fail as NULL, never as a string: an unknown method, and a hash
- * longer than crypt_data's buffer, are refused; a password of any length hashes; the
- * crypt_r result lives in the caller's crypt_data. Exit 0 when every check holds. */
 #include <crypt.h>
 #include <errno.h>
 #include <stdio.h>
@@ -19,6 +16,8 @@ static void check(int ok, const char *what)
     }
 }
 
+// Check that an unknown method or oversized hash returns NULL and long passwords still hash.
+// The crypt_r result must reside in the caller's crypt_data buffer.
 int main(void)
 {
     static char pw[16384];

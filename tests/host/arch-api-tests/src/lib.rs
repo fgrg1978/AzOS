@@ -30,7 +30,7 @@
 //! Linux does (a probe reading `ID_AA64PFR0_EL1` via `mrs` from this host
 //! process takes SIGILL, checked), so such a call would crash the
 //! test binary, not fail an assertion.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host tests use the encoding subset of the real MMU module")]
 #[path = "../../../../arch/aarch64/src/mmu/mod.rs"]
 mod aarch64_mmu;
 
@@ -54,44 +54,39 @@ mod aarch64_mmu;
 // `mpidr_affinity_key`, `decode_cpu_on`, ...) and never `read_mpidr`,
 // `find_redistributor`, `send_sgi`, `cpu_on`, or anything else that
 // touches real hardware.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host tests use CPU decoders without accessing privileged registers")]
 #[path = "../../../../arch/aarch64/src/cpu/mod.rs"]
 mod aarch64_cpu;
 
 // `cpu.rs` reads the generic timer through `crate::sysregs`: the real file is
 // pulled (its asm bodies compile here; nothing below calls one) and aliased
 // to where `cpu.rs` looks for it.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the CPU fixture compiles the original sysreg interface without executing it")]
 #[path = "../../../../arch/aarch64/src/sysregs.rs"]
 mod aarch64_sysregs;
-#[allow(dead_code)]
 use crate::aarch64_sysregs as sysregs;
 // `now_ticks` in `cpu.rs` forwards here; nothing below calls it.
-#[allow(dead_code)]
 mod timer {
     pub fn now_ticks() -> u64 {
         0
     }
 }
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host tests exercise GIC encodings without issuing interrupts")]
 #[path = "../../../../arch/aarch64/src/irq/gic.rs"]
 mod aarch64_gic;
 
 // `gic.rs` hands over to `gicv2.rs` (`super::gicv2`), which reads `super::gic`
 // and `crate::cpu`: the same pulled-sibling arrangement as `its.rs` below.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the GIC fixture retains the v2 backend without touching the controller")]
 #[path = "../../../../arch/aarch64/src/irq/gicv2.rs"]
 mod aarch64_gicv2;
-#[allow(dead_code)]
 use crate::aarch64_gicv2 as gicv2;
 // The BCM2836 pair (a Raspberry Pi 2/3), the third backend `gic.rs` hands to.
-#[allow(dead_code)]
+#[cfg_attr(not(test), expect(dead_code, reason = "only the test build exercises the Pi controller model"))]
 #[path = "../../../../arch/aarch64/src/irq/bcm2836.rs"]
 mod aarch64_bcm2836;
-#[allow(dead_code)]
 use crate::aarch64_bcm2836 as bcm2836;
-#[allow(dead_code)]
 use crate::aarch64_cpu as cpu;
 
 // `its.rs` below is a REAL cross-reference (`use super::gic;`), unlike
@@ -102,24 +97,44 @@ use crate::aarch64_cpu as cpu;
 // test-crate-specific) is what lets the exact same file compile in both
 // places — in the real crate `gic` is the sibling of `its` under `irq`, and
 // `its.rs` names it `super::gic`; the crate root recreates that parent here.
-#[allow(dead_code)]
 use crate::aarch64_gic as gic;
 // Same reason, second edge: `its.rs::kva_to_pa` reads
 // `crate::mmu::KERNEL_VA_OFFSET` (the kernel runs in the TTBR1 upper half).
-#[allow(dead_code)]
 use crate::aarch64_mmu as mmu;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host tests exercise ITS command encodings without touching the controller")]
 #[path = "../../../../arch/aarch64/src/irq/its.rs"]
 mod aarch64_its;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host tests exercise firmware decoding without invoking firmware")]
 #[path = "../../../../arch/aarch64/src/firmware.rs"]
 mod aarch64_firmware;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host tests exercise scalar FP helpers without touching EL1 state")]
 #[path = "../../../../arch/aarch64/src/fp.rs"]
 mod aarch64_fp;
+
+#[cfg(test)]
+use aarch64_fp as fp;
+#[cfg(test)]
+#[expect(dead_code, reason = "the module is the real source file; the tests drive part of it")]
+#[path = "../../../../arch/aarch64/src/fork_regs.rs"]
+mod aarch64_fork_regs;
+
+#[test]
+fn aarch64_spawn_registers() {
+    let sp = 0x3f_ffff_f000;
+    let startup = sp + 0x10;
+    let slot = sp + 0x80;
+    for seed in [slot | 1, slot, 0] {
+        let mut frame = aarch64_fork_regs::ForkRegs::default();
+        frame.gpr[2] = u64::MAX;
+        frame.set_spawn_regs(sp, startup, seed);
+        assert_eq!(frame.sp_el0, sp);
+        assert_eq!(frame.gpr[1], startup);
+        assert_eq!(frame.gpr[2], seed);
+    }
+}
 
 // Deep idle (PSCI CPU_SUSPEND): the parameter decode and the depth ladder.
 #[cfg(test)]
@@ -151,6 +166,22 @@ mod lazy_fp;
 // System suspend on aarch64 (PSCI SYSTEM_SUSPEND): when the kernel may call it.
 #[cfg(test)]
 mod suspend;
+
+#[test]
+fn native_spawn_seed_registers() {
+    fn check(arch: &impl azos_arch_api::ArchPlatform<ForkRegs = [u64; 32]>) {
+        let sp = 0x7f00;
+        let startup = 0x7f40;
+        for seed_word in [0x7ff1, 0x7ff0, 0] {
+            let mut regs = [u64::MAX; 32];
+            arch.fork_regs_spawn_start(&mut regs, sp, startup, seed_word);
+            assert_eq!((regs[2], regs[11], regs[12]), (sp, startup, seed_word));
+        }
+    }
+
+    check(&mm_test_arch::ARCH);
+    check(&syscall_test_arch::ARCH);
+}
 
 #[cfg(test)]
 mod aging;
@@ -2351,7 +2382,7 @@ mod tlb_space_mask_tests {
     }
 }
 
-/// The live-update build hooks (config/kernel/Kconfig.trace): the `[PATCH]`
+/// The live-update build hooks (crates/core/trace/Kconfig.trace): the `[PATCH]`
 /// boot line, and the linker scripts it reads its symbols from.
 #[cfg(test)]
 mod livepatch_tests {

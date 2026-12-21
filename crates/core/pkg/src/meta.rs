@@ -1,31 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Package metadata. A strict subset of TOML, parsed only after the signature verifies.
-//!
-//! Keys come in this order, each once:
+//! Package metadata: a strict TOML subset, parsed only after the signature verifies.
+//! Each key once, in order, no default. `[task.NAME]` rows are topology syntax, admitted like a signed topology.
 //!
 //! ```toml
 //! format = 1
 //! name = "acme-vision"
 //! version = "1.2.0"
-//! abi = 1                              # azos_abi::ABI_VERSION (major.minor word) it was built for
-//! sec_epoch = 3                        # the system security epoch it was signed against
-//! hardware = ["sbc", "desktop"]        # embedded, sbc, desktop, server
-//! sbom_sha256 = "<64 hex>"             # the SPDX document that travels beside the package
-//!
-//! [api]                                # the lowest level it needs of each interface
+//! abi = 1
+//! sec_epoch = 3
+//! hardware = ["sbc", "desktop"]
+//! sbom_sha256 = "<64 hex>"
+//! [api]
 //! Names = 1
-//! Decisions = 1
-//!
-//! [image.VISION.ELF]                   # one per program, 8.3, upper case, .ELF
+//! [image.VISION.ELF]
 //! size = 183264
 //! sha256 = "<64 hex>"
 //! ```
-//!
-//! A name outside its alphabet, an unknown or repeated key, a section out of
-//! place, or a missing key is a refusal. There is no default. Rows are not
-//! metadata. They are `[task.NAME]` sections in the topology's own syntax,
-//! judged by the same parser and admission as a signed CAPS.TOM.
 
 use azos_limits::{PKG_MAX_API, PKG_MAX_IMAGES};
 
@@ -36,8 +27,7 @@ pub const MAX_API: usize = PKG_MAX_API as usize;
 /// Images one package may carry (Kconfig `PKG_MAX_IMAGES`).
 pub const MAX_IMAGES: usize = PKG_MAX_IMAGES as usize;
 
-/// A hardware class, one bit of [`Meta::hardware`]. The device's own class is
-/// Kconfig `HWCLASS`.
+/// One bit of [`Meta::hardware`]. The device's class is Kconfig `HWCLASS`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum HwClass {
@@ -93,16 +83,14 @@ pub struct Meta<'a> {
     pub name: &'a str,
     /// Its version, opaque text.
     pub version: &'a str,
-    /// The ABI version it was built for.
+    /// `azos_abi::ABI_VERSION` (major.minor word) it was built for.
     pub abi: u32,
-    /// Security epoch the author signed against. The device refuses a package
-    /// below the floor of the system it runs (`azos_ota`'s anti-rollback
-    /// floor), so a package signed before a fix the device has confirmed
-    /// cannot be applied again.
+    /// Security epoch the package was signed against. Below the device's
+    /// anti-rollback floor it is refused, so a pre-fix package cannot return.
     pub sec_epoch: u32,
     /// The classes it runs on (`HwClass` bits).
     pub hardware: u8,
-    /// The SHA-256 of its SBOM.
+    /// SHA-256 of the SPDX document that travels beside the package.
     pub sbom_sha256: [u8; 32],
     api: [(&'a str, u32); MAX_API],
     api_len: usize,
@@ -111,7 +99,7 @@ pub struct Meta<'a> {
 }
 
 impl<'a> Meta<'a> {
-    /// The interface levels it requires, in the order written.
+    /// Lowest level required of each interface, in the order written.
     pub fn api(&self) -> &[(&'a str, u32)] {
         &self.api[..self.api_len]
     }
@@ -256,7 +244,6 @@ impl<'a> Meta<'a> {
             images_len: 0,
         };
         let (mut seen, mut sect, mut api_seen) = (0u8, Sect::Top, false);
-        // Size and hash of the image currently open. Each is set once.
         let (mut size_set, mut hash_set) = (false, false);
         for raw in text.split(|&b| b == b'\n') {
             let line = trim(raw.strip_suffix(b"\r").unwrap_or(raw));
@@ -316,8 +303,7 @@ impl<'a> Meta<'a> {
                     if seen & bit != 0 {
                         return Err(MetaError::Repeated);
                     }
-                    // `format` comes first. A format this parser does not know
-                    // stops the rest of the file being read.
+                    // `format` is first. An unknown format stops the rest of the parse.
                     if seen == 0 && bit != K_FORMAT {
                         return Err(MetaError::Format);
                     }

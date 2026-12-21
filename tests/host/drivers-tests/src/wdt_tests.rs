@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The SBSA Generic Watchdog (`crates/drivers/wdt/src/wdt_sbsa.rs`) and the
-//! AMD FCH watchdog (`wdt_sp5100.rs`) against a model of each counter: a
-//! feed keeps the machine up, and a feed that stops lets the reset come
-//! within the armed timeout. QEMU's `virt` has no SBSA watchdog and no
-//! machine of it has an FCH, so this is where both are run.
+//! QEMU's `virt` has no SBSA watchdog and no machine of it has an FCH, so both run here.
 
 use std::cell::{Cell, RefCell};
 
@@ -13,12 +9,17 @@ use azos_drvkit::{Mmio, Width};
 use crate::wdt_sbsa as g;
 use crate::wdt_sp5100 as t;
 
-// ── SBSA ────────────────────────────────────────────────────────────────────
+#[path = "../../../../crates/drivers/wdt/src/jh7110_timeout.rs"]
+mod jh7110_timeout;
 
-/// The SBSA Generic Watchdog's two-stage counter (SBSA "Generic Watchdog"):
-/// an expiry raises WS0 and reloads `WCV` with `WOR` more ticks, a second one
-/// raises WS1 (the reset); a refresh (`WRR`, or a `WOR` write) drops WS0 and
-/// starts over.
+#[test]
+fn jh7110_advertises_the_programmed_watchdog_timeout() {
+    assert_eq!(jh7110_timeout::program(500, 24_000_000), (12_000_000, 500));
+    assert_eq!(jh7110_timeout::program(2_000_000, 24_000_000), (u32::MAX, 178_956));
+}
+
+/// SBSA two-stage counter: an expiry raises WS0 and reloads `WCV` with `WOR` more ticks, a second raises WS1 (the reset).
+/// A refresh (`WRR`, or a `WOR` write) drops WS0 and starts over.
 struct Gwdt {
     version: u32,
     now: Cell<u64>,
@@ -41,7 +42,6 @@ impl Gwdt {
         self.ws0.set(false);
         self.wcv.set(self.now.get() + self.wor.get());
     }
-    /// Advance the system counter by `ticks`, one tick at a time.
     fn run(&self, ticks: u64) {
         for _ in 0..ticks {
             self.now.set(self.now.get() + 1);
@@ -96,7 +96,6 @@ impl Gwdt {
     }
 }
 
-/// One of the counter's two frames, as the driver maps it.
 struct Frame<'a> {
     w: &'a Gwdt,
     refresh: bool,
@@ -122,8 +121,6 @@ impl Gwdt {
     }
 }
 
-/// `WOR` is half the timeout at the live counter rate; the armed timeout is
-/// what that `WOR` gives, clamped to the version's register.
 #[test]
 fn sbsa_wor_is_half_the_timeout_at_the_counter_rate() {
     assert_eq!(g::wor_for_ms(10_000, 62_500_000, 0), (312_500_000, 10_000));
@@ -135,8 +132,7 @@ fn sbsa_wor_is_half_the_timeout_at_the_counter_rate() {
     assert_eq!(g::version(&Gwdt::new(1).frames()), 1);
 }
 
-/// Arm writes the 48-bit offset low word first, refreshes, then enables;
-/// disarm clears EN.
+/// Arm writes the 48-bit offset low word first, then refreshes, then enables.
 #[test]
 fn sbsa_arm_and_disarm_writes() {
     let w = Gwdt::new(1);
@@ -152,8 +148,7 @@ fn sbsa_arm_and_disarm_writes() {
     assert!(!w0.en.get());
 }
 
-/// Fed every 0.4 s, a 1 s watchdog never resets; once the feed stops the
-/// reset comes within 1 s of the last refresh, not before half of it.
+/// Reset comes within 1 s of the last refresh, not before half of it.
 /// Canary: a `kick` that writes nothing resets the machine while it is fed.
 #[test]
 fn sbsa_a_fed_watchdog_holds_and_a_starved_one_resets() {
@@ -173,7 +168,6 @@ fn sbsa_a_fed_watchdog_holds_and_a_starved_one_resets() {
     assert!(at - last <= HZ && at - last > HZ / 2, "reset {} ticks after the last feed", at - last);
 }
 
-/// Disarmed, a starved watchdog does nothing.
 #[test]
 fn sbsa_a_disarmed_watchdog_never_resets() {
     let w = Gwdt::new(0);
@@ -183,10 +177,7 @@ fn sbsa_a_disarmed_watchdog_never_resets() {
     assert_eq!(w.reset_at.get(), None);
 }
 
-// ── AMD FCH ─────────────────────────────────────────────────────────────────
-
-/// The FCH PM bytes and the watchdog's two registers, with its counter: one
-/// second per `second()`, a trigger reloads `COUNT`, zero resets.
+/// One second per `second()`. A trigger reloads `COUNT`. Zero resets.
 struct Fch {
     pm: RefCell<[u8; 8]>,
     /// `DECODEEN.WDT_TMREN` cannot be set (a firmware that locks it).
@@ -252,7 +243,6 @@ impl Fch {
     }
 }
 
-/// The FCH's PM bytes (`pm`) or its watchdog window, as the driver maps them.
 struct FchWindow<'a> {
     f: &'a Fch,
     pm: bool,
@@ -287,8 +277,6 @@ impl Fch {
     }
 }
 
-/// Only the Zen layout (the KERNCZ SMBus function at revision 0x51 or later,
-/// AMD or Hygon) is driven.
 #[test]
 fn fch_only_the_zen_layout_is_driven() {
     assert!(t::is_efch_mmio(0x1022, 0x790b, 0x51));
@@ -299,9 +287,6 @@ fn fch_only_the_zen_layout_is_driven() {
     assert!(!t::is_efch_mmio(0x8086, 0x790b, 0x51));
 }
 
-/// The decode is turned on when off, and a bit that does not stay set is a
-/// refusal; the setup clears the disable bits, picks the 1 s resolution,
-/// makes the action a reset and leaves the counter stopped.
 #[test]
 fn fch_decode_and_setup() {
     let f = Fch::new(t::CTL_ACTION_POWEROFF | t::CTL_RUN | t::CTL_FIRED);
@@ -317,7 +302,6 @@ fn fch_decode_and_setup() {
     assert_eq!(t::setup(&Fch::new(t::CTL_DISABLED).pm_window(), &Fch::new(t::CTL_DISABLED).wdt()), Err(t::Refused::Disabled));
 }
 
-/// Whole seconds, at least 1, at most 65535.
 #[test]
 fn fch_count_in_seconds() {
     assert_eq!(t::seconds_for_ms(10_000), (10, 10_000));
@@ -326,11 +310,10 @@ fn fch_count_in_seconds() {
     assert_eq!(t::seconds_for_ms(u32::MAX), (0xFFFF, 0xFFFF * 1000));
 }
 
-/// Arm loads the count, runs, and triggers in a write of its own; fed every
-/// second a 3 s watchdog holds, starved it resets within 3 s, disarmed it
-/// never does. Canary: a `kick` without the trigger bit resets while fed.
+/// Arm loads the count, runs, and triggers in a write of its own.
+/// Canary: a `kick` without the trigger bit resets while fed.
 #[test]
-fn fch_a_fed_watchdog_holds_and_a_starved_one_resets() {
+fn fch_fed_survives_starved_resets() {
     let f = Fch::new(0);
     t::arm(&f.wdt(), 3);
     assert_eq!(*f.writes.borrow(), vec![(t::COUNT, 3), (t::CONTROL, t::CTL_RUN), (t::CONTROL, t::CTL_RUN | t::CTL_TRIGGER)]);

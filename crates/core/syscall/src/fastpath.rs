@@ -77,12 +77,10 @@ pub const ENABLED: bool = fastcall::FAST_PATH
 /// Cleared by the runtime canary `ipc-force-slow` (boot only).
 static ON: AtomicBool = AtomicBool::new(true);
 
-/// Whether a side that blocks here leaves a resume point (Kconfig
-/// IPC_FASTPATH_RESUME, see "Resume points"): not with RCU_NOCBS_CPUS, whose
-/// exception boundary (an RT CPU's user mode) the trap handler keeps per
-/// entry.
-pub const RESUME: bool =
-    ENABLED && azos_sched::scheduler::IPC_FAST_RESUME && azos_sync::qsbr::NOCBS_CPUS == 0;
+/// A resume stub skips the trap guard that returns an isolated CPU to user quiescence.
+pub const RESUME: bool = ENABLED && azos_sched::scheduler::IPC_FAST_RESUME
+    && azos_sync::qsbr::NOCBS_CPUS == 0
+    && !(azos_sync::qsbr::ON && azos_limits::NOHZ_FULL);
 
 /// The ISA's resume stub ([`set_resume_stub`], at boot): what every resume
 /// point of the trap entry's registers starts at. 0 until then, and for the
@@ -330,6 +328,13 @@ fn call<R: IpcRegs>(regs: &mut R) -> Option<i64> {
         caller_tid,
     ) {
         return Some(e);
+    }
+    let ceiling = crate::ipc_deadline::held_ceiling(caller_idx, caller_tid);
+    if ceiling != 0 {
+        let mut out = SyscallOut::new();
+        let rc = crate::ipc_v2::call_regs_timed(caller_idx, caller_tid, dest, words, ceiling, &mut out);
+        copy_out(&out, regs);
+        return Some(rc);
     }
     match call_parked(caller_idx, caller_tid, dest, hint, words, regs) {
         Some(r) => Some(r),

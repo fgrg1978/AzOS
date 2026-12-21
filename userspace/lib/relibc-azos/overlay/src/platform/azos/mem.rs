@@ -1,14 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Memory: anonymous mappings, over the memory family (`SYS_MO_MAP`,
-//! `SYS_MO_UNMAP`). There is no program break.
+//! Anonymous mappings (`SYS_MO_MAP`, `SYS_MO_UNMAP`). No program break.
 //!
-//! The native memory family maps memory objects. The only object this layer
-//! creates is anonymous memory, so `mmap` is the anonymous form: a file is
-//! not memory (read it), and the kernel places the mapping where it likes
-//! (`MAP_FIXED` and an address hint are refused / ignored). That is what the
-//! allocator (dlmalloc over `mmap`) and the TLS and stack mappings of relibc
-//! itself need.
+//! Only anonymous memory is created here. A file is read, not mapped.
+//! `MAP_FIXED` is refused. The allocator, TLS, and stacks all come through `mmap`.
 
 use super::{errno_code, nosys};
 use azos_libsys::call_error::MemError;
@@ -30,20 +25,20 @@ pub(crate) unsafe fn mmap(
     _off: off_t,
 ) -> Result<*mut c_void> {
     if flags & MAP_ANONYMOUS == 0 || fildes != -1 {
-        // A mapping of a file: the node ops read and write it, they do not map it.
+        // Node ops read and write a file. They do not map it.
         return nosys();
     }
     if flags & MAP_FIXED != 0 || len == 0 {
         return Err(Errno(EINVAL));
     }
     if prot & PROT_EXEC != 0 {
-        // Code is mapped by the loader from a signed image, never by the program.
+        // Executable pages come from a signed image, loaded by the loader.
         return Err(Errno(EACCES));
     }
     let (prot, flags) = azos_linux_abi::mman::anon_map_flags(len as u64, prot as u64, flags as u64)
         .map_err(|_| Errno(EINVAL))?;
-    // `MAP_FIXED` is refused above: the address is a hint, or the exact
-    // `MAP_FIXED_NOREPLACE` placement.
+    // `MAP_FIXED` already failed above. A remaining address is a hint, or an
+    // exact `MAP_FIXED_NOREPLACE` placement.
     let r = match azos_linux_abi::mman::anon_place(addr as u64, flags).map_err(|_| Errno(EINVAL))? {
         None => azos_libsys::mem::map_anon_with(len, prot, flags),
         Some(at) => match core::ptr::NonNull::new(at as usize as *mut u8) {
@@ -53,7 +48,7 @@ pub(crate) unsafe fn mmap(
     };
     match r {
         Ok(p) => Ok(p.as_ptr().cast()),
-        // The bare refusal: the mapping could not be made.
+        // `Refused` has no finer code. The map was not made.
         Err(MemError::Refused) => Err(Errno(ENOMEM)),
         Err(e) => Err(errno_code(e.code())),
     }
@@ -65,12 +60,11 @@ pub(crate) unsafe fn munmap(addr: *mut c_void, len: usize) -> Result<()> {
 }
 
 pub(crate) unsafe fn mprotect(_addr: *mut c_void, _len: usize, _prot: c_int) -> Result<()> {
-    // A mapping keeps the rights it was made with.
+    // Rights are fixed when the mapping is created.
     nosys()
 }
 
-/// There is no program break: the allocator and everything else that wants
-/// memory maps it (`mmap`), so `brk` and `sbrk` are not answered.
+/// No program break. Callers that want memory use `mmap`.
 pub(crate) fn brk(_addr: *mut c_void) -> Result<*mut c_void> {
     nosys()
 }

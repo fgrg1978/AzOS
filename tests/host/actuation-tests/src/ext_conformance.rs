@@ -1,32 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Conformance of an extension's [`Manifest`] to the extension contract
-//! (`azos_ext_api`), over the shipped provider table (`providers.rs`) and the
-//! shipped latch sequence (`estop::latch_and_stop`).
-//!
-//! Each `check_*` takes any manifest whose providers record through [`note`]
-//! and holds one clause of the contract:
-//!
-//! * installing a manifest twice registers each provider and each hook once;
-//! * a manifest of another contract level is refused and registers nothing;
-//! * each boot hook runs at its own phase only, in manifest order, and the
-//!   task phase hands it the kernel's line enable;
-//! * the task phase hands each effect loop the manifest registers to the
-//!   kernel's spawn, once, in hook order with the task hooks;
-//! * the table serves exactly the effect kinds its providers own;
-//! * when the latch arms, every `on_latch` runs, then every `stop`, both
-//!   after the latch store, each in provider order;
-//! * the panic-path stop takes no lock the ordinary stop may take;
-//! * no boot phase runs a console hook; each configuration change runs every
-//!   `ConfigChanged`, each `security` overview every `SecurityReport`, in
-//!   hook order, and a recovery command is found by its name.
-//!
-//! The robot's own manifest links the whole robot stack and cannot be built on
-//! the host; [`ROBOT_SHAPED`] has its shape (one provider with all four hooks,
-//! owning the motor kind, an effects hook and a devices hook) and [`MIXED`] covers a bare
-//! provider, a provider with no latch work and a hook at every phase.
-//! The robot's manifest meets the same clauses through the table, and the
-//! kernel's ktest holds that the table carries its providers.
+//! Conformance of a [`Manifest`] to the extension contract (`azos_ext_api`), over the shipped provider table and `estop::latch_and_stop`.
+//! The robot manifest cannot be built on the host. [`ROBOT_SHAPED`] has its shape: one provider with all four hooks, owning the motor kind, an effects hook and a devices hook.
+//! [`MIXED`] covers a bare provider, a provider with no latch work, and a hook at every phase.
 
 use crate::{estop, providers};
 use azos_ext_api::{BootHook, EffectLoop, Enforcer, Manifest, Provider, RecoveryCommand, API_LEVEL};
@@ -39,16 +15,12 @@ enum Ev {
     PanicStop(&'static str),
     /// The stop found the lock a concurrent holder has.
     Blocked(&'static str),
-    /// A boot hook ran.
     Hook(&'static str),
-    /// A task hook enabled an interrupt line through the kernel's enable.
     Enable(u32),
-    /// The kernel was asked to create an effect loop.
     Spawn(&'static str, u32),
 }
 
 static EVENTS: Mutex<Vec<Ev>> = Mutex::new(Vec::new());
-/// The lock a provider's ordinary stop may take.
 static STOP_LOCK: Mutex<()> = Mutex::new(());
 
 fn note(e: Ev) {
@@ -146,13 +118,11 @@ macro_rules! hook {
     };
 }
 
-/// The kernel's line enable, as the task phase hands it over.
 fn enable_line(line: u32) -> bool {
     note(Ev::Enable(line));
     true
 }
 
-/// The kernel's creation of an effect loop, as the task phase hands it over.
 fn spawn(l: &'static EffectLoop) {
     note(Ev::Spawn(l.name, l.priority));
 }
@@ -225,8 +195,7 @@ static MIXED: Manifest = Manifest {
     ],
 };
 
-/// What the hooks of `m` at one phase note when run by hand, in manifest
-/// order.
+/// What the hooks of `m` at one phase note when run by hand, in manifest order.
 fn hooks_at(m: &Manifest, phase: fn(&BootHook) -> bool) -> Vec<Ev> {
     take();
     for h in m.hooks.iter().filter(|h| phase(h)) {
@@ -241,8 +210,7 @@ fn hooks_at(m: &Manifest, phase: fn(&BootHook) -> bool) -> Vec<Ev> {
     take()
 }
 
-/// The provider table and the latch as a fresh boot has them, on a fresh
-/// recorder, under the one lock every test that touches process state holds.
+/// Fresh provider table, latch and recorder, under the one lock every test that touches process state holds.
 pub(crate) fn fresh() -> std::sync::MutexGuard<'static, ()> {
     let g = crate::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     crate::tests::fresh_in_place();
@@ -250,7 +218,6 @@ pub(crate) fn fresh() -> std::sync::MutexGuard<'static, ()> {
     g
 }
 
-/// Install `m`, which a fresh table must take.
 pub(crate) fn install(m: &'static Manifest) {
     assert_eq!(providers::install(m), Ok(()), "`{}` was refused", m.name);
 }
@@ -309,11 +276,8 @@ fn check_hooks_run_once_at_their_phase(m: &'static Manifest) {
                "`{}`: the task phase ran other hooks, spawned other loops, or without the line enable", m.name);
 }
 
-/// **No boot phase runs a console hook; each event runs its own, every time,
-/// in hook order, and a command is the first one of its name.**
-///
-/// **Canary.** `ext-console-hooks-canary`: the walks skip the console hooks,
-/// so none runs and no command is found.
+/// No boot phase runs a console hook. Each event runs its own, every time, in hook order, and a command is the first one of its name.
+/// **Canary.** `ext-console-hooks-canary`: the walks skip the console hooks, so none runs and no command is found.
 fn check_console_hooks_run_at_their_event(m: &'static Manifest) {
     let _g = fresh();
     let want_changed = hooks_at(m, |h| matches!(h, BootHook::ConfigChanged(_)));
@@ -348,7 +312,6 @@ fn check_console_hooks_run_at_their_event(m: &'static Manifest) {
     assert!(providers::recovery_command(b"too").is_none(), "a prefix of a name was taken for it");
 }
 
-/// The console hooks reach nothing before a manifest is installed.
 #[test]
 fn console_hooks_of_an_empty_table_do_nothing() {
     let _g = fresh();
@@ -358,8 +321,7 @@ fn console_hooks_of_an_empty_table_do_nothing() {
     assert!(providers::recovery_command(b"tool").is_none());
 }
 
-/// MIXED's two commands share a name and both its events carry hooks: the
-/// conformance check above must see them (the check is vacuous otherwise).
+/// MIXED's two commands share a name and both its events carry hooks. Without that the conformance check above is vacuous.
 #[test]
 fn mixed_carries_every_console_hook() {
     let n = |f: fn(&BootHook) -> bool| MIXED.hooks.iter().filter(|h| f(h)).count();
@@ -417,9 +379,8 @@ conformance!(
     check_a_manifest_after_the_effects_phase_is_refused,
 );
 
-/// Each phase runs once and in boot order; a later one may skip an earlier
-/// one (an image that loads no configuration). **Canary.** Make `enter`
-/// accept any phase: the repeated and the out-of-order runs do not panic.
+/// A later phase may skip an earlier one (an image that loads no configuration).
+/// **Canary.** Make `enter` accept any phase: the repeated and the out-of-order runs do not panic.
 #[test]
 fn each_boot_phase_runs_once_and_in_order() {
     let _g = fresh();
@@ -435,7 +396,6 @@ fn each_boot_phase_runs_once_and_in_order() {
     }
 }
 
-/// A full table refuses the whole manifest, leaving none of it.
 #[test]
 fn a_manifest_the_table_has_no_room_for_is_refused_whole() {
     static BIG: Manifest = Manifest {
@@ -454,7 +414,6 @@ fn a_manifest_the_table_has_no_room_for_is_refused_whole() {
     assert_eq!((providers::count(), providers::manifests()), (MIXED.providers.len(), 1));
 }
 
-/// The table's ordering and gate, over a manifest built by hand.
 #[test]
 fn providers_run_in_installation_order_and_a_provider_not_ready_closes_the_gate() {
     static NO: Manifest = Manifest {
@@ -475,9 +434,6 @@ fn providers_run_in_installation_order_and_a_provider_not_ready_closes_the_gate(
     );
 }
 
-/// **The enforcement task sees every enforcer, in hook order, and no phase
-/// runs one.** An enforcer of a refused manifest is not there.
-///
 /// **Canary.** Skip the `Enforcer` arm in `each_enforcer`: none is listed.
 #[test]
 fn each_enforcer_is_listed_once_in_hook_order_and_no_phase_runs_it() {
@@ -512,8 +468,7 @@ static FATAL: Manifest = Manifest {
     hooks: &[],
 };
 
-/// **The fatal trap tail stops the actuators itself, flag first.** Run alone
-/// in its own process (the gate row): the flag is never cleared.
+/// Run alone in its own process (the gate row): the flag is never cleared.
 /// Canary `fatal-stop-order-canary`: the stops run before the flag is set.
 #[test]
 fn the_fatal_stop_sets_the_flag_then_runs_the_panic_stops() {

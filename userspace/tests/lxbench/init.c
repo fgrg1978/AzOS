@@ -1,16 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/*
- * /init of the Linux comparison initramfs (tools/build/lx_kbuild/run.sh
- * linux). Static, no C library, no Linux header: raw syscalls of the generic
- * table riscv64 and aarch64 share. It times `init_module` of the same
- * xz_dec.ko the AzOS server loads (file already in memory on both sides),
- * then loads lxbench.ko, whose init times the in-kernel decode; and the null
- * syscall, the floor of any request a client would make to a driver.
- * Counter: riscv `time` (10 MHz on QEMU virt), aarch64 `cntvct_el0`
- * (frequency printed); under -icount shift=0 one virtual ns is one
- * instruction.
- */
+/* Linux comparison benchmark for the same in-memory xz_dec.ko that AzOS loads.
+ * The null syscall measures the floor of a driver request. QEMU -icount shift=0 gives one virtual ns per instruction. */
 typedef unsigned long u64;
 
 static long sc(long n, long a, long b, long c, long d)
@@ -41,6 +32,7 @@ static u64 counter(void)
 	return t;
 }
 
+// On QEMU virt the RISC-V time counter is 10 MHz. AArch64 reports its counter frequency.
 static u64 freq(void)
 {
 #if defined(__riscv)

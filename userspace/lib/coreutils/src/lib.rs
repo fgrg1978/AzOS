@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The native basic utilities, as pure code over [`host::Host`].
+//! Native utilities as code over [`host::Host`], with no I/O of their own.
 //!
 //! A tool is `fn(&mut H, args, scratch) -> status`: `args` are the operands
 //! after the tool's name, `scratch` the working memory the caller lends
 //! ([`SCRATCH_BYTES`]). The toolbox image runs them on libsys; the host tests
-//! run them on an in-memory tree. One argument parser ([`argp`]), one walk
-//! over trees ([`walk`]), one set of messages ([`util`]).
+//! run them on an in-memory tree. Parsing is [`argp`], walks are [`walk`],
+//! messages are [`util`].
 //!
 //! Statuses: 0 done, 1 failed, 2 wrong command line, 126 refused (a Unix
 //! command with no native meaning, [`refuse`]), 130 stopped.
 #![no_std]
+#![forbid(unsafe_code)]
+#![deny(clippy::allow_attributes_without_reason)]
 
 pub mod argp;
 pub mod date;

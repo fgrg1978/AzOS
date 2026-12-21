@@ -61,3 +61,4 @@ Class: `needed` is answered in full for what the measured binaries ask of it; `d
 | 222 | `mmap` | deferred | `SYS_MO_MAP`, `SYS_INVOKE` | Anonymous private maps through the memory-object calls; a file map through `SYS_INVOKE`. Never executable, never `MAP_FIXED`. |
 | 226 | `mprotect` | needed | `SYS_INVOKE` | The pages' read and write permissions, exactly, through `SYS_INVOKE`/`DOMAIN_MPROTECT`; never execute. |
 | 260 | `wait4` | needed | `SYS_INVOKE` | Reaps a child of the process. |
+| 278 | `getrandom` | deferred | none | At most 256 bytes per call. Strict reads return `-EAGAIN` until seeded, including blocking reads. Only `GRND_INSECURE` with `ENTROPY_UNSEEDED_FAIL_CLOSED` off permits weak bytes. |

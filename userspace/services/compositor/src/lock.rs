@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The lock the compositor's three threads share.
+//! Spin lock shared by the compositor's three threads.
 //!
-//! A held lock is released when its guard is dropped, so a thread that unwinds
-//! out of the critical section does not leave the other two spinning on a word
-//! nobody will clear (the painter holds it while it reads client memory).
-//! `tests/host/compositor-tests` pulls this file in with `#[path]`.
+//! Drop clears the word. If a thread unwinds inside the critical section, the
+//! other two must not be left spinning on a word nobody will clear. The
+//! painter holds the lock while it reads client memory.
+//! `tests/host/compositor-tests` includes this file with `#[path]`.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -24,7 +24,7 @@ impl Lock {
         Lock(AtomicBool::new(false))
     }
 
-    /// Run `f` with the lock held; `wait` is called between two failed attempts.
+    /// Run `f` while the lock is held. `wait` is called between failed tries.
     pub fn with<R>(&self, mut wait: impl FnMut(), f: impl FnOnce() -> R) -> R {
         while self.0.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
             wait();

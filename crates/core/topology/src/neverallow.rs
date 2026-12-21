@@ -150,8 +150,8 @@ pub struct Rule {
     pub id: &'static str,
     /// The assertion, in English.
     pub text: &'static str,
-    /// A rule the kernel's safety rests on, not a lint: admission applies it
-    /// whatever Kconfig `TOPOLOGY_NEVERALLOW` says.
+    /// A rule the kernel's safety rests on, not a lint: what
+    /// [`check_always`] applies.
     pub always: bool,
     /// The rows that may break it anyway (see the module doc).
     pub exceptions: &'static [Exception],
@@ -564,7 +564,7 @@ pub const RULES: [Rule; 16] = [
         id: "record-objects-designated-rows",
         text: "no row but the one designated for it holds a grant on klog.ring, klog.ack or klog.sec",
         // The records are the kernel's account of every task: who reads them
-        // is not a lint the option may turn off.
+        // is a safety rule, not a lint.
         always: true,
         exceptions: &[
             Exception {
@@ -597,7 +597,7 @@ pub const RULES: [Rule; 16] = [
         id: "decision-records-readers",
         text: "no row but the decision server, the record readers named here and the rows of the auditor role holds a grant on endpoint.decisions or endpoint.rpc-decisions",
         // A caller of the decision server reads what every Domain was refused
-        // and why: who may is not a lint the option may turn off.
+        // and why: who may is a safety rule, not a lint.
         always: true,
         exceptions: &[
             Exception {
@@ -683,7 +683,7 @@ pub fn check(t: &Topology<'_>, env: &Env) -> Result<(), NeverallowRefusal> {
 }
 
 /// [`check`] for the rules the kernel's safety rests on only
-/// ([`Rule::always`]): what admission applies with `TOPOLOGY_NEVERALLOW` off.
+/// ([`Rule::always`]).
 pub fn check_always(t: &Topology<'_>, env: &Env) -> Result<(), NeverallowRefusal> {
     check_where(t, env, |r| r.always && !cfg!(feature = "neverallow-always-canary"))
 }

@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The IO domain: bookkeeping of mappings over the page table, and when it
-//! tells the unit to drop cached translations.
 
-use crate::common::{read64, TestMem};
+use crate::common::{read64, write64, TestMem};
 use azos_dma::{Direction, DmaAddr, DmaError, DomainKind, DomainOps};
 use azos_iommu::domain::IoDomain;
 use azos_iommu::pgtable::{Perm, PtFormat, PtKind};
-use azos_iommu::{DomainMode, Flavour, IommuError, UnitHandle};
+use azos_iommu::{DomainMode, Flavour, IommuError, Invalidation, UnitHandle};
 use std::sync::Mutex;
 
 pub(crate) struct FakeUnit {
@@ -15,10 +13,9 @@ pub(crate) struct FakeUnit {
     pub(crate) attached: Mutex<Vec<(u32, DomainMode)>>,
     pub(crate) flushes: Mutex<Vec<u32>>,
     pub(crate) fail_flush: Mutex<bool>,
-    /// The next this many flushes fail, then they succeed.
     pub(crate) fail_flushes: Mutex<u32>,
-    /// Functions whose attach the unit refuses.
     pub(crate) refuse_attach: Mutex<Vec<u32>>,
+    pub(crate) refuse_block: Mutex<Vec<u32>>,
 }
 
 impl FakeUnit {
@@ -30,6 +27,7 @@ impl FakeUnit {
             fail_flush: Mutex::new(false),
             fail_flushes: Mutex::new(0),
             refuse_attach: Mutex::new(vec![]),
+            refuse_block: Mutex::new(vec![]),
         }))
     }
     pub(crate) fn flushed(&self) -> usize {
@@ -39,7 +37,9 @@ impl FakeUnit {
 
 impl UnitHandle for FakeUnit {
     fn attach(&self, dev: u32, mode: DomainMode) -> Result<(), IommuError> {
-        if self.refuse_attach.lock().unwrap().contains(&dev) {
+        if self.refuse_attach.lock().unwrap().contains(&dev)
+            || (mode == DomainMode::Block && self.refuse_block.lock().unwrap().contains(&dev))
+        {
             return Err(IommuError::Timeout("fake"));
         }
         self.attached.lock().unwrap().push((dev, mode));
@@ -65,9 +65,8 @@ const RW: Perm = Perm { read: true, write: true };
 /// Sv39 cannot express write-only, so the doorbell reads back read-write.
 const WO_OR_RW: Perm = RW;
 
-/// What the page table of the domain (its root is the first page the memory
-/// handed out) lets the device do at `iova`, read through the format's public
-/// accessors and not through the crate's own table walker.
+/// Read permissions at `iova` via public format accessors, independent of the mapping code.
+/// The first allocated page is the translation root.
 pub(crate) fn walk(mem: &TestMem, fmt: PtFormat, iova: u64) -> Option<(u64, Perm)> {
     let mut table = mem.page(0);
     for level in (0..fmt.levels).rev() {
@@ -100,13 +99,11 @@ fn enable_points_the_device_at_the_tables_root() {
 #[test]
 fn an_interrupt_doorbell_is_one_writable_page_opened_once() {
     let (mem, unit) = (TestMem::leak(), FakeUnit::leak(PtKind::RiscvSv, 3));
-    // One record: a second one would be TableFull.
     let mut d: IoDomain<1> = domain(unit, mem);
     // The IMSIC file of hart 0 on QEMU virt: an MMIO page, not RAM.
     d.allow_msi(0x2800_0010).unwrap();
     assert_eq!(walk(mem, unit.fmt, 0x2800_0000), Some((0x2800_0000, WO_OR_RW)));
     assert_eq!(walk(mem, unit.fmt, 0x2800_1000), None, "only that page");
-    // Three vectors, one doorbell: one record.
     d.allow_msi(0x2800_0010).unwrap();
     d.allow_msi(0x2800_0ff8).unwrap();
 }
@@ -164,15 +161,12 @@ fn mapping_the_same_buffer_twice_changes_nothing_the_unit_could_have_cached() {
     assert_eq!(unit.flushed(), 1);
     d.map(0x8000_0000, 0x1000, Direction::Bidirectional).unwrap();
     assert_eq!(unit.flushed(), 1, "the entry did not change");
-    // Both records are live.
     assert_eq!(d.map(0x8000_4000, 0x1000, Direction::ToDevice), Err(DmaError::TableFull));
 }
 
 #[test]
 fn a_page_that_was_not_present_is_flushed_when_it_becomes_present() {
-    // A unit in caching mode (VT-d CAP.CM, AMD-Vi NpCache) may hold a
-    // cached "not present" for the page: every flavour's first mapping of a
-    // page, with nothing there before, asks the unit to drop it.
+    // First mappings invalidate cached "not present" entries (VT-d CAP.CM, AMD-Vi NpCache).
     for (kind, levels) in [(PtKind::Vtd, 4), (PtKind::AmdVi, 4), (PtKind::RiscvSv, 3), (PtKind::ArmLpae, 4)] {
         let (mem, unit) = (TestMem::leak(), FakeUnit::leak(kind, levels));
         let mut d: IoDomain<4> = domain(unit, mem);
@@ -200,14 +194,12 @@ fn an_address_the_table_cannot_cover_is_refused_and_leaves_no_entry() {
     let (mem, unit) = (TestMem::leak(), FakeUnit::leak(PtKind::RiscvSv, 3));
     let mut d: IoDomain<1> = domain(unit, mem);
     assert_eq!(d.map(1 << 40, 0x1000, Direction::ToDevice), Err(DmaError::OutsideRam));
-    // The refused mapping kept no record: the only one is free.
     assert_eq!(d.map(0x8000_0000, 0x1000, Direction::ToDevice), Ok(DmaAddr(0x8000_0000)));
 }
 
 #[test]
 fn running_out_of_table_memory_rolls_the_mapping_back() {
     let (mem, unit) = (TestMem::leak(), FakeUnit::leak(PtKind::RiscvSv, 3));
-    // Two records: the failed mapping, if it were kept, would fill the second.
     let mut d: IoDomain<2> = domain(unit, mem);
     d.map(0x8000_0000, 0x1000, Direction::ToDevice).unwrap(); // root + 2 tables
     mem.set_limit(mem.count());
@@ -248,13 +240,13 @@ fn a_function_translates_only_once_its_driver_enabled_its_domain() {
     let mem = TestMem::leak();
     let mut d = IoDomain::<8>::new(0x18, Flavour::Riscv, unit.fmt, unit, mem, true).unwrap();
     assert!(!d.enabled());
-    assert_eq!(azos_iommu::settle(true, d.enabled()), azos_iommu::Settled::PassThrough);
-    assert_eq!(azos_iommu::settle(false, d.enabled()), azos_iommu::Settled::Blocked);
+    assert_eq!(azos_iommu::settle(true, d.enabled(), false), azos_iommu::Settled::PassThrough);
+    assert_eq!(azos_iommu::settle(false, d.enabled(), false), azos_iommu::Settled::Blocked);
     d.enable().unwrap();
     assert!(d.enabled());
-    assert_eq!(azos_iommu::settle(true, d.enabled()), azos_iommu::Settled::Translating);
+    assert_eq!(azos_iommu::settle(true, d.enabled(), false), azos_iommu::Settled::Translating);
     // A driver that gave up after enabling is no driver.
-    assert_eq!(azos_iommu::settle(false, d.enabled()), azos_iommu::Settled::Blocked);
+    assert_eq!(azos_iommu::settle(false, d.enabled(), false), azos_iommu::Settled::Blocked);
 }
 
 #[test]
@@ -266,7 +258,33 @@ fn a_flush_that_failed_is_reported_by_unmap() {
     assert_eq!(d.unmap(bus, 4096), Err(DmaError::Iommu));
 }
 
-// ── A storage controller's pages through its domain (`IOMMU_STORAGE_TRANSLATE`) ──
+#[test]
+fn an_unmap_that_fails_midway_keeps_the_domain_non_empty() {
+    let (mem, unit) = (TestMem::leak(), FakeUnit::leak(PtKind::RiscvSv, 3));
+    let mut d: IoDomain<2> = domain(unit, mem);
+    let bus = d.map(0x801f_f000, 0x2000, Direction::ToDevice).unwrap();
+    let l1 = unit.fmt.entry_pa(read64(mem.page(0), 2));
+    write64(l1, 1, 0x7);
+    assert_eq!(d.unmap(bus, 0x2000), Err(DmaError::Iommu));
+    assert!(!d.is_empty(), "the first page is unmapped but the second may still be reachable");
+    assert_eq!(d.unmap(bus, 0x2000), Err(DmaError::Iommu), "the buffer stays recorded so the unmap can be retried");
+}
+
+#[test]
+fn lazy_unmap_retry_forces_flush() {
+    let (mem, unit) = (TestMem::leak(), FakeUnit::leak(PtKind::RiscvSv, 3));
+    let mut d: IoDomain<2> = domain(unit, mem).with_invalidation(Invalidation::Lazy { batch: 8, flush_ms: 10 });
+    let bus = d.map(0x801f_f000, 0x2000, Direction::ToDevice).unwrap();
+    let l1 = unit.fmt.entry_pa(read64(mem.page(0), 2));
+    let good = read64(l1, 1);
+    write64(l1, 1, 0x7);
+    assert_eq!(d.unmap(bus, 0x2000), Err(DmaError::Iommu));
+    assert_eq!(unit.flushed(), 1, "the failed unmap flushed nothing");
+    write64(l1, 1, good);
+    d.unmap(bus, 0x2000).unwrap();
+    assert_eq!(unit.flushed(), 2, "the page the failed unmap dropped may still be cached");
+    assert!(d.is_empty());
+}
 
 mod storage {
     use super::{domain, walk, FakeUnit, RW};
@@ -287,6 +305,9 @@ mod storage {
         fn unmap(&self, bus: DmaAddr, len: usize) -> Result<(), DmaError> {
             self.0.lock().unwrap().unmap(bus, len)
         }
+        fn settle(&self) -> Result<(), DmaError> {
+            self.0.lock().unwrap().settle()
+        }
         fn coherent(&self) -> bool {
             true
         }
@@ -301,27 +322,23 @@ mod storage {
         }
     }
 
-    /// With `IOMMU_STORAGE_TRANSLATE` the storage drivers get a translating
-    /// domain; without it they stay in pass-through; the drivers that always
-    /// mapped their DMA are unaffected. Canary: `storage-pass-through-canary`.
+    /// A driver that declares it maps all its DMA gets a domain of its own; one that does not hands the device
+    /// physical addresses and stays unconfined; no driver blocks; an opt-out or the unit's own function passes.
+    /// Canary: `declared-dma-ignored-canary` places a declaring driver as a physical-address one.
     #[test]
-    fn the_storage_drivers_translate_only_with_the_option() {
-        for d in ["nvme", "ahci"] {
-            assert!(azos_iommu::maps_its_dma(d, true), "{d} with the option");
-            assert!(!azos_iommu::maps_its_dma(d, false), "{d} without it");
-        }
-        for d in ["virtio-net-pci", "virtio-gpu-pci", "virtio-snd-pci", "e1000e", "igc", "xhci"] {
-            assert!(azos_iommu::maps_its_dma(d, false) && azos_iommu::maps_its_dma(d, true), "{d}");
-        }
-        assert!(!azos_iommu::maps_its_dma("dw-mshc", true), "a driver that hands physical addresses stays in pass-through");
+    fn only_declared_drivers_get_domains() {
+        use azos_iommu::{place, Placement};
+        assert_eq!(place(false, false, Some(true)), Placement::Translate);
+        assert_eq!(place(false, false, Some(false)), Placement::Unconfined, "a driver that hands physical addresses");
+        assert_eq!(place(false, false, None), Placement::Block, "no kernel driver");
+        assert_eq!(place(true, false, Some(true)), Placement::Bypass, "IOMMU_BYPASS wins");
+        assert_eq!(place(false, true, None), Placement::Bypass, "the unit's own function");
     }
 
-    /// **Discriminates.** What NVMe does at bring-up: its queue and staging
-    /// pages are mapped, the domain is enabled, and then the controller
-    /// reaches those pages and no other (the audit's PRP2 at an unmapped
-    /// page); a failed bring-up takes the pages back first.
+    /// Map queue and staging pages before enabling the domain. A failed bring-up must unwind the mapped pages.
+    /// Test that an unmapped PRP2 stays unreachable.
     #[test]
-    fn a_controller_reaches_the_pages_its_driver_mapped_and_nothing_else() {
+    fn controller_reaches_only_mapped_pages() {
         let (mem, unit) = (TestMem::leak(), FakeUnit::leak(PtKind::RiscvSv, 3));
         let dom = Locked(Mutex::new(domain::<16>(unit, mem)));
         let mut log: MapLog<8> = MapLog::new();

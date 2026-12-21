@@ -46,10 +46,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_crng"
+version = "0.1.0"
+
+[[package]]
 name = "azos_decision"
 version = "0.1.0"
 dependencies = [
  "azos_common",
+ "azos_crng",
  "azos_limits_core",
  "azos_records",
  "azos_seclog",
@@ -101,6 +106,7 @@ version = "0.1.0"
 dependencies = [
  "azos_abi",
  "azos_bytepipe",
+ "azos_crng",
  "azos_devif",
  "azos_idl",
  "azos_ktest",

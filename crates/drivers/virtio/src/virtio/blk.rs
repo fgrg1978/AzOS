@@ -1,51 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! VirtIO block device, driven by the block request layer.
+//! VirtIO block device. The request layer claims a slot and waits in
+//! [`HwQueue::wait`]. This driver submits on a virtqueue under that queue's
+//! lock and reports the completion. Nothing waits while a driver lock is held.
 //!
-//! The device is a [`HwQueue`](azos_drv_api::block::HwQueue): the request
-//! layer (`azos_drv_block::queue`) claims a slot, starts a command on it,
-//! reaps the completions and copies a read's data out; this file puts the
-//! command on a virtqueue and reports what the device finished. There is no
-//! synchronous read/write path here any more, and no waiting under a driver
-//! lock: a command is submitted under its queue's lock, and the layer waits
-//! for it in [`HwQueue::wait`] (the completion interrupt) with none held.
+//! With `VIRTIO_BLK_F_MQ`, [`proto::queues_used`] caps the device's queue
+//! count at `VIRTIO_BLK_QUEUES` and `NR_CPUS`. Slot `t` belongs to queue
+//! `t mod queues`. [`HwQueue::claim`] prefers the caller's CPU modulo the
+//! queue count, then tries the other queues. All queues share one interrupt
+//! waiter. Multiple callers can reap completions concurrently.
 //!
-//! # Queues
+//! Read and write are header, data, status. The data descriptor points at the
+//! slot's staging buffer, never caller memory: a request in the avail ring
+//! cannot be cancelled, and a late DMA into a popped frame would corrupt
+//! unrelated state. Flush is header, status, and is sent only when
+//! `VIRTIO_BLK_F_FLUSH` was offered (virtio 1.2 section 5.2.6.2). Otherwise
+//! the command is `Unsupported`. With `BLK_DISCARD` not off, discard is
+//! header, one 16-byte segment and status, up to `max_discard_sectors`.
+//! There is no per-request FUA bit, so the capabilities say so and the layer
+//! refuses a request that asks. `WRITE_ZEROES` is not negotiated, because
+//! nothing asks for it.
 //!
-//! With `VIRTIO_BLK_F_MQ` offered and Kconfig `VIRTIO_BLK_QUEUES` above one,
-//! the driver sets up `min(num_queues, VIRTIO_BLK_QUEUES, NR_CPUS)` request
-//! queues. Slot `t` belongs to queue `t mod queues` (see
-//! [`blk_proto::queue_of`](super::blk_proto::queue_of)); [`HwQueue::claim`]
-//! hands a task a slot of its CPU's queue first, so two CPUs submit on two
-//! rings, each with its own lock and used ring, while a slot of their own is
-//! free. A virtio-mmio device has one interrupt line whatever the queue count,
-//! so there is one reaper and one waiter, as for NVMe.
+//! A timeout triggers a reset over the same rings while the per-boot
+//! `DEVICE_TIMEOUT_RESETS` budget lasts. The next timeout latches the driver dead.
 //!
-//! # Commands
-//!
-//! * Read, write: header | data | status. The data descriptor always points at
-//!   the slot's driver-owned staging buffer, never at a caller's memory: a
-//!   request cannot be cancelled once it is in the avail ring, and a late DMA
-//!   into a popped stack frame would corrupt unrelated state.
-//! * Flush (`VIRTIO_BLK_T_FLUSH`): header | status; a device that did not
-//!   offer `VIRTIO_BLK_F_FLUSH` is never sent one (virtio 1.2 section 5.2.6.2)
-//!   and the command is reported `Unsupported`.
-//! * Discard (`VIRTIO_BLK_T_DISCARD`, Kconfig `BLK_DISCARD` not off): header |
-//!   one 16-byte segment | status, up to the device's `max_discard_sectors`.
-//! * No FUA: virtio-blk has no per-request bit for it, so the capabilities say
-//!   so and the layer refuses a request that asks. `WRITE_ZEROES` is not
-//!   negotiated: nothing in the kernel asks for it.
-//!
-//! A command that does not complete within its budget resets the device and
-//! programs it again over the same rings, once per boot; the next one latches
-//! the driver dead: see [`timed_out`] and `azos_drv_api::recovery`.
-//!
-//! Observed on QEMU 11.0 (blklogwrites log of a boot): while FLUSH is NOT
-//! negotiated QEMU runs its cache writethrough and follows every write with a
-//! host flush; once it IS negotiated the cache is writeback and only the
-//! driver's `T_FLUSH` requests reach the backing file. So negotiating FLUSH
-//! makes every path that does not flush less durable on QEMU than it was
-//! before; the callers that claim durability flush.
+//! In a QEMU 11.0 boot trace (`blklogwrites`), each write triggered a host
+//! flush with FLUSH unnegotiated. With FLUSH negotiated, host flushes followed
+//! explicit `T_FLUSH` requests. Callers that need durability issue a flush.
 
 use super::blk_proto as proto;
 use super::{
@@ -70,35 +51,28 @@ use azos_records::kprintln;
 use azos_sync::kmutex::Mutex;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
-// ---- Constants ----
-
-// Sourced from `super` (`virtio::mod`'s `VIRTIO_MMIO_*`, ISA-selected there)
-// instead of a local literal: the same definition `net.rs`/`rng.rs` use.
+// The MMIO window comes from the parent module, so the ISA selection is not copied here.
 use super::VIRTIO_MMIO_BASE;
 use super::VIRTIO_MMIO_STRIDE as VIRTIO_MMIO_STEP;
 use super::VIRTIO_MMIO_COUNT;
 
 pub use azos_virtio_proto::blk::SECTOR_SIZE;
 
-/// Request queues the driver has room for (Kconfig `VIRTIO_BLK_QUEUES`).
+/// How many request queues the driver has room for (`VIRTIO_BLK_QUEUES`).
 const MAXQ: usize = azos_limits::VIRTIO_BLK_QUEUES as usize;
-/// Commands the driver has room for in flight (Kconfig `VIRTIO_BLK_INFLIGHT`);
-/// how many are usable is `BlkDev::slots`.
+/// The tables hold this many in-flight commands (`VIRTIO_BLK_INFLIGHT`). `BlkDev::slots` is how many are usable.
 const SLOTS: usize = azos_limits::VIRTIO_BLK_INFLIGHT as usize;
 const _: () = assert!(SLOTS >= 1 && SLOTS <= HW_TAGS_MAX && MAXQ >= 1 && MAXQ <= 4);
 const _: () = assert!(proto::DESCS_PER_REQUEST * 5 <= VIRTIO_QUEUE_SIZE);
 
-/// Sectors per slot's staging buffer (Kconfig `VIRTIO_BLK_SLOT_KB`): the
-/// largest transfer one command carries.
+/// Sectors in one slot's staging buffer (`VIRTIO_BLK_SLOT_KB`). That is the largest transfer one command carries.
 const BLK_DMA_SECTORS: usize = azos_limits::VIRTIO_BLK_SLOT_KB as usize * 1024 / SECTOR_SIZE;
 const BLK_DMA_BYTES:   usize = BLK_DMA_SECTORS * SECTOR_SIZE;
 const _: () = assert!(BLK_DMA_SECTORS >= 8 && BLK_DMA_BYTES >= proto::DISCARD_SEG_BYTES);
 
-// What a slot runs, for the status mapping and its budget
-// (`proto::budget_us`).
 use proto::{OP_DATA, OP_DISCARD, OP_FLUSH};
 
-// ---- Request structures (repr(C, packed) to match device ABI) ----
+// The header is packed so it matches the virtio-blk request on the wire.
 
 #[repr(C, packed)]
 struct BlkReqHdr {
@@ -107,30 +81,25 @@ struct BlkReqHdr {
     sector:   u64,
 }
 
-// ---- Device state ----
-
-/// What bring-up learned; written once under [`BLK_LOCK`] before `READY` is
-/// set and only read after.
+/// Initialized under [`BLK_LOCK`] before `READY`. A rebind refreshes the DMA addresses.
 struct BlkDev {
     vdev:     VirtioDev,
-    /// The DMA domain the device sits in, and the bus address of the first
-    /// slot of each static array below (slot `i` is at `base + i * stride`).
+    /// The device's DMA domain, plus the bus address of slot 0 (`base + i * stride`).
     dma:        Dma,
     hdr_bus:    u64,
     status_bus: u64,
     buf_bus:    u64,
-    /// Sectors on the medium.
+    /// The medium holds this many sectors.
     capacity:  u64,
     readonly:  bool,
-    /// `VIRTIO_BLK_F_FLUSH` negotiated: `T_FLUSH` may be sent.
+    /// When `VIRTIO_BLK_F_FLUSH` is negotiated, `T_FLUSH` may be sent.
     flush:     bool,
-    /// The largest discard in sectors; 0: none.
+    /// Largest discard the driver will issue, in sectors. Zero disables discard.
     discard_max: u32,
-    /// Request queues in use, and slots usable (`<= SLOTS`).
+    /// How many request queues are in use, and how many slots are usable (at most `SLOTS`).
     queues:    usize,
     slots:     usize,
-    /// Feature word 0 the driver accepted: a reset device must accept the
-    /// same again ([`reprogram`]).
+    /// This is feature word 0 accepted at bring-up. A reset device must accept the same word again.
     accepted:  u32,
 }
 
@@ -149,39 +118,30 @@ static mut BLK_DEV: BlkDev = BlkDev {
     accepted:   0,
 };
 
-/// `init_at` completed; the queues are usable.
+/// Set once `init_at` has completed and the queues are usable.
 static READY: AtomicBool = AtomicBool::new(false);
-/// Live, being reset after a timeout, or latched dead (resets spent, or a
-/// protocol violation): the timeout policy, Kconfig `DEVICE_TIMEOUT_RESETS`.
+/// The device is live, resetting after a timeout, or latched dead.
+/// `DEVICE_TIMEOUT_RESETS` is how many resets are allowed.
 static RECOVERY: Recovery = Recovery::new(Class::Block, "virtio-blk", azos_limits::DEVICE_TIMEOUT_RESETS as u8);
 
 /// Serialises bring-up and the reads of the device's identity.
 static BLK_LOCK: Mutex<()> = Mutex::new(());
 
-/// One lock per request queue: building and submitting a chain, reaping the
-/// used ring and freeing a completed chain's descriptors. On SMP two harts
-/// doing that on one queue concurrently would corrupt the free-descriptor
-/// accounting and race the ring indices. **Never held across the device
-/// request**: a command is submitted under it, and the wait
-/// is the request layer's, with none held. The sections are a few hundred
-/// instructions with no wait on the device.
+/// One lock per queue covers the chain, the used ring and the free-descriptor list.
+/// Two harts on one queue would corrupt that accounting. Never held across the device wait.
 static QLOCK: [Mutex<()>; MAXQ] = [const { Mutex::new(()) }; MAXQ];
 
-/// The request queues. Queue `q` is touched only under `QLOCK[q]`.
+/// Queue `q` is touched only under `QLOCK[q]`.
 static mut VQS: [Virtq; MAXQ] = [const { Virtq::zeroed() }; MAXQ];
 
-// ---- DMA staging slots ----
-//
-// The device is NEVER handed a pointer into caller memory (see the module
-// doc). Slot `i` is `BLK_REQ_HDR[i]`, `BLK_DMA_BUF[i]` and `BLK_STATUS[i]`,
-// static storage whose lifetime is the lifetime of the kernel.
+// The device is never given a pointer into caller memory. These arrays are
+// the only bytes a command's descriptors name.
 
 #[repr(C, align(512))]
 struct DmaBuf([u8; BLK_DMA_BYTES]);
 
-/// A header or a status byte alone in its cache line(s): behind a
-/// non-coherent device, cleaning or flushing one slot's line must not touch
-/// a neighbour's bytes while the device is writing them.
+/// Alone in its cache line. Behind a non-coherent device, cleaning one slot
+/// must not touch a neighbour the device is still writing.
 #[repr(C, align(128))]
 struct Padded<T>(T);
 
@@ -194,48 +154,42 @@ const HDR_STRIDE:    u64 = core::mem::size_of::<Padded<BlkReqHdr>>() as u64;
 const STATUS_STRIDE: u64 = core::mem::size_of::<Padded<u8>>() as u64;
 const BUF_STRIDE:    u64 = core::mem::size_of::<DmaBuf>() as u64;
 
-/// The chain a slot's command is in: its head and descriptors, and what the
-/// device will have written. Touched under the slot's queue lock.
+/// Head, descriptors and expected read length of the slot's command. The queue lock covers it.
 #[derive(Clone, Copy)]
 struct Chain {
     head:  usize,
     descs: [usize; proto::DESCS_PER_REQUEST],
     n:     usize,
-    /// Bytes the device writes into the staging buffer (a read's data).
+    /// Bytes the device writes into the staging buffer for a read.
     read_len: usize,
 }
 
 static mut CHAINS: [Chain; SLOTS] =
     [const { Chain { head: usize::MAX, descs: [0; proto::DESCS_PER_REQUEST], n: 0, read_len: 0 } }; SLOTS];
 
-/// Slot ownership: bit `i` set while a command owns slot `i` (from `claim`
-/// until `release`).
+/// Bit `i` is set while a command owns slot `i`, from `claim` until `release`.
 static SLOT_BUSY: AtomicU32 = AtomicU32::new(0);
 /// A command is in the device or finished and not yet released.
 static SLOT_INFLIGHT: [AtomicBool; SLOTS] = [const { AtomicBool::new(false) }; SLOTS];
-/// The device posted the command's completion (its status byte is in
-/// `SLOT_STATUS`).
+/// The device posted the completion. The status byte is in `SLOT_STATUS`.
 static SLOT_DONE: [AtomicBool; SLOTS] = [const { AtomicBool::new(false) }; SLOTS];
 /// `reap` reported the completion to the layer.
 static SLOT_REPORTED: [AtomicBool; SLOTS] = [const { AtomicBool::new(false) }; SLOTS];
 static SLOT_STATUS: [AtomicU8; SLOTS] = [const { AtomicU8::new(proto::S_PENDING) }; SLOTS];
 static SLOT_OP: [AtomicU8; SLOTS] = [const { AtomicU8::new(OP_DATA) }; SLOTS];
-/// Timebase tick at which a command not done is out of its budget.
+/// The timebase tick at which an unfinished command is out of its budget.
 static SLOT_DEADLINE: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
-/// The stall credit when each slot's command was submitted.
+/// The stall credit captured when the slot's command was submitted.
 static SLOT_CREDIT: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
-/// The time the guest did not run while commands were in flight: a command's
-/// budget is time the device was left to answer, not wall-clock
-/// (`StallClock`).
+/// Guest time lost while commands were in flight. A budget counts time the device was left to answer, not wall-clock.
 static STALL: StallClock = StallClock::new();
 
-/// Is a command in the device whose budget is running (submitted, not yet
-/// answered)? Only then is a gap between two looks time it was left to answer.
+/// True when a submitted command is still unanswered, so a gap between looks is time the device was left to answer.
 fn waiting_on_device() -> bool {
     (0..SLOTS).any(|t| SLOT_INFLIGHT[t].load(Ordering::Acquire) && !SLOT_DONE[t].load(Ordering::Acquire))
 }
 
-/// A slot's flags, as [`report_once`] reads them.
+/// These are the slot flags [`report_once`] reads.
 pub struct ReportFlags<'a> {
     pub inflight: &'a AtomicBool,
     pub done: &'a AtomicBool,
@@ -249,14 +203,11 @@ pub fn set_reap_unlocked(on: bool) {
     REAP_UNLOCKED.store(on, Ordering::Relaxed);
 }
 
-/// Should this reaper report the slot's command? `Some(done)` to one reaper per
-/// command: `done` when the device posted it, otherwise it died with the
-/// command in it (`dead`).
-///
-/// Reapers run concurrently. A second report would reach the layer after it
-/// released the slot and end the slot's next command while the device still
-/// holds it, so the check and the set are under `lock`. `checked` runs between
-/// them, where the ktest puts the second reaper.
+/// Returns `Some(done)` to one reaper per command: `done` when the device
+/// posted it, otherwise the device died with the command still in it.
+/// A second report would end the slot's next command while the device still
+/// holds it, so the check and the set run under `lock`. `checked` runs
+/// between them, where the ktest puts the second reaper.
 pub fn report_once(lock: &Mutex<()>, f: ReportFlags<'_>, dead: bool, checked: impl FnOnce()) -> Option<bool> {
     let unlocked = azos_limits::CANARY_RUNTIME && REAP_UNLOCKED.load(Ordering::Relaxed);
     let _g = (!unlocked).then(|| lock.lock());
@@ -288,7 +239,7 @@ fn watch() -> u64 {
     now
 }
 
-/// Take a free slot, those of queue `pref` first. `None`: all taken.
+/// Take a free slot, preferring queue `pref`. Returns `None` when every slot is taken.
 fn slot_take(pref: usize, queues: usize, slots: usize) -> Option<usize> {
     for pass in 0..2 {
         for t in 0..slots {
@@ -308,52 +259,38 @@ fn slot_give(t: usize) {
     SLOT_BUSY.fetch_and(!(1u32 << t), Ordering::SeqCst);
 }
 
-// ---- Completion by interrupt ----
-//
-// The device raises its virtio-mmio line when it posts a used-ring entry.
-// Once the kernel has wired that line (`set_irq_mode`, after the interrupt
-// controller routes it), the layer's reaper SLEEPS in [`HwQueue::wait`] until
-// the line's handler (`irq`) wakes it, instead of spinning on the used rings:
-// no CPU is spent waiting, and under `-icount` host disk latency no longer
-// turns into guest instructions. The handler only acknowledges the device and
-// wakes the waiter by TID (a wake that lands before the waiter blocks is
-// stamped and its block returns at once, so none is lost); the waiter reaps
-// the rings itself, under the queue locks. Bounded: the layer sleeps one
-// slice at a time, and a waiter that cannot block (no scheduler yet,
-// interrupts or preemption off: early boot, the panic path) spins.
+// Once `set_irq_mode` has wired the virtio-mmio line, [`HwQueue::wait`]
+// sleeps until `irq` wakes it, so host disk latency is not spent as guest
+// instructions. The handler only acknowledges the device and wakes the
+// waiter by task id. A wake that lands before the block is kept. The waiter
+// reaps under the queue locks, one slice at a time. A waiter that cannot
+// block (early boot, or the panic path) spins.
 
-/// The wired line (`u32::MAX` while polled), and the device's MMIO base for
-/// the handler's acknowledge.
+/// The wired line (`u32::MAX` while polled) and the MMIO base the handler acknowledges.
 static IRQ_LINE: AtomicU32 = AtomicU32::new(u32::MAX);
 static IRQ_BASE: AtomicUsize = AtomicUsize::new(0);
-/// Interrupts taken / waits that slept (diagnostics, `blk_irq_counts`).
+/// Interrupts taken, and waits that slept. `blk_irq_counts` reads both.
 static IRQ_TAKEN: AtomicU32 = AtomicU32::new(0);
 static IRQ_SLEPT: AtomicU32 = AtomicU32::new(0);
-/// The task asleep in [`HwQueue::wait`] (0: none). The layer lets one task at
-/// a time in there.
+/// The task asleep in [`HwQueue::wait`], or 0. The layer admits one task at a time.
 static WAITER: DeviceWait = DeviceWait::new();
 azos_common::ro_hook! {
-    /// The kernel's hook: block the caller until woken or `deadline` (timebase
-    /// ticks), `false` when it cannot block.
+    /// Block until woken or `deadline` (timebase ticks). `false` when the caller cannot block.
     static BLOCK_FN: fn(u64) -> bool;
 }
 azos_common::ro_hook! {
-    /// The kernel's hook: wake task `tid`.
+    /// The kernel's hook that wakes task `tid`.
     static WAKE_FN: fn(u32);
 }
 
-/// The virtio-mmio slot `init` found the device in (`usize::MAX`: none).
+/// The virtio-mmio slot `init` found the device in. `usize::MAX` means none.
 static FOUND_SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
 
-/// The transport of a device taken out of service by [`park`] (0: none): its
-/// rings and DMA mappings are kept, and [`init_at`] at the same base gives
-/// them to the device again instead of allocating new ones.
+/// Base of a device [`park`] took out of service (0: none). Its rings and DMA mappings are reused, not allocated again.
 static PARKED: AtomicUsize = AtomicUsize::new(0);
 
-/// The transport of a device an unbind let go of ([`release`]): parked, and
-/// its rings and buffers taken out of its DMA domain, so the device can be
-/// handed on. `claim` answers `Dead`; [`init_at`] at the same base maps them
-/// again.
+/// Base recorded after [`release`] attempts all unmaps (0 means none).
+/// `claim` answers `Dead`. [`init_at`] at that base remaps the rings and buffers.
 static RELEASED: AtomicUsize = AtomicUsize::new(0);
 
 fn mmio_base() -> Option<usize> {
@@ -363,8 +300,7 @@ fn mmio_base() -> Option<usize> {
     Some(unsafe { (*(&raw const BLK_DEV)).vdev.base } as usize)
 }
 
-/// `(slot, physical address)` of the virtio-mmio transport the block device
-/// is on, once `init` succeeded: the kernel maps it to its interrupt line.
+/// Slot and physical address of the virtio-mmio block device, once `init` succeeded, for the interrupt map.
 pub fn mmio_slot() -> Option<(usize, usize)> {
     mmio_base()?;
     let i = FOUND_SLOT.load(Ordering::Acquire);
@@ -372,47 +308,46 @@ pub fn mmio_slot() -> Option<(usize, usize)> {
     Some((i, VIRTIO_MMIO_BASE + i * VIRTIO_MMIO_STEP))
 }
 
-/// Take completions by interrupt on `line` from now on. Call BEFORE the
-/// interrupt controller enables `line` (its handler must already recognise
-/// it: [`irq`]); the device's pending interrupt is acknowledged here.
-pub fn set_irq_mode(line: u32, block_until: fn(u64) -> bool, wake: fn(u32)) {
-    if cfg!(feature = "blk-poll-canary") { return; }
-    let Some(base) = mmio_base() else { return; };
-    BLOCK_FN.set(block_until);
-    WAKE_FN.set(wake);
+/// Take completions by interrupt on `line`. Call before the controller enables
+/// `line` ([`irq`] must already recognise it). The pending interrupt is acknowledged here.
+/// A rebind after the boot seal reuses the installed hooks.
+/// `false` leaves the driver polled and `irq` blind to `line`: the caller must not enable it.
+#[must_use]
+pub fn set_irq_mode(line: u32, block_until: fn(u64) -> bool, wake: fn(u32)) -> bool {
+    if cfg!(feature = "blk-poll-canary") { return false; }
+    let refused = !cfg!(feature = "blk-irq-open-canary");
+    let Some(base) = mmio_base() else { return !refused; };
+    if BLOCK_FN.ensure(block_until).and(WAKE_FN.ensure(wake)).is_err() { return !refused; }
     IRQ_BASE.store(base, Ordering::Release);
     IRQ_LINE.store(line, Ordering::Release);
-    // Every completion so far raised the line and nobody acknowledged it:
-    // clear it now, so a level line is not asserted the moment the
-    // controller enables it, and an edge line can rise again.
+    // Clear the line now: a level line would stay asserted when the controller
+    // enables it, and an edge line must be able to rise again.
     // SAFETY: as in `irq`.
     unsafe {
         let b = base as *mut u32;
         let status = mmio_read(b, VIRTIO_MMIO_INTERRUPT_STATUS);
         mmio_write(b, VIRTIO_MMIO_INTERRUPT_ACK, status);
     }
+    true
 }
 
-/// Back to polled completions: the interrupt controller refused to enable
-/// the line [`set_irq_mode`] named, so no interrupt will come and a wait must
-/// poll again instead of sleeping to its deadline.
+/// Return to polling. The controller refused `line`, so a wait must not sleep until its deadline.
 pub fn irq_mode_off() {
     IRQ_LINE.store(u32::MAX, Ordering::Release);
 }
 
-/// `true` once completions come by interrupt.
+/// Returns `true` once completions come by interrupt.
 pub fn irq_mode() -> bool {
     IRQ_LINE.load(Ordering::Acquire) != u32::MAX
 }
 
-/// `(interrupts taken, waits that slept)`.
+/// Interrupts taken, then waits that slept.
 pub fn blk_irq_counts() -> (u32, u32) {
     (IRQ_TAKEN.load(Ordering::Relaxed), IRQ_SLEPT.load(Ordering::Relaxed))
 }
 
-/// The interrupt handler's arm for `line` (interrupt context, any CPU):
-/// `None` when the line is not this device's; otherwise acknowledge the
-/// device and wake the sleeping waiter, `Some(true)` when there was one.
+/// Handler for `line`, in interrupt context on any CPU. `None` if it is not
+/// this device. Otherwise acknowledge and wake the waiter: `Some(true)` if one was asleep.
 pub fn irq(line: u32) -> Option<bool> {
     if line != IRQ_LINE.load(Ordering::Acquire) {
         return None;
@@ -437,26 +372,25 @@ pub fn irq(line: u32) -> Option<bool> {
     Some(false)
 }
 
-/// Timebase ticks of `ns` nanoseconds.
+/// How many timebase ticks `ns` nanoseconds are.
 fn ns_to_ticks(ns: u64) -> u64 {
     let f = azos_time::TIMER_FREQ;
     (ns / 1_000_000_000).saturating_mul(f).saturating_add((ns % 1_000_000_000) * f / 1_000_000_000)
 }
 
-/// Timebase tick `us` microseconds from now.
+/// The timebase tick `us` microseconds from now.
 fn deadline_after_us(us: u64) -> u64 {
     azos_time::now().saturating_add(us * azos_time::TIMER_FREQ / 1_000_000)
 }
 
-/// `blk-wait-probe` (the `lat-fat` smoke): waits for a completion, and those
-/// made with a `Mutex` held that the driver itself took on the way in:
-/// `QLOCK` across the device wait, the F1 shape.
+/// `blk-wait-probe` (the `lat-fat` smoke): completion waits, and waits taken
+/// with a driver `Mutex` held (`QLOCK` across the device wait, the F1 shape).
 #[cfg(feature = "blk-wait-probe")]
 static WAITS: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "blk-wait-probe")]
 static WAITS_LOCKED: AtomicU32 = AtomicU32::new(0);
 
-/// `(waits, waits with a driver Mutex held)`; the second must be 0.
+/// Waits, then waits taken with a driver Mutex held. The second must be 0.
 #[cfg(feature = "blk-wait-probe")]
 pub fn wait_probe_counts() -> (u32, u32) {
     (WAITS.load(Ordering::Relaxed), WAITS_LOCKED.load(Ordering::Relaxed))
@@ -470,22 +404,13 @@ fn caller_pi_held() -> u32 {
     { 0 }
 }
 
-// ---- Feature negotiation ----
-
-/// The device-status handshake for this device: reset, ACK, DRIVER, feature
-/// negotiation, FEATURES_OK. Same steps and order as `super::init`, which
-/// the other virtio drivers use; the difference is feature word 0.
-/// `super::init` acknowledges no word-0 feature, and for this device that
-/// matters: without `VIRTIO_BLK_F_FLUSH` the driver may not send
-/// `VIRTIO_BLK_T_FLUSH` (virtio 1.2 section 5.2.6.2), so nothing the kernel
-/// does could make a write durable on a device with a volatile cache.
-///
-/// Accepted from word 0: `F_FLUSH`, `F_RO` (a read-only medium is refused on
-/// the write path instead of failing per request), `F_MQ` when more than one
-/// queue may be used, and `F_DISCARD` when discard is compiled in. Word 1:
-/// `VIRTIO_F_VERSION_1` on a v2 transport, exactly as `super::init` does.
-///
-/// Returns `(offered, accepted)` feature word 0.
+/// Reset, ACK, DRIVER, features, FEATURES_OK. Unlike `super::init`, word 0 is
+/// acknowledged: without `VIRTIO_BLK_F_FLUSH` a `T_FLUSH` is forbidden
+/// (virtio 1.2 section 5.2.6.2) and a volatile cache cannot be made durable.
+/// Word 0 may include `F_FLUSH`, `F_RO` (writes are refused up front), `F_MQ`
+/// when more than one queue may be used, and `F_DISCARD` when it is compiled
+/// in. Word 1 is `VIRTIO_F_VERSION_1` on a version-2 transport. Returns
+/// `(offered, accepted)` for word 0.
 unsafe fn negotiate(dev: &mut VirtioDev) -> Result<(u32, u32), ()> {
     mmio_write(dev.base, VIRTIO_MMIO_STATUS, 0);
     if dev.version == 1 {
@@ -526,27 +451,19 @@ unsafe fn negotiate(dev: &mut VirtioDev) -> Result<(u32, u32), ()> {
     Ok((offered, accepted))
 }
 
-// ---- Bring-up ----
-
-/// Bring up the block device whose virtio-mmio transport is at `base`.
-///
-/// Called by the hardware bus when it binds `virtio-blk` to a device
-/// (`kernel/src/boot/hwbus.rs`); the driver serves one device, so a second
-/// call is refused while the first is up. `Err` also for a window that is
-/// not a block device, a device the driver latched dead, and a device whose
-/// handshake fails. The block layer binds it afterwards (`blkdev::init`).
+/// Bring up the block device at virtio-mmio `base`. One device: a second call
+/// is refused while the first is up. `Err` when the window is not a block
+/// device, the driver is latched dead, or the handshake fails.
 pub fn init_at(base: usize) -> Result<(), ()> {
     let _guard = BLK_LOCK.lock();
 
-    // A driver latched dead keeps its descriptors quarantined. Re-running
-    // init would re-arm that same device (DRIVER_OK) while the latch still
-    // blocks all I/O -- an inconsistent half-alive state. Refuse instead.
+    // A latched-dead driver keeps its descriptors. Bring-up would set
+    // DRIVER_OK while the latch still blocks I/O, so refuse.
     if RECOVERY.dead() {
         azos_records::kerr!("[VIRTIO-BLK] init refused: driver latched dead after timeout");
         return Err(());
     }
-    // One device: a second init would leak the ring pages (the PMM cannot
-    // reclaim them) and reset a live device mid-flight.
+    // A second init would leak the ring pages (they cannot be reclaimed) and reset a live device.
     if READY.load(Ordering::Acquire) {
         return Err(());
     }
@@ -588,13 +505,12 @@ pub fn init_at(base: usize) -> Result<(), ()> {
             azos_records::kerr!("[VIRTIO-BLK] Failed to initialize VirtIO device");
         })?;
 
-        // Read capacity from device config (offset 0 = uint64 capacity in sectors)
+        // Config offset 0 is the capacity in sectors.
         dev.capacity = read_config64(&dev.vdev, 0);
         dev.accepted = accepted;
         dev.readonly = accepted & proto::F_RO != 0;
         dev.flush    = accepted & proto::F_FLUSH != 0;
-        // Two distinct lines so a log tells "the device offered no flush"
-        // (nothing the driver can do) from "the driver did not take it".
+        // Two lines, so a log can tell a device that offered no flush from one the driver did not take.
         if dev.flush {
             kprintln!("[VIRTIO-BLK] flush: negotiated (write cache is volatile until T_FLUSH)");
         } else if offered & proto::F_FLUSH == 0 {
@@ -622,18 +538,15 @@ pub fn init_at(base: usize) -> Result<(), ()> {
             0
         };
 
-        // `capacity` is device-supplied and untrusted: a bogus value near
-        // u64::MAX would overflow the byte conversion, and overflow-checks are
-        // on in release (panic == board reset). Saturate instead.
+        // `capacity` is device-supplied. Near `u64::MAX` the byte conversion
+        // overflows, and overflow checks panic in release. Saturate.
         kprintln!("[VIRTIO-BLK] Disk: {} sectors ({} MB), {} of {} queues, {} slots, discard {}",
             dev.capacity,
             dev.capacity.saturating_mul(SECTOR_SIZE as u64) / (1024 * 1024),
             dev.queues, offered_queues, dev.slots,
             if dev.discard_max != 0 { "yes" } else { "no" });
 
-        // The device's DMA domain, and every buffer it will ever touch
-        // mapped through it: the request headers (the device reads), the
-        // status bytes (it writes) and the staging buffers (both).
+        // Map every buffer the device can touch, through its DMA domain.
         dev.dma = Dma::mmio(base);
         let dma = dev.dma;
         dev.hdr_bus = dma.map(
@@ -646,7 +559,6 @@ pub fn init_at(base: usize) -> Result<(), ()> {
             (&raw const BLK_DMA_BUF) as *const u8, SLOTS * BUF_STRIDE as usize, Direction::Bidirectional)
             .map_err(|_| azos_records::kerr!("[VIRTIO-BLK] staging buffers not mappable"))?;
 
-        // The request queues (queue indices 0..queues).
         for q in 0..dev.queues {
             virtq_init(&mut dev.vdev, q as u32, &mut (*(&raw mut VQS))[q], &dma).map_err(|_| {
                 azos_records::kerr!("[VIRTIO-BLK] Failed to initialize queue {}", q);
@@ -654,7 +566,6 @@ pub fn init_at(base: usize) -> Result<(), ()> {
         }
         dma.enable()?;
 
-        // Mark device as DRIVER_OK
         let s = mmio_read(dev.vdev.base, VIRTIO_MMIO_STATUS);
         mmio_write(dev.vdev.base, VIRTIO_MMIO_STATUS, s | VIRTIO_STATUS_DRIVER_OK);
     }
@@ -664,12 +575,10 @@ pub fn init_at(base: usize) -> Result<(), ()> {
     Ok(())
 }
 
-/// How long [`park`] waits for a tag the layer claimed before the device was
-/// parked to reach `start`.
+/// How long [`park`] waits for a tag claimed before the park to reach `start`.
 const PARK_CLAIM_WAIT_US: u64 = 10_000;
 
-/// Sleep about a millisecond (spin where the caller cannot block), not past
-/// `until` (timebase ticks).
+/// Sleep about a millisecond, or spin if the caller cannot block, and not past `until`.
 fn pause(until: u64) {
     let step = azos_time::now()
         .saturating_add((azos_time::TIMER_FREQ / 1000).max(1))
@@ -679,19 +588,17 @@ fn pause(until: u64) {
     }
 }
 
-/// Take the device at `base` out of service, letting the work already given
-/// to it finish: from here `claim` answers `Busy` (the layer keeps new
-/// requests), a tag already claimed is waited for until it is started, then
-/// READY is cleared (under `BLK_LOCK`, which orders it against a timeout's
-/// reset) and every queue lock is taken once, so no `start` is between its
-/// check and its submit. The commands in the device complete normally, within
-/// their own budgets; a timeout reset in progress finishes; then the device is
-/// reset and its stop confirmed (its DMA is over, no lock held while it
-/// confirms). Only a command still in the device past its budget ends `Reset`,
-/// under its queue's lock. The rings and mappings stay the driver's
-/// ([`PARKED`]): the system suspend and the first step of an unbind. `Err`
-/// for a device that is not this one or not up, and for one that never
-/// confirmed its reset (the driver latches dead: its memory is never reused).
+/// Take the device at `base` out of service and let work already given to it
+/// finish. `claim` answers `Busy`. Claimed tags have up to
+/// `PARK_CLAIM_WAIT_US` to start, then `READY` is cleared under `BLK_LOCK`
+/// (ordered against a timeout reset) and every queue lock is taken once, so no `start` sits
+/// between its check and its submit. Drain until the last outstanding deadline.
+/// If a timeout reset is still running after a bounded wait, restore service
+/// and return `Err`. Otherwise confirm the device reset with no lock held.
+/// Any remaining command ends `Reset` under its queue lock. Rings and
+/// mappings stay ([`PARKED`]) for suspend and the first step of an unbind.
+/// `Err` when this device is not up, or the reset is never confirmed: the
+/// driver latches dead and its memory is not reused.
 pub fn park(base: usize) -> Result<(), ()> {
     // SAFETY: bring-up wrote the state before `READY`; it is only read here.
     let dev = unsafe { &*(&raw const BLK_DEV) };
@@ -737,8 +644,7 @@ pub fn park(base: usize) -> Result<(), ()> {
         pause(until);
     }
     if RECOVERY.resetting() {
-        // A timeout reset is still programming the device: it stays in
-        // service (the reset brings it back) and the park is refused.
+        // A timeout reset is still programming the device, so the park is refused and it stays in service.
         let _guard = BLK_LOCK.lock();
         READY.store(true, Ordering::Release);
         PARKED.store(0, Ordering::Release);
@@ -770,13 +676,10 @@ pub fn park(base: usize) -> Result<(), ()> {
     Ok(())
 }
 
-/// Let go of the parked device at `base` for good: its request headers,
-/// status bytes, staging buffers and rings are unmapped from its DMA domain
-/// (the memory stays the driver's), so a ring-3 or another driver given the
-/// device cannot reach it. From here `claim` answers `Dead`; [`init_at`] at
-/// the same base maps everything again. `Err` for a device that is not parked
-/// here, and when the domain refused an unmap (the device is released all the
-/// same, and a bring-up maps everything again).
+/// Requires the device parked at `base`. Attempt to unmap its headers,
+/// status bytes, staging buffers and rings. If any unmap fails, return
+/// `Err` because the device may still reach that memory. After the unmap
+/// attempts, `claim` answers `Dead` and [`init_at`] remaps everything.
 pub fn release(base: usize) -> Result<(), ()> {
     let _guard = BLK_LOCK.lock();
     if PARKED.load(Ordering::Acquire) != base || base == 0 {
@@ -797,9 +700,8 @@ pub fn release(base: usize) -> Result<(), ()> {
         // SAFETY: the device is reset; the queue is the driver's.
         r = r.and(unsafe { virtq_unmap(&mut (*(&raw mut VQS))[q], &dma, dev.vdev.version == 1) });
     }
-    // Released either way: some cached bus addresses may be gone, so the next
-    // bring-up maps everything again (`remap_and_unpark`) and never programs
-    // the device over them.
+    // Released either way. A refused unmap may drop cached bus addresses, so
+    // the next bring-up maps everything again and never programs over them.
     PARKED.store(0, Ordering::Release);
     RELEASED.store(base, Ordering::Release);
     if r == Release::Partial {
@@ -810,8 +712,7 @@ pub fn release(base: usize) -> Result<(), ()> {
     Ok(())
 }
 
-/// Map the released device's memory again and put it back in service.
-/// Caller holds `BLK_LOCK`.
+/// Map the released device's memory again and put it back in service. Caller holds `BLK_LOCK`.
 fn remap_and_unpark() -> Result<(), ()> {
     // SAFETY: the device is released: reset, nothing submits, `BLK_LOCK` held.
     let dev = unsafe { &mut *(&raw mut BLK_DEV) };
@@ -829,14 +730,13 @@ fn remap_and_unpark() -> Result<(), ()> {
     unpark()
 }
 
-/// Give the parked device its rings again (a reset device, the same one: its
-/// features and size are checked) and put it back in service. Caller holds
-/// `BLK_LOCK`.
+/// Give the parked device its rings again. It was reset and must still be the
+/// same device: features and size are checked. Caller holds `BLK_LOCK`.
 fn unpark() -> Result<(), ()> {
     // SAFETY: the device is parked: nothing submits, and it is reset.
     let dev = unsafe { &*(&raw const BLK_DEV) };
     if !reprogram(dev, 0) {
-        // Not left parked (`claim` would answer `Busy` for ever): dead.
+        // Not left parked, or `claim` would answer `Busy` for ever. The driver goes dead instead.
         PARKED.store(0, Ordering::Release);
         latch_dead("the parked device would not program again", false);
         return Err(());
@@ -847,41 +747,27 @@ fn unpark() -> Result<(), ()> {
     Ok(())
 }
 
-/// Is the block device the bus bound up? (`blkdev::init`: the layer
-/// above asks, and a machine with no admitted virtio disk answers no.)
+/// Returns `Ok(())` when the virtio block device is ready.
 pub fn init() -> Result<(), ()> {
     if READY.load(Ordering::Acquire) { Ok(()) } else { Err(()) }
 }
 
-/// True while the driver may submit commands. False before `init_at`, while
-/// the device is reset, and forever once it is latched dead.
+/// True while commands may be submitted: after `init_at`, not during reset, and not once latched dead.
 fn usable() -> bool {
     READY.load(Ordering::Acquire) && RECOVERY.live()
 }
 
-// ---- The request queues ----
-
-/// Reset the device and latch the driver dead: the command timed out with
-/// the device's resets spent (`latched`: the policy already says dead), or a
+/// Reset the device and latch the driver dead. The command timed out with
+/// the resets spent (`latched` means the policy already says dead), or a
 /// completion arrived that was never submitted.
 ///
-/// A command may still be owned by the device. VirtIO has no cancel: the
-/// chain stays in the ring and the device may post it, and DMA into the
-/// header, the staging buffer and the status byte, at any point in the
-/// future. Three properties make that late write inert:
-///
-/// 1. Every buffer in a chain is driver-owned `static` storage, never a
-///    caller's memory. A late DMA cannot reach a popped stack frame.
-/// 2. The descriptors are deliberately NOT returned to the free list, and
-///    the slots are never released (`release` keeps a dead device's slots
-///    taken). Recycling them would let the stale completion land on a live
-///    chain.
-/// 3. The device is reset and the driver latched dead, so nothing ever
-///    submits again.
-///
-/// Reset first (stops the device touching guest memory per spec), then
-/// latch. The cost is that block I/O is disabled until reboot: on a
-/// safety-critical target, no disk beats silently wrong disk.
+/// VirtIO has no cancel. The chain stays in the ring, and the device may
+/// still DMA the header, the staging buffer and the status byte. That write
+/// stays inert: every buffer is driver-owned `static` storage, so it cannot
+/// reach a popped frame; the descriptors are not returned to the free list
+/// and a dead device's slots stay taken, so a stale completion cannot land
+/// on a live chain. Once latched, the driver requests a reset without waiting
+/// for confirmation. Block I/O stays off until reboot.
 fn latch_dead(reason: &str, latched: bool) {
     if !latched && !RECOVERY.latch() {
         return;
@@ -892,14 +778,13 @@ fn latch_dead(reason: &str, latched: bool) {
     azos_records::kerr!("[VIRTIO-BLK] Error: {} - device reset, block I/O disabled", reason);
 }
 
-/// Commands in `late` (a slot bitmap, every one in the device) ran out of
-/// their budget at tick `now`. The timeout policy decides: reset the device
-/// and program it again over the same rings, or, with the resets spent,
-/// latch it dead. The late commands end `Timeout`; a reset ends the others
-/// the device held `Reset`. Called by `reap` with no queue lock held. The
-/// READY check and the verdict are under `BLK_LOCK`, so a [`park`] either
-/// cleared READY first (nothing to reset here) or waits for this reset to
-/// finish before its own: a timeout never programs a parked device again.
+/// Commands in `late` (a slot bitmap, each one in the device) ran out of
+/// budget at tick `now`. Reset and program the same rings again, or, with
+/// the resets spent, latch the driver dead. The late commands end `Timeout`.
+/// A reset ends the others `Reset`. Called by `reap` with no queue lock held.
+/// The `READY` check and the verdict are under `BLK_LOCK`, so [`park`] has
+/// either cleared `READY` first or waits for this reset to finish. A timeout
+/// never programs a parked device again.
 fn timed_out(late: u32, now: u64) {
     let guard = BLK_LOCK.lock();
     if !READY.load(Ordering::Acquire) {
@@ -948,8 +833,7 @@ fn timed_out(late: u32, now: u64) {
     }
 }
 
-/// The commands in `late` end `Timeout`: their slots stay taken while the
-/// driver is dead (`release`).
+/// Commands in `late` end `Timeout`, and [`HwQueue::release`] leaves their slots taken while the driver is dead.
 fn mark_late(dev: &BlkDev, late: u32) {
     for t in 0..dev.slots {
         if late & (1 << t) != 0 {
@@ -959,14 +843,12 @@ fn mark_late(dev: &BlkDev, late: u32) {
     }
 }
 
-/// The device read back status 0 (it no longer touches the rings or the
-/// staging buffers): negotiate again, check it is the same device, give it
-/// every request queue over the memory it had, end the commands it held
-/// (`late` ones `Timeout`, the others `Reset`), and set DRIVER_OK. Each queue
-/// is emptied and its commands ended under its lock, so a `start` either
-/// submitted before (and its command is ended here) or finds the device being
-/// reset. `false`: the device is not the one that was brought up, or a queue
-/// did not program.
+/// The driver has read back status 0, so the device no longer touches the rings or the
+/// staging buffers. Negotiate again, require the same device, give it every
+/// queue over the same memory, end the commands it held (`late` as `Timeout`,
+/// the others as `Reset`), and set DRIVER_OK. Each queue is emptied under its
+/// lock, so a `start` either submitted already or sees the reset. `false` when
+/// the device is not the one brought up, or a queue did not program.
 fn reprogram(dev: &BlkDev, late: u32) -> bool {
     let mut vdev = dev.vdev;
     // SAFETY: the device is reset and nothing submits to it (the policy says
@@ -996,11 +878,10 @@ fn reprogram(dev: &BlkDev, late: u32) -> bool {
     true
 }
 
-/// Take every completion queue `q` has posted: free the finished chain's
-/// descriptors, read its status and mark the slot done. A completion naming no
-/// command in flight on this queue is a device not following the protocol (it
-/// would make some later command look complete before its DMA happened), so
-/// the driver latches dead. Caller holds `QLOCK[q]`.
+/// Take the completions queue `q` has posted, free each chain and mark the
+/// slot done. A completion that names no in-flight command on this queue
+/// would complete some later command before its DMA, so the driver latches
+/// dead. Caller holds `QLOCK[q]`.
 unsafe fn drain(q: usize) {
     let dev = &*(&raw const BLK_DEV);
     let vq = &mut (*(&raw mut VQS))[q];
@@ -1019,16 +900,14 @@ unsafe fn drain(q: usize) {
         for &d in &ch.descs[..ch.n] {
             virtq_free_desc(vq, d);
         }
-        // Behind a non-coherent device, drop the CPU's lines over what the
-        // device wrote: the status byte, and the data of a read.
+        // Behind a non-coherent device, drop lines over the status byte and any read data it wrote.
         dev.dma.sync_for_cpu((&raw const BLK_STATUS[t]) as *const u8, 1, Direction::FromDevice);
         if ch.read_len != 0 {
             dev.dma.sync_for_cpu((&raw const BLK_DMA_BUF[t]) as *const u8, ch.read_len, Direction::FromDevice);
         }
-        // The status byte was written by the device via DMA; read it volatile
-        // so the sentinel store at submit cannot be constant-propagated into
-        // the comparison. (Ordering: the acquire fence in `virtq_poll` sits
-        // between observing the used index and this read.)
+        // The device wrote the status by DMA. Read it volatile so the sentinel
+        // stored at submit is not constant-folded into the compare.
+        // `virtq_poll`'s acquire fence sits between the used index and this read.
         let st = proto::status_for_written(core::ptr::read_volatile(&raw const BLK_STATUS[t].0), ch.read_len, written);
         SLOT_STATUS[t].store(st, Ordering::Relaxed);
         SLOT_DONE[t].store(true, Ordering::Release);
@@ -1038,15 +917,13 @@ unsafe fn drain(q: usize) {
 /// The device has answered a discard (`hw_status` says how, once per boot).
 static DISCARD_ANSWERED: AtomicBool = AtomicBool::new(false);
 
-/// Map the device's status byte of a finished command to what the layer is
-/// told.
+/// Map a finished command's status byte to what the layer is told.
 fn hw_status(op: u8, st: u8) -> HwStatus {
     let s = proto::status_of(op == OP_DATA, st);
     if s == HwStatus::Io {
         azos_records::kerr!("[VIRTIO-BLK] Error: status {}", st);
     }
-    // The first discard's answer, once: a device that refuses the command
-    // switches the file system's discard off without a word otherwise.
+    // Log the first discard's answer once. A refusal turns file-system discard off, and would be silent otherwise.
     if op == OP_DISCARD && s != HwStatus::Io && !DISCARD_ANSWERED.swap(true, Ordering::Relaxed) {
         if s == HwStatus::Ok {
             azos_records::kprintln!("[VIRTIO-BLK] discard: the device took the first one");
@@ -1060,7 +937,7 @@ fn hw_status(op: u8, st: u8) -> HwStatus {
 /// The device as the request layer drives it.
 pub struct VirtioBlk;
 
-/// The one virtio-blk device, for `queue::bind` (`blkdev::init`).
+/// The one virtio-blk device the request layer binds.
 pub static VIRTIO_BLK: VirtioBlk = VirtioBlk;
 
 impl HwQueue for VirtioBlk {
@@ -1081,8 +958,7 @@ impl HwQueue for VirtioBlk {
     }
 
     fn claim(&self) -> Claim {
-        // Out of service is not dead: the layer keeps the request until the
-        // device is back (a `Dead` would take it offline for good).
+        // Out of service is `Busy`, not `Dead`: the layer keeps the request until the device is back.
         if RECOVERY.resetting() || PARKED.load(Ordering::Acquire) != 0 {
             return Claim::Busy;
         }
@@ -1105,9 +981,6 @@ impl HwQueue for VirtioBlk {
         if t >= dev.slots || !READY.load(Ordering::Acquire) || RECOVERY.dead() || cmd.fua {
             return Err(());
         }
-        // The request type, what the slot runs, the header's sector, the data
-        // descriptor (bytes, and whether the device writes them) and the
-        // budget.
         let (rtype, op, sector, data, budget): (u32, u8, u64, Option<(usize, bool)>, u64) = match cmd.op {
             HwOp::Read | HwOp::Write => {
                 let write = cmd.op == HwOp::Write;
@@ -1136,9 +1009,8 @@ impl HwQueue for VirtioBlk {
             }
             HwOp::Flush => {
                 if !dev.flush {
-                    // A device that offered no flush is never sent one
-                    // (virtio 1.2 section 5.2.6.2): the command ends at once
-                    // as the device's "I have no such command".
+                    // Never sent when flush was not offered (virtio 1.2
+                    // section 5.2.6.2). The command ends at once as unsupported.
                     SLOT_OP[t].store(OP_FLUSH, Ordering::Relaxed);
                     SLOT_STATUS[t].store(proto::S_UNSUPP, Ordering::Relaxed);
                     SLOT_DONE[t].store(true, Ordering::Relaxed);
@@ -1165,8 +1037,7 @@ impl HwQueue for VirtioBlk {
                     core::ptr::copy_nonoverlapping(
                         seg.as_ptr(), (&raw mut BLK_DMA_BUF[t]) as *mut u8, proto::DISCARD_SEG_BYTES);
                 }
-                // The segment is the data descriptor; the header's sector is
-                // unused for a discard.
+                // The segment is the data descriptor. The header sector is unused.
                 (proto::T_DISCARD, OP_DISCARD, 0, Some((proto::DISCARD_SEG_BYTES, false)),
                  proto::budget_us(OP_DISCARD))
             }
@@ -1177,22 +1048,19 @@ impl HwQueue for VirtioBlk {
         // SAFETY: `QLOCK[q]` is held; the slot is this caller's.
         unsafe {
             let vq = &mut (*(&raw mut VQS))[q];
-            // A queue that was never set up would be a null deref below, and
-            // `virtq_submit` divides by `vq.num`.
+            // A queue never set up is a null `desc`, and `virtq_submit` divides by `vq.num`.
             if !READY.load(Ordering::Acquire) || RECOVERY.dead() || vq.desc.is_null() || vq.num == 0 {
                 return Err(());
             }
-            // Anything the device posted is taken first: a completion naming no
-            // command in flight latches the driver dead here, before this one
-            // could be mistaken for complete.
+            // Take posted completions first. One that names nothing in flight
+            // latches the driver dead before this command could look complete.
             drain(q);
             if RECOVERY.dead() {
                 return Err(());
             }
             if RECOVERY.resetting() {
-                // Claimed before the reset began: the device is being reset
-                // and programmed again, so the command ends at once as one
-                // the reset abandoned.
+                // Claimed before the reset: the device is being programmed
+                // again, so the command ends now as one the reset abandoned.
                 SLOT_OP[t].store(op, Ordering::Relaxed);
                 SLOT_STATUS[t].store(proto::S_RESET, Ordering::Relaxed);
                 SLOT_DONE[t].store(true, Ordering::Relaxed);
@@ -1206,9 +1074,8 @@ impl HwQueue for VirtioBlk {
             BLK_REQ_HDR[t].0.sector   = sector;
             BLK_STATUS[t].0           = proto::S_PENDING;
 
-            // Descriptors: [header] -> [data]? -> [status]. The queue holds
-            // `DESCS_PER_REQUEST` per slot it serves (`slots_usable`), so this
-            // does not fail while the driver is alive.
+            // Chain: header, optional data, status. `slots_usable` holds
+            // `DESCS_PER_REQUEST` per slot, so this does not fail while the driver is alive.
             let mut descs = [0usize; proto::DESCS_PER_REQUEST];
             let n = if data.is_some() { 3 } else { 2 };
             for i in 0..n {
@@ -1225,15 +1092,13 @@ impl HwQueue for VirtioBlk {
             let (d_hdr, d_status) = (descs[0], descs[n - 1]);
 
             let dma = dev.dma;
-            // Behind a non-coherent device the header and the sentinel status
-            // go out to RAM, and the staging buffer is handed over: cleaned
-            // when the device reads it, flushed for a read (the device writes
-            // it, and no stale line may be written back over what it stores).
+            // Behind a non-coherent device, push the header and the sentinel
+            // status to RAM. Clean the buffer when the device reads it, and
+            // flush it for a read so a stale line is not written back over the device.
             dma.sync_for_device((&raw const BLK_REQ_HDR[t]) as *const u8,
                 core::mem::size_of::<BlkReqHdr>(), Direction::ToDevice);
             dma.sync_for_device((&raw const BLK_STATUS[t]) as *const u8, 1, Direction::FromDevice);
 
-            // Descriptor 0: request header (device reads)
             let p = vq.desc.add(d_hdr);
             (*p).addr  = dev.hdr_bus + t as u64 * HDR_STRIDE;
             (*p).len   = core::mem::size_of::<BlkReqHdr>() as u32;
@@ -1244,7 +1109,6 @@ impl HwQueue for VirtioBlk {
             if let Some((len, dev_writes)) = data {
                 dma.sync_for_device((&raw const BLK_DMA_BUF[t]) as *const u8, len,
                     if dev_writes { Direction::FromDevice } else { Direction::ToDevice });
-                // Descriptor 1: data, the slot's driver-owned staging area.
                 let p = vq.desc.add(descs[1]);
                 (*p).addr  = dev.buf_bus + t as u64 * BUF_STRIDE;
                 (*p).len   = len as u32;
@@ -1255,7 +1119,6 @@ impl HwQueue for VirtioBlk {
                 }
             }
 
-            // Last descriptor: status byte (device writes)
             let p = vq.desc.add(d_status);
             (*p).addr  = dev.status_bus + t as u64 * STATUS_STRIDE;
             (*p).len   = 1;
@@ -1265,14 +1128,12 @@ impl HwQueue for VirtioBlk {
             (*(&raw mut CHAINS))[t] = Chain { head: d_hdr, descs, n, read_len };
             SLOT_OP[t].store(op, Ordering::Relaxed);
             SLOT_STATUS[t].store(proto::S_PENDING, Ordering::Relaxed);
-            // The look before the credit is read: the slot's baseline already
-            // holds any stall that ended just now.
+            // Look before reading the credit, so the baseline includes a stall that ended just now.
             watch();
             SLOT_CREDIT[t].store(STALL.credit(), Ordering::Relaxed);
             SLOT_DEADLINE[t].store(deadline_after_us(budget), Ordering::Relaxed);
             SLOT_DONE[t].store(false, Ordering::Relaxed);
-            // After the rest: a reaper that sees it clear must not see the
-            // previous command's `SLOT_DONE`.
+            // After the other stores: a reaper that sees this clear must not see the previous `SLOT_DONE`.
             SLOT_REPORTED[t].store(false, Ordering::Release);
             SLOT_INFLIGHT[t].store(true, Ordering::Release);
 
@@ -1290,8 +1151,7 @@ impl HwQueue for VirtioBlk {
             unsafe { drain(q) };
         }
         let now = watch();
-        // Out of budget first: a reset then ends every command the device
-        // held, and the loop below reports them.
+        // Out of budget first: the reset ends every command the device held, and the loop below reports them.
         if RECOVERY.live() {
             let late = (0..dev.slots)
                 .filter(|&t| {
@@ -1311,8 +1171,7 @@ impl HwQueue for VirtioBlk {
             let Some(done) = report_once(&QLOCK[proto::queue_of(t, dev.queues)], flags, dead, || ()) else {
                 continue;
             };
-            // Only this reaper reads them, and nothing rewrites them until the
-            // layer hears of this report and releases the slot.
+            // Only this reaper reads these, and nothing rewrites them until the layer releases the slot.
             let status = if done {
                 hw_status(SLOT_OP[t].load(Ordering::Relaxed), SLOT_STATUS[t].load(Ordering::Relaxed))
             } else {
@@ -1346,10 +1205,9 @@ impl HwQueue for VirtioBlk {
     fn release(&self, tag: u8) {
         let t = tag as usize;
         if RECOVERY.dead() {
-            // The device is dead: a command it could not recall may still be
-            // writing to this slot's buffers. The slot stays taken for good.
-            // (A reset that brought it back confirmed its stop first: the
-            // slots of the commands it ended are free again.)
+            // The device is dead, so a command it could not recall may still
+            // write this slot. The slot stays taken. A reset that came back
+            // confirmed its stop first, and those slots are free again.
             return;
         }
         SLOT_INFLIGHT[t].store(false, Ordering::Release);
@@ -1378,8 +1236,8 @@ impl HwQueue for VirtioBlk {
         let Some(f) = BLOCK_FN.get().filter(|_| tid != 0 && tid != u32::MAX) else {
             return false;
         };
-        // Re-check after listing the waiter: a completion posted before the
-        // listing raised its interrupt before anyone could be woken.
+        // Re-check after listing the waiter. A completion posted earlier
+        // raised its interrupt before a wake could land.
         let slept = WAITER.park(
             tid,
             || !RECOVERY.live() || completions_pending(canary.is_some()),
@@ -1396,10 +1254,9 @@ impl HwQueue for VirtioBlk {
     }
 }
 
-/// Has the device finished a command the layer has not been told about? Takes
-/// the completions off the used rings to see (`reap` finds them marked).
-/// `held`: queue 0's lock is already this task's (the lock-across-wait
-/// canary).
+/// True when the device has finished a command the layer has not been told.
+/// The used rings are drained so `reap` finds them marked. `held` means this
+/// task already holds queue 0's lock (the lock-across-wait canary).
 fn completions_pending(held: bool) -> bool {
     // SAFETY: written once in bring-up.
     let dev = unsafe { &*(&raw const BLK_DEV) };

@@ -1,17 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `PowerAssert` interface the kernel hosts on the `powerassert`
-//! endpoint (`azos_devif::power_assert`): system power assertions. The owner
-//! of an assertion is the calling task, never a number the caller passes; the
-//! ledger is `azos_sched::energy`'s (Kconfig `ENERGY`, else every op answers
-//! `UNSUPPORTED`).
+//! The owner of an assertion is the calling task, never a number the caller passes.
+//! The ledger is `azos_sched::energy`'s (Kconfig `ENERGY`, else every op answers `UNSUPPORTED`).
 
 use azos_abi::cap::CapPerms;
 use azos_devif::{outcome, Out};
 
 use crate::khost::Caller;
 
-/// The `PowerAssert` interface served for one caller.
 pub struct Server(pub Caller);
 
 #[cfg(feature = "energy")]

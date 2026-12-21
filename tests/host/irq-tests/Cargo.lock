@@ -15,10 +15,15 @@ name = "azos_common"
 version = "0.1.0"
 
 [[package]]
+name = "azos_crng"
+version = "0.1.0"
+
+[[package]]
 name = "azos_decision"
 version = "0.1.0"
 dependencies = [
  "azos_common",
+ "azos_crng",
  "azos_limits_core",
  "azos_records",
 ]
@@ -30,6 +35,10 @@ dependencies = [
  "azos_decision",
  "irq_test_irq",
 ]
+
+[[package]]
+name = "azos_irq_time_api"
+version = "0.1.0"
 
 [[package]]
 name = "azos_limits_core"
@@ -66,6 +75,7 @@ name = "irq_test_irq"
 version = "0.1.0"
 dependencies = [
  "azos_decision",
+ "azos_irq_time_api",
  "irq_test_sync",
 ]
 

@@ -1,19 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Byte-level wire conformance for `azos_tftp` against RFC 1350 §5.
-//!
-//! The builder and parser tests in `lib.rs` already pin an RRQ and the ACK
-//! layout. This module derives each packet field by field from the RFC 1350
-//! §5 figures, pins the packet LENGTH as well as its contents, and feeds the
-//! parser the server-side shapes a real server sends — including the ones
-//! this client never negotiates (an RFC 2347 OACK) and the ones that are
-//! malformed.
-//!
-//! RFC 1350 also has the client SEND an ERROR: to the source of a packet from
-//! a wrong transfer ID (§4), and to the server when the client ends a transfer
-//! early (§7). The encoder is pinned byte for byte below, and the fetch loop
-//! is driven against a scripted wire to pin which ERROR goes where, and when
-//! none may be sent at all.
+//! RFC 1350 §5 packets are checked field by field, including length, an RFC 2347 OACK, and malformed input.
+//! The client sends ERROR to a wrong TID (§4) and when ending a transfer early (§7), and sometimes must send none.
 
 use azos_tftp::client::{tftp_fetch, Pacing, TftpFetchError, UdpTransport};
 use azos_tftp::{
@@ -24,20 +12,13 @@ use azos_tftp::{
 use std::cell::RefCell;
 use std::collections::VecDeque;
 
-/// Filler for output buffers, so an octet written past the packet shows up.
+/// Output buffers are filled with this so an octet written past the packet shows up.
 const UNTOUCHED: u8 = 0xAA;
 
-/// RRQ for `fw/robot-v2.img` in octet mode (RFC 1350 §5, Figure 5-1).
-///
+/// This RRQ asks for `fw/robot-v2.img` in octet mode (RFC 1350 §5, Figure 5-1).
 /// ```text
-/// off 0   Opcode    00 01   RRQ
-/// off 2   Filename  66 77 2F 72 6F 62 6F 74 2D 76 32 2E 69 6D 67
-///                   f  w  /  r  o  b  o  t  -  v  2  .  i  m  g   (15 octets, netascii)
-/// off 17  0         00      terminates Filename
-/// off 18  Mode      6F 63 74 65 74
-///                   o  c  t  e  t
-/// off 23  0         00      terminates Mode, and the packet
-/// length 24
+/// 0 opcode 0001 | 2 filename 66 77 2F 72 6F 62 6F 74 2D 76 32 2E 69 6D 67 (15, netascii) | 17 00
+/// 18 mode 6F 63 74 65 74 ("octet") | 23 00 terminates Mode and the packet | length 24
 /// ```
 const RRQ_FW_IMG: [u8; 24] = [
     0x00, 0x01,
@@ -47,7 +28,7 @@ const RRQ_FW_IMG: [u8; 24] = [
     0x00,
 ];
 
-/// **Encode: RRQ.** Byte-exact, and nothing is written past octet 24.
+/// The RRQ is byte-exact and nothing is written past the Mode terminator.
 #[test]
 fn an_rrq_is_byte_exact_and_ends_at_the_mode_terminator() {
     let mut out = [UNTOUCHED; TFTP_RRQ_MAX_BYTES];
@@ -60,19 +41,13 @@ fn an_rrq_is_byte_exact_and_ends_at_the_mode_terminator() {
     );
 }
 
-/// ACK for block 258 (RFC 1350 §5, Figure 5-3).
-///
+/// ACK for block 258 (RFC 1350 §5, Figure 5-3). `0x0102` read little-endian is 513, so a byte-order slip cannot pass.
 /// ```text
-/// off 0  Opcode   00 04   ACK
-/// off 2  Block #  01 02   258, network byte order: high octet first
-/// length 4
+/// 0 opcode 0004 | 2 block 0102 (258, high octet first) | length 4
 /// ```
-///
-/// 258 rather than a symmetric value: `0x0102` read little-endian is 513,
-/// so a byte-order slip cannot pass.
 const ACK_258: [u8; 4] = [0x00, 0x04, 0x01, 0x02];
 
-/// **Encode: ACK.** Byte-exact, four octets and no more.
+/// The ACK is byte-exact and exactly four octets.
 #[test]
 fn an_ack_is_byte_exact_in_network_byte_order() {
     let mut out = [UNTOUCHED; TFTP_ACK_BYTES + 4];
@@ -81,12 +56,9 @@ fn an_ack_is_byte_exact_in_network_byte_order() {
     assert_eq!(&out[TFTP_ACK_BYTES..], &[UNTOUCHED; 4], "an ACK is exactly 4 octets");
 }
 
-/// **Decode: DATA** (RFC 1350 §5, Figure 5-2), a full block and the short one
-/// that ends the transfer (§6: a data field under 512 octets is the last).
-///
+/// DATA (RFC 1350 §5 Figure 5-2): 512 octets is not the last block, and a shorter data field ends the transfer (§6).
 /// ```text
-/// full:  00 03 | 01 02 | 512 x 5A        opcode DATA, block 258, 512 octets
-/// last:  00 03 | 01 03 | 74 61 69 6C     opcode DATA, block 259, "tail"
+/// full: 00 03 | 01 02 | 512 x 5A (block 258) | last: 00 03 | 01 03 | 74 61 69 6C ("tail", block 259)
 /// ```
 #[test]
 fn hand_built_data_packets_decode_to_block_payload_and_eof() {
@@ -112,15 +84,7 @@ fn hand_built_data_packets_decode_to_block_payload_and_eof() {
     }
 }
 
-/// **Decode: ERROR** (RFC 1350 §5, Figure 5-4).
-///
-/// ```text
-/// 00 05 | 00 01 | 46 69 6C 65 20 6E 6F 74 20 66 6F 75 6E 64 | 00
-/// ERROR | code 1| "File not found"                           | terminator
-///
-/// 00 05 | 00 05 | 55 6E 6B 6E 6F 77 6E 20 74 72 61 6E 73 66 65 72 20 49 44 | 00
-/// ERROR | code 5| "Unknown transfer ID"                                     | terminator
-/// ```
+/// ERROR packets decode to their code (RFC 1350 §5, Figure 5-4): 1 is "File not found" and 5 is "Unknown transfer ID".
 #[test]
 fn hand_built_error_packets_decode_to_their_code() {
     let not_found = [
@@ -133,15 +97,10 @@ fn hand_built_error_packets_decode_to_their_code() {
     assert_eq!(parse_packet(&ERROR_UNKNOWN_TID), RxOutcome::Error(5));
 }
 
-/// ERROR code 5, "Unknown transfer ID" (RFC 1350 §5, Figure 5-4).
-///
+/// ERROR code 5 is "Unknown transfer ID" (RFC 1350 §5, Figure 5-4).
 /// ```text
-/// off 0   Opcode   00 05   ERROR
-/// off 2   ErrCode  00 05   Unknown transfer ID
-/// off 4   ErrMsg   55 6E 6B 6E 6F 77 6E 20 74 72 61 6E 73 66 65 72 20 49 44
-///                  U  n  k  n  o  w  n     t  r  a  n  s  f  e  r     I  D   (19 octets)
-/// off 23  0        00      terminates ErrMsg, and the packet
-/// length 24
+/// 0 opcode 0005 | 2 code 0005 | 4 55 6E 6B 6E 6F 77 6E 20 74 72 61 6E 73 66 65 72 20 49 44 (19)
+/// 23 00 terminates ErrMsg and the packet | length 24
 /// ```
 const ERROR_UNKNOWN_TID: [u8; 24] = [
     0x00, 0x05, 0x00, 0x05,
@@ -150,17 +109,9 @@ const ERROR_UNKNOWN_TID: [u8; 24] = [
     0x00,
 ];
 
-/// ERROR code 3, "Disk full or allocation exceeded".
-///
+/// ERROR code 3 is "Disk full or allocation exceeded".
 /// ```text
-/// off 0   Opcode   00 05
-/// off 2   ErrCode  00 03   Disk full or allocation exceeded
-/// off 4   ErrMsg   44 69 73 6B 20 66 75 6C 6C 20 6F 72 20
-///                  D  i  s  k     f  u  l  l     o  r
-///                  61 6C 6C 6F 63 61 74 69 6F 6E 20 65 78 63 65 65 64 65 64
-///                  a  l  l  o  c  a  t  i  o  n     e  x  c  e  e  d  e  d   (32 octets)
-/// off 36  0        00
-/// length 37
+/// 0 opcode 0005 | 2 code 0003 | 4 "Disk full or allocation exceeded" (32) | 36 00 | length 37
 /// ```
 const ERROR_DISK_FULL: [u8; 37] = [
     0x00, 0x05, 0x00, 0x03,
@@ -170,15 +121,9 @@ const ERROR_DISK_FULL: [u8; 37] = [
     0x00,
 ];
 
-/// ERROR code 0 (not defined, see message), "Block out of order".
-///
+/// ERROR code 0 leaves the error to the message, here "Block out of order".
 /// ```text
-/// off 0   Opcode   00 05
-/// off 2   ErrCode  00 00
-/// off 4   ErrMsg   42 6C 6F 63 6B 20 6F 75 74 20 6F 66 20 6F 72 64 65 72
-///                  B  l  o  c  k     o  u  t     o  f     o  r  d  e  r   (18 octets)
-/// off 22  0        00
-/// length 23
+/// 0 opcode 0005 | 2 code 0000 | 4 "Block out of order" (18) | 22 00 | length 23
 /// ```
 const ERROR_OUT_OF_ORDER: [u8; 23] = [
     0x00, 0x05, 0x00, 0x00,
@@ -187,15 +132,9 @@ const ERROR_OUT_OF_ORDER: [u8; 23] = [
     0x00,
 ];
 
-/// ERROR code 0, "Timed out".
-///
+/// ERROR code 0 here carries the message "Timed out".
 /// ```text
-/// off 0   Opcode   00 05
-/// off 2   ErrCode  00 00
-/// off 4   ErrMsg   54 69 6D 65 64 20 6F 75 74
-///                  T  i  m  e  d     o  u  t   (9 octets)
-/// off 13  0        00
-/// length 14
+/// 0 opcode 0005 | 2 code 0000 | 4 "Timed out" (9) | 13 00 | length 14
 /// ```
 const ERROR_TIMED_OUT: [u8; 14] = [
     0x00, 0x05, 0x00, 0x00,
@@ -203,8 +142,7 @@ const ERROR_TIMED_OUT: [u8; 14] = [
     0x00,
 ];
 
-/// **Encode: ERROR.** Byte-exact, terminator included, nothing written past
-/// it. The empty message is the shortest ERROR: `00 05 | 00 00 | 00`.
+/// An ERROR is byte-exact through its terminator, and the empty message is the shortest: `00 05 | 00 00 | 00`.
 #[test]
 fn an_error_is_byte_exact_and_ends_at_its_terminator() {
     for (code, msg, expected) in [
@@ -223,11 +161,9 @@ fn an_error_is_byte_exact_and_ends_at_its_terminator() {
     }
 }
 
-/// **Encode: a message that does not fit is refused, not truncated.** The
-/// 24-octet "Unknown transfer ID" packet fits a 24-octet buffer exactly and
-/// is refused by a 23-octet one, which is the terminator's octet. A message
-/// with a NUL inside is refused too: the receiver would stop reading there.
-/// On refusal the buffer is left as it was.
+/// A message that does not fit is refused whole, and the buffer is left untouched.
+/// 23 octets drops the terminator of the 24-octet "Unknown transfer ID" packet.
+/// A NUL inside the message would end it early for the receiver.
 #[test]
 fn an_error_message_that_does_not_fit_is_refused_not_truncated() {
     let mut exact = [UNTOUCHED; 24];
@@ -259,10 +195,7 @@ fn an_error_message_that_does_not_fit_is_refused_not_truncated() {
     assert!(out.iter().all(|&b| b == UNTOUCHED), "nothing written on refusal");
 }
 
-// ── The fetch loop against a scripted wire ─────────────────────────────────
-
-/// One UDP datagram: the far endpoint (source on receive, destination on
-/// send) and the TFTP packet.
+/// A datagram carries the far endpoint (source on receive, destination on send) and the TFTP packet.
 #[derive(Clone, Debug, PartialEq)]
 struct Datagram {
     ip: [u8; 4],
@@ -270,9 +203,8 @@ struct Datagram {
     bytes: Vec<u8>,
 }
 
-/// The far end: hands the scripted datagrams to `recvfrom` one per call, in
-/// order, and records every `sendto`. Every send succeeds, so no ARP retry
-/// loop runs and every send is visible exactly once.
+/// Scripted `recvfrom` returns in order, and every `sendto` is recorded.
+/// Sends succeed, so no ARP retry hides a datagram.
 struct FakeWire {
     inbound: RefCell<VecDeque<Datagram>>,
     sent: RefCell<Vec<Datagram>>,
@@ -283,7 +215,7 @@ impl FakeWire {
         FakeWire { inbound: RefCell::new(script.into()), sent: RefCell::new(Vec::new()) }
     }
 
-    /// Every sent datagram carrying the ERROR opcode.
+    /// These are the sent datagrams whose opcode is ERROR.
     fn errors(&self) -> Vec<Datagram> {
         self.sent.borrow().iter().filter(|d| d.bytes.starts_with(&[0x00, 0x05])).cloned().collect()
     }
@@ -298,7 +230,7 @@ impl UdpTransport for FakeWire {
     }
     fn recvfrom(&self, _sock: i32, buf: &mut [u8], src_ip: &mut [u8; 4], src_port: &mut u16) -> i32 {
         match self.inbound.borrow_mut().pop_front() {
-            // A poll in which nothing arrives: a gap in the script.
+            // An empty payload is one poll of silence.
             Some(d) if d.bytes.is_empty() => 0,
             Some(d) => {
                 buf[..d.bytes.len()].copy_from_slice(&d.bytes);
@@ -317,7 +249,7 @@ const STRANGER_IP: [u8; 4] = [10, 0, 0, 66];
 const SERVER_TID: u16 = 40069;
 const ROGUE_TID: u16 = 40070;
 
-/// DATA (Figure 5-2): `00 03 | block | len x fill`.
+/// A DATA packet (Figure 5-2) is `00 03`, then the block, then `len` octets of `fill`.
 fn data(block: u16, fill: u8, len: usize) -> Vec<u8> {
     let mut d = vec![0x00, 0x03];
     d.extend_from_slice(&block.to_be_bytes());
@@ -329,22 +261,19 @@ fn from(ip: [u8; 4], port: u16, bytes: Vec<u8>) -> Datagram {
     Datagram { ip, port, bytes }
 }
 
-/// One poll of silence.
+/// This datagram is one poll in which nothing arrives.
 fn gap() -> Datagram {
     Datagram { ip: [0; 4], port: 0, bytes: Vec::new() }
 }
 
-/// A fetch that never resends: the budget is the only bound.
+/// This pacing never resends, so the poll budget is the only bound.
 const NO_RESEND: Pacing = Pacing { max_polls: 100, resend_after: u32::MAX, max_resends: 0 };
 
-/// Silence of three polls sends the last datagram again, twice at most.
+/// Three polls of silence send the last datagram again, and at most twice.
 const RESEND: Pacing = Pacing { max_polls: 100, resend_after: 3, max_resends: 2 };
 
-/// **§4: a packet from a wrong TID.** After block 1 locks the server's TID
-/// to 40069, a DATA from the same host's port 40070 draws exactly one ERROR
-/// code 5, addressed to 10.0.0.69:40070 (the stray's source), not to the
-/// server's TID. The transfer is not disturbed: the file lands whole, and
-/// every ACK still goes to 40069.
+/// After block 1 locks TID 40069, port 40070 draws one ERROR 5 to 10.0.0.69:40070, not the server TID (§4).
+/// The file still lands whole and every ACK goes to 40069.
 #[test]
 fn a_wrong_tid_draws_one_error_5_to_its_source_and_the_transfer_completes() {
     let wire = FakeWire::new(vec![
@@ -374,10 +303,8 @@ fn a_wrong_tid_draws_one_error_5_to_its_source_and_the_transfer_completes() {
     ]);
 }
 
-/// **§4, another host.** A packet from 10.0.0.66 is not from this transfer,
-/// before the TID is locked as after. Its ERROR 5 goes to 10.0.0.66 at the
-/// port it came from, which here equals the server's TID, so only the
-/// address tells the two destinations apart.
+/// A packet from 10.0.0.66 is outside this transfer, before the TID is locked and after (§4).
+/// Its ERROR 5 goes to that host's source port, which equals the server TID here, so the address differs.
 #[test]
 fn a_packet_from_another_host_draws_error_5_to_that_host() {
     let wire = FakeWire::new(vec![
@@ -399,10 +326,7 @@ fn a_packet_from_another_host_draws_error_5_to_that_host() {
     );
 }
 
-/// **§7: an overflow abort.** The destination holds 1024 octets. Two cases,
-/// one per place the client can overflow: a third full block, and a short
-/// final block. Each time the fetch reports `BufferOverflow` and sends
-/// exactly one ERROR code 3 to the server's TID.
+/// Overflow (§7) sends one ERROR 3 to the server TID, whether the extra data is a full block or a short one.
 #[test]
 fn an_overflow_abort_sends_error_3_to_the_server_tid() {
     for (dst_len, last_len) in [(1024usize, 512usize), (1024 + 50, 100)] {
@@ -425,8 +349,7 @@ fn an_overflow_abort_sends_error_3_to_the_server_tid() {
     }
 }
 
-/// **§7: an out-of-order abort.** Block 3 after block 1 ends the transfer
-/// with one ERROR code 0 and its message, to the server's TID.
+/// Block 3 after block 1 aborts the transfer with one ERROR 0 to the server TID (§7).
 #[test]
 fn an_out_of_order_abort_sends_error_0_to_the_server_tid() {
     let wire = FakeWire::new(vec![
@@ -441,10 +364,8 @@ fn an_out_of_order_abort_sends_error_0_to_the_server_tid() {
     assert_eq!(wire.errors(), vec![from(SERVER_IP, SERVER_TID, ERROR_OUT_OF_ORDER.to_vec())]);
 }
 
-/// **§7: giving up.** A server that goes silent after block 1 exhausts the
-/// poll budget; the client ends the transfer with one ERROR code 0 to the
-/// server's TID. A server that never answered has no TID and no transfer, so
-/// nothing is sent but the RRQ, and in particular nothing to port 69.
+/// Silence after block 1 exhausts the poll budget and sends one ERROR 0 to the server TID (§7).
+/// A server that never answered has no TID, so nothing but the RRQ is sent, and nothing goes to port 69.
 #[test]
 fn giving_up_on_a_locked_transfer_sends_error_0_and_on_no_reply_sends_nothing() {
     let wire = FakeWire::new(vec![from(SERVER_IP, SERVER_TID, data(1, b'A', 512))]);
@@ -462,14 +383,12 @@ fn giving_up_on_a_locked_transfer_sends_error_0_and_on_no_reply_sends_nothing() 
     assert!(sent[0].bytes.starts_with(&[0x00, 0x01]), "that one datagram is the RRQ");
 }
 
-/// A datagram the client sent: RRQ, ACK or ERROR, by opcode.
+/// Each datagram the client sent, as opcode and destination port.
 fn sent_opcodes(wire: &FakeWire) -> Vec<(u16, u16)> {
     wire.sent.borrow().iter().map(|d| (u16::from_be_bytes([d.bytes[0], d.bytes[1]]), d.port)).collect()
 }
 
-/// **§4: a lost request is asked for again.** Three polls of silence send the
-/// RRQ again, to the listener; after the resends are spent the fetch gives up
-/// and, there being no transfer, sends nothing else.
+/// Three silent polls resend the RRQ to the listener; with no transfer after that, nothing else is sent (§4).
 #[test]
 fn silence_after_the_request_sends_the_rrq_again_and_then_gives_up() {
     let silent = FakeWire::new(vec![]);
@@ -480,9 +399,7 @@ fn silence_after_the_request_sends_the_rrq_again_and_then_gives_up() {
     assert!(sent.iter().all(|d| d.bytes == sent[0].bytes && d.ip == SERVER_IP));
 }
 
-/// **§4: a lost block is asked for by sending the ACK again.** After block 1
-/// three polls pass in silence: the ACK of block 1 goes out again, to the
-/// server's TID, and the transfer goes on when block 2 comes.
+/// Three silent polls after block 1 resend its ACK to the server TID; block 2 then continues the transfer (§4).
 #[test]
 fn silence_in_a_transfer_sends_the_last_ack_again() {
     let wire = FakeWire::new(vec![
@@ -502,9 +419,8 @@ fn silence_in_a_transfer_sends_the_last_ack_again() {
     assert_eq!(&sent[3].bytes[2..4], &[0, 2]);
 }
 
-/// A block that arrives is progress: the resends it took are forgiven, so a
-/// long transfer over a path that drops now and then is not cut at the Nth
-/// loss. With two resends allowed in a row, four losses apart survive.
+/// A block that arrives forgives the resends before it, so losses in a row are bounded and losses apart are not.
+/// Two resends are allowed in a row, and four losses with progress between them still finish.
 #[test]
 fn progress_forgives_the_resends_before_it() {
     let wire = FakeWire::new(vec![
@@ -517,8 +433,7 @@ fn progress_forgives_the_resends_before_it() {
     assert_eq!(tftp_fetch(&wire, SERVER_IP, TFTP_PORT, "boot.bin", &mut dst, RESEND), Ok(512 + 10));
 }
 
-/// The resends are bounded even after a transfer started: the client gives up
-/// and ends it with an ERROR to the TID (§7), after the ACK went out three times.
+/// Resends stay bounded in a transfer: after the ACK goes out three times the client sends ERROR to the TID (§7).
 #[test]
 fn a_transfer_that_stays_silent_is_given_up_after_its_resends() {
     let wire = FakeWire::new(vec![from(SERVER_IP, SERVER_TID, data(1, b'A', 512))]);
@@ -533,9 +448,8 @@ fn a_transfer_that_stays_silent_is_given_up_after_its_resends() {
     );
 }
 
-/// **§7: an ERROR is never answered with an ERROR.** A stray ERROR from a
-/// wrong TID draws no ERROR 5, and the server's own ERROR ends the fetch
-/// without one. Otherwise two endpoints that each answer ERRORs loop.
+/// An ERROR is never answered with an ERROR (§7), or two endpoints that answer ERRORs would loop.
+/// A stray ERROR draws no ERROR 5, and the server's own ERROR ends the fetch with none.
 #[test]
 fn an_error_is_never_answered_with_an_error() {
     let wire = FakeWire::new(vec![
@@ -553,14 +467,10 @@ fn an_error_is_never_answered_with_an_error() {
     assert_eq!(wire.errors(), vec![], "no ERROR in answer to any of them");
 }
 
-/// **Malformed: an ERROR whose ErrMsg is not terminated.**
-///
-/// RFC 1350 §5 closes the packet with a zero octet after ErrMsg. Without it
-/// the packet is cut short somewhere inside the message — the length alone
-/// cannot tell a truncated ERROR from a complete one.
-///
+/// RFC 1350 §5 ends ErrMsg with a zero octet.
+/// Without that octet, length alone cannot separate a truncated ERROR from a finished one.
 /// ```text
-/// 00 05 | 00 01 | 46 69 6C 65      "File" and no 00
+/// 00 05 | 00 01 | 46 69 6C 65   "File" and no 00
 /// ```
 #[test]
 fn an_error_without_its_terminating_zero_is_refused() {
@@ -568,8 +478,7 @@ fn an_error_without_its_terminating_zero_is_refused() {
     assert_eq!(parse_packet(&unterminated), RxOutcome::Malformed);
 }
 
-/// **Malformed: truncated headers, an oversized block, and every shape a
-/// server must not send to a reading client.**
+/// Truncated headers, an oversized block, and opcodes a server must not send a reading client are refused.
 #[test]
 fn truncated_oversized_and_client_side_shapes_are_refused() {
     for n in 0..4 {
@@ -589,14 +498,12 @@ fn truncated_oversized_and_client_side_shapes_are_refused() {
     oversized.extend_from_slice(&[0x00; 513]);
     assert_eq!(parse_packet(&oversized), RxOutcome::Malformed, "513 octets exceeds the block size");
 
-    // RRQ, WRQ and ACK are what a client sends; none is a server's answer.
+    // RRQ, WRQ, and ACK are what a client sends, so none of them is a server's answer.
     for op in [0x01u8, 0x02, 0x04] {
         assert_eq!(parse_packet(&[0x00, op, 0x00, 0x01]), RxOutcome::Malformed, "opcode {op}");
     }
 
-    // RFC 2347 OACK: opcode 6, then option/value strings.
-    //   00 06 | 62 6C 6B 73 69 7A 65 00 | 31 34 36 38 00
-    //   OACK  | "blksize" 0             | "1468" 0
+    // RFC 2347 OACK: 00 06 | 62 6C 6B 73 69 7A 65 00 ("blksize") | 31 34 36 38 00 ("1468").
     // This client requests no options, so an OACK answers nothing it asked.
     let oack = [
         0x00, 0x06, 0x62, 0x6C, 0x6B, 0x73, 0x69, 0x7A, 0x65, 0x00, 0x31, 0x34, 0x36, 0x38, 0x00,

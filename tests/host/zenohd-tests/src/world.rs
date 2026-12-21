@@ -4,6 +4,8 @@
 //! warrants, the refusal switch), the service it calls, and the router.
 
 use crate::gw::{self, Config, Gw, Host, Invoked, Link, Warrant};
+use azos_rpc::endpoint::Minted;
+use azos_abi::cap::{ty, CapHandle};
 use crate::route::{Export, Iface};
 use azos_decision::{Rule, Verdict};
 use azos_decisions::{DecisionsIdl, Filter, ProvenanceRecord, Service, Source};
@@ -93,6 +95,10 @@ pub struct Kernel {
     pub foreign_during_op: bool,
     /// Another task's derive, written between the gateway's mark and its own derive.
     pub foreign_derive_first: bool,
+    /// Another Domain's derive with the gateway's expiry in another slot, written before the gateway's own.
+    pub foreign_same_expiry: bool,
+    /// How long each query to the decisions server takes, ns: the clock moves by it.
+    pub query_ns: u64,
     pub log: Vec<String>,
 }
 
@@ -112,6 +118,8 @@ impl Kernel {
             decisions_calls: 0,
             foreign_during_op: false,
             foreign_derive_first: false,
+            foreign_same_expiry: false,
+            query_ns: 0,
             log: Vec::new(),
         }
     }
@@ -127,6 +135,14 @@ impl Kernel {
         self.next += 1;
         self.journal.push(p);
         p.seq
+    }
+
+    /// A derive record as the kernel writes one: the copy's reference in `domain`'s table, its expiry third.
+    pub fn derive(&mut self, domain: u32, slot: u16, expiry_ns: u64) -> u32 {
+        let copy = CapHandle::pack(ty::ENDPOINT, self.invokes as u16, slot);
+        self.record_n(Rule::CapDerive, Verdict::Admit, domain, [0, 0, expiry_ns]);
+        self.journal.last_mut().unwrap().warrant = azos_decision::warrant_ref(domain, slot, copy.generation());
+        copy.0
     }
 
     fn held(&self) -> Held {
@@ -149,32 +165,39 @@ impl Host for Kernel {
         self.warrants.push(*w);
         if !self.grant {
             self.record(Rule::CapDenial, Verdict::Deny, ME);
-            return Invoked { result: Err(-1), expiry_ns: 0 };
+            return Invoked { result: Err(-1), minted: None };
         }
         // The derive record is the Domain's; its third number is the expiry the gateway asked for.
-        let expiry_ns = self.now + w.life_ns;
+        let expiry_ns = w.expiry_ns;
         if self.foreign_derive_first {
-            self.record_n(Rule::CapDerive, Verdict::Admit, DOMAIN + 2, [0, 0, expiry_ns + 7]);
+            self.derive(DOMAIN + 2, 41, expiry_ns + 7);
         }
-        if self.keep_admits {
-            self.record_n(Rule::CapDerive, Verdict::Admit, DOMAIN, [0, 0, expiry_ns]);
+        if self.foreign_same_expiry {
+            self.derive(DOMAIN + 2, 41, expiry_ns);
         }
+        let copy = if self.keep_admits {
+            self.derive(DOMAIN, 40, expiry_ns)
+        } else {
+            CapHandle::pack(ty::ENDPOINT, self.invokes as u16, 40).0
+        };
         if self.foreign_during_op {
             self.record(Rule::CapDenial, Verdict::Deny, ME + 1);
-            self.record_n(Rule::CapDerive, Verdict::Admit, DOMAIN + 1, [0, 0, expiry_ns + 1]);
+            self.derive(DOMAIN + 1, 42, expiry_ns + 1);
         }
+        let minted = Some(Minted::of(copy, expiry_ns));
         if self.refuse_call {
             self.record(Rule::CapDenial, Verdict::Deny, ME);
-            return Invoked { result: Err(-1), expiry_ns };
+            return Invoked { result: Err(-1), minted };
         }
         let mut rep = MsgDesc::default();
         let _ = LampIdl::dispatch(&mut self.lamp, req, &mut rep);
         *req = rep;
-        Invoked { result: Ok(()), expiry_ns }
+        Invoked { result: Ok(()), minted }
     }
 
     fn decisions(&mut self, req: &mut MsgDesc) -> Result<(), i64> {
         self.decisions_calls += 1;
+        self.now += self.query_ns;
         let mut svc = Service(self.held());
         let mut rep = MsgDesc::default();
         let _ = DecisionsIdl::dispatch(&mut svc, req, &mut rep);

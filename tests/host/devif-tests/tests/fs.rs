@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The file protocol (`azos_devif::fs`) through its generated client and
-//! dispatcher: the read contract a client holds a server to, and the one
-//! mapping between its codes and the kernel's errnos.
+//! The file protocol (`azos_devif::fs`): the read contract, and the one mapping between its codes and the kernel's errnos.
 
 use azos_abi::error::Status;
 use azos_devif::fs::{
@@ -24,8 +22,7 @@ enum Answer {
     Long,
 }
 
-/// A file of `size` bytes served from ring 3 (the bytes themselves would be
-/// in the shared region; the contract is about the counts).
+/// A file of `size` bytes. The bytes would sit in the shared region. The contract is about the counts.
 struct File {
     size: u32,
     pos: u32,
@@ -54,8 +51,7 @@ impl Node for File {
     }
 }
 
-/// The endpoint, as a loopback: the request goes through the generated
-/// dispatcher of the server above.
+/// Loopback: the request goes through the generated dispatcher.
 struct Loop<'a>(&'a RefCell<File>);
 
 impl Transport for Loop<'_> {
@@ -72,8 +68,6 @@ fn client(file: &RefCell<File>) -> NodeClient<Loop<'_>> {
 
 const BUF: Extent = Extent { off: 0, len: READ_MAX };
 
-/// **A file read through the protocol in full**: whole reads, then the
-/// short one that says the file ended, then nothing.
 #[test]
 fn an_honest_server_is_read_to_the_end() {
     let f = RefCell::new(File { size: 2 * READ_MAX + 100, pos: 0, answer: Answer::Honest });
@@ -85,13 +79,7 @@ fn an_honest_server_is_read_to_the_end() {
     assert_eq!(read_checked(&mut c, Extent { off: 0, len: 10 }), Ok(0));
 }
 
-/// **A server that answers a short read as success is caught by the
-/// client**: fewer bytes than asked without the end of the file is
-/// `SHORT_READ`, not a count; so is more than asked.
-///
-/// **Canary.** Drop the `!d.end` term in `read_checked`: the short answer
-/// is taken as a count (2048), and the client reads a truncated file as the
-/// whole one.
+/// **Canary.** Drop the `!d.end` term in `read_checked`: the short answer is taken as a count (2048), and the client reads a truncated file as the whole one.
 #[test]
 fn a_short_read_answered_as_success_is_refused() {
     let f = RefCell::new(File { size: 3 * READ_MAX, pos: 0, answer: Answer::Short });
@@ -100,8 +88,6 @@ fn a_short_read_answered_as_success_is_refused() {
     assert_eq!(read_checked(&mut client(&f), Extent { off: 0, len: 10 }), Err(SHORT_READ));
 }
 
-/// **The protocol's codes and the kernel's errnos are one mapping**: each
-/// code and each errno once, and each way back to where it started.
 #[test]
 fn the_codes_and_the_errnos_map_one_to_one() {
     let codes: BTreeSet<u32> = ERRNO_CODES.iter().map(|r| r.0).collect();

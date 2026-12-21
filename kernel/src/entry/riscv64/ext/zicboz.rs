@@ -16,14 +16,14 @@ pub(crate) fn selfcheck() {
             let p = azos_mm::pmm::alloc_page().ok()?;
             let addr = p.as_usize();
             unsafe { core::ptr::write_bytes(addr as *mut u8, 0xAA, PAGE_SIZE) };
-            azos_mm::pmm::free_page(p).ok()?;
+            azos_mm::pmm::free_page(p);
             let again = azos_mm::pmm::alloc_page().ok()?;
             let same_page = again.as_usize() == addr;
             let bytes = unsafe {
                 core::slice::from_raw_parts(again.as_usize() as *const u8, PAGE_SIZE)
             };
             let all_zero = bytes.iter().all(|&b| b == 0);
-            let _ = azos_mm::pmm::free_page(again);
+            azos_mm::pmm::free_page(again);
             Some(same_page && all_zero)
         })().unwrap_or(false);
         // `FAILED:` is what `QEMU_FAIL_RE` matches, so a broken zero-fill fails every QEMU scenario.
@@ -44,7 +44,7 @@ pub(crate) fn selfcheck() {
             }
         }
         for slot in held.iter().take(filled) {
-            if let Some(p) = slot { let _ = azos_mm::pmm::free_page(*p); }
+            if let Some(p) = slot { azos_mm::pmm::free_page(*p); }
         }
         let bench_start = azos_arch::fp::rdcycle();
         for slot in held.iter_mut().take(filled) {
@@ -52,7 +52,7 @@ pub(crate) fn selfcheck() {
         }
         let bench_end = azos_arch::fp::rdcycle();
         for slot in held.iter().take(filled) {
-            if let Some(p) = slot { let _ = azos_mm::pmm::free_page(*p); }
+            if let Some(p) = slot { azos_mm::pmm::free_page(*p); }
         }
         kprintln!("[MM] Zicboz zero-fill bench: {} pages, {} cycles ({} cycles/page)",
             filled, bench_end - bench_start,

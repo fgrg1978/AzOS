@@ -7,17 +7,43 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use crate::firmware::acpi::MAX_IOAPICS;
-use super::encode::{self, IOAPIC_REGSEL, IOAPIC_WIN, RTE_MASKED};
+use super::encode::{self, IOAPIC_EOI, IOAPIC_REGSEL, IOAPIC_WIN, RTE_LEVEL, RTE_MASKED};
+use super::remap;
 use crate::firmware::platform::platform;
+use azos_arch_api::MSI_RID_NONE;
 
 struct Chip {
     base: AtomicUsize,
     gsi_base: AtomicU32,
     pins: AtomicU32,
+    /// Requester id from the DMAR device scope (the IRTE source id, Linux set_ioapic_sid), [`MSI_RID_NONE`] if the table does not name it.
+    rid: AtomicU32,
+    /// Version 0x20 or later has the EOI register.
+    eoi_reg: AtomicBool,
+}
+
+impl Chip {
+    fn base(&self) -> usize {
+        self.base.load(Ordering::Relaxed)
+    }
+
+    fn rid(&self) -> u32 {
+        self.rid.load(Ordering::Relaxed)
+    }
+
+    fn eoi_reg(&self) -> bool {
+        self.eoi_reg.load(Ordering::Relaxed)
+    }
 }
 
 static CHIPS: [Chip; MAX_IOAPICS] = [const {
-    Chip { base: AtomicUsize::new(0), gsi_base: AtomicU32::new(0), pins: AtomicU32::new(0) }
+    Chip {
+        base: AtomicUsize::new(0),
+        gsi_base: AtomicU32::new(0),
+        pins: AtomicU32::new(0),
+        rid: AtomicU32::new(MSI_RID_NONE),
+        eoi_reg: AtomicBool::new(false),
+    }
 }; MAX_IOAPICS];
 static N_CHIPS: AtomicUsize = AtomicUsize::new(0);
 /// IOREGSEL/IOWIN is a two-step access: one CPU at a time.
@@ -51,12 +77,14 @@ fn reg_read(base: usize, reg: u32) -> u32 {
     }
 }
 
+fn mmio_write(addr: usize, v: u32) {
+    // SAFETY: a register of the chip's page, mapped by `kernel_mmio_windows`. Callers hold LOCK.
+    unsafe { core::ptr::write_volatile(addr as *mut u32, v) };
+}
+
 fn reg_write(base: usize, reg: u32, v: u32) {
-    // SAFETY: as `reg_read`.
-    unsafe {
-        core::ptr::write_volatile((base + IOAPIC_REGSEL) as *mut u32, reg);
-        core::ptr::write_volatile((base + IOAPIC_WIN) as *mut u32, v);
-    }
+    mmio_write(base + IOAPIC_REGSEL, reg);
+    mmio_write(base + IOAPIC_WIN, v);
 }
 
 pub fn for_each_window(mut f: impl FnMut(usize)) {
@@ -71,12 +99,13 @@ pub fn for_each_window(mut f: impl FnMut(usize)) {
 pub fn init() -> u32 {
     let p = platform();
     let mut n = 0;
-    let mut add = |base: usize, gsi_base: u32| {
+    let mut add = |base: usize, gsi_base: u32, id: u8| {
         if n >= MAX_IOAPICS {
             return;
         }
         let _g = lock();
-        let pins = encode::ioapic_pins(reg_read(base, encode::IOAPIC_REG_VER));
+        let ver = reg_read(base, encode::IOAPIC_REG_VER);
+        let pins = encode::ioapic_pins(ver);
         for pin in 0..pins {
             let r = encode::ioapic_rte_reg(pin);
             reg_write(base, r, RTE_MASKED as u32);
@@ -85,22 +114,25 @@ pub fn init() -> u32 {
         CHIPS[n].base.store(base, Ordering::Relaxed);
         CHIPS[n].gsi_base.store(gsi_base, Ordering::Relaxed);
         CHIPS[n].pins.store(pins, Ordering::Relaxed);
+        let rid = p.acpi.dmar.as_ref().and_then(|d| d.ioapic_rid(id)).unwrap_or(MSI_RID_NONE);
+        CHIPS[n].rid.store(rid, Ordering::Relaxed);
+        CHIPS[n].eoi_reg.store(encode::ioapic_has_eoi(ver), Ordering::Relaxed);
         n += 1;
     };
     match p.madt().filter(|m| m.n_ioapics != 0) {
-        Some(m) => m.ioapics().iter().for_each(|io| add(io.addr as usize, io.gsi_base)),
-        None => add(azos_limits::X86_IOAPIC_FALLBACK_BASE, 0),
+        Some(m) => m.ioapics().iter().for_each(|io| add(io.addr as usize, io.gsi_base, io.id)),
+        None => add(azos_limits::X86_IOAPIC_FALLBACK_BASE, 0, 0),
     }
     N_CHIPS.store(n, Ordering::Release);
     (0..n).map(|i| CHIPS[i].pins.load(Ordering::Relaxed)).sum()
 }
 
-fn locate(gsi: u32) -> Option<(usize, u32)> {
+fn locate(gsi: u32) -> Option<(&'static Chip, u32)> {
     let n = N_CHIPS.load(Ordering::Acquire);
     CHIPS[..n].iter().find_map(|c| {
         let b = c.gsi_base.load(Ordering::Relaxed);
         let pins = c.pins.load(Ordering::Relaxed);
-        (gsi >= b && gsi < b + pins).then(|| (c.base.load(Ordering::Relaxed), gsi - b))
+        (gsi >= b && gsi < b + pins).then(|| (c, gsi - b))
     })
 }
 
@@ -130,12 +162,27 @@ pub fn default_trigger(gsi: u32) -> (bool, bool) {
     if gsi < 16 { (false, false) } else { (true, true) }
 }
 
-/// Vector `IRQ_VECTOR_BASE + gsi` on APIC ID `dest`. `false` if no IOAPIC has it, the vector hits the system block, or the destination needs interrupt remapping.
+/// The RTE word of `gsi`'s pin. Under remapping the RTE vector is the pin and the delivered vector sits in the table entry
+/// (Linux intel_irq_remapping_prepare_irte, ioapic_setup_msg_from_msi).
+fn rte_word(chip: &Chip, pin: u32, vector: u8, dest: u32, level: bool, active_low: bool, masked: bool) -> Option<u64> {
+    if !remap::on() {
+        return encode::rte(vector, dest, level, active_low, masked);
+    }
+    let pin8 = u8::try_from(pin).ok()?;
+    if !encode::remap_ok(level, chip.eoi_reg(), chip.rid()) {
+        return None;
+    }
+    let e = remap::route(chip.rid(), vector, dest)?;
+    Some(encode::rte_remapped(e.index, pin8, level, active_low, masked))
+}
+
+/// Vector `IRQ_VECTOR_BASE + gsi` on APIC ID `dest`. `false` if no IOAPIC has it, the vector hits the system block, or the destination needs interrupt remapping that is not on.
+/// With remapping on, also `false` for a pin the table cannot name, an unknown requester id, or a level pin on a chip without the EOI register.
 pub fn route(gsi: u32, dest: u32, level: bool, active_low: bool, masked: bool) -> bool {
-    let Some((base, pin)) = locate(gsi) else { return false };
+    let Some((chip, pin)) = locate(gsi) else { return false };
     let Some(vector) = encode::gsi_vector(super::apic::IRQ_VECTOR_BASE, gsi) else { return false };
-    let Some(w) = encode::rte(vector, dest, level, active_low, masked) else { return false };
-    let r = encode::ioapic_rte_reg(pin);
+    let Some(w) = rte_word(chip, pin, vector, dest, level, active_low, masked) else { return false };
+    let (base, r) = (chip.base(), encode::ioapic_rte_reg(pin));
     let _g = lock();
     // Masked while the halves disagree, then the low word (mask last).
     reg_write(base, r, RTE_MASKED as u32);
@@ -145,8 +192,8 @@ pub fn route(gsi: u32, dest: u32, level: bool, active_low: bool, masked: bool) -
 }
 
 pub fn set_masked(gsi: u32, masked: bool) -> bool {
-    let Some((base, pin)) = locate(gsi) else { return false };
-    let r = encode::ioapic_rte_reg(pin);
+    let Some((chip, pin)) = locate(gsi) else { return false };
+    let (base, r) = (chip.base(), encode::ioapic_rte_reg(pin));
     let _g = lock();
     let low = reg_read(base, r);
     let new = if masked { low | RTE_MASKED as u32 } else { low & !(RTE_MASKED as u32) };
@@ -155,17 +202,76 @@ pub fn set_masked(gsi: u32, masked: bool) -> bool {
 }
 
 pub fn release(gsi: u32) {
-    if let Some((base, pin)) = locate(gsi) {
-        let r = encode::ioapic_rte_reg(pin);
+    let Some((chip, pin)) = locate(gsi) else { return };
+    let (base, r) = (chip.base(), encode::ioapic_rte_reg(pin));
+    {
         let _g = lock();
         reg_write(base, r, RTE_MASKED as u32);
         reg_write(base, r + 1, 0);
     }
+    if let Some(v) = encode::gsi_vector(super::apic::IRQ_VECTOR_BASE, gsi) {
+        remap::unroute(v);
+    }
 }
 
 pub fn entry(gsi: u32) -> Option<u64> {
-    let (base, pin) = locate(gsi)?;
-    let r = encode::ioapic_rte_reg(pin);
+    let (chip, pin) = locate(gsi)?;
+    let (base, r) = (chip.base(), encode::ioapic_rte_reg(pin));
     let _g = lock();
     Some(reg_read(base, r) as u64 | (reg_read(base, r + 1) as u64) << 32)
+}
+
+/// After the LAPIC EOI of a level line under remapping: the LAPIC broadcast carries the delivered vector, but the RTE holds the pin,
+/// so the IOAPIC is told directly (Linux ioapic_ir_ack_level). Nothing happens while remapping is off.
+pub fn eoi(gsi: u32) {
+    if !remap::on() {
+        return;
+    }
+    let Some((chip, pin)) = locate(gsi) else { return };
+    if !chip.eoi_reg() {
+        return;
+    }
+    let _g = lock();
+    if reg_read(chip.base(), encode::ioapic_rte_reg(pin)) as u64 & RTE_LEVEL != 0 {
+        mmio_write(chip.base() + IOAPIC_EOI, pin);
+    }
+}
+
+/// Rewrite every routed pin into the remappable format with the vector, destination, trigger, polarity and mask it has now.
+/// Call once when [`remap::on`] turns true, while no routed line is firing. `false` if a pin could not convert: that pin stays
+/// masked in the compatibility format and the rest are still converted.
+pub fn remap_live() -> bool {
+    let n = N_CHIPS.load(Ordering::Acquire);
+    let mut all = true;
+    for chip in &CHIPS[..n] {
+        let base = chip.base();
+        for pin in 0..chip.pins.load(Ordering::Relaxed) {
+            let r = encode::ioapic_rte_reg(pin);
+            let (low, high) = {
+                let _g = lock();
+                let (low, high) = (reg_read(base, r), reg_read(base, r + 1));
+                if encode::rte_routed(low) {
+                    reg_write(base, r, low | RTE_MASKED as u32);
+                }
+                (low, high)
+            };
+            if !encode::rte_routed(low) {
+                continue;
+            }
+            let level = low as u64 & RTE_LEVEL != 0;
+            let entry = u8::try_from(pin)
+                .ok()
+                .filter(|_| encode::remap_ok(level, chip.eoi_reg(), chip.rid()))
+                .and_then(|_| remap::route(chip.rid(), low as u8, encode::rte_dest(high)));
+            let Some(e) = entry else {
+                all = false;
+                continue;
+            };
+            let w = encode::rte_to_remapped(low, e.index, pin);
+            let _g = lock();
+            reg_write(base, r + 1, (w >> 32) as u32);
+            reg_write(base, r, w as u32);
+        }
+    }
+    all
 }

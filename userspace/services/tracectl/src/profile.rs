@@ -35,7 +35,7 @@
 
 use super::*;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The profile reader shares the symbolizer with the trace producer")]
 #[path = "../../../../crates/core/trace/src/prof.rs"]
 mod prof;
 
@@ -52,14 +52,14 @@ type Table = StackTable<MAX_STACKS, MAX_DEPTH>;
 type Log = SampleLog<MAX_LOGGED>;
 type Syms = Resolver<MAX_ADDRS, NAME_BYTES>;
 
-/// Everything a run accumulates, in `.bss`: it does not fit the stack.
+/// One run's buffers. They live in `.bss`; the stack cannot hold them.
 struct State {
     table: Table,
     log: Log,
     asm: [Assembler; MAX_RINGS],
     kernel: Syms,
     user: Syms,
-    /// The ELF being read: its 4 KiB window would not fit the stack.
+    /// ELF currently open. Its 4 KiB window does not fit on the stack.
     file: FileAt,
 }
 
@@ -75,7 +75,6 @@ static STATE: Shared = Shared(core::cell::UnsafeCell::new(State {
     file: FileAt::new(),
 }));
 
-/// [`Out`] as the profiler library's sink.
 struct OutSink<'a>(&'a mut Out);
 
 impl prof::Sink for OutSink<'_> {
@@ -84,21 +83,20 @@ impl prof::Sink for OutSink<'_> {
     }
 }
 
-// ── Reading an ELF file ─────────────────────────────────────────────────────
 
 const WINDOW: usize = 4096;
 
-/// A file read at arbitrary offsets over a forward-only capability: a
-/// 4 KiB window, refilled by skipping forward, or by opening the file again
-/// when the offset is behind it. The symbol table is read in order, so the
-/// reopen happens a few times, not per read.
+/// Random-offset reads over a forward-only capability.
+/// A 4 KiB window, refilled by skipping forward, or by opening the file
+/// again when the offset is behind the window. The symbol table is walked
+/// in order, so that reopen happens a few times, not on every read.
 struct FileAt {
-    /// The directory `path` is opened beneath.
+    /// `path` is opened beneath this directory.
     dir: Option<CapRef<'static, Dir>>,
     /// NUL-terminated, without a leading `/`.
     path: [u8; 64],
     cap: Option<Cap<File>>,
-    /// The file offset the next read of `cap` starts at.
+    /// File offset of the next read through `cap`. The window has its own cursor.
     pos: u64,
     win: [u8; WINDOW],
     win_off: u64,
@@ -110,8 +108,7 @@ impl FileAt {
         FileAt { dir: None, path: [0; 64], cap: None, pos: 0, win: [0; WINDOW], win_off: 0, win_len: 0 }
     }
 
-    /// Open `path` (not NUL-terminated, [`beneath_own`](crate::beneath_own))
-    /// beneath `dir`; whether it opened.
+    /// `path` is not NUL-terminated.
     fn open(&mut self, dir: CapRef<'static, Dir>, path: &[u8]) -> bool {
         let Some(path) = crate::beneath_own(path) else { return false };
         if path.len() >= 64 {
@@ -140,8 +137,7 @@ impl FileAt {
         true
     }
 
-    /// Fill the window with the file's bytes at `want` (4 KiB aligned);
-    /// whether any were there.
+    /// `want` is 4 KiB aligned.
     fn fill(&mut self, want: u64) -> bool {
         if want < self.pos && !self.reopen() {
             return false;
@@ -183,7 +179,6 @@ impl ReadAt for FileAt {
     }
 }
 
-// ── Arguments ───────────────────────────────────────────────────────────────
 
 struct Opts {
     ms: u64,
@@ -221,7 +216,7 @@ fn profile_usage() -> i32 {
     2
 }
 
-/// Create (or truncate) `path` beneath `root` for writing; a capability.
+/// Create or truncate `path` beneath `root` for writing.
 fn create(root: CapRef<'_, Dir>, path: &[u8]) -> Result<Cap<File>, i32> {
     if path.len() >= 64 {
         return Err(profile_usage());
@@ -229,27 +224,17 @@ fn create(root: CapRef<'_, Dir>, path: &[u8]) -> Result<Cap<File>, i32> {
     open_beneath(root, path, REWRITE).map_err(|e| err_rc(b"open", -(e.code() as isize)))
 }
 
-fn close_out(out: &mut Out) {
-    out.flush();
-    if let Some(f) = out.file.take() {
-        let _ = sys::fs::fsync(f.as_ref());
-    }
-}
-
-// ── The run ─────────────────────────────────────────────────────────────────
 
 fn ns_of(ts: u64, hz: u64) -> u64 {
     if hz != 0 { (ts as u128 * 1_000_000_000 / hz as u128) as u64 } else { ts }
 }
 
-/// How reading a symbol file went.
 enum Outcome {
     CannotOpen,
     Failed(ElfError),
     Named(usize),
 }
 
-/// Load `path`'s symbols into `r` through `f`.
 fn load_symbols(r: &mut Syms, f: &mut FileAt, root: CapRef<'static, Dir>, path: &[u8]) -> Outcome {
     if !f.open(root, path) {
         return Outcome::CannotOpen;
@@ -262,11 +247,10 @@ fn load_symbols(r: &mut Syms, f: &mut FileAt, root: CapRef<'static, Dir>, path: 
     }
 }
 
-/// One console line on how a symbol file went (its own frame, so its buffer
-/// is not on the stack while the symbols are read).
+/// Separate frame, so this line buffer stays off the stack while symbols are read.
 #[inline(never)]
 fn say_symbols(what: &[u8], path: &[u8], res: &Outcome, asked: usize, refused: u64) {
-    let mut o = Out { buf: [0; 2048], len: 0, file: None, quiet: false };
+    let mut o = Out::new(None, false);
     o.s(b"tracectl: symbols ");
     o.s(what);
     o.s(b" ");
@@ -293,7 +277,6 @@ fn say_symbols(what: &[u8], path: &[u8], res: &Outcome, asked: usize, refused: u
     o.flush();
 }
 
-/// What the drain saw, for the summary.
 struct Run {
     ncpu: usize,
     records: u64,
@@ -333,11 +316,9 @@ pub(crate) fn run() -> i32 {
         Ok(r) => r,
         Err(code) => return code,
     };
-    report(&opts, st, root, folded, perfetto, &r);
-    0
+    capture::output_exit(report(&opts, st, root, folded, perfetto, &r), |code| err_rc(b"write", code))
 }
 
-/// Switch the class on, drain every ring for the run's time, put the mask back.
 #[inline(never)]
 fn drain(opts: &Opts, st: &mut State, log_wanted: bool) -> Result<Run, i32> {
     let c = cap();
@@ -361,12 +342,13 @@ fn drain(opts: &Opts, st: &mut State, log_wanted: bool) -> Result<Run, i32> {
         drops0[cpu] = k.drops();
         cons[cpu] = Some(k);
     }
-    let prev = ctl(c, sys::invoke_abi::LOG_TRACE_SET_MASK, 1 << TRACE_CLASS_PROF);
+    let want = 1 << TRACE_CLASS_PROF;
+    let prev = ctl(c, sys::invoke_abi::LOG_TRACE_SET_MASK, want as u64);
     if prev < 0 {
         return Err(err_rc(b"start", prev));
     }
     {
-        let mut hello = Out { buf: [0; 2048], len: 0, file: None, quiet: false };
+        let mut hello = Out::new(None, false);
         hello.s(b"tracectl: profile");
         hello.kx(b"mask", TraceGeometry::mask(base) as u64);
         hello.kv(b"cpus", ncpu as u64);
@@ -415,17 +397,17 @@ fn drain(opts: &Opts, st: &mut State, log_wanted: bool) -> Result<Run, i32> {
         }
     }
     let elapsed_ms = (sys::vdso_now_ns() - t0) / 1_000_000;
-    ctl(c, sys::invoke_abi::LOG_TRACE_SET_MASK, prev as u64);
+    restore_mask(c, base, want, prev);
     let mut drops = 0u64;
     for cpu in 0..ncpu {
+        st.asm[cpu].finish();
         drops += cons[cpu].as_ref().unwrap().drops().wrapping_sub(drops0[cpu]) as u64;
     }
     Ok(Run { ncpu, records, lost, drops, elapsed_ms, stops, origins })
 }
 
-/// Name the addresses, write the outputs and the summary.
 #[inline(never)]
-fn report(opts: &Opts, st: &mut State, root: CapRef<'static, Dir>, folded: Option<Cap<File>>, perfetto: Option<Cap<File>>, r: &Run) {
+fn report(opts: &Opts, st: &mut State, root: CapRef<'static, Dir>, folded: Option<Cap<File>>, perfetto: Option<Cap<File>>, r: &Run) -> Result<(), isize> {
     for s in st.table.stacks() {
         for &f in s.frames() {
             if s.user { st.user.add(f) } else { st.kernel.add(f) }
@@ -440,18 +422,18 @@ fn report(opts: &Opts, st: &mut State, root: CapRef<'static, Dir>, folded: Optio
     }
     let names = Names { kernel: &st.kernel, user: &st.user };
 
-    let mut out = Out { buf: [0; 2048], len: 0, file: folded, quiet: false };
+    let mut out = Out::new(folded, false);
     prof::write_folded(&st.table, &names, &mut OutSink(&mut out));
-    close_out(&mut out);
+    let mut output = out.close();
     if let Some(f) = perfetto {
         out.file = Some(f);
         prof::write_perfetto(&st.table, &st.log, &names, &mut OutSink(&mut out));
-        close_out(&mut out);
+        output = output.and(out.close());
     }
 
     let torn: u64 = st.asm[..r.ncpu].iter().map(|a| a.torn).sum();
     let samples: u64 = st.asm[..r.ncpu].iter().map(|a| a.samples).sum();
-    let mut s = Out { buf: [0; 2048], len: 0, file: None, quiet: false };
+    let mut s = Out::new(None, false);
     s.s(b"tracectl: profile read ");
     s.dec(samples);
     s.s(b" samples (");
@@ -482,4 +464,5 @@ fn report(opts: &Opts, st: &mut State, root: CapRef<'static, Dir>, folded: Optio
     }
     s.s(b"\n");
     s.flush();
+    output
 }

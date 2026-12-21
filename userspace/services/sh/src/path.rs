@@ -1,34 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Command names and paths for the user shell.
-//!
-//! Resolution order: a builtin (decided by the caller), then an applet of
-//! `TOOLBOX.ELF`, then each `PATH` directory as `<dir>/<NAME>.ELF`. FAT32
-//! holds 8.3 names only, upper-cased, so a name longer than 8 characters is
-//! refused with a message naming the limit instead of being looked up. Which
-//! file a name finds does not decide what it may do: the child runs under the
-//! profile and topology row of its BYTES.
-//!
-//! Pure: the one filesystem question (does this path exist?) is a closure.
-//! `tests/host/sh-tests` pulls this file in with `#[path]`.
+//! Builtins, then applets, then `PATH`.
+//! The child's profile and topology are taken from the image bytes.
 
 /// Longest absolute path the shell builds.
 pub const PATH_MAX: usize = 128;
-/// The multicall tool image.
+/// Multicall image for the small tools.
 pub const TOOLBOX: &[u8] = b"/fat/TOOLBOX.ELF";
-/// The basic utilities' image (`azos_coreutils`).
+/// Basic utilities image (`azos_coreutils`).
 pub const COREUTIL: &[u8] = b"/fat/COREUTIL.ELF";
 /// The search path when `PATH` is unset.
 pub const DEFAULT_PATH: &[u8] = b"/fat";
 
-/// Names `TOOLBOX.ELF` answers to (its `argv[0]` dispatch). The basic
-/// utilities of `azos_coreutils` are `COREUTIL.ELF`'s.
+/// Names `TOOLBOX.ELF` dispatches from `argv[0]`. Core utilities come from `COREUTIL.ELF`.
 pub const APPLETS: &[&[u8]] = &[
     b"args", b"beep", b"cat", b"echo", b"false", b"fsck", b"host", b"input", b"inspect", b"log", b"ls", b"ntp", b"ps", b"sleep", b"spin", b"true", b"vm", b"wc", b"window",
     b"yes",
 ];
 
-/// The image an applet runs in, `None` for a name that is no applet.
+/// Image an applet runs from, or `None` when `name` is not an applet.
 pub fn applet_image(name: &[u8]) -> Option<&'static [u8]> {
     if APPLETS.iter().any(|a| *a == name) {
         Some(TOOLBOX)
@@ -39,7 +29,7 @@ pub fn applet_image(name: &[u8]) -> Option<&'static [u8]> {
     }
 }
 
-/// Is `name` an applet of `TOOLBOX.ELF` or `COREUTIL.ELF`?
+/// Whether `name` is an applet of `TOOLBOX.ELF` or `COREUTIL.ELF`.
 pub fn is_applet(name: &[u8]) -> bool {
     applet_image(name).is_some()
 }
@@ -47,18 +37,18 @@ pub fn is_applet(name: &[u8]) -> bool {
 /// Why a name or path did not resolve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathError {
-    /// No file by that name in any `PATH` directory.
+    /// No file of that name in any `PATH` directory.
     NotFound,
-    /// The name has more than 8 characters before `.ELF` (FAT 8.3).
+    /// More than 8 characters before `.ELF`. FAT names are 8.3.
     NameTooLong,
-    /// A character FAT does not take, or an empty name.
+    /// Empty, or a character FAT will not store.
     BadName,
-    /// The joined path exceeds [`PATH_MAX`].
+    /// Joined path longer than [`PATH_MAX`].
     TooLong,
 }
 
 impl PathError {
-    /// A message for the user.
+    /// Text the shell can print for this error.
     pub fn message(self) -> &'static [u8] {
         match self {
             PathError::NotFound => b"command not found",
@@ -69,8 +59,8 @@ impl PathError {
     }
 }
 
-/// Copy `name` upper-cased into `out` as an 8.3 base and add `.ELF`. A name
-/// that already ends in `.elf`/`.ELF` keeps it. Returns the length.
+/// FAT stores an uppercase 8.3 basename, so a stem past eight characters is refused before lookup.
+/// A trailing `.elf`, either case, is stripped.
 pub fn elf_name(name: &[u8], out: &mut [u8; 12]) -> Result<usize, PathError> {
     let base = if name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(b".elf") {
         &name[..name.len() - 4]
@@ -93,12 +83,11 @@ pub fn elf_name(name: &[u8], out: &mut [u8; 12]) -> Result<usize, PathError> {
     Ok(base.len() + 4)
 }
 
-/// Make `path` absolute against `cwd` and remove `.` and `..` components
-/// (`..` at the root stays at the root). Repeated slashes collapse; a
-/// trailing slash is dropped except for `/` itself. Returns the length.
+/// Join `path` onto `cwd`. Repeated and trailing slashes collapse, except the root slash.
+/// `.` is dropped. `..` at the root stays put, so the result cannot climb out.
 pub fn join(cwd: &[u8], path: &[u8], out: &mut [u8; PATH_MAX]) -> Result<usize, PathError> {
     let mut n = 0usize;
-    // Component start offsets, to pop on `..`.
+    // Start offset of each component, so `..` can pop back to it.
     let mut starts = [0usize; PATH_MAX / 2];
     let mut depth = 0usize;
     let mut add = |part: &[u8], n: &mut usize, depth: &mut usize, out: &mut [u8; PATH_MAX]| {
@@ -136,12 +125,8 @@ pub fn join(cwd: &[u8], path: &[u8], out: &mut [u8; PATH_MAX]) -> Result<usize, 
     Ok(n)
 }
 
-/// Resolve a command `name` that is not a builtin or an applet into an
-/// absolute image path in `out`.
-///
-/// A name with a `/` is a path (relative to `cwd`) and is used as given. A bare
-/// name is looked up as `<dir>/<NAME>.ELF` in each `:`-separated directory of
-/// `path_var`, in order, with `exists`.
+/// A name containing `/` is joined to `cwd`. A bare name is tried as `<dir>/<NAME>.ELF`, in colon-separated `PATH` order.
+/// The caller resolves builtins and applets before this.
 pub fn resolve(
     name: &[u8],
     cwd: &[u8],

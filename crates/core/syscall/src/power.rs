@@ -1,20 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Power` interface the kernel hosts: the power family, the
-//! ring-3 form of the recovery console's `pm suspend`, `reboot`, `shutdown` and
-//! `sched_hz`, and the energy policy, served on the `power` endpoint
-//! (`azos_devif::Power`) to the `POWER.ELF` tool.
-//!
-//! Which right an op needs is the op's class (`READ` observes, `WRITE`
-//! changes); the console's table (`azos_caps::authority_policy`) names the same
-//! commands. What changes is the table the right is read from: the CALLING
-//! image's, whose topology row is the whole of its authority. The check is made
-//! on every call, not only under the console lockdown.
-//!
+//! The `Power` interface on the `power` endpoint: shutdown, reboot, suspend, `sched_hz`, and the energy policy.
+//! An op needs its class (`READ` observes, `WRITE` changes). The check runs on every call, against the calling image's topology row, not only under the console lockdown.
 //! On a refusal nothing of the operation happens, a `SAFETY_CAP_DENIED_TYPED`
-//! record is made (bounded per task, as every typed denial), and the kernel
-//! prints the console's refusal line, `[AUTHORITY] <cmd> REFUSED`, only when
-//! that record was actually handed to the recorder.
+//! record is made (bounded per task, as every typed denial), and `[AUTHORITY] <cmd> REFUSED` prints only when that record was handed to the recorder.
 
 use azos_abi::cap::CapPerms;
 use azos_abi::power::*;
@@ -22,12 +11,10 @@ use azos_devif::{outcome, Out};
 
 use crate::khost::Caller;
 
-/// The `Power` interface served for one caller.
 pub struct Server(pub Caller);
 
 impl Server {
-    /// The caller may use op class `class` for the command `cmd`, else the
-    /// refusal is recorded (and printed once handed to the recorder).
+    /// The caller may use op class `class` for `cmd`. Otherwise the refusal is recorded, and printed once handed to the recorder.
     fn gate<T: Default>(&self, class: CapPerms, cmd: &'static str) -> Result<(), Out<T>> {
         if self.0.allows(class) {
             return Ok(());
@@ -39,8 +26,7 @@ impl Server {
 
 #[cfg(feature = "energy")]
 impl Server {
-    /// A setter's answer: applied, or refused by a kernel limit with its
-    /// reason (recorded by the policy itself; the console line says so too).
+    /// Applied, or refused by a kernel limit with its reason. The policy records it, and the console line says so.
     fn verdict(&self, op: u64, arg: u64, r: Result<(), u32>) -> Out<u32> {
         match r {
             Ok(()) => Out::ok(0),
@@ -263,8 +249,7 @@ impl azos_devif::Power for Server {
     }
 
     fn cpu_online(&mut self, cpu: u32, on: u32) -> Out<u32> {
-        // A power-policy setter as far as the right goes (`WRITE`, the console's
-        // `power policy set`).
+        // Same right as a power-policy setter (`WRITE`, the console's `power policy set`).
         if let Err(o) = self.gate(CapPerms::WRITE, "power policy set") {
             return o;
         }
@@ -274,15 +259,13 @@ impl azos_devif::Power for Server {
         if !azos_limits::CPU_HOTPLUG {
             return Out::err(outcome::UNSUPPORTED);
         }
-        // The change is recorded (rule `cpu-hotplug`) and printed by the
-        // scheduler's hotplug path, refusal included.
+        // Recorded (rule `cpu-hotplug`) and printed by the scheduler's hotplug path, refusal included.
         let r = if on == 0 {
             azos_sched::smp::cpu_offline(cpu as usize)
         } else {
             azos_sched::smp::cpu_online(cpu as usize)
         };
-        // The MSI vectors the change moved: their owners rebind for the new
-        // message (the move ran in the scheduler, below the ports).
+        // The MSI vectors the change moved. Their owners rebind for the new message. The move ran in the scheduler, below the ports.
         azos_ipc::irq_bind::post_moved();
         match r {
             Ok(n) => Out::ok(n as u32),

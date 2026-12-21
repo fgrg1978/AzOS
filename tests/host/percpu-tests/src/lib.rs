@@ -195,7 +195,7 @@ mod tests {
     }
     static B: PerCpuRemote<[u32; 25]> = PerCpuRemote::with_init(b_init);
     #[repr(align(64))]
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "the byte array gives the fixture a full cache line of payload")]
     struct Line([u8; 64]);
     static C: PerCpuRemote<Line> = unsafe { PerCpuRemote::zeroed() };
 
@@ -269,7 +269,7 @@ mod tests {
         }
     }
 
-    /// The values the build was configured with (config/kernel/Kconfig.tasks) are
+    /// The values the build was configured with (kernel/src/tasks/Kconfig.tasks) are
     /// classes; the kernel evaluates the same at compile time.
     #[test]
     fn the_configured_classes_parse() {

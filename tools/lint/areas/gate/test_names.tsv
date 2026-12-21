@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Tests over the name limit (tools/lint/test_names.py: 5 words, 40 characters)
+# per file. A file may not have more; tools/dev/rename_tests.py shortens them
+# and `test_names.py --write` records the drop in the same commit.
+# file	over
+tests/host/fuzz-replay/src/lib.rs	2
+tests/host/latch-proof/src/bounded.rs	8
+tests/host/regression-tests/src/crashdump.rs	6
+tests/host/regression-tests/src/entry_asm.rs	15
+tests/host/regression-tests/src/host_microbench.rs	1
+tests/host/regression-tests/src/lib.rs	4
+tests/host/regression-tests/src/property.rs	2
+tests/host/regression-tests/src/unbuilt.rs	3
+tools/gate/azos_sim/src/tests.rs	5

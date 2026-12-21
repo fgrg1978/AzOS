@@ -8,24 +8,22 @@ extern crate beh_test_drivers as azos_records;
 extern crate beh_test_drivers as azos_wcet;
 extern crate beh_test_drivers as azos_time;
 
-#[allow(dead_code)]
 #[path = "../../../../../../crates/net/stack/src/checksum.rs"]
 mod checksum;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The socket harness mounts Ethernet without a live interface")]
 #[path = "../../../../../../crates/net/stack/src/ethernet.rs"]
 mod ethernet;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The socket harness includes ARP without a live Ethernet device")]
 #[path = "../../../../../../crates/net/stack/src/arp.rs"]
 mod arp;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The socket harness includes multicast handling without joining a live network")]
 #[path = "../../../../../../crates/net/stack/src/igmp.rs"]
 mod igmp;
 
 // `pub`: the NIC-queue tests attach interfaces to the real registry.
-#[allow(dead_code)]
 #[path = "../../../../../../crates/net/stack/src/ip.rs"]
 pub mod ip;
 
@@ -33,7 +31,6 @@ pub use ip::{IfIndex, MAX_IFS};
 
 /// The real rules of who may take a NIC queue and of the receive pass's turn
 /// (`syscall/src/nicq.rs` takes and gives back through it).
-#[allow(dead_code)]
 #[path = "../../../../../../crates/net/stack/src/nic_queue.rs"]
 pub mod nic_queue;
 
@@ -111,45 +108,41 @@ pub fn shim_take_nicq_sent() -> Vec<(IfIndex, Vec<u8>)> {
 }
 
 // `ip.rs` calls the packet-filter hooks.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The socket harness includes packet filters without every kernel caller")]
 #[path = "../../../../../../crates/net/stack/src/filter.rs"]
 mod filter;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The socket harness includes IPv6 parsing without a live interface")]
 #[path = "../../../../../../crates/net/stack/src/ipv6.rs"]
 mod ipv6;
 
 // `pub`: the `Net` interface's `resolve` (`syscall/src/net_host.rs`) calls
 // `dns::resolve_with_yield`.
-#[allow(dead_code)]
 #[path = "../../../../../../crates/net/stack/src/dns.rs"]
 pub mod dns;
 
 // `pub`: the clock discipline's feed (`syscall/src/clock.rs`) takes `ntp::Exchange`,
 // and `Net::ntp_status` reads `ntp::status`.
-#[allow(dead_code)]
 #[path = "../../../../../../crates/net/stack/src/ntp.rs"]
 pub mod ntp;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The TCP shim imports sequence arithmetic without every transport path")]
 #[path = "../../../../../../crates/net/stack/src/seq.rs"]
 mod seq;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The socket harness drives UDP without a live device")]
 #[path = "../../../../../../crates/net/stack/src/udp.rs"]
 mod udp;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The socket harness drives TCP without a live device")]
 #[path = "../../../../../../crates/net/stack/src/tcp.rs"]
 mod tcp;
 
 /// N7 waiter queues (`sys_accept` arms `TCP_WAITERS`). No hooks are
 /// registered here, so every wait is the caller's fallback, as before.
-#[allow(dead_code)]
 #[path = "../../../../../../crates/net/stack/src/wait.rs"]
 pub mod wait;
 
-#[allow(dead_code)]
 #[path = "../../../../../../crates/net/stack/src/socket.rs"]
 pub mod socket;
 
@@ -219,11 +212,7 @@ pub fn net_get_mask() -> [u8; 4] {
     shim_fwd::hit("net_get_mask".into(), |f| f.mask)
 }
 
-/// `crate::net_random_fill` for the net files pulled in above: the kernel with
-/// no seeded entropy pool, so each consumer takes its counter fallback.
-pub fn net_random_fill(_buf: &mut [u8]) -> bool {
-    false
-}
+pub use azos_crypto::rng::fill_any as net_random_fill;
 
 /// An armed recorder for the NIC queries the info syscalls forward to.
 /// Unarmed, each is the NIC stand-in's `todo!()` exactly as before, so a

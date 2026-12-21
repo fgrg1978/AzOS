@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests of virtio-blk's wire facts and queue arithmetic
-//! (`crates/drivers/virtio/src/virtio/blk_proto.rs`, the real file).
 
 use crate::virtio::blk_proto::*;
 use azos_drv_api::block::HwStatus;
@@ -11,8 +9,7 @@ fn a_discard_segment_is_sector_and_count_little_endian_with_no_flags() {
     let s = discard_segment(0x0102_0304_0506_0708, 0x0A0B_0C0D);
     assert_eq!(&s[0..8], &[8, 7, 6, 5, 4, 3, 2, 1]);
     assert_eq!(&s[8..12], &[0x0D, 0x0C, 0x0B, 0x0A]);
-    // virtio 1.2 section 5.2.6.2: a DISCARD with `unmap` set is answered
-    // S_UNSUPP; the flag belongs to WRITE_ZEROES.
+    // virtio 1.2 section 5.2.6.2: a DISCARD with `unmap` set is answered S_UNSUPP; the flag belongs to WRITE_ZEROES.
     assert_eq!(&s[12..16], &[0, 0, 0, 0], "a discard sets no flag (unmap would be refused)");
     assert_eq!(s.len(), DISCARD_SEG_BYTES);
 }
@@ -71,7 +68,6 @@ fn a_task_is_offered_the_slots_of_its_own_queue_first() {
         assert!(own.iter().all(|&t| queue_of(t, queues) == pref));
         assert_eq!(own.len(), 3);
     }
-    // One queue: every slot is preferred by queue 0.
     assert!((0..5).all(|t| tag_preferred(t, 1, 0)));
 }
 
@@ -86,14 +82,12 @@ fn discard_needs_the_feature_and_at_least_one_segment() {
 fn the_status_byte_of_a_command_maps_to_what_the_layer_is_told() {
     assert_eq!(status_of(true, S_OK), HwStatus::Ok);
     assert_eq!(status_of(false, S_OK), HwStatus::Ok);
-    // "I have no such command" is a flush or a discard the device lacks,
-    // never a read or a write that failed.
+    // "I have no such command" is a flush or a discard the device lacks, never a read or a write that failed.
     assert_eq!(status_of(false, S_UNSUPP), HwStatus::Unsupported);
     assert_eq!(status_of(true, S_UNSUPP), HwStatus::Io);
     assert_eq!(status_of(true, 1), HwStatus::Io);
     assert_eq!(status_of(false, S_PENDING), HwStatus::Io, "the sentinel is never a success");
-    // The driver's own marks after a timeout: the command whose budget ran
-    // out, and the ones its reset abandoned (typed, never a success).
+    // After a timeout: S_TIMEOUT is the command whose budget ran out, S_RESET the ones its reset abandoned. Typed, never a success.
     assert_eq!(status_of(true, S_TIMEOUT), HwStatus::Timeout);
     assert_eq!(status_of(false, S_RESET), HwStatus::Reset);
     assert!(![S_OK, 1, S_UNSUPP, S_PENDING].contains(&S_TIMEOUT) && ![S_OK, 1, S_UNSUPP, S_PENDING, S_TIMEOUT].contains(&S_RESET));
@@ -102,24 +96,19 @@ fn the_status_byte_of_a_command_maps_to_what_the_layer_is_told() {
 #[test]
 fn a_discard_and_a_flush_get_the_long_budget_and_data_the_short_one() {
     assert_eq!(budget_us(OP_DATA), BLK_TIMEOUT_US);
-    // A slow discard on real flash must not latch the driver dead (a hint
-    // would then disable swap and FAT32 until reboot).
+    // A slow discard on real flash must not latch the driver dead (a hint would then disable swap and FAT32 until reboot).
     assert_eq!(budget_us(OP_DISCARD), BLK_LONG_TIMEOUT_US);
     assert_eq!(budget_us(OP_FLUSH), BLK_LONG_TIMEOUT_US);
     assert!(budget_us(OP_DISCARD) > budget_us(OP_DATA));
 }
 
-// ── The budget is time the guest ran ────────────────────────────────────
-
 mod stall {
     use azos_drv_api::block::{StallClock, StallNote};
 
-    /// Units are arbitrary ticks: a command has `BUDGET` of them, two looks
-    /// further apart than `GAP` are a guest that did not run.
+    /// Units are arbitrary ticks: a command has `BUDGET` of them. Looks further apart than `GAP` are a guest that did not run.
     const BUDGET: u64 = 500;
     const GAP: u64 = 50;
 
-    /// A command submitted at `at`: what the driver stores for it.
     fn submit(c: &StallClock, at: u64) -> (u64, u64) {
         c.observe(at, GAP);
         (at + BUDGET, c.credit())
@@ -146,11 +135,9 @@ mod stall {
         // Stopped by the host: the clock is 2000 ahead at the next look.
         let now = 3_010;
         assert_eq!(c.observe(now, GAP), 2_000);
-        // The old test, wall-clock, latched the device dead here.
         assert!(now >= deadline);
         assert!(!c.expired(now, deadline, base));
-        // The device then answers (not modelled) or does not: the rest of the
-        // budget it had is the 490 it was not given before the stop.
+        // The rest of the budget is the 490 ticks the guest had not run before the stop.
         let mut at = now;
         while !c.expired(at, deadline, base) {
             at += 10;
@@ -176,7 +163,6 @@ mod stall {
     fn idle_time_before_a_submit_is_not_credited_to_it() {
         let c = StallClock::new();
         c.observe(10, GAP);
-        // Nothing in flight for a long time, then a command.
         let (deadline, base) = submit(&c, 100_000);
         assert!(c.expired(100_000 + BUDGET, deadline, base));
         assert!(!c.expired(100_000 + BUDGET - 1, deadline, base));
@@ -196,31 +182,24 @@ mod stall {
         let c = StallClock::new();
         c.observe(1_000, GAP);
         assert_eq!(c.observe(900, GAP), 0);
-        // And does not move the last look back: the next gap is from 1000.
+        // Does not move the last look back: the next gap is from 1000.
         assert_eq!(c.observe(1_040, GAP), 0);
     }
 
     const SAY: u64 = 10_000;
 
-    /// An idle disk looked at seconds apart is no stall: nothing waits on
-    /// it, so nothing is credited, said or held, and the next look measures
-    /// from the idle one. Canary: `look` observes whether or not a command
-    /// is waiting (the logd feedback loop: one stall line per write, each
-    /// write the next look).
+    /// Nothing waiting is not credited, said, or held, and the next look measures from that idle one. Canary: `look` must see whether a command is waiting (logd: one stall line per write, each write the next look).
     #[test]
     fn an_idle_disk_looked_at_seconds_apart_is_no_stall() {
         let c = StallClock::new();
         assert_eq!(c.look(1_000, GAP, SAY, false), None);
         assert_eq!(c.look(5_000, GAP, SAY, false), None, "an idle gap was said");
         assert_eq!(c.credit(), 0, "an idle gap was credited");
-        // A command submitted right after the idle look finds no stall.
         assert_eq!(c.look(5_010, GAP, SAY, true), None, "the idle gap leaked into the busy look");
         assert_eq!(c.credit(), 0);
     }
 
-    /// The same gap with a command waiting in the device is the stall the
-    /// credit exists for. Canary: `look` ignores `busy` the other way
-    /// (never credits): a stopped guest then times its disk out.
+    /// Canary: `look` ignoring `busy` never credits, so a stopped guest times its disk out.
     #[test]
     fn the_same_gap_with_a_command_waiting_is_credited_and_said() {
         let c = StallClock::new();
@@ -229,8 +208,7 @@ mod stall {
         assert_eq!(c.credit(), 2_000);
     }
 
-    /// Stalls credited inside `SAY` of the last line are counted, not said;
-    /// the credit itself is never held back. Canary: say every credit.
+    /// Stalls inside `SAY` of the last line are counted, not said. The credit is never held back. Canary: say every credit.
     #[test]
     fn a_stall_line_is_said_at_most_once_per_period() {
         let c = StallClock::new();
@@ -259,4 +237,14 @@ fn a_read_the_device_finished_short_is_an_io_error_not_the_old_staging_bytes() {
     assert_eq!(status_for_written(S_OK, 0, 0), azos_virtio_proto::blk::S_IOERR);
     // A status the device already failed is not turned into another one.
     assert_eq!(status_for_written(S_UNSUPP, 0, 1), S_UNSUPP);
+}
+
+#[test]
+fn failed_irq_install_line_unknown() {
+    use crate::virtio::blk;
+    fn block(_: u64) -> bool { false }
+    fn wake(_: u32) {}
+    assert!(!blk::set_irq_mode(7, block, wake), "no initialised device: the caller must not enable the line");
+    assert!(!blk::irq_mode());
+    assert_eq!(blk::irq(7), None, "a refused line must not be claimed or acknowledged");
 }

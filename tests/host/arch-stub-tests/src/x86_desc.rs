@@ -6,9 +6,27 @@
 //! hand-written in `kernel/src/entry/x86_64/asm/trap_entry.S`.
 
 use azos_arch::cpu::{self, PerCpu};
-use azos_arch::fork_regs::ForkRegs;
+use azos_arch::fork_regs::{gpr, ForkRegs};
 use azos_arch::fp;
 use azos_arch::trap::{gdt, idt};
+
+#[test]
+fn native_spawn_registers() {
+    use azos_arch::ARCH;
+    use azos_arch_api::ArchPlatform;
+
+    let sp = 0x7fff_ffff_e000;
+    let slot = sp + 0x80;
+    for (startup, seed_word) in [(sp + 0x10, slot | 1), (0, slot), (sp + 0x10, 0)] {
+        let mut frame = ForkRegs::default();
+        frame.gpr.fill(u64::MAX);
+        ARCH.fork_regs_spawn_start(&mut frame, sp, startup, seed_word);
+        assert_eq!(frame.rsp, sp);
+        assert_eq!(frame.gpr[gpr::RSI], startup);
+        assert_eq!(frame.gpr[gpr::RDX], seed_word);
+        assert_eq!(frame.gpr[gpr::RDI], u64::MAX);
+    }
+}
 
 // ── GDT ────────────────────────────────────────────────────────────────────
 

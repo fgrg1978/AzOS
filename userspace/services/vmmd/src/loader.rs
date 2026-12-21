@@ -1,39 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Loading a guest kernel: an ELF64 executable read from a byte stream into
-//! guest RAM at its load addresses.
-//!
-//! The volume's file calls have no offset (see `store`), so the file is read
-//! once, front to back, and each chunk is offered to every window that wants
-//! bytes of it: the `PT_LOAD` segments (copied to their physical address) and
-//! the `PT_NOTE` segments (kept, to find the x86 PVH entry). A kernel
-//! therefore loads whatever order its segments are in, and one that puts its
-//! ELF header inside the first segment (the usual linker layout) still gets
-//! those bytes, because the header and the program header table are replayed
-//! through the same path once they are parsed.
-//!
-//! # What is checked, before a byte is written
-//!
-//! The kernel image is a file the guest owner supplied, not trusted code of
-//! this task's: every segment must lie wholly inside guest RAM, no two may
-//! overlap, the entry must lie inside a loaded segment, and the machine must
-//! be the one this monitor runs (a guest enters the ISA of its host). A
-//! refusal leaves RAM untouched.
-//!
-//! # Addresses
-//!
-//! Bytes go to `p_paddr`. The entry the caller gets is **physical**: the
-//! kernels link high on some ISAs (`aarch64`: the entry symbol is a high
-//! virtual address, the code is loaded low and enables its MMU itself), so
-//! `e_entry` is translated through the segment that holds it. A guest starts
-//! with its MMU off (or in a flat mode), so the physical address is the one
-//! its first instruction has.
+//! Load an ELF64 guest kernel at `p_paddr`. A refusal writes nothing.
+//! The returned entry is physical. x86 uses the PVH note. Other ISAs translate `e_entry` through its segment.
 
 use crate::guest::GuestMem;
 
-/// The ISA a guest runs: the one of the host (a guest enters the host's own
-/// instruction set through the CPU's virtualization extension). The tests
-/// give every value, the monitor [`HOST`].
+/// The ISA a guest runs, which is the host's. Tests pass every value. The monitor passes [`HOST`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Isa {
     Riscv64,
@@ -51,7 +23,7 @@ pub const HOST: Isa = if cfg!(target_arch = "riscv64") {
 };
 
 impl Isa {
-    /// `e_machine` of the ISA.
+    /// `e_machine` for this ISA.
     pub const fn machine(self) -> u16 {
         match self {
             Isa::Riscv64 => 243,
@@ -61,24 +33,20 @@ impl Isa {
     }
 }
 
-/// Where the bytes of a kernel come from.
+/// Where a kernel's bytes come from.
 pub trait Source {
-    /// Fill a prefix of `buf` from the next bytes. `Ok(0)` is the end of the
-    /// file; `Err` a read that failed.
+    /// Fill a prefix of `buf`. `Ok(0)` is end of file. `Err` is a failed read.
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()>;
 }
 
-/// A kernel in guest RAM.
+/// A kernel placed in guest RAM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Image {
-    /// Physical address of the first instruction. riscv64, aarch64:
-    /// `e_entry` translated through the segment that holds it. x86_64: the
-    /// kernel's 32-bit protected-mode entry, the PVH note
-    /// (`XEN_ELFNOTE_PHYS32_ENTRY`), which must lie in a loaded segment.
+    /// Physical address of the first instruction. riscv64 and aarch64: `e_entry` through its segment. x86_64: the PVH note `XEN_ELFNOTE_PHYS32_ENTRY`, inside a loaded segment.
     pub entry: u64,
-    /// The lowest physical address a segment occupies.
+    /// Lowest physical address a segment occupies.
     pub low: u64,
-    /// One past the highest: the end of the image including its `.bss`.
+    /// One past the highest physical address, `.bss` included.
     pub high: u64,
 }
 
@@ -91,32 +59,29 @@ pub enum LoadError {
     Truncated,
     /// Not an ELF64 little-endian executable (`ET_EXEC`).
     NotElf,
-    /// Another machine than the host's.
+    /// `e_machine` is not the host's.
     Machine,
-    /// The program header table is not what a linker writes: it does not
-    /// follow the ELF header, its entries are not 56 bytes, or it holds more
-    /// than [`MAX_PHDRS`].
+    /// The program header table does not follow the ELF header, entries are not 56 bytes, or there are more than [`MAX_PHDRS`].
     Phdrs,
     /// More `PT_LOAD` segments than [`MAX_LOADS`], or none.
     Loads,
-    /// A segment with more file bytes than memory, or whose range wraps.
+    /// `filesz` exceeds `memsz`, or a range wraps.
     BadSegment,
-    /// A segment (or the byte range it is read from) is not wholly inside guest RAM.
+    /// A segment, or the file range it is read from, is not wholly inside guest RAM.
     OutOfRam,
     /// Two segments share physical addresses.
     Overlap,
     /// The entry lies in no loaded segment.
     BadEntry,
-    /// An x86 kernel without a PVH entry note: it has no way to be started
-    /// in 32-bit protected mode.
+    /// An x86 kernel with no PVH entry note, so it cannot be started in 32-bit protected mode.
     NoPvhEntry,
 }
 
-/// Program headers read (a kernel has a handful).
+/// Program headers kept. A kernel has a handful.
 pub const MAX_PHDRS: usize = 32;
 /// `PT_LOAD` segments kept.
 pub const MAX_LOADS: usize = 16;
-/// Bytes of `PT_NOTE` segments kept to look for the PVH entry.
+/// Bytes of `PT_NOTE` kept while looking for the PVH entry.
 const NOTE_BYTES: usize = 256;
 
 const EHDR: usize = 64;
@@ -141,8 +106,7 @@ fn u64le(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(x)
 }
 
-/// A `PT_LOAD`: `filesz` bytes at file offset `off` go to `paddr`, up to
-/// `memsz` bytes are zero.
+/// A `PT_LOAD`: `filesz` bytes at file offset `off` go to `paddr`. The rest of `memsz` is zero.
 #[derive(Clone, Copy, Default)]
 struct Load {
     off: u64,
@@ -165,7 +129,7 @@ struct Headers {
     loads: [Load; MAX_LOADS],
     nloads: usize,
     note: Note,
-    /// How many bytes of the file the segments span: reading stops there.
+    /// File bytes the segments span. Reading stops there.
     needed: u64,
 }
 
@@ -232,20 +196,19 @@ fn parse_headers(hdr: &[u8], isa: Isa, ram: &dyn GuestMem) -> Result<Headers, Lo
     Ok(h)
 }
 
-/// The physical address of virtual address `va`, through the segment that holds it.
+/// Physical address of virtual address `va`, through the segment that holds it.
 fn translate(loads: &[Load], va: u64) -> Option<u64> {
     loads.iter().find(|l| va >= l.vaddr && va - l.vaddr < l.memsz).map(|l| l.paddr + (va - l.vaddr))
 }
 
-/// The part of `[start, start + len)` that overlaps `[win, win + wlen)`:
-/// `(offset into the first range, offset into the window, bytes)`.
+/// Overlap of `[start, start + len)` with `[win, win + wlen)`: `(offset in the first, offset in the window, bytes)`.
 fn overlap(start: u64, len: u64, win: u64, wlen: u64) -> Option<(usize, u64, usize)> {
     let lo = start.max(win);
     let hi = (start + len).min(win.saturating_add(wlen));
     (lo < hi).then(|| ((lo - start) as usize, lo - win, (hi - lo) as usize))
 }
 
-/// Offer the file bytes `data`, which start at file offset `at`, to every window.
+/// Offer file bytes `data`, starting at file offset `at`, to every window.
 fn feed(
     h: &Headers,
     ram: &mut dyn GuestMem,
@@ -264,8 +227,7 @@ fn feed(
     Ok(())
 }
 
-/// Zero `[from, to)` of guest RAM: the part of a segment past its file
-/// bytes, written from `zeros`, which is all zero.
+/// Zero `[from, to)` of guest RAM from `zeros`, the part of a segment past its file bytes.
 fn zero(ram: &mut dyn GuestMem, mut from: u64, to: u64, zeros: &[u8]) -> Result<(), LoadError> {
     while from < to && !zeros.is_empty() {
         let n = (to - from).min(zeros.len() as u64) as usize;
@@ -275,7 +237,7 @@ fn zero(ram: &mut dyn GuestMem, mut from: u64, to: u64, zeros: &[u8]) -> Result<
     Ok(())
 }
 
-/// The `XEN_ELFNOTE_PHYS32_ENTRY` among the notes in `b`, if any.
+/// `XEN_ELFNOTE_PHYS32_ENTRY` in `b`, if the notes are well formed.
 fn pvh_entry(b: &[u8]) -> Option<u32> {
     let mut at = 0usize;
     while at + 12 <= b.len() {
@@ -306,9 +268,7 @@ fn read_full(src: &mut dyn Source, buf: &mut [u8]) -> Result<(), LoadError> {
     Ok(())
 }
 
-/// Read the kernel from `src` and place it in `ram`. `buf` is the chunk the
-/// file is read through (a task has a small stack, so the caller lends the
-/// buffer); its contents are not kept.
+/// Read the kernel from `src` into `ram`. `buf` is borrowed scratch, because the task stack is small. Its contents are not kept.
 pub fn load(src: &mut dyn Source, ram: &mut dyn GuestMem, isa: Isa, buf: &mut [u8]) -> Result<Image, LoadError> {
     let mut hdr = [0u8; EHDR + MAX_PHDRS * PHENT];
     read_full(src, &mut hdr[..EHDR])?;
@@ -324,7 +284,7 @@ pub fn load(src: &mut dyn Source, ram: &mut dyn GuestMem, isa: Isa, buf: &mut [u
     read_full(src, &mut hdr[EHDR..table])?;
     let h = parse_headers(&hdr[..table], isa, ram)?;
 
-    // The bytes already read are part of whichever segment holds them.
+    // Replay the ELF and program headers through feed: they may belong to a load segment or note.
     let mut notes = [0u8; NOTE_BYTES];
     feed(&h, ram, &mut notes, 0, &hdr[..table])?;
     let mut at = table as u64;

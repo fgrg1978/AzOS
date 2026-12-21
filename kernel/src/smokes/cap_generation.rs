@@ -2,14 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A capability slot's generation running out, in a running kernel.
 //!
-//! * `cap_slot_restarts_past_its_last_generation`: a domain with one free slot
-//!   opens and closes well past the point a slot used to be lost, and a stale
-//!   handle is refused across that point and across the restart. Canary
-//!   `canary=cap-gen-retire`: nothing restarts, the open at the end of the
-//!   cycle is refused, `not ok`.
-//! * `cap_table_full_refuses_with_a_record`: a grant into a full table is
-//!   refused and leaves a `cap-table-full` record. Canary
-//!   `canary=cap-full-silent`: the refusal is silent, `not ok`.
+//! `canary=cap-gen-retire`: nothing restarts, the open at the end of the cycle is refused, `not ok`.
+//! `canary=cap-full-silent`: the refusal is silent, `not ok`.
 
 use azos_abi::cap::{CapHandle, CapPerms};
 use azos_decision::{Rule, Verdict};

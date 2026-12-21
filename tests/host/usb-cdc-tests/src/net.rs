@@ -646,7 +646,6 @@ fn the_rx_buffers_are_not_lost_while_the_stack_is_slow() {
     assert_eq!(got, fs);
 }
 
-#[allow(dead_code)]
 fn _uses(_: &Acm, _: Rx16) {}
 
 #[test]

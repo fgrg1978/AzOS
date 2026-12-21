@@ -1,27 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for the computation inside the driver class crates
-//! (`crates/drivers/<class>`, `crates/drivers/rc-esc`).
-//!
-//! **WHY.** 11274 lines, zero tests, and it is the crate that touches the
-//! hardware: GPIO, PWM, I2C, SPI, VirtIO, MACB, camera, ESC, rangefinder.
-//! Going to a board with the driver layer never once unit-tested is the
-//! opposite of the order this project wants.
-//!
-//! **What this can and cannot reach.** Most of the crate is MMIO — reads and
-//! writes to device registers that do not exist on a laptop, and whose
-//! behaviour is the device's, not ours. What *is* ours is the arithmetic
-//! wrapped around them, and that is where a mistake is silent: a control loop
-//! that computes the wrong output still writes a perfectly valid PWM register.
-//!
-//! The modules are pulled in with `#[path]`, so their `crate::` paths resolve
-//! to **this** crate. That is why the stand-ins below are plain modules at the
-//! root rather than a separate shim crate: `crate::clint::TIMER_FREQ` inside
-//! the driver becomes `crate::clint::TIMER_FREQ` here, and the real module
-//! never has to change. A driver that names a module of ANOTHER driver class
-//! crate (`azos_drv_irqchip::clint::TIMER_FREQ`, `azos_records::kprintln!`)
-//! reaches the same root stand-ins through the `extern crate self` aliases
-//! below, one per class crate the pulled files name.
+//! Driver sources included with `#[path]` resolve `crate::` here. Root modules and
+//! crate aliases supply the same stand-ins for local and cross-crate driver references.
 
 
 extern crate self as azos_drv_base;
@@ -34,14 +14,10 @@ extern crate self as azos_drv_input;
 extern crate self as azos_drv_block;
 extern crate self as azos_drv_net;
 
-/// Stand-in for `crate::clint`, reduced to the one constant the drivers read.
-/// QEMU's value, because that is what the rest of the tree calibrates against.
+/// The test clock uses the QEMU RISC-V timebase.
 pub mod clint {
     pub const TIMER_FREQ: u64 = 10_000_000;
 
-    /// Monotonic tick source. The block driver uses this for its wall-clock
-    /// timeout, so it has to advance -- a constant would make any deadline
-    /// either never expire or expire instantly.
     pub fn get_time() -> u64 {
         if let Some(t) = VIRTUAL.with(|v| v.get()) {
             // One tick per read, so a loop that waits on the clock alone still ends.
@@ -85,18 +61,8 @@ pub mod clint {
     }
 }
 
-/// Stand-in for `crate::timebase`, the ISA-neutral name the tree's clock
-/// reads migrated to (the real one delegates to `azos_arch::cpu::
-/// now_ticks`, which is an instruction no host test can execute).
-///
-/// Delegates to [`clint::get_time`] above so there is ONE clock here: two
-/// independent host clocks could disagree, and `blk.rs`'s wall-clock timeout
-/// would then expire against a different timebase than the one a test reads.
+/// Drivers and tests must measure deadlines against the same clock.
 pub mod timebase {
-    /// Mirrors `azos_time::TIMER_FREQ`, which re-exports the
-    /// same constant this shim already defines next door — one value, two
-    /// names, so a test cannot read a different timebase than the code under
-    /// test computes against.
     pub use super::clint::TIMER_FREQ;
 
     #[inline(always)]
@@ -109,9 +75,21 @@ pub mod timebase {
     }
 }
 
-/// The `azos_time` stand-in: the clock the shim already pins, and the real
-/// contract's deadline rounding over it.
 pub use timebase::{freq, now, TIMER_FREQ};
+
+#[derive(Clone, Copy)]
+pub struct Timebase;
+
+impl azos_drvkit::Ticks for Timebase {
+    #[inline(always)]
+    fn now(&self) -> u64 {
+        now()
+    }
+    #[inline(always)]
+    fn freq_hz(&self) -> u64 {
+        TIMER_FREQ
+    }
+}
 
 #[path = "../../../../crates/core/time/src/source.rs"]
 pub mod time_source;
@@ -133,29 +111,22 @@ pub fn deadline_after_ns(ns: u64) -> u64 {
     time_source::deadline_after_ns(&HostClock, ns)
 }
 
-/// The kernel's `azos_drvkit::Irq` over a message-signalled vector
-/// (`azos_drv_base::kit_irq`), the real file.
 #[path = "../../../../crates/drivers/base/src/kit_irq.rs"]
 pub mod kit_irq;
 
-/// Stand-in for the console RX ring's second producer, which
-/// `virtio/input.rs` and `azos_drv_input::ps2` feed key bytes (`azos_console::uart::rx_push`). The host
-/// has no UART; the keymap and config tests below do not reach the handler.
+/// The host has no UART to receive input bytes.
 pub mod uart {
     pub fn rx_push(_c: u8) -> bool { false }
     pub fn rx_nudge() {}
 }
 
-/// `kprintln!` on the host. The drivers print diagnostics; swallowing them
-/// would hide a message a failing test wants to show.
 #[macro_export]
 macro_rules! kprintln {
     () => { println!() };
     ($($arg:tt)*) => { println!($($arg)*) };
 }
 
-/// The leveled forms (`crates/drivers/console/src/uart.rs`): every level prints
-/// on the host.
+/// All log levels print on the host.
 #[macro_export]
 macro_rules! kerr {
     () => { println!() };
@@ -186,39 +157,31 @@ macro_rules! kconsole {
     ($($arg:tt)*) => { print!($($arg)*) };
 }
 
-/// `kprint!` (no newline) on the host. `i2c.rs`'s `i2c_scan` builds its address
-/// grid a cell at a time with this, so pulling that module in needs both.
 #[macro_export]
 macro_rules! kprint {
     ($($arg:tt)*) => { print!($($arg)*) };
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/actuator/src/motor_pid.rs"]
 mod motor_pid;
 
 #[cfg(test)]
 mod discipline;
 
-// Device models with 32-bit register files, as the kit's `Mmio`.
 #[cfg(test)]
 #[macro_use]
 mod mmio32;
 
-// The real-time clock drivers (Kconfig DRV_RTC) against a model of each chip.
 #[cfg(test)]
 mod rtc;
 
-// The driver environment's fakes (`crates/drivers/kit`).
 #[cfg(test)]
 mod drvkit_tests;
 
-// The PC speaker (`crates/drivers/pcspk`) against a model of PIT channel 2.
 #[cfg(test)]
 mod pcspk_tests;
 
-// The chips written over `I2cCall` (the IMU, the barometer) against a
-// register file served as the `I2c` interface.
 #[cfg(test)]
 mod i2c_fake;
 #[cfg(test)]
@@ -230,9 +193,6 @@ mod baro_tests;
 mod pid {
     use super::motor_pid::*;
 
-    /// Proportional-only: output must be Kp x error, and the sign must follow
-    /// the error. A sign inversion here drives the motor **away** from the
-    /// setpoint — the classic runaway, and it looks like a mechanical fault.
     #[test]
     fn proportional_term_follows_the_error_sign() {
         let mut p = PidController::new(1, 0, 0);
@@ -243,9 +203,7 @@ mod pid {
         assert_eq!(p.update(0, 0, 10), 0, "no error, no output");
     }
 
-    /// Output must be clamped to the PWM range. An unclamped controller does
-    /// not fail here — it hands an out-of-range duty cycle to a register that
-    /// silently truncates it, so the motor gets an arbitrary speed.
+    /// The PWM register silently truncates an out-of-range duty cycle.
     #[test]
     fn output_is_clamped_to_the_pwm_range() {
         let mut p = PidController::new(1000, 0, 0);
@@ -256,22 +214,14 @@ mod pid {
         assert!(lo >= PID_OUTPUT_MIN, "output {lo} below {PID_OUTPUT_MIN}");
     }
 
-    /// **`dt_ms == 0` must not divide.** The derivative term divides by dt,
-    /// and this kernel is `panic = "abort"`: a division by zero is a board
-    /// reset, not an error. dt comes from a timer delta, so two ticks in the
-    /// same millisecond reach it.
+    /// Two samples in the same millisecond can have a zero time delta.
     #[test]
     fn zero_dt_returns_zero_rather_than_dividing() {
         let mut p = PidController::new(10, 10, 10);
         assert_eq!(p.update(100, 0, 0), 0);
     }
 
-    /// **The i32 subtraction that used to trap.** `setpoint - measurement` is
-    /// widened to i64 before subtracting; doing it the other way round
-    /// overflows with `overflow-checks = true` whenever the operands are far
-    /// apart, and `measurement` reaches `i32::MIN` because it is a velocity
-    /// computed from encoder ticks a ring-3 task supplies. A trap there is not
-    /// a caught error, it is a reset triggered from userspace.
+    /// Ring-3 encoder inputs can span the full i32 range. Subtracting before widening can trap.
     #[test]
     fn extreme_operands_do_not_overflow() {
         for (sp, meas) in [(i32::MAX, i32::MIN), (i32::MIN, i32::MAX),
@@ -283,10 +233,6 @@ mod pid {
         }
     }
 
-    /// The integral term must accumulate while the error persists — that is
-    /// what it is for. A controller whose integral silently stays zero reaches
-    /// steady state with a permanent offset, which on a robot reads as "the
-    /// left wheel is weaker".
     #[test]
     fn integral_accumulates_over_repeated_error() {
         let mut p = PidController::new(0, 1, 0);
@@ -298,152 +244,117 @@ mod pid {
     }
 }
 
-// The `NetQueue` adapter over `virtio/net.rs` references
-// `crate::net_queue` — pulled in here so those two `impl NetQueue for ...`
-// blocks (and `net_queue`'s own `pick()` canaries) compile and run on the
-// host, same as everything else in this file.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/net/src/net_queue.rs"]
 mod net_queue;
 
 #[cfg(test)]
 mod net_queue_tests;
 
-// e1000e.rs: the wire format (descriptors, ring cursors, MAC and link decode)
-// and its tests; the device half is behind the `e1000e` feature, off here,
-// so the register map it alone uses reads as unused in this build.
-#[allow(dead_code)]
+// Only the wire format is exercised here, so device-only register constants can be unused.
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/net/src/e1000e.rs"]
 mod e1000e;
 
-// igc.rs: the I225/I226 wire format (advanced descriptors, queue registers,
-// link and model decoding) over e1000e.rs's cursors, and its tests; its device
-// half is behind the `igc` feature, off here.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/net/src/igc.rs"]
 mod igc;
 
-// pci_nic.rs: the device half e1000e and igc share (rings, receive and
-// transmit paths, the interrupt hook, `go_live`), without its PCI bring-up
-// (behind the drivers' features, off here). `pci_nic_tests.rs` runs both
-// drivers' wire maps through it over a register file in host memory.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/net/src/pci_nic.rs"]
 mod pci_nic;
 
 #[cfg(test)]
 mod pci_nic_tests;
 
-// The kit's interrupt and DMA contracts, held by each host's implementation.
 #[cfg(test)]
 mod kit_tests;
 
-// The input crate's pure modules (`azos_drv_input`), at the root as the
-// `extern crate self` alias above names them: `virtio/input.rs` reaches the
-// keymap and the event ring through that path, and the PS/2 modules reach
-// each other with `super::`. `ps2.rs` (the port I/O and the interrupt arm)
-// needs a machine and stays out.
-#[allow(dead_code)]
+// Virtio input reaches these modules through the `azos_drv_input` alias.
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/input/src/keymap.rs"]
 pub mod keymap;
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/input/src/events.rs"]
 pub mod events;
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/input/src/scancode.rs"]
 pub mod scancode;
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/input/src/mouse.rs"]
 pub mod mouse;
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/input/src/stream.rs"]
 pub mod stream;
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/input/src/i8042.rs"]
 pub mod i8042;
 
 // `unused_imports` too: `blk.rs` imports `kprintln` for paths this suite does
 // not reach, which is the module's shape rather than a defect in it.
-#[allow(dead_code, unused_imports)]
+#[allow(dead_code, unused_imports, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/virtio/src/virtio/mod.rs"]
 mod virtio;
 
-// `blk.rs` names `crate::blkdev::FlushError` as its flush result, so the real
-// `blkdev.rs` comes along. With neither `vf2` nor `k1` set it is the VirtIO
-// backend, forwarding to the `virtio::blk` pulled in just above.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/block/src/blkdev.rs"]
 mod blkdev;
 
-// `blkdev.rs` routes to the request layer once a device is bound to it.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/block/src/queue.rs"]
 mod queue;
 
-// Host tests of the request layer over a fake hardware queue.
 #[cfg(test)]
 mod block_queue_tests;
 
-// Host tests of the one block request and the partition stacked on a device.
 #[cfg(test)]
 mod block_req_tests;
 
-// Host tests of virtio-blk's wire facts and queue arithmetic.
 #[cfg(test)]
 mod blk_proto_tests;
 
-// The virtio wire crate against the specification's values, and the guest driver against the crate.
 #[cfg(test)]
 mod virtio_proto_tests;
 #[cfg(test)]
 mod virtio_rng_tests;
 
-// `beep`, the toolbox's sound tool: the length of the tone in periods, the tone
-// itself in integer arithmetic, the queue sizing the kernel's end agrees with.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../userspace/services/toolbox/src/beep.rs"]
 mod beep;
 
 #[cfg(test)]
 mod beep_tests;
 
-// The NVMe driver's queue plumbing without the device: the vector-to-route
-// mapping, the queue-pair caps, the slot order, the completion ownership check.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/block/src/nvme_route.rs"]
 mod nvme_route;
 
 #[cfg(test)]
 mod nvme_route_tests;
 
-// The SBSA Generic Watchdog and the AMD FCH watchdog: the register logic
-// `azos_wdt` drives as found backends, over scripted registers.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/wdt/src/wdt_sbsa.rs"]
 mod wdt_sbsa;
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/wdt/src/wdt_sp5100.rs"]
 mod wdt_sp5100;
 #[cfg(test)]
 mod wdt_tests;
 
-// The AHCI SATA host driver itself (command list and table, PRDT over the
-// staging pages, port restart, interrupt completion), run over a register-level
-// model of the HBA and an ATA disk (`ahci_tests.rs`). It reaches the registers
-// through the `Regs` trait, so the functions under test are the ones the
-// kernel runs.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/block/src/ahci.rs"]
 mod ahci;
+
+// The page runs `ahci.rs` maps and its DMA confinement line.
+#[path = "../../../../crates/drivers/block/src/dma_pages.rs"]
+mod dma_pages;
 
 #[cfg(test)]
 mod ahci_tests;
 #[cfg(test)]
 mod wait_fake;
 
-/// What the device timeout policy (`azos_drv_api::recovery`) reported, per
-/// test thread: one sink for every driver under test here (the hook is one
-/// per process), each test reading the records its own thread made.
+/// The recovery hook is process-wide. Each test collects only its thread's records.
 #[cfg(test)]
 mod recovery_records {
     use azos_drv_api::recovery::{Action, Class};
@@ -469,19 +380,12 @@ mod recovery_records {
     }
 }
 
-// `blkdev::write` reports to the block layer's write observer, a
-// sibling module of `blkdev.rs` in its crate, so it comes along too.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/block/src/write_observer.rs"]
 mod write_observer;
 
-/// An unbind's release of a device's mappings (`virtio::unmap_all`, which
-/// virtio-blk's and virtio-rng's unbind run): a refused unmap is reported and
-/// every mapping after it is still undone, so the driver goes to "released"
-/// (everything mapped again by the next bring-up) instead of programming the
+/// Unbind must try every mapping even after a refusal because the next probe remaps them all.
 /// device over bus addresses some of which are gone. **Canary**: stop at the
-/// first refusal (`?` across the unmaps, as before): the later mappings stay
-/// and this row fails.
 #[cfg(test)]
 mod unbind_release {
     use super::virtio::{unmap_all, Release};
@@ -503,355 +407,39 @@ mod unbind_release {
 }
 
 #[cfg(test)]
-mod virtq {
-    use super::virtio::*;
-
-    /// A queue backed by real host memory, so the pointer arithmetic under
-    /// test is exercised rather than avoided.
-    ///
-    /// Leaked on purpose: `Virtq` holds raw pointers and the tests outlive any
-    /// scope a `Box` would give them.
-    fn queue(num: u16) -> Virtq {
-        // Built element-wise: the on-wire structs are `#[repr(C, packed)]`
-        // and deliberately not `Copy`, so `[x; N]` does not apply. That is the
-        // real layout the device sees, and the tests use it unchanged.
-        let desc = Box::leak(Box::new(
-            core::array::from_fn::<VirtqDesc, VIRTQ_CAPACITY, _>(
-                |_| VirtqDesc { addr: 0, len: 0, flags: 0, next: 0 })));
-        let avail = Box::leak(Box::new(VirtqAvail {
-            flags: 0, idx: 0, ring: [0; VIRTQ_CAPACITY] }));
-        let used = Box::leak(Box::new(VirtqUsed {
-            flags: 0, idx: 0,
-            ring: core::array::from_fn::<VirtqUsedElem, VIRTQ_CAPACITY, _>(
-                |_| VirtqUsedElem { id: 0, len: 0 }) }));
-        // Free list: 0 -> 1 -> ... -> num-1
-        for i in 0..num as usize { desc[i].next = (i as u16) + 1; }
-        let mut vq = Virtq::zeroed();
-        vq.desc = desc.as_mut_ptr();
-        vq.avail = avail;
-        vq.used = used;
-        vq.num = num;
-        vq.free_head = 0;
-        vq.free_count = num;
-        vq
-    }
-
-    /// **The device writes the used ring, so `id` is untrusted input.** An
-    /// out-of-range id would be an OOB read in `desc.add(id)` one frame up the
-    /// stack. Three things must all hold: the poll reports nothing, the fault
-    /// is counted, and — the part that is easy to get wrong — the bad entry is
-    /// **consumed anyway**, because leaving it would re-read the same corrupt
-    /// entry forever and wedge the queue.
-    #[test]
-    fn an_out_of_range_used_id_is_refused_counted_and_consumed() {
-        unsafe {
-            let mut vq = queue(16);
-            (*vq.used).ring[0] = VirtqUsedElem { id: 99, len: 4 };  // 99 >= 16
-            (*vq.used).idx = 1;
-            assert_eq!(virtq_poll_with_len(&mut vq), None, "must not hand back an OOB id");
-            assert_eq!(vq.bad_completions, 1, "the fault must leave a trace");
-            assert_eq!(vq.last_used_idx, 1, "the bad entry must be consumed");
-            // And the queue must still work afterwards: a good entry follows.
-            (*vq.used).ring[1] = VirtqUsedElem { id: 3, len: 8 };
-            (*vq.used).idx = 2;
-            assert_eq!(virtq_poll_with_len(&mut vq), Some((3, 8)),
-                       "queue wedged after a bad completion");
-        }
-    }
-
-    /// An uninitialised queue must report "empty", not divide by zero.
-    /// `virtq_poll_with_len` takes `% vq.num`, and with `panic = "abort"` a
-    /// division by zero is a board reset — reachable if a driver polls before
-    /// its queue is set up.
-    #[test]
-    fn an_uninitialised_queue_reports_empty_rather_than_dividing() {
-        unsafe {
-            let mut vq = Virtq::zeroed();          // num = 0, used = null
-            assert_eq!(virtq_poll_with_len(&mut vq), None);
-            let mut vq = queue(16);
-            vq.num = 0;                            // used non-null, num zero
-            assert_eq!(virtq_poll_with_len(&mut vq), None);
-        }
-    }
-
-    /// **A corrupted free list must fail the allocation, not index out of
-    /// bounds.** `free_head` can hold the 0xFFFF terminator while
-    /// `free_count` still claims descriptors are available; indexing then
-    /// writes outside the table and panics in `desc_used[idx]`.
-    #[test]
-    fn a_corrupt_free_head_fails_the_allocation() {
-        unsafe {
-            let mut vq = queue(16);
-            vq.free_head = 0xFFFF;                 // terminator, not an index
-            assert_eq!(virtq_alloc_desc(&mut vq), None);
-            let mut vq = queue(16);
-            vq.free_head = 16;                     // one past the end
-            assert_eq!(virtq_alloc_desc(&mut vq), None);
-        }
-    }
-
-    /// Allocation must not hand the same descriptor out twice, and the count
-    /// must reach zero exactly at the queue size — the same uniqueness
-    /// property the page allocator has, and the same silent corruption if it
-    /// fails.
-    #[test]
-    fn every_descriptor_is_allocated_once() {
-        unsafe {
-            let mut vq = queue(16);
-            let mut seen = std::collections::HashSet::new();
-            for _ in 0..16 {
-                let i = virtq_alloc_desc(&mut vq).expect("16 descriptors are free");
-                assert!(seen.insert(i), "descriptor {i} handed out twice");
-                assert!(i < 16, "descriptor {i} out of range");
-            }
-            assert_eq!(vq.free_count, 0);
-            assert_eq!(virtq_alloc_desc(&mut vq), None, "exhaustion must fail");
-        }
-    }
-
-    /// **Freeing must scrub the descriptor, not just relink it.** A freed
-    /// descriptor that keeps its old `flags` still looks like "has next" while
-    /// `.next` now points into the free list, so a chain walk reaching it —
-    /// a duplicate completion from a hostile device — follows the free list to
-    /// the 0xFFFF terminator and indexes far outside the table.
-    #[test]
-    fn freeing_scrubs_the_descriptor_so_a_chain_walk_terminates() {
-        unsafe {
-            let mut vq = queue(16);
-            let i = virtq_alloc_desc(&mut vq).unwrap();
-            let d = vq.desc.add(i);
-            (*d).addr = 0xDEAD_BEEF;
-            (*d).len = 512;
-            (*d).flags = 1;                        // VIRTQ_DESC_F_NEXT
-            virtq_free_desc(&mut vq, i);
-            assert_eq!({ (*d).addr }, 0, "a stale address must not survive");
-            assert_eq!({ (*d).len }, 0, "a stale length must not survive");
-            assert_eq!({ (*d).flags }, 0, "flags must not still say 'has next'");
-            assert!(!vq.desc_used[i]);
-        }
-    }
-
-    /// Freeing out of range, or freeing twice, must be refused. A double free
-    /// would put one descriptor in the list twice and hand it to two owners.
-    #[test]
-    fn a_double_or_out_of_range_free_is_refused() {
-        unsafe {
-            let mut vq = queue(16);
-            let before = vq.free_count;
-            virtq_free_desc(&mut vq, 99);          // out of range
-            assert_eq!(vq.free_count, before, "an out-of-range free changed state");
-            let i = virtq_alloc_desc(&mut vq).unwrap();
-            virtq_free_desc(&mut vq, i);
-            let after_first = vq.free_count;
-            virtq_free_desc(&mut vq, i);           // again
-            assert_eq!(vq.free_count, after_first, "double free must be a no-op");
-        }
-    }
-
-    /// **The entropy read hands the device a buffer it may write.** Without
-    /// `VIRTQ_DESC_F_WRITE` a spec-conforming device refuses to fill a
-    /// read-only buffer, so the seed read never completes and every boot with
-    /// the device prints `[ENTROPY] FAILED:`. A stray NEXT flag would make the
-    /// device walk into whatever `.next` names. Address and length must be the
-    /// ones asked for: the device DMAs exactly there.
-    #[test]
-    fn the_rng_read_descriptor_is_a_single_device_writable_buffer() {
-        unsafe {
-            let mut vq = queue(16);
-            let buf = [0u8; 48];
-            let addr = buf.as_ptr() as u64;
-            let i = rng::arm_read(&mut vq, addr, 48).expect("a free descriptor");
-            let d = vq.desc.add(i);
-            assert_eq!({ (*d).flags } & VIRTQ_DESC_F_WRITE, VIRTQ_DESC_F_WRITE,
-                       "the device must be allowed to write the buffer");
-            assert_eq!({ (*d).flags } & VIRTQ_DESC_F_NEXT, 0, "a read is one descriptor");
-            assert_eq!({ (*d).addr }, addr);
-            assert_eq!({ (*d).len }, 48);
-            assert!(vq.desc_used[i], "the descriptor must be marked in use");
-            assert_eq!(vq.free_count, 15);
-        }
-    }
-
-    /// A full queue must refuse the read, not arm a descriptor it does not own.
-    #[test]
-    fn the_rng_read_is_refused_on_a_full_queue() {
-        unsafe {
-            let mut vq = queue(16);
-            for _ in 0..16 { virtq_alloc_desc(&mut vq).unwrap(); }
-            assert_eq!(rng::arm_read(&mut vq, 0x1000, 8), None);
-        }
-    }
-
-    /// **Pins the RISC-V QEMU `virt` transport window.** `blk.rs`, `net.rs`,
-    /// `input.rs` and `rng.rs` check a device's base against one definition
-    /// in `virtio::mod` (ISA-selected there; the aarch64 port,
-    /// collapsed three copies into it), and the hardware bus enumerates the
-    /// same window (`kernel/src/boot/hwbus.rs`), so a second ISA needs one new
-    /// `#[cfg]` arm. This is a regression pin on the value that definition
-    /// resolves to for a non-`aarch64`-bare-metal build (this crate's host
-    /// target included), confirmed against `hw/riscv/virt.c`'s `VIRT_VIRTIO`
-    /// MemMapEntry.
-    ///
-    /// **Canary.** Change any literal here (e.g. `0x1000_1000` ->
-    /// `0x2000_1000`, or `8` -> `4`) and this fails; the bus would silently
-    /// look for virtio devices at the wrong address range on real RISC-V
-    /// hardware with no compiler error, since `usize` arithmetic accepts any
-    /// value.
-    #[test]
-    fn the_riscv_virt_transport_window_matches_qemus_virt_c() {
-        assert_eq!(super::virtio::VIRTIO_MMIO_BASE, 0x1000_1000);
-        assert_eq!(super::virtio::VIRTIO_MMIO_STRIDE, 0x1000);
-        assert_eq!(super::virtio::VIRTIO_MMIO_COUNT, 8);
-    }
-
-    /// **Discriminates (IO-QUEUES N1).** The doorbell is skipped only while
-    /// the device sets `used.flags` NO_NOTIFY. Canary: make
-    /// `virtq_device_wants_kick` return `true` unconditionally (the
-    /// earlier behaviour) and the second assertion fails; invert the bit
-    /// test and the first one does.
-    #[test]
-    fn the_doorbell_is_skipped_only_while_the_device_says_no_notify() {
-        unsafe {
-            let vq = queue(16);
-            assert!(virtq_device_wants_kick(&vq), "flags 0: the device needs a doorbell");
-            (*vq.used).flags = VIRTQ_USED_F_NO_NOTIFY;
-            assert!(!virtq_device_wants_kick(&vq), "NO_NOTIFY: the device is draining");
-            (*vq.used).flags = 0;
-            assert!(virtq_device_wants_kick(&vq));
-        }
-    }
-
-    /// **Discriminates (VIRTIO_F_EVENT_IDX).** The spec's test: notify when
-    /// the index moved past `event`, wrap-around included. Canary: `<=` for
-    /// `<` and the "nothing published" row flips.
-    #[test]
-    fn vring_need_event_matches_the_spec_across_the_wrap() {
-        use super::virtio::vring_need_event as need;
-        assert!(need(5, 6, 5), "6 passes event 5");
-        assert!(!need(6, 6, 5), "6 reaches event 6 but does not pass it");
-        assert!(need(7, 10, 5), "a batch 5..10 passes 7");
-        assert!(!need(12, 10, 5), "event ahead of the batch");
-        assert!(need(0xFFFF, 1, 0xFFFE), "across the u16 wrap");
-        assert!(!need(2, 1, 0xFFFE), "ahead, across the wrap");
-        assert!(!need(5, 5, 5), "nothing published");
-        assert!(!need(4, 5, 5), "nothing published, event behind: still no doorbell");
-    }
-
-    /// **Discriminates.** With EVENT_IDX the doorbell follows the device's
-    /// `avail_event` (`used.ring[num]`), not `used.flags`: NO_NOTIFY set but
-    /// avail_event passed -> ring; flags clear but avail_event ahead -> no.
-    /// Each decision consumes the published range (`kick_idx`).
-    #[test]
-    fn with_event_idx_the_kick_follows_avail_event_not_the_flags() {
-        unsafe {
-            let mut vq = queue(16);
-            vq.event_idx = true;
-            let avail_event = (vq.used as *mut u8).add(4 + 8 * 16) as *mut u16;
-            (*vq.used).flags = VIRTQ_USED_F_NO_NOTIFY;
-            *avail_event = 0;
-            virtq_publish(&mut vq, 0);
-            assert!(virtq_kick_decision(&mut vq), "idx 0 -> 1 passes avail_event 0");
-            virtq_publish(&mut vq, 1);
-            assert!(!virtq_kick_decision(&mut vq), "1 -> 2: device still at 0, told already");
-            (*vq.used).flags = 0;
-            *avail_event = 9;
-            virtq_publish(&mut vq, 2);
-            assert!(!virtq_kick_decision(&mut vq), "flags clear, but event 9 is ahead");
-            vq.event_idx = false;
-            virtq_publish(&mut vq, 3);
-            assert!(virtq_kick_decision(&mut vq), "without EVENT_IDX the flags rule");
-        }
-    }
-
-    /// **Discriminates.** With EVENT_IDX interrupts are switched through
-    /// `used_event` (`avail.ring[num]`): on = the next entry to consume, off =
-    /// half the index space away; `avail.flags` is left alone (the device
-    /// ignores it). Without, the flag. Canary (`net-event-idx-flags` at
-    /// runtime): the flags path with EVENT_IDX negotiated stalls RX in QEMU.
-    #[test]
-    fn with_event_idx_interrupts_are_switched_by_used_event() {
-        unsafe {
-            let mut vq = queue(16);
-            vq.event_idx = true;
-            vq.last_used_idx = 7;
-            let used_event = (vq.avail as *mut u8).add(4 + 2 * 16) as *mut u16;
-            virtq_set_interrupts(&mut vq, true);
-            assert_eq!(*used_event, 7);
-            assert!(super::virtio::vring_need_event(*used_event, 8, 7), "next entry interrupts");
-            virtq_set_interrupts(&mut vq, false);
-            assert!(!super::virtio::vring_need_event(*used_event, 7 + 16, 7), "a full ring does not");
-            assert_eq!({ (*vq.avail).flags }, 0);
-            vq.event_idx = false;
-            virtq_set_interrupts(&mut vq, false);
-            assert_eq!({ (*vq.avail).flags }, VIRTQ_AVAIL_F_NO_INTERRUPT);
-        }
-    }
-
-    /// **Discriminates.** A queue of the virtio-net size (Kconfig, larger
-    /// than blk's 16) publishes at `idx % num` and wraps there, inside the
-    /// arrays `VIRTQ_CAPACITY` sizes. Canary: size the ring arrays by
-    /// `VIRTIO_QUEUE_SIZE` again and this indexes out of bounds (panics).
-    #[test]
-    fn a_net_sized_queue_publishes_within_its_own_size_and_wraps() {
-        let num = super::virtio::VIRTQ_CAPACITY as u16;
-        assert!(num as usize >= azos_limits::NET_VIRTIO_RXQ_SIZE as usize);
-        assert!(num as usize >= azos_limits::NET_VIRTIO_TXQ_SIZE as usize);
-        unsafe {
-            let mut vq = queue(num);
-            for i in 0..(num as usize + 3) {
-                assert!(virtq_publish(&mut vq, i % num as usize));
-            }
-            assert_eq!({ (*vq.avail).idx }, num + 3);
-            assert_eq!({ (*vq.avail).ring[2] }, 2, "entry num+2 wrapped onto slot 2");
-        }
-    }
-}
+mod virtq_tests;
 
 #[cfg(test)]
 mod virtio_net_queue {
     use azos_drv_api::net::{NetError, NetQueue};
     use super::virtio::net::VirtioNetQueue;
 
-    /// **Discriminates.** No MMIO on the host, so `init()` was never called
-    /// and the device's own `ready` flag is false — `is_ready()` must say so
-    /// rather than defaulting to `true`.
     #[test]
     fn uninitialised_device_is_not_ready() {
         assert!(!VirtioNetQueue.is_ready());
     }
 
-    /// **Discriminates.** An empty frame must be refused before the device
-    /// state is even touched — `post`'s bare `Err(())` gave no way to
-    /// tell this apart from "ring full"; the trait now can.
     #[test]
     fn an_empty_frame_is_a_bad_length_not_not_ready() {
         assert_eq!(VirtioNetQueue.post(&[]), Err(NetError::BadLength));
     }
 
-    /// **Discriminates.** Oversized frame, same bucket as empty: rejected on
-    /// length before the device is asked anything.
     #[test]
     fn an_oversized_frame_is_a_bad_length() {
         let huge = [0u8; 1515]; // TX_BUF_SIZE (1514) + 1
         assert_eq!(VirtioNetQueue.post(&huge), Err(NetError::BadLength));
     }
 
-    /// **Discriminates.** A correctly-sized frame against a device that was
-    /// never initialised must fail `NotReady`, not `QueueFull` — the two
-    /// used to be indistinguishable behind `post`'s `Result<(), ()>`.
     #[test]
     fn a_well_sized_frame_against_an_unready_device_is_not_ready() {
         assert_eq!(VirtioNetQueue.post(&[0xAA; 64]), Err(NetError::NotReady));
     }
 
-    /// **Discriminates.** All-zero MAC before `init()`.
     #[test]
     fn mac_is_zero_before_init() {
         assert_eq!(VirtioNetQueue.mac(), [0u8; 6]);
     }
 
-    /// `reap_rx` on an unready device hands nothing up, and `ring` on it
-    /// touches nothing.
     #[test]
     fn reap_rx_on_an_unready_device_is_empty() {
         let mut calls = 0;
@@ -860,8 +448,7 @@ mod virtio_net_queue {
         VirtioNetQueue.ring();
     }
 
-    /// **Pins the Kconfig relation build.rs enforces:** a batch's buffers
-    /// are off the ring while the stack handles them; half stays posted.
+    /// Buffers in a batch stay off the ring while the stack handles them.
     #[test]
     fn the_rx_batch_leaves_half_the_ring_posted() {
         assert!(azos_limits::NET_RX_BATCH_MAX >= 1);
@@ -869,44 +456,35 @@ mod virtio_net_queue {
     }
 }
 
-// The Synopsys DesignWare QoS MAC (`dwmac.rs`): generic over the register
-// window and the DMA domain, so the whole bring-up, both rings and the
-// MDIO/PHY machine run here against a model of the device. `dwmac::board`
-// (feature `starfive`) is not compiled on the host.
-#[allow(dead_code)]
+// Host tests supply the register window and DMA domain. Board setup requires `starfive`.
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/net/src/dwmac.rs"]
 mod dwmac;
 
 #[cfg(test)]
 mod dwmac_tests;
 
-// can.rs: the CAN controller (the loopback with `can-loopback`, the MCP2515
-// attach and service with `can-mcp2515`); mcp2515.rs: the chip's logic,
-// tested against a register-level model of the part (mcp2515_tests.rs).
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/bus/src/can.rs"]
 mod can;
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/bus/src/mcp2515.rs"]
 mod mcp2515;
 
 #[cfg(test)]
 mod mcp2515_tests;
 
-// The SPI masters (Kconfig SPI_PL022, SPI_DESIGNWARE): the bus rules they
-// share (spi_ctl.rs) and each driver against a register-level model of its
-// block. `--no-default-features` is the row without them.
 #[cfg(feature = "spi-masters")]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/bus/src/spi_ctl.rs"]
 mod spi_ctl;
 #[cfg(feature = "spi-masters")]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/bus/src/spi_pl022.rs"]
 mod spi_pl022;
 #[cfg(feature = "spi-masters")]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/bus/src/spi_dw.rs"]
 mod spi_dw;
 #[cfg(all(test, feature = "spi-masters"))]
@@ -920,9 +498,7 @@ mod spi_dw_tests;
 mod can_frames {
     use super::can::CanFrame;
 
-    // Mirrors can.rs's private `CAN_STD_ID_MASK` / `CAN_EXT_ID_MASK` — those
-    // constants aren't `pub`, so the mask value is duplicated here rather
-    // than imported.
+    // The driver's masks are private.
     const STD_MASK: u32 = 0x7FF;
     const EXT_MASK: u32 = 0x1FFF_FFFF;
 
@@ -933,13 +509,6 @@ mod can_frames {
         assert!(!f.extended);
     }
 
-    /// **The bug this pins.** `extended_frame` used to build its 29-bit mask
-    /// and then hand the result to `standard`, which re-masked it down to 11
-    /// bits — a 29-bit ID silently lost its top 18 bits while `extended`
-    /// stayed `true`. A small ID (anything that fits in 11 bits) passes
-    /// against both the buggy and the fixed code, so the id here is chosen
-    /// to have bits set above bit 10 — that's the instant the two versions
-    /// diverge.
     #[test]
     fn an_extended_id_keeps_bits_above_the_standard_range() {
         let id = 0x1AB_CDEF; // 25 significant bits, well past the 11-bit std range
@@ -975,13 +544,7 @@ mod can_frames {
     }
 }
 
-// rc.rs is all process-global statics (RC_READY / RC_MODE / RC_FAILSAFE /
-// RC_CHANNELS), so — like can_driver_lifecycle below — its tests live in one
-// `#[test]` function rather than several independent ones: `cargo test` runs
-// tests concurrently by default, and two tests calling `rc_init` on the same
-// statics would race and make the outcome depend on scheduling rather than
-// the code.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/rc-esc/src/rc.rs"]
 mod rc;
 
@@ -989,41 +552,14 @@ mod rc;
 mod rc_failsafe {
     use super::rc::{self, RcMode};
 
-    /// Both tests below drive `rc.rs`'s **global** driver state through
-    /// `rc_init`, with different modes, and `cargo test` runs them on
-    /// separate threads. Without this lock they race: one sets `Simulated`
-    /// while the other is asserting `Sbus` is not ready, or the reverse.
-    ///
-    /// **Observed, not theorised.** `simulated_mode_still_reports_ready_with_failsafe_cleared` failed once
-    /// and then passed 36/36 on three consecutive re-runs — the signature of
-    /// a scheduling-dependent race, and the worst kind of red in a gate,
-    /// because it looks like a regression in whatever was committed last.
-    /// Adding three unrelated tests to this file was enough to change the
-    /// interleaving and surface it.
-    ///
-    /// A module-level lock is enough HERE because `rc.rs` is the only global
-    /// these two touch. That is a narrower claim than the crate-wide lock
-    /// `tests/host/syscall-tests/src/harness.rs` takes, and it holds only while
-    /// no other test in this file calls `rc_init` — a test that does must
-    /// take this lock too.
+    /// Tests that initialize or modify the process-wide RC state must hold this lock.
     pub(super) static RC_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// Take the lock, surviving a poisoning from a previously failed test:
-    /// one panic must not convert every sibling into a second failure and
-    /// bury the original.
     pub(super) fn serial() -> std::sync::MutexGuard<'static, ()> {
         RC_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// **The bug this pins.** `rc_init(Sbus)` / `rc_init(Ppm)` used to behave
-    /// exactly like `rc_init(Simulated)`: mark the driver ready, clear
-    /// failsafe, and hand `rc_read()`'s caller the same fixed neutral-stick
-    /// array forever — with no SBUS/PPM decoder in this file ever updating
-    /// it. A flight controller trusting that as "I have a live transmitter
-    /// link" would never see the RC-link-loss failsafe fire, no matter how
-    /// long the (nonexistent) receiver had been unplugged. `rc_read()` must
-    /// fail closed for these modes: not ready, so `None`, exactly like
-    /// before any `rc_init` call at all.
+    /// Hardware modes must withhold channel data until a receiver supplies a frame.
     #[test]
     fn sbus_and_ppm_modes_fail_closed_with_no_decoder() {
         let _g = serial();
@@ -1036,17 +572,6 @@ mod rc_failsafe {
         }
     }
 
-    /// The negative half: this must not be a test that always passes.
-    /// `Simulated` mode is the one path that legitimately *is* ready — it is
-    /// documented, QEMU/host-only synthetic data, not a stand-in for a live
-    /// transmitter — so it must clear failsafe and hand back `Some`. If this
-    /// failed too, the assertions above would be testing a `rc_read()` that
-    /// always returns `None` regardless of mode, which proves nothing about
-    /// the Sbus/Ppm path specifically.
-    /// The SBUS byte source. Sbus mode starts not ready; one frame
-    /// fed byte by byte (after line noise) makes it ready with the frame's
-    /// sticks, counts it, and a frame carrying the failsafe bit raises the
-    /// flag `rc_read` reports.
     #[test]
     fn the_sbus_byte_source_makes_the_driver_ready() {
         use rc::{rc_feed_byte, sbus_encode, sbus_us_to_raw, SbusFrame};
@@ -1057,7 +582,6 @@ mod rc_failsafe {
         channels[1] = sbus_us_to_raw(2000);
         let good = sbus_encode(&SbusFrame { channels, failsafe: false, frame_lost: false,
                                             ch17: false, ch18: false });
-        // Noise before the start byte is dropped.
         for b in [0x00u8, 0x55, 0xAA] { assert!(!rc_feed_byte(b)); }
         let applied: Vec<bool> = good.iter().map(|&b| rc_feed_byte(b)).collect();
         assert_eq!(applied.iter().filter(|&&a| a).count(), 1);
@@ -1072,8 +596,6 @@ mod rc_failsafe {
         rc::rc_init(RcMode::Sbus);
     }
 
-    /// A 25-byte run with a wrong end byte is dropped whole: no frame, no
-    /// readiness.
     #[test]
     fn a_misframed_run_is_dropped() {
         use rc::{rc_feed_byte, sbus_encode, SbusFrame};
@@ -1086,7 +608,6 @@ mod rc_failsafe {
         assert!(!rc::rc_frames_seen() && rc::rc_read().is_none());
     }
 
-    /// The `Simulated` stand-in is not a transmitter link: ready, no frames.
     #[test]
     fn simulated_mode_counts_no_frames() {
         let _g = serial();
@@ -1104,8 +625,6 @@ mod rc_failsafe {
     }
 }
 
-/// `sbus_encode` is the inverse of `sbus_decode` (the QEMU feeder
-/// builds its frames with it), and `sbus_us_to_raw` of `sbus_channel_to_us`.
 #[cfg(test)]
 mod sbus_encode_roundtrip {
     use super::rc::*;
@@ -1132,21 +651,7 @@ mod sbus_encode_roundtrip {
     }
 }
 
-/// The SBUS frame decoder in `rc.rs`.
-///
-/// **No lock here, deliberately.** Every function under test is pure —
-/// `sbus_decode`, `sbus_channel_to_us` and `sbus_frame_to_pulses` touch no
-/// static, so these tests do not race `rc_failsafe`'s and do not need its
-/// `RC_SERIAL` mutex. If a test is ever added here that applies a decoded
-/// frame to the driver globals (via `rc_set_channels`), it must take *that*
-/// mutex — the one at the top of `rc_failsafe` — and not a second one, since
-/// two mutexes serialize nothing against each other.
-///
-/// **What this can and cannot reach.** The transport is a UART at 100 kbaud,
-/// 8E2, signal-inverted, and none of that is exercisable off the board. The
-/// bit unpacking is, and it is the half that fails silently: a mis-shifted
-/// channel is still a plausible stick position, and the flight code has no
-/// way to tell it from a real one.
+/// Pure decoder tests can run concurrently. Tests that apply decoded frames must share rc_failsafe's RC_SERIAL lock.
 #[cfg(test)]
 mod sbus_decoder {
     use super::rc::{
@@ -1616,7 +1121,7 @@ mod can_driver_lifecycle {
 // `pwm_domain.rs` is pulled on its own rather than via `pwm.rs`: `pwm.rs`
 // calls `SpinLock::get_mut_unchecked` on its panic path and the host sync
 // shim deliberately does not provide it.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/actuator/src/pwm_domain.rs"]
 mod pwm_domain;
 
@@ -1752,7 +1257,7 @@ mod pwm_ownership_domain {
 // `pub use sim::*`, which re-exports the simulated entry points for the kernel.
 // Nothing in this suite calls them, so the re-export is unused *here* — the
 // module's shape, not a defect in it.
-#[allow(dead_code, unused_imports)]
+#[allow(dead_code, unused_imports, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/bus/src/i2c.rs"]
 mod i2c;
 
@@ -2032,279 +1537,8 @@ mod sbus_failsafe_policy {
     }
 }
 
-// ── An unconfigured INA219 must not report a healthy battery ──────────────
-//
-// The chip logic lives in its own crate (`crates/drivers/ina219`, used above). It is a struct over a `Bus` trait now, not
-// process-wide statics over the kernel's I2C, so each test owns its chip and
-// its bus, and a reachable chip can finally be tested too.
-
 #[cfg(test)]
-mod ina219_no_fabricated_battery {
-    use super::ina219::{Bus, Ina219, POWER_DATA_SIZE};
-
-    /// A bus with an INA219 behind it, or with nothing (`present = false`).
-    /// `writes` records every accepted write.
-    struct FakeBus {
-        present: bool,
-        bus_voltage: u16,
-        current: u16,
-        writes: Vec<Vec<u8>>,
-    }
-
-    impl FakeBus {
-        fn absent() -> Self {
-            FakeBus { present: false, bus_voltage: 0, current: 0, writes: Vec::new() }
-        }
-        /// `mv` on the bus, `ma` drawn (0.1 mA LSB, as calibration 4096 sets).
-        fn chip(mv: u16, ma: u16) -> Self {
-            FakeBus { present: true, bus_voltage: (mv / 4) << 3, current: ma * 10, writes: Vec::new() }
-        }
-    }
-
-    impl Bus for FakeBus {
-        fn write(&mut self, data: &[u8]) -> bool {
-            if self.present { self.writes.push(data.to_vec()); }
-            self.present
-        }
-        fn read(&mut self, reg: u8, buf: &mut [u8]) -> bool {
-            if !self.present || buf.len() != 2 { return false; }
-            let v = match reg { 0x02 => self.bus_voltage, 0x04 => self.current, _ => 0 };
-            buf.copy_from_slice(&v.to_be_bytes());
-            true
-        }
-    }
-
-    /// **The composition that made "never initialised" read as "battery
-    /// full".** Pinned as arithmetic: `mah_used` = 0 (nothing polled) ->
-    /// `capacity_pct` = 100 -> `failsafe_level` = 0, "no battery failsafe".
-    /// Correct arithmetic for a real full pack; it is asserted so that the
-    /// guard in `read_power` is understood as load-bearing.
-    #[test]
-    fn the_unpolled_state_composes_into_a_full_battery() {
-        let chip = Ina219::new();
-        assert_eq!(chip.mah_used(), 0, "nothing has polled");
-        assert_eq!(chip.capacity_pct(), 100);
-        assert_eq!(chip.failsafe_level(), 0, "reads as 'no failsafe'");
-    }
-
-    /// So `read_power` must refuse while unconfigured: 0 bytes, the sensor
-    /// dispatch's "no data", and the buffer untouched.
-    ///
-    /// **Canary.** Delete the `!self.initialized` half of the guard: this goes
-    /// red while the arithmetic test above stays green.
-    #[test]
-    fn read_power_refuses_while_the_chip_is_unconfigured() {
-        let chip = Ina219::new();
-        let mut buf = [0xAAu8; POWER_DATA_SIZE];
-        assert_eq!(chip.read_power(&mut buf), 0,
-            "an unconfigured INA219 must report NO data, not a full battery");
-        assert!(buf.iter().all(|&b| b == 0xAA), "the buffer must be untouched");
-    }
-
-    /// `Monitor` is the `PowerMon` interface both hosts serve (ring 3 behind
-    /// an endpoint, the kernel per direct call), so the two placements answer
-    /// from the same code: `read` is the record and the acquisition stamp,
-    /// `stats` the counters.
-    ///
-    /// **Canary.** Swap the `samples`/`failures` fields in `Monitor::stats`, or
-    /// drop the `acq_ns` stamp from `read`: this goes red.
-    #[test]
-    fn monitor_answers_the_power_mon_interface_from_the_chip_state() {
-        use azos_devif::powermon::PowerMon;
-        use azos_devif::outcome;
-        use azos_ina219::Monitor;
-        let mut bus = FakeBus::chip(7400, 1500);
-        let mut chip = Ina219::new();
-        assert_eq!(Monitor { chip: &chip, acq_ns: 7 }.read().code, outcome::NOT_READY, "unconfigured: no data");
-        assert!(chip.init(&mut bus));
-        chip.poll(&mut bus, 1_000);
-        chip.poll(&mut bus, 101_000);
-        let mut direct = [0u8; POWER_DATA_SIZE];
-        assert_eq!(chip.read_power(&mut direct), POWER_DATA_SIZE);
-        let r = Monitor { chip: &chip, acq_ns: 0x1122_3344_5566_7788 }.read();
-        assert!(r.is_ok());
-        let mut got = [0u8; POWER_DATA_SIZE];
-        assert_eq!(r.value.copy_to(&mut got), POWER_DATA_SIZE);
-        assert_eq!(got, direct);
-        assert_eq!(r.value.acq_ns, 0x1122_3344_5566_7788);
-        let st = Monitor { chip: &chip, acq_ns: 0 }.stats().value;
-        assert_eq!(st.samples, 2, "two samples");
-        assert_eq!(st.failures, 0, "no failures");
-        assert!(st.configured);
-        assert_eq!(st.charge_ma_us, 1500 * 100_000, "1500 mA over the 100 ms between the two samples");
-    }
-
-    /// A buffer too small is refused independently of initialisation.
-    #[test]
-    fn a_short_buffer_is_refused_independently_of_initialisation() {
-        let mut bus = FakeBus::chip(7400, 1500);
-        let mut chip = Ina219::new();
-        assert!(chip.init(&mut bus));
-        chip.poll(&mut bus, 0);
-        let mut small = [0u8; POWER_DATA_SIZE - 1];
-        assert_eq!(chip.read_power(&mut small), 0);
-    }
-
-    /// **A chip that is not there stays unconfigured.** The in-kernel
-    /// `ina219_init` marked the chip ready without checking that its writes
-    /// landed, so an absent monitor then answered `read_power` from its boot
-    /// defaults. Now the two configuration writes decide it.
-    ///
-    /// **Canary.** Make `init` set `initialized = true` unconditionally: the
-    /// first assertion goes red.
-    #[test]
-    fn an_absent_chip_is_not_configured_and_reports_nothing() {
-        let mut bus = FakeBus::absent();
-        let mut chip = Ina219::new();
-        assert!(!chip.init(&mut bus), "no device answered the configuration writes");
-        assert!(!chip.is_initialized());
-        chip.poll(&mut bus, 0);
-        assert_eq!(chip.sample_count(), 0);
-        assert_eq!(chip.read_failures(), 0, "an unconfigured chip is not polled at all");
-        assert_eq!(chip.read_power(&mut [0u8; POWER_DATA_SIZE]), 0);
-    }
-
-    /// **A poll that cannot reach the chip must publish nothing.** Configured
-    /// while present, then gone: every register read fails. Zero volts and
-    /// zero amps would be a specific, alarming claim about the pack; the last
-    /// good sample stays, `sample_count` does not move, `read_failures` does,
-    /// one per poll (the first failed register aborts the poll).
-    ///
-    /// **Canary.** Decode `buf` in `read_register` whatever `Bus::read`
-    /// returned: `sample_count` advances and the voltage drops to 0.
-    #[test]
-    fn a_poll_that_cannot_reach_the_chip_publishes_nothing() {
-        let mut bus = FakeBus::chip(7400, 1500);
-        let mut chip = Ina219::new();
-        assert!(chip.init(&mut bus));
-        chip.poll(&mut bus, 0);
-        assert_eq!((chip.sample_count(), chip.voltage_mv()), (1, 7400));
-        bus.present = false;
-        for _ in 0..5 { chip.poll(&mut bus, 0); }
-        assert_eq!(chip.sample_count(), 1, "a failed poll is not a sample");
-        assert_eq!(chip.read_failures(), 5, "one failure per poll, visible");
-        assert_eq!(chip.voltage_mv(), 7400, "the last good sample stays");
-        assert!(!chip.sag_detected(), "a chip that stopped answering is not a sag");
-    }
-
-    /// The good path, which the in-kernel tests could not reach from the
-    /// host: calibration then config written, the record decoded.
-    #[test]
-    fn a_configured_chip_publishes_the_record() {
-        let mut bus = FakeBus::chip(7400, 1500);
-        let mut chip = Ina219::new();
-        assert!(chip.init(&mut bus));
-        assert_eq!(bus.writes, vec![vec![0x05, 0x10, 0x00], vec![0x00, 0x39, 0x9F]],
-            "calibration 4096, then config 0x399F");
-        chip.poll(&mut bus, 0);
-        let mut b = [0u8; POWER_DATA_SIZE];
-        assert_eq!(chip.read_power(&mut b), POWER_DATA_SIZE);
-        assert_eq!(u16::from_le_bytes([b[0], b[1]]), 7400);
-        assert_eq!(u16::from_le_bytes([b[2], b[3]]), 1500);
-        assert_eq!(u32::from_le_bytes([b[4], b[5], b[6], b[7]]), 0);
-        assert_eq!((b[8], b[9], b[10], b[11]), (100, 0, 0, 0));
-    }
-
-    /// Sag: a drop of more than 500 mV between two samples, and only then.
-    #[test]
-    fn a_voltage_drop_past_the_threshold_is_a_sag() {
-        let mut bus = FakeBus::chip(7400, 0);
-        let mut chip = Ina219::new();
-        assert!(chip.init(&mut bus));
-        chip.poll(&mut bus, 0);
-        bus.bus_voltage = (7000 / 4) << 3;
-        chip.poll(&mut bus, 0);
-        assert!(!chip.sag_detected(), "400 mV is under the threshold");
-        bus.bus_voltage = (6400 / 4) << 3;
-        chip.poll(&mut bus, 0);
-        assert!(chip.sag_detected(), "600 mV is past it");
-    }
-
-    /// mAh: summed raw (mA x us) and divided at read time. 36 000 intervals
-    /// of 100 ms at 1 mA is 1 mAh; per-sample division would give 0.
-    #[test]
-    fn mah_integrates_without_per_poll_truncation() {
-        let mut bus = FakeBus::chip(7400, 1);
-        let mut chip = Ina219::new();
-        assert!(chip.init(&mut bus));
-        for i in 0..=36_000u64 { chip.poll(&mut bus, i * 100_000); }
-        assert_eq!(chip.mah_used(), 1);
-    }
-
-    // ── The charge follows the clock, not a cadence ──────
-    //
-    // Each sample's current is weighted by the time the driver's clock
-    // measured since the previous published sample. Before, every poll stood
-    // for a nominal 1/`INA219_POLL_HZ` s, so a driver woken late (host load,
-    // a lower-priority hart) under-counted the pack by exactly the lateness.
-    //
-    // **Canary** (by hand): make `poll` add `current_ma x
-    // 100_000` per sample, ignoring `now_us` — the fixed cadence it replaced.
-    // The irregular-interval, slow-cadence, gap and backwards-clock tests go
-    // red (4); the first-sample test stays green (no interval to weigh).
-
-    /// The first sample has no interval behind it: no charge.
-    #[test]
-    fn the_first_sample_adds_no_charge() {
-        let mut bus = FakeBus::chip(7400, 1500);
-        let mut chip = Ina219::new();
-        assert!(chip.init(&mut bus));
-        chip.poll(&mut bus, 5_000_000);
-        assert_eq!(chip.charge_ma_us(), 0);
-    }
-
-    /// Irregular intervals: 100 ms, 250 ms, 1 s at 1500 mA is 1500 mA x
-    /// 1.35 s, not three nominal 100 ms periods.
-    #[test]
-    fn charge_is_current_times_the_measured_interval() {
-        let mut bus = FakeBus::chip(7400, 1500);
-        let mut chip = Ina219::new();
-        assert!(chip.init(&mut bus));
-        for t in [0u64, 100_000, 350_000, 1_350_000] { chip.poll(&mut bus, t); }
-        assert_eq!(chip.charge_ma_us(), 1500 * 1_350_000);
-    }
-
-    /// An hour at 1500 mA is 1500 mAh whatever the cadence: sampled every
-    /// 250 ms here (a cadence-counting sum reads 600).
-    #[test]
-    fn an_hour_at_a_slow_cadence_is_still_the_hours_charge() {
-        let mut bus = FakeBus::chip(7400, 1500);
-        let mut chip = Ina219::new();
-        assert!(chip.init(&mut bus));
-        for i in 0..=14_400u64 { chip.poll(&mut bus, i * 250_000); }
-        assert_eq!(chip.mah_used(), 1500);
-        assert_eq!(chip.capacity_pct(), 58, "(3600 - 1500) / 3600");
-    }
-
-    /// Failed reads publish no sample and leave the sample time where it
-    /// was, so the next good sample covers the whole gap.
-    #[test]
-    fn a_failed_read_leaves_the_gap_to_the_next_good_sample() {
-        let mut bus = FakeBus::chip(7400, 1500);
-        let mut chip = Ina219::new();
-        assert!(chip.init(&mut bus));
-        chip.poll(&mut bus, 0);
-        bus.present = false;
-        for t in [100_000u64, 200_000, 300_000, 400_000, 500_000] { chip.poll(&mut bus, t); }
-        assert_eq!(chip.charge_ma_us(), 0, "a failed read is not a sample");
-        bus.present = true;
-        chip.poll(&mut bus, 1_000_000);
-        assert_eq!(chip.charge_ma_us(), 1500 * 1_000_000);
-        assert_eq!(chip.sample_count(), 2);
-    }
-
-    /// A clock reading earlier than the last sample adds nothing (and does
-    /// not wrap into an enormous interval).
-    #[test]
-    fn a_clock_that_went_backwards_adds_nothing() {
-        let mut bus = FakeBus::chip(7400, 1500);
-        let mut chip = Ina219::new();
-        assert!(chip.init(&mut bus));
-        chip.poll(&mut bus, 1_000_000);
-        chip.poll(&mut bus, 500_000);
-        assert_eq!(chip.charge_ma_us(), 0);
-    }
-}
+mod ina219_no_fabricated_battery;
 
 // ── The PID's configuration lines are bounded ───────────────────────────
 //
@@ -2543,7 +1777,7 @@ mod motor_pid_tick_bounds {
 }
 
 // ── aarch64 GIC selection (GICv3 or GICv2, from the device tree) ────────────
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/core/irq/src/gic.rs"]
 mod gic_select;
 
@@ -2628,7 +1862,7 @@ mod gic_select_tests {
 //
 // `msi_pending.rs` is pure bookkeeping over atomics; `irqchip::enable_irq`
 // (riscv64 AIA) and `irqchip::init` are its two callers.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/core/irq/src/msi_pending.rs"]
 mod msi_pending;
 
@@ -2713,7 +1947,7 @@ mod msi_pending_tests {
 //
 // `user_irq.rs`'s bitmaps build on the host; its controller half
 // (`bind`/`mask`/`unmask`/`release`) is riscv64-only and not compiled here.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/core/irq/src/user_irq.rs"]
 mod user_irq;
 
@@ -2831,7 +2065,7 @@ mod user_irq_tests {
 // writer pushes to ONE BYTE AT A TIME with a yield between, so two writers
 // that are not excluded by the protocol interleave — the only thing keeping
 // lines whole below is the protocol itself.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/console/src/console_defer.rs"]
 mod console_defer;
 
@@ -3706,7 +2940,7 @@ mod console_ownership {
 }
 
 // ── ratelimit.rs: console report rate limit (LOGLEVEL) ─────────────
-#[allow(dead_code)] // only the test module calls it
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")] // only the test module calls it
 #[path = "../../../../crates/drivers/console/src/ratelimit.rs"]
 mod ratelimit;
 
@@ -3760,7 +2994,7 @@ mod ratelimit_tests {
 // must move it when a task blocks on an earlier deadline, and the tick handler
 // must program the nearest sleeper when it is earlier than the next tick (the
 // aarch64 handler programmed `now + period` unconditionally).
-#[allow(dead_code)] // only the test module calls it
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")] // only the test module calls it
 #[path = "../../../../crates/core/time/src/timer_arm.rs"]
 mod timer_arm;
 
@@ -3868,7 +3102,7 @@ mod timer_arm_tests {
 }
 
 // The one owner of console input. Real code, pulled in.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/console/src/console_rx.rs"]
 mod console_rx;
 
@@ -4054,7 +3288,7 @@ mod buzzer_chip {
 // record of the refusal.
 pub const ON_QEMU: bool = false;
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/sensor/src/rangefinder.rs"]
 mod rangefinder;
 
@@ -4089,7 +3323,7 @@ mod rangefinder_refusal {
 // `busy_polls` config reads. The blocking read polls through all of them; the
 // pipelined one takes the conversion the previous call started and starts the
 // next, never polling. One test: the driver state is one static.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/sensor/src/ads1115.rs"]
 mod ads1115;
 
@@ -4322,7 +3556,7 @@ mod ads1115_pipeline {
 // (dropped), a read executed with the RX FIFO full (overflow), and an IC_TAR
 // write while the controller is enabled (ignored: the next transaction goes
 // to the previous device). Board validation of the MMIO glue is pending.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/bus/src/i2c_txn.rs"]
 mod i2c_txn;
 
@@ -4330,7 +3564,7 @@ mod i2c_txn;
 //
 // The step machine runs here against a model of the controller written from
 // the mainline driver (`i2c_k1_tests.rs`). Board validation is pending.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/bus/src/i2c_k1.rs"]
 mod i2c_k1;
 
@@ -4732,7 +3966,7 @@ mod i2c_txn_model {
 // following IC_ENABLE (or stuck), every write recorded. The expected counts
 // are worked by hand from the formulas `i2c_dw.rs` cites (Linux
 // i2c-designware-common.c, the "DW default" condition).
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/bus/src/i2c_dw.rs"]
 mod i2c_dw;
 
@@ -4968,7 +4202,7 @@ mod i2c_sim_queued {
 // The submit/wait request queue `mmc.rs` puts
 // in front of each SD/eMMC controller, driven here by a fake one-command-
 // at-a-time controller.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/block/src/dev_queue.rs"]
 mod dev_queue;
 
@@ -5138,325 +4372,10 @@ mod dev_queue_tests {
 // rows instead.
 
 #[cfg(test)]
-mod virtio_input_keymap {
-    use super::keymap::*;
-
-    /// Linux evdev codes of the letter rows, in key order.
-    const ROWS: [(&str, u16); 3] = [("qwertyuiop", 16), ("asdfghjkl", 30), ("zxcvbnm", 44)];
-
-    fn press(km: &mut Keymap, code: u16) -> Option<u8> {
-        km.key(code, 1)
-    }
-    fn tap(km: &mut Keymap, code: u16) -> Option<u8> {
-        let b = km.key(code, 1);
-        assert_eq!(km.key(code, 0), None, "a release gives no byte");
-        b
-    }
-
-    #[test]
-    fn every_letter_maps_to_itself_and_shifted_to_its_capital() {
-        let mut km = Keymap::new();
-        for (row, first) in ROWS {
-            for (i, ch) in row.bytes().enumerate() {
-                assert_eq!(tap(&mut km, first + i as u16), Some(ch), "{}", ch as char);
-            }
-        }
-        km.key(KEY_LEFTSHIFT, 1);
-        for (row, first) in ROWS {
-            for (i, ch) in row.bytes().enumerate() {
-                assert_eq!(tap(&mut km, first + i as u16), Some(ch.to_ascii_uppercase()));
-            }
-        }
-    }
-
-    #[test]
-    fn digits_and_their_shifted_symbols() {
-        let mut km = Keymap::new();
-        let plain = b"1234567890";
-        let shifted = b"!@#$%^&*()";
-        for i in 0..10u16 {
-            assert_eq!(tap(&mut km, 2 + i), Some(plain[i as usize]));
-        }
-        km.key(KEY_RIGHTSHIFT, 1);
-        for i in 0..10u16 {
-            assert_eq!(tap(&mut km, 2 + i), Some(shifted[i as usize]));
-        }
-    }
-
-    #[test]
-    fn enter_backspace_space_tab_and_escape() {
-        let mut km = Keymap::new();
-        assert_eq!(tap(&mut km, KEY_ENTER), Some(b'\r'), "the console reads CR for Enter");
-        assert_eq!(tap(&mut km, KEY_KPENTER), Some(b'\r'));
-        assert_eq!(tap(&mut km, KEY_BACKSPACE), Some(0x7f), "the shell's editor deletes on 0x7f");
-        assert_eq!(tap(&mut km, KEY_SPACE), Some(b' '));
-        assert_eq!(tap(&mut km, KEY_TAB), Some(b'\t'));
-        assert_eq!(tap(&mut km, KEY_ESC), Some(0x1b));
-    }
-
-    #[test]
-    fn punctuation_keys() {
-        let mut km = Keymap::new();
-        // - = [ ] ; ' ` \ , . /
-        let plain = [(12, b'-'), (13, b'='), (26, b'['), (27, b']'), (39, b';'), (40, b'\''),
-                     (41, b'`'), (43, b'\\'), (51, b','), (52, b'.'), (53, b'/')];
-        let shifted = [(12, b'_'), (13, b'+'), (26, b'{'), (27, b'}'), (39, b':'), (40, b'"'),
-                       (41, b'~'), (43, b'|'), (51, b'<'), (52, b'>'), (53, b'?')];
-        for (c, b) in plain { assert_eq!(tap(&mut km, c), Some(b), "code {}", c); }
-        km.key(KEY_LEFTSHIFT, 1);
-        for (c, b) in shifted { assert_eq!(tap(&mut km, c), Some(b), "shift code {}", c); }
-    }
-
-    #[test]
-    fn shift_is_held_not_latched_and_each_shift_key_counts() {
-        let mut km = Keymap::new();
-        assert_eq!(press(&mut km, KEY_LEFTSHIFT), None, "a modifier gives no byte");
-        assert_eq!(tap(&mut km, KEY_A), Some(b'A'));
-        assert_eq!(km.key(KEY_LEFTSHIFT, 0), None);
-        assert_eq!(tap(&mut km, KEY_A), Some(b'a'), "released shift is gone");
-        // Both shifts down, one up: still shifted.
-        km.key(KEY_LEFTSHIFT, 1);
-        km.key(KEY_RIGHTSHIFT, 1);
-        km.key(KEY_LEFTSHIFT, 0);
-        assert!(km.shift());
-        assert_eq!(tap(&mut km, KEY_A), Some(b'A'));
-        km.key(KEY_RIGHTSHIFT, 0);
-        assert!(!km.shift());
-    }
-
-    #[test]
-    fn a_release_is_silent_and_a_repeat_repeats() {
-        let mut km = Keymap::new();
-        assert_eq!(km.key(KEY_A, 1), Some(b'a'));
-        assert_eq!(km.key(KEY_A, 2), Some(b'a'), "autorepeat is another byte");
-        assert_eq!(km.key(KEY_A, 0), None);
-    }
-
-    #[test]
-    fn control_letters_are_control_bytes() {
-        let mut km = Keymap::new();
-        km.key(KEY_LEFTCTRL, 1);
-        assert_eq!(tap(&mut km, 46), Some(0x03), "^C");
-        assert_eq!(tap(&mut km, 32), Some(0x04), "^D");
-        assert_eq!(tap(&mut km, KEY_ENTER), Some(b'\r'), "ctrl does not touch non-letters");
-        km.key(KEY_LEFTCTRL, 0);
-        assert_eq!(tap(&mut km, 46), Some(b'c'));
-    }
-
-    #[test]
-    fn caps_lock_flips_letters_only_and_toggles_once_per_press() {
-        let mut km = Keymap::new();
-        km.key(KEY_CAPSLOCK, 1);
-        km.key(KEY_CAPSLOCK, 2);
-        km.key(KEY_CAPSLOCK, 0);
-        assert_eq!(tap(&mut km, KEY_A), Some(b'A'));
-        assert_eq!(tap(&mut km, 2), Some(b'1'), "digits are not letters");
-        km.key(KEY_LEFTSHIFT, 1);
-        assert_eq!(tap(&mut km, KEY_A), Some(b'a'), "caps xor shift");
-        assert_eq!(tap(&mut km, 2), Some(b'!'));
-        km.key(KEY_LEFTSHIFT, 0);
-        km.key(KEY_CAPSLOCK, 1);
-        km.key(KEY_CAPSLOCK, 0);
-        assert_eq!(tap(&mut km, KEY_A), Some(b'a'));
-    }
-
-    #[test]
-    fn routing_decides_where_every_kind_of_event_goes() {
-        let mut km = Keymap::new();
-        assert_eq!(route(&mut km, EV_SYN, 0, 0, true), Route::Consumed);
-        assert_eq!(route(&mut km, EV_KEY, KEY_A, 1, true), Route::Byte(b'a'));
-        assert_eq!(route(&mut km, EV_KEY, KEY_A, 0, true), Route::Consumed, "the release of a byte key");
-        assert_eq!(route(&mut km, EV_KEY, KEY_LEFTSHIFT, 1, true), Route::Publish, "the terminal server tracks modifiers too");
-        assert_eq!(route(&mut km, EV_KEY, KEY_A, 1, true), Route::Byte(b'A'), "route updated the modifiers");
-        // Not the console's: the terminal server's ring.
-        assert_eq!(route(&mut km, EV_REL, 0, 5, true), Route::Publish, "mouse motion");
-        assert_eq!(route(&mut km, EV_ABS, 0, 100, true), Route::Publish, "tablet position");
-        assert_eq!(route(&mut km, EV_KEY, BTN_MOUSE, 1, true), Route::Publish, "mouse button");
-        assert_eq!(route(&mut km, EV_KEY, 59, 1, true), Route::Publish, "F1 has no byte");
-        assert_eq!(route(&mut km, EV_KEY, 59, 0, true), Route::Publish);
-    }
-
-    /// **Discriminates** the one arbiter: while a task holds the focus no key
-    /// becomes a console byte and nothing but the modifiers reaches the
-    /// terminal server's ring; the input server's stream alone gets them. The
-    /// router before it typed every key into the console whoever held the
-    /// focus, so a passphrase typed into a window reached the shell.
-    #[test]
-    fn a_key_with_the_focus_elsewhere_never_reaches_the_console() {
-        let mut km = Keymap::new();
-        for code in 0..BTN_MOUSE {
-            if is_modifier(code) {
-                continue;
-            }
-            for v in [1, 2, 0] {
-                assert_eq!(route(&mut km, EV_KEY, code, v, false), Route::Withheld, "key {code} value {v}");
-            }
-        }
-        // The pointer is the holder's too.
-        assert_eq!(route(&mut km, EV_REL, 0, 5, false), Route::Withheld, "mouse motion");
-        assert_eq!(route(&mut km, EV_ABS, 0, 100, false), Route::Withheld, "tablet position");
-        assert_eq!(route(&mut km, EV_KEY, BTN_MOUSE, 1, false), Route::Withheld, "mouse button");
-        assert_eq!(route_pointer(EV_REL, false), Route::Withheld);
-        assert_eq!(route_pointer(EV_REL, true), Route::Publish);
-        assert_eq!(route_pointer(EV_SYN, false), Route::Consumed);
-        // A modifier carries no text: the terminal server keeps following it,
-        // and the keymap too, so the console's next letter is right.
-        assert_eq!(route(&mut km, EV_KEY, KEY_LEFTSHIFT, 1, false), Route::Publish);
-        assert_eq!(route(&mut km, EV_KEY, KEY_A, 1, true), Route::Byte(b'A'), "the focus came back with Shift down");
-        assert_eq!(route(&mut km, EV_KEY, KEY_LEFTSHIFT, 0, false), Route::Publish);
-        assert_eq!(route(&mut km, EV_KEY, KEY_A, 1, true), Route::Byte(b'a'));
-    }
-
-    /// The chord is the console's whoever holds the focus: its press is
-    /// [`Route::Attention`] (the producer hands the keyboard back to the
-    /// console), Delete alone or with one modifier is a plain key.
-    #[test]
-    fn the_attention_chord_reaches_the_console_whoever_holds_the_focus() {
-        for console in [false, true] {
-            let plain = if console { Route::Publish } else { Route::Withheld };
-            let mut km = Keymap::new();
-            assert_eq!(route(&mut km, EV_KEY, KEY_DELETE, 1, console), plain, "Delete alone");
-            assert_eq!(route(&mut km, EV_KEY, KEY_DELETE, 0, console), plain);
-            assert_eq!(route(&mut km, EV_KEY, KEY_RIGHTCTRL, 1, console), Route::Publish);
-            assert_eq!(route(&mut km, EV_KEY, KEY_DELETE, 1, console), plain, "Ctrl+Delete is no chord");
-            assert_eq!(route(&mut km, EV_KEY, KEY_LEFTALT, 1, console), Route::Publish);
-            assert_eq!(route(&mut km, EV_KEY, KEY_DELETE, 1, console), Route::Attention, "Ctrl+Alt+Delete");
-            assert!(km.ctrl() && km.alt());
-            // A repeat is not a second chord.
-            assert_eq!(route(&mut km, EV_KEY, KEY_DELETE, 2, console), plain);
-        }
-    }
-
-    #[test]
-    fn a_packed_event_unpacks_to_the_same_triple() {
-        for (t, c, v) in [(1u16, 30u16, 1u32), (2, 0, 0xffff_fffb), (3, 0x35, 0x7fff), (0xffff, 0xffff, u32::MAX)] {
-            assert_eq!(unpack(pack(t, c, v)), (t, c, v));
-        }
-        assert_ne!(pack(1, 2, 3), pack(1, 3, 2), "code and value are not interchangeable");
-    }
-}
+mod virtio_input_keymap;
 
 #[cfg(test)]
-mod virtio_input_config {
-    use super::virtio::input_cfg::*;
-
-    /// A fake device: the answer for each `(select, subsel)`, and a log of the queries.
-    struct Fake {
-        answers: Vec<((u8, u8), Vec<u8>)>,
-        asked: Vec<(u8, u8)>,
-        /// What `size` claims, when it lies.
-        size_override: Option<usize>,
-    }
-    impl Fake {
-        fn new(answers: Vec<((u8, u8), Vec<u8>)>) -> Self {
-            Fake { answers, asked: Vec::new(), size_override: None }
-        }
-        fn read(&mut self, select: u8, subsel: u8, out: &mut [u8; CFG_MAX]) -> usize {
-            self.asked.push((select, subsel));
-            let Some((_, a)) = self.answers.iter().find(|(k, _)| *k == (select, subsel)) else { return 0 };
-            for (i, b) in a.iter().enumerate().take(CFG_MAX) { out[i] = *b; }
-            self.size_override.unwrap_or(a.len())
-        }
-    }
-
-    fn bitmap(bits: &[usize]) -> Vec<u8> {
-        let n = bits.iter().max().map_or(0, |m| m / 8 + 1);
-        let mut v = vec![0u8; n];
-        for b in bits { v[b / 8] |= 1 << (b % 8); }
-        v
-    }
-
-    fn info(answers: Vec<((u8, u8), Vec<u8>)>) -> (Info, Vec<(u8, u8)>) {
-        let mut f = Fake::new(answers);
-        let i = read_info(&mut |s, u, o| f.read(s, u, o));
-        (i, f.asked)
-    }
-
-    fn keyboard() -> Vec<((u8, u8), Vec<u8>)> {
-        vec![
-            ((CFG_ID_NAME, 0), b"QEMU Virtio Keyboard".to_vec()),
-            ((CFG_EV_BITS, 1), bitmap(&[1, 14, 28, 30, 57, 100])),
-        ]
-    }
-
-    #[test]
-    fn bits_are_little_endian_within_the_bitmap_and_clear_past_its_end() {
-        let m = [0b0000_0010u8, 0b1000_0000];
-        assert!(bit_set(&m, 1));
-        assert!(bit_set(&m, 15));
-        assert!(!bit_set(&m, 0));
-        assert!(!bit_set(&m, 8));
-        assert!(!bit_set(&m, 16), "past the end is clear, not a panic");
-        assert!(!bit_set(&[], 0));
-    }
-
-    #[test]
-    fn a_keyboard_is_recognised_with_its_name() {
-        let (i, _) = info(keyboard());
-        assert_eq!(i.kind, Kind::Keyboard);
-        assert_eq!(i.name(), "QEMU Virtio Keyboard");
-    }
-
-    #[test]
-    fn the_queries_use_the_selectors_the_spec_names() {
-        let (_, asked) = info(keyboard());
-        assert!(asked.contains(&(0x01, 0)), "ID_NAME");
-        assert!(asked.contains(&(0x11, 1)), "EV_BITS for EV_KEY");
-        assert!(asked.contains(&(0x11, 2)), "EV_BITS for EV_REL: a type exists when its bitmap does");
-        assert!(asked.contains(&(0x11, 3)), "EV_BITS for EV_ABS");
-    }
-
-    #[test]
-    fn a_mouse_a_tablet_and_a_button_box_are_told_apart() {
-        let mouse = vec![
-            ((CFG_ID_NAME, 0), b"QEMU Virtio Mouse".to_vec()),
-            ((CFG_EV_BITS, 1), bitmap(&[0x110, 0x111])),
-            ((CFG_EV_BITS, 2), bitmap(&[0, 1, 8])),
-        ];
-        assert_eq!(info(mouse).0.kind, Kind::Pointer);
-        let tablet = vec![
-            ((CFG_EV_BITS, 1), bitmap(&[0x110])),
-            ((CFG_EV_BITS, 3), bitmap(&[0, 1])),
-        ];
-        assert_eq!(info(tablet).0.kind, Kind::Tablet);
-        // Keys, but no letters: not a keyboard.
-        let buttons = vec![
-            ((CFG_EV_BITS, 1), bitmap(&[116, 114, 115])),
-        ];
-        assert_eq!(info(buttons).0.kind, Kind::Other);
-        // Letters but no Enter: not a keyboard either.
-        let letters = vec![
-            ((CFG_EV_BITS, 1), bitmap(&[30])),
-        ];
-        assert_eq!(info(letters).0.kind, Kind::Other);
-    }
-
-    #[test]
-    fn a_device_that_answers_nothing_is_other_and_nameless() {
-        let (i, _) = info(vec![]);
-        assert_eq!(i.kind, Kind::Other);
-        assert_eq!(i.name(), "");
-    }
-
-    #[test]
-    fn a_size_larger_than_the_buffer_is_clamped() {
-        let mut f = Fake::new(keyboard());
-        f.size_override = Some(255);
-        let mut out = [0u8; CFG_MAX];
-        assert_eq!(query(&mut |s, u, o| f.read(s, u, o), CFG_ID_NAME, 0, &mut out), CFG_MAX);
-    }
-
-    #[test]
-    fn a_name_is_cut_at_nul_and_unprintable_bytes_are_marked() {
-        let (i, _) = info(vec![((CFG_ID_NAME, 0), b"Pad\x00ignored".to_vec())]);
-        assert_eq!(i.name(), "Pad");
-        let (i, _) = info(vec![((CFG_ID_NAME, 0), vec![b'A', 0x1b, 0xff, b'B'])]);
-        assert_eq!(i.name(), "A??B", "device text never reaches the log raw");
-        let long = vec![b'x'; 100];
-        let (i, _) = info(vec![((CFG_ID_NAME, 0), long)]);
-        assert_eq!(i.name().len(), 32, "the name is bounded");
-    }
-}
+mod virtio_input_config;
 
 // ---- PS/2: set-2 scancodes, mouse packets, the byte stream, the i8042 -------
 //
@@ -5465,792 +4384,26 @@ mod virtio_input_config {
 // a PC: the gate's x86 boot rows cover them.
 
 #[cfg(test)]
-mod ps2_scancode {
-    use super::keymap::{Keymap, Route, route, EV_KEY};
-    use super::scancode::{Decoder, KEY_PRINT};
-
-    /// Feed `bytes`, collecting the key events.
-    fn run(d: &mut Decoder, bytes: &[u8]) -> Vec<(u16, u32)> {
-        bytes.iter().filter_map(|&b| d.feed(b)).collect()
-    }
-
-    #[test]
-    fn a_make_is_a_press_and_f0_then_the_code_is_the_release() {
-        let mut d = Decoder::new();
-        assert_eq!(run(&mut d, &[0x1C, 0xF0, 0x1C]), [(30, 1), (30, 0)], "A");
-        // The prefix is consumed by the one code that follows it.
-        assert_eq!(run(&mut d, &[0x1C]), [(30, 1)]);
-    }
-
-    #[test]
-    fn extended_keys_use_e0_and_do_not_alias_the_plain_ones() {
-        let mut d = Decoder::new();
-        // Right Ctrl (E0 14) is 97; the left one (14) is 29.
-        assert_eq!(run(&mut d, &[0xE0, 0x14, 0xE0, 0xF0, 0x14]), [(97, 1), (97, 0)]);
-        assert_eq!(run(&mut d, &[0x14, 0xF0, 0x14]), [(29, 1), (29, 0)]);
-        // Keypad Enter (E0 5A) is 96, Enter (5A) is 28.
-        assert_eq!(run(&mut d, &[0xE0, 0x5A, 0x5A]), [(96, 1), (28, 1)]);
-        // The four arrows.
-        assert_eq!(run(&mut d, &[0xE0, 0x75, 0xE0, 0x72, 0xE0, 0x6B, 0xE0, 0x74]),
-                   [(103, 1), (108, 1), (105, 1), (106, 1)]);
-    }
-
-    #[test]
-    fn a_held_key_repeats_as_value_2_until_released() {
-        let mut d = Decoder::new();
-        assert_eq!(run(&mut d, &[0x1C, 0x1C, 0x1C]), [(30, 1), (30, 2), (30, 2)]);
-        assert_eq!(run(&mut d, &[0xF0, 0x1C, 0x1C]), [(30, 0), (30, 1)], "released, then a new press");
-        // The extended and plain tables keep separate state.
-        assert_eq!(run(&mut d, &[0xE0, 0x75, 0x75, 0xE0, 0x75]), [(103, 1), (72, 1), (103, 2)]);
-    }
-
-    #[test]
-    fn f7_has_the_only_make_code_above_7f_and_does_not_alias_f5() {
-        let mut d = Decoder::new();
-        assert_eq!(run(&mut d, &[0x83, 0x03]), [(65, 1), (63, 1)], "F7 then F5");
-        assert_eq!(run(&mut d, &[0x83]), [(65, 2)], "F7 held");
-        assert_eq!(run(&mut d, &[0xF0, 0x83, 0x03]), [(65, 0), (63, 2)], "F5 is still down");
-    }
-
-    #[test]
-    fn print_screen_drops_its_fake_shifts() {
-        let mut d = Decoder::new();
-        let make = [0xE0, 0x12, 0xE0, 0x7C];
-        let brk = [0xE0, 0xF0, 0x7C, 0xE0, 0xF0, 0x12];
-        assert_eq!(run(&mut d, &make), [(KEY_PRINT, 1)]);
-        assert_eq!(run(&mut d, &brk), [(KEY_PRINT, 0)]);
-        // A real left shift is untouched.
-        assert_eq!(run(&mut d, &[0x12]), [(42, 1)]);
-    }
-
-    #[test]
-    fn pause_is_swallowed_whole_and_the_next_key_is_clean() {
-        let mut d = Decoder::new();
-        let pause = [0xE1, 0x14, 0x77, 0xE1, 0xF0, 0x14, 0xF0, 0x77];
-        assert_eq!(run(&mut d, &pause), []);
-        assert_eq!(run(&mut d, &[0x1C]), [(30, 1)]);
-    }
-
-    #[test]
-    fn keyboard_replies_and_noise_are_no_key_and_clear_a_prefix() {
-        let mut d = Decoder::new();
-        for b in [0xFA, 0xFE, 0xAA, 0x00, 0xFF, 0x7F, 0x80] {
-            assert_eq!(d.feed(b), None, "{b:#x}");
-        }
-        // A prefix followed by garbage does not leak into the next key.
-        assert_eq!(run(&mut d, &[0xF0, 0xFA, 0x1C]), [(30, 1)]);
-        assert_eq!(run(&mut d, &[0xE0, 0xFA, 0x32]), [(48, 1)], "B, not an extended key");
-    }
-
-    #[test]
-    fn the_whole_us_main_block_reaches_the_keymap_with_the_right_byte() {
-        // (set-2 make, expected unshifted byte, expected shifted byte).
-        let rows: &[(u8, u8, u8)] = &[
-            (0x0E, b'`', b'~'), (0x16, b'1', b'!'), (0x1E, b'2', b'@'), (0x26, b'3', b'#'),
-            (0x25, b'4', b'$'), (0x2E, b'5', b'%'), (0x36, b'6', b'^'), (0x3D, b'7', b'&'),
-            (0x3E, b'8', b'*'), (0x46, b'9', b'('), (0x45, b'0', b')'), (0x4E, b'-', b'_'),
-            (0x55, b'=', b'+'), (0x15, b'q', b'Q'), (0x1D, b'w', b'W'), (0x24, b'e', b'E'),
-            (0x2D, b'r', b'R'), (0x2C, b't', b'T'), (0x35, b'y', b'Y'), (0x3C, b'u', b'U'),
-            (0x43, b'i', b'I'), (0x44, b'o', b'O'), (0x4D, b'p', b'P'), (0x54, b'[', b'{'),
-            (0x5B, b']', b'}'), (0x5D, b'\\', b'|'), (0x1C, b'a', b'A'), (0x1B, b's', b'S'),
-            (0x23, b'd', b'D'), (0x2B, b'f', b'F'), (0x34, b'g', b'G'), (0x33, b'h', b'H'),
-            (0x3B, b'j', b'J'), (0x42, b'k', b'K'), (0x4B, b'l', b'L'), (0x4C, b';', b':'),
-            (0x52, b'\'', b'"'), (0x1A, b'z', b'Z'), (0x22, b'x', b'X'), (0x21, b'c', b'C'),
-            (0x2A, b'v', b'V'), (0x32, b'b', b'B'), (0x31, b'n', b'N'), (0x3A, b'm', b'M'),
-            (0x41, b',', b'<'), (0x49, b'.', b'>'), (0x4A, b'/', b'?'), (0x29, b' ', b' '),
-            (0x7C, b'*', b'*'),
-        ];
-        let mut d = Decoder::new();
-        let mut km = Keymap::new();
-        let byte_of = |km: &mut Keymap, d: &mut Decoder, make: u8| -> Route {
-            let (c, v) = d.feed(make).expect("a press");
-            let r = route(km, EV_KEY, c, v, true);
-            assert_eq!(d.feed(0xF0), None);
-            let (c2, v2) = d.feed(make).expect("a release");
-            assert_eq!(v2, 0);
-            assert_eq!(route(km, EV_KEY, c2, v2, true), Route::Consumed, "a release gives no byte");
-            r
-        };
-        for &(make, plain, _) in rows {
-            assert_eq!(byte_of(&mut km, &mut d, make), Route::Byte(plain), "{make:#x}");
-        }
-        // Left shift (12) held: the shifted column.
-        let (c, v) = d.feed(0x12).unwrap();
-        assert_eq!(route(&mut km, EV_KEY, c, v, true), Route::Publish);
-        for &(make, _, shifted) in rows {
-            assert_eq!(byte_of(&mut km, &mut d, make), Route::Byte(shifted), "shifted {make:#x}");
-        }
-    }
-
-    #[test]
-    fn enter_backspace_tab_escape_and_keypad_enter_are_console_bytes() {
-        let mut d = Decoder::new();
-        let mut km = Keymap::new();
-        let mut one = |bytes: &[u8]| {
-            let mut last = Route::Consumed;
-            for &b in bytes {
-                if let Some((c, v)) = d.feed(b) {
-                    last = route(&mut km, EV_KEY, c, v, true);
-                }
-            }
-            last
-        };
-        assert_eq!(one(&[0x5A]), Route::Byte(b'\r'));
-        assert_eq!(one(&[0xE0, 0x5A]), Route::Byte(b'\r'), "keypad Enter");
-        assert_eq!(one(&[0x66]), Route::Byte(0x7f));
-        assert_eq!(one(&[0x0D]), Route::Byte(b'\t'));
-        assert_eq!(one(&[0x76]), Route::Byte(0x1b));
-        // Arrows and function keys make no byte: they go to the event ring.
-        assert_eq!(one(&[0xE0, 0x75]), Route::Publish);
-        assert_eq!(one(&[0x05]), Route::Publish);
-    }
-
-    #[test]
-    fn ctrl_c_and_caps_lock_work_through_the_decoder() {
-        let mut d = Decoder::new();
-        let mut km = Keymap::new();
-        let mut feed = |bytes: &[u8]| -> Vec<Route> {
-            bytes.iter().filter_map(|&b| d.feed(b)).map(|(c, v)| route(&mut km, EV_KEY, c, v, true)).collect()
-        };
-        // Left Ctrl down, C: 0x03 (the console's ^C); Ctrl up.
-        let r = feed(&[0x14, 0x21, 0xF0, 0x21, 0xF0, 0x14]);
-        assert_eq!(r[1], Route::Byte(0x03));
-        // Caps Lock: letters capital, digits not; a held (repeating) Caps
-        // Lock toggles once, not once per repeat.
-        feed(&[0x58, 0x58, 0x58, 0xF0, 0x58]);
-        assert_eq!(feed(&[0x1C, 0xF0, 0x1C, 0x16, 0xF0, 0x16]),
-                   [Route::Byte(b'A'), Route::Consumed, Route::Byte(b'1'), Route::Consumed]);
-    }
-}
+mod ps2_scancode;
 
 #[cfg(test)]
-mod ps2_mouse {
-    use super::keymap::{EV_KEY, EV_REL};
-    use super::mouse::{Decoder, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, REL_X, REL_Y};
-
-    fn run(d: &mut Decoder, bytes: &[u8]) -> Vec<(u16, u16, i32)> {
-        let mut v = Vec::new();
-        for &b in bytes {
-            d.feed(b, |t, c, x| v.push((t, c, x as i32)));
-        }
-        v
-    }
-
-    #[test]
-    fn a_packet_is_two_axes_with_y_flipped_to_evdev_down() {
-        let mut d = Decoder::new();
-        // +5 right, +3 up: REL_Y is positive DOWN, so -3.
-        assert_eq!(run(&mut d, &[0x08, 5, 3]), [(EV_REL, REL_X, 5), (EV_REL, REL_Y, -3)]);
-    }
-
-    #[test]
-    fn the_sign_bits_extend_the_nine_bit_movement() {
-        let mut d = Decoder::new();
-        // X sign + 0xFB = -5; Y sign + 0xFD = -3 (down 3 -> REL_Y +3).
-        assert_eq!(run(&mut d, &[0x08 | 0x10 | 0x20, 0xFB, 0xFD]),
-                   [(EV_REL, REL_X, -5), (EV_REL, REL_Y, 3)]);
-        // The extremes: -256 and +255.
-        assert_eq!(run(&mut d, &[0x08 | 0x10, 0x00, 0x00]), [(EV_REL, REL_X, -256)]);
-        assert_eq!(run(&mut d, &[0x08, 0xFF, 0x00]), [(EV_REL, REL_X, 255)]);
-    }
-
-    #[test]
-    fn a_zero_axis_is_no_event_and_buttons_report_changes_only() {
-        let mut d = Decoder::new();
-        assert_eq!(run(&mut d, &[0x08 | 1, 0, 0]), [(EV_KEY, BTN_LEFT, 1)]);
-        assert_eq!(run(&mut d, &[0x08 | 1, 0, 0]), [], "still held: nothing new");
-        assert_eq!(run(&mut d, &[0x08 | 2 | 4, 0, 0]),
-                   [(EV_KEY, BTN_LEFT, 0), (EV_KEY, BTN_RIGHT, 1), (EV_KEY, BTN_MIDDLE, 1)]);
-        assert_eq!(run(&mut d, &[0x08, 0, 0]), [(EV_KEY, BTN_RIGHT, 0), (EV_KEY, BTN_MIDDLE, 0)]);
-    }
-
-    #[test]
-    fn a_first_byte_without_the_sync_bit_is_dropped_and_the_stream_recovers() {
-        let mut d = Decoder::new();
-        // Two stray bytes (bit 3 clear), then a real packet.
-        assert_eq!(run(&mut d, &[0x00, 0x07, 0x08, 4, 0]), [(EV_REL, REL_X, 4)]);
-        assert_eq!(d.resyncs, 2);
-    }
-
-    #[test]
-    fn a_wheel_mouse_sends_a_fourth_byte_and_scrolls_away_from_the_user() {
-        use super::keymap::REL_WHEEL;
-        let mut d = Decoder::new();
-        d.set_wheel(true);
-        // The wheel moved 1 towards the user: evdev says -1. 0xFF is -1 in
-        // four bits (away from the user: +1).
-        assert_eq!(run(&mut d, &[0x08, 0, 0, 0x01]), [(EV_REL, REL_WHEEL, -1)]);
-        assert_eq!(run(&mut d, &[0x08, 0, 0, 0x0F]), [(EV_REL, REL_WHEEL, 1)]);
-        assert_eq!(run(&mut d, &[0x08, 4, 0, 0x00]), [(EV_REL, REL_X, 4)], "no wheel motion, no event");
-        // A three-byte mouse never reads a fourth byte as part of the packet.
-        let mut plain = Decoder::new();
-        assert_eq!(run(&mut plain, &[0x08, 4, 0, 0x08, 5, 0]), [(EV_REL, REL_X, 4), (EV_REL, REL_X, 5)]);
-    }
-
-    #[test]
-    fn an_overflowed_axis_is_dropped_but_the_other_axis_and_buttons_stay() {
-        let mut d = Decoder::new();
-        assert_eq!(run(&mut d, &[0x08 | 0x40 | 1, 0xFF, 2]),
-                   [(EV_REL, REL_Y, -2), (EV_KEY, BTN_LEFT, 1)], "X overflow");
-        assert_eq!(run(&mut d, &[0x08 | 0x80 | 1, 3, 0xFF]), [(EV_REL, REL_X, 3)], "Y overflow, no button change");
-    }
-}
+mod ps2_mouse;
 
 #[cfg(test)]
-mod ps2_stream {
-    use super::keymap::{EV_KEY, EV_REL, KEY_A};
-    use super::mouse::{BTN_LEFT, REL_X};
-    use super::stream::{Out, Stream};
-
-    fn run(s: &mut Stream, port: &[(bool, u8)]) -> Vec<Out> {
-        let mut v = Vec::new();
-        for &(aux, b) in port {
-            s.feed(aux, b, true, |o| v.push(o));
-        }
-        v
-    }
-
-    /// **Discriminates** the two ports: the same byte is a key on the keyboard
-    /// port and a mouse byte on the mouse port.
-    #[test]
-    fn the_status_bit_picks_the_decoder_for_each_byte() {
-        let mut s = Stream::new();
-        assert_eq!(run(&mut s, &[(false, 0x1C)]), [Out::Taken(KEY_A, 1), Out::Byte(b'a')]);
-        // 0x08 starts a mouse packet; as a keyboard byte it is no make code.
-        assert_eq!(run(&mut s, &[(false, 0x08)]), []);
-        assert_eq!(run(&mut s, &[(true, 0x08), (true, 7), (true, 0)]), [Out::Event(EV_REL, REL_X, 7)]);
-    }
-
-    /// **Discriminates** the arbiter on the PS/2 path: with a task holding the
-    /// focus the keyboard's bytes and the mouse's packets are the holder's
-    /// alone, and the chord still goes to the console and hands it the keyboard.
-    #[test]
-    fn with_the_focus_elsewhere_ps2_gives_the_console_nothing_but_the_chord() {
-        let mut s = Stream::new();
-        let mut v = Vec::new();
-        for &(aux, b) in &[(false, 0x1C), (false, 0xF0), (false, 0x1C), (true, 0x08), (true, 7), (true, 0)] {
-            s.feed(aux, b, false, |o| v.push(o));
-        }
-        assert_eq!(v, [Out::Withheld(EV_KEY, KEY_A, 1), Out::Withheld(EV_KEY, KEY_A, 0), Out::Withheld(EV_REL, REL_X, 7)]);
-        // Ctrl (14), Alt (11), Delete (E0 71).
-        v.clear();
-        for b in [0x14, 0x11, 0xE0, 0x71] {
-            s.feed(false, b, false, |o| v.push(o));
-        }
-        assert_eq!(v[..2], [Out::Event(EV_KEY, 29, 1), Out::Event(EV_KEY, 56, 1)], "modifiers: the console's ring too");
-        assert_eq!(v[2..], [Out::Attention, Out::Event(EV_KEY, 111, 1)], "the chord: back to the console");
-    }
-
-    #[test]
-    fn keyboard_and_mouse_interleave_without_corrupting_each_other() {
-        let mut s = Stream::new();
-        // A mouse packet split by two keyboard bytes: neither decoder notices.
-        let got = run(&mut s, &[(true, 0x09), (false, 0x1C), (true, 0), (false, 0xF0), (true, 0)]);
-        assert_eq!(got, [Out::Taken(KEY_A, 1), Out::Byte(b'a'), Out::Event(EV_KEY, BTN_LEFT, 1)]);
-    }
-
-    #[test]
-    fn typing_a_command_line_gives_the_bytes_the_shell_reads() {
-        let mut s = Stream::new();
-        // "ls -l", Enter, with the breaks the keyboard sends.
-        let keys = [0x4B, 0x1B, 0x29, 0x4E, 0x4B, 0x5A];
-        let mut port = Vec::new();
-        for k in keys {
-            port.push((false, k));
-            port.push((false, 0xF0));
-            port.push((false, k));
-        }
-        let out = run(&mut s, &port);
-        let bytes: Vec<u8> = out.iter().filter_map(|o| match o { Out::Byte(b) => Some(*b), _ => None }).collect();
-        assert_eq!(bytes, b"ls -l\r");
-        // Every press and every release of those six keys is also the input
-        // server's: a key that made a byte is not lost to its stream, and its
-        // release (which makes no byte) is not either.
-        let taken: Vec<(u16, u32)> = out.iter().filter_map(|o| match o { Out::Taken(c, v) => Some((*c, *v)), _ => None }).collect();
-        assert_eq!(taken.len(), 12, "six presses, six releases");
-        assert_eq!(taken.iter().filter(|t| t.1 == 1).count(), 6);
-        assert_eq!(taken.iter().filter(|t| t.1 == 0).count(), 6);
-        assert!(out.iter().all(|o| matches!(o, Out::Byte(_) | Out::Taken(..))), "no key here goes to the terminal server's ring");
-    }
-
-    #[test]
-    fn a_key_with_no_byte_is_an_event_for_the_input_server() {
-        let mut s = Stream::new();
-        assert_eq!(run(&mut s, &[(false, 0xE0), (false, 0x75)]), [Out::Event(EV_KEY, 103, 1)]);
-        assert_eq!(run(&mut s, &[(false, 0xE0), (false, 0xF0), (false, 0x75)]), [Out::Event(EV_KEY, 103, 0)]);
-    }
-}
+mod ps2_stream;
 
 #[cfg(test)]
-mod ps2_i8042 {
-    use super::i8042::*;
-    use azos_drvkit::fake::{FakePorts, PortAccess};
-    use azos_drvkit::PortIo;
-    use std::cell::RefCell;
-    use std::collections::VecDeque;
-
-    /// A controller model with state: it takes `&mut self`, and `io` lends it
-    /// to the driver as the `&self` `PortIo` the driver is written over.
-    trait Model {
-        fn inb(&mut self, port: u16) -> u8;
-        fn outb(&mut self, port: u16, v: u8);
-    }
-
-    struct Io<'a, M>(RefCell<&'a mut M>);
-
-    impl<M: Model> PortIo for Io<'_, M> {
-        fn inb(&self, port: u16) -> u8 { self.0.borrow_mut().inb(port) }
-        fn outb(&self, port: u16, v: u8) { self.0.borrow_mut().outb(port, v) }
-    }
-
-    fn io<M: Model>(m: &mut M) -> Io<'_, M> { Io(RefCell::new(m)) }
-
-    const SPINS: u32 = 16;
-
-    #[derive(PartialEq, Debug)]
-    enum Pending { None, WriteCfg, ToAux }
-
-    /// A scripted i8042 with a keyboard and a mouse, enough of the command
-    /// set for the bring-up, and a log of every command and device byte.
-    struct Fake {
-        dual: bool,
-        selftest: u8,
-        /// A self-test resets the configuration byte to this.
-        cfg_after_selftest: Option<u8>,
-        port_test: [u8; 2],
-        kbd_dev: bool,
-        aux_dev: bool,
-        cfg: u8,
-        out: VecDeque<(u8, bool)>,
-        pending: Pending,
-        kbd_param: bool,
-        scancode_set: u8,
-        kbd_stream: bool,
-        aux_stream: bool,
-        /// The mouse is an IntelliMouse: the knock makes its id 3.
-        aux_wheel: bool,
-        aux_knock: Vec<u8>,
-        aux_param: bool,
-        aux_id: u8,
-        kbd_on: bool,
-        aux_on: bool,
-        cmds: Vec<u8>,
-        /// A device command arrived while a controller IRQ bit was on.
-        irq_on_during_device_talk: bool,
-    }
-
-    impl Fake {
-        fn pc() -> Self {
-            Fake { dual: true, selftest: 0x55, cfg_after_selftest: None,
-                   port_test: [0, 0], kbd_dev: true, aux_dev: true,
-                   // BIOS leaves translation and the keyboard IRQ on.
-                   cfg: 0x45, out: VecDeque::new(), pending: Pending::None, kbd_param: false,
-                   scancode_set: 1, kbd_stream: false, aux_stream: false,
-                   aux_wheel: false, aux_knock: vec![], aux_param: false, aux_id: 0,
-                   kbd_on: true, aux_on: true, cmds: vec![], irq_on_during_device_talk: false }
-        }
-        fn dev_byte(&mut self, aux: bool, v: u8) {
-            self.irq_on_during_device_talk |= self.cfg & 0x03 != 0;
-            if aux {
-                if !self.aux_dev { return; }
-                if self.aux_wheel && self.aux_param {
-                    self.aux_param = false;
-                    self.aux_knock.push(v);
-                    if self.aux_knock.ends_with(&[200, 100, 80]) { self.aux_id = 3; }
-                    self.out.push_back((0xFA, true));
-                    return;
-                }
-                match v {
-                    0xF3 if self.aux_wheel => { self.aux_param = true; self.out.push_back((0xFA, true)); }
-                    0xF2 if self.aux_wheel => { self.out.extend([(0xFA, true), (self.aux_id, true)]); }
-                    0xFF => { self.out.extend([(0xFA, true), (0xAA, true), (0x00, true)]); self.aux_knock.clear(); self.aux_id = 0; }
-                    0xF4 => { self.aux_stream = true; self.out.push_back((0xFA, true)); }
-                    _ => self.out.push_back((0xFE, true)),
-                }
-                return;
-            }
-            if !self.kbd_dev { return; }
-            if self.kbd_param {
-                self.kbd_param = false;
-                self.scancode_set = v;
-                self.out.push_back((0xFA, false));
-                return;
-            }
-            match v {
-                0xFF => { self.out.extend([(0xFA, false), (0xAA, false)]); }
-                0xF0 => { self.kbd_param = true; self.out.push_back((0xFA, false)); }
-                0xF4 => { self.kbd_stream = true; self.out.push_back((0xFA, false)); }
-                _ => self.out.push_back((0xFE, false)),
-            }
-        }
-    }
-
-    impl Model for Fake {
-        fn inb(&mut self, port: u16) -> u8 {
-            if port == PORT_CMD {
-                let mut st = 0;
-                if let Some(&(_, aux)) = self.out.front() {
-                    st |= ST_OBF | if aux { ST_AUX } else { 0 };
-                }
-                st
-            } else {
-                self.out.pop_front().map_or(0, |(b, _)| b)
-            }
-        }
-        fn outb(&mut self, port: u16, v: u8) {
-            if port == PORT_DATA {
-                match std::mem::replace(&mut self.pending, Pending::None) {
-                    Pending::WriteCfg => self.cfg = v,
-                    Pending::ToAux => self.dev_byte(true, v),
-                    Pending::None => self.dev_byte(false, v),
-                }
-                return;
-            }
-            self.cmds.push(v);
-            match v {
-                0x20 => self.out.push_back((self.cfg, false)),
-                0x60 => self.pending = Pending::WriteCfg,
-                0xAA => {
-                    self.out.push_back((self.selftest, false));
-                    if let Some(c) = self.cfg_after_selftest { self.cfg = c; }
-                }
-                0xAB => self.out.push_back((self.port_test[0], false)),
-                0xA9 => self.out.push_back((self.port_test[1], false)),
-                0xAD => { self.cfg |= 0x10; self.kbd_on = false; }
-                0xAE => { self.cfg &= !0x10; self.kbd_on = true; }
-                0xA7 => { if self.dual { self.cfg |= 0x20; } self.aux_on = false; }
-                0xA8 => { if self.dual { self.cfg &= !0x20; } self.aux_on = true; }
-                0xD4 => self.pending = Pending::ToAux,
-                _ => {}
-            }
-        }
-    }
-
-    #[test]
-    fn a_pc_comes_up_with_both_ports_on_set_2_and_streaming() {
-        let mut f = Fake::pc();
-        let found = init(&io(&mut f), SPINS).unwrap();
-        assert!(found.kbd && found.aux);
-        assert_eq!(f.scancode_set, 2, "the keyboard was told set 2");
-        assert!(f.kbd_stream && f.aux_stream);
-        assert!(f.kbd_on && f.aux_on);
-        assert_eq!(f.cfg & 0x40, 0, "translation is off: the keyboard's own set arrives");
-        assert_eq!(f.cfg & 0x03, 0, "no interrupt until the lines are routed");
-        assert_eq!(f.cfg & 0x30, 0, "both clocks run");
-        assert!(f.out.is_empty(), "nothing left in the output buffer");
-    }
-
-    #[test]
-    fn a_wheel_mouse_is_found_by_the_knock_and_a_plain_one_is_not() {
-        let mut f = Fake::pc();
-        f.aux_wheel = true;
-        let found = init(&io(&mut f), SPINS).unwrap();
-        assert!(found.wheel && found.aux, "200, 100, 80, then id 3");
-        assert!(f.aux_stream, "and it still streams");
-        // The plain mouse answers a resend to the rate command: no wheel, but
-        // it still comes up.
-        let mut f = Fake::pc();
-        let found = init(&io(&mut f), SPINS).unwrap();
-        assert!(!found.wheel && found.aux && f.aux_stream);
-        assert!(f.out.is_empty(), "the refused knock left nothing in the buffer");
-    }
-
-    #[test]
-    fn interrupts_are_enabled_in_a_second_step_from_the_configuration_init_left() {
-        let mut f = Fake::pc();
-        let found = init(&io(&mut f), SPINS).unwrap();
-        enable_irqs(&io(&mut f), SPINS, &found).unwrap();
-        assert_eq!(f.cfg & 0x03, 0x03);
-        assert_eq!(f.cfg & 0x40, 0, "still no translation");
-        // Only writes: no command read the configuration back.
-        let n = f.cmds.len();
-        assert_eq!(f.cmds[n - 1], 0x60);
-    }
-
-    /// **Discriminates**: a self-test that resets the configuration byte
-    /// (translation and the keyboard interrupt back on) must not leave either
-    /// on while the devices are being talked to by polling.
-    #[test]
-    fn the_configuration_is_written_again_after_the_self_test() {
-        let mut f = Fake::pc();
-        f.cfg_after_selftest = Some(0x65);
-        init(&io(&mut f), SPINS).unwrap();
-        assert_eq!(f.cfg & 0x40, 0);
-        assert!(!f.irq_on_during_device_talk, "no interrupt bit while the devices are polled");
-    }
-
-    #[test]
-    fn a_floating_bus_is_no_controller_and_costs_one_read() {
-        let bus = FakePorts::new();
-        assert_eq!(init(&bus, SPINS), Err(Fail::Floating));
-        assert_eq!(
-            bus.take_log(),
-            [PortAccess::In { port: PORT_CMD, val: 0xFF }],
-            "one status read, nothing written to a bus that floats"
-        );
-    }
-
-    #[test]
-    fn a_wrong_self_test_answer_is_a_failure_carrying_the_answer() {
-        let mut f = Fake::pc();
-        f.selftest = 0xFC;
-        assert_eq!(init(&io(&mut f), SPINS), Err(Fail::SelfTest(0xFC)));
-    }
-
-    #[test]
-    fn a_controller_that_never_answers_times_out_within_the_bound() {
-        struct Dead(u32);
-        impl Model for Dead {
-            fn inb(&mut self, _p: u16) -> u8 { self.0 += 1; ST_IBF } // never takes a byte
-            fn outb(&mut self, _p: u16, _v: u8) {}
-        }
-        let mut d = Dead(0);
-        assert!(matches!(init(&io(&mut d), SPINS), Err(Fail::Timeout(_))));
-        assert!(d.0 <= SPINS + 2, "the wait is bounded by `spins` ({} reads)", d.0);
-    }
-
-    #[test]
-    fn a_single_channel_controller_has_a_keyboard_and_no_mouse() {
-        let mut f = Fake::pc();
-        f.dual = false;
-        let found = init(&io(&mut f), SPINS).unwrap();
-        assert!(found.kbd && !found.aux);
-        assert!(!f.aux_stream);
-        enable_irqs(&io(&mut f), SPINS, &found).unwrap();
-        assert_eq!(f.cfg & 0x03, 0x01, "only the keyboard's interrupt");
-    }
-
-    #[test]
-    fn a_missing_mouse_leaves_its_port_off_and_the_keyboard_works() {
-        let mut f = Fake::pc();
-        f.aux_dev = false;
-        let found = init(&io(&mut f), SPINS).unwrap();
-        assert!(found.kbd && !found.aux);
-        assert!(!f.aux_on, "an unanswering port is disabled");
-        assert_ne!(f.cfg & 0x20, 0);
-        enable_irqs(&io(&mut f), SPINS, &found).unwrap();
-        assert_eq!(f.cfg & 0x03, 0x01);
-    }
-
-    #[test]
-    fn a_missing_keyboard_leaves_the_mouse_alone() {
-        let mut f = Fake::pc();
-        f.kbd_dev = false;
-        let found = init(&io(&mut f), SPINS).unwrap();
-        assert!(!found.kbd && found.aux);
-        assert!(!f.kbd_on);
-    }
-
-    #[test]
-    fn no_device_on_either_port_is_a_failure() {
-        let mut f = Fake::pc();
-        f.kbd_dev = false;
-        f.aux_dev = false;
-        assert_eq!(init(&io(&mut f), SPINS), Err(Fail::NoDevice));
-        let mut f = Fake::pc();
-        f.port_test = [1, 1];
-        assert_eq!(init(&io(&mut f), SPINS), Err(Fail::NoDevice), "both interface tests failed");
-    }
-
-    #[test]
-    fn a_device_that_asks_for_a_resend_is_sent_the_byte_again() {
-        // The keyboard answers its first command with 0xFE once.
-        struct Resend(Fake, bool);
-        impl Model for Resend {
-            fn inb(&mut self, p: u16) -> u8 { self.0.inb(p) }
-            fn outb(&mut self, p: u16, v: u8) {
-                if p == PORT_DATA && v == 0xF4 && !self.1 && self.0.pending == Pending::None {
-                    self.1 = true;
-                    self.0.out.push_back((0xFE, false));
-                    return;
-                }
-                self.0.outb(p, v);
-            }
-        }
-        let mut r = Resend(Fake::pc(), false);
-        let found = init(&io(&mut r), SPINS).unwrap();
-        assert!(found.kbd && r.0.kbd_stream, "the second try got through");
-    }
-}
+mod ps2_i8042;
 
 #[cfg(test)]
-mod input_events {
-    use super::events::{attention, console_holds, install, observe, publish, stream_push, Pushed, FOCUS_BYTES, RING_BYTES};
-    use super::keymap::{pack, unpack, EV_KEY, EV_REL, RING_CAP};
-    use azos_input_wire::event::{
-        DROPS_OFFSET, FOCUS_OFFSET, STREAM_CAP, STREAM_CONSOLE, STREAM_DROPS_OFFSET, STREAM_OFFSET,
-    };
-    use azos_rings::region::{RingSleep, SpscRing, RING_HEAD};
-    use core::sync::atomic::{AtomicU32, Ordering};
-
-    /// The region's reference the test installs, and the wakes the producers
-    /// asked for: `(obj, offset)` of the last, and how many.
-    const OBJ: u32 = 0x5157;
-    static WOKE_AT: AtomicU32 = AtomicU32::new(0);
-    static WAKES: AtomicU32 = AtomicU32::new(0);
-    fn waker(obj: u32, off: u32, n: u32) -> u32 {
-        assert_eq!((obj, n), (OBJ, 1), "one waiter of the installed region");
-        WOKE_AT.store(off, Ordering::SeqCst);
-        WAKES.fetch_add(1, Ordering::SeqCst);
-        1
-    }
-
-    /// The ring is one static, so the whole life of it is one test.
-    #[test]
-    fn published_events_come_out_in_order_and_a_full_ring_refuses_and_counts() {
-        assert_eq!(publish(pack(EV_REL, 0, 1), true), Pushed::Lost, "no ring yet: the event is lost");
-        assert!(console_holds(), "no region yet: the keyboard is the console's");
-        // 64-byte aligned memory, as the kernel's frame is.
-        #[repr(align(64))]
-        struct Mem([u8; RING_BYTES]);
-        let mem = Box::leak(Box::new(Mem([0xFF; RING_BYTES])));
-        // The focus word's page: a region of its own.
-        #[repr(align(64))]
-        struct Page([u8; FOCUS_BYTES]);
-        let fpage = Box::leak(Box::new(Page([0xFF; FOCUS_BYTES])));
-        let fbase = fpage.0.as_mut_ptr() as usize;
-        let base = mem.0.as_mut_ptr() as usize;
-        let drops = || unsafe { &*((base + DROPS_OFFSET) as *const AtomicU32) }.load(Ordering::Acquire);
-        // SAFETY: the leaked box lives for the rest of the process.
-        unsafe {
-            assert!(!install(base + 8, fbase, OBJ, waker), "an unaligned base is refused");
-            assert!(!install(base, fbase + 8, OBJ, waker), "an unaligned focus page is refused");
-            assert!(install(base, fbase, OBJ, waker));
-            assert!(!install(base, fbase, OBJ, waker), "the ring is installed once");
-        }
-        assert_eq!(drops(), 0, "install zeroes the counter");
-        let ring = SpscRing { base, cap: RING_CAP };
-        for i in 0..RING_CAP {
-            assert_eq!(publish(pack(EV_REL, 0, i), true), Pushed::Kept, "slot {i}");
-        }
-        assert_eq!(drops(), 0);
-        assert_eq!(publish(pack(EV_REL, 0, 99), true), Pushed::Lost, "the ring is full: the event is lost");
-        assert_eq!(drops(), 1, "and counted where the consumer can see it");
-        assert_eq!(publish(pack(EV_REL, 0, 99), true), Pushed::Lost);
-        assert_eq!(drops(), 2);
-        for i in 0..RING_CAP {
-            let (_, w) = ring.try_pop();
-            assert_eq!(unpack(w), (EV_REL, 0, i), "slot {i}");
-        }
-        assert_eq!(ring.len(), 0, "drained");
-        assert_eq!(publish(pack(EV_REL, 0, 7), true), Pushed::Kept, "a drained ring takes events again");
-        assert_eq!(drops(), 2, "a kept event is not a drop");
-        // The consumer sleeps (empty ring announced): the next push owes the
-        // wake, once.
-        let _ = ring.try_pop();
-        assert!(matches!(ring.consumer_sleep(), RingSleep::Wait { .. }));
-        assert_eq!(publish(pack(EV_REL, 0, 8), true), Pushed::Wake);
-        assert!(publish(pack(EV_REL, 0, 9), true).kept() && !publish(pack(EV_REL, 0, 10), true).wake());
-
-        // The stream, the second ring of the region: it holds exactly what was
-        // put in it, in order, counts a full ring in its own counter, and the
-        // first ring neither sees it nor is disturbed by it.
-        let stream = SpscRing { base: base + STREAM_OFFSET, cap: STREAM_CAP };
-        let sdrops = || unsafe { &*((base + STREAM_DROPS_OFFSET) as *const AtomicU32) }.load(Ordering::Acquire);
-        let first_len = ring.len();
-        // Whatever Kconfig `INPUTD` let `publish` tee above is in it: drain.
-        while stream.len() > 0 {
-            let _ = stream.try_pop();
-        }
-        let before = sdrops();
-        for i in 0..STREAM_CAP {
-            stream_push(base, pack(EV_KEY, 30, i));
-        }
-        assert_eq!(sdrops(), before, "a stream that has room drops nothing");
-        stream_push(base, pack(EV_KEY, 30, 999));
-        assert_eq!(sdrops(), before + 1, "a full stream counts the drop where its consumer can see it");
-        assert_eq!(drops(), 2, "and not in the first ring's counter");
-        assert_eq!(ring.len(), first_len, "the first ring is not touched by the stream");
-        for i in 0..STREAM_CAP {
-            let (_, w) = stream.try_pop();
-            assert_eq!(unpack(w), (EV_KEY, 30, i), "stream slot {i}");
-        }
-        // `observe` is the stream alone, and only with the switch on.
-        let first_len = ring.len();
-        observe(pack(EV_KEY, 30, 1), true);
-        assert_eq!(ring.len(), first_len, "a key the console took never reaches the first ring");
-        assert_eq!(stream.len(), azos_limits::INPUTD as u32);
-        // The region fits the page the kernel makes it in.
-        assert!(RING_BYTES <= 4096);
-        if !azos_limits::INPUTD {
-            assert!(console_holds(), "without the input server the keyboard is always the console's");
-            return;
-        }
-
-        // The stream's words say whether the console was given the event; the
-        // first ring's never carry the mark.
-        while stream.len() > 0 {
-            let _ = stream.try_pop();
-        }
-        observe(pack(EV_KEY, 30, 1), true);
-        observe(pack(EV_KEY, 30, 1), false);
-        assert_eq!(stream.try_pop().1, pack(EV_KEY, 30, 1) | STREAM_CONSOLE, "the console's: marked");
-        assert_eq!(stream.try_pop().1, pack(EV_KEY, 30, 1), "withheld for a holder: plain");
-        while ring.len() > 0 {
-            let _ = ring.try_pop();
-        }
-        assert!(publish(pack(EV_KEY, 42, 1), true).kept());
-        assert_eq!(ring.try_pop().1, pack(EV_KEY, 42, 1), "the first ring's copy is plain");
-        assert_eq!(stream.try_pop().1, pack(EV_KEY, 42, 1) | STREAM_CONSOLE);
-
-        // The focus word: the input server's decision, read per event; the chord
-        // gives the keyboard back to the console without the server.
-        let focus = unsafe { &*((fbase + FOCUS_OFFSET) as *const AtomicU32) };
-        assert_eq!(focus.load(Ordering::Acquire), 0, "install zeroes the focus word: the console's");
-        assert!(console_holds());
-        focus.store(7, Ordering::Release);
-        assert!(!console_holds(), "generation 7 holds the focus");
-        attention();
-        assert_eq!(focus.load(Ordering::Acquire), 0);
-        assert!(console_holds(), "the chord hands the keyboard back to the console");
-
-        // **Discriminates** the split: the terminal server maps the event region
-        // read-write, and whatever it writes there (here: every byte after the
-        // stream's counter, and the whole region at the end of the test) does
-        // not move the decision, which only the focus page holds.
-        focus.store(7, Ordering::Release);
-        for i in STREAM_DROPS_OFFSET + 4..RING_BYTES {
-            mem.0[i] = 0;
-        }
-        assert!(!console_holds(), "the console cannot take the keyboard back through its region");
-
-        // **Discriminates** the stream's wake (the input server used to poll it
-        // on a timer): a push into a stream whose consumer announced a sleep
-        // calls the installed waker once, on the stream's head word; a push
-        // with nobody asleep calls nothing.
-        assert_eq!(stream.len(), 0);
-        let wakes = WAKES.load(Ordering::SeqCst);
-        observe(pack(EV_KEY, 30, 1), false);
-        assert_eq!(WAKES.load(Ordering::SeqCst), wakes, "nobody announced a sleep: no wake");
-        let _ = stream.try_pop();
-        let RingSleep::Wait { addr, .. } = stream.consumer_sleep() else { panic!("an empty stream lets its consumer sleep") };
-        assert_eq!(addr, base + STREAM_OFFSET + RING_HEAD);
-        observe(pack(EV_KEY, 30, 0), false);
-        assert_eq!(WAKES.load(Ordering::SeqCst), wakes + 1, "the push owes the sleeper a wake");
-        assert_eq!(WOKE_AT.load(Ordering::SeqCst) as usize, STREAM_OFFSET + RING_HEAD, "on the word it sleeps on");
-        assert!(publish(pack(EV_REL, 0, 1), true).kept());
-        assert_eq!(WAKES.load(Ordering::SeqCst), wakes + 1, "the flag was taken: the next push owes nothing");
-        // `publish` wakes it too.
-        while stream.len() > 0 {
-            let _ = stream.try_pop();
-        }
-        assert!(matches!(stream.consumer_sleep(), RingSleep::Wait { .. }));
-        assert!(publish(pack(EV_REL, 0, 2), true).kept());
-        assert_eq!(WAKES.load(Ordering::SeqCst), wakes + 2);
-        // The whole region rewritten by its other holder: still the holder's.
-        mem.0.fill(0);
-        assert!(!console_holds(), "no word of the event region is the focus");
-        focus.store(0, Ordering::Release);
-        assert!(console_holds());
-    }
-}
+mod input_events;
 
 // ── The `Spi` interface over the simulated bus (S4 HAL H3) ───────────────────
 //
 // `spi.rs` here, over its in-memory simulation (the controllers' half names MMIO and
 // is out of reach of the host). The I2C interface is served by the kernel's
 // `I2cServer` (syscall-tests `device_guards`), which calls `i2c.rs` directly.
-#[allow(dead_code, unused_imports)]
+#[allow(dead_code, unused_imports, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/bus/src/spi.rs"]
 mod spi;
 
@@ -6394,7 +4547,7 @@ mod window_tests {
 // `klog/wire.rs` is what the kernel pushes with and `logd` and the toolbox's
 // `log` read with: the real file, pulled in, so a reader cannot drift from the
 // writer. It names nothing but `core`.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/console/src/klog/wire.rs"]
 mod klog_wire;
 
@@ -6408,7 +4561,7 @@ mod klog;
 // of the parts written from the Linux drivers they follow
 // (`gpio_k1_tests.rs`, `pwm_k1_tests.rs`). Board validation is pending: each
 // test file lists what its model does not know.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/gpio/src/gpio_k1.rs"]
 mod gpio_k1;
 
@@ -6418,14 +4571,14 @@ mod gpio_k1_tests;
 // The JH7110 sys pin controller's GPIO interrupt registers and the kill
 // switch's debounce (front gpio-edge-irq), the real files, the first against
 // a model of the block.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/gpio/src/gpio_jh7110_irq.rs"]
 mod gpio_jh7110_irq;
 
 #[cfg(test)]
 mod gpio_jh7110_irq_tests;
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/gpio/src/debounce.rs"]
 mod debounce;
 
@@ -6438,7 +4591,7 @@ mod gpio_edge_path_tests;
 #[path = "../../../../crates/drivers/actuator/src/pwm_range.rs"]
 mod pwm_range;
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/actuator/src/pwm_k1.rs"]
 mod pwm_k1;
 
@@ -6449,19 +4602,19 @@ mod pwm_k1_tests;
 //
 // The simulated GPIO and PWM backends QEMU runs, the real files, with the
 // hold bookkeeping they share with the board backends (`stop_hold_tests.rs`).
-#[allow(dead_code, unused_imports)]
+#[allow(dead_code, unused_imports, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/gpio/src/gpio.rs"]
 mod gpio;
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/gpio/src/hold.rs"]
 mod hold;
 
-#[allow(dead_code, unused_imports)]
+#[allow(dead_code, unused_imports, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/actuator/src/pwm.rs"]
 mod pwm;
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/actuator/src/pwm_hold.rs"]
 mod pwm_hold;
 
@@ -6476,15 +4629,15 @@ mod gpio_count_tests;
 // The class registry (`instances.rs`), the GPIO class over it (`chips.rs`,
 // controller 0 the `gpio` backend above) and the soft expander, the real
 // files (`gpio_chips_tests.rs`).
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/base/src/instances.rs"]
 mod instances;
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/gpio/src/chips.rs"]
 mod chips;
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/gpio/src/expander.rs"]
 mod expander;
 
@@ -6495,7 +4648,7 @@ mod gpio_chips_tests;
 //
 // The class (`sensors.rs`: channels, instances, streams), the real file
 // (`sensor_class_tests.rs`).
-#[allow(dead_code, unused_imports)]
+#[allow(dead_code, unused_imports, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/base/src/sensors.rs"]
 mod sensors;
 

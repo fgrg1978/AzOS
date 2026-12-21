@@ -1,18 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The Command Response Buffer interface (TCG PC Client PTP, CRB) of PC firmware TPMs (Intel
-//! PTT, AMD fTPM) and QEMU's `tpm-crb`: locality registers 0x40 below the control area, and the
-//! control area the ACPI TPM2 table names, with the command and response buffers.
-//!
-//! A command follows Linux `tpm_crb`: locality, `cmdReady` (method 7), the command, `START`, a
-//! wait for `START` to fall bounded by the duration class (`CANCEL` when it does not), the
-//! response bounded by both buffers, `goIdle` (method 7), release.
-//!
-//! Start methods 2 and 8 want the device's ACPI `_DSM` after `START`, which needs an AML
-//! interpreter; the driver writes `START` as Linux does for `MSFT0101`, and a TPM still waiting
-//! for the `_DSM` times out and is not used. The table does not name the locality registers:
-//! [`head_for`] assumes them for method 7 when the control area is at offset 0x40 of its page
-//! (QEMU: 0xFED40040), and goes without them otherwise.
+//! Command Response Buffer (TCG PC Client PTP, CRB) for PC firmware TPMs (Intel PTT, AMD fTPM) and QEMU's `tpm-crb`. Locality registers sit 0x40 below the control area the ACPI TPM2 table names.
+//! A command follows Linux `tpm_crb`: locality, `cmdReady` (method 7), the command, `START`, a wait for `START` to fall bounded by the duration class (`CANCEL` when it does not), the response bounded by both buffers, `goIdle` (method 7), release.
+//! Start methods 2 and 8 want the device's ACPI `_DSM` after `START`, which needs an AML interpreter. The driver writes `START` as Linux does for `MSFT0101`, and a TPM still waiting for the `_DSM` times out and is not used. [`head_for`] assumes locality registers for method 7 when the control area is at offset 0x40 of its page (QEMU: 0xFED40040), and none otherwise.
 
 use azos_drvkit::Mmio;
 use crate::tis::{self, check_command, Clock, DeviceInfo, Duration, Timeouts, CMD_MAX, HEADER_BYTES, RESP_MAX};
@@ -88,9 +78,8 @@ impl Buffers {
     }
 }
 
-/// An all-ones area is no device; a buffer at 0, smaller than a header or wrapping is
-/// `Malformed`, as are buffers that overlap without being one, and one buffer with two sizes
-/// (the PTP requires them equal; Linux refuses that too).
+/// An all-ones area is no device. A buffer at 0, smaller than a header, or wrapping is `Malformed`, as is an overlap of two buffers or one buffer with two sizes.
+/// The PTP requires the sizes equal. Linux refuses that too.
 pub fn read_buffers<A: Mmio>(ctrl: &A) -> Result<Buffers, Error> {
     let cmd_size = ctrl.read32(CMD_SIZE);
     let rsp_size = ctrl.read32(RSP_SIZE);
@@ -111,10 +100,7 @@ pub fn read_buffers<A: Mmio>(ctrl: &A) -> Result<Buffers, Error> {
     if ok { Ok(b) } else { Err(Error::Malformed) }
 }
 
-/// The windows a CRB is driven through, each mapped by the caller: the
-/// control area (from `ControlAreaAddress`), the locality registers when the
-/// layout has them ([`head_for`]), and the command and response buffers
-/// [`read_buffers`] read (the same buffer twice when they are one).
+/// Windows the caller maps: the control area (`ControlAreaAddress`), locality registers when [`head_for`] finds them, and the command and response buffers from [`read_buffers`] (one buffer twice when they are the same).
 pub struct Windows<A> {
     pub ctrl: A,
     pub head: Option<A>,
@@ -131,7 +117,6 @@ pub struct Crb<A: Mmio, C: Clock> {
 }
 
 impl<A: Mmio, C: Clock> Crb<A, C> {
-    /// The CRB behind `win`, started as `start`, with the buffers [`read_buffers`] read.
     pub fn new(win: Windows<A>, clock: C, start: StartMethod, buf: Buffers) -> Self {
         Crb { win, clock, start, buf, timeouts: Timeouts::TPM2 }
     }
@@ -224,9 +209,7 @@ impl<A: Mmio, C: Clock> Crb<A, C> {
         }
         let r = self.exchange(cmd, rsp, dur);
         if self.start == StartMethod::Crb {
-            // As Linux's tpm_chip_stop: a goIdle that does not complete costs
-            // this command nothing (its response is read); the next cmdReady
-            // says so.
+            // As Linux's tpm_chip_stop: a goIdle that does not complete costs this command nothing (its response is read). The next cmdReady says so.
             let c = self.timeouts.c_us;
             self.wr(REQ, REQ_GO_IDLE);
             let _ = self.wait_clear(REQ, REQ_GO_IDLE, Wait::Idle, c);
@@ -262,8 +245,7 @@ impl<A: Mmio, C: Clock> Crb<A, C> {
         if self.rd(STS) & STS_ERROR != 0 {
             return Err(Error::Fatal);
         }
-        // The header, then the size it declares, bounded by the response
-        // buffer and the caller's before any byte past the header is read.
+        // The header, then the size it declares, bounded by the response buffer and the caller's before any byte past the header is read.
         let mut hdr = [0u8; HEADER_BYTES];
         for (i, b) in hdr.iter_mut().enumerate() {
             *b = self.win.rsp.read8(i);

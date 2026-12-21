@@ -6,9 +6,7 @@ use crate::format::*;
 use crate::region::Region;
 use core::sync::atomic::{fence, Ordering};
 
-/// Writes one region. Every method takes `&self`: the claims below make the
-/// calls safe to race, so the kernel can keep the writer in a static (and
-/// copy it: a copy writes the same words).
+/// Writes one region. Methods take `&self` and are safe to race, so a static or a copy writes the same words.
 #[derive(Clone, Copy)]
 pub struct Writer<'a> {
     w: &'a [core::sync::atomic::AtomicU64],
@@ -17,10 +15,7 @@ pub struct Writer<'a> {
 
 impl<'a> Writer<'a> {
     /// Format `region` as an empty tree (the root only) of `class`.
-    ///
-    /// Magic is stored last, so a reader that sees it sees the whole header,
-    /// and cleared first so a reformat is refused meanwhile. Nothing else
-    /// may touch the region while this runs.
+    /// Magic is stored last, so a reader that sees it sees the whole header, and cleared first so a reformat is refused. Nothing else may touch the region.
     pub fn init(region: Region<'a>, class: Class) -> Result<Writer<'a>, Error> {
         let w = region.w;
         let lay = Layout::for_words(w.len()).ok_or(Error::BadRegion)?;
@@ -38,11 +33,8 @@ impl<'a> Writer<'a> {
         Ok(wr)
     }
 
-    /// Empty the root and let `f` add nodes. The epoch is odd meanwhile:
-    /// an earlier reader gets [`Error::Restructured`], a new open retries.
-    /// Failure leaves the nodes added so far; values set before are gone
-    /// with their nodes. One rebuild at a time ([`Error::Contended`]); no
-    /// value setter may run on the old epoch.
+    /// Empty the root and let `f` add nodes. The epoch is odd meanwhile: an earlier reader gets [`Error::Restructured`], a new open retries.
+    /// Failure leaves the nodes added so far. Values set before are gone with their nodes. One rebuild at a time ([`Error::Contended`]). No value setter may run on the old epoch.
     pub fn rebuild(&self, f: impl FnOnce(&mut Builder<'_, 'a>) -> Result<(), Error>) -> Result<(), Error> {
         let e = self.w[H_EPOCH].load(Ordering::Relaxed);
         if e & 1 != 0
@@ -76,7 +68,6 @@ impl<'a> Writer<'a> {
         Region::from_atomics(self.w)
     }
 
-    /// Set a `u64` node.
     pub fn set_u64(&self, id: NodeId, v: u64) -> Result<(), Error> {
         let (kind, _, off) = self.meta(id)?;
         if kind != Kind::U64 {
@@ -85,7 +76,6 @@ impl<'a> Writer<'a> {
         self.with_seq(id, || self.put_u64(off, v))
     }
 
-    /// Set an `i64` node.
     pub fn set_i64(&self, id: NodeId, v: i64) -> Result<(), Error> {
         let (kind, _, off) = self.meta(id)?;
         if kind != Kind::I64 {
@@ -114,9 +104,7 @@ impl<'a> Writer<'a> {
         self.with_seq(id, || self.put_str(off, words, b))
     }
 
-    /// [`set_bytes`](Self::set_bytes) for bytes already in little-endian
-    /// words: the node holds `words` as its bytes (`8 * words.len()`, cut at
-    /// its capacity) and the rest of its words are zeroed.
+    /// [`set_bytes`](Self::set_bytes) for bytes already in little-endian words: `8 * words.len()` bytes, cut at capacity, and the rest zeroed.
     pub fn set_bytes_words(&self, id: NodeId, words: &[u64]) -> Result<(), Error> {
         let (kind, n, off) = self.meta(id)?;
         if kind != Kind::Bytes {
@@ -159,8 +147,7 @@ impl<'a> Writer<'a> {
         Ok((kind, ((k >> 16) & 0xffff) as usize, hi(k)))
     }
 
-    /// Claim the node's seq (even to odd), run `store`, release it (odd to
-    /// even). A claim that finds it odd waits [`SPIN_MAX`] reads.
+    /// Claim the seq (even to odd), run `store`, release it (odd to even). An odd seq waits [`SPIN_MAX`] reads.
     fn with_seq(&self, id: NodeId, store: impl FnOnce()) -> Result<(), Error> {
         let seq = &self.w[self.lay.node_word(id.0, N_SEQ)];
         for _ in 0..SPIN_MAX {
@@ -200,7 +187,7 @@ impl<'a> Writer<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "one parameter per node field")]
     fn write_node(&self, id: u32, kind: Kind, name: &str, words: usize, off: u32, parent: u32, depth: u32) {
         let base = self.lay.node_word(id, 0);
         self.w[base + N_SEQ].store(0, Ordering::Relaxed);
@@ -238,42 +225,41 @@ pub struct Builder<'w, 'a> {
 }
 
 impl Builder<'_, '_> {
-    /// A directory under `parent`.
     pub fn dir(&mut self, parent: NodeId, name: &str) -> Result<NodeId, Error> {
         self.add(parent, name, Kind::Dir, 0).map(|(id, _)| id)
     }
 
-    /// A `u64` under `parent`, starting at `init`.
     pub fn u64(&mut self, parent: NodeId, name: &str, init: u64) -> Result<NodeId, Error> {
         let (id, off) = self.add(parent, name, Kind::U64, 0)?;
         self.wr.put_u64(off, init);
         Ok(id)
     }
 
-    /// An `i64` under `parent`, starting at `init`.
     pub fn i64(&mut self, parent: NodeId, name: &str, init: i64) -> Result<NodeId, Error> {
         let (id, off) = self.add(parent, name, Kind::I64, 0)?;
         self.wr.put_u64(off, init as u64);
         Ok(id)
     }
 
-    /// A string of up to `cap` bytes under `parent`, starting at `init`.
+    /// A string under `parent`, starting at `init`, with `cap` rounded up to a whole word.
     pub fn string(&mut self, parent: NodeId, name: &str, cap: usize, init: &str) -> Result<NodeId, Error> {
         if cap == 0 || cap > STR_MAX {
             return Err(Error::BadSize);
         }
         let (id, off) = self.add(parent, name, Kind::Str, cap)?;
-        self.wr.put_str(off, 1 + cap.div_ceil(8), cut(init, cap).as_bytes());
+        let words = cap.div_ceil(8);
+        self.wr.put_str(off, 1 + words, cut(init, words * 8).as_bytes());
         Ok(id)
     }
 
-    /// Bytes, up to `cap` of them, under `parent`, starting at `init`.
+    /// Bytes under `parent`, starting at `init`, with `cap` rounded up to a whole word.
     pub fn bytes(&mut self, parent: NodeId, name: &str, cap: usize, init: &[u8]) -> Result<NodeId, Error> {
         if cap == 0 || cap > STR_MAX {
             return Err(Error::BadSize);
         }
         let (id, off) = self.add(parent, name, Kind::Bytes, cap)?;
-        self.wr.put_str(off, 1 + cap.div_ceil(8), &init[..init.len().min(cap)]);
+        let words = cap.div_ceil(8);
+        self.wr.put_str(off, 1 + words, &init[..init.len().min(words * 8)]);
         Ok(id)
     }
 
@@ -287,8 +273,7 @@ impl Builder<'_, '_> {
         Ok(id)
     }
 
-    /// A histogram with the counters `init` under `parent`, written with the
-    /// node: a rebuilt tree that is seen again holds these values, not zeros.
+    /// A histogram under `parent` with the counters `init`, written with the node so a reader of the rebuilt tree does not see zeros.
     pub fn hist_with(&mut self, parent: NodeId, name: &str, init: &[u64]) -> Result<NodeId, Error> {
         if init.is_empty() || init.len() > HIST_MAX {
             return Err(Error::BadSize);
@@ -315,7 +300,6 @@ impl Builder<'_, '_> {
         if depth > DEPTH_MAX {
             return Err(Error::TooDeep);
         }
-        // Siblings, to refuse a duplicate and to find the last one.
         let mut last = 0u32;
         let mut cur = lo(wr.w[pw + N_LINKS].load(Ordering::Relaxed));
         while cur != 0 {

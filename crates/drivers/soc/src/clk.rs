@@ -1,27 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The clock framework: a tree of clocks across providers, reference-counted
-//! gating (parents first on the way up, children first on the way down),
-//! rates, and the consumer lookup of `clocks` / `clock-names`.
-//!
-//! A provider ([`ClockOps`]) implements one clock controller: its clocks are
-//! numbered `0..count()`, each has at most one parent, either another clock
-//! of the same controller ([`Parent::Local`]) or one of the controller's own
-//! `clocks` inputs ([`Parent::Input`], named by `clock-names` and resolved to
-//! another provider's clock by [`ClockTree::link`]). The tree owns the counts:
-//! an enabled clock holds one reference on its parent, so a parent is gated
-//! only when its last enabled child and its last direct user are gone.
-//!
-//! A clock that was left running by the boot firmware has no reference here
-//! and is gated by the first release of a matching enable only; the
-//! framework does not guess which boot-enabled clocks are in use.
+//! An enabled clock holds one reference on its parent, so parents turn on first and off last.
+//! A clock left running by firmware has no reference. It is gated only when a matching enable is released.
 
 use crate::consumer::{self, Entry, Sel};
 use crate::effect::{self, issue, Class, Effect, EffectSink, Op};
 use crate::fdt::{Fdt, NodeId};
 use crate::{Error, Result};
 
-/// Controllers a tree holds.
 pub const MAX_PROVIDERS: usize = 6;
 /// Clocks per controller (JH7110 sys has fewer than 200).
 pub const MAX_CLOCKS: usize = 256;
@@ -30,7 +16,6 @@ pub const MAX_DEPTH: usize = 8;
 /// External inputs (`clocks` entries) per controller.
 pub const MAX_INPUTS: usize = 16;
 
-/// A clock of a registered controller.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Clk {
     pub prov: u8,
@@ -48,46 +33,31 @@ pub enum Parent {
     Input(u8),
 }
 
-/// One clock controller.
 pub trait ClockOps {
     /// Clock ids are `0..count()`.
     fn count(&self) -> u32;
-    /// Does the provider implement clock `id` (`id < count()`)? A controller
-    /// whose binding numbers more clocks than the provider models (the K1's
-    /// APMU holds the CPU clusters' and fifty peripheral clocks) answers
-    /// `false` for the rest: a consumer of one of those resolves to
-    /// [`Error::NoProvider`], which the bind step skips as "not modelled"
-    /// (the firmware left it as it is) instead of failing the device.
+    /// `false` when the binding names a clock this provider does not implement.
+    /// Bind treats the resulting [`Error::NoProvider`] as unmodelled: firmware left it, and the device still binds.
     fn modelled(&self, id: u32) -> bool {
         id < self.count()
     }
-    /// The `clock-names` of the controller's own inputs that
-    /// [`Parent::Input`] indexes. Empty for a controller with none.
+    /// Names [`Parent::Input`] indexes. Empty when the controller has none.
     fn input_names(&self) -> &'static [&'static str] {
         &[]
     }
-    /// Where `id` gets its input now (a mux reads its select field).
+    /// Where `id` gets its input right now. A mux reads its select field.
     fn parent(&mut self, id: u32) -> Result<Parent>;
-    /// Does `id` have a gate. A clock without one (a divider, a mux, a
-    /// fixed clock) is counted but never switched: `enable` and `disable`
-    /// are not called for it and it produces no effect record.
+    /// A clock with no gate is counted and never switched. It writes no effect record.
     fn gated(&self, id: u32) -> bool;
-    /// Open the gate of `id`.
     fn enable(&mut self, id: u32) -> Result<()>;
-    /// Close the gate of `id`.
     fn disable(&mut self, id: u32) -> Result<()>;
-    /// Is the gate of `id` open.
     fn is_enabled(&mut self, id: u32) -> Result<bool>;
-    /// The rate of `id` given its parent's (0 for a root that has no rate of
-    /// its own to report is a provider bug: a fixed clock reports its rate).
+    /// Rate of `id` given `parent_rate`. A root that reports 0 has no rate of its own. That is a provider bug.
     fn rate(&mut self, id: u32, parent_rate: u64) -> Result<u64>;
-    /// Set `id` to the closest rate it can make and return that rate.
+    /// Program `id` to the closest rate it can make, and return that rate.
     fn set_rate(&mut self, id: u32, rate: u64, parent_rate: u64) -> Result<u64>;
-    /// The rate [`ClockOps::set_rate`] would reach for `rate`, writing
-    /// nothing. A consumer that must know the real frequency before it moves
-    /// (the K1's rail has to carry the clock that results, not the one that
-    /// was asked for) uses it. A provider that cannot tell answers
-    /// `Unsupported`.
+    /// The rate [`ClockOps::set_rate`] would land on, from the registers as they are. Nothing is written.
+    /// [`Error::Unsupported`] when the provider cannot say.
     fn round_rate(&mut self, id: u32, rate: u64, parent_rate: u64) -> Result<u64> {
         let _ = (id, rate, parent_rate);
         Err(Error::Unsupported)
@@ -101,15 +71,12 @@ struct Slot<'p> {
     refs: [u16; MAX_CLOCKS],
 }
 
-/// The `clocks` entry of controller `node` that is its input `k`, called
-/// `name`: by `clock-names`, or by position when the node has no
-/// `clock-names` (a binding with one unnamed input, `starfive,jh7110-pll`).
+/// Input `k` of `node`, named `name`. Look up by `clock-names`, or by index when the node has no names (`starfive,jh7110-pll`).
 pub fn input_entry<'a>(fdt: &Fdt<'a>, node: NodeId, k: usize, name: &str) -> Result<Entry<'a>> {
     let sel = if fdt.has_prop(node, "clock-names") { Sel::Name(name) } else { Sel::Index(k) };
     consumer::lookup(fdt, node, "clocks", "clock-names", "#clock-cells", sel)
 }
 
-/// The clock tree: up to [`MAX_PROVIDERS`] controllers.
 pub struct ClockTree<'p> {
     slots: [Option<Slot<'p>>; MAX_PROVIDERS],
 }
@@ -125,8 +92,7 @@ impl<'p> ClockTree<'p> {
         ClockTree { slots: [const { None }; MAX_PROVIDERS] }
     }
 
-    /// Register the controller that is `node` of the device tree. Returns its
-    /// provider index. Call [`ClockTree::link`] once every controller is in.
+    /// Register `node`. Call [`ClockTree::link`] only after every controller is in.
     pub fn add(&mut self, node: NodeId, ops: &'p mut dyn ClockOps) -> Result<u8> {
         if ops.count() as usize > MAX_CLOCKS || ops.input_names().len() > MAX_INPUTS {
             return Err(Error::Full);
@@ -136,10 +102,7 @@ impl<'p> ClockTree<'p> {
         Ok(i as u8)
     }
 
-    /// Resolve every controller's named inputs (its `clocks` entries) to
-    /// clocks of the registered controllers. An input the tree does not name,
-    /// or whose provider is not registered, stays unresolved: a clock that
-    /// needs it answers `NoProvider` when it is used.
+    /// Resolve each controller's `clocks` inputs. An input this tree cannot name stays unresolved and returns `NoProvider` when something asks for it.
     pub fn link(&mut self, fdt: &Fdt<'_>) {
         for i in 0..MAX_PROVIDERS {
             let (node, names) = match &self.slots[i] {
@@ -170,8 +133,7 @@ impl<'p> ClockTree<'p> {
         self.from_entry(&consumer::lookup(fdt, consumer, "clocks", "clock-names", "#clock-cells", sel)?)
     }
 
-    /// The clock a resolved entry of any clock list (`clocks`,
-    /// `assigned-clocks`) names.
+    /// The clock a resolved `clocks` or `assigned-clocks` entry names.
     pub fn from_entry(&self, e: &Entry<'_>) -> Result<Clk> {
         let prov = self
             .slots
@@ -257,10 +219,7 @@ impl<'p> ClockTree<'p> {
         Ok(rate)
     }
 
-    /// Set `clk` to the closest rate its controller can make, return the rate
-    /// reached. A change of rate does not change the clock's children's
-    /// dividers: their rates follow, which the consumers see on the next
-    /// [`ClockTree::rate`].
+    /// Closest rate the controller can make. Child dividers are left alone, so their rates move on the next [`ClockTree::rate`].
     pub fn set_rate(&mut self, fx: &mut dyn EffectSink, clk: Clk, hz: u64) -> Result<u64> {
         let (chain, n) = self.chain(clk)?;
         let mut parent_rate = 0u64;
@@ -271,8 +230,7 @@ impl<'p> ClockTree<'p> {
         issue(fx, fx_of(clk, Op::SetRate, Class::Reversible, hz), || s.ops.set_rate(clk.id as u32, hz, parent_rate))
     }
 
-    /// The rate [`ClockTree::set_rate`] would reach for `hz`, computed from the
-    /// registers as they are now; nothing is written and nothing is recorded.
+    /// Rate [`ClockTree::set_rate`] would reach from the registers as they stand. Nothing is written or recorded.
     pub fn round_rate(&mut self, clk: Clk, hz: u64) -> Result<u64> {
         let (chain, n) = self.chain(clk)?;
         let mut parent_rate = 0u64;
@@ -282,13 +240,10 @@ impl<'p> ClockTree<'p> {
         self.slot(clk)?.ops.round_rate(clk.id as u32, hz, parent_rate)
     }
 
-    /// Take a reference on `clk`. The first one opens the gates up the chain,
-    /// root first; if one step fails (the hardware or a refused effect), the
-    /// gates already opened are closed again and nothing is counted.
+    /// The first reference opens gates from the root down. On failure the gates just opened are closed again, and no reference is counted.
     pub fn enable(&mut self, fx: &mut dyn EffectSink, clk: Clk) -> Result<()> {
         let (chain, n) = self.chain(clk)?;
-        // The clocks that go 0 -> 1: from `clk` up to (not including) the
-        // first ancestor that is already held.
+        // Clocks moving 0 -> 1, from `clk` up to but not including the first ancestor that already has a reference.
         let mut first_held = n;
         for (k, c) in chain[..n].iter().enumerate() {
             if self.refs(*c) > 0 {
@@ -316,23 +271,20 @@ impl<'p> ClockTree<'p> {
                 return Err(e);
             }
         }
-        // Counted only now, so a failure above left every count alone. Each
-        // clock that just opened is held once, by its enabled child (or, for
-        // `clk` itself, by the caller).
+        // References are stored only after the gates open, so a failure above left them alone.
+        // Each clock just opened is held once: by its enabled child, or by the caller when it is `clk`.
         for c in chain[..first_held].iter() {
             self.slot(*c)?.refs[c.id as usize] = 1;
         }
         if first_held < n {
-            // `clk` itself (index 0) was already held: one more direct user;
-            // otherwise the ancestor that was already held gains the child.
+            // `clk` was already held: one more direct user. Otherwise the held ancestor gains this child.
             let a = chain[first_held];
             self.slot(a)?.refs[a.id as usize] += 1;
         }
         Ok(())
     }
 
-    /// Drop a reference on `clk`. The last one closes its gate, and each
-    /// ancestor whose last holder this was.
+    /// The last reference closes the gate, then each ancestor this call was the last user of.
     pub fn disable(&mut self, fx: &mut dyn EffectSink, clk: Clk) -> Result<()> {
         let (chain, n) = self.chain(clk)?;
         for c in chain[..n].iter() {

@@ -58,9 +58,7 @@ fn close(map: &[Row], mut need: [bool; MAX_MODULES]) -> Option<[bool; MAX_MODULE
 /// May the server of `class`, whose admitted devices want `leaves`, make
 /// `name` executable: it is one of those leaves or something one of them
 /// needs.
-// The canary feature is the host suite's (`tests/host/syscall-tests`) and the
-// kernel's gate canary; no crate that ships declares it.
-#[allow(unexpected_cfgs)]
+#[allow(unexpected_cfgs, reason = "the canary feature is the host suite's and the gate canary's")]
 pub fn justified(map: &[Row], class: &str, leaves: &[&str], name: &str) -> bool {
     // Host and gate canary, never in a real build: a module the map lists is
     // admitted whatever the devices say.
@@ -81,9 +79,7 @@ pub fn justified(map: &[Row], class: &str, leaves: &[&str], name: &str) -> bool 
 /// `None` when the list does not fit `out`, or the map is longer than
 /// [`MAX_MODULES`]: the list is refused whole, never cut. Dependencies come
 /// first, so a cut list would load a base and drop the leaf it is for.
-// The canary feature is the host suite's (`tests/host/syscall-tests`); no crate
-// that ships declares it.
-#[allow(unexpected_cfgs)]
+#[allow(unexpected_cfgs, reason = "the canary feature is the host suite's and the gate canary's")]
 pub fn load_order<'m>(map: &'m [Row], class: &str, leaves: Option<&[&str]>, out: &mut [&'m str]) -> Option<usize> {
     let need = match leaves {
         Some(l) => closure(map, class, l),
@@ -149,8 +145,7 @@ impl<const N: usize> Pins<N> {
     /// verified a leaf, only what that leaf needs: a server serves one
     /// device. A leaf pins the task; a module that is only a dependency does
     /// not. With no free slot a new leaf is refused.
-    // The canary feature is the host suite's; no crate that ships declares it.
-    #[allow(unexpected_cfgs)]
+    #[allow(unexpected_cfgs, reason = "the canary feature is the host suite's and the gate canary's")]
     pub fn permit(&mut self, tid: u32, map: &[Row], class: &str, leaves: &[&str], name: &str) -> Result<(), PinRefusal> {
         if !justified(map, class, leaves, name) {
             return Err(PinRefusal::Unjustified);

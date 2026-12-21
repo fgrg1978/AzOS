@@ -14,10 +14,11 @@ pub const MAX_COMPONENTS: usize = 24;
 pub const NAME_MAX: usize = 16;
 /// Longest image directory kept (`/pkg/APPS` is 9).
 pub const DIR_MAX: usize = 16;
-/// Most arguments a row may carry: a Linux class server's module list, Kconfig
-/// `LX_MODULES_PER_SERVER` entries of at most `MODULE_ARG_MAX` bytes, space
-/// separated.
-pub const ARGS_MAX: usize = azos_limits::LX_MODULES_PER_SERVER * (azos_abi::syscall_nr::MODULE_ARG_MAX + 1);
+/// Most modules one class server is handed (Kconfig `LX_MODULES_PER_SERVER`).
+pub const MODULES_MAX: usize = azos_limits::LX_MODULES_PER_SERVER;
+/// Most arguments a row may carry: a class server's module list, `MODULES_MAX`
+/// entries of at most `MODULE_ARG_MAX` bytes, space separated.
+pub const ARGS_MAX: usize = MODULES_MAX * (azos_abi::syscall_nr::MODULE_ARG_MAX + 1);
 /// Largest `burst` an [`Intensity`] may name.
 pub const BURST_MAX: usize = 16;
 
@@ -55,7 +56,7 @@ pub enum Strategy {
     RestForOne,
 }
 
-/// The restart limit, in nanoseconds.
+/// The restart limit. Durations are nanoseconds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Intensity {
     /// Restarts allowed within `interval`, 1..=[`BURST_MAX`] (clamped).
@@ -138,13 +139,13 @@ pub struct Event<'a> {
 
 /// What the tree needs from its surroundings.
 pub trait Host {
-    /// Start the image named `image`, found in `dir` (empty: `/fat`)
-    /// (`SYS_SPAWN_EX`); its TID, or a negative errno. The row of the image
-    /// grants everything the child holds: the manager passes no handle.
+    /// Start `image` from `dir` (empty: `/fat`) with `SYS_SPAWN_EX`. Its TID,
+    /// or a negative errno. The row of the image grants everything the child
+    /// holds, so the manager passes no handle.
     ///
     /// `args` are the arguments the row carries, space separated, after the
-    /// image's own name (empty: none): for a Linux driver server, the modules
-    /// the kernel works out it loads.
+    /// image's own name (empty: none). For a Linux driver server, they are
+    /// the modules the kernel decided it loads.
     fn spawn(&mut self, dir: &[u8], image: &[u8], args: &[u8]) -> Result<u32, i32>;
     /// Ask the task `tid` to stop (`SYS_STOP`, forced).
     fn stop(&mut self, tid: u32);
@@ -152,9 +153,9 @@ pub trait Host {
     fn now_ns(&mut self) -> u64;
     /// Write one record.
     fn record(&mut self, e: &Event<'_>);
-    /// The failure contract of the interface served on `endpoint`: the
-    /// strongest `#[on_failure(..)]` among its ops, `None` when it declares
-    /// none or the endpoint is not one with an interface.
+    /// Failure contract of the interface served on `endpoint`: the strongest
+    /// `#[on_failure(..)]` among its ops. `None` when it declares none, or
+    /// the endpoint is not one with an interface.
     fn contract(&mut self, endpoint: &[u8]) -> Option<OnFailure>;
 }
 
@@ -183,10 +184,9 @@ struct Comp {
     /// When each restart still inside the interval was granted, oldest first.
     window: [u64; BURST_MAX],
     window_n: u8,
-    /// The earliest the next start may happen.
     not_before: u64,
-    /// The failure that put it in `Wanted`, for the `Restart` record; and
-    /// whether the next start is a restart.
+    /// The failure that put it in `Wanted`, for the `Restart` record.
+    /// `restarting` is set when the next start is a restart.
     last_code: i32,
     restarting: bool,
 }
@@ -221,9 +221,9 @@ impl Comp {
     }
 }
 
-/// Which failure handling is more demanding: the one order, for merging the
-/// contracts of the endpoints one component serves and of the ops of one
-/// interface (`contracts::strongest`).
+/// Which failure handling is more demanding. One order, so the contracts of
+/// the endpoints a component serves, and of the ops of one interface, can be
+/// merged (`contracts::strongest`).
 pub fn severity(f: OnFailure) -> u8 {
     match f {
         OnFailure::Degrade => 1,
@@ -281,8 +281,8 @@ pub struct Tree {
 }
 
 impl Tree {
-    /// An empty tree with the restart limit `intensity` (const: the manager
-    /// keeps its tree in a static, not on a small stack).
+    /// An empty tree with the restart limit `intensity`. Const, because the
+    /// manager keeps its tree in a static, off a small stack.
     pub const fn new(intensity: Intensity) -> Tree {
         let burst = if intensity.burst < 1 {
             1
@@ -300,19 +300,19 @@ impl Tree {
         }
     }
 
-    /// Fill the tree from the kernel's plan (`whole`: every component fit
-    /// it): `rows` it can start, `unstartable` the rows it will not. Rows that
-    /// are not components, unstartable, or past [`MAX_COMPONENTS`] are recorded
-    /// and skipped; components on a dependency cycle or needing what a skipped
-    /// row serves are recorded and [`State::Blocked`]. Call once, on a tree
-    /// from [`Self::new`].
+    /// Fill the tree from the kernel's plan. `whole` means every component fit.
+    /// `rows` are the ones it can start, `unstartable` the ones it will not.
+    /// A row that is not a component, an unstartable row, or a row past
+    /// [`MAX_COMPONENTS`] is recorded and skipped. A component on a dependency
+    /// cycle, or one that needs what a skipped row serves, is recorded and
+    /// [`State::Blocked`]. Call once, on a tree from [`Self::new`].
     pub fn load_with(&mut self, rows: &[Row<'_>], unstartable: &[Row<'_>], whole: bool, host: &mut impl Host) {
         if !whole {
             host.record(&Event {
                 kind: EventKind::ViewRejected, name: b"(plan cut: rows missing)", tid: 0, code: 0, attempt: 0,
             });
         }
-        // Components, with their contracts; `kept[i]` the row of component i.
+        // Components, with their contracts. `kept[i]` is the row of component i.
         let mut kept = [0usize; MAX_COMPONENTS];
         for r in unstartable {
             let shown = &r.image[..r.image.len().min(NAME_MAX)];
@@ -348,9 +348,9 @@ impl Tree {
             self.comps[self.n] = c;
             self.n += 1;
         }
-        // Dependencies: a component waits for the listed servers of what it
-        // needs. A need nobody serves is a kernel-hosted endpoint; one only a
-        // skipped row serves can never be met.
+        // A component waits for the servers of what it needs. A need nobody
+        // serves is a kernel-hosted endpoint. A need only a skipped row serves
+        // can never be met.
         let serves = |r: &Row<'_>, need: &[u8]| split_list(r.serves).any(|s| s == need);
         let skipped = |k: usize| !kept[..self.n].contains(&k);
         let mut unmet = 0u32;
@@ -369,8 +369,8 @@ impl Tree {
                 }
             }
         }
-        // Stable topological order: the first component, in view order,
-        // whose dependencies are all placed.
+        // Stable topological order: the first component, in view order, whose
+        // dependencies are all placed.
         let mut placed = 0u32;
         loop {
             let next = (0..self.n).find(|&j| placed & (1 << j) == 0 && self.comps[j].deps & !placed == 0);
@@ -415,7 +415,7 @@ impl Tree {
         self.reconcile(host);
     }
 
-    /// A call reached the lazy component `name`: start it at the next
+    /// A call reached the lazy component `name`. Start it at the next
     /// [`Self::tick`]. `false` unless it is a dormant lazy component.
     pub fn wake(&mut self, name: &[u8], host: &mut impl Host) -> bool {
         let now = host.now_ns();
@@ -492,12 +492,12 @@ impl Tree {
     /// A child of the manager ended with `code`. `false` when no component
     /// has that task.
     ///
-    /// **Nothing is started here.** Call it for every child that has ended,
-    /// then [`Self::tick`] once: a session's tasks end together (the shell
-    /// hangs up and the terminal server ends with it), and a component started
-    /// between their two reaps would be started behind a server that is
-    /// already gone, only to be stopped, or to fail on its own and spend the
-    /// restart budget of a crash that was not its own.
+    /// Starts nothing. Call it for every child that has ended, then
+    /// [`Self::tick`] once. A session's tasks end together (the shell hangs
+    /// up and the terminal server ends with it). A component started between
+    /// those two reaps would come up behind a server that is already gone,
+    /// then be stopped, or fail on its own and spend restart budget on a
+    /// crash that was not its own.
     pub fn on_exit(&mut self, tid: u32, code: i32, host: &mut impl Host) -> bool {
         if tid == 0 {
             return false;
@@ -508,7 +508,8 @@ impl Tree {
         c.tid = 0;
         c.dead = tid;
         match c.state {
-            // Stopped for a sibling's restart: comes back, no charge.
+            // Stopped for a sibling's restart. It comes back, and this end
+            // is not charged.
             State::Stopping => {
                 c.state = State::Wanted;
                 c.not_before = now;
@@ -521,7 +522,7 @@ impl Tree {
                     let name = &name[..c.name_len as usize];
                     host.record(&Event { kind: EventKind::Dormant, name, tid, code, attempt: c.window_n });
                 } else if c.restart == Restart::No || (clean && c.restart == Restart::OnFailure) {
-                    // A lazy row that will not run again must not read as up to its dependents.
+                    // A lazy row that will not run again must not look up to its dependents.
                     let down = c.lazy;
                     c.state = if down { State::Down } else { State::Exited };
                     let name = c.name;
@@ -540,8 +541,8 @@ impl Tree {
         true
     }
 
-    /// Decide what the end of component `i` means. `clean`: a clean exit of
-    /// an `always` component, which no failure contract applies to.
+    /// What the end of component `i` means. `clean` is a clean exit of an
+    /// `always` component, so no failure contract applies.
     fn fail(&mut self, i: usize, code: i32, clean: bool, host: &mut impl Host) {
         let now = host.now_ns();
         let name = self.comps[i].name;
@@ -562,7 +563,7 @@ impl Tree {
         }
         let Intensity { burst, interval_ns, cooldown_ns } = self.intensity;
         let c = &mut self.comps[i];
-        // Drop the restarts that left the window.
+        // Drop the restarts that have left the window.
         let mut kept = 0;
         for k in 0..c.window_n as usize {
             if now.wrapping_sub(c.window[k]) < interval_ns {
@@ -577,7 +578,7 @@ impl Tree {
             self.block_dependents(i, host);
             return;
         }
-        // Immediate when none came before in the window, else paced.
+        // First one in the window runs now. Any later one waits out the cooldown.
         c.not_before = if kept == 0 { now } else { now.max(c.window[kept - 1].saturating_add(cooldown_ns)) };
         c.window[kept] = now;
         c.window_n += 1;
@@ -589,7 +590,7 @@ impl Tree {
         }
     }
 
-    /// `rest_for_one`: stop the running dependents of `i`; they start again
+    /// `rest_for_one`: stop the running dependents of `i`. They start again
     /// behind it.
     fn stop_dependents(&mut self, i: usize, host: &mut impl Host) {
         let set = self.dependents_of(i);
@@ -610,7 +611,7 @@ impl Tree {
         }
     }
 
-    /// `i` is down for good: its dependents can never run.
+    /// `i` is down for good, so its dependents can never run.
     fn block_dependents(&mut self, i: usize, host: &mut impl Host) {
         let set = self.dependents_of(i);
         for j in 0..self.n {
@@ -635,7 +636,7 @@ impl Tree {
     }
 }
 
-/// What the host tests look at; the manager itself never needs it.
+/// What the host tests look at. The manager itself never needs it.
 #[cfg(test)]
 impl Tree {
     /// [`Self::load_with`] a plan whose every row the kernel can start.

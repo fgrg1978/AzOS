@@ -1,31 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `beep [MS]`: play a short tone, through the audio server when the row holds
-//! its endpoint (`endpoint.audio`, Kconfig AUDIOD), else straight on the
-//! kernel's sound device (`sound.0`).
-//!
-//! The server and the kernel serve the same `Sound` interface, so the flow is
-//! one: only the endpoint differs, and with it who gets the objects. Through
-//! the server a task tells its stream from another's by the badge of the
-//! capability it calls through, so it derives a copy of its endpoint capability
-//! badged with its process id (two `beep`s at once are two streams the server
-//! mixes); `open` then lends the three objects to the server (`Lent`: a copy
-//! of each capability, so this task keeps its own and the mappings it made;
-//! a move would take the mapping with it), which maps them.
-//!
-//! The flow `beep.rs` has the arithmetic of. A playback stream is three
-//! memory objects this task makes and lends the server (or the kernel) with `Sound::open`:
-//! the `ready` queue (this task posts periods), the `done` queue (the kernel
-//! returns them) and the arena, a `Contig` object the device reads its
-//! samples from. Three of the system's memory-object slots while the tool
-//! runs, and no more: nothing is made per period. The samples never cross a
-//! call; the only calls are `info`, `open`, `start`, `drain`, `status` and
-//! `close`, and the sleep on `done`'s doorbell, which is bounded.
-//!
-//! A tone of `n` periods is posted `PERIODS` at a time; each one that comes back
-//! on `done` is filled with the next piece and posted again; after the last is
-//! posted the stream is drained and the tool waits for the end marker. The tone
-//! has played when the periods that came back, not cancelled, are all `n`.
+//! Prefer the audio server. Fall back to `sound.0`.
+//! The ready queue, the done queue, and the contiguous arena are lent once and reused for every period.
 
 use crate::beep::{self, Plan, Tone};
 use crate::{fail, put, Role};
@@ -38,20 +14,17 @@ use azos_libsys as sys;
 use azos_libsys::{RingSleep, RingStep, SpscSlots};
 use sys::dev::{Ep, Lent, SoundCall, SoundClient};
 
-/// Longest the tool waits for the stream to give a period back, ns: the device
-/// plays a period in 21 ms, so a wait this long is a device that stopped.
+/// A period is about 21 ms. Past this, treat the device as stalled.
 const STALL_NS: u64 = 2_000_000_000;
-/// One sleep on the `done` doorbell, ns; a wake normally ends it first.
+/// Cap on one sleep on the `done` doorbell. A wake usually ends it sooner.
 const SLEEP_NS: u64 = 50_000_000;
 
-/// A queue or the arena: the capability and where this task maps it.
 struct Region {
     cap: u32,
     va: usize,
 }
 
-/// A memory object of `pages` pages, read-write, mapped here. `kind` is the
-/// creation word's kind field (`SHM_KIND_ANON` or `SHM_KIND_CONTIG`).
+/// `kind` is `SHM_KIND_ANON` or `SHM_KIND_CONTIG`, packed into the creation word.
 fn make(pages: usize, kind: u64) -> Option<Region> {
     let word = sys::SHM_RW | kind << SHM_CREATE_KIND_SHIFT;
     let cap = sys::shm_create_typed(pages as u64, word);
@@ -66,7 +39,6 @@ fn make(pages: usize, kind: u64) -> Option<Region> {
     Some(Region { cap: cap as u32, va: va as usize })
 }
 
-/// Everything the stream needs, so one place gives it back.
 struct Stream {
     snd: SoundClient<Ep>,
     ready: SpscSlots<SLOT_WORDS>,
@@ -77,8 +49,7 @@ struct Stream {
 }
 
 impl Stream {
-    /// Fill period `index` with the next `frames` frames of the tone and post it.
-    /// `false` when the ring cannot take it (it was sized for all of them).
+    /// Post a period this task owns. The ready ring has a slot per period; a full ring returns false.
     fn post(&self, tone: &mut Tone, index: u32, frames: u32) -> bool {
         // SAFETY: `arena` is the base of a mapping of `periods * period_bytes`
         // bytes this task owns, `index` is below `periods` (it came from the
@@ -90,8 +61,7 @@ impl Stream {
         !matches!(self.ready.try_push(&slot), RingStep::Blocked)
     }
 
-    /// The oldest period the kernel returned, or `None`: sleep on `done`'s
-    /// doorbell for at most [`SLEEP_NS`] first.
+    /// A queued completion, or `None` after one wait on `done`. The caller watches for a stall.
     fn next(&self) -> Option<Period> {
         let mut w = [0u64; SLOT_WORDS];
         match self.done.try_pop(&mut w) {
@@ -112,15 +82,8 @@ impl Stream {
     }
 }
 
-/// The audio server's endpoint, if this row holds it: the one endpoint
-/// capability in this task's table that has the shape of the row's grant
-/// ([`beep::audio_endpoint_of`]: `WRITE` lent, unbadged, never expiring).
-///
-/// Ring 3 has no lookup of a pool endpoint by name (the name server is a
-/// service this row does not hold), so the shape of the grant is what names
-/// it, not its pool index, which moves with the topology's row order. The
-/// scan covers the pool and asks each capability what it is (`cap_info`); two
-/// of that shape are ambiguous and name nothing, rather than a guess.
+/// Match the grant shape. Pool indices move with topology order, and there is no name lookup.
+/// Two matches yield `None`: guessing a server would be the wrong call.
 fn audio_endpoint() -> Option<u32> {
     beep::audio_endpoint_of((0..azos_limits::IPC_ENDPOINTS as u32).filter_map(|i| {
         let h = sys::cap_lookup(sys::ty::ENDPOINT.raw(), i);
@@ -132,10 +95,7 @@ fn audio_endpoint() -> Option<u32> {
     }))
 }
 
-/// Where `beep` plays: a call-only copy of the audio server's endpoint with a
-/// badge of its own ([`beep::stream_badge`]), else the kernel's `sound.0`.
-///
-/// The client and the handle it calls through, which `run` closes after play.
+/// Badged audio endpoint, or else `sound.0`. `run` closes the handle this returns.
 fn connect() -> Result<(SoundClient<Ep>, u32), &'static [u8]> {
     if let Some(ep) = audio_endpoint() {
         let badge = beep::stream_badge(sys::vdso_now_ns());
@@ -168,15 +128,11 @@ pub fn run() -> i32 {
         }
     };
     let code = play(client, ms);
-    // The tool is done with its call right whatever became of the tone: it
-    // lets go of the handle (`SYS_CAP_CLOSE` deletes an endpoint slot) instead
-    // of leaving it to the task's exit, the badged copy it derived on the audio
-    // server's endpoint and the `sound.0` handle alike.
+    // Close on the failure path too, so the endpoint slot is free before the task exits.
     let _ = sys::close_typed(handle);
     code
 }
 
-/// The tone of `ms` milliseconds through `client`; the exit code.
 fn play(client: SoundClient<Ep>, ms: u32) -> i32 {
     let info = match sys::dev::value(client.info()) {
         Ok(i) => i,
@@ -203,8 +159,7 @@ fn play(client: SoundClient<Ep>, ms: u32) -> i32 {
     };
     let plan = Plan::new(info.rate_hz, geo.period_frames, ms);
 
-    // The three objects. A queue is one page; the kernel sizes its end from
-    // the region, and so does `queue_slots`.
+    // Each side sizes its queue from the region.
     let arena_pages = (geo.arena_bytes as usize).div_ceil(sys::PAGE_SIZE);
     let (Some(ready), Some(done), Some(arena)) =
         (make(1, SHM_KIND_ANON), make(1, SHM_KIND_ANON), make(arena_pages, SHM_KIND_CONTIG))
@@ -227,7 +182,7 @@ fn play(client: SoundClient<Ep>, ms: u32) -> i32 {
     s.ready.init();
     s.done.init();
 
-    // Lent, not moved: this task goes on writing the arena and both queues.
+    // Lent, so this task keeps writing the arena and both queues.
     let opened = sys::dev::value(s.snd.open(
         params,
         Lent::dup(ready.cap, snd::QUEUE_RIGHTS),
@@ -252,7 +207,7 @@ fn play(client: SoundClient<Ep>, ms: u32) -> i32 {
     let mut tone = Tone::new(&plan, beep::FREQ_HZ);
     let mut posted = 0u32;
     let mut ok = true;
-    // Prime the stream, then start it.
+    // Prime the stream before starting it.
     while posted < wanted.min(geo.periods) {
         ok &= s.post(&mut tone, posted, plan.frames_of(posted));
         posted += 1;
@@ -291,7 +246,7 @@ fn play(client: SoundClient<Ep>, ms: u32) -> i32 {
             frames += u64::from(p.frames);
         }
         if posted < wanted {
-            // The period is ours again: the next piece of the tone goes in it.
+            // The kernel returned this period. The next slice of the tone goes in it.
             if !s.post(&mut tone, p.index, plan.frames_of(posted)) {
                 fail(b"beep", b"the ready queue is full");
                 code = 1;

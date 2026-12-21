@@ -10,7 +10,7 @@ calls, on every ISA and every feature set at once, and it outlives the reason
 it was added for.
 
 Rule. Under `kernel/` and `crates/core/`, an `allow` attribute whose list
-names `dead_code` or `unused` needs a `// reason: <why>` comment on its own
+names `dead_code` or `unused` needs a `reason = "<why>"` argument or a `// reason: <why>` comment on its own
 line or in the comment/attribute block right above it: the written case that
 a real user exists where the compiler cannot see it (a symbol named only in
 an asm string, a source file shared by `#[path]` with another crate).
@@ -34,6 +34,7 @@ MARK = "reason:"
 # `#[allow(...)]` / `#![allow(...)]`, the list possibly over several lines.
 ALLOW = re.compile(r"#!?\[\s*allow\s*\(([^)]*)\)\s*\]", re.S)
 NAMES = ("dead_code", "unused")
+REASON_ARG = re.compile(r'\breason\s*=\s*"')
 
 
 def findings_in(text):
@@ -43,6 +44,8 @@ def findings_in(text):
     for m in ALLOW.finditer(text):
         names = [n.strip() for n in m.group(1).split(",")]
         if not any(n in NAMES for n in names):
+            continue
+        if REASON_ARG.search(m.group(1)):
             continue
         start = text.rfind("\n", 0, m.start()) + 1
         if "//" in text[start:m.start()]:
@@ -97,6 +100,8 @@ def self_test():
         ("// some comment\n#[allow(dead_code)] // no why\nfn a() {}\n", 1, "a comment without the mark counts"),
         ("// reason: named in global_asm!\n#[allow(dead_code)]\nfn a() {}\n", 0, "a reason above is refused"),
         ("#[allow(dead_code)] // reason: x\nfn a() {}\n", 0, "a trailing reason is refused"),
+        ("#[allow(dead_code, reason = \"x\")]\nfn a() {}\n", 0, "a reason argument is refused"),
+        ("#[allow(dead_code, reason = \"x (y)\")]\nfn a() {}\n", 0, "a reason argument with parentheses is refused"),
         ("/// doc\n// reason: x\n#[inline]\n#[allow(dead_code)]\nfn a() {}\n", 0, "a reason above another attribute is refused"),
         ("#[cfg_attr(not(feature = \"x\"), allow(dead_code))]\nfn a() {}\n", 0, "a cfg_attr allow is counted"),
         ("#[allow(unused_mut)]\nfn a() {}\n", 0, "allow(unused_mut) is counted"),

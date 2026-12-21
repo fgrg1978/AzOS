@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Filesystem subsystem microbenchmarks (the VFS over tmpfs at `/tmp`).
-//!
-//! RAM-backed, no disk I/O — clean signal under TCG.
-//! FAT32 benches require disk.img setup and are deferred.
+//! VFS microbenchmarks over tmpfs at `/tmp`. RAM-backed, so there is no disk I/O.
 
 use crate::{BenchResult, report, best_of};
 use azos_wcet::read_cycles;
@@ -19,8 +16,8 @@ fn write_file(t: &mut ScratchFds, data: &[u8]) {
     }
 }
 
-/// Open, write 64 bytes and close a `/tmp` file in a loop.  Hits the
-/// create-or-truncate path; second+ iteration is an update.
+/// Open, write 64 bytes and close a `/tmp` file. Create-or-truncate path.
+/// After the first pass each iteration is an update.
 pub fn bench_tmpfs_write_64B(iters: u64) -> BenchResult {
     let data = [0x42u8; 64];
     let mut t = ScratchFds::new();
@@ -35,8 +32,6 @@ pub fn bench_tmpfs_write_64B(iters: u64) -> BenchResult {
     BenchResult::from_total(start, end, iters)
 }
 
-/// Open, read 64 bytes and close a `/tmp` file.  Pre-write outside the timed
-/// loop.
 pub fn bench_tmpfs_read_64B(iters: u64) -> BenchResult {
     let mut t = ScratchFds::new();
     write_file(&mut t, &[0x99u8; 64]);
@@ -56,7 +51,7 @@ pub fn bench_tmpfs_read_64B(iters: u64) -> BenchResult {
     BenchResult::from_total(start, end, iters)
 }
 
-/// `vfs_stat` on an existing file — lookup-only fast path.
+/// `vfs_stat` on an existing file, the lookup-only path.
 pub fn bench_tmpfs_size(iters: u64) -> BenchResult {
     write_file(&mut ScratchFds::new(), &[0u8; 8]);
 

@@ -38,6 +38,7 @@ pub mod swap;
 pub mod pager;
 pub mod aspace;
 pub mod memobj;
+pub mod contain;
 /// Keeps a frame a kernel copy is using from being freed under it.
 pub mod uaccess;
 pub mod image_frames;
@@ -52,6 +53,7 @@ pub mod kasan;
 pub mod kheap_leaks;
 pub mod slab;
 pub mod cache;
+pub mod boot_cache;
 #[cfg(feature = "kheap-census")]
 pub mod kheap_census;
 pub mod vdso;

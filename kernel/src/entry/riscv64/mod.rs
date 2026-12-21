@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! RISC-V entry — the top-level trap handlers `trap_entry.S` calls, over the
-//! existing `arch_riscv64::trap::TrapFrame` (its `Frame` decode is in `trap.rs`).
+//! existing `arch_riscv64::trap::TrapFrame` (its `Frame` decode is in that crate's `trap.rs`).
 //!
 //! The trap-entry asm (x0..x31 + CSRs saved onto the kernel stack) is
 //! `asm/trap_entry.S`; this module is the Rust it calls.
@@ -16,7 +16,7 @@ pub(crate) mod resume;
 pub(crate) mod smp;
 pub(crate) mod trap;
 
-use crate::trap::{Frame, TrapClass};
+use azos_arch_api::{Frame, TrapClass};
 // Kernel only depends on the `azos_arch` facade, which
 // re-exports the active ISA crate. On riscv64 the facade resolves
 // to arch-riscv64's `trap` + `cpu` modules.
@@ -60,6 +60,10 @@ pub extern "C" fn riscv64_trap_handler(frame: &mut TrapFrame) -> usize {
             azos_arch::lat_hook::trap_enter(lat_sstatus, core::panic::Location::caller());
             // SYSFLOOR: a U-mode `ecall` goes straight to its own path; every
             // other exception (and an S-mode `ecall`) through the full decode.
+            #[cfg(feature = "ktest")]
+            if ext::sum_entry::probe(frame) {
+                return 0;
+            }
             let satp = if frame.scause as usize == TRAP_ECALL_FROM_U {
                 crate::handle_ecall(frame)
             } else {

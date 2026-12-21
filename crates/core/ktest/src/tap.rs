@@ -1,29 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The runner of ring 3: the registered tests in name order, reported as TAP.
-//!
-//! ```text
-//! TAP version 14
-//! 1..3
-//! # running alloc_grows
-//! ok 1 - alloc_grows
-//! # running threads_join
-//! not ok 2 - threads_join # joined 3 of 4
-//! ok 3 - time_is_monotonic
-//! # 3 tests, 1 failed
-//! ```
-//!
-//! The `# running` line comes first so that a test which ends the process
-//! (a panic is an abort) still names itself in the log. Generic over the
-//! output and over how a test is run, so the host suite drives it with a
-//! string and a closure; `azos_libsys::utest::run` gives it the console.
+//! TAP for the ring-3 [`EARLY`] tests, in name order.
+//! `# running` is printed first so a test that aborts still names itself.
 
 use core::fmt::Write;
 
 use crate::{count, duplicate, nth, KTest, EARLY};
 
-/// A line, built on the stack and handed to the output in one piece. One byte
-/// is kept back for the newline.
+/// One stack line, emitted whole. The last byte is reserved for the newline.
 struct Line {
     b: [u8; 192],
     n: usize,
@@ -53,9 +37,7 @@ fn emit(out: &mut dyn FnMut(&str), args: core::fmt::Arguments<'_>) {
     }
 }
 
-/// Run every [`EARLY`] test of `tests` in name order, `exec` being how one is
-/// run, and report TAP to `out`. Returns how many failed (a duplicate name
-/// bails out with 1 before anything runs).
+/// Run every [`EARLY`] test in name order. Returns how many failed. A duplicate name returns 1 before any test runs.
 pub fn run(tests: &'static [KTest], out: &mut dyn FnMut(&str), mut exec: impl FnMut(&'static KTest) -> Result<(), &'static str>) -> usize {
     emit(out, format_args!("TAP version 14"));
     if let Some(name) = duplicate(tests) {

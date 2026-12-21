@@ -1,36 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Replay of the kernel's decision log on the host.
-//!
-//! The log is a sequence of full-form records ([`ProvenanceRecord::to_bytes`],
-//! [`PROVENANCE_SIZE`] bytes each, the form the decision journal and the
-//! package installer's journal use). [`replay`] recomputes a record's decision
-//! from the numbers it carries with the functions the kernel site calls
-//! (`azos_decision::rederive`, `rt_core`) and says which of four things is
-//! true of it:
-//!
-//! * [`Outcome::Match`]: every input of the decision is in the record and the
-//!   recomputed verdict is the recorded one;
-//! * [`Outcome::Consistent`]: an invariant the decision must satisfy holds,
-//!   but the record lacks inputs for a full replay (the missing ones are
-//!   named);
-//! * [`Outcome::Mismatch`]: the record contradicts the rule;
-//! * [`Outcome::NotDerivable`]: the decision reads inputs the record does not
-//!   hold, and the first of them is named.
-//!
-//! A stored slack ([`ProvenanceRecord::slack`]) is held to the slack
-//! recomputed from the same numbers.
+//! Recompute each full-form record from its numbers with the kernel's functions (`azos_decision::rederive`, `rt_core`).
+//! Match means every input is in the record and the verdict agrees. Consistent means an invariant holds but full-replay inputs are missing, and those are named. Mismatch means the record contradicts the rule. NotDerivable names the first input the record does not hold. A stored slack is held to the slack recomputed from the same numbers.
+#![forbid(unsafe_code)]
+#![deny(clippy::allow_attributes_without_reason)]
 
 use azos_decision::rederive as rd;
 use azos_decision::slack::unit;
 use azos_decision::{ProvError, ProvenanceRecord, Rule, Slack, Verdict, PRESENT_SLACK, PROVENANCE_SIZE, RULES};
 
-// The scheduler's arithmetic, the file `sched-policy-tests` pulls in too.
-#[allow(dead_code)]
+// The kernel's scheduler arithmetic, so replay calls the same functions.
+#[allow(dead_code, reason = "Replay uses a subset of the shared scheduler routines")]
 #[path = "../../../../crates/core/sched-core/src/rt_core.rs"]
 pub mod rt_core;
 
-/// What replaying one record found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Match,
@@ -39,7 +22,6 @@ pub enum Outcome {
     NotDerivable(&'static str),
 }
 
-/// One record's replay.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Replay {
     pub seq: u64,
@@ -56,7 +38,6 @@ impl Replay {
     }
 }
 
-/// Totals over a log.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
     pub records: usize,
@@ -86,8 +67,7 @@ pub struct FormatError {
     pub why: ProvError,
 }
 
-/// The records of a log: whole [`PROVENANCE_SIZE`]-byte records of the
-/// current format version; anything else is refused, never skipped.
+/// Whole [`PROVENANCE_SIZE`]-byte records of the current format version. Anything else is refused, never skipped.
 pub fn parse(bytes: &[u8]) -> Result<Vec<ProvenanceRecord>, FormatError> {
     let mut out = Vec::with_capacity(bytes.len() / PROVENANCE_SIZE);
     let mut chunks = bytes.chunks(PROVENANCE_SIZE);
@@ -97,7 +77,6 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<ProvenanceRecord>, FormatError> {
     Ok(out)
 }
 
-/// Replay every record of `bytes`.
 pub fn replay_log(bytes: &[u8]) -> Result<Vec<Replay>, FormatError> {
     Ok(parse(bytes)?.iter().map(replay).collect())
 }
@@ -110,8 +89,6 @@ fn refuses(v: u8) -> bool {
     v == Verdict::Refuse as u8 || v == Verdict::Deny as u8
 }
 
-/// The pure comparison against the record's verdict: `Match` when `refused` (the
-/// recomputed outcome) agrees with it.
 fn decided(p: &ProvenanceRecord, refused: bool, what: impl FnOnce() -> String) -> Outcome {
     if cfg!(feature = "canary-trust-verdict") {
         return Outcome::Match;
@@ -134,7 +111,6 @@ fn missing(what: &'static str) -> Outcome {
     }
 }
 
-/// Replay one record.
 pub fn replay(p: &ProvenanceRecord) -> Replay {
     let (outcome, slack) = derive(p);
     let outcome = match outcome {
@@ -144,8 +120,7 @@ pub fn replay(p: &ProvenanceRecord) -> Replay {
     Replay { seq: p.seq, rule: p.rule, verdict: p.verdict, outcome, slack }
 }
 
-/// A stored slack (`PRESENT_SLACK`) must be the recomputed one; a record that
-/// stores none is not held to one (the build did not record it).
+/// A stored slack (`PRESENT_SLACK`) must be the recomputed one; a record that stores none is not held to one (the build did not record it).
 fn hold_slack(p: &ProvenanceRecord, recomputed: Option<Slack>, o: Outcome) -> Outcome {
     if p.present & PRESENT_SLACK == 0 {
         if p.slack != 0 || p.slack_unit != 0 {
@@ -192,10 +167,12 @@ fn derive(p: &ProvenanceRecord) -> (Outcome, Option<Slack>) {
     if is(Rule::DeadlineExpired) {
         let (deadline, now) = (n[0], n[1]);
         let refused = rd::expired(deadline, now);
-        let o = if refuses(p.verdict) || !refused {
-            decided(p, refused, || format!("deadline {deadline} ns against now {now} ns is {}", if refused { "expired" } else { "not expired" }))
-        } else {
+        let o = if !refuses(p.verdict) {
             Outcome::Mismatch("this rule only refuses".into())
+        } else if !refused {
+            Outcome::Mismatch(format!("deadline {deadline} ns against now {now} ns is not expired"))
+        } else {
+            decided(p, true, || format!("deadline {deadline} ns against now {now} ns is expired"))
         };
         return (o, refused.then(|| Slack::new(unit::NS, rd::expired_by_ns(deadline, now))));
     }
@@ -293,6 +270,7 @@ fn deadline_admission(p: &ProvenanceRecord) -> (Outcome, Option<Slack>) {
         5 => missing("the levels booked on each hart and the dispatch order"),
         6 => missing("the build configuration SCHED_CLASS_DL"),
         8 => missing("the CPU mask and the cores' classes"),
+        9 => missing("the declared tasks and reservations of each hart"),
         7 => Outcome::Mismatch("an envelope refusal writes its record at the gate, never here".into()),
         c => Outcome::Mismatch(format!("reason code {c} is not a refusal's")),
     };

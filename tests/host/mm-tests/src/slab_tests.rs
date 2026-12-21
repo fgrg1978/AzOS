@@ -73,6 +73,7 @@ unsafe impl Backing for HostBacking {
     fn irq_restore(&self, _t: usize) {}
     fn was_on(&self, t: usize) -> bool { t != 0 }
     fn cpu(&self) -> usize { CPU.with(|x| x.get()) }
+    fn entropy(&self) -> u64 { self.allocs.load(SeqCst) as u64 }
 }
 
 const CLASSES: &[usize] = &[16, 32, 48, 64, 96, 128, 192, 256, 512, 1024, 2048];

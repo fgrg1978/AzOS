@@ -2,26 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #![no_std]
 #![forbid(unsafe_code)]
-//! Virtual camera driver — Phase 14.
-//!
-//! Provides a simulated 8×4 grayscale sensor with three pre-defined patterns
-//! that map directly into the Phase-12/14 MLP input space.
-//!
-//! | Pattern        | dist_front | dist_right | MLP class    |
-//! |----------------|------------|------------|--------------|
-//! | CLEAR (0)      |   0.800    |   0.302    | go_forward   |
-//! | RIGHT_WALL (1) |   0.600    |   0.102    | turn_right   |
-//! | OBSTACLE (2)   |   0.102    |   0.502    | stop         |
-//!
-//! Feature extraction computes the arithmetic mean of two 8-pixel regions:
-//! - **dist_front**: rows 1-2, cols 2-5 (center region, 8 pixels)
-//! - **dist_right**: cols 6-7, all rows   (right  region, 8 pixels)
-//!
-//! With `--features rvv` each mean is computed via `dot_f32_rvv` (RVV 1.0
-//! SIMD dot product with uniform weights [0.125; 8]); otherwise falls back
-//! to `dot_f32_scalar`.
-
-// ── Sensor geometry ───────────────────────────────────────────────────────────
+//! Simulated 8×4 grayscale sensor. CLEAR means 0.800 front and 0.302 right
+//! (go_forward), RIGHT_WALL means 0.600 and 0.102 (turn_right), and OBSTACLE
+//! means 0.102 and 0.502 (stop).
 
 /// Frame width in pixels.
 pub const CAM_W: usize = 8;
@@ -29,8 +12,6 @@ pub const CAM_W: usize = 8;
 pub const CAM_H: usize = 4;
 /// Total pixels per frame (CAM_W × CAM_H).
 pub const CAM_PIXELS: usize = CAM_W * CAM_H;
-
-// ── Pattern IDs ───────────────────────────────────────────────────────────────
 
 /// Clear path ahead → predicts go_forward.
 pub const PATTERN_CLEAR: u8 = 0;
@@ -41,51 +22,33 @@ pub const PATTERN_OBSTACLE: u8 = 2;
 /// Number of synthetic patterns.
 pub const PATTERN_COUNT: u8 = 3;
 
-// ── Pixel data for each pattern ───────────────────────────────────────────────
-//
-// Frame layout (8 wide × 4 tall, row-major):
-//
-//   col:   0    1    2    3    4    5    6    7
-//  row 0 [  .    .    .    .    .    .    R    R ]
-//  row 1 [  .    .    F    F    F    F    R    R ]
-//  row 2 [  .    .    F    F    F    F    R    R ]
-//  row 3 [  .    .    .    .    .    .    R    R ]
-//
-//  F = dist_front region (center, 8 px)
-//  R = dist_right region (right,  8 px)
-//  . = background (128, neutral gray)
-//
-// Pixel index = row * 8 + col:
-//   Center pixels: 10,11,12,13,18,19,20,21
-//   Right  pixels:  6, 7,14,15,22,23,30,31
-//
-// Pattern → center px → dist_front     right px → dist_right
-//   CLEAR      204     →  204/255≈0.800    77    →  77/255≈0.302  → go_forward
-//   RIGHT_WALL 153     →  153/255≈0.600    26    →  26/255≈0.102  → turn_right
-//   OBSTACLE    26     →   26/255≈0.102   128    → 128/255≈0.502  → stop
+// Row-major, 8 wide by 4 tall. F is front (rows 1-2, cols 2-5); R is right (cols 6-7).
+//   col:  0  1  2  3  4  5  6  7
+//  row 0 [ .  .  .  .  .  .  R  R ]
+//  row 1 [ .  .  F  F  F  F  R  R ]
+//  row 2 [ .  .  F  F  F  F  R  R ]
+//  row 3 [ .  .  .  .  .  .  R  R ]
 
 static PIXELS_CLEAR: [u8; CAM_PIXELS] = [
-    128, 128, 128, 128, 128, 128,  77,  77,   // row 0
-    128, 128, 204, 204, 204, 204,  77,  77,   // row 1 — center F = 204
-    128, 128, 204, 204, 204, 204,  77,  77,   // row 2 — center F = 204
-    128, 128, 128, 128, 128, 128,  77,  77,   // row 3
+    128, 128, 128, 128, 128, 128,  77,  77,
+    128, 128, 204, 204, 204, 204,  77,  77,
+    128, 128, 204, 204, 204, 204,  77,  77,
+    128, 128, 128, 128, 128, 128,  77,  77,
 ];
 
 static PIXELS_RIGHT_WALL: [u8; CAM_PIXELS] = [
-    128, 128, 128, 128, 128, 128,  26,  26,   // row 0
-    128, 128, 153, 153, 153, 153,  26,  26,   // row 1 — center F = 153
-    128, 128, 153, 153, 153, 153,  26,  26,   // row 2 — center F = 153
-    128, 128, 128, 128, 128, 128,  26,  26,   // row 3
+    128, 128, 128, 128, 128, 128,  26,  26,
+    128, 128, 153, 153, 153, 153,  26,  26,
+    128, 128, 153, 153, 153, 153,  26,  26,
+    128, 128, 128, 128, 128, 128,  26,  26,
 ];
 
 static PIXELS_OBSTACLE: [u8; CAM_PIXELS] = [
-    128, 128, 128, 128, 128, 128, 128, 128,   // row 0
-    128, 128,  26,  26,  26,  26, 128, 128,   // row 1 — center F = 26
-    128, 128,  26,  26,  26,  26, 128, 128,   // row 2 — center F = 26
-    128, 128, 128, 128, 128, 128, 128, 128,   // row 3
+    128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128,  26,  26,  26,  26, 128, 128,
+    128, 128,  26,  26,  26,  26, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128,
 ];
-
-// ── Public types ──────────────────────────────────────────────────────────────
 
 /// A single 8×4 grayscale frame (row-major, u8 per pixel).
 #[derive(Clone, Copy)]
@@ -102,12 +65,7 @@ pub struct CamFeatures {
     pub dist_right: f32,
 }
 
-// ── Public API ────────────────────────────────────────────────────────────────
-
-/// Capture a frame from the virtual sensor.
-///
-/// Returns a [`Frame`] populated with the pre-defined pixel pattern for
-/// `pattern`.  Values outside `0..PATTERN_COUNT` default to `PATTERN_CLEAR`.
+/// Return the frame for `pattern`. A value outside `0..PATTERN_COUNT` is `PATTERN_CLEAR`.
 pub fn cam_capture(pattern: u8) -> Frame {
     let src = match pattern {
         PATTERN_RIGHT_WALL => &PIXELS_RIGHT_WALL,
@@ -119,17 +77,11 @@ pub fn cam_capture(pattern: u8) -> Frame {
     f
 }
 
-/// Extract features from a frame using dot product with uniform weights.
-///
-/// Pixels are first normalised from u8 (0..255) to f32 (0.0..1.0), then
-/// the mean of each 8-pixel region is computed as a dot product with
-/// UNIFORM_8 = [0.125; 8].  With `--features rvv`, uses `dot_f32_rvv`.
+/// Mean of each region after dividing each pixel by 255. The architecture's
+/// [dot product](azos_arch::Vector::dot_f32) applies uniform weights.
 pub fn cam_extract_features(frame: &Frame) -> CamFeatures {
-    // Uniform weights: 1/8 for each pixel → result = arithmetic mean.
     const UNIFORM_8: [f32; 8] = [0.125; 8];
 
-    // Center region: rows 1-2, cols 2-5
-    // Pixel indices: row1=[10,11,12,13], row2=[18,19,20,21]
     let center: [f32; 8] = [
         frame.pixels[10] as f32 / 255.0,
         frame.pixels[11] as f32 / 255.0,
@@ -141,8 +93,6 @@ pub fn cam_extract_features(frame: &Frame) -> CamFeatures {
         frame.pixels[21] as f32 / 255.0,
     ];
 
-    // Right region: cols 6-7, all rows
-    // Pixel indices: row0=[6,7], row1=[14,15], row2=[22,23], row3=[30,31]
     let right: [f32; 8] = [
         frame.pixels[6]  as f32 / 255.0,
         frame.pixels[7]  as f32 / 255.0,
@@ -160,22 +110,17 @@ pub fn cam_extract_features(frame: &Frame) -> CamFeatures {
     CamFeatures { dist_front, dist_right }
 }
 
-/// Print camera driver info (used by the shell `cam info` command).
+/// Print the resolution, the patterns, both regions, and the feature extractor in this build.
 pub fn cam_info() {
     azos_records::kprintln!("[CAM] ========================================");
     azos_records::kprintln!("[CAM]  Phase 14: Virtual Camera Driver");
     azos_records::kprintln!("[CAM]  Resolution: {}x{} pixels (grayscale u8)", CAM_W, CAM_H);
-    azos_records::kprintln!("[CAM]  Patterns: CLEAR(0), RIGHT_WALL(1), OBSTACLE(2)");
+    azos_records::kprintln!("[CAM]  Patterns: CLEAR({}), RIGHT_WALL({}), OBSTACLE({})", PATTERN_CLEAR, PATTERN_RIGHT_WALL, PATTERN_OBSTACLE);
     azos_records::kprintln!("[CAM]  dist_front region: rows 1-2, cols 2-5  (8 px)");
     azos_records::kprintln!("[CAM]  dist_right region: cols 6-7, all rows  (8 px)");
-    #[cfg(feature = "rvv")]
-    azos_records::kprintln!("[CAM]  Feature extractor: RVV 1.0 dot_f32_rvv");
-    #[cfg(not(feature = "rvv"))]
-    azos_records::kprintln!("[CAM]  Feature extractor: scalar dot_f32_scalar");
+    azos_records::kprintln!("[CAM]  Feature extractor: region mean via Vector::dot_f32");
     azos_records::kprintln!("[CAM] ========================================");
 }
-
-// ── Internal helpers ──────────────────────────────────────────────────────────
 
 #[inline(always)]
 fn dot(a: &[f32], b: &[f32]) -> f32 {

@@ -1,24 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The robot's sensor producers: IMU, odometry, the slow sensors and the AHRS
-//! fusion. Driver tasks of the robot extension, created at the task phase
-//! (`BootHook::Tasks`) with the priorities and placement declared here; they
-//! publish into the sensor class's streams and the channels the effect loops
-//! and the safety layer read, and choose nothing.
+//! IMU, odometry, the slow sensors, and AHRS fusion. Created at `BootHook::Tasks`, with the priorities and placement below.
+//! They publish into the streams and channels the effect loops and the safety layer read. They choose nothing.
 
 use azos_records::kprintln;
 use azos_percpu::place::Place;
 
-/// IMU: inside the hard real-time band, with the control loops; L0 needs its
-/// samples fresh.
+/// Hard real-time band, with the control loops. L0 needs fresh samples.
 pub const IMU_PRIORITY: u32 = azos_sched::HARD_RT_PRIORITY;
-/// Odometry and the AHRS fusion.
+/// Shared by odometry and the AHRS fusion.
 pub const SENSING_PRIORITY: u32 = 14;
 
-/// The IMU reader and the AHRS fusion's CPU (Kconfig `TASK_SENSING_PLACE`).
+/// CPU for the IMU reader and the AHRS fusion (Kconfig `TASK_SENSING_PLACE`).
 const SENSING: Place = Place::of_kconfig(azos_limits::TASK_SENSING_PLACE);
 
-/// The task phase: create the producers.
 pub fn create(_: azos_ext_api::EnableLine) {
     let hart = azos_percpu::place::pin_avoiding(SENSING, azos_sync::qsbr::rt_cpus());
     let imu = azos_sched::task_create_affinity("imu", imu_task, 0, IMU_PRIORITY, hart);
@@ -31,16 +26,8 @@ pub fn create(_: azos_ext_api::EnableLine) {
     kprintln!("[SCHED] Created sensor-ahrs task (IMU+baro+GPS→AHRS→channels) [hart {}]", hart);
 }
 
-/// IMU sensor task — reads the IMU at Kconfig `SENSOR_IMU_HZ` and publishes
-/// into the IMU's streams (the sample, and the die temperature).
-/// RT priority: IMU data must be fresh for safety layer L0.
-///
-/// Kconfig `IMU_SAMPLE_QUEUED` (default): an RT task only
-/// enqueues. Each tick collects the burst read queued earlier (if it has
-/// finished) and queues the next one; the bus's service step puts it on the
-/// wire. A read that fails or is not finished yet publishes nothing, so the
-/// stream's newest sample ages and L0's staleness check sees it.
-/// `IMU_SAMPLE_POLLED`: the synchronous read in this task, as before.
+/// `IMU_SAMPLE_QUEUED`: each tick collects a finished burst and queues the next. The bus puts it on the wire. A failed or unfinished read publishes nothing, so the sample ages and L0 sees the gap.
+/// `IMU_SAMPLE_POLLED`: this task reads on the spot.
 fn imu_task(_: usize) {
     kprintln!("[IMU-TASK] Started ({} Hz, RT priority, {})", azos_limits::SENSOR_IMU_HZ,
               if azos_limits::IMU_SAMPLE_QUEUED { "queued reads" } else { "polled reads" });
@@ -51,8 +38,7 @@ fn imu_task(_: usize) {
         if azos_limits::IMU_SAMPLE_QUEUED {
             imu_queued_tick(&mut pending, &mut tx);
         } else if let Some((d, acq)) = azos_imu::imu_read_scaled_stamped() {
-            // Stamped by the driver at the read: the stream's sample ages
-            // from its acquisition, not from this publication.
+            // Driver stamp at the read. The sample ages from acquisition, not from this publish.
             tx.publish(&d, acq);
         }
         let dl = azos_time::now() + imu_interval;
@@ -60,7 +46,6 @@ fn imu_task(_: usize) {
     }
 }
 
-/// The `imu` task's two producers: the sample and the die temperature.
 struct ImuStreams {
     imu: azos_drv_base::sensors::Producer<'static>,
     temp: azos_drv_base::sensors::Producer<'static>,
@@ -85,9 +70,7 @@ impl ImuStreams {
     }
 }
 
-/// One tick of the queued IMU path: collect the read in flight if it has
-/// finished, then queue the next one (and collect it at once if the bus
-/// finished it at submit: the QEMU simulation). Never waits.
+/// Collect the read in flight if it has finished, then queue the next. If submit already finished it (QEMU), collect immediately. Never waits.
 fn imu_queued_tick(pending: &mut Option<u32>, tx: &mut ImuStreams) {
     let mut collect = |t: u32, pending: &mut Option<u32>| {
         if let Some(r) = azos_imu::imu_take(t) {
@@ -108,7 +91,6 @@ fn imu_queued_tick(pending: &mut Option<u32>, tx: &mut ImuStreams) {
     }
 }
 
-/// Odometry + encoder task at Kconfig `SENSOR_ODOM_HZ`.
 fn odom_task(_: usize) {
     use azos_robot_sensors as board;
     kprintln!("[ODOM-TASK] Started ({} Hz)", azos_limits::SENSOR_ODOM_HZ);
@@ -127,8 +109,6 @@ fn odom_task(_: usize) {
     }
 }
 
-/// Slow sensor task: rangefinder + battery + digital lines at Kconfig
-/// `SENSOR_SLOW_HZ`.
 fn sensor_slow_task(_: usize) {
     use azos_robot_sensors as board;
     use azos_time::{now, vdso_ns};
@@ -144,11 +124,8 @@ fn sensor_slow_task(_: usize) {
         if let Some(s) = board::range_sample(front, right, vdso_ns(now())) {
             range_tx.publish(s);
         }
-        // No converter, or one that did not answer: nothing is published, and
-        // the bus reads 0, "no reading" (at once if none ever was, once the last
-        // sample is stale if one was). A made-up voltage below the safety
-        // layer's thresholds read as a flat pack and held the e-stop on every
-        // tick from boot under QEMU, which has no ADS1115.
+        // No converter, or one that did not answer: nothing is published, and the bus reads 0, "no reading" (immediately if there never was one, or once the last sample goes stale).
+        // A made-up voltage under the safety thresholds looked like a flat pack and held the e-stop on every tick from boot. QEMU has no ADS1115.
         let mv = if azos_drv_sensor::ads1115::ads1115_is_initialized() {
             azos_drv_sensor::ads1115::ads1115_read_battery_mv(0, 2)
         } else {
@@ -168,19 +145,6 @@ fn sensor_slow_task(_: usize) {
     }
 }
 
-/// Phase I1: sensor + AHRS fusion task.
-///
-/// Reads IMU and barometer at ~100 Hz, publishes raw readings to CH_IMU /
-/// CH_BARO, runs complementary filter, and publishes estimated attitude to
-/// CH_ATTITUDE.
-///
-/// the 100 Hz used to be claimed by "1 yield per iteration at 100 Hz
-/// scheduler", which was false — `task_yield()` returns immediately when the
-/// caller is the highest-priority runnable task, so this loop spun at
-/// whatever rate the host emulated and, at priority 14, monopolised hart 1
-/// against everything best-effort. It now sleeps to its design rate on the
-/// same Timer idiom as `imu_task`; the fusion math already computes `dt_us`
-/// from real CLINT time, so the rate change touches sampling cadence only.
 fn sensor_ahrs_task(_: usize) {
     use azos_ahrs::{AhrsState, CH_IMU, CH_BARO, CH_ATTITUDE};
     use azos_gps::CH_GPS;
@@ -188,8 +152,7 @@ fn sensor_ahrs_task(_: usize) {
 
     kprintln!("[AHRS] Phase I1+I2+I3+M: sensor fusion task (AHRS + GPS yaw + proximity)");
 
-    // This task is each channel's one publisher. It is created once and never
-    // restarted at its entry, so the handles live in locals.
+    // Each channel's one publisher. Created once, and this task is not restarted at its entry, so the handles live in locals.
     let mut imu_tx = CH_IMU.publisher().expect("CH_IMU: second publisher");
     let mut baro_tx = CH_BARO.publisher().expect("CH_BARO: second publisher");
     let mut att_tx = CH_ATTITUDE.publisher().expect("CH_ATTITUDE: second publisher");
@@ -198,14 +161,11 @@ fn sensor_ahrs_task(_: usize) {
 
     let mut gps_stream = azos_robot_sensors::GPS_SENSOR.producer().expect("GPS stream: second producer");
 
-    // Fusion period: the IMU's rate (Kconfig `SENSOR_IMU_HZ`).
     let ahrs_interval: u64 = azos_time::freq() / azos_limits::SENSOR_IMU_HZ as u64;
-    // The GPS is polled once per `SENSOR_SLOW_HZ` period.
     let gps_every = (azos_limits::SENSOR_IMU_HZ / azos_limits::SENSOR_SLOW_HZ).max(1) as u32;
 
     let mut ahrs = AhrsState::new();
 
-    // Set reference pressure from first baro reading.
     if let Some(baro) = azos_baro::baro_read() {
         ahrs.set_ref_pressure(baro.pressure_pa);
         kprintln!("[AHRS] Reference pressure: {} Pa", baro.pressure_pa);
@@ -218,39 +178,32 @@ fn sensor_ahrs_task(_: usize) {
     loop {
         let now = azos_time::now();
 
-        // Compute dt in microseconds.
         let dt_ticks = now.wrapping_sub(last_time);
         let dt_us = (dt_ticks * 1_000_000 / azos_time::freq()) as u32;
         last_time = now;
 
-        // Skip if dt is unreasonable (first iteration or timer wrap).
+        // First iteration, or the timer wrapped.
         if dt_us == 0 || dt_us > 1_000_000 {
             let dl = azos_time::now() + ahrs_interval;
             azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
             continue;
         }
 
-        // Read IMU (~100 Hz).
-        // The channels carry each value's ACQUISITION stamp (taken in its
-        // driver), so `Channel::age` is the sample's age. The attitude is as
-        // old as the IMU sample it integrates.
+        // Acquisition stamp from the driver, so `Channel::age` is the sample's age. Attitude is as old as the IMU sample it integrates.
         if let Some((imu, imu_acq)) = azos_imu::imu_read_scaled_stamped() {
             imu_tx.publish(imu, imu_acq);
 
-            // Read barometer. A failed read feeds the fusion no pressure: the
-            // altitude holds and `CH_BARO` ages (no invented 101 325 Pa).
+            // A failed read feeds the fusion no pressure. Altitude holds and `CH_BARO` ages. No invented 101 325 Pa.
             let baro_pa = azos_baro::baro_read_stamped().map(|(baro, baro_acq)| {
                 baro_tx.publish(baro, baro_acq);
                 baro.pressure_pa
             });
 
-            // Run AHRS fusion.
             let att = ahrs.update(&imu, baro_pa, dt_us);
             att_tx.publish(att, imu_acq);
         }
 
-        // Poll GPS at `SENSOR_SLOW_HZ`.
-        // Phase I3: GPS course-over-ground corrects AHRS yaw drift when moving.
+        // Course-over-ground takes yaw drift out of AHRS while the vehicle is moving.
         gps_counter += 1;
         if gps_counter >= gps_every {
             gps_counter = 0;
@@ -258,10 +211,7 @@ fn sensor_ahrs_task(_: usize) {
                 let pos = fix.pos;
                 ahrs.update_gps(&pos);
                 gps_tx.publish(pos, fix.acq);
-                // The GPS stream, aged from the receiver's sentence (the
-                // fix's acquisition stamp): a silent receiver's last fix
-                // goes stale in the geofence instead of being re-stamped at
-                // every poll.
+                // Aged from the receiver's sentence (the fix's acquisition stamp). A silent receiver's last fix goes stale in the geofence, instead of being stamped again on every poll.
                 use azos_robot_sensors::GPS_SENSOR;
                 let flags = if fix.synthetic { azos_abi::sensor_sample::SENSOR_SAMPLE_FLAG_SYNTHETIC as u32 } else { 0 };
                 gps_stream.publish(GPS_SENSOR.pack(
@@ -272,7 +222,7 @@ fn sensor_ahrs_task(_: usize) {
             }
         }
 
-        // Poll proximity sensors at ~20 Hz (every 5 iterations).
+        // About 20 Hz: every fifth tick.
         prox_counter += 1;
         if prox_counter >= 5 {
             prox_counter = 0;
@@ -280,13 +230,13 @@ fn sensor_ahrs_task(_: usize) {
             let us_n = rangefinder::us_count();
             let tof_n = rangefinder::tof_count();
             let mut prox = ProximityData::new();
-            // US sensors: front(0), right(1), rear(2), left(3).
+            // Ultrasonic: front 0, right 1, rear 2, left 3.
             for i in 0..us_n.min(4) {
                 if let Some(d) = rangefinder::us_read_mm(i) {
                     prox.distances_mm[i as usize] = d as u16;
                 }
             }
-            // ToF sensors: down(4) index→0, forward(5) index→1.
+            // Time-of-flight: down is slot 4 (index 0), forward is slot 5 (index 1).
             for i in 0..tof_n.min(2) {
                 if let Some(d) = rangefinder::tof_read_mm(i) {
                     prox.distances_mm[4 + i as usize] = d;
@@ -296,8 +246,6 @@ fn sensor_ahrs_task(_: usize) {
             prox_tx.publish(prox, now);
         }
 
-        // Sleep to the next 100 Hz fusion tick (GPS divides this to ~10 Hz,
-        // proximity to ~20 Hz via the counters above).
         let dl = azos_time::now() + ahrs_interval;
         azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
     }

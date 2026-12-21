@@ -96,10 +96,10 @@ Source: `crates/core/topology/src/builder.rs` (the `*_CAPS` constants and the `p
 | `WHY.ELF` | `userspace/services/why` | by the shell | nothing | `endpoint.decisions`, `endpoint.rpc-decisions` | W both, R `entropy`, R `/fat` (its own directory: the crash dumps on the volume), R+M `MemObj inspect.public` (Kconfig `INSPECT`, not under `CONSOLE_LOCKDOWN`) |
 | `PKGD.ELF` | `userspace/services/pkgd` | every hardware class but embedded | `endpoint.packages` (`Packages`) | `ota`, a pinned HTTPS source (a TCP socket, by its seccomp profile) | R `endpoint.packages`, RW `/fat/PKG`, R `ota`, R `entropy`, R `/fat` (its own directory: the signed topology it judges a package against; `/fat/PKG` beneath it is its write tree) |
 | `PKG.ELF` | `userspace/services/pkg` | by the shell | nothing | `endpoint.packages` | W `endpoint.packages`, `ROOT_RO` (it opens the package file the user names) |
-| `RPCSRV.ELF` | `userspace/services/rpcsrv` | with Kconfig `RPC_PEER_NODE` set | `endpoint.rpc-*` proxies | the real endpoints it exports | R `endpoint.rpc-decisions`, W+transfer `endpoint.decisions` (export-only: the kernel's sticky badge), R `entropy`, R `linkkey` (`node_key` only), R+M `MemObj inspect.rpc` |
+| `RPCSRV.ELF` | `userspace/services/rpcsrv` | with Kconfig `RPC_PEER_NODE` set | `endpoint.rpc-*` proxies | the real endpoints it exports | R `endpoint.rpc-decisions`, W+transfer `endpoint.decisions` (export-only: the kernel's sticky badge), R `entropy`, R `linkkey` (`node_dh` only), R+M `MemObj inspect.rpc` |
 | `RPCQUIC.ELF` | `userspace/services/rpcquic` | with Kconfig `RPC_QUIC` | nothing | UDP to `rpcsrv`, QUIC to the peer | R `entropy` |
-| `ZENOHD.ELF` | `userspace/services/zenohd` | Kconfig `ZENOH_GW` | Zenoh queryables | `endpoint.decisions` | W+transfer `endpoint.decisions` (export-only), R `entropy`; `export_decisions = true` |
-| `MCPD.ELF` | `userspace/services/mcpd` | Kconfig `MCP_BRIDGE` | MCP tools | `endpoint.decisions` and the endpoints it fronts | W+transfer `endpoint.decisions` (export-only), R `entropy`, R `linkkey` (`node_key` only), R+M `MemObj inspect.mcp`; `export_decisions = true` |
+| `ZENOHD.ELF` | `userspace/services/zenohd` | Kconfig `ZENOH_GW` | Zenoh queryables | `endpoint.decisions` | W+transfer `endpoint.decisions` (export-only), R `entropy` and `linkkey` (`node_dh`, `peer_pk`); `export_decisions = true` |
+| `MCPD.ELF` | `userspace/services/mcpd` | Kconfig `MCP_BRIDGE` | MCP tools | `endpoint.decisions` and the endpoints it fronts | W+transfer `endpoint.decisions` (export-only), R `entropy`, R `linkkey` (`node_dh`, `peer_pk`), R+M `MemObj inspect.mcp`; `export_decisions = true` |
 | `PTPD.ELF` | `userspace/services/ptpd` | Kconfig `PTPD` | nothing | `clock` | W `clock`, R+M `MemObj inspect.clock` |
 | `SSHD.ELF` | `userspace/services/sshd` | Kconfig `SSHD` (default n in every profile); admitted only in a topology with a `[login.NAME]` row | nothing; listens on TCP `SSHD_PORT` | `keys` (the host key's signatures) | R `entropy`, RW `keys` masked to `generate`, `public`, `sign`, `login_report`, `login_grant`, `login_drop` (its decisions, as the kernel's `login` records, and the grant to start a command as the user it let in), RW `/fat` (its own directory), X `TOOLBOX.ELF`, R+M `MemObj inspect.logins`; principal `user` |
 | `LOGIND.ELF` | `userspace/services/logind` | Kconfig `CONSOLE_LOGIN` (default y outside the development profile, where the native shell is the console program) | `Login` on `endpoint.login` | `TERMD.ELF` calls it | `READ` `endpoint.login`, `EXEC` `keys` masked to `login`, launch `SH.ELF`, R+M `MemObj inspect.logins` |
@@ -686,8 +686,8 @@ entries. A malformed body is refused even when signed.
   yet`), and so is removing the old version (`pkg remove`) while the pair stands. A refusal is
   journalled and leaves the staged package alone. If the new version cannot be applied at all
   (a refusal at admission or verification, the snapshot, the volume) the old version is applied
-  in that same boot, and a new version refused for what it is is taken out of the staging
-  directory with its refusal on record. The installer and the boot use one rule for "the old
+  in that same boot, and a new version refused because of the package itself, not the
+  volume's state, is taken out of the staging directory with its refusal on record. The installer and the boot use one rule for "the old
   version is out" (`azos_pkg::apply::is_parked`). An upgrade whose programs are byte-identical to
   the old version's needs no snapshot and so no trial: it is applied and confirmed at once. If the kernel's own check refuses the merged topology (the packages did not fit this device), the boot runs the signed topology with no package at all, the old version included, and the next boot applies the old one: the same one boot without packages every refused package set costs.
 
@@ -811,10 +811,10 @@ and the link thread reads datagrams and keeps time. The link is UDP to the one p
 
 Every session is authenticated: a Noise IK handshake with the static keys the topology pins
 in its `peer` rows (its view region, `MemObj inspect.rpc`), and every later frame is sealed. The node's static key is
-derived from the board seed and the measurement of this image, issued by the kernel on its
-`linkkey` endpoint; the ephemeral keys come from `entropy`. A row without both grants runs
-nothing, and an image other than the one a key was pinned for gets another key and no
-session.
+derived from the board seed and the name of this service, issued by the kernel on its
+`linkkey` endpoint (an image no row is bound to gets none); the ephemeral keys come from
+`entropy`. A row without both grants runs nothing, and a service other than the one a key was
+pinned for gets another key and no session; a new version of this service keeps its key.
 
 With Kconfig `RPC_QUIC` the one peer is the `rpcquic` relay on the same host: a std program
 that carries the sealed frames between the two nodes on QUIC streams, so the QUIC stack and
@@ -835,6 +835,16 @@ refuses, and answer with the decision record that is the receipt. `zenohd` adds 
 authority check of its own and `mcpd`'s warrants only narrow what its row may call, so
 neither can grant a right. Both are single-threaded and
 redial a lost link with a growing wait.
+
+Both dial internal peers with Noise_IK_25519_ChaChaPoly_SHA256. Set `MCP_PEER_NODE`
+or `ZENOH_ROUTER_NODE` to a node with a `noise_pk` in the signed topology. Zero
+or a missing pin disables the link. Grant the daemon READ on `linkkey` with ops
+192 (Zenoh) or 224 (MCP also derives warrants). The responder must verify the
+initiator static public key provisioned for this board. Use the ASCII prologue
+`azos-mcp/1` or `azos-zenoh/1` and empty handshake payloads (96-byte hello,
+48-byte response). Each ordered record carries 1–1024 payload bytes followed
+by the 16-byte tag. Its two-byte big-endian body length is the associated data.
+An external-facing relay terminates TLS 1.3.
 
 **zenohd** is a Zenoh client of one router (TCP to `ZENOH_ROUTER_ADDR`:`ZENOH_ROUTER_PORT`).
 It declares the `Decisions` ops as queryables under the key expression of Kconfig
@@ -857,8 +867,8 @@ interface becomes the tool `<interface>.<op>` when it declares its delivery
 the warrant's op mask can name. Every `call` request to a tool needs a warrant (a macaroon,
 `azos_rpc::wire::Token`) that names the op and expires. An op that cannot be undone
 (`#[once_only]`) is only proposed by its tool; a human confirms it with a one-shot warrant
-and the agent commits it once. The root of the warrants is the image's own key derived from
-the board seed (`LinkKey::node_key`), which never leaves the task; without a board seed the
+and the agent commits it once. The root of the warrants uses the service's key derived from
+the board seed (`LinkKey::node_dh`, whose result seeds the warrant keys; the key itself stays in the kernel); without a board seed the
 bridge refuses to run.
 
 | Tool | Who may call it |
@@ -1096,8 +1106,8 @@ real-time reader polls it with no call (`infsrv::verdict::LogReader`).
 
 **Started by its own row** (`start`, Kconfig `USERSPACE_MLSRV`), by the component manager. Its client is the behaviour engine (`COMPCLI.ELF`): the autorun row's `WRITE` grant on `endpoint.infer` carries a badge the kernel stamps (`azos_devif::infer::CALLER_BADGE`), is withheld from every image whose seccomp profile does not list `azos_devif::key::INFER`, and only the engine's does.
 The start-up self-test classifies the policy file
-`/fat/POLICY.GGF` once its signature `/fat/POLICY.SIG` (a `DSIG`) verifies (Kconfig
-`INFER_MODEL_SIG_REQUIRED`, default y; with it off the file is classified unchecked). Its row is `hard_rt` at priority 15, one above the `autorun` row, and grants `READ` on
+`/fat/POLICY.GGF` only once its signature `/fat/POLICY.SIG` (a `DSIG`) verifies; there is no
+switch to skip it. Its row is `hard_rt` at priority 15, one above the `autorun` row, and grants `READ` on
 `endpoint.infer`, `WRITE` on `memctl` and `READ` on `/fat`, its own directory; it serves on its main thread. It runs
 hard-float on aarch64.
 
@@ -1113,9 +1123,9 @@ one companion link, the autorun program of the robot disk image (`disk.img`). Ev
 (`SENSOR_PERIOD_MS`) it reads the sensors through io_ring `Sensor::read` calls, exchanges
 with the companion while a session is up (sealed sensor packets out, frames in; every connection
 begins with a Noise handshake in `link.rs`: the client is the initiator and speaks first,
-`Noise_IK` toward the companion key the topology pins in `[peer.companion]`, else `Noise_XX` with
-keys derived from the link key; there is no plaintext fallback, and with no key or no
-entropy the engine runs without a companion), chooses a layer (`behave.rs`, host-tested in
+`Noise_IK` toward the companion key the topology pins in `[peer.companion]`; with no pin there
+is no link, there is no plaintext fallback, and with no key or no entropy the engine runs
+without a companion), chooses a layer (`behave.rs`, host-tested in
 `tests/host/behavior-tests`: L2 follows the companion's command for 2 s, L3 explores while a
 session is up, and L1 bounds whichever asked, with the rangefinders as the floor and the
 inference service's verdict on top (below); the kernel's switches,

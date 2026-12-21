@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# kernel/src/boot/Kconfig.proxy — In-kernel calls to ring-3 drivers
+
+# ---------------------------------------------------------------------------
+# In-kernel calls to ring-3 drivers
+# ---------------------------------------------------------------------------
+
+config PROXY_REPLY_TIMEOUT_MS
+    int "In-kernel client of a ring-3 driver: reply timeout (ms)"
+    range 10 10000
+    default 100
+    help
+      How long an in-kernel client of a ring-3 driver waits, blocked, for
+      the driver's answer before it gives up: a power read waits this long
+      for the ring-3 INA219 host on endpoint.powermon before it answers no
+      data (kernel/src/powermon.rs).
+      The INA219 host's reservation takes half of this wait as its relative
+      deadline (at most its 100 ms period), because IPC admission refuses a
+      call whose server promises more than the caller still waits
+      (proxy_server_deadline_us in crates/core/topology/src/builder.rs).
+      A wait under 10 ms cannot hold the host's 5 ms budget and does not
+      build.

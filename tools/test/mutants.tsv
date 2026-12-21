@@ -42,6 +42,9 @@ usb-hid-no-record	crates/drivers/usb-hid/src/authorize.rs	    azos_decision::rec
 usb-hid-no-charge	crates/drivers/usb-hid/src/driver.rs	if b.errors >= MAX_ERRORS {	if b.errors >= MAX_ERRORS && false {	usb-hid-tests	given_up_charged_to_port	-
 usb-hid-no-stage-charge	crates/drivers/usb-hid/src/driver.rs	{\n    let _ = usb.session(b.claim).misbehaved();\n}	{\n    if false {\n        let _ = usb.session(b.claim).misbehaved();\n    }\n}	usb-hid-tests	silent_setup_charged_to_port	-
 usb-hid-no-stage-charge-stall	crates/drivers/usb-hid/src/driver.rs	{\n    let _ = usb.session(b.claim).misbehaved();\n}	{\n    if false {\n        let _ = usb.session(b.claim).misbehaved();\n    }\n}	usb-hid-tests	stalled_descriptor_charged_to_port	-
+tpm-image-text	crates/core/crypto/src/dice.rs	        (image_id, HOW_IMAGE_ID)	        (text_hash(), HOW_IMAGE_ID)	tpm-tests	kernel_measurement_prefers_embedded_id	--lib
+tpm-image-how	crates/core/crypto/src/dice.rs	        (image_id, HOW_IMAGE_ID)	        (image_id, HOW_LIVE_TEXT)	tpm-tests	kernel_measurement_prefers_embedded_id	--lib
+tpm-image-build	crates/core/crypto/src/dice.rs	        (image_id, HOW_IMAGE_ID)	        (build_id().unwrap(), HOW_IMAGE_ID)	tpm-tests	kernel_measurement_prefers_embedded_id	--lib
 tpm-rspsize-crb	crates/drivers/tpm/src/crb.rs	        if total < HEADER_BYTES || total > rsp.len() || total > self.buf.rsp_span() as usize {	        if total < HEADER_BYTES {	tpm-tests	oversized_crb_response_refused	-
 tpm-rspsize-tis	crates/drivers/tpm/src/tis.rs	        if total < HEADER_BYTES || total > rsp.len() {	        if total < HEADER_BYTES {	tpm-tests	response_size_is_bounded	-
 tpm-expect	crates/drivers/tpm/src/tis.rs	if s as u8 & sts::EXPECT == 0 {	if s as u8 & sts::EXPECT == 0 && false {	tpm-tests	expect_cleared_early_errors	-
@@ -49,9 +52,35 @@ tpm-burst	crates/drivers/tpm/src/tis.rs	            let n = (sts_burst(s) as usi
 tpm-spi-wait	crates/drivers/tpm/src/spi.rs	if hdr_rx[3] & 1 == 0 {	if hdr_rx[3] & 1 == 0 && false {	tpm-tests	spi_waits_out_wait_state	-
 tpm-release-tis	crates/drivers/tpm/src/tis.rs	    fn release_locality(&mut self) -> Result<(), Error> {	    fn release_locality(&mut self) -> Result<(), Error> {\n        if true {\n            return Ok(());\n        }	tpm-tests	locality_released_either_way	-
 tpm-release-crb	crates/drivers/tpm/src/crb.rs	    fn release_locality(&mut self) -> Result<(), Error> {	    fn release_locality(&mut self) -> Result<(), Error> {\n        if true {\n            return Ok(());\n        }	tpm-tests	probe_reads_intf_id_releases	-
-tpm-nvsquat	crates/drivers/tpm/src/tpm.rs	            Err(Error::Tpm(wire::RC_NV_DEFINED)) => {\n                let p = self.nv_read_public(index)?;	            Err(Error::Tpm(wire::RC_NV_DEFINED)) => {\n                if true {\n                    return Ok(Adopted::Owner);\n                }\n                let p = self.nv_read_public(index)?;	tpm-tests	floor_provision_refuses_squatted	-
+tpm-nvsquat	crates/drivers/tpm/src/tpm.rs	    let defined = p.attrs & !nv_state(attrs);	    if true { return Ok(Adopted::Owner); }\n    let defined = p.attrs & !nv_state(attrs);	tpm-tests	floor_provision_refuses_squatted	-
+tpm-nvsquat-plant	crates/drivers/tpm/src/tpm.rs	Err(Error::Tpm(wire::RC_NV_DEFINED)) => self.nv_read_public(index)?,	Err(Error::Tpm(wire::RC_NV_DEFINED)) => return Ok(Adopted::Owner),	tpm-tests	floor_provision_rechecks_definition	--lib
 tpm-policy-len	crates/drivers/tpm/src/tpm.rs	p.policy_len == UNDELETABLE_POLICY_LEN && p.policy == UNDELETABLE_POLICY	p.policy_len == UNDELETABLE_POLICY_LEN && (true || p.policy == UNDELETABLE_POLICY)	tpm-tests	floor_provision_adopts_only_ours	-
+tpm-release-policy	crates/drivers/tpm/src/tpm.rs	&& p.policy[..policy.len()] == *policy	&& (true || p.policy[..policy.len()] == *policy)	tpm-tests	release_policy_both_hierarchies	-
+tpm-root-password	crates/drivers/tpm/src/tpm.rs	if defined == attrs && same_policy {	if (defined & attrs) == attrs && same_policy {	tpm-tests	adoption_rejects_password_or_da	--lib
+tpm-root-no-local-pcr	crates/drivers/tpm/src/policy.rs	pcr(&key.map_or(ZERO, authorize), pcrs, &pcr_values(values))	Ok(key.map_or(ZERO, authorize))	tpm-tests	policy_index_survives_reset_locks	--lib
+tpm-root-no-authorize	crates/drivers/tpm/src/policy.rs	pcr(&key.map_or(ZERO, authorize), pcrs, &pcr_values(values))	{ let _ = key; pcr(&ZERO, pcrs, &pcr_values(values)) }	tpm-tests	firmware_session_unapproved_cannot_read	--lib
+tpm-root-adopt-size	crates/drivers/tpm/src/tpm.rs	if p.size != size || p.name_alg != wire::ALG_SHA256 {	if p.name_alg != wire::ALG_SHA256 {	tpm-tests	root_checks_size_and_policy	--lib
+tpm-root-floor-operand	crates/drivers/tpm/src/policy.rs	1u64.checked_shl(epoch).map_or	1u64.checked_shl(epoch.saturating_add(1)).map_or	tpm-tests	release_floor_boundary	--lib
+tpm-approval-epoch-cap	crates/drivers/tpm/src/policy.rs	Some(e) if e <= FLOOR_MAX =>	Some(e) if e <= FLOOR_MAX + 1 =>	tpm-tests	approval_needs_framing_and_floor	--lib
+tpm-root-lock-skipped	crates/drivers/tpm/src/tpm.rs	if !matches!(cc, wire::CC_NV_WRITE_LOCK | wire::CC_NV_READ_LOCK) {	if cc == wire::CC_NV_READ_LOCK { return Ok(()); }\n        if !matches!(cc, wire::CC_NV_WRITE_LOCK | wire::CC_NV_READ_LOCK) {	tpm-tests	policy_index_survives_reset_locks	--lib
+tpm-root-drtm-reset	crates/drivers/tpm/src/policy.rs	*v == ZERO || *v == [0xff; 32]	*v == ZERO	tpm-tests	firmware_policy_requires_measurement	--lib
+tpm-owner-define-auth	crates/drivers/tpm/src/tpm.rs	wire::RH_OWNER, owner_auth, index, attrs, size, auth, policy	wire::RH_OWNER, &[], index, attrs, size, auth, policy	tpm-tests	protected_owner_creates_survives_reset	--lib
+tpm-event-sha256-unchecked	crates/drivers/tpm/src/salted/pcr.rs	verified || value != digest	verified || (false && value != digest)	tpm-tests	pcr_event_needs_matching_digest	--lib
+tpm-cmd-over-limit	crates/drivers/tpm/src/tpm.rs	if cmd.bytes_out().len() > command {	if cmd.bytes_out().len() > command && false {	tpm-tests	chip_limits_bound_wire_nv	--lib
+tpm-nv-read-over-limit	crates/drivers/tpm/src/tpm.rs	|| out.len() > self.limits()?.nv	|| (false && out.len() > self.limits()?.nv)	tpm-tests	chip_limits_bound_wire_nv	--lib
+tpm-session-response-auth	tests/host/tpm-tests/swtpm_bus.py	len(nonce) != 32 or len(mac) != 32	len(nonce) != 32 and len(mac) != 32	tpm-tests	bus_verdict_requires_salted_session	--test swtpm
+tpm-session-consumed	tests/host/tpm-tests/swtpm_bus.py	if not attrs & 1:	if False and not attrs & 1:	tpm-tests	bus_verdict_requires_salted_session	--test swtpm
+tpm-authorize-ref	crates/drivers/tpm/src/session.rs	c.tpm2b(policy::POLICY_REF);	c.tpm2b(&[]);	tpm-tests	signed_policy_authorizes_nv_command	-
 tpm-no-retry	crates/drivers/tpm/src/tpm.rs	if !again || pause > RETRY_MAX_US {	if !again || pause > RETRY_MAX_US || true {	tpm-tests	retry_and_testing_resend	-
+tpm-root-gate-strict	crates/drivers/tpm/src/gate.rs	binding.admits(strict)	binding.admits(false)	tpm-tests	strict_root_gate_verdicts	--lib
+tpm-root-gate-chain	crates/drivers/tpm/src/gate.rs	if strict && !chain {	if strict && !chain && false {	tpm-tests	strict_root_gate_verdicts	--lib
+ota-keyfloor-held-epoch	crates/core/ota/src/trust.rs	replay_mirrors(start, files, held[0], seq, &rule, each)	replay_mirrors(start, files, stored[0], seq, &rule, each)	ota-tests	rolled_back_key_floor_refused	--features key-rotation --lib
+ota-keyfloor-held-seq	crates/core/ota/src/trust.rs	let seq = stored[2].max(held[2]);	let seq = stored[2];	ota-tests	rolled_back_key_floor_refused	--features key-rotation --lib
+ota-keyfloor-held-module	crates/core/ota/src/trust.rs	set.lift_floor_of(Role::Module, held[1]);\n	\n	ota-tests	rolled_back_key_floor_refused	--features key-rotation --lib
+ota-keyfloor-proven-stored	crates/core/ota/src/trust.rs	let proven = [set.floor(), set.floor_of(Role::Module), set.seq()];	let proven = [set.floor().max(stored[0]), set.floor_of(Role::Module).max(stored[1]), set.seq()];	ota-tests	only_chain_proves_key_floors	--features key-rotation --lib
+ota-keyfloor-proven-record	crates/core/ota/src/trust.rs	if after.floor_of(role) > before.floor_of(role)	if false	ota-tests	only_chain_proves_key_floors	--features key-rotation --lib
+ota-keyfloor-fit	crates/core/ota/src/key_floor.rs	f <= b.max	f <= b.max + 1	ota-tests	key_floors_rise_within_backend	--lib
+ota-keyfloor-upward	crates/core/ota/src/floor.rs	    if to <= known.load(Ordering::Acquire) {\n        return;\n    }\n		ota-tests	key_floors_rise_within_backend	--lib
 x86-bhb-guest-short	arch/x86_64/src/ext/mitigations.rs	    if plan.bhb_clear && (pr.hypervisor || pr.intel_model_in(INTEL_BHB_LONG)) {	    if plan.bhb_clear && pr.intel_model_in(INTEL_BHB_LONG) {	arch-tests	icelake_and_sapphire_rapids_take_eibrs_and_are_not_meltdown_vulnerable	-
 x86-rsb-pbrsb-fill	arch/x86_64/src/ext/mitigations.rs	        Verdict::Mitigated(Method::Eibrs) if pr.pbrsb() => RSB_FILL_PBRSB,	        Verdict::Mitigated(Method::Eibrs) if pr.pbrsb() && false => RSB_FILL_PBRSB,	arch-tests	rsb_fill_per_cpu	-
 x86-bhb-lean-entry	kernel/src/entry/x86_64/asm/trap_entry.S	    SAVE_REGS_SYSCALL\n    BHB_CLEAR\n	    SAVE_REGS_SYSCALL\n	x86-platform-tests	syscall_entry_clears_branch_history	-
@@ -60,3 +89,44 @@ a64-bhb-safe-midr-any-part	arch/aarch64/src/ext/mitigations.rs	 && ((m >> 4) & 0
 a64-bhb-fw-not-required-counts	arch/aarch64/src/ext/mitigations.rs	0 if matches!(pr.fw.wa3, FwState::Offered) =>	0 if matches!(pr.fw.wa3, FwState::Offered | FwState::NotRequired) =>	cfi-tests	unlisted_core_takes_offered_wa3	-
 a64-bhb-firmware-only-dropped	arch/aarch64/src/ext/mitigations.rs	implementer == IMPL_ARM && matches!(part, A73 | A75)	false && implementer == IMPL_ARM && matches!(part, A73 | A75)	cfi-tests	a73_needs_firmware_wa3	-
 a64-bhb-guest-exit-dropped	arch/aarch64/src/ext/hv/stub.rs	ldr     x9, [x2, #{bhb}]	mov     x9, xzr	hv-tests	exit_clears_bhb_before_eret	-
+dt-seed-no-wipe	crates/drivers/dtb/src/lib.rs	    value.fill(0);		dtb-tests	seed_wipe_covers_uncopied_bytes	-
+jitter-no-credit	crates/core/crypto/src/jitter.rs	if allow_credit && !health.failed	if false && allow_credit && !health.failed	crypto-tests	noisy_batch_credit_seeds_pool	-
+process-generation-stale	crates/core/crypto/crng/src/user.rs	if current != Some(generation) {	if current.is_none() {	libsys-tests	restore_requires_fresh_entropy	--test=process_random
+process-startup-wipe	crates/core/libsys/src/rand.rs	wipe(&mut slot.bytes);	core::hint::black_box(&slot.bytes);	libsys-tests	restore_requires_fresh_entropy	--test=process_random
+process-hash-policy	crates/core/stdrt/src/entropy.rs	Err(e) => return Err(e),	Err(_) => return Ok((0, 0)),	stdrt-tests	no_grant_refused_not_fixed	--test=entropy
+process-hash-weak-seed	crates/core/stdrt/src/entropy.rs	draw(&mut bytes, true)	draw(&mut bytes, false)	stdrt-tests	weak_seed_is_refused	--test=entropy
+process-hash-wait-unbounded	crates/core/stdrt/src/entropy.rs	now < end)	true)	stdrt-tests	wait_is_bounded	--test=entropy
+linux-strict-random	crates/core/linux-abi/src/random.rs	let strict = fail_closed || flags & GRND_INSECURE == 0;	let strict = fail_closed;	linux-abi-tests	weak_read_needs_explicit_policy	--test=getrandom
+tpm-salted-response	crates/drivers/tpm/src/salted.rs	!ct_eq(&expected, r.tpm2b()?)	!ct_eq(&expected, r.tpm2b()?) && false	tpm-tests	salted_transcript_checks_before_release	-
+tpm-salted-write	crates/drivers/tpm/src/salted.rs	cfb(key, &caller, &self.nonce, c.from_mut(at + 2), true);	let _ = key;	tpm-tests	salted_transcript_checks_before_release	-
+tpm-salted-pin-reset	crates/drivers/tpm/src/tpm.rs	self.salt_primary = None;	let _ = ();	tpm-tests	salted_primary_pinned_until_startup	-
+tpm-salted-pin	crates/drivers/tpm/src/salted.rs	*pinned.get_or_insert(name) != name	*pinned.get_or_insert(name) != name && false	tpm-tests	salted_primary_pinned_until_startup	-
+tpm-salted-pin-order	crates/drivers/tpm/src/salted.rs	let agreement = agree(scalar, &point)	let agreement = { pinned.get_or_insert(name); agree(scalar, &point) }	tpm-tests	salted_off_curve_primary_refused	-
+tpm-nv-unwritten-read	crates/drivers/tpm/src/salted.rs	let public = self.state(index)?;\n        if public.attrs & NV_WRITTEN != 0 {	let public = self.state(index)?;\n        if true {	tpm-tests	sealed_nv_ops_are_authenticated	--test swtpm
+tpm-nv-unwritten-read-adopted	crates/drivers/tpm/src/salted.rs	let kind = nv_definition(&public, attrs, size, &[])?;\n        if public.attrs & NV_WRITTEN != 0 {	let kind = nv_definition(&public, attrs, size, &[])?;\n        if true {	tpm-tests	read_binds_adopted_definition	--test swtpm
+tpm-nv-increment-name	crates/drivers/tpm/src/salted.rs	        public.attrs |= NV_WRITTEN;\n	        let _ = &public;\n	tpm-tests	sealed_nv_ops_are_authenticated	--test swtpm
+tpm-nv-session-flag	crates/drivers/tpm/src/salted.rs	if rng(&mut [0; 1]) {	if false {	tpm-tests	sealed_nv_ops_are_authenticated	--test swtpm
+tpm-nv-response-auth	crates/drivers/tpm/src/salted.rs	!ct_eq(&expected, r.tpm2b()?) || r.remaining() != 0	!ct_eq(&expected, r.tpm2b()?) && false	tpm-tests	tampered_nv_response_is_refused	--test swtpm
+tpm-nv-claim-unproved	crates/drivers/tpm/src/salted.rs	match self.prove(&claimed) {	match Ok::<(), Error>(()) {	tpm-tests	written_index_never_reads_zero	--test swtpm
+tpm-nv-definition-unbound	crates/drivers/tpm/src/salted.rs	let kind = nv_definition(&public, attrs, size, &[])?;	let kind = Adopted::Owner;	tpm-tests	read_binds_adopted_definition	--test swtpm
+tpm-nv-install-early	kernel/src/boot/tpm.rs	    *TPM.lock() = Some(tpm);\n    true	    *TPM.lock() = Some(tpm);\n    install_floor();\n    true	tpm-tests	nv_installs_follow_entropy_mix	-
+tpm-pcr-password	crates/drivers/tpm/src/salted.rs	        if !self.is_salted() {\n            return self.plain(cc,	        if !self.is_salted() || matches!(cc, wire::CC_PCR_EVENT | wire::CC_PCR_EXTEND) {\n            return self.plain(cc,	tpm-tests	sealed_pcr_ops_use_session	--test swtpm
+tpm-pcr-response-auth	crates/drivers/tpm/src/salted.rs	!ct_eq(&expected, r.tpm2b()?) || r.remaining() != 0	!ct_eq(&expected, r.tpm2b()?) && false	tpm-tests	tampered_pcr_response_is_refused	--test swtpm
+tpm-pcr-image-id	crates/drivers/tpm/src/salted/pcr.rs	digests[at..at + DIGEST_BYTES].copy_from_slice(id);	let _ = id;	tpm-tests	sealed_pcr_ops_use_session	--test swtpm
+tpm-measure-plain	kernel/src/boot/tpm.rs	    let Some(r) = with(|t| sealed(t, "measure", |s| match stage {\n        Stage::Kernel(source) => source.extend(s, pcr, &event),\n        Stage::Config | Stage::Topology => s.pcr_event(pcr, &event),\n    })) else { return };	    let Some(r) = with(|t| t.with_nv(&mut |_| false, |s| match stage {\n        Stage::Kernel(source) => source.extend(s, pcr, &event),\n        Stage::Config | Stage::Topology => s.pcr_event(pcr, &event),\n    }).map(|(v, _)| v)) else { return };	tpm-tests	measured_stages_run_in_session	--lib
+tpm-pcr-readback-silent	kernel/src/boot/tpm.rs	Some(Ok(value)) => kprintln!("[TPM] PCR{} read-back {}", pcr, Hex(&value)),	Some(Ok(_)) => {},	tpm-tests	stage_pcr_is_read_back	--lib
+tpm-judge-read-back	tests/host/tpm-tests/judge_kernel_stage.py	hashlib.sha256(bytes(32) + bytes.fromhex(ident))	hashlib.sha256(bytes.fromhex(ident))	tpm-tests	kernel_stage_judge_discriminates	--lib
+tpm-judge-slides	tests/host/tpm-tests/judge_kernel_stage.py	if len(set(slides)) != len(slides):	if False:	tpm-tests	kernel_stage_judge_discriminates	--lib
+tpm-judge-id	tests/host/tpm-tests/judge_kernel_stage.py	if not kernel or kernel[2] != ident:	if not kernel:	tpm-tests	kernel_stage_judge_discriminates	--lib
+tpm-ek-pin-ignored	crates/drivers/tpm/src/salted.rs	Some(pin) => primary_agreement(body, &EK, &mut Some(pin), &scalar),	Some(_) => primary_agreement(body, &EK, &mut None, &scalar),	tpm-tests	another_ek_gets_no_session	--test swtpm
+tpm-ek-hierarchy-null	crates/drivers/tpm/src/salted.rs	Some(_) => self.create_primary(wire::RH_ENDORSEMENT, &EK, &EK_UNIQUE, buf),	Some(_) => self.create_primary(wire::RH_NULL, &PRIMARY, &[0; 4], buf),	tpm-tests	pinned_ek_salts_the_session	--test swtpm
+tpm-ek-kernel-unpinned	kernel/src/boot/tpm.rs	        tpm.pin_salt_ek(name);	        let _ = name;	tpm-tests	configured_ek_is_pinned	--lib
+tpm-ek-unseeded-plain	crates/drivers/tpm/src/salted.rs	        if self.salt_ek.is_some() {	        if false && self.salt_ek.is_some() {	tpm-tests	pinned_ek_refuses_password_fallback	--test swtpm
+tpm-ek-malformed-pin	kernel/src/boot/tpm.rs	is not 64 hex digits: TPM not used");\n            return false;	is not 64 hex digits: TPM not used");\n            return true;	tpm-tests	malformed_pin_leaves_tpm_unused	--lib
+tpm-pcr-extend-params	crates/drivers/tpm/src/salted.rs	    out.get_mut(..params.len()).ok_or(Error::Malformed)?.copy_from_slice(params);	    if let Some(o) = out.get_mut(..params.len()) { o.copy_from_slice(params); }	tpm-tests	pcr_extend_response_no_params	--lib
+vdso-rng-generation	crates/core/linux-vdso/src/lib.rs	current != Some(stream.generation)	false	linux-vdso-tests	stale_seed_refused_before_refill	-
+vdso-rng-cache	crates/core/linux-vdso/src/lib.rs	current != Some(stream.generation)	(stream.remaining == 0 && current != Some(stream.generation))	linux-vdso-tests	changed_page_refuses_cached_bytes	-
+vdso-rng-key	crates/core/linux-vdso/src/lib.rs	self.key.copy_from_slice(&block[..KEY_BYTES]);	/* retain the old key */	linux-vdso-tests	rekeys_across_split_draws	-
+vdso-rng-recheck	crates/core/linux-vdso/src/lib.rs	if generation() != current {	if generation() == current {	linux-vdso-tests	restore_during_draw_erases_output	-
+vdso-rng-sigma	crates/core/crypto/crng/src/chacha.rs	0x6170_7865	0x6170_7864	linux-vdso-tests	rfc8439_block	-
+hook-ensure-ignores-held	crates/core/common/src/hook/ensure.rs	        if self.slot.raw.load(Ordering::Acquire) == AtomicFn::word(f) {	        if self.slot.raw.load(Ordering::Acquire) == AtomicFn::word(f) && false {	panic-policy-tests	rebind_restores_hook_refuses_stranger	--test=ro_hooks_rebind

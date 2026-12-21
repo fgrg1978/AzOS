@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-//! x86_64 (System V): rbx, rbp, r12 to r15 and, when the build has SSE,
-//! the MXCSR and x87 control words (callee-saved in that ABI). The return
-//! address `call` pushed is the saved program counter.
+//! x86_64 (System V): rbx, rbp and r12 to r15. With SSE the switch saves the x87 control word
+//! and all of MXCSR, including its callee-saved control bits.
+//! The return address `call` pushed is the saved program counter.
 
 use super::Entry;
 use core::arch::naked_asm;
 
-/// Words below the return address: six registers, plus one for the two
-/// control words.
+/// Words below the return address: six registers, plus one for the two control words.
 #[cfg(target_feature = "sse")]
 const WORDS: usize = 7;
 #[cfg(not(target_feature = "sse"))]
@@ -40,8 +39,7 @@ macro_rules! fp_load {
     };
 }
 
-/// Save the callee-saved registers on this stack, store rsp in `*save`,
-/// switch to `load` and pop what was saved there (see the module docs).
+/// Save the callee-saved registers on this stack, store rsp in `*save`, switch to `load` and pop what was saved there.
 #[unsafe(naked)]
 pub(crate) unsafe extern "C" fn switch(save: *mut usize, load: usize, ctx: *mut u8) {
     naked_asm!(concat!(
@@ -55,9 +53,8 @@ pub(crate) unsafe extern "C" fn switch(save: *mut usize, load: usize, ctx: *mut 
     ))
 }
 
-/// First code on a new stack: `r12(r13, r14)`, i.e. `entry(ctx, arg)`. The
-/// `ret` that got here left rsp at the 16-byte aligned top, as a `call`
-/// needs.
+/// First code on a new stack: `r12(r13, r14)`, i.e. `entry(ctx, arg)`.
+/// The `ret` that got here left rsp at the 16-byte aligned top, as a `call` needs.
 #[unsafe(naked)]
 unsafe extern "C" fn trampoline() -> ! {
     naked_asm!("mov rdi, r13", "mov rsi, r14", "call r12", "ud2")
@@ -66,7 +63,6 @@ unsafe extern "C" fn trampoline() -> ! {
 /// Write the first frame below `top` (16-byte aligned); returns its rsp.
 ///
 /// # Safety
-///
 /// `[top - 8 * (WORDS + 1), top)` must be writable and unused.
 pub(super) unsafe fn prepare(top: usize, entry: Entry, ctx: *mut u8, arg: usize) -> usize {
     let sp = top - 8 * (WORDS + 1);

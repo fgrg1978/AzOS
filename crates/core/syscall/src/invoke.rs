@@ -98,7 +98,7 @@ pub(crate) const UNKNOWN_OP: i64 = if cfg!(feature = "invoke-unknown-op-invalid-
 };
 
 /// `SYS_INVOKE`: `a0` handle, `a1` op word, `a2..a5` words or a descriptor.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per syscall register")]
 pub(crate) fn sys_invoke(
     handle: u64, opw: u64, a2: u64, a3: u64, a4: u64, a5: u64,
     out: &mut SyscallOut,

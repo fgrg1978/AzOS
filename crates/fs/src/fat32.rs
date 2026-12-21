@@ -143,12 +143,15 @@ pub struct Fat32Dirent {
     pub file_size:  u32,
 }
 
-#[allow(dead_code)] const ATTR_READ_ONLY: u8 = 0x01;
-#[allow(dead_code)] const ATTR_HIDDEN:    u8 = 0x02;
-#[allow(dead_code)] const ATTR_SYSTEM:    u8 = 0x04;
+const ATTR_READ_ONLY: u8 = 0x01;
+#[expect(dead_code, reason = "the directory attribute map records the DOS hidden bit")]
+const ATTR_HIDDEN:    u8 = 0x02;
+#[expect(dead_code, reason = "the directory attribute map records the DOS system bit")]
+const ATTR_SYSTEM:    u8 = 0x04;
 const ATTR_VOLUME_ID: u8 = 0x08;
 const ATTR_DIRECTORY: u8 = 0x10;
-#[allow(dead_code)] const ATTR_ARCHIVE:   u8 = 0x20;
+#[expect(dead_code, reason = "the directory attribute map records the DOS archive bit")]
+const ATTR_ARCHIVE:   u8 = 0x20;
 const ATTR_LFN:       u8 = 0x0F;  // Long filename entry marker
 
 const FAT32_EOC: u32 = 0x0FFF_FFF8;  // End-of-chain marker
@@ -201,9 +204,9 @@ const JOURNAL_PENDING: u8 = 0x01;
 const JOURNAL_COMMITTED: u8 = 0x02;
 
 /// 1 and 2 stay reserved. An older journal may still carry them, and reassigning either would change that entry's meaning.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the journal keeps the legacy allocation opcode reserved")]
 const JOURNAL_OP_ALLOC: u8 = 1;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the journal keeps the legacy free opcode reserved")]
 const JOURNAL_OP_FREE: u8 = 2;
 const JOURNAL_OP_WRITE_DIR: u8 = 3;
 const JOURNAL_OP_UNLINK: u8 = 4;
@@ -352,7 +355,7 @@ fn journal_replay_rename(v: &'static Vol, entry: &JournalEntry) {
 
 /// Destination first, then the source deleted, then the old chain freed. Every prefix leaves one name on the chain.
 /// `free_old` is recovery. A live rename under `defer_frees` holds the free until the record is cleared.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "rename replay takes the on-disk source and destination coordinates")]
 fn rename_apply(v: &'static Vol, dst_sector: u32, dst_off: u16, src_sector: u32, src_off: u16, src_name: &[u8; 11],
                 cluster: u32, size: u32, old_chain: u32, free_old: bool) -> Result<(), ()> {
     invalidate_handles(v, dst_sector, dst_off);
@@ -483,7 +486,7 @@ impl Fat32Vol {
     }
 
     /// `None` when the cluster does not map into a representable sector range.
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "the volume-local helper exposes the checked cluster mapping")]
     fn cluster_to_sector(&self, cluster: u32) -> Option<u32> {
         cluster_first_sector(self.data_start, cluster, self.secs_per_clus)
     }
@@ -1584,7 +1587,6 @@ pub fn fat32_cache_invalidate(sector: u32) {
 }
 
 /// Drop the cached copy of `sector` after a write this file did not make.
-#[allow(dead_code)]
 pub fn fat32_cache_invalidate_on(v: &'static Vol, sector: u32) {
     v.sector_cache.lock().invalidate(sector as u64);
 }
@@ -1700,7 +1702,6 @@ pub fn fat32_cache_lines_on(v: &'static Vol) -> usize {
 }
 
 /// Hits and misses.
-#[allow(dead_code)]
 pub fn fat32_cache_stats_on(v: &'static Vol) -> (u32, u32) {
     let st = v.sector_cache.lock().stats();
     (st.hits, st.misses)
@@ -1712,7 +1713,6 @@ pub fn fat32_cache_counters() -> crate::bcache::CacheStats {
 }
 
 /// Full counters. Write-backs and ordering flushes stay 0 while write-through.
-#[allow(dead_code)]
 pub fn fat32_cache_counters_on(v: &'static Vol) -> crate::bcache::CacheStats {
     v.sector_cache.lock().stats()
 }
@@ -1723,7 +1723,6 @@ pub fn fat32_cache_epoch() -> u64 {
 }
 
 /// Current epoch. A barrier moves it by one.
-#[allow(dead_code)]
 pub fn fat32_cache_epoch_on(v: &'static Vol) -> u64 {
     v.sector_cache.lock().epoch()
 }
@@ -1734,7 +1733,6 @@ pub fn fat32_dirty_epochs() -> usize {
 }
 
 /// Distinct epochs among the dirty lines.
-#[allow(dead_code)]
 pub fn fat32_dirty_epochs_on(v: &'static Vol) -> usize {
     v.sector_cache.lock().dirty_epochs()
 }

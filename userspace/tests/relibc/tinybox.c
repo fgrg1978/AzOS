@@ -1,20 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only */
 /* SPDX-FileCopyrightText: 2026 Fernando Rodriguez */
-/* A multi-call toolbox of small shell utilities on relibc, the C program that
- * exercises the platform layer: stdio over files and the console, directories,
- * posix_spawn and waitpid, pthreads (futex, TLS, thread stacks), the clock and
- * the environment.
- *
- *   tinybox cat FILE...      copy files to the console
- *   tinybox wc FILE...       lines, words and bytes
- *   tinybox ls [DIR]         names, sizes and types
- *   tinybox mkdir DIR...     / rm FILE... / rmdir DIR...
- *   tinybox pwd | env | uname
- *   tinybox run PROG [ARG..] spawn PROG, wait for it, print its status
- *   tinybox threads [N]      N threads (default 4) bump a counter under a mutex
- *   tinybox sleep MS         sleep, and print how long it really took
- *
- * The program name selects the tool too: `cat file` when started as "cat". */
+/* Invoke an applet by its program name or as tinybox TOOL [ARG...]. */
 #include <dirent.h>
 #include <errno.h>
 #include <pthread.h>
@@ -22,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "random_probe.h"
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -139,7 +126,7 @@ static int do_run(int argc, char **argv)
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned long counter;
-static __thread unsigned long per_thread;   /* TLS: each thread sees its own */
+static __thread unsigned long per_thread;
 
 static void *bump(void *arg)
 {
@@ -202,6 +189,7 @@ int main(int argc, char **argv)
     if (!strcmp(name, "env")) return do_env();
     if (!strcmp(name, "uname")) return do_uname();
     if (!strcmp(name, "run")) return do_run(argc, argv);
+    if (!strcmp(name, "random")) return do_random();
     if (!strcmp(name, "threads")) return do_threads(argc, argv);
     if (!strcmp(name, "sleep")) return do_sleep(argc, argv);
     fprintf(stderr, "tinybox: unknown tool '%s'\n", name);

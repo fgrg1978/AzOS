@@ -4,6 +4,7 @@
 
 use azos_abi::cap::ty;
 use azos_abi::error::Status;
+use azos_decision::{record, Rule, Verdict};
 use azos_ipc::io_ring::{BlockStart, IoRingOps, OpResult, PinnedBuf, CALL_WORDS, IO_ERR_INVALID_PARAM};
 
 
@@ -22,6 +23,7 @@ pub const KERNEL_IORING_OPS_TABLE: IoRingOps = IoRingOps {
     file_io,
     block_io: crate::block_host::block_io,
     block_start,
+    block_gate,
     block_poll,
     block_orphan,
     block_service,
@@ -76,10 +78,20 @@ const fn errno(e: Status) -> i32 {
     e.to_syscall_ret() as i32
 }
 
+/// Does the running task belong to the process `owner_tid` names, so its own slot answers for the owner?
+fn runs_as(owner_tid: u32) -> bool {
+    azos_sched::current_proc_tid() == owner_tid
+}
+
+/// The owner's Domain key, `NONE` for a task in none (the poller is one).
+fn owner_domain(owner_tid: u32) -> u32 {
+    azos_sched::idx_for_tid(owner_tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain)
+}
+
 /// Always the owner's profile. The poller reads the owner's slot. A dead owner refuses every entry.
 fn syscall_allowed(owner_tid: u32, nr: u64) -> bool {
     use azos_sched::filter::FilterVerdict;
-    let verdict = if azos_sched::current_proc_tid() == owner_tid {
+    let verdict = if runs_as(owner_tid) {
         azos_sched::scheduler::current_syscall_verdict(nr)
     } else {
         match azos_sched::scheduler::task_syscall_verdict(owner_tid, nr) {
@@ -102,7 +114,7 @@ fn syscall_allowed(owner_tid: u32, nr: u64) -> bool {
 
 fn iface_allowed(owner_tid: u32, key: u16) -> bool {
     use azos_sched::filter::FilterVerdict;
-    let verdict = if azos_sched::current_proc_tid() == owner_tid {
+    let verdict = if runs_as(owner_tid) {
         azos_sched::scheduler::current_iface_verdict(key)
     } else {
         match azos_sched::scheduler::task_iface_verdict(owner_tid, key) {
@@ -125,7 +137,7 @@ fn op_allowed(owner_tid: u32, op: u16) -> bool {
     use azos_abi::invoke::{op_class, op_kind};
     use azos_sched::filter::FilterVerdict;
     let (kind, class) = (op_kind(op), op_class(op));
-    let verdict = if azos_sched::current_proc_tid() == owner_tid {
+    let verdict = if runs_as(owner_tid) {
         azos_sched::scheduler::current_op_verdict(kind, class)
     } else {
         match azos_sched::scheduler::task_op_verdict(owner_tid, kind, class) {
@@ -145,8 +157,7 @@ fn op_allowed(owner_tid: u32, op: u16) -> bool {
 
 /// The owner's Domain, never the poller's. The poller is a kernel task and is in none.
 fn pledge_allowed(owner_tid: u32, nr: u64, bit: u8) -> bool {
-    let key = azos_sched::idx_for_tid(owner_tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain);
-    azos_sched::domain::admit(key, owner_tid, nr, bit)
+    azos_sched::domain::admit(owner_domain(owner_tid), owner_tid, nr, bit)
 }
 
 fn write_contained() -> bool {
@@ -232,6 +243,7 @@ fn owner_dest(owner_tid: u32, ep: u32) -> Option<azos_ipc::endpoint::Dest> {
 fn net_send(owner_tid: u32, cap_raw: u32, data: *const u8, len: usize) -> OpResult {
     use azos_abi::cap::{CapHandle, CapPerms};
     use azos_caps::cap::{targets::Socket, Cap};
+    crate::rt_socket::rt_ring_socket_open(owner_tid)?;
     let cap: Cap<Socket> = Cap::from_raw(CapHandle::from_raw(cap_raw));
     let fd = match azos_caps::cap_store::with_table(owner_tid, |t| t.get_op(cap, CapPerms::WRITE, azos_abi::invoke::NODE_SEND)) {
         Some(Ok(fd)) => fd as i32,
@@ -252,6 +264,7 @@ fn net_send(owner_tid: u32, cap_raw: u32, data: *const u8, len: usize) -> OpResu
 fn net_recv(owner_tid: u32, cap_raw: u32, buf: *mut u8, len: usize) -> OpResult {
     use azos_abi::cap::{CapHandle, CapPerms};
     use azos_caps::cap::{targets::Socket, Cap};
+    crate::rt_socket::rt_ring_socket_open(owner_tid)?;
     if len == 0 {
         return Err(IO_ERR_INVALID_PARAM);
     }
@@ -283,6 +296,7 @@ fn net_recv(owner_tid: u32, cap_raw: u32, buf: *mut u8, len: usize) -> OpResult 
 fn ring_socket(owner_tid: u32, cap_raw: u32, need: azos_abi::cap::CapPerms, op: u16) -> Result<i32, i32> {
     use azos_abi::cap::CapHandle;
     use azos_caps::cap::{targets::Socket, Cap};
+    crate::rt_socket::rt_ring_socket_open(owner_tid)?;
     let cap: Cap<Socket> = Cap::from_raw(CapHandle::from_raw(cap_raw));
     let fd = match azos_caps::cap_store::with_table(owner_tid, |t| t.get_op(cap, need, op)) {
         Some(Ok(fd)) => fd as i32,
@@ -327,20 +341,19 @@ fn net_connect(owner_tid: u32, cap_raw: u32, req: &azos_abi::net::ConnectReq) ->
     if d != u64::MAX && deadline_reached(d) {
         return Err(errno(Status::Deadline));
     }
-    let r = azos_net::socket::socket_connect_start(fd, &azos_net::socket::WireAddr::from_native(&req.to));
-    Ok(if r == azos_net::socket::CONNECT_PENDING { 1 } else { r })
+    Ok(azos_net::socket::socket_connect_start(fd, &azos_net::socket::WireAddr::from_native(&req.to)))
 }
 
 /// Resolved again. A revoke ends the entry. No deadline of its own means the SYN retries end it.
-fn net_connect_poll(owner_tid: u32, cap_raw: u32, deadline_ns: u64) -> Option<OpResult> {
+fn net_connect_poll(owner_tid: u32, cap_raw: u32, deadline_ns: u64, attempt: u32) -> Option<OpResult> {
     use azos_abi::cap::CapPerms;
     let fd = match ring_socket(owner_tid, cap_raw, CapPerms::WRITE, azos_abi::invoke::NODE_CONNECT) {
         Ok(fd) => fd,
         Err(e) => return Some(Err(e)),
     };
-    match azos_net::socket::socket_connect_poll(fd) {
+    match azos_net::socket::socket_connect_poll(fd, attempt) {
         azos_net::socket::CONNECT_PENDING if deadline_ns != u64::MAX && deadline_reached(deadline_ns) => {
-            azos_net::socket::socket_connect_abort(fd);
+            azos_net::socket::socket_connect_abort(fd, attempt);
             Some(Ok(errno(Status::TimedOut)))
         }
         azos_net::socket::CONNECT_PENDING => None,
@@ -606,10 +619,25 @@ const fn token_of(idx: usize, gen: u16) -> u32 {
 
 /// The kernel's Domain when the owner has none.
 fn owner_key(owner_tid: u32) -> u32 {
-    let key = azos_sched::idx_for_tid(owner_tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain);
+    let key = owner_domain(owner_tid);
     if key == azos_sched::domain::NONE { azos_devif::block::OWNER_KERNEL } else { key }
 }
 
+
+/// A real-time owner, or a real-time thread running its process's entry, never reaches the block layer: the worker that would run the entry is fair. Refused with `RtProxy` and recorded as the block layer records a real-time task's own request.
+fn block_gate(owner_tid: u32, write: bool, sector: u64) -> Result<(), i32> {
+    let me = crate::denial_record::running_tid();
+    let submitter = (runs_as(owner_tid) && me != owner_tid).then_some(me);
+    for tid in [Some(owner_tid), submitter].into_iter().flatten() {
+        if azos_sched::thread_is_realtime(tid) && !cfg!(feature = "ioring-block-rt-allowed-canary") {
+            let prio = azos_sched::scheduler::task_base_priority(tid).unwrap_or(0);
+            let op = if write { blkdev::RT_OP_WRITE } else { blkdev::RT_OP_READ };
+            record(Rule::RtBlockIo, Verdict::Deny, tid, [prio as u64, op as u64, sector]);
+            return Err(errno(Status::RtProxy));
+        }
+    }
+    Ok(())
+}
 
 fn block_start(owner_tid: u32, badge: u32, write: bool, sector: u64, buf: *const u8, len: usize) -> BlockStart {
     let max = match blkdev::raw_max_sectors() {

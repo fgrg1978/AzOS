@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The stack this image asks for: 20 KiB.
-//! Its deepest static chain is 14.7 KiB (`_start`, `main`, `poll`, `serve`), 18 KiB with the margin.
-//!
-//! lld writes it as the `p_memsz` of the image's `PT_GNU_STACK` header, which
-//! the loader reads (crates/core/sched/src/process.rs, `elf_bounds::stack_bytes`):
-//! no file bytes, no PT_LOAD. An image without one gets Kconfig
-//! `USER_STACK_SIZE_KB`. tools/lint/user_stacks.py checks the figure against the
-//! image's deepest static call chain.
+//! The stack this image asks for: 20 KiB. Its deepest static chain is 14.7 KiB, 18 KiB with the margin.
+//! lld writes that as `p_memsz` of `PT_GNU_STACK` (no file bytes, no PT_LOAD). Without the header the loader uses `USER_STACK_SIZE_KB`.
 
 fn main() {
     println!("cargo:rustc-link-arg-bins=-zstack-size={}", 20 * 1024);

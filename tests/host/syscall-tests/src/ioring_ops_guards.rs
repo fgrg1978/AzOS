@@ -1375,12 +1375,12 @@ mod queued_blocks {
         OBSERVED.lock().unwrap_or_else(|e| e.into_inner()).push((sector, count));
     }
 
-    fn device() -> Vec<(bool, u64, u32, Vec<u8>)> {
+    pub(super) fn device() -> Vec<(bool, u64, u32, Vec<u8>)> {
         DEVICE.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Partition 0 is LBA 2048 + 4096 (badge 1). Partition 1 is LBA 8192 + 1024 (badge 2). Commands are 8 sectors.
-    fn scene() {
+    pub(super) fn scene() {
         partition::reset_for_tests();
         let none = Partition { start: 0, sectors: 0, mbr_type: 0 };
         let mut parts = [none; MAX_PARTS];
@@ -1400,7 +1400,7 @@ mod queued_blocks {
         while (KERNEL_IORING_OPS.block_service)() {}
     }
 
-    fn done() {
+    pub(super) fn done() {
         drain_layer();
         set_blk_probe(None);
         set_raw_layer(None, false);

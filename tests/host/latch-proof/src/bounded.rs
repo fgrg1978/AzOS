@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The same statements as `proofs.rs`, over an enumerated state space, so the
-//! host suite checks them where Kani is not installed. The bound: runs of
-//! `DEPTH` operations from `STARTS`, every `seen` drawn from the words the run
-//! has met plus `EDGE_ARMINGS`; every pair of warrants over `NONCES`.
+//! The same statements as `proofs.rs`, enumerated here because Kani is not installed.
 
 use crate::estop::{self, ReleaseTarget, RELEASE_CONTEXT, RELEASE_MSG_LEN, RELEASE_PURPOSE_HOLD, RELEASE_PURPOSE_LATCH};
 use crate::model::{self, Op, Sig};
@@ -19,8 +16,7 @@ const STARTS: [u64; 12] = [
 /// Arming numbers offered besides the ones a run has met, 2^63 and above among them.
 const EDGE_ARMINGS: [u64; 5] = [0, 1, (1 << 63) - 1, 1 << 63, u64::MAX];
 
-/// The latch word is one process-wide static, the operator key and nonce floor
-/// another: one test at a time.
+/// The latch word is one process-wide static, the operator key and nonce floor another, so one test at a time.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 fn run(start: u64, seq: &mut Vec<Op>, arming_pool: &mut Vec<u64>, visited: &mut u64) {
@@ -119,8 +115,7 @@ fn key() -> SigningKey {
     SigningKey::from_bytes(&[7u8; 32])
 }
 
-/// The operator's warrant: the layout `estop::release_message` builds, over the
-/// all-zero device id of a development build.
+/// The operator's warrant, in the layout `estop::release_message` builds, over the all-zero device id of a development build.
 fn sign(target: ReleaseTarget, nonce: u64) -> Sig {
     let (purpose, kind, subject, arming) = match target {
         ReleaseTarget::Latch { arming } => (RELEASE_PURPOSE_LATCH, 0, 0, arming),

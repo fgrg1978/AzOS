@@ -1,28 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Speculative chains (Kconfig `EFFECT_SPECULATION`). [`hold`] dry-runs the
-//! gate and keeps a passing effect instead of issuing it. [`commit`] replays
-//! each step through the caller's gate, so a tighter envelope or a latched
-//! e-stop since the hold refuses it. The first refusal ends the chain; a step
-//! that ran stays (not a transaction). [`abort`] and [`sweep`] drop a chain,
-//! the latter past `EFFECT_SPEC_WINDOW_MS`. A [`Class::Safe`] effect is never
-//! held. At most `EFFECT_SPEC_HELD` effects per Domain and `EFFECT_SPEC_DOMAINS`
-//! Domains, static.
-//!
-//! Records are `Rule::Speculative`, numbers `[phase, effect, detail]` with
-//! `effect` = `kind << 8 | class`: hold (step), issued commit step, drop
-//! (count), limit, dry-run refusal (`rule << 8 | why`), and halt. A gate
-//! refusal keeps the gate's own receipt.
+//! The first refusal ends the chain; a step that ran stays (not a transaction). A [`Class::Safe`] effect is never held.
+//! `Rule::Speculative` numbers are `[phase, effect, detail]` with `effect` = `kind << 8 | class`. A gate refusal keeps the gate's own receipt.
 
 use azos_decision::{Rule, Verdict};
 
 use crate::effect_gate::{self, Class, Effect, Timing};
 
-/// Effects one Domain may hold (Kconfig `EFFECT_SPEC_HELD`).
 pub const HELD_MAX: usize = azos_limits::EFFECT_SPEC_HELD as usize;
-/// Domains that may hold a chain at once (Kconfig `EFFECT_SPEC_DOMAINS`).
 pub const DOMAINS: usize = azos_limits::EFFECT_SPEC_DOMAINS as usize;
-/// Longest a chain may stay held, in milliseconds (Kconfig `EFFECT_SPEC_WINDOW_MS`).
 pub const WINDOW_MS: u64 = azos_limits::EFFECT_SPEC_WINDOW_MS as u64;
 
 pub const PHASE_HOLD: u64 = 1;
@@ -45,7 +31,7 @@ const EMPTY: Held = Held {
     t: Timing::NONE,
 };
 
-/// One Domain's chain. `domain` 0 is a free slot.
+/// `domain` 0 is a free slot.
 struct Chain {
     domain: u32,
     n: usize,
@@ -74,22 +60,17 @@ fn note(verdict: Verdict, tid: u32, phase: u64, effect: u64, detail: u64) -> u64
     azos_decision::record_receipt(Rule::Speculative, verdict, tid, [phase, effect, detail])
 }
 
-/// Why [`hold`] did not keep an effect.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HoldError {
     /// A stop: never held. The caller issues it through the gate now.
     Straight,
-    /// The gate would refuse the effect now (the receipt is the dry run's,
-    /// `id` the `Rule::Speculative` record that carries it).
+    /// The gate would refuse the effect now (the receipt is the dry run's, `id` the `Rule::Speculative` record that carries it).
     Refused { id: u64, dry: effect_gate::Receipt },
-    /// The Domain's chain is at its limit, or no chain is free for it. `id`
-    /// is the record.
+    /// The Domain's chain is at its limit, or no chain is free for it. `id` is the record.
     Full { id: u64 },
 }
 
-/// Hold `e` for `domain`: the effect gate's admission as it stands now, and
-/// the effect kept for [`commit`] when it would pass. Returns the chain's
-/// length. Issues nothing and queues no effect record.
+/// The gate's admission as it stands now, kept for [`commit`] when it would pass. Issues nothing and queues no effect record.
 pub fn hold(domain: u32, e: &Effect, t: &Timing, now: u64) -> Result<usize, HoldError> {
     #[cfg(not(feature = "spec-hold-safe-canary"))]
     if e.class == Class::Safe {
@@ -141,29 +122,22 @@ pub fn hold(domain: u32, e: &Effect, t: &Timing, now: u64) -> Result<usize, Hold
     }
 }
 
-/// What one step of a [`commit`] came to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Replay {
     /// The gate admitted it and the device op ran.
     Issued,
-    /// The machine is halted (a latched e-stop, containment): the device
-    /// layer refuses motion on its own and writes no record.
+    /// The machine is halted (a latched e-stop, containment): the device layer refuses motion on its own and writes no record.
     Halted,
     /// The gate refused it; the decision record id of its receipt.
     Refused(u64),
-    /// The host does not let this step run for the committer: the capability
-    /// for its device is not held now, its holder is gone or in another
-    /// Domain, or no device serves it. Recorded here, so the step has a receipt.
+    /// The host does not let this step run for the committer: the capability for its device is not held now, its holder is gone or in another Domain, or no device serves it. Recorded here, so the step has a receipt.
     Denied,
 }
 
-/// The end of a chain.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Report {
-    /// Steps that were issued.
     pub issued: u32,
-    /// Steps dropped without being tried: after a refusal, or all of them
-    /// for a chain whose deadline had passed.
+    /// Steps dropped without being tried: after a refusal, or all of them for a chain whose deadline had passed.
     pub dropped: u32,
     /// The step the chain stopped at and its receipt (a decision record id).
     pub stopped: Option<(u32, u64)>,
@@ -171,22 +145,19 @@ pub struct Report {
     pub expired: bool,
 }
 
-/// The chain's age mark and length, if `domain` holds one.
 fn peek(domain: u32) -> Option<(u64, usize, u32)> {
     let chains = CHAINS.lock();
     let c = chains.iter().find(|c| c.domain == domain && c.n != 0)?;
     Some((c.since, c.n, c.items[0].e.tid))
 }
 
-/// Step `i` of the chain and its current length: one copy of one effect, so a
-/// long chain is never copied whole onto the caller's stack.
+/// One copy of one effect, so a long chain is never copied whole onto the caller's stack.
 fn item(domain: u32, i: usize) -> Option<(Held, usize)> {
     let chains = CHAINS.lock();
     let c = chains.iter().find(|c| c.domain == domain && c.n > i)?;
     Some((c.items[i], c.n))
 }
 
-/// Empty `domain`'s chain and give its slot back; the length it had.
 fn clear(domain: u32) -> usize {
     let mut chains = CHAINS.lock();
     chains.iter_mut().find(|c| c.domain == domain).map_or(0, |c| {
@@ -197,8 +168,7 @@ fn clear(domain: u32) -> usize {
     })
 }
 
-/// End `domain`'s chain if it holds no step past `step`; `false` if another
-/// hold arrived and the commit has more to do.
+/// `false` if another hold arrived and the commit has more to do.
 fn finish(domain: u32, step: usize) -> bool {
     let mut chains = CHAINS.lock();
     match chains.iter_mut().find(|c| c.domain == domain) {
@@ -212,11 +182,8 @@ fn finish(domain: u32, step: usize) -> bool {
     }
 }
 
-/// Issue `domain`'s chain in order. `replay` is the host's normal gate for
-/// one step, called with the effect and its timing; a refusal or a halted
-/// machine ends the chain there. Nothing held: an empty report. An effect held
-/// by another task of the Domain while the commit runs is one more step (the
-/// chain is bounded by [`HELD_MAX`] either way).
+/// Issue `domain`'s chain in order. A refusal or a halted machine ends the chain there. Nothing held: an empty report.
+/// An effect held by another task of the Domain while the commit runs is one more step (the chain is bounded by [`HELD_MAX`] either way).
 pub fn commit(domain: u32, now: u64, mut replay: impl FnMut(&Effect, &Timing) -> Replay) -> Report {
     let mut r = Report { issued: 0, dropped: 0, stopped: None, expired: false };
     let Some((since, n, tid)) = peek(domain) else { return r };
@@ -231,8 +198,7 @@ pub fn commit(domain: u32, now: u64, mut replay: impl FnMut(&Effect, &Timing) ->
     while let Some((h, n)) = item(domain, step) {
         let effect = effect_word(&h.e);
         let res = replay(&h.e, &h.t);
-        // Canary: the hold's admission is trusted, so a step the gate now
-        // refuses is counted as issued.
+        // Canary: the hold's admission is trusted, so a step the gate now refuses is counted as issued.
         #[cfg(feature = "spec-commit-trusts-hold-canary")]
         let res = Replay::Issued;
         match res {
@@ -267,7 +233,6 @@ pub fn commit(domain: u32, now: u64, mut replay: impl FnMut(&Effect, &Timing) ->
     r
 }
 
-/// Drop `domain`'s chain; returns how many effects it held.
 pub fn abort(domain: u32) -> u32 {
     let Some((_, _, tid)) = peek(domain) else { return 0 };
     let n = clear(domain);
@@ -275,8 +240,7 @@ pub fn abort(domain: u32) -> u32 {
     n as u32
 }
 
-/// The watchdog's pass: drop every chain held past its deadline, one record
-/// each. Returns how many chains it dropped.
+/// Drop every chain held past its deadline, one record each.
 pub fn sweep(now: u64) -> u32 {
     if cfg!(feature = "spec-no-abort-canary") {
         return 0;
@@ -298,12 +262,10 @@ pub fn sweep(now: u64) -> u32 {
     k as u32
 }
 
-/// Effects `domain` holds now.
 pub fn held_count(domain: u32) -> usize {
     CHAINS.lock().iter().find(|c| c.domain == domain).map_or(0, |c| c.n)
 }
 
-/// Host tests: forget every chain.
 #[cfg(not(target_os = "none"))]
 pub fn clear_for_test() {
     for c in CHAINS.lock().iter_mut() {

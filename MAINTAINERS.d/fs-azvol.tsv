@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# fs-azvol: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+crates/fs/src/azvol/**	fs-azvol
+kernel/src/boot/azvol.rs	fs-azvol
+tests/host/fs-tests/src/azvol_mount.rs	fs-azvol
+tools/lint/areas/fs-azvol/**	fs-azvol

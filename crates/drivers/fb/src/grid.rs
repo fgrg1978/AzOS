@@ -1,17 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The text grid behind the framebuffer console: a ring of rows, a cursor,
-//! scrolling and the dirty rectangle a flush has to redraw. No hardware here;
-//! the host tests run the scroll and dirty-rect math directly.
-//!
-//! **The terminal server's window onto it.** With a screen region attached
-//! ([`Grid::attach_screen`], `azos_input_wire::screen`) the grid also
-//! publishes what is on the screen (the rows, and whether each wrapped), keeps
-//! the lines that scrolled off in a bounded scrollback, and notes the mouse
-//! reporting modes programs ask for (`ESC [ ? 1000/1002/1003/1006 h|l`). In
-//! return a flush draws the overlay the server asked for: a pointer cell and a
-//! selection in inverse video, and the view scrolled back into the scrollback.
-//! The overlay is drawn over the text and never written into it.
+//! Text grid behind the framebuffer console: rows in a ring, a cursor, scrolling, and the dirty rectangle a flush redraws.
+//! An attached screen is sent the rows and a bounded scrollback. Mouse reporting (`ESC [ ? 1000/1002/1003/1006 h|l`) is recorded. Flush paints the server's overlay over the text and does not store it in the grid.
 
 use crate::font::{CELL_H, CELL_W};
 use crate::pixel::Surface;
@@ -19,7 +9,7 @@ use azos_input_wire::screen::{
     Overlay, Publisher, MOUSE_DRAG, MOUSE_MOTION, MOUSE_PRESS, MOUSE_SGR,
 };
 
-/// How many text cells fit a pixel size.
+/// How many cells of `cell` pixels fit in `pixels`.
 pub const fn cells(pixels: usize, cell: usize) -> usize {
     pixels / cell
 }
@@ -50,7 +40,6 @@ impl Dirty {
     }
 }
 
-/// Escape-sequence state.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Esc {
     None,
@@ -58,23 +47,22 @@ enum Esc {
     Csi,
 }
 
-/// A `COLS` x `ROWS` capacity text grid, of which the first `cols` x `rows`
-/// are in use (the framebuffer decides at `init`).
+/// A `COLS` x `ROWS` capacity text grid. The first `cols` x `rows` are in use.
 pub struct Grid<const COLS: usize, const ROWS: usize> {
     cells: [[u8; COLS]; ROWS],
-    /// Per storage row: it ended by auto-wrap, the text goes on in the next.
+    /// Set on a storage row that ended by wrapping, so the text continues on the next row.
     wrapped: [bool; ROWS],
     pub cols: usize,
     pub rows: usize,
-    /// Storage row shown as screen row 0.
+    /// Storage index drawn as screen row 0.
     pub top: usize,
     pub cx: usize,
     pub cy: usize,
     pub dirty: Dirty,
-    /// Screens scrolled by one line so far.
+    /// Lines scrolled off the top so far.
     pub scrolls: u64,
     esc: Esc,
-    /// The CSI being read: `?` seen, the finished parameters, the one being read.
+    /// CSI in progress: private `?` seen, parameters already stored, and the parameter being read.
     csi_private: bool,
     csi_params: [u32; 4],
     csi_n: usize,
@@ -83,11 +71,11 @@ pub struct Grid<const COLS: usize, const ROWS: usize> {
     screen: Option<Publisher>,
     /// Mouse reporting modes set on the console (`MOUSE_*`).
     mouse: u32,
-    /// The server's last mode-clear count the grid acted on.
+    /// Last mode-clear count from the server that this grid has applied.
     clear_seen: u32,
     /// `prepare` ran since the last `flush` finished.
     prepared: bool,
-    /// The overlay drawn on the screen now, and the one asked for.
+    /// Overlay on screen now. `want` below is the one requested.
     shown: Overlay,
     want: Overlay,
 }
@@ -118,9 +106,7 @@ impl<const COLS: usize, const ROWS: usize> Grid<COLS, ROWS> {
         }
     }
 
-    /// Publish the screen into `p` from now on: its dimensions, what is on
-    /// the screen now, and the lines that scroll off from here. Replaces a
-    /// screen already attached.
+    /// Publish size, the visible screen, and lines that scroll off into `p`. Replaces a screen already attached.
     pub fn attach_screen(&mut self, mut p: Publisher) {
         p.set_dims(self.cols as u32, self.rows as u32);
         self.mouse = 0;
@@ -132,13 +118,11 @@ impl<const COLS: usize, const ROWS: usize> Grid<COLS, ROWS> {
         self.dirty.all = true;
     }
 
-    /// The mouse modes programs have set on the console.
     pub fn mouse_mode(&self) -> u32 {
         self.mouse
     }
 
-    /// Size the grid for a surface in pixels (clamped to the capacity) and
-    /// clear it. Returns `false` when not even one cell fits.
+    /// Size the grid to a pixel surface, clamped to the capacity, and clear it. `false` when not even one cell fits.
     pub fn resize(&mut self, width: usize, height: usize) -> bool {
         self.cols = cells(width, CELL_W).min(COLS);
         self.rows = cells(height, CELL_H).min(ROWS);
@@ -162,13 +146,11 @@ impl<const COLS: usize, const ROWS: usize> Grid<COLS, ROWS> {
         (self.top + row) % self.rows
     }
 
-    /// The character at screen cell (`col`, `row`).
     pub fn at(&self, col: usize, row: usize) -> u8 {
         self.cells[self.slot(row)][col]
     }
 
-    /// Move to the start of the next row. `wrap`: the row is left because the
-    /// text ran past the last column, not because the writer ended the line.
+    /// Move to the start of the next row. `wrap` is set when the cursor ran past the last column. An explicit end of line passes false.
     fn newline(&mut self, wrap: bool) {
         let leaving = self.slot(self.cy);
         self.wrapped[leaving] = wrap;
@@ -189,7 +171,7 @@ impl<const COLS: usize, const ROWS: usize> Grid<COLS, ROWS> {
         }
     }
 
-    /// A finished CSI sequence: the mouse modes are the only thing kept.
+    /// A finished CSI sequence. Mouse-reporting modes are the only part kept.
     fn csi_done(&mut self, fin: u8) {
         if self.csi_n < self.csi_params.len() {
             self.csi_params[self.csi_n] = self.csi_cur;
@@ -219,10 +201,8 @@ impl<const COLS: usize, const ROWS: usize> Grid<COLS, ROWS> {
         }
     }
 
-    /// Consume console bytes: printable ASCII is stored, `\n` `\r` `\t`
-    /// and backspace move the cursor, ANSI CSI sequences are skipped (the
-    /// mouse reporting modes are noted on the way), and NUL is ignored: it is
-    /// the byte the terminal server writes to have the overlay redrawn.
+    /// Printable ASCII is stored. Newline, CR, tab, and backspace move the cursor. ANSI CSI is consumed on the way, and mouse-reporting modes are recorded.
+    /// NUL is ignored. The terminal server writes it so the overlay gets redrawn.
     pub fn put_bytes(&mut self, bytes: &[u8]) {
         if self.cols == 0 || self.rows == 0 {
             return;
@@ -285,13 +265,12 @@ impl<const COLS: usize, const ROWS: usize> Grid<COLS, ROWS> {
         self.cx += 1;
     }
 
-    /// Rows `r0..=r1` of the view need drawing.
     fn mark_rows(&mut self, r0: usize, r1: usize) {
         self.dirty.mark(0, r0.min(self.rows - 1));
         self.dirty.mark(self.cols - 1, r1.min(self.rows - 1));
     }
 
-    /// The overlay changed from `shown` to `want`: mark what must be redrawn.
+    /// Mark cells that need redrawing after the overlay changed.
     fn mark_overlay(&mut self) {
         let (a, b) = (self.shown, self.want);
         if a.view_off != b.view_off {
@@ -302,8 +281,7 @@ impl<const COLS: usize, const ROWS: usize> Grid<COLS, ROWS> {
             self.mark_rows(r as usize, r as usize);
         }
         let cols = self.cols as u32;
-        // Cells whose highlight changed lie between the two starts and between
-        // the two ends; with only one selection, all of it.
+        // Highlight changes fall between the two starts and between the two ends. A single selection is marked in full.
         let span = |lo: u32, hi: u32, me: &mut Self| me.mark_rows((lo / cols) as usize, (hi / cols) as usize);
         match (a.sel, b.sel) {
             (Some((l1, h1)), Some((l2, h2))) => {
@@ -319,10 +297,8 @@ impl<const COLS: usize, const ROWS: usize> Grid<COLS, ROWS> {
         }
     }
 
-    /// What a draw starts with, once per flush: take the screen region's mode
-    /// clear and overlay, publish the rows that changed, mark what the overlay
-    /// changed. `dirty_pixels` runs it first so that its rectangle is the
-    /// one `flush` draws; `flush` then finds it done.
+    /// Once per flush. Read the mode-clear count and the overlay, publish dirty rows, and mark cells the overlay change covers.
+    /// `dirty_pixels` runs this first, so the rectangle it returns is the one `flush` draws. `flush` then finds the work done.
     fn prepare(&mut self) {
         if self.prepared {
             return;
@@ -346,7 +322,6 @@ impl<const COLS: usize, const ROWS: usize> Grid<COLS, ROWS> {
         }
     }
 
-    /// Publish the rows that changed to the screen region.
     fn publish(&mut self) {
         let Some(p) = &mut self.screen else { return };
         let (r0, r1) = if self.dirty.all { (0, self.rows - 1) } else { (self.dirty.r0, self.dirty.r1.min(self.rows - 1)) };
@@ -357,11 +332,8 @@ impl<const COLS: usize, const ROWS: usize> Grid<COLS, ROWS> {
         p.bump_seq();
     }
 
-    /// The pixel rectangle `flush` would redraw now, `None` when it would draw
-    /// nothing: the console reports it to the display before the flush marks
-    /// the grid clean. It first settles what `flush` settles (the screen
-    /// region, the overlay's changes), so a pointer or a selection that moved
-    /// is in the rectangle; the `flush` that follows does not do it again.
+    /// Pixel rectangle `flush` would redraw, or `None` if there is nothing to draw. The console reads this before `flush` clears the dirty marks.
+    /// Runs the same settle as `flush`, so a moved pointer or selection is inside the rectangle. The `flush` that follows does not settle again.
     pub fn dirty_pixels(&mut self) -> Option<crate::Rect> {
         if self.cols == 0 || self.rows == 0 {
             return None;
@@ -382,9 +354,7 @@ impl<const COLS: usize, const ROWS: usize> Grid<COLS, ROWS> {
         })
     }
 
-    /// Draw what changed onto `surf`, then mark the grid clean. Returns the
-    /// number of cells drawn. Publishes the changed rows to the screen region
-    /// and draws the overlay the terminal server asked for.
+    /// Draw the dirty cells onto `surf`, publish those rows, and paint the overlay the server asked for. Then mark the grid clean. Returns the cell count.
     pub fn flush(&mut self, surf: &Surface, fg: u32, bg: u32) -> usize {
         if self.cols == 0 || self.rows == 0 {
             return 0;

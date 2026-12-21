@@ -1,20 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The initiator side of the SCSI command set: what a USB mass-storage host
-//! driver sends and reads back.
-//!
-//! The commands are the ones the target side ([`crate::target`]) answers, so a
-//! stick that serves them can be driven, and the gadget decodes what this
-//! builds (`tests/host/scsi-tests` round-trips every CDB through
-//! [`crate::target::parse_scsi_command`]):
-//! TEST UNIT READY, REQUEST SENSE, INQUIRY, READ CAPACITY(10), READ(10),
-//! WRITE(10) and SYNCHRONIZE CACHE(10). No 16-byte CDB exists here either: a
-//! medium over 2^32 blocks answers READ CAPACITY(10) with `0xFFFFFFFF` and is
-//! refused ([`CapacityError::TooLarge`]), not driven by its first 2 TiB.
-//!
-//! Nothing here moves data or waits: a [`Cdb`] goes into a CBW
-//! ([`Cdb::cbw`]) and the bytes that come back are parsed by the functions
-//! below.
+//! SCSI initiator commands a USB mass-storage host sends, and parsers for what comes back. Nothing here moves data or waits.
+//! There is no 16-byte CDB. A medium over 2^32 blocks answers READ CAPACITY(10) with `0xFFFFFFFF` and is refused ([`CapacityError::TooLarge`]), not driven as its first 2 TiB.
 
 use crate::bbb::{Cbw, CBW_CDB_MAX_LEN, CBW_DIR_IN, CBW_DIR_OUT};
 use crate::target::{
@@ -91,17 +78,14 @@ impl Cdb {
         Cdb::of(10, b)
     }
 
-    /// SYNCHRONIZE CACHE(10) of the whole medium (LBA 0, 0 blocks = to the
-    /// end), not IMMED: the status comes when the cache is on the medium.
+    /// SYNCHRONIZE CACHE(10) of the whole medium (LBA 0, 0 blocks means to the end), with IMMED clear so the status comes when the cache is on the medium.
     pub const fn synchronize_cache_10() -> Cdb {
         let mut b = [0u8; CBW_CDB_MAX_LEN];
         b[0] = SCSI_OP_SYNCHRONIZE_CACHE_10;
         Cdb::of(10, b)
     }
 
-    /// The CBW that carries this command: `data_len` bytes of data stage, from
-    /// the device when `dir_in`, to it otherwise (`data_len` 0: none), on LUN
-    /// 0 (this side drives LUN 0 only).
+    /// The CBW for this command: `data_len` bytes of data stage, from the device when `dir_in` and to it otherwise. `data_len` 0 means no data. LUN 0 only.
     pub fn cbw(&self, tag: u32, data_len: u32, dir_in: bool) -> Cbw {
         Cbw {
             tag,
@@ -114,7 +98,6 @@ impl Cdb {
     }
 }
 
-/// The fields of the standard INQUIRY data a driver acts on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Inquiry {
     /// Peripheral qualifier (0: a device is connected to the logical unit).
@@ -139,8 +122,7 @@ impl Inquiry {
     }
 }
 
-/// Parse standard INQUIRY data. `None` when it is shorter than the 36 bytes
-/// that carry the identification strings.
+/// Parse standard INQUIRY data. `None` when it is shorter than the 36 bytes that carry the identification strings.
 pub fn parse_inquiry(data: &[u8]) -> Option<Inquiry> {
     if data.len() < INQUIRY_LEN {
         return None;
@@ -170,15 +152,12 @@ pub struct Capacity {
 pub enum CapacityError {
     /// Fewer than 8 bytes.
     Short,
-    /// The last LBA is `0xFFFFFFFF`: the medium is larger than a 10-byte CDB
-    /// addresses and only READ CAPACITY(16) says how much.
+    /// The last LBA is `0xFFFFFFFF`. The medium is larger than a 10-byte CDB addresses, and only READ CAPACITY(16) says how much.
     TooLarge,
-    /// A block size other than 512 (a 4Kn bridge): the block layer's sector
-    /// is 512 bytes.
+    /// A block size other than 512 (a 4Kn bridge). The block layer's sector is 512 bytes.
     BlockLen(u32),
 }
 
-/// Parse READ CAPACITY(10) data.
 pub fn parse_read_capacity_10(data: &[u8]) -> Result<Capacity, CapacityError> {
     if data.len() < READ_CAPACITY_10_LEN {
         return Err(CapacityError::Short);
@@ -194,9 +173,8 @@ pub fn parse_read_capacity_10(data: &[u8]) -> Result<Capacity, CapacityError> {
     Ok(Capacity { sectors: last as u64 + 1 })
 }
 
-/// Parse sense data, fixed format (response code 0x70 / 0x71) or descriptor
-/// format (0x72 / 0x73). `None` for anything else or when too short to hold
-/// the key, ASC and ASCQ.
+/// Parse sense data, fixed format (response code 0x70 or 0x71) or descriptor format (0x72 or 0x73).
+/// `None` for anything else, or when the data is too short to hold the key, ASC and ASCQ.
 pub fn parse_sense(data: &[u8]) -> Option<Sense> {
     match *data.first()? & 0x7F {
         0x70 | 0x71 if data.len() >= 14 => Some(Sense { key: data[2] & 0x0F, asc: data[12], ascq: data[13] }),
@@ -214,14 +192,12 @@ impl Sense {
     pub const fn is_unit_attention(&self) -> bool {
         self.key == 0x06
     }
-    /// The medium is not the one the host last saw: UNIT ATTENTION 28h
-    /// (not-ready to ready, medium may have changed), or NOT READY 3Ah
-    /// (medium not present). A reset (29h) is not one.
+    /// The medium is not the one the host last saw. UNIT ATTENTION 28h means not-ready to ready (the medium may have changed), and NOT READY 3Ah means the medium is not present.
+    /// A reset (29h) is not a medium change.
     pub const fn is_medium_change(&self) -> bool {
         (self.key == 0x06 && self.asc == 0x28) || (self.key == 0x02 && self.asc == 0x3A)
     }
-    /// ILLEGAL REQUEST / INVALID COMMAND OPERATION CODE: the device does not
-    /// implement the command.
+    /// ILLEGAL REQUEST / INVALID COMMAND OPERATION CODE. The device does not implement the command.
     pub const fn is_invalid_opcode(&self) -> bool {
         self.key == 0x05 && self.asc == 0x20
     }

@@ -26,6 +26,31 @@ impl PortLink {
     }
 }
 
+/// Host-test seam: a step another CPU takes at a chosen point of a race.
+#[cfg(test)]
+pub struct TestHook(std::sync::Mutex<Option<fn()>>);
+
+#[cfg(test)]
+impl TestHook {
+    pub const fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+
+    pub fn set(&self, step: Option<fn()>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = step;
+    }
+
+    /// Runs the step; `once` disarms it first.
+    pub fn run(&self, once: bool) {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let step = if once { g.take() } else { *g };
+        drop(g);
+        if let Some(f) = step {
+            f()
+        }
+    }
+}
+
 /// What a source object answered to a request to store a link.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LinkSet {

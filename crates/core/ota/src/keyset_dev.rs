@@ -1,63 +1,47 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The device's update key set (Kconfig `KEY_ROTATION`).
-//!
-//! Replay, apply, and the chain bound live in `trust.rs`. The design is
-//! `Documentation/design/key-rotation.md`.
-//!
-//! Records sit back to back in two mirrors, `/KEYSET.A` and `/KEYSET.B`.
-//! [`key_set_load`] replays them before anything is verified. [`key_set_apply`]
-//! checks a new record against the set in force, writes it to the mirror that
-//! was not kept, then raises BOOTMETA's `min_key_epoch` and `min_key_seq`.
-//! That order matters. A cut leaves the chain ahead of the floor, never the
-//! floor ahead of the chain. Outcomes go to the caller's `each`. This crate
-//! does not link the decision log.
+//! Persist the chain before raising BOOTMETA floors, so a cut cannot leave the floor ahead.
 
 use crate::secure_boot::{MODULE_PUBKEY, ROOT_PUBKEY, SECURE_BOOT_PUBKEY};
 use crate::trust::{self, InForce, CHAIN_MAX};
 use azos_crypto::keyset::{KeySet, Outcome, Refusal, Role, RoleKeys};
+use crate::key_floor::KeyFloors;
 use crate::trust::Judged;
 use azos_sync::claim::Claim;
 use azos_sync::spinlock::SpinLock;
 
-/// Entries the set holds at most (Kconfig `KEY_SET_MAX`).
 pub const KEY_SET_N: usize = azos_limits::KEY_SET_MAX;
 
 type Set = KeySet<KEY_SET_N>;
 
-/// Chain mirrors. Root-relative for `fat32_open`, `/fat`-prefixed for the VFS.
-/// A record is written whole to the mirror that was not kept, so a cut cannot
-/// touch the chain the device is running.
+/// `CHAIN_PATHS` are FAT-root relative; the VFS uses the `/fat` prefix.
+/// Write the other mirror whole so a cut leaves the kept chain intact.
 const CHAIN_PATHS: [&[u8]; 2] = [b"/KEYSET.A", b"/KEYSET.B"];
 const CHAIN_VFS_PATHS: [&[u8]; 2] = [b"/fat/KEYSET.A", b"/fat/KEYSET.B"];
-/// The recovery slot's signature file.
 const RECOVERY_SIG_PATH: &[u8] = b"/KERN_R.SIG";
 
-/// The set in force; the embedded key alone until the boot has replayed the chain.
+/// The embedded key is the only key in force until boot replays the chain.
 static SET: SpinLock<InForce<KEY_SET_N>> = SpinLock::new(InForce::Unloaded);
-/// The mirrors' bytes while they are read or written: one user at a time, refused
-/// rather than waited for.
+/// One user at a time; a competing claim is refused.
 static CHAIN: Claim<[[u8; CHAIN_MAX]; 2]> = Claim::new([[0; CHAIN_MAX]; 2]);
 
 fn anchor() -> Set {
     Set::anchors(&SECURE_BOOT_PUBKEY, &MODULE_PUBKEY, &ROOT_PUBKEY)
 }
 
-/// The keys that may sign this device's updates now.
 #[must_use]
 pub fn trusted_keys() -> impl azos_crypto::sig::TrustedKeys {
     let held = *SET.lock();
     held.keys(anchor)
 }
 
-/// The keys that may sign a native driver module now: the set's module keys.
 #[must_use]
 pub fn module_keys() -> RoleKeys<KEY_SET_N> {
     let held = *SET.lock();
     held.keys(anchor).of(Role::Module)
 }
 
-/// The file at `path` (a root-relative name) into `out`: how many bytes, `0` for none or no volume.
+/// Read a root-relative file into `out`; return 0 for no file or volume.
 fn read_file(path: &[u8], out: &mut [u8]) -> usize {
     use azos_fs::{fat32_close, fat32_mount_volume, fat32_open, fat32_read, open_flags};
     let Ok(vol) = fat32_mount_volume() else { return 0 };
@@ -73,23 +57,17 @@ fn read_file(path: &[u8], out: &mut [u8]) -> usize {
     n
 }
 
-/// What the boot's replay found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeySetStatus {
-    /// Records applied.
     pub applied: u32,
-    /// Where the chain stopped being good (byte offset) and why.
+    /// Byte offset and reason at the first refused part of the chain.
     pub stopped: Option<(usize, Refusal)>,
-    /// The key epoch floor in force.
     pub floor: u32,
-    /// Keys that verify.
     pub verifying: usize,
-    /// The last record applied.
     pub seq: u32,
     /// The chain is shorter than BOOTMETA remembers: no record is applied until it is restored.
     pub cut: bool,
-    /// The first eight bytes of the genesis value, big endian: what the first record must link to
-    /// (`keyset_record.py genesis` prints the same for the keys a signer names).
+    /// First eight genesis bytes, big endian, to which the first record must link.
     pub genesis8: u64,
 }
 
@@ -99,17 +77,12 @@ fn status_of(set: &Set, applied: u32, stopped: Option<(usize, Refusal)>, cut: bo
     KeySetStatus { applied, stopped, floor: set.floor(), verifying: set.verifying(), seq: set.seq(), cut, genesis8 }
 }
 
-/// Replay both mirrors against BOOTMETA's floors and the recovery rule.
-/// `with` gets the replay and the rule.
-///
-/// A refused BOOTMETA has no floor this build can read. The chain alone says
-/// what it reaches, so the signed recovery image still verifies. The chain
-/// cannot be called cut until BOOTMETA is repaired.
+/// Replay both mirrors; refused BOOTMETA supplies no floor and cannot establish a cut chain.
 fn replay_both<T>(
     chain: &[[u8; CHAIN_MAX]; 2],
     lens: [usize; 2],
     each: impl FnMut(&Judged),
-    with: impl FnOnce(trust::Mirrors<KEY_SET_N>, &trust::RecoveryRule<'_>) -> T,
+    with: impl FnOnce(trust::Mirrors<KEY_SET_N>, &trust::RecoveryRule<'_>, KeyFloors) -> T,
 ) -> T {
     let meta = match crate::ota_read_boot_meta() {
         m if m.refused => crate::BootMeta::default(),
@@ -117,12 +90,12 @@ fn replay_both<T>(
     };
     let mut r_sig = [0u8; azos_crypto::sig::RSIG_FILE_MAX];
     let n = read_file(RECOVERY_SIG_PATH, &mut r_sig);
-    let rule = trust::RecoveryRule::new(&r_sig[..n], meta.min_key_seq, crate::secure_boot::secure_boot_enforced_at_compile_time());
-    let mut m = trust::replay_mirrors::<KEY_SET_N>(
-        &anchor(), [&chain[0][..lens[0]], &chain[1][..lens[1]]], meta.min_key_epoch, meta.min_key_seq, &rule, each,
+    let (m, rule, proven) = trust::replay_held::<KEY_SET_N>(
+        &anchor(), [&chain[0][..lens[0]], &chain[1][..lens[1]]],
+        [meta.min_key_epoch, meta.min_mod_key_epoch, meta.min_key_seq], crate::key_floor::keys(), &r_sig[..n],
+        crate::REQUIRE_SIG, each,
     );
-    m.replay.set.lift_floor_of(Role::Module, meta.min_mod_key_epoch);
-    let out = with(m, &rule);
+    let out = with(m, &rule, proven);
     if rule.passed_unprotected() {
         let why = if n == 0 { "KERN_R.SIG is missing" } else { "KERN_R.SIG names no key of the set" };
         azos_records::kwarn!("[KEYS] no recovery signature to protect ({}): a record that retires a key was applied unchecked", why);
@@ -130,51 +103,46 @@ fn replay_both<T>(
     out
 }
 
-/// Replay the chain from the embedded key and store that as the set in force.
-/// Boot calls this before the first verification. `each` sees every outcome.
-/// A busy claim leaves the empty set, so nothing verifies. It does not fall
-/// back to the embedded key. Floors the chain reaches are held in BOOTMETA.
+/// Load before the first verification; a busy claim leaves no verifying keys.
+/// `each` sees every outcome; floors reached by the chain are held in BOOTMETA.
 pub fn key_set_load(each: &mut dyn FnMut(&Judged)) -> KeySetStatus {
     let Some(mut chain) = CHAIN.try_acquire() else {
         *SET.lock() = InForce::Busy;
         return status_of(&Set::empty(), 0, Some((0, Refusal::Busy)), false);
     };
     let lens = [read_file(CHAIN_PATHS[0], &mut chain[0]), read_file(CHAIN_PATHS[1], &mut chain[1])];
-    let m = replay_both(&chain, lens, |o| each(o), |m, _| m);
-    let held = trust::in_force_after_load(&m, crate::secure_boot::secure_boot_enforced_at_compile_time());
+    let (m, proven) = replay_both(&chain, lens, |o| each(o), |m, _, proven| (m, proven));
+    let held = trust::in_force_after_load(&m, crate::REQUIRE_SIG);
     *SET.lock() = held;
     if m.cut {
         each(&Judged::plain(Outcome { op: 0, seq: m.replay.set.seq(), key8: 0, floor: m.replay.set.floor(), result: Err(Refusal::Cut) }));
     } else {
         let (epoch, seq) = trust::floors_to_hold(&m.replay.set);
-        crate::slots::ota_raise_key_floors(epoch, m.replay.set.floor_of(Role::Module), seq);
+        if crate::slots::ota_raise_key_floors(epoch, m.replay.set.floor_of(Role::Module), seq).is_err() {
+            azos_records::kwarn!("[KEYS] BOOTMETA key floors did not persist: the chain holds them");
+        }
+        crate::key_floor::commit_keys(proven);
     }
     status_of(&held.keys(anchor), m.replay.applied, m.replay.stopped, m.cut)
 }
 
-/// The floors the chain on the volume reaches by itself, `(epoch, module epoch, seq)`: what a repair
-/// of a refused BOOTMETA keeps. `None` when the chain is claimed.
+/// Chain floors `(epoch, module epoch, seq)` for BOOTMETA repair; `None` if claimed.
 #[must_use]
 pub fn chain_floors() -> Option<(u32, u32, u32)> {
     let mut chain = CHAIN.try_acquire()?;
     let lens = [read_file(CHAIN_PATHS[0], &mut chain[0]), read_file(CHAIN_PATHS[1], &mut chain[1])];
-    let m = replay_both(&chain, lens, |_| {}, |m, _| m);
+    let m = replay_both(&chain, lens, |_| {}, |m, _, _| m);
     Some((m.replay.set.floor(), m.replay.set.floor_of(Role::Module), m.replay.set.seq()))
 }
 
-/// The set in force, as [`key_set_load`] reports it.
 #[must_use]
 pub fn key_set_status() -> KeySetStatus {
     let held = *SET.lock();
     status_of(&held.keys(anchor), 0, None, false)
 }
 
-/// Apply one record and make it durable. Files change only on `Ok`.
-///
-/// The claim is taken first, then the set is read. The mirrors are replayed
-/// and must still lead to the set in force. A volume that changed underneath
-/// is `Storage`. A boot that could not load the set is `Busy`. A cut chain
-/// takes nothing. The recovery rule judges the record the same way replay does.
+/// Claim before reading the live set. Mirrors must replay to that set or return `Storage`.
+/// Apply the replay recovery rule and change files only on success; refuse busy or cut chains.
 pub fn key_set_apply(rec: &[u8], each: &mut dyn FnMut(&Judged)) -> Outcome {
     let refuse = |why: Refusal, set: &Set| Outcome { op: 0, seq: 0, key8: 0, floor: set.floor(), result: Err(why) };
     let Some(mut chain) = CHAIN.try_acquire() else {
@@ -189,33 +157,35 @@ pub fn key_set_apply(rec: &[u8], each: &mut dyn FnMut(&Judged)) -> Outcome {
         return o;
     }
     let lens = [read_file(CHAIN_PATHS[0], &mut chain[0]), read_file(CHAIN_PATHS[1], &mut chain[1])];
-    let (m, set, mut o, unchecked) = replay_both(&chain, lens, |_| {}, |m, rule| {
+    let (m, set, mut o, unchecked, proven) = replay_both(&chain, lens, |_| {}, |m, rule, proven| {
         let mut set = m.replay.set;
         let o = match trust::refused_before_apply(&held, &m) {
             Some(why) => refuse(why, &set),
             None => trust::apply(&mut set, rec, rule),
         };
-        (m, set, o, rule.judged(o).recovery_unchecked)
+        (m, set, o, rule.judged(o).recovery_unchecked, trust::proven_after(proven, &m.replay.set, &set))
     });
+    if o.result.is_ok() && !crate::key_floor::keys_fit(proven) {
+        o.result = Err(Refusal::Epoch);
+    }
     if o.result.is_ok() {
         o.result = persist(&mut chain, &m, rec);
     }
     if o.result.is_ok() {
-        // In force as soon as the chain holds it: a floor that cannot be written below leaves the
-        // chain ahead of BOOTMETA, the safe direction.
+        // Publish the set once its chain is durable so a failed floor write leaves the chain ahead.
         *SET.lock() = InForce::Set(set);
         let (epoch, seq) = trust::floors_to_hold(&set);
-        let (held_epoch, held_seq) = crate::slots::ota_raise_key_floors(epoch, set.floor_of(Role::Module), seq);
-        if held_epoch < epoch || held_seq < seq {
+        if crate::slots::ota_raise_key_floors(epoch, set.floor_of(Role::Module), seq).is_err() {
             azos_records::kwarn!("[KEYS] BOOTMETA's key floors were not raised to {}/{}: the chain holds them", epoch, seq);
         }
+        crate::key_floor::commit_keys(proven);
     }
     o.floor = if o.result.is_ok() { set.floor() } else { o.floor };
     each(&Judged { outcome: o, recovery_unchecked: unchecked && o.result.is_ok() });
     o
 }
 
-/// The kept mirror's good bytes and `rec`, written whole to the other mirror (`trust::persist_plan`).
+/// Write the kept mirror's good prefix plus `rec` to the other mirror, leaving the kept copy intact.
 fn persist(chain: &mut [[u8; CHAIN_MAX]; 2], m: &trust::Mirrors<KEY_SET_N>, rec: &[u8]) -> Result<(), Refusal> {
     let target = trust::persist_plan(m, rec.len()).ok_or(Refusal::Storage)?;
     let n = m.good_len;

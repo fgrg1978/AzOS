@@ -40,10 +40,12 @@ effect-gate = []
 # clamp ignores the halt rule; an ESC move past the record step is not recorded.
 esc-halt-canary = []
 esc-record-canary = []
-# console.rs: the ESCs arm even when the flight controller refused the arm.
+# esc_rule.rs: the ESCs arm under a held latch and whatever the controller answered.
 esc-arm-unconditional-canary = []
-# esc_rule.rs: the latch is not read again after the ESCs arm.
+# esc_rule.rs: the latch is not read again after the arm.
 esc-arm-recheck-canary = []
+# esc_rule.rs: the controller arms before the ESCs.
+esc-arm-order-canary = []
 # `effect-spec` (forwarded by the kernel's, Kconfig EFFECT_SPECULATION): the
 # Motor interface's dry run, held chain and commit are wired to the effect gate.
 effect-spec = ["effect-gate"]

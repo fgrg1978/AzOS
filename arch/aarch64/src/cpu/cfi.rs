@@ -2,104 +2,102 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Signed returns (FEAT_PAuth, `A64_PAUTH`) and BTI landing pads (`A64_BTI`).
 //!
-//! `paciasp` / `autiasp` / `bti` are HINT no-ops until `SCTLR_EL1.EnIA`.
-//! One kernel `APIAKey_EL1` on every CPU: signed frames live on the task
-//! stack and survive migration. Key A is also EL0's while `EnIA` is set, so
-//! without `A64_PAUTH_PROC_KEYS` ring 3 can `pacia` under the kernel key.
+//! `paciasp`, `autiasp`, and `bti` are HINT no-ops until `SCTLR_EL1.EnIA`.
+//! Every CPU shares one `APIAKey_EL1`. Signed frames sit on the task stack
+//! and have to survive migration. While `EnIA` is set, key A is EL0's too,
+//! so without `A64_PAUTH_PROC_KEYS` ring 3 can `pacia` under the kernel key.
 //!
-//! The key is 128 bits from `RNDRRS` when `A64_RNG` allows it, mixed with
-//! the counter, CPU ids and a stack address. Without FEAT_RNG the counter
-//! is the only entropy this early: new each boot, guessable from the boot
-//! time. Seeds arrive after the first signed frame, and a key cannot change
-//! while frames are live. [`_azos_cfi_enable`] flips `EnIA` with no signed
-//! frame live; flipping inside a Rust function would `autiasp` an address
-//! that function never signed. PAuth must be uniform across PEs. A saved
-//! return address is signed; strip it with `xpaclri`.
+//! The key is 128 bits from `RNDRRS` when `A64_RNG` allows, mixed with the
+//! counter, the CPU ids, and a stack address. With no FEAT_RNG the counter
+//! is the only entropy this early. It is new each boot, and guessable from
+//! the boot time. Seeds arrive after the first signed frame, and a live
+//! frame pins the key. [`_azos_cfi_enable`] flips `EnIA` with nothing signed
+//! on the stack. Doing that inside a Rust function would `autiasp` an
+//! address that function never signed. PAuth has to match on every PE. A
+//! saved return is signed. Strip it with `xpaclri`.
 //!
 //! # Per-process keys (`A64_PAUTH_PROC_KEYS`)
 //!
-//! Each process has its own `APIA`, `APIB`, `APDA`, `APDB` and `APGA`
+//! Each process holds `APIA`, `APIB`, `APDA`, `APDB`, and `APGA`
 //! (`UserKeys`), drawn from the kernel DRBG at image load.
 //!
-//! `spawn` and `exec` draw fresh keys. A `fork` child and a thread copy
-//! their creator's: the child returns through frames the parent signed.
-//! The kernel key stays in `APIAKey_EL1` at EL1. `trap_entry.S` writes
+//! `spawn` and `exec` draw a fresh set. A `fork` child and a thread copy
+//! their creator's, because the child returns through frames the parent
+//! signed. EL1 keeps the kernel key in `APIAKey_EL1`. `trap_entry.S` writes
 //! `AZOS_PAC_KERNEL_KEY` on entry from EL0, before the first `paciasp`, and
-//! the process key just before `eret` (a context-sync event: no `isb` on
-//! the way out, one on the way in). The other four keys are written once
-//! per switch-in ([`load_user_keys`]); `eret` carries them. `EnIB`, `EnDA`
-//! and `EnDB` follow `EnIA`. `pacga` needs no enable.
+//! the process key just before `eret`. `eret` is a context sync: no `isb`
+//! on the way out, one on the way in. The other four keys are written once
+//! per switch-in ([`load_user_keys`]), and `eret` carries them. `EnIB`,
+//! `EnDA`, and `EnDB` follow `EnIA`. `pacga` has no enable.
 //!
-//! With no FEAT_RNG and an unseeded pool, [`derive_user_keys`] mixes the
-//! boot key, the counter and the slot: distinct per process, not independent
-//! of the kernel key.
+//! No FEAT_RNG and an unseeded pool: [`derive_user_keys`] mixes the boot
+//! key, the counter, and the slot. Distinct per process, and derived from
+//! the kernel key.
 //!
-//! # BTI (Kconfig `A64_BTI_ENFORCE`)
+//! # BTI (`A64_BTI_ENFORCE`)
 //!
-//! The pads are in the code. Enforcing them is the `GP` bit of the kernel
-//! text's leaves (`vmm::guard_range`, after the W^X pass; the mmu's
-//! `attr_bits` never sets it); that bit alone turns the check on, on every CPU
-//! that sees the leaf. `SCTLR_EL1.BT1` ([`azos_bti_enable`], from boot.S next to
-//! `_azos_cfi_enable`) is a different control: it makes `paciasp` stop being a
-//! valid target of a `br` through a register other than x16/x17, the way the
-//! compiler emits an indirect tail call under `bti`. Linux sets it with
-//! kernel BTI too. The assembly
-//! carries its own pads (`tools/lint/bti_pads_lint.py`), and `context_switch`
-//! resumes a task through `ret x9`, which is not checked, because the resume
-//! point is the instruction after a `bl`. Loaded text (modules, ring 3) is
-//! guarded per ELF (`.note.gnu.property` BTI), not wholesale.
+//! The pads are already in the code. Enforcement is the `GP` bit on the
+//! kernel text leaves (`vmm::guard_range`, after the W^X pass; the mmu
+//! `attr_bits` never sets it). Every CPU that sees the leaf checks.
+//! `SCTLR_EL1.BT1` ([`azos_bti_enable`], from boot.S next to
+//! `_azos_cfi_enable`) is a separate switch. It stops `paciasp` from being
+//! a valid target of a `br` through any register but x16/x17, which is how
+//! the compiler emits an indirect tail call under `bti`. Linux sets `BT1`
+//! with kernel BTI too. Assembly carries its own pads
+//! (`tools/lint/bti_pads_lint.py`). `context_switch` resumes through
+//! `ret x9`. BTI does not check that `ret`, because the resume point is the
+//! instruction after a `bl`. Loaded text (modules, ring 3) is guarded per
+//! ELF (`.note.gnu.property` BTI), one object at a time.
 //!
-//! # GCS (FEAT_GCS, Armv9.4; Kconfig `A64_GCS`, probed only)
+//! # GCS (FEAT_GCS, Armv9.4; `A64_GCS`, probed only)
 //!
-//! The hardware return stack, twin of the x86 CET shadow stack: with
-//! `GCSCR_EL1.PCRSEL` set, `bl` pushes the return address at `GCSPR_EL1` and
-//! `ret` pops it and raises a GCS exception on a mismatch. Mainline Linux
-//! runs it for EL0 only; there is no kernel GCS to copy.
+//! Hardware return stack, same idea as the x86 CET shadow stack. With
+//! `GCSCR_EL1.PCRSEL` set, `bl` pushes the return at `GCSPR_EL1` and `ret`
+//! pops it, raising a GCS exception on a mismatch. Mainline Linux runs this
+//! for EL0 only. There is no kernel GCS to copy.
 //!
-//! **Not enabled, and what it waits for.** `GCSPR_EL1` must point at GCS
-//! pages, and a GCS page is a stage-1 indirect permission (a `PIR_EL1`
-//! nibble with the GCS encoding, 0x9, Linux sysreg.h `PIE_GCS`); Linux's
-//! headers define no GCS page under the direct AP/XN bits. With `PCRSEL` on
-//! and no GCS page, the first `bl` faults. The kernel's mappings can run on
-//! S1PIE (Kconfig `A64_S1PIE`, `mmu::pie`): every produced index keeps its
-//! direct meaning, index 4 is the kernel GCS page (`vmm::map_gcs`), and
-//! `TCR2_EL1` is one composed value with `ptwin`'s POE on every CPU path. That
-//! rules out the hypervisor stub and the split monitor until they save or
-//! allow `TCR2_EL1`. A GCS therefore needs `A64_S1PIE` and a CPU that runs it
-//! (`mmu::pie::on`). Until it is enabled the EL2 trampoline keeps
-//! `HCRX_EL2.GCSEn` at 0 (`mmu/boot.rs`), so a `GCSCR_EL1` left set by reset
-//! never takes effect.
+//! Still off. `GCSPR_EL1` has to point at GCS pages. A GCS page is a stage-1
+//! indirect permission, a `PIR_EL1` nibble of 0x9 (Linux sysreg.h `PIE_GCS`). The
+//! direct AP/XN bits have no GCS encoding. `PCRSEL` with no GCS page faults
+//! the first `bl`. Kernel mappings can use S1PIE (`A64_S1PIE`, `mmu::pie`):
+//! each produced index keeps its direct meaning, index 4 is the kernel GCS
+//! page (`vmm::map_gcs`), and `TCR2_EL1` is one value that also carries
+//! `ptwin`'s POE, on every CPU path. The hypervisor stub and the split
+//! monitor stay out until they save or allow `TCR2_EL1`. A GCS needs
+//! `A64_S1PIE` and a CPU where `mmu::pie::on` is true. Until then the EL2
+//! trampoline holds `HCRX_EL2.GCSEn` at 0 (`mmu/boot.rs`), so a `GCSCR_EL1`
+//! left set by reset does nothing.
 //!
-//! **What the GCS itself needs**, path by path (every transfer in the
-//! kernel's assembly that is not a matched `bl`/`ret`):
+//! Unmatched transfers, and what a kernel GCS would need from each:
 //!
 //! | path | under a kernel GCS |
 //! |---|---|
-//! | the GCS pages themselves | **hard prerequisite, before `PCRSEL` is ever set:** kernel GCS leaves (`vmm::map_gcs`, index 4) outside the linear map, and each frame's linear-map alias unmapped or read-only; `vmm::map_gcs` leaves the alias read-write, through which a plain store still lands |
-//! | a secondary or resumed CPU before `aarch64_secondary_stage1` | runs the direct permissions (a GCS leaf, AP=00 with UXN clear, reads there as kernel RW and EL0 execute-only), so `PCRSEL` flips only after that call and no EL0 runs before it |
-//! | `context_switch` `ret x9` | save `GCSPR_EL1` in `TaskContext` before the `context_saving` release, load new's after; `x9 = CTX_PC = CTX_RA` is what new's own `bl context_switch` pushed, so the `ret` checks the saved PC |
-//! | a new task's first switch (`lifecycle.rs`, `pc = ra = entry`) | its GCS is seeded with `entry` (`GCSSTR` with `GCSCR_EL1.STREn`, or the frame's linear alias before it is mapped as GCS) |
-//! | `aarch64_ipc_resume_stub`, `ipc_ktest_resume_tramp` (IPC_FASTPATH_RESUME: `ipc_fast_start_at` rewrites `CTX_PC`, the frames it blocked in are abandoned) | the same rewrite resets the task's GCS to empty plus the stub's address, else the `ret x9` meets the abandoned `bl context_switch` entry |
-//! | trap entry, `trap_return`, `_svc_native_return` `eret` | no GCS push or pop on an exception or an `eret`; the handlers' `bl`/`ret` pair up. The IRQ stack shares the task's GCS, so it is sized for task depth plus nesting |
-//! | expected-fault fixup (`trap::fault::expected`) | `eret` to a label in the faulting function: no frame unwound, no change |
-//! | `azos_cpu_save_run` / `azos_cpu_resume_restore` (`resume.rs`) | `GCSPR_EL1` in the `SaveArea`; the resume enables `GCSCR_EL1` and restores it before its `ret` |
-//! | `_azos_cfi_enable` and its twin for GCS | `PCRSEL` cannot flip inside a function that later `ret`s on an empty GCS: inline in boot.S before `bl kernel_main`/`secondary_main` (which never return), or on each CPU's first `context_switch(NULL, ..)` |
-//! | boot.S `br x9` (×2), `_azos_drop_to_el1` `bl`→`eret` | GCS still off there |
-//! | lx-emul `switch` (`crates/drivers/lx/emul/src/switch/aarch64.rs`, `ret` onto another stack) | a GCS per lx stack, switched with `GCSSS1`/`GCSSS2` |
-//! | EL2 (hypervisor stub, monitor) | `GCSEn` stays 0 for guests; a guest GCS needs `GCSCR_EL1`/`GCSPR_EL1` in the world switch and `VTCR_EL2.GCSH` |
+//! | the GCS pages | Before `PCRSEL` is ever set: kernel GCS leaves (`vmm::map_gcs`, index 4) outside the linear map, and each frame's linear alias unmapped or read-only. `vmm::map_gcs` leaves the alias read-write, so a plain store still lands. |
+//! | secondary or resumed CPU, before `aarch64_secondary_stage1` | Still on direct permissions. A GCS leaf (AP=00, UXN clear) reads as kernel RW and EL0 execute-only. Flip `PCRSEL` only after that call, and run no EL0 before it. |
+//! | `context_switch` `ret x9` | Save `GCSPR_EL1` in `TaskContext` before the `context_saving` release. Load the incoming pointer after. `x9 = CTX_PC = CTX_RA` is what that task's own `bl context_switch` pushed, so the `ret` checks the saved PC. |
+//! | new task's first switch (`lifecycle.rs`, `pc = ra = entry`) | Seed its GCS with `entry` (`GCSSTR` with `GCSCR_EL1.STREn`, or the linear alias before the page is mapped as GCS). |
+//! | `aarch64_ipc_resume_stub`, `ipc_ktest_resume_tramp` | `IPC_FASTPATH_RESUME`: `ipc_fast_start_at` rewrites `CTX_PC` and abandons the frames it blocked in. The same rewrite empties the task GCS and pushes the stub, or `ret x9` meets the abandoned `bl context_switch`. |
+//! | trap entry, `trap_return`, `_svc_native_return` `eret` | An exception and an `eret` neither push nor pop. The handlers' `bl`/`ret` still pair. The IRQ stack shares the task GCS, so size it for task depth plus nesting. |
+//! | expected-fault fixup (`trap::fault::expected`) | `eret` to a label in the faulting function. No frame unwound. |
+//! | `azos_cpu_save_run` / `azos_cpu_resume_restore` (`resume.rs`) | `GCSPR_EL1` lives in the `SaveArea`. Resume enables `GCSCR_EL1` and restores the pointer before its `ret`. |
+//! | `_azos_cfi_enable` and its GCS twin | `PCRSEL` cannot flip inside a function that later `ret`s on an empty GCS. Inline it in boot.S before `bl kernel_main` / `secondary_main` (they never return), or on each CPU's first `context_switch(NULL, ..)`. |
+//! | boot.S `br x9` (twice), `_azos_drop_to_el1` `bl` then `eret` | GCS is still off on those paths. |
+//! | lx-emul `switch` (`crates/drivers/lx/emul/src/switch/aarch64.rs`) | `ret` lands on another stack. One GCS per lx stack, switched with `GCSSS1` / `GCSSS2`. |
+//! | EL2 (hypervisor stub, monitor) | `GCSEn` stays 0 for guests. A guest GCS needs `GCSCR_EL1` / `GCSPR_EL1` in the world switch and `VTCR_EL2.GCSH`. |
 //!
-//! Encodings: `GCSCR_EL1` S3_0_C2_C5_0 (PCRSEL 0, RVCHKEN 5, EXLOCKEN 6,
+//! Encodings: `GCSCR_EL1` is S3_0_C2_C5_0 (PCRSEL 0, RVCHKEN 5, EXLOCKEN 6,
 //! PUSHMEn 8, STREn 9), `GCSPR_EL1` S3_0_C2_C5_1, `GCSCRE0_EL1` S3_0_C2_C5_2,
-//! `GCSPR_EL0` S3_3_C2_C5_1, `ID_AA64PFR1_EL1.GCS` 47:44, `HCRX_EL2.GCSEn` 22,
-//! `HFGRTR/HFGWTR_EL2` nGCS_EL1 53 and nGCS_EL0 52, `HFGITR_EL2` nGCSEPP 59,
-//! nGCSSTR_EL1 58, nGCSPUSHM_EL1 57, `VTCR_EL2.GCSH` 40, `TCR2_EL1.PIE` 1.
-//! `GCSPUSHM`/`GCSPOPM`/`GCSSS1`/`GCSSS2` are `sys`/`sysl` `#3, c7, c7, #0..3`;
-//! `GCSSTR x1, [x0]` is 0xd91f0c01; `GCSB DSYNC` is `hint #19`. Exception
-//! class 0x2D, ISS2.GCS bit 8, `PIR_EL1` nibble 0x9. Open: whether
-//! `HCRX_EL2.GCSEn` 0 disables GCS at EL1 and EL0, or only traps the registers.
+//! `GCSPR_EL0` S3_3_C2_C5_1. `ID_AA64PFR1_EL1.GCS` is 47:44, `HCRX_EL2.GCSEn`
+//! is 22. `HFGRTR`/`HFGWTR_EL2` nGCS_EL1 is 53 and nGCS_EL0 is 52.
+//! `HFGITR_EL2` nGCSEPP 59, nGCSSTR_EL1 58, nGCSPUSHM_EL1 57.
+//! `VTCR_EL2.GCSH` is 40, `TCR2_EL1.PIE` is 1.
+//! `GCSPUSHM`/`GCSPOPM`/`GCSSS1`/`GCSSS2` are `sys`/`sysl` `#3, c7, c7, #0..3`.
+//! `GCSSTR x1, [x0]` is 0xd91f0c01. `GCSB DSYNC` is `hint #19`. Exception
+//! class 0x2D, ISS2.GCS bit 8, `PIR_EL1` nibble 0x9. Still open: `HCRX_EL2.GCSEn`
+//! of 0 may disable GCS at EL1 and EL0, or it may only trap the registers.
 //!
-//! BTI and GCS are independent: `ret x9` is not BTI-checked and is
-//! GCS-checked, a `br` is the reverse.
+//! BTI and GCS do not imply each other. `ret x9` skips the BTI check and
+//! takes the GCS check. A `br` does the opposite.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
@@ -109,36 +107,35 @@ use azos_arch_api::splitmix64;
 
 use crate::sysregs::SCTLR_EL1_ENIA;
 
-/// The kernel's key, `[lo, hi]`, published by the boot CPU for every
-/// secondary. `trap_entry.S` reads it by name (`AZOS_PAC_KERNEL_KEY`) on every
-/// entry from EL0.
+/// Kernel key `[lo, hi]`. The boot CPU publishes it for every secondary.
+/// `trap_entry.S` reads `AZOS_PAC_KERNEL_KEY` by name on every entry from EL0.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 #[no_mangle]
 pub static AZOS_PAC_KERNEL_KEY: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-/// Nonzero once this build signs: the CPU has FEAT_PAuth and `EnIA` is on.
-/// `trap_entry.S` skips the key swap at the EL0 boundary while it is 0 (the
-/// key registers are UNDEFINED on a core without the extension).
+/// Nonzero once this boot signs: FEAT_PAuth is present and `EnIA` is on.
+/// `trap_entry.S` skips the EL0 key swap while this is 0. The key registers
+/// are UNDEFINED without the extension.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 #[no_mangle]
 pub static AZOS_PAC_ON: AtomicU64 = AtomicU64::new(0);
-/// The `APIA` key (`[lo, hi]`) of the process the hart will return to EL0
-/// with, per hart (index `TPIDR_EL1`, 16 bytes each). Written by
-/// [`load_user_keys`] on switch-in, read by `trap_entry.S` before `eret`.
+/// Per-hart `APIA` `[lo, hi]` for the process this hart will enter EL0 as
+/// (index `TPIDR_EL1`, 16 bytes). [`load_user_keys`] writes it on switch-in.
+/// `trap_entry.S` reads it before `eret`.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 #[no_mangle]
 pub static AZOS_PAC_USER_APIA: [[AtomicU64; 2]; azos_arch_api::tlb_gen::HARTS] =
     [const { [AtomicU64::new(0), AtomicU64::new(0)] }; azos_arch_api::tlb_gen::HARTS];
-/// The boot CPU has a key and turned `EnIA` on: every other CPU must follow.
+/// The boot CPU has a key and has set `EnIA`. Every other CPU follows.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 static KEY_READY: AtomicBool = AtomicBool::new(false);
 
-/// `ID_AA64ISAR0_EL1.RNDR` (bits 63:60): FEAT_RNG.
+/// `ID_AA64ISAR0_EL1.RNDR` [63:60] means FEAT_RNG.
 pub const fn isar0_has_rng(isar0: u64) -> bool {
     (isar0 >> 60) & 0xf >= 1
 }
 
-/// The key from its raw sources. Chained, so every source moves both words
-/// (pure: the host rows check that each input does, and that the words differ).
+/// Mix the raw sources in a chain, so each one moves both words and the
+/// two words come out different.
 pub const fn derive_key(rng: [u64; 2], counter: u64, ids: u64, addr: u64) -> (u64, u64) {
     let s = splitmix64(addr);
     let s = splitmix64(s ^ ids);
@@ -148,20 +145,20 @@ pub const fn derive_key(rng: [u64; 2], counter: u64, ids: u64, addr: u64) -> (u6
     (splitmix64(t ^ 0x5851_F42D_4C95_7F2D), splitmix64(t.rotate_left(32) ^ 0xA5A5_A5A5_A5A5_A5A5))
 }
 
-/// Whether the SCTLR_EL1 word has the signing on.
+/// `EnIA` is set in this `SCTLR_EL1` value.
 pub const fn signing_on(sctlr: u64) -> bool {
     sctlr & SCTLR_EL1_ENIA != 0
 }
 
-/// `SCTLR_EL1.EnIB` (bit 30), `EnDA` (bit 27), `EnDB` (bit 13): the other
-/// three keys' enables (`EnIA` is bit 31, `SCTLR_EL1_ENIA`).
+/// Enables for the other three keys: `EnIB` bit 30, `EnDA` bit 27, `EnDB`
+/// bit 13. `EnIA` is bit 31 (`SCTLR_EL1_ENIA`).
 pub const SCTLR_ENIB: u64 = 1 << 30;
 pub const SCTLR_ENDA: u64 = 1 << 27;
 pub const SCTLR_ENDB: u64 = 1 << 13;
 
-/// The `SCTLR_EL1` bits `_azos_cfi_enable` sets: `EnIA` alone, or all four
-/// enables when the processes have keys of their own (`proc_keys`). A key
-/// that is enabled but not private would be one more shared key.
+/// Bits `_azos_cfi_enable` ors in. `EnIA` alone, or all four when processes
+/// have their own keys (`proc_keys`). An enabled key that is not private is
+/// another shared key.
 pub const fn enable_mask(proc_keys: bool) -> u64 {
     if proc_keys {
         SCTLR_EL1_ENIA | SCTLR_ENIB | SCTLR_ENDA | SCTLR_ENDB
@@ -170,10 +167,9 @@ pub const fn enable_mask(proc_keys: bool) -> u64 {
     }
 }
 
-/// The words of a process's key set: `APIA`, `APIB`, `APDA`, `APDB`, `APGA`,
-/// each `[lo, hi]` (the order `KEY_*` index).
+/// `APIA`, `APIB`, `APDA`, `APDB`, `APGA`, each `[lo, hi]`, in `KEY_*` order.
 pub const KEY_WORDS: usize = 10;
-/// Random bytes a [`UserKeys`] is drawn from.
+/// Bytes of randomness one [`UserKeys`] is drawn from.
 pub const KEY_BYTES: usize = KEY_WORDS * 8;
 /// Index of the `APIA` `[lo, hi]` pair in a [`UserKeys`].
 pub const KEY_IA: usize = 0;
@@ -189,7 +185,7 @@ pub const KEY_GA: usize = 8;
 /// A process's five pointer-authentication keys.
 pub type UserKeys = [u64; KEY_WORDS];
 
-/// Keys from random bytes (little endian words).
+/// Pack little-endian words into a [`UserKeys`].
 pub fn keys_from_bytes(b: &[u8; KEY_BYTES]) -> UserKeys {
     let mut k = [0u64; KEY_WORDS];
     for (w, c) in k.iter_mut().zip(b.chunks_exact(8)) {
@@ -200,11 +196,11 @@ pub fn keys_from_bytes(b: &[u8; KEY_BYTES]) -> UserKeys {
     k
 }
 
-/// The keys when the DRBG has nothing to give (still unseeded): every word a
-/// chained SplitMix64 step of the boot key, the generic counter and the
-/// process's table slot. Distinct per process (the slot and the counter move
-/// every word) and unguessable without the kernel key, but not independent of
-/// it: the draw from the pool is the real source.
+/// Keys while the DRBG is still unseeded. Each word is another SplitMix64
+/// step of the boot key, the counter, and the table slot. The slot and the
+/// counter move every word, so processes differ, and guessing the result
+/// takes the kernel key. The mix is still derived from that key. The pool
+/// draw is the real source.
 pub const fn derive_user_keys(boot: (u64, u64), counter: u64, slot: u64) -> UserKeys {
     let mut s = splitmix64(boot.0 ^ slot.rotate_left(48));
     s = splitmix64(s ^ boot.1);
@@ -219,16 +215,16 @@ pub const fn derive_user_keys(boot: (u64, u64), counter: u64, slot: u64) -> User
     k
 }
 
-/// Whether `k` may be installed as a process's keys: its `APIA` is not the
-/// kernel's and no key is all zero (a zero key is what an undrawn slot reads).
+/// Fit to install: `APIA` differs from the kernel key, and no key is all
+/// zeroes. An undrawn slot reads as zero.
 pub fn keys_usable(k: &UserKeys, kernel: (u64, u64)) -> bool {
     (k[KEY_IA], k[KEY_IA + 1]) != kernel && k.chunks_exact(2).all(|p| p[0] | p[1] != 0)
 }
 
-/// The keys of a new image: `random` when the pool gave bytes, else
-/// [`derive_user_keys`]; and a set that is not [`keys_usable`] (one chance in
-/// 2^64 per word from the pool, a bug from the derivation) is mixed until it
-/// is. Never returns the kernel's key.
+/// Keys for a new image. Uses `random` when the pool returned bytes,
+/// otherwise [`derive_user_keys`]. A set that fails [`keys_usable`] (about
+/// one chance in 2^64 per word from the pool, or a bug in the mix) is mixed
+/// again until it passes. Never the kernel key.
 pub fn fresh_user_keys(random: Option<&[u8; KEY_BYTES]>, boot: (u64, u64), counter: u64, slot: u64) -> UserKeys {
     #[cfg(feature = "a64-pac-key-reuse-canary")]
     let (random, counter, slot) = {
@@ -247,17 +243,17 @@ pub fn fresh_user_keys(random: Option<&[u8; KEY_BYTES]>, boot: (u64, u64), count
     k
 }
 
-/// Every process's keys, by task slot. The words are atomics so the table is a
-/// plain `static`: a slot is written only while no hart can be running the
-/// task it belongs to (its creation, or its own `exec` on the hart that reads
-/// it), and published by the same `Release` that makes the task runnable.
+/// Every process's keys, by task slot. Atomics, so the table can be a plain
+/// `static`. A slot is written only while no hart runs that task: at
+/// creation, or during its own `exec` on the hart that reads it. The same
+/// `Release` that makes the task runnable publishes the words.
 pub struct KeyTable<const N: usize> {
     set: [AtomicU64; N],
     words: [[AtomicU64; KEY_WORDS]; N],
 }
 
 impl<const N: usize> KeyTable<N> {
-    /// An empty table: no slot has keys.
+    /// No slot has keys yet.
     pub const fn new() -> Self {
         Self {
             set: [const { AtomicU64::new(0) }; N],
@@ -265,8 +261,8 @@ impl<const N: usize> KeyTable<N> {
         }
     }
 
-    /// Give `slot` the keys `k` (a new image: `spawn`, `exec`). `false` for a
-    /// slot out of range.
+    /// Store `k` in `slot` (`spawn` or `exec` of a new image).
+    /// `false` when `slot` is out of range.
     pub fn draw(&self, slot: usize, k: &UserKeys) -> bool {
         if slot >= N {
             return false;
@@ -278,9 +274,9 @@ impl<const N: usize> KeyTable<N> {
         true
     }
 
-    /// `dst` gets `src`'s keys (a `fork` child, a thread: the same address
-    /// space contents). A `src` without keys leaves `dst` without. `false`
-    /// when either slot is out of range.
+    /// `dst` takes `src`'s keys. A `fork` child or a thread returns through
+    /// frames the creator signed, so it needs that set. No keys on `src`
+    /// clears `dst`. `false` if either slot is out of range.
     pub fn inherit(&self, dst: usize, src: usize) -> bool {
         if dst >= N || src >= N {
             return false;
@@ -294,8 +290,8 @@ impl<const N: usize> KeyTable<N> {
         }
     }
 
-    /// `slot` has no keys (a task slot being created: a stale set must not
-    /// reach the next task that gets the slot).
+    /// Drop `slot`'s keys. A reused slot must not hand the previous task's
+    /// keys to the next one.
     pub fn clear(&self, slot: usize) {
         if slot < N {
             self.set[slot].store(0, Ordering::Relaxed);
@@ -305,7 +301,7 @@ impl<const N: usize> KeyTable<N> {
         }
     }
 
-    /// The keys of `slot`, or `None` for a task that has none (a kernel task).
+    /// Keys in `slot`, or `None` when it has none. Kernel tasks have none.
     pub fn get(&self, slot: usize) -> Option<UserKeys> {
         if slot >= N || self.set[slot].load(Ordering::Acquire) == 0 {
             return None;
@@ -318,8 +314,8 @@ impl<const N: usize> KeyTable<N> {
     }
 }
 
-/// `APIAKeyLo_EL1` / `APIAKeyHi_EL1` by their encodings: an Armv8.3 name the
-/// assembler may not accept at the base level.
+/// `APIAKeyLo_EL1` and `APIAKeyHi_EL1` by encoding. The Armv8.3 names may
+/// not assemble at the base architecture level.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 fn write_key(lo: u64, hi: u64) {
     // SAFETY: only reached after the ID registers said FEAT_PAuth is
@@ -336,7 +332,7 @@ fn write_key(lo: u64, hi: u64) {
     }
 }
 
-/// The generic counter, ordered by an `isb`: one of the key sources.
+/// Generic counter, after an `isb` so the read is ordered. One key source.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub fn counter() -> u64 {
     let v: u64;
@@ -356,7 +352,7 @@ fn cpu_ids() -> u64 {
     midr.rotate_left(17) ^ mpidr
 }
 
-/// One `RNDRRS` word, or 0 when it kept saying no (Z set) for `RETRIES` reads.
+/// One `RNDRRS` word, or 0 if Z stayed set for `RETRIES` reads.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 fn rndrrs() -> u64 {
     for _ in 0..azos_arch_api::entropy::RETRIES {
@@ -374,14 +370,14 @@ fn rndrrs() -> u64 {
     0
 }
 
-/// Per CPU, from boot.S, before [`_azos_cfi_enable`]: load this CPU's key
-/// (the boot CPU makes it) and return the `SCTLR_EL1` enable bits to set
-/// ([`enable_mask`]), or 0 for none. `primary` is 1 on the boot CPU.
+/// Per CPU, from boot.S, before [`_azos_cfi_enable`]. The boot CPU creates
+/// the key. Every CPU loads it. Returns the `SCTLR_EL1` bits to set
+/// ([`enable_mask`]), or 0 to sign nothing. `primary` is 1 on the boot CPU.
 ///
-/// 0 when Kconfig `A64_PAUTH` is `n`, when the CPU has no PAuth (a `require`
-/// is refused later, by the `[ISA]` report), or, on a secondary, when the
-/// boot CPU did not turn it on. Runs with `EnIA` clear, so this function's own
-/// `paciasp`/`autiasp` are no-ops.
+/// Returns 0 when `A64_PAUTH` is off, when the CPU has no PAuth (a `require`
+/// is refused later, in the `[ISA]` report), or on a secondary whose boot
+/// CPU left signing off. `EnIA` is still clear, so the `paciasp` / `autiasp`
+/// around this call are no-ops.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 #[no_mangle]
 pub extern "C" fn azos_cfi_prepare(primary: u64) -> u64 {
@@ -403,20 +399,20 @@ pub extern "C" fn azos_cfi_prepare(primary: u64) -> u64 {
         return 0;
     }
     write_key(AZOS_PAC_KERNEL_KEY[0].load(Ordering::Relaxed), AZOS_PAC_KERNEL_KEY[1].load(Ordering::Relaxed));
-    // Published before any ring-3 entry exists: `trap_entry.S` swaps keys at
-    // the EL0 boundary from now on.
+    // Before any ring-3 entry exists. From here, `trap_entry.S` swaps keys
+    // at the EL0 boundary.
     AZOS_PAC_ON.store(1, Ordering::Release);
     enable_mask(azos_limits::A64_PAUTH_PROC_KEYS)
 }
 
-/// Is `SCTLR_EL1.BT1` set: is `paciasp` strict (not a `br` target) at EL1?
-/// This is not "BTI is enforced": the GP bit of the leaves is.
+/// `SCTLR_EL1.BT1` is set, so `paciasp` is not a `br` target at EL1.
+/// BTI enforcement is the `GP` bit on the leaves.
 pub const fn pac_bt_strict(sctlr: u64) -> bool {
     sctlr & crate::sysregs::SCTLR_EL1_BT1 != 0
 }
 
-/// Per CPU, from boot.S: set `SCTLR_EL1.BT1` when Kconfig `A64_BTI_ENFORCE`
-/// asks, `A64_BTI` allows and the CPU has FEAT_BTI (see [`pac_bt_strict`]).
+/// Per CPU, from boot.S. Sets `SCTLR_EL1.BT1` when `A64_BTI_ENFORCE` asks,
+/// `A64_BTI` allows it, and the CPU has FEAT_BTI. See [`pac_bt_strict`].
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 #[no_mangle]
 pub extern "C" fn azos_bti_enable() {
@@ -427,32 +423,30 @@ pub extern "C" fn azos_bti_enable() {
     }
 }
 
-/// Whether this CPU has `SCTLR_EL1.BT1` set.
+/// `BT1` on this CPU. Enforcement is still the leaf `GP` bit.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub fn pac_bt_strict_this_cpu() -> bool {
     pac_bt_strict(crate::sysregs::read_sctlr_el1())
 }
 
-/// The kernel's key, `(lo, hi)`: what a process's keys must never equal.
+/// Kernel key `(lo, hi)`. A process key must not match it.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub fn kernel_key() -> (u64, u64) {
     (AZOS_PAC_KERNEL_KEY[0].load(Ordering::Relaxed), AZOS_PAC_KERNEL_KEY[1].load(Ordering::Relaxed))
 }
 
-/// Whether the keys swap at the EL0 boundary on this boot: the CPU signs and
-/// the build gives processes keys (Kconfig `A64_PAUTH_PROC_KEYS`).
+/// The EL0 key swap is live: this CPU signs, and `A64_PAUTH_PROC_KEYS` is on.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub fn proc_keys_active() -> bool {
     azos_limits::A64_PAUTH_PROC_KEYS && AZOS_PAC_ON.load(Ordering::Acquire) != 0
 }
 
-/// Install a process's keys on this hart for its next return to EL0: the
-/// `APIA` pair goes to this hart's slot of [`AZOS_PAC_USER_APIA`] (the exit
-/// path of `trap_entry.S` writes it), and `APIB`, `APDA`, `APDB`, `APGA` go to
-/// the registers now. The kernel signs with `APIA` only, so those four are
-/// safe to write in EL1; no `isb`, the `eret` that reaches EL0 is a context
-/// synchronization event. Call with interrupts masked, on the hart that will
-/// return to EL0, and only when [`proc_keys_active`].
+/// Stage `k` for this hart's next return to EL0. `APIA` goes to this hart's
+/// [`AZOS_PAC_USER_APIA`] slot; `trap_entry.S` writes it on the way out.
+/// `APIB`, `APDA`, `APDB`, and `APGA` go to the registers now. The kernel
+/// signs with `APIA` only, so those four are safe to write at EL1. Skip the
+/// `isb`: the `eret` into EL0 is the context sync. Call with interrupts
+/// masked, on the hart that will return, and only when [`proc_keys_active`].
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub fn load_user_keys(k: &UserKeys) {
     let hart: usize;
@@ -483,13 +477,13 @@ pub fn load_user_keys(k: &UserKeys) {
     }
 }
 
-/// Off bare-metal aarch64 nothing signs.
+/// Nothing signs outside bare-metal aarch64.
 #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
 pub extern "C" fn azos_cfi_prepare(_primary: u64) -> u64 {
     0
 }
 
-/// Whether this CPU signs return addresses now.
+/// This CPU has `EnIA` set.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub fn signing_enabled() -> bool {
     signing_on(crate::sysregs::read_sctlr_el1())

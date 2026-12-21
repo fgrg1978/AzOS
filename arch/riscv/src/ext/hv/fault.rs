@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A guest page fault (cause 20, 21 or 23) is a G-stage refusal: GPA is `htval << 2` plus the low two bits of `stval`.
-//! `htinst` is the faulting load or store already decoded. A hart that writes 0 there is read for the instruction by the vCPU entry, which hands it back here as [`htinst_of`].
+//! A guest page fault (cause 20, 21, or 23) is a G-stage refusal. The GPA is `htval << 2` plus the low two bits of `stval`.
+//! `htinst` is the faulting load or store, already decoded. A hart that writes 0 there leaves the fetch to vCPU entry, which comes back through [`htinst_of`].
 
 use super::csr::{self, SCAUSE_INTERRUPT};
 use super::gstage::Access;
@@ -10,15 +10,15 @@ use super::gstage::Access;
 pub struct MemOp {
     pub kind: MemKind,
     pub width: u8,
-    /// A load sign-extends (`lb`/`lh`/`lw`; `ld` and the unsigned loads do not).
+    /// Sign-extending load (`lb`, `lh`, `lw`). `ld` and the unsigned loads do not.
     pub signed: bool,
-    /// Floating-point load/store: `rd`/`rs2` index the f registers.
+    /// Floating-point load or store. `rd` and `rs2` index the f registers.
     pub fp: bool,
     pub rd: u8,
     pub rs2: u8,
-    /// Bytes of the original instruction (2 compressed, 4): how far to advance the guest PC once the access is emulated.
+    /// Original instruction length, 2 or 4. How far the guest PC moves once the access is emulated.
     pub insn_len: u8,
-    /// Offset of the faulting address from the base register, for an access that straddles pages.
+    /// Faulting address minus the base register. Matters when the access crosses a page.
     pub addr_offset: u8,
 }
 
@@ -31,10 +31,10 @@ pub enum MemKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultInsn {
-    /// `htinst` is 0 and the entry could not supply the instruction either: unreadable, or not an integer load or store.
+    /// `htinst` is 0, and entry could not supply the instruction either: unreadable, or not an integer load or store.
     NoInfo,
     Mem(MemOp),
-    /// VS-stage page-walk read, or its A/D update (`write`): the guest page table sits in unmapped guest memory.
+    /// VS-stage page-walk read, or its A/D update (`write`). The guest page table sits in unmapped guest memory.
     Implicit { write: bool },
     Other(u64),
 }
@@ -43,7 +43,7 @@ pub enum FaultInsn {
 pub struct GuestFault {
     pub access: Access,
     pub gpa: u64,
-    /// Guest virtual address when `hstatus.GVA` is set.
+    /// Guest virtual address, set when `hstatus.GVA` is.
     pub gva: Option<u64>,
     pub insn: FaultInsn,
 }
@@ -52,10 +52,10 @@ pub struct GuestFault {
 pub enum Exit {
     /// Host interrupt while the guest ran. `code` is the interrupt number. Re-enable interrupts and let the normal trap path take it.
     Interrupt(u64),
-    /// `ecall` from the guest kernel (VS-mode): an SBI call to emulate.
+    /// VS-mode `ecall`: an SBI call to emulate.
     VsEcall,
     GuestPageFault(GuestFault),
-    /// `wfi` under `VTW`, `sfence.vma` under `VTVM`, or a CSR the guest may not touch. `stval` holds the instruction bits.
+    /// `wfi` under `VTW`, `sfence.vma` under `VTVM`, or a CSR the guest may not touch. `stval` holds the instruction.
     VirtualInstruction { insn: u64 },
     Exception(u64),
 }
@@ -69,14 +69,14 @@ pub const fn decode_htinst(htinst: u64) -> FaultInsn {
         return FaultInsn::NoInfo;
     }
     if htinst & 1 == 0 {
-        // Pseudoinstruction: the VS-stage walk's implicit load (0x2000 for 4 bytes, 0x3000 for 8) or store (bit 5 set).
+        // Pseudoinstruction: VS-stage walk load (0x2000 is 4 bytes, 0x3000 is 8) or store (bit 5 set).
         return match htinst {
             0x2000 | 0x3000 => FaultInsn::Implicit { write: false },
             0x2020 | 0x3020 => FaultInsn::Implicit { write: true },
             _ => FaultInsn::Other(htinst),
         };
     }
-    // Transformed instruction. Bit 0 is set so it is never 0. Bit 1 is set when the original was 32-bit. Decoded with bits 1:0 forced to 0b11.
+    // Transformed instruction. Bit 0 is set, so this is never zero. Bit 1 means the original was 32 bits. Decode with bits 1:0 forced to 0b11.
     let insn = htinst | 3;
     let insn_len = if htinst & 2 != 0 { 4 } else { 2 };
     let funct3 = (insn >> 12) & 7;
@@ -106,7 +106,7 @@ const fn store_word(imm: u32, rs2: u32, rs1: u32, funct3: u32) -> u32 {
     (imm >> 5) << 25 | rs2 << 20 | rs1 << 15 | funct3 << 12 | (imm & 0x1F) << 7 | 0x23
 }
 
-/// The 32-bit instruction a compressed integer load or store (`c.lw`, `c.ld`, `c.sw`, `c.sd` and their `sp` forms) stands for.
+/// 32-bit form of a compressed integer load or store (`c.lw`, `c.ld`, `c.sw`, `c.sd`, and the `sp` forms).
 pub const fn expand_compressed(half: u16) -> Option<u32> {
     let c = half as u32;
     let (quadrant, funct3) = (c & 3, c >> 13);
@@ -138,7 +138,7 @@ pub const fn expand_compressed(half: u16) -> Option<u32> {
     }
 }
 
-/// What a hart that fills `htinst` would have written for the guest instruction `insn` (a compressed one has its upper half 0): the instruction with its immediate and address-offset fields cleared and, if it was compressed, its expansion with bit 1 clear. 0 for anything but an integer load or store.
+/// `htinst` a hart would write for `insn` (compressed: high half is 0). Immediates and the address offset are cleared; a compressed insn is its expansion with bit 1 clear. 0 for anything but an integer load or store.
 pub const fn htinst_of(insn: u32) -> u64 {
     let (word, compressed) = if insn & 3 == 3 {
         (insn, false)

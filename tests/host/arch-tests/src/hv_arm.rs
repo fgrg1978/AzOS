@@ -15,7 +15,7 @@
 
 #![cfg(test)]
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host tests exercise EL2 data structures without entering a guest")]
 #[path = "../../../../arch/aarch64/src/ext/hv/mod.rs"]
 mod hv;
 
@@ -342,6 +342,8 @@ fn unmap_returns_the_frame_and_leaves_the_neighbours() {
     let mut s2 = Stage2::new(cfg, &mut m).unwrap();
     s2.map_page(0x1000, 0x9000_0000, S2Attrs::RAM).unwrap();
     s2.map_page(0x2000, 0x9000_1000, S2Attrs::ROM).unwrap();
+    assert_eq!(s2.unmap_page(0x1001), Err(S2Error::Misaligned));
+    assert_eq!(s2.translate(0x1000), Some((0x9000_0000, S2Attrs::RAM)));
     assert_eq!(s2.unmap_page(0x1000), Ok(0x9000_0000));
     assert_eq!(s2.translate(0x1000), None);
     assert_eq!(s2.translate(0x2000), Some((0x9000_1000, S2Attrs::ROM)));
@@ -592,4 +594,23 @@ fn the_host_wakes_at_the_physical_count_the_guest_deadline_maps_to() {
     assert!(Vtimer { ctl: 1, cval: 1500 }.asserted(virtual_count(at, off)));
     assert!(!Vtimer { ctl: 1, cval: 1500 }.asserted(virtual_count(at - 1, off)));
     assert_eq!(VTIMER_PPI, 27);
+}
+
+#[test]
+fn range_overlap_preserves_existing_leaf() {
+    let boundary = 2 << 20;
+    for blocks in [false, true] {
+        let mut arena = Arena::new(16);
+        let mut s2 = Stage2::new(VtcrConfig::new(39, 2).unwrap(), &mut arena).unwrap();
+        s2.map_page(boundary, 0x9000, S2Attrs::ROM).unwrap();
+        let start = if blocks { 0 } else { boundary - S2_PAGE };
+        let result = if blocks {
+            s2.map_run(start, 0, boundary + S2_PAGE, S2Attrs::RAM)
+        } else {
+            s2.map_frames(start, [0x4000, 0x8000], S2_PAGE, S2Attrs::RAM)
+        };
+        assert_eq!(result, Err(S2Error::Overlap));
+        assert_eq!(s2.translate(start), None);
+        assert_eq!(s2.translate(boundary), Some((0x9000, S2Attrs::ROM)));
+    }
 }

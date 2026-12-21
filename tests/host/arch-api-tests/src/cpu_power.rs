@@ -3,7 +3,7 @@
 //! Canary: `the_layout_is_all_words_in_asm_order`, `a_power_down_state_waits_for_the_resume_entry`.
 
 // Own copy: `idle_deep` asserts the shared module still has no resume entry.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the power tests exercise firmware decoding without invoking firmware")]
 #[path = "../../../../arch/aarch64/src/firmware.rs"]
 mod firmware;
 

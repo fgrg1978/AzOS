@@ -3,9 +3,8 @@
 
 pub const OWN: &[u8] = b"/fat";
 
-/// An 8.3 name: the FAT32 driver matches short names only.
+/// 8.3, because the FAT32 driver matches short names only.
 pub const POLICY_PATH: &[u8] = b"/fat/POLICY.GGF\0";
 
-/// A `DSIG` sidecar signed with the same key as `CAPS.SIG`, named in 8.3 with the base name:
-/// `POLICY.GGF.SIG` has two dots and the FAT32 driver could never open it.
+/// DSIG sidecar, same key as `CAPS.SIG`. `POLICY.GGF.SIG` has two dots, so FAT32 never opens it.
 pub const POLICY_SIG_PATH: &[u8] = b"/fat/POLICY.SIG\0";

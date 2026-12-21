@@ -4,27 +4,21 @@
 //! [`crate::k1::K1Opp`], and the plan that reads the clusters out of the
 //! device tree.
 //!
-//! A clock change is a register write in `azos_soc::clk`, taken under the
-//! frameworks' lock like any other change, and recorded as a write-ahead
-//! effect first. [`K1Clocks`] is one operation at a time. The caller decides
-//! how the lock is held for that operation. The kernel locks for the one
-//! call (`LockedClocks` in `kernel/src/boot/thermal.rs`).
+//! A clock change is one register write in `azos_soc::clk`, under the
+//! framework lock, recorded as a write-ahead effect first. [`K1Clocks`] is
+//! one operation at a time. The caller holds the lock for that call.
 //!
-//! The rail is a P1 PMIC buck on I2C. A voltage step is several transfers
-//! (the selector write and its read-back, plus the voltage read before
-//! them), hundreds of microseconds on the wire. That is longer than a spin
-//! lock may be held (`LOCK_MAX_HOLD_US`), and a sleeping lock may not be
-//! held across a device wait. The rail therefore skips the regulator
-//! manager. The plan keeps a copy of the buck ([`azos_soc::k1::P1Buck`],
-//! plain data) and its constraints, and [`SocK1Hw`] records the effect and
-//! drives the buck with no lock held. The write-ahead rule, the DT limits
-//! and the order stay. What is given up is the manager's bookkeeping, which
-//! a DVFS step does not change: it neither enables nor disables the rail.
-//! Nothing else writes this rail's selector. A cluster's `cpu-supply` has
-//! no other consumer.
+//! The rail is a P1 PMIC buck on I2C. A voltage step is several transfers,
+//! hundreds of microseconds on the wire. That outlasts a spin lock
+//! (`LOCK_MAX_HOLD_US`), and a sleeping lock may not be held across a device
+//! wait, so the rail skips the regulator manager. The plan keeps a copy of
+//! the buck ([`azos_soc::k1::P1Buck`]) and its constraints. [`SocK1Hw`]
+//! records the effect and drives the buck with no lock held. The write-ahead
+//! rule, the DT limits, and the order stay. A DVFS step neither enables nor
+//! disables the rail, so the manager's bookkeeping is not needed. Nothing
+//! else writes this selector. A cluster's `cpu-supply` has no other consumer.
 //!
-//! The kernel builds one [`SocK1Hw`] per thermal tick
-//! (`kernel/src/boot/thermal.rs`).
+//! The kernel builds one [`SocK1Hw`] per thermal tick.
 
 use azos_dtb::DtEnergy;
 use azos_energy::model::EnergyModel;
@@ -38,8 +32,8 @@ use azos_soc::{EffectSink, Error, Fdt, I2cMasters, NodeId};
 
 use crate::k1::{K1Hw, K1Table, MAX_K1_DOMAINS};
 
-/// A rejected request is `Refused`. Timeout (`-110`) and a hardware fault
-/// (`-5`) stay transport failures, carrying the cause's errno-style code.
+/// Timeout (`-110`) and a hardware fault (`-5`) stay transport failures.
+/// Any other rejection is `Refused`.
 fn actuate(e: Error) -> ActuateError {
     match e {
         Error::Timeout => ActuateError::Fault(-110),
@@ -67,20 +61,19 @@ pub struct K1Wires {
     pub rail: Reg,
     /// The buck [`SocK1Hw`] drives itself, outside the regulator manager.
     pub buck: P1Buck,
-    /// Rail's `regulator-min-microvolt`. [`SocK1Hw`] holds a request inside
-    /// this and [`K1Wires::max_uv`], which is what the manager would have done.
+    /// Rail's `regulator-min-microvolt`. A request is held inside this and
+    /// [`K1Wires::max_uv`], the check the manager would have done.
     pub min_uv: u32,
     /// Rail's `regulator-max-microvolt`.
     pub max_uv: u32,
 }
 
-/// K1 clusters for one tick. Rebuilt the same way the other boards rebuild their CPU clock.
+/// K1 clusters for one tick.
 ///
 /// The clock moves through `clocks`, with a write-ahead `KIND_CLOCK` effect
 /// on each call. The rail moves through the buck, after a `KIND_REGULATOR`
-/// set-voltage effect in `fx`, and the voltage is held to the rail's
-/// constraints. A request over the DT ceiling is refused here as well as in
-/// the actuator.
+/// set-voltage effect in `fx`, held to the rail's constraints. A request over
+/// the DT ceiling is refused here as well as in the actuator.
 pub struct SocK1Hw<'a, C: K1Clocks> {
     /// Clock framework, one operation at a time.
     pub clocks: C,
@@ -156,11 +149,10 @@ pub struct K1Plan {
     pub left_out: u8,
     /// OPPs of the energy model with no row in the cluster's table, per domain.
     ///
-    /// That is a frequency the model has and the device tree does not carry
-    /// at that exact kHz, or a row dropped for sitting over the rail. A
-    /// request for one is refused, so the governor and the heat cannot use
-    /// it. A model from somewhere other than this same tree (the signed
-    /// topology) whose frequencies are a kilohertz off lands every OPP here.
+    /// A frequency the model has and the device tree does not carry at that
+    /// exact kHz, or a row dropped for sitting over the rail. A request for
+    /// one is refused. A model from outside this tree (the signed topology)
+    /// whose frequencies are a kilohertz off lands every OPP here.
     pub unmatched: [u8; MAX_K1_DOMAINS],
 }
 
@@ -176,13 +168,12 @@ fn nth_cpu(fdt: &Fdt<'_>, n: usize) -> Option<NodeId> {
 ///
 /// The governor and the thermal caps name domains by that model. Each domain
 /// contributes its first CPU's `clocks` entry 0 (the rate clock), its
-/// `cpu-supply`, the `operating-points-v2` table from `dt`, and the rail's
+/// `cpu-supply`, the `operating-points-v2` table, and the rail's
 /// `regulator-max-microvolt` and `regulator-ramp-delay`.
 ///
-/// The Jupiter tree has two shared tables, one per cluster, and one
-/// `cpu-supply` for all eight CPUs, so both domains come out with the same
-/// `Reg`. That is what [`crate::k1::K1Hw::rail_of`] reports, and what the
-/// actuator uses to hold the shared rail.
+/// The Jupiter tree has one shared table per cluster and one `cpu-supply` for all
+/// eight CPUs, so both domains come out with the same `Reg`. That is what
+/// [`crate::k1::K1Hw::rail_of`] reports, and what holds the shared rail.
 pub fn k1_plan(fdt: &Fdt<'_>, dt: &DtEnergy, model: &EnergyModel, clocks: &ClockTree<'_>, regs: &Regulators<'_>) -> K1Plan {
     let mut plan = K1Plan::default();
     for (domain, d) in model.domains().iter().enumerate() {
@@ -195,7 +186,7 @@ pub fn k1_plan(fdt: &Fdt<'_>, dt: &DtEnergy, model: &EnergyModel, clocks: &Clock
             let clk = clocks.get(fdt, cpu, Sel::Index(0)).ok()?;
             let rail = regs.get_supply(fdt, cpu, "cpu").ok()?;
             let c = regs.constraints(rail)?;
-            // The buck behind `cpu-supply` has to be a P1 buck. Anything else is a cluster this plan cannot drive.
+            // `cpu-supply` has to be a P1 buck. Anything else is a cluster this plan cannot drive.
             let buck = P1Buck::from_dt(fdt, consumer::phandle(fdt, cpu, "cpu-supply").ok()?)?;
             let ph = fdt.u32_prop(cpu, "operating-points-v2")?;
             let t = dt.tables().iter().find(|t| t.phandle == ph)?;

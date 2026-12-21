@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Unsafe budget baseline (tools/lint/unsafe_budget.py): unsafe blocks, fns, impls and
+# attributes per crate, tests excluded; forbid = every crate root carries
+# #![forbid(unsafe_code)]; share = for a kernel crate, the percent of its code
+# lines that are in files with unsafe (- outside the kernel). @unsafe-share:
+# the same over all kernel crates, per mille. Counts, forbid and the kernel set
+# must equal the tree; a count that grew, a lost forbid, a kernel crate that
+# joins without one, or a share above its line fails. Update in
+# the same commit (python3 tools/lint/unsafe_budget.py --update); a growth needs
+# its reason in the commit message.
+# crate	blocks	fns	impls	attrs	forbid	share
+crates/core/abi	3	2	0	0	0	16
+crates/core/azos-config	0	0	0	0	1	-
+crates/core/bytepipe	4	4	0	0	0	100
+crates/core/caps-ipc-api	0	0	0	0	1	0
+crates/core/common	4	0	0	2	0	32
+crates/core/config	8	0	0	0	0	75
+crates/core/idl	0	0	0	0	1	0
+crates/core/idl-macros	0	0	0	0	1	-
+crates/core/irq-time-api	0	0	0	0	1	0
+crates/core/limits	0	0	0	0	1	0
+crates/core/limits/core	4	0	0	0	0	95
+crates/core/limits/drivers	0	0	0	0	1	0
+crates/core/limits/drivers-sys	0	0	0	0	1	0
+crates/core/limits/io	0	0	0	0	1	0
+crates/core/limits/net	0	0	0	0	1	0
+crates/core/limits/netdev	0	0	0	0	1	0
+crates/core/limits/robot	0	0	0	0	1	0
+crates/core/limits/storage	0	0	0	0	1	0
+crates/core/limits/sys	0	0	0	0	1	0
+crates/core/memory-api	0	0	0	0	1	0
+crates/core/rings	48	15	10	0	0	94
+crates/core/safety-list	0	0	0	0	1	0
+crates/core/syscall-api	0	0	0	0	1	0
+crates/core/wcet-macro	0	0	0	0	1	-

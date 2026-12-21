@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Published known answers for every primitive `azos_crypto` exports, through
-//! its own API: FIPS 180-4 SHA-256, RFC 4231 HMAC-SHA256, RFC 8439 ChaCha20
-//! and Poly1305 (the raw operations sshd's packet layer calls outside the
-//! AEAD), FIPS 197 AES-128, RFC 3686 AES-CTR (the swap and zpool layout:
-//! `nonce(12) || u32 BE counter from 1`), RFC 7748 X25519 and RFC 8032
-//! Ed25519. Every expected value was also reproduced with pyca/cryptography.
+//! Known answers for the primitives `azos_crypto` exports, through its own API.
 
 mod common;
 use azos_crypto::aes::Aes128;
@@ -81,8 +76,7 @@ fn chacha20_encryption_rfc_8439_2_4_2() {
     );
 }
 
-/// RFC 8439 A.3 vectors 5 to 9: the carries and the final reduction mod
-/// 2^130 - 5.
+/// RFC 8439 A.3 vectors 5 to 9: the carries and the final reduction mod 2^130 - 5.
 #[test]
 fn poly1305_rfc_8439_a_3_reduction_edges() {
     let r2 = format!("02{}", "00".repeat(15));
@@ -114,8 +108,7 @@ fn aes128_fips_197_c_1() {
     assert_eq!(hex(&block), "69c4e0d86a7b0430d8cdb78070b4c55a");
 }
 
-/// RFC 3686 §6 vectors 1 to 3 (AES-128): its counter block is
-/// `nonce(4) || IV(8) || 00000001`, the 12-byte nonce `ctr_encrypt` takes.
+/// RFC 3686 §6 vectors 1 to 3 (AES-128). Counter block `nonce(4) || IV(8) || 00000001` is the 12-byte nonce `ctr_encrypt` takes.
 #[test]
 fn aes128_ctr_rfc_3686() {
     let cases: [(&str, &str, Vec<u8>, &str); 3] = [

@@ -1,24 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What one tracepoint costs, measured at boot (cargo
-//! feature `trace-cost-probe`, never in a shipped build).
-//!
-//! Runs on the boot CPU right after the tracer is installed, before any
-//! secondary CPU or interrupt can run, so nothing else writes its ring or
-//! steals its time. Four loops of `N` iterations over the syscall class's
-//! exit tracepoint (`azos_trace::sys_exit`), each timed with the timebase:
-//!
-//! * empty: the loop alone, subtracted below;
-//! * masked: the class compiled in and switched off at run time, eight
-//!   tracepoints per iteration;
-//! * recording: switched on, the ring drained between batches of half its
-//!   size (the drain is outside the timed span), so every record takes the
-//!   steady-state path a reader keeps the ring on;
-//! * full: switched on into a full ring (the drop path, drop policy).
-//!
-//! Under `-icount shift=0` one instruction is one nanosecond of virtual
-//! time, so the `ns` it prints ARE instructions; on a real core they are
-//! nanoseconds. Printed with two decimals.
+//! What one `sys_exit` tracepoint costs: masked, recording with the drain outside the timed span, and the full-ring drop path.
 
 use azos_arch::Cpu as _;
 use azos_records::kprintln;
@@ -30,8 +12,7 @@ fn ns(ticks: u64, hz: u64) -> u64 {
     (ticks as u128 * 1_000_000_000 / hz as u128) as u64
 }
 
-/// Hundredths of a nanosecond per iteration of `total` over `count`, the
-/// loop's own share removed.
+/// Hundredths of a nanosecond per iteration of `total` over `count`, the loop's own share removed.
 fn per(total_ns: u64, empty_ns: u64, count: u32) -> u64 {
     total_ns.saturating_sub(empty_ns * count as u64 / N as u64) * 100 / count as u64
 }
@@ -55,9 +36,7 @@ pub(crate) fn trace_cost_probe(hz: u64) {
     };
     let prev = azos_ipc::trace::set_mask(0);
 
-    // The loop alone: an empty `asm!` that takes the counter, so the loop
-    // is kept and nothing else is emitted (a `black_box` would add a store,
-    // and a load in the loops that pass it on).
+    // Empty `asm!` takes the counter so the loop is kept and nothing else is emitted. A `black_box` would add a store, and a load in the loops that pass it on.
     let t = now();
     for i in 0..N {
         // SAFETY: emits no instruction.
@@ -65,9 +44,7 @@ pub(crate) fn trace_cost_probe(hz: u64) {
     }
     let empty = ns(now() - t, hz);
 
-    // Eight tracepoints per iteration (eight sites): the loop's own
-    // shape moves by an instruction from one build to the next, which
-    // matters against a one-instruction tracepoint, so it is amortised.
+    // Eight sites. The loop's shape moves by an instruction from one build to the next, which matters against a one-instruction tracepoint.
     let t = now();
     for i in 0..N {
         azos_trace::sys_exit(i, 7, 0);

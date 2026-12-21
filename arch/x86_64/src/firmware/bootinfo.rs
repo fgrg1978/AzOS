@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! E820 reduced to one RAM range plus the holes inside it, `virtio_mmio.device=` on the command line, and the AP trampoline page.
+//! One RAM span from the E820 map, the holes inside that span, `virtio_mmio.device=` on the command line, and the AP trampoline page.
 
 
 #[repr(C)]
@@ -38,11 +38,11 @@ pub struct ModEntry {
     pub reserved: u64,
 }
 
-/// The microcode image is the only user.
+/// Only the microcode image needs a slot.
 pub const MAX_MODULES: usize = 4;
 
 pub const PVH_MAGIC: u32 = 0x336e_c578;
-/// A bit no Xen flag uses. Set means a PC, not a microvm.
+/// No Xen start-info flag uses this bit. Set on a PC. Clear on a microvm.
 pub const START_INFO_LIMINE: u32 = 1 << 31;
 pub const E820_RAM: u32 = 1;
 pub const E820_RESERVED: u32 = 2;
@@ -53,7 +53,7 @@ pub const E820_UNUSABLE: u32 = 5;
 
 pub const MAX_MEM_ENTRIES: usize = 64;
 
-/// 0 to the end of the highest RAM entry below `limit`. `None` without RAM.
+/// From 0 to the top of the highest RAM entry under `limit`, page-aligned. `None` when the map has no RAM.
 pub fn ram_span(map: &[MemEntry], limit: u64) -> Option<(u64, u64)> {
     let end = map.iter()
         .filter(|e| e.kind == E820_RAM && e.size != 0)
@@ -63,9 +63,9 @@ pub fn ram_span(map: &[MemEntry], limit: u64) -> Option<(u64, u64)> {
     Some((0, end & !0xFFF))
 }
 
-/// Page-aligned gaps, address order. Overlapping and unsorted entries are fine.
+/// Page-aligned gaps, in address order. Overlaps and an unsorted map are fine.
 pub fn for_each_hole(map: &[MemEntry], end: u64, mut f: impl FnMut(u64, u64)) {
-    // A partial page of RAM is not usable. Insertion sort: the map is unsorted and tiny.
+    // A partial page of RAM cannot be used. The map is tiny and unsorted, so insertion sort is enough.
     let mut ram = [(0u64, 0u64); MAX_MEM_ENTRIES];
     let mut n = 0;
     for e in map.iter().filter(|e| e.kind == E820_RAM) {
@@ -97,12 +97,12 @@ pub fn for_each_hole(map: &[MemEntry], end: u64, mut f: impl FnMut(u64, u64)) {
     }
 }
 
-/// The holes with the `keep` ranges cut out. A split comes out as two.
+/// Holes with the `keep` ranges removed. A hole split by `keep` comes out as two.
 pub fn for_each_hole_except(map: &[MemEntry], end: u64, keep: &[(u64, u64)], mut f: impl FnMut(u64, u64)) {
     for_each_hole(map, end, |s, l| cut(s, s + l, keep, &mut f));
 }
 
-/// The first overlapping range splits it. Earlier ranges overlap neither piece.
+/// The first overlap splits the hole. Earlier `keep` ranges miss both pieces.
 fn cut(s: u64, e: u64, keep: &[(u64, u64)], f: &mut impl FnMut(u64, u64)) {
     let hit = keep.iter().position(|&(ks, kl)| kl != 0 && ks < e && s < ks.saturating_add(kl));
     let Some(i) = hit else {
@@ -125,7 +125,7 @@ pub fn is_ram(map: &[MemEntry], pa: u64, len: u64) -> bool {
     map.iter().any(|e| e.kind == E820_RAM && e.addr <= pa && pa.saturating_add(len) <= e.addr.saturating_add(e.size))
 }
 
-/// A 4 KiB RAM page below 1 MiB and above the IVT/BDA page. `want != 0` is taken only if it passes the same checks.
+/// A 4 KiB RAM page under 1 MiB and above the IVT/BDA. A non-zero `want` is used only when it passes the same checks.
 pub fn pick_trampoline(map: &[MemEntry], avoid: &[(u64, u64)], want: u64) -> Option<u64> {
     let ok = |pa: u64| {
         pa & 0xFFF == 0
@@ -147,7 +147,7 @@ pub fn pick_trampoline(map: &[MemEntry], avoid: &[(u64, u64)], want: u64) -> Opt
     None
 }
 
-/// The lowest fit. The PMM reserves everything below the descriptors' end.
+/// Lowest address that fits. The PMM reserves every byte below the end of its descriptors.
 pub fn pick_pmm_floor(map: &[MemEntry], avoid: &[(u64, u64)], bytes: u64, min: u64) -> Option<u64> {
     let up = |a: u64| (a.saturating_add(0xFFF)) & !0xFFF;
     let fits = |a: u64| {
@@ -160,7 +160,7 @@ pub fn pick_pmm_floor(map: &[MemEntry], avoid: &[(u64, u64)], bytes: u64, min: u
     core::iter::once(up(min)).chain(starts).chain(ends).filter(|&a| fits(a)).min()
 }
 
-/// `virtio_mmio.device=<size>@<base>:<irq>[:<id>]`. QEMU microvm appends this when it boots without ACPI.
+/// `virtio_mmio.device=<size>@<base>:<irq>[:<id>]`. QEMU's microvm appends these when it boots with ACPI off.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VirtioMmio {
     pub base: u64,
@@ -185,7 +185,7 @@ fn parse_num(s: &[u8]) -> Option<u64> {
     Some(v)
 }
 
-/// Optional K/M/G suffix, as Linux `memparse`.
+/// Optional K/M/G suffix, same rule as Linux `memparse`.
 fn parse_size(s: &[u8]) -> Option<u64> {
     let (num, shift) = match s.last()? {
         b'k' | b'K' => (&s[..s.len() - 1], 10),
@@ -212,7 +212,7 @@ pub fn parse_virtio_mmio_value(v: &[u8]) -> Option<VirtioMmio> {
     Some(VirtioMmio { base, size, gsi: gsi as u32 })
 }
 
-/// `(stored, malformed)`. Entries past `out` are dropped. NUL or end terminates the line.
+/// `(stored, malformed)`. Entries that do not fit in `out` are dropped. A NUL ends the line.
 pub fn parse_virtio_mmio(cmdline: &[u8], out: &mut [VirtioMmio]) -> (usize, usize) {
     const KEY: &[u8] = b"virtio_mmio.device=";
     let end = cmdline.iter().position(|&c| c == 0).unwrap_or(cmdline.len());
@@ -232,7 +232,7 @@ pub fn parse_virtio_mmio(cmdline: &[u8], out: &mut [VirtioMmio]) -> (usize, usiz
     (n, bad)
 }
 
-/// Second IOAPIC (GSI base 24): 24 lines. ACPI and one IOAPIC: GSIs 16..23. No ACPI: GSIs 5..12. `(first GSI, transports)`.
+/// `(first GSI, transports)` for QEMU's microvm. A second IOAPIC (GSI base 24) has 24 lines. ACPI with one IOAPIC uses GSIs 16..23. No ACPI uses GSIs 5..12.
 pub const fn microvm_virtio_layout(acpi: bool, second_ioapic: bool) -> (u32, usize) {
     if second_ioapic {
         (24, 24)

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The boot admission of the topology's guest rows, from rows the topology
-//! parser produced.
+//! Boot admission of the topology's guest rows.
 
 use azos_arch_api::{HvKind, HvStatus};
 use azos_hv::admit::{admit, Admitted, HostFacts, Refusal, VirtRole};
@@ -99,8 +98,7 @@ fn the_vcpu_pool_is_a_limit_of_the_image_not_of_the_row() {
 
 #[test]
 fn guest_ram_is_bounded_by_what_the_memory_object_table_can_describe() {
-    // Plenty of free memory, but the table of objects (64 pages each) can
-    // name only 6 MiB of it: refused for the ceiling, not for being free.
+    // The object table (64 pages each) names only 6 MiB: the ceiling refuses it, not free memory.
     let t = topology(&format!("{}{}", row("a", 1, 4, "full", ""), row("b", 1, 3, "full", "")));
     let mut f = facts();
     f.max_guest_mib = 6;
@@ -126,7 +124,6 @@ fn harts_with_a_deadline_reservation_are_not_the_guests() {
     f.rt = 0b0101;
     let plan = admit(t.guests(), &f).unwrap();
     assert_eq!(plan.affinity[0], 0b1010, "harts 0 and 2 hold reservations");
-    // Every online hart reserved: nowhere to put a vCPU.
     f.rt = 0b1111;
     assert_eq!(admit(t.guests(), &f), Err(Refusal::NoHart));
     // A hart that is reserved but offline changes nothing.
@@ -150,7 +147,6 @@ fn a_static_partition_gives_each_vcpu_a_hart_of_its_own() {
     vms.install(t.guests(), &plan, HvKind::RiscvH).unwrap();
     assert_eq!(vms.vcpu(0, 0).unwrap().affinity, 0b00010);
     assert_eq!(vms.vcpu(0, 1).unwrap().affinity, 0b01000);
-    // Three vCPUs on two usable harts: refused, not shared.
     let t = topology(&row("g", 3, 8, "full", ""));
     f.online = 0b0011;
     f.rt = 0;
@@ -188,7 +184,6 @@ fn the_life_of_a_vm_follows_its_transitions_and_no_others() {
     vms.destroyed(0).unwrap();
     let vm = vms.vm_mut(0).unwrap();
     assert_eq!((vm.state, vm.stage2), (VmState::Admitted, None));
-    // The windows went with the mapping they were declared against.
     vm.add_window(azos_hv::vm::Space::Pio, 0x3F8, 8, 0).unwrap();
     vm.created(s2).unwrap();
 }
@@ -223,7 +218,6 @@ fn destroying_a_vm_resets_its_vcpus_and_only_its_own() {
     let (a, b) = (vms.vcpu(0, 0).unwrap(), vms.vcpu(1, 0).unwrap());
     assert_eq!((a.pending(), a.affinity), (0, home), "a recreated VM inherits nothing");
     assert_eq!((b.pending(), b.affinity), (1 << 9, 0b1), "another VM's vCPUs are left alone");
-    // Recreated, the VM starts clean, and only now can it be injected into.
     assert_eq!(vms.inject(0, 0, 1), Err(InjectError::NotCreated));
     vms.vm_mut(0).unwrap().created(s2).unwrap();
     assert_eq!(vms.vcpu(0, 0).unwrap().pending(), 0);

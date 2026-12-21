@@ -339,6 +339,37 @@ fn a_host_that_cannot_sign_ends_the_key_exchange() {
     assert!(cl.host_key_seen.is_none() && cl.session_id.is_none());
 }
 
+/// The kernel signs the first exchange from its input, finds its cookie in our KEXINIT and keeps the hash: the client's session id. A rekey signs with the host key alone.
+#[test]
+fn the_kernel_witnesses_the_first_exchange_and_a_rekey_is_signed_by_the_host_key() {
+    for strict in [true, false] {
+        let cfg = config();
+        let mut env = TestEnv::default();
+        let (mut srv, mut cl) = connected(&cfg, &mut env, strict);
+        let sid = cl.session_id.unwrap();
+        assert_eq!(env.kex_signed, [sid]);
+        assert_eq!((env.cookie, env.host_signs), (None, 0), "the cookie is spent and the host key alone signed nothing");
+        cl.rekey();
+        exchange(&mut cl, &mut srv, &mut env);
+        assert!(cl.kex.is_none() && !srv.is_closed(), "the rekey finished");
+        assert_eq!((env.kex_signed.len(), env.host_signs), (1, 1));
+    }
+}
+
+/// No kernel cookie: the server sends no KEXINIT and the connection ends.
+#[test]
+fn no_kernel_cookie_no_key_exchange() {
+    let cfg = config();
+    let mut env = TestEnv { no_kex_cookie: true, ..TestEnv::default() };
+    let mut srv = Server::new(&cfg, &mut env);
+    let mut cl = Client::new(true);
+    exchange(&mut cl, &mut srv, &mut env);
+    assert!(srv.is_closed());
+    assert_eq!(cl.disconnected, Some(DISCONNECT_KEY_EXCHANGE_FAILED));
+    assert!(cl.kex.as_ref().is_some_and(|k| k.theirs.is_none()), "no server KEXINIT");
+    assert!(cl.session_id.is_none() && env.kex_signed.is_empty() && env.host_signs == 0);
+}
+
 #[test]
 fn a_small_order_public_key_is_refused() {
     let cfg = config();
@@ -652,7 +683,7 @@ fn a_client_that_does_not_read_is_not_read_from_without_bound() {
 /// Reason 3 is "the method is not allowed", and a request names the user who made it.
 /// **Canary.** `sshd-seal-canary`: no refusal carries a report.
 #[test]
-fn key_exchange_and_session_refusals_are_reported_for_the_sealed_log() {
+fn kex_session_refusals_are_logged() {
     let mut cfg = config();
     cfg.seal_refusals = true;
     let mut env = TestEnv::default();
@@ -665,7 +696,7 @@ fn key_exchange_and_session_refusals_are_reported_for_the_sealed_log() {
     exchange(&mut cl, &mut srv, &mut env);
     let d = env.decisions.last().expect("no kex decision");
     assert_eq!((d.rule, d.verdict), (Rule::Kex, Verdict::Refuse));
-    assert_eq!(d.report, Some(Report { reason: 3, attempt: 0, user: vec![] }));
+    assert_eq!(d.report, Some(Report { reason: 3, attempt: 0, user: vec![], proof: None }));
 
     let mut env = TestEnv::default();
     let (mut srv, mut cl) = logged_in(&cfg, &mut env, true);
@@ -674,11 +705,11 @@ fn key_exchange_and_session_refusals_are_reported_for_the_sealed_log() {
     cl.send(&w.buf);
     exchange(&mut cl, &mut srv, &mut env);
     let d = env.decisions.iter().rev().find(|d| d.rule == Rule::Session).expect("no session decision");
-    assert_eq!(d.report, Some(Report { reason: 3, attempt: 0, user: b"root".to_vec() }));
+    assert_eq!(d.report, Some(Report { reason: 3, attempt: 0, user: b"root".to_vec(), proof: None }));
 }
 
 #[test]
-fn key_exchange_and_session_refusals_stay_off_the_sealed_log_when_it_is_not_asked_for() {
+fn session_refusal_omits_unrequested_report() {
     let cfg = config();
     assert!(!cfg.seal_refusals);
     let mut env = TestEnv::default();

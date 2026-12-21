@@ -1,0 +1,275 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# crates/core/pkg/Kconfig.packages — Signed application packages
+#
+# crates/core/pkg is the format, the verification and the admission; the
+# installer service that runs them is userspace/services/pkgd (USERSPACE_PKGD,
+# generated into config/Kconfig.userspace). The device policy that says which
+# author keys are admitted is not here: it is the `[signer.NAME]` sections of
+# the signed topology (TOPOLOGY_MAX_SIGNERS in crates/core/topology/Kconfig.topology).
+
+config PKG_BOOT_APPLY
+    # cargo-feature: pkg-boot-apply
+    bool "Apply staged packages at boot"
+    depends on BOOT_SLOTS
+    default y if !HWCLASS_EMBEDDED
+    help
+      The kernel's boot-time apply of the signed packages the installer
+      staged (kernel/src/boot/pkg_boot.rs, crates/core/ota/src/pkg_apply.rs): admitted against
+      the epoch floor, merged into the signed topology before the kernel
+      checks it, bound by SHA-256 to their rows, and run as a trial that
+      the next confirmed boot ends. Needs BOOT_SLOTS: the trial is judged by
+      the boot counter, and the floor rises only at a confirmed boot. The
+      installer (USERSPACE_PKGD) and its tool depend on BOOT_SLOTS; neither
+      is built on a small board (HWCLASS_EMBEDDED), where the option starts
+      off. Off, a staging
+      volume the topology declares is left as it is, and the boot says so.
+
+      Cost: on, the apply's code and one staged package at a time in the
+      heap at boot (at most PKG_MAX_KB); off, none.
+
+config PKG_MAX_KB
+    int "Largest package the installer accepts (KiB)"
+    range 16 65536
+    default 4096 if HWCLASS_SERVER
+    default 256 if HWCLASS_EMBEDDED
+    default 1024
+    help
+      The installer (PKGD.ELF) reads a package whole into one buffer before it
+      verifies a byte of it: the signature covers the metadata, the images are
+      checked against the hashes that metadata carries, and the rows are
+      parsed only after both. A package larger than this is refused unread.
+      The ceiling is also the installer's biggest static buffer.
+
+      Cost: PKG_MAX_KB of RAM in PKGD.ELF (.bss), either ISA, and the same as
+      the ceiling of PKG.ELF's frame budget (the tool holds the file it is told
+      to install whole, and a fetched update bundle (`pkg fetch-update`)
+      arrives in the same buffer). The kernel's boot-time apply reads one
+      staged package at a time into the heap, at most this, and frees it.
+
+config PKG_META_MAX_KB
+    int "Largest manifest or warrant section of a package (KiB)"
+    range 1 64
+    default 16
+    help
+      A package carries two small texts besides its images: the metadata
+      (name, hardware classes, ABI and interface levels, one hash per image)
+      and the rows (the `[task.NAME]` sections that become part of the
+      topology). Each is at most this. A larger one is refused before the
+      signature is checked.
+
+      Cost: none by itself.
+
+config PKG_MAX_IMAGES
+    int "Programs one package may carry"
+    range 1 64
+    default 8
+    help
+      Every image of a package is a program with exactly one row, so this is
+      also the most rows one package adds to the topology. The metadata parser
+      keeps a table of this many images on its stack.
+
+      Cost: stack per entry while a package is read, either ISA.
+
+config PKG_MAX_STAGED
+    int "Packages staged at once"
+    range 1 256
+    default 4 if HWCLASS_EMBEDDED
+    default 64 if HWCLASS_SERVER
+    default 16
+    help
+      The installer stages a package as one file on the package volume (the
+      native volume mounted at /pkg) and judges a new
+      one against the topology AND the packages already staged (their rows are
+      merged first), so it keeps the rows text of each staged package in an
+      arena of this many slots of PKG_META_MAX_KB. A package staged beyond
+      this is refused (`no room`); remove one first.
+
+      Cost: PKG_MAX_STAGED x PKG_META_MAX_KB of RAM in PKGD.ELF (.bss), either
+      ISA. The kernel keeps the rows text of each package it applies for the
+      life of the boot (the topology borrows it): at most the same product of
+      heap.
+
+config PKG_SNAPSHOTS_KEPT
+    int "Restore points of the package volume kept"
+    range 1 16
+    default 3
+    help
+      Before the kernel writes a new package's programs at boot it snapshots
+      the package volume; a boot that is confirmed good keeps the snapshot as a
+      restore point. The installer (PKGD.ELF) keeps this many of the newest and
+      asks the kernel to delete the older ones at the next boot, so the volume
+      does not fill with blocks that only an old snapshot names. The snapshot
+      of a boot that is still on probation is never deleted. The kernel stops
+      applying new packages while the volume holds 32 snapshots (the table's
+      size), so an installer that does not prune is noticed.
+
+      Cost: the blocks the snapshots retain (what the volume changed since
+      each), either ISA; nothing in RAM.
+
+config PKG_MAX_API
+    int "Interface levels one package may require"
+    range 1 32
+    default 8
+    help
+      A package states the lowest level it needs of each IDL interface it
+      calls (`[api]`). The device refuses it when an interface is missing or
+      older. More entries than this are refused by the metadata parser.
+
+      Cost: stack per entry while a package is read, either ISA.
+
+config PKG_FETCH_TFTP
+    bool "Installer may fetch a package from a TFTP server (development builds)"
+    depends on BUILD_TYPE_DEV && USERSPACE_PKGD
+    default y
+    help
+      `pkg fetch` gets a package, and `pkg fetch-update` a whole-system update
+      bundle, from the source the rows in /fat/PKG/SOURCE.CFG describe: a
+      pinned HTTPS server. With this on, the
+      same file may instead name a TFTP server on the development host
+      (`tftp=10.0.2.2`, `file=NAME.PKG`: QEMU's `-netdev user,tftp=DIR`
+      gateway, or tools/dev/tftp_serve.py), so a package built on the host goes to
+      the device without a disk cycle or a TLS server.
+
+      TFTP carries no authentication and the installer asks for none: it only
+      delivers bytes, and the package is installed because its own signature
+      verifies against the signers of the device's signed topology. A package
+      fetched this way has no more authority than one on the disk, and a forged
+      one is refused and journalled like any other.
+
+      Development builds only (BUILD_TYPE): a release or certifiable .config
+      cannot set it, and PKGD.ELF refuses to compile with it on otherwise.
+      Off, a `tftp=` row is a source that is not one and is refused.
+
+      Cost: a little code in PKGD.ELF and no RAM beyond the UDP socket the
+      image's seccomp profile already grants; the same on every ISA.
+
+config PKG_INDEX_MAX_ENTRIES
+    int "Packages one repository index may list"
+    range 1 256
+    default 16 if HWCLASS_EMBEDDED
+    default 256 if HWCLASS_SERVER
+    default 64
+    help
+      `pkg outdated` and `pkg upgrade` read the signed index of the configured
+      package source (INDEX.AZX next to the package the source rows name): one
+      entry per package the repository offers, with its newest version, the
+      id of that build, and optionally the lowest version still considered
+      secure (`sec_floor`). An index that lists more than this is refused
+      whole; its text is bounded by 256 bytes per entry.
+
+      Cost: the index is read into the installer's package buffer (no extra
+      RAM) and the kernel's boot-time apply reads it into the heap while it
+      applies packages, at most PKG_INDEX_MAX_ENTRIES entries.
+
+config FS_PKG_DIR_RESERVED
+    bool "Only the package installer's own tree may change /fat/PKG"
+    depends on USERSPACE_PKGD
+    default y if PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER || PRESET_GENERIC
+    help
+      The installer (PKGD.ELF) keeps its state in /fat/PKG on the boot
+      volume: staged packages, its journal, the stored index with the serial
+      the next index is held to, the restore points and the list of those the
+      kernel deletes at the next boot, and the source rows with the pins it
+      fetches from. The signed package is what gates an install, but the
+      state around it decides what is rolled back, deleted and fetched from.
+      Another row that holds a write tree on /fat (the shell and the file
+      tools do) also reaches /fat/PKG, because a tree covers everything
+      beneath its root. With this on, a change under /fat/PKG (create, remove,
+      rename, truncate, or an open for writing) is covered only by a tree
+      whose root is /fat/PKG or deeper, which only the installer's signed row
+      holds; reading is not restricted. The shell and the tools can no longer
+      rewrite the installer's state, whoever started them.
+
+      On in every preset that carries the installer.
+
+config PKG_TLS13_ONLY
+    bool "The installer's HTTPS package source speaks TLS 1.3 only"
+    depends on USERSPACE_PKGD
+    default y if PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER
+    help
+      The pinned client the installer fetches packages with (`pkg fetch`:
+      userspace/lib/tls, rustls) speaks TLS 1.2 as well as 1.3 unless this is
+      on. The server is the operator's and its certificate is pinned, so
+      neither version lets another server in, but 1.2 is the larger
+      protocol (renegotiation history, the older signature and key-exchange
+      machinery) and the QUIC transport of the RPC server is 1.3 only. With
+      this on the client offers 1.3 and nothing else: a source whose server
+      speaks only 1.2 is refused as a TLS failure and has to be updated.
+
+      On in every preset that carries the installer but the general one,
+      which evaluates against whatever server the developer has.
+
+config PKG_SEC_FLOOR_ENFORCE
+    bool "Refuse to launch a program of a package installed below its security floor"
+    depends on USERSPACE_PKGD
+    # cargo-feature: pkg-sec-floor
+    default n if BUILD_TYPE_DEV
+    default y
+    help
+      The signed repository index can declare, per package, the lowest version
+      that is still secure (`sec_floor`). `pkg outdated` always reports a
+      package installed below its floor. With this on, the kernel's boot-time
+      apply also re-verifies the stored index and marks the programs of such a
+      package, and the exec check (`Rule::ExecGrant`, basis `below security
+      floor`) refuses to start them even for a task that holds a launch grant
+      on the image or the package, writing a decision record per refusal. The
+      way out is `pkg upgrade`, which installs the fixed version through the
+      normal signed path.
+
+      On by default in every release and certifiable build (and so in the
+      hardened presets, which are release); off in development builds, where a
+      stale package is a nuisance and not a hole.
+      With it off nothing is refused: the report still names the package.
+
+      The slot of each signer's index is judged against what the device
+      remembers of it (PKG_INDEX_MARK_SECTORS): an index older than the newest
+      one seen, one that differs at the same serial, or none at all once one was
+      seen is not used; the floors the device remembered from the newest index
+      it accepted stand instead, and stop only the packages below them. A device
+      whose medium has no records store remembers nothing and the slot on the
+      volume alone holds the floors.
+
+      Cost: the exec check of a package image compares one flag; the apply
+      reads and verifies one index (one signature) per signer and per package
+      per boot, either ISA.
+
+config PKG_INDEX_MARK_SECTORS
+    int "Reserved tail sectors per bank of the repository index marks and floors"
+    range 1 2
+    default 2
+    help
+      The last twice this many sectors of the reserved tail past the FAT32
+      volume (kernel/src/reserved_tail.rs, 8 sectors) hold the "KPIX" records
+      (crates/core/pkg/src/index.rs, MarkTable) in two banks, 13 entries a
+      sector: per signer, the serial and digest of the newest repository index
+      the boot-time apply judged by, and the security floors that index named
+      for the packages staged under that signer. A write fills the bank that
+      does not hold the newest copy and wins by generation when every sector of
+      it verifies against the digest of the whole bank, so no cut or torn
+      sector loses what was remembered. No writer of the staging volume reaches
+      them. Floors past a signer's quota (PKG_INDEX_FLOORS_PER_SIGNER) are used
+      from the volume, and the apply says that they were not remembered.
+
+      0 is the link key, 1 the entropy seed, 2 the device record and
+      TOPOLOGY_FLOOR_SECTOR (3 to 7) the topology counter floor: the build
+      refuses a value that reaches the topology floor's sector. Provisioning
+      (tools/sign/device_provision.py) writes an empty bank, so marks that read
+      all zero on a provisioned device were erased and are reported lost;
+      --clear-index-marks writes the empty bank again.
+
+config PKG_INDEX_FLOORS_PER_SIGNER
+    int "Floors remembered per signer"
+    range 1 12
+    default 5
+    help
+      The floors a signer's newest index names for the packages staged under that
+      signer, or remembered already, are remembered (PKG_INDEX_MARK_SECTORS) up to
+      this many, the remembered ones first: past it the mark is still raised and
+      the rest are not remembered (a refusal record counts them), so no signer
+      can fill the table at another's expense. The installer refuses a package
+      that would take its signer past this many floored packages. A signer takes
+      one entry for its mark and these for its floors; with
+      PKG_SEC_FLOOR_ENFORCE the build refuses a table (13 entries a sector) that
+      does not hold TOPOLOGY_MAX_SIGNERS x (1 + this).
+

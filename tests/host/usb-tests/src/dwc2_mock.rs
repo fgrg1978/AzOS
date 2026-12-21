@@ -393,7 +393,7 @@ impl St2 {
         self.halt(ch, HCINT_XFERCOMPL);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "The mock passes the decoded host-channel registers to the control transaction")]
     fn control(&mut self, ch: usize, dev: &DevRef, addr: u8, pid: u32, dir_in: bool, bus: u64, size: u32, mps: u32) {
         let done = |s: &mut St2, moved: u32, next: u32| {
             let c = &mut s.chans[ch];

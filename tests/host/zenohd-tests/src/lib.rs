@@ -3,10 +3,8 @@
 
 extern crate alloc;
 
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/zenohd/src/gw.rs"]
 pub mod gw;
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/zenohd/src/route.rs"]
 pub mod route;
 
@@ -15,3 +13,9 @@ mod world;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+const SERVICE: &[u8] = azos_rpc::stream::ZENOH;
+#[cfg(test)]
+#[path = "../../mcpd-tests/src/peer.rs"]
+mod peer;

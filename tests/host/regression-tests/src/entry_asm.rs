@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! K1 (entry/trap review): the trap-entry and boot assembly
-//! fixes, pinned on the real sources. Nothing here runs the asm (the boot
-//! rows do); each test reads the shipped file and fails on the old shape.
+//! Each test reads the shipped entry assembly. The boot rows run it.
 
 use std::path::Path;
 
@@ -11,7 +9,6 @@ fn read(rel: &str) -> String {
     std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{rel}: {e}"))
 }
 
-/// The file's lines with their comments cut (`comment` starts one).
 fn code(rel: &str, comment: &str) -> Vec<String> {
     read(rel)
         .lines()
@@ -20,17 +17,23 @@ fn code(rel: &str, comment: &str) -> Vec<String> {
         .collect()
 }
 
-/// The code lines from the one equal to `from` up to (not including) the
-/// first one starting with `to`.
 fn span(lines: &[String], from: &str, to: &str) -> Vec<String> {
     let a = lines.iter().position(|l| l == from).unwrap_or_else(|| panic!("`{from}` is gone"));
     let n = lines[a + 1..].iter().position(|l| l.starts_with(to)).unwrap_or_else(|| panic!("no `{to}` after `{from}`"));
     lines[a..a + 1 + n].to_vec()
 }
 
-/// **M2: the riscv64 switch never loads `tp` from the incoming task.** `tp` is
-/// the hart id and a switch never changes hart; `context.tp` is bookkeeping
-/// (saved, never restored), as in context_switch_rvv.S.
+/// The lazy F/D switch serves every riscv64 task: no personality or foreign-task condition may gate it.
+#[test]
+fn riscv64_lazy_fp_serves_native_tasks() {
+    let fp = code("crates/core/sched/src/fp.rs", "//").join("\n");
+    for banned in ["PERSONALITY_LINUX", "current_is_foreign"] {
+        assert!(!fp.contains(banned), "fp.rs gates the F/D switch on `{banned}`: native riscv64gc tasks trap on first F/D use");
+    }
+    assert!(fp.contains("pub const SWITCH_STATE: bool = cfg!(all(target_arch = \"riscv64\", target_os = \"none\"));"));
+}
+
+/// `tp` is the hart id, and a switch never changes hart. `context.tp` is saved, never restored.
 #[test]
 fn riscv64_context_switch_keeps_the_harts_tp() {
     for f in ["kernel/src/entry/riscv64/asm/context_switch.S", "kernel/src/entry/riscv64/asm/context_switch_rvv.S"] {
@@ -45,9 +48,6 @@ fn riscv64_context_switch_keeps_the_harts_tp() {
     }
 }
 
-/// **M1: a frame the kernel rebuilt (a foreign resume, an exec) leaves the lean
-/// x86_64 `syscall` return for `trap_return`'s full restore** before anything
-/// loads rcx/r11 from RIP/RFLAGS, and the foreign resume marks its frame.
 #[test]
 fn x86_64_lean_syscall_return_sends_a_rebuilt_frame_to_the_full_restore() {
     let asm = code("kernel/src/entry/x86_64/asm/trap_entry.S", "//");
@@ -57,8 +57,6 @@ fn x86_64_lean_syscall_return_sends_a_rebuilt_frame_to_the_full_restore() {
     let rcx = ret.iter().position(|l| l == "movq TF_RIP(%rsp), %rcx").expect("rcx = RIP load");
     assert!(test < rcx, "the test must come before rcx/r11 are taken from RIP/RFLAGS: {ret:?}");
 
-    // The resume loads its frame through `ForeignRegs::load`, the reflect saves
-    // one through `ForeignRegs::save` (kernel/src/trap/foreign.rs).
     let rs = read("kernel/src/entry/x86_64/trap.rs");
     let regs = &rs[rs.find("impl crate::trap::foreign::ForeignRegs for TrapFrame").expect("the ForeignRegs impl")..];
     let load = &regs[regs.find("fn load(").expect("ForeignRegs::load")..];
@@ -70,9 +68,6 @@ fn x86_64_lean_syscall_return_sends_a_rebuilt_frame_to_the_full_restore() {
         "the reflect's save reports the lean frame's stale rcx/r11 slots: {save}");
 }
 
-/// **M5: the aarch64 boot CPU is whichever PE the loader started**: no MPIDR
-/// test parks it, its `TPIDR_EL1` is the logical CPU 0, written at EL1 after
-/// the EL2 drop (L12).
 #[test]
 fn aarch64_boot_takes_no_mpidr_gate_and_publishes_cpu_0_at_el1() {
     let asm = code("kernel/src/entry/aarch64/asm/boot.S", "//");
@@ -85,11 +80,7 @@ fn aarch64_boot_takes_no_mpidr_gate_and_publishes_cpu_0_at_el1() {
     assert!(drop < tpidr, "TPIDR_EL1 is written at EL2, before the drop");
 }
 
-/// **el0-state-audit: every aarch64 PE writes the whole `SCTLR_EL1` word**,
-/// on both entry paths, before any compiled code (the first `bl`): entered at
-/// EL1, nothing else defines it, and the firmware's SPAN and EL0 controls rode
-/// through the MMU enable's read-OR. The EL2 drop defines `MDCR_EL2` and
-/// `CPTR_EL2` before its `eret`.
+/// Entered at EL1, nothing else defines `SCTLR_EL1`, so firmware SPAN and EL0 controls ride through the MMU enable's read-OR.
 #[test]
 fn aarch64_entry_paths_write_sctlr_and_the_drop_defines_the_el2_traps() {
     let asm = code("kernel/src/entry/aarch64/asm/boot.S", "//");
@@ -106,10 +97,8 @@ fn aarch64_entry_paths_write_sctlr_and_the_drop_defines_the_el2_traps() {
     }
 }
 
-/// **The EL2 drop writes the fine-grained trap registers whole** (HFGRTR,
-/// HFGWTR, HFGITR, HDFGRTR, HDFGWTR): a value ORed into their UNKNOWN reset
-/// keeps whatever plain trap bits firmware left set. Canary: read HFGRTR_EL2
-/// back and OR into it, as before, and the second assert fails.
+/// ORing into the UNKNOWN reset of HFGRTR, HFGWTR, HFGITR, HDFGRTR, HDFGWTR keeps firmware trap bits.
+/// Canary: read HFGRTR_EL2 back and OR into it, as before, and the second assert fails.
 #[test]
 fn the_el2_drop_writes_the_fine_grained_traps_whole() {
     let drop = between("arch/aarch64/src/mmu/boot.rs", "//", "_azos_drop_to_el1:", "eret");
@@ -119,16 +108,10 @@ fn the_el2_drop_writes_the_fine_grained_traps_whole() {
     }
 }
 
-/// **The EL2 drop writes `HCRX_EL2` whole on every FEAT_HCX core**, not only
-/// in an A64_POE build: its UNKNOWN reset could hold GCSEn (bit 22, Linux
-/// arch/arm64/tools/sysreg `HCRX_EL2`), which would let a GCSCR_EL1 left set
-/// by reset or firmware turn on a guarded control stack the kernel never set
-/// up, so the next `bl` would push through an UNKNOWN GCSPR_EL1. The value
-/// is 0 or `TCR2En` and nothing else, and `TCR2En` comes from the FEAT_TCR2
-/// field (MMFR3.TCRX, bits 3:0), as Linux's `__init_el2_hcrx`, so EL1 may zero
-/// `TCR2_EL1` before its MMU-on. Canaries: move the block back inside
-/// `.if {poe}` (first assert), OR in `#(1 << 22)` (second), probe S1POE
-/// (`#16, #4`) instead of TCRX (third).
+/// UNKNOWN reset can hold GCSEn (bit 22, Linux arch/arm64/tools/sysreg `HCRX_EL2`).
+/// A GCSCR_EL1 left set by reset or firmware turns on a guarded control stack the kernel never set up, so the next `bl` pushes through an UNKNOWN GCSPR_EL1.
+/// The value is 0 or `TCR2En` and nothing else. `TCR2En` comes from FEAT_TCR2 (MMFR3.TCRX, bits 3:0), as Linux's `__init_el2_hcrx`, so EL1 may zero `TCR2_EL1` before its MMU-on.
+/// Canaries: move the block back inside `.if {poe}` (first assert), OR in `#(1 << 22)` (second), probe S1POE (`#16, #4`) instead of TCRX (third).
 #[test]
 fn the_el2_drop_writes_hcrx_whole_without_gcsen() {
     let drop = between("arch/aarch64/src/mmu/boot.rs", "//", "_azos_drop_to_el1:", "eret");
@@ -145,13 +128,9 @@ fn the_el2_drop_writes_hcrx_whole_without_gcsen() {
     assert!(!drop.iter().any(|l| l.starts_with("mrs") && l.ends_with("S3_4_C1_C2_2")), "HCRX_EL2 is read back and ORed into its reset value");
 }
 
-/// **`TCR2_EL1` is 0 before every MMU-on**, on the boot CPU's path and the
-/// path every secondary and every resumed PE takes: out of reset its PIE, POE
-/// and D128 fields are UNKNOWN and would change what the boot identity map's
-/// descriptors mean (Linux's `__cpu_setup` writes it at the same point). Where
-/// FEAT_TCR2 is implemented (MMFR3.TCRX) only, and an `isb` makes it take
-/// before the MMU comes up. Canaries: drop `azos_tcr2_zero` from either path
-/// (the loop), or the `isb` (the macro check).
+/// Out of reset PIE, POE and D128 are UNKNOWN and would change what the boot identity map's descriptors mean (Linux's `__cpu_setup` writes it at the same point).
+/// FEAT_TCR2 (MMFR3.TCRX) only, and an `isb` makes it take before the MMU comes up.
+/// Canaries: drop `azos_tcr2_zero` from either path (the loop), or the `isb` (the macro check).
 #[test]
 fn both_entry_paths_zero_tcr2_before_the_mmu_comes_up() {
     let f = "kernel/src/entry/aarch64/asm/boot.S";
@@ -166,8 +145,6 @@ fn both_entry_paths_zero_tcr2_before_the_mmu_comes_up() {
     }
 }
 
-/// **M3: an aarch64 IRQ/FIQ never decodes the stale `ESR_EL1`**: `class()`
-/// and the FP first-use arm both ask the vector first.
 #[test]
 fn aarch64_decodes_esr_only_for_a_synchronous_vector() {
     let rs = read("kernel/src/entry/aarch64/trap.rs");
@@ -184,8 +161,6 @@ fn aarch64_decodes_esr_only_for_a_synchronous_vector() {
         "only the two synchronous vectors carry a live syndrome: {live}");
 }
 
-/// The code lines from the first one containing `from` up to (not
-/// including) the next one containing `to` (comments cut by `comment`).
 fn between(rel: &str, comment: &str, from: &str, to: &str) -> Vec<String> {
     let lines = code(rel, comment);
     let a = lines.iter().position(|l| l.contains(from)).unwrap_or_else(|| panic!("{rel}: `{from}` is gone"));
@@ -197,8 +172,6 @@ fn at(lines: &[String], what: &str) -> usize {
     lines.iter().position(|l| l.contains(what)).unwrap_or_else(|| panic!("no `{what}` in {lines:?}"))
 }
 
-/// **L14: riscv64 publishes the exec root before it installs it**, on both
-/// returns, while `tp` is still the hart id (before the user's tp is loaded).
 #[test]
 fn riscv64_trap_returns_publish_the_root_before_csrw_satp() {
     let f = "kernel/src/entry/riscv64/asm/trap_entry.S";
@@ -210,8 +183,7 @@ fn riscv64_trap_returns_publish_the_root_before_csrw_satp() {
     assert!(at(&native, "sd   a0, 0(t3)") < at(&native, "csrw satp, a0"), "the native return installs before it publishes");
 }
 
-/// **L15: x86_64 fences the conditional swapgs** where its two arms meet,
-/// before the first `%gs:` use (Kconfig MITIGATION_SPECTRE_V1_INDEX).
+/// The arms join before the first `%gs:` use (Kconfig MITIGATION_SPECTRE_V1_INDEX).
 #[test]
 fn x86_64_trap_common_fences_the_swapgs_test() {
     let t = between("kernel/src/entry/x86_64/asm/trap_entry.S", "//", "trap_common:", "SAVE_REGS");
@@ -220,8 +192,6 @@ fn x86_64_trap_common_fences_the_swapgs_test() {
     assert_eq!(t[join + 1..join + 3], [".if MIT_SWAPGS".to_string(), "lfence".to_string()], "no fence at the join: {t:?}");
 }
 
-/// **L17: an x86_64 NMI takes no exception**: it is counted and returns
-/// before any guard, decode or policy runs.
 #[test]
 fn x86_64_nmi_returns_before_any_guard() {
     let e = between("kernel/src/entry/x86_64/trap.rs", "//", "pub extern \"C\" fn x86_64_trap_entry", "match frame.class()");
@@ -230,9 +200,6 @@ fn x86_64_nmi_returns_before_any_guard() {
     assert!(e[nmi + 1..nmi + 3].iter().any(|l| l == "return 0;"), "the NMI arm does not return at once: {e:?}");
 }
 
-/// **L2: an x86_64 secondary's GS base is its PerCpu before anything can
-/// read `%gs:0`**: no provisional base (the CPU number) in ap_entry.S, and
-/// `init_cpu` sets it first.
 #[test]
 fn x86_64_secondary_gs_is_its_percpu_first() {
     let ap = code("kernel/src/entry/x86_64/asm/ap_entry.S", "//");
@@ -241,8 +208,6 @@ fn x86_64_secondary_gs_is_its_percpu_first() {
     assert!(at(&init, "cpu::set_percpu(cpu);") < at(&init, "irq_stack_base(cpu)"), "a check runs before the GS base: {init:?}");
 }
 
-/// **L10, L11: the aarch64 tick ends at its own EOI** (it no longer walks the
-/// device ladder), and the uptime divisor is guarded as on the other paths.
 #[test]
 fn aarch64_tick_returns_after_its_eoi() {
     let t = between("kernel/src/entry/aarch64/irq.rs", "//", "if intid == INTID_EL1_VIRT_TIMER", "LPI_INTID_BASE {");
@@ -252,8 +217,7 @@ fn aarch64_tick_returns_after_its_eoi() {
     assert!(t.iter().any(|l| l.contains("vdso_hz >= 1000")), "uptime divides by vdso_hz / 1000 without the 1 kHz guard");
 }
 
-/// **L9: an aarch64 secondary with no TTBR1 to attach parks** instead of
-/// running on the RWX boot alias or on no upper half at all.
+/// Otherwise it runs on the RWX boot alias, or with no upper half.
 #[test]
 fn aarch64_secondary_parks_without_a_ttbr1() {
     let s = code("kernel/src/entry/aarch64/asm/boot.S", "//");
@@ -263,10 +227,8 @@ fn aarch64_secondary_parks_without_a_ttbr1() {
     assert!(!f.iter().any(|l| l.contains("TTBR1_BOOT_VALUE")), "the attach still falls back to the boot alias: {f:?}");
 }
 
-/// **L5: a crash dump carries only the dying task's decisions**, not the
-/// kernel's last N whatever their subject.
 #[test]
-fn crash_dump_decisions_are_the_tasks_own() {
+fn crash_dump_decisions_per_task() {
     let rs = read("kernel/src/trap/crash.rs");
     let own = &rs[rs.find("fn own_decisions").expect("own_decisions")..];
     let own = &own[..own.find("\n}\n").unwrap()];

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A `rdmsr` of an MSR the CPU lacks raises #GP, and there is no exception-table fixup, so nothing here is tried.
-//! Where the architecture publishes no bit (RAPL on Intel) the gate is vendor, family and model. A hypervisor (`CPUID.1:ECX[31]`) has none of this.
+//! An `rdmsr` of an MSR the CPU does not implement raises #GP, and there is no exception-table fixup, so nothing here tries one.
+//! Intel RAPL has no feature bit, so the gate is vendor, family and model. A hypervisor (`CPUID.1:ECX[31]`) has none of these MSRs.
 
 use super::features::{decode_ident, CpuIdent, CpuidLeaves, Vendor};
 
@@ -14,9 +14,9 @@ const E7_EDX_RAPL: u32 = 1 << 14;
 /// CPUID.80000008:EBX[27]: AMD's collaborative performance control.
 const E8_EBX_CPPC: u32 = 1 << 27;
 
-/// First AMD family with CPPC and RAPL (Zen 1 is 0x17).
+/// Zen 1, family 0x17. The first AMD family with CPPC and RAPL.
 pub const AMD_ZEN_FAMILY: u16 = 0x17;
-/// First family-6 display model whose RAPL package energy has no quirk (Haswell). Below it only the Sandy and Ivy Bridge models in [`intel_rapl`] qualify.
+/// Haswell, the first family-6 display model whose package-energy MSRs need no quirk. Below it, only the Sandy Bridge and Ivy Bridge models in [`intel_rapl`] qualify.
 const INTEL_HASWELL: u16 = 0x3C;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -54,7 +54,7 @@ impl Caps {
     }
 }
 
-/// Family-6 package energy in the layout this board reads (MSR_RAPL_POWER_UNIT, MSR_PKG_ENERGY_STATUS). Not Silvermont, Airmont, or Xeon Phi: their energy unit is a different field.
+/// Family 6 package energy in the layout this board reads (`MSR_RAPL_POWER_UNIT`, `MSR_PKG_ENERGY_STATUS`). Silvermont, Airmont and Xeon Phi store the energy unit in a different field.
 const fn intel_rapl(model: u16) -> bool {
     match model {
         0x2A | 0x2D | 0x3A | 0x3E => true,
@@ -81,9 +81,9 @@ pub const fn probe(c: &PstateCpuid) -> Caps {
     }
 }
 
-/// Zero off bare-metal x86_64, same rule as [`super::features::read_cpuid`].
+/// Zeros when this is not bare-metal x86_64. Same rule as [`super::features::read_cpuid`].
 pub fn read() -> PstateCpuid {
-    #[allow(unused_mut)]
+    #[allow(unused_mut, reason = "only the bare-metal cpuid read writes it")]
     let mut r = PstateCpuid { base: super::features::read_cpuid(), ..PstateCpuid::default() };
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     {

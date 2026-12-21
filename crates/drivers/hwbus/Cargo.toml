@@ -41,6 +41,8 @@ dt-bare-token-canary = []
 dt-fallback-canary = []
 # Canary: a window overlapping RAM, the kernel image, an interrupt controller or an IOMMU is still ring 3's.
 window-overlap-canary = []
+# Canary: a kernel that fails closed on a full protected-range table still hands ring 3 its windows.
+window-unchecked-canary = []
 # Gate canary only: the set of modules a foreign class may load is every bound
 # foreign module on the bus, not the class's own.
 module-set-canary = ["foreign"]

@@ -168,7 +168,7 @@ topo-verify-skip-canary = []
 topo-sched-hash-canary = []
 topo-device-canary = []
 # Host canary: a file that names a device is accepted on a device with no
-# record when TOPOLOGY_BIND_DEVICE is off.
+# record by a context that does not bind (`DeviceContext` with `bind_device` false).
 topo-lax-unprovisioned-canary = []
 # Gate canary (topology-tests `decision_readers`): the decision-records-readers rule finds nothing.
 decision-readers-any-row-canary = []
@@ -290,11 +290,11 @@ endpoint-transfer-canary = []
 record-objects-any-row-canary = []
 # Host canary, never in a real build: every row has the auditor role.
 auditor-role-any-row-canary = []
-# Canary: admission with `TOPOLOGY_NEVERALLOW` off checks no rule at all.
+# Canary: `neverallow_admission` asked for the always-on rules only checks no rule at all.
 admission-always-skip-canary = []
 # Canary: a topology may name any number of msi slots.
 msi-slots-unbounded-canary = []
-# Canary: admission passes the opposite of Kconfig TOPOLOGY_NEVERALLOW.
+# Canary: `admission_check` applies only the always-on neverallow rules.
 admission-flag-canary = []
 # Canary: only the registers of a row that holds a slot are held to the transfer rule.
 msi-register-scope-canary = []
@@ -372,6 +372,9 @@ linux-exec-row-test = ["linux-busybox-test"]
 # The gate's `LXTHR.ELF` row (`make lxthreads`) and the
 # shell's launch grant for it.
 linux-threads-test = ["linux-abi-test"]
+# The gate's `HELLOC.ELF` row (`make relibc-one`, C on the native ABI) and the
+# shell's launch grant for it.
+relibc-hello-test = []
 # One small `hard_rt` task pinned to CPU 3. The install-time check assumes every
 # CPU a mask can name and admits it; a board with fewer harts must refuse it, and
 # that second check lives in `kernel_main`, where the real hart count is known.
@@ -394,6 +397,9 @@ sqpoll-bench = []
 # `tp-pingpong` lane. Off everywhere by default: `kernel/Cargo.toml` wires it
 # to its own feature and to nothing else.
 tp-bench = []
+# `VSBENCH.ELF`'s own row, whose instances hold the peers it forks. Only the
+# kernels that boot vsbench build it (`kernel/Cargo.toml`).
+vsbench-row = []
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }

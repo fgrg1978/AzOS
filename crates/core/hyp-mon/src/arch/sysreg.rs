@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! EL1 registers the pin watches: the ones that decide how the kernel's
-//! addresses translate, and the others `HCR_EL2.TVM` traps with them.
+//! EL1 registers the pin watches. Translation controls, plus the others `HCR_EL2.TVM` traps alongside them.
 
 #[path = "../../../../../arch/aarch64/src/ext/hv/sysreg.rs"]
 mod iss;
@@ -23,7 +22,7 @@ pub enum Reg {
     ContextId,
 }
 
-/// The register a trapped `MSR` / `MRS` names (EL1 registers are Op0 3, Op1 0).
+/// Register a trapped `MSR` or `MRS` names. EL1 registers are Op0 3, Op1 0.
 pub const fn reg_of(t: &SysregTrap) -> Option<Reg> {
     if t.op0 != 3 || t.op1 != 0 {
         return None;
@@ -44,28 +43,22 @@ pub const fn reg_of(t: &SysregTrap) -> Option<Reg> {
     })
 }
 
-/// Writes to these are refused once a PE is pinned. `TTBR0_EL1` is the user
-/// half and stays free (a context switch writes it); the rest `TVM` traps are
-/// carried out unchanged.
+/// Refused once a PE is pinned. `TTBR0_EL1` stays free because a context switch writes it.
 pub const fn refused(r: Reg) -> bool {
     matches!(r, Reg::Sctlr | Reg::Tcr | Reg::Ttbr1)
 }
 
-/// The register's encoding as `sys_reg(op0, op1, crn, crm, op2)` packs it.
 pub const fn encoding(t: &SysregTrap) -> u64 {
     (t.op0 as u64) << 19 | (t.op1 as u64) << 16 | (t.crn as u64) << 12 | (t.crm as u64) << 8 | (t.op2 as u64) << 5
 }
 
-/// `HFGWTR_EL2` trap bits (FEAT_FGT) for the refused registers.
+/// `HFGWTR_EL2` bits (FEAT_FGT) that trap the refused registers.
 pub const HFGWTR_SCTLR_EL1: u64 = 1 << 29;
 pub const HFGWTR_TCR_EL1: u64 = 1 << 32;
 pub const HFGWTR_TTBR1_EL1: u64 = 1 << 37;
 pub const HFGWTR_PIN: u64 = HFGWTR_SCTLR_EL1 | HFGWTR_TCR_EL1 | HFGWTR_TTBR1_EL1;
 
-/// Fine-grained trap registers a PE starts with: nothing the kernel uses is
-/// trapped. Reset is unknown, and most bits trap when set. The `n*` bits trap
-/// when clear and exist only with their feature, so they are set only where
-/// the ID registers say it is present.
+/// Reset value is unknown. Most bits trap when set. The `n*` bits trap when clear, so they are set only when the ID registers say the feature is present.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Fgt {
     pub hfgrtr: u64,
@@ -75,7 +68,7 @@ pub struct Fgt {
     pub hdfgwtr: u64,
 }
 
-/// `ID_AA64DFR0_EL1`, `ID_AA64PFR1_EL1` and `ID_AA64MMFR3_EL1`.
+/// `dfr0`, `pfr1`, and `mmfr3` are `ID_AA64DFR0_EL1`, `ID_AA64PFR1_EL1`, and `ID_AA64MMFR3_EL1`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct IdRegs {
     pub dfr0: u64,
@@ -111,25 +104,20 @@ pub const fn fgt_open(id: &IdRegs) -> Fgt {
     }
 }
 
-/// `HCR_EL2.TVM`: writes to the virtual-memory registers trap.
+/// `HCR_EL2.TVM`. A write of a virtual-memory register traps.
 pub const HCR_TVM: u64 = 1 << 26;
 
-/// FEAT_FGT, from `ID_AA64MMFR0_EL1` (bits 59:56).
+/// FEAT_FGT, from `ID_AA64MMFR0_EL1` bits 59:56.
 pub const fn has_fgt(mmfr0: u64) -> bool {
     (mmfr0 >> 56) & 0xf != 0
 }
 
-/// `ESR_EL2` of an `MSR TTBR0_EL1, Xt` (EC 0x18, a 32-bit instruction, Op0 3,
-/// CRn 2, a write) with the `Rt` field cleared: the one trap the vector's fast
-/// path carries out itself.
+/// `ESR_EL2` for `MSR TTBR0_EL1, Xt`: EC 0x18, 32-bit, Op0 3, CRn 2, a write. The `Rt` field is cleared.
 pub const TTBR0_WRITE_ESR: u64 = 0x18 << 26 | 1 << 25 | 3 << 20 | 2 << 10;
-/// `ESR_EL2.ISS.Rt`.
 pub const RT_MASK: u64 = 0x1f << 5;
 
-/// `SCTLR_EL2` for the monitor, written whole: nVHE RES1 (bits 4, 5, 11, 16,
-/// 18, 22, 23, 28, 29) plus M, C, and I. EE, WXN, and A stay clear. The
-/// identity map is one RWX attribute, so WXN would make the monitor's text XN.
-/// Reset leaves those bits UNKNOWN.
+/// `SCTLR_EL2` for the monitor, written as a whole: nVHE RES1 (bits 4, 5, 11, 16, 18, 22, 23, 28, 29) plus M, C, and I.
+/// EE, WXN, and A stay clear. The identity map is one RWX attribute, so WXN would make the monitor's text XN. Reset leaves those bits UNKNOWN.
 pub const SCTLR_EL2_INIT: u64 = if cfg!(feature = "hyp-sctlr-or-canary") {
     0
 } else {
@@ -140,12 +128,8 @@ pub const SCTLR_M: u64 = 1 << 0;
 pub const SCTLR_C: u64 = 1 << 2;
 pub const SCTLR_I: u64 = 1 << 12;
 
-/// Where a stage-2 abort is reflected, from `SPSR_EL2` of the aborted context:
-/// the offset in `VBAR_EL1`'s table of the vector that EL would have taken a
-/// synchronous abort to, and the `ESR_EL1` of that abort (instruction or data
-/// abort, from a lower EL or the same EL, a permission fault, far valid). EL1t
-/// takes `0x000`, EL1h `0x200`, a lower AArch64 EL `0x400`, a lower AArch32 EL
-/// `0x600`.
+/// Where a stage-2 abort is reflected: the `VBAR_EL1` offset that EL would have taken, and `ESR_EL1` (instruction or data abort, lower or same EL, permission fault, FAR valid).
+/// EL1t is `0x000`, EL1h `0x200`, a lower AArch64 EL `0x400`, a lower AArch32 EL `0x600`.
 pub const fn reflect_target(spsr: u64, is_instr: bool) -> (u64, u64) {
     let aarch32 = spsr & 0x10 != 0;
     let mode = spsr & 0xf;

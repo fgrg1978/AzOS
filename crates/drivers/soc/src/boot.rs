@@ -1,33 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The boot step: the providers a device tree describes, and the five
-//! managers built over them.
-//!
-//! Two parts, because the managers borrow their providers and a kernel static
-//! cannot hold both a value and a borrow of it:
-//!
-//! * [`Storage::scan`] walks the tree once and fills the provider slots (the
-//!   caller places the [`Storage`] where it lives for good: the kernel leaks
-//!   one box);
-//! * [`Soc::build`] registers the stored providers with a [`ClockTree`],
-//!   [`Resets`], [`Regulators`], [`PowerDomains`] and [`Pinctrl`], links the clock inputs
-//!   and switches on the rails marked `regulator-always-on`.
-//!
-//! Nothing here writes a register, with one exception that is not hardware:
-//! the always-on rails go through the effect sink like every other change,
-//! and a fixed rail's state is kept in the provider. The hardware is touched
-//! by the first consumer (a driver's clock enable, the thermal cap).
-//!
-//! Which providers exist is the caller's [`Families`] and the tree's
-//! `compatible` strings; the slot counts are the managers' own limits. The
-//! fixed clocks that are inputs of a registered controller come first (the
-//! controller cannot compute a rate without them), then any other
-//! `fixed-clock` node while slots are left; what does not fit is counted in
-//! [`Report::dropped`], never silently lost.
-//!
-//! Not modelled (the first consumer that needs one adds it): the always-on
-//! and storage clock generators' clocks, a switchable or adjustable rail (the
-//! PMIC).
+//! Scan into storage that outlives the managers borrowing it. A controller's input clocks are registered first, so rates can resolve.
+//! Always-on rails go through the effect sink. Providers that do not fit are counted in [`Report::dropped`].
 
 use crate::clk::{self, ClockOps, ClockTree, Parent};
 use crate::effect::EffectSink;
@@ -42,20 +16,16 @@ use crate::reset::{self, Resets};
 use crate::{Error, Open, Result};
 use azos_drvkit::Mmio;
 
-/// The hardware families this image compiles providers for (Kconfig
-/// `SOC_JH7110`, `SOC_K1`). The generic providers, `fixed-clock` and
-/// `regulator-fixed`, need no family.
+/// Hardware families compiled into the image; generic providers need no family.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Families {
-    /// StarFive JH7110: system clock and reset controller and its PLLs,
-    /// reset blocks, PMU, system and always-on pad controllers.
+    /// StarFive JH7110 clock, reset, power and pad controllers.
     pub jh7110: bool,
-    /// SpacemiT K1: the CPU cluster clocks with their PLL tree, and the P1
-    /// PMIC's bucks.
+    /// SpacemiT K1 CPU clocks and P1 PMIC bucks.
     pub k1: bool,
 }
 
-/// One clock controller of any family, so the tree's slots share a type.
+/// One clock controller, whatever the family, so the tree's slots share a type.
 pub enum ClkProvider<M> {
     Fixed(FixedClock),
     Jh7110(Jh7110Clk<M>),
@@ -118,7 +88,7 @@ impl<M: Mmio> ClockOps for ClkProvider<M> {
     }
 }
 
-/// One rail of any family, so the regulator slots share a type.
+/// One rail, whatever the family, so the regulator slots share a type.
 pub enum RegProvider {
     Fixed(FixedRegulator),
     P1(P1Buck),
@@ -160,7 +130,7 @@ impl RegulatorOps for RegProvider {
     }
 }
 
-/// The providers a tree describes, each with the node it is.
+/// Providers found in one tree, each kept with its node.
 pub struct Storage<M> {
     clk: [Option<(NodeId, ClkProvider<M>)>; clk::MAX_PROVIDERS],
     rst: [Option<(NodeId, Jh7110Reset<M>)>; reset::MAX_PROVIDERS],
@@ -176,8 +146,7 @@ impl<M> Default for Storage<M> {
     }
 }
 
-/// Store `v` for `node` in the first free slot of `slots`: nothing when the
-/// node is already there, one more `dropped` when no slot is left.
+/// Skip a node that is already stored. A new node with no free slot counts as dropped.
 fn put<T>(slots: &mut [Option<(NodeId, T)>], dropped: &mut u8, node: NodeId, v: T) {
     if slots.iter().flatten().any(|(n, _)| *n == node) {
         return;
@@ -202,16 +171,11 @@ impl<M> Storage<M> {
 }
 
 impl<M: Mmio + Clone> Storage<M> {
-    /// Fill the slots from `fdt`. Call once, on an empty storage. A provider
-    /// that has registers gets its window from `map`, called with the `(base,
-    /// size)` of each distinct block once (the kernel's device mapping, `None`
-    /// when it was refused); a provider whose window was not given is not
-    /// built, because a manager must never touch a register nobody mapped. It
-    /// is counted in [`Report::dropped`], and so is one whose window is past
-    /// [`MAX_WINDOWS`] (no tree the families describe has one).
+    /// Scan once, into empty storage that will outlive the managers borrowing it.
+    /// `map` runs once per distinct `(base, size)`. Unmapped providers, and providers past the limit, count in [`Report::dropped`].
     pub fn scan(&mut self, fdt: &Fdt<'_>, fam: Families, map: impl FnMut(u64, u64) -> Option<M>) -> Windows {
         let mut open = Opener::new(map);
-        // A provider built, or one that matched but got no window.
+        // Store a provider that built. A match that got no register window counts as dropped.
         macro_rules! provider {
             ($slots:expr, $node:expr, $make:expr, $wrap:expr) => {{
                 let before = open.refused;
@@ -240,7 +204,7 @@ impl<M: Mmio + Clone> Storage<M> {
                 put(&mut self.reg, &mut self.dropped, n, RegProvider::Fixed(r));
             }
         });
-        // The inputs of the controllers found, then the rest.
+        // Fixed clocks that feed the controllers just found, then any other fixed clock.
         for i in 0..self.clk.len() {
             let Some((node, names)) = self.clk[i].as_ref().map(|(n, p)| (*n, p.input_names())) else { continue };
             for (k, name) in names.iter().enumerate() {
@@ -259,15 +223,14 @@ impl<M: Mmio + Clone> Storage<M> {
     }
 }
 
-/// The windows asked for so far, each mapped once and shared by the providers
-/// that sit in it (the system clock and reset controller, the K1's blocks).
+/// Each register window is mapped once. Providers that share a `(base, size)` share that mapping.
 struct Opener<M, F> {
     map: F,
     seen: [Option<((u64, u64), Option<M>)>; MAX_WINDOWS],
     n: usize,
     mapped: u8,
     failed: u8,
-    /// Requests answered `None`, repeats included.
+    /// Opens answered `None`, including repeats of a window already refused.
     refused: u32,
 }
 
@@ -283,7 +246,7 @@ impl<M: Clone, F: FnMut(u64, u64) -> Option<M>> Open<M> for Opener<M, F> {
         let known = self.seen[..self.n].iter().flatten().find(|(k, _)| *k == w).map(|(_, m)| m.clone());
         let got = match known {
             Some(m) => m,
-            // No room to track it: it is not mapped.
+            // No slot left to remember this window, so it is not mapped.
             None if self.n == MAX_WINDOWS => None,
             None => {
                 let m = (self.map)(base, size);
@@ -304,33 +267,27 @@ impl<M: Clone, F: FnMut(u64, u64) -> Option<M>> Open<M> for Opener<M, F> {
     }
 }
 
-/// Windows one clock provider can have (the K1 complex has three).
+/// Register windows one clock provider can own. The K1 complex has three.
 pub const MAX_CLK_WINDOWS: usize = 3;
 
-/// The most register windows a JH7110 image can map: its register clock
-/// controller (the SYSCRG; 4 is the room the table had before the K1 enlarged
-/// the clock tree) and one per reset, power-domain and pad controller. A
-/// controller that is both a clock and a reset provider shares its window, so
-/// this is an upper bound. The kernel's MMIO record budget for the VisionFive
-/// 2 is checked against it (`board_drivers_tests`).
+/// Upper bound on JH7110 register windows, for the VisionFive 2 MMIO budget test.
+/// A clock provider and a reset provider in the same block share one mapping.
 pub const MAX_WINDOWS_JH7110: usize = 4 + reset::MAX_PROVIDERS + pd::MAX_PROVIDERS + pinctrl::MAX_PROVIDERS;
 
-/// The most register windows [`Storage::scan`] tracks: the JH7110's
-/// and the two a K1 complex adds to its one clock controller (a tree has one
-/// K1 complex: only its first APMU node is read, see `K1Clk::from_dt`). A
-/// window past it is not mapped, and its provider is dropped.
+/// Room for the JH7110 plus one K1 complex. Only the first APMU node is used.
+/// A provider past this limit is dropped and its window is not mapped.
 pub const MAX_WINDOWS: usize = MAX_WINDOWS_JH7110 + MAX_CLK_WINDOWS - 1;
 
-/// What [`Storage::scan`] did with the windows.
+/// How [`Storage::scan`] treated the register windows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Windows {
-    /// Windows the mapping accepted.
+    /// Distinct windows `map` accepted.
     pub mapped: u8,
-    /// Windows it refused; their providers are dropped.
+    /// Windows `map` refused. Their providers are dropped.
     pub failed: u8,
 }
 
-/// What [`Soc::build`] registered.
+/// What [`Soc::build`] managed to register.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Report {
     pub clocks: u8,
@@ -338,21 +295,18 @@ pub struct Report {
     pub regulators: u8,
     pub domains: u8,
     pub pin_controllers: u8,
-    /// Providers found that no slot was left for.
+    /// Providers found but not kept: no free slot, no register window, or too big for a manager.
     pub dropped: u8,
-    /// Rails found whose PMIC bus the image has no master for ([`Io::i2c`]
-    /// was `None`): not registered, so a consumer of one finds no provider.
+    /// Rails not registered because the image has no I2C master.
     pub no_transport: u8,
-    /// `regulator-always-on` rails not switched on and pinned yet: behind an
-    /// I2C master that was not attached when the frameworks were built
-    /// ([`Soc::retry_always_on`] pins them once it is), or refused.
+    /// Always-on rails not pinned yet: the I2C master was absent, or the operation failed.
+    /// [`Soc::retry_always_on`] tries again after the master attaches.
     pub always_on_pending: u8,
-    /// Rails switched on because their node says `regulator-always-on`, or
-    /// the error that stopped it.
+    /// How many rails `regulator-always-on` switched on, or the error that stopped the pass.
     pub always_on: core::result::Result<u8, Error>,
 }
 
-/// The five managers, over the providers of a [`Storage`].
+/// The five managers, borrowing the providers in a [`Storage`].
 pub struct Soc<'p> {
     pub clocks: ClockTree<'p>,
     pub resets: Resets<'p>,
@@ -363,8 +317,7 @@ pub struct Soc<'p> {
 }
 
 impl<'p> Soc<'p> {
-    /// Register `storage`'s providers, resolve the clock inputs against
-    /// `fdt` and switch on the always-on rails through `fx`.
+    /// Register the providers, resolve clock inputs, and switch on always-on rails through `fx`.
     pub fn build<M: Mmio + 'p>(storage: &'p mut Storage<M>, fdt: &Fdt<'_>, io: &mut Io<'_>, fx: &mut dyn EffectSink) -> Soc<'p> {
         let Storage { clk, rst, pd, pin, reg, dropped } = storage;
         let mut clocks = ClockTree::new();
@@ -373,8 +326,7 @@ impl<'p> Soc<'p> {
         let mut domains = PowerDomains::new();
         let mut pins = Pinctrl::new();
         let mut report = Report { clocks: 0, resets: 0, regulators: 0, domains: 0, pin_controllers: 0, dropped: *dropped, no_transport: 0, always_on_pending: 0, always_on: Ok(0) };
-        // A provider the manager refuses (a controller bigger than its
-        // tables) is counted with the ones that found no slot.
+        // A provider the manager's table cannot hold counts as dropped.
         let mut refused = |ok: bool, n: &mut u8| {
             if ok {
                 *n += 1;
@@ -391,9 +343,7 @@ impl<'p> Soc<'p> {
         }
         let mut no_transport = 0u8;
         for (node, p) in reg.iter_mut().flatten() {
-            // A PMIC rail is only registered when the image can reach its
-            // bus: a rail that would answer `Unsupported` to everything is
-            // not a provider, and `regulator-always-on` must not trip on it.
+            // Register a PMIC rail only when its bus is reachable. The always-on pass must not try a rail it cannot touch.
             if p.needs_i2c() && io.i2c.is_none() {
                 no_transport = no_transport.saturating_add(1);
                 continue;
@@ -418,12 +368,8 @@ impl<'p> Soc<'p> {
         Soc { clocks, resets, regulators, domains, pins, report }
     }
 
-    /// Run the always-on pass again, for the rails behind an I2C master that
-    /// was not attached when [`Soc::build`] ran (`Report::always_on_pending`),
-    /// and update the report: the rails newly pinned are added to
-    /// `always_on`, the first error is kept in it, and `always_on_pending` is
-    /// counted again. The PMIC is read (and written if a rail is off) over
-    /// the wire, so the caller must not hold a spin lock across this.
+    /// Try again after the I2C master attaches. Count rails that pin on this pass, keep the first error, and recount what is still pending.
+    /// The PMIC transfers are too slow to sit under a spinlock.
     pub fn retry_always_on(&mut self, io: &mut Io<'_>, fx: &mut dyn EffectSink) {
         match self.regulators.enable_always_on(io, fx) {
             Ok(n) => {

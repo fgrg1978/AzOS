@@ -1,30 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Building a `SYS_SPAWN_EX` request block.
+//! A `SYS_SPAWN_EX` request block.
 //!
-//! Pure: [`ReqBuilder::finish`] returns a `SpawnReq` whose pointers name the
-//! builder's own buffers, so the builder must outlive the call. Limits are
-//! enforced here as well as by the kernel, so the shell can say what was too
-//! big instead of reporting `Invalid`. `tests/host/sh-tests` checks the
-//! result against `SpawnReq::check_shape`, the kernel's own check.
+//! [`ReqBuilder::finish`] points the `SpawnReq` at this builder's buffers, so
+//! the builder has to outlive the call. The kernel's size limits are applied
+//! here too, and the shell can name what overflowed instead of reporting
+//! `Invalid`. `tests/host/sh-tests` compares the block with `SpawnReq::check_shape`.
 
 use azos_abi::ushell::{
     Move, Role, SpawnReq, SPAWN_ARGC_MAX, SPAWN_ARGV_MAX, SPAWN_CWD_MAX, SPAWN_ENVC_MAX, SPAWN_ENV_MAX, SPAWN_MAX_MOVES,
     SPAWN_REQ_VERSION,
 };
 
-/// What a role lends the child.
+/// A capability lent to the child under a role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lend {
-    /// A handle of the caller's, moved to the child (a pipe's region: shared).
+    /// Caller's handle, moved to the child. A pipe region is shared, not moved.
     Handle(u32),
-    /// A terminal call right of the caller's, offered to the child: moved
-    /// when the child's row receives `term`, else the child starts without
-    /// the role.
+    /// Caller's terminal call right, offered to the child. Moved only when the
+    /// child's row receives `term`. Otherwise the child starts without the role.
     Terminal(u32),
 }
 
-/// A request under construction.
+/// Spawn request filled in before `finish`.
 pub struct ReqBuilder {
     argv: [u8; SPAWN_ARGV_MAX],
     argv_len: usize,
@@ -50,7 +48,7 @@ fn push(buf: &mut [u8], len: &mut usize, s: &[u8]) -> bool {
 }
 
 impl ReqBuilder {
-    /// An empty request: no arguments, no environment, nothing lent.
+    /// Empty: no arguments, no environment, nothing lent.
     pub const fn new() -> Self {
         Self {
             argv: [0; SPAWN_ARGV_MAX],
@@ -67,7 +65,7 @@ impl ReqBuilder {
         }
     }
 
-    /// Append an argument. `false` if it does not fit (or holds a NUL).
+    /// Append one argument. `false` when it does not fit or contains a NUL.
     pub fn arg(&mut self, a: &[u8]) -> bool {
         self.argc < SPAWN_ARGC_MAX && push(&mut self.argv, &mut self.argv_len, a) && {
             self.argc += 1;
@@ -75,7 +73,7 @@ impl ReqBuilder {
         }
     }
 
-    /// Append a `KEY=VALUE` string. `false` if it does not fit.
+    /// Append one `KEY=VALUE` string. `false` when it does not fit.
     pub fn env(&mut self, kv: &[u8]) -> bool {
         self.envc < SPAWN_ENVC_MAX && push(&mut self.env, &mut self.env_len, kv) && {
             self.envc += 1;
@@ -83,8 +81,7 @@ impl ReqBuilder {
         }
     }
 
-    /// Set the working directory (cut to the limit; the shell keeps its own
-    /// shorter than that).
+    /// Working directory, cut to the limit. The shell's own is already shorter.
     pub fn cwd(&mut self, c: &[u8]) {
         let n = c.len().min(SPAWN_CWD_MAX);
         self.cwd[..n].copy_from_slice(&c[..n]);
@@ -92,8 +89,8 @@ impl ReqBuilder {
         self.cwd_len = n;
     }
 
-    /// Lend `what` as `role` (over an earlier lend of the role). `false`
-    /// when the list is full.
+    /// Lend `what` as `role`, replacing an earlier lend of that role.
+    /// `false` when the list is full.
     pub fn role(&mut self, role: Role, what: Lend) -> bool {
         if let Some(e) = self.lends[..self.nlends].iter_mut().find(|(r, _)| *r == role) {
             e.1 = what;
@@ -107,7 +104,7 @@ impl ReqBuilder {
         true
     }
 
-    /// Lend the console: the child's `Out` and `Log` where no handle is lent.
+    /// Lend the console as `Out` and `Log` wherever no handle was given.
     /// `false` when the list is full.
     pub fn console(&mut self) -> bool {
         if !self.console && self.nlends >= SPAWN_MAX_MOVES {
@@ -117,12 +114,12 @@ impl ReqBuilder {
         true
     }
 
-    /// The argv strings as laid out.
+    /// Argument bytes as packed, NULs included.
     pub fn argv_blob(&self) -> &[u8] {
         &self.argv[..self.argv_len]
     }
 
-    /// The block. Its pointers name this builder's buffers.
+    /// The finished block. Its pointers name this builder's buffers.
     pub fn finish(&self, flags: u32) -> SpawnReq {
         let mut moves = [Move::default(); SPAWN_MAX_MOVES];
         let mut n = 0;

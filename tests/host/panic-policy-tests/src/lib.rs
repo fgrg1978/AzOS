@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests for `azos_common::panic_policy` (RT7): the
-//! containment predicate is a pure function of captured state, so every
-//! check is pinned here one at a time against a context that passes all of
-//! them.
+//! The containment predicate, each check pinned against a context that passes all of them.
 
 #[cfg(test)]
 mod coredump;
 #[cfg(test)]
 mod crashdump;
+#[cfg(test)]
+mod panicmsg;
 #[cfg(test)]
 mod ro_hooks;
 
@@ -16,8 +15,6 @@ mod ro_hooks;
 mod tests {
     use azos_common::panic_policy::*;
 
-    /// A context that passes every check: a plain kernel task, no lock, no
-    /// ISR, interrupts on, first panic.
     fn containable() -> PanicContext {
         PanicContext {
             in_isr: false,
@@ -38,14 +35,12 @@ mod tests {
     fn reset_policy_never_contains() {
         assert_eq!(decide(Policy::Reset, &containable()),
                    Verdict::Reset(Reason::PolicyReset));
-        // Whatever the context.
         let mut c = containable();
         c.preempt_depth = 3;
         c.culprit = Culprit::Safety;
         assert_eq!(decide(Policy::Reset, &c), Verdict::Reset(Reason::PolicyReset));
     }
 
-    /// Each check, failed alone, takes the reset path and names itself.
     #[test]
     fn each_check_alone_selects_the_reset_path_with_its_reason() {
         type Mutate = fn(&mut PanicContext);
@@ -68,10 +63,6 @@ mod tests {
         }
     }
 
-    /// The gate row `rt7: panic spin` takes a SpinLock with `lock()`, so
-    /// interrupts stay on and ONLY the depth check fails: removing that check
-    /// must make the verdict `Contain` — this test and that row go red
-    /// together.
     #[test]
     fn a_spinlock_held_with_interrupts_on_fails_only_the_depth_check() {
         let mut c = containable();
@@ -80,9 +71,6 @@ mod tests {
         assert_eq!(decide(Policy::Contain, &c), Verdict::Reset(Reason::SpinLockHeld));
     }
 
-    /// Several failing checks: the first in predicate order names the reason
-    /// (an already-halting machine comes first: nothing else
-    /// about the context can be trusted then).
     #[test]
     fn the_first_failing_check_names_the_reason() {
         let mut c = containable();
@@ -96,9 +84,6 @@ mod tests {
         assert_eq!(decide(Policy::Contain, &c), Verdict::Reset(Reason::AlreadyPanicked));
     }
 
-    /// Exhaustive over the boolean inputs and every culprit kind: `Contain`
-    /// iff every check passes. Pins the predicate as a whole, so a new
-    /// shortcut that contains one more case fails here.
     #[test]
     fn contain_iff_every_check_passes_exhaustively() {
         let culprits = [Culprit::NoTask, Culprit::Idle, Culprit::User,
@@ -123,7 +108,6 @@ mod tests {
         }
     }
 
-    /// The tokens the panic handler prints and the gate rows anchor on.
     #[test]
     fn reason_tokens_are_the_ones_the_rows_read() {
         assert_eq!(Reason::SpinLockHeld.as_str(), "spinlock-held");

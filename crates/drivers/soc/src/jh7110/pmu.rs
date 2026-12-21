@@ -1,28 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The JH7110 power-management unit: seven switchable domains, one bit each in
-//! the switch registers. A switch is: write the domain mask to the turn-on
-//! (or turn-off) register, write the three-word software "encourage" sequence
-//! (`0xff`, then the two unlock words), then wait for the sequencer to report
-//! done (or a failure) in the interrupt status register.
+//! JH7110 PMU. Seven domains, one bit each. TRM 3.6, base `0x1703_0000`
+//! (Table 2-4).
 //!
-//! Confirmed against the TRM (3.6, base `0x1703_0000` from Table 2-4):
+//! A switch writes the domain mask, then three encourage writes (`0xff` and
+//! two unlock words), then polls interrupt status. `0x0c` is software
+//! turn-on power mode and `0x10` is software turn-off power mode. Bit n is
+//! domain n (Tables 3-13 and 3-14). `0x44` is software encourage, bits
+//! `[7:0]` (Table 3-19). Turn on writes `0xff`, `0x05`, `0x50`. Turn off
+//! writes `0xff`, `0x0a`, `0xa0` (3.6.4, "Programming model").
 //!
-//! * `0x0c` software turn-on power mode and `0x10` software turn-off power
-//!   mode, bit n = domain n (Table 3-13, Table 3-14);
-//! * `0x44` software encourage, `[7:0]` (Table 3-19), written `0xff`, `0x05`,
-//!   `0x50` to turn on and `0xff`, `0x0a`, `0xa0` to turn off (3.6.4,
-//!   "Programming model");
-//! * `0x80` current power mode, the same bit per domain (Table 3-26);
-//! * `0x8c` interrupt status: `[0]` sequence done, `[1]` hardware request,
-//!   `[3:2]` software failure, `[5:4]` hardware failure, `[8:6]` P-channel
-//!   failure (Table 3-29);
-//! * the domains in bit order: SYSTOP, CPU, GPUA, VDEC, VOUT, ISP, VENC.
+//! `0x80` is the current power mode, the same bit per domain (Table 3-26).
+//! `0x8c` is interrupt status (Table 3-29): `[0]` sequence done, `[1]`
+//! hardware request, `[3:2]` software failure, `[5:4]` hardware failure,
+//! `[8:6]` P-channel failure. Bit order is SYSTOP, CPU, GPUA, VDEC, VOUT,
+//! ISP, VENC.
 //!
-//! [verify] The acknowledge write to `0x8c` after a sequence: Table 3-29 lists
-//! the register as read-only and documents no clear mechanism, so the write
-//! (and whether a stale "done" bit survives into the next switch) is untested
-//! on hardware.
+//! [verify] The driver writes `0x8c` after a sequence, as an acknowledge.
+//! Table 3-29 calls that register read-only and describes no clear. Untested
+//! on a board: whether the write lands, and whether a stale done bit is
+//! still set on the next switch.
 
 use crate::pd::PowerDomainOps;
 use crate::{Error, Open, Result};
@@ -36,18 +33,17 @@ const SW_ENCOURAGE: usize = 0x44;
 const CURR_POWER_MODE: usize = 0x80;
 const INT_STATUS: usize = 0x8c;
 
-/// First word of both software sequences.
 const ENCOURAGE_START: u32 = 0xff;
 const ENCOURAGE_ON: [u32; 2] = [0x05, 0x50];
 const ENCOURAGE_OFF: [u32; 2] = [0x0a, 0xa0];
 
 const INT_SEQ_DONE: u32 = 1 << 0;
-/// Software, hardware and power-switch failure bits.
+/// Software, hardware, and P-channel failure bits.
 const INT_FAIL: u32 = 0x1fc;
 
 /// Domains: SYSTOP, CPU, GPUA, VDEC, VOUT, ISP, VENC (ids 0..=6, Table 3-13).
 pub const DOMAINS: u32 = 7;
-/// Status polls before a switch reports `Timeout`.
+/// Give up on a domain switch after this many status reads.
 pub const POLL_BUDGET: u32 = 1000;
 
 pub struct Jh7110Pmu<M> {
@@ -83,7 +79,6 @@ impl<M: Mmio> Jh7110Pmu<M> {
         for _ in 0..POLL_BUDGET {
             let st = self.win.read32(INT_STATUS);
             if st & (INT_SEQ_DONE | INT_FAIL) != 0 {
-                // Acknowledge what was read.
                 self.win.write32(INT_STATUS, st);
                 return if st & INT_FAIL != 0 { Err(Error::Hardware) } else { Ok(()) };
             }

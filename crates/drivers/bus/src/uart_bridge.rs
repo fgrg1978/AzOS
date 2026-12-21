@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// JH7110 UART1 (`snps,dw-apb-uart`) at 0x10010000, 115200 8N1, register
-/// stride 4 (`reg-shift = 2`). QEMU and K1 stub it. On a robot the line is the
-/// e-stop channel (`PKT_ESTOP`); otherwise it is `Uart` port 1.
+/// JH7110 DW APB UART1 at 0x10010000, 115200 8N1, with 4-byte register stride.
+/// On the robot this line carries e-stop packets. Elsewhere it is exposed as UART port 1 when present.
 
 use core::sync::atomic::AtomicBool;
 
@@ -48,7 +47,7 @@ mod uart1 {
     use azos_drvkit::Mmio;
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-    /// The bridge UART's window ([`bridge_attach`]); 0 while none is.
+    /// Zero means no bridge UART MMIO window has been attached.
     static BASE: AtomicUsize = AtomicUsize::new(0);
 
     /// Mapped window of the bridge UART (`UART_BRIDGE_BASE`).
@@ -92,9 +91,9 @@ mod uart1 {
     static RX_HEAD: AtomicUsize = AtomicUsize::new(0);
     static RX_TAIL: AtomicUsize = AtomicUsize::new(0);
 
-    /// Bytes dropped because the software ring was full. A silent drop here is a missing command.
+    /// Counts receive bytes lost to a full software ring, including any command bytes.
     static RX_DROPPED: AtomicU32 = AtomicU32::new(0);
-    /// Overruns: bytes lost in the UART before the driver read them.
+    /// Counts receive bytes lost in hardware before the driver could read them.
     static RX_OVERRUN: AtomicU32 = AtomicU32::new(0);
 
     // reg-shift=2: 4-byte stride, 32-bit access, value in the low byte.
@@ -114,7 +113,7 @@ mod uart1 {
         regs().write32(reg << 2, val as u32)
     }
 
-    // A DW APB UART drops an LCR write while `USR_BUSY` (Linux `dw8250_check_lcr`).
+    // The DW APB UART can discard LCR writes while `USR_BUSY` is set.
     fn set_lcr(value: u8) {
         wr(LCR, value);
         if (rd(LCR) & !LCR_SPAR) == (value & !LCR_SPAR) {
@@ -226,8 +225,7 @@ mod uart1 {
         )
     }
 
-    /// Send bytes, draining RX while THR is busy. The FIFO is 16 bytes and the
-    /// link is full duplex, so an unattended receiver overruns during a send.
+    /// Send while draining RX: the 16-byte FIFO can overrun on a full-duplex link.
     pub fn bridge_send(data: &[u8]) -> i32 {
         if !INIT_DONE.load(Ordering::Acquire) { return -1; }
         for &b in data {
@@ -267,7 +265,7 @@ mod uart1 {
         }
         let lsr = rd(LSR);
         azos_records::kprintln!("[BRIDGE] UART1 @ {:#010x} (115200 8N1)", base());
-        // Printed at zero too: a line that appears only on failure cannot show "none".
+        // Always report the loss counters so a zero-loss check has an explicit result.
         let (dropped, overruns) = bridge_losses();
         azos_records::kwarn!("[BRIDGE]   lost: {} ring-full, {} hw overrun", dropped, overruns);
         azos_records::kprintln!("[BRIDGE]   LSR={:#04x} (data_ready={}, thr_empty={})",
@@ -284,8 +282,6 @@ mod uart1 {
 #[cfg(feature = "starfive")]
 pub use uart1::*;
 
-// One port, line fixed at 115200 8N1. The host checks the capability's op class,
-// resolves [`BridgePort::queues`], and calls [`BridgePort::pump`]. Bytes stay in the queues.
 
 use azos_devif::uart::{self as iface, Chunk, ChunkSink, ChunkSource, RxQueue, TxQueue};
 use azos_devif::{outcome, Cap, Out};
@@ -293,8 +289,7 @@ use azos_devif::{outcome, Cap, Out};
 /// The port number the bridge answers to (`endpoint = "uart.1"`).
 pub const BRIDGE_PORT: u32 = 1;
 
-/// Chunks one [`BridgePort::pump`] moves in each direction, so a flood on one
-/// queue cannot keep the service loop from the other.
+/// Bound work in each direction so a flooded queue cannot starve the other.
 const PUMP_CHUNKS: usize = 8;
 
 /// `Uart` over UART1. `Clone` so the host can pump with its lock released.
@@ -302,12 +297,12 @@ const PUMP_CHUNKS: usize = 8;
 pub struct BridgePort {
     port: u32,
     rings: Option<(Cap<RxQueue>, Cap<TxQueue>)>,
-    /// Receive chunks the queue had no room for.
+    /// Counts received chunks rejected because the attached queue was full.
     rx_full: u32,
-    /// Transmit chunks the line did not take whole.
+    /// Counts transmit chunks the UART failed to accept in full.
     tx_lost: u32,
-    /// `bridge_losses()` summed as of the last chunk pushed, to flag the next
-    /// chunk when more were lost since.
+    /// Snapshot of combined bridge losses at the last successful RX enqueue.
+    /// Flag the next delivered chunk if the count changes.
     losses_seen: u32,
     /// A chunk was dropped on a full queue: flag the next one.
     gap: bool,
@@ -318,7 +313,6 @@ impl BridgePort {
         BridgePort { port, rings: None, rx_full: 0, tx_lost: 0, losses_seen: 0, gap: false }
     }
 
-    /// The queues attached, for the host to resolve.
     pub fn queues(&self) -> Option<(Cap<RxQueue>, Cap<TxQueue>)> {
         self.rings
     }
@@ -329,6 +323,7 @@ impl BridgePort {
     }
 
     /// Chunks moved from the line to `rx` and from `tx` to the line. Zero while unattached.
+    /// The host checks the capability's operation class and resolves the attached queues before pumping.
     pub fn pump(&mut self, rx: &mut impl ChunkSink, tx: &mut impl ChunkSource) -> usize {
         if self.rings.is_none() {
             return 0;

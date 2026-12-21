@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Each CPU's supervisor PLIC context: the device tree's map, or QEMU `virt` (`2 * hart + 1`) without one. Cached so the interrupt path reads one word.
+//! Supervisor PLIC context for each CPU: the device tree's map, or QEMU
+//! `virt` (`2 * hart + 1`) when there is no map. Cached so the interrupt
+//! path reads one word.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -27,7 +29,8 @@ impl<const H: usize, const C: usize> ContextMap<H, C> {
         }
     }
 
-    /// `(hart id, S-mode context)` pairs from `interrupts-extended`. Pairs past `H` are dropped. Cached contexts are forgotten.
+    /// `(hart id, S-mode context)` pairs from `interrupts-extended`. Pairs
+    /// past `H` are dropped. The per-CPU cache is cleared.
     pub fn configure(&self, s_contexts: &[(u32, u16)]) {
         for (slot, &(hart, ctx)) in self.pairs.iter().zip(s_contexts) {
             let word = if cfg!(feature = "plic-context-map-canary") { EMPTY } else { (hart as u64) << 32 | USED | ctx as u64 };
@@ -48,7 +51,8 @@ impl<const H: usize, const C: usize> ContextMap<H, C> {
         self.cpu.get(cpu as usize).map_or(NO_CONTEXT, |c| c.load(Ordering::Relaxed))
     }
 
-    /// `None` (hart not known yet): nothing is cached. Without a map, QEMU `virt` is an M-mode context then an S-mode one, `2 * hart + 1`.
+    /// `None` means the hart is not known yet, and nothing is cached. With no
+    /// map, QEMU `virt` is an M-mode context then an S-mode one, `2 * hart + 1`.
     pub fn resolve(&self, cpu: u32, hart: Option<usize>) -> Option<usize> {
         let hart = hart?;
         let ctx = if self.configured.load(Ordering::Acquire) {

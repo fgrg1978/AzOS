@@ -2,9 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Kernel, operator and client doubles around the bridge.
 
-use crate::bridge::{Bridge, Config, Host, Invoked, Link, Warrant};
+use crate::bridge::{Bridge, Config, Host, Invoked, Link, Minted, Warrant};
 use crate::catalog::{Export, Iface};
 use crate::warrant::{to_hex, Keys};
+use azos_abi::cap::{ty, CapHandle};
 use azos_abi::error::Status;
 use azos_decision::{Rule, Verdict};
 use azos_decisions::{DecisionsIdl, Filter, ProvenanceRecord, Service, Source};
@@ -21,9 +22,11 @@ pub trait Lamp {
     #[deadline_ns = 50_000_000]
     fn set(&mut self, level: u32) -> u32;
     #[idempotent]
+    #[effect(safe)]
     fn get(&self) -> u32;
     /// Wider than a JSON integer, so the reply form is tested.
     #[idempotent]
+    #[effect(safe)]
     fn wide(&self) -> u64;
 }
 
@@ -50,8 +53,23 @@ impl Lamp for LampState {
 pub trait Odd {
     fn plain(&mut self) -> u32;
     #[idempotent]
+    #[effect(safe)]
     fn ok(&self) -> u32;
 }
+
+/// Ops that declare a delivery and no effect class, for the catalog alone.
+#[azos_interface(id = 0x4241_5245, level = 1, words = 4)]
+pub trait Bare {
+    #[idempotent]
+    fn peek(&self) -> u32;
+    #[at_most_once]
+    fn nudge(&mut self) -> u32;
+    #[once_only]
+    #[on_failure(degrade)]
+    fn burn(&mut self) -> u32;
+}
+
+pub static BARE: Iface = Iface { name: "bare", id: BareIdl::ID, level: BareIdl::LEVEL, ops: &BareIdl::OPS };
 
 pub struct OddState;
 
@@ -129,6 +147,14 @@ pub const DOMAIN: u32 = 70;
 pub const EP_LAMP: u32 = 3;
 pub const EP_ODD: u32 = 4;
 pub const EP_DECISIONS: u32 = 1;
+/// The table slot every copy the bridge derives takes (its generation counts the derives), and another Domain's.
+pub const COPY_SLOT: u16 = 40;
+pub const OTHER_SLOT: u16 = 41;
+
+/// The handle of a copy in slot `slot`, generation `generation`.
+pub fn copy_handle(slot: u16, generation: u16) -> u32 {
+    CapHandle::pack(ty::ENDPOINT, generation, slot).0
+}
 
 pub struct Kernel {
     pub now: u64,
@@ -140,10 +166,15 @@ pub struct Kernel {
     pub refuse_call: bool,
     /// Does another task's derive land between the bridge's mark and its own?
     pub foreign_derive_first: bool,
+    /// Another Domain's derive between the bridge's mark and its own, with the bridge's expiry, in this slot.
+    pub foreign_same_expiry: Option<u16>,
     /// Does the server die while it holds the call?
     pub peer_dies: bool,
     /// Does it keep admissions (Kconfig `DECISION_RECORDS_DEV`), or only refusals?
     pub keep_admits: bool,
+    /// How long each query to the decisions server takes, ns: the clock moves by it.
+    pub query_ns: u64,
+    pub fail_next_query: bool,
     pub lamp: LampState,
     pub warrants: Vec<Warrant>,
     pub invokes: u32,
@@ -159,8 +190,11 @@ impl Kernel {
             grant: true,
             refuse_call: false,
             foreign_derive_first: false,
+            foreign_same_expiry: None,
             peer_dies: false,
             keep_admits: true,
+            query_ns: 0,
+            fail_next_query: false,
             lamp: LampState::default(),
             warrants: Vec::new(),
             invokes: 0,
@@ -176,6 +210,14 @@ impl Kernel {
         self.next += 1;
         self.journal.push(p);
         p.seq
+    }
+
+    /// A derive record as the kernel writes one: the copy's reference in `domain`'s table, its expiry third.
+    pub fn derive(&mut self, domain: u32, copy: u32, expiry_ns: u64) -> u64 {
+        let h = CapHandle(copy);
+        let seq = self.record_n(Rule::CapDerive, Verdict::Admit, domain, [0, 0, expiry_ns]);
+        self.journal.last_mut().unwrap().warrant = azos_decision::warrant_ref(domain, h.slot(), h.generation());
+        seq
     }
 }
 
@@ -194,22 +236,27 @@ impl Host for Kernel {
         if !self.grant {
             // Refused here: nothing is minted and the server is not called.
             self.record_n(Rule::CapDenial, Verdict::Deny, ME, [0, 0, 0]);
-            return Invoked { result: Err(-1), expiry_ns: 0 };
+            return Invoked { result: Err(-1), minted: None };
         }
         // Minted: the derive record is the Domain's, and its third number is the expiry asked for.
-        let expiry_ns = self.now + w.life_ns;
+        let expiry_ns = w.expiry_ns;
+        let copy = copy_handle(COPY_SLOT, self.invokes as u16);
         if self.foreign_derive_first {
-            self.record_n(Rule::CapDerive, Verdict::Admit, DOMAIN + 2, [0, 0, expiry_ns + 7]);
+            self.derive(DOMAIN + 2, copy_handle(OTHER_SLOT, 1), expiry_ns + 7);
+        }
+        if let Some(slot) = self.foreign_same_expiry {
+            self.derive(DOMAIN + 2, copy_handle(slot, self.invokes as u16), expiry_ns);
         }
         if self.keep_admits {
-            self.record_n(Rule::CapDerive, Verdict::Admit, DOMAIN, [0, 0, expiry_ns]);
+            self.derive(DOMAIN, copy, expiry_ns);
         }
+        let minted = Some(Minted::of(copy, expiry_ns));
         if self.refuse_call {
             self.record_n(Rule::CapDenial, Verdict::Deny, ME, [0, 0, 0]);
-            return Invoked { result: Err(-1), expiry_ns };
+            return Invoked { result: Err(-1), minted };
         }
         if self.peer_dies {
-            return Invoked { result: Err(Status::PeerDied.to_syscall_ret()), expiry_ns };
+            return Invoked { result: Err(Status::PeerDied.to_syscall_ret()), minted };
         }
         let mut rep = MsgDesc::default();
         let _ = match endpoint {
@@ -221,10 +268,14 @@ impl Host for Kernel {
             }
         };
         *req = rep;
-        Invoked { result: Ok(()), expiry_ns }
+        Invoked { result: Ok(()), minted }
     }
 
     fn decisions(&mut self, req: &mut MsgDesc) -> Result<(), i64> {
+        if core::mem::take(&mut self.fail_next_query) {
+            return Err(Status::PeerDied.to_syscall_ret());
+        }
+        self.now += self.query_ns;
         let mut svc = Service(Held(self.journal.clone()));
         let mut rep = MsgDesc::default();
         let _ = DecisionsIdl::dispatch(&mut svc, req, &mut rep);

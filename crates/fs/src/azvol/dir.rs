@@ -1,17 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Directory blocks. A directory is a file whose data is a sequence of
-//! records, each within one block:
+//! A directory file is a sequence of records, each within one block.
 //!
 //! ```text
 //!   0 ino u64 (0 = deleted)   8 rec_len u16   10 name_len u8   11 kind u8
 //!  12 reserved u32            16 name bytes, record padded to 8
 //! ```
 //!
-//! `rec_len == 0` ends the block's records (a fresh block is all zero). A
-//! lookup is a linear scan; a hashed or tree-shaped directory is a later
-//! format revision (the inode `flags` field is where it will be declared).
-//! Pure functions over a block image, no I/O.
+//! `rec_len == 0` ends the block's records (a fresh block is all zero).
 
 use alloc::vec::Vec;
 

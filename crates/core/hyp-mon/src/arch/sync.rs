@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Synchronous traps from EL1: monitor HVCs, the SMC/PSCI filter, system
-//! registers, and host stage-2 faults. `regs` is x0..x30 as the vector stub
-//! saved them.
+//! Synchronous traps from EL1. `regs` is x0..x30 in the order the vector stub saved them.
 
 use crate::state::HYP;
+use core::sync::atomic::Ordering;
+#[cfg(feature = "entry-count")]
+use crate::state::ENTRIES;
 use azos_hyp_api::{
     is_monitor_call, Kind, ABI_VERSION, CALL_PROBE, CALL_VIOLATION_READ, EMPTY, INVALID, OK,
 };
@@ -32,6 +33,8 @@ fn this_pe() -> u32 {
 }
 
 pub fn handle(regs: *mut u64) {
+    #[cfg(feature = "entry-count")]
+    ENTRIES.fetch_add(1, Ordering::Relaxed);
     let esr: u64;
     unsafe { core::arch::asm!("mrs {}, ESR_EL2", out(reg) esr) };
     let ec = (esr >> 26) & 0x3f;
@@ -51,8 +54,7 @@ pub fn handle(regs: *mut u64) {
 fn hvc(regs: *mut u64) {
     let id = reg(regs, 0);
     if !is_monitor_call(id) {
-        // QEMU virt's PSCI conduit is HVC, so a PSCI or SMCCC id is filtered
-        // like a trapped SMC.
+        // QEMU virt sends PSCI by HVC, so a PSCI or SMCCC id is filtered the same way as a trapped SMC.
         super::psci::hvc_call(regs);
         return;
     }
@@ -61,7 +63,9 @@ fn hvc(regs: *mut u64) {
             set(regs, 0, OK as u64);
             set(regs, 1, ABI_VERSION);
             set(regs, 2, HYP.invariants());
-            set(regs, 3, crate::PES_UP.load(core::sync::atomic::Ordering::Acquire) as u64);
+            set(regs, 3, crate::PES_UP.load(Ordering::Acquire) as u64);
+            #[cfg(feature = "entry-count")]
+            set(regs, 4, ENTRIES.load(Ordering::Relaxed));
         }
         CALL_VIOLATION_READ => {
             let cursor = reg(regs, 1);

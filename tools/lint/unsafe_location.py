@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 
+import area_tables
 import maintainers_lint
 import unsafe_budget
 
@@ -40,11 +41,13 @@ DEBT_HEADER = (
 
 
 def _rows(path):
-    with open(path, encoding="utf-8") as f:
-        for ln, line in enumerate(f, 1):
+    try:
+        for ln, line in enumerate(area_tables.lines(path), 1):
             line = line.rstrip("\n")
             if line and not line.startswith("#"):
                 yield ln, line.split("\t")
+    except ValueError as e:
+        raise SystemExit(str(e))
 
 
 def read_core(path):
@@ -67,8 +70,7 @@ def read_debt(path):
 
 
 def write_debt(path, debt):
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(DEBT_HEADER + "".join(f"{k}\t{debt[k]}\n" for k in sorted(debt)))
+    area_tables.write(path, DEBT_HEADER, (f"{k}\t{debt[k]}\n" for k in sorted(debt)))
 
 
 def sites(root):
@@ -120,12 +122,12 @@ def load(root):
     cur = sites(root)
     core = read_core(os.path.join(root, CORE))
     path = os.path.join(root, DEBT)
-    debt = read_debt(path) if os.path.isfile(path) else {}
+    debt = read_debt(path) if area_tables.exists(path) else {}
     return cur, core, debt, owners(root, cur)
 
 
 def check(root):
-    if not os.path.isfile(os.path.join(root, DEBT)):
+    if not area_tables.exists(os.path.join(root, DEBT)):
         print(f"FAIL: {DEBT} is missing")
         return 1
     cur, core, debt, owner = load(root)

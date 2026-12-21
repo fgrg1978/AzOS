@@ -1,25 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Noise Protocol Framework (revision 34) handshakes over the in-tree
-//! X25519, ChaCha20-Poly1305 and SHA-256:
+//! Noise Protocol Framework (revision 34) over the in-tree X25519, ChaCha20-Poly1305 and SHA-256.
 //!
-//! * `Noise_IK_25519_ChaChaPoly_SHA256` -- the initiator already knows the
-//!   responder's static key (a paired peer reconnecting: 1 round trip, the
-//!   initiator's identity is hidden from passive observers).
-//! * `Noise_XX_25519_ChaChaPoly_SHA256` -- neither side knows the other
-//!   (first contact: 1.5 round trips, both statics are sent encrypted).
+//! `Noise_IK_25519_ChaChaPoly_SHA256`: the initiator already knows the responder's static key (one round trip, identity hidden from a passive observer).
+//! `Noise_XX_25519_ChaChaPoly_SHA256`: neither side knows the other (1.5 round trips, both statics sent encrypted).
 //!
-//! No allocation and no RNG: the caller hands in the ephemeral private key
-//! with every `write_message` (from `entropy::fill`, or a fixed value in
-//! tests), so a handshake is a pure function of its inputs. Messages are
-//! written to and read from caller buffers. After the last message
-//! [`HandshakeState::finish`] returns the two transport [`CipherState`]s and
-//! the handshake hash (the channel-binding value both sides can sign).
-//!
-//! Every Diffie-Hellman result goes through `x25519_checked`, so a low-order
-//! peer key aborts the handshake instead of pinning the key to a known
-//! value. Any error poisons the handshake state; a failed handshake is
-//! restarted from scratch, never resumed.
+//! No allocation and no RNG. The caller passes the ephemeral private key to every `write_message`, so a handshake is a pure function of its inputs. [`HandshakeState::finish`] returns the two transport [`CipherState`]s and the handshake hash, the channel-binding value both sides can sign.
+//! Every Diffie-Hellman refuses an all-zero result (`x25519_checked`, [`StaticDh::dh`]), so a low-order peer key aborts the handshake instead of pinning the key to a known value. Any error poisons the state. Restart from scratch. Never resume.
 
 use crate::chachapoly::{self, KEY_LEN, TAG_LEN};
 use crate::ct::secure_zero;
@@ -34,7 +21,7 @@ pub const MAX_MESSAGE: usize = 65535;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    /// The output buffer cannot hold the message / plaintext.
+    /// The output buffer cannot hold the message or the plaintext.
     BufferTooSmall,
     /// The message would exceed 65535 bytes.
     MessageTooLong,
@@ -51,6 +38,38 @@ pub enum Error {
 }
 
 pub type Result<T> = core::result::Result<T, Error>;
+
+/// The local static key of a handshake. The private half may stay with whoever implements this, such as a kernel oracle.
+pub trait StaticDh {
+    fn public(&self) -> [u8; DH_LEN];
+    /// X25519 of the static key with `peer`. `None` for a low-order `peer` (all-zero result).
+    fn dh(&self, peer: &[u8; DH_LEN]) -> Option<[u8; DH_LEN]>;
+}
+
+/// A static private key held in this address space. Wiped on drop.
+pub struct StaticSecret([u8; DH_LEN]);
+
+impl StaticSecret {
+    pub fn new(sk: &[u8; DH_LEN]) -> Self {
+        Self(*sk)
+    }
+}
+
+impl StaticDh for StaticSecret {
+    fn public(&self) -> [u8; DH_LEN] {
+        x25519_pubkey(&self.0)
+    }
+
+    fn dh(&self, peer: &[u8; DH_LEN]) -> Option<[u8; DH_LEN]> {
+        x25519_checked(&self.0, peer)
+    }
+}
+
+impl Drop for StaticSecret {
+    fn drop(&mut self) {
+        secure_zero(&mut self.0);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pattern {
@@ -104,8 +123,7 @@ pub struct CipherState {
 }
 
 impl CipherState {
-    /// A state with no key (all zero bytes): what a slot holds before a
-    /// handshake fills it, so a `static` of them costs no image bytes.
+    /// No key yet (all zero). A `static` of these costs no image bytes.
     pub const fn empty() -> Self {
         Self { k: [0; KEY_LEN], n: 0, keyed: false }
     }
@@ -118,15 +136,11 @@ impl CipherState {
         self.keyed
     }
 
-    /// Messages processed so far under this key.
     pub fn nonce(&self) -> u64 {
         self.n
     }
 
-    /// Noise `SetNonce`: the next message uses counter `n`. For a transport
-    /// whose datagrams arrive out of order or not at all, the receiver takes
-    /// the counter from the packet (and refuses a repeat itself, with a replay
-    /// window): the in-order stream of `decrypt` alone does not survive a loss.
+    /// Noise `SetNonce`: the next message uses counter `n`. On a lossy transport the receiver takes `n` from the packet and refuses a repeat itself, with a replay window. In-order `decrypt` alone does not survive a loss.
     pub fn set_nonce(&mut self, n: u64) {
         self.n = n;
     }
@@ -137,7 +151,6 @@ impl CipherState {
         b
     }
 
-    /// Encrypt `buf` in place under (`ad`, next nonce); returns the tag.
     pub fn encrypt(&mut self, ad: &[u8], buf: &mut [u8]) -> Result<[u8; TAG_LEN]> {
         if !self.keyed {
             return Err(Error::WrongState);
@@ -154,9 +167,7 @@ impl CipherState {
         Ok(tag)
     }
 
-    /// Verify and decrypt `buf` in place. The counter advances only on
-    /// success, so a forged or replayed packet does not desynchronise the
-    /// stream; `buf` is left as received on failure.
+    /// The counter advances only on success, so a forged or replayed packet does not desynchronise the stream. `buf` is left as received on failure.
     pub fn decrypt(&mut self, ad: &[u8], buf: &mut [u8], tag: &[u8; TAG_LEN]) -> Result<()> {
         if !self.keyed {
             return Err(Error::WrongState);
@@ -234,7 +245,7 @@ impl Symmetric {
         secure_zero(&mut tk);
     }
 
-    /// Append the (encrypted when keyed) `plain` to `out`, hash the result.
+    /// Append `plain` (encrypted when keyed) and hash that result.
     fn encrypt_and_hash(&mut self, plain: &[u8], out: &mut [u8]) -> Result<usize> {
         let tag_len = if self.cs.has_key() { TAG_LEN } else { 0 };
         let n = plain.len();
@@ -251,7 +262,6 @@ impl Symmetric {
         Ok(total)
     }
 
-    /// Inverse of `encrypt_and_hash`; returns the plaintext length.
     fn decrypt_and_hash(&mut self, input: &[u8], out: &mut [u8]) -> Result<usize> {
         let n;
         if self.cs.has_key() {
@@ -286,25 +296,18 @@ impl Drop for Symmetric {
 
 /// The two transport directions and the values the handshake produced.
 pub struct Transport {
-    /// Encrypts what we send.
     pub send: CipherState,
-    /// Decrypts what the peer sends.
     pub recv: CipherState,
     /// Handshake hash `h`: identical on both sides, unique to this session.
     pub hash: [u8; HASH_LEN],
     /// The peer's authenticated static public key.
     pub remote_static: [u8; DH_LEN],
-    /// A secret both sides derive from the final chaining key (`ck`) under a
-    /// label of its own, independent of the two transport keys: key material a
-    /// protocol above the channel may use for its own MACs. Unlike `hash` it is
-    /// not derivable from the wire. Private: [`Transport::take_exporter`] hands
-    /// it over once, and a `Transport` dropped without that wipes it.
+    /// From the final chaining key under its own label, independent of the two transport keys. Not derivable from the wire. [`Transport::take_exporter`] hands it over once. Drop wipes it.
     exporter: [u8; HASH_LEN],
 }
 
 impl Transport {
-    /// The exporter secret, moved out: the copy kept here is zeroed, so a second
-    /// call returns all zeros.
+    /// The exporter secret, moved out. The copy kept here is zeroed, so a second call returns all zeros.
     pub fn take_exporter(&mut self) -> [u8; HASH_LEN] {
         let e = self.exporter;
         secure_zero(&mut self.exporter);
@@ -318,11 +321,11 @@ impl Drop for Transport {
     }
 }
 
-pub struct HandshakeState {
+pub struct HandshakeState<S: StaticDh = StaticSecret> {
     sym: Symmetric,
     pattern: Pattern,
     role: Role,
-    s: [u8; DH_LEN],
+    s: S,
     s_pub: [u8; DH_LEN],
     e: [u8; DH_LEN],
     rs: Option<[u8; DH_LEN]>,
@@ -332,14 +335,29 @@ pub struct HandshakeState {
 }
 
 impl HandshakeState {
-    fn new(
+    pub fn initiator(
         pattern: Pattern,
-        role: Role,
         s: &[u8; DH_LEN],
         rs: Option<&[u8; DH_LEN]>,
         prologue: &[u8],
     ) -> Result<Self> {
-        // IK needs the responder's static up front; XX must not have one.
+        Self::new(pattern, Role::Initiator, StaticSecret::new(s), rs, prologue)
+    }
+
+    pub fn responder(pattern: Pattern, s: &[u8; DH_LEN], prologue: &[u8]) -> Result<Self> {
+        Self::new(pattern, Role::Responder, StaticSecret::new(s), None, prologue)
+    }
+}
+
+impl<S: StaticDh> HandshakeState<S> {
+    fn new(
+        pattern: Pattern,
+        role: Role,
+        s: S,
+        rs: Option<&[u8; DH_LEN]>,
+        prologue: &[u8],
+    ) -> Result<Self> {
+        // Only the IK initiator arrives with the responder static. Every other start passes none.
         let rs_ok = match (pattern, role) {
             (Pattern::Ik, Role::Initiator) => rs.is_some(),
             _ => rs.is_none(),
@@ -347,7 +365,7 @@ impl HandshakeState {
         if !rs_ok {
             return Err(Error::WrongState);
         }
-        let s_pub = x25519_pubkey(s);
+        let s_pub = s.public();
         let mut sym = Symmetric::new(pattern.protocol_name());
         sym.mix_hash(prologue);
         if pattern == Pattern::Ik {
@@ -361,7 +379,7 @@ impl HandshakeState {
             sym,
             pattern,
             role,
-            s: *s,
+            s,
             s_pub,
             e: [0; DH_LEN],
             rs: rs.copied(),
@@ -371,32 +389,25 @@ impl HandshakeState {
         })
     }
 
-    /// Start as initiator. `rs` is the responder's static key for IK, `None`
-    /// for XX.
-    pub fn initiator(
-        pattern: Pattern,
-        s: &[u8; DH_LEN],
-        rs: Option<&[u8; DH_LEN]>,
-        prologue: &[u8],
-    ) -> Result<Self> {
+    /// Start as initiator. `rs` is the responder's static key for IK, `None` for XX.
+    pub fn initiator_with(pattern: Pattern, s: S, rs: Option<&[u8; DH_LEN]>, prologue: &[u8]) -> Result<Self> {
         Self::new(pattern, Role::Initiator, s, rs, prologue)
     }
 
-    pub fn responder(pattern: Pattern, s: &[u8; DH_LEN], prologue: &[u8]) -> Result<Self> {
+    pub fn responder_with(pattern: Pattern, s: S, prologue: &[u8]) -> Result<Self> {
         Self::new(pattern, Role::Responder, s, None, prologue)
     }
 
-    /// Our static public key.
     pub fn local_static(&self) -> &[u8; DH_LEN] {
         &self.s_pub
     }
 
-    /// The peer's static key once the pattern has delivered it.
+    /// The peer's static key, once the pattern has delivered it.
     pub fn remote_static(&self) -> Option<&[u8; DH_LEN]> {
         self.rs.as_ref()
     }
 
-    /// Running transcript hash (both sides agree after every message).
+    /// Running transcript hash. Both sides agree after every message.
     pub fn handshake_hash(&self) -> &[u8; HASH_LEN] {
         &self.sym.h
     }
@@ -405,7 +416,6 @@ impl HandshakeState {
         !self.poisoned && self.idx == self.pattern.messages().len()
     }
 
-    /// Whether the next message is ours to write.
     pub fn is_my_turn(&self) -> bool {
         !self.poisoned
             && self.idx < self.pattern.messages().len()
@@ -414,19 +424,19 @@ impl HandshakeState {
 
     fn dh(&self, tok: Tok) -> Result<[u8; 32]> {
         let init = self.role == Role::Initiator;
-        // (our key, their key) per Noise §5.3: `es` is DH(initiator e,
-        // responder s), `se` is DH(initiator s, responder e).
-        let (k, p) = match (tok, init) {
-            (Tok::Ee, _) => (&self.e, self.re),
-            (Tok::Ss, _) => (&self.s, self.rs),
-            (Tok::Es, true) => (&self.e, self.rs),
-            (Tok::Es, false) => (&self.s, self.re),
-            (Tok::Se, true) => (&self.s, self.re),
-            (Tok::Se, false) => (&self.e, self.rs),
+        // (our key, their key) per Noise §5.3: `es` is DH(initiator e, responder s), `se` is DH(initiator s, responder e).
+        let (uses_s, p) = match (tok, init) {
+            (Tok::Ee, _) => (false, self.re),
+            (Tok::Ss, _) => (true, self.rs),
+            (Tok::Es, true) => (false, self.rs),
+            (Tok::Es, false) => (true, self.re),
+            (Tok::Se, true) => (true, self.re),
+            (Tok::Se, false) => (false, self.rs),
             _ => return Err(Error::WrongState),
         };
         let p = p.ok_or(Error::WrongState)?;
-        x25519_checked(k, &p).ok_or(Error::BadDh)
+        let shared = if uses_s { self.s.dh(&p) } else { x25519_checked(&self.e, &p) };
+        shared.ok_or(Error::BadDh)
     }
 
     fn mix_dh(&mut self, tok: Tok) -> Result<()> {
@@ -436,9 +446,7 @@ impl HandshakeState {
         Ok(())
     }
 
-    /// Write the next handshake message into `out` and return its length.
-    /// `eph` is a fresh ephemeral private key (every message of both
-    /// patterns starts with `e`); never reuse one across handshakes.
+    /// Next handshake message. `eph` is the ephemeral private key for a message that sends `e`. Never reuse one across handshakes.
     pub fn write_message(&mut self, eph: &[u8; DH_LEN], payload: &[u8], out: &mut [u8]) -> Result<usize> {
         if !self.is_my_turn() {
             return Err(Error::WrongState);
@@ -482,10 +490,9 @@ impl HandshakeState {
         Ok(off)
     }
 
-    /// Process the peer's next handshake message; the decrypted payload is
-    /// written to `payload_out` and its length returned.
+    /// Peer's next handshake message. Plaintext goes to `payload_out` and its length is returned.
     pub fn read_message(&mut self, msg: &[u8], payload_out: &mut [u8]) -> Result<usize> {
-        // Reading is the peer's turn: not ours, not finished, not poisoned.
+        // The peer's turn: not ours, not finished, not poisoned.
         if self.poisoned || self.idx >= self.pattern.messages().len() || self.is_my_turn() {
             return Err(Error::WrongState);
         }
@@ -536,7 +543,7 @@ impl HandshakeState {
         self.sym.decrypt_and_hash(&msg[off..], payload_out)
     }
 
-    /// Split into the two transport ciphers once the pattern is complete.
+    /// The two transport ciphers, once the pattern is complete.
     pub fn finish(self) -> Result<Transport> {
         if !self.is_finished() {
             return Err(Error::WrongState);
@@ -556,9 +563,8 @@ impl HandshakeState {
     }
 }
 
-impl Drop for HandshakeState {
+impl<S: StaticDh> Drop for HandshakeState<S> {
     fn drop(&mut self) {
-        secure_zero(&mut self.s);
         secure_zero(&mut self.e);
     }
 }

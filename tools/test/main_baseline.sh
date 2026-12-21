@@ -67,12 +67,13 @@ run_baseline() { # <sha> <dir>; the cell is --cell's
     [ "$cell" != gate ] || grep -q '^CONFIG_USE_ROBOT=y$' "$kc.new" \
         || { echo "baseline: $sha's robot cell ($defc + GATE_KCONFIG_EXTRA) does not set CONFIG_USE_ROBOT=y" >&2; return 1; }
     cmp -s "$kc.new" "$kc" && rm -f "${kc:?}.new" || mv -f "$kc.new" "$kc"
-    python3 - "$tree" >"$dir.tmp/suites.tsv" <<'PY' || return 1
+    PYTHONPATH="$repo/tools/lib" python3 - "$tree" >"$dir.tmp/suites.tsv" <<'PY' || return 1
 import re, subprocess, sys
+import azos_tools
 tree = sys.argv[1]
 ls = subprocess.run(["git", "-C", tree, "ls-files", "tests/host/*/Cargo.toml"], capture_output=True, text=True, check=True)
 rows = [(p.split("/")[2], "-") for p in sorted(ls.stdout.split()) if p.count("/") == 3]
-src = open(tree + "/tools/gate/ci_check.sh").read().replace("\\\n", " ")
+src = azos_tools.gate_text(tree).replace("\\\n", " ")
 rows += re.findall(r'^\s*test_host_features\s+"[^"]*"\s+"\$\{REPO_ROOT\}/tests/host/([\w-]+)"\s+"([^"]+)"', src, re.M)
 rows += re.findall(r'^\s*host_job host_features_row\s+"[^"]*"\s+([\w-]+)\s+(\S+)\s*$', src, re.M)
 for r in dict.fromkeys(rows):

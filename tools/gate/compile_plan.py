@@ -19,7 +19,8 @@ toolchain pin). Then:
     name: arch/riscv/, kernel/src/entry/aarch64/, config/defconfigs/*-x86_64-*) is
     checked on that ISA; every other path, and BUILD_WIDE, on all three. The union of
     the changed paths decides.
-  * preset: `generic` always; `robot` too when a changed path is under
+  * preset: `generic` and its `pci-selftests` cell (PCI, boot self-tests and
+    the ISA's IOMMU backends), desktop and server always; `robot` too when a changed path is under
     crates/domains/robot/ or names `robot` / mentions `use-robot` or `use_robot`
     (the cell that links the robot crates and the kernel's use-robot code);
     `microvm` too when a path is under config/, names `microvm`, or mentions a
@@ -41,7 +42,7 @@ import rows_for_diff  # noqa: E402
 
 ROOT = gate_rows.ROOT
 ISAS = {"riscv64": "riscv64", "aarch64": "aarch64", "x86_64": "x86_64"}
-BUILD_WIDE = ["Cargo.toml", "Cargo.lock", "Kconfig", "config/**", ".cargo/**", "rust-toolchain.toml",
+BUILD_WIDE = ["Cargo.toml", "Cargo.lock", "Kconfig", "config/**", "*/Kconfig*", ".cargo/**", "rust-toolchain.toml",
               "kernel/Cargo.toml", "kernel/build.rs", "kernel/linker-common.ld", "tools/build/kconfig_to_cargo.py", "tools/build/limits_split.py"]
 ROBOT_RE = re.compile(r"use[-_]robot|domains/robot")
 MICROVM_RE = re.compile(r'microvm|boot[-_]slots|pkg[-_]boot[-_]apply|'
@@ -108,6 +109,7 @@ def plan(paths, closure=None, graph=None, read=None):
         cells += [(i, "robot") for i in order if i in isas]
     if microvm:
         cells += [(i, "microvm") for i in order if i in isas]
+    cells += [(i, preset) for preset in ("pci-selftests", "desktop", "server") for i in order if i in isas]
     return cells, rows_for_diff.host_suites(paths, graph), why
 
 
@@ -120,6 +122,8 @@ def self_test():
 
     def t(paths, want, what):
         cells, _, _ = plan(paths, clo, g, rd)
+        want = want + [(i, extra) for extra in ("pci-selftests", "desktop", "server")
+                       for i, preset in want if preset == "generic"]
         if cells != want:
             bad.append("%s: %r != %r" % (what, cells, want))
     t(["arch/riscv/boot/entry.rs"], [("riscv64", "generic")], "one ISA's arch crate")
@@ -130,6 +134,7 @@ def self_test():
     t(["crates/x/inc.rs"], [(i, "generic") for i in ISAS], "included file counts as the kernel's")
     t(["Cargo.lock"], [(i, "generic") for i in ISAS], "build-wide: three ISAs")
     t(["config/subsys/Kconfig.x"], [(i, p) for p in ("generic", "microvm") for i in ISAS], "Kconfig: the microvm cell too")
+    t(["third_party/ports/Kconfig"], [(i, "generic") for i in ISAS], "a Kconfig beside its code is build-wide like config/")
     t(["config/defconfigs/generic-sbc-x86_64-dev+qemu+linux+gui.config"], [("x86_64", "generic"), ("x86_64", "microvm")],
       "a defconfig names its ISA")
     t(["crates/core/ipc/src/slots.rs"], [(i, p) for p in ("generic", "microvm") for i in ISAS], "a microvm-off feature: both presets")

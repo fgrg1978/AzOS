@@ -7,11 +7,11 @@
 //! Registered in `lib.rs` by `#[cfg(test)] mod topo;`.
 
 #[path = "../../../../crates/core/sched/src/topo.rs"]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The host checks topology placement without scheduler initialization")]
 mod subject;
 
 #[path = "../../../../arch/x86_64/src/firmware/acpi.rs"]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The host decodes ACPI topology without firmware discovery")]
 mod acpi;
 
 use subject::*;

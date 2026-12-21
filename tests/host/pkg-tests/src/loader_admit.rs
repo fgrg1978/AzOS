@@ -5,7 +5,7 @@
 //! row that bounds it. The run is charged to no Domain: the loading kernel
 //! task's Domain has no limit to refuse with until the exec commits, and a
 //! charge would feed the census peak the budget rows are sized from.
-//! `kernel/src/tasks/loader_admit.rs` is compiled unchanged; the loader
+//! `azos_topology::loader_admit` is the code under test; the loader
 //! (`kernel/src/tasks/loader.rs`) cannot be built for the host, so its order of
 //! operations is pinned on its source.
 //!
@@ -16,10 +16,7 @@
 //!
 //! Wired into the suite by `mod loader_admit;` in `src/lib.rs`.
 
-#[allow(dead_code)]
-#[path = "../../../../kernel/src/tasks/loader_admit.rs"]
-mod admit_src;
-use admit_src::{admit, Refusal};
+use azos_topology::loader_admit::{admit, Refusal};
 
 const FRAME: u64 = 4096;
 const RUN: u32 = 1 << 14;

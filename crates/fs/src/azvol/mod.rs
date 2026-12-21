@@ -1,84 +1,56 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! azvol: AzOS's own volume format (L15).
-//!
-//! Self-contained: `core` and `alloc` only, a [`BlockDev`] trait for the
-//! medium, no global state, so the same source runs in the kernel, in the
-//! host test suite (`tests/host/fs-tests/src/azvol_format.rs`) and is
-//! mirrored by `tools/image/mkazvol.py`, which builds plain (unsealed) images. This
-//! module is the format and its host-testable read/write engine, with
-//! snapshots ([`snap`]), change groups ([`group`]) and per-block
-//! ChaCha20-Poly1305 at rest ([`seal`]). The kernel mounts it into the VFS in
-//! `kernel/src/boot/azvol.rs`.
+//! AzOS volume format and its read/write engine: snapshots, change groups and per-block ChaCha20-Poly1305 at rest.
+//! `core` and `alloc` only, behind a [`BlockDev`], with no global state.
+//! The same code runs in the kernel and on the host.
 //!
 //! # Layout (4096-byte blocks, all fields little-endian)
 //!
 //! ```text
 //!   block 0, 64      superblock copies A and B (see below)
-//!   1..127           reserved (zero)
+//!   other blocks below 128 are reserved
 //!   128..            free-space bitmap   bitmap_blocks   one bit per volume block
-//!                    checksum table      csum_blocks     one crc32c per volume block
+//!                    per-block table     csum_blocks     checksum or seal entry
 //!   data_start..     everything else: file data, directory blocks, tree nodes,
 //!                    the inode table's data
 //! ```
 //!
-//! Static region sizes follow from the block count alone
-//! ([`layout::Geometry`]); the superblock repeats them and a mount refuses
-//! a superblock that disagrees.
+//! [`layout::Geometry`] derives the static region sizes from the block count and sealing mode. Mount checks these sizes.
 //!
-//! **Superblock** (`layout::sbo` has every offset): magic `AZVOLUME`,
-//! version, block size (log2), a crc32c over the whole block, incompat
-//! feature bits (refused if non-zero), the commit **generation**, volume
-//! size, uuid, label, the free-inode list head, the inode-table slot count,
-//! the live-block count, the key slot (algorithm id, key id, wrapped key,
-//! all zero = unsealed; see [`seal`]) and
-//! the inode table's own inode record, and the records of the snapshot table
-//! and the dead list (zeros, and the incompat bit clear, while there is no
-//! snapshot). Two copies; a commit with generation `g` writes copy `g & 1`;
-//! mount takes the valid copy with the highest generation.
+//! **Superblock.** Two copies. Generation `g` is written to copy `g & 1`.
+//! Mount keeps the valid copy with the highest generation.
+//! Magic is `AZVOLUME`, with a crc32c over the whole block. An unknown incompat bit is refused.
+//! A zero key slot means unsealed.
+//! With no snapshot, the snapshot and dead-list records are zero and the incompat bit is clear.
 //!
-//! **Checksums.** Every block of the data area has a crc32c in the
-//! checksum table, indexed by block number: file data and tree nodes alike.
-//! A read verifies the block it got against the table entry, and a mismatch
-//! is an error, never silently wrong data. The table is a side table rather
-//! than a per-block trailer so that a data block keeps all 4096 bytes
-//! (page-aligned, mappable, direct-I/O friendly), and it is safe to update
-//! in place: only the entries of blocks that no committed tree names change
-//! during a transaction. A sealed volume ([`seal`]) keeps a tag and a write
-//! sequence number there instead (24 bytes a block, so a bigger table) and a
-//! block that fails its tag is an error just the same.
+//! **Checksums.** On an unsealed volume each data-area block has a crc32c in a side table, indexed by block number.
+//! A mismatch is an error. Keeping the checksum outside the data block leaves the full block available for payload.
+//! During a transaction only entries that no committed tree names are changed, so the table is updated in place.
+//! A sealed volume stores a tag and a write sequence there (24 bytes a block). A bad tag is an error too.
 //!
-//! **Inodes.** The inode table is a file (its record is in the superblock),
-//! 256 bytes per inode: size, times, the generation of the last change,
-//! kind, mode, and an extent root. Slot 0 is reserved, inode 1 is the root
-//! directory, a freed slot joins a list threaded through the table.
+//! **Inodes.** The inode table is a file of 256-byte records. Its own record sits in the superblock.
+//! Slot 0 is reserved, inode 1 is the root directory, and a freed slot joins a list threaded through the table.
 //!
-//! **Extents.** A file is a sorted list of extents
-//! `{file_blk, disk_blk, nblocks, flags, gen}`. Up to six sit in the inode
-//! record; more go to tree nodes (leaf nodes of 127 extents, index nodes of
-//! 127 `{key, child, child_gen}`, depth up to three above the leaves). A
-//! node names its own block, its owner inode and its generation, so a
-//! misdirected or stale node is refused. A hole is no extent. A directory
-//! is a file of name records ([`dir`]).
+//! **Extents.** Up to [`layout::INLINE_CAP`] extents fit in the inode. For larger lists the inode holds
+//! index entries and all extents are in leaves. [`layout::MAX_LEVEL`] bounds the depth of the tree.
+//! A node names its block, owner and generation, so a stale or misdirected node is refused. A hole is no extent.
+//! A directory is a file of name records.
 //!
-//! **Copy on write.** A committed block is never overwritten; see
-//! [`volume`] for the commit order and what a power cut leaves behind.
-//! Because the previous tree stays whole until the new superblock is
-//! durable, keeping it longer is a snapshot ([`snap`]: which blocks it holds
-//! follows from the generations on the extents), and a set of operations
-//! can be made to share one commit ([`group`]).
+//! **Copy on write.** A committed block is never overwritten.
+//! The previous tree stays whole until the new superblock is durable, so keeping it is a snapshot.
+//! Which blocks that snapshot holds follows from the generations on the extents. A change group shares one commit.
 //!
-//! **Verity.** A read-only volume can be served over a SHA-256 hash tree kept
-//! after it on the same partition ([`verity`]): the topology row's
-//! `verity_root` is the trust anchor and every block the engine reads is
-//! checked against it. The volume format itself does not change.
+//! **Verity.** A read-only volume may carry a SHA-256 hash tree after it, on the same partition.
+//! The volume format does not change. `verity_root` in the topology row is the trust anchor.
+//! Every block the engine reads is checked against that root.
 //!
-//! Limits of this revision, all in the engine and none in the format:
-//! the whole free-space map and an inode's whole extent list are held in
-//! memory; a commit rewrites the extent tree of an inode it changed rather
-//! than updating nodes incrementally; directories are scanned linearly.
+//! The limits sit in the engine, not in the format. The free-space map and each extent list are held in memory.
+//! A commit rewrites a changed inode's extent tree whole, and directories are scanned linearly.
 
+pub mod allocator;
+pub mod blockio;
 pub mod check;
+pub mod csumcache;
 pub mod engine;
 pub use azos_common::crc32c;
 pub mod dev;
@@ -86,6 +58,7 @@ pub mod dir;
 pub mod extent;
 pub mod freemap;
 pub mod group;
+pub mod key;
 pub mod layout;
 pub mod seal;
 pub mod snap;
@@ -135,21 +108,17 @@ pub enum Error {
     TooSmall,
     /// An earlier commit failed; remount.
     Poisoned,
-    /// A change group is open: plain commit, check and snapshot create and
-    /// delete wait for `commit_group` or `abort_group`, and a second group
-    /// cannot start.
+    /// A change group is open. Plain commit, check, snapshot creation or deletion, and starting
+    /// another group return this error until the caller commits or aborts the open group.
     GroupOpen,
     /// `commit_group` or `abort_group` without a group.
     NoGroup,
     /// No retained generation has that id (never created, or deleted).
     NoSnapshot,
-    /// The change is a delete the caller's envelope row does not allow
-    /// ([`Volume::set_delete_gate`]); nothing was changed.
+    /// A delete the caller's envelope row does not allow ([`Volume::set_delete_gate`]). Nothing was changed.
     Denied,
 }
 
-/// Asked before a delete the engine itself takes (today: dropping a snapshot)
-/// with the op and the volume's id (the first eight bytes of its uuid):
-/// `true` to go ahead. The engine keeps no global state, so the mount hands
-/// each volume the gate it uses (`azos_fs::delete_admitted`).
+/// Asked before a delete the engine takes (a snapshot drop), with the op and the volume id, the first eight uuid bytes.
+/// Return `true` to proceed. The engine has no global state, so the mount supplies each volume's gate.
 pub type DeleteGate = fn(op: azos_common::envelope::DeleteOp, volume: u64) -> bool;

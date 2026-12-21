@@ -27,6 +27,8 @@ badge-slot-canary = []
 stale-completion-canary = []
 # Host canary only: every listed entry is resolved by path, a directory scan each.
 seen-resolve-canary = []
+# Host canary only: resolving a listed entry starts a new step allowance.
+seen-budget-canary = []
 
 [profile.release]
 opt-level = "s"

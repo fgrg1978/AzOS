@@ -210,9 +210,8 @@ impl ArchPlatform for Riscv64 {
 
     /// `x2` and `a1` (`x11`).
     #[inline(always)]
-    fn fork_regs_spawn_start(&self, r: &mut [u64; 32], user_sp: u64, arg1: u64) {
-        r[2] = user_sp;
-        r[11] = arg1;
+    fn fork_regs_spawn_start(&self, r: &mut [u64; 32], user_sp: u64, startup: u64, seed_word: u64) {
+        crate::trap::set_spawn_regs(r, user_sp, startup, seed_word);
     }
 
     /// `sp` (`x2`), `tp` (`x4`) and the third argument `a2` (`x12`).

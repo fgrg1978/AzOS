@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! x86_64: the IOAPIC for the wired lines (a line is a GSI) and the local
-//! APIC for the end of interrupt.
+//! x86_64: the IOAPIC for the wired lines (a line is a GSI) and the local APIC for the end of interrupt.
 
 use crate::user_irq;
 
@@ -12,18 +11,17 @@ impl Apic {
 }
 
 impl crate::IrqChip for Apic {
-    /// The IDT already claimed it: the vector the CPU took names the line
-    /// (`apic::IRQ_VECTOR_BASE + gsi`), and the LAPIC has no claim register.
+    /// The IDT already claimed it. The vector the CPU took is `apic::IRQ_VECTOR_BASE + gsi`, and the LAPIC has no claim register.
     #[inline(always)]
     fn claim(&self, _cpu: u32) -> Option<u32> {
         None
     }
 
-    /// The LAPIC's EOI: for the in-service vector of this CPU, whatever the
-    /// line.
+    /// LAPIC EOI for the in-service vector of this CPU, whatever the line. A level line under interrupt remapping also needs the IOAPIC's own EOI.
     #[inline(always)]
-    fn complete(&self, _cpu: u32, _line: u32) {
+    fn complete(&self, _cpu: u32, line: u32) {
         azos_arch::irq::apic::eoi();
+        azos_arch::irq::ioapic::eoi(line);
     }
 
     #[inline(always)]
@@ -36,10 +34,7 @@ impl crate::IrqChip for Apic {
         user_irq::unmask(line);
     }
 
-    /// Every GSI may be asked for: the route answers for it
-    /// ([`route_user`](crate::IrqChip::route_user) refuses a GSI the IOAPIC
-    /// lacks and one the kernel took for itself, and the bind then answers
-    /// `NoDevice`, as captest's absent line expects on this ISA).
+    /// Every GSI may be asked for. [`crate::IrqChip::route_user`] refuses a GSI the IOAPIC lacks or one the kernel took, and the bind then answers `NoDevice`.
     #[inline(always)]
     fn bindable(&self, _line: u32) -> bool {
         true

@@ -1,42 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests for the thermal framework and DVFS actuation.
-//!
-//! * `thermal` — `azos_energy::thermal`: trip crossing with hysteresis in both
-//!   directions, cooling steps (up, clamp, hold, release), the largest cap
-//!   across maps, the floor invariant (the real-time deadline floor and the
-//!   WCET safety floor are never undercut; `thermal-floor-canary` must turn
-//!   it red), the degrade levels, the latched shutdown, a lost sensor, the
-//!   record ring and the poll interval.
-//! * `opp` — `azos_energy::opp::Dvfs`: unchanged requests are not sent,
-//!   refusals are counted.
-//! * `dt` — `azos_dtb::dtb_thermal` and `azos_thermal::dt::build` on a
-//!   dtc-built fixture.
-//! * `firmware` — the Pi mailbox property protocol, word for word, and a
-//!   `Mailbox` against a fake VideoCore.
-//! * `jh7110` — the `sfctemp` arithmetic, the power-up order and the board
-//!   object.
-//! * `k1_tsensor` — the SpacemiT K1 `TSEN` block: the init sequence, the
-//!   read-back that refuses a window that does not hold it, the per-channel
-//!   half-word and offset, and the Jupiter tree's five zones.
-//! * `x86_pc` — the x86_64 actuator and meter: the HWP and CPPC level requests
-//!   and RAPL's energy against a fake CPU, and the runtime over the sensor's
-//!   board object (`x86_pc.rs`).
-//! * `fan` (features `fan`, `fan-tach`) — fans as cooling devices: the curve
-//!   of the active trips and its hysteresis, the supply cut at duty 0, the
-//!   tachometer's speed and the stall, the `pwm-fan` reader, and the runtime
-//!   driving a fake board (`fan.rs`). Without `fan`, `dt::without_fan_*`
-//!   pins that the same tree's fan entries are dropped coolers.
-//! * `runtime` — `azos_thermal::runtime::Runtime::tick` against fake
-//!   hardware: heat pulls a clock down to the floor and no further, release
-//!   puts the clock back, an actuator that cannot move raises the level,
-//!   and a machine with no zone reads no sensor and caps nothing, and with no
-//!   governor and no heat no clock is touched (invariant I4).
+//! Deadline and WCET floors are never undercut; `thermal-floor-canary` must turn it red.
 
 use azos_energy::model::{EnergyModel, IdleState, ModelSource, Opp, PerfDomain};
 
-/// One domain over CPU 0: 500 MHz .. 2 GHz, capacities 128 .. 1024.
-/// `wcet_ref_khz` is the safety floor's reference (0 = undeclared).
+/// One domain over CPU 0, 500 MHz..2 GHz, capacities 128..1024. `wcet_ref_khz` is the safety floor's reference (0 = undeclared).
 pub fn model(wcet_ref_khz: u32) -> EnergyModel {
     let mut m = EnergyModel::from_source(ModelSource::Topology);
     let mut d = PerfDomain::new(0b1);
@@ -49,8 +17,7 @@ pub fn model(wcet_ref_khz: u32) -> EnergyModel {
     m
 }
 
-/// The CPU map of a boot that started on the first CPU node: logical CPU n is
-/// the node whose `reg` is n (the fixtures number their CPUs from 0).
+/// Logical CPU n is the node whose `reg` is n (fixtures number CPUs from 0).
 #[cfg(test)]
 fn by_reg(reg: u64) -> Option<usize> {
     Some(reg as usize)
@@ -73,8 +40,7 @@ mod thermal {
     pub const HOT: i32 = 90_000;
     pub const CRIT: i32 = 100_000;
 
-    /// One zone: passive 80 C (hyst 2 C), hot 90 C (hyst 3 C), critical 100 C;
-    /// the passive trip caps domain 0 by `min..=max` steps.
+    /// Passive 80 C (hyst 2 C), hot 90 C (hyst 3 C), critical 100 C. The passive trip caps domain 0 by `min..=max` steps.
     pub fn zone(min: u8, max: u8, m: &azos_energy::model::EnergyModel) -> Zone {
         let mut z = Zone::new(b"cpu-thermal", 0);
         z.poll_ms = 1000;
@@ -106,7 +72,6 @@ mod thermal {
         // One milli-degree below the band: inactive.
         assert_eq!(t.update(0, PASSIVE - HYST as i32 - 1, 40), ZoneUpdate { up: 0, down: 0b1 });
         assert_eq!(t.active(0), 0);
-        // And it fires again.
         assert_eq!(t.update(0, PASSIVE + 5, 50).up, 0b1);
     }
 
@@ -212,11 +177,8 @@ mod thermal {
         assert_eq!(t.limit(d, 0, 0, 0).opp, 0);
     }
 
-    /// I1 + I6 under heat: whatever the admitted load, the WCET reference,
-    /// the cooling state and the governor's request, the OPP is at least the
-    /// larger floor, and it is exactly `max(min(want, cap), floor)`. Run with
-    /// `--features thermal-floor-canary`, which drops the floor: this test
-    /// must then fail.
+    /// I1 + I6 under heat: the OPP is at least the larger floor, and exactly `max(min(want, cap), floor)`.
+    /// Run with `--features thermal-floor-canary`, which drops the floor: this test must then fail.
     #[test]
     fn heat_never_undercuts_the_real_time_or_safety_floor() {
         let mut checked = 0;
@@ -249,9 +211,7 @@ mod thermal {
 
     #[test]
     fn a_floor_that_holds_the_clock_up_is_bound_and_cautious() {
-        // 40 % admitted real-time density needs capacity 492: OPP 2. A model
-        // that declares its WCET reference at 500 MHz (OPP 0) leaves the
-        // deadline floor as the one that binds.
+        // 40% admitted density needs capacity 492 (OPP 2). WCET reference at 500 MHz (OPP 0) leaves the deadline floor as the one that binds.
         let mut t = thermal(0, 3);
         let m500 = model(500_000);
         let d500 = &m500.domains()[0];
@@ -274,8 +234,7 @@ mod thermal {
         t.settle(20);
         assert_eq!(t.logged(), n);
 
-        // Cooled enough for the floor to be reachable (state <= 1 gives cap 2):
-        // Cooled, then level 0.
+        // Cooled enough for the floor to be reachable (state <= 1 gives cap 2): Cooled, then level 0.
         for i in 0..2 {
             t.update(0, 20_000, 30 + i);
         }
@@ -326,8 +285,7 @@ mod thermal {
         let s = t.settle(2);
         assert_eq!(s, Settled { level: LEVEL_CONTAINED, shutdown: true });
         assert_eq!(t.record(1).unwrap().event, Event::Shutdown);
-        // The shutdown request is latched: cooling off does not retract it,
-        // and it is recorded once.
+        // The shutdown request is latched: cooling off does not retract it, and it is recorded once.
         t.update(0, 20_000, 3);
         let n = t.logged();
         let s = t.settle(3);
@@ -539,9 +497,7 @@ mod dt {
         unsafe { dtb_thermal(blob.as_ptr()) }.expect("readable blob")
     }
 
-    /// Kconfig FAN off: the reader still sees the `pwm-fan` nodes, but no fan
-    /// is built and every entry naming one is a dropped cooler; the CPU map
-    /// and the zone stay.
+    /// With FAN off the reader still sees `pwm-fan` nodes, but no fan is built and every entry naming one is a dropped cooler. The CPU map and the zone stay.
     #[cfg(not(feature = "fan"))]
     #[test]
     fn without_fan_the_fan_entries_are_dropped_coolers() {
@@ -618,9 +574,7 @@ mod dt {
         assert_eq!((z.name(), z.sensor, z.poll_passive_ms, z.poll_ms), (&b"cpu-thermal"[..], 7, 250, 1000));
         let kinds: Vec<TripKind> = z.trips().iter().map(|t| t.kind).collect();
         assert_eq!(kinds, [TripKind::Passive, TripKind::Hot, TripKind::Critical]);
-        // map0: cpu0 and cpu1 are one domain: one map, NO_LIMIT..NO_LIMIT = 0..deepest.
-        // map1: cpu2 is domain 1, states 1..7 clamped to the table (2).
-        // map2 named a trip that was dropped, map3 a node that is no CPU.
+        // map0: cpu0 and cpu1 are one domain, NO_LIMIT..NO_LIMIT = 0..deepest. map1: cpu2 is domain 1, states 1..7 clamped to 2. map2 named a dropped trip, map3 a node that is no CPU.
         assert_eq!(
             z.maps(),
             [
@@ -630,14 +584,8 @@ mod dt {
         );
     }
 
-    /// A cooler names a CPU NODE; the model's masks name LOGICAL CPUs (audit
-    /// K2-M4). Booted on reg 2 (a big core): logical 0 = reg 2, 1 = reg 0,
-    /// 2 = reg 1, 3 = reg 3, so the little domain is CPUs 1-2 and the big one
-    /// 0 and 3. After `cpus_by_logical` the maps land on the same domains as
-    /// on a boot from reg 0.
-    ///
-    /// **Canary.** Skip `cpus_by_logical`: map 1 (cpu2, a big core) lands on
-    /// the little domain.
+    /// A cooler names a CPU node. Masks name logical CPUs. Booted on reg 2: logical 0 = reg 2, 1 = reg 0, 2 = reg 1, 3 = reg 3, so little is CPUs 1-2 and big is 0 and 3.
+    /// **Canary.** Skip `cpus_by_logical`: map 1 (cpu2, a big core) lands on the little domain.
     #[test]
     fn coolers_resolve_to_the_domain_of_their_logical_cpu() {
         let blob = fixture("thermal-2zone.dtb");
@@ -663,8 +611,7 @@ mod dt {
         let e = unsafe { dtb_energy(blob.as_ptr()) }.unwrap();
         let model = from_dt(&e, &by_reg).unwrap().unwrap();
         let mut dt = raw();
-        // A slice, not the array: with a table of 8 the constant index is a
-        // compile-time error (`unconditional_panic`) before the guard runs.
+        // A slice, not the array: a table of 8 makes the constant index `unconditional_panic` before the guard runs.
         let cpus: &mut [u32] = &mut dt.cpus[..];
         if cpus.len() <= 33 {
             return; // a build whose NR_CPUS cannot name CPU 32 has nothing to overflow
@@ -678,8 +625,7 @@ mod dt {
         z.maps[1].coolers[0].phandle = a;
         z.maps[1].coolers[1].phandle = b;
         let built = build(&dt, &model, |ph, cell| (ph != 0 && cell == 0).then_some(7));
-        // map1 (CPUs 32/33) is dropped and counted: no panic in debug, no
-        // wrong domain in release.
+        // map1 (CPUs 32/33) is dropped and counted: no panic in debug, no wrong domain in release.
         let maps = built.thermal.zones()[0].maps();
         assert!(maps.iter().all(|m| m.domain == 0), "{maps:?}");
         assert_eq!(built.coolers_dropped, 4);
@@ -705,8 +651,7 @@ mod dt {
 
 #[cfg(test)]
 mod construction {
-    //! `Runtime::from_dt` on the dtc-built fixture: what the kernel's boot
-    //! step does, minus the registers.
+    //! `Runtime::from_dt` on the fixture: the boot step, minus the registers.
     use azos_dtb::{dtb_energy, dtb_thermal};
     use azos_energy::dt::from_dt;
     use crate::by_reg;
@@ -726,8 +671,7 @@ mod construction {
         let b = blob();
         let e = unsafe { dtb_energy(b.as_ptr()) }.unwrap();
         let m = from_dt(&e, &by_reg).unwrap().unwrap();
-        // The slowest OPP is the one the real-time work was measured at (the
-        // safety floor), so heat may cap all the way down.
+        // The slowest OPP is the WCET reference, so heat may cap all the way down.
         let mut declared = EnergyModel::from_source(m.source);
         for d in m.domains() {
             let mut d = *d;
@@ -759,8 +703,7 @@ mod construction {
     fn the_tree_builds_one_runtime_with_the_zone_the_board_can_read_and_reports_the_rest() {
         let (m, dt, _b) = model_and_dt();
         let (rt, r) = Runtime::from_dt(&dt, &m, |_| None);
-        // cpu-thermal is kept; blind-thermal names sensor cell 9, which a
-        // one-sensor board does not have.
+        // cpu-thermal is kept. blind-thermal names sensor cell 9, which a one-sensor board does not have.
         assert_eq!((r.zones, r.zones_dropped, r.trips_dropped, r.coolers_dropped, r.truncated), (1, 1, 1, 2, false));
         assert_eq!(rt.thermal.zones()[0].name(), b"cpu-thermal");
         assert_eq!(rt.thermal.zones()[0].sensor, 0);
@@ -832,8 +775,7 @@ mod construction {
         assert_eq!(rt.poll_interval_ms(), Some(250));
         // The passive trip caps the little domain one step: its clock moved.
         assert_eq!(hw.sets, [(0, 750_000)]);
-        // Back below the hysteresis band: the idle delay again, and the
-        // clocks come back one step per read.
+        // Back below the hysteresis band: the idle delay again, and the clocks come back one step per read.
         hw.mdeg = 40_000;
         rt.tick(&mut hw, &m, 250, &Inputs::IDLE);
         assert_eq!(rt.poll_interval_ms(), Some(1000));
@@ -864,8 +806,7 @@ mod construction {
     }
 }
 
-/// A fake VideoCore as the mailbox's port: the model is `&mut`, like the
-/// firmware it plays, and its registers are a kit window over it.
+/// Fake VideoCore as the mailbox port. The model is `&mut`, like the firmware, and its registers are a kit window over it.
 #[cfg(test)]
 mod vc {
     use azos_drvkit::{Mmio, Width};
@@ -979,8 +920,7 @@ mod firmware {
                         wr(v + 1, rd(v + 1) / 100_000_000 * 100_000_000);
                         written = 8;
                     }
-                    // A firmware with one power device, the USB host: it
-                    // reaches the state asked; any other id is "no device".
+                    // One power device, the USB host: it reaches the state asked. Any other id is "no device".
                     TAG_SET_POWER_STATE => {
                         let state = if rd(v) == POWER_DEVICE_USB_HCD { rd(v + 1) & POWER_ON } else { POWER_NO_DEVICE };
                         wr(v + 1, state);
@@ -1067,18 +1007,14 @@ mod firmware {
         assert_eq!(&m.words()[..8], [32, 0, 0x0003_0002, 8, 0, 3, 0, 0]);
         let m = MsgBuf::<MSG_WORDS>::get_max_clock_rate(CLOCK_ARM);
         assert_eq!(m.words()[2], 0x0003_0004);
-        // The minimum is its own tag (Linux `RPI_FIRMWARE_GET_MIN_CLOCK_RATE`),
-        // not the maximum's: asking one for the other would hand the actuator
-        // a range upside down.
+        // The minimum is its own tag (Linux `RPI_FIRMWARE_GET_MIN_CLOCK_RATE`), not the maximum's. Asking one for the other would hand the actuator a range upside down.
         let m = MsgBuf::<MSG_WORDS>::get_min_clock_rate(CLOCK_ARM);
         assert_eq!(&m.words()[..8], [32, 0, 0x0003_0007, 8, 0, 3, 0, 0]);
     }
 
-    /// SET_POWER_STATE (0x28001, U-Boot `BCM2835_MBOX_TAG_SET_POWER_STATE`):
-    /// device id then state, on (bit 0) and wait (bit 1). The DT's USB domain
-    /// (`RPI_POWER_DOMAIN_USB`, 6) is the firmware's device 3 (U-Boot
-    /// `BCM2835_MBOX_POWER_DEVID_USB_HCD`). Canary: send the DT index (6) as
-    /// the device id and the firmware powers I2C2, or nothing.
+    /// SET_POWER_STATE (0x28001, U-Boot `BCM2835_MBOX_TAG_SET_POWER_STATE`): device id then state, on (bit 0) and wait (bit 1).
+    /// The DT USB domain (`RPI_POWER_DOMAIN_USB`, 6) is firmware device 3 (U-Boot `BCM2835_MBOX_POWER_DEVID_USB_HCD`).
+    /// Canary: send the DT index (6) as the device id and the firmware powers I2C2, or nothing.
     #[test]
     fn power_requests_are_encoded_word_for_word() {
         let m = MsgBuf::<MSG_WORDS>::set_power_state(POWER_DEVICE_USB_HCD, true);
@@ -1091,8 +1027,7 @@ mod firmware {
         }
     }
 
-    /// The answer says whether the device is on, and the firmware's "no such
-    /// device" bit is an error, not "off".
+    /// The answer says whether the device is on. The firmware's "no such device" bit is an error, not "off".
     #[test]
     fn power_on_reads_the_state_the_firmware_reached() {
         let mut mb = Mailbox::new(Fake::new(FakeVc::new(Mode::Normal)));
@@ -1158,9 +1093,7 @@ mod firmware {
         assert_eq!(Mailbox::new(Fake::new(FakeVc::new(Mode::ForeignChannelFirst))).soc_temperature(), Ok(51_234));
     }
 
-    /// A VideoCore that takes the post and answers only when the test says
-    /// so: `deliver` is the late answer, written into whatever buffer it was
-    /// given at the post.
+    /// Takes the post and answers only when the test calls `deliver`, into the buffer given at the post.
     struct LateVc {
         buf: *mut u8,
         posted: Vec<(u32, usize)>,
@@ -1278,8 +1211,7 @@ mod firmware {
         m.tag(TAG_GET_TEMPERATURE, &[0], 2).unwrap();
         m.tag(TAG_GET_CLOCK_RATE, &[3], 2).unwrap();
         m.finish();
-        // The message code is still "request"; and no answer exists for an
-        // absent tag whatever the code.
+        // The message code is still "request", and an absent tag has no answer whatever the code.
         assert_eq!(m.response(TAG_GET_CLOCK_RATE), Err(MailboxError::Refused));
         assert_eq!(m.temperature(TAG_GET_TEMPERATURE), Err(MailboxError::Refused));
     }
@@ -1327,8 +1259,7 @@ mod firmware {
     fn the_identity_window_maps_the_first_four_gib_unchanged() {
         let w = BusWindow::IDENTITY;
         assert_eq!(w.bus_addr(0x8_0000, 48), Some(0x8_0000));
-        // Above 1 GiB is still the same address (the Pi 5 has no alias to
-        // collide with), up to the last byte a 32-bit mailbox word can name.
+        // Above 1 GiB is still the same address (the Pi 5 has no alias to collide with), up to the last byte a 32-bit mailbox word can name.
         assert_eq!(w.bus_addr(0x4000_0000, 48), Some(0x4000_0000));
         assert_eq!(w.bus_addr(0xFFFF_FFD0, 48), Some(0xFFFF_FFD0));
         assert_eq!(w.bus_addr(0xFFFF_FFD0, 49), None);
@@ -1342,8 +1273,7 @@ mod firmware {
         assert_eq!(root(b"raspberrypi,3-model-b\0brcm,bcm2837\0"), Some(BusWindow::UNCACHED));
         assert_eq!(root(b"raspberrypi,4-model-b\0brcm,bcm2711\0"), Some(BusWindow::UNCACHED));
         assert_eq!(root(b"raspberrypi,model-zero\0brcm,bcm2835\0"), Some(BusWindow::UNCACHED));
-        // The Pi 5 names the same mailbox node, and its bus map is the
-        // identity (not the alias of the older Pis).
+        // The Pi 5 names the same mailbox node. Its bus map is the identity, not the alias of the older Pis.
         assert_eq!(root(b"raspberrypi,5-model-b\0brcm,bcm2712\0"), Some(BusWindow::IDENTITY));
         assert_ne!(BusWindow::IDENTITY, BusWindow::UNCACHED);
         // A SoC nobody measured stays off, even one that names a Pi cousin.
@@ -1364,8 +1294,7 @@ mod jh7110 {
     use azos_thermal::sensor::SensorError;
     use std::cell::{Cell, RefCell};
 
-    /// The sensor's register and a clock of one tick per microsecond that
-    /// moves on each read, so each write is stamped with the time it was made.
+    /// The sensor register, and a 1 MHz clock that advances on each read so each write is stamped with the time it was made.
     #[derive(Default)]
     struct Bus {
         ops: RefCell<Vec<String>>,
@@ -1416,9 +1345,7 @@ mod jh7110 {
         let bus = Bus::default();
         SfcTemp::new(&bus, &bus).start();
         assert_eq!(*bus.ops.borrow(), ["w0x2", "w0x0", "w0x1", "w0x5"]);
-        // Reset held, then the 50 us after PD falls (the 2nd write) before
-        // RSTN rises, then reset released before RUN. A wait of `n` us reads
-        // the clock `n + 1` times, one of them at its start.
+        // Reset held, then 50 us after PD falls (the 2nd write) before RSTN, then reset released before RUN. A wait of `n` us reads the clock `n + 1` times.
         let at = bus.at_us.borrow();
         let gaps: Vec<u64> = at.windows(2).map(|w| w[1] - w[0]).collect();
         assert!(gaps[0] > RESET_US as u64 && gaps[2] > RESET_US as u64, "{gaps:?}");
@@ -1525,8 +1452,7 @@ mod runtime {
 
     #[test]
     fn heat_pulls_the_clock_down_one_step_per_read_to_the_floor_and_no_further() {
-        // The safety floor is declared at 500 MHz (OPP 0); 40 % real-time
-        // density puts the deadline floor at OPP 2 (1.5 GHz).
+        // Safety floor at 500 MHz (OPP 0). 40% real-time density puts the deadline floor at OPP 2 (1.5 GHz).
         let m = model(500_000);
         let (mut r, mut hw) = (rt(&m, 0), Hw::at(PASSIVE + 1_000));
         let mut inp = want_top();
@@ -1667,8 +1593,7 @@ mod runtime {
         let mut hw = Hw::at(120_000);
         let mut inp = Inputs::IDLE;
         inp.want = [Some(0); MAX_DOMAINS];
-        // The governor's request alone does go through (the runtime is the
-        // one path to the actuator) but no sensor is read and nothing is capped.
+        // The governor's request still reaches the actuator. No sensor is read and nothing is capped.
         let s = r.tick(&mut hw, &m, 0, &inp);
         assert_eq!((hw.reads, s), (0, Settled { level: 0, shutdown: false }));
         assert_eq!(hw.sets, [500_000]);
@@ -1711,8 +1636,7 @@ mod rpi {
         max: u32,
         step: u32,
         pll: Pll,
-        /// Does it implement the range tags? (An emulated property channel
-        /// does not: the tags come back unanswered.)
+        /// Range tags implemented? An emulated property channel leaves them unanswered.
         range: bool,
         /// The SoC temperature it reports, milli-degrees.
         temp: i32,
@@ -1927,8 +1851,7 @@ mod rpi {
 
     #[test]
     fn a_firmware_that_rounds_the_clock_under_the_request_is_put_back_and_refused() {
-        // 1.55 GHz is not a PLL step: the firmware settles on 1.5 GHz, under
-        // the 1.55 GHz the framework admitted as the real-time floor.
+        // 1.55 GHz is not a PLL step. The firmware settles on 1.5 GHz, under the real-time floor the framework admitted.
         let mut f = probed(vc(CODE_RESPONSE_OK));
         assert_eq!(f.set_opp(0, &opp(1_550_000)), Err(ActuateError::Refused));
         assert_eq!(sets(&mut f), [1_550_000_000, 2_400_000_000], "asked, then put back where it was");
@@ -1947,22 +1870,18 @@ mod rpi {
 
     #[test]
     fn a_throttle_the_firmware_does_not_apply_is_refused() {
-        // The firmware answers but keeps the clock where it was (its own
-        // limits): the heat was not answered, and the framework must hear it.
+        // The firmware answers but keeps the clock (its own limits). The heat was not answered, and the framework must hear it.
         let mut v = vc(CODE_RESPONSE_OK);
         v.pll = Pll::Stuck;
         let mut f = probed(v);
         assert_eq!(f.set_opp(0, &opp(1_800_000)), Err(ActuateError::Refused));
-        // Raising when the clock cannot go up is not a lowering that failed:
-        // an OPP at the current rate is simply where the clock is.
+        // Raising when the clock cannot go up is not a failed lowering. An OPP at the current rate is where the clock is.
         assert_eq!(f.set_opp(0, &opp(2_400_000)), Ok(()));
     }
 
     #[test]
     fn the_rate_it_is_compared_to_is_the_one_the_clock_has_now() {
-        // The firmware lowered the clock by itself (its own thermal limit)
-        // after the probe. A request between that rate and the old one is
-        // not a lowering any more.
+        // The firmware lowered the clock itself after the probe. A request between that rate and the old one is not a lowering any more.
         let mut v = vc(CODE_RESPONSE_OK);
         v.pll = Pll::Up;
         let mut f = probed(v);
@@ -1978,8 +1897,6 @@ mod rpi {
         assert_eq!(f.set_opp(0, &opp(1_800_000)), Err(ActuateError::Refused));
     }
 
-    // The Pi 5 through the runtime: 4 OPPs, the firmware range inside them.
-
     fn rt(m: &azos_energy::model::EnergyModel) -> Runtime {
         let mut t = Thermal::new();
         let mut z = zone(0, 3, m);
@@ -1989,8 +1906,7 @@ mod rpi {
         Runtime::new(t)
     }
 
-    /// The firmware over the shared test model's span (500 MHz .. 2 GHz,
-    /// 100 MHz steps), booted at the top and at `temp` milli-degrees.
+    /// Firmware over the shared model's span (500 MHz..2 GHz, 100 MHz steps), booted at the top and at `temp` milli-degrees.
     fn pi_with_model_range(temp: i32) -> RpiFirmware<Fake<Vc>> {
         let mut v = vc(CODE_RESPONSE_OK);
         v.min = 500_000_000;
@@ -2024,8 +1940,6 @@ mod rpi {
         }
         assert_eq!(f.mbox.arm_clock_rate(), Ok(2_000_000_000));
     }
-
-    // The table the probed range makes (the energy step's source for the Pi).
 
     #[test]
     fn the_probed_range_is_domain_zeros_opp_table_and_building_it_asks_the_firmware_nothing() {
@@ -2121,8 +2035,7 @@ mod k1_opp {
     use azos_energy::opp::{ActuateError, Applied, Dvfs, OppActuator};
     use azos_thermal::k1::*;
 
-    /// The rail's `regulator-max-microvolt` and `regulator-ramp-delay`
-    /// (uV/us) of the fixture's board (invented, the Jupiter tree's shape).
+    /// The fixture rail's `regulator-max-microvolt` and `regulator-ramp-delay` (uV/us). Invented, the Jupiter tree's shape.
     const RAIL_MAX: u32 = 1_050_000;
     const RAMP: u32 = 5_000;
 
@@ -2145,14 +2058,11 @@ mod k1_opp {
         Opp { freq_khz: khz, capacity: 1, power_mw: 1 }
     }
 
-    // ---- the table ----
-
     #[test]
     fn the_voltages_come_from_the_device_tree_slowest_first() {
         let e = energy();
         assert_eq!(e.tables().len(), 2);
-        // The raw tables carry the voltage: a one-cell property is its own
-        // maximum, a three-cell one is <target min max>.
+        // Raw tables carry the voltage: a one-cell property is its own maximum, a three-cell one is <target min max>.
         let raw: Vec<(u64, u32, u32)> = e.tables()[0].opps[..4].iter().map(|o| (o.hz, o.uv, o.uv_max)).collect();
         assert_eq!(
             raw,
@@ -2222,16 +2132,11 @@ mod k1_opp {
         assert_eq!(from(&built(&inverted), RAIL_MAX, RAMP), Err(TableError::NotMonotonic));
     }
 
-    // ---- the cluster ----
-
-    /// A cluster that is what the hardware is: a clock and a rail, and the
-    /// rule that the rail carries the clock. Every write is logged and, after
-    /// it, the rule is checked; so is the ceiling.
+    /// A clock and a rail, and the rule that the rail carries the clock. Every write is logged, then the rule and the ceiling are checked.
     struct Cluster {
         khz: u32,
         uv: u32,
-        /// What each frequency needs (the table's own voltages: the DT's
-        /// claim, the thing being enforced).
+        /// Voltage each frequency needs (the table's own claim, the thing being enforced).
         need: Vec<(u32, u32)>,
         ceiling: u32,
         ramp: u32,
@@ -2246,8 +2151,7 @@ mod k1_opp {
         /// Microseconds waited since the last rail write.
         waited_since_rail: Option<u32>,
         last_rise_uv: u32,
-        /// The clock makes multiples of this (0: exactly what is asked), the
-        /// way a PLL divider makes 819.2 MHz when the DT row says 819.
+        /// Clock quantum (0: exactly what is asked), the way a PLL divider makes 819.2 MHz when the DT row says 819.
         quantum: u32,
     }
 
@@ -2276,8 +2180,7 @@ mod k1_opp {
             if self.quantum == 0 { khz } else { khz.div_ceil(self.quantum) * self.quantum }
         }
 
-        /// The voltage `khz` needs: the lowest row at or above it (the top row
-        /// for a clock above the table).
+        /// Voltage `khz` needs: the lowest row at or above it, or the top row when the clock is above the table.
         fn needs(&self, khz: u32) -> u32 {
             self.need.iter().find(|r| r.0 >= khz).or(self.need.last()).map_or(0, |r| r.1)
         }
@@ -2309,8 +2212,7 @@ mod k1_opp {
                     return Err(e);
                 }
             }
-            // A rise of the rail has to have been waited out before the clock
-            // moves up on it.
+            // A rail rise has to have been waited out before the clock moves up on it.
             if khz > self.khz {
                 assert!(
                     self.waited_since_rail.is_none_or(|w| w >= self.last_rise_uv.div_ceil(self.ramp)),
@@ -2412,8 +2314,7 @@ mod k1_opp {
     #[test]
     fn going_up_never_lowers_a_rail_that_firmware_left_high() {
         let t = table(0);
-        // Booted at 600 MHz on 1.0 V (above its 900 mV): the climb to 800 MHz
-        // (950 mV) writes only the clock, and the rail stays where it was.
+        // Booted at 600 MHz on 1.0 V (above its 900 mV). The climb to 800 MHz (950 mV) writes only the clock.
         let mut c = Cluster::new(&t, 600_000, 1_000_000);
         assert_eq!(with(&mut c, t, |a| a.set_opp(0, &opp(800_000))), Ok(()));
         assert_eq!(c.log, ["c800000"]);
@@ -2423,8 +2324,7 @@ mod k1_opp {
     #[test]
     fn a_frequency_firmware_booted_at_that_the_table_does_not_list_is_moved_from_safely() {
         let t = table(0);
-        // 1.3 GHz is above the table (its 1.6 GHz row was dropped for being
-        // over the rail): the clock goes down first, then the rail follows.
+        // 1.3 GHz is above the table (the 1.6 GHz row was dropped for being over the rail). The clock goes down first, then the rail.
         let mut c = Cluster::new(&t, 1_300_000, 1_050_000);
         assert_eq!(with(&mut c, t, |a| a.set_opp(0, &opp(800_000))), Ok(()));
         assert_eq!(c.log, ["c800000", "v950000"]);
@@ -2434,8 +2334,7 @@ mod k1_opp {
     fn a_request_over_the_ceiling_or_off_the_table_writes_nothing() {
         let t = table(0);
         let mut c = Cluster::new(&t, 600_000, 900_000);
-        // 1.6 GHz was dropped (1.10 V on a 1.05 V rail); 1 GHz is a disabled OPP;
-        // 700 MHz was never one.
+        // 1.6 GHz was dropped (1.10 V on a 1.05 V rail). 1 GHz is a disabled OPP. 700 MHz was never one.
         for khz in [1_600_000, 1_000_000, 700_000, 0, u32::MAX] {
             assert_eq!(with(&mut c, t, |a| a.set_opp(0, &opp(khz))), Err(ActuateError::Refused), "{khz}");
         }
@@ -2476,8 +2375,7 @@ mod k1_opp {
         c.fail_rail = Some((0, ActuateError::Fault(-110)));
         let mut a = K1Opp::new(&mut c);
         assert!(a.bind(0, t));
-        // The throttle is done: the clock fell. The answer is Ok because the
-        // clock is where it was asked; the rail stays above what it needs.
+        // The throttle is done: the clock fell, so the answer is Ok. The rail stays above what it needs.
         assert_eq!(a.set_opp(0, &opp(600_000)), Ok(()));
         assert_eq!(a.hw.log, ["c600000", "v900000!"]);
         assert_eq!((a.hw.khz, a.hw.uv), (600_000, 1_000_000));
@@ -2494,13 +2392,11 @@ mod k1_opp {
         assert_eq!((a.take_lag(), a.lagged()), (None, 1));
     }
 
-    /// What the thermal runtime believes must be what the clock is, after
-    /// every answer the actuator can give: `Dvfs` restores and caps by it.
+    /// What `Dvfs` believes must be the clock, after every answer the actuator can give. It restores and caps by that.
     fn believed_opp_is_the_clocks(model: &azos_energy::model::EnergyModel, dvfs: &Dvfs, khz: u32) {
         let d = &model.domains()[0];
         let idx = dvfs.current(0).expect("known");
-        // The clock the cluster reads back is the OPP's (the fixture's
-        // clocks make exactly what they are asked).
+        // The clock the cluster reads back is the OPP's. These clocks make exactly what they are asked.
         assert_eq!(d.opps()[idx].freq_khz, khz, "dvfs believes OPP {idx}, the clock reads {khz} kHz");
     }
 
@@ -2520,8 +2416,7 @@ mod k1_opp {
             assert!(dvfs.set(&mut a, &model, 0, 0).is_ok());
             let khz = a.hw.khz;
             believed_opp_is_the_clocks(&model, &dvfs, khz);
-            // The heat is gone: restore to 1.2 GHz. The rail is still up, so
-            // the clock rises with no rail write, and the belief follows.
+            // Heat gone: restore to 1.2 GHz. The rail is still up, so the clock rises with no rail write and the belief follows.
             assert!(dvfs.set(&mut a, &model, 0, 2).is_ok());
             let khz = a.hw.khz;
             believed_opp_is_the_clocks(&model, &dvfs, khz);
@@ -2554,9 +2449,7 @@ mod k1_opp {
         let khz = a.hw.khz;
         believed_opp_is_the_clocks(&model, &dvfs, khz);
 
-        // Up: a clock that will not rise puts the rail back; if the put-back
-        // fails too, the clock is where it was (the belief too) and the rail
-        // is left high, reported.
+        // Up: a clock that will not rise puts the rail back. If that fails too, the clock (and the belief) stay and the rail is left high, reported.
         let mut c = Cluster::new(&t, 600_000, 900_000);
         c.fail_clock = Some((0, ActuateError::Refused));
         let mut dvfs = Dvfs::new();
@@ -2578,9 +2471,7 @@ mod k1_opp {
     #[test]
     fn a_supply_below_what_the_clock_needs_that_cannot_be_raised_is_not_an_operating_point() {
         let t = table(0);
-        // Booted at 1.2 GHz on 950 mV (firmware undervolt: the table says
-        // 1.0 V). The request is the same frequency: nothing moves and the
-        // rail will not come up, so the answer is no.
+        // Booted at 1.2 GHz on 950 mV (firmware undervolt: the table says 1.0 V). The same frequency moves nothing, the rail will not come up, so the answer is no.
         let mut c = Cluster::new(&t, 1_200_000, 950_000);
         c.fail_rail = Some((0, ActuateError::Fault(-110)));
         let mut a = K1Opp::new(&mut c);
@@ -2612,9 +2503,7 @@ mod k1_opp {
 
     #[test]
     fn the_energy_model_and_the_actuator_agree_on_the_frequencies_through_dvfs() {
-        // The model lists every enabled OPP of the DT, including the one the
-        // actuator dropped for being over the rail: asking for it is a
-        // counted refusal, and the others move the cluster.
+        // The model lists every enabled DT OPP, including the one dropped for being over the rail. Asking for that one is a counted refusal. The others move the cluster.
         let model = from_dt(&energy(), &by_reg).unwrap().unwrap();
         let d0 = &model.domains()[0];
         let khz: Vec<u32> = d0.opps().iter().map(|o| o.freq_khz).collect();
@@ -2655,13 +2544,10 @@ mod k1_opp {
         assert_eq!((a.hw.0[0].khz, a.hw.0[0].uv), (800_000, 950_000));
         assert_eq!((a.hw.0[1].khz, a.hw.0[1].uv), (1_200_000, 1_000_000));
     }
-    // ---- the clock makes more than was asked ----
-
     #[test]
     fn a_clock_that_lands_above_the_row_is_given_the_voltage_of_the_row_above() {
         let t = table(0);
-        // 800 MHz asked, 900 MHz made: 900 MHz is between the 800 MHz row
-        // (950 mV) and the 1.2 GHz row (1000 mV) and needs the latter.
+        // 800 MHz asked, 900 MHz made. 900 MHz sits between the 800 MHz row (950 mV) and the 1.2 GHz row (1000 mV) and needs the latter.
         let mut c = Cluster::new(&t, 600_000, 900_000);
         c.quantum = 300_000;
         assert_eq!(with(&mut c, t, |a| a.set_opp(0, &opp(800_000))), Ok(()));
@@ -2693,11 +2579,7 @@ mod k1_opp {
         assert!(c.log.is_empty(), "{:?}", c.log);
     }
 
-    // ---- a rail the clusters share ----
-
-    /// Two clusters, each with its own clock and a rail by number: the same
-    /// number is one buck. The rule is the hardware's: a rail carries every
-    /// cluster on it.
+    /// Two clusters, each with its own clock and a rail by number. The same number is one buck, and a rail carries every cluster on it.
     struct Pair {
         khz: [u32; 2],
         rail: [u8; 2],
@@ -2798,9 +2680,7 @@ mod k1_opp {
 
     #[test]
     fn a_cluster_going_down_leaves_the_rail_at_the_other_clusters_need_not_its_own() {
-        // Firmware left the buck at 1.05 V, cluster 1 runs 800 MHz (950 mV),
-        // cluster 0 falls from 1.2 GHz to 600 MHz (900 mV): the rail goes to
-        // 950 mV, what cluster 1 needs, not to cluster 0's 900 mV.
+        // Firmware left the buck at 1.05 V. Cluster 1 runs 800 MHz (950 mV). Cluster 0 falls 1.2 GHz to 600 MHz (900 mV): the rail goes to 950 mV, what cluster 1 needs.
         let hw = Pair::new(&pair_tables(), [1_200_000, 800_000], [0, 0], [1_050_000, 0]);
         let mut a = pair_opp(hw, [true, true]);
         assert_eq!(a.set_opp(0, &opp(600_000)), Ok(()));
@@ -2810,9 +2690,7 @@ mod k1_opp {
 
     #[test]
     fn a_cluster_going_up_raises_a_rail_that_is_below_what_the_other_one_needs() {
-        // Cluster 1 runs 1.2 GHz on a rail firmware left at 950 mV (the table
-        // says 1.0 V). Cluster 0 climbs 600 -> 800 MHz, which alone needs
-        // 950 mV: the rail is raised to cluster 1's 1.0 V first, then the clock.
+        // Cluster 1 runs 1.2 GHz on a rail firmware left at 950 mV (the table says 1.0 V). Cluster 0's climb to 800 MHz needs 950 mV alone, so the rail is raised to cluster 1's 1.0 V first.
         let hw = Pair::new(&pair_tables(), [600_000, 1_200_000], [0, 0], [950_000, 0]);
         let mut a = pair_opp(hw, [true, true]);
         assert_eq!(a.set_opp(0, &opp(800_000)), Ok(()));
@@ -2846,8 +2724,7 @@ mod k1_opp {
 
 #[cfg(test)]
 mod k1_tsensor {
-    //! The K1 `TSEN` block (`drivers/thermal/spacemit/k1_tsensor.c` of Linux
-    //! v7.3): the init sequence, the per-channel half-word, the offset.
+    //! K1 `TSEN` (`drivers/thermal/spacemit/k1_tsensor.c`, Linux v7.3): init order, per-channel half-word, offset.
     use azos_dtb::{dtb_thermal, DtThermal};
     use azos_thermal::dt::build;
     use azos_thermal::k1::*;
@@ -2947,8 +2824,7 @@ mod k1_tsensor {
         assert_eq!(s.read_mdeg(0), Ok(72_000));
     }
 
-    /// A window that answers and keeps nothing it is given: a block held in
-    /// reset reads zeros (or whatever it reads), writes are dropped.
+    /// Answers and keeps nothing. A block held in reset reads zeros (or whatever it reads) and drops writes.
     struct Deaf {
         read: u32,
         writes: RefCell<Vec<(usize, u32)>>,
@@ -2978,8 +2854,7 @@ mod k1_tsensor {
         // Held in reset: reads zeros, writes are dropped.
         let w = Deaf { read: 0, writes: RefCell::new(vec![]) };
         assert_eq!(K1Tsensor::new(&w).start(), Err(StartError::NotHeld));
-        // The registers were written (the refusal comes after), and the
-        // block is not reported as converting.
+        // The registers were written (the refusal comes after), and the block is not reported as converting.
         assert!(!w.writes.borrow().is_empty());
     }
 
@@ -3001,8 +2876,7 @@ mod k1_tsensor {
 
     #[test]
     fn a_block_that_keeps_one_of_the_two_checked_registers_but_not_the_other_is_refused() {
-        // Each register is checked on its own: with the control word dropped
-        // the enables alone would pass, and the other way round.
+        // Each register is checked on its own. Dropping the control word would let the enables pass, and the other way round.
         for dropped in [0x00, 0x08] {
             let h = Drops(Regs::default(), dropped);
             assert_eq!(K1Tsensor::new(&h).start(), Err(StartError::NotHeld), "register {dropped:#x} dropped");
@@ -3045,8 +2919,7 @@ mod k1_tsensor {
         let (rt, report) = runtime_from_dt(&dt, &model, |d| Some(if d == 0 { 1_600_000 } else { 819_000 }));
         assert_eq!((report.zones, report.zones_dropped), (5, 0), "{report:?}");
         assert_eq!((rt.dvfs.current(0), rt.dvfs.current(1)), (Some(4), Some(1)));
-        // The one-sensor rule of the other boards keeps the zone on cell 0
-        // and drops the four channels it cannot name.
+        // The one-sensor rule of the other boards keeps the zone on cell 0 and drops the four channels it cannot name.
         let (one, r1) = azos_thermal::runtime::Runtime::from_dt(&dt, &model, |_| None);
         assert_eq!((r1.zones, r1.zones_dropped), (1, 4));
         assert_eq!(one.thermal.zones().len(), 1);
@@ -3055,8 +2928,7 @@ mod k1_tsensor {
     }
 }
 
-/// The `thermal-smoke` gate row's ramp, on the host: the fixture zone and the
-/// fake board over the balanced two-domain model the QEMU row boots with.
+/// The `thermal-smoke` ramp on the host: the fixture zone and the fake board over the balanced two-domain model the QEMU row boots with.
 #[cfg(all(test, feature = "fake"))]
 mod fake_board {
     use azos_energy::model::{EnergyModel, ModelSource, Opp, PerfDomain};
@@ -3108,8 +2980,7 @@ mod fake_board {
             s
         };
 
-        // Cool: the governor's request reaches the clock (nothing was set
-        // yet, the runtime knew the boot OPP, so nothing moves).
+        // Cool: the governor's request reaches the clock. Nothing was set yet and the runtime knew the boot OPP, so nothing moves.
         let s = step(&mut rt, &mut hw, 40_000, 3);
         assert_eq!((s.level, hw.actuator.sets, hw.actuator.khz), (0, 0, [0; azos_energy::model::MAX_DOMAINS]));
 
@@ -3139,10 +3010,7 @@ mod fake_board {
 
 #[cfg(test)]
 mod x86_sensor {
-    //! The x86_64 package sensor: the CPUID probe that decides before any MSR
-    //! is read (a fake MSR bus panics on an MSR the machine does not have, as
-    //! the CPU would raise #GP), the Intel and AMD arithmetic, the SMN
-    //! protocol, the QEMU fallback, and the board object under the runtime.
+    //! The CPUID probe decides before any MSR is read. A fake MSR bus panics on an MSR the machine does not have, as the CPU would raise #GP.
     use super::model;
     use super::thermal::{zone, PASSIVE};
     use azos_energy::opp::NoActuator;
@@ -3173,9 +3041,7 @@ mod x86_sensor {
         }
     }
 
-    /// A root complex at 00:00.0 with an SMN window. `log` has one entry per
-    /// `smn_read`: the whole index-then-data transaction is one call, which is
-    /// what lets the board hold its lock across it.
+    /// Root complex at 00:00.0 with an SMN window. `log` has one entry per `smn_read`: the index-then-data pair is one call, so the board can hold its lock across it.
     struct RootState {
         vendor: u16,
         smn: HashMap<u32, u32>,
@@ -3355,8 +3221,7 @@ mod x86_sensor {
         assert_eq!(k, Ok(Kind::Smn { tctl_offset_mdeg: 10_000 }));
     }
 
-    /// `THM_TCON_CUR_TMP` for `eighths` 0.125 C steps, with or without the
-    /// -49 C range select.
+    /// `THM_TCON_CUR_TMP`: `eighths` are 0.125 C steps, with or without the -49 C range select.
     fn thm(eighths: u32, range_sel: bool) -> u32 {
         (eighths << 21) | (u32::from(range_sel) << 19)
     }
@@ -3371,8 +3236,7 @@ mod x86_sensor {
         assert_eq!(s.read_mdeg(0), Ok(55_125));
         assert_eq!(s.read_mdeg(2), Err(SensorError::Absent));
         drop(s);
-        // One transaction, for the register's SMN address; the index/data
-        // pair is the board's, under its lock.
+        // One transaction, for the register's SMN address. The index/data pair is the board's, under its lock.
         let log = root.borrow().log.clone();
         assert_eq!(log, [(0x0005_9800, thm(441, false))]);
         assert_eq!((SMN_INDEX, SMN_DATA), (0x60, 0x64));
@@ -3402,8 +3266,7 @@ mod x86_sensor {
 
     #[test]
     fn heat_on_a_board_with_no_actuator_raises_the_level_instead_of_capping_a_clock() {
-        // The zone declares a passive trip at 80 C with a cooling map; the
-        // pairing actuator is NoActuator (QEMU-class fallback: no HWP/CPPC).
+        // Passive trip at 80 C with a cooling map. The actuator is NoActuator (QEMU-class fallback: no HWP/CPPC).
         let m = model(0);
         let mut t = Thermal::new();
         t.push_zone(zone(0, 3, &m)).unwrap();
@@ -3443,8 +3306,6 @@ mod x86_sensor {
         let s = rt.tick(&mut board, &m, 0, &Inputs::IDLE);
         assert_eq!((s.level, rt.dvfs.refused()), (0, 0));
     }
-
-    // ── the zone source and the CPUID decode the kernel hands the probe ──
 
     #[test]
     fn the_package_zone_is_what_kconfig_names_and_nothing_else() {

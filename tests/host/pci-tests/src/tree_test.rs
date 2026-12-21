@@ -1,18 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `enumerate_tree`: bus 0 and the buses behind PCI-to-PCI bridges, against a
-//! fake config space with several buses.
 
 use azos_pci::*;
 use std::collections::{HashMap, HashSet};
 
-/// How one BAR slot answers a size probe.
 #[derive(Clone, Copy)]
 enum Slot {
     None,
-    /// Low (or only) dword of a memory BAR: `size`, the fixed type bits.
+    /// Low or only dword of a memory BAR. `fixed` holds its hardware type bits.
     Lo { size: u64, fixed: u32 },
-    /// High dword of a 64-bit BAR of `size` bytes.
     Hi { size: u64 },
 }
 
@@ -21,17 +17,12 @@ struct Func {
     slots: [Slot; 6],
 }
 
-/// Config space of a machine with several buses: 64 dwords per function is
-/// enough for a type-0 or type-1 header. A write lands in the register file
-/// (a BAR slot answers a size probe like hardware, Command/Status keep it
-/// simple); a function in `ignoring` drops every write (hardware that
-/// ignores bus numbers). A bus is readable only while a bridge's current
-/// secondary/subordinate numbers lead to it, so a walk that reads a bus
-/// before numbering its bridge sees an empty bus.
+/// A bus is readable only while a bridge routes to it.
+/// A walk that reads a bus before numbering its bridge sees an empty bus.
 pub(crate) struct Tree {
     f: HashMap<(u8, u8, u8), Func>,
     pub(crate) ignoring: HashSet<(u8, u8, u8)>,
-    /// Every write, in order.
+    /// Config writes in issue order, for checking bridge and BAR programming.
     pub(crate) writes: Vec<(Bdf, u16, u32)>,
 }
 
@@ -48,7 +39,6 @@ impl Tree {
         self.f.insert((bus, dev, func), Func { d, slots: [Slot::None; 6] });
     }
 
-    /// A bridge on `bus` whose secondary (and subordinate) bus is `secondary`.
     pub(crate) fn bridge(&mut self, bus: u8, dev: u8, secondary: u8) {
         self.bridge_range(bus, dev, secondary, secondary);
     }
@@ -70,7 +60,6 @@ impl Tree {
         self.f.get_mut(&(bus, dev, 0)).unwrap().d[9] = 0;
     }
 
-    /// Give BAR slot `index` of the function a memory BAR of `size` bytes.
     pub(crate) fn bar(&mut self, bus: u8, dev: u8, func: u8, index: usize, is64: bool, prefetchable: bool, size: u64) {
         let fixed = if is64 { 0x4 } else { 0 } | if prefetchable { 0x8 } else { 0 };
         let f = self.f.get_mut(&(bus, dev, func)).unwrap();
@@ -81,7 +70,6 @@ impl Tree {
         }
     }
 
-    /// The function at `bus:dev.0`'s register at byte `offset`.
     pub(crate) fn reg(&self, bus: u8, dev: u8, offset: u16) -> u32 {
         self.f[&(bus, dev, 0)].d[(offset / 4) as usize]
     }
@@ -156,7 +144,7 @@ fn buses_behind_bridges_are_walked_in_discovery_order() {
     t.endpoint(3, 0, 0, 0x1b36, 0x000d, 0x0c0330, false);
     let mut asked = Vec::new();
     let Found { funcs: f, n, .. } = enumerate_tree::<Tree, 16>(&mut t, &mut |b| { asked.push(b); true });
-    // Bus 0 first (its bridges included), then buses in the order found: 1, 3, then 2 behind 1.
+    // Breadth-first discovery visits the bridges on bus 0 first, then buses 1 and 3 before bus 2 behind bus 1.
     assert_eq!(ids(&f, n), [
         (0, 1, 0, 0x1af4, 0x1041), (0, 2, 0, 0x1b36, 0x000c), (0, 3, 0, 0x1b36, 0x000c),
         (1, 0, 0, 0x8086, 0x5845), (1, 1, 0, 0x1b36, 0x000c),
@@ -203,8 +191,7 @@ fn only_function_0_of_a_single_function_device_is_probed() {
     assert_eq!(ids(&f, n), [(0, 5, 0, 0x1af4, 0x1041), (0, 6, 0, 0x8086, 0x1234), (0, 6, 3, 0x8086, 0x1235)]);
 }
 
-/// The capacity (Kconfig `PCI_MAX_FUNCTIONS` in the kernel) is a bound, not
-/// a panic, and what it drops is counted: the boot says "dropped N".
+/// The capacity is a bound, not a panic, and dropped functions are counted.
 /// **Canary:** `push` without the `dropped += 1`: the count stays 0.
 #[test]
 fn the_output_capacity_is_a_bound_not_a_panic() {

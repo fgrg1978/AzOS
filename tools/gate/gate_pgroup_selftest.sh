@@ -16,7 +16,7 @@
 # exited within 5 s and that the orphan is gone. Exit 0 on ok, 1 on FAIL.
 set -u
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-WORK="$(mktemp -d)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/gate_pgroup_selftest.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
 cat >"$WORK/mini_gate.sh" <<EOF

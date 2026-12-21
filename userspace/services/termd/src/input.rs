@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Consumer of the input event ring: events the console has no byte for.
-//! A full ring drops the newest event. A lost release would stick a modifier or button (Shift stuck turns mouse reporting off), so once that drop has been drained the held state is let go.
+//! Events the console has no byte for, taken from the input ring.
+//! A full ring drops the newest event. A lost release sticks a modifier or a button (Shift stuck turns mouse reporting off), so once that drop has been drained the held state is cleared.
 
 use crate::keys::{self, Mods};
 use crate::mouse::{Mouse, Sink};
@@ -15,9 +15,9 @@ pub const BATCH: usize = 128;
 
 pub trait EventSource {
     fn pop(&mut self) -> Option<u64>;
-    /// About to sleep. `false`: an event arrived meanwhile, so do not sleep.
+    /// Called just before sleep. `false` means an event arrived, so do not sleep.
     fn announce(&mut self) -> bool;
-    /// Awake again: withdraw the announcement.
+    /// Woken up. Take back the sleep announcement.
     fn woke(&mut self);
     /// Events the producer dropped since it began. The count wraps.
     fn drops(&self) -> u32;
@@ -50,14 +50,14 @@ pub struct Input<R: EventSource> {
     screen: Option<Viewer>,
     mods: Mods,
     mouse: Mouse,
-    /// The last overlay written to the region.
+    /// Last overlay actually written into the region.
     shown: Overlay,
-    /// Producer drop count at which the held state was last made sure of.
+    /// Producer drop count after held state was last cleared.
     drops: u32,
 }
 
 impl<R: EventSource> Input<R> {
-    /// Drop what piled up before there was a consumer. Stale keys and motion should not be acted on.
+    /// Throw away events that piled up before a consumer existed. Stale keys and motion must not be acted on.
     pub fn new(mut ring: R, screen: Option<Viewer>) -> Self {
         while ring.pop().is_some() {}
         let drops = ring.drops();
@@ -87,7 +87,7 @@ impl<R: EventSource> Input<R> {
         if let Some(scr) = &self.screen {
             self.mouse.sync(scr);
         }
-        // Read before draining. A drop that lands while draining is seen the next time.
+        // Sample drops before draining. One that lands mid-drain shows up next time.
         let drops = self.ring.drops();
         let mut any = false;
         let mut drained = false;
@@ -100,7 +100,7 @@ impl<R: EventSource> Input<R> {
             let (ty, code, value) = unpack(w);
             self.event(ty, code, value, now_ns, sink);
         }
-        // Only after the ring is empty, so no event from before the drop is still to come. What was pressed after it is forgotten as well.
+        // Only once the ring is empty, so nothing from before the drop is still queued. Presses after the drop are forgotten too.
         if drained && drops != self.drops {
             self.drops = drops;
             self.let_go(now_ns, sink);
@@ -116,7 +116,7 @@ impl<R: EventSource> Input<R> {
         self.ring.woke();
     }
 
-    /// Forget what is held: a release may have been dropped.
+    /// Clear what is held. A release may have been the dropped event.
     fn let_go(&mut self, now_ns: u64, sink: &mut impl Sink) {
         self.mods = Mods::new();
         if let Some(scr) = &self.screen {
@@ -131,7 +131,7 @@ impl<R: EventSource> Input<R> {
                     return;
                 }
                 self.mouse.key_pressed();
-                // The secure-attention chord is the terminal server's alone. It is not an escape sequence, and a repeat (value 2) is not a second press.
+                // The secure-attention chord belongs to the terminal server. It is not an escape sequence, and a repeat (value 2) is not another press.
                 if attention(code, self.mods.ctrl(), self.mods.alt()) {
                     if value == 1 {
                         sink.attention();
@@ -150,7 +150,7 @@ impl<R: EventSource> Input<R> {
             EV_REL => {
                 let Some(scr) = &self.screen else { return };
                 match code {
-                    // The value is a device's 32 bits, two's complement: any i32.
+                    // A device axis is 32-bit two's complement, so any i32.
                     REL_X | REL_Y => self.mouse.rel(code, value as i32, scr, &self.mods, sink),
                     REL_WHEEL => self.mouse.wheel(value as i32, scr, &self.mods, sink),
                     _ => {}
@@ -165,7 +165,7 @@ impl<R: EventSource> Input<R> {
         }
     }
 
-    /// `true`: the overlay changed, was written to the screen region, and the renderer should draw it.
+    /// `true` when the overlay changed and was written out, so the renderer should draw it.
     pub fn flush_overlay(&mut self) -> bool {
         let Some(scr) = &self.screen else { return false };
         if !self.mouse.take_dirty() {

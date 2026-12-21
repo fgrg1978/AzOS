@@ -2,6 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #![no_std]
 #![no_main]
+#![feature(cfg_overflow_checks)]
+
+#[cfg(not(overflow_checks))]
+compile_error!("azos_micro requires overflow checks");
 
 use core::arch::asm;
 use core::fmt::Write;
@@ -43,7 +47,7 @@ pub extern "C" fn micro_main() -> ! {
     // SAFETY: the one hart, before any task: nothing else touches the
     // topology, and the shared reference below is taken after the last write.
     let topo = unsafe { &mut *core::ptr::addr_of_mut!(TOPOLOGY) };
-    // No device record and no counter store, so only the signature and SCHED.TOM's hash are enforced.
+    // No device record and no counter store. What gets checked is the signature and SCHED.TOM's hash.
     let ctx = DeviceContext { device_id: None, floor: 0, bind_device: false, enforce_floor: false };
     let files = SignedFiles { caps: CAPS, caps_sig: CAPS_SIG, sched: SCHED };
     if let Err(e) = load_signed(topo, &files, &TRUSTED_PUBKEY, &ctx) {
@@ -77,7 +81,7 @@ pub extern "C" fn micro_main() -> ! {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    // In a task the PMP refuses this UART write and the kernel ends the task.
+    // From a task, PMP blocks this UART write. The fault ends the task.
     let _ = writeln!(hw::Console, "[MICRO] PANIC: {}", info);
     halt()
 }

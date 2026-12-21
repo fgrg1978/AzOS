@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel's [`Bus`]: the static instance and the lookups the capability
-//! layer needs ([`resolve`], [`line_of`], [`user_window`] and its claim).
-//! Device logic is `azos_hwbus`. Enumerators live in `kernel/src/boot/hwbus.rs`.
-//! Nothing here reaches hardware.
 
 pub use azos_hwbus::*;
 
@@ -11,15 +7,13 @@ use azos_sync::SpinLock;
 
 static BUS: SpinLock<Bus> = SpinLock::new(Bus::new());
 
-/// Run `f` under the bus lock. Do not re-enter it, and keep `f` short: the
-/// lock is a spinlock with a hold bound. Bind, unbind and reconcile go through
-/// [`Locked`], which locks only one device's state change.
+/// Keep this bounded bus spinlock section short and do not re-enter it.
+/// Use [`Locked`] for bind, unbind, and reconcile so the lock covers only one device step.
 pub fn with<R>(f: impl FnOnce(&mut Bus) -> R) -> R {
     f(&mut BUS.lock())
 }
 
-/// [`Access`] for this bus: the lock covers the step and a probe; a removal
-/// and a `[HWBUS]` line run with it released.
+/// The bus lock covers the step and probe, but not removal or the `[HWBUS]` line.
 pub struct Locked;
 
 impl Access for Locked {
@@ -28,9 +22,7 @@ impl Access for Locked {
     }
 }
 
-/// Handle of the device `selector` names (`"pat"` is the first match,
-/// `"pat#N"` the Nth in slot order). `None` if it does not parse, is absent,
-/// or `N` is past the matches.
+/// Resolve `pat` or `pat#N` in slot order; return `None` for invalid or absent matches.
 pub fn resolve(selector: &str) -> Option<u32> {
     let (text, nth) = match selector.rsplit_once('#') {
         Some((t, n)) => (t, n.parse::<usize>().ok()?),
@@ -40,30 +32,27 @@ pub fn resolve(selector: &str) -> Option<u32> {
     with(|b| b.find(&pattern, nth)).map(|h| h.0)
 }
 
-/// Register window `(base, size)` ring 3 may map. `None` for a stale handle,
-/// no window, or a device a kernel driver owns or may still take.
+/// Only a live handle with a register window free of current or potential kernel driver ownership may map it into ring 3.
 pub fn user_window(handle: u32) -> Option<(u64, u64)> {
     with(|b| b.user_window(Handle(handle)))
 }
 
-/// Interrupt line `handle` raises, or `None` for a stale handle or no line.
+/// Hardware IRQ line, or `None` if the handle is stale or there is no line.
 pub fn line_of(handle: u32) -> Option<u32> {
     with(|b| b.get(Handle(handle)).map(|s| s.dev.irq)).filter(|&l| l != 0)
 }
 
-/// Whether ring 3 may take `line`: no device that raises it is one a kernel
-/// driver owns or may still take. A polled driver has not enabled its line.
+/// Ring 3 may take the line only if no kernel-owned or claimable device raises it.
+/// A polled driver has not enabled its line.
 pub fn line_free_for_user(line: u32) -> bool {
     with(|b| !b.iter().any(|(h, s)| s.dev.irq == line && b.user_window(h).is_none()))
 }
 
-/// Whether `handle` may master the bus. `None` for a stale handle.
 pub fn may_master_bus(handle: u32) -> Option<bool> {
     with(|b| b.get(Handle(handle)).map(|s| s.dev.may_master_bus()))
 }
 
-/// The `n`th bus master (slot order) whose I/O BAR overlaps `first..=last`:
-/// handle, and whether ring 3 may have it. `None` past the last.
+/// Return the nth bus master in slot order whose I/O BAR overlaps `first..=last`, and whether ring 3 may have it.
 pub fn io_bar_master(first: u16, last: u16, n: usize) -> Option<(u32, bool)> {
     with(|b| {
         b.iter()
@@ -73,22 +62,37 @@ pub fn io_bar_master(first: u16, last: u16, n: usize) -> Option<(u32, bool)> {
     })
 }
 
-/// Book ports `first..=last` about to be opened. Err is a handle ring 3 may not have.
-pub fn claim_user_ports(first: u16, last: u16) -> Result<(), u32> {
-    with(|b| b.claim_user_ports(first, last)).map_err(|h| h.0)
+/// Book the inclusive range `first..=last` for task `tid` before opening it.
+/// An error identifies a device handle ring 3 cannot have.
+pub fn claim_user_ports(first: u16, last: u16, tid: u32) -> Result<(), u32> {
+    with(|b| b.claim_user_ports(first, last, tid)).map_err(|h| h.0)
 }
 
-/// Drop a [`claim_user_ports`] booking whose ports were not opened.
+/// Release the I/O port booking if the ports could not be opened.
 pub fn unclaim_user_ports(first: u16, last: u16) {
     with(|b| b.unclaim_user_ports(first, last))
 }
 
-/// [`user_window`], and book the mapping about to be made.
 pub fn claim_user_window(handle: u32) -> Option<(u64, u64)> {
     with(|b| b.claim_user_window(Handle(handle)))
 }
 
-/// Drop a booking whose mapping failed.
+/// Release the window booking if the mapping failed.
 pub fn unclaim_user_window(handle: u32) {
     with(|b| b.unclaim_user_window(Handle(handle)))
+}
+
+/// [`claim_user_window`], and `tid` is noted as holding the registers.
+pub fn claim_user_window_by(handle: u32, tid: u32) -> Option<(u64, u64)> {
+    with(|b| b.claim_user_window_by(Handle(handle), tid))
+}
+
+/// Book the window for a DMA binding of `tid`; `None` while another task holds the device's DMA.
+pub fn claim_dma_window(handle: u32, tid: u32) -> Option<(u64, u64)> {
+    with(|b| b.claim_dma_window(Handle(handle), tid))
+}
+
+/// Give back one [`claim_dma_window`] booking.
+pub fn unclaim_dma_window(handle: u32) {
+    with(|b| b.unclaim_dma_window(Handle(handle)))
 }

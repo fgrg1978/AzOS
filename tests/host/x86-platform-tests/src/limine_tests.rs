@@ -122,6 +122,7 @@ fn good() -> (Mem, Responses) {
         smp,
         kernel_address: ka,
         module,
+        efi_system_table: 0,
     };
     (m, r)
 }
@@ -452,4 +453,128 @@ fn the_images_frames_are_cut_out_of_the_holes_the_direct_map_leaves() {
     assert_eq!(two(&[(7 * MB, MB / 2), (5 * MB + MB / 2, MB / 2)]), want);
     // Overlapping kept ranges, and an empty one, cut once.
     assert_eq!(two(&[(5 * MB, 2 * MB), (6 * MB, 2 * MB), (0, 0)]), vec![(0x9_f000, MB - 0x9_f000)]);
+}
+
+const ST: u64 = B + 0x3200;
+const CT: u64 = B + 0x3300;
+const SEED_TABLE: u64 = B + 0x3400;
+const NOT_SEED_GUID: [u8; 16] = [0x11; 16];
+
+fn pa(va: u64) -> u64 {
+    va - HHDM
+}
+
+/// An EFI system table whose configuration table lists one foreign GUID, then the Linux random-seed GUID
+/// pointing at a table of `size` (as the firmware states it) and `bits`.
+fn with_efi_seed(m: &mut Mem, size: u32, bits: &[u8]) -> u64 {
+    let resp = B + 0x3180;
+    m.u64(resp + 8, pa(ST));
+    m.u64(ST, 0x5453_5953_2049_4249);
+    m.u64(ST + 104, 2);
+    m.u64(ST + 112, pa(CT));
+    m.put(CT, &NOT_SEED_GUID);
+    m.u64(CT + 16, 0xdead_0000);
+    // EFI wire encoding of 1ce1e5bc-7ceb-42f2-81e5-8aadf180f57b.
+    m.put(CT + 24, &[0xbc, 0xe5, 0xe1, 0x1c, 0xeb, 0x7c, 0xf2, 0x42,
+                      0x81, 0xe5, 0x8a, 0xad, 0xf1, 0x80, 0xf5, 0x7b]);
+    m.u64(CT + 24 + 16, pa(SEED_TABLE));
+    m.u32(SEED_TABLE, size);
+    m.put(SEED_TABLE + 4, bits);
+    resp
+}
+
+fn parse_efi(m: &Mem, resp: u64) -> lm::Snapshot {
+    let (_, r) = good();
+    lm::parse(m, &Responses { efi_system_table: resp, ..r }, LINK_VIRT).unwrap()
+}
+
+#[test]
+fn efi_seed_table_is_copied() {
+    let (mut m, _) = good();
+    let bits: Vec<u8> = (1..=32).collect();
+    let resp = with_efi_seed(&mut m, 32, &bits);
+    let s = parse_efi(&m, resp);
+    let e = s.efi_seed.expect("seed taken");
+    assert_eq!(&e.bytes[..e.len], &bits[..]);
+    assert_eq!((e.len, e.bits_phys, e.wipe_len), (32, pa(SEED_TABLE) + 4, 32));
+    assert_eq!(s.efi_seed_error, None);
+}
+
+#[test]
+fn efi_seed_size_clamped() {
+    let (mut m, _) = good();
+    let resp = with_efi_seed(&mut m, u32::MAX, &[0xaa; 100]);
+    let e = parse_efi(&m, resp).efi_seed.unwrap();
+    assert_eq!(e.len, lm::EFI_SEED_MAX);
+    assert_eq!(e.wipe_len, lm::EFI_SEED_WIPE_MAX);
+    m.bytes.truncate((SEED_TABLE - B) as usize + 4 + e.len);
+    assert_eq!(parse_efi(&m, resp).efi_seed_error, Some("efi random seed table"));
+}
+
+#[test]
+fn empty_efi_table_no_seed() {
+    let (mut m, _) = good();
+    let resp = with_efi_seed(&mut m, 0, &[0xaa; 16]);
+    let s = parse_efi(&m, resp);
+    assert!(s.efi_seed.is_none() && s.efi_seed_error.is_none());
+    m.put(CT + 24, &NOT_SEED_GUID);
+    m.u32(SEED_TABLE, 16);
+    let s = parse_efi(&m, resp);
+    assert!(s.efi_seed.is_none() && s.efi_seed_error.is_none(), "no table with the seed GUID");
+    let s = lm::parse(&m, &good().1, LINK_VIRT).unwrap();
+    assert!(s.efi_seed.is_none(), "no EFI system table request answered");
+}
+
+#[test]
+fn bad_efi_table_dropped() {
+    let (mut m, _) = good();
+    let resp = with_efi_seed(&mut m, 32, &[1; 32]);
+    m.u64(ST, 0);
+    let s = parse_efi(&m, resp);
+    assert!(s.efi_seed.is_none());
+    assert_eq!(s.efi_seed_error, Some("efi system table signature"));
+    assert_eq!(s.rsdp, 0xe_0000, "the other responses still parse");
+}
+
+#[test]
+fn unmappable_efi_table_not_read() {
+    let (mut m, _) = good();
+    let resp = with_efi_seed(&mut m, 32, &[1; 32]);
+    m.u64(CT + 24 + 16, 5 << 30);
+    assert_eq!(parse_efi(&m, resp).efi_seed_error, Some("efi random seed table address"));
+    m.u64(CT + 24 + 16, pa(SEED_TABLE));
+    m.u64(ST + 112, 5 << 30);
+    assert!(parse_efi(&m, resp).efi_seed.is_none());
+    m.u64(ST + 112, (1 << 32) - 24);
+    let s = parse_efi(&m, resp);
+    assert!(s.efi_seed.is_none() && s.efi_seed_error.is_none(), "the entries would end above 4 GiB: not walked");
+    m.u64(ST + 112, pa(CT));
+    m.u64(resp + 8, 5 << 30);
+    assert_eq!(parse_efi(&m, resp).efi_seed_error, Some("efi system table address"));
+}
+
+#[test]
+fn absurd_table_count_not_walked() {
+    let (mut m, _) = good();
+    let resp = with_efi_seed(&mut m, 32, &[1; 32]);
+    m.u64(ST + 104, 1 << 40);
+    assert!(parse_efi(&m, resp).efi_seed.is_none());
+}
+
+/// The entry code cannot run on the host: the request is made, the answer is parsed, and the seed is stored, then
+/// zeroed in the loader's table and in the snapshot.
+#[test]
+fn entry_requests_efi_table() {
+    const ENTRY: &str = include_str!("../../../../kernel/src/entry/x86_64/ext/limine.rs");
+    let code: Vec<&str> = ENTRY.lines().map(|l| l.split("//").next().unwrap_or("").trim()).collect();
+    let has = |s: &str| code.iter().any(|l| l.contains(s));
+    assert!(has("Request::new(lm::ID_EFI_SYSTEM_TABLE)"));
+    assert!(has("efi_system_table: REQ_EFI_SYSTEM_TABLE.response(),"));
+    let at = code.iter().position(|l| l.starts_with("fn hand_over_efi_seed(")).expect("the hand-over");
+    let body = &code[at..at + 14];
+    let store = body.iter().position(|l| l.contains("bootseed::store(&seed.bytes[..seed.len])")).expect("stored");
+    let snap = body.iter().position(|l| l.contains("secure_zero(&mut seed.bytes)")).expect("snapshot copy zeroed");
+    let wipe = body.iter().position(|l| l.contains("secure_zero(unsafe { core::slice::from_raw_parts_mut(table")).expect("table zeroed");
+    assert!(store < snap && store < wipe);
+    assert!(has("hand_over_efi_seed(&mut snap);"));
 }

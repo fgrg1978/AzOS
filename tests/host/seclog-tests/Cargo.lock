@@ -25,6 +25,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos-config"
+version = "0.1.0"
+
+[[package]]
 name = "azos_abi"
 version = "1.0.0"
 
@@ -33,11 +37,16 @@ name = "azos_common"
 version = "0.1.0"
 
 [[package]]
+name = "azos_crng"
+version = "0.1.0"
+
+[[package]]
 name = "azos_crypto"
 version = "0.1.0"
 dependencies = [
  "aes",
  "azos_common",
+ "azos_crng",
  "chacha20",
  "chacha20poly1305",
  "ctr",
@@ -51,8 +60,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_decision"
+version = "0.1.0"
+dependencies = [
+ "azos_common",
+ "azos_crng",
+ "azos_limits_core",
+]
+
+[[package]]
 name = "azos_fuzz_replay"
 version = "0.1.0"
+
+[[package]]
+name = "azos_limits"
+version = "0.1.0"
+dependencies = [
+ "azos-config",
+ "azos_limits_core",
+ "sha2",
+]
+
+[[package]]
+name = "azos_limits_core"
+version = "0.1.0"
+dependencies = [
+ "azos-config",
+]
 
 [[package]]
 name = "azos_rings"
@@ -73,7 +107,10 @@ dependencies = [
 name = "azos_seclog_tests"
 version = "0.1.0"
 dependencies = [
+ "azos_crypto",
+ "azos_decision",
  "azos_fuzz_replay",
+ "azos_limits",
  "azos_rings",
  "azos_seclog",
  "seclog_verify",
@@ -315,6 +352,9 @@ dependencies = [
 name = "seclog_verify"
 version = "0.1.0"
 dependencies = [
+ "azos_crypto",
+ "azos_decision",
+ "azos_limits",
  "azos_seclog",
 ]
 

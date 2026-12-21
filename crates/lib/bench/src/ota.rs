@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! OTA wire-format microbenchmarks (pure layer — no FS, no drivers).
-//!
-//! CRC-32 dominates OTA image verification; the header parse runs once per
-//! transfer.  Both are pure compute, good signal under TCG.
+//! OTA wire-format microbenchmarks. Pure compute, no filesystem and no drivers.
 
 use crate::{BenchResult, report, best_of};
 use azos_wcet::read_cycles;
 use azos_ota::pure;
 
-/// CRC-32 over a 256-byte chunk (one `PKT_OTA_CHUNK` payload).  Per-chunk
-/// integrity cost; the full-image CRC is this × (image_size / 256).
+/// CRC-32 of one 256-byte `PKT_OTA_CHUNK`. The full-image CRC is this times `image_size / 256`.
 pub fn bench_crc32_256B(iters: u64) -> BenchResult {
     let data = [0x42u8; 256];
 
@@ -22,8 +18,6 @@ pub fn bench_crc32_256B(iters: u64) -> BenchResult {
     BenchResult::from_total(start, end, iters)
 }
 
-/// `ota_parse_header` — magic + version check + 4× u32 parse over the
-/// 24-byte header.  Pre-encode a valid header outside the timed loop.
 pub fn bench_ota_parse_header(iters: u64) -> BenchResult {
     let h = pure::OtaHeader {
         header_version: pure::OTA_HEADER_VERSION,

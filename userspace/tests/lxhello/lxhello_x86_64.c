@@ -1,24 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//
-// lxhello for x86_64: a static Linux x86-64 binary for the ring-3 Linux
-// runtime (Kconfig PERSONALITY_LINUX_RUNTIME, `userspace/services/lxrt`).
-//
-// `lxhello.c` is written in the asm-generic syscall table (riscv64, aarch64);
-// Linux's x86-64 ABI is another one (its own numbers, `syscall` with the
-// arguments in rdi rsi rdx r10 r8 r9, a 144-byte `struct stat`, the older
-// `open`, `stat`, `pipe`, `dup2` and `fork`). This program issues the calls a
-// static x86-64 musl binary issues, so it reads the runtime's x86-64 face
-// (`azos_linux_abi::x86_64`) the way a real program does. It runs the same two
-// stages as `lxhello rt` and `lxhello spawn`, with the same `lx: ...` lines the
-// gate row reads (`tools/gate/ci_check.sh`, "x86_64 linux: hosted by the ring-3
-// runtime"), and ends with `lx: rt done failures=N`.
-//
-// Only what the runtime answers is called, plus the call it must refuse
-// (`lseek`: -ENOSYS). The numbers below are musl's
-// (`arch/x86_64/bits/syscall.h.in`); `tests/host/linux-abi-tests` reads this
-// file and checks every `XNR_` against the runtime's own table, and that the
-// runtime answers every call the program issues except the one it refuses.
+// Exercise the hosted Linux ABI as static x86-64 musl uses it, including the 144-byte kernel stat layout.
+// The host ABI test checks each XNR_ against the runtime's syscall table.
 
 typedef unsigned long u64;
 typedef long i64;
@@ -48,6 +31,8 @@ typedef unsigned char u8;
 #define XNR_getpid         39
 #define XNR_fork           57
 #define XNR_wait4          61
+#define XNR_getrandom       318
+#define GRND_INSECURE      4
 #define XNR_uname          63
 #define XNR_fcntl          72
 #define XNR_getcwd         79
@@ -77,8 +62,7 @@ typedef unsigned char u8;
 #define ENOTTY 25
 #define ENOSYS 38
 
-// The `syscall` instruction: the number in rax, the arguments in rdi rsi rdx
-// r10 r8 r9, the result in rax; rcx and r11 are overwritten.
+// `syscall`: rax holds the number and result, rdi rsi rdx r10 r8 r9 the arguments; rcx and r11 are overwritten.
 static i64 xsc6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f)
 {
     register i64 r10 __asm__("r10") = d;
@@ -98,8 +82,7 @@ static i64 xsc6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f)
 #define xsc3(n, a, b, c)          xsc6((n), (i64)(a), (i64)(b), (i64)(c), 0, 0, 0)
 #define xsc4(n, a, b, c, d)       xsc6((n), (i64)(a), (i64)(b), (i64)(c), (i64)(d), 0, 0)
 
-// The compiler may lower a struct copy or a zeroed array to these two even
-// when freestanding; a static binary with no C library provides them.
+// Freestanding struct copies and zeroed arrays may require these functions.
 void *memset(void *d, int c, unsigned long n);
 void *memcpy(void *d, const void *s, unsigned long n);
 void *memset(void *d, int c, unsigned long n)
@@ -116,7 +99,6 @@ void *memcpy(void *d, const void *s, unsigned long n)
     return d;
 }
 
-// ── Output ─────────────────────────────────────────────────────────────────
 
 static int seq(const char *a, const char *b)
 {
@@ -131,8 +113,7 @@ static int mem_eq(const void *a, const void *b, u64 n)
     return 1;
 }
 
-// One line is built here and written with one call, so a line never splits
-// around another writer's.
+// One write keeps a line together against other writers.
 static char line[256];
 static u64 llen;
 
@@ -169,6 +150,54 @@ static void check(const char *what, int ok, const char *detail, i64 v)
     flush();
 }
 
+#define AT_SYSINFO_EHDR 33
+#define VDSO_GETRANDOM "__vdso_getrandom"
+
+// The vDSO the kernel names in AT_SYSINFO_EHDR: the address of `want` from its dynamic section (DT_HASH, DT_STRTAB, DT_SYMTAB), or 0.
+static u64 vdso_symbol(u64 base, const char *want)
+{
+    if (*(u32 *)base != 0x464c457f) return 0;
+    u64 phoff = *(u64 *)(base + 32), bias = 0, dyn = 0;
+    u16 phentsize = *(u16 *)(base + 54), phnum = *(u16 *)(base + 56);
+    int have_load = 0;
+    for (u16 i = 0; i < phnum; i++) {
+        u64 ph = base + phoff + (u64)i * phentsize;
+        if (*(u32 *)ph == 1 && !have_load) { bias = base - *(u64 *)(ph + 16); have_load = 1; }
+        if (*(u32 *)ph == 2) dyn = bias + *(u64 *)(ph + 16);
+    }
+    u64 hash = 0, strtab = 0, symtab = 0;
+    for (u64 *d = (u64 *)dyn; dyn && d[0] != 0; d += 2) {
+        if (d[0] == 4) hash = bias + d[1];
+        if (d[0] == 5) strtab = bias + d[1];
+        if (d[0] == 6) symtab = bias + d[1];
+    }
+    if (!hash || !strtab || !symtab) return 0;
+    for (u32 i = 0, n = ((u32 *)hash)[1]; i < n; i++) {
+        u64 sym = symtab + (u64)i * 24;
+        const char *name = (const char *)(strtab + *(u32 *)sym);
+        u64 k = 0;
+        while (want[k] && name[k] == want[k]) k++;
+        if (!want[k] && !name[k] && *(u64 *)(sym + 8)) return bias + *(u64 *)(sym + 8);
+    }
+    return 0;
+}
+
+// What a C library does with the vDSO's `getrandom`: look it up by its ISA's name, call it, and take the syscall where it
+// answers -ENOSYS. This vDSO has no state to seed from (it never traps), so it must say so and write nothing.
+static void check_vdso(u64 sysinfo)
+{
+    typedef i64 (*getrandom_fn)(void *, u64, u32, void *, u64);
+    u64 at = sysinfo ? vdso_symbol(sysinfo, VDSO_GETRANDOM) : 0;
+    u8 buf[32] = {0}, zero[32] = {0};
+    i64 none = -1, flags = -1;
+    if (at) {
+        none = ((getrandom_fn)at)(buf, sizeof buf, 0, 0, 0);
+        flags = ((getrandom_fn)at)(buf, sizeof buf, 8, 0, 0);
+    }
+    check("vdso getrandom", at != 0 && none == -38 /* ENOSYS */ && flags == -22 /* EINVAL */ && mem_eq(buf, zero, 32),
+          "symbol/fallback/flags", at ? none : 0);
+}
+
 struct timespec { i64 sec, nsec; };
 
 static i64 mono_ns(void)
@@ -191,35 +220,42 @@ struct xstat {
 };
 _Static_assert(sizeof(struct xstat) == 144, "struct stat on x86_64");
 
-// ── The stages ─────────────────────────────────────────────────────────────
 
 #define AT_NULL   0
 #define AT_PAGESZ 6
 #define AT_RANDOM 25
 
-// The initial stack: argc, argv, envp, the auxiliary vector.
+// The Linux initial stack holds argc, argv and envp, followed by the auxiliary vector.
 static void stage_stack(i64 *sp)
 {
     i64 argc = sp[0];
     u64 *p = (u64 *)(sp + 1 + argc + 1);
     while (*p) p++;
     p++;
-    u64 pagesz = 0, random = 0;
+    u64 pagesz = 0, random = 0, sysinfo = 0;
     for (; p[0] != AT_NULL; p += 2) {
         if (p[0] == AT_PAGESZ) pagesz = p[1];
         if (p[0] == AT_RANDOM) random = p[1];
+        if (p[0] == AT_SYSINFO_EHDR) sysinfo = p[1];
     }
-    check("auxv", pagesz == 4096 && random != 0, "pagesz", (i64)pagesz);
+    int rnd = 0;
+    for (int i = 0; random && i < 16; i++) rnd |= ((u8 *)random)[i];
+    check("auxv", pagesz == 4096 && rnd != 0, "pagesz", (i64)pagesz);
+    u8 first[32] = {0}, second[32] = {0};
+    i64 random_n1 = xsc3(XNR_getrandom, first, sizeof first, GRND_INSECURE);
+    i64 random_n2 = xsc3(XNR_getrandom, second, sizeof second, GRND_INSECURE);
+    check("getrandom", random_n1 == 32 && random_n2 == 32 && !mem_eq(first, second, 32)
+          && xsc3(XNR_getrandom, 0, 1, GRND_INSECURE) == -14 /* EFAULT */
+          && xsc3(XNR_getrandom, 0, 0, 8) == -22 /* EINVAL */, "count", random_n1);
+    check_vdso(sysinfo);
     check("stack aligned", ((u64)sp & 15) == 0, "sp", (i64)sp);
 }
 
-// A fork: the child holds its row's authority only and shares the parent's
-// open file offset; the parent reaps it with the Linux wait status.
+// Fork limits child authority to its row and preserves shared file offsets.
+// Reap the child using the Linux wait-status encoding.
 static void stage_fork(void)
 {
-    // An inherited descriptor shares its open file description (one offset):
-    // the child writes "a", the parent then writes "b", the file reads "ab".
-    // In the row's scratch, as on the other ISAs.
+    // The child writes "a" before the parent writes "b". Reading "ab" proves the inherited open file offset is shared.
     i64 sf = xsc4(XNR_open, (i64)"/tmp/LXHELLO/LXFORK", O_WRONLY | O_CREAT | O_TRUNC, 0644, 0);
     i64 pid = sf >= 0 ? xsc0(XNR_fork) : -1;
     if (pid == 0) {
@@ -236,10 +272,8 @@ static void stage_fork(void)
     put("lx: inherited file reads ["); put(big); put("]"); flush();
     check("fork shares the file offset", sf >= 0 && pid > 0 && wb == 1 && rn == 2 && mem_eq(big, "ab", 2), "bytes", rn);
 
-    // Fork, second: under the ring-3 runtime the first fork of a row seeds
-    // its child through the row's minters and records the row's template
-    // (`foreign_fork`); this child is seeded from that template, so its authority
-    // check is the template's.
+    // The first fork records the template after seeding the row's grants.
+    // The second fork tests that the cached template still gives the child only its row's authority.
     i64 ppid = xsc0(XNR_getpid);
     pid = xsc0(XNR_fork);
     if (pid == 0) {
@@ -259,7 +293,7 @@ static void stage_fork(void)
     check("fork child holds only its row", cst >= 40 && ((cst - 40) & 2) == 0, "child status", cst);
 }
 
-// `lxhello rt`: the calls the ring-3 runtime answers over the native ABI.
+// Keep the lx: markers and final failure count expected by the hosted-runtime gate.
 static void stage_rt(i64 *sp)
 {
     stage_stack(sp);
@@ -289,8 +323,7 @@ static void stage_rt(i64 *sp)
     if (got == want) { ((volatile u8 *)cur)[0] = 1; ((volatile u8 *)cur)[8191] = 2; }
     check("rt: brk", cur != 0 && got == want, "got", (i64)got);
 
-    // mmap(0, 16 KiB, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0):
-    // the flags are the fourth argument, in r10.
+    // The fourth syscall argument, the mmap flags, is in r10.
     u64 m = (u64)xsc6(XNR_mmap, 0, 16384, 3, 0x22, -1, 0);
     int mok = (i64)m > 0;
     if (mok) { ((volatile u8 *)m)[0] = 7; ((volatile u8 *)m)[16383] = 9; mok = ((volatile u8 *)m)[16383] == 9; }
@@ -302,7 +335,7 @@ static void stage_rt(i64 *sp)
     i64 r2 = xsc3(XNR_ioctl, 1, 0x5401, tio);
     check("rt: ioctl tty", r == 0 && ws[0] > 0 && ws[1] > 0 && r2 == 0 && (tio[3] & 2), "rc", r);
 
-    // The x86-64 kernel `struct sigaction`: handler, flags, restorer, mask.
+    // The x86-64 kernel sigaction fields are handler, flags, restorer and mask, in that order.
     u64 act[4] = { 1, 0x04000000 /* SA_RESTORER */, 0x1234, 0x8 }, old[4] = { 0 };
     r = xsc4(XNR_rt_sigaction, 2, act, 0, 8);
     r2 = xsc4(XNR_rt_sigaction, 2, 0, old, 8);
@@ -312,7 +345,7 @@ static void stage_rt(i64 *sp)
     check("rt: signal state", r == 0 && r2 == 0 && old[0] == 1 && old[2] == 0x1234 && old[3] == 0x8 && r3 == 0 && r4 == 0 && oldset == set,
           "rc", r);
 
-    // pipe(2), dup2(2) onto 9, and dup2 onto itself (an open fd answers itself).
+    // An open descriptor duplicated onto itself must return the same descriptor.
     int fds[2] = { -1, -1 };
     r = xsc1(XNR_pipe, fds);
     i64 w = -1, n = -1;
@@ -331,7 +364,6 @@ static void stage_rt(i64 *sp)
     check("rt: close twice", xsc1(XNR_close, 9) == -EBADF, "rc", xsc1(XNR_close, 9));
     check("rt: dup2 onto itself, not open", xsc2(XNR_dup2, 9, 9) == -EBADF, "rc", xsc2(XNR_dup2, 9, 9));
 
-    // A file: this binary itself, by size and magic (no seek is offered).
     i64 fd = xsc3(XNR_open, (i64)"/fat/LXHELLO.ELF", O_RDONLY, 0);
     struct xstat st;
     i64 size = -1;
@@ -388,15 +420,11 @@ static void stage_rt(i64 *sp)
     check("rt: create outside caps refused", r == -EACCES, "rc", r);
     if (r >= 0) xsc1(XNR_close, r);
 
-    // What the runtime does not answer: -ENOSYS, under the x86-64 numbers
-    // (seek is 8 here; 62 would be kill).
+    // The hosted runtime must return -ENOSYS for unimplemented and unknown syscalls. x86-64 lseek is syscall 8.
     check("rt: unanswered call", xsc3(XNR_lseek, 3, 0, 0) == -ENOSYS && xsc0(1000) == -ENOSYS, "rc", xsc0(1000));
 
-    // The thread pointer, as musl's start sets it: ARCH_SET_FS (0x1002)
-    // resumes this program on a thread started with the new FS base (ring 3
-    // cannot write it), so the block is read back through %fs, and
-    // ARCH_GET_FS (0x1003) answers the base. The fork stage below runs on
-    // it: the child keeps the base.
+    // ARCH_SET_FS resumes on a thread with the new base because ring 3 cannot write it directly.
+    // Read it through %fs and ARCH_GET_FS. Fork must preserve it.
     static u64 tls_block[2] = { 0, 0x6c78746c73ULL };
     tls_block[0] = (u64)tls_block; // the TCB's self-pointer, as musl's
     u64 base = 0, at_fs = 0;
@@ -413,9 +441,8 @@ static void stage_rt(i64 *sp)
     xsc1(XNR_exit_group, failures ? 1 : 0);
 }
 
-// `lxhello spawn`: what the spawn request handed this process (the working
-// directory, what descriptor 0 is, and what comes in on it until end of file).
 // The runner pipes or redirects descriptor 0 and redirects descriptor 1.
+// Check the supplied working directory, stdin descriptor kind, and redirected bytes.
 static void stage_spawn(void)
 {
     i64 r = xsc2(XNR_getcwd, big, sizeof big);

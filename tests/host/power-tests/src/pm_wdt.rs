@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The BCM2835 PM block (crates/drivers/power/src/bcm2835_pm.rs, pulled in by
-//! path, so the code under test is the code the kernel links) against a fake
-//! block that behaves as the datasheet and QEMU's `bcm2835_powermgt` say: a
-//! write without the password is dropped, `WDOG` counts down at 65 536 Hz,
-//! and with `RSTC.WRCFG` = full reset the SoC resets when it reaches 0, into
-//! the boot partition `RSTS` names.
+//! The fake ignores writes without the password and counts WDOG down at 65 536 Hz.
+//! With full-reset WRCFG, reaching zero resets into the partition encoded in RSTS.
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The watchdog mock supplies its registers without probing the MMIO window")]
 #[path = "../../../../crates/drivers/power/src/bcm2835_pm.rs"]
 mod bcm2835_pm;
 
@@ -36,7 +32,6 @@ impl Block {
         p
     }
 
-    /// Let `ticks` watchdog ticks pass.
     fn advance(&self, ticks: u32) {
         if self.rstc.get() & 0x30 != RSTC_WRCFG_FULL_RESET {
             return;
@@ -46,7 +41,7 @@ impl Block {
             self.wdog.set(0);
             self.resets.set(self.resets.get() + 1);
             self.partition.set(Some(Self::decode_partition(self.rsts.get())));
-            // The reset clears WRCFG.
+            // Full reset clears WRCFG in the hardware model.
             self.rstc.set(self.rstc.get() & RSTC_WRCFG_CLR);
         } else {
             self.wdog.set(left - ticks);
@@ -105,7 +100,7 @@ fn a_timeout_becomes_ticks_within_what_the_counter_holds() {
 #[test]
 fn a_reboot_resets_into_partition_zero_soon() {
     let b = Block::default();
-    // A bit outside the partition field (bit 9) stays as it was.
+    // Seed bit 9 to catch writes that clear status outside the boot partition field.
     b.rsts.set(0x200 | partition_bits(PARTITION_HALT));
     restart(&b, 0);
     assert_eq!(b.dropped.get(), 0, "every write carries the password");

@@ -1,38 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Host tests for the power policy.
-//!
-//! * `table` — the built-in profile per preset, pinned, and the boot values
-//!   the performance preset restores (checked against the kernel's own).
-//! * `decisions` — the policy server's decision table
-//!   (`userspace/services/power/src/policy.rs`, pulled in by path so the code
-//!   under test is the code `POWER.ELF` is built from), run against a kernel
-//!   whose limits are the real ones (`azos_energy::policy`).
-//! * `wire` — the `PowerPolicy` interface through the generated client stub
-//!   and the dispatcher, and the verdict encoding.
-//!
 //! The server never sees the kernel's floors except by being refused, which is
 //! the point: the tests make the kernel refuse and check what the server does
 //! about it.
 
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/power/src/policy.rs"]
 pub mod policy;
 
 #[cfg(test)]
 mod runtime_pm;
 
-// The battery model, the degrade rows, the level shares and the budget,
-// against the kernel's real limits.
 #[cfg(test)]
 mod power_ring3;
 
-// System suspend: sequence, gates, boot offset, records.
 #[cfg(test)]
 mod suspend;
 
-// The Raspberry Pi PM block: watchdog, reboot and power-off sequences against
-// a fake block.
 #[cfg(test)]
 mod pm_wdt;
 
@@ -351,7 +335,6 @@ mod decisions {
         assert!(o.fallbacks >= 1 && o.fallbacks <= 5);
     }
 
-    /// The table, row by row.
     #[test]
     fn the_fallback_table() {
         let info = Some(DomainInfo { n_opps: 4, cur: 255, min: 0, max: 255, safety: 3, n_idle: 3 });

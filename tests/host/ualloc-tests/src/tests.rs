@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use crate::model::*;
-use azos_ualloc::engine::{Config, Fault, Heap, HDR, SLOT};
+use azos_ualloc::engine::{Config, Fault, Heap, SeedStatus, HDR, SLOT};
 use std::collections::BTreeMap;
 
 fn fill(p: *mut u8, n: usize, v: u8) {
@@ -407,10 +407,45 @@ fn without_entropy_placement_is_deterministic_and_says_so() {
     let p = h.alloc(48, 8);
     free(&mut h, p);
     assert!(is(fault_of(|| free(&mut h, p)), Fault::DoubleFree));
-    // Plain config: nothing to say.
+    // The header key matters even with placement randomization disabled.
     let mut h = heap(plain(), None);
     h.alloc(8, 8);
-    assert!(h.sys().notes.is_empty());
+    assert_eq!(h.sys().notes, ["[ualloc] no kernel entropy: header key predictable"]);
+}
+
+#[test]
+fn weak_seed_policy() {
+    let mut h = heap(Config { seed_required: true, ..hardened() }, Some(5));
+    h.sys().seed_status = SeedStatus::Weak;
+    assert!(is(fault_of(|| h.alloc(48, 8)), Fault::SeedMissing));
+    assert!(h.sys().mapped.is_empty());
+
+    let mut h = heap(hardened(), Some(5));
+    h.sys().seed_status = SeedStatus::Weak;
+    let order: Vec<_> = (0..16).map(|_| h.alloc(48, 8) as usize).collect();
+    let offsets = |order: &[usize]| {
+        let base = order.iter().min().unwrap();
+        order.iter().map(|addr| addr - base).collect::<Vec<_>>()
+    };
+    assert_eq!(offsets(&order), offsets(&fresh_order(hardened(), Some(5))));
+    assert_ne!(offsets(&order), offsets(&fresh_order(hardened(), Some(6))));
+    assert!(!h.stats().seeded);
+    assert_eq!(h.sys().notes.len(), 1);
+    assert!(h.sys().notes[0].contains("weak process seed"));
+}
+
+#[test]
+fn busy_seed_retries() {
+    for seed_required in [false, true] {
+        let mut h = heap(Config { seed_required, ..hardened() }, Some(5));
+        h.sys().seed_status = SeedStatus::Busy;
+        assert!(h.alloc(48, 8).is_null());
+        assert!(h.sys().mapped.is_empty());
+        assert!(h.sys().notes.is_empty());
+        h.sys().seed_status = SeedStatus::Strong;
+        assert!(!h.alloc(48, 8).is_null());
+        assert!(h.stats().seeded);
+    }
 }
 
 #[test]
@@ -427,8 +462,7 @@ fn large_allocations_sit_between_guard_pages() {
     let mut h = heap(plain(), Some(1));
     for size in [2100usize, 3000, 4080, 4081, 5000, 8176, 8192, 100_000] {
         let p = h.alloc(size, 8) as usize;
-        let &(base, len, guards) = h.sys().mapped.last().unwrap();
-        assert!(guards);
+        let &(base, len) = h.sys().mapped.last().unwrap();
         assert!(h.sys().guard_pages.contains(&(base - PAGE)) && h.sys().guard_pages.contains(&(base + len)));
         assert!(p - 16 >= base && p + size <= base + len);
         // Deterministic: the payload ends within 16 bytes of the guard, so an
@@ -443,7 +477,7 @@ fn large_placement_is_random_inside_the_pages() {
     for seed in 1..=8 {
         let mut h = heap(hardened(), Some(seed));
         let p = h.alloc(5000, 64) as usize;
-        let &(base, len, _) = h.sys().mapped.last().unwrap();
+        let &(base, len) = h.sys().mapped.last().unwrap();
         assert_eq!(p % 64, 0);
         assert!(p - 16 >= base && p + 5000 <= base + len);
         offs.insert(p - base);
@@ -452,20 +486,11 @@ fn large_placement_is_random_inside_the_pages() {
 }
 
 #[test]
-fn guards_off_maps_without_guard_pages() {
-    let mut h = heap(Config { guard: false, ..plain() }, Some(1));
-    h.alloc(5000, 8);
-    h.alloc(8, 8);
-    assert!(h.sys().guard_pages.is_empty());
-    assert!(h.sys().mapped.iter().all(|m| !m.2));
-}
-
-#[test]
 fn blocks_have_guards_and_the_class_table_is_checked() {
     let mut h = heap(plain(), Some(1));
     let p = h.alloc(8, 8);
-    let &(base, len, guards) = h.sys().mapped.last().unwrap();
-    assert!(guards && len == 16 * 1024 && p as usize >= base && (p as usize) < base + len);
+    let &(base, len) = h.sys().mapped.last().unwrap();
+    assert!(h.sys().guard_pages.contains(&(base - PAGE)) && len == 16 * 1024 && p as usize >= base && (p as usize) < base + len);
     assert!(h.sys().guard_pages.contains(&(base + len)));
 }
 
@@ -565,8 +590,8 @@ fn random_workload_hardened() {
 }
 
 #[test]
-fn random_workload_quarantine_without_poison_or_guards() {
-    workload(Config { quarantine_bytes: 16 * 1024, poison: false, guard: false, ..hardened() }, 3);
+fn random_workload_quarantine_no_poison() {
+    workload(Config { quarantine_bytes: 16 * 1024, poison: false, ..hardened() }, 3);
 }
 
 #[test]

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A port is `(root port, route)`, independent of slot. Each failure backs off ([`BACKOFF_US`], doubled). The [`BUDGET`]th in a row ignores the port for [`BAN_US`].
-//! Coming up clears failures. A class-driver give-up ([`PortBudget::strike`]) survives replug: the [`STRIKES`]th within [`STRIKE_MEMORY_US`] bans the same way.
+//! A device that comes up clears its failures. A class-driver give-up ([`PortBudget::strike`]) survives replug: the [`STRIKES`]th within [`STRIKE_MEMORY_US`] bans the same way.
 
 pub const BUDGET: u8 = 3;
-/// The wait after the first failure; each further failure doubles it.
+/// Delay after the first failure. Each further failure doubles it.
 pub const BACKOFF_US: u64 = 1_000_000;
 /// How long a port that used its budget or its strikes is ignored (`USB_FAULT_BAN_S`).
 pub const BAN_US: u64 = if cfg!(feature = "canary-limits-fixed") { 30_000_000 } else { azos_limits::USB_FAULT_BAN_S as u64 * 1_000_000 };
@@ -33,7 +33,7 @@ pub enum Failed {
 
 pub struct PortBudget {
     entries: [Entry; ENTRIES],
-    /// Round-robin cursor of the canary victim choice.
+    /// Round-robin index for the canary victim choice.
     next: usize,
     /// Whether strikes count (Kconfig `USB_FAULT_BAN`).
     pub fault_ban: bool,
@@ -90,7 +90,7 @@ impl PortBudget {
         }
     }
 
-    /// Victim when the table is full: soonest delay, so a ban is not forgotten. (Canary: round robin.)
+    /// Table full: evict the soonest delay so a ban is not forgotten. The canary build walks round robin.
     fn victim(&mut self) -> usize {
         if cfg!(feature = "canary-budget-round-robin") {
             let i = self.next;
@@ -100,7 +100,7 @@ impl PortBudget {
         (0..ENTRIES).min_by_key(|&i| self.entries[i].until_us).unwrap_or(0)
     }
 
-    /// Drop failure records of ports below the hub at `root_port` / `hub_route`, `tier` hubs down.
+    /// Forget failures on ports below the hub at `root_port` / `hub_route`, `tier` hubs down.
     pub fn clear_below(&mut self, root_port: u8, hub_route: u32, tier: u8) {
         if cfg!(feature = "canary-budget-keeps-children") {
             return;

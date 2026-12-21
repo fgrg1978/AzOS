@@ -5,31 +5,22 @@
 
 extern crate alloc;
 
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/sshd/src/wire.rs"]
 pub mod wire;
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/sshd/src/packet.rs"]
 pub mod packet;
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/sshd/src/kex.rs"]
 pub mod kex;
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/sshd/src/auth.rs"]
 pub mod auth;
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/sshd/src/policy.rs"]
 pub mod policy;
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/sshd/src/server.rs"]
 pub mod server;
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/sshd/src/session.rs"]
 pub mod session;
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/termd/src/disc.rs"]
 pub mod disc;
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/termd/src/edit.rs"]
 pub mod edit;
 

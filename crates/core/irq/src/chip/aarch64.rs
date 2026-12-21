@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! aarch64: the GIC (v3, v2 or the BCM2836 pair, as the device tree chose;
-//! `azos_arch::irq::gic` dispatches). A ring-3 line is an SPI.
+//! aarch64 GIC (v3, v2, or the BCM2836 pair, as the device tree chose). A ring-3 line is an SPI.
 
 use azos_arch::irq::gic;
 
@@ -48,8 +47,7 @@ impl crate::IrqChip for Gic {
         gic::user_spi_owned(line)
     }
 
-    /// The PE `cpu` names; a CPU that has not come up falls back to the PE
-    /// that binds.
+    /// The PE `cpu` names, or the binding PE if that CPU has not come up.
     #[inline]
     fn route_user(&self, line: u32, cpu: u32) -> Option<u32> {
         let mpidr = azos_arch::cpu::cpu_mpidr(cpu as usize).unwrap_or_else(|| azos_arch::cpu::read_mpidr().raw);

@@ -5,7 +5,7 @@
 #[path = "../../../../crates/core/time/src/nohz.rs"]
 mod subject;
 #[path = "../../../../crates/core/time/src/timer_arm.rs"]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The host checks timer arithmetic without programming the Arm timer")]
 mod timer_arm;
 
 use subject::*;
@@ -15,6 +15,8 @@ use timer_arm::{next_event, Cap, NOT_ARMED};
 const FREQ: u64 = 10_000_000;
 const PERIOD: u64 = FREQ / 100;
 const RESIDUAL: u64 = FREQ;
+const POLL: u64 = FREQ / 10;
+const CEILING: u64 = 60 * FREQ;
 const IDLE_PRIO: u32 = 31;
 const RT_THRESHOLD: u32 = 12;
 
@@ -81,11 +83,40 @@ impl Hart {
         if !self.stopped && !to_idle {
             return;
         }
-        let cap = if to_idle { Cap::IdleCeiling } else { Cap::Busy };
-        self.programmed = next_event(now, nearest, cap, PERIOD, 0, 60 * FREQ);
+        self.programmed = if to_idle {
+            idle_arm(now, nearest, None, false)
+        } else {
+            next_event(now, nearest, Cap::Busy, PERIOD, 0, CEILING)
+        };
         self.stopped = false;
         self.seen = Seen::default();
     }
+}
+
+/// The idle re-arm of `set_next_tick_tickless`.
+fn idle_arm(now: u64, nearest: Option<u64>, keepalive: Option<u64>, poll_wanted: bool) -> u64 {
+    let bound = idle_bound(keepalive, poll_wanted, POLL);
+    let cap = if bound.is_some() { Cap::IdleKeepalive } else { Cap::IdleCeiling };
+    next_event(now, nearest, cap, PERIOD, bound.unwrap_or(u64::MAX), CEILING)
+}
+
+#[test]
+fn an_idle_hart_sleeps_to_the_ceiling_unless_a_keepalive_or_a_poll_needs_a_wake() {
+    let now = 5 * PERIOD;
+    let keepalive = FREQ / 8;
+    assert_eq!(idle_bound(None, false, POLL), None);
+    assert_eq!(idle_arm(now, None, None, false), now + CEILING);
+    assert_eq!(idle_arm(now, Some(now + 7), None, false), now + 7, "a sleeper before the ceiling");
+
+    assert_eq!(idle_bound(Some(keepalive), false, 1), Some(keepalive), "poll ticks count only when wanted");
+    assert_eq!(idle_arm(now, None, Some(keepalive), false), now + keepalive);
+    assert_eq!(idle_bound(None, true, POLL), Some(POLL));
+    assert_eq!(idle_arm(now, None, None, true), now + POLL);
+
+    assert_eq!(idle_bound(Some(keepalive), true, POLL), Some(POLL), "both: the smaller");
+    assert_eq!(idle_bound(Some(POLL / 2), true, POLL), Some(POLL / 2));
+    assert_eq!(idle_bound(Some(5 * RESIDUAL), false, POLL), Some(5 * RESIDUAL), "no residual cap when idle");
+    assert_eq!(idle_arm(now, Some(now + 7), Some(keepalive), true), now + 7);
 }
 
 #[test]
@@ -264,7 +295,7 @@ fn work_only_the_tick_observes_caps_the_stop_at_the_poll_bound() {
 }
 
 #[test]
-fn the_cpu_mask_and_the_ready_bitmap_tests() {
+fn cpu_mask_and_rt_readiness() {
     assert!(in_mask(0b100, 2));
     assert!(!in_mask(0b100, 1));
     assert!(!in_mask(0, 0));

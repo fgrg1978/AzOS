@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-"""Lint: every aarch64 QEMU line of the gate goes through tools/gate/qemu_a64.py.
+"""Lint: every aarch64 and x86_64 QEMU line of the gate goes through its launcher.
 
 The accelerator of an arm row is chosen in one place (HVF where the host has it,
 TCG where the row needs it: tools/gate/qemu_a64.py). A row that names
@@ -15,8 +15,13 @@ how 111 of 112 rows ran. So:
     TAGGED lists the functions, and each must start QEMU through the helper with
     that tag on every line;
   * the helper's decision is what the table in TABLE says, so a row that gives
-    `-icount`, a `virtualization=on` machine, a raspi machine, a CPU model other
-    than `max`, or a counter frequency cannot be put on HVF.
+    `-icount`, a `virtualization=on` or `mte=on` machine, a raspi machine, a CPU
+    model other than `max`, or a counter frequency cannot be put on HVF.
+
+The x86_64 twin is tools/gate/qemu_x86.py (KVM where the host has it, TCG where the
+row needs it). The rows of other areas that still name `qemu-system-x86_64` are listed
+in X86_BARE with their count: a new bare line fails, and so does a count that fell
+(move the line to the helper, then lower the number).
 
   qemu_accel_lint.py              check the tree (exit 1 on a finding)
   qemu_accel_lint.py --self-test  canaries: a planted bare line, an untagged
@@ -35,7 +40,19 @@ import azos_tools  # noqa: E402
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."))
 HELPER = "tools/gate/qemu_a64.py"
-NAMES_QEMU = {HELPER, "tools/gate/qemu_tap.py", "tools/lint/qemu_accel_lint.py"}
+HELPER_X86 = "tools/gate/qemu_x86.py"
+NAMES_QEMU = {HELPER, HELPER_X86, "tools/gate/qemu_accel.py", "tools/gate/qemu_tap.py", "tools/lint/qemu_accel_lint.py"}
+# The only gate scripts whose x86_64 starts may go to KVM: every other line through the helper carries
+# `--tcg`, because the rows assert CPU features (SVM, CPUID bits) the host's CPU may not have.
+X86_KVM_OK = {"tools/gate/kaslr_boot_row.sh"}
+X86_BARE = {
+    "tools/gate/netboot/row.sh": 1,  # `qemu-system-x86_64 -L help`, a query
+    "tools/gate/rows/arch-aarch64.sh": 1,
+    "tools/gate/rows/arch-hal.sh": 2,
+    "tools/gate/rows/arch-x86_64.sh": 3,
+    "tools/gate/rows/fs.sh": 1,
+    "tools/gate/rows/ipc.sh": 1,
+}
 
 # Functions of tools/gate/ci_check.sh whose arm QEMU lines need TCG for the CPU
 # features they test: the ktests (PAC, BTI, MTE, POE, GCS), the 64 KiB granule
@@ -47,11 +64,25 @@ TABLE = [
     ("-M virt,gic-version=3 -cpu max,pauth=on -smp 2", "hvf"),
     ("-M virt,gic-version=3,iommu=smmuv3 -cpu max,pauth=on", "hvf"),
     ("-M virt,virtualization=on,gic-version=3 -cpu max,pauth=on", "tcg"),
+    ("-M virt,gic-version=3,mte=on -cpu max,pauth=on -smp 2", "tcg"),
+    ("-M virt,mte=true -machine virt,gic-version=3 -cpu max", "tcg"),
+    ("-M virt,mte=on -machine mte=off -cpu max", "hvf"),
     ("-M virt,gic-version=3 -cpu max,pauth=on -icount shift=0,sleep=off", "tcg"),
     ("-M virt,gic-version=3 -cpu cortex-a76", "tcg"),
     ("-M virt,gic-version=3 -cpu max,pauth=on,cntfrq=19200000", "tcg"),
     ("-M raspi3b -kernel k", "tcg"),
     ("--tcg -M virt,gic-version=3 -cpu max,pauth=on", "tcg"),
+]
+
+# The same for tools/gate/qemu_x86.py on a host with KVM.
+TABLE_X86 = [
+    ("-M microvm -cpu max -m 256M -smp 2", "kvm"),
+    ("-M q35 -cpu max", "kvm"),
+    ("-M microvm -cpu host", "kvm"),
+    ("-M microvm -cpu qemu64", "tcg"),
+    ("-M q35 -cpu max,svm=on", "tcg"),
+    ("-M microvm -cpu max -icount shift=0,sleep=off", "tcg"),
+    ("--tcg -M microvm -cpu max", "tcg"),
 ]
 
 
@@ -71,6 +102,35 @@ def bare_names(files):
         for n, line in text:
             if "qemu-system-aarch64" in line:
                 out.append(f"{rel}:{n}: {line.strip()[:100]}")
+    return out
+
+
+def x86_bare(files, allowed):
+    """Files whose count of bare qemu-system-x86_64 lines is not the one in `allowed`.
+
+    A console message that quotes QEMU's own `qemu-system-x86_64: warning` is no start.
+    """
+    out = []
+    for rel, text in files:
+        if rel in NAMES_QEMU:
+            continue
+        hits = [n for n, line in text if re.search(r"qemu-system-x86_64(?![:\w])", line)]
+        if len(hits) != allowed.get(rel, 0):
+            out.append(f"{rel}: {len(hits)} line(s) name qemu-system-x86_64, X86_BARE allows {allowed.get(rel, 0)}"
+                       f" (start QEMU through {HELPER_X86}; lines {hits[:4]})")
+    return out
+
+
+def x86_untagged(files):
+    """Starts through the x86_64 helper outside X86_KVM_OK that lack `--tcg`."""
+    out = []
+    for rel, text in files:
+        if rel in NAMES_QEMU or rel in X86_KVM_OK:
+            continue
+        for n, line in text:
+            if re.search(r'\$QEMU_X86"|(?<!\w)qemu_x86\.py', line) and "QEMU_X86=" not in line \
+                    and not re.search(r"--(tcg|probe|classify)\b", line):
+                out.append(f"{rel}:{n}: {line.strip()[:90]} lacks --tcg (X86_KVM_OK lists the scripts that may use KVM)")
     return out
 
 
@@ -103,11 +163,12 @@ def untagged(text):
     return out
 
 
-def table_errors(accel_hvf="1"):
-    env = dict(os.environ, AZOS_HVF_OK=accel_hvf, ACCEL="auto")
+def table_errors(accel_hvf="1", helper=HELPER, table=None, var="AZOS_HVF_OK"):
+    env = dict(os.environ, ACCEL="auto")
+    env[var] = accel_hvf
     bad = []
-    for args, want in TABLE:
-        got = subprocess.run([sys.executable, os.path.join(ROOT, HELPER), "--classify", *args.split()],
+    for args, want in (TABLE if table is None else table):
+        got = subprocess.run([sys.executable, os.path.join(ROOT, helper), "--classify", *args.split()],
                              capture_output=True, text=True, env=env).stdout.split()[:1]
         if got != [want]:
             bad.append(f"{args!r}: {got} (wanted {want})")
@@ -116,8 +177,8 @@ def table_errors(accel_hvf="1"):
 
 def load():
     paths = []
-    for pat in ("tools/gate/*.sh", "tools/gate/*.py"):
-        paths += [os.path.relpath(p, ROOT) for p in sorted(glob.glob(os.path.join(ROOT, pat)))]
+    for pat in ("tools/gate/**/*.sh", "tools/gate/**/*.py"):
+        paths += [os.path.relpath(p, ROOT) for p in sorted(glob.glob(os.path.join(ROOT, pat), recursive=True))]
     paths += [p for p in azos_tools.gate_sources() if p not in paths]
     return [(rel, list(code_lines(os.path.join(ROOT, rel)))) for rel in paths]
 
@@ -126,7 +187,8 @@ def check():
     files = load()
     by_path = dict(files)
     text = [l for rel in azos_tools.gate_sources() for l in by_path[rel]]
-    out = bare_names(files) + untagged(text) + table_errors()
+    out = bare_names(files) + x86_bare(files, X86_BARE) + x86_untagged(files) + untagged(text) + table_errors()
+    out += table_errors("1", HELPER_X86, TABLE_X86, "AZOS_KVM_OK")
     if "$QEMU_A64" not in " ".join(l for _, l in text):
         out.append("ci_check.sh never names $QEMU_A64")
     return out
@@ -153,6 +215,26 @@ def self_test():
         TABLE[:] = saved
     if table_errors("0") == []:
         bad.append("with no HVF on the host the table still holds: the probe is not read")
+    if not x86_bare([("planted.sh", [(1, "    qemu-system-x86_64 -M microvm -kernel k &")])], {}):
+        bad.append("a bare qemu-system-x86_64 line was not found")
+    if x86_bare([("planted.sh", [(1, '    "$QEMU_X86" -M microvm -kernel k &')])], {}):
+        bad.append("an x86 line through the helper was flagged")
+    planted = [("planted.sh", [(1, '    "$QEMU_X86" -M microvm -cpu max -kernel k &')])]
+    if len(x86_untagged(planted)) != 1 or x86_untagged([("tools/gate/kaslr_boot_row.sh", planted[0][1])]):
+        bad.append("an untagged x86 start was not the one finding, or the KVM-ok script was flagged")
+    if x86_untagged([("planted.sh", [(1, '    "$QEMU_X86" --tcg -M microvm -kernel k &'), (2, 'python3 "$QEMU_X86" --probe')])]):
+        bad.append("a tagged x86 start was flagged")
+    nested = [("tools/gate/netboot/row.sh", [(1, "    run_qemu qemu-system-x86_64 stop -M q35")])]
+    if not x86_bare(nested, {}):
+        bad.append("a bare x86 start in a nested gate script was not found")
+    if not any(p == "tools/gate/netboot/row.sh" for p, _ in load()):
+        bad.append("the nested gate scripts are not read")
+    if not x86_bare([("planted.sh", [])], {"planted.sh": 1}):
+        bad.append("an X86_BARE count that fell was not found")
+    if table_errors("1", HELPER_X86, [(TABLE_X86[0][0], "tcg")], "AZOS_KVM_OK") == []:
+        bad.append("a wrong x86 table entry was not found")
+    if table_errors("0", HELPER_X86, TABLE_X86, "AZOS_KVM_OK") == []:
+        bad.append("with no KVM on the host the x86 table still holds: the probe is not read")
     return bad
 
 

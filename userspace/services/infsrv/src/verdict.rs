@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Per-context latest-verdict cell, lent read-only to its client.
+//! Latest-verdict cell for one context, lent to that client read-only.
 //!
-//! Each context has an object of its own and the service is each cell's only writer, so
-//! holding the lease shows nothing of another context. A reader checks the [`Header`]
-//! (magic, version, cell size and alignment) before it trusts the cell.
+//! Each context has its own object, and the service is the only writer, so a
+//! lease shows nothing of any other context. Check the [`Header`] (magic,
+//! version, cell size, alignment) before trusting the cell.
 
 use crate::config::CONTEXTS;
 use azos_rings::{Log, Writer};
 use core::mem::{align_of, size_of};
 
 pub const MAGIC: u32 = u32::from_le_bytes(*b"IFVL");
-/// Object layout version.
+/// Layout version of the object.
 pub const VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -32,7 +32,7 @@ pub struct Verdict {
 
 type Cell = Log<Verdict, 1>;
 
-/// Header checked by readers.
+/// Readers check this before trusting the cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Header {
@@ -51,12 +51,12 @@ const fn cells_off() -> usize {
     HEADER_BYTES.div_ceil(align_of::<Cell>()) * align_of::<Cell>()
 }
 
-/// Object size for one context.
+/// Size of one context's object.
 pub const fn region_bytes() -> usize {
     cells_off() + size_of::<Cell>()
 }
 
-/// Required object alignment.
+/// Alignment the object requires.
 pub const fn region_align() -> usize {
     align_of::<Cell>()
 }

@@ -1,46 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/*
- * lxbase.ko: the base of the crates/drivers/lx/ layer at stage L1.
- *
- * It is compiled by Linux's own Kbuild against the pinned tree, so every
- * prototype, gfp flag and array shape below comes from the Linux headers of
- * that tree and the configuration the modules are built with; a mismatch is
- * a compile error, not a silent ABI drift. That is why this file is
- * GPL-2.0-only and why it is only ever shipped inside a .ko:
- * no AzOS image links it.
- *
- * It exports exactly the Linux symbols the validated modules import (the
- * RFC 5.1 rule: build the module, take `nm -u`, implement that set) and
- * forwards them to the host ABI below, which the Linux driver server
- * (userspace/services/lxsrv, Apache-2.0 OR GPL-2.0-only, no Linux header)
- * provides. The host ABI is plain scalars and pointers, no Linux type, and
- * is listed in crates/drivers/lx/HOST_ABI, which tools/lint/lx_license_lint.py
- * enforces against every .ko's imports.
- */
+/* Build with pinned Linux Kbuild headers and configuration to catch prototype and layout mismatches.
+ * The .ko uses the scalar/pointer host ABI listed in HOST_ABI. AzOS images do not link this file. */
 #include <linux/crc32.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/vmalloc.h>
 
-/* Host ABI (lxsrv). lxh_alloc returns zeroed memory aligned to `align`
- * (a power of two, at most PAGE_SIZE) or NULL; lxh_free takes what
- * lxh_alloc returned. */
+/* lxh_alloc returns zeroed memory aligned to `align` (a power of two, at most PAGE_SIZE) or NULL; lxh_free takes what lxh_alloc returned. */
 extern void *lxh_alloc(size_t size, size_t align);
 extern void lxh_free(const void *p);
-/* The kernel's vDSO hwcap word (crates/core/abi/src/vdso.rs). Each ISA
- * numbers its own bits from 0: the word means what the running ISA's table
- * says, so each bit below is read only under its own ISA's #ifdef. */
+/* Each ISA numbers its own hwcap bits from 0, so read them only under its own #ifdef. */
 extern u64 lxh_hwcap(void);
 #define LXH_HWCAP_A64_CRC32	(1ULL << 0)
 #define LXH_HWCAP_RV_ZBC	(1ULL << 1)
 
-/*
- * Inline kmalloc() indexes this table with constants from slab.h and passes
- * the entry to __kmalloc_cache_noprof() with the size, which is all the
- * host allocator needs: the entries stay NULL.
- */
+/* Inline kmalloc() indexes this table; the host allocator only needs the size, so entries stay NULL. */
 kmem_buckets kmalloc_caches[NR_KMALLOC_TYPES];
 EXPORT_SYMBOL(kmalloc_caches);
 
@@ -102,22 +78,10 @@ void vfree(const void *p)
 }
 EXPORT_SYMBOL(vfree);
 
-/*
- * IEEE CRC-32, LSB first, no pre/post inversion: the contract of crc32_le()
- * in <linux/crc32.h>. xz_dec checks every decoded byte with it.
- *
- * Two implementations, chosen once by this module's init from the kernel's
- * hwcap word (never from build flags):
- *  - aarch64 with FEAT_CRC32: the CRC32X/B instructions, 64 bytes per
- *    loop step;
- *  - riscv64 with Zbc: carry-less multiply, 8 bytes per three `clmulr`;
- *  - otherwise slice-by-8 (eight 1 KiB tables built by init). The first
- *    version, a bitwise loop, was two thirds of the whole decode.
- * lxbase_crc32_impl says which one runs (0 = tables, 1 = arm64 CRC32,
- * 2 = riscv64 Zbc), and
- * the server prints it.
- */
+/* Linux crc32_le() requires IEEE CRC-32, LSB first, without pre/post inversion.
+ * Initialization selects the implementation from runtime hwcap and checks it against the tables. */
 static u32 crc32_tab[8][256];
+// Implementation reported to the server. 0 = tables, 1 = arm64 CRC32, 2 = riscv64 Zbc.
 int lxbase_crc32_impl;
 EXPORT_SYMBOL(lxbase_crc32_impl);
 
@@ -169,15 +133,8 @@ static u32 crc32_le_arm64(u32 crc, const u8 *b, size_t len)
 #endif
 
 #ifdef CONFIG_RISCV
-/*
- * riscv64 with Zbc: the bit-reflected domain `clmulr` exists for. A 64-bit
- * accumulator is folded forward one word at a time (two `clmulr`), and only
- * the end reduces to 32 bits: (a * z^32) mod P by folding the high half
- * with z^64 mod P and a Barrett step with MU = floor(z^64 / P). Constants
- * are z^64 mod P, z^96 mod P, MU and P, bit-reversed in 64 bits; derived
- * and checked against the table CRC by tools/build/lx_kbuild/zbc_crc_constants.py,
- * and checked again by lxbase_init on the running hart before use.
- */
+/* Zbc reduces the reflected accumulator to 32 bits only after folding all words.
+ * The bit-reversed constants are checked by zbc_crc_constants.py and against the tables on the running hart. */
 static inline u64 clmulr(u64 a, u64 b)
 {
 	u64 r;
@@ -205,15 +162,13 @@ static inline u64 clmulh(u64 a, u64 b)
 	return r;
 }
 
-/* The 128-bit accumulator (h, l) folded forward over the next 16 bytes:
- * h*z^192 + l*z^128 with constants rev64(z^191 mod P), rev64(z^127 mod P),
- * whose full 128-bit carry-less products land already split into the two
- * accumulator words (clmul = the low one, clmulh = the high one). */
+/* Fold (h, l) over 16 bytes using rev64(z^191 mod P) and rev64(z^127 mod P).
+ * clmul and clmulh produce the low and high halves of each carry-less product. */
 #define ZBC_C128	0x9ba54c6f00000000ULL
 #define ZBC_C192	0x65673b4600000000ULL
 
-/* The 64-bit accumulator a (reflected) folded forward over one more word:
- * a*z^64 = a_h*(z^96 mod P) + a_l*(z^64 mod P), two `clmulr`. */
+/* K64R and K96R fold a reflected word. MUR and PR are the bit-reversed Barrett constants.
+ * MU is floor(z^64 / P), where P is the CRC polynomial. */
 #define ZBC_K64R	0xb1e6b09200000000ULL
 #define ZBC_K96R	0x6655004f00000000ULL
 #define ZBC_MUR		0xfb808b2080000000ULL
@@ -278,8 +233,7 @@ static int __init lxbase_init(void)
 			crc32_tab[k][i] = (crc32_tab[k - 1][i] >> 8) ^ crc32_tab[0][crc32_tab[k - 1][i] & 0xff];
 #ifdef CONFIG_ARM64
 	if (lxh_hwcap() & LXH_HWCAP_A64_CRC32) {
-		/* Trust, but check against the tables once (CRC-32 of "123456789"
-		 * is 0xcbf43926 with the usual inversions). */
+		/* Check against the tables (CRC-32 of "123456789" is 0xcbf43926 with the usual inversions). */
 		static const u8 check[9] = "123456789";
 
 		if ((~crc32_le_arm64(~0U, check, 9)) == 0xcbf43926 &&
@@ -293,9 +247,9 @@ static int __init lxbase_init(void)
 		u8 buf[64];
 		int j;
 
-		/* The known answer, and a multi-word buffer against the tables. */
 		for (j = 0; j < 64; j++)
 			buf[j] = (u8)(j * 37 + 11);
+		// Check both the known answer and a multi-word buffer against the table implementation.
 		if ((~crc32_le_zbc(~0U, check, 9)) == 0xcbf43926 &&
 		    crc32_le_zbc(0x12345678, buf + 3, 57) == crc32_le_tables(0x12345678, buf + 3, 57))
 			lxbase_crc32_impl = 2;

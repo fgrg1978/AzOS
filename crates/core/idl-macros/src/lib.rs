@@ -524,7 +524,7 @@ fn generate(args: &Args, tr: &ItemTrait, methods: &[Method]) -> TokenStream {
                 r.expect(Self::#req_words_c, Self::#req_caps_c)?;
                 #( let #pnames = <#ptys as ::azos_idl::Wire>::get(&mut r); )*
                 r.finish()?;
-                #[allow(clippy::let_unit_value)]
+                #[allow(clippy::let_unit_value, reason = "the generated call may return ()")]
                 let out = <S as #tname>::#mname(#recv_call #( , #pnames )*);
                 <#ret as ::azos_idl::Wire>::put(&out, w);
                 ::azos_idl::__private::Ok(())
@@ -612,11 +612,11 @@ fn generate(args: &Args, tr: &ItemTrait, methods: &[Method]) -> TokenStream {
         /// and server dispatcher, as associated items.
         // reason: generated for every interface; a client or a server uses
         // its own subset of it.
-        #[allow(non_snake_case, dead_code, clippy::all)]
+        #[allow(non_snake_case, dead_code, clippy::all, reason = "generated names follow the IDL, not Rust style; a service uses part of the surface")]
         #vis struct #idl_ty;
 
         // reason: as above.
-        #[allow(non_snake_case, dead_code, clippy::all)]
+        #[allow(non_snake_case, dead_code, clippy::all, reason = "generated names follow the IDL, not Rust style; a service uses part of the surface")]
         impl #idl_ty {
             /// The interface id.
             pub const ID: u32 = #id;
@@ -756,13 +756,13 @@ fn generate(args: &Args, tr: &ItemTrait, methods: &[Method]) -> TokenStream {
         /// completed entry left. Words only: an op that carries capability
         /// entries is not queued.
         // reason: generated for every interface; most are never on a ring.
-        #[allow(dead_code)]
+        #[allow(dead_code, reason = "a service uses part of the generated ring wrapper")]
         #vis struct #ring<T: ::azos_idl::RingTransport> {
             transport: T,
         }
 
         // reason: generated for every interface; a caller queues the ops it uses.
-        #[allow(dead_code)]
+        #[allow(dead_code, reason = "a service uses part of the generated ring wrapper")]
         impl<T: ::azos_idl::RingTransport> #ring<T> {
             pub const fn new(transport: T) -> Self {
                 Self { transport }

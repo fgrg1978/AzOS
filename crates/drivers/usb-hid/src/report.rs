@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! HID report descriptor parser (HID 1.11, section 6.2.2).
-//! Keys count only under a Keyboard or Keypad collection, buttons and axes only under a Mouse or Pointer one. Past [`MAX_CONTROLS`] or [`MAX_IDS`] is refused, not truncated.
+//! Keys count only inside a Keyboard or Keypad collection. Buttons and axes count only inside a Mouse or Pointer one. Past [`MAX_CONTROLS`] or [`MAX_IDS`], the whole descriptor is refused.
 
 use azos_input_wire::event::{REL_HWHEEL, REL_WHEEL, REL_X, REL_Y, ABS_X, ABS_Y};
 
@@ -11,7 +11,7 @@ use crate::usage::{
 };
 
 pub const MAX_CONTROLS: usize = 32;
-/// One when the descriptor has no IDs.
+/// A descriptor with no Report ID still takes one slot.
 pub const MAX_IDS: usize = 8;
 /// A range counts as two.
 const MAX_USAGES: usize = 16;
@@ -43,7 +43,7 @@ pub struct Control {
     pub base: u16,
     pub lmin: i32,
     pub lmax: i32,
-    /// The evdev axis code of a Rel or Abs control.
+    /// Evdev axis of a Rel or Abs control.
     pub code: u16,
 }
 
@@ -117,7 +117,7 @@ impl Layout {
 struct Global {
     page: u16,
     lmin: i32,
-    /// Logical Maximum as written, and the bytes it took. Signedness depends on the minimum, known only at the main item.
+    /// Logical Maximum before sign extension, and how many bytes it took. Sign follows the minimum, known only at the main item.
     lmax_raw: u32,
     lmax_size: u8,
     size: u32,
@@ -158,7 +158,7 @@ struct Parser {
     stack: [Global; MAX_STACK],
     sp: usize,
     l: Local,
-    /// Open collections, and the application collection the outermost is.
+    /// Collections still open. `app` is the outermost application collection.
     depth: usize,
     app: App,
     off: [u32; MAX_IDS],
@@ -328,7 +328,7 @@ impl Parser {
         Ok(())
     }
 
-    /// Usage of element `i`: an explicit list (the last usage serves the rest), a range, or none (padding).
+    /// Usage of element `i`. The last listed usage covers any further elements. A range is the other source. No usage means padding.
     fn usage_of(&self, i: u32) -> Option<u32> {
         if self.l.n > 0 {
             return Some(self.l.usages[(i as usize).min(self.l.n - 1)]);
@@ -356,7 +356,7 @@ impl Parser {
             return Ok(());
         }
         if size == 0 || size > 32 {
-            // Wider than a value here is read as: not a key, a button or an axis.
+            // A field wider than 32 bits is not a key, a button, or an axis.
             return Ok(());
         }
         let lmin = self.g.lmin;
@@ -365,7 +365,7 @@ impl Parser {
             if self.app == App::Keyboard && count <= u16::MAX as u32 {
                 if let Some(first) = self.l.min.or_else(|| self.l.usages[..self.l.n].first().copied()) {
                     if first >> 16 == PAGE_KEYBOARD as u32 {
-                        // Indices past the last usage name nothing.
+                        // No key array when the span is negative, or a usage would pass 0xffff.
                         let span = lmax as i64 - lmin as i64;
                         if span < 0 || (first & 0xffff) as i64 + span > u16::MAX as i64 {
                             return Ok(());
@@ -388,7 +388,7 @@ impl Parser {
             }
             return Ok(());
         }
-        // A run of consecutive keyboard or button usages is one control. Every other usage is judged on its own.
+        // Consecutive keyboard or button usages collapse into one control. Anything else is one usage at a time.
         let Some(first) = self.usage_of(0) else { return Ok(()) };
         let (page, usage) = ((first >> 16) as u16, first as u16);
         let in_range = self.l.n == 0;

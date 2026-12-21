@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The row a hosted interface takes in the kernel's endpoint table. A host
-//! writes it next to its server ([`hosted!`]), so the dispatcher is compiled
-//! with the server it calls.
+//! A host writes this row next to its server ([`hosted!`]), so the dispatcher is compiled with the server it calls.
 
 use azos_abi::ipc_msg::MsgDesc;
 
 use crate::caller::Caller;
 
-/// One hosted interface: its key, whether requests carry capabilities, whether
-/// an io_ring pass may serve a badge, and the server for one caller.
 pub struct Hosted {
     pub key: u16,
     pub takes_caps: bool,
@@ -24,9 +20,7 @@ pub fn not_on_the_ring(_: u32) -> bool {
     false
 }
 
-/// The [`Hosted`] row of interface `$idl` with host key `$key`, served by
-/// `$server(caller)`. A `ring = f;` row may be served from an io_ring pass
-/// for a badge `f` admits.
+/// [`Hosted`] for `$idl` at `$key`, served by `$server`. A `ring = f` row may run in a pass when `f` admits the badge.
 #[macro_export]
 macro_rules! hosted {
     (ring = $ring:expr; $key:expr, $idl:ty, $server:expr) => {

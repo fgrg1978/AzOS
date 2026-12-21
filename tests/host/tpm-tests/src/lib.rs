@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests for `azos_tpm`. See `fake.rs` for the scripted TPM.
 #![cfg(test)]
 
 mod adapters;
@@ -8,6 +7,8 @@ mod banks;
 mod cmds;
 mod crb;
 mod fake;
+mod keyroot;
+mod model;
 mod proto;
 mod tables;
 mod wire;
@@ -62,7 +63,6 @@ pub fn rig(kind: Kind, loc: u8) -> (Tpm<Tis<Dyn, FakeClock>>, Rig) {
 }
 
 impl Rig {
-    /// Assert the driver left the device and the bus clean.
     pub fn assert_clean(&self) {
         let d = self.dev.borrow();
         assert!(d.violations.is_empty(), "device violations: {:?}", d.violations);

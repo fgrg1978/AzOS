@@ -129,10 +129,10 @@ pub fn is_safety_task(tid: u32) -> bool {
 
 /// Separate from `wdt::crash_counter_*`, which only the reset path increments.
 static CONTAINED: AtomicU32 = AtomicU32::new(0);
-/// TID of the last task a contained panic parked. 0 means none yet.
+/// 0 means no task has been parked yet.
 static LAST_CONTAINED_TID: AtomicU32 = AtomicU32::new(0);
 
-/// Stored before the culprit is parked. A reader can see the new count while that task still runs, and cannot see the parked task under the old count.
+/// Stored before the park. A reader may see the new count while that task still runs, and will not see the parked task under the old count.
 pub fn note_contained(tid: u32) -> u32 {
     LAST_CONTAINED_TID.store(tid, Ordering::Release);
     CONTAINED.fetch_add(1, Ordering::AcqRel).saturating_add(1)

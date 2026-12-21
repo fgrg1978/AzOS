@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# crate<TAB>api_level<TAB>reason; appended by api_surface.py --update
+idl	1	initial snapshot (+109 -0 ~0)
+idl	1	IDL effect word in op flag bits 3-5: additions only (+11 -0 ~0)
+idl	1	IDL #[unstable] ops (OpInfo::unstable, SERVE_UNSTABLE): additions only (+2 -0 ~0)
+idl	1	IDL: Unsupported status for an unserved unstable op, UNSTABLE_OP_BASE, OpInfo::served, unstable_layout: additions only (+4 -0 ~0)

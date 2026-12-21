@@ -1,33 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The rate limit on caller-paced durable records (Kconfig
+//! Rate limit on caller-paced durable records (Kconfig
 //! `DECISION_DENY_DURABLE_PER_SEC`, `DECISION_DENY_DURABLE_BURST`).
 //!
-//! A boot-time refusal is rare; a capability denial, an expired deadline or a
-//! refused wait can arrive once per syscall from a ring-3 loop. Each
-//! (Domain, rule) pair gets a token bucket: `burst` deep, refilled at
-//! `per_sec` tokens a second, one token per durable record.
+//! Each (Domain, rule) has a bucket `burst` deep, refilled at `per_sec`, one
+//! token per record. Time is clock ticks, `hz` a second. The key is a Domain
+//! key where the caller has one, otherwise a TID. Buckets are not shared.
 //!
-//! Isolation is by key, never by sharing: a pair that finds the table full
-//! takes the slot of the pair that has been dropped from the most (the
-//! noisiest), so a quiet Domain's first record always has a full bucket and
-//! a flood evicts itself. A bucket that has refilled to full is the same as a
-//! free slot and is reclaimed.
+//! A full table takes the slot of the pair dropped from the most, so a quiet
+//! Domain's first record has a full bucket and a flood evicts itself. One refilled to full is reclaimed.
 //!
-//! A drop is never silent. The first drop of a run is reported at once
-//! ([`Gate::Drop`] with `first`); the drops after it accumulate in the bucket
-//! and are reported by the next record the pair is admitted, by the bucket's
-//! eviction, or by [`Limiter::idle`] once the pair has been quiet for a
-//! second. The reports sum to the drops.
-//!
-//! The key is whatever the call site passes: the subject's Domain key where
-//! it can reach it (`record_keyed`), its TID otherwise. [`Limiter::admit`] is
-//! the pure decision (the host tests drive it with a clock of their own);
-//! [`crate`] keeps one behind a spin flag.
-//!
-//! Time is in the clock's ticks, `hz` of them a second.
+//! The first drop of a run is reported at once. Later drops ride the next
+//! admitted record, the eviction, or [`Limiter::idle`] after a quiet second. The reports sum to the drops.
 
-/// Buckets in the table.
 pub(crate) const SLOTS: usize = 32;
 
 const MICRO: u64 = 1_000_000;
@@ -58,19 +43,16 @@ pub(crate) struct Run {
     pub count: u32,
 }
 
-/// What the limiter says about one record.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Gate {
-    /// Write the record. `owed`: drops of this pair that no report has
-    /// carried yet. `since`: all its drops since its last record, the count a
-    /// denial carries in its own numbers.
+    /// Write the record. `owed`: drops no report has carried yet.
+    /// `since`: every drop since the last record, the count a denial carries.
     Admit { owed: u32, since: u32 },
-    /// Dropped. `first`: the first of a run, whose one drop the caller reports
-    /// now.
+    /// Dropped. `first`: the first of a run, which the caller reports now.
     Drop { first: bool },
 }
 
-/// [`Gate`] and the run of the pair whose bucket the call displaced, if any.
+/// The [`Gate`], and the run of the pair whose bucket this call took, if any.
 pub(crate) struct Outcome {
     pub gate:    Gate,
     pub evicted: Option<Run>,
@@ -79,8 +61,7 @@ pub(crate) struct Outcome {
 /// Tokens (millionths) `b` holds at `now`, capped at the burst.
 fn refilled(b: &Bucket, now: u64, per_sec: u64, burst: u64, hz: u64) -> u64 {
     let cap = burst * MICRO;
-    // A gap past 1000 s fills any bucket this limiter is configured with
-    // (per_sec >= 1, burst <= 64); the cap keeps the product in range.
+    // A gap past 1000 s fills any configured bucket (per_sec >= 1, burst <= 64). The cap keeps the product in range.
     let dt = now.saturating_sub(b.last).min(hz.saturating_mul(1000));
     let add = (dt as u128 * per_sec as u128 * MICRO as u128 / hz.max(1) as u128).min(cap as u128) as u64;
     (b.tokens + add).min(cap)
@@ -95,8 +76,7 @@ impl Limiter {
         Self { slots: [FREE; SLOTS] }
     }
 
-    /// May the pair (`key`, `rule`) leave a durable record at `now`? Takes one
-    /// token if so.
+    /// May (`key`, `rule`) leave a durable record at `now`? Takes one token if so.
     pub(crate) fn admit(&mut self, key: u32, rule: u8, now: u64, per_sec: u64, burst: u64, hz: u64) -> Outcome {
         let cap = burst * MICRO;
         let mut evicted = None;
@@ -136,9 +116,8 @@ impl Limiter {
         Outcome { gate, evicted }
     }
 
-    /// The slot a new pair takes: a free one, else one that has refilled to
-    /// full and owes no report, else the one dropped from the most (ties:
-    /// the emptiest).
+    /// A free slot, else one refilled to full that owes no report, else the one
+    /// dropped from the most (ties: the emptiest).
     fn victim(&self, now: u64, per_sec: u64, burst: u64, hz: u64) -> usize {
         let cap = burst * MICRO;
         let at = |b: &Bucket| refilled(b, now, per_sec, burst, hz);
@@ -155,8 +134,8 @@ impl Limiter {
         best
     }
 
-    /// Hand `f` the run of every pair that has dropped and then been quiet for
-    /// `quiet` ticks, and close it: the next drop of the pair is a first again.
+    /// Report each pair that dropped and then stayed quiet for `quiet` ticks,
+    /// and close the run so its next drop is a first again.
     pub(crate) fn idle(&mut self, now: u64, quiet: u64, mut f: impl FnMut(Run)) {
         for b in self.slots.iter_mut().filter(|b| b.used && b.limiting && now.saturating_sub(b.last) >= quiet) {
             if b.suppressed > 0 {
@@ -180,9 +159,7 @@ mod tests {
         matches!(l.admit(key, rule, now, 4, 8, HZ).gate, Gate::Admit { .. })
     }
 
-    /// **Canary.** `burst` is the count of back-to-back records: change
-    /// `t >= MICRO` to `t > MICRO` and 8 become 7; drop the take (`- MICRO`)
-    /// and the 9th is admitted. Both red.
+    /// **Canary.** `burst` is the back-to-back count: `t > MICRO` yields 7, and dropping `- MICRO` admits the 9th. Both red.
     #[test]
     fn a_subject_gets_its_burst_then_nothing() {
         let mut l = Limiter::new();
@@ -190,10 +167,7 @@ mod tests {
         assert_eq!(got, 8);
     }
 
-    /// The bucket refills at `per_sec`: one second later, 4 more.
-    ///
-    /// **Canary.** Refill with `per_sec + 1` in `refilled`: 5 come back,
-    /// red. Do not refill at all: 0, red.
+    /// **Canary.** Refill with `per_sec + 1` in `refilled`: 5 come back, red. Do not refill at all: 0, red.
     #[test]
     fn it_refills_at_the_configured_rate() {
         let mut l = Limiter::new();
@@ -206,12 +180,7 @@ mod tests {
         assert_eq!(got, 8);
     }
 
-    /// One key draining its bucket does not touch another's, and one key's
-    /// two rules have a bucket each.
-    ///
-    /// **Canary.** Make `position` ignore the key: the second key finds the
-    /// first one's empty bucket, red. Ignore the rule: the second rule does,
-    /// red.
+    /// **Canary.** Make `position` ignore the key: the second key finds an empty bucket, red. Ignore the rule: the second rule does, red.
     #[test]
     fn keys_and_rules_have_their_own_buckets() {
         let mut l = Limiter::new();
@@ -221,11 +190,7 @@ mod tests {
         assert!(!ok(&mut l, 1, R, 0));
     }
 
-    /// A flood from more keys than the table holds cannot take a quiet key's
-    /// first records: the newcomer's bucket is the noisiest's slot.
-    ///
-    /// **Canary.** Choose the first used slot as the victim (or share an
-    /// overflow bucket): the quiet key finds an empty bucket, red.
+    /// **Canary.** Choose the first used slot as the victim (or share an overflow bucket): the quiet key finds an empty bucket, red.
     #[test]
     fn a_flood_of_keys_does_not_cost_a_quiet_one() {
         let mut l = Limiter::new();
@@ -237,12 +202,7 @@ mod tests {
         assert_eq!((0..20).filter(|_| ok(&mut l, 9, R, 0)).count(), 8, "the quiet key lost records");
     }
 
-    /// A bucket that has refilled to full is reclaimed: SLOTS keys touch the
-    /// table once, a long quiet spell passes, and a new generation of keys
-    /// each gets a bucket without displacing a run.
-    ///
-    /// **Canary.** Drop `&& b.suppressed == 0` and `at(b) >= cap` from
-    /// `victim`: the second generation evicts live buckets, red.
+    /// **Canary.** Drop `&& b.suppressed == 0` and `at(b) >= cap` from `victim`: the second generation evicts live buckets, red.
     #[test]
     fn a_refilled_bucket_is_reclaimed() {
         let mut l = Limiter::new();
@@ -257,12 +217,7 @@ mod tests {
         }
     }
 
-    /// The first drop of a run is reported at once, the rest accumulate and
-    /// ride the next admitted record; together they are the drops.
-    ///
-    /// **Canary.** Count the first drop into `suppressed` too: the sum is one
-    /// over, red. Do not clear `suppressed` on an admit: the owed count
-    /// repeats, red.
+    /// **Canary.** Count the first drop into `suppressed` too: the sum is one over, red. Do not clear `suppressed` on an admit: the owed count repeats, red.
     #[test]
     fn the_reports_sum_to_the_drops() {
         let mut l = Limiter::new();
@@ -283,11 +238,7 @@ mod tests {
         assert_eq!(l.admit(7, R, S, 4, 8, HZ).gate, Gate::Admit { owed: 0, since: 0 });
     }
 
-    /// A pair that floods and stops is reported by `idle` after the quiet
-    /// time, once, and its next run starts again with a first.
-    ///
-    /// **Canary.** Skip the clear of `limiting` in `idle`: the next run has
-    /// no first, red. Report at any age: the early call returns a run, red.
+    /// **Canary.** Skip the clear of `limiting` in `idle`: the next run has no first, red. Report at any age: the early call returns a run, red.
     #[test]
     fn a_pair_that_stops_is_reported_when_it_goes_quiet() {
         let mut l = Limiter::new();
@@ -308,10 +259,7 @@ mod tests {
         assert_eq!(firsts, 1, "the next run has its own first");
     }
 
-    /// The pair a newcomer displaces hands back its unreported drops.
-    ///
-    /// **Canary.** Return `None` for the evicted run: the drops of the
-    /// displaced pair are lost, red.
+    /// **Canary.** Return `None` for the evicted run: the drops of the displaced pair are lost, red.
     #[test]
     fn a_displaced_pair_reports_its_drops() {
         let mut l = Limiter::new();

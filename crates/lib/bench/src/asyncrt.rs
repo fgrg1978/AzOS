@@ -1,50 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Async-runtime microbench.
-//!
-//! Measures the cost to **resume a cooperative `async` task** — one `poll()`
-//! of a yielding state machine — which is the operation that *replaces* a
-//! preemptive context switch in a stackless async control plane. Compare
-//! against `sched.task_yield` (the full preemptive yield → schedule →
-//! `context_switch` → register-file save/restore path, ~2200 cyc measured).
-//!
-//! This is the **structural floor** of cooperative scheduling: a `poll()` is a
-//! plain function call into a monomorphised state machine — no 31-GPR + FP +
-//! CSR save/restore, no scheduler bookkeeping. Pure compute → runs in the
-//! quiescent early-boot bench (clean rdcycle, no scheduler needed).
-//!
-//! # ⚠️ Read this before quoting `asyncrt.poll_resume`
-//!
-//! The experiment this bench served is closed as `deferred`. Two corrections
-//! to the paragraph above, both established by disassembling this file's own
-//! output:
-//!
-//! 1. **This bench does not measure a `poll()` call.** At `-O` the optimiser
-//!    inlines `Future::poll` into the loop and folds the future away. The
-//!    measured region compiles to **five RV64 instructions** — `snez`, `sb`
-//!    (the `black_box` store), `addi`, `sub`, `bnez` — with **no `jalr`**, no
-//!    `Pin` deref, no `Context`/`Waker` touch and no state-machine dispatch.
-//!    It is a decrement, not a task resume. A real executor's resume must also
-//!    pay an indirect call, waker/ready-bitmap plumbing, a discriminant
-//!    dispatch, and reloads of locals held live across `.await`.
-//! 2. **Never divide this number by `sched.task_yield`.** They are captured on
-//!    different substrates and the ratio is undefined: `poll_resume` only runs
-//!    from `run_all_quiescent` (hart 0 alone, timer ISR off), while
-//!    `task_yield` is *excluded* from that path and only runs from `run_all`
-//!    on a live SMP-4 system. Under TCG all harts share one host thread, so
-//!    `rdcycle` advances through other harts' work — the confound that
-//!    rejected the per-function WCET gate. The historical "8.8× cheaper" figure is retracted for
-//!    exactly this reason.
-//!
-//! Also note `rdcycle` here is a coarse host wall-clock: totals quantise to
-//! multiples of 1000, so ~200 "cycles" for five instructions is resolution,
-//! not cost.
-//!
-//! **Why this file is kept anyway:** it is the recorded zero-work control for
-//! the follow-up experiment — when a real
-//! cooperative executor lands, its honest per-resume instruction count has to
-//! be measured against this baseline. Gated behind the `asyncrt` cargo
-//! feature; zero cost in any build that does not enable it.
+//! Not a `poll()` measurement. At `-O` the loop inlines to five RV64 instructions (`snez`, `sb` for the `black_box` store, `addi`, `sub`, `bnez`), with no `jalr`: a decrement, not a task resume.
+//! Do not divide this by `sched.task_yield`. `poll_resume` runs only from `run_all_quiescent` (hart 0 alone, timer ISR off). `task_yield` is excluded there and runs only from `run_all` on a live SMP-4 system. Under TCG all harts share one host thread, so `rdcycle` advances through other harts' work. The "8.8× cheaper" figure is retracted.
+//! `rdcycle` here quantises to multiples of 1000, so ~200 cycles for five instructions is resolution, not cost. Kept as the zero-work control for a later executor's per-resume count. Gated behind the `asyncrt` feature.
 
 use crate::{BenchResult, report, best_of};
 use azos_wcet::read_cycles;
@@ -52,9 +10,6 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 
-/// A future that yields (`Pending`) `n` times before completing. Each poll
-/// resumes from the prior await point and yields again — modelling the
-/// per-tick "resume a cooperative control task" the async plane would do.
 struct CountdownYield {
     n: u64,
 }
@@ -71,8 +26,6 @@ impl Future for CountdownYield {
     }
 }
 
-/// Per-resume cost: poll a yielding future `iters` times (each poll = one
-/// cooperative resume).
 pub fn bench_poll_resume(iters: u64) -> BenchResult {
     // No executor and no wake list: the loop polls directly.
     let mut cx = Context::from_waker(Waker::noop());

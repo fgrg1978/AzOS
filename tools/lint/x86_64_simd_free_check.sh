@@ -76,7 +76,7 @@ EOF
 if [ "${1:-}" = --self-test ]; then
     CC="${CC:-clang}"
     command -v "$CC" >/dev/null 2>&1 || { echo "x86_64_simd_free_check: --self-test needs an assembler ($CC)" >&2; exit 2; }
-    t="$(mktemp -d)"; trap 'rm -rf "$t"' EXIT
+    t="$(mktemp -d "${TMPDIR:-/tmp}/x86_64_simd_free_check.XXXXXX")"; trap 'rm -rf "$t"' EXIT
     asm() { # asm <name> <body>: an x86_64 ELF object at $t/<name>.o
         printf '%s\n' "$2" >"$t/$1.s"
         "$CC" -target x86_64-unknown-none-elf -c "$t/$1.s" -o "$t/$1.o" 2>"$t/$1.err" \

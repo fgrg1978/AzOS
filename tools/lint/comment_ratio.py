@@ -20,9 +20,15 @@ it, which is how the ratchet moves down.
   comment_ratio.py              check the tree against the baseline
   comment_ratio.py --report     per-crate table, worst first, and the total
   comment_ratio.py --write      rewrite the baseline from the tree
+  comment_ratio.py --per-file [PATH...]
+                                files above the target, worst first (files under MIN_LINES lines
+                                skipped); with paths, only those files, and exit 1 if any is above
+                                the target: "CLEAN FIRST" is per file, not per crate
   comment_ratio.py --self-test  canaries on a fixture tree
 """
 
+import contextlib
+import io
 import os
 import subprocess
 import sys
@@ -39,6 +45,7 @@ PRUNE = {"target", "third_party"}
 EXTRA_CRATES = ("userspace/lib/relibc-azos/overlay",)
 TARGET_PERMILLE = 150
 KINDS = ("doc", "inner", "plain")
+MIN_LINES = 40
 
 
 def classify(text):
@@ -89,16 +96,23 @@ def crate_of(root, rel, cache):
     return cache[start]
 
 
+def file_rows(root, files):
+    """{file: {"lines": n, "doc": n, "inner": n, "plain": n}}"""
+    rows = {}
+    for rel in files:
+        with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as f:
+            total, n = classify(f.read())
+        rows[rel] = {"lines": total, **n}
+    return rows
+
+
 def scan(root):
     """{crate: {"lines": n, "doc": n, "inner": n, "plain": n}}"""
     rows, cache = {}, {}
-    for rel in tracked_rs(root):
-        with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as f:
-            total, n = classify(f.read())
+    for rel, r in file_rows(root, tracked_rs(root)).items():
         row = rows.setdefault(crate_of(root, rel, cache), {"lines": 0, **{k: 0 for k in KINDS}})
-        row["lines"] += total
-        for k in KINDS:
-            row[k] += n[k]
+        for k in r:
+            row[k] += r[k]
     return rows
 
 
@@ -178,6 +192,19 @@ def report(root):
     return 0
 
 
+def per_file(root, paths):
+    """Print the files above the target, worst first; with paths, exit 1 if any of them is above it."""
+    files = [p for p in tracked_rs(root) if not paths or p in paths]
+    rows = file_rows(root, files)
+    over = sorted((p for p, r in rows.items() if permille(r) > TARGET_PERMILLE and (paths or r["lines"] >= MIN_LINES)),
+                  key=lambda p: (-permille(rows[p]), p))
+    for p in over:
+        r = rows[p]
+        print("%-70s %6d %5.1f%%" % (p, r["lines"], permille(r) / 10))
+    print("comment_ratio: %d of %d files above the %.1f %% target" % (len(over), len(rows), TARGET_PERMILLE / 10))
+    return 1 if over and paths else 0
+
+
 def check(root):
     rows = scan(root)
     fails, drops = compare(read_baseline(os.path.join(root, BASELINE)), rows)
@@ -230,6 +257,15 @@ def self_test():
         expect("a drop fails or goes unreported", f == [] and len(dr) == 1)
         expect("canary: a rise from 40 % passes", len(compare(cur, hot)[0]) == 1)
         expect("canary: a new crate above the target passes", len(compare({}, hot)[0]) == 1)
+        put("crates/b/src/lib.rs", "// x\n" * 4 + "fn d() {}\n" * 6)
+        subprocess.run(["git", "-C", d, "add", "-A"], check=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            hot_named = per_file(d, ["crates/b/src/lib.rs"])
+            clean_named = per_file(d, ["crates/a/src/deep/m.rs"])
+            report_only = per_file(d, [])
+        expect("per-file: a hot file named fails", hot_named == 1)
+        expect("per-file: a clean file named passes", clean_named == 0)
+        expect("per-file: no paths only reports", report_only == 0)
         path = os.path.join(d, "base.tsv")
         write_baseline(path, rows)
         expect("baseline round trip", read_baseline(path) == {c: dict(r) for c, r in rows.items()})
@@ -245,6 +281,8 @@ def main(argv):
         return self_test()
     if argv == ["--report"]:
         return report(ROOT)
+    if argv[:1] == ["--per-file"]:
+        return per_file(ROOT, argv[1:])
     if argv == ["--write"]:
         write_baseline(os.path.join(ROOT, BASELINE), scan(ROOT))
         return 0

@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The cookie a loaded node sends instead of a key agreement (Kconfig `RPC_COOKIE`).
+//! Cookie a loaded node sends instead of a key agreement (Kconfig `RPC_COOKIE`).
 //!
-//! A MAC of the source address and node id under a secret of this node's static key,
-//! boot epoch and rotation period; the answerer stores nothing for it. mac1 is checked
-//! first on every Hello: one not from the named node costs one MAC. A cookie off the
-//! link is useless to anyone else.
+//! A MAC over the source address and node id. The key is derived from this node's
+//! static key, the boot epoch, and the rotation period. The answerer stores nothing.
+//! mac1 is checked first on every Hello. One that is not from the named node costs a single MAC.
+//! Taken off the link, the cookie is useless.
 
 use azos_crypto::ct::secure_zero;
 use azos_crypto::hkdf::hmac_sha256;
-use azos_crypto::x25519::x25519_checked;
+use azos_crypto::noise::StaticDh;
 
 use crate::NodeId;
 
@@ -17,8 +17,8 @@ pub const COOKIE_BYTES: usize = 16;
 pub const TAG_BYTES: usize = 16;
 pub const REPLY_BYTES: usize = COOKIE_BYTES + TAG_BYTES;
 
-/// Pair key of a peer, kept while the topology pins `pk`. `key_ok` false: `pk`
-/// gives no shared secret, and that answer is kept too.
+/// Pair key for a peer, kept while the topology pins `pk`.
+/// `key_ok` false means `pk` yields no shared secret. That answer is cached as well.
 pub struct Pair {
     pub used: bool,
     pub key_ok: bool,
@@ -37,15 +37,15 @@ fn first16(d: &[u8; 32]) -> [u8; 16] {
     out
 }
 
-pub fn pair_key(sk: &[u8; 32], peer_pk: &[u8; 32]) -> Option<[u8; 32]> {
-    let mut ss = x25519_checked(sk, peer_pk)?;
+pub fn pair_key(dh: &impl StaticDh, peer_pk: &[u8; 32]) -> Option<[u8; 32]> {
+    let mut ss = dh.dh(peer_pk)?;
     let key = hmac_sha256(&ss, &[b"azos-rpc cookie pair key v1"]);
     secure_zero(&mut ss);
     Some(key)
 }
 
-pub fn root_key(sk: &[u8; 32]) -> [u8; 32] {
-    hmac_sha256(sk, &[b"azos-rpc cookie secret v1"])
+pub fn root_key(dh: &impl StaticDh) -> Option<[u8; 32]> {
+    crate::keys::derive(dh, b"azos-rpc cookie secret v1")
 }
 
 pub fn cookie(root: &[u8; 32], epoch: u32, period: u64, src: &[u8], node: NodeId) -> [u8; COOKIE_BYTES] {

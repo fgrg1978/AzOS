@@ -1,25 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `NAMESD.ELF`: the AzOS name server.
-//!
-//! A ring-3 program whose whole authority is its row: `READ` on
-//! `endpoint.names` (it serves it) and, for each name it may lend, a
-//! `WRITE` + `transfer` grant on that endpoint (it can call it, and DUP a
-//! derived copy of it to a borrower), and `MemObj inspect.names`: the
-//! kernel's view of the signed topology for the name server, where it reads
-//! the rows' imports and the named endpoints its row holds (`imports/`,
-//! `endpoints/`); which of those it may lend is what its own table holds. The
-//! decision and
-//! the refusal record are `service.rs`, pure and tested on the host
-//! (`tests/host/names-tests`); this file is the host they run in.
-//!
-//! Request-driven: a calls-only server on `azos_srv` (it sleeps in the
-//! accept), whose one handler dispatches and replies. The
-//! caller is identified by the badge on its call, which the kernel stamped
-//! from its signed row and the caller cannot change.
+//! `NAMESD.ELF`: the name server. Its whole authority is its row: `READ` on `endpoint.names`
+//! (it serves it), a
+//! `WRITE` + `transfer` grant on each endpoint it may lend (it calls it and DUPs derived copies
+//! to borrowers), and
+//! `MemObj inspect.names`, the kernel's read-only view of the signed topology (`imports/`,
+//! `endpoints/`).
+//! The decisions and the refusal record are in `service.rs`; this file is the host they run in.
+//! It is a calls-only
+//! server on `azos_srv`, and the caller is identified by the badge on its call, which the
+//! kernel stamped from the
+//! signed row.
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 mod service;
 

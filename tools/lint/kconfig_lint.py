@@ -19,7 +19,8 @@ Checks (exit 1 on any ERROR; REPORT lines never fail):
             code or a build file (READER_DIRS), a Kconfig expression of
             another symbol (depends, default, select, imply, range), or, for
             a `# cargo-feature:` symbol, its feature quoted in a cfg or a
-            Cargo.toml. A choice member is read when any member of its choice
+            Cargo.toml, or an `if=` / `dma=` option of a hwbus.ids line.
+            A choice member is read when any member of its choice
             is (the others are the choice's implicit else). The symbols of
             the generated config/Kconfig.userspace are exempt (read through
             images.mk by pattern). Only code and the build count: a mention
@@ -34,6 +35,11 @@ Checks (exit 1 on any ERROR; REPORT lines never fail):
   tautology no symbol or choice has two or more defaults that all give the
             same value with one of them unconditional: the conditions decide
             nothing.
+  module-ns a symbol whose name has a MODULE or KMOD word is AZ_* (native .az
+            modules) or LX_* (Linux-driver modules), a DRV_<name>_PLACEMENT_*
+            choice member, or listed in SHARED_MODULE_SYMBOLS with its reason.
+  cost      a help `Cost` figure is computed (tools/lint/kconfig_cost.py) or
+            listed in its known file (the follow-ups per owner).
   once      no symbol is defined in two places (kconfiglib merges them
             silently).
   inert     no visible symbol's help has a line that opens "Not implemented": an option
@@ -49,19 +55,37 @@ Checks (exit 1 on any ERROR; REPORT lines never fail):
 Usage: python3 tools/lint/kconfig_lint.py [--self-test]
 """
 
+import area_tables
+
 import os
 import re
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402,F401
 import kconfig_to_cargo as k2c  # noqa: E402
+import kconfig_cost  # noqa: E402
 
 _CONFIG_RE = re.compile(r"^\s*(?:menu)?config\s+(\w+)\s*$")
 _PROMPT_RE = re.compile(r'^\s*(?:(?:bool|tristate|int|hex|string)\s+"|prompt\s+")')
 _SELECT_RE = re.compile(r"^\s*select\s+(\w+)")
 _NOT_IMPLEMENTED_RE = re.compile(r"^\s*not implemented\b", re.IGNORECASE | re.MULTILINE)
 _KEYWORD_RE = re.compile(r"^\s*(?:choice|endchoice|menu|endmenu|if|endif|comment|source|mainmenu)\b")
+
+
+_MODULE_WORD_RE = re.compile(r"(?:^|_)(?:MODULES?|KMODS?|KMODULES?)(?:_|$)")
+_MODULE_NS_RE = re.compile(r"^(?:AZ_|LX_|DRV_\w+_PLACEMENT_)")
+SHARED_MODULE_SYMBOLS = {
+    "MODULE_TOKENS": "one token table shared by the native .az hosts and the Linux-driver environments",
+}
+
+
+def module_namespace_errors(defined):
+    return [f"module-ns: {s} names a module but is neither AZ_* (native .az) nor LX_* (Linux driver); "
+            f"rename it, or list it in SHARED_MODULE_SYMBOLS with the reason it serves both"
+            for s in sorted(defined)
+            if _MODULE_WORD_RE.search(s) and not _MODULE_NS_RE.match(s) and s not in SHARED_MODULE_SYMBOLS]
 
 
 def parse_symbols(files, root):
@@ -109,7 +133,8 @@ GENERATED_KCONFIG = "Kconfig.userspace"
 
 def reader_index(root):
     """(tokens, quoted): every identifier outside a line comment, and every
-    double-quoted word, in the files under READER_DIRS and the Makefile."""
+    double-quoted word, in the files under READER_DIRS and the Makefile; of a
+    hwbus.ids file, only the symbols its `if=` and `dma=` options name."""
     tokens, quoted = set(), set()
     paths = [os.path.join(root, "Makefile")]
     for d in READER_DIRS:
@@ -123,11 +148,16 @@ def reader_index(root):
             style = "//"
         elif path.endswith(_HASH_COMMENT) or base == "Makefile":
             style = "#"
+        elif path.endswith(".ids"):
+            style = "ids"
         else:
             continue
         try:
             text = open(path, encoding="utf-8", errors="replace").read()
         except OSError:
+            continue
+        if style == "ids":
+            tokens.update(ids_symbols(text))
             continue
         for line in text.splitlines():
             if style == "//":
@@ -139,6 +169,106 @@ def reader_index(root):
             tokens.update(_TOKEN_RE.findall(line))
             quoted.update(q.rsplit("/", 1)[-1] for q in _QUOTED_RE.findall(line))
     return tokens, quoted
+
+
+def ids_symbols(text):
+    """The Kconfig symbols of the `if=SYM[|SYM]` and `dma=SYM[|SYM]` options of
+    a hwbus.ids text, read the way crates/drivers/hwbus/native_ids.rs reads them."""
+    return {s for line in text.splitlines() for opt in line.split("#", 1)[0].split()
+            for p in ("if=", "dma=") if opt.startswith(p) for s in opt[len(p):].split("|") if s}
+
+
+# Kconfig files that sit beside their code are looked for under these trees only
+# (the checkouts of third_party are other projects' files).
+NEAR_CODE_SKIP = READER_SKIP_DIRS | {"config", "rfcs", "out"}
+NEAR_CODE_THIRD_PARTY = "third_party/ports"
+
+
+def near_code_kconfigs(root):
+    """The files named Kconfig* outside config/ (the root Kconfig apart), as paths relative to root."""
+    out = []
+    for dirpath, dirs, files in os.walk(root):
+        rel = os.path.relpath(dirpath, root)
+        dirs[:] = sorted(x for x in dirs if x not in NEAR_CODE_SKIP
+                         and not (rel == "third_party" and x != os.path.basename(NEAR_CODE_THIRD_PARTY)))
+        out += [os.path.normpath(os.path.join(rel, f)) for f in files
+                if f.startswith("Kconfig") and rel != "."]
+    return sorted(out)
+
+
+def names_under(root, rel_dir):
+    """The identifiers of the text files under rel_dir, the Kconfig files apart."""
+    found = set()
+    for dirpath, dirs, files in os.walk(os.path.join(root, rel_dir)):
+        dirs[:] = [x for x in dirs if x not in READER_SKIP_DIRS]
+        for f in files:
+            if f.startswith("Kconfig"):
+                continue
+            try:
+                found.update(_TOKEN_RE.findall(open(os.path.join(dirpath, f), encoding="utf-8").read()))
+            except (OSError, UnicodeDecodeError):
+                continue
+    return found
+
+
+GENERATED_READ_DIRS = ("mk", "tools/build")
+
+
+def generated_names(root):
+    """The identifiers read through what the build generates from the configuration: the
+    azos_limits constants (a crate that depends on azos_limits names them) and the build's
+    own readers of `.config`."""
+    found = set()
+    for top in ("kernel", "arch", "crates", "userspace", "micro", "sdk", "boot"):
+        for dirpath, dirs, files in os.walk(os.path.join(root, top)):
+            dirs[:] = [x for x in dirs if x not in READER_SKIP_DIRS]
+            if "Cargo.toml" in files and "azos_limits" in open(os.path.join(dirpath, "Cargo.toml"), encoding="utf-8").read():
+                found |= names_under(root, os.path.relpath(dirpath, root))
+                dirs[:] = []
+    for d in GENERATED_READ_DIRS:
+        found |= names_under(root, d)
+    return found
+
+
+def placement_errors(root, kconf, tags, tokens):
+    """`orphan`: a Kconfig beside code that config/Kconfig does not source. `place`: a symbol declared in
+    one that code outside its directory reads: it lives with its code, unless that code reads it through
+    what the build generates (azos_limits constants, its cargo feature, `.config` in mk/ and tools/build)
+    or no code reads it (a choice member is placed when a member of its choice is)."""
+    errors = []
+    loaded = {os.path.normpath(f) for f in kconf.kconfig_filenames}
+    for rel in near_code_kconfigs(root):
+        if rel not in loaded:
+            errors.append(f"orphan: {rel} is a Kconfig file no `source` line of config/Kconfig loads")
+    if os.path.exists(os.path.join(root, "Makefile")):
+        try:
+            run = subprocess.run(["make", "-s", "--no-print-directory", "-C", root, "print-KCONFIG_FILES"],
+                                 capture_output=True, text=True)
+        except OSError as e:
+            errors.append(f"make: cannot run make to read KCONFIG_FILES (mk/vars.mk): {e}")
+            run = None
+        if run is not None and run.returncode != 0:
+            errors.append("make: `make print-KCONFIG_FILES` failed: " + (run.stderr.strip().splitlines() or ["no output"])[-1])
+        elif run is not None:
+            out = run.stdout.split()
+            errors += [f"make: KCONFIG_FILES (mk/vars.mk) lacks {f}: an edit of it would not rebuild the configuration"
+                       for f in sorted(loaded - {os.path.normpath(o) for o in out})]
+    names, generated = {}, None
+    for sym in kconf.unique_defined_syms:
+        for n in sym.nodes:
+            rel = os.path.normpath(n.filename)
+            if rel.startswith("config" + os.sep) or rel == "Kconfig":
+                continue
+            d = os.path.dirname(rel)
+            if d not in names:
+                names[d] = names_under(root, d)
+            if generated is None:
+                generated = generated_names(root) | set(tags)
+            if not any(m.name in names[d] or m.name in generated or m.name not in tokens
+                       for m in (sym.choice.syms if sym.choice is not None else [sym])):
+                errors.append(f"place: {rel}:{n.linenr}: {sym.name} is named by no file under {d}/ "
+                              "(a symbol lives with its code: name it there, or declare it under config/)")
+    return errors
 
 
 def kconfig_checks(root, tags):
@@ -159,6 +289,10 @@ def kconfig_checks(root, tags):
             where = ", ".join(f"{os.path.relpath(n.filename, root) if os.path.isabs(n.filename) else n.filename}:{n.linenr}"
                               for n in sym.nodes)
             errors.append(f"once: {sym.name} is defined {len(sym.nodes)} times: {where}")
+
+    # place
+    tokens, quoted = reader_index(root)
+    errors += placement_errors(root, kconf, tags, tokens)
 
     # inert
     for sym in kconf.unique_defined_syms:
@@ -196,7 +330,6 @@ def kconfig_checks(root, tags):
             for entry in getattr(node, attr, []):
                 for e in entry:
                     add(e)
-    tokens, quoted = reader_index(root)
 
     def read(name):
         return (name in tokens or "CONFIG_" + name in tokens or name + "_BYTES" in tokens
@@ -279,15 +412,14 @@ HOOK_CLASSES = ("hot", "const", "secure-boot", "host-shared", "pending")
 
 def read_hooks(path):
     """feature -> (class, why) from HOOKS_FILE; None when there is no such file."""
-    if not os.path.exists(path):
+    if not area_tables.exists(path):
         return None
     out = {}
-    with open(path, encoding="utf-8") as fh:
-        for line in fh:
-            if not line.strip() or line.startswith("#"):
-                continue
-            parts = line.rstrip("\n").split("\t")
-            out[parts[0]] = (parts[1] if len(parts) > 1 else "", parts[2] if len(parts) > 2 else "")
+    for line in area_tables.lines(path):
+        if not line.strip() or line.startswith("#"):
+            continue
+        parts = line.rstrip("\n").split("\t")
+        out[parts[0]] = (parts[1] if len(parts) > 1 else "", parts[2] if len(parts) > 2 else "")
     return out
 
 
@@ -299,6 +431,7 @@ def lint(root=k2c.REPO_ROOT, cargo_toml=k2c.KERNEL_CARGO_TOML, generate=True, kc
     tags, orphans = k2c.parse_cargo_feature_tags(root)
     defined, visible, selects = parse_symbols(files, root)
     feats = k2c.cargo_features(cargo_toml)
+    errors += module_namespace_errors(defined)
 
     for o in orphans:
         errors.append(f"tags: {o}: `# cargo-feature:` outside a config block")
@@ -320,6 +453,7 @@ def lint(root=k2c.REPO_ROOT, cargo_toml=k2c.KERNEL_CARGO_TOML, generate=True, kc
             errors.append(f"select: {where}: {sym} selects the visible symbol {target}")
 
     if kconfig:
+        errors += kconfig_cost.lint(root)
         errors += apply_known(kconfig_checks(root, {sym: feat for sym, feat, _ in tags}), root)
 
     # The feature set comes from Kconfig alone: no cargo `default`.
@@ -344,6 +478,8 @@ def lint(root=k2c.REPO_ROOT, cargo_toml=k2c.KERNEL_CARGO_TOML, generate=True, kc
     # --- the compile-time test hooks, one reviewed list (F6) ---
     hooks = sorted(f for f in feats if f != "default" and f not in by_feat and k2c.TEST_HOOK_RE.search(f))
     listed = read_hooks(os.path.join(root, HOOKS_FILE))
+    if listed is None and os.path.isdir(os.path.join(root, area_tables.AREAS)):
+        listed = {}
     if listed is not None:
         for f in hooks:
             if f not in listed:
@@ -378,18 +514,21 @@ def self_test():
             'config B\n\t# cargo-feature: fa\n\tbool\n\tselect A\n'
             'config C\n\t# cargo-feature: nosuch\n\tbool\n'
             'endmenu\n# cargo-feature: fa\nconfig D\n\tbool\n\tselect HIDDEN\n'
-            'config HIDDEN\n\tbool\n')
+            'config HIDDEN\n\tbool\n'
+            'config PLAIN_MODULE\n\tbool\nconfig AZ_MODULES\n\tbool\nconfig LX_MODULE_X\n\tbool\n'
+            'config MODULE_TOKENS\n\tint\nconfig DRV_X_PLACEMENT_MODULE\n\tbool\nconfig MODULATION\n\tbool\n')
         ct = os.path.join(d, "Cargo.toml")
         open(ct, "w").write('[features]\ndefault = ["fa"]\nfa = []\npolicy-x = []\nx-canary = []\n'
                             'y-smoke = []\n[dependencies]\n')
         os.makedirs(os.path.dirname(os.path.join(d, HOOKS_FILE)))
         open(os.path.join(d, HOOKS_FILE), "w").write("x-canary\tpending\t\ngone-canary\thot\tx\n")
         errors, _ = lint(d, ct, generate=False, kconfig=False)
-        want = ["owned by 2 symbols", "not a feature", "outside a config block",
+        want = ["module-ns: PLAIN_MODULE ", "owned by 2 symbols", "not a feature", "outside a config block",
                 "selects the visible symbol A", "is not empty", "feature `policy-x` is neither",
                 "hook `y-smoke` is not in", "lists `gone-canary`"]
         miss = [w for w in want if not any(w in e for e in errors)]
-        if miss or any("HIDDEN" in e or "x-canary" in e for e in errors):
+        if miss or any(w in e for e in errors for w in ("HIDDEN", "x-canary", "AZ_MODULES", "LX_MODULE_X",
+                                                      "MODULE_TOKENS", "DRV_X_", "MODULATION")):
             print("kconfig_lint self-test FAILED:", miss, errors)
             return 1
     # The reader / tautology / once checks, on a tree kconfiglib parses. Each
@@ -397,7 +536,26 @@ def self_test():
     with tempfile.TemporaryDirectory() as d:
         os.makedirs(os.path.join(d, "config"))
         os.makedirs(os.path.join(d, "kernel", "src"))
-        open(os.path.join(d, "Kconfig"), "w").write('source "config/Kconfig.a"\n')
+        open(os.path.join(d, "Kconfig"), "w").write('source "config/Kconfig.a"\nsource "kernel/src/Kconfig"\n')
+        open(os.path.join(d, "kernel", "src", "Kconfig"), "w").write(
+            'config NEAR_NAMED\n\tbool "named beside its Kconfig"\nconfig NEAR_LOST\n\tbool "read by code elsewhere"\n'
+            'config NEAR_LIMITS\n\tbool "read through azos_limits"\n'
+            'config NEAR_BUILD\n\tbool "read by the build"\n'
+            'config NEAR_FEAT\n\t# cargo-feature: feat-n\n\tbool "read through its feature"\n'
+            'config NEAR_UNREAD\n\tbool "no code reads it"\n\tdepends on NEAR_NAMED\n'
+            'choice\n\tprompt "a placed choice"\n\tdefault NEAR_CH_A\nconfig NEAR_CH_A\n\tbool "named beside"\n'
+            'config NEAR_CH_B\n\tbool "its sibling is"\nendchoice\n')
+        open(os.path.join(d, "kernel", "src", "README.txt"), "w").write("NEAR_NAMED NEAR_CH_A\n")
+        for crate, text, toml in (("w", "NEAR_LOST NEAR_CH_B NEAR_FEAT\n", ""), ("v", "azos_limits::NEAR_LIMITS\n", "azos_limits = 1\n")):
+            os.makedirs(os.path.join(d, "crates", crate, "src"))
+            open(os.path.join(d, "crates", crate, "src", "lib.rs"), "w").write(text)
+            open(os.path.join(d, "crates", crate, "Cargo.toml"), "w").write(toml)
+        os.makedirs(os.path.join(d, "mk"))
+        open(os.path.join(d, "mk", "x.mk"), "w").write("X = $(shell grep CONFIG_NEAR_BUILD .config)\nNEAR_BUILD\n")
+        open(os.path.join(d, "Makefile"), "w").write(
+            "KCONFIG_FILES := Kconfig config/Kconfig.a\nprint-%:\n\t@echo '$($*)'\n")
+        os.makedirs(os.path.join(d, "crates", "y"))
+        open(os.path.join(d, "crates", "y", "Kconfig"), "w").write('config UNLOADED\n\tbool\n')
         open(os.path.join(d, "config", "Kconfig.a"), "w").write(
             'config DEAD\n\tbool "no reader"\n'
             'config IN_COMMENT\n\tbool "named only in a comment"\n'
@@ -417,7 +575,12 @@ def self_test():
             'config ONLY_TEST\n\tbool "named only by a test"\n'
             'choice\n\tprompt "two unread"\n\tdefault TU_A\n'
             'config TU_A\n\tbool "read"\nconfig TU_B\n\tbool "unread"\nconfig TU_C\n\tbool "unread"\n'
-            'config TU_D\n\tbool "acts"\n\timply BY_KCONFIG\nendchoice\n')
+            'config TU_D\n\tbool "acts"\n\timply BY_KCONFIG\nendchoice\n'
+            'config BY_IDS_DMA\n\tbool "an ids dma="\nconfig BY_IDS_IF\n\tbool "an ids if="\n'
+            'config IDS_COMMENT\n\tbool "an ids comment"\nconfig IDS_PLAIN\n\tbool "an ids word"\n')
+        os.makedirs(os.path.join(d, "crates", "x"))
+        open(os.path.join(d, "crates", "x", "hwbus.ids"), "w").write(
+            "# dma=IDS_COMMENT\nd pci:1:2 IDS_PLAIN dma=BY_IDS_DMA if=TU_A|BY_IDS_IF # if=IDS_COMMENT\n")
         open(os.path.join(d, "kernel", "src", "lib.rs"), "w").write(
             "// IN_COMMENT TWICE NOT_TAUT\n"
             "const X: u32 = azos_limits::BY_CODE + azos_limits::TWICE as u32 + azos_limits::NOT_TAUT;\n"
@@ -425,15 +588,20 @@ def self_test():
         os.makedirs(os.path.join(d, "tests"))
         open(os.path.join(d, "tests", "t.rs"), "w").write("const Z: bool = azos_limits::ONLY_TEST;\n")
         ct = os.path.join(d, "Cargo.toml")
-        open(ct, "w").write('[features]\nfeat-x = []\n[dependencies]\n')
+        open(ct, "w").write('[features]\nfeat-x = []\nfeat-n = []\n[dependencies]\n')
         errors, _ = lint(d, ct, generate=False)
         bad = ["reader: config/Kconfig.a:1: DEAD ", "IN_COMMENT has no reader", "DC_A has no reader",
                "INERT is visible and its help says",
                "DC_B has no reader", "tautology: config/Kconfig.a:5: BY_CODE ", "once: TWICE ",
                'choice "a dead choice" has 2 defaults', "ONLY_TEST has no reader",
-               "choice: config/Kconfig.a:", "TU_B, TU_C have no reader"]
-        good = ["BY_KCONFIG ", "BY_FEATURE ", "CH_A ", "CH_B ", "NOT_TAUT ", "INERT_HIDDEN is visible",
-                "INERT_PROSE is visible", "TU_D", "TU_A"]
+               "choice: config/Kconfig.a:", "TU_B, TU_C have no reader",
+               "IDS_COMMENT has no reader", "IDS_PLAIN has no reader",
+               "place: kernel/src/Kconfig:3: NEAR_LOST is named by no file under kernel/src/",
+               "orphan: crates/y/Kconfig is a Kconfig file",
+               "make: KCONFIG_FILES (mk/vars.mk) lacks kernel/src/Kconfig"]
+        good = ["place: kernel/src/Kconfig:1", "NEAR_NAMED is named", "NEAR_LIMITS is named", "NEAR_BUILD is named", "NEAR_FEAT is named",
+                "NEAR_UNREAD is named", "NEAR_CH_A is named", "NEAR_CH_B is named", "BY_KCONFIG ", "BY_FEATURE ", "CH_A ", "CH_B ", "NOT_TAUT ", "INERT_HIDDEN is visible",
+                "INERT_PROSE is visible", "TU_D", "TU_A", "BY_IDS_DMA ", "BY_IDS_IF "]
         miss = [b for b in bad if not any(b in e for e in errors)]
         wrong = [g for g in good if any(g in e for e in errors)]
         if miss or wrong:
@@ -441,7 +609,7 @@ def self_test():
                   "flagged", wrong, errors)
             return 1
     print("kconfig_lint self-test ok")
-    return 0
+    return kconfig_cost.self_test()
 
 
 def main():

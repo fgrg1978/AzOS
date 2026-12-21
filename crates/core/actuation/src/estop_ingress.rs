@@ -1,34 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The AZES v1 frame of the e-stop ingress (Kconfig `ESTOP_INGRESS`), parsed
-//! and judged without touching anything: `step` returns an [`Action`] and the
-//! caller acts on it. Nothing here calls the latch, so no input can release
-//! it; a RELEASE frame yields at most a [`Release`] candidate whose Ed25519
-//! warrant (`AZOS-RELEASE-v3`, over the arming the frame names) the caller
-//! still has to verify and hand to the one release rule of `estop.rs`.
-//!
-//! No allocation, no recursion, no loop over an attacker-chosen length: every
-//! loop is over the fixed bytes of one frame.
+//! AZES v1 frames (Kconfig `ESTOP_INGRESS`). `step` returns an [`Action`]. Nothing here releases the latch.
+//! A RELEASE frame is at most a candidate. The caller checks the Ed25519 warrant (`AZOS-RELEASE-v3`) over the arming it names.
+//! Every loop walks the fixed bytes of one frame.
 
 use azos_crypto::ct::ct_eq;
 use azos_crypto::hkdf::hmac_sha256;
 use azos_crypto::sha256::sha256;
 
 pub const MAGIC: [u8; 2] = *b"AE";
-/// The frame format's major, its version byte.
 pub const VERSION: u8 = 1;
-/// The frame format's minor: the additions since its major (a frame carries
-/// the major only).
+/// Additions since the major. A frame carries the major only.
 pub const VERSION_MINOR: u8 = 0;
 pub const KIND_STOP: u8 = 1;
 pub const KIND_HEARTBEAT: u8 = 2;
 pub const KIND_RELEASE: u8 = 3;
 /// STOP and HEARTBEAT.
 pub const SHORT_LEN: usize = 48;
-/// RELEASE: the arming at its full 64 bits, the nonce, the held source the
-/// warrant releases past (0 none), three reserved bytes, the signature.
+/// RELEASE: arming, nonce, the held source the warrant releases past (0 none), three reserved bytes, the signature.
 pub const RELEASE_LEN: usize = 120;
-/// The robot's STATUS: the short frame's fields and the 64-bit arming.
+/// Short frame plus the 64-bit arming.
 pub const STATUS_LEN: usize = 56;
 pub const TAG_LEN: usize = 16;
 pub const SIG_LEN: usize = 64;
@@ -44,7 +35,6 @@ const OFF_SEQ: usize = 12;
 const OFF_CTX: usize = 20;
 const OFF_REASON: usize = 24;
 const OFF_RSV: usize = 25;
-/// The end of a short frame's body: its tag follows.
 const SHORT_BODY: usize = SHORT_LEN - TAG_LEN;
 const OFF_ARMING: usize = 20;
 const OFF_NONCE: usize = 28;
@@ -54,7 +44,6 @@ const OFF_STATUS_ARMING: usize = 32;
 
 const _: () = assert!(DEVICE_ID_BYTES == crate::estop::RELEASE_DEVICE_ID_BYTES);
 
-/// The exact length of a frame of `kind`.
 pub const fn len_of(kind: u8) -> Option<usize> {
     match kind {
         KIND_STOP | KIND_HEARTBEAT => Some(SHORT_LEN),
@@ -63,7 +52,6 @@ pub const fn len_of(kind: u8) -> Option<usize> {
     }
 }
 
-/// Why a frame was dropped.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Why {
     Magic,
@@ -82,13 +70,11 @@ pub enum Why {
     NonceAtFloor,
 }
 
-/// A release warrant that passed the frame's gates. It is not a release: the
-/// Ed25519 signature over the release message is still unchecked.
+/// Passed the frame's gates. The Ed25519 signature over the release message is still unchecked.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Release {
     pub arming: u64,
-    /// The action code of the held source the warrant releases past while it
-    /// is no longer evaluated, 0 for none (the signed message's kind byte).
+    /// Action code of the held source this releases past while it is no longer evaluated. 0 is none. The signed message's kind byte.
     pub past: u8,
     pub nonce: u64,
     pub sig: [u8; SIG_LEN],
@@ -102,12 +88,12 @@ pub enum Action {
     Drop(Why),
 }
 
-/// What the caller knows about the latch, read before the step.
+/// Latch state, read before the step.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct View {
     /// The arming the latch is in (`estop::arming_of`).
     pub arming: u64,
-    /// The release nonce floor; a warrant must carry a larger one.
+    /// A warrant must carry a larger nonce.
     pub nonce_floor: u64,
 }
 
@@ -143,7 +129,7 @@ fn be64(b: &[u8], at: usize) -> u64 {
     u64::from_be_bytes(w)
 }
 
-/// Total over every byte string: the structure of one frame, nothing else.
+/// Total over every byte string: one frame's structure, nothing else.
 fn parse(buf: &[u8]) -> Result<Frame<'_>, Why> {
     if buf.len() < OFF_KIND + 1 {
         return Err(Why::Length);
@@ -200,14 +186,12 @@ fn parse(buf: &[u8]) -> Result<Frame<'_>, Why> {
     })
 }
 
-/// The 4-byte filter a frame names its robot with: a cheap filter, not
-/// security (the full id is inside the tag).
+/// Four bytes a frame names its robot with. A filter, not the authenticator. The full id is inside the tag.
 pub fn device_tag(device: &[u8; DEVICE_ID_BYTES]) -> [u8; 4] {
     let d = sha256(device);
     [d[0], d[1], d[2], d[3]]
 }
 
-/// The receiving end of one robot's stop key.
 pub struct Ingress {
     key: [u8; KEY_BYTES],
     device: [u8; DEVICE_ID_BYTES],
@@ -241,12 +225,10 @@ impl Ingress {
         })
     }
 
-    /// A new pass over the frames received: the MAC budget is whole again.
     pub fn begin_pass(&mut self) {
         self.mac_left = self.mac_budget;
     }
 
-    /// Tag verifications spent in this pass.
     pub fn macs_spent(&self) -> u32 {
         self.mac_budget - self.mac_left
     }
@@ -256,7 +238,6 @@ impl Ingress {
         self.seq_floor
     }
 
-    /// The boot id this robot announces and every frame must carry.
     pub fn boot(&self) -> u32 {
         self.boot
     }
@@ -266,7 +247,6 @@ impl Ingress {
         self.challenge
     }
 
-    /// The robot announces a new challenge; the last one stays acceptable.
     pub fn rotate_challenge(&mut self, challenge: u32) {
         self.prev_challenge = self.challenge;
         self.challenge = Some(challenge);
@@ -280,8 +260,7 @@ impl Ingress {
         ct_eq(&full[..TAG_LEN], f.tag)
     }
 
-    /// Judge one received frame. State changes only on a frame whose tag
-    /// verified: the sequence floor moves to its `seq`.
+    /// State moves only after the tag verifies: `seq_floor` becomes that frame's `seq`.
     pub fn step(&mut self, frame: &[u8], view: &View) -> Action {
         let f = match parse(frame) {
             Ok(f) => f,
@@ -334,13 +313,8 @@ impl Ingress {
 }
 
 impl Ingress {
-    /// The robot's STATUS frame: how the station learns the boot id, the
-    /// challenge its heartbeats must echo and the arming a release must name.
-    /// The short frame's first 32 bytes, with kind [`KIND_STATUS`] (never
-    /// accepted as input), its own counter, the challenge as `ctx`, the
-    /// [`status`] flags at the reason byte and after it the held sources
-    /// asserted and those no longer evaluated (bit `i`: `estop::Held` `i`),
-    /// which a warrant may name; then the 64-bit arming and the tag.
+    /// STATUS for the station: boot id, the challenge to echo, [`status`] flags, held bits, arming, tag.
+    /// Kind [`KIND_STATUS`] is never accepted as input. Bit `i` of the held bytes is `estop::Held` `i`.
     pub fn status(&mut self, arming: u64, flags: u8, held: (u8, u8)) -> [u8; STATUS_LEN] {
         self.tx_seq += 1;
         let mut f = [0u8; STATUS_LEN];
@@ -363,30 +337,21 @@ impl Ingress {
     }
 }
 
-/// The robot -> station frame kind. `parse` refuses it, so a STATUS reflected
-/// back at the robot is not a frame of the operator's.
+/// Robot to station. `parse` refuses it, so a STATUS reflected back is not an operator frame.
 pub const KIND_STATUS: u8 = 0x81;
 
-/// The flags byte of a STATUS frame.
 pub mod status {
     pub const LATCHED: u8 = 1;
     pub const DEADMAN_ARMED: u8 = 2;
     pub const DEADMAN_FIRED: u8 = 4;
 }
 
-/// The HKDF salt of the stop key, derived from a keystore root with the
-/// robot's device id as the info. No keystore handle is derived under it, so
-/// no ring-3 holder of `keys` can name the stop key.
+/// HKDF info for the stop key, with the device id. No keystore handle is derived under it, so a ring-3 holder of `keys` cannot name the stop key.
 pub const KEY_CONTEXT: &[u8] = b"AZOS-ESTOP-KEY-v1";
 
-/// Bytes the serial line keeps between two reads.
 pub const LINE_BYTES: usize = 256;
 
-/// AZES frames out of a byte stream (the UART line): the head is moved to the
-/// next magic, a frame is offered once all of its bytes are in, and the
-/// caller consumes it whole when its tag verified or one byte otherwise, so a
-/// magic inside a forged frame cannot hide a real one behind it. Every loop
-/// is bounded by [`LINE_BYTES`].
+/// Frames out of a byte stream. A verified frame is consumed whole, anything else one byte, so a magic inside a forgery cannot hide a real frame.
 pub struct Assembler {
     buf: [u8; LINE_BYTES],
     len: usize,
@@ -412,7 +377,6 @@ impl Assembler {
         self.len = (self.len + n).min(LINE_BYTES);
     }
 
-    /// Copy what fits of `bytes`; how many were taken.
     pub fn push(&mut self, bytes: &[u8]) -> usize {
         let n = bytes.len().min(LINE_BYTES - self.len);
         self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
@@ -428,23 +392,19 @@ impl Assembler {
         self.len == 0
     }
 
-    /// Done with the frame of `len` bytes [`Self::frame`] offered: consumed
-    /// whole when its tag verified, else one byte, so a frame whose tail holds
-    /// the start of a real one does not swallow it.
+    /// Consume `len` when the tag verified, otherwise one byte, so a tail that starts a real frame is not swallowed.
     pub fn settle(&mut self, len: usize, verified: bool) {
         let whole = verified || cfg!(feature = "estop-line-skip-whole-canary");
         self.consume(if whole { len } else { 1 });
     }
 
-    /// Drop the first `n` bytes.
     pub fn consume(&mut self, n: usize) {
         let n = n.min(self.len);
         self.buf.copy_within(n..self.len, 0);
         self.len -= n;
     }
 
-    /// Drop the bytes before the next magic (a lone first magic byte at the
-    /// end is kept: the rest of it may come with the next read).
+    /// A lone first magic byte at the end stays: the rest may arrive with the next read.
     fn skip_to_magic(&mut self) {
         let mut at = 0;
         while at < self.len {
@@ -456,8 +416,7 @@ impl Assembler {
         self.consume(at);
     }
 
-    /// The whole frame at the head, after the bytes before the next magic are
-    /// dropped; `None` while it is not all in.
+    /// The whole frame at the head, or `None` while it is not all in.
     pub fn frame(&mut self) -> Option<&[u8]> {
         // Each turn drops at least one byte or leaves.
         let need = loop {
@@ -475,8 +434,7 @@ impl Assembler {
     }
 }
 
-/// What a frame must carry to take a receive slot: the device tag, the boot
-/// id and a counter above the last verified one ([`Ingress::filter`]).
+/// Device tag, boot id, and a counter above the last verified one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Filter {
     pub dev: [u8; 4],
@@ -485,15 +443,12 @@ pub struct Filter {
 }
 
 impl Ingress {
-    /// The checks a frame passes before it takes a slot, as of now.
     pub fn filter(&self) -> Filter {
         Filter { dev: self.dev, boot: self.boot, seq_floor: self.seq_floor }
     }
 }
 
-/// The checks [`Ingress::step`] runs before the tag, alone: magic, version,
-/// kind, exact length, reserved bytes, device tag, boot id, a counter above
-/// the floor. No key, no hash: the transports run it on every frame.
+/// The checks before the tag. No key and no hash.
 pub fn prefilter(frame: &[u8], f: &Filter) -> Result<(), Why> {
     if cfg!(feature = "estop-ingress-no-push-filter-canary") {
         return Ok(());
@@ -511,15 +466,12 @@ pub fn prefilter(frame: &[u8], f: &Filter) -> Result<(), Why> {
     Ok(())
 }
 
-/// Is `frame` a STOP by its kind byte? The cheap look a pass takes to judge
-/// stops before the rest of its frames.
+/// Kind byte only, so a pass can judge stops before the other frames.
 pub fn is_stop(frame: &[u8]) -> bool {
     frame.len() > OFF_KIND && frame[..2] == MAGIC && frame[OFF_KIND] == KIND_STOP
 }
 
-/// What the verified sender's slot keeps when two of its frames meet there: a
-/// STOP over anything, a RELEASE over a heartbeat (the station's heartbeats
-/// keep coming while it sends the release), the newest of a rank.
+/// STOP over anything, RELEASE over a heartbeat (heartbeats keep arriving while the release is sent), else the newest.
 fn rank(frame: &[u8]) -> u8 {
     match frame.get(OFF_KIND) {
         _ if is_stop(frame) => 2,
@@ -532,7 +484,6 @@ fn seq_of(frame: &[u8]) -> u64 {
     frame.get(OFF_SEQ..OFF_SEQ + 8).map_or(0, |b| be64(b, 0))
 }
 
-/// One received frame and where it came from (`S`, the transport's own).
 #[derive(Clone, Copy)]
 pub struct Received<S: Copy> {
     pub src: S,
@@ -552,8 +503,7 @@ impl<S: Copy> Received<S> {
     }
 }
 
-/// Refusals a transport counted since the last pass, by code, with the
-/// counter of the first one's frame.
+/// Refusals since the last pass, by code. `detail` is the first one's frame counter.
 #[derive(Clone, Copy)]
 pub struct Drops {
     counts: [u32; refusal::CODES],
@@ -574,7 +524,6 @@ impl Drops {
         }
     }
 
-    /// `(code, how many, the first one's detail)` of every code counted.
     pub fn iter(&self) -> impl Iterator<Item = (u8, u32, u64)> + '_ {
         (0..refusal::CODES).filter(|&c| self.counts[c] != 0).map(|c| (c as u8, self.counts[c], self.detail[c]))
     }
@@ -584,8 +533,7 @@ impl Drops {
     }
 }
 
-/// What a pass takes out of one [`Inbox`]: the verified sender's frame first,
-/// then the STOPs, then the rest.
+/// The verified sender's frame, then the STOPs, then the rest.
 pub struct Taken<S: Copy, const N: usize> {
     frames: [Option<Received<S>>; N],
     peer: Option<Received<S>>,
@@ -598,15 +546,8 @@ impl<S: Copy, const N: usize> Taken<S, N> {
     }
 }
 
-/// One transport's frames since the last pass: `N` shared slots and one for
-/// the sender whose tag last verified. A frame takes a slot only once it
-/// passed [`prefilter`] against the [`Filter`] the pass published, so junk
-/// never does; a STOP on full slots takes the place of a frame of another
-/// kind; the verified sender's newest frame keeps its own slot (a STOP there
-/// is not displaced by another kind, nor a RELEASE by a heartbeat: the frame
-/// it does not displace takes a shared slot). Everything refused is counted by
-/// code.
-/// The pass judges at most `N + 1` frames of it, each with its tag.
+/// `N` shared slots plus one for the sender whose tag last verified. A frame needs [`prefilter`] first.
+/// A STOP takes a full slot from another kind. In the peer slot a STOP stays over anything and a RELEASE over a heartbeat.
 #[derive(Clone, Copy)]
 pub struct Inbox<S: Copy + PartialEq, const N: usize> {
     slots: [Option<Received<S>>; N],
@@ -624,7 +565,6 @@ impl<S: Copy + PartialEq, const N: usize> Default for Inbox<S, N> {
 }
 
 impl<S: Copy + PartialEq, const N: usize> Inbox<S, N> {
-    /// The most frames one pass takes out of it.
     pub const FRAMES_PER_PASS: usize = N + 1;
 
     /// Takes nothing until the pass publishes a [`Filter`]: no key, no slot.
@@ -632,7 +572,6 @@ impl<S: Copy + PartialEq, const N: usize> Inbox<S, N> {
         Self { slots: [None; N], n: 0, peer_slot: None, peer: None, filter: None, drops: Drops::new() }
     }
 
-    /// What the next frames are held to, and who verified last.
     pub fn publish(&mut self, filter: Option<Filter>, peer: Option<S>) {
         self.filter = filter;
         self.peer = peer;
@@ -675,7 +614,6 @@ impl<S: Copy + PartialEq, const N: usize> Inbox<S, N> {
         }
     }
 
-    /// Everything since the last pass, and the inbox is empty again.
     pub fn take(&mut self) -> Taken<S, N> {
         let n = core::mem::take(&mut self.n);
         let mut frames = [None; N];
@@ -695,8 +633,7 @@ impl<S: Copy + PartialEq, const N: usize> Inbox<S, N> {
     }
 }
 
-/// One [`Inbox`] per transport (`transport() - 1`), so a flood on one cannot
-/// take the slots of another.
+/// One [`Inbox`] per transport (`transport() - 1`). A flood on one cannot fill another.
 #[derive(Clone, Copy)]
 pub struct Lanes<S: Copy + PartialEq, const N: usize, const L: usize> {
     lanes: [Inbox<S, N>; L],
@@ -709,7 +646,6 @@ impl<S: Source + PartialEq, const N: usize, const L: usize> Default for Lanes<S,
 }
 
 impl<S: Source + PartialEq, const N: usize, const L: usize> Lanes<S, N, L> {
-    /// The most frames one pass takes out of all of them.
     pub const FRAMES_PER_PASS: usize = (N + 1) * L;
 
     pub const fn new() -> Self {
@@ -729,9 +665,7 @@ impl<S: Source + PartialEq, const N: usize, const L: usize> Lanes<S, N, L> {
     }
 }
 
-/// The dead-man: armed by a heartbeat that answered a current challenge,
-/// fired by silence longer than its timeout. It fires once and stays disarmed
-/// until the next such heartbeat, so a link that comes back arms it again.
+/// Armed by a heartbeat that answered a current challenge. Fires once on silence past the timeout, then stays disarmed until the next such heartbeat.
 pub struct Deadman {
     timeout: u64,
     last: Option<u64>,
@@ -751,7 +685,7 @@ impl Deadman {
         self.last.is_some()
     }
 
-    /// True once when the silence since the last heartbeat passed the timeout.
+    /// True once, then disarmed.
     pub fn expired(&mut self, now: u64) -> bool {
         if cfg!(feature = "estop-deadman-off-canary") {
             return false;
@@ -766,8 +700,7 @@ impl Deadman {
     }
 }
 
-/// At most one Ed25519 verification per `gap` ticks: a tag-valid flood of
-/// releases (a stolen stop key) cannot hold the task in signature checks.
+/// At most one Ed25519 verification per `gap` ticks. A tag-valid flood from a stolen stop key cannot sit in signature checks.
 pub struct ReleaseGap {
     gap: u64,
     last: Option<u64>,
@@ -778,7 +711,7 @@ impl ReleaseGap {
         Self { gap, last: None }
     }
 
-    /// May a verification run at `now`? Taking it starts the next gap.
+    /// Taking a verification starts the next gap.
     pub fn take(&mut self, now: u64) -> bool {
         let free = match self.last {
             Some(t) => now.saturating_sub(t) >= self.gap || cfg!(feature = "estop-ingress-release-gap-canary"),
@@ -791,17 +724,14 @@ impl ReleaseGap {
     }
 }
 
-/// Why the ingress refused something, as `Rule::EstopIngress` records it:
-/// the frame's [`Why`] (1..=13), then what the kernel refused after the step.
+/// `Rule::EstopIngress` codes: a frame's [`Why`] is 1..=13, then what the kernel refused after the step.
 pub mod refusal {
     /// A second release inside the gap, or in the same pass as another.
     pub const RELEASE_GAP: u8 = 14;
     pub const RELEASE_NOT_LATCHED: u8 = 15;
-    /// The operator's warrant did not verify (the record's `ordinal` is the
-    /// cause, `estop::ReleaseDenial::code`).
+    /// The warrant did not verify. The record's `ordinal` is `estop::ReleaseDenial::code`.
     pub const RELEASE_DENIED: u8 = 16;
-    /// The latch was not armed at the warrant's arming when the rule ran: a
-    /// stop landed while the warrant was verified.
+    /// A stop landed while the warrant was verified, so the latch was no longer at that arming.
     pub const RELEASE_RACED: u8 = 17;
     pub const RING_FULL: u8 = 18;
     pub const NO_KEY: u8 = 19;
@@ -809,24 +739,20 @@ pub mod refusal {
     pub const RELEASE_OFF: u8 = 20;
     /// The key is there and the entropy pool gave no boot id yet.
     pub const NO_ENTROPY: u8 = 21;
-    /// Not a refusal: the warrant released the latch (an `Admit` record).
+    /// Not a refusal. The warrant released the latch (an `Admit` record).
     pub const RELEASED: u8 = 22;
-    /// A held source still asserted its condition: the latch took the next
-    /// arming instead (the record's `ordinal` is that source's action code).
+    /// A held source was still asserted, so the latch took the next arming. `ordinal` is that source's action code.
     pub const RELEASE_RELATCHED: u8 = 23;
     /// The warrant names a held source this kernel has none of.
     pub const RELEASE_UNKNOWN_SOURCE: u8 = 24;
-    /// Codes [`super::DropLog`] counts.
     pub const CODES: usize = 25;
 
-    /// The refusals of a RELEASE frame whose tag verified: each one is a
-    /// record, not only the 1st, 10th, 100th...
+    /// A verified RELEASE refusal. Each one is a record, not only the 1st, 10th, 100th.
     pub const fn of_a_release(code: u8) -> bool {
         matches!(code, 12 | 13 | RELEASE_GAP | RELEASE_NOT_LATCHED | RELEASE_OFF)
     }
 }
 
-/// The record code of a dropped frame.
 pub const fn why_code(w: Why) -> u8 {
     match w {
         Why::Magic => 1,
@@ -845,14 +771,10 @@ pub const fn why_code(w: Why) -> u8 {
     }
 }
 
-/// Refusals counted by code since boot, and the records they are owed: the
-/// 1st, 10th, 100th... of each code, with its ordinal, so a flood costs a
-/// handful of records and the record still says how large it was. A marker
-/// waits until [`Self::flush`] has room for it, so none is lost to a pass
-/// that reached more of them than it writes.
+/// Counts since boot. The 1st, 10th, 100th... of each code is owed a record, and a marker waits until [`Self::flush`] has room.
 pub struct DropLog {
     counts: [u32; refusal::CODES],
-    /// The next marker of each code, 0 past the last one a `u32` holds.
+    /// Next marker of each code. 0 past the last one a `u32` holds.
     next: [u32; refusal::CODES],
     /// Transport and detail of the refusal that reached `next`, until written.
     pending: [Option<(u32, u64)>; refusal::CODES],
@@ -877,7 +799,7 @@ impl DropLog {
         }
     }
 
-    /// Count `n` refusals of `code` on `transport`: how many there were before them.
+    /// How many of `code` there were before these `n`.
     pub fn note_n(&mut self, code: u8, transport: u32, n: u32, detail: u64) -> u32 {
         let c = code as usize;
         let Some(count) = self.counts.get_mut(c) else { return u32::MAX };
@@ -894,8 +816,7 @@ impl DropLog {
         self.counts.get(code as usize).copied().unwrap_or(0)
     }
 
-    /// Hand out the markers reached and not yet written, as many as `out`
-    /// holds, the codes taken in turn: how many.
+    /// Markers reached and not yet written, as many as `out` holds. Codes are taken in turn. Returns how many.
     pub fn flush(&mut self, out: &mut [Record]) -> usize {
         let mut k = 0;
         let mut step = 0;
@@ -916,13 +837,11 @@ impl DropLog {
     }
 }
 
-/// Where a received frame came from, as far as the pass needs it.
 pub trait Source: Copy {
     /// The record's subject: 1 Ethernet, 2 UDP, 3 the serial line.
     fn transport(&self) -> u32;
 }
 
-/// One `Rule::EstopIngress` record for the caller to write.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Record {
     pub transport: u32,
@@ -933,24 +852,20 @@ pub struct Record {
     pub detail: u64,
 }
 
-/// The records one pass hands out at most, of each kind.
 pub const PASS_RECORDS: usize = 8;
 
 const NO_RECORD: Record = Record { transport: 0, why: 0, ordinal: 0, detail: 0 };
 
-/// What a pass decided, for the caller to act on once its locks are dropped.
+/// What a pass decided. The caller acts after it drops its locks.
 pub struct Verdicts<S: Copy> {
     /// The first verified STOP and its reason byte.
     pub stop: Option<(S, u8)>,
-    /// The one release candidate of the pass, for the caller to verify and
-    /// hand to the release rule ([`Judge`]).
+    /// The one release candidate of the pass.
     pub release: Option<(S, Release)>,
-    /// The markers owed (the 1st, 10th, 100th... of each code).
+    /// Markers owed: the 1st, 10th, 100th... of each code.
     pub records: [Record; PASS_RECORDS],
     pub nrec: usize,
-    /// The refusals of verified RELEASE frames that are not a marker, each
-    /// one a record of its own ([`refusal::of_a_release`]); past
-    /// [`PASS_RECORDS`] in one pass they are counted in `more_refused`.
+    /// Verified RELEASE refusals that are not a marker ([`refusal::of_a_release`]). Past [`PASS_RECORDS`] they count in `more_refused`.
     pub refused: [Record; PASS_RECORDS],
     pub nrefused: usize,
     pub more_refused: u32,
@@ -984,7 +899,6 @@ impl<S: Copy> Default for Verdicts<S> {
     }
 }
 
-/// Is the `n`th refusal of a code one of the markers (1, 10, 100...)?
 const fn is_marker(n: u32) -> bool {
     let mut m = 1u32;
     loop {
@@ -998,16 +912,8 @@ const fn is_marker(n: u32) -> bool {
     }
 }
 
-/// The judgement a pass runs over its [`Ingress`]'s actions: the dead-man its
-/// heartbeats feed, the release gap, and the refusals counted and picked for
-/// the record.
-///
-/// A RELEASE frame whose tag verified, under the current arming and above the
-/// nonce floor, on a latched robot, with Kconfig `ESTOP_INGRESS_RELEASE`, and
-/// the first of its pass outside the release gap, goes out as the pass's
-/// [`Verdicts::release`]. The tag only gates the Ed25519 verification: the
-/// warrant (`AZOS-RELEASE-v3`) signs the arming itself, so a holder of the
-/// stop key cannot move an honest signature to another arming.
+/// Dead-man, release gap, and which refusals get a record.
+/// The stop-key tag does not bind a release: the warrant (`AZOS-RELEASE-v3`) signs the arming, so a stolen stop key cannot move an honest signature onto another arming.
 pub struct Judge {
     pub deadman: Deadman,
     gap: ReleaseGap,
@@ -1024,13 +930,12 @@ impl Judge {
         &self.drops
     }
 
-    /// Count one refusal; the 1st, 10th, 100th... of a code is owed a record.
+    /// The 1st, 10th, 100th... of a code is owed a record.
     pub fn refuse(&mut self, transport: u32, code: u8, detail: u64) {
         self.drops.note_n(code, transport, 1, detail);
     }
 
-    /// [`Self::refuse`] a verified RELEASE frame: one that is not a marker is
-    /// a record of the pass's own.
+    /// A verified RELEASE that is not a marker is a record of this pass.
     fn refuse_release<S: Copy>(&mut self, transport: u32, code: u8, nonce: u64, out: &mut Verdicts<S>) {
         let n = self.drops.note_n(code, transport, 1, nonce).saturating_add(1);
         if is_marker(n) || cfg!(feature = "estop-ingress-release-metered-canary") {
@@ -1045,9 +950,7 @@ impl Judge {
         }
     }
 
-    /// Count what a transport refused since the last pass, one note per
-    /// code; what came before the ingress was armed counts as `unarmed`
-    /// ([`refusal::NO_KEY`] or [`refusal::NO_ENTROPY`]).
+    /// What came in before the ingress was armed counts as `unarmed` ([`refusal::NO_KEY`] or [`refusal::NO_ENTROPY`]).
     pub fn refuse_drops(&mut self, transport: u32, drops: &Drops, unarmed: u8) {
         for (code, n, detail) in drops.iter() {
             let code = if code == refusal::NO_KEY { unarmed } else { code };
@@ -1055,13 +958,12 @@ impl Judge {
         }
     }
 
-    /// The records owed, as many as a pass writes.
     pub fn flush<S: Copy>(&mut self, out: &mut Verdicts<S>) {
         out.nrec = self.drops.flush(&mut out.records);
     }
 
-    /// Judge one frame from `src`; `true` when its tag verified.
-    #[allow(clippy::too_many_arguments)]
+    /// `true` when the tag verified.
+    #[allow(clippy::too_many_arguments, reason = "the frame, the view and the latch state are separate inputs of one judgment")]
     pub fn judge<S: Source>(&mut self, ing: &mut Ingress, src: S, frame: &[u8], view: &View, latched: bool, now: u64,
                             out: &mut Verdicts<S>) -> bool {
         let t = src.transport();
@@ -1101,9 +1003,7 @@ impl Judge {
     }
 }
 
-// HMAC-SHA256 is stubbed (`kani_stub`): each proof holds for every tag
-// function, and the stub's arguments (key, device, body) tie the verdict to
-// the frame's bytes.
+// HMAC-SHA256 is stubbed (`kani_stub`): each proof holds for every tag function, and the stub's arguments tie the verdict to the frame's bytes.
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
@@ -1133,9 +1033,7 @@ mod kani_proofs {
         View { arming: kani::any(), nonce_floor: kani::any() }
     }
 
-    /// The tag check the step ran, as the stub saw it: one call, over this
-    /// ingress's key and device and this frame's bytes before the tag, and the
-    /// frame's tag is the stub's answer.
+    /// One stub call, over this key, this device and the bytes before the tag, and the frame's tag is the stub's answer.
     fn tag_was_verified(ing: &Ingress, frame: &[u8]) -> bool {
         let need = match frame.get(OFF_KIND).and_then(|&k| len_of(k)) {
             Some(n) if n == frame.len() => n,
@@ -1156,8 +1054,6 @@ mod kani_proofs {
         be64(frame, OFF_SEQ)
     }
 
-    /// `parse` is total over every byte string up to the largest a transport
-    /// buffer holds, and what it accepts has the exact length of its kind.
     #[kani::proof]
     #[kani::unwind(10)]
     fn parse_is_total_over_a_fixed_buffer() {
@@ -1175,7 +1071,6 @@ mod kani_proofs {
         }
     }
 
-    /// `step` is total over every frame up to 208 bytes and any state.
     #[kani::proof]
     #[kani::unwind(120)]
     #[kani::stub(hmac_sha256, hmac_stub)]
@@ -1189,8 +1084,6 @@ mod kani_proofs {
         assert!(ing.mac_left <= ing.mac_budget);
     }
 
-    /// No `Stop` (and no heartbeat, no release candidate) unless the frame's
-    /// tag was checked against its own bytes and matched.
     #[kani::proof]
     #[kani::unwind(120)]
     #[kani::stub(hmac_sha256, hmac_stub)]
@@ -1215,8 +1108,6 @@ mod kani_proofs {
         }
     }
 
-    /// The sequence floor never goes down, and moves only to the `seq` of a
-    /// frame whose tag verified and which was above it.
     #[kani::proof]
     #[kani::unwind(120)]
     #[kani::stub(hmac_sha256, hmac_stub)]
@@ -1237,10 +1128,6 @@ mod kani_proofs {
         }
     }
 
-    /// The step never releases: a RELEASE frame yields at most a candidate for
-    /// the signature check, and only under a verified tag, the current arming
-    /// and a nonce above the floor; every other kind yields none. `Action` has
-    /// no variant that clears the latch (the match below is exhaustive).
     #[kani::proof]
     #[kani::unwind(120)]
     #[kani::stub(hmac_sha256, hmac_stub)]
@@ -1276,10 +1163,6 @@ mod kani_proofs {
         }
     }
 
-    /// The pass hands out a release only for a RELEASE frame its step made a
-    /// candidate of (the harness above), on a latched robot, with Kconfig
-    /// `ESTOP_INGRESS_RELEASE`, outside the release gap, and at most one per
-    /// pass; with the option off, never.
     #[kani::proof]
     #[kani::unwind(120)]
     #[kani::stub(hmac_sha256, hmac_stub)]

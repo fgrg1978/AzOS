@@ -36,6 +36,7 @@ static BUDDY: SpinLock<Buddy> = SpinLock::new(Buddy::new());
 static DESCS: AtomicPtr<FrameDesc> = AtomicPtr::new(core::ptr::null_mut());
 static FIRST_PFN: AtomicUsize = AtomicUsize::new(0);
 static FRAME_COUNT: AtomicUsize = AtomicUsize::new(0);
+static RESERVED_FLOOR: AtomicUsize = AtomicUsize::new(0);
 
 /// One lock each. Never held across `BUDDY` or the caches: reserve a place, drop the lock, take the frame, and put the place back on failure.
 static ZONE_LISTS: [SpinLock<ZoneList>; ZONES] = [const { SpinLock::new(ZoneList::new()) }; ZONES];
@@ -131,26 +132,25 @@ pub fn init(mem_start: usize, mem_size: usize, kernel_end: usize) -> bool {
     DESCS.store(descs, Ordering::Relaxed);
     FIRST_PFN.store(first, Ordering::Relaxed);
     FRAME_COUNT.store(count, Ordering::Relaxed);
+    RESERVED_FLOOR.store(array_end, Ordering::Relaxed);
 
     let t = table();
     BUDDY.lock_irqsave().release_range(&t, Pfn::from_phys(array_end), Pfn(end));
     true
 }
 
-/// What the boot lets stand of the firmware's RAM claim.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VettedRam {
-    pub base: usize,
-    pub size: usize,
-    pub clamped: bool,
-    pub trimmed: bool,
-}
+pub use azos_memory_api::{RamRefusal, VettedRam};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RamRefusal {
-    Empty,
-    ImageOutside,
-    ImageOnWindow,
+/// Kernel provider for the firmware RAM contract.
+pub struct Pmm;
+
+impl azos_memory_api::FirmwareRam for Pmm {
+    fn vet_range(
+        base: usize, size: usize, ceiling: u64, image: (usize, usize),
+        check_windows: bool, windows: &[(u64, u64)],
+    ) -> Result<VettedRam, RamRefusal> {
+        vet_range(base, size, ceiling, image, check_windows, windows)
+    }
 }
 
 /// `ceiling` (bytes, 0 = none) cuts from the top. With `check_windows`, device windows drop the side away from the kernel image. A claim that misses the image, or a window over it, is refused.
@@ -302,42 +302,80 @@ pub fn alloc(order: usize, _colour_mask: u32, _node: u32) -> Option<Pfn> {
     BUDDY.lock_irqsave().alloc(&table(), order)
 }
 
-/// `F_CACHED`: free, on nobody's list yet.
-fn claim(pfn: Pfn, order: usize) -> KResult<()> {
+/// `F_CACHED`: free, on nobody's list yet. `want` is `F_ALLOCATED` (a free) or `F_RESERVED` (a release).
+fn claim(pfn: Pfn, order: usize, want: u32) -> KResult<()> {
     let t = table();
     if order > MAX_ORDER { return Err(KernelError::InvalidArg); }
     if pfn.0 & ((1 << order) - 1) != 0 { return Err(KernelError::NotAligned); }
     let Some(i0) = t.index(pfn) else { return Err(KernelError::InvalidArg) };
     if i0 + (1 << order) > t.len() { return Err(KernelError::InvalidArg); }
+    let back = want;
+    let want = if cfg!(feature = "pmm-claim-reserved-canary") { want | F_RESERVED } else { want };
     for i in i0..i0 + (1 << order) {
         let f = t.at(i).state();
         if f & (F_FREE | F_CACHED) != 0 { return Err(KernelError::DoubleFree); }
-        if f & F_PINNED != 0 { return Err(KernelError::InvalidArg); }
-        if f & (F_RESERVED | F_ALLOCATED) == 0 { return Err(KernelError::InvalidArg); }
+        if f & F_PINNED != 0 || f & want == 0 { return Err(KernelError::InvalidArg); }
     }
     for i in i0..i0 + (1 << order) {
         let d = t.at(i);
         let f = d.state();
-        let ok = f & (F_FREE | F_CACHED | F_PINNED) == 0
+        let ok = f & (F_FREE | F_CACHED | F_PINNED) == 0 && f & want != 0
             && d.flags.compare_exchange(f, F_CACHED, Ordering::AcqRel, Ordering::Relaxed).is_ok();
         if !ok {
-            // Lost the race: put back what this call already claimed.
-            for j in i0..i {
-                t.at(j).flags.store(F_ALLOCATED, Ordering::Relaxed);
-            }
+            unclaim(i0, i - i0, back);
             return Err(KernelError::DoubleFree);
         }
     }
     Ok(())
 }
 
-/// `NotAligned` when `pfn` is not a multiple of `2^order`. `InvalidArg` when not managed, pinned, or neither allocated nor reserved. `DoubleFree` when already free.
-pub fn free(pfn: Pfn, order: usize) -> KResult<()> {
+/// Gives `n` frames from index `i0`, claimed `F_CACHED`, back their state `back`. A frame whose state moved meanwhile keeps the new one.
+pub(crate) fn unclaim(i0: usize, n: usize, back: u32) {
+    let t = table();
+    for i in i0..i0 + n {
+        let _ = t.at(i).flags.compare_exchange(F_CACHED, back, Ordering::Release, Ordering::Relaxed);
+    }
+}
+
+static BAD_FREES: AtomicUsize = AtomicUsize::new(0);
+static LAST_BAD_FREE: AtomicUsize = AtomicUsize::new(0);
+
+/// A free the frame's state refuses (Linux `bad_page`): the frames stay out of the lists, and
+/// `PMM_BAD_FREE_HALT` halts, since an owner's book-keeping or a descriptor is corrupt.
+#[inline(never)]
+fn bad_free(phys: usize, frames: usize, e: KernelError) {
+    if !cfg!(feature = "pmm-bad-free-uncounted-canary") {
+        BAD_FREES.fetch_add(1, Ordering::Relaxed);
+        LAST_BAD_FREE.store(phys, Ordering::Relaxed);
+    }
+    if azos_limits::PMM_BAD_FREE_HALT {
+        panic!("pmm: bad free of {frames} frame(s) at {phys:#x}: {e:?}");
+    }
+}
+
+/// How many frees were refused, and the address of the last one.
+pub fn bad_frees() -> (usize, usize) {
+    (BAD_FREES.load(Ordering::Relaxed), LAST_BAD_FREE.load(Ordering::Relaxed))
+}
+
+/// What a free takes: managed, allocated and not pinned.
+pub fn is_freeable(phys: usize) -> bool {
+    frame_state(phys).is_some_and(|f| f & (F_ALLOCATED | F_PINNED) == F_ALLOCATED)
+}
+
+/// A block this kernel allocated. A refusal is reported by [`bad_free`].
+pub fn free(pfn: Pfn, order: usize) {
+    if let Err(e) = try_free(pfn, order) { bad_free(pfn.phys(), 1 << order, e) }
+}
+
+/// `NotAligned` when `pfn` is not a multiple of `2^order`. `InvalidArg` when not managed, pinned, or not allocated. `DoubleFree` when already free.
+#[must_use = "a refused free is a corrupt frame: `free` reports it"]
+pub fn try_free(pfn: Pfn, order: usize) -> KResult<()> {
     #[cfg(feature = "pt-pool")]
     if crate::ptpool::overlaps(pfn.0 * PAGE_SIZE, PAGE_SIZE << order) {
         return Err(KernelError::PermissionDenied);
     }
-    claim(pfn, order)?;
+    claim(pfn, order, F_ALLOCATED)?;
     let t = table();
     let i0 = t.index(pfn).expect("claimed");
     if order == 0 && zone_free(&t, i0) {
@@ -503,8 +541,28 @@ pub fn zero_frame(addr: PhysAddr) {
     zero_new_page(addr)
 }
 
+/// A run this kernel allocated. A refusal is reported by [`bad_free`].
+pub fn free_run(addr: PhysAddr, n: usize) {
+    if let Err(e) = try_free_run(addr, n) { bad_free(addr.as_usize(), n, e) }
+}
+
 /// Nothing is freed when any frame of the run is not allocated.
-pub fn free_run(addr: PhysAddr, n: usize) -> KResult<()> {
+#[must_use = "a refused free is a corrupt frame: `free_run` reports it"]
+pub fn try_free_run(addr: PhysAddr, n: usize) -> KResult<()> {
+    give_run(addr, n, F_ALLOCATED)
+}
+
+/// Frames the boot reserved (`reserve_range`) and no longer needs. Never the frame table's own.
+pub fn release_reserved(addr: PhysAddr, n: usize) {
+    let r = if addr.as_usize() < RESERVED_FLOOR.load(Ordering::Relaxed) {
+        Err(KernelError::InvalidArg)
+    } else {
+        give_run(addr, n, F_RESERVED)
+    };
+    if let Err(e) = r { bad_free(addr.as_usize(), n, e) }
+}
+
+fn give_run(addr: PhysAddr, n: usize, want: u32) -> KResult<()> {
     let phys = addr.as_usize();
     #[cfg(feature = "pt-pool")]
     if crate::ptpool::overlaps(phys, n.saturating_mul(PAGE_SIZE)) {
@@ -515,10 +573,9 @@ pub fn free_run(addr: PhysAddr, n: usize) -> KResult<()> {
     }
     let lo = Pfn::from_phys(phys);
     for i in 0..n {
-        if let Err(e) = claim(Pfn(lo.0 + i), 0) {
-            let t = table();
-            for j in 0..i {
-                t.at(t.index(Pfn(lo.0 + j)).expect("claimed")).flags.store(F_ALLOCATED, Ordering::Relaxed);
+        if let Err(e) = claim(Pfn(lo.0 + i), 0, want) {
+            if i > 0 {
+                unclaim(table().index(lo).expect("claimed"), i, want);
             }
             return Err(e);
         }
@@ -532,7 +589,13 @@ pub fn free_run(addr: PhysAddr, n: usize) -> KResult<()> {
     Ok(())
 }
 
-pub fn free_page(addr: PhysAddr) -> KResult<()> {
+/// A page this kernel allocated. A refusal is reported by [`bad_free`].
+pub fn free_page(addr: PhysAddr) {
+    if let Err(e) = try_free_page(addr) { bad_free(addr.as_usize(), 1, e) }
+}
+
+#[must_use = "a refused free is a corrupt frame: `free_page` reports it"]
+pub fn try_free_page(addr: PhysAddr) -> KResult<()> {
     let phys = addr.as_usize();
     // A page of the kernel half's pool is never the allocator's.
     #[cfg(feature = "pt-pool")]
@@ -545,7 +608,7 @@ pub fn free_page(addr: PhysAddr) -> KResult<()> {
     if !addr.is_page_aligned() {
         return Err(KernelError::NotAligned);
     }
-    free(Pfn::from_phys(phys), 0)
+    try_free(Pfn::from_phys(phys), 0)
 }
 
 pub fn total_pages() -> usize {
@@ -658,7 +721,7 @@ pub fn release_dma_pool() {
     let pages = DMA_POOL_PAGES.swap(0, Ordering::AcqRel);
     let base = DMA_POOL_BASE.swap(0, Ordering::AcqRel);
     for i in 0..pages {
-        let _ = free_page(PhysAddr::new(base + i * PAGE_SIZE));
+        free_page(PhysAddr::new(base + i * PAGE_SIZE));
     }
 }
 
@@ -703,7 +766,7 @@ pub mod ktest_irq_alloc {
         if HART.load(Ordering::Acquire) != azos_arch::Cpu::hart_id(&azos_arch::ARCH) { return; }
         match super::alloc(1, super::ANY_COLOUR, super::ANY_NODE) {
             Some(p) => {
-                let _ = super::free(p, 1);
+                super::free(p, 1);
                 OK.fetch_add(1, Ordering::Relaxed);
             }
             None => { DRY.fetch_add(1, Ordering::Relaxed); }

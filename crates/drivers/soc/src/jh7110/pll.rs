@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The JH7110 PLL block (`starfive,jh7110-pll`): PLL0..2, the system clock
-//! generator's `pll0_out`..`pll2_out` inputs ([`super::clk`]).
+//! JH7110 PLL block (`starfive,jh7110-pll`). PLL0..2 feed the system clock
+//! generator as `pll0_out`..`pll2_out` ([`super::clk`]).
 //!
-//! The node has no `reg`: it is a child of the system syscon
-//! (`starfive,jh7110-sys-syscon`, `0x1303_0000` on the VisionFive 2) and its
-//! registers are the parent's. One input, the oscillator, as the node's only
-//! `clocks` entry (the binding names none).
+//! The node has no `reg`. It is a child of the system syscon
+//! (`starfive,jh7110-sys-syscon`, `0x1303_0000` on the VisionFive 2) and the
+//! registers belong to the parent. The only input is the oscillator, the
+//! node's single `clocks` entry. The binding does not name it.
 //!
-//! The fields, offsets from the syscon base (U-Boot's
-//! `drivers/clk/starfive/clk-jh7110-pll.c`, v2025.07):
+//! Offsets are from the syscon base. The map is U-Boot
+//! `drivers/clk/starfive/clk-jh7110-pll.c` (v2025.07):
 //!
 //! ```text
 //!          dacpd dsmpd  fbdiv          frac   postdiv1  pd    prediv
@@ -18,11 +18,11 @@
 //!  PLL2    0x2c:15 :16  0x2c [28:17]   0x30 [23:0] [29:28] :27  0x34 [5:0]
 //! ```
 //!
-//! `rate = osc * (fbdiv + frac / 2^24) / prediv / 2^postdiv1`: integer mode
-//! when `dacpd` and `dsmpd` both read 1 (`frac` unused), fractional when both
-//! read 0, anything else is a state the formula has no rate for. U-Boot's
-//! SPL programs PLL0 (1 GHz) and PLL2 (1188 MHz) before the kernel runs; the
-//! kernel only reads them, so the model has no `set_rate`.
+//! `rate = osc * (fbdiv + frac / 2^24) / prediv / 2^postdiv1`. Integer mode
+//! is `dacpd` and `dsmpd` both 1, and `frac` is unused. Fractional mode is
+//! both 0. Anything else has no rate. U-Boot's SPL programs PLL0 (1 GHz) and
+//! PLL2 (1188 MHz) before the kernel runs. The kernel only reads them, so
+//! this driver has no `set_rate`.
 
 use crate::clk::{ClockOps, Parent};
 use crate::{Error, Open, Result};
@@ -30,28 +30,28 @@ use azos_drvkit::Mmio;
 
 pub const PLL_COMPATIBLE: &str = "starfive,jh7110-pll";
 
-/// The binding's one input; it has no `clock-names`, so the tree resolves it
-/// by position (`clk::input_entry`).
+/// The binding's only input. No `clock-names`, so the tree resolves it by
+/// position (`clk::input_entry`).
 pub const INPUTS: &[&str] = &["osc"];
 
 const PLLS: u32 = 3;
-/// Power-down: 1 is off (`PLL_PD_OFF`), in the `frac` word of every PLL.
+/// 1 powers the PLL down (`PLL_PD_OFF`). The bit sits in every PLL's frac word.
 const PD: u32 = 1 << 27;
 const FRAC_BITS: u32 = 24;
 const FRAC_MASK: u32 = (1 << FRAC_BITS) - 1;
 const POSTDIV1_SHIFT: u32 = 28;
 const PREDIV_MASK: u32 = 0x3f;
 
-/// Where one PLL's fields sit (offsets from the syscon base).
+/// Offsets of one PLL, counted from the syscon base.
 struct Layout {
-    /// The word with `dacpd` and `dsmpd`, and their bits.
+    /// Word with `dacpd` and `dsmpd`. The next two fields are bit indices.
     dsm: usize,
     dacpd: u32,
     dsmpd: u32,
-    /// The word with `fbdiv`, and the field's shift (12 bits wide).
+    /// Word with `fbdiv`. `fbdiv_shift` is the field's shift. Width is 12 bits.
     fbdiv: usize,
     fbdiv_shift: u32,
-    /// The word with `frac`, `pd` and `postdiv1`.
+    /// Word with `frac`, `pd`, and `postdiv1`.
     frac: usize,
     prediv: usize,
 }
@@ -64,18 +64,18 @@ const LAYOUT: [Layout; PLLS as usize] = [
     Layout { dsm: 0x2c, dacpd: 15, dsmpd: 16, fbdiv: 0x2c, fbdiv_shift: 17, frac: 0x30, prediv: 0x34 },
 ];
 
-/// The PLL register model of the syscon behind `win`.
+/// PLL registers in the syscon window.
 pub struct Jh7110Pll<M> {
     win: M,
 }
 
 impl<M: Mmio> Jh7110Pll<M> {
-    /// The PLLs whose registers start at the window's base.
+    /// Offsets in `LAYOUT` are measured from the base of `win`.
     pub const fn new(win: M) -> Self {
         Jh7110Pll { win }
     }
 
-    /// From a `starfive,jh7110-pll` node: the window of its parent's `reg`.
+    /// A `starfive,jh7110-pll` node. The window is the parent's `reg`.
     pub fn from_dt(fdt: &crate::Fdt<'_>, node: crate::NodeId, open: &mut impl Open<M>) -> Option<Self> {
         if !fdt.is_available(node) || !fdt.is_compatible(node, PLL_COMPATIBLE) {
             return None;
@@ -104,7 +104,7 @@ impl<M: Mmio> ClockOps for Jh7110Pll<M> {
         Ok(Parent::Input(0))
     }
 
-    /// No gate: a PLL is powered (`pd`), which the firmware owns.
+    /// No gate bit. `pd` is power, and firmware owns it.
     fn gated(&self, _: u32) -> bool {
         false
     }
@@ -138,12 +138,12 @@ impl<M: Mmio> ClockOps for Jh7110Pll<M> {
         };
         let prediv = self.win.read32(l.prediv) & PREDIV_MASK;
         if prediv == 0 {
-            // M is 1..63: 0 is a state the formula has no rate for.
+            // prediv is 1..=63. Zero is not a divisor this formula can use.
             return Err(Error::Hardware);
         }
         let postdiv1 = (fw >> POSTDIV1_SHIFT) & 0x3;
-        // (fbdiv + frac / 2^24) in 24-bit fixed point; u128, a 32-bit parent
-        // times a 36-bit multiplier does not fit 64 bits.
+        // 24-bit fixed point. A 32-bit parent times a 36-bit multiplier
+        // overflows u64, so the product stays in u128.
         let mult = ((fbdiv as u128) << FRAC_BITS) | frac as u128;
         let div = ((prediv as u128) << postdiv1) << FRAC_BITS;
         Ok((parent_rate as u128 * mult / div) as u64)

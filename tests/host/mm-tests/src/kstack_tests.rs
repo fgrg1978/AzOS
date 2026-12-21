@@ -20,7 +20,7 @@ fn sorted_free(l: &Lists<S>) -> Vec<u32> {
 
 /// Canary: a take that leaves the slots in `pending` hands the second flusher the same batch, and `free` holds a slot twice.
 #[test]
-fn a_second_flusher_overlapping_the_first_gets_no_slot_twice() {
+fn overlap_flushers_never_duplicate_slots() {
     let mut l = parked(&[3, 4, 5, 6]);
     let (mut a, mut b) = ([0u32; 8], [0u32; 8]);
     let na = l.take_pending(&mut a);
@@ -33,7 +33,7 @@ fn a_second_flusher_overlapping_the_first_gets_no_slot_twice() {
 }
 
 #[test]
-fn a_slot_parked_during_the_invalidation_stays_pending_for_the_next_flush() {
+fn parked_slot_waits_next_flush() {
     let mut l = parked(&[1, 2, 3]);
     let mut a = [0u32; 8];
     let n = l.take_pending(&mut a);
@@ -44,7 +44,7 @@ fn a_slot_parked_during_the_invalidation_stays_pending_for_the_next_flush() {
 }
 
 #[test]
-fn a_batch_smaller_than_pending_takes_the_rest_next_round() {
+fn small_batch_flushes_remainder_next() {
     let mut l = parked(&[1, 2, 3, 4, 5]);
     let mut a = [0u32; 2];
     let mut got = Vec::new();
@@ -61,7 +61,7 @@ fn a_batch_smaller_than_pending_takes_the_rest_next_round() {
 
 /// Failed allocations park their slot with no cap: every usable slot can end up pending.
 #[test]
-fn every_usable_slot_can_be_pending_at_once() {
+fn all_usable_slots_pending() {
     let slots: Vec<u32> = (1..S as u32).collect();
     let l = parked(&slots);
     assert_eq!(l.npending, S - 1);

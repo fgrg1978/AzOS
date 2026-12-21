@@ -1,41 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What virtio-blk says on the wire and the arithmetic around it: request
-//! types, feature bits, the device-config offsets of the queue count and the
-//! discard limits, the discard segment, how many queues and slots a device
-//! gets and which queue a slot belongs to. Pure functions with no device
-//! behind them, so `tests/host/drivers-tests` runs this exact file; `blk.rs`
-//! is the driver that puts it on a virtqueue.
-//!
-//! virtio 1.2, section 5.2.
+//! Virtio-blk request types, feature bits, and queue arithmetic (virtio 1.2, section 5.2).
 
 use azos_drv_api::block::HwStatus;
 use azos_virtio_proto::blk as wire;
 
-// ── Command budgets ─────────────────────────────────────────────────────
-
-/// What a slot runs, for the status mapping and its budget.
 pub const OP_DATA: u8 = 0;
 pub const OP_FLUSH: u8 = 1;
 pub const OP_DISCARD: u8 = 2;
 
-/// **A wall-clock budget, not a spin count.** 500 ms is deliberately
-/// generous: a virtio-blk request completes in microseconds here and in low
-/// milliseconds on real storage. The budget exists to bound a *dead* device,
-/// not to police a slow one: a timeout resets the device (once per boot,
-/// `azos_drv_api::recovery`) and the next one latches the driver dead until
-/// reboot, and being late is survivable where being wrong is not.
+/// Wall-clock budget (500 ms), not a spin count. It bounds a dead device: one reset per boot (`azos_drv_api::recovery`), then the driver latches dead.
 pub const BLK_TIMEOUT_US: u64 = 500_000;
 
-/// Budget for a command whose completion time scales with device state
-/// rather than with one request: four times the per-request one.
+/// For a command whose time scales with device state, not with one request.
 pub const BLK_LONG_TIMEOUT_US: u64 = 4 * BLK_TIMEOUT_US;
 
-/// The budget of a command. A flush writes out the device's whole volatile
-/// cache; a discard (up to `max_discard_sectors` in one command) makes a flash
-/// device erase or remap blocks, which can take far longer than a read of the
-/// same size. A discard is only a hint, so it must never be the command that
-/// kills the driver: it gets the long budget too.
+/// Flush writes the whole volatile cache. Discard can erase or remap and is only a hint, so neither may be what kills the driver.
 pub const fn budget_us(op: u8) -> u64 {
     match op {
         OP_FLUSH | OP_DISCARD => BLK_LONG_TIMEOUT_US,
@@ -43,23 +23,16 @@ pub const fn budget_us(op: u8) -> u64 {
     }
 }
 
-// ── Request types and status ────────────────────────────────────────────
-
 pub use azos_virtio_proto::blk::{
     discard_segment, CFG_MAX_DISCARD_SECTORS, CFG_MAX_DISCARD_SEG, CFG_NUM_QUEUES_WORD, DISCARD_SEG_BYTES, S_OK,
     S_UNSUPP, T_DISCARD, T_FLUSH, T_IN, T_OUT,
 };
 
-/// The status byte before the device writes it.
 pub const S_PENDING: u8 = 0xFF;
-/// Driver-side only, never written by a device: the command's budget ran out
-/// and the device was reset or latched dead for it.
+/// Driver-side only, never written by a device: the budget ran out and the device was reset or latched dead.
 pub const S_TIMEOUT: u8 = 0xFE;
-/// Driver-side only: the device was reset with the command in it (another
-/// command's budget ran out).
+/// Driver-side only: the device was reset with this command still in it.
 pub const S_RESET: u8 = 0xFD;
-
-// ── Feature bits (word 0) ───────────────────────────────────────────────
 
 pub const F_RO: u32 = word0(wire::F_RO);
 pub const F_FLUSH: u32 = word0(wire::F_FLUSH);
@@ -72,23 +45,14 @@ const fn word0(bits: u64) -> u32 {
     azos_virtio_proto::feature::word(bits, 0)
 }
 
-/// `num_queues` out of the config word at [`CFG_NUM_QUEUES_WORD`].
 pub const fn num_queues_of(word: u32) -> u16 {
     (word >> 16) as u16
 }
 
-// ── Descriptors ─────────────────────────────────────────────────────────
-
-/// Descriptors a request chain takes at most: header, data (or the discard
-/// segment), status.
+/// Descriptors a request chain takes at most: header, data or discard segment, status.
 pub const DESCS_PER_REQUEST: usize = 3;
 
-// ── Queues and slots ────────────────────────────────────────────────────
-
-/// Request queues to set up: the device's `num_queues` when it offers
-/// `F_MQ` (else one), no more than `wanted` (Kconfig `VIRTIO_BLK_QUEUES`) or
-/// `cpus`, and at least one: a device that offers `F_MQ` and says 0 queues is
-/// driven through queue 0, which every device has.
+/// `num_queues` when `F_MQ` is offered, else 1, capped by `wanted` and `cpus`, and at least 1. A reported 0 still uses queue 0.
 pub fn queues_used(mq: bool, num_queues: u16, wanted: usize, cpus: usize) -> usize {
     if !mq {
         return 1;
@@ -96,37 +60,24 @@ pub fn queues_used(mq: bool, num_queues: u16, wanted: usize, cpus: usize) -> usi
     (num_queues as usize).min(wanted).min(cpus).max(1)
 }
 
-/// The slots that can be in flight: the configured number, and no more than
-/// the descriptors of the queues hold (`queue_size` entries per queue,
-/// [`DESCS_PER_REQUEST`] each).
 pub fn slots_usable(configured: usize, queues: usize, queue_size: usize) -> usize {
     configured.min(queues * (queue_size / DESCS_PER_REQUEST)).max(1)
 }
 
-/// The queue slot `tag` is submitted to.
 pub const fn queue_of(tag: usize, queues: usize) -> usize {
     tag % queues
 }
 
-/// Is `tag` in the preferred pass for a task on queue `pref`? Slots of the
-/// task's own queue come first, so two CPUs on two queues do not share a ring
-/// while a slot of their own is free.
+/// Own-queue slots first, so two CPUs do not share a ring while one of their slots is free.
 pub const fn tag_preferred(tag: usize, queues: usize, pref: usize) -> bool {
     queue_of(tag, queues) == pref
 }
 
-/// The largest discard the device takes in one request: 0 (none) unless it
-/// offers `F_DISCARD` and takes at least one segment per request.
 pub fn max_discard(offered: bool, max_sectors: u32, max_segments: u32) -> u32 {
     if offered && max_segments >= 1 { max_sectors } else { 0 }
 }
 
-// ── Completion ──────────────────────────────────────────────────────────
-
-/// What a status byte means for a request. `data`: a read or a write, for
-/// which `S_UNSUPP` is a failure; for a flush or a discard it is the device
-/// saying it has no such command. `S_TIMEOUT` and `S_RESET` are the driver's
-/// own marks for a command a timeout ended.
+/// `S_UNSUPP` fails a data command and means the device has no such command for flush or discard. `S_TIMEOUT` and `S_RESET` are the driver's own marks.
 pub fn status_of(data: bool, status: u8) -> HwStatus {
     match status {
         S_OK => HwStatus::Ok,
@@ -137,11 +88,7 @@ pub fn status_of(data: bool, status: u8) -> HwStatus {
     }
 }
 
-/// The status of a command whose used entry says the device wrote `written`
-/// bytes of its device-writable buffers: a read owes `read_len` data bytes
-/// and the status byte. A device that finishes with less left part of the
-/// staging buffer as an earlier command left it, which the reader would take
-/// for its data, so an `S_OK` it did not earn is an I/O error.
+/// A read owes `read_len` data bytes plus the status byte. Short `S_OK` is an I/O error: the unread tail of the staging buffer is stale.
 pub fn status_for_written(status: u8, read_len: usize, written: usize) -> u8 {
     if cfg!(feature = "blk-short-len-canary") {
         return status;

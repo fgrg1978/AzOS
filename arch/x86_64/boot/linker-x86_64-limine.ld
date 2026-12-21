@@ -45,15 +45,13 @@ SECTIONS
         . = ALIGN(8);
         KEEP(*(.secure_boot_pubkey))
     }
+    .azos_image_id : AT(ADDR(.azos_image_id) - KERNEL_VA_OFFSET_LITERAL) { QUAD(0) QUAD(0) QUAD(0) QUAD(0) }
     .eh_frame_hdr : AT(ADDR(.eh_frame_hdr) - KERNEL_VA_OFFSET_LITERAL) { *(.eh_frame_hdr) }
     .eh_frame : AT(ADDR(.eh_frame) - KERNEL_VA_OFFSET_LITERAL) { KEEP(*(.eh_frame)) }
     . = ALIGN(4K);
     __azos_keys_start = .;
     .azos_keys : AT(ADDR(.azos_keys) - KERNEL_VA_OFFSET_LITERAL) { KEEP(*(.azos_keys)) }
     __azos_keys_end = .;
-    .azos_ktest : AT(ADDR(.azos_ktest) - KERNEL_VA_OFFSET_LITERAL) {
-        __start_azos_ktest = .; KEEP(*(azos_ktest)) __stop_azos_ktest = .;
-    }
     . = ALIGN(8);
     .azos_patch : AT(ADDR(.azos_patch) - KERNEL_VA_OFFSET_LITERAL)
     {
@@ -61,6 +59,10 @@ SECTIONS
         KEEP(*(.azos_patch))
         KEEP(*(__patchable_function_entries))
         __azos_patch_end = .;
+    }
+    /* Relocatable entries carry SHF_WRITE. Put them on their own pages within the boot's RO range. */
+    .azos_ktest : AT(ADDR(.azos_ktest) - KERNEL_VA_OFFSET_LITERAL) ALIGN(4K) {
+        __start_azos_ktest = .; KEEP(*(azos_ktest)) __stop_azos_ktest = .;
     }
     _rodata_end = .;
 

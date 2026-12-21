@@ -1,18 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for `azos_soc`: the device-tree reader and consumer lookup,
-//! the five frameworks over mock providers, and the JH7110 register models
-//! against hand-written traces.
+//! Host-side tests for `azos_soc`.
 
-// The DesignWare I2C bring-up (crates/drivers/bus), pulled in by path as
-// drivers-tests does: the VisionFive 2 rows feed it the rate the clock tree
-// resolves (`vf2_clock_tests`).
+// VisionFive 2 rows feed the DesignWare I2C the rate the clock tree resolves.
 #[cfg(test)]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The harness includes the transaction helpers without all I2C controller paths")]
 #[path = "../../../../crates/drivers/bus/src/i2c_txn.rs"]
 mod i2c_txn;
 #[cfg(test)]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The register mock exercises only selected DesignWare I2C operations")]
 #[path = "../../../../crates/drivers/bus/src/i2c_dw.rs"]
 mod i2c_dw;
 

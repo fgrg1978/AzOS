@@ -4,7 +4,6 @@
 
 use azos_abi::cap::{CapKind, CapPerms};
 use azos_devif::power::runtime::{self, badge_key, ENDPOINT_PREFIX, DEVICES};
-use azos_topology::MaybeStr;
 
 use crate::cap_seed::seed_one_cap;
 use crate::cap_store;
@@ -38,9 +37,16 @@ fn every_device_has_one_server_row_and_the_power_row_calls_it() {
             continue;
         }
         let serving: Vec<_> = grants.iter().filter(|(_, p)| p.contains(CapPerms::READ)).collect();
-        assert_eq!(serving.len(), 1, "{target}: one server, got {grants:?}");
-        assert_eq!(serving[0].0, server, "{target} is served by the device's own driver row");
+        let ships = name == "ina" || azos_limits::USERSPACE_GPIODRV;
+        assert_eq!(serving.len(), usize::from(ships), "{target}: one server where its driver ships, got {grants:?}");
+        if ships {
+            assert_eq!(serving[0].0, server, "{target} is served by the device's own driver row");
+        }
         let calling: Vec<_> = grants.iter().filter(|(_, p)| !p.contains(CapPerms::READ)).collect();
+        if crate::optional_row(&topo, b"POWER.ELF", azos_limits::USERSPACE_POWER).is_none() {
+            assert!(calling.is_empty(), "{target}: a caller without the power service: {grants:?}");
+            continue;
+        }
         assert_eq!(calling.len(), 1, "{target}: one caller, got {grants:?}");
         assert_eq!(calling[0].0, b"POWER.ELF", "{target} is called by the power service");
         assert_eq!(calling[0].1, CapPerms::EXEC, "the power service controls the device, nothing more");
@@ -61,7 +67,7 @@ fn the_power_row_is_badged_with_each_devices_key_and_its_classes() {
     let _g = crate::harness::serial();
     crate::endpoint::__endpoint_reset_for_tests();
     let topo = azos_topology::default_minimal();
-    let row = topo.find_task(&MaybeStr::from_bytes(b"POWER.ELF")).expect("POWER.ELF row");
+    let Some(row) = crate::optional_row(&topo, b"POWER.ELF", azos_limits::USERSPACE_POWER) else { return };
     let tid = fresh_tid();
     for c in topo.caps_of(row) {
         let _ = seed_one_cap(tid, c.kind, c.perms, c.target.as_str());

@@ -176,15 +176,12 @@ fn rsp_case(rsp: &str, buf_burst: u16) -> Result<(), Error> {
 
 #[test]
 fn response_size_is_bounded() {
-    // Declares 0x0BB8 bytes into a 256-byte buffer.
     let mut big = String::from("80 01 00 00 0B B8 00 00 00 00");
     for _ in 0..16 {
         big.push_str(" 00");
     }
     assert_eq!(rsp_case(&big, 8), Err(Error::BadResponseSize));
-    // Declares less than a header.
     assert_eq!(rsp_case("80 01 00 00 00 04 00 00 00 00", 8), Err(Error::BadResponseSize));
-    // Declares 0.
     assert_eq!(rsp_case("80 01 00 00 00 00 00 00 00 00", 8), Err(Error::BadResponseSize));
 }
 
@@ -205,7 +202,6 @@ fn truncated_response_is_an_error() {
     {
         let mut d = r.dev.borrow_mut();
         d.truncate_at = Some(10);
-        // Header says 12, the TPM stops after 10 bytes.
         d.expect(STARTUP, "80 01 00 00 00 0C 00 00 00 00 00 00");
     }
     assert_eq!(t.startup(StartupType::Clear), Err(Error::Truncated));
@@ -224,9 +220,7 @@ fn trailing_data_is_an_error() {
 
 #[test]
 fn wrong_tag_and_error_codes() {
-    // Success with the sessions tag where none was asked.
     assert_eq!(rsp_case("80 02 00 00 00 0A 00 00 00 00", 8), Err(Error::Malformed));
-    // A TPM error is reported with its code.
     assert_eq!(rsp_case("80 01 00 00 00 0A 00 00 01 01", 8), Err(Error::Tpm(0x101)));
     // RC_INITIALIZE on Startup means "already started".
     assert_eq!(rsp_case("80 01 00 00 00 0A 00 00 01 00", 8), Ok(()));
@@ -237,9 +231,7 @@ fn bad_commands_refused_before_bus() {
     let (mut t, r) = rig(Kind::Direct, 0);
     let mut rsp = [0u8; 64];
     use azos_tpm::tis::Duration;
-    // Shorter than a header.
     assert_eq!(t.transport().transmit(&[0x80, 1, 0, 0], &mut rsp, Duration::Short), Err(Error::BadCommand));
-    // Size field is not the length.
     let c = h("80 01 00 00 00 0D 00 00 01 44 00 00");
     assert_eq!(t.transport().transmit(&c, &mut rsp, Duration::Short), Err(Error::BadCommand));
     assert!(r.dev.borrow().violations.is_empty());
@@ -253,10 +245,8 @@ fn small_response_buffer_refused() {
     use azos_tpm::tis::Duration;
     let mut rsp = [0u8; 12];
     let c = h(STARTUP);
-    // The reply is 10 bytes: fits.
     assert_eq!(t.transport().transmit(&c, &mut rsp, Duration::Short), Ok(10));
     r.dev.borrow_mut().expect(STARTUP, "80 01 00 00 00 10 00 00 00 00 00 00 00 00 00 00");
-    // 16 bytes into 12.
     assert_eq!(t.transport().transmit(&c, &mut rsp, Duration::Short), Err(Error::BadResponseSize));
 }
 

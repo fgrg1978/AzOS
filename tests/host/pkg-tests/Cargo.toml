@@ -52,6 +52,7 @@ pkg-mark-canary = ["azos_pkg/pkg-mark-canary"]
 pkg-bank-canary = ["azos_pkg/pkg-bank-canary"]
 pkg-unreadable-canary = ["azos_pkg/pkg-unreadable-canary"]
 pkg-floor-forget-canary = ["azos_pkg/pkg-floor-forget-canary"]
+pkg-expiry-skip-canary = ["azos_pkg/pkg-expiry-skip-canary"]
 receipt-package-skip-fill-canary = ["azos_pkg/receipt-package-skip-fill-canary"]
 receipt-package-leak-canary = ["azos_pkg/receipt-package-leak-canary"]
 neverallow-canary = ["azos_topology/neverallow-canary"]
@@ -60,10 +61,11 @@ neverallow-canary = ["azos_topology/neverallow-canary"]
 # `tftp_source` bundle tests that expect that refusal go red.
 update-canary-sig = ["azos_packages/update-canary-sig"]
 update-canary-hash = ["azos_packages/update-canary-hash"]
+update-canary-expiry-skip = ["azos_packages/update-canary-expiry-skip"]
 # Named by the azvol snapshot code this crate includes (its gate canary lives
 # in fs-tests); never turned on here.
 envelope-delete-canary = []
-# The apply (`kernel/src/boot/pkg_apply.rs`, included unchanged) leaves out the
+# The apply (`crates/core/ota/src/pkg_apply.rs`, included unchanged) leaves out the
 # launch grants of the package rows that start.
 pkg-launch-grant-canary = []
 # The apply ignores SUPERSEDE.REQ, and the installer removes the old version at the upgrade (as it did).

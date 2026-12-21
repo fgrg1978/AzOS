@@ -14,14 +14,14 @@ Source: `crates/core/abi/src/syscall_nr.rs` (`SYS_SLEEP_UNTIL`, `SLEEP_RELATIVE`
   on the monotonic clock; `a1` is a flags word.
 - Flag `SLEEP_RELATIVE` (`a1 = 1`) reinterprets `a0` as a duration from now.
   This is the only relative sleep in the ABI: libsys `sleep(ms)` is a wrapper
-  around it. A flag the kernel does not know returns `-EINVAL`.
+  around it. A flag the kernel does not know returns `Invalid`.
 - Return `0`: the caller blocked and the clock reached the deadline.
   Return `1`: the deadline had already passed at entry and the caller did not
   block. A periodic loop therefore sees an overrun in the same call.
 
 ## Why a relative sleep is not enough
 
-Source: `crates/core/libsys/src/lib.rs` (`sleep_until_ns`).
+Source: `crates/core/libsys/src/time.rs` (`sleep_until`).
 
 A loop that sleeps `period - elapsed` has to read the clock, compute, and then
 block. The time between the read and the block is lost on every iteration and
@@ -70,7 +70,7 @@ Source: `crates/core/syscall/src/sleep.rs` (`block_until`),
   deadline (`nearest_timer_deadline`) and the next scheduler tick
   (`set_next_tick_smart`). A deadline more than one tick away wakes on time; a
   nearer one waits for the interrupt that is already programmed.
-- The call has no `EINTR`. A wake stamped for another reason before the
+- The call never answers `Interrupted`. A wake stamped for another reason before the
   deadline makes the task block again; the call returns only once the counter
   is at or past the deadline.
 - A task that is killed while sleeping leaves the sleep at its next syscall
@@ -82,11 +82,11 @@ Source: `crates/core/syscall/src/sleep.rs` (`block_until`),
 ## Related interfaces
 
 Source: `crates/core/ipc/src/io_ring.rs` (`OP_TIMER`),
-`crates/core/libsys/src/lib.rs`, `crates/core/linux-abi/src/lib.rs`,
+`crates/core/libsys/src/time.rs`, `crates/core/linux-abi/src/lib.rs`,
 `crates/core/caps/src/seccomp.rs`.
 
-- **libsys.** `sleep_until_ns(deadline_ns)` returns `SleepResult::Slept`,
-  `Overrun` or `Refused(errno)`. `sleep(ms)` issues the relative form.
+- **libsys.** `sleep_until(deadline_ns)` returns `Ok(Sleep::Slept)`,
+  `Ok(Sleep::Overrun)` or `Err(SleepError)`. `sleep_for(ns)` issues the relative form.
 - **I/O ring.** `OP_TIMER` is the same deadline as a ring completion: it
   completes with `1` when the deadline has already passed, otherwise it parks
   and completes with `0` in the first pass at or after the deadline. It is

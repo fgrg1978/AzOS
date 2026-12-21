@@ -1,19 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! System power assertions (`azos_energy::assertion`): the ledger the kernel
-//! keeps for the `powerassert` endpoint and that the suspend sequence reads.
-//! Owner, reason and timeout; the quota per owner and the longest timeout;
-//! release only by the owner; a lapse handed back for its record.
-//!
-//! Canaries (by hand, each restored with git):
-//!
-//! * never reap in `Ledger::reap`:
-//!   `an_assertion_past_its_timeout_is_released_and_handed_back` and
-//!   `one_owner_cannot_take_more_than_its_quota` fail;
-//! * drop the per-owner check in `Ledger::hold`:
-//!   `one_owner_cannot_take_more_than_its_quota` fails;
-//! * drop `a.owner == owner` in `Ledger::release`:
-//!   `only_the_owner_releases` fails.
+//! Canaries: skip reap in `Ledger::reap` and the timeout and quota tests fail.
+//! Drop the per-owner check in `Ledger::hold` and the quota test fails.
+//! Drop `a.owner == owner` in `Ledger::release` and `only_the_owner_releases` fails.
 
 use azos_energy::assertion::{AssertError, Assertion, Ledger, Quota, MAX_ASSERTIONS};
 

@@ -1,18 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel's stop holds what it stopped: the lock-free GPIO and PWM writers
-//! (`gpio_write_panic`, `pwm_set_duty_pct_panic`: the panic handler and the
-//! motor layer's safe-state drive) against the ordinary writers, on the
-//! simulated backends QEMU runs (`gpio.rs`, `pwm.rs`, the real files) and on
-//! the shared bookkeeping (`hold.rs`, `pwm_hold.rs`).
-//!
-//! Finding N345: a command that was past its checks when the kernel drove a
-//! wheel to its safe state wrote its pins after the drive and re-drove the
-//! actuator. The stop now holds the pin or the channel until its release, and
-//! a writer that raced it writes the held value back.
-//!
-//! Every test uses its own pins and channels: the backends are process-wide
-//! statics and the tests run on parallel threads.
+//! A stop holds the pin or channel until release. A writer that raced it writes the held value back.
+//! Each test uses its own pins and channels: the backends are process-wide statics.
 
 use super::gpio::{self, GpioDir};
 use super::hold::PinHold;
@@ -21,13 +10,7 @@ use super::pwm_hold::ChanHold;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::sync::Arc;
 
-/// **The stop wins until it is released (GPIO).** After the stop, a write at
-/// the other level, a toggle and a switch to input are refused and the pin
-/// keeps the stop's level; a write of the stop's level passes; the release
-/// lets commands through again.
-///
-/// **Canary.** Make `gpio_write` skip `HOLD.refuses` and `after_write` (the
-/// old "a newer command supersedes the stop"): the second assertion fails.
+/// **Canary.** Make `gpio_write` skip `HOLD.refuses` and `after_write`: the second assertion fails.
 #[test]
 fn a_gpio_command_after_the_kernels_stop_is_refused_until_the_release() {
     const P: u32 = 40;
@@ -51,14 +34,7 @@ fn a_gpio_command_after_the_kernels_stop_is_refused_until_the_release() {
     assert_eq!(gpio::gpio_read(P), 0);
 }
 
-/// **The stop wins until it is released (PWM).** After the stop to 0 %, a
-/// duty command that would change it is refused (the reporting variant says
-/// the channel holds 0), the nanosecond write too, a period change keeps the
-/// held percentage, a 0 % command passes, and the release lets commands
-/// through again.
-///
-/// **Canary.** Make `write_pct` skip `HOLD.refuses` and `held_after`: the
-/// first refusal assertion fails.
+/// **Canary.** Make `write_pct` skip `HOLD.refuses` and `held_after`: the first refusal assertion fails.
 #[test]
 fn a_pwm_command_after_the_kernels_stop_is_refused_until_the_release() {
     const C: u32 = 6;
@@ -78,21 +54,15 @@ fn a_pwm_command_after_the_kernels_stop_is_refused_until_the_release() {
     assert_eq!(pwm::pwm_set_duty_pct_reporting(C, 80), Some(80));
 }
 
-/// **The window, step by step.** The writer checks (no hold), the stop holds
-/// and writes, then the writer's store lands: the writer's second check sees
-/// the hold, writes the held level back and reports the command as not
-/// standing. The same for a channel.
-///
-/// **Canary.** Make `PinHold::after_write` return `true` without calling
-/// `put` (no second check): the pin ends at the writer's level.
+/// **Canary.** Make `PinHold::after_write` return `true` without calling `put`: the pin ends at the writer's level.
 #[test]
 fn a_writer_that_checked_before_the_stop_and_wrote_after_it_writes_the_stop_back() {
     let h = PinHold::new();
     let pin = std::cell::Cell::new(1u32);
     assert!(!h.refuses(3, 1), "writer: no hold yet");
     h.hold(3, 0);
-    pin.set(0); // the stop's write
-    pin.set(1); // the writer's store, late
+    pin.set(0);
+    pin.set(1);
     let stands = h.after_write(3, 1, |_, v| pin.set(v));
     assert!(!stands, "the overtaken command reported success");
     assert_eq!(pin.get(), 0, "the stop was lost to a late writer");
@@ -103,13 +73,7 @@ fn a_writer_that_checked_before_the_stop_and_wrote_after_it_writes_the_stop_back
     assert_eq!(c.held_after(2), Some(0), "the late writer did not see the hold");
 }
 
-/// Writers hammer one pin at level 1 while the stop lands at a varying point;
-/// after the stop every write is refused and the pin must end at the stop's
-/// level, whichever writer was mid-write. `ROUNDS` rounds with `WRITERS`
-/// threads each.
-///
-/// **Canary.** As above (drop the second check in `gpio_write`): some round
-/// ends with the pin high.
+/// **Canary.** Drop the second check in `gpio_write`: some round ends with the pin high.
 #[test]
 fn concurrent_gpio_writers_never_outlast_the_kernels_stop() {
     const P: u32 = 41;
@@ -153,10 +117,7 @@ fn concurrent_gpio_writers_never_outlast_the_kernels_stop() {
     assert_eq!(gpio::gpio_release(P), 0);
 }
 
-/// The same for a PWM channel: duty writers at 90 % against the stop to 0 %.
-///
-/// **Canary.** Drop the `held_after` write-back in `pwm.rs`'s `write_pct`:
-/// some round ends with the channel at 90 %.
+/// **Canary.** Drop the `held_after` write-back in `pwm.rs`'s `write_pct`: some round ends with the channel at 90 %.
 #[test]
 fn concurrent_pwm_writers_never_outlast_the_kernels_stop() {
     const C: u32 = 7;
@@ -200,13 +161,7 @@ fn concurrent_pwm_writers_never_outlast_the_kernels_stop() {
     assert_eq!(pwm::pwm_release(C), 0);
 }
 
-/// **The simulated PWM refuses a period shorter than its duty and a duty past
-/// its period**, `pwm_range::OUT_OF_RANGE`, and keeps both values: the old
-/// period store left the duty past the new period, full duty. A held channel
-/// still takes a new period (its duty follows the held percentage).
-///
-/// **Canary.** Drop the `period_fits` test from the simulation's
-/// `pwm_set_period`: the 200 us period is taken and the duty is past it.
+/// **Canary.** Drop the `period_fits` test from the simulation's `pwm_set_period`: the 200 us period is taken and the duty is past it.
 #[test]
 fn the_simulated_pwm_refuses_a_period_shorter_than_its_duty() {
     const C: u32 = 5;
@@ -220,12 +175,8 @@ fn the_simulated_pwm_refuses_a_period_shorter_than_its_duty() {
     assert_eq!(pwm::pwm_set_duty(C, 0), 0);
 }
 
-/// **The panic disable takes no lock.** A writer stalled inside the channel's
-/// configuration lock must not hold the panic path: the disable, called from
-/// another thread while the lock is held, finishes, and the channel is off.
-///
-/// **Canary** (`pwm-disable-panic-lock-canary`): the simulated panic disable
-/// takes the lock, so the call is still waiting when the test gives up.
+/// A writer stalled in the configuration lock must not stall the panic disable.
+/// **Canary** (`pwm-disable-panic-lock-canary`): the simulated panic disable takes the lock, so the call is still waiting when the test gives up.
 #[test]
 fn panic_disable_takes_no_lock() {
     const C: u32 = 7;
@@ -251,8 +202,6 @@ fn panic_disable_takes_no_lock() {
     assert_eq!(pwm::pwm_get(C).map(|c| c.enabled), Some(false));
 }
 
-/// The panic disable switches the output off and leaves the duty and period
-/// alone; an unknown channel is refused.
 #[test]
 fn panic_disable_switches_output_off() {
     const C: u32 = 5;

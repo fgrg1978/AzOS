@@ -1,28 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Disk completion by interrupt: virtio-blk on every ISA, and the
-//! SD/eMMC host (`wire_mmc_irq`) where the board or the QEMU row has one.
-//!
-//! The block driver (`azos_drv_virtio::virtio::blk`) found its device in a
-//! virtio-mmio slot; this maps that slot to its interrupt line, routes the
-//! line to the boot CPU at the interrupt controller, and hands the driver
-//! the line and two scheduler hooks. From then on a task waiting for a disk
-//! request sleeps until the line's handler (each ISA's external-interrupt
-//! arm calls `blk::irq`) wakes it, bounded by the request's deadline.
-//!
-//! Lines: riscv64 `virt` PLIC/APLIC source `VIRTIO_IRQ_BASE + slot`; aarch64
-//! `virt` SPI INTID `VIRTIO_IRQ_BASE + slot` (level: the device holds it
-//! until its interrupt is acknowledged, which the handler does first); x86_64
-//! microvm, the GSI the boot discovered for the transport (already routed to
-//! this CPU and masked by `irqchip_init`; unmasked here).
+//! virtio-blk completions, and the SD/eMMC host (`wire_mmc_irq`) where the board or the QEMU row has one.
+//! riscv64 `virt`: PLIC/APLIC source `VIRTIO_IRQ_BASE + slot`. aarch64 `virt`: SPI INTID `VIRTIO_IRQ_BASE + slot` (level: the device holds it until its interrupt is acknowledged, which the handler does first).
+//! x86_64 microvm: the GSI the boot discovered (already routed to this CPU and masked by `irqchip_init`; unmasked here).
 
+use azos_irq::IrqHost as _;
+
+use super::irq_host::Host;
 use crate::kprintln;
 
-/// What a sleep until `deadline` answers before it blocks: `Some(false)` where
-/// a task cannot block (before the scheduler, not a task, interrupts or
-/// preemption off), `Some(true)` when the deadline has passed, `None` to block.
+/// `Some(false)` where a task cannot block (tid 0, irqs or preemption off), `Some(true)` if `deadline` has passed, `None` to block.
 fn sleep_precheck(deadline: u64) -> Option<bool> {
-    if azos_sched::current_task_tid() == 0
+    if Host::current_tid() == 0
         || !azos_sync::preempt::irqs_enabled()
         || azos_sync::preempt::disabled()
     {
@@ -34,53 +23,43 @@ fn sleep_precheck(deadline: u64) -> Option<bool> {
     None
 }
 
-/// The driver's sleep: block the caller until a TID wake or `deadline`
-/// (timebase ticks). Refused (`false`, the driver then spins) where a task
-/// cannot block ([`sleep_precheck`]).
+/// Block until a TID wake or `deadline` (timebase ticks). `false` where a task cannot block: the driver then spins.
 pub(crate) fn blk_block_until(deadline: u64) -> bool {
     if let Some(r) = sleep_precheck(deadline) {
         return r;
     }
-    azos_sched::task_block(azos_sched::WaitReason::Timer(deadline));
+    Host::sleep_until(deadline);
     true
 }
 
-/// The driver's wake (interrupt context): a TID wake of a `Timer` sleeper,
-/// stamped when the task has not blocked yet.
+/// Interrupt context: a TID wake of a `Timer` sleeper, stamped when the task has not blocked yet.
 pub(crate) fn blk_wake(tid: u32) {
-    azos_sched::scheduler::wake_task_by_tid(tid, &|r| matches!(r, azos_sched::WaitReason::Timer(_)));
+    Host::wake_sleeper(tid);
 }
 
-/// The scheduler's side of `azos_sync::wait_seam`: what a driver, the network
-/// stack or RCU sleeps and is woken with. Installed once from the scheduler
-/// bring-up.
+/// Scheduler side of `azos_sync::wait_seam`. Installed once from scheduler bring-up.
 pub(crate) struct KernelWait;
 
 impl azos_sync::wait_seam::WaitSeam for KernelWait {
     fn current() -> u32 {
-        azos_sched::current_task_tid()
+        Host::current_tid()
     }
     fn block_until(deadline: u64) -> bool {
         blk_block_until(deadline)
     }
-    /// A wait a kill ends: the network's. Refused where [`blk_block_until`]
-    /// is, and for a task with a forced stop pending.
+    /// A wait a kill ends. Refused where [`blk_block_until`] is, and when a forced stop is pending.
     fn block_until_killable(deadline: u64) -> bool {
         if let Some(r) = sleep_precheck(deadline) {
             return r;
         }
-        azos_sched::task_block_killable(azos_sched::WaitReason::Timer(deadline))
-            != azos_sched::BlockOutcome::Refused
+        Host::sleep_until_killable(deadline)
     }
     fn wake(tid: u32) {
         blk_wake(tid);
     }
 }
 
-// Two reapers at one slot, the second run while the first is between its check
-// and its set, and only if nothing keeps it out. If it reports, the layer
-// releases the slot and starts the next command, which the first then ends
-// early with the old status.
+// A second reaper between the first's check and set must not report, or the layer releases the slot and the first ends the next command with the old status.
 #[cfg(feature = "ktest")]
 azos_ktest::ktest_late! {
     fn blk_reap_reports_once() {
@@ -125,19 +104,15 @@ azos_ktest::ktest_late! {
     }
 }
 
-/// The boot has reached the stage that wires the disk's line: a rebind after
-/// it wires the line again (`boot::driver_records`).
+/// The disk-line stage has run. A later rebind wires the line again.
 static BLK_WIRED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Is the disk's line wired by now (its stage has run)?
 pub(crate) fn virtio_blk_irq_stage_ran() -> bool {
     BLK_WIRED.load(core::sync::atomic::Ordering::Acquire)
 }
 
-/// Route the block device's line and switch the driver to it. A no-op
-/// without a block device, or where the line cannot be routed (the driver
-/// then stays polled, as before). The line is booked to the device's bus
-/// handle (`driver_records::hold`), which its unbind gives back.
+/// Route the block device's line and switch the driver to it. No device, or a line that cannot be routed: the driver stays polled.
+/// The line is booked to the device's bus handle (`driver_records::hold`); unbind gives it back.
 pub(crate) fn wire_virtio_blk_irq() {
     BLK_WIRED.store(true, core::sync::atomic::Ordering::Release);
     if canary!("blk-reap-unlocked") {
@@ -149,21 +124,18 @@ pub(crate) fn wire_virtio_blk_irq() {
         kprintln!("[VIRTIO-BLK] no interrupt line for slot {}: polled", slot);
         return;
     };
-    // Each virtio-mmio transport has its own line (slot -> PLIC source /
-    // GIC SPI, per-transport GSI on microvm), so the NIC's cannot be this
-    // one; a firmware that shared them would make both handlers claim the
-    // same interrupt, so the disk then stays polled.
+    // Each virtio-mmio transport has its own line (PLIC source, GIC SPI, or a per-transport GSI), so the NIC's cannot be this one. A shared line would make both handlers claim it, and the disk stays polled.
     if azos_drv_virtio::virtio::net::mmio_irq_line() == Some(line) {
         kprintln!("[VIRTIO-BLK] line {} is the NIC's: polled", line);
         return;
     }
-    // The handler must know the line (and the device's stale interrupt be
-    // acknowledged) before the controller enables it: a level line already
-    // asserted would otherwise be taken, unrecognised, forever.
-    azos_drv_virtio::virtio::blk::set_irq_mode(line, blk_block_until, blk_wake);
+    // The handler must know the line, and a stale interrupt be acknowledged, before the controller enables it. A level line already asserted would otherwise be taken, unrecognised, forever.
+    if !azos_drv_virtio::virtio::blk::set_irq_mode(line, blk_block_until, blk_wake) {
+        kprintln!("[VIRTIO-BLK] line {} not taken: polled", line);
+        return;
+    }
     let Some(target) = crate::boot_hooks::kernel_line_enable(line) else {
-        // No interrupt will come: a wait that slept to its deadline would run
-        // the disk at timeout speed.
+        // No interrupt will come: a wait that slept to its deadline would run the disk at timeout speed.
         azos_drv_virtio::virtio::blk::irq_mode_off();
         kprintln!("[VIRTIO-BLK] line {} not routable: polled", line);
         return;
@@ -178,20 +150,13 @@ pub(crate) fn wire_virtio_blk_irq() {
     }
 }
 
-/// Give back a line enabled for `target` (what `boot_hooks::kernel_line_enable`
-/// returned): the IRQ thread lets go of it (a late event finds no binding,
-/// and its ACK unmasks nothing), the controller masks it on the context it
-/// was enabled on, whichever CPU this runs on, and it is no longer the
-/// kernel's, so ring 3 may be granted it. The driver stops naming the line
-/// after this (the caller's next step), so an event already latched is still
-/// recognised meanwhile.
+/// Give back a line enabled for `target` (`kernel_line_enable`'s return). The IRQ thread drops it (a late ACK unmasks nothing), the controller masks it on the context it was enabled on, any CPU, and ring 3 may take it.
+/// The driver stops naming the line after this, so an event already latched is still recognised.
 pub(crate) fn unwire_line(line: u32, target: u32) {
     crate::irq_thread::unregister(line);
     crate::boot_hooks::kernel_line_release(line, target);
 }
 
-/// The SD/eMMC drivers' hooks (`mmc.rs`, `dwmshc.rs`): the caller's TID, the
-/// same sleep and wake the virtio-blk driver gets.
 #[cfg(any(feature = "starfive", feature = "spacemit", feature = "mmc-flush-smoke"))]
 static MMC_HOOKS: azos_drv_block::dev_queue::IrqHooks = azos_drv_block::dev_queue::IrqHooks {
     tid: azos_sync::waitqueue::caller_tid,
@@ -199,11 +164,7 @@ static MMC_HOOKS: azos_drv_block::dev_queue::IrqHooks = azos_drv_block::dev_queu
     wake: blk_wake,
 };
 
-/// Route the interrupt line of the initialised SD/eMMC hosts and switch their
-/// drivers to completions by interrupt (Kconfig `IRQ_THREADED`: served by the
-/// `irq-thread`, as the virtio disk's line is): the SDHCI slots and the
-/// JH7110's MSHC, whichever the image drives. A host with no known line, or
-/// whose line cannot be routed, stays polled.
+/// Route initialised SD/eMMC lines onto interrupt completions (`irq-thread` when `IRQ_THREADED`). No known line, or one that will not route: the host stays polled.
 #[cfg(any(feature = "starfive", feature = "spacemit", feature = "mmc-flush-smoke"))]
 pub(crate) fn wire_mmc_irq() {
     #[cfg(any(feature = "spacemit", feature = "mmc-flush-smoke"))]
@@ -212,15 +173,12 @@ pub(crate) fn wire_mmc_irq() {
     wire_mshc_irq();
 }
 
-/// The SDHCI slots' half of [`wire_mmc_irq`].
 #[cfg(any(feature = "spacemit", feature = "mmc-flush-smoke"))]
 fn wire_sdhci_irq() {
     use azos_drv_block::mmc::{self, MmcSlot};
     for slot in [MmcSlot::Emmc, MmcSlot::Sd] {
         let Some(line) = mmc::mmc_irq_line(slot) else { continue; };
-        // The handler must know the line before the controller enables it: a
-        // level line already asserted would otherwise be taken, unrecognised,
-        // forever.
+        // The handler must know the line before the controller enables it. A level line already asserted would otherwise be taken, unrecognised, forever.
         if !mmc::mmc_set_irq_mode(slot, line, &MMC_HOOKS) {
             kprintln!("[MMC] slot {}: line {} not taken: polled", slot as usize, line);
             continue;
@@ -235,8 +193,7 @@ fn wire_sdhci_irq() {
     }
 }
 
-/// [`wire_mmc_irq`] for the JH7110's DesignWare MSHC: the line is the one its
-/// device-tree node named when the hardware bus bound it.
+/// JH7110 DesignWare MSHC. The line is the one its device-tree node named when the bus bound it.
 #[cfg(feature = "starfive")]
 fn wire_mshc_irq() {
     use azos_drv_block::dwmshc;
@@ -254,9 +211,7 @@ fn wire_mshc_irq() {
     crate::irq_thread::register(line);
 }
 
-/// The line of the device's virtio-mmio slot: the same per-ISA mapping the
-/// NIC uses (`boot_hooks::virtio_mmio_line`), including its `None` on a
-/// board without a virtio-mmio window (K1), where the device stays polled.
+/// Same per-ISA mapping as the NIC (`virtio_mmio_line`). `None` on a board without a virtio-mmio window (K1), so the device stays polled.
 #[cfg(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64"))]
 fn line_of(slot: usize, base: usize) -> Option<u32> {
     crate::boot_hooks::virtio_mmio_line(slot, base)
@@ -267,8 +222,7 @@ fn line_of(_slot: usize, _base: usize) -> Option<u32> {
     None
 }
 
-/// Enable a kernel driver's line on this CPU (`boot_hooks::kernel_line_enable`,
-/// each ISA's): `false` when the controller would not.
+/// Enable a kernel driver's line on this CPU. `false` when the controller will not.
 pub(super) fn enable_line(line: u32) -> bool {
     crate::boot_hooks::kernel_line_enable(line).is_some()
 }

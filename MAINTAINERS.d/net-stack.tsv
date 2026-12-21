@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# net-stack: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+kernel/src/tasks/Kconfig.ntp	net-stack
+crates/net/**	net-stack
+kernel/src/tasks/net_clients.rs	net-stack
+kernel/src/boot/{net,network}.rs	net-stack
+tools/gate/{ipv6_*,net_pair_smoke}.sh	net-stack
+tests/host/net-tests/**	net-stack
+tests/host/tftp-tests/**	net-stack
+tests/host/ethercat-tests/**	net-stack
+tests/host/zenoh-tests/**	net-stack
+tests/host/mcp-tests/**	net-stack
+tests/host/mcpd-tests/**	net-stack
+tests/host/zenohd-tests/**	net-stack
+userspace/lib/zenoh/**	net-stack
+userspace/lib/mcp/**	net-stack
+userspace/services/zenohd/**	net-stack
+userspace/services/mcpd/**	net-stack
+tests/fuzz/net-fuzz/**	net-stack
+Documentation/network.md	net-stack
+tools/dev/tftp_serve.py	net-stack
+tools/gate/{netboot,link_peer.py,link_v3.py}	net-stack
+tools/gate/netboot/**	net-stack
+tools/gate/{ipv6_fw_row.sh,ipv6_tcp_row.sh}	net-stack
+tools/gate/rows/net-stack.{sh,tsv,d/**}	net-stack
+tools/gate/ci/area/net-stack.sh	net-stack
+tools/lint/areas/net-stack/**	net-stack

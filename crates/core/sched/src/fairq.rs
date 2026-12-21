@@ -98,6 +98,11 @@ fn tick_len() -> u64 {
     azos_time::TIMER_FREQ / azos_time::sched_hz_get().max(1)
 }
 
+/// Two-task wait at this kernel's placement settings and the hart's periodic timer interval.
+pub fn peer_wait_bound(pick_period: u64) -> u64 {
+    eevdf::peer_wait_bound(SLICE, tick_len(), pick_period)
+}
+
 /// Not wired: the priority's weight and slice.
 #[inline(always)]
 fn qos_override(_idx: usize) -> Option<(u32, u64)> {
@@ -276,13 +281,11 @@ pub(super) unsafe fn tick(cpu: usize, cur: usize, better_class: bool) -> bool {
         return true;
     }
     unsafe { update_curr(cur, p) };
-    if better_class {
+    // Counted on every tick of the running task, also when a better class takes the CPU at it: real-time work beside a fair task makes it more of a misfit.
+    if crate::misfit_rule::tick_yields(better_class, || unsafe { misfit_tick(cpu, cur) }) {
         return true;
     }
     let bm = PER_CPU[cpu].ready_bitmap.load(Relaxed);
-    if unsafe { misfit_tick(cpu, cur) } {
-        return true;
-    }
     if bm & rt::LEVELS_NONBAND == 0 {
         return false;
     }
@@ -796,15 +799,9 @@ unsafe fn misfit_tick(cpu: usize, cur: usize) -> bool {
     if !(crate::topo::ASYM && azos_limits::SCHED_BALANCE) || crate::topo::class(cpu) == 0 {
         return false;
     }
-    let who = (cur as u64 + 1) << 32;
-    let run = MISFIT[cpu].run.load(Relaxed);
-    let ticks = if run & !0xffff_ffff == who { run as u32 + 1 } else { 1 };
-    if ticks < azos_limits::SCHED_MISFIT_TICKS as u32 {
-        MISFIT[cpu].run.store(who | ticks as u64, Relaxed);
-        return false;
-    }
-    MISFIT[cpu].run.store(who, Relaxed);
-    unsafe { misfit_look(cpu, cur) }
+    let (run, full) = crate::misfit_rule::advance(MISFIT[cpu].run.load(Relaxed), cur, azos_limits::SCHED_MISFIT_TICKS as u32);
+    MISFIT[cpu].run.store(run, Relaxed);
+    full && unsafe { misfit_look(cpu, cur) }
 }
 
 #[inline(never)]
@@ -816,18 +813,16 @@ unsafe fn misfit_look(cpu: usize, cur: usize) -> bool {
     if !misfit_may_move(cur, prio_of(cur)) {
         return false;
     }
-    // A CPU with real-time state takes no part, as in the balancer.
-    if unsafe { rt_cpu(cpu) } {
-        return false;
-    }
     let online = crate::smp::NUM_ONLINE_CPUS.load(Relaxed).min(ncpu()).min(MAX_CPUS);
-    let isolated = ISOLATED.load(Relaxed);
-    let mut eligible: Mask = 0;
+    let mut band: Mask = 0;
     for c in 0..online {
-        if isolated >> c & 1 == 0 && !unsafe { rt_cpu(c) } {
-            eligible |= 1u64 << c;
+        if unsafe { rt_cpu(c) } {
+            band |= 1u64 << c;
         }
     }
+    let Some(eligible) = crate::misfit_rule::eligible(cpu, online, ISOLATED.load(Relaxed), band, rt::active(cpu)) else {
+        return false;
+    };
     let Some(to) = balance::misfit_target(&mut Queues { me: cpu }, cpu, eligible) else {
         return false;
     };
@@ -839,12 +834,14 @@ unsafe fn misfit_look(cpu: usize, cur: usize) -> bool {
     true
 }
 
-/// Read once. A voluntary switch ends the task's run on this CPU.
+/// Read once. A voluntary switch of the tracked task ends its run on this CPU; another task's, a real-time task blocking, does not.
 #[inline(never)]
 pub(super) unsafe fn misfit_take(cpu: usize, cur: usize, voluntary: bool) -> Option<usize> {
     let m = &MISFIT[cpu];
-    if voluntary && m.run.load(Relaxed) != 0 {
-        m.run.store(0, Relaxed);
+    let run = m.run.load(Relaxed);
+    let after = crate::misfit_rule::after_switch(run, cur, voluntary);
+    if after != run {
+        m.run.store(after, Relaxed);
     }
     let v = m.to.load(Relaxed);
     if v == 0 {
@@ -872,8 +869,8 @@ pub(super) unsafe fn misfit_send(cpu: usize, idx: usize, to: usize) {
     MISFIT_MOVES.fetch_add(1, Relaxed);
     #[cfg(feature = "ktest")]
     {
-        MISFIT_LAST_TID.store(t.tid, Relaxed);
-        if MISFIT_WATCHED.load(Relaxed) == t.tid {
+        MISFIT_LAST_TID.store(t.tid(), Relaxed);
+        if MISFIT_WATCHED.load(Relaxed) == t.tid() {
             MISFIT_WATCHED_MOVES.fetch_add(1, Relaxed);
         }
     }

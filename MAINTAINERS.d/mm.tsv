@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# mm: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+crates/core/mm/**	mm
+kernel/src/boot/{swap,pagecache,stacks,caches}.rs	mm
+kernel/src/tasks/reclaim.rs	mm
+kernel/src/reserved_tail.rs	mm
+tools/lint/pt_writes*	mm
+tests/host/mm-tests/**	mm
+Documentation/memory.md	mm
+userspace/tests/mempress/**	mm
+tools/gate/reclaim_row.py	mm
+userspace/lib/ualloc/**	mm
+tests/host/ualloc-tests/**	mm
+tools/lint/unsafe_{budget,core,debt,location}.*	mm
+tools/gate/rows/mm.{sh,tsv,d/**}	mm
+tools/lint/areas/mm/**	mm
+tests/host/syscall-tests/src/file_fault_cover.rs	mm
+tests/host/syscall-tests/src/file_contain.rs	mm
+kernel/src/tasks/contain.rs	mm
+kernel/src/boot/contain_ktests.rs	mm

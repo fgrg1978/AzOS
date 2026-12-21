@@ -242,6 +242,7 @@ fn a_heap_grows_only_as_far_as_the_growth_pool() {
 /// **Canary** (by hand): `fork_regions_to_child` charging the child within its
 /// limit only (`mm_charge_request_tid(.., false)`): red at "the child grew".
 #[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn a_fork_childs_growth_past_its_base_is_its_own() {
     let _g = serial();
     let pt = space();

@@ -13,6 +13,7 @@ description = "Host-side tests for crates/core/ipc/src/{port,io_ring,memobj,cap}
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
 
 [dependencies]
+azos_caps_ipc_api = { path = "../../../crates/core/caps-ipc-api" }
 azos_common = { path = "../../../crates/core/common" }
 # Real generated constants — MAX_PORTS / MAX_TASKS must be the
 # ones the kernel is built with, not a hand-copied guess.
@@ -41,6 +42,8 @@ ipc_test_drivers = { path = "shims/drivers" }
 # `memobj.rs` zeroes its pages
 # with `azos_arch::mmu::PAGE_SIZE`.
 azos_arch = { path = "shims/arch", package = "ipc_test_arch" }
+# `irq_bind.rs` names the MSI requester-id constant.
+azos_arch_api = { path = "../../../arch/api" }
 
 [features]
 # Host canary (`lazy_wake`): a claim leaves the dormant period open.
@@ -48,6 +51,8 @@ lazy-claim-keeps-posted-canary = []
 # Gate canary (crates): a kernel-hosted endpoint is looked for and created under two holds of the pool.
 endpoint-find-then-create-canary = []
 ioring-unknown-op-invalid-canary = []
+# Gate canary (`queued`): a block entry of a real-time ring owner is not asked of the block gate.
+ioring-block-gate-skipped-canary = []
 # Declared for the pulled file_cap.rs (`trees_covering_for_write`); its canary runs in syscall-tests.
 reserved-subtree-canary = []
 # Mirrors azos_ipc's pass deadline canary (the pulled-in io_ring.rs reads no deadline).
@@ -166,6 +171,19 @@ memobj-mapping-by-domain-canary = []
 memobj-holder-tid-fallback-canary = []
 memobj-release-at-thread-exit-canary = []
 memobj-sweep-no-hook-canary = []
+file-holder-end-no-dirty-canary = []
+file-forget-space-no-dirty-canary = []
+file-leaf-unlocked-canary = []
+file-leaf-holder-ignored-canary = []
+file-fill-unmapped-canary = []
+file-protect-reaches-canary = []
+contain-dirty-before-shootdown-canary = []
+contain-shootdown-skipped-canary = []
+contain-store-allowed-canary = []
+contain-holder-skipped-canary = []
+contain-dirty-skipped-canary = []
+contain-booked-as-given-canary = []
+contain-asked-ignored-canary = []
 revoke-parks-loses-cap-canary = []
 file-message-transfer-canary = []
 socket-dup-message-canary = []
@@ -173,6 +191,12 @@ move-without-transfer-canary = []
 socket-refusal-consumes-canary = []
 forward-full-silent-canary = []
 forward-full-per-slot-canary = []
+file-lease-not-swept-canary = []
+file-lease-parent-lost-canary = []
+file-lease-bounded-cap-canary = []
+file-lease-reparent-eager-canary = []
+hooks-inflight-ignored-canary = []
+hooks-inflight-armed-late-canary = []
 cap-refusal-consumes-always-canary = []
 memobj-sweep-no-retain-canary = []
 memobj-sweep-every-domain-canary = []
@@ -186,7 +210,7 @@ object-mapper-pin-canary = []
 swap-rmap-skip-canary = []
 swap-building-gone-canary = []
 swap-install-count-narrow-canary = []
-swap-cover-unchecked-canary = []
+shm-leaf-unchecked-canary = []
 swap-ready-ignored-canary = []
 swap-access-unchecked-canary = []
 take-dead-space-shot-canary = []

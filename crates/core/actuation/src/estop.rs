@@ -1,159 +1,73 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The emergency-stop latch, its release authority and safe mode.
-//!
-//! Moved out of `crates/domains/robot/behavior/src/safety.rs` (DOMAIN): the
-//! latch is cross-cutting. Every domain with an actuator needs it, and the
-//! paths that arm it are not robot code: the ring-3 `motor.estop`, the
-//! GPIO kill switch and the stack/timer checks of `sys_wdt`, and the boot
-//! replay of the flight recorder. `azos_behavior::safety` re-exports this
-//! module, so every robot caller still reaches it under its old path.
-//!
-//! What stays robot-specific is installed at boot, not called by name: the
-//! robot extension's effect provider (`crate::providers`) makes the companion's
-//! cached remote action the stop when the latch arms (see [`estop_activate`]).
+//! The extension provider replaces the cached remote action with the stop when the latch arms.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use azos_sync::SpinLock;
 use crate::logger::OPERATOR_KEY_FP_BYTES;
 
-// ---------------------------------------------------------------------------
-// Remote emergency stop (set by PKT_ESTOP, cleared by MODE_CMD)
-// ---------------------------------------------------------------------------
-/// Bit 0: the latch is armed. The other 63 bits count armings (every latch
-/// event, also while armed): a release names the arming it answers
-/// ([`ReleaseAuthority`], [`estop_release_if`]) and clears exactly that one. A
-/// 63-bit count does not wrap in the life of a device.
+/// Bit 0 is armed. The other 63 bits count armings, also while armed: a release
+/// names one arming and clears only that one. The count wraps after 2^63 armings.
 static ESTOP_STATE: AtomicU64 = AtomicU64::new(0);
 
-/// Put the latch word in an arbitrary state: the proofs start from any word.
+/// Proofs start from any latch word.
 #[cfg(any(test, kani))]
 pub fn proof_set_state(word: u64) {
     ESTOP_STATE.store(word, Ordering::SeqCst);
 }
 
-/// The latch word: bit 0 is the armed bit, the rest is [`arming_of`].
+/// The latch word has bit 0 armed and the rest as the arming count.
 pub fn estop_state() -> u64 {
     ESTOP_STATE.load(Ordering::Acquire)
 }
 
-/// The arming number of a latch word: how many latch events have landed. The
-/// operator signs the number of the arming being released.
+/// How many latch events have landed. The operator signs this number to release that arming.
 pub const fn arming_of(word: u64) -> u64 {
     word >> 1
 }
 
-/// Bits of the arming number: the latch word's other bit is the armed bit. A
-/// number of 2^63 or more names no arming.
+/// Width of the arming count. A number of 2^63 or more names no arming.
 pub const ARMING_BITS: u32 = 63;
 
-/// The latch word of the arming numbered `arming` (below 2^[`ARMING_BITS`]).
+/// Latch word for `arming`, which must be below 2^[`ARMING_BITS`].
 const fn armed_word(arming: u64) -> u64 {
     (arming << 1) | 1
 }
 
 // REQ: SC-ESTOP-001
 // REQ-008
-/// Activate remote emergency stop.
+/// Arm the latch, make the cached action the stop, and spend the clear stamp.
 pub fn estop_activate() {
-    // Latch FIRST: from this store on, `motor_envelope` clamps every motor
-    // write from every path to zero.
+    // Latch first: from this store, `motor_envelope` clamps every motor write to zero.
     let _ = ESTOP_STATE.fetch_update(Ordering::AcqRel, Ordering::Acquire, |w| Some(((w & !1).wrapping_add(2)) | 1));
-    // **And the cached remote action becomes the stop.**
-    //
-    // The latch alone is only true while it holds. `last_action` survives it:
-    // the behaviour tick copies it into `state.remote_action` every pass, and
-    // L2 re-emits any action younger than 2 s. So `ACTUATOR(100,100)` →
-    // `PKT_ESTOP` → `MODE 0xFF` inside that window put the robot back to full
-    // speed ON THE CLEAR, with no command sent after the stop — the operator's
-    // act of releasing the e-stop was what moved the machine.
-    //
-    // `remote_actuation_from` already fixed exactly this for an `ActuatorCmd`
-    // carrying `FLAG_EMERGENCY`, and its doc says why in as many words. It was
-    // fixed for one entry point out of five. Putting it HERE instead covers
-    // all of them at once — the two companion-link handlers, the ring-3 syscall,
-    // the physical kill switch, and whatever is added next — which is the only
-    // arrangement under which the next entry point cannot forget it. The GPIO
-    // kill switch already forgot `estop_activate` itself once.
-    //
-    // Safe to take a lock here: all four callers are ordinary task context and
-    // already flush the logger and hold the console lock. Nothing calls this
-    // from the panic handler or an ISR.
-    //
-    // The cached action belongs to the robot extension, so it is replaced by
-    // its provider's latch work (`azos_ext_api::Provider::on_latch`), run
-    // here, inside the one function every entry point calls. An image without
-    // the robot extension has no cached action.
+    // `last_action` outlives the latch. The behaviour tick recopies it and L2 re-emits
+    // any action younger than 2 s, so a release would restore full speed with no new command.
+    // The extension's `on_latch` replaces that cache here, so the next entry point cannot skip it.
+    // Latch hooks run in task context and may take locks: never call this from the panic handler or an ISR.
     crate::providers::on_latch_all();
     ESTOP_REFUSED_CLEARS.store(0, Ordering::Relaxed);
-    // And the operator's clear is spent. The stamp exists so a ring-3 stop can
-    // say it undid a clear that was still in effect (`ring3_estop_record`);
-    // left standing across an arming, it also marked stops that merely
-    // happened within 10 s of a clear ANOTHER source had already answered.
-    //
-    // Ordering with the ring-3 record: `actuation.rs` latches first and builds
-    // the record afterwards, so the record must read the stamp from before
-    // this call — `ring3_estop_record` takes it as an argument for that
-    // reason, and the hook passes `estop_cleared_at()` read before latching.
+    // Spend the clear stamp. Left standing, a later stop would look like it undid a clear
+    // another source already answered. The record reads the stamp before this call.
     ESTOP_CLEARED_AT.store(0, Ordering::Release);
 }
 
 // REQ: SC-ESTOP-001
-/// Latch the envelope and stop everything that can move. **The one copy.**
-///
-/// Every emergency stop in this kernel ends in these four calls, in this
-/// order. There used to be four hand-written copies of them —
-/// ring 3 (`actuation::ring3_estop`), the GPIO kill switch
-/// (`sys_wdt`), and the two `PKT_ESTOP` handlers in `crates/domains/robot/safety-core/src/frames.rs`
-/// (TCP and UART) — and the cost of that is on the record: the GPIO copy
-/// *"used to stop the motors and nothing else — it never called
-/// `estop_activate()`"*, so the physical kill switch stopped the wheels once
-/// and let the next command move them again, while a remote e-stop held. One
-/// copy of four silently lost the most important line, on the control a
-/// person reaches for when the machine is already doing something wrong.
-///
-/// **The order is load-bearing, not stylistic.** The latch goes first because
-/// the actuation gate opens with `if estop_is_active()`: from that
-/// instruction on, every motor write from every path — this task,
-/// `rt_motor_task`, another ring-3 program — is clamped to 0. Stopping the
-/// wheels first would leave a window in which the control loop's next tick
-/// re-applies `CH_MOTOR_CMD`.
-///
-/// **Motors 0 and 1 are every motor that exists**: `robot_init` calls
-/// `motor_init` exactly twice, and `motor_stop` on an uninitialised id
-/// returns -1 without touching anything. Said out loud because `MAX_MOTORS`
-/// is 4 and the gap invites a second look.
-///
-/// What this deliberately does NOT do is record. Each caller writes its own
-/// `SAFETY_ESTOP` record with its own source code — which of the sources
-/// fired is the first question after an incident — and `ring3_estop` must
-/// additionally read `estop_cleared_at()` *before* calling this, because
-/// arming spends that stamp.
-///
-/// The latch lives here; the stop work belongs to the extension that owns the
-/// actuators and is its effect provider (`crate::providers`; the robot's stops
-/// motors 0 and 1, the ESC and the payload, in that order). An image with no
-/// provider latches and stops nothing else.
+/// Latch first, then stop, so `estop_is_active` clamps every write.
+/// Stopping the wheels first lets the next tick re-apply `CH_MOTOR_CMD`.
+/// This does not record: the caller writes `SAFETY_ESTOP`.
+/// A ring-3 stop reads the clear stamp first, because arming spends it.
+/// Each registered provider stops the actuators it owns.
 pub fn latch_and_stop() {
     crate::estop::estop_activate();
-    // Pairs with the fence of a motion command that read no latch before its
-    // writes (`azos_robot::motor_set_reporting`): either it sees the latch
-    // after them and writes the coast again, or the stops below land after
-    // its writes.
+    // Pairs with a motion command that read no latch before its writes: either it sees
+    // the latch afterwards and coasts again, or these stops land after its writes.
     core::sync::atomic::fence(Ordering::SeqCst);
     crate::providers::stop_all();
 }
 
-/// A stop source asks for the stop: the one rule every operator stop follows
-/// (the AZES ingress on each transport, the dead-man, the companion link's
-/// `PKT_ESTOP` over TCP or the UART line, ring 3, the GPIO kill switch).
-/// The latch is taken and the stop work runs, and a stop on a latch that
-/// already holds arms it again: the arming moves on, so a release prepared
-/// before this stop no longer matches ([`estop_release_if`], the ingress's
-/// arming check), and a `Rule::EstopRestop` record says who stopped again
-/// and why. `source` is the `SAFETY_ESTOP` action code the source writes
-/// when it latches first, `reason` that record's detail. `true` when the
-/// latch was not held: the caller writes its own durable record then.
+/// If the latch already holds, arm it again so an earlier release no longer matches, and record `Rule::EstopRestop`.
+/// Returns `true` when it was not held, so the caller writes its own `SAFETY_ESTOP` record (`source`, `reason`).
 pub fn estop_stop(source: u8, reason: u32) -> bool {
     let held = ESTOP_STATE.load(Ordering::Acquire) & 1 != 0;
     if held && cfg!(feature = "estop-restop-no-bump-canary") {
@@ -167,11 +81,7 @@ pub fn estop_stop(source: u8, reason: u32) -> bool {
     !held
 }
 
-/// A stop source whose condition is read again every pass (the RC receiver's
-/// lost link and kill switch, the geofence, the flight failsafe, the GPIO kill
-/// switch while it is pressed). It goes
-/// through [`estop_stop`] on a new assertion only, so a condition held for a
-/// thousand passes arms the latch once, not a thousand times.
+/// A polled source stops on a new assertion and re-arms a cleared latch while the condition persists.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Held {
     RcLinkLoss = 0,
@@ -195,9 +105,8 @@ impl Held {
         }
     }
 
-    /// The source's condition at this pass: does it stop now? On the pass it
-    /// goes from clear to set, and on every pass it is set while the latch is
-    /// released: a release does not answer a condition that still holds.
+    /// Whether this pass stops: the rising edge, and every pass it stays set while the latch is clear.
+    /// A release does not answer a condition that still holds.
     pub fn fires(self, asserted: bool) -> bool {
         HELD_SEEN[self as usize].store(azos_time::now().max(1), Ordering::Release);
         let was = HELD_ASSERTED[self as usize].swap(asserted, Ordering::AcqRel);
@@ -205,9 +114,8 @@ impl Held {
             && (!was || cfg!(feature = "estop-held-per-tick-canary") || ESTOP_STATE.load(Ordering::Acquire) & 1 == 0)
     }
 
-    /// [`Held::fires`], then [`estop_stop`] with this source's action code:
-    /// `Some(true)` it latched and the caller writes its own record,
-    /// `Some(false)` it armed the held latch again.
+    /// [`Held::fires`], then [`estop_stop`]. `Some(true)` means the caller
+    /// records; `Some(false)` armed the held latch again.
     pub fn stop(self, asserted: bool, reason: u32) -> Option<bool> {
         self.fires(asserted).then(|| estop_stop(self.action(), reason))
     }
@@ -217,8 +125,7 @@ impl Held {
         Held::ALL.into_iter().find(|h| h.action() == code)
     }
 
-    /// Is the source no longer evaluated: asserted, and no pass of it for
-    /// longer than Kconfig `ESTOP_HELD_DEAD_MS`?
+    /// True when the source is asserted and has had no pass for longer than Kconfig `ESTOP_HELD_DEAD_MS`.
     pub fn dead(self, now: u64) -> bool {
         let seen = HELD_SEEN[self as usize].load(Ordering::Acquire);
         HELD_ASSERTED[self as usize].load(Ordering::Acquire)
@@ -227,15 +134,14 @@ impl Held {
 }
 
 static HELD_ASSERTED: [AtomicBool; Held::ALL.len()] = [const { AtomicBool::new(false) }; Held::ALL.len()];
-/// When each held source's pass last ran (timebase ticks), 0 never.
+/// When each held source last ran, in timebase ticks. Zero means it never has.
 static HELD_SEEN: [AtomicU64; Held::ALL.len()] = [const { AtomicU64::new(0) }; Held::ALL.len()];
-/// Kconfig `ESTOP_HELD_DEAD_MS` in timebase ticks.
+/// Kconfig `ESTOP_HELD_DEAD_MS`, converted to timebase ticks.
 pub const HELD_DEAD_TICKS: u64 = azos_time::TIMER_FREQ / 1000 * azos_limits::ESTOP_HELD_DEAD_MS as u64;
 const _: () = assert!(azos_limits::ESTOP_HELD_DEAD_MS >= 2 * azos_limits::KILL_SWITCH_RECHECK_MS,
     "ESTOP_HELD_DEAD_MS below two kill-switch re-check periods: a live switch would read dead");
 
-/// The held sources asserted (bit `i` for `Held::ALL[i]`) and those of them no
-/// longer evaluated, as STATUS reports them to the station.
+/// Asserted sources and those no longer evaluated (bit `i` is `Held::ALL[i]`), as STATUS reports them.
 pub fn held_masks(now: u64) -> (u8, u8) {
     let (mut asserted, mut dead) = (0u8, 0u8);
     for h in Held::ALL {
@@ -255,7 +161,7 @@ pub fn proof_set_held_seen(h: Held, stamp: u64) {
     HELD_SEEN[h as usize].store(stamp, Ordering::Release);
 }
 
-/// Every held source back to clear, as at boot.
+/// Put every held source back to clear, as at boot.
 #[cfg(test)]
 pub fn test_reset_held() {
     for h in &HELD_ASSERTED {
@@ -266,13 +172,12 @@ pub fn test_reset_held() {
     }
 }
 
-/// The first held source whose condition its last pass found set.
+/// The first held source whose last pass found the condition set.
 pub fn held_asserted() -> Option<Held> {
     held_blocking(None, 0)
 }
 
-/// The first held source asserted that holds a release back: every one, but
-/// `past` when it is no longer evaluated ([`Held::dead`]).
+/// The first asserted source that holds a release back, except `past` once [`Held::dead`].
 fn held_blocking(past: Option<Held>, now: u64) -> Option<Held> {
     if cfg!(feature = "estop-release-past-held-canary") {
         return None;
@@ -285,26 +190,18 @@ fn held_blocking(past: Option<Held>, now: u64) -> Option<Held> {
     })
 }
 
-/// Refused e-stop clears since the latch last armed — see
-/// [`note_refused_estop_clear`].
+/// Refused e-stop clears since the latch last armed.
 static ESTOP_REFUSED_CLEARS: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 
-/// Count one refused e-stop clear; `Some(ordinal)` when it should be recorded.
-///
-/// The ordinal is 1-based and is what the caller puts in the record's detail
-/// field, so a single entry says "this was the 100th" rather than "it happened
-/// again". `companion_protocol::refusal_is_worth_recording` holds the policy and
-/// the reasoning.
+/// Count one refused clear. `Some(ordinal)` is the 1-based count to record, so one entry says which refusal it was.
 pub fn note_refused_estop_clear() -> Option<u32> {
     let prior = ESTOP_REFUSED_CLEARS.fetch_add(1, Ordering::Relaxed);
-    // Every refusal is ONE decision record, so `why` lists each one: a durable
-    // `Refuse` receipt for the first `DENY_DURABLE_BURST` of an arming and the
-    // metered ones (the ones an incident is read from; a peer's flood leaves a
-    // bounded number in the recorder's safety reserve), a ring-only `Deny` for
-    // the rest. The recorder's own metering (1, 10, 100, ...) is about the flight
-    // record, not about what the operator can ask afterwards. The cause stays off
-    // the wire.
+    // Every refusal is one decision record: a durable `Refuse` for the first
+    // `DENY_DURABLE_BURST` and the metered ones (a flood stays bounded in the
+    // safety reserve), and a ring-only `Deny` for the rest. The recorder's own
+    // metering is the flight record, not what an operator can ask later. The
+    // cause stays off the wire.
     let n = u64::from(prior.saturating_add(1));
     let canary = cfg!(feature = "estop-refusal-metered-canary");
     let early = !canary && u64::from(prior) < azos_decision::DENY_DURABLE_BURST;
@@ -331,16 +228,10 @@ pub fn note_refused_estop_clear() -> Option<u32> {
 }
 
 // REQ: SC-ESTOP-002 SC-ESTOP-004
-/// Deactivate remote emergency stop. **Not `pub`** — see
-/// [`estop_release`]/[`ReleaseAuthority`] below:
-/// the companion may REQUEST a release, it may never CLEAR the
-/// latch, so the unchecked clear itself must not be reachable from outside
-/// this module. Body unchanged from the earlier `pub fn
-/// estop_deactivate`.
+/// Clear the latch. Not public: a companion may request a release but must not clear the latch itself.
 fn estop_deactivate_unchecked(seen: Option<u64>, past: Option<Held>) -> Release {
-    // Stamp before the latch bit drops, so the drivetrain loop that sees the
-    // clear also sees the stamp; a release that fails gives the old stamp back.
-    // `max(1)`: zero is "never cleared".
+    // Stamp before the latch bit drops, so a loop that sees the clear also sees
+    // the stamp. A failed release restores the old stamp. Zero means never cleared.
     let stamp = azos_time::now().max(1);
     #[cfg(not(feature = "estop-stamp-after-canary"))]
     let prev = ESTOP_CLEARED_AT.swap(stamp, Ordering::AcqRel);
@@ -352,10 +243,9 @@ fn estop_deactivate_unchecked(seen: Option<u64>, past: Option<Held>) -> Release 
     if let Some(f) = RELEASE_PROBE.get() {
         f();
     }
-    // A warrant's release on a latch some held source still asserts takes the
-    // next arming instead of the clear, in the same step: the latch never
-    // reads clear while that condition holds, and the warrant is spent.
-    #[allow(unused_mut)]
+    // A release while a held source still asserts takes the next arming in the
+    // same step, so the latch never reads clear while that condition holds.
+    #[allow(unused_mut, reason = "assigned only when no canary feature replaces the latch update")]
     let mut relatch: Option<Held> = None;
     #[cfg(not(any(feature = "estop-release-race-canary", feature = "estop-latch-store-canary")))]
     let cleared = ESTOP_STATE
@@ -399,13 +289,10 @@ fn estop_deactivate_unchecked(seen: Option<u64>, past: Option<Held>) -> Release 
         return Release::Relatched(held);
     }
     let past_dead = past.filter(|h| HELD_ASSERTED[*h as usize].load(Ordering::Acquire));
-    // The stamp lets a stop that lands right after the clear say so in its
-    // record — see [`ring3_estop_record`].
+    // The stamp lets a stop that lands right after the clear say so in its record.
     #[cfg(feature = "estop-stamp-after-canary")]
     ESTOP_CLEARED_AT.store(stamp, Ordering::Release);
-    // A fresh arming starts a fresh refusal count, so the next incident's
-    // first refused clear is recorded rather than metered away by the last
-    // one's tally.
+    // A new arming starts a new refusal count, so its first refusal is recorded rather than metered away.
     ESTOP_REFUSED_CLEARS.store(0, Ordering::Relaxed);
     match past_dead {
         Some(h) => {
@@ -417,105 +304,51 @@ fn estop_deactivate_unchecked(seen: Option<u64>, past: Option<Held>) -> Release 
     }
 }
 
-/// `Rule::EstopRelease` cause of a release that cleared the latch past a held
-/// source no longer evaluated, which the warrant named. The receipt's words
-/// are the cause, the source's action code and the arming.
+/// `Rule::EstopRelease` cause: cleared past a held source the warrant named that is no longer evaluated.
+/// The receipt words are the cause, the source's action code and the arming.
 pub const RELEASE_CAUSE_PAST_DEAD_SOURCE: u64 = 7;
 
-// Host tests: runs between a release's stamp and the drop of the latch bit.
+// Host tests run this between the release stamp and the latch bit dropping.
 #[cfg(not(target_os = "none"))]
 azos_common::ro_hook! {
     pub static RELEASE_PROBE: fn();
 }
 
-/// CLINT tick of the last release; zero if the latch has never been cleared
-/// this boot.
+/// Release stamp in platform timebase ticks. Arming the latch spends the stamp.
 static ESTOP_CLEARED_AT: AtomicU64 = AtomicU64::new(0);
 
-/// When the e-stop was last cleared (CLINT ticks), or 0 if never.
+/// Read the release stamp in platform timebase ticks. Zero means no outstanding clear.
 pub fn estop_cleared_at() -> u64 {
     ESTOP_CLEARED_AT.load(Ordering::Acquire)
 }
 
-// ---------------------------------------------------------------------------
-// Release authority
-// ---------------------------------------------------------------------------
-//
-// **The finding.** `MODE_ID_ESTOP_RESET` over TCP/UART and the geofence probe
-// that latched its own breach could all clear the latch on their own say-so —
-// the companion, in particular, is the same model the envelope exists to bound,
-// clearing the one control that bounds it. Decision: a release requires an
-// authority the model does NOT hold. The companion may REQUEST a release; it may
-// never CLEAR the latch.
-//
-// **Three authorities were named as acceptable; this module implements one
-// fully and leaves the seam for the other two:**
-//
-//  1. A physical input — a second, explicit gesture on the GPIO kill switch
-//     polled by `crates/core/actuation/src/sys_wdt.rs`. Not implemented here:
-//     that crate (and the driver access under it) is out of this change's
-//     file ownership. A physical route would add its own proof constructor
-//     beside `verify_operator_release` below, gated the same way.
-//  2. An operator **capability** — a `Cap<T>` kind (`crates/core/caps/src/cap.rs`,
-//     `objref.rs`) held only by a topology-declared operator task, checked on
-//     a ring-3 syscall. Not implemented here: there is no ring-3 consumer to
-//     check it against, and wiring a real one touches
-//     `crates/core/syscall`/`crates/core/sched`, both out of this change's file
-//     ownership. A capability route would also add its own proof constructor
-//     beside `verify_operator_release`, reading the caller's `CapTable`.
-//  3. **A signed operator command (implemented).** Ed25519 verify already
-//     exists (`azos_crypto::ed25519`, used by secure boot) and needs no
-//     new crate. The operator holds a key the companion never receives; the
-//     kernel verifies a signature over a fixed context, what is released,
-//     this robot's device id and a monotonic nonce (`release_message`); the
-//     nonce and the signature are appended to the *existing* `PKT_MODE`/`MODE_ID_ESTOP_RESET`
-//     payload beyond its historical 1 byte — the wire format does not
-//     change, a longer payload does.
-//
-// **Boot-replay note.** `logger::estop_action_latches` reads action code 3 as
-// "released", every other code (including 4, "refused") as "still latched".
-// A companion-only request that this module refuses MUST be recorded under 4,
-// never 3 — writing 3 without actually clearing would make a reboot replay
-// the latch as released when it was not. Callers in `crates/domains/robot/safety-core/src/frames.rs` are
-// responsible for this; see the two `PKT_MODE` dispatch sites.
+// A release needs an authority the companion does not hold: it may request one and must never clear the latch.
+// Boot replay interprets ESTOP_ACTION_RELEASED as a clear. A refused MODE request
+// uses ESTOP_ACTION_REFUSED_MIRROR so replay keeps the latch armed.
 
 // REQ: SC-ESTOP-002
-/// Proof that the caller holds authority to release the e-stop latch.
-///
-/// The single private field means this can only be constructed inside this
-/// module: [`verify_operator_release`] today, and whichever function a future
-/// physical-input or capability route adds (see the module note above). No
-/// other function in this crate, and nothing outside it, can produce one.
-/// [`estop_release`] is the only public function that consumes one, and it is
-/// now the ONLY way to clear [`ESTOP_STATE`] — there is no `pub` path to
-/// [`estop_deactivate_unchecked`] left in the kernel.
+/// Proof of authority to release the latch. Only this module can construct one.
+/// There is no public path to [`estop_deactivate_unchecked`].
 #[derive(Debug)]
 pub struct ReleaseAuthority {
     arming: Option<u64>,
-    /// The held source the warrant names, released past while it is no longer
-    /// evaluated.
+    /// The held source the warrant names, released past once it is no longer evaluated.
     past: Option<Held>,
 }
 
 #[cfg(any(test, kani))]
 impl ReleaseAuthority {
-    /// Test-only proof constructor. This entire `impl` is `cfg(test)`, so it
-    /// is compiled into `tests/host/behavior-tests` (which pulls this file in
-    /// with `#[path]`, so its `cfg(test)` is that crate's) and into this
-    /// crate's own `cargo test` — never into `kernel/src/main.rs`, which
-    /// depends on `azos_behavior` as an ordinary non-test crate. This is
-    /// deliberately not a `pub` bypass: the canary in the gate row greps the
-    /// kernel binary for the symbol and expects it ABSENT.
+    /// Test-only, and not a public bypass: the gate canary expects this symbol absent from the kernel binary.
     pub fn for_test() -> Self {
         ReleaseAuthority { arming: None, past: None }
     }
 
-    /// Test-only proof of a warrant for the arming numbered `arming`.
+    /// Test-only warrant for the arming numbered `arming`.
     pub fn for_test_arming(arming: u64) -> Self {
         ReleaseAuthority { arming: Some(arming), past: None }
     }
 
-    /// Test-only proof of a warrant for `arming` past the held source `past`.
+    /// Test-only warrant for `arming` past the held source `past`.
     pub fn for_test_past(arming: u64, past: Held) -> Self {
         ReleaseAuthority { arming: Some(arming), past: Some(past) }
     }
@@ -523,33 +356,23 @@ impl ReleaseAuthority {
 
 // REQ: SC-ESTOP-002
 // REQ-008
-/// Release the e-stop latch. **The only public way to clear it.**
-///
-/// Replaces the old `pub fn estop_deactivate`: a caller can no longer clear
-/// the latch with nothing, it must already hold a [`ReleaseAuthority`], which
-/// outside a test only [`verify_operator_release`] (or a future physical /
-/// capability route) can produce.
+/// Host helper that clears unconditionally. Kernel callers use [`estop_release_if`].
 #[cfg(any(test, not(target_os = "none")))]
 pub fn estop_release(_proof: ReleaseAuthority) {
     estop_deactivate_unchecked(None, None);
 }
 
-/// What the release rule did with a warrant ([`estop_release_if`]).
+/// What [`estop_release_if`] did with a warrant.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Release {
-    /// The latch was armed at the warrant's arming and is clear.
+    /// Armed at the warrant's arming, and now clear.
     Cleared,
-    /// The latch is not armed at that arming (a later stop landed, it was
-    /// released already, or the warrant names none); nothing changed.
+    /// Not armed at that arming (a later stop, already released, or no arming named). Nothing changed.
     NotAtArming,
-    /// It was, and this held source still asserts its condition: the latch
-    /// took the next arming instead (a `Rule::EstopRestop` record), so it
-    /// never read clear, and a new warrant must name the new arming.
+    /// A held source still asserts, so the latch took the next arming
+    /// (`Rule::EstopRestop`) and never read clear.
     Relatched(Held),
-    /// Clear, past this held source: asserted, but no longer evaluated
-    /// ([`Held::dead`]), and the warrant named it
-    /// ([`ReleaseTarget::LatchPastDead`]); a `Rule::EstopRelease` receipt
-    /// ([`RELEASE_CAUSE_PAST_DEAD_SOURCE`]) says so.
+    /// Clear past this source: asserted but no longer evaluated, and the warrant named it. A receipt records that.
     ClearedPastDead(Held),
 }
 
@@ -563,15 +386,8 @@ impl Release {
 pub const RESTOP_REASON_RELEASE: u64 = 1 << 32;
 
 // REQ: SC-ESTOP-002 SC-ESTOP-004 SC-ESTOP-008
-/// The one release rule, for every path a warrant comes by (the companion's
-/// `PKT_MODE`, an AZES RELEASE frame): release the arming the warrant names,
-/// and only that one. [`Release::NotAtArming`], with the latch untouched, when
-/// the latch is not armed at that arming (a later latch event landed, or it
-/// was released already); a warrant for a target other than the latch names
-/// no arming and releases nothing. [`Release::Relatched`] when a held source
-/// ([`Held`]) still asserts its condition: a release does not answer it, but
-/// for the one a [`ReleaseTarget::LatchPastDead`] warrant names when it is no
-/// longer evaluated ([`Release::ClearedPastDead`]).
+/// Release only the arming the warrant names. A held source that still asserts
+/// is re-armed instead, unless the warrant names it and it is no longer evaluated.
 pub fn estop_release_if(proof: ReleaseAuthority) -> Release {
     match proof.arming {
         Some(arming) if arming < 1 << ARMING_BITS => estop_deactivate_unchecked(Some(armed_word(arming)), proof.past),
@@ -579,9 +395,7 @@ pub fn estop_release_if(proof: ReleaseAuthority) -> Release {
     }
 }
 
-/// An operator's warrant for the latch at `arming` (past the held source
-/// `past` names, if any), verified ([`verify_operator_release_of`]) and then
-/// handed to the one rule ([`estop_release_if`]).
+/// Verify a warrant for the latch at `arming` (past `past`, if named) and apply the release rule.
 pub fn release_by_warrant(arming: u64, past: Option<Held>, nonce: u64, sig: &[u8; RELEASE_SIG_BYTES])
     -> Result<Release, ReleaseDenial>
 {
@@ -601,30 +415,19 @@ pub fn release_by_warrant(arming: u64, past: Option<Held>, nonce: u64, sig: &[u8
     Ok(estop_release_if(proof))
 }
 
-/// Fixed context that opens every operator-release message, so a signature
-/// produced for something else entirely (an OTA image, a configuration)
-/// cannot be replayed here even under the same key. v2: the message also
-/// names what is released and on which robot ([`ReleaseTarget`],
-/// [`release_device_init`]); a v1 signature (context and nonce only) is no
-/// warrant. v3: a latch release also names the arming it releases
-/// ([`ReleaseTarget::Latch`]); a v2 signature is no warrant.
+/// Context that opens every release message, so a signature for something else cannot be replayed under the same key.
+/// A v1 signature (context and nonce only) and a v2 signature (no arming) are not warrants.
 pub const RELEASE_CONTEXT: &[u8] = b"AZOS-RELEASE-v3";
 
-/// What a warrant releases. It is part of the signed message, so a warrant for
-/// one target is no warrant for another: a hold release of one wheel does not
-/// clear the e-stop latch or release the other wheel, and a latch release
-/// lifts no hold.
+/// What a warrant releases. It is part of the signed message, so a warrant for one target is no warrant for another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReleaseTarget {
-    /// The e-stop latch, at the arming numbered `arming` ([`arming_of`]): the
-    /// warrant releases that arming and no later one.
+    /// The latch at arming `arming`, and no later arming.
     Latch { arming: u64 },
-    /// The latch at `arming`, past the held source `source` when it is no
-    /// longer evaluated: signed as a latch release whose kind byte is the
-    /// source's action code (0, a plain latch release, names none).
+    /// The latch at `arming`, past `source` once it is no longer evaluated.
+    /// The kind byte is the source's action code; 0 names no source.
     LatchPastDead { arming: u64, source: Held },
-    /// A device the kernel holds in its safe state (
-    /// `safe_state::release`): its kind and subject.
+    /// A device held in its safe state (`safe_state::release`): its kind and subject.
     Hold { kind: u8, subject: u16 },
 }
 
@@ -633,12 +436,8 @@ pub const RELEASE_PURPOSE_LATCH: u8 = 1;
 /// The purpose byte of a hold release in the signed message.
 pub const RELEASE_PURPOSE_HOLD: u8 = 2;
 
-/// Bytes of the robot's identity in the signed message: the id of its device
-/// record (`azos_topology::device_record::DEVICE_ID_LEN`), which its signed
-/// topology and `CONFIG.SIG` are bound to. Restated, not named, so the host
-/// suites that pull this file in need no topology crate; the kernel's
-/// [`release_device_init`] call passes the record's id array, so a record of
-/// another length does not compile.
+/// Bytes of this robot's device-record id in the signed message, the id its
+/// signed topology and `CONFIG.SIG` bind. Restated so a different length fails to compile.
 pub const RELEASE_DEVICE_ID_BYTES: usize = 16;
 
 /// Length in bytes of the message actually signed:
@@ -654,10 +453,7 @@ pub const RELEASE_DEVICE_ID_BYTES: usize = 16;
 /// ```
 pub const RELEASE_MSG_LEN: usize = RELEASE_CONTEXT.len() + 1 + RELEASE_DEVICE_ID_BYTES + 3 + 8 + 8;
 
-/// The context of a signed relaxation (the operator's warrant to make the
-/// machine less restricted: clear degraded mode, lower the semantic level, a
-/// payload or configuration effect while contained), apart from the release
-/// context so a warrant for one is never a warrant for the other.
+/// Context of a warrant to make the machine less restricted, separate so it is never a release warrant.
 pub const RELAX_CONTEXT: &[u8] = b"AZOS-RELAX-v1";
 /// The most bytes of a frame's body a relaxation binds.
 pub const RELAX_BODY_MAX: usize = 8;
@@ -672,48 +468,29 @@ pub const RELAX_BODY_MAX: usize = 8;
 ///   8   nonce, big-endian
 /// ```
 pub const RELAX_MSG_LEN: usize = RELAX_CONTEXT.len() + RELEASE_DEVICE_ID_BYTES + 2 + RELAX_BODY_MAX + 8;
-/// `Rule::EstopRelease` cause: a relaxation came without a valid warrant. The
-/// receipt's two words are the frame kind and its first body byte.
+/// `Rule::EstopRelease` cause: a relaxation had no valid warrant.
+/// The receipt words are the frame kind and its first body byte.
 pub const RELEASE_CAUSE_UNSIGNED_RELAX: u64 = 5;
-/// `Rule::EstopRelease` cause: a PKT_MODE did not clear the latch (no valid
-/// proof, or not the reset id). The receipt's words are the cause, the
-/// refusal's ordinal since the latch armed (the floor field) and 0.
+/// `Rule::EstopRelease` cause: a `PKT_MODE` did not clear the latch (no valid proof, or not the reset id).
+/// The receipt words are the cause, the refusal ordinal since arming, and 0.
 pub const RELEASE_CAUSE_REFUSED_CLEAR: u64 = 6;
 
-/// Ed25519 signature length, re-exported so callers (the two `crates/domains/robot/safety-core/src/frames.rs`
-/// dispatch sites) do not need to depend on `azos_crypto` directly just
-/// to size a buffer.
+/// Ed25519 signature length, so a caller can size a buffer without depending on `azos_crypto`.
 pub const RELEASE_SIG_BYTES: usize = azos_crypto::ed25519::ED25519_SIGNATURE_SIZE;
 
-/// Wire length of the operator-release proof appended to a `PKT_MODE`
-/// payload beyond the historical 1-byte `mode_id`: an 8-byte big-endian nonce
-/// plus a 64-byte Ed25519 signature. A payload of exactly `MODE_PAYLOAD_SIZE`
-/// (1 byte, `crate::companion_protocol`) is — and remains — a bare request; only
-/// a payload at least this much LONGER can carry a proof.
+/// Combined wire length of the big-endian nonce and signature. A `PKT_MODE`
+/// latch reset needs [`LATCH_PROOF_BYTES`] after its mode byte.
 pub const RELEASE_PROOF_BYTES: usize = 8 + RELEASE_SIG_BYTES;
 
-/// Wire length of the proof of a LATCH release: the arming it releases
-/// (8 bytes, big-endian) ahead of the nonce and signature. A hold release
-/// carries [`RELEASE_PROOF_BYTES`].
+/// Wire length of a latch-release proof: the 8-byte arming ahead of the nonce and signature.
+/// A hold release carries [`RELEASE_PROOF_BYTES`].
 pub const LATCH_PROOF_BYTES: usize = 8 + RELEASE_PROOF_BYTES;
 
-/// The operator authority's Ed25519 public key, or `None` if never
-/// provisioned. `None` is the fail-closed default: with no key, every release
-/// attempt is refused regardless of what signature it offers — there is no
-/// "verification skipped" branch, only "no key, so no proof can exist."
+/// The operator's Ed25519 public key, or `None` if never provisioned.
+/// `None` refuses every release: there is no path that skips verification.
 static OPERATOR_PUBKEY: SpinLock<Option<[u8; 32]>> = SpinLock::new(None);
 
-/// Install the operator authority's Ed25519 public key at boot.
-///
-/// Returns `false`, and leaves the authority unset, for an all-zero key —
-/// closing the same failure shape as secure boot's zero-key trap
-/// (`crates/core/ota/build.rs`'s silent `[0u8; 32]` fallback, see
-/// `azos_crypto::ed25519`'s module doc): a provisioning step that
-/// silently no-ops here must not make release *easier* by falling back to a
-/// key nobody holds the private half of — a fallback that already fooled one
-/// gate in this tree into "verifying" against a key that verifies anything
-/// signed with an all-zero private scalar. It must make release impossible
-/// until a real key is provisioned.
+/// Install the operator's Ed25519 public key. All-zero input returns `false` and preserves the current key.
 pub fn operator_authority_init(pubkey: &[u8; 32]) -> bool {
     if pubkey.iter().all(|&b| b == 0) {
         return false;
@@ -722,21 +499,16 @@ pub fn operator_authority_init(pubkey: &[u8; 32]) -> bool {
     true
 }
 
-/// The release-key fingerprint the previous boots pinned (`logger`'s
-/// `SAFETY_OPERATOR_KEY`), seeded by `boot_latch::apply` from the boot replay.
-/// `None`: no boot ever pinned one.
+/// Fingerprint previous boots pinned (`SAFETY_OPERATOR_KEY`), or `None` if none was ever pinned.
 static OPERATOR_KEY_PIN: SpinLock<Option<[u8; OPERATOR_KEY_FP_BYTES]>> = SpinLock::new(None);
 
-/// Seed [`OPERATOR_KEY_PIN`] from the boot replay. Called once at boot, from
-/// `boot_latch::apply`, before [`operator_key_pin_install`] can run.
+/// Seed [`OPERATOR_KEY_PIN`] from the boot replay, once, before [`operator_key_pin_install`].
 pub fn operator_key_pin_seed(pin: Option<[u8; OPERATOR_KEY_FP_BYTES]>) {
     *OPERATOR_KEY_PIN.lock() = pin;
 }
 
-/// The fingerprint of a release key: the leading bytes of its SHA-256. The key
-/// is public, so the pin hides nothing; it is short because a record's payload
-/// is 20 bytes, and 128 bits leave a second key with the same fingerprint out
-/// of reach.
+/// Leading bytes of the key's SHA-256. The key is public, so the pin hides nothing.
+/// 128 bits fit a 20-byte record and leave a second key with the same fingerprint out of reach.
 pub fn operator_key_fp(pubkey: &[u8; 32]) -> [u8; OPERATOR_KEY_FP_BYTES] {
     let digest = azos_crypto::sha256::sha256(pubkey);
     let mut fp = [0u8; OPERATOR_KEY_FP_BYTES];
@@ -747,36 +519,22 @@ pub fn operator_key_fp(pubkey: &[u8; 32]) -> [u8; OPERATOR_KEY_FP_BYTES] {
 /// What [`operator_key_pin_install`] decided.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyPin {
-    /// The key is installed; it is the one an earlier boot pinned, or the
-    /// first this robot has offered, now pinned.
+    /// The pinned key, or the first key this robot has offered, which is now pinned.
     Installed,
-    /// The key is all-zero: nothing is installed.
+    /// The key is all-zero, so nothing is installed.
     Zero,
-    /// An earlier boot pinned a different key: nothing is installed, and
-    /// every release is refused.
+    /// An earlier boot pinned a different key: nothing is installed, and every release is refused.
     Changed,
-    /// The first key could not be pinned, a recorder being active and
-    /// refusing the write: nothing is installed.
+    /// The first pin write was refused while a recorder was active: nothing is installed.
     NotDurable,
 }
 
-/// Install the release key the signed topology declares, pinning it (G1).
-///
-/// The signed topology is the one source a release build trusts
-/// ([`operator_key_source`]), but a topology can be replaced, by a rebuilt
-/// image or a stolen signing key. The first key a boot installs is therefore
-/// pinned in the flight recorder, and a later boot that offers another key is
-/// refused: [`KeyPin::Changed`], a `Rule::EstopRelease` receipt carrying both
-/// fingerprints' leading words, and no key installed, so every release is
-/// refused until the recorder is reprovisioned. A key that matches the pin is
-/// installed, and the pin is written again into this boot's log file and every
-/// later one (the log serials wrap, and the wrap overwrites the oldest file).
-///
-/// With no recorder active there is nowhere to pin: the key is installed
-/// unpinned, and [`verify_operator_release`] still refuses a release in every
-/// build but a development one. A recorder that is active and refuses the
-/// first write refuses the key: a pin that did not land would let the next
-/// boot accept a different key.
+/// Install the topology's release key, pinning the first one in the flight recorder.
+/// A different key on a later boot yields [`KeyPin::Changed`]. The receipt carries
+/// the leading word of each fingerprint and the offered key stays uninstalled.
+/// A matching key is installed and the pin is written again: log serials wrap and overwrite the oldest file.
+/// With no recorder the key is installed unpinned, and a release build still refuses release.
+/// An active recorder that refuses the first write refuses the key, so the next boot cannot accept a different one.
 pub fn operator_key_pin_install(pubkey: &[u8; 32]) -> KeyPin {
     if pubkey.iter().all(|&b| b == 0) {
         return KeyPin::Zero;
@@ -793,9 +551,7 @@ pub fn operator_key_pin_install(pubkey: &[u8; 32]) -> KeyPin {
             return KeyPin::Changed;
         }
         Some(_) => {
-            // The pin is already on disk, but the file that holds it is
-            // overwritten when the log serials wrap. Re-emit it into this
-            // boot's file and carry it into every rotation's.
+            // Re-emit the pin: log serials wrap and overwrite the file that holds it.
             if crate::logger::logger_active() {
                 crate::logger::logger_carry_key_pin(&fp);
                 let _ = crate::logger::log_operator_key_pin_durable(&fp);
@@ -815,26 +571,20 @@ pub fn operator_key_pin_install(pubkey: &[u8; 32]) -> KeyPin {
     KeyPin::Installed
 }
 
-/// Where the e-stop release key may come from at boot.
-///
-/// The signed topology's `[operator]` key is the only source a release build
-/// trusts. The loose `/fat/OPERATOR.PUB` carries no signature: anyone who can
-/// write the FAT could install their own key and release a latched e-stop. It
-/// is accepted only in a development build, and only when the signed topology
-/// declares no key. Used by `kernel/src/main.rs`'s boot provisioning.
+/// Where the release key comes from at boot. A release build trusts only the signed topology's `[operator]` key.
+/// `/fat/OPERATOR.PUB` is unsigned, so a FAT writer could install a key and release a latched stop.
+/// A development build may read it only when the topology declares no key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OperatorKeySource {
-    /// Use the signed topology's `[operator]` key.
+    /// The signed topology's `[operator]` key.
     SignedTopology,
     /// Development build, no signed key: `/fat/OPERATOR.PUB` may be read.
     UnsignedFatDevOnly,
-    /// No acceptable source: every release is refused.
+    /// No acceptable source, so every release is refused.
     None,
 }
 
-/// Pick the release-key source. `topology_has_key`: the signed topology
-/// declared a non-zero `[operator]` key. `dev_build`: Kconfig
-/// `BUILD_TYPE_DEV`.
+/// `topology_has_key` is a non-zero signed `[operator]` key. `dev_build` is Kconfig `BUILD_TYPE_DEV`.
 pub fn operator_key_source(topology_has_key: bool, dev_build: bool) -> OperatorKeySource {
     if topology_has_key {
         OperatorKeySource::SignedTopology
@@ -845,15 +595,11 @@ pub fn operator_key_source(topology_has_key: bool, dev_build: bool) -> OperatorK
     }
 }
 
-/// This robot's identity as a warrant names it: the id of its device record,
-/// `None` until [`release_device_init`] (no record on this boot's medium).
+/// This robot's device-record id, as a warrant names it. `None` until [`release_device_init`].
 static RELEASE_DEVICE_ID: SpinLock<Option<[u8; RELEASE_DEVICE_ID_BYTES]>> = SpinLock::new(None);
 
-/// Install the id of this robot's device record as the identity every
-/// release warrant must name (the kernel, at boot, once it has read the
-/// record). Without it a release build refuses every release
-/// ([`ReleaseDenial::NoDeviceIdentity`]): a warrant that names no robot would
-/// be good on every robot sharing the key.
+/// Install the device-record id every warrant must name.
+/// Without it a release build refuses release: a warrant naming no robot would fit every robot sharing the key.
 pub fn release_device_init(id: &[u8; RELEASE_DEVICE_ID_BYTES]) {
     *RELEASE_DEVICE_ID.lock() = Some(*id);
 }
@@ -868,12 +614,8 @@ pub fn operator_authority_provisioned() -> bool {
     OPERATOR_PUBKEY.lock().is_some()
 }
 
-/// Test-only: clear the provisioned key, its pin and the release-nonce floor, so each
-/// test in `tests/host/behavior-tests/src/estop_release_authority.rs` states its
-/// own precondition instead of inheriting whatever an earlier test (run in
-/// the same process, in unspecified order) left behind. `cfg(test)` for the
-/// same reason as [`ReleaseAuthority::for_test`] — absent from every kernel
-/// binary, present only where this file compiles under `cargo test`.
+/// Test-only reset of the key, its pin and the nonce floor, so tests in one process do not inherit each other's state.
+/// Absent from every kernel binary, like [`ReleaseAuthority::for_test`].
 #[cfg(test)]
 pub fn test_reset_operator_authority() {
     *OPERATOR_PUBKEY.lock() = None;
@@ -886,26 +628,12 @@ fn operator_pubkey() -> Option<[u8; 32]> {
     *OPERATOR_PUBKEY.lock()
 }
 
-/// Monotonic floor for accepted release nonces. Kept separately from the companion
-/// link's own replay protection (the Noise message counter): this proof can
-/// also arrive over a path that has none (the UART bridge), and must not trust
-/// a counter it does not own.
-///
-/// **Persisted, not just in-memory.**
-/// A captured signed release replays after a reset,
-/// because this was a plain process-lifetime counter — a reboot put it back
-/// to 0, and any proof an attacker had ever observed on the wire (over a
-/// plaintext link, or leaked some other way) would verify again. There is no
-/// TRNG on any target board, so a fresh,
-/// unpredictable per-boot CHALLENGE is not available as an alternative fix —
-/// the kernel cannot generate one no attacker could also predict. Persistence
-/// is the only closeable option: [`verify_operator_release`] durably records
-/// every advance through `crate::logger::log_release_nonce_floor_durable`
-/// BEFORE it moves this atomic (see that function's doc for the exact
-/// order), and [`release_nonce_floor_seed`] raises it at boot from
-/// `logger::replay_boot`'s scan of the previous session(s)' record — see
-/// `crates/domains/robot/safety-core::boot_latch` for the call, made before
-/// `operator_authority_init` can accept a key.
+/// Monotonic floor for accepted release nonces, kept apart from the Noise
+/// counter: a proof can arrive on a path with none (the UART) and must not
+/// trust a counter it does not own.
+/// Persisting the floor prevents reuse of an accepted nonce after reset.
+/// The durable record is written before this atomic moves, and boot seeds it
+/// before a key can be accepted.
 static RELEASE_NONCE_FLOOR: AtomicU64 = AtomicU64::new(0);
 
 /// The release nonce floor: a warrant must carry a larger nonce.
@@ -914,52 +642,26 @@ pub fn release_nonce_floor() -> u64 {
 }
 
 /// Raise [`RELEASE_NONCE_FLOOR`] to at least `floor`, never lowering it.
-///
-/// Called once at boot (`crates/domains/robot/safety-core::boot_latch::seed_release_
-/// nonce_floor`), before `operator_authority_init` can accept a key or a
-/// companion frame can reach [`verify_operator_release`] — see
-/// [`RELEASE_NONCE_FLOOR`]'s own doc for why persistence, not
-/// challenge-response, is this project's fix. `fetch_max`, so calling this
-/// more than once, or with a floor lower than one a test or an earlier call
-/// already established, is always safe.
+/// Runs at boot before a key is accepted or a frame can be verified. `fetch_max`, so a later or lower call is safe.
 pub fn release_nonce_floor_seed(floor: u64) {
     RELEASE_NONCE_FLOOR.fetch_max(floor, Ordering::AcqRel);
 }
 
-/// Why an operator-release proof was refused.
-///
-/// Four variants because they have different causes, though kernel callers
-/// still collapse ALL of them into the **same** flight-recorder code
-/// (`action_code = 4`, the existing "refused MODE clear" — see the module
-/// note above on why it must not be 3), which is the "shared error code" the
-/// gate rows check for: a forged proof, an absent key, and a durability
-/// failure are all indistinguishable from the flight recorder's point of
-/// view — the latch stayed armed either way. `crates/domains/robot/safety-core/src/frames.rs`'s two dispatch sites
-/// already `.ok()` the whole `Result`, so adding a variant here needs no
-/// change there.
+/// Why a release proof was refused. Callers record every variant as action
+/// code 4 (refused), never 3: the latch stayed armed, and code 3 would replay as released.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ReleaseDenial {
-    /// No operator key is provisioned on this robot — every release is
-    /// refused regardless of the signature offered.
+    /// No operator key is provisioned, so every release is refused.
     NoAuthorityKey,
-    /// A key is provisioned, but the signature does not verify under it (it
-    /// was made for another robot, another target, or by another key), or
-    /// its nonce is not strictly newer than the last one this boot accepted.
+    /// Signature verification failed or the nonce did not exceed the floor, including advances from earlier boots.
     BadOrReplayedProof,
-    /// No device record identifies this robot ([`release_device_init`] never
-    /// ran), so no warrant can name it. Refused in every build but a
-    /// development one (Kconfig `BUILD_TYPE_DEV`), which binds the all-zero
-    /// id instead.
+    /// No device record identifies this robot. Refused except in a development
+    /// build, which binds the all-zero id.
     NoDeviceIdentity,
-    /// The signature verified and the nonce was fresh, but the durable
-    /// record of it could not be written while a recorder IS active — see
-    /// [`verify_operator_release`]'s doc for why this refuses rather than
-    /// proceeding un-persisted.
+    /// The proof was good, but the durable nonce write failed while a recorder was active.
     NonceNotDurable,
-    /// The signature verified and the nonce was fresh, but no durable
-    /// recorder is active, so the nonce floor has nowhere to be persisted and
-    /// a captured proof could replay after a reset. Refused in every build
-    /// but a development one (Kconfig `BUILD_TYPE_DEV`).
+    /// The proof was good, but no recorder is active, so a captured proof could replay after reset.
+    /// Refused except in a development build.
     NoDurableRecorder,
 }
 
@@ -980,12 +682,10 @@ impl ReleaseDenial {
 pub const RELEASE_CAUSE_NO_RECORDER: u64 = 1;
 /// `Rule::EstopRelease` cause: a recorder was active and refused the write.
 pub const RELEASE_CAUSE_NOT_DURABLE: u64 = 2;
-/// `Rule::EstopRelease` cause: the signed topology offered a release key other
-/// than the one an earlier boot pinned. The receipt's two words are the leading
-/// 8 bytes of the pinned and of the offered key's fingerprint.
+/// `Rule::EstopRelease` cause: the topology offered a key other than the one an earlier boot pinned.
+/// The receipt's two words are the leading 8 bytes of the pinned and the offered fingerprints.
 pub const RELEASE_CAUSE_KEY_CHANGED: u64 = 3;
-/// `Rule::EstopRelease` cause: the first release key could not be pinned, a
-/// recorder being active and refusing the write.
+/// `Rule::EstopRelease` cause: the first release key could not be pinned while a recorder refused the write.
 pub const RELEASE_CAUSE_KEY_NOT_DURABLE: u64 = 4;
 
 // REQ: SC-ESTOP-005
@@ -1025,10 +725,8 @@ fn relax_message(device: &[u8; RELEASE_DEVICE_ID_BYTES], kind: u8, body: &[u8], 
     msg
 }
 
-/// Verify an operator's warrant to relax `kind` with `body`: the same key,
-/// device binding, strictly newer nonce and durable floor as a release
-/// ([`verify_operator_release_for`]), over the relaxation's own message.
-/// Tightening never needs one; every relaxation does.
+/// Verify a warrant to relax `kind` with `body`, under the same key, device, nonce and durable floor as a release.
+/// Tightening never needs a warrant; every relaxation does.
 pub fn verify_operator_relax_for(
     dev_build: bool,
     kind: u8,
@@ -1049,8 +747,7 @@ pub fn verify_operator_relax(kind: u8, body: &[u8], nonce: u64, sig: &[u8; RELEA
     verify_operator_relax_for(azos_limits::BUILD_TYPE_DEV, kind, body, nonce, sig)
 }
 
-/// Record a relaxation refused for want of a valid warrant (`Rule::EstopRelease`,
-/// [`RELEASE_CAUSE_UNSIGNED_RELAX`]).
+/// Record a relaxation refused for want of a warrant (`Rule::EstopRelease`, [`RELEASE_CAUSE_UNSIGNED_RELAX`]).
 pub fn record_unsigned_relax(kind: u8, first: u8) {
     azos_decision::record_receipt(
         azos_decision::Rule::EstopRelease,
@@ -1060,8 +757,7 @@ pub fn record_unsigned_relax(kind: u8, first: u8) {
     );
 }
 
-/// Record a frame or a release the e-stop ingress refused (`Rule::EstopIngress`):
-/// the transport, the refusal's code, its ordinal since boot and a detail.
+/// Record an ingress refusal (`Rule::EstopIngress`): transport, code, ordinal since boot, and a detail.
 pub fn record_ingress_refusal(transport: u32, why: u8, ordinal: u32, detail: u64) {
     azos_decision::record_receipt(
         azos_decision::Rule::EstopIngress,
@@ -1071,8 +767,7 @@ pub fn record_ingress_refusal(transport: u32, why: u8, ordinal: u32, detail: u64
     );
 }
 
-/// [`record_ingress_refusal`] in the decision ring only: a refusal of a
-/// verified RELEASE frame between two of its code's durable markers.
+/// [`record_ingress_refusal`] in the decision ring only: a verified RELEASE between two durable markers of its code.
 pub fn note_ingress_refusal(transport: u32, why: u8, ordinal: u32, detail: u64) {
     azos_decision::record(
         azos_decision::Rule::EstopIngress,
@@ -1082,8 +777,7 @@ pub fn note_ingress_refusal(transport: u32, why: u8, ordinal: u32, detail: u64) 
     );
 }
 
-/// Record a release over AZES that cleared the latch at `arming`
-/// (`Rule::EstopIngress`, `Admit`, code `why`).
+/// Record an AZES release that cleared the latch at `arming` (`Rule::EstopIngress`, admit, code `why`).
 pub fn record_ingress_release(transport: u32, why: u8, arming: u64) {
     azos_decision::record(
         azos_decision::Rule::EstopIngress,
@@ -1093,63 +787,24 @@ pub fn record_ingress_release(transport: u32, why: u8, arming: u64) {
     );
 }
 
-/// Mirrors `companion_protocol::mode_estop_record`'s refusal action code (4,
-/// "refused MODE clear"). That function already returns this exact value for
-/// "wrong mode id, still armed"; the two `crates/domains/robot/safety-core/src/frames.rs` `PKT_MODE`
-/// dispatch sites need the identical number for "right mode id, no valid
-/// release proof" — see [`ReleaseDenial`]'s doc for why both must be
-/// indistinguishable to the flight recorder. A frozen mirror, not a shared
-/// constant, because `companion_protocol.rs` is outside this change's file
-/// ownership — same pattern as `abi::CapHandle::MAX_CAPS_PER_TASK_MIRROR`.
+/// Action code 4, "refused MODE clear", matching `mode_estop_record` for a wrong mode id.
+/// A missing proof uses the same code, so the recorder cannot tell the two refusals apart.
+/// Frozen as a mirror rather than a shared constant.
 pub const ESTOP_ACTION_REFUSED_MIRROR: u8 = 4;
 
 // REQ-008
-/// Verify an operator-signed release proof and, if it checks out, return the
-/// [`ReleaseAuthority`] to clear the latch with.
-///
-/// Fails closed on every path — no key provisioned, bad signature, a nonce
-/// that is not strictly newer than the last one accepted, or a
-/// durable record of this nonce that could not be written while a recorder
-/// IS active, are all a [`ReleaseDenial`], never a proof.
-///
-/// **Order.** Signature checked BEFORE the
-/// nonce floor is even READ: an attacker without the private key cannot burn nonces to deny a
-/// legitimate operator's next release. But between the floor check and the
-/// floor actually MOVING, this now inserts a durable write
-/// (`crate::logger::log_release_nonce_floor_durable`) — and that write must
-/// happen BEFORE the in-memory `fetch_max`, not after: the failure this
-/// closes is a captured proof replaying across a RESET, and a reset can
-/// follow this call within milliseconds (it is, after all, releasing an
-/// e-stop). If the in-memory floor moved first and the write then failed or
-/// the board reset before it landed, THIS boot would correctly refuse a
-/// replay of `nonce` — right up until the next reboot, when the disk (the
-/// only thing that survives one) would show the floor exactly where it was
-/// BEFORE this call, and the same captured proof would verify again. Durable
-/// first means a crash between the two leaves the disk AHEAD of or equal to
-/// memory, never behind it.
-///
-/// **Fails closed on the recorder, in both of its failure modes.** A recorder
-/// that is active and cannot take the write refuses
-/// ([`ReleaseDenial::NonceNotDurable`]): that is exactly the state in which
-/// persistence cannot be verified to have happened, and this proof exists to
-/// make persistence not optional. **No active recorder at all**
-/// (`logger::logger_active() == false`: no disk, no mount) refuses too
-/// ([`ReleaseDenial::NoDurableRecorder`]) unless the image is a development
-/// build (Kconfig `BUILD_TYPE_DEV`, `azos_limits::BUILD_TYPE_DEV`): with
-/// nowhere to write the floor, a captured release proof would verify again
-/// after a reset, so a release or certifiable build holds the latch until
-/// storage is provisioned (before it, that build
-/// proceeded un-persisted and the gap was only documented). A development
-/// build (QEMU, a bench board without a disk) keeps proceeding: it has no
-/// recorder by default and its operator needs the release path to work.
-///
-/// Both refusals write a `Rule::EstopRelease` decision receipt and leave the
-/// latch engaged: this function only returns the warrant, and the caller
-/// clears the latch with it, so there is no warrant to clear with.
-///
-/// The recorder check comes after the signature and nonce checks: an
-/// attacker without the key never reaches it, so cannot fill the decision
-/// ring with receipts.
+/// Verify a signed release and return the [`ReleaseAuthority`], or [`ReleaseDenial`] on every failure.
+/// The signature is checked before the nonce floor is read, so a caller without the key cannot burn nonces.
+/// `log_release_nonce_floor_durable` runs before `fetch_max`. A reset can follow within milliseconds of a release.
+/// If memory moved first, this boot would refuse the replay and the next boot would accept the same proof.
+/// Durable first leaves the disk ahead of or equal to memory, never behind it.
+/// An active recorder that cannot write the floor refuses ([`ReleaseDenial::NonceNotDurable`]).
+/// With no recorder at all it refuses too ([`ReleaseDenial::NoDurableRecorder`]), unless the image is a
+/// development build (Kconfig `BUILD_TYPE_DEV`): with nowhere to persist the floor, a captured proof
+/// verifies again after reset, so a release build holds the latch.
+/// A development build has no disk by default, and its operator still needs the release path.
+/// Both refusals write a `Rule::EstopRelease` receipt and return no warrant, so the latch stays armed.
+/// The recorder check follows the signature, so a caller without the key cannot fill the decision ring.
 pub fn verify_operator_release(
     arming: u64,
     nonce: u64,
@@ -1158,9 +813,7 @@ pub fn verify_operator_release(
     verify_operator_release_of(ReleaseTarget::Latch { arming }, nonce, sig)
 }
 
-/// [`verify_operator_release`] of any target: the warrant must have been
-/// signed for `target` on this robot. The e-stop latch and every held device
-/// share the key and the nonce floor.
+/// [`verify_operator_release`] for any target on this robot. The latch and held devices share the key and nonce floor.
 pub fn verify_operator_release_of(
     target: ReleaseTarget,
     nonce: u64,
@@ -1170,13 +823,9 @@ pub fn verify_operator_release_of(
 }
 
 // REQ: SC-ESTOP-002 SC-ESTOP-005
-/// [`verify_operator_release_of`] for an explicit build type: `dev_build` is
-/// Kconfig `BUILD_TYPE_DEV`. The seam the host tests drive to state both
-/// builds' behaviour in one binary.
-///
-/// Without a device identity the refusal comes before the signature is
-/// checked and writes no receipt, as with no key: nothing a peer sends can
-/// change it.
+/// [`verify_operator_release_of`] for an explicit build type (`dev_build` is Kconfig `BUILD_TYPE_DEV`).
+/// Host tests use it to show both builds in one binary.
+/// With no device identity the refusal precedes the signature and writes no receipt: a peer cannot change it.
 pub fn verify_operator_release_for(
     dev_build: bool,
     target: ReleaseTarget,
@@ -1203,8 +852,7 @@ pub fn verify_operator_release_for(
     })
 }
 
-/// This robot's identity for a warrant: its device record's id, or in a
-/// development build without one the all-zero id.
+/// The device-record id a warrant must name, or the all-zero id in a development build that has none.
 fn device_for(dev_build: bool) -> Result<[u8; RELEASE_DEVICE_ID_BYTES], ReleaseDenial> {
     match *RELEASE_DEVICE_ID.lock() {
         Some(id) => Ok(id),
@@ -1214,10 +862,9 @@ fn device_for(dev_build: bool) -> Result<[u8; RELEASE_DEVICE_ID_BYTES], ReleaseD
 }
 
 // REQ: SC-ESTOP-003 SC-ESTOP-006
-/// The checks every warrant passes, in their order: the signature over `msg`
-/// first, then the nonce strictly newer than the floor, the floor written
-/// durably before it moves in memory, and the recorder required outside a
-/// development build.
+/// Checks every warrant passes, in order: the signature over `msg` first, then a
+/// nonce strictly newer than the floor, written durably before the floor moves,
+/// and a recorder outside a development build.
 fn accept_signed(
     dev_build: bool,
     key: &[u8; 32],
@@ -1241,10 +888,7 @@ fn accept_signed(
         release_refused(RELEASE_CAUSE_NO_RECORDER, prev, nonce);
         return Err(ReleaseDenial::NoDurableRecorder);
     }
-    // A second warrant racing this one between the `load` above and this
-    // `fetch_max` is vanishingly unlikely (two operator signatures in the
-    // same instant) but must still be caught, not waved through with a nonce
-    // that is no longer the newest accepted.
+    // A warrant that races between the load and this `fetch_max` must still fail if its nonce is no longer the newest.
     let advanced = RELEASE_NONCE_FLOOR.fetch_max(nonce, Ordering::AcqRel);
     if nonce <= advanced {
         return Err(ReleaseDenial::BadOrReplayedProof);
@@ -1252,9 +896,8 @@ fn accept_signed(
     Ok(())
 }
 
-/// The receipt of a refused release (`Rule::EstopRelease`): the cause, the
-/// nonce floor and the nonce offered. The subject is 0: a release is the
-/// operator's, not a task's.
+/// Receipt of a refused release (`Rule::EstopRelease`): cause, nonce floor, and the nonce offered.
+/// The subject is 0 because a release is the operator's, not a task's.
 fn release_refused(cause: u64, floor: u64, nonce: u64) {
     azos_decision::record_receipt(
         azos_decision::Rule::EstopRelease,
@@ -1264,100 +907,63 @@ fn release_refused(cause: u64, floor: u64, nonce: u64) {
     );
 }
 
-/// `SAFETY_ESTOP` action code of a stop the GPIO kill switch latched
-/// (`kill-switch`, `Held::KillSwitch`). `detail` is the pin. It latches.
+/// `SAFETY_ESTOP` action code of a GPIO kill-switch stop. `detail` is the pin. It latches.
 pub const ESTOP_ACTION_KILL_SWITCH: u8 = 2;
 
-/// `SAFETY_ESTOP` action code of an operator release that cleared the latch:
-/// the one code `logger::estop_action_latches` replays as released.
+/// `SAFETY_ESTOP` code of a release that cleared the latch.
+/// The one code `logger::estop_action_latches` replays as released.
 pub const ESTOP_ACTION_RELEASED: u8 = 3;
 
-/// `SAFETY_ESTOP` action code of a stop latched by a ring-3 program through
-/// `motor.estop`, with [`ring3_estop_record`]'s `detail`.
-///
-/// It used to write 4, which is also a refused MODE clear, with `detail = 0`:
-/// the record could not say which program stopped the machine, nor tell a stop
-/// from a refusal. 6 was free, and `logger::estop_action_latches` reads every
-/// code but 3 and 7 as latched, so boot replay restores this one unchanged.
+/// `SAFETY_ESTOP` code of a ring-3 `motor.estop`, with [`ring3_estop_record`]'s `detail`.
+/// Boot replay treats this action as a stop.
 pub const ESTOP_ACTION_RING3: u8 = 6;
 
-/// `SAFETY_ESTOP` action code of a stop latched by a geofence breach.
-///
-/// `logger::estop_action_latches` reads every code but 3 and 7 as latched, so
-/// boot replay restores this one like any other source: a machine reset while
-/// outside its fence comes back stopped, which is the point of recording it.
-/// `detail` carries how many metres beyond the fence the position was.
+/// `SAFETY_ESTOP` code of a geofence breach. It latches, so a reset outside the fence comes back stopped.
+/// `detail` is how many metres beyond the fence the position was.
 pub const ESTOP_ACTION_GEOFENCE: u8 = 8;
 
 /// `SAFETY_ESTOP` action code of a stop latched by `sys-wdt`'s stack-canary
-/// check. Before this decision the two
-/// `sys_wdt.rs` "SAFE STOP"s called `azos_robot::motor_stop` directly and
-/// nothing else — no latch, so `rt_motor_task` rewrote both wheels from the
-/// next `MotorCmd` within one control tick (`motor_envelope`'s `estop_is_
-/// active()` check is what a latch-less stop has nothing to hold onto), and
-/// no record. `detail` carries how many canaries were found overwritten
-/// (`total - ok`).
+/// check. Without the latch, the next `MotorCmd` rewrites the wheels within one tick.
+/// `detail` is how many canaries were overwritten (`total - ok`).
 pub const ESTOP_ACTION_STACK_OVERFLOW: u8 = 9;
 
-/// `SAFETY_ESTOP` action code of a stop latched by `sys-wdt`'s timer-liveness
-/// check finding the timer frozen for `WDT_FROZEN_THRESHOLD` consecutive
-/// passes (same decision as [`ESTOP_ACTION_STACK_OVERFLOW`]).
-/// `detail` carries the stall count at the moment it latched.
+/// `SAFETY_ESTOP` code of a `sys-wdt` stop when the timer stays frozen for `WDT_FROZEN_THRESHOLD` passes.
+/// `detail` is the stall count when it latched.
 pub const ESTOP_ACTION_TIMER_FROZEN: u8 = 10;
 
-/// `SAFETY_ESTOP` action code of a stop latched at boot because the config
-/// authority this device had is gone: it
-/// accepted a signed `CONFIG.INI` before (the floor in its device record is
-/// >= 1) and this boot's `CONFIG.INI`/`CONFIG.SIG` is absent, tampered,
-/// another device's, the v1 format, or an older counter (a replay). `detail`
-/// carries `azos_config::AuthorityLoss::code`. Latches like any other
-/// source, so the machine stays stopped across resets until an operator
-/// releases it — fixing the files alone does not move it.
+/// `SAFETY_ESTOP` code of a boot stop when a device that had a signed config (floor >= 1) loses it.
+/// Absent, tampered, another device's, v1, or an older counter. `detail` is `AuthorityLoss::code`.
+/// It latches, so fixing the files does not move the machine until an operator releases it.
 pub const ESTOP_ACTION_CONFIG_AUTHORITY: u8 = 11;
 
-/// `SAFETY_ESTOP` action code of a stop latched by RC link loss (
-/// `kernel/src/tasks/rc_safety.rs`): the receiver's own failsafe bit, or no
-/// fresh frame for Kconfig `RC_LINK_TIMEOUT_MS` after a link was established.
-/// `detail` is 0 for the receiver's bit, else the frame age in ms. Latches
-/// like every source but 3 and 7 (`logger::estop_action_latches`).
+/// `SAFETY_ESTOP` code of an RC link-loss stop: the receiver's failsafe bit, or
+/// no fresh frame for `RC_LINK_TIMEOUT_MS` after a link was established.
+/// `detail` is 0 for the receiver's bit, otherwise the frame age in ms. It latches.
 pub const ESTOP_ACTION_RC_LINK_LOSS: u8 = 12;
 
-/// `SAFETY_ESTOP` action code of a stop latched by the RC kill switch (Kconfig
-/// `RC_KILL_CHANNEL`). `detail` is the switch channel's pulse
-/// width in microseconds.
+/// `SAFETY_ESTOP` code of an RC kill-switch stop (`RC_KILL_CHANNEL`).
+/// `detail` is the channel's pulse width in microseconds.
 pub const ESTOP_ACTION_RC_KILL: u8 = 13;
 
-/// `SAFETY_ESTOP` action code of the SAFE STOP a dead motor commander's
-/// exit makes (Kconfig `MOTOR_COMMANDER_EXIT_STOP`,
-/// `crates/core/devhost/src/motor_commander.rs`): the wheels a ring-3 task
-/// left at a non-zero duty are set to duty 0 when it exits or dies.
-/// `detail` is [`commander_lost_detail`]. It does NOT latch
-/// (`logger::estop_action_latches` answers `None`, as for the self-check's
-/// 7): the machine is stopped, not locked, and a restarted commander drives
-/// again.
+/// `SAFETY_ESTOP` code of the stop when a motor commander exits or dies (`MOTOR_COMMANDER_EXIT_STOP`).
+/// Wheels left at a non-zero duty go to 0. `detail` is [`commander_lost_detail`]. It does not latch:
+/// the machine is stopped, not locked, and a restarted commander drives again.
 pub const ESTOP_ACTION_COMMANDER_LOST: u8 = 14;
 
-/// `SAFETY_ESTOP` action code of the stop `sys-wdt` latches when its hung-task
-/// or stuck-CPU detector reports and Kconfig `HUNG_ACTION` is the safe stop.
+/// `SAFETY_ESTOP` code `sys-wdt` latches when a hung task or stuck CPU is reported and `HUNG_ACTION` is the safe stop.
 /// `detail` is the hung task's tid, or the stuck CPU's id with the top bit set.
-/// It latches like the other watchdog stops.
 pub const ESTOP_ACTION_HANG: u8 = 15;
 
-/// `SAFETY_ESTOP` action code of the stop the enforcer latches at its first pass
-/// when the UART e-stop line of a bridge build did not answer at boot
-/// (`estop_line::Line::Dead`). `detail` is 0. It latches like the other stops;
-/// the operator's signed release lifts it.
+/// `SAFETY_ESTOP` code when a bridge build's UART e-stop line did not answer at boot (`estop_line::Line::Dead`).
+/// `detail` is 0. It latches, and the operator's signed release lifts it.
 pub const ESTOP_ACTION_LINE_DEAD: u8 = 16;
 
-/// `SAFETY_ESTOP` action code of the stop the flight controller latches when its
-/// failsafe disarms the ESCs (`FailsafeAction::Disarm`). `detail` is 0. It
-/// latches like the other stops; the operator's signed release lifts it.
+/// `SAFETY_ESTOP` code of the stop when the flight failsafe disarms the ESCs (`FailsafeAction::Disarm`).
+/// `detail` is 0. It latches, and the operator's signed release lifts it.
 pub const ESTOP_ACTION_FLIGHT_FAILSAFE: u8 = 17;
 
-/// `SAFETY_ESTOP` action code of an operator release that was refused because a
-/// latch landed while its warrant was being verified (`estop_release_if`).
-/// `detail` is the low 32 bits of the arming the warrant named. The latch holds,
-/// so it latches like every code but the release and the neutral ones.
+/// `SAFETY_ESTOP` code of a release refused because a latch landed while its warrant was verified.
+/// `detail` is the low 32 bits of the arming the warrant named. The latch holds, so this latches.
 pub const ESTOP_ACTION_RELEASE_RACED: u8 = {
     #[cfg(not(feature = "release-race-code-canary"))]
     { 18 }
@@ -1365,19 +971,16 @@ pub const ESTOP_ACTION_RELEASE_RACED: u8 = {
     { ESTOP_ACTION_REFUSED_MIRROR }
 };
 
-/// `SAFETY_ESTOP` action code of a stop the e-stop ingress latched for a
-/// tag-verified AZES STOP frame (Kconfig `ESTOP_INGRESS`). `detail` is the
-/// transport << 8 | the frame's reason byte. It latches.
+/// `SAFETY_ESTOP` code of a stop for a tag-verified AZES STOP (`ESTOP_INGRESS`).
+/// `detail` is transport << 8 | the frame's reason byte. It latches.
 pub const ESTOP_ACTION_REMOTE_FRAME: u8 = 19;
 
-/// `SAFETY_ESTOP` action code of a stop the ingress's dead-man latched: the
-/// operator's heartbeats stopped for longer than Kconfig
-/// `ESTOP_DEADMAN_TIMEOUT_MS`. `detail` is the silence in ms. It latches.
+/// `SAFETY_ESTOP` code of a dead-man stop: no operator heartbeat for `ESTOP_DEADMAN_TIMEOUT_MS`.
+/// `detail` is the configured timeout in milliseconds. It latches.
 pub const ESTOP_ACTION_DEADMAN: u8 = 20;
 
 /// Does a stack-canary pass that found `ok` of `total` canaries intact latch
-/// the e-stop? Not when the latch already holds: a corrupt stack stays corrupt
-/// and would otherwise repeat the stop and its durable record every pass.
+/// the e-stop? Not while the latch holds: a corrupt stack would otherwise repeat the stop and its record every pass.
 pub const fn stack_overflow_needs_latch(ok: usize, total: usize, latched: bool) -> bool {
     #[cfg(not(feature = "stack-latch-once-canary"))]
     {
@@ -1390,31 +993,23 @@ pub const fn stack_overflow_needs_latch(ok: usize, total: usize, latched: bool) 
     }
 }
 
-/// `detail` of an [`ESTOP_ACTION_COMMANDER_LOST`] record: the dead task's
-/// TID in the low 24 bits, the wheels it commanded (bit `i` = wheel `i`) in
-/// the top 8.
+/// `detail` of [`ESTOP_ACTION_COMMANDER_LOST`]: tid in the low 24 bits,
+/// commanded wheels (bit `i` = wheel `i`) in the top 8.
 pub const fn commander_lost_detail(tid: u32, wheels: u32) -> u32 {
     ((wheels & 0xff) << 24) | (tid & 0x00ff_ffff)
 }
 
-/// Top bit of a ring-3 stop's `detail`: the latch was taken within
-/// [`ESTOP_RELATCH_WINDOW_TICKS`] of an operator clear. The low 31 bits carry
-/// the latching tid.
+/// Top bit of a ring-3 stop's `detail`: the latch was taken within [`ESTOP_RELATCH_WINDOW_TICKS`] of a clear.
+/// The low 31 bits are the latching tid.
 pub const ESTOP_DETAIL_RELATCHED: u32 = 0x8000_0000;
 
-/// How soon after an operator clear a ring-3 stop is recorded as re-latching
-/// it: 10 s. It changes only the record, never whether the stop happens.
+/// How soon after a clear a ring-3 stop is recorded as re-latching it: 10 s.
+/// It changes the record, never whether the stop happens.
 pub const ESTOP_RELATCH_WINDOW_TICKS: u64 = azos_time::TIMER_FREQ * 10;
 
-/// What a ring-3 stop latched at `now` by task `tid` writes to the flight
-/// recorder, as `(action_code, detail)` for `SAFETY_ESTOP`.
-///
-/// **A stop is never refused**, including one that re-latches seconds after an
-/// operator cleared the latch: the program doing it may be the only thing that
-/// saw why the machine should stay stopped. What an operator-clear-then-relatch
-/// needs is to be attributable — which task, and whether it undid a clear — so
-/// that a program fighting the operator is visible in the record rather than
-/// indistinguishable from any other stop.
+/// `(action_code, detail)` a ring-3 stop writes for `SAFETY_ESTOP`.
+/// A stop is never refused, even seconds after a clear: the program may be the only thing that saw why to stay stopped.
+/// The record names the task and whether it undid a clear, so a program fighting the operator is visible.
 pub fn ring3_estop_record(tid: u32, cleared_at: u64, now: u64) -> (u8, u32) {
     let relatched = relatched_within_window(
         cleared_at, now, ESTOP_RELATCH_WINDOW_TICKS);
@@ -1422,25 +1017,14 @@ pub fn ring3_estop_record(tid: u32, cleared_at: u64, now: u64) -> (u8, u32) {
     (ESTOP_ACTION_RING3, (tid & !ESTOP_DETAIL_RELATCHED) | flag)
 }
 
-/// Check if remote ESTOP is active — or safe mode is: every actuation
-/// chokepoint that honours the e-stop (the motor gate and envelope, the
-/// direction-pin halt, the payload, the flight loop's ESC throttle, L0's
-/// `safety_check`) holds the machine in safe mode through this one call.
+/// True when the latch is armed or safe mode is on. Every actuation chokepoint holds the machine through this call.
 pub fn estop_is_active() -> bool {
     ESTOP_STATE.load(Ordering::Acquire) & 1 != 0 || SAFE_MODE.load(Ordering::Acquire)
 }
 
-// ---------------------------------------------------------------------------
-// Safe mode
-// ---------------------------------------------------------------------------
-
-/// The boot's attempts are exhausted (`azos_ota::recovery`, armed by
-/// `kernel/src/boot/ota.rs`'s `boot_count_loaded`): hold every actuator for the
-/// whole boot. Entered once, early in boot, before any actuator is energised;
-/// nothing clears it — not [`estop_release`], not anything else. A new boot
-/// with a good image is the only way out. Kept apart from [`ESTOP_STATE`] so
-/// it writes no e-stop record, is not replayed by the boot latch, and cannot
-/// be released by an operator's signed release.
+/// The boot's attempts are exhausted: hold every actuator for the whole boot.
+/// Entered once, before any actuator is energised, and nothing clears it. A new boot is the only way out.
+/// Kept apart from [`ESTOP_STATE`] so it writes no e-stop record, is not replayed, and a signed release cannot lift it.
 static SAFE_MODE: AtomicBool = AtomicBool::new(false);
 
 /// Enter safe mode for the rest of this boot.
@@ -1453,32 +1037,12 @@ pub fn safe_mode_active() -> bool {
     SAFE_MODE.load(Ordering::Acquire)
 }
 
-// ---------------------------------------------------------------------------
-// Pure halves of the records above (moved from `companion_protocol.rs`)
-// ---------------------------------------------------------------------------
-
-/// Is this refused e-stop clear worth a flight-recorder entry?
-///
-/// `prior` is how many refusals have already happened since the latch armed;
-/// the answer is yes for the 1st, 10th, 100th, 1000th and so on.
-///
-/// **Why a count and not a rate.** A peer that keeps sending `PKT_MODE` with
-/// the wrong id while the e-stop is armed changes no state and is refused
-/// every time — and each refusal used to cost a synchronous flush plus a
-/// console line that busy-waits on the UART. `ring3_estop` in
-/// `crates/domains/robot/safety-core/src/frames.rs` already carries the same argument for ring 3: an
-/// unmetered record is a path to evict the real e-stop record from the
-/// recorder with copies of itself, and the attacker pays nothing because the
-/// machine is already stopped.
-///
-/// A time-based limiter would still admit one record per interval for as long
-/// as the peer cares to keep going, and gives it a window to time against.
-/// Powers of ten bound the whole run at `log10(n)` records while keeping what
-/// an investigator actually needs — that it happened, and roughly how often.
-///
-/// No clock, no state: the counter lives with the latch in
-/// `safety::note_refused_estop_clear`, and this is the pure half the host
-/// tests drive, for the same reason `mode_estop_record` below is.
+/// Whether this refused clear is worth a flight-recorder entry: the 1st, 10th, 100th, and so on.
+/// `prior` is refusals since the latch armed. No clock and no state, so tests drive this half directly.
+/// An unmetered refusal can fill the recorder and evict the real stop. The sender
+/// pays nothing, because the machine is already stopped.
+/// A timed window still admits one record per interval and can be aimed at. Powers
+/// of ten bound the run and still show that it happened and roughly how often.
 pub const fn refusal_is_worth_recording(prior: u32) -> bool {
     let n = match prior.checked_add(1) {
         Some(v) => v,
@@ -1494,17 +1058,9 @@ pub const fn refusal_is_worth_recording(prior: u32) -> bool {
     p == n
 }
 
-/// Did a stop latched at `now` re-latch an operator clear stamped at
-/// `cleared_at`? True when the clear came first and at most `window` ticks
-/// earlier, inclusive.
-///
-/// `cleared_at == 0` is "never cleared" and is never a re-latch. A clear
-/// stamped after `now` is not one either: it came after this stop and
-/// released it.
-///
-/// Pure for the reason [`refusal_is_worth_recording`] is: the stamp lives with
-/// the latch in `safety::estop_deactivate`, and the record it feeds is
-/// `safety::ring3_estop_record`.
+/// True when a clear stamped at `cleared_at` came first and at most `window` ticks before `now`, inclusive.
+/// Zero means never cleared and is never a re-latch.
+/// A stamp after `now` released this stop rather than being undone by it.
 pub const fn relatched_within_window(cleared_at: u64, now: u64, window: u64) -> bool {
     cleared_at != 0 && now >= cleared_at && now - cleared_at <= window
 }

@@ -1,42 +1,43 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The sink's page (`MemObj klog.ack`): ranges `logd` never wrote. The kernel
-//! declares [`crate::kind::SINK_LOSS`] only for the part the ring has dropped
-//! and the sealer folded, so a sink can hide only what was gone.
+//! Ranges `logd` never wrote (`MemObj klog.ack`).
+//! A sink-loss counts only records the ring has already dropped and the sealer has folded. A sink can hide a record only once that record is gone.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// Claims the page holds. The kernel reads them every pass.
 pub const CLAIMS: usize = 8;
 
+#[derive(Default)]
 #[repr(C)]
 pub struct Page {
-    /// The next security record the sink will read: every one before it is written or claimed lost. A new reader starts here.
+    /// Records before this sequence are written or claimed lost. A new reader starts here.
     pub next: AtomicU64,
-    /// Bumped by the sink every period: the kernel knows it is alive.
     pub beat: AtomicU64,
-    /// Claims written since the page was made; claim `k` is in slot `k % CLAIMS`.
+    /// Claim `k` sits in slot `k % CLAIMS`.
     pub claims: AtomicU64,
     /// `(first, count)` of each claim.
     pub ranges: [[AtomicU64; 2]; CLAIMS],
+    writing: AtomicU64,
 }
 
 const _: () = assert!(core::mem::size_of::<Page>() <= 4096);
 
 impl Page {
-    /// The sink: it lost `count` records from `first`.
     pub fn claim(&self, first: u64, count: u64) {
         if count == 0 {
             return;
         }
         let k = self.claims.load(Ordering::Relaxed);
         let slot = &self.ranges[(k % CLAIMS as u64) as usize];
-        slot[0].store(first, Ordering::Relaxed);
-        slot[1].store(count, Ordering::Relaxed);
+        // Publish the reservation before either half of the reused slot.
+        self.writing.store(k + 1, Ordering::SeqCst);
+        slot[0].store(first, Ordering::SeqCst);
+        slot[1].store(count, Ordering::SeqCst);
         self.claims.store(k + 1, Ordering::Release);
     }
 
-    /// Claims after the `seen` first ones, oldest first, and how many there are now. More than [`CLAIMS`] drops the oldest as one `None`. At most [`CLAIMS`] + 1 calls.
+    /// Claims after `seen`, oldest first. Returns how many exist.
+    /// Past [`CLAIMS`], one `None` stands in for the oldest that fell off. The callback runs at most [`CLAIMS`] + 1 times.
     pub fn read_claims(&self, seen: u64, mut f: impl FnMut(Option<(u64, u64)>)) -> u64 {
         let now = self.claims.load(Ordering::Acquire);
         if now < seen {
@@ -48,7 +49,9 @@ impl Page {
         }
         for k in from..now {
             let slot = &self.ranges[(k % CLAIMS as u64) as usize];
-            f(Some((slot[0].load(Ordering::Relaxed), slot[1].load(Ordering::Relaxed))));
+            let range = (slot[0].load(Ordering::SeqCst), slot[1].load(Ordering::SeqCst));
+            let writing = self.writing.load(Ordering::SeqCst);
+            f((writing.saturating_sub(k) <= CLAIMS as u64).then_some(range));
         }
         now
     }

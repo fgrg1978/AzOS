@@ -1,19 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The pin-control framework: a consumer selects a named pin state
-//! (`pinctrl-names` / `pinctrl-N`), each state is a list of configuration
-//! nodes, and the manager applies them through the pad controller that is
-//! the nearest registered ancestor of the configuration node.
-//!
-//! A configuration node is either a group itself or the parent of groups
-//! (one level). A group carries `pinmux`, a list of words in the pad
-//! controller's own encoding (it decodes them: which pad, which function),
-//! and optionally one of `bias-disable`, `bias-pull-up`, `bias-pull-down`,
-//! `bias-bus-hold`, and any of `drive-strength` (mA), `input-enable` /
-//! `input-disable` and `input-schmitt-enable` / `input-schmitt-disable`,
-//! which apply to every pad the group's words name. A
-//! state is not transactional: a failure stops the walk and leaves the pads
-//! already programmed as they are.
+//! A consumer picks a pin state (`pinctrl-names` / `pinctrl-N`). The state is a list of configuration nodes. The pad controller that applies them is the nearest registered ancestor.
+//! A node is a group, or the parent of groups one level down. `pinmux` words use that controller's own encoding. Bias, drive, input, and schmitt, when present, apply to every pad the words name.
+//! A state is not transactional. Failure stops the walk and leaves the pads already programmed.
 
 use crate::consumer::{self, Sel};
 use crate::effect::{self, issue, Class, Effect, EffectSink, Op};
@@ -31,8 +20,6 @@ pub enum Bias {
     BusHold = 3,
 }
 
-/// A pad property beyond the mux and the bias (the generic pinctrl
-/// properties of the same names).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Conf {
     /// `drive-strength`, in mA.
@@ -44,7 +31,7 @@ pub enum Conf {
 }
 
 impl Conf {
-    /// The effect's `value`: the property in the low byte, its argument above.
+    /// Effect `value`: the property in the low byte, the argument above it.
     pub fn wire(self) -> u64 {
         match self {
             Conf::DriveStrength(ma) => 1 | (ma as u64) << 8,
@@ -54,14 +41,13 @@ impl Conf {
     }
 }
 
-/// One pad controller.
 pub trait PinctrlOps {
-    /// The pad a `pinmux` word names.
+    /// Pad number encoded in a `pinmux` word.
     fn pin_of(&self, word: u32) -> u32;
-    /// Route the pad and function the word names.
+    /// Route the pad and function named by the word.
     fn set_mux(&mut self, word: u32) -> Result<()>;
     fn set_bias(&mut self, pin: u32, bias: Bias) -> Result<()>;
-    /// Set one pad property. A controller without it says `Unsupported`.
+    /// Set one pad property. A controller that has no such property returns `Unsupported`.
     fn set_conf(&mut self, _pin: u32, _conf: Conf) -> Result<()> {
         Err(Error::Unsupported)
     }
@@ -94,7 +80,7 @@ fn bias_of(fdt: &Fdt<'_>, n: NodeId) -> Option<Bias> {
     .map(|(_, b)| b)
 }
 
-/// The pad properties `g` carries, at most one of each.
+/// Pad properties on `g`, at most one of each kind.
 fn confs_of(fdt: &Fdt<'_>, g: NodeId) -> Result<[Option<Conf>; 3]> {
     let flag = |on: &str, off: &str| {
         if fdt.has_prop(g, on) {
@@ -121,14 +107,14 @@ impl<'p> Pinctrl<'p> {
         Pinctrl { slots: [const { None }; MAX_PROVIDERS] }
     }
 
-    /// Register the pad controller that is `node`; returns its index.
+    /// Register the pad controller at `node`. Returns its index.
     pub fn add(&mut self, node: NodeId, ops: &'p mut dyn PinctrlOps) -> Result<u8> {
         let i = self.slots.iter().position(|s| s.is_none()).ok_or(Error::Full)?;
         self.slots[i] = Some(Slot { node, ops });
         Ok(i as u8)
     }
 
-    /// The registered pad controller `cfg` sits under.
+    /// Nearest registered pad controller among the ancestors of `cfg`.
     fn controller(&self, fdt: &Fdt<'_>, cfg: NodeId) -> Result<usize> {
         let anc = fdt.ancestors(cfg).ok_or(Error::NotFound)?;
         anc.as_slice()
@@ -164,8 +150,7 @@ impl<'p> Pinctrl<'p> {
         Ok(())
     }
 
-    /// Apply the pin state `sel` of `consumer` (`Sel::Name("default")` for
-    /// the state a driver sets before it touches its device).
+    /// Apply pin state `sel` of `consumer`. A driver sets `Sel::Name("default")` before it touches the device.
     pub fn select(&mut self, fx: &mut dyn EffectSink, fdt: &Fdt<'_>, consumer: NodeId, sel: Sel<'_>) -> Result<()> {
         let index = match sel {
             Sel::Index(i) => i,
@@ -174,7 +159,6 @@ impl<'p> Pinctrl<'p> {
                 strings(names).position(|s| s == n).ok_or(Error::NotFound)?
             }
         };
-        // "pinctrl-" + decimal index
         let mut buf = [0u8; 20];
         buf[..8].copy_from_slice(b"pinctrl-");
         let mut digits = [0u8; 10];

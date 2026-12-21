@@ -1,21 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! SHA-256 block function on the ARMv8 Cryptographic Extension (FEAT_SHA256:
-//! `SHA256H`, `SHA256H2`, `SHA256SU0`, `SHA256SU1`), for the kernel's module
-//! and image digests. Four rounds per `SHA256H`/`SHA256H2` pair.
+//! SHA-256 blocks on FEAT_SHA256 (`SHA256H`, `SHA256H2`, `SHA256SU0`,
+//! `SHA256SU1`), for module and image digests. Four rounds per
+//! `SHA256H`/`SHA256H2` pair.
 //!
-//! It uses SIMD registers in a kernel built `aarch64-unknown-none-softfloat`,
-//! so it is plain assembly (no Rust code runs in it) and the caller must own
-//! the registers: the kernel calls it only through
-//! `fp::with_kernel_simd`, which saves a live user FP state first, and
-//! `tools/lint/aarch64_fp_free_check.sh` names this symbol as allowed. It touches
-//! only caller-saved registers (v0-v7, v16-v31; never v8-v15).
+//! The kernel is built `aarch64-unknown-none-softfloat`, so the body is
+//! assembly and no Rust runs in it. The caller owns the SIMD registers.
+//! The kernel enters only through `fp::with_kernel_simd`, which saves a
+//! live user FP state first, and `tools/lint/aarch64_fp_free_check.sh`
+//! names this symbol as allowed. Caller-saved registers only (v0-v7,
+//! v16-v31; never v8-v15).
 //!
-//! Registers: v0 = abcd, v1 = efgh (the running state), v2/v3 = the state at
-//! the start of the block, v4-v7 = the message schedule, four words each,
-//! v16 = W+K, v17 = abcd before SHA256H (SHA256H2 needs it), v18-v31 =
-//! K[0..56], loaded once a call; K[56..64] is loaded per block (no register
-//! left for it). The per-block K loads were 14 of 117 instructions.
+//! v0 = abcd, v1 = efgh (running state). v2/v3 hold the state from the start
+//! of the block. v4-v7 are the message schedule, four words each. v16 = W+K.
+//! v17 is abcd before `SHA256H` (`SHA256H2` needs it). v18-v31 are K[0..56],
+//! loaded once a call. K[56..64] is loaded per block. No register is left
+//! for it.
 
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 core::arch::global_asm!(

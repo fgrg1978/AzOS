@@ -1,25 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The power service's side of device runtime PM, and the `once_only` ops of
-//! `Power`.
-//!
-//! * `devices.rs` of the service (pulled in by path, so the code under test is
-//!   the code `POWER.ELF` is built from) driven against a device whose
-//!   behaviour is the real one: `azos_devif::power::runtime::RuntimePm` behind
-//!   `PmServer`, the same pair a ring-3 driver serves. The state machine's own
-//!   cases are `tests/host/devif-tests/tests/runtime_pm.rs`.
-//! * the INA219 driver's call path (`userspace/drivers/ina_drv/src/request.rs`,
-//!   pulled in by path too): a call is answered after the use, and a chip
-//!   that cannot be resumed never answers with the sample from before its
-//!   pause.
-//! * `shutdown` and `reboot`: irreversible, so `once_only`, so no layer that
-//!   decides resends from the op table sends them twice.
+//! Drive the service and INA219 request path through the real runtime PM core and server.
+//! This exercises the same suspend, resume, and reply ordering used by the ring-3 driver.
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The runtime power cases mount the daemon's full device catalog")]
 #[path = "../../../../userspace/services/power/src/devices.rs"]
 pub mod devices;
 
-#[allow(dead_code)]
 #[path = "../../../../userspace/drivers/ina_drv/src/request.rs"]
 pub mod request;
 
@@ -48,8 +35,6 @@ impl PmDevice for Chip {
     }
 }
 
-/// A driver as the service sees it: the real core behind the real server,
-/// at a clock the test moves. `up: false` is a driver that does not answer.
 struct Sim {
     pm: RefCell<RuntimePm>,
     chip: RefCell<Chip>,
@@ -61,13 +46,11 @@ impl Sim {
     fn new() -> Sim {
         Sim { pm: RefCell::new(RuntimePm::new(Quota::new(4, 60_000), 0)), chip: RefCell::default(), now_ns: 0, up: true }
     }
-    /// The driver's own loop: time passes and the idle clock is looked at.
     fn advance(&mut self, to_ms: u64) {
         self.now_ns = ms(to_ms);
         let now = self.now_ns;
         self.pm.borrow_mut().tick(&mut *self.chip.borrow_mut(), now);
     }
-    /// The driver restarted: a new core, nothing remembered.
     fn restart(&mut self) {
         self.pm = RefCell::new(RuntimePm::new(Quota::new(4, 60_000), self.now_ns));
     }
@@ -109,10 +92,8 @@ fn monitor() -> Spec {
     *DEVICES.iter().find(|d| d.class == Class::Monitor).unwrap()
 }
 
-/// The table of timeouts is the policy: nothing autosuspends under
-/// `performance`, the I/O controller does under the other two, and the battery
-/// monitor (it feeds the failsafe levels) only under `endurance`.
-///
+/// Performance disables autosuspend. Balanced and endurance allow it for I/O.
+/// Only endurance may autosuspend the battery monitor, whose samples feed the failsafe policy.
 /// **Canary.** Give `(Balanced, Monitor)` a timeout: the pin goes red.
 #[test]
 fn the_idle_timeout_follows_the_preset() {
@@ -123,15 +104,12 @@ fn the_idle_timeout_follows_the_preset() {
     assert_eq!(idle_ms(Preset::Balanced, Class::Monitor), 0);
     assert_eq!(idle_ms(Preset::Endurance, Class::Io), 1_000);
     assert_eq!(idle_ms(Preset::Endurance, Class::Monitor), 15_000);
-    // Endurance suspends an I/O controller no later than balanced does.
     assert!(idle_ms(Preset::Endurance, Class::Io) <= idle_ms(Preset::Balanced, Class::Io));
     assert_eq!(DEVICES.len(), 2);
 }
 
-/// The preset's timeout is applied once, and again when the preset moves.
-///
-/// **Canary.** Apply on every look (drop the `applied_ms` test): the second
-/// look reports `Applied` again and goes red.
+/// Apply each timeout once, then again on a preset change.
+/// Canary: removing the `applied_ms` check emits `Applied` a second time for the same preset.
 #[test]
 fn the_timeout_is_applied_once_and_follows_the_preset() {
     let mut sim = Sim::new();
@@ -144,9 +122,7 @@ fn the_timeout_is_applied_once_and_follows_the_preset() {
     assert_eq!(sim.pm.borrow().idle_timeout_ms(), 0);
 }
 
-/// The whole loop: the service sets the timeout, the device is left alone and
-/// suspends itself, and the service reads the record of it, once.
-///
+/// The service reads each autosuspend record once.
 /// **Canary.** Skip the record read: the `AutoSuspend` assertion goes red.
 #[test]
 fn the_service_sees_a_device_autosuspend() {
@@ -163,9 +139,7 @@ fn the_service_sees_a_device_autosuspend() {
     assert_eq!(look(&mut t, &io(), &mut sim, Preset::Endurance), vec![], "each record once");
 }
 
-/// Wakelocks of a device are logged in the order they happened, whatever the
-/// service was doing meanwhile: grant, refusal (quota), release, lapse.
-///
+/// Wakelock records remain in event order, including refusals and lapses.
 /// **Canary.** Read the records newest first: the order goes red.
 #[test]
 fn records_come_oldest_first_and_once() {
@@ -192,9 +166,7 @@ fn records_come_oldest_first_and_once() {
     );
 }
 
-/// A ring the driver overwrote before the service looked is reported as lost,
-/// not silently shortened.
-///
+/// Overwritten driver records are reported as lost.
 /// **Canary.** Drop the `Lost` report: the count assertion goes red.
 #[test]
 fn overwritten_records_are_counted() {
@@ -213,9 +185,7 @@ fn overwritten_records_are_counted() {
     assert!(matches!(seen[RECORDS], Change::Record { event: Event::Release, .. }), "the newest last");
 }
 
-/// A driver that does not answer is reported once; when it comes back its
-/// timeout is applied.
-///
+/// An unresponsive driver is reported once and configured when it returns.
 /// **Canary.** Report on every look: the second look goes red.
 #[test]
 fn an_unreachable_device_is_reported_once() {
@@ -228,11 +198,8 @@ fn an_unreachable_device_is_reported_once() {
     assert_eq!(look(&mut t, &monitor(), &mut sim, Preset::Endurance), vec![Change::Applied(15_000)]);
 }
 
-/// A driver that restarted lost its timeout: the service notices the counters
-/// went back and applies it again.
-///
-/// **Canary.** Keep `applied_ms` across a restart: the device stays at 0 and
-/// the last assertion goes red.
+/// A backwards record counter reveals that the driver restarted and its timeout must be applied again.
+/// Canary: keeping `applied_ms` across restart leaves the device at 0.
 #[test]
 fn a_restarted_driver_gets_its_timeout_again() {
     let mut sim = Sim::new();
@@ -247,18 +214,14 @@ fn a_restarted_driver_gets_its_timeout_again() {
     assert_eq!(sim.pm.borrow().idle_timeout_ms(), 5_000);
 }
 
-// --- once_only -------------------------------------------------------------
 
 mod once_only {
     use azos_devif::{IdlError, MsgDesc, PowerCall, PowerClient, PowerIdl, Transport};
     use azos_idl::{header_op, Delivery, OnFailure};
     use std::cell::Cell;
 
-    /// `shutdown` and `reboot` are the only `once_only` ops of the interface,
-    /// and each says what happens when the service fails.
-    ///
-    /// **Canary.** Remove `#[once_only]` from `shutdown`: the first assertion
-    /// goes red.
+    /// Shutdown and reboot are the only `once_only` ops, and they must escalate on service failure.
+    /// Canary: remove `#[once_only]` from shutdown to fail this check.
     #[test]
     fn shutdown_and_reboot_are_the_once_only_ops() {
         for o in PowerIdl::OPS {
@@ -269,13 +232,11 @@ mod once_only {
                 assert_eq!(o.on_failure, Some(OnFailure::Escalate), "{}", o.name);
             }
         }
-        // `suspend` returns after the resume and is not irreversible.
+        // Suspend returns after resume and is reversible, so it does not use `once_only`.
         assert!(PowerIdl::OPS.iter().find(|o| o.name == "suspend").is_some_and(|o| !o.once_only()));
     }
 
-    /// A layer that resends on a lost answer, deciding from the op table the
-    /// way `userspace/lib/rpc` does: every op but `once_only` ones is sent
-    /// again, up to three times.
+    /// On a lost reply, use the generated op table to retry up to three sends except for `once_only` operations.
     struct Resending<'a> {
         sent: &'a Cell<u32>,
     }
@@ -287,18 +248,13 @@ mod once_only {
             let attempts = if info.once_only() { 1 } else { 3 };
             for _ in 0..attempts {
                 self.sent.set(self.sent.get() + 1);
-                // The answer is lost every time.
             }
             Err(IdlError::Transport(-110))
         }
     }
 
-    /// The answer to a power-off is lost: the call crossed once, and the caller
-    /// is told it failed without a second try. A reader in the same situation
-    /// is sent again.
-    ///
-    /// **Canary.** Remove `#[once_only]` from `reboot`: its count is 3 and the
-    /// assertion goes red.
+    /// A lost power-off reply must surface without retrying, while a read in the same situation is retried.
+    /// Canary: removing `#[once_only]` from `reboot` makes it send three times.
     #[test]
     fn a_lost_shutdown_is_never_sent_twice() {
         let sent = Cell::new(0);
@@ -313,18 +269,13 @@ mod once_only {
     }
 }
 
-// --- the INA219 driver's request path ----------------------------------------
 
-/// The monitor of `ina_drv` with its chip replaced by a counter: the real
-/// `RuntimePm` decides suspend and resume, `sample` stands for the chip's
-/// register file (the value a read answers with).
+/// Drive the real RuntimePm against a counter in place of hardware. `sample` stands in for the measurement a read returns.
 struct Monitor {
     pm: RuntimePm,
     chip: Switch,
     now_ns: u64,
-    /// The sample the logic would answer with now.
     sample: u32,
-    /// What the next fresh measurement reads.
     next: u32,
 }
 
@@ -375,14 +326,12 @@ fn monitor_at_rest() -> Monitor {
     m
 }
 
-/// What a read of the monitor answers: the sample the logic holds after the use.
 fn read(m: &mut Monitor) -> Option<u32> {
     request::serve_use(m, |m| m.sample)
 }
 
-/// A read after a pause answers the sample taken after the resume, not the one
-/// from before it. Canary: reading `sample` before `woke` in
-/// `request::serve_use` turns this red.
+/// Sample after `request::serve_use` calls `woke`, so the read reflects the resumed chip.
+/// Canary: read `sample` before `woke` to return stale data.
 #[test]
 fn a_read_after_a_pause_answers_a_fresh_sample() {
     let mut m = monitor_at_rest();
@@ -390,9 +339,8 @@ fn a_read_after_a_pause_answers_a_fresh_sample() {
     assert!(!m.pm.is_suspended() && m.chip.on);
 }
 
-/// A chip that cannot be resumed answers nothing, never the stale pre-suspend
-/// sample, and stays suspended. Canary: serving when `begin` returned `None`
-/// turns this red.
+/// Resume failure keeps the chip suspended and must not serve its stale sample.
+/// Canary: serving when `begin` returned `None` exposes the stale sample.
 #[test]
 fn a_chip_that_cannot_resume_answers_a_failure() {
     let mut m = monitor_at_rest();
@@ -400,13 +348,11 @@ fn a_chip_that_cannot_resume_answers_a_failure() {
     assert_eq!(read(&mut m), None, "the sample from before the pause is not served");
     assert!(m.pm.is_suspended(), "it stays suspended");
     assert_eq!(m.pm.counters.callback_fails, 1);
-    // The next use tries again, and the chip is back.
     m.chip.fail_resume = false;
     assert_eq!(read(&mut m), Some(222));
 }
 
-/// A running chip is answered from the sample it holds and its idle clock
-/// restarts.
+/// A read of a running chip reuses its current sample and restarts its idle clock.
 #[test]
 fn a_running_chip_is_answered_from_its_sample() {
     let mut m = monitor_at_rest();
@@ -419,18 +365,14 @@ fn a_running_chip_is_answered_from_its_sample() {
     assert!(!m.pm.is_suspended(), "the use restarted the idle clock");
 }
 
-// ── Finding the endpoints by the key the rows stamp ──────────────────────
 
 use azos_devif::power::runtime::{self as rt, CLASS_EXEC, CLASS_READ, CLASS_WRITE};
 
-/// What `cap_seed` stamps on the calling grant of `endpoint.pm-<name>` with
-/// `perms` (`CapPerms` bits).
 fn stamped(name: &str, perms: u8) -> u32 {
     rt::grant_badge(&format!("{}{name}", rt::ENDPOINT_PREFIX), perms).unwrap()
 }
 
-/// Every tracked device is a device of the family and has its own key; a key
-/// is the position in the family's table, so two devices never share one.
+/// Each device has a distinct key based on its position in the family table.
 #[test]
 fn every_tracked_device_has_its_own_key() {
     let keys: Vec<_> = DEVICES.iter().map(|d| rt::device_key(d.name).expect("a device of the family")).collect();
@@ -442,20 +384,12 @@ fn every_tracked_device_has_its_own_key() {
     assert!(keys.iter().all(|k| *k != 0), "0 is no device");
 }
 
-/// The endpoint of each device is found by the key its grant carries, wherever
-/// the topology's row order put it in the pool, and a capability that is
-/// another interface's (the kernel-hosted `sensor.9`, badge 9; `power`, no
-/// badge) or carries no class is nobody's.
-///
-/// **Canary.** Resolve by position instead of by key (take the held
-/// capabilities in pool order): the reversed pool pairs the handles with the
-/// wrong devices and this goes red.
+/// Resolve by grant key regardless of pool order. Reject unrelated interfaces and keys without a class.
+/// Canary: position-based lookup swaps the two device handles.
 #[test]
 fn the_endpoints_are_found_by_key_whatever_their_pool_order() {
     let gpio = stamped("gpio", CLASS_EXEC);
     let ina = stamped("ina", CLASS_EXEC);
-    // Pool: 3 is gpio's, 1 is ina's (the opposite of the device table), 0 is
-    // `sensor.9`, 2 is `power` (unbadged) and 5 carries a key but no class.
     let pool = |i: u32| match i {
         0 => Some((10, 9)),
         1 => Some((11, ina)),
@@ -471,8 +405,7 @@ fn the_endpoints_are_found_by_key_whatever_their_pool_order() {
     assert!(found[DEVICES.len()..].iter().all(|h| h.is_none()));
 }
 
-/// A device whose row is not granted (the INA219 placed in the kernel) is
-/// absent, not mistaken for the other one.
+/// An ungranted device must not be mistaken for another device.
 #[test]
 fn a_device_without_a_grant_is_absent() {
     let gpio = stamped("gpio", CLASS_EXEC);
@@ -483,13 +416,8 @@ fn a_device_without_a_grant_is_absent() {
     assert_eq!(devices::resolve(|_| None), [None; devices::MAX_DEVICES]);
 }
 
-/// The power service holds the observe and control classes and nothing that
-/// acts for a caller: through the server a driver runs, the badge its row's
-/// grant is stamped with allows `stats` and `set_idle_timeout` and refuses a
-/// wakelock (`hold`).
-///
-/// **Canary.** Stamp `CLASS_ALL` whatever the rights: `hold` is served and
-/// this goes red.
+/// The power service observes via `stats` and controls `set_idle_timeout`. A caller wakelock needs act rights.
+/// Canary: stamping `CLASS_ALL` regardless of rights wrongly allows `hold`.
 #[test]
 fn the_stamped_classes_allow_observing_and_controlling_but_not_holding() {
     let badge = stamped("gpio", CLASS_EXEC);
@@ -501,7 +429,6 @@ fn the_stamped_classes_allow_observing_and_controlling_but_not_holding() {
     assert!(srv.set_idle_timeout(1_000).is_ok());
     let held = srv.hold(1_000);
     assert!(!held.is_ok(), "a wakelock is acting for a caller: the class is not carried");
-    // And a grant that also carries WRITE is allowed it.
     let w = stamped("gpio", CLASS_EXEC | CLASS_WRITE);
     let mut srv = PmServer { pm: &mut pm, dev: &mut chip, now_ns: 0, classes: w as u8 };
     assert!(srv.hold(1_000).is_ok());

@@ -147,6 +147,10 @@ fn every_refusal_prints_the_name_of_its_step() {
         (Refusal::Boot(azos_pkg::apply::BootWhy::Admission), "boot admission"),
         (Refusal::Boot(azos_pkg::apply::BootWhy::Unconfirmed), "unconfirmed trial"),
         (Refusal::Boot(azos_pkg::apply::BootWhy::Volume), "volume"),
+        (Refusal::Boot(azos_pkg::apply::BootWhy::StageLimit), "volume"),
+        (Refusal::Boot(azos_pkg::apply::BootWhy::StageName), "volume"),
+        (Refusal::Boot(azos_pkg::apply::BootWhy::Duplicate), "volume"),
+        (Refusal::Boot(azos_pkg::apply::BootWhy::Binding), "volume"),
         (Refusal::Index(azos_pkg::index::IndexWhy::Signature), "index signature"),
         (Refusal::Index(azos_pkg::index::IndexWhy::Stale), "index older than the stored one"),
         (Refusal::Upgrade(azos_pkg::index::UpgradeWhy::Downgrade), "older than the installed version"),
@@ -158,6 +162,20 @@ fn every_refusal_prints_the_name_of_its_step() {
         assert_eq!(azos_packages::step_name(r.code()), name, "{r:?}");
     }
     assert_eq!(azos_packages::step_name(0), "ok");
+}
+
+/// A boot refusal added without a name would print "?" for the whole step.
+#[test]
+fn every_boot_refusal_has_a_step_name() {
+    use azos_pkg::apply::BootWhy::*;
+    use azos_pkg::Refusal;
+    let all = [Admission, Unconfirmed, Volume, StageLimit, StageName, Duplicate, Binding];
+    for why in all {
+        match why {
+            Admission | Unconfirmed | Volume | StageLimit | StageName | Duplicate | Binding => {}
+        }
+        assert_ne!(azos_packages::step_name(Refusal::Boot(why).code()), "?", "{why:?}");
+    }
 }
 
 /// `pkg fetch` asks the installer to get the package from its source, and prints
@@ -293,7 +311,7 @@ fn the_client_and_the_library_print_a_version_alike() {
 
 /// A version of 0 is a version: a package at 0.0.0 with a floor of 0 prints them, and `-` stays for "none".
 #[test]
-fn version_zero_is_printed_and_absence_is_a_dash() {
+fn version_zero_printed_absence_dash() {
     let d = Device0::with_signers(&signer_text("acme", &author(), CEILING));
     let vol = RefCell::new(MemVol::device(&d, &owner()));
     vol.borrow_mut().files.insert(b"/fat/PKG/SOURCE.CFG".to_vec(), SOURCE_ROWS.to_vec());
@@ -314,4 +332,46 @@ fn version_zero_is_printed_and_absence_is_a_dash() {
     assert_eq!(r, Ok(0), "{out}");
     let line = out.lines().find(|l| l.starts_with("acme-vision")).unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(line, "acme-vision 0.0.0 1.0.0 behind");
+}
+
+#[test]
+fn cli_reaches_last_configured_row() {
+    use azos_packages::{name_words, standing, status, step};
+    struct Rows(u32);
+    impl Transport for Rows {
+        fn call(&self, msg: &mut MsgDesc) -> azos_idl::Result {
+            let index = msg.words[1] as u32;
+            let last = name_words(b"last-package").unwrap();
+            let reply = match azos_idl::header_op(msg.words[0]) {
+                PackagesIdl::OP_REFRESH => [0; 4],
+                PackagesIdl::OP_OUTDATED if index >= self.0 => [0; 4],
+                PackagesIdl::OP_OUTDATED if msg.words[2] == 0 => {
+                    if index + 1 == self.0 { last } else { name_words(b"other").unwrap() }
+                }
+                PackagesIdl::OP_OUTDATED => {
+                    let state = if index + 1 == self.0 { standing::BEHIND } else { standing::CURRENT };
+                    [status(step::ROW, state), 0, 0, 0]
+                }
+                PackagesIdl::OP_UPGRADE => {
+                    assert_eq!(&msg.words[1..5], &last);
+                    [0; 4]
+                }
+                _ => unreachable!(),
+            };
+            msg.words[0] = 0;
+            msg.words[1..5].copy_from_slice(&reply);
+            msg.n_words = 5;
+            Ok(())
+        }
+    }
+    let count = azos_limits::PKG_MAX_STAGED as u32;
+    assert_eq!(cli::LIST_MAX, count);
+    let vol = RefCell::new(MemVol::default());
+    let mut files = Files { vol: &vol, named: vec![], next: 0 };
+    let mut client = PackagesClient::new(Rows(count.min(65)));
+    for cmd in [Cmd::Outdated, Cmd::Upgrade(cli::Upgrade::All)] {
+        let mut out = String::new();
+        assert_eq!(cli::run(&cmd, &mut client, &mut files, &mut out), Ok(0));
+        assert!(out.contains("last-package"), "{out}");
+    }
 }

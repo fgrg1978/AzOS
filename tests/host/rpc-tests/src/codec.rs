@@ -223,6 +223,50 @@ fn a_lost_fragment_costs_its_message_only() {
     assert!(asm.push(&h, plain(frag)).is_none());
 }
 
+fn from_node(node: u32, seq: u64, body: &[u8]) -> Vec<Vec<u8>> {
+    let mut frames = msg_frames(1, seq, body);
+    for f in &mut frames {
+        f[24..28].copy_from_slice(&node.to_le_bytes());
+    }
+    frames
+}
+
+fn feed(asm: &mut Asm, f: &[u8]) -> Option<Vec<u8>> {
+    let (h, frag) = get_header(f).unwrap();
+    let slot = asm.push(&h, plain(frag))?;
+    let body = asm.message(slot).1.to_vec();
+    asm.done(slot);
+    Some(body)
+}
+
+#[test]
+fn reuse_leaves_no_stale_bytes() {
+    let mut asm = Asm::new();
+    for seq in 1..=4 {
+        let frames = from_node(7, seq, &vec![0xAA; 3 * FRAG_BODY]);
+        assert!(frames.iter().filter_map(|f| feed(&mut asm, f)).count() == 1);
+    }
+    for len in [3 * FRAG_BODY + 5, FRAG_BODY + 1, 1, 0] {
+        let body = vec![0x55; len];
+        let frames = from_node(8, 10 + len as u64, &body);
+        let got = frames.iter().rev().filter_map(|f| feed(&mut asm, f)).next().unwrap();
+        assert_eq!(got, body, "{len} bytes: a stale byte from node 7 would differ");
+    }
+}
+
+#[test]
+fn same_seq_nodes_stay_apart() {
+    let (a, b) = (vec![0xAA; 2 * FRAG_BODY + 3], vec![0x55; 2 * FRAG_BODY + 3]);
+    let (fa, fb) = (from_node(7, 5, &a), from_node(8, 5, &b));
+    let mut asm = Asm::new();
+    let mut got = vec![];
+    for (x, y) in fa.iter().zip(&fb) {
+        got.extend(feed(&mut asm, x));
+        got.extend(feed(&mut asm, y));
+    }
+    assert_eq!(got, vec![a, b]);
+}
+
 #[test]
 fn a_fragment_count_that_changes_discards_the_message() {
     let f = msg_frames(1, 1, &pattern(2 * FRAG_BODY));

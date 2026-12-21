@@ -1,14 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The running half of the monitor: RAM and the trap page attached to a VM,
-//! the start and stop of its vCPUs, the vCPU loop, the routing of a guest's
-//! device access to the trap ring, and the envelope's ceiling on what a guest
-//! may cause.
-//!
-//! The guest is a script (`ScriptHv`): each entry answers the next exit. The
-//! device model is the far end of a page this file writes out from the layout
-//! (`Page::model_*`), not the monitor's own code; the real device models are
-//! tested against the real monitor in `tests/host/vmmd-tests`.
+//! Scripted guest (`ScriptHv`). The device model is the far end of a page written from the layout (`Page::model_*`), not the monitor's own code.
 
 use crate::fakes::{Page, ScriptHv};
 use azos_arch_api::{Exit, GuestCtx, HvKind, HvStatus, MmioAccess, MmioDone, Stage2Root};
@@ -37,8 +29,7 @@ fn topology(body: &str) -> Box<Topology<'static>> {
     t
 }
 
-/// One guest (2 CPUs, 16 MiB, blk / net / console) on a 4-hart machine with
-/// `rt` real-time harts; admitted, not created.
+/// One guest (2 CPUs, 16 MiB, blk / net / console) on a 4-hart machine with `rt` real-time harts; admitted, not created.
 pub(crate) fn table(envelope: &str, rt: u64) -> VmTable {
     let t = topology(&format!(
         "[guest.g]\ncpus = 2\nmem_mib = 16\nenvelope = \"{envelope}\"\ndevices = [\"virtio-blk\", \"virtio-net\", \"virtio-console\"]\n"
@@ -61,7 +52,7 @@ fn create(vms: &mut VmTable) {
     vms.vm_mut(0).unwrap().created(Stage2Root { root: 0, aux: 0 }).unwrap();
 }
 
-/// All of a created VM's RAM attached and its trap page there: it may start.
+/// All of a created VM's RAM attached and its trap page there, so it may start.
 pub(crate) fn ready(vms: &mut VmTable) {
     create(vms);
     let (base, bytes) = {
@@ -87,8 +78,7 @@ fn a_fence_or_timer_left_on_a_vcpu_does_not_outlive_its_thread_or_its_start() {
     let mut vms = table("full", 0);
     ready(&mut vms);
     vms.start(0, 1, true, 0b1111, 0, 0).unwrap();
-    // The thread ends with a fence asked of it and a timer armed: a sender
-    // waiting on it is released (not Running), and nothing is left over.
+    // Fence and timer armed when the thread ends are dropped, and a sender waiting on it is released (not Running).
     let c = vms.vcpu_mut(0, 1).unwrap();
     c.request_fence(whole);
     c.arm_timer(5, 6);
@@ -96,8 +86,7 @@ fn a_fence_or_timer_left_on_a_vcpu_does_not_outlive_its_thread_or_its_start() {
     let c = vms.vcpu(0, 1).unwrap();
     assert!(!c.fence_pending());
     assert_eq!((c.timer_deadline(), c.levels(u64::MAX - 1)), (TIMER_NEVER, 0));
-    // One asked while it was stopped (it had ended, the sender had not seen)
-    // is not carried into the next start.
+    // Asked while it was stopped (it had ended, the sender had not seen): not carried into the next start.
     let c = vms.vcpu_mut(0, 1).unwrap();
     c.request_fence(whole);
     c.arm_timer(5, 6);
@@ -106,8 +95,6 @@ fn a_fence_or_timer_left_on_a_vcpu_does_not_outlive_its_thread_or_its_start() {
     assert!(!c.fence_pending());
     assert_eq!(c.timer_deadline(), TIMER_NEVER);
 }
-
-// ── the backends a row names ────────────────────────────────────────────
 
 #[test]
 fn the_row_names_which_backend_sits_at_which_index() {
@@ -133,7 +120,6 @@ fn the_row_names_which_backend_sits_at_which_index() {
 #[test]
 fn the_envelope_is_a_ceiling_on_how_far_a_backend_reaches() {
     use Reach::*;
-    // (envelope, reaches allowed, reaches refused)
     let rows: [(Envelope, &[Reach], &[Reach]); 4] = [
         (Envelope::Full, &[Inert, Console, Disk, Net, Physical], &[]),
         (Envelope::Cautious, &[Inert, Console, Disk, Net], &[Physical]),
@@ -154,8 +140,6 @@ fn the_envelope_is_a_ceiling_on_how_far_a_backend_reaches() {
     assert_eq!(Backend::Rng.reach(), Inert);
 }
 
-// ── RAM and the trap page ───────────────────────────────────────────────
-
 #[test]
 fn ram_attaches_inside_the_vm_window_and_never_twice() {
     let mut vms = table("full", 0);
@@ -167,22 +151,18 @@ fn ram_attaches_inside_the_vm_window_and_never_twice() {
     assert_eq!(vms.check_ram(0, &[], base, MIB), Err(RamError::NotCreated), "an admitted VM has no tables to map into");
     create(&mut vms);
     let mut segs = Vec::new();
-    // Two chunks, out of order, then the rest.
     for (gpa, bytes) in [(base + 4 * MIB, MIB), (base, MIB)] {
         vms.check_ram(0, &segs, gpa, bytes).unwrap();
         vms.ram_added(0, bytes);
         segs.push(RamSeg { gpa, bytes });
     }
     assert_eq!(vms.vm(0).unwrap().ram_attached, 2 * MIB);
-    // Overlap, by one page, either way round.
     assert_eq!(vms.check_ram(0, &segs, base + MIB - 4096, 8192), Err(RamError::Overlap));
     assert_eq!(vms.check_ram(0, &segs, base + 3 * MIB, 2 * MIB), Err(RamError::Overlap));
-    // Outside the window: below, past the end, straddling it, wrapping.
     assert_eq!(vms.check_ram(0, &segs, base - 4096, 4096), Err(RamError::OutOfRange));
     assert_eq!(vms.check_ram(0, &segs, base + total, 4096), Err(RamError::OutOfRange));
     assert_eq!(vms.check_ram(0, &segs, base + total - 4096, 8192), Err(RamError::OutOfRange));
     assert_eq!(vms.check_ram(0, &segs, u64::MAX - 4095, 8192), Err(RamError::OutOfRange));
-    // Whole pages.
     assert_eq!(vms.check_ram(0, &segs, base + 8 * MIB + 1, 4096), Err(RamError::Misaligned));
     assert_eq!(vms.check_ram(0, &segs, base + 8 * MIB, 100), Err(RamError::Misaligned));
     assert_eq!(vms.check_ram(0, &segs, base + 8 * MIB, 0), Err(RamError::Misaligned));
@@ -212,8 +192,6 @@ fn windows_are_closed_to_changes_while_a_vcpu_runs() {
     vms.add_window(0, Space::Mmio, NET, 0x200, 1).unwrap();
 }
 
-// ── starting and stopping a vCPU ────────────────────────────────────────
-
 #[test]
 fn a_vcpu_starts_only_when_the_vm_is_whole_and_the_isa_can_run_it() {
     let mut vms = table("full", 0);
@@ -221,7 +199,6 @@ fn a_vcpu_starts_only_when_the_vm_is_whole_and_the_isa_can_run_it() {
     create(&mut vms);
     // The ISA's entry is not wired: nothing starts, whatever else is there.
     assert_eq!(vms.start(0, 0, false, 0b1111, 0, 0), Err(StartError::NoEntry));
-    // No RAM, no trap page.
     assert_eq!(vms.start(0, 0, true, 0b1111, 0, 0), Err(StartError::NotReady));
     let (base, total) = (vms.vm(0).unwrap().ram_base, vms.vm(0).unwrap().ram_bytes());
     vms.check_ram(0, &[], base, total - 4096).unwrap();
@@ -258,8 +235,7 @@ fn a_vcpu_is_never_placed_on_a_real_time_hart() {
 
 #[test]
 fn the_vcpus_of_a_vm_spread_over_the_harts_it_may_use() {
-    // Harts 0 and 3 are free; vCPU 0 takes the first, vCPU 1 the second,
-    // vCPU 2 starts over.
+    // Harts 0 and 3 are free. vCPU 0 takes the first, vCPU 1 the second, vCPU 2 starts over.
     let (aff, online, rt) = (0b1111, 0b1111, 0b0110);
     assert_eq!(pick_hart(aff, online, rt, 0), Some(0));
     assert_eq!(pick_hart(aff, online, rt, 1), Some(3));
@@ -290,7 +266,6 @@ fn stop_is_a_request_the_thread_answers_and_a_running_vm_cannot_be_destroyed() {
     vms.start(0, 0, true, 0b1111, 0, 0).unwrap();
     assert_eq!(vms.vcpu(0, 0).unwrap().fault(), 0);
     vms.ended(0, 0, None, 0);
-    // Now it can go; everything attached goes with it.
     vms.destroyed(0).unwrap();
     let v = vms.vm(0).unwrap();
     assert_eq!((v.state, v.ram_attached, v.traps, v.nic), (VmState::Admitted, 0, false, false));
@@ -307,8 +282,6 @@ fn the_nic_ring_attaches_once() {
     assert!(!table("slow", 0).egress_allowed(0, Reach::Net), "the caller asks before it attaches");
     assert!(!table("contained", 0).egress_allowed(0, Reach::Console));
 }
-
-// ── the rings ───────────────────────────────────────────────────────────
 
 fn trap(seq: u32, vcpu: u8, write: bool, gpa: u64, data: u64) -> Trap {
     Trap { seq, vcpu, write, len: 4, gpa, data }
@@ -336,7 +309,6 @@ fn the_ring_is_full_at_traps_and_a_hostile_consumer_index_is_full_too() {
     }
     assert_eq!(raw.post_trap(&trap(99, 0, false, BLK, 0)), Err(Full));
     drop(raw);
-    // The far end takes one: room for exactly one.
     page.model_pop_trap().unwrap();
     let mut raw = unsafe { RawPage::new(page.ptr()) };
     raw.post_trap(&trap(100, 0, false, BLK, 0)).unwrap();
@@ -358,7 +330,6 @@ fn completions_go_to_the_vcpu_they_answer_whatever_order_they_come_in() {
     assert_eq!((seq_vcpu(s0), seq_vcpu(s1)), (0, 1));
     mb.expect(0, s0);
     mb.expect(1, s1);
-    // vCPU 1's answer first; one for a sequence nobody waits for; then vCPU 0's.
     page.model_push_completion(&Completion { seq: s1, status: cpl::OK, data: 11 });
     page.model_push_completion(&Completion { seq: seq_of(77, 0), status: cpl::OK, data: 99 });
     page.model_push_completion(&Completion { seq: s0, status: cpl::OK, data: 10 });
@@ -381,23 +352,18 @@ fn completions_go_to_the_vcpu_they_answer_whatever_order_they_come_in() {
     assert_ne!(mb.next_seq(0, 0), s);
 }
 
-/// The vCPU byte of a completion is written by the ring-3 monitor. One that
-/// names a vCPU past the VM's own is dropped even when the slot it lands on
-/// (`base + byte`, the next VM's) happens to wait for exactly that number.
+/// The vCPU byte of a completion is written by the ring-3 monitor. One that names a vCPU past the VM's own is dropped even when the slot it lands on (`base + byte`, the next VM's) happens to wait for exactly that number.
 #[test]
 fn a_completion_naming_a_vcpu_past_the_vm_is_dropped() {
     let mut page = Page::new();
     let mut mb = Mailbox::new();
-    // A VM of one vCPU at slot 0; slot 1 belongs to the next VM, and waits for
-    // a number whose vCPU byte is 1.
     let past = seq_of(7, 1);
     mb.expect(1, past);
     page.model_push_completion(&Completion { seq: past, status: cpl::OK, data: 66 });
     let mut raw = unsafe { RawPage::new(page.ptr()) };
     mb.fill(&mut raw, 0, 1);
     assert_eq!(mb.take(1), None, "the byte past the VM's vCPUs reached the next VM's slot");
-    // The same completion, from a VM that does own vCPU 1, is delivered: the
-    // bound is the count, not a blanket refusal.
+    // The same completion, from a VM that does own vCPU 1, is delivered: the bound is the count, not a blanket refusal.
     drop(raw);
     page.model_push_completion(&Completion { seq: past, status: cpl::OK, data: 67 });
     let mut raw = unsafe { RawPage::new(page.ptr()) };
@@ -428,8 +394,6 @@ fn the_tables_mailbox_numbers_and_delivers_by_vm_and_vcpu() {
     vms.destroyed(0).unwrap();
     assert!(vms.next_seq(0, 0) <= s0, "numbering starts over with the VM");
 }
-
-// ── the route of a decoded access ───────────────────────────────────────
 
 pub(crate) fn view(envelope: &str) -> RunView {
     let mut vms = table(envelope, 0);
@@ -471,7 +435,6 @@ fn an_access_outside_every_window_reads_zero_and_posts_nothing() {
 
 #[test]
 fn a_store_past_the_envelope_is_refused_and_a_load_is_not() {
-    // (envelope, windows whose stores are refused)
     let rows = [("full", &[][..]), ("cautious", &[][..]), ("slow", &[NET][..]), ("contained", &[BLK, NET, CON][..])];
     for (env, refused) in rows {
         let v = view(env);
@@ -488,9 +451,6 @@ fn a_store_past_the_envelope_is_refused_and_a_load_is_not() {
     }
 }
 
-// ── the loop ────────────────────────────────────────────────────────────
-
-/// The kernel as the loop sees it, over a page and a scripted device model.
 struct Host {
     page: Page,
     mailbox: Mailbox,
@@ -504,7 +464,6 @@ struct Host {
     yields: u32,
     /// What the device model answers a trap with (None: nothing yet).
     model: Box<dyn FnMut(&Trap) -> Option<Completion>>,
-    /// Traps the model has seen, in order.
     seen: Vec<Trap>,
     gone: bool,
 }
@@ -526,8 +485,6 @@ impl Host {
         }
     }
 
-    /// A model that serves every load with `0x1000 + gpa offset` and every
-    /// store with OK.
     fn echo() -> Host {
         Host::new(|t| Some(Completion { seq: t.seq, status: cpl::OK, data: if t.write { 0 } else { 0x1000 + (t.gpa & 0xFFF) } }))
     }
@@ -585,20 +542,15 @@ fn mmio(gpa: u64, write: bool) -> Exit {
 
 #[test]
 fn a_device_access_reaches_the_model_and_its_answer_reaches_the_guest() {
-    // The guest stores 0x77 to the block device, loads from the console, then
-    // calls the firmware (which nothing serves yet).
     let hv = ScriptHv::new(vec![(mmio(BLK + 0x50, true), 0x77), (mmio(CON + 4, false), 0), (Exit::Hypercall, 0)]);
     let mut host = Host::echo();
     let mut c = ctx();
     let stop = run::run(&hv, &mut c, &view("full"), &mut host);
     assert_eq!(stop, Stop::Fault(fault::HYPERCALL << 56));
-    // The model saw both, in order, with the store's value.
     assert_eq!(host.seen.len(), 2);
     assert_eq!((host.seen[0].write, host.seen[0].gpa, host.seen[0].data, host.seen[0].len), (true, BLK + 0x50, 0x77, 4));
     assert_eq!((host.seen[1].write, host.seen[1].gpa), (false, CON + 4));
     assert_eq!(host.events, 2, "the port is signalled once a trap");
-    // What the ISA was told at each entry: nothing the first time; the store
-    // done; the load done, with the model's value.
     let seen = hv.seen.lock().unwrap();
     assert_eq!(seen.len(), 3);
     assert_eq!((seen[0].completed, seen[0].started), (None, false));
@@ -640,20 +592,15 @@ fn an_access_in_no_window_is_answered_without_the_model() {
 
 #[test]
 fn a_store_the_envelope_refuses_is_recorded_and_never_reaches_the_model() {
-    // The guest of a `slow` VM stores to its NIC, then reads it, then stores
-    // to its disk. Unique addresses tell this test's records from the others'.
+    // Distinct addresses, so this VM's decision records are not the others'.
     let (nic, hole) = (NET + 0x44, NET + 0x48);
     let hv = ScriptHv::new(vec![(mmio(nic, true), 1), (mmio(hole, false), 0), (mmio(BLK + 8, true), 2), (Exit::Hypercall, 0)]);
     let mut host = Host::echo();
     let before = azos_decision::total();
     run::run(&hv, &mut ctx(), &view("slow"), &mut host);
-    // The load of the NIC and the store to the disk went to the model; the
-    // store to the NIC did not.
     let gpas: Vec<u64> = host.seen.iter().map(|t| t.gpa).collect();
     assert_eq!(gpas, vec![hole, BLK + 8]);
-    // The guest was told its store was done.
     assert!(hv.seen.lock().unwrap()[1].completed.is_some());
-    // And the refusal is a decision of its own rule, about this VM.
     let mut found = Vec::new();
     azos_decision::for_each(|r| {
         if r.seq > before && r.rule == Rule::GuestEgress as u8 && r.n[1] == nic {
@@ -685,7 +632,6 @@ fn a_contained_guest_causes_nothing_and_a_full_one_is_not_recorded() {
 
 #[test]
 fn the_loop_waits_for_the_model_and_a_stop_ends_the_wait() {
-    // The model never answers; the stop comes while the vCPU waits.
     let hv = ScriptHv::new(vec![(mmio(BLK, false), 0)]);
     let mut host = Host::new(|_| None);
     host.stop_after = Some(3);
@@ -708,8 +654,7 @@ fn waiting_for_an_interrupt_parks_and_a_host_interrupt_gives_the_hart_up() {
     let stop = run::run(&hv, &mut ctx(), &view("full"), &mut host);
     assert_eq!(stop, Stop::Fault(fault::SHUTDOWN << 56));
     assert_eq!((host.parks, host.yields), (2, 2));
-    // The lines raised for the vCPU are what the ISA presents at the entry
-    // after they were raised.
+    // Lines raised for the vCPU are what the ISA presents at the entry after they were raised.
     let irqs: Vec<u64> = hv.seen.lock().unwrap().iter().map(|e| e.irqs).collect();
     assert_eq!(irqs, vec![0, 0, 1 << 33, 0, 0]);
 }
@@ -742,8 +687,7 @@ fn a_gone_monitor_page_faults_the_vcpu_instead_of_waiting_for_ever() {
 
 #[test]
 fn a_full_ring_is_waited_out_not_lost() {
-    // TRAPS traps already waiting: the next post is refused until the model
-    // takes some, which it does when the vCPU gives the hart up.
+    // `TRAPS` traps already waiting: the next post is refused until the model takes some, which it does when the vCPU gives the hart up.
     struct Slow(Host);
     impl RunHost for Slow {
         fn stop_requested(&mut self) -> bool {

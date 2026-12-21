@@ -38,8 +38,6 @@ fn a_reset_gives_back_what_admission_made() {
     assert_eq!((v.vm, v.index), (1, 2));
 }
 
-// ── fences and the timer, which hypercalls leave on a vCPU ──────────────
-
 use azos_arch_api::RemoteFence;
 use azos_hv::vcpu::TIMER_NEVER;
 
@@ -50,8 +48,7 @@ fn fences_asked_of_a_vcpu_coalesce_and_are_taken_once() {
     let mut v = Vcpu::new(0, 1, 1);
     assert!(!v.fence_pending());
     assert_eq!(v.take_fence(), None);
-    // Any number of ranged flushes are one flush of everything (a superset of
-    // each), and instruction fences are one.
+    // Ranged flushes become one flush of everything (a superset of each), instruction fences one.
     v.request_fence(RemoteFence::Tlb { start: 0x4000, size: 0x1000, asid: Some(3) });
     v.request_fence(RemoteFence::Tlb { start: 0x9000, size: 0x2000, asid: None });
     v.request_fence(RemoteFence::Insn);
@@ -70,7 +67,6 @@ fn the_timer_line_is_a_level_while_the_deadline_has_passed() {
     assert_eq!(v.levels(u64::MAX), 0, "no deadline: never");
     v.arm_timer(1000, 6);
     assert_eq!((v.levels(999), v.levels(1000), v.levels(5000)), (0, 1 << 6, 1 << 6));
-    // A later deadline withdraws the line; "never" does too.
     v.arm_timer(9000, 6);
     assert_eq!(v.levels(5000), 0);
     assert_eq!(v.levels(9000), 1 << 6);

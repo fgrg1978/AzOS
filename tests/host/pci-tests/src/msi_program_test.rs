@@ -1,25 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Host tests for `azos_pci::program_msi`: the single-vector MSI capability
-//! the Intel e1000e family uses (no MSI-X table). Reuses `FakeBus` from
-//! `lib.rs`; each test builds the capability in one of the three layouts
-//! (32-bit address, 64-bit address, 64-bit with per-vector masking) and
-//! reads the registers back from config space.
+//! the Intel e1000e family uses (no MSI-X table).
 
 #![cfg(test)]
 
 use crate::{FakeBus, FakeFunction};
+use azos_drvkit::fake::FakePci;
 use azos_pci::*;
 
 const CAP: u16 = 0x50;
 
-/// A function with an MSI capability at `CAP`; `ctrl` is the Message Control
-/// the device resets to (capability bits: 7 = 64-bit, 8 = per-vector masking).
+/// Returns a function whose MSI capability is at `CAP`. Bit 7 of `ctrl` is
+/// 64-bit addressing and bit 8 is per-vector masking.
 fn bus_with_msi(ctrl: u16) -> (FakeBus, Bdf, MsiInfo) {
     bus_with_msi_at(0, ctrl)
 }
 
-/// [`bus_with_msi`] with the function at device `dev`.
+/// This is [`bus_with_msi`] with the function at device `dev`.
 fn bus_with_msi_at(dev: u8, ctrl: u16) -> (FakeBus, Bdf, MsiInfo) {
     let mut bus = FakeBus::new();
     let mut f = FakeFunction::new();
@@ -39,11 +37,9 @@ fn bus_with_msi_at(dev: u8, ctrl: u16) -> (FakeBus, Bdf, MsiInfo) {
     (bus, bdf, msi)
 }
 
-/// **Discriminates.** 64-bit layout: address low at +4, high at +8, data at
-/// +12, and MSI Enable set with Multiple Message Enable forced to one vector
-/// even if the device came up asking for four. A driver that writes the
-/// 32-bit layout's data offset (+8) leaves +12 poisoned and clobbers the
-/// address's high half; one that forgets to clear MME asks for 4 vectors.
+/// 64-bit MSI: address low at +4, high at +8, data at +12, and one vector
+/// enabled even if the device asked for four. A write of data at +8 leaves
+/// +12 poisoned and clobbers the high half; a forgotten MME clear asks for four.
 #[test]
 fn msi_64bit_layout_lands_and_enables_one_vector() {
     let (mut bus, bdf, msi) = bus_with_msi(1 << 7 | 2 << 4); // 64-bit, MME = 4 vectors
@@ -59,8 +55,7 @@ fn msi_64bit_layout_lands_and_enables_one_vector() {
     assert!(msi_is_enabled(&mut bus, bdf, &msi));
 }
 
-/// **Discriminates.** 32-bit layout: data at +8, no high half. The same
-/// function that wrote +12 for a 64-bit capability must not touch +12 here.
+/// The 32-bit layout puts data at +8 and has no address high half, so +12 must stay untouched.
 #[test]
 fn msi_32bit_layout_puts_data_at_offset_8() {
     let (mut bus, bdf, msi) = bus_with_msi(0);
@@ -72,8 +67,7 @@ fn msi_32bit_layout_puts_data_at_offset_8() {
     assert!(msi_is_enabled(&mut bus, bdf, &msi));
 }
 
-/// **Discriminates.** Per-vector masking: the mask register (+16 in the
-/// 64-bit layout) is cleared, or the one vector would stay masked forever.
+/// Per-vector masking clears the mask at +16 in the 64-bit layout, or the one vector stays masked.
 #[test]
 fn msi_per_vector_mask_is_cleared() {
     let (mut bus, bdf, msi) = bus_with_msi(1 << 7 | 1 << 8);
@@ -82,9 +76,8 @@ fn msi_per_vector_mask_is_cleared() {
     assert_eq!(bus.read32(bdf, CAP + 16), 0);
 }
 
-/// **Discriminates.** MSI on is INTx off: the Command register's Interrupt
-/// Disable is set, the decode and bus-master bits around it are kept, and a
-/// refused message leaves it as it was (the INTx pin still serves).
+/// MSI on sets Command Interrupt Disable and keeps the decode and bus-master
+/// bits. A refused message leaves INTx as it was (the pin still serves).
 /// **Canary:** `program_msi` without the `CMD_INTX_DISABLE` write.
 #[test]
 fn msi_on_turns_intx_off() {
@@ -96,27 +89,26 @@ fn msi_on_turns_intx_off() {
     assert_eq!(bus.read16(bdf, OFF_COMMAND), CMD_MEM_SPACE | CMD_BUS_MASTER | CMD_INTX_DISABLE);
 }
 
-/// **Discriminates.** A message that does not fit is refused and nothing is
-/// written: data above 16 bits, or an address above 4 GiB on a function with
-/// only the low half. A version that truncates writes a wrong doorbell.
+/// A message that does not fit is refused and nothing is written: data above
+/// 16 bits, or an address of 4 GiB or more on a function with only the low half.
+/// A version that truncates writes a wrong doorbell.
 #[test]
 fn msi_message_that_does_not_fit_is_refused_untouched() {
-    let (mut bus, bdf, msi) = bus_with_msi(0);
-    assert!(!program_msi(&mut bus, bdf, &msi, 1 << 32, 1));
-    assert!(!program_msi(&mut bus, bdf, &msi, 0xfee0_0000, 0x1_0000));
-    assert_eq!(bus.read32(bdf, CAP + 4), 0xdead_beef);
-    assert!(!msi_is_enabled(&mut bus, bdf, &msi));
+    let (bus, bdf, msi) = bus_with_msi(MSGCTRL_MSI_ENABLE);
+    let mut fake = FakePci::new();
+    fake.poke32(CAP, bus.read32(bdf, CAP));
+    for (addr, data) in [(1 << 32, 1), (0xfee0_0000, 0x1_0000)] {
+        assert!(!program_msi_on(&mut fake, &msi, addr, data));
+        assert!(fake.take_writes().is_empty(), "rejected MSI ({addr:#x}, {data:#x}) wrote config space");
+    }
 }
 
-/// **Discriminates.** The function a driver holds (`Function`, the kernel's
-/// `azos_drvkit::PciConfig`) programs its own message exactly as the bus call
-/// does, and the kit's fake of one function agrees with it register for
-/// register: the driver code is the same over either. Canary
+/// `Function` (the kernel's `azos_drvkit::PciConfig`) programs its message as
+/// the bus call does, and the kit's fake agrees register for register. Canary
 /// `function-is-dev0-canary`: the view reaches device 0, so device 3's
 /// capability is never written.
 #[test]
 fn function_view_matches_fake() {
-    use azos_drvkit::fake::FakePci;
     use azos_drvkit::PciConfig as _;
     let (mut bus, bdf, msi) = bus_with_msi_at(3, 1 << 7 | 1 << 8);
     let mut fake = FakePci::new();

@@ -102,7 +102,7 @@ fn a_spawn_mints_a_handle_to_the_childs_domain_that_describes_it() {
     done(&[me], &[pd, cd]);
 }
 
-#[allow(non_snake_case)]
+#[expect(non_snake_case, reason = "The assertion helper mirrors the ABI enum's CapType spelling")]
 fn CapType_of(h: CapHandle) -> azos_abi::cap::CapType {
     azos_abi::cap::CapType::from_raw(h.kind()).unwrap()
 }
@@ -345,7 +345,7 @@ fn a_foreign_runtime_thread_is_given_its_childs_handle() {
 }
 
 /// **Without the Linux personality a Domain handle comes only from a spawn:**
-/// `DOMAIN_CHILD_CAP` is not an op of the build (`Invalid`), though the task
+/// `DOMAIN_CHILD_CAP` is not an op of the build (`Unsupported`), though the task
 /// asking is the child's parent and looks like a Linux task. Canary
 /// `domain-child-cap-canary` serves it anyway and the test goes red.
 #[cfg(not(feature = "personality-linux"))]
@@ -367,7 +367,7 @@ fn without_the_personality_a_domain_handle_comes_only_from_a_spawn() {
         0,
         &mut out,
     );
-    assert_eq!(r, errno(Status::Invalid));
+    assert_eq!(r, errno(Status::Unsupported));
     done(&[me], &[pd, cd]);
 }
 

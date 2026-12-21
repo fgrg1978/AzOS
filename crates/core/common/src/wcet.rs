@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Cycle counts for a handful of named paths, taken from RISC-V `rdcycle`.
+//! Cycle counts for a few named paths, from RISC-V `rdcycle`.
 //!
-//! Each slot has one start word. Two overlapping measurements of the same
-//! slot race on it. Anything other than RISC-V reads the counter as 0, and
-//! [`wcet_end`] then records nothing. [`wcet_stats`] is four relaxed loads,
-//! not one sample.
+//! Each slot has one start word, so overlapping measurements of that slot
+//! race. Anything other than RISC-V reads the counter as 0, and [`wcet_end`]
+//! records nothing. [`wcet_stats`] is four relaxed loads, not one sample.
 
 use core::sync::atomic::{AtomicU64, AtomicU32, Ordering};
 
@@ -30,13 +29,12 @@ pub const WCET_SLOT_NAMES: [&str; WCET_MAX_SLOTS] = [
 ];
 
 pub struct WcetSlot {
-    /// Lowest sample. Starts at `u64::MAX`, which [`wcet_stats`] reports as 0.
+    /// Starts at `u64::MAX`. [`wcet_stats`] reports that sentinel as 0.
     pub min_cycles: AtomicU64,
     pub max_cycles: AtomicU64,
     pub total_cycles: AtomicU64,
     pub count: AtomicU32,
-    /// `rdcycle` at [`wcet_begin`]. One word for the whole slot, so two begins
-    /// on it race. [`wcet_end`] treats 0 as no sample.
+    /// One word for the whole slot, so two begins race. [`wcet_end`] treats 0 as no sample.
     start: AtomicU64,
 }
 
@@ -105,7 +103,7 @@ pub fn wcet_end(slot: usize) {
     SLOTS[slot].count.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Min, max, average, and count for `slot`. An unused slot comes back as zeros.
+/// An unused slot comes back as zeros. So does a slot past the end.
 pub fn wcet_stats(slot: usize) -> WcetStats {
     if slot >= WCET_MAX_SLOTS {
         return WcetStats::default();
@@ -123,8 +121,7 @@ pub fn wcet_stats(slot: usize) -> WcetStats {
     }
 }
 
-/// Clear min, max, total, and count. A `start` already stored by
-/// [`wcet_begin`] stays, so a sample that is in flight can still land.
+/// A `start` from [`wcet_begin`] stays, so a sample still in flight can land.
 pub fn wcet_reset() {
     for slot in &SLOTS {
         slot.min_cycles.store(u64::MAX, Ordering::Relaxed);
@@ -134,8 +131,8 @@ pub fn wcet_reset() {
     }
 }
 
-/// `rdcycle`. RV32 reads `rdcycle` then `rdcycleh` and does not retry if the
-/// high half changes between them. Other architectures return 0.
+/// RV32 reads `rdcycle` then `rdcycleh` and does not retry if the high half
+/// changes between them. Other architectures return 0.
 #[inline(always)]
 fn rdcycle() -> u64 {
     #[cfg(target_arch = "riscv64")]

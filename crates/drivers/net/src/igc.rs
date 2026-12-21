@@ -701,11 +701,11 @@ mod tests {
             let i = cur.push(n).expect("room") as usize;
             ring[i] = tx_frame(0x1000 * (i as u64 + 1), 60 + k as usize);
         }
-        assert_eq!(cur.reclaim(n, |i| tx_done(ring[i as usize].hi)), 0, "nothing sent yet");
+        assert_eq!(cur.reclaim(n, 0, |i| tx_done(ring[i as usize].hi)), Ok(0), "nothing sent yet");
         for (seq, d) in ring.iter_mut().take(3).enumerate() {
             d.hi = seq as u64 | 1 << 32;
         }
-        assert_eq!(cur.reclaim(n, |i| tx_done(ring[i as usize].hi)), 3);
+        assert_eq!(cur.reclaim(n, 0, |i| tx_done(ring[i as usize].hi)), Ok(3));
         assert_eq!(cur.clean, 3);
     }
 }

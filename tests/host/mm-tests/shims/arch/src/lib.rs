@@ -77,9 +77,10 @@ impl azos_arch_api::ArchPlatform for Arch {
     type CalleeSaved = ();
     type ForkRegs = [u64; 32];
     fn fork_regs_clear_clobbers(&self, _r: &mut [u64; 32]) {}
-    fn fork_regs_spawn_start(&self, r: &mut [u64; 32], user_sp: u64, arg1: u64) {
+    fn fork_regs_spawn_start(&self, r: &mut [u64; 32], user_sp: u64, startup: u64, seed_word: u64) {
         r[2] = user_sp;
-        r[11] = arg1;
+        r[11] = startup;
+        r[12] = seed_word;
     }
     fn fork_regs_thread_start(&self, r: &mut [u64; 32], stack: u64, tls: Option<u64>, arg: Option<u64>) {
         r[2] = stack;

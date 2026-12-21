@@ -25,3 +25,6 @@ strip = "symbols"
 # configuration starts it.
 [package.metadata.azos]
 images = ["SDKTEST.ELF"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }

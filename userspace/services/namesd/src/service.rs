@@ -1,27 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The Names object's server side: the interface's implementation over a
-//! [`Host`] (the kernel's view of the signed topology, the handles this task
-//! holds, the console).
+//! The Names object's server side: the interface implemented over a [`Host`] (the kernel's view
+//! of the signed topology,
+//! this task's handles, the console).
 //!
-//! **Every answer is decided from the signed topology, once per call.** The
-//! caller is identified by the badge the kernel stamped on its capability to
-//! `endpoint.names` (the row's identity, `azos_syscall::spawn::names_badge`);
-//! the server asks its [`Host`] for that call, and lends only what the row of
-//! that badge imports AND what this task holds a capability on (its view of
-//! the topology, `imports/<badge>` and `endpoints/<name>`, and this task's own
-//! table). Nothing is cached: the view is the topology, and a stale
-//! copy of it is a stale policy.
+//! **Every answer is decided from the signed topology, once per call.** The caller is
+//! identified by the badge the
+//! kernel stamped on its capability to `endpoint.names`. A lookup lends only what that row
+//! imports AND what this task
+//! holds a capability on. Nothing is cached: a stale copy of the topology is a stale policy.
 //!
-//! A lent capability is a DUP entry with the call right only: a child of this
-//! task's own capability in the warrant tree, not itself giftable (no `DUP`),
-//! gone when this task's is, and gone at `now + NAMES_LEND_TTL_MS` (the entry's
-//! `expiry_ns`) when that is set: the borrower asks again. A refusal lends nothing, is counted, kept in a
-//! small ring ([`Service::refusals`]) and written to the console, because a
-//! refusal nobody can see is not a record.
+//! A lent capability is a child of this task's own capability with the call right only (no DUP,
+//! so it cannot be
+//! handed on). It is gone with this task's, and it expires at `now + NAMES_LEND_TTL_MS` when
+//! that is set, so the
+//! borrower asks again. A refusal lends nothing; it is counted, kept in a small ring
+//! ([`Service::refusals`]) and
+//! written to the console, because a refusal nobody can see is not a record.
 //!
-//! Pure given a [`Host`]: `tests/host/names-tests` pulls this file in with
-//! `#[path]` and drives it through the generated client stub.
+//! Pure given a [`Host`]: `tests/host/names-tests` runs it through the generated client stub.
 
 use azos_abi::cap::CapPerms;
 use azos_names::{unpack_name, Endpoint, Lent, Names, PackedName, NAME_MAX};
@@ -117,7 +114,7 @@ impl<H: Host> Service<H> {
 
     /// The newest refusal first, up to [`REFUSALS_KEPT`]. The host tests
     /// read the record; on the target it is the console line.
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "The host test harness reads the retained refusals while the daemon logs them")]
     pub fn refusals(&self) -> impl Iterator<Item = &Refusal> {
         let n = (self.refused as usize).min(REFUSALS_KEPT);
         (0..n).map(move |k| &self.ring[(self.refused as usize - 1 - k) % REFUSALS_KEPT])
@@ -133,7 +130,6 @@ impl<H: Host> Service<H> {
         r.why = why;
         self.ring[self.refused as usize % REFUSALS_KEPT] = r;
         self.refused = self.refused.wrapping_add(1);
-        // "namesd: REFUSED lookup badge=7 name=x (not-imported)"
         let mut line = [0u8; 96];
         let mut w = 0;
         for part in [

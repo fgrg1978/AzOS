@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# arch-aarch64: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+tools/lint/bti_pads*	arch-aarch64
+tools/lint/aarch64_fp_free_check.sh	arch-aarch64
+tools/lint/bti_pads.tsv	arch-aarch64
+config/arch/Kconfig.isa-aarch64	arch-aarch64
+sdk/targets/aarch64-unknown-azos.json	arch-aarch64
+arch/aarch64/**	arch-aarch64
+kernel/src/entry/aarch64/**	arch-aarch64
+tools/gate/rows/arch-aarch64.{sh,tsv,d/**}	arch-aarch64
+tools/gate/ci/area/arch-aarch64.sh	arch-aarch64
+tools/lint/areas/arch-aarch64/**	arch-aarch64

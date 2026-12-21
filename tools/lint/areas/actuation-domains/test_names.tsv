@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Tests over the name limit (tools/lint/test_names.py: 5 words, 40 characters)
+# per file. A file may not have more; tools/dev/rename_tests.py shortens them
+# and `test_names.py --write` records the drop in the same commit.
+# file	over
+crates/core/actuation/src/logger.rs	3
+tests/host/actuation-tests/src/b4.rs	7
+tests/host/actuation-tests/src/chain_deadline.rs	1
+tests/host/actuation-tests/src/deadline.rs	9
+tests/host/actuation-tests/src/decision_sink.rs	4
+tests/host/actuation-tests/src/envelope.rs	17
+tests/host/actuation-tests/src/estop_ingress_tests.rs	63
+tests/host/actuation-tests/src/estop_refusal.rs	1
+tests/host/actuation-tests/src/ext_conformance.rs	6
+tests/host/actuation-tests/src/freshness_tests.rs	12
+tests/host/actuation-tests/src/held.rs	8
+tests/host/actuation-tests/src/irreversible.rs	12
+tests/host/actuation-tests/src/lease_tests.rs	10
+tests/host/actuation-tests/src/lib.rs	26
+tests/host/actuation-tests/src/liveness_tests.rs	2
+tests/host/actuation-tests/src/receipt.rs	2
+tests/host/actuation-tests/src/soc_kinds.rs	5
+tests/host/actuation-tests/src/speculative.rs	7
+tests/host/actuation-tests/src/txn.rs	3
+tests/host/actuation-tests/src/unserved.rs	2
+tests/host/actuation-tests/src/verdict_tests.rs	1
+tests/host/behavior-tests/src/behave_tests.rs	4
+tests/host/behavior-tests/src/camera_tests.rs	6
+tests/host/behavior-tests/src/containment_tests.rs	11
+tests/host/behavior-tests/src/durable_queues.rs	11
+tests/host/behavior-tests/src/estop_release_authority.rs	27
+tests/host/behavior-tests/src/lib.rs	150
+tests/host/behavior-tests/src/ml_tests.rs	21
+tests/host/behavior-tests/src/motor_stop_latch.rs	9
+tests/host/behavior-tests/src/operator_key_source.rs	3
+tests/host/behavior-tests/src/robot_sensor_tests.rs	3
+tests/host/behavior-tests/src/telemetry_ring.rs	5
+tests/host/estop-ingress-tests/src/fuzz_entry.rs	2
+tests/host/panic-policy-tests/src/coredump.rs	5
+tests/host/panic-policy-tests/src/crashdump.rs	7
+tests/host/panic-policy-tests/src/lib.rs	6
+tests/host/panic-policy-tests/src/ro_hooks.rs	8
+tests/host/panic-policy-tests/tests/ro_hooks_seal.rs	1

@@ -44,6 +44,7 @@ fn no_seed_hook(_out: &mut [u8; crate::link_key::LINK_KEY_BYTES]) -> bool {
 static DRAWS: AtomicU32 = AtomicU32::new(1);
 
 fn pool_fill(buf: &mut [u8]) -> bool {
+    if buf.is_empty() { return true; }
     let n = DRAWS.fetch_add(1, Ordering::SeqCst) as u8;
     for (i, b) in buf.iter_mut().enumerate() {
         *b = n.wrapping_mul(31).wrapping_add(i as u8) | 1;
@@ -51,14 +52,20 @@ fn pool_fill(buf: &mut [u8]) -> bool {
     true
 }
 
+fn unseeded_pool(buf: &mut [u8]) -> bool {
+    assert!(buf.is_empty(), "a strict key request drew from an unseeded pool");
+    false
+}
+
 fn pool_recorder(_tid: u32) {}
 
 /// The root `Boot` keys derive from, for `SEED`: restated here so that the test
-/// pins the derivation (`HKDF-SHA256(salt = "azos keystore root v1",
-/// ikm = seed, info = "boot")`) and not just its own consistency.
+/// pins the derivation (`HKDF-SHA256(salt = "azos board seed v1",
+/// ikm = seed, info = "keystore")`) and not just its own consistency.
+/// **Canary.** Root the keystore at the raw seed: every test using this root is red.
 fn boot_root() -> [u8; 32] {
     let mut root = [0u8; 32];
-    assert!(azos_crypto::hkdf::hkdf(b"azos keystore root v1", &SEED, b"boot", &mut root));
+    assert!(azos_crypto::hkdf::hkdf(b"azos board seed v1", &SEED, b"keystore", &mut root));
     root
 }
 
@@ -76,6 +83,10 @@ fn name_bytes(s: &[u8]) -> [u8; 16] {
 
 fn words(b: &[u8]) -> [u64; 4] {
     core::array::from_fn(|i| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap()))
+}
+
+fn le_bytes<const N: usize>(w: &[u64]) -> [u8; N] {
+    core::array::from_fn(|i| w[i / 8].to_le_bytes()[i % 8])
 }
 
 fn host_policy() -> Policy {
@@ -158,6 +169,11 @@ impl Holder {
     /// capability handle.
     fn buffer(&self) -> u32 {
         memobj_create_cap(self.tid, 1, &MemSpec::anon(MemPerms::ReadWrite)).expect("a buffer").raw().0
+    }
+
+    /// A contiguous read-write object of `pages` pages, which the kernel touches as one piece.
+    fn big_buffer(&self, pages: usize) -> u32 {
+        memobj_create_cap(self.tid, pages, &MemSpec::contig(MemPerms::ReadWrite, false)).expect("a buffer").raw().0
     }
 
     fn region(&self, cap: u32) -> u32 {
@@ -446,12 +462,14 @@ fn a_backend_without_a_root_is_not_ready() {
         assert_eq!(h.client().generate(name(b"k"), p).unwrap(), Out::err(outcome::NOT_READY), "backend {backend}");
     }
     assert!(h.client().generate([0; 2], volatile(wire::purpose::SIGN)).unwrap().is_ok());
-    crate::entropy::__entropy_clear_for_tests();
+    crate::entropy::set_entropy_hooks(unseeded_pool, pool_recorder, |_, _| ());
     assert_eq!(
         h.client().generate([0; 2], volatile(wire::purpose::SIGN)).unwrap(),
         Out::err(outcome::NOT_READY),
         "an unseeded pool makes no key"
     );
+    crate::entropy::__entropy_clear_for_tests();
+    assert_eq!(h.client().generate([0; 2], volatile(wire::purpose::SIGN)).unwrap(), Out::err(outcome::NOT_READY));
     tidy();
 }
 
@@ -509,6 +527,14 @@ impl crate::file_ops::FileOps for MemFiles {
     fn unlink(&self, _: &[u8], _path: &[u8]) -> i64 { -1 }
     fn readdir(&self, _path: &[u8], _index: u32) -> Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)> { None }
     fn release_all(&self, _tid: u32) -> usize { 0 }
+    fn stat(&self, path: &[u8]) -> Result<azos_abi::fs::Stat, i64> {
+        let rel = crate::file_ops::rel_to_root(path);
+        if self.files.lock().unwrap().iter().any(|(p, _)| p == rel) {
+            Ok(azos_abi::fs::Stat::from_bytes(&[0; azos_abi::syscall_nr::STAT_BYTES]))
+        } else {
+            Err(azos_abi::error::Status::NotFound.to_syscall_ret())
+        }
+    }
     fn read_whole(&self, path: &[u8], dst: &mut [u8]) -> usize {
         let rel = crate::file_ops::rel_to_root(path);
         let f = self.files.lock().unwrap();
@@ -556,6 +582,10 @@ fn the_volume_root_is_read_or_created_and_a_bad_file_is_no_root() {
     crate::keys::__keys_clear_for_tests();
     OK.files.lock().unwrap()[0].1.push(0);
     assert_eq!(crate::keys::install_volume_root_at(path), crate::keys::VolumeRoot::Failed);
+    OK.files.lock().unwrap()[0].1.resize(64, 9);
+    let original = OK.files.lock().unwrap()[0].1.clone();
+    assert_eq!(crate::keys::install_volume_root_at(path), crate::keys::VolumeRoot::Failed);
+    assert_eq!(OK.files.lock().unwrap()[0].1, original);
     OK.files.lock().unwrap()[0].1.truncate(31);
     assert_eq!(crate::keys::install_volume_root_at(path), crate::keys::VolumeRoot::Failed);
     assert!(!crate::keys::has_root(ks::Backend::Volume));
@@ -566,9 +596,11 @@ fn the_volume_root_is_read_or_created_and_a_bad_file_is_no_root() {
     assert_eq!(crate::keys::install_volume_root_at(path), crate::keys::VolumeRoot::Failed);
     crate::file_ops::set_file_ops(&OK);
     OK.files.lock().unwrap().clear();
-    crate::entropy::__entropy_clear_for_tests();
+    crate::entropy::set_entropy_hooks(unseeded_pool, pool_recorder, |_, _| ());
     assert_eq!(crate::keys::install_volume_root_at(path), crate::keys::VolumeRoot::Failed);
     assert!(OK.files.lock().unwrap().is_empty(), "nothing was written from an unseeded pool");
+    crate::entropy::__entropy_clear_for_tests();
+    assert_eq!(crate::keys::install_volume_root_at(path), crate::keys::VolumeRoot::Failed);
     crate::file_ops::__file_ops_clear_for_tests();
     tidy();
 }
@@ -867,9 +899,20 @@ fn account<'a>(who: &'a [u8], keys: &[[u8; 32]]) -> azos_topology::types::LoginS
 /// verifier; alice's second key is an ssh key, which no credential matches.
 fn table() -> [azos_topology::types::LoginSpec<'static>; 2] {
     [
-        account(b"alice", &[[0x11; 32], verifier(1, b"alice", &credential(0xA1))]),
-        account(b"bob", &[verifier(2, b"bob", &credential(0xB2))]),
+        account(b"alice", &[login_proof::ssh_key(b"alice"), verifier(1, b"alice", &credential(0xA1))]),
+        account(b"bob", &[login_proof::ssh_key(b"bob"), verifier(2, b"bob", &credential(0xB2))]),
     ]
+}
+
+mod login_proof {
+    use super::*;
+    include!("login_proof_guards.rs");
+}
+
+/// What a sound server does for an admitted key login: show the signature, then report.
+fn admit_by_key(rows: &[azos_topology::types::LoginSpec<'_>], tid: u32, who: &[u8], sid: u8) -> Out<()> {
+    assert_eq!(login_proof::prove(rows, tid, who, &login_proof::ssh_proof(who, who, sid)), Out::ok(()));
+    crate::keys::report_in(Some(rows), tid, azos_devif::keys::report_kind::KEY, true, 0, 0, &name(who))
 }
 
 fn login(rows: &[azos_topology::types::LoginSpec<'_>], tid: u32, who: &[u8], cred: &[u8; 32]) -> Out<u32> {
@@ -1149,7 +1192,7 @@ fn the_ssh_servers_decisions_are_the_kernels_records() {
     assert_eq!(crate::keys::name_row(Some(&rows), &name(b"mallory")), Some(0), "nobody's");
     assert_eq!(crate::keys::name_row(Some(&rows), &name(b"")), Some(0), "no user, no row");
     assert_eq!(crate::keys::name_row(None, &name(b"bob")), Some(0), "no topology, no row");
-    assert_eq!(crate::keys::report_in(Some(&rows), ssh.tid, KEY, true, 0, 0, &name(b"bob")), Out::ok(()));
+    assert_eq!(admit_by_key(&rows, ssh.tid, b"bob", 1), Out::ok(()));
     assert_eq!(crate::keys::report_in(Some(&rows), ssh.tid, REQUEST, false, 0, 3, &name(b"alice")), Out::ok(()));
     assert_eq!(login_records(mark).len(), 7);
     drop(ssh);
@@ -1168,7 +1211,6 @@ fn the_ssh_servers_decisions_are_the_kernels_records() {
 /// **Canary.** `login-session-canary`: the grant is armed with no session open.
 #[test]
 fn a_key_login_arms_a_grant_for_its_own_user_once_per_command() {
-    use azos_devif::keys::report_kind::KEY;
     let _g = serial();
     reset();
     at_second(100);
@@ -1179,7 +1221,7 @@ fn a_key_login_arms_a_grant_for_its_own_user_once_per_command() {
         crate::keys::grant_in(Some(&rows), tid, &name(who))
     };
     assert_eq!(grant(ssh.tid, b"alice"), Out::err(outcome::DENIED), "no key session is open");
-    assert_eq!(crate::keys::report_in(Some(&rows), ssh.tid, KEY, true, 0, 0, &name(b"alice")), Out::ok(()));
+    assert_eq!(admit_by_key(&rows, ssh.tid, b"alice", 1), Out::ok(()));
     assert_eq!(grant(ssh.tid, b"alice"), Out::ok(1));
     assert_eq!(crate::keys::take_login_grant(ssh.tid), Some(1));
     assert_eq!(crate::keys::take_login_grant(ssh.tid), None, "a grant starts one command");
@@ -1198,7 +1240,7 @@ fn a_key_login_arms_a_grant_for_its_own_user_once_per_command() {
     crate::keys::drop_in(ssh.tid, true);
     assert_eq!(grant(ssh.tid, b"alice"), Out::err(outcome::DENIED), "the session was ended");
     // Another task's end of its session is not this one's.
-    assert_eq!(crate::keys::report_in(Some(&rows), ssh.tid, KEY, true, 0, 0, &name(b"alice")), Out::ok(()));
+    assert_eq!(admit_by_key(&rows, ssh.tid, b"alice", 2), Out::ok(()));
     crate::keys::drop_in(other.tid, true);
     assert_eq!(grant(ssh.tid, b"alice"), Out::ok(1), "the other task's drop left the session");
     // The grant lapses with its time to live.
@@ -1214,6 +1256,7 @@ fn a_key_login_arms_a_grant_for_its_own_user_once_per_command() {
     at_second(0);
     tidy();
 }
+
 
 /// `login_grant` needs `WRITE` and its mask bit (the SSH server's, not the
 /// signer's or the login service's); `login_drop` needs `WRITE` or `EXEC` and
@@ -1370,5 +1413,32 @@ fn without_a_vault_the_root_stays_where_it_was() {
     assert_eq!(crate::keys::__root_bytes_in_kernel(ks::Backend::Volume), Some([0x22; 32]));
     assert!(!crate::keys::root_vaulted(ks::Backend::Volume));
     assert_eq!(crate::keys::roots_in_kernel(), 1);
+    tidy();
+}
+
+#[test]
+fn login_verification_reserves_last_attempt() {
+    static TID: AtomicU32 = AtomicU32::new(0);
+    fn overlapping(slot: usize, salt: &[u8], info: &[u8], out: &mut [u8; 32]) -> bool {
+        let tid = TID.swap(0, Ordering::SeqCst);
+        if tid != 0 {
+            let before = azos_decision::total();
+            assert_eq!(login(&table(), tid, b"bob", &credential(0xB2)), Out::err(outcome::DENIED));
+            assert_eq!(login_records(before)[0].2[2], 2);
+        }
+        vault_kdf(slot, salt, info, out)
+    }
+    let _g = serial();
+    reset();
+    with_vault();
+    crate::keys::set_root_vault(vault_store, overlapping);
+    let h = Holder::new(0, IMAGE_X, 44, CapPerms::EXEC, 0);
+    let rows = table();
+    for _ in 1..MAX_FAILS {
+        assert_eq!(login(&rows, h.tid, b"bob", &credential(0)), Out::err(outcome::DENIED));
+    }
+    TID.store(h.tid, Ordering::SeqCst);
+    assert_eq!(login(&rows, h.tid, b"bob", &credential(0)), Out::err(outcome::DENIED));
+    assert_eq!(TID.load(Ordering::SeqCst), 0);
     tidy();
 }

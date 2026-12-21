@@ -2,68 +2,53 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Ring-3 syscall latency microbenchmark.
 //!
-//! The point is not "syscalls take N ns" — on QEMU TCG that number means
-//! little in absolute terms. The point is the *differences* between the
-//! measurements, which isolate where the time goes:
+//! Absolute numbers mean little under QEMU TCG; the differences between lanes show where the
+//! time goes:
 //!
-//!   floor        `getpid()`                — trap in, dispatch, trap out. No
-//!                                              capability, no user copy.
-//!   typed-hit    `sensor(IMU)` read        — + the v2 call on the `sensor`
-//!                                              endpoint (resolve the
-//!                                              capability in the task's own
-//!                                              table, serve it in place)
-//!                                              + a 24-byte record copied out.
-//!   typed-hit    `motor.speed(L,0)`        — + the register-form call on the
-//!                                              `motor` endpoint (resolve the
-//!                                              badge and the right, serve it
-//!                                              in place) and stopping the
-//!                                              wheel. No copy.
-//!   typed-miss   `sensor` read on handle 0 — + a handle naming an empty
-//!                                              slot, refused as stale, + the
-//!                                              bounded denial-record path.
+//!   floor        `getpid()`                - trap in, dispatch, trap out; no capability, no copy.
+//!   typed-hit    `sensor(IMU)` read        - + the v2 call on the `sensor` endpoint (capability
+//!                                            resolved in the task's own table, served in place)
+//!                                            + a 24-byte record copied out.
+//!   typed-hit    `motor.speed(L,0)`        - + the register-form call on the `motor` endpoint
+//!                                            (badge and right resolved, served in place); no copy.
+//!   typed-miss   `sensor` read on handle 0 - + a handle naming an empty slot, refused as stale,
+//!                                            + the bounded denial-record path.
 //!
-//! `typed-miss` minus `floor` is what a refused handle costs. A robot's
-//! control loop pays a hit path every tick, and any forged or ungranted
-//! resource pays a miss path. Handles
-//! are looked up once, before any batch, so no lane pays `cap_lookup`.
+//! `typed-miss` minus `floor` is what a refused handle costs. Handles are looked up once,
+//! before any batch, so no lane pays `cap_lookup`.
 //!
-//! Timing uses `rdtime` (CLINT mtime, 10 MHz on QEMU virt = 100 ns/tick), so
-//! a single call is below the clock's resolution — everything is measured in
-//! batches and divided. `scounteren = 0x7` in `trap_init` is what makes the
-//! counter readable from U-mode at all.
+//! One call is below the counter's resolution (`rdtime`, 100 ns/tick on QEMU virt), so
+//! everything is measured in batches and divided; `scounteren = 0x7` in `trap_init` makes the
+//! counter readable from U-mode.
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
 
-// The counter is read per ISA (`rdtime`, `scale_ticks`); on an ISA with no
-// branch the build stops here instead of timing nothing.
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
+
+// The counter is read per ISA (`rdtime`, `scale_ticks`): an ISA with no branch stops the build.
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("latbench: no counter for this ISA (riscv64, aarch64, x86_64)");
 
 use azos_libsys as sys;
 use sys::dev::{Ep, MotorCall, MotorClient, Regs, SensorCall, SensorClient};
 
-/// Iterations per batch. Large enough that the 100 ns tick granularity is
-/// noise against the total, small enough to finish promptly under TCG.
+/// Iterations per batch: enough that the 100 ns tick granularity is noise, few enough for TCG.
 const N: u64 = 2000;
 
-/// CLINT mtime frequency on QEMU virt (RISC-V; see `scale_ticks` for aarch64
-/// and x86_64).
+/// CLINT mtime frequency on QEMU virt (RISC-V); `scale_ticks` covers aarch64 and x86_64.
 // arch-only: riscv64's fixed rate; the other ISAs read theirs (`counter_hz`).
 #[cfg(target_arch = "riscv64")]
 const TIMER_HZ: u64 = 10_000_000;
 
 /// Counter ticks → nanoseconds, integer-only: `ticks * 1e9 / hz / iters`.
 ///
-/// **The frequency is per ISA, and on aarch64 it is read, not assumed.** The
-/// `TIMER_HZ` constant is RISC-V's `time` CSR on QEMU virt. aarch64's
-/// `cntvct_el0` runs at whatever `CNTFRQ_EL0` says — 1 GHz under QEMU
-/// `-cpu max` — and dividing it by RISC-V's 10 MHz made every aarch64 figure
-/// read 100x too high (a 41,300-"instruction" syscall floor).
-/// `CNTFRQ_EL0` is readable at EL0 whenever `cntvct_el0` is, which this
-/// binary already relies on. RISC-V keeps its original expression unchanged.
-/// x86_64 has no architectural TSC rate ring 3 can read: its ticks are the
-/// kernel clock's (see `rdtime`), at the rate the vDSO publishes.
+/// The frequency is per ISA: `TIMER_HZ` on RISC-V, `CNTFRQ_EL0` read at EL0 on aarch64 (1 GHz
+/// under QEMU `-cpu max`; RISC-V's 10 MHz made every aarch64 figure 100x too high). x86_64 has
+/// no architectural TSC rate ring 3 can read: its ticks are the kernel clock's (see `rdtime`),
+/// at the rate the vDSO publishes.
 #[inline(always)]
 fn scale_ticks(ticks: u64, iters: u64) -> u64 {
     #[cfg(target_arch = "riscv64")]
@@ -73,7 +58,7 @@ fn scale_ticks(ticks: u64, iters: u64) -> u64 {
     { (ticks as u128 * 1_000_000_000 / counter_hz().max(1) as u128 / iters.max(1) as u128) as u64 }
 }
 
-/// The rate of the counter `rdtime` reads, where it is read, not assumed.
+/// The rate of the counter `rdtime` reads.
 // arch-only: riscv64 scales by its fixed TIMER_HZ instead.
 #[cfg(target_arch = "aarch64")]
 fn counter_hz() -> u64 {
@@ -90,16 +75,13 @@ fn counter_hz() -> u64 {
 #[inline(always)]
 fn rdtime() -> u64 {
     let t: u64;
-    // aarch64 twin: `cntvct_el0`, the generic timer's virtual counter — see
-    // `crates/core/libsys/src/lib.rs`'s `read_time_csr` for the same pairing and
-    // the `CNTKCTL_EL1.EL0VCTEN` caveat it documents.
+    // aarch64 twin: `cntvct_el0`, the generic timer's virtual counter (see `read_time_csr` in libsys).
     #[cfg(target_arch = "riscv64")]
     unsafe { core::arch::asm!("rdtime {}", out(reg) t, options(nomem, nostack)) };
     #[cfg(target_arch = "aarch64")]
     unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) t, options(nomem, nostack)) };
-    // x86_64: the TSC turned into the kernel clock's ticks with the
-    // conversion the vDSO publishes, which libsys's `uptime` reads in ring 3
-    // (no trap while the vDSO says the counter is native).
+    // x86_64: the TSC converted to the kernel clock's ticks with the conversion the vDSO publishes,
+    // which libsys's `uptime` reads in ring 3 (no trap while the counter is native).
     #[cfg(target_arch = "x86_64")]
     { t = sys::uptime() as u64; }
     t
@@ -115,8 +97,7 @@ fn print_u(mut n: u64) {
 
 /// Report one batch as nanoseconds per operation.
 fn report(label: &[u8], ticks: u64) {
-    // ticks * 1e9 / TIMER_HZ / N, ordered to avoid overflow and keep
-    // integer precision (no FPU in this binary).
+    // Ordered to avoid overflow and keep integer precision (no FPU in this binary).
     let ns_per_op = scale_ticks(ticks, N);
     sys::print(b"[LATBENCH] ");
     sys::print(label);
@@ -133,9 +114,7 @@ fn report(label: &[u8], ticks: u64) {
 pub extern "C" fn _start() -> ! {
     sys::println(b"[LATBENCH] Starting - measuring ring-3 syscall latency");
 
-    // The two capabilities the hit lanes resolve. A missing one ends the run
-    // before `DONE`: a lane measuring a refusal it did not intend to measure
-    // is worse than no number.
+    // The two capabilities the hit lanes resolve; a missing one ends the run before `DONE`.
     let imu_ep = sys::dev::lookup(sys::dev::key::SENSOR, sys::SENSOR_TYPE_IMU as u32);
     let left_ep = sys::dev::lookup(sys::dev::key::MOTOR, 0);
     let (Some(imu_ep), Some(left_ep)) = (imu_ep, left_ep) else {
@@ -146,7 +125,7 @@ pub extern "C" fn _start() -> ! {
     let null_rd = SensorClient::new(Ep(0));
     let mut left = MotorClient::new(Regs(left_ep));
 
-    // Warm up: first-touch page faults and I-cache misses belong to nobody.
+    // Warm up: first-touch page faults and I-cache misses are nobody's cost.
     for _ in 0..64 { let _ = sys::domain::self_id(); }
 
     let t0 = rdtime();
@@ -171,17 +150,11 @@ pub extern "C" fn _start() -> ! {
     let miss_typed = rdtime() - t0;
     report(b"typed-miss sensor(0)       ", miss_typed);
 
-    // write() to stdout. Two sizes, because sys_write zeroes a fixed 4 KiB
-    // kernel stack buffer regardless of `count` — if that memset dominates,
-    // a 1-byte write costs about the same as a 64-byte one, and both cost
-    // far more than the syscall floor.
-    //
-    // Writing to fd 2 (stderr) on purpose: it takes the same UART path as
-    // stdout but keeps the benchmark's own report lines on fd 1 readable.
-    // Far fewer iterations than the other batches: every one of these
-    // actually reaches the console, and N=2000 x 64 bytes buried the report
-    // itself under 128 KB of filler. WN is scaled back and `report_n` divides
-    // by the right count.
+    // write() to stderr, which takes the same UART path as stdout but keeps the report lines on
+    // fd 1 readable. Two sizes, because sys_write zeroes a fixed 4 KiB kernel stack buffer
+    // whatever `count` is: if that dominates, 1 and 64 bytes cost about the same. Far fewer
+    // iterations than the other batches (every one reaches the console; N=2000 x 64 bytes buried
+    // the report under 128 KB), scaled back by `N / WN`.
     const WN: u64 = 100;
     let one = b"x";
     let t0 = rdtime();

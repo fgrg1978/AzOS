@@ -34,6 +34,8 @@ in `[package.metadata.azos]`, a C program in `azos.toml` (`[azos]` table):
                             # robot domain's, CONFIG.ELF is every domain's)
     start    = "<expr>"     # the Kconfig condition under which the topology
                             # STARTS the image at boot (absent: never)
+    console  = "NAME.ELF"   # an image this directory builds that can run at
+                            # boot as the console program
 
 `images = []` marks a directory that builds no AzOS program (a Linux module,
 a Linux baseline's init). A `topology = true` image defaults y and, outside a
@@ -54,7 +56,8 @@ Output, in a menu "Userspace programs":
   * one bool per image, `USERSPACE_<STEM>` ("include in the board volume");
     BusyBox is not generated: its one symbol is `BUSYBOX` in
     config/axes/Kconfig.personality, which the console choice below reads;
-  * `choice` CONSOLE_PROGRAM: native sh, BusyBox sh, or none;
+  * `choice` CONSOLE_PROGRAM: native sh, BusyBox sh, none, and the enabled
+    images whose metadata declares them as console programs;
   * the derived strings the kernel and the topology read: CONSOLE_PATH and
     CONSOLE_ARGS.
 
@@ -196,6 +199,16 @@ def busybox_present(root):
     return os.path.isfile(os.path.join(root, "third_party", "busybox.fragment"))
 
 
+def console_candidates(progs):
+    for cls, directory, images, meta, _ in progs:
+        image = meta.get("console")
+        if image is None:
+            continue
+        if image not in images or stem_of(image) in FIXED_CHOICES | {"TERMD", "BUSYBOX"}:
+            raise GenError(f"userspace/{cls}/{directory}: console must name a non-reserved image from this directory")
+        yield image, stem_of(image)
+
+
 def wrap(text, indent="      ", width=76):
     words = text.split()
     lines, cur = [], ""
@@ -216,6 +229,7 @@ def kstr(s):
 
 def render(root):
     progs = scan(root)
+    candidates = list(console_candidates(progs))
     bb = busybox_present(root)
     L = []
     a = L.append
@@ -302,8 +316,8 @@ def render(root):
         "it ended and its row does not restart it. With secure boot off, `init=/fat/NAME.ELF` "
         "on the kernel command line starts another image instead (its row must "
         "say start = true); with secure boot on it is ignored and the boot log says so. "
-        "Only programs meant to run on the console are offered: the native shell "
-        "and BusyBox sh. The default follows USERLAND: BusyBox sh with linux "
+        "To offer another program here, enable its image above. Its metadata must "
+        "declare it as a console program. The default follows USERLAND: BusyBox sh with linux "
         "(on x86_64 the ring-3 runtime gives it no console input, so the native "
         "shell stays), the native shell otherwise. Whenever the "
         "console program ends and is not restarted, or does not take the console in "
@@ -349,6 +363,11 @@ def render(root):
     a("")
     a("config CONSOLE_PROGRAM_NONE")
     a('    bool "None (the in-kernel shell has the console)"')
+    for image, stem in candidates:
+        a("")
+        a(f"config CONSOLE_PROGRAM_{stem}")
+        a(f'    bool "{image}"')
+        a(f"    depends on USERSPACE_{stem}")
     a("")
     a("endchoice")
     a("")
@@ -357,6 +376,8 @@ def render(root):
     a('    default "/fat/TERMD.ELF" if CONSOLE_PROGRAM_SH')
     if bb:
         a('    default "/fat/BUSYBOX.ELF" if CONSOLE_PROGRAM_BUSYBOX_SH')
+    for image, stem in candidates:
+        a(f'    default "/fat/{image}" if CONSOLE_PROGRAM_{stem}')
     a('    default ""')
     a("    help")
     a("      Derived from CONSOLE_PROGRAM: the console program's image, \"\" for none.")

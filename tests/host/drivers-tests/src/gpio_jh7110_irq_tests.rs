@@ -1,23 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `gpio_jh7110_irq.rs` (the JH7110 sys pin controller's GPIO interrupt
-//! registers) run on the host over a register-level model of the block.
-//!
-//! The model's offsets are its own copy of U-Boot v2025.07
-//! `pinctrl-jh7110-sys.c`; the behaviour is Linux
-//! `pinctrl-starfive-jh7110.c`'s reading of the block:
-//!
-//! - an edge on a pin configured for it (`IS`, `IBE`/`IEV`) latches the pin's
-//!   raw status whatever its mask;
-//! - `MIS` = raw status AND `IE`;
-//! - a 1 -> 0 -> 1 pulse of the pin's `IC` bit clears its raw status;
-//! - the block raises its line while `EN` = 1 and any `MIS` bit is set.
-//!
-//! Any other offset panics, so a driver that wanders into the pin
-//! multiplexer's arrays from this file fails loudly.
-//!
-//! Not known, and the board must confirm: that `IC` clears on that pulse
-//! (Linux does it; the TRM text was not available); the reset value of `IS`.
+//! JH7110 GPIO interrupt model. Offsets from U-Boot v2025.07 `pinctrl-jh7110-sys.c`. Behaviour from Linux `pinctrl-starfive-jh7110.c`: an edge latches raw status whatever the mask, `MIS` = raw AND `IE`, a 1 -> 0 -> 1 pulse of `IC` clears raw status, and the line is up while `EN` = 1 and any `MIS` bit is set.
+//! The board must still confirm that `IC` clears on that pulse (Linux does it; the TRM text was not available) and the reset value of `IS`.
 
 use super::gpio_jh7110_irq::*;
 use std::cell::RefCell;
@@ -63,7 +47,6 @@ impl Block {
         self.ris[w] & self.ie[w]
     }
 
-    /// The pad driven to `high` from outside.
     fn drive(&mut self, pin: u32, high: bool) {
         let (w, bit) = ((pin / 32) as usize, 1u32 << (pin % 32));
         let was = self.level[w] & bit != 0;
@@ -201,8 +184,6 @@ fn a_pin_the_block_does_not_have_is_refused_without_a_write() {
     assert_eq!(irq_word_and_bit(31), Some((0, 1 << 31)));
 }
 
-/// A counted pin (a fan's tachometer): each edge is acknowledged and the pin
-/// stays unmasked, so the next edge raises the line again with no rearm.
 #[test]
 fn a_counted_pin_is_acknowledged_and_stays_unmasked() {
     let (b, c) = part();

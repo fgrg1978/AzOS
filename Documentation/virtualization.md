@@ -40,7 +40,7 @@ security posture needs the same monitor and is refused with it.
 | `HV_MAX_VCPUS` | The vCPU pool, 1 to 64 over all guests (default 8, 4 on embedded); 32 bytes of RAM per vCPU, and on aarch64 about 3 KiB more of static RAM per vCPU (the world-switch block and the list-register queue). The built-in row of `VMMD.ELF` is granted an endpoint for each of the first 16. |
 | `HV_EXAMPLE_GUEST`, `HV_EXAMPLE_GUEST_MEM_MIB` | The built-in topology declares one `[guest.azos]` row (one vCPU, 1 to 32 MiB, default 24; `virtio-console`, `virtio-blk`, `virtio-net`; envelope `cautious`), and `VMMD.ELF`'s row budgets its frames. Default `n`; only the `qemu-hv-guest` and `qemu-aarch64-hv-guest` defconfigs set it. `make azos-guest` (`tools/dev/run_guest.sh`) builds that host with a volume carrying `/fat/VM/DISK.IMG` and a flat image `/fat/VM/GUEST.BIN`; the monitor loads ELF64 images, and the one it asks for at start-up is `/fat/VM/KERNEL.ELF` (below). |
 | `RV_H`, `X86_SVM`, `X86_VMX` | The CPU extension, each `n` / `probe` / `require` (see [config.md](config.md)). On aarch64 the boot trampoline keeps EL2 when it was entered there. |
-| `TOPOLOGY_MAX_GUESTS`, `TOPOLOGY_GUEST_DEVICES` | Guest rows and device entries per row the topology holds (`config/subsys/Kconfig.topology`). |
+| `TOPOLOGY_MAX_GUESTS`, `TOPOLOGY_GUEST_DEVICES` | Guest rows and device entries per row the topology holds (`crates/core/topology/Kconfig.topology`). |
 | `MAX_MEMOBJS` | A guest's RAM is memory-object frames, so the rows' `mem_mib` add up to at most half the table of memory objects (`config/limits/Kconfig.limits`). |
 
 A CPU that cannot host guests, or a role of `none`, is "no hypervisor, with the reason" on the
@@ -65,7 +65,13 @@ instructions per op; TCG shows no two-stage walk cost). The kernel feature `hyp-
 times the monitor's calls (a null call, a PSCI call, a kernel-table map and a table-word write,
 a static-key text patch, a `TTBR0_EL1` write, `CPU_ON` to online) before the image lock and
 after the last lock in one boot, so a split image's pair is one code path with and without the
-monitor; a hosted image's pair is the control. The ring-3 vsbench lanes (syscall floor, IPC, context
+monitor; a hosted image's pair is the control. The monitor counts the EL2 entries it serves
+(`probe` reports the count) and each split lane prints the entries it caused: `hyp_cost.py`
+judges a split image by the entries in the timed loop. A null call must cause exactly one,
+a map/unmap pair and a table-word write pair must cause at least two each, and a
+`TTBR0_EL1` write must cause at least one with TVM and zero with FGT. The table shows
+entries per op and labels the split timings as instrumented because they include the
+counter overhead. The ring-3 vsbench lanes (syscall floor, IPC, context
 switch, map, thread, fork) run on both, and on Linux under `kvm-arm.mode=nvhe` and `protected`
 when the arm64 image and the initramfs of `vsbench_aarch64.sh` are present.
 `tools/bench/hyp_cost.py` judges the logs and prints the table, naming the Linux pair of each lane

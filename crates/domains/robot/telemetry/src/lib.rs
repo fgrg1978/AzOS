@@ -3,45 +3,16 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! Telemetry protocol — binary robot↔server communication (Phase L).
-//!
-//! Defines packet types for bidirectional communication between the
-//! robot (RISC-V) and the ground station server (AzOSRobotBrain's
-//! `tools/ground_station.py`).
-//!
-//! # Protocol
-//!
-//! All packets have an 8-byte header:
-//! ```text
-//! [magic:4][length:2][type:1][seq:1]
-//! ```
-//! Followed by payload, then a 1-byte CRC-8.
-//!
-//! Robot → Server: magic = "TLMR"
-//! Server → Robot: magic = "CMDS"
-//!
-//! # Packet Types (Robot → Server)
-//!
-//! - `TELEM_ATTITUDE` (0x01): attitude + GPS + mode, 10 Hz
-//! - `TELEM_SENSORS`  (0x02): raw IMU + baro + distances, 5 Hz
-//! - `TELEM_STATUS`   (0x03): task health + config summary, 1 Hz
-//!
-//! # Packet Types (Server → Robot)
-//!
-//! - `CMD_ARM`        (0x10): arm/disarm motors
-//! - `CMD_MODE`       (0x11): set flight mode
-//! - `CMD_TARGET`     (0x12): attitude/throttle target
-//! - `CMD_WAYPOINT`   (0x13): mission waypoint upload
-//! - `CMD_CONFIG`     (0x14): update config key remotely
+//! Every packet starts with `[magic:4][payload length:2 LE][type:1][seq:1]`.
+//! A CRC-8 over the header and payload follows the payload. Robot packets use `TLMR` and server packets use `CMDS`.
+//! The telemetry task sends attitude at 10 Hz and sensor readings at 5 Hz.
+//! `TELEM_STATUS` and `CMD_CONFIG` are protocol IDs reserved for status reports and configuration updates.
 
-// ── Magic bytes ─────────────────────────────────────────────────────────────
-
-/// Robot → Server packet magic.
+/// Magic on packets the robot sends.
 pub const TELEM_MAGIC: [u8; 4] = *b"TLMR";
-/// Server → Robot packet magic.
+/// Magic on packets the server sends.
 pub const CMD_MAGIC: [u8; 4] = *b"CMDS";
 
-// ── Packet types ────────────────────────────────────────────────────────────
 
 pub const TELEM_ATTITUDE: u8 = 0x01;
 pub const TELEM_SENSORS:  u8 = 0x02;
@@ -53,14 +24,12 @@ pub const CMD_TARGET:   u8 = 0x12;
 pub const CMD_WAYPOINT: u8 = 0x13;
 pub const CMD_CONFIG:   u8 = 0x14;
 
-// ── Header ──────────────────────────────────────────────────────────────────
-
-/// Packet header size.
+/// Length of the fixed header, in bytes.
 pub const HEADER_SIZE: usize = 8;
-/// CRC size.
+/// Length of the trailing CRC, in bytes.
 pub const CRC_SIZE: usize = 1;
 
-/// Packet header.
+/// On-wire prefix of every packet.
 #[derive(Clone, Copy)]
 pub struct Header {
     pub magic: [u8; 4],
@@ -70,7 +39,7 @@ pub struct Header {
 }
 
 impl Header {
-    /// Serialize header to buffer.  Returns 8.
+    /// Writes the header and returns [`HEADER_SIZE`], or returns zero if `buf` is too short.
     pub fn serialize(&self, buf: &mut [u8]) -> usize {
         if buf.len() < HEADER_SIZE { return 0; }
         buf[0..4].copy_from_slice(&self.magic);
@@ -81,7 +50,7 @@ impl Header {
         HEADER_SIZE
     }
 
-    /// Parse header from buffer.
+    /// Reads a header from the front of `buf`.
     pub fn parse(buf: &[u8]) -> Option<Header> {
         if buf.len() < HEADER_SIZE { return None; }
         let mut magic = [0u8; 4];
@@ -95,9 +64,7 @@ impl Header {
     }
 }
 
-// ── CRC-8 ───────────────────────────────────────────────────────────────────
-
-/// CRC-8/MAXIM (polynomial 0x31, init 0x00).
+/// CRC-8 with polynomial 0x31, processed most significant bit first, with zero initial and final XOR values.
 pub fn crc8(data: &[u8]) -> u8 {
     let mut crc: u8 = 0;
     for &byte in data {
@@ -113,59 +80,36 @@ pub fn crc8(data: &[u8]) -> u8 {
     crc
 }
 
-// ── Telemetry serialization (Robot → Server) ────────────────────────────────
-
-/// Sequence counter for outgoing telemetry.
+/// Sequence counter for outgoing packets.
 static TELEM_SEQ: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
-/// The next packet's sequence number (wraps at 256). One `fetch_add`, so two
-/// senders never get the same number.
+/// Atomically allocates the next sequence byte, wrapping modulo 256.
 fn next_seq() -> u8 {
     TELEM_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
-/// Write a little-endian i32 to buffer.
+/// Stores a little-endian `i32` at `offset`.
 fn put_i32(buf: &mut [u8], offset: usize, val: i32) {
     let bytes = val.to_le_bytes();
     buf[offset..offset + 4].copy_from_slice(&bytes);
 }
 
-/// Write a little-endian u16 to buffer.
-#[allow(dead_code)]
-fn put_u16(buf: &mut [u8], offset: usize, val: u16) {
-    let bytes = val.to_le_bytes();
-    buf[offset..offset + 2].copy_from_slice(&bytes);
-}
-
-/// Read a little-endian i32 from buffer.
+/// Loads a little-endian `i32` from `offset`.
 fn get_i32(buf: &[u8], offset: usize) -> i32 {
     let mut bytes = [0u8; 4];
     bytes.copy_from_slice(&buf[offset..offset + 4]);
     i32::from_le_bytes(bytes)
 }
 
-/// Read a little-endian u16 from buffer.
+/// Loads a little-endian `u16` from `offset`.
 fn get_u16(buf: &[u8], offset: usize) -> u16 {
     let mut bytes = [0u8; 2];
     bytes.copy_from_slice(&buf[offset..offset + 2]);
     u16::from_le_bytes(bytes)
 }
 
-/// Serialize TELEM_ATTITUDE packet.
-///
-/// Payload (28 bytes):
-/// - roll_cdeg: i32
-/// - pitch_cdeg: i32
-/// - yaw_cdeg: i32
-/// - alt_cm: i32
-/// - lat_deg7: i32
-/// - lon_deg7: i32
-/// - flight_mode: u8
-/// - armed: u8
-/// - sats: u8
-/// - fix: u8
-///
-/// Total: header(8) + payload(28) + crc(1) = 37 bytes.
+/// Writes roll, pitch and yaw in centidegrees, altitude in cm, and latitude and longitude in 10⁻⁷ degrees
+/// as little-endian `i32` values, followed by one byte each for mode, armed, satellites and fix.
 pub fn serialize_attitude(
     buf: &mut [u8],
     att: &azos_ahrs::Attitude,
@@ -197,20 +141,13 @@ pub fn serialize_attitude(
     buf[p + 26] = gps.sats;
     buf[p + 27] = gps.fix;
 
-    // CRC over header + payload.
     buf[HEADER_SIZE + PAYLOAD_LEN] = crc8(&buf[..HEADER_SIZE + PAYLOAD_LEN]);
 
     total
 }
 
-/// Serialize TELEM_SENSORS packet.
-///
-/// Payload (28 bytes):
-/// - accel_mg: [i32; 3] = 12 bytes
-/// - gyro_mdps: [i32; 3] = 12 bytes
-/// - pressure_pa: u32 = 4 bytes (stored as i32 for uniformity)
-///
-/// Total: 8 + 28 + 1 = 37 bytes.
+/// Writes three accelerometer readings in mg, three gyro readings in millidegrees per second,
+/// and pressure in Pa, each as a little-endian `i32`.
 pub fn serialize_sensors(
     buf: &mut [u8],
     imu: &azos_imu::ImuData,
@@ -242,23 +179,21 @@ pub fn serialize_sensors(
     total
 }
 
-// ── Command parsing (Server → Robot) ────────────────────────────────────────
-
-/// Parsed command from server.
+/// A command parsed from a server packet.
 #[derive(Clone, Copy)]
 pub enum ServerCmd {
-    /// Arm (true) or disarm (false) motors.
+    /// Arms the motors when true, and disarms them when false.
     Arm(bool),
-    /// Set flight mode (mode byte).
+    /// Flight mode to apply, as one byte.
     Mode(u8),
-    /// Set attitude/throttle target.
+    /// Attitude and throttle target.
     Target {
         roll_cdeg: i32,
         pitch_cdeg: i32,
         yaw_rate_mdps: i32,
         throttle: u16,
     },
-    /// Waypoint upload.
+    /// One mission waypoint to upload.
     Waypoint {
         lat_deg7: i32,
         lon_deg7: i32,
@@ -267,13 +202,10 @@ pub enum ServerCmd {
     },
 }
 
-/// Parse a command packet from the server.
-///
-/// Returns `None` if packet is malformed or CRC fails.
+/// Returns `None` when the packet is malformed or the CRC fails.
 pub fn parse_command(buf: &[u8]) -> Option<ServerCmd> {
     let hdr = Header::parse(buf)?;
 
-    // Verify magic.
     if hdr.magic != CMD_MAGIC { return None; }
 
     let payload_start = HEADER_SIZE;
@@ -281,7 +213,6 @@ pub fn parse_command(buf: &[u8]) -> Option<ServerCmd> {
     let total = payload_end + CRC_SIZE;
     if buf.len() < total { return None; }
 
-    // Verify CRC.
     let expected_crc = crc8(&buf[..payload_end]);
     if buf[payload_end] != expected_crc { return None; }
 
@@ -318,48 +249,46 @@ pub fn parse_command(buf: &[u8]) -> Option<ServerCmd> {
     }
 }
 
-// ── Telemetry state ─────────────────────────────────────────────────────────
-
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 static TELEM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TELEM_PORT: AtomicU32 = AtomicU32::new(5000);
 static TELEM_PACKETS_SENT: AtomicU32 = AtomicU32::new(0);
 
-/// Start telemetry transmission.
+/// Starts sending telemetry on UDP port `port`.
 pub fn telem_start(port: u16) {
     TELEM_PORT.store(port as u32, Ordering::Relaxed);
     TELEM_ACTIVE.store(true, Ordering::Release);
     azos_records::kprintln!("[TELEM] Started on UDP port {}", port);
 }
 
-/// Stop telemetry transmission.
+/// Stops sending telemetry.
 pub fn telem_stop() {
     TELEM_ACTIVE.store(false, Ordering::Release);
     azos_records::kprintln!("[TELEM] Stopped");
 }
 
-/// Check if telemetry is active.
+/// Returns whether telemetry is sending.
 pub fn telem_is_active() -> bool {
     TELEM_ACTIVE.load(Ordering::Acquire)
 }
 
-/// Get configured telemetry port.
+/// Returns the UDP port stored by `telem_start`.
 pub fn telem_port() -> u16 {
     TELEM_PORT.load(Ordering::Relaxed) as u16
 }
 
-/// Increment and return packets sent counter.
+/// Increments the packets-sent counter and returns its previous value.
 pub fn telem_inc_sent() -> u32 {
     TELEM_PACKETS_SENT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Get total packets sent.
+/// Returns how many packets have been sent.
 pub fn telem_packets_sent() -> u32 {
     TELEM_PACKETS_SENT.load(Ordering::Relaxed)
 }
 
-/// Print telemetry status.
+/// Prints whether telemetry is active, its port, and how many packets were sent.
 pub fn telem_info() {
     let active = TELEM_ACTIVE.load(Ordering::Acquire);
     let port = TELEM_PORT.load(Ordering::Relaxed);

@@ -33,11 +33,14 @@ tree also builds desktop and server configurations.
 - **Scheduling classes.** Dispatch classes run in a fixed order: stop,
   deadline (EDF with CBS reservations), real-time band (fixed priority), fair
   (EEVDF) and idle. A deadline reservation is admitted against the CPUs the
-  machine has, and a set that does not fit is refused. An interrupt line can
+  machine has, and a set that does not fit is refused. The analysis counts one
+  lock hold as blocking and no contention on a global kernel lock, so an
+  admitted reservation is not yet a proof of its deadline
+  (`Documentation/scheduler.md`). An interrupt line can
   be bound to a handler that runs on its own reservation (Kconfig
   `IRQ_THREADED`; riscv64 and aarch64, since x86_64's IOAPIC loses an edge
   that arrives while the line is masked). Source: `crates/core/sched-core/src/sc.rs`,
-  `config/kernel/Kconfig.sched`.
+  `crates/core/sched/Kconfig.sched`.
 - **A small native ABI.** 30 system calls, one of which is
   `SYS_INVOKE(handle, op, words)` for operations on an object a task holds a
   handle to. Devices and services are interfaces declared as Rust traits in an
@@ -72,7 +75,8 @@ tree also builds desktop and server configurations.
   handed to a successor without losing queued callers. Source:
   `crates/core/actuation/src/logger.rs`, `crates/fs/src/crash_log.rs`,
   `crates/core/recovery`.
-- **Robot control split.** The enforcer runs in the kernel: it caps every
+- **Robot control split.** In a robot configuration (`USE_ROBOT`, picked by the
+  robot preset) the enforcer runs in the kernel: it caps every
   motor command and latches the e-stop (UART bridge frames, RC link loss and
   kill switch, geofence breach); a verdict that goes stale is a stop. The behaviour engine and
   the companion link run in ring 3 (`COMPCLI.ELF`); the engine asks the ring-3
@@ -190,13 +194,11 @@ crate keeps its own in
 
 ## Isolation
 
-A ring-3 program holds only the capabilities its signed topology row grants. It
-runs under a system-call filter bound to its image digest and inherits nothing
-else from its creator. The native ABI has no uid, root or setuid, so a
-compromised program has no privileged identity to escalate to.
-[`Documentation/security.md`, Isolation model](Documentation/security.md#isolation-model)
-states what this boundary covers, how it compares with a Linux system, and its
-current limits.
+On MMU builds, each ring-3 Domain has a private address space and a capability
+table. The kernel binds the syscall profile to the program's image digest.
+A compromised program can still use the authority it holds. The
+[isolation model](Documentation/security.md#isolation-model)
+explains where containment depends on the kernel, granted resources and hardware.
 
 ## License, contributing and security
 

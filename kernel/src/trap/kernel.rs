@@ -12,8 +12,9 @@ use super::foreign::ForeignRegs;
 pub(crate) trait ForeignRegs {}
 #[cfg(not(feature = "personality-foreign"))]
 impl<T> ForeignRegs for T {}
-use super::frame::{Cow, Demand, Disposition, EntryKind, FaultServices, Frame, IrqServices, SyscallServices};
-use super::irq::Resched;
+use azos_arch_api::Frame;
+use azos_syscall_api::services::{Cow, Demand, Disposition, EntryKind, FaultServices, IrqServices, KernelFault, SyscallServices};
+use azos_syscall::trap::irq::Resched;
 
 pub(crate) trait ArchFrame: Frame + ForeignRegs + Sized {
     type Ipc<'a>: azos_syscall::fastpath::IpcRegs
@@ -47,6 +48,8 @@ pub(crate) trait ArchFrame: Frame + ForeignRegs + Sized {
     fn arch_exception(&mut self) -> Disposition {
         Disposition::Default
     }
+    fn print(&self, what: &str);
+    fn print_kernel_fault(&self, f: &KernelFault);
 }
 
 /// Unspent until the boot CPU enters the scheduler.
@@ -381,6 +384,14 @@ impl<F: ArchFrame> FaultServices<F> for Kernel {
         azos_records::kwarn!("{}", args);
     }
 
+    fn print(frame: &F, what: &str) {
+        frame.print(what);
+    }
+
+    fn print_kernel_fault(frame: &F, f: &KernelFault) {
+        frame.print_kernel_fault(f);
+    }
+
     fn error(args: fmt::Arguments<'_>) {
         azos_records::kerr!("{}", args);
     }
@@ -513,6 +524,7 @@ impl<F: ArchFrame> IrqServices<F> for Kernel {
 
     fn vdso_tick(ticks: u64, uptime_ms: Option<u64>, now: u64) {
         if let Some(ms) = uptime_ms {
+            crate::boot::entropy_pool::update_tick(ms);
             azos_mm::vdso::vdso_update(ticks, ms);
             // The running task's own vDSO page, if it mapped one.
             azos_syscall::vdso_notify::vdso_task_tick(now);

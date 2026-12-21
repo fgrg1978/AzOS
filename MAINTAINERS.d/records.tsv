@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# records: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+crates/core/{records,decision,trace,inspect,ktest,chaos}/**	records
+kernel/src/boot/{inspect,inspect_metrics,inspect_views,klog_region,chaos,ext_ktests,asym_ktests}.rs	records
+kernel/src/ktest.rs	records
+kernel/src/tasks/decision_console.rs	records
+userspace/services/{decisd,why,tracectl,audref}/**	records
+userspace/lib/{decisions,inspect,audit}/**	records
+tests/host/{decisions,trace,inspect}-tests/**	records
+tools/forensic/decision_replay/**	records
+tests/host/decision-replay-tests/**	records
+Documentation/observability.md	records
+tools/image/azos_records.py	records
+tools/gate/ktest_registry.py	records
+kernel/src/canary_rt.rs	records
+tools/gate/rows/records.{sh,tsv,d/**}	records
+tools/gate/ci/area/records.sh	records
+tools/lint/areas/records/**	records

@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# usb-net: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+crates/drivers/usb-net/**	usb-net
+tests/host/usb-cdc-tests/**	usb-net
+tools/gate/rows/usb-net.{sh,tsv,d/**}	usb-net
+tools/lint/areas/usb-net/**	usb-net

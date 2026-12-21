@@ -1,45 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! WKdm page compression (Wilson, Kaplan, Smaragdakis: "The Case for
-//! Compressed Caching in Virtual Memory Systems", USENIX 1999).
-//!
-//! WKdm exploits what memory pages actually hold: zero words, repeated
-//! words, and words that differ from a recent one only in the low bits
-//! (pointers into one region, small integers beside large ones). Each
-//! 32-bit word is looked up in a 16-entry direct-mapped dictionary indexed
-//! by a hash of its upper 22 bits and coded as one of four classes:
-//!
-//! | tag | class   | payload                                        |
-//! |-----|---------|------------------------------------------------|
-//! | 0   | zero    | none                                           |
-//! | 1   | partial | 4-bit dictionary index + the low 10 bits       |
-//! | 2   | miss    | the full 32-bit word (dictionary slot replaced) |
-//! | 3   | exact   | 4-bit dictionary index                         |
-//!
-//! A partial hit also replaces the slot. The encoder and decoder run the
-//! same dictionary, so nothing but the tags and payloads is stored. The
-//! algorithm is size-independent: 4 KiB, 16 KiB and 64 KiB pages differ only
-//! in word count. The slot hash is ours (the paper fixes the structure, not
-//! the hash), so this stream is not bit-compatible with other WKdm
-//! implementations.
-//!
-//! ## Stream layout (little-endian words)
-//!
-//! ```text
-//! [0] word count n     [1] index section (word offset)
-//! [2] low-bits section [3] end (total words)
-//! tags:   n/16 words, 2 bits per word, 16 per word
-//! misses: full words, in page order
-//! index:  4-bit dictionary indices, 8 per word (partial + exact, page order)
-//! low:    10-bit low parts, 3 per word (partial, page order)
-//! ```
-//!
-//! An all-zero page compresses to zero bytes (`compress` returns `Ok(0)`,
-//! `decompress` of an empty stream zero-fills): the fast path costs one
-//! pass of OR over the page and no output. No allocation: the encoder keeps
-//! a 64-byte dictionary and writes straight into the caller's buffer in two
-//! passes (tags and misses, then indices and low bits, whose section sizes
-//! are only known after the first), so a page never needs a staging copy.
+//! WKdm (Wilson, Kaplan, Smaragdakis, USENIX 1999). The paper fixes the structure, not the 16-slot hash, so this stream
+//! is not bit-compatible with other WKdm.
+//! A nonempty stream starts with four little-endian u32s giving the page word count and the word offsets of
+//! the index section, low-bit section and stream end. Packed 2-bit tags and full miss words follow the header.
+//! The index section packs eight 4-bit indices per word for partial and exact hits. The low-bit section packs
+//! three 10-bit values per word for partial hits. Both sections are filled in a second pass, least significant bits first.
 
 const HEADER_WORDS: usize = 4;
 const TAG_ZERO: u32 = 0;
@@ -52,8 +18,7 @@ const LOW_MASK: u32 = 0x3ff;
 pub enum Error {
     /// Page length is not 4096, 16384 or 65536.
     BadPageSize,
-    /// The page does not compress to fewer bytes than the page itself, or
-    /// than the output buffer holds. Store it raw.
+    /// Does not shrink enough to fit in `out` below the page size. Store the page raw.
     Incompressible,
     /// The stream is not a well-formed WKdm stream for this page size.
     Malformed,
@@ -87,9 +52,8 @@ fn is_zero_page(page: &[u8]) -> bool {
     acc == 0
 }
 
-/// Compress `page` into `out`; returns the stream length. `Ok(0)` means the
-/// page is all zeros. The result is always shorter than `page.len()` and
-/// fits `out`, else `Err(Incompressible)`.
+/// Stream length in `out`. `Ok(0)` is an all-zero page; a result that does not shrink into `out` is
+/// [`Error::Incompressible`].
 pub fn compress(page: &[u8], out: &mut [u8]) -> Result<usize, Error> {
     if !is_page_size(page.len()) {
         return Err(Error::BadPageSize);
@@ -105,7 +69,6 @@ pub fn compress(page: &[u8], out: &mut [u8]) -> Result<usize, Error> {
         return Err(Error::Incompressible);
     }
 
-    // Pass 1: classify every word; tags and miss words go straight out.
     let mut dict = [0u32; 16];
     let (mut n_miss, mut n_idx, mut n_low) = (0usize, 0usize, 0usize);
     let mut tag_acc = 0u32;
@@ -148,8 +111,7 @@ pub fn compress(page: &[u8], out: &mut [u8]) -> Result<usize, Error> {
         return Err(Error::Incompressible);
     }
 
-    // Pass 2: indices and low bits. The slot of a partial/exact word is its
-    // own hash, so the dictionary contents are not needed again.
+    // Slot is a hash of the word, so this pass does not read the dictionary.
     let (mut ip, mut lp) = (0usize, 0usize);
     let (mut idx_acc, mut low_acc) = (0u32, 0u32);
     for i in 0..n {
@@ -186,10 +148,8 @@ pub fn compress(page: &[u8], out: &mut [u8]) -> Result<usize, Error> {
     Ok(end * 4)
 }
 
-/// Decompress `src` (from [`compress`]) into `page`, whose length selects
-/// the page size. An empty `src` is the zero page. Every offset is checked
-/// against the stream, so a corrupted stream yields `Err(Malformed)`, never
-/// an out-of-bounds access.
+/// `page`'s length is the page size. Empty `src` is a zero page. A bad offset is [`Error::Malformed`], not an
+/// out-of-bounds read.
 pub fn decompress(src: &[u8], page: &mut [u8]) -> Result<(), Error> {
     if !is_page_size(page.len()) {
         return Err(Error::BadPageSize);

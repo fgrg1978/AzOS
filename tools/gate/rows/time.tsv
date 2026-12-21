@@ -1,0 +1,5 @@
+# Gate rows: key, tier, deps (tools/gate/gate_rows.py --write keeps listed rows, and
+# adds the sources a row demonstrably reads: gate_rows.py required_deps).
+# tier n1: `make check1` may run the row when the diff touches one of its deps.
+# tier n2: only the full gate (`make ci`) runs it. deps: space-separated globs.
+time: deadline rounds up canary	n1	crates/core/sched/** crates/core/percpu/** crates/core/sync/** kernel/src/tasks/** kernel/src/rt_smoke.rs crates/core/abi/** crates/core/time/src/source.rs crates/core/time/src/timer_arm.rs tests/host/time-tests/** crates/core/sched-core/** crates/core/time/src/nohz.rs crates/core/wcet/src/bound.rs

@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Dials the MCP peer and fronts the endpoints this row can call and lend.
-//! The warrant root is this image's DICE key. Without a board seed it refuses to run.
+//! Each bridge start derives its warrant root from the service's node key and a fresh nonce.
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 extern crate alloc;
 
@@ -17,14 +21,15 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use azos_abi::cap::CapPerms;
-use azos_abi::invoke::ENDPOINT_DERIVE;
 use azos_decisions::{DecisionsIdl, DECISIONS_ID};
 use azos_idl::MsgDesc;
 use azos_inspect_lib::{u64_in, Inspector, Source};
 use azos_libsys as sys;
+use azos_rpc::endpoint::{call, Endpoints, Sys};
+use azos_rpc::stream::{self, ipv4, socket::Peer};
 use azos_rpc::wire::cav;
 use azos_ualloc::UserAlloc;
-use bridge::{Bridge, Config, Host, Invoked, Link, Warrant};
+use bridge::{Bridge, Config, Host, Invoked, Warrant};
 use catalog::Iface;
 
 static CATALOG: [Iface; 1] =
@@ -36,34 +41,15 @@ static ALLOC: UserAlloc = UserAlloc::new();
 /// The principal id the operator's warrant is issued to: the console.
 const OPERATOR: u32 = 1;
 /// The call right a warrant carries: `WRITE` only.
-const CALL: u64 = CapPerms::WRITE.bits() as u64;
-/// Longest wait between redials, ms.
-const REDIAL_MAX_MS: u64 = 5_000;
-/// Idle wait of the loop, ms.
-const IDLE_MS: u64 = 1;
+const CALL: u8 = CapPerms::WRITE.bits();
 
 fn put(line: &str) {
     let _ = sys::console_write(sys::STDOUT, line.as_bytes());
 }
 
 struct Kernel {
-    /// Pool index -> handle, looked up once.
-    handles: Vec<(u32, u32)>,
+    endpoints: Endpoints<Sys>,
     decisions: u32,
-}
-
-impl Kernel {
-    fn handle(&mut self, index: u32) -> Option<u32> {
-        if let Some(&(_, h)) = self.handles.iter().find(|(i, _)| *i == index) {
-            return Some(h);
-        }
-        let h = sys::cap_lookup(sys::ty::ENDPOINT.raw(), index);
-        if h <= 0 {
-            return None;
-        }
-        self.handles.push((index, h as u32));
-        Some(h as u32)
-    }
 }
 
 impl Host for Kernel {
@@ -76,56 +62,16 @@ impl Host for Kernel {
     }
 
     fn invoke(&mut self, endpoint: u32, req: &mut MsgDesc, w: &Warrant) -> Invoked {
-        let refused = |rc: i64, expiry_ns| Invoked { result: Err(rc), expiry_ns };
-        let Some(ep) = self.handle(endpoint) else { return refused(-1, 0) };
         // Call right only, badged with the principal's Domain id, lapsing with the client's warrant.
         // `QUOTA` 1: the copy answers one call and the handle is closed after it.
         // No op mask: an endpoint call names no op, and a copy that carries one refuses every call. The bridge tested the mask already.
         // The kernel decides whether the row may derive it. The call decides whether the server is reached. Both leave their decision records.
-        let expiry_ns = sys::vdso_now_ns() + w.life_ns;
-        let mut d = MsgDesc { version: azos_idl::MSG_VERSION, n_words: 4, ..MsgDesc::default() };
-        d.words[0] = CALL | 1 << 8 | (w.badge as u64) << 32;
-        d.words[1] = expiry_ns;
-        d.words[2] = cav::QUOTA as u64;
-        d.words[3] = 1;
-        let h = sys::invoke_desc(ep, ENDPOINT_DERIVE, &mut d);
-        if h <= 0 {
-            return refused(h as i64, 0);
-        }
-        req.deadline = sys::vdso_now_ns() + w.deadline_ns;
-        let rc = call_word(h as u32, req);
-        let _ = sys::close_typed(h as u32);
-        Invoked { result: if rc == 0 { Ok(()) } else { Err(rc as i64) }, expiry_ns }
+        let derive = |ep| sys::endpoint_derive(ep, CALL, w.badge, w.expiry_ns, &[(cav::QUOTA, 1)]);
+        self.endpoints.call_derived(endpoint, req, w, derive)
     }
 
     fn decisions(&mut self, req: &mut MsgDesc) -> Result<(), i64> {
-        match call_word(self.decisions, req) {
-            0 => Ok(()),
-            rc => Err(rc as i64),
-        }
-    }
-}
-
-struct Tcp(u32);
-
-impl Link for Tcp {
-    fn send(&mut self, bytes: &[u8]) -> bool {
-        let (mut at, mut waited) = (0, 0);
-        while at < bytes.len() {
-            let n = sys::send_typed(self.0, &bytes[at..]);
-            if n > 0 {
-                at += n as usize;
-                waited = 0;
-            } else {
-                // A full window answers 0. A segment that did not leave answers -1. A dead connection stays so, and the wait gives up.
-                waited += 1;
-                if waited > 200 {
-                    return false;
-                }
-                sys::sleep(1);
-            }
-        }
-        true
+        call(self.decisions, req)
     }
 }
 
@@ -156,30 +102,13 @@ fn read_view() -> catalog::View {
 }
 
 
-fn ipv4(s: &str) -> Option<[u8; 4]> {
-    let mut out = [0u8; 4];
-    let mut it = s.split('.');
-    for o in out.iter_mut() {
-        *o = it.next()?.parse().ok()?;
-    }
-    it.next().is_none().then_some(out)
-}
-
-fn dial(ip: [u8; 4], port: u16) -> Option<u32> {
-    let cap = sys::socket_typed(sys::SocketKind::TCP4, None);
-    if cap < 0 {
-        return None;
-    }
-    if sys::connect_typed(cap as u32, &sys::SockAddr::v4(ip, port), sys::NO_DEADLINE) < 0 {
-        let _ = sys::close_typed(cap as u32);
-        return None;
-    }
-    Some(cap as u32)
-}
-
 #[sys::main(panic_exit = 70)]
 fn main() -> ! {
     put("[mcpd] AzOS MCP bridge\n");
+    let remote = Peer::from_topology(azos_limits::MCP_PEER_NODE as u32).unwrap_or_else(|why| {
+        put(&format!("[mcpd] {why}, refusing to run\n"));
+        sys::exit(2);
+    });
     let view = read_view();
     if view.skipped != 0 {
         put(&format!("[mcpd] {} endpoint(s) skipped (no op table here)\n", view.skipped));
@@ -198,33 +127,34 @@ fn main() -> ! {
         sys::exit(2);
     };
     let port = azos_limits::MCP_PORT as u16;
-    // This boot's epoch.
-    let mut rnd = [0u8; 4];
+    // The wire epoch uses the first four bytes of the boot nonce.
+    let mut rnd = [0u8; 32];
     let seeded = sys::dev::lookup(sys::dev::key::ENTROPY, 0).is_some_and(|ep| sys::dev::entropy_read(ep, &mut rnd).is_ok());
     if !seeded {
         put("[mcpd] no entropy endpoint in the row: no boot epoch, refusing to run\n");
         sys::exit(2);
     }
-    // The root of the warrants: this image's DICE key.
+    let epoch = u32::from_le_bytes(*rnd.first_chunk().unwrap());
     let Some(key_ep) = sys::dev::lookup(sys::dev::key::LINK_KEY, 0) else {
         put("[mcpd] no linkkey endpoint in the row: no root for the warrants, refusing to run\n");
         sys::exit(2);
     };
-    let key = azos_rpc::keys::NodeKey::acquire(|| {
+    let node = azos_rpc::keys::NodeDh::acquire(|peer: &[u8; 32]| {
         use sys::dev::LinkKeyCall;
-        sys::dev::value(sys::dev::LinkKeyClient::new(sys::dev::Ep(key_ep)).node_key())
+        azos_rpc::keys::dh_words(peer, |w| sys::dev::value(sys::dev::LinkKeyClient::new(sys::dev::Ep(key_ep)).node_dh(w)))
     });
-    let Ok(key) = key else {
+    let Ok(node) = node else {
         put("[mcpd] the kernel issues no node key (no board seed, or this image was not measured): refusing to run\n");
         sys::exit(2);
     };
-    let mut root = key.secret();
-    drop(key);
+    let root = warrant::boot_root(&node, &rnd);
+    azos_crypto::ct::secure_zero(&mut rnd);
+    let Some(mut root) = root else { sys::exit(2) };
     let keys = warrant::Keys::new(root);
     azos_crypto::ct::secure_zero(&mut root);
     let Some(keys) = keys else { sys::exit(2) };
     let cfg = Config {
-        epoch: u32::from_le_bytes(rnd),
+        epoch,
         call_rate: azos_limits::MCP_CALL_RATE as u32,
         warrant_max_ns: azos_limits::MCP_WARRANT_MAX_MS as u64 * 1_000_000,
         proposal_ttl_ns: azos_limits::MCP_PROPOSAL_TTL_MS as u64 * 1_000_000,
@@ -238,45 +168,15 @@ fn main() -> ! {
         Some(hex) => put(&format!("[mcpd] operator warrant (principal {OPERATOR}, until {until} ns): {hex}\n")),
         None => put("[mcpd] no operator warrant is printed: grants are unavailable\n"),
     }
-    let mut kernel = Kernel { handles: Vec::new(), decisions: decisions as u32 };
+    let mut kernel = Kernel { endpoints: Endpoints::default(), decisions: decisions as u32 };
     let mut bridge = Bridge::new(cfg, keys, view.exports);
-    let mut wait = 250;
-    let mut buf = [0u8; 1024];
-    loop {
-        let Some(sock) = dial(peer, port) else {
-            sys::sleep(wait);
-            wait = (wait * 2).min(REDIAL_MAX_MS);
-            continue;
-        };
-        wait = 250;
-        let mut link = Tcp(sock);
+    remote.serve(peer, port, stream::MCP, |link| {
         bridge.reset();
-        loop {
-            let n = sys::recv_typed(sock, &mut buf);
-            if n > 0 {
-                if !bridge.on_bytes(&mut kernel, &mut link, &buf[..n as usize]) {
-                    break;
-                }
-            } else if n < 0 {
-                break;
-            } else {
-                sys::sleep(IDLE_MS);
-            }
-        }
+        link.pump(sys::sleep, |link, bytes| bytes.is_empty() || bridge.on_bytes(&mut kernel, link, bytes));
         let s = bridge.stats;
         put(&format!(
             "[mcpd] link lost: {} calls ({} served, {} refused, {} failed, {} busy), {} proposed, {} confirmed, {} committed\n",
             s.calls, s.served, s.refused, s.failed, s.busy, s.proposed, s.confirmed, s.committed
         ));
-        let _ = sys::close_typed(sock);
-        sys::sleep(wait);
-    }
-}
-
-/// Descriptor-form call on the endpoint word `ep`: 0, or the failed call's negative errno (`CapKind` for a word that is no endpoint).
-fn call_word(ep: u32, msg: &mut MsgDesc) -> isize {
-    match sys::CapRef::from_raw(ep) {
-        Some(ep) => sys::ipc::call_msg(ep, msg).map_or_else(|e| -(e.code() as isize), |()| 0),
-        None => -(sys::Status::CapKind as isize),
-    }
+    })
 }

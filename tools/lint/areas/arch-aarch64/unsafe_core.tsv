@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Unsafe core (tools/lint/unsafe_location.py): the only modules that may carry
+# unsafe code, each behind a safe API. MAINTAINERS.tsv glob syntax; every
+# matched file with unsafe must be owned by AREA.
+# glob	area	reason
+arch/aarch64/src/**	arch-aarch64	ISA layer: asm, system registers, MMU, interrupt controller MMIO
+kernel/src/entry/aarch64/**	arch-aarch64	trap, boot and secondary-CPU entry

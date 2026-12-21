@@ -1,55 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The companion link, client side (Noise since owner
-//! decision D9).
-//!
-//! Every connection runs the Noise handshake and transport of
-//! `crates/core/crypto/src/secure_channel.rs`:
-//!
-//!   * this client is the TCP client and the Noise INITIATOR: it speaks
-//!     first. `Noise_IK` toward the companion's static key pinned in the signed
-//!     topology (`[peer.companion]`, read through the `linkkey` endpoint),
-//!     `Noise_XX` with keys derived from the link key otherwise;
-//!   * the ephemeral X25519 key is fresh bytes from the kernel entropy pool
-//!     (the kernel-hosted `entropy` endpoint), drawn per connection; with no
-//!     seeded pool the client does not run the link at all (`entropy_init` in
-//!     `main.rs`);
-//!   * session keys come from the handshake, so a frame from an earlier
-//!     session fails the AEAD of the next one, and inside a session the
-//!     transport's message counter refuses a replay: there is no second
-//!     replay floor and no second MAC;
-//!   * a message is one companion-protocol frame, in both directions;
-//!   * rekey: the module's per-generation limits, plus a wall-clock trigger
-//!     (`REKEY_INTERVAL_SECS`, or shorter from CONFIG.INI — see
-//!     `rekey_interval_from_config` in `main.rs`); a rekey from the companion is
-//!     followed on receive.
-//!
-//! There is no plaintext or MAC-only fallback and no runtime switch: a file on
-//! the USB-exported FAT volume must not be an attacker-writable downgrade.
+//! Noise initiator: `Noise_IK` toward the companion static key the signed topology pins.
+//! The ephemeral key is drawn per connection from the kernel entropy pool. With no pool the link does not run.
+//! Handshake keys and the transport counter block a replay. There is no second MAC and no plaintext fallback or runtime switch: a file on the USB-exported FAT volume must not be an attacker-writable downgrade.
+//! Rekey follows the module's generation limits and `rekey_interval_ns`. One message is one companion-protocol frame.
 
+use azos_crypto::noise::StaticDh;
 use azos_crypto::secure_channel as sc;
+use azos_crypto::x25519::BASEPOINT;
 use azos_libsys as sys;
 
-/// Largest message this client accepts from the companion.
-/// Commands are a few dozen bytes; a larger frame is a violation here,
-/// refused before any of it is read.
+/// Largest message accepted from the companion. Anything bigger is refused before it is read.
 const RX_MSG_MAX: usize = 2048;
 /// The receive side's body limit: a message and its tag.
 const RX_BODY_MAX: usize = sc::max_body_for(RX_MSG_MAX);
-/// Bytes the receive side carries between `recv` calls: one whole frame plus a
-/// read's worth of the next.
+/// One whole frame plus one read of the next, held between `recv` calls.
 const RX_CARRY_MAX: usize = sc::FRAME_HEAD + RX_BODY_MAX + 512;
-/// Largest message this client seals: a camera frame (`camera::MSG_MAX`),
-/// which is larger than any other.
+/// Largest sealed message: a camera frame (`camera::MSG_MAX`).
 const TX_WIRE_MAX: usize = sc::sealed_len_max(crate::camera::MSG_MAX);
 
-/// Polls of 10 ms the handshake waits for each peer message: 5 s, the
-/// kernel's own handshake deadline.
+/// 10 ms polls for each handshake message: 5 s, the kernel's handshake deadline.
 const HS_POLLS: u32 = 500;
 const HS_POLL_MS: u64 = 10;
 
-/// Session ids seen by this process; a repeated one is refused, as the
-/// kernel's `COMPANION_SESSION_ID_CACHE` does.
+/// Session ids this process has seen. A repeat is refused.
 const SESSION_IDS: usize = 8;
 
 /// Why a session ended; printed by the caller.
@@ -64,7 +38,6 @@ struct Session {
     carry: [u8; RX_CARRY_MAX],
     carry_len: usize,
     wire: [u8; TX_WIRE_MAX],
-    /// The queued message and how much of it the socket still owes.
     tx: crate::camera::Tx,
     /// Next wall-clock rekey, in `vdso_now_ns` nanoseconds (0: no clock).
     rekey_at_ns: u64,
@@ -95,6 +68,38 @@ fn session() -> &'static mut Session {
     unsafe { &mut *core::ptr::addr_of_mut!(SESSION) }
 }
 
+/// The robot's static key as the kernel holds it (`LinkKey::link_dh` behind `ep`): the handshake gets Diffie-Hellman results and the public key, never the key.
+pub struct LinkDh {
+    ep: u32,
+    public: [u8; 32],
+}
+
+impl LinkDh {
+    /// `None` if the kernel will not answer, or answers a zero key.
+    pub fn acquire(ep: u32) -> Option<Self> {
+        let mut public = [0u8; 32];
+        if sys::dev::link_dh(ep, &BASEPOINT, &mut public).is_err() || public.iter().all(|&b| b == 0) {
+            return None;
+        }
+        Some(LinkDh { ep, public })
+    }
+}
+
+impl StaticDh for LinkDh {
+    fn public(&self) -> [u8; 32] {
+        self.public
+    }
+
+    fn dh(&self, peer: &[u8; 32]) -> Option<[u8; 32]> {
+        let mut shared = [0u8; 32];
+        if sys::dev::link_dh(self.ep, peer, &mut shared).is_err() || shared.iter().all(|&b| b == 0) {
+            wipe(&mut shared);
+            return None;
+        }
+        Some(shared)
+    }
+}
+
 /// Wipe `buf` in a way the optimiser may not drop.
 pub(crate) fn wipe(buf: &mut [u8]) {
     for b in buf.iter_mut() {
@@ -104,7 +109,6 @@ pub(crate) fn wipe(buf: &mut [u8]) {
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
-/// Receive exactly `buf.len()` bytes within `HS_POLLS` polls.
 fn recv_exact(sock: u32, buf: &mut [u8]) -> bool {
     let mut got = 0usize;
     let mut polls = 0u32;
@@ -126,7 +130,6 @@ fn recv_exact(sock: u32, buf: &mut [u8]) -> bool {
     true
 }
 
-/// Send all of `buf`, waiting out a full socket for at most `HS_POLLS` polls.
 fn send_all(sock: u32, buf: &[u8]) -> bool {
     let mut off = 0usize;
     let mut polls = 0u32;
@@ -160,16 +163,9 @@ fn say_num(prefix: &[u8], v: i64) {
     sys::print(line.bytes());
 }
 
-/// Run the initiator handshake on a freshly connected socket. On `true` the
-/// session is established and [`seal_frame`]/[`feed`] may be used.
-///
-/// `entropy_cap` is the entropy endpoint's handle; `kernel_sk` and `companion_xx_pk` the
-/// two statics the kernel derived from the link key (it never reaches this task);
-/// `pinned` the companion's static key from the signed topology (`None`:
-/// `Noise_XX`). Every failure returns `false` and the caller closes the
-/// socket: there is no REJECT frame, the connection just ends.
-pub fn handshake(sock: u32, entropy_cap: u32, kernel_sk: &[u8; 32], companion_xx_pk: &[u8; 32],
-                 pinned: Option<&[u8; 32]>, rekey_interval_ns: u64) -> bool {
+/// `true` means [`seal_frame`] and [`feed`] may run.
+/// Any failure is `false`: the caller closes the socket. There is no REJECT frame.
+pub fn handshake(sock: u32, entropy_cap: u32, dh: LinkDh, pin: &[u8; 32], rekey_interval_ns: u64) -> bool {
     let s = session();
     s.link = None; // Drop wipes the previous session's keys.
     s.carry_len = 0;
@@ -179,7 +175,7 @@ pub fn handshake(sock: u32, entropy_cap: u32, kernel_sk: &[u8; 32], companion_xx
         say_num(b"[companion_client] link: entropy read refused outcome=", outcome as i64);
         return false;
     }
-    let ini = sc::Initiator::with_statics(kernel_sk, pinned, Some(companion_xx_pk));
+    let ini = sc::Initiator::with_dh(dh, pin);
     let mut ini = match ini {
         Ok(i) => i,
         Err(_) => {
@@ -213,7 +209,6 @@ pub fn handshake(sock: u32, entropy_cap: u32, kernel_sk: &[u8; 32], companion_xx
             ok = true;
             break;
         }
-        // The companion's frame: the length prefix, then the body.
         let total = if recv_exact(sock, &mut inb[..sc::FRAME_HEAD]) {
             sc::frame_len(&inb[..sc::FRAME_HEAD], sc::HANDSHAKE_MSG_MAX).ok()
         } else {
@@ -233,7 +228,6 @@ pub fn handshake(sock: u32, entropy_cap: u32, kernel_sk: &[u8; 32], companion_xx
     if !ok {
         return false;
     }
-    let pattern = ini.pattern_byte();
     let Ok(link) = ini.finish() else { return false };
     let sid = link.session_id();
     // SAFETY: single-threaded; see `session()`.
@@ -247,9 +241,7 @@ pub fn handshake(sock: u32, entropy_cap: u32, kernel_sk: &[u8; 32], companion_xx
     s.rekey_at_ns = if now == 0 { 0 } else { now.saturating_add(rekey_interval_ns) };
 
     let mut line = crate::Line::new();
-    line.push(b"[companion_client] link: Noise_");
-    line.push(&[pattern]);
-    line.push(b" session established sid=");
+    line.push(b"[companion_client] link: Noise_IK session established sid=");
     for b in &sid[..4] {
         let hex = b"0123456789abcdef";
         line.push(&[hex[(b >> 4) as usize], hex[(b & 0xF) as usize]]);
@@ -259,10 +251,7 @@ pub fn handshake(sock: u32, entropy_cap: u32, kernel_sk: &[u8; 32], companion_xx
     true
 }
 
-/// Seal `frame` as one message into the transmit buffer: its length. `None`
-/// when the session cannot seal it, or the buffer still holds a message the
-/// socket has not taken (sealing again would overwrite it, and a sealed
-/// message cannot be dropped: the peer takes the next record counter only).
+/// `None` if the session cannot seal, or a message is still owed. A sealed message cannot be dropped: the peer takes the next record counter only.
 fn seal(frame: &[u8]) -> Option<usize> {
     let s = session();
     let Session { link, wire, rekey_at_ns, rekey_interval_ns, tx, .. } = s;
@@ -271,8 +260,7 @@ fn seal(frame: &[u8]) -> Option<usize> {
     }
     let l = link.as_mut()?;
 
-    // Wall-clock rekey: the module has no clock; this is the caller's half, as
-    // `COMPANION_LINK_REKEY_SECS` is on the kernel's link.
+    // The channel module has no clock. This is the wall-clock half of rekey.
     if *rekey_at_ns != 0 {
         let now = sys::vdso_now_ns();
         if now >= *rekey_at_ns {
@@ -289,8 +277,7 @@ fn seal(frame: &[u8]) -> Option<usize> {
     Some(w)
 }
 
-/// Seal `frame` as one message and send it, waiting out a full socket for a
-/// while. `false` ends the session.
+/// `false` ends the session.
 pub fn seal_frame(sock: u32, frame: &[u8]) -> bool {
     match seal(frame) {
         Some(w) => send_all(sock, &session().wire[..w]),
@@ -298,9 +285,7 @@ pub fn seal_frame(sock: u32, frame: &[u8]) -> bool {
     }
 }
 
-/// Seal `frame` and queue it for [`pump`]. A frame offered while another is
-/// still owed is dropped and counted, never waited for: `Ok(false)`. `Err`
-/// ends the session.
+/// `Ok(false)` if another message is still owed: dropped, not waited on. `Err` ends the session.
 pub fn queue_frame(frame: &[u8], now_ms: u64) -> Result<bool, ()> {
     if session().tx.pending() {
         session().tx.dropped();
@@ -311,17 +296,14 @@ pub fn queue_frame(frame: &[u8], now_ms: u64) -> Result<bool, ()> {
     Ok(true)
 }
 
-/// Does a queued message still owe the socket bytes?
 pub fn tx_pending() -> bool {
     session().tx.pending()
 }
 
-/// Frames dropped since the session began because the link was busy.
 pub fn tx_dropped() -> u32 {
     session().tx.dropped
 }
 
-/// Where a queued message stands after [`pump`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Pump {
     /// Nothing is queued, or it all went out.
@@ -332,7 +314,6 @@ pub enum Pump {
     Failed,
 }
 
-/// Offer the queued message to the socket, as much as it takes now.
 pub fn pump(sock: u32, now_ms: u64) -> Pump {
     let s = session();
     while s.tx.pending() {
@@ -351,9 +332,7 @@ pub fn pump(sock: u32, now_ms: u64) -> Pump {
     if s.tx.stalled(now_ms) { Pump::Failed } else { Pump::Pending }
 }
 
-/// Feed received wire bytes: open every whole frame in place and hand each
-/// message (one companion-protocol frame) to `on_frame`. `Err` is a terminal
-/// transport event: the caller ends the session ([`end`]) and closes.
+/// Each whole message is passed to `on_frame`. `Err` ends the session.
 pub fn feed(input: &[u8], mut on_frame: impl FnMut(&[u8])) -> Result<(), LinkEnd> {
     let s = session();
     let Session { link, carry, carry_len, .. } = s;
@@ -390,7 +369,7 @@ pub fn feed(input: &[u8], mut on_frame: impl FnMut(&[u8])) -> Result<(), LinkEnd
     result
 }
 
-/// Forget the session: keys wiped by `Link`'s `Drop`, buffers reset.
+/// `Link`'s `Drop` wipes the keys. The buffers are reset.
 pub fn end() {
     let s = session();
     s.link = None;
@@ -398,7 +377,6 @@ pub fn end() {
     s.tx = crate::camera::Tx::new();
 }
 
-/// Name a transport error for the console.
 pub fn end_name(e: LinkEnd) -> &'static [u8] {
     match e {
         LinkEnd::Closed => b"closed",

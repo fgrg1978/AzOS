@@ -148,15 +148,12 @@ pub trait Power {
     #[on_failure(degrade)]
     #[budget_us = 1_000]
     fn cpu_online(&mut self, cpu: u32, on: u32) -> Out<u32>;
-    /// Make every mounted filesystem durable: the page cache, the block cache
-    /// and the journal written back, then each volume's disk flushed. What the
-    /// power service asks before `shutdown` and `reboot`;
-    /// the kernel's orderly path syncs again after it, for the
-    /// callers that have no service. `OK` with the number of volumes synced;
-    /// `FAULT` with the number that failed, or whose flush had not finished
-    /// in Kconfig `POWER_OFF_STEP_TIMEOUT_MS`. Needs `WRITE`. Waits for the
-    /// disks: no deadline, only the request's CPU budget is bounded, as
-    /// `suspend`.
+    /// Write back page and block caches and journals, then flush each mounted
+    /// volume's disk. The power service calls this before shutdown or reboot.
+    /// The kernel syncs again on orderly shutdown or reboot for callers without
+    /// the service. `OK` counts synced volumes. `FAULT` counts failed flushes
+    /// and those still pending at `POWER_OFF_STEP_TIMEOUT_MS`. Needs `WRITE`.
+    /// Disk waits have no deadline. Only the request's CPU budget is bounded.
     #[idempotent]
     #[on_failure(degrade)]
     #[budget_us = 1_000]
@@ -171,10 +168,6 @@ pub trait Power {
     #[budget_us = 50]
     fn wake_all(&mut self) -> Out<()>;
 }
-
-// ---------------------------------------------------------------------------
-// Device runtime power management
-// ---------------------------------------------------------------------------
 
 /// The interface id of [`DevicePower`] (ASCII "DPWR").
 pub const DEVICE_POWER_ID: u32 = 0x4450_5752;

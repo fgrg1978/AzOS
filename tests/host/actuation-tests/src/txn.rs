@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! I-13 (`crates/domains/robot/safety-core/src/txn_rule.rs`, pulled in by `#[path]`):
-//! only a whitelisted kernel-mode fault of the task that armed the checkpoint
-//! is rolled back into its restart, and only while the budget lasts.
+//! Only a whitelisted kernel-mode fault of the armed task rolls back, and only while the budget lasts.
 
 #[path = "../../../../crates/domains/robot/safety-core/src/txn_rule.rs"]
 mod txn_rule;
@@ -20,9 +18,6 @@ fn the_armed_task_s_recoverable_fault_rolls_back() {
 
 #[test]
 fn another_task_on_the_same_cpu_is_never_restarted_as_the_control_task() {
-    // A kernel task, or a user task the control task was preempted for (the
-    // checkpoint used to be per CPU: their frame was sent to the control
-    // task's entry, on its stack).
     assert!(!may_roll_back(Fault { current_tid: CONTROL + 1, ..ARMED }));
     assert!(!may_roll_back(Fault { armed_tid: 0, current_tid: 0, ..ARMED }), "nothing armed");
 }

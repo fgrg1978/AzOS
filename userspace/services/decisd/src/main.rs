@@ -1,65 +1,38 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `DECISD.ELF`: the AzOS decision server.
-//!
-//! A ring-3 program whose topology row is its whole authority: `READ` on
-//! `endpoint.decisions` (it serves it). It answers the `Decisions` object
-//! (`userspace/lib/decisions`) to whoever holds a call capability on that
-//! endpoint (`WHY.ELF`, and any row the topology gives `WRITE`), from the
-//! decisions the kernel keeps and publishes as binary records in its
-//! introspection tree's admin region (`decisions/records/<n>`: the ring when
-//! `DECISION_RECORDS_DEV` is on, the journal of durable decisions with
-//! `DECISION_REFUSALS_DURABLE`; with both, the durable ones keep half the
-//! records). A record's subject may be a task, hence the
-//! admin region, and the task view its row holds to be granted it.
-//!
-//! With Kconfig `DECISD_SEAL_MARK` the row also maps the sealed security
-//! log's ring alone (`MemObj klog.sec`, read-only: none of the kernel's other
-//! records), and `sealed` reads it with loads: the decision's event and the
-//! seal that covers it (`azos_decisions::mark`), through the auditor
-//! contract's reader (`userspace/lib/audit`).
-//!
-//! Request-driven, like `termd`: a calls-only server on `azos_srv` (it sleeps
-//! in the accept), which reads the records again for each call, dispatches and
-//! replies. The records, their filter and the reply words are the library's;
-//! A call whose badge carries `azos_abi::cap::DECISIONS_EXPORT_BADGE` (a
-//! gateway's export-only right) is answered from `decisions/export/<n>` alone:
-//! the records of the Domains whose rows say `export_decisions = true`.
-//! `bin.rs` is the decoder and is tested on the host
-//! (`tests/host/decisions-tests`).
+//! `DECISD.ELF` serves `Decisions` on `endpoint.decisions` from admin-region records. A record's subject may be a task, so the row has to grant that view.
+//! Badge `DECISIONS_EXPORT_BADGE` (a gateway's export-only right) is answered from `decisions/export` alone: Domains whose rows say `export_decisions = true`. `DECISD_SEAL_MARK` maps `klog.sec` read-only (none of the kernel's other records), and `sealed` reads the event and the seal that covers it.
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 mod bin;
 
-use azos_decisions::{DecisionsIdl, MsgDesc, Service};
+use azos_decisions::{MsgDesc, Service};
 use azos_inspect_lib::{Inspector, Source, Value};
 use azos_libsys as sys;
 use azos_srv::sys::Calls;
 use azos_srv::{Handler, Server};
 use bin::BinSource;
 
-/// The records read at once: the table's worth.
 const FILE_MAX: usize = bin::MAX * azos_decisions::PROVENANCE_SIZE;
 
 static SERVICE: sys::Lock<Service<BinSource<azos_audit::Reader>>> = sys::Lock::new(Service(BinSource::new()));
 
-/// The admin region's records back to back into `buf`, in slot order (the
-/// decoder sorts them by id; an empty slot is skipped); the bytes written (0 when the tree is not there: the kernel was built without
-/// decision records, or the row holds no admin region).
-fn read_records(tree: &mut Inspector<'static>, buf: &mut [u8], path: &str) -> usize {
-    const SIZE: usize = azos_decisions::PROVENANCE_SIZE;
+/// `path`'s entries packed into `buf`, the first `size` bytes of each (a later minor's entry is longer), in slot order; an empty slot is skipped and the decoder sorts by id. Bytes written, or 0 when the tree is absent: no decision records, or no admin region.
+fn read_entries(tree: &mut Inspector<'static>, path: &str, size: usize, buf: &mut [u8]) -> usize {
     tree.with(Source::Admin, |r| {
         let mut at = 0;
         let Some(dir) = r.lookup(path)? else { return Ok(0) };
         r.children(dir, &mut |_, v| {
-            // A later minor's record is longer: its first SIZE bytes are
-            // the ones this server reads.
             if let Value::Bytes(b) = v {
-                if b.as_bytes().len() >= SIZE && at + SIZE <= buf.len() {
-                    buf[at..at + SIZE].copy_from_slice(&b.as_bytes()[..SIZE]);
-                    at += SIZE;
+                if b.as_bytes().len() >= size && at + size <= buf.len() {
+                    buf[at..at + size].copy_from_slice(&b.as_bytes()[..size]);
+                    at += size;
                 }
             }
         })?;
@@ -68,29 +41,7 @@ fn read_records(tree: &mut Inspector<'static>, buf: &mut [u8], path: &str) -> us
     .unwrap_or(0)
 }
 
-/// The admin region's receipts back to back into `buf` (`decisions/owned`,
-/// Kconfig `DECISION_OWN_IDS`); the bytes written, 0 when there are none.
-fn read_owned(tree: &mut Inspector<'static>, buf: &mut [u8]) -> usize {
-    const SIZE: usize = azos_decisions::OWNED_SIZE;
-    tree.with(Source::Admin, |r| {
-        let mut at = 0;
-        let Some(dir) = r.lookup("decisions/owned")? else { return Ok(0) };
-        r.children(dir, &mut |_, v| {
-            if let Value::Bytes(b) = v {
-                if b.as_bytes().len() >= SIZE && at + SIZE <= buf.len() {
-                    buf[at..at + SIZE].copy_from_slice(&b.as_bytes()[..SIZE]);
-                    at += SIZE;
-                }
-            }
-        })?;
-        Ok(at)
-    })
-    .unwrap_or(0)
-}
-
-/// The server: the records are read again for every call (the kernel writes
-/// a record into the region where it is recorded, so a call sees every
-/// decision made before it, with no wait).
+/// Records are read again for every call. The kernel writes each one where it is recorded, so a call sees every decision made before it, with no wait.
 struct Decisions<'a> {
     svc: &'a mut Service<BinSource<azos_audit::Reader>>,
     tree: Option<Inspector<'static>>,
@@ -99,15 +50,8 @@ struct Decisions<'a> {
 
 impl Handler<Calls> for Decisions<'_> {
     fn call(&mut self, _k: &mut Calls, _handle: u64, req: &MsgDesc, rep: &mut MsgDesc) {
-        let export = bin::export_only(req);
-        let path = if export { "decisions/export" } else { "decisions/records" };
-        let n = self.tree.as_mut().map_or(0, |t| read_records(t, self.file, path));
-        self.svc.0.load(&self.file[..n]);
-        self.svc.0.set_export_only(export);
-        let mut owned = [0u8; bin::MAX * azos_decisions::OWNED_SIZE];
-        let n = self.tree.as_mut().map_or(0, |t| read_owned(t, &mut owned));
-        self.svc.0.load_owned(&owned[..n]);
-        let _ = DecisionsIdl::dispatch(self.svc, req, rep);
+        let tree = &mut self.tree;
+        bin::serve(self.svc, req, rep, self.file, |path, size, buf| tree.as_mut().map_or(0, |t| read_entries(t, path, size, buf)));
     }
 }
 

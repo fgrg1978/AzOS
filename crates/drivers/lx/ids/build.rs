@@ -10,12 +10,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-#[allow(dead_code)]
 #[path = "../../../core/hwbus-match/src/pattern.rs"]
 mod pattern;
 #[path = "../../hwbus/id_files.rs"]
 mod id_files;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the generator uses only the native ID reader and selector emitter")]
 #[path = "../../hwbus/native_ids.rs"]
 mod native_ids;
 use pattern::{first_overlap, Pattern};

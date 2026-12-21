@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Files a lint of this area reads that its gate_tier.sh block does not name: path, TAB, lint.
+tools/build/gen_defconfigs.py	console judge lint
+tools/build/gen_defconfigs.py	defconfig menu, prompt
+tools/build/gen_defconfigs.py	make help targets
+tools/image/gen_board_manifest.py	gate selections
+tools/image/gen_board_manifest.py	kconfig_to_cargo golden
+tools/image/gen_board_manifest.py	limits presence lint
+tools/image/gen_board_manifest.py	neverallow presets
+tools/image/gen_board_manifest.py	presets
+tools/lint/check_presets.py	neverallow presets

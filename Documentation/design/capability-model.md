@@ -156,8 +156,8 @@ The refusals are kept apart on purpose, because they mean different things: `Sta
 `WrongKind` is a real handle of another family (the confusion shape);
 `MissingPerms` is the right object with insufficient rights (the escalation
 shape); `Revoked` is a handle that was real and whose warrant ended. They map to
-`ECAPSTALE` (stale or revoked), `ECAPKIND` and `ECAPPERMS`; a full receiving
-table is `EMFILE`; a contained write is `EAGAIN`. The four that are denials
+`CapStale` (stale or revoked), `CapKind` and `CapPerms`; a full receiving
+table is `TableFull`; a contained write is `Again`. The four that are denials
 are written to the flight recorder with the kind and a reason code; containment
 is not recorded as a denial, because it would bury the real ones during a
 containment episode.
@@ -236,7 +236,7 @@ objects and io_rings are limited to half their pool per task
 (`MAX_PORTS_PER_TASK`, `MAX_MEMOBJS_PER_DOMAIN`, `MAX_IO_RINGS_PER_TASK`); file
 descriptors and sockets likewise (`FDS_PER_TASK`, `MAX_SOCKETS_PER_TASK`);
 endpoints have `IPC_ENDPOINTS_PER_TASK`. If the cap table is full the object
-just created is released again and the call returns `-EMFILE`, so a refused
+just created is released again and the call returns `TableFull`, so a refused
 grant never leaves an object nothing names.
 
 **A capability keeps naming what it was minted for.** Because a resource number
@@ -274,8 +274,7 @@ Every slot records the slot it was derived from. Together the slots form a
   ask for it, and it travels by MOVE, is spent on use and cannot be copied.
 - A **weak** warrant, and everything derived from it, resolves as `READ` and
   `MAP` only, and has neither `DUP` nor `TRANSFER` to give. A shadow task's
-  whole table can be marked weak so every slot granted into it is (Kconfig
-  `CAP_WEAK`, default `y`; with it `n` a shadow row is seeded with nothing).
+  whole table can be marked weak so every slot granted into it is.
 - **Deleting a capability is not revoking it** (seL4's
   rule). A close or an exit frees the task's own slots; copies made from them
   stay alive in their holders' tables and keep their mappings, hung under the
@@ -323,7 +322,7 @@ releasing an object the caller holds (destroying a port or an io_ring,
 unregistering a driver), which still needs `WRITE`. Wheels have a rule of their
 own in the motor layer, which binds the kernel's control loop as well as ring 3:
 while an emergency stop is latched or containment is armed, brake and coast are
-written as asked and a forward or backward command is refused (`-EAGAIN` to
+written as asked and a forward or backward command is refused (`Again` to
 ring 3).
 
 Source: `crates/core/caps/src/cap.rs` (`degrade_level`, `degraded_active`,

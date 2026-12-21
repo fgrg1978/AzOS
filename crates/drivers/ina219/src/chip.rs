@@ -1,17 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! INA219 current/voltage monitor: the chip logic, for either placement.
+//! INA219 current and voltage monitor: the chip logic, for either placement.
 //!
-//! No syscalls and no statics: the bus is the kit's I2C device trait and the
-//! time is an argument. The ring-3 host (`userspace/drivers/ina_drv`) implements [`Bus`]
-//! over the `i2c` endpoint; the in-kernel host (`crates/drivers/sensor/src/ina219/`)
-//! over `azos_drv_bus::i2c` directly.
-//! `tests/host/drivers-tests` drives it with a fake bus. Each host owns the
-//! one instance.
+//! No syscalls and no statics. The bus is the kit's I2C device and the time
+//! is an argument, so each host owns its one instance.
 //!
-//! I2C address 0x40 (A0 = A1 = GND). Registers: config (0x00), shunt voltage
-//! (0x01), bus voltage (0x02), power (0x03), current (0x04), calibration
-//! (0x05). All 16-bit big-endian.
+//! Address 0x40 (A0 = A1 = GND). Registers, all 16-bit big-endian: config
+//! (0x00), shunt voltage (0x01), bus voltage (0x02), power (0x03), current
+//! (0x04), calibration (0x05).
 
 pub use crate::board::{INA219_ADDR, INA219_BUS, INA219_POLL_HZ, POWER_DATA_SIZE};
 
@@ -21,47 +17,42 @@ const REG_BUS_VOLTAGE: u8 = 0x02;
 const REG_CURRENT: u8 = 0x04;
 const REG_CALIBRATION: u8 = 0x05;
 
-/// 32 V range, +-320 mV shunt, 12-bit, continuous.
+/// Set the 32 V range, +-320 mV shunt, 12-bit resolution, and continuous conversion.
 const CONFIG_DEFAULT: u16 = 0x399F;
 /// Cal = 0.04096 / (current_lsb x R_shunt); 100 mOhm shunt, 0.1 mA LSB.
 const CALIBRATION: u16 = 4096;
 
-/// Voltage drop between two samples counted as a sag (mV).
+/// A voltage drop greater than this many millivolts counts as a sag.
 pub const VOLTAGE_SAG_THRESHOLD_MV: u16 = 500;
-/// Battery nominal capacity (mAh), 2S3P.
+/// Nominal battery capacity in milliamp-hours, for a 2S3P pack.
 pub const BATTERY_NOMINAL_MAH: u32 = 3600;
 
-/// Microseconds in an hour: mA x us to mAh.
+/// Microseconds in an hour, so milliamp-microseconds divide into milliamp-hours.
 const US_PER_HOUR: u64 = 3_600_000_000;
 
-/// Failsafe levels, percentage of capacity.
+/// Warning level, as a percentage of nominal capacity.
 pub const FAILSAFE_WARNING_PCT: u8 = 25;
-/// Return-to-launch level (%).
+/// Return-to-launch level, as a percentage of nominal capacity.
 pub const FAILSAFE_RTL_PCT: u8 = 15;
-/// Land level (%).
+/// Land level, as a percentage of nominal capacity.
 pub const FAILSAFE_LAND_PCT: u8 = 10;
-/// Kill level (%).
+/// Kill level, as a percentage of nominal capacity.
 pub const FAILSAFE_KILL_PCT: u8 = 5;
 
 
-/// The two transfers the chip needs: the kit's I2C device, which each
-/// placement implements (the kernel's bus, the ring-3 `i2c` endpoint, the
-/// `.az` module's kit imports).
+/// The kit's I2C device, which does the write and the read this chip needs.
 pub use azos_drvkit::I2cDev as Bus;
 
-/// One monitor's state. `Copy`: the in-kernel host publishes it whole, as
-/// a snapshot its readers copy (no lock held across a device access).
+/// One monitor's state. It is `Copy` so a host can publish a snapshot and not hold a lock across a device access.
 #[derive(Clone, Copy)]
 pub struct Ina219 {
     initialized: bool,
     voltage_mv: u16,
     current_ma: u16,
-    /// Charge since the first sample, in mA x us: each published sample's
-    /// current times the time since the previous published sample. Divided
-    /// into mAh at read time, because dividing per sample truncates to 0.
+    /// Milliamp-microseconds since the first sample: current times the gap
+    /// since the previous published sample. Dividing each sample would truncate to zero.
     charge_ma_us: u64,
-    /// The clock reading (us) of the last published sample; `None` before
-    /// the first, which therefore adds no charge.
+    /// Clock of the last published sample, in microseconds. `None` before the first, which adds no charge.
     last_sample_us: Option<u64>,
     prev_voltage_mv: u16,
     sag: bool,
@@ -72,7 +63,7 @@ pub struct Ina219 {
 }
 
 impl Ina219 {
-    /// Unconfigured.
+    /// The chip has not been configured.
     pub const fn new() -> Self {
         Ina219 {
             initialized: false,
@@ -87,9 +78,8 @@ impl Ina219 {
         }
     }
 
-    /// Write calibration and configuration. Marks the chip ready only when
-    /// both writes were accepted, so a chip that is not there stays
-    /// unconfigured and [`Ina219::read_power`] keeps reporting no data.
+    /// Write calibration and configuration. Ready only when both writes were
+    /// accepted, so a chip that is not there stays unconfigured and [`Ina219::read_power`] reports no data.
     pub fn init<B: Bus>(&mut self, bus: &mut B) -> bool {
         let c = CALIBRATION.to_be_bytes();
         let f = CONFIG_DEFAULT.to_be_bytes();
@@ -99,23 +89,19 @@ impl Ina219 {
         ok
     }
 
-    /// Configured?
+    /// Whether both the calibration and the configuration writes were accepted.
     pub fn is_initialized(&self) -> bool {
         self.initialized
     }
 
-    /// Read voltage and current at `now_us` (the driver's monotonic clock),
-    /// update the charge and sag detection.
-    ///
-    /// The charge grows by this sample's current times `now_us` minus the
-    /// previous published sample's time: the measured interval, whatever the
-    /// loop's cadence was (a late wake-up, a park cut short, failed reads in
-    /// between). A clock that went backwards adds nothing.
-    ///
-    /// Both registers or neither: a failed transfer publishes nothing, does
-    /// not advance `sample_count` or the sample time, and counts one failure.
-    /// So the next published sample covers the whole gap. Sequential reads,
-    /// so a dead bus costs one failed transfer per poll, not two.
+    /// Read bus voltage and current at `now_us` (the monotonic clock), then update charge and sag.
+    /// Charge grows by this sample's current times the gap since the previous
+    /// published sample (a late wake-up, a park cut short, or failed reads).
+    /// A clock that went backwards adds nothing. Both registers or neither: a
+    /// failed transfer publishes nothing, does not advance `sample_count` or
+    /// the sample time, and counts one failure, so the next sample covers the
+    /// whole gap. Voltage is read first, so a dead bus costs one failed
+    /// transfer per poll, not two.
     pub fn poll<B: Bus>(&mut self, bus: &mut B, now_us: u64) {
         if !self.initialized {
             return;
@@ -149,31 +135,31 @@ impl Ina219 {
         Some(u16::from_be_bytes(buf))
     }
 
-    /// Samples published.
+    /// How many samples have been published.
     pub fn sample_count(&self) -> u32 {
         self.sample_count
     }
-    /// Failed register transfers.
+    /// How many register transfers failed.
     pub fn read_failures(&self) -> u32 {
         self.read_failures
     }
-    /// Last published bus voltage (mV).
+    /// Last published bus voltage, in millivolts.
     pub fn voltage_mv(&self) -> u16 {
         self.voltage_mv
     }
-    /// Last published current (mA).
+    /// Last published current, in milliamps.
     pub fn current_ma(&self) -> u16 {
         self.current_ma
     }
-    /// Charge since the first sample, in mA x us.
+    /// Charge since the first sample, in milliamp-microseconds.
     pub fn charge_ma_us(&self) -> u64 {
         self.charge_ma_us
     }
-    /// mAh consumed since the first sample.
+    /// Milliamp-hours consumed since the first sample.
     pub fn mah_used(&self) -> u32 {
         (self.charge_ma_us / US_PER_HOUR).min(u32::MAX as u64) as u32
     }
-    /// Remaining capacity (%).
+    /// Remaining capacity, as a percentage of nominal.
     pub fn capacity_pct(&self) -> u8 {
         let used = self.mah_used();
         if used >= BATTERY_NOMINAL_MAH {
@@ -181,11 +167,11 @@ impl Ina219 {
         }
         (((BATTERY_NOMINAL_MAH - used) * 100) / BATTERY_NOMINAL_MAH) as u8
     }
-    /// Last sample was a sag.
+    /// Whether the last published sample was a sag.
     pub fn sag_detected(&self) -> bool {
         self.sag
     }
-    /// 0 = OK, 1 = warning, 2 = RTL, 3 = land, 4 = kill.
+    /// Returns 0 when ok, 1 at warning, 2 at return-to-launch, 3 at land, and 4 at kill.
     pub fn failsafe_level(&self) -> u8 {
         let pct = self.capacity_pct();
         if pct <= FAILSAFE_KILL_PCT { 4 }
@@ -195,14 +181,10 @@ impl Ina219 {
         else { 0 }
     }
 
-    /// The `SENSOR_TYPE_POWER` record, or 0 bytes.
-    ///
-    /// Refuses while unconfigured: with nothing polled, `mah_used` is 0, so
-    /// `capacity_pct` is 100 and `failsafe_level` is 0 -- a full, healthy
-    /// battery reported for a chip nobody configured. Zero bytes is the
-    /// sensor dispatch's "no data".
+    /// Write the last sampled `SENSOR_TYPE_POWER` record. Return zero if the
+    /// chip is unconfigured, the first sample is pending, or the buffer is too short.
     pub fn read_power(&self, buf: &mut [u8]) -> usize {
-        if buf.len() < POWER_DATA_SIZE || !self.initialized {
+        if buf.len() < POWER_DATA_SIZE || !self.initialized || self.last_sample_us.is_none() {
             return 0;
         }
         buf[0..2].copy_from_slice(&self.voltage_mv.to_le_bytes());

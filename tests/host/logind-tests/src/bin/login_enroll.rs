@@ -1,22 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `login_enroll`: the line of a `[login.NAME]` row that lets a user log in on
-//! the console of one board.
-//!
-//!     login_enroll --seed <64 hex> --user NAME --owner N --passphrase TEXT
-//!
-//! `--seed` is the board's seed (the 32-byte key of the link-key record in
-//! reserved tail sector 0 of its medium, the 8th sector from the end of an
-//! image: `tools/sign/link_key_provision.py`), `--owner` the
-//! user's root: the place of the `[login.NAME]` row in the signed topology plus
-//! one (the first row is 1). Prints the 64 hex digits to list as the row's
-//! `ssh_key` entry. The derivation is the kernel's own
-//! (`azos_crypto::keystore::login_public`) and the credential is the terminal
-//! server's (`azos_login::credential`), so what this prints is what the
-//! `login` op of `keys` compares with.
-//!
-//! The passphrase is on the command line: this is a tool for a bench and for
-//! the gate's fixtures. A deployment enrols on the board it enrols for.
+//! Prints the 64 hex digits of a `[login.NAME]` row's `ssh_key`. Derivation is `azos_crypto::keystore::login_public`, the credential `azos_login::credential`, so this is what the `login` op of `keys` compares.
+//! `--seed` is the board's 32-byte link key (reserved tail sector 0, the 8th sector from the end). `--owner` is that row's place in the signed topology plus one (the first row is 1).
 
 use std::process::ExitCode;
 
@@ -25,12 +10,12 @@ fn hex(b: &[u8]) -> String {
 }
 
 fn unhex(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 {
+    if s.len() != 64 || !s.as_bytes().iter().all(u8::is_ascii_hexdigit) {
         return None;
     }
     let mut out = [0u8; 32];
-    for (i, o) in out.iter_mut().enumerate() {
-        *o = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    for (o, pair) in out.iter_mut().zip(s.as_bytes().chunks_exact(2)) {
+        *o = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
     }
     Some(out)
 }

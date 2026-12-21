@@ -1,29 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Interrupt lines as scheduled objects (L5), every ISA (Kconfig KTEST).
-//!
-//! * `irq_storm_is_contained`: a handler on a hard reservation serves a line
-//!   whose device asserts again the moment it is unmasked. The device is a
-//!   task of its own that obeys the controller's mask (the hooks are counting
-//!   ones for the test). The handler ACKs first and works after, so its
-//!   budget runs out with the line unmasked and idle: the rule under test is
-//!   that the throttle masks it, so no delivery reaches a handler that is
-//!   throttled, and the replenishment lets the storm resume. Also: the budget
-//!   did run out, the handler's work stayed inside its share, and the
-//!   overrun left an `irq-budget` decision record.
-//!   Canary `canary=irq-storm` (the budget rule is off: a throttle leaves an
-//!   idle line live, an ACK unmasks a spent budget): the device delivers
-//!   while the handler is throttled, `not ok`.
-//! * `irq_msi_reaches_a_ring3_binding` (x86_64: its LAPIC takes a self IPI as
-//!   an MSI would arrive): an `msi.<k>` slot takes a vector at bind, a
-//!   delivery on it reaches the port with the slot as its source id, and the
-//!   vector is given back and handed out again. Other ISAs: the slot is
-//!   refused where there is no MSI for ring 3, Ok.
-//!
-//! The line used is a number no controller input has: only the binding table
-//! sees it, and `irq_bind`'s test line stands for the controller
-//! (`irq_bind::set_test_line`), while every other line keeps the hooks the
-//! boot installed.
+//! Interrupt lines as scheduled objects (Kconfig KTEST).
+//! Canary `canary=irq-storm` (the budget rule is off: a throttle leaves an idle line live, an ACK unmasks a spent budget): the device delivers while the handler is throttled, `not ok`.
 
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("the L5 ktests know riscv64, aarch64 and x86_64: a new ISA answers the MSI test here");
@@ -39,14 +17,8 @@ const DEVICE_PRIO: u32 = 2;
 /// The handler's hard reservation: 1 ms of every 10.
 const BUDGET_US: u64 = 1_000;
 const PERIOD_US: u64 = 10_000;
-/// What the handler does after each ACK. The reservation is enforced by a
-/// one-shot timer, and a machine delivers that interrupt late (QEMU on a
-/// macOS host: a millisecond and a half). The work outlasts the budget by more
-/// than that lateness, so the budget runs out in the work, with the line
-/// unmasked and idle, whatever the delay; a work that ended within it would
-/// let the handler block first and be throttled at its next wake instead,
-/// with the line masked by that delivery, which no canary can tell from the
-/// rule.
+/// Work after the ACK, longer than the budget plus one-shot lateness (QEMU on a macOS host: a millisecond and a half), so the budget expires in the work with the line unmasked and idle.
+/// A shorter work blocks first and is throttled at the next wake, line already masked, which no canary can tell from the rule.
 const WORK_US: u64 = 6_000;
 /// How long the storm lasts at least: it goes on until a budget has run out.
 const RUN_MS: u64 = 120;
@@ -58,8 +30,7 @@ static HANDLER_DONE: AtomicBool = AtomicBool::new(false);
 static DEVICE_DONE: AtomicBool = AtomicBool::new(false);
 static HANDLER_IDX: AtomicUsize = AtomicUsize::new(usize::MAX);
 static HANDLER_TID: AtomicU32 = AtomicU32::new(0);
-/// Deliveries the device made, those that found the handler throttled, and
-/// those the handler took.
+/// Device deliveries, deliveries that found the handler throttled, and deliveries the handler took.
 static TOP_HALVES: AtomicU32 = AtomicU32::new(0);
 static WHILE_THROTTLED: AtomicU32 = AtomicU32::new(0);
 static HANDLED: AtomicU32 = AtomicU32::new(0);
@@ -81,8 +52,6 @@ fn sleep_us(us: u64) {
     azos_sched::task_block(azos_sched::WaitReason::Timer(until));
 }
 
-/// The handler: binds the line on its reservation, then for every event
-/// ACKs first and works after.
 fn handler(cpu: usize) {
     // The test admits the reservation after it creates this task.
     while RESERVED.load(Ordering::Acquire) == 0 {
@@ -125,8 +94,7 @@ fn handler(cpu: usize) {
         if let Ok(Some(_)) = waited {
             HANDLED.fetch_add(1, Ordering::Relaxed);
             let _ = irq_bind::irq_ack_unmask(&azos_irq::CHIP, LINE, tid);
-            // After the ACK the line is live and idle: the budget runs out
-            // here, in the work.
+            // After the ACK the line is live and idle. The budget expires in this work.
             burn(WORK_US);
         }
     }
@@ -134,8 +102,6 @@ fn handler(cpu: usize) {
     HANDLER_DONE.store(true, Ordering::Release);
 }
 
-/// The device behind the line: asserts whenever the controller lets it, and
-/// notes when the handler it delivers to is throttled.
 fn device(_: usize) {
     while !STOP.load(Ordering::Acquire) {
         if !irq_bind::test_line_masked() {
@@ -181,13 +147,10 @@ azos_ktest::ktest_late! {
         }
         reset();
         let _restore = Restore;
-        // `irq_bind`'s test line: its mask and unmask set the flag the
-        // device reads, and every other line reaches its controller through
-        // the hooks the boot installed.
+        // Test line: mask and unmask hit the flag the device reads. Every other line keeps the hooks the boot installed.
         irq_bind::set_test_line(Some(LINE));
         irq_bind::canary_storm(canary!("irq-storm"));
-        // Both tasks on this CPU: the device runs only when the handler,
-        // which is in the deadline class, is not.
+        // Same CPU. The device runs only while the deadline-class handler is not running.
         let cpu = azos_sched::smp::current_cpu_id();
         #[cfg(feature = "decisions")]
         let seq0 = azos_decision::total();
@@ -214,7 +177,6 @@ azos_ktest::ktest_late! {
         }
         azos_sched::task_create_affinity("irq-device", device, 0, DEVICE_PRIO, cpu as i8);
 
-        // Let the storm run, then stop both.
         let t0 = azos_time::now();
         azos_syscall::sleep::sleep_ms(RUN_MS);
         crate::ktest::until(|| irq_bind::irq_overruns() != overruns0);
@@ -243,10 +205,7 @@ azos_ktest::ktest_late! {
         if late != 0 {
             return Err("the device delivered to a handler whose budget was spent: its line was left live");
         }
-        // Its work stayed inside its reservation: each period it spans lets
-        // it finish the jobs its budget covers, plus the one it overruns in;
-        // two periods more for the edges. A handler without the reservation
-        // does a job every `WORK_US` plus the device's pause.
+        // Per period: the jobs the budget covers, plus the one it overruns. Two extra periods for the edges.
         let jobs_per_period = BUDGET_US / WORK_US + 1;
         if u64::from(handled) > (ran_us / PERIOD_US + 2) * jobs_per_period {
             return Err("the handler ran past its reservation");
@@ -271,8 +230,7 @@ azos_ktest::ktest_late! {
 
 azos_ktest::ktest_late! {
     fn irq_msi_reaches_a_ring3_binding() {
-        // A handler on a reservation is not what this test builds: the bind
-        // below is the one without the budget rule's requirement.
+        // This bind carries no reservation, which `IRQ_THREADED` requires.
         if azos_limits::IRQ_THREADED {
             return azos_ktest::skip!("IRQ_THREADED: a bind needs a reservation, which this test does not make");
         }
@@ -288,8 +246,6 @@ azos_ktest::ktest_late! {
     }
 }
 
-/// The MSI scenario: bind the slot, raise its vector, read the event, bind
-/// again and see the vector come back.
 fn msi_scenario(tid: u32, port: u32) -> Result<(), &'static str> {
     use azos_ipc::irq_bind::MSI_LINE;
     const SLOT: u32 = MSI_LINE | 9;
@@ -298,8 +254,7 @@ fn msi_scenario(tid: u32, port: u32) -> Result<(), &'static str> {
 
     #[cfg(target_arch = "aarch64")]
     {
-        // No MSI for ring 3 here (the GICv3 ITS is not exposed): the slot is
-        // refused, nothing is bound.
+        // No MSI for ring 3 here (the GICv3 ITS is not exposed). The slot is refused and nothing is bound.
         return match bound {
             Err(irq_bind::BindError::NoMsi) => Ok(()),
             Ok(_) => Err("a platform without MSI for ring 3 bound an MSI slot"),
@@ -308,8 +263,7 @@ fn msi_scenario(tid: u32, port: u32) -> Result<(), &'static str> {
     }
     #[cfg(target_arch = "riscv64")]
     {
-        // MSI for ring 3 only with AIA (an IMSIC identity); the PLIC refuses
-        // the slot.
+        // MSI for ring 3 only with AIA (an IMSIC identity). The PLIC refuses the slot.
         return match (&bound, azos_irq::irqchip::is_aia()) {
             (Err(irq_bind::BindError::NoMsi), false) | (Ok(_), true) => Ok(()),
             (Ok(_), false) => Err("a PLIC platform bound an MSI slot"),
@@ -336,8 +290,7 @@ fn msi_scenario(tid: u32, port: u32) -> Result<(), &'static str> {
                 && e.source_type == azos_abi::syscall_nr::PORT_EVENT_IRQ => {}
             _ => return Err("the MSI event does not carry the slot and the key"),
         }
-        // Unbound, the vector is kept for its slot: a delivery to it is counted
-        // as a stray, and the slot's next bind takes it again.
+        // Unbound, the vector stays with its slot: a delivery counts as a stray, and the next bind takes it again.
         irq_bind::irq_unbind_all(&azos_irq::CHIP, tid);
         let strays = irq_bind::irq_msi_stray();
         if !self_ipi(cpu as usize, msi.id as u8) {

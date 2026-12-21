@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Files a lint of this area reads that its gate_tier.sh block does not name: path, TAB, lint.
+tools/gate/ci_check.sh	buildq, compile plan
+tools/gate/ci_check.sh	lint selection
+tools/gate/ci_check.sh	mutants apply
+tools/gate/ci_full.sh	kernel consts export
+tools/gate/gate_needs.tsv	buildq, compile plan
+tools/gate/gate_needs.tsv	lint selection
+tools/gate/gate_pgroup.sh	buildq, compile plan
+tools/gate/gate_pgroup.sh	lint selection
+tools/gate/gate_rows.py	buildq, compile plan
+tools/gate/gate_rows.py	lint selection
+tools/gate/rows/gate.tsv	buildq, compile plan
+tools/gate/rows/gate.tsv	defconfig menu, prompt
+tools/gate/rows/gate.tsv	lint selection
+tools/gate/preset_boot_green.tsv	defconfig menu, prompt
+tools/gate/rows_for_diff.py	buildq, compile plan
+tools/gate/rows_for_diff.py	lint selection

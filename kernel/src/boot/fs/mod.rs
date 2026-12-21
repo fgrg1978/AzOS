@@ -69,7 +69,7 @@ fn fs_writeback_task(_: usize) {
         let (taken, slept) = azos_drv_block::nvme::irq_counts();
         kprintln!("[NVME] by interrupt: {} taken, {} waits slept (read {}, flush {:?}, sig {:02x}{:02x})",
             taken, slept, if rd { "ok" } else { "FAILED" }, fl, s0[510], s0[511]);
-        nvme_prp_selftest();
+        azos_drv_block::nvme_boot::nvme_prp_selftest();
     }
     // Same check for a SATA boot disk.
     #[cfg(feature = "ahci")]

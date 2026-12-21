@@ -1,18 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The memory a ring-3 driver's device reaches (`azos_dma::bind`) behind an
-//! IOMMU domain: the object's pages and no other, and a binding that ends
-//! takes them out of the table and flushes the unit before the kernel's
-//! reference on the object, after which its frames may be freed, goes.
+//! Bindings expose only object pages and flush translations before releasing frames.
 
 use crate::common::TestMem;
 use crate::domain::{walk, FakeUnit};
 use azos_dma::bind::{self, Binding, BindError, Table};
+use azos_dma::owned::MapLog;
 use azos_dma::IdentityDomain;
 use azos_dma::{Direction, DmaAddr, DmaDomain, DmaError, DomainKind, DomainOps};
 use azos_iommu::domain::IoDomain;
 use azos_iommu::pgtable::PtKind;
-use azos_iommu::{DomainMode, Flavour};
+use azos_iommu::{DomainMode, Flavour, Invalidation};
 use std::sync::Mutex;
 
 const PAGE: u64 = 0x1000;
@@ -26,6 +24,9 @@ impl DmaDomain for Locked {
     }
     fn unmap(&self, bus: DmaAddr, len: usize) -> Result<(), DmaError> {
         self.0.lock().unwrap().unmap(bus, len)
+    }
+    fn settle(&self) -> Result<(), DmaError> {
+        self.0.lock().unwrap().settle()
     }
     fn coherent(&self) -> bool {
         true
@@ -41,12 +42,15 @@ impl DmaDomain for Locked {
     }
 }
 
-/// A ring-3 function's domain as the kernel hands it out: translating, its
-/// table empty.
+/// A translating domain with an empty table.
 fn ring3_domain() -> (&'static TestMem, &'static FakeUnit, &'static Locked) {
+    ring3_domain_of(Invalidation::Strict)
+}
+
+fn ring3_domain_of(inv: Invalidation) -> (&'static TestMem, &'static FakeUnit, &'static Locked) {
     let (mem, unit) = (TestMem::leak(), FakeUnit::leak(PtKind::RiscvSv, 3));
-    let d: &'static Locked =
-        Box::leak(Box::new(Locked(Mutex::new(IoDomain::new(0x20, Flavour::Riscv, unit.fmt, unit, mem, true).unwrap()))));
+    let io = IoDomain::new(0x20, Flavour::Riscv, unit.fmt, unit, mem, true).unwrap().with_invalidation(inv);
+    let d: &'static Locked = Box::leak(Box::new(Locked(Mutex::new(io))));
     d.enable().unwrap();
     assert_eq!(unit.attached.lock().unwrap()[0], (0x20, DomainMode::Translate { root_pa: mem.page(0) }));
     (mem, unit, d)
@@ -59,14 +63,8 @@ fn object(pa: u64) -> Binding {
     Binding { owner: 7, group: 7, dev: 3, obj: 0x101, pa, len: 2 * PAGE as usize, bus: DmaAddr(0), domain: &NO_IOMMU }
 }
 
-/// **The device reaches the object it was given, read and write, and no page
-/// beside it.** Before the map nothing is reachable; after it the object's
-/// two pages are, and the page before, the page after and any other RAM are
-/// not: an access there finds no translation and the unit faults it.
-///
-/// **Canary.** `dma-bind-skip-map-canary` (`bind::map` records the object
-/// without putting it in the domain): the object's own pages read as
-/// unreachable, so the device's first read of it faults.
+/// Only a mapped object's pages become readable and writable. Neighboring and unrelated pages stay unreachable.
+/// Canary: `dma-bind-skip-map-canary` skips domain insertion and makes even the bound pages unreachable.
 #[test]
 fn a_device_reaches_its_object_and_no_other_page() {
     let (mem, unit, d) = ring3_domain();
@@ -84,13 +82,8 @@ fn a_device_reaches_its_object_and_no_other_page() {
     }
 }
 
-/// **A binding ends with the object out of the table and the unit flushed
-/// before the kernel's reference goes.** When `drop_ref` runs (the frames may
-/// be freed right after it) the device can no longer translate any page of the
-/// object, and the unit has been told to drop what it cached.
-///
-/// **Canary.** Call `drop_ref` before the domain's unmap in `bind::release`:
-/// the reference goes while the pages are still mapped.
+/// Unmap and flush before releasing the reference, which can free the frames.
+/// **Canary.** Calling `drop_ref` before unmap releases frames while still mapped.
 #[test]
 fn a_binding_ends_unmapped_and_flushed_before_its_frames_go() {
     let (mem, unit, d) = ring3_domain();
@@ -109,11 +102,38 @@ fn a_binding_ends_unmapped_and_flushed_before_its_frames_go() {
     assert!(flushed > flushes, "the reference went before the unit dropped its cached translations");
 }
 
-/// **An unmap that failed keeps the frames.** The unit did not confirm the
-/// flush, so the device may still hold a translation: the reference is not
-/// given back and the object's bytes are counted as kept from the allocator.
-///
-/// **Canary.** `azos_dma::canary_free_anyway(true)`: the reference goes.
+/// A lazy domain owes the flush of an unmap; `release` pays it before the frames' reference goes.
+/// **Mutation.** Dropping the `settle` call in `bind::release` frees the frames with the flush still owed.
+#[test]
+fn lazy_binding_flushed_before_free() {
+    let (_mem, unit, d) = ring3_domain_of(crate::invalidation::LAZY);
+    let mut b = Binding { domain: d, ..object(0x8040_0000) };
+    b.bus = bind::map(d, b.pa, b.len, Direction::FromDevice).unwrap();
+    let before = unit.flushed();
+    let mut at_drop = None;
+    bind::release(&b, |_| at_drop = Some(unit.flushed())).unwrap();
+    assert!(at_drop.expect("the reference was not given back") > before, "the frames went with the unit's flush still owed");
+    assert!(d.0.lock().unwrap().is_empty());
+}
+
+/// **Mutation.** Dropping the `settle` in `MapLog::unmap_all` gives the pages back with the flush owed, or ignores a refused one.
+#[test]
+fn map_log_pays_the_flush() {
+    let (_mem, unit, d) = ring3_domain_of(crate::invalidation::LAZY);
+    let mut log: MapLog<2> = MapLog::new();
+    for pa in [0x8050_0000, 0x8051_0000] {
+        log.map(d, pa, PAGE as usize, Direction::ToDevice).unwrap();
+    }
+    let before = unit.flushed();
+    assert_eq!(log.unmap_all(d), 0);
+    assert!(unit.flushed() > before && d.0.lock().unwrap().is_empty(), "the pages may go with the flush owed");
+    log.map(d, 0x8052_0000, PAGE as usize, Direction::ToDevice).unwrap();
+    *unit.fail_flush.lock().unwrap() = true;
+    assert_eq!(log.unmap_all(d), 1, "a refused flush must keep the pages");
+}
+
+/// After a failed flush, retain the reference and account its bytes as leaked because the unit may cache a translation.
+/// Canary: `azos_dma::canary_free_anyway(true)` releases the reference prematurely.
 #[test]
 fn a_failed_flush_keeps_the_frames() {
     let (_mem, unit, d) = ring3_domain();
@@ -127,14 +147,8 @@ fn a_failed_flush_keeps_the_frames() {
     assert!(azos_dma::leaked_bytes() >= kept + b.len as u64, "the kept bytes were not counted");
 }
 
-/// **A map whose flush fails once is taken back and nothing is mapped; one
-/// whose flush fails again may still be mapped, and says so.** A plain
-/// refusal lets the caller free the object; `MaybeMapped` tells it the
-/// frames must stay (the entry and the table are still there to be flushed
-/// later), and the domain reads as not empty either way.
-///
-/// **Canary.** `map-keeps-frames-canary`: the second case answers a plain
-/// refusal, so the caller would free frames the unit may still translate.
+/// Confirmed rollback lets the caller free frames. An unconfirmed rollback returns `MaybeMapped` and leaves the domain nonempty.
+/// Canary: `map-keeps-frames-canary` returns a plain refusal even though the mapping may survive.
 #[test]
 fn a_map_whose_flush_fails_twice_may_still_be_mapped() {
     let (mem, unit, d) = ring3_domain();
@@ -150,13 +164,8 @@ fn a_map_whose_flush_fails_twice_may_still_be_mapped() {
     );
 }
 
-/// **Only a function the unit blocks, or translates, is confined.** The boot
-/// notes what each attach came to: a driverless function whose Block was
-/// refused keeps its pass-through, and a function never noted is unknown.
-/// Neither is a function a writable register window may be granted on.
-///
-/// **Canary.** `attach-assumed-canary`: pass-through and unknown read as
-/// confined.
+/// Only blocked or translating functions may receive a writable register window.
+/// **Canary.** `attach-assumed-canary` treats pass-through and unknown as confined.
 #[test]
 fn a_function_the_unit_did_not_block_is_not_confined() {
     use azos_iommu::{AttachLog, Attached};
@@ -172,14 +181,8 @@ fn a_function_the_unit_did_not_block_is_not_confined() {
     assert!(!log.confines(0x20), "a function the log could not hold is unknown");
 }
 
-/// **A map that fails in the page table after it wrote some pages is flushed
-/// back like one whose flush failed.** The pages before the failing one may be
-/// cached by the unit: when the rollback is flushed the error stands (the
-/// caller frees); when the flush fails too the frames stay (`MaybeMapped`),
-/// and the domain reads as not empty.
-///
-/// **Canary.** `map-keeps-frames-canary`: the unconfirmed rollback answers the
-/// plain error.
+/// Report the original partial-map error only after confirming the rollback flush. Otherwise return `MaybeMapped` and retain frames.
+/// Canary: `map-keeps-frames-canary` reports the original error without confirmed rollback.
 #[test]
 fn a_map_that_failed_in_the_page_table_is_flushed_back_or_keeps_its_frames() {
     // Two pages either side of a 2 MiB boundary: the second needs a new leaf table.
@@ -197,19 +200,13 @@ fn a_map_that_failed_in_the_page_table_is_flushed_back_or_keeps_its_frames() {
     assert!(!d.0.lock().unwrap().is_empty());
 }
 
-/// **The boot's notes: an attach the unit refused is noted as nothing, and
-/// the function keeps the pass-through it was placed in; a translating one is
-/// `Translate`.** This runs the functions the kernel's `iommu_init` and
-/// `iommu_settle` call (`kernel/src/boot/dma.rs`), over the log the window
-/// policy reads.
-///
-/// **Canary.** `attach-assumed-canary`: a refused attach is noted as attached.
+/// Use the boot attach and settle log to check that a refused Block adds no record and preserves pass-through.
+/// Canary: `attach-assumed-canary` logs an attach the unit refused.
 #[test]
 fn settle_notes_a_refused_block_as_nothing_and_a_translating_function_as_translate() {
     use azos_iommu::{attach_noting, settle, settle_function, AttachLog, Attached, Settled};
     let unit = FakeUnit::leak(PtKind::RiscvSv, 3);
     let mut log: AttachLog<4> = AttachLog::new();
-    // iommu_init: every function is attached as placed; the unit refuses 0x28.
     unit.refuse_attach.lock().unwrap().push(0x28);
     for rid in [0x10, 0x18, 0x20, 0x28] {
         let r = attach_noting(unit, rid, DomainMode::Bypass, &mut |how| {
@@ -218,9 +215,8 @@ fn settle_notes_a_refused_block_as_nothing_and_a_translating_function_as_transla
         assert_eq!(r.is_ok(), rid != 0x28);
     }
     assert_eq!(log.get(0x28), None, "a refused attach is not noted");
-    // 0x10: no driver, and the unit refuses its Block.
     unit.refuse_attach.lock().unwrap().push(0x10);
-    let blocked = settle(false, false);
+    let blocked = settle(false, false, false);
     assert_eq!(blocked, Settled::Blocked);
     assert!(settle_function(unit, 0x10, blocked, &mut |how| {
         log.note(0x10, how);
@@ -228,28 +224,45 @@ fn settle_notes_a_refused_block_as_nothing_and_a_translating_function_as_transla
     .is_err());
     assert_eq!(log.get(0x10), Some(Attached::Bypass), "the function keeps what it had");
     assert!(!log.confines(0x10), "a function whose Block was refused reads confined");
-    // 0x18: no driver, Block accepted.
-    settle_function(unit, 0x18, settle(false, false), &mut |how| {
+    settle_function(unit, 0x18, settle(false, false, false), &mut |how| {
         log.note(0x18, how);
     })
     .unwrap();
     assert!(log.confines(0x18));
     assert!(unit.attached.lock().unwrap().contains(&(0x18, DomainMode::Block)), "the unit was asked");
-    // 0x20: its driver enabled a translating domain.
-    settle_function(unit, 0x20, settle(true, true), &mut |how| {
+    settle_function(unit, 0x20, settle(true, true, false), &mut |how| {
         log.note(0x20, how);
     })
     .unwrap();
     assert_eq!(log.get(0x20), Some(Attached::Translate));
-    // Pass-through keeps what init noted and asks the unit nothing.
+    // Pass-through retains the init record without asking the unit.
     let asked = unit.attached.lock().unwrap().len();
-    settle_function(unit, 0x20, settle(true, false), &mut |_| panic!("pass-through notes nothing")).unwrap();
+    settle_function(unit, 0x20, settle(true, false, false), &mut |_| panic!("pass-through notes nothing")).unwrap();
     assert_eq!(unit.attached.lock().unwrap().len(), asked);
 }
 
-/// **A ring-3 domain is noted as translating only once the unit took it.**
-///
-/// **Canary.** `translate-assumed-canary`: it is noted before it is enabled.
+/// Failing closed, a bound function that does not translate is blocked by the unit, and a function no domain
+/// confines starts blocked; failing open, both pass through. Canary: `fail-closed-ignored-canary`.
+#[test]
+fn unconfined_is_blocked_failing_closed() {
+    use azos_iommu::{settle, settle_function, unconfined, Settled};
+    let unit = FakeUnit::leak(PtKind::RiscvSv, 3);
+    assert_eq!(unconfined(true), DomainMode::Block);
+    assert_eq!(unconfined(false), DomainMode::Bypass);
+    assert_eq!(settle(true, false, false), Settled::PassThrough);
+    for fail_closed in [false, true] {
+        assert_eq!(settle(true, true, fail_closed), Settled::Translating);
+        assert_eq!(settle(false, true, fail_closed), Settled::Blocked);
+        assert_eq!(settle(false, false, fail_closed), Settled::Blocked);
+    }
+    let s = settle(true, false, true);
+    assert_eq!(s, Settled::Blocked, "bound but not translating");
+    settle_function(unit, 0x40, s, &mut |_| {}).unwrap();
+    assert!(unit.attached.lock().unwrap().contains(&(0x40, DomainMode::Block)), "the unit was told to block it");
+}
+
+/// A ring-3 domain is recorded as translating only after the unit accepts it.
+/// **Canary.** `translate-assumed-canary` records it before it is enabled.
 #[test]
 fn a_domain_is_noted_translating_only_once_the_unit_took_it() {
     use azos_iommu::{enable_noting, AttachLog, Attached};
@@ -270,12 +283,8 @@ fn a_domain_is_noted_translating_only_once_the_unit_took_it() {
     assert_eq!(log.get(0x30), Some(Attached::Translate));
 }
 
-/// **One binding per object, and a binding is ended only by the task that
-/// made it.** The exit path drains a task's bindings one at a time and leaves
-/// the others'.
-///
-/// **Canary.** Drop the `owner` match in `Table::take`: another task ends the
-/// first one's binding.
+/// Allow one binding per object. Only its owner may end it, and exit drains that owner's bindings alone.
+/// Canary: remove the owner match from `Table::take` to let another task end it.
 #[test]
 fn the_table_keeps_one_binding_per_object_and_its_owner() {
     let mut t: Table<8> = Table::new();
@@ -303,13 +312,8 @@ fn the_table_keeps_one_binding_per_object_and_its_owner() {
     assert_eq!(t.len(), 5, "the others' bindings stay");
 }
 
-/// **A function's earlier domain (a kernel driver's, unbound) is handed to
-/// ring 3 only empty.** The kernel hands out a pool slot again only when
-/// `is_empty` says no mapping is left in it: one the kernel driver did not
-/// take back stays reachable by a device ring 3 then programs.
-///
-/// **Canary.** `domain-empty-canary` (`is_empty` always true): the domain
-/// with a mapping left reads as empty.
+/// Reusing a domain with mappings would expose them to the ring-3 device.
+/// **Canary.** `domain-empty-canary` reports a domain with a mapping as empty.
 #[test]
 fn a_domain_with_a_mapping_left_is_not_handed_to_ring_3() {
     let (_mem, _unit, d) = ring3_domain();
@@ -320,12 +324,8 @@ fn a_domain_with_a_mapping_left_is_not_handed_to_ring_3() {
     assert!(d.0.lock().unwrap().is_empty(), "and empty again once it is taken back");
 }
 
-/// **A kernel unmap whose flush failed leaves the domain not empty:** the
-/// unit may still hold the translation the table dropped, so the domain is
-/// never handed to ring 3 again.
-///
-/// **Canary.** `domain-stale-canary`: the domain reads empty after the
-/// failed flush.
+/// After a failed unmap flush, cached translations may survive and the domain must stay unavailable for reuse.
+/// Canary: `domain-stale-canary` incorrectly reports an empty domain.
 #[test]
 fn a_failed_flush_leaves_the_domain_not_empty() {
     let (_mem, unit, d) = ring3_domain();
@@ -335,11 +335,8 @@ fn a_failed_flush_leaves_the_domain_not_empty() {
     assert!(!d.0.lock().unwrap().is_empty(), "a domain whose flush failed reads as empty");
 }
 
-/// **The kernel's reuse rule: a domain ring 3 holds live bindings in is
-/// handed to its second map; any other only translating and empty.**
-///
-/// **Canary.** `ring3-reuse-canary` (empty only): the second map of a live
-/// device is refused.
+/// Reuse a domain with live ring-3 bindings, or one that is translating and empty.
+/// **Canary.** `ring3-reuse-canary` refuses a second map of a live device.
 #[test]
 fn ring_3_gets_its_own_live_domain_again_and_another_only_empty() {
     use azos_dma::bind::reuse_for_ring3;
@@ -349,14 +346,9 @@ fn ring_3_gets_its_own_live_domain_again_and_another_only_empty() {
     assert!(!reuse_for_ring3(false, true, true), "one that does not translate");
 }
 
-/// **A device whose binding is parked gets no new one, the park cannot fail
-/// though the table filled during the end, and a process holds at most its
-/// share whatever its threads.** A crash loop of a driver whose device
-/// cannot be stopped keeps one object's pages, not one per restart.
-///
+/// Even a full table must park a failed end and block rebinding, limiting crashes to one retained object. Quota spans threads.
 /// **Canaries.** Drop the `Parked` test in `Table::can_insert`, or
-/// `park-drop-canary` (the end frees the record): the restarted driver binds
-/// again.
+/// `park-drop-canary` (the end frees the record): the restarted driver binds again.
 #[test]
 fn a_parked_device_takes_no_new_binding_and_a_process_has_a_share() {
     let mut t: Table<8> = Table::new();

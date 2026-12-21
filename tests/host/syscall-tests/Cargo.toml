@@ -22,6 +22,10 @@ socket-move-dead-receiver-canary = []
 socket-move-no-recheck-canary = []
 # Gate canary (syscall-tests `socket_move`): a receiver at its socket quota takes the handle without the socket.
 socket-move-quota-lands-canary = []
+# Gate canary (syscall-tests `ioring_rt_blocks`): a real-time ring owner's block entry is not refused at the block gate.
+ioring-block-rt-allowed-canary = []
+# Gate canary (syscall-tests `ioring_rt_sqpoll`): a real-time owner gets an SQ poller, created at the owner's effective priority.
+sqpoll-rt-owner-banded-canary = []
 # Kconfig DRIVER_SWAP: the supervisor table's swap verb (`driver_supervise`).
 driver-swap = ["azos_sched/driver-swap", "azos_ipc/driver-swap"]
 # Gate canaries: `SYS_INVOKE`'s descriptor form serves a descriptor with
@@ -51,6 +55,10 @@ domain-wait-timeout-refused-canary = []
 link-exempt-canary = []
 # Mirrors azos_syscall's: a refused accept answers `EAGAIN`.
 accept-refusal-canary = []
+# Mirrors azos_syscall's: a real-time task's socket ops are refused with `RtProxy`.
+rt-socket-open-canary = []
+# Mirrors azos_syscall's: a socket wait of a task with a guarantee is not recorded.
+rt-socket-wait-unrecorded-canary = []
 # Gate canary (syscall-tests `cap_denial_record`): the per-window summary of held-back
 # denial records is a flight record only, not a decision record.
 cap-window-summary-unrecorded-canary = []
@@ -63,6 +71,12 @@ module-refusal-silent-canary = []
 # Mirrors azos_syscall's (the pulled-in keys.rs `grant_in`): no key session is asked for, so
 # `a_key_login_arms_a_grant_for_its_own_user_once_per_command` goes red.
 login-session-canary = []
+# Mirrors azos_syscall's (the pulled-in login_proof.rs `take`): no proof is asked for, so
+# `unproved_key_login_is_refused` goes red.
+login-proof-skip-canary = []
+# Mirrors azos_syscall's: a proof names a session id the kernel never witnessed, so
+# `replayed_login_proof_is_refused` goes red.
+kex-witness-skip-canary = []
 # Gate canary (syscall-tests `fs_tree_caps`): a stat, listing or statfs through a directory
 # capability does not tell the filesystem the directory's root.
 beneath-root-canary = []
@@ -127,6 +141,7 @@ child-cap-live-only-canary = []
 # `schedctl.rs`'s: a handle the table accepts is taken as the caller
 # (`schedctl_on_another_task_is_refused` goes red).
 schedctl-any-target-canary = []
+schedctl-no-move-canary = []
 # `thread_cap.rs`'s: a word naming a thread by its task id is taken as that thread
 # (`neither_a_task_id_nor_the_process_id_is_a_thread_handle` goes red).
 delegate-by-tid-canary = []
@@ -233,6 +248,9 @@ frame-copy-skip-canary = []
 frame-copy-under-lock-canary = []
 effect-default-allow-canary = []
 frame-effect-ignored-canary = []
+mic-indicator-unchecked-canary = []
+mic-indicator-unshown-canary = []
+mic-admit-before-open-canary = []
 frame-unrecorded-canary = []
 frame-first-read-always-canary = []
 frame-check-late-canary = []
@@ -250,6 +268,9 @@ nicq-no-stamp-flush-canary = []
 # The kick closes its batch only while the queue is still taken (the batch stays
 # open on the stack's NIC when the taker's receive ring fails mid-kick).
 nicq-gated-close-canary = []
+# `caps.rs` `sys_cap_revoke`'s canary: an unconfirmed revoke answers `Busy` and drops the replacement
+# (`pending_revoke_sets_the_bit` goes red).
+revoke-pending-drops-handle-canary = []
 # `endpoint.rs` `calls_set_link`'s canary: any READ holder binds an endpoint's
 # calls (`only_the_server_binds_an_endpoints_calls` goes red).
 calls-any-binder-canary = ["azos_ipc/calls-any-binder-canary"]
@@ -319,6 +340,11 @@ exec-freeze-executable-canary = ["azos_mm/exec-freeze-executable-canary"]
 stale-va-kept-canary = []
 module-fixed-record-canary = []
 phys-grant-ends-by-owner-canary = []
+file-lease-unmap-leaks-canary = []
+file-lease-recheck-skipped-canary = []
+file-lease-swept-dead-skips-canary = []
+file-lease-owner-exit-frees-canary = []
+file-lease-child-lease-skipped-canary = []
 phys-leaves-unrecorded-canary = []
 phys-unmap-any-canary = []
 vdso-page-kept-canary = []
@@ -343,12 +369,27 @@ exec-reclaim-canary = ["azos_mm/exec-reclaim-canary"]
 vdso-8cpu-canary = []
 promote-ranged-flush-canary = ["azos_mm/promote-ranged-flush-canary"]
 uaccess-mmio-canary = ["azos_mm/uaccess-mmio-canary"]
+# `mmap_guards`: the user teardown offers a reserved or unmanaged frame to pmm.
+teardown-owns-any-canary = ["azos_mm/teardown-owns-any-canary"]
 memobj-move-keeps-map-canary = ["azos_ipc/memobj-move-keeps-map-canary"]
 memobj-share-no-narrow-canary = ["azos_ipc/memobj-share-no-narrow-canary"]
 memobj-map-unrecorded-canary = ["azos_ipc/memobj-map-unrecorded-canary"]
 memobj-inherit-unmarked-canary = ["azos_ipc/memobj-inherit-unmarked-canary"]
 memobj-charge-stays-canary = ["azos_ipc/memobj-charge-stays-canary"]
 memobj-protect-max-canary = ["azos_ipc/memobj-protect-max-canary"]
+file-private-lease-ignored-canary = ["azos_ipc/file-private-lease-ignored-canary"]
+file-lease-child-unshared-canary = ["azos_ipc/file-lease-child-unshared-canary"]
+# Gate canaries (syscall-tests `file_contain`): the worker applies the edge, not the level; the pass skips the dirty marks, the shootdown, or the holder.
+contain-worker-trusts-edge-canary = ["azos_ipc/contain-worker-trusts-edge-canary"]
+contain-dirty-skipped-canary = ["azos_ipc/contain-dirty-skipped-canary"]
+contain-shootdown-skipped-canary = ["azos_ipc/contain-shootdown-skipped-canary"]
+contain-holder-skipped-canary = ["azos_ipc/contain-holder-skipped-canary"]
+# Gate canary (syscall-tests `mmap_lease`): a full lease table gives away a group already in use.
+file-lease-full-steals-canary = []
+# Gate canary (syscall-tests `mmap_lease`): the next enter of a process frees its dead group that still holds private mappings.
+file-lease-scrub-ignores-privates-canary = []
+# Gate canary (syscall-tests `file_contain`): boot did not register the degrade edge hook for the worker.
+contain-edge-hook-unset-canary = []
 memobj-cow-no-break-canary = ["azos_ipc/memobj-cow-no-break-canary"]
 memobj-no-kernel-map-canary = ["azos_ipc/memobj-no-kernel-map-canary"]
 memobj-write-first-frame-canary = ["azos_ipc/memobj-write-first-frame-canary"]
@@ -375,6 +416,12 @@ move-without-transfer-canary = []
 socket-refusal-consumes-canary = []
 forward-full-silent-canary = []
 forward-full-per-slot-canary = []
+file-lease-not-swept-canary = ["azos_ipc/file-lease-not-swept-canary"]
+file-lease-parent-lost-canary = ["azos_ipc/file-lease-parent-lost-canary"]
+file-lease-bounded-cap-canary = ["azos_ipc/file-lease-bounded-cap-canary"]
+file-lease-reparent-eager-canary = ["azos_ipc/file-lease-reparent-eager-canary"]
+hooks-inflight-ignored-canary = ["azos_ipc/hooks-inflight-ignored-canary"]
+hooks-inflight-armed-late-canary = ["azos_ipc/hooks-inflight-armed-late-canary"]
 cap-refusal-consumes-always-canary = []
 memobj-sweep-no-retain-canary = ["azos_ipc/memobj-sweep-no-retain-canary"]
 memobj-sweep-every-domain-canary = ["azos_ipc/memobj-sweep-every-domain-canary"]
@@ -386,7 +433,7 @@ object-mapper-pin-canary = ["azos_ipc/object-mapper-pin-canary"]
 swap-rmap-skip-canary = ["azos_ipc/swap-rmap-skip-canary"]
 swap-building-gone-canary = ["azos_ipc/swap-building-gone-canary"]
 swap-install-count-narrow-canary = ["azos_ipc/swap-install-count-narrow-canary"]
-swap-cover-unchecked-canary = ["azos_ipc/swap-cover-unchecked-canary"]
+shm-leaf-unchecked-canary = ["azos_ipc/shm-leaf-unchecked-canary"]
 swap-ready-ignored-canary = ["azos_ipc/swap-ready-ignored-canary"]
 swap-access-unchecked-canary = ["azos_ipc/swap-access-unchecked-canary"]
 contig-split-shoots-at-once-canary = ["azos_ipc/contig-split-shoots-at-once-canary"]
@@ -474,8 +521,14 @@ vdso-bind-canary = []
 # Mirrors azos_syscall's drivetrain-half-canary in the pulled-in motor_host.rs.
 drivetrain-half-canary = []
 # Mirrors azos_syscall's link-key-raw-canary in the pulled-in link_key.rs: the
-# board key crosses. Off: the real behaviour.
+# link's static key and the board key cross. Off: the real behaviour.
 link-key-raw-canary = []
+# Mirrors azos_syscall's linkkey-export-canary: `node_dh` returns the node key.
+linkkey-export-canary = []
+# Mirrors azos_syscall's spawn-measure-skip-canary: no measurement is recorded.
+spawn-measure-skip-canary = []
+# Mirrors azos_syscall's node-key-by-image-canary: `node_dh` keys by the image digest.
+node-key-by-image-canary = []
 # Mirrors azos_syscall's canary of the same name (the pulled-in
 # module_tokens.rs): a dead task's module tokens are kept.
 module-token-leak-canary = []

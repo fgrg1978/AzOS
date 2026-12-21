@@ -14,13 +14,93 @@
 //! different page, a wrong PMP encoding leaves memory unprotected while every
 //! test still passes.
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the tests exercise Sv39 encodings without installing page tables")]
 #[path = "../../../../arch/riscv/src/mmu.rs"]
 mod mmu;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the tests exercise PMP encodings without programming regions")]
 #[path = "../../../../arch/riscv/src/ext/pmp.rs"]
 mod pmp;
+
+#[cfg(test)]
+mod rv;
+#[cfg(test)]
+use rv::trap as rv_trap;
+
+#[test]
+fn riscv_spawn_registers() {
+    use azos_arch_api::SyscallFrame;
+
+    let sp = 0x3f_ffff_f000;
+    let startup = sp + 0x40;
+    let slot = sp + 0xf0;
+    for seed in [slot | 1, slot, 0] {
+        let mut frame = rv_trap::TrapFrame {
+            regs: [u64::MAX; 32],
+            sepc: 0,
+            sstatus: 0,
+            scause: 0,
+            stval: 0,
+        };
+        rv_trap::set_spawn_regs(&mut frame.regs, sp, startup, seed);
+        assert_eq!(frame.regs[2], sp);
+        assert_eq!(frame.syscall_arg(1), startup);
+        assert_eq!(frame.syscall_arg(2), seed);
+    }
+}
+
+#[cfg(test)]
+mod rv_frame {
+    use super::rv_trap::{TrapFrame, INTERRUPT_BIT};
+    use azos_abi::exit_note::code as es;
+    use azos_arch_api::{Frame, TrapClass};
+
+    fn frame(scause: usize, sstatus: u64) -> TrapFrame {
+        TrapFrame { regs: [0; 32], sepc: 0, sstatus, scause: scause as u64, stval: 0 }
+    }
+
+    #[test]
+    fn the_cause_picks_the_class() {
+        for (cause, class) in [
+            (8, TrapClass::Syscall),
+            (9, TrapClass::Syscall),
+            (12, TrapClass::PageFault),
+            (13, TrapClass::PageFault),
+            (15, TrapClass::PageFault),
+            (INTERRUPT_BIT | 5, TrapClass::Interrupt),
+            (3, TrapClass::OtherException),
+            (2, TrapClass::OtherException),
+        ] {
+            assert_eq!(frame(cause, 0).class(), class, "scause {cause:#x}");
+        }
+    }
+
+    #[test]
+    fn sstatus_spp_names_trap_privilege() {
+        assert!(frame(8, 0).came_from_user());
+        assert!(!frame(8, 1 << 8).came_from_user());
+    }
+
+    #[test]
+    fn store_faults_write_fetch_fetches() {
+        for cause in [12usize, 13, 15] {
+            let f = frame(cause, 0);
+            assert_eq!((f.fault_is_write(), f.fault_is_fetch()), (cause == 15, cause == 12), "scause {cause}");
+        }
+    }
+
+    #[test]
+    fn user_fault_note_has_cause() {
+        for (cause, note) in [
+            (0, es::FAULT_ALIGN), (4, es::FAULT_ALIGN), (6, es::FAULT_ALIGN),
+            (1, es::FAULT_SEGV), (5, es::FAULT_SEGV), (7, es::FAULT_SEGV),
+            (3, es::FAULT_TRAP),
+            (2, es::FAULT_ILL), (10, es::FAULT_ILL),
+        ] {
+            assert_eq!(frame(cause, 0).user_kill_status(), Some(note), "scause {cause}");
+        }
+    }
+}
 
 // x86_64 paging and shootdown.
 mod x86_paging;
@@ -30,11 +110,11 @@ mod x86_paging;
 // file expects (`crate::sysregs`), as tests/host/cfi-tests does; the rows are
 // in `pac_keys.rs`.
 #[cfg(test)]
-#[allow(dead_code, unexpected_cfgs)]
+#[expect(dead_code, reason = "the host fixture compiles the production register interface")]
 #[path = "../../../../arch/aarch64/src/sysregs.rs"]
 mod sysregs;
 #[cfg(test)]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host fixture exercises CFI policy without touching privileged registers")]
 #[path = "../../../../arch/aarch64/src/cpu/cfi.rs"]
 mod a64_cfi;
 #[cfg(test)]
@@ -51,6 +131,15 @@ mod clock_scale;
 // rollback (`sysregs::el1_alignment_fault`).
 #[cfg(test)]
 mod esr_align;
+
+#[cfg(test)]
+#[path = "../../../../arch/aarch64/src/ext/boot_checks.rs"]
+mod a64_boot_checks;
+
+// The overflow-stack table every possible CPU must hold (`kstack_slots.rs`).
+#[cfg(test)]
+#[path = "../../../../arch/api/src/kstack_slots.rs"]
+mod kstack_slots;
 
 // Deep idle (SBI HSM hart_suspend): the parameter decode and the depth ladder.
 #[cfg(test)]
@@ -70,7 +159,7 @@ mod pgsz;
 // Which PLIC context is each CPU's supervisor one: the interrupt path's one
 // load, and the only place the VisionFive 2's layout (an S7 monitor core with
 // no S-mode context ahead of the U74s) is exercised before a board runs.
-#[allow(dead_code)]
+#[cfg_attr(not(test), expect(dead_code, reason = "only the test build exercises the PLIC context map"))]
 #[path = "../../../../arch/riscv/src/irq/plic_map.rs"]
 mod plic_map;
 
@@ -124,7 +213,7 @@ mod plic_map_tests {
 // Shootdown: which harts a revoke must interrupt. A wrong mask is
 // silent in the direction that matters — a hart left out keeps a stale
 // translation and nothing faults — so the selection rule is pinned here.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host tests exercise shootdown selection without issuing fences")]
 #[path = "../../../../arch/riscv/src/tlb.rs"]
 mod tlb;
 
@@ -296,13 +385,13 @@ mod tlb_mask {
 // own memory tagging and does not know. The `#[cfg(target_arch)]` guards inside
 // keep the register reads out of a host build; `detect()` answers `NONE` here,
 // which is itself asserted.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host tests exercise feature decoding without probing system registers")]
 #[path = "../../../../arch/aarch64/src/cpu/features.rs"]
 mod aarch64_features;
 
 // The root each PE publishes for the page-table free check: the mask over
 // the published words.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host tests exercise flush selection without issuing TLBI")]
 #[path = "../../../../arch/aarch64/src/tlb.rs"]
 mod aarch64_tlb;
 
@@ -310,25 +399,28 @@ mod aarch64_tlb;
 // and the decode are in arch-api: tests/host/arch-api-tests).
 // The cross-ISA helpers it re-exports are the kernel's (`azos_arch::pmu`), not
 // this crate's.
-#[allow(dead_code, unused_imports)]
+#[expect(dead_code, unused_imports, reason = "the host fixture uses PMU decoders without configuring hardware counters")]
 #[path = "../../../../arch/aarch64/src/pmu.rs"]
 mod aarch64_pmu;
 
 // The WFET deadline and the probe's verdict (FEAT_WFxT).
-#[allow(dead_code)]
+#[cfg_attr(not(test), expect(dead_code, reason = "only the test build exercises the WFET helpers"))]
 #[path = "../../../../arch/aarch64/src/ext/wfxt.rs"]
 mod aarch64_wfxt;
 
 // The TLB shootdown's range decomposition (FEAT_TLBIRANGE): the steps must
 // cover the run exactly, the operand fields must sit in their own bits.
 // Canary: `--features a64-tlbi-canary` makes NUM one too large.
-#[allow(dead_code)]
+#[cfg_attr(not(test), expect(dead_code, reason = "only the test build exercises the TLBI range helpers"))]
 #[path = "../../../../arch/aarch64/src/ext/tlbi_range.rs"]
 mod aarch64_tlbi_range;
 
 // The aarch64 switch context's callee-saved words: eleven integers, no FP.
 // Canary: `--features switch-fp-words-canary`.
-#[allow(dead_code)]
+#[cfg_attr(
+    all(not(test), feature = "switch-fp-words-canary"),
+    expect(dead_code, reason = "the canary defers the switch frame size check to the test")
+)]
 #[path = "../../../../arch/aarch64/src/ext/callee_saved.rs"]
 mod aarch64_callee_saved;
 
@@ -353,16 +445,16 @@ mod switch_ctx {
 // descriptors, all by `crate::` path: the three x86_64 trees are included at
 // this root under the crate's own module names (the CPU-model matrix of the
 // q35 gate rows is asserted in `ext::mitigations`).
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host fixture exercises CPU policy without entering privileged code")]
 #[path = "../../../../arch/x86_64/src/cpu/mod.rs"]
 mod cpu;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the CPU fixture keeps its trap dependencies without installing handlers")]
 #[path = "../../../../arch/x86_64/src/trap/mod.rs"]
 mod trap;
 /// The x86_64 singleton type, which `trap::iomap` implements `IoPorts` for
 /// (`arch/x86_64/src/api_impl.rs` is not included here).
 struct X86_64;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host fixture exercises extension selection without enabling CPU features")]
 #[path = "../../../../arch/x86_64/src/ext/mod.rs"]
 mod ext;
 
@@ -397,13 +489,13 @@ mod shootdown_wait;
 // page on a COW/permission-widening round trip, passing every existing
 // check because nothing else in the tree decodes a PTE and compares it
 // against the `PagePerms` that built it. See `mod aarch64_mmu` below.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the tests exercise descriptor encoding without installing page tables")]
 #[path = "../../../../arch/aarch64/src/mmu/mod.rs"]
 mod aarch64_mmu;
 
 /// The monitor's check of a kernel-half word (pure, shared by source).
 #[cfg(test)]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host tests exercise descriptor classification without running the monitor")]
 #[path = "../../../../crates/core/hyp-mon/src/arch/ptcheck.rs"]
 mod monitor_ptcheck;
 
@@ -659,7 +751,7 @@ mod qos_tests;
 
 // Ssqosid (Kconfig `RV_SSQOSID`): the real `srmcfg` module, pulled in by path
 // (its asm is riscv64-only and compiles out here).
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host tests exercise QoS encoding without writing CSRs")]
 #[path = "../../../../arch/riscv/src/ext/ssqosid.rs"]
 mod ssqosid;
 
@@ -861,7 +953,7 @@ mod a64_el0_state_tests {
 
 // riscv64 `senvcfg` (Kconfig `RV_SENVCFG`): the real module, pulled in by path
 // (its asm is riscv64-only and compiles out here).
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host tests exercise register masks without writing CSRs")]
 #[path = "../../../../arch/riscv/src/ext/senvcfg.rs"]
 mod senvcfg;
 

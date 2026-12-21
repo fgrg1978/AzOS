@@ -54,11 +54,9 @@ pub use azos_arch_aarch64::*;
 /// ```
 ///
 /// `Riscv64`/`Aarch64` are zero-sized and every method carries `#[inline]`,
-/// which matters here: this workspace builds with `lto = false` on purpose
-/// (see `[profile.release]` — `cap_store::resolve_only_untrusted` needs its
-/// two scans to survive as two scans), so without the attribute a call
-/// through this alias would be a real cross-crate call on the path every
-/// syscall takes.
+/// which matters here: this workspace builds with `lto = false` (see
+/// `[profile.release]`), so without the attribute a call through this alias
+/// would be a real cross-crate call on the path every syscall takes.
 #[cfg(all(target_arch = "riscv64", not(feature = "stub")))]
 pub use azos_arch_riscv64::api_impl::RISCV64 as ARCH;
 

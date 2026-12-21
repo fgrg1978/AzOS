@@ -6,12 +6,8 @@ use crate::backend::Backend;
 use crate::job::{code, Completion, Job, JobError};
 use crate::ledger::Slice;
 
-/// Serve one job whose slot `slot` was popped from the command ring.
-///
-/// A deadline already past and a worst case that does not fit the slice are
-/// refused before the device is touched. A job that ran longer than it declared
-/// is a timeout: the device is reset and the job's outcome is not trusted.
-/// `now_ns` is the monotonic clock.
+/// Serve one popped slot. A past deadline or a worst case the slice cannot hold is refused before the device is touched.
+/// A job that ran longer than it declared is a timeout: the device is reset and its outcome is not trusted. `now_ns` is monotonic.
 pub fn serve_one<B: Backend>(
     backend: &mut B,
     slice: &mut Slice,

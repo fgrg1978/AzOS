@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Pool leaves carry overlay index [`POINDEX`]. `POR_EL1` denies writes except across the one store (FEAT_S1POE). DAIF stays masked so an SError or debug exception cannot run with the pool writable, and the asm is not `nomem`: it is the barrier around that store.
+//! Pool leaves carry overlay index [`POINDEX`]. `POR_EL1` denies writes except across the one store (FEAT_S1POE).
+//! DAIF stays masked so an SError or a debug exception cannot run while the pool is writable.
+//! The asm is not `nomem`: it is the barrier around that store.
 
 /// Pool overlay index. Index 0 is every other kernel page and stays read-write-execute.
 pub const POINDEX: u64 = 1;

@@ -1,25 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for the Decisions object (the question "why was this
-//! refused" as a typed interface): the codec and the stubs
-//! (`userspace/lib/decisions`), the decision server's decoder
-//! (`userspace/services/decisd/src/bin.rs`) and the `why` tool's command
-//! line and output (`userspace/services/why/src/cli.rs`), the last two pulled
-//! in with `#[path]` so the code under test is the code the ELFs are built
-//! from.
-//!
-//! Everything is driven through the generated client stub over a loopback
-//! transport, so the wire form `why` sends is the one under test.
+//! Host tests for the Decisions codec, stubs, decisd decoder, and `why`.
+//! The server and the tool are `#[path]` includes of the ELF sources. The client drives them over a loopback, so the wire form is what `why` sends.
 
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/decisd/src/bin.rs"]
 pub mod bin;
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/why/src/cli.rs"]
 pub mod cli;
 
-/// A sealed log's ring the tests write by hand: `(sequence number, kind,
-/// payload)`, oldest first.
+/// Hand-written sealed-log ring: `(sequence, kind, payload)`, oldest first.
 #[derive(Default)]
 pub struct Ring(pub Vec<(u64, u16, Vec<u8>)>);
 
@@ -49,12 +38,10 @@ mod tests {
     use std::cell::RefCell;
     use std::sync::Mutex;
 
-    /// The kernel's statics are the process's: one test at a time that
-    /// writes records.
+    /// Kernel statics are process-global: one test writes records at a time.
     static GUARD: Mutex<()> = Mutex::new(());
 
-    /// The lock, taken even after a test failed holding it: the next test then
-    /// reports its own result, not a `PoisonError` for the first one's failure.
+    /// Take the lock even if the previous holder poisoned it, so this test reports its own result.
     pub(crate) fn guard() -> std::sync::MutexGuard<'static, ()> {
         GUARD.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -70,7 +57,7 @@ mod tests {
         rs.iter().flat_map(|p| p.to_bytes()).collect()
     }
 
-    /// A full record: every field set, to see each survive the wire.
+    /// Every field set, so each one has to survive the wire.
     fn full() -> ProvenanceRecord {
         let mut p = ProvenanceRecord::new(Rule::CapDerive as u8, Verdict::Admit as u8, 0x0A0B_0C0D, [0xC1, 0xC2, 0xC3]);
         p.seq = 0x1111_2222_3333;
@@ -89,8 +76,7 @@ mod tests {
         p
     }
 
-    /// The loopback: the request goes through the wire form to the server's
-    /// dispatcher, as the kernel would carry it.
+    /// Loopback: the request crosses the wire form into the server dispatcher.
     pub(crate) struct Loop<'a, S: Source>(pub(crate) &'a RefCell<Service<S>>);
 
     impl<S: Source> Transport for Loop<'_, S> {
@@ -101,7 +87,6 @@ mod tests {
         }
     }
 
-    /// The server's source with the sealed log's ring the tests hand it.
     pub(crate) type Bin = BinSource<crate::Ring>;
 
     fn served(rs: &[ProvenanceRecord]) -> RefCell<Service<Bin>> {
@@ -109,8 +94,6 @@ mod tests {
         s.load(&bytes(rs));
         RefCell::new(Service(s))
     }
-
-    // ── the codec ───────────────────────────────────────────────────────
 
     fn all_parts(p: &ProvenanceRecord) -> [[u64; REPLY_WORDS]; PARTS as usize] {
         [pack_part(p, 0).unwrap(), pack_part(p, 1).unwrap(), pack_part(p, 2).unwrap()]
@@ -150,8 +133,6 @@ mod tests {
         // A count wider than a byte cannot spill into the total.
         assert_eq!(unpack_count(pack_count(300, 7)), (300 & 0xff, 7));
     }
-
-    // ── the server and its decoder ──────────────────────────────────────
 
     fn refusals() -> Vec<ProvenanceRecord> {
         vec![
@@ -213,7 +194,6 @@ mod tests {
         assert_eq!(list(&c, &Filter::ANY, &mut ids).unwrap().1, 9);
     }
 
-    /// The decoder takes whole records and nothing else.
     #[test]
     fn the_decoder_keeps_whole_records_and_the_newest() {
         let mut b = bytes(&refusals());
@@ -233,8 +213,7 @@ mod tests {
         assert_eq!(s.total(), 0);
     }
 
-    /// A slot rewritten between the two parts: the client sees ids that
-    /// differ and says "not held" instead of joining halves of two decisions.
+    /// A rewrite between parts shows different ids, so the client says not held instead of joining two decisions.
     /// **Canary.** Skip the retry's id check in `fetch`: the halves join.
     #[test]
     fn a_rewrite_between_the_parts_is_not_joined() {
@@ -284,8 +263,6 @@ mod tests {
         let c = Late(vec![rec(5, Rule::CapDenial, Verdict::Deny, 1, [1, 1, 1]), rec(6, Rule::CapDenial, Verdict::Deny, 2, [2, 2, 2])]);
         assert_eq!(fetch(&c, 5).unwrap(), None);
     }
-
-    // ── the why tool ────────────────────────────────────────────────────
 
     fn args(a: &[&str]) -> Vec<Vec<u8>> {
         a.iter().map(|s| s.as_bytes().to_vec()).collect()
@@ -371,10 +348,7 @@ mod tests {
         assert!(out.contains("4 cap-denial deny tid=9") && !out.contains("deadline-admission"), "{out}");
     }
 
-    // ── the kernel's own query behind the interface ─────────────────────
-
-    /// `azos_decision`'s functions as a [`Source`]: what a kernel-hosted
-    /// placement of the interface answers from.
+    /// `azos_decision` as a [`Source`]: a kernel-hosted placement of the interface.
     struct Kernel;
     impl Source for Kernel {
         fn total(&self) -> u64 {
@@ -388,17 +362,12 @@ mod tests {
         }
     }
 
-    // Receipt-conditioned warrants (`b3.rs`): a child module, so it shares the
-    // kernel source, the loopback and the lock.
+    // Receipt-conditioned warrants (`b3.rs`) live here so they share the kernel source, the loopback, and the lock.
     mod b3 {
         include!("b3.rs");
     }
 
-    /// **A login is durable whatever the verdict.** With the ring off an
-    /// admitted session is held by id in the journal, like a refused attempt,
-    /// and another rule's admission is not; with the ring on every verdict is
-    /// held, so the query meets that admission too.
-    ///
+    /// Ring off: an admitted login is held by id like a refusal, and another rule's admission is not. Ring on: every verdict is held, so the query meets that admission too.
     /// **Canary.** Take `Rule::Login` out of `to_sink` in
     /// `azos_decision::record_keyed`: the admit is not held, red.
     #[test]
@@ -418,8 +387,7 @@ mod tests {
         assert_eq!(lookup(ids[1]).map(|p| p.verdict), Some(Verdict::Refuse as u8));
     }
 
-    /// A refusal the kernel's decision path recorded is explained by `why`
-    /// over the interface, with no ring and no file in between.
+    /// `why` explains a refusal the kernel recorded, with no ring and no file in between.
     /// **Canary.** Stop `durable` storing into the journal: the chain is
     /// "not held", red.
     #[test]
@@ -439,8 +407,7 @@ mod tests {
         assert_eq!(cli::run(&Cmd::Chain(id), &c, &mut out), Ok(0));
         assert!(out.contains("numbers   runtime_us=500 period_us=1000 available_us=0 reason=2(no-room)"), "{out}");
     }
-    /// A task killed for want of memory is a decision record naming the victim,
-    /// the reason, its Domain's charge and the Domain's pressure level.
+    /// A memory kill records the victim, the reason, the Domain's charge, and the Domain's pressure level.
     /// **Canary** `mem-kill-unrecorded-canary`: the kill leaves no record.
     #[test]
     fn a_memory_kill_is_a_record_of_its_victim() {
@@ -451,6 +418,49 @@ mod tests {
         let p = azos_decision::lookup(azos_decision::total()).expect("a kill is durable");
         assert_eq!((p.rule, p.verdict, p.subject), (Rule::MemKill as u8, Verdict::Refuse as u8, 4747));
         assert_eq!(p.n, [2, 321, 2]);
+        let mut out = String::new();
+        p.write_chain(&mut out).unwrap();
+        assert!(out.contains("rejected  let the task run on"), "{out}");
+    }
+
+    /// Each way a PCI function is kept off the bus records its requester id, the gate, why, and what stood at the time.
+    /// **Canary** `dma-gate-unrecorded-canary`: the gate leaves no record.
+    #[test]
+    fn dma_gate_records_its_function() {
+        use azos_decision::DmaGate as G;
+        let _g = guard();
+        let rid = |bus: u32, dev: u32, f: u32| bus << 8 | dev << 3 | f;
+        let gates = [(rid(0, 3, 0), G::MasterBefore, 0, 0b001), (rid(1, 0, 1), G::MasterAfter, 0, 0b110), (rid(2, 31, 7), G::Block, 9, 0)];
+        let before = azos_decision::total();
+        for (rid, gate, why, standing) in gates {
+            azos_decision::record_dma_gate(rid, gate, why, standing);
+        }
+        assert_eq!(azos_decision::total(), before + 3, "every gate was recorded");
+        for (i, (rid, gate, why, standing)) in gates.into_iter().enumerate() {
+            let p = azos_decision::lookup(before + 1 + i as u64).expect("a gate is durable");
+            assert_eq!((p.rule, p.verdict, p.subject), (Rule::DmaGate as u8, Verdict::Refuse as u8, rid));
+            assert_eq!(p.n, [gate as u64, why as u64, standing as u64]);
+        }
+        let mut out = String::new();
+        azos_decision::lookup(before + 3).unwrap().write_chain(&mut out).unwrap();
+        assert!(out.contains("rule      dma-gate\n") && out.contains("rejected  leave the function mastering the bus"), "{out}");
+    }
+
+    /// A real-time task's refused block request is a Deny of its tid with its base priority, the operation and the sector, kept in the ring and not in the durable journal.
+    #[cfg(feature = "ring")]
+    #[test]
+    fn ring_rt_block_io_denies() {
+        let _g = guard();
+        let before = azos_decision::total();
+        azos_decision::record(Rule::RtBlockIo, Verdict::Deny, 3131, [7, 1, 4096]);
+        let id = azos_decision::total();
+        assert_eq!(id, before + 1, "the refusal was recorded");
+        assert!(!azos_decision::durable_held(id), "a Deny stays in the ring");
+        let p = azos_decision::lookup(id).expect("the ring holds it");
+        assert_eq!((p.rule, p.verdict, p.subject, p.n), (Rule::RtBlockIo as u8, Verdict::Deny as u8, 3131, [7, 1, 4096]));
+        let mut out = String::new();
+        p.write_chain(&mut out).unwrap();
+        assert!(out.contains("rule      rt-block-io\n") && out.contains("rejected  let the task wait on the disk"), "{out}");
     }
 
     /// A record is stamped on TAI: the timebase's
@@ -472,9 +482,7 @@ mod tests {
         assert_eq!(p.clock_ns, 5_000_000_000 + TAI_OFFSET_NS);
     }
 
-    /// With `SEC_LOG` off there is no security ring: a safety refusal is still
-    /// a decision, kept whole in the journal, and the class it would be sealed
-    /// under does not depend on the build.
+    /// With `SEC_LOG` off a safety refusal stays whole in the journal, and its seal class does not depend on the build.
     #[test]
     #[cfg(not(feature = "seclog"))]
     fn a_safety_refusal_without_sec_log_stays_in_the_journal() {
@@ -487,11 +495,7 @@ mod tests {
         }
     }
 
-    /// The sealed log's reader of a durable receipt (`azos_seclog::receipt`)
-    /// reads what `ProvenanceRecord::to_compact` writes, every number whole and
-    /// the id's high half included, and matches it to the event it was written
-    /// for and to no other.
-    ///
+    /// `Receipt` reads `to_compact`: every number whole, the id's high half included, matching that event and no other.
     /// **Canary.** Change a width or an offset in `Receipt::from_parts`, or drop
     /// a field from `Receipt::is_of`: red.
     #[test]
@@ -542,8 +546,7 @@ mod tests {
         assert_eq!(Receipt::from_parts(&mixed), None, "a part of another receipt");
     }
 
-    /// A package refusal recorded with its origin keeps the package's id
-    /// prefix and its first row in the journal (the receipt `why` reads).
+    /// A package refusal keeps the package id prefix and its first row in the journal (the receipt `why` reads).
     /// **Canary.** Leave `durable` building the record from the numbers alone
     /// (the old sink): both fields read 0, red.
     #[test]
@@ -555,9 +558,7 @@ mod tests {
         assert_eq!((p.rule, p.topology_row_id, p.image_hash_prefix, p.n), (Rule::PackageInstall as u8, 12, 0x1122_3344_5566_7788, [0, 2, 3]));
     }
 
-    /// The SSH server's report of a decision names the `[login.NAME]` row of
-    /// the user in the journal's record (`record_keyed_with`), under the
-    /// caller's rate-cap share, and the sealed copy carries it.
+    /// `record_keyed_with` names the user's `[login.NAME]` row in the journal, under the caller's rate-cap share.
     /// **Canary.** `canary-keyed-origin`: the origin is dropped, red.
     #[test]
     fn a_keyed_login_record_keeps_the_users_row() {
@@ -595,10 +596,7 @@ mod tests {
         assert!(azos_decision::lookup(id + 1).is_none_or(|p| p.verdict == Verdict::Admit as u8), "an admit is not kept as a move");
     }
 
-    /// With the ring built, a decision is a record of the substrate's
-    /// decision ring: its envelope names the source, its rule and verdict
-    /// (the kind `logd` decodes) and its index (the id less one), and its
-    /// payload the subject and the three numbers; `get` reads the same back.
+    /// Envelope: source, rule and verdict (the kind `logd` decodes), index (the id less one). Payload: subject and the three numbers. `get` reads them back.
     /// **Canary.** Swap rule and verdict in `write`'s kind: the envelope
     /// assertion goes red.
     #[cfg(feature = "ring")]
@@ -621,6 +619,29 @@ mod tests {
         assert_eq!((r.rule, r.verdict, r.subject, r.n), (Rule::WaitCycle as u8, Verdict::Refuse as u8, 42, [7, 8, 9]));
     }
 
+    #[cfg(feature = "ring")]
+    #[test]
+    fn ring_read_distinguishes_pending_and_published_decisions() {
+        use azos_records::record::{Head, Read};
+        let _g = guard();
+        let writer = azos_records::writer(azos_records::SOURCE_DECISION).unwrap();
+        let pending = writer.head() + 1;
+        let head = Head {
+            kind: Rule::WaitCycle as u16 | (Verdict::Refuse as u16) << 8,
+            len: azos_records::DECISION_PAYLOAD as u16,
+            ..Default::default()
+        };
+        let seq = writer.publish(&head, |p| {
+            assert!(matches!(azos_decision::read_ring(pending), Err(Read::Pending)));
+            for (i, word) in [42, 7, 8, 9].into_iter().enumerate() {
+                p.word(i * 8, word);
+            }
+        });
+        assert_eq!(seq + 1, pending);
+        let record = azos_decision::read_ring(pending).unwrap();
+        assert_eq!((record.subject, record.n), (42, [7, 8, 9]));
+    }
+
     /// A decision stamped before the timebase runs at its rate (x86_64 until
     /// `timer_probe`) carries `FLAG_CLOCK_UNCALIBRATED`, so a reader knows its
     /// `ts` is not to be scaled. **Canary.** Leave the flags out of `write`'s
@@ -639,18 +660,8 @@ mod tests {
         assert_eq!(env.flags & azos_records::FLAG_CLOCK_UNCALIBRATED, azos_records::FLAG_CLOCK_UNCALIBRATED);
     }
 
-    /// **The journal keeps the last N durable records, however many ids the
-    /// ring's records claim in between.** With the ring built (the gate's dev
-    /// cell; this suite's `ring` feature, its own gate row) every verdict
-    /// claims an id, so a refusal after every `JOURNAL_ENTRIES - 1` wake
-    /// placements gets an id `JOURNAL_ENTRIES` past the one before: keyed by
-    /// id, every one of them took the same slot and only the newest was held.
-    /// Each is held by id (`lookup`, `durable_held`: the ring has long
-    /// overwritten them), and a query lists all of them though they are older
-    /// than the ids the ring spans; one durable record more, and exactly the
-    /// oldest is gone. Without the ring the ids are dense and it passes
-    /// either way.
-    ///
+    /// The journal keeps the last N durable records however many ids the ring claims between them. A refusal after every `JOURNAL_ENTRIES - 1` wake placements lands `JOURNAL_ENTRIES` past the previous id, so an id-keyed slot would keep only the newest.
+    /// Each stays held by id after the ring overwrites it, the query lists them all, and one more drops exactly the oldest. Without the ring the ids are dense and it passes either way.
     /// **Canary.** Take the journal slot by the id again (`p.seq %
     /// JOURNAL_ENTRIES` in `journal::store`, and `get` reading that slot): only
     /// the newest refusal is held, red.
@@ -804,6 +815,9 @@ mod tests {
             (Rule::WaitDepth, 105, "wait-depth"),
             (Rule::BootMetaRepair, 106, "boot-meta-repair"),
             (Rule::Partition, 107, "partition"),
+            (Rule::DmaGate, 108, "dma-gate"),
+            (Rule::RtOverrun, 109, "rt-overrun"),
+            (Rule::RtBlockIo, 110, "rt-block-io"),
         ];
         assert!(azos_decision::RULES.len() >= all.len(), "a pinned rule lost its entry");
         for &(rule, num, name) in all {
@@ -834,12 +848,8 @@ mod tests {
         assert!(azos_decision::RULES.get(azos_decision::RULES.len()).is_none());
     }
 
-    /// The enum and the table agree rule by rule, and the number is the place:
-    /// each variant of `Rule`, in the order the source gives them (an explicit
-    /// `= N` must be the next number), is named like the `RULES` entry at its
-    /// number, and there is an entry for every variant and a variant for every
-    /// entry. A merge that keeps two fronts' new rules in a different order in
-    /// the enum and in the table goes red here. **Canary.** Swap two new
+    /// Each `Rule` variant, in source order, is named like the `RULES` entry at its number. An explicit `= N` must be the next number, and every variant and entry has a match.
+    /// **Canary.** Swap two new
     /// variants of the enum, or two new entries of `RULES`: red.
     #[test]
     fn every_variant_sits_where_the_table_puts_it() {
@@ -871,16 +881,8 @@ mod tests {
         }
         assert_eq!(next, azos_decision::RULES.len(), "an entry of RULES without a variant");
     }
-    // ── the kernel's view of the records ────────────────────────────────
 
-    /// **The kernel's view and decisd's table are one Kconfig number.** The
-    /// records the admin region publishes (`DECISION_ROWS`,
-    /// `kernel/src/boot/inspect_views.rs`) and the records decisd decodes
-    /// (`bin::MAX`) are both `azos_decision::VIEW_ROWS`, Kconfig
-    /// `DECISION_VIEW_ROWS`: read here from the `.config` the build read
-    /// (`KCONFIG_CONFIG`, else the checkout's), and the kernel's constant
-    /// named in its source, which this suite cannot link.
-    ///
+    /// The admin region's `DECISION_ROWS` and decisd's `MAX` are both `azos_decision::VIEW_ROWS` (Kconfig `DECISION_VIEW_ROWS`), from the `.config` the build read (`KCONFIG_CONFIG`, else the checkout's). The kernel constant is named in source, which this suite cannot link.
     /// **Canary.** `MAX = 24` in decisd's `bin.rs`, built with a `.config`
     /// whose DECISION_VIEW_ROWS is not 24: red; `DECISION_ROWS = 24` in the
     /// kernel: red.
@@ -903,10 +905,7 @@ mod tests {
     }
 
 
-    /// The admin region's record slots as the kernel fills them
-    /// (`kernel/src/boot/inspect_views.rs`: `azos_decision::view_slot`, the
-    /// newest id per slot), for the records `rs` in order; `durable` says
-    /// which went down the durable path.
+    /// Fills the slots the way the kernel does (`view_slot`, newest id per slot), in order. `durable` marks the durable path.
     fn view(rs: &[(ProvenanceRecord, bool)], split: bool) -> Vec<ProvenanceRecord> {
         let mut slots: Vec<Option<ProvenanceRecord>> = vec![None; MAX];
         let mut nth = 0u64;
@@ -923,14 +922,7 @@ mod tests {
         slots.into_iter().flatten().collect()
     }
 
-    /// **A login stays in the view however many wake placements follow it.**
-    /// The ring (DECISION_RECORDS_DEV) records a placement on every
-    /// migrating wake; keyed by id alone, 24 of them push a login out of the
-    /// admin region's records, and `why list -r login` shows none though the
-    /// journal still holds it. With both kinds built, the durable records
-    /// keep half the slots, so the logins (always durable) and the refusals
-    /// are listed while the newest placements share the rest.
-    ///
+    /// Durable records keep half the slots, so logins (always durable) and refusals stay listed while wake placements share the rest. Keyed by id alone, the placements push the logins out.
     /// **Canary.** The view not split (`split` false, every record by id):
     /// no login is listed.
     #[test]
@@ -965,22 +957,14 @@ mod tests {
     }
 }
 
-/// The text the console-login gate rows (`login: console`, tools/gate/ci_check.sh)
-/// match in `why list -r login`: the line of an admitted session and of a
-/// refused attempt, as `ProvenanceRecord::write_line` renders them.
-///
+/// Gate rows (`login: console`) match these `write_line`s: an admitted session and a refused attempt.
 /// **Canary.** Rename a field of the `login` rule in `crates/core/decision`
 /// (`attempt` to `tries`): the gate rows' markers stop matching, and this
 /// test is red first.
 #[cfg(all(test, feature = "seclog"))]
 mod seclog;
 
-/// `why` says whether a decision is in the sealed security log (Kconfig
-/// `SEC_LOG`, `DECISD_SEAL_MARK`): the decision's event in the log's ring, and
-/// the first seal after it whose `through` (the first record it does not
-/// cover) is past it. The ring here is written by hand; `seclog.rs` reads the
-/// substrate's own.
-///
+/// `why` names the first seal whose `through` (the first record it does not cover) is past the decision's event (`SEC_LOG`, `DECISD_SEAL_MARK`). This ring is written by hand.
 /// **Canary.** `canary-seal-mark-covers-through` (a seal whose `through` is the
 /// record counts as covering it): the boundary test goes red.
 #[cfg(test)]
@@ -1077,8 +1061,7 @@ mod sealmark {
         assert_eq!(Mark::pack(Mark::Unavailable), [0; REPLY_WORDS], "a server without the op answers all zero");
     }
 
-    /// The first seal that covers the record is the one named, and `why`
-    /// ends the chain with it.
+    /// The first covering seal is the one named, and `why` ends the chain with it.
     #[test]
     fn sealmark_a_covering_seal_marks_the_decision_sealed() {
         let s = served(&[rec(5, Rule::AudioCapture)], Some(ring(&[(2, 1, 2, true), (4, 2, 4, true), (6, 3, 6, true)])));
@@ -1090,8 +1073,7 @@ mod sealmark {
         assert!(why(&s, 5).ends_with("  sealed    in seal 1 of this boot, advisory: forward-only did not take it (security record 3)\n"));
     }
 
-    /// `through` is the first record a seal does not cover: a seal through
-    /// the decision's own record leaves it to the next one.
+    /// `through` is the first record a seal does not cover, so a seal through this record leaves it pending.
     #[test]
     fn sealmark_a_seal_through_the_record_does_not_cover_it() {
         let s = served(&[rec(5, Rule::AudioCapture)], Some(ring(&[(4, 1, 3, true)])));
@@ -1101,8 +1083,7 @@ mod sealmark {
         assert_eq!(asked(&s, 5), Mark::Sealed { at: 3, seal: 2, backend: Backend::TpmNv as u8, hardware: true });
     }
 
-    /// A rule the log does not carry is never sealed, whatever the ring holds;
-    /// a security rule whose record the ring no longer holds is unknown.
+    /// A rule the log does not carry is never sealed. A security rule whose record is gone is unknown.
     #[test]
     fn sealmark_a_rule_the_log_does_not_carry_is_never_sealed() {
         let s = served(&[rec(5, Rule::Placement), rec(9, Rule::CamCapture)], Some(ring(&[(4, 1, 4, true)])));
@@ -1112,8 +1093,7 @@ mod sealmark {
         assert_eq!(asked(&s, 77), Mark::NotHeld);
     }
 
-    /// Off (no record region granted): the server says it reads no log, and
-    /// `why` says so instead of guessing.
+    /// With no ring granted, the server says it reads no log and `why` says so instead of guessing.
     #[test]
     fn sealmark_without_the_ring_the_server_reads_no_log() {
         let s = served(&[rec(5, Rule::AudioCapture)], None);
@@ -1150,9 +1130,7 @@ mod login_lines {
     }
 
 
-    /// The rules whose records the sealed security log copies, and their
-    /// class: every verdict alike, a `RefusalLimited` report as `limited`
-    /// when the rule it held back is one of them, and nothing else.
+    /// These rules go into the sealed log, every verdict alike, and nothing else does. `RefusalLimited` is `limited` only when the rule it held back is one of them.
     #[test]
     fn the_security_rules_and_their_classes() {
         use azos_decision::SecClass as C;
@@ -1175,6 +1153,7 @@ mod login_lines {
             (Rule::UsbAuthorize, C::Usb),
             (Rule::HardeningFallback, C::Hardening),
             (Rule::Partition, C::Hardening),
+            (Rule::DmaGate, C::Hardening),
         ];
         for (r, c) in want {
             assert_eq!(r.security_class(0), Some(c), "{r:?}");
@@ -1187,13 +1166,10 @@ mod login_lines {
     }
 }
 
-/// The rule numbers set aside for the lines that move, lend, confirm and
-/// forget are a block at the top of the byte: no rule has one, no table row
-/// names one, and the table stays below them.
-///
+/// Move, lend, confirm, and forget occupy a block at the top of the byte. No rule has one, no table row names one, and the table stays below them.
 /// **Canary.** `reserved-rule-known-canary`: a reserved number names a rule.
 #[test]
-fn reserved_rule_numbers_name_no_rule() {
+fn reserved_numbers_name_no_rule() {
     use azos_decision::reserved_rule as r;
     let all = [
         r::MOVE, r::RETURN, r::HOME_TRANSFER, r::FENCE, r::LEASE_GRANT, r::LEASE_EXPIRY, r::RELOCATE_ASK, r::RELOCATE_ANSWER,

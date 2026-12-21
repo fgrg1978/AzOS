@@ -113,7 +113,8 @@ fn a_device_with_no_medium_is_refused_before_anything_is_written() {
     assert!(d.log.is_empty());
 }
 
-#[allow(dead_code, unused_imports)]
+#[expect(dead_code, reason = "the durability tests reuse azvol for its barrier calls")]
+#[expect(unused_imports, reason = "the durability tests reuse azvol for its barrier calls")]
 #[path = "../../../../crates/fs/src/azvol/mod.rs"]
 mod azvol;
 

@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A scripted TPM: one TIS/FIFO state machine, reached directly, through an
-//! MMIO window or through a SPI bus. Each command it receives is compared to
-//! the script's next command and answered with the script's response; every
-//! protocol violation by the driver is logged instead of panicking, so a test
-//! can assert on the log.
+//! One scripted TIS/FIFO TPM, reached directly, through an MMIO window or through a SPI bus.
+//! Each command is compared to the script's next command and answered with the script's response. Protocol violations are logged instead of panicking, so a test can assert on the log.
 
 use azos_drvkit::{Mmio, Width};
 use azos_devif::i2c::Bytes;
@@ -19,6 +16,10 @@ use std::rc::Rc;
 pub fn h(s: &str) -> Vec<u8> {
     s.split_whitespace().map(|x| u8::from_str_radix(x, 16).unwrap()).collect()
 }
+
+pub const LIMITS_CMD: &str = "80 01 00 00 00 16 00 00 01 7A 00 00 00 06 00 00 01 1E 00 00 00 0F";
+pub const LIMITS_RSP: &str =
+    "80 01 00 00 00 2B 00 00 00 00 00 00 00 00 06 00 00 00 03 00 00 01 1E 00 00 10 00 00 00 01 1F 00 00 10 00 00 00 01 2C 00 00 04 00";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
@@ -48,8 +49,7 @@ pub struct Dev {
     /// dataAvail drops after this many response bytes.
     pub truncate_at: Option<usize>,
     pub script: VecDeque<(Vec<u8>, Vec<u8>)>,
-    /// Answers every command itself (a model of the TPM's state) instead of the
-    /// script.
+    /// Answers every command itself (a model of the TPM's state) instead of the script.
     pub responder: Option<Box<dyn FnMut(&[u8]) -> Vec<u8>>>,
     pub seen: Vec<Vec<u8>>,
     pub violations: Vec<String>,
@@ -277,22 +277,21 @@ impl Dev {
         }
         let got = std::mem::take(&mut self.rx);
         self.seen.push(got.clone());
-        if let Some(f) = self.responder.as_mut() {
+        if got == h(LIMITS_CMD) && !self.script.front().is_some_and(|(cmd, _)| *cmd == got) {
+            self.rsp = h(LIMITS_RSP);
+        } else if let Some(f) = self.responder.as_mut() {
             self.rsp = f(&got);
-            self.rpos = 0;
-            self.polls_left = self.exec_polls;
-            self.state = State::Execution;
-            return;
-        }
-        match self.script.pop_front() {
-            Some((cmd, rsp)) if cmd == got => self.rsp = rsp,
-            Some((cmd, _)) => {
-                self.v(&format!("command mismatch: want {cmd:02x?} got {got:02x?}"));
-                self.rsp = h("80 01 00 00 00 0A 00 00 01 01");
-            }
-            None => {
-                self.v(&format!("unscripted command {got:02x?}"));
-                self.rsp = h("80 01 00 00 00 0A 00 00 01 01");
+        } else {
+            match self.script.pop_front() {
+                Some((cmd, rsp)) if cmd == got => self.rsp = rsp,
+                Some((cmd, _)) => {
+                    self.v(&format!("command mismatch: want {cmd:02x?} got {got:02x?}"));
+                    self.rsp = h("80 01 00 00 00 0A 00 00 01 01");
+                }
+                None => {
+                    self.v(&format!("unscripted command {got:02x?}"));
+                    self.rsp = h("80 01 00 00 00 0A 00 00 01 01");
+                }
             }
         }
         self.rpos = 0;
@@ -325,7 +324,6 @@ impl Clock for FakeClock {
     }
 }
 
-/// The device reached straight through the register trait.
 pub struct Direct(pub SharedDev);
 
 impl TisRegs for Direct {
@@ -340,7 +338,6 @@ impl TisRegs for Direct {
     }
 }
 
-/// Lets a test pick the transport at run time.
 pub struct Dyn(pub Box<dyn TisRegs>);
 
 impl TisRegs for Dyn {
@@ -409,8 +406,7 @@ enum Phase {
     Data,
 }
 
-/// A TPM on a SPI bus: PTP framing, `wait_states` zero bytes before the ready
-/// byte, chip select checked.
+/// A TPM on a SPI bus: PTP framing, `wait_states` zero bytes before the ready byte, chip select checked.
 pub struct FakeSpi {
     pub dev: SharedDev,
     pub wait_states: usize,
@@ -560,14 +556,12 @@ impl SpiModel for FakeSpi {
     }
 }
 
-/// A SPI bus as a chip select and a full-duplex byte exchange.
 pub trait SpiModel {
     fn select(&mut self, on: bool);
     fn xfer(&mut self, tx: &[u8], rx: &mut [u8]) -> Result<(), BusError>;
 }
 
-/// A [`SpiModel`] served as the `Spi` interface: `hold_cs` is the select,
-/// `transfer` is the exchange, a refused exchange is `FAULT`.
+/// A [`SpiModel`] served as the `Spi` interface: `hold_cs` is the select, `transfer` is the exchange, a refused exchange is `FAULT`.
 pub struct Served<M: SpiModel>(pub M);
 
 impl<M: SpiModel> Spi for Served<M> {
@@ -598,8 +592,7 @@ impl<M: SpiModel> Spi for Served<M> {
     }
 }
 
-/// What the TPM driver is given in the kernel's place: the model behind the
-/// interface's direct-call stub.
+/// What the TPM driver is given in the kernel's place: the model behind the interface's direct-call stub.
 pub type OnBus<M> = SpiDirect<Served<M>>;
 
 pub fn on_bus<M: SpiModel>(model: M) -> OnBus<M> {

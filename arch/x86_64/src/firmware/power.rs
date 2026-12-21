@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! S5 writes `SLP_TYP` then `SLP_EN`. Reset tries RESET_REG, port `0xCF9`, the 8042, then the caller triple-faults.
+//! S5 writes `SLP_TYP`, then `SLP_EN`. Reset tries RESET_REG, port `0xCF9`, then the 8042. The caller triple-faults if the CPU is still running.
 
 use super::acpi::{Fadt, Gas, FADT_HW_REDUCED, FADT_RESET_REG_SUP};
 
@@ -14,36 +14,36 @@ pub trait PowerIo {
     fn delay_us(&mut self, us: u64);
 }
 
-/// PM1 control: SCI_EN (bit 0), SLP_TYP (bits 12:10), SLP_EN (bit 13).
+/// PM1 control: SCI_EN is bit 0, SLP_TYP is bits 12:10, SLP_EN is bit 13.
 const PM1_SCI_EN: u16 = 1 << 0;
 const PM1_SLP_TYP_SHIFT: u16 = 10;
 const PM1_SLP_TYP: u16 = 7 << PM1_SLP_TYP_SHIFT;
 const PM1_SLP_EN: u16 = 1 << 13;
-/// Sleep control register: SLP_TYP (bits 4:2), SLP_EN (bit 5).
+/// Sleep-control register: SLP_TYP is bits 4:2, SLP_EN is bit 5.
 const SLEEP_CTL_SLP_TYP_SHIFT: u8 = 2;
 const SLEEP_CTL_SLP_EN: u8 = 1 << 5;
 const SCI_EN_WAIT_MS: u64 = 3000;
 const STEP_WAIT_US: u64 = 50_000;
 
-/// The reset control register of the PC chipset (Intel PCH, AMD FCH):
-/// bit 1 SYS_RST, bit 2 RST_CPU, bit 3 FULL_RST.
+/// Reset control on a PC chipset (Intel PCH, AMD FCH).
+/// Bit 1 is SYS_RST, bit 2 RST_CPU, bit 3 FULL_RST.
 const CF9: u16 = 0xCF9;
 const CF9_SYS_RST: u8 = 1 << 1;
 const CF9_RESET: u8 = 0x0E;
-/// The 8042: status (bit 1 input buffer full) and command port, and its
-/// pulse-reset-line command.
+/// 8042 status and command port. Bit 1 means the input buffer is full.
+/// `0xFE` pulses the reset line.
 const KBC_PORT: u16 = 0x64;
 const KBC_IBF: u8 = 1 << 1;
 const KBC_PULSE_RESET: u8 = 0xFE;
 const KBC_WAIT_POLLS: u32 = 10_000;
-/// PCI configuration mechanism #1 (a RESET_REG in PCI configuration space).
+/// PCI configuration mechanism #1, for a RESET_REG that lives in config space.
 const PCI_CONFIG_ADDRESS: u16 = 0xCF8;
 const PCI_CONFIG_DATA: u16 = 0xCFC;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
     NoFadt,
-    /// No `\_S5` the scan can read without AML. Guessing `SLP_TYP` is refused.
+    /// No `\_S5` readable without an AML interpreter. `SLP_TYP` is not guessed.
     NoS5,
     NoRegister,
     Space(u8),
@@ -61,8 +61,7 @@ fn write_gas8(io: &mut impl PowerIo, g: Gas, v: u8) -> bool {
             io.outb(g.addr as u16, v);
             true
         }
-        // Bus 0 (ACPI 6.x §5.2.3.2): device bits 47:32, function 31:16,
-        // register 15:0.
+        // Bus 0 only (ACPI §5.2.3.2). Device is bits 47:32, function 31:16, register 15:0.
         Gas::PCI_CONFIG => {
             let (dev, func, reg) = ((g.addr >> 32) & 0x1F, (g.addr >> 16) & 0x7, g.addr & 0xFF);
             io.outl(PCI_CONFIG_ADDRESS, 1 << 31 | (dev as u32) << 11 | (func as u32) << 8 | (reg as u32 & 0xFC));
@@ -98,8 +97,8 @@ pub fn power_off(fadt: Option<&Fadt>, io: &mut impl PowerIo) -> Refused {
                 io.delay_us(1000);
             }
         }
-        // As Linux's `acpi_hw_legacy_sleep`: SLP_TYP first, then SLP_EN,
-        // each to PM1a then PM1b; the other bits as the machine has them.
+        // Same order as Linux `acpi_hw_legacy_sleep`: SLP_TYP, then SLP_EN,
+        // PM1a before PM1b. Every other bit stays as the machine left it.
         let typed = |cur: u16, typ: u8| cur & !(PM1_SLP_TYP | PM1_SLP_EN) | (typ as u16 & 7) << PM1_SLP_TYP_SHIFT;
         let va = typed(io.inw(a), typ_a);
         let vb = b.map(|b| (b, typed(io.inw(b), typ_b)));
@@ -122,13 +121,13 @@ pub fn reset(fadt: Option<&Fadt>, io: &mut impl PowerIo) {
             io.delay_us(STEP_WAIT_US);
         }
     }
-    // As Linux's `reboot=pci`: SYS_RST alone, then the full reset with it.
+    // Same order as Linux `reboot=pci`: SYS_RST alone, then the full reset.
     let cf9 = io.inb(CF9) & !CF9_RESET;
     io.outb(CF9, cf9 | CF9_SYS_RST);
     io.delay_us(50);
     io.outb(CF9, cf9 | CF9_RESET);
     io.delay_us(STEP_WAIT_US);
-    // An ACPI 1.0 table, or none at all, describes a PC AT: the 8042 is there.
+    // ACPI 1.0, or no FADT at all, means a PC AT. The 8042 is present.
     if fadt.map_or(true, Fadt::has_8042) {
         for _ in 0..KBC_WAIT_POLLS {
             if io.inb(KBC_PORT) & KBC_IBF == 0 {
@@ -141,7 +140,7 @@ pub fn reset(fadt: Option<&Fadt>, io: &mut impl PowerIo) {
     }
 }
 
-/// Boot reserves these so a ring-3 port grant cannot reset or power off the machine.
+/// Boot reserves these ports. A ring-3 grant must not be able to reset the machine or power it off.
 pub fn for_each_io_port(fadt: Option<&Fadt>, mut f: impl FnMut(u16, u16)) {
     let port = |p: u32| (p != 0 && p <= 0xFFFF).then_some(p as u16);
     if let Some(fadt) = fadt {

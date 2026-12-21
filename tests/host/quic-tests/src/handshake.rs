@@ -15,8 +15,9 @@ use bytes::BytesMut;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::server::AlwaysResolvesServerRawPublicKeys;
-use rustls::sign::CertifiedKey;
-use rustls::CipherSuite;
+use rustls::server::ParsedCertificate;
+use rustls::sign::{CertifiedKey, SigningKey};
+use rustls::{CipherSuite, NamedGroup};
 use quinn_proto::{
     ClientConfig, Connection, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointConfig, Event, ServerConfig, StreamEvent, StreamId, TransportConfig,
 };
@@ -159,6 +160,32 @@ fn run(c: &mut End, s: &mut End, mut now: Instant, rounds: usize) -> Instant {
     now
 }
 
+fn raw_key_end(p: Arc<CryptoProvider>, spki: &[u8], signer: Arc<dyn SigningKey>) -> End {
+    let certified = CertifiedKey::new(vec![CertificateDer::from(spki.to_vec())], signer);
+    let mut config = rustls::ServerConfig::builder_with_provider(p)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(Arc::new(certified))));
+    config.send_tls13_tickets = 0;
+    let crypto = Arc::new(QuicServerConfig::new(Arc::new(config)).unwrap());
+    let cfg = ServerConfig::new(crypto, Arc::new(TokenKey::random().unwrap()));
+    End { ep: endpoint(Some(Arc::new(cfg))), conn: None, addr: B.parse().unwrap(), connected: false, lost: false, got: vec![], open: vec![], partial: HashMap::new() }
+}
+
+fn ed25519_key(seed: u8) -> Arc<dyn SigningKey> {
+    let mut pkcs8 = vec![0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
+    pkcs8.extend_from_slice(&[seed; 32]);
+    suite::provider().key_provider.load_private_key(PrivatePkcs8KeyDer::from(pkcs8).into()).unwrap()
+}
+
+fn connects(client: Arc<CryptoProvider>, mut s: End) -> bool {
+    let now = Instant::now();
+    let mut c = client_end(client, now);
+    run(&mut c, &mut s, now, 200);
+    c.connected && s.connected
+}
+
 fn pair_with(p: Arc<CryptoProvider>) -> (End, End, Instant) {
     let id = Identity::from_seed(&[7; 32]).unwrap();
     let now = Instant::now();
@@ -209,22 +236,8 @@ fn a_handshake_completes_and_streams_carry_data_both_ways() {
 #[test]
 fn a_server_that_signs_with_another_key_than_it_presents_does_not_connect() {
     let provider = suite::provider();
-    let signer = {
-        let mut pkcs8 = vec![0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
-        pkcs8.extend_from_slice(&[7; 32]);
-        provider.key_provider.load_private_key(PrivatePkcs8KeyDer::from(pkcs8).into()).unwrap()
-    };
     let presented = Identity::from_seed(&[9; 32]).unwrap();
-    let certified = CertifiedKey::new(vec![CertificateDer::from(presented.spki().to_vec())], signer);
-    let mut config = rustls::ServerConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(Arc::new(certified))));
-    config.send_tls13_tickets = 0;
-    let crypto = Arc::new(QuicServerConfig::new(Arc::new(config)).unwrap());
-    let cfg = ServerConfig::new(crypto, Arc::new(TokenKey::random().unwrap()));
-    let mut s = End { ep: endpoint(Some(Arc::new(cfg))), conn: None, addr: B.parse().unwrap(), connected: false, lost: false, got: vec![], open: vec![], partial: HashMap::new() };
+    let mut s = raw_key_end(provider.clone(), presented.spki(), ed25519_key(7));
     let now = Instant::now();
     let mut c = client_end(provider, now);
     run(&mut c, &mut s, now, 200);
@@ -298,4 +311,54 @@ fn a_datagram_altered_on_the_way_is_not_accepted() {
     }
     assert!(damaged >= 2, "the client sent nothing to damage ({damaged}): the test would pass for any adaptor");
     assert!(!c.connected && !s.connected, "a handshake finished on datagrams that fail authentication");
+}
+
+const NIST: [NamedGroup; 2] = [NamedGroup::secp256r1, NamedGroup::secp384r1];
+const X25519: [NamedGroup; 1] = [NamedGroup::X25519];
+const ECDSA: &[u8] = include_bytes!("../../tls-tests/pki/ecdsa.der");
+const ECDSA_KEY: &[u8] = include_bytes!("../../tls-tests/pki/ecdsa_key.der");
+
+/// Our QUIC suites and key loader with the upstream provider's verifiers and only `groups`.
+fn upstream(groups: &[NamedGroup]) -> Arc<CryptoProvider> {
+    let up = rustls_rustcrypto::provider();
+    Arc::new(CryptoProvider {
+        kx_groups: up.kx_groups.into_iter().filter(|g| groups.contains(&g.name())).collect(),
+        signature_verification_algorithms: up.signature_verification_algorithms,
+        ..suite::provider().as_ref().clone()
+    })
+}
+
+/// **Canary `canary-nist`:** P-256 and P-384 are back in our provider and the refusal connects.
+#[test]
+fn nist_only_client_is_refused() {
+    let id = Identity::from_seed(&[7; 32]).unwrap();
+    assert!(connects(upstream(&X25519), server_end(suite::provider(), &id)));
+    assert!(!connects(upstream(&NIST), server_end(suite::provider(), &id)));
+}
+
+/// **Canary `canary-nist`:** as above.
+#[test]
+fn nist_only_server_is_refused() {
+    let id = Identity::from_seed(&[7; 32]).unwrap();
+    assert!(connects(suite::provider(), server_end(upstream(&X25519), &id)));
+    assert!(!connects(suite::provider(), server_end(upstream(&NIST), &id)));
+}
+
+/// **Canary `canary-nist`:** our client verifies ECDSA again.
+#[test]
+fn ecdsa_raw_key_is_refused() {
+    let ecdsa = rustls_rustcrypto::provider().key_provider.load_private_key(PrivatePkcs8KeyDer::from(ECDSA_KEY.to_vec()).into()).unwrap();
+    let spki = ParsedCertificate::try_from(&CertificateDer::from(ECDSA)).unwrap().subject_public_key_info();
+    let ed = Identity::from_seed(&[7; 32]).unwrap();
+    assert!(connects(suite::provider(), raw_key_end(upstream(&X25519), ed.spki(), ed25519_key(7))));
+    assert!(!connects(suite::provider(), raw_key_end(upstream(&X25519), spki.as_ref(), ecdsa)));
+}
+
+/// **Canary `canary-nist`:** our key loader takes the ECDSA key again.
+#[test]
+fn ecdsa_key_is_refused() {
+    Identity::from_seed(&[7; 32]).expect("the Ed25519 identity loads");
+    for p in [suite::provider(), suite::provider_only(CipherSuite::TLS13_CHACHA20_POLY1305_SHA256)] {
+        p.key_provider.load_private_key(PrivatePkcs8KeyDer::from(ECDSA_KEY.to_vec()).into()).map(|_| ()).expect_err("an ECDSA P-256 key must be refused");
+    }
 }

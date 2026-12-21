@@ -35,6 +35,8 @@ the `--report` total at the release commit.
   unsafe_budget.py --report     per-crate table and total
   unsafe_budget.py --self-test  the tool's own canaries, on fixtures
 """
+import area_tables
+
 import bisect
 import json
 import os
@@ -509,25 +511,24 @@ def read_baseline(path):
     """-> (rows, totals): rows {crate: {FIELDS..., forbid: 0|1, share: int|None}},
     totals {name: per mille}."""
     base, tot = {}, {}
-    with open(path, encoding="utf-8") as f:
-        for no, line in enumerate(f, 1):
-            line = line.rstrip("\n")
-            if not line or line.startswith("#"):
-                continue
-            cols = line.split("\t")
-            if cols[0].startswith("@"):
-                if len(cols) != 2 or cols[0][1:] not in TOTALS or not cols[1].isdigit():
-                    raise SystemExit(f"{path}:{no}: want @<{'|'.join(TOTALS)}><TAB>per-mille, got {line!r}")
-                tot[cols[0][1:]] = int(cols[1])
-                continue
-            if (len(cols) != 1 + len(COLS) or not all(c.isdigit() for c in cols[1:-1])
-                    or cols[-2] not in ("0", "1") or not (cols[-1].isdigit() or cols[-1] == "-")):
-                raise SystemExit(f"{path}:{no}: want crate<TAB>{'<TAB>'.join(COLS)}, got {line!r}")
-            if cols[0] in base:
-                raise SystemExit(f"{path}:{no}: duplicate crate {cols[0]}")
-            row = dict(zip(COLS, map(int, cols[1:-1])))
-            row["share"] = None if cols[-1] == "-" else int(cols[-1])
-            base[cols[0]] = row
+    for no, line in enumerate(area_tables.lines(path), 1):
+        line = line.rstrip("\n")
+        if not line or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if cols[0].startswith("@"):
+            if len(cols) != 2 or cols[0][1:] not in TOTALS or not cols[1].isdigit():
+                raise SystemExit(f"{path}:{no}: want @<{'|'.join(TOTALS)}><TAB>per-mille, got {line!r}")
+            tot[cols[0][1:]] = int(cols[1])
+            continue
+        if (len(cols) != 1 + len(COLS) or not all(c.isdigit() for c in cols[1:-1])
+                or cols[-2] not in ("0", "1") or not (cols[-1].isdigit() or cols[-1] == "-")):
+            raise SystemExit(f"{path}:{no}: want crate<TAB>{'<TAB>'.join(COLS)}, got {line!r}")
+        if cols[0] in base:
+            raise SystemExit(f"{path}:{no}: duplicate crate {cols[0]}")
+        row = dict(zip(COLS, map(int, cols[1:-1])))
+        row["share"] = None if cols[-1] == "-" else int(cols[-1])
+        base[cols[0]] = row
     return base, tot
 
 
@@ -549,15 +550,14 @@ HEADER = (
 
 def write_baseline(path, cur):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(HEADER)
-        for cr, v in cur.items():
-            s = share(v)
-            f.write(cr + "\t" + "\t".join(str(v[k]) for k in FIELDS) + "\t%d\t%s\n"
+    rows = []
+    for cr, v in cur.items():
+        s = share(v)
+        rows.append(cr + "\t" + "\t".join(str(v[k]) for k in FIELDS) + "\t%d\t%s\n"
                     % (v["forbid"], "-" if s is None else s))
-        t = totals(cur)
-        for k in TOTALS:
-            f.write(f"@{k}\t{t[k]}\n")
+    t = totals(cur)
+    rows.extend(f"@{k}\t{t[k]}\n" for k in TOTALS)
+    area_tables.write(path, HEADER, rows)
 
 
 def compare(base, cur, base_tot=None):
@@ -607,7 +607,7 @@ def compare(base, cur, base_tot=None):
 
 def check(root, kernel=None):
     path = os.path.join(root, BASELINE)
-    if not os.path.isfile(path):
+    if not area_tables.exists(path):
         print(f"FAIL: {BASELINE} is missing (python3 tools/lint/unsafe_budget.py --update)")
         return 1
     base, base_tot = read_baseline(path)

@@ -24,7 +24,7 @@ linked = ["dep:azos_ina219"]
 # The host of INA219.AZ (Kconfig DRV_INA219_PLACEMENT_MODULE): built with
 # `--no-default-features --features az`, no chip logic linked.
 az = ["dep:azos_azmod", "dep:azos_drvkit", "dep:azos_relobj"]
-# Gate canary: the sampling loop turns without blocking while the endpoint
+# Gate canary: the sampling loop turns without blocking while the main
 # thread still serves (ring3_drv_smoke's idle entry bound must fail, and only
 # it). Built with `make INA_DRV_FEATURES=serve-spin-canary`.
 serve-spin-canary = []

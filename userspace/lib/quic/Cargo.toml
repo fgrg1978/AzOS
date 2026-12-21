@@ -12,7 +12,7 @@ path = "src/lib.rs"
 
 [dependencies]
 azos_rpc = { path = "../rpc" }
-# `NoRsaKeys`, the key provider without RSA (deny.toml: RUSTSEC-2023-0071).
+# The base provider: X25519 and Ed25519 only.
 azos_tls = { path = "../tls" }
 quinn-proto = { version = "0.11", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["std"] }
@@ -31,9 +31,12 @@ getrandom04 = { package = "getrandom", version = "0.4", default-features = false
 bytes = "1"
 
 [features]
-# Canary of the host suite (tests/host/quic-tests): the provider's own key loader, which tries RSA first;
-# the test that refuses an RSA key must fail. Never in a shipped build.
-canary-rsa-keys = []
+# Canaries of the host suite (tests/host/quic-tests), the azos_tls ones. Never in a shipped build.
+canary-rsa-keys = ["azos_tls/canary-rsa-keys"]
+canary-nist = ["azos_tls/canary-nist"]
+# Canary of the same suite: every CRYPTO read claims the Initial space, so a fragment left across a space change is accepted;
+# the test that refuses it must fail. Never in a shipped build.
+canary-flat-space = []
 
 # rustls-rustcrypto 0.0.2-alpha pulls rustls-webpki 0.102 (RustSec); the local copy takes the
 # algorithm identifiers from rustls-pki-types instead (third_party/patches/rustls-rustcrypto).

@@ -146,7 +146,7 @@ pub struct DeviceDesc {
 }
 
 impl DeviceDesc {
-    /// Endpoint 0 max packet in bytes. 0 for a value the specification does not allow, and that 0 must not be applied.
+    /// Endpoint 0 max packet in bytes. 0 means the descriptor value is illegal and must not be programmed.
     pub fn ep0_mps(&self) -> u16 {
         ep0_mps_of(self.bcd_usb, self.max_packet0)
     }
@@ -228,9 +228,9 @@ pub struct InterfaceDesc {
     pub i_interface: u8,
     pub endpoints: [EndpointDesc; MAX_EPS],
     pub num_endpoints: u8,
-    /// Alternate settings other than 0. The core configures setting 0; another is SET_INTERFACE. Only one setting's endpoints are kept ([`InterfaceDesc::alt_setting`]).
+    /// Alternates besides 0. The core configures setting 0; any other needs SET_INTERFACE. The interface table keeps one setting's endpoints ([`InterfaceDesc::alt_setting`]).
     pub alternates: u8,
-    /// Setting `endpoints` belong to: 0, or the first alternate that has endpoints when setting 0 has none (CDC data, audio streaming). Select it with SET_INTERFACE before a pipe.
+    /// Which setting `endpoints` belong to: 0, or the first alternate that has endpoints when setting 0 has none (CDC data, audio streaming). Send SET_INTERFACE before opening a pipe.
     pub alt_setting: u8,
 }
 
@@ -240,7 +240,7 @@ impl InterfaceDesc {
     }
 }
 
-/// An endpoint of an alternate setting (setting 1 and up) of an interface.
+/// One endpoint from an alternate setting (1 and up).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AltEndpoint {
     pub iface: u8,
@@ -273,7 +273,7 @@ impl ConfigDesc {
         &self.alt_endpoints[..self.num_alt_endpoints as usize]
     }
 
-    /// Endpoint `address` of setting `alt` of interface `iface`. Setting 0 is the interface's own table.
+    /// Endpoint `address` on setting `alt` of interface `iface`. Setting 0 lives in the interface's own table.
     pub fn endpoint(&self, iface: u8, alt: u8, address: u8) -> Option<EndpointDesc> {
         if alt == 0 {
             let i = self.interfaces().iter().find(|i| i.number == iface)?;
@@ -307,7 +307,7 @@ fn endpoint_from(d: &[u8]) -> EndpointDesc {
     }
 }
 
-/// [`DescError::Truncated`] when a length is under 2 or past the end.
+/// A length under 2, or past the end, fails the whole configuration.
 pub fn parse_config(b: &[u8]) -> Result<ConfigDesc, DescError> {
     let (c, err) = parse_config_lenient(b);
     match err {
@@ -316,7 +316,7 @@ pub fn parse_config(b: &[u8]) -> Result<ConfigDesc, DescError> {
     }
 }
 
-/// As [`parse_config`], but keeps what was read before a damaged descriptor.
+/// Like [`parse_config`], but keeps what was read before a damaged descriptor.
 pub fn parse_config_lenient(b: &[u8]) -> (Option<ConfigDesc>, Option<DescError>) {
     if b.len() < 9 || b[0] < 9 {
         return (None, Some(DescError::Truncated));
@@ -333,11 +333,11 @@ pub fn parse_config_lenient(b: &[u8]) -> (Option<ConfigDesc>, Option<DescError>)
         ..ConfigDesc::default()
     };
     let mut off = b[0] as usize;
-    // Interface the following endpoints belong to. None for an alternate setting or a dropped interface.
+    // Interface the following endpoints belong to. None on an alternate, or when the interface did not fit.
     let mut cur: Option<usize> = None;
     let mut cur_alt = 0u8;
     let mut last_ep: Option<(usize, usize)> = None;
-    // (interface, setting) whose endpoints are going into the alternate table.
+    // Alternate whose endpoints go in the side table.
     let mut alt_cur: Option<(u8, u8)> = None;
     let mut last_alt_ep: Option<usize> = None;
     while off < total {
@@ -353,7 +353,7 @@ pub fn parse_config_lenient(b: &[u8]) -> (Option<ConfigDesc>, Option<DescError>)
                 let (num, alt) = (d[2], d[3]);
                 alt_cur = if alt != 0 && c.interfaces().iter().any(|i| i.number == num) { Some((num, alt)) } else { None };
                 if alt != 0 {
-                    // An alternate of an interface already listed. If setting 0 has no endpoints, the first alternate that has some fills it.
+                    // Alternate of an interface already kept. If setting 0 has no endpoints, the first alternate that has some is stored there.
                     cur = None;
                     if let Some(i) = c.interfaces().iter().position(|i| i.number == num) {
                         c.interfaces[i].alternates = c.interfaces[i].alternates.saturating_add(1);
@@ -493,7 +493,7 @@ pub fn parse_bos(b: &[u8]) -> Result<Bos, DescError> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HubDesc {
     pub ports: u8,
-    /// wHubCharacteristics.
+    /// Raw wHubCharacteristics from the hub descriptor.
     pub characteristics: u16,
     /// Milliseconds from port power-on until power is good (bPwrOn2PwrGood is in 2 ms units).
     pub power_good_ms: u16,

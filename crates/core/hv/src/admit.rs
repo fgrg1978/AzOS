@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Boot admission of the topology's guest rows: whether this machine, in
-//! this role, can host them. [`admit`] answers once, before any VM exists.
-//!
-//! Role `none` refuses every row. No hypervisor extension refuses them. vCPUs
-//! may use only harts with no deadline reservation; static pins one hart each,
-//! hosted shares them. Guest RAM must fit free memory and
-//! [`HostFacts::max_guest_mib`]. A backend nobody serves refuses the row.
+//! Can this machine, in this role, host the topology's guest rows? [`admit`] answers once, before any VM exists.
 
 use azos_arch_api::HvStatus;
 use azos_topology::GuestSpec;
@@ -14,7 +8,6 @@ use azos_topology::GuestSpec;
 use crate::backend::Backend;
 use crate::vm::{MAX_VCPUS, MAX_VMS};
 
-/// Whether `name` is a [`crate::backend::Backend`]. Anything else is refused.
 pub fn is_known_device(name: &[u8]) -> bool {
     Backend::from_name(name).is_some()
 }
@@ -22,11 +15,10 @@ pub fn is_known_device(name: &[u8]) -> bool {
 /// The hypervisor role of the image (Kconfig `VIRT`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VirtRole {
-    /// The kernel hosts no guest.
     None,
-    /// Guests run beside the kernel; vCPUs share harts.
+    /// vCPUs share harts.
     Hosted,
-    /// Pinned guests fixed at build time: a hart per vCPU.
+    /// One hart per vCPU, fixed at build time.
     Static,
 }
 
@@ -40,7 +32,6 @@ impl VirtRole {
     }
 }
 
-/// What the machine offers.
 #[derive(Clone, Copy, Debug)]
 pub struct HostFacts {
     pub role: VirtRole,
@@ -49,7 +40,7 @@ pub struct HostFacts {
     pub online: u64,
     /// Bit `n`: hart `n` holds a deadline reservation (the topology's real-time rows).
     pub rt: u64,
-    /// MiB the host can give to guests now (free memory net of the kernel's reserve).
+    /// MiB still free for guests, once the kernel's reserve is set aside.
     pub free_mib: u64,
     /// MiB of guest RAM the memory-object table can describe.
     pub max_guest_mib: u64,
@@ -57,42 +48,30 @@ pub struct HostFacts {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// The image's role is `none`.
     RoleNone,
-    /// The CPU has no usable extension (the reason as the probe words it).
+    /// The reason string from the probe.
     NoHypervisor(&'static str),
-    /// More VMs than the table.
     TooManyVms { rows: usize, room: usize },
-    /// More vCPUs than the pool (Kconfig `HV_MAX_VCPUS`).
     TooManyVcpus { need: u32, room: usize },
     /// Every online hart holds a deadline reservation.
     NoHart,
-    /// A static partition wants a hart per vCPU and there are fewer.
     NotEnoughHarts { need: u32, have: u32 },
-    /// The rows ask for more memory than the host has.
     Memory { need_mib: u64, free_mib: u64 },
-    /// The rows' RAM is more than the memory-object table can describe.
     RamCeiling { need_mib: u64, max_mib: u64 },
-    /// A row lists a backend nobody serves.
     UnknownDevice { guest: u8, device: u8 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Admitted {
     pub guests: u8,
-    /// vCPUs over all rows.
     pub vcpus: u16,
-    /// MiB over all rows.
     pub mem_mib: u64,
-    /// Harts each guest's vCPUs may run on: the non-real-time online set when
-    /// hosted, that guest's own harts when static.
+    /// Harts a guest's vCPUs may run on. Hosted: the online harts that are not real-time. Static: that guest's own harts.
     pub affinity: [u64; MAX_VMS],
-    /// Static: vCPU `n` of a guest is pinned to the `n`-th hart of its mask,
-    /// not free to take any of them.
+    /// Static only. vCPU `n` is pinned to the `n`-th hart of its mask, not free to use any of them.
     pub pinned: bool,
 }
 
-/// Admit `rows` against `facts`. No rows is an empty plan.
 pub fn admit(rows: &[GuestSpec<'_>], facts: &HostFacts) -> Result<Admitted, Refusal> {
     let mut plan = Admitted { guests: 0, vcpus: 0, mem_mib: 0, affinity: [0; MAX_VMS], pinned: false };
     if rows.is_empty() {

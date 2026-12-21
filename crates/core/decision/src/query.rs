@@ -1,16 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The query over the stored decisions: [`lookup`] one by id, [`query`] many
-//! by a [`Filter`]. The `Decisions` interface (`userspace/lib/decisions`) and
-//! the recovery console's `why` are these two functions; nothing here
-//! parses text.
+//! [`lookup`] one decision by id, [`query`] many by a [`Filter`].
 //!
-//! Sources, in order: the ring (Kconfig `DECISION_RECORDS_DEV`, every verdict,
-//! widened with [`ProvenanceRecord::from_record`]) and the journal (`journal`,
-//! the durable ones, whole). A record in both is the same decision. The
-//! journal holds the last `DECISION_JOURNAL_ENTRIES` durable records however
-//! many ids the ring's records claimed in between, so a query reads it
-//! whole, not only the ids the ring still spans.
+//! Sources, in order: the ring (every verdict) and the journal (durable
+//! records, whole). A record in both is the same decision. The journal holds
+//! the last `DECISION_JOURNAL_ENTRIES` durable records however many ids the
+//! ring claimed in between, so a query reads the journal whole.
 use crate::{journal, ProvenanceRecord, DURABLE, ENTRIES, ON};
 
 /// What a [`query`] selects. Unset fields match everything; `after` is
@@ -28,7 +23,6 @@ const HAS_VERDICT: u64 = 2;
 const HAS_SUBJECT: u64 = 4;
 
 impl Filter {
-    /// Everything.
     pub const ANY: Filter = Filter { rule: None, verdict: None, subject: None, after: 0 };
 
     /// The two words it travels as: `rule | verdict << 8 | set-flags << 16 |
@@ -64,7 +58,6 @@ impl Filter {
         }
     }
 
-    /// Does `p` pass?
     pub fn matches(&self, p: &ProvenanceRecord) -> bool {
         self.rule.is_none_or(|r| r == p.rule)
             && self.verdict.is_none_or(|v| v == p.verdict)
@@ -77,9 +70,7 @@ pub fn lookup(id: u64) -> Option<ProvenanceRecord> {
     if id == 0 {
         return None;
     }
-    // The journal holds the whole record (topology row, image prefix); the
-    // ring's slot holds the four numbers every verdict has. A durable id is
-    // answered whole.
+    // Journal first: it holds the whole record (the ring keeps four numbers), so a durable id is answered whole.
     if DURABLE {
         if let Some(p) = journal::get(id) {
             return Some(p);
@@ -93,10 +84,8 @@ pub fn lookup(id: u64) -> Option<ProvenanceRecord> {
     None
 }
 
-/// Every record still held after id `after`, to `f`: first the journal's
-/// older than the ring's oldest, in their journal places (two made at once
-/// may hold them in the other order than their ids), each one whatever `f`
-/// returns; then the ring's, in id order, until `f` returns false.
+/// Held records after `after`. Journal rows older than the ring stay in place
+/// order (two made at once may not follow id order) even when `f` returns false. The ring is in id order and stops when `f` returns false.
 fn walk(after: u64, mut f: impl FnMut(&ProvenanceRecord) -> bool) {
     let last = crate::total();
     // The ring's oldest id; with no ring, every record is the journal's.
@@ -127,9 +116,8 @@ pub fn for_each_held(mut f: impl FnMut(&ProvenanceRecord)) {
     });
 }
 
-/// The ids of the stored decisions that pass `f`, oldest first, after
-/// `f.after`, into `out`; how many. A caller with more to read asks again
-/// with `after` set to the last id it got.
+/// Ids that pass `f`, oldest first, after `f.after`, into `out`. Returns how many.
+/// To read more, call again with `after` set to the last id returned.
 pub fn query(f: &Filter, out: &mut [u64]) -> usize {
     let mut n = 0;
     if out.is_empty() {
@@ -171,9 +159,7 @@ mod tests {
         out[..n].to_vec()
     }
 
-    /// A refusal is found by its id, whole, with the numbers it compared.
-    /// **Canary.** Delete the `journal::store` call in `durable`: the lookup
-    /// of a refusal returns `None` with the ring off, red.
+    /// **Canary.** Delete the `journal::store` call in `durable`: lookup of a refusal returns `None` with the ring off, red.
     #[test]
     fn a_refusal_resolves_by_id() {
         let _g = GUARD.lock().unwrap();
@@ -185,8 +171,6 @@ mod tests {
         assert_eq!(lookup(id + 1_000_000), None);
     }
 
-    /// An admission is not durable: no journal entry, so with the ring off
-    /// there is nothing to find (with it on the ring has it).
     #[test]
     fn only_durable_verdicts_reach_the_journal() {
         let _g = GUARD.lock().unwrap();
@@ -196,8 +180,6 @@ mod tests {
         assert_eq!(found.len(), if ON { 1 } else { 0 });
     }
 
-    /// The filter selects on rule, verdict and subject, pages with `after`,
-    /// and ids come back oldest first.
     #[test]
     fn the_filter_selects_and_pages() {
         let _g = GUARD.lock().unwrap();
@@ -219,10 +201,7 @@ mod tests {
         assert_eq!(query(&mine, &mut []), 0);
     }
 
-    /// The journal keeps the last `JOURNAL_ENTRIES`: the oldest is gone, the
-    /// newest is not. Not a canary for the slot policy: every id is durable
-    /// here, so keyed by id or by place the slots are the same (decisions-tests
-    /// `journal_a_durable_record_outlives_the_ids_the_ring_claims`, with the ring).
+    /// Not a canary for the slot policy: every id here is durable, so a slot keyed by id or by place is the same.
     #[test]
     fn the_journal_forgets_the_oldest() {
         let _g = GUARD.lock().unwrap();
@@ -251,7 +230,6 @@ mod tests {
         assert_ne!(Filter { rule: Some(0), ..Filter::ANY }.pack(), Filter::ANY.pack());
     }
 
-    /// The word form is the record: every field through `to_words` and back.
     #[test]
     fn the_word_form_round_trips() {
         let mut p = ProvenanceRecord::new(4, 3, 0x0A0B_0C0D, [0xC1, 0xC2, 0xC3]);

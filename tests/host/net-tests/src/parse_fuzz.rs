@@ -88,7 +88,7 @@ fn arp_begin() -> std::sync::MutexGuard<'static, ()> {
     g
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "the ARP generator varies each wire field independently")]
 fn arp_pkt(
     htype: u16, ptype: u16, hlen: u8, plen: u8, oper: u16,
     sha: [u8; 6], spa: [u8; 4], tha: [u8; 6], tpa: [u8; 4],

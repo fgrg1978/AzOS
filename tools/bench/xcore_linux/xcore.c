@@ -1,28 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 /*
- * Linux twin of the AzOS in-kernel cross-CPU microbenchmarks
- * (kernel/src/smokes/kbench.rs, Kconfig KTEST_BENCH): the same shapes with
- * pthreads pinned by sched_setaffinity, one line per scenario in the same
- * format: `# xcore <what>: min <ns> median <ns> p99 <ns> max <ns> ns/op`.
- *
- *   ipc call+reply        pipe pair ping-pong, one process, two threads
- *   N clients, N endpoints  N such pairs on N CPUs
- *   N clients, 1 endpoint   N clients on one shared request pipe, one server
- *   port events            eventfd write+read batches, one shared / one per CPU
- *   wake to run            futex wake of a parked thread, same CPU / other CPU
- *   spin lock              pthread_spin_lock alone / contended (user-space
- *                          analogue: Linux's kernel lock is not callable)
- *   record claim           fetch_add slot claim + 32-byte store, alone /
- *                          contended (the shape of the decision ring)
- *
- * Not like-for-like with the kernel lines: those are kernel tasks calling the
- * primitives directly (no trap, no copy-in); a line here pays the syscalls
- * (4 per call+reply, 2 per event pair, 1 per wake).
- *
- * Build: cc -O2 -pthread xcore.c -o xcore  (zig cc -target <isa>-linux-musl
- * cross-builds it). Run on an otherwise idle machine with at least 2 CPUs;
- * XCORE_CPUS=n caps the CPUs used (default min(4, online)).
+ * Linux twin of the in-kernel cross-CPU benches (kernel/src/smokes/kbench.rs, Kconfig KTEST_BENCH): pthreads
+ * pinned by sched_setaffinity, one line per scenario: `# xcore <what>: min <ns> median <ns> p99 <ns> max <ns> ns/op`.
+ * Scenarios: ipc call+reply (pipe pair), N clients on N endpoints or on 1, port events (eventfd, one shared or
+ * one per CPU), wake to run (futex, same or other CPU), spin lock (pthread_spin_lock: a user-space analogue,
+ * Linux's kernel lock is not callable), record claim (fetch_add slot + 32-byte store, the decision ring's shape).
+ * Not like-for-like with the kernel lines: those call the primitives directly. A line here pays the syscalls:
+ * 4 per call and reply, 2 per event pair, 1 per wake.
+ * Build: cc -O2 -pthread xcore.c -o xcore (zig cc -target <isa>-linux-musl cross-builds it). Run on an idle
+ * machine with at least 2 CPUs; XCORE_CPUS=n caps the CPUs used (default min(4, online)).
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -137,7 +124,6 @@ static void run(int tasks, void *(*f)(void *)) {
 
 static int ncpu;
 
-/* ---- ipc: pipe pairs ---------------------------------------------------- */
 static int req[MAX_T][2], rep[MAX_T][2];
 static int shared_req[2];
 static int server_cpu[MAX_T];
@@ -206,7 +192,6 @@ static void ipc_scenario(const char *what, int clients, int servers, int one_ep)
     line(what, clients, 1);
 }
 
-/* ---- eventfd events ----------------------------------------------------- */
 static int efd[MAX_T];
 
 static void *event_producer(void *p) {
@@ -241,7 +226,6 @@ static void event_scenario(const char *what, int tasks, int shared) {
     line_of(poll_samples, buf, tasks, PORT_BATCH);
 }
 
-/* ---- wake --------------------------------------------------------------- */
 static _Atomic uint32_t fword;
 static atomic_ullong ran;
 static atomic_int wstop;
@@ -290,7 +274,6 @@ static void wake_scenario(const char *what, int here, int there, int pause_ms) {
     line(what, 1, 1);
 }
 
-/* ---- lock and record ---------------------------------------------------- */
 static pthread_spinlock_t slock;
 static uint64_t guarded;
 static _Atomic uint64_t claim;

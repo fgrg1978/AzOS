@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The plan the kernel publishes for the manager (`components/` and `scratch/`
+//! Plan the kernel publishes for this manager (`components/` and `scratch/`
 //! of the view its row grants, `MemObj inspect.components`), read into tables.
 
 use azos_inspect_lib::{str_in, u64_in, Error, NodeId, Reader, Str, Value};
 
 use crate::scratch::{List, Scratch};
-use crate::tree::{ARGS_MAX, MAX_COMPONENTS};
+use crate::tree::{ARGS_MAX, MAX_COMPONENTS, MODULES_MAX};
 
 /// One row of the plan, copied out of the tree.
 #[derive(Clone, Copy)]
@@ -17,15 +17,15 @@ pub struct PlanRow {
     pub needs: Str,
     pub dir: Str,
     pub modules: Args,
-    /// The row's number in the topology: what a wake event names.
+    /// Row number in the topology. A wake event names the row by this.
     pub row: u32,
     pub lazy: bool,
-    /// The kernel can start it, and its module list fits.
+    /// The kernel can start it, and the module list fits.
     pub start: bool,
 }
 
-/// A row's arguments as the manager passes them: the `modules/<n>` strings of
-/// its component, space separated.
+/// Arguments as the manager passes them: the `modules/<n>` strings of the
+/// component, separated by spaces.
 #[derive(Clone, Copy)]
 pub struct Args {
     b: [u8; ARGS_MAX],
@@ -40,7 +40,7 @@ impl Args {
     }
 }
 
-/// The plan as read: every listed row, and whether it was whole.
+/// The plan as read: every listed row, and whether that read was whole.
 pub struct Plan {
     pub rows: [Option<PlanRow>; MAX_COMPONENTS],
     pub n: usize,
@@ -56,8 +56,8 @@ impl Plan {
 }
 
 /// Read the plan and every row's private scratch. `whole` when every listed
-/// row and scratch was kept; `note` hears of a row kept but not started, or a
-/// scratch not kept, and why.
+/// row and scratch was kept. `note` hears of a row kept but not started, or
+/// a scratch not kept, and why.
 pub fn read(r: &Reader<'_>, plan: &mut Plan, scratch: &mut List, note: &mut dyn FnMut(&[u8], &[u8])) -> Result<(), Error> {
     (plan.n, plan.whole) = (0, false);
     scratch.rows.fill(None);
@@ -101,9 +101,9 @@ fn read_row(r: &Reader<'_>, id: NodeId, note: &mut dyn FnMut(&[u8], &[u8])) -> R
     Ok(PlanRow { image, restart: s("restart")?, serves: s("serves")?, needs: s("needs")?, dir: s("dir")?, modules, row, lazy, start })
 }
 
-/// The module list of the component at `row`, or `None` when it is longer than
-/// a server is handed (Kconfig `LX_MODULES_PER_SERVER`): such a row is not
-/// started, rather than started with part of its list.
+/// Module list of the component at `row`, or `None` when it is longer than a
+/// server is handed (Kconfig `LX_MODULES_PER_SERVER`). That row is not started.
+/// Starting it with part of the list would be the wrong server.
 fn read_modules(r: &Reader<'_>, row: NodeId) -> Result<Option<Args>, Error> {
     let mut a = Args::EMPTY;
     let Some(dir) = r.lookup_in(row, "modules")? else { return Ok(Some(a)) };
@@ -113,7 +113,7 @@ fn read_modules(r: &Reader<'_>, row: NodeId) -> Result<Option<Args>, Error> {
         let m = m.as_bytes();
         let sep = usize::from(a.n != 0);
         count += 1;
-        fits &= count <= azos_limits::LX_MODULES_PER_SERVER && a.n + sep + m.len() <= ARGS_MAX;
+        fits &= count <= MODULES_MAX && a.n + sep + m.len() <= ARGS_MAX;
         if fits {
             if sep == 1 {
                 a.b[a.n] = b' ';
@@ -125,7 +125,7 @@ fn read_modules(r: &Reader<'_>, row: NodeId) -> Result<Option<Args>, Error> {
     Ok(fits.then_some(a))
 }
 
-/// Keep every listed scratch; whether all were kept.
+/// Keep every listed scratch. Returns whether all of them fit.
 fn read_scratch(r: &Reader<'_>, scratch: &mut List, note: &mut dyn FnMut(&[u8], &[u8])) -> Result<bool, Error> {
     let Some(sd) = r.lookup("scratch")? else { return Ok(true) };
     let (mut k, mut listed, mut kept_all, mut err) = (0usize, 0u64, true, None);

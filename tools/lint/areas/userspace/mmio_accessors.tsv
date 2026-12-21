@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# tools/lint/mmio_accessors.py: the raw volatile accesses of the tree, per file:
+# <count><TAB><file><TAB><what they touch>. Edited by hand: memory, or a device
+# register the ISA crate or the EL2 monitor reaches itself; a driver's register
+# goes through azos_drvkit::Mmio instead.
+3	crates/core/libsys/src/dev.rs	secrets zeroed on the stack
+24	crates/core/libsys/src/lib.rs	the vDSO and task pages, in RAM
+4	crates/core/libsys/src/ring.rs	a shared ring window
+1	crates/core/stdrt/src/entropy.rs	a message zeroed on the stack
+7	crates/core/stdrt/src/time.rs	the vDSO page

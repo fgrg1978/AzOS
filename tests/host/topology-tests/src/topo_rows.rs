@@ -516,12 +516,11 @@ fn isolcpus_round_trips() {
     assert_eq!(first_difference(&t, &u), Some("sched isolcpus"));
 }
 
-// ── peer: noise_pk, measurement ────────────────────────────────────────────
+// ── peer: noise_pk ────────────────────────────────────────────
 
 const PK1: &str = "0101010101010101010101010101010101010101010101010101010101010101";
 const PK2: &str = "0202020202020202020202020202020202020202020202020202020202020202";
 const PK3: &str = "0303030303030303030303030303030303030303030303030303030303030303";
-const MEAS: &str = "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0";
 const ZERO: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 fn peer(extra: &str) -> String {
@@ -529,14 +528,13 @@ fn peer(extra: &str) -> String {
 }
 
 #[test]
-fn a_peer_class_pins_noise_keys_and_a_measurement() {
-    let t = ok(&peer(&format!("noise_pk = [\"{PK1}\", \"{PK2}\"]\nmeasurement = \"{MEAS}\"\n")));
+fn a_peer_class_pins_noise_keys() {
+    let t = ok(&peer(&format!("noise_pk = [\"{PK1}\", \"{PK2}\"]\n")));
     let p = t.find_peer(b"fleet").unwrap();
     assert_eq!(p.noise_pks(), [[1u8; 32], [2u8; 32]]);
     assert_eq!(p.noise_pk_of(2), Some(&[1u8; 32]));
     assert_eq!(p.noise_pk_of(3), Some(&[2u8; 32]));
     assert_eq!(p.noise_pk_of(4), None, "a node the class does not list has no key");
-    assert_eq!(p.measurement.map(|m| (m[0], m[31])), Some((0xa1, 0xc0)));
     assert_eq!(round_trip(&t), None);
     // The keys may come before the nodes: they are matched when the class is closed.
     let t = ok(&format!("[peer.fleet]\nnoise_pk = [\"{PK1}\", \"{PK2}\"]\nnodes = [2, 3]\n"));
@@ -544,16 +542,16 @@ fn a_peer_class_pins_noise_keys_and_a_measurement() {
     // A class pins nothing unless it says so.
     let t = ok(&peer(""));
     let p = t.find_peer(b"fleet").unwrap();
-    assert!(p.noise_pks().is_empty() && p.measurement.is_none() && p.noise_pk_of(2).is_none());
+    assert!(p.noise_pks().is_empty() && p.noise_pk_of(2).is_none());
     assert_eq!(round_trip(&t), None);
-    // A measurement without keys, and keys without a measurement.
-    assert!(ok(&peer(&format!("measurement = \"{MEAS}\"\n"))).find_peer(b"fleet").unwrap().noise_pks().is_empty());
-    assert!(ok(&peer(&format!("noise_pk = [\"{PK1}\", \"{PK2}\"]\n"))).find_peer(b"fleet").unwrap().measurement.is_none());
+    // A node key pins the service, not an image: in the current minor a measurement is refused.
+    let current = leak(format!("format = 1\nformat_minor = {}\n{}", azos_topology::parser::CAPS_FORMAT_MINOR, peer(&format!("measurement = \"{PK1}\"\n"))));
+    assert_eq!(parse_with(SCHED, current).1, Err(ParseError::UnknownField));
 }
 
 /// The companion link reads exactly one row: `[peer.companion]`. Its first node's key
 /// is the one `Noise_IK` is pinned to; no row, a row of another name, or a row
-/// without keys pins nothing (`Noise_XX`).
+/// without keys pins nothing.
 ///
 /// **Canary.** Look the class up under another name, or take the second
 /// node's key: the key read is not the first node's.
@@ -584,16 +582,11 @@ fn a_malformed_peer_pin_is_refused() {
         (format!("noise_pk = [\"{PK1}\", \"{PK1}\"]\n"), bad_peer),
         // Not a key.
         (format!("noise_pk = [\"{ZERO}\", \"{PK1}\"]\n"), bad_peer),
-        (format!("measurement = \"{ZERO}\"\n"), bad_peer),
         (format!("noise_pk = [\"{one}\", \"{PK2}\"]\n"), ParseError::BadValue),
         (format!("noise_pk = [\"{PK1}x\", \"{PK2}\"]\n"), ParseError::NameTooLong),
         (format!("noise_pk = [\"{}g\", \"{PK2}\"]\n", &PK1[..63]), ParseError::BadValue),
-        (format!("measurement = \"{one}\"\n"), ParseError::BadValue),
-        (format!("measurement = {MEAS}\n"), ParseError::BadValue),
-        (format!("measurement = \"{MEAS}\" x\n"), ParseError::BadValue),
         // Each at most once.
         (format!("noise_pk = [\"{PK1}\", \"{PK2}\"]\nnoise_pk = [\"{PK1}\", \"{PK2}\"]\n"), ParseError::BadValue),
-        (format!("measurement = \"{MEAS}\"\nmeasurement = \"{MEAS}\"\n"), ParseError::BadValue),
         ("noise_pk = PK\n".to_string(), ParseError::BadValue),
     ] {
         assert_eq!(refused(&peer(&extra)), want, "{extra}");
@@ -610,12 +603,10 @@ fn a_malformed_peer_pin_is_refused() {
 
 #[test]
 fn a_peer_pin_round_trips() {
-    let a = peer(&format!("noise_pk = [\"{PK1}\", \"{PK2}\"]\nmeasurement = \"{MEAS}\"\n"));
+    let a = peer(&format!("noise_pk = [\"{PK1}\", \"{PK2}\"]\n"));
     let t = ok(&a);
     let u = ok(&a.replace(PK2, PK3));
     assert_eq!(first_difference(&t, &u), Some("peer noise_pk"));
-    let u = ok(&a.replace(MEAS, PK3));
-    assert_eq!(first_difference(&t, &u), Some("peer measurement"));
 }
 
 // ── export: no key ─────────────────────────────────────────────────────────
@@ -768,9 +759,14 @@ fn a_livepatch_row_admits_one_blob_for_one_kernel_build() {
     assert_eq!(round_trip(&t), None);
     // The same blob for another ISA is another admission; so is another blob.
     let both = format!("{}{}{}", patch("a", "aarch64", BLOB), patch("b", "riscv64", BLOB), patch("c", "x86_64", BLOB2));
-    let t = ok(&both);
-    assert_eq!(t.livepatches().len(), 3);
-    assert_eq!(round_trip(&t), None);
+    if azos_topology::MAX_LIVEPATCHES >= 3 {
+        let t = ok(&both);
+        assert_eq!(t.livepatches().len(), 3);
+        assert_eq!(round_trip(&t), None);
+    } else {
+        let (_, r) = parse(leak(format!("format = 1\n{both}")));
+        assert_eq!(r, Err(ParseError::Admission(AdmissionError::DuplicateRow(RowKind::Livepatch))), "a full table");
+    }
     // Build-ids of 8 and 32 bytes are the ends of the range.
     for hex in ["0011223344556677", &BLOB[..64]] {
         let t = ok(&patch("a", "riscv64", BLOB2).replace(BID, hex));
@@ -1451,7 +1447,7 @@ fn kitchen_sink() -> (String, String) {
         GUEST,
         ROUTES,
         FIREWALL,
-        peer(&format!("noise_pk = [\"{PK1}\", \"{PK2}\"]\nmeasurement = \"{MEAS}\"\n")),
+        peer(&format!("noise_pk = [\"{PK1}\", \"{PK2}\"]\n")),
     );
     let rpc = "[task.RPCSRV.ELF]\nexport = [\"decisions@fleet\"]\ncaps = [\n\
   { kind = \"endpoint\", target = \"endpoint.decisions\", perm = \"w\", transfer = true },\n]\n";
@@ -1482,7 +1478,7 @@ fn signed_pair(mutate_caps: impl Fn(String) -> String, mutate_sched: impl Fn(Str
     let sig = dsig(key().sign(caps_out.as_bytes()).to_bytes());
     let (caps_in, sched_in) = (mutate_caps(caps_out.clone()), mutate_sched(sched_out.clone()));
     let files = SignedFiles { caps: caps_in.as_bytes(), caps_sig: &sig, sched: sched_in.as_bytes() };
-    let ctx = DeviceContext { device_id: Some(DEV), floor: 0, bind_device: true, enforce_floor: true };
+    let ctx = DeviceContext::bound(Some(DEV), 0);
     let mut loaded = Box::new(Topology::empty());
     let r = load_signed(&mut loaded, &files, key().verifying_key().as_bytes(), &ctx);
     if r.is_ok() {
@@ -1502,7 +1498,6 @@ fn the_new_rows_are_inside_the_signature() {
         ("kmem_kib = 64", "kmem_kib = 65"),
         ("shadow = true", "shadow = false"),
         (PK1, PK3),
-        (MEAS, PK3),
         ("decisions@fleet", "decisions@fleef"),
         ("memobj_max_pages = 128", "memobj_max_pages = 129"),
         ("scope = \"subtree\"", "scope = \"self\""),

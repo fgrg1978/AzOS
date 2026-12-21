@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kit's `Irq` and `Dma` contracts, run against every implementer: the
-//! fake the driver tests use, the kernel host (`azos_drv_base::kit_irq::MsiIrq`,
-//! `azos_drv_virtio::virtio::kit_dma::KernelDma`) and the ring-3 host
-//! (`azos_drvkit::ring3`) over a model of the kernel's calls. One contract
-//! function per trait: a driver written against the trait sees the same
-//! behaviour in either host.
-//!
-//! Wired by `mod kit_tests;` in `lib.rs`.
+//! One `Irq` contract and one `Dma` contract, each run against every implementer.
+//! A driver written against the trait sees the same behaviour in either host.
 
 use azos_drv_base::kit_irq::MsiIrq;
 use azos_drv_virtio::virtio::kit_dma::{KernelDma, Storage};
@@ -18,17 +12,18 @@ use azos_drvkit::{Ack, Direction, Dma, DmaBuf, DmaError, Irq};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 
-// ── Irq ──────────────────────────────────────────────────────────────────
-
-/// What every `Irq` answers. `raise` is the device raising its interrupt (as
-/// the host delivers it), `quiet` the handler clearing the device's cause.
+/// `raise` is the host delivering the device interrupt; `quiet` clears the device's cause.
 fn irq_contract<I: Irq>(irq: &I, raise: &dyn Fn(), quiet: &dyn Fn()) {
     assert!(!irq.wait(200), "nothing delivered: the wait times out");
     raise();
     assert!(irq.wait(100_000), "a delivery before the wait is reported");
     quiet();
     assert_eq!(irq.ack(), Ack::Live);
-    assert!(!irq.wait(200), "one delivery, one report");
+    if irq.wait(200) {
+        // The trait permits a second report for an early delivery.
+        assert_eq!(irq.ack(), Ack::Live);
+        assert!(!irq.wait(200), "a cleared interrupt keeps firing");
+    }
 
     irq.mask();
     raise();
@@ -49,7 +44,7 @@ fn fake_irq_holds_the_contract() {
     irq_contract(&irq, &|| irq.deliver(), &|| {});
 }
 
-/// **Discriminates.** The kernel's vector: the entry claims it and notifies.
+/// The kernel entry claims its vector and then notifies.
 /// Canary `kit-irq-claims-masked-canary`: a masked vector is still claimed,
 /// and the masked delivery is reported.
 #[test]
@@ -66,9 +61,8 @@ fn kernel_msi_holds_the_contract() {
     assert!(!irq.claim(10), "another vector is not this interrupt");
 }
 
-/// **Discriminates.** A thread asleep in the kernel's wait is woken by the
-/// entry's notify, not by its deadline. Canary `kit-irq-notify-no-wake-canary`:
-/// the notify wakes nobody and the wait runs to its 2-second deadline.
+/// A thread asleep in the kernel's wait is woken by the entry's notify, not by its deadline.
+/// Canary `kit-irq-notify-no-wake-canary`: the notify wakes nobody and the wait runs to its 2-second deadline.
 #[test]
 fn kernel_msi_wait_is_woken() {
     use crate::block_queue_tests::sleep_model;
@@ -81,7 +75,9 @@ fn kernel_msi_wait_is_woken() {
         let t0 = std::time::Instant::now();
         (IRQ.wait(2_000_000), t0.elapsed())
     });
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    while sleep_model::BLOCKS.load(std::sync::atomic::Ordering::SeqCst) == 0 && !sleeper.is_finished() {
+        std::thread::yield_now();
+    }
     assert!(IRQ.claim(3));
     IRQ.notify();
     let (seen, took) = sleeper.join().unwrap();
@@ -140,19 +136,21 @@ impl IrqSys for &Line {
         e
     }
     fn ack(&self) -> Result<Ack, ()> {
+        if self.held.get() {
+            return Ok(Ack::Held);
+        }
         if self.wired {
             self.ctrl_masked.set(false);
             if self.asserted.get() {
                 self.raise();
             }
         }
-        Ok(if self.held.get() { Ack::Held } else { Ack::Live })
+        Ok(Ack::Live)
     }
 }
 
-/// **Discriminates.** A ring-3 line and a ring-3 slot. Canary
-/// `ring3-masked-reported-canary`: the delivery that came while masked is
-/// reported.
+/// A ring-3 line and a ring-3 slot both hold the `Irq` contract.
+/// Canary `ring3-masked-reported-canary`: the delivery that came while masked is reported.
 #[test]
 fn ring3_irq_holds_the_contract() {
     for wired in [true, false] {
@@ -162,9 +160,8 @@ fn ring3_irq_holds_the_contract() {
     }
 }
 
-/// **Discriminates.** Masked, a ring-3 line keeps the kernel's mask (its ACK
-/// is held back); the unmask gives the ACK, and a level line that still
-/// asserts is delivered again. A spent budget reads as `Held`.
+/// Masked, a ring-3 line keeps the kernel's mask (its ACK is held back); unmask
+/// gives the ACK, and a level line that still asserts is delivered again. A spent budget reads as `Held`.
 #[test]
 fn ring3_line_redelivers_after_unmask() {
     let line = Line::new(true);
@@ -178,13 +175,11 @@ fn ring3_line_redelivers_after_unmask() {
     line.quiet();
     line.held.set(true);
     assert_eq!(irq.ack(), Ack::Held);
+    assert!(line.ctrl_masked.get(), "a held ACK keeps the controller masked");
 }
 
-// ── Dma ──────────────────────────────────────────────────────────────────
-
-/// What every `Dma` answers: page-aligned, zeroed buffers that do not
-/// overlap, their syncs in bounds, a refusal past the reach's memory (`cap`
-/// bytes), and a freed buffer's bytes zeroed again when handed out anew.
+/// Page-aligned, zeroed buffers that do not overlap, with syncs in bounds.
+/// An allocation past the reach (`cap` bytes) is refused, and a freed buffer is zeroed when handed out again.
 fn dma_contract<D: Dma>(dma: &D, cap: usize) {
     let a = dma.alloc(100, Direction::ToDevice).unwrap();
     let b = dma.alloc(5000, Direction::FromDevice).unwrap();
@@ -213,18 +208,16 @@ fn fake_dma_holds_the_contract() {
     dma_contract(FakeDma::new(0x1000_0000, 64 << 10, true), 64 << 10);
 }
 
-/// **Discriminates.** The kernel's reach over `.bss` storage and the host's
-/// identity domain. Canary `kit-dma-no-zero-canary`: the second buffer over
-/// the same bytes still holds what the first one left.
+/// The kernel's reach is over `.bss` storage and the host's identity domain.
+/// Canary `kit-dma-no-zero-canary`: the second buffer over the same bytes still holds what the first one left.
 #[test]
 fn kernel_dma_holds_the_contract() {
     static MEM: Storage<{ 64 << 10 }> = Storage::new();
     dma_contract(&KernelDma::new(Domain::fallback(), &MEM), 64 << 10);
 }
 
-/// A model of the kernel's side of a ring-3 object bound to a device: `cap`
-/// pages in all, each object fresh zeroed memory, its bus address its handle's
-/// megabyte; whether the device snoops is the model's.
+/// A model of the kernel's side of a ring-3 object bound to a device: `cap` bytes in all, each
+/// object fresh zeroed memory, its bus address its handle's megabyte; `coherent` is whether the device snoops.
 struct Kernel {
     coherent: bool,
     cap: usize,
@@ -275,9 +268,8 @@ fn ring3_dma_holds_the_contract() {
     assert!(k.live.borrow().is_empty(), "every object was unbound");
 }
 
-/// **Discriminates.** Ring 3 cannot maintain the CPU's caches, so a device
-/// that does not snoop them is refused, and the object it was bound to goes
-/// back at once. Canary `ring3-noncoherent-canary`: the buffer is handed out.
+/// Ring 3 cannot maintain the CPU's caches, so a device that does not snoop
+/// is refused and its object is unbound at once. Canary `ring3-noncoherent-canary`: the buffer is handed out.
 #[test]
 fn ring3_dma_refuses_noncoherent() {
     let k = Kernel::new(false, 64 << 10);

@@ -1,22 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Motor` interface the kernel hosts (`azos_devif::Motor`). The badge
-//! is the wheel.
-//!
-//! Per-wheel ops need `WRITE` and skip containment: the motor layer carries
-//! out brake and coast and refuses motion, so a stop refused here would
-//! stick. Pair ops need `WRITE` on both wheels; containment refuses them,
-//! disable included (the wheels stay, and `rt_motor_task` keeps the open-loop
-//! command). `estop` needs `WRITE` on any wheel and is never contained.
-//!
-//! Those ops and a drivetrain command go through [`set_effect_gate`]: the
-//! record is committed first, a motion op is refused when that fails, and an
-//! op toward rest is never refused. A motion the halt rule would refuse is
-//! not recorded. The 1 kHz loop only replays `CH_MOTOR_CMD` and never calls
-//! the gate, so a full recorder cannot stall it. A watch calls [`drive_safe`]
-//! (lock-free). A held wheel takes stops only; the hold ends with the
-//! operator's signed release. No row: coast. A class refusal is a capability
-//! denial; a halt-rule refusal is not.
+//! Kernel `Motor` host (`azos_devif::Motor`). The badge is the wheel. Per-wheel ops need `WRITE` and skip containment, because the motor layer carries out brake and coast and refuses motion, so a stop refused here would stick. Pair ops need `WRITE` on both wheels, and containment refuses them, disable included (the wheels stay, and `rt_motor_task` keeps the open-loop command). `estop` needs `WRITE` on any wheel and is never contained.
+//! Those ops and a drivetrain command go through [`set_effect_gate`]: the record is committed first, a motion op is refused when that fails, and an op toward rest is never refused. A motion the halt rule would refuse is not recorded. The 1 kHz loop only replays `CH_MOTOR_CMD` and never calls the gate, so a full recorder cannot stall it. [`drive_safe`] is lock-free. A held wheel takes stops only, and the hold ends with the operator's signed release. No row means coast. A class refusal is a capability denial, and a halt-rule refusal is not.
 
 #[cfg(not(feature = "use-robot"))]
 use crate::no_robot::{robot as azos_robot};
@@ -28,7 +13,7 @@ use azos_robot::{motor_halted, motor_release, motor_safe_state, motor_set_report
 
 use crate::caller::Caller;
 
-/// A motor op's timing and inverse ops (the gate's `Timing`; `OP_*` codes, 0 for none).
+/// A motor op's timing and inverse ops (the gate's `Timing`, `OP_*` codes, 0 for none).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MotorTiming {
     /// The op's `#[deadline_ns]`.
@@ -48,8 +33,7 @@ impl MotorTiming {
     pub const NONE: MotorTiming =
         MotorTiming { deadline_ns: 0, placement_ns: 0, commit_ns: 0, safe_op: 0, compensate_op: 0 };
 
-    /// This timing under a call with `left_ns` left (`None`: none). The deadline
-    /// is the sooner of the two. A stop ([`MotorTiming::NONE`]) is never held.
+    /// This timing under a call with `left_ns` left (`None`: none). The deadline is the sooner of the two. A stop ([`MotorTiming::NONE`]) is never held.
     pub const fn under_chain(mut self, left_ns: Option<u64>) -> MotorTiming {
         if self.safe_op != 0 || self.deadline_ns != 0 || self.placement_ns != 0 || self.commit_ns != 0 {
             self.deadline_ns = azos_abi::ipc_msg::effect_deadline_ns(self.deadline_ns, left_ns);
@@ -58,8 +42,7 @@ impl MotorTiming {
     }
 }
 
-/// A motor op as the effect gate sees it. `dir` is a `DIR_*` code, `pct` the
-/// duty. Toward rest (brake, coast, duty 0) is never refused.
+/// A motor op as the effect gate sees it. `dir` is a `DIR_*` code, `pct` the duty. Toward rest (brake, coast, duty 0) is never refused.
 #[derive(Clone, Copy)]
 pub struct MotorEffect {
     pub wheel: u32,
@@ -68,8 +51,7 @@ pub struct MotorEffect {
     pub pct: u32,
     pub toward_safe: bool,
     pub timing: MotorTiming,
-    /// Capability the op came through. A reversible effect takes one `QUOTA`
-    /// count, a stop none (0: the kernel's own command).
+    /// Capability the op came through. A reversible effect takes one `QUOTA` count, a stop none (0: the kernel's own command).
     pub ep: u32,
 }
 
@@ -102,8 +84,7 @@ pub fn set_provider_check(check: ProviderCheck) {
 
 // `dry_drive`, `hold_drive` and `spec_end` go through the hooks below. Unset, they answer `UNSUPPORTED`.
 
-/// Deadlines of `drive` and `spec_end`. A commit replays one drive per held
-/// effect, so the second must cover `EFFECT_SPEC_HELD` of the first.
+/// Deadlines of `drive` and `spec_end`. A commit replays one drive per held effect, so the second must cover `EFFECT_SPEC_HELD` of the first.
 pub const DRIVE_DEADLINE_NS: u64 = azos_devif::motor::MotorIdl::OPS[(azos_devif::motor::MotorIdl::OP_DRIVE - 1) as usize].deadline_ns;
 pub const SPEC_END_DEADLINE_NS: u64 = azos_devif::motor::MotorIdl::OPS[(azos_devif::motor::MotorIdl::OP_SPEC_END - 1) as usize].deadline_ns;
 
@@ -153,11 +134,9 @@ pub struct Ended {
 pub type DryGate = fn(&MotorEffect, bool) -> Receipt;
 /// `hold_drive`'s gate, with the same two arguments.
 pub type HoldGate = fn(&MotorEffect, bool) -> HoldReply;
-/// `spec_end`'s gate: the caller's task, whether to commit, and whether the
-/// caller holds `WRITE` now on the endpoint of a wheel.
+/// `spec_end`'s gate: the caller's task, whether to commit, and whether the caller holds `WRITE` now on the endpoint of a wheel.
 pub type EndGate = fn(u32, bool, &dyn Fn(u32) -> bool) -> Ended;
-/// The effect gate for a step of a commit: like [`EffectGate`], with the
-/// refusal's receipt.
+/// The effect gate for a step of a commit: like [`EffectGate`], with the refusal's receipt.
 pub type ReceiptGate = fn(&MotorEffect, &mut dyn FnMut() -> bool) -> Result<(), u64>;
 
 azos_common::ro_hook! {
@@ -258,7 +237,6 @@ pub enum Unissued {
 }
 
 impl Unissued {
-    /// The interface's outcome for it.
     fn outcome(self) -> u32 {
         match self {
             Unissued::Refused => outcome::REFUSED,
@@ -267,8 +245,7 @@ impl Unissued {
     }
 }
 
-/// Safe-state ops [`drive_safe`] implements. Anything else, brake included
-/// (no lock-free brake), is [`OP_UNSUPPORTED`] and recorded as unreachable.
+/// Safe-state ops [`drive_safe`] implements. Anything else, brake included (no lock-free brake), is [`OP_UNSUPPORTED`] and recorded as unreachable.
 pub const OP_COAST: u8 = 1;
 pub const OP_STOP: u8 = 2;
 pub const OP_UNSUPPORTED: u8 = 255;
@@ -282,8 +259,7 @@ fn op_code(name: &[u8]) -> u8 {
     }
 }
 
-/// Drive `wheel` to its safe state with `op`, lock-free, so a stalled path's
-/// lock is not required. `false` if unimplemented or the wheel is not initialised.
+/// Drive `wheel` to its safe state with `op`, lock-free, so a stalled path's lock is not required. `false` if unimplemented or the wheel is not initialised.
 pub fn drive_safe(wheel: u16, op: u8) -> bool {
     if (wheel as u32) >= WHEELS || !matches!(op, OP_COAST | OP_STOP) {
         return false;
@@ -291,19 +267,16 @@ pub fn drive_safe(wheel: u16, op: u8) -> bool {
     motor_safe_state(wheel as u32)
 }
 
-/// Lift the hold [`drive_safe`] put on `wheel`, after the operator's signed
-/// release. `false` for a wheel that is not initialised.
+/// Lift the hold [`drive_safe`] put on `wheel`, after the operator's signed release. `false` for a wheel that is not initialised.
 pub fn release_safe(wheel: u16) -> bool {
     (wheel as u32) < WHEELS && motor_release(wheel as u32)
 }
 
-/// Per-wheel op `op` on `wheel`: the IDL deadline and server bound, then the row.
 fn timing_of(toward_safe: bool, wheel: u32, op: u16) -> MotorTiming {
     if toward_safe {
         return MotorTiming::NONE;
     }
-    // Under a call that carries a deadline (`khost::serve_admitted`): held to
-    // what is left of it.
+    // Under a call that carries a deadline: held to what is left of it.
     let left = azos_sched::current_task_slot().and_then(|(slot, _)| {
         let now = azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ);
         crate::hosted_deadline::hosted_left(slot, now)
@@ -328,8 +301,7 @@ fn timing_of_op(wheel: u32, op: u16) -> MotorTiming {
         t.safe_op = op_code(row.safe_state.as_bytes());
     }
     t.compensate_op = op_code(row.compensate.as_bytes());
-    // A ring-3 driver is called through its endpoint: its row's call budget
-    // is what one call costs from here, if that is more than the server bound.
+    // A ring-3 driver is called through its endpoint. Its row's call budget is what one call costs from here, if that is more than the server bound.
     if !row.driver.is_empty() {
         if let Some(task) = topo.find_task(&row.driver) {
             if task.place.host == azos_topology::placement::Host::Ring3 {
@@ -340,21 +312,18 @@ fn timing_of_op(wheel: u32, op: u16) -> MotorTiming {
     t
 }
 
-/// Run `op` through the effect gate. `Err` when no provider owns the kind or
-/// the gate refused it, and `op` did not run.
+/// Run `op` through the effect gate. `Err` when no provider owns the kind or the gate refused it, and `op` did not run.
 fn through_gate<R>(e: &MotorEffect, op: impl FnOnce() -> (R, bool)) -> Result<R, Unissued> {
     match PROVIDER_CHECK.get() {
         Some(served) if served(e) => {}
         _ => return Err(Unissued::NoDevice),
     }
-    // Halt before any record: a record would let a halted task fill the ring
-    // (`RingFull` for others). The op still runs for the layer's answer. A
-    // latch in this window is a few instructions, accepted.
+    // Halt before any record: a record would let a halted task fill the ring (`RingFull` for others). The op still runs for the layer's answer.
+    // A latch in this window is a few instructions, accepted.
     if !e.toward_safe && motor_halted() {
         return Ok(op().0);
     }
-    // A reversible effect takes one quota count; a stop takes none and is never
-    // refused (a spent quota is recorded as an overrun).
+    // A reversible effect takes one quota count. A stop takes none and is never refused (a spent quota is recorded as an overrun).
     if e.ep != 0 {
         effect_authority(e)?;
     }
@@ -372,8 +341,7 @@ fn through_gate<R>(e: &MotorEffect, op: impl FnOnce() -> (R, bool)) -> Result<R,
     }
 }
 
-/// The capability an effect came through. A wheel wired again since carries
-/// out a stop only. Not inlined: one table read, shared by every op.
+/// The capability an effect came through. A wheel wired again since carries out a stop only. Not inlined: one table read, shared by every op.
 #[inline(never)]
 fn effect_authority(e: &MotorEffect) -> Result<(), Unissued> {
     let h = azos_abi::cap::CapHandle(e.ep);
@@ -411,8 +379,7 @@ fn drive_effect(wheel: u32, tid: u32, dir: u32, pct: u32) -> MotorEffect {
                   timing: timing_of(safe, wheel, azos_devif::motor::MotorIdl::OP_DRIVE), ep: 0 }
 }
 
-/// `speed` for `tid`: 0 coasts, else forward. `Ok` is the layer's code and the
-/// duty left; `Err` means the gate refused and nothing moved.
+/// `speed` for `tid`: 0 coasts, else forward. `Ok` is the layer's code and the duty left. `Err` means the gate refused and nothing moved.
 pub fn wheel_speed(id: u32, tid: u32, pct: u32) -> Result<(i32, Option<u32>), Unissued> {
     wheel_speed_via(id, tid, 0, pct)
 }
@@ -442,15 +409,13 @@ pub fn command_effect(wheel: u32, v: i32, tid: u32, ep: u32) -> MotorEffect {
                   timing: timing_of(safe, wheel, azos_devif::motor::MotorIdl::OP_COMMAND), ep }
 }
 
-/// Drivetrain `command` for `tid`, published inside the right wheel's gate so
-/// it reaches the loop only with both admitted. A stop half whose partner is
-/// refused is still published: one refusal never drops the other's stop.
+/// Drivetrain `command` for `tid`, published inside the right wheel's gate so it reaches the loop only with both admitted.
+/// A stop half whose partner is refused is still published: one refusal never drops the other's stop.
 pub fn drivetrain_command(left: i32, right: i32, tid: u32) -> Result<(), Unissued> {
     drivetrain_command_via(left, right, tid, 0)
 }
 
-/// [`drivetrain_command`] through `ep`. Its `QUOTA` is charged once, at the
-/// first wheel that is not toward rest; both at rest is a stop and takes none.
+/// [`drivetrain_command`] through `ep`. Its `QUOTA` is charged once, at the first wheel that is not toward rest. Both at rest is a stop and takes none.
 pub fn drivetrain_command_via(left: i32, right: i32, tid: u32, ep: u32) -> Result<(), Unissued> {
     let effect = |wheel: u32, v: i32, ep: u32| command_effect(wheel, v, tid, ep);
     let right_pays = left == 0 && right != 0;
@@ -483,13 +448,11 @@ pub fn drivetrain_command_via(left: i32, right: i32, tid: u32, ep: u32) -> Resul
     l_res.and(r_res)
 }
 
-/// An io_ring `Motor` pass when the PWM backend does not sleep. Direction pins
-/// are register writes; the board's GPIO controller does not sleep.
+/// An io_ring `Motor` pass when the PWM backend does not sleep. Direction pins are register writes, and the board's GPIO controller does not sleep.
 pub(crate) fn ring_served(badge: u32) -> bool {
     crate::devices::pwm_ring_served(badge)
 }
 
-/// The `Motor` interface served for one caller.
 pub struct MotorServer(pub Caller);
 
 /// The layer's code as an outcome: halt is `REFUSED`, any other negative is a fault.
@@ -554,8 +517,7 @@ impl MotorServer {
 
 impl azos_devif::Motor for MotorServer {
     fn command(&mut self, left: i32, right: i32) -> Out<()> {
-        // `WRITE` on both wheels, and no containment step: a stop must reach
-        // the loop whatever the system's state; the halt rule refuses motion.
+        // `WRITE` on both wheels, and no containment step. A stop must reach the loop whatever the system's state. The halt rule refuses motion.
         if let Err(o) = self.wheel_writer::<()>() {
             return o;
         }
@@ -637,8 +599,7 @@ impl azos_devif::Motor for MotorServer {
             Ok(id) => id,
             Err(o) => return o,
         };
-        // Refused, not clamped: the motor layer clamps to 100, so a reverse
-        // written as `u32` would drive forward at full speed.
+        // Refused, not clamped. The motor layer clamps to 100, so a reverse written as `u32` would drive forward at full speed.
         if pct > 100 {
             return Out::err(outcome::BAD_ARGUMENT);
         }
@@ -647,8 +608,7 @@ impl azos_devif::Motor for MotorServer {
             Err(u) => return Out::err(u.outcome()),
         };
 
-        // Duty sampled inside `motor_set_reporting`: a later read races
-        // `rt_motor_task`. A UART line is ~160 us, so this stays off the shipped path.
+        // Duty sampled inside `motor_set_reporting`. A later read races `rt_motor_task`. A UART line is ~160 us, so this stays off the shipped path.
         #[cfg(feature = "actuation-smoke")]
         {
             let duty = applied.map(|d| d as i64).unwrap_or(-1);
@@ -709,8 +669,7 @@ impl azos_devif::Motor for MotorServer {
             Err(u) => return Out::err(u.outcome()),
         };
         crate::motor_commander::note(id, self.0.tid, applied);
-        // Same readback as `speed`. Reflex reverses by direction, so the speed
-        // marker would see only its stops. Duty is what the write left.
+        // Same readback as `speed`. Reflex reverses by direction, so the speed marker would see only its stops. Duty is what the write left.
         #[cfg(feature = "actuation-smoke")]
         {
             let duty = applied.map(|v| v as i64).unwrap_or(-1);
@@ -738,8 +697,7 @@ impl azos_devif::Motor for MotorServer {
         if let Err(o) = self.pair::<()>() {
             return o;
         }
-        // Refused rather than truncated or clamped: a target is a percentage,
-        // and anything past it is a different speed than the one asked for.
+        // Refused rather than truncated or clamped. A target is a percentage, and anything past it is a different speed than the one asked for.
         let (Ok(l), Ok(r)) = (i16::try_from(left), i16::try_from(right)) else {
             return Out::err(outcome::BAD_ARGUMENT);
         };
@@ -841,8 +799,7 @@ impl azos_devif::Motor for MotorServer {
             self.0.deny(CapPerms::WRITE);
             return Out::err(outcome::DENIED);
         }
-        // A missing handler fails CLOSED: success for an emergency nothing
-        // carried out is not an answer.
+        // A missing handler fails CLOSED. Success for an emergency nothing carried out is not an answer.
         if run_estop_handler() {
             Out::ok(())
         } else {
@@ -852,8 +809,7 @@ impl azos_devif::Motor for MotorServer {
 }
 
 azos_common::ro_hook! {
-    /// Where a ring-3 e-stop runs. The latch and the record live above this
-    /// crate. Unset fails closed: [`MotorServer::estop`] answers `FAULT`.
+    /// Where a ring-3 e-stop runs. The latch and the record live above this crate. Unset fails closed: [`MotorServer::estop`] answers `FAULT`.
     static ESTOP_HANDLER: fn();
 }
 /// Install the emergency-stop handler. Called once at boot.
@@ -879,6 +835,5 @@ fn run_estop_handler() -> bool {
     }
 }
 
-/// The row of `Motor` in the kernel's endpoint table.
 pub const ROW: crate::row::Hosted =
     crate::hosted!(ring = ring_served; azos_devif::key::MOTOR, azos_devif::MotorIdl, MotorServer);

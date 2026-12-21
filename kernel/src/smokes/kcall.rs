@@ -1,44 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel as a caller of an endpoint a task serves (Phase 4 elasticity),
-//! every ISA. Kernel tasks make the v2 calls through `azos_syscall::kcall`,
-//! the transport the placement of a driver uses.
+//! The kernel as a caller of an endpoint a task serves. Kernel tasks use `azos_syscall::kcall`.
 //!
-//! * `kernel_endpoint_call_reaches_a_task_server`: a task serves the `Buzzer`
-//!   interface on a named endpoint (the ring-3 driver's shape: v2 accept,
-//!   generated dispatcher, v2 reply); a kernel task calls it with the
-//!   generated client stub over `KernelEndpoint`, and through `BuzzerPlaced`
-//!   with the endpoint arm and then the direct arm, and the three agree.
-//! * `kernel_endpoint_call_is_refused_under_a_spinlock`: the same call made
-//!   with a spinlock held, and from the closure of `cap_store::with_table`,
-//!   is refused with `Busy` before anything is queued, and counted; the
-//!   same call outside a lock is not refused for that reason.
-//!   Canary `kcall-atomic-canary`: the guard is skipped, `not ok`.
-//! * `a_power_read_under_a_spinlock_is_refused`: a power read made with a
-//!   spinlock held is refused the same way (`Busy`, counted) before the
-//!   call task is given anything. The same canary skips the guard: `not ok`.
-//! * `kernel_named_call_reaches_a_task_server_without_a_capability`: the
-//!   kernel's call by name (`kcall::call_named`, the call a ring-3 task's
-//!   syscall makes on the kernel's authority) is served, and the calling
-//!   task's table holds no capability on the endpoint afterwards.
-//! * `kernel_named_act_call_is_refused_under_containment`: under containment
-//!   a call by name that acts is refused before it reaches the server, and
-//!   one that only reads (`Purpose::Observe`, the power read's) is served.
-//!   Runtime canary `kcall-contain-skip`: the act call is made, `not ok`.
-//! * `a_power_read_leaves_no_capability_with_the_reader`: the call to the
-//!   ring-3 power monitor (`powermon::call_host`) leaves the calling task's
-//!   table with no capability on `endpoint.powermon`, whether or not a host
-//!   serves it. Runtime canary `powermon-mint`: the call mints one, `not ok`.
-//! * `a_power_read_of_a_hung_host_is_bounded`: a host that takes the call and
-//!   does not answer costs a power read the reply budget
-//!   (`PROXY_REPLY_TIMEOUT_MS`), then `DeadlineExpired`, and while it waits
-//!   the call task runs at the reader's priority (sampled when the host takes
-//!   the call and halfway through the budget, while the read still waits),
-//!   back to its own after.
-//!   The host, less urgent than the reader, holds the call at the reader's
-//!   priority and sees a deadline in it (the call carries one to the server).
-//!   Runtime canaries `powermon-unbounded` (the read waits for the answer)
-//!   and `call-no-lend` (the reader lends nothing): `not ok`.
+//! Canary `kcall-atomic-canary`: the guard is skipped, `not ok`.
+//! The same canary skips the guard on a power read made with a spinlock held: `not ok`.
+//! Runtime canary `kcall-contain-skip`: the act call is made, `not ok`.
+//! Runtime canary `powermon-mint`: the call mints one, `not ok`.
+//! Runtime canaries `powermon-unbounded` (the read waits for the answer) and `call-no-lend` (the reader lends nothing): `not ok`.
 
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 
@@ -60,8 +28,7 @@ fn dispatch(num: u64, a: [u64; 6], out: &mut SyscallOut) -> i64 {
     azos_syscall::syscall_dispatch_out(num, a[0], a[1], a[2], a[3], a[4], a[5], 0, 0, &regs, out)
 }
 
-/// A buzzer that counts what it was asked and refuses an alert, so the
-/// outcome code has something to carry.
+/// Counts tones and alerts. `alert` fails, so the outcome code has something to carry.
 #[derive(Default)]
 struct Counting {
     tones: u32,
@@ -79,7 +46,6 @@ impl Buzzer for Counting {
 
 static SERVER_READY: AtomicBool = AtomicBool::new(false);
 static SERVER_SERVED: AtomicU32 = AtomicU32::new(0);
-/// Calls the server is to take before it ends (the client's three stubs).
 const CALLS: u32 = 3;
 static CLIENT: AtomicI64 = AtomicI64::new(NOT_YET);
 
@@ -109,7 +75,7 @@ fn client(_: usize) {
         CLIENT.store(-1, Ordering::Release);
         return;
     };
-    // The same handle again: the kernel mints one capability per task.
+    // One capability per task. A second mint of the same endpoint is a bug.
     if kcall::endpoint_handle(SERVED_EP) != Some(h) {
         CLIENT.store(-2, Ordering::Release);
         return;
@@ -120,8 +86,7 @@ fn client(_: usize) {
     } else if c.alert() != Ok(Out::err(outcome::FAULT)) {
         -4
     } else {
-        // Through the placed value: the endpoint arm (the server counts it),
-        // then the direct arm (its own driver, no message).
+        // The endpoint arm is counted by the server. The direct arm is a local driver and sends no message.
         let mut p: BuzzerPlaced<Counting, KernelEndpoint> = BuzzerPlaced::Endpoint(BuzzerClient::new(KernelEndpoint(h)));
         let via_ep = p.tone(1, 1);
         let mut p: BuzzerPlaced<Counting, KernelEndpoint> = BuzzerPlaced::Direct(BuzzerDirect(Counting::default()));
@@ -152,7 +117,6 @@ azos_ktest::ktest_late! {
             -5 => return Err("the placed value's endpoint arm was not served"),
             _ => return Err("the placed value's direct arm was not served"),
         }
-        // Three calls reached the server: tone, alert, and the placed tone.
         if SERVER_SERVED.load(Ordering::Acquire) != 3 {
             return Err("the server did not take exactly the three calls made through the endpoint");
         }
@@ -168,19 +132,16 @@ fn guard_client(_: usize) {
     let Some(h) = kcall::endpoint_handle(GUARD_EP) else { return };
     let mut m = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, n_words: 1, ..MsgDesc::default() };
     let before = kcall::atomic_refusals();
-    // Outside any lock: nobody serves the endpoint, so the call fails for
-    // that reason (-1), not for being made where it may not block.
+    // Nobody serves the endpoint, so this fails for that reason (-1), not because the caller may not block.
     let free = kcall::call(h, &mut m).err();
     GUARD_RC[0].store(free.unwrap_or(0), Ordering::Release);
-    // With a spinlock held.
     let lock = azos_sync::SpinLock::new(());
     let under_lock = {
         let _g = lock.lock();
         kcall::call(h, &mut m).err()
     };
     GUARD_RC[1].store(under_lock.unwrap_or(0), Ordering::Release);
-    // From the closure of `cap_store::with_table`: the capability table's lock
-    // is held for the closure.
+    // `cap_store::with_table` holds the capability table's lock across the closure.
     let under_table = azos_caps::cap_store::with_table(me, |_| kcall::call(h, &mut m).err()).flatten();
     GUARD_RC[2].store(under_table.unwrap_or(0), Ordering::Release);
     GUARD_REFUSALS.store(kcall::atomic_refusals().wrapping_sub(before), Ordering::Release);
@@ -207,7 +168,6 @@ azos_ktest::ktest_late! {
     }
 }
 
-/// Does task `tid` hold any capability on the endpoint called `name`?
 fn holds_cap_on(tid: u32, name: &[u8]) -> bool {
     let Some(r) = azos_ipc::endpoint::endpoint_ref_by_name(name) else { return false };
     azos_caps::cap_store::read_table(tid, |t| t.lookup_where(azos_abi::cap::ty::ENDPOINT, |res, _, _| res == r))
@@ -302,27 +262,22 @@ static HUNG_READ_DONE: AtomicBool = AtomicBool::new(false);
 static HUNG_RC: AtomicI64 = AtomicI64::new(NOT_YET);
 #[cfg(feature = "board-io")]
 static HUNG_MS: AtomicU32 = AtomicU32::new(0);
-/// The call task's priority when the host took the call, halfway through the
-/// reader's budget (0: the read had ended by then, not sampled), and after the
-/// read ended.
+/// Call-task priority when the host took the call, halfway through the budget, and after the read.
+/// Halfway is 0 when the read had already ended and the sample was skipped.
 #[cfg(feature = "board-io")]
 static HUNG_PRIO: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
-/// The host's own priority while it holds the call, and the deadline the call
-/// carried to it.
+/// The host's own priority while it holds the call, and the deadline the call carried to it.
 #[cfg(feature = "board-io")]
 static HUNG_SERVER: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
-/// When the read began (timebase ticks), and how long after it the host took
-/// the call (ms).
+/// When the read began, in timebase ticks, and how many ms later the host took the call.
 #[cfg(feature = "board-io")]
 static HUNG_T0: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 #[cfg(feature = "board-io")]
 static HUNG_TAKE_MS: AtomicU32 = AtomicU32::new(0);
-/// The read still waited when the host took the call.
 #[cfg(feature = "board-io")]
 static HUNG_TAKEN_WAITING: AtomicBool = AtomicBool::new(false);
 
-/// Serves `endpoint.powermon` and answers nothing until the read has ended
-/// (or 3 s, so a canary boot does not keep the call task stuck).
+/// Answers nothing until the read has ended (or 3 s, so a canary boot does not keep the call task stuck).
 #[cfg(feature = "board-io")]
 fn hung_host(_: usize) {
     let me = azos_sched::current_task_tid();
@@ -330,8 +285,7 @@ fn hung_host(_: usize) {
     if azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::READ, name).is_none() {
         return;
     }
-    // A host that already serves the endpoint (a boot with INADRV.ELF) would
-    // answer the read: the test needs to be the one serving it.
+    // A host that already serves the endpoint would answer the read. This test has to be the one serving it.
     let owner = azos_ipc::endpoint::endpoint_ref_by_name(name).map(azos_ipc::endpoint::endpoint_owner_ref);
     if owner != Some(Ok(me)) {
         return;
@@ -349,10 +303,7 @@ fn hung_host(_: usize) {
     HUNG_SERVER[0].store(azos_sched::task_priority(me).unwrap_or(u32::MAX), Ordering::Release);
     let prio = || azos_sched::task_priority(crate::powermon::call_task_tid()).unwrap_or(u32::MAX);
     let waiting = || !HUNG_READ_DONE.load(Ordering::Acquire);
-    // The reader lent its priority before the call task took the call: it
-    // holds from here for as long as the read waits, however late the call
-    // came (the gate's hosts are loaded, and these boots run on wall-clock
-    // time), and is judged only while it waits.
+    // The lend is already in force here and holds while the read waits, however late the accept was.
     HUNG_PRIO[0].store(prio(), Ordering::Release);
     HUNG_TAKEN_WAITING.store(waiting(), Ordering::Release);
     let t0 = HUNG_T0.load(Ordering::Acquire);
@@ -366,7 +317,7 @@ fn hung_host(_: usize) {
     }
     let _ = crate::ktest::until_for(3_000, || !waiting());
     HUNG_PRIO[2].store(prio(), Ordering::Release);
-    // The reader has left, its lent priority is back: the host is at its own.
+    // The reader has left, so the lent priority is back and the host is at its own.
     HUNG_SERVER[2].store(azos_sched::task_priority(me).unwrap_or(u32::MAX), Ordering::Release);
     let rep = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..MsgDesc::default() };
     let _ = dispatch(SYS_IPC_REPLY, [h as u64, &rep as *const MsgDesc as u64, 0, 0, 0, 0], &mut out);
@@ -439,17 +390,10 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── A lent priority reaches the host in its own class, and follows the lenders ─
-//
-// A client more urgent than the call task lends it its priority, and the wait
-// graph carries it on to the host the call task waits on. Two scenes, each
-// with a host that never answers until released: (1) an RT host (8) and one RT
-// reader (5): the host runs at 5, the lent number read in RT, not in the call
-// task's fair class (canary `pi-lent-keeps-class`); (2) a fair host (16) and
-// two readers (5, then 10 once the host has the call): the host runs at 5, at
-// 10 once the first reader is gone and the second still waits (canary
-// `pi-lent-sticky`: it stays at 5), and at its own once both are. Canary
-// `pi-donation-base-key` lends nothing.
+// The wait graph carries a lent priority on to the host the call task waits on.
+// RT host 8, reader 5: the host runs at 5, in RT, not in the call task's fair class (canary `pi-lent-keeps-class`).
+// Fair host 16, readers 5 then 10: at 5, then at 10 once the first is gone and the second still waits (canary `pi-lent-sticky`: it stays at 5).
+// Canary `pi-donation-base-key` lends nothing.
 #[cfg(feature = "board-io")]
 static LEND_READY: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "board-io")]
@@ -501,7 +445,7 @@ fn lend_reader(k: usize) {
     LEND_READER_DONE[k].store(true, Ordering::Release);
 }
 
-/// The host holds at `want` within a bound, and the reader `still` waits then.
+/// The host reaches `want` within the bound, and reader `still` has not left yet.
 #[cfg(feature = "board-io")]
 fn lend_holds(want: u32, still: usize, why: &'static str) -> Result<(), &'static str> {
     if !crate::ktest::until_for(150, || LEND_PRIO.load(Ordering::Acquire) == want) {
@@ -539,10 +483,8 @@ fn lend_scene(host_prio: u32, readers: &[(u32, u64)], judge: impl FnOnce() -> Re
 #[cfg(feature = "board-io")]
 azos_ktest::ktest_late! {
     fn a_lent_priority_reaches_the_host_in_its_own_class() {
-        // An RT host at 8, one RT reader at 5.
         lend_scene(8, &[(5, 0)], || {
             lend_holds(5, 0, "an RT reader at 5 did not lift the RT host at 8: the lent number was read in the call task's class")?;
-            // The reader is gone: the host is at its own again.
             crate::ktest::wait("the reader never left", || LEND_READER_DONE[0].load(Ordering::Acquire))?;
             if !crate::ktest::until_for(150, || LEND_PRIO.load(Ordering::Acquire) == 8) {
                 return Err("the host kept the reader's priority after the reader left");
@@ -555,7 +497,6 @@ azos_ktest::ktest_late! {
 #[cfg(feature = "board-io")]
 azos_ktest::ktest_late! {
     fn a_lent_priority_follows_the_lenders_that_remain() {
-        // A fair host at 16; readers at 5 and, 50 ms later, at 10.
         lend_scene(azos_sched::DEFAULT_PRIORITY, &[(5, 0), (10, 50)], || {
             lend_holds(5, 1, "two readers did not lend the host the more urgent of them")?;
             crate::ktest::wait("the first reader never left", || LEND_READER_DONE[0].load(Ordering::Acquire))?;
@@ -574,8 +515,7 @@ static CONTAIN_READY: AtomicBool = AtomicBool::new(false);
 static CONTAIN_SERVED: AtomicU32 = AtomicU32::new(0);
 static CONTAIN_RC: AtomicI64 = AtomicI64::new(NOT_YET);
 
-/// Serves `Buzzer` on [`CONTAIN_EP`] and counts what it took; one call is
-/// expected (the observing one), a second is the act call's.
+/// One observing call is expected. A second means the act call was served.
 fn contain_server(_: usize) {
     let me = azos_sched::current_task_tid();
     if azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::READ, CONTAIN_EP).is_none() {

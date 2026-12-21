@@ -1,72 +1,57 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! VirtIO sound (device id 25, virtio 1.2 section 5.14): PCM playback and
-//! capture, over the memory-object periods of the `Sound` interface
-//! (`azos_devif::sound`).
+//! VirtIO sound (device id 25, virtio 1.2 section 5.14): PCM playback and capture, over the memory-object periods of the `Sound`
+//! interface (`azos_devif::sound`).
 //!
 //! # What the device is
 //!
-//! One control queue (jack, PCM and channel-map information, and the PCM
-//! state machine `SET_PARAMS -> PREPARE -> START -> STOP -> RELEASE`), an event
-//! queue (not used: leaving a queue unready is legal), a tx queue (playback
-//! periods) and an rx queue (capture periods). The driver reads the jack, PCM
-//! and channel-map items once at bring-up ([`Device::start`]): which streams
-//! the device has, in which direction, with which formats, rates and channel
-//! counts, whether a jack is plugged in.
+//! One control queue (jack, PCM and channel-map information, and the PCM state machine `SET_PARAMS -> PREPARE -> START -> STOP ->
+//! RELEASE`), an event queue (not used: leaving a queue unready is legal), a tx queue (playback periods) and an rx queue (capture
+//! periods). The driver reads the jack, PCM and channel-map items once at bring-up ([`Device::start`]): which streams the device
+//! has, in which direction, with which formats, rates and channel counts, whether a jack is plugged in.
 //!
 //! # A period is one descriptor chain, zero-copy
 //!
-//! The arena the `Sound` client made is physically contiguous (`Contig` memory
-//! object) and the kernel host pins it, so the bus address of period `i` is
-//! `arena_bus + i * period_bytes`. A period posted to the device is three
-//! descriptors: the `virtio_snd_pcm_xfer` header (the stream id, read by the
-//! device, one buffer per direction shared by every chain), the period's
-//! bytes (read by the device for playback, written for capture) and the
-//! `virtio_snd_pcm_status` the device fills (one per in-flight chain). The
-//! chains in flight are bounded by the descriptors ([`SLOTS`]); a period the
-//! queue has no room for stays in the client's `ready` queue until a
-//! completion frees one ([`Device::room`]).
+//! The arena the `Sound` client made is physically contiguous (`Contig` memory object) and the kernel host pins it, so the bus
+//! address of period `i` is `arena_bus + i * period_bytes`. A period posted to the device is three descriptors: the
+//! `virtio_snd_pcm_xfer` header (the stream id, read by the device, one buffer per direction shared by every chain), the period's
+//! bytes (read by the device for playback, written for capture) and the `virtio_snd_pcm_status` the device fills (one per
+//! in-flight chain). The chains in flight are bounded by the descriptors ([`SLOTS`]); a period the queue has no room for stays in
+//! the client's `ready` queue until a completion frees one ([`Device::room`]).
 //!
 //! # Interrupts
 //!
-//! A completion raises the device's interrupt: [`irq`] (virtio-mmio line) or
-//! [`msi_irq`] (virtio-pci MSI-X vector) acknowledges it, wakes the task
-//! waiting for a control answer and tells the kernel whether to wake the
-//! `dev-pump` task. **The handler takes no lock and reaps nothing.** The pump
-//! (task context) reaps the used rings ([`Device::reap`]) and moves the
-//! completed periods to the client's `done` queue, which is a memory-object
-//! operation an interrupt may not do.
+//! A completion raises the device's interrupt: [`irq`] (virtio-mmio line) or [`msi_irq`] (virtio-pci MSI-X vector) acknowledges
+//! it, wakes the task waiting for a control answer and tells the kernel whether to wake the `dev-pump` task. **The handler takes
+//! no lock and reaps nothing.** The pump (task context) reaps the used rings ([`Device::reap`]) and moves the completed periods
+//! to the client's `done` queue, which is a memory-object operation an interrupt may not do.
 //!
 //! # Waiting
 //!
-//! A control request (one in flight, serialised by a sleeping lock) is waited
-//! for with `DeviceWait`'s pattern: list the task, re-check the used ring, and
-//! only then block (`set_hooks` supplies the kernel's block and wake), bounded
-//! by [`WAIT_MS`]. A device that answers nothing within it is dead: every
-//! period in flight comes back cancelled and nothing is sent to it again.
+//! A control request (one in flight, serialised by a sleeping lock) is waited for with `DeviceWait`'s pattern: list the task,
+//! re-check the used ring, and only then block (`set_hooks` supplies the kernel's block and wake), bounded by [`WAIT_MS`]. A
+//! device that answers nothing within it is dead: every period in flight comes back cancelled and nothing is sent to it again.
 //! Before the scheduler runs (bring-up) the wait spins.
 //!
 //! # Stop and drain
 //!
-//! `STOP` leaves queued buffers in the device. To give every period back
-//! "at once" with [`PERIOD_CANCELLED`] the driver follows it with `RELEASE`
-//! (the device completes all pending I/O of the stream before it answers) and
-//! `PREPARE` (back to the state `open` leaves). A capture drain does the same
-//! but keeps what the buffer being filled holds (a short period). A playback
-//! drain sends nothing until the posted periods have all completed.
+//! `STOP` leaves queued buffers in the device. To give every period back "at once" with [`PERIOD_CANCELLED`] the driver follows
+//! it with `RELEASE` (the device completes all pending I/O of the stream before it answers) and `PREPARE` (back to the state
+//! `open` leaves). A capture drain does the same but keeps what the buffer being filled holds (a short period). A playback drain
+//! sends nothing until the posted periods have all completed.
 //!
 //! # Transports
 //!
-//! virtio-mmio ([`init_at`], bound by the hardware bus for `virtio:25`) and
-//! virtio-pci ([`init_pci`], `1af4:1059`) differ only in how the device is
-//! negotiated, its queues are registered and its doorbell is rung; everything
-//! after is shared. Behind QEMU's virtio-mmio the transport must not be legacy
-//! (`-global virtio-mmio.force-legacy=false`): the sound device has no legacy
+//! virtio-mmio ([`init_at`], bound by the hardware bus for `virtio:25`) and virtio-pci ([`init_pci`], `1af4:1059`) differ only in
+//! how the device is negotiated, its queues are registered and its doorbell is rung; everything after is shared. Behind QEMU's
+//! virtio-mmio the transport must not be legacy (`-global virtio-mmio.force-legacy=false`): the sound device has no legacy
 //! interface.
 
-// The vf2 and k1 boards carry no virtio-sound device: `init_at` refuses every
-// window.
-#![cfg_attr(any(feature = "starfive", feature = "spacemit"), allow(unused_imports, dead_code))]
+// The vf2 and k1 boards carry no virtio-sound device: `init_at` refuses every window.
+#![cfg_attr(
+    any(feature = "starfive", feature = "spacemit"),
+    allow(unused_imports, dead_code, reason = "starfive and spacemit skip MMIO sound setup while pci still uses the shared driver")
+)]
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
@@ -82,16 +67,14 @@ use azos_sync::SpinLock;
 
 use super::snd_proto as p;
 use super::{
-    init_with, mmio_read, mmio_write, probe, virtq_alloc_desc, virtq_device_wants_kick, virtq_free_desc,
-    virtq_has_used, virtq_init_sized, virtq_notify_mmio, virtq_poll_with_len, virtq_publish, Dma, VirtioDev, Virtq,
+    DmaPages, init_with, mmio_read, mmio_write, probe, virtq_alloc_desc, virtq_device_wants_kick, virtq_free_desc,
+    virtq_has_used, virtq_init_sized, virtq_link, virtq_notify_mmio, virtq_reclaim_chain, virtq_poll_with_len, virtq_publish, Dma, VirtioDev, Virtq,
     VIRTIO_DEV_SND, VIRTIO_MMIO_INTERRUPT_ACK, VIRTIO_MMIO_INTERRUPT_STATUS, VIRTIO_MMIO_STATUS,
-    VIRTIO_STATUS_DRIVER_OK, VIRTQ_CAPACITY, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
+    VIRTIO_STATUS_DRIVER_OK, VIRTQ_CAPACITY, VIRTQ_DESC_F_WRITE,
 };
 
-/// How long the device may take to answer a control request before it is
-/// given up on. Generous on purpose: the limit is read off the guest's clock,
-/// which a virtual-time (`-icount`) run advances faster than the host serves
-/// the queue.
+/// How long the device may take to answer a control request before it is given up on. Generous on purpose: the limit is read off
+/// the guest's clock, which a virtual-time (`-icount`) run advances faster than the host serves the queue.
 pub const WAIT_MS: u64 = 1000;
 
 /// Entries of the control, tx and rx queues (QEMU offers 64).
@@ -118,8 +101,7 @@ fn dir_index(dir: u32) -> Option<usize> {
     }
 }
 
-/// Streams, jacks and channel maps asked about at bring-up: a device with
-/// more is read up to these.
+/// Streams, jacks and channel maps asked about at bring-up: a device with more is read up to these.
 const STREAMS_READ: u32 = 8;
 const JACKS_READ: u32 = 8;
 const CHMAPS_READ: u32 = 16;
@@ -133,8 +115,8 @@ pub enum Error {
     NoDevice,
     /// The direction has a stream open already.
     Busy,
-    /// The device cannot do it: a direction it lacks, a format, rate or
-    /// channel count outside what it reports (or it answered `NOT_SUPP`).
+    /// The device cannot do it: a direction it lacks, a format, rate or channel count outside what it reports (or it answered
+    /// `NOT_SUPP`).
     Unsupported,
     /// The parameters are wrong (or the device answered `BAD_MSG`).
     BadArgument,
@@ -142,9 +124,8 @@ pub enum Error {
     NotReady,
     /// The device failed the request or did not answer.
     Fault,
-    /// The arena could not be taken back from the device, or its map was not
-    /// confirmed: the device may still reach it. The caller keeps its pin for
-    /// good.
+    /// The arena could not be taken back from the device, or its map was not confirmed: the device may still reach it. The caller
+    /// keeps its pin for good.
     ArenaHeld,
 }
 
@@ -173,8 +154,7 @@ pub enum InitError {
 
 // ── DMA buffers ──────────────────────────────────────────────────────────
 
-/// A buffer alone in its cache lines: behind a non-coherent device the CPU
-/// maintains the caches of each separately.
+/// A buffer alone in its cache lines: behind a non-coherent device the CPU maintains the caches of each separately.
 #[repr(C, align(128))]
 struct Line<const N: usize>([u8; N]);
 
@@ -184,8 +164,7 @@ impl<const N: usize> Line<N> {
     }
 }
 
-/// The sample formats the `Sound` interface defines, as the device's bit
-/// numbers.
+/// The sample formats the `Sound` interface defines, as the device's bit numbers.
 fn wire_format(format: u32) -> Option<u8> {
     match format {
         iface::FMT_S16 => Some(p::FMT_S16),
@@ -196,8 +175,7 @@ fn wire_format(format: u32) -> Option<u8> {
     }
 }
 
-/// Which `Sound` formats a device with the format map `formats` takes
-/// (`azos_devif::sound::format_bit` bits).
+/// Which `Sound` formats a device with the format map `formats` takes (`azos_devif::sound::format_bit` bits).
 fn sound_formats(info: &p::PcmInfo) -> u32 {
     [iface::FMT_S16, iface::FMT_S24, iface::FMT_S32, iface::FMT_F32]
         .iter()
@@ -211,19 +189,17 @@ fn sound_formats(info: &p::PcmInfo) -> u32 {
 #[derive(Clone, Copy)]
 enum Transport {
     Mmio(VirtioDev),
-    /// virtio-pci: the address of each queue's notify register and of the
-    /// device status register.
+    /// virtio-pci: the address of each queue's notify register and of the device status register.
     #[cfg(all(feature = "pci", target_os = "none"))]
     Pci { notify: [usize; 4], status: usize },
-    /// The host tests' device: the doorbell is nothing, the test steps the
-    /// simulated device.
+    /// The host tests' device: the doorbell is nothing, the test steps the simulated device.
     #[cfg(test)]
     Null,
 }
 
 impl Transport {
-    /// Status 0, and the device says it took it (virtio 1.x spec §2.4): it no
-    /// longer touches anything it was given. `false`: within [`WAIT_MS`] it did not.
+    /// Status 0, and the device says it took it (virtio 1.x spec §2.4): it no longer touches anything it was given. `false`:
+    /// within [`WAIT_MS`] it did not.
     fn reset(&self) -> bool {
         let deadline = azos_time::now().saturating_add(ticks(WAIT_MS));
         loop {
@@ -276,8 +252,7 @@ impl Transport {
 
 // ── What the device has ──────────────────────────────────────────────────
 
-/// One direction of the device: the first stream it reports in that
-/// direction.
+/// One direction of the device: the first stream it reports in that direction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct DirCaps {
     present: bool,
@@ -287,8 +262,7 @@ struct DirCaps {
     chmap_channels: u8,
 }
 
-/// What the device can do, in the terms of the `Sound` interface
-/// ([`azos_devif::sound::Info`]).
+/// What the device can do, in the terms of the `Sound` interface ([`azos_devif::sound::Info`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Caps {
     /// `DIR_*` bits.
@@ -301,9 +275,8 @@ pub struct Caps {
     pub channels: u32,
 }
 
-/// The rate and channel count the device is run at: the preferred rate every
-/// present direction has (else the first direction's), and the channel count
-/// of the first channel map, else stereo where the device has it.
+/// The rate and channel count the device is run at: the preferred rate every present direction has (else the first direction's),
+/// and the channel count of the first channel map, else stereo where the device has it.
 fn run_point(caps: &[DirCaps; DIRS]) -> Option<(u32, u32)> {
     let present: [Option<&DirCaps>; DIRS] = [caps[PLAY].present.then_some(&caps[PLAY]), caps[REC].present.then_some(&caps[REC])];
     let first = present.iter().flatten().next()?;
@@ -338,8 +311,7 @@ enum Flush {
     None,
     /// Stop: every period completes `PERIOD_CANCELLED`.
     Cancel,
-    /// Capture drain: a period holding data completes short, an empty one
-    /// `PERIOD_CANCELLED`.
+    /// Capture drain: a period holding data completes short, an empty one `PERIOD_CANCELLED`.
     Partial,
 }
 
@@ -365,8 +337,7 @@ struct Stream {
     flush: Flush,
     draining: bool,
     geo: Geometry,
-    /// The arena as the device sees it, and the CPU's address of the same
-    /// bytes (cache maintenance behind a non-coherent device).
+    /// The arena as the device sees it, and the CPU's address of the same bytes (cache maintenance behind a non-coherent device).
     arena_bus: u64,
     arena_va: usize,
     posted: Posted,
@@ -416,8 +387,8 @@ impl Stream {
     }
 
     fn push_done(&mut self, p: Period) {
-        // At most `PERIODS_MAX` periods are ever outstanding, so this has room;
-        // a full ring means the host never took them: the oldest is lost.
+        // At most `PERIODS_MAX` periods are ever outstanding, so this has room; a full ring means the host never took them: the
+        // oldest is lost.
         if self.done_n == self.done.len() {
             self.done_at = (self.done_at + 1) % self.done.len();
             self.done_n -= 1;
@@ -444,11 +415,9 @@ impl Stream {
 pub enum Submit {
     /// Queued for the device.
     Queued,
-    /// The queue has no room: leave the period where it is and look again
-    /// after a completion.
+    /// The queue has no room: leave the period where it is and look again after a completion.
     Full,
-    /// The period is held already (or its slot is): the client lied about
-    /// what it owns; drop the slot.
+    /// The period is held already (or its slot is): the client lied about what it owns; drop the slot.
     Dup,
     /// Not a period this stream has, or the wrong number of frames.
     Bad,
@@ -456,26 +425,25 @@ pub enum Submit {
     NotOpen,
 }
 
-/// The data side: the tx and rx queues, the buffers the device reads and
-/// writes with them, and the two streams.
+/// The data side: the tx and rx queues, the buffers the device reads and writes with them, and the two streams.
 struct Data {
     t: Option<Transport>,
     dma: Dma,
     vq: [Virtq; DIRS],
-    /// `virtio_snd_pcm_xfer` (the stream id) of each direction: device-read,
-    /// shared by every chain of the direction.
-    xfer: [Line<{ p::LEN_XFER }>; DIRS],
+    /// `virtio_snd_pcm_xfer` (the stream id) of each direction: device-read, shared by every chain of the direction.
+    xfer: [DmaPages<Line<{ p::LEN_XFER }>>; DIRS],
     /// `virtio_snd_pcm_status` of each chain in flight.
-    status: [[Line<{ p::LEN_PCM_STATUS }>; SLOTS]; DIRS],
+    status: [DmaPages<[Line<{ p::LEN_PCM_STATUS }>; SLOTS]>; DIRS],
     xfer_bus: [u64; DIRS],
     status_bus: [u64; DIRS],
     caps: [DirCaps; DIRS],
     s: [Stream; DIRS],
     dead: bool,
+    /// The device was reset and said so: nothing it was given is touched any more.
+    stopped: bool,
 }
 
-// SAFETY: the raw pointers inside (the queues, the doorbell) are used only
-// under `Device::data`'s lock.
+// SAFETY: the raw pointers inside (the queues, the doorbell) are used only under `Device::data`'s lock.
 unsafe impl Send for Data {}
 
 impl Data {
@@ -484,13 +452,14 @@ impl Data {
             t: None,
             dma: Dma::fallback(),
             vq: [Virtq::zeroed(), Virtq::zeroed()],
-            xfer: [const { Line::new() }; DIRS],
-            status: [const { [const { Line::new() }; SLOTS] }; DIRS],
+            xfer: [const { DmaPages::new(Line::new()) }; DIRS],
+            status: [const { DmaPages::new([const { Line::new() }; SLOTS]) }; DIRS],
             xfer_bus: [0; DIRS],
             status_bus: [0; DIRS],
             caps: [DirCaps { present: false, stream_id: 0, info: p::PcmInfo { formats: 0, rates: 0, direction: 0, channels_min: 0, channels_max: 0 }, chmap_channels: 0 }; DIRS],
             s: [Stream::new(), Stream::new()],
             dead: false,
+            stopped: false,
         }
     }
 
@@ -500,8 +469,7 @@ impl Data {
         }
     }
 
-    /// The status buffer of slot `slot` of direction `d`: the pointer the CPU
-    /// reads and the bus address the device writes.
+    /// The status buffer of slot `slot` of direction `d`: the pointer the CPU reads and the bus address the device writes.
     fn status_ptr(&self, d: usize, slot: usize) -> *const u8 {
         self.status[d][slot].0.as_ptr()
     }
@@ -520,10 +488,9 @@ impl Data {
             && self.vq[d].free_count >= 3
     }
 
-    /// Queue period `index` of direction `d` as a chain: the transfer header,
-    /// the period's bytes at `frames` frames (playback: `1..=period_frames`;
-    /// capture: the whole period) and the status the device fills. The
-    /// doorbell is rung unless the device said it needs none.
+    /// Queue period `index` of direction `d` as a chain: the transfer header, the period's bytes at `frames` frames (playback:
+    /// `1..=period_frames`; capture: the whole period) and the status the device fills. The doorbell is rung unless the device
+    /// said it needs none.
     fn submit(&mut self, d: usize, index: u32, frames: u32) -> Submit {
         if self.dead || !matches!(self.s[d].phase, Phase::Open | Phase::Running) || self.s[d].flush != Flush::None {
             return Submit::NotOpen;
@@ -545,22 +512,20 @@ impl Data {
         let len = if d == REC { geo.period_bytes } else { frames * geo.frame_bytes };
         let data_bus = self.s[d].arena_bus + off;
         let (xfer_bus, status_bus) = (self.xfer_bus[d], self.status_bus_of(d, slot));
-        let flags_data = VIRTQ_DESC_F_NEXT | if d == REC { VIRTQ_DESC_F_WRITE } else { 0 };
-        // The status is the device's to write; the capture bytes too: drop the
-        // CPU's cached copies first, the period's for playback is written back.
+        let flags_data = if d == REC { VIRTQ_DESC_F_WRITE } else { 0 };
+        // The status is the device's to write; the capture bytes too: drop the CPU's cached copies first, the period's for
+        // playback is written back.
         self.status[d][slot].0 = [0; p::LEN_PCM_STATUS];
         let (sp, ap) = (self.status_ptr(d, slot), (self.s[d].arena_va + off as usize) as *const u8);
-        // SAFETY: the status buffer is this driver's mapped storage; the
-        // period lies inside the arena the host pinned and the driver mapped
-        // (`index < periods`, `frames <= period_frames`, checked above).
+        // SAFETY: the status buffer is this driver's mapped storage; the period lies inside the arena the host pinned and the
+        // driver mapped (`index < periods`, `frames <= period_frames`, checked above).
         unsafe {
             self.dma.sync_for_device(sp, p::LEN_PCM_STATUS, Direction::FromDevice);
             self.dma.sync_for_device(ap, len as usize, if d == REC { Direction::FromDevice } else { Direction::ToDevice });
         }
         let vq = &mut self.vq[d];
-        // SAFETY: the queue was initialised by the bring-up and is used only
-        // under the lock; the three descriptors are ours until the device
-        // returns the chain.
+        // SAFETY: the queue was initialised by the bring-up and is used only under the lock; the three descriptors are ours until
+        // the device returns the chain.
         let head = unsafe {
             let Some(d0) = virtq_alloc_desc(vq) else {
                 self.s[d].posted.give_back(index);
@@ -580,18 +545,18 @@ impl Data {
             let a = vq.desc.add(d0);
             (*a).addr = xfer_bus;
             (*a).len = p::LEN_XFER as u32;
-            (*a).flags = VIRTQ_DESC_F_NEXT;
-            (*a).next = d1 as u16;
+            (*a).flags = 0;
             let b = vq.desc.add(d1);
             (*b).addr = data_bus;
             (*b).len = len;
             (*b).flags = flags_data;
-            (*b).next = d2 as u16;
             let c = vq.desc.add(d2);
             (*c).addr = status_bus;
             (*c).len = p::LEN_PCM_STATUS as u32;
             (*c).flags = VIRTQ_DESC_F_WRITE;
             (*c).next = 0;
+            virtq_link(vq, d0, d1);
+            virtq_link(vq, d1, d2);
             virtq_publish(vq, d0);
             d0
         };
@@ -607,36 +572,32 @@ impl Data {
         Submit::Queued
     }
 
-    /// Take every completion the device has written to direction `d`'s queue:
-    /// free the chains, account the periods, queue them for the host. The
-    /// number reaped.
+    /// Take every completion the device has written to direction `d`'s queue: free the chains, account the periods, queue them
+    /// for the host. The number reaped.
     fn reap(&mut self, d: usize) -> usize {
         let mut n = 0;
         // SAFETY: as in `submit`.
         while unsafe { virtq_has_used(&self.vq[d]) } {
             n += 1;
-            // `None` for an entry whose id is outside the table: consumed and
-            // counted by the poll (`bad_completions`), and the ones behind it
-            // still to be read.
+            // `None` for an entry whose id is outside the table: consumed and counted by the poll (`bad_completions`), and the
+            // ones behind it still to be read.
             if let Some((head, used)) = unsafe { virtq_poll_with_len(&mut self.vq[d]) } {
                 self.complete(d, head, used);
             }
         }
         let s = &mut self.s[d];
         if n != 0 && s.phase == Phase::Running && s.flush == Flush::None && !s.draining && s.posted.held() == 0 {
-            // Everything the device was given is played or filled and nothing
-            // is behind it: it runs dry (playback goes silent, capture loses
-            // frames) until the next period arrives.
+            // Everything the device was given is played or filled and nothing is behind it: it runs dry (playback goes silent,
+            // capture loses frames) until the next period arrives.
             s.dry = true;
         }
         n
     }
 
-    /// One completion: descriptor chain `head`, `used` bytes written by the
-    /// device. A head nobody posted is a device fault, counted and ignored.
+    /// One completion: descriptor chain `head`, `used` bytes written by the device. A head nobody posted is a device fault,
+    /// counted and ignored.
     fn complete(&mut self, d: usize, head: usize, used: usize) {
         let slot = self.s[d].head_slot[head] as usize;
-        let num = self.vq[d].num as usize;
         let live = slot < SLOTS
             && self.s[d].busy >> slot & 1 != 0
             && self.s[d].slots[slot].head as usize == head
@@ -645,16 +606,9 @@ impl Data {
             self.s[d].bad = self.s[d].bad.wrapping_add(1);
             return;
         }
-        // SAFETY: `head < num` (the poll checked) and the chain is ours: its
-        // `next` fields were written by `submit`.
-        unsafe {
-            let vq = &mut self.vq[d];
-            let d1 = ((*vq.desc.add(head)).next as usize).min(num - 1);
-            let d2 = ((*vq.desc.add(d1)).next as usize).min(num - 1);
-            virtq_free_desc(vq, head);
-            virtq_free_desc(vq, d1);
-            virtq_free_desc(vq, d2);
-        }
+        // SAFETY: as in `submit`. A live slot is a published chain, so the record always has it.
+        let freed = unsafe { virtq_reclaim_chain(&mut self.vq[d], head) };
+        debug_assert!(freed);
         // SAFETY: the status buffer is this driver's mapped storage.
         let st = unsafe {
             self.dma.sync_for_cpu(self.status_ptr(d, slot), p::LEN_PCM_STATUS, Direction::FromDevice);
@@ -714,9 +668,8 @@ impl Data {
         s.push_done(Period { index: sl.period, frames, flags, time_ns: 0 });
     }
 
-    /// The device will not give these chains back (it is dead, or a flush was
-    /// not honoured): every period it still holds comes back cancelled, and
-    /// the stream's queue is forgotten, never reused.
+    /// The device will not give these chains back (it is dead, or a flush was not honoured): every period it still holds comes
+    /// back cancelled, and the stream's queue is forgotten, never reused.
     fn abandon(&mut self, d: usize) {
         let s = &mut self.s[d];
         for slot in 0..SLOTS {
@@ -736,8 +689,7 @@ impl Data {
 /// Control waits sleep and the interrupt wakes them ([`enable_sleep`]).
 static SLEEP_ON: AtomicBool = AtomicBool::new(false);
 
-/// Let a control request sleep through the wait seam instead of polling (once
-/// the scheduler exists).
+/// Let a control request sleep through the wait seam instead of polling (once the scheduler exists).
 pub fn enable_sleep() {
     SLEEP_ON.store(true, Ordering::Release);
 }
@@ -746,8 +698,7 @@ pub fn enable_sleep() {
 static WAITER: DeviceWait = DeviceWait::new();
 /// Interrupts are wired: a control wait can sleep to its deadline.
 static IRQ_ARMED: AtomicBool = AtomicBool::new(false);
-/// Streams open (the interrupt handler asks the kernel to wake the pump only
-/// then).
+/// Streams open (the interrupt handler asks the kernel to wake the pump only then).
 static OPEN_STREAMS: AtomicU32 = AtomicU32::new(0);
 static IRQS: AtomicU32 = AtomicU32::new(0);
 
@@ -755,8 +706,8 @@ struct Ctl {
     t: Option<Transport>,
     dma: Dma,
     vq: Virtq,
-    req: Line<{ p::REQ_MAX }>,
-    resp: Line<{ p::INFO_RESP_MAX }>,
+    req: DmaPages<Line<{ p::REQ_MAX }>>,
+    resp: DmaPages<Line<{ p::INFO_RESP_MAX }>>,
     req_bus: u64,
     resp_bus: u64,
     dead: bool,
@@ -775,23 +726,23 @@ impl Ctl {
             t: None,
             dma: Dma::fallback(),
             vq: Virtq::zeroed(),
-            req: Line::new(),
-            resp: Line::new(),
+            req: DmaPages::new(Line::new()),
+            resp: DmaPages::new(Line::new()),
             req_bus: 0,
             resp_bus: 0,
             dead: false,
         }
     }
 
-    /// Wait for the device's used entry; `Some` of the head, `None` after
-    /// [`WAIT_MS`].
-    fn wait(&mut self) -> Option<usize> {
+    /// Wait for a used entry. An invalid id or a timeout ends the wait.
+    fn wait(&mut self) -> Option<(usize, usize)> {
         azos_sync::lockdep::might_wait_device("virtio-snd control");
         let deadline = azos_time::now().saturating_add(ticks(WAIT_MS));
         loop {
             // SAFETY: the queue is initialised and ours under the lock.
-            if let Some((head, _)) = unsafe { virtq_poll_with_len(&mut self.vq) } {
-                return Some(head);
+            let entry = unsafe { virtq_poll_with_len(&mut self.vq) };
+            if entry.is_some() || self.vq.bad_completions != 0 {
+                return entry;
             }
             let now = azos_time::now();
             if now >= deadline {
@@ -806,16 +757,14 @@ impl Ctl {
             let slice = if IRQ_ARMED.load(Ordering::Acquire) { ticks(50) } else { ticks(1) };
             let until = deadline.min(now.saturating_add(slice));
             let vq = &self.vq;
-            // Re-check after listing: a completion before the listing raised
-            // its interrupt when nobody could be woken.
-            // SAFETY: as above, read only.
+            // Re-check after listing: a completion before the listing raised its interrupt when nobody could be woken. SAFETY: as
+            // above, read only.
             WAITER.park(tid, || unsafe { virtq_has_used(vq) }, || azos_sync::wait_seam::block_until(until));
         }
     }
 
-    /// One request and its `resp_len`-byte answer, waited for: the answer's
-    /// status code. `Err(Fault)` for a device that did not answer (it is then
-    /// dead) or answered short.
+    /// One request and its `resp_len`-byte answer, waited for: the answer's status code. `Err(Fault)` for a device that did not
+    /// answer (it is then dead) or answered short.
     fn request(&mut self, req: &[u8], resp_len: usize) -> Result<u32, Error> {
         if self.dead || self.t.is_none() {
             return Err(Error::NoDevice);
@@ -830,35 +779,41 @@ impl Ctl {
         }
         // SAFETY: the queue is initialised and ours under the lock.
         unsafe {
-            let (Some(d0), Some(d1)) = (virtq_alloc_desc(&mut self.vq), virtq_alloc_desc(&mut self.vq)) else {
+            let d0 = virtq_alloc_desc(&mut self.vq).ok_or(Error::Fault)?;
+            let Some(d1) = virtq_alloc_desc(&mut self.vq) else {
+                virtq_free_desc(&mut self.vq, d0);
                 return Err(Error::Fault);
             };
             let a = self.vq.desc.add(d0);
             (*a).addr = self.req_bus;
             (*a).len = req.len() as u32;
-            (*a).flags = VIRTQ_DESC_F_NEXT;
-            (*a).next = d1 as u16;
+            (*a).flags = 0;
             let b = self.vq.desc.add(d1);
             (*b).addr = self.resp_bus;
             (*b).len = resp_len as u32;
             (*b).flags = VIRTQ_DESC_F_WRITE;
             (*b).next = 0;
+            virtq_link(&mut self.vq, d0, d1);
             virtq_publish(&mut self.vq, d0);
         }
         if let Some(t) = &self.t {
             t.kick(p::VQ_CONTROL);
         }
-        let Some(head) = self.wait() else {
+        let Some((head, used)) = self.wait() else {
             self.dead = true;
-            kprintln!("[VIRTIO-SND] no answer in {} ms: device stopped", WAIT_MS);
+            kprintln!("[VIRTIO-SND] no valid control completion: device stopped");
             return Err(Error::Fault);
         };
-        // SAFETY: `head` is the chain published above; its second descriptor
-        // is its `next`.
+        // SAFETY: the queue is initialised and ours under the lock; the answer buffer is this driver's mapped storage.
         unsafe {
-            let tail = (*self.vq.desc.add(head)).next as usize;
-            virtq_free_desc(&mut self.vq, head);
-            virtq_free_desc(&mut self.vq, tail);
+            if !virtq_reclaim_chain(&mut self.vq, head) {
+                self.dead = true;
+                kprintln!("[VIRTIO-SND] control completion {} names no request in flight: device stopped", head);
+                return Err(Error::Fault);
+            }
+            if used < resp_len {
+                return Err(Error::Fault);
+            }
             self.dma.sync_for_cpu(self.resp.0.as_ptr(), resp_len, Direction::FromDevice);
         }
         p::resp_status(&self.resp.0).ok_or(Error::Fault)
@@ -874,8 +829,7 @@ impl Ctl {
         }
     }
 
-    /// An info query (`R_*_INFO`) for item `id`: the item's bytes, in
-    /// `self.resp` from byte 4.
+    /// An info query (`R_*_INFO`) for item `id`: the item's bytes, in `self.resp` from byte 4.
     fn info(&mut self, code: u32, id: u32, item_len: usize) -> Result<(), InitError> {
         let q = p::query_info(code, id, 1, item_len as u32);
         match self.request(&q, p::RESP_HDR_LEN + item_len) {
@@ -937,9 +891,8 @@ impl Ctl {
 
 // ── The device ───────────────────────────────────────────────────────────
 
-/// The virtio-sound device: its control queue (a sleeping lock, held across a
-/// request's wait) and its data side (a spin lock, never held across a wait).
-/// Lock order: `ctl` before `data`.
+/// The virtio-sound device: its control queue (a sleeping lock, held across a request's wait) and its data side (a spin lock,
+/// never held across a wait). Lock order: `ctl` before `data`.
 pub struct Device {
     ctl: Mutex<Ctl>,
     data: SpinLock<Data>,
@@ -953,16 +906,49 @@ impl Device {
         Device { ctl: Mutex::new(Ctl::new()), data: SpinLock::new(Data::new()) }
     }
 
-    /// Read the device's items and publish them: the second half of every
-    /// bring-up, with the queues registered and `DRIVER_OK` set.
+    /// Read the device's items and publish them: the second half of every bring-up, with the queues registered and `DRIVER_OK`
+    /// set.
     fn start(&self, cfg: p::Config) -> Result<Found, InitError> {
         let found = self.ctl.lock().survey(cfg)?;
         self.data.lock().caps = found.caps;
         Ok(found)
     }
 
-    /// What the device can do; `None` without a device, or one with neither
-    /// direction.
+    /// The device is no longer trusted (a control request went unanswered or got a foreign answer): reset it, and refuse every
+    /// further period on both data queues. Once the reset is confirmed the periods it held come back cancelled; until then they
+    /// and the arenas stay with the device. `true` when the reset is confirmed.
+    fn quiesce(&self, c: &mut Ctl) -> bool {
+        c.dead = true;
+        let stopped = {
+            let mut data = self.data.lock();
+            data.dead = true;
+            data.stopped
+        };
+        if stopped {
+            return true;
+        }
+        let confirmed = c.t.is_none_or(|t| t.reset());
+        if !confirmed {
+            return false;
+        }
+        let mut data = self.data.lock();
+        data.stopped = true;
+        for d in 0..DIRS {
+            data.abandon(d);
+        }
+        true
+    }
+
+    /// A control command; a device that fails to answer it properly is quiesced.
+    fn command(&self, c: &mut Ctl, req: &[u8]) -> Result<(), Error> {
+        let r = c.command(req);
+        if c.dead && !self.data.lock().dead {
+            self.quiesce(c);
+        }
+        r
+    }
+
+    /// What the device can do; `None` without a device, or one with neither direction.
     pub fn caps(&self) -> Option<Caps> {
         let d = self.data.lock();
         if d.dead || d.t.is_none() {
@@ -985,10 +971,9 @@ impl Device {
         dir_index(dir).is_some_and(|d| self.data.lock().s[d].phase != Phase::Free)
     }
 
-    /// Open the stream `p` (already checked against the interface's bounds,
-    /// geometry `geo`) on the arena at physical address `arena_phys`
-    /// (`geo.arena_bytes` of it, physically contiguous, pinned by the caller
-    /// until [`close`](Self::close)): `SET_PARAMS` then `PREPARE`.
+    /// Open the stream `p` (already checked against the interface's bounds, geometry `geo`) on the arena at physical address
+    /// `arena_phys` (`geo.arena_bytes` of it, physically contiguous, pinned by the caller until [`close`](Self::close)):
+    /// `SET_PARAMS` then `PREPARE`.
     pub fn open(&self, dir: u32, p: &Params, geo: &Geometry, arena_phys: u64) -> Result<(), Error> {
         let d = dir_index(dir).ok_or(Error::BadArgument)?;
         let mut c = self.ctl.lock();
@@ -1044,7 +1029,7 @@ impl Device {
             })
         };
         let stream_id = self.data.lock().caps[d].stream_id;
-        let r = c.command(&req).and_then(|_| c.command(&p::pcm_hdr(p::R_PCM_PREPARE, stream_id)));
+        let r = self.command(&mut c, &req).and_then(|_| self.command(&mut c, &p::pcm_hdr(p::R_PCM_PREPARE, stream_id)));
         let mut data = self.data.lock();
         match r {
             Ok(()) => {
@@ -1054,7 +1039,8 @@ impl Device {
             }
             Err(e) => {
                 let (bus, len) = (data.s[d].arena_bus, data.s[d].geo.arena_bytes as usize);
-                let unmapped = data.dma.unmap(bus, len);
+                let held = data.dead && !data.stopped;
+                let unmapped = if held { Err(()) } else { data.dma.unmap(bus, len) };
                 data.s[d].clear();
                 if unmapped.is_err() {
                     azos_dma::note_leak(len);
@@ -1081,7 +1067,7 @@ impl Device {
                 _ => return Err(Error::NotReady),
             }
         };
-        c.command(&p::pcm_hdr(p::R_PCM_START, stream_id))?;
+        self.command(&mut c, &p::pcm_hdr(p::R_PCM_START, stream_id))?;
         let mut data = self.data.lock();
         if data.s[d].phase == Phase::Open {
             data.s[d].phase = Phase::Running;
@@ -1089,10 +1075,9 @@ impl Device {
         Ok(())
     }
 
-    /// Give every period the device holds back at once, cancelled
-    /// (`Flush::Cancel`), or keeping what a capture buffer holds
-    /// (`Flush::Partial`); the stream ends `OPEN` (`prepared`) or released.
-    /// `Ok` also for a stream that is not open (nothing to give back).
+    /// Give every period the device holds back at once, cancelled (`Flush::Cancel`), or keeping what a capture buffer holds
+    /// (`Flush::Partial`); the stream ends `OPEN` (`prepared`) or released. `Ok` also for a stream that is not open (nothing to
+    /// give back).
     fn flush(&self, c: &mut Ctl, d: usize, mode: Flush, prepared: bool) -> Result<(), Error> {
         let (running, stream_id) = {
             let mut data = self.data.lock();
@@ -1104,21 +1089,20 @@ impl Device {
         };
         let mut r = Ok(());
         if running {
-            r = c.command(&p::pcm_hdr(p::R_PCM_STOP, stream_id));
+            r = self.command(c, &p::pcm_hdr(p::R_PCM_STOP, stream_id));
         }
         if r.is_ok() {
-            // The device completes every pending I/O message of the stream
-            // before it answers RELEASE.
-            r = c.command(&p::pcm_hdr(p::R_PCM_RELEASE, stream_id));
+            // The device completes every pending I/O message of the stream before it answers RELEASE.
+            r = self.command(c, &p::pcm_hdr(p::R_PCM_RELEASE, stream_id));
         }
         if r.is_ok() && prepared {
-            r = c.command(&p::pcm_hdr(p::R_PCM_PREPARE, stream_id));
+            r = self.command(c, &p::pcm_hdr(p::R_PCM_PREPARE, stream_id));
         }
         let mut data = self.data.lock();
         data.reap(d);
         if r.is_err() || data.s[d].busy != 0 {
-            // A dead device, or one that kept buffers through RELEASE: its
-            // periods cannot be got back from it, the host gets them anyway.
+            // A dead device, or one that kept buffers through RELEASE: its periods cannot be got back from it, the host gets them
+            // anyway.
             data.abandon(d);
             data.s[d].flush = Flush::None;
             data.s[d].phase = Phase::Open;
@@ -1133,19 +1117,17 @@ impl Device {
         Ok(())
     }
 
-    /// Stop at once: the stream is `OPEN` and every period the device held is
-    /// in the done list, cancelled. Served when not running.
+    /// Stop at once: the stream is `OPEN` and every period the device held is in the done list, cancelled. Served when not
+    /// running.
     pub fn stop(&self, dir: u32) -> Result<(), Error> {
         let d = dir_index(dir).ok_or(Error::BadArgument)?;
         let mut c = self.ctl.lock();
         self.flush(&mut c, d, Flush::Cancel, true)
     }
 
-    /// Begin a drain. Capture: the buffer being filled completes short, the
-    /// rest cancelled, and the stream is `OPEN` again at once (the caller then
-    /// returns the end marker). Playback: nothing is sent; the stream is
-    /// `DRAINING` until [`drained`](Self::drained). `Ok(true)` when the drain
-    /// is over already.
+    /// Begin a drain. Capture: the buffer being filled completes short, the rest cancelled, and the stream is `OPEN` again at
+    /// once (the caller then returns the end marker). Playback: nothing is sent; the stream is `DRAINING` until
+    /// [`drained`](Self::drained). `Ok(true)` when the drain is over already.
     pub fn drain(&self, dir: u32) -> Result<bool, Error> {
         let d = dir_index(dir).ok_or(Error::BadArgument)?;
         let mut c = self.ctl.lock();
@@ -1162,9 +1144,8 @@ impl Device {
         self.flush(&mut c, d, Flush::Partial, true).map(|()| true)
     }
 
-    /// A playback drain whose posted periods have all completed (the caller
-    /// has also emptied its `ready` queue): [`finish_drain`](Self::finish_drain)
-    /// may run.
+    /// A playback drain whose posted periods have all completed (the caller has also emptied its `ready` queue):
+    /// [`finish_drain`](Self::finish_drain) may run.
     pub fn drained(&self, dir: u32) -> bool {
         dir_index(dir).is_some_and(|d| {
             let data = self.data.lock();
@@ -1172,28 +1153,22 @@ impl Device {
         })
     }
 
-    /// End a playback drain: the device is stopped (`STOP`, `RELEASE`,
-    /// `PREPARE`: nothing is in flight) and the stream is `OPEN`.
+    /// End a playback drain: the device is stopped (`STOP`, `RELEASE`, `PREPARE`: nothing is in flight) and the stream is `OPEN`.
     pub fn finish_drain(&self, dir: u32) -> Result<(), Error> {
         let d = dir_index(dir).ok_or(Error::BadArgument)?;
         let mut c = self.ctl.lock();
         self.flush(&mut c, d, Flush::Cancel, true)
     }
 
-    /// Stop, release the stream on the device and forget it; undo the arena's
-    /// DMA mapping. Served when no stream is open. The periods the device held
-    /// are in the done list (cancelled) for a last look.
+    /// Stop, release the stream on the device and forget it; undo the arena's DMA mapping. Served when no stream is open. The
+    /// periods the device held are in the done list (cancelled) for a last look.
     pub fn close(&self, dir: u32) -> Result<(), Error> {
         let d = dir_index(dir).ok_or(Error::BadArgument)?;
         let mut c = self.ctl.lock();
         let was_open = matches!(self.data.lock().s[d].phase, Phase::Open | Phase::Running);
         let r = self.flush(&mut c, d, Flush::Cancel, false);
-        // A device that failed the stop may still write the periods it holds,
-        // and `abandon` wrote them off as given back.
-        let let_go = r.is_ok() || cfg!(feature = "snd-no-reset-canary") || {
-            c.dead = true;
-            c.t.is_none_or(|t| t.reset())
-        };
+        // A device that failed the stop may still write the periods it holds, and `abandon` wrote them off as given back.
+        let let_go = r.is_ok() || cfg!(feature = "snd-no-reset-canary") || self.quiesce(&mut c);
         let mut data = self.data.lock();
         if was_open {
             OPEN_STREAMS.fetch_sub(1, Ordering::AcqRel);
@@ -1328,13 +1303,11 @@ pub fn faults() -> (u32, bool) {
 
 // ── Interrupts ───────────────────────────────────────────────────────────
 
-/// The virtio-mmio window of the device, once up (its interrupt line is the
-/// kernel's to find: `kernel/src/boot/snd_irq.rs`).
+/// The virtio-mmio window of the device, once up (its interrupt line is the kernel's to find: `kernel/src/boot/snd_irq.rs`).
 static MMIO_BASE: AtomicUsize = AtomicUsize::new(0);
 /// The line wired to it (`u32::MAX`: none).
 static IRQ_LINE: AtomicU32 = AtomicU32::new(u32::MAX);
-/// virtio-pci: the vector's token (`MsiRoute::isr_token`) and whether it is
-/// armed.
+/// virtio-pci: the vector's token (`MsiRoute::isr_token`) and whether it is armed.
 static MSI_TOKEN: AtomicU32 = AtomicU32::new(0);
 static MSI_ARMED: AtomicBool = AtomicBool::new(false);
 
@@ -1346,16 +1319,14 @@ pub fn mmio_window() -> Option<usize> {
     }
 }
 
-/// Take completions by interrupt on `line` from now on. Call BEFORE the
-/// interrupt controller enables `line` (its handler must already recognise
-/// it: [`irq`]); the device's pending interrupt is acknowledged here.
+/// Take completions by interrupt on `line` from now on. Call BEFORE the interrupt controller enables `line` (its handler must
+/// already recognise it: [`irq`]); the device's pending interrupt is acknowledged here.
 pub fn set_irq_line(line: u32) -> bool {
     let base = MMIO_BASE.load(Ordering::Acquire);
     if base == 0 {
         return false;
     }
-    // SAFETY: `base` is the device's mapped virtio-mmio window; the two
-    // registers are the interrupt status and acknowledge.
+    // SAFETY: `base` is the device's mapped virtio-mmio window; the two registers are the interrupt status and acknowledge.
     unsafe {
         let b = base as *mut u32;
         let status = mmio_read(b, VIRTIO_MMIO_INTERRUPT_STATUS);
@@ -1366,16 +1337,15 @@ pub fn set_irq_line(line: u32) -> bool {
     true
 }
 
-/// Undo [`set_irq_line`]: the interrupt controller refused to enable the
-/// line, so control requests poll again rather than sleep to their deadline.
+/// Undo [`set_irq_line`]: the interrupt controller refused to enable the line, so control requests poll again rather than sleep
+/// to their deadline.
 pub fn irq_line_off() {
     IRQ_LINE.store(u32::MAX, Ordering::Release);
     IRQ_ARMED.store(false, Ordering::Release);
 }
 
-/// What every interrupt does, whatever the transport: count, wake the task
-/// waiting for a control answer, and say whether the pump has work (a stream
-/// is open).
+/// What every interrupt does, whatever the transport: count, wake the task waiting for a control answer, and say whether the pump
+/// has work (a stream is open).
 fn on_interrupt() -> bool {
     IRQS.fetch_add(1, Ordering::Relaxed);
     if SLEEP_ON.load(Ordering::Acquire) {
@@ -1387,10 +1357,8 @@ fn on_interrupt() -> bool {
     OPEN_STREAMS.load(Ordering::Acquire) != 0
 }
 
-/// The interrupt handler's arm for `line` (interrupt context, any CPU):
-/// `None` when the line is not this device's; otherwise the device is
-/// acknowledged and the answer is whether the kernel should wake the pump.
-/// Takes no lock.
+/// The interrupt handler's arm for `line` (interrupt context, any CPU): `None` when the line is not this device's; otherwise the
+/// device is acknowledged and the answer is whether the kernel should wake the pump. Takes no lock.
 pub fn irq(line: u32) -> Option<bool> {
     if line != IRQ_LINE.load(Ordering::Acquire) {
         return None;
@@ -1404,8 +1372,8 @@ pub fn irq(line: u32) -> Option<bool> {
     Some(on_interrupt())
 }
 
-/// The virtio-pci arm: `token` is what the interrupt controller reported
-/// (`MsiRoute::isr_token`). `None` when it is not this device's vector.
+/// The virtio-pci arm: `token` is what the interrupt controller reported (`MsiRoute::isr_token`). `None` when it is not this
+/// device's vector.
 pub fn msi_irq(token: u32) -> Option<bool> {
     if !MSI_ARMED.load(Ordering::Acquire) || MSI_TOKEN.load(Ordering::Relaxed) != token {
         return None;
@@ -1420,8 +1388,7 @@ pub fn irq_count() -> u32 {
 
 // ── Bring-up ─────────────────────────────────────────────────────────────
 
-/// Map the driver's DMA buffers through `dma` (once; they live as long as the
-/// kernel).
+/// Map the driver's DMA buffers through `dma` (once; they live as long as the kernel).
 fn map_buffers(c: &mut Ctl, d: &mut Data, dma: Dma) -> Result<(), InitError> {
     c.dma = dma;
     d.dma = dma;
@@ -1451,12 +1418,10 @@ fn report(transport: impl core::fmt::Display, f: &Found, caps: Option<Caps>) {
     );
 }
 
-/// Bring up the virtio-sound device whose virtio-mmio transport is at `base`.
-/// Called by the hardware bus when it binds `virtio-snd` to a device
-/// (`kernel/src/boot/hwbus.rs`), in task context, before any line is
-/// enabled: the line is the kernel's to wire ([`set_irq_line`]). `Err` for a
-/// window that is not a sound device, a second device, or a device that fails
-/// its bring-up.
+/// Bring up the virtio-sound device whose virtio-mmio transport is at `base`. Called by the hardware bus when it binds
+/// `virtio-snd` to a device (`kernel/src/boot/hwbus.rs`), in task context, before any line is enabled: the line is the kernel's
+/// to wire ([`set_irq_line`]). `Err` for a window that is not a sound device, a second device, or a device that fails its
+/// bring-up.
 #[cfg(any(feature = "starfive", feature = "spacemit"))]
 pub fn init_at(_base: usize) -> Result<(), InitError> {
     Err(InitError::NotSound)
@@ -1488,8 +1453,7 @@ fn init_mmio(dev: &Device, base: usize) -> Result<(), InitError> {
     if vdev.version == 1 {
         return Err(InitError::Legacy);
     }
-    // SAFETY: the status handshake of the window just probed; no optional
-    // feature (the control elements are not used).
+    // SAFETY: the status handshake of the window just probed; no optional feature (the control elements are not used).
     unsafe { init_with(&mut vdev, 0) }.map_err(|_| InitError::Features)?;
     let cfg = {
         let mut c = dev.ctl.lock();
@@ -1508,8 +1472,7 @@ fn init_mmio(dev: &Device, base: usize) -> Result<(), InitError> {
         dma.enable().map_err(|_| InitError::Dma)?;
         c.t = Some(Transport::Mmio(vdev));
         d.t = c.t;
-        // SAFETY: DRIVER_OK after the queues are registered, as the handshake
-        // ends; the config space is read after it (3 x u32).
+        // SAFETY: DRIVER_OK after the queues are registered, as the handshake ends; the config space is read after it (3 x u32).
         unsafe {
             let s = mmio_read(vdev.base, VIRTIO_MMIO_STATUS);
             mmio_write(vdev.base, VIRTIO_MMIO_STATUS, s | VIRTIO_STATUS_DRIVER_OK);
@@ -1526,10 +1489,9 @@ fn init_mmio(dev: &Device, base: usize) -> Result<(), InitError> {
     Ok(())
 }
 
-/// Bring up the virtio-sound PCI function `info` (`1af4:1059`, modern
-/// transport): its BARs are assigned from `window` and mapped, the control,
-/// tx and rx queues are registered on one MSI-X vector when `route` can
-/// target it (else the queues are polled by the pump).
+/// Bring up the virtio-sound PCI function `info` (`1af4:1059`, modern transport): its BARs are assigned from `window` and mapped,
+/// the control, tx and rx queues are registered on one MSI-X vector when `route` can target it (else the queues are polled by the
+/// pump).
 #[cfg(all(feature = "pci", target_os = "none"))]
 pub fn init_pci<C, R>(
     cfg: &mut C,
@@ -1578,8 +1540,7 @@ where
         let mut d = dev.data.lock();
         map_buffers(&mut c, &mut d, dma)?;
 
-        // One vector for every queue, when the function has MSI-X and the
-        // route can target it.
+        // One vector for every queue, when the function has MSI-X and the route can target it.
         let msix = info.msix.filter(|m| m.table_size >= 1);
         let irq = msix.is_some() && route.prepare(1);
         if let (true, Some(m)) = (irq, msix) {
@@ -1589,8 +1550,7 @@ where
             }
             let table = kernel_bar(table_base);
             let (addr, data) = route.target(0);
-            // The message is a DMA write to the doorbell: a translating domain
-            // must let it through.
+            // The message is a DMA write to the doorbell: a translating domain must let it through.
             dma.allow_msi(addr).map_err(|_| InitError::Dma)?;
             azos_pci::program_msix_entry(&table, &m, 0, addr, data, false);
             let _ = Mmio::read32(&table, m.table_offset as usize);
@@ -1603,10 +1563,10 @@ where
         let mut pdev = VirtioPciDevice::new(kernel_bar(dev_base), &caps, n, bar, super::pci::bar_size(info, bar))
             .ok_or(InitError::Pci("capabilities in different BARs, or outside theirs"))?;
         if !pdev.device_cfg_holds(12) {
-            pdev.reset();
+            pdev.give_up(cfg, info, &azos_time::Timebase);
             return Err(InitError::Pci("device config too small"));
         }
-        pdev.begin(0, VIRTIO_F_ACCESS_PLATFORM_HI_BIT).map_err(|_| InitError::Features)?;
+        pdev.begin(&azos_time::Timebase, 0, VIRTIO_F_ACCESS_PLATFORM_HI_BIT).map_err(|_| InitError::Features)?;
         pdev.set_msix_config_vector(VIRTIO_PCI_NO_VECTOR);
 
         let vector = if irq { 0 } else { VIRTIO_PCI_NO_VECTOR };
@@ -1618,7 +1578,7 @@ where
             let (dd, aa, uu) = unsafe { super::virtq_alloc_rings(vq, QUEUE_SIZE as u16, &dma) }.map_err(|_| InitError::NoMemory)?;
             let agreed = pdev.setup_queue(q as u16, QUEUE_SIZE as u16, dd, aa, uu, vector);
             if agreed < 2 {
-                pdev.reset();
+                pdev.give_up(cfg, info, &azos_time::Timebase);
                 return Err(InitError::Queue);
             }
             if agreed < QUEUE_SIZE as u16 {
@@ -1626,12 +1586,12 @@ where
                 unsafe { super::virtq_resize(vq, agreed) };
             }
             if irq && pdev.queue_msix_vector(q as u16) != 0 {
-                pdev.reset();
+                pdev.give_up(cfg, info, &azos_time::Timebase);
                 return Err(InitError::Pci("vector refused"));
             }
             let off = pdev.queue_notify_off_of(q as u16);
             let Some(at) = pdev.queue_notify_offset(off) else {
-                pdev.reset();
+                pdev.give_up(cfg, info, &azos_time::Timebase);
                 return Err(InitError::Pci("notify offset outside its window"));
             };
             notify[q as usize] = dev_base + at;
@@ -1663,20 +1623,18 @@ where
     Ok(())
 }
 
-// The driver against a device simulated in host memory (the suite that pulls
-// this module in, `tests/host/drivers-tests`, builds it with `cfg(test)`):
-// request encoding, the period ring, a stop mid-stream, a drain, a dead or
-// lying device. What needs the real device -- the doorbell, the interrupt, the
-// bring-up of either transport -- is covered by the QEMU rows.
+// The driver against a device simulated in host memory (the suite that pulls this module in, `tests/host/drivers-tests`, builds
+// it with `cfg(test)`): request encoding, the period ring, a stop mid-stream, a drain, a dead or lying device. What needs the
+// real device -- the doorbell, the interrupt, the bring-up of either transport -- is covered by the QEMU rows.
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::VIRTQ_DESC_F_NEXT;
     use super::super::{VirtqAvail, VirtqDesc, VirtqUsed, VirtqUsedElem};
     use std::sync::atomic::AtomicBool as StdBool;
     use std::sync::{Arc, Mutex as StdMutex};
 
-    /// The statics (`OPEN_STREAMS`, the MSI token) are shared by every test of
-    /// the module.
+    /// The statics (`OPEN_STREAMS`, the MSI token) are shared by every test of the module.
     static SERIAL: StdMutex<()> = StdMutex::new(());
 
     /// Resets the transport was asked for, and whether it refuses them.
@@ -1702,16 +1660,12 @@ mod tests {
             idx: 0,
             ring: core::array::from_fn::<VirtqUsedElem, VIRTQ_CAPACITY, _>(|_| VirtqUsedElem { id: 0, len: 0 }),
         }));
-        for i in 0..num as usize {
-            desc[i].next = (i as u16) + 1;
-        }
         let mut vq = Virtq::zeroed();
         vq.desc = desc.as_mut_ptr();
         vq.avail = avail;
         vq.used = used;
         vq.num = num;
-        vq.free_head = 0;
-        vq.free_count = num;
+        super::super::init_free_list(&mut vq, num);
         vq
     }
 
@@ -1784,6 +1738,8 @@ mod tests {
         fail: Vec<(u32, u32)>,
         /// The device answers nothing from now on.
         mute: bool,
+        /// The next control answer names this id instead of its request's head.
+        misdirect: Option<u32>,
         /// Bytes of the first pending capture buffer the RELEASE finds filled.
         flush_fill: u32,
         /// Data-queue chains completed so far, per direction.
@@ -1835,8 +1791,7 @@ mod tests {
                         resp.extend(m);
                     }
                     p::R_PCM_RELEASE => {
-                        // Every pending I/O message of the stream completes
-                        // before the answer.
+                        // Every pending I/O message of the stream completes before the answer.
                         let d = if u32::from_le_bytes(req[4..8].try_into().unwrap()) == 0 { PLAY } else { REC };
                         self.flush(d);
                     }
@@ -1846,7 +1801,7 @@ mod tests {
                 let n = resp.len().min(chain[1].1 as usize);
                 // SAFETY: as above.
                 unsafe { core::ptr::copy_nonoverlapping(resp.as_ptr(), chain[1].0 as *mut u8, n) };
-                self.ctl.push_used(head as u32, n as u32);
+                self.ctl.push_used(self.misdirect.take().unwrap_or(head as u32), n as u32);
             }
         }
 
@@ -1856,9 +1811,8 @@ mod tests {
             while self.complete(d, p::S_OK, if std::mem::take(&mut first) { Some(self.flush_fill) } else { Some(0) }) {}
         }
 
-        /// Complete the oldest pending chain of direction `d` with `status`;
-        /// `fill` bytes of a capture buffer written (`None`: the whole buffer).
-        /// `false` when there is none.
+        /// Complete the oldest pending chain of direction `d` with `status`; `fill` bytes of a capture buffer written (`None`:
+        /// the whole buffer). `false` when there is none.
         fn complete(&mut self, d: usize, status: u32, fill: Option<u32>) -> bool {
             let q = self.data[d];
             let n = self.completed[d];
@@ -1876,8 +1830,7 @@ mod tests {
             let mut used = p::LEN_PCM_STATUS as u32;
             if write_data {
                 let n = fill.unwrap_or(chain[1].1).min(chain[1].1);
-                // The pattern lets a test see where the bytes landed.
-                // SAFETY: the test's arena.
+                // The pattern lets a test see where the bytes landed. SAFETY: the test's arena.
                 unsafe { core::ptr::write_bytes(chain[1].0 as *mut u8, 0xA5, n as usize) };
                 used += n;
             }
@@ -1918,9 +1871,8 @@ mod tests {
         }
     }
 
-    /// A device that is up and surveyed (one playback stream, one capture
-    /// stream, one connected jack, two channel maps) with a thread answering
-    /// the control queue.
+    /// A device that is up and surveyed (one playback stream, one capture stream, one connected jack, two channel maps) with a
+    /// thread answering the control queue.
     fn rig() -> Rig {
         let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         OPEN_STREAMS.store(0, Ordering::Relaxed);
@@ -1940,6 +1892,7 @@ mod tests {
                 log: Vec::new(),
                 fail: Vec::new(),
                 mute: false,
+                misdirect: None,
                 flush_fill: 0,
                 completed: [0; DIRS],
             }))
@@ -2000,11 +1953,11 @@ mod tests {
 
     // ── bring-up ─────────────────────────────────────────────────────────
 
-    /// The survey asks for every stream, jack and channel map the config
-    /// counts, in that order, and keeps the first stream of each direction.
+    /// The survey asks for every stream, jack and channel map the config counts, in that order, and keeps the first stream of
+    /// each direction.
     ///
-    /// **Canary.** Skip the chmap loop in `survey`: the request list and the
-    /// run point (stereo from the map, else the channel minimum) change.
+    /// **Canary.** Skip the chmap loop in `survey`: the request list and the run point (stereo from the map, else the channel
+    /// minimum) change.
     #[test]
     fn the_survey_reads_streams_jacks_and_chmaps_and_picks_a_run_point() {
         let r = rig();
@@ -2060,8 +2013,7 @@ mod tests {
         assert_eq!(le32(&r.sim().log[n0 + 2], 4), 1);
     }
 
-    /// What the device does not have is refused before it is asked, and
-    /// leaves the direction free.
+    /// What the device does not have is refused before it is asked, and leaves the direction free.
     ///
     /// **Canary.** Drop the `has_rate` filter: 11025 Hz reaches the device.
     #[test]
@@ -2103,12 +2055,11 @@ mod tests {
 
     // ── the period ring ──────────────────────────────────────────────────
 
-    /// A playback period is the header, the period's bytes at the arena's
-    /// bus address plus `index * period_bytes`, and the status the device
-    /// fills; a short period sends only its frames.
+    /// A playback period is the header, the period's bytes at the arena's bus address plus `index * period_bytes`, and the status
+    /// the device fills; a short period sends only its frames.
     ///
-    /// **Canary.** Use `period_bytes` as the length of a short period, or
-    /// forget the `index *` in the address: the second descriptor fails.
+    /// **Canary.** Use `period_bytes` as the length of a short period, or forget the `index *` in the address: the second
+    /// descriptor fails.
     #[test]
     fn a_playback_period_is_three_descriptors_zero_copy() {
         let r = rig();
@@ -2142,11 +2093,9 @@ mod tests {
         assert_eq!(r.dev.submit(DIR_CAPTURE, 4, PERIOD_FRAMES - 1), Submit::Bad);
     }
 
-    /// A completion hands the period back with the frames played, and what
-    /// the driver held is free again.
+    /// A completion hands the period back with the frames played, and what the driver held is free again.
     ///
-    /// **Canary.** Report `period_frames` instead of the posted frames: the
-    /// 40-frame period reads 64.
+    /// **Canary.** Report `period_frames` instead of the posted frames: the 40-frame period reads 64.
     #[test]
     fn a_completion_returns_the_period_with_its_frames() {
         let r = rig();
@@ -2193,11 +2142,9 @@ mod tests {
         assert_eq!(r.sim().pending(PLAY), 1, "only one chain reached the device");
     }
 
-    /// More periods than the queue has chains wait; periods come back in the
-    /// order the device completed them.
+    /// More periods than the queue has chains wait; periods come back in the order the device completed them.
     ///
-    /// **Canary.** Let `room` ignore the descriptor count: the 22nd post
-    /// panics in the allocator instead of answering `Full`.
+    /// **Canary.** Let `room` ignore the descriptor count: the 22nd post panics in the allocator instead of answering `Full`.
     #[test]
     fn a_full_queue_says_so_and_frees_in_completion_order() {
         let r = rig();
@@ -2225,12 +2172,10 @@ mod tests {
 
     // ── stop, drain, close ───────────────────────────────────────────────
 
-    /// A stop mid-stream gives every period back cancelled and leaves the
-    /// stream open and startable: STOP, RELEASE, PREPARE.
+    /// A stop mid-stream gives every period back cancelled and leaves the stream open and startable: STOP, RELEASE, PREPARE.
     ///
-    /// **Canary.** Leave out RELEASE: the device keeps the buffers, the
-    /// periods only come back through the dead-device path and `faults()`
-    /// reports a dead device.
+    /// **Canary.** Leave out RELEASE: the device keeps the buffers, the periods only come back through the dead-device path and
+    /// `faults()` reports a dead device.
     #[test]
     fn a_stop_mid_stream_cancels_every_period_in_flight() {
         let r = rig();
@@ -2274,11 +2219,10 @@ mod tests {
         assert_eq!(r.dev.drain(DIR_PLAYBACK), Err(Error::NotReady));
     }
 
-    /// A playback drain waits for the periods already posted to finish and
-    /// only then stops the device.
+    /// A playback drain waits for the periods already posted to finish and only then stops the device.
     ///
-    /// **Canary.** Make `drain` call `flush` straight away: the posted
-    /// periods come back cancelled and `drained()` never has to wait.
+    /// **Canary.** Make `drain` call `flush` straight away: the posted periods come back cancelled and `drained()` never has to
+    /// wait.
     #[test]
     fn a_playback_drain_plays_what_is_posted_then_stops() {
         let r = rig();
@@ -2306,11 +2250,9 @@ mod tests {
         assert!(r.dev.drained(DIR_PLAYBACK));
     }
 
-    /// A capture drain keeps what the buffer being filled holds and cancels
-    /// the rest.
+    /// A capture drain keeps what the buffer being filled holds and cancels the rest.
     ///
-    /// **Canary.** Use `Flush::Cancel` in `drain`: the short period is
-    /// flagged cancelled and its frames are lost.
+    /// **Canary.** Use `Flush::Cancel` in `drain`: the short period is flagged cancelled and its frames are lost.
     #[test]
     fn a_capture_drain_returns_the_partial_period_and_cancels_the_rest() {
         let r = rig();
@@ -2395,8 +2337,8 @@ mod tests {
 
     /// An id nobody posted, or one completed twice, is counted and ignored.
     ///
-    /// **Canary.** Never take the `!live` branch in `complete`: the repeated
-    /// completion frees descriptors twice and returns period 0 twice.
+    /// **Canary.** Never take the `!live` branch in `complete`: the repeated completion frees descriptors twice and returns
+    /// period 0 twice.
     #[test]
     fn a_device_that_completes_what_was_not_posted_is_counted_not_obeyed() {
         let r = rig();
@@ -2416,28 +2358,45 @@ mod tests {
         assert_eq!(r.dev.submit(DIR_PLAYBACK, 0, 64), Submit::Queued);
     }
 
-    /// A device that stops answering is given up on within WAIT_MS, and the
-    /// periods it held come back.
+    /// A completion frees the chain the driver posted, never the descriptors the device-writable `next` fields name.
+    ///
+    /// **Canary.** `virtio-chain-table-walk-canary`: the chain is walked through the table again and period 1's descriptors go
+    /// back with period 0's.
     #[test]
-    fn a_dead_device_is_given_up_on_and_gives_its_periods_back() {
+    fn reclaim_spares_other_period() {
         let r = rig();
         r.open(DIR_PLAYBACK).unwrap();
-        r.dev.start_stream(DIR_PLAYBACK).unwrap();
         r.dev.submit(DIR_PLAYBACK, 0, 64);
         r.dev.submit(DIR_PLAYBACK, 1, 64);
-        r.sim().mute = true;
-        let t0 = std::time::Instant::now();
-        assert_eq!(r.dev.stop(DIR_PLAYBACK), Err(Error::Fault));
-        assert!(t0.elapsed() >= std::time::Duration::from_millis(WAIT_MS * 9 / 10), "it waited");
-        assert!(t0.elapsed() < std::time::Duration::from_millis(WAIT_MS * 5), "and no longer");
-        let done = r.drain_done(DIR_PLAYBACK);
-        assert_eq!(done.iter().map(|p| (p.index, p.flags)).collect::<Vec<_>>(), [(0, PERIOD_CANCELLED), (1, PERIOD_CANCELLED)]);
-        assert!(r.dev.faults().1);
-        assert!(!r.dev.room(DIR_PLAYBACK) && r.dev.caps().is_none());
-        let t0 = std::time::Instant::now();
-        assert_eq!(r.dev.start_stream(DIR_PLAYBACK), Err(Error::NoDevice));
-        assert_eq!(r.open(DIR_CAPTURE), Err(Error::NoDevice));
-        assert!(t0.elapsed() < std::time::Duration::from_millis(100), "a dead device is not waited for again");
+        let q = r.data_q(PLAY);
+        let (h0, h1) = (q.head_at(0), q.head_at(1));
+        let other: Vec<usize> = {
+            let mut at = h1;
+            let mut v = vec![at];
+            for _ in 0..2 {
+                // SAFETY: leaked rings; read before the device tampers with them.
+                at = unsafe { (*q.desc.add(at)).next } as usize;
+                v.push(at);
+            }
+            v
+        };
+        r.sim().complete(PLAY, p::S_OK, None);
+        // SAFETY: leaked rings.
+        unsafe { (*q.desc.add(h0)).next = h1 as u16 };
+        assert_eq!(r.dev.reap(DIR_PLAYBACK), 1);
+        let vq = &r.dev.data.lock().vq[PLAY];
+        assert!(other.iter().all(|&i| vq.desc_used[i]), "period 1 is still the device's");
+        assert_eq!(vq.free_count as usize, QUEUE_SIZE - 3, "only period 0 came back");
+    }
+
+    #[test]
+    fn short_control_reply_fails() {
+        let r = rig();
+        // The simulator returns only the first stream.
+        let query = p::query_info(p::R_PCM_INFO, 0, 2, p::PCM_INFO_LEN as u32);
+        let mut c = r.dev.ctl.lock();
+        assert_eq!(c.request(&query, p::RESP_HDR_LEN + 2 * p::PCM_INFO_LEN), Err(Error::Fault));
+        assert_eq!(c.vq.free_count, c.vq.num);
     }
 
     #[test]
@@ -2461,6 +2420,9 @@ mod tests {
         fn unmap(&self, _bus: azos_dma::DmaAddr, _len: usize) -> Result<(), azos_dma::DmaError> {
             Ok(())
         }
+        fn settle(&self) -> Result<(), azos_dma::DmaError> {
+            Ok(())
+        }
         fn coherent(&self) -> bool {
             true
         }
@@ -2476,10 +2438,8 @@ mod tests {
     }
     static UNCONFIRMED: Unconfirmed = Unconfirmed;
 
-    /// **An `open` whose arena map the unit did not confirm answers
-    /// `ArenaHeld`, not `Fault`:** the host then keeps its pin on the user's
-    /// arena (`sound_host`: it unpins for anything but `ArenaHeld`), and the
-    /// bytes are counted.
+    /// **An `open` whose arena map the unit did not confirm answers `ArenaHeld`, not `Fault`:** the host then keeps its pin on
+    /// the user's arena (`sound_host`: it unpins for anything but `ArenaHeld`), and the bytes are counted.
     ///
     /// **Canary.** `virtio-map-fault-canary`: every map error is a `Fault`.
     #[test]
@@ -2504,12 +2464,13 @@ mod tests {
         assert_eq!(closed, Err(Error::ArenaHeld));
     }
 
+    mod fault;
+
     // ── interrupts ───────────────────────────────────────────────────────
 
     /// The handler answers whether the pump has work and takes no lock.
     ///
-    /// **Canary.** Take `DEVICE.data` in `on_interrupt`: this test holds it
-    /// and deadlocks.
+    /// **Canary.** Take `DEVICE.data` in `on_interrupt`: this test holds it and deadlocks.
     #[test]
     fn the_msi_arm_is_lock_free_and_wakes_the_pump_only_with_a_stream_open() {
         let r = rig();

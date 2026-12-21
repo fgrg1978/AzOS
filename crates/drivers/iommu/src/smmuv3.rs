@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Arm SMMUv3 (IHI 0070; QEMU `-M virt,iommu=smmuv3`).
-//!
-//! A linear stream table maps a StreamID to a 64-byte STE; a translating STE
-//! points at a CD. Command and event queues are polled; interrupts stay off.
+//! A linear stream table maps a StreamID to a 64-byte STE, and a translating STE points at a CD. Command and event queues are polled with interrupts off.
 
 use crate::pgtable::{PtFormat, PtKind};
 use crate::{
@@ -245,7 +243,7 @@ impl<M: Mmio + Send> IommuUnit for Smmuv3<M> {
         self.pt
     }
 
-    /// Not mid-DMA: a live STE is invalidated first. A translating device gets an ASID and CD, and returns the ASID once the unit has dropped the tag.
+    /// Not mid-DMA. A live STE is invalidated before the new one is installed.
     fn attach(&mut self, dev: u32, mode: DomainMode) -> Result<(), IommuError> {
         let slot = self.ste_slot(dev)?;
         if rd64(self.mem, slot, 0) & STE_V != 0 {
@@ -324,7 +322,7 @@ pub enum RemoteStream {
     Nested(u64),
 }
 
-/// What the kernel asks of the monitor that owns the unit (`VIRT_SPLIT`). Tests drive a model of the same calls.
+/// What the kernel asks of the monitor that owns the unit (`VIRT_SPLIT`).
 pub trait Remote: Send {
     /// Bring the unit up for streams `0..=max_sid`. Returns the unit's `IDR5.OAS` code.
     fn init(&self, base: u64, size: u64, max_sid: u32) -> Option<u64>;
@@ -335,7 +333,7 @@ pub trait Remote: Send {
     fn event(&self) -> Option<[u64; 2]>;
 }
 
-/// [`Smmuv3`]'s stream interface: the monitor owns the table, queues and registers; the kernel keeps the CDs and stage-1 tables.
+/// Stream interface where the monitor owns the table, queues and registers, and the kernel keeps the CDs and stage-1 tables.
 pub struct Smmuv3Remote<R: Remote> {
     remote: R,
     mem: &'static dyn TableMem,

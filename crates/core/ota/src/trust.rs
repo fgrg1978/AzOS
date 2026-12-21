@@ -1,28 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Pure half of the update key set (Kconfig `KEY_ROTATION`).
-//!
-//! What a chain of records leads to, and how one more is applied, whether or
-//! not rotation is built in. The device's set and its files are
-//! `keyset_dev.rs`. The design is `Documentation/design/key-rotation.md`.
-//!
-//! With rotation off, the embedded key is the whole trust. A chain is never
-//! read, and a record is `Refusal::Disabled`, whatever the volume holds.
+//! With rotation off, only the embedded key is trusted; records return `Refusal::Disabled`.
 
-use azos_crypto::keyset::{KeySet, Outcome, Refusal, Replay};
+use azos_crypto::keyset::{KeySet, Outcome, Refusal, Replay, Role};
 
-/// Is key rotation built in? **Canary:** `trust-canary-off-applies` reads it as
-/// built in everywhere, and the tests of the off build go red.
+/// Canary `trust-canary-off-applies` forces rotation on so off-build tests fail.
 pub const ROTATION: bool = cfg!(feature = "key-rotation") || cfg!(feature = "trust-canary-off-applies");
 
-/// Bytes a mirror of the record chain may hold: 24 records of the longest the algorithm writes (a
-/// post-quantum record is thousands of bytes, so this follows the algorithm). A rotation
-/// adds one; a chain that is full needs a reflash.
+/// A mirror holds 24 maximum-length records for the configured algorithm; a full chain needs a reflash.
 pub const CHAIN_MAX: usize = azos_crypto::keyset::RECORD_MAX_LEN * 24;
 
-/// The set `chain` leads to from `start`, the embedded keys ([`KeySet::anchors`]), with the
-/// volume's raise-only `min_key_epoch` applied and every record judged by `rule`. Off: the embedded
-/// keys alone, and a chain that is there is reported as ignored.
+/// Replay with the raise-only `min_key_epoch`; rotation off ignores the chain and uses embedded keys.
 pub fn replay<const N: usize>(
     start: &KeySet<N>,
     chain: &[u8],
@@ -46,7 +34,6 @@ pub fn replay<const N: usize>(
     KeySet::replay_from(*start, chain, stored_floor, admit, each)
 }
 
-/// Apply one record to `set`, judged by `rule`. Off: refused.
 pub fn apply<const N: usize>(set: &mut KeySet<N>, rec: &[u8], rule: &RecoveryRule<'_>) -> Outcome {
     if !ROTATION {
         return Outcome { op: 0, seq: 0, key8: 0, floor: set.floor(), result: Err(Refusal::Disabled) };
@@ -54,29 +41,23 @@ pub fn apply<const N: usize>(set: &mut KeySet<N>, rec: &[u8], rule: &RecoveryRul
     set.apply_admitting(rec, |before, after| rule.admit(before, after))
 }
 
-/// Would `rec` fit after the `chain_len` bytes the chain file holds?
 pub const fn chain_has_room(chain_len: usize, rec_len: usize) -> bool {
     chain_len + rec_len <= CHAIN_MAX
 }
 
-/// What the two mirrors of the chain (`KEYSET.A`, `KEYSET.B`) lead to.
 #[derive(Clone, Copy)]
 pub struct Mirrors<const N: usize> {
-    /// The replay of the better mirror, the volume's floor applied.
     pub replay: Replay<N>,
-    /// Which mirror it is (0 or 1).
+    /// Index of the kept mirror, 0 or 1.
     pub source: usize,
-    /// Bytes of it that replayed good: where the next record goes (a partial tail is dropped, not built on).
+    /// Good replayed bytes; a partial tail is dropped rather than extended.
     pub good_len: usize,
-    /// The chain is shorter than BOOTMETA's `min_key_seq` remembers: it was cut.
+    /// The chain is shorter than BOOTMETA's `min_key_seq`.
     pub cut: bool,
 }
 
-/// Replay both mirrors and keep the higher sequence. The first wins a tie.
-///
-/// A cut write leaves the other mirror whole, so at most the record being
-/// written is lost. `each` sees that mirror's outcomes, as the decision
-/// records hold them. `stored_seq` is BOOTMETA's raise-only `min_key_seq`.
+/// Keep the higher-sequence mirror, first on a tie; `each` sees its outcomes.
+/// Only the in-flight record can be lost on a cut write; `stored_seq` is BOOTMETA's raise-only floor.
 pub fn replay_mirrors<const N: usize>(
     start: &KeySet<N>,
     files: [&[u8]; 2],
@@ -95,24 +76,48 @@ pub fn replay_mirrors<const N: usize>(
     Mirrors { replay: r, source, good_len, cut }
 }
 
-/// The set in force, as the boot's replay left it.
+/// Replay both mirrors against BOOTMETA's floors `stored` and the hardware's `held` (update key epoch, module key
+/// epoch, sequence): the higher of each holds. Also returns the floors only the chain and `held` vouch for, the
+/// ones the hardware may be raised to, so a forged BOOTMETA cannot ratchet it.
+pub fn replay_held<'a, const N: usize>(
+    start: &KeySet<N>,
+    files: [&[u8]; 2],
+    stored: [u32; 3],
+    held: [u32; 3],
+    r_sig: &'a [u8],
+    enforced: bool,
+    each: impl FnMut(&Judged),
+) -> (Mirrors<N>, RecoveryRule<'a>, [u32; 3]) {
+    let seq = stored[2].max(held[2]);
+    let rule = RecoveryRule::new(r_sig, seq, enforced);
+    let mut m = replay_mirrors(start, files, held[0], seq, &rule, each);
+    let set = &mut m.replay.set;
+    set.lift_floor_of(Role::Module, held[1]);
+    let proven = [set.floor(), set.floor_of(Role::Module), set.seq()];
+    set.lift_floor(stored[0]);
+    set.lift_floor_of(Role::Module, stored[1]);
+    (m, rule, proven)
+}
+
+/// The proven floors once a record took `before` to `after`: a floor the record raised is the record's.
+pub fn proven_after<const N: usize>(proven: [u32; 3], before: &KeySet<N>, after: &KeySet<N>) -> [u32; 3] {
+    let own = |role, p| if after.floor_of(role) > before.floor_of(role) { after.floor_of(role) } else { p };
+    [own(Role::Update, proven[0]), own(Role::Module, proven[1]), after.seq()]
+}
+
 #[derive(Clone, Copy)]
 pub enum InForce<const N: usize> {
-    /// Not replayed yet: the embedded key alone.
+    /// Before replay, use the embedded key alone.
     Unloaded,
-    /// The boot found the chain claimed: nothing verifies until a boot replays it.
+    /// A claimed chain leaves nothing verifying until boot replays it.
     Busy,
-    /// What the chain led to, or the last record applied since.
     Set(KeySet<N>),
-    /// An enforced boot found the chain cut: nothing verifies, since the shorter chain's set may hold a
-    /// key a lost record revoked or retired.
+    /// A cut chain may omit a revocation, so enforced boot verifies nothing.
     Cut,
 }
 
-/// The set in force after the boot's replay. A cut chain under enforcement leaves none: the embedded
-/// keys or a prefix of the chain would bring back what the cut-off records retired. Unenforced, the
-/// replay's set stands, the volume's floor applied. **Canary:** `trust-canary-cut-keeps-set` keeps
-/// the replay's set when enforced.
+/// A cut chain under enforcement leaves no keys; otherwise the replayed set and floor stand.
+/// Canary: `trust-canary-cut-keeps-set` keeps the replayed set under enforcement.
 pub fn in_force_after_load<const N: usize>(m: &Mirrors<N>, enforced: bool) -> InForce<N> {
     if m.cut && enforced && !cfg!(feature = "trust-canary-cut-keeps-set") {
         InForce::Cut
@@ -122,7 +127,6 @@ pub fn in_force_after_load<const N: usize>(m: &Mirrors<N>, enforced: bool) -> In
 }
 
 impl<const N: usize> InForce<N> {
-    /// The keys that verify; `anchor` is the embedded key's set.
     pub fn keys(&self, anchor: impl FnOnce() -> KeySet<N>) -> KeySet<N> {
         match self {
             InForce::Unloaded => anchor(),
@@ -132,9 +136,8 @@ impl<const N: usize> InForce<N> {
     }
 }
 
-/// Why a record is refused before it is read: the boot could not load the set (`Busy`), the chain was cut
-/// (`Cut`), or the set in force is not what the mirrors lead to (`Storage`). **Canary:**
-/// `trust-canary-busy-storage` holds a busy boot's set as an empty one, which the mirrors call `Storage`.
+/// Refuse a busy or cut chain, or a set inconsistent with the mirrors. **Canary:**
+/// `trust-canary-busy-storage` makes a busy set appear as `Storage`.
 pub fn refused_before_apply<const N: usize>(held: &InForce<N>, m: &Mirrors<N>) -> Option<Refusal> {
     let held = match held {
         InForce::Busy if cfg!(feature = "trust-canary-busy-storage") => InForce::Set(KeySet::empty()),
@@ -149,58 +152,45 @@ pub fn refused_before_apply<const N: usize>(held: &InForce<N>, m: &Mirrors<N>) -
     }
 }
 
-/// Where the next record is written: the mirror that was NOT kept, whole, as the kept one's good bytes and the
-/// record. The kept mirror is never opened for writing, so no cut can touch it. `None`: no room.
-/// **Canary:** `trust-canary-truncating-persist` rewrites the kept mirror in place.
+/// Write the other mirror whole to preserve the kept mirror; `None` means no room.
+/// Canary: `trust-canary-truncating-persist` rewrites the kept mirror in place.
 pub fn persist_plan<const N: usize>(m: &Mirrors<N>, rec_len: usize) -> Option<usize> {
     chain_has_room(m.good_len, rec_len).then(|| if cfg!(feature = "trust-canary-truncating-persist") { m.source } else { 1 - m.source })
 }
 
-/// The BOOTMETA floors the set in force asks to be held: `(min_key_epoch, min_key_seq)`, raise-only. Held at
-/// every boot's replay too, so a chain provisioned by copying the file is protected from the first boot.
-/// **Canary:** `trust-canary-load-floors` holds nothing.
+/// Hold raise-only `(min_key_epoch, min_key_seq)` at replay to protect provisioned chains.
+/// Canary: `trust-canary-load-floors` holds nothing.
 pub fn floors_to_hold<const N: usize>(set: &KeySet<N>) -> (u32, u32) {
     if cfg!(feature = "trust-canary-load-floors") { (0, 0) } else { (set.floor(), set.seq()) }
 }
 
-/// Recovery slot's rule, at boot replay and at the console.
-///
-/// A record that would retire the key `KERN_R.SIG` is signed with is
-/// `Refusal::RecoverySlot`. Recovery is signed at the factory. A set that can
-/// no longer verify it has no way back. A chain copied onto the card is judged
-/// on its first boot. If the signer still verifies after the record, it passes.
-/// A missing, unreadable, or unknown signature still lets a record through when
-/// it retires nothing. One that retires any key is refused when secure boot is
-/// enforced, and admitted (and said so) when it is not.
+/// Refuse retirement of the `KERN_R.SIG` signer to keep factory recovery verifiable.
+/// If its signature is missing, unreadable or unknown, refuse retirements only under enforcement.
 pub struct RecoveryRule<'a> {
     r_sig: &'a [u8],
     admitted_seq: u32,
     enforced: bool,
     unprotected: core::cell::Cell<bool>,
-    /// The record just judged passed without a recovery signature: its outcome's decision record says so.
+    /// Carries an unchecked retirement to its decision record, then clears.
     pending: core::cell::Cell<bool>,
 }
 
-/// The bit of a `key-rotation` decision record's `op` that says the record retires a key and was admitted
-/// without a recovery signature to check it against (a build that does not enforce secure boot).
+/// Decision-record bit for a key retirement admitted without a recovery signature.
 pub const RECOVERY_UNCHECKED: u64 = 0x100;
 
-/// One outcome of the key set as its decision record holds it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Judged {
-    /// What the record did, or why it did not.
     pub outcome: Outcome,
-    /// It retires a key and was admitted with no recovery signature to protect.
+    /// The record retired a key and was admitted without a verifiable recovery signature.
     pub recovery_unchecked: bool,
 }
 
 impl Judged {
-    /// An outcome the recovery slot's rule had no say in (a refusal before the record was read).
     pub const fn plain(outcome: Outcome) -> Self {
         Judged { outcome, recovery_unchecked: false }
     }
 
-    /// The three numbers of the decision record: [`Outcome::numbers`], `op` carrying [`RECOVERY_UNCHECKED`].
+    /// The decision record's three numbers, with [`RECOVERY_UNCHECKED`] carried in `op`.
     pub fn numbers(&self) -> [u64; 3] {
         let mut n = self.outcome.numbers();
         if self.recovery_unchecked {
@@ -211,27 +201,26 @@ impl Judged {
 }
 
 impl<'a> RecoveryRule<'a> {
-    /// `r_sig`: `KERN_R.SIG`'s bytes, empty when there is none. `admitted_seq`: BOOTMETA's `min_key_seq`;
-    /// records up to it were admitted on an earlier boot and are not judged again, so a recovery signature
-    /// damaged since cannot undo a rotation the device already runs on (**canary:**
-    /// `trust-canary-recovery-rejudged` judges them again). `enforced`: secure boot is enforced in this build.
+    /// `r_sig` is `KERN_R.SIG` or empty; `admitted_seq` is BOOTMETA's `min_key_seq`.
+    /// Records through that sequence are not rejudged, so later signature damage cannot undo an admitted rotation (**canary:**
+    /// `trust-canary-recovery-rejudged` judges them again). `enforced` selects secure boot enforcement.
     pub const fn new(r_sig: &'a [u8], admitted_seq: u32, enforced: bool) -> Self {
         RecoveryRule { r_sig, admitted_seq, enforced, unprotected: core::cell::Cell::new(false), pending: core::cell::Cell::new(false) }
     }
 
-    /// `o`, the outcome of the record this rule judged last, as its decision record holds it. **Canary:**
-    /// `trust-canary-unchecked-unrecorded` drops the mark.
+    /// Pass the outcome of the record this rule just judged.
+    /// Canary `trust-canary-unchecked-unrecorded` drops its unchecked mark.
     pub fn judged(&self, o: Outcome) -> Judged {
         let unchecked = self.pending.replace(false) && o.result.is_ok();
         Judged { outcome: o, recovery_unchecked: unchecked && !cfg!(feature = "trust-canary-unchecked-unrecorded") }
     }
 
-    /// A record that retires a key was admitted without a recovery signature to protect.
+    /// True once a retirement was admitted without a verifiable recovery signature.
     pub fn passed_unprotected(&self) -> bool {
         self.unprotected.get()
     }
 
-    /// Does the record that leads from `before` to `after` keep the recovery slot's signer verifying?
+    /// Admit only records that preserve recovery verification under the configured rule.
     /// **Canaries:** `trust-canary-recovery-key` admits every record, `trust-canary-recovery-unknown`
     /// admits one that retires a key when there is no signature to tell which.
     pub fn admit<const N: usize>(&self, before: &KeySet<N>, after: &KeySet<N>) -> Result<(), Refusal> {

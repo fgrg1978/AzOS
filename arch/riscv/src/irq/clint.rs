@@ -21,7 +21,9 @@ static TIMER_MODE: AtomicU8 = AtomicU8::new(MODE_UNSET);
 
 /// Choose once. Sstc only if the device tree claims it and S-mode can read `stimecmp`.
 ///
-/// `menvcfg.STCE` and `mcounteren.TM` are M-mode; if either is clear the access is illegal and the board shuts down. The probe runs under a private trap vector.
+/// `menvcfg.STCE` and `mcounteren.TM` are M-mode. If either is clear, the
+/// read is illegal and the board shuts down. The probe runs under a private
+/// trap vector.
 pub fn timer_select(dt_sstc: bool) -> TimerMode {
     let current = TIMER_MODE.load(Ordering::Acquire);
     if current != MODE_UNSET {
@@ -51,7 +53,8 @@ mod smode_timer {
         firmware::set_timer(time);
     }
 
-    /// CSR 0x14D. The name assembles only with the Sstc feature, which these targets lack.
+    /// CSR 0x14D. The assembler name exists only with the Sstc feature, and
+    /// these targets are built without it.
     #[inline(always)]
     pub fn set_timer_stimecmp(time: u64) {
         unsafe {
@@ -96,7 +99,8 @@ mod smode_timer {
 
 /// Next interrupt at absolute `time` on this hart. `_hart` is unused.
 ///
-/// Only `timebase`'s recorded writers call this. Another write leaves the comparator record wrong.
+/// Only `timebase`'s recorded writers call this. Another write leaves the
+/// comparator record wrong.
 #[inline(always)]
 pub fn set_timer(_hart: u32, time: u64) {
     if TIMER_MODE.load(Ordering::Relaxed) == MODE_SSTC {

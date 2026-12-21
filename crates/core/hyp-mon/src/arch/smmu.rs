@@ -1,17 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! SMMUv3, owned by the monitor. The unit comes up with the monitor's stream
-//! table and queues. Every STE gets the host's stage-2, so a stream reaches
-//! nothing that map does not: not the image, the monitor, or guarded pages.
-//! The kernel keeps stage-1, a context descriptor the entry names. From the
-//! lock the registers are unmapped, so the kernel cannot turn the unit off or
-//! retarget its queues.
-//!
-//! Layouts are the kernel driver's (`smmuv3_fmt.rs`). The unit lies below
-//! 1 GiB, where the monitor's map is Device.
+//! SMMUv3, owned by the monitor. Every STE gets the host stage-2, so a stream only reaches what that map allows. The image, the monitor, and guarded pages stay out. The kernel keeps stage-1.
+//! From the lock, the registers are unmapped. The kernel cannot turn the unit off or aim its queues elsewhere. The unit sits below 1 GiB, where the monitor's map is Device.
 
 #[path = "../../../../drivers/iommu/src/smmuv3_fmt.rs"]
-#[allow(dead_code)] // reason: shared by source with the kernel driver, which uses the rest
+#[allow(dead_code, reason = "shared by source with the kernel driver, which uses the rest")]
 mod fmt;
 
 use crate::state::{SpinLock, HYP};
@@ -22,7 +15,7 @@ use azos_hyp_api::{
 use core::sync::atomic::{AtomicU64, Ordering};
 use fmt::*;
 
-/// Polls a handshake waits before it calls the unit dead.
+/// How many handshakes to try before giving up on the unit.
 const POLL: u32 = 2_000_000;
 const CMDQ_LOG2_MAX: u32 = 8;
 const EVTQ_LOG2_MAX: u32 = 7;
@@ -59,7 +52,7 @@ fn pa<T>(p: *const T) -> u64 {
     p as u64
 }
 
-/// Make `[addr, addr + len)` visible to a unit that does not snoop, and wait.
+/// Push `[addr, addr + len)` to a unit that does not snoop, then wait until it has landed.
 fn clean(addr: u64, len: u64) {
     let mut a = addr & !15;
     while a < addr + len {
@@ -118,7 +111,7 @@ fn command(u: &mut Unit, cmd: [u64; 2]) -> bool {
     true
 }
 
-/// `CMD_SYNC`, then wait for the queue to pass it (bounded).
+/// `CMD_SYNC`, then a bounded wait until the consumer passes it.
 fn sync(u: &mut Unit) -> bool {
     if !command(u, cmd_sync()) {
         return false;
@@ -137,7 +130,7 @@ fn ste_ptr(sid: u64) -> *mut u64 {
     unsafe { (core::ptr::addr_of_mut!(STRTAB.0) as *mut u64).add(sid as usize * STE_DWORDS) }
 }
 
-/// `smmu_init`: before the lock, once.
+/// Before the lock, and only once.
 pub fn init(base: u64, size: u64, max_sid: u64) -> Result<u64, i64> {
     let (hole, hole_end) = super::s2::monitor_range();
     if smmu_init_error(base, size, max_sid, hole, hole_end, super::mmu::DEVICE_GIBS).is_some() {
@@ -157,7 +150,7 @@ fn init_locked(base: u64, size: u64, max_sid: u64) -> Result<u64, i64> {
     let u = unsafe { &mut *core::ptr::addr_of_mut!(UNIT) };
     *u = Unit { base, nstreams: 0, cmdq_log2: 0, evtq_log2: 0, prod: 0, evt_cons: 0 };
     let (idr0, idr1, idr5) = (r32(u, REG_IDR0), r32(u, REG_IDR1), r32(u, REG_IDR5));
-    // Both stages: a stream is stage 1 of the kernel under stage 2 of the host.
+    // Both stages. A stream is the kernel's stage 1 under the host's stage 2.
     if idr0 & IDR0_S1P == 0 || idr0 & IDR0_S2P == 0 || idr5 & IDR5_GRAN4K == 0 {
         return Err(NOT_SUPPORTED);
     }
@@ -182,7 +175,7 @@ fn init_locked(base: u64, size: u64, max_sid: u64) -> Result<u64, i64> {
         pa(core::ptr::addr_of!(CMDQ)),
         pa(core::ptr::addr_of!(EVTQ)),
     );
-    // The unit writes the event queue: no dirty zero lines over its records.
+    // The unit writes the event queue. Clean it first so a dirty zero line cannot cover a record.
     clean(evtq, 4096);
     clean(strtab, STE_BYTES << strtab_log2);
     w64(u, REG_STRTAB_BASE, strtab & 0x000f_ffff_ffff_ffc0);
@@ -217,12 +210,11 @@ fn init_locked(base: u64, size: u64, max_sid: u64) -> Result<u64, i64> {
     Ok((idr5 & 7) as u64)
 }
 
-/// The register window the lock unmaps from the host (empty: no unit).
+/// Register window the lock unmaps from the host. Empty when no unit is up.
 pub fn window() -> (u64, u64) {
     (WINDOW[0].load(Ordering::Acquire), WINDOW[1].load(Ordering::Acquire))
 }
 
-/// `smmu_attach`.
 pub fn attach(sid: u64, mode: u64, cd_pa: u64) -> i64 {
     if UP.load(Ordering::Acquire) == 0 {
         return DENIED;
@@ -254,7 +246,7 @@ pub fn attach(sid: u64, mode: u64, cd_pa: u64) -> i64 {
             clean(pa(slot), 8);
             ok = command(u, cmd_cfgi_ste(sid as u32)) && sync(u);
         }
-        // Dwords 1.. first, dword 0 (V and Config) last.
+        // Dwords 1 and up first. Dword 0, which holds V and Config, last.
         for (i, w) in ste.iter().enumerate().skip(1) {
             core::ptr::write_volatile(slot.add(i), *w);
         }
@@ -262,7 +254,7 @@ pub fn attach(sid: u64, mode: u64, cd_pa: u64) -> i64 {
         core::ptr::write_volatile(slot, ste[0]);
         clean(pa(slot), 8);
     }
-    // The unit may hold the stream's old descriptor and its old stage-1 translations.
+    // The unit may still hold this stream's old descriptor and its old stage-1 translations.
     ok = ok
         && command(u, cmd_cfgi_ste(sid as u32))
         && command(u, cmd_cfgi_cd_all(sid as u32))
@@ -272,7 +264,7 @@ pub fn attach(sid: u64, mode: u64, cd_pa: u64) -> i64 {
     if ok { OK } else { DENIED }
 }
 
-/// `smmu_flush`: the kernel's stage 1 changed; drop what the unit cached.
+/// The kernel changed stage 1. Drop the copy the unit cached.
 pub fn flush(sid: u64) -> i64 {
     if UP.load(Ordering::Acquire) == 0 {
         return DENIED;
@@ -288,7 +280,7 @@ pub fn flush(sid: u64) -> i64 {
     if ok { OK } else { INVALID }
 }
 
-/// `smmu_event`: the oldest record, `[dword 0, dword 1, dword 2]`.
+/// Oldest record still queued: dwords 0, 1, and 2.
 pub fn event() -> Option<[u64; 3]> {
     if UP.load(Ordering::Acquire) == 0 {
         return None;
@@ -307,7 +299,7 @@ pub fn event() -> Option<[u64; 3]> {
             let w = rec as *const u64;
             let r = [core::ptr::read_volatile(w), core::ptr::read_volatile(w.add(1)), core::ptr::read_volatile(w.add(2))];
             u.evt_cons = (u.evt_cons + 1) & wrap;
-            // Acknowledge an overflow by echoing the flag back in CONS.
+            // Echo the overflow flag back in CONS. That is how the unit clears it.
             w32(u, REG_EVTQ_CONS, u.evt_cons | (prod & OVFLG));
             Some(r)
         }
@@ -318,7 +310,7 @@ pub fn event() -> Option<[u64; 3]> {
     out
 }
 
-/// The host's stage-2 changed under the streams. Drop the unit's copies.
+/// Host stage-2 changed underneath the streams. Drop the copies the unit is holding.
 pub fn host_s2_changed() {
     if UP.load(Ordering::Acquire) == 0 {
         return;
@@ -330,8 +322,7 @@ pub fn host_s2_changed() {
     LOCK.unlock();
 }
 
-/// The lock built the host's final stage-2. Every live stream moves onto it,
-/// and the registers are the monitor's alone.
+/// The lock installed the host's final stage-2. Point every live stream at it.
 pub fn locked(_vtcr: u64, root: u64) {
     if UP.load(Ordering::Acquire) == 0 {
         return;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The monitor ABI (crates/core/hyp-api): ring cursor rules and id ranges.
+//! Ring cursor rules and call-id ranges.
 
 use azos_hyp_api::*;
 

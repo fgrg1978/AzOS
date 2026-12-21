@@ -1,23 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `crates/drivers/bus/src/mcp2515.rs` against a register-level model of the
-//! chip behind the `Spi` interface.
-//!
-//! The model is written from the data sheet (DS20001801) with its own
-//! literals: none of its opcodes, addresses or bit positions come from the
-//! driver's table, so a typo in that table shows up here. A misreading both
-//! share does not; the report lists what only silicon confirms.
-//!
-//! What the model enforces: CNF1-3 and the filter and mask registers take
-//! writes in configuration mode only; a mode request takes effect after a
-//! few CANSTAT reads; READ RX BUFFER clears its RXnIF at the end of the
-//! transfer; EFLG's overflow bits only clear; the chip transmits the pending
-//! buffer of the highest TXP, the higher-numbered of equals; RXB0 rolls over
-//! into RXB1 with BUKT; configuration mode is entered only with no
-//! transmit request pending; a standard frame's filter compares the mask's EID
-//! bits with data bytes 0 and 1; eight transmit errors per failed frame, TXEP
-//! at 128, bus-off past 255; bus-off recovery after 128 idle sequences, in
-//! normal mode only.
+//! Opcodes, addresses and bit positions are this file's own, from DS20001801, not the driver's table.
+//! A typo in that table shows up here. A misreading both share does not.
 
 use crate::can;
 use crate::mcp2515::{self, Binding, Clock, Error, IntLine, Mcp2515, State};
@@ -28,8 +12,6 @@ use azos_devif::spi::SpiDirect;
 use azos_devif::{outcome, Gpio, Out, Spi};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-
-// ── The model's own reading of the data sheet ────────────────────────────────
 
 const OP_RESET: u8 = 0xC0;
 const OP_READ: u8 = 0x03;
@@ -59,7 +41,6 @@ const CONFIG: u8 = 4;
 const LISTEN: u8 = 3;
 const NORMAL: u8 = 0;
 
-/// One MCP2515 as the data sheet describes it.
 struct Chip {
     regs: [u8; 0x80],
     /// A requested mode and how many CANSTAT reads until it shows.
@@ -69,7 +50,6 @@ struct Chip {
     stuck: bool,
     /// Writes the chip ignored because they need configuration mode.
     ignored: u32,
-    /// Frames the chip put on the bus, in order.
     sent: Vec<Frame>,
     /// Transmissions still to fail with an error frame.
     failing: u32,
@@ -194,8 +174,6 @@ impl Chip {
         f << 6 | kind << 3 | self.hit[if f & 1 != 0 { 0 } else { 1 }]
     }
 
-    /// One transfer: the chip select falls, `tx` goes in, the answer comes
-    /// out, the chip select rises.
     fn transfer(&mut self, tx: &[u8]) -> Vec<u8> {
         let mut rx = vec![0u8; tx.len()];
         let Some(&op) = tx.first() else { return rx };
@@ -315,8 +293,6 @@ impl Chip {
         self.regs[R_EFLG] & 0x20 != 0
     }
 
-    /// The bus takes one frame: the pending buffer of the highest TXP, the
-    /// higher-numbered of equals. A failing one costs 8 on TEC and stays.
     fn step_tx(&mut self) -> Option<Frame> {
         if self.mode() != NORMAL || self.bus_off() {
             return None;
@@ -343,8 +319,7 @@ impl Chip {
         out
     }
 
-    /// 128 sequences of 11 recessive bits bring a bus-off chip back, in
-    /// normal mode.
+    /// 128 sequences of 11 recessive bits, and only in normal mode.
     fn idle_bus(&mut self, sequences: u32) {
         if !self.bus_off() || self.mode() != NORMAL {
             return;
@@ -382,8 +357,7 @@ impl Chip {
         }
     }
 
-    /// The filter of buffer `n` a frame passes, if any (`Some(None)`: the
-    /// buffer takes every frame).
+    /// Filter of buffer `n` that passes, if any (`Some(None)`: the buffer takes every frame).
     fn accepted_by(&self, f: &Frame, n: usize) -> Option<Option<u8>> {
         let ctrl = self.regs[if n == 0 { R_RXB0CTRL } else { R_RXB1CTRL }];
         if ctrl & 0x60 == 0x60 {
@@ -417,8 +391,7 @@ impl Chip {
         self.hit[n] = hit;
     }
 
-    /// A frame arrives from the bus. `true` when the chip kept it (in normal
-    /// and listen-only mode; listen-only neither acknowledges nor transmits).
+    /// `true` when the chip kept it. Listen-only accepts, and neither acknowledges nor transmits.
     fn deliver(&mut self, f: Frame) -> bool {
         if self.mode() != NORMAL && self.mode() != LISTEN {
             return false;
@@ -460,8 +433,7 @@ impl Chip {
         (self.regs[R_CANINTF] & self.regs[R_CANINTE] == 0) as u32
     }
 
-    /// The bit rate the CNF registers make, with the model's own reading of
-    /// the fields, and the sample point per mille.
+    /// Bit rate, and the sample point per mille, from this file's reading of the CNF fields.
     fn programmed_rate(&self, osc: u32) -> (u32, u32) {
         let brp = (self.regs[R_CNF1] & 0x3F) as u32 + 1;
         let prop = (self.regs[R_CNF2] & 0x07) as u32 + 1;
@@ -474,7 +446,6 @@ impl Chip {
 
 type Shared = Rc<RefCell<Chip>>;
 
-/// The model as the `Spi` interface of its chip select.
 struct Wire(Shared);
 
 impl Spi for Wire {
@@ -501,7 +472,7 @@ impl Spi for Wire {
     }
 }
 
-/// A bus where no MCP2515 sits: `answer` gives the byte for each one clocked.
+/// No MCP2515 on the bus. The closure answers each byte clocked out.
 struct Stranger(fn(u8) -> u8);
 
 impl Spi for Stranger {
@@ -528,7 +499,6 @@ impl Spi for Stranger {
     }
 }
 
-/// Time that moves 10 us per look.
 struct Ticks(Rc<Cell<u64>>);
 
 impl Clock for Ticks {
@@ -547,12 +517,11 @@ fn chip() -> Shared {
     Rc::new(RefCell::new(Chip::new()))
 }
 
-/// The driver as the probe leaves it: listening for the bus's rate.
 fn probe_listening(c: &Shared) -> Result<Driver, Error> {
     Mcp2515::probe(SpiDirect(Wire(c.clone())), Ticks(Rc::new(Cell::new(0))), OSC, RATE)
 }
 
-/// The driver on the bus (a client vouched for the rate with `recover`).
+/// On the bus. `recover` is the client vouching for the rate.
 fn probe(c: &Shared) -> Result<Driver, Error> {
     let mut d = probe_listening(c)?;
     d.recover()?;
@@ -573,10 +542,7 @@ fn drain(d: &mut Driver) -> Vec<Frame> {
     got
 }
 
-// ── Bring-up ────────────────────────────────────────────────────────────────
-
-/// **Canary `mcp2515-no-reset-canary`.** A chip a previous boot left in
-/// normal mode takes no CNF write; the driver must reset it first.
+/// **Canary `mcp2515-no-reset-canary`.** A chip left in normal mode takes no CNF write, so the driver must reset it first.
 #[test]
 fn probe_resets_the_chip_and_programs_the_bit_timing_in_config_mode() {
     let c = chip();
@@ -593,9 +559,7 @@ fn probe_resets_the_chip_and_programs_the_bit_timing_in_config_mode() {
     assert_eq!(d.state(), State::Active);
 }
 
-/// **Canary `mcp2515-timing-canary`.** The CNF fields hold each length
-/// minus one; every rate a common oscillator can make exactly comes out
-/// exact, with legal segments.
+/// **Canary `mcp2515-timing-canary`.** CNF holds each length minus one. Every exact rate a common oscillator can make comes out exact, with legal segments.
 #[test]
 fn the_bit_timing_makes_the_bitrate_from_common_oscillators() {
     for osc in [8_000_000, 10_000_000, 16_000_000, 20_000_000, 24_000_000, 25_000_000] {
@@ -619,9 +583,7 @@ fn the_bit_timing_makes_the_bitrate_from_common_oscillators() {
     assert!(mcp2515::timing(30_000_000, 500_000).is_none(), "above the part's 25 MHz");
 }
 
-/// **Canary `mcp2515-identity-canary`.** What answers a chip select is
-/// started only when it answers as an MCP2515 out of reset: the QEMU
-/// simulation echoes what it is sent, a stuck bus answers one byte.
+/// **Canary `mcp2515-identity-canary`.** Start only an MCP2515 out of reset. QEMU echoes what it is sent, and a stuck bus answers one byte.
 #[test]
 fn what_is_not_an_mcp2515_is_not_started() {
     let clock = || Ticks(Rc::new(Cell::new(0)));
@@ -635,10 +597,7 @@ fn what_is_not_an_mcp2515_is_not_started() {
     assert_eq!(c.borrow().mode(), CONFIG);
 }
 
-/// **Canary `mcp2515-osc-default-canary`.** The binding is Linux's: the
-/// oscillator from `clocks` (a fixed clock) or `clock-frequency`, the SPI
-/// clock capped at the part's 10 MHz, the INT line from `interrupt-parent`
-/// and `interrupts` or `interrupts-extended`; no rate, no start.
+/// **Canary `mcp2515-osc-default-canary`.** Linux binding: oscillator from `clocks` or `clock-frequency`, SPI clock capped at 10 MHz, INT from `interrupt-parent` and `interrupts` or `interrupts-extended`. No rate, no start.
 #[test]
 fn the_binding_reads_the_linux_properties_and_wants_an_oscillator() {
     fn cells(v: &[u32]) -> Vec<u8> {
@@ -688,10 +647,7 @@ fn the_binding_reads_the_linux_properties_and_wants_an_oscillator() {
     assert!(Binding::decode(|_| None, osc).is_none(), "no chip select, no device");
 }
 
-/// **Canary `mcp2515-join-blind-canary`.** The chip comes up listen-only:
-/// nothing goes on the bus before a frame has been received without error at
-/// the configured rate; then it is in normal mode, with the filters in force,
-/// and sends. A client's `set_bitrate` or `recover` joins it too.
+/// **Canary `mcp2515-join-blind-canary`.** Listen-only until a frame is received without error at the configured rate, then normal mode with the filters in force, and it may send. `set_bitrate` or `recover` joins too.
 #[test]
 fn the_chip_listens_until_a_frame_proves_the_bitrate() {
     let c = chip();
@@ -720,10 +676,7 @@ fn the_chip_listens_until_a_frame_proves_the_bitrate() {
     assert!(d.joined() && c.borrow().mode() == NORMAL, "recover joins");
 }
 
-// ── Transmit ────────────────────────────────────────────────────────────────
-
-/// **Canary `mcp2515-tx-priority-canary`.** Frames queued together leave
-/// in the bus's arbitration order: a lower identifier first.
+/// **Canary `mcp2515-tx-priority-canary`.** Frames queued together leave in arbitration order: a lower identifier first.
 #[test]
 fn send_orders_the_transmit_buffers_by_identifier() {
     let c = chip();
@@ -736,8 +689,7 @@ fn send_orders_the_transmit_buffers_by_identifier() {
     assert_eq!(d.stats().tx, 3);
 }
 
-/// **Canary `mcp2515-tx-order-canary`.** Frames of one identifier never
-/// overtake each other, and a fourth while three are pending is `Busy`.
+/// **Canary `mcp2515-tx-order-canary`.** Frames of one identifier never overtake each other, and a fourth while three are pending is `Busy`.
 #[test]
 fn frames_of_one_identifier_keep_their_order() {
     let c = chip();
@@ -754,8 +706,7 @@ fn frames_of_one_identifier_keep_their_order() {
     assert!(sent.iter().all(|f| f.flags == FLAG_EXTENDED && f.id == 0x18DA_F110));
 }
 
-/// A remote request goes out with its RTR bit and no data, a standard one
-/// with SRR set where the model reads it.
+/// A remote request goes out with RTR and no data. A standard one has SRR set where the model reads it.
 #[test]
 fn a_remote_request_is_sent_and_received_as_one() {
     let c = chip();
@@ -771,12 +722,7 @@ fn a_remote_request_is_sent_and_received_as_one() {
     assert_eq!(got[0].id, 0x1234_5678 & 0x1FFF_FFFF);
 }
 
-// ── Receive ─────────────────────────────────────────────────────────────────
-
-/// **Canaries `mcp2515-std-data-canary`, `can-hw-filter-only-canary`.**
-/// With filters the chip keeps a superset of what they accept (never less,
-/// and a standard frame's data bytes are not compared), and the contract's
-/// match drops the rest: the client sees exactly the filters' frames.
+/// **Canaries `mcp2515-std-data-canary`, `can-hw-filter-only-canary`.** With filters the chip keeps a superset (a standard frame's data bytes are not compared) and the contract's match drops the rest.
 #[test]
 fn receive_passes_what_the_filters_accept_and_the_chip_drops_most_of_the_rest() {
     let c = chip();
@@ -805,7 +751,6 @@ fn receive_passes_what_the_filters_accept_and_the_chip_drops_most_of_the_rest() 
     assert!(c.borrow_mut().deliver(std(0x300, &[])), "no filter: every frame");
 }
 
-/// Whatever the filters, the chip never drops a frame they accept.
 #[test]
 fn the_hardware_filters_are_a_superset_of_the_contracts() {
     let lists: [&[(u32, u32)]; 5] = [
@@ -835,9 +780,7 @@ fn the_hardware_filters_are_a_superset_of_the_contracts() {
     }
 }
 
-/// **Canary `mcp2515-overflow-canary`.** Three frames before a service:
-/// RXB0, RXB1 by rollover, and the third lost; the loss is counted once and
-/// the chip's flag cleared.
+/// **Canary `mcp2515-overflow-canary`.** Three frames before a service: RXB0, RXB1 by rollover, and the third lost. The loss is counted once and the flag cleared.
 #[test]
 fn a_full_chip_counts_its_overflow_and_clears_the_flag() {
     let c = chip();
@@ -862,10 +805,7 @@ fn a_full_chip_counts_its_overflow_and_clears_the_flag() {
     assert_eq!(d.stats().overflow, 1);
 }
 
-// ── Errors ──────────────────────────────────────────────────────────────────
-
-/// **Canary `mcp2515-error-count-canary`.** An error interrupt reads TEC
-/// and REC, and error-passive on either side shows.
+/// **Canary `mcp2515-error-count-canary`.** An error interrupt reads TEC and REC, and error-passive on either side shows.
 #[test]
 fn error_counters_follow_the_chip_and_error_passive_is_seen() {
     let c = chip();
@@ -880,10 +820,7 @@ fn error_counters_follow_the_chip_and_error_passive_is_seen() {
     assert_eq!(c.borrow().regs[R_CANINTF] & 0x20, 0, "ERRIF is cleared");
 }
 
-/// **Canary `mcp2515-bus-off-canary`.** Past 255 transmit errors the chip
-/// is off the bus; the driver keeps it off (the chip alone would rejoin after
-/// 128 idle sequences), drops what was queued, refuses to send, and only
-/// `recover` brings it back.
+/// **Canary `mcp2515-bus-off-canary`.** Past 255 transmit errors the driver holds the chip off (the chip alone would rejoin after 128 idle sequences), drops the queue, refuses sends, and only `recover` brings it back.
 #[test]
 fn bus_off_holds_the_chip_off_the_bus_until_recover() {
     let c = chip();
@@ -916,9 +853,7 @@ fn bus_off_holds_the_chip_off_the_bus_until_recover() {
     assert_eq!(d.stats().bus_off, 1);
 }
 
-/// **Canary `mcp2515-rx-order-canary`.** A frame that rolls over into RXB1
-/// while RXB0 is being read is read in the same pass, so a frame RXB0 takes
-/// afterwards does not overtake it: one identifier's frames arrive in order.
+/// **Canary `mcp2515-rx-order-canary`.** A rollover into RXB1 while RXB0 is being read is taken in that pass, so a later RXB0 frame does not overtake it.
 #[test]
 fn a_frame_rolled_over_during_a_service_is_read_in_that_pass() {
     let c = chip();
@@ -931,10 +866,7 @@ fn a_frame_rolled_over_during_a_service_is_read_in_that_pass() {
     assert_eq!(data, vec![1, 2, 3]);
 }
 
-/// **Canary `mcp2515-mode-revert-canary`.** The chip enters configuration
-/// mode only with no transmission pending: a bitrate change that cannot
-/// land in time is refused, changes nothing, and is taken back, so the chip
-/// does not leave the bus later on its own.
+/// **Canary `mcp2515-mode-revert-canary`.** Configuration mode needs no transmission pending. A bitrate change that cannot land is refused and taken back, so the chip does not leave the bus on its own.
 #[test]
 fn a_mode_change_that_cannot_land_is_taken_back() {
     let c = chip();
@@ -954,7 +886,6 @@ fn a_mode_change_that_cannot_land_is_taken_back() {
     assert_eq!(c.borrow().programmed_rate(OSC).0, 125_000);
 }
 
-/// A bitrate change goes through configuration mode and back.
 #[test]
 fn a_bitrate_change_is_programmed_in_config_mode() {
     let c = chip();
@@ -967,8 +898,6 @@ fn a_bitrate_change_is_programmed_in_config_mode() {
     assert_eq!(d.set_bitrate(33_333), Err(Error::Bitrate));
     assert_eq!(c.borrow().programmed_rate(OSC).0, 125_000, "a refused rate leaves the chip as it was");
 }
-
-// ── The INT line ────────────────────────────────────────────────────────────
 
 struct Pin(Rc<Cell<i32>>);
 
@@ -987,8 +916,7 @@ impl Gpio for Pin {
     }
 }
 
-/// **Canary `mcp2515-int-polarity-canary`.** INT is active low: a low pin
-/// asks for service, a high one does not, an unreadable one is serviced.
+/// **Canary `mcp2515-int-polarity-canary`.** INT is active low: a low pin asks for service, a high one does not, an unreadable one is serviced.
 #[test]
 fn the_int_line_is_active_low_through_the_gpio_interface() {
     let c = chip();

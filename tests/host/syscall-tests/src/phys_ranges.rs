@@ -67,7 +67,7 @@ fn a_space_that_ends_leaves_a_physical_range_to_its_owner() {
     let state = azos_mm::pmm::frame_state(pa).unwrap_or(0);
     assert!(state & azos_mm::frame::F_ALLOCATED != 0 && state & azos_mm::frame::F_FREE == 0, "the space's end freed the owner's frame");
     azos_sched::set_current_user_pt(0);
-    let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(pa));
+    azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(pa));
 }
 
 #[test]
@@ -84,7 +84,7 @@ fn a_physical_range_is_never_made_executable() {
     assert_eq!(perms, Some(pa), "the leaf is still its owner's, writable");
     azos_sched::shim_end_space(pt);
     azos_sched::set_current_user_pt(0);
-    let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(pa));
+    azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(pa));
 }
 
 #[test]
@@ -98,7 +98,7 @@ fn a_task_cannot_unmap_a_physical_range() {
     assert!(azos_mm::pager::has_phys(azos_sched::shim_space(pt), va, va + PAGE_SIZE), "the record went");
     azos_sched::shim_end_space(pt);
     azos_sched::set_current_user_pt(0);
-    let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(pa));
+    azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(pa));
 }
 
 #[test]
@@ -111,10 +111,11 @@ fn a_task_cannot_reprotect_a_physical_range() {
     assert!(azos_mm::vmm::translate_user(pt, va, true).is_some(), "the range lost its write permission");
     azos_sched::shim_end_space(pt);
     azos_sched::set_current_user_pt(0);
-    let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(pa));
+    azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(pa));
 }
 
 #[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn a_fork_gives_the_child_only_the_ranges_that_say_so() {
     let _g = serial();
     let pt = space();
@@ -142,7 +143,7 @@ fn a_fork_gives_the_child_only_the_ranges_that_say_so() {
     azos_sched::shim_end_space(pt);
     azos_sched::set_current_user_pt(0);
     for pa in [own, shared] {
-        let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(pa));
+        azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(pa));
     }
 }
 
@@ -161,7 +162,7 @@ fn a_range_with_no_record_room_maps_nothing() {
     assert_eq!(azos_mm::vmm::translate(pt, next), None, "a range the space could not record got a leaf");
     azos_sched::shim_end_space(pt);
     azos_sched::set_current_user_pt(0);
-    let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(pa));
+    azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(pa));
 }
 
 #[test]
@@ -195,5 +196,5 @@ fn the_exec_flip_refuses_a_root_with_no_address_space() {
         azos_mm::vmm::set_user_range_exec(pt, 0x40_0000, 0x40_0000 + PAGE_SIZE).is_err(),
         "a page was made executable with no record to say it is private"
     );
-    let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(pa));
+    azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(pa));
 }

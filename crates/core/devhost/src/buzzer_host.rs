@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Piezo buzzer, the kernel host. Two hosts (this and `buzz_drv`) are always
-//! built: a `stateless` row can move between them. [`KernelBuzzer`] runs the
-//! chip logic in the caller and wakes the host task for the timed steps. The
-//! host lock is never held across a block. Not a safety input, so ring 3 may
-//! place it.
+//! Kernel piezo host, always built beside `buzz_drv` so a `stateless` row can move between them.
+//! The lock is never held across a block. Not a safety input, so ring 3 may place it. Chip logic runs in the caller and the host task does the timed steps.
 
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -31,7 +28,6 @@ pub const TONE_ALERT: u16 = azos_buzzer::TONE_ALERT;
 /// The PWM channel both hosts drive.
 pub use azos_buzzer::BUZZER_PWM_CHANNEL as PWM_CHANNEL;
 
-/// The buzzer's channel through the kernel's PWM driver.
 pub struct KernelPwm;
 
 impl Pwm for KernelPwm {
@@ -49,7 +45,6 @@ impl Pwm for KernelPwm {
     }
 }
 
-/// The host's state behind the kernel's spin lock.
 pub struct KernelLock(SpinLock<Played<KernelPwm>>);
 
 impl HostLock<Played<KernelPwm>> for KernelLock {
@@ -61,11 +56,10 @@ impl HostLock<Played<KernelPwm>> for KernelLock {
 
 static HOST: BuzzerHost<KernelPwm, KernelLock> = BuzzerHost::new(KernelLock(SpinLock::new(Played::new(KernelPwm))));
 
-/// The host task's TID, 0 while no host is serving.
+/// Host task TID, or 0 while no host is serving.
 static HOST_TID: AtomicU32 = AtomicU32::new(0);
 
-/// How a call wakes the host task (`fn(tid)`), registered by the task: this
-/// crate sits below the scheduler and cannot name its wake.
+/// Wake hook (`fn(tid)`) the host task registers. This crate sits below the scheduler and cannot name its wake.
 static WAKE: AtomicUsize = AtomicUsize::new(0);
 
 fn clock_ms() -> u64 {
@@ -81,7 +75,7 @@ fn catch_up(h: &mut Played<KernelPwm>) {
     h.drv.elapse(e);
 }
 
-/// The host task's step. The first call binds the host and stores `wake`. How long it may park, or 0.
+/// First call binds the host and stores `wake`. How long it may park, or 0.
 pub fn host_step(tid: u32, wake: fn(u32), place: &PlaceSpec) -> u32 {
     WAKE.store(wake as usize, Ordering::Release);
     let first = HOST_TID.load(Ordering::Relaxed) == 0;
@@ -100,16 +94,14 @@ pub fn host_step(tid: u32, wake: fn(u32), place: &PlaceSpec) -> u32 {
     park
 }
 
-/// The host is gone: nothing is served or remembered until a new host registers.
-/// The channel is left; the next host silences it first.
+/// Nothing is served or remembered until a new host registers. The channel is left, and the next host silences it first.
 pub fn host_gone() {
     HOST.with(|_| HOST_TID.store(0, Ordering::Release));
     let _ = HOST.quiesce();
     HOST.unbind();
 }
 
-/// Worst ns of `rounds` of the silent register writes a sound starts with.
-/// Measured at boot; a move into the kernel is admitted against it. 0 if refused.
+/// Worst ns of `rounds` of the silent register writes a sound starts with. Measured at boot, and a move into the kernel is admitted against it. 0 if refused.
 pub fn calibrate(rounds: u32) -> u64 {
     let mut pwm = KernelPwm;
     let mut worst = 0;
@@ -125,7 +117,6 @@ pub fn calibrate(rounds: u32) -> u64 {
     worst
 }
 
-/// The host task, once started.
 pub fn host_tid() -> Option<u32> {
     match HOST_TID.load(Ordering::Acquire) {
         0 => None,
@@ -133,7 +124,7 @@ pub fn host_tid() -> Option<u32> {
     }
 }
 
-/// The kernel host as the `Buzzer` interface. `NOT_READY` when no host task is serving.
+/// Kernel host as the `Buzzer` interface. `NOT_READY` when no host task is serving.
 #[derive(Clone, Copy, Default)]
 pub struct KernelBuzzer;
 

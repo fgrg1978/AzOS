@@ -7,6 +7,7 @@ publish = false
 description = "Host stand-in for azos_mm, used only by tests/host/syscall-tests. NOT part of the kernel."
 
 [dependencies]
+azos_memory_api = { path = "../../../../../crates/core/memory-api" }
 # Kconfig CHAOS sites in the #[path]-pulled sources (off on the host).
 azos_chaos = { path = "../../../../../crates/core/chaos" }
 # Renamed so the pulled `crates/core/mm/src/*.rs` files' own `use azos_arch::…`
@@ -159,6 +160,22 @@ memobj-move-keeps-map-canary = []
 memobj-share-no-narrow-canary = []
 memobj-charge-stays-canary = []
 memobj-protect-max-canary = []
+file-private-lease-ignored-canary = []
+file-lease-child-unshared-canary = []
+contain-worker-trusts-edge-canary = []
+contain-dirty-skipped-canary = []
+contain-shootdown-skipped-canary = []
+contain-holder-skipped-canary = []
+file-holder-end-no-dirty-canary = []
+file-forget-space-no-dirty-canary = []
+file-leaf-unlocked-canary = []
+file-leaf-holder-ignored-canary = []
+file-fill-unmapped-canary = []
+file-protect-reaches-canary = []
+contain-dirty-before-shootdown-canary = []
+contain-store-allowed-canary = []
+contain-booked-as-given-canary = []
+contain-asked-ignored-canary = []
 memobj-cow-no-break-canary = []
 memobj-no-kernel-map-canary = []
 memobj-kernel-view-any-owner-canary = []
@@ -189,7 +206,7 @@ object-mapper-pin-canary = []
 swap-rmap-skip-canary = []
 swap-building-gone-canary = []
 swap-install-count-narrow-canary = []
-swap-cover-unchecked-canary = []
+shm-leaf-unchecked-canary = []
 swap-ready-ignored-canary = []
 swap-access-unchecked-canary = []
 contig-split-shoots-at-once-canary = []
@@ -223,10 +240,13 @@ memobj-resolve-one-answer-canary = []
 mem-ceiling-skip-canary = []
 mem-image-skip-canary = []
 mem-window-skip-canary = []
+pmm-claim-reserved-canary = []
+pmm-bad-free-uncounted-canary = []
 # Pulled in by #[path] from crates/core/mm/src/vmm.rs.
 kmod = []
 # Pulled in by #[path] from crates/core/mm/src/vmm_user.rs.
 vdso-code-unmap-canary = []
+teardown-owns-any-canary = []
 # Pulled in by #[path] from crates/core/mm/src/sealed.rs.
 sealed = []
 # Pulled in by #[path] from crates/core/mm/src/vdso.rs.

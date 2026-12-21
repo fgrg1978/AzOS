@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-# The one place that downloads (network here only; `make build` stays offline):
+# Explicit dependency setup (`make build` stays offline):
+#   make bootstrap [DRY_RUN=1]  only pinned external sources and build tools
 # tools/build/fetch.py holds the inventory of everything the build takes from outside the checkout.
 #   make fetch                  every pinned tree, toolchain, host tool and package the build needs; skips what is present
 #   make fetch CONFIG=1         only the third-party trees the .config consumes
@@ -10,7 +11,10 @@
 #   make fetch-update NAME=<tree> [VERSION=<tag>]   move one pin and fetch it; leaves the change uncommitted
 FETCH_PY = $(PYTHON) tools/build/fetch.py
 
-.PHONY: fetch fetch-check fetch-update
+.PHONY: bootstrap fetch fetch-check fetch-update
+bootstrap:
+	@$(FETCH_PY) bootstrap $(if $(filter 1,$(DRY_RUN)),--dry-run)
+
 fetch:
 	@ADVISORIES='$(ADVISORIES)' COMPANION_OPTIONAL='$(COMPANION_OPTIONAL)' $(FETCH_PY) fetch $(if $(CONFIG),--config-only --config '$(KCONFIG_CONFIG)') $(if $(COMPANION),--companion)
 

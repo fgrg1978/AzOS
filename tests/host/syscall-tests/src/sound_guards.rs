@@ -584,6 +584,124 @@ fn a_capture_stream_is_recorded_and_held_by_one_task() {
     assert_eq!(b.open(params(DIR_CAPTURE)).code, outcome::OK, "the device is free again");
 }
 
+/// `(verdict, reason)` of every capture record that names `tid`, oldest first.
+fn trail(tid: u32) -> Vec<(u8, u64)> {
+    capture_records().iter().filter(|r| r.subject == tid).map(|r| (r.verdict, r.n[2])).collect()
+}
+
+const ADMIT: u8 = azos_decision::Verdict::Admit as u8;
+const REFUSE: u8 = azos_decision::Verdict::Refuse as u8;
+
+/// A microphone never opens while the person cannot be told it is live: the
+/// open is `REFUSED`, the record says `MIC_NO_INDICATOR`, and the device is not
+/// asked. With the indicator back the same open is admitted.
+///
+/// **Canary.** Make `effect::indicator_available` return `true` regardless of
+/// the withholding (the old `const true`): the open is admitted and the first
+/// assert is red.
+#[test]
+fn no_indicator_refuses_capture() {
+    let _g = serial();
+    let a = client();
+    crate::effect::withhold_indicator();
+    assert_eq!(a.open(params(DIR_CAPTURE)).code, outcome::REFUSED);
+    assert_eq!(trail(a.tid), vec![(REFUSE, snd::MIC_NO_INDICATOR as u64)]);
+    assert!(!calls().iter().any(|c| c.starts_with("open")), "the device was never asked");
+    host::clear_withheld_mic();
+    host::grant_mic_to_all();
+    assert_eq!(a.open(params(DIR_CAPTURE)).code, outcome::OK);
+    assert_eq!(trail(a.tid), vec![(REFUSE, snd::MIC_NO_INDICATOR as u64), (ADMIT, snd::MIC_ADMITTED as u64)]);
+}
+
+/// An open the gate admitted and a later check or the device refuses leaves a
+/// refusal that says so, never an `Admit`: the sealed log does not claim a
+/// microphone that never opened.
+///
+/// **Canary.** Write the `Admit` back in `open` before `open_stream` runs: the
+/// two failed opens each leave an `Admit` and the trail is red.
+#[test]
+fn failed_open_leaves_no_admit() {
+    let _g = serial();
+    let a = client();
+    fake().fail_open = Some(azos_drv_virtio::virtio::snd::Error::NotReady);
+    assert_eq!(a.open(params(DIR_CAPTURE)).code, outcome::NOT_READY, "the device refuses");
+    assert_eq!(trail(a.tid), vec![(REFUSE, snd::MIC_OPEN_FAILED as u64)]);
+    fake().fail_open = None;
+    let off_rate = Params { rate_hz: 44_100, ..params(DIR_CAPTURE) };
+    assert_eq!(a.open(off_rate).code, outcome::UNSUPPORTED, "a check after the gate refuses");
+    assert_eq!(trail(a.tid), vec![(REFUSE, snd::MIC_OPEN_FAILED as u64); 2]);
+    assert_eq!(a.open(params(DIR_CAPTURE)).code, outcome::OK);
+    assert_eq!(trail(a.tid).last(), Some(&(ADMIT, snd::MIC_ADMITTED as u64)));
+}
+
+/// A stream that opened is `Admit` then `End`, whoever closes it: `close`, or
+/// its holder's exit.
+///
+/// **Canary.** Drop the `MIC_ENDED` record in `close_locked`: both trails stop
+/// at the admit.
+#[test]
+fn capture_is_admitted_then_ended() {
+    let _g = serial();
+    let a = client();
+    assert_eq!(a.open(params(DIR_CAPTURE)).code, outcome::OK);
+    assert_eq!(trail(a.tid), vec![(ADMIT, snd::MIC_ADMITTED as u64)]);
+    assert_eq!(a.sv().close().code, outcome::OK);
+    let end = *capture_records().last().unwrap();
+    assert_eq!((end.subject, end.verdict, end.n), (a.tid, ADMIT, [0, 48_000, snd::MIC_ENDED as u64]));
+    assert_eq!(trail(a.tid), vec![(ADMIT, snd::MIC_ADMITTED as u64), (ADMIT, snd::MIC_ENDED as u64)]);
+    drop(a);
+    let b = client();
+    let tid = b.tid;
+    assert_eq!(b.open(params(DIR_CAPTURE)).code, outcome::OK);
+    drop(b);
+    assert_eq!(trail(tid), vec![(ADMIT, snd::MIC_ADMITTED as u64), (ADMIT, snd::MIC_ENDED as u64)], "the exit ends it");
+}
+
+/// A build that registered no indicator place has no indicator: the production
+/// `indicator_available` is false, a capture is `REFUSED` with `MIC_NO_INDICATOR`
+/// and the device is not asked. Registering the place admits it.
+///
+/// **Canary.** `mic-indicator-unchecked-canary` (`indicator_available` is
+/// always true): the first assert is red.
+#[test]
+fn no_sink_means_no_indicator() {
+    let _g = serial();
+    let a = client();
+    crate::effect::withhold_indicator();
+    assert!(!crate::effect::indicator_available());
+    assert_eq!(a.open(params(DIR_CAPTURE)).code, outcome::REFUSED);
+    assert_eq!(trail(a.tid), vec![(REFUSE, snd::MIC_NO_INDICATOR as u64)]);
+    assert!(!calls().iter().any(|c| c.starts_with("open")), "the device was never asked");
+    crate::effect::install_test_indicator();
+    assert!(crate::effect::indicator_available());
+    host::grant_mic_to_all();
+    assert_eq!(a.open(params(DIR_CAPTURE)).code, outcome::OK);
+}
+
+static SHOWN: AtomicU32 = AtomicU32::new(0);
+
+fn count_line(_: core::fmt::Arguments<'_>) {
+    SHOWN.fetch_add(1, SeqCst);
+}
+
+/// The lines a live microphone shows go to the registered place: one when the
+/// stream opens, one when it ends.
+///
+/// **Canary.** `mic-indicator-unshown-canary` (`effect::indicate` prints
+/// nowhere): the count stays 0.
+#[test]
+fn the_sink_gets_both_lines() {
+    let _g = serial();
+    let a = client();
+    SHOWN.store(0, SeqCst);
+    crate::effect::set_indicator(count_line);
+    assert_eq!(a.open(params(DIR_CAPTURE)).code, outcome::OK);
+    assert_eq!(SHOWN.load(SeqCst), 1, "LIVE is shown at open");
+    assert_eq!(a.sv().close().code, outcome::OK);
+    assert_eq!(SHOWN.load(SeqCst), 2, "off is shown at close");
+    crate::effect::install_test_indicator();
+}
+
 /// The effect rule, default-deny: the class has `mic` only through a row of kind
 /// `mic` that does not contain it. A contained row, another kind's row, no row
 /// for the class and no rows at all withhold it.

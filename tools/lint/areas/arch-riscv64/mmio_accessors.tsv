@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# tools/lint/mmio_accessors.py: the raw volatile accesses of the tree, per file:
+# <count><TAB><file><TAB><what they touch>. Edited by hand: memory, or a device
+# register the ISA crate or the EL2 monitor reaches itself; a driver's register
+# goes through azos_drvkit::Mmio instead.
+1	arch/riscv/src/cache.rs	the SiFive composable cache's flush register, the ISA crate's own
+2	arch/riscv/src/irq/aplic.rs	APLIC registers: the ISA crate's own interrupt controller
+2	arch/riscv/src/irq/plic.rs	PLIC registers: the ISA crate's own interrupt controller
+2	arch/riscv/src/spin.rs	a ticket lock's words, in RAM

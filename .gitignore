@@ -44,9 +44,6 @@ formal/tla/*_TTrace_*.bin
 formal/tla/states/
 tools/tla2tools.jar
 rfcs/
-# Project documents are kept locally, not published (only README.md is).
-docs/
-
 # Generated at every Kconfig parse from the directories under userspace/
 # (tools/build/gen_userspace_kconfig.py, run by config/Kconfig): not committed.
 config/Kconfig.userspace

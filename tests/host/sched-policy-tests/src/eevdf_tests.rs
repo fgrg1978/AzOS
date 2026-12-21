@@ -671,3 +671,125 @@ fn a_sleeper_keeps_its_credit_up_to_the_limit() {
     let _ = a;
 }
 
+
+// ───────────────────────── a runner and the peer beside it ─────────────────
+
+/// When `b` first runs: `a` runs from 0, `b` (stale `v0`, stored `lag`) is
+/// placed beside it at 0, and the ticks land at `phase` + k * `tick`.
+fn first_switch(slice: u64, placement_tick: u64, tick: u64, v0: i64, lag: Option<i64>, phase: u64) -> u64 {
+    let mut s = Sim::new(placement_tick);
+    let a = s.add(NICE_0_WEIGHT, slice);
+    s.decide();
+    assert_eq!(s.cur, Some(a));
+    let mut e = Ent::new(NICE_0_WEIGHT, slice);
+    e.vruntime = v0;
+    s.t.push(T { e, st: St::Asleep, lag, ran: 0 });
+    let b = s.t.len() - 1;
+    s.wake(b);
+    let mut at = phase;
+    s.run(phase);
+    while s.cur != Some(b) {
+        assert!(at < 1_000 * tick, "b never ran");
+        s.run(tick);
+        at += tick;
+    }
+    at
+}
+
+#[test]
+fn short_run_misses_peer_turn() {
+    // Two fresh tasks created together, as the boot's phase3 pair: a run of a
+    // fixed length under one tick ends before the peer's first turn whenever
+    // it starts right after a tick.
+    let (slice, tick) = (3000, 10_000);
+    let switch = first_switch(slice, tick, tick, 0, Some(0), tick);
+    assert_eq!(switch, tick);
+    assert!(9 * tick / 10 < switch, "a 0.9-tick run saw no switch");
+}
+
+#[test]
+fn peer_runs_within_wait_bound() {
+    for (slice, placement_tick, tick, tight) in [
+        (3000u64, 10_000u64, 10_000u64, true),
+        (3000, 1000, 1000, true),
+        (100, 1000, 10_000, true),
+        (100, 10_000, 10_000, false),
+        (100_000, 1000, 1000, false),
+        (100_000, 100_000, 100_000, false),
+    ] {
+        let bound = peer_wait_bound(slice, placement_tick, tick);
+        let lim = lag_limit(&Ent::new(NICE_0_WEIGHT, slice), placement_tick);
+        let mut placements = vec![(0, None), (9 * lim, None), (-9 * lim, None)];
+        for l in [-lim, -lim / 2, 0, lim / 2, lim] {
+            placements.push((0, Some(l)));
+        }
+        let mut phases: Vec<u64> = vec![1, tick / 3, tick / 2, tick - 1, tick];
+        for d in [lim as u64, 2 * lim as u64] {
+            phases.push(match d % tick { 0 => tick, p => p });
+        }
+        let mut worst = 0;
+        for &(v0, lag) in &placements {
+            for &phase in &phases {
+                let at = first_switch(slice, placement_tick, tick, v0, lag, phase);
+                assert!(at <= bound, "slice {slice} tick {tick} v0 {v0} lag {lag:?} phase {phase}: {at} > {bound}");
+                worst = worst.max(at);
+            }
+        }
+        if tight {
+            assert_eq!(worst, bound, "slice {slice} tick {tick}: the bound is reached");
+        }
+    }
+}
+
+// ───────────────────────── the smoke's stopping loop ───────────────────────
+
+/// The peer first advances at the `at`-th poll; `now` moves one unit per call.
+fn pace(target: u64, give_up: u64, at: u64) -> (bool, u64) {
+    let (mut iters, mut peer_polls, mut clock) = (0u64, 0u64, 0u64);
+    let saw = pace_until_peer(
+        target,
+        give_up,
+        || {
+            iters += 1;
+            Some(iters)
+        },
+        || {
+            peer_polls += 1;
+            peer_polls >= at
+        },
+        || {
+            clock += 1;
+            clock
+        },
+    );
+    (saw, iters)
+}
+
+#[test]
+fn loop_outlasts_target_until_peer() {
+    let (saw, iters) = pace(60, 100_000, 150);
+    assert!(saw, "a peer first seen after the target is still seen");
+    assert_eq!(iters, 150);
+}
+
+#[test]
+fn stalled_peer_fails_after_giveup() {
+    let (saw, iters) = pace(60, 500, u64::MAX);
+    assert!(!saw, "no peer progress must not read as interleaving");
+    assert!(iters >= 500, "stopped before the give-up");
+}
+
+#[test]
+fn loop_stops_if_peer_seen() {
+    let (saw, iters) = pace(60, 100_000, 1);
+    assert!(saw);
+    assert_eq!(iters, 60);
+}
+
+#[test]
+fn aborted_iteration_ends_loop() {
+    let mut n = 0;
+    let saw = pace_until_peer(60, 10, || { n += 1; (n < 3).then_some(n) }, || false, || 0);
+    assert!(!saw);
+    assert_eq!(n, 3);
+}

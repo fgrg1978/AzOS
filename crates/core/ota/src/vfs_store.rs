@@ -1,20 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Update files on a mounted volume: the stager's [`Store`], the switch's,
-//! and the BOOTMETA writer.
-//!
-//! Names go through the VFS, so the Domain delete gate, a read-only mount,
-//! and the root overlay still apply. A write is durable only after `sync` on
-//! the [`FileSystem`] the caller passes in.
-//!
-//! Depends only on `azos_fs::vfs`, `update`, and `pure`. The host suite runs
-//! it over a tmpfs mount.
+//! VFS paths, so the Domain delete gate, a read-only mount, and the root overlay still apply.
+//! A write is durable only after `sync` on the caller's [`FileSystem`].
 
 use azos_fs::vfs::{self, DirEnt, FileSystem, FsErr, ScratchFds};
 
 use crate::update::{self, Apply, IoErr, NAME_BUF};
 
-/// The update's [`update::Store`] over the VFS, its writes synced on `fs`.
+/// [`update::Store`] over the VFS. Writes are synced on `fs`.
 pub struct VfsStore<'a> {
     fs: &'a dyn FileSystem,
     fds: ScratchFds,
@@ -33,8 +26,7 @@ impl<'a> VfsStore<'a> {
 }
 
 impl update::Store for VfsStore<'_> {
-    /// The effect gate's `ota` row for the calling Domain (a kernel task with
-    /// no row, like the recovery console's, is not held).
+    /// Effect-gate `ota` row. A task with no row is not held.
     fn may_apply(&mut self, step: Apply, slot: u8) -> bool {
         use azos_common::envelope::{asked, Ask, OtaOp};
         let op = match step {
@@ -72,8 +64,7 @@ impl update::Store for VfsStore<'_> {
         let was_writing = self.writing & (1 << h) != 0;
         self.writing &= !(1 << h);
         let closed = vfs::vfs_close(&mut self.fds, h as i32);
-        // A write-back volume holds the file at the close: the sync puts it on
-        // the medium before the record that depends on it.
+        // Sync after close, so a write-back volume hits the medium before the record that depends on it.
         let synced = !was_writing || self.fs.sync().is_ok();
         if closed == 0 && synced { Ok(()) } else { Err(IoErr::Io) }
     }
@@ -97,8 +88,7 @@ impl update::Store for VfsStore<'_> {
         let mut cookie = 0u64;
         let mut seen = 0usize;
         let mut ent = DirEnt::new();
-        // The cookie is the backend's; walk it, skipping the dot entries a
-        // backend may list, until the `index`-th real one.
+        // The cookie belongs to the backend. Skip dot entries it may list.
         loop {
             cookie = vfs::vfs_readdir(dir, cookie, &mut ent).ok()??;
             let n = ent.name();
@@ -115,12 +105,8 @@ impl update::Store for VfsStore<'_> {
     }
 }
 
-/// Replace `path` with `bytes` and sync `fs`, the volume that holds it.
-///
-/// The error is the step that failed, for the console. A proxy backend writes
-/// the directory entry and the data at close, so a refused create shows up
-/// there. Callers still decide by reading the record back. A close that
-/// returned success is not proof the record parses.
+/// Replace `path` and sync. The `&str` is the step that failed.
+/// A proxy backend commits at close, and success is not proof the record parses.
 pub fn replace_file(fs: &dyn FileSystem, path: &[u8], bytes: &[u8]) -> Result<(), &'static str> {
     let mut fds = ScratchFds::new();
     let fd = vfs::vfs_open(&mut fds, path, vfs::O_WRONLY | vfs::O_CREAT | vfs::O_TRUNC);
@@ -129,9 +115,7 @@ pub fn replace_file(fs: &dyn FileSystem, path: &[u8], bytes: &[u8]) -> Result<()
     }
     let written = vfs::vfs_write(&mut fds, fd, bytes.as_ptr(), bytes.len());
     let closed = vfs::vfs_close(&mut fds, fd);
-    // A torn write here is what the dual BOOTMETA records survive, but each
-    // record is made as durable as the volume can, and one the volume did
-    // not sync is reported like one it did not take.
+    // Report a sync failure even if the new record is already readable.
     let synced = fs.sync().is_ok();
     crate::pure::ota_replace_verdict_pure(written as isize, bytes.len(), closed, synced)
 }

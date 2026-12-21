@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The HMAC-SHA256 stand-in of `estop_ingress.rs`'s Kani proofs: a free tag
-//! for every call, and what the last call saw, so a proof can tie the step's
-//! verdict to the frame's own bytes. It lives here, not in azos_actuation,
-//! which forbids unsafe code: the record is a set of statics.
+//! HMAC-SHA256 stand-in for `estop_ingress.rs`'s Kani proofs: a free tag for every call, and what the last call saw, so a proof can tie the step's verdict to the frame's own bytes.
+//! It lives here, not in `azos_actuation`, which forbids unsafe code: the record is a set of statics.
 
 use crate::estop_ingress::{DEVICE_ID_BYTES, KEY_BYTES, RELEASE_LEN, TAG_CONTEXT};
 

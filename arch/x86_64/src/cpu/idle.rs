@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! C-state ladder for `Cpu::cpu_idle`. Depth 0 is `hlt`.
-//! A latency is never guessed: a short one lets the governor miss a real-time deadline (I3). AMD and Hygon get one `MWAITX` C1. Deeper states are ACPI I/O, not a hint.
+//! A latency is never guessed. Too short a number lets the governor miss a real-time deadline (I3). AMD and Hygon get one `MWAITX` C1. Deeper states come from ACPI I/O, not from a hint.
 
 use super::features::{decode_ident, CpuIdent, CpuidLeaves, Vendor};
 
-/// The energy model holds four per domain, one of which is `hlt`.
+/// The energy model keeps four states per domain. One of them is `hlt`.
 pub const MAX_STATES: usize = 3;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CState {
 
     pub name: &'static str,
-    /// EAX: bits 7:4 the C-state (0 is C1), bits 3:0 the sub-state.
+    /// MWAIT EAX. Bits 7:4 are the C-state (0 means C1). Bits 3:0 are the sub-state.
     pub hint: u8,
     /// Microseconds from a wake event back to running.
     pub exit_latency_us: u32,
@@ -24,7 +24,7 @@ impl CState {
         Self { name, hint, exit_latency_us: exit, target_residency_us: residency }
     }
 
-    /// Bits 7:4 non-zero may stop the local APIC timer and the TSC. C1 never does.
+    /// A non-zero C-state in bits 7:4 may stop the local APIC timer and the TSC. C1 never does.
     pub const fn may_stop_timer(&self) -> bool {
         self.hint >> 4 != 0
     }
@@ -63,7 +63,7 @@ impl Ladder {
         self.wait
     }
 
-    /// `(name, exit latency us, residency us)`. Depth 0 is `hlt`, which I3 does not bound. Past the ladder is the deepest state.
+    /// Name, exit latency in microseconds, residency in microseconds. Depth 0 is `hlt`, which I3 does not bound. Past the ladder, the deepest state.
     pub fn model_state(&self, depth: u8) -> (&'static str, u32, u32) {
         match self.pick(depth) {
             None => ("hlt", 0, 0),
@@ -71,7 +71,7 @@ impl Ladder {
         }
     }
 
-    /// `None` is `hlt`. A depth past the ladder is the deepest state, never deeper than asked.
+    /// `None` means `hlt`. A depth past the ladder clamps to the deepest state, never deeper than asked.
     pub fn pick(&self, depth: u8) -> Option<&CState> {
         let n = self.n as usize;
         if depth == 0 || n == 0 {
@@ -80,35 +80,35 @@ impl Ladder {
         Some(&self.states[(depth as usize).min(n) - 1])
     }
 
-    /// The model's claim is shorter than the real exit latency, so I3 would miss. `hlt` is not checked.
+    /// True when the real exit is slower than the model claimed, so I3 would miss. `hlt` is not checked.
     pub fn understates(&self, depth: u8, model_exit_us: u32) -> bool {
         self.pick(depth).is_some_and(|s| s.exit_latency_us > model_exit_us)
     }
 
-    /// `claims[i]` is the exit latency claimed for depth `i + 1`. Stops before the first understated depth.
+    /// `claims[i]` is the exit latency claimed for depth `i + 1`. Stops at the first depth that understates it.
     pub fn depth_within_claims(&self, claims: &[u32]) -> u8 {
         let ok = claims.iter().enumerate().take_while(|(i, c)| !self.understates(*i as u8 + 1, **c)).count();
         ok.min(u8::MAX as usize) as u8
     }
 }
 
-// Exit latency and target residency in microseconds. Shallow C1 is `hlt`. Each family lists C1E, C6 and its deepest package state.
+// Exit latency and target residency, in microseconds. Shallow C1 is `hlt` and is not listed. Each family has C1E, C6, and its deepest package state.
 
 const HSW: &[CState] =
     &[CState::new("C1E", 0x01, 10, 20), CState::new("C6", 0x20, 133, 400), CState::new("C10", 0x60, 2600, 7700)];
 const SKL: &[CState] =
     &[CState::new("C1E", 0x01, 10, 20), CState::new("C6", 0x20, 85, 200), CState::new("C10", 0x60, 890, 5000)];
-/// C6 costs twice Skylake's.
+/// C6 exit costs about twice what Skylake's does.
 const ICL: &[CState] = &[CState::new("C1E", 0x01, 4, 4), CState::new("C6", 0x20, 170, 600)];
 const SKX: &[CState] = &[CState::new("C1E", 0x01, 10, 20), CState::new("C6", 0x20, 133, 600)];
 const ICX: &[CState] = &[CState::new("C1E", 0x01, 4, 4), CState::new("C6", 0x20, 170, 600)];
 const SPR: &[CState] = &[CState::new("C1E", 0x01, 2, 4), CState::new("C6", 0x20, 290, 800)];
 const ADL: &[CState] =
     &[CState::new("C1E", 0x01, 2, 4), CState::new("C6", 0x20, 220, 600), CState::new("C10", 0x60, 680, 2000)];
-/// `MWAITX` hint 0 is C1. A store to the monitored line can wake it.
+/// `MWAITX` hint 0 is C1. A store to the monitored line can wake the CPU.
 const AMD: &[CState] = &[CState::new("C1", 0x00, 1, 2)];
 
-/// `None` for a model with no table. A latency is never guessed.
+/// No table for this model. A latency is never filled in by guess.
 fn intel_table(model: u16) -> Option<&'static [CState]> {
     Some(match model {
 
@@ -142,11 +142,11 @@ pub fn table_for(id: &CpuIdent) -> Option<&'static [CState]> {
 pub struct IdleCpuid {
 
     pub base: CpuidLeaves,
-    /// CPUID.5:ECX. Bit 0: extensions enumerated. Bit 1: an interrupt breaks `MWAIT` with `IF` clear.
+    /// CPUID.5:ECX. Bit 0: extensions are enumerated. Bit 1: an interrupt breaks `MWAIT` even with `IF` clear.
     pub l5_ecx: u32,
-    /// CPUID.5:EDX. Sub-state count per C-state, a nibble each.
+    /// CPUID.5:EDX. Sub-state count for each C-state, one nibble apiece.
     pub l5_edx: u32,
-    /// CPUID.6:EAX. Bit 2 is ARAT, the local APIC timer that never stops.
+    /// CPUID.6:EAX. Bit 2 is ARAT, a local APIC timer that does not stop in C-states.
     pub l6_eax: u32,
 }
 
@@ -157,7 +157,7 @@ const L5_ECX_EXTENSIONS: u32 = 1 << 0;
 const L5_ECX_IRQ_BREAK: u32 = 1 << 1;
 const L6_EAX_ARAT: u32 = 1 << 2;
 
-/// Nibble `c + 1` of EDX for bits 7:4 `c`. Nibble 0 is C0.
+/// Sub-state count for hint bits 7:4 == `n` sits in EDX nibble `n + 1`. Nibble 0 is C0.
 const fn substates(l5_edx: u32, hint: u8) -> u32 {
     let nibble = (hint >> 4) as u32 + 1;
     if nibble >= 8 {
@@ -181,11 +181,11 @@ pub fn build(c: &IdleCpuid) -> Ladder {
     if !usable {
         return Ladder::EMPTY;
     }
-    // A state past C1/C1E is only safe where neither the APIC timer nor the TSC stops in it.
+    // Past C1 or C1E only where the APIC timer and the TSC both keep running.
     let timer_safe = c.l6_eax & L6_EAX_ARAT != 0 && c.base.e7_edx & E7_EDX_INVARIANT_TSC != 0;
     let mut l = Ladder { n: 0, wait, states: [NO_STATE; MAX_STATES] };
     for s in table {
-        // AMD's leaf 5 is not read: its one state is C1.
+        // Leaf 5 is an Intel enumeration. AMD's only state is C1, so that leaf is not read.
         let listed = wait == Wait::Mwaitx || substates(c.l5_edx, s.hint) != 0;
         if listed && (timer_safe || !s.may_stop_timer()) && (l.n as usize) < MAX_STATES {
             l.states[l.n as usize] = *s;
@@ -195,9 +195,9 @@ pub fn build(c: &IdleCpuid) -> Ladder {
     l
 }
 
-/// Zero on a host build, so a test process does not report its own CPU.
+/// A hosted build reads zeros, so a test does not describe the CPU it happens to run on.
 pub fn read() -> IdleCpuid {
-    #[allow(unused_mut)]
+    #[allow(unused_mut, reason = "only the bare-metal cpuid reads write it")]
     let mut r = IdleCpuid { base: super::features::read_cpuid(), ..IdleCpuid::default() };
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     {
@@ -229,20 +229,20 @@ unsafe impl Sync for Installed {}
 
 static INSTALLED: Installed = Installed { state: AtomicU8::new(0), ladder: UnsafeCell::new(Ladder::EMPTY) };
 
-/// Deepest depth `cpu_idle` may enter. The boot lowers it so I3 never gets a state slower than the claim.
+/// Deepest depth `cpu_idle` may enter. Boot lowers it when a state would be slower than I3's claim.
 static DEPTH_CAP: AtomicU8 = AtomicU8::new(u8::MAX);
 
-/// At most `depth` (0: `hlt` only). Never raises it.
+/// Cap at `depth`. Zero leaves only `hlt`. A later call cannot raise the cap.
 pub fn cap_depth(depth: u8) {
     DEPTH_CAP.fetch_min(depth, Ordering::Relaxed);
 }
 
-/// [`u8::MAX`] until the boot lowers it.
+/// [`u8::MAX`] until boot lowers it.
 pub fn depth_cap() -> u8 {
     DEPTH_CAP.load(Ordering::Relaxed)
 }
 
-/// One ladder for the package. Probed on first use.
+/// One ladder for the package, filled the first time it is needed.
 pub fn ladder() -> &'static Ladder {
     loop {
         match INSTALLED.state.load(Ordering::Acquire) {
@@ -260,8 +260,8 @@ pub fn ladder() -> &'static Ladder {
     }
 }
 
-/// `line` is private to this CPU, so only an interrupt ends the wait.
-/// `sti; mwait` runs the `mwait` before an interrupt is taken. ECX[0] returns at once if one is already pending.
+/// `line` belongs to this CPU alone, so the wait ends only on an interrupt.
+/// `sti; mwait` retires `mwait` before an interrupt is delivered. ECX[0] returns at once if one is already pending.
 #[cfg(target_arch = "x86_64")]
 pub fn enter(wait: Wait, hint: u8, line: *const u8) {
     let hint = hint as u32;

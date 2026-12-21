@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The xHCI host controller driver (xHCI 1.2 specification).
+//! Host controller driver for xHCI 1.2.
 
 pub mod context;
 pub mod controller;

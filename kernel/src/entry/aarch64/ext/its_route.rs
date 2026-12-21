@@ -22,10 +22,10 @@ impl azos_drv_virtio::virtio::pci::msix_selftest::MsiRoute for ItsRoute {
             (0..n as u32).all(|ev| its
                 .map_vector(slot, ev, azos_arch::irq::gic::LPI_INTID_BASE + off + ev)
                 .is_ok())
-        })
+        }).unwrap_or(false)
     }
     fn target(&self, vec: u16) -> (u64, u32) {
-        crate::boot_hooks::with_its(|its| its.msi_target(vec as u32))
+        azos_arch::irq::its::msi_target(azos_arch::irq::its::ITS_BASE, vec as u32)
     }
     fn delivered(&self, vec: u16) -> u64 {
         crate::entry::aarch64::LPI_VECTOR_COUNT

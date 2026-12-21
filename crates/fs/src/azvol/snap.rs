@@ -1,43 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Snapshots: retained generations of the volume.
+//! Retained generations of a volume.
 //!
-//! A commit already leaves the previous tree intact until the new
-//! superblock is durable; a snapshot is that old tree kept past the commit
-//! that would have let it go. The snapshot table (a file, record in the
-//! superblock) holds one 512-byte record per retained generation `s`: the
-//! inode table's record as of `s`, the slot count, the time and a label.
-//! Nothing else is copied: the tree of `s` is the tree the volume had at `s`.
+//! A commit leaves the previous tree intact until the new superblock is durable.
+//! A snapshot keeps that tree past the commit that would have freed it.
+//! The snapshot table is a file, its record in the superblock, with one 512-byte record per generation `s`.
+//! Each entry holds the inode table's inode record as of `s`, the slot count, the time and a label.
+//! The tree of `s` is the tree the volume had at `s`.
 //!
-//! **Which blocks a snapshot keeps.** Every extent and tree node carries
-//! the generation `born` that wrote it, and it stays in the live tree from
-//! `born` until a commit `died` drops it. The tree of a retained generation
-//! `s` names the block exactly when `born <= s < died`. So the number of
-//! snapshot references to a block is the number of retained generations in
-//! `[born, died)`, a pure function of the table: nothing is counted per
-//! block on the disk. When the live tree drops a committed run, the engine
-//! asks [`held`]; if some snapshot still names the run it goes to the **dead
-//! list** (a file of `{run, born, died}`, record in the superblock) instead
-//! of the free list. Deleting snapshot `s` removes its record and frees
-//! every dead run that no remaining snapshot names, by the same commit
-//! protocol as any other free (after the superblock without `s` is
-//! durable).
+//! **Which blocks a snapshot keeps.** Each extent and node stores `born`, the generation that wrote it.
+//! It stays in the live tree until commit `died` drops it. Generation `s` names the block when `born <= s < died`.
+//! How many snapshots name it is the retained generations in `[born, died)`, a function of the table alone.
+//! When the live tree drops a committed run, [`held`] decides whether any snapshot still names it.
+//! If one does, the run joins the dead list (a file of `{run, born, died}`) instead of the free list.
+//! Deleting `s` drops its record and frees every dead run no remaining snapshot names,
+//! after the superblock without `s` is durable.
 //!
-//! Both files are written inside the commit that changes them, so a power
-//! cut shows the old superblock (old table, old dead list) or the new one.
-//! They are not themselves versioned: no snapshot holds them, and their old
-//! blocks are freed like any other. A volume with neither file is
-//! byte-identical to one that never heard of snapshots (the records are
-//! zeros and the incompat bit is clear).
+//! Both files are written in the commit that changes them, so a power cut leaves the old superblock or the new one.
+//! They are not themselves versioned: no snapshot holds them, and their old blocks are freed like any other.
+//! With neither file the volume matches one that has no snapshots: the records are zeros and the incompat bit is clear.
 //!
-//! **Reading a snapshot.** [`SnapView`] is the snapshot's inode table and
-//! inode cache, swapped into the volume for the duration of one read
-//! operation; it offers the read half of the volume API and nothing that
-//! writes. A view of a deleted snapshot fails with `NoSnapshot`.
+//! **Reading.** [`SnapView`] is the snapshot's inode table and cache, swapped in for one read. It has no write path.
+//! Opening a deleted snapshot or reading it through an existing view returns [`Error::NoSnapshot`].
 //!
-//! Limits of this revision: the table and the dead list are held whole in
-//! memory, and rewriting a record rewrites its file from the first changed
-//! entry on; `check` and the bitmap rebuild walk every retained tree.
+//! The table and the dead list are held whole in memory.
+//! Rewriting a record rewrites its file from the first changed entry.
+//! `check` and the bitmap rebuild walk every retained tree.
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -132,8 +120,7 @@ impl DeadEnt {
         DeadEnt { disk_blk: rd64(b, 0), nblocks: rd32(b, 8), born: rd64(b, 16), died: rd64(b, 24) }
     }
 
-    /// `next` is the run right after this one on disk, dropped by the same
-    /// commit, written by the same one.
+    /// `next` is the next on-disk run, dropped by the same commit and written by the same one.
     pub fn continues_with(&self, next: &DeadEnt) -> bool {
         self.born == next.born
             && self.died == next.died
@@ -142,8 +129,7 @@ impl DeadEnt {
     }
 }
 
-/// Number of retained generations `s` with `born <= s < died`: how many
-/// snapshots name a run the live tree held over `[born, died)`.
+/// How many retained generations `s` satisfy `born <= s < died` for a run the live tree held over that span.
 pub fn refs(snaps: &[SnapRec], born: u64, died: u64) -> usize {
     let lo = snaps.partition_point(|r| r.gen < born);
     let hi = snaps.partition_point(|r| r.gen < died);
@@ -169,10 +155,9 @@ fn read_file<D: BlockDev>(core: &mut Core<D>, f: &Inode) -> Result<Vec<u8>, Erro
     Ok(buf)
 }
 
-/// Load the snapshot table and the dead list named by the superblock into
-/// the engine and return their files. Validates the table (ascending
-/// generations, none newer than the volume) and the list (inside the data
-/// area, a lifetime that some retained generation falls into).
+/// Load the snapshot table and the dead list, and return their files.
+/// Generations ascend and none is newer than the volume.
+/// Each dead run lies in the data area, with some retained generation inside `[born, died)`.
 pub(super) fn load_aux<D: BlockDev>(core: &mut Core<D>, sb: &Superblock) -> Result<(Inode, Inode), Error> {
     let mut tab = Inode::from_disk(SNAP_OWNER, &sb.snaptab);
     let mut dead = Inode::from_disk(DEAD_OWNER, &sb.deadlist);
@@ -227,9 +212,8 @@ pub(super) fn load_aux<D: BlockDev>(core: &mut Core<D>, sb: &Superblock) -> Resu
     Ok((tab, dead))
 }
 
-/// Rewrite `f` from byte `from` on with `bytes` and set its size to `total`
-/// (shrinking releases what is past it). The file is not versioned, so this
-/// adds nothing to the dead list.
+/// Rewrite `f` from byte `from` and set its size to `total`. Shrinking frees the tail.
+/// The file is not versioned, so the freed blocks do not join the dead list.
 fn rewrite_tail<D: BlockDev>(core: &mut Core<D>, f: &mut Inode, from: u64, bytes: &[u8], total: u64) -> Result<(), Error> {
     core.write_range(f, from, bytes)?;
     core.set_size(f, total)?;
@@ -241,8 +225,8 @@ fn rewrite_tail<D: BlockDev>(core: &mut Core<D>, f: &mut Inode, from: u64, bytes
 }
 
 impl<D: BlockDev> Volume<D> {
-    /// Write the snapshot table and the dead list if they changed. Called by
-    /// the commit after every tree that can add to the dead list is stored.
+    /// Write the snapshot table and the dead list when they changed,
+    /// after every tree that can add to the dead list is stored.
     pub(super) fn store_aux(&mut self) -> Result<(), Error> {
         let Volume { core, snaptab, deadf, .. } = self;
         if core.snaps_from != usize::MAX {
@@ -289,10 +273,8 @@ impl<D: BlockDev> Volume<D> {
             .collect()
     }
 
-    /// Retain the current state. The open transaction is committed first (the
-    /// snapshot is of what has been written, durable), then the record is
-    /// added by a second commit. Returns the snapshot's id, the generation
-    /// it retains. Refused while a change group is open.
+    /// Retain the current state. Commit the open transaction first, so the snapshot is durable data.
+    /// Then commit the new record. Returns the generation it retains. Refused while a change group is open.
     pub fn snapshot_create(&mut self, label: &[u8]) -> Result<u64, Error> {
         self.begin()?;
         if self.in_group() {
@@ -319,18 +301,14 @@ impl<D: BlockDev> Volume<D> {
         Ok(id)
     }
 
-    /// Hand the volume the gate it asks before it drops a snapshot (the
-    /// mount installs `azos_fs::delete_admitted`). Without one every drop goes
-    /// ahead.
+    /// Install the gate asked before a snapshot drop. With none set, every drop proceeds.
     pub fn set_delete_gate(&mut self, gate: super::DeleteGate) {
         self.delete_gate = Some(gate);
     }
 
-    /// Drop a snapshot. Every dead run that no remaining snapshot names is
-    /// freed once the superblock without this snapshot is durable.
-    ///
-    /// The delete gate (`storage_delete`, op `SnapshotDrop`) is asked first,
-    /// before the open transaction is touched; `Error::Denied` changes nothing.
+    /// Drop a snapshot. Dead runs that no remaining snapshot names are freed once the superblock without it is durable.
+    /// The delete gate (`storage_delete`, op `SnapshotDrop`) is asked first, before the open transaction is touched.
+    /// `Error::Denied` leaves the volume untouched.
     pub fn snapshot_delete(&mut self, id: u64) -> Result<(), Error> {
         #[cfg(not(feature = "envelope-delete-canary"))]
         if let Some(gate) = self.delete_gate {
@@ -387,10 +365,8 @@ pub struct SnapInfo {
     pub inode_slots: u64,
 }
 
-/// A snapshot opened for reading. It holds the snapshot's inode table and
-/// the inodes read so far; each call lends them to the volume for that one
-/// operation, so the volume stays usable (and writable) between calls. The
-/// view's content never changes: the blocks it names are retained.
+/// Read-only view of a snapshot. Each call lends its inode table and cache to the volume.
+/// Pass the volume that opened the view to each call. The snapshot retains its blocks until deletion.
 pub struct SnapView {
     id: u64,
     itable: Inode,

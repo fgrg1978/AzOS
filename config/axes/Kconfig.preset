@@ -52,6 +52,7 @@ choice
     config PRESET_ROBOT
         bool "Embedded control: Robot (mobile robots, drones, robotic arms)"
         depends on CAP_SLOT_EXT
+        imply ENTROPY_UNSEEDED_FAIL_CLOSED
         help
           USE robot (the robot crates and tasks are linked), RT hard. The
           durable refusal receipt (DECISION_REFUSALS_DURABLE) is on in

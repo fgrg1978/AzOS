@@ -1,44 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Compositor` object: how a client puts a window on the screen.
-//!
-//! `COMPSRV.ELF` (`userspace/services/compositor`) serves it on [`ENDPOINT`].
-//! It is the sole holder of the kernel's `Display` interface; a client never
-//! touches the screen. A window is **a memory object the client made**:
+//! How a client puts a window on screen. `COMPSRV.ELF` serves this on [`ENDPOINT`] and alone holds kernel `Display`.
+//! A client never touches the screen.
 //!
 //! ```text
-//! page 0       control: the damage ring (WindowRing) the client posts to
+//! 0..CONTROL_BYTES control: the damage ring (WindowRing) the client posts to
 //! CONTROL_BYTES.. pixels, XRGB8888, `width` pixels per row, rows packed
 //! ```
 //!
-//! # Calls are authority, data goes through the ring
-//!
-//! * [`Compositor::attach`] lends the object (a `Lent`, a copy of the client's
-//!   capability: the client keeps drawing in its own mapping) with the
-//!   window's [`Shape`]. The reply is the window's id and **a call right bound to
-//!   that window** (`Lent<WindowRight>`): the compositor derived it from its own
-//!   endpoint with a badge only it names ([`window_badge`]), so a call through
-//!   it can only concern this window.
-//! * [`Compositor::detach`] takes the window down. It is accepted only through
-//!   that right: the plain call right every client holds (it attaches) cannot
-//!   take another client's window away, and a right revoked by a detach is dead.
-//! * Drawing posts no call. The client writes pixels into the object and
-//!   pushes the rectangle it changed into the [`WindowRing`]; the compositor
-//!   reads the ring on its frame timer, composes the damage and presents it. A
-//!   full ring means "everything changed" ([`WindowRing::overflowed`]).
-//!   Tearing is tolerated: a present may copy while the client is drawing.
-//! * [`Compositor::status`] is the server's counters.
-//!
-//! The frame a client sees is the compositor's: it does not learn when its
-//! damage was shown (no vsync is promised by the scanouts the kernel drives).
-//!
-//! # What this does not do
-//!
-//! A window is one memory object of at most [`MAX_PAGES`] pages (the object
-//! model's ceiling, `azos_devif::display`'s doc), control page included, so a
-//! window is a small thing (about 250x250 pixels); a client needing more takes
-//! several windows. Input is the input server's (`azos_devif::input`): a
-//! client asks it for the focus as before, and the compositor routes nothing.
+//! The client writes pixels into its buffer, then posts changed rectangles to the ring.
+//! The compositor drains the ring on its frame timer and reads the damaged pixels from the buffer.
+//! A present may tear, and the scanouts promise no vsync, so the client never learns when damage was shown.
+//! A window is at most [`MAX_PAGES`] pages, control included, so anything larger is several windows.
+//! Input stays with `azos_devif::input`. This object routes none.
 
 #![no_std]
 
@@ -56,28 +30,23 @@ pub use azos_devif::compositor::SAFETY_BADGE;
 
 /// Windows the compositor shows at once.
 pub const WINDOWS: usize = 8;
-/// Of [`WINDOWS`], the slots only a safety display's call right
-/// ([`SAFETY_BADGE`]) can take: a client with the plain right cannot fill the
-/// table and leave a safety display with no window.
+/// Of [`WINDOWS`], only [`SAFETY_BADGE`] can take these slots, so a plain client cannot crowd out a safety display.
 pub const WINDOWS_SAFETY_RESERVED: usize = 2;
 const _: () = assert!(WINDOWS_SAFETY_RESERVED < WINDOWS);
 /// Pages of a window's memory object at most (`MAX_MEMOBJ_PAGES`).
 pub const MAX_PAGES: u64 = 64;
-/// Bytes of the control area at the start of a window's object. The pixels
-/// begin right after it.
+/// Size of the control area at the start of the object. The pixels begin immediately after it.
 pub const CONTROL_BYTES: usize = 4096;
 /// Bytes per pixel: XRGB8888, little endian (blue in the first byte).
 pub const PIXEL_BYTES: usize = 4;
-/// Slots of the damage ring (a power of two); with its header it fits the
-/// control area.
+/// Damage-ring slots (a power of two) so that the ring and its header fit in the control area.
 pub const DAMAGE_SLOTS: u32 = 64;
 /// Longest side of a window in pixels (what a damage rectangle can name).
 pub const SIDE_MAX: u32 = 4096;
 
-/// The badge bit that marks a window's right, as a warrant's does for the input
-/// server: a badge a topology row can carry is small, so a call that arrives
-/// with this bit set came through a right the compositor derived itself. The
-/// low bits are the window id.
+/// High bit of a window right. A topology badge is too small to set that bit.
+/// A call with the bit set came through a right this compositor derived.
+/// The low bits are the window id, so a call on that right can name only that window.
 pub const WINDOW_BADGE: u32 = 1 << 31;
 
 /// The badge of the call right bound to window `id`.
@@ -85,8 +54,7 @@ pub const fn window_badge(id: u32) -> u32 {
     WINDOW_BADGE | (id & !WINDOW_BADGE)
 }
 
-/// The window a badge names; `None` for a badge that is no window's (a row's own,
-/// or the unbadged endpoint).
+/// The window a badge names, or `None` for a row's own badge or the unbadged endpoint.
 pub const fn window_of(badge: u32) -> Option<u32> {
     if badge & WINDOW_BADGE != 0 {
         Some(badge & !WINDOW_BADGE)
@@ -95,23 +63,18 @@ pub const fn window_of(badge: u32) -> Option<u32> {
     }
 }
 
-/// What a `Lent<WindowBuffer>` names: the client's memory object, read-write,
-/// mappable, [`CONTROL_BYTES`] of control and then the pixels. Lent (a copy of
-/// the client's capability, mode DUP), not moved: a holder whose capability
-/// moves away loses its mapping with it (`azos_ipc::memobj`), and the client
-/// goes on drawing in the object. The copy needs `READ`, `WRITE` and `MAP`: the
-/// compositor maps it writable, because it consumes the damage ring.
+/// A `Lent<WindowBuffer>` in mode DUP: a copy of the client's mappable object, not a move, so the client keeps drawing.
+/// The bytes after the control area are pixels. The copy needs `READ`, `WRITE`, and `MAP`.
+/// The compositor maps that copy writable so it can consume the ring.
 pub struct WindowBuffer;
 
-/// What a `Lent<WindowRight>` names: a call right on the compositor's endpoint
-/// bound to one window, lapsing when the window goes.
+/// A call right on the compositor's endpoint, bound to one window, which lapses when that window goes.
 pub struct WindowRight;
 
 /// Where a window sits and how big it is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Shape {
-    /// Top left on the screen, pixels (may be negative or past the screen: a
-    /// window half out).
+    /// Top left on the screen, in pixels. It may be negative or past the screen when the window is half out.
     pub x: i32,
     pub y: i32,
     /// Size in pixels, each `1..=`[`SIDE_MAX`].
@@ -125,16 +88,13 @@ impl Shape {
         self.width as u64 * self.height as u64 * PIXEL_BYTES as u64
     }
 
-    /// Pages a memory object needs for this window on a `page_bytes` granule
-    /// (control area included).
+    /// Pages the memory object needs on a `page_bytes` granule, with the control area included.
     pub const fn pages(&self, page_bytes: usize) -> u64 {
         (CONTROL_BYTES as u64 + self.pixel_bytes()).div_ceil(page_bytes as u64)
     }
 
-    /// Is it a window the compositor accepts when the object has `pages` pages
-    /// of `page_bytes`? `BAD_ARGUMENT` for an empty or too large side, or a
-    /// window that does not fit in [`MAX_PAGES`]; `BAD_ARGUMENT` also for an
-    /// object too small for it.
+    /// Whether the compositor accepts this shape when the object has `pages` pages of `page_bytes`.
+    /// `BAD_ARGUMENT` for an empty or too-large side, a window past [`MAX_PAGES`], or an object too small.
     pub fn check(&self, pages: u64, page_bytes: usize) -> Result<(), u32> {
         let ok = |side: u32| side != 0 && side <= SIDE_MAX;
         if !ok(self.width) || !ok(self.height) || page_bytes == 0 {
@@ -162,8 +122,7 @@ impl Wire for Shape {
     }
 }
 
-/// [`Compositor::attach`]'s answer: the window's id and the right to take it
-/// down, both or neither.
+/// [`Compositor::attach`]'s answer: the window id and the right to take it down, both or neither.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Attached {
     pub window: u32,
@@ -191,10 +150,9 @@ impl Wire for Attached {
 /// [`Compositor::status`]'s answer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Status {
-    /// Windows shown now.
+    /// How many windows are shown.
     pub windows: u32,
-    /// Secure Attention Key chords the compositor has seen (the trusted page's
-    /// count).
+    /// Secure Attention Key chords the compositor has seen, counted on the trusted page.
     pub chords: u32,
     /// Frames presented to the screen, and the damage rectangles they carried.
     pub presents: u64,
@@ -217,19 +175,15 @@ impl Wire for Status {
 
 #[azos_interface(id = 0x434D_5053, level = 1)]
 pub trait Compositor {
-    /// Show the window whose memory object is `buffer` (a copy of the client's
-    /// capability; the client keeps its own and its mapping) with `shape`. Answers the
-    /// window's id and the call right bound to it. `BAD_ARGUMENT` for a shape the
-    /// object cannot hold ([`Shape::check`]) or a handle that is no such object;
-    /// `BUSY` when [`WINDOWS`] are shown, the compositor has no memory object
-    /// left or no capability slot for the right; `NOT_READY` while the
-    /// compositor has no display (nothing is shown, so nothing is attached).
+    /// Show `buffer` (a copy; the client keeps its mapping) at `shape`, answering with the id and bound call right.
+    /// `BAD_ARGUMENT` if [`Shape::check`] fails or the compositor cannot map the buffer writable.
+    /// `NOT_READY` while the compositor has no display, so nothing is shown and nothing is attached.
+    /// `BUSY` if the caller has no available window slot, the scene is full, or the window right cannot be created.
     #[at_most_once]
     #[on_failure(restart)]
     fn attach(&mut self, buffer: Lent<WindowBuffer>, shape: Shape) -> Out<Attached>;
-    /// Take the window down: it leaves the screen, its right is revoked and the
-    /// object is let go. Only the right `attach` lent is accepted (`DENIED` for
-    /// the plain call right or a right of a window that is gone).
+    /// The window leaves, its right is revoked, and the object is released.
+    /// Only the right `attach` lent is accepted. `DENIED` for the plain call right, or for a window that is gone.
     #[at_most_once]
     #[on_failure(restart)]
     fn detach(&mut self) -> Out<()>;
@@ -239,12 +193,8 @@ pub trait Compositor {
     fn status(&self) -> Out<Status>;
 }
 
-// ── The damage ring ─────────────────────────────────────────────────────
-
-/// The damage ring of a window whose object is mapped at `base`: the client
-/// pushes the rectangles it changed (window pixels, one word each), the
-/// compositor pops them. A full ring loses the rectangle and sets the overflow
-/// word, which the compositor reads as "the whole window changed".
+/// The client is the sole producer and the compositor is the sole consumer.
+/// Each word describes one rectangle in window pixels. A full ring drops the rectangle and increments the overflow count.
 #[derive(Clone, Copy)]
 pub struct WindowRing {
     pub base: usize,
@@ -266,15 +216,13 @@ impl WindowRing {
         unsafe { &*((self.base + OVERFLOW_OFF) as *const core::sync::atomic::AtomicU32) }
     }
 
-    /// Client: make an empty ring (the object is zero when created, so this is
-    /// only needed to be explicit).
+    /// Initialise the client's ring before sharing the buffer. A new zero-filled object is already empty.
     pub fn init(&self) {
         self.ring().init();
         self.overflow_word().store(0, core::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Client: say `rect` of the window changed. `false` when the ring was full
-    /// (the overflow word says so; the compositor repaints the whole window).
+    /// Record that `rect` changed. False means the ring was full and the overflow word asks for a full repaint.
     pub fn post(&self, rect: Rect) -> bool {
         let word = rect_word(rect);
         match self.ring().try_push(word) {
@@ -288,7 +236,7 @@ impl WindowRing {
         }
     }
 
-    /// Compositor: the oldest rectangle posted, if any.
+    /// The oldest posted rectangle, if the ring has one.
     pub fn take(&self) -> Option<Rect> {
         match self.ring().try_pop() {
             (RingStep::Blocked, _) => None,
@@ -296,8 +244,7 @@ impl WindowRing {
         }
     }
 
-    /// Compositor: how many rectangles were lost for want of room, since the
-    /// window began; wraps. A change since the last look means repaint it all.
+    /// Rectangles lost for lack of room since the window began. The count wraps; a change means a full repaint.
     pub fn overflowed(&self) -> u32 {
         self.overflow_word().load(core::sync::atomic::Ordering::Acquire)
     }

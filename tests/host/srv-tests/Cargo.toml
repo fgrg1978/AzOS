@@ -40,5 +40,9 @@ call-abandon-answered-canary = []
 # `ep_queue.rs` `abandon_unanswered`: a call a server holds is left in place, so its late reply is delivered to the caller that left (`a_late_reply_is_dropped` goes red).
 call-abandon-keeps-served-canary = []
 ipc-hold-count-canary = []
+ipc-held-store-canary = []
+ipc-hold-recount-canary = []
+ipc-hold-owed-canary = []
+ipc-hold-gen-canary = []
 
 [workspace]

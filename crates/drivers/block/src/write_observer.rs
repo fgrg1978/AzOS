@@ -1,29 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Who is told that the boot medium was written.
-//!
-//! [`notify`] runs after the device answered a [`blkdev::write`](crate::blkdev::write),
-//! so a cache drop cannot refill stale bytes. A writer that bypasses that
-//! path calls [`notify`] itself. The observer may take the cache lock, so the
-//! cache owner must not call `blkdev::write` while holding it (it uses
-//! [`blkdev::write_quiet`](crate::blkdev::write_quiet)). This crate cannot
-//! name `azos_fs`, hence the function pointer.
-//!
-//! [`account`] runs once per write the device completed, under the request
-//! layer's hart lock, so the sink may only do atomics. [`before_read`] runs
-//! before a read, with no lock held, and may wait on the device.
+//! Notify after completion so invalidated cache lines cannot refill stale bytes. Bypass writers must notify explicitly.
+//! The observer may take the cache lock, so a cache owner holding it must use `blkdev::write_quiet`.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-/// Write observer as a `fn(u64, u32)` address; 0 = none.
+/// Write observer stored as a `fn(u64, u32)` address. Zero means none.
 static OBSERVER: AtomicUsize = AtomicUsize::new(0);
 
-/// Install `f` as the observer of every medium write.
 pub fn set(f: fn(u64, u32)) {
     OBSERVER.store(f as usize, Ordering::Release);
 }
 
-/// Remove the write observer, the read observer, its probe and the ledger sink.
 pub fn clear() {
     OBSERVER.store(0, Ordering::Release);
     ACCOUNT.store(0, Ordering::Release);
@@ -31,9 +19,7 @@ pub fn clear() {
     DIRTY_PROBE.store(0, Ordering::Release);
 }
 
-/// Sectors `[sector, sector + count)` were just written, possibly in part.
-/// Call after the device answered: dropping a cache line earlier refills it
-/// with the old bytes.
+/// Notify after the device answers, including partial writes, to prevent stale cache refills.
 #[inline]
 pub fn notify(sector: u64, count: u32) {
     let f = OBSERVER.load(Ordering::Acquire);
@@ -45,22 +31,21 @@ pub fn notify(sector: u64, count: u32) {
     }
 }
 
-/// Read observer as a `fn(u64, u32)` address; 0 = none.
+/// Read observer stored as a `fn(u64, u32)` address. Zero means none.
 static READ_OBSERVER: AtomicUsize = AtomicUsize::new(0);
 
-/// Dirty probe as a `fn(u64, u32) -> bool` address; 0 = none.
+/// Dirty probe stored as a `fn(u64, u32) -> bool` address. Zero means none.
 static DIRTY_PROBE: AtomicUsize = AtomicUsize::new(0);
 
-/// Install `f`, called before a medium read that is not the cache owner's,
-/// and `held`, which says whether that call would write back. `held` takes
-/// the cache's leaf lock only and never waits for the device.
+/// The read observer runs before non-owner reads. The dirty probe says whether it would write back.
+/// The probe may take only the cache leaf lock and may never wait on the device.
 pub fn set_read(f: fn(u64, u32), held: fn(u64, u32) -> bool) {
     READ_OBSERVER.store(f as usize, Ordering::Release);
     DIRTY_PROBE.store(held as usize, Ordering::Release);
 }
 
-/// Would [`before_read`] of `[sector, sector + count)` wait for the device?
-/// `false` with no observer. A caller that must not wait asks first.
+/// Call this first if the caller cannot wait for the device.
+/// Returns false when no read observer is installed.
 #[inline]
 pub fn read_would_wait(sector: u64, count: u32) -> bool {
     let f = DIRTY_PROBE.load(Ordering::Acquire);
@@ -72,9 +57,7 @@ pub fn read_would_wait(sector: u64, count: u32) -> bool {
     f(sector, count)
 }
 
-/// Sectors `[sector, sector + count)` are about to be read by someone other
-/// than the cache owner. Call before the read, with no lock held: the
-/// observer may wait on the device.
+/// Call before a non-owner read with no lock held; the observer may wait on the device.
 #[inline]
 pub fn before_read(sector: u64, count: u32) {
     let f = READ_OBSERVER.load(Ordering::Acquire);
@@ -85,18 +68,16 @@ pub fn before_read(sector: u64, count: u32) {
     }
 }
 
-/// Write-ledger sink as a `fn(u32, u64)` address; 0 = none.
+/// Write ledger sink stored as a `fn(u32, u64)` address. Zero means none.
 static ACCOUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// Install `f` as the sink of [`account`]: `f(owner, bytes)`. It runs under
-/// a request-layer spinlock, so it takes no lock and never waits.
+/// The request-layer hart lock is held when calling `f(owner, bytes)`, so the sink may only use atomics.
 pub fn set_account(f: fn(u32, u64)) {
     ACCOUNT.store(f as usize, Ordering::Release);
 }
 
-/// `bytes` of a completed write for Domain `owner` (`OWNER_KERNEL` for the
-/// kernel). Once per success: a failed write may have landed in part, and a
-/// flush or discard is not a write.
+/// Account `bytes` once per successful write for Domain `owner` (`OWNER_KERNEL` for the kernel).
+/// Failed writes may be partial; flush and discard are not writes.
 #[inline]
 pub fn account(owner: u32, bytes: u64) {
     let f = ACCOUNT.load(Ordering::Acquire);

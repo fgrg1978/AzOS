@@ -1,34 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The Linux personality's pure half.
-//!
-//! A task whose signed topology row says `abi = "linux"` traps with Linux
-//! syscall numbers in `a7`/`x8`. The kernel side
-//! (`crates/core/syscall/src/linux.rs`) translates each call onto the native
-//! handlers; this crate holds everything about that which needs no kernel
-//! state, so `tests/host/linux-abi-tests` can check it on the host:
-//!
-//! - [`nr`]: the Linux numbers. riscv64 and aarch64 both use the asm-generic
-//!   table, so one table serves both ISAs. Numbers and layouts are taken from
-//!   musl (MIT: `arch/generic/bits/syscall.h.in`, `arch/*/bits/*.h`), not from
-//!   Linux's uapi headers.
-//! - [`x86_64`]: the ring-3 runtime's x86-64 face: Linux's x86-64 call
-//!   numbers and argument registers, translated to the asm-generic calls the
-//!   runtime answers, and the result layouts that differ.
-//! - [`native_reach`]: the NATIVE numbers a Linux call may reach once
-//!   translated. Seccomp runs after translation (P5), so a Linux image's
-//!   profile lists these; `tests/host/seccomp-tests` derives the profile of a
-//!   Linux image from its source through this table.
-//! - [`errno_from_native`], the open-flag map, and the wire layouts the
-//!   translation writes: `struct stat`, `linux_dirent64`, `struct winsize`,
-//!   the kernel `struct termios` and `struct utsname`. The initial stack a
-//!   static binary's `_start` reads is `azos_image`'s, re-exported here.
+//! Pure half of the Linux personality: no kernel state.
+//! Paired with `crates/core/syscall/src/linux.rs`. A task with `abi = "linux"` traps with Linux syscall numbers in `a7` / `x8`.
+//! riscv64 and aarch64 share the asm-generic table. Numbers and layouts are musl's (MIT: `arch/generic/bits/syscall.h.in`, `arch/*/bits/*.h`), not Linux uapi.
+//! Seccomp runs after translation, so a Linux image's profile lists the native numbers [`native_reach`] reports for its calls.
 #![no_std]
 #![forbid(unsafe_code)]
 
 
-/// The ISA a layout is for. The asm-generic syscall table is shared, but a
-/// few layouts and flag values are not.
+/// ISA a layout is for. The asm-generic syscall table is shared. A few layouts and flag values are not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arch {
     Riscv64,
@@ -36,11 +16,8 @@ pub enum Arch {
 }
 
 impl Arch {
-    /// The asm-generic layouts of the ISA this crate is compiled for: `None`
-    /// on x86_64, whose Linux ABI is not the asm-generic one (only the ring-3
-    /// runtime's [`x86_64`] face speaks it), so the in-kernel table cannot
-    /// translate for it. riscv64 on the host, where the host tests pass the
-    /// ISA explicitly anyway.
+    /// Asm-generic layouts of the ISA this crate is compiled for. `None` on x86_64: that ABI is not asm-generic (only [`x86_64`] speaks it), so the in-kernel table cannot translate it.
+    /// On the host this is riscv64. Host tests pass the ISA themselves.
     pub const fn native() -> Option<Self> {
         Self::of_target(
             cfg!(any(target_os = "none", target_os = "azos")),
@@ -49,9 +26,7 @@ impl Arch {
         )
     }
 
-    /// [`Self::native`] for a target described by its cfgs: `bare_metal`
-    /// (`target_os = "none"` for the kernel, `"azos"` for a ring-3 image), and
-    /// whether it is riscv64 or aarch64.
+    /// [`Self::native`] for a target's cfgs. `bare_metal` is `target_os = "none"` (the kernel) or `"azos"` (a ring-3 image).
     pub const fn of_target(bare_metal: bool, riscv64: bool, aarch64: bool) -> Option<Self> {
         if !bare_metal {
             Some(Arch::Riscv64)
@@ -65,11 +40,8 @@ impl Arch {
     }
 }
 
-/// Whether this kernel can run a Linux task: it has the personality (Kconfig
-/// `PERSONALITY_LINUX`), and the task is hosted by the ring-3 runtime (`runtime`,
-/// Kconfig `PERSONALITY_LINUX_RUNTIME`) or translated by the in-kernel table, which needs
-/// the ISA's asm-generic layouts (`native`, [`Arch::native`]). A spawn of a
-/// Linux row is refused otherwise, never translated with another ISA's.
+/// Whether this kernel can run a Linux task. The personality is on (Kconfig `PERSONALITY_LINUX`), and the task is hosted by the ring-3 runtime (`runtime`, Kconfig `PERSONALITY_LINUX_RUNTIME`) or translated by the in-kernel table (`native`, [`Arch::native`], which needs that ISA's asm-generic layouts).
+/// Otherwise a Linux-row spawn is refused. It is never translated with another ISA's layouts.
 pub const fn linux_task_runs(abi: bool, runtime: bool, native: Option<Arch>) -> bool {
     abi && (runtime || native.is_some())
 }
@@ -117,19 +89,8 @@ pub mod errno {
     pub const EAFNOSUPPORT: i64 = 97;
 }
 
-/// The Linux errno of every native status, in [`Status::ALL`] order (the
-/// array's length is `ALL`'s, and the assertion below checks the order, so a
-/// new status does not build until it has a row here). `Refused` is the
-/// generic refusal: [`errno_from_native`] answers the caller's own errno for
-/// it, and `EPERM` is what a caller with none gets. A capability that does not
-/// resolve, or an endpoint destroyed under the call, is a bad descriptor; a
-/// missing right or a topology refusal is `EACCES`; a safety or integrity
-/// refusal is `EPERM`; a serving task that died is `EPIPE` (and `SIGPIPE`, as
-/// a broken pipe is); a refusal a retry can pass is `EAGAIN`; the end of a
-/// stream is a clean end where the call has one ([`read_from_native`]); what
-/// a Linux program has no word for is `EIO`.
-///
-/// [`Status::ALL`]: azos_abi::error::Status::ALL
+/// Linux errno of every native [`Status::ALL`](azos_abi::error::Status::ALL), in that order. The length matches `ALL`. The assertion below fails the build until a new status has a row.
+/// `Refused` is the generic refusal. [`errno_from_native`] uses the caller's errno, or `EPERM` when the caller has none. An unresolved capability, or an endpoint destroyed under the call, is a bad descriptor. A missing right or a topology refusal is `EACCES`. A safety or integrity refusal is `EPERM`. A serving task that died is `EPIPE`, and raises `SIGPIPE`, the same as a broken pipe. A refusal a retry can clear is `EAGAIN`. End of stream is a clean end on a call that has one ([`read_from_native`]). A result a Linux program has no name for is `EIO`.
 pub const STATUS_ERRNO: [(azos_abi::error::Status, i64); azos_abi::error::Status::ALL.len()] = {
     use azos_abi::error::Status as N;
     use errno::*;
@@ -201,11 +162,8 @@ pub const fn errno_of_status(s: azos_abi::error::Status) -> i64 {
     STATUS_ERRNO[s.index()].1
 }
 
-/// A native return value as a Linux one. Non-negative values pass through.
-/// Native `-1`, the generic refusal, becomes `-generic` (the caller picks what
-/// the failing call means: `ENOENT` for an open, `EIO` for a read); every other
-/// status is its [`STATUS_ERRNO`] row, and a negative word that is no status is
-/// `-EIO`, never passed through.
+/// A native return as a Linux one. Non-negative values pass through. Native `-1`, the generic refusal, becomes `-generic`. The caller picks the meaning: `ENOENT` for an open, `EIO` for a read.
+/// Every other status uses its [`STATUS_ERRNO`] row. A negative word that is not a status becomes `-EIO`. It is not passed through.
 pub fn errno_from_native(ret: i64, generic: i64) -> i64 {
     if ret >= 0 {
         return ret;
@@ -220,8 +178,7 @@ pub fn errno_from_native(ret: i64, generic: i64) -> i64 {
     }
 }
 
-/// A native read's answer as a Linux read's: the end of a stream (`Eof`) is a
-/// clean end, 0, as `read` answers one; anything else as [`errno_from_native`].
+/// A native read as a Linux read. `Eof` is a clean end, 0. Anything else goes through [`errno_from_native`].
 pub fn read_from_native(ret: i64, generic: i64) -> i64 {
     if ret == azos_abi::error::Status::Eof.to_syscall_ret() {
         return 0;
@@ -239,8 +196,7 @@ pub mod oflag {
     pub const O_APPEND: u64 = 0o2000;
     pub const O_NONBLOCK: u64 = 0o4000;
     pub const O_CLOEXEC: u64 = 0o2000000;
-    /// `O_DIRECTORY` differs: 0o200000 on asm-generic (riscv64), 0o40000 on
-    /// aarch64 (musl `arch/aarch64/bits/fcntl.h`).
+    /// `O_DIRECTORY` differs: 0o200000 on asm-generic (riscv64), 0o40000 on aarch64 (musl `arch/aarch64/bits/fcntl.h`).
     pub const fn o_directory(arch: super::Arch) -> u64 {
         match arch {
             super::Arch::Riscv64 => 0o200000,
@@ -274,12 +230,8 @@ pub struct OpenReq {
     pub nonblock: bool,
 }
 
-/// Map Linux open flags onto the native ones. `None` for a flag the native
-/// open cannot honour (`O_EXCL`, which it would silently ignore, and access
-/// mode 3); `-EINVAL` is the caller's answer.
-///
-/// Canary `append-maps-to-truncate-canary`: `O_APPEND` becomes `TRUNCATE`,
-/// so an appending writer wipes the file.
+/// Linux open flags as native ones. `None` when the native open cannot honour a flag: `O_EXCL` would be silently ignored, and access mode 3 is not a mode. The caller returns `-EINVAL`.
+/// Canary `append-maps-to-truncate-canary`: `O_APPEND` becomes `TRUNCATE`, so an appending writer wipes the file.
 pub fn open_flags(flags: u64, arch: Arch) -> Option<OpenReq> {
     use azos_abi::fs::OpenFlags as F;
     use oflag::*;
@@ -315,9 +267,9 @@ pub mod mode {
     pub const S_IFMT: u32 = 0o170000;
 }
 
-/// `linux_dirent64::d_type`.
+/// `linux_dirent64::d_type` for a directory.
 pub const DT_DIR: u8 = 4;
-/// `linux_dirent64::d_type`.
+/// `linux_dirent64::d_type` for a regular file.
 pub const DT_REG: u8 = 8;
 
 /// The fields of `struct stat` the personality fills.
@@ -339,9 +291,7 @@ pub struct Stat {
 /// `sizeof(struct stat)` on riscv64 and aarch64 (asm-generic layout).
 pub const STAT_SIZE: usize = 128;
 
-/// A size a filesystem answered, as `st_size`: saturating, so a ring-3
-/// filesystem server's huge value cannot overflow the arithmetic after it.
-///
+/// A filesystem size as `st_size`, saturated. A huge value from a ring-3 server must not overflow the arithmetic that follows.
 /// Canary `stat-size-wrap-canary`: the plain cast and the unchecked sum.
 pub fn size_word(size: u64) -> i64 {
     if cfg!(feature = "stat-size-wrap-canary") {
@@ -350,8 +300,7 @@ pub fn size_word(size: u64) -> i64 {
     i64::try_from(size).unwrap_or(i64::MAX)
 }
 
-/// `st_blocks`: the 512-byte blocks of `size`, rounded up; never negative and
-/// never an overflow.
+/// `st_blocks`: the 512-byte blocks of `size`, rounded up. Never negative and never an overflow.
 pub fn blocks_512(size: i64) -> i64 {
     if cfg!(feature = "stat-size-wrap-canary") {
         return (size + 511) / 512;
@@ -359,10 +308,8 @@ pub fn blocks_512(size: i64) -> i64 {
     size.max(0).saturating_add(511) / 512
 }
 
-/// `st_mode` of a native record: the type bits of `kind`, and permission
-/// bits that say what `rights` allows, the same for owner, group and others
-/// (there are no users): `READ` is `r`, `WRITE` the owner's `w`, and a
-/// directory that can be read can be searched (`x`).
+/// `st_mode` of a native record. Type bits come from `kind`. Permission bits come from `rights`, and owner, group, and other all get the same bits. There are no users.
+/// `READ` is `r`. `WRITE` is the owner's `w`. A directory that can be read can be searched (`x`).
 pub fn mode_of(kind: azos_abi::fs::NodeKind, rights: azos_abi::cap::CapPerms) -> u32 {
     use azos_abi::cap::CapPerms;
     use azos_abi::fs::NodeKind;
@@ -381,9 +328,7 @@ pub fn mode_of(kind: azos_abi::fs::NodeKind, rights: azos_abi::cap::CapPerms) ->
 }
 
 impl Stat {
-    /// The `struct stat` of the native record `n` (`NODE_STATAT`'s), named
-    /// `ino` on device `dev`: one link, no owner, the size saturated and its
-    /// 512-byte blocks.
+    /// `struct stat` for native record `n` (`NODE_STATAT`), inode `ino` on device `dev`. One link, no owner, size saturated, blocks in 512-byte units.
     pub fn from_native(n: &azos_abi::fs::Stat, dev: u64, ino: u64) -> Stat {
         let size = size_word(n.size);
         Stat {
@@ -401,16 +346,14 @@ impl Stat {
         }
     }
 
-    /// The asm-generic `struct stat` (musl `arch/{riscv64,aarch64}/bits/stat.h`):
-    /// dev@0 ino@8 mode@16 nlink@20 uid@24 gid@28 rdev@32 size@48 blksize@56
-    /// blocks@64 atime@72 mtime@88 ctime@104, nanoseconds after each time.
+    /// Asm-generic `struct stat` (musl `arch/{riscv64,aarch64}/bits/stat.h`): dev@0 ino@8 mode@16 nlink@20 uid@24 gid@28 rdev@32 size@48 blksize@56 blocks@64 atime@72 mtime@88 ctime@104, nanoseconds after each time.
     pub fn to_bytes(&self) -> [u8; STAT_SIZE] {
         let mut b = [0u8; STAT_SIZE];
         b[0..8].copy_from_slice(&self.dev.to_le_bytes());
         b[8..16].copy_from_slice(&self.ino.to_le_bytes());
         b[16..20].copy_from_slice(&self.mode.to_le_bytes());
         b[20..24].copy_from_slice(&self.nlink.to_le_bytes());
-        // uid, gid: 0 (no users on this kernel, POSIX subset rule 3).
+        // uid and gid stay 0. This kernel has no users.
         b[32..40].copy_from_slice(&self.rdev.to_le_bytes());
         b[48..56].copy_from_slice(&self.size.to_le_bytes());
         b[56..60].copy_from_slice(&self.blksize.to_le_bytes());
@@ -422,9 +365,8 @@ impl Stat {
     }
 }
 
-/// Write one `linux_dirent64` at the start of `out`: d_ino u64, d_off i64,
-/// d_reclen u16, d_type u8, the name and its NUL, padded to 8 bytes. Returns
-/// the record length, or `None` if it does not fit.
+/// Write one `linux_dirent64` at the start of `out`: d_ino u64, d_off i64, d_reclen u16, d_type u8, the name and its NUL, padded to 8 bytes.
+/// Returns the record length, or `None` if it does not fit.
 pub fn encode_dirent64(out: &mut [u8], ino: u64, off: i64, d_type: u8, name: &[u8]) -> Option<usize> {
     let reclen = (19 + name.len() + 1 + 7) & !7;
     if reclen > out.len() || reclen > u16::MAX as usize {
@@ -451,8 +393,7 @@ pub mod ioctl {
     pub const TIOCSWINSZ: u64 = 0x5414;
 }
 
-/// `struct winsize` for the console: rows, cols, 0, 0. The console has no
-/// size probe (the shell takes COLUMNS/LINES as 80/24), so this is that answer.
+/// Console `struct winsize`: rows, cols, then two zeros. The console has no size probe. The shell takes COLUMNS and LINES as 80 and 24, and this is that answer.
 pub fn winsize_bytes(rows: u16, cols: u16) -> [u8; 8] {
     let mut b = [0u8; 8];
     b[0..2].copy_from_slice(&rows.to_le_bytes());
@@ -460,16 +401,11 @@ pub fn winsize_bytes(rows: u16, cols: u16) -> [u8; 8] {
     b
 }
 
-/// Size of the kernel `struct termios` `TCGETS` writes (four flag words,
-/// `c_line`, `c_cc[19]`). musl's own `struct termios` is larger; the kernel
-/// writes only this prefix.
+/// Bytes of the kernel `struct termios` that `TCGETS` writes: four flag words, `c_line`, `c_cc[19]`. musl's own `struct termios` is larger. The kernel writes only this prefix.
 pub const TERMIOS_SIZE: usize = 36;
 
-/// The console's termios as the personality reports it: a cooked terminal
-/// in the sense a program can act on (`ICANON | ECHO | ISIG`, `ICRNL`,
-/// `OPOST | ONLCR`, `B115200 | CS8 | CREAD`) with the usual control
-/// characters. `TCSETS*` is accepted and does not change the console: the
-/// native shell owns the line discipline.
+/// Termios the personality reports for the console. Cooked, so a program can act on it: `ICANON | ECHO | ISIG`, `ICRNL`, `OPOST | ONLCR`, `B115200 | CS8 | CREAD`, and the usual control characters.
+/// `TCSETS*` is accepted and changes nothing. The native shell owns the line discipline.
 pub fn termios_bytes() -> [u8; TERMIOS_SIZE] {
     const ICRNL: u32 = 0o400;
     const OPOST: u32 = 0o1;
@@ -485,8 +421,7 @@ pub fn termios_bytes() -> [u8; TERMIOS_SIZE] {
     b[4..8].copy_from_slice(&(OPOST | ONLCR).to_le_bytes());
     b[8..12].copy_from_slice(&(B115200 | CS8 | CREAD).to_le_bytes());
     b[12..16].copy_from_slice(&(ISIG | ICANON | ECHO).to_le_bytes());
-    // c_line = 0; c_cc: VINTR ^C, VQUIT ^\, VERASE DEL, VKILL ^U, VEOF ^D,
-    // VTIME 0, VMIN 1.
+    // c_line stays 0. c_cc: VINTR ^C, VQUIT ^\, VERASE DEL, VKILL ^U, VEOF ^D, VTIME 0, VMIN 1.
     let cc = &mut b[17..36];
     cc[0] = 3;
     cc[1] = 0x1c;
@@ -501,10 +436,8 @@ pub fn termios_bytes() -> [u8; TERMIOS_SIZE] {
 /// `sizeof(struct utsname)`: six 65-byte fields.
 pub const UTSNAME_SIZE: usize = 390;
 
-/// A thread's CPU set as `sched_getaffinity` writes it, bit `n` of word
-/// `n / 64` = CPU `n`: its pin (`-1` = none), or every CPU the scheduler
-/// places work on (`online` is the prefix it walks). Bits past the mask
-/// (`WORDS * 64`) are dropped.
+/// A thread's CPU set, as `sched_getaffinity` writes it. Bit `n` of word `n / 64` is CPU `n`. A `pin` of `-1` means none, so the set is every CPU the scheduler walks (`online` is that prefix). Any other pin is that one CPU.
+/// Bits past `WORDS * 64` are dropped.
 pub fn cpu_set<const WORDS: usize>(pin: i8, online: usize) -> [u64; WORDS] {
     let mut set = [0u64; WORDS];
     let cpus = match usize::try_from(pin) {
@@ -517,9 +450,7 @@ pub fn cpu_set<const WORDS: usize>(pin: i8, online: usize) -> [u64; WORDS] {
     set
 }
 
-/// `struct utsname`: sysname, nodename, release, version, machine,
-/// domainname. `release` is a Linux-shaped version string because musl and
-/// BusyBox parse it; it names this personality, not a Linux kernel.
+/// `struct utsname`: sysname, nodename, release, version, machine, domainname. `release` is shaped like a Linux version because musl and BusyBox parse it. The string names this personality, not a Linux kernel.
 pub fn utsname_bytes(arch: Arch, nodename: &[u8]) -> [u8; UTSNAME_SIZE] {
     let mut b = [0u8; UTSNAME_SIZE];
     let mut put = |field: usize, s: &[u8]| {
@@ -538,8 +469,7 @@ pub fn utsname_bytes(arch: Arch, nodename: &[u8]) -> [u8; UTSNAME_SIZE] {
     b
 }
 
-/// Signal delivery's frames, default actions and the console line
-/// discipline.
+/// Signal delivery frames, default actions, and the console line discipline.
 pub mod signal;
 
 /// Signals as native stops (`SYS_STOP`'s how and reason), and back.
@@ -554,18 +484,22 @@ pub mod exit_status;
 /// The robust futex list walked at a thread's exit.
 pub mod robust;
 
+/// Entropy for Linux process startup and `getrandom(2)`.
+pub mod random;
+
 /// `readv`/`writev` as one transfer each: the iovec walk.
 pub mod iov;
 
 /// Linux thread ids, the personality's own (the native ABI numbers no thread).
 pub mod tid;
 
-/// The x86-64 face of the ring-3 runtime: its call numbers, argument
-/// registers and the result layouts that differ from the asm-generic ones.
+/// The Linux vDSO object: its shape and its place in the address space.
+pub mod vdso;
+
+/// The ring-3 runtime's x86-64 face: call numbers, argument registers, and the result layouts that differ from the asm-generic ones.
 pub mod x86_64;
 
-/// Signal numbers and `rt_sigprocmask` operations (signals
-/// live inside the Linux compartment).
+/// Signal numbers and `rt_sigprocmask` operations. These signals exist only inside the Linux compartment.
 pub mod sig {
     pub const SIGINT: u64 = 2;
     pub const SIGKILL: u64 = 9;
@@ -583,9 +517,7 @@ pub mod sig {
     pub const SIG_IGN: u64 = 1;
 }
 
-/// The kernel `struct sigaction` `rt_sigaction` reads and writes: handler,
-/// flags, (restorer on aarch64, which defines `SA_RESTORER`; riscv64 does
-/// not), and a 64-bit mask.
+/// Kernel `struct sigaction` for `rt_sigaction`: handler, flags, restorer, and a 64-bit mask. aarch64 has `SA_RESTORER`. riscv64 does not, so that word is absent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KSigaction {
     pub handler: u64,
@@ -633,17 +565,13 @@ impl KSigaction {
     }
 }
 
-/// The Linux wait status of a child killed by signal `sig`:
-/// `WIFSIGNALED`, `WTERMSIG` = `sig`, no core dump.
+/// Linux wait status of a child killed by signal `sig`: `WIFSIGNALED`, `WTERMSIG` = `sig`, no core dump.
 pub const fn wait_status_signalled(sig: u32) -> i32 {
     (sig & 0x7f) as i32
 }
 
-/// Clock ids `clock_gettime` answers (`CLOCK_REALTIME` 0, `CLOCK_MONOTONIC` 1,
-/// `CLOCK_MONOTONIC_RAW` 4, the two `_COARSE` ones, `CLOCK_BOOTTIME` 7 and
-/// `CLOCK_TAI` 11). They are the POSIX numbers the C library shares, so the
-/// table lives in the native ABI, with the native clock each one is read on:
-/// `azos_abi::time::ClockId::from_posix`.
+/// Clock ids `clock_gettime` answers: `CLOCK_REALTIME` 0, `CLOCK_MONOTONIC` 1, `CLOCK_MONOTONIC_RAW` 4, the two `_COARSE` ids, `CLOCK_BOOTTIME` 7, and `CLOCK_TAI` 11.
+/// The C library shares these POSIX numbers, so the table lives in the native ABI. Each id is decoded with `azos_abi::time::ClockId::from_posix`.
 pub use azos_abi::time::posix_clock as clock;
 
 /// `struct timespec` as 16 bytes.
@@ -654,8 +582,7 @@ pub fn timespec_bytes(ns: u64) -> [u8; 16] {
     b
 }
 
-/// A `struct timespec` read back as nanoseconds; `None` if `tv_nsec` is out
-/// of range or a field is negative (`-EINVAL`).
+/// A `struct timespec` read back as nanoseconds. `None` if `tv_nsec` is out of range or a field is negative (`-EINVAL`).
 pub fn timespec_ns(b: &[u8; 16]) -> Option<u64> {
     let mut s = [0u8; 8];
     s.copy_from_slice(&b[0..8]);
@@ -668,8 +595,7 @@ pub fn timespec_ns(b: &[u8; 16]) -> Option<u64> {
     Some((sec as u64).saturating_mul(1_000_000_000).saturating_add(nsec as u64))
 }
 
-/// `poll` / `ppoll`: `struct pollfd` and the event bits (asm-generic and
-/// x86-64 alike).
+/// `poll` / `ppoll`: `struct pollfd` and the event bits, asm-generic and x86-64 alike.
 pub mod poll {
     pub const POLLIN: u16 = 0x001;
     pub const POLLOUT: u16 = 0x004;
@@ -678,8 +604,7 @@ pub mod poll {
     pub const POLLNVAL: u16 = 0x020;
     /// Bytes of one `struct pollfd`: `int fd; short events; short revents`.
     pub const POLLFD_BYTES: usize = 8;
-    /// The most descriptors one call may name (Linux's `RLIMIT_NOFILE` bound,
-    /// here a fixed one).
+    /// Most descriptors one call may name. Linux's `RLIMIT_NOFILE` bound, here a fixed one.
     pub const NFDS_MAX: u64 = 1024;
     /// `(fd, events)` of the record `b`.
     pub fn parse(b: &[u8; POLLFD_BYTES]) -> (i32, u16) {
@@ -687,8 +612,7 @@ pub mod poll {
     }
 }
 
-// The image facts and the initial stack are the loader's, for every image:
-// they live in `azos_image`, re-exported here for the personality's callers.
+// Image facts and the initial stack belong to the loader, for every image. They live in `azos_image` and are re-exported here.
 pub use azos_image::{at, image_aux, layout_initial_stack, ImageAux, STACK_STRINGS_MAX};
 
 /// `clone` flags the personality looks at.
@@ -726,8 +650,7 @@ pub mod futex {
     pub const FUTEX_TRYLOCK_PI: u64 = 8;
     pub const FUTEX_WAIT_REQUEUE_PI: u64 = 11;
     pub const FUTEX_CMP_REQUEUE_PI: u64 = 12;
-    /// As `FUTEX_LOCK_PI`, its timeout on `CLOCK_MONOTONIC` unless
-    /// `FUTEX_CLOCK_REALTIME` is given.
+    /// As `FUTEX_LOCK_PI`, but the timeout is on `CLOCK_MONOTONIC` unless `FUTEX_CLOCK_REALTIME` is given.
     pub const FUTEX_LOCK_PI2: u64 = 13;
 }
 
@@ -764,8 +687,7 @@ pub mod mman {
     pub const MAP_POPULATE: u64 = 0x8000;
     pub const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
 
-    /// The native protection of `prot`: read and write only. `None` for
-    /// `PROT_EXEC` (W^X) and any bit Linux does not define.
+    /// Native protection of `prot`: read and write only. `None` for `PROT_EXEC` (W^X) and any bit Linux does not define.
     pub fn native_prot(prot: u64) -> Option<Prot> {
         if prot & !(PROT_READ | PROT_WRITE) != 0 {
             return None;
@@ -774,9 +696,7 @@ pub mod mman {
         Some(if prot & PROT_WRITE != 0 { r | Prot::WRITE } else { r })
     }
 
-    /// `mprotect`'s protection: `-EACCES` for `PROT_EXEC` (W^X: no
-    /// writable-then-executable path exists for user pages), `-EINVAL` for an
-    /// undefined bit.
+    /// Protection for `mprotect`. `PROT_EXEC` is `-EACCES`: user pages have no writable-then-executable path. An undefined bit is `-EINVAL`.
     pub fn mprotect_prot(p: u64) -> Result<Prot, i64> {
         if p & PROT_EXEC != 0 {
             return Err(-crate::errno::EACCES);
@@ -784,18 +704,8 @@ pub mod mman {
         native_prot(p).ok_or(-crate::errno::EINVAL)
     }
 
-    /// What an anonymous private `mmap` passes to the native call, or
-    /// `-EINVAL` for what the personality refuses before asking: plain
-    /// `MAP_FIXED`, an executable mapping (W^X) and an empty one. The hint
-    /// travels in its own argument; of the flags, the pre-commit bits and
-    /// `MAP_FIXED_NOREPLACE` (`MapFlags::EXACT`) do.
-    ///
-    /// `MAP_FIXED` replaces whatever the range holds. Answering it would let a
-    /// stray or hostile address unmap the program's own stack, its heap, the
-    /// vDSO or the runtime's pages without a word, and nothing a Linux program
-    /// of this tree needs asks for it: refused, loudly. `MAP_FIXED_NOREPLACE`
-    /// (alone or with `MAP_FIXED`, which it then overrides, as on Linux) is the
-    /// exact placement that cannot clobber: the address or `-EEXIST`.
+    /// What an anonymous private `mmap` passes on, or `-EINVAL` when we refuse before the call. Refusals: plain `MAP_FIXED`, an executable mapping (W^X), or a zero length. The address hint travels in its own argument. The flags that do go across are the pre-commit bits and `MAP_FIXED_NOREPLACE` (`MapFlags::EXACT`).
+    /// `MAP_FIXED` replaces whatever already occupies the range. A stray address could unmap the stack, the heap, the vDSO, or the runtime's pages, and nothing in this tree asks for it. `MAP_FIXED_NOREPLACE`, alone or overriding `MAP_FIXED` as Linux does, places exactly and cannot clobber: the address, or `-EEXIST`.
     pub fn anon_map_flags(len: u64, prot: u64, flags: u64) -> Result<(Prot, MapFlags), i64> {
         let fixed = flags & MAP_FIXED != 0 && flags & MAP_FIXED_NOREPLACE == 0;
         if fixed || len == 0 {
@@ -811,10 +721,7 @@ pub mod mman {
         Ok((p, f))
     }
 
-    /// Where the native call puts an anonymous mapping [`anon_map_flags`]
-    /// passed: `None`, the kernel places it (Linux's address is only a hint,
-    /// and the native call takes none), or the address, for
-    /// `MapFlags::EXACT`; `-EINVAL` for an exact placement at 0.
+    /// Where the native call places an anonymous mapping [`anon_map_flags`] accepted. `None` lets the kernel choose. Linux treats the address as a hint, and the native call takes no hint. `MapFlags::EXACT` passes the address. An exact placement at 0 is `-EINVAL`.
     pub fn anon_place(addr: u64, flags: MapFlags) -> Result<Option<u64>, i64> {
         if !flags.contains(MapFlags::EXACT) {
             return Ok(if cfg!(feature = "hint-kept-canary") && addr != 0 { Some(addr) } else { None });
@@ -825,11 +732,8 @@ pub mod mman {
         Ok(Some(addr))
     }
 
-    /// What a file-backed `mmap` passes to the kernel's `NODE_MMAP`, or
-    /// `-EINVAL` for what the personality refuses before asking: `MAP_FIXED`
-    /// and `MAP_FIXED_NOREPLACE` (the kernel places a file mapping), an
-    /// executable mapping (W^X) and an empty one. Only `MAP_SHARED` and
-    /// `MAP_PRIVATE` travel; the kernel requires exactly one of them.
+    /// What a file-backed `mmap` passes to the kernel's `NODE_MMAP`, or `-EINVAL` when we refuse first. Refusals: `MAP_FIXED` and `MAP_FIXED_NOREPLACE` (the kernel places a file mapping), an executable mapping (W^X), or a zero length.
+    /// Only `MAP_SHARED` and `MAP_PRIVATE` are forwarded. The kernel wants exactly one of them.
     pub fn file_map_flags(len: u64, prot: u64, flags: u64) -> Result<(Prot, MapFlags), i64> {
         if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 || len == 0 {
             return Err(-crate::errno::EINVAL);
@@ -845,10 +749,8 @@ pub mod mman {
     }
 }
 
-/// Join `path` onto the working directory `cwd` (absolute, no trailing `/`
-/// except for `/` itself) into `out`, resolving `.` and `..` lexically.
-/// FAT32 has no symbolic links, so lexical resolution is exact. Returns the
-/// length, or `None` if the result does not fit or `path` is empty.
+/// Join `path` onto the working directory `cwd` and write it to `out`. `cwd` is absolute, with no trailing `/` except for `/` itself. `.` and `..` resolve lexically. FAT32 has no symbolic links, so that resolution is exact.
+/// The length written, or `None` if `path` is empty or the result does not fit.
 pub fn join_path(cwd: &[u8], path: &[u8], out: &mut [u8]) -> Option<usize> {
     if path.is_empty() {
         return None;

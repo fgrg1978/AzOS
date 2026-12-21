@@ -1,22 +1,42 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-"""Add SPDX license headers to every tracked source file that lacks one.
+"""Add SPDX license headers to every tracked source file that lacks one, and
+write the REUSE.toml block that labels each third-party package.
 
 Usage: python3 tools/lint/spdx_headers.py [--check] [--root DIR]
+       python3 tools/lint/spdx_headers.py --notices OUT [--root DIR]
 
---check   list the files that would change and exit 1 if any; write nothing.
+--check    list the files that would change and exit 1 if any; write nothing.
+           Also fails when the third-party block of REUSE.toml is stale or a
+           licence it names has no text in LICENSES/.
+--notices  write the copyright and licence notices of every third-party crate.
+--c-runtime-notice OUT
+           write the notice of the C runtimes statically linked into BUSYBOX.ELF
+           and LXTHR.ELF (musl, compiler-rt) to OUT; a volume carrying either
+           binary carries that file (CRUNTIME.TXT).
 
 Idempotent: a file whose first lines already carry an SPDX-License-Identifier
 is left alone. Files that cannot take a comment (docs, data, images, keys,
 lock files) are covered by REUSE.toml instead.
 """
+import glob
+import json
 import os
+import re
 import subprocess
 import sys
 
 LICENSE = "Apache-2.0 OR GPL-2.0-only"
 HOLDER = "2026 Fernando Rodriguez"
+
+REUSE = "REUSE.toml"
+BLOCK_BEGIN = "# BEGIN third-party packages (tools/lint/spdx_headers.py writes this block)\n"
+BLOCK_END = "# END third-party packages\n"
+# Upstream packages kept in the tree; ports and patches also carry our changes.
+VENDOR = "third_party/vendor"
+MODIFIED = ("third_party/ports", "third_party/patches")
+PORT_CHANGES = f"{HOLDER} (AzOS changes)"
 
 # Comment style by file kind. Assembly that goes through the C preprocessor
 # (.S) and linker scripts take block comments: a '#' line would be read as a
@@ -39,6 +59,22 @@ BY_NAME = {"Makefile": LINE_HASH}
 # Linux headers, which is GPL-2.0-only): never stamped with the project header.
 # The rest of crates/drivers/lx/ (crates/drivers/lx/emul, our own Rust) takes the project header.
 SKIP_PREFIXES = ("third_party/", "crates/drivers/lx/glue/")
+
+C_RUNTIMES = (
+    ("musl libc", "Copyright (c) 2005-2020 Rich Felker, et al."),
+    ("compiler-rt, as bundled by zig cc", "Copyright (c) Zig contributors"),
+)
+
+
+def c_runtime_notice(root):
+    """Both runtimes are MIT: the permission text is LICENSES/MIT.txt's, which
+    starts with a title and the copyright line of another holder."""
+    with open(os.path.join(root, "LICENSES/MIT.txt"), encoding="utf-8") as f:
+        paragraphs = f.read().strip().split("\n\n")
+    permission = "\n\n".join(paragraphs[2:])
+    out = ["Statically linked C runtimes (SPDX: MIT)", ""]
+    out += [f"- {name}: {holder}" for name, holder in C_RUNTIMES]
+    return "\n".join(out) + "\n\n" + permission + "\n"
 
 
 def asm_style(text):
@@ -91,12 +127,120 @@ def with_header(text, style):
     return "".join(lines[:keep]) + header(style) + "".join(lines[keep:])
 
 
+def read(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def package_meta(manifest):
+    pkg = re.search(r"^\[package\]\n(.*?)(?=^\[|\Z)", read(manifest), re.M | re.S).group(1)
+
+    def field(key):
+        m = re.search(rf'^{key} = ("(?:[^"\\]|\\.)*"|\[.*?\])', pkg, re.M | re.S)
+        return re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(1)) if m else []
+
+    name = field("name")[0]
+    authors = [re.sub(r"\s*<[^>]*>", "", a).strip() for a in field("authors")]
+    return name, field("version")[0], field("license")[0].replace("/", " OR "), authors or [f"The {name} authors"]
+
+
+def packages(files):
+    pat = re.compile(rf"^((?:{VENDOR}|{'|'.join(MODIFIED)})/[^/]+)/Cargo\.toml$")
+    return sorted({m.group(1) for m in map(pat.match, files) if m})
+
+
+def toml_str(s):
+    return json.dumps(s, ensure_ascii=False)
+
+
+def reuse_block(root, pkgs):
+    out = [BLOCK_BEGIN]
+    for d in pkgs:
+        _, _, lic, holders = package_meta(os.path.join(root, d, "Cargo.toml"))
+        if d.startswith(MODIFIED):
+            holders = holders + [PORT_CHANGES]
+        out.append(
+            f"\n[[annotations]]\npath = {toml_str(d + '/**')}\nprecedence = \"closest\"\n"
+            f"SPDX-FileCopyrightText = [{', '.join(map(toml_str, holders))}]\n"
+            f"SPDX-License-Identifier = {toml_str(lic)}\n"
+        )
+    return "".join(out) + BLOCK_END
+
+
+def with_block(text, block):
+    head, sep, rest = text.partition(BLOCK_BEGIN)
+    if not sep or BLOCK_END not in rest:
+        raise SystemExit(f"{REUSE}: no '{BLOCK_BEGIN.strip()}' ... '{BLOCK_END.strip()}' block")
+    return head + block + rest.partition(BLOCK_END)[2]
+
+
+def missing_texts(root, text):
+    ids = set()
+    for expr in re.findall(r'^SPDX-License-Identifier = "([^"]*)"', text, re.M):
+        ids |= set(re.findall(r"[A-Za-z0-9.+-]+", expr)) - {"AND", "OR", "WITH"}
+    return sorted(i for i in ids if not os.path.isfile(os.path.join(root, "LICENSES", f"{i}.txt")))
+
+
+COPYRIGHT_LINE = re.compile(r"^\s*(Copyright\b.*(?:\d{4}|\(c\)|©).*?)\s*$", re.I | re.M)
+PLACEHOLDER = re.compile(r"\[yyyy\]|\{yyyy\}|<year>", re.I)
+
+
+def notices(root, pkgs):
+    out = [
+        "Third-party Rust crates of the AzOS source tree (third_party/vendor, ports, patches).\n"
+        "The programs of this image link a subset of them. Licence texts: LICENSES/.\n"
+    ]
+    for d in pkgs:
+        name, version, lic, authors = package_meta(os.path.join(root, d, "Cargo.toml"))
+        lines, extra = [], []
+        for path in sorted(glob.glob(os.path.join(root, d, "*"))):
+            base = os.path.basename(path).upper()
+            if not os.path.isfile(path):
+                continue
+            if base.startswith(("LICEN", "COPYING", "COPYRIGHT", "UNLICENSE")):
+                lines += [c for c in COPYRIGHT_LINE.findall(read(path)) if not PLACEHOLDER.search(c) and c not in lines]
+            elif base.startswith("NOTICE"):
+                extra.append(read(path).rstrip() + "\n")
+        out.append(f"\n{name} {version}\nLicense: {lic}\n")
+        out.append("".join(f"{c}\n" for c in lines) or f"Authors: {', '.join(authors)}\n")
+        out += extra
+    return "".join(out)
+
+
+def third_party(root, files, check):
+    pkgs = packages(files)
+    path = os.path.join(root, REUSE)
+    text = read(path)
+    new = with_block(text, reuse_block(root, pkgs))
+    bad = 0
+    if new != text:
+        if check:
+            print(f"{REUSE}: third-party block is stale (run python3 tools/lint/spdx_headers.py)")
+            bad = 1
+        else:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(new)
+    for lic in missing_texts(root, new):
+        print(f"{REUSE}: no LICENSES/{lic}.txt")
+        bad = 1
+    return bad
+
+
 def main():
     check = "--check" in sys.argv
     root = "."
     if "--root" in sys.argv:
         root = sys.argv[sys.argv.index("--root") + 1]
+    if "--c-runtime-notice" in sys.argv:
+        with open(sys.argv[sys.argv.index("--c-runtime-notice") + 1], "w", encoding="utf-8") as f:
+            f.write(c_runtime_notice(root))
+        return 0
     files = subprocess.check_output(["git", "-C", root, "ls-files", "-z"]).decode().split("\0")
+    if "--notices" in sys.argv:
+        with open(sys.argv[sys.argv.index("--notices") + 1], "w", encoding="utf-8") as f:
+            f.write(notices(root, packages(files)))
+        return 0
+    bad = third_party(root, files, check)
     changed = []
     for rel in files:
         if not rel:
@@ -120,7 +264,7 @@ def main():
     for rel in changed:
         print(rel)
     print(f"{len(changed)} file(s) {'need a header' if check else 'given a header'}", file=sys.stderr)
-    return 1 if (check and changed) else 0
+    return 1 if (check and changed) or bad else 0
 
 
 if __name__ == "__main__":

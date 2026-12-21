@@ -52,6 +52,8 @@ pub enum Refused {
     NoMapping,
     /// The packet's set holds only live answered mappings.
     TableFull,
+    /// The entropy pool is not seeded, so the table has no secret hash key yet.
+    Unseeded,
 }
 
 // Low nibble of `Entry::flags` is state; the high nibble is the uplink's interface number.
@@ -199,7 +201,7 @@ fn quoted<'a>(icmp: &'a [u8], wan_ip: &[u8]) -> Option<(&'a [u8], usize)> {
 }
 
 struct Inner {
-    /// Keeps the table's set index out of a LAN host's hands; drawn on first use.
+    /// Keeps the table's set index out of a LAN host's hands; drawn once the pool is seeded, 0 until then.
     seed: u64,
     /// Rotates the port a set hands out, so a freed port is not the next one.
     cursor: u32,
@@ -211,14 +213,13 @@ impl Inner {
         Inner { seed: 0, cursor: 0, ents: [Entry::EMPTY; NAT_SLOTS] }
     }
 
-    fn seed_once(&mut self) {
-        if self.seed == 0 {
-            let mut key = [0u8; 8];
-            if !crate::net_random_fill(&mut key) {
-                key = azos_time::now().to_le_bytes();
-            }
+    fn seeded(&mut self) -> bool {
+        if self.seed == 0 && crate::net_random_fill(&mut []) {
+            let mut key = [0; 8];
+            crate::net_random_fill(&mut key);
             self.seed = u64::from_le_bytes(key) | 1;
         }
+        self.seed != 0
     }
 
     fn out_set(&self, k: &Out, wan_if: u8) -> usize {
@@ -416,7 +417,9 @@ fn reopens(e: &Entry, k: &Out) -> bool {
 pub fn outbound(pkt: &mut [u8], ihl: usize, wan_if: u8, wan_ip: [u8; 4], now: u64) -> Result<ConnState, Refused> {
     let k = parse_out(pkt, ihl)?;
     let mut g = NAT.lock();
-    g.seed_once();
+    if !g.seeded() {
+        return Err(Refused::Unseeded);
+    }
     let (i, phase) = match g.find_out(&k, wan_if, now) {
         Some(i) => {
             // A SYN on the tuple of a flow that was closing is a new connection.

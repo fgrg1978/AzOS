@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# kernel/src/tasks/Kconfig.camera — Camera capture period
+
+config COMPANION_CAMERA_PERIOD_MS
+    int "Frame class: capture period while a reader is attached (ms)"
+    default 250
+    range 10 1000
+    help
+      The period of the camera frames the behaviour engine
+      (userspace/services/companion_client) sends the companion, and the capture
+      period of the frame pool while the engine is attached as a reader
+      (with no reader attached nothing is captured). The engine takes the
+      newest frame at most once per period and sends it on the companion link;
+      the frame it sends is no older than this. Cost: one capture + JPEG
+      encode and one frame of link bandwidth per period. Raise it to save
+      CPU and bandwidth. The same on every profile and ISA today. With no
+      reader attached the capture task does not wake at all.

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! L1 only brakes or limits, and a lost companion session arms each profile's
-//! own containment (`containment.rs`, `link_watch.rs`, the engine's
-//! `behave.rs`, the flight failsafe's handoff).
+//! L1 only brakes or limits, and a lost companion session arms each profile's own containment.
 
 use crate::behave::*;
 use crate::containment::*;
@@ -19,11 +17,6 @@ fn range_cases() -> Vec<Option<u16>> {
     vec![None, Some(0), Some(50), Some(OBSTACLE_STOP_MM), Some(300), Some(OBSTACLE_TURN_MM), Some(650), Some(2_000)]
 }
 
-/// **L1 never starts motion from standstill**: with no companion command and
-/// no session, whatever the rangefinders and the verdict say, nothing is
-/// published, under every profile and every layer set. A robot booted 30 cm
-/// from a wall stays where it is.
-///
 /// **Canary.** Let L1's turn stand as a command of its own: the clear-road case
 /// is fine, the wall publishes (60, 20), red.
 #[test]
@@ -42,10 +35,6 @@ fn l1_never_starts_motion_from_standstill() {
     }
 }
 
-/// **L1 never raises a wheel above what was asked, and never reverses it**: a
-/// companion command of (20, 20) comes out of L1 no faster per wheel and never
-/// negative, over every distance, verdict and prediction.
-///
 /// **Canary.** Publish L1's limit instead of bounding the command by it: the
 /// turn at 60 replaces the 20.
 #[test]
@@ -69,8 +58,6 @@ fn l1_never_exceeds_what_the_companion_asked() {
     assert!(limited, "the sweep includes cases where L1 brakes");
 }
 
-/// **A reversal is never what L1 turns a command into**: a companion spin
-/// (60, -60) under the turn bound is a stop, not motion forward.
 #[test]
 fn l1_never_turns_a_spin_into_forward_motion() {
     let remote = Some(Remote { left: -50, right: 50, at_ms: 1_000 });
@@ -78,10 +65,6 @@ fn l1_never_turns_a_spin_into_forward_motion() {
     assert_eq!(arbitrate(Layers::ALL, &i), Some(((0, 0), Winner::Avoid)));
 }
 
-/// **Each profile's loss does its own thing.** Wheeled and Ackermann stop;
-/// the drone does not stop its drive and hands over to the flight failsafe;
-/// the humanoid holds posture, which stops its joints.
-///
 /// **Canary.** `drone-cut-canary`: the drone stops its drive. `ground-drives-canary`:
 /// the wheeled robot does not.
 #[test]
@@ -97,10 +80,6 @@ fn each_profile_arms_its_own_containment() {
     assert_eq!(Profile::from_id(4), None);
 }
 
-/// **A drone's lost link holds, then lands, and the motors keep running**:
-/// the handoff the kernel requests is a hold for the hold time, then a landing;
-/// no step of it disarms.
-///
 /// **Canary.** `handoff-disarm-canary`: the end of the hold disarms.
 #[test]
 fn a_drones_lost_link_holds_then_lands_and_never_disarms() {
@@ -114,9 +93,6 @@ fn a_drones_lost_link_holds_then_lands_and_never_disarms() {
     assert!(handoff_action(false, HANDOFF_HOLD_US) == FailsafeAction::None, "the pilot's flight is the pilot's");
 }
 
-/// **The kernel arms on a reported loss, once, and not for a link that was
-/// never up**: a robot driven by its operator with no companion is not
-/// contained.
 #[test]
 fn a_reported_loss_arms_once_and_only_for_a_session_that_was_up() {
     let w = LinkWatch::new();
@@ -129,10 +105,6 @@ fn a_reported_loss_arms_once_and_only_for_a_session_that_was_up() {
     assert_eq!(w.tick(1_000_000, 10), None, "nothing is watched after a loss");
 }
 
-/// **A beat after a missing verdict is not a reconnect**: the session never
-/// ended, so a drone's handoff must not lapse on it; a new session after one
-/// that ended or went silent is, once.
-///
 /// **Canary.** `reconnect-any-beat-canary`: every beat is a reconnect.
 #[test]
 fn only_a_new_session_is_a_reconnect() {
@@ -148,9 +120,6 @@ fn only_a_new_session_is_a_reconnect() {
     assert!(w.report(&[LINK_UP], 600).reconnected, "after silence too");
 }
 
-/// **A companion command is a session's sign**: an engine that drives from
-/// commands but never reports up still arms when they stop.
-///
 /// **Canary.** `link-silence-canary` (no silence is noticed).
 #[test]
 fn a_companion_command_seeds_the_silence_watch() {
@@ -160,10 +129,6 @@ fn a_companion_command_seeds_the_silence_watch() {
     assert_eq!(w.tick(111, 10), Some(Loss::Silent));
 }
 
-/// **An engine that stops reporting is a lost session**: a session reported up
-/// and then silent for longer than the bound arms; beats keep it off; a report
-/// the kernel cannot read arms.
-///
 /// **Canary.** `link-silence-canary`: the silence is never noticed.
 #[test]
 fn a_silent_engine_arms_containment() {
@@ -180,9 +145,6 @@ fn a_silent_engine_arms_containment() {
     assert_eq!(w.report(&[9], 221).loss, Some(Loss::Malformed));
 }
 
-/// **A companion that stays connected but sends nothing is a lost session**
-/// after [`LINK_RX_SILENCE_MS`].
-///
 /// **Canary.** `rx-silence-canary`: the silence is never noticed.
 #[test]
 fn a_mute_companion_ends_the_session() {
@@ -191,8 +153,6 @@ fn a_mute_companion_ends_the_session() {
     assert!(rx_silent(10_000 + LINK_RX_SILENCE_MS + 1, 10_000));
 }
 
-/// **The flight handoff keeps the time of its first request and lapses when
-/// the link is back.**
 #[test]
 fn the_flight_handoff_keeps_its_first_time() {
     flight_handoff_clear();
@@ -204,9 +164,6 @@ fn the_flight_handoff_keeps_its_first_time() {
     assert_eq!(flight_handoff_since(), None);
 }
 
-/// **A verdict that had been coming and goes missing for long enough is a
-/// loss, once**; one that comes back resets the count; a model that never
-/// answered is held at a stop by L1 but is no loss.
 #[test]
 fn a_verdict_missing_for_long_enough_is_lost_once() {
     let mut never = VerdictWatch::new();

@@ -13,7 +13,7 @@ pub const ENABLED: bool = azos_limits::KASLR_AVAILABLE && POLICY.allowed();
 
 /// RNDRRS, the `seed` CSR, or RDSEED/RDRAND fed the slide.
 pub const SEED_HW: u64 = 1;
-/// The device tree's `/chosen/kaslr-seed` or `/chosen/rng-seed` fed the slide.
+/// The device tree's `/chosen/kaslr-seed` fed the slide.
 pub const SEED_DT: u64 = 2;
 
 // `#[inline(always)]` on everything the boot calls before relocations: a GOT slot still holds zero.
@@ -412,7 +412,7 @@ pub unsafe fn fdt_size(blob: *const u8, max_bytes: usize) -> Option<usize> {
     }
 }
 
-/// [`mix`] of `kaslr-seed` (8 bytes) and `rng-seed`, then the properties are zeroed in place. A tree damaged after that still returns what was taken. A zero result is no source: `None`.
+/// Take and erase the big-endian `/chosen/kaslr-seed` used for the slide.
 ///
 /// # Safety
 /// `blob` must be readable and writable for the `totalsize` its own header
@@ -422,18 +422,6 @@ pub unsafe fn fdt_size(blob: *const u8, max_bytes: usize) -> Option<usize> {
 pub unsafe fn take_dt_seed(blob: *mut u8, max_bytes: usize) -> Option<u64> {
     // SAFETY: the caller's contract; `fdt_size` reads only the header.
     let total = unsafe { fdt_size(blob, max_bytes)? };
-    let mut taken: Option<u64> = None;
-    // SAFETY: `scan` stays inside `total`.
-    let _ = unsafe { scan_chosen(blob, total, &mut taken) };
-    taken.filter(|&s| s != 0)
-}
-
-/// `None` stops early. What was already taken stays.
-///
-/// # Safety
-/// `blob` readable and writable for `total` bytes.
-#[inline(always)]
-unsafe fn scan_chosen(blob: *mut u8, total: usize, taken: &mut Option<u64>) -> Option<()> {
     // SAFETY (all reads below): bounded by `total`.
     let off_struct = unsafe { be32(blob, total, 8)? } as usize;
     let off_strings = unsafe { be32(blob, total, 12)? } as usize;
@@ -462,8 +450,7 @@ unsafe fn scan_chosen(blob: *mut u8, total: usize, taken: &mut Option<u64>) -> O
                     return None;
                 }
                 if depth == 2 && in_chosen {
-                    // /chosen is done: both seeds are behind us.
-                    return Some(());
+                    return None;
                 }
                 depth -= 1;
             }
@@ -477,21 +464,16 @@ unsafe fn scan_chosen(blob: *mut u8, total: usize, taken: &mut Option<u64>) -> O
                 }
                 if in_chosen && depth == 2 {
                     let name = off_strings.checked_add(nameoff)?;
-                    let is_kaslr = len == 8 && unsafe { str_eq(blob, total, name, b"kaslr-seed") }.is_some();
-                    let is_rng = len != 0 && unsafe { str_eq(blob, total, name, b"rng-seed") }.is_some();
-                    if is_kaslr || is_rng {
-                        // Fold into 8 bytes (XOR of its words, a partial last one zero-padded), then erase it.
-                        let mut acc = 0u64;
-                        let mut i = 0usize;
-                        while i < len {
-                            // SAFETY: data + len <= next <= total.
-                            let b = unsafe { *blob.add(data + i) } as u64;
-                            // kaslr-seed is a big-endian cell pair, so byte i lands in bits 56 - 8 * (i % 8).
-                            acc ^= b << (56 - 8 * (i % 8) as u32);
-                            unsafe { *blob.add(data + i) = 0 };
-                            i += 1;
-                        }
-                        *taken = mix(*taken, Some(acc));
+                    // SAFETY: the name lookup stays inside the bounded strings window.
+                    if len == 8 && unsafe { str_eq(blob, total, name, b"kaslr-seed") }.is_some() {
+                        // SAFETY: data + 8 <= next <= total and the caller owns the writable tree.
+                        let seed = unsafe {
+                            let cell = blob.add(data).cast::<u64>();
+                            let seed = u64::from_be(cell.read_unaligned());
+                            cell.write_unaligned(0);
+                            seed
+                        };
+                        return (seed != 0).then_some(seed);
                     }
                 }
                 p = next;

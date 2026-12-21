@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Files a lint of this area reads that its gate_tier.sh block does not name: path, TAB, lint.
+tools/build/gen_userspace_kconfig.py	limits presence lint
+tools/build/gen_userspace_kconfig.py	neverallow presets
+tools/build/sdk_std.py	buildq, compile plan
+tools/build/sdk_std.py	lint selection

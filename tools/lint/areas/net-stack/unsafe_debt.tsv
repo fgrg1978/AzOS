@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Unsafe debt (tools/lint/unsafe_location.py): files with unsafe outside
+# tools/lint/unsafe_core.tsv and their sites. Rows only shrink or go:
+# python3 tools/lint/unsafe_location.py --update-debt
+# path	sites
+crates/net/stack/src/arp.rs	4
+crates/net/stack/src/checksum.rs	1
+crates/net/stack/src/ethernet.rs	1
+crates/net/stack/src/ip.rs	1
+crates/net/stack/src/tcp.rs	7
+crates/net/stack/src/udp.rs	5
+userspace/services/mcpd/src/main.rs	1

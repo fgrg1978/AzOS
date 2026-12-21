@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Interrupts go off before the hart id is read. A migration between the two would flush the wrong hart.
-//! `hstatus.VTW` makes `wfi` a wait exit. Guest FP stays off (`sstatus.FS`).
+//! Interrupts are off before the hart id is read. A migration in between would flush the wrong hart.
+//! `hstatus.VTW` turns `wfi` into a wait exit. Guest FP stays off (`sstatus.FS`).
 
 use core::mem::size_of;
 
@@ -25,11 +25,11 @@ const NO_HART: u64 = u64::MAX;
 pub struct VcpuState {
     pub frame: GuestFrame,
     pub vs: VsCsrs,
-    /// The hart this vCPU last ran on: its translations are cached there.
+    /// Hart this vCPU last ran on. That hart may still cache its translations.
     pub last_hart: u64,
-    /// Guest `time` is host `time` plus this. Held time is subtracted so every vCPU agrees.
+    /// Guest `time` is host `time` plus this. Paused time is subtracted so the vCPUs agree.
     pub htimedelta: u64,
-    /// The guest interrupt file this vCPU holds on `last_hart` (1..); 0: none.
+    /// Guest interrupt file this vCPU holds on `last_hart`, numbered from 1. 0 means none.
     pub vsfile: u64,
 }
 
@@ -50,11 +50,11 @@ pub fn store(ctx: &mut GuestCtx, st: &VcpuState) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Prepared {
-    /// The vCPU has not run on this hart since the tables changed.
+    /// This vCPU has not run on the current hart since the tables changed.
     pub flush: bool,
 }
 
-/// Sign-extended for `lb`/`lh`/`lw`, zero-extended otherwise.
+/// Sign-extend `lb`, `lh`, and `lw`. Zero-extend the rest.
 pub const fn load_value(value: u64, size: u8, signed: bool) -> u64 {
     if size >= 8 {
         return value;
@@ -64,7 +64,7 @@ pub const fn load_value(value: u64, size: u8, signed: bool) -> u64 {
     if signed && v >> (bits - 1) & 1 != 0 { v | (u64::MAX << bits) } else { v }
 }
 
-/// `MmioAccess` does not say the sign. `htinst` still holds the instruction.
+/// `MmioAccess` carries no sign bit. The sign is still in `htinst`.
 fn complete_mmio(f: &mut GuestFrame, done: MmioDone) {
     let a = done.access;
     if !a.write && a.reg != 0 && (a.reg as usize) < f.gpr.len() {
@@ -94,7 +94,7 @@ pub fn begin(st: &mut VcpuState, ctx: &mut GuestCtx, hart: u64) -> Prepared {
     Prepared { flush }
 }
 
-/// Software stays pending once raised (the guest clears it). Timer and external follow their lines.
+/// Software, once raised, stays until the guest clears it. Timer and external follow their lines.
 pub const fn lines_to_hvip(hvip: u64, irqs: u64) -> u64 {
     let mut h = hvip;
     if irqs & csr::VSSIP != 0 {
@@ -109,14 +109,13 @@ pub fn finish(st: &mut VcpuState, ctx: &mut GuestCtx) -> CommonExit {
     let raw = azos_arch_api::RawExit { code: f.scause, info: [f.stval, f.htval, f.htinst, f.hstatus] };
     let exit = super::decode_common(&raw);
     match exit {
-        // The instruction the monitor "served" by sleeping: past it.
+        // `wfi` was answered by sleeping. Step past it.
         CommonExit::Wait => f.skip_insn(WFI_LEN),
-        // The access is completed by `begin` of the next entry, once the
-        // device model has answered; a store hands its value over now.
+        // Finished in `begin` on the next entry, after the device model answers. A store hands its value over now.
         CommonExit::Mmio(MmioAccess { write: true, reg, .. }) => {
             ctx.mmio_value = if reg == 0 { 0 } else { f.gpr[reg as usize & 31] };
         }
-        // Same instruction again, with the trap's leftovers off.
+        // Run the same instruction again. Drop the trap's leftover bits.
         CommonExit::HostInterrupt => f.rearm(),
         _ => {}
     }
@@ -127,27 +126,27 @@ pub fn finish(st: &mut VcpuState, ctx: &mut GuestCtx) -> CommonExit {
 pub trait Hart {
     fn irqs_off(&mut self) -> bool;
     fn irqs_restore(&mut self, were_on: bool);
-    /// Meaningful as the hart the guest runs on only with interrupts off.
+    /// Names the hart the guest runs on only while interrupts are off.
     fn hart_id(&mut self) -> u64;
-    /// GEILEN. 0: none, or guest files are not wired.
+    /// GEILEN. 0 means none, or guest files are not wired.
     fn guest_files(&mut self) -> u32 {
         0
     }
-    /// `clear` drops the previous owner's state, then `msi` identities are pending.
+    /// `clear` drops the previous owner's state, then the `msi` identities are pending.
     fn file_enter(&mut self, gei: u32, clear: bool, msi: u64) {
         let _ = (gei, clear, msi);
     }
-    /// While the guest waits, an identity in its file must reach the host.
+    /// While the guest waits, an identity in its file has to reach the host.
     fn file_exit(&mut self, gei: u32, waits: bool) {
         let _ = (gei, waits);
     }
-    /// [`run`], whose contract this carries.
+    /// Same contract as [`run`].
     ///
     /// # Safety
     /// As [`run`].
     unsafe fn run(&mut self, st: &mut VcpuState, hgatp: u64, vmid: u16, flush: bool);
 
-    /// The 16 bits at guest virtual address `gva`, read as the guest's execute access in the privilege `hstatus.SPVP` names. `None` when the guest cannot read them.
+    /// The 16 bits at guest virtual `gva`, fetched as an execute access at the privilege `hstatus.SPVP` names. `None` if the guest cannot read them.
     ///
     /// # Safety
     /// As [`run`], right after it returned: the guest's `hgatp` and `vsatp` are still loaded, and `hstatus` is the guest's exit value.
@@ -170,7 +169,7 @@ fn fetch_insn<H: Hart>(h: &mut H, pc: u64, hstatus: u64) -> Option<u32> {
     }
 }
 
-/// A hart may leave `htinst` (load or store faults) or `stval` (virtual-instruction traps) at 0: the instruction is read back from the guest.
+/// A hart may leave `htinst` at 0 on a load or store fault, or `stval` at 0 on a virtual-instruction trap. The instruction is read back from the guest.
 fn fill_trap_info<H: Hart>(h: &mut H, f: &mut GuestFrame) {
     let mem = matches!(f.scause, csr::EXC_LOAD_GUEST_PAGE_FAULT | csr::EXC_STORE_GUEST_PAGE_FAULT) && f.htinst == 0;
     let virt = f.scause == csr::EXC_VIRTUAL_INSTRUCTION && f.stval == 0;
@@ -185,7 +184,7 @@ fn fill_trap_info<H: Hart>(h: &mut H, f: &mut GuestFrame) {
     }
 }
 
-/// The hart id is read with interrupts off, so `last_hart` is the hart the guest ran on.
+/// The hart id is read with interrupts off, so `last_hart` is the hart the guest actually ran on.
 ///
 /// # Safety
 /// As [`run`].
@@ -193,7 +192,7 @@ pub unsafe fn enter_vcpu<H: Hart>(h: &mut H, ctx: &mut GuestCtx, hgatp: u64) -> 
     let irqs_were_on = h.irqs_off();
     let mut st = load(ctx);
     let hart = h.hart_id();
-    // Refused before the vCPU is touched, so it can still run where its file is.
+    // Refuse before touching the vCPU, so it can still run on the hart that holds its file.
     if st.vsfile != 0 && st.last_hart != hart {
         h.irqs_restore(irqs_were_on);
         return CommonExit::InvalidState;
@@ -219,7 +218,7 @@ fn enter_loop<H: Hart>(
     let mut adopted = false;
     loop {
         if st.vsfile == 0 && msi != 0 {
-            // A line only a file can present: the guest uses the IMSIC.
+            // A line only a file can present. The guest is using the IMSIC.
             match bind_file(h, st, ctx, hart) {
                 Some(()) => clear = true,
                 None => return CommonExit::InvalidState,
@@ -290,7 +289,7 @@ impl Hart for Csr {
         let n = unsafe { inject::geilen_probe() };
         inject::FILES.set_geilen(hart, n);
         if n > 0 {
-            // Cause 12. The kernel's trap vector hands it to `sgei_take`.
+            // Cause 12. The kernel trap vector hands it to `sgei_take`.
             // SAFETY: as above; the handler exists in every build that has a monitor to enter a guest.
             unsafe { inject::sgei_enable() };
         }
@@ -320,11 +319,11 @@ impl Hart for Csr {
     }
 }
 
-/// `hlvx.hu a0, (a0)`.
+/// `hlvx.hu a0, (a0)`. Hand-encoded: the assembler has no `h` feature.
 #[cfg(target_arch = "riscv64")]
 const HLVX_HU_A0: u32 = 0x6430_4073 | 10 << 15 | 10 << 7;
 
-// A trap during the load comes back as -1, with `stvec`, `hstatus` and `sstatus` as found. Interrupts are off (`run`'s contract).
+// A trap on the load returns -1. `stvec`, `hstatus`, and `sstatus` come back as found. Interrupts are already off (`run`'s contract).
 #[cfg(target_arch = "riscv64")]
 core::arch::global_asm!(
     ".pushsection .text.azos_hv_fetch16, \"ax\"",
@@ -367,14 +366,14 @@ unsafe fn run(st: &mut VcpuState, hgatp: u64, vmid: u16, flush: bool) {
 
     let caps = inject::caps(st.vsfile != 0);
 
-    // The guest's CSRs are live from the load to the save. Nothing else may read `scounteren` in between.
+    // The guest's CSRs are live from the load until the save. Nothing else may read `scounteren` in that window.
     let (counteren, envcfg) = (read_csr_scounteren(), read_csr_senvcfg());
     // SAFETY: the caller's contract; the hart is H-capable, `ctl` names its VM.
     unsafe {
         VmCtl::new(hgatp, st.htimedelta, caps).load();
         let fence = gstage::fence_for(flush, vmid, probe::vmid_bits_cached(), gstage::MAX_VMID);
         gstage::issue(fence);
-        // The guest's own tables may have changed under the VMID on the hart it ran on last.
+        // The guest's own tables may have changed under this VMID, on the hart it last ran on.
         if fence != Fence::Skip {
             gstage::hfence_vvma_all();
         }

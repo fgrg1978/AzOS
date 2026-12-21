@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The deadline of the kernel-hosted call a task is serving, set around the
-//! call by `khost::serve_admitted` and read by `motor_host`.
 
-/// One slot per task.
 const HOSTED_SLOTS: usize = azos_limits::MAX_TASKS;
 
-/// Deadline of the hosted call this task is serving, absolute ns (0 = none).
+/// One slot per task: deadline of the hosted call it is serving, absolute ns (0 = none).
 static HOSTED: [core::sync::atomic::AtomicU64; HOSTED_SLOTS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; HOSTED_SLOTS];
 
@@ -16,8 +13,6 @@ pub struct HostedScope {
     prev: u64,
 }
 
-/// Hold the task in slot `slot` to `deadline` for the length of the returned
-/// guard.
 #[inline]
 pub fn hosted_scope(slot: usize, deadline: u64) -> HostedScope {
     let prev = HOSTED.get(slot).map_or(0, |h| h.swap(deadline, core::sync::atomic::Ordering::Relaxed));
@@ -33,7 +28,7 @@ impl Drop for HostedScope {
     }
 }
 
-/// Time left at `now` of the hosted call in slot `slot`; `None` when none, or `IPC_DEADLINE_CHAIN` is off.
+/// Time left at `now` of the hosted call in slot `slot`. `None` when none, or when `IPC_DEADLINE_CHAIN` is off.
 #[inline]
 pub fn hosted_left(slot: usize, now: u64) -> Option<u64> {
     if !azos_limits::IPC_DEADLINE_CHAIN {

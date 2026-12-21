@@ -7,6 +7,10 @@ use azos_arch::cpu;
 use azos_arch::Interrupts;
 use azos_arch::FirmwareMemory;
 use azos_arch_api::isa::riscv64 as policy;
+
+/// The ISA name the scheduler smoke lines print.
+#[cfg(any(feature = "lat-smoke", feature = "sched-rt-smoke", feature = "sched-rt-util"))]
+pub(crate) const ISA: &str = "riscv64";
 use core::sync::atomic::{AtomicU32, Ordering};
 
 
@@ -462,7 +466,7 @@ pub fn msi_hooks() -> azos_arch_api::MsiHooks {
             azos_arch::irq::imsic::enable(id);
             true
         },
-        message: |id, hart| {
+        message: |id, hart, _rid| {
             azos_irq::irqchip::msi_target_addr(hart).map(|a| (a, id))
         },
     }

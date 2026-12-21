@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests for `azos_fb::blit::copy_rect`, the pixel move of a `present`:
-//! a rectangle of a client's image lands at the same place on the scanout,
-//! clipped, with both strides honoured, and nothing outside it is touched.
+//! `copy_rect`: a clipped rectangle, both strides, and nothing outside it changes.
 
 use azos_fb::blit::copy_rect;
 use azos_fb::pixel::{PixelFormat, Surface};
@@ -16,7 +14,6 @@ struct Screen {
     s: Surface,
 }
 
-/// A screen with a padded stride of its own, filled with `fill`.
 fn screen(fmt: PixelFormat, pad: usize, fill: u8) -> Screen {
     let stride = W * fmt.bytes() + pad;
     let mut mem = vec![fill; stride * H];
@@ -24,8 +21,6 @@ fn screen(fmt: PixelFormat, pad: usize, fill: u8) -> Screen {
     Screen { mem, s }
 }
 
-/// An image of the same size with a different stride; pixel (x, y) holds the
-/// bytes `[x as u8 + 1, y as u8 + 1, ..]` so every pixel is distinguishable.
 fn image(fmt: PixelFormat, stride: usize) -> Vec<u8> {
     let bpp = fmt.bytes();
     let mut v = vec![0xEE; stride * H];
@@ -43,11 +38,8 @@ fn r(x: u32, y: u32, w: u32, h: u32) -> Rect {
     Rect { x, y, w, h }
 }
 
-/// For every pixel size: the rectangle is copied, pixel for pixel, and every
-/// pixel outside it keeps what it had, including the padding of each row.
-///
-/// **Canary:** index the source by the screen's stride instead of the
-/// image's: the pixels inside the rectangle come out shifted.
+/// Row padding stays put.
+/// **Canary:** index the source by the screen's stride instead of the image's: the pixels inside the rectangle come out shifted.
 #[test]
 fn the_rectangle_lands_where_it_was_and_nothing_else_changes() {
     for fmt in [PixelFormat::XRGB8888, PixelFormat::RGB888, PixelFormat::RGB565] {
@@ -72,9 +64,7 @@ fn the_rectangle_lands_where_it_was_and_nothing_else_changes() {
     }
 }
 
-/// A rectangle past the screen is cut to it and the cut rectangle is what
-/// comes back (what the display is told to flip); one wholly outside, or
-/// empty, copies nothing.
+/// The rectangle returned is what the display flips. Wholly outside, or empty, copies nothing.
 #[test]
 fn the_rectangle_is_cut_to_the_screen() {
     let fmt = PixelFormat::XRGB8888;
@@ -90,13 +80,7 @@ fn the_rectangle_is_cut_to_the_screen() {
     assert_eq!(sc.mem, after);
 }
 
-/// An image that is too short for the rectangle's last byte, or whose stride
-/// is shorter than a row of the screen, copies nothing at all (not the rows
-/// that would have fit).
-///
-/// **Canary:** drop the length check: the short image reads past its end (a
-/// debug build or Miri says so) or the first rows are copied before the
-/// refusal.
+/// **Canary:** drop the length check: the short image reads past its end (a debug build or Miri says so) or the first rows are copied before the refusal.
 #[test]
 fn a_short_image_is_refused_whole() {
     let fmt = PixelFormat::XRGB8888;
@@ -116,19 +100,13 @@ fn a_short_image_is_refused_whole() {
     assert_eq!(copy_rect(&sc.s, &src, usize::MAX / 2, 0, r(0, 1, 2, 2)), None);
 }
 
-/// A band: an image of rows 2..5 only. A rectangle inside those rows is
-/// copied from the band's own first row; one that starts above the band, or
-/// reaches below what the band holds, is refused whole.
-///
-/// **Canary:** index the band from row 0 instead of `src_top`: the pixels
-/// come from rows 2 rows too far down and the length check refuses the
-/// rectangle at the band's end.
+/// **Canary:** index the band from row 0 instead of `src_top`: the pixels come from rows 2 rows too far down and the length check refuses the rectangle at the band's end.
 #[test]
 fn a_band_is_read_from_its_own_first_row() {
     let fmt = PixelFormat::XRGB8888;
     let sc = screen(fmt, 0, 0x33);
     let full = image(fmt, W * 4);
-    let band = &full[2 * W * 4..5 * W * 4]; // screen rows 2, 3, 4
+    let band = &full[2 * W * 4..5 * W * 4];
     assert_eq!(copy_rect(&sc.s, band, W * 4, 2, r(1, 3, 4, 2)), Some(r(1, 3, 4, 2)));
     for y in 0..H {
         for x in 0..W {

@@ -1,27 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Contract tests of `DeviceHost` (`crates/core/devhost-api/src/host.rs`).
-//!
-//! One implementation, the buzzer's (`crates/core/devhost-api/src/buzzer.rs`,
-//! the real files by `#[path]`), under the two hosts a row can place it in:
-//!
-//! * [`KernelShaped`]: a call is served on the caller's own thread, through
-//!   the one function pointer a kernel-hosted interface is reached by, from
-//!   several threads at once, as the kernel serves a call on the caller's
-//!   stack from any CPU;
-//! * [`Ring3Shaped`]: the host lives on a thread of its own and serves one
-//!   message at a time from its one port, as a ring-3 driver's endpoint loop.
-//!
-//! The same requests must give the same replies and the same writes to the
-//! channel under both, and the lifecycle (`bind`, `serve`, `quiesce`, `reset`,
-//! `unbind`) must hold under both. Both harnesses are generic over the host;
-//! nothing is `dyn`.
+//! Contract tests of `DeviceHost` for the buzzer, under both hosts a row can use.
+//! The buzzer sources are included by `#[path]`.
+//! [`KernelShaped`] serves a call on the caller's thread, through one function pointer, from several threads at once.
+//! That is how the kernel serves a call: on the caller's stack, from any CPU.
+//! [`Ring3Shaped`] lives on its own thread and serves one message at a time, as a ring-3 driver's endpoint loop.
+//! The same requests must yield the same replies and the same channel writes under both.
+//! `bind`, `serve`, `quiesce`, `reset`, and `unbind` must hold under both.
+//! Both harnesses are generic over the host; nothing is `dyn`.
 
 
 
-/// What a hosted op knows of its caller: the kernel's type is
-/// `crates/core/devhost/src/caller.rs`, whose methods ask the capability
-/// store. The buzzer reads none of it; the fields are the kernel's.
+/// What a hosted operation knows of its caller. The fields match the kernel's.
+/// The kernel type's methods ask the capability store. The buzzer reads none of them.
 pub mod caller {
     #[derive(Clone, Copy, Debug)]
     pub struct Caller {
@@ -75,8 +66,8 @@ impl host::Who for Badge {
     }
 }
 
-/// A host's state behind a lock of the test's own: each harness shares or
-/// owns the host, and the host keeps its exclusion.
+/// A host's state behind a lock of the test's own.
+/// Each harness shares or owns the host, and the host keeps its exclusion.
 pub struct TestLock<T>(pub std::sync::Mutex<T>);
 
 impl<T: Send> HostLock<T> for TestLock<T> {
@@ -91,7 +82,7 @@ impl<P: Pwm, L: HostLock<Played<P>>> Timed for BuzzerHost<P, L> {
     }
 }
 
-/// The row both harnesses bind for: the buzzer's, moving.
+/// The buzzer row both harnesses bind. `stateless` is set so the row can move.
 pub const PLACE: PlaceSpec = PlaceSpec { host: Host::Kernel, stateless: true, call_budget_us: 0, donate_budget_us: 0 };
 
 /// The caller a request comes from (an endpoint capability that may act).
@@ -110,9 +101,8 @@ pub trait Harness<H>: Sized {
     fn unbind(self);
 }
 
-/// The kernel's shape: one `fn` pointer per hosted interface, built from the
-/// host's `serve`, called on the caller's thread; the host is shared, so
-/// several callers may be in it at once.
+/// The kernel's shape: one `fn` pointer per hosted interface, built from `serve` and called on the caller's thread.
+/// The host is shared, so several callers may be in it at once.
 pub struct KernelShaped<H: 'static> {
     host: &'static H,
     dispatch: fn(&H, &Caller, &MsgDesc, &mut MsgDesc),
@@ -152,11 +142,9 @@ enum Msg {
     Unbind(Sender<()>),
 }
 
-/// The ring-3 shape: the host lives on its own thread and serves one message
-/// at a time from its port; the caller is the badge the message carries.
-///
-/// Its entry is compiled for a host only if the host's driver is not one a
-/// safety decision reads. The buzzer's is not:
+/// The ring-3 shape: the host lives on its own thread and serves one message at a time from its port.
+/// The caller is the badge the message carries.
+/// The entry compiles only when the host's driver is not one a safety decision reads. The buzzer's is not.
 ///
 /// ```
 /// const DRIVER: &str = azos_safety_list::BUZZER.driver;
@@ -183,8 +171,7 @@ enum Msg {
 /// <Ring3Shaped as Harness<Host>>::unbind(x);
 /// ```
 ///
-/// The watchdog is (`config/subsys/Kconfig.drivers`), so the same host with
-/// its name does not build:
+/// The watchdog is a driver a safety decision reads, so the same host under that name does not build.
 ///
 /// ```compile_fail,E0080
 /// const DRIVER: &str = "WDT";
@@ -325,8 +312,7 @@ mod tests {
 
     type Buzz = BuzzerHost<FakePwm, TestLock<Played<FakePwm>>>;
 
-    /// The generated client's transport into a harness, recording the thread
-    /// that served the last call.
+    /// The generated client's transport into a harness, recording the thread that served the last call.
     struct Via<'a, X> {
         x: &'a X,
         on: Mutex<Option<ThreadId>>,
@@ -395,8 +381,8 @@ mod tests {
         seen.iter().find(|s| s.0 == name).unwrap()
     }
 
-    /// **The same impl answers and drives the device alike under both hosts**:
-    /// every reply and every write of the script match, and the script did play.
+    /// The same implementation answers and drives the device alike under both hosts.
+    /// Every reply and every write of the script match, and the script did play.
     #[test]
     fn both_harnesses_answer_and_drive_the_channel_alike() {
         let [kernel, ring3] = both();
@@ -408,7 +394,7 @@ mod tests {
         assert_eq!(step(&kernel, "alert gap").2, vec![Write::Off]);
     }
 
-    /// **`bind` leaves the device silent before the first request**, under both.
+    /// `bind` leaves the device silent before the first request, under both hosts.
     #[test]
     fn bind_silences_the_channel_under_both_harnesses() {
         for seen in both() {
@@ -416,19 +402,18 @@ mod tests {
         }
     }
 
-    /// **After `quiesce` nothing the host started reaches the device**: the alert
-    /// was mid-pattern, and its remaining steps never play. **Canary**
-    /// `quiesce-keeps-sound-canary`: the pattern goes on.
+    /// After `quiesce`, nothing the host started reaches the device.
+    /// The alert was mid-pattern, and its remaining steps never play.
+    /// Canary `quiesce-keeps-sound-canary`: the pattern goes on.
     #[test]
     fn quiesce_drops_the_pending_steps_under_both_harnesses() {
         for seen in both() {
-            assert_eq!(step(&seen, "quiesce").2, vec![], "quiesce issues nothing itself");
+            assert_eq!(step(&seen, "quiesce"), &("quiesce", vec![1], vec![]));
             assert_eq!(step(&seen, "after quiesce").2, vec![]);
         }
     }
 
-    /// **`reset` takes the device to its power-on state** (silent), and nothing is
-    /// issued at `unbind`.
+    /// `reset` takes the device to its power-on state (silent), and `unbind` issues nothing.
     #[test]
     fn reset_silences_and_unbind_issues_nothing() {
         for seen in both() {
@@ -437,8 +422,8 @@ mod tests {
         }
     }
 
-    /// **The kernel shape serves on the caller's thread, the ring-3 shape on its
-    /// own**: the agreement above is between two different hosts.
+    /// The kernel shape serves on the caller's thread, and the ring-3 shape serves on its own.
+    /// The agreement above is between two different hosts.
     #[test]
     fn the_kernel_shape_serves_on_the_callers_thread_and_ring3_on_its_own() {
         let me = thread::current().id();
@@ -453,28 +438,33 @@ mod tests {
         <Ring3Shaped as Harness<Buzz>>::unbind(r);
     }
 
-    /// **The kernel host is shared**: callers on several threads at once are each
-    /// served whole (`&self` and the host's own lock), and every request answers.
+    /// The kernel host is shared, so callers on several threads at once are each served whole.
+    /// `&self` and the host's own lock keep each call whole, and every request answers.
     #[test]
     fn the_kernel_shape_serves_callers_on_several_threads_at_once() {
-        let (k, _) = <KernelShaped<Buzz> as Harness<Buzz>>::start(host().0, PLACE);
+        const CALLERS: usize = 4;
+        const CALLS_PER_THREAD: usize = 200;
+        let (h, pwm) = host();
+        let (k, bound) = <KernelShaped<Buzz> as Harness<Buzz>>::start(h, PLACE);
+        bound.unwrap();
+        pwm.take();
         let k = &k;
         thread::scope(|s| {
-            for _ in 0..4 {
+            for _ in 0..CALLERS {
                 s.spawn(move || {
                     let via = Via::new(k);
-                    for _ in 0..200 {
+                    for _ in 0..CALLS_PER_THREAD {
                         assert!(BuzzerClient::new(&via).beep().unwrap().is_ok());
                     }
                 });
             }
         });
+        assert_eq!(pwm.take(), tone(TONE_OK).repeat(CALLERS * CALLS_PER_THREAD));
     }
 
-    /// **A stateless row moves with nothing carried across**: a host quiesced,
-    /// reset and unbound in the middle of a sound, then a fresh host of the same
-    /// driver bound under the other shape, starts silent and plays only what it
-    /// is asked.
+    /// A stateless row moves with nothing carried across.
+    /// Quiesce, reset, and unbind a host mid-sound, then bind a fresh host of the same driver under the other shape.
+    /// It starts silent and plays only what it is asked.
     #[test]
     fn a_move_between_the_shapes_carries_no_state() {
         let (h, pwm) = host();
@@ -492,8 +482,8 @@ mod tests {
         <Ring3Shaped as Harness<Buzz>>::unbind(r);
     }
 
-    /// **A refusing device fails the step, under both**: `bind` and `reset`
-    /// answer `Device`, an op answers `FAULT`.
+    /// A refusing device fails the step under both hosts.
+    /// `bind` and `reset` answer `Device`, and an op answers `FAULT`.
     #[test]
     fn a_refused_write_fails_the_step_under_both_harnesses() {
         fn run<X: Harness<Buzz>>() -> (Result<(), HostError>, u32, Result<(), HostError>) {
@@ -510,8 +500,8 @@ mod tests {
         assert_eq!(run::<Ring3Shaped>(), want);
     }
 
-    /// **The buzzer's constants are the contract's**: no kernel-table row (it is a
-    /// task-hosted endpoint), and stateless, which is what lets its row move.
+    /// The buzzer's constants are the contract's: no kernel-table row, since it is a task-hosted endpoint.
+    /// It is stateless, which is what lets its row move.
     #[test]
     fn the_buzzer_is_a_stateless_task_hosted_interface() {
         assert_eq!(<Buzz as DeviceHost>::KEY, 0);

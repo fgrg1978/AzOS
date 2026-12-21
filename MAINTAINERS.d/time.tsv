@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# time: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+crates/core/time/**	time
+crates/drivers/wdt/**	time
+crates/core/wcet/**	time
+crates/drivers/rtc/**	time
+kernel/src/boot/rtc.rs	time
+kernel/src/boot/rtc/**	time
+userspace/services/ptpd/**	time
+tests/host/{time,ptpd}-tests/**	time
+Documentation/time.md	time
+tools/gate/rows/time.{sh,tsv,d/**}	time
+tools/lint/areas/time/**	time

@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! SHA-256 hash function (FIPS 180-4).
-//!
-//! The hash is `sha256_core.rs`; this file picks the block function that
-//! runs: RustCrypto's `sha2::compress256` (its portable backend on every
-//! kernel target), or an arch backend the CPU has (below). No caller chooses.
+//! SHA-256 (FIPS 180-4). The block function is portable `sha2::compress256`, or an arch backend the CPU has. No caller chooses.
 
 #[path = "sha256_core.rs"]
 mod core_impl;
@@ -19,15 +15,6 @@ use core_impl::Block;
 #[cfg(all(target_arch = "riscv64", not(feature = "no-bitmanip")))]
 use blocks::rv;
 
-// ---------------------------------------------------------------------------
-// Block dispatch: the CPU's SHA-2 instructions when it has them
-// ---------------------------------------------------------------------------
-//
-// `select_*` runs once at boot on what the CPU reports (ID registers, device
-// tree: the vDSO hwcap inputs), never on build flags, and keeps a path only
-// after it reproduces the FIPS 180-4 "abc" digest and the generic code's
-// digests over several lengths and both alignments.
-
 use core::sync::atomic::{AtomicU8, Ordering};
 
 static MODE: AtomicU8 = AtomicU8::new(MODE_GENERIC);
@@ -35,16 +22,13 @@ const MODE_GENERIC: u8 = 0;
 const MODE_ZBB: u8 = 1;
 const MODE_ZKNH: u8 = 2;
 const MODE_HOOK: u8 = 3;
-/// A whole-blocks function a platform registers with [`select_hook`]:
-/// `(state, blocks)`, `blocks.len()` a multiple of 64.
+/// A whole-blocks function a platform registers with [`select_hook`]: `(state, blocks)`, `blocks.len()` a multiple of 64.
 pub type BlocksFn = fn(&mut [u32; 8], &[u8]);
 
 azos_common::ro_hook! {
-    /// `MODE_HOOK`'s function.
     static HOOK: BlocksFn;
 }
 
-/// Name of the block function in use: `generic`, `zbb`, `zknh` or `hook`.
 pub fn backend() -> &'static str {
     match MODE.load(Ordering::Relaxed) {
         MODE_ZBB => "zbb",
@@ -59,8 +43,7 @@ fn compress_blocks(state: &mut [u32; 8], blocks: &[Block]) {
     if mode == MODE_GENERIC {
         return sha2::compress256(state, blocks);
     }
-    // SAFETY: `GenericArray<u8, U64>` has the layout of `[u8; 64]`, so the
-    // blocks are `blocks.len() * 64` contiguous initialised bytes.
+    // SAFETY: `GenericArray<u8, U64>` has the layout of `[u8; 64]`, so the blocks are `blocks.len() * 64` contiguous initialised bytes.
     let bytes = unsafe { core::slice::from_raw_parts(blocks.as_ptr().cast::<u8>(), blocks.len() * 64) };
     match mode {
         MODE_HOOK => {
@@ -71,8 +54,7 @@ fn compress_blocks(state: &mut [u32; 8], blocks: &[Block]) {
             }
         }
         // arch-only: riscv64 extension arms; other ISAs fall to `_`.
-        // SAFETY (both riscv arms): set only by `select_riscv`, after cpu@0
-        // declared the extension and the path passed the self-test.
+        // SAFETY (both riscv arms): set only by `select_riscv`, after cpu@0 declared the extension and the path passed the self-test.
         #[cfg(all(target_arch = "riscv64", not(feature = "no-bitmanip")))]
         MODE_ZBB => unsafe { rv::blocks_zbb(state, bytes) },
         #[cfg(all(target_arch = "riscv64", not(feature = "no-bitmanip")))]
@@ -87,10 +69,7 @@ const ABC_DIGEST: Digest = [
     0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
 ];
 
-/// FIPS 180-4 / NIST CAVP two-block messages (56 and 112 bytes) and 1,000
-/// bytes of `(i * 31 + 7) mod 256`, with digests computed off-target
-/// (Python hashlib): known answers that do not come from this file's
-/// template, so a bug shared by the fast and the generic path still fails.
+/// Known answers computed off-target (Python hashlib), not from this file: the 56- and 112-byte FIPS 180-4 / NIST CAVP messages, and 1,000 bytes of `(i * 31 + 7) mod 256`. A bug shared by the fast and generic paths still fails.
 const KAT_56: &[u8] = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
 const KAT_56_DIGEST: Digest = [
     0x24, 0x8d, 0x6a, 0x61, 0xd2, 0x06, 0x38, 0xb8, 0xe5, 0xc0, 0x26, 0x93, 0x0c, 0x3e, 0x60, 0x39,
@@ -107,13 +86,11 @@ const KAT_PATTERN_DIGEST: Digest = [
     0x58, 0x02, 0xd9, 0xf8, 0x75, 0xab, 0xa1, 0x4c, 0x8c, 0xb4, 0xd1, 0xa1, 0x88, 0xad, 0xa1, 0x79,
 ];
 
-/// The self-test buffer, 8-aligned so that offsets 0, 4 and 1 give an
-/// 8-aligned, a 4-aligned and an odd start.
+/// 8-aligned so offsets 0, 4 and 1 are an 8-aligned, a 4-aligned and an odd start.
 #[repr(align(8))]
 struct TestMsg([u8; KAT_PATTERN_LEN + 8]);
 
-/// `want` for `msg`, one-shot and fed in uneven `update` pieces (a partial
-/// buffer fill, whole blocks from the input, a block straddling the buffer).
+/// `want` for `msg`, one-shot and in uneven `update` pieces: a partial fill, whole blocks, and a block split across the buffer.
 fn known_answer(msg: &[u8], want: &Digest) -> bool {
     if sha256(msg) != *want {
         return false;
@@ -131,11 +108,8 @@ fn known_answer(msg: &[u8], want: &Digest) -> bool {
     h.finalize() == *want
 }
 
-/// The selected path against known answers ("abc"; the 56- and 112-byte
-/// FIPS messages and a 1,000-byte message, each at an 8-aligned, a
-/// 4-aligned and an odd start, one-shot and streamed), then against the
-/// generic code on the padding boundaries (55/56: one or two final blocks;
-/// 63/64/65: around a whole block) at the same three starts.
+/// Known answers ("abc", the 56- and 112-byte FIPS messages, 1,000 bytes) at an 8-aligned, a 4-aligned and an odd start, one-shot and streamed.
+/// Then the generic code on the padding boundaries (55/56: one or two final blocks; 63/64/65: around a whole block) at those starts.
 fn self_test() -> bool {
     if sha256(b"abc") != ABC_DIGEST {
         return false;
@@ -174,10 +148,8 @@ fn self_test() -> bool {
     true
 }
 
-/// Install a platform block function (aarch64: the ARMv8 SHA-2
-/// instructions, wrapped by the kernel so the SIMD registers are free). Kept
-/// only if it passes the self-test; returns whether it did. Boot only,
-/// before anything else hashes.
+/// Install a platform block function (aarch64: the ARMv8 SHA-2 instructions, wrapped by the kernel so the SIMD registers are free). Kept only if it passes the self-test. Returns whether it did.
+/// Boot only, before anything else hashes.
 pub fn select_hook(f: BlocksFn) -> bool {
     HOOK.set(f);
     MODE.store(MODE_HOOK, Ordering::Release);
@@ -188,21 +160,16 @@ pub fn select_hook(f: BlocksFn) -> bool {
     false
 }
 
-/// Back to the portable path, for good: a CPU that came up after [`select_hook`]
-/// lacks the hook's instructions. Needs no write to the sealed hook.
+/// Back to the portable path, for good: a CPU that came up after [`select_hook`] lacks the hook's instructions. Needs no write to the sealed hook.
 pub fn select_generic() {
     MODE.store(MODE_GENERIC, Ordering::Release);
 }
 
-/// riscv64: Zknh, else Zbb, else generic, from what every CPU declares. Returns
-/// the backend kept. Boot only, before anything else hashes.
-// arch-only: an optional riscv64 extension path (Zbb/Zknh), probed at boot;
-// every other ISA takes the portable code or the select_hook path
-// (aarch64 SHA2 CE, x86_64 SHA-NI).
+/// riscv64: Zknh, else Zbb, else generic, from what every CPU declares. Returns the backend kept. Boot only, before anything else hashes.
+// arch-only: an optional riscv64 extension path (Zbb/Zknh), probed at boot; every other ISA takes the portable code or the select_hook path (aarch64 SHA2 CE, x86_64 SHA-NI).
 #[cfg(all(target_arch = "riscv64", not(feature = "no-bitmanip")))]
 pub fn select_riscv(zbb: bool, zknh: bool) -> &'static str {
-    // Zknh's path is compiled with Zbb on as well (rev8 word loads, and the
-    // code generator may pick other Zbb forms), so it needs both.
+    // Zknh's path is compiled with Zbb on as well (rev8 word loads, and the code generator may pick other Zbb forms), so it needs both.
     for (on, mode) in [(zknh && zbb, MODE_ZKNH), (zbb, MODE_ZBB)] {
         if on {
             MODE.store(mode, Ordering::Release);

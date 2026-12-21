@@ -1,30 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The one source of the Linux calls the personality answers: number, name,
-//! the native calls its translation may reach, a class and a note. The
-//! `nr` constants, [`TABLE`] (what `linux.rs` and the ring-3 runtime answer,
-//! and what every Linux image's seccomp profile is derived from) and the
-//! table in `Documentation/linux-syscalls.md` all come from the one list
-//! below; `tests/host/linux-abi-tests` fails when the document, the handlers'
-//! `reach(..)` calls or the runtime's numbers drift from it.
-//!
-//! A number that is not here answers `-ENOSYS` and is tallied
-//! ([`crate::tally`]): no call is added without the evidence the tally gives.
+//! Linux calls the personality answers: number, name, native reach, class, note.
+//! The `nr` constants, [`TABLE`], and `Documentation/linux-syscalls.md` come from the list below. `linux.rs`, the ring-3 runtime, and every image's seccomp profile read [`TABLE`].
+//! `tests/host/linux-abi-tests` fails if the document, the `reach(..)` calls, or the runtime's numbers drift.
+//! A number that is not here answers `-ENOSYS` and is tallied ([`crate::tally`]).
 
 use azos_abi::syscall_nr as k;
 
-/// Why a Linux call is, or is not, in the table.
+/// Why a Linux call is in the table, or refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
-    /// Answered in full for what the measured binaries (musl programs,
-    /// BusyBox) ask of it.
+    /// Answered in full for the measured binaries (musl, BusyBox).
     Needed,
-    /// Answered in a reduced shape (a subset of its requests, or by one of the
-    /// two hosts only); the rest waits for the tally of unanswered calls to
-    /// show a binary that needs it.
+    /// A reduced shape. The rest waits on the tally of unanswered calls.
     Deferred,
-    /// Refused by design, whatever a binary asks: the personality never
-    /// answers it, so it stays out of [`TABLE`] and appears only here.
+    /// Refused by design: out of [`TABLE`], listed only here.
     Never,
 }
 
@@ -43,14 +33,12 @@ impl Class {
 pub struct Syscall {
     pub nr: u64,
     pub name: &'static str,
-    /// The native numbers its translation may reach (empty: answered from the
-    /// personality's own state, or from a capability the task already holds).
+    /// Native numbers the translation may reach. Empty: own state, or a capability the task already holds.
     pub native: &'static [u16],
     /// The same numbers by name, for the documents and the scan of `linux.rs`.
     pub native_names: &'static [&'static str],
     pub class: Class,
-    /// Where `linux.rs` makes the `reach(..)` calls for it: a function, or
-    /// `arm:NAME` for the arm of `dispatch_slow` that answers `nr::NAME`.
+    /// Where `linux.rs` calls `reach(..)`: a function, or `arm:NAME` for the `dispatch_slow` arm of `nr::NAME`.
     pub handlers: &'static [&'static str],
     pub note: &'static str,
 }
@@ -58,13 +46,12 @@ pub struct Syscall {
 macro_rules! syscalls {
     ($( $konst:ident = $num:literal, $name:literal, $class:ident,
         [$($nat:ident),*], [$($h:literal),*], $note:literal; )*) => {
-        /// Linux syscall numbers (asm-generic; riscv64 and aarch64 alike).
+        /// Linux syscall numbers (asm-generic; riscv64 and aarch64).
         pub mod nr {
             $( pub const $konst: u64 = $num; )*
         }
 
-        /// Every Linux number the personality answers. Anything not listed
-        /// answers `-ENOSYS` and is tallied.
+        /// Every Linux number the personality answers. Anything else is `-ENOSYS` and is tallied.
         pub const TABLE: &[Syscall] = &[
             $( Syscall {
                 nr: $num,
@@ -133,16 +120,15 @@ syscalls! {
     MMAP = 222, "mmap", Deferred, [SYS_MO_MAP, SYS_INVOKE], ["sys_mmap", "sys_mmap_file"], "Anonymous private maps through the memory-object calls; a file map through `SYS_INVOKE`. Never executable, never `MAP_FIXED`.";
     MPROTECT = 226, "mprotect", Needed, [SYS_INVOKE], ["arm:MPROTECT"], "The pages' read and write permissions, exactly, through `SYS_INVOKE`/`DOMAIN_MPROTECT`; never execute.";
     WAIT4 = 260, "wait4", Needed, [SYS_INVOKE], ["sys_wait4"], "Reaps a child of the process.";
+    GETRANDOM = 278, "getrandom", Deferred, [], ["sys_getrandom"], "At most 256 bytes per call. Strict reads return `-EAGAIN` until seeded, including blocking reads. Only `GRND_INSECURE` with `ENTROPY_UNSEEDED_FAIL_CLOSED` off permits weak bytes.";
 }
 
-/// The native numbers Linux call `n` may reach, or `None` if the personality
-/// does not answer `n` (it gets `-ENOSYS`).
+/// Native numbers Linux call `n` may reach. `None`: the personality does not answer `n` (`-ENOSYS`).
 pub fn native_reach(n: u64) -> Option<&'static [u16]> {
     TABLE.iter().find(|e| e.nr == n).map(|e| e.native)
 }
 
-/// The Linux number of the call named `name` (`"openat"`), for the
-/// derivation in `tests/host/seccomp-tests`.
+/// Linux number of the call named `name` (`"openat"`), for `tests/host/seccomp-tests`.
 pub fn number_of(name: &str) -> Option<u64> {
     TABLE.iter().find(|e| e.name == name).map(|e| e.nr)
 }

@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Runtime hooks defined in files of this area (tools/lint/hooks_lint.py).
+crates/drivers/console/src/uart_console.rs	MIRROR	-	trait-pending	azos_console after the drv_sys split
+crates/drivers/console/src/uart_console.rs	RT_CALLER_FN	-	trait-pending	azos_console after the drv_sys split
+crates/drivers/console/src/uart_console.rs	RT_WIRE_CHECK_FN	-	trait-pending	azos_console after the drv_sys split
+crates/drivers/console/src/uart_console.rs	TEE	-	trait-pending	azos_console after the drv_sys split
+crates/drivers/console/src/uart_console.rs	WAIT_VETO_FN	-	trait-pending	azos_console after the drv_sys split
+crates/drivers/console/src/uart_console.rs	set_rt_console_hooks	kernel/src/boot/rt/mod.rs	trait-pending	azos_console after the drv_sys split

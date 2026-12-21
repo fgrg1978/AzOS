@@ -13,7 +13,11 @@ net-queue-no-end-ring = []
 net-queue-no-full-ring = []
 # ...a batch is closed only on NICs still in the table; a USB slot keeps its doorbell state.
 net-queue-gated-end = []
+# dwmac.rs canary (the transmit reclaim frees a completion on a frame never announced to the device): the gate's host row only.
+dwmac-tx-announced-canary = []
 net-queue-no-slot-reset = []
+# e1000e.rs canary (the transmit reclaim frees a completion on a descriptor never handed to the controller): the gate's host row only.
+nic-tx-announced-canary = []
 # The SoC driver sets, forwarded by the kernel's `starfive` / `spacemit` (Kconfig SOC_STARFIVE, SOC_SPACEMIT).
 starfive = []
 spacemit = []

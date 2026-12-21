@@ -1,19 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Whether a verified package may run on this device, and the rows it adds.
-//!
-//! [`Device`] is the hardware class, the ABI and the level of each
-//! interface. Rows are merged into the topology and judged by the same
-//! `Topology::admission_check` as a signed CAPS.TOM, so neverallow,
-//! scheduling, one writer per motor and real-time admission apply. A row may
-//! also ask only for what its signer's ceiling allows: warrants, real time
-//! (a reservation, the band, locked or huge memory, a ring poller), the
-//! auditor role (`auditor = true`), and frames across all instances.
-//!
-//! A refusal rolls `topo` back. An admission leaves the new rows in place.
-//! They borrow the rows text, so [`admit`] takes that text from the caller.
-//! Someone merging several packages keeps each text where the next read will
-//! not overwrite it.
+//! Same `Topology::admission_check` as a signed CAPS.TOM, plus the signer's ceiling.
+//! A refusal rolls `topo` back. Rows borrow the caller's text, so a later read must not overwrite it.
 
 use azos_topology::{parse_caps, Topology};
 
@@ -26,20 +14,11 @@ use crate::Refusal;
 pub struct Device<'d> {
     /// The hardware class (Kconfig `HWCLASS`, [`HwClass::THIS`]).
     pub hwclass: HwClass,
-    /// The ABI version the device serves (`azos_abi::ABI_VERSION`, the
-    /// `major.minor` word): a package of its major and a minor no newer is
-    /// admitted.
+    /// `azos_abi::ABI_VERSION`: same major, and a minor no newer than the device.
     pub abi: u32,
-    /// The security epoch floor in force (`azos_ota`: BOOTMETA's
-    /// `min_sec_epoch`, lifted by the hardware floor): a package signed
-    /// against a lower epoch is refused. The ring-3 installer cannot read it
-    /// and passes 0. The boot-time apply (`kernel/src/boot/pkg_apply.rs`)
-    /// passes the real one.
+    /// BOOTMETA `min_sec_epoch`, lifted by the hardware floor. Callers that cannot read it pass 0.
     pub epoch_floor: u32,
-    /// The interfaces this device serves and the level of each: what a
-    /// package's `[api]` is checked against. The caller builds it from the IDL
-    /// interfaces it links (`<Name>Idl::LEVEL`), so it cannot name an
-    /// interface that does not exist.
+    /// Served interface names and levels, used to check the package's `[api]` requirements.
     pub api: &'d [(&'d str, u32)],
 }
 
@@ -65,9 +44,7 @@ pub struct Admitted {
     pub rows: usize,
 }
 
-/// Every section of the rows text must be `[task.NAME]`. A section starts
-/// where the first non-blank byte is `[`. A grant list continues on lines
-/// that begin with `{` or `]`, never `[`.
+/// Every section must be `[task.NAME]`. Grant-list continuation lines begin with `{` or `]`.
 fn only_task_sections(rows: &[u8]) -> bool {
     rows.split(|&b| b == b'\n').all(|l| {
         let l = &l[l.iter().position(|&b| b != b' ' && b != b'\t').unwrap_or(l.len())..];
@@ -75,8 +52,7 @@ fn only_task_sections(rows: &[u8]) -> bool {
     })
 }
 
-/// Admit `v` on `dev`, merging `rows` (the package's rows text, `v.pkg.rows`
-/// or a copy of it that lives as long as `topo`) into `topo`.
+/// Merge the signed rows into `topo`. Pass `v.pkg.rows` or a byte-for-byte copy that lives as long as `topo`.
 pub fn admit<'a>(
     v: &Verified<'_, 'a>,
     rows: &'a [u8],
@@ -116,8 +92,7 @@ fn merge<'a>(v: &Verified<'_, 'a>, rows: &'a [u8], topo: &mut Topology<'a>) -> R
     parse_caps(rows, topo).map_err(Refusal::Rows)?;
     let rows = topo.tasks_len() - first_row;
 
-    // One row per image, matched by name. A repeated name would leave an
-    // image without a row.
+    // One row per image, by name. A repeated name would leave an image without a row.
     if rows == 0
         || rows != meta.images().len()
         || !topo.tasks()[first_row..].iter().all(|t| meta.images().iter().any(|i| i.name.as_bytes() == t.name.as_bytes()))
@@ -133,24 +108,19 @@ fn merge<'a>(v: &Verified<'_, 'a>, rows: &'a [u8], topo: &mut Topology<'a>) -> R
                 return Err(Refusal::OutsideWarrants { row: r as u16, grant: g as u16 });
             }
         }
-        // A name is authority: the name server lends a held endpoint (`term`,
-        // say) to any row that imports it, so an import is held to the
-        // signer's ceiling like an `endpoint` grant of that name.
+        // An import borrows a held endpoint, so the signer's ceiling caps it like an endpoint grant.
         for (m, name) in topo.imports_of(task).iter().enumerate() {
             if !cfg!(feature = "pkg-import-canary") && !topo.signer_covers_import(signer, name) {
                 return Err(Refusal::OutsideImports { row: r as u16, import: m as u16 });
             }
         }
-        // So is a received name: the shell offers the terminal it lends a job to
-        // every program it starts, and moves it into any row that receives it.
+        // A received name is the same: a lent endpoint is moved into any row that receives it.
         for (m, name) in topo.receives_of(task).iter().enumerate() {
             if !cfg!(feature = "pkg-receive-canary") && !topo.signer_covers_import(signer, name) {
                 return Err(Refusal::OutsideReceives { row: r as u16, receive: m as u16 });
             }
         }
-        // Real time, in the broad sense: a reservation, a priority in the
-        // band, memory pinned for the task's life, a poller that spins for
-        // the ring. All of it is the owner's to give, with `rt = true`.
+        // These are real time. Only the signer's ceiling grants them.
         let rt = task.profile != azos_topology::SchedProfile::NONE
             || topo.row_band_entry(ti) != azos_topology::BandEntry::NotBand
             || task.mem_locked
@@ -159,15 +129,11 @@ fn merge<'a>(v: &Verified<'_, 'a>, rows: &'a [u8], topo: &mut Topology<'a>) -> R
         if rt && !signer.rt {
             return Err(Refusal::RealTime(r as u16));
         }
-        // The auditor role lets a row read the sealed log's ring (the record
-        // objects' `neverallow` exception): certifying an auditor is the
-        // owner's act, through the signer's ceiling, never the package's.
+        // The auditor reads the sealed log past `neverallow`. Only the signer's ceiling grants it.
         if task.auditor && !signer.auditor && !cfg!(feature = "pkg-auditor-ceiling-canary") {
             return Err(Refusal::Auditor(r as u16));
         }
-        // The ceiling is the row's whole budget: every instance, as far as its
-        // requests may grow it (`mem_pages_max`), and the 2 MiB leaves of a
-        // huge region (256 pages a MiB) as well.
+        // The ceiling covers every instance, growth to `mem_pages_max`, and 256 pages per huge MiB.
         let base = if task.mem_pages == 0 { azos_topology::RING3_DEFAULT_PAGES } else { task.mem_pages } as u64;
         let one = base.max(task.mem_pages_max as u64);
         let frames = (one + task.mem_huge_mib as u64 * 256) * task.instance_count() as u64;

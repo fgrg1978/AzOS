@@ -31,6 +31,10 @@ name = "azos_common"
 version = "0.1.0"
 
 [[package]]
+name = "azos_crng"
+version = "0.1.0"
+
+[[package]]
 name = "azos_devif"
 version = "0.1.0"
 dependencies = [
@@ -92,6 +96,7 @@ version = "0.1.0"
 dependencies = [
  "azos_abi",
  "azos_bytepipe",
+ "azos_crng",
  "azos_devif",
  "azos_idl",
  "azos_ktest",

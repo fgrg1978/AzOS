@@ -147,7 +147,7 @@ fn kick(tid: &AtomicU32) {
 }
 
 fn isa() -> &'static str {
-    if cfg!(target_arch = "riscv64") { "riscv64" } else { "aarch64" }
+    crate::boot_hooks::ISA
 }
 
 /// `oneshot-canary` only: half a microsecond added to each period, so over

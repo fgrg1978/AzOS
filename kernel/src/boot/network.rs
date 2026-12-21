@@ -6,6 +6,10 @@ use crate::*;
 
 #[inline(always)]
 pub(crate) fn start_network() {
+    if !super::network_allowed() {
+        kprintln!("[NET] off: entropy pool unseeded");
+        return;
+    }
     #[cfg(all(feature = "net", feature = "starfive"))]
     {
         // The board Ethernet is the Synopsys DesignWare QoS MAC (gmac0).
@@ -48,7 +52,7 @@ pub(crate) fn start_network() {
                 azos_recovery::ota_recv_task_entry,
                 port as usize,
                 azos_sched::NET_POLL_PRIORITY,
-                place::pin(place::OTA_RECV),
+                azos_sched::place::pin(azos_sched::place::OTA_RECV),
             );
             kprintln!("[OTA] Auto-recv task created on port {} (early)", port);
         }

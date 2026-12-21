@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The power-domain framework: domains a provider switches on and off,
-//! reference-counted, and the consumer lookup of `power-domains` /
-//! `power-domain-names`. The first user powers the domain on, the last one
-//! powers it off. Domains do not nest here (no `power-domains` on a domain
-//! node); a SoC with nested domains orders them in its provider.
+//! Reference-counted power domains. The first user powers one on. The last user powers it off.
+//! Domains do not nest here: a domain node has no `power-domains` of its own. A SoC with nested domains orders them in its provider.
 
 use crate::consumer::{self, Entry, Sel};
 use crate::effect::{self, issue, Class, Effect, EffectSink, Op};
@@ -20,7 +17,6 @@ pub struct Pd {
     pub id: u8,
 }
 
-/// One power controller.
 pub trait PowerDomainOps {
     /// Domain ids are `0..count()`.
     fn count(&self) -> u32;
@@ -59,12 +55,12 @@ impl<'p> PowerDomains<'p> {
         Ok(i as u8)
     }
 
-    /// The domain `sel` of `consumer`'s `power-domains` property.
+    /// Domain `sel` in `consumer`'s `power-domains` list.
     pub fn get(&self, fdt: &Fdt<'_>, consumer: NodeId, sel: Sel<'_>) -> Result<Pd> {
         self.from_entry(&consumer::lookup(fdt, consumer, "power-domains", "power-domain-names", "#power-domain-cells", sel)?)
     }
 
-    /// The domain a resolved entry of the list names.
+    /// The domain named by an already-resolved list entry.
     pub fn from_entry(&self, e: &Entry<'_>) -> Result<Pd> {
         let prov = self
             .slots
@@ -94,7 +90,7 @@ impl<'p> PowerDomains<'p> {
             .unwrap_or(0)
     }
 
-    /// Take a reference; the first one powers the domain on.
+    /// Take a reference. The first one powers the domain on.
     pub fn on(&mut self, fx: &mut dyn EffectSink, d: Pd) -> Result<()> {
         let refs = self.refs(d);
         if refs == 0 {
@@ -105,7 +101,7 @@ impl<'p> PowerDomains<'p> {
         Ok(())
     }
 
-    /// Drop a reference; the last one powers the domain off.
+    /// Drop a reference. The last one powers the domain off.
     pub fn off(&mut self, fx: &mut dyn EffectSink, d: Pd) -> Result<()> {
         let refs = self.refs(d);
         if refs == 0 {

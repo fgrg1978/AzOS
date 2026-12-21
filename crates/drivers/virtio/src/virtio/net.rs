@@ -1,30 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// VirtIO Network driver — port of virtio_net_init / virtio_net_send / recv.
-///
-/// Two transports behind one set of free functions (`post`, `ring`, `reap_rx`,
-/// `get_mac`, `is_ready`, and `VirtioNetQueue` over them):
-///
-///  * virtio-MMIO ([`init`]): probes the QEMU `virt` MMIO window for a net
-///    device (device_id = 1). Polled until the kernel wires the transport's
-///    line ([`enable_mmio_irq`], Kconfig `NET_RX_IRQ`); then RX runs in the
-///    same gated IRQ mode as virtio-pci with MSI, through [`mmio_irq`].
-///  * virtio-pci modern ([`init_pci`], `pci` feature): a `1af4:1041`
-///    function found by the kernel's bus-0 enumeration. With an MSI route
-///    (riscv64 AIA/IMSIC, aarch64 GICv3 ITS) it runs in IRQ mode: MSI-X
-///    vector 0 = config change, 1 = RX queue, 2 = TX queue, and
-///    [`reap_rx`] does not read the RX ring until [`msi_irq`] has seen
-///    an RX vector. Without a route (plain riscv64 `virt`, PLIC) it runs
-///    polled, exactly like MMIO — no INTx wiring.
-///
-/// Both set up RX queue (0) and TX queue (1). `init_pci` runs first when a
-/// PCI NIC is present; `init` then returns `Ok` without probing MMIO.
-///
-/// A transmit ring whose announced frames the device takes none of for
-/// Kconfig `NET_TX_TIMEOUT_MS` (time the guest ran) is a wedged NIC: the
-/// timeout policy (`azos_drv_api::recovery`) resets the device and programs it
-/// again over the same rings and buffers, once per boot, then stops it for
-/// good ([`tx_timed_out`]); `net-timeout` decision records.
+//! Only one NIC owns the interface. MMIO polls until the kernel wires its interrupt line.
+//! PCI polls when it has no MSI-X route.
 
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -33,7 +10,7 @@ use azos_dma::Direction;
 use super::{
     Dma, VirtioDev, Virtq,
     VIRTIO_DEV_NET,
-    VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
+    VIRTQ_DESC_F_WRITE,
     probe, virtq_init_sized, virtq_reprogram,
     virtq_alloc_desc, virtq_free_desc, virtq_poll,
     virtq_publish, virtq_has_used, virtq_set_avail_flags, VIRTQ_AVAIL_F_NO_INTERRUPT,
@@ -45,62 +22,25 @@ use super::{
 use azos_drv_api::recovery::{Class, Recovery, StallClock, TxWatch, Verdict, STALL_GAP_US, TX_LOOK_US};
 use azos_sync::SpinLock;
 
-// ---- VirtIO Net header (prepended to every packet) ----
-//
-// struct virtio_net_hdr { flags u8, gso_type u8, hdr_len u16, gso_size u16,
-// csum_start u16, csum_offset u16 [, num_buffers u16] }.
-//
-// The header length is NOT a constant of this driver; it is a property of
-// what was negotiated with the device (virtio 1.2 §5.1.6.1):
-//   * legacy transport (MMIO version 1, no VIRTIO_F_VERSION_1): 10 bytes —
-//     `num_buffers` is only present when VIRTIO_NET_F_MRG_RXBUF is
-//     negotiated, and this driver never asks for it;
-//   * modern transport (MMIO version 2): `virtio_init_device` MUST accept
-//     VIRTIO_F_VERSION_1 to get FEATURES_OK at all, and once VERSION_1 is
-//     negotiated `num_buffers` is ALWAYS present — 12 bytes — whether or
-//     not MRG_RXBUF is.
-// The old comment here said "10 bytes, confirmed empirically by inspecting
-// raw RX bytes"; that was confirmed on the legacy transport only (every
-// riscv64 gate row boots without `-global virtio-mmio.force-legacy=false`).
-// The aarch64 rows boot the modern transport, and with a 10-byte header
-// there every TX frame went out with its first two Ethernet bytes eaten as
-// `num_buffers` and every RX frame was parsed two bytes early: DHCP
-// DISCOVER "sent", never answered (gate 182e; the same image
-// got a lease the moment the flag was dropped).
 use azos_virtio_proto::net::{HDR_BYTES as NET_HDR_MODERN, HDR_BYTES_LEGACY as NET_HDR_LEGACY};
 
-/// Header length on the wire for this device, decided by the transport
-/// `virtio_init_device` negotiated with (see the block comment above).
+/// Modern headers always include `num_buffers`. Legacy headers omit it because we never negotiate mergeable RX buffers.
 #[inline]
 fn net_hdr_size(dev: &VirtioDev) -> usize {
     if dev.version == 1 { NET_HDR_LEGACY } else { NET_HDR_MODERN }
 }
 
-// ---- RX buffers ----
-
 const RX_BUF_SIZE: usize = 1526; // 1514 ETH + 12 VirtIO net hdr (with padding)
-/// Kconfig `NET_VIRTIO_RXQ_SIZE`: the RX ring size requested, and one
-/// buffer per entry (an RX frame takes one descriptor). Was
-/// `VIRTIO_QUEUE_SIZE / 2` = 8.
+/// Each posted RX buffer needs one descriptor.
 const NUM_RX_BUFS: usize = azos_limits::NET_VIRTIO_RXQ_SIZE as usize;
-
-// ---- TX buffers ----
 
 /// Max Ethernet frame we will transmit (no jumbo frames).
 const TX_BUF_SIZE: usize = 1514;
-/// One slot per descriptor index so a frame's buffer is identified by the very
-/// descriptor that references it — no separate allocator, and the buffer is
-/// live for exactly as long as the device owns the descriptor. Kconfig
-/// `NET_VIRTIO_TXQ_SIZE` (was `VIRTIO_QUEUE_SIZE` = 16): two descriptors
-/// per frame, so half of it is frames in flight.
+/// The payload descriptor indexes its staging buffer until completion. Each frame also needs a header descriptor.
 const NUM_TX_BUFS: usize = azos_limits::NET_VIRTIO_TXQ_SIZE as usize;
-/// Kconfig `NET_VIRTIO_EVENT_IDX`: offer VIRTIO_F_EVENT_IDX on the modern
-/// transports (virtio-mmio version 2, virtio-pci).
 const EVENT_IDX_WANTED: bool = azos_limits::NET_VIRTIO_EVENT_IDX;
 
-/// Queue counters, all since boot. `*_doorbells` are the MMIO notify
-/// writes actually issued; `*_skipped` the ones the device's NO_NOTIFY
-/// made unnecessary; `tx_frames / tx_doorbells` is frames per doorbell.
+/// Counters since boot. A skipped doorbell means the device suppressed the notification.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NetQueueStats {
     pub tx_frames: u64,
@@ -124,8 +64,6 @@ struct NetState {
     dev:     VirtioDev,
     rxq:     Virtq,
     txq:     Virtq,
-    /// The DMA domain the NIC sits in; the bus addresses of [`TX_BUFS`] and
-    /// of the constant TX header (the RX buffers' is [`RX_BUS`]).
     dma:     Dma,
     tx_bus:  u64,
     tx_hdr_bus: u64,
@@ -133,13 +71,9 @@ struct NetState {
     ready:   bool,
     /// Frames dropped because the TX ring was still full after reclaiming.
     tx_dropped: u32,
-    /// virtio-pci only: CPU address of the notify register of queue 0 (RX)
-    /// and 1 (TX), written with the queue index as a 16-bit store. 0 on
-    /// the MMIO transport, which notifies through `dev.base` instead —
-    /// the value doubles as the transport discriminator.
+    /// Per-queue PCI notify addresses. Zero selects the MMIO doorbell.
     notify: [usize; 2],
-    /// IRQ mode (virtio-pci with an MSI route): RX is read only after an
-    /// RX MSI, and TX completions interrupt only while `tx_cb_on`.
+    /// RX draining is interrupt-driven on either transport once its route is wired.
     irq: bool,
     /// IRQ mode: TX completion interrupts currently requested (the ring
     /// filled up; the next reclaim switches them off again).
@@ -148,8 +82,7 @@ struct NetState {
     tx_pending: u16,
     /// RX buffers re-posted since the last doorbell decision.
     rx_pending: u16,
-    /// IRQ mode: RX interrupts currently wanted (`rxq avail.flags` = 0).
-    /// Off while a pass drains the ring, back on when it finds it empty.
+    /// RX interrupts stay disabled while the ring is being drained.
     rx_irq_on: bool,
     /// Runtime canary `net-event-idx-flags`: with EVENT_IDX negotiated,
     /// interrupts are still switched with `avail.flags`, which the device
@@ -218,24 +151,19 @@ unsafe impl Send for NetState {}
 
 static NET: SpinLock<NetState> = SpinLock::new(NetState::zeroed());
 
-/// Live, being reset after a wedged transmit ring, or latched dead (the
-/// timeout policy, Kconfig `DEVICE_TIMEOUT_RESETS`). One for both transports:
-/// the driver serves one interface.
+/// Both transports share a recovery budget because the driver serves one interface.
 static RECOVERY: Recovery = Recovery::new(Class::Net, "virtio-net", azos_limits::DEVICE_TIMEOUT_RESETS as u8);
 /// The time the guest did not run while frames sat in the transmit ring.
 static STALL: StallClock = StallClock::new();
 
-/// The stall clock looks at the device now: the tick, and its credit.
 fn look() -> (u64, u64) {
     let t = azos_time::now();
     STALL.observe(t, STALL_GAP_US * azos_time::TIMER_FREQ / 1_000_000);
     (t, STALL.credit())
 }
 
-/// The RX buffers, outside `NET` (IO-QUEUES N2 step 2): a frame popped off
-/// the used ring is handed to the stack in place, with no lock held, and
-/// its buffer goes back on the ring under `NET` afterwards ([`reap_rx`]).
-/// Buffer `b` belongs to descriptor `b` for good (see [`reap_rx`]).
+/// RX buffers live outside `NET` so the stack can borrow them while the lock is released.
+/// Each descriptor owns the buffer at the same index.
 #[repr(C, align(4096))]
 struct RxBufs(core::cell::UnsafeCell<[RxBuf; NUM_RX_BUFS]>);
 
@@ -245,7 +173,6 @@ struct RxBufs(core::cell::UnsafeCell<[RxBuf; NUM_RX_BUFS]>);
 #[repr(C, align(128))]
 struct RxBuf([u8; RX_BUF_SIZE]);
 
-/// Distance between two RX buffers (their size, rounded up to the alignment).
 const RX_STRIDE: u64 = core::mem::size_of::<RxBuf>() as u64;
 
 /// The bus address of RX buffer 0, set when the buffers are mapped (they are
@@ -289,9 +216,6 @@ fn tx_buf_ptr(idx: usize) -> *mut u8 {
     unsafe { (TX_BUFS.0.get() as *mut [u8; TX_BUF_SIZE]).add(idx) as *mut u8 }
 }
 
-/// Map the NIC's static buffers through `dma` and remember where the device
-/// finds them: the RX buffers (the device writes), the TX staging buffers and
-/// the constant header (it reads).
 fn map_buffers(net: &mut NetState, dma: Dma) -> Result<(), ()> {
     net.dma = dma;
     RX_BUS.store(
@@ -319,7 +243,6 @@ fn rx_buf_ptr(b: usize) -> *mut u8 {
     unsafe { (RX_BUFS.0.get() as *mut RxBuf).add(b) as *mut u8 }
 }
 
-/// What the device is given for RX buffer `b`.
 #[inline(always)]
 fn rx_buf_dma(b: usize) -> u64 {
     RX_BUS.load(Ordering::Relaxed) + b as u64 * RX_STRIDE
@@ -331,8 +254,6 @@ fn rx_buf_dma(b: usize) -> u64 {
 const RX_BATCH: usize = azos_limits::NET_RX_BATCH_MAX;
 const _: () = assert!(RX_BATCH >= 1 && RX_BATCH <= NUM_RX_BUFS);
 
-// ---- MSI-X (virtio-pci IRQ mode) ----
-//
 // Outside `NET`: `msi_irq` runs in interrupt context and must not take a
 // lock a task on the same hart may hold.
 
@@ -350,20 +271,13 @@ static MSI_ARMED: AtomicBool = AtomicBool::new(false);
 /// What the kernel's interrupt path passes to [`msi_irq`] for each vector
 /// (`MsiRoute::isr_token`): an IMSIC identity, or an LPI slot.
 static MSI_TOKEN: [AtomicU32; NUM_VECTORS] = [const { AtomicU32::new(0) }; NUM_VECTORS];
-/// Per-vector count of interrupts [`msi_irq`] accepted.
 static MSI_COUNT: [AtomicU32; NUM_VECTORS] = [const { AtomicU32::new(0) }; NUM_VECTORS];
-/// RX gate. Starts (and on the MMIO/polled paths stays) `true`. In IRQ
-/// mode `reap_rx` clears it when it finds the RX ring empty, and only an
-/// RX MSI sets it again: no RX-ring read happens without an interrupt.
+/// IRQ handlers open this gate. The polling path leaves it open.
 static RX_PENDING: AtomicBool = AtomicBool::new(true);
 /// `NetState::irq`, readable without the lock.
 static IRQ_MODE: AtomicBool = AtomicBool::new(false);
 
-/// TX completion interrupts. `false`: requested only while the ring is
-/// full (reclaim is lazy, in `post`), the same trade Linux virtio-net makes
-/// without napi_tx. `true`: one MSI per completed frame. A constant so the
-/// egress lane can be measured both ways from one source (measured: see
-/// `init_pci`'s `tx-irq=` boot line and the PCI-transport numbers).
+/// PCI normally requests TX interrupts only when the ring fills. Completions are reclaimed lazily.
 #[cfg(all(feature = "pci", target_os = "none"))]
 const TX_IRQ_ALWAYS: bool = false;
 
@@ -406,14 +320,11 @@ pub fn rx_irq_count() -> u32 {
         .wrapping_add(MMIO_IRQ_COUNT.load(Ordering::Relaxed))
 }
 
-/// `true` when the NIC is in IRQ mode (virtio-pci with MSI, or virtio-mmio
-/// with its line wired): the RX ring is read only after an RX interrupt,
-/// so whatever calls `net_poll` must be woken by one.
+/// When true, an RX interrupt must wake the task that drains the ring.
 pub fn irq_driven() -> bool {
     IRQ_MODE.load(Ordering::Relaxed)
 }
 
-/// "mmio", "pci-irq" or "pci-poll" once a NIC is up; "none" before.
 pub fn transport() -> &'static str {
     let net = NET.lock();
     if !net.ready {
@@ -427,20 +338,11 @@ pub fn transport() -> &'static str {
     }
 }
 
-// VirtIO-MMIO transport window — sourced from `super` (`virtio::mod`'s
-// ISA-selected `VIRTIO_MMIO_*`) rather than a local literal; was
-// `0x1000_1000..0x10008000` (8 slots) here only, now the same definition
-// `blk.rs`/`rng.rs` use.
 use super::VIRTIO_MMIO_BASE;
 use super::VIRTIO_MMIO_STRIDE;
 use super::VIRTIO_MMIO_COUNT as VIRTIO_MMIO_SLOTS;
 
-/// Bring up the VirtIO network device whose virtio-mmio transport is at
-/// `base`. Called by the hardware bus when it binds `virtio-net` to a
-/// device (`kernel/src/boot/hwbus.rs`). The driver serves one interface: `Err`
-/// when one is up already (a virtio-pci NIC brought up by `init_pci` owns the
-/// interface), for a window that is not a network device, and for a device
-/// whose bring-up fails.
+/// Bind the MMIO network device at `base`. Only one NIC can own the interface across both transports.
 pub fn init_at(base: usize) -> Result<(), ()> {
     let mut net = NET.lock();
     if net.ready {
@@ -453,15 +355,10 @@ pub fn init_at(base: usize) -> Result<(), ()> {
             return Err(());
         }
 
-        // Initialize the device
-        // EVENT_IDX on the modern transport only (Kconfig
-        // NET_VIRTIO_EVENT_IDX); the legacy one keeps the flags.
         let want = if EVENT_IDX_WANTED && dev.version != 1 { VIRTIO_F_EVENT_IDX } else { 0 };
         let accepted = unsafe { virtio_init_with(&mut dev, want) }?;
         net.accepted = accepted;
 
-        // The NIC's DMA domain, its buffers mapped through it, then the RX
-        // queue (0) and the TX queue (1).
         let dma = Dma::mmio(base);
         map_buffers(&mut net, dma)?;
         unsafe { virtq_init_sized(&mut dev, 0, &mut net.rxq, NUM_RX_BUFS, &dma) }?;
@@ -471,20 +368,7 @@ pub fn init_at(base: usize) -> Result<(), ()> {
         net.rxq.event_idx = ei;
         net.txq.event_idx = ei;
 
-        // Read MAC address from config space (bytes 0-5).
-        //
-        // `mmio_read` is a 32-bit access, so it must only be issued at 4-byte
-        // aligned offsets. The previous version looped `CONFIG + 0..6` and took
-        // the low byte of each result: offsets 1/2/3 are unaligned, the device
-        // rounds them down to offset 0, and the low byte of that word is always
-        // MAC[0]. It therefore produced [m0,m0,m0,m0,m4,m4] — for QEMU's
-        // default 52:54:00:12:34:56 that is 52:52:52:52:34:34, a MAC the guest
-        // never actually owns. SLIRP tolerated the bogus address, so it went
-        // unnoticed until two guests had to ARP for each other.
-        //
-        // Read the two aligned words instead and unpack. VirtIO MMIO config
-        // space is little-endian and RISC-V is LE, so byte n of the config
-        // space is byte n of the word, LSB first.
+        // Each MMIO read needs an aligned 32-bit offset. The six MAC bytes occupy two little-endian words.
         let w0 = unsafe { mmio_read(dev.base, super::VIRTIO_MMIO_CONFIG) };
         let w1 = unsafe { mmio_read(dev.base, super::VIRTIO_MMIO_CONFIG + 4) };
         net.mac[0] =  w0        as u8;
@@ -494,11 +378,9 @@ pub fn init_at(base: usize) -> Result<(), ()> {
         net.mac[4] =  w1        as u8;
         net.mac[5] = (w1 >>  8) as u8;
 
-        // DRIVER_OK
         let s = unsafe { mmio_read(dev.base, VIRTIO_MMIO_STATUS) };
         unsafe { mmio_write(dev.base, VIRTIO_MMIO_STATUS, s | VIRTIO_STATUS_DRIVER_OK) };
 
-        // Post every RX buffer, one doorbell for the lot.
         post_rx_buffers(&mut net);
         unsafe { virtq_notify_mmio(&dev, 0) };
 
@@ -514,21 +396,16 @@ pub fn init_at(base: usize) -> Result<(), ()> {
     }
 }
 
-/// Get the MAC address of the network interface.
 pub fn get_mac() -> [u8; 6] {
     NET.lock().mac
 }
 
-/// Returns true if the VirtIO net device was successfully initialized.
 pub fn is_ready() -> bool {
     NET.lock().ready
 }
 
-/// Take the NIC down for a system suspend: reset, its stop confirmed (it no
-/// longer touches its rings or buffers), and no frame sent or received until
-/// [`resume`] (`ready` is clear; send and receive check it under `NET`). The
-/// rings, buffers and mappings stay the driver's. `Err` for a NIC that is not
-/// up, and for one that never confirmed its reset (then stopped for good).
+/// A successful suspend confirms that DMA has stopped and retains the rings and mappings for [`resume`].
+/// A NIC that fails to confirm reset is taken down for good.
 pub fn suspend() -> Result<(), ()> {
     let mut net = NET.lock();
     if !net.ready {
@@ -544,9 +421,7 @@ pub fn suspend() -> Result<(), ()> {
     Ok(())
 }
 
-/// Bring the NIC back after [`suspend`]: both queues programmed over the
-/// memory they had and the RX ring filled again (the recovery reset's path);
-/// frames that sat in the transmit ring are dropped.
+/// Reuse the suspended NIC's queue memory. Frames pending on the TX ring are discarded.
 pub fn resume() -> Result<(), ()> {
     let mut net = NET.lock();
     if !net.suspended {
@@ -565,8 +440,7 @@ pub fn resume() -> Result<(), ()> {
 fn stop_confirmed(net: &mut NetState) -> bool {
     #[cfg(all(feature = "pci", target_os = "none"))]
     if let Some(dev) = net.pci.as_mut() {
-        dev.reset();
-        return wait_us(RESET_WAIT_US, || dev.status() == 0);
+        return dev.reset(&azos_time::Timebase);
     }
     if net.dev.base.is_null() {
         return false;
@@ -575,62 +449,40 @@ fn stop_confirmed(net: &mut NetState) -> bool {
     unsafe { super::reset_confirmed(net.dev.base) }
 }
 
-/// Free a completed TX chain (hdr -> data) starting at `head`.
-///
-/// `.next` must be read before each free: `virtq_free_desc` overwrites it to
-/// thread the descriptor back onto the free list.
-unsafe fn tx_reclaim_chain(net: &mut NetState, head: usize) {
-    let qsize = net.txq.num as usize;
-    let mut idx = head;
-    // Bounded and range-checked. `virtq_free_desc` scrubs the descriptor on
-    // free (`flags`/`addr`/`len` zeroed, `.next` rethreaded onto the free
-    // list), so a walk that reaches an already-freed descriptor sees no
-    // NEXT flag and terminates there instead of following the free list to
-    // the 0xFFFF terminator. The flags/next reads below still happen before
-    // the free, and the loop stays bounded by qsize as defence in depth
-    // against a duplicate completion from the device.
-    for _ in 0..qsize {
-        if idx >= qsize { return; }
-        let d = net.txq.desc.add(idx);
-        let has_next = (*d).flags & VIRTQ_DESC_F_NEXT != 0;
-        let next = (*d).next as usize;
-        virtq_free_desc(&mut net.txq, idx);
-        if !has_next { return; }
-        idx = next;
-    }
+/// Free the chain `post` published under `head`. `false`: `head` is no in-flight chain (a non-head, a repeat or a
+/// stale id), and nothing is freed.
+#[cfg(not(feature = "virtio-net-desc-walk-canary"))]
+fn tx_reclaim_chain(net: &mut NetState, head: usize) -> bool {
+    unsafe { super::virtq_reclaim_chain(&mut net.txq, head) }
 }
 
-/// Queue a raw Ethernet frame for transmission. `data` must include the
-/// Ethernet header; the VirtIO net header is prepended automatically.
-///
-/// Asynchronous: returns once the frame is queued, without waiting for the
-/// device to consume it. It previously spun on `virtq_poll` until each frame
-/// completed, with `NET.lock()` held. Two problems, both fixed here:
-///
-///  * **Deadlock.** The spin was unbounded and the lock blocked every other
-///    network path, RX draining included. Two of these kernels on one link
-///    wedge each other permanently: both fill the peer's pipe, both block in
-///    TX, and neither can drain the RX that would release the other.
-///
-///  * **Throughput.** Stalling on every frame caps TX at one frame per
-///    completion round-trip. Gigabit is ~81k frames/s at 1500 bytes; a
-///    synchronous handshake per frame cannot reach that at any clock rate.
-///
-/// Returning early means the device reads the buffer after we return, so the
-/// frame is staged into driver-owned `TX_BUFS` instead of pointing at caller
-/// memory — otherwise a stack buffer could be reused mid-DMA. Completed chains
-/// are reclaimed lazily at the head of the next call, so a descriptor the
-/// device still owns is never recycled underneath it.
+#[cfg(feature = "virtio-net-desc-walk-canary")]
+fn tx_reclaim_chain(net: &mut NetState, head: usize) -> bool {
+    use super::VIRTQ_DESC_F_NEXT;
+    let qsize = net.txq.num as usize;
+    let mut idx = head;
+    for _ in 0..qsize {
+        if idx >= qsize { break; }
+        let (flags, next) = unsafe {
+            let d = net.txq.desc.add(idx);
+            let fl = ((*d).flags, (*d).next);
+            virtq_free_desc(&mut net.txq, idx);
+            fl
+        };
+        if flags & VIRTQ_DESC_F_NEXT == 0 { break; }
+        idx = next as usize;
+    }
+    true
+}
+
+/// Queue an Ethernet frame including its Ethernet header. The caller may reuse `data` on return.
+/// The driver keeps the staged copy until TX completes. [`ring`] handles notification.
 pub fn post(data: &[u8]) -> Result<(), ()> {
     if data.is_empty() || data.len() > TX_BUF_SIZE { return Err(()); }
 
     let mut net = NET.lock();
-    // Being reset, or stopped for good: the frame is dropped.
     if !net.ready || !RECOVERY.live() { return Err(()); }
 
-    // Kconfig CHAOS `virtio-net-tx-wedge`: from this send on the device
-    // takes no frame and gives none back, as a wedged one would, until the
-    // timeout policy resets it.
     if !net.tx_wedged && azos_chaos::fire(azos_chaos::Point::VirtioNetTxWedge) {
         net.tx_wedged = true;
     }
@@ -639,31 +491,30 @@ pub fn post(data: &[u8]) -> Result<(), ()> {
         tx_timed_out(held, waited);
         return Err(());
     }
+    if !net.ready {
+        return Err(());
+    }
     if net.tx_cb_on && net.txq.free_count >= 2 {
-        // Room again: back to no TX completion interrupts.
         net.tx_cb_on = false;
         irqs(&mut net, Q_TX, false);
     }
+    tx_push(&mut net, data)
+}
 
-    // Two descriptors per frame: VirtIO header, then payload.
+fn tx_push(net: &mut NetState, data: &[u8]) -> Result<(), ()> {
     let hdr_idx = match unsafe { virtq_alloc_desc(&mut net.txq) } {
         Some(i) => i,
-        None    => { tx_ring_full(&mut net); return Err(()); }
+        None    => { tx_ring_full(net); return Err(()); }
     };
     let data_idx = match unsafe { virtq_alloc_desc(&mut net.txq) } {
         Some(i) => i,
         None    => {
             unsafe { virtq_free_desc(&mut net.txq, hdr_idx) };
-            tx_ring_full(&mut net);
+            tx_ring_full(net);
             return Err(());
         }
     };
 
-    // The header is constant (all zero: no checksum offload, no GSO, and
-    // `num_buffers` is ignored by the device on TX) and read-only, so one
-    // shared static (`TX_HDR`, mapped once by `map_buffers`) is fine even
-    // with several frames in flight; only the payload is per-descriptor. The
-    // legacy transport is told the shorter length below.
     let hdr_len = net_hdr_size(&net.dev);
 
     let len = data.len();
@@ -678,13 +529,13 @@ pub fn post(data: &[u8]) -> Result<(), ()> {
     unsafe {
         (*net.txq.desc.add(hdr_idx)).addr  = net.tx_hdr_bus;
         (*net.txq.desc.add(hdr_idx)).len   = hdr_len as u32;
-        (*net.txq.desc.add(hdr_idx)).flags = VIRTQ_DESC_F_NEXT;
-        (*net.txq.desc.add(hdr_idx)).next  = data_idx as u16;
+        (*net.txq.desc.add(hdr_idx)).flags = 0;
 
         (*net.txq.desc.add(data_idx)).addr  = buf_ptr;
         (*net.txq.desc.add(data_idx)).len   = len as u32;
         (*net.txq.desc.add(data_idx)).flags = 0;
         (*net.txq.desc.add(data_idx)).next  = 0;
+        super::virtq_link(&mut net.txq, hdr_idx, data_idx);
 
         // Published at once (the device may pick it up on its own if it is
         // already draining); the doorbell is [`ring`]'s.
@@ -695,17 +546,21 @@ pub fn post(data: &[u8]) -> Result<(), ()> {
     Ok(())
 }
 
-/// Take back the frames the device sent, and look at the transmit ring's
-/// budget: `Some((held, waited))` when its announced frames sat past
-/// `NET_TX_TIMEOUT_MS` (`held` in the ring, `waited` ticks), for the caller
-/// to drop `NET` and call [`tx_timed_out`]. The only place descriptors come
-/// back (a post, and the poller's [`reap_tx`]) — which is what makes the
-/// send's early return safe.
+/// On timeout, return the announced frame count and elapsed ticks. Drop `NET` before calling [`tx_timed_out`].
 fn tx_reclaim(net: &mut NetState) -> Option<(u64, u64)> {
     let mut freed = 0;
     while !net.tx_wedged {
-        let Some(done) = (unsafe { virtq_poll(&mut net.txq) }) else { break };
-        unsafe { tx_reclaim_chain(net, done) };
+        let Some(done) = (unsafe { virtq_poll(&mut net.txq) }) else {
+            if net.txq.bad_completions != 0 {
+                tx_foreign(net, "outside the queue");
+                return None;
+            }
+            break;
+        };
+        if !tx_reclaim_chain(net, done) {
+            tx_foreign(net, done);
+            return None;
+        }
         freed += 1;
     }
     // Frames still in the ring (two descriptors each), less those of an
@@ -717,6 +572,15 @@ fn tx_reclaim(net: &mut NetState) -> Option<(u64, u64)> {
     TX_WATCHED.store(net.watch.running(), Ordering::Relaxed);
     let budget = azos_limits::NET_TX_TIMEOUT_MS as u64 * azos_time::TIMER_FREQ / 1000;
     net.watch.expired(&STALL, t, budget).then(|| (held as u64, net.watch.waited(t)))
+}
+
+/// The device completed a TX id that names no chain in flight: it no longer follows the ring, and a reset would not
+/// explain that, so the NIC stays down; the in-flight chains are never freed.
+#[cold]
+fn tx_foreign(net: &mut NetState, id: impl core::fmt::Display) {
+    RECOVERY.latch();
+    stop_locked(net);
+    azos_records::kerr!("[NET] virtio-net: transmit completion {} names no frame in flight: the NIC is down until reboot", id);
 }
 
 /// The transmit ring holds announced frames (`NetState::watch` runs): the
@@ -766,7 +630,6 @@ fn tx_kick(net: &mut NetState) {
     let (t, credit) = look();
     net.watch.published(t, credit);
     TX_WATCHED.store(true, Ordering::Relaxed);
-    // Wedged (Kconfig CHAOS): the device is not told, so it sends nothing.
     if net.tx_wedged {
         return;
     }
@@ -778,7 +641,6 @@ fn tx_kick(net: &mut NetState) {
     }
 }
 
-/// [`tx_kick`] for the RX buffers re-posted since the last decision.
 #[inline]
 fn rx_kick(net: &mut NetState) {
     if net.rx_pending == 0 { return; }
@@ -812,7 +674,6 @@ pub fn queue_stats() -> NetQueueStats {
     st
 }
 
-/// Queue indices of the two virtqueues.
 const Q_RX: u16 = 0;
 const Q_TX: u16 = 1;
 
@@ -875,29 +736,16 @@ pub fn tx_dropped() -> u32 { NET.lock().tx_dropped }
 /// looking once more (NAPI).
 fn rx_pop(net: &mut NetState) -> Option<(usize, usize)> {
     loop {
-        // `_with_len`: the frame length, not the whole buffer (stale bytes
-        // past it would be parsed as headers).
         match unsafe { crate::virtio::virtq_poll_with_len(&mut net.rxq) } {
             Some((desc_idx, dev_len)) => {
                 if net.irq && net.rx_irq_on {
-                    // Draining: no interrupt per frame while this pass runs.
                     net.rx_irq_on = false;
                     irqs(net, Q_RX, false);
                 }
-                // RX descriptors are paired 1:1 with buffers at init
-                // (descriptor `b` is allocated for buffer `b` from a fresh
-                // free list, and a buffer always goes back on its own
-                // descriptor), so the descriptor index IS the slot: O(1).
-                // The descriptor's `addr` (what the device was given) is
-                // still compared with the slot's, so a descriptor the table
-                // no longer agrees with is repaired instead of read.
                 if desc_idx < NUM_RX_BUFS
                     && unsafe { (*net.rxq.desc.add(desc_idx)).addr } == rx_buf_dma(desc_idx)
                 {
-                    // `dev_len` comes from the DEVICE and includes the
-                    // virtio-net header: clamp it to our buffer (an
-                    // over-long report used to slice out of range, a panic,
-                    // i.e. a board reset triggered by an inbound frame).
+                    // The device reports the header in the length and can report more than the buffer holds.
                     let hdr_len = net_hdr_size(&net.dev);
                     let avail = RX_BUF_SIZE.saturating_sub(hdr_len);
                     let frame_len = dev_len.saturating_sub(hdr_len).min(avail);
@@ -910,12 +758,7 @@ fn rx_pop(net: &mut NetState) -> Option<(usize, usize)> {
                     net.stats.rx_frames += 1;
                     return Some((desc_idx, frame_len));
                 }
-                // A descriptor whose addr does not match its buffer (device
-                // corruption, or a scrubbed descriptor that leaked through
-                // the free list). Freeing it would shrink the ring for good;
-                // restore the 1:1 pairing and put the buffer back instead.
-                // Only an out-of-range index, which `virtq_poll_with_len`
-                // already rejects, would reach the free.
+                // Repair the descriptor's buffer address on repost. Freeing the descriptor would permanently shrink the RX ring.
                 if desc_idx < NUM_RX_BUFS {
                     rx_repost(net, desc_idx);
                 } else {
@@ -924,11 +767,8 @@ fn rx_pop(net: &mut NetState) -> Option<(usize, usize)> {
             }
             None => {
                 if !net.irq { return None; }
-                // Empty: interrupts back on, then close the gate, then look
-                // once more. A frame used before the flag store is seen by
-                // the look; one used after it interrupts and re-opens the
-                // gate itself. The SeqCst fence orders both stores before
-                // the `used.idx` load.
+                // Recheck after arming interrupts and closing the gate. A completion before the device sees the arm
+                // is visible in the ring, and a later one reopens the gate through the handler.
                 if !net.rx_irq_on {
                     net.rx_irq_on = true;
                     irqs(net, Q_RX, true);
@@ -942,11 +782,7 @@ fn rx_pop(net: &mut NetState) -> Option<(usize, usize)> {
     }
 }
 
-/// Give RX buffer `slot` back to the device on its own descriptor.
-/// Rewrites addr/len as well as flags: two stores, and the
-/// descriptor<->buffer pairing holds even if something scribbled on the
-/// table (`virtq_free_desc` scrubs addr/len to 0, so a descriptor that ever
-/// passed through the free list would otherwise go back pointing at 0).
+/// Restore the slot's DMA address and length even if the descriptor was scrubbed or corrupted.
 #[inline(always)]
 fn rx_repost(net: &mut NetState, slot: usize) {
     let addr = rx_buf_dma(slot);
@@ -963,14 +799,8 @@ fn rx_repost(net: &mut NetState, slot: usize) {
     }
 }
 
-/// Hand up to `max` received frames to `f`, in ring order, each by
-/// reference into its RX buffer, and return how many (IO-QUEUES N2 step 2).
-///
-/// One lock pops up to `NET_RX_BATCH_MAX` used entries; the lock is dropped
-/// while `f` runs (the stack may transmit, which takes it); one more lock
-/// re-posts every buffer (the doorbell is [`ring`]'s).
-/// No copy here: the frame is read where the device wrote it. A slice is
-/// valid only for the duration of its `f` call.
+/// Lend up to `max` frames to `f` in ring order and return the count. Each borrow lasts one callback.
+/// The callback runs outside `NET` so the stack can transmit. [`ring`] handles notification after repost.
 pub fn reap_rx(max: usize, f: &mut dyn FnMut(&[u8])) -> usize {
     if !RX_PENDING.load(Ordering::Acquire) { return 0; }
     let mut got = [(0u16, 0u16); RX_BATCH];
@@ -1012,12 +842,8 @@ pub fn reap_rx(max: usize, f: &mut dyn FnMut(&[u8])) -> usize {
     k
 }
 
-/// Give the device every RX buffer not lent to a [`reap_rx`] in progress,
-/// on a fresh free list: descriptor `b` is allocated for buffer `b` (the
-/// pairing `reap_rx` relies on: descriptor index == buffer slot), and a
-/// lent buffer's descriptor waits, allocated, for its re-post. A device that
-/// granted fewer entries than NUM_RX_BUFS gets `rxq.num`. The caller rings
-/// the doorbell.
+/// Reserve descriptor `b` for RX buffer `b`, including buffers on loan to [`reap_rx`].
+/// Lent buffers stay off the ring until their borrowers repost them. The caller rings the doorbell.
 fn post_rx_buffers(net: &mut NetState) {
     for b in 0..NUM_RX_BUFS {
         let Some(desc_idx) = (unsafe { virtq_alloc_desc(&mut net.rxq) }) else { break };
@@ -1037,14 +863,7 @@ fn post_rx_buffers(net: &mut NetState) {
     }
 }
 
-/// How long a reset device may take to read back status 0 (virtio 1.2
-/// section 2.4.1).
-const RESET_WAIT_US: u64 = 100_000;
-
-/// Frames sat in the transmit ring past the budget with the device taking
-/// none (`held` of them, for `waited` ticks): the timeout policy resets the
-/// device and programs it again once, then stops it for good. The frames in
-/// the ring are dropped. Called by `post` with `NET` not held.
+/// Call outside `NET`. Recovery drops queued TX frames and stops the NIC when its reset budget is spent.
 #[cold]
 fn tx_timed_out(held: u64, waited: u64) {
     let ms = waited.saturating_mul(1000) / azos_time::TIMER_FREQ.max(1);
@@ -1072,18 +891,6 @@ fn tx_timed_out(held: u64, waited: u64) {
         }
         Verdict::Handled => {}
     }
-}
-
-/// Spin until `cond` holds or `us` microseconds passed.
-fn wait_us(us: u64, mut cond: impl FnMut() -> bool) -> bool {
-    let end = azos_time::now().saturating_add(us * azos_time::TIMER_FREQ / 1_000_000);
-    while !cond() {
-        if azos_time::now() >= end {
-            return cond();
-        }
-        core::hint::spin_loop();
-    }
-    true
 }
 
 /// Reset the device, confirm it stopped (status reads 0: it no longer
@@ -1120,8 +927,7 @@ fn reset_mmio(net: &mut NetState) -> bool {
     let want = if EVENT_IDX_WANTED && dev.version != 1 { VIRTIO_F_EVENT_IDX } else { 0 };
     // SAFETY: the transport the NIC was brought up on; status 0 resets it.
     unsafe {
-        mmio_write(dev.base, VIRTIO_MMIO_STATUS, 0);
-        if !wait_us(RESET_WAIT_US, || mmio_read(dev.base, VIRTIO_MMIO_STATUS) == 0) {
+        if !super::reset_confirmed(dev.base) {
             return false;
         }
         match virtio_init_with(&mut dev, want) {
@@ -1145,12 +951,8 @@ fn reset_pci(net: &mut NetState) -> bool {
     let irq = net.irq;
     let ei = net.rxq.event_idx;
     let Some(dev) = net.pci.as_mut() else { return false };
-    dev.reset();
-    if !wait_us(RESET_WAIT_US, || dev.status() == 0) {
-        return false;
-    }
     let want = VIRTIO_NET_F_MAC | if EVENT_IDX_WANTED { VIRTIO_F_EVENT_IDX } else { 0 };
-    if dev.begin(want, super::pci::VIRTIO_F_ACCESS_PLATFORM_HI_BIT).is_err()
+    if dev.begin(&azos_time::Timebase, want, super::pci::VIRTIO_F_ACCESS_PLATFORM_HI_BIT).is_err()
         || (dev.driver_features_low() & VIRTIO_F_EVENT_IDX != 0) != ei
     {
         return false;
@@ -1178,7 +980,7 @@ fn reset_pci(net: &mut NetState) -> bool {
 fn stop_locked(net: &mut NetState) {
     #[cfg(all(feature = "pci", target_os = "none"))]
     if let Some(dev) = net.pci.as_mut() {
-        dev.reset();
+        dev.abandon();
     }
     if !net.dev.base.is_null() {
         // SAFETY: the MMIO transport the NIC was brought up on.
@@ -1200,8 +1002,6 @@ unsafe fn rx_requeue(net: &mut NetState, desc_idx: usize) {
     }
 }
 
-// ---- RX interrupt on the virtio-mmio transport (Kconfig NET_RX_IRQ) ----
-//
 // Outside `NET`, like the MSI state: `mmio_irq` runs in interrupt context.
 
 /// The interrupt line the kernel wired for the MMIO NIC (`u32::MAX`: none).
@@ -1234,13 +1034,8 @@ pub fn mmio_irq_line() -> Option<u32> {
     if l == u32::MAX { None } else { Some(l) }
 }
 
-/// Switch the MMIO NIC to IRQ mode on interrupt line `line` (the number
-/// the kernel's dispatcher will pass to [`mmio_irq`]). Call BEFORE the line
-/// is unmasked at the interrupt controller. TX completions stop
-/// interrupting (`avail.flags` NO_INTERRUPT; ring-full turns them on, as on
-/// virtio-pci); RX stays open until a pass finds the ring empty, so frames
-/// already queued are drained without waiting for an interrupt. Returns
-/// `false` (nothing changed) when there is no MMIO NIC.
+/// Call before unmasking `line` at the interrupt controller. RX starts open to drain pending frames.
+/// Returns false if there is no MMIO NIC.
 pub fn enable_mmio_irq(line: u32) -> bool {
     let mut net = NET.lock();
     if !net.ready || net.notify[0] != 0 || net.dev.base.is_null() {
@@ -1285,7 +1080,6 @@ pub fn mmio_irq(line: u32) -> bool {
     true
 }
 
-/// Print network device info.
 pub fn info() {
     let net = NET.lock();
     if !net.ready {
@@ -1299,15 +1093,8 @@ pub fn info() {
     );
 }
 
-// Alias for clarity
 const VIRTIO_BASE: usize = VIRTIO_MMIO_BASE;
 
-// ── NetQueue ─────────────────────────────────────────────────────────────
-//
-// Thin, zero-sized adapter over the free functions above. `post`'s
-// `Result<(), ()>` only ever meant one of two things: "not ready" or "ring
-// full"; they are split here, so the fast path (an `Ok(())` return) stays as
-// cheap as it was: the extra `is_ready()` read only runs on the error path.
 use azos_drv_api::net::{NetError, NetQueue};
 
 pub struct VirtioNetQueue;
@@ -1357,9 +1144,6 @@ impl NetQueue for VirtioNetQueue {
     }
 }
 
-// ── virtio-pci bring-up ──────────────────────────────────────────────────
-
-/// Why [`init_pci`] did not bring the NIC up.
 #[cfg(all(feature = "pci", target_os = "none"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PciNetError {
@@ -1367,11 +1151,9 @@ pub enum PciNetError {
     AlreadyUp,
     /// Not a `1af4:1041` (virtio-net, modern) function.
     NotVirtioNet,
-    /// BAR assignment or mapping failed.
     Bars(super::pci::msix_selftest::SelftestError),
     /// COMMON/NOTIFY/ISR capability missing or not in one mapped BAR.
     NoVirtioCaps,
-    /// Feature negotiation failed.
     Negotiate(super::pci::NegotiateError),
     /// A queue the device offers is smaller than two entries, or has none.
     QueueTooSmall,
@@ -1387,18 +1169,8 @@ pub enum PciNetError {
 #[cfg(all(feature = "pci", target_os = "none"))]
 const VIRTIO_NET_F_MAC: u32 = azos_virtio_proto::feature::word(azos_virtio_proto::net::F_MAC, 0);
 
-/// Bring up the virtio-net-pci function `info` as the kernel's NIC.
-///
-/// Its memory BARs are assigned from `window` and mapped. IRQ mode is
-/// chosen when `info` has MSI-X with at least [`NUM_VECTORS`] entries AND
-/// `route.prepare` provides a target for them — the decision never reads
-/// back the MSI-X Enable bit, so a device whose enable did not stick is a
-/// NIC that receives nothing (which is what the gate canary relies on),
-/// not a NIC that silently falls back to polling. Otherwise polled mode:
-/// no vector programmed, `reap_rx` reads the ring on every call.
-///
-/// Only the hart `route` targets takes the NIC's interrupts (the boot
-/// hart's IMSIC file / the ITS's one collection).
+/// A usable MSI-X route selects interrupt-driven RX on the route's target CPU. Otherwise RX is polled.
+/// The MSI-X Enable readback is diagnostic only. A failed enable leaves delivery visibly broken, which the gate canary relies on.
 #[cfg(all(feature = "pci", target_os = "none"))]
 pub fn init_pci<C, R>(
     cfg: &mut C,
@@ -1425,13 +1197,9 @@ where
 
     let bar_base = map_bars(cfg, info, window).map_err(PciNetError::Bars)?;
 
-    // The NIC's DMA domain by its requester id, and its buffers mapped
-    // through it before it can touch them.
     let dma = Dma::pci(info.bdf.requester_id());
     map_buffers(&mut net, dma).map_err(|_| PciNetError::Dma)?;
 
-    // IRQ mode iff MSI-X is there with room for our vectors and the route
-    // can target them. `prepare` also enables the identities/LPIs.
     let msix = info.msix.filter(|m| m.table_size as usize >= NUM_VECTORS);
     let irq = msix.is_some() && route.prepare(NUM_VECTORS as u16);
     let mut msix_on = false;
@@ -1467,15 +1235,10 @@ where
         return Err(PciNetError::NoVirtioCaps);
     }
     let want = VIRTIO_NET_F_MAC | if EVENT_IDX_WANTED { VIRTIO_F_EVENT_IDX } else { 0 };
-    // ACCESS_PLATFORM when the device is on an IOMMU: it then uses the bus
-    // addresses of the domain `dma` maps through.
-    dev.begin(want, super::pci::VIRTIO_F_ACCESS_PLATFORM_HI_BIT).map_err(PciNetError::Negotiate)?;
+    dev.begin(&azos_time::Timebase, want, super::pci::VIRTIO_F_ACCESS_PLATFORM_HI_BIT).map_err(PciNetError::Negotiate)?;
     let ei = dev.driver_features_low() & VIRTIO_F_EVENT_IDX != 0;
     dev.set_msix_config_vector(if irq { VEC_CONFIG } else { VIRTIO_PCI_NO_VECTOR });
 
-    // Rings: one zeroed page each, sized NUM_RX_BUFS / NUM_TX_BUFS (Kconfig
-    // NET_VIRTIO_RXQ_SIZE / _TXQ_SIZE), then shrunk to whatever the device
-    // agreed to.
     for (qi, vec) in [(0u16, VEC_RX), (1u16, VEC_TX)] {
         let q = if qi == 0 { NUM_RX_BUFS as u16 } else { NUM_TX_BUFS as u16 };
         let vq = if qi == 0 { &mut net.rxq } else { &mut net.txq };
@@ -1484,20 +1247,20 @@ where
         let v = if irq { vec } else { VIRTIO_PCI_NO_VECTOR };
         let agreed = dev.setup_queue(qi, q, d, a, u, v);
         if agreed < 2 {
-            dev.reset();
+            dev.give_up(cfg, info, &azos_time::Timebase);
             return Err(PciNetError::QueueTooSmall);
         }
         if agreed < q {
             unsafe { super::virtq_resize(vq, agreed) };
         }
         if irq && dev.queue_msix_vector(qi) != vec {
-            dev.reset();
+            dev.give_up(cfg, info, &azos_time::Timebase);
             return Err(PciNetError::VectorRefused);
         }
     }
     let (rx_off, tx_off) = (dev.queue_notify_off_of(0), dev.queue_notify_off_of(1));
     let (Some(rx_at), Some(tx_at)) = (dev.queue_notify_offset(rx_off), dev.queue_notify_offset(tx_off)) else {
-        dev.reset();
+        dev.give_up(cfg, info, &azos_time::Timebase);
         return Err(PciNetError::NoVirtioCaps);
     };
     let (notify_rx, notify_tx) = (dev_base + rx_at, dev_base + tx_at);
@@ -1507,8 +1270,6 @@ where
         irqs(&mut net, Q_TX, false);
     }
 
-    // MAC: six bytes at the start of the device config (virtio-net
-    // `struct virtio_net_config`), read as single bytes.
     let cfg_bar = kernel_bar(dev_base);
     for i in 0..6 {
         net.mac[i] = cfg_bar.read8(dev.device_cfg + i);
@@ -1524,11 +1285,9 @@ where
     dma.enable().map_err(|_| PciNetError::Dma)?;
     dev.set_driver_ok();
 
-    // Post every RX buffer, one notify for the lot.
     post_rx_buffers(&mut net);
     unsafe { virtq_notify_pci(notify_rx, 0) };
 
-    // Modern transport: the 12-byte net header (`net_hdr_size`).
     net.dev = VirtioDev { base: core::ptr::null_mut(), device_id: VIRTIO_DEV_NET, version: 2 };
     net.notify = [notify_rx, notify_tx];
     net.irq = irq;
@@ -1576,4 +1335,99 @@ pub fn print_msi_counts(tag: &str) {
     }
     let c = msi_counts();
     azos_records::kprintln!("[NET] msix counts ({}): config={} rx={} tx={}", tag, c[0], c[1], c[2]);
+}
+
+// TX reclaim against a device simulated in host memory that rewrites what it may write: descriptors and used entries.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::{VirtqAvail, VirtqDesc, VirtqUsed, VirtqUsedElem, VIRTQ_CAPACITY};
+    use std::sync::Mutex as StdMutex;
+
+    /// `tx_push` stages frames in the shared `TX_BUFS`.
+    static SERIAL: StdMutex<()> = StdMutex::new(());
+
+    fn ready_net() -> NetState {
+        let desc = Box::leak(Box::new(core::array::from_fn::<VirtqDesc, VIRTQ_CAPACITY, _>(|_| VirtqDesc {
+            addr: 0,
+            len: 0,
+            flags: 0,
+            next: 0,
+        })));
+        let avail = Box::leak(Box::new(VirtqAvail { flags: 0, idx: 0, ring: [0; VIRTQ_CAPACITY] }));
+        let used = Box::leak(Box::new(VirtqUsed {
+            flags: 0,
+            idx: 0,
+            ring: core::array::from_fn::<VirtqUsedElem, VIRTQ_CAPACITY, _>(|_| VirtqUsedElem { id: 0, len: 0 }),
+        }));
+        let mut net = NetState::zeroed();
+        net.txq.desc = desc.as_mut_ptr();
+        net.txq.avail = avail;
+        net.txq.used = used;
+        net.txq.num = NUM_TX_BUFS as u16;
+        super::super::init_free_list(&mut net.txq, NUM_TX_BUFS as u16);
+        net.ready = true;
+        net
+    }
+
+    /// Two frames in flight: `(head, data)` of each, as published.
+    fn two_chains(net: &mut NetState) -> [(usize, usize); 2] {
+        assert_eq!(tx_push(net, &[0xA5; 60]), Ok(()));
+        assert_eq!(tx_push(net, &[0x5A; 60]), Ok(()));
+        core::array::from_fn(|i| {
+            let head = unsafe { (*net.txq.avail).ring[i] } as usize;
+            (head, unsafe { (*net.txq.desc.add(head)).next } as usize)
+        })
+    }
+
+    fn complete(net: &mut NetState, id: usize) {
+        unsafe {
+            let at = (*net.txq.used).idx as usize % NUM_TX_BUFS;
+            (*net.txq.used).ring[at] = VirtqUsedElem { id: id as u32, len: 0 };
+            (*net.txq.used).idx = (*net.txq.used).idx.wrapping_add(1);
+        }
+    }
+
+    #[test]
+    fn next_rewrite_spares_other_chain() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut net = ready_net();
+        let [(a, a_data), (b, b_data)] = two_chains(&mut net);
+        unsafe { (*net.txq.desc.add(a)).next = b as u16 };
+        complete(&mut net, a);
+        let _ = tx_reclaim(&mut net);
+        assert!(net.txq.desc_used[b] && net.txq.desc_used[b_data], "the device still owns chain B");
+        assert!(!net.txq.desc_used[a] && !net.txq.desc_used[a_data], "chain A is back");
+        assert_eq!(net.txq.free_count as usize, NUM_TX_BUFS - 2);
+        assert!(net.ready);
+    }
+
+    #[test]
+    fn foreign_completion_latches_queue() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut net = ready_net();
+        let [(a, a_data), (b, b_data)] = two_chains(&mut net);
+        complete(&mut net, b_data);
+        complete(&mut net, a);
+        let _ = tx_reclaim(&mut net);
+        assert!(!net.ready && !RECOVERY.live(), "a foreign id takes the NIC down");
+        assert!(net.txq.desc_used[b] && net.txq.desc_used[b_data], "a non-head id frees nothing");
+        assert!(net.txq.desc_used[a] && net.txq.desc_used[a_data], "nothing is reclaimed after the latch");
+
+        let mut net = ready_net();
+        let [(a, _), _] = two_chains(&mut net);
+        complete(&mut net, NUM_TX_BUFS);
+        complete(&mut net, a);
+        let _ = tx_reclaim(&mut net);
+        assert!(!net.ready && net.txq.desc_used[a], "an out-of-range id also stops reclaim");
+
+        let mut net = ready_net();
+        let [(a, _), (b, b_data)] = two_chains(&mut net);
+        complete(&mut net, a);
+        complete(&mut net, a);
+        let _ = tx_reclaim(&mut net);
+        assert!(!net.ready, "a repeated head is a bad completion");
+        assert!(net.txq.desc_used[b] && net.txq.desc_used[b_data]);
+        assert_eq!(net.txq.free_count as usize, NUM_TX_BUFS - 2, "chain A is freed once");
+    }
 }

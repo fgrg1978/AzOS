@@ -7,7 +7,7 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-/// What the running CPU implements, as one snapshot.
+/// One snapshot of what the running CPU implements.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Features {
     /// FEAT_LSE: ID_AA64ISAR0_EL1.Atomic [23:20] >= 2.
@@ -68,7 +68,7 @@ pub const fn decode(isar0: u64, isar1: u64, pfr1: u64) -> Features {
     }
 }
 
-/// One snapshot of the ID registers the level check reads.
+/// ID registers the level check reads, captured together.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct IdRegs {
     pub isar0: u64,
@@ -77,14 +77,20 @@ pub struct IdRegs {
     pub pfr1: u64,
     pub mmfr1: u64,
     pub mmfr2: u64,
-    /// ID_AA64ISAR2_EL1 (`S3_0_C0_C6_2`; reads as 0 on cores that predate it).
+    /// ID_AA64ISAR2_EL1, encoding `S3_0_C0_C6_2`. Reads as 0 on cores that predate it.
     pub isar2: u64,
     pub dfr0: u64,
-    /// ID_AA64MMFR3_EL1 (`S3_0_C0_C7_3`; reads as 0 where unallocated).
+    /// ID_AA64MMFR3_EL1, encoding `S3_0_C0_C7_3`. Reads as 0 where it is unallocated.
     pub mmfr3: u64,
 }
 
 impl IdRegs {
+    pub fn shared_instruction_mask(&self, use_pan: bool) -> u64 {
+        let f = self.features();
+        f.lse as u64 | (self.wfxt() as u64) << 1 | (self.tlbirange() as u64) << 2
+            | (f.rng as u64) << 3 | (u64::from(use_pan && self.pan()) << 4)
+    }
+
     pub const fn features(&self) -> Features {
         decode(self.isar0, self.isar1, self.pfr1)
     }
@@ -156,7 +162,7 @@ impl IdRegs {
 #[derive(Clone, Copy)]
 enum Reg { Isar0, Isar1, Pfr0, Pfr1, Mmfr1, Mmfr2 }
 
-/// (level, register, field shift, minimum, name). Armv8.N needs every row with level <= N.
+/// Level, register, shift, minimum, name. Armv8.N needs every row at that level and below.
 const LEVEL_FEATURES: &[(u8, Reg, u32, u64, &str)] = &[
     (1, Reg::Isar0, 20, 2, "FEAT_LSE"),
     (1, Reg::Isar0, 16, 1, "FEAT_CRC32"),
@@ -180,7 +186,7 @@ const LEVEL_FEATURES: &[(u8, Reg, u32, u64, &str)] = &[
     (5, Reg::Isar1, 32, 1, "FEAT_FRINTTS"),
 ];
 
-/// First mandatory feature of Armv8.`minor` (and below) that `r` lacks. PAuth is either address-key field.
+/// First Armv8.`minor` feature `r` lacks, including lower levels. PAuth is APA or API.
 pub const fn level_missing(r: &IdRegs, minor: u8) -> Option<&'static str> {
     if minor >= 3 && !r.features().pauth {
         return Some("FEAT_PAuth");
@@ -204,7 +210,7 @@ pub const fn level_missing(r: &IdRegs, minor: u8) -> Option<&'static str> {
     None
 }
 
-/// Weakest FEAT_BBM across CPUs that have come up. Until `expect` is met, break-before-make stays on.
+/// Weakest FEAT_BBM among CPUs that have come up. Break-before-make stays on until `expect` is met.
 pub struct BbmSurvey {
     noted: AtomicU64,
     expected: AtomicUsize,
@@ -229,7 +235,7 @@ impl BbmSurvey {
         self.expected.store(cpus, Ordering::Release);
     }
 
-    /// Some CPU lacks level 2, or not every expected CPU has noted itself yet.
+    /// Some CPU lacks level 2, or an expected CPU has not reported yet.
     pub fn needs_bbm(&self) -> bool {
         if self.lacking.load(Ordering::Relaxed) {
             return true;
@@ -259,14 +265,14 @@ pub fn system_needs_bbm() -> bool {
     BBM.needs_bbm()
 }
 
-/// Every ID register in [`IdRegs`]. No memory access, so it is safe before the first lock.
+/// Every register in [`IdRegs`]. No memory access, so it can run before the first lock.
 pub fn read_id_regs() -> IdRegs {
     #[cfg(all(target_arch = "aarch64", target_os = "none"))]
     {
         let (isar0, isar1, pfr0, pfr1, mmfr1, mmfr2, isar2, dfr0): (u64, u64, u64, u64, u64, u64, u64, u64);
         let mmfr3: u64;
         // SAFETY: architectural reads of EL1-readable ID registers.
-        // ID_AA64MMFR2_EL1 by its encoding: an Armv8.2 name the assembler may reject; reads as 0 below.
+        // ID_AA64MMFR2_EL1 as `S3_0_C0_C7_2`. The Armv8.2 name may not assemble; pre-8.2 reads as 0.
         unsafe {
             asm!("mrs {}, ID_AA64ISAR0_EL1", out(reg) isar0, options(nostack, nomem, preserves_flags));
             asm!("mrs {}, ID_AA64ISAR1_EL1", out(reg) isar1, options(nostack, nomem, preserves_flags));
@@ -286,7 +292,7 @@ pub fn read_id_regs() -> IdRegs {
     }
 }
 
-/// [`Features::NONE`] off bare-metal aarch64: the host is EL0, where these `mrs` are illegal.
+/// [`Features::NONE`] off bare-metal aarch64. The host is EL0, so these `mrs` are illegal.
 pub fn detect() -> Features {
     #[cfg(all(target_arch = "aarch64", target_os = "none"))]
     {
@@ -370,6 +376,15 @@ mod tests {
         assert!(!f.crc32 && !f.aes && !f.sha2 && !f.pmull, "neighbours leaked: {f:?}");
         let f = decode(0, u64::MAX, u64::MAX);
         assert!(!f.crc32 && !f.aes && !f.sha2 && !f.pmull);
+    }
+
+    #[test]
+    fn secondary_requires_selected_pan() {
+        let secondary = IdRegs::default();
+        let boot = IdRegs { mmfr1: 1 << 20, ..secondary };
+        let missing = |pan| boot.shared_instruction_mask(pan) & !secondary.shared_instruction_mask(pan);
+        assert_ne!(missing(true), 0);
+        assert_eq!(missing(false), 0);
     }
 
     #[test]

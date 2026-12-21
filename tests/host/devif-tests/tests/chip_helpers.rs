@@ -1,15 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The helpers a chip driver calls on its `I2cCall`/`SpiCall` (`read_regs`,
-//! `write_bytes`, `transfer_all`): the bound of one transfer, the register
-//! that advances with each chunk, and the one outcome code for a call that
-//! reached no server, a refusal, and a short answer.
-
 use azos_devif::i2c::{read_regs, write_bytes, Bytes, I2cDirect, MAX_BYTES};
 use azos_devif::spi::{transfer_all, SpiDirect};
 use azos_devif::{outcome, I2c, Out, Spi};
 
-/// A register file that logs the transfers it was asked for.
 struct Regs {
     log: Vec<(u32, u32)>,
     writes: Vec<Vec<u8>>,
@@ -46,8 +40,6 @@ fn regs() -> I2cDirect<Regs> {
     I2cDirect(Regs { log: Vec::new(), writes: Vec::new(), short: 0, refuse: None })
 }
 
-/// A buffer longer than one transfer is several reads, each at the register
-/// after the bytes already read.
 #[test]
 fn a_long_register_read_is_chunked_and_the_register_advances() {
     let mut bus = regs();
@@ -55,8 +47,7 @@ fn a_long_register_read_is_chunked_and_the_register_advances() {
     read_regs(&mut bus, 0x10, &mut buf).unwrap();
     assert_eq!(bus.0.log, [(0x10, 32), (0x30, 32), (0x50, 6)]);
     assert!(buf.iter().enumerate().all(|(i, b)| *b == (0x10 + i) as u8));
-    // A register file has 256 registers: a read that would run past it is
-    // refused before it reaches the wire.
+    // 256 registers: a read past the end is refused before it hits the wire.
     let mut bus = regs();
     assert_eq!(read_regs(&mut bus, 0xF0, &mut [0u8; 40]), Err(outcome::BAD_ARGUMENT));
     assert!(bus.0.log.is_empty());
@@ -65,8 +56,7 @@ fn a_long_register_read_is_chunked_and_the_register_advances() {
     assert_eq!(bus.0.log, [(0xF0, 16)]);
 }
 
-/// A device that answers fewer bytes than asked is a fault, and so is a
-/// refusal, with the device's own code.
+/// A short answer is `FAULT`. A refusal keeps the device's own code.
 #[test]
 fn a_short_answer_and_a_refusal_are_errors() {
     let mut bus = regs();
@@ -78,8 +68,7 @@ fn a_short_answer_and_a_refusal_are_errors() {
     assert_eq!(write_bytes(&mut bus, &[1, 2]), Err(outcome::BUSY));
 }
 
-/// A write is one transfer: empty or longer than the interface carries is
-/// refused, not split (a second transfer would start with a data byte).
+/// Empty or over-long is refused, not split: a second transfer would start on a data byte.
 #[test]
 fn a_write_is_one_transfer_or_nothing() {
     let mut bus = regs();
@@ -90,7 +79,6 @@ fn a_write_is_one_transfer_or_nothing() {
     assert_eq!(bus.0.writes.len(), 2);
 }
 
-/// A SPI bus that echoes inverted bytes and logs the sizes of its transfers.
 struct Echo {
     sizes: Vec<usize>,
     refuse_at: Option<usize>,

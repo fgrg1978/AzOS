@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Tests over the name limit (tools/lint/test_names.py: 5 words, 40 characters)
+# per file. A file may not have more; tools/dev/rename_tests.py shortens them
+# and `test_names.py --write` records the drop in the same commit.
+# file	over
+crates/core/sched/src/donation.rs	3
+crates/core/sched/src/exit_note.rs	11
+crates/core/sched/src/futex_table.rs	22
+crates/core/sched/src/ipc_direct.rs	4
+crates/core/sched/src/resident_histogram.rs	3
+crates/core/sched/src/tid_alloc.rs	4
+crates/core/sched/src/timer_heap.rs	12
+tests/host/micro-tests/src/kernel.rs	34
+tests/host/micro-tests/src/lib.rs	32
+tests/host/percpu-tests/src/lib.rs	18
+tests/host/sched-policy-tests/src/balance.rs	17
+tests/host/sched-policy-tests/src/core_sched.rs	19
+tests/host/sched-policy-tests/src/cpu_power.rs	15
+tests/host/sched-policy-tests/src/eevdf_tests.rs	17
+tests/host/sched-policy-tests/src/eevdf_tree_tests.rs	10
+tests/host/sched-policy-tests/src/lib.rs	86
+tests/host/sched-policy-tests/src/nohz.rs	12
+tests/host/sched-policy-tests/src/row_gate_tests.rs	4
+tests/host/sched-policy-tests/src/rt_exactness.rs	10
+tests/host/sched-policy-tests/src/task_hooks_tests.rs	2
+tests/host/sched-policy-tests/src/topo.rs	29
+tests/host/sched-policy-tests/tests/percpu_window.rs	17
+tests/host/sched-wake-tests/src/call_park_tests.rs	2
+tests/host/sched-wake-tests/src/domain_death.rs	6
+tests/host/sched-wake-tests/src/domain_narrow.rs	6
+tests/host/sched-wake-tests/src/domain_tests.rs	29
+tests/host/sched-wake-tests/src/elf_bounds_tests.rs	23
+tests/host/sched-wake-tests/src/elf_walk.rs	10
+tests/host/sched-wake-tests/src/hart_set_tests.rs	12
+tests/host/sched-wake-tests/src/kernel_ctx_tests.rs	3
+tests/host/sched-wake-tests/src/lib.rs	85
+tests/host/sched-wake-tests/src/marker_pte.rs	3
+tests/host/sched-wake-tests/src/personality_state_tests.rs	3
+tests/host/sched-wake-tests/src/qos_tests.rs	6
+tests/host/sched-wake-tests/src/reap_flag_gate.rs	9
+tests/host/sched-wake-tests/src/stop_policy_tests.rs	5
+tests/host/sched-wake-tests/src/subtree_policy.rs	9
+tests/host/sched-wake-tests/src/wake_attrib_tests.rs	17
+tests/host/sched-wake-tests/src/wake_preempt_tests.rs	10
+tests/host/sync-tests/src/lib.rs	80
+tests/host/sync-tests/src/nohz.rs	5
+tests/host/sync-tests/src/qsbr_cpuid.rs	1
+tests/host/sync-tests/tests/kmutex_deadlock.rs	1
+tests/host/sync-tests/tests/pi_futex_graph.rs	9
+tests/host/sync-tests/tests/pi_owner_names.rs	6
+tests/host/sync-tests/tests/wait_seam.rs	2
+tests/host/sync-tests/tests/waitgraph_heaps.rs	2

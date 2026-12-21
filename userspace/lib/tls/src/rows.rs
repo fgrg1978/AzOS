@@ -1,20 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The configuration rows of a pinned HTTPS source.
-//!
-//! Plain `key=value` lines (`#` starts a comment, blanks are skipped), the
-//! shape of the device's other configuration files; a key may appear once.
-//!
-//! ```text
-//! host=packages.example.org     # server name: SNI, certificate name, Host header
-//! addr=203.0.113.7:443          # where to connect; no DNS is involved
-//! path=/azos/acme-vision.pkg    # what to GET
-//! pin_1=<64 hex digits>         # SHA-256 of the server's SubjectPublicKeyInfo
-//! pin_2=<64 hex digits>         # the next key, while the first retires
-//! ```
-//!
-//! At least one pin is required, and at most [`MAX_PINS`]: a source with no pin
-//! is not a source (the client has no system CA store to fall back on).
+//! A pinned HTTPS source uses one `key=value` per line. Keys must be unique.
+//! A `#` starts a comment, and blank lines are skipped.
+//! Set `host` to the server name for SNI, certificate verification, and the Host header.
+//! The client connects directly to the IP address and port in `addr`, without a DNS lookup.
+//! Set `path` to the GET request path starting with `/`.
+//! Supply one to [`MAX_PINS`] rows with keys starting with `pin_` (for example, `pin_1`).
+//! Each pin is the SHA-256 digest of the server's SubjectPublicKeyInfo in 64 hex digits.
+//! The client has no system CA store.
 
 use std::fmt;
 use std::net::SocketAddr;

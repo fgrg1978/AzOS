@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Symbols the kernel ELF of each ISA must define after the release link
+# (tools/lint/kernel_symbols.py): the boot and trap entries and the context switch,
+# which assembly defines or reaches by address only, so LTO can drop them
+# without a link error. isa<TAB>symbol
+riscv64	_start
+riscv64	_secondary_start
+riscv64	context_switch
+riscv64	trap_hart_vectors
+riscv64	trap_return
+riscv64	riscv64_ipc_resume_stub
+riscv64	kernel_main
+riscv64	secondary_main
+aarch64	_start
+aarch64	_aarch64_secondary_entry
+aarch64	context_switch
+aarch64	_vectors
+aarch64	aarch64_ret_to_user
+aarch64	aarch64_ipc_resume_stub
+aarch64	kernel_main
+aarch64	secondary_main
+x86_64	_start
+x86_64	_secondary_start
+x86_64	long_entry
+x86_64	context_switch
+x86_64	syscall_entry
+x86_64	x86_64_ret_to_user
+x86_64	x86_64_ipc_resume_stub
+x86_64	kernel_main
+x86_64	secondary_main

@@ -32,7 +32,7 @@ pub(crate) fn open_ports(c: &mut Call) -> i64 {
         let range = t.get_op(cap, CapPerms::RW, c.op)?;
         // A bus master whose I/O BAR holds one of the ports is booked like `DOMAIN_MMIO_MAP`. An owner already bound refuses the open.
         Ok(ioport_bounds(range).map(|(first, last)| {
-            if let Err(dev) = azos_drv_bus::hwbus::claim_user_ports(first, last) {
+            if let Err(dev) = azos_drv_bus::hwbus::claim_user_ports(first, last, azos_sched::group::proc_tid(c.tid)) {
                 if !cfg!(feature = "ioport-open-unrecorded-canary") {
                     azos_ipc::ioport_cap::record_open_refusal(c.tid, dev, first, last);
                 }

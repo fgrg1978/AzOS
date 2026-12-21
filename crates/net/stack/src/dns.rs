@@ -3,7 +3,7 @@
 //! A-record lookup over UDP. One query to the configured server, one cached answer.
 
 use super::udp;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::Ordering;
 use azos_rings::{Log, Writer};
 use azos_sync::SpinLock;
 
@@ -37,10 +37,6 @@ const DNS_CACHE_SIZE: usize = azos_limits::DNS_CACHE_SIZE;
 const DNS_QUESTION_MAX: usize = DNS_MAX_NAME_LEN + 2 + 4;
 
 const DNS_QUERY_MAX: usize = DNS_HDR_SIZE + DNS_QUESTION_MAX;
-
-/// FNV-1a for the transaction-ID mixer.
-const FNV_OFFSET_BASIS: u32 = 0x811C_9DC5;
-const FNV_PRIME:        u32 = 0x0100_0193;
 
 const DNS_CACHE_MAX_TTL_SECS: u64 = azos_limits::DNS_CACHE_MAX_TTL as u64;
 
@@ -166,55 +162,25 @@ const MDNS_PORT: u16 = 5353;
 /// Draws before giving up. At most `UDP_MAX_SOCKETS` + 2 ports are ever refused.
 const DNS_SOURCE_PORT_DRAWS: usize = 8;
 
-/// Per-boot counter so two IDs minted in the same tick differ.
-static DNS_TX_SEQ: AtomicU32 = AtomicU32::new(0);
-
-/// Transaction ID. The pool when it is seeded, otherwise avalanched counters, not a TRNG (RFC 5452).
-fn new_tx_id() -> u16 {
-    let h = runtime_entropy();
-    // Fold both halves so the 16-bit result keeps the whole avalanche.
-    ((h >> 16) ^ h) as u16
+/// Transaction ID (RFC 5452). `None` until the pool is seeded: an unseeded id and source port are no secret.
+fn new_tx_id() -> Option<u16> {
+    let mut id = [0; 2];
+    crate::net_random_fill(&mut id).then(|| u16::from_le_bytes(id))
 }
 
-/// Source port for one query (RFC 5452 §9.2), drawn from `runtime_entropy`.
-/// On the counter path it is only as unpredictable as `rdcycle` and `mtime`.
+/// Source port for one query (RFC 5452 §9.2).
 fn new_source_port() -> Option<u16> {
     for _ in 0..DNS_SOURCE_PORT_DRAWS {
         // Multiply-shift onto the span rather than `%`, which would favour the low ports.
-        let off = (runtime_entropy() as u64 * DNS_SOURCE_PORT_SPAN) >> 32;
+        let mut bytes = [0; 4];
+        crate::net_random_fill(&mut bytes);
+        let off = (u32::from_le_bytes(bytes) as u64 * DNS_SOURCE_PORT_SPAN) >> 32;
         let port = source_port_at(off);
         if port != MDNS_PORT && port != udp::NTP_CLIENT_PORT && !udp::port_bound(port) {
             return Some(port);
         }
     }
     None
-}
-
-/// 32 bits from the entropy pool, or avalanched `rdcycle`, `mtime` and a per-boot sequence.
-fn runtime_entropy() -> u32 {
-    let mut pool = [0u8; 4];
-    if crate::net_random_fill(&mut pool) {
-        return u32::from_le_bytes(pool);
-    }
-    let cycles = azos_wcet::read_cycles();
-    let mtime  = azos_time::now();
-    let seq    = DNS_TX_SEQ.fetch_add(1, Ordering::Relaxed);
-
-    // Wrapping throughout. Release builds keep overflow checks, and a panic here resets the board.
-    let mut h = FNV_OFFSET_BASIS;
-    for b in cycles.to_le_bytes().iter()
-        .chain(mtime.to_le_bytes().iter())
-        .chain(seq.to_le_bytes().iter())
-    {
-        h ^= *b as u32;
-        h = h.wrapping_mul(FNV_PRIME);
-    }
-    h ^= h >> 16;
-    h  = h.wrapping_mul(0x7FEB_352D);
-    h ^= h >> 15;
-    h  = h.wrapping_mul(0x846C_A68B);
-    h ^= h >> 16;
-    h
 }
 
 pub fn set_dns_server(ip: [u8; 4]) {
@@ -302,7 +268,7 @@ fn resolve_type(hostname: &str, qtype: u16, yield_fn: fn()) -> Option<[u8; 16]> 
         return Some(ip);
     }
 
-    let tx_id = new_tx_id();
+    let tx_id = new_tx_id()?;
     let mut query_buf = [0u8; DNS_QUERY_MAX];
     let query_len = build_query(&mut query_buf, tx_id, hostname, qtype)?;
     let question_len = query_len - DNS_HDR_SIZE;

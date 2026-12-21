@@ -27,7 +27,7 @@ const GICC_EOIR: usize = 0x10;
 const GICC_PMR_ALL: u32 = 0xF0;
 const DEFAULT_PRIORITY_WORD: u32 = 0xA0A0_A0A0;
 
-/// Width of a target mask.
+/// Eight CPU interfaces, one target-mask bit each.
 pub const MAX_INTERFACES: usize = 8;
 
 /// `GICD_SGIR`: mask at `[23:16]`, INTID at `[3:0]`, `TargetListFilter` 0, `NSATT` 0.
@@ -35,7 +35,7 @@ pub const fn sgir_encode(target_mask: u8, intid: u8) -> u32 {
     ((target_mask as u32) << 16) | (intid as u32 & 0xF)
 }
 
-/// `GICC_IAR` bits `[9:0]`.
+/// INTID only. The sending CPU interface sits above these bits.
 pub const fn iar_intid(iar: u32) -> u32 {
     iar & 0x3FF
 }
@@ -165,7 +165,7 @@ fn my_key() -> u32 {
     crate::cpu::read_mpidr().affinity_key()
 }
 
-/// `GICD_PIDR2` architecture revision. The window must be mapped.
+/// Revision from `GICD_PIDR2`. The distributor window has to be mapped already.
 #[cfg(target_arch = "aarch64")]
 pub fn hardware_arch_rev() -> u32 {
     pidr2_arch_rev(unsafe { read32(gicd() + GICD_PIDR2) })
@@ -190,7 +190,7 @@ pub fn init_distributor() {
     }
 }
 
-/// This CPU's banked SGI/PPI state, its interface-table entry, and `GICC_CTLR`.
+/// Runs on the calling CPU. The SGI/PPI bank and the interface bit both belong to it.
 #[cfg(target_arch = "aarch64")]
 pub fn init_cpu_interface() {
     let d = gicd();
@@ -208,7 +208,7 @@ pub fn init_cpu_interface() {
     }
 }
 
-/// SGI or PPI `intid` (0..31). The register is banked to the caller.
+/// SGI or PPI. The register is the calling CPU's bank.
 #[cfg(target_arch = "aarch64")]
 pub fn enable_ppi(intid: u32) {
     debug_assert!(intid < 32, "use enable_spi for INTIDs >= 32");

@@ -1,28 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What the image loader needs about a static ELF image, for every image the
-//! kernel starts, native or Linux: the bounds of its headers and segments
-//! ([`elf_bounds`]), where its program headers land ([`image_aux`]) and the
-//! initial stack its `_start` reads (argc, argv, envp, the auxiliary vector:
-//! [`layout_initial_stack`]). Pure, so a kernel with no personality keeps it
-//! and the host suites check it.
+//! Header bounds, program-header address, and initial stack for every static
+//! ELF the kernel starts, native or Linux. Pure, so a kernel with no
+//! personality still links it and the host suites can check it.
 //!
-//! **A native image is `ET_DYN` (relocatable: only `R_*_RELATIVE`) or
-//! `ET_EXEC` (fixed address, loaded where linked, never relocated, cannot use
-//! a system image)**, and neither has `PT_INTERP`. An `ET_DYN` image's dynamic
-//! relocations are its machine's `R_*_RELATIVE` (RISC-V 3, AArch64 1027,
-//! x86_64 8), each against a word of a writable segment, so the loader may
-//! place it at any base it picks below `USER_LOW_MAX` and the image adds the
-//! displacement to those words at startup; a loader that relocates an image
-//! naming a system image keeps the displacement between the two. The loader
-//! refuses an image that breaks this ([`elf_bounds::check_native_layout`],
-//! [`elf_bounds::check_relocs`]).
+//! A native image is `ET_DYN` or `ET_EXEC`, and neither has `PT_INTERP`.
+//! `ET_DYN` carries only its machine's `R_*_RELATIVE` (RISC-V 3, AArch64
+//! 1027, x86_64 8), each on a word of a writable segment. The loader may
+//! place it anywhere below `USER_LOW_MAX`; startup adds the displacement.
+//! An image that names a system image keeps that same displacement between
+//! the two. `ET_EXEC` loads where it was linked, is never relocated, and
+//! cannot use a system image. Anything else is refused
+//! ([`elf_bounds::check_native_layout`], [`elf_bounds::check_relocs`]).
 #![no_std]
 #![forbid(unsafe_code)]
 
 pub mod elf_bounds;
 
-/// Auxiliary-vector keys the initial stack carries.
+/// Auxiliary-vector keys placed on the initial stack.
 pub mod at {
     pub const NULL: u64 = 0;
     pub const PHDR: u64 = 3;
@@ -41,23 +36,26 @@ pub mod at {
     pub const SECURE: u64 = 23;
     pub const RANDOM: u64 = 25;
     pub const EXECFN: u64 = 31;
+    pub const SYSINFO_EHDR: u64 = 33;
 }
 
-/// What the image loader learned that the auxiliary vector reports.
+/// Values the auxiliary vector reports for this image.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImageAux {
-    /// User address of the program headers, or 0 when no `PT_LOAD` maps them
-    /// (then `AT_PHDR` is left out rather than pointing at unmapped memory).
+    /// User address of the program headers, or 0 if no `PT_LOAD` covers them.
+    /// `AT_PHDR` is then left out, instead of naming unmapped memory.
     pub phdr: u64,
     pub phent: u64,
     pub phnum: u64,
     pub entry: u64,
     pub pagesz: u64,
+    /// User address of the vDSO's ELF header (`AT_SYSINFO_EHDR`); 0 when the process has none.
+    pub sysinfo_ehdr: u64,
 }
 
-/// Find where the program headers of `elf` land in the image: the address
-/// inside the first `PT_LOAD` whose file range holds them, or 0 if none does. Also returns `e_phentsize`, `e_phnum` and
-/// `e_entry`. `None` for a malformed header.
+/// Where `elf`'s program headers land: the address in the first `PT_LOAD`
+/// whose file range holds them, or 0 if none does. Also `e_phentsize`,
+/// `e_phnum`, and `e_entry`. `None` when the header is malformed.
 pub fn image_aux(elf: &[u8], pagesz: u64) -> Option<ImageAux> {
     if elf.len() < 64 || &elf[0..4] != b"\x7fELF" || elf[4] != 2 || elf[5] != 1 {
         return None;
@@ -89,8 +87,8 @@ pub fn image_aux(elf: &[u8], pagesz: u64) -> Option<ImageAux> {
             && p_offset <= phoff
             && table_end <= p_offset.saturating_add(p_filesz)
         {
-            // A `p_vaddr` that cannot hold the headers' offset names nothing
-            // mapped: 0, as for headers no segment covers.
+            // `p_vaddr` cannot hold the header offset, so report 0, as when
+            // no segment covers the headers.
             from_load = if cfg!(feature = "image-aux-unchecked-canary") {
                 p_vaddr + (phoff - p_offset)
             } else {
@@ -98,28 +96,24 @@ pub fn image_aux(elf: &[u8], pagesz: u64) -> Option<ImageAux> {
             };
         }
     }
-    // Taken from the covering `PT_LOAD`, not from `PT_PHDR`: a `PT_PHDR` no
-    // `PT_LOAD` covers would name unmapped memory, and when one does cover
-    // it the two addresses are the same.
-    Some(ImageAux { phdr: from_load, phent, phnum, entry, pagesz })
+    // From the covering `PT_LOAD`. A lone `PT_PHDR` would name unmapped
+    // memory, and when a load does cover the headers the two addresses match.
+    Some(ImageAux { phdr: from_load, phent, phnum, entry, pagesz, sysinfo_ehdr: 0 })
 }
 
-/// Most argv and environment strings the initial stack carries (the
-/// `SYS_SPAWN_EX` limits).
+/// Cap on argv and environment strings, from `SYS_SPAWN_EX`.
 pub const STACK_STRINGS_MAX: usize = 32;
 
-/// Lay out the initial stack a static binary's `_start` reads (the System V
-/// layout native and Linux images share), in
-/// `out`, which is mapped at user addresses `[base, base + out.len())`; the
-/// stack grows down from `base + out.len()`.
+/// System V initial stack for a static `_start`, written into `out` at user
+/// addresses `[base, base + out.len())`. The stack grows down from the top.
+/// Native and Linux images share this layout.
 ///
-/// From the top: the argv strings, the environment strings, 16 random bytes
-/// (`AT_RANDOM`), then, 16-byte aligned, `argc`, the argv pointers and a
-/// NULL, the envp pointers and a NULL, and the auxiliary vector ending in
-/// `AT_NULL`. Returns the stack pointer (the address of `argc`), or `None`
-/// if it does not fit, a blob is not `argc`/`envc` NUL-terminated strings,
-/// or `base` is not 16-byte aligned.
-#[allow(clippy::too_many_arguments)]
+/// From the top: argv strings, environment strings, 16 random bytes
+/// (`AT_RANDOM`), then a 16-byte-aligned `argc`, the argv pointers, a NULL,
+/// the envp pointers, a NULL, and the auxiliary vector ending in `AT_NULL`.
+/// Returns the address of `argc`. `None` if it does not fit, a blob is not
+/// `argc` or `envc` NUL-terminated strings, or `base` is not 16-byte aligned.
+#[allow(clippy::too_many_arguments, reason = "one parameter per input of the initial stack")]
 pub fn layout_initial_stack(
     out: &mut [u8],
     base: u64,
@@ -146,17 +140,19 @@ pub fn layout_initial_stack(
         return None;
     }
     let top = out.len();
-    // Strings, then the random bytes, at the top.
     let argv_at = top.checked_sub(argv.len() + env.len())?;
     let env_at = argv_at + argv.len();
     let random_at = (argv_at.checked_sub(16)?) & !15;
-    // The pointer block: argc, argv[], NULL, envp[], NULL, auxv pairs.
+    // argc, argv, NULL, envp, NULL, then two words per auxv pair.
     let mut auxv: [(u64, u64); 18] = [(0, 0); 18];
     let mut na = 0usize;
     let mut push = |k: u64, v: u64| {
         auxv[na] = (k, v);
         na += 1;
     };
+    if aux.sysinfo_ehdr != 0 {
+        push(at::SYSINFO_EHDR, aux.sysinfo_ehdr);
+    }
     if aux.phdr != 0 {
         push(at::PHDR, aux.phdr);
     }

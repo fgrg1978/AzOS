@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Tests over the name limit (tools/lint/test_names.py: 5 words, 40 characters)
+# per file. A file may not have more; tools/dev/rename_tests.py shortens them
+# and `test_names.py --write` records the drop in the same commit.
+# file	over
+tests/host/board-tests/src/lib.rs	7
+tests/host/dtb-tests/src/device_nodes.rs	26
+tests/host/dtb-tests/src/hwcap_isa.rs	1
+tests/host/dtb-tests/src/lib.rs	87
+tests/host/energy-tests/src/apply.rs	7
+tests/host/energy-tests/src/assertion.rs	7
+tests/host/energy-tests/src/cpuid.rs	20
+tests/host/energy-tests/src/eas.rs	11
+tests/host/energy-tests/src/firmware.rs	7
+tests/host/energy-tests/src/idle_x86.rs	4
+tests/host/energy-tests/src/lib.rs	46
+tests/host/energy-tests/src/power_ring3.rs	31
+tests/host/power-tests/src/lib.rs	13
+tests/host/power-tests/src/pm_wdt.rs	5
+tests/host/power-tests/src/power_ring3.rs	49
+tests/host/power-tests/src/runtime_pm.rs	15
+tests/host/power-tests/src/suspend.rs	18
+tests/host/soc-tests/src/bind_tests.rs	15
+tests/host/soc-tests/src/board_drivers_tests.rs	8
+tests/host/soc-tests/src/clk_tests.rs	15
+tests/host/soc-tests/src/consumer_tests.rs	2
+tests/host/soc-tests/src/fdt_tests.rs	4
+tests/host/soc-tests/src/hwbus_tests.rs	2
+tests/host/soc-tests/src/jh7110_iomux_tests.rs	10
+tests/host/soc-tests/src/jh7110_tests.rs	13
+tests/host/soc-tests/src/k1_tests.rs	33
+tests/host/soc-tests/src/pd_tests.rs	6
+tests/host/soc-tests/src/pinctrl_tests.rs	5
+tests/host/soc-tests/src/regulator_tests.rs	9
+tests/host/soc-tests/src/reset_tests.rs	5
+tests/host/soc-tests/src/vf2_clock_tests.rs	9
+tests/host/soc-tests/src/wire.rs	17
+tests/host/thermal-tests/src/fan.rs	16
+tests/host/thermal-tests/src/lib.rs	144
+tests/host/thermal-tests/src/x86_pc.rs	26

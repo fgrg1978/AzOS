@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests for `crates/drivers/virtio/src/virtio/pci.rs`, pulled in via
-//! `#[path]` — the same pattern `azos_drv_tests` uses for other
-//! driver modules, and the reason that file has no `use crate::...`
-//! (see its module doc).
 
 #[path = "../../../../crates/drivers/virtio/src/virtio/pci.rs"]
 mod virtio_pci;
@@ -13,9 +9,7 @@ use azos_pci::{Bdf, ConfigSpace, CAP_ID_VENDOR};
 use std::cell::Cell;
 use virtio_pci::*;
 
-/// One function's plain 4 KiB config space — no BAR-sizing hardware
-/// emulation needed here (this file never calls `decode_bars`), just
-/// byte storage.
+/// A plain 4 KiB config space; BAR sizing is not exercised here.
 struct FakeCfg {
     bytes: [u8; 256],
 }
@@ -35,9 +29,7 @@ impl FakeCfg {
         self.bytes[off as usize..off as usize + 4].copy_from_slice(&val.to_le_bytes());
     }
 
-    /// Lay down a virtio_pci_cap (vendor id 0x09) at `at`, chained to
-    /// `next`, for `cfg_type`/`bar`/`offset`/`length`, optionally with
-    /// the notify_off_multiplier trailer.
+    /// Write a chained virtio capability, optionally including the notify trailer.
     fn add_virtio_cap(&mut self, at: u16, next: u8, cfg_type: u8, bar: u8, offset: u32, length: u32, notify_mult: Option<u32>) {
         self.write_u8(at, CAP_ID_VENDOR);
         self.write_u8(at + 1, next);
@@ -68,29 +60,19 @@ impl ConfigSpace for FakeCfg {
     }
 }
 
-/// Backing size for [`FakeMmio`] — must cover the highest offset any
-/// fake region below uses (`DEVICE_OFF + its length`).
+/// Must cover the highest fake region offset (`DEVICE_OFF + its length`).
 const BAR_SIZE: usize = 0x4000;
 
-/// A BAR's memory window, backed by a plain byte array — big enough for
-/// common cfg + notify + isr + device cfg all packed in, as QEMU's
-/// virtio-pci devices do.
-///
-/// `DEVICE_FEATURE`/`DRIVER_FEATURE` are windowed registers on real
-/// hardware — the same address means "word 0" or "word 1" depending on
-/// which value was last written to the matching `*_SELECT` register.
-/// A dumb flat byte array can't express that (two writes at different
-/// `select` values would just overwrite the same bytes), so this fake
-/// gives those four common-cfg registers real windowed storage and
-/// leaves everything else — notify/isr/device cfg, queue registers — as
-/// plain flat memory, which is all they need since none of them are
-/// windowed.
+/// Feature registers need windowed storage because their select registers change the addressed word.
 struct FakeMmio {
     flat: azos_drvkit::fake::FakeMmio<BAR_SIZE>,
     device_feature: Cell<[u32; 2]>,
     driver_feature: Cell<[u32; 2]>,
     device_feature_select: Cell<usize>,
     driver_feature_select: Cell<usize>,
+    /// Status reads that still show the old value after a reset; `u32::MAX`: the device never confirms one.
+    reset_lag: Cell<u32>,
+    pending_reset: Cell<bool>,
 }
 
 impl FakeMmio {
@@ -101,6 +83,8 @@ impl FakeMmio {
             driver_feature: Cell::new([0, 0]),
             device_feature_select: Cell::new(0),
             driver_feature_select: Cell::new(0),
+            reset_lag: Cell::new(0),
+            pending_reset: Cell::new(false),
         }
     }
 }
@@ -109,9 +93,20 @@ const OFF_DEVICE_FEATURE_SELECT: usize = 0x00;
 const OFF_DEVICE_FEATURE: usize = 0x04;
 const OFF_DRIVER_FEATURE_SELECT: usize = 0x08;
 const OFF_DRIVER_FEATURE: usize = 0x0c;
+const OFF_STATUS: usize = 0x14;
 
 impl Mmio for FakeMmio {
     fn load(&self, off: usize, w: Width) -> u64 {
+        if off == OFF_STATUS && w == Width::W8 && self.pending_reset.get() {
+            match self.reset_lag.get() {
+                0 => {
+                    self.pending_reset.set(false);
+                    self.flat.store(off, w, 0);
+                }
+                u32::MAX => {}
+                n => self.reset_lag.set(n - 1),
+            }
+        }
         if w != Width::W32 {
             return self.flat.load(off, w);
         }
@@ -125,6 +120,10 @@ impl Mmio for FakeMmio {
     }
 
     fn store(&self, off: usize, w: Width, v: u64) {
+        if off == OFF_STATUS && w == Width::W8 && v == 0 && self.reset_lag.get() != 0 {
+            self.pending_reset.set(true);
+            return;
+        }
         if w != Width::W32 {
             return self.flat.store(off, w, v);
         }
@@ -154,13 +153,8 @@ const ISR_OFF: u32 = 0x2000;
 const DEVICE_OFF: u32 = 0x3000;
 const NOTIFY_MULT: u32 = 4;
 
-// Capability chain offsets. NOTIFY_CFG needs 20 bytes (cap_len 20, the
-// extra notify_off_multiplier trailer) — every other cap here needs 16.
-// The first version of this test packed them 0x10 apart uniformly and
-// the notify cap's trailer silently overwrote the next cap's header
-// (caught by `find_virtio_caps_locates_all_four_cfg_types` reading back
-// garbage — see the RED captured in this crate's report). 4-byte-aligned
-// gaps below leave room.
+// Leave aligned space for the whole NOTIFY_CFG trailer (20 bytes) or it can overwrite the next capability header.
+// Other capabilities here take 16 bytes.
 const CAP_COMMON: u16 = 0x40;
 const CAP_NOTIFY: u16 = 0x50;
 const CAP_ISR: u16 = 0x64; // 0x50 + 20 bytes, not 0x60
@@ -176,9 +170,6 @@ fn build_caps() -> FakeCfg {
     cfg
 }
 
-// -----------------------------------------------------------------------
-// Capability discovery
-// -----------------------------------------------------------------------
 
 #[test]
 fn find_virtio_caps_locates_all_four_cfg_types() {
@@ -193,9 +184,7 @@ fn find_virtio_caps_locates_all_four_cfg_types() {
     assert_eq!(notify.notify_off_multiplier, Some(NOTIFY_MULT));
 }
 
-// -----------------------------------------------------------------------
-// Feature negotiation — VIRTIO_F_VERSION_1 is mandatory
-// -----------------------------------------------------------------------
+// Virtio PCI negotiation requires VIRTIO_F_VERSION_1.
 
 fn make_device() -> VirtioPciDevice<FakeMmio> {
     let cfg = build_caps();
@@ -214,13 +203,7 @@ fn negotiate_fails_closed_when_device_does_not_offer_version_1() {
 #[test]
 fn negotiate_succeeds_and_always_requests_version_1() {
     let mut dev = make_device();
-    // Poke the fake "device" side directly: DEVICE_FEATURE at the
-    // selected word. Select 1 (high word) then write the value the
-    // *device* would present — but our Mmio has no separate device-side
-    // state, so model the device's offered features by pre-seeding the
-    // same register the common-cfg negotiation reads as "device
-    // feature". This mirrors how a real device's read-only bits would
-    // appear on `DEVICE_FEATURE` after `DEVICE_FEATURE_SELECT` is set.
+    // Seed the selected word as the device’s offered features.
     dev.mmio_poke_device_features(0, 0xffff_ffff);
     dev.mmio_poke_device_features(1, 0x1); // VERSION_1 offered
 
@@ -257,9 +240,6 @@ fn access_platform_is_accepted_when_offered_and_left_out_when_not() {
     assert_eq!(dev.mmio_read_driver_features(1), 0x1);
 }
 
-// -----------------------------------------------------------------------
-// Queue setup + notify offset math
-// -----------------------------------------------------------------------
 
 #[test]
 fn setup_queue_programs_addresses_and_no_vector_by_default() {
@@ -267,12 +247,7 @@ fn setup_queue_programs_addresses_and_no_vector_by_default() {
     dev.mmio_poke_device_features(0, 0xffff_ffff);
     dev.mmio_poke_device_features(1, 0x1);
     dev.negotiate_features(0, 0).unwrap();
-    // Device's own maximum, as QEMU typically offers (256) — must NOT
-    // survive untouched. A no-op `setup_queue` (the bug this test caught
-    // once already: it read QUEUE_SIZE and threw it away instead of
-    // clamping+writing it back) would leave this at 256 while the
-    // driver's own ring only has 16 slots, and the device would then be
-    // free to index up to 256 into 16-slot memory.
+    // Write the agreed size back after reading the device's limit or the device can index beyond the 16-slot ring.
     dev.mmio_poke_queue_size(256);
 
     let agreed = dev.setup_queue(0, 16, 0x1000_0000, 0x1000_1000, 0x1000_2000, VIRTIO_PCI_NO_VECTOR);
@@ -286,8 +261,7 @@ fn setup_queue_programs_addresses_and_no_vector_by_default() {
     assert_eq!(dev.mmio_read_queue_enable(), 1);
 }
 
-/// The queue addresses are 64-bit fields the driver writes as two 32-bit
-/// halves, low first (virtio 1.x 4.1.3.1), never as one 64-bit access.
+/// Queue addresses use two 32-bit accesses, low first (virtio 1.x 4.1.3.1).
 /// **Canary:** `virtio-64-whole-canary` writes each as one access.
 #[test]
 fn queue_addresses_are_two_32_bit_writes_low_first() {
@@ -320,8 +294,6 @@ fn setup_queue_clamps_to_device_max_when_requested_is_larger() {
 #[test]
 fn queue_notify_offset_applies_the_multiplier() {
     let dev = make_device();
-    // notify cap at NOTIFY_OFF, multiplier NOTIFY_MULT; queue_notify_off
-    // 3 for some queue -> notify base + 3*mult.
     assert_eq!(dev.queue_notify_offset(3), Some(NOTIFY_OFF as usize + 3 * NOTIFY_MULT as usize));
 }
 
@@ -345,7 +317,7 @@ fn init_runs_the_full_handshake_and_ends_driver_ok() {
     dev.mmio_poke_device_features(0, 0xffff_ffff);
     dev.mmio_poke_device_features(1, 0x1);
 
-    dev.init(0, 0).expect("full handshake must succeed when VERSION_1 is offered");
+    dev.init(&clock(), 0, 0).expect("full handshake must succeed when VERSION_1 is offered");
     assert_eq!(dev.mmio_read_status(), STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK);
 }
 
@@ -374,9 +346,7 @@ fn num_queues_and_config_generation_and_msix_config_vector_roundtrip() {
     assert_eq!(dev.mmio_read_msix_config_vector(), 42);
 }
 
-// -----------------------------------------------------------------------
-// Queue-before-DRIVER_OK ordering and MSI-X vector read-back (stage 1a)
-// -----------------------------------------------------------------------
+// Configure the queues before setting DRIVER_OK. This also exercises MSI-X vector readback.
 
 #[test]
 fn begin_stops_at_features_ok_and_set_driver_ok_finishes() {
@@ -384,17 +354,62 @@ fn begin_stops_at_features_ok_and_set_driver_ok_finishes() {
     dev.mmio_poke_device_features(0, 0xffff_ffff);
     dev.mmio_poke_device_features(1, 0x1);
 
-    dev.begin(0, 0).expect("VERSION_1 offered");
+    dev.begin(&clock(), 0, 0).expect("VERSION_1 offered");
     assert_eq!(dev.mmio_read_status() & STATUS_DRIVER_OK, 0,
         "queues are set up between FEATURES_OK and DRIVER_OK; begin must not set DRIVER_OK");
     assert_ne!(dev.mmio_read_status() & STATUS_FEATURES_OK, 0);
     dev.set_driver_ok();
     assert_ne!(dev.mmio_read_status() & STATUS_DRIVER_OK, 0);
-    dev.reset();
+    assert!(dev.reset(&clock()));
     assert_eq!(dev.mmio_read_status(), 0);
-    // What the driver's reset path polls for the end of the reset
-    // (dev-timeout-reset's `reset_pci`).
+}
+
+/// A 1 MHz clock that moves 1 us per read, so a wait for `RESET_WAIT_US` gives up after that many polls.
+fn clock() -> azos_drvkit::fake::FakeTicks {
+    azos_drvkit::fake::FakeTicks::new(1_000_000, 1)
+}
+
+/// The reset is over only when status reads back 0 (virtio 1.2 section 4.1.4.3.2): a slow device is waited for, one
+/// that never confirms is reported, and `begin` refuses to set the device up again.
+/// Canary: `virtio-reset-nowait-canary`.
+#[test]
+fn reset_reports_a_silent_device() {
+    let mut dev = make_device();
+    dev.mmio_poke_device_features(1, 0x1);
+    dev.init(&clock(), 0, 0).unwrap();
+    dev.mmio_window().reset_lag.set(50);
+    assert!(dev.reset(&clock()), "a device that takes 50 reads is waited for");
     assert_eq!(dev.status(), 0);
+
+    dev.init(&clock(), 0, 0).unwrap();
+    dev.mmio_window().reset_lag.set(u32::MAX);
+    assert!(!dev.reset(&clock()), "status never read 0");
+    assert_ne!(dev.status(), 0);
+    assert_eq!(dev.begin(&clock(), 0, 0), Err(NegotiateError::ResetTimeout));
+}
+
+/// A driver that gives its device up leaves it unable to master the bus even when it never confirms the reset.
+/// Canary: `master-left-on-canary`.
+#[test]
+fn give_up_turns_the_master_off_and_waits_for_the_reset() {
+    let mut bus = crate::FakeBus::new();
+    let mut f = crate::FakeFunction::new();
+    f.set_header(0x1af4, 0x1041);
+    f.write_u16(azos_pci::OFF_COMMAND, azos_pci::CMD_BUS_MASTER | azos_pci::CMD_MEM_SPACE);
+    bus.put(3, f);
+    let info = azos_pci::probe_function(&mut bus, Bdf::new(0, 3, 0)).unwrap();
+    let mut dev = make_device();
+    dev.mmio_poke_device_features(1, 0x1);
+    dev.init(&clock(), 0, 0).unwrap();
+    assert!(dev.give_up(&mut bus, &info, &clock()));
+    assert_eq!(bus.funcs[3].as_ref().unwrap().command(), azos_pci::CMD_MEM_SPACE);
+    assert_eq!(dev.status(), 0);
+
+    bus.funcs[3].as_mut().unwrap().write_u16(azos_pci::OFF_COMMAND, azos_pci::CMD_BUS_MASTER);
+    dev.init(&clock(), 0, 0).unwrap();
+    dev.mmio_window().reset_lag.set(u32::MAX);
+    assert!(!dev.give_up(&mut bus, &info, &clock()), "a silent device is reported");
+    assert_eq!(bus.funcs[3].as_ref().unwrap().command() & azos_pci::CMD_BUS_MASTER, 0);
 }
 
 #[test]
@@ -412,9 +427,7 @@ fn common_cfg_bar_names_the_bar_of_the_common_cap() {
     assert_eq!(common_cfg_bar(&caps, 0), None, "no caps -> no common BAR");
 }
 
-// -----------------------------------------------------------------------
-// A device's offsets stay inside its BAR
-// -----------------------------------------------------------------------
+// A device-provided region offset must keep the entire region inside its BAR.
 
 
 fn caps_with(common_off: u32, common_len: u32) -> FakeCfg {
@@ -452,7 +465,7 @@ fn a_queue_notify_offset_outside_the_window_is_refused() {
 }
 
 #[test]
-fn the_device_config_window_says_what_it_holds() {
+fn config_window_size_is_exact() {
     let dev = built(&caps_with(COMMON_OFF, 0x100)).unwrap();
     assert!(dev.device_cfg_holds(0x100));
     assert!(!dev.device_cfg_holds(0x101));

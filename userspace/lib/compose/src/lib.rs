@@ -1,32 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The compositor's pixel engine.
+//! Pixel engine for the compositor server
+//! (`userspace/services/compositor`), linked as a ring-3 image. The server
+//! claims a connector through `azos_devif::display`, builds surfaces out of
+//! bands, and each frame calls [`Compositor::frame`] with a [`Sink`] over the
+//! surface and [`Sources`] over client buffers. The [`Damage`] from that call
+//! goes to `Display::present`. Nothing else calls this crate.
 //!
-//! **Who links it.** The compositor server (`userspace/services/compositor`, a
-//! ring-3 image): it claims a connector through the
-//! Display interface (`azos_devif::display`), makes surfaces of bands to
-//! compose into, and per frame calls [`Compositor::frame`] with a [`Sink`]
-//! over the surface's bands and [`Sources`] over its clients' buffers, then
-//! gives the returned [`Damage`] to `Display::present`. Nothing in this crate is
-//! for any other caller.
+//! * [`Compositor`]: z-ordered [`Layer`]s, the [`Damage`] each change records,
+//!   and a software cursor drawn last.
+//! * [`Damage`]: at most `display::DAMAGE_MAX` rectangles, already a `Present`.
+//! * [`blit`]: fill, nearest-neighbour copy and scale, XRGB8888 and RGB565.
+//!   [`Format::from_display`] refuses the other two Display formats.
+//! * [`Source`], [`Sink`]: one row at a time, so a banded surface and a plain
+//!   slice ([`Image`], [`ImageMut`]) look the same.
 //!
-//! **What it is.**
-//!
-//! * [`Compositor`]: a z-ordered list of [`Layer`]s (a client's buffer, its
-//!   place, its HiDPI factor), the [`Damage`] every change to the scene
-//!   causes, and a software cursor plane drawn last.
-//! * [`Damage`]: the union of what changed, held as at most
-//!   `display::DAMAGE_MAX` rectangles so it is a `Present` as it stands.
-//! * [`blit`]: fill and nearest-neighbour blit and scale from and into
-//!   XRGB8888 and RGB565 (the formats of the Display interface it handles; the
-//!   other two are refused by [`Format::from_display`]).
-//! * [`Source`], [`Sink`]: pixels as rows, so a display surface made of bands
-//!   and a plain slice ([`Image`], [`ImageMut`]) are the same thing to it.
-//!
-//! **What it is not.** No syscall, no allocation, no clock: pure over the
-//! bytes it is given, which is why the golden images of the host tests are
-//! its whole proof. Input routing (which layer a pointer is over), window
-//! management policy and the cursor's shape set belong to the server.
+//! No syscall, no allocation, no clock. It only reads and writes the bytes it
+//! is given, so the golden images in the host tests are enough to check it.
+//! Input routing, window policy, and the cursor's shape stay in the server.
 
 #![no_std]
 #![forbid(unsafe_code)]

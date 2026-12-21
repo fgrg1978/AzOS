@@ -5,6 +5,7 @@
 guide, Documentation/config.md, or print it.
 
 Usage: python3 tools/build/gen_config_index.py [--check | --list | --self-test]
+(any other flag is an error; nothing is written then)
 
 Reads the Kconfig tree with kconfiglib (the root `Kconfig` and every topic file
 it sources) and writes one row per declared symbol, sorted by name: the
@@ -19,6 +20,9 @@ the sentence above the table. Nothing else in the document is touched.
              and the regenerated one passes again (the lint tier runs it).
 """
 
+import argparse
+import contextlib
+import io
 import os
 import re
 import sys
@@ -26,18 +30,22 @@ import tempfile
 
 import kconfiglib
 
-REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
+import azos_tools  # noqa: E402
+from gen_feature_matrix import esc  # noqa: E402
+
+REPO = azos_tools.ROOT
 DOC = os.path.join(REPO, "Documentation", "config.md")
 HEADER = "| Option | File | Description |"
 RULE = "|--------|------|-------------|"
 COUNT_RE = re.compile(r"The index lists every declared option: \d+\.")
 
 
-def rows():
+def rows(kconfig="Kconfig"):
     old = os.getcwd()
     os.chdir(REPO)
     try:
-        kconf = kconfiglib.Kconfig("Kconfig", warn=False)
+        kconf = kconfiglib.Kconfig(kconfig, warn=False)
     finally:
         os.chdir(old)
     out = []
@@ -50,7 +58,7 @@ def rows():
         where = node.filename
         if where.endswith("Kconfig.userspace"):
             where = "tools/build/gen_userspace_kconfig.py"
-        out.append((sym.name, f"| `{sym.name}` | `{where}` | {desc} |"))
+        out.append((sym.name, f"| `{sym.name}` | `{where}` | {esc(desc)} |"))
     out.sort(key=lambda r: r[0])
     return [r[1] for r in out]
 
@@ -95,6 +103,11 @@ def self_test():
              ("a stale prompt", good.replace(table[-1], table[-1][:-2] + "x |", 1), 1),
              ("a stale count", good.replace(count_sentence(len(table)), count_sentence(1), 1), 1))
     with tempfile.TemporaryDirectory() as d:
+        fixture = os.path.join(d, "Kconfig")
+        with open(fixture, "w", encoding="utf-8") as f:
+            f.write('config COORDINATES\n    string "Coordinates (x || y)"\n')
+        if rows(fixture) != [f"| `COORDINATES` | `{fixture}` | Coordinates (x \\|\\| y) |"]:
+            fails.append("a prompt containing || must occupy one description cell")
         doc = os.path.join(d, "config.md")
         for name, text, want in cases:
             with open(doc, "w", encoding="utf-8") as f:
@@ -107,6 +120,28 @@ def self_test():
                     f.write(render(text))
                 if check(doc, quiet=True) != 0:
                     fails.append(f"{name}: still out of date after regeneration")
+    with tempfile.TemporaryDirectory() as d:
+        global DOC
+        saved, DOC = DOC, os.path.join(d, "config.md")
+        stale = good.replace(table[0] + "\n", "", 1)
+        try:
+            for flag in ("--chek", "--help-me", "--check=yes"):
+                with open(DOC, "w", encoding="utf-8") as f:
+                    f.write(stale)
+                try:
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        main([flag])
+                    fails.append(f"{flag}: accepted")
+                except SystemExit as e:
+                    if e.code != 2:
+                        fails.append(f"{flag}: exit {e.code}, want 2")
+                with open(DOC, encoding="utf-8") as f:
+                    if f.read() != stale:
+                        fails.append(f"{flag}: the document was rewritten")
+            if main([]) != 0 or check(DOC, quiet=True) != 0:
+                fails.append("no flag: the document was not regenerated")
+        finally:
+            DOC = saved
     if fails:
         print("gen_config_index self-test FAILED:\n  " + "\n  ".join(fails))
         return 1
@@ -114,14 +149,25 @@ def self_test():
     return 0
 
 
-def main():
-    if "--self-test" in sys.argv:
+def parse_args(argv):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true",
+                      help="exit 1 if the document is out of date; write nothing")
+    mode.add_argument("--list", action="store_true", help="print the table to stdout")
+    mode.add_argument("--self-test", action="store_true")
+    return ap.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.self_test:
         return self_test()
-    if "--list" in sys.argv:
+    if args.list:
         print("\n".join([HEADER, RULE] + rows()))
         return 0
     doc = DOC
-    if "--check" in sys.argv:
+    if args.check:
         return check(doc)
     with open(doc, encoding="utf-8") as f:
         text = f.read()

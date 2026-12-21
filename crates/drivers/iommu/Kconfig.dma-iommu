@@ -1,0 +1,339 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# crates/drivers/iommu/Kconfig.dma-iommu — DMA domains and the IOMMU
+
+menu "DMA and IOMMU"
+
+# Every device that does DMA reaches memory through a DMA domain
+# (crates/drivers/dma): the domain turns a buffer into the bus address the
+# device is told, may refuse the buffer, and, with an IOMMU behind it, makes
+# the hardware refuse every page that was not mapped. The users today are the
+# virtio drivers (block, net, rng, input); the boot installs the domains
+# (kernel/src/boot/dma.rs).
+
+choice
+    prompt "DMA domain of a device with no IOMMU in front of it"
+    default DMA_DOMAIN_SOFT
+    help
+      Every virtio-mmio device, and every PCI function when no IOMMU is
+      driven (the IOMMU_* switches below), maps its buffers through this.
+
+    config DMA_DOMAIN_SOFT
+        bool "software-checked: each mapping must lie in RAM and in the device's reach"
+        help
+          A mapping outside the RAM the kernel manages, or beyond what the
+          device can address, is refused, and every live mapping is recorded
+          so an unmap of something never mapped is caught. It stops a driver
+          bug that would hand a device the wrong page. It cannot stop a
+          device that ignores its descriptors: only an IOMMU does.
+
+    config DMA_DOMAIN_IDENTITY
+        bool "identity: the device is handed physical addresses, unchecked"
+        help
+          What every driver did before domains existed. No bookkeeping and
+          no checks; the mapping calls cost one addition each.
+endchoice
+
+config DMA_MAP_ENTRIES
+    int "Live DMA mappings per domain"
+    range 8 1024
+    default 512 if DRV_NVME && !HWCLASS_EMBEDDED
+    default 128
+    help
+      Each static buffer a driver hands to a device is one mapping for the
+      life of the kernel: virtio-blk takes 3 (headers, status bytes, staging
+      buffers) plus its ring, virtio-net 3 plus 2 rings, rng and input about
+      2 each. NVMe maps every page it owns, one record each: 2 for the admin
+      queues, 2 per I/O queue pair (NVME_QUEUES) and, per command slot
+      (NVME_INFLIGHT), NVME_SLOT_KB / 4 bounce pages and a PRP list; the
+      defaults come to 78 and the largest settings to 282, which is why the
+      default is 512 with DRV_NVME (the build refuses a smaller value than
+      the driver needs). AHCI maps its first page, the command-table pages
+      past it, one staging run per slot (AHCI_NCQ_DEPTH) and the MSI
+      doorbell: 37 at the defaults, and the build refuses less. The
+      software-checked domain, which every virtio-mmio device and every
+      function without a domain of its own shares, and every IOMMU domain
+      keep this many records. Cost: .bss per record per domain.
+
+config DMA_RING3_WITHOUT_IOMMU
+    bool "Let ring 3 master the bus without an IOMMU (kernel-trust)"
+    default n
+    depends on SECURITY_GENERAL
+    help
+      A ring-3 driver gives its device memory with DEVICE_DMA_MAP. Behind
+      a translating IOMMU domain the device then reaches that memory and
+      nothing else. Without one (no IOMMU on the board, IOMMU_BYPASS, or a
+      device no IOMMU sits in front of, such as virtio-mmio) the device
+      reaches whatever physical address its registers are given, and a
+      ring-3 driver that holds them writable can point it at any RAM, the
+      kernel's included: such a driver is kernel-trust.
+      n: DEVICE_DMA_MAP is refused (-ENODEV) for a device whose domain is
+      not an IOMMU's. y: accepted; the boot says so and records it. The
+      ring-3 placement of a DMA-capable driver (DRV_VIRTIO_RNG_PLACEMENT)
+      needs it. Only the General posture offers it: Hardened, Separation
+      and Confidential run third-party drivers, which must not be
+      kernel-trust.
+
+config DEVICE_FAIL_CLOSED
+    bool "Refuse a device that cannot be confined instead of passing it through"
+    default y if SECURITY_HARDENED || SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    help
+      y: a device the kernel cannot confine is refused. With an IOMMU_*
+      unit, every PCI function but the unit's own starts attached blocked:
+      no pass-through window while the boot runs. One whose driver
+      declares `dma` in its hwbus.ids switches to its translating domain
+      when the driver enables it. A function past IOMMU_DOMAINS or whose
+      domain could not be made, one whose driver hands its device physical
+      addresses, and a bound function whose driver never enabled its
+      domain stay blocked (`[IOMMU] ... DMA blocked`); a blocked function
+      whose driver maps all its DMA is not probed. PCI bus mastering
+      (Command.BME) is cleared on every endpoint before the drivers bind,
+      and after they bind on a function the IOMMU does not hold blocked or
+      translating, or, with no unit, on one no driver bound (`[PCI] ...
+      bus master off`). If the hardware bus cannot record the ranges no
+      device window may overlap (RAM, the kernel image), no window is
+      handed to ring 3. On by default under every security posture but
+      General.
+      n: they pass through, said per function and per window: what the
+      General posture keeps (the generic and robot presets). IOMMU_BYPASS,
+      an explicit choice, still passes every function through, but the
+      Bus Master Enable cut stays: it then judges as with no unit.
+
+config DMA_NONCOHERENT
+    bool "Devices are NOT cache-coherent with the CPU (cache maintenance around every DMA transfer)"
+    default y if BOARD_VF2
+    default n
+    depends on ARCH_RISCV64 || ARCH_AARCH64
+    help
+      Set for a machine whose DMA masters read and write RAM behind the
+      CPU's caches. This is the platform default: a device whose node in
+      the device tree has `dma-coherent` (or sits behind a bus that has
+      it) is recorded as coherent by the hardware bus and skips the
+      maintenance. Every other driver then cleans the cache lines of a buffer
+      before the device reads it, and flushes them around a transfer the
+      device writes (crates/drivers/dma/src/cache.rs): riscv64 Zicbom
+      `cbo.clean` / `cbo.flush` (needs RV_ZICBOM probe or require), else the
+      `Flush64` line flush of the SiFive composable cache controller the
+      device tree names (`sifive,ccache0`, `starfive,jh7110-ccache`: the
+      VisionFive 2's U74 has no Zicbom; crates/drivers/dma/src/ccache.rs),
+      else the boot refuses; aarch64 `dc cvac` / `dc civac`. On by default
+      for BOARD_VF2. The virtqueue rings and
+      the buffers are laid out so a cache line never holds bytes of two
+      owners. With an IOMMU (IOMMU_*) the unit is taken not to snoop either:
+      the tables it reads are cleaned after every store, and the queues it
+      writes (fault and event queues, the AMD-Vi completion semaphore) are
+      cleaned once before the unit is enabled and invalidated before every
+      read. x86_64 DMA is coherent and has no switch. n: the devices are
+      coherent (QEMU; no cache maintenance, no cost).
+
+# The IOMMU is on wherever the machine has one: each flavour below is built
+# into every kernel of its ISA that has PCI, and finds its unit at boot (a PCI
+# function, the device tree, the ACPI tables). Nothing is hardcoded: a machine
+# whose firmware describes no unit runs without one and says so. IOMMU_BYPASS
+# is the one opt-out from confinement.
+
+config IOMMU_RISCV
+    # cargo-feature: iommu-riscv
+    bool "RISC-V IOMMU (riscv-iommu-pci): confine PCI DMA"
+    # The JH7110 (BOARD_VF2) has no IOMMU unit: the flavour would only log
+    # its pass-through on every boot, and its DMA stays with the per-device
+    # windows of the default domain (DMA_DOMAIN_*).
+    default y if !BOARD_VF2
+    depends on DRV_PCI && ARCH_RISCV64
+    help
+      Kernel feature `iommu-riscv` (crates/drivers/iommu/src/riscv.rs).
+      Finds the PCI function of class 0x0806 the hardware bus lists
+      (`riscv-iommu`, crates/drivers/iommu/hwbus.ids; QEMU
+      `-device riscv-iommu-pci`), assigns its BAR, brings it up with a
+      two-level device directory and polled command and fault queues, and
+      puts each PCI function in the domain its driver needs
+      (kernel/src/boot/dma.rs): a translating domain of its own when its
+      driver declares `dma` in its hwbus.ids (it maps all its DMA),
+      unconfined (DEVICE_FAIL_CLOSED) when it does not, blocked when no
+      kernel driver binds it. From then on a DMA to a
+      page the driver did not map is refused and the fault is logged
+      (`[IOMMU]`). A machine without the function runs without an IOMMU.
+      Off by default on the VisionFive 2, whose SoC has no IOMMU.
+      n: no IOMMU is driven.
+
+config IOMMU_SMMUV3
+    # cargo-feature: iommu-smmuv3
+    bool "Arm SMMUv3 (QEMU virt iommu=smmuv3): confine PCI DMA"
+    # The BCM2712 (BOARD_RPI5) has no SMMUv3 (its IOMMUs are Broadcom's own,
+    # no `arm,smmu-v3` node): the flavour would only log its pass-through on
+    # every boot, and its DMA stays with the default domain's windows.
+    default y if !BOARD_RPI5
+    depends on DRV_PCI && ARCH_AARCH64
+    help
+      Kernel feature `iommu-smmuv3` (crates/drivers/iommu/src/smmuv3.rs).
+      Finds the SMMU in the device tree (`arm,smmu-v3`, its `reg` window;
+      crates/drivers/iommu/hwbus.ids) and brings it up with a linear stream
+      table and polled command and event queues; the functions get their
+      domains as with IOMMU_RISCV. The stream id is the PCI requester id
+      (QEMU `virt` maps them one to one). A tree without the node runs
+      without an IOMMU. Off by default on the Raspberry Pi 5, whose SoC has
+      no SMMUv3. n: no IOMMU is driven.
+
+config IOMMU_VTD
+    # cargo-feature: iommu-vtd
+    bool "Intel VT-d (QEMU q35 intel-iommu): confine PCI DMA"
+    default y
+    depends on DRV_PCI && ARCH_X86_64
+    help
+      Kernel feature `iommu-vtd` (crates/drivers/iommu/src/vtd.rs). The
+      remapping unit's registers are found in the ACPI DMAR table (the first
+      DRHD that covers PCI segment 0), brought up in legacy mode with
+      register-based invalidation and polled fault recording; the functions
+      get their domains as with IOMMU_RISCV. Without a DMAR the kernel runs
+      without it (and tries IOMMU_AMDVI). n: no VT-d unit is driven.
+
+config IOMMU_AMDVI
+    # cargo-feature: iommu-amdvi
+    bool "AMD-Vi: confine PCI DMA"
+    default y
+    depends on DRV_PCI && ARCH_X86_64
+    help
+      Kernel feature `iommu-amdvi` (crates/drivers/iommu/src/amdvi.rs). The
+      unit's registers are found in the ACPI IVRS table (the first IVHD
+      block), brought up with a flat device table, every entry of which
+      blocks until its function is placed (a non-zero Mode over an empty
+      root page, no permission), and polled command buffer and
+      event log; the functions get their domains as with IOMMU_RISCV. QEMU
+      q35 with `-device amd-iommu,dma-remap=on` models the DMA page walk.
+      Without an IVRS the kernel runs without it. n: no AMD-Vi unit is
+      driven.
+
+config IOMMU_BYPASS
+    bool "IOMMU in pass-through: do NOT confine any device's DMA"
+    default n
+    depends on IOMMU_RISCV || IOMMU_SMMUV3 || IOMMU_VTD || IOMMU_AMDVI
+    depends on SECURITY_GENERAL
+    help
+      The unit is still found and brought up, but every PCI function is put
+      in pass-through: no translating domain, no blocked function, and a
+      device can read and write all of memory, the kernel's included (what
+      Linux `iommu.passthrough=1` does). The boot log says so per function.
+      For measuring what confinement costs, or for a device a driver cannot
+      yet map through its domain. It is an explicit choice and wins over
+      DEVICE_FAIL_CLOSED for the IOMMU; the Bus Master Enable cut of
+      DEVICE_FAIL_CLOSED still runs, as on a machine with no unit. Only
+      the General posture offers it. n (the default): every function is
+      confined as IOMMU_RISCV describes.
+
+config IOMMU_STORAGE_TRANSLATE
+    bool "Translate NVMe and AHCI DMA through the IOMMU (the controller reaches only the pages its driver mapped)"
+    default y if IOMMU_RISCV || IOMMU_SMMUV3 || IOMMU_VTD || IOMMU_AMDVI
+    depends on IOMMU_RISCV || IOMMU_SMMUV3 || IOMMU_VTD || IOMMU_AMDVI
+    help
+      The NVMe and AHCI drivers own a fixed set of pages for the life of
+      the kernel (NVMe: queues, staging pages, PRP lists; AHCI: command
+      list, command tables, staging runs), so with this option each is
+      mapped through the controller's own translating IOMMU domain at
+      bring-up and the controller is told the bus addresses the domain
+      returned: their hwbus.ids lines declare `dma=IOMMU_STORAGE_TRANSLATE`.
+      A DMA to any page the driver did not map is refused and
+      logged by the fault task (`[IOMMU]`), as for every other PCI function
+      whose driver maps its DMA: a planted or compromised storage
+      controller cannot reach the rest of RAM. NVMe's mappings stay
+      across a controller reset (the pages are reused) and are taken back
+      before a failed bring-up gives its pages away.
+      n: the controller is handed physical addresses, so its function is
+      unconfined (DEVICE_FAIL_CLOSED: its DMA blocked, else in
+      pass-through; the boot says which for it). On a machine with no IOMMU
+      unit it is handed physical addresses whatever this option says.
+      y wherever an IOMMU unit the kernel drives is selected, on every
+      preset: the unit exists to confine DMA, and a storage controller left
+      in pass-through reaches all of RAM beside it (the x86_64 and server
+      aarch64 machines have VT-d, AMD-Vi or an SMMU, QEMU's riscv-iommu-pci,
+      SMMUv3 and VT-d serve the development images). A board with no unit
+      the kernel drives (the VisionFive 2, the K1, the Raspberry Pi 5) has
+      none of these symbols, so there is nothing to translate through.
+
+config IOMMU_LAZY_INVALIDATION
+    bool "Batch the IOMMU flush of unmaps (the device keeps reaching unmapped pages until the flush)" if SECURITY_GENERAL
+    default n
+    depends on IOMMU_RISCV || IOMMU_SMMUV3 || IOMMU_VTD || IOMMU_AMDVI
+    help
+      n (strict): a translating domain flushes the unit's translation
+      caches for its device before an unmap returns, so a page a driver
+      unmapped and gave away is out of the device's reach.
+      y (lazy): a kernel driver's domain owes the flush instead. Up to
+      IOMMU_LAZY_BATCH unmaps share one flush, paid by the unmap that
+      fills the batch, by the next successful map even when every leaf is unchanged, or by the
+      iommu-faults task, which pays every owed flush each
+      IOMMU_LAZY_FLUSH_MS. Until then the device can still reach the
+      unmapped addresses: one invalidation per batch instead of one per
+      unmap, at the cost of that window. A frame goes back to the
+      allocator only after the flush that covers its unmap: azos_dma's
+      unmap_and_free, a binding's release and Owned::unmap_all pay it
+      first (DmaDomain::settle), and tests/host/iommu-tests/src/free_paths.rs
+      refuses a function that frees a frame after a bare unmap.
+      What stays open: inside the window the device can still write a
+      buffer it was unmapped from while the kernel driver already checked
+      what it holds, so a check and the use that follows it can see
+      different bytes. A driver that parses or validates what a device
+      wrote must copy it first or run strict.
+      A ring-3 driver's domain is strict whatever this says: a new one is
+      built strict, and a kernel driver's domain handed to ring 3 pays
+      what it owes and turns strict first.
+      Only the General posture can choose lazy; Hardened, Separation and
+      Confidential always build strict. The boot says which
+      (`[IOMMU] ... strict invalidation` or `lazy invalidation`).
+      ATS and PASID are enabled for no device: no unit's device entry
+      encodes an ATS control (tests/host/iommu-tests/src/ats.rs), so no
+      device holds translations of its own that this flush would miss.
+
+config IOMMU_LAZY_BATCH
+    int "Unmaps a lazy IOMMU domain batches into one flush"
+    range 2 64
+    default 16
+    depends on IOMMU_LAZY_INVALIDATION
+    help
+      The unmap that would make this many owed flushes pays them all at
+      once. Larger: fewer invalidations, more unmapped pages the device
+      can still reach.
+
+config IOMMU_LAZY_FLUSH_MS
+    int "Longest a lazy IOMMU domain owes a flush (ms)"
+    range 1 100
+    default 10
+    depends on IOMMU_LAZY_INVALIDATION
+    help
+      The iommu-faults task wakes at least this often and pays every
+      flush a lazy domain owes, however few unmaps it batched: the bound
+      on how long an unmapped page stays in the device's reach.
+
+config IOMMU_DOMAINS
+    int "Translating PCI functions at once (with an IOMMU_* unit)"
+    range 1 16
+    default 4 if HWCLASS_EMBEDDED
+    default 16 if HWCLASS_DESKTOP || HWCLASS_SERVER
+    default 8
+    help
+      Kernel and ring-3 drivers share this pool of per-function translating
+      domains. The DMA registry (azos_dma::registry::MAX_BOUND) and the
+      IOMMU tag allocator (azos_iommu::TAGS) each hold 64 entries. The
+      default is 4 on embedded hardware, 8 on SBCs and 16 on desktops and
+      servers.
+
+      If the pool is full, boot logs a warning and leaves the function in
+      pass-through. After probing, the kernel asks the unit to block the
+      function if no driver bound. A ring-3 request for a new domain fails
+      when the pool is full. Each slot reserves DMA_MAP_ENTRIES mapping
+      records, and each allocated domain needs a page-table root.
+
+config IOMMU_FAULT_POLL_MS
+    int "IOMMU fault log poll interval (ms; with an IOMMU_* unit)"
+    range 10 10000
+    default 100
+    help
+      With an IOMMU_* unit, a kernel task wakes this often, drains the unit's fault queue (the
+      units' interrupts stay off) and prints one `[IOMMU] fault` line per
+      refused DMA, up to 16 per wake. One MMIO read per wake when nothing
+      faulted. With IOMMU_LAZY_INVALIDATION it also wakes every
+      IOMMU_LAZY_FLUSH_MS to pay the flushes lazy domains owe; the fault
+      log keeps this interval.
+
+endmenu # DMA and IOMMU
+
+comment "Always compiled, no switch: FAT32/tmpfs, the network stack, the CSI driver, native drivers"

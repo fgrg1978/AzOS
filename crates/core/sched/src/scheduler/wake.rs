@@ -24,7 +24,7 @@ fn note_wake(task: &Task, reason: attrib::Reason, via: attrib::Via, target_cpu: 
     // what woke a task, one load while no suspend freezes.
     if super::freezer::pending() {
         super::freezer::note_wake(
-            task.tid,
+            task.tid(),
             reason == attrib::Reason::Timer,
             matches!(reason, attrib::Reason::Port | attrib::Reason::Ring),
             matches!(via, attrib::Via::Ipc) || reason == attrib::Reason::FastIpcServer,
@@ -53,7 +53,7 @@ fn log_wake(task: &Task, reason: attrib::Reason, via: attrib::Via, target_cpu: u
     let line = if isr { attrib::irq_line(here) } else { None };
     let src = attrib::source(via, reason, isr, line.is_some());
     let detail = attrib::detail(src, line, isr, current_task_tid);
-    attrib::RING.push(azos_time::now(), task.tid, task.domain(), detail, src, here as u8, target_cpu as u8);
+    attrib::RING.push(azos_time::now(), task.tid(), task.domain(), detail, src, here as u8, target_cpu as u8);
 }
 
 /// [`note_wake`] for the paths that are not hot (a broadcast sweep, a wait
@@ -226,7 +226,7 @@ pub fn block_current(cpu: usize, reason: WaitReason) {
         // `usize::MAX` or a valid pool index, and only read here.
         let tid = unsafe {
             let idx = PER_CPU[cpu].current_idx.load(Ordering::Relaxed);
-            if idx < MAX_TASKS { task_ref(idx).tid } else { 0 }
+            if idx < MAX_TASKS { task_ref(idx).tid() } else { 0 }
         };
         preempt_audit::record_block_offender(tid, depth, wait_reason_tag(reason));
         // Rate-limited: a hart refusing on every IPC round trip must not turn
@@ -284,7 +284,7 @@ pub fn block_current(cpu: usize, reason: WaitReason) {
             // wake without stamping, so a torn read here was a permanent
             // sleep). The old explicit fence pair moved into the CAS
             // orderings.
-            if reason == WaitReason::WaitQueue && wake_window_of(task.tid) {
+            if reason == WaitReason::WaitQueue && wake_window_of(task.tid()) {
                 wake_window_hold(1);
             }
             task.wait_reason.store(reason);
@@ -320,7 +320,6 @@ pub fn block_current(cpu: usize, reason: WaitReason) {
             //    was tried and REVERTED (it could enqueue a task that was
             //    still "current", freezing boot) is unnecessary under this
             //    scheme — see `sched_word` in task.rs for the full history.
-            #[allow(unused_variables)]
             let committed = crate::task::sched_word::commit_blocked_or_consume_wake(&task.state_word);
             // Placement histogram, on BOTH outcomes: the commit may have
             // taken Running -> Blocked, or consumed a stamp on a task still
@@ -331,9 +330,9 @@ pub fn block_current(cpu: usize, reason: WaitReason) {
             // see `timer_sleepers` for why never before.
             // The instant it was armed at: its deadline, or (QoS timer
             // tolerance) a wake-up already scheduled inside its slack window.
-            #[cfg_attr(feature = "oneshot-canary", allow(unused_assignments, unused_variables))]
+            #[cfg_attr(feature = "oneshot-canary", allow(unused_assignments, unused_variables, reason = "the oneshot canary skips the timer arm"))]
             let mut armed_at = None;
-            #[cfg_attr(feature = "oneshot-canary", allow(unused_assignments))]
+            #[cfg_attr(feature = "oneshot-canary", allow(unused_assignments, reason = "the oneshot canary skips the timer arm"))]
             if committed {
                 if let WaitReason::Timer(deadline) = reason {
                     armed_at = Some(timer_sleepers::arm(idx, deadline));
@@ -451,7 +450,7 @@ fn wake_window_of(tid: u32) -> bool {
 #[inline]
 unsafe fn wake_target_cpu(idx: usize, task: &Task) -> usize {
     #[cfg(feature = "ktest")]
-    if KTEST_PLACED_TID.load(Ordering::Relaxed) == task.tid {
+    if KTEST_PLACED_TID.load(Ordering::Relaxed) == task.tid() {
         return KTEST_PLACED_CPU.load(Ordering::Relaxed) as usize;
     }
     match azos_energy::seams::PLACEMENT {
@@ -527,7 +526,7 @@ fn note_wake_move(task: &Task, cpu: usize, prio: u32) {
         azos_decision::record(
             azos_decision::Rule::WakePlacement,
             azos_decision::Verdict::Place,
-            task.tid,
+            task.tid(),
             [cpu as u64, last as u64, prio as u64],
         );
     }
@@ -935,7 +934,7 @@ pub fn current_snapshot(out: &mut [(u32, u32, [u8; 8]); MAX_CPUS]) {
                 let src = t.name;
                 let n = src.iter().position(|&b| b == 0).unwrap_or(src.len()).min(8);
                 name[..n].copy_from_slice(&src[..n]);
-                (t.tid, t.state_word.load(Ordering::Acquire), name)
+                (t.tid(), t.state_word.load(Ordering::Acquire), name)
             } else {
                 (0, 0, [0u8; 8])
             };
@@ -1100,7 +1099,7 @@ pub static REAP_IDLE: AtomicU32 = AtomicU32::new(0);
 /// on a target that was still switching away. Compiles to nothing without
 /// the feature.
 #[inline(always)]
-#[allow(unused_variables)]
+#[allow(unused_variables, reason = "`idx` is read only with sched-reap-event")]
 fn note_unsaved_stamp(idx: usize, saved: bool, wt: crate::task::sched_word::WakeTransition) {
     if !saved && wt == crate::task::sched_word::WakeTransition::Stamped {
         #[cfg(feature = "sched-reap-event")]
@@ -1277,7 +1276,7 @@ pub(super) enum WakeOut {
     /// Only returned when `claim_cpu != NO_CLAIM` and [`ipc_direct::refusal`] is
     /// `None` for that hart. Only `ipc_wake_then_block` asks for a claim,
     /// and only with `sched-ipc-affinity`.
-    #[cfg_attr(not(feature = "sched-ipc-affinity"), allow(dead_code))]
+    #[cfg_attr(not(feature = "sched-ipc-affinity"), allow(dead_code, reason = "only the affinity build claims a target"))]
     Claimed(usize),
 }
 
@@ -1349,8 +1348,7 @@ pub(super) fn wake_by_slot_as(
                     return WakeOut::NotWoken;
                 }
                 WakeTransition::Dispatched => return dispatched(i, task, ipc, claim_cpu, via),
-                // Unreachable with `stamp_if_unblocked = true`; kept so the
-                // match stays exhaustive against the transition's contract.
+                // A held spawn cannot accept a wake, even one addressed to its TID.
                 WakeTransition::NotBlocked => return WakeOut::NotWoken,
                 // Freed or reused after `idx_for_tid` answered.
                 WakeTransition::Gone => {}
@@ -1410,7 +1408,7 @@ pub(super) unsafe fn dispatched(i: usize, task: &mut Task, ipc: bool, claim_cpu:
                     task.context.tp = claim_cpu as CtxReg;
                     // A claimed wake never queues.
                     if azos_trace::sched_on() {
-                        azos_trace::raw::sched_wakeup(task.tid, claim_cpu as u32, current_task_tid());
+                        azos_trace::raw::sched_wakeup(task.tid(), claim_cpu as u32, current_task_tid());
                     }
                     note_wake(task, reason, via, claim_cpu);
                     return WakeOut::Claimed(i);

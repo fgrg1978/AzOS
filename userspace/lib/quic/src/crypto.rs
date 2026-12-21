@@ -41,7 +41,7 @@ use quinn_proto::crypto::{
 };
 use quinn_proto::{ConnectError, ConnectionId, Side, TransportError, TransportErrorCode};
 use rustls::pki_types::ServerName;
-use rustls::quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Suite, Version};
+use rustls::quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Space, Suite, Version};
 use sha2::Sha256;
 
 use quinn_proto::transport_parameters::TransportParameters;
@@ -63,9 +63,22 @@ pub struct HandshakeData {
 pub struct TlsSession {
     version: Version,
     got_handshake_data: bool,
+    handshake_keys: bool,
     next_secrets: Option<Secrets>,
     inner: Connection,
     suite: Suite,
+}
+
+/// The space quinn-proto delivers the next CRYPTO data from: Initial until handshake keys exist, Handshake until the handshake ends, then application data.
+pub fn incoming_space(handshake_keys: bool, handshaking: bool) -> Space {
+    if cfg!(feature = "canary-flat-space") {
+        return Space::Initial;
+    }
+    match (handshaking, handshake_keys) {
+        (false, _) => Space::ApplicationData,
+        (true, true) => Space::Handshake,
+        (true, false) => Space::Initial,
+    }
 }
 
 impl TlsSession {
@@ -108,7 +121,7 @@ impl crypto::Session for TlsSession {
     }
 
     fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
-        self.inner.read_hs(buf).map_err(|e| {
+        self.inner.read_hs_in_space(buf, incoming_space(self.handshake_keys, self.inner.is_handshaking())).map_err(|e| {
             if let Some(alert) = self.inner.alert() {
                 TransportError { code: TransportErrorCode::crypto(alert.into()), frame: None, reason: e.to_string() }
             } else {
@@ -141,7 +154,10 @@ impl crypto::Session for TlsSession {
 
     fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {
         let keys = match self.inner.write_hs(buf)? {
-            KeyChange::Handshake { keys } => keys,
+            KeyChange::Handshake { keys } => {
+                self.handshake_keys = true;
+                keys
+            }
             KeyChange::OneRtt { keys, next } => {
                 self.next_secrets = Some(next);
                 keys
@@ -313,6 +329,7 @@ impl crypto::ClientConfig for QuicClientConfig {
         Ok(Box::new(TlsSession {
             version,
             got_handshake_data: false,
+            handshake_keys: false,
             next_secrets: None,
             inner: Connection::Client(conn),
             suite: self.initial,
@@ -338,7 +355,7 @@ impl crypto::ServerConfig for QuicServerConfig {
         // `initial_keys` rejected any version this does not accept before a session starts.
         let version = interpret_version(version).expect("a version initial_keys accepted");
         let conn = rustls::quic::ServerConnection::new(self.inner.clone(), version, to_vec(params)).expect("a TLS 1.3 server configuration");
-        Box::new(TlsSession { version, got_handshake_data: false, next_secrets: None, inner: Connection::Server(conn), suite: self.initial })
+        Box::new(TlsSession { version, got_handshake_data: false, handshake_keys: false, next_secrets: None, inner: Connection::Server(conn), suite: self.initial })
     }
 
     fn initial_keys(&self, version: u32, dst_cid: &ConnectionId) -> Result<Keys, UnsupportedVersion> {

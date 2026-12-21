@@ -215,7 +215,7 @@ fn inline_records(cpu: u32) -> Vec<Receipt> {
 }
 
 /// With Kconfig `IRQ_INLINE_REFUSES_RT` and a real-time row, a refused IRQ
-/// thread (its reservation, its port, or a line's bind at its start) refuses
+/// thread (its reservation, its port, its task slot, or a line's bind at its start) refuses
 /// the boot, with an `irq-inline` record that says so.
 ///
 /// **Canary.** `irq-inline-runs-rt-canary`: the boot goes on beside the rows.
@@ -225,11 +225,11 @@ fn inline_lines_refuse_rt_boot() {
     assert_eq!(rt_rows(&t), 1, "the profiled row only");
     let cpu = 31;
     let before = inline_records(cpu).len();
-    for (cause, code) in [(InlineCause::Reservation(2), 1 << 32 | 2), (InlineCause::NoPort, 2 << 32), (InlineCause::Bind(10), 3 << 32 | 10)] {
+    for (cause, code) in [(InlineCause::Reservation(2), 1 << 32 | 2), (InlineCause::NoPort, 2 << 32), (InlineCause::Bind(10), 3 << 32 | 10), (InlineCause::NoSpawn, 7 << 32)] {
         assert!(irq_inline(cpu, 3, cause, rt_rows(&t), true), "{cause:?} left the lines unbudgeted beside the row");
-        assert_eq!(inline_records(cpu).last(), Some(&rc(Rule::IrqInline, Verdict::Refuse, cpu, [3, code, 1])));
+        crate::assert_recorded(inline_records(cpu).last(), Some(&rc(Rule::IrqInline, Verdict::Refuse, cpu, [3, code, 1])), "the refusal");
     }
-    assert_eq!(inline_records(cpu).len(), before + 3);
+    crate::assert_recorded(inline_records(cpu).len(), before + 4, "one record each");
 }
 
 /// Without the option, without real-time rows, for a line registered after
@@ -252,9 +252,9 @@ fn inline_lines_are_recorded_elsewhere() {
     ];
     for (cause, rows, option, n) in cases {
         assert!(!irq_inline(cpu, 2, cause, rows, option), "{cause:?} refused the boot");
-        assert_eq!(inline_records(cpu).last(), Some(&rc(Rule::IrqInline, Verdict::Admit, cpu, n)), "{cause:?}");
+        crate::assert_recorded(inline_records(cpu).last(), Some(&rc(Rule::IrqInline, Verdict::Admit, cpu, n)), &format!("{cause:?}"));
     }
-    assert_eq!(inline_records(cpu).len(), before + cases.len());
+    crate::assert_recorded(inline_records(cpu).len(), before + cases.len(), "one record each");
 }
 
 /// Runtime (us, of a 10 ms period) of a row that fills what the CPU's cap

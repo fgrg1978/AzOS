@@ -21,7 +21,7 @@ pub mod ssqosid;
 /// time protection, behind `Cpu::qos_controller` and `Cpu::time_protect`.
 pub mod qos;
 
-/// `senvcfg`: what U-mode may do of the hart's environment (cache-block
-/// instructions, pointer masking), its trap-safe probe and the per-hart
+/// `senvcfg`: which parts of the hart environment U-mode may use (cache-block
+/// instructions, pointer masking), the trap-safe probe, and the per-hart
 /// write (Kconfig `RV_SENVCFG`).
 pub mod senvcfg;

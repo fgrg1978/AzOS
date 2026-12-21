@@ -1,21 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Devices, typed: a device of the hardware bus and its register window
-//! ([`Device`]), its interrupt line on a port, the memory it may reach
-//! ([`DmaMapping`], unmapped on drop), a range of I/O ports ([`IoPorts`],
-//! closed on drop) and a NIC queue run on two rings ([`NicRings`], given back
-//! to the stack on drop).
-//!
-//! A device, a line and a NIC queue are grants of the task's topology row,
-//! held for the task's life: a close would end them for good. Their handles
-//! are `CapRef<'static, T>` views with no drop, so letting one go costs
-//! nothing and leaves the grant in place.
-//!
-//! Every trap is a free function here, so a program's syscall row can be
-//! derived from its `sys::device::NAME(..)` calls (`tests/host/seccomp-tests`).
-//! The traps on a line, a port or a queue take a [`CapRef`]: the handle is
-//! borrowed, and a forged word can be named without a `Cap` that would close
-//! it.
+//! Device, interrupt, DMA, port and NIC-queue calls.
+//! A device, a line and a NIC queue are row grants for the task's life, so their `CapRef` handles do not drop.
+//! A forged word can be named without a `Cap` that would close the grant.
 
 use core::ptr::NonNull;
 
@@ -31,9 +18,7 @@ use azos_rings::region::SpscBytes;
 
 use super::{invoke, syscall2, syscall4};
 
-/// A device of the hardware bus this task holds: its capability, and the
-/// bus's handle for it (the name of its directory in the introspection tree's
-/// `devices/`), which `DOMAIN_MMIO_MAP` takes.
+/// A hardware-bus device this task holds. `handle` is its `devices/` directory name, which `DOMAIN_MMIO_MAP` takes.
 #[derive(Debug)]
 pub struct Device {
     cap: CapRef<'static, Mmio>,
@@ -65,9 +50,7 @@ pub enum DmaDir {
     Bidirectional = azos_abi::invoke::DMA_BIDIRECTIONAL,
 }
 
-/// A region a device may reach, made by [`dma_map`]. It borrows the device
-/// and the region, so neither goes while the device can reach the memory;
-/// dropping it ends the binding ([`dma_unmap`] says how that went).
+/// A device-reachable region from [`dma_map`]. It borrows the device and the region; drop unmaps it.
 #[derive(Debug)]
 pub struct DmaMapping<'a> {
     device: CapRef<'a, Mmio>,
@@ -90,8 +73,8 @@ impl DmaMapping<'_> {
         self.len
     }
 
-    /// Whether the device is cache-coherent with the CPU; when not, the
-    /// driver cleans and invalidates around each transfer.
+    /// Whether the device is cache-coherent with the CPU.
+    /// If not, the driver cleans and invalidates around each transfer.
     #[inline(always)]
     pub fn coherent(&self) -> bool {
         self.coherent
@@ -110,16 +93,12 @@ impl Drop for DmaMapping<'_> {
 pub enum Ack {
     /// Unmasked: the next interrupt is delivered.
     Live,
-    /// The handler's budget is spent: the line stays masked until its
-    /// reservation is replenished.
+    /// The handler's budget is spent, so the line stays masked until its reservation is replenished.
     Held,
 }
 
-/// The ports of one I/O-port capability, open to the threads that opened
-/// them ([`ioport_open`]). `in`/`out` on them run in ring 3; on any port no
-/// open range holds they fault (#GP), and the task ends with a fault.
-/// Dropping it closes the capability, which closes the range in every thread
-/// of this task.
+/// Ports opened for the calling threads. `in`/`out` run in ring 3 and #GP outside an open range, which ends the task.
+/// Drop closes the capability and so the range in every thread of this task.
 #[derive(Debug)]
 pub struct IoPorts {
     cap: Cap<targets::IoPorts>,
@@ -140,8 +119,7 @@ impl IoPorts {
         (self.first, self.last)
     }
 
-    /// `in al, dx`: a byte from `port`. A port outside every open range
-    /// faults: that is the hardware's check, not this function's.
+    /// `in al, dx`: one byte from `port`. A port outside every open range faults in hardware, not in this function.
     #[inline]
     pub fn inb(&self, port: u16) -> u8 {
         #[cfg(target_arch = "x86_64")]
@@ -152,8 +130,7 @@ impl IoPorts {
             unsafe { core::arch::asm!("in al, dx", in("dx") port, out("al") v, options(nomem, nostack, preserves_flags)) };
             v
         }
-        // No port space: `ioport_open` never succeeds here (the kernel
-        // answers NoDevice), so no `IoPorts` exists to call this on.
+        // No port space: `ioport_open` fails with NoDevice, so no `IoPorts` exists to call this on.
         #[cfg(not(target_arch = "x86_64"))]
         {
             let _ = port;
@@ -175,9 +152,7 @@ impl IoPorts {
     }
 }
 
-/// A NIC queue taken from the kernel's stack and run on two rings
-/// ([`nicq_attach`]). Dropping it gives the queue back to the stack
-/// (`QUEUE_NICQ_DETACH`) and releases both rings; the queue's grant stays.
+/// A NIC queue run on two rings ([`nicq_attach`]). Drop detaches it and releases the rings; the queue's grant stays.
 #[derive(Debug)]
 pub struct NicRings {
     // The queue is detached (in `drop`) before the ring regions close.
@@ -222,8 +197,7 @@ impl NicRings {
         self.frame_max
     }
 
-    /// The stamp the receive descriptors carry (`azos_abi::nic_queue::STAMP_HW`
-    /// or `STAMP_SW`).
+    /// The stamp that receive descriptors carry (`azos_abi::nic_queue::STAMP_HW` or `STAMP_SW`).
     #[inline(always)]
     pub fn stamp(&self) -> u8 {
         self.stamp
@@ -237,30 +211,26 @@ impl Drop for NicRings {
     }
 }
 
-/// The device of the hardware bus whose handle is `handle`, if this task's
-/// row grants it: `NotFound` otherwise.
+/// The hardware-bus device `handle` names, if this task's row grants it. `NotFound` otherwise.
 #[inline(always)]
 pub fn open(handle: u32) -> Result<Device, DeviceError> {
     Ok(Device { cap: view_of::<Mmio>(handle)?, handle })
 }
 
-/// The interrupt line `line`, if this task's row grants it: `NotFound`
-/// otherwise.
+/// The interrupt line `line`, if this task's row grants it. `NotFound` otherwise.
 #[inline(always)]
 pub fn irq(line: u32) -> Result<CapRef<'static, Irq>, DeviceError> {
     view_of::<Irq>(line)
 }
 
-/// The NIC queue `resource` (`azos_abi::nic_queue::resource`), if this
-/// task's row grants it: `NotFound` otherwise.
+/// The NIC queue `resource` (`azos_abi::nic_queue::resource`), if this task's row grants it. `NotFound` otherwise.
 #[inline(always)]
 pub fn nicq(resource: u32) -> Result<CapRef<'static, NicQueue>, DeviceError> {
     view_of::<NicQueue>(resource)
 }
 
-/// Map the register window of `dev` into this task, writable when `access`
-/// carries `WRITE`: its base. `Refused` when the capability does not carry the
-/// access, `Invalid` for a device with no window or one a kernel driver owns.
+/// Map `dev`'s register window, writable when `access` has `WRITE`, and return its base.
+/// `Refused` without that access; `Invalid` if the device has no window or a kernel driver owns it.
 #[inline(always)]
 pub fn mmio_map(dev: &Device, access: CapPerms) -> Result<NonNull<u8>, DeviceError> {
     let r = invoke(DOMAIN_SELF.as_raw(), DOMAIN_MMIO_MAP, [dev.handle as u64, access.bits() as u64, 0, 0]).0;
@@ -270,14 +240,11 @@ pub fn mmio_map(dev: &Device, access: CapPerms) -> Result<NonNull<u8>, DeviceErr
     }
 }
 
-/// Have the interrupt line `line` report to `port` with event key `key`,
-/// routed to CPU `cpu` (`None`: the kernel chooses): the CPU it went to.
-/// Every interrupt masks the line and queues one `PORT_EVENT_IRQ` event on the
-/// port; [`irq_ack`] unmasks it. With Kconfig `IRQ_THREADED` the caller is the
-/// line's handler and must run on a hard reservation (`Refused` otherwise).
-/// `Taken` when another task binds the line, `NoDevice` when the interrupt
-/// controller cannot deliver it, `Cap(NoSpace)` when the binding table is
-/// full.
+/// Bind `line` to `port` with key `key` on CPU `cpu` (`None`: the kernel chooses) and return that CPU.
+/// Each interrupt masks the line and queues one `PORT_EVENT_IRQ`; [`irq_ack`] unmasks it.
+/// With `IRQ_THREADED` the caller is the handler and must hold a hard reservation (`Refused` otherwise).
+/// `Taken` if another task binds the line, `NoDevice` if the controller cannot deliver it.
+/// `Cap(NoSpace)` if the binding table is full.
 #[inline(always)]
 pub fn irq_bind(line: CapRef<'_, Irq>, port: CapRef<'_, Port>, key: u64, cpu: Option<u32>) -> Result<u32, DeviceError> {
     let cpu = match cpu {
@@ -290,15 +257,13 @@ pub fn irq_bind(line: CapRef<'_, Irq>, port: CapRef<'_, Port>, key: u64, cpu: Op
     }
 }
 
-/// Remove this task's binding of `line` from `port`; the line is handed back
-/// masked. `NotFound` when the task binds none.
+/// Remove this task's binding of `line` from `port`. The line comes back masked. `NotFound` if the task binds none.
 #[inline(always)]
 pub fn irq_unbind(line: CapRef<'_, Irq>, port: CapRef<'_, Port>) -> Result<(), DeviceError> {
     done(invoke(port.raw(), PORT_BIND, [PORT_SRC_IRQ | PORT_BIND_F_REMOVE, line.raw() as u64, 0, 0]).0)
 }
 
-/// Acknowledge `line` once its device was quietened. `NotFound` when nobody
-/// binds the line.
+/// Acknowledge `line` once its device was quietened. `NotFound` when nobody binds the line.
 #[inline(always)]
 pub fn irq_ack(line: CapRef<'_, Irq>) -> Result<Ack, DeviceError> {
     match invoke(line.raw(), DEVICE_IRQ_ACK, [0; 4]).0 {
@@ -308,12 +273,10 @@ pub fn irq_ack(line: CapRef<'_, Irq>) -> Result<Ack, DeviceError> {
     }
 }
 
-/// Let `dev` reach `region` (a read-write, physically contiguous region,
-/// `SHM_KIND_CONTIG`), the data moving `dir`. `Invalid` for a region that is
-/// not such a one, `NoDevice` for a device a kernel driver owns or that no
-/// IOMMU confines on a build without Kconfig `DMA_RING3_WITHOUT_IOMMU`,
-/// `Taken` for a region bound already, `Cap(NoSpace)` when no binding is
-/// free, `Io` when the domain refused.
+/// Let `dev` reach `region` (read-write, physically contiguous, `SHM_KIND_CONTIG`); data moves `dir`.
+/// `Invalid` if the region is not that kind. `NoDevice` if a kernel driver owns the device, or no IOMMU confines
+/// the device on a build without `DMA_RING3_WITHOUT_IOMMU`.
+/// `Taken` if the region is already bound, `Cap(NoSpace)` if no binding is free, `Io` if the domain refused.
 #[inline(always)]
 pub fn dma_map<'a>(dev: &'a Device, region: &'a Cap<Shm>, dir: DmaDir) -> Result<DmaMapping<'a>, DeviceError> {
     match invoke(dev.cap.raw(), DEVICE_DMA_MAP, [region.raw() as u64, dir as u64, 0, 0]) {
@@ -322,10 +285,9 @@ pub fn dma_map<'a>(dev: &'a Device, region: &'a Cap<Shm>, dir: DmaDir) -> Result
     }
 }
 
-/// End `mapping` now, and say how it went: `Io` when the device could not be
-/// shown stopped or the unmap failed (the kernel then keeps the region's
-/// frames, and the device gets no ring-3 memory again this boot). Either way
-/// the binding is over for this task: nothing is retried.
+/// End `mapping` now and report the result. `Io` if the device could not be shown stopped or the unmap failed.
+/// The kernel then keeps the frames, and the device gets no ring-3 memory again this boot.
+/// The binding is over either way, and nothing is retried.
 #[inline(always)]
 pub fn dma_unmap(mapping: DmaMapping<'_>) -> Result<(), DeviceError> {
     let r = unmap_word(mapping.device, mapping.region);
@@ -336,10 +298,8 @@ pub fn dma_unmap(mapping: DmaMapping<'_>) -> Result<(), DeviceError> {
     done(r)
 }
 
-/// End the binding [`dma_map`] made of `region` for `dev`, named by the two
-/// handles: for a host that keeps the binding past its [`DmaMapping`] (which it
-/// forgot), as `azos_drvkit::ring3` does for a buffer it hands out. The same
-/// answers as [`dma_unmap`].
+/// End the [`dma_map`] binding of `region` for `dev` when the host kept the binding past a forgotten [`DmaMapping`].
+/// Same results as [`dma_unmap`].
 #[inline(always)]
 pub fn dma_unbind(dev: &Device, region: CapRef<'_, Shm>) -> Result<(), DeviceError> {
     done(unmap_word(dev.cap, region))
@@ -350,21 +310,17 @@ fn unmap_word(device: CapRef<'_, Mmio>, region: CapRef<'_, Shm>) -> isize {
     invoke(device.raw(), DEVICE_DMA_UNMAP, [region.raw() as u64, 0, 0, 0]).0
 }
 
-/// Open the `count` ports from `first` to the calling thread: the capability
-/// this task's row grants for exactly that range (`ioport.<first>.<count>`),
-/// then [`ioport_enable`] on it. A second thread opens them for itself.
-/// `Invalid` for an empty range or one past the port space, `NotFound` when
-/// the row grants no such range, `NoDevice` on an ISA with no port space
-/// (riscv64, aarch64), `Cap(NoSpace)` when the thread has Kconfig
-/// `X86_IOPORT_RANGES` ranges open already.
+/// Open `count` ports from `first` for this thread: the row grant `ioport.<first>.<count>`, then [`ioport_enable`].
+/// A second thread opens them for itself. `Invalid` if the range is empty or past the port space.
+/// `NotFound` if the row grants none, `NoDevice` on an ISA without port space (riscv64, aarch64).
+/// `Cap(NoSpace)` when this thread already has `X86_IOPORT_RANGES` ranges open.
 #[inline(always)]
 pub fn ioport_open(first: u16, count: u16) -> Result<IoPorts, DeviceError> {
     let range = ioport_range(first as u32, count as u32).ok_or(DeviceError::Invalid)?;
     // SAFETY: the word a lookup of this type answered, never 0.
     let cap: Cap<targets::IoPorts> = unsafe { Cap::from_raw_unchecked(lookup_word::<targets::IoPorts>(range)?) };
     if let Err(e) = ioport_enable(cap.as_ref()) {
-        // The word is the row's grant, shared by every thread of the task: a
-        // close would take the range back from the threads that opened it.
+        // The word is the row's grant, shared by every thread: closing it would take the range back from them.
         let _grant = cap.into_raw();
         return Err(e);
     }
@@ -377,23 +333,19 @@ pub fn ioport_enable(ports: CapRef<'_, targets::IoPorts>) -> Result<(), DeviceEr
     done(invoke(ports.raw(), DEVICE_IOPORT_ENABLE, [0; 4]).0)
 }
 
-/// Give the ports up now and say how it went; dropping them does the same
-/// silently.
+/// Give the ports up now and report the result. Dropping them does the same without a result.
 #[inline(always)]
 pub fn ioport_close(ports: IoPorts) -> Result<(), DeviceError> {
     done(unsafe { super::syscall1(azos_abi::syscall_nr::SYS_CAP_CLOSE, ports.cap.into_raw() as u64) })
 }
 
-/// Take `queue` from the kernel's stack and run it on the rings in `rx` (the
-/// kernel fills it) and `tx` (the kernel drains it), each a zero-filled,
-/// read-write, physically contiguous region of `bytes` bytes. Both are mapped
-/// here first; the kernel writes each ring's geometry into its header.
-/// `Invalid` for a region too small for two slots, read-only, shared or not
-/// contiguous, `NoDevice` for no NIC or no such queue, `Taken` for a queue
-/// attached already, `Refused` (recorded) for the queue that carries the
-/// node's own stack or the path the e-stop and the link arrive by,
-/// `Unsupported` without Kconfig `NET_NIC_QUEUES`. A region that does not map
-/// answers its refusal in this family.
+/// Take `queue` off the kernel stack onto `rx` (kernel fills) and `tx` (kernel drains).
+/// Each ring is a zero-filled, read-write, physically contiguous region of `bytes` bytes, mapped here first.
+/// The kernel writes each ring's geometry into its header.
+/// `Invalid` if a region is too small for two slots, read-only, shared, or not contiguous.
+/// `NoDevice` if there is no NIC or no such queue, `Taken` if the queue is already attached.
+/// `Refused` (and recorded) for the queue carrying this node's stack or the e-stop and link path.
+/// `Unsupported` without `NET_NIC_QUEUES`. A region that does not map returns that refusal in this family.
 #[inline(always)]
 pub fn nicq_attach(queue: CapRef<'static, NicQueue>, rx: Cap<Shm>, tx: Cap<Shm>, bytes: usize) -> Result<NicRings, DeviceError> {
     let rx_at = map(&rx)?;
@@ -419,9 +371,8 @@ pub fn nicq_attach(queue: CapRef<'static, NicQueue>, rx: Cap<Shm>, tx: Cap<Shm>,
     })
 }
 
-/// Send what this task pushed on the transmit ring of `queue`: the frames
-/// sent. `NotFound` when the task has no attachment on the queue, `Taken`
-/// when another of its threads is draining the ring.
+/// Send what this task pushed on `queue`'s transmit ring, and return how many frames went.
+/// `NotFound` if this task has no attachment, `Taken` if another of its threads is draining the ring.
 #[inline(always)]
 pub fn nicq_kick(queue: CapRef<'_, NicQueue>) -> Result<u32, DeviceError> {
     match invoke(queue.raw(), QUEUE_NICQ_KICK, [0; 4]).0 {
@@ -469,8 +420,7 @@ fn device_error(w: isize) -> DeviceError {
     DeviceError::from_word(w)
 }
 
-/// The line (or slot) `line`, bound to `port` with event key `key`
-/// ([`irq_bind`]), as the calls `azos_drvkit::ring3::PortIrq` makes.
+/// The line or slot `line`, bound to `port` with key `key`, as `azos_drvkit::ring3::PortIrq` calls it.
 #[cfg(feature = "drvkit")]
 pub struct KitIrq<'p> {
     pub line: CapRef<'static, Irq>,
@@ -501,8 +451,7 @@ impl azos_drvkit::ring3::IrqSys for KitIrq<'_> {
     }
 }
 
-/// The device `dev` of this task's row, as the calls
-/// `azos_drvkit::ring3::Ring3Dma` makes: one contiguous object per buffer.
+/// This task's device `dev`, as `azos_drvkit::ring3::Ring3Dma` calls it: one contiguous object per buffer.
 #[cfg(feature = "drvkit")]
 pub struct KitDma<'d> {
     pub dev: &'d Device,
@@ -525,8 +474,7 @@ impl azos_drvkit::ring3::DmaSys for KitDma<'_> {
             Direction::FromDevice => DmaDir::FromDevice,
             Direction::Bidirectional => DmaDir::Bidirectional,
         };
-        // From here the object is mapped: the mapping and the handle go
-        // together (`SYS_MO_UNMAP`), on a refusal here or in `unbind`.
+        // Once mapped, a refusal here or in `unbind` releases the mapping and the handle together (`SYS_MO_UNMAP`).
         let obj = core::mem::ManuallyDrop::new(obj);
         let handle = obj.raw();
         let Ok(m) = dma_map(self.dev, &obj, dir) else {

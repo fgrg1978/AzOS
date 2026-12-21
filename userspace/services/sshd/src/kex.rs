@@ -8,7 +8,7 @@ use crate::wire::{list_first, list_has, Reader, Writer, MSG_KEXINIT};
 use alloc::vec::Vec;
 use azos_crypto::sha256::Sha256;
 
-/// The version line the server sends (without the CR LF).
+/// Identification string. The caller appends CR LF.
 pub const VERSION: &[u8] = b"SSH-2.0-AzOS_1";
 
 pub const KEX_ALG: &str = "curve25519-sha256";
@@ -17,7 +17,7 @@ pub const KEX_STRICT_SERVER: &str = "kex-strict-s-v00@openssh.com";
 pub const KEX_STRICT_CLIENT: &str = "kex-strict-c-v00@openssh.com";
 pub const HOSTKEY_ALG: &str = "ssh-ed25519";
 pub const CIPHER_ALG: &str = "chacha20-poly1305@openssh.com";
-/// Named in the MAC lists only because the lists may not be empty. The AEAD cipher carries its own tag and no MAC is ever computed.
+/// Filler so the MAC name-lists are not empty. The AEAD tag is the integrity check; this name is never keyed.
 pub const MAC_ALG: &str = "hmac-sha2-256";
 
 pub fn server_kexinit(cookie: &[u8; 16]) -> Vec<u8> {
@@ -40,9 +40,9 @@ pub fn server_kexinit(cookie: &[u8; 16]) -> Vec<u8> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Proposal {
-    /// The client offered `kex-strict-c-v00@openssh.com`: both sides enforce strict key exchange.
+    /// Client offered `kex-strict-c-v00@openssh.com`, so both sides reset sequence numbers at NEWKEYS.
     pub strict: bool,
-    /// The client sent a guessed key-exchange packet right behind its KEXINIT and the guess is wrong: that packet is dropped, unread.
+    /// Client guessed the following kex packet, and guessed wrong. Drop it unread.
     pub skip_next: bool,
 }
 
@@ -67,7 +67,7 @@ impl KexError {
     }
 }
 
-/// Read the client's KEXINIT payload against the server's lists.
+/// Client KEXINIT, checked against the algorithms this server actually implements.
 pub fn negotiate(payload: &[u8]) -> Result<Proposal, KexError> {
     let mut r = Reader::new(payload);
     if r.u8() != Some(MSG_KEXINIT) {
@@ -100,14 +100,14 @@ pub fn negotiate(payload: &[u8]) -> Result<Proposal, KexError> {
     if !list_has(comp_c2s, "none") || !list_has(comp_s2c, "none") {
         return Err(KexError::NoCompression);
     }
-    // RFC 4253 section 7: the guess is right when the client's first kex name and first host key name are the ones the server chose (the server's choice is the client's first name the server also has).
+    // RFC 4253 §7: the guess is right when the client's first kex name and first host-key name are the ones we would pick. Our pick is their first name we also have.
     let first_kex = list_first(kex);
     let kex_right = first_kex == KEX_ALG.as_bytes() || first_kex == KEX_ALG_LIBSSH.as_bytes();
     let host_right = list_first(host) == HOSTKEY_ALG.as_bytes();
     Ok(Proposal { strict: list_has(kex, KEX_STRICT_CLIENT), skip_next: follows && !(kex_right && host_right) })
 }
 
-/// The host key as it travels: `string "ssh-ed25519" | string key`.
+/// Wire form of the host key: `string "ssh-ed25519" | string key`.
 pub fn host_key_blob(pk: &[u8; 32]) -> Vec<u8> {
     let mut w = Writer::default();
     w.string(HOSTKEY_ALG.as_bytes());
@@ -115,7 +115,7 @@ pub fn host_key_blob(pk: &[u8; 32]) -> Vec<u8> {
     w.buf
 }
 
-/// A signature as it travels: `string "ssh-ed25519" | string signature`.
+/// Wire form of a signature: `string "ssh-ed25519" | string signature`.
 pub fn signature_blob(sig: &[u8; 64]) -> Vec<u8> {
     let mut w = Writer::default();
     w.string(HOSTKEY_ALG.as_bytes());
@@ -123,7 +123,7 @@ pub fn signature_blob(sig: &[u8; 64]) -> Vec<u8> {
     w.buf
 }
 
-/// OpenSSH fingerprint of a host key: `SHA256:` and the unpadded base64 of the hash of its blob, what `ssh` shows the user to compare.
+/// `SHA256:` and the unpadded base64 of the host-key blob's hash. Same text `ssh` prints for the user to compare.
 pub fn fingerprint(pk: &[u8; 32]) -> Vec<u8> {
     let mut h = Sha256::new();
     h.update(&host_key_blob(pk));
@@ -132,7 +132,7 @@ pub fn fingerprint(pk: &[u8; 32]) -> Vec<u8> {
     out
 }
 
-/// The inputs of the exchange hash (RFC 8731 section 3.1).
+/// Fields that go into `H` (RFC 8731 §3.1).
 pub struct Exchange<'a> {
     pub client_version: &'a [u8],
     pub server_version: &'a [u8],
@@ -143,8 +143,8 @@ pub struct Exchange<'a> {
     pub server_public: &'a [u8; 32],
 }
 
-/// `H`, and the shared secret `K` as an mpint, hashed in the order of the RFC.
-pub fn exchange_hash(x: &Exchange, shared: &[u8; 32]) -> [u8; 32] {
+/// What the exchange hash `H` hashes (RFC 4253 section 8). Shared secret `K` is written as an mpint, in the RFC's order.
+pub fn exchange_input(x: &Exchange, shared: &[u8; 32]) -> Vec<u8> {
     let mut w = Writer::default();
     w.string(x.client_version);
     w.string(x.server_version);
@@ -153,15 +153,14 @@ pub fn exchange_hash(x: &Exchange, shared: &[u8; 32]) -> [u8; 32] {
     w.string(x.host_key);
     w.string(x.client_public);
     w.string(x.server_public);
-    // OpenSSH (and so every client) puts the 32 output bytes of X25519 into the mpint as they are, most significant first.
+    // The 32 X25519 bytes go into the mpint as-is, high byte first. OpenSSH does that, and other clients follow.
     w.mpint(shared);
-    let mut h = Sha256::new();
-    h.update(&w.buf);
-    h.finalize()
+    w.buf
 }
 
-/// One derived key of RFC 4253 section 7.2: `HASH(K || H || letter || id)`,
-/// extended by `HASH(K || H || key so far)` until `out` is full.
+pub use azos_crypto::sha256::sha256 as exchange_hash;
+
+/// RFC 4253 §7.2. First block is `HASH(K || H || letter || session id)`, then `HASH(K || H || bytes so far)` until `out` fills.
 fn derive(shared: &[u8; 32], h: &[u8; 32], letter: u8, session_id: &[u8; 32], out: &mut [u8]) {
     let mut kw = Writer::default();
     kw.mpint(shared);
@@ -189,11 +188,11 @@ fn derive(shared: &[u8; 32], h: &[u8; 32], letter: u8, session_id: &[u8; 32], ou
     azos_crypto::ct::secure_zero(&mut kw.buf);
 }
 
-/// The two directions' keys: (client to server, server to client).
+/// Both directions, client-to-server first.
 pub fn derive_keys(shared: &[u8; 32], h: &[u8; 32], session_id: &[u8; 32]) -> (Key, Key) {
     let mut c2s = [0u8; 64];
     let mut s2c = [0u8; 64];
-    // "C" is the client-to-server encryption key, "D" the other direction (A and B are the IVs, which this cipher does not use).
+    // C is the client-to-server key, D the other way. A and B are IVs, and this cipher does not use them.
     derive(shared, h, b'C', session_id, &mut c2s);
     derive(shared, h, b'D', session_id, &mut s2c);
     let keys = (Key::new(&c2s), Key::new(&s2c));

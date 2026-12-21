@@ -167,6 +167,11 @@ pub(crate) fn nicq_op(c: &mut Call) -> i64 {
         QUEUE_NICQ_DETACH => (CapPerms::WRITE, true),
         _ => return crate::invoke::UNKNOWN_OP,
     };
+    if matches!(c.op, QUEUE_NICQ_ATTACH | QUEUE_NICQ_KICK) {
+        if let Err(e) = crate::rt_socket::rt_socket_open(c.tid) {
+            return e;
+        }
+    }
     let cap: Cap<targets::NicQueue> = Cap::from_raw(CapHandle::from_raw(c.handle));
     let r = azos_caps::cap_store::read_table(c.tid, |t| {
         if contained_ok { t.get_op_uncontained(cap, need, c.op) } else { t.get_op(cap, need, c.op) }

@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests for `azos_nvme`. Expected values are written out from the NVMe
-//! 1.4 base specification's field layouts (section numbers in the comments),
-//! not computed with the code under test.
+//! Expected values come from NVMe 1.4 field layouts, not the code under test.
 
 #![cfg(test)]
 
 use azos_nvme::*;
 
-// ── Registers, doorbells ────────────────────────────────────────────────
 
 #[test]
 fn cap_decode_fields() {
@@ -58,7 +55,6 @@ fn doorbell_offsets_wide_stride() {
     assert_eq!(doorbell_offset(0, true, 5), 0x1000 + 128);
 }
 
-// ── Ring arithmetic ─────────────────────────────────────────────────────
 
 #[test]
 fn ring_next_wraps() {
@@ -84,10 +80,8 @@ fn sq_used_counts_across_wrap() {
     assert_eq!(sq_used(6, 1, 8), 3);
 }
 
-// ── Completion phase, against a fake controller ─────────────────────────
 
-/// A completion queue the way a controller fills it: entries are written
-/// with the lap's phase tag; the memory starts zeroed.
+/// Entries carry the controller’s lap phase; memory starts zeroed.
 struct FakeCq {
     entries: Vec<Cqe>,
     post_at: u16,
@@ -140,8 +134,7 @@ fn cursor_phase_over_three_laps() {
     let mut cq = FakeCq::new(depth);
     let mut cur = CqCursor::new();
     let mut seen = Vec::new();
-    // 3 laps + 2: post 3 entries, reap them, repeat; stale entries from the
-    // previous lap must not be read again.
+    // Stale entries from the previous lap must not be read again.
     let mut cid = 100u16;
     for _ in 0..14 {
         cq.post(cid, 0);
@@ -169,7 +162,6 @@ fn cursor_reaps_burst_across_wrap() {
     assert_eq!(cur, CqCursor { head: 2, phase: false });
 }
 
-// ── Completion entries ──────────────────────────────────────────────────
 
 #[test]
 fn cqe_fields() {
@@ -194,7 +186,6 @@ fn cqe_success() {
     assert!(!c.do_not_retry());
 }
 
-// ── Submission entries ──────────────────────────────────────────────────
 
 #[test]
 fn read_encoding() {
@@ -308,7 +299,6 @@ fn sqe_little_endian_dwords() {
     assert_eq!(b.len(), SQE_BYTES);
 }
 
-// ── PRPs ────────────────────────────────────────────────────────────────
 
 fn pages(n: usize) -> Vec<u64> {
     // Deliberately scattered: PRP pages need not be contiguous.
@@ -378,7 +368,6 @@ fn prp_rejects_bad_shapes() {
     assert_eq!(prp_list_entries(8), 7);
 }
 
-// ── Identify ────────────────────────────────────────────────────────────
 
 #[test]
 fn controller_decode() {
@@ -420,14 +409,9 @@ fn granted_queues_zero_based() {
     assert_eq!(granted_queues(0), (1, 1));
 }
 
-// ── Shutdown (orderly power-off, section 7.6.2) ─────────────────────────
 
-/// `CC.SHN` = 01b in bits 15:14, every other field of `CC` kept (`EN` too:
-/// a shutdown is asked of a running controller); `CSTS.SHST` = 10b in bits
-/// 3:2 is complete, 01b (occurring) and 00b are not.
-///
-/// **Canary.** `CC_SHN_NORMAL` as `0b10 << 14` (an abrupt shutdown) or
-/// `CSTS_SHST_COMPLETE` as `0b01 << 2` (occurring): this row goes red.
+/// NVMe §7.6.2: write CC.SHN = 01b without changing other CC fields (including EN). Only CSTS.SHST = 10b completes shutdown.
+/// Canary: use `CC_SHN_NORMAL = 0b10 << 14` or `CSTS_SHST_COMPLETE = 0b01 << 2` to fail this test.
 #[test]
 fn shutdown_notify_status_encodings() {
     let en = cc_enable();
@@ -440,9 +424,7 @@ fn shutdown_notify_status_encodings() {
     assert!(!shutdown_complete(0b11 << 2), "a reserved value is not complete");
 }
 
-/// The wait after `CC.SHN`: RTD3E when the controller gives a longer one
-/// than the floor, never past 60 s (Linux's clamp), and the floor alone when
-/// RTD3E is 0 (not reported).
+/// A missing RTD3E uses the floor alone. A reported RTD3E can extend the wait up to the 60 s cap.
 #[test]
 fn shutdown_timeout_is_rtd3e_clamped() {
     assert_eq!(shutdown_timeout_ms(0, 5_000), 5_000, "no RTD3E: the floor");
@@ -453,7 +435,6 @@ fn shutdown_timeout_is_rtd3e_clamped() {
     assert_eq!(shutdown_timeout_ms(u32::MAX, 90_000), 90_000, "a floor above the cap stands");
 }
 
-// ── Driver policy ───────────────────────────────────────────────────────
 
 /// **Discriminates.** NVME-L1. Canary: `canary-vwc-flush`.
 #[test]
@@ -489,8 +470,7 @@ impl Quiesce for Ctrl<'_> {
     }
 }
 
-/// **Discriminates.** NVME-M1: the pages go back only after `RDY` is 0; a
-/// controller that never confirms keeps them. Canary: `canary-free-before-rdy`.
+/// **Discriminates.** NVME-M1: pages stay allocated until `RDY` is 0. Canary: `canary-free-before-rdy`.
 #[test]
 fn pages_are_freed_only_after_rdy_dropped() {
     let rdy = std::cell::Cell::new(true);

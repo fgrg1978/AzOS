@@ -1,47 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A disk over a file that can only be read and written in order.
-//!
-//! A `Cap<File>` has a position and no seek (the typed seek call is retired),
-//! so a guest's random sector access is made by moving the position: forward
-//! by reading and discarding, backward by reopening the file at its start.
-//! That is correct and slow for a guest that jumps about; a file that can be
-//! addressed (a mapping, a positional read) replaces [`SeqFile`] and nothing
-//! above it changes.
-//!
-//! # Work budget
-//!
-//! Moving the position costs one 4 KiB call per 4 KiB skipped, so a jump deep
-//! into the image is long work, and vmmd serves every trap, the console and
-//! the NIC from one loop. The store therefore works on a budget
-//! ([`WORK_BYTES`], renewed by [`BlockStore::refill`] at each call of the
-//! device): when it runs out the call answers [`IoError::Again`] with the
-//! position kept where the work got to, and the same call made again goes on
-//! from there. A guest's seek is paid for over as many passes as it needs,
-//! and nothing else waits for more than one budget. A flush costs a whole
-//! budget.
+//! A disk on a `Cap<File>` with a position and no seek. Forward skips by reading. Backward reopens at the start.
+//! One call spends at most [`WORK_BYTES`] (renewed by `refill`). Past that, `IoError::Again` and the position stays where the work got. The next call continues. A flush spends a whole budget.
 
 use crate::blk::{BlockStore, IoError};
 use azos_virtio_proto::blk::SECTOR_SIZE;
 
-/// Bytes skipped per read when moving forward.
 const SKIP: usize = 4096;
 /// Bytes of file work (skipped or transferred) one renewal allows: 16 calls.
 pub const WORK_BYTES: usize = 16 * SKIP;
 
-/// A file as the typed calls give it.
 pub trait SeqFile {
     /// Read at the position; 0 at the end of the file.
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError>;
-    /// Write at the position; the count written.
     fn write(&mut self, data: &[u8]) -> Result<usize, IoError>;
     /// Reopen the file with the position at its start.
     fn rewind(&mut self) -> Result<(), IoError>;
-    /// Make the writes so far durable.
     fn sync(&mut self) -> Result<(), IoError>;
 }
 
-/// The store.
 pub struct SeqStore<F: SeqFile> {
     file: F,
     /// Where the file's position is; `None` after an error left it unknown.
@@ -55,20 +32,17 @@ pub struct SeqStore<F: SeqFile> {
 }
 
 impl<F: SeqFile> SeqStore<F> {
-    /// A disk of `bytes` (a partial last sector is not part of it) over
-    /// `file`, open at its start.
+    /// `bytes` rounded down to whole sectors. `file` is open at its start.
     pub fn new(file: F, bytes: u64, ro: bool) -> Self {
         SeqStore { file, pos: Some(0), sectors: bytes / SECTOR_SIZE as u64, ro, left: WORK_BYTES, rewinds: 0 }
     }
 
-    /// The file, for the tests to look at.
     #[cfg(test)]
     pub fn file_mut(&mut self) -> &mut F {
         &mut self.file
     }
 
-    /// Move the position to `off`. `Again`: the budget ran out first, the
-    /// position is where it got to (nearer `off`, never past it).
+    /// `Again`: the budget ran out nearer `off`, never past it. The next call continues.
     fn seek(&mut self, off: u64) -> Result<(), IoError> {
         let mut pos = match self.pos {
             Some(p) if p <= off => p,
@@ -157,8 +131,7 @@ impl<F: SeqFile> BlockStore for SeqStore<F> {
         Ok(())
     }
 
-    /// A flush is the work of a whole budget (an `fsync` is the dearest call this
-    /// file makes): a guest that posts them in a loop is paced at one per pass.
+    /// A flush spends a whole budget, so a guest that loops on them gets one per pass.
     fn flush(&mut self) -> Result<(), IoError> {
         #[cfg(not(feature = "canary-flush-unmetered"))]
         self.spend(WORK_BYTES)?;

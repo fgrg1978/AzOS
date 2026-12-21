@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The AZES v1 frame parser of the e-stop ingress (`estop_ingress.rs`), built
-//! only from the frame layout of rfcs/design-estop-without-tcp.md section 3:
-//! the frames here are written byte by byte, not by the module's own code.
-//! Canaries: each `estop-ingress-*-canary` feature puts one check back and
-//! turns the test named in tools/gate/ci_check.sh red.
+//! Frames are built from the layout in rfcs/design-estop-without-tcp.md section 3, byte by byte, not by the module's own code.
+//! Canaries: each `estop-ingress-*-canary` feature puts one check back and turns its test red.
 
 #[cfg(feature = "estop-ingress")]
 mod with_option {
@@ -41,7 +38,6 @@ mod with_option {
         f
     }
 
-    /// Recompute the tag over everything before it, under `key` for `device`.
     fn seal_with(mut f: Vec<u8>, key: &[u8; 32], device: &[u8; 16]) -> Vec<u8> {
         let n = f.len() - 16;
         let t = tag16(key, device, &f[..n]);
@@ -66,9 +62,6 @@ mod with_option {
         seal(f)
     }
 
-    /// RELEASE: the arming (8 bytes) at 20, the nonce at 28, the held source
-    /// released past at 36 (0 none), three reserved bytes, the signature at
-    /// 40..104, the tag over the 104 bytes before it.
     fn release_signed_past(seq: u64, arming: u64, past: u8, nonce: u64, sig: &[u8; 64]) -> Vec<u8> {
         let mut f = header(3, &DEVICE, BOOT, seq, 120);
         f[20..28].copy_from_slice(&arming.to_be_bytes());
@@ -370,7 +363,7 @@ mod with_option {
     fn the_ingress_option_is_off_by_default_and_gates_the_module() {
         let lib = include_str!("../../../../crates/core/actuation/src/lib.rs");
         assert!(lib.contains("#[cfg(feature = \"estop-ingress\")]\npub mod estop_ingress;"));
-        let kconfig = include_str!("../../../../config/subsys/Kconfig.estop");
+        let kconfig = include_str!("../../../../crates/domains/robot/Kconfig.estop");
         let sym = kconfig.split("config ESTOP_INGRESS\n").nth(1).and_then(|b| b.split("\nconfig ").next()).expect("symbol");
         assert!(sym.contains("depends on USE_ROBOT\n"));
         assert!(sym.contains("default n"));
@@ -381,7 +374,7 @@ mod with_option {
 
     #[test]
     fn every_ingress_symbol_belongs_to_the_robot_domain_and_is_off_unless_chosen() {
-        let kconfig = include_str!("../../../../config/subsys/Kconfig.estop");
+        let kconfig = include_str!("../../../../crates/domains/robot/Kconfig.estop");
         let (head, rest) = kconfig.split_once("\nif ESTOP_INGRESS\n").expect("the option's block");
         assert!(rest.trim_end().ends_with("endif"), "every other symbol sits inside `if ESTOP_INGRESS`");
         assert_eq!(head.matches("\nconfig ").count(), 2, "only ESTOP_INGRESS and ESTOP_LEGACY_UART stand outside the block");
@@ -475,8 +468,6 @@ mod with_option {
 
     #[test]
     fn a_frame_after_a_forged_one_that_holds_its_start_is_still_found() {
-        // A forged STOP whose tail carries the start of the real frame: dropping the
-        // forged frame whole would swallow the real one.
         let real = stop(5, 1);
         let mut forged = header(1, &DEVICE, BOOT, 4, 48);
         forged[30..48].copy_from_slice(&real[..18]);
@@ -577,9 +568,7 @@ mod with_option {
         }
     }
 
-    /// Kconfig `ESTOP_INGRESS_RELEASE` off: a verified RELEASE on a latched
-    /// robot is refused and recorded, the first as a marker and the next as a
-    /// record of the pass's own; none goes out. Canary
+    /// The first verified RELEASE is the durable marker and the next is the pass's own record. None goes out. Canary
     /// `estop-ingress-release-off-canary` (the release goes out).
     #[cfg(not(feature = "estop-ingress-release"))]
     #[test]
@@ -600,10 +589,7 @@ mod with_option {
                 "the kernel's release path is built only with the option");
     }
 
-    /// A release over AZES as the kernel's pass runs it: the frame judged,
-    /// the one candidate of the pass verified and handed to the release rule
-    /// (`estop::release_by_warrant`, as `estop_in.rs` does), with the
-    /// operator's real Ed25519 warrant over the layout of `AZOS-RELEASE-v3`.
+    /// The kernel's pass: one candidate, then `estop::release_by_warrant` over a real Ed25519 warrant (`AZOS-RELEASE-v3`).
     #[cfg(feature = "estop-ingress-release")]
     mod release_over_azes {
         use super::*;
@@ -618,8 +604,7 @@ mod with_option {
             sign_past(key, arming, 0, nonce)
         }
 
-        /// The v3 latch warrant whose kind byte names the held source it
-        /// releases past (`ReleaseTarget::LatchPastDead`), 0 for none.
+        /// The kind byte names the held source released past (`ReleaseTarget::LatchPastDead`). 0 is none.
         fn sign_past(key: &SigningKey, arming: u64, past: u8, nonce: u64) -> [u8; 64] {
             let mut msg = Vec::new();
             msg.extend_from_slice(estop::RELEASE_CONTEXT);
@@ -650,7 +635,6 @@ mod with_option {
 
         type Outcome = Option<Result<Release, ReleaseDenial>>;
 
-        /// One pass over `frames`, then the pass's release, if any.
         fn pass(i: &mut Ingress, j: &mut Judge, frames: &[Vec<u8>], now: u64) -> (Verdicts<Via>, Outcome) {
             let word = estop::estop_state();
             let view = View { arming: estop::arming_of(word), nonce_floor: estop::release_nonce_floor() };
@@ -686,12 +670,7 @@ mod with_option {
             assert!(estop::estop_is_active());
         }
 
-        /// One release authority, whichever source stopped: a warrant the
-        /// station prepared for the arming its STOP set is refused, before
-        /// its signature is checked, once the GPIO kill switch stopped the
-        /// robot again; the nonce floor does not move. A warrant for the new
-        /// arming releases. Canary `estop-ingress-no-arming-canary` (the stale
-        /// frame is verified).
+        /// Canary `estop-ingress-no-arming-canary` (the stale frame is verified).
         // REQ: SC-ESTOP-004
         #[test]
         fn a_release_for_an_arming_another_source_moved_on_is_refused_before_its_warrant_is_checked() {
@@ -711,9 +690,6 @@ mod with_option {
             assert_eq!(done, Some(Ok(Release::Cleared)));
         }
 
-        /// The tag is no warrant: a frame under a valid tag whose signature
-        /// is another key's, or the operator's for another arming moved under
-        /// a fresh tag to the current one, is denied and the latch holds.
         /// Canary `estop-release-unwarranted-canary` (the warrant is not checked).
         // REQ: SC-ESTOP-002
         #[test]
@@ -747,14 +723,7 @@ mod with_option {
             assert_eq!(Held::RcKill.stop(false, 0), None);
         }
 
-        /// A held source no longer evaluated keeps holding the release back,
-        /// until a warrant names it: a plain warrant, and one naming it while
-        /// its pass still runs, take the next arming; once its last pass is
-        /// older than `ESTOP_HELD_DEAD_MS`, a warrant naming another source
-        /// is held back and one naming it clears, with its own
-        /// `Rule::EstopRelease` receipt. STATUS names the source asserted and
-        /// dead. Canary `estop-dead-source-any-canary` (a live source is
-        /// released past).
+        /// Canary `estop-dead-source-any-canary` (a live source is released past).
         // REQ: SC-ESTOP-008
         #[test]
         fn a_warrant_naming_a_held_source_no_longer_evaluated_releases_past_it() {
@@ -809,8 +778,6 @@ mod with_option {
             assert_eq!(done, Some(Ok(Release::Cleared)));
         }
 
-        /// One verification per pass and per gap: a second verified RELEASE
-        /// in the pass is refused without one, as is one inside the gap.
         #[test]
         fn one_release_is_verified_per_pass_and_per_gap() {
             let _g = provisioned();
@@ -827,9 +794,7 @@ mod with_option {
             assert_eq!(done, Some(Ok(Release::Cleared)));
         }
 
-        /// Every refusal of a RELEASE frame whose tag verified is a record:
-        /// the 1st, 10th, 100th... as the code's durable marker, every other
-        /// one in the pass's own list. Canary
+        /// The 1st, 10th, 100th are the durable marker. Every other refusal is the pass's own record. Canary
         /// `estop-ingress-release-metered-canary` (only the markers).
         #[test]
         fn every_refusal_of_a_verified_release_frame_is_a_record() {
@@ -908,7 +873,7 @@ mod with_option {
                    "a frame before the arming is counted under the cause the pass names");
     }
 
-    /// A sender on a transport: `addr` stands for its MAC or address and port.
+    /// `addr` stands for the sender's MAC, or its address and port.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     struct From {
         t: u32,
@@ -924,15 +889,13 @@ mod with_option {
     const STATION: From = From { t: 1, addr: 1 };
     const ATTACKER: From = From { t: 1, addr: 66 };
 
-    /// A STOP that passes every check before the tag and fails the tag.
     fn forged_stop(seq: u64) -> Vec<u8> {
         let mut f = stop(seq, 0);
         f[47] ^= 0x01;
         f
     }
 
-    /// A STOP-shaped frame a sender that never saw STATUS can make: another
-    /// boot id and device tag, or a counter at the floor.
+    /// What a sender that never saw STATUS can send: a wrong boot, a wrong device, or a counter at the floor.
     fn blind_stop(n: u64) -> Vec<u8> {
         match n % 3 {
             0 => seal(header(1, &DEVICE, BOOT ^ 0x5555, 100 + n, 48)),
@@ -941,8 +904,7 @@ mod with_option {
         }
     }
 
-    /// One pass over every lane, as the enforcer runs it: the verdicts and
-    /// the tag checks spent.
+    /// One pass over every lane, the way the enforcer runs it.
     fn pass<const N: usize, const L: usize>(lanes: &mut Lanes<From, N, L>, i: &mut Ingress, j: &mut Judge)
         -> (Verdicts<From>, u32) {
         let mut out = Verdicts::new();
@@ -1019,8 +981,7 @@ mod with_option {
 
     #[test]
     fn a_stop_behind_a_flood_at_line_rate_latches_in_one_pass() {
-        // About what one 10 ms pass can receive on a saturated link: the
-        // stack hands over at most 64 frames per ms per interface.
+        // About one 10 ms pass on a saturated link: the stack hands over at most 64 frames per ms per interface.
         let mut i = fresh();
         let mut j = Judge::new(500, 1_000);
         let mut lanes: Lanes<From, 4, 2> = armed(&i, [None, None]);
@@ -1079,9 +1040,7 @@ mod with_option {
         assert_eq!(got, vec![stop(5, 0), heartbeat(6, 0x2222), heartbeat(7, 0x2222)]);
     }
 
-    /// The station's heartbeats keep coming while it releases: a RELEASE in
-    /// the verified sender's slot is not displaced by its next heartbeat,
-    /// which takes a shared slot; a STOP still displaces the RELEASE. Canary
+    /// The next heartbeat takes a shared slot. A STOP still displaces the RELEASE. Canary
     /// `estop-ingress-release-displaced-canary` (a heartbeat displaces it).
     #[test]
     fn the_verified_senders_release_is_not_displaced_by_its_next_heartbeat() {
@@ -1116,8 +1075,6 @@ fn the_ingress_is_not_built_when_its_option_is_off() {
     assert!(lib.contains("#[cfg(feature = \"estop-ingress\")]\npub mod estop_ingress;"));
 }
 
-/// The one stop rule (`estop::estop_stop`): a stop on a latch that already
-/// holds arms it again and records who stopped and why, for every source.
 /// Canary: `estop-restop-no-bump-canary` (a stop on a held latch does nothing).
 mod restop {
     use crate::estop;
@@ -1204,8 +1161,7 @@ mod restop {
     }
 }
 
-/// The stop sources whose condition is read every pass (`estop::Held`) go
-/// through the one stop rule on a new assertion only. Canary
+/// `Held` is read every pass and stops only on a new assertion. Canary
 /// `estop-held-per-tick-canary` (every pass with the condition set stops again).
 mod held {
     use crate::estop::{self, Held};
@@ -1268,11 +1224,6 @@ mod held {
         }
     }
 
-    /// The one release rule does not answer a condition that still holds: a
-    /// release of the current arming while a held source asserts arms the
-    /// latch again at the next arming, in the same step, with a
-    /// `Rule::EstopRestop` record naming the source; the clear stamp stays.
-    /// Once the condition is clear, a warrant for the new arming releases.
     /// Canary `estop-release-past-held-canary` (the release reads no held source).
     // REQ: SC-ESTOP-008
     #[test]
@@ -1302,12 +1253,7 @@ mod held {
         }
     }
 
-    /// The GPIO kill switch is a held source: pressed, it latches once; a
-    /// release while it is still pressed (the debounced level, read on every
-    /// pass of its task) arms the latch again with a `Rule::EstopRestop`
-    /// record; once it reads released, a warrant for the new arming releases.
-    /// Canary `estop-kill-switch-not-held-canary` (the pressed switch does not
-    /// hold the release back).
+    /// Canary `estop-kill-switch-not-held-canary` (the pressed switch does not hold the release back).
     // REQ: SC-ESTOP-008
     #[test]
     fn a_release_while_the_gpio_kill_switch_is_pressed_arms_the_latch_again() {

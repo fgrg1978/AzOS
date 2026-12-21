@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Spi`, `Can`, `Adc` and `Uart` interfaces (S4 HAL H3): their op tables
-//! (every op declares how a transport may retry it, the irreversible ones
-//! declare their failure contract), their wire forms and the bounded types
-//! they carry, each driven through the generated client and dispatcher over a
-//! mock bus.
+//! `Spi`, `Can`, `Adc` and `Uart`: op tables, wire forms, and the clients over a mock bus.
 
 use azos_devif::adc::{self, Batch, Record, RecordSink, SampleQueue};
 use azos_devif::can::{self, Frame};
@@ -18,8 +14,7 @@ use azos_devif::{
 use azos_idl::{Cap, MsgDesc, OnFailure, OpInfo, Reader, Result as IdlResult, Transport, Wire, Writer, MSG_VERSION};
 use std::cell::{Cell, RefCell};
 
-/// A transport whose far end is a dispatcher over a mock: the message the
-/// client built is kept so a test can read the wire.
+/// Keeps the message the client built, so a test can read the wire.
 struct Loop<'a> {
     serve: &'a dyn Fn(&MsgDesc, &mut MsgDesc),
     sent: Cell<u32>,
@@ -46,14 +41,8 @@ fn name_of(t: &[OpInfo], n: &str) -> OpInfo {
     *t.iter().find(|o| o.name == n).unwrap_or_else(|| panic!("no op {n}"))
 }
 
-/// Every op of the four interfaces names how a transport may treat a lost
-/// reply, fits the message, and the ops that act on the world (a byte clocked
-/// into a chip, a frame on the bus, a line opened to the outside) are
-/// `once_only` and say what happens when their service fails.
-///
-/// **Canary.** Drop `#[once_only]` from `Spi::transfer` or `Spi::read`, or the `#[on_failure]`
-/// from `Can::send`: red (the second does not compile, the lint refuses it;
-/// the first fails the `once_only` line).
+/// Ops that act on the world (a byte clocked into a chip, a frame on the bus, a line opened outside) are `once_only` and name the failure.
+/// **Canary.** Drop `#[once_only]` from `Spi::transfer` or `Spi::read`, or the `#[on_failure]` from `Can::send`: red (the second does not compile, the lint refuses it; the first fails the `once_only` line).
 #[test]
 fn the_op_tables_declare_delivery_and_the_irreversible_ones_their_failure() {
     let tables: [(&str, &[OpInfo], u32); 4] = [
@@ -72,8 +61,7 @@ fn the_op_tables_declare_delivery_and_the_irreversible_ones_their_failure() {
     let acts = [
         name_of(&SpiIdl::OPS, "transfer"),
         name_of(&SpiIdl::OPS, "write"),
-        // `read` sends a caller-chosen first byte, which the device may take
-        // for a command: it is `transfer` with a one-byte request.
+        // `read` clocks a caller-chosen first byte the device may take as a command.
         name_of(&SpiIdl::OPS, "read"),
         name_of(&CanIdl::OPS, "send"),
         name_of(&UartIdl::OPS, "attach"),
@@ -86,7 +74,6 @@ fn the_op_tables_declare_delivery_and_the_irreversible_ones_their_failure() {
     // Reading consumes a frame: at most once, never retried blind.
     let recv = name_of(&CanIdl::OPS, "recv");
     assert!(recv.at_most_once() && !recv.retry_safe());
-    // The capability entries: one queue to the converter, two to a port.
     assert_eq!(name_of(&AdcIdl::OPS, "start_batch").req_caps, 1);
     assert_eq!(name_of(&UartIdl::OPS, "attach").req_caps, 2);
     assert_eq!(SpiIdl::ID, SPI_ID);
@@ -95,8 +82,6 @@ fn the_op_tables_declare_delivery_and_the_irreversible_ones_their_failure() {
     assert_eq!(UartIdl::ID, UART_ID);
 }
 
-/// The four interface ids are distinct from each other and from the other
-/// interfaces of the registry (the rows themselves are `h3_hosts.rs`'s).
 #[test]
 fn the_ids_do_not_collide_with_the_registry() {
     let mine = [SPI_ID, CAN_ID, ADC_ID, UART_ID];
@@ -110,13 +95,6 @@ fn the_ids_do_not_collide_with_the_registry() {
     assert_eq!(UART_ID.to_be_bytes(), *b"UART");
 }
 
-// ── Spi ──────────────────────────────────────────────────────────────────
-
-/// A mock bus with one device: a register file; a transfer writes the bytes
-/// into it from register 0 and answers the file's bytes, as the simulated flash
-/// of the bus driver does. The controller only runs mode 0 at its default
-/// clock and releases the chip select after every transfer, like the JH7110
-/// path.
 struct MockSpi {
     regs: [u8; 256],
     present: bool,
@@ -191,9 +169,7 @@ impl Spi for MockSpi {
     }
 }
 
-/// A transfer answers the bytes clocked in, as many as were sent; the badge
-/// is bus and chip select; every bound refuses at the interface.
-///
+/// `badge` packs the bus and the chip select.
 /// **Canary.** Make `transfer` answer `len + 1` bytes, or accept 33 bytes: red.
 #[test]
 fn spi_transfer_is_full_duplex_and_bounded() {
@@ -213,8 +189,6 @@ fn spi_transfer_is_full_duplex_and_bounded() {
     assert_eq!(got, [0x9F, 0, 0], "the mock device echoes what it was sent");
     assert_eq!(c.read(0, 4).unwrap().value, Bytes::from_slice(&[0x9F, 0, 0, 0]));
 
-    // A transfer is the header and five words; its reply is the status, the
-    // outcome and five words.
     let first = c.transfer(Bytes::from_slice(&[1; 32])).unwrap();
     assert!(first.is_ok() && first.value.n == 32);
     assert_eq!(lp.last.borrow().n_words, 1 + Bytes::WORDS as u8);
@@ -233,9 +207,6 @@ fn spi_transfer_is_full_duplex_and_bounded() {
     assert_eq!(c.transfer(Bytes::from_slice(&[1])).unwrap().code, outcome::NO_RESOURCE);
 }
 
-/// Mode, speed and the chip-select hold are bounded at the interface and a
-/// controller that cannot run the setup says `UNSUPPORTED`, leaving the
-/// setup as it was.
 #[test]
 fn spi_setup_is_bounded_and_a_refusal_leaves_it_alone() {
     let mock = RefCell::new(MockSpi::new());
@@ -267,12 +238,7 @@ fn spi_setup_is_bounded_and_a_refusal_leaves_it_alone() {
     assert_eq!(c.set_mode(0).unwrap(), Out::ok(()), "the setup the controller has is accepted");
 }
 
-// ── Can ──────────────────────────────────────────────────────────────────
-
-/// What a frame is: the ones a controller can transmit.
-///
-/// **Canary.** Let `is_valid` accept a 12-bit standard id, or data past the
-/// length: red.
+/// **Canary.** Let `is_valid` accept a 12-bit standard id, or data past the length: red.
 #[test]
 fn a_can_frame_is_valid_only_when_the_controller_could_transmit_it() {
     assert!(Frame::new(0x7FF, 0, &[1, 2, 3]).is_valid());
@@ -315,10 +281,7 @@ fn can_frame_is_five_words() {
     assert!(r.finish().is_ok());
 }
 
-/// A frame kind other than classic is reserved: `send` answers `UNSUPPORTED`
-/// for FD and XL, `BAD_ARGUMENT` for a kind not defined at all or a classic
-/// length past eight.
-///
+/// FD and XL answer `UNSUPPORTED`. An undefined kind, or a classic length past eight, is `BAD_ARGUMENT`.
 /// **Canary `can-fd-kind-canary`.** `check_send` lets an FD kind through: red.
 #[test]
 fn fd_frame_is_refused() {
@@ -331,8 +294,6 @@ fn fd_frame_is_refused() {
     assert_eq!(Frame { len: 64, flags: can::KIND_FD << can::KIND_SHIFT | can::FLAG_BRS, ..Frame::default() }.check_send(), Err(outcome::UNSUPPORTED));
 }
 
-/// A mock controller: a receive ring of four, two filter slots, a bus-off
-/// latch. A sent frame loops back if it passes the filters.
 struct MockCan {
     state: u32,
     rx: std::collections::VecDeque<Frame>,
@@ -399,12 +360,7 @@ impl Can for MockCan {
     }
 }
 
-/// Send, filter, receive and the bus-off cycle through the client: a frame the
-/// controller cannot transmit never reaches it, bus-off refuses until
-/// `recover`, and the frames come back in order.
-///
-/// **Canary.** Let `recover` leave `state` at bus-off, or `send` ignore the
-/// state: red.
+/// **Canary.** Let `recover` leave `state` at bus-off, or `send` ignore the state: red.
 #[test]
 fn can_send_filter_recv_and_the_bus_off_cycle() {
     let mock = RefCell::new(MockCan::new());
@@ -458,9 +414,6 @@ fn can_send_filter_recv_and_the_bus_off_cycle() {
     assert_eq!(c.recover().unwrap().code, outcome::NOT_READY);
 }
 
-// ── Adc ──────────────────────────────────────────────────────────────────
-
-/// A queue the test owns the consumer end of: room for `cap` records.
 struct Ring {
     cap: usize,
     items: Vec<Record>,
@@ -486,14 +439,8 @@ fn an_adc_record_is_sixteen_bytes_and_reads_back() {
     assert_eq!(Record::default().encode(), [0u8; 16]);
 }
 
-/// The batch's schedule: the first sample at the host's first look, then one
-/// per period counted from the previous one's due time, a count that ends the
-/// batch, a ring that was full flagged on the next record, and a late wake-up
-/// that skips the periods it missed rather than bursting.
-///
-/// **Canary.** Count the period from `now` instead of the previous due time
-/// (the batch drifts: the third line goes red), or burst on a late wake-up
-/// (the fifth line goes red).
+/// The first sample is due at the first look. Later ones count from the previous due time. A full ring is flagged once. A late wake-up skips the periods it missed.
+/// **Canary.** Count the period from `now` instead of the previous due time (the batch drifts: the third line goes red), or burst on a late wake-up (the fifth line goes red).
 #[test]
 fn an_adc_batch_keeps_its_period_counts_down_and_marks_what_it_lost() {
     let ms = 1_000_000u64;
@@ -508,22 +455,20 @@ fn an_adc_batch_keeps_its_period_counts_down_and_marks_what_it_lost() {
     b.done(5 * ms, true);
     assert_eq!(b.next_due_ns(), Some(15 * ms));
     assert!(!b.due(14 * ms) && b.due(15 * ms));
-    // Taken 3 ms late: the next one is still due on the grid.
+    // 3 ms late, and the next sample is still due on the grid.
     b.done(18 * ms, true);
     assert_eq!(b.next_due_ns(), Some(25 * ms), "the period counts from the due time, not from when it ran");
 
-    // A full ring: the sample is lost and the next record says so.
     b.done(25 * ms, false);
     assert_eq!(b.next_due_ns(), Some(35 * ms));
     assert_eq!(b.record(35 * ms, 2, 1, 1).flags, adc::RECORD_LOST);
     assert_eq!(b.record(35 * ms, 2, 1, 1).flags, 0, "the flag is reported once");
 
-    // Four samples were asked for; the fourth ends the batch.
     b.done(35 * ms, true);
     assert!(!b.is_active());
     assert_eq!(b.stop(), 3, "three samples reached the ring, one did not");
 
-    // Until stopped, and a wake-up 47 ms late skips four periods.
+    // A wake-up 47 ms late skips four periods.
     b.start(100, 0);
     b.done(0, true);
     assert_eq!(b.next_due_ns(), Some(10 * ms));
@@ -542,8 +487,7 @@ fn an_adc_batch_keeps_its_period_counts_down_and_marks_what_it_lost() {
     assert_eq!(b.next_due_ns(), Some(1_000), "1 MHz is one microsecond");
 }
 
-/// A mock converter: four channels, the codes of a ramp, rates of the ADS1115's
-/// table, one batch at a time into a ring the mock fills when pumped.
+/// Rates are the ADS1115 table. One batch at a time, filled when pumped.
 struct MockAdc {
     channel: u32,
     rate: u32,
@@ -623,13 +567,7 @@ impl Adc for MockAdc {
     }
 }
 
-/// One-shot reads, the rate rounding up to the converter's table, and a batch
-/// into a queue: the queue handle crosses as a capability entry, the samples
-/// come back in order on the ring with no further call, and a batch that ends
-/// lets go of the queue.
-///
-/// **Canary.** Round the rate down instead of up, or let `start_batch` start a
-/// second batch: red.
+/// **Canary.** Round the rate down instead of up, or let `start_batch` start a second batch: red.
 #[test]
 fn an_adc_reads_once_sets_its_rate_and_batches_into_a_queue() {
     let mock = RefCell::new(MockAdc::new(2));
@@ -673,7 +611,7 @@ fn an_adc_reads_once_sets_its_rate_and_batches_into_a_queue() {
     assert_eq!(mock.borrow().queue, None, "a stopped batch lets go of the queue");
     assert_eq!(c.start_batch(Cap::from_raw(43), 1).unwrap(), Out::ok(()), "a stopped batch can be restarted");
 
-    // A full ring: the lost sample is reported on the next one that fits.
+    // A full ring reports the lost sample on the next one that fits.
     let mut tight = Ring { cap: 1, items: vec![] };
     let mut m = mock.borrow_mut();
     m.batch.start(128, 0);
@@ -684,7 +622,6 @@ fn an_adc_reads_once_sets_its_rate_and_batches_into_a_queue() {
     assert_eq!(tight.items.iter().map(|r| r.flags).collect::<Vec<_>>(), [0, adc::RECORD_LOST]);
     drop(m);
 
-    // A channel the part does not have, and a converter not yet initialized.
     *mock.borrow_mut() = MockAdc::new(5);
     assert_eq!(c.read().unwrap().code, outcome::NO_RESOURCE);
     assert_eq!(c.start_batch(Cap::from_raw(1), 1).unwrap().code, outcome::NO_RESOURCE);
@@ -693,13 +630,7 @@ fn an_adc_reads_once_sets_its_rate_and_batches_into_a_queue() {
     assert_eq!(c.rate().unwrap().code, outcome::NOT_READY);
 }
 
-// ── Uart ─────────────────────────────────────────────────────────────────
-
-/// A chunk is 40 bytes on a queue and the bytes that were not written are
-/// not read: a length past the data is refused, not clamped.
-///
-/// **Canary.** Clamp the length in `decode` instead of refusing it: the
-/// `None` line goes red.
+/// **Canary.** Clamp the length in `decode` instead of refusing it: the `None` line goes red.
 #[test]
 fn a_uart_chunk_is_forty_bytes_and_a_wrong_length_is_refused() {
     let c = Chunk::new(b"hello", uart::CHUNK_OVERRUN);
@@ -719,8 +650,7 @@ fn a_uart_chunk_is_forty_bytes_and_a_wrong_length_is_refused() {
     assert_eq!(long.bytes().len(), uart::CHUNK_DATA);
 }
 
-/// A mock port: loops the transmit queue back to the receive queue the way a
-/// wire with TX tied to RX does, over two in-memory rings.
+/// Loops TX back to RX, the way a wire with TX tied to RX does.
 struct MockUart {
     line: (u32, u32, u32, u32),
     rings: Option<(Cap<RxQueue>, Cap<TxQueue>)>,
@@ -733,7 +663,6 @@ impl MockUart {
     fn new() -> Self {
         MockUart { line: (115_200, 8, uart::PARITY_NONE, 1), rings: None, rx_lost: 0, tx_lost: 0, ready: true }
     }
-    /// One service round: pop each transmit chunk and receive it back.
     fn pump(&mut self, tx: &mut Vec<Chunk>, rx: &mut Vec<Chunk>, rx_room: usize) {
         if self.rings.is_none() {
             return;
@@ -783,12 +712,8 @@ impl Uart for MockUart {
     }
 }
 
-/// Configure, attach two queues (two capability entries, receive first),
-/// bytes on the rings with no call between, a full receive queue counted and
-/// flagged, detach.
-///
-/// **Canary.** Swap the capability order in `attach`'s mock, or let a second
-/// `attach` replace the rings: red.
+/// The receive queue is the first capability entry.
+/// **Canary.** Swap the capability order in `attach`'s mock, or let a second `attach` replace the rings: red.
 #[test]
 fn a_uart_attaches_two_queues_and_moves_bytes_without_calls() {
     let mock = RefCell::new(MockUart::new());

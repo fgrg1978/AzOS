@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# crates/drivers/gpio/Kconfig.gpio — GPIO controllers
+
+config GPIO_CONTROLLERS
+    int "GPIO: most controllers the Gpio interface serves"
+    range 1 256
+    default 4
+    help
+      The controllers the kernel keeps for the `Gpio` interface
+      (crates/drivers/gpio/src/chips.rs): controller 0 is the board's own,
+      the e-stop's; every other one (an expander, a companion chip's bank)
+      is registered by its driver when it binds and keeps its number for
+      the boot. A topology names a pin `gpio.<controller>.<pin>`, or
+      `gpio.<pin>` on controller 0; a capability on a controller past this
+      limit, or one not bound, answers NO_RESOURCE. A driver that binds
+      when every number is taken is refused. Cost: three words per
+      controller.
+
+config INSTANCE_UNBIND_WAIT_US
+    int "Controllers: how long an unbind waits for the ops inside one (us)"
+    depends on GPIO_SOFT_EXPANDER
+    range 1 1000000
+    default 1000
+    help
+      A controller of a class served by number (GPIO,
+      crates/drivers/base/src/instances.rs) is withdrawn by its driver's
+      unbind only when no op is inside it: new ops are refused at once
+      (NO_RESOURCE), and the unbind waits this long for the ones already
+      running. Past it the unbind fails, the controller stays registered and
+      the device stays bound with its driver. An op is a few register
+      accesses or one bus transfer, so the default leaves a slow I2C
+      expander's transfer room. Only a controller that unbinds asks it:
+      today the soft expander (GPIO_SOFT_EXPANDER).
+
+config GPIO_SOFT_EXPANDER
+    # cargo-feature: gpio-soft-expander
+    bool "GPIO: a soft 16-line expander as a second controller (test)"
+    depends on BUILD_TYPE_DEV && BOARD_QEMU && GPIO_CONTROLLERS >= 2
+    default y
+    help
+      Kernel feature `gpio-soft-expander` (crates/drivers/gpio/src/
+      expander.rs): the hardware bus gets one more device, `gpio-soft`,
+      whose driver models a 16-line expander's register file and
+      registers it as the next GPIO controller (controller 1 on a board
+      with one), and whose unbind withdraws it. It gives the machines with
+      one GPIO controller (QEMU on every ISA) a second, for the gate's
+      two-controller rows (ktest `gpio_two_controllers_serve_one_interface`);
+      on by default in development builds for QEMU, and only there (the
+      boards have no place it is added). Needs GPIO_CONTROLLERS of 2 or
+      more. n: no such device.

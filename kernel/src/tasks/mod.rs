@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// The placement class of each kernel task (Kconfig `TASK_*_PLACE`).
-pub(crate) mod place;
-// The tasks kernel_main creates before the secondaries run, in its order.
+// Same order as `kernel_main`, before secondaries run.
 mod create;
 pub(crate) use create::*;
 mod system;
@@ -18,14 +16,13 @@ mod sensors;
 #[cfg(feature = "use-robot")]
 pub(crate) use sensors::*;
 mod loader;
-mod loader_admit;
 pub(crate) use loader::*;
-// Kconfig `DECISION_RECORDS_CONSOLE`: the decision ring on the console.
 #[cfg(feature = "decisions-console")]
 mod decision_console;
 #[cfg(feature = "decisions-console")]
 pub(crate) use decision_console::*;
-// Kconfig `MM_RECLAIM_COMPRESS`: the memory reclaim task.
+mod contain;
+pub(crate) use contain::*;
 #[cfg(feature = "mm-reclaim")]
 mod reclaim;
 #[cfg(feature = "mm-reclaim")]
@@ -43,7 +40,7 @@ mod ina219_kmod;
 pub(crate) use ina219_kmod::*;
 #[cfg(feature = "board-io")]
 pub(crate) use buzzer_host::*;
-// The camera's one capture task and the frame class's pool.
+// One capture task, and the frame pool it fills.
 #[cfg(feature = "use-robot")]
 mod cam_capture;
 #[cfg(feature = "use-robot")]

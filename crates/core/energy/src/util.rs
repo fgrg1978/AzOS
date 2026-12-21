@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! How busy a task or a CPU has been, on [`SCALE`] (1024 = always running). Time is raw ticks, converted once at construction, so an update divides only when it crosses a boundary. A clock that reads earlier than the last update changes nothing.
-//!
-//! **Window**: busy time in fixed windows; the signal is `max(newest, mean)` of the last [`HISTORY`]. **PELT**: `avg·y + input·(1−y)`, `y^32 = 1/2`, in Q32; a gap of `n` periods is one step (`y^n` from a 32-entry table, one shift per 32). Either update is O(1) in the gap, and busy time never exceeds one window or period.
+//! How busy a task or a CPU has been, on [`SCALE`] (1024 means always running). Ticks stay raw until the tracker is built, so an update divides only when it crosses a boundary. A clock that reads earlier than the last update changes nothing.
+//! Window mode stores busy time in fixed windows and reports `max(newest, mean)` over the last [`HISTORY`]. PELT is `avg·y + input·(1−y)` in Q32, with `y^32 = 1/2`. A gap of `n` periods collapses to one step: `y^n` from a 32-entry table, then one shift per 32 periods. Either update is O(1) in the size of the gap. Busy time never exceeds one window or one period.
 
 /// Utilisation scale: one CPU running all the time.
 pub const SCALE: u32 = 1024;
@@ -13,14 +12,11 @@ pub const HISTORY: usize = 4;
 /// PELT half-life, in periods (`y^HALF_LIFE = 1/2`).
 pub const HALF_LIFE: u64 = 32;
 
-/// Extra fraction bits the PELT average carries below [`SCALE`].
 const PELT_FRAC: u32 = 10;
-/// [`SCALE`] in the PELT average's fixed point.
 const PELT_FULL: u64 = (SCALE as u64) << PELT_FRAC;
-/// `2^32`: one, in the Q32 of [`Y_INV`].
 const Q32_ONE: u64 = 1 << 32;
 
-/// `round(y^n · 2^32)` for `n` in `0..32`, `y = 2^(-1/32)`. Entry 0 is unused (no step); it is `2^32 - 1` so the table fits `u32`.
+/// `round(y^n · 2^32)` for `n` in `0..32`, `y = 2^(-1/32)`. Entry 0 is unused: a step of zero never indexes it. The stored value is `2^32 - 1` so the table fits in `u32`.
 pub const Y_INV: [u32; 32] = [
     4294967295, 4202935003, 4112874773, 4024744348, 3938502376, 3854108391, 3771522796, 3690706840,
     3611622603, 3534232978, 3458501653, 3384393094, 3311872529, 3240905930, 3171459999, 3103502151,
@@ -28,7 +24,7 @@ pub const Y_INV: [u32; 32] = [
     2553802834, 2499080105, 2445529972, 2393127307, 2341847524, 2291666561, 2242560872, 2194507417,
 ];
 
-/// `y^n` in Q32: the table for `n mod 32`, halved once per 32 periods. Zero past 32·32 periods.
+/// `y^n` in Q32. The table covers `n mod 32`, then the value is halved once per 32 periods. Past 32·32 periods the result is zero.
 #[inline]
 pub fn y_pow(n: u64) -> u64 {
     if n == 0 {
@@ -57,20 +53,14 @@ pub enum UtilTracker {
     },
 }
 
-/// One entity's signal. `hist` is the window history, `avg` the PELT average; the other is unused. All-zero ([`UtilState::ZERO`]) is idle since tick 0, so an untouched slot needs no initialisation.
+/// Signal for one task or CPU. `hist` is the window history, newest first. `avg` is the PELT average (`SCALE << PELT_FRAC` means always running). The field this tracker does not use stays unused. All-zero ([`UtilState::ZERO`]) means idle since tick 0, so an untouched slot needs no setup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UtilState {
-    /// Tick of the last update.
     last: u64,
-    /// Start of the window/period `last` falls in.
     start: u64,
-    /// Busy ticks of that window/period up to `last`.
     busy: u64,
-    /// Window variant: closed windows on `SCALE`, newest first.
     hist: [u16; HISTORY],
-    /// PELT variant: the average, `SCALE << PELT_FRAC` = always running.
     avg: u32,
-    /// Whether the entity has been running since `last`.
     running: bool,
 }
 
@@ -112,20 +102,20 @@ impl UtilTracker {
         }
     }
 
-    /// Idle at `now`, aligned to the step grid so every window closes together.
+    /// Idle at `now`, snapped to the step grid so every window closes on the same tick.
     pub fn new_state(&self, now: u64) -> UtilState {
         let start = now - now % self.step();
         UtilState { last: now, start, ..UtilState::ZERO }
     }
 
-    /// Account time since the last update, then set `running`. Enqueue, dispatch and switch-out call this.
+    /// Account time since the last update, then set `running`.
     #[inline]
     pub fn set_running(&self, st: &mut UtilState, now: u64, running: bool) {
         self.update(st, now);
         st.running = running;
     }
 
-    /// Account time since the last update. The tick calls this for what runs.
+    /// Account time since the last update.
     pub fn update(&self, st: &mut UtilState, now: u64) {
         if now <= st.last {
             return;
@@ -139,12 +129,11 @@ impl UtilTracker {
             st.last = now;
             return;
         }
-        // Close the window or period that holds `last`.
         if st.running {
             st.busy += end - st.last;
         }
         let closed = st.busy.min(step);
-        // Whole steps from that end to `now`, still in the current state.
+        // Whole steps from that boundary to `now`. Running state is taken as constant across them.
         let full = (now - end) / step;
         match *self {
             Self::Window { window } => {
@@ -183,7 +172,7 @@ impl UtilTracker {
         }
     }
 
-    /// The signal after an update at `now`, without storing it. A reader on another CPU (placement at wake-up) sees this.
+    /// Signal after an update at `now`, computed on a copy. A reader on another CPU uses this and leaves the shared state alone.
     pub fn util_at(&self, st: &UtilState, now: u64) -> u32 {
         let mut copy = *st;
         self.update(&mut copy, now);
@@ -202,7 +191,7 @@ fn push(hist: &mut [u16; HISTORY], v: u16) {
     hist[0] = v;
 }
 
-/// `avg·y + input·(1 − y)`, `y` in Q32, rounded. Both operands are at most `SCALE << PELT_FRAC` (2^20), so each product fits in 52 bits.
+/// `avg·y + input·(1 − y)`, `y` in Q32, rounded. Both operands stay at most `SCALE << PELT_FRAC` (2^20), so each product fits in 52 bits.
 #[inline]
 fn mix(avg: u64, input: u64, y: u64) -> u64 {
     (avg * y + input * (Q32_ONE - y) + (1 << 31)) >> 32

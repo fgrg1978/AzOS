@@ -203,6 +203,21 @@ pub fn huge_leaves_refusal<'t, 'a>(topo: &'t Topology<'a>) -> Option<(usize, &'t
     topo.tasks().iter().enumerate().find(|(_, t)| t.mem_huge_mib != 0)
 }
 
+/// Step 3's kernel reserve, in topology pages: Kconfig `MEM_KERNEL_RESERVE_KB`
+/// plus one vDSO frame per task slot.
+pub const fn kernel_reserve_pages() -> u64 {
+    (azos_limits::MEM_KERNEL_RESERVE_KB as u64).div_ceil(4)
+        + crate::units_for(azos_limits::MAX_TASKS as u64, 1 << azos_limits::PAGE_SHIFT)
+}
+
+/// Step 3: does row `t` pay for a COW copy per instance? `can_fork` is the
+/// seccomp answer for an image name, `None` when the build ships no profile
+/// of it; such a row, and the generic `autorun` row, may run any image.
+pub fn may_fork(t: &TaskSpec<'_>, can_fork: impl Fn(&[u8]) -> Option<bool>) -> bool {
+    let name = t.name.as_bytes();
+    name == crate::AUTORUN_ROW || can_fork(name).unwrap_or(true)
+}
+
 /// The record of an install-time refusal (`admission_check`) by a
 /// `neverallow` rule: the row as subject; the rule, the kind of the grant
 /// that matched and its index in the row as the numbers.
@@ -271,6 +286,8 @@ pub enum InlineCause {
     /// Boot admission could not book the thread's share beside the
     /// real-time rows: they were refused with it and fit without it.
     Booking,
+    /// No task slot was free for the IRQ thread.
+    NoSpawn,
 }
 
 impl InlineCause {
@@ -283,6 +300,7 @@ impl InlineCause {
             InlineCause::LateBind(line) => 4 << 32 | line as u64,
             InlineCause::NoThread => 5 << 32,
             InlineCause::Booking => 6 << 32,
+            InlineCause::NoSpawn => 7 << 32,
         }
     }
 
@@ -290,7 +308,7 @@ impl InlineCause {
     /// not stop a machine that is running them, and an ISA that threads no
     /// line would refuse every such image.
     const fn at_boot(self) -> bool {
-        matches!(self, InlineCause::Reservation(_) | InlineCause::NoPort | InlineCause::Bind(_) | InlineCause::Booking)
+        matches!(self, InlineCause::Reservation(_) | InlineCause::NoPort | InlineCause::Bind(_) | InlineCause::Booking | InlineCause::NoSpawn)
     }
 }
 

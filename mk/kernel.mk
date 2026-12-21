@@ -5,15 +5,17 @@
 # configurations.
 # Included by the top-level Makefile; the order of the includes there is part of the contract.
 
+EMBED_IMAGE_ID = $(PYTHON) tools/sign/image_id.py --embed
+
 # `make build`: the system $(KCONFIG_CONFIG) selects (mk/vars.mk, "The
 # configured system"). The ISA's expanded configuration is made by a make of
 # its own first: the images' codegen flags are read from it when the makefiles
 # are (AARCH64_USER_ISA), so it must exist before the make that
 # builds them starts.
-.PHONY: riscv64
+.PHONY: kernel-riscv64 kernel-aarch64 kernel-x86_64
 build: $(KCONFIG_CONFIG) $(QEMU_DEV_KCONFIG) $(TEST_PRIV_KEY) $(TEST_PUB_KEY) $(TEST_MODULE_PUB_KEY)
 	@$(MAKE) --no-print-directory $(SYSTEM_KCONFIG)
-	@$(if $(BUSYBOX_ON),$(MAKE) --no-print-directory busybox,:)
+	@$(if $(BUSYBOX_ON),$(MAKE) --no-print-directory system-busybox,:)
 	@$(MAKE) --no-print-directory sdk
 	@$(MAKE) --no-print-directory $(SYSTEM_KERNEL) $(SYSTEM_VOLUME) $(SDK_TEST_ELFS)
 	@$(MAKE) --no-print-directory prune
@@ -25,11 +27,12 @@ build: $(KCONFIG_CONFIG) $(QEMU_DEV_KCONFIG) $(TEST_PRIV_KEY) $(TEST_PUB_KEY) $(
 
 # The riscv64 kernel of $(QEMU_DEV_KCONFIG): `make build` with a riscv64
 # configuration.
-riscv64: $(IMAGE_HASHES) $(KCONFIG_CONFIG) $(QEMU_DEV_KCONFIG)
+kernel-riscv64: $(IMAGE_HASHES) $(KCONFIG_CONFIG) $(QEMU_DEV_KCONFIG)
 	$(call kernel_select,$(QEMU_DEV_KCONFIG),$(RISCV64_SELECT),$(QEMU_DEV_KCONFIG:.config=-sel.config)); \
 	$(QEMU_DEV_ISA) KCONFIG_CONFIG="$(QEMU_DEV_KCONFIG:.config=-sel.config)" $(call secboot_key_env,$(QEMU_DEV_KCONFIG)) $(BUILDQ_BIN) $(CARGO) build $(CARGO_FLAGS) -p azos_kernel \
 		$${isa:+--config "$$isa"} \
 		$$args
+	$(EMBED_IMAGE_ID) $(RISCV64_KERNEL_ELF)
 
 # Cargo never deletes an artifact: every feature set leaves another copy of
 # every crate in deps/. `prune` drops crates this tree no longer has and build
@@ -45,6 +48,7 @@ prune:
 build-rvv: $(IMAGE_HASHES) $(QEMU_DEV_KCONFIG)
 	$(call kernel_select,$(QEMU_DEV_KCONFIG),CONFIG_RV_V_PROBE=y,$(OUT_BUILD)/qemu-dev-rvv.config); \
 	$(QEMU_DEV_ISA) KCONFIG_CONFIG="$(OUT_BUILD)/qemu-dev-rvv.config" $(BUILDQ_BIN) $(CARGO) build $(CARGO_FLAGS) -p azos_kernel $${isa:+--config "$$isa"} $$args
+	$(EMBED_IMAGE_ID) $(RISCV64_KERNEL_ELF)
 	@$(MAKE) --no-print-directory prune
 
 # Build kernel with the fleet defconfig (HWCLASS_SERVER) and the fleet linker script
@@ -61,6 +65,7 @@ build-fleet: $(IMAGE_HASHES_BOARD) $(OUT_BUILD)/disk-board-fleet.img
 	TOPOLOGY_PUBKEY_PATH="$(BOARD_TOPOLOGY_KEY)" KCONFIG_CONFIG="$(OUT_BUILD)/fleet-image.config" \
 	RUSTFLAGS="$(FLEET_RUSTFLAGS) $$(python3 tools/build/kconfig_to_cargo.py --rustflags .config)" \
 	$(BUILDQ_BIN) $(CARGO) build $(CARGO_FLAGS) -p azos_kernel $$args
+	$(EMBED_IMAGE_ID) $(RISCV64_KERNEL_ELF)
 	@echo "[FLEET] kernel built, volume $(OUT_BUILD)/disk-board-fleet.img (signed topology) — use a gateway board with >= 1 GiB RAM"
 	@$(MAKE) --no-print-directory prune
 
@@ -118,7 +123,7 @@ $(VF2_VARIANT_CONFIGS): $(OUT_BUILD)/vf2-%.config: $(VF2_KCONFIG_DEPS) $(OUT_BUI
 VF2_SELECT := board-image$(if $(filter pstore,$(VF2_TEST)),$(comma)pstore-smoke)
 
 # Build kernel for VisionFive 2 (JH7110). --target/--features come from the
-# expanded profile through tools/build/kconfig_to_cargo.py, as `make aarch64` does;
+# expanded profile through tools/build/kconfig_to_cargo.py, as the configured system build does;
 # the linker script stays on the command line (RUSTFLAGS + --config), since
 # the bridge only derives target/features, never link args.
 # `make vf2 BUILD_TYPE=DEV` is the development image (see BUILD_TYPE above).
@@ -132,6 +137,7 @@ vf2: $(IMAGE_HASHES_BOARD) $(VF2_KCONFIG) $(VF2_DISK)
 	RUSTFLAGS="$(VF2_RUSTFLAGS) $$(python3 tools/build/kconfig_to_cargo.py --rustflags $(VF2_KCONFIG))" \
 	$(BUILDQ_BIN) $(CARGO) build --release --target-dir $(VF2_TARGET_DIR) -p azos_kernel $$args \
 		--config "build.rustflags=['-C','link-arg=-T$(VF2_LINKER)']"
+	$(EMBED_IMAGE_ID) $(VF2_TARGET_DIR)/$(RISCV64_TARGET)/release/kernel
 	@mkdir -p $(OUT_BUILD)
 	riscv64-unknown-elf-objcopy -O binary \
 		$(VF2_TARGET_DIR)/$(RISCV64_TARGET)/release/kernel $(VF2_BIN)
@@ -208,6 +214,7 @@ k1: $(IMAGE_HASHES_BOARD) $(K1_KCONFIG) $(OUT_BUILD)/disk-board-k1.img
 	RUSTFLAGS="$(K1_RUSTFLAGS) $$(python3 tools/build/kconfig_to_cargo.py --rustflags $(K1_KCONFIG))" \
 	$(BUILDQ_BIN) $(CARGO) build --release -p azos_kernel $$args \
 		--config "build.rustflags=['-C','link-arg=-T$(K1_LINKER)']"
+	$(EMBED_IMAGE_ID) $(OUT_TARGET)/$(RISCV64_TARGET)/release/kernel
 	@mkdir -p $(OUT_BUILD)
 	riscv64-unknown-elf-objcopy -O binary \
 		$(OUT_TARGET)/$(RISCV64_TARGET)/release/kernel $(K1_BIN)
@@ -357,29 +364,32 @@ $(eval $(call config_source_stamp,$(AARCH64_KCONFIG),$(AARCH64_DEFCONFIG)))
 $(X86_64_KCONFIG): $(X86_64_DEFCONFIG) $(X86_64_KCONFIG).src $(KCONFIG_FILES)
 	@mkdir -p $(dir $@)
 	cp $(X86_64_DEFCONFIG) $@
+	$(if $(KERNEL_LTO),echo "CONFIG_KERNEL_LTO_$(KERNEL_LTO)=y" >> $@)
 	KCONFIG_CONFIG=$@ $(PYTHON) -m olddefconfig
 	@grep -q '^CONFIG_ARCH_X86_64=y$$' $@ || { echo "[X86_64] $@ lost CONFIG_ARCH_X86_64"; exit 1; }
 
-# The seccomp table of the x86_64 images (crates/core/caps/src/seccomp.rs).
-x86_64: $(X86_64_KCONFIG) $(IMAGE_HASHES_X86_64)
+# Compatibility alias for the gate's kernel-only builds. Remove after one release.
+x86_64: kernel-x86_64
+
+kernel-x86_64: $(X86_64_KCONFIG) $(IMAGE_HASHES_X86_64)
 	$(call kernel_select,$(X86_64_KCONFIG),$(X86_64_SELECT),$(X86_64_KCONFIG:.config=-sel.config)); \
 	env -u CARGO_BUILD_RUSTFLAGS KCONFIG_CONFIG="$(X86_64_KCONFIG:.config=-sel.config)" CARGO_TARGET_DIR="$(X86_64_TARGET_DIR)" $(call secboot_key_env,$(X86_64_KCONFIG)) \
 	    RUSTFLAGS="-C link-arg=-T$(X86_64_LINKER) -C relocation-model=static $(X86_64_DALEK) $$(python3 tools/build/kconfig_to_cargo.py --rustflags $(X86_64_KCONFIG))" \
 	    $(BUILDQ_BIN) $(CARGO) build --release -p azos_kernel $$args
 	@mkdir -p $(OUT_BUILD)
+	$(EMBED_IMAGE_ID) $(X86_64_ELF)
 	cp $(X86_64_ELF) $(X86_64_IMG)
 	@echo "[X86_64] Built $(X86_64_IMG)"
 
-.PHONY: aarch64
-
-# see the LIBSYS_SRC comment above — same iCloud-duplicate hazard,
-# same fix, inlined rather than a shared variable so a board Kconfig rule
+# Ignore numbered iCloud copies, which Make splits at spaces. This is
+# inlined so a board Kconfig rule
 # defined earlier in this file (`$(VF2_KCONFIG)`/`$(K1_KCONFIG)`) does not
 # depend on a `:=` assignment that has not been parsed yet.
 $(AARCH64_KCONFIG): $(AARCH64_DEFCONFIG) $(AARCH64_KCONFIG).src \
 		$(KCONFIG_FILES)
 	@mkdir -p $(dir $@)
 	cp $(AARCH64_DEFCONFIG) $@
+	$(if $(KERNEL_LTO),echo "CONFIG_KERNEL_LTO_$(KERNEL_LTO)=y" >> $@)
 	$(if $(AARCH64_PG_SUFFIX),echo "CONFIG_AARCH64_PAGE_$(subst -,,$(subst k,K,$(AARCH64_PG_SUFFIX)))=y" >> $@)
 	KCONFIG_CONFIG=$@ $(PYTHON) -m olddefconfig
 	@grep -q '^CONFIG_ARCH_AARCH64=y$$' $@ || { echo "[AARCH64] $@ lost CONFIG_ARCH_AARCH64"; exit 1; }
@@ -395,7 +405,7 @@ $(AARCH64_KCONFIG): $(AARCH64_DEFCONFIG) $(AARCH64_KCONFIG).src \
 # RUSTFLAGS — even an empty one — overrides `build.rustflags`, so the script is
 # passed here rather than through `--config`, where a stray variable in the
 # caller's shell would silently drop it.
-aarch64: $(AARCH64_KCONFIG) $(IMAGE_HASHES_AARCH64)
+kernel-aarch64: $(AARCH64_KCONFIG) $(IMAGE_HASHES_AARCH64)
 	$(call kernel_select,$(AARCH64_KCONFIG),$(AARCH64_SELECT),$(AARCH64_KCONFIG:.config=-sel.config)); \
 	if grep -q '^CONFIG_HYP_MONITOR=y' "$(AARCH64_KCONFIG:.config=-sel.config)"; then \
 	    KCONFIG_CONFIG="$(AARCH64_KCONFIG:.config=-sel.config)" AZOS_OUT="$(AZOS_OUT)" bash tools/build/hyp_mon.sh aarch64 "$(OUT_BUILD)/aarch64/hyp-mon.bin" || exit 1; \
@@ -404,6 +414,7 @@ aarch64: $(AARCH64_KCONFIG) $(IMAGE_HASHES_AARCH64)
 	    RUSTFLAGS="-C link-arg=-T$(AARCH64_LINKER) $$(python3 tools/build/kconfig_to_cargo.py --rustflags $(AARCH64_KCONFIG))" \
 	    $(BUILDQ_BIN) $(CARGO) build --release -p azos_kernel $$args
 	@mkdir -p $(OUT_BUILD)
+	$(EMBED_IMAGE_ID) $(AARCH64_ELF)
 	"$(AARCH64_OBJCOPY)" -O binary $(AARCH64_ELF) $(AARCH64_IMG)
 	@echo "[AARCH64] Built $(AARCH64_IMG)"
 	@$(MAKE) --no-print-directory prune
@@ -453,6 +464,7 @@ rpi5: rpi5-key $(KCONFIG_CONFIG) $(RPI5_KCONFIG) $(IMAGE_HASHES_AARCH64)
 	    $(BUILDQ_BIN) $(CARGO) build --release -p azos_kernel \
 	    $$(python3 tools/build/kconfig_to_cargo.py $(RPI5_KCONFIG) | tr -s ' ')
 	@mkdir -p $(dir $(RPI5_IMG))
+	$(EMBED_IMAGE_ID) $(AARCH64_ELF)
 	"$(AARCH64_OBJCOPY)" -O binary $(AARCH64_ELF) $(RPI5_IMG)
 	@echo "[RPI5] Built $(RPI5_IMG)"
 

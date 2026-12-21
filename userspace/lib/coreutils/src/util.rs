@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What every tool shares: messages, numbers, the input a tool reads, the
-//! exit statuses.
 
 use crate::argp::ArgError;
 use crate::host::{Error, Host};
@@ -34,7 +32,6 @@ pub fn say_err<H: Host>(h: &mut H, tool: &[u8], subject: &[u8], e: Error) {
     }
 }
 
-/// The status a failed operation ends the tool with.
 pub fn status_of(e: Error) -> i32 {
     match e {
         Error::Interrupted => STOPPED,
@@ -62,7 +59,6 @@ pub fn put<H: Host>(h: &mut H, b: &[u8]) -> Result<(), Error> {
     h.out(b)
 }
 
-/// `v` in decimal.
 pub fn fmt_u64(mut v: u64, out: &mut [u8; 20]) -> &[u8] {
     let mut i = out.len();
     loop {
@@ -88,7 +84,6 @@ pub fn put_i64<H: Host>(h: &mut H, v: i64) -> Result<(), Error> {
     put_u64(h, v.unsigned_abs())
 }
 
-/// `v` zero-padded to `width` digits.
 pub fn put_padded<H: Host>(h: &mut H, v: u64, width: usize) -> Result<(), Error> {
     let mut d = [0u8; 20];
     let s = fmt_u64(v, &mut d);
@@ -103,7 +98,6 @@ pub fn abs<H: Host>(h: &H, a: &[u8]) -> Result<PathBuf, Error> {
     PathBuf::resolve(h.cwd(), a)
 }
 
-/// Where a tool reads from.
 #[derive(Clone, Copy)]
 pub enum Src<F> {
     Stdin,
@@ -117,9 +111,8 @@ pub fn read_src<H: Host>(h: &mut H, src: Src<&H::File>, buf: &mut [u8]) -> Resul
     }
 }
 
-/// Run `f` on each input of a tool: its operands as files, or standard input
-/// with none (and for `-`). A file that cannot be opened is said and skipped;
-/// the status is the worst. `f` gets the operand's name and the source.
+/// Operands as files, or standard input with none (and for `-`).
+/// A file that cannot be opened is said and skipped; the status is the worst.
 pub fn each_input<H: Host>(
     h: &mut H,
     tool: &[u8],
@@ -160,7 +153,6 @@ pub fn each_input<H: Host>(
     status
 }
 
-/// Case-insensitive ASCII equality when `fold`.
 pub fn same(a: u8, b: u8, fold: bool) -> bool {
     if fold { a.eq_ignore_ascii_case(&b) } else { a == b }
 }

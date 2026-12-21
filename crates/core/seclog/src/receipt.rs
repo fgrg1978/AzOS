@@ -1,34 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A durable refusal receipt of the flight recorder against the sealed chain.
-//!
-//! Recorder files are plain, so a volume writer can append a record that
-//! decodes like the kernel's. A receipt of a sealed rule is [`Seal::Chained`]
-//! when the verified chain holds its event, otherwise [`Seal::Unverified`].
-//! It is the compact form of `azos_decision::ProvenanceRecord`: a head, parts
-//! 1..=3, and an optional image part, each [`BASE_LEN`] bytes.
+//! A refusal receipt checked against the sealed chain.
+//! Recorder files are plain bytes, so a volume writer can append a record that decodes like one the kernel wrote. The receipt is [`Seal::Chained`] when the verified chain holds the event, and [`Seal::Unverified`] otherwise.
+//! Compact layout of `azos_decision::ProvenanceRecord`: a head, parts 1..=3, and an optional image part. Each part is [`BASE_LEN`] bytes.
 
 use crate::Event;
 
-/// The code of a receipt's head (`azos_decision::COMPACT_BASE_CODE`).
+/// Head code. Same value as `azos_decision::COMPACT_BASE_CODE`.
 pub const BASE_CODE: u8 = 0x1B;
-/// The code of a receipt's other parts (`azos_decision::COMPACT_EXT_CODE`).
+/// Code of the other parts. Same value as `azos_decision::COMPACT_EXT_CODE`.
 pub const EXT_CODE: u8 = 0x1C;
-/// Layout version: the high nibble of every part's byte 3 (`azos_decision::COMPACT_VERSION`).
+/// High nibble of byte 3 in every part. Same value as `azos_decision::COMPACT_VERSION`.
 pub const VERSION: u8 = 1;
-/// Bytes of one part (`azos_decision::COMPACT_BYTES`).
+/// Length of one part. Same value as `azos_decision::COMPACT_BYTES`.
 pub const BASE_LEN: usize = 20;
 
 const PART_N1: u8 = 1;
 const PART_N2: u8 = 2;
 const PART_CLOCK: u8 = 3;
 const PART_IMAGE: u8 = 4;
-/// The head and the parts 1..=3; the image part is optional.
+/// Head and parts 1..=3. The image part is optional.
 const REQUIRED_PARTS: u8 = 0b1111;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Receipt {
-    /// The decision's id (`Event::id`).
     pub id: u64,
     pub rule: u8,
     pub verdict: u8,
@@ -40,10 +35,11 @@ pub struct Receipt {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Seal {
     Chained,
+    Recorded,
     Unverified,
 }
 
-/// What every part of one receipt carries alike: the rule, the verdict, and the low half of the id.
+/// Rule, verdict, and the low half of the id. Every part of one receipt carries the same key.
 pub type Key = (u8, u8, u32);
 
 fn le32(p: &[u8], at: usize) -> u32 {
@@ -54,7 +50,7 @@ fn le64(p: &[u8], at: usize) -> u64 {
     le32(p, at) as u64 | (le32(p, at + 4) as u64) << 32
 }
 
-/// The receipt a payload belongs to, and its part number (0: the head). `None`: not a part of this layout.
+/// Receipt a payload belongs to, and its part number (`0` is the head). `None` when the bytes are not part of this layout.
 pub fn part_of(p: &[u8]) -> Option<(Key, u8)> {
     if p.len() < BASE_LEN || p[3] >> 4 != VERSION {
         return None;
@@ -69,7 +65,7 @@ pub fn part_of(p: &[u8]) -> Option<(Key, u8)> {
 }
 
 impl Receipt {
-    /// The receipt these payloads make, in any order. `None` when one is not a part of it, a part repeats, or the head or a part 1..=3 is missing (a reset cut it).
+    /// Receipt these payloads make, in any order. `None` when one is not a part, a part repeats, or the head or a part 1..=3 is missing, as a reset leaves it.
     pub fn from_parts(parts: &[&[u8]]) -> Option<Receipt> {
         let head = parts.iter().find(|p| part_of(p).is_some_and(|(_, n)| n == 0))?;
         let (key, _) = part_of(head)?;
@@ -92,7 +88,7 @@ impl Receipt {
         (seen & REQUIRED_PARTS == REQUIRED_PARTS).then_some(r)
     }
 
-    /// Does `e` say what this receipt says? The topology row is not compared: a placement's receipt names the placed row, its event the caller's.
+    /// The topology row is not compared: a placement's receipt names the placed row, its event the caller's.
     pub fn is_of(&self, e: &Event) -> bool {
         self.id == e.id
             && self.rule == e.rule
@@ -102,7 +98,6 @@ impl Receipt {
             && self.image_hash_prefix == e.image_hash_prefix
     }
 
-    /// Whether the chain's `events` hold this receipt's event.
     pub fn seal(&self, events: &[Event]) -> Seal {
         if cfg!(feature = "canary-receipts-all-chained") || events.iter().any(|e| self.is_of(e)) {
             Seal::Chained

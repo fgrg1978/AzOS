@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Fans as cooling devices (Kconfig FAN, FAN_TACH): the curve of the active
-//! trips, its hysteresis, the supply cut at duty 0, the tachometer's speed and
-//! the stall, the `pwm-fan` reader and builder, and the runtime driving a fake
-//! board. One canary feature per behaviour (`fan-*-canary`).
+//! Fans as cooling devices (FAN, FAN_TACH): trip curve, hysteresis, supply cut at duty 0, tachometer, stall and the `pwm-fan` reader. One `fan-*-canary` feature per behaviour.
 
 use super::model;
 use azos_energy::fan::{FanFault, FanOut, FanSpec, DUTY_FULL};
@@ -23,8 +20,7 @@ fn case_fan() -> FanSpec {
     FanSpec::new(&LEVELS, 2, true).unwrap()
 }
 
-/// The fan fixture's zone by hand: active 45 C maps the fan to state 1,
-/// active 60 C to 2..=3, passive 80 C caps domain 0, critical 100 C.
+/// Match the fixture's active trips at 45 and 60 °C. The passive 80 °C trip caps domain 0 and 100 °C is critical.
 fn thermal(m: &EnergyModel) -> Thermal {
     let mut t = Thermal::new();
     let fan = t.push_fan(case_fan()).unwrap();
@@ -58,8 +54,7 @@ fn the_fan_follows_the_curve_of_its_active_trips() {
     assert_eq!(duty(&t), 0, "below every active trip the fan is off");
     t.update(0, LOW + 5_000, 100);
     assert_eq!(duty(&t), LEVELS[1], "the low trip runs the fan at its state 1");
-    // Above the high trip its map climbs one state per read, 2 then 3; the
-    // fan takes the largest state of the maps that name it.
+    // The active-trip map rises one fan state per read. The highest requested state across maps wins.
     t.update(0, HIGH + 5_000, 200);
     assert_eq!(duty(&t), LEVELS[2]);
     t.update(0, HIGH + 5_000, 300);
@@ -74,12 +69,10 @@ fn the_fan_holds_its_duty_inside_the_hysteresis_band() {
     let mut t = thermal(&m);
     t.update(0, LOW + 1_000, 0);
     assert_eq!(duty(&t), LEVELS[1]);
-    // Under the trip but inside its band (42..45 C): the state holds.
     t.update(0, LOW - 2_000, 100);
     assert_eq!(duty(&t), LEVELS[1], "a reading inside the hysteresis band keeps the fan");
     t.update(0, LOW - 2_500, 200);
     assert_eq!(duty(&t), LEVELS[1]);
-    // Below the band: the trip clears and the fan steps down.
     t.update(0, LOW - HYST as i32 - 1, 300);
     assert_eq!(duty(&t), 0);
 }
@@ -120,7 +113,6 @@ fn a_fan_map_past_the_table_or_naming_no_fan_is_refused() {
     assert_eq!(z.push_fan_map(map(a, 0, 3), t.fans()), Ok(()));
 }
 
-// ── The supply ───────────────────────────────────────────────────────────────
 
 #[test]
 fn a_switched_fan_has_its_supply_cut_at_duty_zero() {
@@ -129,12 +121,10 @@ fn a_switched_fan_has_its_supply_cut_at_duty_zero() {
     assert_eq!(f.output(1), FanOut { duty: LEVELS[1], power: true });
     let unswitched = FanSpec::new(&LEVELS, 0, false).unwrap();
     assert_eq!(unswitched.output(0), FanOut { duty: 0, power: true }, "no switch: nothing to cut");
-    // A table whose state 0 still turns the fan keeps the supply on.
     let floor = FanSpec::new(&[60, 255], 0, true).unwrap();
     assert!(floor.output(0).power);
 }
 
-// ── The runtime over a fake board ────────────────────────────────────────────
 
 struct Hw {
     temp: i32,
@@ -156,7 +146,7 @@ impl OppActuator for Hw {
 struct Fans {
     sent: Vec<FanOut>,
     refuse: bool,
-    #[cfg_attr(not(feature = "fan-tach"), allow(dead_code))]
+    #[cfg_attr(not(feature = "fan-tach"), expect(dead_code, reason = "The fixture retains tachometer state when only PWM control is built"))]
     pulses: Option<u32>,
 }
 
@@ -213,8 +203,7 @@ fn a_refused_fan_command_is_recorded_and_holds_the_level_cautious() {
     assert!(records(&r.thermal).contains(&(Event::FanAccepted, 0)));
 }
 
-/// Without the tachometer nothing can tell a stalled fan: a driven fan
-/// never stalls and the level stays where the heat puts it.
+/// Without a tachometer a driven fan cannot be detected as stalled.
 #[cfg(not(feature = "fan-tach"))]
 #[test]
 fn without_the_tachometer_no_stall_is_ever_recorded() {
@@ -271,8 +260,7 @@ mod tach {
         for k in 0..20 {
             assert_eq!(t.sample(false, 0, 2, k * 1_000, 1_000), TachChange::None);
         }
-        // Driven from the last read on (19 s): the stall time counts from
-        // there, not from the first read.
+        // Measure stall time from when the fan was first driven (19 s here).
         assert_eq!(t.sample(true, 0, 2, 19_500, 1_000), TachChange::None);
         assert_eq!(t.sample(true, 0, 2, 20_000, 1_000), TachChange::Stalled);
     }
@@ -283,7 +271,6 @@ mod tach {
         let mut r = Runtime::new(thermal(&m));
         r.fan_stall_ms = 300;
         let (mut hw, mut fans) = (Hw { temp: LOW + 1_000 }, Fans { pulses: Some(0), ..Fans::default() });
-        // Commanded on at 0 ms; silent windows from there.
         for k in 0..3 {
             let s = tick(&mut r, &mut hw, &mut fans, &m, k * 100);
             assert_eq!(s.level, 0, "not yet stalled at {} ms", k * 100);
@@ -304,7 +291,6 @@ mod tach {
     }
 }
 
-// ── The device tree ──────────────────────────────────────────────────────────
 
 fn fixture() -> azos_dtb::DtThermal {
     let p = format!("{}/fixtures/fan.dtb", env!("CARGO_MANIFEST_DIR"));

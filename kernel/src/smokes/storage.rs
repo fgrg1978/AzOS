@@ -1,26 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Storage smokes: FAT32 journal barriers, MMC flush, and the partition row.
 
 use crate::*;
 
-/// The FAT32 journal barriers under a power cut. Runs right
-/// after mount — journal recovery has already run — and before anything
-/// else writes the disk:
-///   1. check `BARRIER.DAT`: absent, or exactly the old or the new contents,
-///      with a sound chain (`fat32_check_root_chain`) and an idle journal;
-///      one `[FATBARRIER] check: ...` line, or `[FATBARRIER] FAIL <why>`;
-///   2. create it with the old contents, overwrite it with the new ones
-///      (`FileSystem::write_all`: the create and the overwrite journal paths);
-///   3. park, so no later write adds a flush.
-/// Boot 1 of the gate row runs all three on a fresh image; every cut image
-/// is then booted for step 1's verdict.
+/// Right after mount (recovery has run, nothing else has written): check BARRIER.DAT, write old then new, and park.
+/// A cut of this image is booted for the check. The park keeps a later write from flushing.
 #[cfg(feature = "fat-barrier-smoke")]
 pub(crate) fn fat_barrier_smoke() {
     use azos_fs::{FileSystem as _, FAT32_FS};
     const NAME: [u8; 11] = *b"BARRIER DAT";
     const OLD_LEN: usize = 1400; // 3 clusters of 512 B on the gate image
-    const NEW_LEN: usize = 900;  // 2
+    const NEW_LEN: usize = 900;  // 2 clusters of 512 B on the gate image
     fn byte(seed: u8, i: usize) -> u8 { seed.wrapping_add((i % 251) as u8) }
     let mut old = [0u8; OLD_LEN];
     let mut new = [0u8; NEW_LEN];
@@ -64,18 +54,12 @@ pub(crate) fn fat_barrier_smoke() {
     loop { core::hint::spin_loop(); }
 }
 
-/// virtio-blk discard (virtio 1.2 section 5.2.6.2): FAT32 discards the chain a
-/// replaced file releases (Kconfig `BLK_DISCARD`). Writes `DISCARD.DAT` with
-/// three clusters' worth, replaces it with one, and syncs the volume, which
-/// discards the old chain whether the cache writes through (at the replace) or
-/// back (at the sync, `release_held`). The verdict is the driver's own line on
-/// the first discard's answer (`[VIRTIO-BLK] discard: ...`); this prints
-/// `[DISCARDSMOKE] done` after it, or `[DISCARDSMOKE] FAIL <why>`.
+/// virtio-blk discard (virtio 1.2 section 5.2.6.2). The old chain is discarded on write-through, or at sync (`release_held`) when the cache writes back.
 #[cfg(feature = "blk-discard-smoke")]
 pub(crate) fn blk_discard_smoke() {
     use azos_fs::{FileSystem as _, FAT32_FS};
     let old = [0x5au8; 1400]; // 3 clusters of 512 B on the gate image
-    let new = [0xa5u8; 400];  // 1
+    let new = [0xa5u8; 400];  // 1 cluster of 512 B on the gate image
     let Some(key) = FAT32_FS.key_for(b"DISCARD.DAT") else {
         kprintln!("[DISCARDSMOKE] FAIL DISCARD.DAT is not a FAT32 name");
         return;
@@ -91,16 +75,7 @@ pub(crate) fn blk_discard_smoke() {
     }
 }
 
-/// `mmc::mmc_flush` against QEMU's `sdhci-pci` + `sd-card`,
-/// the only SDHCI-v3 host this tree can run `mmc.rs` on. Binds the driver
-/// to the function's BAR 0 and its INTx source, runs the SD init flow, then,
-/// polled (the scheduler does not run yet; `mmc_irq_smoke_task` repeats it
-/// by interrupt):
-///   1. write one sector → flush must be `Ok` AND must have read at least
-///      one CMD13 status (the evidence counter moves) → read back equal;
-///   2. write a sector past the end of the card → flush must be `Err`;
-///   3. flush again → `Ok` (the fault is reported once, then cleared).
-/// Prints `[MMCSMOKE] PASS` or one `[MMCSMOKE] FAIL <why>` line.
+/// Polled `mmc_flush` on QEMU `sdhci-pci` and `sd-card`, the only SDHCI-v3 host this tree can run `mmc.rs` on. The scheduler does not run yet.
 #[cfg(feature = "mmc-flush-smoke")]
 pub(crate) fn mmc_flush_smoke<C: azos_pci::ConfigSpace>(
     cfg: &mut C,
@@ -110,8 +85,7 @@ pub(crate) fn mmc_flush_smoke<C: azos_pci::ConfigSpace>(
     use azos_drv_block::mmc::{self, MmcSlot};
     const SLOT: MmcSlot = MmcSlot::Sd;
     const LBA: u64 = 64;
-    // 512 MiB: past the end of the gate's 64 MiB card, still a valid SDSC
-    // byte address (fits the 32-bit CMD24 argument).
+    // 512 MiB: past the end of the gate's 64 MiB card, still a valid SDSC byte address (fits the 32-bit CMD24 argument).
     const PAST_END: u64 = 1 << 20;
 
     let Some(sd) = funcs.iter().flatten().find(|f| f.vendor == 0x1b36 && f.device == 0x0007) else {
@@ -123,8 +97,7 @@ pub(crate) fn mmc_flush_smoke<C: azos_pci::ConfigSpace>(
         Ok(_) => { kprintln!("[MMCSMOKE] FAIL sdhci-pci BAR 0 is not a memory BAR"); return; }
         Err(e) => { kprintln!("[MMCSMOKE] FAIL could not map sdhci-pci BARs: {:?}", e); return; }
     };
-    // QEMU `virt` swizzles a function's INTA to source PCIE_IRQ (0x20) +
-    // device % 4 of the interrupt controller (`sdhci-pci` signals INTA, no MSI).
+    // QEMU `virt` swizzles a function's INTA to source PCIE_IRQ (0x20) + device % 4 (`sdhci-pci` signals INTA, no MSI).
     #[cfg(target_arch = "riscv64")]
     let line = 0x20 + u32::from(sd.bdf.device % 4);
     #[cfg(not(target_arch = "riscv64"))]
@@ -178,22 +151,8 @@ pub(crate) fn mmc_flush_smoke<C: azos_pci::ConfigSpace>(
     kprintln!("[MMCSMOKE] PASS");
 }
 
-/// The interrupt half of the MMC row, once the scheduler exists
-/// (`wire_mmc_irq` has routed the function's INTx source by then): a task
-/// writes 24 sectors (a three-descriptor ADMA2 table), flushes, reads them
-/// back and compares, and the controller's interrupt must have reached the
-/// driver's handler (one per command: the write, the CMD13, the read). Prints
-/// `[MMCSMOKE] IRQ PASS taken=.. slept=..` or one `[MMCSMOKE] IRQ FAIL <why>`
-/// line. With `mmc-poll-canary` the driver stays polled, takes no interrupt,
-/// and the `completions were polled` line is the one printed.
-///
-/// `slept` is reported, not required. QEMU's `sdhci-pci` completes a command
-/// inside the MMIO write that issues it (and, for a table this short, runs
-/// the ADMA2 transfer there too), so the handler has harvested the events before the
-/// waiter first looks and no wait ever has to sleep. That the waiter sleeps
-/// for an event that is not there yet, and the handler wakes it by TID, is
-/// `tests/host/drivers-tests` (`mmc_tests.rs`), over a controller model that
-/// only progresses while the driver sleeps.
+/// Once the scheduler exists and `wire_mmc_irq` has routed INTx. `mmc-poll-canary`: the driver stays polled, takes no interrupt, and the `completions were polled` line is the one printed.
+/// `slept` is reported, not required. QEMU's `sdhci-pci` completes a command inside the MMIO write that issues it (and, for a table this short, the ADMA2 transfer too), so the handler has harvested the events before the waiter looks.
 #[cfg(feature = "mmc-flush-smoke")]
 pub(crate) fn mmc_irq_smoke_spawn() {
     azos_sched::task_create("mmc-irq-smoke", mmc_irq_smoke_task, 0, azos_sched::DEFAULT_PRIORITY);
@@ -234,15 +193,8 @@ fn mmc_irq_smoke_task(_arg: usize) {
     kprintln!("[MMCSMOKE] IRQ PASS taken={} slept={}", taken, slept);
 }
 
-/// disk-part-row: prove a partition capability's out-of-range write is
-/// RECORDED, not only refused ("refused AND
-/// recorded").
-///
-/// Waits for the refusal to happen (`BLOCK_SCOPE_REFUSALS` leaves 0 — the
-/// counter only the partition-scope path bumps), then polls the flight
-/// recorder for a `SAFETY_CAP_DENIED` record under `CapKind::Endpoint` whose
-/// detail is partition 1's badge (2) with the write bit: the scope path's
-/// record. Other tasks' endpoint refusals on this boot carry other details.
+/// `BLOCK_SCOPE_REFUSALS` stays 0 until the partition-scope path bumps it.
+/// A `SAFETY_CAP_DENIED` record under `CapKind::Endpoint` whose detail is partition 1's badge (2) with the write bit. Other endpoint refusals on this boot carry other details.
 #[cfg(feature = "disk-part-row")]
 pub(crate) fn disk_part_row_task(_arg: usize) {
     const ATTEMPTS: u32 = 120;

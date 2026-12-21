@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Net` interface the kernel hosts (`net`): the resolver and the SNTP
-//! client's state. Both observe (`READ`). `resolve` sleeps in [`nap`] on the
-//! caller's stack while the lookup waits.
+//! The `Net` interface the kernel hosts (`net`): the resolver and the SNTP client's state. Both observe (`READ`). `resolve` sleeps in [`nap`] on the caller's stack while the lookup waits.
 
 use azos_abi::cap::CapPerms;
 use azos_devif::net::{FAMILY_V4, FAMILY_V6, NAME_MAX};
@@ -10,8 +8,7 @@ use azos_devif::{outcome, Address, NtpStatus, Out, Query};
 
 use crate::caller::Caller;
 
-/// Sleep about a millisecond, or until woken. `task_yield` returns at once
-/// on an idle hart, so a wait built on it spins.
+/// Sleep about a millisecond, or until woken. `task_yield` returns at once on an idle hart, so a wait built on it spins.
 pub fn nap() {
     let now = azos_time::now();
     azos_sched::task_block(azos_sched::WaitReason::Timer(now + azos_time::TIMER_FREQ / 1000));
@@ -31,7 +28,6 @@ fn ntp_status() -> NtpStatus {
     }
 }
 
-/// The `Net` interface served for one caller.
 pub struct Server(pub Caller);
 
 impl azos_devif::Net for Server {
@@ -67,5 +63,4 @@ impl azos_devif::Net for Server {
     }
 }
 
-/// The row of `Net` in the kernel's endpoint table.
 pub const ROW: crate::row::Hosted = crate::hosted!(azos_devif::key::NET, azos_devif::NetIdl, Server);

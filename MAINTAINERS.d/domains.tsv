@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# domains: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+tools/lint/domain_scope*	domains
+config/axes/Kconfig.use	domains
+Documentation/domain-matrix.md	domains
+tools/lint/domain_scope.tsv	domains
+tools/build/gen_domain_matrix.py	domains
+tools/lint/areas/domains/**	domains

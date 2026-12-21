@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! SMMUv3 offsets, STE/CD layouts and queue records. No other dependency, so
-//! the kernel driver and the resident monitor include this same file.
+//! SMMUv3 offsets, STE/CD layouts and queue records. No other dependency, so the kernel and the monitor include this same file.
 
 pub const REG_IDR0: usize = 0x00;
 pub const REG_IDR1: usize = 0x04;
@@ -95,11 +94,10 @@ pub const CMD_SYNC: u64 = 0x46;
 pub const fn cmd_cfgi_ste(sid: u32) -> [u64; 2] {
     [CMD_CFGI_STE | ((sid as u64) << 32), 1]
 }
-/// `CFGI_CD_ALL`: every Context Descriptor cached for stream `sid`.
 pub const fn cmd_cfgi_cd_all(sid: u32) -> [u64; 2] {
     [CMD_CFGI_CD_ALL | ((sid as u64) << 32), 0]
 }
-/// `CFGI_ALL`: every cached configuration (`Range` 31 is the whole space).
+/// `Range` 31 is the whole configuration space.
 pub const fn cmd_cfgi_all() -> [u64; 2] {
     [CMD_CFGI_ALL, 31]
 }
@@ -137,14 +135,13 @@ pub struct EventRecord {
 }
 
 impl EventRecord {
-    /// Type in dword 0 bits 7:0, StreamID in bits 63:32, input address in dword 2.
     pub fn decode(buf: &[u8; 32]) -> Self {
         let d0 = u64::from_le_bytes(buf[0..8].try_into().unwrap());
         let input_addr = u64::from_le_bytes(buf[16..24].try_into().unwrap());
         EventRecord { event_type: (d0 & 0xff) as u8, stream_id: (d0 >> 32) as u32, input_addr }
     }
 
-    /// Lay a record out the way a unit does (tests of `decode`).
+    /// Laid out the way a unit does, for tests of `decode`.
     pub fn encode(&self) -> [u8; 32] {
         let d0 = self.event_type as u64 | ((self.stream_id as u64) << 32);
         let mut buf = [0u8; 32];

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The pin-control framework: state selection by `pinctrl-names`, groups,
-//! bias, the controller found among the configuration node's ancestors.
+//! Pin states by `pinctrl-names`: groups, bias, and the controller among the configuration node's ancestors.
 use crate::support::*;
 use azos_soc::consumer::Sel;
 use azos_soc::effect::{Class, Effect, Op, KIND_PINCTRL};
@@ -10,9 +9,7 @@ use azos_soc::pinctrl::{Bias, Pinctrl, PinctrlOps};
 use azos_drvkit::Mmio;
 use azos_soc::{Error, Result};
 
-/// Word layout of this mock pad controller: `xxPPFF..` is pad `PP`
-/// (bits 15:8), function `FF` (bits 7:0). Mux registers at 0x2000 + 4 * pad,
-/// bias registers at 0x3000 + 4 * pad.
+/// `xxPPFF..`: pad `PP` (bits 15:8), function `FF` (bits 7:0). Mux at 0x2000 + 4 * pad, bias at 0x3000 + 4 * pad.
 struct Pads {
     fail_mux_after: Option<usize>,
     muxes: usize,

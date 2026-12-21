@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `refresh`, `outdated` and `upgrade` through the installer's own library over
-//! an in-memory volume: the report, the refusals, and the version that replaces
-//! the staged one.
+//! Upgrade behavior over an in-memory volume.
 
 use super::service::{Fake, MemVol, Rig, SOURCE_ROWS};
 use super::*;
@@ -29,10 +27,8 @@ fn v(s: &str) -> u64 {
 }
 
 const NAME: &str = "acme-vision";
-/// All three version words mean something.
 const ALL: u64 = standing::HAS_INSTALLED | standing::HAS_OFFERED | standing::HAS_FLOOR;
 
-/// A device with `installed` staged and the source configured.
 fn rig_with(installed: &str) -> Rig {
     let mut r = Rig::new(MemVol::device(&device_with_two_signers(), &owner()));
     r.vol.borrow_mut().files.insert(b"/fat/PKG/SOURCE.CFG".to_vec(), SOURCE_ROWS.to_vec());
@@ -41,7 +37,6 @@ fn rig_with(installed: &str) -> Rig {
     r
 }
 
-/// The repository serving `offered` (and its index, signed by `signer`).
 fn repo(serial: u32, offered: &[u8], floor: Option<&str>, signer: &SigningKey) -> Fake {
     let body = index_body(serial, &[Offer::of(offered, "ACMEV.PKG", floor)]);
     Fake::repository(&[("INDEX.AZX", build_index(&body, signer)), ("ACMEV.PKG", offered.to_vec())])
@@ -75,7 +70,7 @@ fn refresh_reports_what_is_behind_and_what_is_below_its_floor() {
     assert_eq!(r.service().outdated(1, 1), [0; 4], "all zero past the last row");
     assert_eq!(r.service().outdated(0, 2)[0], status(step::BAD_ARG, 1));
 
-    // The verified index is kept for the boot-time apply, and the acceptance is a decision.
+    // Retain the verified index for boot-time apply and journal the admission.
     let stored = r.vol.borrow().files[&slot_path(&author())[..]].clone();
     let body = index_body(7, &[Offer::of(&offered, "ACMEV.PKG", Some("1.2.0"))]);
     assert_eq!(stored, build_index(&body, &author()));
@@ -88,7 +83,6 @@ fn a_current_package_and_a_package_the_index_does_not_list_are_not_behind() {
     let offered = pkg("1.3.0");
     r.service_with(repo(1, &offered, None, &author())).refresh();
     assert_eq!(row_facts(&mut r, 0)[0], status(step::ROW, standing::CURRENT | standing::HAS_INSTALLED | standing::HAS_OFFERED));
-    // The same index for a package it does not list.
     let mut s = Spec::acme();
     s.name = "elsewhere".into();
     let body = index_body(2, &[Offer::of(&build(&s, &author()), "X.PKG", None)]);
@@ -153,32 +147,27 @@ fn upgrade_installs_the_newer_version_in_place_of_the_staged_one() {
     assert_eq!(reply[0], 0, "{}", step_name(reply[0]));
     assert_eq!(reply[1], azos_pkg::receipt::id_prefix(&new_id));
 
-    // The new version is staged beside the old one, and the pair is recorded in
-    // the same transaction: the boot leaves the old one out while the new is on
-    // trial, drops it on confirmation, applies it again on a rollback.
+    // The old and new versions share a transaction with the supersede pair.
+    // Boot omits the old version on trial, removes it on confirmation, and reapplies it on rollback.
     let staged = r.vol.borrow().staged();
     assert_eq!(staged.len(), 2, "{staged:?}");
     let files: Vec<Vec<u8>> = staged.iter().map(|p| r.vol.borrow().files[p.as_bytes()].clone()).collect();
     assert!(files.contains(&old) && files.contains(&offered), "both versions are staged");
     let sup = r.vol.borrow().files[&b"/fat/PKG/SUPERSEDE.REQ"[..]].clone();
     assert_eq!(sup, [old_id, new_id].concat());
-    // The receipt: the new version admitted; the old one is taken away by the boot, with its own record.
     let j = r.vol.borrow().journal();
     let last = j.last().unwrap();
     let id8 = azos_pkg::receipt::id_prefix;
     assert_eq!((last.verdict, last.image_hash_prefix), (Verdict::Admit as u8, id8(&new_id)));
     assert!(j.iter().all(|p| p.verdict != Verdict::Deny as u8), "nothing is removed by the installer");
-    // And the report knows: nothing left to do.
     assert_eq!(row_facts(&mut r, 0), [status(step::ROW, standing::CURRENT | standing::FLOOR_MET | ALL), v("1.3.0"), v("1.3.0"), v("1.2.0")]);
     let again = r.service_with(repo(7, &offered, Some("1.2.0"), &author())).upgrade(name_words(NAME.as_bytes()).unwrap());
     assert_eq!((step_of(again[0]), again[0] & 0xFF_FFFF), (23, 12), "the upgrade is not confirmed yet: {}", step_name(again[0]));
 }
 
-/// **Canary** `pkg-floor-canary` (the floor row); the others are refusals the
-/// installer makes whatever the canaries skip.
+/// Build and signer pinning still apply when `pkg-floor-canary` bypasses the floor check.
 #[test]
 fn an_upgrade_that_the_index_does_not_allow_is_refused_and_leaves_the_staged_package() {
-    // (what, the offered package, floor, signer of the index, step detail)
     let swapped = {
         let mut s = Spec::acme();
         s.version = "1.3.0".into();
@@ -189,9 +178,7 @@ fn an_upgrade_that_the_index_does_not_allow_is_refused_and_leaves_the_staged_pac
     other_signer.version = "1.3.0".into();
     let by_other = build(&other_signer, &other());
     let cases: Vec<(&str, Vec<u8>, Option<&str>, Vec<u8>, u64)> = vec![
-        // The file served is not the build the index pins.
         ("another build than pinned", pkg("1.3.0"), None, swapped, 7),
-        // The file is pinned, verifies, and is another author's.
         ("another signer", by_other.clone(), None, by_other, 9),
     ];
     for (what, listed, floor, served, detail) in cases {
@@ -208,9 +195,8 @@ fn an_upgrade_that_the_index_does_not_allow_is_refused_and_leaves_the_staged_pac
     }
 }
 
-/// An index offering something older than what is staged (or the same) installs nothing.
-///
-/// Canary (manual): let `upgrade_entry` accept `Availability::Ahead`.
+/// An offer at or below the staged version must stage nothing.
+/// Manual canary: let `upgrade_entry` accept `Availability::Ahead`.
 #[test]
 fn an_older_offer_is_not_an_upgrade() {
     let mut r = rig_with("2.0.0");
@@ -254,11 +240,37 @@ fn an_upgrade_the_journal_cannot_record_is_undone() {
     assert_eq!(r.vol.borrow().files[before[0].as_bytes()], old, "the package that was staged is still the one staged");
 }
 
-/// One slot and one serial per signer: another signer's index neither replaces
-/// this signer's floors nor uses up its serial.
+/// A signed index past its `expires` is refused with a record, one a day before
+/// is taken, and a clock set back below the newest accepted `issued` revives nothing.
 ///
-/// **Canary (manual):** make `slot_path` in the service ignore the key id; the
-/// first assertion after the second refresh goes red.
+/// **Canary** `pkg-expiry-skip-canary`: an expired index is taken.
+#[test]
+fn expired_index_refused() {
+    let mut r = rig_with("1.0.0");
+    let offered = pkg("1.3.0");
+    let offer = [Offer::of(&offered, "ACMEV.PKG", None)];
+    let refresh = |r: &mut Rig, serial, issued, expires| {
+        let body = index_body_valid(serial, issued, expires, &offer);
+        r.service_with(Fake::repository(&[("INDEX.AZX", build_index(&body, &author()))])).refresh()
+    };
+
+    r.vol.borrow_mut().wall = ISSUED + 9 * DAY;
+    assert_eq!(refresh(&mut r, 7, ISSUED, ISSUED + 10 * DAY)[..2], [0, 7], "a day before it expires");
+    let kept = r.vol.borrow().files[&slot_path(&author())[..]].clone();
+
+    r.vol.borrow_mut().wall = ISSUED + 10 * DAY;
+    let frozen = refresh(&mut r, 8, ISSUED, ISSUED + 10 * DAY);
+    assert_eq!((step_of(frozen[0]), frozen[0] & 0xFF_FFFF), (22, 19), "{}", step_name(frozen[0]));
+    assert_eq!(r.vol.borrow().files[&slot_path(&author())[..]], kept, "the stored index is untouched");
+    assert_eq!(journal_tail(&r, 1)[0].1, Verdict::Refuse as u8, "the refusal is on record");
+
+    r.vol.borrow_mut().wall = 0;
+    let replay = refresh(&mut r, 9, ISSUED - 2 * DAY, ISSUED - DAY);
+    assert_eq!((step_of(replay[0]), replay[0] & 0xFF_FFFF), (22, 19), "a clock of 0 does not undo the issue time already accepted");
+}
+
+/// Each signer owns its index slot and serial. Manual canary: ignore the key ID in `slot_path`;
+/// the first assertion after the second refresh should fail.
 #[test]
 fn each_signer_keeps_its_own_index_and_its_own_serial() {
     let mut r = rig_with("1.0.0");
@@ -266,7 +278,6 @@ fn each_signer_keeps_its_own_index_and_its_own_serial() {
     assert_eq!(r.service_with(repo(7, &offered, Some("1.2.0"), &author())).refresh()[..2], [0, 7]);
     let a_slot = r.vol.borrow().files[&slot_path(&author())[..]].clone();
 
-    // Another signer publishes the highest serial there is, for a package of its own.
     let mut s = Spec::acme();
     s.name = "other-pkg".into();
     s.version = "1.0.0".into();
@@ -278,15 +289,12 @@ fn each_signer_keeps_its_own_index_and_its_own_serial() {
     assert!(r.vol.borrow().files.contains_key(&slot_path(&other())[..]), "the second has its own");
     assert_ne!(slot_path(&author()), slot_path(&other()));
 
-    // The first signer's next index is not stale because of the second's serial.
     assert_eq!(r.service_with(repo(8, &offered, Some("1.2.0"), &author())).refresh()[..2], [0, 8]);
-    // And a lower one from the first signer still is.
     let reply = r.service_with(repo(5, &offered, Some("1.2.0"), &author())).refresh();
     assert_eq!((step_of(reply[0]), reply[0] & 0xFF_FFFF), (22, 16), "{}", step_name(reply[0]));
 }
 
-/// The same serial is the same index: a body that differs at a serial the signer
-/// already published is refused; the same body again is not.
+/// An equal serial must have an identical index body; an exact replay is accepted.
 #[test]
 fn an_index_that_differs_at_the_same_serial_is_refused() {
     let mut r = rig_with("1.0.0");
@@ -299,8 +307,7 @@ fn an_index_that_differs_at_the_same_serial_is_refused() {
     assert_eq!(r.vol.borrow().files[&slot_path(&author())[..]], kept);
 }
 
-/// The stored index is read whole whatever its size (up to the Kconfig bound),
-/// so the stale check is never skipped for a large one.
+/// Read the stored index whole up to the Kconfig bound so a large index still guards the serial.
 #[test]
 fn a_full_size_index_is_stored_and_still_guards_the_serial() {
     let mut r = rig_with("1.0.0");
@@ -315,16 +322,15 @@ fn a_full_size_index_is_stored_and_still_guards_the_serial() {
     assert!(before.len() > 8000, "a large index: {}", before.len());
     let reply = r.service_with(offers(8)).refresh();
     assert_eq!((step_of(reply[0]), reply[0] & 0xFF_FFFF), (22, 16), "{}", step_name(reply[0]));
-    // A write that fails puts the old one back, it does not remove it.
+    // A failed write must restore the old index so its serial continues to guard refresh.
     r.vol.borrow_mut().fail_append = true;
     let reply = r.service_with(offers(10)).refresh();
     assert_eq!(step_of(reply[0]), step::IO as usize);
     assert_eq!(r.vol.borrow().files[&slot_path(&author())[..]], before, "restored, not removed");
 }
 
-/// While an upgrade stands, the old version is not removed by `pkg remove` (if the
-/// new one rolls back it is the package), and it counts as out of the device
-/// only for as long as the new version verifies: the rule the boot uses.
+/// While the new version verifies, protect the old version from `pkg remove`;
+/// if the new version stops verifying, the old one becomes the package again.
 #[test]
 fn the_old_version_of_an_upgrade_is_removable_only_when_the_new_one_is_not_there() {
     let mut r = rig_with("1.0.0");
@@ -337,7 +343,6 @@ fn the_old_version_of_an_upgrade_is_removable_only_when_the_new_one_is_not_there
     assert_eq!((step_of(reply[0]), reply[0] & 0xFF_FFFF), (23, 12), "{}", step_name(reply[0]));
     assert_eq!(r.vol.borrow().staged().len(), 2);
 
-    // The new version stops verifying: the old one is the package again, in the report too.
     let new_path = r.vol.borrow().staged().into_iter().find(|p| r.vol.borrow().files[p.as_bytes()] == offered).unwrap();
     let mut broken = offered.clone();
     broken[azos_pkg::container::HEADER_LEN + 32 + 3] ^= 1;
@@ -345,18 +350,12 @@ fn the_old_version_of_an_upgrade_is_removable_only_when_the_new_one_is_not_there
     assert_eq!(r.service_with(repo(7, &offered, None, &author())).refresh()[2], 1, "one package in the report");
     assert_eq!(r.service().outdated(0, 1)[1], v("1.0.0"), "and it is the old version");
 
-    // The new version taken away: the pair names nothing, and the old one may be removed.
     assert_eq!(r.service().remove(id_words(&new_id))[0], 0);
     assert_eq!(r.service().remove(id_words(&old_id))[0], 0);
 }
 
-/// **The installer keeps a signer within the floors the device remembers.** With
-/// the signer's stored index flooring `PKG_INDEX_FLOORS_PER_SIGNER` staged packages
-/// of it, one more floored package is refused (typed, step 24); one the index does
-/// not floor takes no floor and is staged, and so is an upgrade, which adds none.
-///
-/// Canary (by hand): `past_floor_quota` answering `false` stages the package past
-/// the quota.
+/// The quota charges only new floored names; a replacement or unfloored install adds none.
+/// Manual canary: make `past_floor_quota` return false to stage past the quota.
 #[test]
 fn an_install_past_the_signers_floor_quota_is_refused() {
     let q = azos_limits::PKG_INDEX_FLOORS_PER_SIGNER as usize;
@@ -371,7 +370,6 @@ fn an_install_past_the_signers_floor_quota_is_refused() {
     };
     let pkgs: Vec<Vec<u8>> = (0..q + 2).map(|i| named(i, "1.0.0")).collect();
     let upgrade = named(0, "1.1.0");
-    // The stored index floors the first q + 1 and lists the last without a floor.
     let mut offers: Vec<Offer> =
         pkgs.iter().enumerate().map(|(i, b)| Offer::of(b, &format!("P{i}.PKG"), (i <= q).then_some("1.0.0"))).collect();
     offers[0] = Offer::of(&upgrade, "P0.PKG", Some("1.0.0"));
@@ -387,7 +385,6 @@ fn an_install_past_the_signers_floor_quota_is_refused() {
     assert_eq!(reply, azos_pkg::Refusal::FloorQuota(q as u16).code(), "{}", step_name(reply));
     assert_eq!(step_name(reply), "floor quota");
     assert_eq!(install(&pkgs[q + 1]), 0, "a package the index does not floor takes no floor");
-    // Refreshed and upgraded: the upgrade replaces a floored package and adds none.
     r.vol.borrow_mut().files.insert(b"/fat/PKG/SOURCE.CFG".to_vec(), SOURCE_ROWS.to_vec());
     let repo = Fake::repository(&[("INDEX.AZX", build_index(&index_body(4, &offers), &author())), ("P0.PKG", upgrade.clone())]);
     assert_eq!(r.service_with(repo).refresh()[0], 0);

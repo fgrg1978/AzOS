@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The panic screen (Kconfig `FB_PANIC_SCREEN`): the `[PANIC]` report drawn
-//! straight onto the write-combining mapping. No lock, no allocation, no
-//! text grid: it reads the registered framebuffer through atomics and keeps
-//! its own cursor, so it works from a panic taken inside the console mirror
-//! or with the heap gone. The first call claims the screen (the console
-//! mirror stops) and paints it dark red; text stops at the bottom edge.
+//! Panic text on the write-combining mapping. No lock and no allocation, so a panic inside the console mirror or without a heap still draws.
+//! The first call claims the screen and the console mirror stops. Text past the bottom edge is dropped.
 
 use crate::font::{CELL_H, CELL_W};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,8 +10,7 @@ static CLAIMED: AtomicBool = AtomicBool::new(false);
 static COL: AtomicUsize = AtomicUsize::new(0);
 static ROW: AtomicUsize = AtomicUsize::new(0);
 
-/// Append `s` to the panic screen. `\n` starts a line; a line past the right
-/// edge wraps; past the bottom, text is dropped.
+/// Append `s`. A newline or the right edge starts another row. Text past the bottom is dropped.
 pub fn puts(s: &str) {
     let Some(surf) = crate::surface() else { return };
     let fmt = surf.fmt;
@@ -53,8 +48,7 @@ pub fn puts(s: &str) {
     }
     COL.store(col, Ordering::Relaxed);
     ROW.store(row, Ordering::Relaxed);
-    // The rows this call touched, full width (a wrap or a newline may have
-    // moved the text across several).
+    // Rows this call touched, full width. A wrap or a newline can cross several.
     if first_row < rows {
         let last_row = row.min(rows - 1);
         crate::flip(crate::Rect {

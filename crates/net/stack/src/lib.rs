@@ -22,7 +22,7 @@ pub mod rx_owner;
 // An interface whose NIC queue a ring-3 program took (`ty::NIC_QUEUE`).
 pub mod nic_queue;
 pub mod socket;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the DHCP header map includes fields the client leaves untouched")]
 pub mod dhcp;
 pub mod dns;
 pub mod ntp;
@@ -32,22 +32,18 @@ pub use net_queue::TxBatch;
 
 azos_common::ro_hook! {
     /// Where the stack's random bytes come from, installed by the kernel at boot.
-    /// `false`, or no source installed, means the pool is unseeded and each caller keeps its own counter mix.
     static RANDOM_SOURCE: fn(&mut [u8]) -> bool;
 }
-/// Install the random source. `f` fills the slice and returns `true`, or returns `false` and the caller keeps its fallback. Called once, at boot.
+/// Install the boot source. It fills every nonempty slice and reports whether the pool is seeded.
+/// An empty slice only queries readiness.
 pub fn set_random_source(f: fn(&mut [u8]) -> bool) {
     RANDOM_SOURCE.set(f);
 }
 
-/// Fill `buf` from the installed source. `false` when there is none, or it has nothing to give.
+/// Draw from the kernel generator and return its seeded status.
 pub fn net_random_fill(buf: &mut [u8]) -> bool {
-    // Copy the pointer out first. The source takes its own lock.
-    let f = RANDOM_SOURCE.get();
-    match f {
-        Some(f) => f(buf),
-        None => false,
-    }
+    let fill = RANDOM_SOURCE.get().expect("network entropy source must be installed before use");
+    fill(buf)
 }
 
 pub use socket::{
@@ -133,12 +129,6 @@ pub fn nic_queue_flush(ifindex: IfIndex) {
 
 /// Start the stack. The transport (VirtIO net, the DesignWare MAC, an Intel NIC, or a USB one) must already be up.
 pub fn net_init() {
-    // RFC 6528: seed the ISN from the boot-time counter so the binary alone does not predict it.
-    // `tcp::init` (`isn_secret_from_pool`) replaces this once `net_random_fill` is seeded. This stays the floor for a board that never gets one.
-    let boot_time = azos_time::now();
-    let seed = (boot_time as u32) ^ ((boot_time >> 32) as u32);
-    tcp::isn_secret_seed(seed);
-
     // Number the NICs once. Sends and the receive pass read that table instead of probing per frame.
     let nics = net_queue::select();
 
@@ -262,7 +252,7 @@ fn net_poll_pass() -> bool {
             if let Some((hdr, payload)) = ethernet::parse(frame) {
                 match hdr.ethertype() {
                     ethernet::ETH_TYPE_ARP  => arp::handle(payload, &mac, &addr),
-                    ethernet::ETH_TYPE_IP   => ip::handle(payload, &mac, &addr),
+                    ethernet::ETH_TYPE_IP   => ip::handle_wire(payload, &mac, &addr),
                     // IPv6 is one global address on the primary interface. Another link has no stack to deliver to.
                     ethernet::ETH_TYPE_IPV6 if ifindex == PRIMARY_IF =>
                         ipv6::ipv6_rx(payload, payload.len()),
@@ -389,6 +379,10 @@ pub fn net_info() {
             r.via[0], r.via[1], r.via[2], r.via[3],
             core::str::from_utf8(&name).unwrap_or("eth?"), r.metric,
         );
+    }
+    let martian = ip::martian_drops();
+    if martian != 0 {
+        azos_records::kconsoleln!("[NET]       martian source: {} frames dropped", martian);
     }
     let (pd, pdrop) = socket::packet_stats();
     if pd != 0 || pdrop != 0 {

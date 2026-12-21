@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Runtime hooks defined in files of this area (tools/lint/hooks_lint.py).
+crates/core/devhost/src/authority_host.rs	HANDLER	-	extension	robot effect provider through azos_ext_api
+crates/core/devhost/src/denial.rs	SINK	-	trait-pending	DeviceHost
+crates/core/devhost/src/denial.rs	UNTYPED	-	trait-pending	DeviceHost
+crates/core/devhost/src/denial.rs	set_sink	crates/drivers/lx/emul/src/printk.rs,kernel/src/boot/seams.rs	trait-pending	DeviceHost
+crates/core/devhost/src/denial.rs	set_untyped_sink	kernel/src/boot/seams.rs	trait-pending	DeviceHost
+crates/core/devhost/src/frame_host.rs	LEND	-	trait-pending	DeviceHost
+crates/core/devhost/src/frame_host.rs	PRODUCER_WAKE	-	trait-pending	DeviceHost
+crates/core/devhost/src/motor_host.rs	DRY_GATE	-	extension	robot effect provider through azos_ext_api
+crates/core/devhost/src/motor_host.rs	EFFECT_GATE	-	extension	robot effect provider through azos_ext_api
+crates/core/devhost/src/motor_host.rs	END_GATE	-	extension	robot effect provider through azos_ext_api
+crates/core/devhost/src/motor_host.rs	ESTOP_HANDLER	-	extension	robot effect provider through azos_ext_api
+crates/core/devhost/src/motor_host.rs	HOLD_GATE	-	extension	robot effect provider through azos_ext_api
+crates/core/devhost/src/motor_host.rs	PROVIDER_CHECK	-	extension	robot effect provider through azos_ext_api
+crates/core/devhost/src/motor_host.rs	RECEIPT_GATE	-	extension	robot effect provider through azos_ext_api
+crates/core/devhost/src/volume_host.rs	CHECK_HOOK	-	trait-pending	DeviceHost
+crates/core/devhost/src/volume_host.rs	set_check_hook	kernel/src/boot/azvol.rs	trait-pending	DeviceHost
+crates/drivers/api/src/recovery.rs	SINK	-	trait-pending	azos_records sink
+crates/drivers/api/src/recovery.rs	set_sink	crates/drivers/lx/emul/src/printk.rs,kernel/src/drv_supervisor.rs	trait-pending	azos_records sink
+kernel/src/drv_supervisor.rs	register_block_sink	kernel/src/boot/rt/mod.rs	const	the kernel's own installer: the one composition point, not a seam
+crates/core/devhost/src/effect.rs	INDICATOR	-	trait-pending	mic/camera indicator sink (console today); hmi-audio-01 brings the real indicator

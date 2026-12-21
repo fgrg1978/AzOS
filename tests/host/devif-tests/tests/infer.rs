@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Infer` interface: its op table, its wire form, the deadline riding the
-//! message descriptor, and the command and completion slots of an attached
-//! context.
 
 use azos_devif::infer::{
     self, model_ref, Arena, Cmd, CmdQueue, Completion, Done, DoneQueue, InferDirect, Tensor, HINT_LOW_ENERGY, HINT_NONE, SLOT_WORDS,
@@ -12,7 +9,6 @@ use azos_devif::{outcome, Infer, InferCall, InferClient, InferIdl, Out, INFER_ID
 use azos_idl::{azos_interface, header, Cap, Delivery, MsgDesc, Result as IdlResult, Transport};
 use std::cell::{Cell, RefCell};
 
-/// A service that records what it was handed and answers a fixed model.
 struct Svc {
     known: u64,
     ctx: Option<(Cap<CmdQueue>, Cap<DoneQueue>, Cap<Arena>)>,
@@ -71,13 +67,8 @@ fn lp(server: &RefCell<Svc>) -> Loop<'_> {
     Loop { server, sent: Cell::new(0), last: RefCell::new(MsgDesc::default()) }
 }
 
-/// The table is the trait in order; `infer` is the one op that is not
-/// idempotent (it charges), a lost reply is not asked again, and each shape
-/// fits the message: `infer` is three words and two capabilities with a
-/// seven-word reply, `attach` is three capabilities.
-///
-/// **Canary.** Make `infer` `#[idempotent]`, or add a fourth capability to
-/// `attach`: red.
+/// `infer` charges, so a lost reply is not asked again.
+/// **Canary.** Make `infer` `#[idempotent]`, or add a fourth capability to `attach`: red.
 #[test]
 fn the_op_table_is_the_trait_and_infer_is_not_retried() {
     let names: Vec<&str> = InferIdl::OPS.iter().map(|o| o.name).collect();
@@ -94,11 +85,7 @@ fn the_op_table_is_the_trait_and_infer_is_not_retried() {
     assert_eq!([i.op, a.op, d.op], [1, azos_idl::UNSTABLE_OP_BASE, azos_idl::UNSTABLE_OP_BASE + 1]);
 }
 
-/// A server built without `SERVE_UNSTABLE` answers the queue ops
-/// `Unsupported` through either stub and serves `infer`; the queue ops are
-/// numbered from `UNSTABLE_OP_BASE`, so a stable op added later never takes
-/// a number an older client sends for them.
-///
+/// Queue ops are numbered from `UNSTABLE_OP_BASE`, so a stable op added later never takes a number an older client sends for them.
 /// **Canary.** `unstable-served-canary` serves them: red.
 #[cfg(not(feature = "idl-unstable"))]
 #[test]
@@ -128,9 +115,7 @@ pub trait Effects {
     fn plain(&mut self);
 }
 
-/// The effect word sits beside the delivery flag and does not change it; an
-/// op that declares no class is held to irreversible for an agent.
-///
+/// The effect word sits beside the delivery flag and does not change it. An op with no class is irreversible for an agent.
 /// **Canary.** `delivery-unmasked-canary`: `cut` has no delivery, red.
 #[test]
 fn effect_word_keeps_delivery() {
@@ -145,12 +130,8 @@ fn effect_word_keeps_delivery() {
     assert_eq!(cut.flags & !azos_idl::OP_DELIVERY_MASK, 3 << azos_idl::OP_EFFECT_SHIFT | azos_idl::OP_EFFECT_PHYSICAL);
 }
 
-/// The request is the header, the model and the hint, and the two tensors are
-/// the capability entries in order; the reply carries the whole `Done`; the
-/// caller's deadline rides the descriptor.
-///
-/// **Canary.** Swap `input` and `output` in the stub: the order assertion is
-/// red.
+/// The caller's deadline rides the descriptor, and the two tensors are capability entries in order.
+/// **Canary.** Swap `input` and `output` in the stub: the order assertion is red.
 #[test]
 fn infer_moves_two_tensors_and_answers_what_ran() {
     let svc = RefCell::new(Svc::new(0x1234));
@@ -170,9 +151,7 @@ fn infer_moves_two_tensors_and_answers_what_ran() {
     assert_eq!(c.infer(0x1234, inp, outp, 2).unwrap().code, outcome::BAD_ARGUMENT);
 }
 
-/// A context is three capability entries, once; a second attach is `BUSY` and
-/// changes nothing; detaching twice is served.
-///
+/// A second attach is `BUSY` and changes nothing.
 /// **Canary.** Let `attach` replace an attached context: the `BUSY` row is red.
 #[cfg(feature = "idl-unstable")]
 #[test]
@@ -206,12 +185,8 @@ fn cmd() -> Cmd {
     }
 }
 
-/// A command and a completion are one slot each and come back as they went;
-/// the reserved word and a field too wide for its type are refused, not
-/// guessed at.
-///
-/// **Canary.** Make `from_slot` ignore the reserved word, or drop the
-/// `u32::try_from` on the hint: the matching row is red.
+/// A reserved word, or a field too wide for its type, is refused rather than narrowed.
+/// **Canary.** Make `from_slot` ignore the reserved word, or drop the `u32::try_from` on the hint: the matching row is red.
 #[test]
 fn slots_round_trip_and_refuse_what_they_do_not_understand() {
     assert_eq!(SLOT_WORDS * 8, 64, "one cache line");
@@ -239,11 +214,8 @@ fn slots_round_trip_and_refuse_what_they_do_not_understand() {
     assert_eq!(Completion::from_slot(&s), None, "latency wider than u32");
 }
 
-/// The arena check: tensors inside, aligned, disjoint, with a known hint; a
-/// hostile offset that wraps is refused.
-///
-/// **Canary.** Replace `checked_add` with `+`: the wrap row panics (overflow
-/// checks are on); drop the overlap test: the overlap rows are red.
+/// A wrapping offset is refused, and so is a tensor that overlaps the other.
+/// **Canary.** Replace `checked_add` with `+`: the wrap row panics (overflow checks are on); drop the overlap test: the overlap rows are red.
 #[test]
 fn a_command_names_tensors_inside_the_arena_and_nowhere_else() {
     let (arena, inb, outb) = (256u64, 64u64, 32u64);
@@ -267,9 +239,7 @@ fn a_command_names_tensors_inside_the_arena_and_nowhere_else() {
     assert_eq!(infer::HINT_NONE, 0);
 }
 
-/// A model is named by the first eight bytes of its manifest digest, little
-/// endian: the same bytes read as the same number on every ISA.
-///
+/// The first eight bytes of the manifest digest, little endian, so every ISA reads the same number.
 /// **Canary.** Read the bytes big-endian: red.
 #[test]
 fn the_model_ref_is_the_digest_prefix_little_endian() {

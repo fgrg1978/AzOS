@@ -1,34 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The display surface as bands: how many, and the rows behind each.
+//! The screen surface, cut into bands of whole rows.
 //!
-//! A surface is an image of the whole screen made of memory objects of at most
-//! 64 pages (`azos_devif::display`); band `i` holds `rows` whole rows, the last
-//! only what is left. [`plan`] decides the object size and count; [`Bands`] is
-//! the `azos_compose` sink over their mappings: a row is a slice of one band.
+//! Each band is a memory object of at most 64 pages (`azos_devif::display`).
+//! Band `i` holds `rows` whole rows; the last band keeps whatever remains.
+//! [`plan`] picks the object size and the count. [`Bands`] is the
+//! `azos_compose` sink over those mappings: one row, one slice.
 
 use azos_compose::{Format, Sink};
 
 /// Bands the compositor keeps at most (one MemObj each).
 pub const BANDS_MAX: usize = 32;
 
-/// How a surface of `height` rows of `stride` bytes is cut.
+/// Band size and how many a surface needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan {
     /// Pages of each band's memory object.
     pub pages: u64,
     /// Whole rows each band holds.
     pub rows: u32,
-    /// Bands.
+    /// How many bands.
     pub count: u32,
 }
 
-/// Cut a surface of `height` rows of `stride` bytes into bands of at most
-/// `max_pages` pages of `page_bytes`. The pages of a band are as many as its rows
-/// need (the largest whole number of rows that fits `max_pages`), so no memory
-/// is held beyond the last band's needs. `None` for a geometry that cannot be cut
-/// (a row longer than a band, nothing to show) or that needs more than
-/// [`BANDS_MAX`] bands.
+/// Cut `height` rows of `stride` bytes into bands of at most `max_pages`
+/// pages of `page_bytes`.
+///
+/// A band takes only the pages its rows need, so the last band holds no spare
+/// memory. `None` when a row is longer than a band, there is nothing to show,
+/// or the cut needs more than [`BANDS_MAX`] bands.
 pub fn plan(height: u32, stride: u32, page_bytes: usize, max_pages: u64) -> Option<Plan> {
     if height == 0 || stride == 0 || page_bytes == 0 || max_pages == 0 {
         return None;
@@ -55,8 +55,8 @@ pub struct Bands {
 }
 
 impl Bands {
-    /// `bases[i]` is where band `i` is mapped (`plan.count` of them, each at
-    /// least `plan.rows * stride` bytes long, writable).
+    /// `bases[i]` maps band `i` (`plan.count` of them). Each mapping is
+    /// writable for at least `plan.rows * stride` bytes.
     pub fn new(bases: [usize; BANDS_MAX], plan: Plan, stride: u32, height: u32, format: Format) -> Bands {
         Bands { bases, plan, stride: stride as usize, height, format }
     }

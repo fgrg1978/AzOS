@@ -1,20 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `sdktest`: the std port, tested from inside.
-//!
-//! Every test is `#[azos::test]` (the user-code harness, `azos_libsys::utest`);
-//! `main` runs them in name order and exits with the number that failed. The
-//! output is TAP on the console, `# 0 failed` on a pass.
-//!
-//! No configuration starts it. The gate's `<isa>: sdktest boots` rows run it as the
-//! autorun program of `disk-<isa>-sdktest.img`; its seccomp row (`SDKTEST.ELF`)
-//! carries the `entropy` interface (the allocator and `HashMap` draw from the
-//! kernel pool) and the socket ops for `net_edges_and_udp_timeouts`: a row
-//! naming one op of the `net` invoke class (`DOMAIN_SOCKET`, `NODE_SEND`, ...)
-//! grants the class, and without it the first `socket` is refused by the
-//! seccomp filter. It tests what the port provides: the
-//! files as far as its row goes (`fs_reaches_the_kernel_and_holds_its_edges`); sockets over the native
-//! ops, up to what the kernel offers (`net_edges_and_udp_timeouts`).
+//! The SDKTEST.ELF row uses `entropy` to rekey the process generator and `net` for sockets. Naming one net op grants its invoke class.
+//! The gate runs this via disk-<isa>-sdktest.img autorun and expects TAP with `# 0 failed`.
+#![feature(random)]
+#![forbid(unsafe_code)]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 use azos_libsys as azos;
 
@@ -30,8 +23,7 @@ fn main() -> std::process::ExitCode {
     std::process::ExitCode::from(azos::utest::run())
 }
 
-/// Blocks from one byte to past the allocator's size classes, each filled and
-/// read back: nothing overlaps.
+/// Hold allocations from one byte through sizes above the allocator's size classes and verify their contents stay independent.
 #[azos::test]
 fn alloc_sizes() -> Result<(), &'static str> {
     let mut held: Vec<Vec<u8>> = Vec::new();
@@ -167,8 +159,7 @@ fn thread_locals_are_per_thread_and_dropped_at_exit() -> Result<(), &'static str
 
 #[azos::test]
 fn mutex_and_condvar_hand_over() -> Result<(), &'static str> {
-    // Two threads take turns on one counter: this one on even values, the
-    // peer on odd ones.
+    // Even and odd values give the threads alternating turns.
     let pair = Arc::new((Mutex::new(0u32), Condvar::new()));
     let p2 = pair.clone();
     let h = thread::spawn(move || {
@@ -261,8 +252,17 @@ fn the_clock_is_monotonic_and_sleep_waits() -> Result<(), &'static str> {
 }
 
 #[azos::test]
+fn std_random_draws_are_fresh() -> Result<(), &'static str> {
+    let first = std::random::random::<u128>(..);
+    let next = std::random::random::<u128>(..);
+    if first == next {
+        return Err("std::random repeated a 128-bit draw");
+    }
+    Ok(())
+}
+
+#[azos::test]
 fn a_hash_map_works() -> Result<(), &'static str> {
-    // `RandomState` draws its keys from the kernel pool.
     let mut m = HashMap::new();
     for i in 0..1000u32 {
         m.insert(i, i * 3);
@@ -301,11 +301,8 @@ fn standard_streams_write() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// `std::fs` as far as this program's row goes, through the real calls: the stat, the
-/// directory listing and the open that `std` makes of the kernel. With a root directory in the
-/// row the file is read and listed and a handle answers no stat; without one every call is
-/// refused for want of authority (`PermissionDenied`, never `NotFound`). The edges refused
-/// before any kernel call (`create_new`, no access mode, truncate without write) are held too.
+/// Test stat, directory listing and open through the kernel. Without a root grant, expect `PermissionDenied`.
+/// Invalid open options must be rejected before any kernel call.
 #[azos::test]
 fn fs_reaches_the_kernel_and_holds_its_edges() -> Result<(), &'static str> {
     use std::io::{ErrorKind::{InvalidInput, PermissionDenied, Unsupported}, Read};
@@ -353,16 +350,8 @@ fn fs_reaches_the_kernel_and_holds_its_edges() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// `std::net` as far as the kernel's socket ops go, with no peer needed: a
-/// bound UDP socket takes a port from the ephemeral range, a receive that finds
-/// nothing is `WouldBlock` (nonblocking at once, with a timeout after it ran
-/// out), a zero timeout is refused, a TCP listener takes an ephemeral port,
-/// answers a nonblocking `accept` with nobody waiting `WouldBlock` and holds
-/// its port against a second listener, and what the ops lack answers
-/// `Unsupported` (a name, IPv6 datagrams, an IPv6 listener). Held like
-/// `fs_reaches_the_kernel_and_holds_its_edges`: the day the resolver interface exists, these
-/// assertions fail and are replaced by tests of the real thing. The row that
-/// boots this needs the `net` class (see the file header).
+/// Exercise ephemeral ports, UDP timeout and nonblocking behavior, and listener port exclusivity without a peer.
+/// Replace the DNS and IPv6 `Unsupported` assertions with direct tests when those features land.
 #[azos::test]
 fn net_edges_and_udp_timeouts() -> Result<(), &'static str> {
     use std::io::ErrorKind::{AddrInUse, InvalidInput, Unsupported, WouldBlock};

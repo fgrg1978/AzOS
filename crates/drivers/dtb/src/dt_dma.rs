@@ -3,12 +3,7 @@
 
 use super::*;
 
-// ---------------------------------------------------------------
-// DMA masters outside any IOMMU
-// ---------------------------------------------------------------
-
-/// Kinds of bus master the tree can name. A PCI host bridge stands for the
-/// functions behind it.
+/// Bus masters the tree can name. A PCI host bridge stands for the functions behind it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DmaMaster {
     VirtioMmio,
@@ -46,10 +41,7 @@ impl DmaMaster {
     }
 }
 
-/// `compatible` strings of controllers that master memory, by kind. A trailing
-/// `*` matches any continuation. The list is the controllers a board this kernel
-/// runs on is known to carry; a master it does not name is a hole this walk
-/// cannot see.
+/// `compatible` patterns of known bus masters. A trailing `*` is a prefix. An unnamed master is a hole this walk cannot see.
 const DMA_MASTERS: &[(DmaMaster, &[&str])] = &[
     (DmaMaster::VirtioMmio, &["virtio,mmio"]),
     (
@@ -75,9 +67,7 @@ fn compat_matches(pattern: &str, s: &[u8]) -> bool {
     }
 }
 
-/// The kind of master a node is, from its `compatible` (NUL-separated strings)
-/// and whether it is a PCI host bridge; `None` for a node that is none of the
-/// listed.
+/// Master kind from NUL-separated `compatible`, or a PCI host bridge. `None` if neither matches.
 pub fn dma_master_class(compatible: &[u8], pci_host: bool) -> Option<DmaMaster> {
     if pci_host {
         return Some(DmaMaster::PciHost);
@@ -92,8 +82,7 @@ pub fn dma_master_class(compatible: &[u8], pci_host: bool) -> Option<DmaMaster> 
     None
 }
 
-/// Masters the tree lists that name no IOMMU, by kind ([`DmaMaster::ALL`]'s
-/// order).
+/// Counts of listed masters with no IOMMU, in [`DmaMaster::ALL`] order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DmaHole {
     pub counts: [u16; DMA_MASTER_KINDS],
@@ -103,10 +92,30 @@ impl DmaHole {
     pub fn total(&self) -> u32 {
         self.counts.iter().map(|&c| c as u32).sum()
     }
+
+    fn add(&mut self, kind: DmaMaster) {
+        let i = DmaMaster::ALL.iter().position(|&k| k == kind).unwrap_or(0);
+        self.counts[i] = self.counts[i].saturating_add(1);
+    }
+
+    /// Count a non-PCI bus device: a master with no IOMMU before it joins the hole. PCI functions stand behind their host's unit.
+    pub fn note<'a>(&mut self, has_iommu: bool, virtio_mmio: bool, mut compatible: impl Iterator<Item = &'a str>) {
+        if has_iommu {
+            return;
+        }
+        let kind = if virtio_mmio { Some(DmaMaster::VirtioMmio) } else { compatible.find_map(|c| dma_master_class(c.as_bytes(), false)) };
+        if let Some(kind) = kind {
+            self.add(kind);
+        }
+    }
+
+    /// The kinds present, with their counts.
+    pub fn present(&self) -> impl Iterator<Item = (DmaMaster, u16)> + '_ {
+        DmaMaster::ALL.into_iter().zip(self.counts).filter(|&(_, n)| n != 0)
+    }
 }
 
-/// Walk the device nodes and count the DMA masters without `iommus` /
-/// `iommu-map`. `None` for a blob [`dtb_devices`] refuses.
+/// Masters with neither `iommus` nor `iommu-map`. `None` when [`dtb_devices`] refuses the blob.
 ///
 /// # Safety
 /// Same precondition as [`dtb_parse`].
@@ -118,8 +127,7 @@ pub unsafe fn dtb_dma_hole(ptr: *const u8) -> Option<DmaHole> {
                 return;
             }
             if let Some(kind) = dma_master_class(d.compatible, d.pci_host) {
-                let i = DmaMaster::ALL.iter().position(|&k| k == kind).unwrap_or(0);
-                hole.counts[i] = hole.counts[i].saturating_add(1);
+                hole.add(kind);
             }
         })?;
     }

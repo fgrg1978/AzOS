@@ -1,73 +1,41 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The power service's view of the devices' runtime power, pure: which devices
-//! it tracks, what idle timeout each preset gives each class of device, and
-//! what one look at a device reports. No syscall here (`main.rs` implements
-//! [`DeviceLink`] over the `DevicePower` client of each device's endpoint),
-//! so the host suite (`tests/host/power-tests`) drives the same code with a
-//! scripted device.
-//!
-//! The mechanism is each driver's (`azos_devif::power::runtime::RuntimePm`:
-//! the idle clock, the wakelock ledger, the record ring); the policy is here:
-//! the idle timeout of a device follows the energy preset, and the service
-//! keeps it applied, including after the driver restarted and forgot it. The
-//! records a driver keeps are read from it and logged once each.
+//! Drivers own idle timing, wakelocks, and the record ring. After a restart the service writes the preset timeout back.
+//! A driver's records are consumed once per writer instance.
 
 use azos_devif::power::runtime::{badge_key, device_key, Event, Record, CLASS_READ, RECORDS};
 use azos_devif::power::{PM_STAT_RECORDED, PM_STAT_RECORD_BASE};
 
 use crate::policy::Preset;
 
-/// Devices the service tracks at most.
 pub const MAX_DEVICES: usize = 4;
 
-/// What a device is for, which decides how long it may sit idle.
+/// What the device is for. That picks how long it may sit idle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
-    /// Serves requests of a client and nothing else (a GPIO controller).
+    /// Request-only controller. Autosuspend will not leave a safety input stale.
     Io,
-    /// Feeds a safety decision (the battery monitor behind the failsafe
-    /// levels): suspended only where the preset trades endurance for
-    /// freshness, and the first read after the pause re-measures.
+    /// Failsafe monitor. Only a preset that trades freshness for endurance may autosuspend it.
+    /// The first read after resume has to be a new measurement.
     Monitor,
 }
 
-/// One tracked device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spec {
-    /// The device's name in `azos_devif::power::runtime::DEVICES`: its
-    /// `DevicePower` endpoint is `endpoint.pm-<name>` and the capability to it
-    /// carries the device's key.
+    /// Name in [`DEVICES`]. Builds `endpoint.pm-<name>`, and the grant carries the device key.
     pub name: &'static str,
     pub class: Class,
 }
 
-/// The devices of this build: the ring-3 drivers that serve `DevicePower`.
-///
-/// `DevicePower` is served by a task from a named endpoint, not hosted by the
-/// kernel, so it has no host key in `azos_devif::IFACES` and `POWER.ELF`'s
-/// profile needs no `ifaces` entry for it (that word gates the kernel-hosted
-/// endpoints only, `SyscallFilter::iface_verdict`): what authorizes the calls
-/// is the capability its row holds. The rows are the topology's
-/// (`crates/core/topology/src/builder.rs`: each driver's row serves its
-/// endpoint, `POWER.ELF`'s calls them with `EXEC`); the kernel stamps the
-/// calling grant with the device's key and the op classes of its rights
-/// (`azos_devif::power::runtime::grant_badge`), and [`resolve`] finds each
-/// endpoint by that key, since ring 3 has no by-name lookup of a task-hosted
-/// endpoint and its pool index is the topology's row order, not a contract.
+/// Each driver serves `DevicePower` on a task-hosted endpoint. There is no kernel host key.
+/// A granted endpoint capability is what authorizes the call.
 pub const DEVICES: [Spec; 2] = [
     Spec { name: "gpio", class: Class::Io },
     Spec { name: "ina", class: Class::Monitor },
 ];
 
-/// The handle of each tracked device's endpoint capability, by position in
-/// [`DEVICES`]; `None` for a device the row does not grant.
-///
-/// `held(i)` answers for pool index `i` (`0..`[`azos_limits::IPC_ENDPOINTS`])
-/// with the handle of the endpoint capability this task holds there and its
-/// badge. A capability whose badge carries the device's key and the class
-/// *observe* is that device's endpoint; the first one wins (a topology grants
-/// each device once).
+/// First pool slot whose device key matches and whose badge carries the read class.
+/// Handles follow [`DEVICES`] order. `None` where no grant matched.
 pub fn resolve<F: FnMut(u32) -> Option<(u32, u32)>>(mut held: F) -> [Option<u32>; MAX_DEVICES] {
     let mut out = [None; MAX_DEVICES];
     for i in 0..azos_limits::IPC_ENDPOINTS as u32 {
@@ -84,8 +52,7 @@ pub fn resolve<F: FnMut(u32) -> Option<(u32, u32)>>(mut held: F) -> [Option<u32>
     out
 }
 
-/// The idle timeout a preset gives a class of device, milliseconds (0: never
-/// autosuspends).
+/// Idle timeout, milliseconds. 0 means the device never autosuspends.
 pub const fn idle_ms(p: Preset, c: Class) -> u32 {
     match (p, c) {
         (Preset::Performance, _) => 0,
@@ -96,11 +63,8 @@ pub const fn idle_ms(p: Preset, c: Class) -> u32 {
     }
 }
 
-/// The idle timeout at degrade `level` (`DEGRADE_LEVEL_*`, 0 = none) under
-/// `preset`, milliseconds: the preset's, shortened for a device that only
-/// serves requests (the lower the charge, the sooner it sleeps), and none at
-/// all for the monitor whose readings are what the level was chosen from: a
-/// suspended battery monitor would hold a level on a stale charge.
+/// While degraded, request-only devices idle sooner as charge falls.
+/// The battery monitor stays awake. A stale sample would freeze the level.
 pub const fn idle_ms_at(p: Preset, c: Class, level: u8) -> u32 {
     let base = idle_ms(p, c);
     match (c, level) {
@@ -112,42 +76,38 @@ pub const fn idle_ms_at(p: Preset, c: Class, level: u8) -> u32 {
     }
 }
 
-/// `base` limited to `max`; a `base` of 0 (never) becomes `max`.
+/// `base` capped at `max`. A 0, which means never, is replaced by `max`.
 const fn cap_ms(base: u32, max: u32) -> u32 {
     if base == 0 || base > max { max } else { base }
 }
 
-/// The calls the service makes on a device.
+/// Calls the service makes on one device.
 pub trait DeviceLink {
-    /// `DevicePower::stats(sel)`; `None` when the device did not answer.
+    /// `DevicePower::stats(sel)`. `None` if the device gave no answer.
     fn stats(&self, sel: u32) -> Option<u64>;
-    /// `DevicePower::set_idle_timeout(ms)`; `true` when it was applied.
+    /// `DevicePower::set_idle_timeout(ms)`. `true` when the device applied it.
     fn set_idle_timeout(&mut self, ms: u32) -> bool;
 }
 
-/// What one look at a device found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {
-    /// The device did not answer (reported once, until it does).
+    /// The device gave no answer. Reported once, until it does.
     Unreachable,
-    /// The device's counters went back: it restarted and lost its timeout.
+    /// Counters went backwards: the driver restarted and forgot its timeout.
     Restarted,
-    /// The idle timeout now in force was applied.
     Applied(u32),
-    /// A record the device wrote: its time (ms, wrapping), what, argument.
+    /// One stored record: wrapping time in ms, the event, and its argument.
     Record { t_ms: u32, event: Event, arg: u32 },
-    /// Records the ring overwrote before the service read them.
+    /// Records the ring overwrote before they were read.
     Lost(u32),
 }
 
-/// What the service remembers of one device.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Tracked {
-    /// Records read so far (the device's `PM_STAT_RECORDED` at the last look).
+    /// Records consumed so far. Last `PM_STAT_RECORDED` this tracker saw.
     seen: u32,
-    /// The timeout applied, if one is.
+    /// Timeout the live driver accepted. Cleared when the link drops or the driver restarts.
     applied_ms: Option<u32>,
-    /// Said so already.
     unreachable: bool,
 }
 
@@ -156,9 +116,8 @@ impl Tracked {
         Tracked { seen: 0, applied_ms: None, unreachable: false }
     }
 
-    /// One look at a device through `link`: report every change to `out`,
-    /// oldest first, after seeing to it that the idle timeout in force is
-    /// `want_ms` (the preset's, or the one of a degrade level: [`idle_ms_at`]).
+    /// Write the wanted timeout, then emit records from oldest to newest.
+    /// A record counter that went backwards belongs to a new driver, so the old timeout is dropped.
     pub fn poll<L: DeviceLink>(&mut self, link: &mut L, want_ms: u32, out: &mut dyn FnMut(Change)) {
         let Some(recorded) = link.stats(PM_STAT_RECORDED).map(|w| w as u32) else {
             if !self.unreachable {
@@ -170,7 +129,7 @@ impl Tracked {
         };
         self.unreachable = false;
         if recorded < self.seen {
-            // Counters only grow: the driver restarted.
+            // Record counters only grow. A drop means this driver just started.
             self.seen = 0;
             self.applied_ms = None;
             out(Change::Restarted);
@@ -195,7 +154,6 @@ impl Tracked {
     }
 }
 
-/// The name of an event, for the log.
 pub const fn event_name(e: Event) -> &'static str {
     match e {
         Event::Suspend => "suspend",

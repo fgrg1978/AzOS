@@ -1,53 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The device tree of a riscv64 or aarch64 guest: a flattened device tree
-//! (FDT, devicetree specification v0.4) built from what the row declares, to
-//! be placed in the guest's RAM with its address in the boot register.
-//!
-//! A guest has no firmware that could describe its machine, so this is the
-//! whole description. It says:
-//!
-//! * `/memory`: the guest's RAM, `ram_base` for `ram_bytes`;
-//! * `/cpus`: one `cpu@k` per vCPU, with the way the guest brings a secondary
-//!   one up: riscv64 `sbi` (the SBI HSM extension: `hart_start`), aarch64
-//!   `psci` (and a `/psci` node, method `hvc`: `CPU_ON` is an `hvc` to the
-//!   hypervisor). riscv64 also gives `timebase-frequency`; aarch64 has the
-//!   generic timer node instead (`arm,armv8-timer`, the architectural PPIs);
-//! * the interrupt controller the monitor presents to the guest: a PLIC on
-//!   riscv64 (`sifive,plic-1.0.0`; context `k` is hart `k`'s supervisor
-//!   external interrupt, there is no machine mode in a guest) and a GICv3 on
-//!   aarch64 (distributor, then one redistributor frame per vCPU);
-//! * `/soc/virtio_mmio@…`: a `virtio,mmio` node with `reg` and `interrupts`
-//!   for each device of the row the monitor has a model for, at the window
-//!   and line `model` gives it;
-//! * `/chosen`: `bootargs` (the owner's command line) and `stdout-path`, the
-//!   guest's virtio-console when the row has one.
-//!
-//! The tree is built into the caller's buffer, no allocation: the strings
-//! block is a small table of its own, written after the structure block when
-//! the tree is finished. Every `put` checks the buffer, so a tree that does
-//! not fit is an error, not a short write.
+//! FDT (devicetree specification v0.4) for a riscv64 or aarch64 guest. The guest has no firmware, so this is the whole machine description.
+//! Built into the caller's buffer. A tree that does not fit is an error, not a short write. x86_64 has no tree.
 
 use crate::loader::Isa;
 use crate::mmio::WINDOW;
 use crate::model::Kind;
 use core::fmt::Write;
 
-/// The most bytes a tree takes: the buffer the monitor builds into. 16 vCPUs
-/// and 16 devices come to under 6 KiB.
+/// Buffer the monitor builds into. 16 vCPUs and 16 devices stay under 6 KiB.
 pub const MAX_BYTES: usize = 8192;
 /// vCPUs a tree describes (`life::VCPUS`).
 pub const MAX_CPUS: usize = 16;
 
-/// Where the platform puts the guest's devices: the machine model a guest
-/// kernel is built for. One table per ISA, here so the interrupt controller's
-/// emulation and the tree read the same addresses.
+/// Guest device addresses, one table per ISA, shared with the interrupt-controller emulation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Platform {
     /// The first virtio-mmio window (`model::MMIO_BASE` is the host ISA's).
     pub mmio_base: u64,
-    /// The first device's interrupt line (`model::irq_line` reads the host ISA's): a PLIC source
-    /// on riscv64, a GIC interrupt id on aarch64 (SPIs start at 32).
+    /// First device interrupt: a PLIC source on riscv64, a GIC id on aarch64 (SPIs start at 32).
     pub irq_base: u32,
     /// riscv64: the PLIC; aarch64: the GICv3 distributor.
     pub intc_base: u64,
@@ -59,8 +30,7 @@ pub struct Platform {
     pub plic_sources: u32,
 }
 
-/// The platform of `isa` (RISC-V `virt`, ARM `virt`; x86 has no tree, only
-/// the window and line of its devices).
+/// RISC-V `virt` or ARM `virt`. x86 has no tree, only the window and line of its devices.
 pub const fn platform(isa: Isa) -> Platform {
     match isa {
         Isa::Riscv64 => Platform {
@@ -93,29 +63,21 @@ pub const fn platform(isa: Isa) -> Platform {
     }
 }
 
-/// What the tree is built from.
 pub struct Config<'a> {
     pub isa: Isa,
     pub ram_base: u64,
     pub ram_bytes: u64,
-    /// The row's vCPUs.
     pub cpus: usize,
-    /// The guest's timer frequency (riscv64: the host's `time` counter, which
-    /// a guest reads directly).
+    /// Guest timer frequency. On riscv64 the guest reads the host `time` counter directly.
     pub timebase_hz: u32,
-    /// The kind of backend at each device index of the row (`None`: the
-    /// monitor has no model, so no node).
+    /// Backend at each device index. `None`: no model, so no node.
     pub devices: &'a [Option<Kind>],
-    /// The owner's command line.
     pub args: &'a [u8],
 }
 
-/// Why no tree was built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DtbError {
-    /// The ISA has no device tree (x86_64 boots by PVH, `pvh`), or the
-    /// configuration is empty or too large: no vCPU, more than [`MAX_CPUS`],
-    /// no RAM.
+    /// x86_64 (PVH, no tree), or no vCPU, more than [`MAX_CPUS`], or no RAM.
     BadConfig,
     /// The tree does not fit the buffer (or its strings table).
     Full,
@@ -138,7 +100,6 @@ const IRQ_LEVEL_HIGH: u32 = 4;
 /// `S-mode external interrupt` in the CPU interrupt controller's numbering.
 const RISCV_IRQ_S_EXT: u32 = 9;
 
-/// A small `fmt::Write` target for node names and paths.
 struct Name {
     b: [u8; 64],
     n: usize,
@@ -166,7 +127,6 @@ impl Write for Name {
     }
 }
 
-/// `prefix@hex`.
 fn unit(prefix: &str, addr: u64) -> Name {
     let mut n = Name::new();
     // Cannot overflow 64 bytes: the prefixes are short and the address has 16 digits.
@@ -174,10 +134,8 @@ fn unit(prefix: &str, addr: u64) -> Name {
     n
 }
 
-/// The flattened tree under construction.
 struct Fdt<'a> {
     out: &'a mut [u8],
-    /// Next byte of the structure block.
     at: usize,
     strs: [u8; STRINGS],
     nstr: usize,
@@ -294,8 +252,7 @@ impl<'a> Fdt<'a> {
         self.cells("reg", &[(base >> 32) as u32, base as u32, (len >> 32) as u32, len as u32]);
     }
 
-    /// Close the tree: the header, the memory reservation block (empty) and
-    /// the strings after the structure block. The tree's size.
+    /// Header, empty reservation block, then the strings. Returns the tree's size.
     fn finish(mut self) -> Result<usize, DtbError> {
         self.token(FDT_END);
         let off_strings = self.at;
@@ -328,8 +285,7 @@ impl<'a> Fdt<'a> {
     }
 }
 
-/// Build the tree of the guest `c` describes into `out` ([`MAX_BYTES`] is
-/// enough for any row). The tree's length.
+/// Tree length. [`MAX_BYTES`] holds any row.
 pub fn build(c: &Config, out: &mut [u8]) -> Result<usize, DtbError> {
     if c.isa == Isa::X86_64 || c.cpus == 0 || c.cpus > MAX_CPUS || c.ram_bytes == 0 || c.devices.len() > crate::model::MAX_DEVICES
     {
@@ -434,9 +390,7 @@ pub fn build(c: &Config, out: &mut [u8]) -> Result<usize, DtbError> {
         f.u32("phandle", intc);
         f.flag("interrupt-controller");
         f.u32("#interrupt-cells", 1);
-        // Last: the kernel's parser (azos_dtb) reads a node's `reg` with the
-        // `#address-cells` in scope, so a node's own cells must come after it
-        // (as QEMU writes this node).
+        // Last: azos_dtb reads `reg` with the `#address-cells` in scope, so this node's own cells come after `reg` (as QEMU writes it).
         f.u32("#address-cells", 0);
         f.end();
     } else {
@@ -475,23 +429,20 @@ pub fn build(c: &Config, out: &mut [u8]) -> Result<usize, DtbError> {
         } else {
             // A GIC interrupt id from 32 up is SPI `id - 32`.
             f.cells("interrupts", &[GIC_SPI, line.saturating_sub(32), IRQ_LEVEL_HIGH]);
-            // The device model reads and writes the guest's RAM through the same
-            // cache as the guest does.
+            // The model uses the same cache as the guest.
             f.flag("dma-coherent");
         }
         f.end();
     }
-    f.end(); // soc
-    f.end(); // root
+    f.end();
+    f.end();
     f.finish()
 }
 
-/// Where device `index`'s window starts on `p`.
 pub const fn device_base(p: &Platform, index: usize) -> u64 {
     p.mmio_base + index as u64 * WINDOW
 }
 
-/// The interrupt line of device `index` on `p`.
 pub const fn device_line(p: &Platform, index: usize) -> u32 {
     p.irq_base + index as u32
 }

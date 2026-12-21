@@ -3,8 +3,11 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 """Lint: every tracked file has exactly one owning subsystem.
 
-MAINTAINERS.tsv (at the checkout root) maps a glob to a subsystem,
-`GLOB<TAB>SUBSYSTEM`. The files a maintainer agent is handed are the ones its
+MAINTAINERS.d/<subsystem>.tsv (at the checkout root; a lone MAINTAINERS.tsv
+still reads as one table) maps a glob to a subsystem, `GLOB<TAB>SUBSYSTEM`;
+each shard holds only the rows of its own subsystem, so two areas never edit
+one file. Beside the shards MAINTAINERS.tsv is their generated flat copy for
+tools that read one file; the lint fails when it differs. The files a maintainer agent is handed are the ones its
 globs match, so the table must cover the whole tree and never hand a file to
 two owners. Every tracked file of every type is judged: sources, build files,
 Kconfig, docs, fixtures, vendored code.
@@ -23,8 +26,10 @@ removed leaves its row behind until the next edit of the table.
   python3 tools/lint/maintainers_lint.py --strict      a glob that matches nothing fails too
   python3 tools/lint/maintainers_lint.py --owner PATH  the subsystem of one file
   python3 tools/lint/maintainers_lint.py --list        files per subsystem
+  python3 tools/lint/maintainers_lint.py --write-flat  regenerate MAINTAINERS.tsv from MAINTAINERS.d/
   python3 tools/lint/maintainers_lint.py --self-test   the lint's own canaries
 """
+import glob
 import os
 import re
 import subprocess
@@ -35,6 +40,7 @@ import azos_tools  # noqa: E402
 
 ROOT = azos_tools.ROOT
 TABLE = "MAINTAINERS.tsv"
+SHARDS = "MAINTAINERS.d"
 
 
 def expand_braces(glob):
@@ -71,19 +77,62 @@ def to_regex(glob):
     return re.compile(out + r"\Z")
 
 
+def table_files(path):
+    """The shards beside path when MAINTAINERS.d exists, else path itself."""
+    path = os.fspath(path)
+    shards = sorted(glob.glob(os.path.join(os.path.dirname(path), SHARDS, "*.tsv")))
+    return shards or [path]
+
+
+FLAT_HEADER = (
+    "# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only\n"
+    "# SPDX-FileCopyrightText: 2026 Fernando Rodriguez\n"
+    f"# Generated from {SHARDS}/ by tools/lint/maintainers_lint.py --write-flat: do not edit.\n"
+)
+
+
+def flat_text(root):
+    """The flat table that tools reading one file expect: every shard row, shard by shard."""
+    rows = []
+    for name in table_files(os.path.join(root, TABLE)):
+        with open(name, encoding="utf-8") as f:
+            rows += [l for l in f if l.strip() and not l.startswith("#")]
+    return FLAT_HEADER + "".join(rows)
+
+
+def flat_errors(root):
+    path = os.path.join(root, TABLE)
+    if table_files(path) == [path]:
+        return []
+    try:
+        with open(path, encoding="utf-8") as f:
+            have = f.read()
+    except OSError:
+        have = None
+    if have == flat_text(root):
+        return []
+    return [f"{TABLE} is not the table generated from {SHARDS}/: run maintainers_lint.py --write-flat"]
+
+
 def read_table(path):
     """[(glob as written, subsystem, [(regex, specificity)])]."""
     rules = []
-    with open(path, encoding="utf-8") as f:
-        for ln, line in enumerate(f, 1):
-            line = line.rstrip("\n")
-            if not line or line.startswith("#"):
-                continue
-            parts = line.split("\t")
-            if len(parts) != 2 or not parts[0] or not parts[1]:
-                raise ValueError(f"{path}:{ln}: malformed line {line!r} (want GLOB<TAB>SUBSYSTEM)")
-            alts = [(to_regex(g), len(re.sub(r"[*?]", "", g))) for g in expand_braces(parts[0])]
-            rules.append((parts[0], parts[1], alts))
+    files = table_files(path)
+    sharded = files != [os.fspath(path)]
+    for name in files:
+        owner = os.path.basename(name)[:-4]
+        with open(name, encoding="utf-8") as f:
+            for ln, line in enumerate(f, 1):
+                line = line.rstrip("\n")
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split("\t")
+                if len(parts) != 2 or not parts[0] or not parts[1]:
+                    raise ValueError(f"{name}:{ln}: malformed line {line!r} (want GLOB<TAB>SUBSYSTEM)")
+                if sharded and parts[1] != owner:
+                    raise ValueError(f"{name}:{ln}: row of {parts[1]} in the shard of {owner}")
+                alts = [(to_regex(g), len(re.sub(r"[*?]", "", g))) for g in expand_braces(parts[0])]
+                rules.append((parts[0], parts[1], alts))
     return rules
 
 
@@ -112,7 +161,7 @@ def judge(files, rules):
 
 
 def stale_errors(unused):
-    return [f"{g}: matches no tracked file (strict: drop it from {TABLE})" for g in unused]
+    return [f"{g}: matches no tracked file (strict: drop it from {SHARDS}/)" for g in unused]
 
 
 def tracked(root):
@@ -171,7 +220,20 @@ def self_test():
     report("a glob matching nothing is reported, not failed", unused == ["gone/**"] and not o and not d)
 
     report("strict: a glob matching nothing is an error",
-           stale_errors(unused) == ["gone/**: matches no tracked file (strict: drop it from MAINTAINERS.tsv)"])
+           stale_errors(unused) == ["gone/**: matches no tracked file (strict: drop it from MAINTAINERS.d/)"])
+
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        os.mkdir(os.path.join(d, SHARDS))
+        with open(os.path.join(d, SHARDS, "a.tsv"), "w") as f:
+            f.write("# c\na/**\ta\n")
+        report("a missing flat copy is an error", len(flat_errors(d)) == 1)
+        with open(os.path.join(d, TABLE), "w") as f:
+            f.write(flat_text(d))
+        report("the generated flat copy passes", flat_errors(d) == [])
+        with open(os.path.join(d, SHARDS, "a.tsv"), "a") as f:
+            f.write("b/**\ta\n")
+        report("a flat copy behind its shards is an error", len(flat_errors(d)) == 1)
 
     for bad in ("a/**\n", "a/**\tx\textra\n", "\tx\n"):
         try:
@@ -187,12 +249,20 @@ def main(argv):
         n = self_test()
         print("self-test:", "FAIL" if n else "ok")
         return 1 if n else 0
+    if "--write-flat" in argv:
+        with open(os.path.join(ROOT, TABLE), "w", encoding="utf-8") as f:
+            f.write(flat_text(ROOT))
+        return 0
     try:
         rules = read_table(os.path.join(ROOT, TABLE))
         files = tracked(ROOT)
     except (ValueError, OSError, subprocess.CalledProcessError) as e:
         print(f"maintainers_lint: {e}")
         return 2
+    stale_flat = flat_errors(ROOT)
+    if stale_flat and "--owner" not in argv and "--list" not in argv:
+        print("\n".join(stale_flat))
+        return 1
     orphans, doubles, owner, unused = judge(files, rules)
     if "--owner" in argv:
         path = argv[argv.index("--owner") + 1]

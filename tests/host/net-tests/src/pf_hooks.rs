@@ -68,7 +68,10 @@ fn calls(hook: Hook) -> Vec<Call> {
 }
 
 /// Drops the filter on the way out. A filter left installed would judge the next module.
-struct Session(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+struct Session(
+    #[expect(dead_code, reason = "the guard holds the fixture lock through teardown")]
+    std::sync::MutexGuard<'static, ()>,
+);
 
 impl Drop for Session {
     fn drop(&mut self) {

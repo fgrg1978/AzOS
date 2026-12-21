@@ -1,78 +1,48 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The capabilities and descriptors of the child of a `SYS_FOREIGN_FORK`:
-//! the process copy a ring-3 runtime makes to host a foreign program's
-//! `fork` (Kconfig PERSONALITY_FOREIGN). A native program has no fork (its
-//! creation call is `SYS_SPAWN_EX`); the child's table is built here, in the
-//! `before_release` hook `handlers::sys_fork` gives `sys_fork_impl_hooked`.
+//! Capabilities and descriptors of a `SYS_FOREIGN_FORK` child (Kconfig
+//! PERSONALITY_FOREIGN). A native program does not fork; `SYS_SPAWN_EX`
+//! creates it. The child inherits the parent's descriptors as duplicates of
+//! the same open file description, and its capabilities are seeded from its
+//! own topology row, never from the parent's table. It runs the parent's
+//! image, so the row is the one `crate::seed_row` stored for the parent.
 //!
-//! The fork child inherits its parent's
-//! descriptors as duplicates sharing the open description (POSIX), and its
-//! capabilities are seeded from its OWN topology row, never copied from the
-//! parent's table. That is the model a Linux-personality child already has
-//! (`linux::fork_child_setup`). A fork child runs the parent's image, so its
-//! row is the parent's row, which `crate::seed_row` remembers per task.
+//! The runtime names a file or a pipe by its raw handle. That table is
+//! copied copy-on-write, so [`child_setup`] rebuilds it at the parent's handles:
 //!
-//! # Handles are the names, so the child answers to the parent's
+//! 1. A file (not a directory-tree authority) or a pipe end is duplicated at
+//!    the parent's handle (`ops.dup` with the owner moved, or another
+//!    reference to the same pipe end). Any other entry is a placeholder, so
+//!    row seeding cannot occupy a slot the parent uses.
+//! 2. A minted row capability that matches a placeholder (kind, permissions,
+//!    resource) keeps that handle, and the fresh copy is dropped, so a handle
+//!    the parent looked up still names the same capability. Anything the
+//!    parent no longer holds, and anything that is not a plain root (a badge,
+//!    an op mask, or a deadline), keeps the slot it was minted in. A
+//!    placeholder would shed those caveats, so the parent's handle is stale.
+//! 3. Leftover placeholders are removed and keep their generation, so a later
+//!    grant in that slot is newer. A parent handle for something the child
+//!    does not hold stays stale.
 //!
-//! The runtime names a file or a pipe by its raw handle and keeps those
-//! names in its own memory (its descriptor table), which the child gets a
-//! copy-on-write copy of. So [`child_setup`] builds the child's table
-//! slot for slot against the parent's:
+//! A mapped `Cap<Shm>` is inherited at the same handle and address, shared
+//! with the parent and not copy-on-write ([`inherit_shm`],
+//! `azos_mm::cow::fork_share_range`). A POSIX pipe is a byte ring in one of
+//! those regions. Sockets and other runtime objects (ports, rings, channels,
+//! an unmapped region) are not inherited. `endpoint_inherit_at_fork` runs
+//! afterwards, into free slots.
 //!
-//! 1. Every parent entry is walked in chunks. A file (not a directory-tree
-//!    authority) or a pipe end is duplicated: another descriptor on the same
-//!    open file description (`ops.dup`, owner moved to the child), or another
-//!    reference to the same pipe end, installed at the parent's exact handle.
-//!    Any other entry is installed as a placeholder at its handle, so the row
-//!    seeding below cannot land on a slot the parent uses.
-//! 2. The row is seeded. A minted capability that is exactly one the parent
-//!    holds (kind, permissions, resource) keeps that placeholder, which is
-//!    then the same capability, and the fresh copy goes: a handle the parent
-//!    looked up before the fork names the same capability in the child. One
-//!    the parent no longer holds keeps the slot it was minted in, and so does
-//!    any capability that is not a plain root (a badge, an op mask or other
-//!    caveats, a deadline): the placeholder is a bare copy and would shed
-//!    them, so the child gets the row's own mint and the parent's handle is
-//!    stale for it.
-//! 3. Every placeholder left is removed, keeping its generation: each parent
-//!    handle naming something the child does not hold is stale in the child,
-//!    and a later grant in that slot gets a newer generation.
+//! relibc `dup` and `dup2`, and the Linux personality's `dup3`, alias small
+//! fds onto one handle, with close-on-exec kept beside it. Both names reach
+//! one `OpenDesc`, so offsets are already shared, and a fork duplicates each
+//! distinct handle once. A kernel `dup` per alias would spend a slot and a
+//! descriptor without changing either personality.
 //!
-//! A `Cap<Shm>` the parent has mapped is inherited too (
-//! the POSIX pipe is a byte ring in one): at the same handle, with the
-//! mapping at the same address, **shared with the parent and not
-//! copy-on-write** ([`inherit_shm`], `azos_mm::cow::fork_share_range`).
-//! Sockets and every other runtime object the
-//! parent created (ports, rings, channels, a region it holds unmapped) are not
-//! inherited.
-//! The parent-owned endpoint bootstrap (`endpoint_inherit_at_fork`) runs
-//! after this, into free slots.
-//!
-//! # `dup` stays aliasing
-//!
-//! relibc's `dup`/`dup2` alias small fds onto one handle, and the Linux
-//! personality's `dup3` does the same in its kernel-side table (one handle
-//! per open description per process, per-fd close-on-exec kept beside it).
-//! Both reach one `OpenDesc`, so offsets are already shared as POSIX
-//! requires, and a fork duplicates each distinct handle once. A kernel `dup`
-//! per alias would spend a capability slot and a descriptor for no change in
-//! semantics, and would make the two personalities differ.
-//!
-//! # Lock order
-//!
-//! Never two at once: the parent's table lock (a chunk is copied out), then,
-//! with it released, the descriptor table (`KERNEL_FD_TABLE`, inside
-//! `ops.dup`/`set_owner`) or the region table (`memobj`), then the child's table lock.
-//! Runs in the parent's context before the child can run (the `before_release`
-//! hook above).
-//!
-//! Thread groups share one table among siblings; a sibling
-//! closing a descriptor between two chunks of step 1 makes that descriptor
-//! absent in the child, which is the answer a fork racing a close may give.
-//! A close, unmap, MOVE or revoke of a mapped `Cap<Shm>` that lands while the
-//! fork copies its mapping fails the fork instead (`Again`): the child never
-//! runs and its parent sees no child.
+//! Lock order, never two at once: the parent's table while a chunk is copied
+//! out, then `KERNEL_FD_TABLE` (inside `ops.dup` or `set_owner`) or the region
+//! table (`memobj`), then the child's table. This runs in the parent before
+//! the child can run. Siblings share one table, so a close between chunks can
+//! omit a descriptor. A close, unmap, move, or revoke of a mapped `Cap<Shm>`
+//! during the copy fails the fork with `Again`, and the child never runs.
 
 use azos_abi::cap::ty;
 use azos_abi::cap::{CapHandle, CapPerms, CapType};
@@ -84,19 +54,15 @@ use crate::seed_row::{record_row, row_of};
 
 /// Entries copied out of the parent's table per lock hold.
 const CHUNK: usize = 16;
-/// Parent entries remembered as candidates for a row capability to take
-/// over; past this many, a row capability simply keeps the slot it was
-/// minted in.
+/// Parent entries a row capability may take over. Past this many, it keeps the slot it was minted in.
 const CANDIDATES: usize = 64;
 const WORDS: usize = MAX_CAPS_PER_TASK.div_ceil(64);
 
-/// Build `child`'s capability table from `parent`'s descriptors and their
-/// shared row (see the module doc). An error if a descriptor could not be
-/// duplicated; the fork then fails with it and the child never runs.
+/// Build `child`'s table from `parent`'s descriptors and their shared row. If a
+/// duplicate fails, the fork fails with that error and the child never runs.
 pub(crate) fn child_setup(parent: u32, child: u32) -> Result<(), Status> {
     let row = row_of(parent);
-    // The child of a `shadow = true` row is a shadow task too: its table is
-    // weak before anything is copied in or minted (the fork fails closed).
+    // A `shadow = true` row makes the child weak before any copy or mint, so a failed fork stays closed.
     let shadow = row.is_some_and(|r| azos_topology::get().is_some_and(|t| t.tasks().get(r).is_some_and(|k| k.shadow)));
     if shadow && !azos_caps::cap_store::mark_weak(child) {
         return Err(Status::NoMemory);
@@ -107,7 +73,6 @@ pub(crate) fn child_setup(parent: u32, child: u32) -> Result<(), Status> {
     let mut ncand = 0usize;
 
     let t_ph = azos_sched::prof::t();
-    // 1. Descriptors at the parent's handles, placeholders for the rest.
     let mut from = 0usize;
     loop {
         let mut chunk = [(CapHandle::from_raw(0), CapPerms::NONE, 0u32); CHUNK];
@@ -116,8 +81,7 @@ pub(crate) fn child_setup(parent: u32, child: u32) -> Result<(), Status> {
         else {
             return Err(Status::NoMemory);
         };
-        // Descriptors one by one (each duplicate is made with no table lock
-        // held), then this chunk's placeholders under one hold of the child's.
+        // Each duplicate runs with no table lock. Placeholders for the chunk then take one hold of the child's table.
         let mut keep = [false; CHUNK];
         for (k, &(h, perms, res)) in chunk[..n].iter().enumerate() {
             let kind = CapType::from_raw(h.kind()).unwrap_or(CapType::NULL);
@@ -139,8 +103,8 @@ pub(crate) fn child_setup(parent: u32, child: u32) -> Result<(), Status> {
             }
             let s = h.slot() as usize;
             placeholder[s / 64] |= 1 << (s % 64);
-            // Only a plain root can stand for a row capability: the kept slot
-            // carries no badge, caveat or warrant of its own.
+            // Only a plain root can stand in for a row capability. The slot
+            // has no badge, caveat, or warrant of its own.
             if row_kinds & (1u64 << (h.kind() & 63)) != 0
                 && ncand < CANDIDATES
                 && azos_caps::cap_store::read_table(parent, |t| t.is_plain_root(h)) == Some(true)
@@ -157,7 +121,6 @@ pub(crate) fn child_setup(parent: u32, child: u32) -> Result<(), Status> {
 
     azos_sched::prof::add(8, t_ph);
     let t_ph = azos_sched::prof::t();
-    // 2. The row, each capability on the parent's handle for it if it has one.
     if let Some(row) = row {
         record_row(child, row);
         let filter = azos_sched::scheduler::current_syscall_filter();
@@ -166,7 +129,7 @@ pub(crate) fn child_setup(parent: u32, child: u32) -> Result<(), Status> {
 
     azos_sched::prof::add(9, t_ph);
     let t_ph = azos_sched::prof::t();
-    // 3. Whatever the child does not hold goes stale at the parent's handle.
+    // Clear a parent handle the child does not hold, so that handle stays stale in the child.
     #[cfg(not(feature = "native-fork-copy-canary"))]
     {
         let _ = azos_caps::cap_store::with_table(child, |t| {
@@ -184,16 +147,10 @@ pub(crate) fn child_setup(parent: u32, child: u32) -> Result<(), Status> {
     Ok(())
 }
 
-/// Is `(kind, res)` a descriptor a fork child inherits?
-///
-/// A `Cap<Shm>` is one when `parent` has it mapped (the
-/// POSIX pipe is a byte ring in a shared region, and a fork child must find
-/// the pipe it was forked with). The child gets the capability at the same
-/// handle and the mapping at the same address, **shared, not copy-on-write**
-/// ([`inherit_shm`]). A region the parent holds but has not mapped is not a
-/// descriptor and stays the row's to grant, like every other runtime object.
-/// A spawn (`SYS_SPAWN_EX`) inherits nothing of the kind: it shares what its
-/// move list names.
+/// Whether a fork child inherits `(kind, res)`. A mapped `Cap<Shm>` is shared
+/// at the same address, not copy-on-write, so a POSIX pipe in that region
+/// survives. An unmapped region stays with the row. A spawn inherits nothing
+/// here and shares only what its move list names.
 fn inherits(parent: u32, kind: CapType, res: u32) -> bool {
     if cfg!(feature = "native-fork-no-inherit-canary") {
         return false;
@@ -206,17 +163,12 @@ fn inherits(parent: u32, kind: CapType, res: u32) -> bool {
     }
 }
 
-/// Give `child` the parent's `Cap<Shm>` `h` (packed reference `r`) and its
-/// mapping: a reference of its own, the same capability at the same handle,
-/// the parent's page-table leaves for the mapping
-/// ([`azos_mm::cow::fork_share_range`]), the mapping booked in the region's
-/// record, with the parent's recorded access
-/// ([`azos_ipc::memobj::memobj_inherit_ref`]), and recorded in the child's
-/// address space, so its own later maps cannot land on it and its teardown
-/// leaves the frames alone. Everything done is undone if a step fails.
+/// Give `child` the parent's mapped `Cap<Shm>` `h` (reference `r`) at the same
+/// handle and address. Later maps cannot land on it, teardown leaves the
+/// frames alone, and a failed step undoes what it did.
 fn inherit_shm(parent: u32, child: u32, h: CapHandle, perms: CapPerms, r: u32, warrant: &Warrant) -> Result<(), Status> {
-    // A volatile object is not purged while the child's leaves are copied and
-    // booked (`memobj_pin_for_map`); a purged one is not inherited.
+    // A volatile object is not purged while the child's leaves are copied
+    // and booked. A purged object is not inherited.
     let pinned = azos_ipc::memobj::memobj_pin_for_map(r).map_err(|_| Status::Again)?;
     let inherited = inherit_shm_pinned(parent, child, h, perms, r, warrant);
     if pinned {
@@ -236,8 +188,8 @@ fn inherit_shm_pinned(parent: u32, child: u32, h: CapHandle, perms: CapPerms, r:
     if memobj::memobj_acquire_ref(child, r).is_err() {
         return Err(Status::Again);
     }
-    // A pipe's region: the child holds the ends the parent does, counted now,
-    // with the reference (the kernel keeps the counts, `azos_bytepipe`).
+    // For a pipe region, the child holds the parent's ends, counted now
+    // with the reference (`azos_bytepipe` keeps the counts).
     if memobj::memobj_pipe_inherit(parent, child, r).is_err() {
         let _ = memobj::memobj_release_ref(child, r);
         return Err(Status::NoMemory);
@@ -260,8 +212,9 @@ fn inherit_shm_pinned(parent: u32, child: u32, h: CapHandle, perms: CapPerms, r:
             });
         }
     };
-    // The record, then the capability; a failure takes them back in the other
-    // order: the booking, the record with its leaves, the reference.
+    // Book the record, then install the capability. A failure takes them
+    // back in the other order: the booking, the record with its leaves,
+    // then the reference.
     let recorded = azos_mm::pager::reserve_obj(child_space, va, end, r).is_ok();
     if !recorded || azos_caps::cap_store::with_table(child, |t| t.install_at(h, perms, r, warrant)) != Some(true) {
         let _ = memobj::memobj_unmap_begin_ref(child, r);
@@ -277,18 +230,16 @@ fn inherit_shm_pinned(parent: u32, child: u32, h: CapHandle, perms: CapPerms, r:
     Ok(())
 }
 
-/// Give `child` its own reference to what `parent`'s `h` names, at `h`.
+/// Give `child` its own reference to what `parent`'s `h` names, at the same handle.
 fn inherit_one(parent: u32, child: u32, h: CapHandle, perms: CapPerms, kind: CapType, res: u32) -> Result<(), Status> {
-    // The copy keeps the original's place in the warrant tree (a sibling, the
-    // deadline and quota included): a fork neither sheds a revoke nor a
-    // deadline. A handle revoked since the scan is not inherited.
+    // The copy stays a sibling in the warrant tree, so a fork drops neither a revoke nor a deadline or quota.
+    // A handle revoked since the scan is not inherited.
     let Some(warrant) = azos_caps::cap_store::read_table(parent, |t| t.warrant_of(h)).flatten() else {
         return Err(Status::Again);
     };
     let installed = match kind {
         ty::SHM => return inherit_shm(parent, child, h, perms, res, &warrant),
-        // The console is one object for the whole kernel: the child holds it at
-        // the handle the parent does, with the parent's place in the warrant tree.
+        // The console is one kernel object. The child holds it at the parent's handle and warrant place.
         ty::CONSOLE => azos_caps::cap_store::with_table(child, |t| t.install_at(h, perms, res, &warrant)) == Some(true),
         _ => {
             let Some(ops) = crate::file_ops::file_ops() else { return Err(Status::NoMemory) };
@@ -300,17 +251,15 @@ fn inherit_one(parent: u32, child: u32, h: CapHandle, perms: CapPerms, kind: Cap
                 let _ = ops.close(nfd as i32);
                 return Err(Status::NoMemory);
             }
-            // Owned by the child from here: its exit closes it if the
-            // install fails.
+            // The child owns it from here, so its exit closes it if the install fails.
             azos_caps::cap_store::with_table(child, |t| t.install_at(h, perms, nfd as u32, &warrant)) == Some(true)
         }
     };
     if installed { Ok(()) } else { Err(Status::NoMemory) }
 }
 
-/// The candidate holding exactly `(kind, perms, res)`, searched from
-/// `cursor` round: rows mint in a fixed order, so the parent's copies are
-/// usually met in the same order and each search is one step.
+/// The candidate that is exactly `(kind, perms, res)`, searched from `cursor`.
+/// Rows mint in a fixed order, so the next search is usually one step.
 fn find_candidate(
     cand: &[(CapHandle, CapPerms, u32)],
     cursor: &mut usize,
@@ -330,25 +279,18 @@ fn find_candidate(
     None
 }
 
-// ── The row's seed, minted once (per-row template) ──────────────────────────
+// Re-running every minter costs about a thousand instructions per capability.
+// A kind that names no live object (`!objref::is_packed_kind`: a pin, a board
+// channel, a sensor type, an interned path or image name, a singleton) is a
+// pure function of the row and the board. The first fork records what each
+// such capability minted, and later forks install those `(kind, perms,
+// resource)` entries. Live objects (endpoints and channels, index plus
+// generation) are minted again, as are entries the first filter withheld.
 //
-// Re-running every minter on every fork cost about 1.1k instructions per row
-// capability (measured: 27 caps, +30k per fork+exit+wait). A
-// minter of a kind that names no live object (`!objref::is_packed_kind`: a
-// pin, a channel number of the board, a sensor type, an interned path or
-// image name, a singleton) answers the same for the same row on every call:
-// its result is a pure function of the row and the board. So the first fork
-// of a row records what each declared capability minted into a template, and
-// later forks of that row install those exact `(kind, perms, resource)`
-// entries. Kinds that name a live object (endpoints, channels: index and
-// object generation) are minted again every time, as are entries the
-// template has no answer for (withheld under the first fork's filter).
-//
-// Authority stays the row's: the template holds only what the row's own
-// minters produced, never anything read from a parent's table. It is sealed
-// (a checksum over the row, the topology and every entry); an entry changed
-// after it was recorded fails the seal, and the template is then dropped and
-// rebuilt from the minters, never served (canaries
+// The template holds only what the row's own minters produced, never a
+// parent's table. Its seal covers the row, the topology, and every entry. A
+// changed entry fails the seal; the template is dropped and rebuilt from the
+// minters, never served (canaries
 // `foreign-fork-template-tamper-canary`, `foreign-fork-template-noseal-canary`).
 
 /// Row capabilities a template can hold; a longer row is minted every time.
@@ -370,7 +312,7 @@ const TENT_NONE: TEnt = TEnt { state: T_UNKNOWN, kind: 0, perms: 0, res: 0 };
 
 #[derive(Clone, Copy)]
 struct Template {
-    /// Row index + 1; 0 = free.
+    /// The row index plus one, or zero when the slot is free.
     row: u32,
     n: u32,
     seal: u64,
@@ -387,10 +329,8 @@ static TEMPLATES: azos_sync::spinlock::SpinLock<Templates> =
 /// Templates refused by their seal since boot (each was rebuilt).
 static TEMPLATE_SEAL_FAILS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// A seal over the row, the topology's address and every entry: a 64-bit
-/// multiply-xor mix per word (the byte-wise FNV-1a it replaced cost
-/// ~880 instructions per fork). Not a MAC: it catches an entry changed in
-/// memory after it was recorded, which is what the template guards against.
+/// Seal over the row, the topology's address, and every entry, mixed per word.
+/// Not a MAC: it catches an entry changed in memory after it was recorded.
 fn seal_of(row: u32, n: u32, ents: &[TEnt]) -> u64 {
     let topo = azos_topology::get().map_or(0usize, |t| t as *const _ as usize) as u64;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (row as u64) << 32 ^ n as u64;
@@ -405,8 +345,8 @@ fn seal_of(row: u32, n: u32, ents: &[TEnt]) -> u64 {
     h
 }
 
-/// The sealed template of `row`, copied out; `None` without one. A template
-/// whose seal fails is dropped (and the drop counted and said once).
+/// The sealed template of `row`, copied out, or `None` when there is none.
+/// A failed seal drops it, and that drop is counted and reported once.
 fn template_get(row: usize) -> Option<Template> {
     let key = row as u32 + 1;
     let mut g = TEMPLATES.lock();
@@ -452,11 +392,10 @@ fn template_put(row: usize, n: usize, ents: &[TEnt; TMAX]) {
     g.t[i] = t;
 }
 
-/// Seed `child` from row `row` under `filter` (the parent's, inherited):
-/// from the row's template where it has an answer, through the minters
-/// otherwise, recording a template on the first fork of the row. Each
-/// capability that is exactly one of the parent's placeholders keeps that
-/// slot (see the module doc).
+/// Seed `child` from row `row` under the parent's `filter`. Use the template
+/// where it has an answer, otherwise the minters, and record a template on
+/// the row's first fork. A capability that matches a parent placeholder keeps
+/// that slot.
 fn seed_child_row(
     child: u32,
     row: usize,
@@ -520,8 +459,7 @@ fn seed_child_row(
     }
 }
 
-/// Matches a row capability with the parent's placeholder holding exactly
-/// it (see [`find_candidate`]).
+/// Finds the parent placeholder that is exactly a minted row capability ([`find_candidate`]).
 struct Aligner<'a> {
     cand: &'a mut [(CapHandle, CapPerms, u32)],
     cursor: usize,
@@ -529,8 +467,7 @@ struct Aligner<'a> {
 }
 
 impl Aligner<'_> {
-    /// `true` if a parent placeholder holds exactly `(kind, perms, res)`: it
-    /// stays, as the row's capability, and is no longer a placeholder.
+    /// True when a parent placeholder is exactly `(kind, perms, res)`. It stays, and it is no longer a placeholder.
     fn take(&mut self, kind: CapType, perms: CapPerms, res: u32) -> bool {
         let Some(i) = find_candidate(self.cand, &mut self.cursor, kind, perms, res) else {
             return false;
@@ -542,9 +479,7 @@ impl Aligner<'_> {
     }
 }
 
-/// Mint one row capability into `child` through its minter; if the parent's
-/// placeholder already is that capability, the fresh mint goes. What it
-/// minted.
+/// Mint one row capability into `child`. If a parent placeholder is already that capability, drop the fresh mint.
 fn mint_one(
     child: u32,
     cap: &azos_topology::CapSpec<'_>,
@@ -557,7 +492,7 @@ fn mint_one(
     };
     azos_caps::cap_store::with_table(child, |t| {
         let (kind, perms, res) = t.peek_raw(m)?;
-        // A badged or caveated mint (an op mask) keeps its own slot: a
+        // A badged or caveated mint (an op mask) keeps its slot. A
         // placeholder would replace it with the bare capability.
         let plain = t.is_plain_root(m);
         if plain && al.take(kind, perms, res) {
@@ -568,7 +503,7 @@ fn mint_one(
     .flatten()
 }
 
-/// Bit `k` set iff row `row` declares a capability of kind `k`.
+/// Bit `k` is set when row `row` declares a capability of kind `k`.
 fn row_kind_mask(row: usize) -> u64 {
     let Some(topo) = azos_topology::get() else { return 0 };
     let Some(task) = topo.tasks().get(row) else { return 0 };

@@ -1,27 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The NXP PCF8563 real-time clock, over I2C at address 0x51 (boards).
-//!
-//! Registers 0x02..=0x08 hold seconds, minutes, hours, days, weekdays, months
-//! and years in BCD; the seconds register's bit 7 is `VL`, "clock integrity is
-//! not guaranteed" (the oscillator stopped or the supply dropped), which is
-//! [`Error::Lost`]. The chip counts two-digit years, so it holds 2000..=2099;
-//! the century bit (months, bit 7) is ignored on a read (clones differ on which
-//! level means 20xx) and written 0 on a set.
-//!
-//! The seven time registers are read in one transfer: the chip freezes its
-//! counters into the read buffer for the transfer, so the seconds and the
-//! minutes cannot belong to different seconds. A set writes them in one
-//! transfer too, and writing the seconds register with bit 7 clear clears
-//! `VL`. `STOP` and the test bits of control 1 are cleared on a set, in case a
-//! board's first power-up left the chip stopped.
+//! NXP PCF8563 over I2C. Registers 0x02..=0x08 are BCD seconds through years. Bit 7 of seconds is `VL` ([`Error::Lost`]): the oscillator stopped or the supply dropped. Years are 2000..=2099.
+//! The century bit (months, bit 7) is ignored on a read (clones differ on which level means 20xx) and written 0 on a set.
+//! One transfer freezes the counters, so the fields cannot straddle a second. Writing seconds with bit 7 clear clears `VL`.
+//! `STOP` and the test bits of control 1 are cleared on a set, in case a board's first power-up left the chip stopped.
 
 use crate::civil::{bcd_to_bin, bin_to_bcd, DateTime};
 use crate::{Error, Rtc};
 use azos_devif::i2c::{read_regs, write_bytes};
 use azos_devif::I2cCall;
 
-/// The chip's 7-bit address, for whoever binds the bus to the chip.
+/// 7-bit address the bus binding uses.
 pub const ADDR: u8 = 0x51;
 
 const CONTROL1: u8 = 0x00;

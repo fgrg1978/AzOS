@@ -136,7 +136,7 @@ fn the_port_set_finds_the_first_kernel_port_of_a_range() {
 }
 
 #[test]
-fn a_range_from_a_second_table_is_revoked_with_its_own_table_only() {
+fn table_revokes_only_its_ranges() {
     let g = PortGrant::new();
     assert_eq!(g.add(0x40, 0x43, T), Ok(true));
     if RANGES < 2 {

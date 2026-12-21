@@ -4,10 +4,8 @@
 
 use std::cell::RefCell;
 
-use crate::trap::frame::{
-    Cow, Demand, Disposition, EntryKind, FaultServices, Frame, IrqServices, KernelFault, SyscallFrame, SyscallServices,
-    TrapClass,
-};
+use azos_arch_api::{Frame, SyscallFrame, TrapClass};
+use azos_syscall_api::services::{Cow, Demand, Disposition, EntryKind, FaultServices, IrqServices, KernelFault, SyscallServices};
 use azos_abi::error::Status;
 use azos_abi::exit_note::code as es;
 
@@ -300,6 +298,13 @@ impl<F: Frame> FaultServices<F> for Fake {
     fn error(args: core::fmt::Arguments<'_>) {
         log(format!("error: {args}"));
     }
+    fn print(_frame: &F, what: &str) {
+        log(format!("print {} {what}", F::ISA));
+    }
+    fn print_kernel_fault(_frame: &F, f: &KernelFault) {
+        log(format!("print_kernel_fault {} {} at {:#x} cpu={} null={} resolved={:?}",
+            F::ISA, if f.write { "write" } else { "read/exec" }, f.va, f.cpu, f.null_guard, f.resolved));
+    }
     fn cpu() -> usize {
         3
     }
@@ -455,13 +460,6 @@ impl Frame for RvFrame {
             _ => es::FAULT_ILL,
         })
     }
-    fn print(&self, what: &str) {
-        log(format!("print riscv64 {what}"));
-    }
-    fn print_kernel_fault(&self, f: &KernelFault) {
-        log(format!("print_kernel_fault riscv64 {} at {:#x} cpu={} null={} resolved={:?}",
-            if f.write { "write" } else { "read/exec" }, f.va, f.cpu, f.null_guard, f.resolved));
-    }
 }
 
 impl SyscallFrame for RvFrame {
@@ -538,13 +536,6 @@ impl Frame for ArmFrame {
             0x3C => es::FAULT_TRAP,
             _ => es::FAULT_ILL,
         })
-    }
-    fn print(&self, what: &str) {
-        log(format!("print aarch64 {what}"));
-    }
-    fn print_kernel_fault(&self, f: &KernelFault) {
-        log(format!("print_kernel_fault aarch64 {} at {:#x} cpu={} null={} resolved={:?}",
-            if f.write { "write" } else { "read/exec" }, f.va, f.cpu, f.null_guard, f.resolved));
     }
 }
 
@@ -633,13 +624,6 @@ impl Frame for X86Frame {
             Self::GP | 12 | 11 => Some(es::FAULT_SEGV),
             _ => Some(es::FAULT_ILL),
         }
-    }
-    fn print(&self, what: &str) {
-        log(format!("print x86_64 {what}"));
-    }
-    fn print_kernel_fault(&self, f: &KernelFault) {
-        log(format!("print_kernel_fault x86_64 {} at {:#x} cpu={} null={} resolved={:?}",
-            if f.write { "write" } else { "read/exec" }, f.va, f.cpu, f.null_guard, f.resolved));
     }
 }
 

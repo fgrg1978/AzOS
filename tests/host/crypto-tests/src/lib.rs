@@ -1,19 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side crypto primitive tests using public NIST / RFC vectors.
+
+//! Host tests for `azos_crypto` and `azos_crng`.
 //!
-//! Sources:
-//! - SHA-256:  NIST FIPS 180-4 §6.2.1 example digests.
-//! - AES-128:  NIST FIPS 197 Appendix B (single-block) and OpenSSL
-//!             evp test vectors for AES-CTR.
-//! - X25519:   IETF RFC 7748 §5.2 test vectors.
-//! - Ed25519:  RFC 8032 §7.1 vectors against the real verifier
-//!             (ed25519-dalek); the signed formats around it (algorithm
-//!             ids, `RSIG`, `DSIG`) are in `sig_tests`.
-//! - Entropy pool: RFC 4231 for its HMAC; see `entropy_tests` for the DRBG.
+//! `Zeroable` is sealed: a type of a downstream crate cannot opt in to being wiped as all-zero bytes.
+//!
+//! ```compile_fail,E0277
+//! #[derive(Clone, Copy)]
+//! struct Own(u8);
+//! unsafe impl azos_crng::Zeroable for Own {}
+//! ```
 
 #[cfg(test)]
 mod entropy_tests;
+
+#[cfg(test)]
+mod crng_tests;
+
+#[cfg(test)]
+mod rng_bench;
+
+#[cfg(test)]
+mod rng_tests;
+
+#[cfg(test)]
+mod seeded_word_tests;
 
 #[cfg(test)]
 mod sig_tests;
@@ -30,10 +41,12 @@ mod hkdf_kat;
 mod link_key_tests;
 
 #[cfg(test)]
+mod board_seed;
+
+#[cfg(test)]
 mod sha256_tests {
     use azos_crypto::sha256::{sha256, Sha256};
 
-    /// Decode an ASCII hex string into a fixed-size byte array.
     fn hex_to_32(s: &str) -> [u8; 32] {
         assert_eq!(s.len(), 64, "expected 64 hex chars for 32 bytes");
         let mut out = [0u8; 32];
@@ -43,7 +56,6 @@ mod sha256_tests {
         out
     }
 
-    /// NIST FIPS 180-4 Appendix A.1 — short message test.
     #[test]
     fn nist_short_abc() {
         let want = hex_to_32(
@@ -52,7 +64,6 @@ mod sha256_tests {
         assert_eq!(sha256(b"abc"), want);
     }
 
-    /// SHA-256 of the empty string — well-known.
     #[test]
     fn empty_string() {
         let want = hex_to_32(
@@ -61,7 +72,7 @@ mod sha256_tests {
         assert_eq!(sha256(b""), want);
     }
 
-    /// NIST FIPS 180-4 Appendix A.1 — 56-byte (one-block boundary) message.
+    // At 56 bytes the padding and length require a second block.
     #[test]
     fn nist_two_block_message() {
         let msg = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
@@ -71,7 +82,6 @@ mod sha256_tests {
         assert_eq!(sha256(msg), want);
     }
 
-    /// Streaming API must agree with the one-shot helper.
     #[test]
     fn incremental_matches_one_shot() {
         let chunks: &[&[u8]] = &[b"the quick brown ", b"fox jumps over ", b"the lazy dog"];
@@ -89,12 +99,11 @@ mod sha256_tests {
         assert_eq!(incremental, one_shot);
     }
 
-    /// 1 MiB of zeros — exercises the multi-block path + length encoding.
     #[test]
     fn one_megabyte_of_zeros() {
         let buf = vec![0u8; 1024 * 1024];
         let d = sha256(&buf);
-        // OpenSSL: sha256 of 1 MiB of zeros.
+        // Reference digest from OpenSSL.
         let want = hex_to_32(
             "30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58",
         );
@@ -115,7 +124,6 @@ mod aes128_tests {
         out
     }
 
-    /// FIPS 197 Appendix B example — single-block ECB encrypt.
     #[test]
     fn fips197_appendix_b_single_block() {
         let key:   [u8; AES_KEY_SIZE]   = hex_to_n("000102030405060708090a0b0c0d0e0f");
@@ -126,7 +134,6 @@ mod aes128_tests {
         assert_eq!(block, want);
     }
 
-    /// AES-CTR round-trip: encrypt then decrypt must recover plaintext.
     #[test]
     fn ctr_round_trip_recovers_plaintext() {
         let key   = hex_to_n::<AES_KEY_SIZE>("2b7e151628aed2a6abf7158809cf4f3c");
@@ -135,14 +142,11 @@ mod aes128_tests {
                           which is exactly 64 bytes of test data here.";
         let mut buf = plaintext.to_vec();
         Aes128::new(&key).ctr_encrypt(&nonce, &mut buf).unwrap();
-        // Ciphertext must differ from plaintext (catches no-op impl).
         assert_ne!(buf.as_slice(), plaintext);
         Aes128::new(&key).ctr_decrypt(&nonce, &mut buf).unwrap();
         assert_eq!(buf.as_slice(), plaintext);
     }
 
-    /// CTR is just XOR with the keystream, so encrypting twice with
-    /// the same key+nonce returns the plaintext.
     #[test]
     fn ctr_self_inverse() {
         let key   = [0xAAu8; AES_KEY_SIZE];
@@ -155,7 +159,6 @@ mod aes128_tests {
         assert_eq!(buf, msg);
     }
 
-    /// Different nonces must produce different ciphertexts.
     #[test]
     fn ctr_nonce_changes_keystream() {
         let key   = [0xAAu8; AES_KEY_SIZE];
@@ -183,8 +186,6 @@ mod x25519_tests {
         out
     }
 
-    /// RFC 7748 §5.2 test vector 1 — scalar multiplication on an
-    /// arbitrary u-coordinate.
     #[test]
     fn rfc7748_test_vector_1() {
         let scalar = hex_to_32(
@@ -199,7 +200,6 @@ mod x25519_tests {
         assert_eq!(x25519(&scalar, &u_in), want);
     }
 
-    /// RFC 7748 §5.2 test vector 2.
     #[test]
     fn rfc7748_test_vector_2() {
         let scalar = hex_to_32(
@@ -214,8 +214,6 @@ mod x25519_tests {
         assert_eq!(x25519(&scalar, &u_in), want);
     }
 
-    /// RFC 7748 §6.1 — Alice's public key derived from her private.
-    /// (Tests `x25519_pubkey`, which is `x25519(priv, BASEPOINT)`.)
     #[test]
     fn rfc7748_alice_keygen() {
         let alice_priv = hex_to_32(
@@ -227,7 +225,6 @@ mod x25519_tests {
         assert_eq!(x25519_pubkey(&alice_priv), alice_pub_want);
     }
 
-    /// RFC 7748 §6.1 — Bob's keypair.
     #[test]
     fn rfc7748_bob_keygen() {
         let bob_priv = hex_to_32(
@@ -239,8 +236,6 @@ mod x25519_tests {
         assert_eq!(x25519_pubkey(&bob_priv), bob_pub_want);
     }
 
-    /// RFC 7748 §6.1 — Alice and Bob's shared secret matches both
-    /// derivation paths.  This is the actual DH agreement test.
     #[test]
     fn rfc7748_diffie_hellman_agreement() {
         let alice_priv = hex_to_32(
@@ -262,7 +257,6 @@ mod x25519_tests {
         assert_eq!(shared_a, shared_want);
     }
 
-    /// BASEPOINT const must equal `[9, 0, ..., 0]` per the curve def.
     #[test]
     fn basepoint_is_nine_then_zeros() {
         assert_eq!(BASEPOINT[0], 9);
@@ -272,11 +266,6 @@ mod x25519_tests {
 
 #[cfg(test)]
 mod ed25519_tests {
-    //! Real Ed25519 verify tests using RFC 8032 §7.1 vectors.
-    //! Task #213 replaced the HMAC-SHA256 stub with ed25519-dalek;
-    //! these tests prove the swap landed correctly and catch any
-    //! future regression (e.g. accidental revert to the stub).
-
     use azos_crypto::ed25519::{sig_verify, ED25519_PUBLIC_KEY_SIZE, ED25519_SIGNATURE_SIZE};
 
     fn hex_to<const N: usize>(s: &str) -> [u8; N] {
@@ -288,7 +277,6 @@ mod ed25519_tests {
         out
     }
 
-    // RFC 8032 §7.1 test vector 1 — empty message.
     const RFC8032_TV1_PUBKEY: &str =
         "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
     const RFC8032_TV1_SIG: &str =
@@ -297,7 +285,6 @@ mod ed25519_tests {
          5fb8821590a33bacc61e39701cf9b46b\
          d25bf5f0595bbe24655141438e7a100b";
 
-    // RFC 8032 §7.1 test vector 2 — one-byte message 0x72.
     const RFC8032_TV2_PUBKEY: &str =
         "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
     const RFC8032_TV2_SIG: &str =
@@ -328,13 +315,12 @@ mod ed25519_tests {
     fn tampered_signature_rejected() {
         let pk:      [u8; ED25519_PUBLIC_KEY_SIZE] = hex_to(RFC8032_TV1_PUBKEY);
         let mut sig: [u8; ED25519_SIGNATURE_SIZE]  = hex_to(RFC8032_TV1_SIG);
-        sig[0] ^= 1; // flip one bit
+        sig[0] ^= 1;
         assert!(!sig_verify(&pk, &sig, b""));
     }
 
     #[test]
     fn tampered_message_rejected() {
-        // Vector 2 with the message byte changed must fail.
         let pk:  [u8; ED25519_PUBLIC_KEY_SIZE] = hex_to(RFC8032_TV2_PUBKEY);
         let sig: [u8; ED25519_SIGNATURE_SIZE]  = hex_to(RFC8032_TV2_SIG);
         assert!(!sig_verify(&pk, &sig, &[RFC8032_TV2_MSG ^ 1]));
@@ -352,25 +338,16 @@ mod ed25519_tests {
     fn oversized_firmware_rejected() {
         let pk = [0u8; ED25519_PUBLIC_KEY_SIZE];
         let sig = [0u8; ED25519_SIGNATURE_SIZE];
-        // `sig_verify` now bounds a MESSAGE, not a whole firmware image
-        // (renamed `MAX_VERIFY_SIZE` -> `MAX_VERIFY_MESSAGE_SIZE`):
-        // the manifest scheme signs a fixed 54-byte `{alg, fw_version,
-        // payload_size, sha256}` tuple, never the image itself. Still
-        // exercises the same over-length rejection, at the new bound.
+        // Firmware signatures cover the manifest tuple, so verification can bound the message size.
         let too_big = vec![0u8; azos_crypto::ed25519::MAX_VERIFY_MESSAGE_SIZE + 1];
         assert!(!sig_verify(&pk, &sig, &too_big));
     }
 
     #[test]
     fn malformed_pubkey_rejected() {
-        // All-zeros is not a valid Ed25519 public key (point at
-        // infinity is not on the curve in compressed encoding).
-        // ed25519-dalek's from_bytes catches this.
         let pk_zero = [0u8; ED25519_PUBLIC_KEY_SIZE];
         let sig:    [u8; ED25519_SIGNATURE_SIZE]  = hex_to(RFC8032_TV1_SIG);
-        // Note: depending on dalek version, the all-zero pubkey may
-        // parse successfully but verify always fails — we just check
-        // that the empty-message vector does NOT verify under it.
+        // A verifier may parse the zero encoding and still reject this signature.
         assert!(!sig_verify(&pk_zero, &sig, b""));
     }
 }

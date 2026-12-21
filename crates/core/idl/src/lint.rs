@@ -33,7 +33,7 @@
 //! pub trait Files { fn status(&mut self) -> i32; }
 //! ```
 //!
-//! No address crosses a call as an integer. `addr: u64` is a valid scalar, so only the lint refuses it. A `base` and `len` pair is an extent. A device address narrower than 64 bits passes.
+//! An address does not cross a call as an integer. `addr: u64` type-checks, so the lint is what refuses it. `base` together with `len` is an extent. A device address narrower than 64 bits is allowed.
 //!
 //! ```compile_fail
 //! use azos_idl::azos_interface;
@@ -58,7 +58,7 @@
 //! }
 //! ```
 //!
-//! An irreversible op (`#[once_only]`) names its failure with `#[on_failure(..)]`. A deadline or a budget does not stand in for it.
+//! An irreversible op (`#[once_only]`) has to name its failure with `#[on_failure(..)]`. A deadline or a budget is not a substitute.
 //!
 //! ```compile_fail
 //! use azos_idl::azos_interface;
@@ -86,7 +86,7 @@
 //! assert_eq!(ActIdl::OPS[1].on_failure, None);
 //! ```
 //!
-//! An unknown policy, a zero bound and a repeated attribute are refused too:
+//! An unknown policy, a zero bound, or the same attribute twice is also refused:
 //!
 //! ```compile_fail
 //! use azos_idl::azos_interface;
@@ -100,7 +100,7 @@
 //! pub trait Bad { #[deadline_ns = 0] fn f(&mut self); }
 //! ```
 //!
-//! Seven `u64` arguments and the header are eight words, the ABI ceiling.
+//! Seven `u64` arguments plus the header fill eight words. That is the ABI ceiling.
 //!
 //! ```
 //! use azos_idl::azos_interface;
@@ -114,7 +114,7 @@
 //! pub trait Wide { fn f(&mut self, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64); }
 //! ```
 //!
-//! A narrower `words = 4` (the register-only fast path) bounds the same check:
+//! `words = 4` is the register-only fast path. It applies the same limit:
 //!
 //! ```compile_fail
 //! use azos_idl::azos_interface;
@@ -128,7 +128,7 @@
 //! pub trait Narrow { fn f(&mut self, a: u64, b: u64, c: u64) -> u64; }
 //! ```
 //!
-//! A reply is bounded too (status + return):
+//! A reply is bounded the same way: the status word plus the return value.
 //!
 //! ```compile_fail
 //! use azos_idl::azos_interface;
@@ -136,7 +136,7 @@
 //! pub trait Reply { fn f(&mut self) -> [u64; 4]; }
 //! ```
 //!
-//! Capability entries are bounded by the ABI (eight):
+//! The ABI allows eight capability entries:
 //!
 //! ```compile_fail
 //! use azos_idl::{azos_interface, Cap};
@@ -152,7 +152,7 @@
 //! pub trait Caps { fn f(&mut self, a: [Cap<K>; 8]); }
 //! ```
 //!
-//! A type that is not a plain scalar, array or capability is not an interface type:
+//! A type other than a plain scalar, an array, or a capability is not an interface type:
 //!
 //! ```compile_fail
 //! use azos_idl::azos_interface;

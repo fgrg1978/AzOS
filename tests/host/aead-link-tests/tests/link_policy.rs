@@ -43,7 +43,7 @@ fn a_terminal_event_ends_the_session_at_the_event() {
 
 #[test]
 fn a_session_still_round_trips_in_this_target() {
-    let mut s = xx();
+    let mut s = ik();
     let f = {
         let mut out = vec![0u8; sealed_len_max(5)];
         let n = s.robot.seal_message(b"hello", &mut out).unwrap();

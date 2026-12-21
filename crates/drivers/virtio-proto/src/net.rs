@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! virtio-net on the wire (virtio 1.2, section 5.1): the per-buffer header,
-//! the feature bits and the link status of the configuration space.
+//! virtio-net on the wire (virtio 1.2, section 5.1): the per-buffer header, feature bits and link status.
 
 /// Bytes of the header in front of each frame on a legacy (version 1) transport.
 pub const HDR_BYTES_LEGACY: usize = 10;

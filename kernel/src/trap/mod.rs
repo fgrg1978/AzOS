@@ -5,12 +5,7 @@
 pub(crate) mod crash;
 #[cfg(feature = "personality-foreign")]
 pub mod foreign;
-pub mod frame;
-pub mod fault;
-pub mod irq;
 pub mod kernel;
-pub mod syscall;
 
-pub use frame::{Frame, TrapClass};
 pub(crate) use kernel::ArchFrame;
 pub use kernel::{Kernel, RESCHED};

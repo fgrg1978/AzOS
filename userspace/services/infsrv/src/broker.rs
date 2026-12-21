@@ -54,7 +54,7 @@ impl Journal {
 }
 
 impl Journal {
-    /// A caller reads the receipts of its own badge and no others; no badge reads none.
+    /// Receipts for this badge only. With no badge, the view is empty.
     pub fn view(&self, badge: Option<u32>) -> View<'_> {
         View { journal: self, badge }
     }
@@ -127,8 +127,8 @@ impl Ledger {
         Ledger { acct: [Account { badge: 0, live: false, used_uj: 0, window_start_ns: 0 }; CONTEXTS] }
     }
 
-    /// `None`: the table is full of other badges. No eviction: a flood of fresh badges
-    /// would reset every other context's account.
+    /// `None` when every slot is some other badge. Slots are not evicted: a flood
+    /// of new badges would wipe the other accounts.
     fn slot_of(&mut self, badge: u32) -> Option<usize> {
         if let Some(i) = self.acct.iter().position(|a| a.live && a.badge == badge) {
             return Some(i);
@@ -143,7 +143,7 @@ impl Ledger {
             return None;
         }
         let a = &mut self.acct[slot];
-        // A window is counted from the first call after the last one ended.
+        // The window opens on the first call after the previous one ended.
         if a.window_start_ns == 0 || now_ns.saturating_sub(a.window_start_ns) >= lim.window_ns {
             a.window_start_ns = now_ns.max(1);
             a.used_uj = 0;
@@ -242,7 +242,7 @@ impl Broker {
     }
 
     fn record(&mut self, verdict: Decision, r: &Request, model_ref: u64, cand: &Variant, why: u32) -> u64 {
-        // The room is rounded down and the need up: figures err towards refusing.
+        // Free room rounds down, the need rounds up, so the figures lean toward a refusal.
         let free_kib = self.lim.work_bytes as u64 / 1024;
         let mut rec = ProvenanceRecord::new(
             Rule::AccelAdmission as u8,

@@ -42,6 +42,7 @@ section "Build: 4 kernel configs"
 sel_dir="$(python3 tools/lib/out_dir.py)/build"; mkdir -p "$sel_dir"
 for sel in "" vf2 k1 no-ml; do
     name=${sel:-"QEMU (default)"}
+    if [ "$sel" = no-ml ]; then sel=CONFIG_HWCLASS_EMBEDDED=y,CONFIG_USERSPACE_MLSRV=n; fi
     if args="$(python3 tools/build/kconfig_to_cargo.py --select "$sel" --out "$sel_dir/run-all-$name.config" .config)" \
        && KCONFIG_CONFIG="$sel_dir/run-all-$name.config" cargo build --release -p azos_kernel $args 2>&1 | grep -q "Finished"; then
         pass_section "Build $name"

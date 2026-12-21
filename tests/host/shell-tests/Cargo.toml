@@ -14,3 +14,5 @@ azos_devif = { path = "../../../crates/core/devif" }
 [features]
 # Canary: the rows `ota rollback` and `config set watchdog_ms` are checked only under the lockdown.
 console-authority-canary = []
+# Canary: a console command the table does not name proceeds.
+console-unlisted-proceeds-canary = []

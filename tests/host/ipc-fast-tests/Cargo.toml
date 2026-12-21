@@ -27,8 +27,20 @@ ipc-delegate-dead-canary = []
 # stale handle (`a_ceiling_is_the_ceiling_of_its_call_only` goes red).
 ipc-ceiling-stale-canary = []
 # `ep_queue.rs` deadline chain: a server holding two live warrants is not
-# ambiguous (`two_live_deadline_warrants_are_ambiguous` goes red).
+# ambiguous (`two_live_deadline_warrants_bind_the_server_to_the_earliest_ceiling` goes red).
 ipc-hold-count-canary = []
+# `ep_queue.rs` deadline chain: a rescan stores its stale result over a hold that landed
+# meanwhile (`held_survives_a_stale_rescan` and `rescan_keeps_a_raced_count` go red).
+ipc-held-store-canary = []
+# `ep_queue.rs` deadline chain: a hold recounts from the records
+# (`moved_hold_outlives_late_unhold` goes red).
+ipc-hold-recount-canary = []
+# `ep_queue.rs` deadline chain: a rescan that lowers the count does not absorb the pending
+# `unhold` (`rescan_before_unhold_keeps_hold` goes red).
+ipc-hold-owed-canary = []
+# `ep_queue.rs` deadline chain: a hold word write keeps the generation, so a rescan's
+# compare-exchange takes a reused record for the one it read (`reused_record_survives_a_rescan` goes red).
+ipc-hold-gen-canary = []
 # `ep_queue.rs` kernel flags of a message (`MSG_LATE`): the answer's flags are not
 # stored with it (`a_flag_on_the_answer_reaches_the_caller_and_not_the_next_request`
 # goes red).

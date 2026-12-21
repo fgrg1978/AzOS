@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! TIS over a memory-mapped window.
-//!
-//! Locality `n` lives at `n * 0x1000` in the window. The PC-client window is
-//! [`crate::acpi::TIS_DEFAULT_BASE`]. The window is an `azos_drvkit::Mmio`, so the kernel hands
-//! over its mapping (and the host tests a model); this crate has no `unsafe`. The TPM accepts
-//! byte and dword accesses; the TIS writes bytes only, the CRB's control registers take dwords
-//! ([`crate::crb`]).
+//! TIS over a memory-mapped window. Locality `n` is at `n * 0x1000`.
 
 use crate::tis::{TisRegs, REG_DATA_FIFO};
 use crate::BusError;
@@ -41,8 +35,7 @@ impl<A: Mmio> TisRegs for MmioTis<A> {
         }
         let a = Self::off(locality, reg);
         if buf.len() == 4 && reg % 4 == 0 && reg != REG_DATA_FIFO {
-            // One dword access: the status register's fields change between
-            // two byte reads.
+            // One dword access: the status register's fields change between two byte reads.
             buf.copy_from_slice(&self.mmio.read32(a).to_le_bytes());
         } else if reg == REG_DATA_FIFO {
             for b in buf.iter_mut() {

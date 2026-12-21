@@ -21,6 +21,8 @@ azos_robot = { workspace = true, optional = true }
 azos_cam_ring = { workspace = true, optional = true }
 azos_arch = { workspace = true }
 azos_arch_api = { workspace = true }
+# The services traits the trap policy (`src/trap`) is generic over.
+azos_syscall_api = { path = "../syscall-api" }
 azos_sync = { workspace = true }
 azos_drv_base     = { workspace = true }
 # The interrupt controller contract, this build's CHIP and the ring-3 line table.
@@ -61,7 +63,7 @@ azos_linux_abi = { workspace = true, optional = true }
 # (`src/linux_native.rs`).
 azos_linux_rt = { path = "../../../userspace/lib/linux_rt", optional = true }
 # SHA-256 of a module for `DOMAIN_MODULE_VERIFY` (`module-loader`) and the
-# node identity `LinkKey::node_key` derives (DICE-ID, `azos_crypto::dice`).
+# node identity `LinkKey::node_dh` derives (DICE-ID, `azos_crypto::dice`).
 azos_crypto = { workspace = true }
 # The signed `.az` verdict (Kconfig AZ_MODULES).
 azos_azmod = { workspace = true, optional = true }
@@ -80,6 +82,10 @@ socket-move-dead-receiver-canary = []
 socket-move-no-recheck-canary = []
 # Gate canary (syscall-tests `socket_move`): a receiver at its socket quota takes the handle without the socket.
 socket-move-quota-lands-canary = []
+# Gate canary (syscall-tests `ioring_rt_blocks`): a real-time ring owner's block entry is not refused at the block gate.
+ioring-block-rt-allowed-canary = []
+# Gate canary (syscall-tests `ioring_rt_sqpoll`): a real-time owner gets an SQ poller, created at the owner's effective priority.
+sqpoll-rt-owner-banded-canary = []
 # Gate canaries: `SYS_INVOKE`'s descriptor form serves a descriptor with
 # flags, a badge, a deadline or a clock; an IPC send's badge passes.
 invoke-desc-unused-canary = []
@@ -149,6 +155,10 @@ link-exempt-canary = []
 # Gate canary (syscall-tests `unit6_contain`): an accept the egress gate refused
 # answers `EAGAIN` again.
 accept-refusal-canary = []
+# Gate canary (syscall-tests `socket_caps`, `ioring_rt_socket`, `nicq_tests`): a real-time task's socket ops are refused with `RtProxy`.
+rt-socket-open-canary = []
+# Gate canary (syscall-tests `socket_caps`): a task with a guarantee that waits on a socket leaves no record.
+rt-socket-wait-unrecorded-canary = []
 # Gate canary (syscall-tests `cap_denial_record`): the per-window summary of held-back
 # denial records is a flight record only, not a decision record.
 cap-window-summary-unrecorded-canary = []
@@ -171,6 +181,12 @@ quota-motor-all-per-effect-canary = []
 # Gate canary (syscall-tests `keys_guards`): the grant to start a command as an SSH
 # user is armed with no key session open for that user.
 login-session-canary = []
+# Gate canary (syscall-tests `keys_guards`): the kernel admits a key login on the server's
+# word, with no verified signature behind it.
+login-proof-skip-canary = []
+# Gate canary (syscall-tests `keys_guards`): a login proof may name any session id, not only
+# the exchange hash the kernel signed with its cookie.
+kex-witness-skip-canary = []
 # Gate canary (syscall-tests `fs_tree_caps`): a stat, listing or statfs through a directory
 # capability does not tell the filesystem the directory's root.
 beneath-root-canary = []
@@ -212,12 +228,17 @@ energy = ["azos_sched/energy"]
 # ktest builds: the IPC fast path's per-slot hit counters, which only the
 # ktests read (`fastpath::hits_of`).
 ktest = []
+# Kernel feature `chaos`: `trap::irq` counts the timer ticks the ktest `chaos_timer_wake_late_is_not_a_storm` reads (with `ktest`).
+chaos = []
+# Gate canaries of `src/trap` (trap-tests): a memory-limit demand fault killed as SIGSEGV with no record; a refused call of a non-native task answers the native word.
+mm-quota-as-segv-canary = []
+personality-refusal-native-word-canary = []
 # Kernel feature `personality-linux` (Kconfig PERSONALITY_LINUX): `src/linux.rs`, the Linux personality's
 # translation, and the spawn paths that start a Linux task.
-personality-linux = ["dep:azos_linux_abi", "dep:azos_linux_rt", "azos_sched/personality-linux"]
+personality-linux = ["dep:azos_linux_abi", "dep:azos_linux_rt", "azos_sched/personality-linux", "azos_syscall_api/personality-linux"]
 # Kconfig PERSONALITY_FOREIGN: `src/foreign.rs`, the foreign-ABI family, and the
 # reflect of a foreign-mode trap.
-personality-foreign = ["azos_sched/personality-foreign"]
+personality-foreign = ["azos_sched/personality-foreign", "azos_syscall_api/personality-foreign"]
 # Kconfig PKG_SEC_FLOOR_ENFORCE: the exec check refuses a program of a package
 # installed below its security floor (`exec_grant::floor_check`). Off, the check
 # is not compiled.
@@ -274,6 +295,8 @@ memobj-restore-op-read-only-canary = []
 memobj-restore-op-unpinned-canary = []
 swap-class-change-no-restore-canary = []
 swap-class-change-order-canary = []
+# `SYS_SCHEDCTL` returns 0 for RT and DL without moving the caller (ktests `schedctl_moves_a_fair_caller_into_*`).
+schedctl-no-move-canary = []
 # tls-hygiene canary, never in a real build: `SYS_THREAD_CREATE` with tls = 0
 # keeps the creator's thread pointer (the old riscv64 rule). abitest's
 # `threads: tls = 0 starts with 0` line goes red on riscv64.
@@ -317,6 +340,13 @@ module-fixed-record-canary = []
 # Host canaries (syscall-tests phys_ranges.rs): `munmap` and `mprotect` take a
 # physical range, and a map the space cannot record makes its leaves anyway.
 phys-grant-ends-by-owner-canary = []
+file-lease-unmap-leaks-canary = []
+file-lease-recheck-skipped-canary = []
+file-lease-full-steals-canary = []
+file-lease-scrub-ignores-privates-canary = []
+file-lease-swept-dead-skips-canary = []
+file-lease-owner-exit-frees-canary = []
+file-lease-child-lease-skipped-canary = []
 phys-leaves-unrecorded-canary = []
 phys-unmap-any-canary = []
 vdso-page-kept-canary = []
@@ -355,10 +385,16 @@ ipc-late-canary = []
 # Hosted/kernel calls go through the refusing chain rule (a stop under an expired
 # ceiling is refused): `a_hosted_or_kernel_call_is_never_refused_by_the_chain` goes red.
 ipc-hosted-chain-canary = []
-# Gate canary, never in a real build: the `linkkey` ops hand out the board key
-# itself instead of the link's derived statics (`link_key.rs`). The host test
-# `a_holder_of_read_gets_the_links_statics_and_not_the_board_key` must go red.
+# Gate canary, never in a real build: `link_dh` hands out the link's static
+# private key instead of the DH result (`link_key.rs`). The host test `read_gets_no_raw_static` must go red.
 link-key-raw-canary = []
+# Gate canary, never in a real build: `node_dh` hands out the node key instead of
+# the DH (`link_key.rs`). `node_dh_never_returns_key` must go red.
+linkkey-export-canary = []
+# Gate canary, never in a real build: a spawned child's image measurement is not recorded, so its `node_dh` is `NOT_READY`.
+spawn-measure-skip-canary = []
+# Gate canary, never in a real build: `node_dh` keys by the caller's image digest again, so a new version of a service gets another node key.
+node-key-by-image-canary = []
 # Gate canary, never in a real build: a port a thread
 # creates is booked to the thread instead of its process, so the thread's
 # exit frees it under its siblings.
@@ -440,6 +476,9 @@ nicq-no-stamp-flush-canary = []
 # The kick closes its batch only while the queue is still taken (the batch stays
 # open on the stack's NIC when the taker's receive ring fails mid-kick).
 nicq-gated-close-canary = []
+# An unconfirmed `SYS_CAP_REVOKE` answers `Busy` and drops the replacement handle (host canary, syscall-tests
+# `pending_revoke_sets_the_bit`).
+revoke-pending-drops-handle-canary = []
 ipc-trace = []
 # Periodic census of fast-IPC slot state. Independent of ipc-trace ON
 # PURPOSE: the per-exchange trace perturbs timing enough to hide the very

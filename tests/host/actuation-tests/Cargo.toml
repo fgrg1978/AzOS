@@ -213,6 +213,10 @@ azos_records = { path = "../../../crates/core/records" }
 azos_rings = { path = "../../../crates/core/rings", features = ["stamp"] }
 azos_decision = { path = "../../../crates/core/decision", features = ["on", "durable"] }
 
+[dev-dependencies]
+# The reason guard inspects attributes written in lib.rs before macro expansion.
+syn = { version = "2", features = ["full", "visit"] }
+
 # Reproduce the kernel's release profile (see behavior-tests).
 [profile.release]
 overflow-checks = true

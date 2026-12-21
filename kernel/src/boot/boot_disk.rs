@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The boot disk as the FAT32 volume `/fat` reads and writes it: the block
-//! layer (`azos_drv_block::blkdev`) and the partition table it published,
-//! handed to the filesystem, which names only the class crate.
+//! Boot disk for `/fat`. The filesystem names only the class crate, so this hands it the block layer and the partition table.
 
 use azos_drv_api::block::{DiscardError, FlushError};
 use azos_drv_block::{blkdev, partition};
@@ -43,8 +41,7 @@ impl VolDev for BootDisk {
 
 static BOOT_DISK: &dyn VolDev = &BootDisk;
 
-/// `/fat`'s device from now on: first thing at boot, before any path can
-/// reach the volume (the block layer answers "no disk" until it binds one).
+/// Install `/fat`'s device before any path can reach the volume. The block layer answers "no disk" until one binds.
 pub(crate) fn install_boot_disk() {
     azos_fs::fat32::install_boot_disk(&BOOT_DISK);
 }

@@ -58,7 +58,7 @@
 #![deny(missing_docs)]
 
 /// The contract's API level: bumped with a removed or changed public item (tools/lint/api_surface.py).
-pub const API_LEVEL: u16 = 7;
+pub const API_LEVEL: u16 = 16;
 
 pub mod apply;
 pub mod boot_admission;
@@ -66,6 +66,7 @@ pub mod builder;
 pub mod deadline;
 pub mod device_record;
 pub mod emit;
+pub mod loader_admit;
 pub mod memory;
 pub mod neverallow;
 pub mod parser;
@@ -205,7 +206,7 @@ pub enum AdmissionError {
     /// as `RowKind` says), or there are more than the kind's Kconfig limit.
     DuplicateRow(RowKind),
     /// A row holds a grant a `neverallow` rule forbids
-    /// (`neverallow::check`, Kconfig `TOPOLOGY_NEVERALLOW`).
+    /// (`neverallow::check`).
     Neverallow(neverallow::NeverallowRefusal),
     /// The rows name more distinct `msi.<k>` slots than the kernel keeps
     /// vectors for (Kconfig `IRQ_MSI_SLOTS`): a vector a slot's holder gave

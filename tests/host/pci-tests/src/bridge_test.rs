@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Bridges: bus numbering for the ones firmware left dark (inside
-//! `enumerate_tree`) and the forwarding windows `place_behind_bridges`
-//! programs, against `tree_test::Tree`, a multi-bus fake in which a bus is
-//! readable only while a bridge's registers lead to it.
+//! A bus in the fake is readable only while a bridge's registers lead to it.
 
 use crate::tree_test::Tree;
 use azos_pci::*;
@@ -21,10 +18,6 @@ fn buses(t: &Tree, bus: u8, dev: u8) -> (u8, u8, u8) {
     (r as u8, (r >> 8) as u8, (r >> 16) as u8)
 }
 
-// ---------------------------------------------------------------------
-// Numbering
-// ---------------------------------------------------------------------
-
 #[test]
 fn a_bridge_the_firmware_left_dark_gets_a_bus_and_its_devices_are_found() {
     let mut t = Tree::new();
@@ -40,10 +33,8 @@ fn a_bridge_the_firmware_left_dark_gets_a_bus_and_its_devices_are_found() {
 
 #[test]
 fn numbering_is_depth_first_so_a_bridges_range_holds_exactly_the_buses_behind_it() {
-    // A (00:01.0) has a bridge C behind it; B (00:02.0) is a sibling. Depth
-    // first: A=1, C=2, B=3. Breadth first would give B=2, C=3 and the
-    // endpoints below (placed where the DFS numbering puts them) would not
-    // be found.
+    // A is 00:01.0 with bridge C behind it. B is 00:02.0, a sibling.
+    // Depth first is A=1, C=2, B=3. Breadth first would number B before C and miss the endpoints placed for DFS.
     let mut t = Tree::new();
     t.bridge(0, 1, 0);
     t.bridge(0, 2, 0);
@@ -71,9 +62,7 @@ fn numbering_starts_above_every_bus_the_firmware_used() {
     assert!(ids(&f, n).contains(&(4, 0, 0)));
 }
 
-/// Bus numbers are 8 bits. When the firmware already used bus 255 there is no
-/// bus left to hand out: the dark bridge is left as found, not given a number
-/// that wrapped to one the walk numbered before (bus 0 or 1).
+/// Bus numbers are 8 bits. With 255 already used, the dark bridge stays as found, not wrapped to 0 or 1.
 #[test]
 fn no_bus_number_is_handed_out_past_255() {
     let mut t = Tree::new();
@@ -139,10 +128,6 @@ fn only_a_bridges_two_bars_are_sized_and_nothing_else_of_its_header_is_written()
     assert_eq!(buses(&t, 0, 2), (0, 1, 1), "bus numbers survive the sizing");
 }
 
-// ---------------------------------------------------------------------
-// Windows
-// ---------------------------------------------------------------------
-
 fn window() -> BarWindow {
     BarWindow::new(0x4000_0000, GIB).with_pref64(0x4_0000_0000, 4 * GIB)
 }
@@ -168,16 +153,13 @@ fn a_64bit_prefetchable_bar_behind_a_bridge_gets_a_window_that_covers_it() {
     assert_eq!((b.bdf, b.secondary, b.subordinate), (Bdf::new(0, 2, 0), 1, 1));
     assert_eq!(b.mem, Some((0x4000_0000, MIB)));
     assert_eq!(b.pref, Some((0x4_0000_0000, MIB)));
-    // Non-prefetchable window 0x4000_0000..=0x400f_ffff: address bits 31:20
-    // of the base (0x400) and of the limit (0x400) in bits 15:4 of each half.
+    // Non-prefetchable window 0x4000_0000..=0x400f_ffff: address bits 31:20 of base and limit (0x400) sit in bits 15:4 of each half.
     assert_eq!(t.reg(0, 2, 0x20), 0x4000_4000);
-    // Prefetchable: low halves keep the 64-bit-capable nibbles, the high
-    // dwords carry address bits 63:32.
+    // Prefetchable: low halves keep the 64-bit-capable nibbles. The high dwords carry address bits 63:32.
     assert_eq!(t.reg(0, 2, 0x24), 0x0001_0001);
     assert_eq!((t.reg(0, 2, 0x28), t.reg(0, 2, 0x2c)), (4, 4));
     assert_eq!(t.reg(0, 2, OFF_COMMAND) & 0x6, 0x6, "memory decode and bus master on the bridge");
 
-    // The driver that asks later gets the address inside the window.
     let ep = func(&f, 1, 0);
     let (bar0, bar2) = (ep.bars[0].unwrap(), ep.bars[1].unwrap());
     assert_eq!((bar0.index, bar0.kind, bar0.prefetchable), (0, BarKind::Mem64, true));
@@ -252,7 +234,7 @@ fn nested_bridges_sum_into_their_parents_window() {
     assert_eq!(plan.unplaced, 0);
     let by_bdf = |bus, dev| plan.iter().find(|b| b.bdf == Bdf::new(bus, dev, 0)).copied().unwrap();
     let (a, b) = (by_bdf(0, 1), by_bdf(1, 1));
-    // B: 2 MiB. A: 2 MiB (B) + 4 KiB -> rounded up to 4 MiB.
+    // B is 2 MiB. A is that plus 4 KiB, rounded up to 4 MiB.
     assert_eq!(b.mem.unwrap().1, 2 * MIB);
     assert_eq!(a.mem.unwrap().1, 4 * MIB);
     let (a_base, a_size) = a.mem.unwrap();
@@ -332,9 +314,7 @@ fn the_plan_reads_like_one_console_line() {
 
 #[test]
 fn a_bridge_that_decodes_only_32_bits_never_gets_a_pref64_reservation() {
-    // The pref64 pool lies above 4 GiB; a bridge whose prefetchable base
-    // nibble is 0 cannot forward there, so its 64-bit prefetchable BAR takes
-    // the memory window instead.
+    // The pref64 pool lies above 4 GiB. A prefetchable base nibble of 0 cannot forward there, so the BAR takes the memory window.
     let mut t = Tree::new();
     t.bridge(0, 2, 1);
     t.pref_32bit_only(0, 2);
@@ -373,9 +353,7 @@ fn a_bridge_below_a_32bit_only_bridge_gets_no_pref64_window_either() {
 
 #[test]
 fn a_window_the_bridge_cannot_hold_drops_the_bars_reserved_behind_it() {
-    // The memory pool sits above 4 GiB: the non-prefetchable window cannot be
-    // programmed, so the BAR behind it must not keep the address reserved
-    // inside it.
+    // The memory pool sits above 4 GiB, so the non-prefetchable window cannot be programmed and the BAR must not stay reserved.
     let mut t = Tree::new();
     t.bridge(0, 2, 1);
     t.endpoint(1, 0, 0, 0x8086, 0x5845, 0x010802, false);
@@ -419,8 +397,7 @@ fn device_sizes_that_overflow_leave_the_bridge_unplaced_not_wrapped() {
 
 #[test]
 fn bridge_windows_and_bars_behind_a_translating_host_bridge_are_bus_addresses() {
-    // The host bridge shows bus 0x4000_0000.. at CPU 0x6000_0000.. and the
-    // 64-bit bus window 0x40_0000_0000.. at CPU 0x20_0000_0000..
+    // The host bridge shows bus 0x4000_0000.. at CPU 0x6000_0000.. and bus 0x40_0000_0000.. at CPU 0x20_0000_0000..
     let mut t = Tree::new();
     t.bridge(0, 2, 0);
     t.endpoint(1, 0, 0, 0x1af4, 0x1041, 0x020000, false);
@@ -442,7 +419,7 @@ fn bridge_windows_and_bars_behind_a_translating_host_bridge_are_bus_addresses() 
     assert_eq!(t.reg(0, 2, 0x20), 0x4000_4000);
     assert_eq!((t.reg(0, 2, 0x28), t.reg(0, 2, 0x2c)), (0x40, 0x40));
 
-    // The driver's BARs are inside them, and the CPU reaches them translated.
+    // The BARs sit inside those bus windows, and the CPU reaches them translated.
     let ep = func(&f, 1, 0);
     let (bar0, bar2) = (ep.bars[0].unwrap(), ep.bars[1].unwrap());
     let a0 = w.alloc_bar(ep.bdf, &bar0).unwrap();

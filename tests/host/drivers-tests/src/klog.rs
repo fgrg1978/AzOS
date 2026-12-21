@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The structured kernel log's payload and text line (`klog/wire.rs`), in the
-//! record substrate's kernel-log ring (the ring protocol itself is
-//! `tests/host/rings-tests`).
-//!
-//! Each test names the change that turns it red (a canary), in the three
-//! buckets the project uses: it discriminates, it does not, or it did not
-//! compile. The ones that do not discriminate say so.
+//! Kernel-log payload and text line on the record ring.
+//! Each test names the change that turns it red (a canary).
 
 use super::klog_wire::*;
 use azos_rings::region::record::{self as rec, Envelope, Head, Read, RingSpec, SOURCE_KLOG};
@@ -15,7 +10,6 @@ use azos_rings::region::record::{self as rec, Envelope, Head, Read, RingSpec, SO
 #[derive(Clone, Copy)]
 struct Line([u8; 64]);
 
-/// A record region holding one kernel-log ring of `entries` slots.
 struct Region {
     _mem: Vec<Line>,
     r: rec::Region,
@@ -33,7 +27,7 @@ impl Region {
         };
         Region { _mem: mem, r }
     }
-    /// What `klog::record` does: the payload through `encode`.
+    /// Same path as `klog::record`: the payload through `encode`.
     fn push(&self, ts: u64, level: u8, module: &str, msg: &[u8]) -> u64 {
         let (len, flags) = encoded(msg, 0);
         let h = Head { ts, clock: rec::CLOCK_TIMEBASE, kind: level as u16, len, cpu: 1, flags };
@@ -42,7 +36,7 @@ impl Region {
             encode(module, msg, 0, |off, b| p.bytes(off, b));
         })
     }
-    /// What `logd` does: the ring's read, then `Record::decode`.
+    /// `logd`'s read: the ring, then `Record::decode`.
     fn read(&self, cursor: &mut u64) -> Option<Record> {
         let (mut env, mut payload) = (Envelope::default(), [0u8; PAYLOAD_BYTES]);
         (self.r.ring(0).unwrap().read(cursor, &mut env, &mut payload) == Read::Record)
@@ -61,8 +55,7 @@ fn a_record_reads_back_whole() {
     assert_eq!(rec.msg(), b"[TRACE] tracer on");
     assert_eq!(c, 1);
     assert!(r.read(&mut c).is_none());
-    // Canary: store the module at `P_MSG` in `encode` and the module and the
-    // message both come back wrong (discriminates).
+    // Canary: store the module at `P_MSG` in `encode` and the module and the message both come back wrong.
 }
 
 #[test]
@@ -75,14 +68,11 @@ fn module_and_message_are_cut_to_their_fields() {
     assert_eq!(rec.module().len(), MODULE_BYTES);
     assert_eq!(rec.msg().len(), MSG_BYTES);
     assert_ne!(rec.flags & FLAG_TRUNC, 0, "a cut message says so");
-    // Canary: drop the `min(MSG_BYTES)` cut in `encode` and the message runs
-    // past the payload (the slot's store clamps it, but `len` lies: red).
+    // Canary: drop the `min(MSG_BYTES)` cut in `encode` and the message runs past the payload (the slot's store clamps it, but `len` lies: red).
 }
 
 #[test]
 fn decode_takes_no_length_on_trust() {
-    // A payload whose lengths name more than it holds (a region another
-    // writer scribbled): the fields are cut, nothing is read past them.
     let mut payload = [b'z'; PAYLOAD_BYTES];
     payload[P_MODULE_LEN] = 200;
     let rec = Record::decode(3, 4, LEVEL_ERR, 0, 0, u16::MAX, &payload);
@@ -90,8 +80,16 @@ fn decode_takes_no_length_on_trust() {
     assert_eq!(rec.msg().len(), MSG_BYTES);
     let short = Record::decode(3, 4, LEVEL_ERR, 0, 0, u16::MAX, &payload[..40]);
     assert_eq!(short.msg().len(), 40 - P_MSG, "a short payload is cut, not overrun");
-    // Canary: drop the `payload.len()` bound and the second decode panics on
-    // the slice (red).
+    // Canary: drop the `payload.len()` bound and the second decode panics on the slice (red).
+}
+
+#[test]
+fn decode_stops_at_envelope_len() {
+    for (len, payload) in [(0, &[2, b'x', b'y'][..]), (3, &[][..])] {
+        let r = Record::decode(0, 0, LEVEL_INFO, 0, 0, len, payload);
+        assert!(r.module().is_empty() && r.msg().is_empty());
+    }
+    // Canary: drop the `len` cut of the payload in `decode` and the first row reads the module and the message.
 }
 
 #[test]

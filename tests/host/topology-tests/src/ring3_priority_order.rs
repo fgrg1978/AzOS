@@ -3,7 +3,7 @@
 //! No row relies on the clamp. Every server strictly outranks every client, and `SH.ELF` sits below the servers it depends on.
 //! Canaries. `INPUTD.ELF` at `TOOL_PRIORITY` turns `the_session_s_servers_outrank_it` and `every_server_outranks_its_clients` red. `GPIODRV.ELF` at `0` turns `no_row_relies_on_the_clamp` red. `SH.ELF` at 25 turns those two red. `INADRV.ELF` via `push_task` turns `the_ina219_driver_holds_an_admitted_reservation` red.
 
-use azos_topology::builder::{default_minimal, SH_PRIORITY, TASK_SH_IMAGE};
+use azos_topology::builder::{default_minimal, proxy_server_deadline_us, SH_PRIORITY, TASK_SH_IMAGE};
 use azos_topology::deadline::LevelOrder;
 use azos_topology::{ring3_priority, MaybeStr, RowSched, ServiceEdge, Topology};
 
@@ -84,6 +84,9 @@ fn mlsrv_outranks_the_autorun_row() {
 #[test]
 fn the_session_s_servers_outrank_it() {
     let t = default_minimal();
+    if crate::optional_row(&t, TASK_SH_IMAGE, azos_limits::USERSPACE_SH).is_none() {
+        return;
+    }
     let sh = prio(&t, TASK_SH_IMAGE);
     assert_eq!(sh, SH_PRIORITY);
     // What the shell calls (its `term` import) and what delivers its input.
@@ -154,6 +157,12 @@ fn the_ceiling_rule_reads_grants_imports_and_receives() {
 fn the_ina219_driver_holds_an_admitted_reservation() {
     use azos_topology::builder::{INADRV_PRIORITY, INADRV_ROW, INADRV_RT, TASK_INADRV_IMAGE};
     use azos_topology::BandEntry;
+    // The period is the chip's sample period; the deadline is shorter than the kernel's power-read wait.
+    let wait_ms = azos_limits::PROXY_REPLY_TIMEOUT_MS;
+    assert_eq!(INADRV_RT.period_us as u64, 1_000_000 / azos_ina219::INA219_POLL_HZ as u64);
+    assert_eq!(INADRV_RT.deadline_us, proxy_server_deadline_us(INADRV_RT.period_us, wait_ms));
+    assert!((INADRV_RT.deadline_us as u64) * 1_000 < wait_ms * 1_000_000);
+    assert!(INADRV_RT.runtime_us <= INADRV_RT.deadline_us);
     if !INADRV_ROW {
         return; // placed in the kernel (DRVPLACE): no ring-3 row
     }
@@ -173,10 +182,14 @@ fn the_ina219_driver_holds_an_admitted_reservation() {
         let r = t.deadline_admission(cpus, LevelOrder::Edf).unwrap_or_else(|e| panic!("{cpus} CPU(s): {e:?}"));
         assert!(r.cpu_of(ti as u16).is_some(), "{cpus} CPU(s): INADRV.ELF not placed");
     }
-    // The period is the chip's sample period, and the deadline is the period.
-    assert_eq!(INADRV_RT.period_us as u64, 1_000_000 / azos_ina219::INA219_POLL_HZ as u64);
-    assert_eq!(INADRV_RT.deadline_us, 0);
-    assert!(INADRV_RT.runtime_us < INADRV_RT.period_us);
+}
+
+#[test]
+fn proxy_deadline_halves_the_wait() {
+    assert_eq!(proxy_server_deadline_us(100_000, 100), 50_000);
+    assert_eq!(proxy_server_deadline_us(100_000, 1_000), 100_000);
+    assert_eq!(proxy_server_deadline_us(100_000, u64::MAX), 100_000);
+    assert_eq!(proxy_server_deadline_us(100_000, 0), 0);
 }
 
 /// Each built-in class's `policy` is the dispatch class its range and

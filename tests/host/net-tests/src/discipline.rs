@@ -4,7 +4,7 @@ use crate::conformance_ntp::{begin, reply_with, UNIX_2026_09_13};
 use crate::ntp::{self, Exchange};
 use std::sync::Mutex;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the suite drives clock discipline without the production clock sources")]
 #[path = "../../../../crates/core/time/src/clockdisc.rs"]
 mod clockdisc;
 use clockdisc::{source, Discipline, Params, Verdict};

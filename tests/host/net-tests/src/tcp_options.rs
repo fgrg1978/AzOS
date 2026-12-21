@@ -278,7 +278,7 @@ fn an_active_open_offers_both_options_in_a_syn_whose_window_is_not_scaled() {
     assert_eq!(syn.window, EMPTY_WINDOW, "RFC 7323 §2.2: a SYN's window is never scaled");
 }
 
-/// `STATE` is exact: resizing a `TcpConn` field fails here. Update the figures in `config/limits/Kconfig.limits` (also `config/subsys/Kconfig.net`) with it.
+/// `STATE` is exact: resizing a `TcpConn` field fails here. Update the figures in `config/limits/Kconfig.limits` (also `crates/net/stack/Kconfig.net`) with it.
 #[test]
 fn a_connection_is_two_rings_of_the_configured_size_plus_fixed_state() {
     const STATE: usize = 6_168;
@@ -313,7 +313,7 @@ fn the_offered_shift_and_the_syn_window_follow_the_configured_ring() {
         TCP_BUF_SIZE - 1);
 }
 
-/// Peer window 65535 << 7 is larger than any ring `config/subsys/Kconfig.net` allows. A threshold at or above the ring cannot be told from `TCP_BUF_SIZE`: `grow_cwnd` stops at the ring either way.
+/// Peer window 65535 << 7 is larger than any ring `crates/net/stack/Kconfig.net` allows. A threshold at or above the ring cannot be told from `TCP_BUF_SIZE`: `grow_cwnd` stops at the ring either way.
 #[test]
 fn slow_start_lasts_until_the_send_ring_is_full() {
     const SEG: usize = 1460;

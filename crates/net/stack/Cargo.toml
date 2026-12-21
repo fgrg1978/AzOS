@@ -150,6 +150,24 @@ egress-exempt-canary = []
 # Canary (host suite `net-tests`): a segment dropped for a full accept queue or
 # a missing slot is neither counted nor recorded. Never in a real build.
 tcp-inbound-drop-silent-canary = []
+# Gate canary (host suite `net-tests`): a UDP checksum that does not verify is taken, so a corrupt e-stop datagram is delivered. Never in a real build.
+estop-udp-sum-canary = []
+# Gate canary (host suite `net-tests`): the UDP length field is not checked against the bytes received. Never in a real build.
+estop-udp-length-canary = []
+# Gate canary (host suite `net-tests`): an IP fragment is parsed as a datagram. Never in a real build.
+estop-udp-fragment-canary = []
+# Gate canary (host suite `net-tests`): the ingress packet filter is not asked. Never in a real build.
+estop-udp-unfiltered-canary = []
+# Gate canary (host suite `net-tests`): a socket may bind the e-stop ingress port. Never in a real build.
+estop-udp-bind-canary = []
+# Gate canary (host suite `net-tests`): a frame whose source cannot be a peer is accepted. Never in a real build.
+martian-source-canary = []
+# Gate canary (host suite `net-tests`): our own addresses and the link broadcast pass as a source. Never in a real build.
+martian-link-terms-canary = []
+# Gate canary (host suite `net-tests`): a SYN to a broadcast or multicast address is answered. Never in a real build.
+tcp-non-unicast-dst-canary = []
+# Gate canary (host suite `net-tests`): an IPv6 frame from ::1 is accepted. Never in a real build.
+ipv6-loopback-src-canary = []
 # Enables `[TCP-RX]` / `[TCP-TX]` per-segment trace probes in `tcp.rs`.
 # Propagated from the kernel's `qemu` feature.  Free in production builds.
 qemu = []

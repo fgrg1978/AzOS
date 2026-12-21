@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The VisionFive 2's device clocks, end to end: a tree shaped like mainline
-//! `jh7110.dtsi` (the oscillator, the system clock generator fed by the PLL
-//! block inside the system syscon, and the devices the kernel binds through
-//! the hardware bus: an I2C controller, the watchdog, the PWM, the
-//! temperature sensor, the two SD/eMMC controllers, each with the `clocks`,
-//! `resets` and assigned rates of mainline), built the way the kernel builds
-//! it (`Storage::scan`, `Soc::build`), with the registers as U-Boot's SPL
-//! leaves them. Each device binds; the I2C one then feeds the DesignWare
-//! bring-up (`i2c_dw.rs`, pulled in by path) the rate the tree resolves, as
-//! `kernel/src/boot/hwbus.rs` (`dw_i2c_timing`) feeds it.
+//! VisionFive 2 clocks from a tree shaped like mainline `jh7110.dtsi`, built with `Storage::scan` and `Soc::build`, registers as U-Boot's SPL leaves them.
+//! The I2C node then feeds the DesignWare bring-up the rate `dw_i2c_timing` would.
 use crate::bind_tests::model;
 use crate::i2c_dw::{init_master, Counts, Timing};
 use crate::i2c_txn::{IC_ENABLE, IC_ENABLE_STATUS};
@@ -31,13 +23,10 @@ const PLLCLK: u32 = 4;
 
 const SYSCON_BASE: u64 = 0x1303_0000;
 const I2C0: &str = "/soc/i2c@10030000";
-/// `JH7110_SYSCLK_I2C0_APB` and `JH7110_SYSRST_I2C0_APB` (the mainline
-/// dt-bindings headers).
+/// `JH7110_SYSCLK_I2C0_APB` and `JH7110_SYSRST_I2C0_APB` (mainline dt-bindings).
 const I2C0_APB: u32 = 138;
 const I2C0_RST: u32 = 76;
-/// The other devices' `JH7110_SYSCLK_*` (the reset ids are written in the
-/// nodes): SDIO0/1 AHB 91/92, SDCARD 93/94, PWM APB 121, WDT APB/CORE
-/// 122/123, TEMP APB/CORE 129/130.
+/// `JH7110_SYSCLK_*`. Reset ids are written in the nodes. SDIO1 is the next id (AHB 92, SDCARD 94).
 const SDIO0_AHB: u32 = 91;
 const SDIO0_SDCARD: u32 = 93;
 const PWM_APB: u32 = 121;
@@ -46,12 +35,7 @@ const WDT_CORE: u32 = 123;
 const TEMP_APB: u32 = 129;
 const TEMP_CORE: u32 = 130;
 
-/// The clock and reset nodes of mainline `jh7110.dtsi`, `i2c0` with the
-/// VisionFive 2's properties (`jh7110-common.dtsi`), and the watchdog, PWM,
-/// temperature sensor and SD/eMMC nodes with their `clocks`, `resets` and
-/// (SD/eMMC) `assigned-clock-rates` of mainline. The syscrg's `clocks` keeps
-/// a board input before the PLLs, as the real list does, so the inputs are
-/// found by name.
+/// The syscrg `clocks` list keeps a board input before the PLLs, as the real list does, so the inputs are found by name.
 fn vf2_tree() -> Vec<u8> {
     let mut b = Builder::new();
     b.cells("#address-cells", &[2]).cells("#size-cells", &[2]);
@@ -143,12 +127,8 @@ fn pll(off: u64) -> u64 {
     SYSCON_BASE + off
 }
 
-/// What U-Boot's SPL programs (`clk-jh7110-pll.c`: PLL0 1 GHz, PLL2
-/// 1188 MHz, integer mode; PLL1, the DDR's, at 1066 MHz from its table) and
-/// the bus chain the module doc of `jh7110/clk.rs` gives: bus_root on PLL2,
-/// axi_cfg0 /3, stg_axiahb /2, apb_bus /4. PLL1's prediv and PLL2's
-/// fbdiv share the word at 0x2c, PLL0's prediv and PLL1's fbdiv the one at
-/// 0x24.
+/// U-Boot SPL (`clk-jh7110-pll.c`): PLL0 1 GHz, PLL2 1188 MHz, integer mode. PLL1, the DDR's, 1066 MHz. Bus chain: bus_root on PLL2, axi_cfg0 /3, stg_axiahb /2, apb_bus /4.
+/// PLL1's prediv and PLL2's fbdiv share the word at 0x2c. PLL0's prediv and PLL1's fbdiv share the one at 0x24.
 fn seed_firmware(bus: &TraceBus) {
     const INT: u32 = (1 << 15) | (1 << 16); // dacpd, dsmpd of PLL1/PLL2
     bus.set(pll(0x18), (1 << 24) | (1 << 25));
@@ -247,8 +227,7 @@ fn the_vf2_i2c_node_resolves_a_rate_and_binds() {
     assert_eq!(r.soc.clocks.refs(Clk { prov: c.prov, id: 12 }), 1);
 }
 
-/// A DesignWare 2.01a with 8-entry FIFOs, fast mode, encoded parameters;
-/// `IC_ENABLE_STATUS` follows `IC_ENABLE`. Every write is kept.
+/// A DesignWare 2.01a with 8-entry FIFOs, fast mode, encoded parameters. `IC_ENABLE_STATUS` follows `IC_ENABLE`.
 struct Dw {
     regs: RefCell<BTreeMap<usize, u32>>,
 }
@@ -282,9 +261,7 @@ impl Dw {
     }
 }
 
-/// What `dw_i2c_timing` (kernel/src/boot/hwbus.rs) reads for a node: the
-/// clock tree's rate of its first clock, `clock-frequency`, the fall and
-/// hold times.
+/// What `dw_i2c_timing` reads: the first clock's rate, `clock-frequency`, and the fall and hold times.
 fn timing(r: &mut Rig<'_>, fdt: &Fdt<'_>, n: azos_soc::NodeId) -> Timing {
     let cell = |name: &str| fdt.u32_prop(n, name);
     let live = r.soc.clocks.get(fdt, n, Sel::Index(0)).ok().and_then(|c| r.soc.clocks.rate(c).ok());
@@ -312,8 +289,7 @@ fn the_designware_driver_computes_its_counts_from_that_rate() {
     let dw = Dw::new();
     let s = init_master(&dw, &t, 8).unwrap();
     assert_eq!(s.counts, Counts::Computed);
-    // Standard mode at 49_500 kHz, by hand (Linux i2c_dw_scl_hcnt/lcnt):
-    // HCNT = round(49_500 * (4000 + 510) / 1e6) - 3 = 223 - 3;
+    // Standard mode at 49_500 kHz, by hand (Linux i2c_dw_scl_hcnt/lcnt): HCNT = round(49_500 * (4000 + 510) / 1e6) - 3 = 223 - 3.
     // LCNT = round(49_500 * (4700 + 510) / 1e6) - 1 = 258 - 1.
     assert_eq!((s.hcnt, s.lcnt), (220, 257));
     assert_eq!((dw.get(IC_SS_SCL_HCNT), dw.get(IC_SS_SCL_LCNT)), (220, 257));
@@ -321,8 +297,7 @@ fn the_designware_driver_computes_its_counts_from_that_rate() {
     assert_eq!(dw.get(IC_SDA_HOLD), (1 << 16) | 15);
 }
 
-/// Bind the node at `path` on a fresh board; what it applied and the gates it
-/// opened (the syscrg writes that set bit 31), in order.
+/// Bind `path` on a fresh board. What it applied, the gates it opened (syscrg writes that set bit 31), and the last clock's rate.
 fn bind_on_board(path: &str) -> (Applied, Vec<(u64, u32)>, u64) {
     let blob = vf2_tree();
     let fdt = Fdt::parse(&blob).unwrap();
@@ -378,8 +353,7 @@ fn the_sd_controllers_bind_at_their_assigned_card_rate() {
         let path = format!("/soc/mmc@{:x}", 0x1601_0000 + 0x1_0000 * k);
         let (a, gates, ciu_hz) = bind_on_board(&path);
         assert_eq!(a, Applied { domains: 0, rates: 1, clocks: 2, resets: 1, pins: false, unmodelled: 0 }, "{path}");
-        // ahb0 (9), the AHB gate, then the card clock's gate over the
-        // divider the assigned rate wrote: 396 MHz (axi_cfg0) / 8.
+        // ahb0 (9), the AHB gate, then the card clock's gate over the divider the assigned rate wrote: 396 MHz (axi_cfg0) / 8.
         assert_eq!(
             gates,
             [(sys(9), GATE), (sys(SDIO0_AHB + k), GATE), (sys(SDIO0_SDCARD + k), GATE | 8)],
@@ -389,9 +363,7 @@ fn the_sd_controllers_bind_at_their_assigned_card_rate() {
     }
 }
 
-/// Every clock of the table resolves a rate on the board: each chain fits
-/// `clk::MAX_DEPTH` (the APB gates' are the longest: gate, apb0, apb_bus,
-/// stg_axiahb, axi_cfg0, bus_root, pll2, osc = 8) and every parent exists.
+/// Every table clock resolves. The longest chain is an APB gate: gate, apb0, apb_bus, stg_axiahb, axi_cfg0, bus_root, pll2, osc = 8, inside `clk::MAX_DEPTH`.
 #[test]
 fn every_table_clock_resolves_within_the_depth_limit() {
     let blob = vf2_tree();
@@ -399,8 +371,7 @@ fn every_table_clock_resolves_within_the_depth_limit() {
     let mut st = Storage::new();
     let mut r = rig(&mut st, &fdt);
     let prov = r.soc.clocks.get(&fdt, by_path(&fdt, I2C0).unwrap(), Sel::Index(0)).unwrap().prov;
-    // The dividers the firmware seed leaves alone read 0 (stopped): the CPU
-    // ones, the card clocks, the sensing clock.
+    // Dividers the firmware seed leaves alone read 0 (stopped): the CPU ones, the card clocks, the sensing clock.
     for id in [1u32, 2, 93, 94, 130] {
         r.bus.set(sys(id), 1);
     }

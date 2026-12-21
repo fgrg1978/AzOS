@@ -248,7 +248,7 @@ Kconfig; a TPM driver core; the primitives in `azos_crypto`.
 
 - Source: `crates/core/caps/src/seccomp.rs`, `crates/core/topology/src/verify.rs`,
   `crates/core/crypto`, `crates/core/mm/src/wx.rs`, `crates/drivers/tpm`,
-  `userspace/lib/ualloc`, `config/subsys/Kconfig.topology`, `config/axes/Kconfig.security`.
+  `userspace/lib/ualloc`, `crates/core/topology/Kconfig.topology`, `config/axes/Kconfig.security`.
 - Doc: [security.md](Documentation/security.md).
 
 ### Update
@@ -283,9 +283,13 @@ A Rust `std` target for each ISA (`riscv64imac-unknown-azos`,
 `aarch64-unknown-azos`, `x86_64-unknown-azos`) built with `-Zbuild-std`. There
 is no global `errno` and the kernel delivers no signals: authority is
 capability-based, and the port maps `std` to handles, threads, futexes and the
-vDSO clock. The native runtime still carries POSIX-shaped conveniences that are
-being replaced: `libsys` returns errno values, numbers its startup handles
-0..=7 and has `dup2`, and `SYS_ALERT` takes a signal number. C programs are
+vDSO clock. `libsys` is the native Rust library over the trap ABI: its
+modules (`fs`, `caps`, `ipc`, `ring`, `device` and the rest) take typed
+capability handles and return `Result<_, Status>`, and a process finds what its
+spawner lent by role name (`azos_abi::ushell::Role`), never by a handle
+number. Integer-handle calls for the POSIX layers live apart in `libsys::posix`,
+which native programs do not import, and descriptor numbers such as `dup2`
+exist only in the relibc overlay. C programs are
 ported through a relibc overlay.
 
 - Source: `sdk/`, `crates/core/stdrt`, `crates/core/libsys`, `userspace/lib/relibc-azos`.

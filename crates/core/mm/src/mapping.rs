@@ -27,25 +27,43 @@ pub struct Mapping {
     pub backing: Backing,
     /// The object's page that `start` is.
     pub off: usize,
+    /// The lease a private file mapping reads the cache under, or [`NO_LEASE`].
+    pub lease: u32,
+}
+
+/// A mapping with no lease to ask.
+pub const NO_LEASE: u32 = u32::MAX;
+
+/// What the lease hook is asked about a private file mapping's lease: is it alive, does one more mapping hold it, does one mapping let go.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LeaseOp {
+    Alive,
+    Take,
+    Drop,
 }
 
 impl Mapping {
     pub const fn anon(start: usize, end: usize, write: bool, obj: usize, off: usize) -> Self {
-        Mapping { start, end, write, backing: Backing::Anon { obj }, off }
+        Mapping { start, end, write, backing: Backing::Anon { obj }, off, lease: NO_LEASE }
     }
 
     pub const fn file(start: usize, end: usize, write: bool, shared: bool, obj: u32, off: usize) -> Self {
-        Mapping { start, end, write, backing: Backing::File { obj, shared }, off }
+        Mapping { start, end, write, backing: Backing::File { obj, shared }, off, lease: NO_LEASE }
+    }
+
+    /// A private file mapping's pages are copied from the cache only while `lease` is alive.
+    pub const fn leased(self, lease: u32) -> Self {
+        Mapping { lease, ..self }
     }
 
     /// Write permission lives on the object's holder (`MemHolder::map_write`), not here.
     pub const fn obj(start: usize, end: usize, obj: u32, off: usize) -> Self {
-        Mapping { start, end, write: false, backing: Backing::Obj { obj }, off }
+        Mapping { start, end, write: false, backing: Backing::Obj { obj }, off, lease: NO_LEASE }
     }
 
     /// The physical range `[pa, pa + len)` at `start`: `off` is its frame number.
     pub const fn phys(start: usize, end: usize, write: bool, pa: usize, mem: MemType, inherit: bool) -> Self {
-        Mapping { start, end, write, backing: Backing::Phys { mem, inherit }, off: pa >> PAGE_SHIFT }
+        Mapping { start, end, write, backing: Backing::Phys { mem, inherit }, off: pa >> PAGE_SHIFT, lease: NO_LEASE }
     }
 
     #[inline(always)]

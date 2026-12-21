@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! An off-path forger has to guess the DHCP xid, the DNS id and source port, the NTP nonce and the TCP ISN secret.
+//! The source always fills, with no clock or counter fallback. DNS and NTP send nothing until it reports seeded.
 
 use super::NET_SERIAL as SERIAL;
 use super::{arp, dhcp, dns, inbound, ntp, random, raw, tcp, wire};
@@ -8,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static SEED: AtomicU64 = AtomicU64::new(0);
 
-fn seeded_source(buf: &mut [u8]) -> bool {
+pub(super) fn seeded_source(buf: &mut [u8]) -> bool {
     let s = SEED.load(Ordering::Relaxed).to_le_bytes();
     for (i, b) in buf.iter_mut().enumerate() {
         *b = s[i % 8];
@@ -16,12 +17,13 @@ fn seeded_source(buf: &mut [u8]) -> bool {
     true
 }
 
-fn unseeded_source(_buf: &mut [u8]) -> bool {
+pub(super) fn unseeded_source(buf: &mut [u8]) -> bool {
+    seeded_source(buf);
     false
 }
 
 /// Clears the installed source on drop so a later test does not inherit it.
-struct Installed;
+pub(super) struct Installed;
 
 impl Drop for Installed {
     fn drop(&mut self) {
@@ -29,7 +31,7 @@ impl Drop for Installed {
     }
 }
 
-fn install(f: fn(&mut [u8]) -> bool, seed: u64) -> Installed {
+pub(super) fn install(f: fn(&mut [u8]) -> bool, seed: u64) -> Installed {
     SEED.store(seed, Ordering::Relaxed);
     *random::SOURCE.lock().unwrap() = Some(f);
     Installed
@@ -73,18 +75,18 @@ fn the_installed_source_supplies_the_dhcp_xid() {
         assert_eq!(discover_xid(), SEED_B as u32);
     }
     let _s = install(unseeded_source, SEED_A);
-    let (x1, x2) = (discover_xid(), discover_xid());
-    assert_ne!(x1, SEED_A as u32,
-               "a source answering false must leave the xid to the counter fallback");
-    assert_ne!(x1, x2, "the fallback must still mint a fresh xid per exchange");
+    assert_eq!(discover_xid(), SEED_A as u32);
+    SEED.store(SEED_B, Ordering::Relaxed);
+    assert_eq!(discover_xid(), SEED_B as u32, "fresh unseeded draw at the same instant");
 }
 
 const DNS_SERVER_IP: [u8; 4] = [10, 0, 0, 53];
 const DNS_SERVER_MAC: [u8; 6] = [0x02, 0x53, 0x53, 0x53, 0x53, 0x53];
 
-fn unanswered_query() -> (u16, u16) {
+fn query_on_wire() -> Option<(u16, u16)> {
     inbound::reset();
     raw::reset();
+    wire::reset();
     azos_drv_irqchip::clint::set_test_time(200_000);
     arp::insert(DNS_SERVER_IP, DNS_SERVER_MAC);
     dns::set_dns_server(DNS_SERVER_IP);
@@ -97,32 +99,27 @@ fn unanswered_query() -> (u16, u16) {
             Some((u16::from_be_bytes([s.payload[8], s.payload[9]]),
                   u16::from_be_bytes([s.payload[0], s.payload[1]])))
         })
-        .expect("a query must have been transmitted")
 }
 
 #[test]
-fn the_installed_source_supplies_the_dns_id_and_source_port() {
+fn dns_query_waits_for_seed() {
     let _g = serial();
-    let h = SEED_A as u32;
-    // The same folds `new_tx_id` and `new_source_port` apply to 32 bits.
-    let want_id = ((h >> 16) ^ h) as u16;
-    let want_port = dns::source_port_at((h as u64 * dns::DNS_SOURCE_PORT_SPAN) >> 32);
     {
-        let _s = install(seeded_source, SEED_A);
-        assert_eq!(unanswered_query(), (want_id, want_port),
-                   "the id and port did not come from the source");
+        let _s = install(unseeded_source, SEED_A);
+        assert_eq!(query_on_wire(), None, "an unseeded id and port went on the wire");
     }
-    let _s = install(unseeded_source, SEED_A);
-    let (id, _) = unanswered_query();
-    assert_ne!(id, want_id, "a source answering false must leave the id to the counters");
+    let want_port = dns::source_port_at(((SEED_A as u32) as u64 * dns::DNS_SOURCE_PORT_SPAN) >> 32);
+    let _s = install(seeded_source, SEED_A);
+    assert_eq!(query_on_wire(), Some((SEED_A as u16, want_port)), "the id and port did not come from the source");
 }
 
 const NTP_SERVER_IP: [u8; 4] = [10, 0, 0, 123];
 const NTP_SERVER_MAC: [u8; 6] = [0x02, 0x12, 0x33, 0x44, 0x55, 0x66];
 
-fn unanswered_nonce() -> [u8; 8] {
+fn request_on_wire() -> Option<[u8; 8]> {
     inbound::reset();
     raw::reset();
+    wire::reset();
     ntp::reset_for_tests();
     azos_drv_irqchip::clint::set_test_time(500_000);
     arp::insert(NTP_SERVER_IP, NTP_SERVER_MAC);
@@ -137,20 +134,18 @@ fn unanswered_nonce() -> [u8; 8] {
             n.copy_from_slice(&s.payload[8 + 40..8 + 48]);
             Some(n)
         })
-        .expect("a request must have been transmitted")
 }
 
 #[test]
-fn the_installed_source_supplies_the_ntp_nonce() {
+fn ntp_request_waits_for_seed() {
     let _g = serial();
     {
-        let _s = install(seeded_source, SEED_A);
-        assert_eq!(unanswered_nonce(), SEED_A.to_le_bytes(),
-                   "the nonce did not come from the source");
+        let _s = install(unseeded_source, SEED_A);
+        assert_eq!(request_on_wire(), None, "an unseeded nonce went on the wire");
+        assert_eq!(ntp::status().failures, 0, "waiting for the seed is not a server failure");
     }
-    let _s = install(unseeded_source, SEED_A);
-    assert_ne!(unanswered_nonce(), SEED_A.to_le_bytes(),
-               "a source answering false must leave the nonce to the counters");
+    let _s = install(seeded_source, SEED_A);
+    assert_eq!(request_on_wire(), Some(SEED_A.to_le_bytes()), "the nonce did not come from the source");
 }
 
 const OUR_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x02];
@@ -158,17 +153,14 @@ const OUR_IP: [u8; 4] = [10, 0, 0, 2];
 const PEER_IP: [u8; 4] = [10, 0, 0, 77];
 const PEER_MAC: [u8; 6] = [0x02, 0x77, 0x77, 0x77, 0x77, 0x77];
 
-/// SYN sequence number for one fixed 4-tuple at one fixed instant, with `f` installed.
-fn isn_with(f: fn(&mut [u8]) -> bool, seed: u64) -> u32 {
+/// SYN sequence number from a fresh table for one fixed 4-tuple at the current instant.
+fn dial_isn() -> u32 {
     for idx in 0..azos_limits::TCP_MAX_CONNS {
         tcp::close(idx);
         tcp::close(idx);
     }
     raw::reset();
-    azos_drv_irqchip::clint::set_test_time(700_000);
     arp::insert(PEER_IP, PEER_MAC);
-    let _s = install(f, seed);
-    tcp::init(OUR_MAC, OUR_IP);
     assert!(tcp::connect(PEER_IP, 7700, 47700) >= 0, "no slot to dial from");
     wire::sent()
         .iter()
@@ -180,6 +172,14 @@ fn isn_with(f: fn(&mut [u8]) -> bool, seed: u64) -> u32 {
         .expect("connect must put a SYN on the wire")
 }
 
+/// SYN sequence number for one fixed 4-tuple at one fixed instant, with `f` installed.
+fn isn_with(f: fn(&mut [u8]) -> bool, seed: u64) -> u32 {
+    let _s = install(f, seed);
+    azos_drv_irqchip::clint::set_test_time(700_000);
+    tcp::init(OUR_MAC, OUR_IP);
+    dial_isn()
+}
+
 #[test]
 fn the_installed_source_supplies_the_tcp_isn_secret() {
     let _g = serial();
@@ -188,6 +188,35 @@ fn the_installed_source_supplies_the_tcp_isn_secret() {
     let a_again = isn_with(seeded_source, SEED_A);
     assert_ne!(a, b, "the ISN did not change with the source");
     assert_eq!(a, a_again, "the ISN is not a function of the source's bytes");
-    assert_eq!(isn_with(unseeded_source, SEED_B), a,
-               "a source answering false must leave the secret untouched");
+    assert_eq!(isn_with(unseeded_source, SEED_B), a, "an unseeded draw replaced a seeded key");
+    tcp::reset_isn_secret();
+    assert_eq!(isn_with(unseeded_source, SEED_B), b, "with no seeded key, the unseeded draw is the key");
+    assert_eq!(isn_with(unseeded_source, SEED_A), b, "a second unseeded draw replaced the first");
+}
+
+#[test]
+fn isn_probes_then_rekeys_once() {
+    let _g = serial();
+    static DRAWS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    let _s = install(|buf| {
+        DRAWS.lock().unwrap().push(buf.len());
+        seeded_source(buf);
+        SEED.load(Ordering::Relaxed) == SEED_B
+    }, SEED_A);
+    let draws = || core::mem::take(&mut *DRAWS.lock().unwrap());
+
+    tcp::reset_isn_secret();
+    azos_drv_irqchip::clint::set_test_time(700_000);
+    tcp::init(OUR_MAC, OUR_IP);
+    assert_eq!(draws(), [32, 4], "ISN key and ephemeral port base");
+    let weak = dial_isn();
+    assert_eq!(dial_isn(), weak);
+    assert_eq!(draws(), [0, 0], "only readiness probes before seeding");
+
+    SEED.store(SEED_B, Ordering::Relaxed);
+    let strong = dial_isn();
+    assert_ne!(strong, weak);
+    assert_eq!(draws(), [0, 32], "one probe and one rekey");
+    assert_eq!(dial_isn(), strong);
+    assert!(draws().is_empty(), "a seeded key needs no probe");
 }

@@ -45,6 +45,7 @@ const SCHED: &str = "[class.best_effort]\ncpu_budget_min_pct = 5\npolicy = \"fai
 /// which the neverallow rule `endpoint-grant-transfer-server-only` refuses a
 /// ring-3 row, and the lookup under test does not depend on the row's ring.
 const CAPS: &str = "format = 1\n\
+[peer.gateway]\nnodes = [23]\nnoise_pk = [\"1717171717171717171717171717171717171717171717171717171717171717\"]\n\
 [task.JOBS.ELF]\ncaps = []\n\
 [task.CAPPED.ELF]\ncaps = []\n\
 [task.PLAIN.ELF]\ncaps = []\n\

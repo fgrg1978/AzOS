@@ -1,24 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! An AzOS guest on x86_64 under SVM: the state its vCPUs start in, what its
-//! `CPUID` and MSR accesses get, the INIT / startup-IPI sequence that brings
-//! up the other vCPUs, and the delivery of the vLAPIC timer and the
-//! IOAPIC-routed device interrupts.
-//!
-//! The pieces under test are `azos_arch_x86_64::hv::{entry, cpuid, msr,
-//! inject, serve}` (the VMCB side) and `azos_hv::{vlapic, vioapic}` (the APIC
-//! models), joined here by the one adapter ([`Port`]) the monitor's end will
-//! also be. WHY: a wrong bit in a guest's start state or in a CPUID word is
-//! a guest that dies in its first instructions or that takes a path nobody
-//! tested, with no message; no guest runs on this ISA before the guest-boot
-//! step (QEMU `-cpu ...,+svm`), so these are the only check until then.
-//!
-//! The expected values come from the manuals (AMD APM vol. 2 and 3, Intel SDM
-//! vol. 2 CPUID, the Xen PVH protocol) and from what AzOS's own boot reads
-//! (`boot.S`, `timer.rs`, `fp.rs`), written out by hand. The "hosts" are
-//! shaped like an AMD Zen 3 and an Intel Ice Lake: their words are modelled
-//! on those CPUs' feature sets, so the filter is checked against more than
-//! one vendor's layout.
 
 use azos_arch_x86_64::hv::apic::{ApicEvent, Gp, LocalApic};
 use azos_arch_x86_64::hv::cpuid::{self, Guest, Leaf};
@@ -32,14 +13,11 @@ use azos_arch_api::MmioAccess;
 use azos_hv::vioapic::{deliver_effect, pulse_lines, Vioapic, IOAPIC_DEFAULT_BASE, IOAPIC_WINDOW};
 use azos_hv::vlapic::{timer_clock, Event, Mode as ApicMode, Vlapic, APIC_DEFAULT_BASE, APIC_PAGE, MSR_APIC_BASE, MSR_TSC_DEADLINE};
 
-// ── the hosts ───────────────────────────────────────────────────────────
-
 fn leaf(eax: u32, ebx: u32, ecx: u32, edx: u32) -> Leaf {
     Leaf { eax, ebx, ecx, edx }
 }
 
-/// An AMD Zen 3-shaped host: SVM, MONITOR, MTRR, MCE, RDTSCP, PKU, RDPID,
-/// SEV leaves, XSAVE with AVX and PKRU, no AVX-512.
+/// AMD Zen 3-shaped host: SVM, MTRR, MCE, RDTSCP, PKU, SEV, XSAVE with AVX and PKRU, no AVX-512.
 pub(crate) fn zen3(l: u32, s: u32) -> Leaf {
     match (l, s) {
         (0, _) => leaf(0x10, 0x6874_7541, 0x444D_4163, 0x6974_6E65),
@@ -63,8 +41,7 @@ pub(crate) fn zen3(l: u32, s: u32) -> Leaf {
     }
 }
 
-/// An Intel Ice Lake-shaped host: VMX, SMX, MTRR, AVX-512 with PKRU, CET,
-/// LA57, RDPID, TSC_ADJUST, the speculation-control word, leaf 0x15/0x16.
+/// Intel Ice Lake-shaped host: VMX, SMX, AVX-512, PKRU, CET, LA57, RDPID, TSC_ADJUST, leaves 0x15 and 0x16.
 fn icelake(l: u32, s: u32) -> Leaf {
     match (l, s) {
         (0, _) => leaf(0x1B, 0x756E_6547, 0x6C65_746E, 0x4965_6E69),
@@ -111,8 +88,6 @@ fn ask(host: &dyn Fn(u32, u32) -> Leaf, g: &Guest, l: u32, s: u32) -> Leaf {
     cpuid::answer(host, g, l, s)
 }
 
-// ── CPUID ───────────────────────────────────────────────────────────────
-
 #[test]
 fn cpuid_tells_the_guest_it_runs_under_a_hypervisor_and_names_it() {
     for host in [&zen3 as &dyn Fn(u32, u32) -> Leaf, &icelake] {
@@ -122,10 +97,9 @@ fn cpuid_tells_the_guest_it_runs_under_a_hypervisor_and_names_it() {
         assert_eq!(h.eax, 0x4000_0010, "max hypervisor leaf: timer.rs needs 0x40000010");
         let sig = [h.ebx.to_le_bytes(), h.ecx.to_le_bytes(), h.edx.to_le_bytes()].concat();
         assert_eq!(&sig, b"AzOSAzOSAzOS");
-        // The TSC rate in kHz in EAX; the vLAPIC timer clock in EBX.
+        // Leaf 0x40000010: TSC rate in kHz in EAX, vLAPIC timer clock in EBX.
         let t = ask(host, &g, 0x4000_0010, 0);
         assert_eq!((t.eax, t.ebx, t.ecx, t.edx), (TSC_KHZ, APIC_KHZ, 0, 0));
-        // Nothing else in the range.
         for l in 0x4000_0001..=0x4000_000F {
             assert_eq!(ask(host, &g, l, 0), Leaf::ZERO, "leaf {l:#x}");
         }
@@ -135,7 +109,7 @@ fn cpuid_tells_the_guest_it_runs_under_a_hypervisor_and_names_it() {
 
 #[test]
 fn the_tsc_is_trusted_only_as_far_as_the_host_says_it_is_invariant() {
-    // timer.rs `calibrate`: leaf 0x40000010 only counts with CPUID.80000007:EDX[8].
+    // Leaf 0x40000010 only counts with CPUID.80000007:EDX[8].
     for (host, invariant) in [(&zen3 as &dyn Fn(u32, u32) -> Leaf, true), (&icelake, true)] {
         let e7 = ask(host, &guest(0, 1), 0x8000_0007, 0);
         assert_eq!(e7.edx, if invariant { 1 << 8 } else { 0 });
@@ -148,7 +122,6 @@ fn the_tsc_is_trusted_only_as_far_as_the_host_says_it_is_invariant() {
 
 #[test]
 fn cpuid_keeps_what_the_boot_checks_for_each_baseline_level() {
-    // boot.S, the X86_64_LEVEL ladder, bit masks as the assembly writes them.
     for (name, host) in [("zen3", &zen3 as &dyn Fn(u32, u32) -> Leaf), ("icelake", &icelake)] {
         let g = guest(0, 1);
         let l1 = ask(host, &g, 1, 0);
@@ -157,13 +130,13 @@ fn cpuid_keeps_what_the_boot_checks_for_each_baseline_level() {
         // v2: SSE3 SSSE3 CX16 SSE4.1 SSE4.2 POPCNT, LAHF/SAHF.
         assert_eq!(l1.ecx & 0x0098_2201, 0x0098_2201, "{name} v2 ecx");
         assert_ne!(e1.ecx & 1, 0, "{name} LAHF");
-        // v3: FMA MOVBE XSAVE AVX F16C; BMI1 AVX2 BMI2; LZCNT.
+        // v3: FMA MOVBE XSAVE AVX F16C, BMI1 AVX2 BMI2, LZCNT.
         assert_eq!(l1.ecx & 0x3440_1000, 0x3440_1000, "{name} v3 ecx");
         assert_eq!(l7.ebx & 0x0000_0128, 0x0000_0128, "{name} v3 ebx");
         assert_ne!(e1.ecx & 0x20, 0, "{name} LZCNT");
         // x2APIC and the TSC deadline timer: the vLAPIC serves both.
         assert_eq!(l1.ecx & (1 << 21 | 1 << 24), 1 << 21 | 1 << 24, "{name} x2APIC, TSC-deadline");
-        // PAT, the page-attribute table mmu.rs programs; CMPXCHG8B, FXSR, SSE2, APIC.
+        // PAT, CMPXCHG8B, FXSR, SSE2, APIC.
         for b in [16, 8, 24, 26, 9, 5, 4, 0] {
             assert_ne!(l1.edx & 1 << b, 0, "{name} CPUID.1:EDX[{b}]");
         }
@@ -224,8 +197,7 @@ fn cpuid_hides_what_the_guest_must_not_use() {
         for l in [0x8000_000A, 0x8000_001E, 0x8000_001F, 0x8000_0021] {
             assert_eq!(ask(host, &g, l, 0), Leaf::ZERO, "{name} leaf {l:#x}");
         }
-        // 0x15 and 0x16 are above the highest basic leaf: the guest takes its
-        // TSC rate from the hypervisor leaf.
+        // 0x15 and 0x16 sit above the highest basic leaf, so the TSC rate comes from the hypervisor leaf.
         let max = ask(host, &g, 0, 0).eax;
         assert_eq!(max, 0xD);
         assert_eq!(ask(host, &g, 0x15, 0), Leaf::ZERO);
@@ -272,9 +244,9 @@ fn each_vcpu_has_its_own_apic_id_and_the_topology_is_flat() {
 #[test]
 fn the_physical_address_width_leaves_room_in_the_nested_tables() {
     let g = guest(0, 1);
-    // Zen 3 reports 48; the nested tables are 47 bits wide: the guest sees 46.
+    // Zen 3 reports 48. Nested tables are 47 bits wide, so the guest sees 46.
     assert_eq!(ask(&zen3, &g, 0x8000_0008, 0).eax, 46 | 48 << 8);
-    // A host with fewer bits keeps them; linear width is 48 (no LA57).
+    // A host with fewer bits keeps them. Linear width is 48 (no LA57).
     assert_eq!(ask(&icelake, &g, 0x8000_0008, 0).eax, 0x27 | 48 << 8);
 }
 
@@ -284,7 +256,7 @@ fn osxsave_follows_the_guests_cr4_and_leaf_d_follows_its_xcr0() {
     assert_eq!(ask(&icelake, &g, 1, 0).ecx & 1 << 27, 0, "CR4.OSXSAVE clear");
     g.osxsave = true;
     assert_ne!(ask(&icelake, &g, 1, 0).ecx & 1 << 27, 0, "CR4.OSXSAVE set");
-    // Supported components: x87 SSE AVX and the three AVX-512 ones; PKRU (bit 9) is not offered.
+    // Offered: x87, SSE, AVX and the three AVX-512 components. PKRU (bit 9) is not.
     let d0 = ask(&icelake, &g, 0xD, 0);
     assert_eq!(d0.eax, 0xE7);
     assert_eq!(d0.ecx, 0xA80, "the area for everything offered: up to the end of Hi16_ZMM (0x680 + 0x400)");
@@ -296,9 +268,9 @@ fn osxsave_follows_the_guests_cr4_and_leaf_d_follows_its_xcr0() {
     // The host's PKRU is not the guest's: Zen 3 has AVX and PKRU, the guest gets AVX.
     let z = ask(&zen3, &g, 0xD, 0);
     assert_eq!((z.eax, z.ecx), (0x7, 0x340));
-    // Sub-leaf 1: XSAVEOPT only (bit 0): no XSAVEC (1), XGETBV(1) (2), XSAVES (3).
+    // Sub-leaf 1 is XSAVEOPT only (bit 0). No XSAVEC (1), XGETBV(1) (2), or XSAVES (3).
     assert_eq!(ask(&icelake, &g, 0xD, 1), leaf(1, 0, 0, 0));
-    // Offered components carry the host's size and offset; PKRU (9) and unknown ones read zero.
+    // Offered components carry the host's size and offset. PKRU (9) and unknown ones read zero.
     assert_eq!(ask(&icelake, &g, 0xD, 2), leaf(0x100, 0x240, 0, 0));
     assert_eq!(ask(&icelake, &g, 0xD, 6), leaf(0x200, 0x480, 0, 0));
     assert_eq!(ask(&icelake, &g, 0xD, 9), Leaf::ZERO);
@@ -322,8 +294,6 @@ fn xcr0_writes_are_checked_against_the_rules_of_the_manual() {
     assert!(ok(&zen3, 7));
     assert!(!ok(&zen3, 0xE7));
 }
-
-// ── a guest vCPU's state ────────────────────────────────────────────────
 
 const NASID: u32 = 8;
 const IOPM: u64 = 0x10_0000;
@@ -366,12 +336,10 @@ fn the_boot_cpu_starts_the_way_the_pvh_protocol_says() {
     }
     assert_eq!(v.segment(off::TR), (0x20, 0x8B, 0x67, 0), "a busy 32-bit TSS");
     assert_eq!(v.rd8(off::CPL), 0);
-    // No interrupt queued, no shadow, the window closed, translations flushed.
     assert_eq!((v.rd32(off::EVENT_INJ), v.rd32(off::INT_STATE)), (0, 0));
     assert_eq!(v.rd32(off::INT_CTL), ctl::V_INTR_MASKING);
     assert_eq!(v.rd32(off::INTERCEPT_W3) & icpt::VINTR, 0);
     assert_eq!(v.rd32(off::TLB_CTL), ctl::TLB_FLUSH_ALL as u32);
-    // It passes what VMRUN checks and the intercepts the guest needs.
     assert_eq!(v.check(NASID), Ok(()));
     let (w3, w4) = (v.rd32(off::INTERCEPT_W3), v.rd32(off::INTERCEPT_W4));
     assert_ne!(w3 & icpt::HLT, 0, "an idle guest sleeps the vCPU thread, not the CPU");
@@ -435,8 +403,7 @@ fn an_init_leaves_no_trace_of_the_life_before() {
 #[test]
 fn init_then_startup_starts_a_cpu_once() {
     let mut p = Power::WaitSipi;
-    // A SIPI before any INIT of a CPU that was never started still starts it
-    // (the first life of an AP is the wait state), and the second does not.
+    // The first life of an AP is the wait state, so a SIPI before any INIT still starts it. The second does not.
     assert_eq!(p.sipi(0x9A), Start::Run(0x9A));
     assert_eq!(p.sipi(0x9A), Start::Nothing, "the second SIPI of the sequence finds it running");
     assert_eq!(p, Power::Running);
@@ -447,8 +414,6 @@ fn init_then_startup_starts_a_cpu_once() {
     assert_eq!(p.sipi(0x10), Start::Run(0x10));
 }
 
-// ── the MSR permission map and the MSRs ─────────────────────────────────
-
 fn msrpm() -> [u8; MSRPM_BYTES] {
     let mut pm = [0u8; MSRPM_BYTES];
     msr::build_msrpm(&mut pm);
@@ -458,15 +423,14 @@ fn msrpm() -> [u8; MSRPM_BYTES] {
 #[test]
 fn the_msr_map_is_laid_out_as_the_manual_says() {
     let pm = msrpm();
-    // AMD APM vol. 2 15.11: 2 bits per MSR (read, then write); 0x0000_0000 at byte 0, 0xC000_0000 at 0x800,
-    // 0xC001_0000 at 0x1000. EFER 0xC0000080: bit 0x100 of the second range = byte 0x800 + 0x20, bit 0.
+    // AMD APM vol. 2 15.11: 2 bits per MSR (read, then write). 0x0000_0000 at byte 0, 0xC000_0000 at 0x800, 0xC001_0000 at 0x1000. EFER 0xC0000080 is byte 0x820 bit 0.
     assert!(msr::intercepted(&pm, msr::MSR_EFER, false) && msr::intercepted(&pm, msr::MSR_EFER, true));
     assert_eq!(pm[0x820] & 0b11, 0b11);
     // LSTAR 0xC0000082: bit 0x104: byte 0x820, bit 4.
     assert_eq!(pm[0x820] >> 4 & 0b11, 0, "LSTAR passes through both ways");
     // SYSENTER_CS 0x174: bit 0x2E8 of the first range = byte 0x5D, bit 0.
     assert_eq!(pm[0x5D] & 0b11, 0);
-    // A byte nothing passes through is all ones.
+    // A byte with nothing passing through is all ones.
     assert_eq!(pm[0x5C], 0xFF);
     // The spare bytes after the third range stay set.
     assert!(pm[0x1800..].iter().all(|&b| b == 0xFF));
@@ -556,7 +520,7 @@ const SVME: u64 = 1 << 12;
 #[test]
 fn efer_hides_svm_and_never_lets_the_guest_clear_it_underneath() {
     let mut v = efer_vmcb(0, 0x11);
-    // What boot.S does with the PVH state: set LME and NXE (CR4.PAE and CR3 first), then CR0.PG.
+    // Boot sets LME and NXE (CR4.PAE and CR3 first), then CR0.PG.
     assert_eq!(msr::write(&mut v, &mut NoApic, msr::MSR_EFER, LME | NXE, 0), Ok(()));
     assert_eq!(v.rd64(off::EFER), LME | NXE | SVME, "SVME stays set underneath: VMRUN needs it");
     assert_eq!(msr::read(&v, &mut NoApic, msr::MSR_EFER, 0), Ok(LME | NXE), "the guest reads no SVME");
@@ -567,8 +531,7 @@ fn efer_hides_svm_and_never_lets_the_guest_clear_it_underneath() {
     assert_eq!(seen, LME | LMA | NXE);
     assert_eq!(msr::write(&mut v, &mut NoApic, msr::MSR_EFER, seen | SCE, 0), Ok(()));
     assert_eq!(v.rd64(off::EFER), SCE | LME | LMA | NXE | SVME);
-    // The AP trampoline writes back what the boot CPU read, LMA included, before it has paging: LMA is
-    // the hardware's, so the write is accepted and sets nothing.
+    // The AP trampoline writes LMA back before paging. LMA is the hardware's, so the write sets nothing.
     let mut ap = efer_vmcb(0, 0x11);
     assert_eq!(msr::write(&mut ap, &mut NoApic, msr::MSR_EFER, SCE | LME | LMA | NXE, 0), Ok(()));
     assert_eq!(ap.rd64(off::EFER), SCE | LME | NXE | SVME, "LMA is not set by a write");
@@ -596,7 +559,7 @@ fn efer_refuses_what_cpuid_does_not_offer_and_a_mode_switch_under_paging() {
 #[test]
 fn pat_takes_valid_memory_types_only() {
     let mut v = wired(Vmcb::new());
-    // The PAT AzOS programs (mmu.rs PAT_VALUE shape): WB WT UC- UC WB WT UC- UC is the architectural reset value.
+    // The PAT AzOS programs: WB WT UC- UC WB WT UC- UC, the architectural reset value.
     let reset = 0x0007_0406_0007_0406u64;
     assert_eq!(msr::write(&mut v, &mut NoApic, msr::MSR_PAT, reset, 0), Ok(()));
     assert_eq!(v.rd64(off::G_PAT), reset);
@@ -640,8 +603,6 @@ fn what_a_cpu_without_the_msr_would_refuse_is_a_gp() {
         assert_eq!(msr::read(&v, &mut NoApic, m, 0), Ok(0), "a dropped write is not remembered");
     }
 }
-
-// ── the exits ───────────────────────────────────────────────────────────
 
 /// The monitor's side of a VM: the vCPUs' APICs and the IOAPIC.
 pub(crate) struct Vm {
@@ -763,7 +724,6 @@ pub(crate) fn vm(n: u32) -> Vm {
     }
 }
 
-/// One vCPU with its VMCB, registers, state and the host it runs on.
 struct Cpu {
     s: VcpuState,
     v: Vmcb,
@@ -839,7 +799,7 @@ fn a_cpuid_exit_fills_the_registers_and_steps_past_the_instruction() {
     assert_eq!(c.v.rd64(off::RAX), 0x4000_0010);
     assert_eq!((c.r.rbx, c.r.rcx, c.r.rdx), (0x534F_7A41, 0x534F_7A41, 0x534F_7A41), "\"AzOS\" three times");
     assert_eq!(c.v.rd64(off::RIP), 0x1002);
-    // Sub-leaf comes from ECX; upper halves of RAX are ignored on input and cleared on output.
+    // Sub-leaf comes from ECX. Upper halves of RAX are ignored on input and cleared on output.
     c.v.wr64(off::RAX, 0xFFFF_FFFF_0000_000B);
     c.r.rcx = 0xFFFF_FFFF_0000_0001;
     c.exits(code::CPUID, 0, 0x1002, 0x1004, &mut vm);
@@ -858,7 +818,7 @@ fn without_next_rip_the_instruction_lengths_are_used() {
     let mut vm = vm(1);
     let mut c = cpu(0, 1);
     c.s.nrips = false;
-    // CPUID, RDMSR, WRMSR are 0F A2 / 0F 32 / 0F 30; HLT is F4; XSETBV is 0F 01 D1.
+    // CPUID, RDMSR, WRMSR are 0F A2 / 0F 32 / 0F 30. HLT is F4. XSETBV is 0F 01 D1.
     c.v.wr64(off::RAX, 0);
     c.exits(code::CPUID, 0, 0x2000, 0xBAD, &mut vm);
     assert_eq!(c.v.rd64(off::RIP), 0x2002);
@@ -895,13 +855,11 @@ fn rdmsr_and_wrmsr_move_edx_eax_and_a_refusal_is_a_gp_at_the_same_instruction() 
     let at = c.v.rd64(off::RIP);
     c.exits(code::MSR, 1, at, at + 2, &mut vm);
     assert_eq!(c.v.rd64(off::G_PAT), pat);
-    // An unknown MSR: #GP(0), RIP stays at the instruction.
     let at = c.v.rd64(off::RIP);
     assert_eq!(c.rdmsr(0x48, &mut vm), None);
     assert_eq!(c.v.rd64(off::RIP), at, "the GP is taken at the instruction");
     assert_eq!(c.v.rd32(off::EVENT_INJ), ctl::EVENT_VALID | ctl::EVENT_EXCEPTION | ctl::EVENT_ERR | 13);
     assert_eq!(c.v.rd32(off::EVENT_INJ_ERR), 0);
-    // Writing an invalid PAT too.
     let mut d = cpu(0, 1);
     assert!(!d.wrmsr(0x277, 2, &mut vm));
     assert_eq!(injected(&d.v), Some((13, 3 << 8)));
@@ -989,8 +947,6 @@ fn the_exits_it_does_not_answer_go_back_to_the_loop() {
     }
 }
 
-// ── interrupts ──────────────────────────────────────────────────────────
-
 /// A vCPU's APIC in x2APIC mode, software-enabled, as AzOS's `apic::init_local` leaves it.
 pub(crate) fn x2apic_up(vm: &mut Vm, i: usize) {
     let a = &mut vm.apics[i];
@@ -1021,11 +977,9 @@ fn the_tsc_deadline_timer_fires_in_the_guest_and_the_vector_is_injected() {
     assert!(c.wrmsr(MSR_TSC_DEADLINE, now + 5_000, &mut vm));
     assert_eq!(c.rdmsr(MSR_TSC_DEADLINE, &mut vm), Some(now + 5_000));
     assert_eq!(vm.apics[0].next_deadline(), Some(now + 5_000), "the monitor arms a host timer for this");
-    // Before the deadline: nothing to inject.
     assert_eq!(c.enters(&mut vm, 1_000_000 + 4_999), Entry::Run);
     assert_eq!(injected(&c.v), None);
     assert!(!c.v.window_requested());
-    // At the deadline: the timer fires and the vector goes in; the APIC moves it to in-service.
     assert_eq!(c.enters(&mut vm, 1_000_000 + 5_000), Entry::Run);
     assert_eq!(injected(&c.v), Some((TIMER_VECTOR as u8, 0)), "an external interrupt, vector 0xEC");
     assert_eq!(vm.apics[0].pending(), None);
@@ -1042,8 +996,7 @@ fn a_one_shot_timer_counts_in_the_clock_cpuid_reported() {
     x2apic_up(&mut vm, 0);
     let mut c = cpu(0, 1);
     c.v.wr64(off::RFLAGS, 2 | 1 << 9);
-    // The guest programs divide-by-1 (encoding 0xB) and an initial count of 1000 ticks of the clock it
-    // calibrated from leaf 0x40000010.
+    // Divide-by-1 is encoding 0xB. The count is 1000 ticks of the leaf 0x40000010 clock.
     assert!(c.wrmsr(0x83E, 0xB, &mut vm));
     assert!(c.wrmsr(LVT_TIMER, TIMER_VECTOR, &mut vm));
     let t0 = 1_000_000 + c.v.rd64(off::TSC_OFFSET);
@@ -1107,10 +1060,10 @@ fn the_highest_priority_class_goes_first_and_the_eoi_releases_the_next() {
     c.v.wr64(off::RFLAGS, 2 | 1 << 9);
     vm.apics[0].msr_write(0x83F, 0x41, 0).unwrap();
     vm.apics[0].msr_write(0x83F, 0x91, 0).unwrap();
-    // 0x91 is the higher priority class and goes first; one event per entry.
+    // 0x91 is the higher priority class and goes first. One event per entry.
     assert_eq!(c.enters(&mut vm, 0), Entry::Run);
     assert_eq!(injected(&c.v), Some((0x91, 0)));
-    // 0x41 does not beat the in-service 0x91: no window either, the EOI is what releases it.
+    // 0x41 does not beat the in-service 0x91. No window either. The EOI is what releases it.
     c.v.wr32(off::EVENT_INJ, 0);
     assert_eq!(c.enters(&mut vm, 0), Entry::Run);
     assert_eq!(injected(&c.v), None);
@@ -1157,7 +1110,7 @@ fn an_nmi_is_injected_once() {
     assert_eq!(injected(&c.v), None, "once");
 }
 
-/// Send the vCPU an NMI (ICR: NMI delivery, to itself).
+/// ICR: NMI delivery, to itself.
 fn nmi_to_self(vm: &mut Vm) {
     icr_send(vm, 0, 4 << 8 | 1 << 18);
 }
@@ -1171,14 +1124,14 @@ fn a_second_nmi_waits_for_the_iret_of_the_first_handler() {
     assert_eq!(c.enters(&mut vm, 0), Entry::Run);
     assert_eq!(injected(&c.v), Some((2, 2 << 8)));
     assert_ne!(c.v.rd32(off::INTERCEPT_W3) & icpt::IRET, 0, "the end of the handler is watched");
-    // The handler sends itself another NMI (an ICR write in the handler): it is latched, not injected.
+    // The handler sends itself another NMI. It is latched, not injected.
     c.v.wr32(off::EVENT_INJ, 0);
     nmi_to_self(&mut vm);
     assert_eq!(c.enters(&mut vm, 0), Entry::Run);
     assert_eq!(injected(&c.v), None, "NMIs are blocked until the handler returns");
     assert_eq!(c.enters(&mut vm, 0), Entry::Run);
     assert_eq!(injected(&c.v), None, "and stay blocked on later entries");
-    // HLT with a blocked NMI latched sleeps: only an interrupt can wake it.
+    // HLT with a blocked NMI latched sleeps. Only an interrupt can wake it.
     assert_eq!(c.exits(code::HLT, 0, 0x1000, 0x1001, &mut vm), Served::Wait);
     // The handler reaches its IRET: the exit comes before it runs.
     assert_eq!(c.exits(code::IRET, 0, 0x7000, 0x7001, &mut vm), Served::Resume);
@@ -1186,7 +1139,7 @@ fn a_second_nmi_waits_for_the_iret_of_the_first_handler() {
     assert_eq!(c.v.rd64(off::RIP), 0x7000, "the IRET is not stepped over: it runs");
     assert_eq!(c.enters(&mut vm, 0), Entry::Run);
     assert_eq!(injected(&c.v), None, "still on the IRET: the block has not ended");
-    // The IRET ran: the guest is elsewhere. The latched NMI is injected, and blocks again.
+    // The IRET ran and the guest is elsewhere. The latched NMI is injected, and blocks again.
     c.v.wr64(off::RIP, 0x1234);
     assert_eq!(c.enters(&mut vm, 0), Entry::Run);
     assert_eq!(injected(&c.v), Some((2, 2 << 8)));
@@ -1219,7 +1172,6 @@ fn an_init_ends_the_nmi_block() {
     assert!(bsp.wrmsr(ICR, 1 << 32 | ICR_INIT, &mut vm));
     assert!(bsp.wrmsr(ICR, 1 << 32 | ICR_SIPI | 0x9A, &mut vm));
     assert_eq!(ap.enters(&mut vm, 0), Entry::Run);
-    // An NMI to the AP: injected, and its handler is watched.
     assert!(bsp.wrmsr(ICR, 1 << 32 | 4 << 8 | 1 << 14, &mut vm));
     assert_eq!(ap.enters(&mut vm, 0), Entry::Run);
     assert_eq!(injected(&ap.v), Some((2, 2 << 8)));
@@ -1237,8 +1189,7 @@ fn an_init_ends_the_nmi_block() {
 #[test]
 fn with_other_vcpus_running_only_the_cpus_own_copy_of_the_instruction_is_decoded() {
     let mut vm = vm(2);
-    // The same fault, read from guest memory: served in a VM of one vCPU, refused in a VM of two (the
-    // other vCPU could have rewritten the bytes after the exit).
+    // The same fault from guest memory is served for one vCPU and refused for two, which could have rewritten the bytes.
     for (vcpus, served) in [(1, true), (2, false)] {
         let mut c = cpu(0, vcpus);
         long_mode(&mut c);
@@ -1256,8 +1207,6 @@ fn with_other_vcpus_running_only_the_cpus_own_copy_of_the_instruction_is_decoded
         assert!(matches!(s, Served::Mmio { access: MmioAccess { write: false, .. }, .. }), "{vcpus} vCPUs, assisted: {s:?}");
     }
 }
-
-// ── device interrupts through the IOAPIC ────────────────────────────────
 
 /// The IOAPIC window register pair for pin `n`'s redirection entry.
 fn rte_lo(n: u32) -> u32 {
@@ -1290,7 +1239,7 @@ fn a_virtio_mmio_line_reaches_the_guest_through_the_ioapic_and_is_released_by_th
     assert_eq!(hit, 1, "vCPU 0 is kicked");
     assert_eq!(c.enters(&mut vm, 0), Entry::Run);
     assert_eq!(injected(&c.v), Some((0x35, 0)));
-    // A second event before the guest's EOI is not lost: it is released by the EOI (x2APIC EOI MSR 0x80B).
+    // A second event before the guest's EOI is not lost. The EOI releases it (x2APIC EOI MSR 0x80B).
     c.v.wr32(off::EVENT_INJ, 0);
     assert_eq!(pulse_lines(&mut vm.apics, &mut vm.io, 1 << 5), 0, "level entry still outstanding");
     assert_eq!(c.enters(&mut vm, 0), Entry::Run);
@@ -1321,7 +1270,7 @@ fn a_masked_line_waits_for_the_guest_to_unmask_it_and_lines_past_the_ioapic_are_
     assert_eq!(vm.kicked & 1, 1);
     assert_eq!(c.enters(&mut vm, 0), Entry::Run);
     assert_eq!(injected(&c.v), Some((0x37, 0)), "the level line was held until the guest unmasked it");
-    // An edge entry sees one edge per raise; lines 24..64 reach nothing.
+    // An edge entry sees one edge per raise. Lines 24..64 reach nothing.
     let mut vm = self::vm(1);
     x2apic_up(&mut vm, 0);
     io_write(&mut vm, rte_lo(9), 0x39); // edge, unmasked, fixed, dest 0
@@ -1330,8 +1279,6 @@ fn a_masked_line_waits_for_the_guest_to_unmask_it_and_lines_past_the_ioapic_are_
     assert_eq!(pulse_lines(&mut vm.apics, &mut vm.io, 1 << 9), 1, "an edge entry takes every edge");
     assert_eq!(pulse_lines(&mut vm.apics, &mut vm.io, u64::MAX << 24), 0);
 }
-
-// ── INIT and startup IPIs ───────────────────────────────────────────────
 
 const ICR: u32 = 0x830;
 const ICR_INIT: u64 = 5 << 8 | 1 << 14;
@@ -1347,7 +1294,7 @@ fn the_boot_cpu_brings_up_an_ap_with_init_sipi_sipi() {
     // The AP is not run before its SIPI.
     assert_eq!(ap.s.power(), Power::WaitSipi);
     assert_eq!(ap.enters(&mut vm, 0), Entry::WaitSipi);
-    // The BSP's INIT, as AzOS's smp.rs sends it: x2APIC ICR, destination APIC ID 1 in the high half.
+    // x2APIC ICR, destination APIC ID 1 in the high half.
     assert!(bsp.wrmsr(ICR, 1 << 32 | ICR_INIT, &mut vm));
     assert_eq!(vm.kicked, 1 << 1, "vCPU 1 is the one to kick");
     assert_eq!(ap.enters(&mut vm, 0), Entry::WaitSipi, "INIT alone starts nothing");
@@ -1360,7 +1307,7 @@ fn the_boot_cpu_brings_up_an_ap_with_init_sipi_sipi() {
     assert_eq!(ap.v.rd64(off::RIP), 0);
     assert_eq!(ap.r.rdx, 0x00A0_0F11);
     assert_eq!(ap.v.check(NASID), Ok(()));
-    // The second SIPI finds it running. Mark the state to see that nothing resets it.
+    // The second SIPI finds it running. The RIP mark shows nothing reset it.
     ap.v.wr64(off::RIP, 0x1234);
     assert!(bsp.wrmsr(ICR, 1 << 32 | ICR_SIPI | 0x9A, &mut vm));
     assert_eq!(ap.enters(&mut vm, 0), Entry::Run);
@@ -1369,8 +1316,7 @@ fn the_boot_cpu_brings_up_an_ap_with_init_sipi_sipi() {
 
 #[test]
 fn an_init_and_a_sipi_sent_before_the_ap_runs_both_count() {
-    // The AP's thread may not run between the BSP's INIT and its SIPI (the
-    // guest waits 10 ms in between): the INIT's reset must not eat the SIPI.
+    // The AP may not run between INIT and SIPI (the guest waits 10 ms). The reset must not eat the SIPI.
     let mut vm = vm(2);
     x2apic_up(&mut vm, 0);
     x2apic_up(&mut vm, 1);
@@ -1402,7 +1348,6 @@ fn an_init_resets_the_ap_and_its_apic_and_sends_it_back_to_waiting() {
     vm.apics[1].msr_write(MSR_TSC_DEADLINE, 1 << 40, 0).unwrap();
     vm.apics[1].msr_write(0x83F, 0x77, 0).unwrap();
     assert!(vm.apics[1].has_work() && vm.apics[1].next_deadline().is_some(), "something to forget");
-    // A new INIT: back to waiting, the state wiped, the APIC reset.
     assert!(bsp.wrmsr(ICR, 1 << 32 | ICR_INIT, &mut vm));
     assert_eq!(ap.enters(&mut vm, 0), Entry::WaitSipi);
     assert_eq!(ap.s.power(), Power::WaitSipi);
@@ -1411,7 +1356,6 @@ fn an_init_resets_the_ap_and_its_apic_and_sends_it_back_to_waiting() {
     assert_eq!(vm.apics[1].next_deadline(), None, "the timer is gone");
     assert_eq!(vm.apics[1].msr_read(0x80F, 0), Ok(0xFF), "and the APIC is software-disabled again");
     assert!(!vm.apics[1].has_work(), "and the interrupt that was pending");
-    // And it can be started again, elsewhere.
     assert!(bsp.wrmsr(ICR, 1 << 32 | ICR_SIPI | 0x20, &mut vm));
     assert_eq!(ap.enters(&mut vm, 0), Entry::Run);
     assert_eq!(ap.v.segment(off::CS).3, 0x20000);
@@ -1435,7 +1379,6 @@ fn a_started_ap_takes_the_timer_and_the_device_interrupts_like_the_boot_cpu() {
     assert_eq!(pulse_lines(&mut vm.apics, &mut vm.io, 1 << 6), 1 << 1);
     assert_eq!(ap.enters(&mut vm, 0), Entry::Run);
     assert_eq!(injected(&ap.v), Some((0x36, 0)));
-    // The BSP does not see it.
     bsp.v.wr64(off::RFLAGS, 2 | 1 << 9);
     assert_eq!(bsp.enters(&mut vm, 0), Entry::Run);
     assert_eq!(injected(&bsp.v), None);
@@ -1449,8 +1392,6 @@ fn the_boot_cpu_is_never_made_to_wait() {
     assert_eq!(c.enters(&mut vm, 0), Entry::Run);
 }
 
-// ── memory-mapped I/O ───────────────────────────────────────────────────
-
 /// A decoded instruction without the parts a test does not care about.
 fn insn(len: u8, write: bool, size: u8, reg: u8, dest: u8, extend: Extend) -> Insn {
     Insn { len, write, size, reg, high8: false, dest, extend, imm: None }
@@ -1461,7 +1402,7 @@ fn the_mov_family_decodes_as_the_manual_encodes_it() {
     use Extend::*;
     let l = |b: &[u8]| mmio::decode(b, Mode::Long);
     // Encodings from the SDM (vol. 2, MOV, MOVZX, MOVSX, MOVSXD) and the ModRM / SIB tables.
-    // mov eax, [rdi+0x50]; mov [rdi+0x50], eax: ModRM mod=01 rm=111 reg=000, disp8.
+    // mov eax, [rdi+0x50] and the store: ModRM mod=01 rm=111 reg=000, disp8.
     assert_eq!(l(&[0x8B, 0x47, 0x50]), Some(insn(3, false, 4, 0, 4, Move)));
     assert_eq!(l(&[0x89, 0x47, 0x50]), Some(insn(3, true, 4, 0, 4, Move)));
     // mov [rax+rcx*4], r9d: REX.R, ModRM mod=00 rm=100, SIB scale=2 index=rcx base=rax.
@@ -1472,20 +1413,18 @@ fn the_mov_family_decodes_as_the_manual_encodes_it() {
     assert_eq!(l(&[0x8B, 0x04, 0x85, 0x00, 0x10, 0x00, 0x00]), Some(insn(7, false, 4, 0, 4, Move)));
     // mov r12d, [r13]: ModRM mod=01 (r13 needs a disp8), REX.R + REX.B.
     assert_eq!(l(&[0x45, 0x8B, 0x65, 0x00]), Some(insn(4, false, 4, 12, 4, Move)));
-    // mov eax, fs:[0x10]: segment override and a SIB absolute address; the override is ignored.
+    // Segment override plus a SIB absolute address. The override is ignored.
     assert_eq!(l(&[0x64, 0x8B, 0x04, 0x25, 0x10, 0x00, 0x00, 0x00]), Some(insn(8, false, 4, 0, 4, Move)));
     // 67 (address size) changes nothing about the layout in 64-bit mode.
     assert_eq!(l(&[0x67, 0x8B, 0x07]), Some(insn(3, false, 4, 0, 4, Move)));
-    // mov ax, [rdi]; mov [rdi], ax.
     assert_eq!(l(&[0x66, 0x8B, 0x07]), Some(insn(3, false, 2, 0, 2, Move)));
     assert_eq!(l(&[0x66, 0x89, 0x07]), Some(insn(3, true, 2, 0, 2, Move)));
-    // mov al, [rdi]; mov [rdi], dl; mov [rdi], sil (REX: SIL, not DH).
     assert_eq!(l(&[0x8A, 0x07]), Some(insn(2, false, 1, 0, 1, Move)));
     assert_eq!(l(&[0x88, 0x17]), Some(insn(2, true, 1, 2, 1, Move)));
+    // REX selects SIL, not DH.
     assert_eq!(l(&[0x40, 0x88, 0x37]), Some(insn(3, true, 1, 6, 1, Move)));
     // mov [rdi], ah: without REX the byte registers 4..7 are AH, CH, DH, BH.
     assert_eq!(l(&[0x88, 0x27]), Some(Insn { high8: true, ..insn(2, true, 1, 0, 1, Move) }));
-    // mov dword [rdi], 0x12345678; mov word [rdi], 0x1234; mov byte [rdi], 0x7F.
     assert_eq!(l(&[0xC7, 0x07, 0x78, 0x56, 0x34, 0x12]),
                Some(Insn { imm: Some(0x1234_5678), ..insn(6, true, 4, 0, 4, Move) }));
     assert_eq!(l(&[0x66, 0xC7, 0x07, 0x34, 0x12]), Some(Insn { imm: Some(0x1234), ..insn(5, true, 2, 0, 2, Move) }));
@@ -1493,7 +1432,6 @@ fn the_mov_family_decodes_as_the_manual_encodes_it() {
     // mov qword [rdi], -1: imm32 sign-extended to 64 bits.
     assert_eq!(l(&[0x48, 0xC7, 0x07, 0xFF, 0xFF, 0xFF, 0xFF]),
                Some(Insn { imm: Some(u64::MAX), ..insn(7, true, 8, 0, 8, Move) }));
-    // movzx eax, byte [rdi]; movzx eax, word [rdi]; movsx rax, byte [rdi]; movsx eax, word [rdi]; movsxd rax, dword [rdi].
     assert_eq!(l(&[0x0F, 0xB6, 0x07]), Some(insn(3, false, 1, 0, 4, Zero)));
     assert_eq!(l(&[0x0F, 0xB7, 0x07]), Some(insn(3, false, 2, 0, 4, Zero)));
     assert_eq!(l(&[0x48, 0x0F, 0xBE, 0x07]), Some(insn(4, false, 1, 0, 8, Sign)));
@@ -1542,14 +1480,14 @@ fn a_load_writes_the_register_the_way_the_instruction_does() {
         (r.rbx, v.rd64(off::RIP))
     };
     let all = 0xAAAA_BBBB_CCCC_DDDDu64;
-    // mov r64: all of it. mov r32: the upper half is cleared. mov r16, mov r8: the rest stays.
+    // A 64-bit move takes the whole register. A 32-bit move clears the upper half. 16-bit and 8-bit leave the rest.
     assert_eq!(run(insn(3, false, 8, 0, 8, Extend::Move), all, 0x1122_3344_5566_7788), (0x1122_3344_5566_7788, 0x1003));
     assert_eq!(run(insn(3, false, 4, 0, 4, Extend::Move), all, 0x1122_3344), (0x1122_3344, 0x1003));
     assert_eq!(run(insn(3, false, 2, 0, 2, Extend::Move), all, 0x1122), (0xAAAA_BBBB_CCCC_1122, 0x1003));
     assert_eq!(run(insn(2, false, 1, 0, 1, Extend::Move), all, 0x11), (0xAAAA_BBBB_CCCC_DD11, 0x1002));
     // AH, CH, DH, BH are bits 15:8.
     assert_eq!(run(Insn { high8: true, ..insn(2, false, 1, 0, 1, Extend::Move) }, all, 0x11), (0xAAAA_BBBB_CCCC_11DD, 0x1002));
-    // movzx / movsx into a 32-bit register clear the upper half; a sign bit extends.
+    // movzx and movsx into a 32-bit register clear the upper half. A sign bit extends.
     assert_eq!(run(insn(3, false, 1, 0, 4, Extend::Zero), all, 0x80), (0x80, 0x1003));
     assert_eq!(run(insn(3, false, 1, 0, 4, Extend::Sign), all, 0x80), (0xFFFF_FF80, 0x1003));
     assert_eq!(run(insn(4, false, 1, 0, 8, Extend::Sign), all, 0x80), (0xFFFF_FFFF_FFFF_FF80, 0x1004));
@@ -1586,8 +1524,7 @@ fn a_store_reads_the_register_or_the_immediate() {
     assert_eq!(mmio::store_value(&Insn { imm: Some(0x42), ..st(0, 4, false) }, &v, &r), 0x42);
 }
 
-/// 64-bit mode with the first 2 MiB identity-mapped by the guest's own tables
-/// (PML4 at 0x1000, PDPT at 0x2000, PD at 0x3000 with one 2 MiB leaf).
+/// 64-bit mode, first 2 MiB identity-mapped (PML4 0x1000, PDPT 0x2000, PD 0x3000, one 2 MiB leaf).
 fn long_mode(c: &mut Cpu) {
     c.ram.put64(0x1000, 0x2000 | 3);
     c.ram.put64(0x2000, 0x3000 | 3);
@@ -1600,7 +1537,6 @@ fn long_mode(c: &mut Cpu) {
     c.v.set_segment(off::CS, 0x8, 0x29B, 0xFFFF_FFFF, 0);
 }
 
-/// The guest is about to run `code` at `rip`.
 fn code_at(c: &mut Cpu, rip: u64, code: &[u8]) {
     c.ram.put(rip, code);
     c.v.wr64(off::RIP, rip);
@@ -1630,7 +1566,6 @@ fn the_guests_page_tables_are_walked_to_fetch_the_instruction() {
     let s = c.fault(VIRTIO, false, &mut vm);
     let access = MmioAccess { gpa: VIRTIO, size: 4, write: false, reg: 0, insn_len: 2 };
     assert_eq!(s, Served::Mmio { access, value: 0 });
-    // The monitor hands the device's answer back: the register is written and RIP steps past.
     assert!(c.s.finish_mmio(&mut c.v, &mut c.r, 0x7472_6976), "the magic value 'virt'");
     assert_eq!(c.v.rd64(off::RAX), 0x7472_6976);
     assert_eq!(c.v.rd64(off::RIP), 0x4002);
@@ -1725,7 +1660,6 @@ fn the_page_walk_follows_the_guests_tables() {
     c.ram.put64(pd + idx(1) * 8, pt | 3);
     c.ram.put64(pt + idx(0) * 8, 0x5000 | 3);
     assert_eq!(mmio::translate(&c.v, &c.ram, va + 0x123), Some(0x5123));
-    // Not present at any level.
     assert_eq!(mmio::translate(&c.v, &c.ram, va + 0x1000), None);
     assert_eq!(mmio::translate(&c.v, &c.ram, 0x0000_6000_0000_0000), None);
     // The 2 MiB leaf the fixture maps.
@@ -1735,7 +1669,7 @@ fn the_page_walk_follows_the_guests_tables() {
     assert_eq!(mmio::translate(&c.v, &c.ram, 0x4000_0000 + 0x12_3456), Some(0x4000_0000 + 0x12_3456));
     // Not canonical.
     assert_eq!(mmio::translate(&c.v, &c.ram, 0x0001_0000_0000_0000), None);
-    // Paging off is the identity; 32-bit paging is not walked.
+    // Paging off is the identity. 32-bit paging is not walked.
     let mut p = cpu(0, 1);
     assert_eq!(mmio::translate(&p.v, &p.ram, 0xFEC0_0000), Some(0xFEC0_0000));
     p.v.wr64(off::CR0, 0x8000_0011);
@@ -1769,8 +1703,7 @@ fn the_ioapic_window_and_the_xapic_page_are_answered_without_a_device_model() {
     let mut vm = vm(1);
     let mut c = cpu(0, 1);
     long_mode(&mut c);
-    // The guest programs pin 5 as AzOS's ioapic::route does: IOREGSEL <- 0x10 + 2*5, IOWIN <- value; twice.
-    // mov [rdi], eax (IOREGSEL at +0x00) and mov [rdi+0x10], edx (IOWIN) are both 32-bit stores.
+    // Pin 5 as ioapic::route does: IOREGSEL at +0, then IOWIN at +0x10. Both are 32-bit stores.
     let store_sel = [0x89, 0x07];
     let store_win = [0x89, 0x57, 0x10];
     let mut at = 0x4000;
@@ -1795,7 +1728,6 @@ fn the_ioapic_window_and_the_xapic_page_are_answered_without_a_device_model() {
     code_at(&mut c, at + 2, &[0x8B, 0x4F, 0x10]);
     assert_eq!(c.fault(IOAPIC_DEFAULT_BASE + 0x10, false, &mut vm), Served::Resume);
     assert_eq!(c.r.rcx, 0x35 | 1 << 15, "the redirection entry reads back");
-    // The device model raises line 5: the vector reaches the vCPU.
     x2apic_up(&mut vm, 0);
     c.v.wr64(off::RFLAGS, 2 | 1 << 9);
     assert_eq!(pulse_lines(&mut vm.apics, &mut vm.io, 1 << 5), 1);
@@ -1808,17 +1740,15 @@ fn the_xapic_page_is_served_while_the_guest_has_the_apic_in_xapic_mode() {
     let mut vm = vm(1);
     let mut c = cpu(0, 1);
     long_mode(&mut c);
-    // xAPIC mode (the reset state): the version register reads 0x0006_0014; the page is at 0xFEE00000.
+    // xAPIC mode is the reset state. The version register reads 0x0006_0014.
     code_at(&mut c, 0x4000, &[0x8B, 0x07]);
     assert_eq!(c.fault(APIC_DEFAULT_BASE + 0x30, false, &mut vm), Served::Resume);
     assert_eq!(c.v.rd64(off::RAX), 0x0006_0014);
-    // Software-enable (SVR at +0xF0) and program the TPR through mov [rdi+0x80], eax.
     c.v.wr64(off::RAX, 0x1FF);
     code_at(&mut c, 0x4010, &[0x89, 0x87, 0xF0, 0, 0, 0]);
     assert_eq!(c.fault(APIC_DEFAULT_BASE + 0xF0, true, &mut vm), Served::Resume);
     assert_eq!(vm.apics[0].mmio_read(APIC_DEFAULT_BASE + 0xF0, 4, 0), Ok(0x1FF), "the store reached the SVR");
     assert_eq!(vm.apics[0].msr_read(0x80F, 0), Err(azos_hv::vlapic::Fault), "x2APIC MSRs are not served in xAPIC mode");
-    // Once the guest moves to x2APIC the page no longer is: the access goes back to the loop.
     vm.apics[0].msr_write(MSR_APIC_BASE, APIC_DEFAULT_BASE | 1 << 8 | 1 << 11 | 1 << 10, 0).unwrap();
     code_at(&mut c, 0x4020, &[0x8B, 0x07]);
     assert!(matches!(c.fault(APIC_DEFAULT_BASE + 0x30, false, &mut vm), Served::Mmio { .. }));

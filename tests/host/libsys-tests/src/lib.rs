@@ -19,7 +19,8 @@
 // it is `#![no_std]` and its wrappers contain `ecall`, which does not
 // assemble on aarch64 -- so the pure helpers live in their own module and this
 // is that module, not a copy of it.
-#[allow(dead_code, unused_imports)]
+#[expect(dead_code, reason = "the host suite uses the pure syscall helpers without the full client API")]
+#[allow(unused_imports, reason = "cfg(test) uses the syscall helper reexports in the host suite")]
 #[path = "../../../../crates/core/libsys/src/pure.rs"]
 mod libsys;
 
@@ -27,30 +28,29 @@ mod libsys;
 // The record sinks' file ring (`userspace/lib/logstore`, `logd`'s and the
 // reference auditor's): the wire both ends share, and the pure store policy,
 // as shipped; `logd`'s own policy of what it keeps.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the log tests exercise the production wire format without console dispatch")]
 #[path = "../../../../crates/drivers/console/src/klog/wire.rs"]
 mod wire;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the log tests exercise the storage format without the daemon loop")]
 #[path = "../../../../userspace/lib/logstore/src/store.rs"]
 mod store;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the log tests exercise retention without the daemon loop")]
 #[path = "../../../../userspace/services/logd/src/keep.rs"]
 mod keep;
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises stall accounting without the daemon loop")]
 #[path = "../../../../userspace/lib/logstore/src/stall.rs"]
 mod stall;
 
 // The toolbox's `log` tool: the filter and the layout of what it prints.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises log output without the toolbox dispatcher")]
 #[path = "../../../../userspace/services/toolbox/src/log_view.rs"]
 mod log_view;
 
 // The ring-3 programs' lock for a shared static, as shipped. Its one syscall,
 // the yield of a contended `lock`, is the host's.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises the shared lock through a scheduler stub")]
 #[path = "../../../../crates/core/libsys/src/lock.rs"]
 mod lock;
-#[allow(dead_code)]
 fn yield_now() {
     std::thread::yield_now();
 }
@@ -58,7 +58,7 @@ fn yield_now() {
 
 // The priority-inheriting lock, as shipped. Its three system calls are the
 // model kernel's below.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises the shared PI lock through a futex shim")]
 #[path = "../../../../crates/core/libsys/src/pi.rs"]
 mod pi;
 
@@ -66,7 +66,6 @@ mod pi;
 /// calling thread [`pi_kernel::NAME`] would: a free word is taken for it, a
 /// held one would put it to sleep (answered `Again` here), and its own word is
 /// let go. Each call is counted.
-#[allow(dead_code)]
 mod pi_kernel {
     use core::sync::atomic::{AtomicU32, Ordering};
     use std::cell::Cell;
@@ -110,19 +109,15 @@ mod pi_kernel {
         }
     }
 }
-#[allow(dead_code)]
 fn status_of(r: isize) -> Result<(), azos_abi::error::Status> {
     if r >= 0 { Ok(()) } else { Err(azos_abi::error::Status::from_syscall_ret(r as i64).unwrap_or(azos_abi::error::Status::Invalid)) }
 }
-#[allow(dead_code)]
 fn futex_trylock_pi_addr(addr: usize) -> isize {
     pi_kernel::trylock(addr)
 }
-#[allow(dead_code)]
 fn futex_lock_pi_addr(addr: usize, _timeout_ns: u64) -> isize {
     pi_kernel::lock(addr)
 }
-#[allow(dead_code)]
 fn futex_unlock_pi_addr(addr: usize) -> isize {
     pi_kernel::unlock(addr)
 }

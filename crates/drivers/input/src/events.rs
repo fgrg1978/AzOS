@@ -1,60 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The ring of input events no driver turned into a console byte.
+//! Events a driver did not turn into a console byte.
 //!
-//! Mouse buttons and axes, the wheel, tablet positions, the modifier keys and
-//! keys with no byte: packed with [`azos_input_wire::event::pack`] and
-//! published here by whichever driver saw them (the PS/2 driver and
-//! virtio-input, on every ISA, in the same word format).
+//! Mouse motion and buttons, the wheel, tablet positions, modifiers, and keys
+//! with no byte are packed with [`azos_input_wire::event::pack`]. PS/2 and
+//! virtio-input publish that same word on every ISA.
 //!
-//! **The consumer is the ring-3 terminal server** (`userspace/services/termd`).
-//! The ring lives in a kernel-owned memory object that `kernel/src/boot`
-//! creates ([`install`]) and the server maps through its topology row
-//! (`MemObj input.events`): the producers write the slots and the head through
-//! the kernel's direct map, the server reads them and moves the tail. No
-//! system call moves an event. The layout is `azos_rings::region::SpscRing`,
-//! the contract both sides compile.
+//! `userspace/services/termd` reads the ring. Boot creates the region
+//! ([`install`]); termd maps `MemObj input.events`. Producers write the slots
+//! and the head through the kernel's direct map. Termd advances the tail. No
+//! syscall carries an event. Both sides use `azos_rings::region::SpscRing`.
 //!
-//! **The stream.** The region holds a second ring after the first (Kconfig
-//! `INPUTD`): every event of every input device, keys that became console
-//! bytes included ([`observe`]), for the ring-3 input server
-//! (`userspace/services/inputd`), which delivers them to the holder of the
-//! focus. Its consumer is a different task from the terminal server, with a
-//! wake of its own: it announces a sleep on the stream's consumer flag and
-//! waits on the stream's head word (a futex keyed by the region), and the push
-//! that finds the announcement calls the waker [`install`] was given (the
-//! kernel's `notify_wake_kernel` on the region), after the lock is released.
-//! So a key reaches the holder as soon as the server runs, with no timer.
+//! Kconfig `INPUTD` adds a second ring: every event, keys that became console bytes included
+//! ([`observe`]), for `userspace/services/inputd`. It arms the stream's consumer flag and
+//! futex-waits on the stream head; a push that sees the flag calls the waker [`install`]
+//! stored, after the lock is dropped.
 //!
-//! **The focus word** is the input server's decision of who the keyboard and
-//! the pointer belong to: 0 the console, else the generation of the task that
-//! holds the focus. It is in a page of its own (`MemObj input.focus`), not in
-//! this region: the terminal server maps this one read-write, and the word must
-//! be the input server's alone to write. The producers read it for each event
-//! ([`console_holds`]) and route by it (`keymap::route`); every stream word of
-//! an event the console was given is marked (`STREAM_CONSOLE`), so the server
-//! never hands it to a holder as well. The Secure Attention chord resets it to
-//! the console here ([`attention`]), before the server has seen the chord.
-//! Without `INPUTD` there is no such page and the console holds the keyboard.
+//! The focus word is 0 for the console, or the generation of the task that holds the
+//! keyboard and pointer. It sits in `MemObj input.focus`, not in this region, so termd
+//! cannot write it. Producers read it on each event ([`console_holds`], `keymap::route`).
+//! [`attention`] clears it on the Secure Attention chord. Without `INPUTD` there is no
+//! focus page and the console keeps both devices.
 //!
-//! The ring has one producer and two drivers (virtio-input's interrupt arm
-//! and the PS/2 one) may run on different CPUs, so [`publish`] takes one lock
-//! around the push. Producers run in interrupt context with interrupts off, so
-//! the hold is a few instructions and never spans an enabled interrupt. A full
-//! ring refuses the newest event ([`publish`] says so); the producer counts
-//! the loss (`ring_drops`) and adds it to a counter in the region, after the
-//! ring (`azos_input_wire::event::DROPS_OFFSET`): the consumer builds state
-//! from the events (modifiers held, buttons down), and a dropped release would
-//! leave it stuck, so it resynchronizes when the counter moves.
+//! The ring is single-producer, but virtio-input and PS/2 can interrupt on different CPUs,
+//! so [`publish`] holds one lock across the push (a few instructions, interrupts off).
+//! A full ring drops the newest event and counts it in `ring_drops` and in the counter after
+//! the ring (`azos_input_wire::event::DROPS_OFFSET`); consumers resync when it moves.
 //!
-//! **The wake.** The server has one task and waits for console bytes and for
-//! these events in the same call (`LOG_CONSOLE_WAIT`), so it announces itself
-//! on the ring's consumer flag before it sleeps there
-//! (`SpscRing::consumer_sleep`) and withdraws it when the wait returns. The
-//! first push after the announcement says so ([`Pushed::Wake`]); the driver
-//! then nudges the console wait (`azos_console::uart::rx_nudge`) and wakes
-//! the parked reader like it does for a console byte. A push while the server
-//! is awake owes nothing, so an idle terminal is not woken by a timer.
+//! Termd sleeps on console bytes and these events in one `LOG_CONSOLE_WAIT`. It arms
+//! `SpscRing::consumer_sleep`; the first push after that returns [`Pushed::Wake`] and the
+//! driver wakes the parked reader. A push while termd is awake asks for no wake.
 
 use azos_input_wire::event::{
     DROPS_OFFSET, FOCUS_OFFSET, REGION_TOTAL, RING_CAP, STREAM_CAP, STREAM_CONSOLE, STREAM_DROPS_OFFSET, STREAM_OFFSET,
@@ -63,29 +38,29 @@ use azos_rings::region::{RingStep, SpscRing};
 use azos_sync::SpinLock;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-// The drop counter sits right after the ring: the wire crate names the offset
-// without the rings crate. The stream ring follows it, with its own counter.
+// Offsets come from the wire crate, which does not see the ring type. The
+// asserts check the sizes, 64-byte alignment of the stream, and that the
+// region fits in one page.
 const _: () = assert!(DROPS_OFFSET == SpscRing::bytes(RING_CAP));
 const _: () = assert!(STREAM_DROPS_OFFSET == STREAM_OFFSET + SpscRing::bytes(STREAM_CAP));
 const _: () = assert!(STREAM_OFFSET % 64 == 0 && REGION_TOTAL <= 4096);
 
-/// Bytes the region occupies: both rings and both drop counters.
+/// Bytes of the region: both rings and both drop counters.
 pub const RING_BYTES: usize = REGION_TOTAL;
 
-/// Bytes of the focus word's page that are used (`azos_input_wire::event::FOCUS_BYTES`).
+/// Used bytes of the focus page (`azos_input_wire::event::FOCUS_BYTES`).
 pub const FOCUS_BYTES: usize = azos_input_wire::event::FOCUS_BYTES;
 
-/// Wakes up to `n` waiters on the word at `offset` of the region `obj`: the
-/// kernel's `notify_wake_kernel`, which an interrupt handler may call.
+/// Wake up to `n` waiters on the word at `offset` in region `obj`.
+/// This is the kernel's `notify_wake_kernel`. An interrupt handler may call it.
 pub type Waker = fn(obj: u32, offset: u32, n: u32) -> u32;
 
 fn no_waker(_: u32, _: u32, _: u32) -> u32 {
     0
 }
 
-/// The installed region: its base in the kernel's direct map (0 until
-/// [`install`]), the focus word's page (0: none, the console holds the
-/// keyboard), the region's reference and the waker of the stream's consumer.
+/// Installed region. `base` is the kernel direct map, 0 until [`install`].
+/// `focus` is the focus page, 0 when there is none and the console holds the keyboard.
 #[derive(Clone, Copy)]
 struct Region {
     base: usize,
@@ -96,12 +71,11 @@ struct Region {
 
 static BASE: SpinLock<Region> = SpinLock::new(Region { base: 0, focus: 0, obj: 0, wake: no_waker });
 
-/// Make `base` (at least [`RING_BYTES`] of zeroed, 64-byte aligned memory the
-/// kernel owns for good) the event ring, and zero its header; `obj` is the
-/// region's reference, which `wake` takes to wake the stream's consumer.
-/// `focus` is the focus word's page (at least [`FOCUS_BYTES`], the same
-/// conditions; 0 when the build has no input server). Boot, once, before the
-/// interrupt lines of the input devices are enabled.
+/// Point the event ring at `base`: at least [`RING_BYTES`] of zeroed, 64-byte
+/// aligned memory the kernel owns for good. The headers are cleared. `obj` is
+/// the region reference `wake` uses for the stream's consumer. `focus` is the
+/// focus page (at least [`FOCUS_BYTES`], under the same rules) or 0 when the
+/// build has no input server. Once, at boot, before the input lines are enabled.
 ///
 /// # Safety
 /// `base` and `focus` must satisfy the above and stay valid and mapped for the
@@ -126,17 +100,15 @@ pub unsafe fn install(base: usize, focus: usize, obj: u32, wake: Waker) -> bool 
     true
 }
 
-/// The word at `off` of the region at `base` (the event region or the focus
-/// word's page).
 fn word(base: usize, off: usize) -> &'static AtomicU32 {
     // SAFETY: `install` checked the base, the regions are as long as its
     // contract says and never freed; every offset used is inside them.
     unsafe { &*((base + off) as *const AtomicU32) }
 }
 
-/// Does the console hold the keyboard and the pointer (the focus word is 0)?
-/// Always without Kconfig `INPUTD` (there is no one else to give them to, and
-/// no focus page) and before the region exists.
+/// True when the console holds the keyboard and the pointer.
+/// Also true with `INPUTD` off (no focus page, nobody else to give the devices
+/// to), before a focus page is installed, and when the focus word itself is 0.
 pub fn console_holds() -> bool {
     if !azos_limits::INPUTD {
         return true;
@@ -145,10 +117,9 @@ pub fn console_holds() -> bool {
     g.focus == 0 || word(g.focus, FOCUS_OFFSET).load(Ordering::Acquire) == 0
 }
 
-/// The Secure Attention chord was pressed: the keyboard is the console's from
-/// this event on, whoever held the focus. The input server, which sees the
-/// chord in the stream, takes the focus from its holder and keeps the word at
-/// 0; this is the half that does not depend on it.
+/// The Secure Attention chord was pressed. The focus word goes back to the
+/// console from this event on, whoever held it. Inputd also drops the holder's
+/// focus when it sees the chord. This path does not wait for that.
 pub fn attention() {
     if !azos_limits::INPUTD {
         return;
@@ -159,15 +130,14 @@ pub fn attention() {
     }
 }
 
-/// What [`publish`] did.
+/// What one [`publish`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pushed {
-    /// The ring is full, or there is none yet: the event is lost.
+    /// The ring is full, or there is none yet. The event is gone.
     Lost,
-    /// In the ring; the consumer is awake or will look before it sleeps.
+    /// In the ring. The consumer is awake, or will look before it sleeps.
     Kept,
-    /// In the ring, and the consumer had announced it was asleep: the caller
-    /// wakes it.
+    /// In the ring, and the consumer had armed a sleep. The caller wakes it.
     Wake,
 }
 
@@ -183,16 +153,15 @@ impl Pushed {
     }
 }
 
-/// Put `word` into the stream ring of the region at `base`; a full ring drops
-/// it and counts it. `Some(offset)`: the consumer had announced a sleep, wake
-/// it on the word at that offset of the region. (Public for the host suite,
-/// which drives it without the Kconfig switch.)
+/// Push `word` onto the stream ring at `base`. A full ring drops it and counts
+/// the drop. `Some(offset)` means the consumer armed a sleep: wake the word at
+/// that offset. Public so the host suite can drive it with `INPUTD` off.
 pub fn stream_push(base: usize, word: u64) -> Option<u32> {
     let ring = SpscRing { base: base + STREAM_OFFSET, cap: STREAM_CAP };
     match ring.try_push(word) {
         RingStep::Blocked => {
             let d = self::word(base, STREAM_DROPS_OFFSET);
-            // Written under the lock by the one producer at a time.
+            // The caller holds the lock, so only one producer updates this.
             d.store(d.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
             None
         }
@@ -201,15 +170,15 @@ pub fn stream_push(base: usize, word: u64) -> Option<u32> {
     }
 }
 
-/// The stream word of `word`: marked when the console was given the event.
+/// `word` with `STREAM_CONSOLE` set when the console was given the event.
 const fn tagged(word: u64, console: bool) -> u64 {
     if console { word | STREAM_CONSOLE } else { word }
 }
 
-/// Offer one packed key event that is not for the first ring to the stream:
-/// one the console took as a byte or swallowed (the release of a key that made
-/// one; `console` true), or one withheld from the console because a task holds
-/// the focus (`console` false). Only with Kconfig `INPUTD`.
+/// Offer one packed event to the stream, not the terminal ring. The console
+/// took it as a byte or swallowed the release (`console` true), or a task
+/// holds the focus and the console must not see it (`console` false).
+/// No-op without Kconfig `INPUTD`.
 pub fn observe(word: u64, console: bool) {
     if !azos_limits::INPUTD {
         return;
@@ -223,9 +192,9 @@ pub fn observe(word: u64, console: bool) {
     }
 }
 
-/// Publish one packed event: into the ring the terminal server drains and, with
-/// Kconfig `INPUTD`, into the stream (`console`: the console holds the focus,
-/// so the stream's copy is marked as the console's).
+/// Publish one packed event on the ring termd drains, and with Kconfig
+/// `INPUTD` on the stream too. `console` means the console holds the focus,
+/// and the stream copy is tagged as the console's.
 pub fn publish(word: u64, console: bool) -> Pushed {
     let g = BASE.lock();
     let r = *g;
@@ -237,7 +206,7 @@ pub fn publish(word: u64, console: bool) -> Pushed {
     let pushed = match ring.try_push(word) {
         RingStep::Blocked => {
             let d = self::word(r.base, DROPS_OFFSET);
-            // Written under the lock by the one producer at a time.
+            // The caller holds the lock, so only one producer updates this.
             d.store(d.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
             Pushed::Lost
         }

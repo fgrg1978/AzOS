@@ -1,27 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The MCP2515 at boot (Kconfig `CAN_MCP2515`): find it in the device tree,
-//! probe it on its chip select and hand it to the CAN controller
-//! (`azos_drv_bus::can`), which serves the `Can` interface with it.
-//!
-//! The node is the Linux binding's (`microchip,mcp2515`): `reg` is the chip
-//! select on spi.`CAN_MCP2515_SPI_BUS`, `clocks` (a `fixed-clock`) or the
-//! node's own `clock-frequency` the oscillator, `spi-max-frequency` the SPI
-//! clock (at most the part's 10 MHz), `interrupt-parent` + `interrupts` (or
-//! `interrupts-extended`) the INT line. The line is used when its parent is
-//! the board's GPIO controller (the one the hardware bus bound the `gpio`
-//! driver to): the `can-svc` task then reads its level before it spends a
-//! SPI transfer. Otherwise the chip is polled.
-//!
-//! The chip starts listen-only at `CAN_MCP2515_BITRATE` and joins the bus
-//! after its first good frame (`azos_drv_bus::mcp2515`).
-//!
-//! Every refusal leaves the chip off the bus and says why: no oscillator
-//! rate (a guessed one puts error frames on a live bus), a board with no SPI
-//! controller driver, a chip select that cannot frame a receive buffer in one
-//! transfer (a controller's own line frames one FIFO: the PL022's 8 bytes),
-//! nothing that answers as an MCP2515 out of reset, a bitrate the oscillator
-//! cannot make.
+//! Probe the MCP2515 (`microchip,mcp2515`) and hand it to the CAN controller.
+//! `reg` selects the chip on `CAN_MCP2515_SPI_BUS`. The probe requires the
+//! oscillator rate from a fixed clock or `clock-frequency` to set the CAN bit
+//! timing. [`Binding`] caps the requested SPI clock at the chip's limit.
+//! The service task checks INT before polling if the board GPIO supplies it.
+//! The chip starts listen-only at `CAN_MCP2515_BITRATE` and joins on a clean
+//! frame, an explicit bitrate setting, or a recovery request.
 
 use azos_devif::Spi as _;
 use azos_drv_bus::can::{self, LinePin, Timebase};
@@ -36,8 +21,7 @@ fn find(fdt: &Fdt<'_>) -> Option<NodeId> {
     fdt.ancestors(n)?.as_slice().iter().all(|&a| fdt.is_available(a)).then_some(n)
 }
 
-/// The board GPIO pin the INT line is, when its parent is the controller the
-/// `gpio` driver is bound to.
+/// The board GPIO pin of the INT line, when its parent is the controller the `gpio` driver is bound to.
 fn int_pin(fdt: &Fdt<'_>, spec: IntSpec) -> Option<u32> {
     let parent = fdt.by_phandle(spec.parent)?;
     if !fdt.has_prop(parent, "gpio-controller") {
@@ -79,8 +63,7 @@ pub(crate) fn probe_mcp2515(dtb_ptr: usize) {
         kprintln!("[CAN] MCP2515 node (cs {}) but nothing answers spi.{}.{}: not started", cs, bus, cs);
         return;
     }
-    // A buffer is one instruction, and a controller's own chip select frames
-    // one FIFO: below that every frame transfer would be refused.
+    // Chip select must stay asserted across the opcode and the entire MCP2515 buffer.
     let need = 1 + azos_drv_bus::mcp2515::map::BUF_BYTES;
     if let Some(n) = azos_drv_bus::spi::spi_frame_max(bus, cs as u8).filter(|&n| n < need) {
         kprintln!("[CAN] MCP2515 on spi.{}.{}: the chip select frames {} bytes, a buffer takes {} \
@@ -92,9 +75,8 @@ pub(crate) fn probe_mcp2515(dtb_ptr: usize) {
         azos_records::kwarn!("[CAN] spi.{}.{}: the controller refused mode 0: MCP2515 not started", bus, cs);
         return;
     }
-    // A controller that cannot take the part's clock keeps the one it has; a
-    // clock below the SPI floor (Kconfig SPI_MIN_SCLK_HZ) is final: the part
-    // may not take the default.
+    // A controller that cannot take this clock keeps its own. Below the SPI
+    // floor (`SPI_MIN_SCLK_HZ`) the refusal is final: the part may not accept that default.
     let speed = port.set_speed(b.spi_hz.clamp(azos_devif::spi::SPEED_MIN_HZ, azos_devif::spi::SPEED_MAX_HZ));
     if azos_drv_bus::spi::clock_refusal_is_final(speed.code) {
         azos_records::kwarn!("[CAN] spi.{}.{}: {} Hz is below the SPI clock floor: MCP2515 not started", bus, cs, b.spi_hz);
@@ -117,8 +99,7 @@ pub(crate) fn probe_mcp2515(dtb_ptr: usize) {
     }
 }
 
-/// The `can-svc` task: one service step of the chip every
-/// `CAN_MCP2515_POLL_US`.
+/// Run one service step of the chip every `CAN_MCP2515_POLL_US`.
 pub(crate) fn can_service_task(_: usize) {
     use azos_time::{freq, now};
     loop {

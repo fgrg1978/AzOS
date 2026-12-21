@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Pins the board controller keeps for the kernel. Thermal drives the fan
-//! supply and reads the tachometer. A `Gpio` endpoint never reaches a claimed
-//! pin, whatever capability its holder has.
-//!
-//! Claimed once, at probe, and not given back.
+//! Pins the board keeps (fan supply and tachometer). A `Gpio` endpoint never reaches one, whatever capability its holder has. Claimed once, at probe, and not given back.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
 static CLAIMED: AtomicU64 = AtomicU64::new(0);
 
-/// Take `pin`. `false` if it does not fit in the mask, or someone already has it.
+/// `false` when `pin` does not fit the mask, or someone already claimed it.
 pub fn claim(pin: u32) -> bool {
     let Some(bit) = 1u64.checked_shl(pin) else {
         return false;

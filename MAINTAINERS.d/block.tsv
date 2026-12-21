@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# block: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+crates/drivers/{block,nvme,scsi}/**	block
+tests/host/nvme-tests/**	block
+kernel/src/boot/{boot_disk,blk_ktests}.rs	block
+tests/host/scsi-tests/**	block
+Documentation/storage.md	block
+tools/image/{make_parted_disk,fat_damage_image,blklog_crash_image}.py	block
+tools/gate/rows/block.{sh,tsv,d/**}	block
+tools/gate/ci/area/block.sh	block
+tools/lint/areas/block/**	block

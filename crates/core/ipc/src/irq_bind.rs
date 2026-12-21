@@ -7,7 +7,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::port::{port_live_epoch, port_queue_event_bound, PortCapError, PortEvent};
+use crate::port::{port_live_epoch, port_post_event_bound, PortCapError, PortEvent, PortPost};
 use azos_abi::syscall_nr::PORT_EVENT_IRQ;
 use azos_decision::{Rule, Verdict};
 use azos_irq::lines::{self, line_released, StoreError, IRQ_BINDINGS};
@@ -100,7 +100,24 @@ pub fn irq_bind_port(
     key: u64,
     route: Route,
 ) -> Result<Bound, BindError> {
-    bind(irq, owner_task, port_ref, key, route, azos_limits::IRQ_THREADED)
+    bind_ring3(irq, owner_task, port_ref, key, route, azos_limits::IRQ_THREADED)
+}
+
+/// [`bind`] for a ring-3 handler: a refusal is recorded.
+fn bind_ring3(irq: u32, owner_task: u32, port_ref: u32, key: u64, route: Route, threaded: bool) -> Result<Bound, BindError> {
+    bind(irq, owner_task, port_ref, key, route, threaded).inspect_err(|e| bind_refused(owner_task, irq, e))
+}
+
+/// `line-grant` `why`: 7 no hard reservation, 8 not the reservation's CPU, 9 another task binds the line, 10 the table is full.
+fn bind_refused(tid: u32, line: u32, e: &BindError) {
+    let why = match e {
+        BindError::Budget(_) => 7,
+        BindError::Route => 8,
+        BindError::Busy => 9,
+        BindError::Port(PortCapError::Full) => 10,
+        BindError::Port(_) | BindError::NoMsi => return,
+    };
+    line_refused(tid, line, why);
 }
 
 /// [`irq_bind_port`] on a reservation whatever `IRQ_THREADED` says: the
@@ -173,6 +190,7 @@ fn bind(
         hw: msi.map_or(0, |(m, _)| m.id),
         moved: false,
         msi_dropped: 0,
+        drops: 0,
     };
     match store(fresh) {
         // A replaced binding gave up its place on the owner's SC.
@@ -349,7 +367,7 @@ pub fn irq_bindings_of(irq: u32) -> usize {
     IRQ_BINDINGS.lock_irqsave().iter().filter(|b| b.active && b.irq == irq).count()
 }
 
-/// Port deliveries dropped for a stale binding reference since boot.
+/// Port deliveries dropped since boot: a stale binding reference, or a full port queue.
 pub fn irq_port_drops() -> u32 {
     IRQ_PORT_DROPS.load(Ordering::Relaxed)
 }
@@ -491,7 +509,7 @@ fn msi_take(owner: u32, slot: u32, cpu: u32) -> Result<(Msi, bool), BindError> {
         msi_unissue(slot, id, kept.is_some());
         return Err(BindError::Route);
     }
-    match (ops.message)(id, cpu) {
+    match (ops.message)(id, cpu, azos_arch_api::MSI_RID_NONE) {
         Some((address, data)) => Ok((Msi { address, data, id }, kept.is_some())),
         None => {
             msi_unissue(slot, id, kept.is_some());
@@ -552,7 +570,12 @@ pub fn irq_grant_msi_cap(
     crate::cap_store::grant::<crate::cap::targets::Irq>(tid, perms, MSI_LINE | k)
 }
 
+/// How many times in a row the kernel gives a line back after a full queue dropped its event, until its owner ACKs. Past it the line stays
+/// masked: an owner that does not drain cannot make a level line fire without end.
+pub const FULL_QUEUE_REARMS: u32 = 8;
+
 /// After the line was masked and completed: mark the binding in service and queue one `PORT_EVENT_IRQ`. A delivery that raced an unbind is dropped.
+/// An event a full queue drops would never be ACKed, so the line is ACKed here, at most [`FULL_QUEUE_REARMS`] times until the owner ACKs (a throttled owner still holds it): it fires again for the owner to find the queue drained.
 pub fn irq_dispatch(irq: u32) {
     // The binding is read under the lock and the event queued after it:
     // `port_queue_event_bound` takes the port's own lock.
@@ -564,7 +587,9 @@ pub fn irq_dispatch(irq: u32) {
         b.in_service = true;
         (b.port, b.epoch, b.key, b.cpu, b.owner_task)
     };
-    queue(port, epoch, key, irq, cpu);
+    if queue(port, epoch, key, irq, cpu) == PortPost::Full {
+        let _ = lines::rearm_dropped(&azos_irq::CHIP, irq, owner, FULL_QUEUE_REARMS);
+    }
     if azos_sched::scheduler::freezer::pending() {
         azos_sched::scheduler::freezer::irq_delivered(owner);
     }
@@ -595,7 +620,7 @@ pub fn irq_msi_dispatch(hw: u32) -> bool {
         }
         return false;
     };
-    let queued = queue(port, epoch, key, irq, cpu);
+    let queued = queue(port, epoch, key, irq, cpu) == PortPost::Queued;
     if azos_sched::scheduler::freezer::pending() {
         azos_sched::scheduler::freezer::irq_delivered(owner);
     }
@@ -608,11 +633,11 @@ fn msi_is_kept(vector: u32) -> bool {
 }
 
 /// Queue the event of a delivery on its binding's port.
-fn queue(port: u32, epoch: u32, key: u64, irq: u32, cpu: u32) -> bool {
+fn queue(port: u32, epoch: u32, key: u64, irq: u32, cpu: u32) -> PortPost {
     queue_coded(port, epoch, key, irq, cpu, 0)
 }
 
-fn queue_coded(port: u32, epoch: u32, key: u64, irq: u32, cpu: u32, code: u16) -> bool {
+fn queue_coded(port: u32, epoch: u32, key: u64, irq: u32, cpu: u32, code: u16) -> PortPost {
     // The event carries the CPU the line is routed to (`PortEvent::cpu`): where
     // the handler, pinned there under `IRQ_THREADED`, is woken.
     let event = PortEvent { key, source_type: PORT_EVENT_IRQ, source_id: irq, code, cpu: cpu as u8 };
@@ -621,14 +646,12 @@ fn queue_coded(port: u32, epoch: u32, key: u64, irq: u32, cpu: u32, code: u16) -
     azos_sched::wake_irq_enter(irq);
     // Queues and wakes the port's sleepers only when the reference and its
     // epoch still name the live port.
-    let queued = port_queue_event_bound(port, epoch, event);
+    let posted = port_post_event_bound(port, epoch, event);
     azos_sched::wake_irq_leave();
-    if queued {
-        true
-    } else {
+    if posted != PortPost::Queued {
         IRQ_PORT_DROPS.fetch_add(1, Ordering::Relaxed);
-        false
     }
+    posted
 }
 
 /// `PortEvent::code` of an MSI binding whose vector was moved to another CPU
@@ -644,7 +667,7 @@ pub fn post_moved() {
     let mut moved = [(0u32, 0u32, 0u64, 0u32, 0u32); MAX_IRQ_BINDINGS];
     let n = lines::take_moved(&mut moved);
     for &(port, epoch, key, irq, cpu) in &moved[..n] {
-        queue_coded(port, epoch, key, irq, cpu, IRQ_EVENT_MOVED);
+        let _ = queue_coded(port, epoch, key, irq, cpu, IRQ_EVENT_MOVED);
     }
 }
 
@@ -834,6 +857,91 @@ mod tests {
         assert_eq!(port::port_wait_end(slot, OTHER, new).err(), Some(PortCapError::Empty));
     }
 
+    fn fill_queue(r: u32) {
+        for k in 0..port::PORT_MAX_SOURCES as u64 {
+            port::port_queue_event_ref(r, PortEvent { key: k, source_type: PORT_EVENT_IRQ, source_id: 0, code: 0, cpu: 0 })
+                .expect("room");
+        }
+    }
+
+    /// A delivery that finds the port's queue full is dropped and counted, and
+    /// its line is ACKed at the controller: the owner would never ACK an event it
+    /// never received, so the line would stay masked for good. A delivery that
+    /// queues keeps the line masked until the owner's ACK, and one to a port that
+    /// is gone leaves it as it was.
+    ///
+    /// **Canary.** Drop the `ack_unmask` after a `Full` post in `irq_dispatch`:
+    /// the line stays masked and in service.
+    #[test]
+    fn full_queue_drop_acks_line() {
+        let _g = setup();
+        let r = port::port_create_ref(OWNER as usize).expect("create");
+        assert!(bind_plain(IRQ, OWNER, r, 0xAB).is_ok());
+        irq_dispatch(IRQ);
+        assert!(__irq_binding_for_tests(IRQ).unwrap().in_service);
+        assert!(controller().is_empty(), "a queued delivery leaves the line masked until the ACK");
+        assert_eq!(irq_ack(IRQ, OWNER), Ack::Unmask);
+        assert_eq!(key_of(r), Ok((0xAB, PORT_EVENT_IRQ, IRQ)));
+
+        fill_queue(r);
+        assert_eq!(port::port_queue_drops(), 0);
+        irq_dispatch(IRQ);
+        assert_eq!(irq_port_drops(), 1);
+        assert_eq!(port::port_queue_drops(), 1);
+        assert!(!__irq_binding_for_tests(IRQ).unwrap().in_service, "the dropped event left the line in service");
+        assert_eq!(controller(), vec![("unmask", IRQ)], "the line was not given back to the controller");
+
+        port::port_destroy(PORT.idx(r));
+        irq_dispatch(IRQ);
+        assert!(controller().is_empty(), "a port that is gone is not a full one");
+        assert!(__irq_binding_for_tests(IRQ).unwrap().in_service);
+    }
+
+    /// The re-armed line of a full queue honours the owner's budget: a throttled
+    /// owner's line stays masked and is held for the replenishment.
+    #[test]
+    fn throttled_full_queue_line_held() {
+        let _g = setup();
+        azos_sched::shim_rt_set(OWNER, Ok((0, false)));
+        let r = port::port_create_ref(OWNER as usize).expect("create");
+        assert!(bind_budgeted(IRQ, OWNER, r, 0xAB, Route::Any(0)).is_ok());
+        irq_sc_throttle(&CHIP, OWNER, true);
+        let _ = controller();
+        fill_queue(r);
+        irq_dispatch(IRQ);
+        assert!(controller().is_empty(), "a throttled owner's line was unmasked");
+        assert!(__irq_binding_for_tests(IRQ).unwrap().held);
+        irq_sc_throttle(&CHIP, OWNER, false);
+        assert_eq!(controller(), vec![("unmask", IRQ)], "the replenishment gives the line back");
+    }
+
+    /// An owner that never drains does not get a line that fires without end: the kernel gives it back
+    /// [`FULL_QUEUE_REARMS`] times, then it stays masked and in service until the owner's own ACK.
+    ///
+    /// **Canary.** Drop the `drops >= limit` check in `lines::rearm_dropped`: the line is unmasked after
+    /// every drop and the bound assertion goes red. Reset `drops` in no ACK: the last assertion goes red.
+    #[test]
+    fn full_queue_rearms_are_bounded() {
+        let _g = setup();
+        let r = port::port_create_ref(OWNER as usize).expect("create");
+        assert!(bind_plain(IRQ, OWNER, r, 0xAB).is_ok());
+        fill_queue(r);
+        for n in 0..FULL_QUEUE_REARMS {
+            irq_dispatch(IRQ);
+            assert_eq!(controller(), vec![("unmask", IRQ)], "re-arm {n} was refused");
+            assert!(!__irq_binding_for_tests(IRQ).unwrap().in_service);
+        }
+        irq_dispatch(IRQ);
+        assert!(controller().is_empty(), "the line was given back past the bound");
+        assert!(__irq_binding_for_tests(IRQ).unwrap().in_service, "a held line is in service");
+        irq_dispatch(IRQ);
+        assert!(controller().is_empty());
+        assert_eq!(irq_ack(IRQ, OWNER), Ack::Unmask, "the owner's ACK re-arms the line");
+        assert!(!__irq_binding_for_tests(IRQ).unwrap().in_service);
+        irq_dispatch(IRQ);
+        assert_eq!(controller(), vec![("unmask", IRQ)], "the owner's ACK did not reset the count");
+    }
+
     /// A binding is not reached by the per-slot wrap sweep (`objref` clears
     /// `Cap<Port>` entries, not bindings), so after that slot's own wrap a
     /// later port at the same index can draw the very same packed reference;
@@ -893,6 +1001,42 @@ mod tests {
             "a full table"
         );
         assert!(bind_plain(IRQ, OWNER, r, 4).is_ok(), "a repeat bind takes no new slot");
+    }
+
+    /// A ring-3 bind that is refused leaves a `line-grant` record with its cause: no hard reservation (7), another CPU than the reservation's (8),
+    /// a line another task binds (9), a full table (10). A bind that succeeds, and the kernel thread's own bind, leave none.
+    ///
+    /// **Canary.** `line-grant-silent-canary`: no refusal leaves a record.
+    #[test]
+    fn a_refused_bind_is_recorded() {
+        let _g = setup();
+        let (tid, other) = (61, 62);
+        let r = port::port_create_ref(tid as usize).expect("create");
+        let bind = |irq, owner, route, threaded| bind_ring3(irq, owner, r, 1, route, threaded);
+        assert!(matches!(bind(IRQ, tid, Route::Any(0), true), Err(BindError::Budget(_))));
+        assert_eq!(records(Rule::LineGrant, Verdict::Refuse, tid, 7), 1, "a handler with no hard reservation");
+        if azos_limits::IRQ_THREADED {
+            assert!(irq_bind_port(IRQ + 2, 64, r, 1, Route::Any(0)).is_err());
+            assert_eq!(records(Rule::LineGrant, Verdict::Refuse, 64, 7), 1, "the entry point sys_irq_bind calls");
+        }
+
+        azos_sched::shim_rt_set(tid, Ok((3, false)));
+        assert_eq!(bind(IRQ, tid, Route::Cpu(1), true), Err(BindError::Route));
+        assert_eq!(records(Rule::LineGrant, Verdict::Refuse, tid, 8), 1, "another CPU than the reservation's");
+        assert!(bind(IRQ, tid, Route::Cpu(3), true).is_ok());
+        assert_eq!(records(Rule::LineGrant, Verdict::Refuse, tid, 7) + records(Rule::LineGrant, Verdict::Refuse, tid, 8), 2, "a bind that holds leaves no record");
+
+        assert_eq!(bind(IRQ, other, Route::Any(0), false), Err(BindError::Busy));
+        assert_eq!(records(Rule::LineGrant, Verdict::Refuse, other, 9), 1, "a line another task binds");
+
+        for irq in 100..100 + (MAX_IRQ_BINDINGS as u32 - 1) {
+            assert!(bind(irq, other, Route::Any(0), false).is_ok(), "binding {irq}");
+        }
+        assert_eq!(bind(500, other, Route::Any(0), false), Err(BindError::Port(PortCapError::Full)));
+        assert_eq!(records(Rule::LineGrant, Verdict::Refuse, other, 10), 1, "a full table");
+
+        assert!(matches!(bind_budgeted(IRQ + 1, 63, r, 1, Route::Any(0)), Err(BindError::Budget(_))));
+        assert_eq!(records(Rule::LineGrant, Verdict::Refuse, 63, 7), 0, "the kernel thread's bind is not a ring-3 refusal");
     }
 
     /// Without `IRQ_THREADED` an ACK always unmasks, and clears the delivery's
@@ -1187,7 +1331,7 @@ mod tests {
     fn msi_enable(_id: u32, cpu: u32) -> bool {
         cpu < 4
     }
-    fn msi_message(id: u32, cpu: u32) -> Option<(u64, u32)> {
+    fn msi_message(id: u32, cpu: u32, _rid: u32) -> Option<(u64, u32)> {
         Some((0xFEE0_0000 + cpu as u64 * 0x1000, id))
     }
     fn msi_ops_installed() {
@@ -1207,6 +1351,26 @@ mod tests {
     /// The vectors kept for `slot`.
     fn kept_for(slot: u32) -> Vec<u32> {
         MSI_KEPT.lock_irqsave().iter().flatten().filter(|(s, _)| *s == slot).map(|&(_, v)| v).collect()
+    }
+
+    /// The bind cannot name the function that will write the message, so it asks for it with no requester id.
+    #[test]
+    fn msi_message_asked_without_rid() {
+        use core::sync::atomic::AtomicU32;
+        static RID: AtomicU32 = AtomicU32::new(0);
+        let _g = setup();
+        msi_ops_installed();
+        let ops = lines::msi_ops().expect("installed");
+        set_msi_ops(MsiOps {
+            message: |id, cpu, rid| {
+                RID.store(rid, Ordering::Relaxed);
+                msi_message(id, cpu, rid)
+            },
+            ..ops
+        });
+        let r = port::port_create_ref(OWNER as usize).expect("create");
+        bind(SLOT, OWNER, r, 0x77, Route::Cpu(2), false).expect("bound");
+        assert_eq!(RID.load(Ordering::Relaxed), azos_arch_api::MSI_RID_NONE);
     }
 
     /// An MSI slot takes a vector when it is bound, answers the message that

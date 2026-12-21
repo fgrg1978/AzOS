@@ -1,25 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Minidump of a ring-3 task a fault killed: layout, bounds, file slots,
-//! and the report `why crash` prints.
-//!
-//! Registers, a stack window from `sp` up, the task's maps (the executable
-//! run holding `pc` is the image load address), the kernel's last decision
-//! records, and the image SHA-256 (the key of that build's symbol file).
-//! A kernel panic is `/fat/CRASH.LOG`, not a dump.
-//!
-//! The fault path leaves the dump in the kernel crash ring with no I/O
-//! (`kernel/src/trap/crash.rs`). The drain writes [`slot_rel`] into the root
-//! of the faulting Domain's first write `Cap<Dir>` — never a global path.
-//! Not a subdirectory: FAT32 names root-directory files only
-//! (`Fat32Fs::key_for`). [`next_slot`] rewrites the oldest slot, so a crash
-//! loop cannot fill the volume.
-//!
-//! Depends on `core` only. The kernel encodes; `userspace/services/why`
-//! decodes this same source (`#[path]`); the host tests run it unchanged.
-//!
+//! Minidump of a ring-3 task a fault killed. The image SHA-256 is the key of that build's symbol file. The executable map holding `pc` is the image's load address.
+//! A kernel panic is `/fat/CRASH.LOG`, not a dump. The fault path leaves the dump in the kernel crash ring with no I/O.
+//! The drain writes [`slot_rel`] into the root of the faulting Domain's first write `Cap<Dir>`, never a global path. FAT32 names root-directory files only (`Fat32Fs::key_for`). [`next_slot`] rewrites the oldest slot, so a crash loop cannot fill the volume.
 //! Layout (little endian; every offset a multiple of 4, every section of 8):
-//!
 //! ```text
 //!   0  magic "AZCD"        4  version u16        6  isa u8      7  nregs u8
 //!   8  length u32 (the whole dump)              12  serial u32 (the file ring's, not in the CRC)
@@ -36,24 +20,18 @@
 
 use core::fmt::{self, Write};
 
-/// `"AZCD"`.
 pub const MAGIC: [u8; 4] = *b"AZCD";
-/// The layout version a reader refuses anything else than.
+/// A reader refuses any other layout version.
 pub const VERSION: u16 = 1;
-/// Bytes before the registers.
 pub const HEADER_BYTES: usize = 152;
-/// Bytes of the task name field.
 pub const NAME_BYTES: usize = 32;
 
 /// Most registers a dump holds (riscv64 32, aarch64 34, x86_64 19).
 pub const MAX_REGS: usize = 40;
-/// Most map runs a dump holds.
 pub const MAX_MAPS: usize = 48;
-/// Most decision records a dump holds.
 pub const MAX_DECISIONS: usize = 32;
-/// Most stack bytes a dump holds.
 pub const MAX_STACK: usize = 4096;
-/// Most slots of the file ring (a slot's hex digit is its name).
+/// A slot's name is one hex digit, so the ring holds 16.
 pub const MAX_SLOTS: usize = 16;
 
 const MAP_BYTES: usize = 24;
@@ -64,7 +42,6 @@ pub const fn max_bytes(stack: usize, maps: usize, decisions: usize) -> usize {
     HEADER_BYTES + MAX_REGS * 8 + maps * MAP_BYTES + decisions * DECISION_BYTES + ((stack + 7) & !7)
 }
 
-/// The largest dump any bounds of this layout can make.
 pub const MAX_BYTES: usize = max_bytes(MAX_STACK, MAX_MAPS, MAX_DECISIONS);
 
 /// `Map::flags`: readable, writable, executable.
@@ -72,7 +49,6 @@ pub const MAP_R: u32 = 1;
 pub const MAP_W: u32 = 2;
 pub const MAP_X: u32 = 4;
 
-/// The ISA of a dump: the register names and their order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Isa {
@@ -102,7 +78,6 @@ impl Isa {
         }
     }
 
-    /// The name of register `i` of the dump.
     pub fn reg_name(self, i: usize) -> &'static str {
         const RV: [&str; 32] = [
             "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5",
@@ -126,17 +101,15 @@ impl Isa {
     }
 }
 
-/// One run of mapped user pages.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Map {
     pub start: u64,
     /// Exclusive.
     pub end: u64,
-    /// [`MAP_R`] | [`MAP_W`] | [`MAP_X`].
     pub flags: u32,
 }
 
-/// One decision record (`azos_decision::Record`, the fields a reader needs).
+/// The fields a reader needs from `azos_decision::Record`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Decision {
     pub seq: u64,
@@ -147,7 +120,6 @@ pub struct Decision {
     pub ts: u64,
 }
 
-/// What `encode` is given.
 #[derive(Clone, Copy, Debug)]
 pub struct Dump<'a> {
     pub isa: Isa,
@@ -175,7 +147,6 @@ pub struct Dump<'a> {
     pub stack: &'a [u8],
 }
 
-/// Why `encode` or `decode` refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// `encode`: the output buffer cannot hold the dump.
@@ -434,14 +405,14 @@ impl<'a> View<'a> {
 
 /// The name of the signal a kill status (`128 + signal`) stands for.
 pub fn signal_name(status: i32) -> &'static str {
-    match status - 128 {
-        4 => "SIGILL",
-        5 => "SIGTRAP",
-        6 => "SIGABRT",
-        7 => "SIGBUS",
-        8 => "SIGFPE",
-        9 => "SIGKILL",
-        11 => "SIGSEGV",
+    match status.checked_sub(128) {
+        Some(4) => "SIGILL",
+        Some(5) => "SIGTRAP",
+        Some(6) => "SIGABRT",
+        Some(7) => "SIGBUS",
+        Some(8) => "SIGFPE",
+        Some(9) => "SIGKILL",
+        Some(11) => "SIGSEGV",
         _ => "signal",
     }
 }
@@ -460,7 +431,7 @@ fn hex(out: &mut impl Write, bytes: &[u8]) -> fmt::Result {
     Ok(())
 }
 
-/// The `why crash <tid>` report: one fact a line, registers four to a line, stack as hex, decisions oldest first.
+/// Decisions are printed oldest first.
 pub fn write_report(v: &View<'_>, names: &Names, out: &mut impl Write) -> fmt::Result {
     write!(out, "crash dump {} ({}, layout v{})\n", v.serial(), v.isa().name(), VERSION)?;
     write!(out, "task    {} tid {} cpu {} at {} ticks\n", core::str::from_utf8(v.name()).unwrap_or("?"), v.tid(), v.cpu(), v.ticks())?;
@@ -473,7 +444,7 @@ pub fn write_report(v: &View<'_>, names: &Names, out: &mut impl Write) -> fmt::R
         hex(out, v.image())?;
         write!(out, "\n")?;
     }
-    // The run holding the pc: the image's mapping, the base `pc` is an offset from.
+    // The executable run holding `pc` is the image mapping. The offset is from its base.
     for i in 0..v.map_count() {
         if let Some(m) = v.map(i) {
             if m.flags & MAP_X != 0 && (m.start..m.end).contains(&v.pc()) {
@@ -510,17 +481,14 @@ pub fn write_report(v: &View<'_>, names: &Names, out: &mut impl Write) -> fmt::R
     Ok(())
 }
 
-/// The one line of a dump in a listing: `why crash` with no task.
 pub fn write_line(v: &View<'_>, out: &mut impl Write) -> fmt::Result {
     write!(out, "dump {} tid {} {} {} pc {:#x} at {} ticks\n",
         v.serial(), v.tid(), core::str::from_utf8(v.name()).unwrap_or("?"), signal_name(v.status()), v.pc(), v.ticks())
 }
 
-/// Longest [`slot_rel`] name.
 pub const REL_MAX: usize = 16;
 
-/// Slot `slot` (`0..MAX_SLOTS`) relative to the Domain's tree: `CRASH3.DMP`,
-/// an 8.3 name. The same name opens it under any `Cap<Dir>` that holds the tree.
+/// `CRASH<hex>.DMP`, an 8.3 name. The same name opens it under any `Cap<Dir>` that holds the tree.
 pub fn slot_rel(slot: usize, out: &mut [u8; REL_MAX]) -> usize {
     let d = b"0123456789abcdef"[slot % MAX_SLOTS];
     let name = [b'C', b'R', b'A', b'S', b'H', d, b'.', b'D', b'M', b'P'];
@@ -528,12 +496,9 @@ pub fn slot_rel(slot: usize, out: &mut [u8; REL_MAX]) -> usize {
     name.len()
 }
 
-/// Write-tree directories relative to `/` (`/fat`, `/tmp`, the installer's
-/// `/fat/PKG`): where a root-directory reader looks. The kernel writes in the
-/// root of the Domain's write tree, so a new one in the topology is added here.
+/// Roots a reader searches. The kernel writes the Domain's write-tree root, so a new one in the topology is added here.
 pub const DUMP_DIRS: [&str; 3] = ["fat", "tmp", "fat/PKG"];
 
-/// Longest [`slot_path`]: a [`DUMP_DIRS`] entry, `/`, a [`slot_rel`] name, and the NUL.
 pub const PATH_MAX: usize = 16 + 1 + REL_MAX + 1;
 
 /// NUL-terminated `dir/CRASHn.DMP` relative to the root. Bytes, not counting the NUL.
@@ -549,9 +514,8 @@ pub fn slot_path(dir: &str, slot: usize, out: &mut [u8; PATH_MAX]) -> usize {
     n
 }
 
-/// Next slot and its serial. `None` is empty. Empty first, else the oldest
-/// (serials compare modulo 2^32); the new serial follows the newest, so order
-/// survives a reboot.
+/// `None` is empty. Empty first, else the oldest. Serials compare modulo 2^32.
+/// The new serial follows the newest, so order survives a reboot.
 pub fn next_slot(serials: &[Option<u32>]) -> (usize, u32) {
     if serials.is_empty() {
         return (0, 1);

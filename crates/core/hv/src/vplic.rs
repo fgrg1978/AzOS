@@ -1,29 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Virtual PLIC (`sifive,plic-1.0.0`). Context `n` is vCPU `n` (S-level only;
-//! the DTB lists `<&cpuN_intc 9>` and no M-level entry). Priorities are 3
-//! bits, sources `1..=63`, at most [`CONTEXTS`] contexts.
-//!
-//! Level-triggered (PLIC spec 1.0.0; where it is silent, QEMU `sifive_plic`):
-//! an asserted line pends the source until the line drops or it is claimed.
-//! Claim returns the highest priority above the threshold, lowest id on a tie,
-//! then closes the gateway until complete. A completion the context has not
-//! enabled, or that was not claimed, is ignored; one while the line is still
-//! asserted pends the source again. The external line ([`EXTERNAL_LINE`],
-//! `hvip.VSEIP`) is high while any enabled source is pending and strictly
-//! above the threshold. Priority 0 never interrupts.
+//! Virtual PLIC (`sifive,plic-1.0.0`). Context `n` is vCPU `n`, S-level only. The DTB lists `<&cpuN_intc 9>` and no M-level entry.
+//! Level-triggered, per the PLIC spec. Where the spec is silent, follow QEMU `sifive_plic`. Priority 0 never interrupts. Claim closes the gateway until complete.
 
 use crate::vlapic::Fault;
 
 /// Where the PLIC window sits on the `virt` machine.
 pub const PLIC_DEFAULT_BASE: u64 = 0x0C00_0000;
-/// Bytes of the window: priorities, pending, enables and the context pages.
 pub const PLIC_WINDOW: u64 = 0x40_0000;
 /// Interrupt sources, `1..=SOURCES` (id 0 means "none").
 pub const SOURCES: usize = 63;
 /// Highest priority (3 bits).
 pub const PRIO_MAX: u8 = 7;
-/// Contexts a PLIC can have: one per vCPU of the pool.
 pub const CONTEXTS: usize = crate::vm::MAX_VCPUS;
 /// `hvip` bit a context's external line drives: `VSEIP`.
 pub const EXTERNAL_LINE: u32 = 10;
@@ -37,8 +25,7 @@ const CLAIM: u64 = 4;
 /// Bit 0 of the 64-bit source bitmaps is source 0, which does not exist.
 const VALID: u64 = !1;
 
-/// The external lines that changed in one operation, as masks of contexts
-/// (= vCPUs).
+/// External lines that changed, as masks of contexts (vCPUs).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Change {
     /// Went low to high: pend `VSEIP` on these vCPUs and kick them.
@@ -55,7 +42,6 @@ impl Change {
     }
 }
 
-/// One VM's PLIC.
 #[derive(Clone, Debug)]
 pub struct Vplic {
     base: u64,
@@ -68,16 +54,13 @@ pub struct Vplic {
     claimed: u64,
     enable: [u64; CONTEXTS],
     threshold: [u8; CONTEXTS],
-    /// Sources [`Vplic::pulse`] marked edge. Claim, or a completion that pends
-    /// them again, consumes the edge.
+    /// Edge sources from [`Vplic::pulse`]. A claim consumes the edge. So does a completion that pends it again.
     pulse: u64,
     /// The external line of each context, as last reported.
     eip: u64,
 }
 
 impl Vplic {
-    /// A PLIC at `base` for `contexts` vCPUs (at most [`CONTEXTS`]), disabled,
-    /// priority 0.
     pub fn new(base: u64, contexts: usize) -> Vplic {
         Vplic {
             base,
@@ -97,7 +80,6 @@ impl Vplic {
         self.base
     }
 
-    /// Whether context `ctx`'s external line is high.
     pub fn line(&self, ctx: usize) -> bool {
         ctx < CONTEXTS && self.eip >> ctx & 1 != 0
     }
@@ -107,8 +89,7 @@ impl Vplic {
         self.eip
     }
 
-    /// Source `ctx` would claim: pending, enabled, above its threshold. Highest
-    /// priority, lowest id on a tie.
+    /// Pending, enabled, above the threshold. Highest priority, lowest id on a tie.
     fn best(&self, ctx: usize) -> Option<usize> {
         let mut ready = self.pending & self.enable[ctx] & VALID;
         let mut best: Option<(u8, usize)> = None;
@@ -123,7 +104,6 @@ impl Vplic {
         best.map(|(_, s)| s)
     }
 
-    /// Recompute the external lines and report what moved.
     fn settle(&mut self) -> Change {
         let mut now = 0u64;
         for ctx in 0..self.nctx {
@@ -135,8 +115,7 @@ impl Vplic {
         Change { raised: now & !was, lowered: was & !now }
     }
 
-    /// Drive source `src` to `level`. Asserted pends it unless the gateway is
-    /// closed; dropped un-pends it. Ids outside `1..=63` do nothing.
+    /// Asserted pends `src` while the gateway is open. Dropped clears it. Ids outside `1..=63` are ignored.
     pub fn set_irq(&mut self, src: usize, level: bool) -> Change {
         if !(1..=SOURCES).contains(&src) {
             return Change::NONE;
@@ -155,9 +134,7 @@ impl Vplic {
         self.settle()
     }
 
-    /// An edge on source `src`: the model will not report it going down. The
-    /// claim consumes it. One that arrives while claimed is kept and pends at
-    /// completion, and two such are one (a gateway holds one).
+    /// An edge on `src`. The caller never reports the fall. An edge while claimed waits, then pends at completion. The gateway holds only one.
     pub fn pulse(&mut self, src: usize) -> Change {
         if !(1..=SOURCES).contains(&src) {
             return Change::NONE;
@@ -171,7 +148,7 @@ impl Vplic {
         let bit = 1u64 << s;
         self.pending &= !bit;
         self.claimed |= bit;
-        // The claim takes the edge that pended it.
+        // Claiming consumes the edge that made it pending.
         if self.pulse & bit != 0 {
             self.pulse &= !bit;
             self.line &= !bit;
@@ -191,7 +168,7 @@ impl Vplic {
         self.claimed &= !bit;
         if self.line & bit != 0 {
             self.pending |= bit;
-            // An edge held through the claim is spent by pending the source.
+            // Pending the source spends an edge that waited out the claim.
             if self.pulse & bit != 0 {
                 self.pulse &= !bit;
                 self.line &= !bit;
@@ -200,7 +177,6 @@ impl Vplic {
         self.settle()
     }
 
-    /// The window offset of a 32-bit access at `gpa`.
     fn offset(&self, gpa: u64, size: u8) -> Result<u64, Fault> {
         if gpa < self.base || gpa >= self.base + PLIC_WINDOW || size != 4 || gpa & 3 != 0 {
             return Err(Fault);
@@ -208,14 +184,14 @@ impl Vplic {
         Ok(gpa - self.base)
     }
 
-    /// The context page `off` falls in and the register inside it.
+    /// Context for `off`, and the register inside that context's page.
     fn context_reg(&self, off: u64) -> Option<(usize, u64)> {
         let rel = off.checked_sub(CONTEXT)?;
         let ctx = (rel / CONTEXT_STRIDE) as usize;
         (ctx < self.nctx).then_some((ctx, rel % CONTEXT_STRIDE))
     }
 
-    /// The enable word `off` names: context, and the half of the bitmap.
+    /// Context for `off`, and which half of the enable bitmap.
     fn enable_reg(&self, off: u64) -> Option<(usize, u32)> {
         let rel = off.checked_sub(ENABLE)?;
         let ctx = (rel / ENABLE_STRIDE) as usize;
@@ -223,9 +199,8 @@ impl Vplic {
         (ctx < self.nctx && word < 2).then_some((ctx, word))
     }
 
-    /// Access `a` if it falls in this window: the load value (a store: 0) and
-    /// the lines that changed. `None`: not the window. A refused access (not
-    /// one aligned 32-bit word) reads 0 and drops the store.
+    /// Load value (0 for a store) and which lines moved, when `a` is in this window. `None` is some other window.
+    /// An access that is not one aligned 32-bit word reads 0, and the store is dropped.
     pub fn serve(&mut self, a: &azos_arch_api::MmioAccess, value: u64) -> Option<(u64, Change)> {
         if a.gpa < self.base || a.gpa - self.base >= PLIC_WINDOW {
             return None;
@@ -237,8 +212,7 @@ impl Vplic {
         })
     }
 
-    /// An `Exit::Mmio` read inside the window (32-bit only). Reading claim
-    /// claims, so the [`Change`] comes back with the value.
+    /// A 32-bit read in the window. Reading claim claims, and the [`Change`] comes back with the value.
     pub fn mmio_read(&mut self, gpa: u64, size: u8) -> Result<(u32, Change), Fault> {
         let off = self.offset(gpa, size)?;
         let none = |v: u32| Ok((v, Change::NONE));
@@ -257,8 +231,7 @@ impl Vplic {
         }
     }
 
-    /// An `Exit::Mmio` write inside the window. Priority, enable, and threshold
-    /// can move a line; writing claim completes.
+    /// A write in the window. Priority, enable, and threshold can move a line. Writing claim completes.
     pub fn mmio_write(&mut self, gpa: u64, size: u8, val: u32) -> Result<Change, Fault> {
         let off = self.offset(gpa, size)?;
         Ok(match off {

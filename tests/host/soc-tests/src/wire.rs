@@ -1,17 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The SoC frameworks in the kernel: what the hardware bus hands a driver
-//! (the node offset), what the boot step builds from the device tree, how a
-//! change reaches the effect gate, and how the thermal cap reaches a clock.
 
 use crate::support::*;
 use azos_soc::fdt::Fdt;
 use azos_soc::NodeId;
 
-// ---- the bus records the node ----
 
-/// `dtb_devices` reports the offset `azos_soc::NodeId` is, for every node it
-/// lists, so `Device::with_dt_node` is a lookup key and not a guess.
+/// The reported node offset is the lookup key for `Device::with_dt_node`.
 #[test]
 fn every_device_the_enumerator_lists_names_its_own_node() {
     let blob = board();
@@ -45,13 +40,11 @@ fn the_uart_device_resolves_its_clock_from_the_node_the_enumerator_reported() {
         })
     };
     assert_eq!(node, Some(uart(&fdt)));
-    // The consumer lookup works from it (the provider is not registered here:
-    // `NoProvider`, not `NotFound`, says the property was read).
+    // `NoProvider` confirms the consumer property was found using the reported node offset.
     let tree = ClockTree::new();
     assert_eq!(tree.get(&fdt, node.unwrap(), Sel::Name("baudclk")).unwrap_err(), azos_soc::Error::NoProvider);
 }
 
-// ---- the boot builder over a VisionFive-2-shaped tree ----
 
 use azos_soc::boot::{Families, Soc, Storage, Windows};
 use azos_soc::regulator::Io;
@@ -63,9 +56,7 @@ use std::rc::Rc;
 const JH: Families = Families { jh7110: true, k1: false };
 const GENERIC: Families = Families { jh7110: false, k1: false };
 
-/// `board()` plus what the real tree has around it: `extra` fixed clocks
-/// that come BEFORE the oscillator in document order (the board has dozens),
-/// the always-on and storage clock-and-reset blocks, and the four CPUs.
+/// Put extra fixed clocks ahead of the oscillator to exercise prioritizing the real controller inputs under slot pressure.
 fn vf2(extra: u32) -> Vec<u8> {
     let mut b = Builder::new();
     b.cells("#address-cells", &[2]).cells("#size-cells", &[2]);
@@ -149,17 +140,13 @@ fn the_boot_builder_registers_every_framework_the_tree_describes() {
     let mut st = Storage::new();
     let (mut soc, _bus, _fx) = soc_over(&mut st, &fdt, &log, JH);
     let r = soc.report;
-    // osc, pll0, pll2 and the system controller; the three reset banks; the
-    // PMU; the one fixed rail, switched on because its node says always-on.
     assert_eq!((r.clocks, r.resets, r.regulators, r.domains, r.dropped), (4, 3, 1, 1, 0), "{r:?}");
     assert_eq!(r.always_on, Ok(1));
 
-    // The UART's properties resolve against what was registered.
     let u = uart(&fdt);
     let clk = soc.clocks.get(&fdt, u, Sel::Name("baudclk")).unwrap();
     assert_eq!((clk.prov, clk.id), (0, 146), "the system controller is first in the tree, its inputs follow");
     assert_eq!(soc.clocks.rate(azos_soc::clk::Clk { prov: 1, id: 0 }).unwrap(), 24_000_000);
-    // And the UART's own clock gets its rate through the resolved input.
     assert_eq!(soc.clocks.rate(clk).unwrap(), 24_000_000);
     let apb = soc.resets.get(&fdt, u, Sel::Name("apb")).unwrap();
     let core = soc.resets.get(&fdt, u, Sel::Name("core")).unwrap();
@@ -184,10 +171,7 @@ fn an_image_without_the_family_builds_only_the_generic_providers() {
 
 #[test]
 fn the_inputs_of_a_controller_get_slots_before_unrelated_fixed_clocks() {
-    // Fixed clocks sit ahead of the oscillator, more than the tree has room
-    // for. The three inputs and the system controller come first; the
-    // strangers fill what is left, and the rest are counted as dropped, not
-    // silently lost.
+    // Admit controller inputs and the system controller first, then fill remaining slots and count dropped fixed clocks.
     let room = azos_soc::clk::MAX_PROVIDERS - 4;
     let strangers = (room + 6) as u32;
     let blob = vf2(strangers);
@@ -198,7 +182,6 @@ fn the_inputs_of_a_controller_get_slots_before_unrelated_fixed_clocks() {
     assert_eq!(soc.report.clocks as usize, azos_soc::clk::MAX_PROVIDERS);
     assert_eq!(soc.report.dropped, 6, "{:?}", soc.report);
     let clk = soc.clocks.get(&fdt, uart(&fdt), Sel::Name("baudclk")).unwrap();
-    // The gate's parent chain reaches the oscillator through the resolved input.
     assert!(soc.clocks.rate(clk).is_ok());
 }
 
@@ -214,7 +197,7 @@ fn the_register_windows_are_mapped_once_each_and_a_generic_image_maps_none() {
         asked.push((base, size));
         Some(win_at(&bus, base))
     });
-    // The system controller serves clocks and resets and appears once.
+    // The system controller provides clocks and resets through one shared mapping.
     assert_eq!(asked, [(0x1302_0000, 0x1_0000), (0x1700_0000, 0x1_0000), (0x1023_0000, 0x1_0000), (0x1703_0000, 0x1_0000)]);
     assert_eq!(w, Windows { mapped: 4, failed: 0 });
     assert!(asked.len() <= azos_soc::boot::MAX_WINDOWS);
@@ -230,8 +213,7 @@ fn providers_stay_in_their_windows() {
     let mut st = Storage::new();
     let (mut soc, _bus, mut fx) = soc_over(&mut st, &fdt, &log, JH);
     let u = uart(&fdt);
-    // A window is the block's `reg`: an access past its size panics in the
-    // model, so every register these calls reach is inside its provider's own.
+    // The register model uses each block's DT `reg` size. Every provider access must fit within that window.
     let clk = soc.clocks.get(&fdt, u, Sel::Name("apb_pclk")).unwrap();
     soc.clocks.enable(&mut fx, clk).unwrap();
     assert!(soc.clocks.is_enabled(clk).unwrap());
@@ -251,9 +233,7 @@ fn a_provider_whose_window_was_refused_is_dropped_and_no_register_of_it_is_touch
     let log = Log::new();
     let mut st = Storage::new();
     let bus = TraceBus::new(&log);
-    // The system controller's window is refused: it is both a clock and a
-    // reset provider, so two providers go; the always-on block, the storage
-    // block and the PMU keep theirs.
+    // One refused window removes both clock and reset providers.
     let w = st.scan(&fdt, JH, bus.windows_refusing(|base| base == 0x1302_0000));
     assert_eq!(w, Windows { mapped: 3, failed: 1 });
     let mut fx = Sink::new(&log);
@@ -261,8 +241,7 @@ fn a_provider_whose_window_was_refused_is_dropped_and_no_register_of_it_is_touch
     let r = soc.report;
     assert_eq!((r.clocks, r.resets, r.regulators, r.domains, r.dropped), (3, 2, 1, 1, 2), "{r:?}");
     log.clear();
-    // The UART's clocks were the system controller's: no provider, and not one
-    // register access in the unmapped window.
+    // A refused controller mapping must leave its clocks unresolved and cause zero accesses to that window.
     let u = uart(&fdt);
     assert!(soc.clocks.get(&fdt, u, Sel::Name("baudclk")).is_err());
     assert!(soc.clocks.get(&fdt, u, Sel::Name("apb_pclk")).is_err());
@@ -294,9 +273,7 @@ fn a_consumer_change_after_boot_is_recorded_before_the_register_write() {
     let mut st = Storage::new();
     let (mut soc, bus, mut fx) = soc_over(&mut st, &fdt, &log, JH);
     let u = uart(&fdt);
-    // Every register write is preceded by a record made since the previous
-    // write (reads of the state may come between), and the change's first
-    // record is of its kind.
+    // Each register write needs a fresh effect record since the previous write. Reads may intervene.
     let check = |what: &str, want: u8| {
         let ev = log.all();
         let mut armed = false;
@@ -324,11 +301,9 @@ fn a_consumer_change_after_boot_is_recorded_before_the_register_write() {
     soc.resets.assert(&mut fx, rst).unwrap();
     check("reset assert", KIND_RESET);
     let pd = soc.domains.get(&fdt, u, Sel::Index(0)).unwrap();
-    // The sequencer reports done.
     bus.set(0x1703_0000 + 0x8c, 1);
     soc.domains.on(&mut fx, pd).unwrap();
-    // The PMU reads the domain's state before it switches; the record comes
-    // before the first register WRITE, and the sink is asked first.
+    // Ask the effect sink before the first PMU register write. Reading the current domain state may precede the record.
     let ev = log.all();
     let rec = ev.iter().position(|e| matches!(e, Ev::E(x) if x.kind == KIND_POWER_DOMAIN)).unwrap();
     let wr = ev.iter().position(|e| matches!(e, Ev::W(..))).unwrap();
@@ -351,7 +326,6 @@ fn a_refused_effect_leaves_the_hardware_alone() {
     assert!(log.writes().is_empty(), "no register was written for a refused enable");
 }
 
-// ---- the thermal cap reaches the clock through the frameworks ----
 
 mod thermal {
     use super::*;
@@ -373,9 +347,8 @@ mod thermal {
     fn model() -> EnergyModel {
         let mut m = EnergyModel::from_source(ModelSource::Topology);
         let mut d = PerfDomain::new(0b1111);
-        // The slowest OPP is the one the real-time work was measured at: the
-        // safety floor, so heat may cap all the way down (0 would mean
-        // "undeclared", and the floor would hold the top OPP).
+        // Set the safety floor to the slowest measured OPP so the thermal cap can reach it.
+        // An undeclared (zero) WCET reference would hold the highest OPP.
         d.wcet_ref_khz = 375_000;
         for (f, c, p) in [(375_000, 64, 100), (500_000, 128, 150), (750_000, 256, 300), (1_500_000, 1024, 1000)] {
             d.push_opp(Opp { freq_khz: f, capacity: c, power_mw: p }).unwrap();
@@ -393,7 +366,6 @@ mod thermal {
         let mut t = Thermal::new();
         t.push_zone(z).unwrap();
         let mut r = Runtime::new(t);
-        // The firmware left the cluster at its top OPP.
         r.dvfs.assume(0, 3);
         r
     }
@@ -403,7 +375,6 @@ mod thermal {
         fn read_mdeg(&mut self, _: u8) -> Result<i32, SensorError> { Ok(self.0) }
     }
 
-    /// The thermal board object: a sensor and the SoC clock.
     struct Board<'a, 'p> {
         temp: Temp,
         clock: SocCpuClock<'a, 'p>,
@@ -459,12 +430,11 @@ mod thermal {
                 ceiling_khz: 1_500_000,
             },
         };
-        // One OPP step down per read: 750, 500, 375 MHz.
+        // The thermal cap changes at most one OPP per temperature reading.
         for k in 0..3 {
             rt.tick(&mut board, &m, k * 100, &want_top());
         }
         drop(board);
-        // The divider of `cpu_core`: 1.5 GHz / 2, / 3, / 4.
         assert_eq!(log.writes(), vec![(SYS + 4, 2), (SYS + 4, 3), (SYS + 4, 4)]);
         let ev = log.all();
         let mut armed = false;
@@ -533,7 +503,6 @@ mod thermal {
     }
 }
 
-// ---- the K1 actuator reaches a clock and a rail through the frameworks ----
 
 mod k1 {
     use super::*;
@@ -555,8 +524,7 @@ mod k1 {
     const SYS: u64 = 0x1302_0000;
     const I2C: u64 = 0xd401_d800;
     const PMIC: u8 = 0x41;
-    /// The JH7110 `cpu_core` divider stands in for a K1 cluster's rate clock:
-    /// the framework path is the same, the provider is the one the tree has.
+    /// The JH7110 divider stands in for a K1 cluster rate clock.
     const CPU_CORE: Clk = Clk { prov: 0, id: 1 };
 
     thread_local! {
@@ -566,8 +534,7 @@ mod k1 {
         WAITED_US.with(|w| w.set(w.get() + us));
     }
 
-    /// The P1 behind the master: byte registers, every write in the shared log
-    /// next to the clock's (the write's address is tagged `I2C_TAG`).
+    /// Tag PMIC I2C writes with `I2C_TAG` so one trace can verify their order relative to clock writes.
     struct Chip {
         regs: [u8; 256],
         log: Rc<Log>,
@@ -600,7 +567,7 @@ mod k1 {
         }
     }
 
-    /// Buck 1: enable 0x47, selector 0x48. 1.1 V at the start.
+    /// Buck 1 uses register 0x47 to enable and 0x48 to select voltage.
     fn chip(log: &Rc<Log>, uv: u32) -> Chip {
         let mut regs = [0u8; 256];
         regs[0x47] = 1;
@@ -616,8 +583,7 @@ mod k1 {
         [Some(K1Wires { clk: CPU_CORE, rail: Reg(0), buck: P1Buck::new(I2C, PMIC, 1).unwrap(), min_uv: 500_000, max_uv }), None]
     }
 
-    /// 375 / 500 / 750 MHz and 1.5 GHz (the dividers of a 1.5 GHz root), with
-    /// the voltage each is run at (invented).
+    /// The voltages are invented for these exact dividers of a 1.5 GHz root.
     fn table(rail_max: u32, rows: &[(u64, u32)]) -> K1Table {
         let mut t = DtOppTable {
             phandle: 1,
@@ -632,10 +598,7 @@ mod k1 {
         K1Table::from_dt(&t, rail_max, 5_000).unwrap()
     }
 
-    /// The JH7110 clock model stands in for a cluster clock here, and it does
-    /// not round (nothing in the kernel asks it to: only the K1's does). Every
-    /// row of `ROWS` is an exact divider of the 1.5 GHz parent, so the rate
-    /// asked for is the rate reached.
+    /// Each rate is an exact divider because this clock model does not round.
     struct ExactDiv<'a, 'p>(Direct<'a, 'p>);
 
     impl K1Clocks for ExactDiv<'_, '_> {
@@ -682,7 +645,7 @@ mod k1 {
         let mut a = K1Opp::new(hw);
         assert!(a.bind(0, t));
 
-        // Down to 750 MHz: the divider first, then the rail.
+        // Lower the clock before the rail.
         assert_eq!(a.set_opp(0, &opp(750_000)), Ok(()));
         let k = |e: &Ev| match e {
             Ev::E(x) => format!("fx:{}:{:?}:{}", x.kind, x.op, x.value),
@@ -693,9 +656,8 @@ mod k1 {
         let seq = |log: &Log| log.all().iter().map(k).filter(|s| !s.is_empty()).collect::<Vec<_>>();
         let down = seq(&log);
         let writes: Vec<&String> = down.iter().filter(|s| s.starts_with("w:") || s.starts_with("i2c:")).collect();
-        // Selector 0x48: (900000 - 500000) / 5000 = 80.
         assert_eq!(writes, [&format!("w:{:#x}:2", SYS + 4), &"i2c:0x48:80".to_string()], "{down:?}");
-        // Each write is preceded by its record.
+        // Each clock or rail write requires its own preceding effect record.
         for (i, s) in down.iter().enumerate() {
             if s.starts_with("w:") || s.starts_with("i2c:") {
                 assert!(down[i - 1].starts_with("fx:"), "{down:?}");
@@ -703,12 +665,11 @@ mod k1 {
         }
         assert_eq!(WAITED_US.with(Cell::get), 0, "no wait for a fall");
 
-        // Back up to 1.5 GHz: the rail first (200 mV at 5000 uV/us: 40 us), then the divider.
+        // Raise the rail, wait for the 200 mV ramp (40 µs at 5000 µV/µs), then raise the clock.
         log.clear();
         assert_eq!(a.set_opp(0, &opp(1_500_000)), Ok(()));
         let up = seq(&log);
         let writes: Vec<&String> = up.iter().filter(|s| s.starts_with("w:") || s.starts_with("i2c:")).collect();
-        // (1100000 - 500000) / 5000 = 120.
         assert_eq!(writes, [&"i2c:0x48:120".to_string(), &format!("w:{:#x}:1", SYS + 4)], "{up:?}");
         assert_eq!(WAITED_US.with(Cell::get), 40);
         drop(a);
@@ -726,9 +687,7 @@ mod k1 {
         bus.set(SYS + 4, 4); // 375 MHz
         let mut chip = chip(&log, 800_000);
         let mut rail_fx = Sink::new(&log);
-        // A table built against a ceiling the rail does not have (a wrong
-        // `regulator-max-microvolt` handed in): the rail's own constraints are
-        // the second line, and the clock never moves up on a rail that stayed low.
+        // The rail constraints prevent raising the clock when the ceiling is wrong.
         let t = table(1_300_000, &[(375_000_000, 800_000), (1_500_000_000, 1_250_000)]);
         log.clear();
         let hw = SocK1Hw {
@@ -742,7 +701,6 @@ mod k1 {
         assert!(a.bind(0, t));
         assert_eq!(a.set_opp(0, &opp(1_500_000)), Err(ActuateError::Refused));
         assert!(log.writes().is_empty(), "{:?}", log.writes());
-        // An unwired cluster is not there.
         assert_eq!(a.set_opp(1, &opp(375_000)), Err(ActuateError::Unsupported));
     }
 

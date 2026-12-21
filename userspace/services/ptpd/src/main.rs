@@ -1,34 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `PTPD.ELF`: the AzOS PTP daemon.
-//!
-//! A ring-3 program whose topology row is its whole authority: `WRITE` on the
-//! kernel's `clock` endpoint (the right to move time), the kernel's view of
-//! the node's `[clock]` row (`MemObj inspect.clock`) and the sockets
-//! its transport needs. It is a PTP *slave*: it follows the best master it
-//! hears, measures its wall clock against it and offers each measurement to
-//! the kernel's `Clock` interface (`Clock::sample`, source PTP). The kernel's
-//! discipline (`azos_time::clockdisc`) decides what to do with it: slew,
-//! step or filter. The protocol engine is `port.rs` over `wire.rs` and
-//! `bmc.rs`, tested on the host (`tests/host/ptpd-tests`); this file is the
-//! host it runs on and the loop around it.
-//!
-//! **Transport**: IEEE 1588 over Ethernet (Annex F, EtherType 0x88F7, `l2.rs`)
-//! on the NIC queue the row grants (`queue.rs`, Kconfig `PTPD_NIC_QUEUE`),
-//! when the kernel hands it over; else over UDP, the multicast group
-//! 224.0.1.129 on ports 319 (event) and 320 (general).
-//!
-//! **Domain**: the `ptp_domain` of the `[clock]` row of the topology. A node
-//! whose row declares none takes no part in PTP: the program says so and ends.
-//!
-//! One thread: it drains the queue or the sockets, runs the timers and sleeps a
-//! millisecond when nothing arrived. On the NIC queue every timestamp is the
-//! queue's, read where the frame crossed the driver. Over UDP they are taken
-//! after the datagram is taken off the socket, so the poll period bounds their
-//! accuracy (see `port.rs`).
+//! PTP slave. Follow the best master and pass each measurement to `Clock::sample` (source PTP). Slew, step, and filter belong to the kernel. No `ptp_domain` on the `[clock]` row: say so and exit.
+//! IEEE 1588 over Ethernet (Annex F, EtherType 0x88F7) when the kernel hands over the NIC queue the row grants. Otherwise UDP group 224.0.1.129, port 319 for event messages and 320 for general ones. Queue stamps come from the driver. UDP stamps are read after the socket returns, so the poll period bounds them.
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 mod bmc;
 mod l2;
@@ -46,23 +26,15 @@ use core::fmt::Write;
 use port::{Config, Event, Host, Port, Sampled};
 use sys::dev::{ClockCall, ClockClient, Ep};
 
-/// Idle wait of the loop, ms.
 const IDLE_MS: u64 = 1;
-/// Datagrams taken from one socket before the others get a turn.
+/// Datagrams drained from one socket before the other is served.
 const BURST: usize = 8;
-/// Longest datagram or frame read.
 const RX_MAX: usize = 512;
-/// Wait between attempts to get an address or the two ports, ms.
 const RETRY_MS: u64 = 1_000;
 
-/// What the loop asks of the kernel once the sockets are open: the block/wake
-/// calls (the idle sleep, the clock sample's call), and the ops of the data
-/// path (the console line, the uptime fallback, the datagrams). Neither a
-/// lookup, a close, a derive, an `openat` nor any other change of authority
-/// is in it: `DOMAIN_PLEDGE` takes them away for good.
+/// Calls kept once setup finishes: block/wake (idle sleep, the clock sample) and the data path (console, the uptime fallback, datagrams). Lookup, close, derive, `openat`, and any other authority change stay out. `DOMAIN_PLEDGE` drops them for good.
 const STEADY: u32 = pledge_case(CASE_BLOCK_WAKE) | pledge_class(CLASS_READ) | pledge_class(CLASS_WRITE) | pledge_class(CLASS_NET);
 
-/// A line of console output.
 struct Line {
     b: [u8; 160],
     n: usize,
@@ -85,27 +57,20 @@ fn say(args: core::fmt::Arguments<'_>) {
     let _ = sys::console_write(sys::STDOUT, &l.b[..l.n]);
 }
 
-/// The `[clock]` row's `ptp_domain`, from the kernel's view of it (`MemObj
-/// inspect.clock`); `None` when the row declares none or the view cannot be
-/// read.
+/// `ptp_domain` from the `[clock]` row (`MemObj inspect.clock`). `None` when the row declares none, or the view cannot be read.
 fn read_domain() -> Option<u64> {
     let m = sys::inspect_map(azos_abi::cap::SHM_INSPECT_CLOCK).ok()?;
-    // SAFETY: the mapping lives as long as the task, read-only, and the kernel
-    // writes it only with aligned 64-bit stores.
+    // SAFETY: the mapping lives as long as the task, read-only, and the kernel writes it only with aligned 64-bit stores.
     let mut tree = unsafe { Inspector::from_mapped(m, None) }.ok()?;
     tree.read_u64("clock/ptp_domain").ok()?
 }
 
-/// What the messages travel on.
 enum Link {
-    /// The NIC queue of the row.
     Eth(queue::Queue),
-    /// UDP sockets: one bound to the event port, in the group, one to the
-    /// general port.
+    /// Two group sockets: `event` on the event port, `general` on the general port.
     Udp { event: u32, general: u32 },
 }
 
-/// The kernel as the engine sees it.
 struct Env {
     clock: ClockClient<Ep>,
     link: Link,
@@ -115,19 +80,18 @@ fn wall() -> i128 {
     sys::clock_now(ClockId::REAL).map_or(0, |t| t as i128)
 }
 
-/// The wall time of a stamp on the monotonic clock.
 fn wall_of(stamp_ns: u64) -> i128 {
     l2::wall_of(stamp_ns, wall(), sys::vdso_now_ns())
 }
 
 impl Host for Env {
     fn send(&mut self, msg: &[u8]) -> Option<i128> {
-        // Only Delay_Req is sent, and it is an event message.
+        // Delay_Req is the only transmit.
         match &mut self.link {
-            // The queue's departure stamp.
+            // Queue stamp is monotonic; turn it into wall time.
             Link::Eth(q) => q.send(msg).map(wall_of),
             Link::Udp { event, .. } => {
-                // The software transmit timestamp: as late as the call allows.
+                // Event message, so it leaves on port 319. Stamp it as late as the call allows.
                 let t = wall();
                 (sys::sendto_typed(*event, msg, Some(&sys::SockAddr::v4(link::GROUP, link::PORT_EVENT))) > 0).then_some(t)
             }
@@ -156,7 +120,6 @@ impl Host for Env {
     }
 }
 
-/// A UDP socket bound to `port` in the PTP group.
 fn udp(port: u16) -> Option<u32> {
     let cap = sys::socket_typed(sys::SocketKind::UDP4, None);
     if cap < 0 {
@@ -170,9 +133,7 @@ fn udp(port: u16) -> Option<u32> {
     Some(cap)
 }
 
-/// The two sockets and the clock identity the node's address makes. Waits for
-/// the address and retries the ports: the daemon's row has `OnFailure`, so
-/// ending would only restart it into the same wait.
+/// Both sockets, and a clock identity from the node's address. Wait for an address and retry a busy port: `OnFailure` would only restart that same wait.
 fn open() -> (u32, u32, [u8; 8]) {
     let mut told = false;
     loop {
@@ -193,8 +154,6 @@ fn open() -> (u32, u32, [u8; 8]) {
     }
 }
 
-/// Take what is queued on the medium: each message goes to the engine with its
-/// arrival time. Whether anything came.
 fn drain(env: &mut Env, port: &mut Port) -> bool {
     if matches!(env.link, Link::Eth(_)) {
         let mut f = [0u8; queue::FRAME_MAX];
@@ -206,7 +165,6 @@ fn drain(env: &mut Env, port: &mut Port) -> bool {
             };
             let Some((n, stamp)) = got else { break };
             any = true;
-            // The arrival time is the queue's stamp.
             if let Some(msg) = l2::message(&f[..n]) {
                 port.rx(env, stamp, wall_of(stamp), msg);
             }
@@ -222,7 +180,7 @@ fn drain(env: &mut Env, port: &mut Port) -> bool {
             if n <= 0 {
                 break;
             }
-            // The arrival time, taken first.
+            // Read the arrival time before anything else, so later work stays out of the stamp.
             let (now, t_rx) = (sys::vdso_now_ns(), wall());
             any = true;
             port.rx(env, now, t_rx, &buf[..n as usize]);
@@ -264,9 +222,7 @@ fn main() -> ! {
     };
     let mut env = Env { clock: ClockClient::new(Ep(ep)), link };
     let mut port = Port::new(Config { domain, identity });
-    // Setup is over: the program holds its queue or its sockets, its endpoint
-    // and its console. Narrow to the steady state; a failure leaves it as wide
-    // as it was.
+    // Setup is done: queue or sockets, the clock endpoint, the console. Narrow to `STEADY`. A failed pledge leaves the call set as wide as it was.
     if sys::domain::pledge(STEADY).is_err() {
         say(format_args!("[ptpd] cannot narrow to the steady state: running with the full call set"));
     }

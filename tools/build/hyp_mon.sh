@@ -26,7 +26,6 @@ fi
 
 TARGET=aarch64-unknown-none-softfloat
 TGTDIR="${HYP_MON_TARGET_DIR:-${AZOS_OUT:?AZOS_OUT}/hyp-mon}"
-ELF="$TGTDIR/$TARGET/release/hyp-mon"
 GIBS=""
 if [ -n "${KCONFIG_CONFIG:-}" ] && [ -f "$KCONFIG_CONFIG" ]; then
     GIBS="$(sed -n 's/^CONFIG_HYP_MON_DEVICE_GIBS=//p' "$KCONFIG_CONFIG")"
@@ -35,13 +34,20 @@ fi
 [ -n "$GIBS" ] || GIBS="$(sed -n '/^config HYP_MON_DEVICE_GIBS$/,/^config /{s/^ *default \(0x[0-9a-fA-F]*\)$/\1/p;}' config/axes/Kconfig.virt)"
 [ -n "$GIBS" ] || { echo "hyp_mon.sh: no HYP_MON_DEVICE_GIBS: Kconfig.virt has no plain default"; exit 1; }
 export AZOS_HYP_MON_DEVICE_GIBS="$GIBS"
+# Cargo snapshots its final ELF under the build lock. Lint and extract that private copy.
+out_dir="$(dirname "$OUT")"
+mkdir -p "$out_dir"
+stage="$(mktemp -d "$out_dir/.hyp-mon.XXXXXX")"
+stage="$(cd "$stage" && pwd)"
+trap 'rm -rf "$stage"' EXIT
+ELF="$stage/hyp-mon"
 sel=()
 [ -n "$FEATS" ] && sel=(--features "$FEATS")
 
 ( cd "$CRATE" && env -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS \
     RUSTFLAGS="-C relocation-model=pic -C jump-tables=no -C link-arg=-Taarch64/hyp-mon.ld" \
     CARGO_TARGET_DIR="$TGTDIR" \
-    cargo build --release --target "$TARGET" \
+    cargo build --release --target "$TARGET" -Z unstable-options --artifact-dir "$stage" \
       -Z build-std=core -Z build-std-features=compiler-builtins-mem ${sel+"${sel[@]}"} )
 
 SR="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin"
@@ -71,8 +77,7 @@ if [ -n "$ind" ]; then
     echo "$ind"; exit 1
 fi
 
-mkdir -p "$(dirname "$OUT")"
 # The same bytes keep their mtime: the split kernel tracks the blob and would relink.
-"$OBJCOPY" -O binary --set-section-flags .bss=alloc,load,contents "$ELF" "$OUT.new"
-if cmp -s "$OUT.new" "$OUT"; then rm -f "$OUT.new"; else mv -f "$OUT.new" "$OUT"; fi
+"$OBJCOPY" -O binary --set-section-flags .bss=alloc,load,contents "$ELF" "$stage/hyp-mon.bin"
+if ! cmp -s "$stage/hyp-mon.bin" "$OUT"; then mv -f "$stage/hyp-mon.bin" "$OUT"; fi
 echo "hyp-mon ($ISA${FEATS:+, $FEATS}): $(wc -c < "$OUT") bytes -> $OUT"

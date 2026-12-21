@@ -9,6 +9,7 @@
 //! agreement, and the cookie draws none.
 
 use crate::world::*;
+use azos_crypto::noise::StaticSecret;
 use azos_rpc::cookie::{mac2, pair_key, reply_tag, COOKIE_BYTES, REPLY_BYTES};
 use azos_rpc::wire::{get_header, put_header, Header, Kind, ACK_MAC_BYTES, HEADER_BYTES, HELLO_MAX, MAC1_BYTES, MAC2_BYTES};
 use azos_rpc::State;
@@ -56,7 +57,7 @@ fn hello(nonce: u64, cookie: Option<&[u8]>, key: &[u8; 32]) -> Vec<u8> {
     let mut eph = [0xE5u8; 32];
     eph[..8].copy_from_slice(&nonce.to_le_bytes());
     let mut msg = [0u8; HELLO_MAX];
-    let (_, n) = azos_rpc::chan::dial(&sk(A), &pk(B), &pro, &eph, &[0u8], &mut msg).unwrap();
+    let (_, n) = azos_rpc::chan::dial(StaticSecret::new(&sk(A)), &pk(B), &pro, &eph, &[0u8], &mut msg).unwrap();
     let mut f = vec![0u8; HEADER_BYTES + n + MAC1_BYTES + MAC2_BYTES];
     put_header(&Header::new(Kind::Hello, 0, nonce, A, 9), &mut f);
     f[HEADER_BYTES..HEADER_BYTES + n].copy_from_slice(&msg[..n]);
@@ -75,7 +76,7 @@ fn sign(f: &mut [u8], cookie: &[u8], key: &[u8; 32]) {
 }
 
 fn a_key() -> [u8; 32] {
-    pair_key(&sk(A), &pk(B)).unwrap()
+    pair_key(&StaticSecret::new(&sk(A)), &pk(B)).unwrap()
 }
 
 /// The frames B sent node 1 since the last look, by kind.
@@ -241,7 +242,7 @@ fn a_cookie_read_off_the_link_is_of_no_use_without_the_peers_key() {
     load_b(&mut w, &ELSEWHERE, 10);
     to_b_from(&mut w, &addr(A), &hello(100, None, &a_key()));
     let c = cookie_of(&mut w);
-    let mine = pair_key(&sk(C), &pk(B)).unwrap();
+    let mine = pair_key(&StaticSecret::new(&sk(C)), &pk(B)).unwrap();
     let mut forged = junk(200);
     sign(&mut forged, &c, &mine);
     let before = ents(&w);
@@ -307,8 +308,8 @@ fn a_dialer_takes_a_cookie_only_from_the_node_it_dials() {
     w.net.borrow_mut().q[1].clear();
     let (nonce, zeros) = last_hello_of_a(&w);
     assert_eq!(zeros, [0u8; MAC2_BYTES], "no cookie yet");
-    let b_key = pair_key(&sk(B), &pk(A)).unwrap();
-    let forged = reply(nonce, &[7; COOKIE_BYTES], &pair_key(&sk(C), &pk(A)).unwrap());
+    let b_key = pair_key(&StaticSecret::new(&sk(B)), &pk(A)).unwrap();
+    let forged = reply(nonce, &[7; COOKIE_BYTES], &pair_key(&StaticSecret::new(&sk(C)), &pk(A)).unwrap());
     w.a.rpc.on_frame(&mut w.a.asm, &addr(B), &forged);
     assert_eq!(w.sent(A, Kind::Hello), 1, "a forged reply is not taken");
     w.a.rpc.on_frame(&mut w.a.asm, &addr(B), &reply(nonce, &[7; COOKIE_BYTES], &b_key));
@@ -337,7 +338,7 @@ fn without_the_cookie_none_is_sent_or_taken() {
     w.tick();
     w.net.borrow_mut().q[1].clear();
     let (nonce, _) = last_hello_of_a(&w);
-    w.a.rpc.on_frame(&mut w.a.asm, &addr(B), &reply(nonce, &[7; COOKIE_BYTES], &pair_key(&sk(B), &pk(A)).unwrap()));
+    w.a.rpc.on_frame(&mut w.a.asm, &addr(B), &reply(nonce, &[7; COOKIE_BYTES], &pair_key(&StaticSecret::new(&sk(B)), &pk(A)).unwrap()));
     assert_eq!(w.sent(A, Kind::Hello), 1, "the reply is not taken");
 }
 

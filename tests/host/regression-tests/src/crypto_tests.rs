@@ -1,28 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Coverage for `crates/core/crypto/` — security-critical, was 0 tests before.
-//!
-//! Exercises each algorithm of `azos_crypto` against known
-//! published test vectors. If a future refactor breaks any of these,
-//! the kernel's signed-firmware verification breaks silently — so
-//! these tests are gating.
-
-#![allow(dead_code, unused_imports, clippy::all)]
 
 use azos_crypto::aes as aes_src;
 use azos_crypto::sha256 as sha256_src;
-
-// ed25519 + x25519 + secure_channel pull additional crate-internal
-// modules; they're best exercised end-to-end by host-side fuzzing
-// once we have the rust-crypto reference dep wired. For now the
-// SHA-256 and AES vectors lock down the building blocks.
 
 #[cfg(test)]
 mod sha256_vectors {
     use super::sha256_src::sha256;
 
-    /// FIPS 180-4 standard test vectors.
-    /// SHA-256("") = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+    /// FIPS 180-4.
     #[test]
     fn empty_input() {
         let d = sha256(b"");
@@ -30,7 +16,6 @@ mod sha256_vectors {
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     }
 
-    /// SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
     #[test]
     fn abc_vector() {
         let d = sha256(b"abc");
@@ -39,8 +24,6 @@ mod sha256_vectors {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 
-    /// SHA-256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") =
-    ///   248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1
     #[test]
     fn fips_two_block_vector() {
         let d = sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
@@ -49,7 +32,7 @@ mod sha256_vectors {
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
     }
 
-    /// SHA-256 of one million 'a' — a longer test that exercises chunking.
+    /// Long enough to exercise chunking.
     #[test]
     fn million_a_chars() {
         let big = vec![b'a'; 1_000_000];
@@ -59,7 +42,6 @@ mod sha256_vectors {
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
     }
 
-    /// Same input must always produce same digest (determinism).
     #[test]
     fn deterministic() {
         let a = sha256(b"deterministic check");
@@ -67,8 +49,6 @@ mod sha256_vectors {
         assert_eq!(a, b);
     }
 
-    /// One-bit difference → different digest (avalanche property,
-    /// sanity check — not a strict cryptographic test).
     #[test]
     fn avalanche_one_bit() {
         let a = sha256(b"hello world");
@@ -81,18 +61,9 @@ mod sha256_vectors {
 mod aes_vectors {
     use super::aes_src;
 
-    /// NIST FIPS-197 Appendix B, AES-128 sample.
-    /// Key   = 2b7e151628aed2a6abf7158809cf4f3c
-    /// PT    = 3243f6a8885a308d313198a2e0370734
-    /// CT    = 3925841d02dc09fbdc118597196a0b32
+    /// NIST FIPS-197 Appendix B, AES-128.
     #[test]
     fn aes128_fips_sample() {
-        // U15-7 fix: this used to construct `Aes128` and never call
-        // `encrypt_block` — "Specific assertion intentionally minimal"
-        // meant zero assertions against the vector below, ever. The
-        // module header calls this file "gating"; a gate that never
-        // encrypts anything gates nothing. `aes_src` is
-        // `azos_crypto::aes`.
         let key: [u8; 16] = [
             0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
             0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c,

@@ -1,22 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! OTA/boot-count smokes: orderly reboot and the safe-mode probe.
-
 use crate::*;
 
-/// `orderly-reboot-smoke`: whether this boot's volume had no BOOTMETA.A/.B
-/// record (boot 1 of the gate row's two).
+/// No BOOTMETA.A/.B on this volume: boot 1 of the row's two.
 #[cfg(feature = "orderly-reboot-smoke")]
 pub(crate) static ORDERLY_SMOKE_FRESH: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// Gate row `boot count: orderly reboot`. On a fresh
-/// volume, a few seconds into the boot — long before sys-wdt's 30 s mark —
-/// call `reboot_orderly`, the handler of the `power` interface's `reboot` (a
-/// kernel task needs no capability), so the reboot takes the path a ring-3
-/// `power reboot` takes. The
-/// next boot of the same volume must read 0 unconfirmed boots, not 1. On a
-/// volume that has a record, do nothing: that is boot 2.
+/// Fresh volume: `reboot_orderly` a few seconds in, before sys-wdt's 30 s, the path a ring-3 `power reboot` takes.
+/// The next boot must read 0 unconfirmed boots. A volume that already has a record is boot 2 and does nothing.
 #[cfg(feature = "orderly-reboot-smoke")]
 pub(crate) fn orderly_reboot_smoke_task(_: usize) {
     use core::sync::atomic::Ordering;
@@ -30,12 +22,8 @@ pub(crate) fn orderly_reboot_smoke_task(_: usize) {
     azos_syscall::handlers::reboot_orderly();
 }
 
-/// Gate rows `power-off: the kernel's sync keeps a written file`. Waits past sys-wdt's boot-good mark (an
-/// unconfirmed boot's OTA void syncs the volume by itself and would hide a
-/// missing sync), writes `/fat/DURSMOKE.TXT` through the VFS (a close only
-/// queues it in the write-back cache), and calls `power_off_orderly` at once:
-/// microseconds, not `FS_WRITEBACK_MAX_AGE_MS`, so only the orderly path's
-/// own sync can put the file on the medium. The host reads the volume back.
+/// Past the boot-good mark, so an unconfirmed boot's OTA void cannot hide a missing sync.
+/// Close only queues the write-back; `power_off_orderly` runs at once, before `FS_WRITEBACK_MAX_AGE_MS`.
 #[cfg(feature = "power-off-durability-smoke")]
 pub(crate) fn power_off_durability_smoke_task(_: usize) {
     use azos_time::{now, TIMER_FREQ};
@@ -57,11 +45,8 @@ pub(crate) fn power_off_durability_smoke_task(_: usize) {
     azos_syscall::handlers::power_off_orderly();
 }
 
-/// Gate row `power-off: the log ring is drained`. Past the boot-good mark,
-/// queues a latching e-stop record the way a caller in a SpinLock section does
-/// (on the ring, no wake), holds the flusher so its periodic pass cannot write
-/// it, and powers off. Only the orderly path's drain can put it on the medium;
-/// the next boot of the volume comes up latched, and then this does nothing.
+/// Past the boot-good mark, queue a latching e-stop with the flusher held and no wake.
+/// Only `power_off_orderly`'s drain can write it; the next boot is latched and this does nothing.
 #[cfg(feature = "orderly-drain-smoke")]
 pub(crate) fn orderly_drain_smoke_task(_: usize) {
     use azos_actuation::logger;
@@ -86,11 +71,7 @@ pub(crate) fn orderly_drain_smoke_task(_: usize) {
     azos_syscall::handlers::power_off_orderly();
 }
 
-/// Gate row `safe mode: attempts exhausted`, on the boot that entered safe
-/// mode (every other boot of `safe-mode-smoke` crashed on purpose in
-/// `boot_count_loaded`). Asks the actuators to move and checks they did not,
-/// then waits past sys-wdt's boot-good mark and reads BOOTMETA back: the boot
-/// must still be unconfirmed. The row then installs an image over OTA.
+/// Safe-mode boot: actuators must refuse, and BOOTMETA stays unconfirmed past the boot-good mark.
 #[cfg(feature = "safe-mode-smoke")]
 pub(crate) fn safe_mode_probe_task(_: usize) {
     use azos_behavior::companion_protocol::{PayloadCmd, PAYLOAD_ON, PAYLOAD_TYPE_SPRAY};

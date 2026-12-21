@@ -1,0 +1,309 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# userspace/services/rpcsrv/Kconfig.rpc — The RPC link between nodes
+
+# ---------------------------------------------------------------------------
+# Transparent RPC (userspace/services/rpcsrv, userspace/lib/rpc)
+# ---------------------------------------------------------------------------
+config RPC_NODE_ID
+    int "This node's id on the RPC links"
+    range 1 2147483647
+    default 1
+    help
+      The id the RPC server (RPCSRV.ELF) states in the Hello that opens a
+      session, and the id the peer's `[peer.NAME]` section must list for this
+      node. Non-zero; the node with the LOWER id dials, so two nodes of one
+      pair must differ. The id is proven, not believed: the session is a Noise
+      IK handshake and the peer must hold the static key the topology pins for
+      its id (RPC_PEER_NOISE_PK here, `noise_pk` of a signed topology).
+
+      No RAM cost. Read by rpcsrv from azos_limits::RPC_NODE_ID.
+
+config RPC_PEER_NODE
+    int "Node id of the peer node (0 = none: the RPC server is not started)"
+    range 0 2147483647
+    default 0
+    help
+      The built-in topology declares `[peer.fleet]` with this node, exports
+      `decisions` to it (`export = ["decisions@fleet"]` on the RPCSRV.ELF row)
+      and starts RPCSRV.ELF at boot. 0 declares no peer and starts nothing: the
+      row exists, exports nothing, and the proxy endpoint of the peer's
+      services has no one to call. A signed topology states its own classes and
+      exports and ignores this. The node must be pinned to a key
+      (RPC_PEER_NOISE_PK): without one the server refuses to run.
+
+      The two nodes of a pair: ids `RPC_NODE_ID` here and `RPC_PEER_NODE`
+      there, swapped on the other. Cost when set: one task with its static
+      buffers (RPCSRV_MEM_PAGES), the same on every ISA.
+
+config RPC_PEER_NOISE_PK
+    string "Static Noise (X25519) public key of the peer node (64 hex digits)"
+    default ""
+    help
+      The built-in topology pins this key to the `fleet` node RPC_PEER_NODE
+      (`noise_pk` of its `[peer.fleet]` row). Every RPC session is a Noise IK
+      handshake and the peer is accepted only if it holds the private half of
+      this key, so a datagram that states a node id proves nothing and gets no
+      session. Empty: no key is pinned, so the peer has no session and RPCSRV.ELF
+      prints why and exits at start. A signed topology pins its own keys and
+      ignores this.
+
+      The node's own key is derived from the board's link key (the kernel's
+      `linkkey` endpoint, provisioned like the companion-link PSK):
+      `azos_rpc::chan::derive_static_key`. The public half of the other node
+      is what this is set to.
+      No effect when RPC_PEER_NODE is 0. No RAM cost.
+
+config RPC_PEER_ADDR
+    string "IPv4 address of the peer's RPC server (dotted quad)"
+    default "10.0.2.2"
+    help
+      Where the datagrams to the peer go (UDP, port RPC_UDP_PORT), and the only
+      source address the server accepts datagrams from. The default
+      is the host as QEMU's user network sees it. The link is one datagram per
+      frame of at most 1200 bytes, so it runs the same over virtio-net, a
+      loopback and the in-memory pair of the host tests.
+
+config RPC_UDP_PORT
+    int "UDP port of the RPC link"
+    range 1 65535
+    default 7700
+    help
+      The port the RPC server binds, and the port it sends to on the peer.
+
+config RPC_QUIC
+    bool "Carry the RPC link over QUIC (through the rpcquic relay)"
+    depends on !HWCLASS_EMBEDDED
+    default n
+    help
+      Off: RPCSRV.ELF sends each sealed frame as one UDP datagram straight to
+      RPC_PEER_ADDR:RPC_UDP_PORT. On: it sends the same datagrams, on this
+      host, to the `rpcquic` relay (RPCQUIC.ELF: userspace/services/rpcquic
+      over userspace/lib/quic, a std ring-3 program whose row grants it the
+      entropy pool and whose seccomp profile the network, nothing else), which
+      carries each frame to the peer's relay on a QUIC stream of its own and
+      hands the peer's frames back. QUIC adds loss recovery, congestion and
+      flow control, and a handshake that proves the peer receives at the
+      address it claims. The QUIC stack and its TLS are the largest parser of
+      network input in the system: the relay is the only program that holds
+      them, and RPCSRV.ELF stays no_std.
+
+      The authentication does not change: every session is still the Noise IK
+      handshake with the keys the topology pins, inside the QUIC connection
+      (QUIC's own TLS runs on raw public keys and authenticates nobody;
+      azos_quic::identity has the reasons), so the relay can drop or repeat
+      frames and cannot read or forge one.
+
+      On, the topology carries the RPCQUIC.ELF row (started at boot, restarted
+      on failure) and the server binds RPC_UDP_PORT and talks to
+      RPC_QUIC_RELAY_PORT on the stack's own address only. The relay takes
+      everything it needs from this configuration, at build time
+      (azos_limits): the lower of RPC_NODE_ID and RPC_PEER_NODE dials
+      RPC_PEER_ADDR:RPC_QUIC_PORT, the other listens there for RPC_PEER_ADDR.
+      When the QUIC connection is lost the relay cannot tell the server: the
+      engine's probes break the session (RPC_PING_MS, RPC_MISS_LIMIT).
+
+      Needs RPC_PEER_NODE (the build refuses 0) and a large board: the relay is
+      an image of about 1 MiB with a budget of 1024 pages (4 MiB); the boot
+      loader stages it in frames of exactly its size, within that budget.
+      With the option off the relay's image is a
+      small stub that exits. The same on every ISA.
+
+config RPC_QUIC_RELAY_PORT
+    int "Local UDP port of the rpcquic relay"
+    range 1 65535
+    default 7701
+    help
+      The port the relay binds, on this host's own address (the stack has no
+      127.0.0.0/8: a datagram sent to its own address is delivered to the socket
+      bound at the port), and the only address the RPC server sends frames to
+      and accepts them from when RPC_QUIC is on. Different from RPC_UDP_PORT and
+      RPC_QUIC_PORT: the stack gives a port to one socket. No effect when
+      RPC_QUIC is off. No RAM cost.
+
+config RPC_QUIC_PORT
+    int "UDP port of the QUIC connection between the relays"
+    range 1 65535
+    default 7702
+    help
+      The port the relay's QUIC endpoint binds, and the port the dialing relay
+      connects to on RPC_PEER_ADDR (the two nodes of a pair share it, as they
+      share RPC_UDP_PORT). No effect when RPC_QUIC is off. No RAM cost.
+
+config RPC_WARRANT_TTL_MS
+    int "Lifetime of a warrant minted for a peer (ms)"
+    range 1000 86400000
+    default 15000 if HWCLASS_EMBEDDED
+    default 60000
+    help
+      The node that exports an endpoint calls the real service through a
+      capability derived for the peer's session: attenuated to the call
+      right, badged with the session, expiring after this long and renewed
+      while it is used (when a quarter of its life is left). The pages of a
+      MemObj that crossed are re-minted as a new object whose lent copy lapses
+      after the same time.
+
+      A shorter TTL bounds how long a revoked session's authority could
+      outlive the revocation if the Bye is lost; each renewal is one derive
+      call. No RAM cost; the same on every ISA (wall-clock).
+
+config RPC_DEDUPE_WINDOW
+    int "Calls per session the far node remembers the answer of"
+    range 1 16
+    default 4 if HWCLASS_EMBEDDED
+    default 8
+    help
+      An `#[at_most_once]` or `#[once_only]` call that arrives twice (a
+      resend after a lost answer, a datagram the link repeated) is answered
+      from the window and not run again. A call number the window no longer
+      holds is answered `NoConnection`: the outcome is unknown, and running it
+      a second time is the one thing the attribute forbids. Answers larger
+      than 512 bytes are not kept.
+
+      Cost: one kept answer plus bookkeeping per entry per session, reserved
+      for the maximum of entries (azos_rpc::DEDUPE_CAP) and sessions
+      (azos_rpc::MAX_SESSIONS) whatever this says.
+
+config RPC_RETRIES
+    int "Resends of a call before it is given up (idempotent, at-most-once)"
+    range 0 16
+    default 3
+    help
+      A call whose answer is late is sent again after RPC_RTO_MS, this many
+      times, with the same call number; then the caller is told NoConnection
+      and the session counts a miss. A `#[once_only]` call is never resent.
+
+config RPC_RTO_MS
+    int "Wait for an answer before a resend (ms)"
+    range 10 10000
+    default 200
+    help
+      The retransmission timeout, and the tick of the RPC server's housekeeping
+      (Hello resends, probes, sweeping lapsed warrants).
+
+config RPC_PING_MS
+    int "Silence after which a session is probed (ms)"
+    range 100 3600000
+    default 1000
+    help
+      A session that has heard nothing from the peer for this long gets a
+      Ping; an unanswered one counts a miss.
+
+config RPC_MISS_LIMIT
+    int "Unanswered probes or calls in a row that break a session"
+    range 1 255
+    default 3
+    help
+      After this many misses in a row the session is broken: every warrant and
+      every re-minted object over it is revoked, the callers waiting on it are
+      told NoConnection, and the peer is sent a Bye so it revokes its side.
+      Any frame from the peer resets the count.
+
+config RPC_HELLO_MAC1
+    bool "Check the mac of every Hello and HelloAck before any key agreement"
+    default y if USERSPACE_RPCSRV
+    help
+      Every Hello carries mac1, a MAC over its header and Noise message under
+      the pair key of the two nodes (the key agreement of their static keys,
+      made once per pinned peer when the topology is read). With this option
+      the node makes it on the Hellos it sends and checks it on the Hellos it
+      receives before anything else: a Hello not made by the node it names is
+      refused for one MAC, under load or not, and never reaches a key
+      agreement, so a stream of them puts the node under no load at all.
+      The answer, a HelloAck, ends in an ack mac under the same key over its
+      header and Noise message, which the dialer checks before its key
+      agreements: whoever saw the Hello's nonce cannot make the dialer run
+      them with forged answers.
+      RPC_COOKIE stays the layer under load for what mac1 does not bind: the
+      source address and the freshness of the period.
+
+      Both nodes of a pair must agree: a node without the option sends zeros,
+      which a node with it refuses. Off: mac1 is sent as zeros and not looked
+      at, and a forged Hello costs a key agreement before it fails (bounded
+      per RPC_RTO_MS; RPC_COOKIE); so does the ack mac, and a forged answer
+      costs the dialer its key agreements.
+
+      On by default wherever the RPC server is in the image
+      (USERSPACE_RPCSRV): it turns the cost of a forged Hello from a key
+      agreement into a MAC. Cost: one HMAC-SHA256 per Hello and HelloAck sent
+      and received, a MAC field on each, the pair keys (shared with
+      RPC_COOKIE); the same on every ISA.
+
+config RPC_COOKIE
+    bool "Answer Hellos with a cookie under load, not a key agreement"
+    default y if USERSPACE_RPCSRV
+    help
+      A Hello that fails costs its receiver a key agreement, and the node id
+      it names is not proven until that agreement verifies. With this option,
+      a node whose key agreements of one RPC_RTO_MS window passed
+      RPC_COOKIE_LOAD, or failed four times, runs one only for a Hello whose
+      mac2 proves that its sender received the cookie this node sent to that
+      node id, at that source address, in this rotation period
+      (RPC_COOKIE_ROTATE_S); any other Hello is answered with a fresh cookie
+      for a few MACs and no key agreement. The address is bound by the
+      engine, for a link with many peers: the RPC server takes datagrams
+      only from its one configured peer's address, so there every Hello
+      already comes from it and the cookie proves the node id and the
+      period. The cookie's MAC is keyed by the
+      key agreement of the two nodes' static keys, made once per peer, so a
+      cookie read off the link is of no use to anyone but that node. A
+      genuine peer pays one round trip more and is answered; the node stays
+      under load for one RPC_RTO_MS after the last Hello that needed a
+      cookie. Below the load nothing changes: no cookie, no extra round trip.
+      The dialer takes a cookie only with this option.
+
+      Off: past the four failed agreements of a window every Hello is
+      dropped until the window ends, the genuine ones too.
+
+      On by default wherever the RPC server is in the image
+      (USERSPACE_RPCSRV): a few forged Hellos per window must not keep
+      every peer from a session. Cost: a key agreement per pinned peer when
+      the policy is read, per-peer state in RAM, a mac2 field in every Hello;
+      the same on every ISA.
+
+config RPC_COOKIE_ROTATE_S
+    int "Rotation period of the RPC cookie secret (s)"
+    range 1 3600
+    default 120
+    help
+      A cookie is valid in the period it was made in: past it the secret is
+      another and a Hello with the old cookie's mac2 is answered with a new
+      cookie. Shorter bounds how long a cookie captured with its address
+      stays useful; each period costs a peer under load one round trip. No
+      effect when RPC_COOKIE is off. No RAM cost.
+
+config RPC_COOKIE_LOAD
+    int "Key agreements per RPC_RTO_MS window after which a Hello needs a cookie"
+    range 1 255
+    default 32
+    help
+      Hellos that run a key agreement, over every peer, in one RPC_RTO_MS
+      window, past which the node answers Hellos without a valid mac2 with a
+      cookie. Four failed agreements in a window put the node under load
+      whatever this says. Above the 16 peers a topology can list, so a whole
+      fleet rebooting at once pays no cookie round trip. No effect when
+      RPC_COOKIE is off. No RAM cost.
+
+config RPC_REVOKE_BOUND_MS
+    int "Bound on a revocation reaching a peer (ms)"
+    range RPC_RTO_MS 60000
+    default 1000
+    help
+      When the endpoint behind an export is closed or revoked, the server
+      sends every peer that holds authority over it a sealed notice and the
+      peer answers once it has revoked what it holds (the interface is no
+      longer offered to its callers, the objects re-minted from this node's
+      replies are revoked). The notice is resent every RPC_RTO_MS. A peer that
+      has not answered within this long has its session broken, which revokes
+      everything minted over it on both nodes: the revocation is bounded by
+      this value on every link, and a link that cannot carry the answer does
+      not keep the authority alive. Both nodes record `Rule::RemoteRevoke`.
+
+      Never below RPC_RTO_MS (the range): the peer gets at least one
+      retransmission timeout to answer the first send. A bound under two
+      timeouts leaves no room for a resend, so a single lost frame breaks the
+      session; keep it at several timeouts on a lossy link.
+
+      Granularity is the server's housekeeping tick (half of RPC_RTO_MS), so
+      the session breaks up to that much after the bound. No RAM cost; the
+      same on every ISA (wall-clock).

@@ -1,64 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! virtio-pci **modern** transport (VirtIO 1.x over PCI, not MMIO).
-//!
-//! `mod.rs` next door is the existing virtio-**MMIO** transport (1,683
-//! lines, the `VIRTIO_F_VERSION_1` fix already landed there
-//! — this file does NOT touch that fix, it is the PCI-side
-//! counterpart of the same negotiation). This module is the
-//! PCI transport: virtio-net/blk over `virtio-pci` instead of
-//! `virtio-mmio`, with MSI-X delivery (see "MSI-X delivery" below).
-//!
-//! # Why only [`msix_selftest`] uses `crate::...`
-//!
-//! Everything outside [`msix_selftest`] depends only on `azos_pci`
-//! (config-space types) and `azos_drvkit::Mmio` — no drivers-crate
-//! internals, no raw `*mut u32`. That is what lets `azos_pci_tests`
-//! pull this exact file with `#[path]` and test it against a fake config
-//! space + fake BAR memory. [`msix_selftest`] is the kernel-side glue
-//! (volatile BAR access, page allocation, the per-controller
-//! [`msix_selftest::MsiRoute`]); it is compiled only for `target_os =
-//! "none"`, so the host pull never sees it.
-//!
-//! # MSI-X delivery
-//!
-//! `setup_queue`/`set_msix_config_vector` program a vector index; the
-//! PCI-standard MSI-X table entry that vector names (address + data) is
-//! programmed by `azos_pci::program_msix_entry`. On riscv64
-//! `virt,aia=aplic-imsic` the address is an IMSIC interrupt file and the
-//! data an IMSIC identity (`azos_irq::irqchip`); on aarch64 it is the GICv3
-//! ITS `GITS_TRANSLATER` and an EventID (`azos_arch_aarch64::irq::its`).
-//!
-//! Two callers (target builds, both ISAs): [`msix_selftest`], a boot-time
-//! self-test that drives one virtio-net-pci TX completion and counts the
-//! MSI that reports it — through the IMSIC on riscv64 AIA, through the ITS
-//! as an LPI on aarch64 — and `crate::virtio::net::init_pci`, the kernel's
-//! NIC over this transport (it reuses [`msix_selftest::map_bars`],
-//! [`msix_selftest::KernelBar`] and the [`msix_selftest::MsiRoute`] trait).
-//! virtio-blk is virtio-MMIO only; the PCI block device is NVMe
-//! (`azos_drv_block::nvme`, which reuses [`msix_selftest::map_bars`] and
-//! [`msix_selftest::MsiRoute`] from here).
+//! VirtIO PCI queue setup takes an MSI-X table index. The interrupt route supplies the address and data for that entry.
+//! Outside [`msix_selftest`] this file depends only on `azos_pci`, `azos_drvkit` (`Mmio`, `Ticks`), `azos_dma` and the wire constants, so host tests can `#[path]`-include it.
 
+use azos_drvkit::Ticks;
 use azos_pci::{Bdf, Capability, ConfigSpace, CAP_ID_VENDOR};
 
-/// One PCI BAR's register window: the kernel's mapped BAR
-/// ([`msix_selftest::KernelBar`]), or the host tests' model of one. Every
-/// access is one access of its width: virtio common-cfg registers must not
-/// be split into byte accesses, and its 64-bit fields are two 32-bit halves.
+/// One PCI BAR window: the kernel's mapped BAR ([`msix_selftest::KernelBar`]), or the host tests' model of one.
+/// Each access is one access of its width. Common-cfg registers must not be split into bytes, and 64-bit fields are two 32-bit halves.
 pub use azos_drvkit::Mmio;
-
-// ---------------------------------------------------------------------
-// virtio_pci_cap (vendor-specific capability, cfg_type 1..5)
-// ---------------------------------------------------------------------
 
 pub const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
 pub const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
 pub const VIRTIO_PCI_CAP_ISR_CFG: u8 = 3;
 pub const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
-/// Spec-legal cfg_type this driver never looks for (`find_cfg_type` has no
-/// caller passing it) — kept for completeness against the virtio 1.x
-/// capability list, not dead in the sense of "should be removed".
-#[allow(dead_code)]
+/// Virtio 1.x cfg_type for PCI config access. This driver does not look for it.
+#[cfg_attr(test, allow(dead_code, reason = "the PCI test imports this module privately while the driver exports the capability ID"))]
 pub const VIRTIO_PCI_CAP_PCI_CFG: u8 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,25 +24,19 @@ pub struct VirtioPciCap {
     pub bar: u8,
     pub offset: u32,
     pub length: u32,
-    /// Only meaningful for `VIRTIO_PCI_CAP_NOTIFY_CFG` — the extra field
-    /// the spec appends right after the common `virtio_pci_cap` fields
-    /// for that one cfg_type.
+    /// Only for `VIRTIO_PCI_CAP_NOTIFY_CFG`: the field the spec appends after `virtio_pci_cap`.
     pub notify_off_multiplier: Option<u32>,
 }
 
 /// Bytes of `virtio_pci_common_cfg` (virtio 1.x spec §4.1.4.3).
 const COMMON_CFG_LEN: u32 = 56;
 
-/// The size of BAR `index` of `info`: 0 when it has none, which no capability fits.
+/// Size of BAR `index`. 0 when `info` has none, which no capability fits.
 pub fn bar_size(info: &azos_pci::FunctionInfo, index: u8) -> u64 {
     info.bars[..info.bar_count].iter().flatten().find(|b| b.index == index).map_or(0, |b| b.size)
 }
 
-/// Parse one vendor-specific capability (`cap.id == CAP_ID_VENDOR`,
-/// already located by `azos_pci::walk_capabilities`) as a
-/// `virtio_pci_cap`. Field layout (virtio 1.x spec §4.1.4):
-/// `cap_len`@+2, `cfg_type`@+3, `bar`@+4, `offset`@+8 (u32), `length`@+12
-/// (u32), and for `NOTIFY_CFG` only, `notify_off_multiplier`@+16 (u32).
+/// Capability layout follows Virtio 1.x §4.1.4.
 pub fn parse_virtio_cap<C: ConfigSpace>(cfg: &C, bdf: Bdf, cap: Capability) -> VirtioPciCap {
     debug_assert_eq!(cap.id, CAP_ID_VENDOR);
     let cap_len = cfg.read8(bdf, cap.offset + 2);
@@ -101,9 +52,7 @@ pub fn parse_virtio_cap<C: ConfigSpace>(cfg: &C, bdf: Bdf, cap: Capability) -> V
     VirtioPciCap { cfg_type, bar, offset, length, notify_off_multiplier }
 }
 
-/// Fixed-capacity list of the up-to-5 virtio caps a well-formed device
-/// exposes (one per cfg_type; PCI_CFG is optional and this crate does
-/// not use it).
+/// Vendor capabilities from one function. `PCI_CFG` is optional and this crate does not use it.
 pub const MAX_VIRTIO_CAPS: usize = 8;
 
 pub fn find_virtio_caps<C: ConfigSpace>(cfg: &C, bdf: Bdf) -> ([Option<VirtioPciCap>; MAX_VIRTIO_CAPS], usize) {
@@ -122,10 +71,6 @@ pub fn find_virtio_caps<C: ConfigSpace>(cfg: &C, bdf: Bdf) -> ([Option<VirtioPci
 fn find_cfg_type(caps: &[Option<VirtioPciCap>], n: usize, cfg_type: u8) -> Option<VirtioPciCap> {
     caps[..n].iter().flatten().find(|c| c.cfg_type == cfg_type).copied()
 }
-
-// ---------------------------------------------------------------------
-// Common configuration structure (virtio 1.x spec §4.1.4.3)
-// ---------------------------------------------------------------------
 
 mod common_off {
     pub const DEVICE_FEATURE_SELECT: usize = 0x00;
@@ -148,50 +93,32 @@ mod common_off {
 
 pub const VIRTIO_PCI_NO_VECTOR: u16 = 0xffff;
 
-// Device status bits (shared with the MMIO transport's numbering).
 pub const STATUS_ACKNOWLEDGE: u8 = azos_virtio_proto::VIRTIO_STATUS_ACK as u8;
 pub const STATUS_DRIVER: u8 = azos_virtio_proto::VIRTIO_STATUS_DRIVER as u8;
 pub const STATUS_DRIVER_OK: u8 = azos_virtio_proto::VIRTIO_STATUS_DRIVER_OK as u8;
 pub const STATUS_FEATURES_OK: u8 = azos_virtio_proto::VIRTIO_STATUS_FEATURES_OK as u8;
 pub const STATUS_FAILED: u8 = azos_virtio_proto::VIRTIO_STATUS_FAILED as u8;
 
-/// Bit 32 overall (bit 0 of the high feature word) — VIRTIO_F_VERSION_1.
-/// MANDATORY for this transport: a device that doesn't offer it is not
-/// actually a modern device and this module refuses it rather than limp
-/// along on a legacy-shaped negotiation (that is what U05-12 was about
-/// on the MMIO side).
+/// Modern PCI requires `VIRTIO_F_VERSION_1` in feature word 1.
 const VIRTIO_F_VERSION_1_HI_BIT: u32 = azos_virtio_proto::feature::word(azos_virtio_proto::feature::VERSION_1, 1);
 
-/// Bit 33 overall (bit 1 of the high feature word) — VIRTIO_F_ACCESS_PLATFORM
-/// (`VIRTIO_F_IOMMU_PLATFORM`): the device's memory access is limited or
-/// translated by the platform, so the driver must use the bus addresses the
-/// platform's DMA API gives (here: its `Dma` domain). A device on an IOMMU
-/// offers it, and QEMU refuses FEATURES_OK to a driver that does not accept
-/// it; a device with no IOMMU in front does not offer it, which the
-/// negotiation (masked to the offer) leaves out. Pass it as a wanted bit of
-/// word 1 to [`VirtioPciDevice::begin`].
+/// Request platform DMA when offered so the device uses the DMA domain's bus addresses.
+/// QEMU devices behind an IOMMU reject FEATURES_OK without this bit.
 pub const VIRTIO_F_ACCESS_PLATFORM_HI_BIT: u32 =
     azos_virtio_proto::feature::word(azos_virtio_proto::feature::ACCESS_PLATFORM, 1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NegotiateError {
-    /// Device did not offer `VIRTIO_F_VERSION_1` — refuses to speak
-    /// modern virtio-pci to it rather than falling back to legacy
-    /// silently.
+    /// The device did not offer `VIRTIO_F_VERSION_1`. No silent fallback to legacy.
     NotModern,
-    /// Device dropped `FEATURES_OK` after we set it — feature set it
-    /// didn't like, or a device that failed for an unrelated reason.
+    /// The device cleared `FEATURES_OK` after it was set: a feature set it refused, or a failure for some other reason.
     FeaturesRejected,
+    /// Status did not read back 0 after the reset: the device may still use the rings it had.
+    ResetTimeout,
 }
 
-/// One virtio-pci device, addressed through a single BAR's [`Mmio`].
-///
-/// Scope note: this assumes every cfg_type this driver needs
-/// (common/notify/isr/device) lives in the SAME bar — true of every
-/// `virtio-*-pci` device QEMU exposes today (they all pack everything
-/// into one memory BAR). A device that split them across BARs would
-/// need a `[M; N]` instead; not built here because nothing in scope
-/// needs it.
+/// One virtio-pci device through a single BAR's [`Mmio`].
+/// Common, notify, ISR and device config are assumed to share that BAR, as on QEMU's `virtio-*-pci` devices. A split across BARs is not handled.
 pub struct VirtioPciDevice<M: Mmio> {
     mmio: M,
     common: usize,
@@ -204,13 +131,8 @@ pub struct VirtioPciDevice<M: Mmio> {
 }
 
 impl<M: Mmio> VirtioPciDevice<M> {
-    /// Build from the caps `find_virtio_caps` found. Fails if
-    /// COMMON_CFG, NOTIFY_CFG or ISR_CFG is missing (DEVICE_CFG is
-    /// allowed to be absent — some device types don't need one) or if
-    /// any required cap is not in `expected_bar` (this module doesn't
-    /// map more than one BAR), or if a cap's window leaves the `bar_size`
-    /// bytes of that BAR: the offsets are the device's word, and every
-    /// register access is base + offset.
+    /// Fails if common, notify or ISR config is missing or not in `expected_bar`, or a window runs past `bar_size`.
+    /// Device config is optional.
     pub fn new(mmio: M, caps: &[Option<VirtioPciCap>], n: usize, expected_bar: u8, bar_size: u64) -> Option<Self> {
         let common = find_cfg_type(caps, n, VIRTIO_PCI_CAP_COMMON_CFG).filter(|c| c.bar == expected_bar)?;
         let notify = find_cfg_type(caps, n, VIRTIO_PCI_CAP_NOTIFY_CFG).filter(|c| c.bar == expected_bar)?;
@@ -236,12 +158,10 @@ impl<M: Mmio> VirtioPciDevice<M> {
         })
     }
 
-    /// Does the device-config window hold the first `n` bytes a driver reads?
     pub fn device_cfg_holds(&self, n: usize) -> bool {
         n as u64 <= self.device_cfg_len as u64
     }
 
-    /// The device status register's offset in the BAR.
     pub fn status_offset(&self) -> usize {
         self.c(common_off::DEVICE_STATUS)
     }
@@ -250,11 +170,7 @@ impl<M: Mmio> VirtioPciDevice<M> {
         self.common + off
     }
 
-    /// Negotiate features. `wanted_low` is the caller's requested
-    /// feature bits 0..32; VIRTIO_F_VERSION_1 (bit 32) is ALWAYS
-    /// requested by this function regardless of `wanted_high` — it is
-    /// not optional for this transport — and any other high bits the
-    /// caller wants go in `wanted_high`.
+    /// `wanted_low` is bits 0..32. `VIRTIO_F_VERSION_1` (bit 32) is always requested, whatever `wanted_high` says.
     pub fn negotiate_features(&mut self, wanted_low: u32, wanted_high: u32) -> Result<(), NegotiateError> {
         self.mmio.write32(self.c(common_off::DEVICE_FEATURE_SELECT), 0);
         let device_low = self.mmio.read32(self.c(common_off::DEVICE_FEATURE));
@@ -284,27 +200,24 @@ impl<M: Mmio> VirtioPciDevice<M> {
         Ok(())
     }
 
-    /// The feature bits 0..31 the driver wrote in [`negotiate_features`]
-    /// (what both sides agreed to, once FEATURES_OK stuck).
+    /// Bits 0..31 written by [`negotiate_features`], once `FEATURES_OK` has stuck.
     pub fn driver_features_low(&mut self) -> u32 {
         self.mmio.write32(self.c(common_off::DRIVER_FEATURE_SELECT), 0);
         self.mmio.read32(self.c(common_off::DRIVER_FEATURE))
     }
 
-    /// Full reset -> acknowledge -> driver -> negotiate -> driver_ok
-    /// sequence (virtio 1.x spec §3.1.1), for a caller with no queues to
-    /// set up. A caller with queues uses [`Self::begin`], then
-    /// `setup_queue`, then [`Self::set_driver_ok`]: the spec sets up
-    /// virtqueues after FEATURES_OK and before DRIVER_OK.
-    pub fn init(&mut self, wanted_low: u32, wanted_high: u32) -> Result<(), NegotiateError> {
-        self.begin(wanted_low, wanted_high)?;
+    /// For devices without queues. For queued devices, call [`Self::begin`], install the queues, then call [`Self::set_driver_ok`].
+    pub fn init(&mut self, clock: &impl Ticks, wanted_low: u32, wanted_high: u32) -> Result<(), NegotiateError> {
+        self.begin(clock, wanted_low, wanted_high)?;
         self.set_driver_ok();
         Ok(())
     }
 
-    /// Reset -> acknowledge -> driver -> negotiate (ends at FEATURES_OK).
-    pub fn begin(&mut self, wanted_low: u32, wanted_high: u32) -> Result<(), NegotiateError> {
-        self.reset();
+    /// Returns after FEATURES_OK so the caller can install queues before DRIVER_OK.
+    pub fn begin(&mut self, clock: &impl Ticks, wanted_low: u32, wanted_high: u32) -> Result<(), NegotiateError> {
+        if !self.reset(clock) {
+            return Err(NegotiateError::ResetTimeout);
+        }
         self.mmio.write8(self.c(common_off::DEVICE_STATUS), STATUS_ACKNOWLEDGE);
         let s = self.mmio.read8(self.c(common_off::DEVICE_STATUS));
         self.mmio.write8(self.c(common_off::DEVICE_STATUS), s | STATUS_DRIVER);
@@ -316,36 +229,32 @@ impl<M: Mmio> VirtioPciDevice<M> {
         self.mmio.write8(self.c(common_off::DEVICE_STATUS), s | STATUS_DRIVER_OK);
     }
 
-    /// Device status 0: the device stops all DMA and forgets its queues.
-    /// The reset is over once [`Self::status`] reads 0 (virtio 1.2 section
-    /// 2.4.1).
-    pub fn reset(&mut self) {
+    /// Device status 0, then wait up to `RESET_WAIT_US` for it to read back 0 (virtio 1.2 section 4.1.4.3.2): only
+    /// then has the device stopped its DMA and forgotten its queues. `false`: it never did.
+    #[must_use]
+    pub fn reset(&mut self, clock: &impl Ticks) -> bool {
+        self.abandon();
+        clock.wait_us(azos_virtio_proto::RESET_WAIT_US, || cfg!(feature = "virtio-reset-nowait-canary") || self.status() == 0)
+    }
+
+    /// Ask for a reset without waiting for it, for a device given up on whose rings stay allocated.
+    pub fn abandon(&mut self) {
         self.mmio.write8(self.c(common_off::DEVICE_STATUS), 0);
     }
 
-    /// The device status byte.
+    /// Give the function up for good: Bus Master Enable off first, then a reset that is waited for. `false`: the device never
+    /// confirmed it, so whatever rings it was given must stay allocated.
+    pub fn give_up<C: ConfigSpace>(&mut self, cfg: &mut C, info: &azos_pci::FunctionInfo, clock: &impl Ticks) -> bool {
+        azos_pci::stop_master(cfg, info);
+        self.reset(clock)
+    }
+
     pub fn status(&self) -> u8 {
         self.mmio.read8(self.c(common_off::DEVICE_STATUS))
     }
 
-    /// Select and size one queue, program its three ring addresses
-    /// (already-translated [bus addresses][azos_dma::DmaAddr] — this
-    /// function takes raw `u64` so it has no dependency on `crates/drivers/dma`;
-    /// the caller does that translation), and enable it.
-    ///
-    /// `msix_vector` is programmed as given; [`VIRTIO_PCI_NO_VECTOR`]
-    /// means no interrupt for this queue. See the module doc on MSI-X.
-    ///
-    /// `requested` is the ring size the caller actually allocated (e.g.
-    /// `VIRTIO_QUEUE_SIZE` = 16, matching `Virtq` in `virtio/mod.rs`).
-    /// The device's `queue_size` register defaults to ITS maximum
-    /// (QEMU typically offers 256) — **not writing it back would leave
-    /// the device believing the queue has 256 slots while the driver's
-    /// rings only have `requested`**, and the device is free to index
-    /// anywhere in that larger range the moment it's live. This function
-    /// clamps to `min(device max, requested)` and programs it before any
-    /// address is written, and returns the size actually agreed so the
-    /// caller can catch a device that offers fewer than it asked for.
+    /// Ring addresses are already bus addresses. [`VIRTIO_PCI_NO_VECTOR`] means no interrupt for this queue.
+    /// The device can index the entire queue, so cap its size at the allocated capacity. Returns the entry count the caller can use.
     pub fn setup_queue(&mut self, queue_idx: u16, requested: u16, desc: u64, driver_avail: u64, device_used: u64, msix_vector: u16) -> u16 {
         self.mmio.write16(self.c(common_off::QUEUE_SELECT), queue_idx);
         let max_size = self.mmio.read16(self.c(common_off::QUEUE_SIZE));
@@ -365,10 +274,8 @@ impl<M: Mmio> VirtioPciDevice<M> {
         size
     }
 
-    /// The notify-capability's per-queue offset multiplier applied — the
-    /// byte offset (within the BAR) to write `queue_idx` to in order to
-    /// kick that queue (virtio 1.x spec §4.1.4.4). `None`: the device's
-    /// `queue_notify_off` lands outside its notify window.
+    /// Byte offset in the BAR at which to write `queue_idx` (virtio 1.x spec §4.1.4.4).
+    /// `None` when `queue_notify_off` lands outside the notify window.
     pub fn queue_notify_offset(&self, queue_notify_off: u16) -> Option<usize> {
         let at = queue_notify_off as u64 * self.notify_off_multiplier as u64;
         (cfg!(feature = "virtio-cap-bounds-canary") || at + 2 <= self.notify_len as u64).then_some(self.notify + at as usize)
@@ -383,9 +290,8 @@ impl<M: Mmio> VirtioPciDevice<M> {
         true
     }
 
-    /// Read-and-clear the ISR status byte. Bit 0: a queue interrupt is
-    /// pending; bit 1: device configuration changed. Only meaningful
-    /// without MSI-X: with MSI-X enabled the device does not set it.
+    /// Read-and-clear the ISR status byte. Bit 0: a queue interrupt is pending. Bit 1: device configuration changed.
+    /// Meaningful only without MSI-X. With MSI-X enabled the device does not set it.
     pub fn read_and_clear_isr(&mut self) -> u8 {
         self.mmio.read8(self.isr)
     }
@@ -395,46 +301,32 @@ impl<M: Mmio> VirtioPciDevice<M> {
         self.mmio.read16(self.c(common_off::QUEUE_NOTIFY_OFF))
     }
 
-    /// Number of queues the device implements (common cfg `num_queues`,
-    /// read-only) — a caller sizes its queue array from this instead of
-    /// a per-device-type constant.
+    /// `num_queues` (read-only). Size a queue array from this, not from a per-device-type constant.
     pub fn num_queues(&self) -> u16 {
         self.mmio.read16(self.c(common_off::NUM_QUEUES))
     }
 
-    /// Bumped by the device whenever its config space changes; a driver
-    /// re-reads `device_cfg` and compares generations before trusting a
-    /// multi-field read as atomic (virtio 1.x spec §2.4.2).
+    /// Bumped when config space changes. Re-read `device_cfg` and compare generations before trusting a multi-field read as atomic (virtio 1.x spec §2.4.2).
     pub fn config_generation(&self) -> u8 {
         self.mmio.read8(self.c(common_off::CONFIG_GENERATION))
     }
 
-    /// Program the device-wide (non-per-queue) MSI-X vector used for
-    /// configuration-change notifications.
     pub fn set_msix_config_vector(&mut self, vector: u16) {
         self.mmio.write16(self.c(common_off::MSIX_CONFIG), vector);
     }
 
-    /// `queue_msix_vector` of `queue_idx` as the device reports it. A
-    /// device that could not map the vector reads back
-    /// [`VIRTIO_PCI_NO_VECTOR`] (virtio 1.x spec §4.1.5.1.2).
+    /// A device that could not map the vector reads back [`VIRTIO_PCI_NO_VECTOR`] (virtio 1.x spec §4.1.5.1.2).
     pub fn queue_msix_vector(&mut self, queue_idx: u16) -> u16 {
         self.mmio.write16(self.c(common_off::QUEUE_SELECT), queue_idx);
         self.mmio.read16(self.c(common_off::QUEUE_MSIX_VECTOR))
     }
 }
 
-/// BAR index holding the common configuration structure — the BAR a
-/// caller must map and hand to [`VirtioPciDevice::new`].
+/// BAR index of the common configuration structure, the one to map and pass to [`VirtioPciDevice::new`].
 pub fn common_cfg_bar(caps: &[Option<VirtioPciCap>], n: usize) -> Option<u8> {
     find_cfg_type(caps, n, VIRTIO_PCI_CAP_COMMON_CFG).map(|c| c.bar)
 }
 
-/// Test-only pokes/reads into raw common-cfg registers, so
-/// `azos_pci_tests` can drive the "device side" of a fake without
-/// this module needing a second, device-facing trait it has no other
-/// use for. Compiled only under `cfg(test)` — never part of the real
-/// driver's API surface.
 #[cfg(test)]
 impl<M: Mmio> VirtioPciDevice<M> {
     pub fn mmio_window(&self) -> &M {
@@ -481,16 +373,12 @@ impl<M: Mmio> VirtioPciDevice<M> {
     pub fn mmio_read_msix_config_vector(&self) -> u16 {
         self.mmio.read16(self.c(common_off::MSIX_CONFIG))
     }
-    /// Poke as if the device reported `val` for `queue_idx`'s
-    /// notify_off when selected — real hardware ties this to
-    /// `QUEUE_SELECT` too, so this fake does the same select-then-write.
+    /// Real hardware ties `queue_notify_off` to `QUEUE_SELECT`, so this selects `queue_idx` and then writes `val`.
     pub fn mmio_poke_queue_notify_off(&mut self, queue_idx: u16, val: u16) {
         self.mmio.write16(self.c(common_off::QUEUE_SELECT), queue_idx);
         self.mmio.write16(self.c(common_off::QUEUE_NOTIFY_OFF), val);
     }
-    /// Set what the fake "device" reports as its own max/current queue
-    /// size — models the register's reset-time value (the device's
-    /// maximum) before any driver write.
+    /// The register's reset value: the device's maximum queue size, before any driver write.
     pub fn mmio_poke_queue_size(&mut self, val: u16) {
         self.mmio.write16(self.c(common_off::QUEUE_SIZE), val);
     }
@@ -499,35 +387,17 @@ impl<M: Mmio> VirtioPciDevice<M> {
     }
 }
 
-// ---------------------------------------------------------------------
-// Kernel-side MSI-X self-test, both ISAs
-// ---------------------------------------------------------------------
-
-/// One virtio-net-pci TX completion, delivered as an MSI-X message through
-/// an [`MsiRoute`](msix_selftest::MsiRoute) — the boot hart's IMSIC file on
-/// riscv64 AIA, an ITS EventID→LPI on aarch64 — and counted there.
-///
-/// Sequence: assign and map the function's memory BARs, enable Memory
-/// Space + Bus Master, program MSI-X vector 0 (config) and 1 (TX queue)
-/// with the route's address/data pair for each, set MSI-X
-/// Enable, bring the device to DRIVER_OK with TX queue 1 on vector 1,
-/// post one frame and notify. The device's used-ring index shows the
-/// completion happened; the identity count shows whether its MSI arrived.
-/// With MSI-X Enable clear (`azos_pci/msix-enable-canary`) the device
-/// signals INTx instead, which no APLIC source is wired for: `used` still
-/// moves, the count stays 0.
+/// One virtio-net-pci TX completion through an [`MsiRoute`], counted on that route (IMSIC identity on riscv64, ITS EventID to LPI on aarch64).
+/// With MSI-X Enable clear (`azos_pci/msix-enable-canary`) the device signals INTx instead, which no APLIC source is wired for: `used` still moves, the count stays 0.
 #[cfg(target_os = "none")]
 pub mod msix_selftest {
     use super::*;
+    use azos_dma::Direction;
     use azos_pci::{BarKind, BarWindow, FunctionInfo, BAR_COUNT};
+    use crate::virtio::pci_rings::Rings;
 
-    /// Where a device's MSI-X vectors are delivered — the one part of this
-    /// self-test that differs between interrupt controllers. riscv64 AIA:
-    /// an IMSIC file address and an interrupt identity per vector
-    /// ([`AiaRoute`]). aarch64 GICv3: `GITS_TRANSLATER` and an ITS EventID
-    /// per vector, translated to an LPI (the kernel's ITS route, built in
-    /// `kernel_main` because the ITS instance and the LPI counters live in
-    /// the kernel's aarch64 entry code).
+    /// Where MSI-X vectors are delivered. riscv64 AIA: an IMSIC file address and an interrupt identity per vector ([`AiaRoute`]).
+    /// aarch64 GICv3: `GITS_TRANSLATER` and an ITS EventID per vector, translated to an LPI.
     pub trait MsiRoute {
         /// Make vectors `0..n` deliverable. `false` = no route on this machine.
         fn prepare(&mut self, n: u16) -> bool;
@@ -535,12 +405,8 @@ pub mod msix_selftest {
         fn target(&self, vec: u16) -> (u64, u32);
         /// Deliveries counted so far for vector `vec`.
         fn delivered(&self, vec: u16) -> u64;
-        /// The number the kernel's interrupt path sees for vector `vec` —
-        /// what `crate::virtio::net::msi_irq` is called with. riscv64 AIA:
-        /// the IMSIC identity, which is the MSI data word (the default).
-        /// aarch64 ITS: `intid - LPI_INTID_BASE`, which differs from the
-        /// EventID the data word carries whenever the route maps EventID N
-        /// to an LPI other than `LPI_INTID_BASE + N`.
+        /// The number the kernel interrupt path sees for vector `vec` (`virtio::net::msi_irq`). riscv64 AIA: the IMSIC identity, the MSI data word.
+        /// aarch64 ITS: `intid - LPI_INTID_BASE`, which differs from the EventID when the route maps EventID N to an LPI other than `LPI_INTID_BASE + N`.
         fn isr_token(&self, vec: u16) -> u32 {
             self.target(vec).1
         }
@@ -570,10 +436,8 @@ pub mod msix_selftest {
             }
             let Some(first) = azos_irq::irqchip::alloc_msi_ids(n as u32) else { return false };
             self.first = first;
-            // `false` from `enable_irq`: `hart` has already brought its IMSIC
-            // file up, so nothing will enable the identity and its MSI would
-            // never be taken. The route is then not made, and the caller does
-            // without it (the identities allocated stay unused).
+            // `false` from `enable_irq`: `hart` has already brought its IMSIC file up, so the identity is never enabled and its MSI is never taken.
+            // The route is not made. The caller goes without it, and the identities allocated stay unused.
             (0..n as u32).all(|i| azos_irq::irqchip::enable_irq(self.hart, first + i))
         }
         fn target(&self, vec: u16) -> (u64, u32) {
@@ -584,21 +448,20 @@ pub mod msix_selftest {
         }
     }
 
-    /// x86_64 route: MSI-X straight to a LAPIC (address 0xFEE0_0000 | dest
-    /// APIC ID << 12, data = vector), the vectors from the MSI block above
-    /// the IOAPIC lines (`azos_arch::irq::apic::msi_alloc`), delivered to dense
-    /// CPU `hart`. aarch64's route is the ITS one the kernel builds.
+    /// MSI-X straight to a LAPIC (address 0xFEE0_0000 | dest APIC ID << 12, data = vector), vectors from `msi_alloc` above the IOAPIC lines, to dense CPU `hart`.
+    /// `rid` is the function's requester id: with interrupt remapping on, the message names a table entry only that function may use.
     // arch-only: the x86_64 LAPIC route; riscv64's is AiaRoute above.
     #[cfg(target_arch = "x86_64")]
     pub struct ApicMsiRoute {
         hart: u32,
+        rid: u32,
         first: u8,
     }
 
     #[cfg(target_arch = "x86_64")]
     impl ApicMsiRoute {
-        pub fn new(hart: u32) -> Self {
-            ApicMsiRoute { hart, first: 0 }
+        pub fn new(hart: u32, rid: u32) -> Self {
+            ApicMsiRoute { hart, rid, first: 0 }
         }
     }
 
@@ -606,33 +469,32 @@ pub mod msix_selftest {
     impl MsiRoute for ApicMsiRoute {
         fn prepare(&mut self, n: u16) -> bool {
             let Ok(n) = u8::try_from(n) else { return false };
-            // A CPU an 8-bit-destination MSI cannot name (xAPIC ID above 255)
-            // gets no route, never a (0, 0) pair that would DMA to address 0.
-            if azos_arch::irq::apic::msi(self.hart as usize, 0).is_none() {
+            // A CPU an 8-bit-destination MSI cannot name (xAPIC ID above 255) gets no route, never a (0, 0) pair that would DMA to address 0.
+            if !azos_arch::irq::apic::msi_reachable(self.hart as usize) {
                 return false;
             }
             let Some(first) = azos_arch::irq::apic::msi_alloc(n) else { return false };
+            // Entries are made here, so `target` finds each one and never hands out a (0, 0) pair.
+            if (0..n).any(|i| azos_arch::irq::apic::msi_for(self.rid, self.hart as usize, first + i).is_none()) {
+                (0..n).for_each(|i| azos_arch::irq::apic::msi_free(first + i));
+                return false;
+            }
             self.first = first;
             true
         }
         fn target(&self, vec: u16) -> (u64, u32) {
-            azos_arch::irq::apic::msi(self.hart as usize, self.first + vec as u8).unwrap_or((0, 0))
+            azos_arch::irq::apic::msi_for(self.rid, self.hart as usize, self.first + vec as u8).unwrap_or((0, 0))
         }
         fn delivered(&self, vec: u16) -> u64 {
             azos_arch::irq::apic::msi_delivered(self.first + vec as u8) as u64
         }
     }
 
-    /// A BAR mapped at `base` (identity-mapped MMIO), as a kit window.
     pub type KernelBar = azos_drvkit::Window;
 
-    /// The window of a BAR [`map_bars`] (or equivalent) mapped at `base`;
-    /// every offset the caller uses comes from the device's own virtio caps
-    /// or MSI-X capability, inside the BAR.
+    /// Window of a BAR [`map_bars`] (or equivalent) mapped at `base`. Every offset comes from the device's own virtio caps or MSI-X capability, inside the BAR.
     pub const fn kernel_bar(base: usize) -> KernelBar {
-        // SAFETY: every caller passes a base `map_bars` returned (the self-test,
-        // virtio-net, -snd and -gpu over PCI, NVMe), and the offsets it then
-        // uses are the device's own, inside the BAR.
+        // SAFETY: `base` is a `map_bars` result, and the offsets used are the device's own, inside the BAR.
         unsafe { azos_drvkit::Window::new(base) }
     }
 
@@ -648,6 +510,7 @@ pub mod msix_selftest {
         Negotiate(NegotiateError),
         VectorRefused,
         NoMemory,
+        Dma,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -656,8 +519,7 @@ pub mod msix_selftest {
         pub table_size: u16,
         /// MSI address programmed for vector 1 (TX queue).
         pub target: u64,
-        /// MSI data of vector 0 (config) and vector 1 (TX queue): an IMSIC
-        /// identity on riscv64, an ITS EventID on aarch64.
+        /// MSI data of vector 0 (config) and vector 1 (TX queue): an IMSIC identity on riscv64, an ITS EventID on aarch64.
         pub ids: [u32; 2],
         /// The route's delivery count for each vector after the wait.
         pub counts: [u32; 2],
@@ -667,19 +529,11 @@ pub mod msix_selftest {
 
     const TX_QUEUE: u16 = 1;
     const QUEUE_SIZE: u16 = 16;
-    /// virtio-net header with VIRTIO_F_VERSION_1 (12 bytes) + a minimum
-    /// Ethernet frame (60 bytes, broadcast, EtherType 0x88b5 = local
-    /// experimental — nothing on the host side acts on it).
+    /// virtio-net header with `VIRTIO_F_VERSION_1` (12 bytes) plus a minimum Ethernet frame (60 bytes, broadcast, EtherType 0x88b5, local experimental, so nothing on the host acts on it).
     const FRAME_LEN: usize = 12 + 60;
 
-    /// Assign every memory BAR of `info` from `window` (its bus address goes
-    /// into the BAR), map it at the CPU address the host bridge translates
-    /// that to, and turn on Memory Space decode + Bus Master. Returns the CPU address of each
-    /// BAR by index (0 = not a memory BAR). Decode is switched off first:
-    /// [`azos_pci::assign_bar`] needs it off, and an earlier user of
-    /// the function (the TX self-test, before the NIC driver) leaves it on.
-    /// BAR addresses are 0 after reset — nothing ahead of this kernel
-    /// assigns them on QEMU `virt`.
+    /// Assign and map every memory BAR. CPU address by index (0 = not a memory BAR). Decode goes off first: [`azos_pci::assign_bar`] needs it off, and an earlier user (the TX self-test, before the NIC driver) may have left it on.
+    /// BAR addresses are 0 after reset. Nothing ahead of this kernel assigns them on QEMU `virt`.
     pub fn map_bars<C: ConfigSpace>(
         cfg: &mut C,
         info: &FunctionInfo,
@@ -694,8 +548,7 @@ pub mod msix_selftest {
             }
             let addr = window.alloc_bar(info.bdf, bar).ok_or(SelftestError::BarAssign)?;
             azos_pci::assign_bar(cfg, info.bdf, bar, addr).ok_or(SelftestError::BarAssign)?;
-            // The BAR holds the bus address; the CPU maps what the host
-            // bridge translates it to.
+            // The BAR holds the bus address. The CPU maps what the host bridge translates it to.
             let cpu = window.bar_cpu_addr(addr, bar.size).ok_or(SelftestError::BarAssign)? as usize;
             let map_len = (bar.size as usize).max(0x1000);
             azos_mm::vmm::map_mmio_region(cpu, map_len)
@@ -707,73 +560,31 @@ pub mod msix_selftest {
         Ok(bar_base)
     }
 
-    fn alloc_zeroed_page() -> Result<(usize, u64), SelftestError> {
-        let pa = azos_mm::pmm::alloc_page().map_err(|_| SelftestError::NoMemory)?.0;
-        Ok((crate::virtio::dma_page_ptr(pa), pa as u64))
+    fn next_page(pages: &mut Rings) -> Result<usize, SelftestError> {
+        pages.take().map(|(va, _)| va).map_err(|_| SelftestError::NoMemory)
     }
 
-    /// Run the self-test on `info` (a virtio-net-pci function), delivering
-    /// its MSI-X vectors through `route`.
-    pub fn tx_selftest<C: ConfigSpace, R: MsiRoute>(
-        cfg: &mut C,
-        info: &FunctionInfo,
-        window: &mut BarWindow,
+    /// Queue one frame on the TX queue of `dev` and wait for its completion: the used index, 1 when the device took it.
+    fn tx_frame<R: MsiRoute, M: azos_drvkit::Mmio>(
         route: &mut R,
-    ) -> Result<Report, SelftestError> {
-        let msix = info.msix.ok_or(SelftestError::NoMsix)?;
-        if msix.table_size < 2 {
-            return Err(SelftestError::TooFewVectors);
-        }
-        if !route.prepare(2) {
-            return Err(SelftestError::NotAia);
-        }
-
-        let bar_base = map_bars(cfg, info, window)?;
-        let table_base = bar_base.get(msix.table_bar as usize).copied().unwrap_or(0);
-        if table_base == 0 {
-            return Err(SelftestError::BarAssign);
-        }
-
-        // Vector 0 (config change) and vector 1 (TX queue), routed by `route`.
-        let mut ids = [0u32; 2];
-        let mut target = 0u64;
-        let table = kernel_bar(table_base);
-        for vec in 0..2u16 {
-            let (addr, data) = route.target(vec);
-            azos_pci::program_msix_entry(&table, &msix, vec, addr, data, false);
-            ids[vec as usize] = data;
-            target = addr;
-        }
-        azos_pci::msix_set_enable(cfg, info.bdf, &msix, true);
-        let msix_enabled = azos_pci::msix_is_enabled(cfg, info.bdf, &msix);
-
-        // Virtio bring-up through the common-cfg BAR.
-        let (caps, n) = find_virtio_caps(cfg, info.bdf);
-        let common_bar = common_cfg_bar(&caps, n).ok_or(SelftestError::NoVirtioCaps)?;
-        let dev_base = bar_base.get(common_bar as usize).copied().unwrap_or(0);
-        if dev_base == 0 {
-            return Err(SelftestError::NoVirtioCaps);
-        }
-        let mut dev = VirtioPciDevice::new(kernel_bar(dev_base), &caps, n, common_bar, bar_size(info, common_bar))
-            .ok_or(SelftestError::NoVirtioCaps)?;
-        dev.begin(0, VIRTIO_F_ACCESS_PLATFORM_HI_BIT).map_err(SelftestError::Negotiate)?;
-        dev.set_msix_config_vector(0);
-
-        let (desc, desc_pa) = alloc_zeroed_page()?;
-        let (avail, avail_pa) = alloc_zeroed_page()?;
-        let (used, used_pa) = alloc_zeroed_page()?;
-        let (buf, buf_pa) = alloc_zeroed_page()?;
-        dev.setup_queue(TX_QUEUE, QUEUE_SIZE, desc_pa, avail_pa, used_pa, 1);
+        dma: &crate::virtio::Dma,
+        dev: &mut VirtioPciDevice<M>,
+        pages: &mut Rings,
+    ) -> Result<u16, SelftestError> {
+        let (desc, avail, used, buf) = (next_page(pages)?, next_page(pages)?, next_page(pages)?, next_page(pages)?);
+        let desc_bus = pages.map(dma, 0, Direction::ToDevice).map_err(|_| SelftestError::Dma)?;
+        let avail_bus = pages.map(dma, 1, Direction::ToDevice).map_err(|_| SelftestError::Dma)?;
+        let used_bus = pages.map(dma, 2, Direction::Bidirectional).map_err(|_| SelftestError::Dma)?;
+        let buf_bus = pages.map(dma, 3, Direction::ToDevice).map_err(|_| SelftestError::Dma)?;
+        dma.enable().map_err(|_| SelftestError::Dma)?;
+        dev.setup_queue(TX_QUEUE, QUEUE_SIZE, desc_bus, avail_bus, used_bus, 1);
         if dev.queue_msix_vector(TX_QUEUE) != 1 {
-            dev.reset();
             return Err(SelftestError::VectorRefused);
         }
         let notify_off = dev.queue_notify_off_of(TX_QUEUE);
         dev.set_driver_ok();
 
-        // SAFETY: `desc`/`avail`/`buf` are freshly allocated, zeroed,
-        // kernel-mapped pages owned by this function; the device reads them
-        // only after the notify below.
+        // SAFETY: `desc`, `avail` and `buf` are freshly allocated, zeroed, kernel-mapped pages owned by this function. The device reads them only after the notify below.
         unsafe {
             let frame = buf as *mut u8;
             for i in 0..6 {
@@ -784,7 +595,7 @@ pub mod msix_selftest {
             frame.add(12 + 12).write_volatile(0x88);
             frame.add(12 + 13).write_volatile(0xb5);
             // Descriptor 0: {addr u64, len u32, flags u16, next u16}.
-            (desc as *mut u64).write_volatile(buf_pa);
+            (desc as *mut u64).write_volatile(buf_bus);
             ((desc + 8) as *mut u32).write_volatile(FRAME_LEN as u32);
             // Avail ring: flags u16 = 0 (interrupts wanted), idx u16, ring[].
             ((avail + 4) as *mut u16).write_volatile(0);
@@ -816,12 +627,66 @@ pub mod msix_selftest {
             core::hint::spin_loop();
         };
 
-        // Stop the device before its rings go away.
-        dev.reset();
-        azos_pci::msix_set_enable(cfg, info.bdf, &msix, false);
-        for pa in [desc_pa, avail_pa, used_pa, buf_pa] {
-            let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr(pa as usize));
+        Ok(used_idx)
+    }
+
+    pub fn tx_selftest<C: ConfigSpace, R: MsiRoute>(
+        cfg: &mut C,
+        info: &FunctionInfo,
+        window: &mut BarWindow,
+        route: &mut R,
+        dma: &crate::virtio::Dma,
+    ) -> Result<Report, SelftestError> {
+        let msix = info.msix.ok_or(SelftestError::NoMsix)?;
+        if msix.table_size < 2 {
+            return Err(SelftestError::TooFewVectors);
         }
+        if !route.prepare(2) {
+            return Err(SelftestError::NotAia);
+        }
+
+        let bar_base = map_bars(cfg, info, window)?;
+        let table_base = bar_base.get(msix.table_bar as usize).copied().unwrap_or(0);
+        if table_base == 0 {
+            return Err(SelftestError::BarAssign);
+        }
+
+        // Vector 0 (config change) and vector 1 (TX queue), routed by `route`.
+        let mut ids = [0u32; 2];
+        let mut target = 0u64;
+        let table = kernel_bar(table_base);
+        for vec in 0..2u16 {
+            let (addr, data) = route.target(vec);
+            dma.allow_msi(addr).map_err(|_| SelftestError::Dma)?;
+            azos_pci::program_msix_entry(&table, &msix, vec, addr, data, false);
+            ids[vec as usize] = data;
+            target = addr;
+        }
+        azos_pci::msix_set_enable(cfg, info.bdf, &msix, true);
+        let msix_enabled = azos_pci::msix_is_enabled(cfg, info.bdf, &msix);
+
+        let (caps, n) = find_virtio_caps(cfg, info.bdf);
+        let common_bar = common_cfg_bar(&caps, n).ok_or(SelftestError::NoVirtioCaps)?;
+        let dev_base = bar_base.get(common_bar as usize).copied().unwrap_or(0);
+        if dev_base == 0 {
+            return Err(SelftestError::NoVirtioCaps);
+        }
+        let mut dev = VirtioPciDevice::new(kernel_bar(dev_base), &caps, n, common_bar, bar_size(info, common_bar))
+            .ok_or(SelftestError::NoVirtioCaps)?;
+        dev.begin(&azos_time::Timebase, 0, VIRTIO_F_ACCESS_PLATFORM_HI_BIT).map_err(SelftestError::Negotiate)?;
+        dev.set_msix_config_vector(0);
+
+        let mut pages = Rings::default();
+        let run = tx_frame(route, dma, &mut dev, &mut pages);
+        // Stop the device before its rings go away, whether the frame went or a step before it failed.
+        let stopped = if run.is_ok() { dev.reset(&azos_time::Timebase) } else { dev.give_up(cfg, info, &azos_time::Timebase) };
+        azos_pci::msix_set_enable(cfg, info.bdf, &msix, false);
+        if stopped {
+            pages.release(dma);
+        } else {
+            azos_records::kerr!("[PCI] msix {}: the device did not confirm its reset: its ring pages are kept", info.bdf);
+        }
+        let used_idx = run?;
 
         Ok(Report {
             msix_enabled,

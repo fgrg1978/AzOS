@@ -1,37 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `INPUTD.ELF`: the AzOS input server.
+//! `INPUTD.ELF`, the AzOS input server. Ring 3. The topology row is the whole
+//! authority: `endpoint.input` with `READ` (this process serves it), the call
+//! right and `transfer` (warrants are derived from it), `MemObj input.events`
+//! (drivers' region, read-write; the server moves the tail) and `MemObj
+//! input.focus` (focus page, read-write, this row's alone). It serves `Input`
+//! and delivers the stream only to the focus holder (`focus.rs`).
 //!
-//! A ring-3 program whose topology row is its whole authority: one grant of
-//! `endpoint.input`, `READ` (it serves it) with the call right and `transfer`
-//! (the source its warrants are derived from), `MemObj input.events` (the
-//! drivers' region, read-write: the server moves the tail of the stream) and
-//! `MemObj input.focus` (the focus word's page, read-write, this row's alone).
-//! It serves the `Input` object (`crates/core/devif/src/
-//! input.rs`) and delivers the input drivers' stream only to the task that
-//! holds the focus; the decisions are `focus.rs`'s, which the host suite
-//! (`tests/host/inputd-tests`) drives.
-//!
-//! One thread on one port (`azos_srv`): the calls on `endpoint.input` and the
-//! doorbell of the drivers' stream wake the same wait. Before it waits the
-//! server drains the stream into the holder's ring and, when the stream is
-//! empty, announces a sleep on its consumer flag, as a futex waiter would; the
-//! drivers' push that finds the announcement wakes the stream's head word
-//! (the kernel's futex wake on the region, from the interrupt arm), and that
-//! wake rings the port. An event is handed on as soon as the server runs, an
-//! idle machine wakes it for nothing, and a batch of events and a batch of
-//! calls take turns.
-//!
-//! **The keyboard is this server's to give.** While nobody holds the focus it
-//! is the console's: the drivers type its keys into the console's input as
-//! they always did, and the terminal server drains the region's first ring.
-//! While a task holds it, the drivers give the console nothing of it (the focus
-//! word, `focus.rs`): this program writes that word and never reads console
-//! bytes, never claims console input, and touches the first ring not at all.
-//! With no graphical client nothing it does is visible on the shell.
+//! One thread, one port (`azos_srv`). Calls on `endpoint.input` and the stream
+//! doorbell share a wait. Before the wait, the stream is drained into the
+//! holder's ring. If nothing is queued, a sleep is announced on the consumer
+//! flag. A driver's push that finds the flag wakes the head word (kernel futex
+//! wake on the region, from the interrupt arm) and rings the port. With no
+//! holder the keyboard is the console's: drivers type into it, and the
+//! terminal drains the first ring. A holder makes the drivers give the console
+//! nothing. This program writes the focus word, never reads console bytes,
+//! never claims console input, and does not touch the first ring.
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 mod focus;
 
@@ -45,23 +36,17 @@ use azos_srv::{Handler, Idle, Server, State};
 use core::sync::atomic::{AtomicU32, Ordering};
 use focus::{Host, Ring, Service};
 
-/// The rights of the capability the warrants are derived from: the call right
-/// that can be lent (`DUP` and `TRANSFER`, which a row gets from
-/// `transfer = true`).
+/// Warrants are derived from this call right. It can be lent (`DUP` and `TRANSFER`) because `transfer = true`.
 const SOURCE_RIGHTS: u8 = azos_abi::cap::CapPerms::WRITE.union(azos_abi::cap::CapPerms::DELEGATE).bits();
 
-/// The server's surroundings: the drivers' region, the trusted page, the
-/// capability warrants come from.
 struct Sys {
-    /// Where the region of the drivers is mapped.
     region: usize,
-    /// Where the focus word's page is mapped (this row's alone).
+    /// Focus word's page. This row's alone.
     focus: usize,
-    /// The trusted-path page: its capability and where it is mapped.
+    /// Trusted-path page: its capability, and where that page is mapped.
     page: u32,
     page_base: usize,
-    /// The call right on this server's own endpoint, from which warrants are
-    /// derived.
+    /// Call right on this endpoint. Warrants are derived from it.
     source: u32,
 }
 
@@ -70,12 +55,9 @@ impl Sys {
         SpscRing { base: self.region + STREAM_OFFSET, cap: STREAM_CAP }
     }
 
-    /// The word at `off` of the mapping at `base`: the stream's drop counter of
-    /// the drivers' region, or the focus word of its page.
     fn word(base: usize, off: usize) -> &'static AtomicU32 {
-        // SAFETY: `open_region` checked each mapping reaches the words used in
-        // it (`REGION_TOTAL`, `FOCUS_BYTES`); both stay mapped for the life of
-        // the program.
+        // SAFETY: `open_region` checked each mapping covers its words
+        // (`REGION_TOTAL`, `FOCUS_BYTES`). Both stay mapped for the program's life.
         unsafe { &*((base + off) as *const AtomicU32) }
     }
 }
@@ -108,7 +90,7 @@ impl Host for Sys {
                 EventRing::drop_one(ring.base);
                 false
             }
-            // The holder polls; it never announces a sleep.
+            // The holder polls and never announces a sleep.
             _ => true,
         }
     }
@@ -118,10 +100,9 @@ impl Host for Sys {
     }
 
     fn revoke_ring(&mut self, ring: &Ring) {
-        // The holder's copy goes with everything derived from the handle, as a
-        // warrant's does: the ring is charged to this Domain for as long as any
-        // copy lives, so a copy the holder keeps must not outlive its grant.
-        // The replacement handle is the one given back.
+        // Revoke takes the holder's copy with every derived copy, as a warrant's does.
+        // While any copy lives the ring stays charged to this Domain, so a kept copy
+        // must not outlive the grant. The handle given back is the replacement.
         let left = match sys::Cap::<sys::targets::Shm>::from_raw(ring.handle) {
             Some(mut c) => {
                 let _ = sys::caps::revoke(&mut c);
@@ -138,8 +119,7 @@ impl Host for Sys {
     }
 
     fn revoke(&mut self, warrant: u32) {
-        // Everything derived from it is gone (the holder's copy); the
-        // replacement handle is not wanted either, and the drop closes it.
+        // Every derived copy is gone, including the holder's. The replacement is dropped, which closes it.
         if let Some(mut w) = sys::Cap::<sys::targets::Endpoint>::from_raw(warrant) {
             let _ = sys::caps::revoke(&mut w);
         }
@@ -162,7 +142,6 @@ impl Host for Sys {
     }
 }
 
-/// A fresh region of `pages` pages, mapped here: its capability and address.
 fn make_region(pages: u64) -> Option<(u32, usize)> {
     let cap = sys::shm_create_typed(pages, sys::SHM_RW);
     if cap <= 0 {
@@ -176,9 +155,7 @@ fn make_region(pages: u64) -> Option<(u32, usize)> {
     Some((cap as u32, va as usize))
 }
 
-/// Map the kernel-owned region the row grants under `key` (`MemObj
-/// input.events`, `MemObj input.focus`): its capability and base, when it is
-/// granted and at least `bytes` long.
+/// Kernel-owned region granted under `key` (`MemObj input.events` or `MemObj input.focus`).
 fn open_region(key: u32, bytes: usize) -> Option<(u32, usize)> {
     let cap = sys::cap_lookup(sys::ty::SHM.raw(), key);
     if cap < 0 {
@@ -193,12 +170,11 @@ fn open_region(key: u32, bytes: usize) -> Option<(u32, usize)> {
     (va > 0 && pages * sys::PAGE_SIZE >= bytes).then_some((cap as u32, va as usize))
 }
 
-/// The capability on this server's endpoint: the row's one grant, with `READ`
-/// (the serving half), the call right and the right to lend it.
+/// This row's endpoint. `READ` is the serving half. A warrant needs the call right and the right to lend it.
 fn find_source() -> Option<u32> {
     use azos_abi::cap::CapPerms;
     let want = CapPerms::WRITE.union(CapPerms::DELEGATE).bits();
-    // The only endpoint this row holds, whatever its pool index.
+    // The only endpoint this row holds, at any pool index.
     (0..azos_limits::IPC_ENDPOINTS as u32).find_map(|i| {
         let h = sys::cap_lookup(sys::ty::ENDPOINT.raw(), i);
         if h <= 0 {
@@ -209,32 +185,28 @@ fn find_source() -> Option<u32> {
     })
 }
 
-/// The port's sources: the calls on `endpoint.input`, the stream's doorbell.
 const CALLS: u64 = 1;
 const STREAM: u64 = 2;
 
-/// The server on its port.
 struct Input {
     svc: Service<Sys>,
-    /// The drivers' stream, consumed here.
     stream: SpscRing,
 }
 
 impl Handler<Port> for Input {
     fn call(&mut self, _port: &mut Port, _handle: u64, req: &MsgDesc, rep: &mut MsgDesc) {
-        // The badge of the capability the call came through: the row's, or a
-        // warrant's (0 when the call carried none).
+        // Badge of the capability the call came through: the row's, or a warrant's. 0 when the call carried none.
         self.svc.caller = if req.flags & azos_abi::ipc_msg::MSG_BADGED != 0 { req.badge as u32 } else { 0 };
         let _ = InputIdl::dispatch(&mut self.svc, req, rep);
     }
 
-    /// Deliver what the stream holds; when it is empty, announce the sleep
-    /// the doorbell ends (an event that came meanwhile is taken first). The
-    /// ring library's backstop bounds a wake that went astray.
+    /// Deliver what the stream holds. If it is empty, announce the sleep the
+    /// doorbell ends, taking an event that arrived in between first. The ring
+    /// library's backstop bounds a wake that went astray.
     fn idle(&mut self, _port: &mut Port) -> Idle {
         self.stream.consumer_woke();
         if self.svc.pump() {
-            // A batch was taken, more may wait: let a call in, then look again.
+            // A batch was taken and more may wait. Let a call in, then look again.
             return Idle::Busy;
         }
         match self.stream.consumer_sleep() {
@@ -244,7 +216,6 @@ impl Handler<Port> for Input {
     }
 }
 
-/// The server's state.
 static INPUT: State<Input> = State::new();
 
 fn log(line: &[u8]) {
@@ -257,8 +228,7 @@ fn main() -> ! {
         log(b"[inputd] no input event region in this row (no keyboard or mouse driver): nothing to serve\n");
         sys::exit(0);
     };
-    // Without the word the drivers cannot be told who holds the keyboard: the
-    // console keeps it, and a grant would lend a ring nothing is routed to.
+    // No focus word, so the drivers cannot be told who holds the keyboard and the console keeps it. A grant would lend a ring nothing is routed to.
     let Some((_, focus)) = open_region(azos_abi::cap::SHM_INPUT_FOCUS, FOCUS_BYTES) else {
         log(b"[inputd] the row grants no focus word (MemObj input.focus): the console keeps the keyboard\n");
         sys::exit(1);

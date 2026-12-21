@@ -17,7 +17,7 @@ core::arch::global_asm!(
     "    jmp 2b",
     "3:  movq %r11, (%rsp)",
     "    ret",
-    // Padded to `THUNK_BYTES` with int3.
+    // `0xcc` is int3, padded out to THUNK_BYTES so a short patch cannot fall through.
     "    .fill {n} - (. - __x86_indirect_thunk_r11), 1, 0xcc",
     ".size __x86_indirect_thunk_r11, . - __x86_indirect_thunk_r11",
     ".popsection",
@@ -29,7 +29,7 @@ unsafe extern "C" {
     static __x86_indirect_thunk_r11: u8;
 }
 
-/// Whether the bytes read back as written.
+/// Write `mode` over the thunk. True when those bytes read back.
 ///
 /// # Safety
 /// Boot CPU, once, before the text is read-only and before any other CPU runs. Interrupts are off, so nothing is inside the thunk.

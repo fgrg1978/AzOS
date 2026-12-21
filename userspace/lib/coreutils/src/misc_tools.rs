@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The small tools: date env pwd basename dirname seq printf.
 
 use crate::argp::{parse_i64, parse_u64, Argp, Item};
 use crate::date::format;
@@ -40,7 +39,7 @@ pub fn env<H: Host>(h: &mut H, args: &[&[u8]], _scratch: &mut [u8]) -> i32 {
     }
     let mut i = 0;
     while let Some(kv) = h.env(i) {
-        // The borrow of `h` ends with the copy: the line goes out whole.
+        // Copy first so the borrow of `h` ends, then write the line whole.
         let mut line = [0u8; 256];
         let k = kv.len().min(line.len() - 1);
         line[..k].copy_from_slice(&kv[..k]);
@@ -164,8 +163,6 @@ fn radix(mut v: u64, base: u64, upper: bool, out: &mut [u8; 64]) -> &[u8] {
     &out[i..]
 }
 
-/// `body` in a field of `width`, left- or right-aligned, padded with spaces
-/// or zeros.
 fn field<H: Host>(h: &mut H, body: &[u8], width: usize, left: bool, zero: bool) -> Result<(), Error> {
     let pad = width.saturating_sub(body.len());
     if !left {
@@ -182,7 +179,7 @@ fn field<H: Host>(h: &mut H, body: &[u8], width: usize, left: bool, zero: bool) 
     Ok(())
 }
 
-/// The format once; `next` is the index of the next argument to use.
+/// `next` is the next argument index; it advances as conversions take arguments.
 fn printf_once<H: Host>(h: &mut H, fmt: &[u8], args: &[&[u8]], next: &mut usize, status: &mut i32) -> Result<(), Error> {
     let mut i = 0;
     while i < fmt.len() {
@@ -273,7 +270,7 @@ pub fn printf<H: Host>(h: &mut H, args: &[&[u8]], _scratch: &mut [u8]) -> i32 {
     };
     let mut status = OK;
     let mut next = 0;
-    // The format is used again while arguments remain.
+    // Apply the format again until the arguments run out.
     loop {
         let before = next;
         if printf_once(h, fmt, rest, &mut next, &mut status).is_err() {

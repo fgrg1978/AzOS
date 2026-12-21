@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The BMP280 pressure and temperature sensor: the chip logic over an
-//! [`I2cCall`] bound to the device. No statics, no clock, no kernel function;
-//! the host owns the bus, the acquisition stamp and the calibration it keeps
-//! between reads.
+//! BMP280 logic over an [`I2cCall`]. No statics, no clock, no kernel function.
+//! The host owns the bus, the acquisition stamp and the calibration it keeps between reads.
 
 use azos_devif::i2c::{read_regs, write_bytes};
 use azos_devif::I2cCall;
@@ -21,18 +19,12 @@ const REG_STATUS: u8 = 0xF3; // bit 3 = "measuring", bit 0 = "im_update"
 /// osrs_t x2, osrs_p x16, forced mode: triggers one measurement.
 const CTRL_MEAS_FORCED: u8 = 0x55;
 
-/// Bounded upper bound on STATUS-register polls while waiting for a
-/// forced-mode conversion to finish (worst case ~40ms at osrs_t=x2 +
-/// osrs_p=x16). This is a generous ceiling, not a timed guarantee — if
-/// the sensor never clears the "measuring" bit (disconnected, wedged),
-/// we give up and let the caller's existing bad-sample handling deal
-/// with the stale/garbage read that follows.
+/// Poll ceiling for a forced conversion (worst case ~40ms at osrs_t=x2 + osrs_p=x16), not a timed guarantee.
+/// If "measuring" never clears (disconnected, wedged), the caller handles the stale or garbage read that follows.
 pub const MEASURING_POLL_MAX_ITERS: u32 = 1000;
 
-/// Bytes of the data burst.
 pub const BURST_LEN: usize = 6;
 
-/// Barometer reading with calibrated values.
 #[derive(Clone, Copy)]
 pub struct BaroData {
     /// Pressure in Pascals (e.g. 101325 = 1013.25 hPa = standard atmosphere).
@@ -59,7 +51,7 @@ pub struct Calib {
 }
 
 impl Calib {
-    /// Before the chip's own: every coefficient zero.
+    /// Before the chip's own coefficients.
     pub const ZERO: Calib = Calib {
         dig_t1: 0, dig_t2: 0, dig_t3: 0,
         dig_p1: 0, dig_p2: 0, dig_p3: 0, dig_p4: 0, dig_p5: 0,
@@ -91,7 +83,6 @@ impl Calib {
 pub enum InitError {
     /// The chip id could not be read.
     NotFound,
-    /// The chip id names another part.
     WrongId(u8),
     /// The calibration block could not be read.
     Calibration,
@@ -105,14 +96,11 @@ pub struct Bmp280<B: I2cCall> {
 }
 
 impl<B: I2cCall> Bmp280<B> {
-    /// A chip whose calibration the host already holds.
     pub fn with_calibration(bus: B, cal: Calib) -> Self {
         Bmp280 { bus, cal }
     }
 
-    /// Verify the chip id (BMP280 0x58 or BME280 0x60), read the calibration,
-    /// configure no filter and forced mode. The chip id comes back with the
-    /// chip.
+    /// BMP280 is id 0x58, BME280 is 0x60. `CONFIG` 0x00 is no filter, then forced mode. The id comes back with the chip.
     pub fn probe(mut bus: B) -> Result<(Self, u8), InitError> {
         let mut id = [0u8; 1];
         read_regs(&mut bus, REG_CHIP_ID, &mut id).map_err(|_| InitError::NotFound)?;
@@ -126,22 +114,19 @@ impl<B: I2cCall> Bmp280<B> {
         Ok((Bmp280 { bus, cal: Calib::from_nvm(&nvm) }, id[0]))
     }
 
-    /// The calibration the chip gave, for the host to keep.
     pub fn calibration(&self) -> Calib {
         self.cal
     }
 
-    /// Trigger a forced-mode measurement, wait (bounded) for it, and read the
-    /// data burst. The outcome code of the failed transfer, never a burst the
-    /// chip did not deliver: a trigger that did not land would leave the
-    /// previous conversion in the data registers.
+    /// Forced measurement, then the data burst. A failed trigger leaves the previous
+    /// conversion in the registers, so the error is that transfer's outcome code.
     pub fn read_raw(&mut self) -> Result<[u8; BURST_LEN], u32> {
         write_bytes(&mut self.bus, &[REG_CTRL_MEAS, CTRL_MEAS_FORCED])?;
         let mut status = [0u8; 1];
         for _ in 0..MEASURING_POLL_MAX_ITERS {
             read_regs(&mut self.bus, REG_STATUS, &mut status)?;
             if status[0] & 0x08 == 0 {
-                break; // bit 3 clear = conversion done
+                break;
             }
         }
         let mut raw = [0u8; BURST_LEN];
@@ -150,14 +135,12 @@ impl<B: I2cCall> Bmp280<B> {
     }
 }
 
-/// The burst through the chip's compensation formulas, the integer arithmetic
-/// of the BMP280 datasheet (section 4.2.3).
+/// Integer compensation from the BMP280 datasheet (section 4.2.3).
 pub fn compensate(cal: &Calib, raw: &[u8; BURST_LEN]) -> BaroData {
     let adc_p = ((raw[0] as i32) << 12) | ((raw[1] as i32) << 4) | ((raw[2] as i32) >> 4);
     let adc_t = ((raw[3] as i32) << 12) | ((raw[4] as i32) << 4) | ((raw[5] as i32) >> 4);
 
-    // Computed in i64: with a marginal/corrupt calibration block the i32
-    // products (diff*dig_t2, diff*diff) can overflow and abort the kernel.
+    // i64: a marginal or corrupt calibration can overflow the i32 products (diff*dig_t2, diff*diff) and abort the kernel.
     let var1 = ((((adc_t >> 3) as i64 - ((cal.dig_t1 as i64) << 1))
                  * (cal.dig_t2 as i64)) >> 11) as i32;
     let dt = (adc_t >> 4) as i64 - (cal.dig_t1 as i64);
@@ -181,8 +164,7 @@ pub fn compensate(cal: &Calib, raw: &[u8; BURST_LEN]) -> BaroData {
         let v1 = ((cal.dig_p9 as i64) * (p >> 13) * (p >> 13)) >> 25;
         let v2 = ((cal.dig_p8 as i64) * p) >> 19;
         let p_with_p7 = ((p + v1 + v2) >> 8) + ((cal.dig_p7 as i64) << 4);
-        // Clamp before the u32 cast: a negative compensated pressure would
-        // wrap to a ~16.7 MPa reading and publish a grotesque altitude.
+        // Clamp before the u32 cast: a negative compensated pressure would wrap to a ~16.7 MPa reading and publish a grotesque altitude.
         let p_clamped = if p_with_p7 < 0 { 0 } else { p_with_p7 };
         (p_clamped as u32) / 256 // Pa with Q24.8 → integer Pa
     };

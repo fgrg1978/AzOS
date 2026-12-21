@@ -1,27 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The binary packet protocol (RFC 4253 section 6) and the one cipher this
-//! server offers, `chacha20-poly1305@openssh.com` (PROTOCOL.chacha20poly1305).
+//! RFC 4253 §6 packets, and the one cipher we offer:
+//! `chacha20-poly1305@openssh.com` (PROTOCOL.chacha20poly1305).
 //!
-//! Before the first NEWKEYS a packet is `uint32 length | byte padding | payload
-//! | padding`, in the clear. After it, with the AEAD cipher:
+//! Before the first NEWKEYS the packet is clear:
+//! `uint32 length | byte padding_length | payload | padding`.
+//! After it:
 //!
 //! ```text
 //! enc_len(4) | enc(padding_length | payload | padding) | tag(16)
 //! ```
 //!
-//! The 64 key bytes are two ChaCha20 keys: `K_2` (the first 32) protects the
-//! payload and, at block counter 0, derives the Poly1305 key; `K_1` (the last
-//! 32) protects the length field. The nonce is the packet's sequence number as
-//! eight big-endian bytes (the 12-byte IETF nonce with four zero bytes in
-//! front). The tag is Poly1305 over `enc_len || enc(...)`, with no padding of
-//! the message. The length is not part of the block alignment: the bytes after
-//! it add up to a multiple of 8.
+//! The first 32 key bytes (`K_2`) cover the payload and, at counter 0, yield
+//! the Poly1305 key. The last 32 (`K_1`) cover the length. The nonce is the
+//! sequence number in the low 8 bytes of the 12-byte IETF nonce. Poly1305
+//! covers `enc_len || enc(...)` with no length padding of its own. The length
+//! sits outside the 8-byte alignment; the bytes after it are a multiple of 8.
 //!
-//! Sequence numbers are 32 bits and count every packet of the connection, key
-//! changes included (strict key exchange resets them: [`Rx::reset_seq`]).
-//! They are never reused under one key: an endpoint that reaches `u32::MAX`
-//! refuses to send or receive another packet.
+//! Sequence numbers are 32 bits and count every packet, NEWKEYS included.
+//! Strict key exchange resets them ([`Rx::reset_seq`]). A key never sees the
+//! same number twice: at `u32::MAX` the connection stops.
 
 use alloc::vec::Vec;
 use azos_crypto::chachapoly::{chacha20_block, chacha20_xor, poly1305, TAG_LEN};
@@ -34,7 +32,7 @@ pub const MAX_PAYLOAD: usize = 32768 + 1024;
 const BLOCK: usize = 8;
 const MIN_PAD: usize = 4;
 
-/// The 64 key bytes of `chacha20-poly1305@openssh.com`.
+/// `K_2` then `K_1` for `chacha20-poly1305@openssh.com`: payload key, then length key.
 #[derive(Clone)]
 pub struct Key {
     k_main: [u8; 32],
@@ -58,14 +56,13 @@ impl Drop for Key {
     }
 }
 
-/// The IETF nonce of packet number `seq`.
 fn nonce(seq: u32) -> [u8; 12] {
     let mut n = [0u8; 12];
     n[8..].copy_from_slice(&seq.to_be_bytes());
     n
 }
 
-/// The Poly1305 key of packet `seq`: the first 32 bytes of block 0 under `K_2`.
+/// Poly1305 key for packet `seq`: first 32 bytes of `K_2` at block counter 0.
 fn poly_key(key: &Key, seq: u32) -> [u8; 32] {
     let mut blk = chacha20_block(&key.k_main, 0, &nonce(seq));
     let mut k = [0u8; 32];
@@ -74,9 +71,7 @@ fn poly_key(key: &Key, seq: u32) -> [u8; 32] {
     k
 }
 
-/// Seal one packet: `payload` in, the bytes for the wire appended to `out`.
-/// `seq` is the packet's sequence number. `None` for a payload over
-/// [`MAX_PAYLOAD`].
+/// Append one sealed packet to `out`. `None` if `payload` is over [`MAX_PAYLOAD`].
 pub fn seal(key: &Key, seq: u32, payload: &[u8], out: &mut Vec<u8>) -> Option<()> {
     if payload.len() > MAX_PAYLOAD {
         return None;
@@ -98,9 +93,8 @@ pub fn seal(key: &Key, seq: u32, payload: &[u8], out: &mut Vec<u8>) -> Option<()
     Some(())
 }
 
-/// Padding bytes for a payload of `n`, so that `head + n + padding` is a
-/// multiple of 8 and padding is at least 4. `head` is 1 for the AEAD form
-/// (the length field is outside the alignment) and 5 for the clear one.
+/// Pad so `head + n + pad` is a multiple of 8, with at least 4 bytes of pad.
+/// AEAD uses `head` 1 (the length is outside the alignment); cleartext uses 5.
 fn padding(n: usize, head: usize) -> usize {
     let mut p = BLOCK - (head + n) % BLOCK;
     if p < MIN_PAD {
@@ -123,7 +117,7 @@ pub fn seal_plain(payload: &[u8], out: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
-/// Why a packet was refused.
+/// Why this packet ended the connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PacketError {
     /// The length or padding field is out of range.
@@ -134,7 +128,7 @@ pub enum PacketError {
     SeqExhausted,
 }
 
-/// The receiving half: bytes in, payloads out.
+/// Receiver: connection bytes in, payloads out.
 pub struct Rx {
     key: Option<Key>,
     seq: u32,
@@ -152,7 +146,7 @@ impl Rx {
         Self { key: None, seq: 0, buf: Vec::new() }
     }
 
-    /// Bytes of the connection that follow the packets already taken.
+    /// Connection bytes not yet taken as packets.
     pub fn push(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
     }
@@ -169,8 +163,8 @@ impl Rx {
         self.seq = 0;
     }
 
-    /// The next whole packet's payload, or `Ok(None)` if more bytes are
-    /// needed. An `Err` ends the connection: nothing after it is read.
+    /// Next payload, or `Ok(None)` while the frame is short. `Err` ends the
+    /// connection: do not read anything after it.
     pub fn next(&mut self) -> Result<Option<Vec<u8>>, PacketError> {
         if self.buf.len() < 4 {
             return Ok(None);
@@ -188,8 +182,7 @@ impl Rx {
                 (len, 4 + len + TAG_LEN)
             }
         };
-        // The length is checked before it is believed: a bound, and the
-        // alignment the sender must have used.
+        // Check the bound and the alignment before trusting the length.
         let aligned = if self.key.is_some() { len % BLOCK == 0 } else { (len + 4) % BLOCK == 0 };
         if !(MIN_PAD + 2..=MAX_PACKET).contains(&len) || !aligned {
             return Err(PacketError::Malformed);
@@ -230,7 +223,7 @@ impl Rx {
     }
 }
 
-/// The sending half: payloads in, wire bytes out.
+/// Sender: payloads in, wire bytes appended to the caller's buffer.
 pub struct Tx {
     key: Option<Key>,
     seq: u32,
@@ -255,8 +248,7 @@ impl Tx {
         self.seq = 0;
     }
 
-    /// Frame `payload` and append it to `out`. `None` if it is too long or
-    /// the sequence numbers are used up.
+    /// Append one framed packet. `None` if `payload` is too long or the sequence space is used up.
     pub fn send(&mut self, payload: &[u8], out: &mut Vec<u8>) -> Option<()> {
         if self.seq == u32::MAX {
             return None;

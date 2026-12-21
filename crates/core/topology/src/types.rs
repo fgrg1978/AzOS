@@ -420,8 +420,7 @@ pub struct TaskSpec<'a> {
     /// once, `instances = N` in the row. `0` stands for the default, 1 (see
     /// [`TaskSpec::instance_count`]). [`Topology::memory_admission`] counts
     /// the row N times; the kernel refuses the N+1th live spawned (or exec'd)
-    /// instance. Fork children are not instances: the memory budget bounds
-    /// them.
+    /// instance. A fork child is an instance.
     pub instances: u16,
     /// `start = true` in the row: the system starts
     /// this image at boot, from `/fat/<name>`, with the row's own
@@ -1155,11 +1154,6 @@ pub struct PeerSpec<'a> {
     pub noise_pks: [[u8; 32]; PEER_NODES],
     /// Entries of `noise_pks` in use: 0 or `nodes_len`.
     pub noise_pks_len: u8,
-    /// `measurement = "<64 hex>"`: the image measurement
-    /// (the DICE layer's) every node of the class must attest at the
-    /// handshake. `None` when the class does not pin one. Never all-zero.
-    /// Consumed by DICE-ID (W16).
-    pub measurement: Option<[u8; 32]>,
 }
 
 impl<'a> PeerSpec<'a> {
@@ -1171,7 +1165,6 @@ impl<'a> PeerSpec<'a> {
             nodes_len: 0,
             noise_pks: [[0; 32]; PEER_NODES],
             noise_pks_len: 0,
-            measurement: None,
         }
     }
 
@@ -4400,10 +4393,14 @@ impl<'a> Topology<'a> {
         self.peers().iter().find(|p| p.name.as_bytes() == name)
     }
 
+    /// Only a signed deployment may authorize a service's network peer.
+    pub fn signed_peer_pin(&self, node: u32) -> Option<&[u8; 32]> {
+        self.parsed().then(|| self.peers().iter().find_map(|p| p.noise_pk_of(node))).flatten()
+    }
+
     /// The static Noise key the `[peer.companion]` row pins for the companion link: the
     /// key of the first node of the class. `None` when the topology has no such
-    /// row or the row pins no key, and the link then runs `Noise_XX`,
-    /// authenticated by the link key.
+    /// row or the row pins no key, and the link then does not start.
     pub fn companion_noise_pk(&self) -> Option<[u8; 32]> {
         let p = self.find_peer(COMPANION_PEER)?;
         p.noise_pk_of(*p.nodes().first()?).copied()
@@ -4413,14 +4410,13 @@ impl<'a> Topology<'a> {
     /// nothing recorded for a repeated or ill-formed name, a full table, no
     /// node, more than `PEER_NODES`, a node 0, a node twice in the class, a
     /// node that another class already lists, a number of Noise keys that is
-    /// neither 0 nor one per node, an all-zero key or measurement, or a key
+    /// neither 0 nor one per node, or an all-zero key, or a key
     /// that any node of any class already has.
     pub fn push_peer(
         &mut self,
         name: MaybeStr<'a>,
         nodes: &[u32],
         noise_pks: &[[u8; 32]],
-        measurement: Option<[u8; 32]>,
     ) -> Result<(), AdmissionError> {
         if !import_name_ok(name.as_bytes()) {
             return Err(AdmissionError::BadPeer);
@@ -4428,7 +4424,7 @@ impl<'a> Topology<'a> {
         if self.peers_len as usize >= MAX_PEERS || self.find_peer(name.as_bytes()).is_some() {
             return Err(AdmissionError::DuplicatePeer);
         }
-        if nodes.is_empty() || nodes.len() > PEER_NODES {
+        if nodes.is_empty() || nodes.len() > PEER_NODES || (!noise_pks.is_empty() && noise_pks.len() != nodes.len()) {
             return Err(AdmissionError::BadPeer);
         }
         for (i, n) in nodes.iter().enumerate() {
@@ -4439,9 +4435,6 @@ impl<'a> Topology<'a> {
                 return Err(AdmissionError::BadPeer);
             }
         }
-        if !noise_pks.is_empty() && noise_pks.len() != nodes.len() {
-            return Err(AdmissionError::BadPeer);
-        }
         for (i, k) in noise_pks.iter().enumerate() {
             if *k == [0u8; 32]
                 || noise_pks[..i].contains(k)
@@ -4450,10 +4443,7 @@ impl<'a> Topology<'a> {
                 return Err(AdmissionError::BadPeer);
             }
         }
-        if measurement == Some([0u8; 32]) {
-            return Err(AdmissionError::BadPeer);
-        }
-        let mut spec = PeerSpec { name, nodes_len: nodes.len() as u8, noise_pks_len: noise_pks.len() as u8, measurement, ..PeerSpec::empty() };
+        let mut spec = PeerSpec { name, nodes_len: nodes.len() as u8, noise_pks_len: noise_pks.len() as u8, ..PeerSpec::empty() };
         spec.nodes[..nodes.len()].copy_from_slice(nodes);
         spec.noise_pks[..noise_pks.len()].copy_from_slice(noise_pks);
         self.peers[self.peers_len as usize] = spec;
@@ -5148,8 +5138,9 @@ impl<'a> Topology<'a> {
         Ok(())
     }
 
-    /// The `neverallow` half of admission: every rule when `all` (Kconfig
-    /// `TOPOLOGY_NEVERALLOW`), else the rules the kernel's safety rests on.
+    /// The `neverallow` half of admission: every rule when `all` (what
+    /// `admission_check` asks), else only the rules the kernel's safety rests
+    /// on ([`crate::neverallow::Rule::always`]).
     pub fn neverallow_admission(&self, env: &crate::neverallow::Env, all: bool) -> Result<(), AdmissionError> {
         if all {
             crate::neverallow::check(self, env).map_err(AdmissionError::Neverallow)
@@ -5170,7 +5161,7 @@ impl<'a> Topology<'a> {
     /// - Every task references a known class.
     /// - No motor is declared WRITE by two tasks.
     /// - Every row imports only what the name server holds.
-    /// - No `neverallow` rule is broken (Kconfig `TOPOLOGY_NEVERALLOW`).
+    /// - No `neverallow` rule is broken.
     /// - The real-time rows are schedulable, and the band's rows are locked.
     /// - A row holding `WRITE` on the `flight` endpoint also holds `WRITE` on
     ///   both wheels.
@@ -5255,11 +5246,7 @@ impl<'a> Topology<'a> {
             }
         }
         // What no topology may grant, whatever its file says (`neverallow`).
-        // The rules the kernel's safety rests on hold with the option off too.
-        self.neverallow_admission(
-            &crate::neverallow::Env::BUILD,
-            azos_limits::TOPOLOGY_NEVERALLOW != cfg!(feature = "admission-flag-canary"),
-        )?;
+        self.neverallow_admission(&crate::neverallow::Env::BUILD, !cfg!(feature = "admission-flag-canary"))?;
         self.msi_slots_admission(azos_limits::IRQ_MSI_SLOTS as usize)?;
         // Real-time tasks must be schedulable. The CPU count is not known this
         // early, so this checks against every CPU a mask can name, and the

@@ -1,21 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `net-clients` task: SNTP (Kconfig `NTP_CLIENT`) and the DHCP lease keeper (`dhcp::dhcp_maintain`).
-//! Not the poller and not real-time. Between exchanges it sleeps.
-//! The time server is the lease's option 42 while the lease names one, else `NTP_SERVER`.
-//! After a failure the next try waits 16 s, doubling up to the poll period.
-//! With a lease configured the sleep never exceeds `dhcp::RETRY_MIN_S`, so a lease taken on another link is picked up.
+//! SNTP (`NTP_CLIENT`) and the DHCP lease keeper. It sleeps between exchanges, so it is not the poller and not real-time.
+//! The time server is the lease's option 42 when the lease names one, otherwise `NTP_SERVER`.
+//! After a failure the next try waits 16 s and doubles, up to the poll period.
+//! With a lease configured, sleep stays within `dhcp::RETRY_MIN_S`, so a lease taken on another link is noticed.
 
 use crate::*;
 use azos_time::{now, TIMER_FREQ};
 
-/// How long a configured lease is awaited before the first exchange. It may name the server and the source address.
+/// How long to wait for a configured lease before the first exchange. The lease can name the server and the source address.
 const DHCP_WAIT_S: u64 = 60;
 
 /// `NTP_SERVER` has to fit the Net interface's name limit.
 const _: () = assert!(azos_limits::NTP_SERVER.len() <= azos_devif::net::NAME_MAX, "NTP_SERVER: at most 48 characters");
 
-/// Sleep `s` seconds. A wake that comes early does not shorten it.
+/// A wake that arrives early does not shorten the sleep.
 fn sleep_s(s: u64) {
     sleep_until(now() + TIMER_FREQ * s);
 }
@@ -52,7 +51,7 @@ fn wait_for_network() {
     }
 }
 
-/// Set the configured server, unless a lease names one. A name that does not resolve keeps the address already found.
+/// Use the configured server, unless the lease already names one. A name that does not resolve leaves the address already found.
 fn refresh_server() {
     if azos_net::ntp::leased_server().is_some() {
         return;

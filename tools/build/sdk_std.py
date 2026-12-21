@@ -72,7 +72,10 @@ EDITS = [
     ("src/sys/time/mod.rs", "    target_os = \"motor\" => {\n        use moto_rt::time as imp;\n    }\n",
      "    target_os = \"azos\" => {\n        mod azos;\n        use azos as imp;\n    }\n    target_os = \"motor\" => {\n        use moto_rt::time as imp;\n    }\n"),
     ("src/sys/random/mod.rs", "    target_os = \"motor\" => {\n        mod motor;\n        pub use motor::fill_bytes;\n    }\n",
-     "    target_os = \"azos\" => {\n        mod azos;\n        pub use azos::fill_bytes;\n    }\n    target_os = \"motor\" => {\n        mod motor;\n        pub use motor::fill_bytes;\n    }\n"),
+     "    target_os = \"azos\" => {\n        mod azos;\n        pub use azos::{fill_bytes, hashmap_random_keys};\n    }\n    target_os = \"motor\" => {\n        mod motor;\n        pub use motor::fill_bytes;\n    }\n"),
+    # HashMap keys have their own hook (as on Linux), so `std::random` stays strict.
+    ("src/sys/random/mod.rs", "    all(target_os = \"wasi\", not(target_env = \"p1\")),\n",
+     "    all(target_os = \"wasi\", not(target_env = \"p1\")),\n    target_os = \"azos\",\n"),
     # No errno: the generic error mapping (every code is "uncategorized").
     ("src/sys/io/error/mod.rs", "    any(\n        target_os = \"vexos\",\n", "    any(\n        target_os = \"azos\",\n        target_os = \"vexos\",\n"),
     # std::os::azos, the platform's extensions (sdk/std/os/azos).

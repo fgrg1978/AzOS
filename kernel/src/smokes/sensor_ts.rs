@@ -1,37 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! sensor-ts-smoke (SENSORTS): the IMU's acquisition stamp, from the
-//! driver to the staleness check the safety layer reads.
-//!
-//! Two facts, printed once on the console:
-//!
-//!   1. **The driver stamps at the read.** Twenty `imu_read_scaled_stamped`
-//!      calls, 10 ms apart: each stamp lies between the timebase readings
-//!      taken just before and just after its call, and none goes backwards.
-//!   2. **The bus ages the sample from that stamp.** `SENSOR_BUS`, reading the
-//!      IMU stream the kernel's `imu` task publishes into, is snapshotted and
-//!      the newest sample's age compared with `SensorBus::imu_max_age_ns` — the
-//!      check `SensorState::imu_valid` carries into L0 (`safety::check_common`).
-//!
-//! `[SENSORTS] PASS: ...` when both hold. `[SENSORTS] STALE: ...` is printed
-//! ONLY when IMU readings keep arriving and the bus still judges the newest
-//! one too old — the staleness check firing on a sample that was delivered
-//! but not acquired recently. That is what `sensor-ts-freeze` (every reading
-//! carries the first reading's stamp) must produce, and what a bus stamped at
-//! delivery could never produce while the IMU task runs: the canary row's
-//! marker. `[SENSORTS] FAILED: ...` for anything else. L0's verdict on the
-//! same snapshot is printed for information only: once the behaviour loop has
-//! latched an e-stop, `safety_check` answers `RemoteEstop` first, so the
-//! verdict is not what the rows judge.
+//! `[SENSORTS] STALE` is readings still arriving while the bus calls the newest sample too old.
+//! `sensor-ts-freeze` (every reading keeps the first stamp) must produce that. A bus stamped at delivery could not produce it while the IMU task runs: the canary row's marker.
+//! L0's verdict is printed only. Once the behaviour loop has latched an e-stop, `safety_check` answers `RemoteEstop` first, so the rows do not judge it.
 
 use crate::*;
 
-/// IMU readings the smoke takes itself.
 const READS: u32 = 20;
 
-/// The scenario's outcome for the ktest verdict ([`sensors_imu_stamped_at_acquisition`]):
-/// reads answered, stamps inside their read and monotonic, the bus sample
-/// fresh. `ANSWERED` stays `u32::MAX` until the reads ran.
+/// `ANSWERED` stays `u32::MAX` until the reads ran.
 static ANSWERED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
 static STAMPS_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static FRESH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -47,7 +24,6 @@ pub(crate) fn sensor_ts_smoke_task(_: usize) {
     use azos_robot_sensors::IMU_SENSOR;
     use core::sync::atomic::Ordering as O;
 
-    // The `imu` task's first publication, waited for on the clock (10 s).
     let give_up = azos_time::now() + azos_time::TIMER_FREQ * 10;
     while IMU_SENSOR.published() == 0 {
         if azos_time::now() >= give_up {
@@ -56,12 +32,9 @@ pub(crate) fn sensor_ts_smoke_task(_: usize) {
         }
         sleep_ms(10);
     }
-    // Two seconds of normal running: longer than the bus bound (200 ms) and
-    // than L0's grace on an invalid IMU (1 s), so a frozen stamp is old by
-    // now and L0 has had time to act on it.
+    // Longer than the bus bound (200 ms) and L0's grace on an invalid IMU (1 s), so a frozen stamp is old and L0 has had time to act.
     sleep_ms(2000);
 
-    // 1. The driver's stamps.
     let (mut answered, mut inside, mut monotonic) = (0u32, true, true);
     let mut last = 0u64;
     for _ in 0..READS {
@@ -77,15 +50,13 @@ pub(crate) fn sensor_ts_smoke_task(_: usize) {
         sleep_ms(10);
     }
 
-    // 2. The bus, as the behaviour loop snapshots it.
     let now = azos_time::vdso_ns(azos_time::now());
     let mut s = SensorState::new();
     SENSOR_BUS.snapshot_at(&mut s, now);
     let age = now.saturating_sub(IMU_SENSOR.latest().map_or(0, |i| i.acq_ns));
     let bound = SENSOR_BUS.imu_max_age_ns();
     let mut verdict = azos_behavior::safety::safety_check(&s);
-    // A stale bus sample: give L0 its grace (1 s) and up to half a second
-    // more to act on it, judging fresh snapshots, as the behaviour loop does.
+    // A stale sample gets L0's grace (1 s) and up to half a second more, on fresh snapshots, as the behaviour loop does.
     if !s.imu_valid {
         let until = azos_time::now() + azos_time::TIMER_FREQ * 3 / 2;
         while verdict.violation == azos_behavior::safety::SafetyViolation::None
@@ -110,8 +81,7 @@ pub(crate) fn sensor_ts_smoke_task(_: usize) {
                   answered, READS, age / 1000, bound / 1000, verdict.violation);
     }
     if !(inside && monotonic) {
-        // After STALE, a line the canary row does not read as a failure: the
-        // frozen stamp is outside every later read by construction.
+        // After STALE, a line the canary row does not read as a failure: a frozen stamp sits outside every later read.
         if !s.imu_valid {
             kprintln!("[SENSORTS] reads: IMU stamps inside their read={} monotonic={} (last stamp {} ticks)",
                       inside, monotonic, last);
@@ -127,11 +97,7 @@ pub(crate) fn sensor_ts_smoke_task(_: usize) {
     }
 }
 
-// The IMU's acquisition stamp, from the driver to the staleness check L0
-// reads: 20 reads each stamped inside its own read window, monotonic, and
-// the bus sample fresh (the rows `sensors: IMU stamped at acquisition`,
-// rv and arm). Canary `sensor-ts-freeze` (the driver keeps its first
-// stamp): the bus sample reads stale while readings still arrive, `not ok`.
+// Canary `sensor-ts-freeze` (the driver keeps its first stamp): the bus sample reads stale while readings still arrive, `not ok`.
 #[cfg(feature = "ktest")]
 azos_ktest::ktest_late! {
     fn sensors_imu_stamped_at_acquisition() {

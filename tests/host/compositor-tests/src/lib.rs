@@ -1,21 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for the compositor: the protocol (`userspace/lib/compositor`)
-//! and the server's decisions (`userspace/services/compositor/src`, pulled in
-//! with `#[path]` so the code under test is the code `COMPSRV.ELF` is built
-//! from).
-//!
-//! The Compositor object is driven through the generated client stub over a
-//! loopback, so the wire form a client sends and receives is the one under
-//! test: the call right of a reply (`Lent<WindowRight>`) is read off the
-//! descriptor. The pixels are real memory: a client window is page-aligned
-//! storage the fake host maps, the damage ring in its first page is the real
-//! `WindowRing`, and the frames are composed by the real `azos_compose` into a
-//! plain image. What the kernel does (a revoked right fails the holder's next
-//! call, a `Display::present` copies the bands) is tested where the kernel
-//! tables are.
+//! Host tests for the compositor protocol and the server `COMPSRV.ELF` is built from (`#[path]`), through the client stub on a loopback.
+//! Pixels, the damage ring and `azos_compose` are the real ones. A revoked right and `Display::present` are tested where the kernel tables are.
 
-#[allow(dead_code)]
 #[path = "../../../../crates/drivers/fb/src/font.rs"]
 pub mod font;
 #[path = "../../../../userspace/services/compositor/src/bands.rs"]
@@ -36,7 +23,7 @@ mod protocol {
     use azos_devif::outcome;
     use azos_idl::{OnFailure, Reader, Wire, Writer};
 
-    /// A page-aligned, zeroed run of `pages` pages (what a mapping is).
+    /// A page-aligned, zeroed run of `pages` pages, standing in for a mapping.
     #[repr(C, align(4096))]
     #[derive(Clone)]
     pub struct Page(pub [u8; 4096]);
@@ -45,13 +32,8 @@ mod protocol {
         vec![Page([0; 4096]); pages]
     }
 
-    /// **A window's badge names the window and nothing else is a window's.** The
-    /// top bit marks a right the compositor derived; a row's own badge (small),
-    /// the plain call right (none) and the trusted badge of the input server are
-    /// no window's.
-    ///
-    /// **Canary.** Drop the `WINDOW_BADGE` bit from `window_badge`: the first
-    /// assertion goes red.
+    /// The top bit marks a right the compositor derived. A row's badge, the plain call right and the input server's trusted badge are no window's.
+    /// **Canary.** Drop the `WINDOW_BADGE` bit from `window_badge`: the first assertion goes red.
     #[test]
     fn a_window_badge_names_the_window() {
         assert_eq!(window_of(window_badge(7)), Some(7));
@@ -61,12 +43,8 @@ mod protocol {
         assert_eq!(window_of(azos_devif::input::TRUSTED_BADGE), None);
     }
 
-    /// **Only a grant with `EXEC` beside the call right and no `READ` is a safety
-    /// display's.** The serving grant (`READ`) and the plain call right are
-    /// unbadged, and the safety badge is no window's.
-    ///
-    /// **Canary.** Stamp every grant with the badge (`canary-safety-badge-any`): the
-    /// plain assertion goes red.
+    /// The serving grant (`READ`) and the plain call right are unbadged, and the safety badge is no window's.
+    /// **Canary.** Stamp every grant with the badge (`canary-safety-badge-any`): the plain assertion goes red.
     #[test]
     fn only_an_exec_call_grant_carries_the_safety_badge() {
         use azos_abi::cap::CapPerms;
@@ -81,7 +59,7 @@ mod protocol {
         assert_eq!(window_of(SAFETY_BADGE), None);
     }
 
-    /// **A shape crosses as two words, a negative position included.**
+    /// A shape crosses as two words, a negative position included.
     #[test]
     fn a_shape_round_trips_on_the_wire() {
         for s in [
@@ -97,13 +75,8 @@ mod protocol {
         assert_eq!(<Shape as Wire>::WORDS, 2);
     }
 
-    /// **A window must fit its object.** 4 KiB pages: the control page plus the
-    /// pixels (`width * height * 4`) in at most 64 pages, an object no smaller
-    /// than that, no empty or huge side.
-    ///
-    /// **Canaries.** Forget the control page in `pages`: the 252-row window is
-    /// accepted and the boundary assertion goes red. Drop the `pages <` test:
-    /// the too-small object is accepted.
+    /// 4 KiB pages: the control page plus the pixels (`width * height * 4`) in at most 64 pages, an object no smaller, no empty or huge side.
+    /// **Canaries.** Forget the control page in `pages`: the 252-row window is accepted and the boundary assertion goes red. Drop the `pages <` test: the too-small object is accepted.
     #[test]
     fn a_shape_must_fit_its_object() {
         let page = 4096;
@@ -123,13 +96,8 @@ mod protocol {
         assert_eq!(s(64, 64).pages(16384), 2);
     }
 
-    /// **The damage ring carries what the client posts, in order, and a full
-    /// ring says "everything changed".** The ring is the real one, in a real
-    /// page; a client that posts more than it holds sets the overflow word, which
-    /// the compositor reads as a change of the count.
-    ///
-    /// **Canary.** Do not count the overflow in `post`: the last assertion goes
-    /// red.
+    /// Posts stay in order. One past a full ring is dropped and sets the overflow word, which the compositor reads as a change of the count.
+    /// **Canary.** Do not count the overflow in `post`: the last assertion goes red.
     #[test]
     fn the_damage_ring_carries_rectangles_and_counts_overflow() {
         let mem = region(1);
@@ -153,8 +121,7 @@ mod protocol {
         assert_eq!(ring.take(), Some(r(0)), "what was posted before is kept");
     }
 
-    /// **A failing server restarts; reading its counters does not.** The failure
-    /// contract the component manager acts on is the strongest of the ops'.
+    /// The failure contract the component manager acts on is the strongest of the ops': a failing server restarts.
     #[test]
     fn the_interface_declares_its_failure_contract() {
         let strongest = CompositorIdl::OPS.iter().filter_map(|o| o.on_failure).max_by_key(|f| match f {
@@ -226,9 +193,7 @@ mod server {
             self.0.borrow_mut().closed.push(cap);
         }
         fn pixels(&self, m: &Mapped, bytes: usize) -> &[u8] {
-            // SAFETY: the object lives in the world until the test ends and the
-            // mapping is its storage; the client writes while it is read, as in
-            // the server.
+            // SAFETY: the object lives in the world until the test ends and the mapping is its storage. The client writes while it is read, as in the server.
             unsafe { std::slice::from_raw_parts(m.base as *const u8, bytes.min(m.pages as usize * PAGE)) }
         }
         fn derive_right(&mut self, badge: u32) -> Option<u32> {
@@ -249,7 +214,7 @@ mod server {
     }
 
     impl Fake {
-        /// A client makes an object of `pages` pages; the handle it arrives as.
+        /// An object of `pages` pages, stored under the handle it arrives as.
         fn object(&self, handle: u32, pages: usize) -> usize {
             let mem = region(pages);
             let base = mem.as_ptr() as usize;
@@ -263,7 +228,6 @@ mod server {
 
     struct Loop {
         svc: RefCell<Service<Fake>>,
-        /// The badge of the capability the next call goes through.
         badge: RefCell<u32>,
         /// The last request, as the client sent it.
         req: RefCell<MsgDesc>,
@@ -295,8 +259,7 @@ mod server {
         Shape { x, y, width, height }
     }
 
-    /// Attach a window of `s` whose object arrived as `handle`; (the answer, the
-    /// client's pointer to its object).
+    /// Attach a window of `s` whose object arrived as `handle`. Returns the answer and the client's pointer to its object.
     fn attach(l: &Loop, w: &Fake, handle: u32, s: Shape) -> (azos_devif::Out<Attached>, usize) {
         let pages = s.pages(PAGE) as usize;
         let base = w.object(handle, pages);
@@ -304,7 +267,6 @@ mod server {
         (r, base)
     }
 
-    /// Fill the window's pixels at `base` with `rgb`.
     fn paint(base: usize, s: Shape, rgb: u32) {
         let px = (base + CONTROL_BYTES) as *mut u32;
         for i in 0..(s.width * s.height) as usize {
@@ -313,7 +275,6 @@ mod server {
         }
     }
 
-    /// Nothing for the overlays to show.
     struct NoOverlays;
     impl Sources for NoOverlays {
         fn source(&self, _: u32) -> Option<&dyn Source> {
@@ -357,7 +318,6 @@ mod server {
         }
     }
 
-    /// The screen: a plain image.
     struct Screen {
         w: u32,
         h: u32,
@@ -382,16 +342,8 @@ mod server {
     /// The rights a client lends its window's object with (the toolbox's).
     const BUFFER: u16 = CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::MAP).bits() as u16;
 
-    /// **An attach lends a call right bound to the window, with exactly its
-    /// rights.** The reply has one DUP entry: the call right and nothing else
-    /// (not `DUP`: the holder cannot hand its window's right on), derived with the
-    /// window's badge; the window's object was mapped. The object came as a copy
-    /// (mode DUP), not moved: a holder whose capability moves loses its mapping,
-    /// and the client goes on drawing in it.
-    ///
-    /// **Canaries.** Lend the right with `WINDOW_RIGHTS | DUP`: the rights assertion
-    /// goes red. Derive it with a badge that carries no window: `window_of` goes red.
-    /// Make `attach` take a `Cap<WindowBuffer>` (moved): the request's mode goes red.
+    /// The reply is one call right and nothing else (not `DUP`: the holder cannot hand its window's right on), derived with the window's badge. The object came as a copy (mode DUP), not moved: a move drops the client's mapping.
+    /// **Canaries.** Lend the right with `WINDOW_RIGHTS | DUP`: the rights assertion goes red. Derive it with a badge that carries no window: `window_of` goes red. Make `attach` take a `Cap<WindowBuffer>` (moved): the request's mode goes red.
     #[test]
     fn an_attach_lends_the_window_its_own_call_right() {
         let w = Fake::default();
@@ -420,19 +372,11 @@ mod server {
         assert_eq!(st.windows, 1);
     }
 
-    /// **Every refusal gives back what the attach took.** No display, a shape the
-    /// object cannot hold, a handle that is no object, a full table, a right that
-    /// cannot be derived: each leaves no window, no mapping and no handle behind
-    /// (a refused handle was moved to the compositor, which must close it).
-    ///
-    /// **Canaries.** Skip the `unmap_window` after a failed `shape.check`: the
-    /// leak assertion goes red. Skip the `remove` of the layer when the right
-    /// cannot be derived: three failures fill the scene's spare layers and the
-    /// windows of the last block are refused.
+    /// No display, a shape the object cannot hold, a missing object, a full table, a right that cannot be derived: each leaves no window, no mapping and no handle. A refused handle was moved in and must be closed.
+    /// **Canaries.** Skip the `unmap_window` after a failed `shape.check`: the leak assertion goes red. Skip the `remove` of the layer when the right cannot be derived: three failures fill the scene's spare layers and the windows of the last block are refused.
     #[test]
     fn every_refused_attach_gives_back_what_it_took() {
         let w = Fake::default();
-        // No display yet.
         let l = lp(&w, None);
         let (r, _) = attach(&l, &w, 40, shape(0, 0, 8, 8));
         assert_eq!(r.code, outcome::NOT_READY);
@@ -441,18 +385,16 @@ mod server {
 
         let w = Fake::default();
         let l = lp(&w, Some((64, 48)));
-        // A shape the object does not hold: the object has 2 pages, the shape needs more.
+        // The object has 2 pages. This shape needs more.
         let base = w.object(41, 2);
         let r = CompositorClient::new(&l).attach(Lent::dup(41, BUFFER), shape(0, 0, 64, 64)).unwrap();
         assert_eq!(r.code, outcome::BAD_ARGUMENT);
         let _ = base;
         assert_eq!(w.0.borrow().mapped, [41]);
         assert_eq!(w.0.borrow().unmapped, [41], "mapped, found wanting, unmapped");
-        // A handle that is no object.
         let r = CompositorClient::new(&l).attach(Lent::dup(99, BUFFER), shape(0, 0, 8, 8)).unwrap();
         assert_eq!(r.code, outcome::BAD_ARGUMENT);
         assert!(w.0.borrow().closed.contains(&99));
-        // A right that cannot be made.
         w.0.borrow_mut().no_right = true;
         for h in 42..45 {
             let (r, _) = attach(&l, &w, h, shape(0, 0, 8, 8));
@@ -461,8 +403,7 @@ mod server {
         assert_eq!(w.0.borrow().unmapped, [41, 42, 43, 44]);
         assert_eq!(l.svc.borrow().windows(), 0);
         w.0.borrow_mut().no_right = false;
-        // The scene has all its layers still: WINDOWS windows fit (the last ones are
-        // the safety display's), one more is BUSY.
+        // The scene still has every layer: WINDOWS windows fit (the last ones are the safety display's), one more is BUSY.
         for i in 0..WINDOWS as u32 {
             *l.badge.borrow_mut() = if i as usize >= WINDOWS - WINDOWS_SAFETY_RESERVED { SAFETY_BADGE } else { 0 };
             let (r, _) = attach(&l, &w, 100 + i, shape(i as i32, 0, 4, 4));
@@ -474,15 +415,8 @@ mod server {
         assert_eq!(l.svc.borrow().windows(), WINDOWS as u32);
     }
 
-    /// **A window is taken down only through its own right.** The plain call right
-    /// (badge 0), a row's badge and another window's right are `DENIED` and leave
-    /// the window up; its own right takes it down: the layer goes, the right is
-    /// revoked, the object is let go; the same right again is `DENIED` (the window
-    /// is gone).
-    ///
-    /// **Canaries.** Take `detach` through any badged caller: the other window's
-    /// right takes this one down and the first block goes red. Skip `revoke`: the
-    /// revoked list is empty and the second block goes red.
+    /// The plain call right (badge 0), a row's badge and another window's right are `DENIED` and leave the window up. The same right again is `DENIED` once the window is gone.
+    /// **Canaries.** Take `detach` through any badged caller: the other window's right takes this one down and the first block goes red. Skip `revoke`: the revoked list is empty and the second block goes red.
     #[test]
     fn a_window_is_taken_down_only_through_its_own_right() {
         let w = Fake::default();
@@ -506,7 +440,6 @@ mod server {
         assert_eq!(w.0.borrow().revoked, [RIGHT0 + 1], "b's right, not a's");
         assert_eq!(w.0.borrow().unmapped, [41]);
         assert!(w.console().contains(&format!("window {idb} detached")));
-        // The same right again: the window is gone.
         assert_eq!(c.detach().unwrap().code, outcome::DENIED);
         *l.badge.borrow_mut() = window_badge(ida);
         assert!(c.detach().unwrap().is_ok());
@@ -514,15 +447,8 @@ mod server {
         assert_eq!(w.0.borrow().revoked, [RIGHT0 + 1, RIGHT0]);
     }
 
-    /// **The first frame paints the whole screen; a client's damage repaints only
-    /// that.** The window's pixels are composed in place at its position over the
-    /// background; after the client changes a corner and posts that rectangle, the
-    /// next frame's damage is that rectangle in screen coordinates and nothing
-    /// else changes on the screen.
-    ///
-    /// **Canaries.** Ignore the ring in `drain`: the second frame's damage is
-    /// empty and the rectangle assertion goes red. Damage in screen pixels instead
-    /// of window pixels (skip the layer origin): the rectangle is at (1,1).
+    /// The first frame paints the whole screen. After a posted rectangle, the next frame's damage is that rectangle in screen coordinates and nothing else changes.
+    /// **Canaries.** Ignore the ring in `drain`: the second frame's damage is empty and the rectangle assertion goes red. Damage in screen pixels instead of window pixels (skip the layer origin): the rectangle is at (1,1).
     #[test]
     fn a_clients_damage_repaints_only_that_rectangle() {
         let w = Fake::default();
@@ -539,10 +465,8 @@ mod server {
         assert_eq!(screen.at(5, 6), RED);
         assert_eq!(screen.at(6, 3), BACKGROUND);
         assert_eq!(screen.at(2, 7), BACKGROUND);
-        // Nothing posted, nothing damaged.
         l.svc.borrow_mut().drain();
         assert!(!l.svc.borrow().has_damage());
-        // The client changes its bottom right 2x2 and says so.
         let px = (base + CONTROL_BYTES) as *mut u32;
         for (x, y) in [(2, 2), (3, 2), (2, 3), (3, 3)] {
             unsafe { px.add(y * 4 + x).write(GREEN) };
@@ -558,12 +482,8 @@ mod server {
         assert_eq!(screen.at(3, 4), RED, "the rest of the window is untouched");
     }
 
-    /// **A ring that overflowed repaints the whole window.** The client posted
-    /// more than the ring holds; the lost rectangles are unknown, so the whole
-    /// window is damaged (once: the next look finds the count unchanged).
-    ///
-    /// **Canary.** Skip the overflow check in `drain`: the rectangle is the part
-    /// the ring still held and the assertion goes red.
+    /// The client posted more than the ring holds. The lost rectangles are unknown, so the whole window is damaged once: the next look finds the count unchanged.
+    /// **Canary.** Skip the overflow check in `drain`: the rectangle is the part the ring still held and the assertion goes red.
     #[test]
     fn an_overflowed_ring_repaints_the_whole_window() {
         let w = Fake::default();
@@ -584,12 +504,8 @@ mod server {
         assert!(!l.svc.borrow().has_damage(), "once");
     }
 
-    /// **The trusted overlays stay above every window, whichever came last.** The
-    /// banner is shown, then a window that covers it attaches: the banner's pixels
-    /// are still the ones on the screen where they overlap.
-    ///
-    /// **Canary.** Remove the two `raise` calls of `attach`: the window covers the
-    /// banner and the pixel assertion goes red.
+    /// Trusted overlays stay above every window, whichever came last.
+    /// **Canary.** Remove the two `raise` calls of `attach`: the window covers the banner and the pixel assertion goes red.
     #[test]
     fn the_banner_stays_above_a_window_that_attaches_after_it() {
         let w = Fake::default();
@@ -606,15 +522,12 @@ mod server {
         assert_eq!(screen.at(0, 0), BLUE, "the banner, over a window drawn later");
         assert_eq!(screen.at(7, 3), BLUE);
         assert_eq!(screen.at(8, 0), RED, "the window outside it");
-        // Taken down, it leaves the window.
         l.svc.borrow_mut().hide_overlay(BANNER_LAYER);
         let _ = l.svc.borrow_mut().frame(&ov, &mut screen.sink()).unwrap();
         assert_eq!(screen.at(0, 0), RED);
     }
 
-    /// **A window half off the screen is clipped, and a rectangle past its buffer
-    /// is the client's bug, not damage.** The compositor draws the part inside the
-    /// output and ignores a rectangle that names nothing of the buffer.
+    /// A rectangle past the buffer is the client's bug, not damage. Only the part inside the output is drawn.
     #[test]
     fn a_window_partly_off_the_screen_is_clipped_and_a_wild_rectangle_is_ignored() {
         let w = Fake::default();
@@ -635,7 +548,6 @@ mod server {
         assert!(!l.svc.borrow().has_damage());
     }
 
-    /// **Without a display nothing is composed.**
     #[test]
     fn without_a_display_there_is_no_frame() {
         let w = Fake::default();
@@ -645,14 +557,8 @@ mod server {
         assert_eq!(l.svc.borrow().output(), None);
     }
 
-    /// **A plain client cannot fill the table.** The last
-    /// `WINDOWS_SAFETY_RESERVED` slots are a safety display's: a client with the
-    /// plain right that attaches without end gets `BUSY` at the first of them,
-    /// and a safety display still attaches. A plain window already up is not
-    /// touched.
-    ///
-    /// **Canary.** Let the plain class take every slot: the plain attach past the
-    /// quota is accepted and the first assertion goes red.
+    /// The last `WINDOWS_SAFETY_RESERVED` slots are a safety display's. A plain client gets `BUSY` at the first of them, and a safety display still attaches.
+    /// **Canary.** Let the plain class take every slot: the plain attach past the quota is accepted and the first assertion goes red.
     #[test]
     fn a_plain_client_cannot_take_the_slots_kept_for_a_safety_display() {
         let w = Fake::default();
@@ -670,15 +576,8 @@ mod server {
         assert_eq!(l.svc.borrow().windows(), quota as u32 + 1);
     }
 
-    /// **A safety display's window is never under a plain client's.** The safety
-    /// window is attached first, then eight plain windows that cover it entirely
-    /// (and one overlay is up): composed, its rectangle shows the safety window's
-    /// pixels; the plain windows show where they do not overlap it; a safety
-    /// window attached after the plain ones is above them too.
-    ///
-    /// **Canary.** Do not put the safety windows back above a new plain window:
-    /// the plain windows' colour is on screen over the safety display and the
-    /// first assertion goes red.
+    /// A safety window attached first stays above plain windows that cover it. One attached after them is above them too.
+    /// **Canary.** Do not put the safety windows back above a new plain window: the plain windows' colour is on screen over the safety display and the first assertion goes red.
     #[test]
     fn a_safety_window_stays_above_every_plain_window_that_attaches_later() {
         let w = Fake::default();
@@ -712,14 +611,7 @@ mod server {
         assert_eq!(screen.at(15, 15), RED);
     }
 
-    /// **A window the server cannot write is refused at the attach.** The painter
-    /// moves the damage ring's tail, so an object that maps read-only (read-only
-    /// object, or lent without `WRITE`) would fault it on the first rectangle
-    /// the client posts. The refusal answers `BAD_ARGUMENT`, unmaps the object
-    /// and leaves no window. A read-write object attaches, and draining its
-    /// ring frees the slot the client posted into (the write the refusal
-    /// protects): after one drain the client can post a full ring again.
-    ///
+    /// The painter moves the damage ring's tail, so a read-only object (or one lent without `WRITE`) would fault on the first rectangle. Refusal is `BAD_ARGUMENT`, the object is unmapped and no window remains. One drain frees the posted slots.
     /// **Canary.** Drop the `rw` test in `attach`: the first block goes red.
     #[test]
     fn a_window_the_server_cannot_write_is_refused_at_the_attach() {
@@ -743,8 +635,7 @@ mod server {
         assert!(ring.post(Rect::new(0, 0, 1, 1)), "the drain moved the tail");
     }
 
-    /// The `Sink` of a screen is a plain image here; keep the trait in use so a
-    /// change of its shape breaks this file, not just the server.
+    /// The screen stand-in is a `Sink`, so a change of that trait's shape breaks this file, not just the server.
     #[test]
     fn the_screen_stand_in_is_a_sink_of_the_composed_format() {
         let mut screen = Screen::new(4, 4);
@@ -758,13 +649,8 @@ mod lock_tests {
     use crate::lock::Lock;
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
-    /// **A thread that dies holding the lock does not wedge the others.** The
-    /// painter holds it while it reads client memory; one that unwinds out of
-    /// the critical section releases it, so the call thread's next acquire
-    /// succeeds without waiting (the wait closure fails the test).
-    ///
-    /// **Canary.** Release by an explicit store after the closure instead of by
-    /// the guard: the lock stays held and the second acquire goes red.
+    /// The painter holds the lock while it reads client memory. An unwind must release it, or the next acquire waits and the wait closure fails the test.
+    /// **Canary.** Release by an explicit store after the closure instead of by the guard: the lock stays held and the second acquire goes red.
     #[test]
     fn a_thread_that_unwinds_holding_the_lock_does_not_wedge_the_others() {
         let lock = Lock::new();
@@ -782,13 +668,8 @@ mod trusted_path {
 
     const MS: u64 = 1_000_000;
 
-    /// **A chord puts the banner up at once and opens the gate `banner_ms` later,
-    /// once.** No chord, no banner; the count the compositor started with is not a
-    /// chord; the hand-on is due at exactly the deadline; after it the path is
-    /// idle until the next chord.
-    ///
-    /// **Canaries.** Treat the starting count as a chord: the first assertion goes
-    /// red. Make `due` early by one millisecond: the boundary assertion goes red.
+    /// No chord, no banner. The count the compositor started with is not a chord. The hand-on is due at exactly the deadline, then the path is idle until the next chord.
+    /// **Canaries.** Treat the starting count as a chord: the first assertion goes red. Make `due` early by one millisecond: the boundary assertion goes red.
     #[test]
     fn a_chord_raises_the_banner_and_the_gate_opens_after_the_interval() {
         let mut t = Trust::new(5, 1500);
@@ -806,8 +687,7 @@ mod trusted_path {
         assert!(!t.observe(6, 6000 * MS));
     }
 
-    /// **A second chord inside the interval extends it**, and a count that wrapped
-    /// is a chord like any other (the page's count wraps).
+    /// A second chord inside the interval extends it, and a wrapped count is a chord like any other (the page's count wraps).
     #[test]
     fn a_second_chord_extends_the_interval() {
         let mut t = Trust::new(u32::MAX, 1000);
@@ -824,14 +704,8 @@ mod surface {
     use crate::bands::*;
     use azos_compose::{Format, Sink};
 
-    /// **The cut of a screen into bands.** 640x480 XRGB8888 on 4 KiB pages and
-    /// 64-page objects: 102 rows a band (262,144 / 2,560), five bands, each as
-    /// many pages as its rows need. 1280x800: 51 rows, 16 bands. A screen that
-    /// needs more than the bands kept, or a row longer than an object, is not
-    /// cut.
-    ///
-    /// **Canary.** Round the rows up instead of down: the first band would
-    /// hold more than its object, and the exact-rows assertion goes red.
+    /// 640x480 XRGB8888 on 4 KiB pages and 64-page objects: 102 rows a band (262,144 / 2,560), five bands. 1280x800: 51 rows, 16 bands. More bands than are kept, or a row longer than an object, is not cut.
+    /// **Canary.** Round the rows up instead of down: the first band would hold more than its object, and the exact-rows assertion goes red.
     #[test]
     fn a_screen_is_cut_into_bands_of_whole_rows() {
         let p = plan(480, 640 * 4, 4096, 64).unwrap();
@@ -839,7 +713,6 @@ mod surface {
         let p = plan(800, 1280 * 4, 4096, 64).unwrap();
         assert_eq!((p.rows, p.count), (51, 16));
         assert_eq!(p.pages, 64);
-        // A small screen is one band of exactly its pages.
         let p = plan(10, 64 * 4, 4096, 64).unwrap();
         assert_eq!((p.rows, p.count, p.pages), (10, 1, 1));
         assert_eq!(plan(1080, 1920 * 4, 4096, 64).map(|p| p.count), Some(32), "full HD fills the bands kept");
@@ -852,13 +725,8 @@ mod surface {
         assert!(p.pages * 4096 / (640 * 4) <= p.rows as u64, "no band holds a row more than the plan says");
     }
 
-    /// **A row of the sink is the right row of the right band.** Each band is a
-    /// separate allocation; the row `y` lands in band `y / rows` at row `y % rows`,
-    /// the last row of one band and the first of the next are not confused, and a
-    /// row past the screen is `None`.
-    ///
-    /// **Canary.** Index the band by `(y + 1) / rows`: the boundary assertions go
-    /// red.
+    /// Each band is a separate allocation. Row `y` lands in band `y / rows` at row `y % rows`, and a row past the screen is `None`.
+    /// **Canary.** Index the band by `(y + 1) / rows`: the boundary assertions go red.
     #[test]
     fn the_sink_writes_each_row_to_its_band() {
         let p = Plan { pages: 1, rows: 4, count: 3 };
@@ -880,7 +748,7 @@ mod surface {
         }
         assert_eq!(mem[2][2 * 16], 0, "rows 10 and 11 of the last band were never written");
         assert_eq!(sink.row_mut(3).unwrap().len(), 16);
-        // A band that is not attached has no rows: the frame counts them missing.
+        // A band that is not attached has no rows. The frame counts them missing.
         let mut bases2 = bases;
         bases2[1] = 0;
         let mut sink = Bands::new(bases2, p, stride, 10, Format::Xrgb8888);
@@ -899,13 +767,8 @@ mod panels {
         [px[at], px[at + 1], px[at + 2], px[at + 3]]
     }
 
-    /// **The banner is drawn: an amber frame, the text in it, and the chord
-    /// count in the words.** Two banners for different counts differ; the frame
-    /// is amber at every corner, the inside is the banner's blue where no text is.
-    ///
-    /// **Canary.** Skip the `frame` call: the corner assertion goes red. Draw the
-    /// count as a constant: the two banners are equal and the last assertion goes
-    /// red.
+    /// Amber at every corner, the banner's blue inside where no text is, and the chord count in the words.
+    /// **Canary.** Skip the `frame` call: the corner assertion goes red. Draw the count as a constant: the two banners are equal and the last assertion goes red.
     #[test]
     fn the_banner_has_a_frame_text_and_the_count() {
         let mut a = vec![0u8; BANNER_BYTES];
@@ -916,20 +779,14 @@ mod panels {
         assert_eq!(pixel(&a, PANEL_W - 1, 0), amber);
         // Inside the frame, away from the text: the blue.
         assert_eq!(pixel(&a, PANEL_W - 4, BANNER_H - 4), [0x5C, 0x2C, 0x10, 0]);
-        // The text is there: some pixel inside the first row is the title colour.
         assert!((8..PANEL_W - 8).any(|x| (8..24).any(|y| pixel(&a, x, y) == amber)));
         let mut b = vec![0u8; BANNER_BYTES];
         render_banner(&mut b, 2, 1500);
         assert_ne!(a, b);
     }
 
-    /// **A decision is two rows: who decided what about whom, and what the rule
-    /// rejected.** Rule 0 (deadline admission) refusing subject 7 as decision 42;
-    /// the rows are cut at the panel's width; the panel holds
-    /// [`WHY_DECISIONS`] decisions and says it is full for the next.
-    ///
-    /// **Canaries.** Let a row grow past `WHY_COLS`: the length assertion goes red.
-    /// Accept a fourth decision: the `false` goes red.
+    /// Two rows, who decided what about whom and what the rule rejected, cut at the panel's width. The panel holds [`WHY_DECISIONS`] and is full for the next.
+    /// **Canaries.** Let a row grow past `WHY_COLS`: the length assertion goes red. Accept a fourth decision: the `false` goes red.
     #[test]
     fn a_decision_is_two_rows_and_the_panel_holds_three() {
         let rec = ProvenanceRecord { rule: 0, verdict: 1, subject: 7, seq: 42, ..ProvenanceRecord::default() };
@@ -952,7 +809,7 @@ mod panels {
         assert!(core::str::from_utf8(why.rows()[0].as_bytes()).unwrap().contains("unknown-rule"));
     }
 
-    /// **The refusal panel draws its rows; an empty panel draws only the title.**
+    /// An empty panel draws only the title. A note adds a second row.
     #[test]
     fn the_refusal_panel_draws_its_rows() {
         let mut empty = vec![0u8; WHY_BYTES];

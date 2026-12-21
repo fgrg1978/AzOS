@@ -29,8 +29,8 @@ files) and the placement record (`Host`, `PlaceSpec`, `DriverRow`, `BUZZER`).
 
 | Module | What it holds |
 |---|---|
-| `devhost-api/host.rs` | `DeviceHost`, `HostError`, and the two things each host gives it: `Who` (what a host is told of its caller) and `HostLock` (the exclusion it keeps) |
-| `devhost-api/buzzer.rs` | `BuzzerHost<P, L>`, the buzzer's host over any PWM channel `P` and any lock `L`, and `Played` (the chip logic and its clock) |
+| `crates/core/devhost-api/src/host.rs` | `DeviceHost`, `HostError`, and the two things each host gives it: `Who` (what a host is told of its caller) and `HostLock` (the exclusion it keeps) |
+| `crates/core/devhost-api/src/buzzer.rs` | `BuzzerHost<P, L>`, the buzzer's host over any PWM channel `P` and any lock `L`, and `Played` (the chip logic and its clock) |
 | `caller.rs` | `Caller`: what a hosted op knows of its caller (task, badge, rights, endpoint handle), the rights checks every op makes first (`allows`, `gate`, the pair rule's `also_holds`), the buffer a call shares (`with_buffer`, `pin_buffer`), and `ring_addressable`. It is the kernel's `Who` |
 | `row.rs` | `Hosted` and `hosted!`: the row an interface takes in the kernel's endpoint table. A host writes its row beside its server |
 | `denial.rs` | The two sinks a hosted op's capability refusal is recorded through (typed, and the untyped flight record of a block scope refusal), and `durable_bucket`, the key a caller-paced record is bounded by |

@@ -14,10 +14,9 @@
 
 // The kernel's own digest function and the planner; the tests of the library
 // use the rest of what these files hold.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host binary reuses kernel relocation code without the module loader")]
 #[path = "../../../../../crates/core/syscall/src/module_postreloc.rs"]
 mod module_postreloc;
-#[allow(dead_code)]
 #[path = "../postreloc.rs"]
 mod postreloc;
 

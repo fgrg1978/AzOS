@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel call task's slot (`azos_devif::call_slot`): one call in flight,
-//! who joins it, what an abandoned call leaves behind, and how long an idle
-//! task may sleep through a wake that came too early.
+//! The kernel call task's slot: one call in flight, who joins it, and what an abandoned call leaves.
 
 use azos_devif::call_slot::{call_wait_for, carried_deadline_ns, composes, CallWait, park_reason, timed_wait_step, CallSlot, Poll, TimedWait, BUSY};
 use azos_idl::{IdlError, MsgDesc};
@@ -15,7 +13,7 @@ fn req(word: u64) -> MsgDesc {
 }
 
 #[test]
-fn a_second_call_is_busy_while_one_is_in_flight() {
+fn second_call_busy_in_flight() {
     let mut s = CallSlot::<2, false, false>::new();
     s.post(1, 100, None, &req(1)).unwrap();
     assert_eq!(s.post(2, 100, None, &req(2)).err(), Some(BUSY));
@@ -23,7 +21,7 @@ fn a_second_call_is_busy_while_one_is_in_flight() {
 }
 
 #[test]
-fn a_shared_slot_gives_an_equal_request_the_same_answer_and_refuses_another() {
+fn shared_slot_equal_request_answer() {
     let mut s = CallSlot::<3, true, false>::new();
     let a = s.post(1, 100, None, &req(7)).unwrap();
     let b = s.post(2, 100, None, &req(7)).unwrap();
@@ -45,19 +43,19 @@ fn a_shared_slot_gives_an_equal_request_the_same_answer_and_refuses_another() {
 }
 
 #[test]
-fn no_place_to_wait_is_busy() {
+fn no_place_to_wait_busy() {
     let mut s = CallSlot::<1, true, false>::new();
     s.post(1, 100, None, &req(1)).unwrap();
     assert_eq!(s.post(2, 100, None, &req(1)).err(), Some(BUSY));
 }
 
 #[test]
-fn every_park_is_on_the_one_reason_a_wake_names() {
+fn every_park_names_one_reason() {
     assert_eq!(park_reason(10), park_reason(20_000));
 }
 
 #[test]
-fn a_client_that_joins_a_posted_call_wakes_the_task() {
+fn joining_posted_call_wakes_task() {
     let mut s = CallSlot::<2, true, false>::new();
     assert!(s.post(1, 100, None, &req(1)).unwrap().wake);
     assert!(s.post(2, 100, None, &req(1)).unwrap().wake, "the first wake may have been lost");
@@ -66,7 +64,7 @@ fn a_client_that_joins_a_posted_call_wakes_the_task() {
 }
 
 #[test]
-fn a_call_nobody_took_is_withdrawn_when_its_client_gives_up() {
+fn untaken_call_withdrawn_on_giveup() {
     let mut s = CallSlot::<1, false, false>::new();
     let p = s.post(1, 50, None, &req(1)).unwrap();
     assert!(matches!(s.poll(p.waiter, 49).0, Poll::Pending));
@@ -76,7 +74,7 @@ fn a_call_nobody_took_is_withdrawn_when_its_client_gives_up() {
 }
 
 #[test]
-fn a_call_under_way_keeps_the_slot_busy_and_its_answer_has_no_taker() {
+fn inflight_call_busy_no_taker() {
     let mut s = CallSlot::<1, false, false>::new();
     let p = s.post(1, 50, None, &req(1)).unwrap();
     let t = s.take().unwrap();
@@ -87,7 +85,7 @@ fn a_call_under_way_keeps_the_slot_busy_and_its_answer_has_no_taker() {
 }
 
 #[test]
-fn the_deadline_expiry_is_not_an_answer_to_a_later_call() {
+fn deadline_expiry_not_later_answer() {
     let mut s = CallSlot::<1, false, false>::new();
     let p = s.post(1, 50, None, &req(1)).unwrap();
     let t = s.take().unwrap();
@@ -97,14 +95,10 @@ fn the_deadline_expiry_is_not_an_answer_to_a_later_call() {
     assert!(matches!(s.poll(q.waiter, 0).0, Poll::Pending));
 }
 
-/// **A joiner waits to its own deadline, not to the first client's:** the
-/// call ended at the deadline the slot carried is made again for the client
-/// that remains, so the server keeps being lent its deadline.
-///
-/// **Canary.** `call-slot-joiner-cut-canary`: the joiner is answered at the
-/// first client's deadline.
+/// A call that ends at the carried deadline is made again for the client that remains, so the server keeps that client's deadline.
+/// **Canary.** `call-slot-joiner-cut-canary`: the joiner is answered at the first client's deadline.
 #[test]
-fn a_joiner_waits_to_its_own_deadline() {
+fn joiner_waits_own_deadline() {
     let mut s = CallSlot::<2, true, false>::new();
     let a = s.post(1, 100, None, &req(1)).unwrap();
     let t = s.take().unwrap();
@@ -123,7 +117,7 @@ fn a_joiner_waits_to_its_own_deadline() {
 }
 
 #[test]
-fn only_an_expired_call_bounded_by_the_shared_slot_is_made_again() {
+fn only_expired_shared_call_remade() {
     let mut own = req(1);
     own.deadline = 7;
     let cases = [(own, Err(IdlError::DeadlineExpired)), (req(1), Err(IdlError::Transport(-1))), (req(1), Ok(()))];
@@ -143,13 +137,10 @@ fn only_an_expired_call_bounded_by_the_shared_slot_is_made_again() {
     assert!(s.take().is_none(), "a slot that does not share has no joiner to call again for");
 }
 
-/// **A call through the call task reaches the server with a deadline:** the
-/// call edge lends the client's priority to the server only for a call that
-/// carries one, and the task's own call would otherwise carry none.
-///
+/// The call edge lends the client's priority only for a call that carries a deadline. The task's own call would otherwise carry none.
 /// **Canary.** `call-deadline-canary`: the call carries no deadline.
 #[test]
-fn a_call_through_the_task_carries_the_clients_deadline_to_the_server() {
+fn task_call_carries_client_deadline() {
     const FREQ: u64 = 10_000_000;
     let mut s = CallSlot::<2, false, false>::new();
     let until = 5 * FREQ;
@@ -170,23 +161,18 @@ fn answer_with_caps(handles: &[u32]) -> MsgDesc {
     m
 }
 
-/// **A slot that shares its answer cannot lend capabilities:** each joiner
-/// would close the one grant, a double close. `CallSlot::new` asserts it when
-/// the slot is built (a build error for `CallSlot::<_, true, true>`).
-///
+/// Each joiner would close the one grant, a double close. `CallSlot::new` asserts it (a build error for `CallSlot::<_, true, true>`).
 /// **Canary.** `call-slot-share-lends-canary`: the pair is allowed.
 #[test]
-fn a_slot_that_shares_cannot_lend_capabilities() {
+fn sharing_slot_cannot_lend_caps() {
     assert!(!composes(true, true));
     assert!(composes(true, false) && composes(false, true) && composes(false, false));
 }
 
-/// **A slot that lends nothing hands no capability to any waiter:** the
-/// answer's are closed once, by the task, however many joiners there are.
-///
+/// The answer's capabilities are closed once, by the task, however many joiners there are.
 /// **Canary.** `call-slot-share-caps-canary`: every joiner gets the caps.
 #[test]
-fn a_sharing_slot_hands_no_capability_to_any_joiner() {
+fn sharing_slot_hands_joiner_nothing() {
     let mut s = CallSlot::<2, true, false>::new();
     let a = s.post(1, 100, None, &req(1)).unwrap();
     let b = s.post(2, 100, None, &req(1)).unwrap();
@@ -203,7 +189,7 @@ fn a_sharing_slot_hands_no_capability_to_any_joiner() {
 }
 
 #[test]
-fn a_lending_slot_gives_its_client_the_capability_and_closes_nothing() {
+fn lending_slot_lends_closes_nothing() {
     let mut s = CallSlot::<1, false, true>::new();
     let p = s.post(1, 100, None, &req(1)).unwrap();
     let t = s.take().unwrap();
@@ -216,7 +202,7 @@ fn a_lending_slot_gives_its_client_the_capability_and_closes_nothing() {
 }
 
 #[test]
-fn an_answer_nobody_waits_for_is_closed_by_the_task_in_either_kind_of_slot() {
+fn unwaited_answer_closed_by_task() {
     let mut s = CallSlot::<1, false, true>::new();
     let p = s.post(1, 50, None, &req(1)).unwrap();
     let t = s.take().unwrap();
@@ -226,15 +212,11 @@ fn an_answer_nobody_waits_for_is_closed_by_the_task_in_either_kind_of_slot() {
     assert_eq!(woken.close.as_slice(), &[51]);
 }
 
-/// **A server stuck past the deadline cannot hold a close back:** its client
-/// gets `Expired` (`DeadlineExpired` through the call task), the slot stays
-/// busy, and what an earlier answer left in the call task's table comes back to
-/// whoever is leaving, at once. There is no queue for the task to drain between
-/// calls, so none can fill: any number of unread answers come back whole.
-///
+/// The client gets `Expired` (`DeadlineExpired` through the call task), the slot stays busy, and an earlier answer's capabilities come back at once.
+/// No queue sits between calls, so any number of unread answers come back whole.
 /// **Canary.** `call-close-held-canary`: the capabilities are not given back.
 #[test]
-fn a_call_task_stuck_past_the_deadline_still_lets_closes_go() {
+fn stuck_task_still_lets_closes() {
     let mut s = CallSlot::<1, false, true>::new();
     let a = s.post(1, 50, None, &req(1)).unwrap();
     let t = s.take().unwrap();
@@ -258,14 +240,10 @@ fn a_call_task_stuck_past_the_deadline_still_lets_closes_go() {
     }
 }
 
-/// The tick the call task's wait for a server ends at: the first tick whose
-/// step is `Settle`, within `limit`.
 fn settles_at(until: u64, limit: u64) -> Option<u64> {
     (0..limit).find(|&now| timed_wait_step(now, until) == TimedWait::Settle)
 }
 
-/// **The wait ends at the deadline the call carries.**
-///
 /// **Canary.** `call-wait-untimed-canary`: it never does.
 #[test]
 fn a_wait_ends_at_deadline() {
@@ -274,10 +252,7 @@ fn a_wait_ends_at_deadline() {
     assert_eq!(timed_wait_step(101, 100), TimedWait::Settle);
 }
 
-/// **A server that is alive and never answers frees the slot at the deadline,
-/// and the next call is served:** the call task leaves the call when its wait
-/// ends, so the slot's job is finished then, not when the server answers.
-///
+/// The call task leaves the call when its wait ends, so the slot is finished then, not when the server answers.
 /// **Canary.** `call-wait-untimed-canary`.
 #[test]
 fn a_hung_server_frees_slot() {
@@ -296,22 +271,15 @@ fn a_hung_server_frees_slot() {
 
 const TIMER_HZ: u64 = 10_000_000;
 
-/// **A call with a deadline waits on the timer, to that deadline** (a user call
-/// as a kernel one: one rule), on the tick the deadline falls on, rounded up so
-/// it is never reached early.
-///
-/// **Canary.** `call-deadline-handoff-canary`: it takes the direct hand-off, and
-/// a server that never answers keeps the caller.
+/// One rule for a user call and a kernel call: the timer tick is the deadline, rounded up so it is never reached early.
+/// **Canary.** `call-deadline-handoff-canary`: it takes the direct hand-off, and a server that never answers keeps the caller.
 #[test]
 fn a_deadline_waits_on_timer() {
     assert_eq!(call_wait_for(2_000_000_000, 0, TIMER_HZ), CallWait::Timer(20_000_000));
     assert_eq!(call_wait_for(150, 0, TIMER_HZ), CallWait::Timer(2), "rounded up: 1.5 ticks end at the second");
 }
 
-/// **A call without a deadline takes the direct hand-off, as before:** no timer
-/// is armed for a wait that only the answer ends. A deadline on a clock the
-/// timer does not read is not waited on either.
-///
+/// No timer is armed for a wait that only the answer ends. A deadline on a clock the timer does not read is not waited on either.
 /// **Canary.** `call-wait-always-timed-canary`: the call sleeps on a timer of its own.
 #[test]
 fn no_deadline_takes_handoff() {

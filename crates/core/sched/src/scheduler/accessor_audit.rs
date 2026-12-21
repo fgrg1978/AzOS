@@ -108,6 +108,28 @@ pub fn ktest_accessor_contracts() -> Result<(), &'static str> {
     if f.idx != idx || f.tid != tid || f.hart != current_cpu_id() {
         return Err("current_task_vdso_facts describes another task or hart");
     }
+    let saved = current_syscall_filter();
+    let mut probe = SyscallFilter::disabled();
+    probe.enabled = true;
+    probe.allow(17);
+    set_current_syscall_filter(probe);
+    use crate::filter::FilterVerdict::{Allow, Deny, Personality};
+    let cached = || (current_syscall_verdict(17), current_syscall_verdict(18));
+    let zero = if azos_limits::PERSONALITY_LINUX || azos_limits::PERSONALITY_FOREIGN { Personality } else { Allow };
+    let native_word = filter_word_of(idx) != 0;
+    let pass = cached() == (if native_word { (Allow, Deny) } else { (zero, zero) })
+        && (current_native_verdict(17), current_native_verdict(18)) == (Allow, Deny);
+    #[cfg(feature = "personality-foreign")]
+    let pass = pass && (!native_word || {
+        set_current_trap_reflection(true);
+        let reflected = cached();
+        set_current_trap_reflection(false);
+        reflected == (Personality, Personality) && cached() == (Allow, Deny)
+    });
+    set_current_syscall_filter(saved);
+    if !pass {
+        return Err("verdict disagrees with the task filter or its personality word");
+    }
     let _ = win!("current_syscall_verdict", current_syscall_verdict(0));
     let _ = win!("current_iface_verdict", current_iface_verdict(0));
     let _ = win!("current_op_verdict", current_op_verdict(0, 0));

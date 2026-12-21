@@ -23,6 +23,7 @@ version = "0.1.0"
 name = "azos_hwbus_tests"
 version = "0.1.0"
 dependencies = [
+ "azos-config",
  "azos_hwbus",
  "azos_lx_ids",
 ]

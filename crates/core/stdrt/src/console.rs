@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Standard streams: the `In`, `Out` and `Log` roles of the startup block. A
-//! role not lent, a handle (a file or a pipe the spawner passed, or the
-//! terminal the shell lent the program's job, [`crate::terminal`]) or the
-//! console, where `Out` and `Log` go when it was lent and no handle took the
-//! role.
-//!
-//! The results are the native codes (negative); the std overlay turns them
-//! into `io::ErrorKind`s. Nothing here is an `errno`.
+//! `In`, `Out`, and `Log`. Results are native codes (negative), never an `errno`.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -18,17 +11,16 @@ use crate::terminal::{Read, Reader};
 use azos_abi::cap::{ty, CapHandle};
 use azos_abi::invoke as inv;
 
-/// Largest transfer one call takes (the kernel clamps longer ones).
+/// Most bytes one call moves. The kernel clamps a longer buffer.
 pub const IO_MAX: usize = 4096;
 
 /// A stream whose role was not lent (`BadHandle`).
 pub const E_BADF: isize = azos_abi::error::Status::BadHandle.to_syscall_ret() as isize;
-/// The terminal is not this program's any more (`Io`): the shell took the
-/// focus back and the terminal server revoked it.
+/// The shell took focus back and the terminal server revoked the stream (`Io`).
 pub const E_IO: isize = azos_abi::error::Status::Io.to_syscall_ret() as isize;
 static CONSOLE: AtomicU32 = AtomicU32::new(0);
 
-/// This task's console handle, looked up once (`<= 0` when it holds none).
+/// Console handle for this task. `<= 0` if it holds none.
 fn console() -> isize {
     let h = CONSOLE.load(Ordering::Relaxed);
     if h != 0 {
@@ -41,9 +33,8 @@ fn console() -> isize {
     r
 }
 
-/// Write to the stream lent as `out` (`Out` or `Log`): bytes taken (at most
-/// [`IO_MAX`]), or negative. Without a handle for the role the bytes go to
-/// the console when it was lent, nowhere ([`E_BADF`]) otherwise.
+/// Bytes written, at most [`IO_MAX`], or a negative code. With no handle for the role,
+/// a lent console takes the bytes; otherwise [`E_BADF`].
 pub fn write(out: Role, buf: &[u8]) -> isize {
     let len = buf.len().min(IO_MAX) as u64;
     match role(out).or_else(|| role(Role::Console)) {
@@ -59,13 +50,8 @@ pub fn write(out: Role, buf: &[u8]) -> isize {
     }
 }
 
-/// Read from what was lent as `In`: bytes read (0 at the end), or negative.
-/// The console has no read: console input belongs to the terminal server
-/// alone (its profile is the only one that lists `LOG_CONSOLE_WAIT`), so a
-/// program reads its input from the handle its spawner lent as `In`, and
-/// without one its stdin is closed. A terminal lent to the program's job (an
-/// endpoint handle) is read through the `Terminal` interface, until
-/// something is typed.
+/// Bytes read, or a negative code. `0` is end of input. The console cannot be read:
+/// only the terminal server's profile lists `LOG_CONSOLE_WAIT`.
 pub fn read(buf: &mut [u8]) -> isize {
     let len = buf.len().min(IO_MAX) as u64;
     match role(Role::In) {
@@ -75,13 +61,10 @@ pub fn read(buf: &mut [u8]) -> isize {
     }
 }
 
-/// Is handle `h` a terminal (a call capability on an endpoint)?
 fn is_terminal(h: u32) -> bool {
     CapHandle::from_raw(h).kind() == ty::ENDPOINT.raw()
 }
 
-/// The lent terminal's handle, if `In` is one: what `std::os::azos::terminal`
-/// sets the mode and asks the size through.
 pub fn terminal() -> Option<u32> {
     match role(Role::In) {
         Some(Lent::Handle(h)) if is_terminal(h) => Some(h),
@@ -89,7 +72,7 @@ pub fn terminal() -> Option<u32> {
     }
 }
 
-/// The terminal's stream, one reader at a time.
+/// Terminal byte stream. One reader at a time.
 struct Stream {
     busy: AtomicBool,
     reader: UnsafeCell<Reader>,

@@ -31,10 +31,15 @@ name = "azos_common"
 version = "0.1.0"
 
 [[package]]
+name = "azos_crng"
+version = "0.1.0"
+
+[[package]]
 name = "azos_decision"
 version = "0.1.0"
 dependencies = [
  "azos_common",
+ "azos_crng",
  "azos_limits_core",
  "azos_records",
 ]
@@ -86,6 +91,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_syscall_api"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+]
+
+[[package]]
 name = "azos_trap_tests"
 version = "0.1.0"
 dependencies = [
@@ -95,6 +107,7 @@ dependencies = [
  "azos_common",
  "azos_decision",
  "azos_limits",
+ "azos_syscall_api",
  "trap_test_mm",
  "trap_test_sync",
 ]

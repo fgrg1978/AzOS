@@ -30,6 +30,8 @@ hand; a row the tree no longer matches fails until it is dropped.
   mmio_accessors.py              check the tree; prints what it scanned
   mmio_accessors.py --self-test  the lint's own canaries
 """
+import area_tables
+
 import os
 import re
 import sys
@@ -120,15 +122,14 @@ def rows(path, fields):
     """The rows of a baseline: `fields` tab-separated columns, the last a
     non-empty reason."""
     out = []
-    with open(path, encoding="utf-8") as f:
-        for lineno, line in enumerate(f, 1):
-            line = line.rstrip("\n")
-            if not line or line.startswith("#"):
-                continue
-            parts = line.split("\t")
-            if len(parts) != fields or not parts[-1].strip():
-                raise ValueError(f"{path}:{lineno}: want {fields} tab-separated fields, the last why")
-            out.append((lineno, parts))
+    for lineno, line in enumerate(area_tables.lines(path), 1):
+        line = line.rstrip("\n")
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) != fields or not parts[-1].strip():
+            raise ValueError(f"{path}:{lineno}: want {fields} tab-separated fields, the last why")
+        out.append((lineno, parts))
     return out
 
 

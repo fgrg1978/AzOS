@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Unsafe core (tools/lint/unsafe_location.py): the only modules that may carry
+# unsafe code, each behind a safe API. MAINTAINERS.tsv glob syntax; every
+# matched file with unsafe must be owned by AREA.
+# glob	area	reason
+crates/core/sched/src/scheduler/table.rs	sched	retained task slots and per-hart scheduler access
+crates/core/sync/src/{spinlock,qspinlock,kmutex,once_obj,claim,scope,qsbr}.rs	sched	lock, once, claim and RCU primitives

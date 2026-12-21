@@ -1,41 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The in-kernel test runner (Kconfig `KTEST`, cargo feature `ktest`).
-//!
-//! `kernel_main` calls [`run`] after boot init, before the secondary harts
-//! wake and before the scheduler starts, so no task has run yet. Every test
-//! registered with `azos_ktest::ktest!` (the early phase) runs in name order
-//! on the boot hart. Tests registered with `azos_ktest::ktest_late!` (the
-//! late phase, KUnit's late-init counterpart) run afterwards in the
-//! `ktest-late` kernel task, once the scheduler runs on every hart; a late
-//! test usually starts a probe task with [`probe`] and reads its verdict.
-//! The console gets one TAP plan for both phases:
-//!
-//! ```text
-//! 1..N
-//! # ktest phase early: E tests, ...
-//! # ktest 1 <name>          (printed before the test runs)
-//! ok 1 - <name>
-//! not ok 2 - <name> # <reason>
-//! # ktest phase late: N-E tests, ...
-//! ok E+1 - <name>
-//! # ktest: N tests, P passed, F failed (<isa>)
-//! ```
-//!
-//! then the machine powers off, QEMU's exit status carrying the verdict on
-//! every ISA (see [`power_off`]). A test that panics cannot be resumed (the
-//! kernel does not unwind): the panic handler calls [`on_panic`], which
-//! prints that test's `not ok ... # panic at <file>:<line>` and a `Bail out!`
-//! line, so the run reads as failed and the tests after it as not run.
-//!
-//! The tests themselves live next to the code they check; the few that need
-//! boot-time values (the image layout, which only the ISA boot hook knows)
-//! read them from [`note_image`].
+//! Early (`azos_ktest::ktest!`) on the boot hart before any task; late (`azos_ktest::ktest_late!`) in `ktest-late`.
+//! One TAP plan covers both phases. [`summary`] ends it with `# ktest: N tests, P passed, F failed (<isa>)`, any skips and any
+//! lockdep bail-out before [`power_off`].
+//! A panic during a test goes through [`on_panic`], which prints the failure and bails out.
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-// Kconfig KTEST depends on BUILD_TYPE_DEV; the cargo feature alone must not
-// put the tests (and their power-off) into a release or certifiable image
-// either.
 const _: () = assert!(
     azos_limits::BUILD_TYPE_DEV,
     "Kconfig KTEST must not reach a release or certifiable build (BUILD_TYPE): drop the `ktest` feature"
@@ -47,31 +17,13 @@ fn isa() -> &'static str {
     if cfg!(target_arch = "riscv64") { "riscv64" } else if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" }
 }
 
-/// Power off, with the verdict in QEMU's exit status on every ISA: a failed
-/// run must never end the machine with the status of a clean one.
-///
-/// - riscv64: the `sifive_test` finisher, `FAIL` with code 1 (QEMU exits 1).
-///   QEMU only *requests* the exit on that write, and a later finisher write
-///   overwrites the code: OpenSBI's SRST shutdown writes `PASS` (code 0).
-///   Falling through to `shutdown` after the `FAIL` write therefore ended a
-///   failed run with status 0 whenever the vCPU reached OpenSBI's write
-///   before QEMU's main loop took the first request (1 run in about 7 of
-///   `ktest IMU frozen-stamp canary (rv)` on a loaded host). So a failed run
-///   writes the finisher once and halts with interrupts off; a clean one
-///   goes through SRST (status 0).
-/// - aarch64: PSCI `SYSTEM_OFF` has no status, so with Kconfig
-///   KTEST_SEMIHOSTING_EXIT the runner leaves through semihosting `SYS_EXIT`
-///   (QEMU `-semihosting-config enable=on,target=native` exits 1 or 0).
-/// - x86_64: isa-debug-exit, 3 on a failed run, 1 on a clean one.
-///
-/// Runtime canary `ktest-exit-pass`: the verdict is dropped here, so a failed
-/// run powers off as a clean one would; the gate's ktest rows must then read
-/// the status against the TAP summary and fail.
+/// A failed run must not end with a clean QEMU status.
+/// riscv64: sifive_test FAIL is only a request; OpenSBI SRST writes PASS, so a failed run writes once and halts.
+/// aarch64 PSCI has no status (semihosting SYS_EXIT if on); x86_64 isa-debug-exit is 2*v+1, one write then halt.
+/// Canary `ktest-exit-pass` drops the verdict so a failed run looks clean; the gate must fail that status.
 fn power_off(failed: bool) -> ! {
     let failed = failed && !canary!("ktest-exit-pass");
-    // Once the scheduler runs, kernel output may sit in the console's TX
-    // ring or deferred buffer: put it on the wire first, or the summary
-    // line is cut by the power-off (seen on a late run).
+    // Flush first: late output may still sit in the TX ring or deferred buffer.
     azos_console::uart::console_flush_for_reboot();
     // arch-only: QEMU riscv64 virt's sifive_test finisher; aarch64 and x86_64
     // carry the status below.
@@ -79,7 +31,7 @@ fn power_off(failed: bool) -> ! {
     if failed {
         const FINISHER_FAIL: u32 = 0x3333;
         let base = azos_drv_base::platform::hw::TEST_FINISHER_BASE;
-        // `map_mmio_region` maps into the kernel table this task runs on.
+        // Into the kernel table this task runs on.
         let _ = azos_mm::vmm::map_mmio_region(base, 4);
         use azos_arch::{Cpu, Interrupts};
         let _ = azos_arch::ARCH.disable_all();
@@ -94,10 +46,7 @@ fn power_off(failed: bool) -> ! {
     if azos_limits::KTEST_SEMIHOSTING_EXIT {
         azos_arch::firmware::semihosting_exit(failed as u32)
     }
-    // x86_64 QEMU: the isa-debug-exit port carries a status (QEMU exits with
-    // 2 * value + 1): a failed run exits 3, a clean one 1. Written ONCE, then
-    // halt: the write only requests the exit, and a second one (`shutdown`'s
-    // own 0) could land first and turn a failed run's 3 into 1.
+    // Write once, then halt: the port only requests the exit, and shutdown's 0 could land first.
     // arch-only: no other ISA's QEMU machine has this port.
     #[cfg(all(target_arch = "x86_64", target_os = "none", feature = "qemu"))]
     {
@@ -115,31 +64,21 @@ fn power_off(failed: bool) -> ! {
 /// Early tests that failed, carried to the late runner's summary.
 static EARLY_FAILED: AtomicUsize = AtomicUsize::new(0);
 
-/// Lockdep violations counted while a test ran (each failed that test). The
-/// rest, at the summary, happened outside any test and fail the run.
+/// Violations during a test fail that test; the rest, outside any test, fail the run.
 static LOCKDEP_IN_TESTS: AtomicUsize = AtomicUsize::new(0);
 /// Tests that reported a skip (`azos_ktest::skip!`).
 static SKIPPED: AtomicUsize = AtomicUsize::new(0);
 
-/// Lockdep violations counted before the first test ([`run`]): boot's. The
-/// early test `lockdep_boot_phase_clean` fails on them and claims them, so
-/// a boot-phase violation is a named `not ok`, not the summary's bail-out.
+/// Boot violations before [`run`]. `lockdep_boot_phase_clean` claims them, so they are a named `not ok`.
 static LOCKDEP_BOOT: AtomicUsize = AtomicUsize::new(0);
 
-/// Print the lockdep reports queued since the last call, one line each.
+/// Queued lockdep reports, one `# ` line each.
 fn lockdep_print() {
-    crate::lockdep_log::reports("# ");
+    azos_sched::lockdep_log::reports("# ");
 }
 
-/// Run every early test (boot hart, no task has run) and print TAP. With no
-/// late test, print the summary and power off. Otherwise create the late
-/// runner task ([`late_run`]) and return: boot goes on, the scheduler starts,
-/// and that task runs the late tests, prints the summary and powers off.
-///
-/// One TAP plan covers both phases: `1..N` with N = early + late; the early
-/// tests are 1..E, the late ones E+1..N, each phase in name order, and a
-/// `# ktest phase late` comment separates them. A test dropped from either
-/// phase changes N.
+/// Early tests on the boot hart, then either the summary or the `ktest-late` task.
+/// One TAP plan: early are 1..E, late are E+1..N, both in name order.
 pub(crate) fn run() {
     let tests = azos_ktest::all();
     let early = azos_ktest::count(tests, azos_ktest::EARLY);
@@ -149,7 +88,6 @@ pub(crate) fn run() {
         power_off(true);
     }
     kprintln!("1..{}", early + late);
-    // Kconfig LOCKDEP (N1): what boot did before the first test.
     LOCKDEP_BOOT.store(azos_sync::lockdep::violations() as usize, Ordering::Relaxed);
     lockdep_print();
     kprintln!("# ktest phase early: {} tests, boot hart, before the scheduler ({})", early, isa());
@@ -161,10 +99,7 @@ pub(crate) fn run() {
     let _ = azos_sched::task_create_affinity("ktest-late", late_run, 0, azos_limits::KTEST_LATE_PRIORITY as u32, 0);
 }
 
-/// Run every test of `phase`; TAP numbers start after `first`. Returns how
-/// many failed. In the late phase every TAP line starts on a fresh line: a
-/// ring-3 program (the shell's prompt) may have left a partial line on the
-/// console, and a TAP line must start at column 0.
+/// Late-phase TAP lines start with a newline so a leftover ring-3 prompt cannot share the line.
 fn run_phase(phase: usize, first: usize) -> usize {
     let nl = if phase == azos_ktest::LATE { "\n" } else { "" };
     let tests = azos_ktest::all();
@@ -177,14 +112,12 @@ fn run_phase(phase: usize, first: usize) -> usize {
         let before = azos_sync::lockdep::violations();
         let leak_mark = azos_mm::kheap_leaks::mark();
         let mut verdict = (t.run)();
-        // The heap guard checks what the test freed while the test is still
-        // the one running: a write after free is then its own `not ok`.
+        // Drain while this test is still current, so a write-after-free is its own `not ok`.
         azos_mm::kheap::guard_drain();
         if azos_mm::kheap_guard::LEAKS && phase == azos_ktest::EARLY {
             leak_note(t.name, leak_mark);
         }
         azos_ktest::set_current(None);
-        // Any lockdep violation during the test fails it (Kconfig LOCKDEP).
         let found = azos_sync::lockdep::violations().wrapping_sub(before) as usize;
         if found != 0 {
             LOCKDEP_IN_TESTS.fetch_add(found, Ordering::Relaxed);
@@ -208,11 +141,7 @@ fn run_phase(phase: usize, first: usize) -> usize {
     failed
 }
 
-/// What the early test `name` left allocated (Kconfig `KHEAP_LEAKS`): a note,
-/// not a failure, since a cache or a registry may keep a block on purpose. The
-/// early phase runs on the boot hart before any task, so what is live since
-/// the mark is the test's. The chains are return addresses into the kernel's
-/// text, `tools/dev/symbolize_bt.py` turns them into names.
+/// A note, not a failure: caches may keep blocks. Before any task, live blocks since the mark are the test's.
 fn leak_note(name: &str, mark: u64) {
     let mut out = [azos_mm::kheap_leaks::Leak::default(); 8];
     let (n, bytes) = azos_mm::kheap_leaks::since(mark, None, &mut out);
@@ -226,8 +155,7 @@ fn leak_note(name: &str, mark: u64) {
 }
 
 fn summary(n: usize, failed: usize) -> ! {
-    // Kconfig CHAOS: what the injection points did over the whole boot (a
-    // command-line soak row reads that its points fired).
+    // Soak rows read these to check the injection points fired.
     #[cfg(feature = "chaos")]
     for p in azos_chaos::POINTS {
         let (rate, checked, fired) = azos_chaos::stats(p);
@@ -247,12 +175,7 @@ fn summary(n: usize, failed: usize) -> ! {
     power_off(failed != 0 || outside != 0)
 }
 
-/// The late runner: a kernel task (Kconfig `KTEST_LATE_PRIORITY`, pinned to
-/// CPU 0) created by [`run`] before the scheduler starts. Every hart is
-/// online when it runs, and so is every boot task (the same system the
-/// smokes these tests replace booted next to).
-/// Kconfig LOCKDEP: print what is still queued and the counters; the number
-/// of violations no test was running for.
+/// Violations no test was running for, after printing what is still queued.
 fn lockdep_summary() -> usize {
     if !azos_sync::lockdep::ON {
         return 0;
@@ -264,7 +187,7 @@ fn lockdep_summary() -> usize {
         st.switches, st.sleep_checks, st.user_returns, st.scope_checks, st.irqsave_checks, st.contended, st.rt_cross_cpu, st.classes,
         st.classes_full, azos_sync::lockdep::MAX_HOLD_US,
         if azos_sync::lockdep::HOLD_ENFORCE { "" } else { " (not enforced)" });
-    crate::lockdep_log::holds("# ");
+    azos_sched::lockdep_log::holds("# ");
     (st.violations as usize).saturating_sub(LOCKDEP_IN_TESTS.load(Ordering::Relaxed))
 }
 
@@ -277,34 +200,37 @@ fn late_run(_: usize) {
     summary(early + late, EARLY_FAILED.load(Ordering::Relaxed) + failed)
 }
 
-/// Set by a probe task when it is done ([`probe_done`]); read by [`probe`].
-static PROBE_DONE: AtomicBool = AtomicBool::new(false);
-static PROBE_ENTRY: AtomicUsize = AtomicUsize::new(0);
-
-/// Called by a late test's probe task when its scenario is over (its
-/// verdict statics are final).
-pub(crate) fn probe_done() {
-    PROBE_DONE.store(true, Ordering::Release);
+struct Probe {
+    generation: usize,
+    entry: Option<(fn(usize), usize)>,
+    done: bool,
 }
 
-fn probe_trampoline(arg: usize) {
-    // SAFETY: `probe` stored a `fn(usize)` just before creating this task.
-    let entry: fn(usize) = unsafe { core::mem::transmute(PROBE_ENTRY.load(Ordering::Acquire)) };
+static PROBE: azos_sync::SpinLock<Probe> =
+    azos_sync::SpinLock::new(Probe { generation: 0, entry: None, done: false });
+
+fn probe_trampoline(generation: usize) {
+    let entry = {
+        let mut probe = PROBE.lock();
+        if probe.generation != generation {
+            return;
+        }
+        probe.entry.take()
+    };
+    let Some((entry, arg)) = entry else { return };
     entry(arg);
-    probe_done();
+    let mut probe = PROBE.lock();
+    if probe.generation == generation {
+        probe.done = true;
+    }
 }
 
-/// [`until_for`] the longest a late test waits, Kconfig `KTEST_LATE_TIMEOUT_MS`.
+/// Wait for `ready` using the configured default number of milliseconds of sleep.
 pub(crate) fn until(ready: impl FnMut() -> bool) -> bool {
     until_for(azos_limits::KTEST_LATE_TIMEOUT_MS as u64, ready)
 }
 
-/// Sleep 10 ms at a time until `ready()` holds; false after `bound_ms` of such
-/// sleeps. The bound is a hang detector counted in sleeps, not a deadline on
-/// the clock: the clock runs on while the host keeps the vCPUs off, a sleep
-/// this CPU never finished does not count, and each one lasts at least its
-/// 10 ms. A bound shorter than [`until`]'s is for a wait a canary means never
-/// to end, so that its row is not held up.
+/// Counts 10 ms sleeps, not wall time: a host stall does not burn it, and an unfinished sleep does not count.
 pub(crate) fn until_for(bound_ms: u64, mut ready: impl FnMut() -> bool) -> bool {
     const STEP_MS: u64 = 10;
     for _ in 0..bound_ms / STEP_MS {
@@ -316,8 +242,7 @@ pub(crate) fn until_for(bound_ms: u64, mut ready: impl FnMut() -> bool) -> bool 
     ready()
 }
 
-/// [`until`], with `Err(why)` when it gives up: a late test's wait on the tasks
-/// it started.
+/// [`until`], or `Err(why)` when the wait gives up.
 pub(crate) fn wait(why: &'static str, ready: impl FnMut() -> bool) -> Result<(), &'static str> {
     if until(ready) {
         Ok(())
@@ -326,18 +251,66 @@ pub(crate) fn wait(why: &'static str, ready: impl FnMut() -> bool) -> Result<(),
     }
 }
 
-/// Create `entry(arg)` as a kernel task (`prio`, pinned to `cpu`) and wait
-/// ([`wait`]) until it returns or calls [`probe_done`]. The scenario's
-/// verdict is then the caller's to read from the probe's statics.
+/// Start `entry(arg)` pinned to `cpu` and wait until it returns. The verdict stays in the probe's statics.
 pub(crate) fn probe(name: &str, entry: fn(usize), arg: usize, prio: u32, cpu: i8) -> Result<(), &'static str> {
-    PROBE_DONE.store(false, Ordering::Release);
-    PROBE_ENTRY.store(entry as usize, Ordering::Release);
-    azos_sched::task_create_affinity(name, probe_trampoline, arg, prio, cpu);
-    wait("the probe task did not finish within KTEST_LATE_TIMEOUT_MS", || PROBE_DONE.load(Ordering::Acquire))
+    if probe_for(name, entry, arg, prio, cpu, azos_limits::KTEST_LATE_TIMEOUT_MS as u64) {
+        Ok(())
+    } else {
+        Err("the probe task did not finish within KTEST_LATE_TIMEOUT_MS")
+    }
 }
 
-/// The panic handler's hook: a panic during a test is that test's failure.
-/// Returns when no test is running.
+fn probe_for(name: &str, entry: fn(usize), arg: usize, prio: u32, cpu: i8, bound_ms: u64) -> bool {
+    let generation = {
+        let mut probe = PROBE.lock();
+        probe.generation += 1;
+        probe.entry = Some((entry, arg));
+        probe.done = false;
+        probe.generation
+    };
+    azos_sched::task_create_affinity(name, probe_trampoline, generation, prio, cpu);
+    if until_for(bound_ms, || PROBE.lock().done) {
+        return true;
+    }
+    let mut probe = PROBE.lock();
+    probe.entry = None;
+    probe.generation += 1;
+    false
+}
+
+azos_ktest::ktest_late! {
+    fn a_timed_out_probe_cannot_complete_the_next_probe() {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+        static FINISHED: AtomicBool = AtomicBool::new(false);
+
+        fn first(_: usize) {
+            STARTED.store(true, Ordering::Release);
+            until(|| RELEASE.load(Ordering::Acquire));
+        }
+
+        fn second(_: usize) {
+            RELEASE.store(true, Ordering::Release);
+            azos_syscall::sleep::sleep_ms(100);
+            FINISHED.store(true, Ordering::Release);
+        }
+
+        let priority = azos_sched::DEFAULT_PRIORITY;
+        if probe_for("probe-first", first, 0, priority, 0, 100) || !STARTED.load(Ordering::Acquire) {
+            RELEASE.store(true, Ordering::Release);
+            return Err("the first probe did not time out while running");
+        }
+        if !probe_for("probe-second", second, 0, priority, 0, 1000) {
+            return Err("the second probe did not finish");
+        }
+        if !FINISHED.load(Ordering::Acquire) {
+            return Err("the first probe completed the second probe's wait");
+        }
+        Ok(())
+    }
+}
+
+/// A panic during a test fails that test. Returns when none is running.
 pub(crate) fn on_panic(info: &core::panic::PanicInfo) {
     let Some((i, t)) = azos_ktest::current() else { return };
     azos_ktest::set_current(None);
@@ -349,8 +322,7 @@ pub(crate) fn on_panic(info: &core::panic::PanicInfo) {
     power_off(true)
 }
 
-/// The kernel image's layout and the RAM range, as the ISA boot hook
-/// enforced and verified them (`[MM] W^X ok` / `[MM] NX outside the image`).
+/// Layout and RAM range the ISA boot hook already enforced.
 pub(crate) struct Image {
     pub text: (usize, usize),
     pub ro: (usize, usize),
@@ -372,8 +344,7 @@ fn image() -> Result<[usize; 8], &'static str> {
     if v[1] == 0 { Err("the boot hook did not record the image layout") } else { Ok(v) }
 }
 
-/// The device tree blob's physical `[start, end)`, as `early_main` reserved
-/// it; `(0, 0)` when the firmware handed none.
+/// Physical `[start, end)` `early_main` reserved, or `(0, 0)` if firmware handed none.
 static FDT: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
 pub(crate) fn note_fdt(range: Option<(usize, usize)>) {
@@ -382,12 +353,8 @@ pub(crate) fn note_fdt(range: Option<(usize, usize)>) {
     FDT[1].store(end, Ordering::Relaxed);
 }
 
-// The device tree blob is out of the page allocator: every page of it is
-// reserved, or outside the managed range where nothing can hand it out.
-// `kernel_main` parses it again long after `pmm::init` (the SoC frameworks,
-// hwbus, entropy, energy, thermal, the CPU topology), so a free page of it
-// is one the allocator may give away under those readers. Runtime canary
-// `fdt-reserve-skip` (the boot reserves nothing).
+// The blob stays reserved or outside the managed range: `kernel_main` parses it again after `pmm::init`.
+// Canary `fdt-reserve-skip`: the boot reserves nothing.
 azos_ktest::ktest! {
     // arch-only: x86_64 boots with PVH start_info and an E820 map, which its
     // own `reserve_firmware_table` keeps out of the allocator.
@@ -411,17 +378,14 @@ azos_ktest::ktest! {
     }
 }
 
-// Every kernel-image page carries the permissions planned for its section:
-// .text RX, .rodata RO, data/bss RW, none W+X, all 4 KiB leaves, the only
-// unmapped ones the task-stack guards. The page table is read back, not the enforcement call's own claim. Canary
-// `canary=wx-skip` (the boot skips `enforce_wx`).
+// Read back from the page table, not from the enforcer's own claim.
+// Canary `canary=wx-skip`: the boot skips `enforce_wx`.
 azos_ktest::ktest! {
     // REQ-013
     fn mm_wx_image() {
         let v = image()?;
         let rep = azos_mm::vmm::verify_wx(v[0], v[1], v[2], v[3], v[4], v[5]);
-        // Task stacks and their guards live in their own window, not in the
-        // image: no image page may read back unmapped.
+        // Stacks and guards are outside the image, so an unmapped image page is a bug.
         if !rep.is_clean() {
             kprintln!("# mm_wx_image: {} checked, {} W+X, {} wrong-flags, {} unmapped, {} unsplit-mega, first bad {:#x}",
                 rep.checked, rep.write_exec, rep.wrong_flags, rep.unmapped, rep.unsplit_megapage, rep.first_bad);
@@ -442,11 +406,8 @@ azos_ktest::ktest! {
     }
 }
 
-// The set-once hooks and the x86_64 IDT (`.data.ro_after_init`) are sealed
-// before the ktests run: the flag is set, a hook refuses a late installer, and
-// every mapping of the section reads back read-only (the page table is read,
-// not the seal's own claim). Canary `canary=ro-seal-skip` (the boot never
-// seals): the first check fails.
+// The page table is read back, not the seal's own claim.
+// Canary `canary=ro-seal-skip`: the boot never seals, so the first check fails.
 azos_ktest::ktest! {
     fn mm_ro_after_init_sealed() {
         use azos_common::hook::{is_sealed, Hook, SetError};
@@ -469,9 +430,8 @@ azos_ktest::ktest! {
     }
 }
 
-// The flight recorder's RT-caller probe is installed by the scheduler's
-// bring-up on every build: without it an RT caller of `logger_flush` does the
-// block I/O itself. Canary `canary=rt-probe-skip` (the boot skips the install).
+// Without the probe an RT caller of `logger_flush` does the block I/O itself.
+// Canary `canary=rt-probe-skip`: the boot skips the install.
 azos_ktest::ktest! {
     fn logger_rt_probe_installed() {
         if azos_actuation::logger::logger_rt_probe_installed() {
@@ -482,13 +442,9 @@ azos_ktest::ktest! {
     }
 }
 
-// PT_PROTECTION with the ISA's key (X86_PKS, A64_POE): on a CPU with the key the
-// boot has tagged every page of the pool, this CPU denies writes to it, and a
-// write window lifts the denial and restores it. A CPU without the key holds
-// nothing to protect, and the boot said so (the gate row requires the lock on a
-// CPU model that has the key). Runtime canary `canary=pt-lock-skip` (the boot
-// never locks): the first check fails. A store outside the window is not
-// driven here: only the register state is read back.
+// PKS or POE: pool pages are tagged, writes denied, a window lifts and restores that. No key: nothing to lock.
+// This test reads the page tags and the CPU's write permissions. A separate test attempts the store.
+// Canary `canary=pt-lock-skip`: the boot never locks, so the first check fails.
 azos_ktest::ktest! {
     #[cfg(feature = "pt-protection")]
     fn mm_pt_pool_is_write_protected() {
@@ -519,13 +475,10 @@ azos_ktest::ktest! {
     }
 }
 
-// A store at `p` that is expected to fault: the fault resumes after the store
-// (`trap::fault::expected`) and its cause is returned; `None` when the store
-// went through. The resume label is stored from inside the asm, so it is armed
-// before the store can fault.
+// Cause of a faulting store, or `None` if it landed. The resume label is stored in the asm before the store.
 #[cfg(any(feature = "pt-protection", target_arch = "aarch64"))]
 fn store_expecting_fault(p: *mut u64, v: u64) -> Option<u32> {
-    use crate::trap::fault::expected;
+    use azos_syscall::trap::fault::expected;
     let slot = expected::resume_slot();
     expected::arm(0);
     // SAFETY: the asm stores the address of its own label, then `v` at `p`; a
@@ -546,10 +499,8 @@ fn store_expecting_fault(p: *mut u64, v: u64) -> Option<u32> {
     expected::disarm()
 }
 
-// A64_BTI_ENFORCE: where the CPU has FEAT_BTI, the kernel text is mapped as
-// guarded pages (read back from the page table, not from the boot's count).
-// Runtime canary `canary=bti-guard-skip` (the text stays unguarded): the first
-// check fails.
+// Guarded pages are read back from the page table, not from the boot's count.
+// Canary `canary=bti-guard-skip`: the text stays unguarded, so the first check fails.
 azos_ktest::ktest! {
     // arch-only: FEAT_BTI guarded kernel text exists on aarch64 alone.
     #[cfg(target_arch = "aarch64")]
@@ -567,16 +518,13 @@ azos_ktest::ktest! {
     }
 }
 
-// A64_BTI_ENFORCE, the enforcement itself: an indirect branch to an instruction
-// that is not a landing pad, inside guarded kernel text, raises a Branch Target
-// Exception (EC 0x0D); the expected-fault fixup resumes after it. Without the GP
-// bit the `nop` just runs: no exception, and the test fails (canary
-// `canary=bti-guard-skip`).
+// An indirect branch to a non-pad raises EC 0x0D; the fixup resumes after it.
+// Canary `canary=bti-guard-skip`: without the GP bit the `nop` runs and the test fails.
 azos_ktest::ktest! {
     // arch-only: a Branch Target Exception exists on aarch64 alone.
     #[cfg(target_arch = "aarch64")]
     fn cfi_branch_to_a_non_pad_raises_a_branch_target_exception() {
-        use crate::trap::fault::expected;
+        use azos_syscall::trap::fault::expected;
         if !azos_limits::A64_BTI_ENFORCE || !azos_arch_api::isa::aarch64::BTI.gate(azos_arch::cpu::features::detect().bti) {
             return Ok(());
         }
@@ -596,12 +544,10 @@ azos_ktest::ktest! {
     }
 }
 
-// A load at `p` that may fault, as `store_expecting_fault`: the value read, or
-// the fault's cause.
 // arch-only: a load that may fault, read back through the aarch64 exception table the S1PIE and GCS ktests use
 #[cfg(target_arch = "aarch64")]
 fn load_expecting_fault(p: *const u64) -> Result<u64, u32> {
-    use crate::trap::fault::expected;
+    use azos_syscall::trap::fault::expected;
     let slot = expected::resume_slot();
     expected::arm(0);
     let mut v: u64 = 0;
@@ -617,8 +563,7 @@ fn load_expecting_fault(p: *const u64) -> Result<u64, u32> {
     }
 }
 
-// A kernel VA nothing maps, above the RAM map past `text_poke`'s alias slots,
-// for a ktest's own page.
+// An unmapped kernel VA above RAM, past `text_poke`'s alias slots.
 // arch-only: the aarch64 ktests' scratch VA (the S1PIE and GCS page tests)
 #[cfg(target_arch = "aarch64")]
 fn ktest_scratch_va() -> Option<usize> {
@@ -629,8 +574,7 @@ fn ktest_scratch_va() -> Option<usize> {
         .find(|&va| azos_mm::vmm::translate(kpt, va).is_none() && !azos_mm::vmm::va_is_kernel_mapped(va))
 }
 
-// `body(va, frame)` on a zeroed frame mapped at a scratch kernel VA by `map`;
-// the page is unmapped and freed afterwards whatever `body` said.
+// Unmapped and freed afterwards, whatever `body` returns.
 // arch-only: maps the aarch64 ktests' scratch page (the S1PIE and GCS page tests)
 #[cfg(target_arch = "aarch64")]
 fn with_scratch_page(
@@ -646,16 +590,12 @@ fn with_scratch_page(
     let r = if map(va, pa) { body(va, pa) } else { Err("the scratch page could not be mapped") };
     azos_mm::vmm::unmap_kernel(azos_mm::vmm::kernel_pagetable(), va);
     azos_arch::ARCH.flush_tlb_page(va);
-    let _ = azos_mm::pmm::free_page(frame);
+    azos_mm::pmm::free_page(frame);
     r
 }
 
-// PAN: with PSTATE.PAN set, an EL1 read of a page EL0 may read faults (EC 0x25),
-// under the direct permissions and under A64_S1PIE's indirect ones (the
-// premise `mmu::pie` states, checked here on the S1PIE row). Where the CPU has
-// no PAN, or PSTATE.PAN reads 0 here, there is nothing to check. Runtime
-// canary `canary=pan-read-kernel-page` (the page is a kernel one): the read
-// goes through and the test fails.
+// With PSTATE.PAN, an EL1 read of a user page faults with EC 0x25, direct or S1PIE.
+// Canary `canary=pan-read-kernel-page`: the page is a kernel one, so the read lands and the test fails.
 azos_ktest::ktest! {
     // arch-only: PAN under S1PIE is an aarch64 permission; riscv64 SUM and x86_64 SMAP have their own rows
     #[cfg(target_arch = "aarch64")]
@@ -681,16 +621,10 @@ azos_ktest::ktest! {
     }
 }
 
-// Kconfig A64_S1PIE: a kernel GCS page (`vmm::map_gcs`) carries the GCS index,
-// PIR_EL1 holds the GCS permission there, a plain load reads it, and a plain
-// store faults (EC 0x25) and lands nothing. Run on QEMU `-cpu max` (FEAT_S1PIE)
-// in the arm phase; a core without it skips, so the gate row requires the boot
-// line too. The GCS nibble means something only with FEAT_GCS (reserved
-// otherwise), so a core with S1PIE and no GCS fails here rather than skip: the
-// row needs a QEMU whose `-cpu max` has both. Runtime canaries:
-// `canary=s1pie-skip` (PIE stays off: the first check fails) and
-// `canary=s1pie-gcs-rw` (the GCS index grants a plain store: the PIR check and
-// the store check fail).
+// GCS index is reserved without FEAT_GCS, so S1PIE without GCS fails instead of skipping.
+// A plain store must fault EC 0x25 and land nothing. Needs QEMU `-cpu max` with both features.
+// Canary `canary=s1pie-skip`: PIE stays off, so the first check fails.
+// With `canary=s1pie-gcs-rw`, the PIR check detects the writable permission before the store runs.
 azos_ktest::ktest! {
     // arch-only: GCS is an aarch64 shadow-stack page kind; Zicfiss and CET shadow stacks have their own rows
     #[cfg(target_arch = "aarch64")]
@@ -732,8 +666,7 @@ azos_ktest::ktest! {
     }
 }
 
-// A64_BTI_ENFORCE: SCTLR_EL1.BT1 (paciasp strict) on every CPU: a task pinned to
-// each reads its own. Not the enforcement (that is the GP bit, above).
+// SCTLR_EL1.BT1 (paciasp strict) on every CPU, read by a pinned task. Not the GP-bit enforcement above.
 // arch-only: SCTLR_EL1.BT1 exists on aarch64 alone.
 #[cfg(target_arch = "aarch64")]
 static BTI_CPUS: AtomicUsize = AtomicUsize::new(0);
@@ -769,18 +702,13 @@ azos_ktest::ktest_late! {
     }
 }
 
-// PT_PROTECTION: a store to a pool page outside a window is refused, whichever
-// window the build has (the key, the overlay or the read-only mapping): the
-// fault is taken (expected-fault fixup) and the word stays zero. The page is
-// written through the funnel first, so a window has been opened and closed on
-// it. Runtime canaries `canary=pt-lock-skip` (the key path never locks) and
-// `canary=pt-soft-leak` (a closed soft window leaves its page writable): the
-// store goes through and the test fails.
+// The page is written through the funnel first, so a window has been opened and closed.
+// With `canary=pt-lock-skip`, the keyed path fails the protection check before the store runs.
+// Canary `canary=pt-soft-leak`: a closed soft window stays writable, so the store lands.
 azos_ktest::ktest! {
     #[cfg(feature = "pt-protection")]
     fn mm_pt_pool_refuses_a_store_outside_a_window() {
         use azos_arch::ArchPlatform;
-        // Is this build on this CPU meant to protect the pool at all?
         if !azos_arch::ARCH.pt_key_present() && !cfg!(feature = "pt-protection-soft") {
             return Ok(());
         }
@@ -810,12 +738,8 @@ azos_ktest::ktest! {
     }
 }
 
-// PT_PROTECTION_SOFT: with the software window the pool's pages are read-only in
-// the direct map; a word written through the funnel (a spare pool page, taken
-// and given back) lands, and the page is read-only again afterwards. Runtime
-// canary `canary=pt-soft-leak` (a closed window leaves its page writable): the
-// readback fails. On a CPU with the key the key path is the one under test
-// (`mm_pt_pool_is_write_protected`) and this passes for it too.
+// On a CPU with the key, `mm_pt_pool_is_write_protected` is the real check and this passes too.
+// Canary `canary=pt-soft-leak`: a closed window leaves its page writable, so the readback fails.
 azos_ktest::ktest! {
     #[cfg(feature = "pt-protection")]
     fn mm_pt_pool_stays_read_only_between_writes() {
@@ -841,11 +765,8 @@ azos_ktest::ktest! {
     }
 }
 
-// PT_PROTECTION on every CPU: the secondaries lock themselves as they come up,
-// after the early phase has run. A task pinned to each CPU reads its own lock
-// state back. Without the key there is nothing to read. Runtime canary
-// `canary=pt-lock-skip` fails the early test above; a secondary that does not
-// lock halts and never reports.
+// Secondaries lock as they come up, after the early phase, so each CPU is read by a pinned task.
+// Canary `canary=pt-lock-skip` fails the early test; a secondary that never locks halts and does not report.
 #[cfg(feature = "pt-protection")]
 static PT_LOCKED_CPUS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "pt-protection")]
@@ -879,13 +800,8 @@ azos_ktest::ktest_late! {
     }
 }
 
-// Virtual KASLR: a pointer the linker stored in data (one `R_*_RELATIVE` entry,
-// zero until the boot's walk) and the same function's address as the code
-// computes it (PC-relative, right wherever the image runs) must be one number.
-// A walk that applied the wrong delta, skipped an entry or ran after the
-// pointer was used makes them differ. With the policy `n` it is trivially true.
-// The slid image's own address is also in the ISA's window, and a boot that
-// reports sliding agrees with `is_image_va`.
+// A linker `R_*_RELATIVE` slot is zero until the boot walk; PC-relative is right wherever the image runs.
+// Policy `n` makes them equal trivially. A boot that reports sliding must agree with `is_image_va`.
 azos_ktest::ktest! {
     fn kaslr_stored_pointers_follow_the_image() {
         #[inline(never)]
@@ -912,12 +828,7 @@ azos_ktest::ktest! {
     }
 }
 
-// Virtual KASLR (Kconfig `KASLR`, every ISA): a separate image is one set of frames
-// at two addresses. A read-only static read through its image address and through
-// the linear-map alias of its frame (`phys_to_virt(virt_to_phys(..))`) is the same
-// word, and the image address is in the image window. The probe is read-only data
-// because the alias of the writable sections is unmapped (ktest
-// `mm_image_data_alias_unmapped`, boot/early.rs). Elsewhere the two addresses are equal.
+// A separate image is one set of frames at two addresses. The probe is read-only: the writable alias is unmapped.
 azos_ktest::ktest! {
     fn mm_kaslr_image_alias() {
         const WORD: usize = 0x4B41_534C_5231;
@@ -946,9 +857,7 @@ azos_ktest::ktest! {
     }
 }
 
-// Nothing executable is mapped outside the kernel image in the kernel's own
-// table (heap, frames, task stacks). Canary `canary=nx-skip` (the boot strips
-// nothing).
+// Canary `canary=nx-skip`: the boot strips nothing.
 azos_ktest::ktest! {
     fn mm_nx_outside_image() {
         let v = image()?;
@@ -962,12 +871,7 @@ azos_ktest::ktest! {
     }
 }
 
-// The heap's size-class cache in the kernel's own environment: every class
-// through its magazines, the depot and a new slab, tags at both ends, half
-// freed and reclaimed, reallocated, re-read, a final reclaim leaving no
-// magazine holding an object (`azos_mm::kheap::slab_selftest`). Canary
-// `slab-freelist-canary` (a slab hands out a freed object without unlinking
-// it): the poison check panics, or the self-test returns an error.
+// Canary `slab-freelist-canary`: a freed object is handed out still linked. Poison panics, or the self-test errors.
 azos_ktest::ktest! {
     fn kheap_slab_selftest() {
         if !azos_limits::KHEAP_SLAB_DEBUG {
@@ -981,10 +885,7 @@ azos_ktest::ktest! {
     }
 }
 
-// The heap guard (Kconfig `KHEAP_GUARD_*`, `crates/core/mm/src/kheap_guard.rs`)
-// reports a bug committed on purpose: one byte past a block and one before it,
-// a clean block that must report nothing. With the guard off (the canary row's
-// configuration) the test is red.
+// With the guard off (the canary row) the test is red.
 azos_ktest::ktest! {
     fn kheap_guard_reports_a_buffer_overflow() {
         use alloc::boxed::Box;
@@ -1052,13 +953,8 @@ azos_ktest::ktest! {
     }
 }
 
-// Every CPU freeing at once: the quarantine checks for room and pushes in one
-// critical section, so it never holds more blocks than its slots. Two CPUs
-// that had both found the ring one short of full pushed into the same slot
-// and left it longer than its ring, after which the count test never fired
-// again and the oldest blocks were released twice. A push that finds the ring
-// full is counted (`overfull_pushes`) and gives up its oldest block. Canary
-// `kheap-guard-hold-canary`: the room check and the push are separate again.
+// Room check and push share one critical section, so the ring never grows past its slots.
+// Canary `kheap-guard-hold-canary`: the room check and the push are separate again.
 static HAMMER_DONE: AtomicUsize = AtomicUsize::new(0);
 static HAMMER_OVER: AtomicUsize = AtomicUsize::new(0);
 const HAMMER_ROUNDS: usize = 3 * azos_mm::kheap_guard::MAX_BLOCKS;
@@ -1080,7 +976,7 @@ azos_ktest::ktest_late! {
         }
         let cpus = azos_percpu::nr_cpu_ids();
         if cpus < 2 {
-            return Err("needs 2 CPUs freeing at once");
+            return azos_ktest::skip!("needs 2 CPUs freeing at once");
         }
         HAMMER_DONE.store(0, Ordering::Release);
         HAMMER_OVER.store(0, Ordering::Relaxed);
@@ -1097,12 +993,8 @@ azos_ktest::ktest_late! {
     }
 }
 
-// The kernel address sanitizer (Kconfig `KASAN`, `crates/core/mm/src/kasan.rs`)
-// reports what the heap guard cannot: a READ past a block and a READ through a
-// freed pointer, each at the access, with the address and the size. Skipped in
-// a kernel built without it; `canary=kasan-expected` (the canary row) turns
-// that skip into a failure, after running the same bad reads, which the heap
-// guard does not see.
+// KASAN reports a read the heap guard cannot see. Skipped when KASAN is off.
+// Canary `canary=kasan-expected`: that skip becomes a failure after the same bad reads.
 azos_ktest::ktest! {
     fn kasan_reports_a_read_past_the_end_of_a_block() {
         use alloc::boxed::Box;
@@ -1179,8 +1071,7 @@ azos_ktest::ktest! {
     }
 }
 
-// The leak tracker (Kconfig `KHEAP_LEAKS`) names a block nobody freed and not
-// one that was. With it off (the canary row's configuration) the test is red.
+// With the tracker off (the canary row) the test is red.
 azos_ktest::ktest! {
     fn kheap_leaks_reports_a_block_nobody_freed() {
         use alloc::boxed::Box;
@@ -1211,11 +1102,7 @@ azos_ktest::ktest! {
     }
 }
 
-// The core file of a killed ring-3 task (Kconfig `CRASHDUMP_CORE_*`,
-// `crates/core/recovery/src/coredump.rs`): built by the kernel's own writer from
-// a run of kernel memory standing in for the task's, it is an ELF core of this
-// machine whose stack segment starts at the stack pointer's page and holds the
-// bytes of the run. With the core off (the canary row) the test is red.
+// Kernel memory stands in for the task's. With the core off (the canary row) the test is red.
 azos_ktest::ktest! {
     fn crash_core_file_is_an_elf_core() {
         #[cfg(feature = "crashdump")]
@@ -1270,8 +1157,6 @@ azos_ktest::ktest! {
     }
 }
 
-// A core the budget cannot hold is refused with a decision record, not
-// dropped without a word: one the budget cuts is recorded with what it left out.
 azos_ktest::ktest! {
     fn crash_core_refusal_is_a_decision_record() {
         #[cfg(feature = "crashdump")]
@@ -1317,14 +1202,8 @@ azos_ktest::ktest! {
     }
 }
 
-// Type zones of physical frames (Kconfig `PMM_TYPE_ZONES`, `crates/core/mm/src/zone.rs`):
-// a page-table frame, once freed, is held by its zone: tagged, and none of a
-// run of general allocations is handed it. The tag is read back from the
-// frame descriptor, which does not depend on which hart the free landed on;
-// the run of general pages is the behaviour. Canary `zone-share-canary`
-// (`pmm::free` drops the tag and gives the frame to the cache and the buddy
-// lists): the descriptor check fails, and the frame is usually the first
-// general page handed out.
+// The zone tag is on the frame descriptor, so it does not depend on which hart freed it.
+// With `zone-share-canary`, freeing clears the zone tag and returns the frame to the general allocator.
 azos_ktest::ktest! {
     fn mm_zone_no_cross_type_reuse() {
         use azos_mm::{pmm, zone::Zone};
@@ -1333,13 +1212,12 @@ azos_ktest::ktest! {
         }
         let pt = pmm::alloc_page_zone(Zone::PageTable).map_err(|_| "a zoned allocation was refused")?;
         let phys = pt.as_usize();
-        pmm::free_page(pt).map_err(|_| "a zoned frame was refused by free")?;
+        pmm::try_free_page(pt).map_err(|_| "a zoned frame was refused by free")?;
         let mut verdict = Ok(());
         if pmm::frame_zone(phys) != Some(Zone::PageTable) {
             verdict = Err("a freed page-table frame lost its zone");
         }
-        // More than a hart's cache and a refill hold, so the frame would be
-        // among them were it on the general lists.
+        // More than a hart's cache plus a refill, so a general-list frame would show up.
         const RUN: usize = 192;
         let mut got = [0usize; RUN];
         let mut n = 0;
@@ -1352,7 +1230,7 @@ azos_ktest::ktest! {
             n += 1;
         }
         for &p in &got[..n] {
-            let _ = pmm::free_page(azos_mm::addr::PhysAddr::new(p));
+            pmm::free_page(azos_mm::addr::PhysAddr::new(p));
         }
         if verdict.is_ok() && pmm::zone_pages(Zone::PageTable).0 == 0 {
             verdict = Err("the zone holds no free frame after a free");
@@ -1361,9 +1239,51 @@ azos_ktest::ktest! {
     }
 }
 
-// Every task stack's bottom page is unmapped in the kernel's table, read
-// back through a fresh walk (`[MM] Stack guard readback`), so an overflow
-// faults instead of running into the next stack.
+// Canary `pmm-claim-reserved-canary`: free takes a reserved frame.
+// Canary `pmm-bad-free-uncounted-canary`: the count stays.
+azos_ktest::ktest! {
+    fn mm_free_refuses_reserved_and_counts_bad_frees() {
+        use azos_common::error::KernelError;
+        use azos_mm::{addr::PhysAddr, frame::F_RESERVED, pmm};
+        let r = pmm::next_free_addr();
+        if !pmm::range_is_free(r, azos_arch::PAGE_SIZE) {
+            return Err("no free frame to reserve");
+        }
+        pmm::reserve_range(r, azos_arch::PAGE_SIZE);
+        let free0 = pmm::free_pages();
+        let reserved = || pmm::frame_state(r).is_some_and(|f| f & F_RESERVED != 0);
+        if !reserved() || pmm::is_freeable(r) {
+            return Err("reserve_range did not leave the frame reserved");
+        }
+        if pmm::try_free_page(PhysAddr::new(r)) != Err(KernelError::InvalidArg) {
+            return Err("free took a reserved frame");
+        }
+        let mut verdict = if reserved() && pmm::free_pages() == free0 {
+            Ok(())
+        } else {
+            Err("a refused free changed the reserved frame or the free count")
+        };
+        if verdict.is_ok() && !azos_limits::PMM_BAD_FREE_HALT {
+            let (n, _) = pmm::bad_frees();
+            pmm::free_page(PhysAddr::new(r));
+            if pmm::bad_frees() != (n + 1, r) {
+                verdict = Err("a refused free was not counted with its address");
+            } else if !reserved() || pmm::free_pages() != free0 {
+                verdict = Err("a counted refused free changed the reserved frame or the free count");
+            }
+        }
+        let bad = pmm::bad_frees().0;
+        pmm::release_reserved(PhysAddr::new(r), 1);
+        if verdict.is_ok() && pmm::bad_frees().0 != bad {
+            verdict = Err("release_reserved of a reserved frame was counted as a bad free");
+        } else if verdict.is_ok() && (reserved() || pmm::free_pages() != free0 + 1) {
+            verdict = Err("release_reserved did not give the frame back");
+        }
+        verdict
+    }
+}
+
+// Read back through a fresh walk, so an overflow faults instead of entering the next stack.
 azos_ktest::ktest! {
     fn sched_stack_guards_unmapped() {
         let (unmapped, total) = azos_sched::scheduler::stack_guard_readback();
@@ -1379,23 +1299,15 @@ azos_ktest::ktest! {
     }
 }
 
-// riscv64: the boot's Zicboz choice and its zero-fill content. QEMU's
-// `virt` CPU declares Zicboz and the probe confirms it, so the fast path
-// must be on (`[MM] Zicboz cbo.zero fast path: enabled`) with a validated
-// block size; then a page poisoned with 0xAA, freed and reallocated (the
-// per-hart cache hands back the newest frame, the same one) must read back all zero:
-// the zero-fill `alloc_page` runs is `cbo.zero` here, not the host tests'
-// scalar stand-in. Canary `canary=zicboz-skip` (the boot ignores the DTB's
-// Zicboz): the scalar fallback is chosen and this test is `not ok`. With
-// Kconfig RV_ZICBOZ = n it asserts the opposite: the fast path stays off.
+// QEMU virt has Zicboz, so the fast path is on. The per-hart cache returns that frame, zeroed by `cbo.zero`.
+// Canary `canary=zicboz-skip`: the boot ignores the DTB, the scalar path is chosen, and this is `not ok`.
+// RV_ZICBOZ = n: the fast path stays off although the CPU has Zicboz (`[ISA]` reads `zicboz=n`).
 azos_ktest::ktest! {
     // arch-only: Zicboz is a RISC-V extension; aarch64's counterpart,
     // DC ZVA, is not wired (its pages are zeroed with plain stores).
     #[cfg(target_arch = "riscv64")]
     fn mm_zicboz_zero_fill() {
         use azos_arch::mmu::PAGE_SIZE;
-        // Kconfig RV_ZICBOZ = n: the fast path must stay off although this
-        // CPU declares Zicboz (the `[ISA]` line reads `zicboz=n`).
         if !azos_arch_api::isa::riscv64::ZICBOZ.allowed() {
             return if azos_arch::cache::zicboz_available() {
                 Err("RV_ZICBOZ is n but the Zicboz fast path was selected")
@@ -1413,14 +1325,14 @@ azos_ktest::ktest! {
         let addr = p.as_usize();
         // SAFETY: a frame this test owns until it frees it.
         unsafe { core::ptr::write_bytes(addr as *mut u8, 0xAA, PAGE_SIZE) };
-        azos_mm::pmm::free_page(p).map_err(|_| "free_page failed")?;
+        azos_mm::pmm::try_free_page(p).map_err(|_| "free_page failed")?;
         let again = azos_mm::pmm::alloc_page().map_err(|_| "alloc_page failed")?;
         let same = again.as_usize() == addr;
         // SAFETY: the reallocated frame, owned until freed below.
         let zero = unsafe { core::slice::from_raw_parts(again.as_usize() as *const u8, PAGE_SIZE) }
             .iter()
             .all(|&b| b == 0);
-        let _ = azos_mm::pmm::free_page(again);
+        azos_mm::pmm::free_page(again);
         if !same {
             Err("the freed frame was not handed back (the poison check reads nothing)")
         } else if !zero {
@@ -1431,10 +1343,7 @@ azos_ktest::ktest! {
     }
 }
 
-// ── Lockdep (Kconfig LOCKDEP, N1) ───────────────────────────────────────────
-//
-// Two runtime canaries plant what lockdep exists to catch; the runner turns
-// the violation into `not ok`. Unarmed, each test does the legal half.
+// Each canary plants the violation; the runner turns the report into `not ok`. Unarmed, the test does the legal half.
 
 static LD_A: azos_sync::SpinLock<u32> = azos_sync::SpinLock::new(0);
 static LD_B: azos_sync::SpinLock<u32> = azos_sync::SpinLock::new(0);
@@ -1452,8 +1361,7 @@ azos_ktest::ktest! {
             *a += 1;
             *b += 1;
         }
-        // `canary=lockdep-abba`: the other order, in the same task (an
-        // inversion needs no second CPU to be one).
+        // `canary=lockdep-abba`: the other order, in the same task. An inversion needs no second CPU.
         if canary!("lockdep-abba") {
             let mut b = LD_B.lock();
             let mut a = LD_A.lock();
@@ -1482,10 +1390,8 @@ azos_ktest::ktest! {
         let checked = azos_sync::lockdep::stats().irqsave_checks;
         let outer = LD_IRQ_A.lock_irqsave();
         let inner = LD_IRQ_B.lock_irqsave();
-        // `canary=irqsave-out-of-order`: the outer guard first, which puts
-        // interrupts back on under the inner one; the inner guard's release
-        // is then the one lockdep reports, and its own restore leaves them
-        // off.
+        // `canary=irqsave-out-of-order`: drop the outer guard first, so interrupts come back on under the inner one.
+        // Lockdep reports the inner release; its restore then leaves interrupts off.
         if canary!("irqsave-out-of-order") {
             drop(outer);
             drop(inner);
@@ -1495,15 +1401,13 @@ azos_ktest::ktest! {
         }
         let on = azos_sync::preempt::irqs_enabled();
         if !on {
-            // Masked, the runner would fail every later test for sleeping
-            // with interrupts off: put back before the verdict.
+            // Put interrupts back before the verdict, or later tests sleep with them off.
             azos_arch::ARCH.enable_all();
         }
         if azos_sync::lockdep::stats().irqsave_checks != checked + 2 {
             return Err("the two guard releases did not reach lockdep's irqsave check");
         }
-        // Armed, the interrupt state is the symptom and lockdep's report the
-        // verdict: the runner fails the test with it.
+        // Armed, lockdep's report is the verdict; the runner fails the test for it.
         if !on && !canary!("irqsave-out-of-order") {
             return Err("the guards were released in order and interrupts stayed off");
         }
@@ -1511,16 +1415,12 @@ azos_ktest::ktest! {
     }
 }
 
-// `canary=lockdep-early-abba` (from `early_main`, before the scheduler and
-// before this runner): the ABBA `lockdep_lock_order_consistent` plants, on
-// two other classes, from boot. Lockdep checks order from the first lock;
-// this is the proof, and `lockdep_boot_phase_clean` the verdict.
+// `canary=lockdep-early-abba`: the same ABBA from `early_main`, on two other classes, before the scheduler.
+// Lockdep checks order from the first lock. `lockdep_boot_phase_clean` is the verdict.
 static LD_EARLY_A: azos_sync::SpinLock<u32> = azos_sync::SpinLock::new(0);
 static LD_EARLY_B: azos_sync::SpinLock<u32> = azos_sync::SpinLock::new(0);
 
-/// Called once by `early_main` (boot hart, interrupts off, one CPU): with
-/// the canary armed, A then B, then B then A. Single-threaded, so the
-/// second order cannot deadlock; lockdep reports it before the spin.
+/// From `early_main`, one CPU, interrupts off. The inverted order cannot deadlock; lockdep reports it before the spin.
 pub(crate) fn lockdep_early_abba() {
     if azos_sync::lockdep::ON && canary!("lockdep-early-abba") {
         for first in [true, false] {
@@ -1549,12 +1449,8 @@ azos_ktest::ktest! {
     }
 }
 
-// A fault, or a forced stop at a return to user mode, ends a task with the
-// trap's interrupt mask still on, and the exit hook takes sleeping locks. A
-// kernel task stands in for the trap: it masks interrupts and exits. Under
-// lockdep the hook's sleeping lock with interrupts off is a violation, which
-// fails the test; `task_exit_with_code` opens interrupts first. Canary
-// `exit-irq-masked-canary`: it does not.
+// A kernel task stands in for a trap return that exits still masked. The exit hook takes sleeping locks.
+// `task_exit_with_code` unmasks first. Canary `exit-irq-masked-canary`: it stays masked, and lockdep fails the test.
 static MASKED_EXIT_STARTED: AtomicBool = AtomicBool::new(false);
 
 fn masked_exit(_: usize) {
@@ -1583,9 +1479,8 @@ azos_ktest::ktest_late! {
         if !azos_sync::lockdep::ON {
             return Err("LOCKDEP is not on in this ktest kernel (Kconfig LOCKDEP_KTEST or LOCKDEP_Y)");
         }
-        // A one-sector read through the block layer (an error without a
-        // disk: the check is at the layer's entry). `canary=lockdep-spin-blk`
-        // holds a SpinLock across it, the rt7 shape.
+        // The check is at the block layer's entry, so a missing disk still counts.
+        // `canary=lockdep-spin-blk`: hold a SpinLock across the read.
         let mut sector = [0u8; 512];
         let held = if canary!("lockdep-spin-blk") { Some(LD_IO.lock()) } else { None };
         let _ = azos_drv_block::blkdev::read(0, 1, &mut sector);
@@ -1594,14 +1489,8 @@ azos_ktest::ktest_late! {
     }
 }
 
-// The ring-3 link-key read (the `linkkey` endpoint) runs its reader, a
-// block-layer read of the reserved sector, with no SpinLock held: the hook
-// is copied out of its lock first. The boot's reader returns before the
-// block layer on a kernel without a disk, and no ktest reached the syscall,
-// so lockdep never saw the guard that used to live through the call. This
-// probe reader enters the block layer unconditionally (an error without a
-// disk; the lockdep check is at the layer's entry). A late test: lockdep's
-// sleep and device-wait checks start at a CPU's first context switch.
+// The boot reader returns before the block layer when there is no disk, so lockdep never saw that call.
+// This reader enters the layer anyway. Late: those checks start at the first context switch.
 fn link_key_probe_reader(out: &mut [u8; azos_syscall::link_key::LINK_KEY_BYTES]) -> bool {
     let mut sector = [0u8; 512];
     let _ = azos_drv_block::blkdev::read(0, 1, &mut sector);
@@ -1611,34 +1500,27 @@ fn link_key_probe_reader(out: &mut [u8; azos_syscall::link_key::LINK_KEY_BYTES])
 
 azos_ktest::ktest_late! {
     fn link_key_hook_runs_unlocked() {
-        use azos_syscall::link_key::{read_key_via_hook, replace_link_key_read_hook, LINK_KEY_BYTES};
+        use azos_syscall::link_key::{replace_link_key_read_hook, seed_key, Use};
         if !azos_sync::lockdep::ON {
             return Err("LOCKDEP is not on in this ktest kernel (Kconfig LOCKDEP_KTEST or LOCKDEP_Y)");
         }
         let prev = replace_link_key_read_hook(Some(link_key_probe_reader));
-        let mut key = [0u8; LINK_KEY_BYTES];
-        let got = read_key_via_hook(&mut key);
+        let got = seed_key(Use::Dice);
         replace_link_key_read_hook(prev);
-        if !got || key[0] != 1 {
+        if got.is_none() {
             return Err("the installed link-key reader did not run");
         }
         Ok(())
     }
 }
 
-// ── Lockdep, part b (N1b): scopes, IRQ safety, hold times, rule F7 ──────────
-//
-// Each test does the legal half; its runtime canary plants the violation the
-// check exists for, and the runner turns the report into `not ok`. Interrupt
-// context is simulated with `isr_depth::enter`/`exit` under `IrqOff`: what
-// lockdep reads, without a canary on the tick path.
+// Interrupt context is `isr_depth` under `IrqOff`: what lockdep reads, with no canary on the tick path.
 
 fn ld_on(what: &'static str, on: bool) -> Result<(), &'static str> {
     if azos_sync::lockdep::ON && on { Ok(()) } else { Err(what) }
 }
 
-/// `f` as if in an interrupt handler on this CPU (interrupts off, the ISR
-/// depth this CPU's trap arm keeps raised).
+/// Run `f` as an interrupt on this CPU: interrupts off, ISR depth raised.
 fn ld_as_irq<R>(f: impl FnOnce(usize) -> R) -> R {
     use azos_arch::Cpu as _;
     let _irq = azos_sync::scope::IrqOff::new();
@@ -1657,7 +1539,7 @@ unsafe fn ld_owned_init(p: *mut azos_sync::SpinLock<u32>) {
 // SAFETY: all-zero is a valid u32.
 pub(crate) static LD_PERCPU: azos_sync::scope::PerCpu<u32> = unsafe { azos_sync::scope::PerCpu::zeroed() };
 
-/// The per-CPU variables the tests below keep in the areas.
+/// Per-CPU variables these tests keep.
 pub(crate) fn for_each_percpu_var(f: &mut dyn FnMut(&'static dyn azos_percpu::PerCpuVar)) {
     f(&LD_OWNED);
     f(&LD_PERCPU);
@@ -1673,8 +1555,6 @@ azos_ktest::ktest_late! {
         use azos_arch::Cpu as _;
         let n = azos_percpu::nr_cpu_ids();
         let checks = azos_sync::lockdep::stats().scope_checks;
-        // CpuOwned: another CPU's from task context, this CPU's from an
-        // interrupt; PerCpu with earned tokens; Objects in level order.
         let me = { let _irq = azos_sync::scope::IrqOff::new(); azos_arch::ARCH.hart_id() };
         let other = (me + 1) % n;
         *LD_OWNED.lock_on(other) += 1;
@@ -1694,9 +1574,8 @@ azos_ktest::ktest_late! {
             *x += 1;
             *y += 1;
         }
-        // `canary=lockdep-scope-irq`: another CPU's CpuOwned from interrupt
-        // context. `canary=lockdep-scope-preempt`: a PerCpu reached with a
-        // token assumed while interrupts and preemption are on.
+        // `canary=lockdep-scope-irq`: another CPU's CpuOwned from interrupt context.
+        // `canary=lockdep-scope-preempt`: a PerCpu reached with a token assumed while interrupts and preemption are on.
         if canary!("lockdep-scope-irq") && n > 1 {
             ld_as_irq(|_| *LD_OWNED.lock_on(other) += 1);
         }
@@ -1724,8 +1603,7 @@ azos_ktest::ktest_late! {
         ld_as_irq(|_| *LD_IRQ.lock() += 1);
         // The legal task-side use: interrupts off while held.
         *LD_IRQ.lock_irqsave() += 1;
-        // `canary=lockdep-irq-inversion`: with interrupts on, where the
-        // interrupt that takes it would spin on this CPU forever.
+        // `canary=lockdep-irq-inversion`: interrupts on, so the handler that takes it would spin on this CPU forever.
         if canary!("lockdep-irq-inversion") {
             *LD_IRQ.lock() += 1;
         }
@@ -1749,8 +1627,7 @@ azos_ktest::ktest_late! {
         if azos_sync::lockdep::class_info(key).map_or(0, |c| c.holds) != holds + 1 {
             return Err("a SpinLock hold was not added to its class's histogram");
         }
-        // `canary=lockdep-hold`: hold it twice LOCK_MAX_HOLD_US (an
-        // iteration cap backs the timer up).
+        // `canary=lockdep-hold`: hold it twice LOCK_MAX_HOLD_US. An iteration cap backs the timer up.
         if canary!("lockdep-hold") {
             let mut g = LD_HOLD.lock();
             let t0 = azos_arch::ARCH.now_ticks();
@@ -1761,13 +1638,9 @@ azos_ktest::ktest_late! {
             }
             *g += 1;
             drop(g);
-            // With LOCKDEP_HOLD_ENFORCE the runner fails this test on
-            // lockdep's report alone (the `ktest hold bound, -icount` rows:
-            // this check stays out of it, so the row's canary proves the
-            // enforcement, not this test); without it (the QEMU board's
-            // default: emulated wall time is host load) the report is a note,
-            // and this check fails it. Not asserted unarmed: one increment
-            // under an emulator is not guaranteed to stay under the bound.
+            // With HOLD_ENFORCE the runner fails on lockdep's report, so this check stays out of that.
+            // Without it the report is only a note (emulated time follows host load) and this check fails the test.
+            // Not asserted unarmed: one increment under an emulator may exceed the bound.
             if !azos_sync::lockdep::HOLD_ENFORCE
                 && azos_sync::lockdep::class_info(key).map_or(0, |c| c.max_ticks) > limit {
                 return Err("LD_HOLD was held past LOCK_MAX_HOLD_US (lockdep's hold histogram)");
@@ -1777,20 +1650,15 @@ azos_ktest::ktest_late! {
     }
 }
 
-// Rule F7: a holder on CPU 1 and a contender on CPU 2, both kernel tasks;
-// the holder is real-time, and so is the contender only under the canary.
-// The holder keeps the lock until lockdep counts the contender's contended
-// path on THIS lock (`watch_contended`): the global `Stats::contended` moves
-// with every lock in the kernel, and releasing on it let the contender take
-// LD_PI on its fast path, no F7 check, a canary boot that stayed `ok`.
+// Hold until `watch_contended` sees this lock: the global counter moves for every lock, and a fast path skips F7.
+// Releasing on the global count let a canary boot stay `ok`.
 static LD_PI: azos_sync::kmutex::Mutex<u32> = azos_sync::kmutex::Mutex::new(0);
 static LD_PI_HELD: AtomicBool = AtomicBool::new(false);
 /// Set by the contender just before its `lock()`: diagnostics only.
 static LD_PI_WAITING: AtomicBool = AtomicBool::new(false);
 static LD_PI_DONE: AtomicUsize = AtomicUsize::new(0);
 
-/// The holder's deadline: a quarter of the runner's wait, so a contender
-/// that never arrives ends in the runner's checks, not its timeout.
+/// A quarter of the runner's wait, so a missing contender fails in the checks, not the timeout.
 const LD_PI_HOLD_MS: u64 = azos_limits::KTEST_LATE_TIMEOUT_MS as u64 / 4;
 
 fn ld_pi_holder(_: usize) {
@@ -1822,7 +1690,7 @@ azos_ktest::ktest_late! {
     fn lockdep_rt_tasks_share_only_spinlocks() {
         ld_on("LOCKDEP or LOCKDEP_RT_CROSS_CPU is off in this ktest kernel", azos_sync::lockdep::RT_CROSS_CPU)?;
         if azos_percpu::nr_cpu_ids() < 3 {
-            return Err("needs 3 CPUs (the runner on 0, a holder on 1, a contender on 2)");
+            return azos_ktest::skip!("needs 3 CPUs (the runner on 0, a holder on 1, a contender on 2)");
         }
         let rt = azos_sched::RT_PRIORITY_THRESHOLD - 2;
         let contender = if canary!("lockdep-rt-pi") { rt } else { azos_sched::DEFAULT_PRIORITY };
@@ -1844,13 +1712,8 @@ azos_ktest::ktest_late! {
                 "the contender never reached the Mutex: rule F7 was not exercised"
             });
         }
-        // F7 is report-only: lockdep notes it and the
-        // runner fails nothing, so the test reads the rule's own counter.
-        // Its pass side has a fair contender (no hit); `lockdep-rt-pi` makes
-        // it RT, and a lockdep that misses the hit leaves this `ok`. Only a
-        // hit on this test's lock counts (an RT task elsewhere may hit F7
-        // meanwhile, a note of its own: one on seams.rs's lock, right after
-        // this one, left `rt_cross_cpu_last` naming that lock).
+        // F7 is report-only, so the test reads this lock's counter. A fair contender must not hit it.
+        // `lockdep-rt-pi` makes the contender RT; a miss leaves this `ok`. Hits on other locks do not count.
         if f7 != 0 {
             return Err("lockdep noted RT tasks on CPUs 1 and 2 contending one Mutex (rule F7)");
         }
@@ -1859,11 +1722,7 @@ azos_ktest::ktest_late! {
 }
 
 
-// ── Spin-wait and CAS ─────────────────────────────────────────
-//
-// `SpinWait` (arch/api spin.rs) on the path this boot selected:
-// the extension (Zacas/Zawrs, LSE, WAITPKG) or the fallback, whichever the
-// `[SPIN]` boot line names. The same tests pass on both.
+// The selected path (Zacas/Zawrs, LSE, WAITPKG, or the fallback) must pass the same checks.
 
 static SPIN_L: azos_sync::SpinLock<u64> = azos_sync::SpinLock::new(0);
 
@@ -1894,7 +1753,6 @@ azos_ktest::ktest! {
         {
             return Err("cas64 compared or swapped only the low half");
         }
-        // Exchange: the old value back, the new one stored, all 64 bits.
         let x = AtomicU32::new(0x8000_0001);
         if ARCH.swap32(&x, 7, CasOrder::Acquire) != 0x8000_0001 || ARCH.swap32(&x, 0, CasOrder::Release) != 7
             || x.load(r) != 0
@@ -1905,7 +1763,6 @@ azos_ktest::ktest! {
         if ARCH.swap64(&y, 9, CasOrder::AcqRel) != 0xFFFF_FFFF_0000_0005 || y.load(r) != 9 {
             return Err("swap64 did not exchange all 64 bits");
         }
-        // A word that already differs: no wait at all, the value back.
         if ARCH.wait_while32(&s, 0x8000_0001) != 1 || ARCH.wait_while64(&d, 0) != 3 {
             return Err("wait_while did not return the differing value");
         }
@@ -1913,7 +1770,6 @@ azos_ktest::ktest! {
         ARCH.wait_hint32(&s, 0xFFFF_FFFF);
         ARCH.wait_hint64(&d, 4);
         ARCH.cpu_relax();
-        // The lock's own word: acquire, release, then it is free.
         azos_sync::spinlock::azos_spin_acquire_release(&SPIN_L);
         if SPIN_L.try_lock().is_none() {
             return Err("SpinLock still held after acquire and release");
@@ -1941,7 +1797,7 @@ fn spin_contender(_: usize) {
 azos_ktest::ktest_late! {
     fn spin_lock_contended_cross_cpu() {
         if azos_percpu::nr_cpu_ids() < 3 {
-            return Err("needs 3 CPUs (the runner on 0, contenders on 1 and 2)");
+            return azos_ktest::skip!("needs 3 CPUs (the runner on 0, contenders on 1 and 2)");
         }
         *SPIN_L.lock() = 0;
         SPIN_DONE.store(0, Ordering::Release);
@@ -1956,16 +1812,9 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── free_pages() against a hart that refills and flushes its cache ─────────
-//
-// A task on another CPU allocates `PCP_CHURN` frames and frees them all, over and over: each
-// round crosses the cache's refill (empty) and flush (`PMM_PCP_HIGH`) edges.
-// CPU 0 reads `free_pages()` as fast as it can. The churner counts the
-// allocations it has started and the frees it has finished, so the frames out
-// of the allocator at any instant of a read are at most `started(after) -
-// freed(before)`; a read below `floor - that` lost frames that were in flight
-// between the lists and the cache. `floor` is the lowest count seen with the
-// churner idle.
+// Each round crosses the per-CPU cache refill and the `PMM_PCP_HIGH` flush.
+// Out at a read is at most started(after)-freed(before). Less than floor minus that missed in-flight frames.
+// `floor` is the lowest count with the churner idle.
 
 const PCP_CHURN: usize = 3 * azos_limits::PMM_PCP_HIGH as usize;
 const PCP_CYCLES: usize = 3000;
@@ -1997,7 +1846,7 @@ fn pcp_churner(_: usize) {
             }
         }
         for h in &PCP_HELD[..got] {
-            let _ = azos_mm::pmm::free(azos_mm::pmm::Pfn(h.load(Ordering::Relaxed)), 0);
+            azos_mm::pmm::free(azos_mm::pmm::Pfn(h.load(Ordering::Relaxed)), 0);
             PCP_FREED.fetch_add(1, Ordering::SeqCst);
         }
         PCP_CYCLE.fetch_add(1, Ordering::Release);
@@ -2007,7 +1856,7 @@ fn pcp_churner(_: usize) {
 azos_ktest::ktest_late! {
     fn pmm_free_pages_counts_frames_in_flight() {
         if azos_percpu::nr_cpu_ids() < 2 {
-            return Err("needs 2 CPUs (the reader on 0, the churner elsewhere)");
+            return azos_ktest::skip!("needs 2 CPUs (the reader on 0, the churner elsewhere)");
         }
         PCP_STARTED.store(0, Ordering::SeqCst);
         PCP_FREED.store(0, Ordering::SeqCst);
@@ -2044,13 +1893,8 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── Frame allocation from interrupts and the buddy lock's hold bound ───────
-//
-// The free lists are taken with interrupts masked, so the timer interrupt
-// can allocate a frame on a hart that was inside the lock a moment before:
-// the hart allocates in a loop while each tick there allocates too. With the
-// lock taken unmasked, a tick inside the hold spins on itself and the hart
-// never comes back.
+// Free lists are taken masked, so a timer tick can allocate on a hart that just held the lock.
+// Unmasked, a tick inside the hold spins on itself and the hart never returns.
 
 const IRQ_ALLOC_TICKS: u32 = 5;
 const IRQ_ALLOC_BOUND_MS: u64 = 10_000;
@@ -2066,7 +1910,7 @@ azos_ktest::ktest_late! {
         let mut rounds = 0u64;
         while azos_mm::pmm::ktest_irq_alloc::ticks() < IRQ_ALLOC_TICKS && claim_pi_now_ms() < deadline {
             if let Some(p) = azos_mm::pmm::alloc(1, azos_mm::pmm::ANY_COLOUR, azos_mm::pmm::ANY_NODE) {
-                let _ = azos_mm::pmm::free(p, 1);
+                azos_mm::pmm::free(p, 1);
             }
             rounds += 1;
         }
@@ -2082,8 +1926,7 @@ azos_ktest::ktest_late! {
     }
 }
 
-// Canary `buddy-rotate-hot-canary`: the one-time list rotation is back on
-// the allocation path, so an allocation that meets a new seed walks the lists.
+// Canary `buddy-rotate-hot-canary`: list rotation is back on the alloc path, so a new seed walks the lists.
 azos_ktest::ktest_late! {
     fn pmm_new_seed_walks_no_list_on_alloc() {
         let walked = azos_mm::pmm::ktest_unseen_seed_walk();
@@ -2098,12 +1941,7 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── The kernel heap's ceiling ───────────────────────────────────────────────
-//
-// The heap takes pages on demand, at most KERNEL_HEAP_SIZE of them: large
-// requests are made until one is refused, and the pages held must never pass
-// the ceiling. Canary `kheap-ceiling-canary` (the ceiling not checked): the
-// requests go past it.
+// Canary `kheap-ceiling-canary`: the ceiling is not checked, so requests go past it.
 
 const CEIL_CHUNKS: usize = 264;
 static CEIL_HELD: [AtomicUsize; CEIL_CHUNKS] = [const { AtomicUsize::new(0) }; CEIL_CHUNKS];
@@ -2137,14 +1975,8 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── A reused kernel stack slot is seen fresh on every CPU ──────────────────
-//
-// A reader on another CPU caches the translation of a stack's first word;
-// the stack is given back past the CPU cache (unmapped here, its slot
-// pending), the pending slots are invalidated and freed, and the same slot
-// is mapped again over new frames with a new word. The reader must see the
-// new word. Canary `kstack-reuse-no-shootdown-canary` (no invalidation): its
-// stale translation still reaches the old frame.
+// The other CPU caches the translation; the slot is reused only after the pending invalidation.
+// Canary `kstack-reuse-no-shootdown-canary`: no invalidation, so the stale translation still hits the old frame.
 
 const KSR_OLD: u64 = 0x5afe_0001_0bad_0001;
 const KSR_NEW: u64 = 0x5afe_0002_900d_0002;
@@ -2154,12 +1986,11 @@ static KSR_SEEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::
 
 fn ksr_reader(_: usize) {
     let va = KSR_VA.load(Ordering::Acquire);
-    // Step 1: cache the translation here.
     let first = unsafe { core::ptr::read_volatile(va as *const u64) };
     KSR_SEEN.store(first, Ordering::Release);
     KSR_STEP.store(1, Ordering::Release);
     while KSR_STEP.load(Ordering::Acquire) != 2 { core::hint::spin_loop(); }
-    // Step 3: read again through whatever this CPU still holds.
+    // Read again through whatever this CPU still holds.
     KSR_SEEN.store(unsafe { core::ptr::read_volatile(va as *const u64) }, Ordering::Release);
     KSR_STEP.store(3, Ordering::Release);
 }
@@ -2167,7 +1998,7 @@ fn ksr_reader(_: usize) {
 azos_ktest::ktest_late! {
     fn kstack_reused_slot_is_seen_fresh_on_every_cpu() {
         if azos_percpu::nr_cpu_ids() < 2 {
-            return Err("needs 2 CPUs (the reader elsewhere)");
+            return azos_ktest::skip!("needs 2 CPUs (the reader elsewhere)");
         }
         let here = azos_arch_api::Cpu::hart_id(&azos_arch::ARCH);
         let other = if here == 0 { 1 } else { 0 };
@@ -2198,40 +2029,15 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── SpinLock fairness: FIFO and a bounded wait ────────────────
-//
-// Four contenders, one per CPU, take one SpinLock back to back with
-// interrupts off. Each counts, per acquisition, the acquisitions by others
-// between its arrival (a read of the shared count just before the spin,
-// `lock_marked`) and
-// its own: the queued lock (Kconfig SPINLOCK_IMPL = mcs) serves waiters in
-// arrival order, so at most the other three go first; a test-and-set lock
-// lets the CPU that just released retake it, and a waiter is passed over
-// for as long as that CPU keeps winning. The bound is in acquisitions, not
-// time: under TCG a vCPU's host slice decides how long a hold lasts, not
-// how many others precede a waiter. The wait (ticks, printed in ns: under
-// `-icount shift=0` one ns is one guest instruction) is printed, not judged.
-// A waiter descheduled (by the host, or at a vCPU slice end under
-// -icount) between its arrival read and its enqueue is passed by
-// acquisitions it was not yet queued for. Under the queued lock the count
-// is therefore re-read where the lock fixes the waiter's turn
-// (`qspinlock::order_mark`: its pending bit or its tail CAS), and an
-// acquisition that took the fast path (a word of 0: nobody held or waited)
-// passed nobody; the arrival read stays for the test-and-set lock, which
-// has no such point. Gate 8cd61b5a (`ktest futex canary (rv)`): mcs, one
-// waiter passed by 2780 in a 4.2 ms host pause before its enqueue (late=3).
-// `marked` counts the acquisitions the hook saw: 0 under mcs means the
-// hook is dead and the verdict would be vacuous, so the test fails.
-// The test sums every bypass past the bound (`excess`) and fails above an
-// eighth of the acquisitions.
-// Measured on rv64, 8000 acquisitions, gate MTTCG: mcs excess 0-49 (late
-// 0-6; 21 late at host load 22), ttas 8140-11820 (passed-by max
-// 2176-4125). Under -icount -smp 4: mcs passed-by max 3, ttas 1486.
+// The bound counts acquisitions, not time: a host slice changes how long a hold lasts, not who went first.
+// A waiter descheduled before its enqueue is passed by acquisitions it was not yet queued for.
+// MCS re-reads where `order_mark` fixes the turn (pending bit or tail CAS). A fast path (word 0) passed nobody.
+// TTAS keeps the arrival read. Zero marks under MCS means the test never observed a queued turn.
+// Wait time is printed, not judged. Under `-icount shift=0` one ns is one guest instruction.
 
 const FIFO_CONTENDERS: usize = 4;
 const FIFO_ROUNDS: u64 = 2_000;
-/// A host that never runs two contenders at once queues nobody in
-/// `FIFO_ROUNDS`: they go on until the hook has fired, up to this many.
+/// If the host never overlaps contenders, keep going until the hook fires, up to this many.
 const FIFO_ROUNDS_MAX: u64 = 16 * FIFO_ROUNDS;
 
 static FIFO_L: azos_sync::SpinLock<u64> = azos_sync::SpinLock::new(0);
@@ -2239,7 +2045,7 @@ static FIFO_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64
 static FIFO_READY: AtomicUsize = AtomicUsize::new(0);
 static FIFO_DONE: AtomicUsize = AtomicUsize::new(0);
 static FIFO_ABORT: AtomicBool = AtomicBool::new(false);
-/// The arrivals the contender that gave up saw (the start barrier's count).
+/// How many contenders had arrived when one gave up.
 static FIFO_ABORT_SEEN: AtomicUsize = AtomicUsize::new(0);
 static FIFO_MAX_OVER: [core::sync::atomic::AtomicU64; FIFO_CONTENDERS] = [const { core::sync::atomic::AtomicU64::new(0) }; FIFO_CONTENDERS];
 static FIFO_LATE: [core::sync::atomic::AtomicU64; FIFO_CONTENDERS] = [const { core::sync::atomic::AtomicU64::new(0) }; FIFO_CONTENDERS];
@@ -2249,8 +2055,7 @@ static FIFO_SUM_WAIT: [core::sync::atomic::AtomicU64; FIFO_CONTENDERS] = [const 
 static FIFO_MARKED: [core::sync::atomic::AtomicU64; FIFO_CONTENDERS] = [const { core::sync::atomic::AtomicU64::new(0) }; FIFO_CONTENDERS];
 static FIFO_ROUNDS_RUN: [core::sync::atomic::AtomicU64; FIFO_CONTENDERS] = [const { core::sync::atomic::AtomicU64::new(0) }; FIFO_CONTENDERS];
 static FIFO_ANY_MARK: AtomicBool = AtomicBool::new(false);
-/// The count each CPU read where the queued lock fixed its turn (by
-/// `ARCH.hart_id()`, the index `qspinlock` keys its nodes by).
+/// Count at the queued lock's turn point, indexed by hart id as `qspinlock` keys its nodes.
 const FIFO_NO_MARK: u64 = u64::MAX;
 static FIFO_MARK: [core::sync::atomic::AtomicU64; azos_limits::NR_CPUS as usize] =
     [const { core::sync::atomic::AtomicU64::new(FIFO_NO_MARK) }; azos_limits::NR_CPUS as usize];
@@ -2266,9 +2071,7 @@ fn fifo_order_mark() {
 fn fifo_contender(c: usize) {
     use azos_arch::{Cpu as _, Interrupts as _, ARCH};
     let r = Ordering::Relaxed;
-    // Start together: a contender that ran alone would measure nothing.
-    // Bounded, and yielding: a contender whose sibling never starts gives
-    // up (the test fails) instead of holding its CPU.
+    // Yield until all have started: alone, the count is meaningless, and a missing sibling must not hold the CPU.
     FIFO_READY.fetch_add(1, Ordering::AcqRel);
     let start = ARCH.now_ticks();
     while FIFO_READY.load(Ordering::Acquire) < FIFO_CONTENDERS {
@@ -2293,8 +2096,7 @@ fn fifo_contender(c: usize) {
             m.store(FIFO_NO_MARK, r);
         }
         let (mut c0, mut t0) = (0, 0);
-        // The counter read last: under MTTCG an aarch64 timer read can wait
-        // on QEMU's global lock, which would widen the arrival window.
+        // Read the counter last: an aarch64 timer read can block on QEMU's lock and widen the arrival window.
         let mut g = FIFO_L.lock_marked(|| {
             t0 = ARCH.now_ticks();
             c0 = FIFO_COUNT.load(r);
@@ -2339,7 +2141,7 @@ fn fifo_contender(c: usize) {
 azos_ktest::ktest_late! {
     fn spin_lock_fifo_bounded() {
         if azos_percpu::nr_cpu_ids() < FIFO_CONTENDERS {
-            return Err("needs 4 CPUs (one contender per CPU)");
+            return azos_ktest::skip!("needs 4 CPUs (one contender per CPU)");
         }
         let r = Ordering::Relaxed;
         *FIFO_L.lock() = 0;
@@ -2348,16 +2150,8 @@ azos_ktest::ktest_late! {
         FIFO_DONE.store(0, Ordering::Release);
         FIFO_ABORT.store(false, Ordering::Release);
         azos_sync::qspinlock::order_mark::set(FIFO_L.word_addr(), Some(fifo_order_mark));
-        // DEFAULT_PRIORITY, above the runner's: the contenders must not be
-        // preempted by ordinary kernel tasks, or they stop contending. The
-        // one on CPU 0 holds the runner off until it finishes or its bounded
-        // start barrier gives up, so it is created LAST: the runner is
-        // pinned to CPU 0 (`late_run`), and `task_yield` never cedes to a
-        // lower priority. Created first, a tick between two creations (a
-        // host pause stretches the loop past one) ran it, and it yielded
-        // to itself for the whole barrier while the runner, holding the
-        // other creations, never ran: "a contender did not start" (gate
-        // 8cd61b5a, `ktest exit status canary (rv)`).
+        // Above the runner's priority so ordinary kernel tasks do not preempt the contenders.
+        // CPU 0 is created last: it holds off the runner pinned there, and `task_yield` will not cede downward.
         let p = azos_sched::DEFAULT_PRIORITY;
         for c in (0..FIFO_CONTENDERS).rev() {
             azos_sched::task_create_affinity("spin-fifo", fifo_contender, c, p, c as i8);
@@ -2397,25 +2191,11 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── A shootdown reaches a lock waiter with interrupts masked ───────────────
-//
-// The runner (CPU 0) holds a SpinLock with interrupts masked and shoots a
-// kernel page down on every CPU while a task on CPU 1 waits for the same lock
-// in `lock_irqsave`: the shape of any shootdown issued under an irqsave lock
-// (text_poke's, a page-table lock's; a MemObj revoke's while MEMOBJS was one,
-// before it became a preempt-off lock) against a waiter on another CPU. On x86_64
-// without INVLPGB the shootdown is an IPI the runner waits for, the waiter
-// cannot take it, and only the lock's wait loop answering it
-// (`SpinWait::wait_service`) lets the flush return. riscv64's SBI fences and
-// aarch64's broadcast TLBI never wait for the waiter: there the test passes by
-// construction and keeps the property on every ISA. The waiter is known to be
-// in the lock's wait before the flush under the queued lock (its pending bit
-// or queue tail is in the word); under the test-and-set lock it is given
-// SD_WAIT_SPINS polls to get there. The waiter's CPU is a target whatever it
-// ran before: every online CPU publishes its root when it comes online
-// (x86_64 `tlb::join`; ktest `tlb_kernel_shootdown_names_every_online_cpu`).
-// Canary `spin-service-canary` (by hand, x86_64 -smp 4): the flush never
-// returns and the run hangs at this test, CPU 0 masked.
+// On x86_64 without INVLPGB the shootdown is an IPI the holder waits for; only `SpinWait::wait_service` answers it.
+// RISC-V SBI fences and AArch64 broadcast TLBI complete without the waiter's lock loop servicing an IPI.
+// MCS: the pending bit or tail shows the waiter is in the lock. TTAS: `SD_WAIT_SPINS` polls.
+// Every online CPU publishes its root at online, so the waiter is a target whatever it ran before.
+// Canary `spin-service-canary` (x86_64): the flush never returns and the run hangs here, CPU 0 masked.
 
 /// Polls the runner gives a test-and-set waiter to reach its wait steps.
 const SD_WAIT_SPINS: u32 = 100_000;
@@ -2439,7 +2219,7 @@ azos_ktest::ktest_late! {
     fn shootdown_reaches_a_masked_lock_waiter() {
         use azos_arch::{ArchPlatform as _, Cpu as _, ARCH};
         if azos_percpu::nr_cpu_ids() < 2 {
-            return Err("needs 2 CPUs (the holder and the waiter)");
+            return azos_ktest::skip!("needs 2 CPUs (the holder and the waiter)");
         }
         *SD_L.lock() = 0;
         SD_STAGE.store(0, Ordering::Release);
@@ -2482,18 +2262,9 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── FAT32 claim priority donation (FX12) ────────────────────────────────────
-//
-// A claim owner at fs-wb's priority and a waiter at log-flush's priority,
-// both on CPU 1. The waiter lends its priority to the owner, which watches
-// its own live priority while it holds the claim and must see the waiter's.
-// The fair class is EEVDF: a fair priority is a weight, not a rank, so a
-// busy task between the two no longer starves an unboosted owner and the
-// wait time could not tell a donation from none; the lent priority (the
-// owner's weight while it holds) is read directly instead. A waiter lends
-// before it sleeps, so the owner holds until the waiter is asleep on the claim
-// and reads its priority once more. Without the donation
-// (`canary=claim-no-donate`) that read is still its own priority.
+// EEVDF weight is not a rank, so wait time cannot show a donation. Read the owner's live priority instead.
+// The waiter lends before it sleeps, so the owner reads once more after the waiter is asleep on the claim.
+// Canary `canary=claim-no-donate`: that read is still the owner's own priority.
 
 static CLAIM_PI_HELD: AtomicBool = AtomicBool::new(false);
 static CLAIM_PI_ASLEEP: AtomicBool = AtomicBool::new(false);
@@ -2529,7 +2300,7 @@ fn claim_pi_waiter(_: usize) {
 azos_ktest::ktest_late! {
     fn fat_claim_waiter_donates_to_owner() {
         if azos_percpu::nr_cpu_ids() < 2 {
-            return Err("needs 2 CPUs (the runner on 0, owner and waiter on 1)");
+            return azos_ktest::skip!("needs 2 CPUs (the runner on 0, owner and waiter on 1)");
         }
         let owner = azos_limits::FS_WRITEBACK_PRIORITY as u32;
         let waiter = azos_limits::LOG_FLUSHER_PRIORITY as u32;
@@ -2557,18 +2328,14 @@ azos_ktest::ktest_late! {
     }
 }
 
-/// How long `preempt_count_survives_irq_nesting` waits for its ticks and the
-/// debt, in ms. The clock runs while a loaded host keeps the timer from firing,
-/// and those end the wait, so only a hart whose ticks are gone or never defer
-/// ever reaches this.
+/// Ms to wait for ticks and the debt. Only a hart whose ticks never come, or never defer, reaches it.
 const PREEMPT_NEST_MS: u64 = 30_000;
 
 static PREEMPT_RIVAL_RAN: AtomicBool = AtomicBool::new(false);
 static PREEMPT_RIVAL_STOP: AtomicBool = AtomicBool::new(false);
 static PREEMPT_RIVAL_DONE: AtomicBool = AtomicBool::new(false);
 
-/// Ready on the test's hart for as long as the section lasts. A tick defers
-/// only a switch it wants, and a fair task alone on its hart keeps the CPU.
+/// A rival on this hart, so a tick has a switch to defer. Alone, a fair task keeps the CPU.
 fn preempt_rival(_: usize) {
     while !PREEMPT_RIVAL_STOP.load(Ordering::Acquire) {
         PREEMPT_RIVAL_RAN.store(true, Ordering::Release);
@@ -2580,15 +2347,9 @@ fn preempt_rival(_: usize) {
 azos_ktest::ktest_late! {
     fn preempt_count_survives_irq_nesting() {
         use azos_sync::preempt;
-        // Chain E commit 7: the per-hart depth moves by a load and a store,
-        // not an RMW. Sound only if every interrupt that lands between the
-        // two leaves the slot as it found it. Here a real timer interrupt
-        // takes a guard (`preempt::ktest_probe`, from `wake_expired_timers`)
-        // on top of an outer guard this task holds, while this task takes
-        // and drops an inner one in a tight loop, so some ticks land inside
-        // a load-to-store window. `canary=preempt-isr-leak`: the interrupt
-        // keeps its guard (a handler that is not depth-balanced); the count
-        // must then come out wrong and this test fail.
+        // Depth moves by a load and a store, not an RMW, so a tick between them must leave the slot unchanged.
+        // The timer takes a guard over the outer one while this task opens a load-to-store window.
+        // `canary=preempt-isr-leak`: the interrupt keeps its guard, the count comes out wrong, and the test fails.
         if !preempt::irqs_enabled() {
             return Err("the late runner runs with interrupts off: no tick can nest");
         }
@@ -2623,13 +2384,11 @@ azos_ktest::ktest_late! {
         let (hits, deepest) = preempt::ktest_probe::disarm();
         let owed = preempt::need_resched();
         drop(outer);
-        // Paid by this drop, or by a tick that landed right after its
-        // decrement, which clears the debt as it switches.
+        // Paid by this drop, or by a tick just after the decrement, which clears the debt as it switches.
         let unpaid = preempt::need_resched();
         let end = preempt::depth();
         if end != d0 && d0 == 0 {
-            // Only the canary gets here: put the leaked count back, or the
-            // hart never preempts again.
+            // Only the canary leaks a count. Put it back, or this hart never preempts again.
             preempt::force_zero_depth();
         }
         PREEMPT_RIVAL_STOP.store(true, Ordering::Release);
@@ -2655,15 +2414,12 @@ azos_ktest::ktest_late! {
     }
 }
 
-/// The probe of `sched_wake_preempts_a_worse_class_on_the_same_cpu`: the RT
-/// task that sleeps until the fair task wakes it, and the facts the fair task
-/// records right after.
+/// RT task the fair task wakes, and what the fair task records just after.
 static WP_HI_TID: AtomicUsize = AtomicUsize::new(0);
 static WP_HI_ARMED: AtomicBool = AtomicBool::new(false);
 static WP_GO: AtomicBool = AtomicBool::new(false);
 static WP_HI_RAN: AtomicBool = AtomicBool::new(false);
-/// Seen by the fair task: `need_resched` right after the wake, and whether
-/// the RT task had run by the first preemption point after it.
+/// `need_resched` right after the wake, and whether the RT task had run by the next preemption point.
 static WP_OWED: AtomicBool = AtomicBool::new(false);
 static WP_RAN_AT_POINT: AtomicBool = AtomicBool::new(false);
 
@@ -2684,35 +2440,25 @@ fn wp_lo(cpu: usize) {
     if wait("the RT task never reached its sleep", || WP_HI_ARMED.load(Ordering::Acquire)).is_err() {
         return;
     }
-    // Armed is set just before the block: let it commit before waking it, or
-    // the wake is only stamped and nothing is enqueued to preempt for.
+    // Armed is set just before the block. Let that commit, or the wake is only stamped and nothing is queued.
     let _ = azos_syscall::sleep::wait_until_ms(20, 5, || false);
     WP_GO.store(true, Ordering::Release);
-    // No tick from here to the read: one would serve the wake's debt itself,
-    // and it fires as soon as a host pause ends. No debt of an earlier tick
-    // either: what is owed after the wake is the wake's.
+    // Interrupts off so a tick cannot pay the debt, and clear any earlier debt: what is owed is the wake's.
     let irqs = azos_arch::ARCH.disable_all();
     preempt::clear_need_resched();
     azos_sched::wq_wake_by_tid(WP_HI_TID.load(Ordering::Acquire) as u32);
     WP_OWED.store(preempt::need_resched(), Ordering::Release);
     azos_arch::ARCH.restore(irqs);
-    // The first preemption point after the wake: an empty critical section
-    // pays a debt `need_resched` recorded, with interrupts on.
+    // The first preemption point: an empty critical section pays a recorded debt, interrupts on.
     drop(azos_sync::critical_section());
     WP_RAN_AT_POINT.store(WP_HI_RAN.load(Ordering::Acquire), Ordering::Release);
 }
 
 azos_ktest::ktest_late! {
     fn sched_wake_preempts_a_worse_class_on_the_same_cpu() {
-        // A fair task wakes an RT task pinned to its own hart. Before the
-        // wake-up check the RT task waited for that hart's next tick; now the
-        // wake records the debt (`need_resched`) and the first preemption
-        // point pays it. Revert `wake_enqueue_preempting` in
-        // crates/core/sched/src/scheduler/wake.rs to `wake_enqueue_locked`
-        // and this test must fail (Kconfig SCHED_WAKE_PREEMPT_CANARY). This
-        // covers the same-CPU half only: a wake onto another CPU adds no code
-        // here, it relies on the doorbell the enqueue already rings
-        // (`ring_doorbell`), and has no test or canary of its own.
+        // Same CPU only. Revert `wake_enqueue_preempting` to `wake_enqueue_locked`
+        // and this must fail (SCHED_WAKE_PREEMPT_CANARY).
+        // A wake onto another CPU adds no code here; it uses the enqueue's doorbell and has no canary of its own.
         if !azos_sync::preempt::irqs_enabled() {
             return Err("the late runner runs with interrupts off: no preemption point can fire");
         }
@@ -2741,10 +2487,8 @@ azos_ktest::ktest_late! {
     }
 }
 
-// The heap's interrupt token (`azos_mm::kheap::irq_off`) says whether interrupts
-// were on when it was taken: a token taken with them masked says no, on every
-// ISA. The slab reads it to leave an interrupt-context allocation masked around
-// the backing heap. Canary `kheap-token-canary` (x86_64): always yes.
+// The slab trusts this token to keep an interrupt-context allocation masked around the backing heap.
+// Canary `kheap-token-canary` (x86_64): the token always says interrupts were on.
 azos_ktest::ktest_late! {
     fn kheap_irq_token_follows_the_interrupt_state() {
         use azos_arch::Interrupts;
@@ -2766,11 +2510,7 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── Typed kernel object caches ──────────────────────────────────────────────
-//
-// An object freed as one type is never reissued as another. Canary
-// `kmem-cache-cross-type-canary` (the block's tag not compared): another
-// cache's object is accepted and handed out again.
+// Canary `kmem-cache-cross-type-canary`: the tag is not compared, so another cache's object is accepted and reissued.
 
 #[repr(C)]
 struct CacheT([u64; 6]);
@@ -2806,12 +2546,8 @@ azos_ktest::ktest_late! {
     }
 }
 
-// An address space that ends takes its records with it: the kernel's retained
-// cache hands the object out again (the host rows run a stand-in), and the
-// page-table allocator the root, so the next space is usually the same object
-// over the same root. It starts with no records, and a reference kept past the
-// end reaches none of the next space's. Runtime canary `as-stale-root`: the end
-// leaves the records.
+// The retained cache can reuse the address-space object, and the page allocator can reuse its root frame.
+// Canary `as-stale-root`: the end of this test's first space leaves its records in place (set only around that destroy).
 azos_ktest::ktest_late! {
     fn aspace_made_again_starts_with_no_records() {
         use azos_mm::{aspace, pager, vmm};
@@ -2822,7 +2558,7 @@ azos_ktest::ktest_late! {
             return Err("no object for the first space");
         };
         let held = pager::reserve(a, BASE, BASE + 8 * azos_arch::PAGE_SIZE, true).is_ok() && pager::space_pages(a) == (8, 0);
-        if aspace::destroy(a) != 0 {
+        if crate::canary_rt::destroy_stale_root(a) != 0 {
             return Err("a hart is on a root no task ran on");
         }
         if !held {
@@ -2850,10 +2586,7 @@ azos_ktest::ktest_late! {
     }
 }
 
-// A fault on a page a block leaf maps (a promoted block) leaves the block's
-// level-1 word alone: the page is resident, and that word is no 4 KiB leaf to
-// install into. Host rows with reservations on (syscall-tests thp_vmm.rs) run
-// the promotion race; this one maps the block directly.
+// The page is already resident in a level-1 block leaf, so there is no 4 KiB leaf to install.
 azos_ktest::ktest_late! {
     fn anon_fault_leaves_a_block_leaf_alone() {
         use azos_mm::{aspace, pager, pmm, vmm};
@@ -2882,7 +2615,7 @@ azos_ktest::ktest_late! {
             vmm::unmap(pt, base + i * page);
         }
         let _ = aspace::destroy(a);
-        let _ = pmm::free_run(run, pages);
+        pmm::free_run(run, pages);
         if !mapped {
             return Err("the block was not mapped");
         }
@@ -2896,13 +2629,9 @@ azos_ktest::ktest_late! {
     }
 }
 
-// A page of a mapping has an empty leaf until its first touch and again after
-// its release, on every ISA (no page-table word carries a reservation), and a
-// fault on a released page is a hole: nothing is installed, and the pages the
-// mapping still holds keep their bytes. Its host twin is syscall-tests
-// pte_truth.rs `a_released_page_of_a_mapping_is_a_hole`. Canaries by hand:
-// `pager::release_range` keeping the mapping record (the fault installs a zero
-// page), and `pager::reserve` committing the range whole (`untouched` fails).
+// No page-table word carries a reservation on any ISA. A released page is a hole; held pages keep their bytes.
+// Canary: `release_range` keeping the record installs a zero page.
+// Canary: `reserve` committing the whole range makes `untouched` fail.
 azos_ktest::ktest_late! {
     fn anon_released_page_is_a_hole_on_every_isa() {
         use azos_mm::{addr, aspace, pager, vmm};
@@ -2913,15 +2642,12 @@ azos_ktest::ktest_late! {
             vmm::destroy_user_pagetable(pt);
             return Err("no address space");
         };
-        // `Missing`: no table, or an empty word (an invalid word with anything
-        // in it is `Other`).
+        // `Missing` is no table or an empty word. An invalid word with anything in it is `Other`.
         let empty = |va: usize| vmm::user_page(pt, va) == vmm::UserPage::Missing;
         let made = pager::reserve(a, BASE, BASE + 4 * page, true).is_ok()
             && pager::resolve_fault(a, BASE + page).is_ok()
             && pager::resolve_fault(a, BASE).is_ok();
-        // Two touches, two pages: nothing else of the mapping was committed,
-        // and the untouched page's word is empty (a range committed whole, or
-        // a word written at the reservation, fails here).
+        // Two touches commit two pages. A range committed whole, or a word written at reserve, fails here.
         let untouched = empty(BASE + 2 * page) && pager::space_pages(a) == (4, 2);
         let kept = vmm::translate(pt, BASE + page);
         if let Some(f) = kept {
@@ -2953,12 +2679,8 @@ azos_ktest::ktest_late! {
     }
 }
 
-// A mapping of a shared object's frames ends with its space, on every ISA, and
-// the sweep that frees a space's own frames leaves the object's: the leaves of
-// shared mappings are cleared first (`pager::unmap_shared`). Its host twin is
-// syscall-tests typed_ipc.rs `a_space_that_ends_leaves_a_shared_object_to_its_other_mapper`.
-// Canary by hand: `unmap_shared` returning at once (the host feature
-// `mm-rmap-missing-canary`): the frame is free after the space's end.
+// `unmap_shared` clears shared leaves before the sweep frees the space's own frames.
+// Canary `mm-rmap-missing-canary`: `unmap_shared` returns at once, and the frame is free after the space ends.
 azos_ktest::ktest_late! {
     fn shared_mapping_ends_with_its_space_on_every_isa() {
         use azos_arch_api::PagePerms;
@@ -2969,13 +2691,13 @@ azos_ktest::ktest_late! {
         let pt = match vmm::create_pagetable() {
             Ok(pt) => pt,
             Err(_) => {
-                let _ = pmm::free_page(frame);
+                pmm::free_page(frame);
                 return Err("no root");
             }
         };
         let Some(a) = aspace::create(pt) else {
             vmm::destroy_user_pagetable(pt);
-            let _ = pmm::free_page(frame);
+            pmm::free_page(frame);
             return Err("no address space");
         };
         let made = pager::reserve_obj(a, BASE, BASE + page, 0).is_ok()
@@ -2984,7 +2706,7 @@ azos_ktest::ktest_late! {
         let kept = !pmm::range_is_free(frame.as_usize(), page);
         // Freed already when it was not kept: the end of the space did it.
         if kept {
-            let _ = pmm::free_page(frame);
+            pmm::free_page(frame);
         }
         if !made {
             return Err("the shared mapping was not made");
@@ -2996,12 +2718,8 @@ azos_ktest::ktest_late! {
     }
 }
 
-// A physical range lent to a task (a device's registers, a ring page, the vDSO
-// page) is a record of its space that ends with it on every ISA, and the sweep
-// leaves the owner's frame alone. Host twin: syscall-tests phys_ranges.rs
-// `a_space_that_ends_leaves_a_physical_range_to_its_owner`. Canary by hand: the
-// host feature `mm-rmap-missing-canary` (`unmap_shared` returning at once): the
-// frame is free after the space's end.
+// A lent range is a record of its space and ends with it. The sweep must leave the owner's frame alone.
+// Canary `mm-rmap-missing-canary`: `unmap_shared` returns at once, and the frame is free after the space ends.
 azos_ktest::ktest_late! {
     fn physical_range_ends_with_its_space_on_every_isa() {
         use azos_arch_api::MemType;
@@ -3012,13 +2730,13 @@ azos_ktest::ktest_late! {
         let pt = match vmm::create_pagetable() {
             Ok(pt) => pt,
             Err(_) => {
-                let _ = pmm::free_page(frame);
+                pmm::free_page(frame);
                 return Err("no root");
             }
         };
         let Some(a) = aspace::create(pt) else {
             vmm::destroy_user_pagetable(pt);
-            let _ = pmm::free_page(frame);
+            pmm::free_page(frame);
             return Err("no address space");
         };
         let pa = frame.as_usize();
@@ -3028,7 +2746,7 @@ azos_ktest::ktest_late! {
         let _ = aspace::destroy(a);
         let kept = !pmm::range_is_free(pa, page);
         if kept {
-            let _ = pmm::free_page(frame);
+            pmm::free_page(frame);
         }
         if !made || !mapped {
             return Err("the physical range was not made");
@@ -3040,12 +2758,8 @@ azos_ktest::ktest_late! {
     }
 }
 
-// The memory type of a physical range is in its leaf on every ISA: a Device
-// range is device memory to the kernel's user walk, which refuses to copy
-// through it (PAT on x86_64, MAIR on aarch64, Svpbmt on riscv64 where the CPU
-// has it), and a write-back range is not. Host twin: syscall-tests mmio_map.rs
-// `a_device_window_is_mapped_as_device_memory`. Canary by hand: the host
-// feature `phys-memtype-canary` (every range write-back).
+// The user walk rejects device mappings encoded via x86 PAT, Arm MAIR, or RISC-V Svpbmt when available.
+// Canary `phys-memtype-canary`: every range is write-back.
 azos_ktest::ktest_late! {
     fn physical_range_memory_type_is_in_its_leaf_on_every_isa() {
         use azos_arch_api::MemType;
@@ -3058,13 +2772,13 @@ azos_ktest::ktest_late! {
         let pt = match vmm::create_pagetable() {
             Ok(pt) => pt,
             Err(_) => {
-                let _ = pmm::free_page(frame);
+                pmm::free_page(frame);
                 return Err("no root");
             }
         };
         let Some(a) = aspace::create(pt) else {
             vmm::destroy_user_pagetable(pt);
-            let _ = pmm::free_page(frame);
+            pmm::free_page(frame);
             return Err("no address space");
         };
         let made = pager::reserve_phys(a, DEVICE, DEVICE + page, true, pa, MemType::Device, false).is_ok()
@@ -3079,7 +2793,7 @@ azos_ktest::ktest_late! {
         let device_refused = vmm::translate_user_readable_nofault(pt, DEVICE).is_none();
         let cached_read = vmm::translate_user_readable_nofault(pt, CACHED) == Some(pa);
         let _ = aspace::destroy(a);
-        let _ = pmm::free_page(frame);
+        pmm::free_page(frame);
         if !made {
             return Err("the ranges were not made");
         }
@@ -3093,11 +2807,8 @@ azos_ktest::ktest_late! {
     }
 }
 
-// A fork gives the child a physical range that says so, as a record and the
-// same frame with no count, and not one that does not (the vDSO page is the
-// first kind, a device window or a ring page the second). Host twin:
-// syscall-tests phys_ranges.rs `a_fork_gives_the_child_only_the_ranges_that_say_so`.
-// Canary by hand: the host feature `phys-inherit-ignored-canary`.
+// A range that says so (the vDSO) is inherited as the same uncounted frame. A device window or ring page is not.
+// The `phys-inherit-ignored-canary` feature inverts the range's inheritance flag.
 azos_ktest::ktest_late! {
     fn fork_gives_the_child_only_the_ranges_that_say_so_on_every_isa() {
         use azos_arch_api::MemType;
@@ -3108,8 +2819,8 @@ azos_ktest::ktest_late! {
         let (shared, own) = (pmm::alloc_page().map_err(|_| "no frame")?, pmm::alloc_page().map_err(|_| "no frame")?);
         let (sp, op) = (shared.as_usize(), own.as_usize());
         let free_frames = || {
-            let _ = pmm::free_page(shared);
-            let _ = pmm::free_page(own);
+            pmm::free_page(shared);
+            pmm::free_page(own);
         };
         let pt = match vmm::create_pagetable() {
             Ok(pt) => pt,
@@ -3167,12 +2878,8 @@ azos_ktest::ktest_late! {
     }
 }
 
-// A locked row's region is the row's for the whole boot and every instance maps
-// the same frames: an exec's admission records the region in the new space and
-// writes none of its bytes, so a refused exec (the row's instance is taken, a
-// budget, a stack) leaves a live instance's data alone; the commit zeroes it.
-// Needs Kconfig LOCKED_HUGE_LEAVES (riscv64's gate row builds it). Runtime
-// canary `arena-zero-early`: the admission zeroes the region.
+// Admission must not write the region, or a refused exec wipes a live instance. The commit zeroes it.
+// Canary `arena-zero-early`: the admission zeroes the region.
 azos_ktest::ktest_late! {
     fn locked_region_is_not_zeroed_by_admission() {
         use azos_mm::{addr, aspace, vmm};
@@ -3215,11 +2922,8 @@ azos_ktest::ktest_late! {
     }
 }
 
-// A private anonymous page's state is its object's slot, and its leaf a cache
-// of it: a fault on a page whose leaf was cleared while its slot still names
-// its frame installs that frame again, with its bytes. Canary
-// `mm-pte-truth-canary`: the fault believes the empty leaf and supplies a zero
-// page.
+// The slot is the page's state; the leaf is a cache. A cleared leaf is refilled from the slot, with its bytes.
+// Canary `mm-pte-truth-canary`: the fault believes the empty leaf and supplies a zero page.
 azos_ktest::ktest_late! {
     fn anon_fault_decides_from_the_slot_not_the_leaf() {
         use azos_mm::{addr, aspace, pager, vmm};
@@ -3258,12 +2962,7 @@ azos_ktest::ktest_late! {
     }
 }
 
-// A fork clones the parent's anonymous objects (`pager::fork_clone`): over a
-// 4 MiB heap touched whole, the child maps each of the parent's frames with one
-// more reference, both leaves read-only, and a store by either side breaks the
-// share for it alone. Canary `cow-shared-write-canary`: the clone keeps the
-// write permission, so the parent's store finds no copy-on-write leaf to break
-// and lands in the frame the child maps.
+// Canary `cow-shared-write-canary`: the clone stays writable, so the parent's store lands in the child's frame.
 azos_ktest::ktest_late! {
     fn fork_clone_shares_each_frame_read_only() {
         use azos_mm::{addr, aspace, cow, pager, vmm};
@@ -3338,10 +3037,7 @@ azos_ktest::ktest_late! {
     }
 }
 
-// The capability tables are a security cache: a table comes from the retained
-// cell cache, a freed cell is never reissued as another type and another
-// type's object is refused. Canary `cap-table-cross-type-canary`: tables come
-// from a cache of another type.
+// Canary `cap-table-cross-type-canary`: tables come from a cache of another type.
 azos_ktest::ktest_late! {
     fn cap_table_cache_is_type_stable() {
         use azos_caps::cap_store::{table_addr, TableCell, CELL_CACHE};
@@ -3365,10 +3061,8 @@ azos_ktest::ktest_late! {
     }
 }
 
-// The tasks are a security cache too: a slot's task is made from the retained
-// task cache on the slot's first use and kept for the boot, so a reader that
-// still holds a reaped slot's index reads a task. Canary
-// `task-cross-type-canary`: tasks come from a cache of another type.
+// A slot's task is kept for the boot, so a reaped index still reads a task.
+// Canary `task-cross-type-canary`: tasks come from a cache of another type.
 azos_ktest::ktest_late! {
     fn task_slots_hold_tasks_from_the_task_cache() {
         use azos_sched::scheduler::{task_addr, task_from_task_cache};
@@ -3398,8 +3092,7 @@ azos_ktest::ktest_late! {
     }
 }
 
-// Canary `kmem-preload-canary` (preload off): the boot caches are not filled
-// and sealed.
+// Canary `kmem-preload-canary`: preload is off, so the boot caches are not filled and sealed.
 azos_ktest::ktest_late! {
     fn kmem_preload_fills_and_seals_the_boot_caches() {
         if !azos_mm::cache::PRELOAD { return Err("the boot caches are not preloaded"); }
@@ -3407,13 +3100,7 @@ azos_ktest::ktest_late! {
     }
 }
 
-// An exec keeps what the Domain's objects hold in its budget. The Domain of
-// this task holds a MemObj of 4 pages (charged to it at create); the budget
-// reset an exec's `set_current_user_info` makes (`domain::reset_budget`, which
-// asks the retained hook `azos_ipc::exec_retained_pages` registered at boot) must
-// leave those 4 in the count, so that the release that comes later lands on
-// them. The real hook over the real object table; the exec's admission and
-// install around it are in the host rows (sched-wake-tests domain_tests).
+// `reset_budget` asks `exec_retained_pages`, so the reset keeps object pages and the later release matches.
 // Canary `budget-exec-zeroes-canary`: the reset keeps nothing.
 azos_ktest::ktest_late! {
     fn budget_exec_keeps_the_object_pages() {
@@ -3441,11 +3128,8 @@ azos_ktest::ktest_late! {
     }
 }
 
-// A real-time thread pins its whole group's memory: reclaim leaves alone what
-// a process maps when any thread of the process is real-time, not only the
-// leader (`azos_sched::group::any_member`, `Host::pins_memory`). The member is
-// real-time (priority 5), the test's own task, the leader, is not. Canary
-// `group-pin-leader-only-canary`: only the leader is asked.
+// Reclaim skips what a process maps when any member is real-time, not only the leader. This leader is not.
+// Canary `group-pin-leader-only-canary`: only the leader is asked.
 static PIN_MEMBER_TID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static PIN_GO: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -3495,10 +3179,8 @@ azos_ktest::ktest_late! {
     }
 }
 
-// Whether a process pins memory asks its group's members, not every task slot:
-// reclaim asks it for every holder of every page it takes, under the object
-// table's lock (`azos_sched::group::any_member`). Canary
-// `group-member-scan-canary`: every slot is looked at.
+// Reclaim asks this under the object-table lock, so it must not walk every task slot.
+// Canary `group-member-scan-canary`: every slot is looked at.
 azos_ktest::ktest_late! {
     fn a_group_is_asked_about_its_members_only() {
         use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
@@ -3529,17 +3211,11 @@ azos_ktest::ktest_late! {
     }
 }
 
-// The Domain-lock admission of an exec into a `mem = "locked"` row
-// (`azos_sched::process::admit_domain_lock`, run by `exec_admit`) locks the
-// caller's Domain before the exec commits; with nothing out it is not refused.
-// It runs in a task of its own, with a Domain of its own, so the ktest task's
-// Domain is never locked or restored. The order and the refusal are the host
-// suite's rows (`pager::admit_domain_lock`). Canary
-// `exec-domain-lock-skipped-canary`: the admission does not lock.
+// Own task and Domain, so the ktest Domain stays untouched. Nothing out, so admission is not refused.
+// Canary `exec-domain-lock-skipped-canary`: the admission does not lock.
 static ADMIT_DONE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// Bits of [`ADMIT_DONE`]: the task ran, had a Domain of its own, found it
-/// unlocked, was admitted, found it locked after.
+/// Bits of [`ADMIT_DONE`]: ran, own Domain, was unlocked, admitted, locked after.
 const ADMIT_RAN: u32 = 1;
 const ADMIT_OWN: u32 = 2;
 const ADMIT_WAS_OPEN: u32 = 4;
@@ -3590,10 +3266,8 @@ azos_ktest::ktest_late! {
     }
 }
 
-// A priority inheritance boost into the real-time band does not pin a thread's
-// memory: only its own (base) priority does, which an admission sets and which
-// brings its pages back (`azos_sched::thread_pins_memory`). Canary
-// `pin-effective-priority-canary`: the boosted priority is read.
+// Only the base priority pins. A boost must not, while the thread's pages are still out.
+// Canary `pin-effective-priority-canary`: the boosted priority is what is read.
 azos_ktest::ktest_late! {
     fn a_boosted_thread_does_not_pin_memory() {
         use core::sync::atomic::Ordering::{Acquire, Release};

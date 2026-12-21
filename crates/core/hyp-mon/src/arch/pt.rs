@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Kernel-half page tables. `pt_lock_pool` checks every word in the pool and
-//! makes it read-only for the host. After that a word changes only through
-//! `pt_set`, which checks it, keeps the level each pool page serves, and
-//! refuses a change to a slot that maps the locked image or leads to one.
 //! Canaries: `hyp-pt-pool-open-canary` leaves the pool writable,
 //! `hyp-pt-check-skip-canary` writes whatever it is asked.
 
@@ -19,12 +15,11 @@ use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 const LEVELS: usize = pte_fmt::LEVELS;
 
 static ONCE: AtomicU64 = AtomicU64::new(0);
-/// The pool `[base, end)` and its granule, published once the pool is read-only.
+/// Pool `[base, end)` and its granule. Published once the pool is read-only.
 static POOL: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static SHIFT: AtomicU64 = AtomicU64::new(0);
 static READY: AtomicU64 = AtomicU64::new(0);
-/// The kernel half's `TTBR1_EL1` root and the `TCR_EL1` the pool was locked
-/// under, which every PE that pins afterwards must have.
+/// Kernel half's `TTBR1_EL1` root and the `TCR_EL1` captured at the lock. Every PE that pins later has to match them.
 static LOCKED_TTBR1: AtomicU64 = AtomicU64::new(0);
 static LOCKED_TCR: AtomicU64 = AtomicU64::new(0);
 static LOCKED_SCTLR: AtomicU64 = AtomicU64::new(0);
@@ -49,8 +44,7 @@ fn in_pool(pa: u64, base: u64, end: u64, shift: u32) -> bool {
     pa >= base && pa < end && (pa - base) % (1 << shift) == 0
 }
 
-/// Check the table at `pa` and everything below it, tagging pages on the way.
-/// `Ok(true)`: it maps the image, or leads to a table that does.
+/// True when the page maps the image, or leads to a table that does.
 fn scan(pa: u64, level: usize, base: u64, end: u64, shift: u32, image: &[[u64; 2]]) -> Result<bool, &'static str> {
     let idx = page_index(pa, base, shift);
     claim_tag(idx, level)?;
@@ -74,8 +68,7 @@ fn scan(pa: u64, level: usize, base: u64, end: u64, shift: u32, image: &[[u64; 2
     Ok(has_image)
 }
 
-/// An unscanned pool page that is not empty. Linking it would publish words
-/// nothing checked.
+/// An unscanned pool page that still holds words would publish entries nothing has checked.
 fn unreached_not_empty(base: u64, pages: u64, shift: u32) -> bool {
     (0..pages as usize).any(|i| {
         let words = (0..1u64 << (shift - 3)).map(|w| {
@@ -86,7 +79,6 @@ fn unreached_not_empty(base: u64, pages: u64, shift: u32) -> bool {
     })
 }
 
-/// The registers the pool was locked under, once it is locked.
 pub fn locked_regs() -> Option<Locked> {
     (READY.load(Ordering::Acquire) != 0).then(|| Locked {
         ttbr1: LOCKED_TTBR1.load(Ordering::Relaxed),
@@ -95,15 +87,12 @@ pub fn locked_regs() -> Option<Locked> {
     })
 }
 
-/// After the pool lock, this PE's `TTBR1_EL1`, `TCR_EL1`, and `SCTLR_EL1` are
-/// not the locked ones.
+/// After the pool lock, this PE's `TTBR1_EL1`, `TCR_EL1`, or `SCTLR_EL1` differs from the locked value.
 pub fn pe_error() -> Option<&'static str> {
     pe_regs_error(pin::walk_regs(), locked_regs()?)
 }
 
-/// Secondary or resume entry after the pool lock: install the locked
-/// `TTBR1_EL1` and `TCR_EL1` and trap writes to them before EL1 runs, so the
-/// kernel's copy in writable data does not reach the MMU.
+/// Install the locked `TTBR1_EL1` and `TCR_EL1`, and trap writes to them, before EL1 runs. The kernel's copy sits in writable data and must not reach the MMU.
 pub fn enter_pe() {
     let Some(plan) = entry_plan(locked_regs()) else { return };
     // SAFETY: this PE's EL1 registers, set while it is at EL2 and its MMU is off.
@@ -111,22 +100,21 @@ pub fn enter_pe() {
     pin::arm_entry();
 }
 
-/// The locked pool's `[start, end)`; empty until the pool lock has landed.
+/// Locked pool `[start, end)`. Empty until the pool lock has landed.
 pub fn pool_range() -> [u64; 2] {
     if READY.load(Ordering::Acquire) == 0 { return [0; 2]; }
     [POOL[0].load(Ordering::Relaxed), POOL[1].load(Ordering::Relaxed)]
 }
 
-/// `pt_lock_pool(pool_pa, pages | page_shift << 32, root_pa)`.
+/// `packed` is `pages` in the low half and `page_shift` above bit 32.
 pub fn lock_pool(pool_pa: u64, packed: u64, root_pa: u64) -> i64 {
     let (pages, shift) = (packed & 0xffff_ffff, packed >> 32);
     let image = s2::image();
     let (shift64, shift) = (shift, shift as u32);
-    // Read only after `pt_pool_error` has bounded the three.
+    // Wrapping math. `pt_pool_error` has to bound the base, the page count, and the shift before `end` is a real range.
     let end = pool_pa.wrapping_add(pages.wrapping_shl(shift));
     let mut live = None;
-    // Latched once the pool, the live registers, and the walk are accepted. A
-    // refusal of what the kernel passed leaves the lock free.
+    // Latched only after the pool, the live registers, and the walk are accepted. Rejecting the kernel's arguments leaves the lock free.
     if let Some(e) = latch_after(&ONCE, || {
         if !s2::locked() || crate::PES_UP.load(Ordering::Acquire) > 1 { return Some(DENIED); }
         if s2::with_guard_ram(|guarded, ram, hole, hole_end| {
@@ -171,7 +159,7 @@ pub fn lock_pool(pool_pa: u64, packed: u64, root_pa: u64) -> i64 {
     OK
 }
 
-/// `pt_set(entry_pa, expected, new, level) -> (status, observed)`.
+/// `(status, observed)`. A race reports the word now in the slot.
 pub fn set(entry_pa: u64, expected: u64, new: u64, level: u64) -> (i64, u64) {
     if READY.load(Ordering::Acquire) == 0 { return (DENIED, 0); }
     let (base, end, shift) = (POOL[0].load(Ordering::Relaxed), POOL[1].load(Ordering::Relaxed), SHIFT.load(Ordering::Relaxed) as u32);

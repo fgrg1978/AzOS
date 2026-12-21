@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! H-extension primitives. The kernel is HS. A guest is VS or VU: `vsatp` plus G-stage. Guest FP is not provided.
+//! H-extension primitives. The kernel runs in HS. A guest is VS or VU, with `vsatp` and a G-stage. Guest FP is left off.
 
 pub mod csr;
 pub mod enter;
@@ -21,7 +21,7 @@ use enter::GuestFrame;
 use fault::{FaultInsn, MemKind};
 use gstage::{GPerms, GStage, MapError, Mode, PageSize};
 
-/// Sv39x4, 41 bits of guest-physical space. Sv48x4 is a mode `hgatp` may refuse; moving to it is a [`gstage::mode_supported`] probe and a new constant.
+/// Sv39x4, 41 bits of guest physical. `hgatp` can reject Sv48x4, so switching is a [`gstage::mode_supported`] probe and a new constant.
 const MODE: Mode = Mode::Sv39x4;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -44,7 +44,7 @@ impl gstage::TableMem for Tables<'_> {
     }
 }
 
-/// The read-only view a software walk needs.
+/// Shared tables for a software walk. Alloc and write do nothing.
 struct View<'a>(&'a dyn StageTableMem);
 
 impl gstage::TableMem for View<'_> {
@@ -58,7 +58,7 @@ impl gstage::TableMem for View<'_> {
     fn write(&mut self, _table: u64, _index: usize, _pte: u64) {}
 }
 
-/// `GStage` has no constructor from a root, so a table made earlier is picked up by "allocating" that root once.
+/// `GStage` only adopts a root via `alloc`, so this hands the existing root back once.
 struct Reattach(u64);
 
 impl gstage::TableMem for Reattach {
@@ -87,7 +87,7 @@ fn stage_error(e: MapError) -> StageError {
     }
 }
 
-/// A guest page is readable always; write and execute as asked.
+/// A guest page stays readable. Write and execute follow the request.
 const fn gperms(p: StagePerms) -> GPerms {
     match (p.write, p.exec) {
         (false, false) => GPerms::RO,
@@ -202,7 +202,7 @@ impl Hypervisor for HvImpl {
     }
 }
 
-/// A guest on Sstc: the deadline is its `vstimecmp` (where its `stimecmp` writes land), so the hart raises `VSTIP` and the monitor keeps no timer line. `true` when that call was answered.
+/// On Sstc, a `stimecmp` write lands in `vstimecmp` and the hart raises `VSTIP`, so the monitor keeps no timer line. Returns true when the call was that write.
 fn serve_sstc_timer(ctx: &mut GuestCtx) -> bool {
     let mut st = guest::load(ctx);
     let call = sbi::SbiCall::from_frame(&st.frame);
@@ -217,16 +217,16 @@ fn serve_sstc_timer(ctx: &mut GuestCtx) -> bool {
     true
 }
 
-/// The length of `ecall`: the guest resumes after it.
+/// `ecall` is 4 bytes. The guest resumes after it.
 const SBI_ECALL_LEN: u8 = 4;
 
-/// [`Hypervisor::decode_exit`], also the vCPU entry's own decode.
+/// Decode shared by [`Hypervisor::decode_exit`] and vCPU entry.
 pub(crate) fn decode_common(raw: &RawExit) -> CommonExit {
     let [stval, htval, htinst, hstatus] = raw.info;
     match fault::decode(raw.code, stval, htval, htinst, hstatus) {
         fault::Exit::Interrupt(_) => CommonExit::HostInterrupt,
         fault::Exit::VsEcall => CommonExit::Hypercall,
-        // `wfi` under `hstatus.VTW`; every other trapped instruction is a CSR or fence access the monitor has no use to tell apart.
+        // `wfi` under `hstatus.VTW`. Anything else trapped here is a CSR or fence access, and those are not split apart.
         fault::Exit::VirtualInstruction { insn } if insn == INSN_WFI => CommonExit::Wait,
         fault::Exit::VirtualInstruction { .. } => CommonExit::Other(csr::EXC_VIRTUAL_INSTRUCTION),
         fault::Exit::Exception(c) => CommonExit::Other(c),
@@ -237,7 +237,7 @@ pub(crate) fn decode_common(raw: &RawExit) -> CommonExit {
                 gstage::Access::Store => StageAccess::Write,
             };
             match f.insn {
-                // A plain load or store: the hardware did the decoding.
+                // Plain integer load or store. Hardware already decoded it.
                 FaultInsn::Mem(m) if !m.fp && m.kind != MemKind::Atomic => CommonExit::Mmio(MmioAccess {
                     gpa: f.gpa,
                     size: m.width,
@@ -251,18 +251,17 @@ pub(crate) fn decode_common(raw: &RawExit) -> CommonExit {
     }
 }
 
-/// The guest is the one `ctx` names, so `hgatp` is built from its tables and VM id, not from whatever this hart ran last.
+/// Fence the guest `ctx` names. Build `hgatp` from its tables and VMID, not from whoever this hart ran last.
 pub fn remote_fence_on(hart: &mut dyn sbi::Hart, ctx: &GuestCtx, fence: &RemoteFence) {
     if let Ok(g) = stage_of(&ctx.s2) {
         sbi::execute_on(hart, g.hgatp(ctx.vmid), fence);
     }
 }
 
-// A vCPU's register frame is `GuestCtx::frame`, a `GuestFrame` laid over it. The entry primitive keeps the guest's registers there, and so does the SBI that reads and answers them.
+// `GuestCtx::frame` is a `GuestFrame`. Entry and the SBI path both keep the guest registers there.
 const _: () = assert!(
     core::mem::size_of::<GuestFrame>() <= core::mem::size_of::<[u64; azos_arch_api::GUEST_FRAME_WORDS]>()
         && core::mem::align_of::<GuestFrame>() <= core::mem::align_of::<u64>()
 );
 
-/// `wfi`.
 const INSN_WFI: u64 = 0x1050_0073;

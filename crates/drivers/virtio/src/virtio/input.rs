@@ -39,7 +39,10 @@
 
 // The vf2 and k1 boards carry no virtio-input device: `init_at` below refuses
 // every window, and the bring-up it would call is not reachable.
-#![cfg_attr(any(feature = "starfive", feature = "spacemit"), allow(unused_imports, dead_code))]
+#![cfg_attr(
+    any(feature = "starfive", feature = "spacemit"),
+    allow(unused_imports, dead_code, reason = "starfive and spacemit skip MMIO input setup while pci still uses the shared driver")
+)]
 
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use azos_drvkit::Mmio;

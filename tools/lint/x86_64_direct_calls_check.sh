@@ -99,7 +99,7 @@ check() { # check <ELF>: the verdict on stdout, the exit status as above
 if [ "${1:-}" = --self-test ]; then
     CC="${CC:-clang}"
     command -v "$CC" >/dev/null 2>&1 || { echo "x86_64_direct_calls_check: --self-test needs an assembler ($CC)" >&2; exit 2; }
-    t="$(mktemp -d)"; trap 'rm -rf "$t"' EXIT
+    t="$(mktemp -d "${TMPDIR:-/tmp}/x86_64_direct_calls_check.XXXXXX")"; trap 'rm -rf "$t"' EXIT
     LLD="${LLD:-$(dirname "$OBJDUMP")/rust-lld}"
     [ -x "$LLD" ] || { echo "x86_64_direct_calls_check: --self-test needs a linker: $LLD" >&2; exit 2; }
     asm() { # asm <name> <body>: a linked x86_64 ELF at $t/<name>.o (slot addresses are final)

@@ -1,17 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The security records (Kconfig `SEC_LOG`): the decision records of the
-//! security rules, copied into the record substrate's security ring within a
-//! rate cap. Behind the `security` feature: the substrate and the sealed log
-//! need 64-bit atomics, and AzOS-micro (riscv32imac) builds this crate
-//! without them.
+//! Security records (`SEC_LOG`): the decision records of the security rules, copied into the security ring within a rate cap.
+//! Behind the `security` feature: the substrate and the sealed log need 64-bit atomics, and AzOS-micro (riscv32imac) builds this crate without them.
 
 use super::*;
 
 pub use azos_seclog::Class as SecClass;
 
-/// The rules whose records are security records, and their class.
-const SECURITY_RULES: [(Rule, SecClass); 23] = [
+const SECURITY_RULES: [(Rule, SecClass); 24] = [
     (Rule::AudioCapture, SecClass::Microphone),
     (Rule::CamCapture, SecClass::Camera),
     (Rule::EnvelopeEgress, SecClass::Egress),
@@ -31,14 +27,13 @@ const SECURITY_RULES: [(Rule, SecClass); 23] = [
     (Rule::UsbAuthorize, SecClass::Usb),
     (Rule::HardeningFallback, SecClass::Hardening),
     (Rule::Partition, SecClass::Hardening),
+    (Rule::DmaGate, SecClass::Hardening),
     (Rule::EstopRelease, SecClass::Safety),
     (Rule::SafeState, SecClass::Safety),
     (Rule::EffectDeadline, SecClass::Safety),
     (Rule::SafetyLine, SecClass::Safety),
 ];
 
-/// [`Rule::security_class`] of a stored record's rule number: what a reader
-/// of the records (`azos_decisions`) has.
 pub const fn security_class_of(rule: u8, n0: u64) -> Option<SecClass> {
     let limited = rule == Rule::RefusalLimited as u8;
     let r = if limited { n0 } else { rule as u64 };
@@ -52,9 +47,7 @@ pub const fn security_class_of(rule: u8, n0: u64) -> Option<SecClass> {
     None
 }
 
-/// The security rules whose record's subject is a task id: their events
-/// carry its lineage. Another rule's subject is a row, a port, a stage or a
-/// Domain, which a task id lookup would misname.
+/// Rules whose subject is a task id, so their events carry its lineage. A row, a port, a stage or a Domain would be misnamed by that lookup.
 const TASK_SUBJECT: [Rule; 9] = [
     Rule::AudioCapture,
     Rule::CamCapture,
@@ -68,7 +61,6 @@ const TASK_SUBJECT: [Rule; 9] = [
 ];
 
 impl Rule {
-    /// Is a record of this rule about a task, its subject the task's id?
     pub const fn subject_is_task(self) -> bool {
         if cfg!(feature = "canary-lineage-any-subject") {
             return true;
@@ -83,25 +75,20 @@ impl Rule {
         false
     }
 
-    /// The class of the sealed security log (Kconfig `SEC_LOG`) a record of
-    /// this rule belongs to, every verdict alike; `n0` is the record's first
-    /// number, which names the rule a [`Rule::RefusalLimited`] report held
-    /// back. `None`: not a security record.
+    /// Sealed-log class of a record of this rule, every verdict alike. `None`: not a security record.
+    /// `n0` is the record's first number, the rule a [`Rule::RefusalLimited`] report held back.
     pub const fn security_class(self, n0: u64) -> Option<SecClass> {
         security_class_of(self as u8, n0)
     }
 }
 
-/// Security records copied, and held back by the rate cap, by class
-/// (`azos_seclog::CLASSES`): the sealer's account of what a loss was.
+/// Records copied, and held back by the rate cap, by class: the sealer's account of a loss.
 static SEC_COPIED: [core::sync::atomic::AtomicU32; azos_seclog::CLASSES] =
     [const { core::sync::atomic::AtomicU32::new(0) }; azos_seclog::CLASSES];
 static SEC_HELD: [core::sync::atomic::AtomicU32; azos_seclog::CLASSES] =
     [const { core::sync::atomic::AtomicU32::new(0) }; azos_seclog::CLASSES];
 
-/// The security records copied so far and those the rate cap held back,
-/// by class; a copy is counted once its record is in the ring. Also the
-/// subjects the cap held back most since boot, `(subject, count)`.
+/// Records copied (once the record is in the ring) and held back, by class, plus the subjects held most since boot, `(subject, count)`.
 pub fn security_tally() -> (
     [u32; azos_seclog::CLASSES],
     [u32; azos_seclog::CLASSES],
@@ -116,21 +103,8 @@ pub fn security_tally() -> (
     t
 }
 
-/// The security records' rate cap (Kconfig `SEC_LOG_PER_S`): a bucket for
-/// the classes a task can raise in a loop (capability denials, the decision
-/// layer's reports of them, egress, logins, microphone records), a quarter of
-/// it for each of the first two and half of it for the others, a quarter of
-/// that for each subject (the record's bucket: its Domain where the caller
-/// names it), and half of it for each subject across them, so a flood of one
-/// class or one application leaves the others room. Image loads and camera
-/// attaches, which a task raises once per exec or attach, have a share of the
-/// whole's rate and a subject's quarter of it. The other classes (update,
-/// USB, hardening) are kernel-driven and have a quarter of the rate each; no
-/// class spends another's, and the classes of a share of their own do not
-/// spend the bucket. A record costs 1000 of the bucket's tokens and 4000 of a
-/// share's, both refilled at the whole's rate: no division drops a
-/// remainder, and the time the tokens did not account for is kept for the
-/// next call.
+/// Rate cap (`SEC_LOG_PER_S`) for classes a task can raise in a loop: a quarter each for capability denials and their reports, half for egress, login and microphone, a quarter of that per subject and half per subject across them.
+/// Image loads and camera attaches, once per exec or attach, take a share of the whole rate and a subject's quarter of it. Update, USB and hardening are kernel-driven and take a quarter each. No class spends another's, and a class with its own share does not spend the bucket. A record costs 1000 bucket tokens and 4000 of a share, both refilled at the whole rate. No division drops a remainder, and untallied time is kept.
 struct SecCap {
     busy: AtomicBool,
     s: core::cell::UnsafeCell<SecTokens>,
@@ -148,15 +122,12 @@ struct SecTokens {
     class: [u64; azos_seclog::CLASSES],
     /// `(class, subject, tokens)`; class 0: free.
     subj: [(u8, u32, u64); SEC_SUBJECTS],
-    /// Egress destinations each subject was last let out to: a socket that
-    /// alternates between them is not a new destination each time.
+    /// Egress destinations each subject was last let out to. A socket that alternates between them is not a new destination each time.
     dests: [(u32, u64); SEC_SUBJECTS],
     next_dest: usize,
     top: [(u32, u32); azos_seclog::Held::SUBJECTS],
     started: bool,
-    /// The full digests whose [`azos_seclog::Image`] record this boot has
-    /// written, the oldest replaced first: a digest that fell out is written
-    /// again, never lost.
+    /// Full digests whose [`azos_seclog::Image`] record this boot has written. The oldest is replaced first, and a digest that fell out is written again.
     images: [[u8; 32]; IMAGES_SEEN],
     images_next: usize,
     images_filled: usize,
@@ -200,19 +171,15 @@ const fn sec_per_subject(class: SecClass) -> bool {
     matches!(class, SecClass::Egress | SecClass::Login | SecClass::Microphone | SecClass::ImageLoad | SecClass::Camera | SecClass::Safety)
 }
 
-/// What the cap says of a record.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SecAdmit {
     Copy,
     Hold,
-    /// An egress admit to a destination the subject was let out to last: no
-    /// new destination, nothing to record.
+    /// An egress admit to a destination the subject was let out to last: no new destination, nothing to record.
     Repeat,
 }
 
-/// The slot of `(key, subject)`'s share. A new subject takes the slot whose
-/// holder has waited longest (the fullest) but `keep`: it starts with a full
-/// share.
+/// Slot of `(key, subject)`. A new subject takes the fullest slot (the one that has waited longest) other than `keep`, and starts with a full share.
 fn sec_slot(t: &mut SecTokens, key: u8, subject: u32, rate: u64, keep: Option<usize>) -> usize {
     if let Some(i) = t.subj.iter().position(|x| x.0 == key && x.1 == subject) {
         return i;
@@ -222,10 +189,8 @@ fn sec_slot(t: &mut SecTokens, key: u8, subject: u32, rate: u64, keep: Option<us
     i
 }
 
-/// Count a record held back against `subject` in the table of the subjects
-/// held most. The subject held least gives its place up and its count on: a
-/// count can only be too high, it never hides a heavy subject, and a count
-/// saturates.
+/// Count a hold against `subject` among the subjects held most. The least-held subject gives up its place and its count.
+/// A count can only be too high, so it never hides a heavy subject, and it saturates.
 #[doc(hidden)]
 pub fn hold_noted(top: &mut [(u32, u32); azos_seclog::Held::SUBJECTS], subject: u32) {
     match top.iter().position(|x| x.0 == subject && x.1 != 0) {
@@ -237,9 +202,8 @@ pub fn hold_noted(top: &mut [(u32, u32); azos_seclog::Held::SUBJECTS], subject: 
     }
 }
 
-/// May a security record of `class` whose bucket is `subject` (a Domain's
-/// key, or the subject itself) be copied now? `dest`: an egress admit's
-/// destination; it counts as the Domain's last only once its record is copied.
+/// May a record of `class` for bucket `subject` (a Domain key, or the subject) be copied now?
+/// `dest` is an egress admit's destination, and counts as the last one only once the record is copied.
 fn sec_admit(class: SecClass, subject: u32, dest: Option<u64>) -> SecAdmit {
     const ONE: u64 = 1000;
     const SHARE: u64 = 4 * ONE;
@@ -311,9 +275,7 @@ fn sec_admit(class: SecClass, subject: u32, dest: Option<u64>) -> SecAdmit {
 }
 
 azos_common::ro_hook! {
-    /// The lineage of live task `tid`: the task that created it and its
-    /// Domain key, `(0, 0)` when it is gone. Loads only: a security copy is
-    /// written from fault and e-stop paths.
+    /// Lineage of live task `tid`: its creator and Domain key, `(0, 0)` when it is gone. Loads only: a copy runs from fault and e-stop paths.
     static LINEAGE: fn(u32) -> (u32, u32);
 }
 
@@ -340,12 +302,8 @@ fn image_first(digest: &[u8; 32]) -> bool {
     })
 }
 
-/// The [`azos_seclog::Image`] record of an exec the kernel admitted
-/// (Kconfig `SEC_LOG_IMAGE`): the image's full digest, the exec record's
-/// basis, and what `about` looks up only for a digest not yet recorded: its
-/// package (zero for a shipped image) and its topology row. Written once a
-/// digest a boot, before the exec's event, so the event's digest prefix
-/// names a record of the same boot.
+/// The [`azos_seclog::Image`] of an exec the kernel admitted (`SEC_LOG_IMAGE`): full digest, the exec's basis, and, for a digest not yet recorded, its package (zero if shipped) and topology row.
+/// Written once a digest a boot, before the exec's event, so the event's digest prefix names a record of the same boot.
 pub fn image_admitted(digest: &[u8; 32], basis: u8, about: impl FnOnce() -> ([u8; 32], u32)) {
     if !(azos_limits::SEC_LOG_IMAGE || cfg!(feature = "canary-image-ignores-option")) || !azos_records::SECURITY {
         return;
@@ -367,9 +325,7 @@ pub fn image_admitted(digest: &[u8; 32], basis: u8, about: impl FnOnce() -> ([u8
     w.publish(&h, |p| p.bytes(0, &r.encode()));
 }
 
-/// Copy a record to the security ring (`azos_seclog`'s event), within the
-/// rate cap; what the cap holds back is counted by class, and the sealer
-/// declares it in the chain.
+/// Copy a record to the security ring within the rate cap. What the cap holds back is counted by class, and the sealer declares it in the chain.
 #[inline(never)]
 pub(super) fn copy(class: SecClass, r: &Receipt, n: [u64; 3], seq: u64) {
     let Receipt { rule, verdict, subject, bucket, .. } = *r;

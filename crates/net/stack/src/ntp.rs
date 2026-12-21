@@ -4,7 +4,6 @@
 //! The server is the lease's option 42 while the lease names one, else Kconfig `NTP_SERVER`. Nothing is sent until one of those is set.
 
 use super::udp;
-use core::sync::atomic::{AtomicU32, Ordering};
 use azos_sync::SpinLock;
 
 const NTP_PORT: u16 = 123;
@@ -24,10 +23,6 @@ const NTP_ORIGINATE_TS_OFFSET: usize = 24;
 const NTP_TS_LEN: usize = 8;
 
 const NTP_STRATUM_OFFSET: usize = 1;
-
-/// FNV-1a for the transmit-timestamp nonce.
-const FNV_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325;
-const FNV_PRIME:        u64 = 0x0000_0100_0000_01B3;
 
 /// Seconds between the NTP epoch (1900-01-01) and the Unix epoch (1970-01-01).
 const NTP_UNIX_EPOCH_OFFSET: u32 = 2_208_988_800;
@@ -93,35 +88,10 @@ impl NtpState {
     }
 }
 
-/// Per-boot counter so two nonces minted in the same tick differ.
-static NONCE_SEQ: AtomicU32 = AtomicU32::new(0);
-
-/// Transmit-timestamp nonce. The entropy pool when seeded, otherwise counters through FNV-1a, not a TRNG.
-/// With the source-address pin, a blind off-path forgery has to guess 64 bits.
-fn new_tx_nonce() -> [u8; NTP_TS_LEN] {
-    let mut pool = [0u8; NTP_TS_LEN];
-    if crate::net_random_fill(&mut pool) {
-        return pool;
-    }
-    let cycles = azos_wcet::read_cycles();
-    let mtime  = azos_time::now();
-    let seq    = NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
-
-    // Wrapping throughout. Release builds keep overflow checks, and a panic here resets the board.
-    let mut h = FNV_OFFSET_BASIS;
-    for b in cycles.to_le_bytes().iter()
-        .chain(mtime.to_le_bytes().iter())
-        .chain(seq.to_le_bytes().iter())
-    {
-        h ^= *b as u64;
-        h = h.wrapping_mul(FNV_PRIME);
-    }
-    h ^= h >> 33;
-    h  = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
-    h ^= h >> 33;
-    h  = h.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
-    h ^= h >> 33;
-    h.to_be_bytes()
+/// Transmit-timestamp nonce. With the source-address pin, a blind off-path forgery has to guess 64 bits. `None` until the pool is seeded.
+fn new_tx_nonce() -> Option<[u8; NTP_TS_LEN]> {
+    let mut nonce = [0; NTP_TS_LEN];
+    crate::net_random_fill(&mut nonce).then_some(nonce)
 }
 
 static NTP: SpinLock<NtpState> = SpinLock::new(NtpState::new());
@@ -242,7 +212,7 @@ pub fn status() -> Status {
 }
 
 /// Synchronize the wall clock, calling `yield_fn` each poll.
-/// Unix seconds on success, or 0 on failure and when no server is configured.
+/// Unix seconds on success, or 0 on failure, with no server configured, and before the pool is seeded.
 pub fn ntp_sync_with_yield(yield_fn: fn()) -> u32 {
     let (mac, our_ip, server) = {
         let ntp = NTP.lock();
@@ -256,7 +226,8 @@ pub fn ntp_sync_with_yield(yield_fn: fn()) -> u32 {
 
     for attempt in 0..NTP_MAX_RETRIES {
         // A fresh nonce per attempt, so a late reply to attempt N is not accepted as the reply to N+1.
-        let nonce = new_tx_nonce();
+        // Unseeded: no request and no failure counted; the next period asks again.
+        let Some(nonce) = new_tx_nonce() else { return 0 };
         pkt[NTP_TRANSMIT_TS_OFFSET..NTP_TRANSMIT_TS_OFFSET + NTP_TS_LEN]
             .copy_from_slice(&nonce);
 

@@ -1,0 +1,102 @@
+# The kernel's compile-time test hooks (kernel/Cargo.toml features named as
+# a smoke, canary, probe, ... that no Kconfig symbol owns): what a build
+# selection may still add by name (tools/build/kconfig_to_cargo.py --select). F6
+# moves each `pending` one to a runtime name armed by the kernel command line
+# (`canary=`, kernel/src/canary_rt.rs), so its row boots the base row's kernel
+# instead of building one; the target is about 40 compile-time features left.
+#
+# The classes that stay compile-time (tools/lint/kconfig_lint.py HOOK_CLASSES):
+# `const` (the canary changes a constant an asm block or a const item takes),
+# `secure-boot` (its kernel enforces secure boot, where canary= is compiled
+# out), `host-shared` (a host-test crate builds the same source with the same
+# feature), and
+# `hot`: a site on the trap, interrupt, syscall, IPC, context-switch, TLB or
+# allocator path, where a runtime `canary!` costs on every pass: one load, one
+# bit test and a branch (3 instructions on riscv64), against a null syscall
+# of 334 instructions (bench-minimal under -icount: 0.9 % a site)
+# and an IPC round trip of about 1,933 (riscv64, Chain E: 0.16 % a
+# site); a cargo feature compiles to nothing. Each such line names the path. tools/lint/kconfig_lint.py checks this list against
+# kernel/Cargo.toml in both directions: a new hook is a runtime name, or a
+# `hot` line here.
+#
+# feature<TAB>class<TAB>why
+chaos-storm-canary	hot	crates/core/sched/src/scheduler/mod.rs: chaos_deadline, on the timer arm path of every tick, in a crate `canary!` does not reach
+ctx-probe	pending	
+freezer-irq-ignored-canary	hot	crates/core/sched/src/freezer.rs: the interrupt top half asks it on every delivery while a suspend freezes
+freezer-no-park-canary	hot	crates/core/sched/src/freezer.rs: the freeze point every return to user mode passes while a suspend freezes
+dispatch-skip-class-canary	hot	crates/core/sched/src/classes.rs: the class set of the walk every context switch takes
+energy-slack-canary	pending	
+energy-switchout-canary	pending	
+energy-util-canary	pending	
+exec-bounce-pi-canary	pending	
+exec-no-dethread-canary	pending	
+exec-no-pid-swap-canary	pending	
+exec-pin-kept-canary	pending	
+exit-irq-masked-canary	hot	crates/core/sched/src/scheduler/lifecycle.rs: task_exit_with_code, the exit path of every task
+exit-satp-canary	pending	
+exit-stale-hart-canary	pending	
+fork-profile	pending	
+fork-row-instance-canary	pending	
+fs-base-cache-canary	pending	
+futex-wake-noop-canary	pending	
+huge-leaves-canary	pending	
+kill-reblock-canary	pending	
+kill-wake-timer-only-canary	pending	
+lat-canary	pending	
+leader-cleartid-canary	pending	
+linux-abi-fp-canary	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
+linux-abi-tag-canary	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
+linux-sigchld-canary	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
+mem-locked-canary	pending	
+mm-lock-yield-canary	hot	crates/core/sched/src/group.rs: mm_lock, taken on every address-space change of a thread group, in a crate `canary!` does not reach
+nr-cpus-clamp-canary	pending	
+orphan-late-adopter-canary	pending	
+orphan-reparent-canary	pending	
+percpu-accessor-race-canary	hot	crates/core/sched/src/scheduler/mod.rs: the per-CPU accessors of the scheduler
+percpu-hazard-canary	hot	crates/core/sched/src/classes.rs: the dispatch-class walk
+percpu-oor-canary	pending	kernel/src/boot/percpu.rs: needs a 256 KiB page-aligned area, which a runtime canary would put in every development image; allocate it from the frame allocator first
+task-cross-type-canary	hot	crates/core/sched/src/scheduler/mod.rs: task_source, on the first use of a task slot (task create path)
+qos-armed-at-canary	hot	crates/core/sched/src/timer_sleepers.rs: every timed sleep
+qos-fire-canary	hot	crates/core/sched/src/timer_sleepers.rs: every timed sleep
+qos-rt-slack-canary	hot	crates/core/sched-core/src/sc.rs: the dispatch-class decision
+eevdf-late-unlink-canary	hot	crates/core/sched/src/scheduler/mod.rs: the order of a removal from a ready list
+eevdf-tree-canary	hot	crates/core/sched/src/eevdf_tree.rs: the least v of a subtree
+eevdf-place-reread-canary	hot	crates/core/sched/src/fairq.rs: the bucket an enqueue links its node under
+eevdf-weight-canary	hot	crates/core/sched/src/eevdf_core.rs: the weight a virtual-time charge divides by
+eevdf-take-unchecked-canary	hot	crates/core/sched/src/fairq.rs: the fair pick's checks against the lists
+eevdf-charge-queued-canary	hot	crates/core/sched/src/fairq.rs: where a requeued task stops being timed
+reap-window-canary	pending	
+robust-list-canary	pending	
+rodata-exec-canary	pending	
+rt-admit-canary	pending	
+rt-band-throttle-canary	hot	crates/core/sched/src/rt.rs: whether the band yields to a ready fair task at the pick
+rt-demote-band-canary	pending	crates/core/sched/src/rt.rs (flush_demote): the sched-rt-util fp-overrun phase goes red with it
+rt-fp-admit-canary	pending	crates/core/sched-core/src/rt_core.rs (rta_ok): an_overloaded_set_is_refused and the fp10 phase go red with it
+rt-cbs-canary	pending	
+rt-edf-canary	pending	
+rt-exempt-canary	pending	
+sched-tick-probe	pending	
+schedctl-no-move-canary	pending	crates/core/syscall/src/schedctl.rs: the ktests schedctl_moves_a_fair_caller_into_rt and _dl go red with it
+pin-reserved-canary	pending	crates/core/sched/src/scheduler/mod.rs (thread_pins_memory): the ktest a_reservation_pins_memory_at_a_fair_priority goes red with it
+rt-self-declare-unowned-canary	pending	crates/core/sched/src/rt/declare.rs (declare): the ktest a_self_declared_spinner_is_demoted_and_cannot_declare_again goes red with it
+subreaper-mark-canary	pending	
+thread-regs-canary	pending	
+threads-late-start-canary	pending	
+threads-no-cleartid-canary	pending	
+threads-private-table-canary	pending	
+threads-tls-canary	pending	
+donation-stale-slot-canary	hot	crates/core/sched/src/scheduler/donation.rs: TaskDonation::holds, on every fast-IPC call that donates (the IPC path)
+tid-stamp-canary	hot	crates/core/sched/src/scheduler/wake.rs: still_holds, on every TID-directed wake (two per IPC round trip); a runtime flag there is a load and a branch per wake
+tid-reuse-gen-canary	host-shared	crates/core/sched/src/task.rs: sched_word::reused, also built by tests/host/sched-wake-tests with this feature
+tpidr-foreign-only-canary	pending	
+user-stack-request-canary	pending	
+timer-wake-unbounded-canary	hot	crates/core/sched/src/scheduler/wake.rs: every timer pass of a tick
+timer-rank-canary	hot	crates/core/sched/src/timer_heap.rs: every timer arm
+pi-heap-no-swap-canary	hot	crates/core/sync/src/pi_heap.rs: every wait-graph set operation
+owner-scan-one-hold-canary	hot	crates/core/sync/src/waitgraph.rs: every owner change of a lazy-capable object
+group-pin-leader-only-canary	pending	crates/core/sched/src/group.rs (any_member): the ktest a_real_time_thread_pins_the_memory_of_its_group goes red with it
+exec-domain-lock-skipped-canary	pending	crates/core/sched/src/process.rs (admit_domain_lock): the ktest exec_admission_locks_the_callers_domain goes red with it
+group-member-scan-canary	pending	crates/core/sched/src/group.rs (any_member): the ktest a_group_is_asked_about_its_members_only goes red with it
+pin-effective-priority-canary	pending	crates/core/sched/src/scheduler/mod.rs (thread_pins_memory): the ktest a_boosted_thread_does_not_pin_memory goes red with it
+pi-name-no-generation-canary	host-shared	crates/core/sync/src/pi_names.rs (the PI owner lookup under the futex table), also built by tests/host/sync-tests with this feature
+tp-no-record-canary	hot	crates/core/sched/src/timeprot.rs record_once, on the context-switch path (asid::tp_protect) with interrupts masked, in a crate `canary!` does not reach

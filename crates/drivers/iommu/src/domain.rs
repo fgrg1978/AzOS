@@ -1,17 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! One device's I/O page table. IOVA equals the physical address, so a driver
-//! keeps the addresses it has. A shared page takes the union of the mappings'
-//! permissions until the last one goes.
-//!
-//! The hardware page is the granule. A buffer that shares a page with other
-//! data leaves that data reachable; virtio aligns only what a non-coherent
-//! device requires.
+//! IOVA equals the physical address, so a driver keeps the addresses it has. A shared page holds the union of its mappings' permissions until the last one goes.
+//! The hardware page is the granule. A buffer that shares a page leaves the rest of that page reachable.
 
 use azos_dma::{DmaAddr, DmaError, Direction, DomainKind, DomainOps};
 
 use crate::pgtable::{IoPageTable, Perm, PtError, PtFormat};
-use crate::{DomainMode, Flavour, TableMem, UnitHandle, PAGE};
+use crate::{DomainMode, Flavour, Invalidation, TableMem, UnitHandle, PAGE};
 
 #[derive(Clone, Copy, Debug)]
 struct Entry {
@@ -33,17 +28,25 @@ impl Entry {
     }
 }
 
+/// Requester ids one domain serves: the members of an isolation group.
+pub const MAX_RIDS: usize = 8;
+
 /// One device's translation domain with room for `N` live mappings.
 pub struct IoDomain<const N: usize> {
     dev: u32,
+    rids: [u32; MAX_RIDS],
+    nrids: usize,
     flavour: Flavour,
     unit: &'static dyn UnitHandle,
     mem: &'static dyn TableMem,
     pt: IoPageTable,
     coherent: bool,
     enabled: bool,
-    /// A flush failed. The unit may still hold translations the table no longer has. Never cleared.
+    /// A flush failed. The unit may still hold translations the table no longer has.
     stale: bool,
+    invalidation: Invalidation,
+    /// Unmaps whose flush is still owed (lazy only).
+    deferred: u8,
     entries: [Option<Entry>; N],
 }
 
@@ -66,11 +69,68 @@ impl<const N: usize> IoDomain<N> {
         coherent: bool,
     ) -> Result<Self, DmaError> {
         let pt = IoPageTable::new(fmt, mem).map_err(pt_err)?;
-        Ok(IoDomain { dev, flavour, unit, mem, pt, coherent, enabled: false, stale: false, entries: [None; N] })
+        let mut rids = [0; MAX_RIDS];
+        rids[0] = dev;
+        Ok(IoDomain {
+            dev,
+            rids,
+            nrids: 1,
+            flavour,
+            unit,
+            mem,
+            pt,
+            coherent,
+            enabled: false,
+            stale: false,
+            invalidation: Invalidation::Strict,
+            deferred: 0,
+            entries: [None; N],
+        })
+    }
+
+    /// Strict until told otherwise.
+    pub fn with_invalidation(mut self, invalidation: Invalidation) -> Self {
+        self.invalidation = invalidation;
+        self
+    }
+
+    /// Switch to strict, paying what lazy unmaps left owed. For a domain a ring-3 driver is about to use.
+    pub fn require_strict(&mut self) -> Result<(), DmaError> {
+        self.invalidation = Invalidation::Strict;
+        self.flush_deferred()
+    }
+
+    /// Flush what lazy unmaps left owed. The boot's periodic task calls this every lazy `flush_ms`.
+    pub fn flush_deferred(&mut self) -> Result<(), DmaError> {
+        if self.deferred == 0 {
+            return Ok(());
+        }
+        self.flush()
     }
 
     pub fn dev(&self) -> u32 {
         self.dev
+    }
+
+    /// Serve every id of `rids` through this table (an isolation group); `dev` stays the lead.
+    /// More than [`MAX_RIDS`] distinct ids is `TableFull`. `enable` that cannot take every member back to `Block`
+    /// after one refused says `MaybeMapped`: those members still reach what this table maps.
+    pub fn with_members(mut self, rids: &[u32]) -> Result<Self, DmaError> {
+        for &r in rids {
+            if self.rids[..self.nrids].contains(&r) {
+                continue;
+            }
+            if self.nrids == MAX_RIDS {
+                return Err(DmaError::TableFull);
+            }
+            self.rids[self.nrids] = r;
+            self.nrids += 1;
+        }
+        Ok(self)
+    }
+
+    pub fn members(&self) -> &[u32] {
+        &self.rids[..self.nrids]
     }
 
     pub fn enabled(&self) -> bool {
@@ -80,7 +140,9 @@ impl<const N: usize> IoDomain<N> {
     /// No mapping recorded, and no failed flush (a failed flush may leave translations the table dropped).
     pub fn is_empty(&self) -> bool {
         cfg!(feature = "domain-empty-canary")
-            || (!(self.stale && !cfg!(feature = "domain-stale-canary")) && self.entries.iter().all(Option::is_none))
+            || (!(self.stale && !cfg!(feature = "domain-stale-canary"))
+                && (self.deferred == 0 || cfg!(feature = "owed-empty-canary"))
+                && self.entries.iter().all(Option::is_none))
     }
 
     /// Pages `first..=last` take the union of covering entries, or are unmapped.
@@ -117,11 +179,30 @@ impl<const N: usize> IoDomain<N> {
         }
     }
 
-    /// Flush cached translations of this device. Success clears `stale`: the unit dropped what it held.
+    /// Flush cached translations of this device. Success clears `stale` and the owed flushes: the unit dropped what it held.
     fn flush(&mut self) -> Result<(), DmaError> {
-        let r = self.unit.flush(self.dev).map_err(|_| DmaError::Iommu);
+        let mut r = Ok(());
+        for &rid in &self.rids[..self.nrids] {
+            if self.unit.flush(rid).is_err() {
+                r = Err(DmaError::Iommu);
+            }
+        }
         self.stale = r.is_err();
+        if r.is_ok() && !cfg!(feature = "owed-kept-canary") {
+            self.deferred = 0;
+        }
         r
+    }
+
+    /// A page left the table: flush now, or owe the flush when lazy and the batch is not full.
+    fn retire(&mut self) -> Result<(), DmaError> {
+        if let Invalidation::Lazy { batch, .. } = self.invalidation {
+            if self.deferred + 1 < batch || cfg!(feature = "batch-unbounded-canary") {
+                self.deferred += 1;
+                return Ok(());
+            }
+        }
+        self.flush()
     }
 
     /// Undo a `map` that failed with `why` after writing. Returns `why`, or
@@ -155,7 +236,7 @@ impl<const N: usize> DomainOps for IoDomain<N> {
         self.entries[slot] = Some(entry);
         match self.sync_progress(entry.first_page(), entry.last_page()) {
             (changed, Ok(())) => {
-                if changed && self.flush().is_err() {
+                if (changed || self.deferred > 0) && self.flush().is_err() {
                     return Err(self.take_back(slot, entry, DmaError::Iommu, true));
                 }
                 Ok(DmaAddr(pa))
@@ -176,10 +257,23 @@ impl<const N: usize> DomainOps for IoDomain<N> {
             .position(|e| matches!(e, Some(e) if e.pa == bus.0 && e.len == len))
             .ok_or(DmaError::NotMapped)?;
         let entry = self.entries[slot].take().unwrap();
-        if self.sync_pages(entry.first_page(), entry.last_page())? {
-            self.flush()?;
+        let (changed, walked) = self.sync_progress(entry.first_page(), entry.last_page());
+        if let Err(e) = walked {
+            self.entries[slot] = Some(entry);
+            self.stale |= changed;
+            return Err(e);
         }
-        Ok(())
+        if self.stale {
+            self.flush()
+        } else if changed {
+            self.retire()
+        } else {
+            Ok(())
+        }
+    }
+
+    fn settle(&mut self) -> Result<(), DmaError> {
+        self.flush_deferred()
     }
 
     fn coherent(&self) -> bool {
@@ -201,9 +295,13 @@ impl<const N: usize> DomainOps for IoDomain<N> {
     }
 
     fn enable(&mut self) -> Result<(), DmaError> {
-        self.unit
-            .attach(self.dev, DomainMode::Translate { root_pa: self.pt.root_pa() })
-            .map_err(|_| DmaError::Iommu)?;
+        let mode = DomainMode::Translate { root_pa: self.pt.root_pa() };
+        for i in 0..self.nrids {
+            if self.unit.attach(self.rids[i], mode).is_err() {
+                let kept = self.rids[..i].iter().filter(|&&done| self.unit.attach(done, DomainMode::Block).is_err()).count();
+                return Err(if kept == 0 { DmaError::Iommu } else { DmaError::MaybeMapped });
+            }
+        }
         self.enabled = true;
         Ok(())
     }

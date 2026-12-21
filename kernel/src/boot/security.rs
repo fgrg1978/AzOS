@@ -39,7 +39,9 @@ pub(crate) fn report_security() {
 
     kprintln!("[SEC] Stack canary: {}, fingerprint {:06x} — {}",
         if azos_sched::scheduler::stack_canary() == azos_sched::STACK_CANARY {
-            "fixed (pool unseeded)"
+            "fixed"
+        } else if super::boot_unseeded() {
+            "from the UNSEEDED pool"
         } else {
             "from the entropy pool"
         },

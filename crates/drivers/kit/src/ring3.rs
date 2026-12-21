@@ -1,52 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The ring-3 host of [`Irq`] and [`Dma`]: a driver process's interrupt is a
-//! line (or a message-signalled slot) bound to one of its ports, its DMA
-//! memory physically contiguous objects bound to its `Device` capability.
-//!
-//! [`PortIrq`] and [`Ring3Dma`] hold the contract; the calls they make are a
-//! [`IrqSys`] / [`DmaSys`]: `azos_libsys::device::{KitIrq, KitDma}` (its
-//! feature `drvkit`) in a driver process, a model of the kernel in the host
-//! tests.
-//!
-//! What ring 3 cannot do, and so refuses rather than gets wrong:
-//! * mask a line: the kernel delivers a line mask-until-ACK, so [`PortIrq`]
-//!   holds back the ACK of a delivery that came while masked and gives it at
-//!   the unmask (a level line still asserted then comes again); a
-//!   message-signalled slot cannot be masked at all, and its deliveries while
-//!   masked are dropped, as the kernel's own are;
-//! * maintain the CPU's caches (U-mode cache-block and `dc` instructions are
-//!   closed): [`Ring3Dma::alloc`] refuses a device that does not snoop them.
+//! A driver process takes its interrupt as a line or a message-signalled slot on one of its ports. DMA is physically contiguous objects bound to its `Device` capability.
+//! Lines arrive mask-until-ACK. [`PortIrq`] holds the ACK of a delivery that came in while masked and sends it on unmask; a level still asserted then fires again.
+//! A message-signalled slot cannot be masked. Deliveries while masked are dropped, same as in the kernel. U-mode cache-block and `dc` instructions are closed, so [`Ring3Dma::alloc`] refuses a device that does not snoop.
 
 use crate::{Ack, Direction, Dma, DmaBuf, DmaError, Irq};
 use core::cell::Cell;
 
-/// One event the interrupt's port reported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// The interrupt this driver bound.
+    /// Interrupt this driver bound.
     Irq,
-    /// Something else on the port.
+    /// Some other event on the same port.
     Other,
 }
 
-/// The calls [`PortIrq`] makes.
 pub trait IrqSys {
-    /// The time counter, in nanoseconds.
+    /// Time counter, in nanoseconds.
     fn now_ns(&self) -> u64;
-    /// The next event on the port, or `None` once `deadline_ns` passed (or the
-    /// port failed).
+    /// Next port event, or `None` if `deadline_ns` has passed or the port failed.
     fn next(&self, deadline_ns: u64) -> Option<Event>;
-    /// `DEVICE_IRQ_ACK`; `Err` when nobody binds the line.
+    /// `DEVICE_IRQ_ACK`. `Err` when the line has no binder.
     fn ack(&self) -> Result<Ack, ()>;
 }
 
-/// An interrupt bound to a port.
 pub struct PortIrq<S: IrqSys> {
     sys: S,
     masked: Cell<bool>,
-    /// A delivery came while masked and was not acknowledged: the line is
-    /// still masked by the kernel.
+    /// A delivery arrived while masked and has not been ACKed. The kernel still holds the line masked.
     unacked: Cell<bool>,
 }
 
@@ -87,8 +68,6 @@ impl<S: IrqSys> Irq for PortIrq<S> {
     }
 }
 
-/// A bound object: its handle, where it is mapped, its bus address and length,
-/// and whether the device snoops the CPU's caches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bound {
     pub handle: u32,
@@ -98,18 +77,15 @@ pub struct Bound {
     pub coherent: bool,
 }
 
-/// The calls [`Ring3Dma`] makes.
 pub trait DmaSys {
-    /// The page size objects are made of.
+    /// Page size these objects are made of.
     fn page(&self) -> usize;
-    /// A zeroed physically contiguous object of `pages` pages, mapped into
-    /// this task and bound to the device for `dir`.
+    /// `pages` pages, zeroed and physically contiguous. Mapped into this task and bound to the device for `dir`.
     fn bind(&self, pages: usize, dir: Direction) -> Result<Bound, DmaError>;
-    /// End the device's reach of the object `handle` and release it.
+    /// Drop the device's access to `handle`, then release the object.
     fn unbind(&self, handle: u32) -> Result<(), DmaError>;
 }
 
-/// A buffer of [`Ring3Dma`]: an object the device reaches.
 #[derive(Clone, Copy, Debug)]
 pub struct Ring3Buf {
     cpu: *mut u8,
@@ -131,14 +107,13 @@ impl DmaBuf for Ring3Buf {
     fn len(&self) -> usize {
         self.len
     }
-    /// Nothing: only a coherent device is handed a buffer.
+    /// No-op. A buffer is handed out only to a device that snoops.
     #[inline(always)]
     unsafe fn sync_for_device(&self, _off: usize, _len: usize, _dir: Direction) {}
     #[inline(always)]
     unsafe fn sync_for_cpu(&self, _off: usize, _len: usize, _dir: Direction) {}
 }
 
-/// A device's DMA reach from a driver process: one object per buffer.
 pub struct Ring3Dma<S: DmaSys> {
     sys: S,
 }
@@ -152,7 +127,7 @@ impl<S: DmaSys> Ring3Dma<S> {
 impl<S: DmaSys> Dma for Ring3Dma<S> {
     type Buf = Ring3Buf;
 
-    /// True: a buffer is only handed out for a device that snoops.
+    /// Always true. `alloc` hands out a buffer only when the device snoops.
     fn coherent(&self) -> bool {
         true
     }

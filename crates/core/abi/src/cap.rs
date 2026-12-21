@@ -313,15 +313,11 @@ const _: () = {
     }
 };
 
-/// Capability kinds: the generic objects a task can hold a right to. A
-/// device, a file or a socket is not a kind of its own: it is a *class* of
-/// one of these (`CapType`) or an interface served over an `Endpoint`
-/// (`azos_devif`: a pin, a wheel, a sensor, a partition are badges of
-/// endpoints, their rights the op classes).
+/// Capability kinds: the generic objects a task can hold a right to. A device, file or socket is a
+/// *class* of one (`CapType`) or an interface served over an `Endpoint` (`azos_devif` badges).
 ///
-/// The discriminant is the wire tag: 4 bits of the 6-bit kind field of a
-/// handle (the other 2 are the class), and also the code a capability denial
-/// is written under in the flight recorder.
+/// The discriminant is the wire tag (4 bits of a handle's 6-bit kind field; the other 2 are the
+/// class) and the code a capability denial is recorded under.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 #[non_exhaustive]
@@ -507,6 +503,8 @@ pub mod ty {
     pub const PORT: CapType = CapType::new(CapKind::Port, 0);
     /// A shared-memory region.
     pub const SHM: CapType = CapType::new(CapKind::MemObj, 0);
+    /// Kernel lease tying a file mapping group to its file capability; every op on it is refused.
+    pub const FILE_MAP: CapType = CapType::new(CapKind::MemObj, 1);
     /// An io_ring.
     pub const IORING: CapType = CapType::new(CapKind::Queue, 0);
     /// The right to see every task: minted for one target only, `"tasks"`,
@@ -1215,7 +1213,7 @@ impl<T: CapTarget> Cap<T> {
     /// checks type and generation on every use and answers `CapKind` or
     /// `CapStale`), but the `Cap` then closes a slot it does not stand for.
     #[inline(always)]
-    #[allow(unsafe_code)]
+    #[allow(unsafe_code, reason = "the word was minted by the kernel; the caller's contract is in Safety")]
     pub const unsafe fn from_raw_unchecked(w: u32) -> Self {
         // SAFETY: the caller guarantees `w != 0`.
         Self(unsafe { NonZeroU32::new_unchecked(w) }, PhantomData)
@@ -1281,7 +1279,7 @@ impl<T: CapTarget> CapRef<'static, T> {
     ///
     /// `w` is not zero.
     #[inline(always)]
-    #[allow(unsafe_code)]
+    #[allow(unsafe_code, reason = "the word was minted by the kernel; the caller's contract is in Safety")]
     pub const unsafe fn from_raw_unchecked(w: u32) -> Self {
         // SAFETY: the caller guarantees `w != 0`.
         Self(unsafe { NonZeroU32::new_unchecked(w) }, PhantomData)
@@ -1319,7 +1317,7 @@ extern "Rust" {
 #[cfg(not(feature = "cap-is-copy-canary"))]
 impl<T: CapTarget> Drop for Cap<T> {
     #[inline(always)]
-    #[allow(unsafe_code)]
+    #[allow(unsafe_code, reason = "the kernel entry point takes any word and checks it")]
     fn drop(&mut self) {
         // SAFETY: the definition takes any word; the kernel checks it.
         unsafe { azos_cap_close(self.0.get()) }

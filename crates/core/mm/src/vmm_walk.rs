@@ -525,7 +525,7 @@ fn map_contig_run(pt_phys: usize, va: usize, run_pa: usize, pages: usize, flags:
     Ok(())
 }
 
-/// Without break-before-make each member is compare-and-swapped and the range shot down after. With it, members are parked, shot down with interrupts off, then stored plain. A walker waits in [`l0_read`].
+/// Without break-before-make each member is compare-and-swapped (again on the word found when the MMU changed it first) and the range shot down after. With it, members are parked, shot down with interrupts off, then stored plain. A walker waits in [`l0_read`].
 /// `defer` (no BBM only) skips the shootdown and returns `(first va, pages)` to flush before reusing a frame.
 /// Canary `contig-split-shoots-at-once-canary`: `defer` is not read.
 pub(super) fn break_contig_run(pt_phys: usize, vaddr: usize, slot: *mut u64, defer: bool) -> Option<(usize, usize)> {
@@ -545,10 +545,7 @@ pub(super) fn break_contig_run(pt_phys: usize, vaddr: usize, slot: *mut u64, def
     let member = |k: usize| unsafe { &*(first.add(k) as *const core::sync::atomic::AtomicU64) };
     if !ARCH.block_change_needs_bbm() {
         for k in 0..run {
-            let w = member(k).load(Ordering::Acquire);
-            if ARCH.pte_is_contig(w) {
-                let _ = crate::pt::pt_cas(member(k), w, ARCH.pte_contig_member(w, k));
-            }
+            crate::pt::pt_update(member(k), |w| ARCH.pte_is_contig(w), |w| ARCH.pte_contig_member(w, k));
         }
         if defer && !cfg!(feature = "contig-split-shoots-at-once-canary") {
             return Some((base_va, run));
@@ -561,10 +558,7 @@ pub(super) fn break_contig_run(pt_phys: usize, vaddr: usize, slot: *mut u64, def
     let mut old = [0u64; azos_arch_api::contig::MAX_RUN_PAGES];
     let mut broke = false;
     for k in 0..run {
-        let w = member(k).load(Ordering::Acquire);
-        if ARCH.pte_is_contig(w)
-            && crate::pt::pt_cas(member(k), w, azos_arch_api::PTE_BBM_PARK).is_ok()
-        {
+        if let Some(w) = crate::pt::pt_update(member(k), |w| ARCH.pte_is_contig(w), |_| azos_arch_api::PTE_BBM_PARK) {
             old[k] = w;
             broke = true;
         }

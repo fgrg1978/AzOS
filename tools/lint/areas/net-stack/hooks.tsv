@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Runtime hooks defined in files of this area (tools/lint/hooks_lint.py).
+crates/net/stack/src/estop_tap.rs	ETH_RX	-	extension	e-stop ingress provider through azos_ext_api
+crates/net/stack/src/estop_tap.rs	UDP_RX	-	extension	e-stop ingress provider through azos_ext_api
+crates/net/stack/src/lib.rs	RANDOM_SOURCE	-	trait-pending	NetQueue contract
+crates/net/stack/src/nic_queue.rs	LINK_PEER	-	trait-pending	NetQueue contract
+crates/net/stack/src/nic_queue.rs	SINK	-	trait-pending	NetQueue contract
+crates/net/stack/src/nic_queue.rs	SINK_END	-	trait-pending	NetQueue contract
+crates/net/stack/src/nic_queue.rs	set_hooks	kernel/src/tasks/net_poll.rs	trait-pending	NetQueue contract
+crates/net/stack/src/ntp.rs	EXCHANGE_SINK	-	trait-pending	NetQueue contract
+crates/net/stack/src/ntp.rs	set_exchange_sink	kernel/src/boot/net.rs	trait-pending	NetQueue contract
+crates/net/stack/src/socket.rs	EGRESS_EXEMPT	-	trait-pending	NetQueue contract
+crates/net/stack/src/socket.rs	EGRESS_GATE	-	trait-pending	NetQueue contract
+crates/net/stack/src/socket.rs	EGRESS_LEVEL	-	trait-pending	NetQueue contract
+crates/net/stack/src/tcp.rs	TIMER_KICK	-	trait-pending	NetQueue contract

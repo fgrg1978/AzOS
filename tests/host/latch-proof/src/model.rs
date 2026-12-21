@@ -19,9 +19,8 @@ pub fn armed(word: u64) -> bool {
     word & 1 != 0
 }
 
-/// One step of the adversary: a latch event, a release with an arming, or an
-/// authorised release that names none. `race`: a latch event lands between the
-/// release's check and its write (the hook the release runs in host builds).
+/// One adversary step: activate, a release with an arming, or an authorised release that names none.
+/// `race`: a latch event lands between the release's check and its write (the hook the release runs in host builds).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
     Activate,
@@ -95,23 +94,16 @@ use crate::estop::{
     operator_authority_init, verify_operator_release_for, ReleaseDenial, ReleaseTarget, RELEASE_SIG_BYTES,
 };
 
-/// What the proof is allowed to assume about the signature check: it either
-/// accepts a signature or not. `Sig` is how a run chooses.
+/// Signature the proof may assume is either accepted or not. `Sig` is how a run chooses.
 pub type Sig = [u8; RELEASE_SIG_BYTES];
 
-/// P4 over the shipped nonce floor, for a build with no recorder (dev build:
-/// `accept_signed` takes the in-memory floor alone). `sig1`/`sig2` are what the
-/// peer sends; whether they verify is the signature check's call.
-///
-/// A warrant that was accepted (`Ok`) is spent: any later warrant, for any
-/// target, whose nonce is not strictly newer is refused, whatever its
-/// signature. The same signature replayed is the `n2 == n1` case. Returns
-/// whether the first warrant was accepted.
+/// P4 over the shipped nonce floor, dev build: `accept_signed` takes the in-memory floor alone. Returns whether the first warrant was accepted.
+/// An accepted warrant (`Ok`) is spent: any later warrant, any target, whose nonce is not strictly newer is refused, whatever its signature (`n2 == n1` included).
 pub fn replay_is_refused(t1: ReleaseTarget, n1: u64, sig1: &Sig, t2: ReleaseTarget, n2: u64, sig2: &Sig) -> bool {
     let first = verify_operator_release_for(true, t1, n1, sig1);
     let second = verify_operator_release_for(true, t2, n2, sig2);
     let replay_refused = matches!(second, Err(ReleaseDenial::BadOrReplayedProof));
-    #[allow(unused_variables)]
+    #[allow(unused_variables, reason = "the replay coverage expression reads this result only under cfg(kani)")]
     let second_ok = second.is_ok();
     if first.is_ok() && n2 <= n1 {
         assert!(replay_refused, "P4: a spent nonce was accepted again");
@@ -124,10 +116,8 @@ pub fn replay_is_refused(t1: ReleaseTarget, n1: u64, sig1: &Sig, t2: ReleaseTarg
     first.is_ok()
 }
 
-/// A warrant releases at most the arming it names, and once: verify it, hand
-/// the authority to the release against ANY latch word, then offer the same
-/// warrant again. The latch drops only when it was armed at exactly that
-/// arming, and the second offer is refused.
+/// A warrant releases at most the arming it names, and once: verify it, hand the authority to the release against ANY latch word, then offer the same warrant again.
+/// The latch drops only when it was armed at exactly that arming, and the second offer is refused.
 pub fn warrant_releases_only_its_arming(start_word: u64, arming: u64, nonce: u64, sig: &Sig) {
     proof_set_state(start_word);
     let first = verify_operator_release_for(true, ReleaseTarget::Latch { arming }, nonce, sig);
@@ -151,14 +141,12 @@ pub fn warrant_releases_only_its_arming(start_word: u64, arming: u64, nonce: u64
     }
 }
 
-/// With no operator key provisioned every release is refused, whatever it
-/// offers: there is no "verification skipped" branch.
+/// With no operator key provisioned every release is refused, whatever it offers: there is no "verification skipped" branch.
 pub fn no_key_refuses_everything(t: ReleaseTarget, nonce: u64, sig: &Sig) {
     assert_eq!(verify_operator_release_for(true, t, nonce, sig).err(), Some(ReleaseDenial::NoAuthorityKey));
 }
 
-/// Two warrants with the same nonce: at most one is accepted (the floor's
-/// `fetch_max` decides, so the order the two run in does not matter).
+/// Two warrants with the same nonce: at most one is accepted (the floor's `fetch_max` decides, so the order the two run in does not matter).
 pub fn one_nonce_buys_one_release(t1: ReleaseTarget, t2: ReleaseTarget, nonce: u64, sig: &Sig) {
     let a = verify_operator_release_for(true, t1, nonce, sig).is_ok();
     let b = verify_operator_release_for(true, t2, nonce, sig).is_ok();
@@ -167,18 +155,14 @@ pub fn one_nonce_buys_one_release(t1: ReleaseTarget, t2: ReleaseTarget, nonce: u
 
 use crate::estop::{Held, Release};
 
-/// Every held source's condition set as `held` says (one or none).
 fn assert_held(held: Option<Held>) {
     for h in Held::ALL {
         let _ = h.fires(held == Some(h));
     }
 }
 
-/// P5: a release never leaves the latch clear while a held source asserts its
-/// condition. From `start_word`, with `held` asserted (or none), a warrant for
-/// `arming`: a release that names the current arming clears it with no held
-/// source, and with one takes the next arming instead (modulo 2^63) and leaves
-/// the latch armed; a release that names another arming changes nothing.
+/// P5: a release never leaves the latch clear while a held source asserts its condition.
+/// Naming the current arming clears it with no held source, or takes the next arming (modulo 2^63) and leaves the latch armed. Another arming changes nothing.
 pub fn release_past_a_held_source(start_word: u64, arming: u64, held: Option<Held>) -> Release {
     proof_set_state(start_word);
     assert_held(held);
@@ -211,18 +195,14 @@ pub fn release_past_a_held_source(start_word: u64, arming: u64, held: Option<Hel
     r
 }
 
-/// P4 and P5 over the path a release over AZES and the companion's `PKT_MODE`
-/// both take (`release_by_warrant`: the warrant verified, then the one rule):
-/// the latch reads clear afterwards only when the warrant was accepted, named
-/// the arming the latch was in and no held source asserted; a warrant that was
-/// refused, or named another arming, leaves the word as it was.
+/// P4 and P5 over the path a release over AZES and the companion's `PKT_MODE` both take (`release_by_warrant`: the warrant verified, then the one rule).
+/// The latch reads clear afterwards only when the warrant was accepted, named the arming the latch was in and no held source asserted. A warrant that was refused, or named another arming, leaves the word as it was.
 pub fn release_by_warrant_end_to_end(start_word: u64, arming: u64, nonce: u64, sig: &Sig, held: Option<Held>) {
     release_by_warrant_past(start_word, arming, None, nonce, sig, held);
 }
 
-/// [`release_by_warrant_end_to_end`] with a warrant that may name a held
-/// source to release past (`past`): with the source's pass running (the
-/// stamp of now), it is still evaluated and holds the release back.
+/// [`release_by_warrant_end_to_end`] with a warrant that may name a held source to release past (`past`).
+/// With the source's pass running (the stamp of now), it is still evaluated and holds the release back.
 pub fn release_by_warrant_past(start_word: u64, arming: u64, past: Option<Held>, nonce: u64, sig: &Sig, held: Option<Held>) {
     proof_set_state(start_word);
     assert_held(held);
@@ -249,13 +229,8 @@ pub fn release_by_warrant_past(start_word: u64, arming: u64, past: Option<Held>,
     assert_held(None);
 }
 
-/// P6: a held source no longer evaluated keeps holding a release back, but
-/// for a warrant that names it. From `start_word`, with `held` asserted (its
-/// last pass at `seen`, the release at `now`, the clock both stubs read) and
-/// a warrant for `arming` past `past`: a release that names the current
-/// arming clears past `held` only when `past` names it and its pass is older
-/// than `HELD_DEAD_TICKS` (`ClearedPastDead`, the latch clear); with any
-/// other held source asserted, or a live one, it takes the next arming.
+/// P6: a held source no longer evaluated keeps holding a release back, except for a warrant that names it. `held`'s last pass is `seen`, the release is at `now` (the clock both stubs read).
+/// Naming the current arming clears past `held` only when `past` names it and its pass is older than `HELD_DEAD_TICKS` (`ClearedPastDead`, the latch clear). Any other held source, or a live one, takes the next arming.
 pub fn release_past_a_dead_source(start_word: u64, arming: u64, held: Option<Held>, past: Option<Held>, seen: u64,
                                   now: u64) -> Release {
     proof_set_state(start_word);
@@ -293,16 +268,13 @@ pub fn release_past_a_dead_source(start_word: u64, arming: u64, held: Option<Hel
     r
 }
 
-/// A key is provisioned for the P4 runs (any non-zero key does: the signature
-/// check is the only consumer of it).
+/// A key is provisioned for the P4 runs (any non-zero key does: the signature check is the only consumer of it).
 pub fn provision_key(key: &[u8; 32]) {
     assert!(operator_authority_init(key));
 }
 
-/// `ReleaseAuthority` is neither `Clone` nor `Copy`: a warrant's proof is
-/// consumed by the one release it is handed to. Ambiguity makes this fail to
-/// compile if either impl appears.
-#[allow(dead_code)]
+/// `ReleaseAuthority` is neither `Clone` nor `Copy`: a warrant's proof is consumed by the one release it is handed to.
+/// Ambiguity makes this fail to compile if either impl appears.
 const _AUTHORITY_IS_NOT_CLONE: () = {
     trait AmbiguousIfClone<A> {
         fn probe() {}

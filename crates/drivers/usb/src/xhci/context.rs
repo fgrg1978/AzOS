@@ -24,7 +24,7 @@ pub const SLOT_DEFAULT: u8 = 1;
 pub const SLOT_ADDRESSED: u8 = 2;
 pub const SLOT_CONFIGURED: u8 = 3;
 
-/// DCI of endpoint address `ep` (bit 7 = IN): 1 for endpoint 0, else `2*n + dir_in`.
+/// DCI for endpoint address `ep` (bit 7 means IN). Endpoint 0 is 1; every other endpoint is `2*n + dir`.
 pub fn dci(ep: u8) -> u8 {
     let n = ep & 0x0f;
     if n == 0 {
@@ -131,7 +131,7 @@ pub fn write_ep(buf: &DmaBuf, off: usize, l: &Layout, p: &EpParams) {
     buf.w32(off + 16, p.avg_trb_len as u32 | (p.max_esit & 0xffff) << 16);
 }
 
-/// Change only the max packet size (Evaluate Context after the device descriptor names endpoint 0's).
+/// Patch the max packet size and leave the rest of the endpoint alone. Evaluate Context does this once the device descriptor names endpoint 0.
 pub fn set_ep_mps(buf: &DmaBuf, off: usize, mps: u16) {
     let d1 = buf.r32(off + 4);
     buf.w32(off + 4, (d1 & 0xffff) | (mps as u32) << 16);
@@ -141,27 +141,30 @@ pub fn ep_state(buf: &DmaBuf, off: usize) -> u8 {
     (buf.r32(off) & 7) as u8
 }
 
-/// Slot state and USB device address of a device context's slot context.
+/// Slot state and USB device address from a device context.
 pub fn slot_state(buf: &DmaBuf, off: usize) -> (u8, u8) {
     let d3 = buf.r32(off + 12);
     ((d3 >> 27) as u8, d3 as u8)
 }
 
-/// Interval field for bInterval (xHCI 1.2 §6.2.3.6). High/super interrupt: `bInterval - 1` as a 125 µs exponent. Low/full: milliseconds, as the nearest power of two in 125 µs frames (3..=10).
+/// bInterval as the endpoint interval field (xHCI 1.2 §6.2.3.6).
+/// High-speed and above, interrupt: `bInterval - 1`, a 125 µs exponent.
+/// Low and full speed pass milliseconds, stored as floor(log2) of the 125 µs frame count, clamped to 3..=10.
 pub fn interval_field(speed: Speed, b_interval: u8) -> u8 {
     let b = b_interval.max(1);
     match speed {
         Speed::High | Speed::Super | Speed::SuperPlus => (b - 1).min(15),
         Speed::Low | Speed::Full => {
             let frames = b as u32 * 8;
-            // floor(log2(frames)), clamped to the field's 3..=10.
+            // floor(log2(frames)), clamped to 3..=10.
             let log2 = 31 - frames.leading_zeros();
             log2.clamp(3, 10) as u8
         }
     }
 }
 
-/// Isochronous interval field (xHCI 1.2 §6.2.3.6). bInterval is `2^(b-1)` frames (1 ms at full speed, 125 µs above). The field counts 125 µs, so full speed adds 3 to the exponent.
+/// Isochronous interval field (xHCI 1.2 §6.2.3.6). bInterval means `2^(b-1)` frames: 1 ms at full speed, 125 µs above that.
+/// The field counts 125 µs, so low and full speed add 3 to the exponent.
 pub fn interval_field_isoch(speed: Speed, b_interval: u8) -> u8 {
     let e = b_interval.clamp(1, 16) - 1;
     match speed {

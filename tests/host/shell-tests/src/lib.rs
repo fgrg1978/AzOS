@@ -1,16 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for the console's per-command authority decision.
-//!
-//! Pulls `crates/core/caps/src/authority_policy.rs` by `#[path]`: the real
-//! `azos_recovery` and `azos_ipc` link the scheduler and driver crates and
-//! do not build for the host, and the decision lives in that one small file
-//! so it can be tested here instead of only in QEMU. The ring-3 forms of the
-//! same commands are checked per op by the kernel-hosted interfaces
-//! (`tests/host/syscall-tests`, `power_guards.rs`, `family_guards.rs`).
-//!
-//! Canary: `console-authority-canary` (gate row) checks `ota rollback` and
-//! `config set watchdog_ms` only under the lockdown again.
+//! Console per-command authority. `authority_policy.rs` is included by `#[path]` because `azos_recovery` and `azos_ipc` do not build for the host.
+//! Canary: `console-authority-canary` (gate row) checks `ota rollback` and `config set watchdog_ms` only under the lockdown again.
 
 #[path = "../../../../crates/core/caps/src/authority_policy.rs"]
 pub mod authority_policy;
@@ -20,8 +11,6 @@ mod tests {
     use super::authority_policy::*;
     use azos_devif::key;
 
-    /// The commands that were checked only under the lockdown; every row is
-    /// checked on every build now.
     const WATCHED: [&str; 4] = [CMD_CONFIG_SET, CMD_OTA_ROLLBACK, CMD_OTA_RECV, CMD_OTA_KEYS_APPLY];
     const ALWAYS: [&str; 3] = [CMD_REBOOT, CMD_SHUTDOWN, CMD_OTA_BOOTMETA_REPAIR];
 
@@ -50,11 +39,8 @@ mod tests {
         }
     }
 
-    /// A console that holds no grant cannot roll the OTA slot back nor change
-    /// the watchdog, with the lockdown on or off.
-    ///
-    /// **Canary.** `console-authority-canary`: the two rows are checked only
-    /// under the lockdown, so the lockdown-off assertions go red.
+    /// No grant: cannot roll the OTA slot back or change the watchdog, lockdown on or off.
+    /// **Canary.** `console-authority-canary`: the two rows are checked only under the lockdown, so the lockdown-off assertions go red.
     #[test]
     fn console_rows_need_grant_always() {
         for lockdown in [false, true] {
@@ -67,14 +53,7 @@ mod tests {
         assert!(AUTHORITY_TABLE.iter().all(|r| r.always), "a row is checked only under the lockdown");
     }
 
-    /// The console's `reboot` and `shutdown` need `WRITE` on the
-    /// `power` endpoint on every build, as ring 3's `power reboot` /
-    /// `power shutdown` always did.
-    ///
-    /// **Canary (by hand).** Delete the `CMD_REBOOT` row from
-    /// `AUTHORITY_TABLE`: red here on "reboot is not a table row" (and on the
-    /// table-length test); set its `always` to `false`: red on "a default
-    /// console reboots without the capability".
+    /// **Canary (by hand).** Delete the `CMD_REBOOT` row from `AUTHORITY_TABLE`: red here on "reboot is not a table row" (and on the table-length test); set its `always` to `false`: red on "a default console reboots without the capability".
     #[test]
     fn reboot_and_shutdown_need_the_power_endpoint_on_every_build() {
         for cmd in [CMD_REBOOT, CMD_SHUTDOWN] {
@@ -96,13 +75,8 @@ mod tests {
         }
     }
 
-    /// Owner round 36: under the lockdown the console is seeded with nothing,
-    /// so every row of the table meets a console that holds none of the
-    /// endpoints it names and is refused. Off the lockdown it gets every
-    /// endpoint a row names, and nothing else (no task view).
-    ///
-    /// **Canary (by hand).** Make `console_seed_ifaces` ignore
-    /// `lockdown`: red on "the lockdown seeded the console".
+    /// Off the lockdown it gets every endpoint a row names, and nothing else (no task view).
+    /// **Canary (by hand).** Make `console_seed_ifaces` ignore `lockdown`: red on "the lockdown seeded the console".
     #[test]
     fn under_the_lockdown_the_console_is_seeded_with_nothing() {
         assert!(console_seed_ifaces(true).is_empty(), "the lockdown seeded the console");
@@ -118,13 +92,53 @@ mod tests {
         assert_eq!(open.len(), named.len(), "the console is seeded with an endpoint no row names");
     }
 
+    /// **Canary.** `console-unlisted-proceeds-canary`: a command with no row proceeds.
     #[test]
-    fn a_command_the_table_does_not_name_proceeds() {
+    fn unlisted_command_is_refused() {
         assert!(row("help").is_none());
-        assert!(may_proceed("help", true, false));
+        for lockdown in [false, true] {
+            for holds in [false, true] {
+                assert!(!may_proceed("help", lockdown, holds), "lockdown={lockdown} holds={holds}");
+            }
+        }
     }
 
-    /// The OTA status word round-trips and saturates the boot count.
+    /// Every command the recovery console puts behind `check_power_row` names a constant of the table, and the table has its row.
+    ///
+    /// **Canary (by hand).** Delete a row of `AUTHORITY_TABLE`, or call `check_power_row` with a string of no row: red.
+    #[test]
+    fn guarded_commands_all_have_rows() {
+        let policy = include_str!("../../../../crates/core/caps/src/authority_policy.rs");
+        let consts: Vec<(&str, &str)> = policy
+            .lines()
+            .filter_map(|l| l.strip_prefix("pub const CMD_")?.split_once(": &str = \""))
+            .filter_map(|(name, rest)| Some((name, rest.split_once('"')?.0)))
+            .collect();
+        assert_eq!(consts.len(), AUTHORITY_TABLE.len(), "a command constant without a row, or a row without a constant");
+        let mut calls = 0;
+        let dir = format!("{}/../../../crates/core/recovery/src", env!("CARGO_MANIFEST_DIR"));
+        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{dir}: {e}")) {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|x| x != "rs") {
+                continue;
+            }
+            let file = path.file_name().unwrap().to_string_lossy().into_owned();
+            let src = std::fs::read_to_string(&path).unwrap();
+            for site in src.split("check_power_row(").skip(1) {
+                let arg = site.split(')').next().unwrap().trim();
+                if arg == "cmd: &'static str" {
+                    continue;
+                }
+                let name = arg.rsplit("::").next().unwrap().strip_prefix("CMD_").unwrap_or_else(|| panic!("{file} guards `{arg}`, not a CMD_ constant of the table"));
+                let (_, cmd) = consts.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("{file} guards CMD_{name}, which the policy does not declare"));
+                assert!(row(cmd).is_some(), "`{cmd}` reaches check_power_row and has no authority row");
+                calls += 1;
+            }
+        }
+        assert_eq!(calls, 7, "the console guards seven commands, one call site each");
+    }
+
+    /// The boot count saturates.
     #[test]
     fn the_ota_status_word_round_trips() {
         use azos_abi::families::{ota_status_pack, ota_status_unpack};

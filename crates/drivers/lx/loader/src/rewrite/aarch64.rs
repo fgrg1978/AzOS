@@ -2,29 +2,21 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The ring-3 rewrite of aarch64 module text (see [`crate::rewrite_text`]).
 //!
-//! A Linux module reaches EL1 state in two ways the server can stand in for:
+//! A Linux module reaches EL1 state in two ways the server can stand in for. `current` is `mrs xN, SP_EL0`
+//! (EL0 cannot read `SP_EL0` as a system register). It becomes `mrs xN, TPIDR_EL0`, which EL0 reads and writes:
+//! the server must install the current Linux task's address there before running module code that uses `current`.
+//! The per-CPU base is `mrs xN, TPIDR_EL1` (`__kern_my_cpu_offset`).
+//! It becomes `movz xN, #0`. A server runs all its Linux code on one thread, which is one CPU to Linux,
+//! so its per-CPU offset is 0 and every per-CPU variable is used at its loaded address. Refusing the read instead would
+//! refuse `ext4.ko`, and no other value is right. A server that runs Linux code on more than one thread
+//! needs a base per thread (`TPIDRRO_EL0`, kernel-written), and this rewrite then changes with it. `mrs xN, TPIDR_EL2`
+//! is the VHE form of the same read, left in the replacement tails of the alternatives Kbuild strips: unreachable,
+//! and given the same value so that no privileged instruction is left.
 //!
-//! - `current` is `mrs xN, SP_EL0` (EL0 cannot read `SP_EL0` as a system
-//!   register). It becomes `mrs xN, TPIDR_EL0`, which EL0 reads and writes:
-//!   the server's task switch writes the current Linux task there, and the
-//!   kernel keeps `TPIDR_EL0` per task, as it does for every task.
-//! - The per-CPU base is `mrs xN, TPIDR_EL1` (`__kern_my_cpu_offset`; 5 reads
-//!   in `ext4.ko`). It becomes `movz xN, #0`. A server runs all its Linux code
-//!   on one thread, which is one CPU to Linux, so its per-CPU offset is 0 and
-//!   every per-CPU variable is used at its loaded address. Refusing the read
-//!   instead would refuse `ext4.ko`, and no other value is right. A server
-//!   that runs Linux code on more than one thread needs a base per thread
-//!   (`TPIDRRO_EL0`, kernel-written), and this rewrite then changes with it.
-//!   `mrs xN, TPIDR_EL2` is the VHE form of the same read, left in the
-//!   replacement tails of the alternatives Kbuild strips: unreachable, and
-//!   given the same value so that no privileged instruction is left.
-//!
-//! Kept as they are, because EL0 runs them: hints (`nop`, `yield`, `csdb`,
-//! `bti`, the PAC hints), barriers (`dmb`, `dsb`, `isb`, `clrex`), `brk`
-//! (`BUG()`/`WARN()`), and `ldtr`/`sttr` (inline user access, an ordinary
-//! load or store at EL0). Refused: every other system register access
-//! (`TPIDR_EL0` itself included, which now holds `current`), `msr` of a
-//! `PSTATE` field (`DAIFSet`, `DAIFClr`, `PAN`), `sys`/`sysl` (`dc`, `ic`,
+//! Kept as they are, because EL0 runs them: hints (`nop`, `yield`, `csdb`, `bti`, the PAC hints),
+//! barriers (`dmb`, `dsb`, `isb`, `clrex`), `brk` (`BUG()`/`WARN()`), and `ldtr`/`sttr` (inline user access,
+//! an ordinary load or store at EL0). Refused: every other system register access (`TPIDR_EL0` itself included,
+//! which now holds `current`), `msr` of a `PSTATE` field (`DAIFSet`, `DAIFClr`, `PAN`), `sys`/`sysl` (`dc`, `ic`,
 //! `at`, `tlbi`), `svc`, `hvc`, `smc`, `hlt`, `dcps*`, `eret` and `drps`.
 
 use crate::{Insn, Rewrite};

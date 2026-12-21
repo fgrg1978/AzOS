@@ -58,6 +58,7 @@ SECTIONS
         . = ALIGN(8);
         KEEP(*(.secure_boot_pubkey))
     } > RAM
+    .azos_image_id : { QUAD(0) QUAD(0) QUAD(0) QUAD(0) } > RAM
     /* Patch sites. KEEP: nothing references an entry. */
     .azos_patch : ALIGN(8)
     {

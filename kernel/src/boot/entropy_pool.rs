@@ -1,46 +1,124 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel entropy pool's boot-side helpers: critical-section wrappers
-//! around `azos_crypto::entropy`, the persisted-seed record, and the
-//! durable record of a refused ring-3 read.
-//!
-//! The pool seeds the network stack and the `entropy` endpoint in every image,
-//! with or without the Robot domain's companion link.
+//! Boot-side helpers for the kernel entropy pool: the IRQ-saving lock, the persisted seed, and a refused ring-3 read.
 
-/// Credited bytes that seed the kernel entropy pool, for the kernel's seed
-/// read.
 pub const POOL_SEED_BYTES: usize = azos_crypto::entropy::SEED_BYTES;
 
-/// Fill `out` from the kernel entropy pool, inside a critical section.
-///
-/// The pool's lock is a plain spin (`azos_crypto::entropy`, "Locking"):
-/// holding preemption off across it keeps a same-hart preemption of the
-/// holder from stranding a higher-priority caller. Returns `false`, with
-/// `out` untouched, while the pool is unseeded. This is the function the
-/// kernel installs as the network stack's random source.
-pub fn pool_fill(out: &mut [u8]) -> bool {
-    let _cs = azos_sync::critical_section();
-    azos_crypto::entropy::fill(out)
+use core::sync::atomic::{AtomicU64, Ordering};
+use azos_crypto::rng::{Env, PoolState, Slot};
+use azos_sync::SpinLock;
+
+fn with_pool(op: &mut dyn FnMut(&mut PoolState)) {
+    static POOL: SpinLock<PoolState> = SpinLock::new(PoolState::new());
+    op(&mut POOL.lock_irqsave());
 }
 
-/// Mix `input` into the kernel entropy pool, inside a critical section,
-/// counting `credit` of its bytes toward a seed (the entropy the source
-/// vouches for; 0 for anything else). See [`pool_fill`].
-pub fn pool_mix(input: &[u8], credit: usize) {
-    let _cs = azos_sync::critical_section();
-    azos_crypto::entropy::mix(input, credit)
+pub(super) fn install_pool() {
+    azos_crypto::rng::install_pool(with_pool);
 }
 
-/// How a ring-3 entropy driver's feed counts (Kconfig `ENTROPY_RING3_FEED`).
+static TICK_MS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn update_tick(ms: u64) {
+    // Several CPUs may deliver the same tick or a delayed older sample.
+    if ms > TICK_MS.load(Ordering::Relaxed) {
+        TICK_MS.fetch_max(ms, Ordering::Relaxed);
+    }
+}
+
+static SLOTS: [Slot; azos_limits::NR_CPUS] = [const { Slot::new() }; azos_limits::NR_CPUS];
+static ENVIRONMENT: Env = Env {
+    cpu: azos_sched::smp::current_cpu_id,
+    tick_ms: &TICK_MS,
+    publish: azos_mm::vdso::vdso_set_rng,
+    slots: &SLOTS,
+};
+
+pub(super) fn install_environment() {
+    azos_crypto::rng::install(&ENVIRONMENT);
+}
+
+#[cfg(feature = "ktest")]
+static INITIAL_GENERATION: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "ktest")]
+static INITIALLY_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "ktest")]
+pub(super) fn observe_initial_publication() {
+    let generation = azos_crypto::rng::generation();
+    let ready = azos_crypto::rng::seeded();
+    if azos_mm::vdso::rng_state() == Some((generation, ready)) {
+        INITIALLY_READY.store(ready, Ordering::Relaxed);
+        INITIAL_GENERATION.store(generation, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "ktest")]
+azos_ktest::ktest! {
+    fn rng_reseeds_reach_the_vdso() {
+        let initial = INITIAL_GENERATION.load(Ordering::Relaxed);
+        if initial == 0 { return Err("pre-page generation missing from the vDSO"); }
+        let generation = azos_crypto::rng::generation();
+        let ready = azos_crypto::rng::seeded();
+        if azos_mm::vdso::rng_state() != Some((generation, ready)) {
+            return Err("vDSO and generator disagree after entropy source discovery");
+        }
+        if ready && !INITIALLY_READY.load(Ordering::Relaxed) {
+            if generation <= initial { return Err("first seed did not advance the generation"); }
+            crate::kprintln!("[KTEST] RNG vDSO ready after generation {} advanced to {}", initial, generation);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "ktest")]
+azos_ktest::ktest_late! {
+    fn online_cpus_have_drawn_from_their_rng_slots() {
+        let online = azos_percpu::online();
+        if !online.iter().all(|cpu| SLOTS[cpu].is_live()) {
+            return Err("CPU draw missed its slot");
+        }
+        if TICK_MS.load(Ordering::Relaxed) == 0 { return Err("RNG tick clock did not advance"); }
+        crate::kprintln!("[KTEST] RNG slots live on {} online CPUs", online.weight());
+        Ok(())
+    }
+}
+
+#[cfg(feature = "ktest")]
+azos_ktest::ktest_late! {
+    fn entropy_pool_masks_irqs_and_restores_the_caller() {
+        use azos_arch::{Interrupts, ARCH};
+        if !ARCH.interrupts_enabled() {
+            return Err("expected task context with IRQs enabled");
+        }
+        let check = || {
+            let depth = azos_sync::preempt::depth();
+            let mut held = false;
+            with_pool(&mut |_| {
+                held = !ARCH.interrupts_enabled() && azos_sync::preempt::depth() > depth;
+            });
+            held && azos_sync::preempt::depth() == depth
+        };
+        if !check() || !ARCH.interrupts_enabled() {
+            return Err("pool guard did not mask or restore IRQs");
+        }
+        let saved = ARCH.disable_all();
+        let nested = check() && !ARCH.interrupts_enabled();
+        ARCH.restore(saved);
+        if !nested { return Err("pool guard reopened a masked caller"); }
+        Ok(())
+    }
+}
+
+pub use azos_crypto::entropy::{mix as pool_mix, next_seed_record as pool_next_seed_record};
+
 const RING3_FEED: azos_crypto::entropy::FeedCredit = if azos_limits::ENTROPY_RING3_FEED_CREDIT {
     azos_crypto::entropy::FeedCredit::Credit
 } else {
     azos_crypto::entropy::FeedCredit::MixOnly
 };
 
-/// Mix what a ring-3 entropy device driver (task `tid`) read from its device,
-/// credited as Kconfig `ENTROPY_RING3_FEED` says (by default not at all). The
-/// first feed of a boot says so, and how the pool stands after it.
+/// Mix bytes a ring-3 driver (`tid`) read. Credited only when Kconfig `ENTROPY_RING3_FEED` says so.
 pub fn pool_mix_ring3(input: &[u8], tid: u32) {
     use core::sync::atomic::{AtomicBool, Ordering};
     static SAID: AtomicBool = AtomicBool::new(false);
@@ -61,34 +139,11 @@ pub fn pool_mix_ring3(input: &[u8], tid: u32) {
 }
 
 pub use azos_crypto::entropy::{
-    SeedApply, SeedLoad, SeedTail, SEED_FILE_BYTES, SEED_FILE_SEED_BYTES,
+    SeedLoad, SeedTail, SEED_FILE_BYTES, SEED_FILE_SEED_BYTES,
 };
 
-/// Load the persisted seed in `sector` into the kernel pool and derive the
-/// record that replaces it, in one lock hold, inside a critical section. See
-/// [`azos_crypto::entropy::Pool::apply_persisted_seed`] for the crediting
-/// rule. The kernel's boot step (`install_entropy_seed`) writes
-/// [`SeedApply::fresh`] back before anything else can draw from the pool.
-pub fn pool_apply_persisted_seed(sector: &[u8]) -> SeedApply {
-    let _cs = azos_sync::critical_section();
-    azos_crypto::entropy::apply_persisted_seed(sector)
-}
-
-/// A fresh persisted-seed record drawn from the pool (the orderly-shutdown
-/// refresh); `None` while the pool is unseeded.
-pub fn pool_next_seed_record() -> Option<[u8; SEED_FILE_BYTES]> {
-    let _cs = azos_sync::critical_section();
-    azos_crypto::entropy::next_seed_record()
-}
-
-
-/// The first ring-3 entropy draw refused on an unseeded pool this
-/// boot (`crates/core/syscall/src/entropy.rs` calls this once per boot; later
-/// refusals are only counted there).
-///
-/// `SAFETY_ENTROPY_UNSEEDED_REFUSED`, durably, with action code `1` (a ring-3
-/// read) and the caller's TID as `detail`. Runs on the refused caller's syscall, like
-/// the ring-3 e-stop's durable record (`safety-core`'s `actuation.rs`).
+/// The first ring-3 read refused on an unseeded pool this boot. The caller invokes this once.
+/// `SAFETY_ENTROPY_UNSEEDED_REFUSED`, durably, with action code `1` (a ring-3 read) and the caller's TID as `detail`.
 pub fn record_ring3_unseeded_refusal(tid: u32) {
     azos_records::kwarn!(
         "[ENTROPY] REFUSED: ring-3 read tid={} — pool unseeded; no entropy \

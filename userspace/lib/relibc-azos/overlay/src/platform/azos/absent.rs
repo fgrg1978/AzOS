@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The families of relibc's platform layer the native model has no object for:
-//! signals (a native task is stopped by `SYS_STOP`, which is all `kill` maps
-//! to), sockets (they are warrants on a network interface, not yet served to
-//! this layer), `epoll` (a Port is the native wait object) and `ptrace` (a
-//! thread-control warrant). Each is answered with `ENOSYS` so a program sees
-//! "this system has no such call" and not a wrong behaviour.
+//! Signals, sockets, `epoll`, and `ptrace` have no native object here.
+//!
+//! `kill` can stop a task (`SYS_STOP`) and nothing else. Sockets are warrants
+//! on a network interface and are not served. Waiting is a Port, not `epoll`.
+//! `ptrace` needs a thread-control warrant. The calls return `ENOSYS`, so a
+//! program sees a missing facility.
 
 use super::{check, nosys, Sys};
-#[allow(deprecated)]
+#[expect(deprecated, reason = "The platform imports the POSIX timer type required by the relibc signal trait")]
 use crate::header::sys_time::itimerval;
 use crate::{
     error::{Errno, Result},
@@ -28,15 +28,14 @@ use crate::{
 };
 
 impl PalSignal for Sys {
-    #[expect(deprecated)]
+    #[expect(deprecated, reason = "The relibc signal trait fixes the POSIX timer query signature")]
     fn getitimer(_which: c_int, _out: &mut itimerval) -> Result<()> {
         nosys()
     }
 
-    /// A signal is a stop request to a child this process spawned: `SYS_STOP`
-    /// asks its Domain to stop (`KILL_REQUEST`, an operator's stop with the
-    /// signal number in the reason's tag) and `SIGKILL` forces it, as the Linux
-    /// personality's table (`azos_linux_abi::stop`) maps them. The stop has no
+    /// Stop a child this process spawned. `SIGKILL` forces it. `SIGTERM`
+    /// requests a stop. Any other signal in 1..64 requests a stop and stores
+    /// the number in the reason tag (`azos_linux_abi::stop`). There is no
     /// probe form, so signal 0 and process groups are refused.
     fn kill(pid: pid_t, sig: c_int) -> Result<()> {
         use azos_libsys::StopReason;
@@ -49,7 +48,7 @@ impl PalSignal for Sys {
         if pid <= 0 {
             return nosys();
         }
-        // Only a child this process spawned and has not reaped has a handle.
+        // A domain handle exists only for a child this process has not reaped.
         let Some(domain) = super::proc::child_domain(pid) else { return Err(Errno(ESRCH)) };
         match check(azos_libsys::domain_stop(domain, how, reason, 0))? {
             0 => Err(Errno(ESRCH)),
@@ -65,10 +64,8 @@ impl PalSignal for Sys {
         nosys()
     }
 
-    /// No handler can be installed (`sigaction` is refused), so every signal
-    /// takes its default action: the ones that end a process end it here, with
-    /// the status a shell shows (128 + the number); the ones that are ignored
-    /// by default are ignored.
+    /// Handlers cannot be installed, so the default action runs here.
+    /// A signal that ends the process exits with status 128 + n.
     fn raise(sig: c_int) -> Result<()> {
         const IGNORED: [usize; 4] = [SIGCHLD, SIGCONT, SIGURG, SIGWINCH];
         match sig {
@@ -79,7 +76,7 @@ impl PalSignal for Sys {
         }
     }
 
-    #[expect(deprecated)]
+    #[expect(deprecated, reason = "The relibc signal trait fixes the POSIX timer update signature")]
     fn setitimer(_which: c_int, _new: &itimerval, _old: Option<&mut itimerval>) -> Result<()> {
         nosys()
     }
@@ -97,8 +94,7 @@ impl PalSignal for Sys {
         Ok(())
     }
 
-    /// Nothing is delivered asynchronously, so there is nothing to mask: the
-    /// mask reads as empty and a change is accepted.
+    /// Nothing arrives asynchronously. The mask reads back empty, and a write is accepted.
     fn sigprocmask(_how: c_int, _set: Option<&sigset_t>, oset: Option<&mut sigset_t>) -> Result<()> {
         if let Some(o) = oset {
             *o = 0;

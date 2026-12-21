@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The typed calls of `libsys` (`domain`, `thread`, `time`, `sched`, `caps`, `mem`, `fs`,
-//! `ring`, `port`, `ipc`, `device`) over a fake kernel. The modules are pulled in as shipped; their `super::`
-//! is this module, whose trap functions record each call and answer the word
-//! the test queued, as the kernel's handler would.
+//! Typed `libsys` calls over a fake kernel. The modules are included as shipped: `super` is this file, and its traps record each call and return the queued word.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -24,45 +21,44 @@ pub(crate) fn start_place() -> &'static [u8] {
     b"/"
 }
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the fixture exercises selected capability calls through a fake syscall")]
 #[path = "../../../../crates/core/libsys/src/caps.rs"]
 pub mod caps;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the fixture exercises selected device calls through a fake syscall")]
 #[path = "../../../../crates/core/libsys/src/device.rs"]
 pub mod device;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the fixture exercises selected domain calls through a fake syscall")]
 #[path = "../../../../crates/core/libsys/src/domain.rs"]
 pub mod domain;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the fixture exercises selected IPC calls through a fake syscall")]
 #[path = "../../../../crates/core/libsys/src/ipc.rs"]
 pub mod ipc;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the fixture exercises selected filesystem calls through a fake syscall")]
 #[path = "../../../../crates/core/libsys/src/fs.rs"]
 pub mod fs;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the fixture exercises selected memory calls through a fake syscall")]
 #[path = "../../../../crates/core/libsys/src/mem.rs"]
 pub mod mem;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the fixture exercises selected port calls through a fake syscall")]
 #[path = "../../../../crates/core/libsys/src/port.rs"]
 pub mod port;
-#[allow(dead_code, unused_imports)]
+#[expect(dead_code, reason = "the fixture exercises selected ring calls through a fake syscall")]
+#[expect(unused_imports, reason = "the fixture exercises selected ring calls through a fake syscall")]
 #[path = "../../../../crates/core/libsys/src/ring.rs"]
 pub mod ring;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the fixture exercises selected scheduler calls through a fake syscall")]
 #[path = "../../../../crates/core/libsys/src/sched.rs"]
 pub mod sched;
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises the time wrappers through a fake syscall")]
 #[path = "../../../../crates/core/libsys/src/time.rs"]
 pub mod time;
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises the thread wrappers through a fake syscall")]
 #[path = "../../../../crates/core/libsys/src/thread.rs"]
 pub mod thread;
 
-#[allow(dead_code)]
 pub type ThreadEntry = extern "C" fn(u64, u64, u64) -> !;
 
-/// One trap: the number and its six argument words.
 type Call = (u64, [u64; 6]);
 
 #[derive(Default)]
@@ -78,8 +74,7 @@ struct Kernel {
     stat: Option<[u8; azos_abi::syscall_nr::STAT_BYTES]>,
     /// What a ring setup writes as the page's address.
     ring_va: u64,
-    /// What the register forms leave in a1..a6: the caller (a1) and the
-    /// words, then the moved handle (a6).
+    /// Register-form results in a1..a6: the caller (a1), the words, then the moved handle (a6).
     regs: (u64, [u64; 4], u64),
     /// The reply words of the next `SYS_INVOKE` (its words when none).
     reply: Option<[u64; 4]>,
@@ -135,7 +130,7 @@ pub(crate) unsafe fn syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u
 
 pub(crate) const FAST_ACCEPT_SENTINEL: u64 = u64::MAX;
 
-/// The root items `device`'s kit glue names (`azos_libsys`'s own).
+/// Root items `device`'s kit glue names, the same ones `azos_libsys` defines.
 pub(crate) const PAGE_SIZE: usize = 4096;
 pub(crate) const SHM_RW: u64 = 1;
 pub(crate) fn vdso_now_ns() -> u64 {
@@ -237,13 +232,8 @@ mod tests {
         K.with(|k| core::mem::take(&mut k.borrow_mut().closed))
     }
 
-    /// **A spawn hands back the child's Domain handle, not its task id.** The
-    /// wrapper always asks for the handle (`SPAWN_F_DOMAIN_CAP`, with the
-    /// out-word zeroed as the kernel requires) and takes the word the kernel
-    /// wrote into the block; the call's value is the id `wait` names.
-    ///
-    /// **Canary** `spawned-task-is-tid-canary`: the handle is built from the
-    /// call's value, so it carries no Domain type tag and the asserts fail.
+    /// The wrapper always sets `SPAWN_F_DOMAIN_CAP` with the out-word zeroed. The call's value is the id `wait` names.
+    /// **Canary** `spawned-task-is-tid-canary`: the handle is built from the call's value, so it carries no Domain type tag and the asserts fail.
     #[test]
     fn a_spawn_holds_the_childs_domain_handle_not_its_task_id() {
         let dom = word::<targets::Domain>(5);
@@ -269,9 +259,7 @@ mod tests {
         CapRef::from_raw(word::<targets::Launch>(6)).unwrap()
     }
 
-    /// **A launch grant is found by the name of the file it starts**: the last
-    /// component of the path, its NUL dropped; a grant the caller does not hold
-    /// is `NoGrant`, as the spawn answers it.
+    /// The grant name is the path's last component with the NUL dropped. A grant the caller does not hold is `NoGrant`.
     #[test]
     fn launch_for_names_the_file() {
         let w = word::<targets::Launch>(3);
@@ -284,9 +272,7 @@ mod tests {
         assert!(closed().is_empty(), "a looked-up grant is never closed");
     }
 
-    /// No request is a request of no arguments: the handle is still asked
-    /// for; a kernel without Domain handles writes none and the child has no
-    /// handle; a name without its NUL never reaches the kernel.
+    /// No request still asks for the handle. A kernel that writes none leaves the child without one, and a name without its NUL never traps.
     #[test]
     fn a_spawn_without_a_request_or_a_handle() {
         kernel(&[9]);
@@ -314,8 +300,7 @@ mod tests {
         assert!(closed().is_empty(), "a refused spawn holds nothing");
     }
 
-    /// The stop goes through the handle with the how, the reason word and the
-    /// subtree flag; the kernel's refusals come back named.
+    /// The stop passes the handle, the how, the reason word and the subtree flag. Refusals come back named.
     #[test]
     fn a_stop_names_the_domain_by_its_handle() {
         use azos_abi::ushell::StopReason;
@@ -333,8 +318,7 @@ mod tests {
         assert_eq!(closed().len(), 1);
     }
 
-    /// The caller's id is one trap with no argument; a pledge that left the
-    /// domain family out is a typed refusal, not a task id of -13.
+    /// One trap with no argument. A pledge that left the domain family out is a typed refusal, not a task id of -13.
     #[test]
     fn the_callers_id_is_a_task_id_and_its_refusal_is_typed() {
         kernel(&[77, -(Status::Denied as isize)]);
@@ -343,11 +327,8 @@ mod tests {
         assert_eq!(calls()[0], (SYS_GETPID, [0; 6]));
     }
 
-    /// The wait is an op on the child's Domain handle, whose one word is the
-    /// time, and reads the exit note from the reply word; a child still
-    /// running is `Pending`, one not ours `NotHeld`, and a word this ABI does
-    /// not name is kept whole (`Other`): the child is reaped either way. No
-    /// task id goes in.
+    /// An op on the child's Domain handle. The one word is the time, the reply word is the exit note, and no task id goes in.
+    /// A child still running is `Pending`, one not ours is `NotHeld`, and a word this ABI does not name is kept whole (`Other`). The child is reaped either way.
     #[test]
     fn a_wait_on_a_handle_answers_the_exit_note() {
         use azos_abi::exit_note::{ExitNote, FaultKind};
@@ -368,9 +349,7 @@ mod tests {
         assert_eq!(c[5].1[2], azos_abi::invoke::WAIT_FOREVER);
     }
 
-    /// Any child: an op on `DOMAIN_SELF` whose one word is the time; the id
-    /// comes back with its exit note, typed; none ended is `Pending`, and a
-    /// sleeping wait with no child to end `NotHeld`.
+    /// An op on `DOMAIN_SELF`. The one word is the time. None ended is `Pending`, and a sleeping wait with no child is `NotHeld`.
     #[test]
     fn a_reap_of_any_child_answers_its_id_and_code() {
         kernel(&[41, -(Status::TimedOut as isize), -(Status::NotChild as isize)]);
@@ -383,8 +362,7 @@ mod tests {
         assert_eq!(c[2].1[2], 5, "the time is the one word");
     }
 
-    /// The subreaper mark is read back as a bool after each op; the op word is
-    /// the ABI's.
+    /// The mark is read back as a bool after each op. The op word is the ABI's.
     #[test]
     fn the_subreaper_mark_is_set_cleared_and_read() {
         use azos_abi::invoke::DOMAIN_SUBREAPER;
@@ -406,15 +384,13 @@ mod tests {
         assert_eq!(calls()[0].1[1], DOMAIN_PLEDGE as u64);
     }
 
-    /// A revoke keeps the handle in place: it becomes the replacement, the
-    /// stale word is not closed (that would be a trap answering `CapStale`),
-    /// and the drop closes the replacement once. A failed revoke leaves it.
+    /// The handle becomes the replacement. Closing the stale word would trap with `CapStale`. A failed revoke leaves it, and drop closes the replacement once.
     #[test]
     fn a_revoke_replaces_the_handle_without_closing_the_stale_word() {
         let (old, new) = (word::<targets::Endpoint>(1), word::<targets::Endpoint>(2));
         let mut h = Cap::<targets::Endpoint>::from_raw(old).unwrap();
         kernel(&[new as isize, -(Status::TableFull as isize)]);
-        assert_eq!(caps::revoke(&mut h), Ok(()));
+        assert_eq!(caps::revoke(&mut h), Ok(caps::Revoked::Done));
         assert_eq!(h.raw(), new);
         assert!(closed().is_empty(), "the stale word is not closed");
         assert_eq!(caps::revoke(&mut h), Err(TableError::Cap(CapError::NoSpace)));
@@ -424,8 +400,23 @@ mod tests {
         assert_eq!(closed(), vec![new]);
     }
 
-    /// A lookup asks by the marker's wire type; an explicit close is one trap
-    /// and no second close on drop.
+    /// A revoke the kernel could not confirm still stands: the replacement is installed, the answer says it is pending, and a second revoke of the replacement reaches the confirmed answer.
+    ///
+    /// **Canary.** `revoke-pending-keeps-stale-canary`: a pending answer is an error and the `Cap` keeps the stale word.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn pending_revoke_installs_new_handle() {
+        let (old, new) = (word::<targets::Endpoint>(1), word::<targets::Endpoint>(2));
+        let mut h = Cap::<targets::Endpoint>::from_raw(old).unwrap();
+        kernel(&[(new as u64 | azos_abi::syscall_nr::CAP_REVOKE_PENDING) as isize, new as isize]);
+        assert_eq!(caps::revoke(&mut h), Ok(caps::Revoked::Pending));
+        assert_eq!(h.raw(), new, "the replacement is the handle");
+        assert!(closed().is_empty(), "the stale word is not closed");
+        assert_eq!(caps::revoke(&mut h), Ok(caps::Revoked::Done));
+        drop(h);
+        assert_eq!(closed(), vec![new], "the replacement is closed once");
+    }
+
     #[test]
     fn a_lookup_asks_by_type_and_a_close_closes_once() {
         let shm = word::<targets::Shm>(6);
@@ -465,8 +456,7 @@ mod tests {
         assert_eq!(c[2], (SYS_SLEEP_UNTIL, [5, SLEEP_RELATIVE, 0, 0, 0, 0]));
     }
 
-    /// A deadline class passes its reservation and the warrant's word, on the
-    /// caller (target 0); the QoS hint is the hint, not a class.
+    /// A deadline class passes its reservation and the warrant's word, on the caller (target 0). The QoS hint is a hint, not a class.
     #[test]
     fn a_class_is_set_on_the_caller_with_its_warrant() {
         let warrant = Cap::<targets::Endpoint>::from_raw(word::<targets::Endpoint>(9)).unwrap();
@@ -499,13 +489,8 @@ mod tests {
         let _ = shm.into_raw();
     }
 
-    /// **A placed anonymous map is exact; a map the kernel places takes only
-    /// the commit bits.** `map_anon_at` hands the kernel its address with
-    /// `EXACT`, given or not; `map_anon_with` hands `POPULATE` and `LOCKED`
-    /// through and refuses `EXACT` and a file's bits without the call.
-    ///
-    /// **Canary.** `anon-exact-dropped-canary`: the placed form leaves
-    /// `EXACT` off, and the address it names is only a hint.
+    /// `map_anon_at` passes the address with `EXACT`, given or not. `map_anon_with` passes `POPULATE` and `LOCKED`, and refuses `EXACT` and a file's bits.
+    /// **Canary.** `anon-exact-dropped-canary`: the placed form leaves `EXACT` off, and the address it names is only a hint.
     #[test]
     fn a_placed_anonymous_map_is_exact() {
         use azos_abi::mem::MapFlags;
@@ -527,8 +512,7 @@ mod tests {
         assert!(calls().is_empty(), "refused before the trap");
     }
 
-    /// A restore is an op of the region's own handle; a process that does not
-    /// pin memory is refused.
+    /// A restore is an op of the region's own handle. A process that does not pin memory is refused.
     #[test]
     fn a_restore_is_an_op_of_the_region() {
         let shm = Cap::<targets::Shm>::from_raw(word::<targets::Shm>(2)).unwrap();
@@ -547,10 +531,7 @@ mod tests {
         Cap::from_raw(word::<targets::Dir>(slot)).unwrap()
     }
 
-    /// **An open beneath a directory mints a file, closed when it is
-    /// dropped.** One `NODE_OPENAT` on the directory's word with the name and
-    /// the native flags; the answer is the `Cap<File>`, and its drop is the
-    /// one close.
+    /// One `NODE_OPENAT` on the directory's word. The answer is the `Cap<File>`, and its drop is the one close.
     #[test]
     fn an_open_beneath_a_directory_mints_a_file_closed_on_drop() {
         use azos_abi::fs::OpenFlags;
@@ -570,8 +551,7 @@ mod tests {
         let _ = d.into_raw();
     }
 
-    /// A refused open decodes to the files' family and holds nothing; a name
-    /// without its NUL never reaches the kernel.
+    /// A refused open decodes in the files' family and holds nothing. A name without its NUL never reaches the kernel.
     #[test]
     fn a_refused_open_decodes_and_holds_nothing() {
         use azos_abi::error::Status::*;
@@ -595,9 +575,7 @@ mod tests {
         let _ = d.into_raw();
     }
 
-    /// **A directory the spawner lent is the root; without one the row's is.**
-    /// The lookup is not even made when a directory was lent.
-    ///
+    /// A directory the spawner lent is the root, and no lookup is made. Without one, the row's root is used.
     /// **Canary.** `startup-dir-ignored-canary`: the row's root wins.
     #[test]
     fn lent_directory_is_the_root() {
@@ -608,9 +586,7 @@ mod tests {
         assert_eq!(fs::pick_root(None, || Err(FsError::NotFound)).err(), Some(FsError::NotFound));
     }
 
-    /// **The own directory is the one the row grants, or the one that only
-    /// reads among write trees; never one of two that write.**
-    ///
+    /// The own directory is the one the row grants, or the sole reader among write trees. Two that write is never chosen.
     /// **Canary.** `own-dir-first-canary`: the first of several is taken.
     #[test]
     fn own_dir_names_the_tree() {
@@ -623,10 +599,8 @@ mod tests {
         assert_eq!(pick(vec![None, None]), Err(FsError::NotFound));
     }
 
-    /// **The root directory is looked up once and never closed.** The first
-    /// call asks the table for the `Dir` on `ROOT_DIR_RESOURCE`; later calls
-    /// answer the same word without a trap, and no view of it closes it. A
-    /// path beneath it is its name without the leading `/`s (`.` for `/`).
+    /// The first call looks up the `Dir` on `ROOT_DIR_RESOURCE`. Later calls reuse that word, and no view closes it.
+    /// A path beneath it is the name without the leading `/`s (`.` for `/`).
     #[test]
     fn the_root_directory_is_looked_up_once_and_never_closed() {
         use azos_abi::fs::OpenFlags;
@@ -647,13 +621,8 @@ mod tests {
         assert_eq!(closed(), vec![word::<targets::File>(3)], "the file closes, the root does not");
     }
 
-    /// **A program's place is a path beneath the directory it holds.** A
-    /// path resolved against the place is named beneath the directory, `/`
-    /// as the directory itself, and an open goes to the directory's word:
-    /// the place gives no authority, the handle does.
-    ///
-    /// **Canary.** `place-root-unnamed-canary`: `/` is named by the empty
-    /// name, which the kernel refuses.
+    /// A path against the place is named beneath the directory (`/` is the directory itself). The place gives no authority. The handle does.
+    /// **Canary.** `place-root-unnamed-canary`: `/` is named by the empty name, which the kernel refuses.
     #[test]
     fn a_place_names_paths_beneath_its_directory() {
         use azos_abi::fs::OpenFlags;
@@ -669,11 +638,8 @@ mod tests {
         drop(f);
     }
 
-    /// **A file is read, written and synced through its own handle**, the
-    /// counts are the kernel's, and a failure is the bytes' family. A
-    /// directory's word passed where a file is wanted is not caught by the
-    /// wire type (both are `FILE`): the kernel refuses it, and the refusal
-    /// decodes to `Cap(WrongKind)`.
+    /// Counts are the kernel's, and a failure is the bytes' family.
+    /// A directory's word is the same wire type `FILE`, so the kernel refuses it and that decodes to `Cap(WrongKind)`.
     #[test]
     fn a_file_reads_writes_and_syncs_through_its_handle() {
         use azos_abi::error::Status::*;
@@ -700,8 +666,7 @@ mod tests {
         let _ = (as_file.into_raw(), d.into_raw(), f.into_raw());
     }
 
-    /// The ops on names answer the tree's family: the record of a name, an
-    /// entry of a directory, and the changes, each one trap on the directory.
+    /// Stat, a directory entry and the changes each answer in the tree's family, one trap on the directory.
     #[test]
     fn the_ops_on_names_answer_the_trees_family() {
         use azos_abi::cap::CapPerms;
@@ -758,8 +723,7 @@ mod tests {
         assert_eq!(c[5].1[2], from.as_ptr() as u64);
         assert!(c.iter().all(|c| c.1[0] == d.raw() as u64), "every op names the directory");
 
-        // A subdirectory handle: the rights go as the bits, the answer is the
-        // handle, and a refusal decodes in the tree's family.
+        // Rights go as the bits. The answer is the handle, and a refusal stays in the tree's family.
         let minted = word::<targets::Dir>(6);
         kernel(&[minted as isize, errno(Invalid), errno(azos_abi::error::Status::CapPerms), errno(Unsupported)]);
         let sub = fs::subdir(d.as_ref(), b"a/b\0", CapPerms::READ).expect("minted");
@@ -788,9 +752,7 @@ mod tests {
     }
 }
 
-/// The io_ring, the ports and the calls through endpoints (`ring`, `port`,
-/// `ipc`), as shipped, over the same fake kernel and over a ring page on the
-/// heap.
+/// `ring`, `port` and `ipc`, as shipped, over the same fake kernel and a ring page on the heap.
 #[cfg(test)]
 mod rings_ports_calls {
     use super::*;
@@ -850,9 +812,7 @@ mod rings_ports_calls {
         Ring::adopt(cap, p.0.as_mut_ptr() as usize).expect("this layout")
     }
 
-    /// The entry at SQ index `i`, as the kernel's `SqEntry` lays it out:
-    /// `opcode`/`flags` at 0/2, `param0..2` at 4/8/12, `addr`/`reg` at
-    /// 16/18, the tag at 24.
+    /// SQ entry `i` as the kernel's `SqEntry`: opcode/flags at 0/2, param0..2 at 4/8/12, addr/reg at 16/18, the tag at 24.
     fn entry(p: &Page, i: usize) -> (u16, u16, u32, u32, u32, u16, u16, u64) {
         let b = &p.0[SQ_ENTRIES + i * 32..SQ_ENTRIES + (i + 1) * 32];
         let u16_at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
@@ -865,7 +825,6 @@ mod rings_ports_calls {
         u64::from_ne_bytes(p.0[at..at + 8].try_into().unwrap())
     }
 
-    /// Publish a completion at CQ index `i`, as the kernel writes it.
     fn complete(p: &mut Page, i: usize, tag: u64, result: i32, flags: u32) {
         let c = CQ_ENTRIES + i * 16;
         p.0[c..c + 8].copy_from_slice(&tag.to_ne_bytes());
@@ -874,12 +833,8 @@ mod rings_ports_calls {
         p.0[CQ_TAIL..CQ_TAIL + 4].copy_from_slice(&(i as u32 + 1).to_ne_bytes());
     }
 
-    /// **A completion carries the tag its entry was queued with**, whatever
-    /// its place in the CQ; its word decodes to a count or to the entry's
-    /// error, and the refusal flag reads back.
-    ///
-    /// **Canary** `cqe-tag-mismatch-canary`: the tag is the completion's
-    /// index in the CQ, so the tags read 0 and 1 and the asserts fail.
+    /// The tag is the one its entry was queued with, whatever its place in the CQ. The word is a count or the entry's error, and the refusal flag reads back.
+    /// **Canary** `cqe-tag-mismatch-canary`: the tag is the completion's index in the CQ, so the tags read 0 and 1 and the asserts fail.
     #[test]
     fn a_completion_carries_the_tag_its_entry_was_queued_with() {
         let mut p = page(IO_RING_VERSION);
@@ -896,10 +851,8 @@ mod rings_ports_calls {
         assert_eq!(closed(), vec![word::<targets::IoRing>(1)], "the dropped ring closes its handle once");
     }
 
-    /// **`set_deadline` writes the page's deadline word and nothing else**: the
-    /// 8 bytes at `DEADLINE`, and no neighbour (the geometry follows it).
-    /// Canary: write at `HEADER` instead: the header is overwritten and the
-    /// first assertion goes red.
+    /// The 8 bytes at `DEADLINE`, and no neighbour (the geometry follows it).
+    /// Canary: write at `HEADER` instead: the header is overwritten and the first assertion goes red.
     #[test]
     fn set_deadline_writes_one_word() {
         use ring::{DEADLINE, RING_LAYOUT_SIZE};
@@ -920,9 +873,7 @@ mod rings_ports_calls {
 
     use ring::{CQE_F_QUEUED, CQE_F_REFUSED, OP_BUF_REGISTER, OP_BUF_UNREGISTER, OP_CALL, OP_NET_RECV, OP_NOP, OP_TIMER, SQE_F_FIXED};
 
-    /// A connect names its `ConnectReq` window, an accept only the listener;
-    /// an accept's completion is read as the handle it minted, all 32 bits,
-    /// and no other completion is.
+    /// A connect names its `ConnectReq` window, an accept only the listener. The minted handle is all 32 bits, and no other completion carries one.
     #[test]
     fn a_ring_connects_and_accepts_and_the_handle_rides_in_the_completion() {
         use ring::{CQE_F_HANDLE, OP_NET_ACCEPT, OP_NET_CONNECT};
@@ -944,9 +895,6 @@ mod rings_ports_calls {
         assert_eq!((c.accepted(), c.result()), (None, Ok(0)));
     }
 
-    /// The setup maps the page the kernel wrote and checks its layout; a page
-    /// of another layout, or an address that is no page, is refused and the
-    /// handle closed; a refused setup holds nothing.
     #[test]
     fn a_setup_checks_the_page_and_closes_what_it_refuses() {
         let mut p = page(IO_RING_VERSION);
@@ -979,9 +927,7 @@ mod rings_ports_calls {
         assert!(closed().is_empty());
     }
 
-    /// **A page of a newer minor, with a longer layout, is read**: ring 3 uses
-    /// the fields it knows.
-    ///
+    /// A newer minor with a longer layout is read. Ring 3 uses the fields it knows.
     /// **Canary.** `version-exact-canary`: only its own minor and size pass.
     #[test]
     fn a_newer_ring_page_is_read() {
@@ -993,8 +939,7 @@ mod rings_ports_calls {
         assert!(ring::setup().is_ok(), "a newer minor is this layout and more");
     }
 
-    /// `enter` is the one trap of a batch: how many completed, or `Full`; the
-    /// destroy closes once and the drop does not close again.
+    /// `enter` is the one trap of a batch: how many completed, or `Full`. Destroy closes once and the drop does not close again.
     #[test]
     fn enter_answers_the_count_and_destroy_closes_once() {
         let mut p = page(IO_RING_VERSION);
@@ -1012,11 +957,8 @@ mod rings_ports_calls {
         assert!(closed().is_empty(), "closed by the call, not again by a drop");
     }
 
-    /// The builders lay their entries out as the kernel reads them: a timer's
-    /// deadline in `param0`/`param1`, a fixed buffer's slot in `reg` with
-    /// `SQE_F_FIXED`, a data window in `param1`/`param2`, a registration's
-    /// slot in `reg`. **Canary:** write the slot into `addr`: the `reg` lines
-    /// go red.
+    /// A timer's deadline sits in `param0`/`param1`, a fixed buffer's slot in `reg` with `SQE_F_FIXED`, a data window in `param1`/`param2`, a registration's slot in `reg`.
+    /// **Canary:** write the slot into `addr`: the `reg` lines go red.
     #[test]
     fn the_builders_lay_entries_out_as_the_kernel_reads_them() {
         let mut p = page(IO_RING_VERSION);
@@ -1038,9 +980,8 @@ mod rings_ports_calls {
         let _ = r.cap();
     }
 
-    /// **A builder writes every byte of its entry**: `param3` (bytes 20..24),
-    /// which no opcode reads and the kernel refuses non-zero, is zero over a
-    /// slot ring 3 left dirty. Canary (by hand): store `addr_reg` as a `u32`.
+    /// `param3` (bytes 20..24) is zero even over a slot ring 3 left dirty. No opcode reads it, and the kernel refuses it non-zero.
+    /// Canary (by hand): store `addr_reg` as a `u32`.
     #[test]
     fn a_builder_zeroes_param3() {
         let mut p = page(IO_RING_VERSION);
@@ -1051,10 +992,8 @@ mod rings_ports_calls {
         assert_eq!(p.0[SQ_ENTRIES + 20..SQ_ENTRIES + 24], [0; 4]);
     }
 
-    /// A call entry names the endpoint in `param0`, the window and the word
-    /// count in `param1`/`param2`, and puts the request words in the window,
-    /// where `reply` reads the answer back. **Canary:** swap the count and
-    /// the offset: the entry line goes red.
+    /// The endpoint is `param0`, the window and the word count are `param1`/`param2`, and the request words sit where `reply` reads the answer.
+    /// **Canary:** swap the count and the offset: the entry line goes red.
     #[test]
     fn a_call_entry_names_its_window_and_its_words() {
         let mut p = page(IO_RING_VERSION);
@@ -1072,12 +1011,8 @@ mod rings_ports_calls {
         fn scale(&self, v: u32, by: u32) -> u32;
     }
 
-    /// A generated ring stub queues its call as one `OP_CALL` entry in the
-    /// slot's window, with the IDL header first and the tag it was given, and
-    /// decodes the reply the window holds once the entry completed.
-    ///
-    /// **Canary** `call-slot-window-canary`: the call lands in the first
-    /// window, where another call in flight has its own.
+    /// One `OP_CALL` in the slot's window, IDL header first, with the tag it was given. The reply is decoded from that window once the entry completed.
+    /// **Canary** `call-slot-window-canary`: the call lands in the first window, where another call in flight has its own.
     #[test]
     fn a_ring_stub_queues_on_its_slot_and_decodes_the_window() {
         let mut p = page(IO_RING_VERSION);
@@ -1094,8 +1029,7 @@ mod rings_ports_calls {
         assert_eq!(stub.scale_reply(&slot.reply_words()), Ok(42));
     }
 
-    /// No word, too many, a misaligned window or one past the buffer: refused,
-    /// nothing queued.
+    /// No word, too many words, a misaligned window or one past the buffer is refused, and nothing is queued.
     #[test]
     fn a_call_that_does_not_fit_its_window_is_not_queued() {
         let mut p = page(IO_RING_VERSION);
@@ -1110,12 +1044,8 @@ mod rings_ports_calls {
         assert!(r.call(ep, last, &[1; CALL_WORDS], 0));
     }
 
-    /// **Entries, completions and windows go where the page's geometry puts
-    /// them**, not where the constants do: heads and tails on lines of their
-    /// own, 16 SQ entries, 64 CQ entries, a 1 KiB data buffer, both queues
-    /// wrapping. A geometry that does not fit its mapping is refused and the
-    /// handle closed. Canary `ring-geometry-constant-canary`: the constants
-    /// are used, and the SQ holds 32.
+    /// Entries, completions and windows follow the page's geometry, not the constants. A geometry that does not fit is refused with the handle closed.
+    /// Canary `ring-geometry-constant-canary`: the constants are used, and the SQ holds 32.
     #[test]
     fn a_page_geometry_is_obeyed() {
         let g = Geometry {
@@ -1181,8 +1111,7 @@ mod rings_ports_calls {
         }
     }
 
-    /// `room` counts the SQ entries a builder may still fill; a full SQ takes
-    /// none. **Canary:** answer `SQ_SIZE` always: the full-SQ line goes red.
+    /// `room` is how many SQ entries a builder may still fill. A full SQ takes none. **Canary:** answer `SQ_SIZE` always: the full-SQ line goes red.
     #[test]
     fn room_counts_what_the_kernel_has_not_consumed() {
         let mut p = page(IO_RING_VERSION);
@@ -1197,9 +1126,7 @@ mod rings_ports_calls {
         assert!(!r.nop(0));
     }
 
-    /// A port is created on the caller's Domain; each source binds with its
-    /// type, its handle and the key; an unbind of nothing is `NoSource`; a
-    /// refused bind of calls is `NotServer`.
+    /// Created on the caller's Domain. An unbind of nothing is `NoSource`. A refused bind of calls is `NotServer`.
     #[test]
     fn a_port_binds_its_sources_by_type_handle_and_key() {
         let pw = word::<targets::Port>(5);
@@ -1225,8 +1152,6 @@ mod rings_ports_calls {
         assert_eq!(closed(), vec![pw]);
     }
 
-    /// A wait past its deadline and an empty poll are no event, not an error;
-    /// the port's refusals come back named.
     #[test]
     fn nothing_ready_is_none_and_a_refusal_is_named() {
         let port = Cap::<targets::Port>::from_raw(word::<targets::Port>(1)).unwrap();
@@ -1242,8 +1167,7 @@ mod rings_ports_calls {
         let _ = port.into_raw();
     }
 
-    /// The register-form call: the reply's four words, or the refusal named;
-    /// the endpoint creation is an op of the caller's Domain.
+    /// The reply is four words, or the refusal named. Creating the endpoint is an op of the caller's Domain.
     #[test]
     fn a_register_call_answers_the_reply_words() {
         let ew = word::<targets::Endpoint>(2);
@@ -1260,8 +1184,7 @@ mod rings_ports_calls {
         assert_eq!(closed(), vec![ew]);
     }
 
-    /// A move that fails hands the handle back; one that succeeds gives the
-    /// word up: neither closes it.
+    /// A move that fails hands the handle back. One that succeeds gives the word up. Neither closes it.
     #[test]
     fn a_failed_move_hands_the_handle_back() {
         let ep = CapRef::<targets::Endpoint>::from_raw(word::<targets::Endpoint>(2)).unwrap();
@@ -1274,9 +1197,8 @@ mod rings_ports_calls {
         assert_eq!(calls()[1].0, SYS_IPC_CALL);
     }
 
-    /// The replies: `Over` (the exchange is gone), `NotOwner` is `NotHolder`;
-    /// a reply-and-accept that delivered and found nothing is `Ok(None)`; an
-    /// accept with nothing is `None`.
+    /// `Over` means the exchange is gone. `NotOwner` is `NotHolder`.
+    /// A reply-and-accept that delivered and found nothing is `Ok(None)`. An accept with nothing is `None`.
     #[test]
     fn the_replies_name_a_call_that_is_over_or_not_held() {
         kernel(&[0, -(Status::Over as isize), 0x40, -1, -(Status::NotOwner as isize), -1, 0x41]);
@@ -1293,8 +1215,7 @@ mod rings_ports_calls {
         assert_eq!((r.handle, r.slot, r.delivered), (0x41, 1, false));
     }
 
-    /// The descriptor-form accept: `-1` (nothing in the blocking wait) and
-    /// `Again` (nothing queued, polling) are no call, not errors.
+    /// `-1` (nothing in the blocking wait) and `Again` (nothing queued, polling) are no call, not errors.
     #[test]
     fn a_descriptor_accept_of_nothing_is_none() {
         kernel(&[5, -1, -(Status::Again as isize), -(Status::Fault as isize), 0, -(Status::Over as isize)]);
@@ -1318,9 +1239,7 @@ mod rings_ports_calls {
         unreachable!()
     }
 
-    /// **A thread create hands back the new thread's handle:** the word the
-    /// call answers, typed `Cap<Thread>`, closed once when dropped. A failed
-    /// create is its family's error, and holds nothing.
+    /// The call's word, typed `Cap<Thread>`, closed once on drop. A failed create is its family's error and holds nothing.
     #[test]
     fn a_thread_create_holds_the_threads_handle() {
         use azos_abi::call_error::ThreadError;
@@ -1380,10 +1299,8 @@ mod devices {
         calls().iter().filter(|c| c.0 == SYS_INVOKE).map(|c| c.1[1]).collect()
     }
 
-    /// A device is looked up by the bus's handle as a view of its grant; its
-    /// window maps by that handle on the caller's Domain; a refusal is named;
-    /// letting the device go closes nothing (the grant is the task's for its
-    /// life).
+    /// Looked up by the bus handle as a view of its grant. The window maps by that handle on the caller's Domain.
+    /// Dropping it closes nothing. The grant is the task's for its life.
     #[test]
     fn a_device_maps_its_window_by_the_bus_handle() {
         let dw = word::<targets::Mmio>(4);
@@ -1401,8 +1318,6 @@ mod devices {
         assert!(closed().is_empty(), "a grant is not closed");
     }
 
-    /// A line and a NIC queue are looked up by type and resource as views of
-    /// their grants: nothing closes them.
     #[test]
     fn a_line_and_a_queue_are_views_of_their_grants() {
         let (lw, qw) = (word::<targets::Irq>(2), word::<targets::NicQueue>(3));
@@ -1416,9 +1331,7 @@ mod devices {
         assert!(closed().is_empty());
     }
 
-    /// A line binds to a port on the port, by the line's handle, the key and
-    /// the CPU (any when none is asked): the CPU it went to. The ack tells a
-    /// live line from a held one.
+    /// Binds on the port by the line's handle, the key and the CPU (any when none is asked), and returns the CPU it went to.
     #[test]
     fn a_line_binds_on_the_port_and_its_ack_says_live_or_held() {
         let line = CapRef::<targets::Irq>::from_raw(word::<targets::Irq>(2)).unwrap();
@@ -1439,12 +1352,8 @@ mod devices {
         assert!(closed().is_empty(), "a view closes nothing");
     }
 
-    /// A DMA binding answers the bus address, the length and the coherence;
-    /// it is unmapped exactly once, by its drop or by an explicit unmap
-    /// (which also says how it went).
-    ///
-    /// **Canary** `dma-unmapped-twice-canary`: the explicit unmap leaves the
-    /// drop armed, and the binding is unmapped twice.
+    /// Answers the bus address, the length and the coherence. Unmapped once, by its drop or by an explicit unmap (which also says how it went).
+    /// **Canary** `dma-unmapped-twice-canary`: the explicit unmap leaves the drop armed, and the binding is unmapped twice.
     #[test]
     fn a_dma_binding_is_unmapped_exactly_once() {
         let dw = word::<targets::Mmio>(4);
@@ -1468,10 +1377,7 @@ mod devices {
         let _ = shm.into_raw();
     }
 
-    /// The kit's ring-3 DMA calls (`KitDma`, under `azos_drvkit::ring3::Ring3Dma`):
-    /// one contiguous read-write object, mapped, bound to the device; a
-    /// device that does not snoop is refused and its object goes back
-    /// (unbound, then released with its mapping); a free does the same.
+    /// One contiguous read-write object, mapped and bound. A device that does not snoop is refused and the object goes back (unbound, then released). A free does the same.
     #[test]
     fn kit_dma_binds_one_object() {
         use azos_drvkit::{Direction, Dma, DmaBuf, DmaError};
@@ -1497,9 +1403,8 @@ mod devices {
         assert!(closed().is_empty());
     }
 
-    /// A port range is looked up by its range, then opened; an empty range
-    /// never traps; a close is one trap, and no second on drop; a range that
-    /// did not open keeps its grant (another thread may have it open).
+    /// Looked up by its range, then opened. An empty range never traps. Close is one trap, with no second on drop.
+    /// A range that did not open keeps its grant (another thread may have it open).
     #[test]
     fn a_port_range_opens_by_its_grant_and_closes_once() {
         let pw = word::<targets::IoPorts>(6);
@@ -1523,9 +1428,8 @@ mod devices {
     #[repr(align(64))]
     struct Region([u8; 1024]);
 
-    /// A NIC queue attaches on two mapped rings whose geometry the kernel
-    /// wrote, answers the MAC, the frame size and the stamp, kicks on the
-    /// queue, and is detached before its rings close; the queue's grant stays.
+    /// Attaches on two mapped rings whose geometry the kernel wrote, and answers the MAC, the frame size and the stamp.
+    /// Detached before its rings close. The queue's grant stays.
     #[test]
     fn a_nic_queue_runs_on_its_rings_and_detaches_on_drop() {
         let (mut rx, mut tx) = (Box::new(Region([0; 1024])), Box::new(Region([0; 1024])));
@@ -1552,8 +1456,7 @@ mod devices {
         assert_eq!(closed(), vec![rw, tw], "detached, then its rings closed, and the queue's grant kept");
     }
 
-    /// A refused attach closes the regions, keeps the queue's grant and
-    /// detaches nothing; a capability refusal is named.
+    /// Closes the regions, keeps the queue's grant and detaches nothing. A capability refusal is named.
     #[test]
     fn a_refused_attach_gives_everything_back() {
         let q = CapRef::<targets::NicQueue>::from_raw(word::<targets::NicQueue>(1)).unwrap();

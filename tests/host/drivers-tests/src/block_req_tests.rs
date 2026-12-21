@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The one block request (`azos_drv_api::block`): its shape check, and a
-//! partition stacked on a device.
+//! Shape check of one block request, and a partition stacked on a device.
 
 use azos_drv_api::block::{
     BlockData, BlockDev, BlockError, BlockOp, BlockReq, Geometry, Part, FLAG_FUA, FLAG_PREFLUSH, SECTOR,
 };
 
-/// What a device saw: op, absolute first sector, count, flags (a discard's runs
-/// follow in `runs`).
 #[derive(Debug, PartialEq, Eq)]
 struct Seen {
     op: BlockOp,
@@ -60,7 +57,6 @@ fn a_request_is_checked_for_shape_and_range() {
     let data = vec![0u8; SECTOR];
     assert_eq!(BlockReq::write(1, &data).with_flags(FLAG_FUA | FLAG_PREFLUSH).check(8), Ok(()));
     assert_eq!(BlockReq::write(1, &data).with_flags(1 << 5).check(8), Err(BlockError::Invalid));
-    // a buffer that is not `count` sectors
     let odd = BlockReq { count: 3, ..BlockReq::write(0, &data) };
     assert_eq!(odd.check(8), Err(BlockError::Invalid));
     assert_eq!(BlockReq::flush().check(0), Ok(()));
@@ -102,13 +98,8 @@ fn partitions_stack_and_the_window_must_fit() {
     assert_eq!(inner.write(10, &buf), Err(BlockError::Range));
 }
 
-/// **The SD backends' ordering** (`blkdev::ordered_write`): the flush ahead
-/// runs before the write; a device that cannot flush (`Unsupported`) still
-/// takes the write; any other flush failure means no write; FUA is refused
-/// (no native FUA) before anything runs.
-///
-/// **Canary.** Run the write before the flush, or let a failed flush through:
-/// the order or the `PreFlush` assertion goes red.
+/// `Unsupported` still writes; any other flush failure writes nothing. FUA is refused first.
+/// **Canary.** Run the write before the flush, or let a failed flush through: the order or the `PreFlush` assertion goes red.
 #[test]
 fn the_sd_ordered_write_flushes_first_and_refuses_what_it_cannot_do() {
     use crate::blkdev::ordered_write;

@@ -15,13 +15,13 @@ key. `eret` then restores the mask from the saved `SPSR_EL1` in the same
 instant it restores the program counter, so nothing stays masked past the trap.
 
 The generic syscall flow switches interrupts on for the body of a call
-(`interrupts_on` in `kernel/src/trap/syscall.rs`, implemented in
+(`interrupts_on` in `crates/core/syscall/src/trap/syscall.rs`, implemented in
 `kernel/src/trap/kernel.rs` as `ARCH.enable_all()`, which `api_impl.rs` runs as
 `sysregs::enable_irq`, `msr DAIFClr, #2`, in
 `arch/aarch64/src/sysregs.rs`). On the way out the return code is
 responsible for closing them.
 
-Source: `kernel/src/trap/syscall.rs`, `kernel/src/trap/kernel.rs`,
+Source: `crates/core/syscall/src/trap/syscall.rs`, `kernel/src/trap/kernel.rs`,
 `arch/aarch64/src/api_impl.rs`, `arch/aarch64/src/sysregs.rs`.
 
 ## 2. The hazard

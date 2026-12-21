@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! [`Window`]: the register block at a mapped address.
 
 use crate::{Mmio, Width};
 use azos_arch_api::mmio;
 
-/// The registers at `base`, read and written through `azos_arch_api::mmio`
-/// (VA = the address the block is mapped at: the kernel's identity map, or the
-/// ring-3 mapping a `DOMAIN_MMIO_MAP` returned).
+/// Mapped VA of the block: the kernel identity map, or a `DOMAIN_MMIO_MAP`.
 #[derive(Clone, Copy)]
 pub struct Window {
     base: usize,
@@ -15,9 +12,7 @@ pub struct Window {
 
 impl Window {
     /// # Safety
-    /// `base` is the start of a mapped device register block, and every offset
-    /// the driver reads or writes through the window lies inside it, aligned to
-    /// the width of the access, for as long as the window is used.
+    /// `base` starts a mapped register block. Offsets stay inside it, and match the access width, for the life of the window.
     #[inline(always)]
     pub const unsafe fn new(base: usize) -> Self {
         Window { base }

@@ -176,11 +176,24 @@ pub enum NoCall {
     Refused,
     /// The lent wait would close a cycle or put the caller behind more than Kconfig `PI_MAX_DEPTH` owners (`wait-cycle` or `wait-depth` is written).
     Deadlock,
+    /// The endpoint capability is badged and the register form carries no badge: the call is the descriptor form's.
+    Badged,
+}
+
+/// Register-form call: [`queue_call`] through an unbadged capability. A badged one is refused, because a server would read the call as one that came through no badge at all.
+#[inline]
+pub fn call(
+    caller_idx: usize, caller_tid: u32, dest: Dest, words: [u64; WORDS], moved_cap: u32, donate: bool,
+) -> Result<u64, NoCall> {
+    if dest.badge != 0 {
+        return Err(NoCall::Badged);
+    }
+    queue_call(caller_idx, caller_tid, dest, words, moved_cap, donate)
 }
 
 /// Queue `caller_tid`'s call (slot `caller_idx`) on `dest`, lending priority when `donate`. The handle, or why it was not made.
 #[inline]
-pub fn call(
+fn queue_call(
     caller_idx: usize, caller_tid: u32, dest: Dest, words: [u64; WORDS], moved_cap: u32, donate: bool,
 ) -> Result<u64, NoCall> {
     azos_trace::ipc_call(caller_tid, dest.owner, words[0] as u32);
@@ -237,6 +250,9 @@ pub fn fast_call(
     words: [u64; WORDS],
     claim: impl ep_queue::Claim,
 ) -> Option<u64> {
+    if dest.badge != 0 {
+        return None;
+    }
     let donee = Edge::lend_quiet(caller_idx, server_idx, dest.owner)?;
     let Some(h) = ep_queue::fast_call(
         caller_idx, caller_tid, dest.index(), dest.generation(), dest.owner, server_idx, words, donee, claim,
@@ -397,6 +413,17 @@ pub fn abandon(handle: u64, caller_tid: u32) -> Abandoned {
     Abandoned { was_queued: a.was_queued }
 }
 
+/// Wait for the reply, retiring the donation on either collection or withdrawal.
+pub fn wait_for_reply(
+    handle: u64, caller: u32, park: impl FnMut(u32), expired: impl FnMut() -> bool,
+) -> Result<ep_queue::Collected, (ep_queue::Abandoned, bool)> {
+    let result = ep_queue::wait_for_reply(handle, caller, azos_limits::IPC_CALL_WAKE_RETRIES as u32, park, expired, post_canceled);
+    if let Some(idx) = azos_sched::idx_for_tid(caller) {
+        Edge::leave(idx);
+    }
+    result
+}
+
 /// Deadline ran out: withdraw as [`abandon`], unless an answer is already published, which [`collect`] delivers.
 pub fn abandon_unanswered(handle: u64, caller_tid: u32) -> Settled {
     let served = ep_queue::handle_rec(handle).and_then(ep_queue::in_service_call).filter(|&(_, h)| h == handle);
@@ -507,14 +534,14 @@ fn retire_completed(c: &ep_queue::Completed) {
 
 pub use crate::ep_queue::Delegated;
 
-/// [`call`] through an endpoint capability badged `badge` (v2).
+/// [`queue_call`] through an endpoint capability badged `badge` (v2).
 #[inline]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per field of the IPC record")]
 pub fn call_v2(
     caller_idx: usize, caller_tid: u32, dest: Dest, words: [u64; WORDS], moved_cap: u32, donate: bool, badge: u32,
 ) -> Result<u64, NoCall> {
     ep_queue::stamp_badge(caller_idx, badge);
-    let h = call(caller_idx, caller_tid, dest, words, moved_cap, donate);
+    let h = queue_call(caller_idx, caller_tid, dest, words, moved_cap, donate);
     if h.is_err() {
         ep_queue::unstamp_badge(caller_idx);
     }
@@ -542,7 +569,7 @@ pub use crate::ep_queue::{Payload, V2_CAPS, V2_WORDS};
 
 /// [`call_v2`] with the whole v2 message. The first four words and first capability also fill the v1 record, which exit, drain, and a register-form accept read. `fits_regs` false refuses the call.
 #[inline]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per field of the IPC record")]
 pub fn call_v2_msg(
     caller_idx: usize, caller_tid: u32, dest: Dest, words: [u64; WORDS], moved_cap: u32, donate: bool, badge: u32,
     msg: &Payload, fits_regs: bool,

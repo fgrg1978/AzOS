@@ -787,8 +787,7 @@ pub const DEVICE_IOPORT_ENABLE: u16 = op(CapKind::Device, CLASS_DRIVER, 6);
 /// with a clone or not contiguous), `NoDevice` (no NIC on the interface, or no
 /// such queue on it), `Busy` (the queue is attached already), `Refused` (the
 /// queue carries the node's own stack or the path the e-stop and the link
-/// arrive by: refused and recorded, `Rule::NicQueue`), `Unsupported` (Kconfig
-/// `NET_NIC_QUEUES` off).
+/// arrive by: refused and recorded, `Rule::NicQueue`), `Unsupported` (Kconfig `NET_NIC_QUEUES` off).
 pub const QUEUE_NICQ_ATTACH: u16 = op(CapKind::Queue, CLASS_DRIVER, 3);
 /// Send what the caller pushed on the transmit ring of its attached queue,
 /// now (the AF_XDP `sendto` kick): every slot is popped, checked (a frame of

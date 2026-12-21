@@ -79,7 +79,6 @@ extern crate self as azos_time;
 /// The PID loop the `Motor` interface drives -- the REAL file: pure
 /// computation with a `SpinLock` as its only dependency (the same file
 /// `tests/host/drivers-tests` proves host-pullable).
-#[allow(dead_code)]
 #[path = "../../../../../../crates/drivers/actuator/src/motor_pid.rs"]
 pub mod motor_pid;
 
@@ -446,7 +445,6 @@ pub mod buzzer {
 
 /// The real clock discipline (`azos_time::clockdisc`, no hardware in it),
 /// for the pulled-in `syscall/src/clock.rs`.
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/time/src/clockdisc.rs"]
 pub mod clockdisc;
 
@@ -950,8 +948,12 @@ pub mod write_observer;
 
 /// Mirrors the one `azos_drv_block::blkdev` entry `handlers.rs` names.
 pub mod blkdev {
-    /// The real one runs the kernel's RT_BLOCK_IO_CHECK; the host has no RT task.
-    pub fn rt_io_check() {}
+    pub const RT_OP_READ: u8 = 0;
+    pub const RT_OP_WRITE: u8 = 1;
+    /// The real one asks the kernel's refusal hook; the host has no RT task.
+    pub fn rt_io_check(_op: u8, _sector: u64) -> Result<(), azos_drv_api::block::BlockError> {
+        Ok(())
+    }
     /// `blkdev::shutdown` (the orderly power-off's disk step): recorded.
     pub fn shutdown() {
         crate::shim_fwd::hit("blkdev_shutdown".into(), |_| ())

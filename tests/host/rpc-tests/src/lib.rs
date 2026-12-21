@@ -12,6 +12,10 @@ mod engine;
 #[cfg(test)]
 mod macaroon_wire;
 #[cfg(test)]
+mod stream_dial;
+#[cfg(test)]
+mod stream_link;
+#[cfg(test)]
 mod world;
 #[cfg(test)]
 mod dice;

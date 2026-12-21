@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! RISC-V IOMMU (spec 1.0; QEMU `riscv-iommu-pci`), PCI class 0x0806, registers
-//! in BAR 0. A device directory maps a requester id to a context naming an
-//! Sv39 or Sv48 table, or Bare for pass-through. Queues are polled.
-//!
-//! DC: `tc`, `iohgatp`, `ta`, `fsc` (32 bytes, or 64 with `MSI_FLAT` and the MSI
-//! words zero). `fsc` is `PPN[43:0] | MODE[63:60]` (Bare 0, Sv39 8, Sv48 9);
-//! `ta.PSCID` is bits 31:12 with `PDTV` clear; `iohgatp` stays Bare. A non-leaf
-//! DDT entry is `V | PPN<<10`. Fault record: `CAUSE[11:0]`, `TTYP[39:34]`,
-//! `DID[63:40]`, `iotval`, `iotval2`.
+//! in BAR 0. `fsc` is `PPN[43:0] | MODE[63:60]` (Bare 0, Sv39 8, Sv48 9). `ta.PSCID` is bits 31:12 with `PDTV` clear. `iohgatp` stays Bare.
+//! DC is 32 bytes, or 64 with `MSI_FLAT` and the MSI words zero. A non-leaf DDT entry is `V | PPN<<10`. Fault record: `CAUSE[11:0]`, `TTYP[39:34]`, `DID[63:40]`, `iotval`, `iotval2`.
 
 use crate::pgtable::{PtFormat, PtKind};
 use crate::{
@@ -95,7 +89,7 @@ impl DeviceContext {
         }
     }
 
-    /// The DC as 64-bit words: 4, or 8 when `ext` (MSI words zero). Returns the array and the length.
+    /// 4 words, or 8 when `ext` (MSI words zero).
     pub fn to_dwords(&self, ext: bool) -> ([u64; 8], usize) {
         ([self.tc, self.iohgatp, self.ta, self.fsc, 0, 0, 0, 0], if ext { 8 } else { 4 })
     }
@@ -155,7 +149,6 @@ pub struct FaultRecord {
 }
 
 impl FaultRecord {
-    /// Decode a 32-byte record: cause in `hdr` bits 11:0, device id in bits 63:40, IOVA in `iotval`.
     pub fn decode(buf: &[u8; 32]) -> Self {
         let hdr = u64::from_le_bytes(buf[0..8].try_into().unwrap());
         let iotval = u64::from_le_bytes(buf[16..24].try_into().unwrap());

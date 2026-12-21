@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use azos_abi::error::Status;
 use azos_abi::ipc_msg::MsgDesc;
 use azos_idl::{azos_interface, IdlError, Transport};
+use azos_crypto::noise::StaticSecret;
 use azos_quic::{Event, Identity, Pump, Role, Sender, Settings};
 use azos_rpc::chan;
 use azos_rpc::wire::Asm;
@@ -107,6 +108,8 @@ struct Kern {
 const ROOT: u32 = 900;
 
 impl Host for Kern {
+    type Dh = StaticSecret;
+
     fn now_ns(&mut self) -> u64 {
         1_000_000_000 + self.t0.elapsed().as_nanos() as u64
     }
@@ -152,8 +155,8 @@ impl Host for Kern {
         Err(Status::NoMemory.to_syscall_ret())
     }
 
-    fn static_key(&mut self) -> Option<[u8; 32]> {
-        Some(self.key)
+    fn static_dh(&mut self) -> Option<StaticSecret> {
+        Some(StaticSecret::new(&self.key))
     }
 
     fn entropy(&mut self, out: &mut [u8; 32]) -> bool {

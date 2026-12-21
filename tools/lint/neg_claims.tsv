@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# tools/lint/neg_claims.py index: doc<TAB>text<TAB>source [source ...]
+# A public line that says a thing is not served names the file that makes it so.
+Documentation/attack-classes.md	Not offered: the guest's CPUID hides VMX	kernel/src/entry/x86_64/ext/hv.rs tests/host/hv-tests/src/x86_guest.rs
+Documentation/drivers.md	The interface is not served from an io_ring pass	crates/core/devhost/src/frame_host.rs
+Documentation/ipc.md	so it is not offered	crates/core/ipc/src/fastcall.rs
+Documentation/memory.md	break is not supported	crates/core/sched/src/scheduler/mod.rs
+Documentation/memory.md	never offered.	crates/core/mm/src/vmm_user.rs crates/core/mm/src/pmm.rs
+Documentation/sdk.md	### Not provided	sdk/std/sys/fs/azos.rs
+Documentation/security.md	A refused interface is never offered to a driver	crates/drivers/usb/src/admit.rs
+Documentation/services.md	802.1AS over raw Ethernet is not served	userspace/services/ptpd/src/link.rs
+Documentation/services.md	of the interface is not served	userspace/services/infsrv/src/service.rs
+Documentation/storage.md	a sealed volume is never served as a plain one	kernel/src/boot/azvol.rs
+Documentation/time.md	is not served and the Linux	crates/core/linux-abi/src/lib.rs
+Documentation/update.md	references to data are not supported	crates/core/mm/src/livepatch_fmt.rs
+Documentation/virtualization.md	`Vcpu::inject_msi` is unsupported	crates/core/syscall/src/vm.rs
+sdk/README.md	## Not provided	sdk/std/sys/fs/azos.rs
+sdk/README.md	Not served yet: `TcpListener`	crates/core/stdrt/src/net.rs
+sdk/README.md	Not served, and `Unsupported` rather than faked	sdk/std/sys/fs/azos.rs

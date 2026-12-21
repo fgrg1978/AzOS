@@ -4,7 +4,6 @@
 
 use azos_arch_api::contig;
 
-#[allow(dead_code)]
 #[path = "../../../../arch/riscv/src/ext/napot.rs"]
 mod napot;
 
@@ -226,7 +225,7 @@ mod x86_none {
     }
 
     #[test]
-    fn a_run_length_that_is_not_a_power_of_two_is_no_run() {
+    fn non_power_two_no_run() {
         let phys = [0x30_0000usize, 0x30_1000, 0x30_2000, 0x30_3000];
         assert!(is_run(4096, 4, 0x4000_4000, &phys));
         assert!(!is_run(4096, 3, 0x4000_0000, &phys), "3 * 4096 - 1 is no alignment mask");

@@ -1,14 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The board's one CAN controller behind `azos_devif::can`.
-//!
-//! An MCP2515 (`CAN_MCP2515`) is attached from the device tree and drained by
-//! [`can_service`] when its INT line is asserted. Loopback (`CAN_LOOPBACK`)
-//! echoes a sent frame that passes the filters. With neither, the interface
-//! answers `NOT_READY`. Filters are matched here; the chip gets a superset.
-//!
-//! Take the chip's claim (`HW`) before the state spinlock, and hold the claim
-//! across SPI and mode changes. Never the other way round.
+//! Take the chip claim (`HW`) before the state spinlock and hold it across SPI and mode changes.
+//! The chip accepts a filter superset. Software applies the exact filters.
 
 use azos_sync::SpinLock;
 
@@ -101,7 +94,7 @@ pub enum CanBackend {
 }
 
 #[cfg(feature = "can-mcp2515")]
-#[allow(unused_imports)]
+#[allow(unused_imports, reason = "the public surface of the MCP2515 backend; this crate uses part of it")]
 pub use hw::{can_attach_mcp2515, Chip, LinePin, Timebase};
 
 #[cfg(feature = "can-mcp2515")]
@@ -153,8 +146,7 @@ mod hw {
 
     pub static HW: azos_sync::claim::Claim<Option<Attached>> = azos_sync::claim::Claim::new(None);
     pub static ATTACHED: AtomicBool = AtomicBool::new(false);
-    /// Chip staged at boot, before a claim may be taken. The first task-context
-    /// use moves it into [`HW`].
+    /// Staged at boot before claims; first task-context use moves it into [`HW`].
     static STAGED: azos_sync::SpinLock<Option<Attached>> = azos_sync::SpinLock::new(None);
 
     /// Install a probed chip. Loopback is no longer used. `int` is the INT line.
@@ -300,8 +292,8 @@ fn hw_attached() -> bool {
     false
 }
 
-/// Edit the filter list under the spinlock, then program the chip while its
-/// claim is held so two changes cannot interleave. A refusal restores the list.
+/// Edit the filter list under the state spinlock. Hold the chip claim across the edit and programming.
+/// A refusal restores the list before another change can proceed.
 fn change_filters(edit: impl FnOnce(&mut RxSide) -> Result<(), u32>) -> Result<(), u32> {
     let mut edit = Some(edit);
     #[cfg(feature = "can-mcp2515")]
@@ -338,8 +330,7 @@ fn hw_code(e: crate::mcp2515::Error) -> u32 {
 
 static CAN: SpinLock<CanDriver> = SpinLock::new(CanDriver::new());
 
-/// Start the controller. An attached MCP2515 already is; otherwise loopback
-/// if built; otherwise the state stays `Uninit`.
+/// An attached MCP2515 is already started. Without hardware or built-in loopback, the state remains uninitialized.
 pub fn can_init() -> CanBackend {
     can_init_with_bitrate(CAN_DEFAULT_BITRATE)
 }
@@ -367,9 +358,8 @@ pub fn can_backend() -> CanBackend {
     CAN.lock().backend()
 }
 
-/// Send a frame. `NOT_READY` before start or while the MCP2515 is still
-/// listening, `FAULT` off the bus or on a failed transfer, `BUSY` when no
-/// transmit buffer can take the frame.
+/// `NOT_READY` means stopped or listening, `FAULT` means bus-off or transfer failure.
+/// `BUSY` means no transmit buffer can accept the frame.
 pub fn can_send(frame: &CanFrame) -> Result<(), u32> {
     let ready = || match CAN.lock().state {
         CanState::Uninit => Err(outcome::NOT_READY),
@@ -398,8 +388,7 @@ pub fn can_recv() -> Option<CanFrame> {
     CAN.lock().rx.pop()
 }
 
-/// Push `frame` into the RX ring. Filters do not apply. A full ring drops it
-/// and counts an error.
+/// Push without filtering; a full ring drops the frame and counts an error.
 pub fn can_inject(frame: &CanFrame) {
     let mut drv = CAN.lock();
     if !drv.rx.push(*frame) {
@@ -410,8 +399,7 @@ pub fn can_inject(frame: &CanFrame) {
     }
 }
 
-/// Set the bitrate. Loopback only stores it. `UNSUPPORTED` when the MCP2515
-/// oscillator cannot make the rate.
+/// Set bitrate; loopback stores it and an unsupported MCP2515 rate returns `UNSUPPORTED`.
 pub fn can_set_bitrate(bitrate: u32) -> Result<(), u32> {
     #[cfg(feature = "can-mcp2515")]
     if let Some(r) = hw::with_chip(|a| {
@@ -425,8 +413,7 @@ pub fn can_set_bitrate(bitrate: u32) -> Result<(), u32> {
     Ok(())
 }
 
-/// Rejoin after bus-off, or join an MCP2515 still listening. `false` before
-/// start or if the chip did not take normal mode.
+/// Rejoin after bus-off or join a listening MCP2515; `false` if not started or mode change fails.
 pub fn can_recover() -> bool {
     let step = |rejoin: &mut dyn FnMut() -> bool| {
         let state = CAN.lock().state;
@@ -486,9 +473,8 @@ pub fn can_stats() -> (u32, u32, u32) {
     (drv.rx.count, drv.tx_count, drv.rx.err_count)
 }
 
-/// One MCP2515 step: nothing while INT is idle, else received frames through
-/// the filters. Overflows count as errors; bus-off becomes the controller's.
-/// `false` when no chip is attached.
+/// Service asserted INT, apply the RX filters and count overflows. Report bus-off in controller state.
+/// Returns false when no chip is attached.
 pub fn can_service() -> bool {
     #[cfg(feature = "can-mcp2515")]
     return hw::with_chip(|a| {

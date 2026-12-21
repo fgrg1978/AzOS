@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# tools/lint/mmio_accessors.py: the raw volatile accesses of the tree, per file:
+# <count><TAB><file><TAB><what they touch>. Edited by hand: memory, or a device
+# register the ISA crate or the EL2 monitor reaches itself; a driver's register
+# goes through azos_drvkit::Mmio instead.
+1	crates/core/sched/src/cpuid_probe.rs	kernel text (the trap vector)
+1	crates/core/sched/src/ctx_probe.rs	kernel text
+2	crates/core/sched/src/energy.rs	task and CPU signal tables, in RAM
+1	crates/core/sched/src/pac.rs	a key zeroed in RAM
+2	crates/core/sched/src/scheduler/ipc_fast.rs	a task's resume word, in RAM
+1	crates/core/sched/src/scheduler/lifecycle.rs	a stack canary
+2	crates/core/sched/src/scheduler/mod.rs	a stack canary, read and rewritten in each task stack
+1	kernel/src/prof.rs	a stack frame walk

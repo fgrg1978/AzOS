@@ -11,10 +11,32 @@ pub mod source;
 pub mod timer_arm;
 
 #[cfg(test)]
+#[path = "../../../../crates/core/time/src/nohz.rs"]
+pub mod nohz;
+#[cfg(test)]
+#[path = "../../../../crates/core/wcet/src/bound.rs"]
+mod wcet_bound;
+
+#[cfg(test)]
 mod tests {
     use super::source::*;
     use super::timer_arm::*;
     use std::cell::Cell;
+
+    #[test]
+    fn an_idle_watchdog_respects_the_console_poll_bound() {
+        let keepalive = keepalive_us(4_000);
+        assert_eq!(super::nohz::idle_bound(keepalive, true, 100_000), Some(100_000));
+        assert_eq!(super::nohz::idle_bound(keepalive, false, 100_000), Some(1_000_000));
+    }
+
+    #[test]
+    fn a_fraction_of_a_microsecond_over_the_wcet_bound_is_a_violation() {
+        use super::wcet_bound::exceeded;
+        assert!(!exceeded(500, 100, 5));
+        assert!(exceeded(599, 100, 5));
+        assert!(!exceeded(u64::MAX, 100, u64::MAX));
+    }
 
     /// A counter that advances only when the test says so, and records the
     /// comparator writes.
@@ -115,7 +137,7 @@ mod tests {
     /// deadline does not move it: arming is idempotent under the rule the
     /// block path applies.
     #[test]
-    fn arming_for_an_equal_or_later_deadline_writes_nothing() {
+    fn non_earlier_arm_writes_nothing() {
         let s = Fake::new(10_000_000);
         let arm_if_earlier = |programmed: &Cell<u64>, deadline: u64| {
             if earlier_than_programmed(programmed.get(), deadline) {
@@ -138,7 +160,7 @@ mod tests {
     /// The next timer event folds the nearest sleeper into the cap: a busy
     /// hart never sleeps past its period, an idle one past its ceiling.
     #[test]
-    fn the_next_event_is_the_earlier_of_the_sleeper_and_the_cap() {
+    fn next_event_is_earliest_deadline() {
         assert_eq!(next_event(100, None, Cap::Busy, 10, 0, 0), 110);
         assert_eq!(next_event(100, Some(105), Cap::Busy, 10, 0, 0), 105);
         assert_eq!(next_event(100, Some(500), Cap::Busy, 10, 0, 0), 110);

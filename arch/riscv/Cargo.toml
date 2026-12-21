@@ -41,6 +41,8 @@ el0-state-canary = []
 azos_limits = { package = "azos_limits_core", path = "../../crates/core/limits/core" }
 azos_common   = { workspace = true }
 azos_arch_api = { workspace = true }
+# The exit codes `Frame::user_kill_status` answers with.
+azos_abi      = { workspace = true }
 # The logical-CPU <-> hart-id map: SBI, the PLIC and the IMSIC name harts, the
 # kernel names CPUs (`tp` is the logical id).
 azos_percpu   = { workspace = true }

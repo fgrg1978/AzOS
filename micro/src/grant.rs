@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Kernel state carved from the top of a task's Anon region, above `kernel_break`. No PMP entry covers it, so the task cannot touch it. M-mode is not constrained by PMP and reaches it through [`Grants::alloc`]. Charged to the row's `mem_pages`.
+//! Kernel state carved from the top of a task's Anon region, above `kernel_break`.
+//! No PMP entry covers it, so the task cannot touch it. M-mode is not subject to PMP and reaches it through [`Grants::alloc`].
+//! The bytes come out of the row's `mem_pages`.
 
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -15,10 +17,9 @@ impl Grants {
 
     pub const EMPTY: Self = Self { base: 0, app_break: 0, kernel_break: 0, end: 0 };
 
-    /// Split `[base, base + size)`: `reserve` bytes at the top are kept for
-    /// grants (rounded up to the granularity `1 << grain_log2`, so the task's
-    /// part ends where a PMP entry can end). `None` when `reserve` leaves the
-    /// task less than `min_app` bytes (its stack).
+    /// Split `[base, base + size)`.
+    /// The top `reserve` bytes are kept for grants, rounded up to `1 << grain_log2`, so the task's part ends where a PMP entry can end.
+    /// `None` when that would leave the task under `min_app` bytes for its stack.
     pub fn split(base: usize, size: usize, reserve: usize, min_app: usize, grain_log2: u32) -> Option<Self> {
         let end = base.checked_add(size)?;
         let reserve = crate::domain::round_up(reserve, grain_log2);
@@ -39,9 +40,8 @@ impl Grants {
         (self.app_break, self.end - self.app_break)
     }
 
-    /// Carve `size` bytes aligned to `align` (a power of two) from the top
-    /// of the kernel's part; the address, or `None` when it does not fit.
-    /// Nothing is consumed on `None`.
+    /// Take `size` bytes, aligned to `align` (a power of two), from the top of the kernel's part.
+    /// Returns the address, or `None` when it does not fit. `None` consumes nothing.
     pub fn alloc(&mut self, size: usize, align: usize) -> Option<usize> {
         let at = self.kernel_break.checked_sub(size)? & !(align - 1);
         if at < self.app_break {
@@ -51,17 +51,15 @@ impl Grants {
         Some(at)
     }
 
-    /// Bytes of the kernel's part not yet carved.
+    /// Bytes of the kernel's part still unclaimed.
     pub fn left(&self) -> usize {
         self.kernel_break - self.app_break
     }
 
-    /// The bytes `sizes` (each `(size, align)`) need from the top of a fresh
-    /// kernel part: every alignment pad counted, so a `split` with this
-    /// `reserve` makes every `alloc` of them succeed.
+    /// Bytes that `sizes` (each `(size, align)`) need at the top of a fresh kernel part.
+    /// Every alignment pad is counted, so a `split` with this `reserve` lets each later `alloc` succeed.
     pub fn need(sizes: &[(usize, usize)]) -> usize {
-        // Worst case: the top is aligned to nothing, so each item can lose
-        // up to `align - 1` to padding.
+        // Worst case, the top is aligned to nothing. Each item can lose up to `align - 1` on padding.
         sizes.iter().map(|&(s, a)| s + (a - 1)).sum()
     }
 }

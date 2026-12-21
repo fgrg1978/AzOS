@@ -159,11 +159,10 @@ config A64_PAUTH_PROC_KEYS
       with the B key or data-pointer signing has a live key; `pacga` needs
       no enable bit. Off: one key for the kernel and every process (EnIA
       only), nothing swapped at the EL0 boundary.
-      Cost per syscall round trip (static, not measured): entry is a flag
-      test, a 2-word load, 2 `msr` and an `isb`; exit is a flag test, a
-      2-word load and 2 `msr`; about 20 instructions against the 146 of the
-      syscall floor. A switch to a user task adds 8 `msr`. RAM: 88 B per task
-      slot (MAX_TASKS). Without FEAT_PAuth, or with A64_PAUTH n, nothing
+      The key swaps add a flag test, a key load and register writes at
+      each EL0 boundary, with an instruction barrier on entry. Switching
+      to a user task adds register writes. Key storage grows with MAX_TASKS.
+      Without FEAT_PAuth, or with A64_PAUTH n, nothing
       runs (the registers do not exist) and the option is hidden.
 
 choice
@@ -203,9 +202,9 @@ config A64_BTI_ENFORCE
       `br` through a register other than x16/x17), as Linux does. The compiler puts the pads in compiled code and the assembly
       carries its own (tools/lint/bti_pads_lint.py holds it to that); the
       context switch resumes through `ret`, which BTI does not guard. Where the CPU
-      has no FEAT_BTI, or A64_BTI is n, nothing changes. Cost: none on the hot
-      paths (the pads are no-ops and the check is in the branch unit); 4 KiB
-      pages for the text, as W^X already needs. Default n. y: enforce where the CPU has it.
+      has no FEAT_BTI, or A64_BTI is n, nothing changes. The pads are no-ops
+      and the branch unit checks targets. Text uses the same page granularity
+      as W^X. Default n. y: enforce where the CPU has it.
 
 choice
     prompt "Guarded control stack (FEAT_GCS)"

@@ -1,39 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! In-kernel microbenchmarks (Kconfig `KTEST_BENCH`, cargo feature
-//! `ktest-bench`): kernel tasks pinned to chosen CPUs time one primitive with
-//! the board's counter and print `min / median / p99 / max` of the samples,
-//! the cost of a call that ring 3 cannot isolate (no affinity syscall) and
-//! that no single-CPU lane sees: a lock or an endpoint that more than one CPU
-//! touches.
-//!
-//! A sample is one batch of `batch` operations (the counter is coarser than a
-//! lock acquire: 16 ns at 62.5 MHz, 41 ns at 24 MHz), reported per operation,
-//! or one call or wake where the operation is longer than a counter tick.
-//!
-//! * `kbench_spin_lock`: `SpinLock` acquire and release, alone on one CPU,
-//!   then on 2 and on every CPU (up to 4) hammering the same lock. Lockdep
-//!   (Kconfig LOCKDEP) is on in ktest kernels and adds its hash to every
-//!   acquisition: read the lines against each other, not as the bare lock.
-//! * `kbench_decision_record`: one decision record on the lock-free ring,
-//!   alone and from several CPUs at once (the claim's `fetch_add` bouncing).
-//! * `kbench_ipc_cross_core`: one call and reply, client and server on one
-//!   CPU, then on two.
-//! * `kbench_ipc_n_endpoints`: N clients on N CPUs, each against its own
-//!   server and endpoint.
-//! * `kbench_ipc_one_endpoint`: the same N clients against ONE server.
-//! * `kbench_port_contention`: producers on different CPUs queue events on
-//!   one port, then each on its own port. Equal lines say the cost is not the
-//!   port's: every port has its own lock.
-//! * `kbench_wake_local_remote`: wake of a parked task to its first
-//!   instruction, on the waker's CPU and on another, idle CPU.
-//!
-//! A scenario with several tasks prints its overlap, the share of the run the
-//! tasks' windows had in common; under 50 % the line says `NOT CONTENDED`.
-//! Each test passes when its measurements exist and its tasks ran on the CPUs
-//! asked for; it asserts no time. Canary `canary=kbench-same-cpu`: the second
-//! task of a cross-CPU scenario is placed on the first one's CPU, the
-//! placement check fails and the test is `not ok`.
+//! In-kernel microbenchmarks (Kconfig `KTEST_BENCH`, feature `ktest-bench`). A sample is a batch when the counter is coarser than a lock acquire (16 ns at 62.5 MHz, 41 ns at 24 MHz), or one call or wake.
+//! Lockdep is on in ktest kernels and adds its hash to every acquisition. Read those lines against each other.
+//! Each port has its own lock. Equal one-port and N-port lines are not the port's cost.
+//! A pass is samples on the CPUs asked for. It asserts no time.
+//! `canary=kbench-same-cpu`: the second task of a cross-CPU scenario is placed on the first one's CPU, the placement check fails and the test is `not ok`.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -47,9 +18,7 @@ use super::ipc_fastpath::call;
 const PRIO: u32 = 12;
 /// Tasks of the widest scenario.
 const MAX_T: usize = 4;
-/// Samples a task keeps.
 const SAMPLES: usize = 512;
-/// Calls a client makes before its samples count.
 const WARMUP: usize = 16;
 const ZERO: AtomicU64 = AtomicU64::new(0);
 
@@ -82,7 +51,6 @@ fn cpu_pair() -> Option<(usize, usize)> {
     Some((0, 1))
 }
 
-/// CPUs the multi-task scenarios use: up to [`MAX_T`].
 fn cpus() -> usize {
     azos_percpu::nr_cpu_ids().min(MAX_T)
 }
@@ -101,8 +69,7 @@ impl core::fmt::Display for Dec {
 
 static SCRATCH: azos_sync::kmutex::Mutex<[u64; MAX_T * SAMPLES]> = azos_sync::kmutex::Mutex::new([0; MAX_T * SAMPLES]);
 
-/// `min / median / p99 / max` of the samples of `from`, each sample `batch`
-/// operations, and how many there were; `None` when nothing was recorded.
+/// Min, median, p99, max per `batch` operations, then how many. `None` when nothing was recorded.
 fn stats(from: &[AtomicU64], tasks: usize, batch: u64) -> Option<[u64; 5]> {
     let mut v = SCRATCH.lock();
     let mut n = 0;
@@ -123,8 +90,7 @@ fn stats(from: &[AtomicU64], tasks: usize, batch: u64) -> Option<[u64; 5]> {
     Some([x10(v[0], batch), x10(v[n / 2], batch), x10(v[(n * 99 / 100).min(n - 1)], batch), x10(v[n - 1], batch), n as u64])
 }
 
-/// Percent of the mean window that every task's window shared: how much of the
-/// run the tasks really ran at once (a line under 50 is not contended).
+/// Percent of the mean window every task shared. A line under 50 is not contended.
 fn overlap(tasks: usize) -> u64 {
     let (mut hi_start, mut lo_end, mut sum) = (0u64, u64::MAX, 0u64);
     for t in 0..tasks {
@@ -143,7 +109,6 @@ fn line(what: core::fmt::Arguments, tasks: usize, batch: u64) -> Result<(), &'st
 
 fn line_of(from: &[AtomicU64], what: core::fmt::Arguments, tasks: usize, batch: u64) -> Result<(), &'static str> {
     let Some(s) = stats(from, tasks, batch) else { return Err("a scenario recorded no sample") };
-    // Operations per millisecond over the window the tasks overlapped.
     let (mut lo, mut hi) = (u64::MAX, 0);
     for t in 0..tasks {
         lo = lo.min(T_START[t].load(Ordering::Relaxed));
@@ -159,7 +124,6 @@ fn line_of(from: &[AtomicU64], what: core::fmt::Arguments, tasks: usize, batch: 
     Ok(())
 }
 
-/// One task's median and p99, for the scenarios whose tasks differ.
 fn task_line(what: &str, t: usize, cpu: usize, extra: u32) {
     let mut v = [0u64; 3];
     let mut n = 0;
@@ -191,8 +155,6 @@ fn spawn(name: &str, f: fn(usize), arg: usize, cpu: usize) {
 fn finish() {
     DONE.fetch_add(1, Ordering::AcqRel);
 }
-
-// ── Locks and records ──────────────────────────────────────────────
 
 static LOCK: azos_sync::SpinLock<u64> = azos_sync::SpinLock::new(0);
 
@@ -253,7 +215,6 @@ fn record_worker(me: usize) {
     op_worker(me, Op::Record);
 }
 
-/// `tasks` copies of `f`, one per CPU from 0, released together.
 fn run_workers(what: &str, f: fn(usize), tasks: usize) -> Result<(), &'static str> {
     reset(tasks);
     for t in 0..tasks {
@@ -300,8 +261,6 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── IPC across CPUs ────────────────────────────────────────────────
-
 /// Endpoint name of scenario `sc`, endpoint `e`: `kb.s<sc>.e<e>`.
 fn ep_name(sc: u8, e: usize) -> [u8; 8] {
     [b'k', b'b', b'.', b's', b'0' + sc, b'.', b'e', b'0' + e as u8]
@@ -309,15 +268,12 @@ fn ep_name(sc: u8, e: usize) -> [u8; 8] {
 
 static SC: AtomicU32 = AtomicU32::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
-/// Per client: the endpoint it calls.
 static T_EP: [AtomicUsize; MAX_T] = [const { AtomicUsize::new(0) }; MAX_T];
-/// Per server: its endpoint, CPU, task id, and whether it could not claim it.
 static S_EP: [AtomicUsize; MAX_T] = [const { AtomicUsize::new(0) }; MAX_T];
 static S_CPU: [AtomicUsize; MAX_T] = [const { AtomicUsize::new(usize::MAX) }; MAX_T];
 static S_TID: [AtomicU32; MAX_T] = [const { AtomicU32::new(0) }; MAX_T];
 static S_BAD: [AtomicU32; MAX_T] = [const { AtomicU32::new(0) }; MAX_T];
 static S_READY: AtomicUsize = AtomicUsize::new(0);
-/// Per client: calls the fast path took.
 static C_HITS: [AtomicU32; MAX_T] = [const { AtomicU32::new(0) }; MAX_T];
 
 fn ipc_server(me: usize) {
@@ -484,8 +440,6 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── Ports ──────────────────────────────────────────────────────────
-
 static PORT_OF: [AtomicU32; MAX_T] = [const { AtomicU32::new(u32::MAX) }; MAX_T];
 static POLL_TICKS: [AtomicU64; MAX_T * SAMPLES] = [ZERO; MAX_T * SAMPLES];
 const PORT_BATCH: u64 = 8;
@@ -516,7 +470,6 @@ fn port_producer(me: usize) {
     finish();
 }
 
-/// `tasks` producers, on one shared port or each on its own.
 fn port_scenario(what: &str, tasks: usize, shared: bool) -> Result<(), &'static str> {
     let me = azos_sched::current_task_tid() as usize;
     let mut made = [u32::MAX; MAX_T];
@@ -562,8 +515,6 @@ azos_ktest::ktest_late! {
         port_scenario("port, N producers on N ports", n, false)
     }
 }
-
-// ── Wake ───────────────────────────────────────────────────────────
 
 const WAKES: usize = 64;
 static W_TID: AtomicU32 = AtomicU32::new(0);
@@ -614,8 +565,7 @@ fn waker(_: usize) {
     K_DONE.store(true, Ordering::Release);
 }
 
-/// A waiter parked on `there`, woken `WAKES` times from `here` after
-/// `pause_ms` of letting its CPU settle.
+/// `pause_ms` lets the waiter's CPU settle before the wakes.
 fn wake_scenario(
     what: &str,
     here: usize,

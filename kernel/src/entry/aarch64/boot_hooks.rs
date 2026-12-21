@@ -3,6 +3,10 @@
 //! The aarch64 steps of early boot: SCTLR and the DTB, the GIC, PSCI and the EL1 timer.
 
 use azos_arch_api::isa::aarch64 as policy;
+
+/// The ISA name the scheduler smoke lines print.
+#[cfg(any(feature = "lat-smoke", feature = "sched-rt-smoke", feature = "sched-rt-util"))]
+pub(crate) const ISA: &str = "aarch64";
 use core::sync::atomic::{AtomicU64, Ordering};
 use azos_records::kprintln;
 use azos_arch::FirmwareMemory;
@@ -178,6 +182,8 @@ pub fn firmware_table(_hart_id: usize, dtb_ptr: usize, dt: Option<azos_dtb::DtbI
     let boot = azos_arch::cpu::read_mpidr().affinity_key() as usize;
     let cpus = crate::boot::dtb_cpu_map(if dt.is_some() { dtb_ptr } else { 0 }, boot,
         |reg| azos_arch::cpu::mpidr_affinity_key(reg) as usize);
+    #[cfg(feature = "hyp-monitor")]
+    crate::entry::aarch64::ext::hyp_monitor::report_dma_hole(dtb_ptr, dt.is_some());
     if dtb_ptr == 0 {
         return Firmware { info: None, cpus, gic: None };
     }
@@ -206,8 +212,6 @@ fn spin_table_release(dtb_ptr: usize, cpus: &azos_percpu::CpuMap) {
     let found = unsafe { azos_dtb::dtb_spin_table(dtb_ptr as *const u8, &mut spin) };
     #[cfg(feature = "hyp-monitor")]
     crate::entry::aarch64::ext::hyp_monitor::refuse_spin_table(found.unwrap_or(0));
-    #[cfg(feature = "hyp-monitor")]
-    crate::entry::aarch64::ext::hyp_monitor::report_dma_hole(dtb_ptr);
     let Some(n) = found else { return };
     let pen = azos_mm::addr::virt_to_phys(_aarch64_spin_pen as *const () as usize) as u64;
     let mut released = 0;
@@ -978,7 +982,7 @@ pub fn msi_hooks() -> azos_arch_api::MsiHooks {
         alloc: || None,
         free: |_| {},
         enable: |_, _| false,
-        message: |_, _| None,
+        message: |_, _, _| None,
     }
 }
 
@@ -1008,8 +1012,18 @@ pub fn irq_routing_init(hart_id: usize) {
     // (PCI enumeration, PSCI, timer) — only the ITS-dependent PCI IRQ
     // path (A2-main.diff) is unavailable if this errors.
     let its_rd_base = gic::GICR_BASE; // cpu_id 0 * GICR_STRIDE
-    match with_its(|its| its.init(its_rd_base)) {
+    use azos_arch::irq::its::ITS_BASE;
+    #[cfg(not(feature = "hyp-monitor"))]
+    let Some(owner) = azos_arch::irq::its::DirectIts::take() else { return };
+    #[cfg(not(feature = "hyp-monitor"))]
+    let mut its = owner.bind(ITS_BASE, its_rd_base);
+    #[cfg(feature = "hyp-monitor")]
+    let mut its = azos_arch::irq::its::ItsDriver::with_remote(
+        ITS_BASE, &crate::entry::aarch64::ext::hyp_monitor::ItsCalls,
+    );
+    match its.init(its_rd_base) {
         Ok(()) => {
+            *ITS.lock() = Some(its);
             ITS_READY.store(true, core::sync::atomic::Ordering::Release);
             kprintln!("[ITS] enabled: base={:#x} rd_base(cpu0)={:#x}",
                 azos_arch::irq::its::ITS_BASE, its_rd_base);
@@ -1130,28 +1144,13 @@ pub fn arch_enter_scheduler(_hart_id: usize) -> ! {
     azos_sched::start()
 }
 
-// ── The ITS instance ────────────────────────────────
-//
-// One per system, initialised once in the boot hook above, then used by
-// `kernel_main`'s PCI bring-up (`map_device` / `map_vector` / `msi_target`,
-// `ext::its_route`). Behind a lock rather than a `static mut` handed out as
-// `&'static mut`: two such references (a target lookup while a prepare holds
-// one, or two CPUs) were undefined behaviour that only the boot being
-// single-threaded kept from happening.
-#[cfg(not(feature = "hyp-monitor"))]
-static ITS: azos_sync::SpinLock<azos_arch::irq::its::ItsDriver> =
-    azos_sync::SpinLock::new(azos_arch::irq::its::ItsDriver::new(azos_arch::irq::its::ITS_BASE));
-// VIRT_SPLIT: the monitor owns the ITS and the redistributors' LPI tables.
-#[cfg(feature = "hyp-monitor")]
-static ITS: azos_sync::SpinLock<azos_arch::irq::its::ItsDriver> = azos_sync::SpinLock::new(
-    azos_arch::irq::its::ItsDriver::with_remote(azos_arch::irq::its::ITS_BASE, &crate::entry::aarch64::ext::hyp_monitor::ItsCalls),
-);
+// Publish the boot controller only after initialization succeeds.
+static ITS: azos_sync::SpinLock<Option<azos_arch::irq::its::ItsDriver>> = azos_sync::SpinLock::new(None);
 static ITS_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Run `f` on the boot ITS, its lock held. Callers: this file's boot hook
-/// and the PCI functions' MSI routes (`ext::its_route`).
-pub fn with_its<R>(f: impl FnOnce(&mut azos_arch::irq::its::ItsDriver) -> R) -> R {
-    f(&mut ITS.lock())
+#[cfg(feature = "pci")]
+pub fn with_its<R>(f: impl FnOnce(&mut azos_arch::irq::its::ItsDriver) -> R) -> Option<R> {
+    ITS.lock().as_mut().map(f)
 }
 
 /// Did `ItsDriver::init` succeed? `false` on a machine without an ITS.

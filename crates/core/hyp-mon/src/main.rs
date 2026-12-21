@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Resident EL2 monitor (aarch64, VIRT_SPLIT). Entered from the boot trampoline
-//! on every PE before EL1: own stack, stage-1 identity map, host stage-2, and
-//! the PSCI/SMC filter, then `eret` to EL1. Never dereferences a kernel VA.
-//! Links only `azos_hyp_api` and `azos_crypto`. Position-independent: every
-//! address is PC-relative, so the running VA is the PA.
+//! Resident EL2 monitor (aarch64, VIRT_SPLIT). Position-independent: every address is PC-relative, so the running VA is the PA. Never dereferences a kernel VA.
 #![no_std]
 #![no_main]
+#![feature(cfg_overflow_checks)]
+
+#[cfg(not(overflow_checks))]
+compile_error!("hyp-mon requires overflow checks");
 
 use azos_hyp_api::{Kind, Ring, Violation};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -24,13 +24,9 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     }
 }
 
-/// Distinct PEs that have completed `_hyp_entry`. `probe` reports it.
 pub(crate) static PES_UP: AtomicU32 = AtomicU32::new(0);
-/// Bit `slot` is set once that PE has come up.
 static PES_SEEN: AtomicU64 = AtomicU64::new(0);
 
-/// Called from `_hyp_entry` once EL2 stage-1 is on, before `eret` to EL1.
-/// `primary` is set for the PE that built the shared tables.
 #[no_mangle]
 pub extern "C" fn hyp_cpu_up(slot: u64, primary: u64) {
     if primary != 0 {
@@ -43,9 +39,7 @@ pub extern "C" fn hyp_cpu_up(slot: u64, primary: u64) {
     }
 }
 
-/// Synchronous exception from EL1, or the monitor's own fault. `regs` is
-/// x0..x17 saved by the vector stub; x0..x3 may be rewritten. Returns by `eret`
-/// to the trapping PC.
+/// Synchronous exception from EL1, or the monitor's own fault. `regs` is x0..x17 saved by the vector stub; x0..x3 may be rewritten. Returns by `eret` to the trapping PC.
 #[no_mangle]
 pub extern "C" fn hyp_sync_from_el1(regs: *mut u64) {
     arch::sync::handle(regs);

@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! `#[path]` pulls in the namesd service, so the code under test is the one `NAMESD.ELF` is built from. The stub is loopback, so the wire form is what is checked.
 
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/namesd/src/service.rs"]
 pub mod service;
 

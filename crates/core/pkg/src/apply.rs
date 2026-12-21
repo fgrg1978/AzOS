@@ -1,52 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Files the installer and the boot apply share on the staging volume, and
-//! how the boot after a trial ends.
-//!
-//! The installer owns staging. The kernel owns `APPS/`, `APPLY.TBL` and the
-//! snapshots. Neither writes the other's files, except `SNAPDEL.REQ`, which
-//! the kernel reads and removes. Ring 3 has no snapshot call, so a request is
-//! a record the kernel acts on at the next boot, when nothing else holds the
-//! volume.
-//!
-//! A first apply of a program is a trial. The volume is snapshotted, the
-//! program is written, and the boot is on probation the way `azos_ota` treats
-//! the first boot of a whole-system update. The rule lives here, not with the
-//! slot logic, because it reads BOOTMETA's `boot_count` and a second
-//! subsystem must not write that counter. A later boot that finds the counter
-//! at 0 confirms (`ota_mark_boot_good`, or an orderly restart, cleared it)
-//! and the snapshot stays as a restore point. A counter still short of
-//! `max_attempts` waits. Once `max_attempts` boots have failed, `APPS/`
-//! returns to the snapshot and the trial's packages are removed, with a
-//! refusal on record.
+//! Shared staging-volume files. The installer owns staging; the kernel owns `APPS/`, `APPLY.TBL`, and snapshots.
+//! The kernel consumes the installer's `SNAPDEL.REQ` at boot. Package trials read the boot counters maintained by OTA.
 
 /// The staging volume's mount point (a `[volume.NAME]` row of the topology).
 pub const STAGE_MOUNT: &[u8] = b"/pkg";
 /// Applied programs, `APPS/NAME.ELF`, written by the kernel into the volume root.
 pub const APPS_DIR: &[u8] = b"APPS";
-/// The install journal: `ProvenanceRecord` wire records, appended by the
-/// installer and, at boot, by the kernel.
+/// Appended `ProvenanceRecord` wire records.
 pub const JOURNAL: &[u8] = b"JOURNAL.BIN";
-/// Upgrades in flight: the installer stages the new version beside the old and
-/// records the pair here ([`SUPERSEDE_REC`]-byte records, old id then new id).
-/// The kernel leaves the old version out of the topology while the new one is
-/// on trial, removes it when the trial is confirmed, and applies it again when
-/// the trial is rolled back. The installer writes the file in the same
-/// transaction as the new version's file and its journal record.
+/// Old id, then new id. The old stays out of the topology while the new is on trial.
+/// Removed when the trial is confirmed, restored on rollback. Written with the new version.
 pub const SUPERSEDE: &[u8] = b"SUPERSEDE.REQ";
 /// Bytes of one supersede record: the old package's id and the new one's.
 pub const SUPERSEDE_REC: usize = 64;
 
-/// Bytes of the largest supersede file: a pair per staged package, and one more.
-/// The installer and the boot-time apply read it into a buffer of this size.
+/// Largest supersede file: one pair per staged package, plus one.
 pub const SUPERSEDE_FILE_MAX: usize = (azos_limits::PKG_MAX_STAGED as usize + 1) * SUPERSEDE_REC;
 
-/// Is `old` held back while an upgrade of it is staged? True when a pair
-/// names it as the old version and `new_verifies` says the new one is staged
-/// and its signed head checks out. The installer (judging the next package
-/// against the device as it will be) and the kernel (building the candidate
-/// topology) both ask here. In that same boot the kernel still applies `old`
-/// if the new version cannot be applied.
+/// True when a pair parks `old` and `new_verifies` accepts the new id.
+/// The same boot still applies `old` if the new version cannot be applied.
 pub fn is_parked(
     pairs: impl IntoIterator<Item = ([u8; 32], [u8; 32])>,
     old: &[u8; 32],
@@ -65,9 +38,7 @@ pub fn supersede_iter(bytes: &[u8]) -> impl Iterator<Item = ([u8; 32], [u8; 32])
     })
 }
 
-/// Record `old -> new` in the supersede file held in `buf[..len]`, replacing
-/// a pair that already has this `old`. The new length, or `None` when `buf`
-/// is full.
+/// Record `old -> new`, replacing an existing pair for `old`. `None` when `buf` is full.
 pub fn supersede_push(buf: &mut [u8], len: usize, old: &[u8; 32], new: &[u8; 32]) -> Option<usize> {
     let len = len - len % SUPERSEDE_REC;
     for at in (0..len).step_by(SUPERSEDE_REC) {
@@ -87,8 +58,10 @@ pub fn supersede_push(buf: &mut [u8], len: usize, old: &[u8; 32], new: &[u8; 32]
 
 /// The snapshot table the kernel keeps ([`Table`]).
 pub const TABLE: &[u8] = b"APPLY.TBL";
-/// Snapshot deletions the installer asks for: 8-byte little-endian ids.
+/// 8-byte little-endian ids. No snapshot call from ring 3, so the kernel applies these next boot.
 pub const DELETE_REQUESTS: &[u8] = b"SNAPDEL.REQ";
+/// Most bytes of [`DELETE_REQUESTS`] that the installer writes and the kernel reads; the rest is ignored.
+pub const DELETE_REQUESTS_MAX: usize = 8 * 1024;
 /// A staged package's name: eight upper-case hex digits and `.PKG`.
 pub const STAGED_LEN: usize = 12;
 /// Is `name` the file name of a staged package?
@@ -97,20 +70,29 @@ pub fn staged_name(name: &[u8]) -> bool {
         && name[8..] == *b".PKG"
         && name[..8].iter().all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(c))
 }
+/// One 8.3 name: eight upper-case hex digits of `word`, then `.PKG`.
+pub fn stage_filename(word: &[u8; 4]) -> [u8; STAGED_LEN] {
+    let mut name = *b"00000000.PKG";
+    for (digits, byte) in name[..8].chunks_exact_mut(2).zip(word) {
+        digits[0] = b"0123456789ABCDEF"[(byte >> 4) as usize];
+        digits[1] = b"0123456789ABCDEF"[(byte & 15) as usize];
+    }
+    name
+}
+
 /// The label of the snapshot an apply takes.
 pub const SNAPSHOT_LABEL: &[u8] = b"pkg-apply";
 
-/// Snapshots the table lists, and the most the volume may hold before the
-/// kernel stops taking new ones (the installer prunes to Kconfig
-/// `PKG_SNAPSHOTS_KEPT`, far below this).
+/// Most snapshots the table holds. Pruning to `PKG_SNAPSHOTS_KEPT` stops below this.
 pub const SNAP_MAX: usize = 32;
 /// Package ids a trial lists: `PKG_MAX_STAGED`.
 pub const IDS_MAX: usize = azos_limits::PKG_MAX_STAGED as usize;
-const MAGIC: [u8; 8] = *b"AZPKGTB1";
+const MAGIC: [u8; 8] = *b"AZPKGTB2";
 const HEAD: usize = 16;
 /// Bytes of one snapshot record.
-pub const SNAP_REC: usize = 64;
+pub const SNAP_REC: usize = GOOD_AT + 4;
 const LABEL_LEN: usize = 40;
+const GOOD_AT: usize = 24 + LABEL_LEN;
 /// The largest table: header, [`SNAP_MAX`] snapshots, [`IDS_MAX`] ids.
 pub const TABLE_MAX: usize = HEAD + SNAP_MAX * SNAP_REC + IDS_MAX * 32;
 
@@ -131,9 +113,10 @@ pub struct SnapRec {
     pub id: u64,
     /// When it was taken, ns.
     pub created_ns: u64,
-    /// `boot_count` before the boot that took it: the failed boots of the
-    /// trial are counted from here.
+    /// `boot_count` before the boot that took it. Failed boots of the trial count from here.
     pub base_prior: u32,
+    /// Confirmed boots when this trial began.
+    pub base_good: u32,
     /// Trial or restore point.
     pub state: SnapState,
     label_len: u8,
@@ -146,7 +129,7 @@ impl SnapRec {
         let n = label.len().min(LABEL_LEN);
         let mut l = [0u8; LABEL_LEN];
         l[..n].copy_from_slice(&label[..n]);
-        SnapRec { id, created_ns, base_prior, state, label_len: n as u8, label: l }
+        SnapRec { id, created_ns, base_prior, base_good: 0, state, label_len: n as u8, label: l }
     }
 
     /// Its label.
@@ -159,6 +142,7 @@ impl SnapRec {
         out[0..8].copy_from_slice(&self.id.to_le_bytes());
         out[8..16].copy_from_slice(&self.created_ns.to_le_bytes());
         out[16..20].copy_from_slice(&self.base_prior.to_le_bytes());
+        out[GOOD_AT..SNAP_REC].copy_from_slice(&self.base_good.to_le_bytes());
         out[20] = self.state as u8;
         out[21] = self.label_len;
         out[24..24 + LABEL_LEN].copy_from_slice(&self.label);
@@ -179,6 +163,7 @@ impl SnapRec {
         Some(SnapRec {
             id: u64::from_le_bytes(b[0..8].try_into().ok()?),
             created_ns: u64::from_le_bytes(b[8..16].try_into().ok()?),
+            base_good: u32::from_le_bytes(b[GOOD_AT..SNAP_REC].try_into().ok()?),
             base_prior: u32::from_le_bytes(b[16..20].try_into().ok()?),
             state,
             label_len,
@@ -190,17 +175,13 @@ impl SnapRec {
 /// Why a table is not read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TableError {
-    /// Not a table (short, wrong magic, a count past its ceiling, a length
-    /// that is not the counts').
+    /// Short, wrong magic, a count past its ceiling, or a length other than the counts'.
     Format,
-    /// A record this reader does not know. Unknown state, or a label longer
-    /// than its field.
+    /// Unknown state, or a label longer than its field.
     Record,
 }
 
-/// The table the kernel writes after every boot's apply: the snapshots of the
-/// volume with their state, and the ids of the packages of the open trial.
-/// Borrowed from the bytes read.
+/// Snapshots and the open trial's package ids, borrowed from the file bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct Table<'a> {
     snaps: &'a [u8],
@@ -208,8 +189,7 @@ pub struct Table<'a> {
 }
 
 impl<'a> Table<'a> {
-    /// The table in `b`. A file the kernel did not write fails, and the kernel
-    /// then starts a fresh one (the snapshots themselves are the engine's).
+    /// Parse `b`. On failure the kernel starts a fresh table; the snapshots stay in the engine.
     pub fn parse(b: &'a [u8]) -> Result<Self, TableError> {
         if b.len() < HEAD || b[..8] != MAGIC {
             return Err(TableError::Format);
@@ -227,8 +207,7 @@ impl<'a> Table<'a> {
         Ok(t)
     }
 
-    /// Snapshots, oldest first. `None` is a record that does not decode, and
-    /// only appears before [`Table::parse`] has rejected the file.
+    /// Oldest first. `None` only before [`Table::parse`] rejects an undecodable record.
     fn snapshots(&self) -> impl Iterator<Item = Option<SnapRec>> + 'a {
         self.snaps.chunks_exact(SNAP_REC).map(SnapRec::decode)
     }
@@ -258,8 +237,7 @@ impl<'a> Table<'a> {
     }
 }
 
-/// Write a table of `snaps` and `ids` into `out`: the bytes used. `None` when
-/// a count is past its ceiling or `out` is shorter than [`TABLE_MAX`] needs.
+/// Bytes written. `None` when a count is past its ceiling or `out` is too short.
 pub fn encode_table(snaps: &[SnapRec], ids: &[[u8; 32]], out: &mut [u8]) -> Option<usize> {
     let n = HEAD + snaps.len() * SNAP_REC + ids.len() * 32;
     if snaps.len() > SNAP_MAX || ids.len() > IDS_MAX || out.len() < n {
@@ -278,8 +256,7 @@ pub fn encode_table(snaps: &[SnapRec], ids: &[[u8; 32]], out: &mut [u8]) -> Opti
     Some(n)
 }
 
-/// Snapshot ids a deletion-request file names. A trailing partial record is
-/// not a request.
+/// Snapshot ids in a deletion request. A trailing partial record is not one.
 pub fn requested(b: &[u8]) -> impl Iterator<Item = u64> + '_ {
     b.chunks_exact(8).map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
 }
@@ -289,9 +266,8 @@ pub const fn request(id: u64) -> [u8; 8] {
     id.to_le_bytes()
 }
 
-/// Oldest restore points to drop so that `kept` remain. Never the trial, and
-/// never one already named in `asked`. `PKG_SNAPSHOTS_KEPT` is decided here
-/// and nowhere else.
+/// Oldest restore points past `kept`. Never the trial, and never an id already in `asked`.
+/// `PKG_SNAPSHOTS_KEPT` is applied only here.
 pub fn excess<'a>(t: &'a Table<'a>, kept: usize, asked: &'a [u8]) -> impl Iterator<Item = u64> + 'a {
     let live = t.snaps().filter(move |s| s.state == SnapState::Kept && !requested(asked).any(|r| r == s.id)).count();
     t.snaps()
@@ -311,13 +287,11 @@ pub enum Next {
     RollBack,
 }
 
-/// The A/B rule for a trial begun when `boot_count` read `base_prior`, judged
-/// at a boot where it reads `prior_unconfirmed`, with `max_attempts` boots to
-/// confirm (`azos_ota::OTA_DEFAULT_MAX_BOOT_ATTEMPTS`, Kconfig
-/// `OTA_MAX_BOOT_ATTEMPTS`).
+/// `base_prior` and `prior_unconfirmed` are BOOTMETA `boot_count`; `base_good` and `good` are confirmed boots.
+/// `max_attempts` is Kconfig `OTA_MAX_BOOT_ATTEMPTS`.
 #[must_use]
-pub fn trial_next(base_prior: u32, prior_unconfirmed: u32, max_attempts: u32) -> Next {
-    if prior_unconfirmed == 0 {
+pub fn trial_next(base_prior: u32, prior_unconfirmed: u32, max_attempts: u32, base_good: u32, good: u32) -> Next {
+    if good > base_good {
         Next::Confirm
     } else if !cfg!(feature = "pkg-trial-canary") && prior_unconfirmed.saturating_sub(base_prior) >= max_attempts {
         Next::RollBack
@@ -326,15 +300,40 @@ pub fn trial_next(base_prior: u32, prior_unconfirmed: u32, max_attempts: u32) ->
     }
 }
 
-/// Why the boot-time apply refused a package that the installer admitted
-/// ([`crate::Refusal::Boot`]).
+/// Why boot apply refused a package the installer had admitted ([`crate::Refusal::Boot`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BootWhy {
-    /// The merged topology broke the kernel's boot admission (deadlines, the
-    /// real-time band, memory) that the package-level checks cannot see.
+    /// Boot admission (deadlines, band, memory) that the package checks cannot see.
     Admission,
     /// The boots after the package's first spent their attempts unconfirmed.
     Unconfirmed,
     /// The staging volume could not take the package's programs.
     Volume,
+    /// More staged files than the configured package budget.
+    StageLimit,
+    /// The filename does not identify the package.
+    StageName,
+    /// Another staged file already supplied this authenticated package.
+    Duplicate,
+    /// A program's SHA-256 is already bound this boot to another owner or row
+    /// name ([`binding_conflict`]).
+    Binding,
+}
+
+/// Would binding `images` to `owner` give a program's SHA-256 a second owner
+/// or row name? `bound` holds this boot's bindings `(row name, SHA-256,
+/// owner)`. The kernel finds a program's key and floor by digest alone, so
+/// the binding applied first stands. Digests `shipped` says belong to a
+/// shipped program are bound by the image, never by a package.
+pub fn binding_conflict<'b>(
+    bound: impl Iterator<Item = (&'b [u8], &'b [u8; 32], &'b [u8; 32])> + Clone,
+    owner: &[u8; 32],
+    images: &[crate::meta::Image<'_>],
+    shipped: impl Fn(&[u8; 32]) -> bool,
+) -> bool {
+    images.iter().enumerate().filter(|(_, im)| !shipped(&im.sha256)).any(|(i, im)| {
+        let name = im.name.as_bytes();
+        bound.clone().any(|(n, s, o)| *s == im.sha256 && (o != owner || n != name))
+            || images[..i].iter().any(|p| p.sha256 == im.sha256 && p.name != im.name)
+    })
 }

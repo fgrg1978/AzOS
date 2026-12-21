@@ -1,15 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The real-time clock drivers (`crates/drivers/rtc`, Kconfig `DRV_RTC`) against
-//! a model of each chip: a register file that behaves like the part, not like
-//! the driver. The models are written from the data sheets and the QEMU
-//! devices (goldfish: latch on the low read, commit on the low write; PL031:
-//! PrimeCell ID registers, load register; MC146818: UIP, SET, BCD or binary,
-//! 12 or 24 hour, an update that can land between two reads; PCF8563: VL, one
-//! transfer for seven registers), and decode what a driver wrote with their own
-//! arithmetic, so a driver that encodes wrongly is read back wrong.
-//!
-//! Wired by `#[cfg(test)] mod rtc;` in `lib.rs`.
+//! RTC drivers against register models of the chips, decoded with the model's own arithmetic.
 
 use azos_rtc::civil::{bcd_to_bin, bin_to_bcd, year_start, DateTime};
 use azos_rtc::goldfish::{Goldfish, TIME_HIGH, TIME_LOW};
@@ -21,6 +12,7 @@ use azos_drvkit::PortIo;
 use azos_devif::i2c::{Bytes, I2cDirect};
 use azos_devif::{outcome, I2c, I2cCall, IdlError, Out};
 use azos_rtc::{Error, Rtc};
+
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -28,10 +20,22 @@ use std::rc::Rc;
 const T2026: u64 = 1_792_240_496;
 const NS: u64 = 1_000_000_000;
 
-// ── The calendar ─────────────────────────────────────────────────────────────
+#[path = "../../../../kernel/src/boot/rtc/mmio_window.rs"]
+mod mmio_window;
 
-/// Known instants: the epoch, a leap day that is a century (2000), one that is
-/// not (2100 has none), the 32-bit rollover, and the first second of 2026.
+#[test]
+fn an_rtc_probe_requires_an_aligned_complete_register_window() {
+    let window_ok = |base, size, min| mmio_window::window_ok(base, size, min, 0x1000);
+    assert!(window_ok(0x1000, 0x1000, 0x1000));
+    assert!(window_ok(0x1004, 0x20, 0x20));
+    assert!(!window_ok(0x1000, 8, 0x1000));
+    assert!(!window_ok(0x1000, 0x1f, 0x20));
+    assert!(!window_ok(0x1001, 0x1000, 0x1000));
+    assert!(!window_ok(u64::MAX - 3, 0x20, 0x20));
+    assert!(!window_ok(u64::MAX - 0xfff, 0x20, 0x20));
+}
+
+/// Epoch, 2000-02-29, 2100 (no leap day), the 32-bit rollover, and the first second of 2026.
 #[test]
 fn civil_known_instants() {
     let at = |s| DateTime::from_epoch(s).unwrap();
@@ -49,7 +53,6 @@ fn civil_known_instants() {
     assert_eq!((t.year, t.month, t.day, t.hour, t.min, t.sec, t.weekday()), (2026, 10, 17, 12, 34, 56, 6));
 }
 
-/// Every day of 1970..2110 round-trips, and so does the last second of it.
 #[test]
 fn civil_round_trips_every_day() {
     let mut s = 0u64;
@@ -62,8 +65,6 @@ fn civil_round_trips_every_day() {
     }
 }
 
-/// A field out of range is not a time (a chip in a power glitch reads such
-/// registers), and a date before the epoch is not one the count holds.
 #[test]
 fn civil_refuses_what_is_not_a_date() {
     let t = |year, month, day, hour, min, sec| DateTime { year, month, day, hour, min, sec }.to_epoch();
@@ -83,18 +84,12 @@ fn civil_refuses_what_is_not_a_date() {
     assert_eq!(bin_to_bcd(59), 0x59);
 }
 
-// ── goldfish ────────────────────────────────────────────────────────────────
-
-/// QEMU's goldfish RTC: a 64-bit nanosecond count. A read of the low word
-/// latches the high word; a write of the high word is staged and the low word
-/// commits both. Every access moves the count on by `drift` ns, so a driver
-/// that reads the halves in the wrong order sees the carry.
+/// Low read latches the high word; low write commits the staged high word. Each access adds `drift` ns.
 struct GoldfishModel {
     ns: u64,
     latched_hi: u32,
     staged_hi: u32,
     drift: u64,
-    /// The order of the writes, for the test that wants it.
     writes: Vec<usize>,
 }
 
@@ -139,8 +134,6 @@ fn goldfish(ns: u64) -> (Goldfish<Gf>, Rc<RefCell<GoldfishModel>>) {
     (Goldfish::new(Gf(m.clone())), m)
 }
 
-/// The count is nanoseconds: the seconds are the count divided, the sub-second
-/// part is dropped.
 #[test]
 fn goldfish_reads_seconds() {
     let (mut g, _) = goldfish(T2026 * NS + 999_999_999);
@@ -149,13 +142,10 @@ fn goldfish_reads_seconds() {
     assert_eq!(zero.read(), Err(Error::Lost), "a device with no host clock");
 }
 
-/// **Canary:** read `TIME_HIGH` first and the model's latch is stale (and,
-/// with a carry between the two reads, a whole 4.29 s off): the exact-second
-/// assertion fails.
+/// **Canary:** read `TIME_HIGH` first and the model's latch is stale (a carry between the reads is 4.29 s off).
 #[test]
 fn goldfish_reads_low_first_so_a_carry_between_the_words_is_latched() {
-    // The count is a few ns short of a carry of the low word; every access
-    // moves it on by 1 us, so the carry lands between the two reads.
+    // A few ns short of a low-word carry; each access adds 1 us, so the carry lands between the reads.
     let base = (T2026 * NS) & !0xffff_ffff;
     let ns = base + 0xffff_ffff - 500;
     let (mut g, m) = goldfish(ns);
@@ -163,10 +153,7 @@ fn goldfish_reads_low_first_so_a_carry_between_the_words_is_latched() {
     assert_eq!(g.read(), Ok(ns / NS));
 }
 
-/// A set writes the high word first and the low word commits: a model that
-/// commits on the low write holds the time exactly, and a reader gets it back.
-/// **Canary:** write the low word first: the commit takes the stale staged
-/// high word and the read-back is off by billions of seconds.
+/// **Canary:** write the low word first: the commit takes the stale staged high word and the read-back is off by billions of seconds.
 #[test]
 fn goldfish_set_commits_on_the_low_word() {
     let (mut g, m) = goldfish(5 * NS);
@@ -177,8 +164,6 @@ fn goldfish_set_commits_on_the_low_word() {
     assert_eq!(g.read(), Ok(T2026));
     assert_eq!(g.set(u64::MAX / 2), Err(Error::Range), "past 584 years of nanoseconds");
 }
-
-// ── PL031 ───────────────────────────────────────────────────────────────────
 
 struct Pl031Model {
     secs: u32,
@@ -221,8 +206,6 @@ fn pl031(secs: u32) -> (Pl031<Pl>, Rc<RefCell<Pl031Model>>) {
     (Pl031::probe(Pl(m.clone())).unwrap(), m)
 }
 
-/// The PrimeCell ID registers say what is behind the window: the QEMU PL031 is
-/// taken, another peripheral (or an unmapped bus: zeros, ones) is not.
 #[test]
 fn pl031_probe_checks_the_prime_cell_ids() {
     let m = Rc::new(RefCell::new(Pl031Model { secs: 1, cr: 0, id: PL031_ID, writes: Vec::new() }));
@@ -233,11 +216,7 @@ fn pl031_probe_checks_the_prime_cell_ids() {
     }
 }
 
-/// The PL031 over the kit's byte-addressed register file: the PrimeCell ID
-/// bytes are seeded one byte per register as the silicon holds them, and the
-/// driver's 32-bit accesses must see them, load the counter and start it.
-/// **Canary:** a `FakeMmio` that swaps the byte order of a 32-bit access: the
-/// ID check reads another byte, the probe is `NoDevice`.
+/// **Canary:** a `FakeMmio` that swaps the byte order of a 32-bit access: the ID check reads another byte, the probe is `NoDevice`.
 #[test]
 fn pl031_over_the_register_file() {
     let regs = FakeMmio::<0x1000>::new();
@@ -268,9 +247,6 @@ fn pl031_reads_and_loads_seconds() {
     assert_eq!(p.set(u32::MAX as u64), Ok(()));
 }
 
-/// A counter that runs is not written to start again; only the load register
-/// and (once) the control register are touched, never the match or the
-/// interrupt registers.
 #[test]
 fn pl031_touches_only_the_load_and_control_registers() {
     let (mut p, m) = pl031(0);
@@ -279,8 +255,6 @@ fn pl031_touches_only_the_load_and_control_registers() {
     let w = m.borrow().writes.clone();
     assert_eq!(w, [(RTCLR, T2026 as u32), (RTCCR, 1), (RTCLR, T2026 as u32 + 1)]);
 }
-
-// ── MC146818 ────────────────────────────────────────────────────────────────
 
 const CENTURY: u8 = 0x32;
 
@@ -337,7 +311,7 @@ impl CmosModel {
         }
     }
 
-    /// Decode the staged registers, the way the chip would count from them.
+    /// Decode the staged registers the way the chip counts, not the way the driver encodes.
     fn commit(&mut self) {
         let dec = |m: &CmosModel, v: u8| if m.binary { v } else { bcd_to_bin(v).unwrap() };
         let s = &self.staged;
@@ -415,7 +389,6 @@ fn cmos(secs: u64, binary: bool, h24: bool) -> (Mc146818<Cmos>, Rc<RefCell<CmosM
     (Mc146818::new(Cmos(m.clone()), Some(CENTURY), 1000), m)
 }
 
-/// Binary and BCD, 24 and 12 hour: the same instant reads back four ways.
 #[test]
 fn cmos_reads_every_format() {
     for (binary, h24) in [(false, true), (true, true), (false, false), (true, false)] {
@@ -426,8 +399,7 @@ fn cmos_reads_every_format() {
     }
 }
 
-/// 12-hour mode around noon and midnight: 12 AM is hour 0, 12 PM hour 12.
-/// **Canary:** `hour % 12` dropped: 12 AM reads as noon.
+/// 12 AM is hour 0, 12 PM is hour 12. **Canary:** `hour % 12` dropped: 12 AM reads as noon.
 #[test]
 fn cmos_twelve_hour_mode_noon_and_midnight() {
     let day = 1_767_225_600u64;
@@ -437,8 +409,6 @@ fn cmos_twelve_hour_mode_noon_and_midnight() {
     }
 }
 
-/// A battery that died: the chip says so (status D, bit 7), and the read is
-/// `Lost`, however plausible the registers look.
 /// **Canary:** skip the `VRT` check: the read returns the registers.
 #[test]
 fn cmos_dead_battery_is_lost() {
@@ -447,8 +417,6 @@ fn cmos_dead_battery_is_lost() {
     assert_eq!(c.read(), Err(Error::Lost));
 }
 
-/// A bus that floats high (no CMOS on this machine) answers 0xff everywhere,
-/// status D included: not a chip.
 #[test]
 fn cmos_floating_bus_is_no_device() {
     let bus = FakePorts::new();
@@ -460,8 +428,7 @@ fn cmos_floating_bus_is_no_device() {
     );
 }
 
-/// Only `VRT` counts in status D: bits 5..0 are the date alarm on the PC
-/// chipsets, so a chip whose firmware set one is read, not called absent.
+/// Status D bits 5..0 are the date alarm, so a firmware alarm is not absence.
 /// **Canary:** the old `d & 0x7f != 0` test: the read is `NoDevice`.
 #[test]
 fn cmos_status_d_date_alarm_bits_are_not_a_fault() {
@@ -481,24 +448,19 @@ fn cmos_status_d_date_alarm_bits_are_not_a_fault() {
     assert_eq!(Mc146818::new(Alarm(Cmos(m)), Some(CENTURY), 1000).read(), Err(Error::Lost), "VRT still counts");
 }
 
-/// A chip whose FADT names no century register: the read is 20xx and a set
-/// writes no century anywhere (0x32 is then the firmware's CMOS RAM).
 /// **Canary:** a set that falls back to 0x32: the log shows the write.
 #[test]
 fn cmos_without_a_century_register_never_writes_one() {
     let m = Rc::new(RefCell::new(CmosModel::new(T2026, false, true)));
     let mut c = Mc146818::new(Cmos(m.clone()), None, 1000);
     assert_eq!(c.read(), Ok(T2026));
-    // The model counts from the staged century: stage it as 20 by hand, as
-    // the chip's RAM would hold whatever it held.
+    // The model counts from the staged century. Stage 20, as the chip's RAM would already hold.
     m.borrow_mut().staged[CENTURY as usize] = 0x20;
     c.set(T2026 + 86_400).unwrap();
     assert_eq!(m.borrow().secs, T2026 + 86_400);
     assert!(m.borrow().log.iter().all(|&(r, _)| r <= 0x0d), "only clock registers written: {:?}", m.borrow().log);
 }
 
-/// Registers that are not a date (a glitch: month 0) are `Lost`, not a wrong
-/// time.
 #[test]
 fn cmos_garbage_is_lost() {
     struct ZeroMonth(Cmos);
@@ -516,10 +478,7 @@ fn cmos_garbage_is_lost() {
     assert_eq!(Mc146818::new(ZeroMonth(Cmos(m)), Some(CENTURY), 1000).read(), Err(Error::Lost), "month 0");
 }
 
-/// **A read is a snapshot between two updates.** The update lands between the
-/// seconds and the rest of the registers at 23:59:59 on New Year's Eve: a
-/// single pass would return 2027-01-01 00:00:59 (a time that was never true).
-/// The read takes the registers twice and believes two that agree.
+/// An update between the seconds and the rest at 23:59:59 would return 2027-01-01 00:00:59, a time that never was.
 /// **Canary:** read the registers once: the torn value is returned.
 #[test]
 fn cmos_read_does_not_return_a_torn_time() {
@@ -529,8 +488,7 @@ fn cmos_read_does_not_return_a_torn_time() {
     assert_eq!(c.read(), Ok(nye + 1), "the new second, whole");
 }
 
-/// The wait for the update to end is bounded: a stuck `UIP` is a bus fault,
-/// not a hung boot; a short one is waited out.
+/// A stuck `UIP` is a bus fault, not a hung boot.
 #[test]
 fn cmos_uip_wait_is_bounded() {
     let (mut c, m) = cmos(T2026, false, true);
@@ -541,9 +499,7 @@ fn cmos_uip_wait_is_bounded() {
     assert!(m.borrow().uip_reads > u32::MAX - 2000, "and it did not spin forever");
 }
 
-/// A set round-trips in every format, writes the weekday (Sunday = 1), turns
-/// the oscillator on, always leaves 24-hour mode, and holds `SET` only while
-/// the registers change.
+/// Weekday is Sunday = 1, the oscillator is turned on, and the chip is left in 24-hour mode with `SET` released.
 /// **Canary:** write `weekday()` without the +1: the model's weekday assert fires.
 #[test]
 fn cmos_set_round_trips() {
@@ -565,8 +521,6 @@ fn cmos_set_round_trips() {
     assert_eq!(c.set(946_684_799), Err(Error::Range), "1999");
 }
 
-// ── PCF8563 ─────────────────────────────────────────────────────────────────
-
 struct PcfModel {
     regs: [u8; 16],
     /// Transfers, to see that the seven time registers go in one.
@@ -580,8 +534,7 @@ struct PcfModel {
 #[derive(Clone)]
 struct Bus(Rc<RefCell<PcfModel>>);
 
-/// The chip as the I2C interface serves it: the address is the badge's, so
-/// the model sees registers only.
+/// The address is the badge's, so the model sees registers only.
 impl I2c for Bus {
     fn read(&mut self, reg: u32, len: u32) -> Out<Bytes> {
         let mut m = self.0.borrow_mut();
@@ -632,8 +585,6 @@ fn pcf() -> (Pcf8563<I2cDirect<Bus>>, Rc<RefCell<PcfModel>>) {
     (Pcf8563::new(I2cDirect(Bus(m.clone()))), m)
 }
 
-/// **A chip whose clock integrity is not guaranteed has no time**: `VL` is
-/// `Lost`, and a set clears it.
 /// **Canary:** ignore `VL`: the read returns 2000-01-01.
 #[test]
 fn pcf8563_vl_is_lost_until_set() {
@@ -645,9 +596,7 @@ fn pcf8563_vl_is_lost_until_set() {
     assert_eq!(p.read(), Ok(T2026));
 }
 
-/// The time registers go in one transfer each way (the chip freezes its
-/// counters into the read buffer for one transfer), the weekday is Sunday = 0,
-/// and the century bit is written 0.
+/// One transfer freezes the counters. Weekday is Sunday = 0, and the century bit is written 0.
 #[test]
 fn pcf8563_uses_one_transfer_and_writes_the_calendar_in_bcd() {
     let (mut p, m) = pcf();
@@ -658,7 +607,7 @@ fn pcf8563_uses_one_transfer_and_writes_the_calendar_in_bcd() {
     assert_eq!(*m.borrow().reads.last().unwrap(), (0x02, 7));
 }
 
-/// Clones disagree on the century bit's level; a read ignores it.
+/// Clones disagree on the century bit's level.
 #[test]
 fn pcf8563_ignores_the_century_bit() {
     let (mut p, m) = pcf();
@@ -667,8 +616,6 @@ fn pcf8563_ignores_the_century_bit() {
     assert_eq!(p.read(), Ok(T2026));
 }
 
-/// Registers that are not BCD, or not a date, are `Lost`; the reserved bits
-/// of each register are masked.
 #[test]
 fn pcf8563_garbage_is_lost_and_reserved_bits_are_masked() {
     let (mut p, m) = pcf();
@@ -684,8 +631,6 @@ fn pcf8563_garbage_is_lost_and_reserved_bits_are_masked() {
     assert_eq!(p.read(), Err(Error::Lost), "month 13");
 }
 
-/// Leap days and the last second of the range survive a round trip; a time the
-/// two-digit year cannot hold is `Range`.
 #[test]
 fn pcf8563_round_trips_and_refuses_what_it_cannot_hold() {
     let (mut p, _) = pcf();
@@ -697,7 +642,7 @@ fn pcf8563_round_trips_and_refuses_what_it_cannot_hold() {
     assert_eq!(p.set(946_684_799), Err(Error::Range), "1999");
 }
 
-/// A bus that does not answer is `Bus`, and a failed set writes nothing.
+/// A failed set writes nothing.
 #[test]
 fn pcf8563_bus_failure_is_bus() {
     let (mut p, m) = pcf();
@@ -707,8 +652,7 @@ fn pcf8563_bus_failure_is_bus() {
     assert!(m.borrow().writes.is_empty());
 }
 
-/// A set whose control write goes through and whose time write does not is
-/// `Bus`, and the time registers are untouched: the error is not a value.
+/// The time registers stay untouched: the error is not a value.
 #[test]
 fn pcf8563_nak_on_the_time_write_is_bus() {
     let (mut p, m) = pcf();
@@ -718,9 +662,8 @@ fn pcf8563_nak_on_the_time_write_is_bus() {
     assert_eq!(m.borrow().regs[2], 0x80, "VL still set: no time was written");
 }
 
-/// A call that never reached the interface is `Bus` too.
 #[test]
-fn pcf8563_a_call_that_reaches_no_server_is_bus() {
+fn pcf8563_no_server_is_bus() {
     struct Dead;
     impl I2cCall for Dead {
         fn read(&mut self, _: u32, _: u32) -> Result<Out<Bytes>, IdlError> {

@@ -112,6 +112,12 @@ effect-default-allow-canary = []
 # ... the cam effect is not asked; no decision is written; every read is a first read.
 frame-effect-ignored-canary = []
 frame-unrecorded-canary = []
+# `effect.rs` and `sound_host.rs` (host canaries, syscall-tests `sound_guards`): with no
+# indicator place registered a capture still opens; the `Admit` is written before the device accepted the stream.
+mic-indicator-unchecked-canary = []
+# ... the indicator lines are dropped before the registered place.
+mic-indicator-unshown-canary = []
+mic-admit-before-open-canary = []
 frame-first-read-always-canary = []
 # Gate canary (syscall-tests `motor_guards`): the motor host's effect gate does
 # not compare the device generation stamped in the capability (forwarded from

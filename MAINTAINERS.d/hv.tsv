@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# hv: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+crates/core/{hv,hyp-api,hyp-mon}/**	hv
+kernel/src/boot/hv.rs	hv
+userspace/services/vmmd/**	hv
+config/axes/Kconfig.virt	hv
+tests/host/{hv,vmmd}-tests/**	hv
+tools/gate/hyp_refusal_row.py	hv
+Documentation/virtualization.md	hv
+tools/bench/{hyp_cost,hyp_cost_selftest}.py	hv
+tools/build/hyp_mon.sh	hv
+tools/gate/rows/hv.{sh,tsv,d/**}	hv
+tools/lint/areas/hv/**	hv

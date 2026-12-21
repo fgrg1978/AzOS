@@ -1,42 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! EDID: what a display says about itself, read from the blob a source hands
-//! over (a virtio-gpu `GET_EDID` answer, the Limine loader's EDID, a DDC read).
+//! What a display reports about itself. The bytes come from a virtio-gpu
+//! `GET_EDID` answer, Limine, or a DDC read.
 //!
-//! [`parse`] takes the bytes as they came and answers an [`Edid`]: who made
-//! the display, how big it is, its name, and the list of video modes it
-//! accepts with its preferred one first. Pure `core`, no allocation, never
-//! indexes past what it was given: a truncated or hostile blob is an
-//! [`EdidError`] or a shorter list, not a fault.
+//! [`parse`] returns an [`Edid`]: vendor, size, name, and modes, preferred
+//! first. No allocation. It never reads past the given slice. A truncated or
+//! hostile blob comes back as an [`EdidError`] or a shorter mode list, not
+//! a fault.
 //!
-//! # What is read
+//! The base block (EDID 1.x) yields the header, checksum, vendor, product,
+//! date, input type, physical size, established timings, eight standard
+//! timings, and four 18-byte descriptors. Those descriptors hold detailed
+//! timings, the monitor name, and extra standard timings tagged `0xFA`.
+//! A CTA-861 extension (tag `0x02`, revision 3) yields short video
+//! descriptors, progressive [`VICS`] only, then detailed timings after the
+//! data blocks.
 //!
-//! * **Base block (EDID 1.x)**: the header and checksum, the vendor and
-//!   product, the manufacture date, the input type, the physical size, the
-//!   established timings, the eight standard timings and the four 18-byte
-//!   descriptors (detailed timings, the monitor name, the additional
-//!   standard timings of tag `0xFA`).
-//! * **CTA-861 extension blocks (tag `0x02`, revision 3)**: the video data
-//!   block's short video descriptors (a table of the [`VICS`] a display
-//!   offers progressive) and the detailed timings that follow the data
-//!   blocks.
+//! DisplayID, the HDMI vendor block's 4K modes, colour, range limits, audio,
+//! and HDR are skipped. Modes that live only there are absent, so this list
+//! is a lower bound. The first mode is the base block's first detailed timing.
 //!
-//! Not read: DisplayID extensions, the HDMI vendor block's 4K modes, colour
-//! characteristics, range limits, audio and HDR blocks. A mode that only one
-//! of those would have named is not in the list, which is why the list is a
-//! lower bound: the preferred mode, the first, is always what the first
-//! detailed timing of the base block says.
+//! Each block must sum to 0 mod 256. A bad base block rejects the blob. A bad
+//! extension is dropped and the others still count. Linux only warns on a bad
+//! checksum. A bad checksum is not trusted as a mode source here, so the
+//! connector reports only the mode the scanout is already running.
 //!
-//! # Refusals
-//!
-//! A block whose bytes do not sum to zero modulo 256 is refused (the base
-//! block: the whole blob; an extension: that extension, the rest still
-//! count). Linux accepts a bad checksum with a warning; a display that lies
-//! about its checksum is not trusted for a mode here, and the connector then
-//! reports the one mode the scanout runs.
-//!
-//! Interlaced timings are not listed: the display server scans out whole
-//! frames.
+//! Interlaced timings are omitted. The display server scans whole frames.
 
 /// Bytes of one EDID block.
 pub const BLOCK: usize = 128;
@@ -45,8 +34,8 @@ pub const MAX_MODES: usize = 32;
 /// Bytes of the monitor name descriptor's text.
 pub const NAME_MAX: usize = 13;
 
-/// A video mode: pixels and refresh rate. Refresh is in millihertz so that
-/// 59.94 Hz and 60 Hz are two numbers.
+/// Pixels and refresh rate. Refresh is in millihertz, so 59.94 Hz and 60 Hz
+/// stay distinct.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Timing {
     pub width: u16,
@@ -55,9 +44,8 @@ pub struct Timing {
 }
 
 impl Timing {
-    /// Refresh rate in whole hertz, rounded: the key two sources of the same
-    /// mode are compared by (a detailed timing says 59.94, a short video
-    /// descriptor 60).
+    /// Whole hertz, rounded to nearest. A detailed timing's 59.94 and a short
+    /// video descriptor's 60 are the same mode.
     fn hz(&self) -> u32 {
         (self.refresh_mhz + 500) / 1000
     }
@@ -83,8 +71,7 @@ pub enum EdidError {
 /// What a display's EDID said.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Edid {
-    /// The manufacturer's three-letter PNP id (`'?'` for a letter outside
-    /// A-Z).
+    /// Three-letter PNP id. A letter outside A-Z is stored as `b'?'`.
     pub vendor: [u8; 3],
     /// The manufacturer's product code.
     pub product: u16,
@@ -97,38 +84,37 @@ pub struct Edid {
     pub revision: u8,
     /// A digital input (DVI, HDMI, DisplayPort), not an analogue one.
     pub digital: bool,
-    /// The picture's physical size in millimetres, 0 when unknown. The
-    /// preferred detailed timing's image size when it has one (millimetre
-    /// resolution), else the base block's centimetres.
+    /// Picture size in millimetres, 0 when unknown. Taken from the preferred
+    /// detailed timing when that timing has a size, otherwise from the base
+    /// block's centimetres.
     pub width_mm: u32,
     pub height_mm: u32,
-    /// Extension blocks the base block announces (they may not all be in the
-    /// blob).
+    /// Extension blocks the base block announces. The blob may contain fewer.
     pub extensions: u8,
     name: [u8; NAME_MAX],
     name_len: u8,
-    /// The first mode is the first detailed timing of the base block: the
-    /// display's preferred (and, from EDID 1.3 on, native) mode.
+    /// True when mode 0 is the base block's first detailed timing, the
+    /// preferred mode (native from EDID 1.3 on).
     has_preferred: bool,
     modes: [Timing; MAX_MODES],
     n_modes: u8,
 }
 
 impl Edid {
-    /// The modes, preferred first when there is one ([`Edid::preferred`]),
-    /// then the rest in the order the blob listed them, each mode once.
+    /// Preferred mode first when there is one ([`Edid::preferred`]), then
+    /// the order the blob listed them. Each mode appears once.
     pub fn modes(&self) -> &[Timing] {
         &self.modes[..self.n_modes as usize]
     }
 
-    /// The display's preferred mode: the first detailed timing of the base
-    /// block, when it describes a progressive mode.
+    /// Preferred mode: the base block's first detailed timing, when that
+    /// timing is progressive.
     pub fn preferred(&self) -> Option<Timing> {
         self.has_preferred.then(|| self.modes[0])
     }
 
-    /// The monitor name descriptor's text, printable ASCII only (anything
-    /// else shows as `?`), empty when the blob has none.
+    /// Monitor name. Printable ASCII, other bytes shown as `?`, empty when
+    /// the blob has no name descriptor.
     pub fn name(&self) -> &[u8] {
         &self.name[..self.name_len as usize]
     }
@@ -150,9 +136,8 @@ fn sums_to_zero(block: &[u8]) -> bool {
     block.iter().fold(0u8, |a, &b| a.wrapping_add(b)) == 0
 }
 
-/// One detailed timing descriptor (EDID 1.4 3.10.2), 18 bytes. `None` for a
-/// descriptor that is not a timing (a zero pixel clock), one with no pixels,
-/// and an interlaced one.
+/// One 18-byte detailed timing (EDID 1.4 §3.10.2). `None` when the pixel
+/// clock is zero, the active size is empty, or the mode is interlaced.
 struct Dtd {
     timing: Timing,
     width_mm: u32,
@@ -174,9 +159,9 @@ fn dtd(d: &[u8]) -> Option<Dtd> {
         return None;
     }
     let frame = (hactive + hblank) as u64 * (vactive + vblank) as u64;
-    // Pixel clock over the frame, in millihertz, rounded to nearest. A clock
-    // of at most 655.35 MHz and a frame of at least one pixel keep this in a
-    // u64; the result is clamped so a nonsense clock cannot overflow a u32.
+    // Refresh in millihertz, rounded: pixel clock over the whole frame.
+    // The clock field tops out at 655.35 MHz and the frame is at least one
+    // pixel, so the multiply fits in a u64. Clamp so a wild clock cannot wrap a u32.
     let mhz = ((clock_10khz * 10_000 * 1000 + frame / 2) / frame).min(u32::MAX as u64) as u32;
     Some(Dtd {
         timing: Timing { width: hactive as u16, height: vactive as u16, refresh_mhz: mhz },
@@ -185,9 +170,8 @@ fn dtd(d: &[u8]) -> Option<Dtd> {
     })
 }
 
-/// The established timings I and II (bytes 35 and 36) and the manufacturer
-/// timing bit of byte 37: the modes a display of 1990s vintage lists. The
-/// interlaced 1024x768 at 87 Hz is left out.
+/// Established timings I and II (bytes 35 and 36) and the manufacturer bit
+/// in byte 37. The interlaced 1024x768 at 87 Hz is left out.
 fn established(e: &mut Edid, b35: u8, b36: u8, b37: u8) {
     const T35: [(u16, u16, u32); 8] = [
         (800, 600, 60),
@@ -222,9 +206,8 @@ fn established(e: &mut Edid, b35: u8, b36: u8, b37: u8) {
     }
 }
 
-/// One standard timing identifier (2 bytes). `None` for the unused value
-/// `01 01` (and its all-zero cousin) and for an aspect/size that gives no
-/// mode.
+/// One 2-byte standard timing. `None` for unused `01 01`, the all-zero
+/// filler, or an aspect code that yields no mode.
 fn standard(revision: u8, a: u8, b: u8) -> Option<Timing> {
     if (a == 0x01 && b == 0x01) || a == 0x00 || (a == 0x20 && b == 0x20) {
         return None;
@@ -242,9 +225,8 @@ fn standard(revision: u8, a: u8, b: u8) -> Option<Timing> {
     Some(Timing { width: width as u16, height: height as u16, refresh_mhz: hz * 1000 })
 }
 
-/// The CTA-861 video identification codes this parser knows, progressive
-/// modes only: `(vic, width, height, refresh in Hz)`. A VIC not listed is a
-/// mode the display offers that this table does not name; it is skipped.
+/// Progressive CTA-861 codes known here: `(vic, width, height, Hz)`. A VIC
+/// missing from this table is skipped.
 const VICS: &[(u8, u16, u16, u16)] = &[
     (1, 640, 480, 60),
     (2, 720, 480, 60),
@@ -275,8 +257,8 @@ const VICS: &[(u8, u16, u16, u16)] = &[
     (102, 4096, 2160, 60),
 ];
 
-/// The video identification code a short video descriptor byte names: codes
-/// 1..=64 carry a "native" flag in bit 7, the rest are the byte itself.
+/// VIC from a short video descriptor byte. Values 1..=64 store a native
+/// flag in bit 7. Higher codes are the raw byte.
 fn svd_vic(b: u8) -> u8 {
     if (129..=192).contains(&b) { b & 0x7F } else { b }
 }
@@ -287,14 +269,14 @@ fn vic_timing(vic: u8) -> Option<Timing> {
         .map(|&(_, w, h, hz)| Timing { width: w, height: h, refresh_mhz: hz as u32 * 1000 })
 }
 
-/// Read one CTA-861 extension block (128 bytes, tag `0x02`, checksum already
-/// verified): the video data blocks, then the detailed timings after them.
+/// One CTA-861 extension (tag `0x02`, checksum already checked). Video data
+/// blocks first, then the detailed timings that follow them.
 fn cta(e: &mut Edid, b: &[u8]) {
     if b.get(1).copied().unwrap_or(0) < 3 {
         return; // revisions 1 and 2 have no data blocks to read
     }
-    // `d` is where the detailed timings begin; 0 says there are none and no
-    // data blocks either, 4 that there are none after an empty data area.
+    // `d` is where detailed timings start. 0 means there are none, and no
+    // data blocks. 4 means the data area is empty and no timings follow it.
     let d = (b[2] as usize).min(BLOCK - 1);
     if d < 4 {
         return;
@@ -320,8 +302,8 @@ fn cta(e: &mut Edid, b: &[u8]) {
     while at + 18 <= BLOCK - 1 {
         match dtd(&b[at..at + 18]) {
             Some(t) => e.push(t.timing),
-            // A zero clock ends the list (the rest is padding); a timing
-            // that is skipped (interlaced, empty) does not.
+            // A zero pixel clock is padding, so stop. An interlaced or empty
+            // timing is skipped and the walk keeps going.
             None if b[at] == 0 && b[at + 1] == 0 => break,
             None => {}
         }
@@ -329,8 +311,7 @@ fn cta(e: &mut Edid, b: &[u8]) {
     }
 }
 
-/// Parse an EDID blob: the base block, then each CTA-861 extension block the
-/// blob holds. See the module documentation for what is read and refused.
+/// Parse an EDID blob: base block, then each CTA-861 extension the blob holds.
 pub fn parse(bytes: &[u8]) -> Result<Edid, EdidError> {
     let base = bytes.get(..BLOCK).ok_or(EdidError::TooShort)?;
     if base[..8] != [0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0] {
@@ -349,15 +330,15 @@ pub fn parse(bytes: &[u8]) -> Result<Edid, EdidError> {
     let mut e = Edid {
         vendor: [letter(id >> 10 & 0x1F), letter(id >> 5 & 0x1F), letter(id & 0x1F)],
         product: u16::from_le_bytes([base[10], base[11]]),
-        // A week outside 1..=54 (0xFF marks a model year) and a zero year
-        // byte mean the display does not say.
+        // Week outside 1..=54 (0xFF marks a model year), or a zero year
+        // byte: the display does not say when it was made.
         week: if (1..=54).contains(&base[16]) { base[16] } else { 0 },
         year: if base[17] == 0 { 0 } else { year },
         version,
         revision,
         digital: base[20] & 0x80 != 0,
-        // Byte 21 or 22 zero means the size is not given (or, in 1.4, an
-        // aspect ratio instead): no centimetres to report.
+        // Byte 21 or 22 zero: size was left out, or EDID 1.4 stored an
+        // aspect ratio there. No centimetres to report.
         width_mm: if base[21] != 0 && base[22] != 0 { base[21] as u32 * 10 } else { 0 },
         height_mm: if base[21] != 0 && base[22] != 0 { base[22] as u32 * 10 } else { 0 },
         extensions: base[126],
@@ -368,8 +349,8 @@ pub fn parse(bytes: &[u8]) -> Result<Edid, EdidError> {
         n_modes: 0,
     };
 
-    // The four descriptors. The first detailed timing, when it is one, is the
-    // preferred mode and goes in the list before everything else.
+    // Four descriptors. When the first is a detailed timing, it is the
+    // preferred mode and is stored ahead of the others.
     let descriptors = [&base[54..72], &base[72..90], &base[90..108], &base[108..126]];
     if let Some(first) = dtd(descriptors[0]) {
         e.push(first.timing);
@@ -388,7 +369,7 @@ pub fn parse(bytes: &[u8]) -> Result<Edid, EdidError> {
             }
             continue;
         }
-        // A display descriptor: bytes 0..=2 zero, the tag at byte 3.
+        // Display descriptor. Bytes 0..=2 are zero and the tag sits in byte 3.
         match d[3] {
             0xFC => {
                 let text = &d[5..18];
@@ -416,8 +397,8 @@ pub fn parse(bytes: &[u8]) -> Result<Edid, EdidError> {
     }
     established(&mut e, base[35], base[36], base[37]);
 
-    // The extension blocks the blob really holds, as many as the base block
-    // announces.
+    // Extension blocks the blob actually contains, stopping at the count
+    // the base block announces.
     for k in 1..=base[126] as usize {
         let Some(block) = bytes.get(k * BLOCK..(k + 1) * BLOCK) else { break };
         if block[0] == 0x02 && sums_to_zero(block) {

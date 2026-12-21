@@ -33,6 +33,15 @@ egress-gate-unset-global-canary = []
 # Kconfig ESTOP_INGRESS_UDP (udp.rs): never on here, so the e-stop ingress's
 # port is an ordinary one.
 estop-ingress-udp = []
+estop-udp-sum-canary = []
+estop-udp-length-canary = []
+estop-udp-fragment-canary = []
+estop-udp-unfiltered-canary = []
+estop-udp-bind-canary = []
+martian-source-canary = []
+martian-link-terms-canary = []
+tcp-non-unicast-dst-canary = []
+ipv6-loopback-src-canary = []
 # `tcp.rs` gates its ARP timing prints on this. Declared, not silenced.
 arp-timing = []
 # Pulled in by #[path] from crates/net/stack/src/dns.rs.

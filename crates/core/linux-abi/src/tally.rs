@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A count per Linux call number, for the calls the personality does not
-//! answer (`-ENOSYS`) or whose translation a seccomp profile refused: what a
-//! real binary asks for that the table lacks. No lock, no allocation; the
+//! A count per Linux call number, for calls the personality answers with
+//! `-ENOSYS` or whose translation a seccomp profile refused. That shows what
+//! a real binary asks for and the table lacks. No lock, no allocation. The
 //! caller owns the static.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-/// Numbers counted one by one. Linux's asm-generic table ends below this; a
-/// larger number (a task probing) shares the last slot.
+/// Slots, one per number. Linux's asm-generic table ends below this. A
+/// larger number (a task probing past the table) shares the last slot.
 pub const NUMBERS: usize = 512;
 
 /// One count per number, saturating.
@@ -25,7 +25,7 @@ impl Tally {
         &self.slots[(num as usize).min(NUMBERS - 1)]
     }
 
-    /// Count one call of `num`; the count now, this one included.
+    /// Record one call of `num`. Returns the count with this call included.
     ///
     /// Canary `tally-unrecorded-canary`: nothing is counted.
     pub fn record(&self, num: u64) -> u32 {
@@ -44,7 +44,7 @@ impl Tally {
         self.slot(num).load(Ordering::Relaxed)
     }
 
-    /// Every number with a nonzero count, with its count, in number order.
+    /// Each number whose count is nonzero, in number order.
     pub fn for_each(&self, mut f: impl FnMut(u64, u32)) {
         for (n, s) in self.slots.iter().enumerate() {
             let c = s.load(Ordering::Relaxed);
@@ -61,9 +61,9 @@ impl Default for Tally {
     }
 }
 
-/// Is the `count`th call of a number one to put on the console? The first,
-/// then each doubling: a loop over an unanswered call costs a line per power
-/// of two, not a line per call.
+/// Whether the `count`th hit of a number is worth a console line. The first,
+/// then each doubling, so a loop on an unanswered call costs a line per
+/// power of two.
 pub const fn worth_a_line(count: u32) -> bool {
     count.is_power_of_two()
 }

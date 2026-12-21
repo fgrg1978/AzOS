@@ -75,6 +75,24 @@ tlb-local-only = []
 irq-nomem-canary = []
 # The PAC key-reuse canary named by `arch/aarch64/src/cpu/cfi.rs`, off here too.
 a64-pac-key-reuse-canary = []
+# Pulled in by #[path] from arch/aarch64/src/ext/boot_checks.rs.
+boot-selftests = []
+# Host-test canaries of `ext/boot_checks.rs` (tests/host/arch-tests pulls the file in):
+# each breaks one rule of a boot check so the test that guards it goes red. Never enabled in a build.
+boot-dma-parsed-canary = []
+boot-map-cleanup-canary = []
+boot-ttbr0-restore-canary = []
+boot-simd-ticks-canary = []
+# `arch/api/src/kstack_slots.rs`: a CPU without an overflow stack is skipped; its tests must fail.
+kstack-ovf-open-canary = []
+# Host-test canaries of `ext/hv/{stage2,clock}.rs`: a mapping over a live leaf overwrites it;
+# a second entrant of a VM takes an epoch of its own. Never enabled in a build.
+s2-overlap-overwrite-canary = []
+vmclock-epoch-canary = []
+hyp-cost-probe = []
+hyp-monitor = []
+hyp-pin-probe = []
+hyp-pt-probe = []
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }
@@ -89,3 +107,5 @@ bitflags = "2"
 # host-compatible (see its own Cargo.toml description), so pulling it in adds
 # no asm/target concerns.
 azos_arch_api = { path = "../../../arch/api" }
+# `arch/riscv/src/trap.rs` (pulled in by path): the exit notes of `Frame::user_kill_status`.
+azos_abi = { path = "../../../crates/core/abi" }

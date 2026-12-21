@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# platform: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+crates/drivers/{dtb,soc,firmware,board}/**	platform
+crates/drivers/base/src/platform.rs	platform
+crates/drivers/{thermal,power}/**	platform
+crates/core/energy/**	platform
+kernel/src/boot/{board,soc,thermal,energy,fan,dt_tree}.rs	platform
+config/defconfigs/**	platform
+config/axes/Kconfig.hwclass	platform
+config/fragments/**	platform
+tests/host/{dtb,soc,board,thermal,energy,power}-tests/**	platform
+tests/fuzz/dtb-fuzz/**	platform
+Documentation/energy.md	platform
+tools/image/gen_board_manifest.py	platform
+tools/image/check_board_disk.py	platform
+tools/image/test_board_manifest.py	platform
+tools/sign/check_board_keys.py	platform
+tools/build/gen_defconfigs.py	platform
+tools/gate/asym_dtb.sh	platform
+tools/dev/esp32_bridge/**	platform
+tools/dev/dev_dfu_recovery.sh	platform
+tools/dev/dev_uart.py	platform
+tools/build/defconfig_menu.py	platform
+tools/build/test_preset_prompt.py	platform
+tools/lint/check_presets.py	platform
+tools/gate/rows/platform.{sh,tsv,d/**}	platform
+tools/lint/areas/platform/**	platform

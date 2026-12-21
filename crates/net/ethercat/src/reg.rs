@@ -112,7 +112,8 @@ impl Fmmu {
     }
 }
 
-/// Bits 0..1 mode, 2..3 direction, 5 ECAT event, 6 PDI event (7 watchdog trigger is left to the caller).
+/// Bits 0..1 mode, 2..3 direction, 5 ECAT event, 6 PDI event.
+/// Bit 7 (watchdog trigger) is left to the caller.
 pub mod sm_control {
     /// Mailbox, written by the master, ECAT event enabled.
     pub const MAILBOX_OUT: u8 = 0x26;

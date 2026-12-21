@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The engine, two servers at a time.
-//!
-//! Canary discipline: every test says which line of `userspace/lib/rpc` to
-//! break and which assertion goes red.
+//! Two servers at a time.
+//! Canary discipline: every test names the `userspace/lib/rpc` line to break and the assertion that goes red.
 
 use crate::world::*;
 use azos_abi::cap::CapPerms;
 use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP};
+use azos_crypto::noise::StaticSecret;
 use azos_decision::{ProvenanceRecord, Rule};
 use azos_idl::{header_id, Cap, IdlError};
 use azos_rpc::wire::{frags_for, get_header, put_desc, put_header, put_token, Header, Kind, FRAG_BODY, HEADER_BYTES, MAC1_BYTES, MAC2_BYTES, TAG_BYTES};
@@ -27,13 +26,11 @@ fn sid(w: &RefCell<World>) -> u32 {
     a
 }
 
-/// The records of `rule` in a journal.
 fn recs(j: &azos_rpc::journal::Journal, rule: Rule) -> Vec<ProvenanceRecord> {
     j.iter().filter(|r| r.rule == rule as u8).copied().collect()
 }
 
-/// A request for `d` numbered `seq`, as `f` (a node holding a session key with B)
-/// would send it: for what no stub would send.
+/// A request for `d` at `seq`, sealed as `f` (a session key with B) would send it, for what no stub would send.
 fn req_frames(f: &mut Forger, seq: u64, d: &MsgDesc) -> Vec<Vec<u8>> {
     let mut body = vec![0u8; 512];
     let mut at = 0;
@@ -42,13 +39,7 @@ fn req_frames(f: &mut Forger, seq: u64, d: &MsgDesc) -> Vec<Vec<u8>> {
     f.seal(Kind::Req, seq, &body[..at])
 }
 
-/// **A call crosses as the IDL stub made it and comes back as the real service
-/// answered it**, for each delivery attribute, with the session numbered the
-/// same on both nodes.
-///
-/// **Canaries.** Make `serve_req` answer `put_status(Refused)` always: every
-/// `Ok` goes red. Send the reply with the wrong `seq`: `on_rep` drops it and
-/// the call never finishes (the harness panics).
+/// **Canaries.** Make `serve_req` answer `put_status(Refused)` always: every `Ok` goes red. Send the reply with the wrong `seq`: `on_rep` drops it and the call never finishes (the harness panics).
 #[test]
 fn a_call_crosses_as_the_stub_made_it_and_comes_back() {
     let w = up();
@@ -60,15 +51,11 @@ fn a_call_crosses_as_the_stub_made_it_and_comes_back() {
     let w = w.borrow();
     let svc = w.b.svc.borrow();
     assert_eq!((svc.reads, svc.counter, svc.fired), (1, 7, 3), "each ran once");
-    // The service was reached through a warrant, with the session as its badge.
+    // Reached through a warrant, and the session is the badge.
     assert!(w.b.st.borrow().calls.iter().all(|c| c.badge != 0));
 }
 
-/// **The lower node id dials, the higher answers**: two nodes never make two
-/// sessions.
-///
-/// **Canary.** Drop the `self.cfg.node >= peer` test of `connect`: both dial
-/// and the Hello count of B goes non-zero.
+/// **Canary.** Drop the `self.cfg.node >= peer` test of `connect`: both dial and the Hello count of B goes non-zero.
 #[test]
 fn the_lower_node_dials_and_only_the_higher_answers() {
     let mut w = World::new();
@@ -84,10 +71,7 @@ fn the_lower_node_dials_and_only_the_higher_answers() {
     assert_eq!(w.b.rpc.session_with(A).unwrap().state, State::Up);
 }
 
-/// A Hello from a node no peer class lists is not answered.
-///
-/// **Canary.** Drop the `class_of` check of `on_hello`: the unknown node gets
-/// a session and the assertion goes red.
+/// **Canary.** Drop the `class_of` check of `on_hello`: the unknown node gets a session and the assertion goes red.
 #[test]
 fn a_hello_from_a_stranger_is_not_answered() {
     let mut w = World::with(&policy_a(), &(peer("fleet", C, C) + "export probe 7 fleet\n"));
@@ -101,14 +85,8 @@ fn a_hello_from_a_stranger_is_not_answered() {
     assert!(w.b.st.borrow().log.contains("no peer class lists"));
 }
 
-/// **Export is the only way out.** A node whose class has no export line gets
-/// `Refused` from its own server, and so does a request forged past it: the
-/// exporting node checks again, answers `Refused`, runs nothing and writes a
-/// provenance record of the refusal.
-///
-/// **Canaries.** Drop the `grants(id)` filter of `serve_req`: the forged
-/// request runs and the service count goes red. Make `begin` answer
-/// `NoConnection` when every peer is up: the first assertion goes red.
+/// A forged request is checked again on the exporting node: `Refused`, nothing runs, and the refusal is recorded.
+/// **Canaries.** Drop the `grants(id)` filter of `serve_req`: the forged request runs and the service count goes red. Make `begin` answer `NoConnection` when every peer is up: the first assertion goes red.
 #[test]
 fn nothing_leaves_a_node_except_through_an_export_to_the_callers_class() {
     // B exports nothing to anyone.
@@ -122,8 +100,7 @@ fn nothing_leaves_a_node_except_through_an_export_to_the_callers_class() {
     w.borrow_mut().establish();
     assert_eq!(probe(&w).read(1), Err(IdlError::Refused));
 
-    // A request forged past the sender, on a session of node 1 (a peer whose
-    // keys B agreed, whatever its class allows).
+    // Forged past the sender, on a session of node 1. B agreed the keys, whatever the class allows.
     let mut wb = w.borrow_mut();
     let mut f = Forger::dial(&mut wb, A);
     let frames = req_frames(&mut f, 1, &raw_req(ProbeIdl::ID, ProbeIdl::OP_READ, &[5]));
@@ -135,13 +112,8 @@ fn nothing_leaves_a_node_except_through_an_export_to_the_callers_class() {
     assert_eq!((refused[0].node_id, refused[0].session_id), (A, f.session as u64));
 }
 
-/// **The warrant is a child of the exported endpoint**, attenuated to the call
-/// right (no `DUP`: the service cannot pass it on), badged with the session,
-/// expiring at the TTL; one per session and interface, reused by the next call.
-///
-/// **Canaries.** Derive with `CapPerms::ALL` rights: the rights assertion goes
-/// red. Pass `expiry` 0: the expiry assertion goes red. Derive on every call:
-/// the "one warrant" assertion goes red.
+/// Call right only (no `DUP`: the service cannot pass it on). One per session and interface, reused.
+/// **Canaries.** Derive with `CapPerms::ALL` rights: the rights assertion goes red. Pass `expiry` 0: the expiry assertion goes red. Derive on every call: the "one warrant" assertion goes red.
 #[test]
 fn the_warrant_is_attenuated_badged_expiring_and_a_child_of_the_export() {
     let w = up();
@@ -161,12 +133,7 @@ fn the_warrant_is_attenuated_badged_expiring_and_a_child_of_the_export() {
     assert!(b.warrants().contains(&h));
 }
 
-/// **A warrant is renewed before it lapses, and a lapse under the call is
-/// survived once**: the old one is closed, a new one derived, the call retried
-/// with the same request.
-///
-/// **Canaries.** Never renew: the second assertion goes red (one derive).
-/// Skip the retry after `Refused`: the lapse call answers `Refused`.
+/// **Canaries.** Never renew: the second assertion goes red (one derive). Skip the retry after `Refused`: the lapse call answers `Refused`.
 #[test]
 fn a_warrant_is_renewed_and_a_lapse_under_the_call_is_survived() {
     let w = up();
@@ -189,10 +156,7 @@ fn a_warrant_is_renewed_and_a_lapse_under_the_call_is_survived() {
     assert_eq!(w.borrow().b.svc.borrow().reads, 3);
 }
 
-/// A warrant that nobody used lapses and is swept.
-///
-/// **Canary.** Skip `sweep`: the closed list stays empty and the assertion
-/// goes red.
+/// **Canary.** Skip `sweep`: the closed list stays empty and the assertion goes red.
 #[test]
 fn a_lapsed_warrant_is_swept() {
     let w = up();
@@ -204,16 +168,8 @@ fn a_lapsed_warrant_is_swept() {
     assert!(w2.b.st.borrow().warrants().is_empty());
 }
 
-/// **A broken session revokes everything minted over it, on both nodes,** and
-/// the calls waiting on it are told `NoConnection`.
-///
-/// Built up: B holds a warrant and a re-minted object (and the copy lent to the
-/// service); A holds an object re-minted from a reply. The link dies; three
-/// `NoConnection`s in a row break the session on A, which sends a Bye (lost),
-/// and B's own probes give up too.
-///
-/// **Canaries.** Skip the warrant loop of `break_session`: B's warrant
-/// assertion goes red. Skip the `minted` loop: the object assertions go red.
+/// Three `NoConnection`s in a row break the session. A's Bye is lost, and B's probes give up too.
+/// **Canaries.** Skip the warrant loop of `break_session`: B's warrant assertion goes red. Skip the `minted` loop: the object assertions go red.
 #[test]
 fn a_broken_session_revokes_everything_minted_over_it() {
     let w = up();
@@ -232,7 +188,6 @@ fn a_broken_session_revokes_everything_minted_over_it() {
         (b.warrants(), derived_mems)
     };
 
-    // The link dies. Three calls in a row get no answer.
     w.borrow().rule(|_| Fate::Drop);
     for n in 0..3 {
         assert_eq!(probe(&w).read(n), Err(IdlError::NoConnection), "call {n}");
@@ -245,15 +200,13 @@ fn a_broken_session_revokes_everything_minted_over_it() {
         assert!(wb.b.rpc.session_with(A).is_none(), "B broke its side");
         let b = wb.b.st.borrow();
         assert!(b.warrants().is_empty(), "B's warrant is gone");
-        // What the session minted on B is closed: the copy lent to the service is
-        // gone with its parent; only an object the service made itself remains.
+        // What the session minted on B is closed. The lent copy goes with its parent. Only an object the service made itself remains.
         for m in &b_before.1 {
             if let Some(Obj::Mem { parent, .. }) = b.objs.get(m) {
                 assert!(parent.is_none(), "a derived copy outlived the session: {m}");
             }
         }
         assert!(!wb.a.st.borrow().objs.contains_key(&fetched), "A's re-minted object is closed");
-        // Both journals say so, under the same session id.
         let (ra, rb) = (recs(wb.a.rpc.journal(), Rule::CapRevoke), recs(wb.b.rpc.journal(), Rule::CapRevoke));
         assert_eq!((ra.len(), rb.len()), (1, 1));
         assert_eq!((ra[0].session_id, rb[0].session_id), (id as u64, id as u64));
@@ -262,7 +215,7 @@ fn a_broken_session_revokes_everything_minted_over_it() {
         assert_eq!(ra[0].n[2], 1, "A revoked the object it had re-minted");
     }
 
-    // The link heals: A dials again, a new session, and the old warrant stays dead.
+    // The link heals. A new session comes up, and the old warrant stays dead.
     w.borrow().heal();
     w.borrow_mut().run_for(1_000 * MS);
     let id2 = sid(&w);
@@ -271,11 +224,7 @@ fn a_broken_session_revokes_everything_minted_over_it() {
     assert_ne!(w.borrow().b.st.borrow().derives.last().unwrap().0, b_before.0[0]);
 }
 
-/// A silent peer is probed, and broken after `miss_limit` probes go
-/// unanswered; a peer that answers is not.
-///
-/// **Canary.** Never reset `misses`: a quiet but live link breaks (the first
-/// half goes red). Never increment it: the second half goes red.
+/// **Canary.** Never reset `misses`: a quiet but live link breaks (the first half goes red). Never increment it: the second half goes red.
 #[test]
 fn a_silent_peer_is_probed_and_then_broken() {
     let mut w = World::new();
@@ -284,19 +233,14 @@ fn a_silent_peer_is_probed_and_then_broken() {
     w.run_for(60_000 * MS);
     assert!(w.a.rpc.session_with(B).is_some_and(|s| s.state == State::Up));
     assert!(w.sent(A, Kind::Ping) > 10, "probes went out");
-    // Silent.
     w.rule(|_| Fate::Drop);
     w.run_for(10_000 * MS);
     assert!(w.a.rpc.session_with(B).is_none_or(|s| s.state != State::Up), "A gave up on it (and is dialing again)");
     assert!(w.b.rpc.session_with(A).is_none(), "and so did B");
 }
 
-/// **`NoConnection` is not `PeerDied`.** A dead link is the first, a dead far
-/// server the second; the stub tells them apart and the link stays up for the
-/// second.
-///
-/// **Canaries.** Map `PeerDied` to `NoConnection` in `serve_req`: the first
-/// assertion goes red. Report a lost answer as `PeerDied`: the last goes red.
+/// A dead link is `NoConnection` and a dead far server is `PeerDied`. The link stays up for the second.
+/// **Canaries.** Map `PeerDied` to `NoConnection` in `serve_req`: the first assertion goes red. Report a lost answer as `PeerDied`: the last goes red.
 #[test]
 fn no_connection_is_not_peer_died() {
     let w = up();
@@ -310,16 +254,11 @@ fn no_connection_is_not_peer_died() {
     assert_ne!(IdlError::NoConnection, IdlError::PeerDied);
 }
 
-/// **`once_only` is sent once and never retried**: the answer is lost, the
-/// request crossed once, the service ran once, and the caller is told the
-/// outcome is unknown. A duplicate datagram does not run it twice either.
-///
-/// **Canaries.** Resend on timeout for every delivery in `poll`: the Req count
-/// goes red. Skip the dedupe for `OnceOnly`: the duplicate-datagram part goes red.
+/// A duplicate datagram does not run it a second time either.
+/// **Canaries.** Resend on timeout for every delivery in `poll`: the Req count goes red. Skip the dedupe for `OnceOnly`: the duplicate-datagram part goes red.
 #[test]
 fn once_only_is_sent_once_and_never_retried() {
     let w = up();
-    // The answer to the request is lost.
     w.borrow().rule(|s| if s.kind == Kind::Rep { Fate::Drop } else { Fate::Deliver });
     assert_eq!(probe(&w).fire(1), Err(IdlError::NoConnection));
     assert_eq!(w.borrow().sent(A, Kind::Req), 1, "one transmission, however long it waited");
@@ -330,11 +269,8 @@ fn once_only_is_sent_once_and_never_retried() {
     assert_eq!(w.borrow().b.svc.borrow().fired, 2, "the duplicate was answered, not run");
 }
 
-/// **`at_most_once` is resent with the same number and runs once**: the first
-/// answers are lost, the resend is answered from the window.
-///
-/// **Canaries.** Skip `dedupe.record`: the counter reaches 9 and the first
-/// assertion goes red. Number the resend anew: same.
+/// Resent with the same number. The lost answers are filled from the window.
+/// **Canaries.** Skip `dedupe.record`: the counter reaches 9 and the first assertion goes red. Number the resend anew: same.
 #[test]
 fn at_most_once_is_resent_and_runs_once() {
     let w = up();
@@ -353,11 +289,7 @@ fn at_most_once_is_resent_and_runs_once() {
     assert_eq!(probe(&w).bump(3), Ok(6));
 }
 
-/// What the window can no longer tell, it says so: a call number pushed out
-/// is `NoConnection`, not a second run.
-///
-/// **Canary.** Treat `Unknown` as `Fresh`: the replay runs and the counter
-/// goes red.
+/// **Canary.** Treat `Unknown` as `Fresh`: the replay runs and the counter goes red.
 #[test]
 fn a_replay_the_window_forgot_is_not_run_again() {
     let mut w = World::new();
@@ -367,17 +299,13 @@ fn a_replay_the_window_forgot_is_not_run_again() {
         assert_ne!(f.status(&mut w, &frames), IdlError::NoConnection.status());
     }
     assert_eq!(w.b.svc.borrow().counter, 6);
-    // The first call's number is long out of the 4-entry window: the same call
-    // sealed again (a new packet, so the transport lets it by) is the window's to refuse.
+    // Seq 1 is out of the 4-entry window. Resealed (a new packet, so the transport lets it by), the window must refuse it.
     let frames = req_frames(&mut f, 1, &raw_req(ProbeIdl::ID, ProbeIdl::OP_BUMP, &[1]));
     assert_eq!(f.status(&mut w, &frames), IdlError::NoConnection.status());
     assert_eq!(w.b.svc.borrow().counter, 6, "not run again");
 }
 
-/// **`idempotent` is resent until answered**: the first two requests are lost.
-///
-/// **Canary.** Resend only `AtMostOnce`: the call gives up and the assertion
-/// goes red.
+/// **Canary.** Resend only `AtMostOnce`: the call gives up and the assertion goes red.
 #[test]
 fn idempotent_is_resent_until_answered() {
     let w = up();
@@ -395,11 +323,8 @@ fn idempotent_is_resent_until_answered() {
     assert_eq!(w.borrow().b.svc.borrow().reads, 1);
 }
 
-/// An op that declares nothing crosses no link; an interface or op the server
-/// does not carry is named for what it is.
-///
-/// **Canary.** Treat `delivery() == None` as idempotent: the first assertion
-/// goes red (it would be sent).
+/// An interface or op the server does not carry is named for what it is.
+/// **Canary.** Treat `delivery() == None` as idempotent: the first assertion goes red (it would be sent).
 #[test]
 fn an_op_that_declares_nothing_crosses_no_link() {
     let w = up();
@@ -417,14 +342,8 @@ fn an_op_that_declares_nothing_crosses_no_link() {
     assert_eq!(w.borrow().sent(A, Kind::Req), 0);
 }
 
-/// **A deadline crosses as the time remaining, on the clock class it was set
-/// on, and the far node anchors it on its own clock** (which is a thousand
-/// seconds ahead). One already passed is refused before anything is sent; one
-/// that passes while waiting ends the call.
-///
-/// **Canaries.** Send the absolute deadline: the far node sees a deadline
-/// 1000 s from its own and the first assertion goes red. Do not recompute
-/// the remaining time on a resend: the last assertion goes red.
+/// Remaining time, on the clock class it was set on. The far clock is a thousand seconds ahead. One already passed is refused before anything is sent. One that passes while waiting ends the call.
+/// **Canaries.** Send the absolute deadline: the far node sees a deadline 1000 s from its own and the first assertion goes red. Do not recompute the remaining time on a resend: the last assertion goes red.
 #[test]
 fn a_deadline_crosses_as_remaining_time() {
     let w = up();
@@ -441,7 +360,6 @@ fn a_deadline_crosses_as_remaining_time() {
         let req = w.net.borrow().log.iter().rev().find(|s| s.kind == Kind::Req).unwrap().remaining_ns;
         assert_eq!(req, 5 * MS, "the frame carries the time remaining");
     }
-    // Already passed: nothing is sent.
     let sent = w.borrow().sent(A, Kind::Req);
     let mut m = raw_req(ProbeIdl::ID, ProbeIdl::OP_READ, &[1]);
     m.deadline = w.borrow().clock.get();
@@ -460,7 +378,6 @@ fn a_deadline_crosses_as_remaining_time() {
     assert!(rems.windows(2).all(|p| p[0] > p[1]), "{rems:?}");
 }
 
-/// A clock class other than the one the nodes serve is refused.
 #[test]
 fn a_foreign_clock_class_is_refused() {
     let w = up();
@@ -471,14 +388,8 @@ fn a_foreign_clock_class_is_refused() {
     assert_eq!(m.words[0], IdlError::Malformed.status());
 }
 
-/// **A MemObj's pages move across and are re-minted** on the far node as a
-/// new object lent to the service as a copy that lapses; the sender's object
-/// is consumed.
-///
-/// **Canaries.** Skip the `consume` after copying the pages: the original
-/// handle survives and the first assertion goes red. Lend with MOVE instead of
-/// DUP: the mode assertion goes red. Lend without an expiry: the expiry
-/// assertion goes red.
+/// Re-minted on the far node as a copy that lapses. The sender's object is consumed.
+/// **Canaries.** Skip the `consume` after copying the pages: the original handle survives and the first assertion goes red. Lend with MOVE instead of DUP: the mode assertion goes red. Lend without an expiry: the expiry assertion goes red.
 #[test]
 fn memobj_pages_move_across_and_are_reminted() {
     let w = up();
@@ -502,8 +413,7 @@ fn memobj_pages_move_across_and_are_reminted() {
     assert_eq!(seen.flags, 0, "no flag the kernel would refuse");
 }
 
-/// A reply's object is re-minted for the caller as a DUP entry that lapses, and
-/// holds the bytes the far service lent.
+/// Re-minted for the caller as a DUP entry that lapses, holding the bytes the far service lent.
 #[test]
 fn a_reply_object_is_reminted_for_the_caller() {
     let w = up();
@@ -524,13 +434,8 @@ fn a_reply_object_is_reminted_for_the_caller() {
     }
 }
 
-/// **Only a MemObj crosses**: an endpoint capability is refused, consumed, and
-/// nothing is sent; a DUP entry of an object is refused too (the pages are not
-/// shared across nodes), and the far node refuses an entry that is not a MOVE
-/// whatever the sender did, re-minting nothing.
-///
-/// **Canary.** Make the page loop of `begin` skip an object it cannot read
-/// instead of refusing the call: the endpoint is sent and the Req count goes red.
+/// An endpoint is refused and consumed, and nothing is sent. A DUP entry is refused (pages are not shared). The far node refuses an entry that is not a MOVE and re-mints nothing.
+/// **Canary.** Make the page loop of `begin` skip an object it cannot read instead of refusing the call: the endpoint is sent and the Req count goes red.
 #[test]
 fn only_a_memobj_crosses() {
     let w = up();
@@ -561,11 +466,8 @@ fn only_a_memobj_crosses() {
     assert!(wb.b.st.borrow().mems().is_empty(), "nothing re-minted survives a refusal");
 }
 
-/// A message of many frames: a lost fragment loses the request, and the
-/// at-most-once resend carries it whole.
-///
-/// **Canary.** Fragment at `FRAG_BODY + 1`: the receiver drops every frame and
-/// the call never finishes.
+/// A lost fragment loses the request. The at-most-once resend carries it whole.
+/// **Canary.** Fragment at `FRAG_BODY + 1`: the receiver drops every frame and the call never finishes.
 #[test]
 fn a_big_message_is_fragmented_and_a_lost_fragment_is_resent() {
     let w = up();
@@ -588,23 +490,15 @@ fn a_big_message_is_fragmented_and_a_lost_fragment_is_resent() {
     assert_eq!(w.borrow().b.svc.borrow().stored.len(), 1, "ran once");
 }
 
-/// **A peer that restarts under the same id breaks the sessions it had**: the
-/// new epoch is told apart, the old session is revoked and the next dial makes
-/// a new one.
-///
-/// A Hello that repeats the nonce of the session but comes from another boot
-/// epoch is a new dial, not a resend: once the dialer confirms it with a first
-/// sealed frame, the old session goes.
-///
-/// **Canary.** Ignore `epoch` in `on_hello`'s repeat test (`s.peer_epoch ==
-/// h.epoch`): the Hello is ignored as a repeat and the id assertion goes red.
+/// A Hello that repeats the session nonce from another boot epoch is a new dial, not a resend. Once a first sealed frame confirms it, the old session goes.
+/// **Canary.** Ignore `epoch` in `on_hello`'s repeat test (`s.peer_epoch == h.epoch`): the Hello is ignored as a repeat and the id assertion goes red.
 #[test]
 fn a_restarted_peer_breaks_the_sessions_it_had() {
     let w = up();
     assert_eq!(probe(&w).read(1), Ok(2));
     let old = sid(&w);
     let warrant = w.borrow().b.st.borrow().warrants()[0];
-    // A restarts: a new server under node id 1 with a new epoch, no memory of the session.
+    // A restarts: node id 1, epoch 2, no memory of the session.
     {
         let mut wb = w.borrow_mut();
         let World { a, net, .. } = &mut *wb;
@@ -638,18 +532,12 @@ fn sid_of(w: &World) -> u32 {
     w.b.rpc.session_with(A).unwrap().id
 }
 
-/// Unanswered probes count **in a row**: two lost, one answered, one lost is
-/// not three.
-///
-/// **Canary.** Never reset `misses` when a frame arrives: the fourth phase
-/// breaks the session and the assertion goes red. (B is made patient, so that
-/// its own count does not end the session first.)
+/// **Canary.** Never reset `misses` when a frame arrives: the fourth phase breaks the session and the assertion goes red. (B is made patient, so that its own count does not end the session first.)
 #[test]
 fn unanswered_probes_must_be_consecutive_to_break_a_session() {
     let mut w = World::with_cfg(&policy_a(), &policy_b(), |c| c.miss_limit = 200);
     w.establish();
     let mut phase = 0u32;
-    // Pings are lost in phases 1 and 3; everything else gets through.
     let p = std::rc::Rc::new(std::cell::Cell::new(0u32));
     let q = p.clone();
     w.rule(move |s| if (q.get() == 1 || q.get() == 3) && s.kind == Kind::Ping { Fate::Drop } else { Fate::Deliver });
@@ -663,13 +551,8 @@ fn unanswered_probes_must_be_consecutive_to_break_a_session() {
     }
 }
 
-/// A request on a session the far node does not have is dropped: the node has
-/// no keys for it, so it cannot say so (a Bye would have to be forged). The
-/// caller learns `NoConnection` when its resends run out, its probes go
-/// unanswered until the session is broken, and it dials again.
-///
-/// **Canary.** Make `dispatch` answer a frame of an unknown session with a Bye
-/// (unsealed): the Bye count goes red.
+/// No keys for that session, so it cannot say so (a Bye would have to be forged). `NoConnection` when the resends run out, then a new dial.
+/// **Canary.** Make `dispatch` answer a frame of an unknown session with a Bye (unsealed): the Bye count goes red.
 #[test]
 fn a_request_on_an_unknown_session_is_dropped_and_the_caller_redials() {
     let w = up();
@@ -685,11 +568,7 @@ fn a_request_on_an_unknown_session_is_dropped_and_the_caller_redials() {
     assert_eq!(probe(&w).read(2), Ok(4), "redialed");
 }
 
-/// **Provenance is appended on both sides**, in the kernel's own record: B for
-/// the warrant it derived (the handle, its parent and the peer), A for the
-/// authority its caller was given across the session; both name the other node
-/// and the same session.
-///
+/// B records the warrant it derived (handle, parent, peer). A records the authority its caller was given. Both name the other node and the same session.
 /// **Canary.** Drop the `journal.derive` in `warrant()`: B's record goes missing.
 #[test]
 fn provenance_is_appended_on_both_sides() {
@@ -715,7 +594,6 @@ fn provenance_is_appended_on_both_sides() {
     assert_eq!(ProvenanceRecord::from_bytes(&bytes).unwrap(), rb[0]);
 }
 
-/// A second call while one is outstanding is refused rather than mixed up with it.
 #[test]
 fn a_busy_server_refuses_a_second_call() {
     let mut w = World::new();
@@ -739,13 +617,8 @@ fn dial_for_a_while(w: &mut World) {
     }
 }
 
-/// **A dialer whose key is not the pinned one never gets a session.** IK
-/// proves the dialer holds some key; the topology says which one node 1 must
-/// hold. B pins another: B refuses, sends no answer, and A's caller is told
-/// `NoConnection` (a peer is not up), never a made-up success.
-///
-/// **Canary.** Drop the `ct_eq(remote_static, dialer_pk)` checks of
-/// `chan::answer`: the session comes up and the assertions go red.
+/// IK proves the dialer holds some key. The topology says which one node 1 must hold. Refusal sends no answer, and the caller gets `NoConnection`, never a made-up success.
+/// **Canary.** Drop the `ct_eq(remote_static, dialer_pk)` checks of `chan::answer`: the session comes up and the assertions go red.
 #[test]
 fn a_dialer_with_a_key_the_topology_does_not_pin_is_refused() {
     let mut w = World::with(&policy_a(), &(peer("fleet", A, C) + "export probe 7 fleet\n"));
@@ -758,13 +631,8 @@ fn a_dialer_with_a_key_the_topology_does_not_pin_is_refused() {
     assert_eq!(probe(&w).read(1), Err(IdlError::NoConnection));
 }
 
-/// **The same from the other side**: A pins a key B does not hold (an
-/// impostor holding node 2's id, or the key of B rotated and A not told). The
-/// Hello is encrypted to the wrong static key, B cannot read it, and nothing
-/// comes up.
-///
-/// **Canary.** Make `dial` ignore the pinned key and use B's: the session comes
-/// up and the assertion goes red.
+/// A pins a key B does not hold, so the Hello is encrypted to the wrong static key and B cannot read it.
+/// **Canary.** Make `dial` ignore the pinned key and use B's: the session comes up and the assertion goes red.
 #[test]
 fn an_answerer_that_does_not_hold_the_pinned_key_gets_no_session() {
     let mut w = World::with(&peer("fleet", B, C), &policy_b());
@@ -780,12 +648,8 @@ fn an_answerer_that_does_not_hold_the_pinned_key_gets_no_session() {
     assert!(w.a.rpc.session_with(B).is_none_or(|s| s.state != State::Up));
 }
 
-/// **A node id is not an identity.** A node that states id 1 and holds another
-/// key (or the id of a node no class lists) is refused, whatever else it
-/// gets right; the real key of node 1 is answered.
-///
-/// **Canary.** Skip the pinned-key comparison in `answer`: the impostor gets a
-/// session.
+/// Stating id 1 with another key, or an id no class lists, is refused. The real key of node 1 is answered.
+/// **Canary.** Skip the pinned-key comparison in `answer`: the impostor gets a session.
 #[test]
 fn a_node_id_without_the_pinned_key_is_refused() {
     let mut w = World::new();
@@ -796,9 +660,7 @@ fn a_node_id_without_the_pinned_key_is_refused() {
     assert_eq!(w.b.rpc.session_with(A).unwrap().state, State::Up);
 }
 
-/// A header edited after the dialer wrote it fails the handshake: the node ids,
-/// the epoch and the nonce are in the Noise prologue.
-///
+/// The node ids, the epoch and the nonce are in the Noise prologue.
 /// **Canary.** Build the prologue from constants: the edited Hello is answered.
 #[test]
 fn a_hello_whose_header_was_edited_fails_the_handshake() {
@@ -806,7 +668,7 @@ fn a_hello_whose_header_was_edited_fails_the_handshake() {
     let pro = azos_rpc::chan::prologue(A, B, 9, 77);
     let mut hello = [0u8; azos_rpc::wire::HELLO_MAX];
     let eph = [0xE1u8; 32];
-    let (_, n) = azos_rpc::chan::dial(&sk(A), &pk(B), &pro, &eph, &[0u8], &mut hello).unwrap();
+    let (_, n) = azos_rpc::chan::dial(StaticSecret::new(&sk(A)), &pk(B), &pro, &eph, &[0u8], &mut hello).unwrap();
     let send = |w: &mut World, epoch: u32, nonce: u64| {
         let mut f = vec![0u8; HEADER_BYTES + n + MAC1_BYTES + MAC2_BYTES];
         put_header(&Header::new(Kind::Hello, 0, nonce, A, epoch), &mut f);
@@ -823,8 +685,6 @@ fn a_hello_whose_header_was_edited_fails_the_handshake() {
     assert_eq!(w.sent(B, Kind::HelloAck), 1, "the Hello as written");
 }
 
-/// A node without a key, or without entropy, neither dials nor answers.
-///
 /// **Canary.** Treat `None` as an all-zero key: the session comes up.
 #[test]
 fn a_node_without_a_key_or_entropy_has_no_sessions() {
@@ -843,12 +703,8 @@ fn a_node_without_a_key_or_entropy_has_no_sessions() {
     assert!(w.b.rpc.session_with(A).is_none());
 }
 
-/// An answer that does not verify is ignored by the dialer, not obeyed: anyone
-/// who saw the Hello knows the nonce to put on one, and one forged answer must
-/// not end the dial.
-///
-/// **Canary.** Free the session on a failed answer: the dial dies and the
-/// session never comes up.
+/// Anyone who saw the Hello knows the nonce to put on an answer. One forged answer must not end the dial.
+/// **Canary.** Free the session on a failed answer: the dial dies and the session never comes up.
 #[test]
 fn a_forged_answer_does_not_end_the_dial() {
     let mut w = World::new();
@@ -867,12 +723,8 @@ fn a_forged_answer_does_not_end_the_dial() {
     w.establish();
 }
 
-/// **Nothing readable crosses the link**: the arguments of a call and the pages
-/// of an object are in no frame as they are, and the frames of a session are
-/// all different (the packet counter is the nonce).
-///
-/// **Canary.** Send the body unsealed in `Channel::seal`: the marker is found
-/// on the wire.
+/// Call arguments and object pages are in no frame as they are. Session frames all differ: the packet counter is the nonce.
+/// **Canary.** Send the body unsealed in `Channel::seal`: the marker is found on the wire.
 #[test]
 fn nothing_readable_crosses_the_link() {
     let w = up();
@@ -898,12 +750,7 @@ fn nothing_readable_crosses_the_link() {
     }
 }
 
-/// **A captured request replayed is refused.** The datagram is byte for byte
-/// the one that ran; its counter was seen, so the transport drops it before
-/// anything is decrypted and the service is not asked again (`read` is
-/// idempotent, so only the transport stands between a replay and a second
-/// run). A reply replayed to the caller is dropped the same way.
-///
+/// Byte for byte the datagram that ran. The counter was seen, so it is dropped before decrypt. `read` is idempotent, so only the transport stands between a replay and a second run. A reply replayed to the caller is dropped the same way.
 /// **Canary.** Skip `win.fresh` in `Channel::open`: the service count goes to 2.
 #[test]
 fn a_captured_request_replayed_is_refused() {
@@ -924,12 +771,8 @@ fn a_captured_request_replayed_is_refused() {
     assert_eq!(wb.net.borrow().raw.len(), sent, "and not answered again");
 }
 
-/// A frame altered in flight is dropped: a flipped bit in the body, or in a
-/// header field (the header is the associated data), and nothing runs. The
-/// frame as sent still opens afterwards: a forgery does not spend the counter.
-///
-/// **Canary.** Leave the header out of the associated data in `Channel::seal`
-/// and `open`: the edited-header frame runs.
+/// A flipped bit in the body, or in a header field (the header is the associated data), and nothing runs. The frame as sent still opens: a forgery does not spend the counter.
+/// **Canary.** Leave the header out of the associated data in `Channel::seal` and `open`: the edited-header frame runs.
 #[test]
 fn a_frame_altered_in_flight_is_dropped() {
     let mut w = World::new();
@@ -947,12 +790,8 @@ fn a_frame_altered_in_flight_is_dropped() {
     assert_eq!(w.b.svc.borrow().reads, 1);
 }
 
-/// Datagrams arrive in any order: the receiver takes the counter from the
-/// packet, so a frame that was overtaken still opens, once; one that fell more
-/// than 64 behind does not.
-///
-/// **Canary.** Decrypt with the implicit in-order counter: the reordered
-/// frames are dropped.
+/// The receiver takes the counter from the packet, so an overtaken frame still opens, once. One more than 64 behind does not.
+/// **Canary.** Decrypt with the implicit in-order counter: the reordered frames are dropped.
 #[test]
 fn datagrams_may_arrive_out_of_order_inside_the_window_only() {
     let mut w = World::new();
@@ -988,11 +827,7 @@ fn datagrams_may_arrive_out_of_order_inside_the_window_only() {
     assert!(w.net.borrow().q[0].is_empty(), "out of the window");
 }
 
-/// **A Hello replayed after the session is up changes nothing**: the session,
-/// its warrants and the calls on it carry on.
-///
-/// **Canary.** Answer a repeated Hello of the live session with a new session:
-/// the session id changes and the warrant is revoked.
+/// **Canary.** Answer a repeated Hello of the live session with a new session: the session id changes and the warrant is revoked.
 #[test]
 fn a_hello_replayed_after_the_session_is_up_changes_nothing() {
     let w = up();
@@ -1011,14 +846,8 @@ fn a_hello_replayed_after_the_session_is_up_changes_nothing() {
     assert_eq!(probe(&w).read(2), Ok(4));
 }
 
-/// **A Hello from an earlier boot, replayed, cannot replace the live session.**
-/// A passive observer kept A's first Hello; A restarted since. The Hello is a
-/// valid handshake, so B answers it, but nobody can confirm it (the replayer
-/// holds no key): the session that is up stands, its calls run, and the pending
-/// answer lapses on its own.
-///
-/// **Canary.** Install the session when the Hello is answered (not when the
-/// first sealed frame opens): the session id changes and the next call fails.
+/// B answers the old Hello (it is a valid handshake), but the replayer holds no key and cannot confirm it. The live session stands, and the pending answer lapses on its own.
+/// **Canary.** Install the session when the Hello is answered (not when the first sealed frame opens): the session id changes and the next call fails.
 #[test]
 fn an_old_hello_replayed_cannot_replace_a_live_session() {
     let w = up();
@@ -1047,11 +876,7 @@ fn an_old_hello_replayed_cannot_replace_a_live_session() {
     assert_eq!(sid(&w), id);
 }
 
-/// The answerer is up only when the dialer's first sealed frame opens: if that
-/// Ping is lost the dialer resends it every `rto` (not at the next probe, a
-/// `ping` away), so the session is there within a few round trips, and the
-/// answerer's pending handshake is still waiting for it.
-///
+/// The answerer is up only when the dialer's first sealed frame opens. A lost Ping is resent every `rto`, not a `ping` later.
 /// **Canary.** Resend the confirmation at `ping_ns`: B is not up after 300 ms.
 #[test]
 fn a_lost_confirmation_is_resent_at_rto() {
@@ -1076,9 +901,7 @@ fn a_lost_confirmation_is_resent_at_rto() {
     assert_eq!(sid_of(&w), w.a.rpc.session_with(B).unwrap().id);
 }
 
-/// **A forged Bye does not break a session**: a Bye ends one only if it opens
-/// under the session's keys.
-///
+/// A Bye ends a session only if it opens under the session's keys.
 /// **Canary.** Break the session on an unsealed Bye in `on_frame`: it goes.
 #[test]
 fn a_forged_bye_does_not_break_a_session() {
@@ -1094,13 +917,8 @@ fn a_forged_bye_does_not_break_a_session() {
     assert!(b.rpc.session_with(A).is_some_and(|s| s.state == State::Up && s.id == id));
 }
 
-/// **One out-of-range datagram from a stranger does nothing.** The frame is
-/// the largest fragment count's last index with more body than `MSG_CAP`
-/// leaves; it names no session and carries no proof, and it must neither
-/// panic the server (`rpcsrv` would `exit(70)`) nor be answered.
-///
-/// **Canary.** Remove the bound in `get_header` and in `Asm::push`: the
-/// `on_frame` call panics on the slice.
+/// Last fragment index, with more body than `MSG_CAP` leaves. It must not panic the server (`rpcsrv` would `exit(70)`) or be answered.
+/// **Canary.** Remove the bound in `get_header` and in `Asm::push`: the `on_frame` call panics on the slice.
 #[test]
 fn an_oversized_last_fragment_from_anyone_is_dropped() {
     use azos_rpc::wire::{FRAGS_MAX, MSG_CAP};
@@ -1121,14 +939,8 @@ fn an_oversized_last_fragment_from_anyone_is_dropped() {
     assert!(wb.b.rpc.session_with(A).is_some_and(|s| s.state == State::Up), "the session is untouched");
 }
 
-/// **A multi-object request that fails midway leaves nothing for a later
-/// close to hit.** The kernel hands a closed handle's number out again; if the
-/// failure path closed an object the session still lists, the sweep or the
-/// break of the session would close that number a second time, then another
-/// object's.
-///
-/// **Canary.** Close in the failure path of `serve_req` with `host.close` (the
-/// record stays live): the unrelated object dies with the session.
+/// The kernel hands a closed handle's number out again. Closing one the session still lists would close that number a second time, then another object's.
+/// **Canary.** Close in the failure path of `serve_req` with `host.close` (the record stays live): the unrelated object dies with the session.
 #[test]
 fn a_request_that_fails_midway_does_not_close_a_recycled_handle_later() {
     let w = up();
@@ -1156,8 +968,7 @@ fn a_request_that_fails_midway_does_not_close_a_recycled_handle_later() {
     let x = wb.b.st.borrow_mut().alloc(Obj::Ep { parent: None, rights: RW, badge: 0, expiry: 0 });
     assert_eq!(x, freed, "the premise: the freed number is handed out again");
     drop(wb);
-    // The peer ends the session; B revokes what it minted over it.
-    // (A's engine says so itself: its Bye is sealed under the session's keys.)
+    // The peer ends the session (A's Bye is sealed under the session keys). B revokes what it minted.
     {
         let mut wb = w.borrow_mut();
         let si = (0..azos_rpc::MAX_SESSIONS).find(|&i| wb.a.rpc.session_with(B).is_some() && i == 0).unwrap();
@@ -1169,13 +980,8 @@ fn a_request_that_fails_midway_does_not_close_a_recycled_handle_later() {
     assert!(w.borrow().b.st.borrow().alive(x), "an object that is not the session's survives its break");
 }
 
-/// **The call into the real service never waits longer than the caller
-/// would**, whatever deadline the frame carried (none, or an hour): it holds
-/// the engine's lock, and a slow service must not freeze the link thread. A
-/// shorter deadline is kept.
-///
-/// **Canary.** Set `abs_deadline` from `remaining_ns` alone: the first two
-/// assertions go red.
+/// It holds the engine's lock, whatever deadline the frame carried (none, or an hour), so a slow service must not freeze the link thread. A shorter deadline is kept.
+/// **Canary.** Set `abs_deadline` from `remaining_ns` alone: the first two assertions go red.
 #[test]
 fn an_exported_call_has_a_bounded_deadline() {
     let w = up();
@@ -1205,12 +1011,8 @@ fn an_exported_call_has_a_bounded_deadline() {
     assert_eq!(b.calls.last().unwrap().deadline, b.now() + 5 * MS, "5 ms sent: kept");
 }
 
-/// **A full table of re-minted objects closes the one that lapses first, and
-/// an object that never lapses is the last to go.** (Expiry 0 means none; it
-/// must not sort before every real expiry.)
-///
-/// **Canary.** Order the eviction by raw `expiry_ns`: the never-expiring
-/// object (first, expiry 0) is the one closed and the last assertion goes red.
+/// Expiry 0 means none. It must not sort before every real expiry.
+/// **Canary.** Order the eviction by raw `expiry_ns`: the never-expiring object (first, expiry 0) is the one closed and the last assertion goes red.
 #[test]
 fn eviction_of_reminted_objects_spares_the_one_that_never_lapses() {
     use azos_rpc::MINTED_CAP;
@@ -1246,17 +1048,8 @@ fn eviction_of_reminted_objects_spares_the_one_that_never_lapses() {
     assert!(after.contains(&never[0]), "the object that never lapses stays");
 }
 
-/// **A call is served only with a warrant token that holds**: the request body
-/// is the descriptor, then the token the sender started under the session key.
-/// The serving node refuses a request with no token (`Malformed`), one whose
-/// chain was started under another key or whose caveat was edited or dropped,
-/// one issued for another interface, one narrowed to another node, one whose
-/// op mask leaves no op, and one issued by the wrong node; the same request
-/// with the token the sender makes is served. Nothing runs for a refusal.
-///
-/// **Canaries.** Skip `remint` in `serve_req`: every refusal row goes red (the
-/// service runs). Make `remint` skip the chain check: the forged-key and the
-/// widened rows go red. Drop the `NODE` check: the other-node row goes red.
+/// The body is the descriptor, then the token the sender started under the session key. Nothing runs for a refusal.
+/// **Canaries.** Skip `remint` in `serve_req`: every refusal row goes red (the service runs). Make `remint` skip the chain check: the forged-key and the widened rows go red. Drop the `NODE` check: the other-node row goes red.
 #[test]
 fn a_request_is_served_only_with_a_token_that_holds() {
     use azos_rpc::wire::{cav, Caveat, Token};
@@ -1301,7 +1094,6 @@ fn a_request_is_served_only_with_a_token_that_holds() {
         assert_eq!(send(&mut w, &mut f, 10 + k as u64, t), want, "{what}");
         assert_eq!(w.b.svc.borrow().reads, 0, "{what}: nothing ran");
     }
-    // The token the sender makes is served, with or without more caveats.
     let t = f.token(ProbeIdl::ID);
     assert_eq!(send(&mut w, &mut f, 30, Some(t)), 0);
     assert_eq!(w.b.svc.borrow().reads, 1);
@@ -1311,10 +1103,7 @@ fn a_request_is_served_only_with_a_token_that_holds() {
     assert_eq!(w.b.svc.borrow().reads, 2);
 }
 
-/// **The sender attaches the token:** a call through the stub is served by B, so
-/// the token `begin` put in the request verified under the key the two
-/// handshakes agreed (the warrant's TTL is pinned by the warrant test above).
-///
+/// A stub call is served, so the token `begin` put in the request verified under the key the two handshakes agreed.
 /// **Canary.** Make `begin` skip `put_token`: the call comes back `Malformed`.
 #[test]
 fn a_stub_call_carries_a_token_b_accepts() {
@@ -1323,16 +1112,13 @@ fn a_stub_call_carries_a_token_b_accepts() {
     assert_eq!(w.borrow().b.svc.borrow().reads, 1);
 }
 
-// ── Hellos before a session ─────────────────────────────────────────────────
-
-/// A Hello frame from A for B with boot epoch `epoch` and nonce `nonce`, and the
-/// handshake state its answer is read with.
+/// A's Hello for B at boot epoch `epoch` and nonce `nonce`, and the handshake state its answer is read with.
 fn hello_from_a(epoch: u32, nonce: u64) -> (azos_crypto::noise::HandshakeState, Vec<u8>) {
     let pro = azos_rpc::chan::prologue(A, B, epoch, nonce);
     let mut eph = [0xE2u8; 32];
     eph[..8].copy_from_slice(&nonce.to_le_bytes());
     let mut hello = [0u8; azos_rpc::wire::HELLO_MAX];
-    let (hs, n) = azos_rpc::chan::dial(&sk(A), &pk(B), &pro, &eph, &[0u8], &mut hello).unwrap();
+    let (hs, n) = azos_rpc::chan::dial(StaticSecret::new(&sk(A)), &pk(B), &pro, &eph, &[0u8], &mut hello).unwrap();
     let mut f = vec![0u8; HEADER_BYTES + n + MAC1_BYTES + MAC2_BYTES];
     put_header(&Header::new(Kind::Hello, 0, nonce, A, epoch), &mut f);
     f[HEADER_BYTES..HEADER_BYTES + n].copy_from_slice(&hello[..n]);
@@ -1351,12 +1137,7 @@ fn to_b(w: &mut World, frame: &[u8]) {
     w.b.rpc.on_frame(&mut w.b.asm, &addr(A), frame);
 }
 
-/// **Key agreements are bounded per `rto`, without the cookie** (`RPC_COOKIE` off).
-/// Fifty forged Hellos naming node 1, one after the other (what a host that can
-/// spoof the peer's address sends): B runs at most `DH_FAIL_BUDGET` (4) key
-/// agreements for them and answers none. After an `rto` the next one is looked at,
-/// and the real node 1 is answered then, not before.
-///
+/// Without the cookie (`RPC_COOKIE` off). At most `DH_FAIL_BUDGET` (4) key agreements per `rto`, and none answered. After an `rto` the real node 1 is answered.
 /// **Canary** (`rpc-hello-rate-canary`): every Hello runs the key agreement and
 /// the count reads fifty.
 #[test]
@@ -1377,11 +1158,7 @@ fn a_stream_of_forged_hellos_costs_a_few_key_agreements_per_rto() {
     assert!(Forger::try_dial(&mut w, A, sk(A), 9, 0x3000_0001).is_some(), "the real node 1 is answered");
 }
 
-/// **A forged frame does not close a listed peer's window.** A frame that
-/// claims node 1 and fails the key agreement is followed at once by node 1's
-/// real Hello: it is answered. The drops that do happen (the window of a
-/// handshake that verified, the budget) are logged.
-///
+/// A frame that fails the key agreement does not close the peer's window. Drops that do happen (a verified handshake's window, the budget) are logged.
 /// **Canary** (`rpc-hello-charge-early-canary`): the window is charged before
 /// the key agreement and the real Hello is dropped.
 #[test]
@@ -1391,8 +1168,7 @@ fn a_forged_hello_does_not_starve_the_peer_it_names() {
     let (_, real) = hello_from_a(9, 100);
     to_b(&mut w, &real);
     assert_eq!(w.sent(B, Kind::HelloAck), 1, "the real Hello right after a forged one");
-    // A captured copy of a Hello that verified, replayed at once at a newer nonce, is inside
-    // the window of the verified one: dropped, and said so.
+    // A verified Hello, replayed at once at a newer nonce, is inside that handshake's window: dropped, and said so.
     let (_, again) = hello_from_a(9, 101);
     to_b(&mut w, &again);
     assert_eq!(w.sent(B, Kind::HelloAck), 1);
@@ -1401,9 +1177,7 @@ fn a_forged_hello_does_not_starve_the_peer_it_names() {
     assert!(w.b.st.borrow().log.contains("(+1 more)"), "the drop is counted into the next line: {}", w.b.st.borrow().log);
 }
 
-/// **A Hello too short to be a handshake message costs nothing**: no key
-/// agreement, no entropy drawn, no console line.
-///
+/// No key agreement, no entropy drawn, no console line.
 /// **Canary** (`rpc-hello-short-canary`): the size is not looked at and the
 /// Hello reaches the key agreement.
 #[test]
@@ -1418,10 +1192,7 @@ fn a_hello_too_short_to_be_a_handshake_costs_no_key_agreement() {
     assert_eq!(w.b.st.borrow().ents, 1, "a Hello of the size runs it");
 }
 
-/// **Refused Hellos are logged once per window, with the count of the rest**:
-/// eight refusals an `rto` apart inside one `ping` window leave one line; the
-/// first after the window says how many it stands for.
-///
+/// Eight refusals an `rto` apart, inside one `ping` window, leave one line. The first after the window says how many it stands for.
 /// **Canary** (`rpc-hello-log-canary`): every refusal is a console line.
 #[test]
 fn refused_hellos_are_logged_once_per_window_with_a_count() {
@@ -1438,11 +1209,6 @@ fn refused_hellos_are_logged_once_per_window_with_a_count() {
     assert!(w.b.st.borrow().log.contains("(+7 more)"), "{}", w.b.st.borrow().log);
 }
 
-/// **A captured Hello of the boot epoch, replayed, does not replace the
-/// handshake in progress**: node 1's Hello (nonce 100) is answered; an older
-/// Hello of the same boot (nonce 50) arrives before the confirming Ping and is
-/// dropped; the Ping opens under the answer B sent and the session is up.
-///
 /// **Canary** (`rpc-hello-floor-canary`): the older Hello replaces the pending
 /// handshake and the Ping no longer opens.
 #[test]
@@ -1464,10 +1230,7 @@ fn an_older_hello_of_the_same_boot_does_not_replace_a_pending_handshake() {
     assert!(w.b.rpc.session_with(A).is_some_and(|s| s.state == State::Up), "the pending handshake survived");
 }
 
-/// **A Hello of an older counted boot is refused whatever its nonce.** Node 1's Hello of boot 5 is answered; a captured Hello of boot 3
-/// (a nonce far above the live one) is dropped without a key agreement and
-/// without an answer, and a Hello of boot 6 (a restart) is still answered.
-///
+/// Dropped without a key agreement and without an answer, nonce notwithstanding. A newer boot is still answered.
 /// **Canary** (`rpc-epoch-floor-canary`): the ordered bit is ignored, every Hello is
 /// judged within its own epoch, and the older boot's Hello is answered.
 #[test]
@@ -1495,11 +1258,7 @@ fn a_hello_of_an_older_boot_is_refused_by_comparison() {
     assert_eq!(w.b.st.borrow().ents, ents + 1, "and costs no key agreement");
 }
 
-/// **With no ordered epoch, two captured Hellos of two boots do not alternate past
-/// the floor.** B answered node 1 at boot 4 and at boot 7 (random epochs, no
-/// order); a replay of either, at a nonce at or below what B answered, is dropped
-/// without a key agreement however often they alternate.
-///
+/// A replay at a nonce at or below what B answered costs no key agreement, however the two boots alternate.
 /// **Canary** (`rpc-hello-seen-canary`): only the last epoch is remembered, so the
 /// replay of the earlier boot's Hello is looked at again and answered.
 #[test]
@@ -1521,12 +1280,6 @@ fn two_captured_boots_do_not_alternate_past_the_floor() {
     assert_eq!(w.b.st.borrow().ents, ents, "no replay costs a key agreement");
 }
 
-/// **A boot that kept no count neither blocks nor is blocked by the counted
-/// boots of the same peer.** Node 1 dials from boot 5 (counted), then from a boot
-/// whose count was not durable (unordered epoch), then from boot 6: each is
-/// answered and confirmed, while a replay of each earlier boot's Hello is not.
-/// The same with the unordered boot first.
-///
 /// **Canary** (`rpc-epoch-mixed-canary`): a Hello is judged by order whenever what
 /// B kept is a boot count, whatever the Hello's own epoch says, and the boot that
 /// kept no count is refused.
@@ -1556,11 +1309,7 @@ fn a_boot_that_kept_no_count_neither_blocks_nor_is_blocked_by_counted_boots() {
     assert_eq!(w.b.st.borrow().ents, ents, "the replay of the boot with no count is refused");
 }
 
-/// **A fleet of nodes with and without a boot count is answered on every boot.**
-/// B (node 20) lists node 1 (every boot counted), node 3 (none counted) and node 4
-/// (its count not durable on one boot). Each boot of each is answered; afterwards
-/// a replay of any earlier boot's Hello costs no key agreement.
-///
+/// Afterwards a replay of any earlier boot's Hello costs no key agreement.
 /// **Canary** (`rpc-epoch-mixed-canary`): node 4's boot without a count is refused.
 #[test]
 fn a_mixed_fleet_is_answered_on_every_boot() {
@@ -1573,7 +1322,7 @@ fn a_mixed_fleet_is_answered_on_every_boot() {
     let from = |node: u32, epoch: u32, nonce: u64| {
         let pro = azos_rpc::chan::prologue(node, 20, epoch, nonce);
         let mut hello = [0u8; azos_rpc::wire::HELLO_MAX];
-        let (_, n) = azos_rpc::chan::dial(&sk(node), &pk(B), &pro, &[0xE4u8; 32], &[0u8], &mut hello).unwrap();
+        let (_, n) = azos_rpc::chan::dial(StaticSecret::new(&sk(node)), &pk(B), &pro, &[0xE4u8; 32], &[0u8], &mut hello).unwrap();
         let mut f = vec![0u8; HEADER_BYTES + n + MAC1_BYTES + MAC2_BYTES];
         put_header(&Header::new(Kind::Hello, 0, nonce, node, epoch), &mut f);
         f[HEADER_BYTES..HEADER_BYTES + n].copy_from_slice(&hello[..n]);
@@ -1604,10 +1353,6 @@ fn a_mixed_fleet_is_answered_on_every_boot() {
     assert_eq!(w.b.st.borrow().ents, answered, "no replay of an earlier boot costs a key agreement");
 }
 
-/// **The ordered bit of a Hello's epoch cannot be changed on the way.** A counted
-/// boot's Hello with the bit cleared, and an uncounted one's with it set, fail the
-/// handshake; the Hello as written is answered.
-///
 /// **Canary** (`rpc-epoch-bit-canary`): the prologue leaves the bit out and the
 /// edited Hellos are answered.
 #[test]
@@ -1627,10 +1372,6 @@ fn a_hello_whose_ordered_bit_was_flipped_fails_the_handshake() {
     assert_eq!(w.sent(B, Kind::HelloAck), 1, "the Hello as written");
 }
 
-/// **A fifth listed peer does not evict the floor of the first.** B (node 20)
-/// lists five lower nodes; each is answered once; the first's captured older
-/// Hello is still dropped.
-///
 /// **Canary** (`rpc-hello-floors-small-canary`): the floors are sized by the sessions
 /// again (4 slots), the first peer's floor is evicted and its replay is looked at.
 #[test]
@@ -1645,7 +1386,7 @@ fn every_listed_peer_keeps_its_hello_floor() {
     let from = |node: u32, nonce: u64| {
         let pro = azos_rpc::chan::prologue(node, 20, 9, nonce);
         let mut hello = [0u8; azos_rpc::wire::HELLO_MAX];
-        let (_, n) = azos_rpc::chan::dial(&sk(node), &pk(B), &pro, &[0xE3u8; 32], &[0u8], &mut hello).unwrap();
+        let (_, n) = azos_rpc::chan::dial(StaticSecret::new(&sk(node)), &pk(B), &pro, &[0xE3u8; 32], &[0u8], &mut hello).unwrap();
         let mut f = vec![0u8; HEADER_BYTES + n + MAC1_BYTES + MAC2_BYTES];
         put_header(&Header::new(Kind::Hello, 0, nonce, node, 9), &mut f);
         f[HEADER_BYTES..HEADER_BYTES + n].copy_from_slice(&hello[..n]);
@@ -1662,9 +1403,7 @@ fn every_listed_peer_keeps_its_hello_floor() {
     assert_eq!(w.b.st.borrow().ents, ents, "the first peer's older Hello is dropped before the key agreement");
 }
 
-/// The epoch tells a peer the node rebooted, so two boots of one image draw
-/// two epochs: from the entropy each boot reads, never from what repeats
-/// across boots (a task id). It is never 0.
+/// Two boots of one image draw two epochs, from the entropy each boot reads, never from what repeats across boots (a task id). Never 0.
 #[test]
 fn a_reboot_draws_its_epoch_from_its_entropy() {
     let first = azos_rpc::boot_epoch([0x10, 0x32, 0x54, 0x76]);

@@ -1,18 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! GICv3 ITS, owned by the monitor. The GIC masters memory without host
-//! stage-2: LPI tables, ITS tables, the queue, and the ITT a MAPD names are
-//! physical. The monitor programs the ITS and the first redistributor and
-//! issues `map_device` / `map_vector` after checking what each names. From the
-//! lock the control frame is unmapped and each redistributor's first 64 KiB is
-//! read-only; a write there is carried out here, except the two LPI table
-//! pointers.
-//!
-//! Register and command encodings are the kernel driver's (`gic_fmt.rs`). The
-//! GIC lies below 1 GiB, where the monitor's map is Device.
+//! GICv3 ITS. The GIC masters memory with no host stage-2, so its tables, the queue, and the ITT a MAPD names are physical.
+//! After the lock the control frame is unmapped. Each redistributor's first 64 KiB is read-only apart from the two LPI table pointers.
+//! The GIC sits below 1 GiB, where the monitor's map is Device.
 
 #[path = "../../../../../arch/aarch64/src/irq/gic_fmt.rs"]
-#[allow(dead_code)] // reason: shared by source with the kernel drivers, which use the rest
+#[allow(dead_code, reason = "shared by source with the kernel drivers, which use the rest")]
 mod fmt;
 
 use crate::state::{SpinLock, HYP};
@@ -24,9 +17,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use fmt::*;
 
 const ITS_MAX_SPINS: u32 = 1_000_000;
-/// `log2(ITS_EVENTS_MAX) - 1`, the `id_bits` MAPD programs.
+/// `id_bits` MAPD programs: `log2(ITS_EVENTS_MAX) - 1`.
 const EVENT_ID_BITS_MINUS1: u8 = 2;
-/// Upper bound on an ITT entry, the kernel driver's own.
+/// Upper bound on one ITT entry. Same cap the kernel driver uses.
 const ITT_ENTRY_BYTES_CAP: usize = 32;
 const ITT_BYTES: usize = ITS_EVENTS_MAX as usize * ITT_ENTRY_BYTES_CAP;
 const FRAME: u64 = 0x1_0000;
@@ -107,14 +100,13 @@ fn submit(st: &mut State, cmd: ItsCommand) {
     w64(st.its + regs::GITS_CWRITER as u64, st.wr as u64);
 }
 
-/// `SYNC`, then wait for `GITS_CREADR` to reach what was written (bounded).
 fn drain(st: &mut State) -> bool {
     submit(st, cmd_sync(st.target));
     let (its, wr) = (st.its, st.wr as u64);
     wait_for(|| r64(its + regs::GITS_CREADR as u64) == wr)
 }
 
-/// `its_init`: before the lock, once.
+/// Call once, before stage-2 is locked.
 pub fn init(its_base: u64, rd_base: u64, a3: u64) -> i64 {
     let (stride, ncpu) = (a3 & 0xffff_ffff, a3 >> 32);
     let (hole, hole_end) = super::s2::monitor_range();
@@ -131,7 +123,7 @@ fn init_locked(its: u64, rd: u64, stride: u64, ncpu: u64) -> i64 {
     if UP.load(Ordering::Acquire) != 0 || super::s2::locked() {
         return DENIED;
     }
-    // `GICR_PENDBASER` is 64 KiB aligned; the blob is placed so.
+    // `GICR_PENDBASER` wants 64 KiB alignment. The pending blob is placed for that.
     let (prop_pa, pend_pa) = (pa(core::ptr::addr_of!(PROP)), pa(core::ptr::addr_of!(PEND)));
     if pend_pa % FRAME != 0 {
         return NOT_SUPPORTED;
@@ -150,7 +142,7 @@ fn init_locked(its: u64, rd: u64, stride: u64, ncpu: u64) -> i64 {
     let hcc = typer_hcc(typer);
     w64(its + regs::GITS_CBASER as u64, cbaser_value(pa(core::ptr::addr_of!(CMDQ)), 0, true));
     w64(its + regs::GITS_CWRITER as u64, 0);
-    // The BASER whose reset Type is `ty` takes `table`. Found, never assumed.
+    // The BASER that resets with type `ty` receives `table`. The index is read off the register, not assumed.
     let give = |ty: u8, table: u64, entries: usize| -> bool {
         for n in 0..8u64 {
             let off = its + regs::GITS_BASER0 as u64 + n * 8;
@@ -173,7 +165,6 @@ fn init_locked(its: u64, rd: u64, stride: u64, ncpu: u64) -> i64 {
         return NOT_SUPPORTED;
     }
     w32(ctlr, r32(ctlr) | regs::GITS_CTLR_ENABLE);
-    // LPIs on the first redistributor.
     w64(rd + GICR_PROPBASER_OFF as u64, propbaser_value(prop_pa, LPI_ID_BITS));
     w64(rd + GICR_PENDBASER_OFF as u64, pendbaser_value(pend_pa, true));
     if !wait_for(|| r32(rd) & GICR_CTLR_RWP == 0) {
@@ -195,7 +186,6 @@ fn init_locked(its: u64, rd: u64, stride: u64, ncpu: u64) -> i64 {
     OK
 }
 
-/// `its_map_device`.
 pub fn map_device(dev: u64) -> Result<u64, i64> {
     if UP.load(Ordering::Acquire) == 0 {
         return Err(DENIED);
@@ -217,7 +207,7 @@ pub fn map_device(dev: u64) -> Result<u64, i64> {
     r
 }
 
-/// `its_map_vector(slot | event << 32, lpi)`.
+/// `a1` packs the slot in the low half and the event above bit 32.
 pub fn map_vector(a1: u64, lpi: u64) -> i64 {
     if UP.load(Ordering::Acquire) == 0 {
         return DENIED;
@@ -231,8 +221,7 @@ pub fn map_vector(a1: u64, lpi: u64) -> i64 {
         INVALID
     } else {
         let dev = st.devs[slot as usize];
-        // Enable the LPI before the ITS can deliver it, then MAPTI, then INV so
-        // the redistributor re-reads the entry.
+        // Enable the LPI before MAPTI. INV makes the redistributor re-read the entry.
         // SAFETY: `lpi` is inside the table (checked above).
         unsafe {
             let b = (core::ptr::addr_of_mut!(PROP) as *mut u8).add((lpi - LPI_INTID_BASE as u64) as usize);
@@ -250,7 +239,7 @@ pub fn map_vector(a1: u64, lpi: u64) -> i64 {
     r
 }
 
-/// The ITS control frame the lock unmaps from the host (empty: no ITS).
+/// Control frame the lock unmaps. `(0, 0)` while the ITS is not up.
 pub fn ctl_window() -> (u64, u64) {
     if UP.load(Ordering::Acquire) == 0 {
         return (0, 0);
@@ -260,8 +249,7 @@ pub fn ctl_window() -> (u64, u64) {
     (its, its + FRAME)
 }
 
-/// Redistributor first frames the lock makes read-only, and their VLPI frames
-/// when the stride is GICv4: base, stride, count.
+/// Redistributor frames made read-only: the first frame, plus the VLPI frame when the stride is GICv4. Base, stride, and count.
 pub fn rd_frames() -> (u64, u64, u64) {
     if UP.load(Ordering::Acquire) == 0 {
         return (0, 0, 0);
@@ -271,15 +259,13 @@ pub fn rd_frames() -> (u64, u64, u64) {
     (st.rd, st.stride, st.ncpu)
 }
 
-/// The lock protected the GIC.
 pub fn locked() {
     if UP.load(Ordering::Acquire) != 0 && !cfg!(feature = "hyp-its-window-canary") && !cfg!(feature = "hyp-rd-open-canary") {
         HYP.set_invariant(INV_ITS);
     }
 }
 
-/// A host write to a read-only redistributor frame. Carried out unless it aims
-/// an LPI table pointer. `true` when handled here.
+/// Host write into a read-only redistributor frame. The store is performed unless it targets an LPI table pointer. True when this call handled the trap.
 pub fn rd_write(regs: *mut u64, esr: u64, ipa: u64) -> bool {
     if UP.load(Ordering::Acquire) == 0 {
         return false;

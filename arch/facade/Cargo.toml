@@ -33,6 +33,10 @@ hv = ["azos_arch_aarch64/hv"]
 # Kconfig HYP_MONITOR: the boot trampoline keeps EL2 and starts the resident
 # monitor (aarch64 only; the dependency is target-specific).
 hyp-monitor = ["azos_arch_aarch64/hyp-monitor"]
+boot-selftests = ["azos_arch_aarch64/boot-selftests"]
+hyp-pt-probe = ["azos_arch_aarch64/hyp-pt-probe"]
+hyp-cost-probe = ["azos_arch_aarch64/hyp-cost-probe"]
+hyp-pin-probe = ["azos_arch_aarch64/hyp-pin-probe"]
 # Masked-window tracer (Kconfig `LAT_TRACE`): hooks in every ISA crate.
 lat-trace = ["azos_arch_riscv64/lat-trace", "azos_arch_aarch64/lat-trace", "azos_arch_x86_64?/lat-trace"]
 riscv-fp-clean-canary = ["azos_arch_riscv64/riscv-fp-clean-canary"]

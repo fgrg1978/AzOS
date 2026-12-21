@@ -219,6 +219,7 @@ fn populate_locked_and_rt_tasks_commit_at_map_time() {
 }
 
 #[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn a_fork_child_inherits_the_reservation_and_is_charged_for_it() {
     let _g = serial();
     let pt = space();

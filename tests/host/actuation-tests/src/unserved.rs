@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The effect interface every profile has (`effect.rs`): an effect of a kind
-//! no installed provider owns is refused with a receipt, a stop included (the
-//! image has no such device), and one a provider owns is admitted with none.
 
 use crate::effect::admit_kind;
 use crate::ext_conformance::fresh;
@@ -17,7 +14,6 @@ static WHEELS: Manifest = Manifest {
     hooks: &[],
 };
 
-/// The `EffectUnserved` records of task `tid`.
 fn unserved_of(tid: u32) -> Vec<Record> {
     let mut v = Vec::new();
     azos_decision::for_each(|r| {

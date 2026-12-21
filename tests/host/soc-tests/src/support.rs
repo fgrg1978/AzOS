@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Test support: a flattened-device-tree builder, a register-trace bus and a
-//! recording effect sink that share one ordered log.
+//! A flattened-device-tree builder, a register-trace bus and a recording effect sink share one ordered log.
 
 use azos_soc::clk::{Clk, ClockTree};
 use azos_soc::{Effect, EffectSink, Error, Refused};
@@ -9,8 +8,6 @@ use azos_thermal::k1_soc::K1Clocks;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-
-// ---- FDT builder ----
 
 pub struct Builder {
     st: Vec<u8>,
@@ -83,7 +80,6 @@ impl Builder {
         self.strs(name, &[v])
     }
 
-    /// `phandle = <ph>`.
     pub fn ph(&mut self, ph: u32) -> &mut Self {
         self.cells("phandle", &[ph])
     }
@@ -105,8 +101,6 @@ impl Builder {
     }
 }
 
-// ---- trace bus and recording sink ----
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ev {
     R(u64),
@@ -127,7 +121,6 @@ impl Log {
     pub fn clear(&self) {
         self.0.borrow_mut().clear();
     }
-    /// Register writes only.
     pub fn writes(&self) -> Vec<(u64, u32)> {
         self.0.borrow().iter().filter_map(|e| if let Ev::W(a, v) = e { Some((*a, *v)) } else { None }).collect()
     }
@@ -146,9 +139,8 @@ struct Space {
     hook: Option<Hook>,
 }
 
-/// One register space every window of a test is a view of, so a hook sees the
-/// whole of it (the K1's PLL lock is in another block than the write that
-/// starts it) and the log orders every access with the effects.
+/// One register space every window views, so a hook sees the whole of it (the K1's PLL lock is in another block than the write that starts it).
+/// The log orders every access with the effects.
 #[derive(Clone)]
 pub struct TraceBus {
     space: Rc<RefCell<Space>>,
@@ -191,27 +183,23 @@ impl TraceBus {
             h(regs, addr, val);
         }
     }
-    /// What the providers are given for a window: a view of this space at the
-    /// block's base.
+    /// A view of this space at the block's base.
     pub fn windows(&self) -> impl FnMut(u64, u64) -> Option<Win> {
         let bus = self.clone();
         move |base, size| Some(Win { bus: bus.clone(), base, size })
     }
-    /// The same, refusing the blocks `refuse` names.
     pub fn windows_refusing(&self, refuse: impl Fn(u64) -> bool) -> impl FnMut(u64, u64) -> Option<Win> {
         let bus = self.clone();
         move |base, size| (!refuse(base)).then(|| Win { bus: bus.clone(), base, size })
     }
 }
 
-/// Windows over a space nobody looks at: for a test that only asks whether a
-/// node is a provider.
+/// Windows over a space nobody looks at, for a test that only asks whether a node is a provider.
 pub fn scratch() -> impl FnMut(u64, u64) -> Option<Win> {
     TraceBus::new(&Log::new()).windows()
 }
 
-/// A window of a [`TraceBus`]: every access is the space's at `base + offset`,
-/// and one past the block's size is the provider reaching into a neighbour.
+/// Every access is the space's at `base + offset`. One past the block's size is the provider reaching into a neighbour.
 #[derive(Clone)]
 pub struct Win {
     bus: TraceBus,
@@ -239,8 +227,7 @@ impl Win {
 
 azos_drvkit::model32!(Win);
 
-/// Records each effect in the shared log; `refuse` says which ones it would
-/// not take.
+/// Records each effect in the shared log. `refuse` says which ones it would not take.
 pub struct Sink {
     pub log: Rc<Log>,
     pub refuse: Box<dyn Fn(&Effect) -> bool>,
@@ -266,8 +253,6 @@ impl EffectSink for Sink {
     }
 }
 
-// ---- the board fixture ----
-
 pub const OSC: u32 = 1;
 pub const PLL0: u32 = 2;
 pub const PLL2: u32 = 3;
@@ -282,9 +267,7 @@ pub const FLAT_PINS: u32 = 10;
 pub const SYSCRG_BASE: u64 = 0x1302_0000;
 pub const PMU_BASE: u64 = 0x1703_0000;
 
-/// A VisionFive-2-shaped tree: three fixed clocks, the JH7110 clock/reset
-/// controller and PMU, two rails, a pad controller with two states and a
-/// UART that uses all of it.
+/// A VisionFive-2-shaped tree.
 pub fn board() -> Vec<u8> {
     let mut b = Builder::new();
     b.cells("#address-cells", &[2]).cells("#size-cells", &[2]);
@@ -351,7 +334,7 @@ pub fn board() -> Vec<u8> {
         .cells("pinctrl-1", &[])
         .cells("pinctrl-2", &[FLAT_PINS])
         .end();
-    b.end(); // soc
+    b.end();
     b.finish()
 }
 
@@ -359,8 +342,7 @@ pub fn uart(fdt: &azos_soc::Fdt<'_>) -> azos_soc::NodeId {
     by_path(fdt, "/soc/serial@10000000").expect("uart node")
 }
 
-/// The node at an absolute path; a component without a unit address matches
-/// the first child of that name.
+/// The node at an absolute path. A component without a unit address matches the first child of that name.
 pub fn by_path(fdt: &azos_soc::Fdt<'_>, path: &str) -> Option<azos_soc::NodeId> {
     let mut n = azos_soc::NodeId(0);
     for comp in path.split('/').filter(|c| !c.is_empty()) {
@@ -371,13 +353,9 @@ pub fn by_path(fdt: &azos_soc::Fdt<'_>, path: &str) -> Option<azos_soc::NodeId> 
     Some(n)
 }
 
-// ---- the K1 clock access the tests own ----
-
 /// `K1Clocks` over a clock tree and effect sink the caller already holds.
 pub struct Direct<'a, 'p> {
-    /// The clock tree.
     pub tree: &'a mut ClockTree<'p>,
-    /// Where the effects are recorded.
     pub fx: &'a mut dyn EffectSink,
 }
 

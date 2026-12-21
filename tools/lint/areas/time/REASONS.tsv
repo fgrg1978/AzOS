@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# crate<TAB>api_level<TAB>reason; appended by api_surface.py --update
+time	1	initial snapshot (+72 -0 ~0)
+time	1	RTC-seeded clock state and idle wake bound (+3 -0 ~0)

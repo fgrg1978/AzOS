@@ -17,4 +17,6 @@ args=()
 for a in "$@"; do
     case "$a" in --target=*|-m64|-fPIC|-march=*|-mabi=*) ;; *) args+=("$a") ;; esac
 done
-exec "${RELIBC_ZIG:-zig}" cc "${t[@]}" "${args[@]}"
+. "$(dirname "$0")/zig_repro.sh"
+zig_repro_setup "${RELIBC_ZIG:-zig}"
+exec "${RELIBC_ZIG:-zig}" cc "${t[@]}" "${ZIG_REPRO_FLAGS[@]}" "${args[@]}"

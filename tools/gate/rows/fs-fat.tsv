@@ -1,0 +1,5 @@
+# Gate rows: key, tier, deps (tools/gate/gate_rows.py --write keeps listed rows, and
+# adds the sources a row demonstrably reads: gate_rows.py required_deps).
+# tier n1: `make check1` may run the row when the diff touches one of its deps.
+# tier n2: only the full gate (`make ci`) runs it. deps: space-separated globs.
+fs check: a damaged FAT32 boot volume is served read-only	n1	crates/fs/src/fat32.rs kernel/src/boot/azvol.rs tools/image/fat_damage_image.py userspace/drivers/gpio_drv/** userspace/services/reflex/** userspace/services/companion_client/**

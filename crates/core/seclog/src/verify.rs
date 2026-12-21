@@ -1,84 +1,77 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! An exported log's security records, in file order, checked against the
-//! chain and its seals.
-//!
-//! Every head is recomputed and each boot is linked to the last value the
-//! hardware took. Every [`Finding`] is reported; a declared loss is decided
-//! when the boot ends. An export rewritten whole agrees with itself: only
-//! the live anchor and counter, or seals kept off the device, refute it
-//! ([`Verifier::live`]).
+//! Exported security records, in file order, checked against the chain and its seals.
+//! A rewritten export still agrees with itself. Only a live anchor and counter, or seals kept off the device, can refute it ([`Verifier::live`]).
 
 use crate::chain::{data_of, declaration, extend, fold_canon, genesis, seal_data, SealNumbers};
 use crate::{
     canon, kind, Anchor, Backend, Class, Envelope, Hash, Held, Loss, Reason, Seal, CANON_MAX, CLASSES, FLAG_DIVERGED,
 };
 
-/// Records kept to recompute a seal's head. A seal covers records before `through`; records published while it was taken come before it.
+/// Records kept so a seal's head can be recomputed. A seal covers records before `through`. A record published while the seal was being taken sits before the seal record.
 pub const HISTORY: usize = 1024;
-/// Gaps, declared ranges and unverifiable seals a boot holds until it ends.
+/// Gaps, declared ranges, and unverifiable seals kept until the boot ends.
 const PENDING: usize = 64;
-/// Records after a seam held while they repeat what the boot already gave.
+/// After a seam, records held while they still repeat what this boot already stored.
 const DUPS: usize = 64;
 
-/// Who declared a gap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum By {
-    /// Nobody: records were removed.
+    /// The records were removed, and no declaration accounts for them.
     Nobody,
-    /// The kernel's sealer never saw them ([`kind::LOSS`]).
+    /// The kernel sealer never saw them ([`kind::LOSS`]).
     Sealer,
-    /// The sink lost them and the kernel says so ([`kind::SINK_LOSS`]).
+    /// The sink lost them, and the kernel recorded that ([`kind::SINK_LOSS`]).
     Sink,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Finding {
-    /// Records begin at `first`, not 0. `explained`: the export's first boot (rotation), or a declared loss of what preceded `first`.
+    /// Records begin at `first`, not at 0. `explained` is set for the export's first boot (rotation), or when a declared loss covers what came before `first`.
     Truncated { boot: u32, first: u64, explained: bool },
-    /// `count` records from `first` are not in the export.
+    /// `count` records from `first` are missing from the export.
     Gap { boot: u32, first: u64, count: u64, by: By },
-    /// Record `seq` came after record `after`.
+    /// Record `seq` shows up after record `after`.
     Reorder { boot: u32, seq: u64, after: u64 },
-    /// The seal at `seq` names a head the records before it do not give: one was rewritten, inserted, or removed.
+    /// The seal at `seq` names a head the records before it do not produce. One of them was rewritten, inserted, or removed.
     Rewrite { boot: u32, seq: u64 },
-    /// The seal at `seq` cannot be checked: records it covers are missing. `declared`: the kernel named every one a sink loss.
+    /// The seal at `seq` cannot be checked, because records it covers are missing. `declared` means the kernel named every one of them a sink loss.
     Unverifiable { boot: u32, seq: u64, declared: bool },
-    /// The seal at `seq` names an anchor the previous one and its data do not give: a seal was forged, or one is missing.
+    /// The seal at `seq` names an anchor the previous seal and its data do not produce. A seal was forged, or one is missing.
     AnchorMismatch { boot: u32, seq: u64 },
-    /// The seal at `seq` found the hardware holding a value its extend does not give: something else extended the index.
+    /// The seal at `seq` found the hardware holding a value its own extend does not produce. Something else extended the index.
     Diverged { boot: u32, seq: u64 },
-    /// The boot anchor is not a value the hardware held after its previous seal: that boot is missing, or the anchor was reset.
+    /// The boot anchor is not a value the hardware held after the previous seal. That boot is missing, or the anchor was reset.
     LinkBroken { boot: u32 },
-    /// The hardware counter at the seal at `seq` (or the boot anchor, `seq` = `u64::MAX`) does not follow the last one: seals are missing.
+    /// The hardware counter at seal `seq` (or at the boot anchor, when `seq` is `u64::MAX`) does not follow the previous counter. Seals are missing.
     CounterGap { boot: u32, seq: u64 },
-    /// The boot reached a seal with no anchor record. `explained`: that anchor was in the lost prefix, and the loss is explained (see [`Finding::Truncated`]).
+    /// The boot reached a seal and had no anchor record. `explained` means that anchor sat in the lost prefix and the loss itself is explained (see [`Finding::Truncated`]).
     AnchorMissing { boot: u32, explained: bool },
-    /// `count` records after the boot's last seal: no seal covers them.
+    /// `count` records sit after the boot's last seal, so no seal covers them.
     Unsealed { boot: u32, count: u64 },
-    /// The hardware took a seal whose record is not in the export (the boot ended first). It covers records before `through`, which it verifies.
+    /// Hardware took a seal whose record is not in the export, because the boot ended first. The seal covers records before `through`, and that span checks out.
     CrashSeal { boot: u32, through: u64 },
-    /// The boot's seals are not held by hardware.
+    /// This boot's seals are not held by hardware.
     Advisory { boot: u32 },
-    /// The boot seals forward-only after a boot the hardware sealed.
+    /// This boot seals forward-only, after a boot that hardware sealed.
     Downgrade { boot: u32, reason: Reason },
-    /// `count` records of class `class` (0: unknown) lost before sealing (`sink`: false) or writing (`sink`: true). Declared, so not evidence.
-    /// `claimed`: the heartbeat was moving, so it rests on the sink's word. [`Finding::high_value_loss`] says whether the class hides spyware.
+    /// `count` records of class `class` (0 when the class is unknown) lost before sealing (`sink` false) or before writing (`sink` true). Already declared, so this alone is not evidence.
+    /// `claimed` means the heartbeat was still moving, so the loss rests on the sink. [`Finding::high_value_loss`] says whether the class would hide spyware.
     ClassLost { boot: u32, class: u8, count: u32, sink: bool, claimed: bool },
     /// The rate cap held back `count` records of class `class`.
     Held { boot: u32, class: u8, count: u32 },
-    /// A payload that does not decode as its kind, or a seal or anchor of a shape the kernel never writes.
+    /// A payload that does not decode as its kind, or a seal or anchor shaped in a way the kernel never writes.
     Malformed { boot: u32, seq: u64 },
-    /// A kind a later minor added, folded into the chain and not read. `refused`: a trust claim this verifier does not know (a critical kind, or an unknown flag, backend, or reason), so the export does not verify clean.
+    /// A kind a later minor added. It was folded into the chain and not interpreted. `refused` marks a trust claim this verifier does not know (a critical kind, or an unknown flag, backend, or reason), so the export is not clean.
     Unknown { boot: u32, seq: u64, kind: u16, refused: bool },
-    /// Sink-loss declarations before the seal at `seq` do not add up to what the seal says the kernel declared: one was added or removed.
+    /// Sink-loss declarations before the seal at `seq` do not add up to what the seal says the kernel declared. One was added or removed.
     DeclarationMismatch { boot: u32, seq: u64 },
-    /// A loss at `seq` that no seal covers explains nothing: anyone who can write the volume can add one. `at_end` (last boot) is not excused; a crash or a live export looks the same.
+    /// A loss at `seq` that no seal covers proves nothing. Anyone who can write the volume can append one. `at_end` (the last boot) is not an excuse: a crash and a live export look the same.
     UncoveredDeclaration { boot: u32, seq: u64, at_end: bool },
 }
 
 impl Finding {
-    /// Evidence of tampering, or of a loss nobody declared. An honest log can show the rest.
+    /// Tampering, or a loss nobody declared. An honest log can still show the other findings.
     pub fn is_evidence(&self) -> bool {
         match *self {
             Finding::Truncated { explained, .. } | Finding::AnchorMissing { explained, .. } => !explained,
@@ -95,7 +88,7 @@ impl Finding {
             | Finding::DeclarationMismatch { .. }
             | Finding::UncoveredDeclaration { .. }
             | Finding::Malformed { .. } => true,
-            // A loss the kernel declared, by class: named, and an honest flood shows it too.
+            // The kernel declared this loss and named the class. A real flood shows the same finding.
             Finding::Unsealed { .. }
             | Finding::CrashSeal { .. }
             | Finding::Advisory { .. }
@@ -106,41 +99,40 @@ impl Finding {
 }
 
 impl Finding {
-    /// A declared loss of a class whose loss hides what spyware does, or of a class this reader does not know.
+    /// A declared loss of a class that would hide spyware, or of a class this reader does not know.
     pub fn high_value_loss(&self) -> bool {
         matches!(*self, Finding::ClassLost { class, .. } if Class::from_u8(class).is_none_or(|c| c.high_value()))
     }
 }
 
-/// Totals over the export.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
     pub boots: u32,
     pub records: u64,
     pub events: u64,
-    /// Seals seen, and of those the ones whose head and anchor checked out.
+    /// Seals seen. `seals_verified` counts the ones whose head and anchor checked out.
     pub seals: u64,
     pub seals_verified: u64,
     pub seals_hardware: u64,
     pub evidence: u64,
-    /// Last boot's backend, and the value and counter a live TPM must hold if the export is whole (last seal, or a boot anchor). `None`: hardware held nothing.
+    /// Backend of the last boot. `last_anchor` and `last_counter` are what a live TPM must hold when the export is whole (the last seal, or a boot anchor). `None` when hardware held nothing.
     pub backend: Option<Backend>,
     pub last_anchor: Option<Hash>,
     pub last_counter: Option<u64>,
-    /// The last boot's seals say both TPM indexes are undeletable: a rewrite cannot be replayed into them.
+    /// The last boot's seals say both TPM indexes are undeletable, so a rewrite cannot be replayed into them.
     pub undeletable: bool,
 }
 
-/// How the hardware's live value relates to the export.
+/// How a live hardware value sits against the export.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Live {
-    /// It is the export's last.
+    /// The live value is the export's last one.
     Whole,
-    /// The anchor of a seal the export says the hardware refused: the TPM took it and the answer was lost.
+    /// Anchor of a seal the export says hardware refused. The TPM took the extend, and the answer never came back.
     Refused,
-    /// A seal of the last boot whose record is not in the export, over the records before `through`.
+    /// A seal of the last boot whose record is missing from the export. It covers the records before `through`.
     CrashSeal { through: u64 },
-    /// It is neither: seals are missing from the export, or it was rewritten.
+    /// The live value matches neither case. Seals are missing from the export, or the export was rewritten.
     Differs,
 }
 
@@ -169,7 +161,7 @@ struct Ranges {
 const NO_RANGES: Ranges = Ranges { r: [Range { first: 0, end: 0 }; PENDING], n: 0 };
 
 impl Ranges {
-    /// Add `count` from `first`, merged with a range it touches. Full, the oldest goes: these ranges are resolved at every seal, so only a seal interval is held.
+    /// Add `count` records from `first`, merging with a range it touches. When the buffer is full the oldest range is dropped. Ranges are closed at every seal, so only one seal interval has to fit.
     fn add(&mut self, first: u64, count: u64) {
         let end = first.saturating_add(count);
         if count == 0 {
@@ -193,7 +185,7 @@ impl Ranges {
     }
 
     fn covers(&self, first: u64, end: u64) -> bool {
-        // A run of adjacent or overlapping ranges covers what their union does.
+        // Adjacent or overlapping ranges count as their union.
         let mut at = first;
         loop {
             if at >= end {
@@ -215,9 +207,9 @@ impl Ranges {
 struct Boot {
     first: u64,
     last: Option<u64>,
-    /// The head after the last folded record. `None` until the anchor record, or a seal resynchronises it.
+    /// Head after the last folded record. `None` until the anchor record arrives, or a seal resynchronises the chain.
     head: Option<Hash>,
-    /// The boot anchor and nonce (from its anchor record, else its first seal).
+    /// Boot anchor and nonce, taken from the anchor record, or from the first seal when there is no anchor.
     id: Option<(Hash, u64)>,
     backend: Option<Backend>,
     has_anchor: bool,
@@ -227,29 +219,29 @@ struct Boot {
     last_seal_seq: u64,
     advisory: bool,
     since_seal: u64,
-    /// Gaps no declaration has explained yet, and those since the last seal.
+    /// Gaps no declaration has explained yet. `recent` holds the ones since the last seal.
     gaps: Ranges,
     recent: Ranges,
-    /// What the sealer declared it never folded (the heads check it), and what the sink lost once a seal's count confirmed it.
+    /// Ranges the sealer says it never folded. Head checks skip these. `sink_loss` fills in once a seal's count confirms the sink.
     sealer_loss: Ranges,
     sink_loss: Ranges,
-    /// Sink-loss declarations no seal has confirmed yet, and whether more came than fit.
+    /// Sink-loss declarations no seal has confirmed yet. `pending_over` is set when more arrived than fit.
     pending: [Declared; UNVERIFIED],
     npending: usize,
     pending_over: bool,
-    /// The sealer-loss declaration no seal covers yet (its sequence number).
+    /// Sequence of a sealer-loss declaration that no seal covers yet.
     loss_uncovered: Option<u64>,
-    /// The sink's count of the last seal whose anchor checked out.
+    /// Sink count and digest from the last seal whose anchor checked.
     sink_lost: Option<(u64, Hash)>,
-    /// Where the sink started this boot, from a seal whose anchor checked and whose boot is linked.
+    /// Where the sink started this boot, taken from a seal whose anchor checked and whose boot is linked.
     sink_start: u64,
     link_ok: bool,
-    /// Seals whose head did not match with gaps before them.
+    /// Seals whose head did not match, together with the gaps that sat in front of them.
     unverified: [Unverified; UNVERIFIED],
     nunverified: usize,
 }
 
-/// A seal whose head did not match, with gaps before it. Decided once declarations explain those gaps, or the boot ends.
+/// A seal whose head did not match, plus the gaps before it. Settled once declarations explain those gaps, or when the boot ends.
 #[derive(Clone, Copy)]
 struct Unverified {
     seq: u64,
@@ -257,7 +249,7 @@ struct Unverified {
     n: usize,
 }
 
-/// A sink-loss declaration no seal has confirmed yet.
+/// One sink-loss declaration still waiting for a seal to confirm it.
 #[derive(Clone, Copy)]
 struct Declared {
     seq: u64,
@@ -269,7 +261,7 @@ struct Declared {
 
 const NO_DECLARED: Declared = Declared { seq: 0, first: 0, count: 0, by_class: [0; CLASSES], sink_alive: false };
 
-/// Seals pending a decision, and sink-loss declarations pending a seal.
+/// How many seals may wait for a decision, and how many sink-loss declarations may wait for a seal. The two queues share this bound.
 const UNVERIFIED: usize = 16;
 
 const NEW_BOOT: Boot = Boot {
@@ -300,35 +292,43 @@ const NEW_BOOT: Boot = Boot {
     nunverified: 0,
 };
 
-/// What an ended boot leaves for the next link and the live check: seals the hardware may have taken whose records are not in the export.
+/// What a finished boot leaves for the next link and the live check, including seals the hardware may have taken with no record in the export.
 #[derive(Clone, Copy)]
 struct Ended {
     id: (Hash, u64),
-    /// The value the hardware held after the boot's last seal it took.
+    /// Value the hardware held after the last seal this boot actually took.
     prev: Hash,
     count: u32,
     counter: u64,
     sink_lost: u64,
     sink_start: u64,
     sink_digest: Hash,
-    /// The heads after each record past the boot's last seal: `(through, head)`.
+    /// Head after each record past the boot's last seal, as `(through, head)`.
     tail: [(u64, Hash); DUPS],
     ntail: usize,
+}
+
+/// Seals and receipt coverage, in the order the verifier assigned the records; a `logd` re-read is not reported again.
+pub enum Coverage {
+    Seal { boot: u32, seal: Seal },
+    Event { boot: u32, seq: u64, event: crate::Event },
+    Excluded { boot: u32, first: u64, end: u64 },
+    Verified { boot: u32, first: u64, through: u64 },
 }
 
 pub struct Verifier {
     boot: u32,
     b: Boot,
     hist: [Hist; HISTORY],
-    /// The history's next slot and how many it holds.
+    /// Next free slot in the history. `held` is how many slots are occupied.
     at: usize,
     held: usize,
     seam: bool,
-    /// After a seam, records that repeat this boot's, held in case they turn out to start another.
+    /// After a seam, copies of records this boot already has. Kept in case they turn out to open another boot.
     dups: [Hist; DUPS],
     ndups: usize,
     rereading: bool,
-    /// Last hardware value across boots, its counter, a refused seal's anchor the hardware may still have taken, and whether any boot was hardware-sealed.
+    /// Last anchor the hardware held, across boots. `hw_counter` is its counter, `refused` a seal the TPM may still have taken, and `any_hw` is set once any boot was hardware-sealed.
     hw: Option<Hash>,
     hw_counter: Option<u64>,
     refused: Option<Hash>,
@@ -364,9 +364,9 @@ impl Verifier {
         }
     }
 
-    /// `logd` started reading the ring afresh: the next record may begin a boot, or repeat this one.
+    /// `logd` started the ring over. The next record may open a boot, or repeat this one.
     pub fn seam(&mut self) {
-        // A re-read before it was the boot's own: what it held is dropped.
+        // A re-read was still open. Drop what it held. This seam belongs to the boot itself.
         (self.seam, self.rereading, self.ndups) = (true, false, 0);
     }
 
@@ -385,12 +385,12 @@ impl Verifier {
         (self.at, self.held) = (0, 0);
     }
 
-    /// Records before `first` are gone honestly: the export's first boot (rotation), or a seal says the sink started at or after `first`.
+    /// Records before `first` are accounted for. This is the export's first boot (rotation), or a seal says the sink started at or after `first`.
     fn start_explained(&self) -> bool {
         self.boot == 1 || self.b.sink_start >= self.b.first
     }
 
-    /// Decide the gaps and unverified seals the declarations now explain. At the boot's end (`last`), decide whatever is left.
+    /// Close the gaps and unverified seals that the declarations now explain. At the end of the boot (`last`), close whatever is left.
     fn resolve(&mut self, last: bool, out: &mut dyn FnMut(Finding)) {
         let by = |b: &Boot, g: &Range| {
             if b.sealer_loss.covers(g.first, g.end) {
@@ -423,7 +423,7 @@ impl Verifier {
                 continue;
             }
             let f = if bys.iter().all(|&b| b == Some(By::Sealer)) {
-                // The sealer never folded those records, so its head is the present records', which did not match.
+                // The sealer never folded those records, so its head should match the records here. It does not.
                 Finding::Rewrite { boot: self.boot, seq: u.seq }
             } else {
                 Finding::Unverifiable { boot: self.boot, seq: u.seq, declared: !bys.contains(&Some(By::Nobody)) }
@@ -448,7 +448,7 @@ impl Verifier {
         } else if !b.has_anchor && b.last_seal.is_some() {
             self.emit(Finding::AnchorMissing { boot: self.boot, explained: false }, out);
         }
-        // A declaration no seal covers explains nothing: anyone who can write the volume can add one.
+        // A declaration no seal covers proves nothing. Anyone who can write the volume can add one.
         let uncovered = if b.npending > 0 || b.pending_over { Some(b.pending[0].seq) } else { b.loss_uncovered };
         if let Some(seq) = uncovered {
             self.emit(Finding::UncoveredDeclaration { boot: self.boot, seq, at_end }, out);
@@ -490,19 +490,19 @@ impl Verifier {
             if h.seq < from {
                 break;
             }
-            e.tail[e.ntail] = (h.seq + 1, h.head);
+            e.tail[e.ntail] = (h.seq.checked_add(1)?, h.head);
             e.ntail += 1;
             k += 1;
         }
         Some(e)
     }
 
-    /// The `through` of a seal the hardware took after boot `e`'s last one, whose anchor is `target`.
+    /// `through` of a seal the hardware took after boot `e`'s last one, when that seal's anchor is `target`.
     fn crash_seal(e: &Ended, target: &Hash) -> Option<u64> {
         e.tail[..e.ntail].iter().find_map(|&(through, head)| {
             let n = SealNumbers {
-                count: e.count + 1,
-                counter: e.counter + 1,
+                count: e.count.checked_add(1)?,
+                counter: e.counter.checked_add(1)?,
                 through,
                 sink_lost: e.sink_lost,
                 sink_start: e.sink_start,
@@ -513,7 +513,7 @@ impl Verifier {
         })
     }
 
-    /// Link the boot (`boot_anchor`, counter at boot or `None` if unknown) to the hardware's last value.
+    /// Tie this boot to the last hardware value. `boot_anchor` is the boot's anchor. `counter` is the counter at boot, or `None` when it is unknown.
     fn link(&mut self, boot_anchor: &Hash, counter: Option<u64>, out: &mut dyn FnMut(Finding)) {
         self.b.linked = true;
         let Some(hw) = self.hw else {
@@ -523,14 +523,14 @@ impl Verifier {
         };
         let mut want_counter = self.hw_counter;
         let linked = if hw == *boot_anchor || self.refused == Some(*boot_anchor) {
-            // Counted and not extended: a power cut between the two.
-            if counter.is_some() && counter == self.hw_counter.map(|c| c + 1) {
+            // The counter moved and the anchor did not. Power was cut between the increment and the extend.
+            if counter.is_some() && counter == self.hw_counter.and_then(|c| c.checked_add(1)) {
                 want_counter = counter;
             }
             true
         } else if let Some(through) = self.ended.as_ref().and_then(|e| Self::crash_seal(e, boot_anchor)) {
             self.emit(Finding::CrashSeal { boot: self.boot - 1, through }, out);
-            want_counter = self.hw_counter.map(|c| c + 1);
+            want_counter = self.hw_counter.and_then(|c| c.checked_add(1));
             true
         } else {
             false
@@ -564,7 +564,7 @@ impl Verifier {
             .or_else(|| (self.b.first == 0).then(|| self.b.id.map(|(a, n)| genesis(&a, n))).flatten())
     }
 
-    /// Refold the held records from `start` (the head before the oldest), skipping what the sealer declared it never folded.
+    /// Refold the held records from `start`, the head before the oldest. Skip records the sealer said it never folded.
     fn refold(&mut self, start: Hash, from_seq: u64) {
         let mut head = start;
         for k in (0..self.held).rev() {
@@ -582,7 +582,7 @@ impl Verifier {
         self.b.head = Some(head);
     }
 
-    /// Head := the seal's, refolding the held records it does not cover.
+    /// Take the head from the seal, then refold held records the seal does not cover.
     fn resync(&mut self, s: &Seal) {
         let mut head = s.head;
         for k in (0..self.held).rev() {
@@ -598,9 +598,10 @@ impl Verifier {
         self.b.head = Some(head);
     }
 
-    fn check_seal(&mut self, seq: u64, s: &Seal, out: &mut dyn FnMut(Finding)) {
+    fn check_seal(&mut self, seq: u64, s: &Seal, out: &mut dyn FnMut(Finding), observe: &mut dyn FnMut(Coverage)) {
         self.sum.seals += 1;
         let boot = self.boot;
+        let evidence = self.sum.evidence;
         let hardware = s.hardware();
         if hardware {
             self.sum.seals_hardware += 1;
@@ -614,7 +615,7 @@ impl Verifier {
             && self.b.id.is_none_or(|id| id == (s.boot_anchor, s.nonce))
             && (s.backend != Backend::Forward || s.boot_anchor == [0; 32]);
         let step_ok = match &self.b.last_seal {
-            Some(l) => s.count == l.count + 1,
+            Some(l) => l.count.checked_add(1) == Some(s.count),
             None => self.b.first != 0 || s.count == 1,
         };
         if !shape_ok || !step_ok {
@@ -629,7 +630,7 @@ impl Verifier {
             }
         }
         if !self.b.linked && s.backend == Backend::TpmNv {
-            // Counter at boot: one increment per seal before this one.
+            // Counter at boot. Each seal of this boot before this one took one increment.
             let counter = (s.counter != 0).then(|| s.counter.saturating_sub(s.count as u64));
             self.link(&s.boot_anchor, counter, out);
         }
@@ -653,7 +654,7 @@ impl Verifier {
                 let mut u = Unverified { seq, gaps: [Range { first: 0, end: 0 }; 8], n: 0 };
                 for r in &self.b.recent.r[..self.b.recent.n] {
                     if u.n == 8 {
-                        // More gaps than kept: the last one stands for the rest.
+                        // More gaps than we keep. The last slot stretches to cover the rest.
                         u.gaps[7].end = r.end;
                     } else {
                         u.gaps[u.n] = *r;
@@ -673,10 +674,10 @@ impl Verifier {
         }
         self.confirm_declarations(seq, s, anchor_ok, out);
         if s.counter != 0 && s.backend == Backend::TpmNv {
-            // The boot's first seal in the export follows the counter at boot by its own number: each seal before it took one.
+            // First seal of this boot in the export. Its own count is how many increments separate it from the counter at boot.
             let step = if self.b.last_seal.is_none() { s.count as u64 } else { 1 };
             if let Some(c) = self.hw_counter {
-                if s.counter != c + step && !cfg!(feature = "canary-no-anchor-check") {
+                if c.checked_add(step) != Some(s.counter) && !cfg!(feature = "canary-no-anchor-check") {
                     self.emit(Finding::CounterGap { boot, seq }, out);
                 }
             }
@@ -694,6 +695,10 @@ impl Verifier {
         }
         self.sum.backend = Some(s.backend);
         self.sum.undeletable = hardware && s.flags & crate::FLAG_UNDELETABLE != 0;
+        if verified && self.sum.evidence == evidence {
+            let first = self.b.last_seal.map_or(self.b.first, |prev| prev.through);
+            observe(Coverage::Verified { boot, first, through: s.through });
+        }
         self.b.last_seal = Some(*s);
         self.b.last_seal_seq = seq;
         self.b.recent = NO_RANGES;
@@ -701,7 +706,7 @@ impl Verifier {
         self.resolve(false, out);
     }
 
-    /// Declarations this seal covers must sum to what it says the kernel declared since the last such seal. Only a checked anchor is believed; a mismatch is evidence.
+    /// Declarations this seal covers must add up to what it says the kernel declared since the previous seal that confirmed any. An anchor that did not check is ignored. A mismatch is evidence.
     fn confirm_declarations(&mut self, seq: u64, s: &Seal, anchor_ok: bool, out: &mut dyn FnMut(Finding)) {
         let boot = self.boot;
         if self.b.loss_uncovered.is_some_and(|l| l < s.through) {
@@ -725,7 +730,11 @@ impl Verifier {
         let mut nkept = 0;
         for d in &covered[..self.b.npending] {
             if d.seq < s.through {
-                sum += d.count;
+                let Some(next) = sum.checked_add(d.count) else {
+                    self.emit(Finding::Malformed { boot, seq }, out);
+                    return;
+                };
+                sum = next;
                 digest = declaration(&digest, d.first, d.count, &d.by_class, d.sink_alive);
                 i += 1;
             } else {
@@ -733,7 +742,7 @@ impl Verifier {
                 nkept += 1;
             }
         }
-        // Count and digest of every declaration since the last seal that confirmed one: an edited range or class is not the kernel's.
+        // Count and digest of every declaration since the last seal that confirmed one. An edited range or class will not match what the kernel wrote.
         let confirmed = !self.b.pending_over
             && base.is_some_and(|b| s.sink_lost.checked_sub(b.0) == Some(sum) && s.sink_digest == digest);
         if confirmed || cfg!(feature = "canary-no-declaration-check") {
@@ -745,7 +754,7 @@ impl Verifier {
         } else if base.is_some_and(|b| i > 0 || self.b.pending_over || s.sink_lost != b.0 || s.sink_digest != b.1) {
             self.emit(Finding::DeclarationMismatch { boot, seq }, out);
         }
-        // With no base (rotation cut the export mid-boot) the declarations stay unconfirmed: they explain nothing, and this seal is the next base.
+        // No base yet, because rotation cut the export mid-boot. These declarations stay unconfirmed and explain nothing. This seal becomes the next base.
         (self.b.pending, self.b.npending, self.b.pending_over) = (kept, nkept, false);
         self.b.sink_lost = Some((s.sink_lost, s.sink_digest));
     }
@@ -799,12 +808,17 @@ impl Verifier {
             .is_some_and(|h| &h.canon[..h.len as usize] == c)
     }
 
-    /// The next record of the export.
+    /// Check the next record of the export.
     pub fn record(&mut self, env: &Envelope, payload: &[u8], out: &mut dyn FnMut(Finding)) {
+        self.record_with_coverage(env, payload, out, &mut |_| {});
+    }
+
+    /// Check one record and report receipt coverage, once a seam replay has been placed in a boot.
+    pub fn record_with_coverage(&mut self, env: &Envelope, payload: &[u8], out: &mut dyn FnMut(Finding), observe: &mut dyn FnMut(Coverage)) {
         let mut c = [0u8; CANON_MAX];
         let n = canon(env, payload, &mut c);
         let seq = env.seq;
-        // After a seam, records this boot already gave are a re-read: held until one differs (they begin another boot) or one follows this boot's last (it goes on).
+        // After a seam, a record this boot already has is a re-read. Hold it until one differs (those copies opened another boot) or one follows this boot's last record (the boot goes on).
         if self.seam || self.rereading {
             if let Some(last) = self.b.last {
                 if seq <= last && self.same_as_held(seq, &c[..n]) {
@@ -819,12 +833,12 @@ impl Verifier {
                 if self.rereading && seq > last {
                     (self.rereading, self.ndups) = (false, 0);
                 } else if self.rereading {
-                    // A differing record: the held ones began another boot.
+                    // This record differs from the re-read. The ones held so far opened another boot.
                     let held = self.ndups;
                     (self.rereading, self.ndups, self.seam) = (false, 0, true);
                     let dups = self.dups;
                     for d in &dups[..held] {
-                        self.replay(d, out);
+                        self.replay(d, out, observe);
                     }
                     if held > 0 {
                         self.seam = false;
@@ -832,12 +846,12 @@ impl Verifier {
                 }
             }
         }
-        self.take(env, payload, &c[..n], out);
+        self.take(env, payload, &c[..n], out, observe);
     }
 
-    fn replay(&mut self, d: &Hist, out: &mut dyn FnMut(Finding)) {
+    fn replay(&mut self, d: &Hist, out: &mut dyn FnMut(Finding), observe: &mut dyn FnMut(Coverage)) {
         let c = &d.canon[..d.len as usize];
-        // canon: version, seq, ts, clock, kind, cpu, flags, len, payload.
+        // Canonical layout, in order: version, seq, ts, clock, kind, cpu, flags, len, then the payload.
         let le = |a: usize, w: usize| c[a..a + w].iter().rev().fold(0u64, |v, &b| v << 8 | b as u64);
         let env = Envelope {
             seq: le(1, 8),
@@ -849,15 +863,33 @@ impl Verifier {
             cpu: c[20],
             flags: c[21],
         };
-        self.take(&env, &c[24..], c, out);
+        self.take(&env, &c[24..], c, out, observe);
     }
 
-    fn take(&mut self, env: &Envelope, payload: &[u8], c: &[u8], out: &mut dyn FnMut(Finding)) {
+    fn take(&mut self, env: &Envelope, payload: &[u8], c: &[u8], out: &mut dyn FnMut(Finding), observe: &mut dyn FnMut(Coverage)) {
         let seq = env.seq;
         let new_boot = match self.b.last {
             None => true,
             Some(last) => seq <= last && (self.seam || seq == 0),
         };
+        let p = &payload[..(env.len as usize).min(payload.len())];
+        let invalid = match env.kind {
+            kind::LOSS | kind::SINK_LOSS => Loss::decode(p).is_some_and(|l| {
+                l.count == 0 || l.first.checked_add(l.count).is_none()
+                    || (!new_boot && env.kind == kind::SINK_LOSS
+                        && self.b.pending[..self.b.npending].iter().try_fold(l.count, |sum, d| sum.checked_add(d.count)).is_none())
+            }),
+            kind::SEAL if !new_boot => Seal::decode(p).is_some_and(|s| {
+                let step = if self.b.last_seal.is_some() { 1 } else { u64::from(s.count) };
+                self.b.last_seal.is_some_and(|prev| prev.count.checked_add(1).is_none())
+                    || (s.counter != 0 && s.backend == Backend::TpmNv && self.hw_counter.is_some_and(|c| c.checked_add(step).is_none()))
+            }),
+            _ => false,
+        };
+        if seq.checked_add(1).is_none() || invalid {
+            self.emit(Finding::Malformed { boot: self.boot.max(1), seq }, out);
+            return;
+        }
         if new_boot {
             self.end_boot(false, out);
             self.start_boot(seq);
@@ -866,16 +898,14 @@ impl Verifier {
                 if !cfg!(feature = "canary-no-order-check") {
                     self.emit(Finding::Reorder { boot: self.boot, seq, after: last }, out);
                 }
-            } else if seq > last + 1 && !cfg!(feature = "canary-no-gap-check") {
-                self.b.gaps.add(last + 1, seq - last - 1);
-                self.b.recent.add(last + 1, seq - last - 1);
+            } else if let Some(first) = last.checked_add(1).filter(|&n| n < seq && !cfg!(feature = "canary-no-gap-check")) {
+                self.b.gaps.add(first, seq - first);
+                self.b.recent.add(first, seq - first);
             }
         }
         self.seam = false;
         self.sum.records += 1;
-        let len = (env.len as usize).min(payload.len());
-        let p = &payload[..len];
-        // Folded before a seal reads the head (a seal does not cover itself), and only after an anchor gave the boot's start.
+        // A seal is checked before this record is folded, because a seal does not cover itself. Folding starts only after an anchor has given the boot its head.
         let malformed = match env.kind {
             k if crate::refused(k, p) => {
                 self.emit(Finding::Unknown { boot: self.boot, seq, kind: k, refused: true }, out);
@@ -887,12 +917,20 @@ impl Verifier {
             }
             kind::EVENT => {
                 self.sum.events += 1;
-                crate::Event::decode(p).is_none()
+                if let Some(event) = crate::Event::decode(p) {
+                    if !self.b.sealer_loss.contains(seq) {
+                        observe(Coverage::Event { boot: self.boot, seq, event });
+                    }
+                    false
+                } else {
+                    true
+                }
             }
             kind::IMAGE => crate::Image::decode(p).is_none(),
             kind::SEAL => match Seal::decode(p) {
                 Some(s) => {
-                    self.check_seal(seq, &s, out);
+                    self.check_seal(seq, &s, out, observe);
+                    observe(Coverage::Seal { boot: self.boot, seal: s });
                     false
                 }
                 None => true,
@@ -918,7 +956,8 @@ impl Verifier {
                     } else {
                         self.b.loss_uncovered = self.b.loss_uncovered.or(Some(seq));
                         self.b.sealer_loss.add(l.first, l.count);
-                        // Records of this range that logd did write were folded here and never by the sealer: fold again without them.
+                        observe(Coverage::Excluded { boot: self.boot, first: l.first, end: l.first + l.count });
+                        // `logd` did write some of these, and they were folded here. The sealer never folded them, so fold again with them left out.
                         if let Some(start) = self.head_before(l.first) {
                             self.refold(start, l.first);
                         }
@@ -958,7 +997,7 @@ impl Verifier {
         self.b.last = Some(self.b.last.map_or(seq, |l| l.max(seq)));
     }
 
-    /// End of the export. Returns the totals.
+    /// Close the export. Returns the totals.
     pub fn finish(&mut self, out: &mut dyn FnMut(Finding)) -> Summary {
         self.end_boot(true, out);
         self.sum.last_anchor = self.hw;
@@ -966,15 +1005,15 @@ impl Verifier {
         self.sum
     }
 
-    /// After [`finish`](Self::finish): how the hardware's live anchor, and its counter if read, relate to the export.
+    /// After [`finish`](Self::finish), compare a live anchor, and its counter when one was read, with the export.
     pub fn live(&self, anchor: &Hash, counter: Option<u64>) -> Live {
         let counter_is = |want: Option<u64>| counter.is_none() || counter == want;
         if self.hw == Some(*anchor) {
             if counter_is(self.hw_counter) {
                 return Live::Whole;
             }
-            // Counted, not extended: a power cut between the two.
-            if counter_is(self.hw_counter.map(|c| c + 1)) {
+            // The counter is one ahead of the anchor. Power was cut after the increment and before the extend.
+            if counter_is(self.hw_counter.and_then(|c| c.checked_add(1))) {
                 return Live::CrashSeal { through: 0 };
             }
             return Live::Differs;
@@ -983,7 +1022,7 @@ impl Verifier {
             return Live::Refused;
         }
         if let Some(through) = self.ended.as_ref().and_then(|e| Self::crash_seal(e, anchor)) {
-            if counter_is(self.hw_counter.map(|c| c + 1)) {
+            if counter_is(self.hw_counter.and_then(|c| c.checked_add(1))) {
                 return Live::CrashSeal { through };
             }
         }

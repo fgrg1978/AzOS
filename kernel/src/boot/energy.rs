@@ -1,25 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Resolve the energy model at boot (kernel feature `energy`) and
-//! hand it to the scheduler.
-//!
-//! Sources, in order: the installed topology's `[energy.domain.*]` sections,
-//! then the DTB's `operating-points-v2` / `idle-states`, then (x86_64) the
-//! core types the CPUs report through CPUID, then (Raspberry Pi) the ARM
-//! clock range the firmware reports, with placeholder power, then none
-//! (`azos_energy::resolve`). A model that fails validation is refused with
-//! a `[ENERGY] ... REFUSED` line and the machine runs with none; nothing in
-//! stages E0–E2 acts on a model, so a refusal costs nothing and a halt would.
+//! Resolve the energy model at boot and install it on the scheduler.
+//! Order: topology `[energy.domain.*]`, then DTB `operating-points-v2` / `idle-states`, then x86_64 CPUID core types,
+//! then the Pi firmware clock range (placeholder power), then none (`azos_energy::resolve`).
+//! A model that fails validation is refused and the machine runs with none. Nothing in E0–E2 acts on a model, so a refusal costs nothing and a halt would.
 //! The mode is the topology's alone (invariant I5).
-//!
-//! With `system-suspend` (Kconfig `SYSTEM_SUSPEND`) it also installs the
-//! platform the `power` endpoint's `suspend` runs on ([`KernelSuspend`]): the
-//! firmware, the scheduler and the capability store behind the sequence of
-//! `azos_drv_power::pm::suspend`.
 
 use crate::*;
 
-/// The topology's energy spec: the mode and the model it declares, if any.
 fn topology_spec() -> azos_energy::EnergySpec {
     azos_topology::get()
         .map(|t| *t.energy())
@@ -27,12 +15,8 @@ fn topology_spec() -> azos_energy::EnergySpec {
         .unwrap_or(azos_energy::EnergySpec::DEFAULT)
 }
 
-/// Resolve, validate, report and install. After `install_topology`, before
-/// the scheduler starts.
-///
-/// x86_64: a machine whose CPUs report core types (hybrid parts) and whose
-/// topology declares no model is resolved later, once its APs are up
-/// ([`install_energy_after_smp`]): CPUID answers for the CPU that runs it.
+/// After `install_topology`, before the scheduler starts.
+/// On x86_64 a hybrid part with no topology model waits for its APs ([`install_energy_after_smp`]): CPUID answers for the CPU that runs it.
 pub(crate) fn install_energy(num_cpus: usize, dtb_ptr: usize) {
     let spec = topology_spec();
     let dt = if dtb_ptr != 0 {
@@ -52,7 +36,7 @@ pub(crate) fn install_energy(num_cpus: usize, dtb_ptr: usize) {
     // arch-only: x86 hybrid cores (CPUID core types and the TSC rate).
     #[cfg(target_arch = "x86_64")]
     if from_dtb.is_none() && !spec.model.is_present() && num_cpus > 1 {
-        // The boot CPU records its own core type now; the others do as they
+        // The boot CPU records its own core type here. The others do as they
         // come up. A part that reports none has nothing to wait for.
         if crate::entry::x86_64::ext::hybrid::boot_cpu_reports_a_core_type() {
             kprintln!("[ENERGY] cpuid: the boot CPU reports a core type; the model waits for the other CPUs");
@@ -72,12 +56,8 @@ pub(crate) fn install_energy(num_cpus: usize, dtb_ptr: usize) {
     install_suspend();
 }
 
-/// The model the board's firmware makes from its clock range: the Raspberry Pi's
-/// (`rpi_mbox::energy_model`: it enables the mailbox and probes the ARM clock,
-/// so it runs before the thermal runtime is built, which reads that probe).
-/// Asked on every Pi even when the topology or the DTB has a model: the
-/// thermal runtime needs the probe either way, and `resolve` takes the model
-/// only when nothing before it in the order declared one.
+/// Pi firmware clock range (`rpi_mbox::energy_model`). It enables the mailbox and probes the ARM clock, so it runs before the thermal runtime, which reads that probe.
+/// Called on every Pi even when the topology or the DTB already has a model. The probe is needed either way, and `resolve` takes this model only when nothing earlier declared one.
 // arch-only: the Raspberry Pi boards are aarch64; no other ISA has this firmware.
 #[cfg(all(target_arch = "aarch64", feature = "rpi-firmware", not(feature = "thermal-smoke")))]
 fn firmware_model(
@@ -94,20 +74,12 @@ fn firmware_model(_dtb_ptr: usize, _num_cpus: usize) -> Option<Result<azos_energ
     None
 }
 
-/// x86_64: the model a machine's CPUs make from their core types, once every
-/// CPU that started has recorded its own (`azos_arch::ext::hybrid`). Boot CPU,
-/// from `wake_secondaries`, with the secondaries **held** in their entry
-/// (`entry/x86_64/smp.rs`, `ENERGY_RELEASE`): none of them has enabled
-/// interrupts or entered the scheduler, so this is `azos_sched::energy::install`
-/// at boot, before any other CPU runs it, as for every other source. Does
-/// nothing unless [`install_energy`] found the boot CPU reporting a core type
-/// and left the model for this.
-///
-/// `online` is the prefix of CPUs that started (what the scheduler places on);
-/// the model covers those. A CPU of it that recorded nothing refuses the model
-/// (a guessed class could send a task to the wrong kind of core), and the line
-/// names the CPUs; one that did not start is not in the model, and the line says
-/// how many the model leaves out.
+/// x86_64 core-type model, once every CPU that started has recorded its own (`azos_arch::ext::hybrid`).
+/// Runs on the boot CPU from `wake_secondaries`, with the secondaries held in their entry (`entry/x86_64/smp.rs`, `ENERGY_RELEASE`): none has enabled interrupts or entered the scheduler, so `azos_sched::energy::install` runs before any other CPU, as for every other source.
+/// No-op unless [`install_energy`] saw a core type on the boot CPU and left
+/// the model for this.
+/// `online` is the prefix of CPUs that started (what the scheduler places on). The model covers those.
+/// One of them with no recorded class refuses the model: a guessed class could send a task to the wrong kind of core. A CPU that did not start is left out.
 // arch-only: x86 hybrid cores (CPUID core types and the TSC rate).
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn install_energy_after_smp(num_cpus: usize, online: usize) {
@@ -138,7 +110,6 @@ pub(crate) fn install_energy_after_smp(num_cpus: usize, online: usize) {
 #[cfg(target_arch = "x86_64")]
 static CPUID_PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Report a resolved model and install it with the seams its mode selects.
 fn install_model(
     model: azos_energy::EnergyModel,
     r: azos_energy::model::Resolution,
@@ -159,8 +130,7 @@ fn install_model(
         azos_records::kwarn!("[ENERGY] firmware model REFUSED: {:?} — running with no model", f);
     }
     if let (azos_energy::ModelSource::Dtb, Some(d)) = (model.source, dt) {
-        // The model raised these residencies to the exit latency; the DTB is
-        // wrong, and the log line is the record of it.
+        // The model raised these residencies to the exit latency. The DTB is wrong.
         for r in azos_energy::dt::residencies_raised(d) {
             azos_records::kwarn!(
                 "[ENERGY] dtb idle state '{}' (phandle {:#x}): min-residency-us {} is below its exit latency {} us, raised to it",
@@ -198,8 +168,6 @@ fn install_model(
             i, d.cpus, d.opps().len(), top.freq_khz, top.capacity, top.power_mw, d.idle_states().len(),
         );
         if model.source == azos_energy::ModelSource::Firmware {
-            // The table is the firmware's range on a grid, with power nobody
-            // measured: the line says so and lists every step.
             kprintln!(
                 "[ENERGY] domain {}: OPPs from the firmware's clock range, power is a PLACEHOLDER (unmeasured; a signed topology replaces it)",
                 i,
@@ -211,54 +179,39 @@ fn install_model(
     }
 }
 
-/// System suspend on the kernel's own machinery. Its steps are the sequence's
-/// (`azos_drv_power::pm::suspend::run`); what each is made of here:
-///
-/// * `support`: the firmware's own answer (PSCI `FEATURES`, the SBI probe, the
-///   FADT), then the kernel's resume entry, then the freezer. A machine that
-///   lacks any of the three says which, and `suspend` is refused with a record.
-/// * `online_cpus`: the percpu online mask. Both firmware calls need every
-///   other CPU off. The sequence takes none off itself: with `CPU_HOTPLUG` the
-///   caller takes them off first (`power cpu N offline`, `Rule::CpuHotplug`);
-///   a machine with a second CPU still online refuses.
-/// * `wake_sources`: the interrupt capabilities in the caller's table.
-/// * `quiesce`: every device a kernel driver is bound to goes down through its
-///   driver record, newest bind first, all or nothing (`boot::hwbus::quiesce`);
-///   a bound driver without power ops refuses the suspend. The ring-3 half
-///   (`DevicePower::suspend` of each driver) is the power service's, before it
-///   asks.
-/// * `save` / `restore`: interrupts off on this CPU, and back.
-/// * `enter`: the firmware call, which comes back only with an error until a
-///   resume entry exists to hand the CPU back.
-/// * `clocks`: the monotonic clock, and no persistent one (no RTC driver), so
-///   a sleep the counter did not count is not known and is not invented.
+/// `support` needs the firmware answer (PSCI `FEATURES`, the SBI probe, the
+/// FADT), a resume entry and the freezer. Missing any one refuses `suspend`.
+/// Both firmware calls need every other CPU off. The sequence takes none off
+/// itself: with `CPU_HOTPLUG` the caller does that first (`power cpu N
+/// offline`, `Rule::CpuHotplug`). A second CPU still online refuses.
+/// `quiesce` takes every kernel-bound device down, newest bind first, all or
+/// nothing. A bound driver without power ops refuses. Ring-3
+/// `DevicePower::suspend` is the power service's, before it asks.
+/// `clocks` is the monotonic clock only (no RTC), so a sleep the counter did
+/// not count is not known and is not invented.
 #[cfg(feature = "system-suspend")]
 struct KernelSuspend;
 
 #[cfg(feature = "system-suspend")]
 static KERNEL_SUSPEND: KernelSuspend = KernelSuspend;
 
-/// The interrupt state `save` found, for `restore` (one CPU is online while a
-/// suspend runs, and one suspend at a time: the gate).
+/// Interrupt state `save` found, for `restore`. One CPU is online, and one suspend runs at a time.
 #[cfg(feature = "system-suspend")]
 static SAVED_IRQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 #[cfg(feature = "system-suspend")]
 impl KernelSuspend {
-    /// Whether the scheduler can hold user tasks off the CPU: the freezer
-    /// stops them at their return to user mode (Kconfig `SUSPEND_FREEZER`).
+    /// The freezer stops user tasks at their return to user mode (Kconfig `SUSPEND_FREEZER`).
     const HAS_FREEZER: bool = azos_limits::SUSPEND_FREEZER;
-    /// The sleep is the deepest idle state, not the firmware call (Kconfig
-    /// `SUSPEND_TO_IDLE`): no resume entry is needed.
+    /// The sleep is the deepest idle state, not the firmware call, so no resume entry is needed (Kconfig `SUSPEND_TO_IDLE`).
     const TO_IDLE: bool = azos_limits::SUSPEND_TO_IDLE;
 }
 
-/// The domain the running suspend's records are about, for the widen
-/// records written while the machine is partly up.
+/// Domain of the running suspend, so widen records written while the machine is partly up name it.
 #[cfg(feature = "system-suspend")]
 static SUBJECT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// Where the suspend's caller sleeps while the machine is down or partly up.
+/// The suspend's caller sleeps here while the machine is down or partly up.
 #[cfg(feature = "system-suspend")]
 static SLEEPER: azos_sync::WaitQueue = azos_sync::WaitQueue::new();
 
@@ -267,8 +220,7 @@ fn wake_sleeper() {
     SLEEPER.wake_all();
 }
 
-/// Write the widen records the freezer queued; the first partial wake, if one
-/// is queued, is returned for the sequence to record.
+/// Write the widen records the freezer queued. The first partial wake, if one is queued, is returned for the sequence to record.
 #[cfg(feature = "system-suspend")]
 fn take_partial() -> Option<u32> {
     use azos_sched::scheduler::freezer::{take_event, Event};
@@ -292,8 +244,7 @@ fn take_partial() -> Option<u32> {
 #[cfg(feature = "system-suspend")]
 impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
     fn enabled(&self) -> bool {
-        // The build has the feature: Kconfig kept it off robot, industrial and
-        // automotive images.
+        // The feature is the gate. Kconfig keeps it off robot, industrial and automotive images.
         true
     }
 
@@ -324,18 +275,16 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
 
     fn wake_sources(&self, caller: u32) -> u32 {
         let mut n = 0;
-        // The predicate counts and never matches: the scan visits every
-        // interrupt capability of the table.
+        // The predicate counts and never matches, so the scan visits every interrupt capability.
         let _ = azos_caps::cap_store::with_table(caller, |t| {
             t.lookup_where(azos_abi::cap::ty::IRQ, |_, _, _| {
                 n += 1;
                 false
             })
         });
-        // The topology's sources thaw their sets; only an interrupt on a
-        // line the caller holds ends the sleep, so only those count. The
-        // topology is installed by now; its sources are read afresh for each
-        // suspend.
+        // Topology sources thaw their sets. Only an interrupt on a line the
+        // caller holds ends the sleep, so only those count. Sources are read
+        // afresh for each suspend.
         install_wake_sources();
         azos_sched::scheduler::freezer::set_full_waker(caller);
         n
@@ -361,9 +310,7 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
         azos_sched::scheduler::freezer::thaw_all();
     }
 
-    /// Suspend to idle keeps the platform's power on: the volumes are made
-    /// durable and every kernel device stays up, so a woken row's I/O is
-    /// served. The firmware sleep takes them down.
+    /// Suspend to idle leaves power on (volumes synced, devices up) so a woken row's I/O is served. The firmware sleep takes them down.
     fn quiesce(&self) -> Result<(), u32> {
         if Self::TO_IDLE {
             super::hwbus::sync_volumes();
@@ -379,8 +326,7 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
         super::hwbus::unquiesce()
     }
 
-    /// Suspend to idle leaves every interrupt line armed: the wake sources
-    /// are what ends the idle state.
+    /// Suspend to idle leaves every interrupt line armed. The wake sources are what ends the idle state.
     fn save(&self) -> Result<(), ()> {
         use azos_arch::Interrupts;
         if Self::TO_IDLE {
@@ -398,8 +344,7 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
         azos_arch::ARCH.restore(azos_arch_api::InterruptState(SAVED_IRQ.load(core::sync::atomic::Ordering::Relaxed)));
     }
 
-    /// Suspend to idle: the caller sleeps, every user row is frozen, and the
-    /// CPU idles until the freezer reports a wake.
+    /// Suspend to idle: the caller sleeps, every user row is frozen, and the CPU idles until the freezer reports a wake.
     fn enter(&self) -> Result<azos_drv_power::pm::suspend::Wake, i32> {
         use azos_drv_power::pm::suspend::Wake;
         use azos_sched::scheduler::freezer;
@@ -418,7 +363,7 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
     }
 
     /// The woken set runs until every task of it is blocked for
-    /// `WAKE_REDARK_IDLE_MS` with no system power assertion live; then its
+    /// `WAKE_REDARK_IDLE_MS` with no system power assertion live, then its
     /// rows are frozen again. A full wake ends it at once.
     fn stay_dark(&self) -> azos_drv_power::pm::suspend::Dark {
         use azos_drv_power::pm::suspend::Dark;
@@ -476,9 +421,9 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("energy: no firmware suspend call for this ISA: a new ISA names its `enter_firmware` here");
 
-/// The firmware call. A suspend that works resumes at the resume entry and
-/// never returns from the call, so a return is an error code. There is no entry
-/// yet (`support` refused before this), hence no `Ok`.
+/// A suspend that works resumes at the resume entry and never returns, so a
+/// return is an error code. There is no entry yet (`support` refused before
+/// this), hence no `Ok`.
 #[cfg(all(feature = "system-suspend", target_arch = "aarch64"))]
 fn enter_firmware() -> Result<(), i32> {
     use azos_arch::firmware::{system_suspend, PSCI_NOT_SUPPORTED, RESUME_ENTRY};
@@ -491,16 +436,14 @@ fn enter_firmware() -> Result<(), i32> {
     Err(RESUME_ENTRY.map_or(ERR_NOT_SUPPORTED as i32, |e| system_suspend(e, 0) as i32))
 }
 
-/// x86_64: S3 is a PM1a control write whose `SLP_TYP` the kernel cannot read
-/// (no AML), so it is never attempted.
+/// x86_64 S3 is a PM1a control write whose `SLP_TYP` the kernel cannot read (no AML), so it is never attempted.
 #[cfg(all(feature = "system-suspend", target_arch = "x86_64"))]
 fn enter_firmware() -> Result<(), i32> {
     Err(-1)
 }
 
-/// Rows the freeze would hold that hold a live effect: a task of one whose
-/// Domain has effects held in the effect gate's speculation (Kconfig
-/// `EFFECT_SPEC`). A build without the gate holds none.
+/// Rows the freeze would hold whose Domain has effects in the gate's
+/// speculation (Kconfig `EFFECT_SPEC`). A build without the gate holds none.
 #[cfg(feature = "system-suspend")]
 fn live_effect_rows() -> u32 {
     #[cfg(feature = "effect-spec")]
@@ -521,9 +464,7 @@ fn live_effect_rows() -> u32 {
     }
 }
 
-/// The topology's wake sources, for the freezer: each with its signed set
-/// (the root's closure and the holder, rows numbered from 1) and, for a
-/// timer, its period in ticks.
+/// Topology wake sources for the freezer: each with its signed set (the root's closure and the holder, rows numbered from 1) and, for a timer, its period in ticks.
 #[cfg(feature = "system-suspend")]
 fn install_wake_sources() {
     use azos_sched::freeze_rule::{Source, SourceKind, EMPTY, ROW_WORDS};
@@ -561,7 +502,6 @@ fn install_wake_sources() {
     }
 }
 
-/// Install the platform and report whether this machine can use it.
 #[cfg(feature = "system-suspend")]
 fn install_suspend() {
     use azos_drv_power::pm::suspend::Platform;
@@ -573,9 +513,8 @@ fn install_suspend() {
     }
 }
 
-/// Hand the topology's `[degrade.NAME]` rows to the energy policy: the power
-/// service reads them back from the kernel and the kernel checks what it
-/// reports against them.
+/// Topology `[degrade.NAME]` rows for the energy policy. The power service
+/// reads them back, and the kernel checks what it reports against them.
 fn install_battery() {
     use azos_energy::policy::{DegradeRow, POLICY_DEGRADE_ROWS_MAX};
     let mut rows = [DegradeRow { level: 0, battery_pct: 0, clear_pct: 0 }; POLICY_DEGRADE_ROWS_MAX];
@@ -589,20 +528,17 @@ fn install_battery() {
     azos_sched::energy::install_battery(&rows[..n]);
 }
 
-/// Give the arch idle seam (`Cpu::cpu_idle(depth)`) what enters each depth of a
-/// DTB-built model: the `arm,psci-suspend-param` / `riscv,sbi-suspend-param` of
-/// the state that depth is. The model took the idle states of each domain's
-/// first CPU node (`azos_energy::dt`), so every CPU of the domain gets that
-/// node's list: the depth the governor picks means the same state on all of
-/// them. The domain's mask names logical CPUs, so the node is found by its
-/// `reg` (`domain_first_cpu`), not by the mask's lowest bit. A
-/// state the arch cannot enter (no parameter, `local-timer-stop`, context
-/// lost) is entered as the deepest one below it, or `wfi`; the line says which
-/// depths are entered as themselves. The depths that lose the CPU's context (a
-/// power-down `CPU_SUSPEND`, a non-retentive `hart_suspend`) are marked in the
-/// model, so the idle task keeps a CPU with real-time state out of them
-/// (`azos_energy::idle::allowed`). x86_64 enters its idle states by `mwait`
-/// hint, not from the DTB ([`report_idle_ladder`] checks the model against them).
+/// What `Cpu::cpu_idle(depth)` enters for each depth of a DTB model: the
+/// `arm,psci-suspend-param` / `riscv,sbi-suspend-param` of that state.
+/// The model took the idle states of each domain's first CPU node, so every
+/// CPU of the domain gets that list and a depth means the same state on all
+/// of them. The mask names logical CPUs, so the node is found by its `reg`
+/// (`domain_first_cpu`), not by the mask's lowest bit.
+/// A state the arch cannot enter (no parameter, `local-timer-stop`, context
+/// lost) is entered as the deepest one below it, or `wfi`. Depths that lose
+/// context (a power-down `CPU_SUSPEND`, a non-retentive `hart_suspend`) are
+/// marked so a CPU with real-time state stays out of them
+/// (`azos_energy::idle::allowed`).
 #[cfg(not(target_arch = "x86_64"))]
 fn install_idle_states(model: &mut azos_energy::EnergyModel, dt: &azos_dtb::DtEnergy, num_cpus: usize) {
     use azos_arch::firmware::SuspendState;
@@ -630,25 +566,22 @@ fn install_idle_states(model: &mut azos_energy::EnergyModel, dt: &azos_dtb::DtEn
     }
 }
 
-/// x86_64: give the model its idle list from the `mwait` ladder, and cap the
-/// depth `Cpu::cpu_idle(depth)` enters at the first one the model understates.
-/// Depth `d` is the model's idle state `d` (state 0 is `hlt`) and the ladder's
-/// `d`-th state.
-///
-/// x86 has no DTB `idle-states`, so the ladder is the only source of real exit
-/// latencies and residencies: a domain the topology declares without an `idle`
-/// table gets `[hlt, ladder..]` ([`azos_arch::cpu::idle::Ladder::model_state`]).
-/// A domain whose topology does list idle states keeps them, and they are
-/// checked: the idle governor bounds its choice by the model's exit latency
-/// against a real-time deadline (I3), and a model that claims less than the
-/// state needs would have it sleep past the deadline, so the arch does not
-/// enter that depth.
-///
-/// The ladder cannot make a model by itself: OPPs and their power are not
-/// readable on x86 (no cpufreq driver), so with no topology `[energy.domain.*]`
-/// there is no model (but a hybrid part's core types, [`install_energy_after_smp`]), the
-/// idle governor is not selected and the CPUs stay on `hlt`; the log says so. The idle governor also needs the topology's mode to
-/// be `balanced` or `endurance` (invariant I5).
+/// x86_64 idle list from the `mwait` ladder. Cap `Cpu::cpu_idle(depth)` at
+/// the first depth the model understates. Depth `d` is idle state `d` (state
+/// 0 is `hlt`) and the ladder's `d`-th state.
+/// No DTB `idle-states`, so the ladder is the only source of real exit
+/// latencies and residencies. A domain with no `idle` table gets
+/// `[hlt, ladder..]` ([`azos_arch::cpu::idle::Ladder::model_state`]). A
+/// domain that lists idle states keeps them, and they are checked against
+/// the ladder.
+/// The idle governor bounds exit latency against a real-time deadline (I3).
+/// A model that claims less than the state needs would sleep past the
+/// deadline, so the arch does not enter that depth.
+/// OPPs and their power are not readable on x86 (no cpufreq driver), so the
+/// ladder is not a model by itself. With no topology `[energy.domain.*]` the
+/// idle governor is not selected and the CPUs stay on `hlt` (a hybrid part's
+/// core types come from [`install_energy_after_smp`]). The idle governor also
+/// needs mode `balanced` or `endurance` (invariant I5).
 #[cfg(target_arch = "x86_64")]
 fn report_idle_ladder(
     model: azos_energy::EnergyModel,
@@ -688,10 +621,7 @@ fn report_idle_ladder(
     model
 }
 
-/// Fill every domain of `model` that lists no idle state with the ladder's
-/// `[hlt, ladder..]`. The result is validated; if it is refused the model is
-/// returned as it was (the ladder is then unused, which costs power, not
-/// latency) and the refusal is logged.
+/// Domains that list no idle state get `[hlt, ladder..]`. If validation refuses, the model is returned unchanged: an unused ladder costs power, not latency.
 #[cfg(target_arch = "x86_64")]
 fn seed_idle_from_ladder(
     model: azos_energy::EnergyModel,

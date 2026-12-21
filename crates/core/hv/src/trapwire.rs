@@ -1,34 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Wire form of the trap and completion rings. The monitor and `VMMD.ELF`
-//! both include this file (vmmd by `#[path]`). Little-endian, one page.
-//!
-//! Four free-running `u32` indexes at `0x00` (who advances each:
-//! [`TRAP_HEAD`], [`TRAP_TAIL`], [`CPL_HEAD`], [`CPL_TAIL`]). [`TRAPS`] trap
-//! records at [`TRAP_AT`], then [`TRAPS`] completions at [`CPL_AT`]. The ring
-//! is full when the indexes are [`TRAPS`] apart. A trap is
-//! `seq u32 | vcpu u8 | write u8 | len u8 | pad | gpa u64 | data u64 | pad`;
-//! a completion is `seq u32 | status u32 | data u64`.
+//! The ring is full once the indexes are [`TRAPS`] apart.
 
 pub const TRAPS: u32 = 64;
 pub const TRAP_BYTES: usize = 32;
 pub const CPL_BYTES: usize = 16;
 pub const TRAP_AT: usize = 0x40;
 pub const CPL_AT: usize = TRAP_AT + TRAPS as usize * TRAP_BYTES;
-/// Bytes the shared page needs.
 pub const PAGE_BYTES: usize = CPL_AT + TRAPS as usize * CPL_BYTES;
 const _: () = assert!(PAGE_BYTES <= 4096);
 
-/// Offset of the index vmmd advances when it takes a trap.
+/// vmmd advances this index when it takes a trap.
 pub const TRAP_HEAD: usize = 0x00;
-/// Offset of the index the monitor advances when it posts a trap.
+/// The monitor advances this index when it posts a trap.
 pub const TRAP_TAIL: usize = 0x04;
-/// Offset of the index the monitor advances when it takes a completion.
+/// The monitor advances this index when it takes a completion.
 pub const CPL_HEAD: usize = 0x08;
-/// Offset of the index vmmd advances when it answers.
+/// vmmd advances this index when it posts an answer.
 pub const CPL_TAIL: usize = 0x0c;
 
-/// One guest access to a device window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Trap {
     pub seq: u32,
@@ -42,7 +32,6 @@ pub struct Trap {
     pub data: u64,
 }
 
-/// Completion `status`.
 pub mod cpl {
     /// Served; `data` is the loaded value.
     pub const OK: u32 = 0;
@@ -52,7 +41,6 @@ pub mod cpl {
     pub const BAD_ACCESS: u32 = 2;
 }
 
-/// The answer to a [`Trap`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Completion {
     pub seq: u32,

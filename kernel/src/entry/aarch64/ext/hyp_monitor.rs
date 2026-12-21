@@ -12,7 +12,7 @@ use azos_hyp_api::{
 
 // `.hyp` is non-exec and outside the kernel text. `include_bytes!` is only so cargo relinks when the blob changes. `.incbin` does not.
 macro_rules! hyp_blob {
-    ($file:literal) => {
+    ($file:expr) => {
         const _: &[u8] = include_bytes!(concat!(env!("AZOS_OUT"), $file));
         core::arch::global_asm!(
             concat!(
@@ -27,6 +27,16 @@ macro_rules! hyp_blob {
             )
         );
     };
+}
+
+// The cost lanes read the EL2 entry counter, which only an `entry-count` monitor keeps: its blob names end in `-entry-count`.
+#[cfg(feature = "hyp-cost-probe")]
+macro_rules! blob {
+    ($variant:literal) => { concat!("/build/aarch64/hyp-mon", $variant, "-entry-count.bin") };
+}
+#[cfg(not(feature = "hyp-cost-probe"))]
+macro_rules! blob {
+    ($variant:literal) => { concat!("/build/aarch64/hyp-mon", $variant, ".bin") };
 }
 
 #[cfg(not(any(
@@ -48,41 +58,41 @@ macro_rules! hyp_blob {
     feature = "hyp-secondary-s2-canary",
     feature = "hyp-cpu-on-leak-canary"
 )))]
-hyp_blob!("/build/aarch64/hyp-mon.bin");
+hyp_blob!(blob!(""));
 #[cfg(feature = "hyp-mmu-off-canary")]
-hyp_blob!("/build/aarch64/hyp-mon-mmu-off.bin");
+hyp_blob!(blob!("-mmu-off"));
 #[cfg(feature = "hyp-no-secondary-init-canary")]
-hyp_blob!("/build/aarch64/hyp-mon-no-secondary-init.bin");
+hyp_blob!(blob!("-no-secondary-init"));
 #[cfg(feature = "hyp-hole-mapped-canary")]
-hyp_blob!("/build/aarch64/hyp-mon-hole-mapped.bin");
+hyp_blob!(blob!("-hole-mapped"));
 #[cfg(feature = "hyp-tsc-off-canary")]
-hyp_blob!("/build/aarch64/hyp-mon-tsc-off.bin");
+hyp_blob!(blob!("-tsc-off"));
 #[cfg(feature = "hyp-text-rw-canary")]
-hyp_blob!("/build/aarch64/hyp-mon-text-rw.bin");
+hyp_blob!(blob!("-text-rw"));
 #[cfg(feature = "hyp-text-site-skip-canary")]
-hyp_blob!("/build/aarch64/hyp-mon-text-site-skip.bin");
+hyp_blob!(blob!("-text-site-skip"));
 #[cfg(feature = "hyp-guard-skip-canary")]
-hyp_blob!("/build/aarch64/hyp-mon-guard-skip.bin");
+hyp_blob!(blob!("-guard-skip"));
 #[cfg(feature = "hyp-pin-off-canary")]
-hyp_blob!("/build/aarch64/hyp-mon-pin-off.bin");
+hyp_blob!(blob!("-pin-off"));
 #[cfg(feature = "hyp-kdf-salt-canary")]
-hyp_blob!("/build/aarch64/hyp-mon-kdf-salt.bin");
+hyp_blob!(blob!("-kdf-salt"));
 #[cfg(feature = "hyp-smmu-window-canary")]
-hyp_blob!("/build/aarch64/hyp-mon-smmu-window.bin");
+hyp_blob!(blob!("-smmu-window"));
 #[cfg(feature = "hyp-its-window-canary")]
-hyp_blob!("/build/aarch64/hyp-mon-its-window.bin");
+hyp_blob!(blob!("-its-window"));
 #[cfg(feature = "hyp-rd-open-canary")]
-hyp_blob!("/build/aarch64/hyp-mon-rd-open.bin");
+hyp_blob!(blob!("-rd-open"));
 #[cfg(feature = "hyp-its-skip-mapti-canary")]
-hyp_blob!("/build/aarch64/hyp-mon-its-skip-mapti.bin");
+hyp_blob!(blob!("-its-skip-mapti"));
 #[cfg(feature = "hyp-pt-pool-open-canary")]
-hyp_blob!("/build/aarch64/hyp-mon-pt-pool-open.bin");
+hyp_blob!(blob!("-pt-pool-open"));
 #[cfg(feature = "hyp-pt-check-skip-canary")]
-hyp_blob!("/build/aarch64/hyp-mon-pt-check-skip.bin");
+hyp_blob!(blob!("-pt-check-skip"));
 #[cfg(feature = "hyp-secondary-s2-canary")]
-hyp_blob!("/build/aarch64/hyp-mon-secondary-s2.bin");
+hyp_blob!(blob!("-secondary-s2"));
 #[cfg(feature = "hyp-cpu-on-leak-canary")]
-hyp_blob!("/build/aarch64/hyp-mon-cpu-on-leak.bin");
+hyp_blob!(blob!("-cpu-on-leak"));
 
 /// Issue a monitor call (SMCCC: id in x0, args in x1..x4, results back in
 /// x0..x4). An HVC, which the monitor traps at EL2.
@@ -215,26 +225,35 @@ pub(crate) fn refuse_no_conduit(no_conduit: bool, cpus: usize) {
 /// masters that name no IOMMU, by kind. A confidential posture without
 /// Kconfig HYP_ACCEPT_DMA_HOLE halts on any; with it the line says the hole
 /// was accepted. Any other posture prints and boots.
-pub(crate) fn report_dma_hole(dtb_ptr: usize) {
-    // SAFETY: the firmware's tree, readable through the bootstrap map.
-    let Some(hole) = (unsafe { azos_dtb::dtb_dma_hole(dtb_ptr as *const u8) }) else { return };
-    if hole.total() == 0 {
-        kprintln!("[BOOT] EL2:        no DMA master outside an IOMMU in the device tree");
-        return;
-    }
-    kprintln!("[BOOT] EL2:        {} DMA master(s) outside any IOMMU: stage 2 does not confine them", hole.total());
-    for (kind, n) in azos_dtb::DmaMaster::ALL.iter().zip(hole.counts) {
-        if n != 0 {
-            kprintln!("[BOOT] EL2:        DMA hole: {} x {}", kind.name(), n);
+pub(crate) fn report_dma_hole(dtb_ptr: usize, parsed: bool) {
+    let hole = azos_arch::ext::boot_checks::dma_coverage(dtb_ptr, parsed, |ptr| {
+        // SAFETY: firmware_table parsed this tree through the bootstrap map.
+        unsafe { azos_dtb::dtb_dma_hole(ptr as *const u8) }
+    });
+    let total = hole.as_ref().map(|h| h.total());
+    if let Some(hole) = hole {
+        if hole.total() == 0 {
+            kprintln!("[BOOT] EL2:        no DMA master outside an IOMMU in the device tree");
+            return;
         }
+        kprintln!("[BOOT] EL2:        {} DMA master(s) outside any IOMMU: stage 2 does not confine them", hole.total());
+        for (kind, n) in azos_dtb::DmaMaster::ALL.iter().zip(hole.counts) {
+            if n != 0 {
+                kprintln!("[BOOT] EL2:        DMA hole: {} x {}", kind.name(), n);
+            }
+        }
+    } else {
+        kprintln!("[BOOT] EL2:        DMA coverage unknown: device tree unavailable or unreadable");
     }
-    let confidential = confidential();
-    if azos_limits::HYP_ACCEPT_DMA_HOLE || canary!("hyp-fake-accept") {
+    let accepted = azos_limits::HYP_ACCEPT_DMA_HOLE || canary!("hyp-fake-accept");
+    if azos_arch::ext::boot_checks::refuse_dma(total, confidential(), accepted) && !canary!("hyp-halt-skip") {
+        crate::boot::isa::refuse_text(if total.is_none() {
+            "[BOOT] EL2:        refused: unknown DMA coverage in a confidential image"
+        } else {
+            "[BOOT] EL2:        refused: DMA masters outside any IOMMU in a confidential image (HYP_ACCEPT_DMA_HOLE=y boots it anyway)"
+        })
+    } else if accepted {
         kprintln!("[BOOT] EL2:        DMA hole accepted (HYP_ACCEPT_DMA_HOLE)");
-    } else if confidential && !canary!("hyp-halt-skip") {
-        crate::boot::isa::refuse_text(
-            "[BOOT] EL2:        refused: DMA masters outside any IOMMU in a confidential image (HYP_ACCEPT_DMA_HOLE=y boots it anyway)",
-        )
     }
 }
 
@@ -264,6 +283,12 @@ static mut LOCK_SITES: [TextSite; TEXT_SITES_MAX] = [TextSite::ZERO; TEXT_SITES_
 #[cfg(feature = "hyp-cost-probe")]
 pub(super) fn null_call() -> bool {
     monitor_call(CALL_PROBE, 0)[0] as i64 == OK
+}
+
+/// EL2 entries the monitor has served, this probe included; `None` when the monitor keeps no count (x4 comes back unset, and a count that includes this probe is never 0).
+#[cfg(feature = "hyp-cost-probe")]
+pub(super) fn entries() -> Option<u64> {
+    Some(monitor_call5(CALL_PROBE, 0, 0)[4]).filter(|&n| n != 0)
 }
 
 /// `text_poke`'s back end after the lock.
@@ -505,6 +530,9 @@ pub(crate) fn lock_ro_data() {
     }
     lock_pt_pool();
     report();
+    // The disabled pin prevents the pool lock. Sample TTBR0 before that refusal halts boot.
+    #[cfg(all(feature = "hyp-cost-probe", feature = "hyp-pin-off-canary"))]
+    super::hyp_cost::ttbr0_canary();
     check_locks();
     #[cfg(feature = "hyp-lock-probe")]
     text_write_probe();
@@ -678,9 +706,7 @@ fn pin_probe() {
     } else if tcr_kept && sctlr_kept {
         kprintln!("[HYP] PROBE FAILED: the ring holds {} sysreg refusals, not 2", held);
     }
-    let ttbr0 = read_ttbr0_el1();
-    azos_arch::sysregs::install_ttbr0_flush_local(ttbr0 as usize);
-    if read_ttbr0_el1() == ttbr0 {
+    if azos_arch::ext::boot_checks::ttbr0_round_trip(read_ttbr0_el1, |word| azos_arch::sysregs::install_ttbr0_flush_local(word as usize)) {
         kprintln!("[HYP] pin: TTBR0_EL1 write works");
     } else {
         kprintln!("[HYP] PROBE FAILED: the TTBR0_EL1 write was lost");
@@ -882,9 +908,11 @@ fn pt_probe() {
     }
     let va = azos_mm::kstack::first_guard() & !(azos_arch::PAGE_SIZE - 1);
     let kpt = root;
-    let mapped = azos_mm::vmm::map(kpt, va, page as usize, azos_arch_api::PagePerms::KERNEL_RW).is_ok()
-        && azos_mm::vmm::translate(kpt, va) == Some(page as usize);
-    azos_mm::vmm::unmap_kernel(kpt, va);
+    let mapped = azos_arch::ext::boot_checks::temporary_mapping(
+        azos_mm::vmm::map(kpt, va, page as usize, azos_arch_api::PagePerms::KERNEL_RW),
+        || azos_mm::vmm::translate(kpt, va) == Some(page as usize),
+        || azos_mm::vmm::unmap_kernel(kpt, va),
+    ).unwrap_or(false);
     if mapped && azos_mm::vmm::translate(kpt, va).is_none() {
         kprintln!("[HYP] pt: a map and an unmap go through the monitor");
     } else {

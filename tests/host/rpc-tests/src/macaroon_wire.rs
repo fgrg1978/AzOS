@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
 use azos_rpc::chan::{self, Channel};
+use azos_crypto::noise::StaticSecret;
 use azos_rpc::session::{Refusal, Remint, Session, State};
 use azos_rpc::wire::{cav, get_token, put_token, Caveat, Token, TokenError, CAVEATS_MAX, TOKEN_MAX};
 use azos_rpc::NodeId;
@@ -26,10 +27,10 @@ fn handshake(salt: u8, nonce: u64) -> (Channel, Channel) {
     let mut eph_b = [0xB0u8; 32];
     eph_b[..8].copy_from_slice(&nonce.to_le_bytes());
     let mut hello = [0u8; 160];
-    let (hs, n) = chan::dial(&ska, &pkb, &pro, &eph_a, &[0u8], &mut hello).unwrap();
+    let (hs, n) = chan::dial(StaticSecret::new(&ska), &pkb, &pro, &eph_a, &[0u8], &mut hello).unwrap();
     let mut ack = [0u8; 160];
     let mut payload = [0u8; 64];
-    let (chan_b, ack_len, _) = chan::answer(&skb, &pka, &pro, &hello[..n], &eph_b, &[0u8], &mut ack, &mut payload).unwrap();
+    let (chan_b, ack_len, _) = chan::answer(StaticSecret::new(&skb), &pka, &pro, &hello[..n], &eph_b, &[0u8], &mut ack, &mut payload).unwrap();
     let (chan_a, _) = chan::finish_dial(hs, &pkb, &ack[..ack_len], &mut payload).unwrap();
     (chan_a, chan_b)
 }

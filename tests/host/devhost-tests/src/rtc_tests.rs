@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The real-time clock's host (`crates/core/devhost-api/src/rtc.rs`) under
-//! both placements, over the goldfish RTC driver (`crates/drivers/rtc`) and
-//! the kit's register file (`azos_drvkit::fake`).
-//!
-//! The kernel placement is the shared host behind one function pointer on the
-//! caller's thread, the ring-3 placement an endpoint loop on its own thread
-//! (`crate::KernelShaped`, `crate::Ring3Shaped`). The same requests must
-//! give the same replies and the same register accesses under both.
+//! The same requests must give the same replies and the same register accesses under both placements.
 
 use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
@@ -21,8 +14,7 @@ use azos_rtc::goldfish::{Goldfish, TIME_HIGH, TIME_LOW};
 use crate::rtc::RtcChipHost;
 use crate::{Harness, KernelShaped, Ring3Shaped, TestLock, Timed, PLACE};
 
-/// The chip's registers, shared by the host (which may sit on another thread)
-/// and the test that reads what the driver wrote.
+/// The chip's registers, shared with a host that may run on another thread.
 #[derive(Clone)]
 struct Regs(Arc<Mutex<FakeMmio<0x20>>>);
 
@@ -30,7 +22,6 @@ impl Regs {
     fn new() -> Self {
         Regs(Arc::new(Mutex::new(FakeMmio::new())))
     }
-    /// The time the chip holds, in nanoseconds.
     fn poke_ns(&self, ns: u64) {
         let r = self.0.lock().unwrap();
         r.poke32(TIME_LOW, ns as u32);
@@ -67,7 +58,6 @@ fn host(regs: &Regs) -> Rtc {
     RtcChipHost::new(TestLock(Mutex::new(Goldfish::new(regs.clone()))))
 }
 
-/// The generated client's transport into a harness.
 struct Via<'a, X>(&'a X);
 
 impl<X: Harness<Rtc>> Transport for &Via<'_, X> {
@@ -89,7 +79,6 @@ fn answer<T>(r: IdlResult<Out<T>>, value: impl Fn(T) -> u64) -> Result<u64, u32>
     }
 }
 
-/// One run: `regs` holds `ns` nanoseconds; read it, set `set`, read it again.
 fn script<X: Harness<Rtc>>(ns: u64, set: u64) -> (Seen, u64) {
     let regs = Regs::new();
     regs.poke_ns(ns);
@@ -120,8 +109,6 @@ fn read() -> Vec<Access> {
     ]
 }
 
-/// **The same host reads the chip alike under both placements**: the same
-/// reply and the same two register reads, low word first.
 #[test]
 fn both_placements_read_alike() {
     let [(kernel, _), (ring3, _)] = both(T0 * NS, T0 + 60);
@@ -129,9 +116,7 @@ fn both_placements_read_alike() {
     assert_eq!(kernel[0], (Ok(T0), read()));
 }
 
-/// **The same host sets the chip alike under both placements**: the same
-/// reply and the same two register writes, the high word first, and the chip
-/// holds the time that was set.
+/// Writes go out high word first, the opposite of the read order.
 #[test]
 fn both_placements_set_alike() {
     let want = (T0 + 60) * NS;
@@ -150,10 +135,8 @@ fn both_placements_set_alike() {
     );
 }
 
-/// **A chip with no time is refused under both placements**: a goldfish
-/// count of zero is a device nobody gave a host clock, and it travels as
-/// `NOT_READY`, never as a time. **Canary** `rtc-lost-as-zero-canary`: the
-/// host serves it as the epoch.
+/// A goldfish count of zero is a device nobody gave a host clock, so it is `NOT_READY`, never a time.
+/// **Canary** `rtc-lost-as-zero-canary`: the host serves it as the epoch.
 #[test]
 fn a_lost_time_is_refused() {
     for (seen, _) in both(0, T0) {
@@ -161,8 +144,7 @@ fn a_lost_time_is_refused() {
     }
 }
 
-/// **A time the chip cannot hold is refused before a register is written**,
-/// under both placements.
+/// A time the chip cannot hold is refused before a register is written.
 #[test]
 fn a_time_past_range_fails() {
     for (seen, ns) in both(T0 * NS, u64::MAX) {
@@ -171,10 +153,7 @@ fn a_time_past_range_fails() {
     }
 }
 
-/// **The lifecycle touches no register**: `bind`, `quiesce`, `reset` and
-/// `unbind` leave the chip's window as the host found it (the alarm and
-/// interrupt registers are not the host's), and a row that says `stateless`
-/// binds.
+/// Alarm and interrupt registers are not the host's, and a row that says `stateless` binds.
 #[test]
 fn lifecycle_touches_no_register() {
     use crate::host::DeviceHost;

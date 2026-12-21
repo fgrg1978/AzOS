@@ -3,55 +3,46 @@
 //! x86_64 package temperature as a [`SensorBank`].
 //!
 //! Intel reads the digital thermal sensor MSRs (`coretemp`). AMD Zen reads
-//! `THM_TCON_CUR_TMP` over SMN and subtracts the part's Tctl offset. There
-//! is one sensor, index 0, the package. Intel uses
-//! `IA32_PACKAGE_THERM_STATUS` when the part has package thermal status,
-//! otherwise `IA32_THERM_STATUS` of the CPU running the read. The thermal
-//! task is pinned, so that is always the same core.
+//! `THM_TCON_CUR_TMP` over SMN and subtracts the part's Tctl offset. One
+//! sensor, index 0, the package. Intel uses `IA32_PACKAGE_THERM_STATUS` when
+//! the part has it, otherwise `IA32_THERM_STATUS` on the CPU running the read.
+//! The thermal task is pinned, so that core does not change.
 //!
 //! An `rdmsr` of an MSR the CPU does not have raises `#GP`, and the kernel
-//! has no exception fix-up for it. [`probe`] decides from CPUID that the
-//! register exists before anything is read. A hypervisor
-//! (`CPUID.1:ECX[31]`) is refused. A virtual CPU reports whatever its host
-//! chose, and QEMU TCG has no `coretemp`, no `MSR_TEMPERATURE_TARGET` and
-//! no SMU. Intel needs `CPUID.6:EAX[0]` (digital thermal sensor) and a model
-//! with `MSR_TEMPERATURE_TARGET` (Nehalem onwards). The first Atoms are
-//! left out. The register is not architectural there. AMD and Hygon need a
-//! Zen family (17h, 18h, 19h, 1Ah) and a root complex at `00:00.0` that
-//! answers with the vendor's own PCI id, behind the SMN index/data pair
-//! ([`SMN_INDEX`] / [`SMN_DATA`]).
+//! has no fix-up for it. [`probe`] decides from CPUID that the register exists
+//! before anything is read. A hypervisor (`CPUID.1:ECX[31]`) is refused: a
+//! virtual CPU reports whatever its host chose, and QEMU TCG has no
+//! `coretemp`, no `MSR_TEMPERATURE_TARGET`, and no SMU.
 //!
-//! [`Refused`] is the string the kernel prints. With no sensor the framework
-//! stays idle (invariant I4). The actuator is the other half of
-//! [`crate::sensor::Joined`]. [`crate::x86`] drives HWP or CPPC where the OS
-//! may, and refuses where it may not, so heat raises the degrade level and
-//! a critical trip requests shutdown instead of capping a clock that will
-//! not move.
+//! Intel needs `CPUID.6:EAX[0]` and a model with `MSR_TEMPERATURE_TARGET`
+//! (Nehalem onwards). The first Atoms are left out. The register is not
+//! architectural there. AMD and Hygon need a Zen family (17h, 18h, 19h, 1Ah)
+//! and a root complex at `00:00.0` with the vendor's own PCI id, behind
+//! [`SMN_INDEX`] / [`SMN_DATA`].
+//!
+//! [`Refused`] is what the kernel prints. With no sensor the framework stays
+//! idle (invariant I4). [`crate::x86`] drives HWP or CPPC where the OS may,
+//! and refuses where it may not, so heat raises the degrade level instead of
+//! capping a clock that will not move.
 //!
 //! The SMN window is an index register and a data register in the root
-//! complex's config space, reached through the legacy 0xCF8/0xCFC port
-//! pair. That port pair is itself an address and a data register. Two harts
-//! that interleave on either pair touch the wrong register. This sensor
-//! never touches the pairs. [`RootComplex::smn_read`] is one call, and the
-//! board holds the lock of every config-port user across the index write
-//! and the data read.
+//! complex, reached through the legacy 0xCF8/0xCFC pair. Two harts that
+//! interleave on either pair touch the wrong register. This sensor never
+//! touches the pairs itself. [`RootComplex::smn_read`] is one call, and the
+//! board holds the config-port lock across the index write and the data read.
 //!
-//! Trip points come from the zones the board declares ([`crate::dt::build`]
-//! over a `DtThermal`). The sensor index is 0. An x86_64 machine has no
-//! device tree, and the signed topology declares no thermal zones, so the
-//! package zone is [`package_zone`]: passive (cap every performance domain
-//! that has two OPPs, one step per read), hot, and critical, at
-//! `THERMAL_X86_PASSIVE_C`, `THERMAL_X86_HOT_C` and
-//! `THERMAL_X86_CRITICAL_C`. There is no ACPI `_TZ`. Cooling maps name
-//! domains through the energy model's CPU numbers, with synthetic CPU
-//! phandles, because the machine has no CPU nodes.
+//! Trips come from the zones the board declares ([`crate::dt::build`]). An
+//! x86_64 machine has no device tree and no ACPI `_TZ`, so the package zone
+//! is [`package_zone`]: passive, hot, and critical, at
+//! `THERMAL_X86_PASSIVE_C`, `THERMAL_X86_HOT_C`, and `THERMAL_X86_CRITICAL_C`.
+//! Cooling maps invent a phandle per logical CPU, because the machine has no
+//! CPU nodes. The domain comes from the energy model's mask.
 //!
-//! The AMD decode follows Linux `k10temp` / `amd_nb`: `CUR_TEMP` in bits
-//! 31:21, in steps of 0.125 C, and -49 C when `CUR_TEMP_RANGE_SEL` (bit 19)
-//! is set. The SMN address is 0x59800. The index/data pair is 0x60 / 0x64.
-//! The vendored tree has no `drivers/hwmon/k10temp.c` to check this
-//! against. `k10temp` may also treat `CUR_TEMP_TJ_SEL` (bits 17:16) equal
-//! to 0b11 as that same range select. No Zen part has run this path.
+//! AMD decode follows `k10temp`: `CUR_TEMP` in bits 31:21, steps of 0.125 C,
+//! and -49 C when `CUR_TEMP_RANGE_SEL` (bit 19) is set. The SMN address is
+//! 0x59800. `k10temp` may also treat `CUR_TEMP_TJ_SEL` (bits 17:16) equal to
+//! 0b11 as that same range select. No Zen part has run this path, and the
+//! vendored tree has no `k10temp.c` to check it against.
 
 use azos_dtb::{
     DtCooler, DtThermal, DT_THERMAL_MAPS, DT_THERMAL_NAME, DT_THERMAL_NO_LIMIT, DT_TRIP_CRITICAL, DT_TRIP_HOT,
@@ -69,7 +60,7 @@ const MSR_TEMPERATURE_TARGET: u32 = 0x1a2;
 const MSR_PACKAGE_THERM_STATUS: u32 = 0x1b1;
 /// Valid bit, shared by both status MSRs.
 const STATUS_VALID: u64 = 1 << 31;
-/// TjMax used when `MSR_TEMPERATURE_TARGET` reads zero. Same fallback Linux uses.
+/// TjMax when `MSR_TEMPERATURE_TARGET` reads zero. 100 C, the fallback Linux uses.
 const DEFAULT_TJMAX_MDEG: i32 = 100_000;
 /// Lowest TjMax, degrees Celsius, still treated as a real target. Below this, or above [`TJMAX_MAX_C`], the register is not a TjMax and the sensor is refused.
 const TJMAX_MIN_C: u32 = 60;
@@ -129,11 +120,10 @@ pub struct X86Cpu {
 }
 
 impl X86Cpu {
-    /// Build the probe's view from the words the kernel already read.
+    /// Probe view from CPUID words the kernel already read.
     ///
-    /// Bit 31 of `l1_ecx` is the hypervisor bit. Pass zero for `l6_eax` when
-    /// the CPU has no leaf 6. A max basic leaf below 6 forces it to zero
-    /// here as well, so a stale leaf 6 word cannot sneak through.
+    /// Bit 31 of `l1_ecx` is the hypervisor bit. A max basic leaf below 6
+    /// forces `l6_eax` to zero, so a stale leaf 6 word cannot sneak through.
     pub const fn from_cpuid(
         vendor: Vendor,
         family: u16,
@@ -155,7 +145,7 @@ impl X86Cpu {
     }
 }
 
-/// Brand string from CPUID.0x80000002..4. Each leaf is `eax, ebx, ecx, edx`, little endian, NUL padded the way the CPU returns it.
+/// Brand string from CPUID.0x80000002..4. Each leaf is `eax, ebx, ecx, edx`, little endian, NUL padded as the CPU returns it.
 pub fn brand_from_leaves(leaves: [[u32; 4]; 3]) -> [u8; 48] {
     let mut out = [0u8; 48];
     for (i, leaf) in leaves.iter().enumerate() {
@@ -166,22 +156,21 @@ pub fn brand_from_leaves(leaves: [[u32; 4]; 3]) -> [u8; 48] {
     out
 }
 
-/// Phandle the package zone gives its sensor. [`crate::runtime::single_sensor`] maps any non-zero phandle with cell 0 to sensor 0.
+/// Phandle the package zone gives its sensor. [`crate::runtime::single_sensor`] maps any non-zero phandle with cell 0 onto sensor 0.
 const PACKAGE_SENSOR: u32 = 1;
 /// Hysteresis of every package trip, milli-degrees.
 const PACKAGE_HYST_MDEG: u32 = 3_000;
 /// Phandle of the passive trip. Hot and critical follow it.
 const TRIP_PHANDLE: u32 = 2;
-/// Phandle of CPU 0. The machine has no CPU nodes, so the cooling maps invent one per logical CPU and the domain comes from the model's mask.
+/// Phandle of CPU 0. No CPU nodes on this machine, so each logical CPU gets an invented phandle. The domain comes from the model's mask.
 const CPU_PHANDLE: u32 = 0x100;
 
-/// The one zone of an x86_64 machine: the package, polled every `poll_ms`.
+/// Package zone for an x86_64 machine, polled every `poll_ms`.
 ///
-/// Passive at `passive_c` caps every domain of `model` that has two OPPs,
-/// one step per read. Hot at `hot_c` is degrade level 2. Critical at
-/// `critical_c` is level 3 and the orderly shutdown. Temperatures are
-/// degrees Celsius. `None` when the three trips are not in ascending order,
-/// or `poll_ms` is zero.
+/// Passive at `passive_c` caps each domain of `model` that has two OPPs, one
+/// step per read. Hot at `hot_c` is degrade level 2. Critical at `critical_c`
+/// is level 3 and the orderly shutdown. Degrees Celsius. `None` when the
+/// three temperatures are not in order, or `poll_ms` is zero.
 pub fn package_zone(model: &EnergyModel, passive_c: u32, hot_c: u32, critical_c: u32, poll_ms: u32) -> Option<DtThermal> {
     if passive_c >= hot_c || hot_c >= critical_c || poll_ms == 0 {
         return None;
@@ -290,9 +279,10 @@ pub trait MsrBus {
     fn rdmsr(&mut self, msr: u32) -> u64;
 }
 
-/// Intel parts whose TjMax comes from `MSR_TEMPERATURE_TARGET`: family above 6, and family 6 from Nehalem (0x1a) on.
+/// Intel parts whose TjMax comes from `MSR_TEMPERATURE_TARGET`.
 ///
-/// Bonnell and Saltwell (0x1c, 0x26, 0x27, 0x35, 0x36) are out. The MSR is not architectural there, and Linux uses a model table instead.
+/// Family above 6, and family 6 from Nehalem (0x1a) on. Bonnell and Saltwell
+/// (0x1c, 0x26, 0x27, 0x35, 0x36) are out: the MSR is not architectural there.
 const fn intel_has_temperature_target(family: u16, model: u16) -> bool {
     if family > 6 {
         return true;
@@ -302,9 +292,9 @@ const fn intel_has_temperature_target(family: u16, model: u16) -> bool {
 
 /// How far Tctl sits above the die, milli-degrees.
 ///
-/// Family 17h parts whose control temperature is offset (the first Ryzens
-/// and Threadrippers) are matched by brand-string prefix, the same prefixes
-/// Linux `k10temp` uses. Every other part reports Tctl equal to the die.
+/// Family 17h parts with an offset (early Ryzens and Threadrippers) match on
+/// a brand-string prefix, the same prefixes as Linux `k10temp`. Every other
+/// part reports Tctl equal to the die.
 pub fn tctl_offset_mdeg(family: u16, brand: &[u8]) -> i32 {
     const TABLE: [(&[u8], i32); 6] = [
         (b"AMD Ryzen 5 1600X", 20_000),
@@ -324,9 +314,8 @@ pub fn tctl_offset_mdeg(family: u16, brand: &[u8]) -> i32 {
 
 /// Which sensor this machine has, from CPUID and the one register or device that confirms it.
 ///
-/// The only MSR read is `MSR_TEMPERATURE_TARGET`, and only after the model
-/// check says the CPU has it. Anything else would be a `#GP` the kernel
-/// cannot fix up.
+/// The only MSR touched is `MSR_TEMPERATURE_TARGET`, and only after the model
+/// check. Any other MSR read can raise `#GP`, and the kernel has no fix-up.
 pub fn probe<M: MsrBus, R: RootComplex>(cpu: &X86Cpu, msr: &mut M, root: &R) -> Result<Kind, Refused> {
     if cpu.hypervisor {
         return Err(Refused::Hypervisor);
@@ -361,7 +350,7 @@ pub fn probe<M: MsrBus, R: RootComplex>(cpu: &X86Cpu, msr: &mut M, root: &R) -> 
     }
 }
 
-/// Milli-degrees from an Intel status MSR. `None` when the valid bit is clear.
+/// `None` when the valid bit is clear.
 const fn intel_mdeg(status: u64, tjmax_mdeg: i32) -> Option<i32> {
     if status & STATUS_VALID == 0 {
         return None;

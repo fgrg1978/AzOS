@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# crates/drivers/net/Kconfig.nic — NIC link-wait and descriptor tuning
+
+#
+# Each option maps to the corresponding driver being
+# compiled in.  Board dependencies are encoded via `depends on BOARD_*`.
+
+config E1000E_EXT_DESC
+    bool "e1000e extended descriptors (RFCTL.EXTEN receive, DEXT transmit)"
+    default y
+    help
+      crates/drivers/net/src/e1000e.rs. y: the receive ring uses the
+      extended write-back format (status and error word, 16-bit length and
+      the RSS/checksum words the controller fills) and the transmit ring
+      uses extended data descriptors (20-bit length). n: the legacy 82543
+      formats on both. The frames on the wire are the same; this picks which
+      of the two layouts the controller is told to speak.
+
+config E1000E_LINK_WAIT_MS
+    int "e1000e: milliseconds to wait for link at bring-up (0 = do not wait)"
+    range 0 10000
+    default 2000
+    help
+      crates/drivers/net/src/e1000e.rs: after the controller is reset and
+      the link is set up, bring-up waits this long for STATUS.LU. A cable
+      that is not plugged in costs the whole wait once at boot; the NIC is
+      then up with its link down and frames are refused until the link
+      comes (a link-status interrupt, or the next poll).
+
+config IGC_LINK_WAIT_MS
+    int "igc: milliseconds to wait for link at bring-up (0 = do not wait)"
+    range 0 10000
+    default 4000
+    help
+      crates/drivers/net/src/igc.rs: after the controller is reset and the
+      link is set up, bring-up waits this long for STATUS.LU. The I225
+      negotiates 2.5 Gb/s in two to four seconds; a cable that is not
+      plugged in costs the whole wait once at boot, and the NIC is then up
+      with its link down: frames are refused until the link comes (a
+      link-status interrupt, or the next poll).

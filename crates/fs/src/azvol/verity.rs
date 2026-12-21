@@ -1,20 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Verity: a SHA-256 hash tree over a whole read-only azvol volume, checked on
-//! every read. [`VerityDev`] is a [`BlockDev`] that sits between the engine and
-//! the partition; the engine does not know it is there.
+//! SHA-256 hash tree over a whole read-only azvol volume, checked on every read.
+//! [`VerityDev`] is a [`BlockDev`] between the engine and the partition; the engine does not know it is there.
 //!
-//! **What is covered.** Every block of the volume, `[0, N)`: the superblocks,
-//! the free-space map and the checksum table as well as the data area. A tree
-//! over the data area alone would leave the superblock out, and the
-//! superblock's inode-table record is the root of everything the volume
-//! means: an attacker who can swap it can point the files at other (each
-//! individually authentic) blocks. Covering the whole volume means no read
-//! the engine makes is unchecked, and no range needs a rule.
+//! **What is covered.** Every block of `[0, N)`, including the superblocks, free-space map and checksum table.
+//! A tree over the data alone would leave the superblock free to redirect files at other authentic blocks.
+//! Covering the whole volume means every engine read is checked.
 //!
-//! **Where the tree lives.** After the volume, on the same partition, so the
-//! volume format itself does not change (the engine sees a volume of `N`
-//! blocks and a device of `N` blocks):
+//! **Where the tree lives.** After the volume on the same partition, so the format does not change.
+//! The engine sees `N` blocks; the tree starts past that.
 //!
 //! ```text
 //!   [0, N)            the volume
@@ -26,40 +20,31 @@
 //! ```
 //!
 //! Slots past the last child of a level are zero. A hash block is hashed whole.
-//! Levels are laid out bottom first; their sizes follow from `N` alone
-//! ([`Shape`]), so nothing in the header can describe a layout other than the
-//! one `N` implies. The partition may be larger than the tree needs.
+//! Levels are bottom-up and their sizes follow from `N` alone ([`Shape`]), so the header cannot name another layout.
+//! The partition may be larger than the tree.
 //!
-//! **Header.** `AZVERITY`, version 1, hash algorithm 1 (SHA-256), `N`, the
-//! number of levels, the SHA-256 of the top hash block, all other bytes zero.
-//! The **verity root** is the SHA-256 of the header block: it commits to `N`,
-//! the shape and the top, and through them to every block. It is the trust
-//! anchor and it is not stored on the volume: the topology row carries it
-//! (`verity_root`), and `tools/image/mkazvol.py create --verity` prints it.
+//! **Header.** `AZVERITY`, version 1, algorithm 1 (SHA-256), `N`, the level count and the SHA-256 of the top block.
+//! Every other byte is zero. The verity root is the SHA-256 of the header.
+//! It commits to `N`, the shape and the top, and through them to every block.
+//! The root is the trust anchor and is not stored on the volume; the topology row carries `verity_root`.
 //!
-//! **Open.** The header's place depends on `N`, which only the superblock
-//! says, and the superblock is not yet trusted. The superblock's block count
-//! is therefore only a *hint* where to look: the block there must hash to the
-//! root, and then `N` is the header's, authenticated. A wrong hint, a flipped
-//! header and a wrong root all fail the same way ([`OpenError::RootMismatch`]).
+//! **Open.** The header's place depends on `N`, which only the untrusted superblock states.
+//! Its block count is only a hint: the block there must hash to the root, and the authenticated `N` is the header's.
+//! With no usable hint, open returns [`OpenError::NoHeader`]. If none of the candidate headers hashes
+//! to the expected root after reading them, it returns [`OpenError::RootMismatch`].
 //!
-//! **Read.** The blocks are read in one device call, then each is hashed and
-//! compared with its level-0 slot; that hash block is itself checked against
-//! its slot a level up, to the top, whose hash is in the header. A hash block
-//! that has checked out is kept (a bounded cache, [`CACHE_BLOCKS`], the lowest
-//! level and block evicted first so the few upper levels stay), so a repeat
-//! costs the data block's hash and nothing else. On any mismatch the whole
-//! call fails, the caller's buffer is zeroed (an unchecked byte is never
-//! returned) and the failure is handed to the [`Record`]. A run that includes
-//! one bad block therefore fails entirely; the engine reads at most 64 blocks
-//! a call.
+//! **Read.** One device read fetches the requested data blocks. Each is hashed against its level-0 slot.
+//! Checking the path to the top reads any hash blocks missing from the cache.
+//! A hash block that checked out stays cached ([`CACHE_BLOCKS`]).
+//! The lowest level and block leave first, so the upper levels stay.
+//! While its level-0 block is cached, a repeat needs only the data read and its hash.
+//! Any mismatch fails the whole call, zeroes the caller's buffer and is reported through the [`Record`].
+//! A successful read verifies the entire buffer.
 //!
-//! **Write.** Refused. The device is read-only; the volume under it is never
-//! committed to (a read-only mount writes nothing).
+//! **Write.** Refused. The device is read-only, and a read-only mount writes nothing.
 //!
-//! **Not covered: freshness.** The root names one image. An older image with
-//! its own, older root is a different volume; which root the device accepts is
-//! the signed topology's decision.
+//! **Not covered: freshness.** The root names one image. An older image with its own root is a different volume.
+//! Which root the device accepts is the signed topology's decision.
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -171,16 +156,14 @@ pub enum OpenError {
     NoHeader,
     /// Nothing at the place a superblock names hashes to the root.
     RootMismatch,
-    /// The block hashes to the root but is not a header this implementation
-    /// understands, or the tree it describes does not fit the device.
+    /// The block hashes to the root but is not a header this build understands, or its tree does not fit the device.
     Malformed(&'static str),
 }
 
 /// Which check a failed read failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fail {
-    /// At open: no superblock names a place for the header, or the block there
-    /// does not hash to the root.
+    /// At open: no superblock names a header block, or that block does not hash to the root.
     Header,
     /// A volume block does not hash to its level-0 slot.
     Data,
@@ -198,8 +181,7 @@ pub struct Tamper {
     pub count: u64,
 }
 
-/// Where failures are written down. The mount's implementation forwards them
-/// to the system around it (`mount::Env::tampered`).
+/// Sink for verification failures. The mount forwards each one to the rest of the system.
 pub trait Record {
     fn tampered(&self, t: &Tamper);
 }
@@ -260,8 +242,7 @@ impl<D: BlockDev, R: Record> VerityDev<D, R> {
         Err(OpenError::RootMismatch)
     }
 
-    /// The stored hash of child `child` of level `level` (a volume block for
-    /// level 0, a hash block of the level below otherwise).
+    /// Stored hash of child `child` at `level` (a volume block at level 0, otherwise a hash block below).
     fn slot(&mut self, level: usize, child: u64) -> Result<Hash, Bad> {
         let idx = child / FANOUT;
         self.verified(level, idx)?;
@@ -272,8 +253,7 @@ impl<D: BlockDev, R: Record> VerityDev<D, R> {
         Ok(h)
     }
 
-    /// Make hash block `idx` of `level` present in the cache, checked against
-    /// its slot one level up (the header's top for the last level).
+    /// Cache hash block `idx` of `level`, checked against the slot above (the header's top at the last level).
     fn verified(&mut self, level: usize, idx: u64) -> Result<(), Bad> {
         let key = (level as u8, idx);
         if self.cache.contains_key(&key) {
@@ -305,8 +285,7 @@ impl<D: BlockDev, R: Record> VerityDev<D, R> {
 }
 
 impl<D: BlockDev, R: Record> VerityDev<D, R> {
-    /// Read the whole blocks from `first` into `buf`, each checked against
-    /// the tree; a block that does not hash into the root is never returned.
+    /// Whole blocks from `first` are checked against the tree. One that does not hash into the root is never returned.
     fn read_checked(&mut self, first: u64, buf: &mut [u8]) -> Result<(), DevError> {
         let n = (buf.len() / BLOCK_SIZE) as u64;
         if n == 0 || buf.len() % BLOCK_SIZE != 0 || first.checked_add(n).map_or(true, |e| e > self.shape.data_blocks) {
@@ -327,9 +306,8 @@ impl<D: BlockDev, R: Record> VerityDev<D, R> {
     }
 }
 
-/// The volume's `N` blocks as sectors; the tree after them is not the engine's.
-/// Read-only: a write is refused, nothing is ever pending (a flush answers
-/// `Ok`), and nothing is discarded.
+/// The engine sees the volume's `N` blocks. The tree after them is outside that.
+/// Writes are refused. Nothing is pending, so flush returns `Ok`, and discard is a no-op.
 impl<D: BlockDev, R: Record> BlockDev for VerityDev<D, R> {
     fn geometry(&self) -> Geometry {
         Geometry { sectors: self.shape.data_blocks * (BLOCK_SIZE / SECTOR) as u64, fua: false }
@@ -350,17 +328,14 @@ impl<D: BlockDev, R: Record> BlockDev for VerityDev<D, R> {
     }
 }
 
-/// Building an image's tree in Rust: only the host tests do (the tool that
-/// builds the real ones is `tools/image/mkazvol.py`, a second implementation of this
-/// layout; the suite compares the two roots).
+/// Host-test builder for an image's tree. The suite compares its root with the one from `tools/image/mkazvol.py`.
 #[cfg(test)]
 pub mod build {
     use super::*;
     use super::super::layout::{wr32, wr64};
 
-    /// Header, then tree, for the `n`-block volume at the start of `image`
-    /// (`n` blocks, then room for [`Shape::blocks_after`] more); returns the
-    /// verity root.
+    /// Header and tree for the `n`-block volume at the start of `image`.
+    /// `image` has the `n` volume blocks, then room for [`Shape::blocks_after`] more. Returns the verity root.
     pub fn build_in(image: &mut [u8], n: u64) -> Hash {
         let s = Shape::new(n).expect("a volume this size has a tree");
         let bs = BLOCK_SIZE;

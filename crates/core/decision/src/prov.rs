@@ -1,49 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The provenance record: a [`crate::Record`] plus the fields that
-//! say WHO and WHAT the decision was about (owner plan, Phase 0 hook).
-//!
-//! Three forms, one meaning:
-//!
-//! * the full form, [`ProvenanceRecord`], [`SIZE`] bytes, little-endian, what
-//!   a reader on the host or a future network sink exchanges
-//!   ([`ProvenanceRecord::to_bytes`] / [`ProvenanceRecord::from_bytes`]);
-//! * the word form, [`WORDS`] 64-bit words ([`ProvenanceRecord::to_words`] /
-//!   [`ProvenanceRecord::from_words`]), what the journal stores and the
-//!   `Decisions` interface carries (its replies are seven words at most, so
-//!   the interface splits it in three);
-//! * the compact form of the durable refusal receipt, a group of 20-byte
-//!   flight-recorder payloads ([`ProvenanceRecord::to_compact`],
-//!   [`ProvenanceRecord::from_compact`]).
-//!
-//! **The compact layout (version [`COMPACT_VERSION`], asserted below and in the
-//! host tests).** Four payloads, a fifth when the subject has an image hash,
-//! all pushed together. Every payload starts with its code, the rule, the
-//! verdict and `version << 4 | part`, then the receipt id (the low 32 bits of
-//! `seq`), so a reader pairs the parts of one decision whatever landed
-//! between them. Part 0 (code [`COMPACT_BASE_CODE`]) carries the subject and
-//! the first number, parts 1 and 2 the second and the third number (each whole,
-//! 64 bits) with the boot (`session_id`, low 32 bits) and the topology row,
-//! part 3 the clock and the high half of `seq`, and part 4 the
-//! `image_hash_prefix`. NOT durable, because there is no room: `warrant`,
-//! `parent`, `signer`, `site`, `slack`, `cites`, `node_id`, `present` and the
-//! high half of `session_id`. The full form's version ([`FULL_VERSION`]) and the
-//! compact one change apart: a full-form field the receipt does not carry
-//! leaves the receipt as it was.
-//!
-//! **Absent is explicit.** `present` says which groups of fields a writer
-//! captured ([`PRESENT_CLOCK`] and the bits after it), so a reader tells "not
-//! captured" from "captured as 0". A field whose bit is clear is 0 in every
-//! form. `rule`, `verdict`, `subject`, `seq` and `n` are always real.
-//!
-//! **Versions.** Each byte form names its own, `major.minor`: the full form
-//! in byte [`OFF_VERSION`] (major in the low nibble, minor in the high one:
-//! byte 1 is 1.0), the compact form in every payload's high nibble of byte 3
-//! (major in its low two bits, minor in its high two: 1 is 1.0). A reader decodes any minor of its major: it skips
-//! the bytes past the length it knows, ignores the reserved ones, and leaves
-//! out a compact part it does not know unless the part's number has
-//! [`PART_CRITICAL`], which refuses the receipt. Another major is refused with
-//! [`ProvError::Version`].
+//! Provenance on a [`crate::Record`]: full form ([`SIZE`] bytes), word form ([`WORDS`] words), and a compact receipt of
+//! 20-byte payloads. The full and word forms preserve `present`, which distinguishes a captured zero from an absent
+//! field. The compact decoder infers presence from nonzero values. Compact keeps each number whole and
+//! drops warrant, parent, signer, site, slack, cites, node_id, and the high half of `session_id`.
+//! A reader accepts any minor of its major and skips bytes or parts it does not know, unless the part number has
+//! [`PART_CRITICAL`]. Another major is [`ProvError::Version`]. The full and compact versions move separately.
 use core::fmt;
 
 /// Size of the full form. Asserted.
@@ -76,9 +38,7 @@ pub const COMPACT_MAJOR: u8 = 1;
 pub const COMPACT_MINOR: u8 = 0;
 /// The compact layout's version, in the high nibble of every payload's byte 3.
 pub const COMPACT_VERSION: u8 = COMPACT_MINOR << 2 | COMPACT_MAJOR;
-/// Set in the number of a compact part a later minor adds that a reader must
-/// understand (it would change what the receipt says): one it does not know
-/// refuses the receipt. Clear: the reader leaves the part out.
+/// A later minor's part with this bit set refuses the receipt; otherwise the reader skips that part.
 pub const PART_CRITICAL: u8 = 8;
 /// Payloads of one compact receipt, at most (the image part is optional).
 pub const COMPACT_PARTS_MAX: usize = 5;
@@ -86,20 +46,16 @@ const PART_N1: u8 = 1;
 const PART_N2: u8 = 2;
 const PART_CLOCK: u8 = 3;
 const PART_IMAGE: u8 = 4;
-/// The flight recorder's payload size (`azos_actuation::logger::LOG_PAYLOAD_BYTES`,
-/// asserted equal there).
+/// Flight-recorder payload size (`azos_actuation::logger::LOG_PAYLOAD_BYTES`, asserted equal there).
 pub const COMPACT_BYTES: usize = 20;
 
-/// A capability slot named across domains, as the warrant records carry it:
-/// the owning domain's key (`azos_sched::domain::Key`) in the high 32 bits, the
-/// slot in bits 16..32 and its generation in the low 16. 0 names nothing (a
-/// root warrant's parent).
+/// Domain key in the high 32 bits, slot in 16..32, generation in the low 16.
+/// 0 names nothing (a root warrant's parent).
 pub const fn warrant_ref(domain_key: u32, slot: u16, generation: u16) -> u64 {
     (domain_key as u64) << 32 | (slot as u64) << 16 | generation as u64
 }
 
-/// A cited input sample, as the kernel resolved it when the decision read it
-/// (not the issuer's reference: a stamp can be overwritten after the decision).
+/// The sample the kernel resolved at decision time. The issuer's stamp can be overwritten later.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[repr(C)]
 pub struct Cite {
@@ -126,31 +82,21 @@ pub struct ProvenanceRecord {
     pub slack_unit: u8,
     /// The task id, or a CPU/row count: per rule (`RuleInfo::subject`).
     pub subject: u32,
-    /// The decision's id: the sequence number it claimed when it was written
-    /// (0: none, the record was never stored).
+    /// Sequence claimed at write time. 0 means the record was never stored.
     pub seq: u64,
-    /// The kernel clock when the decision was written, in nanoseconds of
-    /// TAI-based monotonic time (`crate::set_clock` plus `crate::set_tai_offset`:
-    /// time since boot until PTP or NTP has set the offset); 0 = no clock
-    /// installed.
+    /// TAI monotonic nanoseconds (`set_clock` plus `set_tai_offset`), or time since boot until that offset is set. 0
+    /// means no clock.
     pub clock_ns: u64,
     pub n: [u64; 3],
-    /// The margin of the comparison, in `slack_unit`: for a refusal how much
-    /// more the inputs would have had to give for it to be an admission
-    /// (`crate::slack`). Set with [`PRESENT_SLACK`] by the sites that compute
-    /// one, only with Kconfig `DECISION_SLACK`; the ring and the compact
-    /// receipt do not carry it (a receipt keeps the numbers whole, so its slack
-    /// is recomputed).
+    /// Comparison margin in `slack_unit`, captured with `DECISION_SLACK`. The ring and compact receipt omit it.
     pub slack: u64,
     /// The capability the decision was about, as [`warrant_ref`]; 0 none.
     pub warrant: u64,
     /// The capability it was derived from, as [`warrant_ref`]; 0 a root or none.
     pub parent: u64,
-    /// The first 8 bytes of the subject's image SHA-256, big-endian as a
-    /// number. 0 = unknown.
+    /// First 8 bytes of the subject image SHA-256, big-endian. 0 means unknown.
     pub image_hash_prefix: u64,
-    /// The boot the record belongs to: the log file serial today, the boot
-    /// anchor's first bytes once the log is integrity-chained.
+    /// Which boot: the log file serial, or the boot anchor's first bytes when the log is chained.
     pub session_id: u64,
     /// The topology row. 0 = none known (row ids are 1-based on the wire).
     pub topology_row_id: u32,
@@ -184,10 +130,9 @@ impl Default for ProvenanceRecord {
 pub enum ProvError {
     /// Fewer bytes than the form needs.
     Short,
-    /// The compact payload's code byte is not the base / extension code.
+    /// The compact payload has an unknown code or uses the wrong code for its part number.
     Code(u8),
-    /// A form of another major: refused before anything in it is decoded.
-    /// `form` names the form, the versions are `(major, minor)`.
+    /// Another major, refused before decode. `form` names it; versions are `(major, minor)`.
     Version { form: &'static str, reader: (u8, u8), record: (u8, u8) },
     /// A compact part this reader does not know with [`PART_CRITICAL`] set.
     Critical(u8),
@@ -199,8 +144,7 @@ pub enum ProvError {
     Reserved,
 }
 
-// Wire offsets of the full form. Written out, not `offset_of!`, so a reader
-// in another language has them; the test checks them against the struct.
+// Full-form offsets, written out so another language can read them. The test checks them against the struct.
 pub const OFF_RULE: usize = 0;
 pub const OFF_VERDICT: usize = 1;
 pub const OFF_VERSION: usize = 2;
@@ -309,11 +253,8 @@ impl ProvenanceRecord {
         }
     }
 
-    /// The ring's record, widened. The warrant rules (`Rule::CapDerive`,
-    /// `Rule::CapRevoke`) carry the capability and its parent as packed
-    /// references ([`warrant_ref`]) in their first two numbers; those become
-    /// `warrant` and `parent` and leave `n[0]`, `n[1]` 0. Every other group
-    /// is not captured.
+    /// Widen a ring record. `CapDerive` and `CapRevoke` pack [`warrant_ref`]s in `n[0]` and `n[1]`; those move to
+    /// `warrant` and `parent`.
     pub fn from_record(r: &crate::Record) -> Self {
         let mut p = Self::new(r.rule, r.verdict, r.subject, r.n);
         p.seq = r.seq;
@@ -397,8 +338,7 @@ impl ProvenanceRecord {
         b
     }
 
-    /// The word form: the full form's bytes as little-endian words, so word
-    /// `k` is bytes `8k..8k+8` of [`Self::to_bytes`].
+    /// Little-endian words of [`Self::to_bytes`]: word `k` is bytes `8k..8k+8`.
     pub fn to_words(&self) -> [u64; WORDS] {
         const _: () = assert!(
             OFF_SUBJECT == 4 && OFF_SEQ == 8 && OFF_CLOCK == 16 && OFF_N == 24 && OFF_SLACK == 48
@@ -442,8 +382,7 @@ impl ProvenanceRecord {
         w
     }
 
-    /// The record a word form means ([`Self::to_words`] undone). Not
-    /// validated: the words are the journal's own, written by this build.
+    /// [`Self::to_words`] undone, unchecked: the journal wrote these words in this build.
     pub fn from_words(w: &[u64; WORDS]) -> Self {
         let mut b = [0u8; SIZE];
         for (k, v) in w.iter().enumerate() {
@@ -480,9 +419,7 @@ impl ProvenanceRecord {
         }
     }
 
-    /// Decode the full form: its first [`SIZE`] bytes (the rest is a later
-    /// minor's). Another major is refused; a reserved field that is not 0 is
-    /// refused only at this reader's own minor (a later one may use it).
+    /// First [`SIZE`] bytes. Another major is refused; a non-zero reserved field is refused only at this minor.
     pub fn from_bytes(b: &[u8]) -> Result<Self, ProvError> {
         if b.len() < SIZE || (cfg!(feature = "canary-decision-exact-length") && b.len() != SIZE) {
             return Err(ProvError::Short);
@@ -501,28 +438,23 @@ impl ProvenanceRecord {
         Ok(p)
     }
 
-    /// Is this a safety refusal ([`crate::Rule::is_safety`]), or the report that
-    /// the recorder lost one? The recorder admits it into its safety reserve.
+    /// A safety refusal, or a report that the recorder lost one (the lost rule is `n[0]`).
     pub fn is_safety(&self) -> bool {
         let lost = if self.is_recorder_loss_report() { self.n[0] as u8 } else { self.rule };
         crate::rule_code_is_safety(lost)
     }
 
-    /// Is this a [`crate::Rule::RefusalLimited`] report of denial records a
-    /// task's per-window bound held back ([`crate::LIMITED_BY_WINDOW`])? The
-    /// subject is the denial kind code.
+    /// A [`crate::Rule::RefusalLimited`] report counting denials the per-window bound suppressed. `subject` is the denial kind.
     pub fn is_window_report(&self) -> bool {
         self.rule == crate::Rule::RefusalLimited as u8 && self.n[2] == crate::LIMITED_BY_WINDOW
     }
 
-    /// Is this a [`crate::Rule::RefusalLimited`] report of refusals the
-    /// recorder could not take ([`crate::LIMITED_BY_RECORDER`])?
+    /// A [`crate::Rule::RefusalLimited`] report of refusals the recorder could not store.
     pub fn is_recorder_loss_report(&self) -> bool {
         self.rule == crate::Rule::RefusalLimited as u8 && self.n[2] == crate::LIMITED_BY_RECORDER
     }
 
-    /// The compact payloads of this record: four, and a fifth when it has an
-    /// `image_hash_prefix`. The recorder queues them as one unit.
+    /// Four compact payloads, plus an image part when `image_hash_prefix` is set. The recorder queues them as one unit.
     pub fn to_compact(&self) -> Compact {
         let mut c = Compact { len: 0, parts: [[0; COMPACT_BYTES]; COMPACT_PARTS_MAX] };
         let (mut n0, mut n1, mut n2) = (self.n[0], self.n[1], self.n[2]);
@@ -563,11 +495,8 @@ impl ProvenanceRecord {
         c
     }
 
-    /// Decode the compact form: the payloads of ONE receipt, in any order (the
-    /// first with [`COMPACT_BASE_CODE`] is the head). A payload that is not
-    /// that receipt's is [`ProvError::Mismatch`]; the head and parts 1..=3 are
-    /// required ([`ProvError::Incomplete`]), the image part is not. The
-    /// fields the compact form does not carry come back 0.
+    /// Payloads of one receipt, in any order. The head and parts 1..=3 are required; the image part is not.
+    /// A foreign payload is [`ProvError::Mismatch`]. Fields the receipt does not carry come back 0.
     pub fn from_compact(parts: &[&[u8]]) -> Result<Self, ProvError> {
         let mut head = None;
         for b in parts {
@@ -578,26 +507,31 @@ impl ProvenanceRecord {
                 return Err(ProvError::Code(b[0]));
             }
             compact_version(b)?;
-            if b[0] == COMPACT_BASE_CODE && head.is_none() {
-                head = Some(*b);
+            if b[0] == COMPACT_BASE_CODE {
+                if b[3] & 0xF != 0 {
+                    return Err(ProvError::Code(b[0]));
+                }
+                if head.replace(*b).is_some() {
+                    return Err(ProvError::Mismatch);
+                }
             }
         }
         let head = head.ok_or(ProvError::Incomplete)?;
         let (rule, verdict, key) = (head[1], head[2], get32(head, 4));
         let mut p = Self::new(rule, verdict, get32(head, 8), [get64(head, 12), 0, 0]);
-        let mut seen = 0u8;
+        let mut seen = 0u16;
         let mut seq_hi = 0u64;
         for b in parts {
             if b[0] == COMPACT_BASE_CODE {
-                if core::ptr::eq(b.as_ptr(), head.as_ptr()) {
-                    continue;
-                }
-                return Err(ProvError::Mismatch);
+                continue;
             }
             if b[1] != rule || b[2] != verdict || get32(b, 4) != key {
                 return Err(ProvError::Mismatch);
             }
             let part = b[3] & 0xF;
+            if seen & (1u16 << part) != 0 {
+                return Err(ProvError::Mismatch);
+            }
             match part {
                 PART_N1 => {
                     p.n[1] = get64(b, 8);
@@ -639,19 +573,15 @@ impl ProvenanceRecord {
         Ok(p)
     }
 
-    /// Is this a run-time reservation's refusal (`Rule::DeadlineAdmission`,
-    /// `Verdict::Refuse`, a reason in bits 32..40 of the third number)? The
-    /// rule has two writers whose names share a table row, split at `|`: the
-    /// boot admission (first) and this (second).
+    /// A run-time reservation refusal: a reason in bits 32..40, so [`Self::alt`] picks the second name of a
+    /// `first|second` pair.
     fn is_rt_refusal(&self) -> bool {
         self.rule == crate::Rule::DeadlineAdmission as u8
             && self.verdict == crate::Verdict::Refuse as u8
             && self.n[2] >> 32 != 0
     }
 
-    /// The receipt a refused use of a receipt-conditioned warrant lacked, if
-    /// this is that record ([`crate::receipt`]); a word that does not decode
-    /// prints as plain numbers.
+    /// The missing receipt on a [`crate::Rule::ReceiptCaveat`] record. An undecodable word prints as numbers.
     fn receipt_refusal(&self) -> Option<crate::receipt::Refusal> {
         if self.rule == crate::Rule::ReceiptCaveat as u8 {
             crate::receipt::Refusal::decode(self.n[0])
@@ -678,8 +608,7 @@ impl ProvenanceRecord {
         }
     }
 
-    /// One line, as `why list` and the recovery console print it. The provenance fields are
-    /// printed only when set, so a record without any reads as a plain line.
+    /// One line. Provenance fields are printed only when set.
     pub fn write_line(&self, w: &mut impl fmt::Write) -> fmt::Result {
         let Some(info) = crate::RULES.get(self.rule as usize) else {
             return write!(w, "{} rule={}\n", self.seq, self.rule);
@@ -732,16 +661,10 @@ impl ProvenanceRecord {
         write!(w, " rejected=\"{}\"\n", self.alt(if yes { info.rejected_if_yes } else { info.rejected_if_no }))
     }
 
-    /// The chain `why` prints, one fact a line: what decided (the rule and
-    /// its verdict), about whom, the numbers it compared (by name), the
-    /// alternative it rejected, then the provenance that is known (`-` where
-    /// no call site has the value yet, see the module doc) and the clock.
-    ///
-    /// A run-time reservation's refusal (`Rule::DeadlineAdmission`,
-    /// `Verdict::Refuse`, a reason in bits 32..40; the boot admission has
-    /// none) packs its third number (`rt_core::refusal_numbers`):
-    /// the budget still available below bit 32, the reason above; the chain
-    /// prints them apart and names the reason ([`crate::REFUSAL_REASONS`]).
+    /// The chain `why` prints: rule, verdict, subject, named numbers, the rejected alternative, then known provenance
+    /// (`-` where no call site has a value).
+    /// A run-time refusal splits `n[2]` into the budget below bit 32 and the reason above it
+    /// ([`crate::REFUSAL_REASONS`]).
     pub fn write_chain(&self, w: &mut impl fmt::Write) -> fmt::Result {
         let Some(info) = crate::RULES.get(self.rule as usize) else {
             return write!(w, "decision {}: unknown rule {}\n", self.seq, self.rule);
@@ -847,9 +770,8 @@ impl Compact {
     }
 }
 
-/// The key every payload of a compact receipt carries (rule, verdict, low half
-/// of the receipt id), for a reader that groups a recorder's records by it; the
-/// payload's part number. `None`: not a compact payload of this major.
+/// `(rule, verdict, low half of the receipt id)` and the part number. `None` if this is not a compact payload of this
+/// major.
 pub fn compact_key(b: &[u8]) -> Option<((u8, u8, u32), u8)> {
     if b.len() < COMPACT_BYTES || (b[0] != COMPACT_BASE_CODE && b[0] != COMPACT_EXT_CODE) || compact_version(b).is_err() {
         return None;
@@ -938,8 +860,7 @@ mod tests {
         assert_eq!(get64(&b, OFF_CITES + 16), 0xAAAA_BBBB_CCCC);
         assert_eq!((get16(&b, OFF_CITES + CITE_SIZE), get64(&b, OFF_CITES + CITE_SIZE + 16)), (4, 0x1234));
         assert_eq!(OFF_CITES + 2 * CITE_SIZE, SIZE);
-        // The wire offsets are the struct's.
-        let off = core::mem::offset_of;
+        use core::mem::offset_of as off;
         assert_eq!(off!(ProvenanceRecord, version), OFF_VERSION);
         assert_eq!(off!(ProvenanceRecord, slack_unit), OFF_SLACK_UNIT);
         assert_eq!(off!(ProvenanceRecord, subject), OFF_SUBJECT);
@@ -987,7 +908,6 @@ mod tests {
         assert_eq!(c.as_slice()[0][0], COMPACT_BASE_CODE);
         assert_eq!(c.as_slice()[1][0], COMPACT_EXT_CODE);
         let q = ProvenanceRecord::from_compact(&slices(&c)).unwrap();
-        // Carried, every number whole:
         assert_eq!((q.rule, q.verdict, q.subject, q.seq, q.clock_ns, q.session_id), (4, 3, 0x0A0B_0C0D, p.seq, 0xDDDD_EEEE, 0xBBBB));
         assert_eq!((q.image_hash_prefix, q.topology_row_id, q.n), (p.image_hash_prefix, 0x55, p.n));
         // Dropped, by design (do not fit 20 bytes):
@@ -1028,9 +948,15 @@ mod tests {
         let mut bad = ca.as_slice()[0];
         bad[0] = 0x1A;
         assert_eq!(ProvenanceRecord::from_compact(&[&bad[..]]), Err(ProvError::Code(0x1A)));
-        let mut v1 = ca.as_slice()[0];
-        v1[3] = 1 << 4;
-        assert!(matches!(ProvenanceRecord::from_compact(&[&v1[..]]), Err(ProvError::Version { record: (1, 0), .. })));
+        let mut bad_head = ca.as_slice()[0];
+        bad_head[3] |= PART_CRITICAL;
+        let mut parts = slices(&ca);
+        parts[0] = &bad_head;
+        assert_eq!(ProvenanceRecord::from_compact(&parts), Err(ProvError::Code(COMPACT_BASE_CODE)));
+        let mut head = ca.as_slice()[0];
+        let other_major = COMPACT_MAJOR ^ 1;
+        head[3] = other_major << 4;
+        assert!(matches!(ProvenanceRecord::from_compact(&[&head[..]]), Err(ProvError::Version { record: (m, 0), .. }) if m == other_major));
         assert_eq!(ProvenanceRecord::from_compact(&[&ca.as_slice()[0][..19]]), Err(ProvError::Short));
     }
 
@@ -1152,7 +1078,8 @@ mod tests {
         assert!(s.contains("  row       3 signer 2\n") && s.contains("  image     000000000000feed\n"), "{s}");
         assert!(s.contains("  numbers   expiry_ns=77\n"), "{s}");
         s.clear();
-        ProvenanceRecord::new(99, 0, 0, [0; 3]).write_chain(&mut s).unwrap();
-        assert!(s.contains("unknown rule 99"), "{s}");
+        let unknown_rule = u8::try_from(crate::RULES.len()).unwrap();
+        ProvenanceRecord::new(unknown_rule, 0, 0, [0; 3]).write_chain(&mut s).unwrap();
+        assert_eq!(s, std::format!("decision 0: unknown rule {unknown_rule}\n"));
     }
 }

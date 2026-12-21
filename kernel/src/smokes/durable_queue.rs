@@ -1,16 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The flight recorder's per-CPU queue in a booted kernel: a queue at its
-//! effect limit refuses the next effect and counts nothing, a stop and a
-//! safety record still find the reserve, and the durable call that follows
-//! writes every one of them and leaves nothing in RAM.
-//!
-//! With a disk (the `ktest disk` rows) the records go to the boot's own
-//! recorder file; without one the test brings the recorder up on a RAM
-//! medium and takes it down again.
-//!
-//! Runtime canary `log-queue-full-drops`: a full queue answers as if it took
-//! the record, so the refusal never comes: `not ok`.
+//! With a disk, records go to the boot recorder file; otherwise a RAM medium is brought up and torn down.
+//! Runtime canary `log-queue-full-drops`: a full queue answers as if it took the record, so the refusal never comes: `not ok`.
 
 use azos_actuation::logger::{self as log, EffectCommit, LogHandle, LogStorage, LogStorageError};
 
@@ -33,8 +24,7 @@ impl LogStorage for Ram {
     }
 }
 
-/// An effect payload of a kind the receipt index does not hold, so the test
-/// leaves no receipt for another test to find.
+/// A payload kind the receipt index does not hold, so no other test finds a receipt.
 fn payload(class: u8) -> [u8; log::LOG_PAYLOAD_BYTES] {
     let mut p = [0u8; log::LOG_PAYLOAD_BYTES];
     p[0] = 0xFE;

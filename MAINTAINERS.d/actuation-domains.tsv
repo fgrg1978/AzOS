@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# actuation-domains: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+crates/drivers/{rc-esc,kill-switch}/**	actuation-domains
+crates/core/actuation/**	actuation-domains
+crates/core/syscall/src/{effect,motor_host,motor_commander,authority_host,power,power_assert}.rs	actuation-domains
+kernel/src/boot/{robot,effect_ktests}.rs	actuation-domains
+kernel/src/powermon.rs	actuation-domains
+crates/domains/robot/Kconfig.{estop,robot}	actuation-domains
+tests/host/{actuation,behavior,panic-policy,estop-ingress}-tests/**	actuation-domains
+tests/fuzz/estop-ingress-fuzz/**	actuation-domains
+Documentation/effects.md	actuation-domains
+tools/gate/{estop_inject.py,fake_companion.py,nocompanion_check.sh}	actuation-domains
+tools/lint/{safety_core*,companion_dep_lint.py}	actuation-domains
+userspace/services/{companion_client,reflex}/**	actuation-domains
+tests/fuzz/companion-link-fuzz/**	actuation-domains
+tools/gate/rows/actuation-domains.{sh,tsv,d/**}	actuation-domains
+tools/gate/ci/area/actuation-domains.sh	actuation-domains
+tools/lint/areas/actuation-domains/**	actuation-domains

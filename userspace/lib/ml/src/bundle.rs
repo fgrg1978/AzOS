@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The signed model bundle, `.MBL`: one model, every way the machine may run
-//! it, and what each way costs.
-//!
-//! A bundle is a **manifest**, its **signature** and the **variant blobs**:
+//! Signed model bundle (`.MBL`): the manifest, its signature, and the variant blobs.
 //!
 //! ```text
 //! 0                          manifest (HEADER_BYTES + n * VARIANT_BYTES)   <- signed
@@ -11,47 +8,41 @@
 //! 8-aligned, in any order    variant blobs (a GGUF file, a SPIR-V module, a vendor blob)
 //! ```
 //!
-//! The manifest names the model, the sizes of its input and output tensors, and
-//! for each variant: the backend it runs on ([`BACKEND_GGUF`] on the CPU through
-//! this crate's engine, [`BACKEND_SPIRV`] on a GPU, [`BACKEND_VENDOR`] on an NPU),
-//! where its blob lies, the blob's SHA-256, and the **cost table** row of the
-//! variant: worst-case time (`wcet_us`), energy per run (`energy_uj`) and
-//! working memory (`mem_bytes`). It ends with the **fallback list**, the
-//! publisher's order of preference over all the variants. Everything a
-//! scheduling decision reads is under the one signature, so a bundle cannot
-//! claim a time or an energy its publisher did not sign, and the blobs are
-//! authenticated by their digests in it: a service on a small board reads the
-//! manifest (a few hundred bytes), verifies it, picks a variant and reads only
-//! that variant's blob, hashing it as it goes.
+//! The manifest names the model and the input and output sizes. Each variant
+//! records a backend ([`BACKEND_GGUF`] on the CPU through this crate,
+//! [`BACKEND_SPIRV`] on a GPU, [`BACKEND_VENDOR`] on an NPU), the blob offset,
+//! the blob's SHA-256, and a cost row: `wcet_us`, `energy_uj`, `mem_bytes`.
+//! The fallback list is the publisher's preference order. Everything a
+//! scheduling decision reads sits under that one signature, so a bundle cannot
+//! claim a time or an energy its publisher did not sign. The same digests
+//! authenticate the blobs. A small board reads the manifest (a few hundred
+//! bytes), verifies it, picks a variant, and hashes only that blob.
 //!
-//! The signature covers the manifest's exact bytes, whose first four are the
-//! magic: no `CAPS.TOML`, `CONFIG.INI` or GGUF file starts with it, so a
-//! signature made for one of them is not a signature of a bundle. The bytes are
-//! parsed **after** the signature verifies (`Manifest::open` takes the verifier
-//! and does not hand out a manifest without calling it); the only field read
-//! before is the manifest's length, bounds-checked against the one shape the
-//! magic allows.
+//! The signature covers the manifest bytes, magic included. `CAPS.TOML`,
+//! `CONFIG.INI`, and GGUF do not start with it, so a signature over one of
+//! those does not verify as a bundle. [`Manifest::open`] runs the verifier
+//! before it parses, and will not return a manifest otherwise. The length is
+//! the only field read earlier, and only against the one shape the magic allows.
 //!
-//! The crate has no dependencies, so the verifier and the hash are the
-//! caller's: the service passes `azos_topology::verify_signature` (which takes
-//! the `DSIG` as it is) over the trusted key and `azos_crypto::sha256`. All integers are little-endian.
+//! No dependencies in this crate. The caller passes
+//! `azos_topology::verify_signature` (the `DSIG` unchanged, over the trusted
+//! key) and `azos_crypto::sha256`. Integers are little-endian.
 //!
-//! The writer is `tools/image/make_mbl.py`; the one reader is the inference service
-//! (`azos_devif::infer`).
+//! Written by `tools/image/make_mbl.py`. Read by `azos_devif::infer`.
 
 /// The magic: the first four bytes of the manifest.
 pub const MAGIC: [u8; 4] = *b"AZMB";
 /// The only layout version.
 pub const VERSION: u16 = 1;
-/// Variants a bundle holds at most.
+/// Most variants one bundle may hold.
 pub const MAX_VARIANTS: usize = 8;
 /// Bytes of the manifest header, the fallback list included.
 pub const HEADER_BYTES: usize = 56;
 /// Bytes of one variant record.
 pub const VARIANT_BYTES: usize = 72;
-/// Bytes of the signature after the manifest: the `DSIG` container
-/// (`azos_crypto::sig::DSIG_FILE_MAX`: 8 bytes of magic, algorithm id and
-/// length, then the 64-byte Ed25519 signature; a test holds the two equal).
+/// Signature bytes after the manifest. Equals `azos_crypto::sig::DSIG_FILE_MAX`:
+/// 8 bytes of magic, algorithm id and length, then the 64-byte Ed25519 signature.
+/// A test holds the two constants equal.
 pub const SIG_BYTES: usize = 72;
 /// Alignment of a blob's offset in the file.
 pub const BLOB_ALIGN: u64 = 8;
@@ -100,26 +91,23 @@ pub enum Error {
     Magic,
     /// The version is not [`VERSION`].
     Version,
-    /// The signature does not verify. Nothing of the manifest was read past
-    /// its length.
+    /// The signature does not verify. No manifest field past the length was read.
     Signature,
-    /// The manifest is signed but is not a layout this reader accepts: a count
-    /// out of range, a length that does not match the counts, a reserved field
-    /// that is not zero, a fallback list that is not a permutation of the
-    /// variants, a blob out of place or overlapping another, a name that is not
-    /// ASCII, a zero size or worst-case time.
+    /// Signed, but not a shape this reader accepts: a count out of range, a length
+    /// that disagrees with it, a non-zero reserved field, a fallback list that is
+    /// not a permutation, a blob misplaced or overlapping, a non-ASCII name, or a
+    /// zero size or worst-case time.
     Layout,
     /// A blob is not the length or the digest its variant says.
     Blob,
 }
 
-/// One variant: a way to run the model and what it costs.
+/// One way to run the model, and the signed cost of doing so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Variant {
     /// `BACKEND_*`.
     pub backend: u32,
-    /// The variant's name in the replies and the cost accounting; unique in
-    /// the bundle.
+    /// Id used in replies and in the cost accounting. Unique in the bundle.
     pub id: u32,
     /// Where the blob starts in the file.
     pub blob_off: u64,
@@ -135,8 +123,8 @@ pub struct Variant {
 }
 
 impl Variant {
-    /// The blob, once its length and digest are the variant's. `blob` is
-    /// exactly the bytes at `blob_off .. blob_off + blob_len` of the file.
+    /// The blob once its length and digest match. `blob` has to be the file
+    /// bytes at `blob_off .. blob_off + blob_len`.
     pub fn check_blob<'b>(&self, blob: &'b [u8], sha256: fn(&[u8]) -> [u8; 32]) -> Result<&'b [u8], Error> {
         if blob.len() as u64 != self.blob_len || sha256(blob) != self.sha256 {
             return Err(Error::Blob);
@@ -145,7 +133,7 @@ impl Variant {
     }
 }
 
-/// What the service has to offer when it chooses a variant.
+/// Backends, memory, and time the caller still has.
 #[derive(Clone, Copy, Debug)]
 pub struct Select {
     /// The backends present, [`backend_bit`] each.
@@ -159,8 +147,7 @@ pub struct Select {
     pub low_energy: bool,
 }
 
-/// Why no variant fits. The reason is that of the variant that got furthest:
-/// the checks run backend, then memory, then time.
+/// Why nothing fit. The furthest a variant reached: backend, then memory, then time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     /// No variant runs on a backend that is present.
@@ -172,8 +159,7 @@ pub enum Refusal {
     TooSlow,
 }
 
-/// A verified, validated manifest: the bytes are the signed ones and every
-/// accessor reads inside them.
+/// Manifest after the signature check. Later reads stay inside those bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct Manifest<'a> {
     bytes: &'a [u8],
@@ -200,10 +186,9 @@ pub const fn manifest_len(n: usize) -> usize {
     HEADER_BYTES + VARIANT_BYTES * n
 }
 
-/// The bytes the manifest and its signature take, read from the first bytes of
-/// the file: magic and length only, nothing else is believed yet. A reader on
-/// a small board calls it with the first [`HEADER_BYTES`], reads that many
-/// bytes and opens the manifest with them.
+/// Size of the manifest plus its signature. Only the magic and the length are
+/// read here; nothing else is trusted yet. A small board passes the first
+/// [`HEADER_BYTES`], then reads that many bytes and hands them to [`Manifest::open`].
 pub fn signed_len(prefix: &[u8]) -> Result<usize, Error> {
     if prefix.len() < H_LEN + 4 {
         return Err(Error::Short);
@@ -212,7 +197,7 @@ pub fn signed_len(prefix: &[u8]) -> Result<usize, Error> {
         return Err(Error::Magic);
     }
     let len = le32(prefix, H_LEN) as usize;
-    // The one shape the magic allows: a whole number of 1..=MAX_VARIANTS records.
+    // The magic allows one shape: 1..=MAX_VARIANTS whole records.
     if len < manifest_len(1) || len > manifest_len(MAX_VARIANTS) || (len - HEADER_BYTES) % VARIANT_BYTES != 0 {
         return Err(Error::Layout);
     }
@@ -220,10 +205,9 @@ pub fn signed_len(prefix: &[u8]) -> Result<usize, Error> {
 }
 
 impl<'a> Manifest<'a> {
-    /// Verify and validate the manifest at the start of `file` (the whole
-    /// bundle, or its first [`signed_len`] bytes). `verify(manifest, signature)`
-    /// is the caller's check of the `DSIG` against its trusted key; it is called
-    /// before any field but the length is read.
+    /// Check the manifest at the front of `file` (the whole bundle, or the
+    /// first [`signed_len`] bytes). `verify` is the caller's `DSIG` check
+    /// against its trusted key, and it runs before any field but the length.
     pub fn open(file: &'a [u8], verify: impl FnOnce(&[u8], &[u8; SIG_BYTES]) -> bool) -> Result<Manifest<'a>, Error> {
         let total = signed_len(file)?;
         if file.len() < total {
@@ -249,13 +233,13 @@ impl<'a> Manifest<'a> {
         if usize::from(le16(b, H_NVAR)) != n || le32(b, H_RESERVED) != 0 || le32(b, H_IN) == 0 || le32(b, H_OUT) == 0 {
             return Err(Error::Layout);
         }
-        // A name: printable ASCII, then NULs, not empty.
+        // Non-empty, no spaces: `0x21..=0x7E`, then only NULs.
         let name = &b[H_NAME..H_NAME + NAME_BYTES];
         let used = name.iter().position(|&c| c == 0).unwrap_or(NAME_BYTES);
         if used == 0 || !name[..used].iter().all(|c| (0x21..=0x7E).contains(c)) || name[used..].iter().any(|&c| c != 0) {
             return Err(Error::Layout);
         }
-        // The fallback list: a permutation of the variants, then 0xFF.
+        // A permutation of the variants, then `0xFF`.
         let fb = &b[H_FALLBACK..H_FALLBACK + MAX_VARIANTS];
         let mut seen = 0u32;
         for (i, &f) in fb.iter().enumerate() {
@@ -268,7 +252,6 @@ impl<'a> Manifest<'a> {
                 return Err(Error::Layout);
             }
         }
-        // The variants.
         let blobs_from = (b.len() + SIG_BYTES) as u64;
         for i in 0..n {
             let v = self.variant(i);
@@ -285,7 +268,7 @@ impl<'a> Manifest<'a> {
             let end = v.blob_off.checked_add(v.blob_len).ok_or(Error::Layout)?;
             for j in 0..i {
                 let w = self.variant(j);
-                // Ids unique; ranges disjoint (`w`'s end cannot overflow: it was checked).
+                // Unique ids, disjoint ranges. `w`'s end cannot wrap; that add was checked when `w` was visited.
                 if w.id == v.id || (v.blob_off < w.blob_off + w.blob_len && w.blob_off < end) {
                     return Err(Error::Layout);
                 }
@@ -298,7 +281,7 @@ impl<'a> Manifest<'a> {
     pub fn name(&self) -> &'a str {
         let name = &self.bytes[H_NAME..H_NAME + NAME_BYTES];
         let used = name.iter().position(|&c| c == 0).unwrap_or(NAME_BYTES);
-        // ASCII was checked at `open`; the fallback keeps this total.
+        // `open` already required ASCII. `unwrap_or` is there so a missed check cannot panic.
         core::str::from_utf8(&name[..used]).unwrap_or("")
     }
 
@@ -340,16 +323,16 @@ impl<'a> Manifest<'a> {
         fb.iter().map(move |&i| self.variant(usize::from(i)))
     }
 
-    /// The manifest's SHA-256: the identity of this model and cost table.
-    /// `azos_devif::infer::model_ref` is the reference a client names it by.
+    /// SHA-256 over the manifest: which model, and which cost table.
+    /// `azos_devif::infer::model_ref` is the name a client uses for it.
     pub fn digest(&self, sha256: fn(&[u8]) -> [u8; 32]) -> [u8; 32] {
         sha256(self.bytes)
     }
 
-    /// The variant to run: the first of the fallback list that has its backend
-    /// present, memory free and a signed worst case inside the time left, or,
-    /// with [`Select::low_energy`], the one of those with the lowest signed
-    /// energy. `Err` says why nothing fits ([`Refusal`]).
+    /// Which variant to run. The first fallback entry with its backend present,
+    /// memory free, and a signed worst case inside the time left. With
+    /// [`Select::low_energy`], the lowest signed energy among those instead.
+    /// [`Refusal`] says why none of them fit.
     pub fn select(&self, s: &Select) -> Result<Variant, Refusal> {
         let mut best: Option<Variant> = None;
         let mut reason = Refusal::NoBackend;

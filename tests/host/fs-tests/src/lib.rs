@@ -1,25 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for `crates/fs/src/fat32.rs` and `crates/fs/src/vfs.rs`,
-//! driven against hand-built volume images.
+//! Host-side tests for `crates/fs/src/fat32.rs` and `crates/fs/src/vfs.rs`, driven against
+//! hand-built volume images.
 //!
-//! Both files are the REAL ones, pulled with `#[path]`. `vfs.rs` joined them — see the `vfs` seam note below for what had been blocking
-//! it — and with it the open/write/close path over a mounted backend, which
-//! had no test of any kind and was losing the contents of every file reopened
-//! with `O_CREAT|O_APPEND`.
+//! Both files are the REAL ones, pulled with `#[path]` against a `fs_test_drivers` shim that
+//! provides an in-memory disk, so the real parser runs, not a reimplementation of it
+//! (`tests/host/regression-tests/src/sched_tests.rs` documents what a hand-copied test costs).
 //!
-//! **WHY.** 2142 lines parsing structures that come from a disk, with no test
-//! of any kind. A FAT32 volume is attacker-controlled input the moment the
-//! robot accepts an SD card or an OTA image, and this kernel is
-//! `panic = "abort"` with `overflow-checks = true`: one bad field is a board
-//! reset, not an error. That is the same class already found in `ip.rs`, where
-//! a crafted `total_length < ihl` produced a reversed range.
-//!
-//! The module is pulled in with `#[path]` against a `fs_test_drivers` shim
-//! that provides an in-memory disk, so the **real** parser runs — not a
-//! reimplementation of it. A test that hand-copies the logic it claims to
-//! watch is the exact failure `tests/host/regression-tests/src/sched_tests.rs`
-//! documents at length.
+//! **WHY.** A FAT32 volume is attacker-controlled input the moment the robot accepts an SD card or
+//! an OTA image, and this kernel is `panic = "abort"` with `overflow-checks = true`: one bad field
+//! is a board reset, not an error. The same class was found in `ip.rs`, where a crafted
+//! `total_length < ihl` produced a reversed range.
 
 // The pulled `crates/fs` sources name the driver class crates directly
 // (`azos_drv_block::blkdev`, `azos_records::kprintln!`); both are the one
@@ -33,12 +24,11 @@ extern crate fs_test_drivers as azos_time;
 // legitimately unreferenced here. Silencing it narrowly keeps the project's
 // "warnings are failures" rule intact for everything else — including this
 // file's own code.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the harness exercises FAT32 against host disk images")]
 #[path = "../../../../crates/fs/src/fat32.rs"]
 mod fat32;
 // The boot volume's device and knobs (`fat32::BOOT`), as
 // `crates/fs/src/lib.rs` gives them: the shim disk.
-#[allow(dead_code)]
 mod fat32_dev {
     use azos_drv_block::{blkdev, partition};
     use crate::fat32::{DiscardError, VolDev};
@@ -78,13 +68,12 @@ mod fat32_dev {
 // one, so the seam needs it; `bcache_tests` below drives it directly against
 // a recording device. `dead_code`: the write-back half is exercised only from
 // the test module, not from the pulled FAT32 code.
-#[allow(dead_code)]
 #[path = "../../../../crates/fs/src/bcache.rs"]
 mod bcache;
 
 // `vfs.rs` and `fat32.rs` call the `file-census` hooks (no-ops without the
 // feature, which this suite never enables).
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the harness uses the production census for storage diagnostics")]
 #[path = "../../../../crates/fs/src/census.rs"]
 mod census;
 
@@ -102,36 +91,19 @@ use azos_drv_block::partition;
 
 // ── The `vfs` seam ───────────────────────────────────────────────
 //
-// `fat32.rs` ends with `impl crate::vfs::FileSystem for Fat32Fs` — its side of
-// the one interface the three filesystems in `crates/fs` share. This used to
-// be a hand-written MIRROR of that trait, because the real `vfs.rs` could not
-// be pulled: it opened with `use alloc::alloc::{...}`, and this suite inherits
-// `[unstable] build-std = ["core", "alloc"]` from the repository's
-// `.cargo/config.toml` (cargo config arrays are MERGED, so this crate's own
-// `build-std = []` cannot switch it off), which puts a second `alloc` next to
-// the one `std` carries:
+// `fat32.rs` ends with `impl crate::vfs::FileSystem for Fat32Fs`, its side of the interface the
+// three filesystems in `crates/fs` share; the REAL `vfs.rs` is pulled below.
 //
-//     error[E0152]: duplicate lang item in crate `alloc`: `owned_box`
-//
-// Renaming a host shim crate to `alloc` so the extern prelude satisfies the
-// import fails one error later, for the same reason:
-//
-//     error[E0464]: multiple candidates for `rmeta` dependency `alloc`
-//
-// The fix was not in `vfs.rs` and not in a shim: this crate was the ONLY
-// host-test crate in the tree without a `rust-toolchain.toml`. Every other one
-// pins stable, which does not accept `-Z` and therefore skips build-std
-// entirely. With that pin in place `extern crate alloc` is simply the
-// sysroot's `alloc` — the one `std` already links — and the REAL `vfs.rs`
-// compiles unmodified. The mirror is gone, and with it the whole class of
-// "the mirror and the trait drifted apart".
+// `extern crate alloc` is the sysroot's `alloc` that `std` links, which works because this crate's
+// `rust-toolchain.toml` pins stable and so skips the repository's `build-std`. Without the pin a
+// second `alloc` collides with it (`E0152`, `E0464`), and renaming a shim crate to `alloc` fails
+// the same way.
 extern crate alloc;
 
 // `dead_code` for the same reason as `fat32`: this suite drives the open /
 // write / close path, so the descriptor-table half of `vfs.rs` (dup,
 // owner quotas) is legitimately unreferenced here.
 // `pub`: the OTA suite runs its store over this VFS and a tmpfs mount.
-#[allow(dead_code)]
 #[path = "../../../../crates/fs/src/vfs.rs"]
 pub mod vfs;
 
@@ -139,18 +111,18 @@ pub mod vfs;
 // black box). `dead_code` for the same reason as `fat32`/`vfs` above: every
 // item here IS exercised, but only from the `#[cfg(test)]` module below, so
 // the plain (non-test) build of this lib target sees no caller at all.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises the crash log through host storage")]
 #[path = "../../../../crates/fs/src/crash_log.rs"]
 mod crash_log;
 
 // The panic record kept in reserved RAM across a warm reboot
 // (`kernel/src/pstore.rs` owns the region; this file is the format).
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises persistence through the host boot volume")]
 #[path = "../../../../crates/fs/src/pstore.rs"]
 mod pstore;
 // The page cache's backing over a `FileSystem` (storage L11): the real
 // `azos_fs::FsPageBacking`, over the `azos_mm::pager` shim's real callback.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises cache backing through the host file fixtures")]
 #[path = "../../../../crates/fs/src/pagecache.rs"]
 mod pagecache;
 #[cfg(test)]
@@ -173,7 +145,6 @@ mod swap_file;
 // the same `cap_test_sync` shim `vfs.rs` uses — no new shim needed. Pulled
 // so `TmpFs::read_at`/`write_at` run against the REAL
 // `tmpfs_read_at`/`tmpfs_write_at`, not a hand-copy of them.
-#[allow(dead_code)]
 #[path = "../../../../crates/fs/src/tmpfs.rs"]
 pub mod tmpfs;
 #[cfg(test)]
@@ -195,7 +166,7 @@ mod topology_paths;
 // them.
 #[cfg(test)]
 #[path = "../../../../userspace/services/infsrv/src/volume.rs"]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the harness wires only the filesystem paths needed by infsrv")]
 mod infsrv_paths;
 
 // The test devices that think in azvol blocks.
@@ -223,7 +194,7 @@ mod capdir;
 #[cfg(test)]
 mod beneath_defaults;
 // Where a directory listing resumes: `dir_cursor.rs`.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises cursor iteration through host fixtures")]
 #[path = "../../../../crates/fs/src/dir_cursor.rs"]
 mod dir_cursor_impl;
 #[cfg(test)]
@@ -257,7 +228,7 @@ mod envelope_delete;
 mod sync_all;
 // The removable volume (`usbvol`): a second `fat32::Vol` over a USB stick,
 // mounted beside `/fat`, run by the same FAT32 code.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises USB volume handling through host fixtures")]
 #[path = "../../../../crates/fs/src/usbvol.rs"]
 mod usbvol;
 
@@ -265,7 +236,7 @@ mod usbvol;
 mod usb_volume;
 
 // A mount served from ring 3 (Kconfig FS_EXT4_RING3), behind the real VFS.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises endpoint operations through transport stubs")]
 #[path = "../../../../crates/fs/src/endpoint.rs"]
 mod endpoint;
 #[cfg(test)]
@@ -448,17 +419,11 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `vfs::init()`, exactly once per test binary, shared across every test
-/// module that needs the RAM mounts (`/`, `/tmp`) to exist.
+/// `vfs::init()`, exactly once per test binary, shared by every test module that needs the RAM
+/// mounts (`/`, `/tmp`).
 ///
-/// It has to be ONE `Once` for the whole crate, not one per module: `FS` is
-/// a static, so `vfs::init()` runs against the same pool no matter which
-/// module calls it first, and it `.expect()`s on adding `/tmp` — a second
-/// call panics. `vfs_open_close`'s own `vfs_once()` used to call
-/// `vfs::init()` directly with a module-local `Once`; that was safe only
-/// because it was the sole caller. `inode_leak` below needs the same root
-/// without the FAT32 mount `vfs_once()` also sets up, so the `Once` moved
-/// here instead of being duplicated.
+/// ONE `Once` for the whole crate: `FS` is a static and `vfs::init()` `.expect()`s on adding
+/// `/tmp`, so a second call panics.
 #[cfg(test)]
 fn vfs_root_once() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -469,18 +434,11 @@ fn vfs_root_once() {
 /// unmount first (if mounted), install `img` into the shim disk, then drop
 /// every cached sector.
 ///
-/// **Why the unmount matters now, and did not before.** `fat32_mount()`
-/// early-outs when `mounted` is already true (U09-3 — the fix for
-/// `fat32_mount_volume()` re-mounting and replaying the journal on every
-/// log open). Every test in this crate shares ONE process-wide `FAT32`
-/// static, so without an explicit unmount between images, every test after
-/// the first "swap" silently kept the PREVIOUS volume's geometry — a
-/// rejection test's bad BPB was never even parsed, and it passed by
-/// accident (`Ok(())` from the early-out, not from validation). This is not
-/// a test-only convenience: production has no automatic "the card changed"
-/// detection either, so a real remount needs exactly this sequence
-/// — unmount, THEN mount the new medium — and modelling a swap as anything
-/// less here would test a discipline nothing enforces.
+/// **The unmount matters.** `fat32_mount()` early-outs when `mounted` is already true (U09-3) and
+/// every test shares ONE process-wide `FAT32` static, so without an unmount between images a
+/// rejection test's bad BPB was never parsed and it passed by accident (`Ok(())` from the
+/// early-out). Production has no automatic "the card changed" detection either: a real remount is
+/// unmount, THEN mount.
 #[cfg(test)]
 fn swap_medium(img: Vec<u8>) {
     let _ = fat32::fat32_unmount(fat32::Volume::assume_mounted());
@@ -513,20 +471,11 @@ mod mount_tests {
 
     /// Install an image AND drop the sector cache.
     ///
-    /// **Without the invalidation these tests are worthless, and they said so
-    /// loudly.** `read_sector` keeps an LRU sector cache; the first test mounts
-    /// a good volume and caches sector 0, and every later `disk_load` then has
-    /// its BPB ignored in favour of the cached one. Four rejection tests
-    /// "failed" with `left: Ok(())` — the mount succeeding on a corrupt image
-    /// — because they were never given the corrupt image at all. Each of them
-    /// passed in isolation, which is precisely how this kind of contamination
-    /// hides.
-    ///
-    /// Worth writing down beyond the test fix: the cache has no notion of the
-    /// medium changing. `fat32_cache_invalidate` is per-sector and nothing
-    /// calls it on mount, so swapping a card without unmounting would read the
-    /// old volume's sectors. Not a defect for a robot with a soldered-in card,
-    /// and not something to discover on the bench.
+    /// **Without the invalidation these tests are worthless.** `read_sector` keeps an LRU sector
+    /// cache, so a later `disk_load` had its BPB ignored in favour of the cached one, and four
+    /// rejection tests failed with `left: Ok(())` because they were never given the corrupt image.
+    /// The cache has no notion of the medium changing: `fat32_cache_invalidate` is per-sector and
+    /// nothing calls it on mount.
     use super::serial;
 
     fn load(img: Vec<u8>) {
@@ -619,14 +568,11 @@ mod mount_tests {
 
     /// **`num_fats = 0` is not a volume, it is a lever on the cycle bound.**
     ///
-    /// Every other BPB check passes: with zero FAT
-    /// copies `data_start == rsvd`, small and valid, while `fat_sz32` stays
-    /// free to inflate `chain_walk_limit` (`fat_sz32 * 128`) toward
-    /// `u32::MAX`. A self-cycling FAT entry then spins a chain walker about
-    /// 4e9 times with every read served from the sector cache — no I/O to
-    /// slow it, no yield — which is a hart wedged for minutes and a watchdog
-    /// reset. On a robot that is a physical-safety event, reachable by
-    /// writing a card.
+    /// Every other BPB check passes: with zero FAT copies `data_start == rsvd` stays small and
+    /// valid, while `fat_sz32` still inflates `chain_walk_limit` (`fat_sz32 * 128`) toward
+    /// `u32::MAX`. A self-cycling FAT entry then spins a chain walker about 4e9 times out of the
+    /// sector cache, with no I/O and no yield: a hart wedged for minutes and a watchdog reset,
+    /// reachable by writing a card.
     #[test]
     fn rejects_a_bpb_claiming_zero_fat_copies() {
         let _g = serial();
@@ -738,25 +684,15 @@ mod mount_tests {
         assert_eq!(fat32::fat32_mount(), Ok(()), "fs_info=0xFFFF (unused) must still mount");
     }
 
-    /// **U09-3 — mounting an already-mounted volume must not re-run journal
-    /// recovery.** A device-read-count assertion does not discriminate this:
-    /// `read_sector`'s own cache already suppresses a repeat read of sector
-    /// 0, early-out or not. And a PENDING entry with any `op_type` OTHER
-    /// than `OVERWRITE` is just discarded by recovery regardless of how many
-    /// times it runs (the `ALLOC`-frees-a-live-cluster bug this suite's
-    /// `a_hostile_pending_journal_entry_does_not_free_a_live_cluster` pins
-    /// was already fixed by discarding, not by this front) — so the ONLY
-    /// `op_type` recovery ACTS on, `OVERWRITE`, is the one that has to be
-    /// used here to discriminate anything.
+    /// **U09-3 — mounting an already-mounted volume must not re-run journal recovery.** Only a
+    /// PENDING `OVERWRITE` entry discriminates: a device-read count does not (`read_sector`'s cache
+    /// suppresses the repeat read of sector 0 anyway) and recovery just discards any other
+    /// `op_type`.
     ///
-    /// Modelled: plant a PENDING `OVERWRITE` journal entry via `disk_poke`
-    /// (bypassing this driver — standing in for a writer on ANOTHER hart
-    /// having just written it) whose `fat_value` (the "old chain to free")
-    /// names a cluster that is actually a DIFFERENT, live, unrelated file's
-    /// chain — the exact shape of "freeing a chain a writer is about to
-    /// link" the audit warns about, made concrete as "freeing a chain that
-    /// is currently in use". If a redundant `fat32_mount()` replays it, that
-    /// cluster gets freed; if the early-out fires, it does not.
+    /// Modelled: plant a PENDING `OVERWRITE` entry via `disk_poke` (bypassing this driver, standing
+    /// in for a writer on ANOTHER hart) whose `fat_value` names a DIFFERENT, live file's chain. If
+    /// a redundant `fat32_mount()` replays it, that cluster is freed; if the early-out fires, it is
+    /// not.
     #[test]
     fn a_second_mount_while_already_mounted_does_not_replay_a_concurrent_overwrite() {
         let _g = serial();
@@ -882,18 +818,13 @@ mod mount_tests {
 
     /// **A hostile journal must not move a single FAT byte.**
     ///
-    /// `fat32_journal_recover` runs automatically
-    /// inside the mount and used to honour a PENDING entry with
-    /// `op_type == JOURNAL_OP_ALLOC` by writing 0 over that cluster's FAT
-    /// entry — in every FAT copy, before userspace exists. LBA 1 is inside
-    /// the volume an adversary rewrites, so the cluster was theirs to choose:
-    /// naming a cluster of a live file freed it, deterministically, on every
-    /// boot, and the next allocation crossed two chains.
+    /// `fat32_journal_recover` runs inside the mount and used to honour a PENDING entry with
+    /// `op_type == JOURNAL_OP_ALLOC` by writing 0 over that cluster's FAT entry, in every FAT copy,
+    /// before userspace exists. LBA 1 is inside the volume an adversary rewrites, so naming a
+    /// cluster of a live file freed it on every boot and the next allocation crossed two chains.
     ///
-    /// No production path ever writes `ALLOC` (the writers use `WRITE_DIR`
-    /// and `UNLINK`), so the only possible author of such an entry was the
-    /// attacker. This plants exactly that entry and asserts the FAT is
-    /// untouched.
+    /// No production path writes `ALLOC` (the writers use `WRITE_DIR` and `UNLINK`), so this plants
+    /// exactly that entry and asserts the FAT is untouched.
     #[test]
     fn a_hostile_pending_journal_entry_does_not_free_a_live_cluster() {
         let _g = serial();
@@ -1015,19 +946,13 @@ mod read_path {
 
     /// **A self-referential FAT entry must terminate the walk.**
     ///
-    /// `FAT[3] = 3` is the cycle `chain_walk_limit` exists to stop, and the
-    /// driver's own comment says why it is not merely slow: the FAT sector sits
-    /// in the sector cache, so the spin does **no I/O and never yields** — it
-    /// is a hard hang of whichever hart serviced a ring-3 `open()`. The volume
-    /// is exported over USB mass storage, so anyone with physical access can
-    /// write that entry.
+    /// `FAT[3] = 3` is the cycle `chain_walk_limit` stops. The FAT sector sits in the sector cache,
+    /// so the spin does **no I/O and never yields**: a hard hang of whichever hart serviced a
+    /// ring-3 `open()`, and the volume is exported over USB mass storage.
     ///
-    /// **Measured, not assumed:** removing the guard does *not* hang this test.
-    /// `fat32_read_chain` also stops at `out_buf.len()`, so the caller's buffer
-    /// bounds the walk on its own — the guard is the second line, and the one
-    /// that matters for `fat32_lookup_root`, which walks a directory chain with
-    /// no output buffer to run out of. A first version of this comment claimed
-    /// the hang; disabling the guard produced a clean pass instead.
+    /// **Measured:** removing the guard does *not* hang this test, because `fat32_read_chain` also
+    /// stops at `out_buf.len()`. The guard is the second line, and the one that matters for
+    /// `fat32_lookup_root`, which walks a directory chain with no output buffer to run out of.
     #[test]
     fn a_self_referential_cluster_does_not_loop_forever() {
         let _g = serial();
@@ -1064,17 +989,11 @@ mod read_path {
     /// interpreting *file data* as FAT entries — an information leak, and a way
     /// to steer later walks anywhere on the medium.
     ///
-    /// **The geometry here is doing real work.** A first version used the
-    /// default `Geom` and asserted `n == 0` for clusters like 100_000. It
-    /// passed — and would have passed on a kernel with no bounds at all,
-    /// because those clusters map to sectors outside the 256-sector image and
-    /// the *shim disk* refused the read. Verified by deleting the bound: the
-    /// test stayed green.
-    ///
-    /// So `fat_sz32 = 1` shrinks the FAT to 128 entries while the image still
-    /// holds ~220 clusters. Cluster 150 is therefore addressable on the medium
-    /// but outside the table: the first cluster's data is read, and the walk
-    /// must then stop because `fat32_next_cluster` refuses to look it up.
+    /// **The geometry here is doing real work.** With the default `Geom`, clusters like 100_000 map
+    /// outside the 256-sector image and the *shim disk* refused the read, so the test stayed green
+    /// with the bound deleted. `fat_sz32 = 1` shrinks the FAT to 128 entries while the image still
+    /// holds ~220 clusters: cluster 150 is addressable on the medium but outside the table, so the
+    /// walk must stop because `fat32_next_cluster` refuses to look it up.
     #[test]
     fn a_cluster_beyond_the_fat_cannot_extend_the_walk() {
         let _g = serial();
@@ -1173,20 +1092,15 @@ mod write_path {
         assert_eq!(fat32::fat32_mount(), Ok(()), "the fixture must mount");
     }
 
-    /// **Finding A, verified CLOSED — not a bug, and now a fact instead of a
-    /// comment.** `fat32_alloc_cluster` scans clusters in ascending order,
-    /// and `fat32_write_fat_entry` (called with `?`) refuses to mark any
-    /// cluster `>= chain_walk_limit(fat_sz32, data_clusters)`. Every
-    /// in-range cluster number (2..limit) sorts below every out-of-range
-    /// one, so the scan always exhausts the legitimate range before it can
-    /// reach an illegitimate free entry: "no free cluster in range" and
-    /// "the first free entry found is out of range" are the same event on
-    /// this volume, and both correctly return `Err(())`.
+    /// **Finding A, verified CLOSED: not a bug, and now a fact.** `fat32_alloc_cluster` scans
+    /// clusters in ascending order and `fat32_write_fat_entry` (called with `?`) refuses to mark
+    /// any cluster `>= chain_walk_limit(fat_sz32, data_clusters)`. Every in-range cluster sorts
+    /// below every out-of-range one, so "no free cluster in range" and "the first free entry found
+    /// is out of range" are the same event, and both return `Err(())`.
     ///
-    /// This test fills every in-range cluster (2..210) and leaves only the
-    /// out-of-range tail (210..1024, `fat_sz32=8` gives 1024 FAT entries)
-    /// free, then asserts the allocator refuses rather than handing one
-    /// back.
+    /// Fills every in-range cluster (2..210), leaves only the out-of-range tail (210..1024;
+    /// `fat_sz32=8` gives 1024 FAT entries) free, and asserts the allocator refuses rather than
+    /// handing one back.
     #[test]
     fn alloc_cluster_never_hands_out_a_cluster_past_the_data_region() {
         let _g = serial();
@@ -1295,21 +1209,16 @@ mod write_path {
         );
     }
 
-    /// **Finding C — the big one, and the only one reachable on a wholly
-    /// legitimate volume through nothing but the public API.** No
-    /// adversarial image is needed: an ordinary file, an unlink, a second
-    /// ordinary file, and a `seek` past its own end-of-file reproduce it.
+    /// **Finding C — the only one reachable on a wholly legitimate volume through the public API.**
+    /// An ordinary file, an unlink, a second ordinary file, and a `seek` past its own end-of-file
+    /// reproduce it.
     ///
-    /// File A occupies two clusters of a recognizable pattern. Unlinking it
-    /// frees both, in ascending order. File B's first (whole, aligned)
-    /// write happens to zero its own first cluster as a side effect of the
-    /// existing "nothing to preserve" fast path — that case was never
-    /// buggy. What was buggy is the SECOND: seeking to file offset 600 and
-    /// writing one byte lands `chain_nth_or_extend` on A's *second*
-    /// cluster — still carrying A's pattern — at a **mid-sector** offset
-    /// (88). The old code read that sector, zeroed only the tail from
-    /// offset 88 onward, and left the head — file bytes [512, 600), the
-    /// actual hole — as A's leftover 0x5A, not zero.
+    /// File A occupies two clusters of a recognizable pattern; unlinking frees both. File B's first
+    /// (whole, aligned) write zeroes its own first cluster (the "nothing to preserve" fast path,
+    /// never buggy). The SECOND write seeks to offset 600 and writes one byte, landing
+    /// `chain_nth_or_extend` on A's *second* cluster, still carrying A's pattern, at a
+    /// **mid-sector** offset (88). The old code zeroed only the tail from offset 88 and left file
+    /// bytes [512, 600), the actual hole, as A's leftover 0x5A.
     #[test]
     fn a_seek_past_eof_hole_reads_as_zero_not_the_previous_tenants_data() {
         let _g = serial();
@@ -1363,27 +1272,16 @@ mod write_path {
 
     /// **The write-path audit's open finding, closed.**
     ///
-    /// `write_file_at_in`'s overwrite path used to free the old chain and
-    /// unlink the old dirent BEFORE writing any journal record of the
-    /// overwrite. A crash in that window left NOTHING on disk to say an
-    /// overwrite had even been attempted — not a corrupted file, an
-    /// *invisible* one: `fat32_journal_recover` would see an EMPTY journal
-    /// (the old unlink's own PENDING/COMMITTED cycle had already cleared
-    /// it) and do nothing, so the file was simply gone.
+    /// `write_file_at_in`'s overwrite path used to free the old chain and unlink the old dirent
+    /// BEFORE journaling the overwrite. A crash in that window left an *invisible* file:
+    /// `fat32_journal_recover` saw an EMPTY journal (the unlink's own PENDING/COMMITTED cycle had
+    /// cleared it) and the file was simply gone.
     ///
-    /// This drives the real, public `write_file_at_in` end to end and
-    /// injects a device-write failure at an exact, counted point: right
-    /// after the new chain is fully allocated and written and the
-    /// compound-overwrite journal entry becomes durable (4 writes: 2 FAT
-    /// copies to mark the new cluster allocated, 1 data-cluster write, 1
-    /// journal-sector write) — but before the old dirent is touched or the
-    /// old chain is freed. That is the crash the fix's ordering targets:
-    /// the journal record must exist before anything about the old file is
-    /// disturbed.
-    ///
-    /// After the simulated crash, remounting must run recovery and produce
-    /// a fully consistent NEW file — not lose it, not double-free the old
-    /// chain, not leave a dangling FAT reference.
+    /// Drives the real `write_file_at_in` and injects a device-write failure at a counted point:
+    /// after the new chain is written and the compound-overwrite journal entry is durable (4
+    /// writes: 2 FAT copies, 1 data cluster, 1 journal sector), before the old dirent is touched or
+    /// the old chain freed. After the simulated crash, remounting must recover a fully consistent
+    /// NEW file: not lose it, not double-free the old chain, not leave a dangling FAT reference.
     #[test]
     fn overwrite_crash_after_journal_pending_recovers_the_new_file_instead_of_losing_it() {
         let _g = serial();
@@ -1725,15 +1623,11 @@ mod vfs_backend {
 
 /// **The VFS open/write/close path over a mounted backend.**
 ///
-/// The three `vfs_backend` tests above check the FAT32 side of the seam in
-/// isolation: `key_for`, `stat`, `read_all`. Nothing checked what `vfs_open`
-/// and `vfs_close` DO with those calls, and that is where a file's contents
-/// were being thrown away — `path_lookup` returns `NO_IDX` for every
-/// backend-mounted path, so `O_CREAT` always took the create branch and built
-/// an EMPTY proxy inode, and `vfs_close` then wrote that proxy over the whole
-/// file. An `O_CREAT|O_APPEND` reopen therefore discarded everything already
-/// in the file. `/fat/CRASH.LOG` is opened exactly that way by the panic
-/// handler, so the log held one panic: the most recent.
+/// The three `vfs_backend` tests above check the FAT32 side of the seam in isolation; nothing
+/// checked what `vfs_open` and `vfs_close` DO with those calls. `path_lookup` returns `NO_IDX` for
+/// every backend-mounted path, so `O_CREAT` always built an EMPTY proxy inode and `vfs_close` wrote
+/// it over the whole file: an `O_CREAT|O_APPEND` reopen discarded everything already in the file.
+/// The panic handler opens `/fat/CRASH.LOG` that way, so the log held only the most recent panic.
 #[cfg(test)]
 mod vfs_open_close {
     use super::{crash_log, fat32, image::*, serial, vfs};
@@ -2136,20 +2030,15 @@ mod vfs_open_close {
         assert_eq!(vfs::vfs_close(&mut t, again), 0);
     }
 
-    /// **An append open that CANNOT load the existing file must refuse, not
-    /// replace it.**
+    /// **An append open that CANNOT load the existing file must refuse, not replace it.**
     ///
-    /// `try_backend_open` answers `NO_IDX` for three different reasons: the
-    /// file is absent, it is bigger than `MAX_FAT32_PROXY_BYTES`, or the heap
-    /// could not hold it. Only the first may fall through to the create path.
-    /// The first cut of this fix fell through on all three — so a crash log
-    /// that had grown past the 8 MiB proxy cap was still replaced by an empty
-    /// proxy and written back over, which is the very loss the fix exists to
-    /// stop, on the path where the history is most valuable.
+    /// `try_backend_open` answers `NO_IDX` when the file is absent, bigger than
+    /// `MAX_FAT32_PROXY_BYTES`, or too big for the heap; only the first may fall through to the
+    /// create path. The first cut fell through on all three, so a crash log grown past the 8 MiB
+    /// proxy cap was replaced by an empty proxy and written back over.
     ///
-    /// A directory entry claiming `MAX_FAT32_PROXY_BYTES + 1` reproduces it
-    /// without an 8 MiB fixture: the size the VFS believes comes from that
-    /// entry, and the cap is checked against it before any allocation.
+    /// A directory entry claiming `MAX_FAT32_PROXY_BYTES + 1` reproduces it without an 8 MiB
+    /// fixture: the cap is checked against that size before any allocation.
     #[test]
     fn an_append_open_of_a_large_file_opens_it_in_place_untouched() {
         let _g = serial();
@@ -2197,18 +2086,14 @@ mod vfs_open_close {
 
     // ── `/fat/CRASH.LOG` rotation (`crates/fs/src/crash_log.rs`) ───────────
     //
-    // The DECISION (`plan_rotation`) is pure — bare integers, no fixture —
-    // and covered first, on its own. The MECHANISM (`record_entry_with_cap`)
-    // is covered against the real `vfs`/`fat32` this suite already pulls,
-    // reusing `fresh_volume`/`on_disk`/`serial` above: the same independent
-    // oracle (reading back through the FAT32 backend, not through another
-    // `vfs_open`) that `vfs_open_close`'s own tests use, so a bug that lost
-    // bytes cannot hide behind the same proxy machinery under test.
+    // The DECISION (`plan_rotation`) is pure and covered first. The MECHANISM
+    // (`record_entry_with_cap`) runs against the real `vfs`/`fat32`, reusing
+    // `fresh_volume`/`on_disk`/`serial` above and reading back through the FAT32 backend rather
+    // than another `vfs_open`, so a bug that lost bytes cannot hide behind the proxy under test.
     //
-    // `record_entry_with_cap` takes the cap as an argument specifically so
-    // these tests can use a cap of a few hundred bytes rather than the real
-    // `CRASH_LOG_CAP` (64 KiB) — `record_entry` (no `_with_cap`) is the
-    // fixed-cap call `kernel/src/panic.rs` actually uses.
+    // `record_entry_with_cap` takes the cap as an argument so tests can use a few hundred bytes
+    // instead of `CRASH_LOG_CAP` (64 KiB); `kernel/src/panic.rs` calls the fixed-cap
+    // `record_entry`.
 
     /// Pure decision, no fixture: comfortably under the cap.
     #[test]
@@ -2311,19 +2196,15 @@ mod vfs_open_close {
         );
     }
 
-    /// **The ordering property the whole policy exists for.** The root
-    /// directory is filled AND the volume left with a single free cluster, so
-    /// creating `/fat/CRASH.OLD` (a NEW name) cannot succeed — its dirent
-    /// needs a directory extension the volume has no cluster for — while
-    /// `/fat/CRASH.LOG` — an EXISTING entry, rewritten in place rather than
-    /// newly named — needs no free directory slot at all. That is a real
-    /// failure mode (a full volume), not a disk-write-failure injection that
-    /// would also have failed the write this test needs to succeed.
+    /// **The ordering property the whole policy exists for.** The root directory is filled AND the
+    /// volume left with a single free cluster, so creating `/fat/CRASH.OLD` (a NEW name) cannot
+    /// succeed: its dirent needs a directory extension the volume has no cluster for.
+    /// `/fat/CRASH.LOG`, an EXISTING entry rewritten in place, needs no free directory slot. A real
+    /// failure mode (a full volume), not a write-failure injection that would also fail the write
+    /// this test needs to succeed.
     ///
-    /// A full root ALONE is not a failure:
-    /// the whole-file write now extends the root's chain like `dir_insert`
-    /// does, which this row used to rely on NOT happening. The one free
-    /// cluster is also what the copy's failed create must hand back: the
+    /// A full root ALONE is not a failure: the whole-file write extends the root's chain like
+    /// `dir_insert`. The one free cluster is also what the copy's failed create must hand back: the
     /// new entry's own write takes it.
     #[test]
     fn record_rotation_copy_failure_still_writes_the_new_entry() {
@@ -2666,20 +2547,14 @@ mod inode_leak {
 
 /// **The signed topology files must be reachable by the names a loader opens.**
 ///
-/// `crates/fs/src/fat32.rs` matches short 8.3 names only. `crates/core/topology`
-/// used to document its sidecars as `CAPS.TOML.SIG` / `SCHED.TOML.SIG`, and the
-/// data files as `CAPS.TOML` / `SCHED.TOML`: all four fail 8.3 (a four-letter
-/// extension, and two dots), and `mcopy` stores them under generated short
-/// names (`CAPS~1.TOM`, `CAPSTO~1.SIG`, ...) that nothing would ever look up.
-/// Nothing loads them today — the kernel installs `default_minimal()` — so the
-/// failure would have surfaced as a silent "file not found" on the day a real
-/// loader was wired.
+/// `crates/fs/src/fat32.rs` matches short 8.3 names only. `crates/core/topology` once documented
+/// its files as `CAPS.TOML(.SIG)` / `SCHED.TOML(.SIG)`: all four fail 8.3 (a four-letter extension,
+/// two dots), and `mcopy` stores them under generated short names (`CAPS~1.TOM`, ...) that nothing
+/// would look up, a silent "file not found" the day a real loader was wired.
 ///
-/// The volume is built by the SAME tools and the same `mkfs.fat` command line
-/// as the Makefile's disk recipes, not by `image::build`: the property is about
-/// what real tools write, and a hand-built directory entry would only encode
-/// this file's belief about them. A missing tool FAILS the test rather than
-/// skipping it — a skipped row reads as green.
+/// The volume is built by the SAME tools and `mkfs.fat` command line as the Makefile's disk
+/// recipes, not by `image::build`: the property is about what real tools write. A missing tool
+/// FAILS the test rather than skipping it, since a skipped row reads as green.
 #[cfg(test)]
 mod topology_paths_on_a_real_volume {
     use super::{fat32, serial, topology_paths as tp, vfs};
@@ -7647,18 +7522,12 @@ mod fuzz_regressions {
         assert_eq!(free(), before, "a failed create kept clusters");
     }
 
-    /// The fuzzer's volume (`regressions/fat32_image/root-fat-entry-reserved`,
-    /// Gate tag 4b457f6f: "create+unlink changed the free-cluster
-    /// count", 200 vs 201): the root directory's first FAT entry holds the
-    /// reserved value 1. That is not a free entry, so it is not in the free
-    /// count, and it ends the root's chain; the rename's dirent extends the
-    /// root by ONE fresh cluster, relinking the first. Create, rename and
-    /// unlink therefore cost exactly that one cluster. The crash was the
-    /// harness counting the root's first cluster as freed-then-taken (its
-    /// arm for a FAT that marks the root free); `root_took` now counts what
-    /// was free before.
-    /// **Canary:** skip `fat32_free_chain` in `Fat32Fs::unlink`: `left`
-    /// is six clusters short.
+    /// The fuzzer's volume (`regressions/fat32_image/root-fat-entry-reserved`): the root
+    /// directory's first FAT entry holds the reserved value 1. That is not a free entry, so it is
+    /// not in the free count, and it ends the root's chain; the rename's dirent extends the root by
+    /// ONE fresh cluster, relinking the first. Create, rename and unlink therefore cost exactly
+    /// that one cluster. `root_took` counts what was free before.
+    /// **Canary:** skip `fat32_free_chain` in `Fat32Fs::unlink`: `left` is six clusters short.
     #[test]
     fn a_root_whose_fat_entry_is_reserved_grows_by_one_cluster_and_leaks_none() {
         let _g = serial();
@@ -7679,18 +7548,13 @@ mod fuzz_regressions {
         assert_eq!(free(), before, "create+rename+unlink must leave the free count as it was");
     }
 
-    /// The fuzzer's volume (`regressions/fat32_image/root-chain-through-free-entry`,
-    /// full gate on 4d3f71e0: "create+unlink changed the free-cluster count",
-    /// 208 vs 204). The root's chain is 2 -> 5 and FAT[5] is 0, so the
-    /// create's chain (3..=8) takes cluster 5 and, while the file lives, the
-    /// root's chain runs through it. The driver's count was right all along:
-    /// the harness read the FAT from the medium while the write-back cache
-    /// (Kconfig `FS_WRITEBACK`) still held the unlink's freed
-    /// entries, saw the root as 2 -> 5 -> 6 -> 7 -> 8, and counted four
-    /// clusters of growth. It now syncs before it reads the medium. Pinned
-    /// here: the driver's count, and the medium agreeing with it after a sync.
-    /// **Canary:** skip `fat32_free_chain` in `Fat32Fs::unlink`: the count
-    /// is six clusters short.
+    /// The fuzzer's volume (`regressions/fat32_image/root-chain-through-free-entry`). The root's
+    /// chain is 2 -> 5 and FAT[5] is 0, so the create's chain (3..=8) takes cluster 5 and, while
+    /// the file lives, the root's chain runs through it. The driver's count is right; the harness
+    /// must sync before it reads the FAT from the medium, because the write-back cache (Kconfig
+    /// `FS_WRITEBACK`) still holds the unlink's freed entries and the root would read as 2 -> 5 ->
+    /// 6 -> 7 -> 8. Pinned: the driver's count, and the medium agreeing with it after a sync.
+    /// **Canary:** skip `fat32_free_chain` in `Fat32Fs::unlink`: the count is six clusters short.
     #[test]
     fn a_root_chain_through_a_free_entry_leaks_none_and_the_medium_agrees_after_sync() {
         let _g = serial();

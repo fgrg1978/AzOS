@@ -1,19 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for `pure.rs` of the relibc `azos` platform module.
-//!
-//! The file under test is pulled in with `#[path]`, so it is the code that ships
-//! in `libc.a`. What these tests cannot reach is every call into the kernel
-//! (`fs.rs`, `proc.rs`, `mem.rs` ...): those need a boot and are listed with the
-//! front's open items.
-//!
+//! Host tests for `pure.rs` of the relibc `azos` platform, pulled in with `#[path]` so it is the code that ships in `libc.a`. Kernel calls (`fs.rs`, `proc.rs`, `mem.rs`) need a boot and are out of reach here.
 //! Each property is checked by a function that takes the implementation, and a
-//! canary: a deliberately wrong implementation of the same function that the
-//! check must reject, so a check that passes everything does not pass.
+//! canary: a deliberately wrong implementation of the same function that the check must reject.
 
 extern crate alloc;
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The libc conversion helpers are exercised only under cfg(test)")]
 #[path = "../../../../userspace/lib/relibc-azos/overlay/src/platform/azos/pure.rs"]
 mod pure;
 
@@ -76,7 +69,6 @@ mod tests {
 
     #[test]
     fn normalize_canary_a_dotdot_that_climbs_is_caught() {
-        // A mutant that leaves `..` in the path (never pops) must be rejected.
         fn never_pops(base: &[u8], path: &[u8], max: usize) -> Result<Vec<u8>, PathError> {
             let mut out = Vec::new();
             for chunk in [if path.first() == Some(&b'/') { &b""[..] } else { base }, path] {
@@ -138,7 +130,6 @@ mod tests {
             assert!(wifexited(s) && !wifsignaled(s), "exit {code}");
             assert_eq!(wexitstatus(s), code);
         }
-        // The kernel's ends, each read as the signal a POSIX parent is told.
         let kills = [
             (ExitNote::Faulted(FaultKind::Segv), 11),
             (ExitNote::Faulted(FaultKind::Ill), 4),
@@ -161,9 +152,7 @@ mod tests {
 
     type Step = fn(isize, bool) -> WaitStep;
 
-    /// `waitpid` over the domain wait: a pid is a reap, `TimedOut` is "not
-    /// yet" (0 under `WNOHANG`, ask again otherwise), and any other status is
-    /// a failure whose errno is the status table's, never a pid.
+    /// `waitpid` over the domain wait: a pid is a reap, `TimedOut` is "not yet" (0 under `WNOHANG`, ask again otherwise), and any other status is a failure whose errno is the status table's, never a pid.
     fn check_wait_step(step: Step) -> Result<(), &'static str> {
         let not_child = azos_abi::error::Status::NotChild.to_syscall_ret() as isize;
         let interrupted = azos_abi::error::Status::Interrupted.to_syscall_ret() as isize;
@@ -240,9 +229,7 @@ mod tests {
             .collect()
     }
 
-    /// What reading a directory from its snapshot must do: resume at `first`,
-    /// stop at the end, stop at the last whole record that fits, refuse a buffer
-    /// that holds not even one.
+    /// Resume at `first`, stop at the end or at the last whole record that fits, and refuse a buffer that holds not even one.
     fn check_pack(f: Pack) -> Result<(), alloc::string::String> {
         let e = snapshot();
         let mut buf = alloc::vec![0u8; 512];
@@ -311,9 +298,7 @@ mod tests {
         assert_eq!(futex_timeout(u64::MAX, 0), Some(u64::MAX));
     }
 
-    /// Every native status has the errno the Linux personality gives it: one
-    /// translation, kept in two crates because relibc cannot depend on the
-    /// personality's.
+    /// Every native status has the errno the Linux personality gives it. One translation, kept in two crates because relibc cannot depend on the personality's.
     #[test]
     fn the_errno_of_every_status_is_the_linux_personalitys() {
         use azos_abi::error::Status;
@@ -329,8 +314,7 @@ mod tests {
         assert_eq!(azos_linux_abi::errno_from_native(-1, 1), -(errno_of_native(-1) as i64));
     }
 
-    /// A word that names no native status is `EIO`, not passed through as
-    /// the errno of the same number.
+    /// A word that names no native status is `EIO`, not the errno of that same number.
     #[test]
     fn an_unmapped_native_word_is_eio() {
         use azos_abi::error::Status;
@@ -357,9 +341,7 @@ mod child_roles {
     use crate::pure::{child_fd, ChildFd, CHILD_FDS};
     use azos_abi::ushell::Role;
 
-    /// **Canary.** Map descriptor 0 with the console to `Console` instead of
-    /// `ConsoleIn`: a child that should read the terminal gets only the
-    /// console's write streams, and the first assertion goes red.
+    /// **Canary.** Mapping descriptor 0 with the console to `Console` instead of `ConsoleIn` hands a reading child only the write streams, and the first assertion goes red.
     #[test]
     fn descriptors_become_roles_and_the_console_becomes_a_lend_or_a_flag() {
         assert_eq!(child_fd(0, true), Some(ChildFd::ConsoleIn));
@@ -375,6 +357,101 @@ mod child_roles {
         for fd in 0..CHILD_FDS {
             let Some(ChildFd::Role(r)) = child_fd(fd, false) else { panic!("fd {fd}") };
             assert_eq!(r.linux_fd(), Some(fd), "the runtime numbers it back");
+        }
+    }
+}
+
+#[cfg(test)]
+use azos_crng::user as rand;
+#[cfg(test)]
+#[path = "../../../../userspace/lib/relibc-azos/overlay/src/platform/azos/random.rs"]
+mod random;
+
+#[cfg(test)]
+mod getrandom_tests {
+    use super::{rand::Error, random::getrandom};
+    use azos_linux_abi::{
+        errno::{EAGAIN, EINVAL, EPERM},
+        random::{GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM},
+    };
+
+    #[test]
+    fn weak_seed_respects_policy() {
+        for fail_closed in [false, true] {
+            for flags in [0, GRND_RANDOM, GRND_INSECURE] {
+                for nonblock in [0, GRND_NONBLOCK] {
+                    let mut buf = [0; 31];
+                    let result = getrandom(
+                        &mut buf,
+                        flags | nonblock,
+                        fail_closed,
+                        |_| Err(Error::NotSeeded),
+                        |out| {
+                            out.fill(0x5a);
+                            Ok(false)
+                        },
+                    );
+                    if flags == GRND_INSECURE && !fail_closed {
+                        assert_eq!(result, Ok(buf.len()));
+                        assert_eq!(buf, [0x5a; 31]);
+                    } else {
+                        assert_eq!(result, Err(EAGAIN as i32));
+                        assert_eq!(buf, [0; 31]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fill_returns_exact_count() {
+        let mut buf = [0xa5; 302];
+        let result = getrandom(
+            &mut buf[1..301],
+            GRND_RANDOM,
+            false,
+            |out| {
+                out.fill(0x42);
+                Ok(())
+            },
+            |_| unreachable!(),
+        );
+        assert_eq!(result, Ok(300));
+        assert_eq!(&buf[1..301], &[0x42; 300]);
+        assert_eq!((buf[0], buf[301]), (0xa5, 0xa5));
+    }
+
+    #[test]
+    fn probe_propagates_draw_errors() {
+        for len in [0, 8] {
+            let mut buf = [0; 8];
+            let out = &mut buf[..len];
+            for (error, errno) in [(Error::Busy, EAGAIN), (Error::NotSeeded, EAGAIN), (Error::NoKey, EPERM)] {
+                for flags in [0, GRND_INSECURE] {
+                    assert_eq!(
+                        getrandom(out, flags, false, |_| Err(error), |_| Err(error)),
+                        Err(errno as i32)
+                    );
+                }
+            }
+            assert_eq!(getrandom(out, 0, true, |_| Ok(()), |_| unreachable!()), Ok(len));
+        }
+    }
+
+    #[test]
+    fn invalid_flags_skip_draw() {
+        for flags in [
+            8,
+            1 << 31,
+            GRND_RANDOM | GRND_INSECURE,
+            GRND_RANDOM | GRND_INSECURE | GRND_NONBLOCK,
+        ] {
+            for len in [0, 1] {
+                assert_eq!(
+                    getrandom(&mut [0; 1][..len], flags, false, |_| unreachable!(), |_| unreachable!()),
+                    Err(EINVAL as i32),
+                );
+            }
         }
     }
 }

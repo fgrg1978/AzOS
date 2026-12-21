@@ -1,24 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Soft expander for dev builds (`GPIO_SOFT_EXPANDER`).
-//!
-//! Boards that only have the on-board controller still need a second `Gpio`
-//! instance. This stands in, so that path runs under QEMU on every ISA.
-//!
-//! The model is a 16-line PCA9555-style part. A set bit in the config word is
-//! an input, and reset is all inputs. Reading an output returns the latch.
-//! Reading an input returns low, because nothing outside drives the lines.
-//! Each register is one word, so an op is a single atomic update and there
-//! is no lock.
+//! Stand-in second `Gpio` for dev builds (`GPIO_SOFT_EXPANDER`). A board with only the on-board controller can still run that path under QEMU, on any ISA.
+//! PCA9555-style, 16 lines. A set config bit is an input. Reset is all inputs. An output read returns the latch. An input read returns low, because nothing outside drives the lines. Each register is one word, so an op is one atomic update and needs no lock.
 
 use crate::chips::{Fault, GpioChip};
 use crate::gpio::GpioDir;
 use core::sync::atomic::{AtomicU16, Ordering};
 
-/// Lines on the fake part.
 pub const PINS: u32 = 16;
 
-/// Output latch and config word, kept the way that expander keeps them.
 pub struct SoftExpander {
     output: AtomicU16,
     config: AtomicU16,
@@ -73,5 +63,4 @@ impl GpioChip for SoftExpander {
     }
 }
 
-/// The expander `boot::hwbus` adds on a development kernel.
 pub static EXPANDER: SoftExpander = SoftExpander::new();

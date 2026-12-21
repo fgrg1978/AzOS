@@ -1,18 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `rpcquic`: the QUIC leg of the RPC link, as a std program of its own (see
-//! `azos_quic::relay` for what it is and why `rpcsrv` does not hold it).
-//!
-//! It takes no arguments: a topology row starts it with none, and Kconfig is the
-//! only configuration (`azos_limits`, the same constants `rpcsrv` reads). The node
-//! with the lower id (`RPC_NODE_ID` against `RPC_PEER_NODE`) dials
-//! `RPC_PEER_ADDR:RPC_QUIC_PORT`, as it does for the Noise session; the other
-//! listens on `RPC_QUIC_PORT` for `RPC_PEER_ADDR`. The relay binds
-//! `RPC_QUIC_RELAY_PORT` and answers `rpcsrv` (`RPC_UDP_PORT`) on this host's
-//! own address only. Entropy is the kernel pool through the std port's random
-//! source, so the program's row needs the `entropy` interface and the network.
+//! QUIC relay for the RPC link, a std program of its own. No arguments: a topology row starts it with none, and Kconfig (`azos_limits`) is the only configuration.
+//! See `azos_quic::relay` for what the relay is and why `rpcsrv` does not hold it.
+//! The node with the lower id (`RPC_NODE_ID` against `RPC_PEER_NODE`) dials `RPC_PEER_ADDR:RPC_QUIC_PORT`, as it does for the Noise session; the other listens on `RPC_QUIC_PORT` for `RPC_PEER_ADDR`.
+//! The relay binds `RPC_QUIC_RELAY_PORT` and answers `rpcsrv` (`RPC_UDP_PORT`) on this host's own address only. Entropy is the kernel pool, so the row needs `entropy` and the network.
 
 #![cfg_attr(target_os = "azos", feature(random))]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::AtomicBool;

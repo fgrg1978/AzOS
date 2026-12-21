@@ -4,6 +4,7 @@
 //! the RAM region and the KASLR `-pie` args are written from here.
 //! The aarch64 script ASSERTs the granule against symbols `boot.S` emits.
 
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -36,31 +37,92 @@ fn main() {
     }
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rerun-if-changed=build.rs");
-    refuse_canaries_outside_dev();
+    track_linker_scripts();
+    refuse_test_hooks_outside_dev();
     ram_region(&out);
     kaslr_link();
 }
 
-/// A cargo `*-canary` feature is a deliberate break, refused outside BUILD_TYPE_DEV.
-fn refuse_canaries_outside_dev() {
+fn track_linker_scripts() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("none") {
+        return;
+    }
+    let scripts: &[&str] = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("x86_64") => &[
+            "arch/x86_64/boot/linker-x86_64.ld",
+            "arch/x86_64/boot/linker-x86_64-limine.ld",
+            "arch/x86_64/boot/boot-pa-x86_64.ld",
+        ],
+        Ok("riscv64") => &[
+            "arch/riscv/boot/linker.ld",
+            "arch/riscv/boot/linker-fleet.ld",
+            "arch/riscv/boot/linker-embedded.ld",
+            "arch/riscv/boot/reloc-riscv64.ld",
+            "arch/riscv/boot/image-header-riscv64.ld",
+        ],
+        Ok("aarch64") => &["arch/aarch64/boot/linker-aarch64.ld"],
+        _ => return,
+    };
+    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let root = manifest.parent().expect("workspace root");
+    for script in std::iter::once("kernel/linker-common.ld").chain(scripts.iter().copied()) {
+        println!("cargo:rerun-if-changed={}", root.join(script).display());
+    }
+}
+
+/// A `*-canary` feature or a test hook of `tools/lint/areas/*/compile_time_hooks.tsv` breaks or
+/// bypasses a mechanism on purpose, so a bare-metal build that is not BUILD_TYPE_DEV refuses it.
+fn refuse_test_hooks_outside_dev() {
     let Some(text) = bare_kconfig() else { return };
     if text.lines().any(|l| l.trim() == "CONFIG_BUILD_TYPE_DEV=y") {
         return;
     }
-    let mut canaries: Vec<String> = env::vars()
-        .filter_map(|(k, _)| {
-            let f = k.strip_prefix("CARGO_FEATURE_")?;
-            f.ends_with("_CANARY").then(|| f.to_lowercase().replace('_', "-"))
-        })
+    let hooks = compile_time_hooks();
+    let mut refused: Vec<String> = env::vars()
+        .filter_map(|(k, _)| Some(k.strip_prefix("CARGO_FEATURE_")?.to_lowercase().replace('_', "-")))
+        .filter(|f| f.ends_with("-canary") || hooks.contains(f))
         .collect();
-    if !canaries.is_empty() {
-        canaries.sort();
+    if !refused.is_empty() {
+        refused.sort();
         panic!(
-            "canary feature(s) {} in a build that is not BUILD_TYPE_DEV: a canary breaks a \
-             mechanism on purpose and never ships in a release or certifiable image",
-            canaries.join(", ")
+            "test hook feature(s) {} in a build that is not BUILD_TYPE_DEV: a canary or test hook \
+             breaks or bypasses a mechanism on purpose and never ships in a release or certifiable image",
+            refused.join(", ")
         );
     }
+}
+
+fn compile_time_hooks() -> HashSet<String> {
+    let areas = workspace_root().join("tools/lint/areas");
+    println!("cargo:rerun-if-changed={}", areas.display());
+    let mut files: Vec<PathBuf> = fs::read_dir(&areas)
+        .map(|dirs| dirs.flatten().map(|d| d.path().join("compile_time_hooks.tsv")).filter(|p| p.is_file()).collect())
+        .unwrap_or_default();
+    files.sort();
+    let pattern = areas.join("*/compile_time_hooks.tsv");
+    assert!(!files.is_empty(), "{}: a non-DEV kernel build needs the test hook list", pattern.display());
+    let hooks: HashSet<String> = files
+        .iter()
+        .flat_map(|path| {
+            let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            text.lines()
+                .filter(|l| !l.starts_with('#'))
+                .filter_map(|l| l.split('\t').next())
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(String::from)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(!hooks.is_empty(), "{}: no test hook listed", pattern.display());
+    hooks
+}
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root")
+        .to_path_buf()
 }
 
 /// Kconfig text of a bare-metal build, or `None` on the host.
@@ -72,13 +134,9 @@ fn bare_kconfig() -> Option<String> {
     if !matches!(arch.as_str(), "riscv64" | "aarch64" | "x86_64") {
         return None;
     }
-    let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
-        .to_path_buf();
     let cfg = env::var("KCONFIG_CONFIG")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| root.join(".config"));
+        .unwrap_or_else(|_| workspace_root().join(".config"));
     println!("cargo:rerun-if-changed={}", cfg.display());
     println!("cargo:rerun-if-env-changed=KCONFIG_CONFIG");
     Some(fs::read_to_string(&cfg).unwrap_or_default())

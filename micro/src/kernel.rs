@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! One hart. A task that cannot continue is a saved [`Frame`], never a kernel stack held across the wait.
-//! A handler either writes the caller's frame now or leaves it for whoever finishes the exchange. No fork and no exec: a task exists because a row declares it. Any other syscall number answers -1.
+//! A handler writes the caller's frame now, or leaves it for whoever finishes the exchange.
+//! No fork and no exec. A task exists because a row declares it. Any other syscall number answers -1.
 
 use core::fmt::Write;
 
@@ -24,95 +25,91 @@ use crate::rt_core::{us_to_ticks, Cbs};
 use crate::sc::{classify, Class};
 use crate::sched::{self, Entity};
 
-/// The registers of a trapped task: x0 is unused (zero), then the program
-/// counter. `trap.rs` saves into and restores from this layout.
+/// Registers of a trapped task. `x0` is unused (it stays zero), then the program counter.
+/// `trap.rs` saves and restores this layout, so the field order is fixed.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Frame {
-    /// x0..x31 (x0's slot is never read).
+    /// `x0` through `x31`. The `x0` slot is never read.
     pub x: [usize; 32],
-    /// The `mepc` to resume at.
+    /// `mepc` to resume at.
     pub pc: usize,
 }
 
 const _: () = assert!(core::mem::offset_of!(Frame, pc) == 32 * core::mem::size_of::<usize>());
 
 impl Frame {
-    /// All zero.
+    /// Cleared. Nothing has run in it yet.
     pub const ZERO: Self = Self { x: [0; 32], pc: 0 };
 }
 
-/// The a-registers are x10..x17.
+/// Argument registers are `x10` through `x17`.
 const A0: usize = 10;
 const A7: usize = 17;
 const SP: usize = 2;
 const GP: usize = 3;
-/// A register-form reply to an exchange that is gone.
+/// Register-form reply once the exchange is already gone.
 const OVER: isize = -(Status::Over as isize);
 
-/// One region of a task's domain as the task is told of it: an address and
-/// a length are one machine word each (the block is read by the task that is
-/// told, on the same machine), the rest are bytes.
+/// One region, as the task is told about it.
+/// Address and length are one machine word each. The task that reads the block is on this same machine. The other fields are bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C)]
 pub struct RegionRec {
-    /// First byte.
+    /// First byte of the region.
     pub base: usize,
-    /// Length in bytes.
+    /// Length, in bytes.
     pub size: usize,
     /// `pmp_core::{R, W, X}` bits.
     pub perm: u8,
     /// [`REGION_ANON`], [`REGION_PHYS`] or [`REGION_CONTIG`].
     pub kind: u8,
-    /// For a Phys region the `mmio.N` index, for a Contig one the pipeline's
-    /// index in the topology; 0 for Anon.
+    /// Phys: the `mmio.N` index. Contig: the pipeline's index in the topology. Anon: 0.
     pub index: u8,
-    /// 0.
+    /// Kept zero.
     pub _pad: u8,
 }
 
-/// [`RegionRec::kind`]: the task's own memory.
+/// [`RegionRec::kind`] for the task's own memory.
 pub const REGION_ANON: u8 = 0;
-/// [`RegionRec::kind`]: a device window.
+/// [`RegionRec::kind`] for a device window.
 pub const REGION_PHYS: u8 = 1;
-/// [`RegionRec::kind`]: a contiguous block.
+/// [`RegionRec::kind`] for a contiguous block.
 pub const REGION_CONTIG: u8 = 2;
 
-/// Regions a start block lists: the task's own part and what its
-/// capabilities map. Eight regions at one PMP entry each fill a domain.
+/// Regions a start block lists: the task's own part, and what its capabilities map.
+/// Eight regions at one PMP entry each fill a domain.
 pub const START_REGIONS: usize = 8;
 
-/// The block the kernel writes at the top of a task's own memory and points
-/// its second argument register at (the micro kernel's startup block, in the
-/// place of `mmap` and `DOMAIN_MMIO_MAP`: with no MMU nothing is mapped, so a
-/// task is told where the memory it was granted is). The stack starts below
-/// it.
+/// Block the kernel writes at the top of a task's own memory. The second argument register points at it.
+/// There is no MMU, so nothing is mapped. This stands in for `mmap` and `DOMAIN_MMIO_MAP`: the task is told where the memory it was granted lives.
+/// The stack starts below the block.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C)]
 pub struct StartInfo {
-    /// Regions listed, `1..=START_REGIONS`; the first is always the Anon one.
+    /// How many regions are listed, from 1 up to `START_REGIONS`. The first is always the Anon one.
     pub n: u32,
-    /// 0.
+    /// Kept zero.
     pub _pad: u32,
-    /// The regions.
+    /// The listed regions.
     pub regions: [RegionRec; START_REGIONS],
 }
 
-// Two words and four bytes, padded to a word: 12 bytes on rv32.
+// Two words and four bytes, padded out to a word. 12 bytes on rv32.
 const REGION_REC: usize = (2 * core::mem::size_of::<usize>() + 4).next_multiple_of(core::mem::size_of::<usize>());
 const _: () = assert!(core::mem::size_of::<RegionRec>() == REGION_REC);
 const _: () = assert!(core::mem::size_of::<StartInfo>() == 8 + START_REGIONS * REGION_REC);
 
-/// What the kernel needs from the machine.
+/// Operations the kernel asks of the machine.
 pub trait Hw {
-    /// `mtime`, in timebase ticks.
+    /// `mtime`, counted in timebase ticks.
     fn now(&self) -> u64;
-    /// Write bytes to the console.
+    /// Write these bytes to the console.
     fn console(&mut self, bytes: &[u8]);
-    /// Load the whole PMP table (`PMP_ENTRIES` entries).
+    /// Install the whole PMP table, all `PMP_ENTRIES` of them.
     fn program_pmp(&mut self, table: &[PmpEntry; PMP_ENTRIES]);
-    /// Copy `out.len()` bytes from the address `addr`. The kernel calls this
-    /// only for a range a task's domain admitted.
+    /// Copy `out.len()` bytes from `addr`.
+    /// Called only for a range the task's domain already admitted.
     fn read_user(&self, addr: usize, out: &mut [u8]);
 }
 
@@ -129,97 +126,92 @@ macro_rules! say {
     ($hw:expr, $($arg:tt)*) => {{ let _ = writeln!(Out(&mut *$hw), $($arg)*); }};
 }
 
-/// An image the kernel can start: the name a topology row carries and the
-/// task's entry point.
+/// An image this kernel can start. The name is what a topology row carries, and `entry` is where the task begins.
 #[derive(Clone, Copy)]
 pub struct Image {
-    /// `NAME.ELF`, as the row spells it.
+    /// `NAME.ELF`, spelled the way the row spells it.
     pub name: &'static str,
-    /// The entry function: its arguments are the base of the task's own
-    /// region and the address of its [`StartInfo`].
+    /// Entry. Arguments are the base of the task's own region and the address of its [`StartInfo`].
     pub entry: extern "C" fn(usize, usize) -> !,
 }
 
-/// Where the linker put the regions.
+/// Where the linker placed the kernel's regions.
 #[derive(Clone, Copy)]
 pub struct BootInfo {
-    /// Kernel text and read-only data: readable and executable by tasks.
+    /// Kernel text and read-only data. Tasks may read it and execute it.
     pub code: (usize, usize),
-    /// The pool the Anon regions are carved from.
+    /// Pool the Anon regions are carved from.
     pub pool: (usize, usize),
-    /// The pool the contiguous regions are carved from.
+    /// Pool the contiguous regions are carved from.
     pub contig: (usize, usize),
-    /// The global pointer the image was linked for: the code a task runs is
-    /// compiled against it, so a task starts with it.
+    /// Global pointer the image was linked for.
+    /// Task code is compiled against it, so a task starts with this value.
     pub gp: usize,
 }
 
-/// Why the topology cannot be run.
+/// Why this topology cannot be run.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BootError {
-    /// A row names no image in this build.
+    /// A row names an image this build does not have.
     UnknownImage(usize),
-    /// More task slots (rows times instances) than `MICRO_MAX_TASKS`.
+    /// More slots than `MICRO_MAX_TASKS`. Each instance of a row takes one.
     TooManyTasks,
-    /// A row declares no memory (`mem_pages`).
+    /// A row declares no memory. `mem_pages` is zero.
     NoMemBudget(usize),
-    /// The pool cannot hold every row's region.
+    /// The anon pool cannot hold every row's region.
     PoolExhausted,
-    /// The contiguous pool cannot hold every pipeline.
+    /// The contiguous pool runs out before every pipeline is placed.
     ContigExhausted,
-    /// A row holds more caps than `MICRO_CAPS_PER_TASK`.
+    /// A row's capabilities, plus the console, exceed `MICRO_CAPS_PER_TASK`.
     TooManyCaps(usize),
-    /// The row's memory is too small for its stack and grants.
+    /// The row's memory cannot cover its stack and its grants.
     NoRoomForGrants(usize),
-    /// A capability of a kind this kernel does not mint.
+    /// A capability kind this kernel does not mint.
     UnsupportedCap(usize),
-    /// A capability target that names nothing here.
+    /// A capability target that names nothing in this kernel.
     BadTarget(usize),
-    /// A row's domain does not fit the PMP entries one task is given.
+    /// A row's domain does not fit in the PMP entries one task is given.
     Domain(usize, DomainError),
-    /// More named endpoints than `MICRO_MAX_ENDPOINTS`.
+    /// More named endpoints than `MICRO_MAX_ENDPOINTS` allows.
     TooManyEndpoints,
-    /// Two rows ask to serve one endpoint.
+    /// Two rows both ask to serve the same endpoint.
     TwoServers(usize),
-    /// An endpoint whose server is in the idle class while a client is not:
-    /// the server would wait behind every runnable real-time task, and no
-    /// ceiling can run a task that is never picked to reach its accept.
+    /// The server is idle-class and a client is not.
+    /// That server would wait behind every runnable real-time task. No ceiling can run a task that is never picked, so it never reaches accept.
     ServerBelowClient(usize),
-    /// A deadline row the CBS arithmetic cannot take.
+    /// A deadline row the CBS numbers cannot admit.
     BadProfile(usize),
-    /// No started idle-class row without an endpoint capability: with nothing
-    /// runnable the hart would have nothing to run (see [`Kernel`]'s floor).
+    /// No started idle-class row that holds no endpoint capability.
+    /// With nothing else runnable, the hart would have nothing to run. See [`Kernel`]'s floor.
     NoIdle,
-    /// A capability that could not be installed (full table).
+    /// A capability could not be installed. The table was full.
     NoCapSlot(usize),
-    /// A capability with an op mask (`CapSpec::ops`): the mask restricts the ops
-    /// of a kernel-hosted interface, and this kernel hosts none, so the row
-    /// would run with a wider reach than it declares and is refused instead.
+    /// A capability carries an op mask (`CapSpec::ops`).
+    /// The mask narrows a kernel-hosted interface, and this kernel hosts none. The row would run with a wider reach than it declares, so it is refused.
     OpMask(usize),
-    /// The kernel's code window is not a multiple of the PMP granularity
-    /// (the linker script aligns it; an image linked another way is refused
-    /// here, not at the first switch).
+    /// The kernel's code window is not a multiple of the PMP granule.
+    /// The linker script aligns it. An image linked some other way is refused here, before the first switch.
     CodeWindow,
 }
 
-/// The state of one task slot.
+/// Where one task slot stands: waiting to start, running, blocked, or finished.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
-    /// Reserved and not started: `SYS_SPAWN_EX` may start it.
+    /// Reserved, not started. `SYS_SPAWN_EX` may start it.
     Unborn,
-    /// Runnable (or running).
+    /// Runnable, or running right now.
     Ready,
-    /// Waiting for `wake_at`.
+    /// Asleep until `wake_at`.
     Sleeping,
-    /// Waiting for the reply to a call on `ep`. `accepted`: a server took it.
+    /// Waiting on a reply from `ep`. `accepted` means a server has taken the call.
     Calling { ep: u8, gen: u16, accepted: bool },
-    /// A server waiting for a request.
+    /// Server, waiting for a request.
     Accepting,
-    /// Ended (a fault or `SYS_EXIT`); `SYS_SPAWN_EX` may start it again.
+    /// Ended, by a fault or `SYS_EXIT`. `SYS_SPAWN_EX` may start it again.
     Dead,
 }
 
-/// One task slot.
+/// One slot in the task table.
 pub struct Task {
     state: State,
     frame: Frame,
@@ -250,8 +242,8 @@ impl Task {
     };
 }
 
-/// The request queue of an endpoint, in the grant of the task that serves
-/// it: a ring of client slot indices.
+/// Request queue of an endpoint, kept in the grant of the task that serves it.
+/// A ring of client slot indices.
 #[repr(C)]
 struct EpQueue {
     head: u8,
@@ -295,29 +287,26 @@ impl EpQueue {
     }
 }
 
-/// A named endpoint.
 #[derive(Clone, Copy)]
 struct Endpoint<'t> {
     name: &'t [u8],
-    /// The slot that serves it (the first instance of the row holding `READ`).
+    /// Slot that serves it: the first instance of the row holding `READ`.
     server: Option<u8>,
-    /// The server's request queue, in its grant.
+    /// The server's request queue, stored in its grant.
     queue_at: usize,
     ceiling: PiAttr,
-    /// The server closed its `READ` capability: nothing serves the endpoint
-    /// (calls are refused, accept finds no request) until its row starts
-    /// again and is given the capability anew.
+    /// The server closed its `READ` capability.
+    /// Calls are refused and accept finds nothing, until the row starts again and is given the capability once more.
     revoked: bool,
 }
 
-/// A `[pipeline.NAME]` contiguous region.
+/// One `[pipeline.NAME]` contiguous region.
 #[derive(Clone, Copy)]
 struct Pipe<'t> {
     name: &'t [u8],
     region: Region,
 }
 
-/// What a capability target names here.
 enum Target {
     Endpoint(usize),
     Mmio(usize),
@@ -325,7 +314,7 @@ enum Target {
     Launch(usize),
 }
 
-/// The kernel.
+/// Kernel state for the one hart.
 pub struct Kernel<'t> {
     topo: Option<&'t Topology<'t>>,
     images: &'t [Image],
@@ -340,10 +329,9 @@ pub struct Kernel<'t> {
     cur: usize,
     seq: u64,
     last_acct: u64,
-    /// The idle-class task that always runs when nothing else can: started at
-    /// boot, holding no endpoint capability, so it can neither call nor
-    /// accept. It never blocks (`SYS_SLEEP_UNTIL` returns at once) and never ends
-    /// (an exit or a fault restarts it), so the scheduler always has a task.
+    /// Idle-class task that runs when nothing else can.
+    /// Started at boot, with no endpoint capability, so it can neither call nor accept.
+    /// `SYS_SLEEP_UNTIL` returns at once. An exit or a fault restarts it, so the scheduler always has a task.
     floor: usize,
 }
 
@@ -354,7 +342,7 @@ fn zero(base: usize, len: usize) {
 }
 
 impl<'t> Kernel<'t> {
-    /// An empty kernel, `const` so it can live in `.bss`.
+    /// An empty kernel. `const`, so the static can live in `.bss`.
     pub const fn new() -> Self {
         Self {
             topo: None,
@@ -379,10 +367,8 @@ impl<'t> Kernel<'t> {
         self.topo.expect("booted")
     }
 
-    // ── boot ────────────────────────────────────────────────────────────
-
-    /// Build the task table from `topo` (already verified and admitted) and
-    /// start every row marked `start`. Nothing runs yet.
+    /// Build the task table from `topo` (already verified and admitted) and start every row marked `start`.
+    /// Nothing runs yet.
     pub fn boot<H: Hw>(
         &mut self,
         hw: &mut H,
@@ -398,7 +384,7 @@ impl<'t> Kernel<'t> {
         self.info = info;
         self.last_acct = hw.now();
 
-        // Contiguous regions first: every task that names a pipeline needs it.
+        // Contiguous regions first. Any task that names a pipeline needs the region already carved.
         let mut contig = Pool::new(info.contig.0, info.contig.1);
         for p in topo.pipelines() {
             let size = contig_size(p.dma_pages as usize * 4, GRAIN_LOG2);
@@ -411,8 +397,8 @@ impl<'t> Kernel<'t> {
             self.n_pipes += 1;
         }
 
-        // Endpoints: every `endpoint.NAME` target, one server each. A grant that
-        // carries an op mask names an interface this kernel does not host: refused.
+        // Every `endpoint.NAME` target, one server each.
+        // An op mask names a kernel-hosted interface. This kernel hosts none, so that grant is refused.
         for (r, row) in topo.tasks().iter().enumerate() {
             for c in topo.caps_of(row) {
                 if c.ops != 0 {
@@ -426,9 +412,8 @@ impl<'t> Kernel<'t> {
             }
         }
 
-        // Task slots: a row's instances, each with its region, grants and
-        // domain, reserved now so a topology that does not fit is refused at
-        // boot, not at the first spawn.
+        // One slot per instance: region, grants, and domain.
+        // Reserved now, so a topology that does not fit is refused while booting, before any spawn.
         let mut pool = Pool::new(info.pool.0, info.pool.1);
         let mut slot = 0;
         for (r, row) in topo.tasks().iter().enumerate() {
@@ -446,7 +431,7 @@ impl<'t> Kernel<'t> {
         }
         self.n_tasks = slot;
 
-        // Ceilings: the server's attribute raised by every client's.
+        // Ceilings from the server and its clients. An idle server under a real-time client is refused.
         for e in 0..self.n_eps {
             let Some(server) = self.eps[e].server else { continue };
             let name = self.eps[e].name;
@@ -492,7 +477,7 @@ impl<'t> Kernel<'t> {
         Ok(self.n_eps - 1)
     }
 
-    /// Whether row `r` holds a capability with `perm` on the endpoint `name`.
+    /// Row `r` holds `perm` on the endpoint `name`.
     fn row_holds(&self, r: usize, name: &[u8], perm: CapPerms) -> bool {
         let topo = self.topo();
         topo.caps_of(&topo.tasks()[r]).iter().any(|c| {
@@ -502,7 +487,7 @@ impl<'t> Kernel<'t> {
         })
     }
 
-    /// What `c` names, or why it names nothing.
+    /// What `c` points at in this kernel, or why it points at nothing.
     fn target(&self, r: usize, c: &CapSpec<'t>) -> Result<Target, BootError> {
         let t = c.target.as_str();
         match c.kind {
@@ -531,15 +516,14 @@ impl<'t> Kernel<'t> {
         }
     }
 
-    /// Reserve slot `s` for row `r`: its Anon region from the pool, the
-    /// grants carved from the region's top (the capability table, and the
-    /// request queue of every endpoint the row serves), the domain, and the
-    /// scheduling parameters.
+    /// Reserve slot `s` for row `r`.
+    /// The Anon region comes from the pool. Grants are carved from the top: the capability table, and a request queue for every endpoint the row serves.
+    /// Then the domain and the scheduling parameters.
     fn reserve(&mut self, s: usize, r: usize, image: usize, first: bool, pool: &mut Pool) -> Result<(), BootError> {
         let topo = self.topo();
         let row: &TaskSpec<'t> = &topo.tasks()[r];
         let caps = topo.caps_of(row);
-        // The row's capabilities and the console every task is started with.
+        // The row's own capabilities, plus the console every task is started with.
         if caps.len() + 1 > CAPS_PER_TASK {
             return Err(BootError::TooManyCaps(r));
         }
@@ -547,12 +531,12 @@ impl<'t> Kernel<'t> {
             return Err(BootError::NoMemBudget(r));
         }
         let size = round_up(row.mem_pages as usize * 4096, GRAIN_LOG2);
-        // A power-of-two region on its own alignment is one PMP entry.
+        // A power-of-two region, aligned to its own size, costs one PMP entry.
         let align = if size.is_power_of_two() { size } else { 1 << GRAIN_LOG2 };
         let base = pool.alloc(size, align).ok_or(BootError::PoolExhausted)?;
         zero(base, size);
 
-        // Grants: the capability table, then one queue per endpoint served.
+        // Grants, in order: the capability table, then one queue per endpoint this slot serves.
         let serves = |c: &&CapSpec<'t>| c.kind == CapKind::Endpoint && c.perms.contains(CapPerms::READ);
         let n_serves = if first { caps.iter().filter(serves).count() } else { 0 };
         if n_serves > MAX_ENDPOINTS {
@@ -579,7 +563,7 @@ impl<'t> Kernel<'t> {
             self.eps[e].queue_at = q;
         }
 
-        // Domain: the task's own part, then what its capabilities map.
+        // Domain: the task's own part, then each region its capabilities map.
         let mut domain = Domain::new(TASK_PMP_ENTRIES, GRAIN_LOG2);
         let (abase, alen) = grants.app();
         let mut info = StartInfo { n: 0, _pad: 0, regions: [RegionRec { base: 0, size: 0, perm: 0, kind: 0, index: 0, _pad: 0 }; START_REGIONS] };
@@ -614,7 +598,7 @@ impl<'t> Kernel<'t> {
             }
         }
 
-        // Scheduling: the topology's own resolution of class and level.
+        // Class and level are the topology's own reading of the row.
         let prio = match topo.row_sched(row.name.as_bytes()) {
             RowSched::Apply { priority, .. } => priority,
             _ => return Err(BootError::BadProfile(r)),
@@ -653,7 +637,7 @@ impl<'t> Kernel<'t> {
         Ok(())
     }
 
-    /// The capability table of slot `s`, in its grant.
+    /// Capability table of slot `s`. It lives in the slot's grant.
     fn caps(&mut self, s: usize) -> CapTable<'_> {
         // SAFETY: `caps_at` is the address of `CAPS_PER_TASK` slots carved
         // from the slot's grant at boot, 8-aligned and zeroed; the kernel is
@@ -668,32 +652,30 @@ impl<'t> Kernel<'t> {
         unsafe { &mut *(self.eps[e].queue_at as *mut EpQueue) }
     }
 
-    /// Start slot `s`: clear its memory, mint its capabilities from the row,
-    /// and make it runnable at the image's entry.
+    /// Start slot `s`. Clear its memory, mint the row's capabilities, and make it runnable at the image's entry.
     fn start(&mut self, s: usize) -> Result<(), BootError> {
         let topo = self.topo();
         let r = self.tasks[s].row;
         let row = &topo.tasks()[r];
-        // The task's own part is cleared; its grants are not zeroed but
-        // re-initialised, so the capability table keeps its generations: a
-        // handle of an earlier incarnation of this slot never resolves again.
+        // Clear the task's own part. Grants are rebuilt in place, so the capability table keeps its generations.
+        // A handle from an earlier life of this slot never resolves again.
         let (abase, alen) = self.tasks[s].grants.app();
         zero(abase, alen);
         for e in 0..self.n_eps {
             if self.eps[e].server == Some(s as u8) {
                 *self.queue(e) = EpQueue::EMPTY;
-                // The capability that serves it is minted again below.
+                // The capability that serves it is minted again with the row's capabilities.
                 self.eps[e].revoked = false;
             }
         }
         self.caps(s).clear_all();
-        // The console every task is started with (the main kernel's `seed_console`).
+        // Every task starts with the console. Same job as the main kernel's `seed_console`.
         self.caps(s).install(ty::CONSOLE, CapPerms::RW, 0).ok_or(BootError::NoCapSlot(r))?;
         for c in topo.caps_of(row) {
             let (kind, res) = match self.target(r, c)? {
                 Target::Endpoint(e) => {
                     if c.perms.contains(CapPerms::READ) && self.eps[e].server != Some(s as u8) {
-                        continue; // another slot serves it: one server each
+                        continue; // some other slot already serves it; one server each
                     }
                     (ty::ENDPOINT, e)
                 }
@@ -704,7 +686,7 @@ impl<'t> Kernel<'t> {
             self.caps(s).install(kind, c.perms, res as u32).ok_or(BootError::NoCapSlot(r))?;
         }
         let t = &mut self.tasks[s];
-        // The start block at the top of the task's part, the stack below it.
+        // Start block sits at the top of the task's part. The stack grows down from there.
         let info_at = (abase + alen - core::mem::size_of::<StartInfo>()) & !15;
         // SAFETY: inside the task's own Anon part, which `Grants::split`
         // sized for it and the pool aligned; the task has not run yet.
@@ -721,10 +703,7 @@ impl<'t> Kernel<'t> {
         Ok(())
     }
 
-    // ── the switch ──────────────────────────────────────────────────────
-
-    /// The PMP table of slot `s`: the shared code window, the task's domain,
-    /// the rest switched off.
+    /// PMP table for slot `s`: the shared code window, then the task's domain. Every entry past that is off.
     fn load_domain<H: Hw>(&self, hw: &mut H, s: usize) {
         let mut table = [PmpEntry::OFF; PMP_ENTRIES];
         let code = pmp_core::region(self.info.code.0, self.info.code.1 - self.info.code.0, R | X, GRAIN_LOG2)
@@ -739,9 +718,8 @@ impl<'t> Kernel<'t> {
         hw.program_pmp(&table);
     }
 
-    /// The task to run: the scheduler's pick, with its domain loaded. Called
-    /// at the end of every trap; returns the slot, whose frame the glue
-    /// restores.
+    /// Task to run next. The scheduler picks, then its domain is loaded.
+    /// Called at the end of every trap. Returns the slot. The glue restores that frame.
     pub fn schedule<H: Hw>(&mut self, hw: &mut H) -> usize {
         let now = hw.now();
         let next = sched::pick(&mut self.ents[..self.n_tasks], Some(self.cur), now).expect("an idle task is always runnable");
@@ -749,39 +727,39 @@ impl<'t> Kernel<'t> {
             self.seq += 1;
             self.ents[next].dispatched(self.seq, TIMESLICE_TICKS);
         }
-        // The domain is reloaded on every return, not only a switch: a task
-        // may have been started or killed since, and the table is cheap.
+        // Reload the domain on every return, even when the same task keeps running.
+        // A task may have been started or killed since the last trap. Writing the table is cheap.
         self.cur = next;
         self.load_domain(hw, next);
         next
     }
 
-    /// The frame of slot `s`.
+    /// Saved registers of slot `s`, restored when it runs.
     pub fn frame(&mut self, s: usize) -> &mut Frame {
         &mut self.tasks[s].frame
     }
 
-    /// The slot running now.
+    /// Slot that is running now.
     pub fn current(&self) -> usize {
         self.cur
     }
 
-    /// The state of slot `s`.
+    /// Scheduling state of slot `s`.
     pub fn state(&self, s: usize) -> State {
         self.tasks[s].state
     }
 
-    /// How the task in slot `s` ended (`SYS_EXIT`'s status, or -1 for a fault).
+    /// How slot `s` ended. The status from `SYS_EXIT`, or -1 when a fault killed it.
     pub fn exit_code(&self, s: usize) -> isize {
         self.tasks[s].exit_code
     }
 
-    /// The slot of the first task whose row is named `name`.
+    /// First slot whose row is named `name`.
     pub fn slot_of(&self, name: &str) -> Option<usize> {
         (0..self.n_tasks).find(|&s| self.topo().tasks()[self.tasks[s].row].name.as_str() == name)
     }
 
-    /// Account the time since the last trap to the running task.
+    /// Charge the running task for the time since the previous trap.
     fn account(&mut self, now: u64) {
         let ran = now.saturating_sub(self.last_acct);
         self.last_acct = now;
@@ -794,7 +772,7 @@ impl<'t> Kernel<'t> {
         }
     }
 
-    /// A timer tick: wake the sleepers, spend the running task's slice.
+    /// A timer tick. Wake sleepers whose time has come, and spend one slice tick on the running task.
     pub fn on_tick<H: Hw>(&mut self, hw: &mut H) {
         let now = hw.now();
         self.account(now);
@@ -811,8 +789,8 @@ impl<'t> Kernel<'t> {
         }
     }
 
-    /// A task trapped for something that is not a syscall (a PMP or
-    /// alignment fault, an illegal instruction): it ends.
+    /// The task trapped for something other than a syscall: a PMP fault, a misaligned access, an illegal instruction.
+    /// The task ends.
     pub fn fault<H: Hw>(&mut self, hw: &mut H, cause: usize, tval: usize) {
         let now = hw.now();
         self.account(now);
@@ -822,16 +800,14 @@ impl<'t> Kernel<'t> {
         self.end(hw, s, -1);
     }
 
-    // ── tasks ending ────────────────────────────────────────────────────
-
     fn complete(&mut self, c: usize, ret: isize) {
         self.tasks[c].frame.x[A0] = ret as usize;
         self.tasks[c].state = State::Ready;
         self.ents[c].wake();
     }
 
-    /// Slot `s` ends with `code`: its capabilities are freed, the callers of
-    /// the endpoints it served are told, its own pending call is withdrawn.
+    /// Slot `s` ends with `code`.
+    /// Its capabilities are freed, callers waiting on endpoints it served are told, and its own pending call is withdrawn.
     fn end<H: Hw>(&mut self, hw: &mut H, s: usize, code: isize) {
         let prev = self.tasks[s].state;
         self.tasks[s].state = State::Dead;
@@ -839,7 +815,7 @@ impl<'t> Kernel<'t> {
         self.ents[s].runnable = false;
         self.ents[s].ceiling = None;
         self.caps(s).clear_all();
-        // Calls waiting on an endpoint this task served.
+        // Callers still waiting on an endpoint this task served.
         for c in 0..self.n_tasks {
             if let State::Calling { ep, .. } = self.tasks[c].state {
                 if self.eps[ep as usize].server == Some(s as u8) {
@@ -852,7 +828,7 @@ impl<'t> Kernel<'t> {
                 *self.queue(e) = EpQueue::EMPTY;
             }
         }
-        // Its own call, still queued or in service.
+        // This task's own call, still queued or already in service.
         if let State::Calling { ep, accepted, .. } = prev {
             if !accepted {
                 if let Some(srv) = self.eps[ep as usize].server {
@@ -872,8 +848,8 @@ impl<'t> Kernel<'t> {
         }
     }
 
-    /// The ceiling slot `srv` serves under: the most urgent of the
-    /// endpoints it has an accepted, unanswered call on (none: no boost).
+    /// Ceiling slot `srv` serves under: the most urgent endpoint among calls it has accepted and not yet answered.
+    /// None when there is nothing to boost.
     fn refresh_boost(&mut self, srv: usize) {
         let mut boost: Option<PiAttr> = None;
         for c in 0..self.n_tasks {
@@ -887,10 +863,8 @@ impl<'t> Kernel<'t> {
         self.ents[srv].ceiling = boost;
     }
 
-    // ── syscalls ────────────────────────────────────────────────────────
-
-    /// The running task executed `ecall`: decode, run, and leave the result
-    /// in its frame (or leave the frame for the task that completes it).
+    /// The running task executed `ecall`.
+    /// Decode it and run it. Write the result into its frame, or leave the frame for the task that finishes the exchange.
     pub fn syscall<H: Hw>(&mut self, hw: &mut H) {
         let now = hw.now();
         self.account(now);
@@ -912,10 +886,10 @@ impl<'t> Kernel<'t> {
                 Some(0)
             }
             SYS_SLEEP_UNTIL => {
-                // The relative form only: `a0` nanoseconds from now.
+                // Relative form only. `a0` is nanoseconds from now.
                 if a[1] as u64 != SLEEP_RELATIVE {
                     Some(-(Status::Invalid as isize))
-                // The floor never blocks: it is what runs when nothing else can.
+                // The floor never blocks. It is what runs when nothing else can.
                 } else if a[0] == 0 || s == self.floor {
                     Some(0)
                 } else {
@@ -928,8 +902,8 @@ impl<'t> Kernel<'t> {
             SYS_INVOKE => Some(self.sys_invoke(hw, s, a, now)),
             SYS_CAP_INFO => Some(self.sys_cap_info(hw, s, a[0], a[1], a[2], a[3])),
             SYS_CAP_CLOSE => Some(self.sys_close_typed(s, a[0])),
-            // The register form only (`a1 == 0`; the accept's `a0 == 0`): this
-            // kernel has no descriptor form.
+            // Register form only (`a1 == 0`; for accept, `a0 == 0`).
+            // This kernel has no descriptor form.
             SYS_IPC_CALL | SYS_IPC_REPLY if a[1] != 0 => Some(-(Status::Unsupported as isize)),
             SYS_IPC_ACCEPT if a[0] != 0 => Some(-(Status::Unsupported as isize)),
             SYS_IPC_CALL => self.ipc_call(s, a),
@@ -937,7 +911,7 @@ impl<'t> Kernel<'t> {
             SYS_IPC_REPLY => Some(self.ipc_reply(s, a[0], [a[2], a[3], a[4], a[5]]).map_or_else(|e| e, |()| 0)),
             SYS_IPC_REPLY_ACCEPT => match self.ipc_reply(s, a[0], [a[2], a[3], a[4], a[5]]) {
                 Ok(()) => self.ipc_accept(s),
-                // `Over` stale, `NotOwner` any other refusal: nothing was accepted.
+                // `Over` means the exchange is stale. Any other refusal is `NotOwner`. Nothing was accepted.
                 Err(e) if e == OVER => Some(OVER),
                 Err(_) => Some(-(Status::NotOwner as isize)),
             },
@@ -949,19 +923,17 @@ impl<'t> Kernel<'t> {
         }
     }
 
-    /// Whether task `s` may read `[addr, addr + len)`: its domain, or the
-    /// code window every task can read (a string literal lives in `.rodata`).
+    /// Whether task `s` may read `[addr, addr + len)`.
+    /// True for its domain, and for the shared code window: a string literal lives in `.rodata`.
     fn user_can_read(&self, s: usize, addr: usize, len: usize) -> bool {
         let (lo, hi) = self.info.code;
         self.tasks[s].domain.admits(addr, len, R)
             || addr.checked_add(len).is_some_and(|end| addr >= lo && end <= hi)
     }
 
-    /// `SYS_INVOKE` (`azos_abi::invoke`): the register form only, on the
-    /// console, whose one op is `WRITE`, and on the task's own domain, whose
-    /// one op is the uptime. Any other type of handle has no ops here; an op
-    /// of the handle's kind that is not here is `Unsupported`, one of another
-    /// kind `Invalid`, as on the full kernel.
+    /// `SYS_INVOKE` (`azos_abi::invoke`), register form only.
+    /// The console's one op is `WRITE`. The task's own domain has uptime.
+    /// Any other handle type has no ops here. An op of this kind that is missing is `Unsupported`. An op of another kind is `Invalid`. Same split as the full kernel.
     fn sys_invoke<H: Hw>(&mut self, hw: &mut H, s: usize, a: [usize; 6], now: u64) -> isize {
         let opw = a[1] as u64;
         if opw & !(INVOKE_OP_MASK | INVOKE_FLAGS_KNOWN) != 0 || opw & INVOKE_REGS == 0 {
@@ -969,8 +941,8 @@ impl<'t> Kernel<'t> {
         }
         if is_domain_self(a[0] as u32) {
             return match op_of(opw) {
-                // The 64-bit timebase counter: its low word is the result and
-                // what is above it, in `a1` (a word alone wraps in minutes).
+                // The 64-bit timebase. Its low word is the result. The high word goes in `a1`.
+                // A single word wraps within minutes.
                 DOMAIN_UPTIME => {
                     let (lo, hi) = uptime_words(now);
                     self.tasks[s].frame.x[A0 + 1] = hi;
@@ -1010,9 +982,9 @@ impl<'t> Kernel<'t> {
         len as isize
     }
 
-    /// `SYS_CAP_INFO`, the lookup queries only (`CAP_INFO_LOOKUP`, and
-    /// `CAP_INFO_LAUNCH`: a launch grant by its image's name, `a0`/`a2`): the
-    /// other queries read what this kernel's slots do not keep.
+    /// `SYS_CAP_INFO`, the lookup queries only.
+    /// `CAP_INFO_LOOKUP`, and `CAP_INFO_LAUNCH`: a launch grant found by the image name (`a0` / `a2`).
+    /// The other queries read fields these slots do not keep.
     fn sys_cap_info<H: Hw>(&mut self, hw: &mut H, s: usize, handle: usize, query: usize, kind: usize, resource: usize) -> isize {
         if query as u64 == CAP_INFO_LAUNCH {
             return self.launch_lookup(hw, s, handle, kind);
@@ -1033,9 +1005,8 @@ impl<'t> Kernel<'t> {
         match self.caps(s).close(CapHandle::from_raw(raw as u32)) {
             Err(e) => cap_errno(e),
             Ok((ty::ENDPOINT, perms, ep)) if perms.contains(CapPerms::READ) => {
-                // The server gave up its endpoint: callers waiting on it are
-                // told it is gone, new calls are refused and accept finds
-                // nothing, until the row starts again.
+                // The server gave up its endpoint.
+                // Callers waiting on it are told it is gone. New calls are refused, and accept finds nothing, until the row starts again.
                 let ep = ep as usize;
                 self.eps[ep].revoked = true;
                 for c in 0..self.n_tasks {
@@ -1053,8 +1024,6 @@ impl<'t> Kernel<'t> {
         }
     }
 
-    // ── IPC ─────────────────────────────────────────────────────────────
-
     fn server_alive(&self, e: usize) -> Option<usize> {
         if self.eps[e].revoked {
             return None;
@@ -1066,17 +1035,15 @@ impl<'t> Kernel<'t> {
         }
     }
 
-    /// `SYS_IPC_CALL`, register form: a0 = endpoint capability (`WRITE`),
-    /// a1 = 0, a2..a5 = four words. Blocks until the reply; the result is in
-    /// a0..a3. No capability moves: that is the descriptor form, which this
-    /// kernel does not have.
+    /// `SYS_IPC_CALL`, register form. `a0` is the endpoint capability (`WRITE`), `a1` is 0, `a2`..`a5` are four words.
+    /// Blocks until the reply. The result lands in `a0`..`a3`.
+    /// No capability moves with the call. That would be the descriptor form, which this kernel does not have.
     fn ipc_call(&mut self, s: usize, a: [usize; 6]) -> Option<isize> {
         let h = CapHandle::from_raw(a[0] as u32);
         let Ok(ep) = self.caps(s).resolve(h, ty::ENDPOINT, CapPerms::WRITE) else { return Some(-1) };
         let ep = ep as usize;
         let Some(srv) = self.server_alive(ep) else { return Some(-1) };
-        // A row that holds both ends of an endpoint would queue itself behind
-        // a server that is the caller: it blocks forever.
+        // A row that holds both ends would queue the caller behind itself and block forever.
         if srv == s {
             return Some(-1);
         }
@@ -1091,10 +1058,9 @@ impl<'t> Kernel<'t> {
         None
     }
 
-    /// Hand the oldest queued request of an endpoint `srv` serves to it,
-    /// writing its registers: a0 = the exchange handle, a1 = the caller's
-    /// TID, a2..a5 = the four words, a6 = 0 (no capability moves in the
-    /// register form). `false`: nothing was queued.
+    /// Hand `srv` the oldest request queued on an endpoint it serves, and fill its registers.
+    /// `a0` is the exchange handle, `a1` the caller's TID, `a2`..`a5` the four words, `a6` is 0. The register form moves no capability.
+    /// Returns false when nothing was queued.
     fn deliver(&mut self, srv: usize) -> bool {
         loop {
             let mut found = None;
@@ -1126,11 +1092,10 @@ impl<'t> Kernel<'t> {
         }
     }
 
-    /// `SYS_IPC_ACCEPT`, register form: the next request, or wait for one.
+    /// `SYS_IPC_ACCEPT`, register form. Take the next request, or wait for one.
     fn ipc_accept(&mut self, s: usize) -> Option<isize> {
         if !self.deliver(s) {
-            // A task that serves no live endpoint (it holds no `READ`, or it
-            // closed it) would wait for a request nobody can send.
+            // A task that serves no live endpoint, because it holds no `READ` or it closed it, would wait for a request nobody can send.
             let serves = (0..self.n_eps).any(|e| self.eps[e].server == Some(s as u8) && !self.eps[e].revoked);
             if !serves {
                 return Some(-1);
@@ -1141,9 +1106,8 @@ impl<'t> Kernel<'t> {
         None
     }
 
-    /// `SYS_IPC_REPLY`, register form: answer the exchange `handle` names with four
-    /// words. `Err(OVER)`: the exchange is gone (stale handle); `Err(-1)`: any
-    /// other refusal (not yours, not accepted).
+    /// `SYS_IPC_REPLY`, register form. Answer the exchange `handle` names, with four words.
+    /// `Err(OVER)` means the exchange is gone, a stale handle. `Err(-1)` is any other refusal: not yours, or not yet accepted.
     fn ipc_reply(&mut self, s: usize, handle: usize, words: [usize; 4]) -> Result<(), isize> {
         let c = handle & 0xff;
         let gen = (handle >> 8) as u16;
@@ -1165,11 +1129,8 @@ impl<'t> Kernel<'t> {
         Ok(())
     }
 
-    // ── spawn ───────────────────────────────────────────────────────────
-
-    /// `CAP_INFO_LAUNCH`: the caller's launch grant on the row named at
-    /// `ptr` (`len` bytes, `launch_name::is_valid`). `NotFound` for a name no
-    /// row has or a row the caller holds no grant on; `Invalid`, `Fault`.
+    /// `CAP_INFO_LAUNCH`. The caller's launch grant on the row named at `ptr` (`len` bytes, and `launch_name::is_valid`).
+    /// `NotFound` when no row has that name, or the caller holds no grant on it. Also `Invalid` and `Fault`.
     fn launch_lookup<H: Hw>(&mut self, hw: &mut H, s: usize, ptr: usize, len: usize) -> isize {
         if len == 0 || len > launch_name::MAX {
             return -(Status::Invalid as isize);
@@ -1190,11 +1151,9 @@ impl<'t> Kernel<'t> {
         }
     }
 
-    /// `SYS_SPAWN_EX` with no `SpawnReq` and no path (`a1 = a2 = 0`): `a0` =
-    /// a launch capability with `EXEC`, which names its row; the first slot
-    /// of that row that is not running starts with the row's capabilities.
-    /// Returns its TID. `CapStale`, `CapKind`, `CapPerms` for an `a0` that is
-    /// no such capability; `Again`: nothing of the row is free to start.
+    /// `SYS_SPAWN_EX` with no `SpawnReq` and no path. `a1` and `a2` are both 0.
+    /// `a0` is a launch capability with `EXEC`, and it names the row. The first slot of that row that is not running starts, carrying the row's capabilities.
+    /// Returns its TID. `CapStale`, `CapKind`, or `CapPerms` when `a0` is not such a capability. `Again` when no slot of the row is free to start.
     fn sys_spawn_ex(&mut self, s: usize, launch: usize, req: usize, path: usize) -> isize {
         if req != 0 || path != 0 {
             return -(Status::Invalid as isize);
@@ -1224,14 +1183,14 @@ impl<'t> Kernel<'t> {
     }
 }
 
-/// `CapPerms` as PMP rights.
+/// `CapPerms` bits as PMP `R`, `W`, and `X`.
 fn perm_bits(p: CapPerms) -> u8 {
     (if p.contains(CapPerms::READ) { R } else { 0 })
         | (if p.contains(CapPerms::WRITE) { W } else { 0 })
         | (if p.contains(CapPerms::EXEC) { X } else { 0 })
 }
 
-/// The errno a capability refusal answers with, as in the main kernel.
+/// Errno a capability refusal answers with. Same mapping as the main kernel.
 fn cap_errno(e: CapError) -> isize {
     -(match e {
         CapError::Stale => Status::CapStale,
@@ -1240,14 +1199,14 @@ fn cap_errno(e: CapError) -> isize {
     } as isize)
 }
 
-// A handle's kind field must stay below the sign bit of a 32-bit result.
+// A handle's kind field has to stay below the sign bit, or a 32-bit result looks negative.
 const _: () = assert!(
     (ty::ENDPOINT.raw() as u32) < 32 && (ty::MMIO.raw() as u32) < 32 && (ty::SHM.raw() as u32) < 32 && (ty::LAUNCH.raw() as u32) < 32,
     "a handle would read as a negative syscall result on rv32"
 );
 
-/// An op this kernel does not serve on a handle of `kind`: `Unsupported` for
-/// one of that kind (a newer minor's, or none), `Invalid` for another kind's.
+/// An op this kernel does not serve on a handle of `kind`.
+/// `Unsupported` when the op belongs to that kind, a newer minor or none at all. `Invalid` when it belongs to another kind.
 fn unknown_op(op: u16, kind: CapKind) -> isize {
     if op_kind(op) == kind as u8 {
         -(Status::Unsupported as isize)

@@ -285,8 +285,7 @@ build_asm_artifact() {
     [[ "$src" == "hello.S" ]] || defs="$defs SYS_GETPID SYS_MO_MAP"
     # shellcheck disable=SC2207 # `--defsym NAME=VALUE`, one word each
     local -a as_cmd=("$RISCV_AS" -march=rv64imac -mabi=lp64 $(python3 "$src_root/tools/build/syscall_defs.py" $defs) -o "$obj_out" "$dir/$src")
-    # shellcheck disable=SC2207 # the spec's link flags, one word each
-    local -a ld_cmd=("$LLD" -flavor gnu $(python3 "$src_root/tools/build/user_link_args.py" riscv64) -o "$elf_out" "$obj_out")
+    local -a ld_cmd=(python3 "$src_root/tools/build/user_link_args.py" riscv64 -- "$LLD" -flavor gnu -o "$elf_out" "$obj_out")
 
     if [[ "$DRY_RUN" -eq 1 ]]; then
         printf '  %s\n' "${as_cmd[*]}"

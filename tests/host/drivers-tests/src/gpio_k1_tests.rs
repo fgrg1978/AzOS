@@ -1,38 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `gpio_k1.rs` (the SpacemiT K1 GPIO controller) run on the host over a
-//! register-level model of the part.
-//!
-//! The model is written from Linux v7.2.9 `drivers/gpio/gpio-spacemit-k1.c`
-//! and its generic-chip setup, not from the driver: its own copy of the
-//! offsets (`k1_gpio_data.bank_offsets`, `spacemit_gpio_k1_offsets`) and the
-//! behaviour of the registers the Linux driver relies on:
-//!
-//! - `GPLR` reads the PIN level: an output pin shows its latch, an input pin
-//!   shows what the outside drives;
-//! - `GPDR` is read-write, one bit per pin, 1 = output;
-//! - `GPSR`/`GPCR` are WRITE-ONLY set/clear registers (the driver passes `set`
-//!   with `GPIO_GENERIC_UNREADABLE_REG_SET`): a write of bit `b` sets or clears
-//!   latch bit `b` and no other, and a READ of them is a bug the model refuses
-//!   (it panics), because on the part it returns nothing useful.
-//!
-//! - the edge registers, from the same driver's irq_chip: `GRER`/`GFER` hold
-//!   one rising / falling detect-enable bit per pin, set by a write of 1 to
-//!   `GSRER`/`GSFER` and cleared by one to `GCRER`/`GCFER` (write-only, a 0
-//!   bit changes nothing); an enabled edge latches the pin's `GEDR` bit
-//!   whatever the mask; a 1 written to `GEDR` clears that bit; the shared line
-//!   is up while any `GEDR` bit is also set in `GAPMASK` (1 = unmasked).
-//!
-//! Any offset the model does not know panics too, so a driver that wanders
-//! off the registers above fails loudly. Every access is logged, so a test
-//! asserts on the sequence, not only the result.
-//!
-//! What it does NOT know, and the board must confirm (listed in the front's
-//! report): that `GPLR` of an output pin follows the latch on this silicon;
-//! the reset state of `GPDR` per pin (the driver relies on firmware's state,
-//! it writes nothing at attach); the edge registers' offsets and their
-//! set/clear and write-one-to-clear behaviour (Linux v7.2.9, not a local
-//! copy: no K1 reference manual was available) [verify on silicon].
+//! K1 GPIO over a register model from Linux v7.2.9 `drivers/gpio/gpio-spacemit-k1.c` (no K1 manual) [verify on silicon].
+//! Unconfirmed: `GPLR` of an output follows the latch, the `GPDR` reset state, and the edge registers' offsets and write-one-to-clear.
 
 use super::gpio_k1::*;
 use std::cell::RefCell;
@@ -64,13 +33,9 @@ enum Access {
 struct Part {
     /// A controller whose clock is off: writes go nowhere, reads give 0.
     gated: bool,
-    /// Output latch per bank (what GPSR/GPCR drive).
     latch: [u32; 4],
-    /// Direction per bank (GPDR).
     dir: [u32; 4],
-    /// What the outside world drives on each pin, per bank.
     external: [u32; 4],
-    /// Rising / falling detect enables, latched edges, interrupt mask.
     rer: [u32; 4],
     fer: [u32; 4],
     edr: [u32; 4],
@@ -90,7 +55,6 @@ impl Part {
         panic!("access to offset {off:#x}: not a register this driver may touch")
     }
 
-    /// The outside drives `pin` to `high`: an enabled edge latches `GEDR`.
     fn drive(&mut self, pin: u32, high: bool) {
         let (b, bit) = ((pin / 32) as usize, 1u32 << (pin % 32));
         let was = self.external[b] & bit != 0;
@@ -104,7 +68,6 @@ impl Part {
         }
     }
 
-    /// The controller's shared interrupt line.
     fn line(&self) -> bool {
         (0..4).any(|b| self.edr[b] & self.apmask[b] != 0)
     }
@@ -194,16 +157,13 @@ fn a_level_write_is_one_store_to_the_right_set_or_clear_register() {
 fn a_level_write_changes_that_pin_and_no_neighbour() {
     let m = Model::new();
     let g = K1Gpio::new(m.clone());
-    // Bank 0 all high, then pin 5 low: the other 31 stay high.
     for pin in 0..32 {
         assert!(g.set_level(pin, true));
     }
     assert!(g.set_level(5, false));
     assert_eq!(m.0.borrow().latch[0], !(1u32 << 5));
-    // And the other banks were not touched by bank 0's traffic.
     assert_eq!(m.0.borrow().latch[1..], [0, 0, 0]);
-    // The driver never read the write-only registers: the model would have
-    // panicked, and the log has no read at all on this path.
+    // A read of a write-only register panics in the model, so this path must log none.
     assert!(m.log().iter().all(|a| matches!(a, Access::Write(..))));
 }
 
@@ -279,14 +239,12 @@ fn nothing_is_written_when_the_driver_is_created() {
 
 #[test]
 fn a_direction_that_did_not_stick_is_reported() {
-    // The APBC gate of the controller is the platform's and unmodelled: if the
-    // firmware left it off, a write goes nowhere. The read-back tells.
+    // The APBC gate is the platform's and unmodelled: left off, a write goes nowhere.
     let m = Model::new();
     m.0.borrow_mut().gated = true;
     let g = K1Gpio::new(m.clone());
     assert!(!g.set_output(7, true), "an output that did not take is not success");
-    // Asking for an input on a gated controller reads 0 = input: that one is
-    // indistinguishable from success, and harmless (an input drives nothing).
+    // A gated GPDR reads 0 (input), so this request is indistinguishable from success.
     assert!(g.set_output(7, false));
 }
 
@@ -362,8 +320,7 @@ fn edge_calls_on_a_pin_the_controller_does_not_have_touch_nothing() {
     assert_eq!(m.log(), vec![]);
 }
 
-/// A counted pin (a fan's tachometer): each edge is cleared and the pin stays
-/// unmasked, so the next edge raises the line again with no rearm.
+/// A fan tachometer: clear the edge and leave the pin unmasked, so the next edge needs no rearm.
 #[test]
 fn a_counted_pin_is_cleared_and_stays_unmasked() {
     let m = Model::new();

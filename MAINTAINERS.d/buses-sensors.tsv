@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# buses-sensors: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+tools/sign/{image_id,test_image_id}.py	buses-sensors
+crates/drivers/bus/**	buses-sensors
+crates/drivers/gpio/**	buses-sensors
+crates/drivers/actuator/**	buses-sensors
+crates/drivers/buzzer/**	buses-sensors
+crates/drivers/pcspk/**	buses-sensors
+crates/drivers/tpm/**	buses-sensors
+kernel/src/tasks/buzzer_host.rs	buses-sensors
+kernel/src/buzzer.rs	buses-sensors
+kernel/src/boot/tpm.rs	buses-sensors
+kernel/src/boot/can.rs	buses-sensors
+tests/host/tpm-tests/**	buses-sensors
+tools/gate/rows/buses-sensors.{sh,tsv,d/**}	buses-sensors
+tools/lint/areas/buses-sensors/**	buses-sensors

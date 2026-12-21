@@ -109,7 +109,7 @@ pub(super) fn task_release_all_resources(tid: u32) {
         azos_ipc::endpoint::resolve_cache::clear(idx);
     }
     // A task killed mid-flood must not take its suppressed-denial count with it.
-    azos_syscall::handlers::cap_denial_task_exit(tid);
+    azos_syscall::handlers::task_exit(tid);
     // A restarted task's named endpoints are held for its successor.
     azos_sched::prof::add(22, t_ph);
     let t_ph = azos_sched::prof::t();

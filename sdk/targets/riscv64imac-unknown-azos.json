@@ -10,6 +10,7 @@
   "emit-debug-gdb-scripts": false,
   "executables": true,
   "features": "+m,+a,+c,+zaamo,+zalrsc",
+  "link-script": "ENTRY(_azos_entry)\n",
   "linker": "rust-lld",
   "linker-flavor": "gnu-lld",
   "llvm-abiname": "lp64",

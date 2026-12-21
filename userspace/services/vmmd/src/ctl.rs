@@ -1,41 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The control plane of the monitor: the `VmCtl` interface
-//! (`azos_devif::vmctl`) that launches and ends a guest, as a state machine
-//! over a [`Host`], plus the two pieces that carry it between threads and to
-//! the guest's console.
-//!
-//! # Who does what
-//!
-//! The monitor's loop owns everything a machine is made of (the VM, its RAM,
-//! the trap rings, the device models), and one thread cannot both sleep on the
-//! trap port and block in the endpoint's accept. So a second thread, the
-//! *service thread*, accepts the calls and hands each to the loop through the
-//! [`Mailbox`]; the loop runs it between two passes ([`Control`] over its
-//! [`Host`]) and hands the answer back. The state machine is therefore single
-//! threaded, and the same code runs at start-up (`autostart`) as when a tool
-//! calls.
-//!
-//! # What is decided here
-//!
-//! * the **ceiling**: a guest is built from a signed row; it can be given
-//!   fewer CPUs or less memory than the row declares, never more, and the
-//!   refusal says which number it exceeded;
-//! * the **image name**: a plain relative path ([`image_ok`]), which the host
-//!   then opens beneath the one directory the monitor's row grants;
-//! * the **life**: free, created (kernel loaded), running, pausing (a hold is
-//!   asked and some vCPU still enters the guest), paused; what each call needs
-//!   and what it leaves behind when it fails (a failed create gives the
-//!   machine back, so the row is free again). A pause is asked of the kernel
-//!   per vCPU and taken by each vCPU's thread within a tick, which the loop
-//!   cannot wait for (a vCPU may wait for a device model's answer, and this
-//!   program is the model): the table stays *pausing* until [`Control::settle`]
-//!   sees every vCPU hold the guest;
-//! * the **receipt** of every refusal: cause, the number that explains it and
-//!   a serial of the refusals so far, logged as well.
-//!
-//! The host does the work (system calls, the kernel's VM); the tests
-//! (`tests/host/vmmd-tests/src/ctl_tests.rs`) run this code against a model.
+//! `VmCtl` over a [`Host`]. The loop owns the machine. A service thread only accepts and posts through the [`Mailbox`].
+//! A guest may use fewer CPUs or less memory than the signed row, never more. A failed create gives the machine back.
+//! Pause stays pausing until [`Control::settle`] sees every vCPU hold the guest. The loop cannot wait, because it is the device model.
 
 use crate::life::PrepareError;
 use crate::loader::LoadError;
@@ -57,14 +24,13 @@ pub const ROWS: u32 = 1;
 /// directory, where the disk image lives.
 pub const DEFAULT_IMAGE: &[u8] = b"KERNEL.ELF";
 
-/// What the signed row declares of a guest (`Vm::config`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Row {
     pub cpus: u32,
     pub mem_mib: u32,
 }
 
-/// Why a step of the host failed: the [`cause`] and its number.
+/// A host step failed: [`cause`] and its number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fail {
     pub cause: u32,
@@ -77,38 +43,25 @@ impl Fail {
     }
 }
 
-/// The monitor's loop, as far as the control plane needs it. Every method is
-/// one act on the real machine; none of them decides anything.
+/// One act on the machine. The decisions stay in [`Control`].
 pub trait Host {
-    /// Open the kernel `image`, a name [`image_ok`] accepted, beneath the
-    /// monitor's guest directory (`IMAGE_OPEN` when it cannot).
+    /// `IMAGE_OPEN` when the name cannot be opened.
     fn open(&mut self, image: &[u8]) -> Result<(), Fail>;
-    /// Build the machine for the row with `cpus` CPUs and `mem_mib` MiB
-    /// visible to the guest: the VM, its RAM, the trap page, the device
-    /// windows. Gives back what it made when it fails.
+    /// VM, RAM, trap page, device windows. Gives back what it made on failure.
     fn build(&mut self, cpus: u32, mem_mib: u32) -> Result<(), Fail>;
-    /// Read the opened image into RAM and put the machine's description next
-    /// to it (`IMAGE_REFUSED` when the kernel is refused).
+    /// Kernel into RAM, description beside it. `IMAGE_REFUSED` when the kernel is refused.
     fn load(&mut self) -> Result<(), Fail>;
-    /// Start the boot CPU (`START_REFUSED` with the outcome).
+    /// `START_REFUSED` carries the outcome.
     fn boot(&mut self) -> Result<(), Fail>;
-    /// Ask every vCPU that runs to hold the guest (`Vcpu::pause`). `Err`: the
-    /// kernel refused one (`PAUSE_REFUSED`); the ones asked before it are
-    /// released again.
+    /// `PAUSE_REFUSED` releases any vCPU already asked.
     fn pause(&mut self) -> Result<(), Fail>;
-    /// Let every vCPU that holds the guest, or was asked to, run on
-    /// (`Vcpu::resume`).
     fn resume(&mut self) -> Result<(), Fail>;
-    /// Does every vCPU that runs hold the guest? Also asks the ones the guest
-    /// started since the pause was asked.
+    /// Also asks vCPUs the guest started after the pause.
     fn paused(&mut self) -> bool;
-    /// Stop what runs and give the machine back; `false` when a CPU did not
-    /// end in time or the VM refused.
+    /// `false` when a CPU did not end in time or the VM refused.
     fn halt(&mut self) -> bool;
-    /// Attach a fresh console ring to the guest's console (replacing an
-    /// earlier one) and answer the handle to lend, ring access included.
+    /// Fresh console ring, replacing any earlier one. The handle includes ring access.
     fn console(&mut self) -> Result<u32, Fail>;
-    /// A line for the operator.
     fn log(&mut self, line: &[u8]);
 }
 
@@ -123,25 +76,19 @@ enum Phase {
     Paused,
 }
 
-/// One vCPU endpoint (`Vcpu`), as far as holding the guest goes.
 pub trait Holder {
-    /// `Vcpu::state`: `None` when the call did not reach the interface.
+    /// `None` when the call did not reach the interface.
     fn state(&mut self) -> Option<u64>;
-    /// `Vcpu::pause`: `Err` carries the outcome.
+    /// `Err` carries the outcome.
     fn pause(&mut self) -> Result<(), u32>;
-    /// `Vcpu::resume`: `Err` carries the outcome.
     fn resume(&mut self) -> Result<(), u32>;
 }
 
-/// Does `state` (`Vcpu::state`) say the vCPU's thread runs?
 fn runs(state: Option<u64>) -> bool {
     matches!(state, Some(s) if s & 0xFF == RUN_RUNNING)
 }
 
-/// Ask every vCPU of `0..count` that runs to hold the guest. When the kernel
-/// refuses one, the ones asked before it are released again and the refusal
-/// is the outcome (a half-held guest is not a paused one). A vCPU that
-/// already holds it, or was asked to, is left as it is.
+/// A refusal releases the vCPUs already asked. One that already holds, or was asked, is left.
 pub fn pause_all<C: Holder>(cpus: &mut [Option<C>], count: usize) -> Result<(), Fail> {
     for k in 0..count.min(cpus.len()) {
         let Some(c) = cpus[k].as_mut() else { continue };
@@ -163,9 +110,7 @@ pub fn pause_all<C: Holder>(cpus: &mut [Option<C>], count: usize) -> Result<(), 
     Ok(())
 }
 
-/// Let every vCPU of `0..count` that runs go on; the ones that hold nothing
-/// are left. The kernel refusing one does not keep the others held: all are
-/// asked, and the first refusal is the outcome.
+/// Every running vCPU is asked. The first refusal is the outcome, and the others are not left held.
 pub fn resume_all<C: Holder>(cpus: &mut [Option<C>], count: usize) -> Result<(), Fail> {
     let mut first = None;
     for c in cpus.iter_mut().take(count).flatten() {
@@ -183,9 +128,7 @@ pub fn resume_all<C: Holder>(cpus: &mut [Option<C>], count: usize) -> Result<(),
     }
 }
 
-/// Does every vCPU of `0..count` that runs hold the guest? The ones that do
-/// not are asked again: a vCPU the guest started after the pause was asked
-/// still enters it.
+/// Asks again any running vCPU that does not hold. One the guest started later would still enter.
 pub fn all_held<C: Holder>(cpus: &mut [Option<C>], count: usize) -> bool {
     let mut held = true;
     for c in cpus.iter_mut().take(count).flatten() {
@@ -209,10 +152,7 @@ pub struct Control {
     serial: u32,
 }
 
-/// May `name` be opened beneath the guest directory? A plain relative path of
-/// letters, digits and `. _ - /`, with no empty, `.` or `..` component. (The
-/// kernel refuses `..` and an absolute name as well; this refuses them first,
-/// with a receipt.)
+/// Letters, digits and `. _ - /`, no empty, `.` or `..` component. Refused here before the kernel, with a receipt.
 pub fn image_ok(name: &[u8]) -> bool {
     if name.is_empty() || name.len() > IMAGE_MAX {
         return false;
@@ -258,7 +198,6 @@ pub fn outcome_of(c: u32) -> u32 {
 }
 
 impl Control {
-    /// A table of the one VM, whose signed row declares `row`.
     pub const fn new(row: Row) -> Control {
         Control { row, phase: Phase::Free, cpus: row.cpus, mem_mib: row.mem_mib, ended: ENDED_NEVER, serial: 0 }
     }
@@ -267,7 +206,6 @@ impl Control {
         Receipt { id, cause: cause::NONE, arg: 0, serial: self.serial }
     }
 
-    /// Count a refusal, log it, answer its receipt.
     fn refuse<H: Host>(&mut self, h: &mut H, op: &[u8], id: u32, f: Fail) -> Receipt {
         self.serial = self.serial.wrapping_add(1);
         h.log(b"[vmmd] ");
@@ -278,7 +216,6 @@ impl Control {
         Receipt { id, cause: f.cause, arg: f.arg, serial: self.serial }
     }
 
-    /// Build the machine of `row` and load `image` into it.
     pub fn create<H: Host>(&mut self, h: &mut H, row: u32, cpus: u32, mem_mib: u32, image: &[u8]) -> Result<Receipt, Receipt> {
         let op: &[u8] = b"create";
         if row >= ROWS {
@@ -308,9 +245,7 @@ impl Control {
             return Err(self.refuse(h, op, id, f));
         }
         if let Err(f) = h.load() {
-            // The machine was built for this kernel only: give it back. When
-            // that fails too, it is still held: the row is not free, and
-            // `stop` is the way to retry the give-back.
+            // Built for this kernel only, so give it back. If that fails too, `stop` retries it.
             if !h.halt() {
                 self.phase = Phase::Created;
                 return Err(self.refuse(h, op, id, Fail::new(cause::STOP_FAILED, f.cause as u64)));
@@ -322,7 +257,6 @@ impl Control {
         Ok(self.receipt(id))
     }
 
-    /// Start VM `id`'s boot CPU.
     pub fn start<H: Host>(&mut self, h: &mut H, id: u32) -> Result<Receipt, Receipt> {
         let op: &[u8] = b"start";
         if id >= ROWS {
@@ -342,7 +276,6 @@ impl Control {
         Ok(self.receipt(id))
     }
 
-    /// End VM `id`, created or running, and give its machine back.
     pub fn stop<H: Host>(&mut self, h: &mut H, id: u32) -> Result<Receipt, Receipt> {
         let op: &[u8] = b"stop";
         if id >= ROWS {
@@ -352,9 +285,7 @@ impl Control {
             return Err(self.refuse(h, op, id, Fail::new(cause::NOT_CREATED, 0)));
         }
         let freed = h.halt();
-        // Whatever the machine's answer, the guest is over: a machine that
-        // could not be given back is reported, and the row stays unusable
-        // until the monitor is restarted (the supervisor does that).
+        // The guest is over either way. A VM that could not be given back stays unusable until restart.
         self.ended = ENDED_STOPPED;
         if !freed {
             return Err(self.refuse(h, op, id, Fail::new(cause::STOP_FAILED, 0)));
@@ -363,7 +294,6 @@ impl Control {
         Ok(self.receipt(id))
     }
 
-    /// Hold VM `id`'s running guest.
     pub fn pause<H: Host>(&mut self, h: &mut H, id: u32) -> Result<Receipt, Receipt> {
         let op: &[u8] = b"pause";
         if id >= ROWS {
@@ -385,7 +315,7 @@ impl Control {
         Ok(self.receipt(id))
     }
 
-    /// Let VM `id`'s held guest run on, or cancel a hold not yet taken.
+    /// Run on, or cancel a hold the vCPUs have not taken.
     pub fn resume<H: Host>(&mut self, h: &mut H, id: u32) -> Result<Receipt, Receipt> {
         let op: &[u8] = b"resume";
         if id >= ROWS {
@@ -403,15 +333,13 @@ impl Control {
         Ok(self.receipt(id))
     }
 
-    /// The monitor's loop, between two passes: a pause asked becomes taken
-    /// once every vCPU holds the guest.
+    /// A pause asked becomes taken once every vCPU holds the guest.
     pub fn settle<H: Host>(&mut self, h: &mut H) {
         if self.phase == Phase::Pausing && h.paused() {
             self.phase = Phase::Paused;
         }
     }
 
-    /// A ring for VM `id`'s console output, as a lease.
     pub fn console<H: Host>(&mut self, h: &mut H, id: u32, rights: u16) -> Result<ConsoleLease, Receipt> {
         let op: &[u8] = b"console";
         if id >= ROWS {
@@ -426,15 +354,12 @@ impl Control {
         }
     }
 
-    /// The monitor's loop saw the guest end (and has given the machine back):
-    /// the row is free again. `fault`: the last CPU ended on an exit nothing
-    /// serves.
+    /// The loop has given the machine back. `fault`: the last CPU ended on an exit nothing serves.
     pub fn finished(&mut self, fault: bool) {
         self.phase = Phase::Free;
         self.ended = if fault { ENDED_FAULTED } else { ENDED_STOPPED };
     }
 
-    /// The table's entry `index`.
     pub fn info(&self, index: u32) -> Option<Info> {
         (index < ROWS).then(|| {
             let (state, cpus, mem_mib) = match self.phase {
@@ -448,10 +373,7 @@ impl Control {
         })
     }
 
-    /// Start what the volume carries: [`DEFAULT_IMAGE`] on row 0 with what the
-    /// row declares, created and started through the calls a tool makes.
-    /// `false` when the volume has no such kernel (the refusal is logged like
-    /// any other: a monitor without a guest to boot is the usual case).
+    /// [`DEFAULT_IMAGE`] on row 0, through the same calls a tool makes. `false` when the volume has no such kernel.
     pub fn autostart<H: Host>(&mut self, h: &mut H) -> bool {
         match self.create(h, 0, 0, 0, DEFAULT_IMAGE) {
             Ok(_) => {}
@@ -468,8 +390,7 @@ fn answer<T>(r: Result<T, Receipt>, with: impl FnOnce(Receipt) -> T) -> Out<T> {
     }
 }
 
-/// The table and the machine for the length of one call: what `VmCtlIdl`
-/// dispatches to.
+/// Table and machine for one `VmCtlIdl` call.
 pub struct Bound<'a, H: Host> {
     pub ctl: &'a mut Control,
     pub host: &'a mut H,
@@ -512,17 +433,9 @@ impl<H: Host> VmCtl for Bound<'_, H> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The memory a smaller guest sees
-// ---------------------------------------------------------------------------
-
 use crate::guest::{GuestMem, OutOfRam};
 
-/// The first `bytes` of a guest's RAM and no more. The kernel attaches the
-/// whole of the row's memory (`Vm::start` wants all of it), so a guest asked
-/// for less sees a prefix: the kernel is loaded into it, the description
-/// names its size, and the models refuse an address past it. The rest stays
-/// attached, unused.
+/// A prefix of the row's RAM. `Vm::start` attaches all of it. The rest stays mapped and unused.
 pub struct Limited<'a> {
     inner: &'a mut dyn GuestMem,
     bytes: u64,
@@ -555,38 +468,27 @@ impl GuestMem for Limited<'_> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The mailbox
-// ---------------------------------------------------------------------------
-
 const IDLE: u32 = 0;
 const POSTED: u32 = 1;
 const DONE: u32 = 2;
 
-/// How the two threads sleep and wake each other.
 pub trait Wake {
-    /// Make the monitor's loop run a pass now (it sleeps on the trap port).
+    /// The loop sleeps on the trap port. This makes that wait return.
     fn wake_monitor(&self);
     /// Sleep while `word` still holds `seen`.
     fn park(&self, word: &AtomicU32, seen: u32);
-    /// Wake the sleepers on `word`.
     fn unpark(&self, word: &AtomicU32);
 }
 
-/// One request at a time between the service thread and the loop: the service
-/// thread [`call`](Mailbox::call)s and sleeps, the loop [`take`](Mailbox::take)s
-/// between passes, runs it and [`answer`](Mailbox::answer)s.
+/// One request at a time. The service thread sleeps in `call`. The loop `take`s and `answer`s between passes.
 pub struct Mailbox {
     state: AtomicU32,
     req: UnsafeCell<MaybeUninit<MsgDesc>>,
     rep: UnsafeCell<MaybeUninit<MsgDesc>>,
 }
 
-// SAFETY: `req` is written by the service thread before it stores `POSTED`
-// (Release) and read by the loop after it loads `POSTED` (Acquire); `rep` is
-// written by the loop before it stores `DONE` (Release) and read by the
-// service thread after it loads `DONE` (Acquire). Neither is touched in any
-// other state, and only the service thread posts, one request at a time.
+// SAFETY: `req` is written before `POSTED` (Release) and read after that load (Acquire). `rep` is the same around `DONE`.
+// Neither word is touched in any other state. Only the service thread posts, one request at a time.
 unsafe impl Sync for Mailbox {}
 
 impl Mailbox {
@@ -594,7 +496,6 @@ impl Mailbox {
         Mailbox { state: AtomicU32::new(IDLE), req: UnsafeCell::new(MaybeUninit::uninit()), rep: UnsafeCell::new(MaybeUninit::uninit()) }
     }
 
-    /// Service thread: hand `req` to the loop and sleep until it answers.
     pub fn call(&self, w: &impl Wake, req: &MsgDesc) -> MsgDesc {
         // SAFETY: the state is IDLE: the loop does not touch `req`.
         unsafe { (*self.req.get()).write(*req) };
@@ -613,17 +514,14 @@ impl Mailbox {
         rep
     }
 
-    /// The loop: the request posted, if one is.
     pub fn take(&self) -> Option<MsgDesc> {
         if self.state.load(Ordering::Acquire) != POSTED {
             return None;
         }
-        // SAFETY: POSTED was loaded with Acquire: the service thread is done
-        // with `req` and waits for DONE.
+        // SAFETY: POSTED was loaded with Acquire: the service thread is done with `req` and waits for DONE.
         Some(unsafe { (*self.req.get()).assume_init() })
     }
 
-    /// The loop: answer the request [`take`](Mailbox::take) gave.
     pub fn answer(&self, w: &impl Wake, rep: &MsgDesc) {
         // SAFETY: the state is POSTED: the service thread only waits.
         unsafe { (*self.rep.get()).write(*rep) };
@@ -632,16 +530,10 @@ impl Mailbox {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The guest's console output
-// ---------------------------------------------------------------------------
-
 use crate::console::Term;
 use azos_rings::region::SpscStream;
 
-/// Where the guest's console bytes go: the monitor's own console, or a ring
-/// a tool drains while it is attached. The bytes have passed the console
-/// filter and volume limit already (`console::Guarded` wraps this).
+/// Own console, or a ring a tool drains. Bytes have already passed `console::Guarded`.
 pub struct Sink<T: Term> {
     pub inner: T,
     ring: Option<SpscStream>,
@@ -649,7 +541,6 @@ pub struct Sink<T: Term> {
     lost: u64,
 }
 
-/// A ring the sink stopped writing, and what it dropped while it did.
 #[derive(Clone, Copy, Debug)]
 pub struct Retired {
     pub ring: SpscStream,
@@ -662,17 +553,14 @@ impl<T: Term> Sink<T> {
         Sink { inner, ring: None, lost: 0 }
     }
 
-    /// Send the output to `ring` (a fresh ring). The ring the sink wrote
-    /// before is no longer written: it comes back, to be closed and released.
+    /// The previous ring comes back, to be closed and released.
     pub fn attach(&mut self, ring: SpscStream) -> Option<Retired> {
         let old = self.detach();
         self.ring = Some(ring);
         old
     }
 
-    /// Stop writing the ring (the output goes to `inner` again). Detach
-    /// before the ring's region is released: the sink holds no mapping of its
-    /// own.
+    /// Output goes back to `inner`. Detach before the region is released.
     pub fn detach(&mut self) -> Option<Retired> {
         let lost = core::mem::take(&mut self.lost);
         self.ring.take().map(|ring| Retired { ring, lost })
@@ -690,7 +578,6 @@ impl<T: Term> Term for Sink<T> {
         }
     }
 
-    /// The guest has no input.
     fn read(&mut self, _buf: &mut [u8]) -> usize {
         0
     }

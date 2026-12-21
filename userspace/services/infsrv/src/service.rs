@@ -35,8 +35,8 @@ pub trait Platform {
 
     fn drop_cap(&mut self, cap: u32);
 
-    /// Made on the first ask: a context that never asks takes no object (the system-wide
-    /// table is small, and eight made at start filled it).
+    /// Created on the first ask. A context that never asks takes no object: the
+    /// system-wide table is small, and eight made at startup filled it.
     fn log_region(&mut self, slot: usize) -> Option<LogObject>;
 
     fn blobs_resume(&mut self) -> Blobs;
@@ -87,9 +87,9 @@ pub trait InferLog {
 pub struct LogObject {
     pub cap: u32,
     pub bytes: u32,
-    /// The mapping of an object made by this ask: `bytes` long, aligned to
-    /// `verdict::region_align`, writable, mapped for the life of the program, and referred
-    /// to by nothing else yet. `None` on every later ask.
+    /// Mapping of an object this ask just made. `bytes` long, aligned to
+    /// `verdict::region_align`, writable, mapped for the life of the program,
+    /// and nothing else refers to it yet. `None` on later asks.
     pub fresh: Option<*mut u8>,
 }
 
@@ -127,7 +127,7 @@ impl<'a, P: Platform> Service<'a, P> {
             LOG_ID => InferLogIdl::dispatch(self, req, rep),
             _ => InferIdl::dispatch(self, req, rep),
         };
-        // A refused request reached no implementation: what it moved is still the service's to give back.
+        // Dispatch refused before any method ran, so caps the request moved are still ours to give back.
         if served.is_err() && !cfg!(feature = "refused-caps-kept-canary") {
             for c in req.caps.iter().take(req.n_caps as usize) {
                 self.plat.drop_cap(c.handle);
@@ -176,7 +176,7 @@ impl<P: Platform> Service<'_, P> {
             v.code = outcome::BAD_ARGUMENT;
             return self.refused(caps, None, v);
         }
-        // Getting the blobs back is time the caller's deadline pays for, so the clock is read after.
+        // Bringing the blobs back spends the caller's deadline, so read the clock after that.
         self.resume_blobs();
         let now = self.plat.now_ns();
         let budget_us = match self.caller.deadline_ns {

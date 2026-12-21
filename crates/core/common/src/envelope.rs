@@ -13,7 +13,7 @@ pub enum DeleteOp {
     /// A rename whose target name already holds a file.
     Replace = 2,
     Unlink = 3,
-    /// Every block only that snapshot kept is freed.
+    /// Frees blocks that only this snapshot still holds.
     SnapshotDrop = 4,
 }
 
@@ -141,7 +141,7 @@ impl ConfigOp {
         }
     }
 
-    /// A key this match does not name tunes.
+    /// Any other key is [`ConfigOp::Tune`].
     pub fn of_key(key: &[u8]) -> ConfigOp {
         match key {
             b"ota_auto_recv_port" | b"bench_boot" | b"autorun" => ConfigOp::Open,
@@ -192,7 +192,7 @@ impl OtaOp {
         }
     }
 
-    /// `cautious` allows staging only, so one Domain can prepare an update another Domain switches. A higher level matches `contained`.
+    /// `cautious` stages only, so one Domain can prepare an update another switches. Higher levels match `contained`.
     pub const fn permitted(self, level: u8) -> bool {
         let ceiling = match level {
             0 => OtaOp::Switch as u8,
@@ -208,7 +208,7 @@ pub const fn ota_badge(level: u8) -> u32 {
     level as u32 + 1
 }
 
-/// `None` for an unbadged call.
+/// `None` for an unbadged call, or a badge that names no level.
 pub const fn ota_badge_level(badge: u64) -> Option<u8> {
     if badge == 0 || badge > u8::MAX as u64 + 1 {
         return None;
@@ -217,7 +217,7 @@ pub const fn ota_badge_level(badge: u64) -> Option<u8> {
 }
 
 impl OtaOp {
-    /// No valid badge holds nothing. The installer cannot tell whose row it would be staging for.
+    /// An invalid badge holds nothing. The installer cannot tell whose row it would stage.
     pub const fn held_by_badge(self, badge: u64) -> bool {
         match ota_badge_level(badge) {
             Some(level) => self.permitted(level),
@@ -256,7 +256,7 @@ crate::ro_hook! {
     static ASK_GATE: AskGate;
 }
 
-/// Unset, every ask is let through.
+/// With no gate installed, every ask is allowed.
 pub fn set_ask_gate(f: AskGate) {
     ASK_GATE.set(f);
 }

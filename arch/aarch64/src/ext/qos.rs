@@ -104,6 +104,8 @@ pub fn apply_plan(ctl: &qos::MmioControllers, plan: &qos::Plan) {
     });
 }
 
+/// `arm,mpam-msc` nodes to read. `CONFIG_A64_MPAM_NEVER` skips discovery.
+/// `require` follows `CONFIG_A64_MPAM_REQUIRE`.
 pub fn dt_spec() -> Option<qos::DtSpec> {
     use azos_arch_api::isa::{aarch64::MPAM, ExtPolicy};
     MPAM.allowed().then_some(qos::DtSpec {
@@ -130,7 +132,8 @@ static PARTID_MAX: AtomicU16 = AtomicU16::new(0);
 static CAPS: AtomicU8 = AtomicU8::new(0);
 static SPECRES2: AtomicU8 = AtomicU8::new(0);
 
-/// `probe` runs only when policy allows MPAM and the ID registers report it. `None` means an access trapped.
+/// `None` from `probe` means the access trapped. `CONFIG_A64_MPAM_NEVER` skips the probe.
+/// Prediction restriction needs `specres_level` >= 1. `CONFIG_A64_SPECRES_NEVER` leaves it off.
 pub fn select(mpam_allowed: bool, mpam_id: bool, probe: impl FnOnce() -> Option<u64>, specres_allowed: bool, specres_level: u8) {
     let trapped = if cfg!(feature = "mpam-probe-trap-ignored-canary") { u16::MAX } else { 0 };
     let max = if mpam_allowed && mpam_id { probe().map_or(trapped, partid_max) } else { 0 };
@@ -170,7 +173,8 @@ pub fn set_tag(partid: u16) -> bool {
     true
 }
 
-/// Drop predictions for every ASID at EL0 and EL1 when `mask` asks and the CPU has FEAT_SPECRES. Returns the bits that ran.
+/// Prediction restriction for every ASID at EL0 and EL1, when `select` enabled it.
+/// `BRANCH` means the RCTX sequence ran through its barriers. Predictor state can remain.
 #[inline]
 pub fn flush(mask: u8) -> u8 {
     let run = mask & caps();
@@ -209,7 +213,7 @@ fn write_tag(w: u64) {
 fn restrict_predictions(cosp: bool) {
     for el in [0, 1] {
         let x = rctx_operand(el);
-        // SAFETY: FEAT_SPECRES is present (`caps`); the operations only drop predictions and touch no memory.
+        // SAFETY: `caps` gates RCTX on FEAT_SPECRES, and `cosp` gates COSP on FEAT_SPECRES2.
         unsafe {
             core::arch::asm!(
                 "sys #3, c7, c3, #4, {x}",
@@ -251,7 +255,8 @@ struct ProbeRead {
     value: u64,
 }
 
-// x0 = 1 read / 0 trapped, x1 = MPAMIDR_EL1. Sync vectors at 0x000 (SP_EL0) and 0x200 (SP_ELx) zero x0 and resume at `azos_mpam_probe_done`.
+// x0 is 1 after a completed read, 0 if it trapped. x1 is `MPAMIDR_EL1`.
+// Sync vectors at 0x000 (SP_EL0) and 0x200 (SP_ELx) zero x0 and resume at `azos_mpam_probe_done`.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 core::arch::global_asm!(
     ".pushsection .text.azos_mpam_probe, \"ax\"",

@@ -8,7 +8,8 @@ use azos_arch::irq::apic;
 use azos_arch::irq::encode;
 
 use super::TrapFrame;
-use crate::trap::{Frame, Kernel};
+use azos_arch_api::Frame;
+use crate::trap::Kernel;
 
 pub static TICK_COUNT: AtomicU64 = AtomicU64::new(0);
 pub static TICK_PER_HART: [AtomicU64; crate::MAX_HARTS] = [const { AtomicU64::new(0) }; crate::MAX_HARTS];
@@ -37,7 +38,7 @@ pub fn arm_periodic_timer(period: u64) {
 /// Out of line so the syscall path's frame does not grow with the guard's registers.
 #[inline(never)]
 pub(super) fn irq_arm(frame: &mut TrapFrame) {
-    crate::trap::irq::arm::<Kernel, TrapFrame>(frame, |frame| {
+    azos_syscall::trap::irq::arm::<Kernel, TrapFrame>(frame, |frame| {
         if frame.vector == encode::TIMER_VECTOR as u64 {
             crate::prof::on_tick(|| interrupted(frame));
         } else if frame.vector == encode::PMI_VECTOR as u64 {
@@ -61,7 +62,7 @@ pub extern "C" fn x86_64_trap_resched(frame: &mut TrapFrame) {
     // The masked window ends here, on the way to `iretq`.
     #[cfg(feature = "lat-trace")]
     let _lat_exit = crate::lat_trace::IrqExit(core::panic::Location::caller());
-    crate::trap::irq::resched_exit::<Kernel, TrapFrame, { crate::MAX_HARTS }>(&crate::trap::RESCHED, frame);
+    azos_syscall::trap::irq::resched_exit::<Kernel, TrapFrame, { crate::MAX_HARTS }>(&crate::trap::RESCHED, frame);
 }
 
 fn handle_irq(vector: usize) {
@@ -230,7 +231,7 @@ fn timer_tick() {
 
     let hz = azos_arch::timer::TICK_HZ;
     let uptime_ms = (hz >= 1000).then(|| now / (hz / 1000));
-    crate::trap::irq::tick_work::<Kernel, TrapFrame>(now, Some(ticks), uptime_ms);
+    azos_syscall::trap::irq::tick_work::<Kernel, TrapFrame>(now, Some(ticks), uptime_ms);
 
     if period != 0 {
         if let Some(d) = azos_sched::nearest_timer_deadline() {

@@ -1,90 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `VMMD.ELF`: the AzOS virtual-machine monitor, ring 3 (hypervisor plan H1).
-//!
-//! The kernel's hypervisor core owns what only the kernel can: the guest's
-//! stage-2 tables and the vCPU threads. Everything a guest *does* with a
-//! device is served here, by a program whose row is its whole authority. **The
-//! guest holds no warrant; vmmd's backends do**: the disk is a file opened
-//! through the `Cap<Dir>` of this row, the console is the console this task
-//! writes, the NIC is a ring pair, so what a guest can cause is what these
-//! handles can cause, through the same gate and the same record as any native
-//! task (and the kernel holds the guest to its envelope at the trap, before
-//! any of this sees a store).
-//!
-//! The device models are pure and tested on the host (`tests/host/vmmd-tests`):
-//! `mmio` (the virtio-mmio transport), `virtq` (the split queue, which trusts
-//! nothing the guest wrote), `blk`, `net`, `console`, the trap protocol
-//! (`trap`, over `azos_hv::trapwire`), the per-VM step (`model`), the
-//! description of the machine a guest boots into (`dtb`, `pvh`, `loader`,
-//! `life`) and the control plane (`ctl`). This file is the loop around them.
-//!
-//! # What this program does
-//!
-//! 1. Finds `vm.0` and its vCPUs (an endpoint `vcpu.0.k` for each of the
-//!    row's CPUs), reads `Vm::config`: the row's CPUs, RAM, **which backend
-//!    sits at which device index**, and where RAM starts. A VM already created
-//!    was left so by a monitor that ended: it is stopped and given back
-//!    (`Vm::destroy`) first.
-//! 2. Serves the `VmCtl` interface (`azos_devif::vmctl`) on `endpoint.vmctl`,
-//!    the endpoint its row serves and the name server lends to the rows that
-//!    import `vmctl`: a *service thread* accepts each call and hands it to
-//!    this loop through the mailbox (`ctl::Mailbox`), which runs it between
-//!    two passes. Nothing else runs on that thread: the machine's state is
-//!    this loop's alone.
-//! 3. Builds a guest when asked (`ctl::Control::create`, the [`Monitor`] as
-//!    its host): the VM (the stage-2 tables), its RAM, a memory object at a
-//!    time (a memory object holds at most [`CHUNK_PAGES`] pages), mapped
-//!    into this task and attached with `Vm::ram` (`guest::SegRam` is then the
-//!    guest's memory as the models see it); the trap page and an event port,
-//!    attached with `Vm::traps`; one MMIO window per backend it has a model
-//!    for (`Vm::window`); the NIC's ring region (`Vm::net`, which the VM's
-//!    envelope may refuse: the guest then has no NIC). The RAM, the trap page
-//!    and the NIC ring are charged to this task's Domain (the kernel only
-//!    pins them until `destroy`), so the `mem_pages` of this task's row must
-//!    cover the guest's `mem_mib`: the build refuses the guest when it does
-//!    not. A task holds at most `USER_WINDOW_RANGES` mappings (half of
-//!    Kconfig `MAX_MEMOBJS` plus 8), its other regions included; past that the
-//!    RAM is partial ("guest RAM is partial") and no device model works.
-//! 4. Loads the kernel (an ELF64 executable of the host's ISA, read beneath
-//!    `/fat/VM`), puts the description of the machine next to it (a device
-//!    tree on riscv64 and aarch64, `dtb`; a PVH start_info on x86_64, `pvh`;
-//!    the owner's command line is `/fat/VM/CMDLINE`) and, when asked, starts
-//!    vCPU 0 at the kernel's entry with that description's address in the
-//!    boot register (`life::prepare`, `life::boot`, `Vcpu::start`; refused
-//!    with `UNSUPPORTED` where the ISA's guest entry is not wired). The other
-//!    vCPUs wait for the guest to ask for them (see `life`). At start-up the
-//!    monitor makes the same calls for `/fat/VM/KERNEL.ELF`, if the volume
-//!    has one (`ctl::Control::autostart`).
-//! 5. Serves: sleeps on the event port (with a deadline, for the devices'
-//!    host side), answers each trap on the completion ring, **kicks** the
-//!    vCPUs it answered and raises the interrupt lines the answers raised
-//!    (`Vcpu::inject`: a device's line goes to vCPU 0 until the guest has an
-//!    interrupt controller to route it).
-//! 6. Looks at the started vCPUs every [`WATCH_MS`]: one that left (a shutdown
-//!    or a fault the kernel serves nothing for) ends the guest, so the others
-//!    are stopped (`Vcpu::stop`) and the VM is given back with everything this
-//!    task made for it (memory objects included): the row is free again for
-//!    the next `create`.
-//!
-//! Not here: the guest firmware interface (SBI, PSCI, INIT-SIPI) and the
-//! interrupt controller a booting kernel programs, so a guest that does more
-//! than poke its devices faults its vCPU, visibly.
-//!
-//! * The disk is a file read in order (the typed file calls have no offset),
-//!   so a random access costs the distance to it; `store` meters that work
-//!   per pass so it never stalls the loop for long, and a positional read is
-//!   what makes it cheap.
-//! * The NIC's other end is not found anywhere yet: no registry of virtual
-//!   interfaces exists. The ring pair itself is real and tested joined to the
-//!   virtio-net device, and the kernel holds the region once attached.
-//!
-//! The guest's console is not a termd session; see `console` for why, and for
-//! what stands in its place. While a tool holds the console ring
-//! (`VmCtl::console`) the output goes there instead (`ctl::Sink`).
+//! Ring-3 monitor for `vm.0`. The guest holds no warrant. The backends do, and the kernel checks the envelope before a store is seen here.
+//! The loop owns the machine. A service thread only accepts `VmCtl` and posts it through the mailbox.
+//! Past `USER_WINDOW_RANGES` mappings the RAM stays partial and the models see none of it. A device line goes to vCPU 0 until the guest routes it.
+//! Disk calls have no offset, so `store` meters a pass. Firmware calls and the guest interrupt controller are not served here.
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 mod blk;
 mod console;
@@ -101,10 +27,8 @@ mod ringlink;
 mod store;
 mod trap;
 mod virtq;
-/// The wire form of the trap rings: the kernel's file, included here so the
-/// two ends cannot drift (`azos_hv::trapwire`). This end uses its half (the
-/// kernel encodes traps, vmmd decodes them).
-#[allow(dead_code)]
+/// Kernel trap-wire layout, included so the two ends cannot drift. The kernel encodes, vmmd decodes.
+#[expect(dead_code, reason = "The VMM decodes the shared trap records while the kernel writes them")]
 #[path = "../../../../crates/core/hv/src/trapwire.rs"]
 mod wire;
 
@@ -125,46 +49,32 @@ use azos_devif::{MsgDesc, VmCtlIdl};
 use sys::dev::{Cap, Ep, VcpuCall, VcpuClient, VmCall, VmClient};
 use trap::Rings;
 
-/// The guest's disk image, in the row's own directory (`/fat/VM`), where a
-/// guest's kernel is read from too: a request names a file beneath it
-/// (`ctl::image_ok`).
+/// Disk image under `/fat/VM`. A request names a file beneath that directory.
 const DISK: &[u8] = b"DISK.IMG\0";
-/// The kernel's command line: one line of text, optional.
 const CMDLINE: &[u8] = b"CMDLINE\0";
-/// The room the kernel loader reads through and the machine description is
-/// built in (`life::prepare`): in the image rather than on the 16 KiB stack.
+/// Loader scratch and the machine description. In the image, not on the 16 KiB stack.
 static SCRATCH: Single<[u8; life::SCRATCH_BYTES]> = Single::new([0; life::SCRATCH_BYTES]);
-/// The longest command line kept.
 const CMDLINE_MAX: usize = 256;
-/// The key the kernel puts on the events it posts to the port: any event of
-/// this port means "the trap ring has an entry".
+/// Any event on this port means the trap ring has an entry.
 const EVENT_KEY: u64 = 0x564D_4D44;
-/// The key of the event the service thread posts to wake the loop for a call.
+/// Wakes the loop for a control call.
 const CTL_KEY: u64 = 0x564D_4354;
-/// Pages of the memory objects the guest's RAM is made of: the most a memory
-/// object holds (`azos_ipc::memobj::MAX_MEMOBJ_PAGES`).
+/// Pages per guest-RAM object, the most one object holds.
 const CHUNK_PAGES: usize = 64;
-/// The guest NIC's address (locally administered, unicast).
+/// Locally administered, unicast.
 const MAC: [u8; 6] = [0x02, 0x41, 0x7A, 0x4F, 0x53, 0x01];
-/// Milliseconds between two looks at the devices' host side, once the guest's
-/// RAM can be reached. A trap wakes the wait sooner.
+/// Device host side, once RAM is reachable. A trap wakes the wait sooner.
 const POLL_MS: u64 = 10;
-/// The same while it cannot, or while there is no guest: nothing can be in
-/// flight, and a call to the control plane wakes the wait.
+/// Nothing is in flight. A control call wakes the wait.
 const IDLE_MS: u64 = 1000;
-/// The same while a request waits for its next share of the store's budget.
+/// A request is waiting for its next share of the store's budget.
 const BUSY_MS: u64 = 1;
-/// Milliseconds between two looks at whether the guest's vCPUs still run.
 const WATCH_MS: u64 = 100;
-/// How long one wait for the vCPU threads to end lasts, and how many of them
-/// a teardown makes: a thread ends at its next exit, which is a slice of the
-/// kernel's loop away.
+/// One wait for a vCPU thread to end. A thread ends at its next exit.
 const STOP_SLICE_MS: u64 = 10;
 const STOP_SLICES: u32 = 100;
-/// Memory objects this task holds for one guest: its RAM (at most
-/// `guest::MAX_SEGS`), the trap page and the NIC ring.
+/// RAM objects, the trap page and the NIC ring.
 const HELD_MAX: usize = guest::MAX_SEGS + 2;
-/// Bytes of the service thread's stack.
 const CTL_STACK_BYTES: usize = 8192;
 
 // The state words `life` tests against are the interface's.
@@ -174,12 +84,10 @@ const _: () = assert!(
     azos_rings::region::SpscStream::bytes(vmctl::CONSOLE_RING_CAP) <= vmctl::CONSOLE_RING_PAGES as usize * sys::PAGE_SIZE
 );
 
-/// A value only one thread touches (the monitor's loop): the guest's state is
-/// too large for the task's stack, so it lives in the image.
+/// Loop-thread state, in the image because it does not fit the task stack.
 struct Single<T>(UnsafeCell<T>);
 
-// SAFETY: every use is on the loop's thread (see `Single::get`); the service
-// thread touches only `MAILBOX` and `PORT`.
+// SAFETY: every use is on the loop's thread (see `Single::get`). The service thread touches only `MAILBOX` and `PORT`.
 unsafe impl<T> Sync for Single<T> {}
 
 impl<T> Single<T> {
@@ -187,18 +95,14 @@ impl<T> Single<T> {
         Single(UnsafeCell::new(v))
     }
 
-    /// The value.
-    ///
     /// # Safety
-    /// The caller is the monitor's loop thread and holds no other reference
-    /// to the value.
-    #[allow(clippy::mut_from_ref)]
+    /// The caller is the monitor's loop thread and holds no other reference to the value.
+    #[expect(clippy::mut_from_ref, reason = "The monitor loop thread exclusively owns the cell contents")]
     unsafe fn get(&self) -> &mut T {
         unsafe { &mut *self.0.get() }
     }
 }
 
-/// This task's own console, which [`Guarded`] puts the guest's output on.
 struct Out;
 
 impl Term for Out {
@@ -206,21 +110,17 @@ impl Term for Out {
         let _ = sys::console_write(sys::STDOUT, bytes);
     }
 
-    /// Nothing lends a guest the console's input (see `console`).
     fn read(&mut self, _buf: &mut [u8]) -> usize {
         0
     }
 }
 
-/// The guest's disk image through the typed file calls.
 struct DiskFile {
     /// `None` only after a rewind whose reopen failed.
     file: Option<sys::Cap<sys::targets::File>>,
     ro: bool,
 }
 
-/// A typed refusal as the disk sees it: by its status word, as the store's
-/// error is defined.
 fn disk_error(code: u16) -> IoError {
     IoError::from_status(-(code as isize))
 }
@@ -256,7 +156,7 @@ impl SeqFile for DiskFile {
     }
 }
 
-/// Open the disk read-write, else read-only; `None` when there is no image.
+/// Read-write, else read-only. `None` when there is no image.
 fn open_disk() -> Option<SeqStore<DiskFile>> {
     let (root, disk) = (sys::fs::own_dir().ok()?, DISK);
     let bytes = sys::fs::stat_at(root, disk).ok()?.size;
@@ -295,12 +195,9 @@ impl Cpu for VcpuClient<Ep> {
     }
 }
 
-/// Stop what still runs of the guest and give the VM back (`Vm::destroy`: its
-/// RAM, trap page and NIC ring are released, the tables freed). `false` when
-/// a vCPU thread did not end in time or the VM refused.
+/// `false` when a vCPU thread did not end in time or the VM refused.
 fn teardown(vm: &mut VmClient<Ep>, vcpus: &mut [Option<VcpuClient<Ep>>], count: usize, port: u32) -> bool {
-    // The wait is the port's: the only sleep this program has. A trap posted
-    // meanwhile wakes it early, so it goes on to the end of its slice.
+    // The only sleep this program has. A trap wakes it early, and the wait runs out its slice anyway.
     let mut pause = || {
         let until = sys::vdso_now_ns() + STOP_SLICE_MS * 1_000_000;
         while sys::vdso_now_ns() < until {
@@ -310,8 +207,6 @@ fn teardown(vm: &mut VmClient<Ep>, vcpus: &mut [Option<VcpuClient<Ep>>], count: 
     life::halt(vcpus, count, STOP_SLICES, &mut pause) && sys::dev::succeeded(vm.destroy())
 }
 
-/// The memory objects this task made for the guest that exists, to give back
-/// with it (`sys::shm_release_typed`: the mapping and the capability).
 struct Held {
     caps: [u32; HELD_MAX],
     n: usize,
@@ -319,10 +214,7 @@ struct Held {
 
 static HELD: Single<Held> = Single::new(Held { caps: [0; HELD_MAX], n: 0 });
 
-/// Take back a region this server lent (the console ring) and give it up: the
-/// holder's copy is revoked, so its frames stop being charged to this Domain
-/// and a tool that never drops its copy cannot starve the next `create` of its
-/// trap page or NIC region.
+/// Revoke the holder's copy before release, or a tool that keeps it charges this Domain forever.
 fn revoke_lent(cap: u32) {
     let left = match sys::Cap::<sys::targets::Shm>::from_raw(cap) {
         Some(mut c) => {
@@ -334,9 +226,7 @@ fn revoke_lent(cap: u32) {
     let _ = sys::shm_release_typed(left);
 }
 
-/// Create a region of `bytes`, map it and say its capability and address:
-/// the capability is what the kernel is handed, the address what this task
-/// reads and writes. Not recorded: the caller gives it back.
+/// Capability for the kernel, address for this task. The caller records it.
 fn make_region(bytes: usize) -> Option<(u32, *mut u8)> {
     let cap = sys::shm_create_typed(bytes.div_ceil(sys::PAGE_SIZE) as u64, sys::SHM_RW);
     if cap <= 0 {
@@ -350,8 +240,6 @@ fn make_region(bytes: usize) -> Option<(u32, *mut u8)> {
     Some((cap as u32, va as usize as *mut u8))
 }
 
-/// [`make_region`], held for the guest that exists: [`release_held`] gives it
-/// back.
 fn region(held: &mut Held, bytes: usize) -> Option<(u32, *mut u8)> {
     if held.n == HELD_MAX {
         return None;
@@ -362,7 +250,6 @@ fn region(held: &mut Held, bytes: usize) -> Option<(u32, *mut u8)> {
     Some((cap, va))
 }
 
-/// Give back every region held for the guest.
 fn release_held(held: &mut Held) {
     for cap in &held.caps[..held.n] {
         let _ = sys::shm_release_typed(*cap);
@@ -370,16 +257,10 @@ fn release_held(held: &mut Held) {
     held.n = 0;
 }
 
-/// Make the guest's RAM, a memory object at a time, and attach it: mapped
-/// here for the models, mapped into the guest by the kernel. Stops at the
-/// first object that cannot be made or attached (the quota of this task's
-/// Domain, the capability table, the VM's refusal): the RAM is then partial
-/// and the models see none of it.
+/// Stops at the first object that cannot be made or attached. Partial RAM is invisible to the models.
 fn attach_ram(vm: &mut VmClient<Ep>, ram: &mut SegRam, held: &mut Held, base: u64, bytes: u64) {
     let chunk = (CHUNK_PAGES * sys::PAGE_SIZE) as u64;
-    // SAFETY: each pointer `make` answers is a mapping of `len` bytes this task
-    // owns and uses for nothing else; the region stays mapped until the guest
-    // is given back, and `ram` is reset before that (`Monitor::undo`).
+    // SAFETY: each pointer is `len` bytes this task owns and uses for nothing else, mapped until the guest is given back. `Monitor::undo` resets `ram` first.
     let r = unsafe {
         guest::attach_all(ram, base, bytes, chunk, |gpa, len| {
             let Some((cap, va)) = region(held, len as usize) else {
@@ -398,7 +279,6 @@ fn attach_ram(vm: &mut VmClient<Ep>, ram: &mut SegRam, held: &mut Held, base: u6
     }
 }
 
-/// A file of the volume read front to back, as the kernel loader's source.
 struct FileSource(sys::Cap<sys::targets::File>);
 
 impl loader::Source for FileSource {
@@ -407,8 +287,7 @@ impl loader::Source for FileSource {
     }
 }
 
-/// The kernel's command line, if the volume has one: its first line, up to
-/// [`CMDLINE_MAX`] bytes. How many bytes of `buf` it fills.
+/// First line, at most [`CMDLINE_MAX`] bytes. Returns how many bytes of `buf` it filled.
 fn read_cmdline(buf: &mut [u8; CMDLINE_MAX]) -> usize {
     let Ok(file) = sys::fs::open_own(CMDLINE, sys::OpenFlags::READ) else {
         return 0;
@@ -421,9 +300,7 @@ fn log(msg: &[u8]) {
     let _ = sys::console_write(sys::STDOUT, msg);
 }
 
-/// A ring the guest's console stopped writing: tell its holder (the ring is
-/// closed, for the holder to drain and end) and the operator what did not fit.
-/// The ring's region is still mapped here; the caller releases it after.
+/// Close the ring so the holder can drain it. The region stays mapped until the caller releases it.
 fn retire(r: Retired) {
     vmctl::ConsoleRing::close(r.ring.base);
     if r.lost == 0 {
@@ -441,15 +318,8 @@ fn retire(r: Retired) {
     log(b" bytes of guest output dropped\n");
 }
 
-// ---------------------------------------------------------------------------
-// The guest
-// ---------------------------------------------------------------------------
-
-/// The device models of a guest: the disk, the NIC, the console whose bytes
-/// go to the operator's console or a tool's ring.
 type Devices = Machine<SeqStore<DiskFile>, RingLink, Guarded<Sink<Out>>>;
 
-/// What the loop keeps of the guest that exists.
 struct Guest {
     machine: Devices,
     rings: Option<Rings>,
@@ -461,14 +331,11 @@ struct Guest {
     entry: Option<Entry>,
     /// The region of the console ring a tool holds, if one does.
     console: Option<u32>,
-    /// The memory the guest was built with: the models see this much of the
-    /// RAM the row attaches, as the loader does.
+    /// What the models see of the row's RAM. The loader uses the same bound.
     mem_bytes: u64,
 }
 
-/// The guest's RAM as the models see it, and the guest itself (`None`: the
-/// row is free). In the image, not on the task's small stack; `main` takes the
-/// one reference to each and lends it to the [`Monitor`].
+/// Models' view of guest RAM, and the guest (`None` while the row is free). Off the task stack. `main` lends the one reference.
 static RAM: Single<SegRam> = Single::new(SegRam::new());
 static GUEST: Single<Option<Guest>> = Single::new(None);
 
@@ -477,15 +344,12 @@ static MAILBOX: Mailbox = Mailbox::new();
 /// The event port, for the service thread to wake the loop.
 static PORT: AtomicU32 = AtomicU32::new(0);
 
-/// The event port `main` made, as the typed calls take it: a view that never
-/// closes it.
+/// View of the port `main` keeps. The view never closes it.
 fn port_of(w: u32) -> sys::CapRef<'static, sys::targets::Port> {
-    // SAFETY: `w` is the word of the port `main` keeps for the program's life,
-    // never 0.
+    // SAFETY: `w` is the word of the port `main` keeps for the program's life, never 0.
     unsafe { sys::CapRef::from_raw_unchecked(w) }
 }
 
-/// How the service thread sleeps and wakes the loop.
 struct Doorbell;
 
 impl Wake for Doorbell {
@@ -506,20 +370,17 @@ impl Wake for Doorbell {
     }
 }
 
-/// The stack of the service thread.
 #[repr(C, align(16))]
 struct CtlStack([u8; CTL_STACK_BYTES]);
 
 static CTL_STACK: Single<CtlStack> = Single::new(CtlStack([0; CTL_STACK_BYTES]));
 
-/// The service thread: accept a call on `endpoint.vmctl`, hand it to the
-/// loop, reply with what the loop answered.
+/// Accept on `endpoint.vmctl`, hand the call to the loop, reply with its answer.
 extern "C" fn service(_: u64, _: u64, _: u64) -> ! {
     loop {
         let mut req = MsgDesc::default();
         let Ok(Some(call)) = sys::ipc::accept_msg(&mut req) else {
-            // Nothing arrived (a spurious wake, or this row serves no
-            // `endpoint.vmctl`): wait a little rather than spin.
+            // A spurious wake, or no `endpoint.vmctl`: wait rather than spin.
             sys::sleep(10);
             continue;
         };
@@ -528,8 +389,7 @@ extern "C" fn service(_: u64, _: u64, _: u64) -> ! {
     }
 }
 
-/// The monitor's loop as the control plane's host: every act on the real
-/// machine, none of the decisions (`ctl`).
+/// Acts on the machine. The decisions stay in `ctl`.
 struct Monitor<'a> {
     vm: VmClient<Ep>,
     vcpus: [Option<VcpuClient<Ep>>; VCPUS],
@@ -543,11 +403,9 @@ struct Monitor<'a> {
     row_mem_mib: u64,
     /// The kernel `open` found, until `load` reads it.
     image: Option<FileSource>,
-    /// What the guest being built sees: CPUs and MiB.
     cpus: usize,
     mem_mib: u64,
-    /// The guest's RAM as the models see it, the guest, the regions held for
-    /// it and the room the kernel is read through: the loop's alone.
+    /// Guest RAM, the guest, its regions, and the kernel-read scratch: the loop's alone.
     ram: &'a mut SegRam,
     guest: &'a mut Option<Guest>,
     held: &'a mut Held,
@@ -606,8 +464,7 @@ impl Host for Monitor<'_> {
         }
         // The trap page, which `port` says has an entry.
         let rings = match region(self.held, trap::PAGE_BYTES) {
-            // SAFETY: the page is `PAGE_BYTES` long, page-aligned and ours until
-            // the guest is given back.
+            // SAFETY: the page is `PAGE_BYTES` long, page-aligned and ours until the guest is given back.
             Some((cap, page)) if sys::dev::succeeded(self.vm.traps(Cap::from_raw(cap), Cap::from_raw(self.port), EVENT_KEY)) => {
                 unsafe { Rings::new(page) }
             }
@@ -616,9 +473,7 @@ impl Host for Monitor<'_> {
                 return fail(self, 3);
             }
         };
-        // The guest NIC is the vmmd end of a ring pair in a region of its own;
-        // attaching it is the guest's way to the network, which its envelope may
-        // not allow.
+        // This end of a ring pair. The envelope may refuse the network.
         let wants_net = self.kinds.contains(&Some(Kind::Net));
         let link = wants_net
             .then(|| region(self.held, ringlink::REGION_BYTES))
@@ -630,8 +485,7 @@ impl Host for Monitor<'_> {
                 }
                 ok
             })
-            // SAFETY: the region is `REGION_BYTES` long, page-aligned and ours until
-            // the guest is given back.
+            // SAFETY: the region is `REGION_BYTES` long, page-aligned and ours until the guest is given back.
             .map(|(_, p)| unsafe { RingLink::new(p) });
         let net = link.map(|l| Net::new(l, MAC));
         let blk = open_disk().map(Blk::new);
@@ -724,9 +578,7 @@ impl Host for Monitor<'_> {
 
     fn halt(&mut self) -> bool {
         self.close_image();
-        // The ring goes first, and the guest's output back to the operator's
-        // console: the guest may outlive a failed give-back, and must not
-        // write a region that is no longer mapped.
+        // Detach the ring before unmapping: a failed give-back can leave the guest running.
         if let Some(g) = self.guest() {
             if let Some(r) = g.machine.console.as_mut().and_then(|t| t.dev.term.inner.detach()) {
                 retire(r);
@@ -757,8 +609,7 @@ impl Host for Monitor<'_> {
         if let Some(old) = g.machine.console.as_mut().and_then(|t| t.dev.term.inner.attach(ring)) {
             retire(old);
         }
-        // The ring the last tool held is closed and not written any more:
-        // give it back.
+        // The previous tool's ring is closed and given back.
         if let Some(old) = g.console.replace(cap) {
             revoke_lent(old);
         }
@@ -785,9 +636,7 @@ fn main() -> ! {
         log(b"[vmmd] no guest is declared: nothing to serve\n");
         sys::exit(0);
     }
-    // The kernel installed no monitor on this boot (`boot::hv` leaves this
-    // row out of the plan then): a restart would find the same, so it is a
-    // clean end.
+    // No monitor this boot: a restart finds the same, so this is a clean end.
     if state == Err(sys::dev::outcome::NOT_READY) {
         log(b"[vmmd] the kernel hosts no guest on this boot: nothing to serve\n");
         sys::exit(0);
@@ -800,17 +649,14 @@ fn main() -> ! {
     let (cpus, devices) = (cfg[0] as usize, ((cfg[2] >> 8) & 0xFF) as usize);
     let kinds = model::kinds_of(cfg[3], devices);
 
-    // The vCPUs this program starts, stops, wakes and interrupts: one endpoint
-    // each, which the row grants (`vcpu.0.k`, k below the guest's CPUs).
+    // One endpoint each, `vcpu.0.k`, k below the guest's CPUs.
     let mut vcpus: [Option<VcpuClient<Ep>>; VCPUS] = [const { None }; VCPUS];
     for (k, slot) in vcpus.iter_mut().enumerate().take(cpus) {
         *slot = sys::dev::lookup(sys::dev::key::VCPU, sys::dev::vm::vcpu_badge(0, k as u32))
             .map(|h| VcpuClient::new(Ep(h)));
     }
 
-    // The port that says a trap page has an entry, and that a call is waiting.
-    // Without it there is nothing to sleep on and nothing the kernel can wake:
-    // no point in serving a guest.
+    // The only thing to sleep on. Without it the kernel cannot wake this monitor.
     let Ok(port) = sys::port::create() else {
         log(b"[vmmd] no event port: the kernel cannot tell this monitor of a guest access\n");
         sys::exit(1);
@@ -819,9 +665,7 @@ fn main() -> ! {
     let port = port.into_raw();
     PORT.store(port, Ordering::Release);
 
-    // A VM that is already created was left so by a monitor that ended: its
-    // vCPUs end on their own once its port is gone, and what it holds is
-    // given back before this one makes its own.
+    // Left created by a monitor that ended. Its vCPUs end once its port is gone. Give it back before making another.
     if state == Ok(1) {
         log(b"[vmmd] vm.0 was left created by an earlier monitor: giving it back\n");
         if !teardown(&mut vm, &mut vcpus, cpus, port) {
@@ -830,10 +674,8 @@ fn main() -> ! {
         }
     }
 
-    // The loop's state, which no other thread touches: the one reference to
-    // each, lent to the monitor.
-    // SAFETY: this is the loop's thread, and these are the only references
-    // ever made to the four statics.
+    // The loop's alone: one reference each, lent to the monitor.
+    // SAFETY: this is the loop's thread, and these are the only references ever made to the four statics.
     let (ram, guest, held, scratch) = unsafe { (RAM.get(), GUEST.get(), HELD.get(), SCRATCH.get()) };
     let mut mon = Monitor {
         vm,
@@ -854,7 +696,6 @@ fn main() -> ! {
     };
     let mut ctl = Control::new(Row { cpus: cpus as u32, mem_mib: cfg[1].min(u32::MAX as u64) as u32 });
 
-    // The control plane: the service thread takes the calls of `endpoint.vmctl`.
     // SAFETY: the stack is the service thread's alone, its top is 16-aligned.
     let top = unsafe { CTL_STACK.get() as *mut CtlStack as usize + core::mem::size_of::<CtlStack>() };
     if sys::thread::create(service, top, 0, core::ptr::null_mut()).is_err() {
@@ -903,8 +744,7 @@ fn main() -> ! {
                     }
                 }
             }
-            // A request parked for want of budget goes on soon; otherwise sleep
-            // on the port until a trap is posted or the next look at the devices.
+            // A parked request resumes soon. Otherwise sleep until a trap or the next device look.
             ms = if g.machine.busy() {
                 BUSY_MS
             } else if ram.range().1 == 0 {
@@ -912,8 +752,7 @@ fn main() -> ! {
             } else {
                 POLL_MS
             };
-            // One vCPU leaving ends the guest (see `life`): stop the others and
-            // give the VM back. The row is free again.
+            // One vCPU leaving ends the guest: stop the others and give the VM back.
             if g.started != 0 && sys::vdso_now_ns() >= next_watch {
                 next_watch = sys::vdso_now_ns() + WATCH_MS * 1_000_000;
                 if let Watch::Over { fault } = life::watch(&mut vcpus[..], g.cpus, g.started) {
@@ -936,6 +775,5 @@ fn main() -> ! {
     }
 }
 
-/// The rights the console ring is lent with: read and write (the holder moves
-/// the ring's tail) and map.
+/// Read and write (the holder moves the tail) and map.
 const CONSOLE_RIGHTS: u16 = (azos_abi::cap::CapPerms::RW.bits() | azos_abi::cap::CapPerms::MAP.bits()) as u16;

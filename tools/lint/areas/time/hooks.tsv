@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Runtime hooks defined in files of this area (tools/lint/hooks_lint.py).
+crates/core/time/src/lib.rs	IDLE_POLL_HOOK	-	trait-pending	TimeSource
+crates/core/time/src/lib.rs	TICK_STOP_HOOK	-	trait-pending	TimeSource
+crates/core/time/src/lib.rs	set_idle_poll_hook	kernel/src/main.rs	trait-pending	TimeSource
+crates/core/time/src/lib.rs	set_tick_stop_hook	crates/core/sched/src/scheduler/mod.rs	trait-pending	TimeSource

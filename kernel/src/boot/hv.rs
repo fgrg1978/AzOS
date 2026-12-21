@@ -1,20 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The hypervisor's boot step (Kconfig `VIRT`, hypervisor plan step H1).
-//!
-//! The CPU's extension was probed earlier, by the ISA's own boot hooks (the
-//! `[HV]` line says what each found); here the *role* meets the topology:
-//! the signed file's `[guest.NAME]` rows are admitted (`azos_hv::admit`)
-//! against this machine's harts, free memory and backends, and the accepted
-//! ones become the monitor's VMs (`azos_syscall::vm::install`). Nothing is
-//! created: a VM owns no memory until its owner calls `create` on its
-//! endpoint, and no guest runs before the guest-boot step.
-//!
-//! A rejection is a boot line, not a halt, unless Kconfig `HV_REQUIRE` says
-//! the image is useless without its hypervisor (a static partition): then a
-//! CPU that cannot host guests stops the boot, like any `require` extension.
-//! No decision record is written for an admission: no rule is reserved for
-//! one.
+//! Admit `[guest.NAME]` rows and install the monitor (Kconfig `VIRT`).
+//! `HV_REQUIRE` stops the boot when this CPU cannot host guests.
 
 use core::fmt::Write;
 
@@ -25,7 +12,6 @@ use azos_hv::admit::{admit, HostFacts, VirtRole};
 
 static HV: HvImpl = HvImpl;
 
-/// The role Kconfig `VIRT` chose.
 const fn role() -> VirtRole {
     if azos_limits::VIRT_STATIC {
         VirtRole::Static
@@ -47,22 +33,16 @@ fn rt_mask(topo: &azos_topology::Topology<'static>, num_cpus: usize) -> u64 {
         Ok(r) => r.placement[..(r.placed as usize).min(r.placement.len())]
             .iter()
             .fold(0u64, |m, &(_, cpu)| m | 1u64.checked_shl(cpu as u32).unwrap_or(0)),
-        // The topology was admitted already; an error here is a CPU count that
-        // changed under it. Treat every hart as reserved: no guest runs.
+        // Already admitted. An error means the CPU count changed. Reserve every hart so no guest runs.
         Err(_) => online_mask(num_cpus),
     }
 }
 
-/// MiB the guests may have: what is free, less the kernel's reserve and what
-/// the topology's ring-3 rows will need (counting every row as one that
-/// forks, the larger estimate: the guests must not take what a task was
-/// admitted to), plus the guests' own RAM, which the row of `VMMD.ELF`
-/// budgets (`rows`; `VMMD.ELF` does not fork) and the need counted.
+/// Free MiB for guests. Ring-3 need counts every row as forking. Guest RAM is added back: `VMMD.ELF` budgets it and does not fork.
 fn free_mib(topo: &azos_topology::Topology<'static>, rows: &[azos_topology::GuestSpec<'_>]) -> u64 {
     let page = azos_arch_api::PAGE_SIZE as u64;
     let free = azos_topology::units_for(azos_mm::pmm::free_pages() as u64, page);
-    let reserve = (azos_limits::MEM_KERNEL_RESERVE_KB as u64).div_ceil(4)
-        + azos_topology::units_for(azos_limits::MAX_TASKS as u64, page);
+    let reserve = azos_topology::boot_admission::kernel_reserve_pages();
     let is_vmmd = |t: &azos_topology::TaskSpec<'_>| t.name.as_bytes() == azos_topology::builder::TASK_VMMD_IMAGE;
     let need = match topo.memory_admission(free, reserve, azos_topology::RING3_DEFAULT_PAGES, &|t| !is_vmmd(t)) {
         Ok(m) => m.need,
@@ -73,24 +53,13 @@ fn free_mib(topo: &azos_topology::Topology<'static>, rows: &[azos_topology::Gues
     free.saturating_sub(need).saturating_add(guests) / 256
 }
 
-/// MiB of guest RAM the memory-object table can describe. Guest RAM is MemObj
-/// frames `VMMD.ELF` creates and charges to its own Domain (the kernel pins
-/// them and holds a reference until `destroy`, `azos_hv::stage2` maps them):
-/// `MAX_MEMOBJ_PAGES` pages an object, and the guests may take half of the
-/// table's `MAX_MEMOBJS` slots (the rest is the tracer's, the introspection
-/// tree's and the tasks'). The hypervisor defconfigs raise `MAX_MEMOBJS` so
-/// that a row can ask for a useful guest.
+/// Guest RAM is MemObj frames charged to `VMMD.ELF`'s Domain. Guests may use half of `MAX_MEMOBJS`, `MAX_MEMOBJ_PAGES` pages each.
 fn max_guest_mib() -> u64 {
     let objects = (azos_limits::MAX_MEMOBJS as u64) / 2;
     (objects * azos_ipc::MAX_MEMOBJ_PAGES as u64 * azos_arch_api::PAGE_SIZE as u64) >> 20
 }
 
-/// Admit the topology's guest rows and install the monitor. When none is
-/// installed (no hypervisor, no guest, none admitted) `vm.0` answers
-/// `NOT_READY` and `VMMD.ELF` has nothing to serve: its row is left out of the
-/// manager's plan, or it would exit with an error and be restarted until its
-/// budget gave up, and every row that imports its `vmctl` would be stopped
-/// behind it.
+/// Admit guest rows and install the monitor. With none, leave `VMMD.ELF` unstarted: it would exit, restart until its budget gave up, and stall every `vmctl` importer.
 pub(crate) fn install_hv(num_cpus: usize) {
     if install_monitor(num_cpus) {
         return;
@@ -102,7 +71,6 @@ pub(crate) fn install_hv(num_cpus: usize) {
     }
 }
 
-/// Did the monitor get installed?
 fn install_monitor(num_cpus: usize) -> bool {
     let role = role();
     let status = HV.status();
@@ -117,8 +85,7 @@ fn install_monitor(num_cpus: usize) -> bool {
         kprintln!("[HV] role {}: {}; no [guest.*] row declared", role.name(), describe(status));
         return false;
     }
-    // The guests' RAM is made by `VMMD.ELF` and charged to its Domain: its row
-    // has to budget it, or the guest would end with a RAM that is partial.
+    // `VMMD.ELF` is charged the guests' RAM, so a short budget leaves a guest with partial RAM.
     let need = azos_topology::builder::vmmd_pages(rows);
     let have = topo
         .row_mem(azos_topology::builder::TASK_VMMD_IMAGE, None, azos_topology::RING3_DEFAULT_PAGES)

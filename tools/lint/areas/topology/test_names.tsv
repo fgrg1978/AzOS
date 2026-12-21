@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Tests over the name limit (tools/lint/test_names.py: 5 words, 40 characters)
+# per file. A file may not have more; tools/dev/rename_tests.py shortens them
+# and `test_names.py --write` records the drop in the same commit.
+# file	over
+tests/host/compmgr-tests/src/lib.rs	36
+tests/host/topology-tests/src/abi_tests.rs	4
+tests/host/topology-tests/src/auditor_tests.rs	1
+tests/host/topology-tests/src/block_endpoint_tests.rs	1
+tests/host/topology-tests/src/boot_admission_tests.rs	9
+tests/host/topology-tests/src/builder_tests.rs	9
+tests/host/topology-tests/src/cap_seed_bridge_tests.rs	8
+tests/host/topology-tests/src/caps_tests.rs	8
+tests/host/topology-tests/src/compmgr_view.rs	3
+tests/host/topology-tests/src/config_sig_tests.rs	8
+tests/host/topology-tests/src/deadline_admission_tests.rs	19
+tests/host/topology-tests/src/decisd_seal_mark_tests.rs	2
+tests/host/topology-tests/src/device_rows_tests.rs	6
+tests/host/topology-tests/src/exports_tests.rs	4
+tests/host/topology-tests/src/file_tree_cap_tests.rs	1
+tests/host/topology-tests/src/format_version.rs	7
+tests/host/topology-tests/src/imports_tests.rs	2
+tests/host/topology-tests/src/input_trusted_tests.rs	2
+tests/host/topology-tests/src/ioport_cap_tests.rs	3
+tests/host/topology-tests/src/launch_cap_tests.rs	20
+tests/host/topology-tests/src/launch_grants.rs	6
+tests/host/topology-tests/src/linkkey_mask_seed_tests.rs	2
+tests/host/topology-tests/src/logd_row_tests.rs	2
+tests/host/topology-tests/src/login_call_tests.rs	1
+tests/host/topology-tests/src/manager_authority.rs	6
+tests/host/topology-tests/src/mcp_row_tests.rs	15
+tests/host/topology-tests/src/memory_admission_tests.rs	15
+tests/host/topology-tests/src/mmio_cap_tests.rs	12
+tests/host/topology-tests/src/msi_slot_tests.rs	5
+tests/host/topology-tests/src/names_tests.rs	2
+tests/host/topology-tests/src/neverallow_tests.rs	11
+tests/host/topology-tests/src/placement_tests.rs	10
+tests/host/topology-tests/src/pm_endpoint_tests.rs	3
+tests/host/topology-tests/src/principal_session.rs	5
+tests/host/topology-tests/src/proxy_endpoint_tests.rs	2
+tests/host/topology-tests/src/receives_tests.rs	2
+tests/host/topology-tests/src/restart_tests.rs	4
+tests/host/topology-tests/src/ring3_priority_floor.rs	2
+tests/host/topology-tests/src/ring3_priority_order.rs	6
+tests/host/topology-tests/src/row_sched_tests.rs	4
+tests/host/topology-tests/src/rpc_row_tests.rs	1
+tests/host/topology-tests/src/safety_read_window_tests.rs	1
+tests/host/topology-tests/src/sched_tests.rs	1
+tests/host/topology-tests/src/sensor_endpoint_tests.rs	2
+tests/host/topology-tests/src/signed_topology_tests.rs	13
+tests/host/topology-tests/src/signer_tests.rs	4
+tests/host/topology-tests/src/sqpoll_tests.rs	2
+tests/host/topology-tests/src/start_flag_tests.rs	4
+tests/host/topology-tests/src/state_tests.rs	2
+tests/host/topology-tests/src/subtree_policy.rs	2
+tests/host/topology-tests/src/topo_rows.rs	56
+tests/host/topology-tests/src/topo_rows_c.rs	20
+tests/host/topology-tests/src/usb_volume_grant.rs	2
+tests/host/topology-tests/src/verify_tests.rs	1
+tests/host/topology-tests/src/zenoh_row_tests.rs	2

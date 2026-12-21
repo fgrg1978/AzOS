@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `socket(2)`'s words and `sockaddr_in`/`sockaddr_in6`, translated to the
+//! `socket(2)` words and `sockaddr_in` / `sockaddr_in6`, translated to the
 //! native socket kind and address (`azos_abi::net`).
 //!
-//! The address families, socket types and protocol numbers live here and in
-//! relibc only: the native ABI has none of them.
+//! Address families, socket types, and protocol numbers live here and in
+//! relibc only. The native ABI has none of them.
 //!
-//! No call reaches these yet: the Linux personality's `socket(2)` family
-//! (`socket`, `bind`, `connect`, `accept4`, `sendto`, `recvfrom`) is not in
-//! its table ([`crate::TABLE`]). They are the translation those entries
-//! make once the personality contract (F23) adds them.
+//! Nothing calls these yet. `socket`, `bind`, `connect`, `accept4`,
+//! `sendto`, and `recvfrom` are not in [`crate::TABLE`].
 
 use crate::errno;
 use azos_abi::net::{SockAddr, SocketKind, FAMILY_V4, FAMILY_V6};
@@ -42,12 +40,11 @@ pub const SOCKADDR_IN_LEN: usize = 16;
 /// Bytes of a `sockaddr_in6`.
 pub const SOCKADDR_IN6_LEN: usize = 28;
 
-/// The native kind `socket(domain, ty, proto)` asks for, or the errno Linux
-/// answers: `EAFNOSUPPORT` for a family the stack does not carry, `EINVAL` for
-/// a type it has no kind for or an unknown type flag, `EPROTONOSUPPORT` for a
-/// protocol that is not the type's. The descriptor flags
-/// (`SOCK_NONBLOCK`, `SOCK_CLOEXEC`) are the personality's and are not part
-/// of the kind.
+/// Native kind for `socket(domain, ty, proto)`, or the errno Linux answers.
+/// Unknown family: `EAFNOSUPPORT`. A type with no kind, or an unknown type
+/// flag: `EINVAL`. A protocol that is not the type's: `EPROTONOSUPPORT`.
+/// `SOCK_NONBLOCK` and `SOCK_CLOEXEC` stay with the personality. They are
+/// not part of the kind.
 pub fn socket_kind(domain: u64, ty: u64, proto: u64) -> Result<SocketKind, i64> {
     let base = ty & !(SOCK_NONBLOCK | SOCK_CLOEXEC);
     if base > 0xF {
@@ -69,10 +66,10 @@ pub fn socket_kind(domain: u64, ty: u64, proto: u64) -> Result<SocketKind, i64> 
     }
 }
 
-/// A `sockaddr_in` or `sockaddr_in6` as the native address: `EINVAL` when
-/// `raw` is short of its family's form or names flow information (the native
-/// address has none), `EAFNOSUPPORT` for another family. `sin6_scope_id`
-/// becomes the address's scope id.
+/// A `sockaddr_in` or `sockaddr_in6` as the native address. `EINVAL` when
+/// `raw` is short of its family's form, or when it names flow information
+/// (the native address has none). `EAFNOSUPPORT` for another family.
+/// `sin6_scope_id` becomes the address's scope id.
 pub fn sockaddr_from_linux(raw: &[u8]) -> Result<SockAddr, i64> {
     if raw.len() < 2 {
         return Err(errno::EINVAL);
@@ -95,8 +92,7 @@ pub fn sockaddr_from_linux(raw: &[u8]) -> Result<SockAddr, i64> {
     }
 }
 
-/// The native address as the `sockaddr_in` or `sockaddr_in6` a Linux
-/// program reads: the bytes written into `out` and their count.
+/// Native address as the `sockaddr_in` or `sockaddr_in6` a Linux program reads.
 pub fn sockaddr_to_linux(a: &SockAddr, out: &mut [u8; SOCKADDR_IN6_LEN]) -> usize {
     *out = [0; SOCKADDR_IN6_LEN];
     out[2..4].copy_from_slice(&a.port);

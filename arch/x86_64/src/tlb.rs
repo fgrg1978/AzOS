@@ -208,7 +208,7 @@ static REQUEST: Request = Request {
 
 static PENDING: AtomicUsize = AtomicUsize::new(0);
 /// Held by the CPU whose request is posted.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, reason = "only the x86_64 build sends shootdown IPIs"))]
 static REQUEST_LOCK: AtomicBool = AtomicBool::new(false);
 azos_common::ro_hook! {
     /// Unset means no sender yet.
@@ -234,7 +234,7 @@ pub fn register_ipi_sender(
     PREEMPT_OFF.set(preempt_off);
 }
 
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, reason = "only the x86_64 build sends shootdown IPIs"))]
 fn ipi_sender() -> Option<fn(usize)> {
     IPI_SENDER.get()
 }

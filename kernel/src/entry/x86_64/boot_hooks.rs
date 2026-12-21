@@ -2,9 +2,13 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The x86_64 steps of early boot: firmware, ACPI, the APIC and the timer.
 
-use azos_records::kprintln;
+use azos_records::{kprintln, kwarn};
 
 use azos_arch::firmware::platform::{platform, Source};
+
+/// The ISA name the scheduler smoke lines print.
+#[cfg(any(feature = "lat-smoke", feature = "sched-rt-smoke", feature = "sched-rt-util"))]
+pub(crate) const ISA: &str = "x86_64";
 
 fn source_name(s: Source) -> &'static str {
     match s {
@@ -171,6 +175,7 @@ pub fn firmware_table(_hart_id: usize, fw_table: usize, _dt: Option<azos_dtb::Dt
     if p.acpi.dmar.is_some_and(|d| d.malformed + d.skipped != 0) || p.acpi.ivrs.is_some_and(|i| i.malformed + i.skipped != 0) {
         azos_records::kwarn!("[ACPI] IOMMU table: malformed or surplus entries were skipped");
     }
+    intr_remap_policy(p.acpi.intr_remap_offer());
     if p.virtio_bad != 0 {
         azos_records::kwarn!("[VIRTIO] {} malformed virtio_mmio.device= entries ignored", p.virtio_bad);
     }
@@ -238,6 +243,7 @@ pub fn cpu_features(_fw: &()) {
     // Split-lock detection needs an MSR read behind its CPUID bit; `n` reads nothing.
     let split_lock = p::SPLIT_LOCK.allowed() && azos_arch::ext::splitlock::probe();
     let e = |name, symbol, policy, present| Ext { name, symbol, policy, present };
+    let guards = azos_arch::cpu::guards::user_guards(&f, p::SMEP, p::SMAP, p::UMIP);
     // Kconfig X86_PMU: the counters from CPUID alone (no MSR is named before it
     // says they exist); programmed below, after the `[ISA]` line's refusal.
     let pmu = azos_arch::pmu::select();
@@ -282,9 +288,7 @@ pub fn cpu_features(_fw: &()) {
         e("pcid", "X86_PCID", p::PCID, f.pcid),
         e("invpcid", "X86_INVPCID", p::INVPCID, f.invpcid),
         e("invlpgb", "X86_INVLPGB", p::INVLPGB, f.invlpgb),
-        e("smep", "X86_SMEP", p::SMEP, f.smep),
-        e("smap", "X86_SMAP", p::SMAP, f.smap),
-        e("umip", "X86_UMIP", p::UMIP, f.umip),
+        guards[0], guards[1], guards[2],
         e("pku", "X86_PKU", p::PKU, f.pku),
         e("pks", "X86_PKS", p::PKS, f.pks),
         e("la57", "X86_LA57", p::LA57, f.la57),
@@ -913,7 +917,7 @@ pub fn post_heap(_heap_start: usize, _kernel_end_aligned: usize) {
         .store(st.smap as u8, core::sync::atomic::Ordering::Release);
     kprintln!("[MM] x86_64 SMEP={} SMAP={} UMIP={}", st.smep, st.smap, st.umip);
     // Kconfig X86_CET_IBT: from here an indirect branch in ring 0 must land on
-    // an ENDBR64 (the whole kernel is built with them, config/subsys/Kconfig.topology).
+    // an ENDBR64 (the whole kernel is built with them, crates/core/topology/Kconfig.topology).
     let ibt = enable_ibt();
     IBT_ON.store(ibt, core::sync::atomic::Ordering::Relaxed);
     kprintln!("[CFI] x86_64 IBT={} (X86_CET_IBT {})", ibt,
@@ -1073,7 +1077,7 @@ pub fn msi_hooks() -> azos_arch_api::MsiHooks {
         alloc: || azos_arch::irq::apic::msi_alloc_one().map(u32::from),
         free: |v| azos_arch::irq::apic::msi_free(v as u8),
         enable: |_, _| true,
-        message: |v, cpu| azos_arch::irq::apic::msi(cpu as usize, v as u8),
+        message: |v, cpu, rid| azos_arch::irq::apic::msi_for(rid, cpu as usize, v as u8),
     }
 }
 
@@ -1219,14 +1223,53 @@ pub fn pci_ecam_bus0() -> Option<(usize, &'static str)> {
     }
 }
 
-/// Interrupt remapping as the platform stands: the DMAR flag says the
-/// hardware has it, and nothing in the tree enables it, so it is never `On`
-/// (AMD-Vi's support bit lives in the IVHD's extended features, which is not
-/// parsed: `Absent`, which confines no more than `PresentOff` does).
+fn intr_remap_kconfig() -> azos_arch_api::isa::ExtPolicy {
+    azos_arch_api::isa::ExtPolicy::from_kconfig(azos_limits::X86_INTR_REMAP_NEVER, azos_limits::X86_INTR_REMAP_REQUIRE)
+}
+
+/// What Kconfig `X86_INTR_REMAP` makes of an offer that nothing enabled: `require` refuses to boot.
+fn intr_remap_report(table: &str, policy: azos_arch_api::isa::ExtPolicy) {
+    use azos_arch_api::isa::ExtPolicy;
+    match policy {
+        ExtPolicy::Require => {
+            use core::fmt::Write;
+            crate::boot::isa::refuse(|w| write!(w, "[IR] FATAL: interrupt remapping offered by the {} is `require` \
+                                                    (Kconfig X86_INTR_REMAP_REQUIRE) and is not enabled: refusing to boot", table))
+        }
+        ExtPolicy::Probe => kwarn!("[IR] interrupt remapping offered by the {} is not enabled: a PCI function \
+                                                  picks the vector and delivery mode of its MSIs", table),
+        ExtPolicy::Never => kprintln!("[IR] interrupt remapping offered by the {}: off (Kconfig X86_INTR_REMAP_NEVER)", table),
+    }
+}
+
+/// Kconfig `X86_INTR_REMAP` against what the firmware offers, at platform init. A DMAR offer is left to
+/// [`intr_remap_verdict`] when the VT-d driver is built (it may enable remapping); any other offer is judged here.
+fn intr_remap_policy(offer: Option<&'static str>) {
+    use azos_arch_api::isa::ExtPolicy;
+    let Some(table) = offer else { return };
+    let policy = intr_remap_kconfig();
+    if cfg!(feature = "iommu-vtd") && table == "DMAR" && policy != ExtPolicy::Never {
+        return;
+    }
+    intr_remap_report(table, policy);
+}
+
+/// After the VT-d unit had its chance: a DMAR offer that stayed off gets the verdict [`intr_remap_policy`] deferred.
+#[cfg(feature = "iommu-vtd")]
+pub fn intr_remap_verdict() {
+    use azos_arch_api::isa::ExtPolicy;
+    let policy = intr_remap_kconfig();
+    if platform().acpi.intr_remap_offer() == Some("DMAR") && policy != ExtPolicy::Never && !crate::boot::intr_sealed() {
+        intr_remap_report("DMAR", policy);
+    }
+}
+
+/// Interrupt remapping as the platform stands: `PresentOff` or `Absent` here. `boot::dma` reports `On` once the VT-d unit
+/// refuses the compatibility format.
 pub fn interrupt_remapping() -> azos_dma::InterruptRemapping {
-    match &platform().acpi.dmar {
-        Some(d) if d.intr_remap() => azos_dma::InterruptRemapping::PresentOff,
-        _ => azos_dma::InterruptRemapping::Absent,
+    match platform().acpi.intr_remap_offer() {
+        Some(_) => azos_dma::InterruptRemapping::PresentOff,
+        None => azos_dma::InterruptRemapping::Absent,
     }
 }
 

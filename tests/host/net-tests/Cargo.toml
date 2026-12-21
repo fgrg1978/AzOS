@@ -10,8 +10,9 @@ description = "Host-side tests for crates/net/stack: TCP, UDP, IP, ARP, IGMP, DH
 
 # Gate canary (crates/net/stack): the egress gate is never asked.
 [features]
-# Kconfig ESTOP_INGRESS_UDP (udp.rs): never on here, so the e-stop ingress's
-# port is an ordinary one in this suite.
+# Kconfig ESTOP_INGRESS_UDP (udp.rs, estop_tap.rs). Needs a KCONFIG_CONFIG with
+# CONFIG_ESTOP_INGRESS_UDP=y (azos_limits::ESTOP_INGRESS_UDP_PORT), so only the
+# `net: e-stop UDP ingress` row turns it on; the default run keeps the port ordinary.
 estop-ingress-udp = []
 # Gate canary (net-tests `socket_move`): a socket move re-stamps a socket its
 # sender does not own.
@@ -95,6 +96,24 @@ tcp-isn-draw-under-lock-canary = []
 egress-exempt-canary = []
 # Canary (crates/net/stack): inbound resource drops are silent.
 tcp-inbound-drop-silent-canary = []
+# Gate canary (host suite `net-tests`): a UDP checksum that does not verify is taken, so a corrupt e-stop datagram is delivered. Never in a real build.
+estop-udp-sum-canary = []
+# Gate canary (host suite `net-tests`): the UDP length field is not checked against the bytes received. Never in a real build.
+estop-udp-length-canary = []
+# Gate canary (host suite `net-tests`): an IP fragment is parsed as a datagram. Never in a real build.
+estop-udp-fragment-canary = []
+# Gate canary (host suite `net-tests`): the ingress packet filter is not asked. Never in a real build.
+estop-udp-unfiltered-canary = []
+# Gate canary (host suite `net-tests`): a socket may bind the e-stop ingress port. Never in a real build.
+estop-udp-bind-canary = []
+# Gate canary (host suite `net-tests`): a frame whose source cannot be a peer is accepted. Never in a real build.
+martian-source-canary = []
+# Gate canary (host suite `net-tests`): our own addresses and the link broadcast pass as a source. Never in a real build.
+martian-link-terms-canary = []
+# Gate canary (host suite `net-tests`): a SYN to a broadcast or multicast address is answered. Never in a real build.
+tcp-non-unicast-dst-canary = []
+# Gate canary (host suite `net-tests`): an IPv6 frame from ::1 is accepted. Never in a real build.
+ipv6-loopback-src-canary = []
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }
@@ -136,4 +155,4 @@ overflow-checks = true
 azos_fuzz_replay = { path = "../fuzz-replay" }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("qemu"))', 'cfg(feature, values("arp-timing"))', 'cfg(feature, values("loopback-preempt-probe"))', 'cfg(feature, values("loopback-guard-canary"))', 'cfg(feature, values("tcp-handle-gen-canary"))', 'cfg(feature, values("tcp-ephemeral-port-canary"))', 'cfg(feature, values("envelope-egress-canary"))', 'cfg(feature, values("fw-ipv6-canary"))', 'cfg(feature, values("slaac-no-dad-canary"))', 'cfg(feature, values("slaac-two-hours-canary"))', 'cfg(feature, values("listen-dup-canary"))', 'cfg(feature, values("tcp-no-ack-canary", "udp-recv-zero-canary"))', 'cfg(feature, values("tcp-closewait-data-canary"))', 'cfg(feature, values("ipv6-unspecified-src-canary"))', 'cfg(feature, values("udp-dup-bind-canary"))', 'cfg(feature, values("nat-closing-syn-canary"))', 'cfg(feature, values("nat-zero-checksum-canary"))', 'cfg(feature, values("tcp-isn-static-canary"))', 'cfg(feature, values("tcp-cookie-unseeded-canary"))', 'cfg(feature, values("tcp-accept-backlog-canary"))', 'cfg(feature, values("tcp-outbound-reserve-canary"))', 'cfg(feature, values("udp-any-source-canary"))', 'cfg(feature, values("egress-level-cache-canary"))', 'cfg(feature, values("accept-ungated-canary"))', 'cfg(feature, values("tcp-cookie-unbudgeted-canary"))', 'cfg(feature, values("forward-ip-options-canary"))', 'cfg(feature, values("tcp-timewait-any-fin-canary"))', 'cfg(feature, values("tcp-timewait-raw-seq-canary"))', 'cfg(feature, values("tcp-isn-draw-under-lock-canary"))', 'cfg(feature, values("egress-exempt-canary"))', 'cfg(feature, values("tcp-inbound-drop-silent-canary"))', 'cfg(fuzzing)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("qemu"))', 'cfg(feature, values("estop-ingress-eth"))', 'cfg(feature, values("arp-timing"))', 'cfg(feature, values("loopback-preempt-probe"))', 'cfg(feature, values("loopback-guard-canary"))', 'cfg(feature, values("tcp-handle-gen-canary"))', 'cfg(feature, values("tcp-ephemeral-port-canary"))', 'cfg(feature, values("envelope-egress-canary"))', 'cfg(feature, values("fw-ipv6-canary"))', 'cfg(feature, values("slaac-no-dad-canary"))', 'cfg(feature, values("slaac-two-hours-canary"))', 'cfg(feature, values("listen-dup-canary"))', 'cfg(feature, values("tcp-no-ack-canary", "udp-recv-zero-canary"))', 'cfg(feature, values("tcp-closewait-data-canary"))', 'cfg(feature, values("ipv6-unspecified-src-canary"))', 'cfg(feature, values("udp-dup-bind-canary"))', 'cfg(feature, values("nat-closing-syn-canary"))', 'cfg(feature, values("nat-zero-checksum-canary"))', 'cfg(feature, values("tcp-isn-static-canary"))', 'cfg(feature, values("tcp-cookie-unseeded-canary"))', 'cfg(feature, values("tcp-accept-backlog-canary"))', 'cfg(feature, values("tcp-outbound-reserve-canary"))', 'cfg(feature, values("udp-any-source-canary"))', 'cfg(feature, values("egress-level-cache-canary"))', 'cfg(feature, values("accept-ungated-canary"))', 'cfg(feature, values("tcp-cookie-unbudgeted-canary"))', 'cfg(feature, values("forward-ip-options-canary"))', 'cfg(feature, values("tcp-timewait-any-fin-canary"))', 'cfg(feature, values("tcp-timewait-raw-seq-canary"))', 'cfg(feature, values("tcp-isn-draw-under-lock-canary"))', 'cfg(feature, values("egress-exempt-canary"))', 'cfg(feature, values("tcp-inbound-drop-silent-canary"))', 'cfg(fuzzing)'] }

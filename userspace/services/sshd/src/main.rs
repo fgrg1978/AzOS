@@ -4,23 +4,27 @@
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 extern crate alloc;
 
 mod auth;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The SSH session uses the shared line discipline without the local terminal controls")]
 #[path = "../../termd/src/disc.rs"]
 mod disc;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The SSH session uses the shared editor without the local terminal inspection helpers")]
 #[path = "../../termd/src/edit.rs"]
 mod edit;
 mod kex;
 mod packet;
 mod policy;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The SSH session shares path resolution without the full shell applet interface")]
 #[path = "../../sh/src/path.rs"]
 mod path;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The SSH session shares spawn request encoding without all shell descriptor options")]
 #[path = "../../sh/src/req.rs"]
 mod req;
 mod server;
@@ -42,11 +46,11 @@ use session::{Read, Runner, Session};
 #[global_allocator]
 static ALLOC: UserAlloc = UserAlloc::new();
 
-/// Port the kernel reports this Domain's memory pressure on. 0: none.
+/// Kernel port for this Domain's memory pressure. 0 means there is none.
 static PRESSURE_PORT: AtomicU32 = AtomicU32::new(0);
 static PRESSURE: policy::Pressure = policy::Pressure::new();
 
-/// Next pressure level, or `None` when the port is drained. No allocation: the allocator calls this with its lock held.
+/// Next queued pressure level, or `None` when the port is empty. Do not allocate: the allocator calls this with its lock held.
 fn next_pressure_level() -> Option<u8> {
     let word = PRESSURE_PORT.load(Ordering::Relaxed);
     if word == 0 {
@@ -66,8 +70,8 @@ fn memory_short() -> bool {
     PRESSURE.short(next_pressure_level)
 }
 
-/// At the warning level, give the quarantine of freed chunks back to its free lists instead of mapping another block. The next connection asks for blocks of the same classes.
-/// A build without reclaim refuses the bind. The server then runs with no signal and the allocator keeps its quarantine.
+/// At warning, put quarantined chunks back on their free lists instead of mapping another block. The next connection then asks for those same classes.
+/// A build without reclaim refuses the bind. There is then no signal, and the allocator keeps its quarantine.
 fn watch_memory() {
     let Ok(port) = sys::port::create() else { return };
     if sys::port::bind(port.as_ref(), sys::port::Source::Pressure, 0).is_err() {
@@ -77,32 +81,32 @@ fn watch_memory() {
     ALLOC.watch_pressure(memory_short);
 }
 
-/// Host key name in the keystore, at most 16 bytes.
+/// Keystore name of the host key. Sixteen bytes is the field's limit.
 const HOST_KEY_NAME: &[u8] = b"sshd.host";
 const _: () = assert!(HOST_KEY_NAME.len() <= 16);
-/// The one directory tree this row holds.
+/// The only directory tree this row is allowed to touch.
 const OWN: &[u8] = b"/fat";
 const AUTH_LOG: &[u8] = b"/fat/SSHAUTH.LOG\0";
-/// The log of before the last rotation.
+/// Log from before the last rotation.
 const AUTH_LOG_OLD: &[u8] = b"/fat/SSHAUTH.OLD\0";
-/// Rotate the log once it reaches this size.
+/// Auth log is rotated once it reaches this many bytes.
 const LOG_MAX: usize = 32 * 1024;
-/// Close a connection that has not logged in by then, ms. An idle client holds the only slot, and a login takes far less.
+/// Milliseconds to finish login. An idle client holds the only slot, and a real login is much faster than this.
 const LOGIN_GRACE_MS: u64 = 10_000;
-/// Refusals while one connection is served, recorded once per window, ms. A flood must not write the flash or push login records out of the log.
+/// Window, in ms. Extra connections during a session are written once per window, so a flood cannot wear the flash or push login lines out of the log.
 const REFUSAL_WINDOW_MS: u64 = 10_000;
-/// How long a closing connection is given to send what it still has, ms.
+/// Milliseconds a closing connection gets to send what it still has.
 const FLUSH_MS: u64 = 2_000;
-/// How long a client has to close the channel after its command ended, ms.
+/// Milliseconds for the client to close the channel after its command ends.
 const CLOSE_WAIT_MS: u64 = 10_000;
-/// Loop sleep while bytes move, ms. `IDLE_MS` is the sleep while the connection is idle.
+/// Loop sleep, in ms, while the connection is busy. `IDLE_MS` is the sleep after it has been quiet.
 const BUSY_MS: u64 = 1;
 const IDLE_MS: u64 = 5;
-/// Wait between looks at the listening socket when nobody is connected.
+/// Pause between accept attempts while nobody is connected.
 const LISTEN_MS: u64 = 20;
 const CWD: &[u8] = b"/fat";
 
-/// A log rewritten whole, and one appended to; both made when missing.
+/// `REWRITE` replaces the file. `APPEND` adds to it. Both create the file when it is missing.
 const REWRITE: sys::OpenFlags = sys::OpenFlags::WRITE.union(sys::OpenFlags::CREATE).union(sys::OpenFlags::TRUNCATE);
 const APPEND: sys::OpenFlags = sys::OpenFlags::WRITE.union(sys::OpenFlags::CREATE).union(sys::OpenFlags::APPEND);
 
@@ -110,12 +114,12 @@ fn put(line: &str) {
     let _ = sys::console_write(sys::STDOUT, line.as_bytes());
 }
 
-/// Open absolute `path` beneath [`OWN`]. The file layer opens no file inside a directory yet, so names are roots of the volume.
+/// Open `path` under [`OWN`]. The file layer still cannot open a file inside a directory, so each name is a root of the volume.
 fn open_path(path: &[u8], flags: sys::OpenFlags) -> Result<sys::Cap<sys::targets::File>, FsError> {
     sys::fs::open_own(sys::name_beneath(OWN, path).ok_or(FsError::Invalid)?, flags)
 }
 
-/// The file, whole, up to `buf.len()` bytes. `Err` is the open's refusal.
+/// Whole file, stopping at `buf.len()`. `Err` is the open failing; a short file is still `Ok`.
 fn read_file(path: &[u8], buf: &mut [u8]) -> Result<usize, FsError> {
     let file = open_path(path, sys::OpenFlags::READ)?;
     let mut got = 0;
@@ -128,7 +132,7 @@ fn read_file(path: &[u8], buf: &mut [u8]) -> Result<usize, FsError> {
     Ok(got)
 }
 
-/// The size of a file, counted up to `cap` bytes.
+/// Size of the file, by reading at most `cap` bytes. There is no stat.
 fn file_len(path: &[u8], cap: usize) -> usize {
     let Ok(file) = open_path(path, sys::OpenFlags::READ) else {
         return 0;
@@ -144,7 +148,7 @@ fn file_len(path: &[u8], cap: usize) -> usize {
     len
 }
 
-/// Write `data` to `path` with `flags`. `Err` when it was not all written.
+/// `Err` unless every byte of `data` was written.
 fn write_file(path: &[u8], flags: sys::OpenFlags, data: &[u8]) -> Result<(), ()> {
     let file = open_path(path, flags).map_err(|_| ())?;
     let mut at = 0;
@@ -159,14 +163,14 @@ fn write_file(path: &[u8], flags: sys::OpenFlags, data: &[u8]) -> Result<(), ()>
 
 struct Host {
     entropy: u32,
-    /// The kernel's `keys` endpoint. `host_key` is the handle of the host key on it.
+    /// Kernel `keys` endpoint. `host_key` is this host key's handle on it.
     keys: u32,
     host_key: u32,
     trail: policy::Trail,
     refusals: policy::Refusals,
-    /// Key exchanges refused. A peer raises one per connection before any work, so one sealed record a window carries the count.
+    /// Refused key exchanges. Any peer can raise one before doing work, so the sealed log gets one count per window.
     kex_refusals: policy::Refusals,
-    /// Unsigned queries for unauthorized keys, counted per window.
+    /// Unsigned probes for keys we do not list, counted per window.
     probes: policy::Refusals,
 }
 
@@ -177,9 +181,9 @@ impl policy::Volume for FatLog {
         write_file(AUTH_LOG, APPEND, rec).is_ok()
     }
 
-    /// The full log becomes the `.OLD` file and a new log starts. False if it could not be saved (the log is then left as it is).
+    /// Copy the log to `.OLD` and start empty. `false` leaves the current log where it is.
     fn rotate(&mut self) -> bool {
-        // On the heap: a ring-3 stack is 16 KiB.
+        // Heap, not the stack: ring 3 only has 16 KiB.
         let mut old = alloc::vec![0u8; LOG_MAX + 1024];
         let n = match read_file(AUTH_LOG, &mut old) {
             Ok(n) => n,
@@ -204,21 +208,21 @@ impl Host {
         rec.push(b'\n');
         let _ = sys::console_write(sys::STDOUT, b"[sshd] ");
         let _ = sys::console_write(sys::STDOUT, &rec);
-        // The kernel decision journal cannot be written from ring 3.
-        // The records of the file are not kept anywhere else. `Trail` never cuts it without having saved it.
+        // Ring 3 cannot write the kernel decision journal.
+        // This file is the only copy. `Trail` will not cut it unless the old bytes were saved.
         self.trail.record(&mut FatLog, &rec);
     }
 }
 
 impl Host {
-    /// A refused connection: one record per window, the rest counted.
+    /// Count a refused connection. The window writes one record.
     fn connection_refused(&mut self, now: u64) {
         if let Some(n) = self.refusals.refused(now) {
             self.refusals_record(n);
         }
     }
 
-    /// Refusals held back, recorded once their window is over.
+    /// Write refusal, probe, and kex counts whose windows have elapsed.
     fn refusals_flush(&mut self, now: u64) {
         if let Some(n) = self.refusals.flush_due(now) {
             self.refusals_record(n);
@@ -233,14 +237,14 @@ impl Host {
                 subject: format!("{n} key exchange(s)").into_bytes(),
                 key: None,
                 why: "key exchange refused (counted)",
-                report: Some(server::Report { reason: 3, attempt: n, user: Vec::new() }).filter(|_| azos_limits::SSHD_SEALED_REFUSALS),
+                report: Some(server::Report { reason: 3, attempt: n, user: Vec::new(), proof: None }).filter(|_| azos_limits::SSHD_SEALED_REFUSALS),
             };
             let _ = self.report(&d);
             self.log(&d.line());
         }
     }
 
-    /// Report `d` to the kernel's record, if it has a report. True unless the kernel refused it.
+    /// Pass `d` to the kernel when it carries a report. `false` only if the kernel refused.
     fn report(&mut self, d: &Decision) -> bool {
         let Some(r) = &d.report else { return true };
         let kind = match d.rule {
@@ -248,6 +252,10 @@ impl Host {
             Rule::Kex => sys::dev::keys::report_kind::KEX,
             Rule::Session => sys::dev::keys::report_kind::REQUEST,
         };
+        if let (Some(p), Some(key)) = (&r.proof, d.key) {
+            // A refused proof is not the end of it: the report that follows is refused by the kernel and recorded.
+            let _ = sys::dev::keys_login_prove(self.keys, &r.user, &key, &p.session_id, &p.signature);
+        }
         sys::dev::keys_login_report(self.keys, kind, d.verdict == Verdict::Admit, r.attempt, r.reason, &r.user).is_ok()
     }
 
@@ -285,12 +293,20 @@ impl Env for Host {
         }
     }
 
+    fn kex_cookie(&mut self) -> Option<[u8; 16]> {
+        sys::dev::keys_kex_cookie(self.keys).ok()
+    }
+
+    fn sign_kex(&mut self, input: &[u8]) -> Option<[u8; 64]> {
+        sys::dev::keys_sign_kex(self.keys, self.host_key, input).ok()
+    }
+
     fn sign_host(&mut self, msg: &[u8]) -> Option<[u8; 64]> {
         sys::dev::keys_sign(self.keys, self.host_key, msg).ok()
     }
 
     fn decision(&mut self, mut d: Decision) {
-        // A key exchange refused is raised by anyone who can connect, before any work. One record a window (the rest counted), here and in the kernel's.
+        // Anyone who can connect can refuse a key exchange, before any work. One record per window, here and in the kernel log. The rest are counted.
         if d.rule == Rule::Kex && d.verdict == Verdict::Refuse {
             match self.kex_refusals.refused(sys::vdso_uptime_ms()) {
                 None => return,
@@ -301,7 +317,7 @@ impl Env for Host {
                 }
             }
         }
-        // A decision with a report is the kernel's record too, in the sealed security log.
+        // A decision that carries a report is also the kernel's record, in the sealed log.
         let _ = self.report(&d);
         self.log(&d.line());
     }
@@ -313,7 +329,7 @@ impl Env for Host {
     }
 }
 
-/// Host key name in the keystore: sixteen bytes, as words.
+/// Keystore name as two little-endian words. The name field is sixteen bytes.
 fn host_key_name() -> [u64; sys::dev::keys::NAME_WORDS] {
     let mut b = [0u8; 16];
     b[..HOST_KEY_NAME.len()].copy_from_slice(HOST_KEY_NAME);
@@ -321,11 +337,11 @@ fn host_key_name() -> [u64; sys::dev::keys::NAME_WORDS] {
      u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]])]
 }
 
-/// Handle and public key. First the image-bound `sshd.host`, the same at every boot. An updated image has another measurement and so another host key.
-/// Where the keystore derives none (no board key sector, an image the loader did not measure): a random key of this boot, owner-wide because an unmeasured image has no image to be bound to. `None`: no right on the endpoint, or an unseeded pool.
+/// Handle and public key. Prefer image-bound `sshd.host`: stable for this measurement, different after the image changes.
+/// If nothing can be derived (no board key sector, or the loader did not measure us), use a key that lives for this boot only, owner-wide, because an unmeasured image has no image to bind. `None`: no right on the endpoint, or the pool has no seed.
 fn open_host_key(ep: u32) -> Option<(u32, [u8; 32])> {
     use sys::dev::KeysCall;
-    // Spelled out and not imported: the syscall scanner of the seccomp tests reads `use sys::dev::keys` as a libsys function named `keys`.
+    // Not a `use` of `sys::dev::keys`. The seccomp scanner reads that path as a libsys function named `keys`.
     type Policy = sys::dev::keys::Policy;
     let mut c = sys::dev::KeysClient::new(sys::dev::Ep(ep));
     let derived = Policy {
@@ -363,13 +379,13 @@ fn open_host_key(ep: u32) -> Option<(u32, [u8; 32])> {
     Some((key, pk))
 }
 
-/// Logins view, mapped at the first connection. A region maps once per task, and the view is read again at every connection.
+/// Logins view, mapped on first use. A task maps a region once, so later connections re-read this mapping.
 struct ViewCell(core::cell::UnsafeCell<Option<Inspector<'static>>>);
 // SAFETY: only the main thread reads the logins.
 unsafe impl Sync for ViewCell {}
 static LOGINS_VIEW: ViewCell = ViewCell(core::cell::UnsafeCell::new(None));
 
-/// Logins of the signed topology, from `inspect.logins` (`logins/<n>/{user, key}`), read at every connection.
+/// Keys from the signed topology, `inspect.logins` at `logins/<n>/{user, key}`. Read again on every connection.
 fn load_keys() -> auth::Parsed {
     let mut out = auth::Parsed::default();
     // SAFETY: the main thread's alone (see `ViewCell`).
@@ -399,17 +415,17 @@ fn load_keys() -> auth::Parsed {
 }
 
 struct Spawner {
-    /// `keys` endpoint, which arms the grant to start a command as the user.
+    /// `keys` endpoint. It arms the one-shot grant that starts a command as the user.
     keys: u32,
-    /// The command's id, 0 before the first.
+    /// Command id. 0 until the first spawn.
     tid: u32,
-    /// Domain handle the stop and the wait take. Closed once the command is reaped. 0 for none.
+    /// Domain handle used to stop and to wait. Closed once the command is reaped. 0 if we have none.
     domain: u32,
-    /// Pipe ends this task keeps: the command's stdin (write) and stdout/stderr (read).
+    /// Ends this task keeps: write side of the command's stdin, read side of its stdout/stderr.
     stdin: Option<u32>,
     stdout: Option<u32>,
-    /// The command's own ends, kept open here until it is over.
-    /// Given up at the spawn, the pipe has no reader or writer until the command first runs. Data written before then is refused, and a read looks ended.
+    /// The command's own pipe ends, held open here until it is over.
+    /// Dropped at spawn, the pipe has no peer until the command runs: a write is refused and a read looks like EOF.
     held: [Option<u32>; 2],
     status: Option<i32>,
 }
@@ -419,7 +435,7 @@ impl Spawner {
         Self { keys, tid: 0, domain: 0, stdin: None, stdout: None, held: [None; 2], status: None }
     }
 
-    /// Give up the ends the command is done with. Its output end stays: what it wrote before it exited is still to be read.
+    /// Drop the ends the command is finished with. Keep its output end: bytes it wrote before exit are still unread.
     fn release_input(&mut self) {
         if self.domain != 0 {
             let _ = sys::close_typed(self.domain);
@@ -504,7 +520,7 @@ impl Runner for Spawner {
         rb.role(sys::Role::In, Lend::Handle(cap_in));
         rb.role(sys::Role::Out, Lend::Handle(cap_out));
         rb.role(sys::Role::Log, Lend::Handle(cap_out));
-        // The command is the user's session (its Domain is the user's before it runs). The kernel arms the one-shot grant for the user this task let in, and the spawn spends it.
+        // The command's Domain is the user's before it runs. The kernel arms a one-shot grant for the user we let in, and spawn spends it.
         let user_session = azos_limits::SSHD_USER_SESSION;
         let mut flags = sys::SPAWN_F_DIE_WITH_PARENT | sys::SPAWN_F_DOMAIN_CAP;
         if user_session {
@@ -521,7 +537,7 @@ impl Runner for Spawner {
         };
         if tid <= 0 {
             if user_session {
-                // The grant is spent only once the spawn gets that far.
+                // Spawn never got far enough to spend the grant.
                 let _ = sys::dev::keys_login_drop(self.keys, false);
             }
             close_all();
@@ -544,7 +560,7 @@ impl Runner for Spawner {
         let Some(t) = self.stdin else { return data.len() };
         match sys::pipe::try_write(t, data) {
             Ok(n) if n > 0 => n,
-            // A full pipe: try again. Anything else (the command has gone, or closed its input): the bytes have nowhere to go.
+            // Full pipe: try again. Any other error means the command is gone or closed its input, so the bytes have nowhere to go.
             Err(sys::call_error::IoError::Again) => 0,
             _ => data.len(),
         }
@@ -569,10 +585,10 @@ impl Runner for Spawner {
     fn exit_status(&mut self) -> Option<i32> {
         if self.status.is_none() && self.tid != 0 {
             match sys::CapRef::<sys::targets::Domain>::from_raw(self.domain).map(|d| sys::domain::wait(d, 0)) {
-                // SSH's `exit-status` is the exit code. An end that was no exit (a stop, a fault, a breach) reads as 255.
+                // `exit-status` wants an exit code. A stop, a fault, or a breach is not one, so it reads as 255.
                 Some(Ok(azos_abi::exit_note::ExitNote::Exited(c))) => self.status = Some(i32::from(c)),
                 Some(Ok(_)) => self.status = Some(255),
-                // Reaped elsewhere, or no handle to wait by: gone.
+                // Reaped somewhere else, or no handle left to wait on. Gone.
                 Some(Err(sys::call_error::WaitError::NotHeld)) | None => self.status = Some(127),
                 Some(Err(_)) => {}
             }
@@ -662,7 +678,7 @@ fn serve(host: &mut Host, listener: u32, sock: u32, cfg: &Config) {
         while let Some(ev) = srv.pop_event() {
             moved = true;
             match ev {
-                // The login is already a decision record (the server wrote it).
+                // The server already wrote the login decision.
                 Event::Authenticated { user, .. } => sess = Some(Session::new(Spawner::new(host.keys), user)),
                 Event::Pty { cols, rows, .. } => {
                     if let Some(s) = &mut sess {
@@ -733,7 +749,7 @@ fn serve(host: &mut Host, listener: u32, sock: u32, cfg: &Config) {
             host.log(b"login refuse why=no login within the grace time");
             srv.disconnect(wire::DISCONNECT_BY_APPLICATION, "login grace time exceeded");
         }
-        // The command is over and told. The client closes the channel in answer. One that does not is let go.
+        // The command is over and the client was told. It should close the channel. One that does not is dropped.
         if finished_at.is_some_and(|t| now.saturating_sub(t) > CLOSE_WAIT_MS) && !srv.is_closed() {
             srv.disconnect(wire::DISCONNECT_BY_APPLICATION, "session over");
         }
@@ -764,7 +780,7 @@ fn serve(host: &mut Host, listener: u32, sock: u32, cfg: &Config) {
             sys::sleep(if idle > 50 { IDLE_MS } else { BUSY_MS });
         }
     }
-    // Everything the session started goes with the connection, and so does the kernel's record of whose session it was.
+    // Whatever the session started dies with the connection, and so does the kernel's record of whose session it was.
     if let Some(s) = &mut sess {
         s.on_close();
     }
@@ -776,7 +792,7 @@ fn lossy(b: &[u8]) -> alloc::string::String {
     b.iter().take(96).map(|&c| if (0x20..0x7f).contains(&c) { c as char } else { '?' }).collect()
 }
 
-/// A panic ends the process with 70 (the supervisor restarts it) after saying where. A daemon that dies without a word is not debuggable.
+/// Print where, then exit 70. The supervisor restarts that status. A daemon that dies without a line cannot be diagnosed.
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     use core::fmt::Write;
@@ -827,7 +843,7 @@ fn main() -> ! {
         kex_refusals: policy::Refusals::new(REFUSAL_WINDOW_MS),
         probes: policy::Refusals::new(azos_limits::SSHD_PROBE_WINDOW_MS as u64),
     };
-    // The log, as it stands: it is cut when it grows past its limit.
+    // Size of the log as it stands. It is cut once it grows past the limit.
     host.trail.set_len(file_len(AUTH_LOG, LOG_MAX));
     let keys = load_keys();
     if keys.skipped != 0 {
@@ -847,7 +863,7 @@ fn main() -> ! {
     }
     let port = azos_limits::SSHD_PORT as u16;
     let Some(listener) = listen(port) else {
-        // No stack, or the port is taken. Nothing to serve, and nothing to restart for (the supervisor restarts a failure, not an exit 0).
+        // No stack, or the port is taken. Nothing to serve. Exit 0: the supervisor restarts a failure, not this.
         put(&format!("[sshd] cannot listen on port {port}: exiting\n"));
         sys::exit(0);
     };
@@ -859,7 +875,7 @@ fn main() -> ! {
             sys::sleep(LISTEN_MS);
             continue;
         }
-        // Keys are read afresh for every connection.
+        // Read the keys again. A topology change applies on the next connection.
         let keys: Vec<AuthKey> = load_keys().keys;
         cfg.authorized = keys;
         serve(&mut host, listener, c as u32, &cfg);

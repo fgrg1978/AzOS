@@ -118,7 +118,7 @@ itself has no `unsafe`. `crates/core/abi` is `#![forbid(unsafe_code)]`, which
 the compiler enforces. The amount of `unsafe` is held by the unsafe budget
 (`tools/lint/unsafe_budget.py`, a row of the gate and of `make check0`): a
 crate whose count of unsafe blocks, functions, impls and attributes differs
-from `tools/lint/unsafe_budget.tsv`, or that loses its
+from `tools/lint/areas/*/unsafe_budget.tsv`, or that loses its
 `#![forbid(unsafe_code)]`, fails until the baseline is updated in the same
 change. It does not look at the comment.
 `CONTRIBUTING.md` asks for the comment on every new `unsafe` block anywhere

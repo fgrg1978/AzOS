@@ -1,0 +1,13 @@
+[package]
+name = "azos_linux_vdso_tests"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+
+[dev-dependencies]
+azos_linux_vdso = { path = "../../../crates/core/linux-vdso" }
+azos_linux_abi = { path = "../../../crates/core/linux-abi" }
+azos_abi = { path = "../../../crates/core/abi" }
+
+[workspace]

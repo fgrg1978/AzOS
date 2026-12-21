@@ -23,6 +23,38 @@ const WINDOW: usize = MAX_MEMOBJ_PAGES;
 
 pub const MAX_PIECES: usize = 8;
 
+/// A lease ended: the Domain `owner` keeps no holder of `obj`.
+pub(crate) fn revoke_holders(obj: u32, owner: u32) {
+    memobj::memobj_warrant_swept(obj, owner);
+}
+
+/// What `mm` asks and tells about the lease of a private file mapping.
+pub fn private_lease(id: u32, op: pager::LeaseOp) -> bool {
+    match op {
+        pager::LeaseOp::Alive => crate::file_lease::alive(id),
+        pager::LeaseOp::Take => crate::file_lease::take_private(id),
+        pager::LeaseOp::Drop => {
+            crate::file_lease::forget_private(id);
+            true
+        }
+    }
+}
+
+fn proc_tid() -> u32 {
+    azos_sched::current_proc_tid()
+}
+
+/// A fork of the current process gave `child` the private mappings in `space`: its lease for each of their
+/// groups. `false` when it cannot hold one; the mappings are then given back and the fork is refused.
+pub fn share_leases(child: u32, space: pager::SpaceRef) -> bool {
+    let parent = proc_tid();
+    let done = pager::lease_groups(space, |group| crate::file_lease::share_with_child(parent, child, group));
+    if !done {
+        pager::forget(space);
+    }
+    done
+}
+
 /// Two full mappings. A longer range is refused. The list lives on the kernel stack.
 pub const MUNMAP_FILES: usize = 2 * MAX_PIECES;
 
@@ -284,19 +316,19 @@ pub fn sys_file_mmap(cap_raw: u64, len: u64, off: u64, prot: u64, flags: u64) ->
             }
         }
     }
-    let r = map_pieces(space, shared, write, pages, in0, &objs[..npieces]);
+    let r = map_pieces(space, cap_raw as u32, shared, write, pages, in0, &objs[..npieces]);
     // Each region has its own use of its object now.
     objs[..npieces].iter().for_each(|&o| memobj::memobj_paged_users_drop_ref(o));
     r
 }
 
-fn map_pieces(space: azos_mm::aspace::SpaceRef, shared: bool, write: bool, pages: usize, in0: usize, objs: &[u32]) -> i64 {
+fn map_pieces(space: azos_mm::aspace::SpaceRef, file: u32, shared: bool, write: bool, pages: usize, in0: usize, objs: &[u32]) -> i64 {
     let page = azos_arch::PAGE_SIZE;
     let enomem = Status::NoMemory.to_syscall_ret();
     let root = space.root();
     let _mm = azos_sched::group::mm_lock();
     crate::ipc_handlers::reap_stale_mappings();
-    let tid = azos_sched::current_proc_tid();
+    let tid = proc_tid();
     let mut pieces = [Piece { obj: 0, start: 0, end: 0 }; MAX_PIECES];
     let mut done = 0usize;
 
@@ -310,6 +342,16 @@ fn map_pieces(space: azos_mm::aspace::SpaceRef, shared: bool, write: bool, pages
         return enomem;
     }
 
+    // The lease and the group's list come before any holder is booked: a revoke that lands in between then finds the holders, or the recheck below finds the group dead.
+    let (group, added) = match crate::file_lease::enter(tid, crate::caps::domain_key_of(tid), file, if shared { objs } else { &[] }, if shared { 0 } else { objs.len() }) {
+        Ok(entered) => entered,
+        Err(e) => {
+            unwind(space, tid, shared, &[], charged);
+            return e;
+        }
+    };
+    #[cfg(test)]
+    crate::file_lease::__after_enter();
     let mut remaining = pages;
     let mut cursor = base;
     let mut failure = 0i64;
@@ -320,7 +362,7 @@ fn map_pieces(space: azos_mm::aspace::SpaceRef, shared: bool, write: bool, pages
         let r = if shared {
             map_shared_piece(space, tid, piece, in_win, write)
         } else {
-            pager::reserve_file(space, piece.start, piece.end, write, false, obj, in_win).map_err(|_| enomem)
+            pager::reserve_file(space, piece.start, piece.end, write, false, obj, in_win, group).map_err(|_| enomem)
         };
         match r {
             Ok(()) => {
@@ -335,8 +377,16 @@ fn map_pieces(space: azos_mm::aspace::SpaceRef, shared: bool, write: bool, pages
             }
         }
     }
-    if done < objs.len() {
+    if done == objs.len() && !cfg!(feature = "file-lease-recheck-skipped-canary") && !crate::file_lease::alive(group) {
+        failure = Status::CapStale.to_syscall_ret();
+    }
+    if failure != 0 {
         unwind(space, tid, shared, &pieces[..done], charged);
+        if shared {
+            crate::file_lease::forget_added(group, objs, added);
+        } else {
+            objs.iter().for_each(|_| crate::file_lease::forget_private(group));
+        }
         return failure;
     }
     if shared {
@@ -368,7 +418,7 @@ fn map_shared_piece(space: azos_mm::aspace::SpaceRef, tid: u32, p: Piece, in_win
         let _ = memobj::memobj_release_ref(tid, p.obj);
         return Err(Status::Busy.to_syscall_ret());
     }
-    if pager::reserve_file(space, p.start, p.end, write, true, p.obj, in_win).is_err() {
+    if pager::reserve_file(space, p.start, p.end, write, true, p.obj, in_win, pager::NO_LEASE).is_err() {
         drop_shared(tid, p.obj);
         return Err(Status::NoMemory.to_syscall_ret());
     }
@@ -391,11 +441,18 @@ fn unwind(space: azos_mm::aspace::SpaceRef, tid: u32, shared: bool, done: &[Piec
 
 /// `files` is what `pager::file_regions_in` listed before the regions were removed.
 pub(crate) fn unmap_finish(files: &[FileRegion]) {
-    let tid = azos_sched::current_proc_tid();
+    let tid = proc_tid();
     for r in files.iter().filter(|r| r.shared) {
         // While the booking still makes every page of a writable mapping dirty.
         let _ = writeback_current(r.obj, false);
+        // Before the booking goes: a map of the same object by this domain is refused until then, so the group never lists a mapping it lost.
+        if !cfg!(feature = "file-lease-unmap-leaks-canary") {
+            crate::file_lease::forget(tid, r.obj);
+        }
         drop_shared(tid, r.obj);
+    }
+    if !cfg!(feature = "file-lease-unmap-leaks-canary") {
+        files.iter().filter(|r| !r.shared && r.lease != pager::NO_LEASE).for_each(|r| crate::file_lease::forget_private(r.lease));
     }
 }
 
@@ -407,6 +464,11 @@ pub fn exit_writeback(tid: u32) {
     if azos_sched::domain_shared(tid) {
         return;
     }
+    writeback_all();
+    crate::file_lease::release_owner(tid);
+}
+
+fn writeback_all() {
     let Some(space) = azos_sched::current_aspace() else {
         return;
     };
@@ -638,6 +700,7 @@ pub fn __object_for_tests(backing: &'static dyn PageBacking, key: &PageKey, wind
 
 #[cfg(test)]
 pub fn __reset_for_tests() {
+    crate::file_lease::__reset_for_tests();
     let mut reg = REG.lock_irqsave();
     for e in reg.iter_mut().filter(|e| e.used) {
         let _ = memobj::memobj_paged_close_ref(e.obj);

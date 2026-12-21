@@ -9,6 +9,7 @@ description = "Host-side tests for azos_stdrt, the std port layer of the native 
 # Run with:  cd tests/host/stdrt-tests && cargo test --release
 
 [dependencies]
+azos_crng = { path = "../../../crates/core/crypto/crng" }
 azos_stdrt = { path = "../../../crates/core/stdrt" }
 azos_abi = { path = "../../../crates/core/abi" }
 azos_devif = { path = "../../../crates/core/devif" }

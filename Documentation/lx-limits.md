@@ -35,6 +35,13 @@ and the `bench/` modules apart) as `glue_exports`, so the emulated Linux surface
 cannot grow behind the seven host-ABI names. A new export is a reviewed change
 that names the driver that needs it.
 
+A relative timeout (`schedule_timeout`, `wait_event_timeout`,
+`wait_for_completion_timeout`, `queue_delayed_work`) counts from the next jiffy
+boundary: it never ends before its jiffies have passed and may end up to one
+jiffy late, where Linux may end it up to one jiffy early. The jiffies left that
+a wait returns never exceed the timeout. `msleep` and `usleep_range` are exact
+in nanoseconds.
+
 ## Ceilings
 
 Measured on 2026-11-11, ceiling = measured plus about 15 %:

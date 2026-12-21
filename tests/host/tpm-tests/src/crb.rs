@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The CRB interface against a scripted CRB modelled on QEMU's `tpm-crb`
-//! (hw/tpm/tpm_crb.c: register page at 0xFED40000, control area at +0x40, one
-//! buffer for command and response at +0x80) and on what Linux `tpm_crb`
-//! does around it. Every access the driver makes is checked; a violation is
-//! logged, not panicked, so a test asserts on the log.
+//! Scripted CRB on QEMU's `tpm-crb` (hw/tpm/tpm_crb.c): page at 0xFED40000,
+//! control area at +0x40, command and response in one buffer at +0x80.
+//! A bad access is logged, not panicked, so a test asserts the log.
 
 use crate::fake::{h, FakeClock};
 use azos_drvkit::{Mmio, Width};
@@ -17,8 +15,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 pub const BASE: u64 = 0xFED4_0000;
-/// Where the control area of a TPM without the locality registers (start
-/// method 8 on an older PTT) sits: not at offset 0x40 of its page.
+/// Control area without locality registers (start method 8, older PTT): not at offset 0x40.
 const CTRL_NO_HEAD: u64 = BASE + 0x100;
 
 pub struct CrbDev {
@@ -97,7 +94,6 @@ impl CrbDev {
         a >= base && a < base + size as u64
     }
 
-    /// The command the driver wrote, run against the script.
     fn run(&mut self) {
         let off = (self.cmd_buf - BASE) as usize;
         let n = u32::from_be_bytes(self.mem[off + 2..off + 6].try_into().unwrap()) as usize;
@@ -283,8 +279,7 @@ impl Mmio for CrbMmio {
 
 pub type CrbTpm = Tpm<Crb<CrbMmio, FakeClock>>;
 
-/// A device configured by `cfg`, its buffers read the way the kernel reads
-/// them, and the driver on top.
+/// Device from `cfg`, buffers read as the kernel reads them, driver on top.
 pub fn crb_rig_with(start: StartMethod, cfg: impl FnOnce(&mut CrbDev)) -> (CrbTpm, SharedCrb, FakeClock) {
     let dev = Rc::new(RefCell::new(CrbDev::new(start)));
     cfg(&mut dev.borrow_mut());
@@ -312,8 +307,6 @@ pub fn assert_clean(d: &SharedCrb) {
 const STARTUP: &str = "80 01 00 00 00 0C 00 00 01 44 00 00";
 const STARTUP_OK: &str = "80 01 00 00 00 0A 00 00 00 00";
 
-/// The QEMU layout: locality registers at the page, identity from INTF_ID
-/// (IBM 0x1014, device 1), the locality given back.
 #[test]
 fn probe_reads_intf_id_releases() {
     let (mut t, d, _) = crb_rig(StartMethod::Crb);
@@ -323,8 +316,7 @@ fn probe_reads_intf_id_releases() {
     assert_eq!(d.borrow().releases, 1);
 }
 
-/// Nothing at the window, a window whose interface is not a CRB (a FIFO),
-/// a TPM in its fatal state: no TPM.
+/// Absent window, a FIFO interface, or a fatal status: no TPM.
 #[test]
 fn probe_refuses_absent_and_fatal() {
     let d = Rc::new(RefCell::new(CrbDev::new(StartMethod::Crb)));
@@ -337,8 +329,7 @@ fn probe_refuses_absent_and_fatal() {
     assert_eq!(t.probe(), Err(Error::Fatal));
 }
 
-/// **One command, start method 7**: locality, cmdReady, the bytes, START,
-/// START falls, the response, goIdle, locality back.
+/// Start method 7: locality, cmdReady, the bytes, START, START falls, the response, goIdle, locality back.
 /// **Canary** `canary-crb-start`: START is never written, the command times
 /// out on `Wait::Start`.
 #[test]
@@ -352,35 +343,26 @@ fn command_over_crb_method_7() {
     assert!(d.idle, "idle after the command");
 }
 
-/// The commands the kernel sends, back to back, over CRB.
 #[test]
 fn the_kernels_commands_over_crb() {
     let (mut t, d, _) = crb_rig(StartMethod::Crb);
-    let digest: Vec<String> = (0..32).map(|i| format!("{i:02X}")).collect();
-    let digest = digest.join(" ");
+    let event = core::array::from_fn(|i| i as u8);
     d.borrow_mut().expect(STARTUP, STARTUP_OK);
     d.borrow_mut().expect(
         "80 01 00 00 00 0C 00 00 01 7B 00 08",
         "80 01 00 00 00 14 00 00 00 00 00 08 01 02 03 04 05 06 07 08",
     );
-    d.borrow_mut().expect(
-        &format!("80 02 00 00 00 41 00 00 01 82 00 00 00 08 00 00 00 09 40 00 00 09 00 00 01 00 00 00 00 00 01 00 0B {digest}"),
-        "80 02 00 00 00 13 00 00 00 00 00 00 00 00 00 00 01 00 00",
-    );
+    d.borrow_mut().expect(&crate::wire::event_cmd(8, &event), &crate::wire::event_rsp(&event));
     t.startup(StartupType::Clear).unwrap();
     let mut r = [0u8; 8];
     t.get_random(&mut r).unwrap();
     assert_eq!(r, [1, 2, 3, 4, 5, 6, 7, 8]);
-    let mut dg = [0u8; 32];
-    dg.iter_mut().enumerate().for_each(|(i, b)| *b = i as u8);
-    t.pcr_extend(8, &dg).unwrap();
+    assert_eq!(t.pcr_event(8, &event), Ok(azos_crypto::sha256::sha256(&event)));
     assert_clean(&d);
     assert_eq!(d.borrow().starts, 3);
 }
 
-/// **Start method 8 without the locality registers** (the control area is not
-/// at offset 0x40 of its page): no locality register is touched, no
-/// cmdReady/goIdle, START alone.
+/// Start method 8, control area not at offset 0x40: no locality register, no cmdReady/goIdle, START alone.
 #[test]
 fn method_8_without_locality_registers() {
     let (mut t, d, _) = crb_rig(StartMethod::Acpi);
@@ -393,9 +375,8 @@ fn method_8_without_locality_registers() {
     assert_eq!((d.starts, d.cmd_ready_writes, d.go_idle_writes), (1, 0, 0));
 }
 
-/// A TPM that never lowers START (one waiting for the ACPI `_DSM`, a dead
-/// one): bounded by the duration class, CANCEL written, locality given back,
-/// and the next command still goes (CANCEL cleared first).
+/// START never falls (waiting on the ACPI `_DSM`, or dead): bounded by the duration class, CANCEL written, locality given back.
+/// The next command still goes (CANCEL cleared first).
 #[test]
 fn stuck_start_times_out_cancels() {
     let (mut t, d, clock) = crb_rig(StartMethod::Crb);
@@ -412,9 +393,7 @@ fn stuck_start_times_out_cancels() {
     assert_clean(&d);
 }
 
-/// **The response is bounded by the response buffer**, not only by the
-/// caller's: a header that declares more than the buffer holds is refused
-/// before a byte past the header is read.
+/// Bounded by the response buffer, not only the caller's: a header past that size is refused before a byte past the header is read.
 /// **Mutant** `tpm-rspsize-crb`: the driver reads past the buffer.
 #[test]
 fn oversized_crb_response_refused() {
@@ -475,8 +454,7 @@ fn head_0x40_below_method7_area() {
     assert_eq!(head_for(0xFED4_0040, StartMethod::Acpi), None, "methods 2 and 8 go without");
 }
 
-/// The transport trait the kernel's x86 enum forwards: the same answers
-/// through `dyn`-free generic code as through the inherent methods.
+/// The kernel's x86 enum forwards this `Transport`: same answers as the inherent methods, with no `dyn`.
 #[test]
 fn crb_is_a_transport() {
     fn via<T: Transport>(t: &mut T) -> Result<azos_tpm::tis::DeviceInfo, Error> {

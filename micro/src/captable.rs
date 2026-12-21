@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A task's capability table, carved from its grant. A handle is checked for occupancy, generation, kind, then rights. A freed slot keeps its generation. A slot parked at the last generation restarts at once: no warrant names another table's slot. The extension word is the v2 badge. Nothing here writes it.
+//! A task's capability table, carved from its grant.
+//! A handle is checked for occupancy, then generation, then kind, then rights.
+//! A freed slot keeps its generation. A slot left on the last generation restarts at once: no warrant names a slot in some other table.
+//! The extension word is the v2 badge. Nothing here writes it.
 
 use azos_abi::cap::{slot_word, CapHandle, CapPerms, CapType};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C)]
 pub struct CapSlot {
-    /// Kind, rights, generation, resource.
+    /// Packed kind, rights, generation, and resource.
     pub hot: u64,
-    /// v2 call badge. Unwritten here.
+    /// v2 call badge. Left unwritten.
     pub ext: u64,
 }
 
@@ -17,34 +20,33 @@ const _: () = assert!(core::mem::size_of::<CapSlot>() == 16, "a capability slot 
 const _: () = assert!(core::mem::align_of::<CapSlot>() == 8);
 
 impl CapSlot {
-    /// A free slot that has never been granted.
+    /// Free, and never granted. Its generation is still zero.
     pub const EMPTY: Self = Self { hot: 0, ext: 0 };
 }
 
-/// Why a handle did not resolve.
+/// Why resolving a handle failed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CapError {
-    /// No live slot has this handle (null, out of range, freed, or reissued).
+    /// No live slot has this handle. Null, out of range, freed, or reissued.
     Stale,
-    /// The slot holds another kind.
+    /// The slot holds a different kind.
     WrongKind,
-    /// The slot lacks a right asked for.
+    /// A right the caller asked for is missing.
     MissingPerms,
 }
 
-/// The table: the slots, borrowed.
+/// One task's slots, borrowed.
 pub struct CapTable<'a> {
     slots: &'a mut [CapSlot],
 }
 
 impl<'a> CapTable<'a> {
-    /// Over `slots`, which the caller has cleared (a fresh grant).
+    /// `slots` is a fresh grant the caller has already cleared.
     pub fn new(slots: &'a mut [CapSlot]) -> Self {
         Self { slots }
     }
 
-    /// Mint a capability into a free slot; its handle, or `None` when the
-    /// table is full.
+    /// Mint into a free slot. The handle, or `None` when the table is full.
     pub fn install(&mut self, kind: CapType, perms: CapPerms, resource: u32) -> Option<CapHandle> {
         let idx = self.slots.iter().position(|s| !slot_word::occupied(s.hot))?;
         let generation = slot_word::next_generation(self.slots[idx].hot).unwrap_or(1);
@@ -52,8 +54,7 @@ impl<'a> CapTable<'a> {
         Some(CapHandle::pack(kind, generation, idx as u16))
     }
 
-    /// The slot `h` names and its word, checked for `kind` (`None`: any) and
-    /// the rights `need`.
+    /// Slot `h` names, and its word. `kind` of `None` skips the kind check. `need` is the rights required.
     fn checked(&self, h: CapHandle, kind: Option<CapType>, need: CapPerms) -> Result<(usize, u64), CapError> {
         if h.is_null() {
             return Err(CapError::Stale);
@@ -68,20 +69,19 @@ impl<'a> CapTable<'a> {
         }
     }
 
-    /// The resource `h` names, if it is live, of kind `kind`, with the rights
-    /// `need`.
+    /// Resource of a live `h` of kind `kind` that carries rights `need`.
     pub fn resolve(&self, h: CapHandle, kind: CapType, need: CapPerms) -> Result<u32, CapError> {
         Ok(slot_word::resource(self.checked(h, Some(kind), need)?.1))
     }
 
-    /// What `h` names, if it is live: any kind, any rights.
+    /// Kind, rights, and resource of a live `h`. Kind and rights are not filtered.
     pub fn resolve_any(&self, h: CapHandle) -> Result<(CapType, CapPerms, u32), CapError> {
         let (_, w) = self.checked(h, None, CapPerms::NONE)?;
         Ok((slot_word::ty(w), slot_word::perms(w), slot_word::resource(w)))
     }
 
-    /// Free the slot `h` names (any kind, any rights): the handle and every
-    /// copy of it go stale. What it named, for the caller to tear down.
+    /// Free the slot `h` names. Any kind, any rights. The handle and every copy of it go stale.
+    /// Returns what the slot named, so the caller can tear it down.
     pub fn close(&mut self, h: CapHandle) -> Result<(CapType, CapPerms, u32), CapError> {
         let (idx, w) = self.checked(h, None, CapPerms::NONE)?;
         self.slots[idx].hot = slot_word::cleared(w);
@@ -89,8 +89,8 @@ impl<'a> CapTable<'a> {
         Ok((slot_word::ty(w), slot_word::perms(w), slot_word::resource(w)))
     }
 
-    /// The handle of the live capability of `kind` naming `resource` (the
-    /// caller's own table: a lookup that invented a handle would be a mint).
+    /// Handle of the live capability of `kind` naming `resource`, in this table.
+    /// Inventing a handle here would mint one, so this only looks.
     pub fn lookup(&self, kind: CapType, resource: u32) -> Option<CapHandle> {
         self.slots.iter().enumerate().find_map(|(i, s)| {
             let w = s.hot;
@@ -100,8 +100,8 @@ impl<'a> CapTable<'a> {
         })
     }
 
-    /// Free every slot: a task that ends. Generations are kept, so a handle
-    /// of the old task can never resolve against a new one's grant.
+    /// Free every slot when a task ends.
+    /// Generations are kept, so a handle from the old task cannot resolve against a reused grant.
     pub fn clear_all(&mut self) {
         for s in self.slots.iter_mut() {
             s.hot = slot_word::cleared(s.hot);

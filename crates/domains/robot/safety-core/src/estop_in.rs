@@ -1,38 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The e-stop ingress (Kconfig `ESTOP_INGRESS`): AZES frames from the raw
-//! Ethernet tap, the UDP port and the UART line, judged by
-//! `azos_actuation::estop_ingress` in an enforcer of the robot extension, at
-//! the enforcement task's real-time priority and with no TCP in the path.
-//!
-//! The transports only copy whole frames into one fixed ring ([`eth_rx`],
-//! [`udp_rx`]) or, for the line, the bytes into the assembler; each pass
-//! judges what is there (`azos_actuation::estop_ingress::Judge`), STOP frames
-//! first, and acts after its locks are dropped: `latch_and_stop` takes locks of
-//! its own. A verified STOP latches; a verified RELEASE (Kconfig
-//! `ESTOP_INGRESS_RELEASE`) goes to the release worker, a kernel task below the
-//! real-time band, which checks its operator's warrant, writes the nonce floor
-//! durably and hands it to the one release rule (`estop::release_by_warrant`);
-//! silence after a
-//! heartbeat fires the dead-man (Kconfig `ESTOP_DEADMAN_*`); STATUS goes out on
-//! every transport. A refusal is a `Rule::EstopIngress` record: the 1st, 10th,
-//! 100th... of each code, and every one of a RELEASE frame whose tag verified.
+//! AZES frames from the raw Ethernet tap, UDP, and UART, judged by `azos_actuation::estop_ingress`. No TCP on this path.
+//! The pass acts after its locks are dropped: `latch_and_stop` takes locks of its own. A verified RELEASE runs below the real-time band.
+//! A refusal is a `Rule::EstopIngress` record: the 1st, 10th, 100th... of each code, and every RELEASE whose tag verified.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use azos_actuation::estop_ingress::{self as az, refusal, Ingress, Judge, Verdicts, View};
 use azos_sync::SpinLock;
 
-/// The pass's period.
 pub const PERIOD_MS: u32 = azos_limits::ESTOP_INGRESS_POLL_MS as u32;
 const SLOTS: usize = azos_limits::ESTOP_INGRESS_PASS_FRAMES as usize;
-/// Ethernet and UDP; the line has its assembler.
+/// Ethernet and UDP. The line has its own assembler.
 const LANES: usize = 2;
-/// A transport's frames per pass, each with its tag checked.
+/// Frames one transport may have tag-checked in a pass.
 const PER_TRANSPORT: u32 = az::Inbox::<Src, SLOTS>::FRAMES_PER_PASS as u32;
-/// Every frame a lane hands a pass is checked, and the line has as many: a
-/// flood is bounded by the slots, never by a budget a real frame could fall
-/// behind.
+/// Every frame a lane hands over is checked, and the line gets the same share.
+/// A flood is bounded by the slots, not by a budget a real frame could fall behind.
 const MAC_BUDGET: u32 = az::Lanes::<Src, SLOTS, LANES>::FRAMES_PER_PASS as u32
     + if cfg!(feature = "estop-ingress-uart") { PER_TRANSPORT } else { 0 };
 const STATUS_HZ: u64 = azos_limits::ESTOP_INGRESS_STATUS_HZ as u64;
@@ -51,7 +35,7 @@ pub static INGRESS_ENFORCER: azos_ext_api::Enforcer = azos_ext_api::Enforcer {
     tick,
 };
 
-/// Where a frame came from; STATUS goes back there once its tag verified.
+/// Where a frame came from. STATUS goes back there once its tag verifies.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Src {
     Eth { ifindex: u8, mac: [u8; 6] },
@@ -69,28 +53,27 @@ impl az::Source for Src {
     }
 }
 
-/// The transports' receive lanes; the pass publishes into them what a frame
-/// must carry to take a slot ([`az::Filter`]) and who verified last.
+/// Receive lanes. The pass publishes the slot filter ([`az::Filter`]) and who verified last.
 static RX: SpinLock<az::Lanes<Src, SLOTS, LANES>> = SpinLock::new(az::Lanes::new());
 
 fn push(src: Src, payload: &[u8]) {
     RX.lock().push(src, payload);
 }
 
-/// The raw Ethernet tap's receiver (`azos_net::estop_tap`).
+/// Receiver for the raw Ethernet tap (`azos_net::estop_tap`).
 pub fn eth_rx(ifindex: u8, src: &[u8; 6], payload: &[u8]) {
     push(Src::Eth { ifindex, mac: *src }, payload);
 }
 
-/// The UDP port's receiver (`azos_net::estop_tap`).
+/// Receiver for the UDP port (`azos_net::estop_tap`).
 pub fn udp_rx(src_ip: &[u8; 4], src_port: u16, payload: &[u8]) {
     push(Src::Udp { ip: *src_ip, port: src_port }, payload);
 }
 
-/// Send one STATUS frame on Ethernet: `None` is the primary interface's broadcast.
+/// Send one STATUS frame on Ethernet. `None` is the primary interface's broadcast.
 #[cfg(feature = "estop-ingress-eth")]
 pub type EthTx = fn(to: Option<(u8, [u8; 6])>, frame: &[u8]) -> bool;
-/// Send one STATUS frame by UDP: `None` is 255.255.255.255 at the ingress port.
+/// Send one STATUS frame by UDP. `None` is 255.255.255.255 at the ingress port.
 #[cfg(feature = "estop-ingress-udp")]
 pub type UdpTx = fn(to: Option<([u8; 4], u16)>, frame: &[u8]) -> bool;
 
@@ -103,13 +86,13 @@ azos_common::ro_hook! {
     static UDP_TX: UdpTx;
 }
 
-/// The kernel's way out for STATUS on Ethernet (boot, with the stack's hooks).
+/// Kernel send path for STATUS on Ethernet, set at boot with the stack's hooks.
 #[cfg(feature = "estop-ingress-eth")]
 pub fn set_eth_tx(f: EthTx) {
     ETH_TX.set(f);
 }
 
-/// The kernel's way out for STATUS by UDP (boot, with the stack's hooks).
+/// Kernel send path for STATUS by UDP, set at boot with the stack's hooks.
 #[cfg(feature = "estop-ingress-udp")]
 pub fn set_udp_tx(f: UdpTx) {
     UDP_TX.set(f);
@@ -117,11 +100,11 @@ pub fn set_udp_tx(f: UdpTx) {
 
 struct State {
     ingress: Option<Ingress>,
-    /// What [`provision`] derived; `None` until it ran.
+    /// What [`provision`] derived. `None` until it has run.
     keyed: Option<Option<([u8; az::KEY_BYTES], [u8; az::DEVICE_ID_BYTES])>>,
     judge: Judge,
     fired: bool,
-    /// A boot id was due and the entropy pool had none.
+    /// A boot id was due and the entropy pool had nothing.
     no_entropy: bool,
     next_status: u64,
     next_challenge: u64,
@@ -151,9 +134,8 @@ fn ticks(ms: u64) -> u64 {
     (azos_time::freq() * ms / 1000).max(1)
 }
 
-/// Derive the stop key: at boot, after the keystore's roots and the device
-/// record, never in the enforcer (the board seed may have to be read off the
-/// medium, and the enforcer is real-time).
+/// Derive the stop key at boot, after the keystore roots and the device record, never inside the enforcer.
+/// The board seed may have to come off the medium, and the enforcer is real-time.
 pub fn provision() {
     if !cfg!(any(feature = "estop-ingress-eth", feature = "estop-ingress-udp", feature = "estop-ingress-uart")) {
         azos_records::kwarn!("[ESTOP-IN] no transport selected (ESTOP_INGRESS_ETH, _UDP, _UART): nothing reaches the ingress");
@@ -168,9 +150,7 @@ pub fn provision() {
     st.judge = Judge::new(ticks(DEADMAN_TIMEOUT_MS), ticks(RELEASE_GAP_MS));
 }
 
-/// The stop key: the keystore's board root, HKDF under the ingress's own salt
-/// with the robot's device id (all zero in a development build without a
-/// device record), so the station that holds the board seed derives it too.
+/// Keystore board root, HKDF under the ingress salt and the device id. A dev build with no device record uses an all-zero id, so a station that holds the board seed derives the same key.
 fn derive_key() -> Option<([u8; az::KEY_BYTES], [u8; az::DEVICE_ID_BYTES])> {
     let device = match azos_actuation::estop::release_device_id() {
         Some(id) => id,
@@ -195,7 +175,7 @@ impl State {
         }
     }
 
-    /// Judge one frame; `true` when its tag verified.
+    /// `true` once the tag verifies. A verified frame updates the reply peer.
     fn judge(&mut self, src: Src, frame: &[u8], view: &View, latched: bool, now: u64, out: &mut Verdicts<Src>) -> bool {
         let Some(ing) = self.ingress.as_mut() else { return false };
         let verified = self.judge.judge(ing, src, frame, view, latched, now, out);
@@ -206,13 +186,10 @@ impl State {
     }
 }
 
-/// Bytes the line gives in one pass, at most.
 #[cfg(feature = "estop-ingress-uart")]
 const LINE_READ: usize = 64;
 
-/// Read what the line has: into the AZES assembler, and with Kconfig
-/// `ESTOP_LEGACY_UART` to the CRC8 `PKT_ESTOP` reader, which then no longer
-/// reads the line itself.
+/// Pull the line into the AZES assembler. With `ESTOP_LEGACY_UART`, the same bytes go to the CRC8 `PKT_ESTOP` reader, which no longer reads the line itself.
 #[cfg(feature = "estop-ingress-uart")]
 fn read_line(st: &mut State) {
     use azos_drv_bus::uart_bridge as bridge;
@@ -235,9 +212,7 @@ fn read_line(st: &mut State) {
     }
 }
 
-/// Judge the frames the line holds: a frame whose tag verified is consumed
-/// whole, another one byte, and once the line spent its share of tag checks
-/// the rest waits for the next pass.
+/// A frame whose tag verified is consumed whole; any other advances one byte. Once the line has spent its tag checks, the rest waits for the next pass.
 #[cfg(feature = "estop-ingress-uart")]
 fn judge_line(st: &mut State, view: &View, latched: bool, now: u64, out: &mut Verdicts<Src>) {
     let spent = |st: &State| st.ingress.as_ref().map_or(0, |i| i.macs_spent());
@@ -259,8 +234,6 @@ fn judge_line(st: &mut State, view: &View, latched: bool, now: u64, out: &mut Ve
     }
 }
 
-/// One pass: provision once, take each lane's frames, judge them, act, and
-/// publish the filter and peers the lanes hold the next frames to.
 fn tick(now: u64) {
     let taken = {
         let mut rx = RX.lock();
@@ -355,8 +328,7 @@ fn tick(now: u64) {
     }
 }
 
-/// Verified STOPs on a held latch since boot; the console says the 1st, 2nd,
-/// 4th..., the `Rule::EstopRestop` records say each one.
+/// Verified STOPs on a held latch since boot. The console prints the 1st, 2nd, 4th...; `Rule::EstopRestop` records every one.
 static RESTOPS: AtomicU32 = AtomicU32::new(0);
 
 fn act(out: &Verdicts<Src>, deadman: bool, now: u64) {
@@ -403,29 +375,26 @@ fn act(out: &Verdicts<Src>, deadman: bool, now: u64) {
     }
 }
 
-/// The release a pass handed over, until the worker takes it.
+/// The release a pass handed over, waiting for the worker.
 #[cfg(feature = "estop-ingress-release")]
 static RELEASE_POST: SpinLock<Option<(Src, az::Release)>> = SpinLock::new(None);
-/// The worker's task id, for the pass's wake; 0 until it runs.
+/// Worker task id, so the pass can wake it. 0 until the worker runs.
 #[cfg(feature = "estop-ingress-release")]
 static RELEASE_TID: AtomicU32 = AtomicU32::new(0);
 
-/// The release worker's priority: below the real-time band, where the durable
-/// write of the nonce floor may wait for the medium (a real-time task never
-/// does block I/O, and the recorder answers it `Deferred`).
+/// Below the real-time band. The durable nonce-floor write may wait on the medium.
+/// A real-time task does not do block I/O. The recorder answers that task with `Deferred`.
 #[cfg(feature = "estop-ingress-release")]
 const RELEASE_WORKER_PRIORITY: u32 = azos_sched::DEFAULT_PRIORITY;
 
-/// The task phase (`BootHook::Tasks`): create the release worker.
+/// Task-phase hook (`BootHook::Tasks`): start the release worker.
 #[cfg(feature = "estop-ingress-release")]
 pub fn create_release_worker(_: azos_ext_api::EnableLine) {
     azos_sched::task_create("estop-release", release_worker, 0, RELEASE_WORKER_PRIORITY);
     azos_records::kprintln!("[SCHED] Created estop-release task (prio {})", RELEASE_WORKER_PRIORITY);
 }
 
-/// Hand the pass's release to the worker and wake it. One at a time: the gap
-/// keeps them a second apart, and one that finds the last still waiting is
-/// refused as inside the gap.
+/// Hand the pass's release to the worker and wake it. The gap keeps releases a second apart. One that finds the last still waiting is refused as inside the gap.
 #[cfg(feature = "estop-ingress-release")]
 fn post_release(candidate: (Src, az::Release)) {
     let taken = {
@@ -463,11 +432,8 @@ fn release_worker(_: usize) {
     }
 }
 
-/// A release the pass handed over: the operator's warrant verified and handed
-/// to the one release rule, in the worker. One Ed25519 verification and the
-/// durable write of the nonce floor, at most once per Kconfig
-/// `ESTOP_INGRESS_RELEASE_GAP_MS`, and only for a frame whose tag verified
-/// under the current arming; a stop since then makes it a race.
+/// The worker checks the operator's warrant and hands it to the one release rule. One Ed25519 check and the durable nonce-floor write, at most once per `ESTOP_INGRESS_RELEASE_GAP_MS`.
+/// Only a frame whose tag verified under the current arming. A stop since then is a race.
 #[cfg(feature = "estop-ingress-release")]
 fn release(src: Src, r: &az::Release) {
     use azos_actuation::logger::{log_safety_violation_durable, SAFETY_ESTOP};

@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `debounce.rs` (the kill switch's debounce) on the host.
-//!
-//! The canary is the old reader: `sys-wdt`'s 500 ms poll kept one flag
-//! (`estop_pin_was_pressed`) and called every inactive sample a release, so a
-//! contact that bounced on release was a second press and a second durable
-//! record. [`OldPoll`] is that flag, verbatim; each test that the new machine
-//! passes on chatter is run against it too and must fail there.
+//! The canary is the old one-flag reader: an inactive sample cleared the press, so a bouncing release counted again.
 
 use super::debounce::{Debounce, Step};
 
@@ -48,8 +42,7 @@ fn presses(l: &mut dyn Line, samples: &[(u64, bool)]) -> usize {
 
 const WINDOW: u64 = 5_000;
 
-/// A press, a release that bounces three times inside the window, then
-/// stable: one press.
+/// Press, then three bounces inside the window, then stable.
 const BOUNCING_RELEASE: &[(u64, bool)] = &[
     (100, true),
     (10_000, false),
@@ -74,7 +67,7 @@ fn a_bouncing_release_is_one_press() {
 
 #[test]
 fn canary_the_old_poll_counts_each_bounce_as_a_press() {
-    // Discriminates: the same samples were three records under the old flag.
+    // Those samples were three records under the old flag.
     assert_eq!(presses(&mut OldPoll { was_pressed: false }, BOUNCING_RELEASE), 3);
 }
 
@@ -92,8 +85,7 @@ fn a_release_one_tick_short_of_the_window_is_still_the_same_press() {
 
 #[test]
 fn a_line_already_active_when_armed_is_a_press_without_an_edge() {
-    // The arm-time sample: a switch held while the kernel arms the line gives
-    // the controller no edge to report.
+    // Held while the line is armed: the controller reports no edge.
     let mut d = Debounce::new(WINDOW);
     assert_eq!(d.observe(0, true), Step::Press);
 }
@@ -130,10 +122,7 @@ fn a_wrapping_clock_still_ends_the_window() {
     assert_eq!(presses(&mut Debounce::new(WINDOW), &s), 2);
 }
 
-/// The kill switch reads `Switch::pressed` on every pass (its held condition,
-/// `azos_actuation::estop::Held::KillSwitch`): pressed from the first active
-/// sample, still pressed while held and through the release window, released
-/// only after the window of stable inactivity.
+/// Kill-switch held is `Switch::pressed` (`azos_actuation::estop::Held::KillSwitch`).
 #[test]
 fn a_switch_reads_pressed_while_held_and_through_its_release_window() {
     let mut s = super::debounce::Switch::new(true, 100);

@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! EL2 entry of the primary and of a PSCI-started secondary, and the vector table, in asm.
+//! EL2 entry of the primary and of a PSCI-started secondary, plus the vector table. Assembly.
 
 use super::{MAX_PES, STACK_SIZE};
+
+// The asm names this symbol only when `entry-count` is on. The other build just needs some symbol.
+#[cfg(feature = "entry-count")]
+use crate::state::ENTRIES as COUNTER;
+#[cfg(not(feature = "entry-count"))]
+use crate::state::HYP as COUNTER;
 
 core::arch::global_asm!(
     r#"
@@ -210,6 +216,14 @@ _hyp_sync_lower:
     mrs     x1, ELR_EL2
     add     x1, x1, #4
     msr     ELR_EL2, x1
+.if {entry_count}
+    adrp    x0, {entries}                // one more EL2 entry served (the frame restores x0-x2)
+    add     x0, x0, :lo12:{entries}
+1:  ldxr    x1, [x0]
+    add     x1, x1, #1
+    stxr    w2, x1, [x0]
+    cbnz    w2, 1b
+.endif
     ldp     x0, x1, [sp, #0]
     ldr     x2, [sp, #16]
     add     sp, sp, #256
@@ -248,5 +262,7 @@ _hyp_el2_fault:
     rt_mask = const super::sysreg::RT_MASK,
     ttbr0_lo = const super::sysreg::TTBR0_WRITE_ESR & 0xffff,
     ttbr0_hi = const super::sysreg::TTBR0_WRITE_ESR >> 16,
+    entry_count = const cfg!(feature = "entry-count") as u32,
+    entries = sym COUNTER,
     br_canary = const cfg!(feature = "hyp-bhb-br-canary") as u32,
 );

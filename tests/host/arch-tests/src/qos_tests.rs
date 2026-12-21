@@ -88,6 +88,21 @@ mod x86 {
     }
 
     #[test]
+    fn flush_docs_cover_both_queries() {
+        let source = include_str!("../../../../arch/x86_64/src/ext/qos.rs");
+        assert!(source.contains("Pass `true` for both flags to report hardware support"));
+        assert!(source.contains("`X86_IBPB` and `X86_L1D_FLUSH` allowances to select the enabled mechanisms"));
+    }
+
+    #[test]
+    fn rdt_docs_allow_boot_detection() {
+        let source = include_str!("../../../../arch/x86_64/src/ext/qos.rs");
+        let config = include_str!("../../../../config/arch/Kconfig.isa-x86_64");
+        assert!(source.contains("Pass `None` when `X86_RDT` disables use of the detected capabilities"));
+        assert!(config.contains("n: read CPUID at boot but leave RDT unused"));
+    }
+
+    #[test]
     fn rdt_masks_follow_the_plan() {
         let p = Plan::new();
         let mut w = Vec::new();
@@ -113,13 +128,39 @@ mod x86 {
     }
 }
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host tests exercise MPAM policy without programming hardware")]
 #[path = "../../../../arch/aarch64/src/ext/qos.rs"]
 mod a64_qos;
 
 mod a64 {
     use super::*;
     use super::a64_qos::*;
+
+    const QOS_SOURCE: &str = include_str!("../../../../arch/aarch64/src/ext/qos.rs");
+
+    #[test]
+    fn qos_docs_name_disable_settings() {
+        for (setting, function) in [
+            ("`CONFIG_A64_MPAM_NEVER`", "pub fn dt_spec("),
+            ("`CONFIG_A64_SPECRES_NEVER`", "pub fn select("),
+        ] {
+            let (before_function, _) = QOS_SOURCE.split_once(function).unwrap();
+            let (_, docs) = before_function.rsplit_once("\n\n").unwrap();
+            assert!(
+                docs.contains(setting),
+                "AArch64 QoS Rustdoc for {function} must name {setting}"
+            );
+        }
+    }
+
+    #[test]
+    fn specres_docs_report_rctx_execution() {
+        let (before_flush, _) = QOS_SOURCE.split_once("pub fn flush(").unwrap();
+        let (_, docs) = before_flush.rsplit_once("\n\n").unwrap();
+        assert!(docs.contains("`BRANCH` means the RCTX sequence ran through its barriers"));
+        assert!(docs.contains("Predictor state can remain"));
+        assert!(!docs.contains("Drop predictions"));
+    }
 
     #[test]
     fn mpam_id_fields() {
@@ -163,7 +204,7 @@ mod a64 {
     }
 }
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host tests exercise CBQRI policy without programming hardware")]
 #[path = "../../../../arch/riscv/src/ext/qos.rs"]
 mod rv_qos;
 
@@ -179,7 +220,7 @@ mod rv {
     }
 
     #[test]
-    fn cbqri_window_holds_every_mask_word() {
+    fn cbqri_window_holds_all_masks() {
         assert_eq!((window_end(1), window_end(64), window_end(65), window_end(96)), (0x28, 0x28, 0x30, 0x30));
         assert_eq!(window_end(u16::MAX), 0x20 + 8 * 1024);
         let mut win = [0u64; 6];

@@ -1,28 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Fill, blit and scale over [`Sink`] rows.
-//!
-//! The scale is the rational `num / den` of device pixels per source pixel
-//! (an output at integer HiDPI factor `num` showing a buffer of factor `den`),
-//! sampled by nearest neighbour: destination pixel `d`, counted from the
-//! layer's origin, shows source pixel `floor(d * den / num)`. That is exact
-//! integer arithmetic with no rounding to choose, a pixel row is walked with
-//! two adders instead of a division per pixel, and the source pixels a damage
-//! rectangle changes are the destination pixels [`dst_range`] names.
+//! Nearest neighbour. Scale is `num / den` device pixels per source pixel
+//! (HiDPI factor `num` showing a buffer of factor `den`).
+//! Destination pixel `d`, counted from the layer's origin, shows source
+//! pixel `floor(d * den / num)`.
 
 use crate::image::{Sink, Source};
 use crate::pixel::{mix, Px, Rgb565, Xrgb, Format};
 use azos_devif::display::Rect;
 
-/// The destination pixels (counted from the layer's origin) that show source
-/// pixels `a..b`: `ceil(a * num / den) .. ceil(b * num / den)`.
+/// Device pixels, from the layer's origin, that show source pixels `a..b`:
+/// `ceil(a * num / den) .. ceil(b * num / den)`.
 pub fn dst_range(a: u32, b: u32, num: u32, den: u32) -> (u32, u32) {
     let up = |v: u32| (v as u64 * num as u64).div_ceil(den as u64) as u32;
     (up(a), up(b))
 }
 
-/// Paint `rect` of `sink` with `rgb`. Rows the sink cannot give are added to
-/// `missing`.
+/// Paint `rect` of `sink` with `rgb`. Rows the sink cannot give count in `missing`.
 pub fn fill<K: Sink + ?Sized>(sink: &mut K, rect: Rect, rgb: u32, missing: &mut u32) {
     if rect.is_empty() {
         return;
@@ -47,13 +41,9 @@ pub fn fill<K: Sink + ?Sized>(sink: &mut K, rect: Rect, rgb: u32, missing: &mut 
     }
 }
 
-/// `src` shown at `num / den` with its top left at device pixel
-/// (`origin_x`, `origin_y`), cut to `clip` (the part of `clip` the image does
-/// not reach is left alone). Rows either side cannot give are added to
-/// `missing`.
-///
-/// `clip` lies inside the image's span on the screen and `src` is as large as the
-/// layer says: the caller checked both.
+/// Rows either side cannot give count in `missing`.
+/// `clip` lies inside the image's on-screen span, and `src` is as large as
+/// the layer says. The caller checked both.
 pub(crate) fn blit_scaled<K: Sink + ?Sized>(
     sink: &mut K,
     clip: Rect,
@@ -65,8 +55,7 @@ pub(crate) fn blit_scaled<K: Sink + ?Sized>(
     let (num, den) = (num as i64, den as i64);
     let (sf, df) = (src.format(), sink.format());
     let (x0, x1) = (clip.x as i64, clip.x as i64 + clip.w as i64);
-    // Where the first column of the clip lands in the source, and the remainder
-    // the adders carry.
+    // Source column of the clip's first pixel, and the remainder carried into the row.
     let rel0 = if cfg!(feature = "canary-scale-origin") { 0 } else { x0 - origin.0 };
     let sx0 = (rel0 * den / num) as usize;
     let acc0 = (rel0 * den % num) as u32;
@@ -100,8 +89,8 @@ pub(crate) fn blit_scaled<K: Sink + ?Sized>(
     }
 }
 
-/// One row: destination pixels `cols` from source pixel `sx`, `acc` the part
-/// of a destination step already taken.
+/// Write destination pixels `cols`, starting at source pixel `sx`.
+/// `acc` is the remainder already spent toward the next source pixel.
 #[inline(always)]
 fn row<D: Px, S: Px>(dst: &mut [u8], src: &[u8], cols: (usize, usize), mut sx: usize, mut acc: u32, (num, den): (u32, u32)) {
     for x in cols.0..cols.1 {
@@ -114,8 +103,8 @@ fn row<D: Px, S: Px>(dst: &mut [u8], src: &[u8], cols: (usize, usize), mut sx: u
     }
 }
 
-/// A straight-alpha ARGB image (`0xAARRGGBB`, `w` x `h`, row after row) laid
-/// over `sink` with its top left at (`x`, `y`) on the screen, cut to `clip`.
+/// Lay a straight-alpha ARGB image over `sink` at (`x`, `y`), cut to `clip`.
+/// Pixels are `0xAARRGGBB`, `w` by `h`, row after row.
 pub(crate) fn blend_argb<K: Sink + ?Sized>(
     sink: &mut K,
     clip: Rect,

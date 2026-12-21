@@ -32,6 +32,7 @@ and the text of `echo`/`printf` are not commands.
 
 import os
 import re
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
@@ -219,7 +220,9 @@ def main(argv):
     if "--self-test" in argv:
         return self_test()
     if "--fix" in argv:
-        for rel in azos_tools.gate_sources():
+        for rel in [*azos_tools.gate_sources(), *azos_tools.gate_pieces()]:
+            if rel == azos_tools.GATE_MAIN and os.path.exists(os.path.join(ROOT, azos_tools.GATE_TEMPLATE)):
+                rel = azos_tools.GATE_TEMPLATE
             p = os.path.join(ROOT, rel)
             text = open(p, encoding="utf-8").read()
             new = fix_text(text)
@@ -227,6 +230,8 @@ def main(argv):
                 open(p, "w", encoding="utf-8").write(new)
             n = sum(1 for a, b in zip(text.split("\n"), new.split("\n")) if a != b)
             print(f"feature_source_lint --fix: {n} lines of {rel} rewritten")
+        if os.path.exists(os.path.join(ROOT, azos_tools.GATE_TEMPLATE)):
+            subprocess.run([sys.executable, os.path.join(ROOT, "tools/gate/gen_driver.py"), "--write"], check=True)
     bad = check()
     for rel, no, l in bad:
         print(f"{rel}:{no}: a kernel build names --features by hand (Kconfig is the only "

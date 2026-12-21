@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `az_bind <isa> <object> <name> <window base> <window size> <page>`: the
-//! binding record of a module object (`azos_azmod::binding`), in hex on
-//! stdout, for `tools/build/az_module.py` to put in front of the object
-//! before it signs. Each slot is placed and relocated by the same code a host
-//! loads with (`azos_azmod::bind_slot`), so the digests are the ones the
-//! kernel compares at DOMAIN_MODULE_MAP_X. A module that allows the kernel
-//! must have the same text in every slot (the kernel loads it elsewhere).
+//! Hex binding record for `az_module.py` to prepend before signing. `bind_slot` is what the kernel compares at DOMAIN_MODULE_MAP_X.
 
 use azos_azmod::binding::{Binding, Slot, SLOTS};
 use azos_relobj::Isa;
@@ -39,8 +33,7 @@ fn main() {
         let (mut text, mut data) = (vec![0u8; window.1 as usize / SLOTS], vec![0u8; window.1 as usize / SLOTS]);
         *s = azos_azmod::bind_slot(&obj, isa, window, i, &mut text, &mut data).unwrap_or_else(|e| die(&format!("slot {i}: {e:?}")));
     }
-    // A module the kernel may load runs where its slots' text is the same:
-    // relocated anywhere else, as far from its data, it must still match.
+    // A module the kernel may load must match in every slot, relocated anywhere, far from its data.
     let kernel = azos_azmod::admit(&obj, isa, azos_drvkit::az::place::KERNEL, u32::MAX).is_ok();
     if kernel && slots.iter().any(|s| s.digest != slots[0].digest) {
         die("the text differs between slots: not relative to itself and its data, so ring 0 would refuse it");

@@ -17,6 +17,7 @@ mod persist;
 pub(crate) mod qos;
 pub(crate) use persist::recover_persistent_state;
 mod entropy;
+pub(crate) mod measure;
 pub(crate) use entropy::*;
 #[cfg(feature = "tpm")]
 pub(crate) mod tpm;
@@ -52,8 +53,6 @@ mod inspect;
 #[cfg(feature = "inspect")]
 mod inspect_metrics;
 #[cfg(feature = "inspect")]
-mod inspect_tasks;
-#[cfg(feature = "inspect")]
 mod inspect_views;
 #[cfg(feature = "inspect")]
 pub(crate) use inspect::install_inspect;
@@ -88,13 +87,10 @@ pub(crate) use launch::*;
 pub(crate) mod pagecache;
 mod blk_irq;
 pub(crate) use blk_irq::*;
-#[cfg(feature = "nvme")]
-mod nvme;
-#[cfg(feature = "nvme")]
-pub(crate) use nvme::*;
-#[cfg(feature = "ahci")]
+pub(crate) mod irq_host;
+#[cfg(all(feature = "ahci", feature = "boot-selftests"))]
 mod ahci;
-#[cfg(feature = "ahci")]
+#[cfg(all(feature = "ahci", feature = "boot-selftests"))]
 pub(crate) use ahci::*;
 #[cfg(feature = "usb-host")]
 pub(crate) mod usb;
@@ -139,16 +135,10 @@ pub(crate) use network::start_network;
 mod security;
 pub(crate) use security::report_security;
 pub(crate) mod keys;
-// The host suite includes this file over its own copy of the engine, under this name.
-#[cfg(feature = "pkg-boot-apply")]
-use azos_fs::azvol as engine;
 mod azvol;
 pub(crate) use azvol::{fat32_check_report, install_azvol};
 #[cfg(feature = "fs-ext4-ring3")]
 pub(crate) mod ext4;
-mod azvol_key;
-#[cfg(feature = "pkg-boot-apply")]
-mod pkg_apply;
 #[cfg(feature = "pkg-boot-apply")]
 pub(crate) mod pkg_boot;
 #[cfg(all(feature = "pkg-boot-apply", not(feature = "boot-slots")))]
@@ -173,6 +163,8 @@ mod blk_ktests;
 mod ext_ktests;
 #[cfg(feature = "ktest")]
 mod qos_ktests;
+#[cfg(feature = "ktest")]
+mod contain_ktests;
 #[cfg(all(feature = "ktest", not(feature = "use-robot")))]
 mod effect_ktests;
 mod board;

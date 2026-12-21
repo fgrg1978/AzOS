@@ -3,14 +3,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! Barometer driver — BMP280 over I2C.
-//!
-//! The chip logic is [`chip`], written over an `I2cCall` and free of kernel
-//! functions; this file is the kernel's host of it: the one barometer's bus
-//! and address, the calibration it keeps between reads and the acquisition
-//! stamp.
-//!
-//! Phase G1.
+//! BMP280 over I2C. [`chip`] is the chip, over an `I2cCall`, with no kernel calls.
+//! This file hosts the one barometer: bus, address, calibration kept across reads, and the acquisition stamp.
 
 pub mod chip;
 
@@ -31,10 +25,7 @@ static BARO_ADDR:  AtomicU8   = AtomicU8::new(BMP280_ADDR);
 static BARO_READY: AtomicBool = AtomicBool::new(false);
 static BARO_CALIB: SpinLock<Calib> = SpinLock::new(Calib::ZERO);
 
-/// Initialize the BMP280 on the given I2C bus/address.
-///
-/// Verifies chip_id (0x58), reads calibration data, configures forced mode.
-/// Returns `true` if initialization succeeded.
+/// Chip id 0x58, then calibration and forced mode. `true` when that succeeds.
 pub fn baro_init(bus: u8, addr: u8) -> bool {
     let (chip, id) = match Bmp280::probe(port(bus, addr)) {
         Ok(found) => found,
@@ -66,18 +57,13 @@ pub fn baro_init(bus: u8, addr: u8) -> bool {
     true
 }
 
-/// Read pressure and temperature with BMP280 compensation formulas.
-///
-/// Returns calibrated pressure (Pa) and temperature (centi-degrees C).
-/// Uses the integer compensation algorithm from the BMP280 datasheet.
+/// Calibrated pressure (Pa) and temperature (centi-degrees C), datasheet integer compensation.
 pub fn baro_read() -> Option<BaroData> {
     baro_read_stamped().map(|(d, _)| d)
 }
 
-/// [`baro_read`] and its acquisition time: the timebase counter
-/// (`timebase::now()`, ticks) read right after the data-register burst
-/// returned, in the driver, so a consumer ages the value from the read and
-/// not from its own delivery.
+/// [`baro_read`] plus `timebase::now()` ticks, taken right after the data-register burst.
+/// A consumer ages the sample from that read, not from when it is delivered.
 pub fn baro_read_stamped() -> Option<(BaroData, u64)> {
     let bus   = BARO_BUS.load(Ordering::Relaxed);
     let addr  = BARO_ADDR.load(Ordering::Relaxed);
@@ -92,7 +78,6 @@ pub fn baro_read_stamped() -> Option<(BaroData, u64)> {
     Some((chip::compensate(&cal, &raw), acq))
 }
 
-/// Print barometer status info.
 pub fn baro_info() {
     let bus   = BARO_BUS.load(Ordering::Relaxed);
     let addr  = BARO_ADDR.load(Ordering::Relaxed);

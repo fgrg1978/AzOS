@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# sched: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+config/axes/Kconfig.rt	sched
+crates/core/{sched,sched-core,sync,percpu}/**	sched
+kernel/src/boot/{sched_init,smp,sched_ktests,freezer_ktests,percpu,sysimage}.rs	sched
+kernel/src/boot/{sched,sync,rt}/**	sched
+kernel/src/tasks/{create,place,system}.rs	sched
+tools/lint/task_place_lint*	sched
+tests/host/{sched-policy,sched-wake,sync,percpu,micro}-tests/**	sched
+kernel/src/tasks/Kconfig.tasks	sched
+Documentation/scheduler.md	sched
+micro/**	sched
+kernel/src/rt_smoke.rs	sched
+kernel/src/rt_util_smoke.rs	sched
+kernel/src/lat_smoke.rs	sched
+kernel/src/lat_trace.rs	sched
+kernel/src/prof.rs	sched
+config/kernel/Kconfig.micro	sched
+tools/build/micro_topology.py	sched
+tools/gate/rows/sched.{sh,tsv,d/**}	sched
+tools/lint/areas/sched/**	sched

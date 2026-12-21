@@ -288,6 +288,9 @@ fn fork_clone_twinned(parent: SpaceRef, child: SpaceRef) -> Result<usize, MapErr
         // A shared file's pages stay in the cache. A physical range is inherited when its record says so.
         for m in buf[..n].iter().filter(|m| m.inherited()) {
             let mut cm = *m;
+            if cfg!(feature = "file-lease-child-unshared-canary") {
+                cm.lease = crate::mapping::NO_LEASE;
+            }
             let mut made = None;
             if let Backing::Anon { obj } = m.backing {
                 // SAFETY: a mapping of the parent names it (above).
@@ -374,11 +377,19 @@ fn count_files(child: SpaceRef, buf: &mut [Mapping; FORK_BATCH]) {
             return;
         }
         for m in &buf[..n] {
-            if let Backing::File { obj, .. } = m.backing {
-                memobj::memobj_paged_region_add_ref(obj);
+            if let Backing::File { .. } = m.backing {
+                count_file(m);
             }
         }
         at += n;
+    }
+}
+
+/// The child's copy of a file record holds the page cache's object and, for a private mapping, the lease it reads under.
+fn count_file(m: &Mapping) {
+    if let Backing::File { obj, .. } = m.backing {
+        memobj::memobj_paged_region_add_ref(obj);
+        lease_hold(m.lease, LeaseOp::Take);
     }
 }
 
@@ -437,10 +448,10 @@ fn clone_objects(parent: SpaceRef, child: SpaceRef, buf: &mut [Mapping; FORK_BAT
                     let (po, co) = unsafe { (anon_obj::get(obj), anon_obj::get(anon_obj::get(obj).twin())) };
                     clone_slots(parent, child, m, po, co, c)?;
                 }
-                Backing::File { obj, .. } => {
+                Backing::File { .. } => {
                     vmm::for_each_leaf_in(child.root(), m.start, m.end, |_, _| c.frames += 1);
                     if LATE_FILE_COUNTS {
-                        memobj::memobj_paged_region_add_ref(obj);
+                        count_file(m);
                     }
                 }
                 Backing::Obj { .. } | Backing::Phys { .. } => {}
@@ -548,7 +559,7 @@ fn read_batch(parent: SpaceRef, po: &anon_obj::AnonObj, first: usize, out: &mut 
 }
 
 /// Parent slot words into the child. `Err((k, _))`: pages `k..` were not given, and their references are the caller's.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per input of a clone batch")]
 #[inline(never)]
 fn clone_batch(
     proot: usize,
@@ -682,6 +693,15 @@ pub fn shim_set_install_hook(hook: Option<fn()>) {
     *INSTALL_HOOK.lock() = hook;
 }
 
+/// Host suites only: run once a fault's leaf is published, before its flush.
+#[cfg(not(target_os = "none"))]
+pub(super) static PUBLISHED_HOOK: SpinLock<Option<fn()>> = SpinLock::new(None);
+
+#[cfg(not(target_os = "none"))]
+pub fn shim_set_published_hook(hook: Option<fn()>) {
+    *PUBLISHED_HOOK.lock() = hook;
+}
+
 /// Ranges the fork walk leaves alone, in address order. Anonymous and inherited physical ranges are [`fork_clone`]'s (`true` builds the child's leaf table). Shared frames stay with their owner.
 pub(crate) fn passed_ranges(r: SpaceRef) -> Result<alloc::vec::Vec<crate::cow::PassedRange>, MapError> {
     let mut out = alloc::vec::Vec::new();
@@ -697,6 +717,22 @@ pub(crate) fn passed_ranges(r: SpaceRef) -> Result<alloc::vec::Vec<crate::cow::P
         );
     }
     Ok(out)
+}
+
+/// Calls `f` with the lease group of each private file record of `r`. `false` from `f` stops the walk and is returned.
+pub fn lease_groups(r: SpaceRef, mut f: impl FnMut(u32) -> bool) -> bool {
+    let mut buf = [Mapping::anon(0, 0, false, 0, 0); FORK_BATCH];
+    let mut at = 0;
+    loop {
+        let n = mappings_from(r, at, &mut buf);
+        if n == 0 {
+            return true;
+        }
+        if !buf[..n].iter().filter(|m| m.lease != NO_LEASE).all(|m| f(m.lease)) {
+            return false;
+        }
+        at += n;
+    }
 }
 
 /// Records [`fork_clone`] copies at a time.
@@ -749,6 +785,7 @@ fn close_records(r: SpaceRef, files_counted: bool) {
                 }
                 if files_counted {
                     memobj::memobj_paged_region_drop_ref(obj);
+                    lease_hold(m.lease, LeaseOp::Drop);
                 }
             }
             Backing::Obj { .. } | Backing::Phys { .. } => unmap_shared(r.root(), m.start, m.end),

@@ -11,7 +11,7 @@ fn entries_are_split_by_each_providers_cells() {
     b.begin("osc").cells("#clock-cells", &[0]).ph(1).end();
     b.begin("ctl").cells("#clock-cells", &[1]).ph(2).end();
     b.begin("big").cells("#clock-cells", &[2]).ph(3).end();
-    // osc (0 cells), ctl 12, a placeholder, big 7 8, ctl 99.
+    // The zero phandle is a placeholder and still occupies a position in the parallel names list.
     b.begin("dev")
         .cells("clocks", &[1, 2, 12, 0, 3, 7, 8, 2, 99])
         .strs("clock-names", &["a", "b", "", "d", "e"])
@@ -55,14 +55,12 @@ fn a_provider_without_its_cells_property_is_a_bad_spec() {
     let fdt = Fdt::parse(&blob).unwrap();
     let dev = by_path(&fdt, "/dev").unwrap();
     assert_eq!(consumer::entry(&fdt, dev, "clocks", "#clock-cells", 0).unwrap_err(), Error::BadSpec);
-    // A phandle that is not in the tree.
     let mut b = Builder::new();
     b.begin("dev").cells("clocks", &[42]).end();
     let blob = b.finish();
     let fdt = Fdt::parse(&blob).unwrap();
     let dev = by_path(&fdt, "/dev").unwrap();
     assert_eq!(consumer::entry(&fdt, dev, "clocks", "#clock-cells", 0).unwrap_err(), Error::NotFound);
-    // A specifier cut short.
     let mut b = Builder::new();
     b.begin("ctl").cells("#clock-cells", &[2]).ph(2).end();
     b.begin("dev").cells("clocks", &[2, 1]).end();

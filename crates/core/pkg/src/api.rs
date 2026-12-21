@@ -1,14 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Interface names and levels a package's `[api]` is checked against
-//! ([`crate::Device::api`]).
-//!
-//! The ring-3 installer (`userspace/services/pkgd`) and the kernel boot apply
-//! (`kernel/src/boot/pkg_apply.rs`) both judge from this table. Kernel-hosted
-//! levels come from `<Name>Idl::LEVEL`. `Decisions`, `Names`, `Packages` and
-//! `Terminal` live in crates the kernel does not link, so their levels are
-//! copied into [`USER_SERVED`]. `pkgd` (at compile time) and the host suite
-//! compare that copy with the libraries.
+//! Both admission paths use this interface table. `pkgd` checks [`USER_SERVED`] against its linked IDLs at compile time.
 
 use azos_devif as d;
 
@@ -35,8 +27,8 @@ pub struct UserServed {
 pub fn device_api() -> [(&'static str, u32); COUNT] {
     let u = USER_SERVED;
     [
-        ("Block", d::BlockIdl::LEVEL as u32),
         ("Behavior", d::families::BehaviorIdl::LEVEL as u32),
+        ("Block", d::BlockIdl::LEVEL as u32),
         ("Config", d::families::ConfigIdl::LEVEL as u32),
         ("Decisions", u.decisions),
         ("Entropy", d::EntropyIdl::LEVEL as u32),

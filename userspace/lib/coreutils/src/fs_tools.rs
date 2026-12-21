@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The tools that name files: cp mv rm mkdir rmdir touch stat du df find.
 
 use crate::argp::{parse_u64, Argp, Item};
 use crate::date::put_datetime;
@@ -10,7 +9,6 @@ use crate::path::{base_name, PathBuf};
 use crate::util::*;
 use crate::walk::{Ev, Walk, DEPTH};
 
-/// The operands of a tool, at most.
 pub const OPERANDS_MAX: usize = 16;
 
 fn kind_of<H: Host>(h: &mut H, p: &PathBuf) -> Result<Kind, Error> {
@@ -58,8 +56,7 @@ fn copy_file<H: Host>(h: &mut H, from: &PathBuf, to: &PathBuf, buf: &mut [u8]) -
     r
 }
 
-/// `from` (a file or a tree) copied to `to`, which does not exist yet or is
-/// a file being replaced.
+/// `to` is missing, or a file this call replaces.
 fn copy_tree<H: Host>(h: &mut H, from: &PathBuf, kind: Kind, to: &PathBuf, buf: &mut [u8]) -> Result<(), Error> {
     if kind == Kind::File {
         return copy_file(h, from, to, buf);
@@ -86,8 +83,7 @@ fn copy_tree<H: Host>(h: &mut H, from: &PathBuf, kind: Kind, to: &PathBuf, buf: 
     Ok(())
 }
 
-/// Remove `p` and everything under it. Failures are said and counted, the
-/// rest still goes.
+/// Failures are said and counted; the rest of the tree still goes.
 fn remove_tree<H: Host>(h: &mut H, tool: &[u8], p: &PathBuf, kind: Kind) -> i32 {
     let mut status = OK;
     let mut walk = Walk::new(*p, kind);
@@ -122,8 +118,6 @@ fn remove_tree<H: Host>(h: &mut H, tool: &[u8], p: &PathBuf, kind: Kind) -> i32 
     status
 }
 
-/// Where `src` goes under `dest`: inside it when it is a directory, else
-/// `dest` itself.
 fn target_of<H: Host>(h: &mut H, src: &PathBuf, dest: &PathBuf, many: bool) -> Result<PathBuf, Error> {
     if exists_as_dir(h, dest) {
         let mut t = *dest;
@@ -332,7 +326,7 @@ fn make_dir<H: Host>(h: &mut H, path: &PathBuf, parents: bool) -> Result<(), Err
     if !parents {
         return h.mkdir(path.as_bytes());
     }
-    // Each prefix in turn: one that is already a directory is fine.
+    // A prefix that is already a directory is fine.
     let b = path.as_bytes();
     let mut prefix = PathBuf::root();
     for part in b.split(|&c| c == b'/').filter(|c| !c.is_empty()) {
@@ -360,8 +354,8 @@ pub fn rmdir<H: Host>(h: &mut H, args: &[&[u8]], _scratch: &mut [u8]) -> i32 {
     status
 }
 
-/// Creates the files that are not there. A file that is has no time to set:
-/// the filesystem stamps a file when it is written.
+/// Creates files that are missing. An existing file has no time to set:
+/// the filesystem stamps the time when the file is written.
 pub fn touch<H: Host>(h: &mut H, args: &[&[u8]], _scratch: &mut [u8]) -> i32 {
     if args.is_empty() {
         return usage(h, b"touch", b"touch FILE...");
@@ -416,7 +410,6 @@ fn print_stat<H: Host>(h: &mut H, name: &[u8], s: &Stat) -> Result<(), Error> {
     put(h, b"\n")
 }
 
-/// `bytes` as KiB rounded up, or with a unit under `-h`.
 fn put_size<H: Host>(h: &mut H, bytes: u64, human: bool, apparent: bool) -> Result<(), Error> {
     if apparent {
         return put_u64(h, bytes);

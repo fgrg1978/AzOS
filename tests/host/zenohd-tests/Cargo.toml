@@ -9,6 +9,9 @@ description = "Host-side tests for the Zenoh gateway (userspace/services/zenohd)
 # Run with:  cd tests/host/zenohd-tests && cargo test --release
 
 [dependencies]
+azos_crypto = { path = "../../../crates/core/crypto" }
+azos_rpc = { path = "../../../userspace/lib/rpc", features = ["endpoint"] }
+azos_abi = { path = "../../../crates/core/abi" }
 azos_idl = { path = "../../../crates/core/idl" }
 azos_zenoh = { path = "../../../userspace/lib/zenoh" }
 azos_decisions = { path = "../../../userspace/lib/decisions" }

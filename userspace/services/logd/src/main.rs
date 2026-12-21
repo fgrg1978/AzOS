@@ -1,34 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `LOGD.ELF`: the sink of the kernel's records (Kconfig `KLOG`).
-//!
-//! The kernel writes its log lines, its decision records and the actuation
-//! telemetry into one region, a ring per source behind one envelope
-//! (`azos_records`, layout `azos_rings::region::record`), and grants it by the
-//! topology row `MemObj klog.ring` (`READ|MAP`). This program maps it, polls
-//! it every `LOGD_POLL_MS`, reads every ring with one reader that hands the
-//! records out oldest first (`Merge`), and appends them as text lines to a
-//! ring of files (`KLOGn.TXT`, `azos_logstore`) under the tree its row grants:
-//! one append and one `fsync` per period, never one per line. It holds no
-//! other authority: it cannot write the region, and it has no endpoint to
-//! serve and none to call. The toolbox's `log` reads the files.
-//!
-//! Nothing here waits on the kernel and the kernel never waits on this: a
-//! ring overwrites its oldest record, and a period in which a ring lapped the
-//! reader writes a `lost` line saying how many. A record whose envelope names
-//! a stale sequence is dropped and counted (a `stale` line). A write the
-//! volume refuses puts the reader back where it was, so the next period
-//! offers the same records again (the rings are the buffer).
-//!
-//! A start that finds nothing to do (no region granted, one of another layout,
-//! no directory) says so and exits 0: the supervisor restarts a failure, and a
-//! restart would find the same.
-//!
-//! Real-time tasks never do block I/O (owner rule): this program runs at the
-//! tools' priority, far from the real-time band.
+//! Sink for `MemObj klog.ring` (`READ|MAP`). One append and one `fsync` per period, never one per line, under the directory the row grants. It cannot write the region, and it has no endpoint.
+//! The kernel never waits on this, and this never waits on it. A ring that laps the reader writes a `lost` line saying how many. A stale sequence is dropped and counted.
+//! A write the volume refuses puts the reader back, so the next period offers the same records again (the rings are the buffer).
+//! Nothing to sink exits 0: the supervisor restarts a failure, and a restart would find the same. Block I/O runs at the tools' priority, off the real-time band.
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 use azos_libsys as sys;
 use sys::targets::Dir;
@@ -37,14 +19,14 @@ use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::ptr::{addr_of, addr_of_mut};
 
+mod batch;
 mod keep;
 
 use azos_logstore::stall::Stall;
 use azos_logstore::store::{Files, Store, Vol, START_FRESH};
 use azos_logstore::wire;
 use keep::{Keep, Sample, SAMPLE_BYTES};
-// The record substrate's reader, named by path (the seccomp scanner reads
-// `use sys::` lists as function imports).
+// Type aliases, not `use sys::`: the seccomp scanner reads those lists as function imports.
 type Envelope = sys::record::Envelope;
 type Merge<const P: usize> = sys::record::Merge<P>;
 type Region = sys::record::Region;
@@ -55,7 +37,6 @@ const SOURCE_TELEMETRY: u8 = sys::record::SOURCE_TELEMETRY;
 const SOURCE_SECURITY: u8 = sys::record::SOURCE_SECURITY;
 use wire::{Record, LINE_MAX};
 
-/// Telemetry budgets tracked in a period (Kconfig `LOGD_TELEMETRY_KEYS`).
 const KEYS: usize = azos_limits::LOGD_TELEMETRY_KEYS as usize;
 
 /// Payload bytes the reader keeps per ring: the largest, the kernel log's.
@@ -65,14 +46,12 @@ const PAYLOAD: usize = wire::PAYLOAD_BYTES;
 /// Bytes of one batch: the lines a period's write carries at most.
 const BATCH: usize = 4096;
 
-/// The volume, over libsys: opens are beneath the row's own directory, the
-/// `/fat` tree it may write.
+/// Opens stay under the row's directory, the `/fat` tree it may write.
 struct SysVol {
     root: CapRef<'static, Dir>,
 }
 
 impl SysVol {
-    /// `KLOGn.TXT\0` for `name`.
     fn path(name: &[u8]) -> ([u8; 32], usize) {
         let mut p = [0u8; 32];
         p[..name.len()].copy_from_slice(name);
@@ -114,9 +93,7 @@ impl Vol for SysVol {
 fn map_ack() -> Option<&'static azos_seclog::ack::Page> {
     let (base, bytes) = map_region(azos_abi::cap::SHM_KLOG_ACK)?;
     (bytes >= core::mem::size_of::<azos_seclog::ack::Page>() && base % 8 == 0).then(|| {
-        // SAFETY: a read-write mapping of the kernel's page, held for the
-        // life of the program, large and aligned enough; every field is an
-        // atomic the kernel only reads.
+        // SAFETY: a read-write mapping of the kernel's page, held for the life of the program, large and aligned enough. Every field is an atomic the kernel only reads.
         unsafe { &*(base as *const azos_seclog::ack::Page) }
     })
 }
@@ -145,13 +122,11 @@ fn map_region(key: u32) -> Option<(usize, usize)> {
     (va > 0).then_some((va as usize, pages * sys::PAGE_SIZE))
 }
 
-/// A line `logd` itself writes: a notice, under its own module.
 fn notice(out: &mut [u8], level: u8, seq: u64, ts: u64, hz: u64, msg: &[u8]) -> usize {
     let r = Record::make(seq, ts, level, 0, 0, azos_logstore::store::STORE_MODULE, msg);
     wire::line(&r, hz, out)
 }
 
-/// Decimal digits of `v` appended to `out` at `*n`.
 fn put_dec(out: &mut [u8], n: &mut usize, mut v: u64) {
     let mut d = [0u8; 20];
     let mut i = d.len();
@@ -180,7 +155,6 @@ fn put(out: &mut [u8], n: &mut usize, b: &[u8]) {
     }
 }
 
-/// `n` in decimal after `prefix`, as a message.
 fn msg_num(prefix: &[u8], n: u64, out: &mut [u8; 96]) -> usize {
     let mut k = 0;
     put(out, &mut k, prefix);
@@ -192,10 +166,6 @@ fn word(p: &[u8], i: usize) -> u64 {
     p.get(i * 8..i * 8 + 8).map_or(0, |b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
 }
 
-/// The text of a record of another source than the kernel log (a decision
-/// record, a telemetry event): its numbers, under the module
-/// [`wire::DECISION_MODULE`] / [`wire::TELEMETRY_MODULE`]; `why` and the
-/// exporters name them.
 fn other_msg(env: &Envelope, payload: &[u8], out: &mut [u8; 160]) -> usize {
     let mut n = 0;
     if env.source == SOURCE_DECISION {
@@ -231,7 +201,6 @@ fn other_msg(env: &Envelope, payload: &[u8], out: &mut [u8; 160]) -> usize {
     n
 }
 
-/// The line of one record of the region, whatever its source.
 fn render(env: &Envelope, payload: &[u8], hz: u64, out: &mut [u8]) -> Option<usize> {
     match env.source {
         SOURCE_KLOG => {
@@ -265,81 +234,66 @@ fn env_of(s: &Sample) -> (Envelope, [u8; SAMPLE_BYTES]) {
     (env, s.payload)
 }
 
-/// The ring of `source` in the region, if it has one.
 fn ring_index(region: &Region, source: u8) -> Option<usize> {
     (0..region.rings()).find(|&i| region.ring(i).is_some_and(|r| r.source() == source))
 }
 
-/// The sink's state, in `.bss`: two readers of every ring and the batch are
-/// over half the stack the image asks for.
+/// In `.bss`: two readers of every ring and the batch are over half the stack the image asks for.
 struct SinkCell(UnsafeCell<MaybeUninit<Sink>>);
 // SAFETY: logd runs one thread, and only `run`, entered once, reaches it.
 unsafe impl Sync for SinkCell {}
 static SINK: SinkCell = SinkCell(UnsafeCell::new(MaybeUninit::uninit()));
 
-/// The sink's state: the region, the files, and how far it has read.
 struct Sink {
     vol: SysVol,
     store: Store,
     hz: u64,
-    /// The reader: a cursor per ring.
     rd: Merge<PAYLOAD>,
-    /// The reader as of the last write the files hold: a failed write puts
-    /// `rd` back to it.
+    /// The reader as of the last write the files hold. A failed write puts `rd` back to it.
     committed: Merge<PAYLOAD>,
-    /// The unfinished record the reader is waiting on.
     stall: Stall,
-    /// Which decision records reach the files.
     keep: Keep<KEYS>,
-    /// Periods whose write the volume took, up to the two that print the
-    /// marker the gate's read-back row waits for.
+    /// Periods whose write the volume took, up to the two that print the marker the gate's read-back row waits for.
     written: u32,
     batch: [u8; BATCH],
     n: usize,
-    /// The security ring, and the page where the sink says which of its
-    /// records it lost (`MemObj klog.ack`).
+    startup: usize,
+    /// The security ring, and the page where the sink says which of its records it lost (`MemObj klog.ack`).
     sec: Option<usize>,
     ack: Option<&'static azos_seclog::ack::Page>,
 }
 
 impl Sink {
-    /// The security records from `first`, `count` of them, will never be
-    /// written: say so on the page, for the kernel to declare.
+    /// These `count` security records from `first` will never be written. Say so on the page, for the kernel to declare.
     fn claim(&self, ring: usize, first: u64, count: u64) {
         if let (Some(p), true) = (self.ack, self.sec == Some(ring)) {
             p.claim(first, count);
         }
     }
 
-    /// The tick of `now`, in the region's timebase.
     fn ticks(&self) -> u64 {
         (sys::vdso_now_ns() as u128 * self.hz as u128 / 1_000_000_000) as u64
     }
 
-    /// Write the batch. False (and the reader back at the last write) when
-    /// the volume refused.
+    /// Write the batch. False, and the reader back at the last write, when the volume refused.
     fn flush(&mut self) -> bool {
         if self.n == 0 {
             self.committed = self.rd;
             return true;
         }
         let ts = self.ticks();
-        if self.store.write(&mut self.vol, &self.batch[..self.n], ts, self.hz) {
-            self.n = 0;
+        if batch::flush(&self.batch, &mut self.n, &mut self.startup, |bytes| self.store.write(&mut self.vol, bytes, ts, self.hz)) {
             self.committed = self.rd;
             if let (Some(p), Some(i)) = (self.ack, self.sec) {
                 p.next.store(self.rd.cursor(i), core::sync::atomic::Ordering::Release);
             }
             true
         } else {
-            self.n = 0;
             self.rd = self.committed;
             false
         }
     }
 
-    /// Add a notice: ring `ring`'s source, `prefix` and `count`, at that
-    /// ring's cursor.
     fn note(&mut self, ring: usize, prefix: &[u8], count: u64) {
         let name: &[u8] = match self.rd.region().ring(ring).map(|r| r.source()) {
             Some(SOURCE_KLOG) => b"klog: ",
@@ -358,14 +312,12 @@ impl Sink {
         self.n += notice(&mut self.batch[self.n..], wire::LEVEL_WARN, seq, ts, self.hz, &m[..k]);
     }
 
-    /// Is a ring other than `ring` more than half a lap past the reader?
     fn other_ring_late(&self, ring: usize) -> bool {
         (0..self.rd.region().rings()).filter(|&i| i != ring).any(|i| {
             self.rd.region().ring(i).is_some_and(|r| r.head().saturating_sub(self.rd.cursor(i)) > r.entries() / 2)
         })
     }
 
-    /// One period: everything the region has, in as few writes as fit.
     fn drain(&mut self) {
         let mut env = Envelope::default();
         let mut payload = [0u8; PAYLOAD];
@@ -393,8 +345,7 @@ impl Sink {
                 }
                 Step::Stale { ring } => self.note(ring, b"records dropped (stale sequence): ", self.rd.stale(ring)),
                 Step::Pending { ring } => {
-                    // A producer claimed it and has not finished: try again
-                    // next period, and give up on it if it never does.
+                    // A producer claimed it and has not finished. Try again next period, and give up on it if it never does.
                     let c = self.rd.cursor(ring);
                     let (head, entries) = self.rd.region().ring(ring).map_or((c, 0), |r| (r.head(), r.entries()));
                     let late = self.other_ring_late(ring);
@@ -443,17 +394,14 @@ impl Sink {
     }
 }
 
-/// `region`'s reader from every ring's oldest record, into `m`: the value is
-/// built on this frame, not on the caller's.
+/// `region`'s reader from every ring's oldest record, into `m`, built on this frame and not the caller's.
 #[inline(never)]
 fn reader_into(m: &mut MaybeUninit<Merge<PAYLOAD>>, region: Region) {
     m.write(Merge::oldest(region));
 }
 
-/// Find the files' state and set the sink up in its cell, resumed after the
-/// files' last records when it can be (true). Its own frame, not `run`'s: the
-/// files' scan and the resume's line are several KiB, and the drain never
-/// needs them.
+/// Set the sink up in its cell. True when resumed after the files' last records.
+/// Own frame, not `run`'s: the scan and the resume line are several KiB, and the drain never needs them.
 #[inline(never)]
 fn open(region: Region, root: CapRef<'static, Dir>) -> (&'static mut Sink, bool) {
     let mut vol = SysVol { root };
@@ -463,9 +411,8 @@ fn open(region: Region, root: CapRef<'static, Dir>) -> (&'static mut Sink, bool)
     let keep = Keep::<KEYS>::new(azos_limits::LOGD_DECISIONS_ALL, azos_limits::LOGD_DECISIONS_PER_SEC as u64,
         azos_limits::LOGD_TELEMETRY_PER_SEC as u64, azos_limits::LOGD_POLL_MS as u64);
     let p: *mut Sink = SINK.0.get().cast();
-    // SAFETY: one thread, and `open` is called once: nothing else reaches the
-    // cell. Field by field, in place (a `Sink` value would be built on this
-    // frame first), and the reference is taken after the last field.
+    // SAFETY: one thread, and `open` is called once, so nothing else reaches the cell.
+    // Field by field, in place (a `Sink` value would be built on this frame first), and the reference is taken after the last field.
     let sink = unsafe {
         reader_into(&mut *addr_of_mut!((*p).rd).cast(), region);
         addr_of_mut!((*p).committed).copy_from_nonoverlapping(addr_of!((*p).rd), 1);
@@ -477,15 +424,14 @@ fn open(region: Region, root: CapRef<'static, Dir>) -> (&'static mut Sink, bool)
         addr_of_mut!((*p).keep).write(keep);
         addr_of_mut!((*p).written).write(0);
         addr_of_mut!((*p).n).write(0);
+        addr_of_mut!((*p).startup).write(0);
         addr_of_mut!((*p).sec).write(ring_index(&region, SOURCE_SECURITY));
         addr_of_mut!((*p).ack).write(map_ack());
         &mut *p
     };
     let rd = &mut sink.rd;
 
-    // Resume after the files' last records when the kernel log's ring still
-    // holds the last one (the same boot): every ring after its own last line.
-    // Anything else starts every ring at its oldest record.
+    // Resume after each ring's last line only when the kernel-log ring still holds the files' last record (the same boot). Anything else starts every ring at its oldest.
     let mut resumed = false;
     if let (Some(t), Some(k)) = (&tail, ring_index(&region, SOURCE_KLOG)) {
         if let (Some(seq), Some(ring)) = (t.rec_seq(), region.ring(k)) {
@@ -520,8 +466,7 @@ fn run() -> i32 {
         say(b"logd: no klog.ring granted (Kconfig KLOG off, or the row has none)\n");
         return 0;
     };
-    // SAFETY: a read-only mapping of the kernel's region, held for the life
-    // of the program; `open` checks it is one.
+    // SAFETY: a read-only mapping of the kernel's region, held for the life of the program; `open` checks it is one.
     let Ok(region) = (unsafe { sys::record::Region::open(base as *const u8, bytes) }) else {
         say(b"logd: the klog.ring is not a record region this build reads\n");
         return 0;
@@ -533,16 +478,14 @@ fn run() -> i32 {
     let (sink, resumed) = open(region, root);
     let hz = sink.hz;
     say(b"[logd] AzOS record sink (klog.ring to KLOGn.TXT)\n");
-    // What the ring dropped before this run read it, and no earlier run
-    // wrote (the page's `next` is where the last one stopped): lost.
+    // What the ring dropped before this run read it, and no earlier run wrote (the page's `next` is where the last one stopped): lost.
     if let (Some(p), Some(i)) = (sink.ack, sink.sec) {
         let (start, before) = (sink.rd.cursor(i), p.next.load(core::sync::atomic::Ordering::Acquire));
         if start > before {
             sink.claim(i, before, start - before);
         }
     }
-    // The start line: where this run begins, so a reader of the files sees the
-    // seam (a new boot, or a restart).
+    // Where this run begins, so a reader of the files sees the seam (a new boot, or a restart).
     {
         let ts = sink.ticks();
         let seq = ring_index(&region, SOURCE_KLOG).map_or(0, |k| sink.rd.cursor(k)).saturating_sub(1);
@@ -554,6 +497,7 @@ fn run() -> i32 {
             sink.n += azos_logstore::seam_line(seq, ts, hz, &mut sink.batch[n..]);
         }
     }
+    sink.startup = sink.n;
     let period_ns = azos_limits::LOGD_POLL_MS as u64 * 1_000_000;
     let mut next = sys::vdso_now_ns() + period_ns;
     loop {

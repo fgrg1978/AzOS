@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Instruction counts under `-icount shift=0,sleep=off`.
-//! Canary `rt-band-canary` (no cap): the best-effort task gets nothing.
+//! Canary `rt-band-throttle-canary` (the band yields to a ready fair task): the runaway band task no longer owns its hart and the best-effort task runs.
 //! Canary `rt-edf-canary` (FIFO inside the level): A waits for B's 4 ms and misses.
 //! Canary `rt-cbs-canary` (no charging): X's deadline never moves, it keeps the level, A2 and C miss.
 //! Canary `rt-admit-canary` (no admission): the over-subscriptions are accepted.
-//! Canary `rt-exempt-canary` (no exemption): rt-motor is throttled with the band and the heartbeat stands still for the whole throttle (~50 ms).
+//! Canary `rt-exempt-canary` (no exemption): the stop-class probe, below the runaway, never runs.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -20,29 +20,33 @@ const CTL_PRIO: u32 = 2;
 /// Below rt-motor and flight-ctrl (8), above sys-wdt (11): the runaway does
 /// not take the control loops' hart, and every non-band task is below it.
 const RUNAWAY_PRIO: u32 = 10;
+/// The stop-class probe sits below the runaway: only its exemption lets it run.
+const PROBE_PRIO: u32 = 11;
 const BE_PRIO: u32 = 12;
 const EDF_PRIO: u32 = 4;
 const HOG_PRIO: u32 = 23;
 const SPAM_PRIO: u32 = 20;
 
 const SETTLE_MS: u64 = 1_500;
-/// Three band windows at the default 1 s.
+/// Long enough that any window-based throttle would have fired several times.
 const BAND_MS: u64 = 3_000;
 const EDF_MS: u64 = 2_000;
 const CBS_MS: u64 = 2_000;
 /// A gap longer than this between two clock reads of a measuring loop is time
 /// the loop did not run (it was preempted).
 const GAP_US: u64 = 50;
-/// Tolerance on the band's share above the cap.
-const BAND_SLACK_PPM: u64 = 20_000;
-/// The least the best-effort task must have run while the band ran away:
-/// 2 % of the time, against the 5 % the default cap leaves to everything
-/// outside the band.
-const BE_MIN_PPM: u64 = 20_000;
+/// The least the runaway band task must have run: the band is never throttled, so
+/// everything outside it (a ready fair task) gets the rest, which is only the timer tick.
+const RUNAWAY_MIN_PPM: u64 = 990_000;
+/// The most the best-effort task may have run while the band ran away.
+const BE_MAX_PPM: u64 = 10_000;
+/// The probe's 1 ms beat, over `BAND_MS`, with room for the runaway's preemption cost.
+const PROBE_MIN_BEATS: u32 = (BAND_MS as u32) / 4;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static RUNAWAY_RAN: AtomicU64 = AtomicU64::new(0);
 static BE_RAN: AtomicU64 = AtomicU64::new(0);
+static PROBE_BEATS: AtomicU32 = AtomicU32::new(0);
 static LOAD_ROUNDS: AtomicU32 = AtomicU32::new(0);
 
 /// Per measured task: jobs, misses, worst lateness and worst response time
@@ -83,7 +87,7 @@ fn ns(t: u64) -> u64 {
     ((t as u128) * 1_000_000_000u128 / TIMER_FREQ.max(1) as u128) as u64
 }
 fn isa() -> &'static str {
-    if cfg!(target_arch = "riscv64") { "riscv64" } else { "aarch64" }
+    crate::boot_hooks::ISA
 }
 
 fn block_until(deadline: u64) {
@@ -140,35 +144,24 @@ fn runaway_task(end: usize) {
     RUNAWAY_RAN.store(m.ran, Ordering::Release);
 }
 
-/// Also the observer of the safety loop: while it runs during the band's
-/// throttle, the longest stretch of its own uninterrupted running in which
-/// rt-motor's heartbeat did not move. With the exemption rt-motor (1 ms
-/// period, priority 8) preempts it every period; without it rt-motor is
-/// throttled with the band and the stretch is the whole throttle.
+/// The best-effort task, just below the band: it runs only when the band does not.
 fn be_task(end: usize) {
     let end = end as u64;
     let mut m = Meter::new();
-    let mut hb = azos_actuation::watchdog::control_heartbeat();
-    let (mut still, mut worst) = (0u64, 0u64);
     while now() < end {
-        let before = m.ran;
         m.step();
-        let h = azos_actuation::watchdog::control_heartbeat();
-        if h != hb {
-            hb = h;
-            still = 0;
-        } else {
-            still += m.ran - before;
-            worst = worst.max(still);
-        }
     }
     BE_RAN.store(m.ran, Ordering::Release);
-    HB_STILL.store(worst, Ordering::Release);
 }
 
-static HB_STILL: AtomicU64 = AtomicU64::new(0);
-/// rt-motor's period is 1 ms; while the band is throttled it must keep it.
-const HB_STILL_MAX_US: u64 = 5_000;
+/// A stop-class loop below the runaway: it beats every millisecond, and only its exemption lets it.
+fn probe_task(end: usize) {
+    let end = end as u64;
+    while now() < end {
+        PROBE_BEATS.fetch_add(1, Ordering::Relaxed);
+        block_until(now() + ms(1));
+    }
+}
 
 
 fn hog_task(_: usize) {
@@ -271,22 +264,20 @@ fn ctl_task(_: usize) {
     let t0 = now() + ms(10);
     let end = t0 + ms(BAND_MS);
     azos_sched::task_create_affinity("rt-be", be_task, end as usize, BE_PRIO, HART);
+    let probe = azos_sched::task_create_affinity("rt-stop-probe", probe_task, end as usize, PROBE_PRIO, HART);
+    rt::exempt_from_band_cap(probe);
     azos_sched::task_create_affinity("rt-runaway", runaway_task, end as usize, RUNAWAY_PRIO, HART);
     block_until(end + ms(20));
     let span = end.saturating_sub(t0);
     let (run, be) = (RUNAWAY_RAN.load(Ordering::Acquire), BE_RAN.load(Ordering::Acquire));
-    let cap_ppm = azos_limits::RT_BAND_CAP_PCT as u64 * 10_000;
     let (run_ppm, be_ppm) = (ppm(run, span), ppm(be, span));
-    let (throttles, _, _, _, _, _) = rt::stats();
-    verdict("band", run_ppm <= cap_ppm + BAND_SLACK_PPM && be_ppm >= BE_MIN_PPM, format_args!(
-        "runaway_ppm={} be_ppm={} cap_ppm={} window_ms={} span_ms={} band_throttles={}",
-        run_ppm, be_ppm, cap_ppm, azos_limits::RT_BAND_WINDOW_MS, ns(span) / 1_000_000, throttles));
-    // The safety loops are exempt from the cap: rt-motor kept its period
-    // through the throttles the runaway caused.
-    let still = HB_STILL.load(Ordering::Acquire);
-    verdict("exempt", throttles >= 1 && still <= us(HB_STILL_MAX_US), format_args!(
-        "rt_motor_heartbeat_still_max_us={} bound_us={} band_throttles={}",
-        ns(still) / 1_000, HB_STILL_MAX_US, throttles));
+    let (demotions, _, _, _, _, _) = rt::stats();
+    verdict("band", run_ppm >= RUNAWAY_MIN_PPM && be_ppm <= BE_MAX_PPM && demotions == 0, format_args!(
+        "runaway_ppm={} be_ppm={} span_ms={} demotions={}", run_ppm, be_ppm, ns(span) / 1_000_000, demotions));
+    // The safety loops are the stop class: the probe, below the runaway, kept its beat.
+    let beats = PROBE_BEATS.load(Ordering::Acquire);
+    verdict("exempt", rt::is_exempt_from_band_cap(probe) && beats >= PROBE_MIN_BEATS, format_args!(
+        "probe_beats={} min={}", beats, PROBE_MIN_BEATS));
 
     // ── edf ──
     azos_sched::task_create_affinity("rt-hog", hog_task, 0, HOG_PRIO, HART);

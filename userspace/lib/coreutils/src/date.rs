@@ -48,7 +48,7 @@ pub fn put_datetime<H: Host>(h: &mut H, secs: u64) -> Result<(), Error> {
 }
 
 /// `secs` through a `date` format: `%Y %m %d %H %M %S %s %F %T %a %b %j %Z %%`.
-/// Another conversion is written as it stands.
+/// Any other conversion is copied through unchanged.
 pub fn format<H: Host>(h: &mut H, fmt: &[u8], secs: u64) -> Result<(), Error> {
     let c = civil(secs);
     let mut i = 0;

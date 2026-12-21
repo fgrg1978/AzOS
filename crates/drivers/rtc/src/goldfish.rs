@@ -1,21 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The goldfish RTC (`google,goldfish-rtc`), QEMU `virt` on riscv64.
-//!
-//! A 64-bit count of nanoseconds since the Unix epoch in two 32-bit registers.
-//! **Reading** `TIME_LOW` latches `TIME_HIGH`, so the pair is read low first;
-//! read the other way round and a carry between the two reads gives a time 4.29
-//! seconds off. **Writing** sets the count: the high word is staged by the
-//! first write and the low word commits both, so a set writes high first.
-//! The alarm and interrupt registers (0x08..0x1c) are not touched: a window
-//! the kernel only reads and sets stays usable for them by whoever holds it.
+//! Goldfish RTC (`google,goldfish-rtc`): nanoseconds since the epoch in two 32-bit registers.
+//! Read `TIME_LOW` first. It latches `TIME_HIGH`, and a carry between the two reads is 4.29 seconds off. A set writes high first. The low word commits both. Registers 0x08..0x1c stay free for whoever else holds the window.
 
 use crate::{Error, Rtc, NS_PER_SEC};
 use azos_drvkit::Mmio;
 
-/// Low word of the time in nanoseconds; a read latches `TIME_HIGH`.
 pub const TIME_LOW: usize = 0x00;
-/// High word of the time, as latched by the last `TIME_LOW` read.
 pub const TIME_HIGH: usize = 0x04;
 
 pub struct Goldfish<M: Mmio> {

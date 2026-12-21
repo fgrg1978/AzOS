@@ -1,3 +1,8 @@
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
+
 // needs to be first because it defines a macro
 #[macro_use]
 mod error;

@@ -3,56 +3,48 @@
 //! One thermal tick: read the zones that are due, decide, move the clocks,
 //! settle the degrade level.
 //!
-//! [`Runtime::tick`] is one call per wake of the kernel's thermal task. A
-//! zone that is not due is skipped, so the caller can invoke it on every
-//! wake. [`Runtime::poll_interval_ms`] says when that wake is worth taking.
+//! [`Runtime::tick`] runs once per wake. A zone that is not due is skipped,
+//! so the caller may invoke it on every wake. [`Runtime::poll_interval_ms`]
+//! says when that wake is worth taking.
 //!
-//! A domain's clock moves only when there is a reason. If the governor named
-//! an OPP (`want`), that choice is what is applied, after the heat cap and
-//! the floors ([`azos_energy::thermal::Thermal::limit`]). If nobody is asking
-//! (`want` is `None`, the `Fixed` governor) and the heat caps the domain,
-//! the domain's current OPP is the request, so heat can still pull a clock
-//! down. The OPP it was at is remembered and restored once the cap lifts.
-//! Otherwise the clock is left alone. That is invariant I4: no model, no
-//! thermal zone, no change.
+//! A clock moves only when someone asked. A governor OPP (`want`) is applied
+//! after the heat cap and the floors ([`azos_energy::thermal::Thermal::limit`]).
+//! With no request (`want` is `None`, the `Fixed` governor) and heat capping
+//! the domain, the current OPP is the request, so heat can still pull the
+//! clock down. The OPP it was at is remembered and restored once the cap
+//! lifts. Otherwise the clock stays. Invariant I4: no model, no zone, no change.
 //!
-//! A runtime with no zone (Kconfig `THERMAL` off, or a tree that declares
-//! none) only ever takes the governor path. The tick applies the governor's
-//! choice through a board object that reads no sensor ([`NoSensor`]). What
-//! the tick made of the choice is left in [`Runtime::applied`] for the
-//! caller to acknowledge to the governor.
+//! With no zone (`THERMAL` off, or a tree that declares none) the tick only
+//! applies the governor, through [`NoSensor`]. What it made of the choice
+//! sits in [`Runtime::applied`] for the caller to acknowledge to the governor.
 //!
-//! The OPP put back is the one [`azos_energy::opp::Dvfs`] already knows.
-//! Wiring has to [`Dvfs::assume`](azos_energy::opp::Dvfs::assume) the
-//! firmware's boot OPP before the first tick. On the Pi that is
-//! `arm_clock_rate()` mapped to the nearest OPP. If that OPP is unknown
-//! there is nothing to restore, and a clock the heat pulled down stays down
-//! until a governor asks for another. Restoring the fastest OPP instead
-//! would raise a clock firmware had left lower, which breaks I4.
+//! The OPP put back is the one [`Dvfs`](azos_energy::opp::Dvfs) already knows.
+//! Wiring has to [`Dvfs::assume`](azos_energy::opp::Dvfs::assume) the firmware
+//! boot OPP before the first tick. If that OPP is unknown there is nothing to
+//! restore, and a clock heat pulled down stays down until a governor asks.
+//! Restoring the fastest OPP would raise a clock firmware had left lower,
+//! which breaks I4.
 //!
-//! A clock that cannot be moved while the heat wants it lower
-//! ([`azos_energy::opp::ActuateError`]) counts the way a floor holding it up
-//! does. The degrade level rises. The machine does not sit hot with no
-//! record of it.
+//! A clock that will not move while heat wants it lower counts like a floor
+//! holding it up. The degrade level rises. The machine must not sit hot with
+//! no record of it.
 //!
-//! A zone whose sensor is lost (`SENSOR_FAIL_LIMIT` failed reads) caps its
-//! domains at the deepest state of its cooling maps. A machine that cannot
-//! see its temperature does not keep the clock where the governor left it.
+//! After `SENSOR_FAIL_LIMIT` failed reads, a zone caps its domains at the
+//! deepest state of its cooling maps. A machine that cannot see its
+//! temperature does not keep the governor's clock.
 //!
-//! [`Runtime::tick`] returns [`Settled`]. `level` is the degrade level the
-//! power service applies. `shutdown`, latched on a critical trip, asks for
-//! an orderly shutdown. Both belong to the kernel's `thermal` task
-//! (`kernel/src/boot/thermal.rs`), the only caller that can reach the
-//! shutdown path. This crate decides and records. It does not power the
-//! machine off.
+//! [`Runtime::tick`] returns [`Settled`]. `level` is what the power service
+//! applies. `shutdown`, latched on a critical trip, asks for an orderly
+//! shutdown. Both belong to the kernel `thermal` task, the only caller that
+//! can reach the shutdown path. This crate decides and records. It does not
+//! power the machine off.
 //!
-//! With `fan`, [`Runtime::tick_with_fans`] drives the board's fans
-//! ([`FanActuator`]) after the zones are read. Each fan is sent
-//! [`azos_energy::thermal::Thermal::fan_output`] when the output changed or
-//! the last command was refused. With `fan-tach`, pulses are read first,
-//! against the output that was in force while they were counted. A fan's
-//! PWM channel and supply belong to the framework alone. The
-//! [`FanActuator`] implementor is the only holder of that authority.
+//! With `fan`, [`Runtime::tick_with_fans`] drives the fans after the zones
+//! are read. A fan is sent [`Thermal::fan_output`](azos_energy::thermal::Thermal::fan_output)
+//! when the output changed or the last command was refused. With `fan-tach`,
+//! pulses are read first, against the output that was in force while they
+//! were counted. The [`FanActuator`] implementor is the only holder of a
+//! fan's PWM channel and supply.
 
 use azos_dtb::DtThermal;
 use azos_energy::model::{EnergyModel, Opp, PerfDomain, MAX_DOMAINS};
@@ -66,9 +58,9 @@ use azos_energy::fan::{FanOut, MAX_FANS};
 
 /// Shortest sleep between ticks, milliseconds.
 ///
-/// A tree that asks for a few milliseconds, or omits the delay (some
-/// bindings then read as 0), still does not get a task that wakes every
-/// millisecond. The clocks this framework moves settle slower than that.
+/// A tree that asks for a few milliseconds, or omits the delay (some bindings
+/// then read as 0), still does not get a task that wakes every millisecond.
+/// These clocks settle slower than that.
 pub const MIN_TICK_MS: u32 = 10;
 
 /// Sensor index for a board with one temperature sensor.
@@ -121,7 +113,7 @@ pub fn stance(ev: Event, level_rose: bool) -> Stance {
     }
 }
 
-/// Console name of `ev`.
+/// Token printed for `ev`.
 pub const fn event_name(ev: Event) -> &'static str {
     match ev {
         Event::TripUp => "trip-up",
@@ -198,7 +190,7 @@ const NONE: u8 = u8::MAX;
 
 /// Clock mover for a build or a board with no thermal zone.
 ///
-/// The tick only applies the governor's choice. A zone-less [`Thermal`] never asks for a reading, so this bank has nothing to return.
+/// Governor path only. A zone-less [`Thermal`] never asks for a reading.
 pub struct NoSensor<A>(pub A);
 
 impl<A> SensorBank for NoSensor<A> {
@@ -226,16 +218,15 @@ pub struct Runtime {
     last: Settled,
     /// Calls to [`Runtime::tick`], wrapping.
     pub ticks: u32,
-    /// For each domain, the OPP the last tick asked of the actuator for the
-    /// governor's choice, and what became of it. `None` when the governor
-    /// named nothing. The caller answers the governor with this
-    /// ([`azos_energy::opp`]'s assertion).
+    /// OPP the last tick asked for the governor's choice, and what became of
+    /// it. `None` when the governor named nothing. The caller answers the
+    /// governor from this ([`azos_energy::opp`]'s assertion).
     pub applied: [Option<(usize, GovApply)>; MAX_DOMAINS],
     /// Last output the fan accepted. `None` if it has never been driven, or the last command was refused.
     #[cfg(feature = "fan")]
     fan_sent: [Option<FanOut>; MAX_FANS],
     /// How long a driven fan may give no tachometer pulse before it counts as
-    /// stalled, ms. The kernel's `FAN_STALL_MS`. Zero means the first silent window already counts.
+    /// stalled, ms. Zero means the first silent window already counts.
     #[cfg(feature = "fan-tach")]
     pub fan_stall_ms: u32,
 }
@@ -260,12 +251,11 @@ impl Runtime {
 
     /// Runtime for a board whose device tree is `dt`.
     ///
-    /// Zones come from [`dt::build`] with [`single_sensor`]. Each domain's
-    /// boot OPP comes from `boot_khz(domain)`, the clock firmware left (the
-    /// Pi's `arm_clock_rate()`, or the SoC clock framework's rate), so a
-    /// clock the heat pulls down has an OPP to return to. A domain whose
-    /// clock cannot be read stays unknown and is not restored. Guessing the
-    /// fastest OPP would raise a clock firmware had left lower (I4).
+    /// Zones come from [`dt::build`] with [`single_sensor`]. Each domain's boot
+    /// OPP comes from `boot_khz(domain)`, the clock firmware left, so a clock
+    /// heat pulls down has an OPP to return to. A domain whose clock cannot
+    /// be read stays unknown and is not restored. Guessing the fastest OPP
+    /// would raise a clock firmware had left lower (I4).
     pub fn from_dt(dt: &DtThermal, model: &EnergyModel, boot_khz: impl Fn(usize) -> Option<u32>) -> (Self, Report) {
         let (mut rt, report) = Self::from_built(dt::build(dt, model, single_sensor));
         rt.assume_boot(model, boot_khz);
@@ -329,7 +319,7 @@ impl Runtime {
         self.last
     }
 
-    /// [`Runtime::tick`], driving the fans before the level is settled so a refusal or a stall in this evaluation counts.
+    /// [`Runtime::tick`], with the fans driven before the level settles, so a refusal or a stall in this evaluation counts.
     #[cfg(feature = "fan")]
     pub fn tick_with_fans<H: SensorBank + OppActuator, F: FanActuator>(
         &mut self,

@@ -1,36 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Spi` interface: one chip select on one bus.
-//!
-//! The endpoint's badge is `bus << 8 | cs` (`endpoint = "spi.0.1"`): the
-//! capability names the device, so a task that holds the flash on chip select
-//! 0 cannot clock bytes into the LIDAR on chip select 1. There is no
-//! observe-only SPI op: the first byte on the wire is a command the device
-//! acts on (a flash erase or program opcode is as good a "register" as a status
-//! read), so every op that puts bytes on the wire, `read` included, needs
-//! `WRITE`. `EXEC` configures the port (mode and speed change the electrical
-//! contract with the device, so they are not a write). A task that only
-//! observes a part (its identity, a sample) does it through the higher-level
-//! interface of that part, never through raw SPI.
-//!
-//! A transfer is at most [`MAX_BYTES`] bytes, the same bound as the I2C
-//! interface: the data travels inline in the message and the bound is the
-//! message's. Bulk data (a flash image, a LIDAR scan) does not belong here; it
-//! travels on a ring the board's stream owns.
-//!
-//! # Failure contract
-//!
-//! `transfer`, `write` and `read` clock bytes into a device that may act on
-//! them (a flash page program, a CAN controller command): a lost reply must not
-//! make the client send them again, so all three are `once_only`, and a bus
-//! that does not answer is reported (`FAULT`) and the client carries on without
-//! the device (`degrade`). The configuration ops are idempotent.
-//!
-//! # Setup
-//!
-//! Mode, clock and chip-select hold belong to a chip select. A controller is
-//! shared by every chip select of its bus, so the port applies its chip
-//! select's setup before each transfer and serialises the bus.
+//! The bus and chip select in the badge confine access to one device. Even reads need `WRITE` because they send commands.
+//! Never retry lost wire replies. Use a higher-level interface to observe a device and a stream ring for bulk data.
 
 use crate::i2c::Bytes;
 use crate::outcome::Out;
@@ -60,12 +31,12 @@ pub const fn unbadge(badge: u32) -> (u8, u8) {
     ((badge >> 8) as u8, badge as u8)
 }
 
+/// A port must serialize the bus and apply that chip select’s setup before each transfer.
+/// Configuration needs `EXEC`, except chip-select hold, which needs `WRITE`.
 #[azos_interface(id = 0x5350_4920, level = 1)]
 pub trait Spi {
-    /// Full duplex: clock `data` (1..=[`MAX_BYTES`] bytes, else
-    /// `BAD_ARGUMENT`) out and answer the bytes clocked in, as many as were
-    /// sent. `NO_RESOURCE` when no device answers the chip select, `FAULT`
-    /// when the bus transfer failed. Needs `WRITE`.
+    /// Full duplex returns as many bytes as sent (1..=[`MAX_BYTES`]) and needs `WRITE`.
+    /// Invalid lengths give `BAD_ARGUMENT`, no device gives `NO_RESOURCE`, and bus failure gives `FAULT`.
     #[once_only]
     #[on_failure(degrade)]
     #[deadline_ns = 5_000_000]
@@ -78,10 +49,8 @@ pub trait Spi {
     #[deadline_ns = 5_000_000]
     #[budget_us = 500]
     fn write(&mut self, data: Bytes) -> Out<()>;
-    /// Send the byte `reg` (0..=255, else `BAD_ARGUMENT`) and read `len`
-    /// (1..=[`MAX_BYTES`], else `BAD_ARGUMENT`) bytes after it. `reg` goes on
-    /// the wire as given and the device may take it for any command, so this
-    /// is `transfer` with a one-byte request: it needs `WRITE`.
+    /// Send `reg` (0..=255), then read `len` (1..=[`MAX_BYTES`]); invalid bounds return `BAD_ARGUMENT`.
+    /// Needs `WRITE` because the device may interpret `reg` as a command.
     #[once_only]
     #[on_failure(degrade)]
     #[deadline_ns = 5_000_000]
@@ -91,22 +60,18 @@ pub trait Spi {
     /// when the controller cannot run it. Needs `EXEC`.
     #[idempotent]
     fn set_mode(&mut self, mode: u32) -> Out<()>;
-    /// Set the clock ([`SPEED_MIN_HZ`]..=[`SPEED_MAX_HZ`], else
-    /// `BAD_ARGUMENT`). `UNSUPPORTED` when the controller cannot run it.
-    /// Needs `EXEC`.
+    /// Set the clock in [`SPEED_MIN_HZ`]..=[`SPEED_MAX_HZ`]; needs `EXEC`.
+    /// Returns `BAD_ARGUMENT` outside the range or `UNSUPPORTED` if the controller cannot run it.
     #[idempotent]
     fn set_speed(&mut self, hz: u32) -> Out<()>;
-    /// Keep the chip select asserted between calls (`true`) so several
-    /// transfers are one transaction, or give it back (`false`). `UNSUPPORTED`
-    /// when the controller releases it after every transfer. Needs `WRITE`.
+    /// Hold chip select across calls to make several transfers one transaction. Needs `WRITE`.
+    /// A controller that releases chip select after every transfer returns `UNSUPPORTED`.
     #[idempotent]
     fn hold_cs(&mut self, hold: bool) -> Out<()>;
 }
 
-/// Clock `tx` out and fill `rx` (the same length) with what comes in, in
-/// transfers of at most [`MAX_BYTES`]. The chip select is the caller's
-/// ([`SpiCall::hold_cs`]): without a hold the controller releases it between
-/// the transfers of a long buffer.
+/// `tx` and `rx` must have equal lengths; transfers are at most [`MAX_BYTES`].
+/// The caller must hold chip select across chunks if the transaction requires it.
 pub fn transfer_all<C: SpiCall + ?Sized>(spi: &mut C, tx: &[u8], rx: &mut [u8]) -> Result<(), u32> {
     if tx.len() != rx.len() {
         return Err(crate::outcome::BAD_ARGUMENT);

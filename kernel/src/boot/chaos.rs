@@ -149,7 +149,7 @@ mod chaos_ktests {
                     for k in 0..PAGES {
                         let Ok(f) = pmm::alloc_page() else { all = false; break };
                         if vmm::map(pt, 0x4000_0000 + k * stride, f.as_usize(), azos_arch_api::PagePerms::USER_RW).is_err() {
-                            let _ = pmm::free_page(f);
+                            pmm::free_page(f);
                             all = false;
                             break;
                         }
@@ -263,14 +263,14 @@ mod chaos_ktests {
             // until it is: a storm of interrupts keeps every critical section on
             // the CPU open for the whole delay (the `ktest hold bound` rows).
             let cpus = azos_percpu::nr_cpu_ids().min(crate::MAX_HARTS);
-            let before: [u64; crate::MAX_HARTS] = core::array::from_fn(|c| crate::trap::irq::ticks_taken(c));
+            let before: [u64; crate::MAX_HARTS] = core::array::from_fn(|c| azos_syscall::trap::irq::ticks_taken(c));
             let f0 = fired(Point::TimerWake);
             let t0 = now();
             armed(Point::TimerWake, 1, 0, || azos_syscall::sleep::sleep_ms(5));
             let elapsed_us = now().saturating_sub(t0) / (TIMER_FREQ / 1_000_000).max(1);
             // A CPU takes a tick a millisecond; a storm takes one every few
             // microseconds of the delay at the most. A tick per 250 us is the line.
-            let worst = (0..cpus).map(|c| crate::trap::irq::ticks_taken(c) - before[c]).max().unwrap_or(0);
+            let worst = (0..cpus).map(|c| azos_syscall::trap::irq::ticks_taken(c) - before[c]).max().unwrap_or(0);
             if fired(Point::TimerWake) == f0 {
                 Err("an armed timer-wake point never fired")
             } else if worst > elapsed_us / 250 + 8 {
@@ -325,10 +325,11 @@ mod decision_ktests {
             if d.verdict != Verdict::Admit as u8 || d.n[1] != rows || d.subject == 0 {
                 return Err("the deadline admission record does not match the installed topology");
             }
-            if let Some(m) = find(0, |r| r.rule == Rule::MemoryAdmission as u8) {
-                if m.verdict != Verdict::Admit as u8 || m.n[0] > m.n[1] {
-                    return Err("the memory admission record admits more than was free");
-                }
+            let Some(m) = find(0, |r| r.rule == Rule::MemoryAdmission as u8) else {
+                return Err("memory admission wrote no record");
+            };
+            if m.verdict != Verdict::Admit as u8 || m.n[0] > m.n[1] {
+                return Err("the memory admission record admits more than was free");
             }
             let mut line = Line { b: [0; 256], n: 0 };
             let _ = azos_decision::ProvenanceRecord::from_record(&d).write_line(&mut line);

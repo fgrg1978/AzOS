@@ -65,7 +65,7 @@ pub const VDSO_KERNEL_VERSION: u32 = (0 << 16) | (1 << 8) | 0; // 0.1.0
 pub const VDSO_FLAG_RDTIME_NATIVE: u32 = 1 << 0;
 
 // ---------------------------------------------------------------------------
-// VdsoData — layout of the vDSO page (first 120 bytes)
+// VdsoData — layout of the vDSO page (first 136 bytes)
 // ---------------------------------------------------------------------------
 
 /// Data written by the kernel into the vDSO page.
@@ -144,6 +144,8 @@ pub struct VdsoData {
     /// Zero (every clock reads as the monotonic one) until the clock
     /// discipline sets it ([`vdso_step_wall`]).
     pub clock: azos_abi::time::ClockWords,
+    pub rng_gen: AtomicU64,
+    pub rng_flags: AtomicU32,
 }
 
 // libsys reads the page by raw offset (`crates/core/libsys/src/lib.rs`,
@@ -165,9 +167,9 @@ const _: () = {
     assert!(core::mem::offset_of!(VdsoData, layout_version) == azos_abi::vdso::VDSO_LAYOUT_VERSION_OFFSET);
     assert!(core::mem::offset_of!(VdsoData, abi_version) == azos_abi::vdso::VDSO_ABI_VERSION_OFFSET);
     assert!(core::mem::offset_of!(VdsoData, clock) == azos_abi::vdso::VDSO_CLOCK_WORDS_OFFSET);
-    // `clock` is the last field: nothing else the kernel writes lives in the
-    // page.
-    assert!(core::mem::size_of::<VdsoData>() == azos_abi::vdso::VDSO_CLOCK_WORDS_OFFSET + core::mem::size_of::<azos_abi::time::ClockWords>());
+    assert!(core::mem::offset_of!(VdsoData, rng_gen) == azos_abi::vdso::VDSO_RNG_GEN_OFFSET);
+    assert!(core::mem::offset_of!(VdsoData, rng_flags) == azos_abi::vdso::VDSO_RNG_FLAGS_OFFSET);
+    assert!(core::mem::size_of::<VdsoData>() == azos_abi::vdso::VDSO_DATA_END);
     assert!(core::mem::size_of::<VdsoData>() <= PAGE_SIZE);
 };
 
@@ -259,6 +261,21 @@ fn page() -> Option<&'static VdsoData> {
     // SAFETY: `phys` is the page `vdso_init` allocated, kept for the life of
     // the kernel; every field is an atomic.
     Some(unsafe { &*(crate::addr::phys_to_virt(phys) as *const VdsoData) })
+}
+
+/// Called at page initialization and under the pool lock on each subsequent reseed.
+pub fn vdso_set_rng(generation: u64, ready: bool) {
+    if let Some(p) = page() {
+        p.rng_gen.store(generation, Ordering::Release);
+        p.rng_flags.store(if ready { azos_abi::vdso::VDSO_RNG_READY } else { 0 }, Ordering::Release);
+    }
+}
+
+#[cfg(any(feature = "ktest", not(target_os = "none")))]
+pub fn rng_state() -> Option<(u64, bool)> {
+    let p = page()?;
+    let ready = p.rng_flags.load(Ordering::Acquire) & azos_abi::vdso::VDSO_RNG_READY != 0;
+    Some((p.rng_gen.load(Ordering::Acquire), ready))
 }
 
 /// The published real, TAI and boot offsets; all zero before the page exists.

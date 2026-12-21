@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# crates/core/devhost/Kconfig.wakelocks — Device runtime PM wakelocks
+
+config DEVICE_WAKELOCKS
+    int "Device runtime PM: wakelocks live at once, per device"
+    range 1 8
+    default 4
+    help
+      The quota of the wakelock ledger every ring-3 driver that serves the
+      DevicePower interface keeps (INADRV.ELF, GPIODRV.ELF): how many leases
+      one device has live at once. A lease keeps the device from suspending
+      until it is released or lapses; a hold past the quota is refused (BUSY)
+      and recorded, so one client cannot pin a device awake.
+
+config DEVICE_WAKELOCK_TTL_MAX_MS
+    int "Device runtime PM: longest wakelock (milliseconds)"
+    range 1 3600000
+    default 60000
+    help
+      The longest deadline a device grants a wakelock for. A holder that dies
+      or forgets lapses at its deadline (recorded); a longer ttl is refused
+      (BAD_ARGUMENT). The idle timeout of each device is policy, not
+      configuration: POWER.ELF applies the energy preset's.

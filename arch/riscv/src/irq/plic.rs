@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// PLIC (Platform-Level Interrupt Controller) driver.
-///
-/// Manages external device interrupts on RISC-V. The window and each hart's
-/// supervisor context are the device tree's ([`configure`]); without it, QEMU
-/// `virt`'s.
+/// PLIC for external interrupts. The window and each hart's supervisor context
+/// come from the device tree ([`configure`]). With no tree, the layout is
+/// QEMU `virt`.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
@@ -17,39 +15,38 @@ const DEFAULT_BASE: usize = 0x0C00_0000;
 
 static BASE: AtomicUsize = AtomicUsize::new(DEFAULT_BASE);
 
-/// Each CPU's S-mode context (`plic_map`): the device tree's map for 64
-/// harts, cached for the kernel's CPUs.
+/// S-mode context for each CPU. The map holds 64 harts from the device tree;
+/// the cache covers the kernel's CPUs.
 static MAP: ContextMap<64, { azos_limits::NR_CPUS }> = ContextMap::new();
 
-/// The PLIC's MMIO window.
+/// MMIO base of the window. Zero means there is no PLIC.
 #[inline(always)]
 pub fn base() -> usize {
     BASE.load(Ordering::Relaxed)
 }
 
-/// The PLIC the device tree describes: its window (0: none, and nothing is
-/// ever written) and the `(hart id, S-mode context)` pairs of its
-/// `interrupts-extended`. Boot hart, before the
-/// device windows are mapped and before [`init`]. A hart the map leaves out
-/// (the JH7110's S7 monitor core) has no S-mode context: every access for it
-/// is skipped rather than aimed at a made-up context.
+/// Window and `(hart id, S-mode context)` pairs from `interrupts-extended`.
+/// A zero window means no PLIC, and nothing is written.
+///
+/// Boot hart, before device windows are mapped and before [`init`]. A hart
+/// the map leaves out (the JH7110's S7 monitor core) has no S-mode context.
+/// Accesses for it are skipped; a made-up context would be wrong.
 pub fn configure(base: usize, s_contexts: &[(u32, u16)]) {
     BASE.store(base, Ordering::Relaxed);
     MAP.configure(s_contexts);
 }
 
-/// Priority register for IRQ `n`. Write priority 0-7.
 #[inline(always)]
 fn priority_addr(irq: u32) -> usize {
     base().wrapping_add((irq as usize) << 2)
 }
 
-/// The S-mode PLIC context of logical CPU `cpu`; `None` when its hart has
-/// none. QEMU `virt` gives every hart an M-mode then an S-mode context in hart
-/// order (`2*hart + 1`); a device tree's map ([`configure`]) says it for
-/// every other PLIC (the VF2's S7 monitor core takes context 0 alone, so its
-/// U74 harts 1..4 have `2*hart`). The kernel's `cpu` is the logical CPU id;
-/// `azos_percpu::hw_id` gives its hart.
+/// S-mode context of logical CPU `cpu`, or `None` when that hart has none.
+///
+/// QEMU `virt` gives every hart an M-mode context, then an S-mode one
+/// (`2 * hart + 1`). Any other PLIC uses the map from [`configure`]. On the
+/// VF2 the S7 monitor core takes context 0 alone, so U74 harts 1..4 have
+/// `2 * hart`. `cpu` is the logical id; `azos_percpu::hw_id` is the hart.
 #[inline(always)]
 fn s_context(cpu: u32) -> Option<usize> {
     match cached(cpu) {
@@ -70,34 +67,29 @@ fn s_context_slow(cpu: u32) -> Option<usize> {
     MAP.resolve(cpu, azos_percpu::hw_id(cpu as usize))
 }
 
-/// Enable register base for a hart's S-mode context. `None` when the hart
-/// has no S-mode context (see [`s_context`]) — every caller below must
-/// treat that as "nothing to do", not fall back to a guessed context.
+/// `None` when the hart has no S-mode context. Callers skip the access.
+/// Inventing a context would hit the wrong registers.
 #[inline(always)]
 fn enable_addr(hart: u32, irq: u32) -> Option<usize> {
     Some(enable_addr_of(base(), s_context(hart)?, irq))
 }
 
-/// The enable word of `irq` in `context`'s bank.
 #[inline(always)]
 fn enable_addr_of(base: usize, context: usize, irq: u32) -> usize {
     base.wrapping_add(0x2000).wrapping_add(context << 7).wrapping_add((irq as usize >> 5) << 2)
 }
 
-/// Threshold register for a hart's S-mode context.
 #[inline(always)]
 fn threshold_addr(hart: u32) -> Option<usize> {
     let context = s_context(hart)?;
     Some(base().wrapping_add(0x20_0000).wrapping_add(context << 12))
 }
 
-/// Claim/complete register for a hart's S-mode context.
 #[inline(always)]
 fn claim_addr(hart: u32) -> Option<usize> {
     Some(claim_addr_of(base(), s_context(hart)?))
 }
 
-/// The claim/complete register of `context`.
 #[inline(always)]
 fn claim_addr_of(base: usize, context: usize) -> usize {
     base.wrapping_add(0x20_0004).wrapping_add(context << 12)
@@ -113,34 +105,32 @@ fn mmio_write32(addr: usize, val: u32) {
     unsafe { core::ptr::write_volatile(addr as *mut u32, val) }
 }
 
-/// The sources this kernel tracks (Kconfig `PLIC_MAX_SOURCES`): the tables
-/// below are sized by it; which of them exist is [`init_global`]'s probe.
+/// Sources this kernel tracks (`PLIC_MAX_SOURCES`). The tables are that big;
+/// [`init_global`] finds which sources the chip actually implements.
 pub const MAX_IRQS: u32 = azos_limits::PLIC_MAX_SOURCES as u32;
 
-/// Global half once ([`init_global`]), then this hart's context ([`init_hart`]).
+/// [`init_global`] once, then [`init_hart`] for this hart.
 ///
-/// Priorities are global. A second call must not rewrite them: ring 3 holds
-/// its lines at priority 0 until ACK, and a rewrite would unmask them.
+/// Priorities are global. A second call must not write them again: ring 3
+/// holds its lines at priority 0 until ACK, and a rewrite would unmask them.
 /// `ring3_owned` is `user_irq::owned`.
 pub fn init(hart: u32, ring3_owned: fn(u32) -> bool) {
     init_global(ring3_owned);
     init_hart(hart);
 }
 
-/// Set once by [`init_global`]'s first call.
 static GLOBAL_DONE: AtomicBool = AtomicBool::new(false);
 
 const IMPL_WORDS: usize = (MAX_IRQS as usize).div_ceil(32);
 
-/// Sources whose priority register is implemented, found by
-/// [`init_global`]: the PLIC spec makes priority WARL and an unimplemented
-/// source's register reads 0 whatever is written. QEMU `virt` has sources
-/// 1..=95 (`riscv,ndev = <0x5f>`) against [`MAX_IRQS`] = 128.
+/// Sources whose priority register exists. Priority is WARL, so an
+/// unimplemented source reads back 0 whatever is written. QEMU `virt` has
+/// sources 1..=95 (`riscv,ndev = <0x5f>`); [`MAX_IRQS`] is 128.
 static IMPLEMENTED: [AtomicU32; IMPL_WORDS] = [const { AtomicU32::new(0) }; IMPL_WORDS];
 
-/// Once: priority 1 on every source ring 3 does not own, and the
-/// implemented-source probe (priority is WARL; an unimplemented source reads
-/// back 0). Before any ring-3 bind, so the read-back cannot race a mask.
+/// Priority 1 goes on every source that ring 3 does not own. A non-zero read-back
+/// means that register exists. Priority is WARL, so a missing source stays 0.
+/// Run this before any ring-3 bind, or the read-back races a mask.
 pub fn init_global(ring3_owned: fn(u32) -> bool) {
     if GLOBAL_DONE.swap(true, Ordering::AcqRel) || base() == 0 {
         return;
@@ -156,16 +146,16 @@ pub fn init_global(ring3_owned: fn(u32) -> bool) {
     }
 }
 
-/// Threshold 0. OpenSBI leaves 7, which masks everything. Enable bits stay:
-/// they are `user_irq::bind`'s routing. No-op with no S-mode context.
+/// Threshold 0. OpenSBI leaves 7, which masks every source. Enable bits stay;
+/// `user_irq::bind` owns the routing. A hart with no S-mode context has
+/// nothing to program.
 pub fn init_hart(hart: u32) {
     if let Some(addr) = threshold_addr(hart) {
         mmio_write32(addr, 0);
     }
 }
 
-/// Whether source `irq` exists on this PLIC ([`init_global`]'s probe).
-/// `false` before the probe ran.
+/// Whether [`init_global`] found source `irq`. False until that probe has run.
 pub fn implemented(irq: u32) -> bool {
     if irq == 0 || irq >= MAX_IRQS {
         return false;
@@ -173,21 +163,20 @@ pub fn implemented(irq: u32) -> bool {
     IMPLEMENTED[(irq / 32) as usize].load(Ordering::Relaxed) & (1 << (irq % 32)) != 0
 }
 
-/// Whether `hart` has an S-mode context ([`s_context`]): whether a line can
-/// be routed to it at all.
+/// Whether a line can be routed to `hart` at all.
 pub fn has_s_context(hart: u32) -> bool {
     s_context(hart).is_some()
 }
 
-/// Set the priority (0-7) for an interrupt source.
+/// Set `irq`'s priority. Only the low three bits are written (0-7).
 pub fn set_priority(irq: u32, priority: u32) {
     if irq == 0 || irq >= MAX_IRQS || base() == 0 { return; }
     mmio_write32(priority_addr(irq), priority & 0x7);
 }
 
-/// One lock for every context's enable word: a bind and a completion can
-/// both change the same 32-bit word. [`complete`] takes it from the
-/// external-interrupt handler, so the lock also clears interrupts.
+/// One lock for every context's enable word. A bind and a completion can both
+/// update that same 32-bit register. [`complete`] takes the lock from the
+/// external-interrupt handler, so the section also runs with interrupts off.
 static ENABLE_LOCK: AtomicBool = AtomicBool::new(false);
 
 fn with_enable_lock<R>(f: impl FnOnce() -> R) -> R {
@@ -204,7 +193,6 @@ fn with_enable_lock<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// Set or clear `irq`'s enable bit in `addr`'s word, under [`ENABLE_LOCK`].
 fn toggle(addr: usize, irq: u32, on: bool) {
     let bit = 1u32 << (irq % 32);
     with_enable_lock(|| {
@@ -213,23 +201,24 @@ fn toggle(addr: usize, irq: u32, on: bool) {
     });
 }
 
-/// Enable a specific IRQ for a hart. No-op if `hart` has no S-mode context.
+/// Enable `irq` for `hart`. A hart with no S-mode context is skipped.
 pub fn enable_irq(hart: u32, irq: u32) {
     if irq == 0 || irq >= MAX_IRQS { return; }
     let Some(addr) = enable_addr(hart, irq) else { return; };
     toggle(addr, irq, true);
 }
 
-/// Disable a specific IRQ for a hart. No-op if `hart` has no S-mode context.
+/// Disable `irq` for `hart`. Same skip as [`enable_irq`] when the hart has
+/// no S-mode context.
 pub fn disable_irq(hart: u32, irq: u32) {
     if irq == 0 || irq >= MAX_IRQS { return; }
     let Some(addr) = enable_addr(hart, irq) else { return; };
     toggle(addr, irq, false);
 }
 
-/// Claim the highest-priority pending interrupt. Returns 0 (none pending)
-/// if `hart` has no S-mode context — same "nothing to claim" value the
-/// real register returns when the queue is empty.
+/// Highest-priority pending source, or 0 when the queue is empty. A hart
+/// with no S-mode context returns 0 too, which is what an empty claim
+/// register reads.
 pub fn claim(hart: u32) -> u32 {
     match cached(hart) {
         UNRESOLVED => claim_cold(hart),
@@ -238,8 +227,7 @@ pub fn claim(hart: u32) -> u32 {
     }
 }
 
-/// [`claim`] on a CPU whose context is not resolved yet: out of line, so the
-/// common path needs no frame.
+/// Context not in the cache yet. Out of line, so the common path needs no frame.
 #[cold]
 #[inline(never)]
 fn claim_cold(hart: u32) -> u32 {
@@ -249,12 +237,10 @@ fn claim_cold(hart: u32) -> u32 {
     }
 }
 
-/// Complete `irq` on `hart`.
-///
 /// The PLIC ignores a completion id that is not enabled for the target.
 /// A ring-3 re-route (`user_irq::bind`) disables the old context while this
-/// hart still has the source claimed; skipping the write then leaves it
-/// claimed at the gateway forever. The disabled path enables, completes and
+/// hart still has the source claimed. Skipping the write leaves it claimed
+/// at the gateway forever. The disabled path enables, completes, and
 /// disables again, under [`ENABLE_LOCK`].
 pub fn complete(hart: u32, irq: u32) {
     if irq == 0 || irq >= MAX_IRQS { return; }
@@ -273,8 +259,7 @@ pub fn complete(hart: u32, irq: u32) {
     }
 }
 
-/// [`complete`] on a CPU whose context is not resolved yet: resolve it, then
-/// complete. Out of line, as [`claim_cold`].
+/// Context not in the cache yet. Resolve it out of line, then complete.
 #[cold]
 #[inline(never)]
 fn complete_cold(hart: u32, irq: u32) {
@@ -283,14 +268,14 @@ fn complete_cold(hart: u32, irq: u32) {
     }
 }
 
-/// [`complete`]'s rare half, out of line.
+/// Rare half of [`complete`], for a source disabled on this context.
 #[inline(never)]
 fn complete_disabled(addr: usize, caddr: usize, irq: u32) {
     let bit = 1u32 << (irq % 32);
     with_enable_lock(|| {
         let current = mmio_read32(addr);
         if current & bit != 0 {
-            // Re-enabled meanwhile (a route back to this hart): plain write.
+            // Enabled again while we waited (routed back to this hart): write the completion.
             mmio_write32(caddr, irq);
             return;
         }

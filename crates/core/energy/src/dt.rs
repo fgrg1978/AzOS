@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `azos_dtb::dtb_energy` turned into an [`EnergyModel`]. [`crate::model::resolve`] validates it.
+//! Turn `azos_dtb::dtb_energy` into an [`EnergyModel`]. [`crate::model::resolve`] checks the result.
 //!
-//! CPUs that share an `opp-shared` table are one domain; otherwise each CPU naming a table is its own. Masks are logical CPUs (`reg` mapped by the caller, not document order). Top capacity is `capacity-dmips-mhz` times the top frequency, scaled so the largest is 1024; a missing property makes every CPU equal. Power is `opp-microwatt` in mW, never derived.
+//! CPUs that share an `opp-shared` table are one domain. Every other CPU that names a table is its own domain. Masks are logical CPUs: the caller maps `reg`, not document order. Top capacity is `capacity-dmips-mhz` times the top frequency, scaled so the largest is 1024. If that property is missing, every CPU is treated as equal. Power is `opp-microwatt` converted to mW. It is never invented.
 //!
-//! Idle states follow an implicit `wfi` at depth 0 (the binding does not list it). Exit latency is entry plus exit, because I3 wants the time back to running, including an entry the wake-up interrupted. A `min-residency-us` below that is raised ([`residencies_raised`]); the binding has no idle power.
+//! Depth 0 is an implicit `wfi`. The binding does not list it. Exit latency is entry plus exit, because I3 wants the time back to running, including an entry the wake-up cut short. A `min-residency-us` below that is raised ([`residencies_raised`]). The binding carries no idle power.
 
 use azos_dtb::{DtCpuEnergy, DtEnergy, DtIdleState, DtOpp, DtOppTable, DT_ENERGY_NAME, DT_ENERGY_OPPS};
 
@@ -20,7 +20,7 @@ fn bit_of(c: &DtCpuEnergy, logical: LogicalOf) -> u64 {
     logical(c.reg).filter(|&l| l < 64).map_or(0, |l| 1u64 << l)
 }
 
-/// The model, `None` when no CPU names an OPP table, `Some(Err)` when the tables cannot become one. `logical` maps a node's `reg` to a logical CPU.
+/// `None` when no CPU names an OPP table. `Some(Err)` when the tables cannot become a model. `logical` maps a node's `reg` onto a logical CPU.
 pub fn from_dt(dt: &DtEnergy, logical: LogicalOf) -> Option<Result<EnergyModel, ModelFault>> {
     let cpus = dt.cpus();
     let with = cpus.iter().filter(|c| c.opp_table != 0).count();
@@ -45,7 +45,7 @@ fn build(dt: &DtEnergy, all: bool, logical: LogicalOf) -> Result<EnergyModel, Mo
     let cpus = dt.cpus();
     let table_of = |phandle: u32| dt.tables().iter().find(|t| t.phandle == phandle);
 
-    // Per CPU: sorted OPPs and the raw capacity before scaling.
+    // Per CPU: OPPs in order, and capacity before the 1024 scale.
     let mut sorted = [[DtOpp::EMPTY; DT_ENERGY_OPPS]; azos_dtb::DT_ENERGY_CPUS];
     let mut n_opps = [0usize; azos_dtb::DT_ENERGY_CPUS];
     let mut raw = [0u64; azos_dtb::DT_ENERGY_CPUS];
@@ -60,10 +60,10 @@ fn build(dt: &DtEnergy, all: bool, logical: LogicalOf) -> Result<EnergyModel, Mo
     let raw_max = raw[..cpus.len()].iter().copied().max().unwrap_or(0).max(1);
 
     let mut m = EnergyModel::from_source(ModelSource::Dtb);
-    // Nodes already placed, by document index. The domain mask is logical.
+    // Document index of nodes already placed. The domain mask is logical CPUs.
     let mut placed = [false; azos_dtb::DT_ENERGY_CPUS];
     for (i, c) in cpus.iter().enumerate() {
-        // Not a CPU of this boot: no domain, and not a domain's idle-state source.
+        // Not a CPU on this boot: give it no domain, and do not take idle states from it.
         let lead = bit_of(c, logical);
         if placed[i] || lead == 0 {
             continue;
@@ -93,7 +93,7 @@ fn build(dt: &DtEnergy, all: bool, logical: LogicalOf) -> Result<EnergyModel, Mo
             d.push_opp(Opp { freq_khz: khz as u32, capacity: cap, power_mw: mw })
                 .map_err(|_| ModelFault::TooManyOpps { domain: m.domains().len() as u8 })?;
         }
-        // Depth 0 is the architectural wait. The DTB does not list it.
+        // Depth 0 is the architectural wait. The DTB never lists it.
         d.push_idle(IdleState::new(b"wfi", 1, 1, 0)).map_err(|_| ModelFault::TooManyIdleStates { domain: m.domains().len() as u8 })?;
         for &ph in &c.idle_states[..c.n_idle as usize] {
             let s = dt.idle_states().iter().find(|s| s.phandle == ph).ok_or(ModelFault::DtUnknownPhandle)?;
@@ -114,12 +114,12 @@ fn build(dt: &DtEnergy, all: bool, logical: LogicalOf) -> Result<EnergyModel, Mo
     Ok(m)
 }
 
-/// `entry-latency-us + exit-latency-us`, at least 1. See the module doc.
+/// `entry-latency-us` plus `exit-latency-us`, and at least 1. I3 counts the whole trip back to running.
 fn exit_latency_us(s: &DtIdleState) -> u32 {
     s.entry_latency_us.saturating_add(s.exit_latency_us).max(1)
 }
 
-/// A listed state whose `min-residency-us` was below its exit latency. No sleep that short pays back, so the model raises it instead of refusing the table.
+/// A listed state whose `min-residency-us` sat below its exit latency. A sleep that short never pays for the wake, so the model raises the residency instead of rejecting the table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResidencyRaised {
     /// The state's phandle.
@@ -141,7 +141,7 @@ impl ResidencyRaised {
     }
 }
 
-/// Listed states whose residency [`from_dt`] raises, in document order. The boot warns: this is the record of the DTB's mistake.
+/// States whose residency [`from_dt`] raises, in document order. Boot logs them: the DTB asked for a stay that cannot pay for the exit.
 pub fn residencies_raised(dt: &DtEnergy) -> impl Iterator<Item = ResidencyRaised> + '_ {
     dt.idle_states()
         .iter()
@@ -156,7 +156,7 @@ pub fn residencies_raised(dt: &DtEnergy) -> impl Iterator<Item = ResidencyRaised
         })
 }
 
-/// `t`'s OPPs into `out`, slowest first. The binding requires no order.
+/// Copy `t`'s OPPs into `out`, slowest first. The binding does not promise an order.
 fn sort_opps(t: &DtOppTable, out: &mut [DtOpp; DT_ENERGY_OPPS]) -> usize {
     let n = t.n_opps as usize;
     out[..n].copy_from_slice(&t.opps[..n]);

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Tests of the decision replay (`tools/forensic/decision_replay`) and of the
-//! slack the decision layer stores (Kconfig `DECISION_SLACK`).
+//! Decision replay (`tools/forensic/decision_replay`) and the slack the decision layer stores (Kconfig `DECISION_SLACK`).
 #![cfg(test)]
 
 use azos_decision::rederive as rd;
@@ -26,18 +25,16 @@ fn with_slack(mut p: ProvenanceRecord, u: u8, margin: u64) -> ProvenanceRecord {
     p
 }
 
-/// The numbers a refused run-time reservation writes: a hart at 80 % asked
-/// for 50 % of its period.
+/// The numbers a refused run-time reservation writes: a hart at 80 % asked for 50 % of its period.
 fn rt_no_room() -> [u64; 3] {
     let ask = Ask { runtime_us: 5000, period_us: 10_000, deadline_us: 0, band: false };
     let loads = [HartLoad { total_ppm: 800_000, band_ppm: 0 }];
     refusal_numbers(Refusal::NoRoom, ask, &loads, 1, 0)
 }
 
-/// What [`rt_no_room`]'s hart has left of the 10 ms period under the
-/// admission cap (Kconfig `RT_DL_CAP_PCT`): the cap less its 80 % load.
-/// **Canary** `canary-cap-pinned`: the cap is the default's, as when the
-/// expectation was a literal, so it is wrong at any other value.
+/// What [`rt_no_room`]'s hart has left of the 10 ms period under the admission cap
+/// (Kconfig `RT_DL_CAP_PCT`): the cap less its 80 % load.
+/// **Canary** `canary-cap-pinned`: the cap is the default's, as when the expectation was a literal, so it is wrong at any other value.
 fn rt_no_room_available_us() -> u64 {
     let cap = if cfg!(feature = "canary-cap-pinned") { 95 } else { azos_limits::RT_DL_CAP_PCT as u64 };
     10_000 * cap.saturating_sub(80) / 100
@@ -89,9 +86,8 @@ fn is_mismatch(p: &ProvenanceRecord) -> bool {
     matches!(outcome(p), Outcome::Mismatch(_))
 }
 
-/// The log as a file, written from [`fixture`] on every run: its refusal
-/// numbers and slack depend on the admission cap (Kconfig `RT_DL_CAP_PCT`), so
-/// a committed copy would go stale with the symbol.
+/// The log as a file, rewritten from [`fixture`] each run. Refusal numbers and slack follow
+/// the admission cap (Kconfig `RT_DL_CAP_PCT`), so a committed copy would go stale.
 fn fixture_file() -> Vec<u8> {
     let path = std::env::temp_dir().join(format!("azos_decisions_{}.log", std::process::id()));
     std::fs::write(&path, log(&fixture())).unwrap();
@@ -107,16 +103,15 @@ fn the_recorded_fixture_replays_with_no_mismatch() {
     rs.iter().for_each(|r| render(r, &mut text));
     let s = summarize(&rs);
     assert_eq!(s.mismatched, 0, "{text}");
-    // match: kmem x2, expired, mem admit and overcommit, malformed;
-    // consistent: no-room, budget-grow, effect-deadline;
-    // not derivable: dma pool, structural, levels, boot admission, cap denial.
+    // match: kmem x2, expired, mem admit and overcommit, malformed.
+    // consistent: no-room, budget-grow, effect-deadline. not derivable: dma pool, structural, levels, boot admission, cap denial.
     assert_eq!((s.matched, s.consistent, s.not_derivable, s.records), (6, 3, 5, 14), "{text}");
     assert!(text.contains("kmem-charge refuse: match [slack 2096B]"), "{text}");
     assert!(text.contains("deadline-expired refuse: match [slack 180000ns]"), "{text}");
 }
 
-/// **Canary** `canary-trust-verdict`: the replay believes the recorded verdict
-/// and slack: every mutation below is a match, red.
+/// **Canary** `canary-trust-verdict`: the replay believes the recorded verdict and slack.
+/// Every mutation below is a match, red.
 #[test]
 fn a_mutated_record_is_a_mismatch() {
     let f = fixture();
@@ -165,8 +160,7 @@ fn a_mutated_record_is_a_mismatch() {
     assert!(f.iter().all(|p| !is_mismatch(p)));
 }
 
-/// **Canary** `canary-guess-missing`: a record that lacks an input is called a
-/// match, red.
+/// **Canary** `canary-guess-missing`: a record that lacks an input is called a match, red.
 #[test]
 fn a_missing_input_is_reported_not_guessed() {
     let f = fixture();
@@ -194,7 +188,6 @@ fn the_text_names_the_missing_input() {
     assert!(s.contains("not re-derivable: missing input: the capability table"), "{s}");
 }
 
-/// The reason codes the shared comparison names are the scheduler's.
 #[test]
 fn the_reason_codes_are_the_schedulers() {
     assert_eq!(rd::RT_NO_ROOM, Refusal::NoRoom.code());
@@ -205,12 +198,11 @@ fn the_reason_codes_are_the_schedulers() {
     assert_eq!(rd::rt_short_by_us(n), Some(rt_no_room_short_us()));
     for (i, name) in azos_decision::REFUSAL_REASONS.iter().enumerate().skip(1) {
         let r = [Refusal::Malformed, Refusal::NoRoom, Refusal::BandCap, Refusal::Busy, Refusal::Levels, Refusal::ClassOff,
-            Refusal::Envelope, Refusal::CoreClass][i - 1];
+            Refusal::Envelope, Refusal::CoreClass, Refusal::Unschedulable][i - 1];
         assert_eq!((r.code() as usize, r.name()), (i, *name));
     }
 }
 
-/// The comparisons the sites call, at their edges.
 #[test]
 fn the_shared_comparisons_hold_at_their_edges() {
     assert!(!rd::kmem_refuses(10, 5, 15) && rd::kmem_refuses(10, 6, 15));
@@ -234,8 +226,6 @@ fn a_log_of_another_version_or_length_is_refused() {
     assert_eq!(parse(&cut).unwrap_err().index, 1);
 }
 
-/// A refusal written through the decision layer, read back from the journal
-/// and replayed: the writer and the replay agree.
 #[test]
 fn a_refusal_written_through_the_decision_layer_replays() {
     let _g = guard();
@@ -253,10 +243,9 @@ fn a_refusal_written_through_the_decision_layer_replays() {
     assert_eq!(r.slack, Some(Slack::new(unit::BYTES, 2192)));
 }
 
-/// With DECISION_SLACK the site's margin is in the record and is the one the
-/// replay recomputes; without it the record has none and the replay does not
-/// ask for one. **Canary** `canary-slack-dropped` (built with `slack`): the
-/// journal drops it, red.
+/// With DECISION_SLACK the margin is in the record and is the one the replay recomputes.
+/// Without it the record has none and the replay does not ask for one.
+/// **Canary** `canary-slack-dropped` (built with `slack`): the journal drops it, red.
 #[test]
 fn slack_a_refusal_carries_its_margin_only_when_built_in() {
     let _g = guard();
@@ -280,7 +269,6 @@ fn slack_a_refusal_carries_its_margin_only_when_built_in() {
     }
 }
 
-/// The word form and the byte form carry the slack and the unit.
 #[test]
 fn slack_survives_both_wire_forms() {
     let p = with_slack(rec(Rule::KmemCharge, Verdict::Refuse, 1, [1, 2, 3]), unit::BYTES, 123_456);
@@ -289,4 +277,14 @@ fn slack_survives_both_wire_forms() {
     let mut s = String::new();
     p.write_line(&mut s).unwrap();
     assert!(s.contains(" slack=123456B"), "{s}");
+}
+
+#[test]
+fn deadline_matches_only_expired_refusal() {
+    for (verdict, now) in [(Verdict::Admit, 100), (Verdict::Admit, 300), (Verdict::Refuse, 100)] {
+        let record = rec(Rule::DeadlineExpired, verdict, 9, [200, now, 0]);
+        assert!(matches!(replay(&record).outcome, Outcome::Mismatch(_)));
+    }
+    let record = rec(Rule::DeadlineExpired, Verdict::Refuse, 9, [200, 300, 0]);
+    assert!(matches!(replay(&record).outcome, Outcome::Match));
 }

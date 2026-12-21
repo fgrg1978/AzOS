@@ -1,25 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `seclog_verify [--tpm-anchor HEX [--tpm-counter N]] [--witness CAPTURE] [--receipts LOGFILE]... EXPORT...`: check an
-//! exported security log. EXPORT is a `KLOGn.TXT` file or a directory of
-//! them (the volume `logd` writes). Exit 0 intact, 1 incomplete, 2 evidence
-//! of tampering, 3 a usage or read error.
-//!
-//! `--receipts` names a recorder file (`/LOG/LOGnnnnn.BIN`): each durable
-//! refusal receipt in it is printed as chained when the export's sealed chain
-//! holds the event it records and as unverified when it does not (appended to the
-//! volume, refused before the chain existed, or written with `SEC_LOG` off). It
-//! does not change the exit code: a receipt can be unmatched honestly.
+//! Check an exported security log: a `KLOGn.TXT` file or a directory of them. Exit 0 intact, 1 incomplete, 2 evidence of tampering or a counter supplied alone, 3 usage or read errors.
+//! `--boot-reference FILE` (lines `stage how digest-hex`, from the release) replays the measured boot against the last boot's sealed records; `--pcr INDEX=HEX` (repeat per boot stage, or `--no-tpm` on a board without one), `--pcr-base N` (default: this build's `TPM_PCR_BASE`) and `--seed FILE` (64 hex digits) refine it. The exit code is the worse of the two checks.
+//! `--receipts` (`/LOG/LOGnnnnn.BIN`): a durable refusal is chained when the sealed chain holds its event, else unverified (appended, refused before the chain existed, or written with `SEC_LOG` off). Does not change the exit code: a receipt can be unmatched honestly.
+#![forbid(unsafe_code)]
 
-use seclog_verify::{check_receipts, hex32, parse_witness, recorder_receipts, render, render_receipts, verify, Options};
+use seclog_verify::measure::{self, parse_pcr, parse_reference, Replay};
+use seclog_verify::{check_receipts, hex32, parse_witness, recorder_receipts, render, render_receipts, verify_files, Options};
 use std::path::Path;
 
 fn usage(why: &str) -> ! {
-    eprintln!("seclog_verify: {why}\nusage: seclog_verify [--tpm-anchor HEX [--tpm-counter N]] [--witness CAPTURE] [--receipts LOGFILE]... EXPORT...");
-    std::process::exit(3);
+    usage_exit(why, 3)
 }
 
-fn read(p: &Path, files: &mut Vec<Vec<u8>>) {
+fn usage_exit(why: &str, code: i32) -> ! {
+    eprintln!("seclog_verify: {why}\nusage: seclog_verify [--tpm-anchor HEX [--tpm-counter N]] [--witness CAPTURE] [--receipts LOGFILE]... [--boot-reference FILE [--pcr INDEX=HEX]... [--no-tpm] [--pcr-base N] [--seed FILE]] EXPORT...");
+    std::process::exit(code);
+}
+
+fn read(p: &Path, files: &mut Vec<(String, Vec<u8>)>) {
     if p.is_dir() {
         let Ok(rd) = std::fs::read_dir(p) else { usage(&format!("cannot read {}", p.display())) };
         let mut names: Vec<_> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
@@ -32,14 +31,21 @@ fn read(p: &Path, files: &mut Vec<Vec<u8>>) {
         }
     } else {
         match std::fs::read(p) {
-            Ok(b) => files.push(b),
+            Ok(b) => files.push((p.display().to_string(), b)),
             Err(e) => usage(&format!("cannot read {}: {e}", p.display())),
         }
     }
 }
 
+fn text(path: &str) -> String {
+    String::from_utf8(std::fs::read(path).unwrap_or_else(|e| usage(&format!("cannot read {path}: {e}"))))
+        .unwrap_or_else(|_| usage(&format!("{path} is not text")))
+}
+
 fn main() {
     let mut opts = Options::default();
+    let mut boot = Replay { reference: Vec::new(), seed: None, pcrs: Vec::new(), pcr_base: azos_limits::TPM_PCR_BASE as u8, no_tpm: false };
+    let mut with_boot_options = false;
     let mut files = Vec::new();
     let mut receipts = Vec::new();
     let mut args = std::env::args().skip(1);
@@ -63,17 +69,54 @@ fn main() {
                 let bytes = std::fs::read(&v).unwrap_or_else(|e| usage(&format!("cannot read {v}: {e}")));
                 receipts.extend(recorder_receipts(&bytes));
             }
+            "--boot-reference" => {
+                let v = args.next().unwrap_or_else(|| usage("--boot-reference needs a file"));
+                boot.reference = parse_reference(&text(&v)).unwrap_or_else(|e| usage(&format!("{v}: {e}")));
+            }
+            "--seed" => {
+                let v = args.next().unwrap_or_else(|| usage("--seed needs a file"));
+                boot.seed = Some(hex32(&text(&v)).unwrap_or_else(|| usage("--seed holds 64 hex digits")));
+                with_boot_options = true;
+            }
+            "--pcr" => {
+                let v = args.next().unwrap_or_else(|| usage("--pcr needs INDEX=HEX"));
+                boot.pcrs.push(parse_pcr(&v).unwrap_or_else(|| usage("--pcr takes INDEX=64 hex digits")));
+                with_boot_options = true;
+            }
+            "--pcr-base" => {
+                let v = args.next().unwrap_or_else(|| usage("--pcr-base needs a number"));
+                boot.pcr_base = v.parse().unwrap_or_else(|_| usage("--pcr-base takes a decimal number"));
+                with_boot_options = true;
+            }
+            "--no-tpm" => {
+                boot.no_tpm = true;
+                with_boot_options = true;
+            }
             "-h" | "--help" => usage("check an exported security log"),
             _ => read(Path::new(&a), &mut files),
         }
     }
+    if opts.tpm_counter.is_some() && opts.tpm_anchor.is_none() {
+        usage_exit("--tpm-counter requires --tpm-anchor", 2);
+    }
+    if (with_boot_options && boot.reference.is_empty()) || (boot.no_tpm && !boot.pcrs.is_empty()) {
+        usage("the boot options need --boot-reference, and --no-tpm takes no --pcr");
+    }
     if files.is_empty() {
         usage("no export given");
     }
-    let r = verify(&files, &opts);
+    let r = verify_files(files.iter().map(|(path, data)| (path.clone(), data.as_slice())), &opts);
     print!("{}", render(&r));
     if !receipts.is_empty() {
         print!("{}", render_receipts(&check_receipts(&r, &receipts)));
     }
-    std::process::exit(r.verdict.exit_code());
+    let mut verdict = r.verdict;
+    if !boot.reference.is_empty() {
+        let o = measure::check(r.sealed(), &boot);
+        for l in &o.lines {
+            println!("measured boot: {l}");
+        }
+        verdict = verdict.max(o.verdict);
+    }
+    std::process::exit(verdict.exit_code());
 }

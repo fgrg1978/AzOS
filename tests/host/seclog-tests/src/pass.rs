@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The sealer's pass (`azos_seclog::pass`, what the kernel's `seclog` task
-//! runs) over a security ring in memory: producers publish into it, the pass
-//! folds, declares and seals, and the verifier reads what the ring holds.
+//! Tests of the sealer against an in-memory security ring.
 
 use azos_rings::region::record::{self as rec, Envelope, Head, Read, Region, RingSpec, Writer};
 use azos_seclog::ack::Page;
@@ -15,7 +13,6 @@ const ENTRIES: u32 = 32;
 const LOG: usize = 64;
 const HZ: u64 = 1000;
 
-/// A region of one security ring, in memory.
 struct Rig {
     _mem: Vec<u64>,
     region: Region,
@@ -48,7 +45,6 @@ impl Rig {
         self.publish(ts, kind::EVENT, &e.encode())
     }
 
-    /// Every record the ring still holds, oldest first.
     fn records(&self) -> Vec<(Envelope, [u8; PAYLOAD])> {
         let ring = self.region.ring(0).unwrap();
         let mut c = ring.oldest();
@@ -99,14 +95,14 @@ impl Host for FakeHost<'_> {
     }
 }
 
-/// A TPM: the extend index and the counter.
 struct FakeTpm {
     anchor: Hash,
     counter: u64,
     refuse: bool,
     foreign: bool,
-    /// The extend lands and the answer is lost.
+    /// When set, the TPM commits the extend but loses its reply.
     lose: bool,
+    unreadable: bool,
 }
 
 impl Hw for FakeTpm {
@@ -125,7 +121,7 @@ impl Hw for FakeTpm {
         !self.lose
     }
     fn read(&mut self) -> Option<Hash> {
-        Some(self.anchor)
+        (!self.unreadable).then_some(self.anchor)
     }
 }
 
@@ -163,13 +159,11 @@ fn new_boot(_rig: &Rig, host: &mut FakeHost<'_>, tpm: &FakeTpm) -> Pass<LOG> {
     Pass::new(Sealer::new(Backend::TpmNv, tpm.anchor, 5), 0, 0)
 }
 
-/// The first pass seals; the TPM holds that seal; what the ring holds then
-/// verifies whole.
 #[test]
 fn pass_the_first_pass_seals_and_the_ring_verifies() {
     let rig = Rig::new();
     let mut host = FakeHost::new(&rig);
-    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false };
+    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false, unreadable: false };
     let mut p = new_boot(&rig, &mut host, &tpm);
     host.event(Class::ImageLoad, 1);
     assert!(pass(&mut p, &rig, &mut host, Some(&mut tpm), None).is_some(), "the first pass seals");
@@ -180,14 +174,12 @@ fn pass_the_first_pass_seals_and_the_ring_verifies() {
     assert!(f.iter().all(|x| !x.is_evidence()), "{f:?}");
 }
 
-/// The ring laps the sealer: the loss is declared, by class, and sealed as
-/// soon as the urgent seals' spacing lets it, so no declaration stays
-/// uncovered longer than `urgent_s`.
+/// Urgent seal spacing must not leave a loss declaration uncovered longer than `urgent_s`.
 #[test]
 fn pass_a_loss_is_declared_by_class_and_sealed_at_once() {
     let rig = Rig::new();
     let mut host = FakeHost::new(&rig);
-    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false };
+    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false, unreadable: false };
     let mut p = new_boot(&rig, &mut host, &tpm);
     host.event(Class::Login, 1);
     pass(&mut p, &rig, &mut host, Some(&mut tpm), None);
@@ -207,13 +199,12 @@ fn pass_a_loss_is_declared_by_class_and_sealed_at_once() {
     assert!(last.through > loss[0].0, "the seal covers the declaration");
 }
 
-/// logd claims records still in the ring (a pending slot it gave up on): the
-/// kernel waits until the ring drops them, then declares them.
+/// Wait for the ring to drop records before declaring logd's claimed losses from an unfinished slot.
 #[test]
 fn pass_a_claim_of_records_still_in_the_ring_waits_for_the_ring() {
     let rig = Rig::new();
     let mut host = FakeHost::new(&rig);
-    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false };
+    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false, unreadable: false };
     let page: Page = unsafe { core::mem::zeroed() };
     let mut p = new_boot(&rig, &mut host, &tpm);
     let lost = host.event(Class::Camera, 9);
@@ -222,7 +213,6 @@ fn pass_a_claim_of_records_still_in_the_ring_waits_for_the_ring() {
     host.now += 1000;
     pass(&mut p, &rig, &mut host, Some(&mut tpm), Some(&page));
     assert!(kinds(&rig.records(), kind::SINK_LOSS).is_empty(), "the record is still in the ring");
-    // The ring moves on and drops it.
     for i in 0..ENTRIES {
         host.event(Class::CapDenial, 200 + i);
         if i % 8 == 0 {
@@ -239,18 +229,14 @@ fn pass_a_claim_of_records_still_in_the_ring_waits_for_the_ring() {
     assert_eq!(s.sink_lost, 1, "the seal counts it");
 }
 
-/// A declared sink loss says whether the sink was running: the claim of a
-/// logd whose heartbeat moves rests on its word alone and is marked so, one
-/// of a logd that had stopped is not; the seal commits the mark, and the
-/// verifier reports it.
-///
-/// **Canary.** `canary-sink-claim-unmarked`: a declaration is never marked.
+/// Mark a running sink's loss claim as self-reported; the seal commits that mark.
+/// Canary `canary-sink-claim-unmarked` suppresses the mark.
 #[test]
 fn pass_a_sink_loss_says_whether_the_sink_was_running() {
     let run = |beating: bool| {
         let rig = Rig::new();
         let mut host = FakeHost::new(&rig);
-        let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false };
+        let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false, unreadable: false };
         let page: Page = unsafe { core::mem::zeroed() };
         let mut p = new_boot(&rig, &mut host, &tpm);
         let lost = host.event(Class::Camera, 9);
@@ -283,8 +269,7 @@ fn pass_a_sink_loss_says_whether_the_sink_was_running() {
     assert_eq!(run(false), (false, false), "a stopped sink's is not");
 }
 
-/// A sink page whose claim count is far ahead (logd's word): the kernel
-/// reads at most a page's worth and says it lapped.
+/// Read at most one page of claims and report a lap if the sink's count is farther ahead.
 #[test]
 fn pass_a_claim_count_from_the_sink_bounds_nothing() {
     let rig = Rig::new();
@@ -300,13 +285,12 @@ fn pass_a_claim_count_from_the_sink_bounds_nothing() {
     assert!(host.notes.contains(&Note::ClaimsLapped));
 }
 
-/// High-value records in every pass: the urgent seals stop at the day's
-/// budget; the period's seal still comes.
+/// Urgent seals must respect the daily budget without blocking periodic seals.
 #[test]
 fn pass_urgent_seals_keep_to_the_days_budget() {
     let rig = Rig::new();
     let mut host = FakeHost::new(&rig);
-    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false };
+    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false, unreadable: false };
     let mut p = new_boot(&rig, &mut host, &tpm);
     host.event(Class::Login, 1);
     pass(&mut p, &rig, &mut host, Some(&mut tpm), None);
@@ -321,18 +305,13 @@ fn pass_urgent_seals_keep_to_the_days_budget() {
     assert_eq!(tpm.counter as usize, host.seals.len(), "one increment per seal");
 }
 
-/// The TPM refuses an extend once: nothing is sealed until the retry, which
-/// the TPM takes under the counter the failed try took; every seal is
-/// hardware and the chain verifies. A TPM that keeps refusing goes advisory
-/// after the tries, and says so.
-///
-/// **Canary.** `canary-hw-latch`: the first refusal latches the boot's seals
-/// to advisory.
+/// Retry a failed extend with the same counter; repeated refusals switch to advisory.
+/// Canary `canary-hw-latch` switches the entire boot to advisory on the first refusal.
 #[test]
 fn pass_a_transient_tpm_refusal_is_retried_and_a_persistent_one_goes_advisory() {
     let rig = Rig::new();
     let mut host = FakeHost::new(&rig);
-    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false };
+    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false, unreadable: false };
     let mut p = new_boot(&rig, &mut host, &tpm);
     host.event(Class::Update, 1);
     pass(&mut p, &rig, &mut host, Some(&mut tpm), None);
@@ -342,7 +321,7 @@ fn pass_a_transient_tpm_refusal_is_retried_and_a_persistent_one_goes_advisory() 
     assert_eq!(pass(&mut p, &rig, &mut host, Some(&mut tpm), None), None, "refused: nothing is sealed yet");
     assert!(host.notes.contains(&Note::Retrying));
     assert_eq!(host.seals.len(), 1);
-    // Inside the wait the TPM is not asked.
+    // The retry wait must make no TPM calls.
     let asked = tpm.counter;
     host.now += 500;
     assert_eq!(pass(&mut p, &rig, &mut host, Some(&mut tpm), None), None);
@@ -359,7 +338,6 @@ fn pass_a_transient_tpm_refusal_is_retried_and_a_persistent_one_goes_advisory() 
     assert!(!host.notes.contains(&Note::Refused));
     let f = verify(&rig.records());
     assert!(f.iter().all(|x| !x.is_evidence()) && !f.iter().any(|x| matches!(x, Finding::Advisory { .. })), "{f:?}");
-    // A TPM that never answers: advisory after the tries, and the pass says so.
     tpm.refuse = true;
     host.now += 61_000;
     host.event(Class::Update, 4);
@@ -371,16 +349,13 @@ fn pass_a_transient_tpm_refusal_is_retried_and_a_persistent_one_goes_advisory() 
     assert_eq!(host.seals.last().map(|s| s.1), Some(false));
 }
 
-/// An extend the TPM took whose answer was lost is not taken again: the seal
-/// is a hardware seal of the value the TPM holds, with no divergence, and the
-/// chain verifies.
-///
-/// **Canary.** `canary-extend-readback`: the extend is taken again and the seal says diverged.
+/// Use TPM readback to record a completed extend as hardware after its reply is lost.
+/// Canary `canary-extend-readback` repeats the extend and reports divergence.
 #[test]
 fn pass_an_extend_the_tpm_took_with_its_answer_lost_is_not_taken_again() {
     let rig = Rig::new();
     let mut host = FakeHost::new(&rig);
-    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false };
+    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false, unreadable: false };
     let mut p = new_boot(&rig, &mut host, &tpm);
     host.event(Class::Update, 1);
     pass(&mut p, &rig, &mut host, Some(&mut tpm), None);
@@ -400,12 +375,11 @@ fn pass_an_extend_the_tpm_took_with_its_answer_lost_is_not_taken_again() {
     assert!(f.iter().all(|x| !x.is_evidence()), "{f:?}");
 }
 
-/// Something else extends the index: the seal says diverged.
 #[test]
 fn pass_a_foreign_extend_is_said() {
     let rig = Rig::new();
     let mut host = FakeHost::new(&rig);
-    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: true, lose: false };
+    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: true, lose: false, unreadable: false };
     let mut p = new_boot(&rig, &mut host, &tpm);
     host.event(Class::Update, 1);
     pass(&mut p, &rig, &mut host, Some(&mut tpm), None);
@@ -413,13 +387,12 @@ fn pass_a_foreign_extend_is_said() {
     assert!(host.notes.contains(&Note::Diverged));
 }
 
-/// The urgent seals of the day are spent by a trigger; a declared loss is
-/// still sealed, from a budget of its own.
+/// Declared losses have a separate seal budget from urgent triggers.
 #[test]
 fn pass_a_declaration_has_its_own_seal_budget() {
     let rig = Rig::new();
     let mut host = FakeHost::new(&rig);
-    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false };
+    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false, unreadable: false };
     let mut p = new_boot(&rig, &mut host, &tpm);
     host.event(Class::Login, 1);
     pass(&mut p, &rig, &mut host, Some(&mut tpm), None);
@@ -437,4 +410,75 @@ fn pass_a_declaration_has_its_own_seal_budget() {
     pass(&mut p, &rig, &mut host, Some(&mut tpm), None);
     assert_eq!(host.seals.len(), before + 1, "the loss is sealed all the same");
     assert!(!kinds(&rig.records(), kind::LOSS).is_empty());
+}
+
+#[test]
+fn ambiguous_extend_keeps_coverage() {
+    let rig = Rig::new();
+    let mut host = FakeHost::new(&rig);
+    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: true, unreadable: true };
+    let mut p = new_boot(&rig, &mut host, &tpm);
+    host.event(Class::Login, 1);
+    assert_eq!(pass(&mut p, &rig, &mut host, Some(&mut tpm), None), None);
+    let landed = tpm.anchor;
+    let later = host.event(Class::Login, 2);
+    host.now += HZ;
+    tpm.lose = false;
+    tpm.unreadable = false;
+    assert!(pass(&mut p, &rig, &mut host, Some(&mut tpm), None).is_some());
+    let seal = host.seals[0].0;
+    assert_eq!((seal.anchor, seal.through, seal.flags & azos_seclog::FLAG_DIVERGED), (landed, later, 0));
+    host.now += 61 * HZ;
+    assert!(pass(&mut p, &rig, &mut host, Some(&mut tpm), None).is_some());
+    assert!(host.seals[1].0.through > later);
+    let lines: Vec<_> = rig.records().into_iter().map(|(env, payload)| super::line(&super::Rec { env, payload })).collect();
+    let opts = seclog_verify::Options { tpm_anchor: Some(tpm.anchor), tpm_counter: Some(tpm.counter), witness: vec![] };
+    let report = seclog_verify::verify(&[super::tool::file(1, &lines)], &opts);
+    assert_eq!(report.verdict, seclog_verify::Verdict::Intact, "{}", seclog_verify::render(&report));
+}
+
+#[test]
+fn reused_claim_slots_report_lapped() {
+    use azos_seclog::ack::CLAIMS;
+    let page = Page::default();
+    for i in 0..CLAIMS as u64 {
+        page.claim(i, i + 1);
+    }
+    let mut results = Vec::new();
+    page.read_claims(0, |claim| {
+        if results.is_empty() {
+            std::thread::scope(|s| s.spawn(|| {
+                for i in CLAIMS as u64..2 * CLAIMS as u64 {
+                    page.claim(i, i + 1);
+                }
+            }).join().unwrap());
+        }
+        results.push(claim);
+    });
+    assert_eq!(results[0], Some((0, 1)));
+    assert!(results[1..].iter().all(Option::is_none));
+}
+
+#[test]
+fn concurrent_claims_only_whole_pairs() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let page = Page::default();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for i in 1..=50_000 {
+                page.claim(i, !i);
+            }
+            done.store(true, Ordering::Release);
+        });
+        let mut seen = 0;
+        loop {
+            seen = page.read_claims(seen, |claim| {
+                if let Some((first, count)) = claim {
+                    assert_eq!(count, !first);
+                }
+            });
+            if seen == 50_000 && done.load(Ordering::Acquire) { break; }
+        }
+    });
 }

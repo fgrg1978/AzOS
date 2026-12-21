@@ -13,12 +13,11 @@ use azos_libsys as sys;
 pub enum ServedError {
     /// The task serves no endpoint.
     NoEndpoint,
-    /// The endpoint behind `handle` would not bind (another live port has its
-    /// calls, the port is full).
+    /// The endpoint behind `handle` would not bind (another live port has its calls, the port is full).
     Refused { handle: u32, error: PortError },
 }
 
-/// How long a server backs off after a refused wait, ms.
+/// Backoff in milliseconds after a refused port wait.
 const PAUSE_MS: u64 = 10;
 
 /// A server's event port, destroyed when dropped.
@@ -37,11 +36,8 @@ impl Port {
         sys::port::bind(self.cap.as_ref(), sys::port::Source::Calls(ep), key)
     }
 
-    /// Report the calls of every endpoint this task serves: each endpoint
-    /// capability it holds with `READ` and no badge. One the kernel refuses
-    /// as not this task's to serve (an interface it calls) is skipped; any
-    /// other refusal fails the whole bind, so a served endpoint is never left
-    /// unbound and silent. How many were bound.
+    /// Bind held, unbadged `READ` endpoints. Skip `NotServer` and fail on any other refusal so a served endpoint cannot go silent.
+    /// Return the number bound or `NoEndpoint` if none were bound.
     pub fn bind_served(&self, key: u64) -> Result<u32, ServedError> {
         let read = azos_abi::cap::CapPerms::READ.bits();
         let mut n = 0;

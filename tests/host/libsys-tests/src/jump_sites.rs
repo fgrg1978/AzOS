@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `crates/core/trace/src/jump.rs` (static keys), pulled in by
-//! `#[path]`: the site table and the two ISAs' patch encoders. The vectors
-//! are words the assembler and linker produced in a built kernel (rv:
-//! `j` = `jal zero`; arm: `b`), read back with llvm-objdump.
+//! Site table and patch encoders from `crates/core/trace/src/jump.rs`.
+//! Vectors are words from a built kernel (`j` = `jal zero`, arm `b`), read with llvm-objdump.
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the suite uses trace encodings without executing the jump sites")]
 #[path = "../../../../crates/core/trace/src/jump.rs"]
 mod jump;
 
@@ -16,9 +14,7 @@ const RV: [(u64, u64, u32); 3] = [
     (0x8021_ef64, 0x8021_f632, 0x6ce0_006f),
     (0x802c_f02c, 0x802c_f0f2, 0x0c60_006f),
 ];
-// x86_64: (site, target, the five bytes at the site), a built kernel's
-// `.azos_keys` (its RELATIVE relocations) and llvm-objdump. The third is the
-// near target the assembler would have made a two-byte `jmp rel8`.
+// x86_64 `(site, target, five bytes)` from a built kernel's `.azos_keys`. The third target is near enough for `jmp rel8`.
 const X86: [(u64, u64, [u8; 5]); 3] = [
     (0xffff_ffff_8013_ca05, 0xffff_ffff_8013_d313, [0xe9, 0x09, 0x09, 0x00, 0x00]),
     (0xffff_ffff_8013_d119, 0xffff_ffff_8013_d347, [0xe9, 0x29, 0x02, 0x00, 0x00]),
@@ -74,7 +70,7 @@ fn a_site_holds_its_nop_or_its_branch_and_nothing_else() {
     assert_eq!(rv.word(true), Ok(RV[0].2));
     assert_eq!(rv.state(RV_NOP), Ok(false));
     assert_eq!(rv.state(RV[0].2), Ok(true));
-    // Another site's branch, a compressed nop pair, an A64 nop: refused.
+    // Another site's branch, a compressed nop pair, or an A64 nop is refused.
     assert_eq!(rv.state(RV[1].2), Err(SiteError::Unexpected));
     assert_eq!(rv.state(0x0001_0001), Err(SiteError::Unexpected));
     assert_eq!(rv.state(A64_NOP), Err(SiteError::Unexpected));
@@ -82,8 +78,7 @@ fn a_site_holds_its_nop_or_its_branch_and_nothing_else() {
     assert_eq!(a.word(false), Ok(A64_NOP));
     assert_eq!(a.state(A64[0].2), Ok(true));
     assert_eq!(a.state(RV_NOP), Err(SiteError::Unexpected));
-    // A misaligned site (a compressed-assembled riscv64 site), an unknown
-    // kind, a branch that cannot reach: refused before any word is chosen.
+    // A misaligned site (compressed riscv64), an unknown kind, or an unreachable branch is refused before a word is chosen.
     assert_eq!(KeySite { site: RV[0].0 + 2, ..rv }.word(false), Err(SiteError::Misaligned));
     assert_eq!(KeySite { kind: 9, ..rv }.word(true), Err(SiteError::Kind));
     assert_eq!(KeySite { target: rv.site + (4 << 20), ..rv }.word(true), Err(SiteError::Range));
@@ -104,10 +99,7 @@ fn the_table_parses_whole_entries_only() {
     assert!(parse(&raw[..raw.len() - 1]).is_none());
 }
 
-// A64_PAN=probe boot-once sites: the linked `b` and the two `msr` words as
-// the assembler emitted them in a built kernel (copy_to_user's window,
-// llvm-objdump: `b` 0x1400000b at the site, `msr PAN, #0` d500409f and
-// `msr PAN, #1` d500419f in its slow paths).
+// PAN probe sites from a built kernel's `copy_to_user` window: linked `b` 0x1400000b, `msr PAN, #0` d500409f, `msr PAN, #1` d500419f.
 #[test]
 fn a_pan_site_is_patched_to_the_assembler_s_msr_or_nop() {
     let clr = KeySite { site: 0xffff_ff80_401a_8590, target: 0xffff_ff80_401a_85bc, key: KEY_A64_PAN, kind: KIND_A64_PAN_CLR };
@@ -118,8 +110,7 @@ fn a_pan_site_is_patched_to_the_assembler_s_msr_or_nop() {
     assert_eq!(set.pan_word(true), Ok(0xd500_419f));
     assert_eq!(clr.pan_word(false), Ok(A64_NOP));
     assert_eq!(set.pan_word(false), Ok(A64_NOP));
-    // Not a trace key: the trace patcher's encoders refuse it, and a trace
-    // site is not a PAN site.
+    // Not a trace key. Trace encoders refuse it, and a trace site is not a PAN site.
     assert_eq!(clr.word(true), Err(SiteError::Kind));
     let tr = KeySite { site: A64[0].0, target: A64[0].1, key: 1, kind: KIND_A64_B };
     assert_eq!(tr.pan_word(true), Err(SiteError::Kind));
@@ -127,9 +118,7 @@ fn a_pan_site_is_patched_to_the_assembler_s_msr_or_nop() {
     assert!(KEY_A64_PAN >= 32);
 }
 
-// `SpinWait` alternative sites (N2b): the table carries the replacement in
-// the low word and the linked word (0: a branch) in the high word. The
-// words are from a built kernel (llvm-objdump --mattr=+zacas,+zawrs,+lse).
+// `SpinWait` sites: replacement in the low word, linked word (0: a branch) in the high word, from a built kernel (`llvm-objdump --mattr=+zacas,+zawrs,+lse`).
 #[test]
 fn an_alternative_site_reads_its_two_words() {
     // riscv64 `amocas.w.aq a1, s6, (a0)` linked as a `j`.
@@ -148,7 +137,6 @@ fn an_alternative_site_reads_its_two_words() {
     assert_eq!(a.alt_is_linked(A64[0].2), Ok(true));
     assert_eq!(a.alt_is_linked(A64_NOP), Ok(false));
     assert_eq!(a.alt_is_linked(A64[0].2 | 0x8000_0000), Ok(true), "a `bl` to a shared fallback too");
-    // Misaligned and foreign kinds are refused.
     assert_eq!(KeySite { site: 0x8020_0002, ..cas }.alt_word(), Ok(0x2d65_25af), "rv: 2 mod 4 is a site");
     assert_eq!(KeySite { site: 0x8020_0001, ..cas }.alt_word(), Err(SiteError::Misaligned));
     assert_eq!(KeySite { site: 0xffff_ff80_4000_0002, ..a }.alt_word(), Err(SiteError::Misaligned));
@@ -166,8 +154,7 @@ fn an_x86_site_is_the_assembler_s_jmp_or_the_five_byte_nop() {
         assert_eq!(k.x86_state(&X86_NOP5), Ok(false));
     }
     let k = KeySite { site: X86[0].0, target: X86[0].1, key: 1, kind: KIND_X86_JMP };
-    // Another site's jmp, the int3 of a sequence in progress, the two-byte
-    // jmp, another five-byte nop form: refused.
+    // Another site's jmp, an in-progress int3, a two-byte jmp, or another five-byte nop is refused.
     assert_eq!(k.x86_state(&X86[1].2), Err(SiteError::Unexpected));
     assert_eq!(k.x86_state(&[0xcc, 0x09, 0x09, 0x00, 0x00]), Err(SiteError::Unexpected));
     assert_eq!(k.x86_state(&[0xeb, 0x07, 0x90, 0x90, 0x90]), Err(SiteError::Unexpected));
@@ -180,7 +167,7 @@ fn an_x86_site_is_the_assembler_s_jmp_or_the_five_byte_nop() {
     assert!(x86_jmp(s, (s + 5).wrapping_sub(1 << 31)).is_some());
     assert_eq!(x86_jmp(s, (s + 5).wrapping_sub((1 << 31) + 1)), None);
     assert_eq!(KeySite { target: k.site.wrapping_sub(4 << 30), ..k }.x86_bytes(true), Err(SiteError::Range));
-    // The kinds do not mix: a word kind has no five bytes, an x86 site no word.
+    // Kinds do not mix. A word kind has no five bytes, and an x86 site has no word.
     let rv = KeySite { site: RV[0].0, target: RV[0].1, key: 1, kind: KIND_RV_JAL };
     assert_eq!(rv.x86_bytes(true), Err(SiteError::Kind));
     assert!(KeySite { site: 0xffff_ffff_8040_0000, ..k }.word(true).is_err());

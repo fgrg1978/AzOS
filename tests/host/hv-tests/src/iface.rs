@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Vm` and `Vcpu` interfaces: their ids, their registry rows and their
-//! wire form, through the generated client and dispatcher.
+//! `Vm` and `Vcpu`: ids, registry rows, and the wire form.
 
 use azos_devif::{
     by_key, by_name, key, outcome, parse_target, Cap, Out, Vcpu, VcpuCall, VcpuClient, VcpuIdl, Vm, VmCall, VmClient, VmIdl,
@@ -13,7 +12,6 @@ use azos_devif::vm::{
 };
 use azos_idl::{MsgDesc, Result as IdlResult, Transport};
 
-/// A transport whose far end is a dispatcher over a mock.
 struct Loop<'a>(&'a dyn Fn(&MsgDesc, &mut MsgDesc));
 
 impl Transport for &Loop<'_> {
@@ -185,14 +183,12 @@ fn a_memory_object_and_a_port_cross_as_capability_entries() {
     let mut c = VmClient::new(&l);
     assert_eq!(VmCall::ram(&mut c, Cap::from_raw(7), 0x8010_0000), Ok(Out::ok(())));
     assert_eq!(VmCall::traps(&mut c, Cap::from_raw(8), Cap::from_raw(9), 0xE0E0), Ok(Out::ok(())));
-    // The NIC is refused by the server's rule, and the refusal comes back as the outcome.
     assert_eq!(VmCall::net(&mut c, Cap::from_raw(10)), Ok(Out::err(outcome::REFUSED)));
     assert_eq!(mock.borrow().ram, vec![(7, 0x8010_0000)]);
     assert_eq!(mock.borrow().traps, vec![(8, 9, 0xE0E0)]);
     assert_eq!(mock.borrow().nic, vec![10]);
     // The handles are entries, not words: header + gpa, header + key, header.
     assert_eq!(*seen.borrow(), vec![(2, 1), (2, 2), (1, 1)]);
-    // The trap page the interface names is the one the wire form has.
     assert_eq!(TRAP_PAGE_BYTES, azos_hv::trapwire::PAGE_BYTES);
 }
 
@@ -220,7 +216,6 @@ fn a_vcpu_call_crosses_the_wire_and_comes_back() {
     assert_eq!(mock.borrow().kicks, 1);
     assert_eq!(VcpuCall::state(&mut c), Ok(Out::ok(RUN_FAULTED | 3 << 8)));
     assert_eq!((RUN_STOPPED, RUN_RUNNING, RUN_FAULTED), (0, 1, 2));
-    // Pause and resume are ops of their own, each with its own answer.
     assert_eq!(VcpuCall::pause(&mut c), Ok(Out::ok(())));
     assert_eq!(VcpuCall::pause(&mut c), Ok(Out::err(outcome::BUSY)), "a second pause is refused");
     assert_eq!(VcpuCall::resume(&mut c), Ok(Out::ok(())));
@@ -230,7 +225,6 @@ fn a_vcpu_call_crosses_the_wire_and_comes_back() {
 
 #[test]
 fn a_request_for_the_other_interface_is_refused_by_id() {
-    // A Vcpu request handed to the Vm dispatcher.
     let mock = std::cell::RefCell::new(MockVm::default());
     let serve = |req: &MsgDesc, rep: &mut MsgDesc| {
         let _ = VmIdl::dispatch(&mut *mock.borrow_mut(), req, rep);

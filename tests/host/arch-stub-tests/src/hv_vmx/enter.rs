@@ -436,7 +436,7 @@ fn exit_with(v: &mut Vmcs, reason: u32, q: u64, ilen: u64) {
 }
 
 #[test]
-fn the_boot_cpu_starts_in_pvh_state_and_its_cpuid_is_answered_without_leaving() {
+fn boot_cpuid_answered_without_exit() {
     let _g = serial();
     let mut r = Rig::new(1, &[0x0F, 0xA2, 0xF4]);
     r.m.cpu
@@ -471,7 +471,7 @@ fn the_boot_cpu_starts_in_pvh_state_and_its_cpuid_is_answered_without_leaving() 
 }
 
 #[test]
-fn a_device_access_in_the_ept_is_decoded_from_guest_memory_and_completed() {
+fn ept_access_decoded_from_guest() {
     let _g = serial();
     // mov eax, [ebx] (32-bit protected mode); hlt.
     let mut r = Rig::new(1, &[0x8B, 0x03, 0xF4]);
@@ -496,7 +496,7 @@ fn a_device_access_in_the_ept_is_decoded_from_guest_memory_and_completed() {
 }
 
 #[test]
-fn a_device_access_in_a_larger_vm_is_decoded_from_the_bytes_the_entry_recorded() {
+fn larger_vm_decoded_from_bytes() {
     let _g = serial();
     // SVM's decode assist hands the service the instruction; VMX has none, so the
     // entry reads the bytes itself: without them a VM of two vCPUs cannot
@@ -524,7 +524,7 @@ fn a_device_access_in_a_larger_vm_is_decoded_from_the_bytes_the_entry_recorded()
 }
 
 #[test]
-fn only_a_data_access_to_unmapped_memory_has_its_bytes_recorded() {
+fn unmapped_data_access_bytes_recorded() {
     let _g = serial();
     let mut r = Rig::with_vcpus(1, 2, &[0x89, 0x03, 0xF4]);
     let insn_len = |r: &Rig| r.img().vmcb.rd8(azos_arch::hv::mmio::OFF_INSN_LEN);
@@ -554,7 +554,7 @@ fn only_a_data_access_to_unmapped_memory_has_its_bytes_recorded() {
 }
 
 #[test]
-fn a_fault_on_mapped_memory_is_the_monitors() {
+fn mapped_memory_fault_is_monitors() {
     let _g = serial();
     let mut r = Rig::new(1, &[0xF4]);
     r.m.cpu.then(|v, _| {
@@ -567,7 +567,7 @@ fn a_fault_on_mapped_memory_is_the_monitors() {
 }
 
 #[test]
-fn a_port_nobody_serves_is_an_empty_bus() {
+fn unserved_port_is_empty_bus() {
     let _g = serial();
     let mut r = Rig::new(1, &[0xEC, 0xF4]);
     r.m.cpu
@@ -586,7 +586,7 @@ fn a_port_nobody_serves_is_an_empty_bus() {
 }
 
 #[test]
-fn an_interrupt_waits_for_the_window_then_goes_in() {
+fn interrupt_waits_window_then_enters() {
     let _g = serial();
     let mut r = Rig::new(1, &[0xF4]);
     r.host.apic.lock().unwrap().pending = Some(0x41);
@@ -612,7 +612,7 @@ fn an_interrupt_waits_for_the_window_then_goes_in() {
 }
 
 #[test]
-fn an_exit_that_interrupts_event_delivery_does_not_lose_the_event() {
+fn interrupted_delivery_keeps_the_event() {
     let _g = serial();
     let mut r = Rig::new(1, &[0xF4]);
     r.host.apic.lock().unwrap().pending = Some(0x50);
@@ -637,7 +637,7 @@ fn an_exit_that_interrupts_event_delivery_does_not_lose_the_event() {
 }
 
 #[test]
-fn a_physical_nmi_is_run_by_the_host_and_an_interrupt_is_left_for_it() {
+fn host_runs_nmi_leaves_interrupt() {
     let _g = serial();
     let mut r = Rig::new(1, &[0xF4]);
     r.m.cpu
@@ -668,7 +668,7 @@ fn mc_runs(c: &Cpu) -> usize {
 }
 
 #[test]
-fn a_machine_check_exit_runs_the_host_handler_after_the_tables_are_back() {
+fn mce_exit_host_after_tables() {
     let _g = serial();
     let mut r = Rig::new(1, &[0xF4]);
     r.m.cpu.then(|v, _| {
@@ -682,7 +682,7 @@ fn a_machine_check_exit_runs_the_host_handler_after_the_tables_are_back() {
 }
 
 #[test]
-fn a_machine_check_during_entry_runs_the_host_handler_and_other_failures_do_not() {
+fn entry_mce_only_runs_host() {
     let _g = serial();
     let mut r = Rig::new(1, &[0xF4]);
     r.m.cpu.then(|v, _| {
@@ -701,7 +701,7 @@ fn a_machine_check_during_entry_runs_the_host_handler_and_other_failures_do_not(
 }
 
 #[test]
-fn only_a_machine_check_exception_runs_the_host_handler() {
+fn only_mce_exception_runs_host() {
     let _g = serial();
     for info in [3 << 8 | 1, 1 << 11 | 3 << 8 | 17, 3 << 8 | 14, 2 << 8 | 2, 4 << 8 | 18, 6 << 8 | 18] {
         let mut r = Rig::new(1, &[0xF4]);
@@ -724,7 +724,7 @@ fn dr6_writes(c: &Cpu) -> Vec<&str> {
 }
 
 #[test]
-fn a_debug_trap_merges_its_cause_into_dr6_and_is_reflected_to_the_guest() {
+fn debug_trap_merges_dr6_reflected() {
     let _g = serial();
     let mut r = Rig::new(1, &[0x90, 0xF4]);
     r.m.cpu.dr6 = 0xFFFF_1FF3;
@@ -748,7 +748,7 @@ fn a_debug_trap_merges_its_cause_into_dr6_and_is_reflected_to_the_guest() {
 }
 
 #[test]
-fn an_icebp_is_reflected_after_the_instruction() {
+fn icebp_reflected_after_instruction() {
     let _g = serial();
     let mut r = Rig::new(1, &[0xF1, 0xF4]);
     r.m.cpu
@@ -767,7 +767,7 @@ fn an_icebp_is_reflected_after_the_instruction() {
 }
 
 #[test]
-fn an_alignment_check_is_reflected_and_no_other_exit_touches_dr6() {
+fn ac_reflected_dr6_untouched() {
     let _g = serial();
     let mut r = Rig::new(1, &[0xF4]);
     r.m.cpu
@@ -787,7 +787,7 @@ fn an_alignment_check_is_reflected_and_no_other_exit_touches_dr6() {
 }
 
 #[test]
-fn cr8_is_emulated_without_leaving_the_entry() {
+fn cr8_emulated_without_leaving_entry() {
     let _g = serial();
     let mut r = Rig::new(1, &[0xF4]);
     r.m.cpu
@@ -817,7 +817,7 @@ fn cr8_is_emulated_without_leaving_the_entry() {
 }
 
 #[test]
-fn a_cr_access_nothing_serves_ends_the_vcpu_visibly() {
+fn unserved_cr_access_ends_vcpu() {
     let _g = serial();
     let mut r = Rig::new(1, &[0xF4]);
     // mov cr0, rax clearing a forced bit: control register 0, MOV to CR.
@@ -829,7 +829,7 @@ fn a_cr_access_nothing_serves_ends_the_vcpu_visibly() {
 }
 
 #[test]
-fn a_refusal_by_the_cpu_is_an_invalid_state_and_leaves_the_vmcs_clear() {
+fn cpu_refusal_invalid_vmcs_clear() {
     let _g = serial();
     let mut r = Rig::new(1, &[0xF4]);
     r.m.cpu.then(|_, _| false);
@@ -851,7 +851,7 @@ fn a_refusal_by_the_cpu_is_an_invalid_state_and_leaves_the_vmcs_clear() {
 }
 
 #[test]
-fn the_ept_is_invalidated_only_when_the_tables_change() {
+fn ept_invalidated_only_on_change() {
     let _g = serial();
     let mut r = Rig::new(1, &[0xF4]);
     for _ in 0..3 {
@@ -873,7 +873,7 @@ fn the_ept_is_invalidated_only_when_the_tables_change() {
 }
 
 #[test]
-fn the_syscall_msrs_cr2_and_the_registers_round_trip_through_an_entry() {
+fn msrs_cr2_regs_round_trip() {
     let _g = serial();
     let mut r = Rig::new(1, &[0xF4]);
     // The CPU stores the guest's listed MSRs at the exit; here the guest changed two.
@@ -934,7 +934,7 @@ fn refused_flush(r: &mut Rig) {
 }
 
 #[test]
-fn a_failed_invept_refuses_the_entry() {
+fn failed_invept_refuses_entry() {
     let _g = serial();
     let mut r = Rig::new(1, &[0xF4]);
     r.m.cpu.invept_ok = false;
@@ -942,7 +942,7 @@ fn a_failed_invept_refuses_the_entry() {
 }
 
 #[test]
-fn a_failed_invvpid_refuses_the_entry() {
+fn failed_invvpid_refuses_entry() {
     let _g = serial();
     let mut r = Rig::new(1, &[0xF4]);
     assert!(r.m.k.vpid);
@@ -952,7 +952,7 @@ fn a_failed_invvpid_refuses_the_entry() {
 }
 
 #[test]
-fn a_refused_flush_is_retried_on_the_next_entry() {
+fn refused_flush_retried_next_entry() {
     let _g = serial();
     let mut r = Rig::new(1, &[0xF4]);
     r.m.cpu.invept_ok = false;
@@ -968,7 +968,7 @@ fn a_refused_flush_is_retried_on_the_next_entry() {
 }
 
 #[test]
-fn a_reserved_cr8_value_is_a_gp_in_the_guest_without_leaving_the_entry() {
+fn reserved_cr8_gp_without_leaving() {
     let _g = serial();
     let mut r = Rig::new(1, &[0xF4]);
     let gp = 1 << 31 | 1 << 11 | 3 << 8 | 13;
@@ -1006,7 +1006,7 @@ fn a_reserved_cr8_value_is_a_gp_in_the_guest_without_leaving_the_entry() {
 }
 
 #[test]
-fn the_nmi_window_ends_the_block_so_a_second_nmi_goes_in_at_the_same_rip() {
+fn nmi_window_ends_block() {
     let _g = serial();
     let nmi = 1 << 31 | 2 << 8 | 2;
     let mut r = Rig::new(1, &[0xF4]);
@@ -1038,7 +1038,7 @@ fn the_nmi_window_ends_the_block_so_a_second_nmi_goes_in_at_the_same_rip() {
 }
 
 #[test]
-fn rdpmc_is_a_gp_in_the_guest() {
+fn rdpmc_raises_gp_in_guest() {
     let _g = serial();
     let mut r = Rig::new(1, &[0x0F, 0x33, 0xF4]);
     r.m.cpu
@@ -1078,7 +1078,7 @@ fn serve(st: &mut VcpuState, vmcb: &mut Vmcb, regs: &mut GuestRegs, mem: &dyn Gu
 }
 
 #[test]
-fn the_service_answers_rdpmc_with_gp_and_invlpga_with_ud() {
+fn service_rdpmc_gp_invlpga_ud() {
     for (c, inj, err) in [(code::RDPMC, 0x8000_0B0Du32, Some(0u32)), (code::INVLPGA, 1 << 31 | 3 << 8 | 6, None)] {
         let mut vmcb = Vmcb::new();
         vmcb.init_real_mode(0x1000, 1);
@@ -1142,7 +1142,7 @@ impl Drop for Reused {
 }
 
 #[test]
-fn a_cpu_that_ran_a_released_vcpu_flushes_when_its_frame_comes_back() {
+fn cpu_with_released_vcpu_flushes() {
     let _g = serial();
     // No other test uses this VM id, nor CPUs 1 and 2.
     const VMID: u16 = 2;
@@ -1171,7 +1171,7 @@ fn a_cpu_that_ran_a_released_vcpu_flushes_when_its_frame_comes_back() {
 }
 
 #[test]
-fn a_vcpu_back_on_a_cpu_it_left_flushes_there() {
+fn vcpu_returning_to_cpu_flushes() {
     let _g = serial();
     const A: usize = 3;
     const B: usize = 4;
@@ -1185,7 +1185,7 @@ fn a_vcpu_back_on_a_cpu_it_left_flushes_there() {
 }
 
 #[test]
-fn an_entry_on_a_cpu_beyond_the_per_cpu_records_is_refused() {
+fn entry_beyond_percpu_records_refused() {
     let _g = serial();
     let mut r = Rig::new(1, &[0xF4]);
     let nr_cpus = azos_arch_api::tlb_gen::HARTS;
@@ -1203,7 +1203,7 @@ const PKE: u64 = 1 << 22;
 const GP: u32 = 0x8000_0B0D;
 
 #[test]
-fn a_mov_to_cr4_that_sets_pke_is_a_gp_in_the_guest_without_leaving_the_entry() {
+fn cr4_pke_gp_without_exit() {
     let _g = serial();
     let mut r = Rig::new(1, &[0xF4]);
     r.m.cpu
@@ -1235,7 +1235,7 @@ fn a_mov_to_cr4_that_sets_pke_is_a_gp_in_the_guest_without_leaving_the_entry() {
 }
 
 #[test]
-fn a_mov_to_cr4_without_pke_that_exits_is_not_served() {
+fn cr4_exit_without_pke_unserved() {
     let _g = serial();
     let mut r = Rig::new(1, &[0xF4]);
     r.m.cpu.then(|v, regs| {
@@ -1247,7 +1247,7 @@ fn a_mov_to_cr4_without_pke_that_exits_is_not_served() {
 }
 
 #[test]
-fn cr4_writes_are_intercepted_only_on_a_host_with_protection_keys() {
+fn cr4_intercepted_only_with_pke() {
     let _g = serial();
     for pku in [false, true] {
         let mut r = Rig::new(1, &[0xF4]);
@@ -1280,7 +1280,7 @@ fn cr4_guest(long: bool) -> Vmcb {
 }
 
 #[test]
-fn the_service_writes_cr4_from_the_decode_assist_and_refuses_pke() {
+fn cr4_decode_assist_refuses_pke() {
     for flush_by_asid in [false, true] {
         let mut v = cr4_guest(true);
         v.wr64(off::EXIT_INFO_1, 1 << 63 | 1);
@@ -1306,7 +1306,7 @@ fn the_service_writes_cr4_from_the_decode_assist_and_refuses_pke() {
 }
 
 #[test]
-fn without_the_decode_assist_the_service_reads_the_mov_from_the_guest() {
+fn no_assist_reads_guest_mov() {
     // 32-bit, one vCPU: mov cr4, ecx from memory; the upper half of a register is not CR4's.
     let mut v = cr4_guest(false);
     let mut st = VcpuState::new(0, 1, 1);
@@ -1330,7 +1330,7 @@ fn without_the_decode_assist_the_service_reads_the_mov_from_the_guest() {
 }
 
 #[test]
-fn only_a_mov_to_cr4_from_a_register_is_decoded() {
+fn only_register_cr4_mov_decoded() {
     let long = |c: &[u8]| mov_to_cr4(c, Mode::Long);
     assert_eq!(long(&[0x0F, 0x22, 0xE0]), Some((0, 3)));
     assert_eq!(long(&[0x0F, 0x22, 0xE7]), Some((7, 3)));
@@ -1344,7 +1344,7 @@ fn only_a_mov_to_cr4_from_a_register_is_decoded() {
 }
 
 #[test]
-fn a_cr4_write_raises_the_gp_of_the_cpu_the_guest_sees() {
+fn cr4_write_raises_cpu_gp() {
     use azos_arch::hv::serve::cr4_refused;
     const PGE: u64 = 1 << 7;
     const PCE: u64 = 1 << 8;
@@ -1385,7 +1385,7 @@ fn a_cr4_write_raises_the_gp_of_the_cpu_the_guest_sees() {
 }
 
 #[test]
-fn the_service_refuses_a_cr4_bit_the_guest_is_not_offered() {
+fn cr4_bit_not_offered_refused() {
     let mut v = cr4_guest(true);
     v.wr64(off::CR4, PAE);
     v.wr64(off::EXIT_INFO_1, 1 << 63 | 1);
@@ -1399,7 +1399,7 @@ fn the_service_refuses_a_cr4_bit_the_guest_is_not_offered() {
 }
 
 #[test]
-fn without_nrips_the_length_comes_from_the_bytes_even_with_the_decode_assist() {
+fn no_nrips_length_from_bytes() {
     let mut v = cr4_guest(true);
     v.wr64(off::CR4, PAE);
     v.wr64(off::EXIT_INFO_1, 1 << 63 | 8);

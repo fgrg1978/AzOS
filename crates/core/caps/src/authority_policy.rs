@@ -45,11 +45,11 @@ pub const fn console_seed_ifaces(lockdown: bool) -> &'static [u16] {
     }
 }
 
-/// `holds` is `WRITE` on the row's endpoint. A command the table does not name proceeds.
+/// `holds` is `WRITE` on the row's endpoint. A command the table does not name is refused.
 pub fn may_proceed(cmd: &str, lockdown: bool, holds: bool) -> bool {
     match row(cmd) {
         Some(r) => !enforced(r, lockdown) || holds,
-        None => true,
+        None => cfg!(feature = "console-unlisted-proceeds-canary"),
     }
 }
 

@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `Smmuv3Remote`: the kernel's half of an SMMU a monitor owns. A model of the
-//! monitor records what it was asked; the descriptors are the kernel's own, so
-//! they are read back from the memory the unit would fetch them from.
-//!
-//! WHY. Every stream the kernel sets up goes through the monitor, and the
-//! entry the monitor writes names the descriptor the kernel wrote: a descriptor
-//! written after the entry went live, a stream left in a mode the kernel did not
-//! ask for, or an ASID that stays held, each is a DMA path nobody saw.
+//! Write SMMU descriptors before the monitor makes the corresponding entries live.
+//! The test checks the requested mode and ASID lifecycle because a stale entry can leave DMA enabled.
 
 use crate::common::TestMem;
 use azos_iommu::smmuv3::{classify, encode_cd, Remote, RemoteStream, Smmuv3Remote, CD_BYTES};
@@ -68,17 +62,12 @@ fn a_translating_stream_is_nested_on_a_descriptor_written_before_the_monitor_hea
     assert_eq!(l.calls[0], "init 0x9050000 0x20000 7");
     let cd_pa = mem.page(0); // the descriptors' page, the unit's only allocation
     assert_eq!(l.calls[1], format!("attach 3 Nested({cd_pa})"));
-    // ASID 1, the first: its descriptor, as the stage-1-only driver writes it.
     assert_eq!(l.cd_seen, vec![encode_cd(0x8020_0000, 4, 5, 1)[0]]);
     assert!(mem.cleaned_all(cd_pa, CD_BYTES), "visible to a unit that does not snoop");
 }
 
-/// **A stream that translates already is refused before its descriptor is
-/// rewritten**, the way the register driver makes a live entry invalid first:
-/// the unit never fetches a descriptor half old, half new.
-///
-/// **Canary.** Skip the `Block` for a stream that holds an ASID: the call
-/// sequence has no `Block` between the two `Nested`.
+/// Block a translating stream before rewriting its descriptor so the unit cannot fetch a partially updated one.
+/// Canary: skip Block and the monitor sees successive Nested calls without an intervening Block.
 #[test]
 fn a_stream_that_translates_again_is_blocked_while_its_descriptor_is_rewritten() {
     let (mut u, m, mem) = unit();
@@ -117,12 +106,13 @@ fn bypass_is_stage_two_only_and_block_is_block_and_neither_is_a_bypass() {
 #[test]
 fn a_stream_that_stops_translating_gives_its_asid_back() {
     let (mut u, _, _) = unit();
-    for dev in 0..16 {
+    let all = azos_iommu::TAGS as u32;
+    for dev in 0..all {
         u.attach(dev, DomainMode::Translate { root_pa: 0x8020_0000 }).unwrap();
     }
-    assert!(u.attach(16, DomainMode::Translate { root_pa: 0x8020_0000 }).is_err(), "all 16 held");
+    assert!(u.attach(all, DomainMode::Translate { root_pa: 0x8020_0000 }).is_err(), "every id held");
     u.attach(5, DomainMode::Block).unwrap();
-    u.attach(16, DomainMode::Translate { root_pa: 0x8020_0000 }).unwrap();
+    u.attach(all, DomainMode::Translate { root_pa: 0x8020_0000 }).unwrap();
 }
 
 #[test]

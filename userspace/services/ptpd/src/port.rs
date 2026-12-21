@@ -1,124 +1,64 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The slave port: IEEE 1588 end-to-end delay measurement over UDP.
-//!
-//! The slave stamps a Sync on arrival (`t2`), learns the master's departure
-//! time from the Sync or its Follow_Up (`t1`), sends a Delay_Req (`t3`) and
-//! learns the master's arrival time from the Delay_Resp (`t4`). Offset and
-//! delay come from all four ([`e2e_measure`]). The 802.1AS peer-delay
-//! exchange is not here: it needs a raw Ethernet socket, which the kernel
-//! keeps to itself (`crates/net/stack/src/socket.rs`), so it comes with the
-//! capability that grants one.
-//!
-//! The master is chosen by `bmc` (Announce, qualification, best dataset) and
-//! the exchange ends in one number pair, which [`Host::sample`] hands to the
-//! kernel's `Clock` interface. **The engine disciplines nothing**: the kernel's
-//! PLL/FLL (`azos_time::clockdisc`) filters, slews or steps; this file only
-//! has to measure the wall clock against the master correctly.
-//!
-//! **Sign and scale.** A sample is `offset_ns` = reference minus wall clock
-//! (positive when the wall clock is behind: the opposite of PTP's
-//! `offsetFromMaster`) and `delay_ns` = the exchange's round trip (twice the
-//! mean path delay), the convention of the SNTP feeder. The master's timestamps
-//! are on the PTP scale (TAI); the wall clock is UTC, so the master's times are
-//! moved by the `currentUtcOffset` its Announce states before they meet the
-//! wall clock's. A master that does not state a valid offset on the PTP
-//! timescale ([`Foreign::utc_known`]) gives no sample at all: a 37 s error
-//! offered to the discipline would be stepped into the clock.
-//!
-//! **What software timestamps cost.** Every `t2`/`t4` is the wall clock read
-//! after the datagram was taken off the socket, every `t3` just before the send
-//! call: the error is the receive path's latency (the poll period of the host
-//! loop plus the kernel's queueing), one-sided, and half of it lands in the
-//! offset. The rate ratio between the GM and this clock is not used: over a
-//! Sync interval of 125 ms it is below a nanosecond at 10 ppm, far below the
-//! timestamps' error.
-//!
-//! **What an exchange may pair.** The `(t1, t2)` of a Sync is used by every
-//! Delay_Req sent while it is fresh and by none after: a Sync older than
-//! [`STALE_SYNCS`] of the master's own Sync intervals is dropped (a master that
-//! still announces but no longer syncs would otherwise have its last Sync paired
-//! with a `t3`/`t4` taken arbitrarily later, and the offset would be off by half
-//! the drift or step in between). The same holds when the wall clock moved
-//! against the monotonic one between the stamps of an exchange by more than a
-//! slew can ([`clock_moved`]), and after the kernel stepped it in answer to our
-//! own sample: `t2` on the old clock and `t3` on the new one is a half-step
-//! error fed straight back to the discipline.
-//!
-//! No sockets, no clock, no allocation: the host passes the time with every
-//! message and reads the sends through [`Host`], so the whole exchange is
-//! scripted on the host (`tests/host/ptpd-tests`).
+//! IEEE 1588 end-to-end delay. Measurement only. The kernel PLL/FLL (`azos_time::clockdisc`) is what moves the clock.
+//! `offset_ns` is reference minus wall, positive when the wall clock is behind. PTP stores that same quantity as `offsetFromMaster` with the opposite sign. `delay_ns` is the round trip, twice the mean path delay, matching the SNTP feeder.
+//! Master stamps are TAI and the wall clock is UTC. Announce `currentUtcOffset` puts them on one scale before they are combined. A master that fails [`Foreign::utc_known`] yields no sample. Taking one would step a 37 s error into the clock.
+//! `t2` and `t4` are the wall clock after the datagram is taken off the socket. `t3` is just before the send. The leftover error is receive-path latency: the host poll period plus kernel queueing. It sits on one side of the exchange, so half of it shows up in the offset. The grandmaster rate ratio is ignored. Over a 125 ms Sync, 10 ppm is under a nanosecond, smaller than the timestamp error.
 
 use crate::bmc::{Foreign, Table, DEFAULT_INTERVAL_NS};
 use crate::wire::{self, flag, mt, Body, Header, PortId, MSG_MAX, TS_1588};
 
-/// What the kernel's discipline did with a sample (`Clock::sample`'s answer).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sampled {
     Slewed,
     Stepped,
     Filtered,
-    /// The step is one the clock will not make.
+    /// The clock refused this step.
     Refused,
-    /// The call did not reach the interface, or it failed.
+    /// The call never reached the interface, or the interface failed.
     Failed,
 }
 
-/// What the engine tells its host to report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// Now following the grandmaster with this identity.
+    /// Following the grandmaster with this identity.
     Master([u8; 8]),
-    /// The master went silent.
     MasterLost,
-    /// The master's time is not on the PTP scale with a valid UTC offset: no
-    /// sample is offered.
+    /// Master time is not PTP scale with a valid UTC offset, so no sample is offered.
     NoUtc,
-    /// A sample was offered.
     Sample { offset_ns: i64, delay_ns: u64, how: Sampled },
 }
 
-/// The world around the engine.
 pub trait Host {
-    /// Put `msg` on the wire. The software transmit timestamp: the wall clock
-    /// read just before the send; `None` when the message did not leave.
+    /// Software transmit stamp: wall clock just before the send. `None` if the message did not leave.
     fn send(&mut self, msg: &[u8]) -> Option<i128>;
-    /// Offer a measurement to the kernel's `Clock` interface.
     fn sample(&mut self, offset_ns: i64, delay_ns: u64) -> Sampled;
-    /// Something to report.
     fn event(&mut self, e: Event);
 }
 
-/// The port's fixed parameters.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
-    /// The `domainNumber` served (the topology's `[clock] ptp_domain`).
+    /// `domainNumber` this port serves (the topology's `[clock] ptp_domain`).
     pub domain: u8,
-    /// This clock's identity (a PTP clock identity is any 8 bytes unique on
-    /// the network).
+    /// This clock's identity: any 8 bytes unique on the network.
     pub identity: [u8; 8],
 }
 
-/// Delay_Req interval until the master states one in a Delay_Resp.
+/// Delay_Req spacing until a Delay_Resp states the master's interval.
 pub const DELAY_REQ_INTERVAL_NS: u64 = 1_000_000_000;
-/// The Sync interval assumed until a Sync states one.
+/// Sync spacing assumed until a Sync states one.
 pub const DEFAULT_SYNC_INTERVAL_NS: u64 = 1_000_000_000;
-/// Sync intervals after which a Sync is too old to pair with a Delay_Req: a
-/// lost Sync or two are bridged, a silent master is not.
+/// Sync intervals before a Sync is too old to pair. A gap of one or two Syncs is still usable. A longer silence would fold half the drift or step into the offset.
 pub const STALE_SYNCS: u64 = 3;
-/// What two software timestamps of one exchange may disagree by, ns (the
-/// receive path's latency, which the poll period of the host loop dominates).
+/// How far two software stamps of one exchange may disagree, ns. The host loop's poll period is most of the receive latency.
 const STAMP_JITTER_NS: i128 = 2_000_000;
-/// How fast the wall clock may run against the monotonic one, parts per
-/// million: the discipline's slew limit and frequency correction (500 ppm
-/// each, `azos_time::clockdisc`) plus the oscillator.
+/// Fastest wall-versus-monotonic rate still treated as slewing, ppm. Slew and frequency correction are 500 ppm each (`azos_time::clockdisc`); the rest is the oscillator.
 const RATE_PPM_MAX: i128 = 1_500;
-/// Intervals stated by a header are `2^n` seconds; the ones believed lie here.
+/// A header interval is `2^n` seconds. Exponents outside this window are ignored.
 const LOG_MIN: i8 = -7;
 const LOG_MAX: i8 = 4;
 
-/// The interval a header's `logMessageInterval` states, ns; `default` when it
-/// states none (0x7F) or an absurd one.
+/// Nanoseconds for a header `logMessageInterval`. `default` covers 0x7F and any exponent outside `LOG_MIN`..=`LOG_MAX`.
 fn interval_ns(log: i8, default: u64) -> u64 {
     if !(LOG_MIN..=LOG_MAX).contains(&log) {
         return default;
@@ -130,17 +70,16 @@ fn interval_ns(log: i8, default: u64) -> u64 {
     }
 }
 
-/// The master's time (PTP scale) on the wall clock's scale (UTC).
+/// Shift a PTP (TAI) stamp onto the UTC wall clock.
 fn to_utc(t: i128, utc_offset: i16) -> i128 {
     t - utc_offset as i128 * 1_000_000_000
 }
 
-/// What one exchange says about the wall clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Measure {
     /// Reference minus wall clock.
     pub offset_ns: i64,
-    /// The exchange's round trip.
+    /// Round trip of this exchange.
     pub delay_ns: u64,
 }
 
@@ -148,75 +87,63 @@ fn clamp_i64(v: i128) -> i64 {
     v.clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
-/// The end-to-end exchange: `t1` the master's departure of Sync and `t4` its
-/// arrival of Delay_Req (both on the master's scale, correction fields
-/// already folded in), `t2` the slave's arrival of Sync and `t3` its departure
-/// of Delay_Req (the wall clock).
-///
-/// The Sync leg takes `d_ms` and the Delay_Req leg `d_sm`, and the slave is
-/// ahead of the master by `s`: `t2 - t1 = s + d_ms`, `t4 - t3 = -s + d_sm`. The
-/// offset is `-s` estimated as `((t4 - t3) - (t2 - t1)) / 2`, which is exact
-/// when the legs are equal and otherwise off by `(d_sm - d_ms) / 2`: a path
-/// with asymmetric delay is a bias no measurement on that path can see. The
-/// delay is the sum of the legs, exact either way.
-pub fn e2e_measure(t1: i128, t2: i128, t3: i128, t4: i128) -> Measure {
+/// `t1` and `t4` are the master's, corrections already folded in. `t2` and `t3` are the wall clock.
+/// Matching legs make the offset exact. Unequal legs leave it off by half the difference. Path asymmetry is a bias this exchange cannot see. The delay is the sum of the legs either way.
+pub fn e2e_measure(t1: i128, t2: i128, t3: i128, t4: i128) -> Option<Measure> {
     let (forward, back) = (t2 - t1, t4 - t3);
-    Measure { offset_ns: clamp_i64((back - forward) / 2), delay_ns: (forward + back).max(0) as u64 }
+    let round_trip = forward + back;
+    if round_trip < -STAMP_JITTER_NS {
+        return None;
+    }
+    let delay_ns = u64::try_from(round_trip.max(0)).ok()?;
+    Some(Measure { offset_ns: clamp_i64((back - forward) / 2), delay_ns })
 }
 
-/// Whether the wall clock moved against the monotonic clock between two
-/// instants by more than slewing explains: `w0`/`m0` and `w1`/`m1` are the wall
-/// and monotonic readings (ns) of the earlier and the later. A step; or the
-/// clock was set by someone else.
+/// True when the wall clock moved against monotonic time by more than slewing explains.
+/// `w0`/`m0`, then `w1`/`m1`, are wall and monotonic readings in ns. A step, or some other writer set the clock.
 pub fn clock_moved(w0: i128, m0: u64, w1: i128, m1: u64) -> bool {
     let mono = m1 as i128 - m0 as i128;
     let wall = w1 - w0;
     (wall - mono).abs() > STAMP_JITTER_NS + mono.abs() * RATE_PPM_MAX / 1_000_000
 }
 
-/// A Sync received, its Follow_Up awaited.
+/// Sync is in hand. Its Follow_Up has not arrived.
 #[derive(Clone, Copy, Debug)]
 struct SyncRx {
     seq: u16,
-    /// Our arrival time.
     t2: i128,
-    /// Monotonic time of the arrival (ns).
+    /// Monotonic arrival time, ns.
     at: u64,
-    /// The Sync's correction field, ns.
+    /// Sync correction, ns.
     correction: i128,
 }
 
-/// A Sync whose departure time is known: `t1` (the master's, PTP scale, with
-/// both correction fields added) and `t2` (ours).
+/// Departure time is known. `t1` is the master's PTP time plus both corrections. `t2` is local.
 #[derive(Clone, Copy, Debug)]
 struct SyncDone {
     t1: i128,
     t2: i128,
-    /// Monotonic time of the arrival (ns).
     at: u64,
 }
 
-/// A Delay_Req sent.
 #[derive(Clone, Copy, Debug)]
 struct DelayReqTx {
     seq: u16,
-    /// Monotonic time it was sent (ns).
+    /// Monotonic time of the send, ns.
     at: u64,
     t3: i128,
     sync: SyncDone,
 }
 
-/// The slave port.
 pub struct Port {
     cfg: Config,
     id: PortId,
     table: Table,
     master: Option<Foreign>,
-    /// `NoUtc` was reported for this master.
+    /// `NoUtc` already reported for the current master.
     warned: bool,
     sync: Option<SyncRx>,
     last_sync: Option<SyncDone>,
-    /// The master's Sync interval, ns.
     sync_interval: u64,
     dreq: Option<DelayReqTx>,
     dreq_seq: u16,
@@ -246,12 +173,10 @@ impl Port {
         Header::new(TS_1588, msg_type, domain, self.id, seq)
     }
 
-    /// One message arrived. `now` is the monotonic clock (ns), `t_rx` the wall
-    /// clock read as the datagram was taken off the socket.
+    /// One message. `now` is monotonic ns. `t_rx` is the wall clock when the datagram was taken off the socket.
     pub fn rx<H: Host>(&mut self, h: &mut H, now: u64, t_rx: i128, buf: &[u8]) {
         let Ok((hdr, body)) = wire::parse(buf) else { return };
-        // Not ours: another profile, another domain, or this node's own message
-        // back.
+        // Drop it: wrong profile, wrong domain, or our own message coming back.
         if hdr.transport_specific != TS_1588 || hdr.domain != self.cfg.domain || hdr.source.clock == self.id.clock {
             return;
         }
@@ -270,11 +195,10 @@ impl Port {
         }
     }
 
-    /// The timers: master selection and expiry, the age of the last Sync, the
-    /// next Delay_Req. Called often (every pass of the host loop).
+    /// Selection, expiry, Sync age, and the next Delay_Req. Once per pass of the host loop.
     pub fn tick<H: Host>(&mut self, h: &mut H, now: u64) {
         self.select(h, now);
-        // A master that stopped syncing leaves nothing to pair a Delay_Req with.
+        // Once Syncs stop, a Delay_Req has nothing left to pair with.
         let stale = self.sync_interval.saturating_mul(STALE_SYNCS);
         if self.last_sync.is_some_and(|s| now.saturating_sub(s.at) > stale) {
             self.last_sync = None;
@@ -284,7 +208,6 @@ impl Port {
         }
     }
 
-    /// Choose the master; start or stop following.
     fn select<H: Host>(&mut self, h: &mut H, now: u64) {
         let best = self.table.best(now);
         let same = match (&self.master, &best) {
@@ -293,7 +216,7 @@ impl Port {
             _ => false,
         };
         if !same {
-            // A new master: nothing measured against the old one carries over.
+            // Master changed. Measurements against the previous one do not carry over.
             self.sync = None;
             self.last_sync = None;
             self.dreq = None;
@@ -305,7 +228,7 @@ impl Port {
                 None => Event::MasterLost,
             });
         }
-        // Keep the freshest announced time scale of the master followed.
+        // Refresh the timescale announced by the master we follow.
         self.master = best;
     }
 
@@ -322,7 +245,7 @@ impl Port {
         if hdr.flags & flag::TWO_STEP != 0 {
             self.sync = Some(SyncRx { seq: hdr.seq, t2: t_rx, at, correction });
         } else {
-            // One-step: the Sync carries its own departure time.
+            // One-step Sync already carries its departure time.
             self.sync = None;
             self.last_sync = Some(SyncDone { t1: origin + correction, t2: t_rx, at });
         }
@@ -336,8 +259,7 @@ impl Port {
         self.last_sync = Some(SyncDone { t1: precise_origin + s.correction + hdr.correction_ns(), t2: s.t2, at: s.at });
     }
 
-    /// Offer a measurement, unless the master's time cannot be placed on the
-    /// wall clock's scale.
+    /// Pass a measurement up when the master's time can be placed on the wall clock.
     fn offer<H: Host>(&mut self, h: &mut H, m: Measure) {
         let Some(master) = self.master else { return };
         if !master.utc_known() {
@@ -349,7 +271,7 @@ impl Port {
         }
         let how = h.sample(m.offset_ns, m.delay_ns);
         if how == Sampled::Stepped {
-            // Every stamp taken so far is on the clock as it was.
+            // Stamps taken so far belong to the clock as it was. An old `t2` beside a new `t3` feeds half the step straight back into the discipline.
             self.sync = None;
             self.last_sync = None;
             self.dreq = None;
@@ -363,12 +285,11 @@ impl Port {
         let hdr = self.header(mt::DELAY_REQ, self.cfg.domain, self.dreq_seq);
         let mut out = [0u8; MSG_MAX];
         let n = wire::encode_request(&mut out, &hdr);
-        // The next one is due whether or not this one gets an answer.
+        // The next request is due even when this one is never answered.
         self.next_dreq = now.saturating_add(self.dreq_interval);
         self.dreq = h.send(&out[..n]).map(|t3| DelayReqTx { seq: self.dreq_seq, at: now, t3, sync });
         if self.dreq.is_some_and(|d| clock_moved(sync.t2, sync.at, d.t3, now)) {
-            // The wall clock was set since the Sync: nothing stamped before
-            // pairs with what is stamped now.
+            // The wall clock moved after the Sync. Stamps from before do not pair with stamps taken now.
             self.dreq = None;
             self.last_sync = None;
         }
@@ -380,18 +301,19 @@ impl Port {
         }
         let Some(d) = self.dreq.take_if(|d| d.seq == hdr.seq) else { return };
         let Some(m) = self.master else { return };
-        // The master states the pace; it counts from the request it answers.
+        // The master names the interval, counted from the request it is answering.
         self.dreq_interval = interval_ns(hdr.log_interval, self.dreq_interval).max(125_000_000);
         self.next_dreq = d.at.saturating_add(self.dreq_interval);
         if clock_moved(d.t3, d.at, t_rx, now) {
-            // Set while the request was in flight: `t3` is on the old clock.
+            // The clock was set while the request was in flight, so `t3` is still on the old clock.
             self.last_sync = None;
             return;
         }
-        // Both reference times on the wall clock's scale; the correction field
-        // of the Delay_Resp is residence time spent on the way back.
+        // Both reference times, on the wall clock's scale. The Delay_Resp correction is residence time on the way back.
         let t1 = to_utc(d.sync.t1, m.utc_offset);
         let t4 = to_utc(receive - hdr.correction_ns(), m.utc_offset);
-        self.offer(h, e2e_measure(t1, d.sync.t2, d.t3, t4));
+        if let Some(measure) = e2e_measure(t1, d.sync.t2, d.t3, t4) {
+            self.offer(h, measure);
+        }
     }
 }

@@ -18,7 +18,10 @@
 # The kernel binds each module to the SHA-256 of these exact bytes
 # (`build/module_hashes*.rs`, `include!`d under the `lx-loader` feature only).
 # The default kernel neither includes the table nor has the two syscalls.
-LX_CC ?= $(firstword $(wildcard $(shell brew --prefix llvm 2>/dev/null)/bin/clang) clang)
+include mk/userspace-deps.mk
+cargo_elf_deps = $(or $(CARGO_ELF_DEPS_$(1)),$(error Run tools/build/gen_elf_deps.py for $(1))) mk/userspace-deps.mk $(USER_LTO_TABLE) $(USER_LTO_SH)
+
+LX_CC ?= $(or $(shell prefix=$$(brew --prefix llvm 2>/dev/null) && [ -n "$$prefix" ] && [ -x "$$prefix/bin/clang" ] && printf '%s' "$$prefix/bin/clang"),clang)
 LXMOD_SRC := userspace/tests/lxmod/lxtest.c
 LXMOD_CFLAGS := -ffreestanding -fno-pic -fno-common -fno-builtin -nostdinc -O2 \
                 -Wall -Wextra -Werror
@@ -119,8 +122,7 @@ userspace: $(IMAGE_ELF_PATHS_ON)
 # E11.AQ3 ring-3 driver — Rust no_std ELF, for the riscv64 target spec
 # ($(RV_UFLAGS), sdk/targets: the layout too, no linker script).  The output
 # is copied (not stripped) into build/gpio_drv.elf for the disk image to pick up.
-$(GPIO_DRV_ELF): $(GPIO_DRV_DIR)/src/main.rs $(GPIO_DRV_DIR)/Cargo.toml \
-               $(LIBSYS_SRC)
+$(GPIO_DRV_ELF): $(call cargo_elf_deps,$(GPIO_DRV_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(GPIO_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(GPIO_DRV_BUILT) $@
@@ -179,19 +181,6 @@ $(BOARD_KEY_STAMP): FORCE
 	@mkdir -p $(BOARD_DIR)
 	@[ "$$(cat $@ 2>/dev/null)" = "$(BOARD_KEY_CHOICE)" ] || printf '%s\n' "$(BOARD_KEY_CHOICE)" > $@
 
-# The inference service (MLSRV.ELF, userspace/services/infsrv) links
-# userspace/lib/ml (the GGUF engine and bundle reader), the
-# interface crates of the Infer endpoint and the decision records, as well as
-# libsys; cargo does not see through to make, so those sources are
-# prerequisites here.
-MLSRV_DEPS := $(wildcard $(MLSRV_DIR)/src/*.rs) $(MLSRV_DIR)/Cargo.toml $(MLSRV_DIR)/build.rs \
-              $(shell find userspace/lib/ml/src userspace/lib/decisions/src -maxdepth 1 -name '*.rs' -not -name '* [0-9]*') \
-              userspace/lib/ml/Cargo.toml userspace/lib/decisions/Cargo.toml $(LIBSYS_SRC) \
-              $(shell find crates/core/topology/src crates/core/limits/src crates/core/devif/src crates/core/idl/src crates/core/decision/src crates/core/rings/src crates/core/crypto/src -maxdepth 1 -name '*.rs' -not -name '* [0-9]*') \
-              crates/core/topology/Cargo.toml crates/core/topology/build.rs crates/core/limits/Cargo.toml \
-              crates/core/devif/Cargo.toml crates/core/idl/Cargo.toml crates/core/decision/Cargo.toml \
-              crates/core/rings/Cargo.toml crates/core/crypto/Cargo.toml \
-              crates/core/limits/build.rs $(KCONFIG_FILES) $(wildcard .config) $(wildcard tools/keys/test_pub.bin)
 # Kconfig IDL_UNSTABLE_OPS: the service serves the Infer ops marked
 # #[unstable] (azos_idl's `unstable`). The stamp holds the choice, so a change
 # rebuilds the service instead of shipping the other one.
@@ -202,7 +191,9 @@ $(MLSRV_IDL_STAMP): FORCE
 	@mkdir -p $(OUT_BUILD)
 	@printf '%s\n' '$(MLSRV_IDL_FEATURES)' | cmp -s - $@ \
 	    || printf '%s\n' '$(MLSRV_IDL_FEATURES)' >$@
-$(MLSRV_ELF): $(MLSRV_DEPS) $(TOPOLOGY_KEY_STAMP) $(MLSRV_IDL_STAMP)
+$(MLSRV_ELF): $(call cargo_elf_deps,$(MLSRV_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(KCONFIG_FILES) $(wildcard .config) $(wildcard tools/keys/test_pub.bin) $(TOPOLOGY_KEY_STAMP) \
+    $(MLSRV_IDL_STAMP)
 	@mkdir -p $(OUT_BUILD)
 	cd $(MLSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(MLSRV_QEMU_BUILD) $(RV_UFLAGS) $(MLSRV_KEY_FEATURES) $(MLSRV_IDL_FEATURES)
 	cp $(MLSRV_BUILT) $@
@@ -215,18 +206,18 @@ $(MLSRV_ELF): $(MLSRV_DEPS) $(TOPOLOGY_KEY_STAMP) $(MLSRV_IDL_STAMP)
 # directory as the probe. The key choice reaches build.rs through the
 # environment as for the ML service: the QEMU build must not see
 # TOPOLOGY_PUBKEY_PATH, the board build exactly the named key.
-PKGD_DEPS := $(wildcard $(PKGD_DIR)/src/*.rs) $(PKGD_DIR)/Cargo.toml $(PKGD_DIR)/Cargo.lock $(PACKAGES_LIB_SRC) $(TLS_LIB_SRC) $(LIBSYS_SRC) third_party/VENDOR_PIN \
-              $(shell find crates/core/topology/src crates/core/limits/src crates/core/decision/src crates/core/devif/src crates/core/idl/src crates/net/tftp/src userspace/lib/names/src userspace/lib/decisions/src userspace/lib/term/src -maxdepth 1 -name '*.rs' -not -name '* [0-9]*') \
-              crates/core/topology/Cargo.toml crates/core/topology/build.rs crates/core/limits/Cargo.toml \
-              crates/core/limits/build.rs $(KCONFIG_FILES) $(wildcard .config) $(wildcard tools/keys/test_pub.bin)
 PKGD_CARGO = --vendored -- build --release --manifest-path $(PKGD_DIR)/Cargo.toml
-$(PKGD_ELF): $(PKGD_DEPS) $(TOPOLOGY_KEY_STAMP) $(RV_USER_KCONFIG) $(SDK_KEY_riscv64)
+$(PKGD_ELF): $(call cargo_elf_deps,$(PKGD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    third_party/VENDOR_PIN $(KCONFIG_FILES) $(wildcard .config) $(wildcard tools/keys/test_pub.bin) \
+    $(TOPOLOGY_KEY_STAMP) $(RV_USER_KCONFIG) $(SDK_KEY_riscv64)
 	@mkdir -p $(OUT_BUILD)
 	env -u TOPOLOGY_PUBKEY_PATH $(SDK_CARGO_riscv64) --target-dir $(TLSPROBE_TGT) $(PKGD_CARGO) $(MLSRV_KEY_FEATURES)
 	cp $(TLSPROBE_TGT)/riscv64imac-unknown-azos/release/pkgd $@
 	@echo "[SDK] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(PKGD_ELF_BOARD): $(PKGD_DEPS) $(BOARD_KEY_STAMP) $(RV_USER_KCONFIG) $(SDK_KEY_riscv64)
+$(PKGD_ELF_BOARD): $(call cargo_elf_deps,$(PKGD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    third_party/VENDOR_PIN $(KCONFIG_FILES) $(wildcard .config) $(wildcard tools/keys/test_pub.bin) \
+    $(BOARD_KEY_STAMP) $(RV_USER_KCONFIG) $(SDK_KEY_riscv64)
 	$(call require_board_key,BOARD-PKGD)
 	@mkdir -p $(BOARD_DIR)
 	env TOPOLOGY_PUBKEY_PATH="$(BOARD_TOPOLOGY_KEY)" $(SDK_CARGO_riscv64) --target-dir $(TLSPROBE_TGT) $(PKGD_CARGO)
@@ -236,7 +227,9 @@ $(PKGD_ELF_BOARD): $(PKGD_DEPS) $(BOARD_KEY_STAMP) $(RV_USER_KCONFIG) $(SDK_KEY_
 # The board volume's ML service: the same crate, the named key, no `dev-key`.
 # Built and copied in one recipe because the crate's target dir is shared with
 # the QEMU build above (cargo's fingerprint rebuilds on the env/feature change).
-$(MLSRV_ELF_BOARD): $(MLSRV_DEPS) $(BOARD_KEY_STAMP) $(MLSRV_IDL_STAMP)
+$(MLSRV_ELF_BOARD): $(call cargo_elf_deps,$(MLSRV_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(KCONFIG_FILES) $(wildcard .config) $(wildcard tools/keys/test_pub.bin) $(BOARD_KEY_STAMP) \
+    $(MLSRV_IDL_STAMP)
 	$(call require_board_key,BOARD-MLSRV)
 	@mkdir -p $(BOARD_DIR)
 	cd $(MLSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(MLSRV_BOARD_BUILD) $(RV_UFLAGS) $(MLSRV_IDL_FEATURES)
@@ -252,16 +245,11 @@ $(MLSRV_ELF_BOARD): $(MLSRV_DEPS) $(BOARD_KEY_STAMP) $(MLSRV_IDL_STAMP)
 CHIP_SRC_COMMON := crates/drivers/chip_source.rs tools/lint/chip_source_check.py
 INA219_CHIP_SRC := $(wildcard crates/drivers/ina219/src/*.rs) crates/drivers/ina219/Cargo.toml \
                    crates/drivers/ina219/build.rs $(CHIP_SRC_COMMON)
-BUZZER_CHIP_SRC := $(wildcard crates/drivers/buzzer/src/*.rs) crates/drivers/buzzer/Cargo.toml \
-                   crates/drivers/buzzer/build.rs $(CHIP_SRC_COMMON)
 # The buzzer's host itself (azos_devhost_api) and the safety-read list its
 # entry is checked against (azos_safety_list, generated from
 # config/subsys/Kconfig.drivers and the hwbus id files).
-BUZZ_DRV_HOST_SRC := $(wildcard crates/core/devhost-api/src/*.rs) crates/core/devhost-api/Cargo.toml \
-                     $(wildcard crates/core/safety-list/src/*.rs) crates/core/safety-list/Cargo.toml \
-                     crates/core/safety-list/build.rs config/subsys/Kconfig.drivers $(wildcard crates/drivers/*/hwbus.ids)
-$(BUZZ_DRV_ELF): $(BUZZ_DRV_DIR)/src/main.rs $(BUZZER_CHIP_SRC) $(BUZZ_DRV_HOST_SRC) $(BUZZ_DRV_DIR)/Cargo.toml \
-               $(LIBSYS_SRC)
+$(BUZZ_DRV_ELF): $(call cargo_elf_deps,$(BUZZ_DRV_DIR)) $(CHIP_SRC_COMMON) config/subsys/Kconfig.drivers \
+    $(wildcard crates/drivers/*/hwbus.ids) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(BUZZ_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	python3 tools/lint/chip_source_check.py buzzer $(BUZZ_DRV_BUILT)
@@ -314,8 +302,8 @@ INA219_AZ_RV64    = $(if $(INA219_AZ_ON_DISK),$(AZ_OUT)/riscv64/INA219.AZ)
 INA219_AZ_AARCH64 = $(if $(INA219_AZ_ON_DISK),$(AZ_OUT)/aarch64/INA219.AZ)
 INA219_AZ_X86_64  = $(if $(INA219_AZ_ON_DISK),$(AZ_OUT)/x86_64/INA219.AZ)
 
-$(INA_DRV_ELF): $(INA_DRV_DIR)/src/main.rs $(INA_DRV_CHIP) $(INA_DRV_DIR)/Cargo.toml \
-               $(LIBSYS_SRC) $(OUT_BUILD)/ina_drv.features
+$(INA_DRV_ELF): $(call cargo_elf_deps,$(INA_DRV_DIR)) $(INA_DRV_CHIP) userspace/rustc_stable_metadata.py \
+    $(SYSIMG_MODE) $(OUT_BUILD)/ina_drv.features
 	@mkdir -p $(OUT_BUILD)
 	cd $(INA_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS) $(INA_DRV_FEATURES_ARG)
 	$(INA_DRV_SOURCE_CHECK) $(INA_DRV_BUILT)
@@ -323,10 +311,6 @@ $(INA_DRV_ELF): $(INA_DRV_DIR)/src/main.rs $(INA_DRV_CHIP) $(INA_DRV_DIR)/Cargo.
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
 # The ring-3 virtio-rng driver and the device logic it hosts.
-RNG_DRV_SRC := $(RNG_DRV_DIR)/src/main.rs $(RNG_DRV_DIR)/Cargo.toml \
-               $(wildcard crates/drivers/virtio-rng/src/*.rs) crates/drivers/virtio-rng/Cargo.toml \
-               $(wildcard crates/drivers/virtio-proto/src/*.rs) $(wildcard crates/drivers/kit/src/*.rs) \
-               $(wildcard crates/drivers/dma/src/*.rs) $(wildcard userspace/lib/inspect/src/*.rs)
 # Extra rng_drv cargo features: its gate mode, by hand
 # (`RNG_DRV_FEATURES=exit-mid-request`); the stamp as ina_drv's.
 RNG_DRV_FEATURES ?=
@@ -336,7 +320,8 @@ $(OUT_BUILD)/rng_drv.features: FORCE
 	@printf '%s\n' '$(strip $(RNG_DRV_FEATURES))' | cmp -s - $@ \
 	    || printf '%s\n' '$(strip $(RNG_DRV_FEATURES))' >$@
 
-$(RNG_DRV_ELF): $(RNG_DRV_SRC) $(LIBSYS_SRC) $(OUT_BUILD)/rng_drv.features
+$(RNG_DRV_ELF): $(call cargo_elf_deps,$(RNG_DRV_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(OUT_BUILD)/rng_drv.features
 	@mkdir -p $(OUT_BUILD)
 	cd $(RNG_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS) $(RNG_DRV_FEATURES_ARG)
 	cp $(RNG_DRV_BUILT) $@
@@ -344,32 +329,24 @@ $(RNG_DRV_ELF): $(RNG_DRV_SRC) $(LIBSYS_SRC) $(OUT_BUILD)/rng_drv.features
 
 # The ring-3 RTC driver and the chip logic it hosts, with the host and the
 # endpoint loop it shares with the kernel's contract test.
-RTC_DRV_SRC := $(RTC_DRV_DIR)/src/main.rs $(RTC_DRV_DIR)/Cargo.toml \
-               $(wildcard crates/drivers/rtc/src/*.rs) crates/drivers/rtc/Cargo.toml crates/drivers/rtc/build.rs \
-               $(CHIP_SRC_COMMON) $(wildcard crates/core/devhost-api/src/*.rs) crates/core/devhost-api/Cargo.toml \
-               $(wildcard crates/drivers/kit/src/*.rs) $(wildcard userspace/lib/inspect/src/*.rs) \
-               $(wildcard crates/core/devif/src/*.rs)
 
-$(RTC_DRV_ELF): $(RTC_DRV_SRC) $(LIBSYS_SRC)
+$(RTC_DRV_ELF): $(call cargo_elf_deps,$(RTC_DRV_DIR)) $(CHIP_SRC_COMMON) userspace/rustc_stable_metadata.py \
+    $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(RTC_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	python3 tools/lint/chip_source_check.py rtc $(RTC_DRV_BUILT)
 	cp $(RTC_DRV_BUILT) $@
 
 # The ring-3 USB HID driver and the class logic and boundary it hosts.
-HID_DRV_SRC := $(HID_DRV_DIR)/src/main.rs $(HID_DRV_DIR)/Cargo.toml \
-               $(wildcard crates/drivers/usb-hid/src/*.rs) crates/drivers/usb-hid/Cargo.toml \
-               $(wildcard crates/drivers/usb/src/*.rs) $(wildcard crates/drivers/usb/src/*/*.rs) crates/drivers/usb/Cargo.toml \
-               $(wildcard crates/core/rings/src/*.rs) $(wildcard crates/core/rings/src/*/*.rs)
 
-$(HID_DRV_ELF): $(HID_DRV_SRC) $(LIBSYS_SRC)
+$(HID_DRV_ELF): $(call cargo_elf_deps,$(HID_DRV_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(HID_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(HID_DRV_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
 # The user shell and its tool image.
-$(SH_ELF): $(SH_SRC) $(LIBSYS_SRC)
+$(SH_ELF): $(call cargo_elf_deps,$(SH_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(SH_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(SH_BUILT) $@
@@ -385,31 +362,35 @@ $(OUT_BUILD)/termd.features: FORCE
 	@printf '%s\n' '$(strip $(TERMD_FEATURES))' | cmp -s - $@ \
 	    || printf '%s\n' '$(strip $(TERMD_FEATURES))' >$@
 
-$(TERMD_ELF): $(TERMD_SRC) $(LIBSYS_SRC) $(OUT_BUILD)/termd.features
+$(TERMD_ELF): $(call cargo_elf_deps,$(TERMD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(OUT_BUILD)/termd.features
 	@mkdir -p $(OUT_BUILD)
 	cd $(TERMD_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS) $(TERMD_FEATURES_ARG)
 	cp $(TERMD_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(NAMESD_ELF): $(NAMESD_SRC) $(LIBSYS_SRC)
+$(NAMESD_ELF): $(call cargo_elf_deps,$(NAMESD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(NAMESD_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(NAMESD_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(COMPMGR_ELF): $(COMPMGR_SRC) $(LIBSYS_SRC)
+$(COMPMGR_ELF): $(call cargo_elf_deps,$(COMPMGR_DIR)) \
+    $(shell find userspace/lib/packages/src crates/core/pkg/src -maxdepth 1 -name '*.rs' -not -name '* [0-9]*') \
+    crates/core/pkg/Cargo.toml userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(COMPMGR_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(COMPMGR_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(TOOLBOX_ELF): $(TOOLBOX_SRC) $(LIBSYS_SRC)
+$(TOOLBOX_ELF): $(call cargo_elf_deps,$(TOOLBOX_DIR)) crates/drivers/console/src/klog/wire.rs \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(TOOLBOX_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	$(AARCH64_OBJCOPY) --strip-all $(TOOLBOX_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(COREUTIL_ELF): $(COREUTIL_SRC) $(LIBSYS_SRC)
+$(COREUTIL_ELF): $(call cargo_elf_deps,$(COREUTIL_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(COREUTIL_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	$(AARCH64_OBJCOPY) --strip-all $(COREUTIL_BUILT) $@
@@ -425,140 +406,180 @@ $(OUT_BUILD)/ext4d.features: FORCE
 	@printf '%s\n' '$(strip $(EXT4D_FEATURES))' | cmp -s - $@ \
 	    || printf '%s\n' '$(strip $(EXT4D_FEATURES))' >$@
 
-$(EXT4D_ELF): $(EXT4D_SRC) $(LIBSYS_SRC) $(OUT_BUILD)/ext4d.features
+$(EXT4D_ELF): $(call cargo_elf_deps,$(EXT4D_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(OUT_BUILD)/ext4d.features
 	@mkdir -p $(OUT_BUILD)
 	cd $(EXT4D_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS) $(EXT4D_FEATURES_ARG)
 	$(AARCH64_OBJCOPY) --strip-all $(EXT4D_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(POWER_ELF): $(POWER_SRC) $(LIBSYS_SRC)
+$(POWER_ELF): $(call cargo_elf_deps,$(POWER_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(POWER_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(POWER_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(TRACECTL_ELF): $(TRACECTL_SRC) $(LIBSYS_SRC)
+$(TRACECTL_ELF): $(call cargo_elf_deps,$(TRACECTL_DIR)) crates/core/trace/src/prof.rs \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(TRACECTL_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(TRACECTL_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(DECISD_ELF): $(DECISD_SRC) $(LIBSYS_SRC)
+$(DECISD_ELF): $(call cargo_elf_deps,$(DECISD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(DECISD_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(DECISD_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(INPUTD_ELF): $(INPUTD_SRC) $(LIBSYS_SRC)
+$(INPUTD_ELF): $(call cargo_elf_deps,$(INPUTD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(INPUTD_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(INPUTD_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(COMPSRV_ELF): $(COMPSRV_SRC) $(LIBSYS_SRC)
+$(COMPSRV_ELF): $(call cargo_elf_deps,$(COMPSRV_DIR)) crates/drivers/fb/src/font.rs \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(COMPSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(COMPSRV_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(LOGD_ELF): $(LOGD_SRC) $(LIBSYS_SRC)
+$(LOGD_ELF): $(call cargo_elf_deps,$(LOGD_DIR)) crates/drivers/console/src/klog/wire.rs \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(LOGD_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(LOGD_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(WHY_ELF): $(WHY_SRC) $(LIBSYS_SRC) $(RV_USER_KCONFIG) $(SDK_KEY_riscv64)
+$(WHY_ELF): $(call cargo_elf_deps,$(WHY_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(RV_USER_KCONFIG) $(SDK_KEY_riscv64)
 	@mkdir -p $(OUT_BUILD)
 	$(SDK_BUILD_riscv64) --manifest-path $(WHY_DIR)/Cargo.toml
 	cp $(SDK_OUT_riscv64)/why $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(PKG_ELF): $(PKG_SRC) $(LIBSYS_SRC)
+$(PKG_ELF): $(call cargo_elf_deps,$(PKG_DIR)) \
+    $(shell find userspace/lib/packages/src crates/core/pkg/src -maxdepth 1 -name '*.rs' -not -name '* [0-9]*') \
+    crates/core/pkg/Cargo.toml userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(PKG_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(PKG_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(RPCSRV_ELF): $(RPCSRV_SRC) $(LIBSYS_SRC)
+$(RPCSRV_ELF): $(call cargo_elf_deps,$(RPCSRV_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(RPCSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(RPCSRV_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(ZENOHD_ELF): $(ZENOHD_SRC) $(LIBSYS_SRC)
+$(ZENOHD_ELF): $(call cargo_elf_deps,$(ZENOHD_DIR)) $(or $(KCONFIG_CONFIG),.config) \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(ZENOHD_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(ZENOHD_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(PTPD_ELF): $(PTPD_SRC) $(LIBSYS_SRC)
+$(PTPD_ELF): $(call cargo_elf_deps,$(PTPD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(PTPD_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(PTPD_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(AUDIOD_ELF): $(AUDIOD_SRC) $(LIBSYS_SRC)
+$(AUDIOD_ELF): $(call cargo_elf_deps,$(AUDIOD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(AUDIOD_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(AUDIOD_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(MCPD_ELF): $(MCPD_SRC) $(LIBSYS_SRC)
+$(MCPD_ELF): $(call cargo_elf_deps,$(MCPD_DIR)) $(or $(KCONFIG_CONFIG),.config) \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(MCPD_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(MCPD_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(SSHD_ELF): $(SSHD_SRC) $(LIBSYS_SRC)
+$(SSHD_ELF): $(call cargo_elf_deps,$(SSHD_DIR)) userspace/services/termd/src/disc.rs \
+    userspace/services/termd/src/edit.rs userspace/services/sh/src/path.rs userspace/services/sh/src/req.rs \
+    $(or $(KCONFIG_CONFIG),.config) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(SSHD_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(SSHD_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(AUDREF_ELF): $(AUDREF_SRC) $(LIBSYS_SRC)
+$(AUDREF_ELF): $(call cargo_elf_deps,$(AUDREF_DIR)) crates/drivers/console/src/klog/wire.rs \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(AUDREF_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(AUDREF_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(LOGIND_ELF): $(LOGIND_SRC) $(LIBSYS_SRC)
+$(LOGIND_ELF): $(call cargo_elf_deps,$(LOGIND_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(LOGIND_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(LOGIND_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(VMMD_ELF): $(VMMD_SRC) $(LIBSYS_SRC)
+$(VMMD_ELF): $(call cargo_elf_deps,$(VMMD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(VMMD_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(VMMD_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(LXRT_ELF): $(LXRT_SRC) $(LIBSYS_SRC) $(LXRT_FORCE)
+$(LXRT_ELF): $(call cargo_elf_deps,$(LXRT_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) $(LXRT_FORCE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(LXRT_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS) $(LXRT_FEATURE_FLAGS)
 	cp $(LXRT_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
+# The Linux personality's vDSO: a position-independent shared object (crates/core/linux-vdso/object),
+# built for rustc's soft-float targets with the flags of the LXVDSO_UFLAGS_* sets (vars.mk), which stand
+# in for the root `.cargo/config.toml` flags (that file links the riscv64 kernel; only riscv64 shares its
+# target with it, hence RUSTFLAGS there). Fat LTO whatever the
+# Kconfig LTO choices say: it removes the panic locations whose pointers would need relocations, and
+# x86_64 calls go through the PLT so no GOT entry needs one either. It is not a sealed-image client.
+# Each object is checked as it is built (tests/host/linux-vdso-tests/test_elf.py).
+LXVDSO_CHECK := tests/host/linux-vdso-tests/test_elf.py
+$(LXVDSO_SO) $(LXVDSO_SO_AARCH64) $(LXVDSO_SO_X86_64): SYSIMG_CLIENT :=
+$(LXVDSO_SO) $(LXVDSO_SO_AARCH64) $(LXVDSO_SO_X86_64): USER_LTO_ENV = CARGO_PROFILE_RELEASE_LTO=fat
+define lxvdso_finish
+	cp $(3)/$(2)/release/lxvdso $@
+	python3 $(LXVDSO_CHECK) $(1)=$@
+	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
+endef
+$(LXVDSO_SO): $(call cargo_elf_deps,$(LXVDSO_DIR)) userspace/rustc_stable_metadata.py $(LXVDSO_CHECK)
+	@mkdir -p $(dir $@)
+	cd $(LXVDSO_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" RUSTFLAGS='$(LXVDSO_RUSTFLAGS_RISCV64)' && $(USPACE_BUILD) $(LXVDSO_UFLAGS_RISCV64)
+	$(call lxvdso_finish,riscv64,$(LXVDSO_TARGET_RISCV64),$(UTGT_RV64))
+$(LXVDSO_SO_AARCH64): $(call cargo_elf_deps,$(LXVDSO_DIR)) userspace/rustc_stable_metadata.py $(LXVDSO_CHECK)
+	@mkdir -p $(dir $@)
+	cd $(LXVDSO_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(LXVDSO_UFLAGS_AARCH64)
+	$(call lxvdso_finish,aarch64,$(LXVDSO_TARGET_AARCH64),$(UTGT_AARCH64))
+$(LXVDSO_SO_X86_64): $(call cargo_elf_deps,$(LXVDSO_DIR)) userspace/rustc_stable_metadata.py $(LXVDSO_CHECK)
+	@mkdir -p $(dir $@)
+	cd $(LXVDSO_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(LXVDSO_UFLAGS_X86_64)
+	$(call lxvdso_finish,x86_64,$(LXVDSO_TARGET_X86_64),$(UTGT_X86_64))
+
 # One binary of the family-tools crate per image.
-$(FLIGHT_ELF): $(FAMTOOLS_SRC) $(LIBSYS_SRC)
+$(FLIGHT_ELF): $(call cargo_elf_deps,$(FAMTOOLS_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(FAMTOOLS_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS) --bin flight
 	cp $(FAMTOOLS_OUT)/flight $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(BEHAVIOR_ELF): $(FAMTOOLS_SRC) $(LIBSYS_SRC)
+$(BEHAVIOR_ELF): $(call cargo_elf_deps,$(FAMTOOLS_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(FAMTOOLS_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS) --bin behavior
 	cp $(FAMTOOLS_OUT)/behavior $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(CONFIG_ELF): $(FAMTOOLS_SRC) $(LIBSYS_SRC)
+$(CONFIG_ELF): $(call cargo_elf_deps,$(FAMTOOLS_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(FAMTOOLS_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS) --bin config
 	cp $(FAMTOOLS_OUT)/config $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(OTA_ELF): $(FAMTOOLS_SRC) $(LIBSYS_SRC)
+$(OTA_ELF): $(call cargo_elf_deps,$(FAMTOOLS_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(FAMTOOLS_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS) --bin ota
 	cp $(FAMTOOLS_OUT)/ota $@
@@ -574,7 +595,8 @@ $(OUT_BUILD)/lxsrv.features: FORCE
 	@printf '%s\n' '$(strip $(LXSRV_FEATURES))' | cmp -s - $@ \
 	    || printf '%s\n' '$(strip $(LXSRV_FEATURES))' >$@
 
-$(LXSRV_ELF): $(LXSRV_SRC) $(LIBSYS_SRC) .gitmodules $(OUT_BUILD)/lxsrv.features
+$(LXSRV_ELF): $(call cargo_elf_deps,$(LXSRV_DIR)) $(or $(KCONFIG_CONFIG),.config) \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE) .gitmodules $(OUT_BUILD)/lxsrv.features
 	@mkdir -p $(OUT_BUILD)
 	cd $(LXSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS) $(LXSRV_FEATURES_ARG)
 	cp $(LXSRV_BUILT) $@
@@ -582,22 +604,19 @@ $(LXSRV_ELF): $(LXSRV_SRC) $(LIBSYS_SRC) .gitmodules $(OUT_BUILD)/lxsrv.features
 
 # Same standalone pattern as gpio_drv: one crate, one image, the target spec
 # and userspace/.cargo/config.toml (build-std) for every one.
-$(UHELLO_ELF): $(UHELLO_DIR)/src/main.rs $(UHELLO_DIR)/Cargo.toml \
-               $(LIBSYS_SRC)
+$(UHELLO_ELF): $(call cargo_elf_deps,$(UHELLO_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(UHELLO_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(UHELLO_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(EPSRV_ELF): $(EPSRV_DIR)/src/main.rs $(EPSRV_DIR)/Cargo.toml \
-               $(LIBSYS_SRC)
+$(EPSRV_ELF): $(call cargo_elf_deps,$(EPSRV_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(EPSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(EPSRV_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(ABICHILD_ELF): $(ABICHILD_DIR)/src/main.rs $(ABICHILD_DIR)/src/shared.rs $(ABICHILD_DIR)/Cargo.toml \
-               $(LIBSYS_SRC)
+$(ABICHILD_ELF): $(call cargo_elf_deps,$(ABICHILD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(ABICHILD_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(ABICHILD_BUILT) $@
@@ -605,30 +624,26 @@ $(ABICHILD_ELF): $(ABICHILD_DIR)/src/main.rs $(ABICHILD_DIR)/src/shared.rs $(ABI
 
 # Depends on vsbench's `serve.rs` as well as its own source: the loop is
 # pulled in with `#[path]` and cargo does not track that as a dependency.
-$(VSSRV_ELF): $(VSSRV_DIR)/src/main.rs $(VSSRV_DIR)/Cargo.toml \
-               userspace/bench/vsbench/src/serve.rs userspace/bench/vsbench/src/ipc_proto.rs $(LIBSYS_SRC) $(SRV_SRC)
+$(VSSRV_ELF): $(call cargo_elf_deps,$(VSSRV_DIR)) userspace/bench/vsbench/src/serve.rs \
+    userspace/bench/vsbench/src/ipc_proto.rs userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(VSSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(VSSRV_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(REFLEX_ELF): $(REFLEX_DIR)/src/main.rs $(REFLEX_DIR)/Cargo.toml \
-               $(LIBSYS_SRC)
+$(REFLEX_ELF): $(call cargo_elf_deps,$(REFLEX_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(REFLEX_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(REFLEX_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(COMPCLI_ELF): $(COMPCLI_DIR)/src/main.rs $(COMPCLI_DIR)/src/link.rs $(COMPCLI_DIR)/src/behave.rs $(COMPCLI_DIR)/src/ml.rs $(COMPCLI_DIR)/src/mlcall.rs $(COMPCLI_DIR)/src/camera.rs $(COMPCLI_DIR)/src/wire.rs $(COMPCLI_DIR)/Cargo.toml \
-               crates/core/crypto/src/secure_channel.rs \
-               $(LIBSYS_SRC)
+$(COMPCLI_ELF): $(call cargo_elf_deps,$(COMPCLI_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(COMPCLI_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(COMPCLI_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(CAPTEST_ELF): $(CAPTEST_DIR)/src/main.rs $(CAPTEST_DIR)/Cargo.toml \
-               $(LIBSYS_SRC)
+$(CAPTEST_ELF): $(call cargo_elf_deps,$(CAPTEST_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) $(KCONFIG_CONFIG)
 	@mkdir -p $(OUT_BUILD)
 	cd $(CAPTEST_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(CAPTEST_BUILT) $@
@@ -650,37 +665,33 @@ $(OUT_BUILD)/vsbench.features: FORCE
 	@printf '%s\n' '$(strip $(VSBENCH_FEATURES))' | cmp -s - $@ \
 	    || printf '%s\n' '$(strip $(VSBENCH_FEATURES))' >$@
 
-$(VSBENCH_ELF): $(VSBENCH_DIR)/src/main.rs $(VSBENCH_DIR)/src/bench_core.rs $(VSBENCH_DIR)/src/ipc_proto.rs \
-               $(VSBENCH_DIR)/src/abi_azos.rs $(VSBENCH_DIR)/Cargo.toml \
-               $(LIBSYS_SRC) $(OUT_BUILD)/vsbench.features
+$(VSBENCH_ELF): $(call cargo_elf_deps,$(VSBENCH_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(OUT_BUILD)/vsbench.features
 	@mkdir -p $(OUT_BUILD)
 	cd $(VSBENCH_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS) --features azos$(VSBENCH_FEATURES_ARG)
 	$(AARCH64_OBJCOPY) --strip-all $(VSBENCH_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(LATBENCH_ELF): $(LATBENCH_DIR)/src/main.rs $(LATBENCH_DIR)/Cargo.toml \
-               $(LIBSYS_SRC)
+$(LATBENCH_ELF): $(call cargo_elf_deps,$(LATBENCH_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(LATBENCH_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(LATBENCH_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(ABITEST_ELF): $(ABITEST_DIR)/src/main.rs $(ABICHILD_DIR)/src/shared.rs $(ABITEST_DIR)/Cargo.toml \
-               $(LIBSYS_SRC)
+$(ABITEST_ELF): $(call cargo_elf_deps,$(ABITEST_DIR)) $(ABICHILD_DIR)/src/shared.rs \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(ABITEST_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(ABITEST_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(IPCTEST_ELF): $(IPCTEST_DIR)/src/main.rs $(IPCTEST_DIR)/Cargo.toml \
-               $(LIBSYS_SRC)
+$(IPCTEST_ELF): $(call cargo_elf_deps,$(IPCTEST_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(IPCTEST_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(IPCTEST_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(MEMPRESS_ELF): $(MEMPRESS_DIR)/src/main.rs $(MEMPRESS_DIR)/Cargo.toml \
-               $(LIBSYS_SRC)
+$(MEMPRESS_ELF): $(call cargo_elf_deps,$(MEMPRESS_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
 	cd $(MEMPRESS_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(MEMPRESS_BUILT) $@
@@ -695,8 +706,8 @@ $(OUT_BUILD)/accel.features: FORCE
 	@printf '%s\n' '$(strip $(ACCEL_FEATURES))' | cmp -s - $@ \
 	    || printf '%s\n' '$(strip $(ACCEL_FEATURES))' >$@
 
-$(ACCEL_ELF): $(ACCEL_DIR)/src/main.rs $(ACCEL_DIR)/Cargo.toml \
-               $(LIBSYS_SRC) $(OUT_BUILD)/accel.features $(wildcard crates/core/accel/src/*.rs crates/drivers/accel-soft/src/*.rs)
+$(ACCEL_ELF): $(call cargo_elf_deps,$(ACCEL_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(OUT_BUILD)/accel.features
 	@mkdir -p $(OUT_BUILD)
 	cd $(ACCEL_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS) $(ACCEL_FEATURES_ARG)
 	cp $(ACCEL_BUILT) $@
@@ -790,8 +801,11 @@ BUSYBOX_ON := $(shell grep -qs '^CONFIG_BUSYBOX=y' $(BUSYBOX_CONFIG_FILE) && ech
 THIRDPARTY_HASHES := $(OUT_BUILD)/thirdparty_hashes.rs
 THIRDPARTY_HASHES_AARCH64 := $(OUT_BUILD)/thirdparty_hashes_aarch64.rs
 THIRDPARTY_HASHES_X86_64 := $(OUT_BUILD)/thirdparty_hashes_x86_64.rs
+# NAME=path of each table; the ELF variables are defined further down.
+THIRDPARTY_ELFS_RISCV64 = BUSYBOX.ELF=$(BUSYBOX_ELF_RISCV64) LXTHR.ELF=$(LXTHR_ELF_RISCV64)
+THIRDPARTY_ELFS_AARCH64 = BUSYBOX.ELF=$(BUSYBOX_ELF_AARCH64) LXTHR.ELF=$(LXTHR_ELF_AARCH64) HELLOC.ELF=$(RELIBC_HELLO_ELF_AARCH64)
 
-.PHONY: busybox busybox-config busybox-check busybox-one busybox-source-offer thirdparty-hashes
+.PHONY: busybox system-busybox busybox-config busybox-check busybox-one busybox-source-offer thirdparty-hashes
 busybox-config:
 	@grep -q '^CONFIG_BUSYBOX=y' $(BUSYBOX_CONFIG_FILE) || { \
 	  echo "busybox: CONFIG_BUSYBOX is not set in $(BUSYBOX_CONFIG_FILE) (needs USERSPACE_GPL and PERSONALITY_LINUX; on by default in a development build with the Linux personality)"; exit 1; }
@@ -809,7 +823,7 @@ busybox-check: busybox-config
 
 $(BUSYBOX_INPUTS_STAMP): FORCE
 	@mkdir -p $(BUSYBOX_WORK)
-	@{ echo '$(BUSYBOX_COMMIT)'; shasum -a 256 $(BUSYBOX_FRAGMENT) tools/build/busybox_cc.sh | cut -c1-64; } >$@.$$$$ \
+	@{ echo '$(BUSYBOX_COMMIT)'; shasum -a 256 $(BUSYBOX_FRAGMENT) tools/build/busybox_cc.sh tools/build/zig_repro.sh | cut -c1-64; } >$@.$$$$ \
 	  && { cmp -s $@.$$$$ $@ && rm -f $@.$$$$ || mv -f $@.$$$$ $@; }
 
 # One ISA: busybox-one ISA=<riscv64|aarch64|x86_64>.
@@ -822,7 +836,7 @@ busybox-one:
 	  [ -n "$$l" ] || continue; k=$${l%%=*}; \
 	  sed -i '' -e "/^# $$k is not set$$/d" -e "/^$$k=/d" .config; echo "$$l" >> .config; done
 	yes "" | $(MAKE) -s -C $(BUSYBOX_WORK)/$(ISA)/src HOSTCC=$(BUSYBOX_HOSTCC) oldconfig >/dev/null
-	BUSYBOX_ZIG=$(BUSYBOX_ZIG) BUSYBOX_ZIG_TARGET=$(ISA)-linux-musl \
+	BUSYBOX_ZIG=$(BUSYBOX_ZIG) BUSYBOX_ZIG_TARGET=$(ISA)-linux-musl KCONFIG_NOTIMESTAMP=1 \
 	  $(MAKE) -s -C $(BUSYBOX_WORK)/$(ISA)/src HOSTCC=$(BUSYBOX_HOSTCC) CC="$(CURDIR)/tools/build/busybox_cc.sh" \
 	  AR="$(BUSYBOX_ZIG) ar" STRIP=$(dir $(LX_CC))llvm-strip NM=$(dir $(LX_CC))llvm-nm \
 	  OBJCOPY=$(dir $(LX_CC))llvm-objcopy busybox
@@ -842,15 +856,16 @@ $(BUSYBOX_WORK)/busybox-%.elf: $(BUSYBOX_INPUTS_STAMP)
 endif
 
 busybox: busybox-config $(BUSYBOX_ELF_RISCV64) $(BUSYBOX_ELF_AARCH64) $(BUSYBOX_ELF_X86_64)
+system-busybox: $(BUSYBOX_WORK)/busybox-$(KCONFIG_ISA).elf
+busybox system-busybox:
 	$(MAKE) busybox-source-offer thirdparty-hashes
 
-# The third-party digest tables: BUSYBOX.ELF when it was built, empty otherwise.
-# Written with every image-hash table, and again by `make busybox`.
+# The third-party digest tables: each ELF that was built, empty otherwise.
+# Written with every image-hash table, and again by `make busybox`,
+# `make lxthreads` and `make relibc-one ISA=aarch64`.
 thirdparty-hashes:
-	python3 userspace/image_hashes.py --const THIRDPARTY_SHA256 --skip-missing $(THIRDPARTY_HASHES) \
-		BUSYBOX.ELF=$(BUSYBOX_ELF_RISCV64) LXTHR.ELF=$(LXTHR_ELF_RISCV64)
-	python3 userspace/image_hashes.py --const THIRDPARTY_SHA256 --skip-missing $(THIRDPARTY_HASHES_AARCH64) \
-		BUSYBOX.ELF=$(BUSYBOX_ELF_AARCH64) LXTHR.ELF=$(LXTHR_ELF_AARCH64)
+	python3 userspace/image_hashes.py --const THIRDPARTY_SHA256 --skip-missing $(THIRDPARTY_HASHES) $(THIRDPARTY_ELFS_RISCV64)
+	python3 userspace/image_hashes.py --const THIRDPARTY_SHA256 --skip-missing $(THIRDPARTY_HASHES_AARCH64) $(THIRDPARTY_ELFS_AARCH64)
 	python3 userspace/image_hashes.py --const THIRDPARTY_SHA256 --skip-missing $(THIRDPARTY_HASHES_X86_64) BUSYBOX.ELF=$(BUSYBOX_ELF_X86_64)
 
 # ── THREADS: LXTHR.ELF, pthreads under the Linux personality ──────
@@ -874,16 +889,18 @@ lxthreads-check:
 	@command -v $(BUSYBOX_ZIG) >/dev/null 2>&1 || { \
 	  echo "lxthreads: no zig ($(BUSYBOX_ZIG)): install zig (Homebrew: zig) or set LX_ZIG=<path>"; exit 1; }
 
-$(LXTHR_ELF_RISCV64): $(LXTHR_SRC)
+LXTHR_CC = BUSYBOX_ZIG=$(BUSYBOX_ZIG) BUSYBOX_ZIG_TARGET=$(1)-linux-musl tools/build/busybox_cc.sh $(LXTHR_CFLAGS)
+
+$(LXTHR_ELF_RISCV64): $(LXTHR_SRC) tools/build/busybox_cc.sh tools/build/zig_repro.sh
 	@$(MAKE) -s lxthreads-check
 	@mkdir -p $(dir $@)
-	$(BUSYBOX_ZIG) cc -target riscv64-linux-musl $(LXTHR_CFLAGS) -o $@ $<
+	$(call LXTHR_CC,riscv64) -o $@ $<
 	@echo "[LXTHR] $@ ($$(wc -c < $@ | tr -d ' ') bytes, static musl)"
 
-$(LXTHR_ELF_AARCH64): $(LXTHR_SRC)
+$(LXTHR_ELF_AARCH64): $(LXTHR_SRC) tools/build/busybox_cc.sh tools/build/zig_repro.sh
 	@$(MAKE) -s lxthreads-check
 	@mkdir -p $(dir $@)
-	$(BUSYBOX_ZIG) cc -target aarch64-linux-musl $(LXTHR_CFLAGS) -o $@ $<
+	$(call LXTHR_CC,aarch64) -o $@ $<
 	@echo "[LXTHR] $@ ($$(wc -c < $@ | tr -d ' ') bytes, static musl)"
 
 lxthreads: $(LXTHR_ELF_RISCV64) $(LXTHR_ELF_AARCH64)
@@ -901,10 +918,12 @@ lxthreads: $(LXTHR_ELF_RISCV64) $(LXTHR_ELF_AARCH64)
 # its userspace is built from) sets CONFIG_RELIBC=y. The codegen baseline of each
 # ISA is the one its userspace images use (Kconfig, tools/build/kconfig_to_cargo.py
 # --user-rustflags). The ELFs are checked for the loader's page rules
-# (tools/lint/elf_page_perms.py); they are not in an image or a topology yet: the
-# kernel runs an image only when a seccomp row binds its digest. The build is the
-# only compile check of the platform layer. Needs zig and cbindgen
-# (tools/build/relibc_build.sh).
+# (tools/lint/elf_page_perms.py). The aarch64 hello.elf of the 4 KiB granule runs
+# as HELLOC.ELF on build/disk-aarch64-relibc.img: its digest is in
+# build/thirdparty_hashes_aarch64.rs, bound by its row in
+# crates/core/caps/src/seccomp.rs. The other programs are in no volume: the
+# kernel runs an image only when a seccomp row binds its digest. Needs zig and
+# cbindgen (tools/build/relibc_build.sh).
 RELIBC_SRC   ?= $(CURDIR)/third_party/relibc
 RELIBC_ZIG   ?= $(BUSYBOX_ZIG)
 RELIBC_ISAS  := riscv64 aarch64 x86_64
@@ -919,6 +938,8 @@ RELIBC_TOML_x86_64  = $(if $(wildcard $(X86_64_KCONFIG)),$(shell python3 tools/b
 RELIBC_OUT_riscv64 := $(OUT_BUILD)/relibc
 RELIBC_OUT_x86_64  := $(OUT_BUILD)/relibc
 RELIBC_OUT_aarch64 := $(OUT_BUILD)/relibc$(AARCH64_PG_SUFFIX)
+# The seccomp row binds the 4 KiB build only.
+RELIBC_HELLO_ELF_AARCH64 := $(OUT_BUILD)/relibc/aarch64/hello.elf
 RELIBC_RUN = RELIBC_SRC='$(RELIBC_SRC)' RELIBC_ZIG='$(RELIBC_ZIG)' RELIBC_OUT='$(RELIBC_OUT_$(ISA))' bash tools/build/relibc_build.sh
 
 .PHONY: relibc relibc-check relibc-one
@@ -936,6 +957,8 @@ relibc-one:
 	  echo "relibc: CONFIG_RELIBC is not set in $(RELIBC_KCONFIG_$(ISA)) ($(ISA))"; exit 1; }
 	@kb="$$(sed -n 's/^CONFIG_USER_STACK_SIZE_KB=//p' $(RELIBC_KCONFIG_$(ISA)) 2>/dev/null)"; \
 	  [ -z "$$kb" ] || export AZOS_USER_STACK_BYTES=$$((kb * 1024)); \
+	  export AZOS_ENTROPY_UNSEEDED_FAIL_CLOSED=1; \
+	  if grep -qx '# CONFIG_ENTROPY_UNSEEDED_FAIL_CLOSED is not set' $(RELIBC_KCONFIG_$(ISA)); then export AZOS_ENTROPY_UNSEEDED_FAIL_CLOSED=0; fi; \
 	  $(if $(filter aarch64,$(ISA)),export AZOS_PAGE_SIZE=$(AARCH64_PAGE_SIZE);) \
 	  export RELIBC_RUSTFLAGS_TOML='$(RELIBC_TOML_$(ISA))'; \
 	  $(RELIBC_RUN) headers && $(RELIBC_RUN) libs $(ISA) && \
@@ -944,6 +967,7 @@ relibc-one:
 	  done && \
 	  python3 tools/lint/elf_page_perms.py $(if $(filter aarch64,$(ISA)),--page $(AARCH64_PAGE_SIZE)) $(foreach p,$(RELIBC_PROGS),$(RELIBC_OUT_$(ISA))/$(ISA)/$(p).elf) && \
 	  echo "[RELIBC] $(ISA): $(foreach p,$(RELIBC_PROGS),$(RELIBC_OUT_$(ISA))/$(ISA)/$(p).elf)"
+	$(if $(filter $(RELIBC_HELLO_ELF_AARCH64),$(RELIBC_OUT_$(ISA))/$(ISA)/hello.elf),$(MAKE) thirdparty-hashes)
 
 # Every ISA whose configuration sets CONFIG_RELIBC; none is an error.
 # (Their configurations are made first, in the recipe: x86_64's variable is
@@ -962,21 +986,21 @@ busybox-source-offer:
 	@mkdir -p $(BUSYBOX_WORK)
 	@{ echo "BusyBox $(BUSYBOX_VERSION) -- GPL-2.0-only. Written offer of source (GPL-2.0 section 3(b))."; \
 	   echo ""; \
-	   echo "A AzOS volume carrying BUSYBOX.ELF contains BusyBox $(BUSYBOX_VERSION), built unmodified"; \
+	   echo "An AzOS volume carrying BUSYBOX.ELF contains BusyBox $(BUSYBOX_VERSION), built unmodified"; \
 	   echo "from $(BUSYBOX_URL), tag $(BUSYBOX_TAG)"; \
 	   echo "(git commit $(BUSYBOX_COMMIT)) from allnoconfig plus the lines of"; \
-	   echo "$(BUSYBOX_FRAGMENT) (shipped with this offer), static, with zig cc"; \
+	   echo "$(BUSYBOX_FRAGMENT) (shipped with this offer as BUSYBOX.CFG), static, with zig cc"; \
 	   echo "(target <isa>-linux-musl; musl is MIT)."; \
-	   echo "For at least three years from distribution, the complete corresponding source code"; \
-	   echo "(the tree at that commit and the build configuration) is available on request from the"; \
-	   echo "distributor of the volume, for no more than the cost of physically performing the"; \
-	   echo "transfer. BusyBox is not part of the AzOS kernel or base image."; } > $(BUSYBOX_OFFER)
+	   echo "For at least three years from distribution, the distributor of this volume offers to give"; \
+	   echo "any third party, for a charge no more than the cost of physically performing source"; \
+	   echo "distribution, a complete machine-readable copy of the corresponding source code (the tree"; \
+	   echo "at that commit and the build configuration)."; \
+	   echo "BusyBox is not part of the AzOS kernel or base image."; \
+	   echo "The licence text is LICENSES/GPL-2.0-only.txt on the same volume."; } > $(BUSYBOX_OFFER)
 	@echo "[BUSYBOX] wrote $(BUSYBOX_OFFER)"
 
-# The two hand-assembled riscv64 tests are linked by rust-lld with the flags
-# the target spec gives every native image (tools/build/user_link_args.py): no
-# linker script, the same layout and entry (`_azos_entry`).
-USER_LD_RISCV64 = $(LX_LLD) -flavor gnu $(shell python3 tools/build/user_link_args.py riscv64)
+# The hand-assembled tests use the same target spec as the Rust images.
+USER_LD_RISCV64 = python3 tools/build/user_link_args.py riscv64 -- $(LX_LLD) -flavor gnu
 $(HELLO_ELF): $(HELLO_DIR)/hello.S $(USER_SPECS)/$(TARGET_RISCV64_USER).json tools/build/user_link_args.py tools/build/syscall_defs.py crates/core/abi/src/syscall_nr.rs crates/core/abi/src/invoke.rs crates/core/abi/src/vdso.rs
 	@mkdir -p $(OUT_BUILD)
 	$(RISCV_AS) -march=rv64imac -mabi=lp64 $(shell python3 tools/build/syscall_defs.py SYS_EXIT SYS_INVOKE SYS_CAP_INFO INVOKE_CONSOLE_WRITE CONSOLE_TYPE) -o $(OUT_BUILD)/hello.o $(HELLO_DIR)/hello.S
@@ -1010,210 +1034,233 @@ endif
 
 userspace-aarch64: $(IMAGE_ELF_PATHS_AARCH64_ON)
 
-$(HELLO_ELF_AARCH64): $(HELLO_DIR)/src/main.rs $(HELLO_DIR)/Cargo.toml
+$(HELLO_ELF_AARCH64): $(call cargo_elf_deps,$(HELLO_DIR))
 	@mkdir -p $(AARCH64_DIR)
 	cd $(HELLO_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/hello_aarch64 $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(SYSTEST_ELF_AARCH64): $(SYSTEST_DIR)/src/main.rs $(SYSTEST_DIR)/Cargo.toml
+$(SYSTEST_ELF_AARCH64): $(call cargo_elf_deps,$(SYSTEST_DIR))
 	@mkdir -p $(AARCH64_DIR)
 	cd $(SYSTEST_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/syscall_test_aarch64 $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(GPIO_DRV_ELF_AARCH64): $(GPIO_DRV_DIR)/src/main.rs $(GPIO_DRV_DIR)/Cargo.toml \
-               $(LIBSYS_SRC)
+$(GPIO_DRV_ELF_AARCH64): $(call cargo_elf_deps,$(GPIO_DRV_DIR)) userspace/rustc_stable_metadata.py \
+    $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(GPIO_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/gpio_drv $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
 # Hard-float: `aarch64-unknown-none` (the kernel alone is soft-float).
-$(MLSRV_ELF_AARCH64): $(MLSRV_DEPS) $(TOPOLOGY_KEY_STAMP) $(MLSRV_IDL_STAMP)
+$(MLSRV_ELF_AARCH64): $(call cargo_elf_deps,$(MLSRV_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(KCONFIG_FILES) $(wildcard .config) $(wildcard tools/keys/test_pub.bin) $(TOPOLOGY_KEY_STAMP) \
+    $(MLSRV_IDL_STAMP)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(MLSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(MLSRV_QEMU_BUILD) $(AARCH64_UFLAGS) $(MLSRV_KEY_FEATURES) $(MLSRV_IDL_FEATURES)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/infsrv $@
 
-$(BUZZ_DRV_ELF_AARCH64): $(BUZZ_DRV_DIR)/src/main.rs $(BUZZER_CHIP_SRC) $(BUZZ_DRV_HOST_SRC) $(BUZZ_DRV_DIR)/Cargo.toml \
-               $(LIBSYS_SRC)
+$(BUZZ_DRV_ELF_AARCH64): $(call cargo_elf_deps,$(BUZZ_DRV_DIR)) $(CHIP_SRC_COMMON) config/subsys/Kconfig.drivers \
+    $(wildcard crates/drivers/*/hwbus.ids) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(BUZZ_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	python3 tools/lint/chip_source_check.py buzzer $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/buzz_drv
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/buzz_drv $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(INA_DRV_ELF_AARCH64): $(INA_DRV_DIR)/src/main.rs $(INA_DRV_CHIP) $(INA_DRV_DIR)/Cargo.toml \
-               $(LIBSYS_SRC) $(OUT_BUILD)/ina_drv.features
+$(INA_DRV_ELF_AARCH64): $(call cargo_elf_deps,$(INA_DRV_DIR)) $(INA_DRV_CHIP) userspace/rustc_stable_metadata.py \
+    $(SYSIMG_MODE) $(OUT_BUILD)/ina_drv.features
 	@mkdir -p $(AARCH64_DIR)
 	cd $(INA_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS) $(INA_DRV_FEATURES_ARG)
 	$(INA_DRV_SOURCE_CHECK) $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/ina_drv
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/ina_drv $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(RNG_DRV_ELF_AARCH64): $(RNG_DRV_SRC) $(LIBSYS_SRC) $(OUT_BUILD)/rng_drv.features
+$(RNG_DRV_ELF_AARCH64): $(call cargo_elf_deps,$(RNG_DRV_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(OUT_BUILD)/rng_drv.features
 	@mkdir -p $(AARCH64_DIR)
 	cd $(RNG_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS) $(RNG_DRV_FEATURES_ARG)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/rng_drv $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(RTC_DRV_ELF_AARCH64): $(RTC_DRV_SRC) $(LIBSYS_SRC)
+$(RTC_DRV_ELF_AARCH64): $(call cargo_elf_deps,$(RTC_DRV_DIR)) $(CHIP_SRC_COMMON) \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(RTC_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	python3 tools/lint/chip_source_check.py rtc $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/rtc_drv
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/rtc_drv $@
 
-$(HID_DRV_ELF_AARCH64): $(HID_DRV_SRC) $(LIBSYS_SRC)
+$(HID_DRV_ELF_AARCH64): $(call cargo_elf_deps,$(HID_DRV_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(HID_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/hid_drv $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(TERMD_ELF_AARCH64): $(TERMD_SRC) $(LIBSYS_SRC) $(OUT_BUILD)/termd.features
+$(TERMD_ELF_AARCH64): $(call cargo_elf_deps,$(TERMD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(OUT_BUILD)/termd.features
 	@mkdir -p $(AARCH64_DIR)
 	cd $(TERMD_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS) $(TERMD_FEATURES_ARG)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/termd $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(NAMESD_ELF_AARCH64): $(NAMESD_SRC) $(LIBSYS_SRC)
+$(NAMESD_ELF_AARCH64): $(call cargo_elf_deps,$(NAMESD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(NAMESD_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/namesd $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(COMPMGR_ELF_AARCH64): $(COMPMGR_SRC) $(LIBSYS_SRC)
+$(COMPMGR_ELF_AARCH64): $(call cargo_elf_deps,$(COMPMGR_DIR)) \
+    $(shell find userspace/lib/packages/src crates/core/pkg/src -maxdepth 1 -name '*.rs' -not -name '* [0-9]*') \
+    crates/core/pkg/Cargo.toml userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(COMPMGR_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/compmgr $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(SH_ELF_AARCH64): $(SH_SRC) $(LIBSYS_SRC)
+$(SH_ELF_AARCH64): $(call cargo_elf_deps,$(SH_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(SH_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/sh $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(COREUTIL_ELF_AARCH64): $(COREUTIL_SRC) $(LIBSYS_SRC)
+$(COREUTIL_ELF_AARCH64): $(call cargo_elf_deps,$(COREUTIL_DIR)) userspace/rustc_stable_metadata.py \
+    $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(COREUTIL_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	$(AARCH64_OBJCOPY) --strip-all $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/coreutil $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(EXT4D_ELF_AARCH64): $(EXT4D_SRC) $(LIBSYS_SRC) $(OUT_BUILD)/ext4d.features
+$(EXT4D_ELF_AARCH64): $(call cargo_elf_deps,$(EXT4D_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(OUT_BUILD)/ext4d.features
 	@mkdir -p $(AARCH64_DIR)
 	cd $(EXT4D_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS) $(EXT4D_FEATURES_ARG)
 	$(AARCH64_OBJCOPY) --strip-all $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/ext4d $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(TOOLBOX_ELF_AARCH64): $(TOOLBOX_SRC) $(LIBSYS_SRC)
+$(TOOLBOX_ELF_AARCH64): $(call cargo_elf_deps,$(TOOLBOX_DIR)) crates/drivers/console/src/klog/wire.rs \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(TOOLBOX_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	$(AARCH64_OBJCOPY) --strip-all $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/toolbox $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(POWER_ELF_AARCH64): $(POWER_SRC) $(LIBSYS_SRC)
+$(POWER_ELF_AARCH64): $(call cargo_elf_deps,$(POWER_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(POWER_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/power $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(TRACECTL_ELF_AARCH64): $(TRACECTL_SRC) $(LIBSYS_SRC)
+$(TRACECTL_ELF_AARCH64): $(call cargo_elf_deps,$(TRACECTL_DIR)) crates/core/trace/src/prof.rs \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(TRACECTL_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/tracectl $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(DECISD_ELF_AARCH64): $(DECISD_SRC) $(LIBSYS_SRC)
+$(DECISD_ELF_AARCH64): $(call cargo_elf_deps,$(DECISD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(DECISD_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/decisd $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(INPUTD_ELF_AARCH64): $(INPUTD_SRC) $(LIBSYS_SRC)
+$(INPUTD_ELF_AARCH64): $(call cargo_elf_deps,$(INPUTD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(INPUTD_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/inputd $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(COMPSRV_ELF_AARCH64): $(COMPSRV_SRC) $(LIBSYS_SRC)
+$(COMPSRV_ELF_AARCH64): $(call cargo_elf_deps,$(COMPSRV_DIR)) crates/drivers/fb/src/font.rs \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(COMPSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/compositor $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(LOGD_ELF_AARCH64): $(LOGD_SRC) $(LIBSYS_SRC)
+$(LOGD_ELF_AARCH64): $(call cargo_elf_deps,$(LOGD_DIR)) crates/drivers/console/src/klog/wire.rs \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(LOGD_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/logd $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(WHY_ELF_AARCH64): $(WHY_SRC) $(LIBSYS_SRC) $(AARCH64_USER_KCONFIG) $(SDK_KEY_aarch64)
+$(WHY_ELF_AARCH64): $(call cargo_elf_deps,$(WHY_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(AARCH64_USER_KCONFIG) $(SDK_KEY_aarch64)
 	@mkdir -p $(AARCH64_DIR)
 	$(SDK_BUILD_aarch64) --manifest-path $(WHY_DIR)/Cargo.toml
 	cp $(SDK_OUT_aarch64)/why $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(PKGD_ELF_AARCH64): $(PKGD_DEPS) $(TOPOLOGY_KEY_STAMP) $(AARCH64_USER_KCONFIG) $(SDK_KEY_aarch64)
+$(PKGD_ELF_AARCH64): $(call cargo_elf_deps,$(PKGD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    third_party/VENDOR_PIN $(KCONFIG_FILES) $(wildcard .config) $(wildcard tools/keys/test_pub.bin) \
+    $(TOPOLOGY_KEY_STAMP) $(AARCH64_USER_KCONFIG) $(SDK_KEY_aarch64)
 	@mkdir -p $(AARCH64_DIR)
 	env -u TOPOLOGY_PUBKEY_PATH $(SDK_CARGO_aarch64) --target-dir $(TLSPROBE_TGT)$(AARCH64_PG_SUFFIX) $(PKGD_CARGO) $(MLSRV_KEY_FEATURES)
 	cp $(TLSPROBE_TGT)$(AARCH64_PG_SUFFIX)/aarch64-unknown-azos/release/pkgd $@
 	@echo "[SDK] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(PKG_ELF_AARCH64): $(PKG_SRC) $(LIBSYS_SRC)
+$(PKG_ELF_AARCH64): $(call cargo_elf_deps,$(PKG_DIR)) \
+    $(shell find userspace/lib/packages/src crates/core/pkg/src -maxdepth 1 -name '*.rs' -not -name '* [0-9]*') \
+    crates/core/pkg/Cargo.toml userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(PKG_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/pkg $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(RPCSRV_ELF_AARCH64): $(RPCSRV_SRC) $(LIBSYS_SRC)
+$(RPCSRV_ELF_AARCH64): $(call cargo_elf_deps,$(RPCSRV_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(RPCSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/rpcsrv $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(ZENOHD_ELF_AARCH64): $(ZENOHD_SRC) $(LIBSYS_SRC)
+$(ZENOHD_ELF_AARCH64): $(call cargo_elf_deps,$(ZENOHD_DIR)) $(or $(KCONFIG_CONFIG),.config) \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(ZENOHD_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/zenohd $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(PTPD_ELF_AARCH64): $(PTPD_SRC) $(LIBSYS_SRC)
+$(PTPD_ELF_AARCH64): $(call cargo_elf_deps,$(PTPD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(PTPD_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/ptpd $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(AUDIOD_ELF_AARCH64): $(AUDIOD_SRC) $(LIBSYS_SRC)
+$(AUDIOD_ELF_AARCH64): $(call cargo_elf_deps,$(AUDIOD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(AUDIOD_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/audiod $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(MCPD_ELF_AARCH64): $(MCPD_SRC) $(LIBSYS_SRC)
+$(MCPD_ELF_AARCH64): $(call cargo_elf_deps,$(MCPD_DIR)) $(or $(KCONFIG_CONFIG),.config) \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(MCPD_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/mcpd $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(SSHD_ELF_AARCH64): $(SSHD_SRC) $(LIBSYS_SRC)
+$(SSHD_ELF_AARCH64): $(call cargo_elf_deps,$(SSHD_DIR)) userspace/services/termd/src/disc.rs \
+    userspace/services/termd/src/edit.rs userspace/services/sh/src/path.rs userspace/services/sh/src/req.rs \
+    $(or $(KCONFIG_CONFIG),.config) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(SSHD_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/sshd $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(AUDREF_ELF_AARCH64): $(AUDREF_SRC) $(LIBSYS_SRC)
+$(AUDREF_ELF_AARCH64): $(call cargo_elf_deps,$(AUDREF_DIR)) crates/drivers/console/src/klog/wire.rs \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(AUDREF_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/audref $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(LOGIND_ELF_AARCH64): $(LOGIND_SRC) $(LIBSYS_SRC)
+$(LOGIND_ELF_AARCH64): $(call cargo_elf_deps,$(LOGIND_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(LOGIND_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/logind $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(VMMD_ELF_AARCH64): $(VMMD_SRC) $(LIBSYS_SRC)
+$(VMMD_ELF_AARCH64): $(call cargo_elf_deps,$(VMMD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(VMMD_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/vmmd $@
@@ -1222,7 +1269,8 @@ $(VMMD_ELF_AARCH64): $(VMMD_SRC) $(LIBSYS_SRC)
 # The Linux runtime shares the program's FP/SIMD state, so it is built with the
 # soft-float target (no vector register is named anywhere in it), where every
 # other image is hard-float. 4 KiB granule only.
-$(LXRT_ELF_AARCH64): $(LXRT_SRC) $(LIBSYS_SRC) $(LXRT_FORCE)
+$(LXRT_ELF_AARCH64): $(call cargo_elf_deps,$(LXRT_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(LXRT_FORCE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(LXRT_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(LXRT_UFLAGS_AARCH64) $(LXRT_FEATURE_FLAGS)
 	cp $(UTGT_AARCH64)/$(LXRT_TARGET_AARCH64)/release/lxrt $@
@@ -1231,130 +1279,125 @@ $(LXRT_ELF_AARCH64): $(LXRT_SRC) $(LIBSYS_SRC) $(LXRT_FORCE)
 # x86_64: the same, on rustc's soft-float `x86_64-unknown-none` (not the
 # hard-float `x86_64-unknown-azos` the other images use, and none of the
 # Kconfig baseline flags, which would enable SSE: lxrt/build.rs).
-$(LXRT_ELF_X86_64): $(LXRT_SRC) $(LIBSYS_SRC) $(LXRT_FORCE)
+$(LXRT_ELF_X86_64): $(call cargo_elf_deps,$(LXRT_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(LXRT_FORCE)
 	@mkdir -p $(X86_64_DIR)
 	cd $(LXRT_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(LXRT_UFLAGS_X86_64) $(LXRT_FEATURE_FLAGS)
 	cp $(UTGT_X86_64)/$(LXRT_TARGET_X86_64)/release/lxrt $@
 	@echo "[USPACE-X86_64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(FLIGHT_ELF_AARCH64): $(FAMTOOLS_SRC) $(LIBSYS_SRC)
+$(FLIGHT_ELF_AARCH64): $(call cargo_elf_deps,$(FAMTOOLS_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(FAMTOOLS_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS) --bin flight
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/flight $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(BEHAVIOR_ELF_AARCH64): $(FAMTOOLS_SRC) $(LIBSYS_SRC)
+$(BEHAVIOR_ELF_AARCH64): $(call cargo_elf_deps,$(FAMTOOLS_DIR)) userspace/rustc_stable_metadata.py \
+    $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(FAMTOOLS_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS) --bin behavior
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/behavior $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(CONFIG_ELF_AARCH64): $(FAMTOOLS_SRC) $(LIBSYS_SRC)
+$(CONFIG_ELF_AARCH64): $(call cargo_elf_deps,$(FAMTOOLS_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(FAMTOOLS_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS) --bin config
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/config $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(OTA_ELF_AARCH64): $(FAMTOOLS_SRC) $(LIBSYS_SRC)
+$(OTA_ELF_AARCH64): $(call cargo_elf_deps,$(FAMTOOLS_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(FAMTOOLS_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS) --bin ota
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/ota $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(LXSRV_ELF_AARCH64): $(LXSRV_SRC) $(LIBSYS_SRC) .gitmodules $(OUT_BUILD)/lxsrv.features
+$(LXSRV_ELF_AARCH64): $(call cargo_elf_deps,$(LXSRV_DIR)) $(or $(KCONFIG_CONFIG),.config) \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE) .gitmodules $(OUT_BUILD)/lxsrv.features
 	@mkdir -p $(AARCH64_DIR)
 	cd $(LXSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS) $(LXSRV_FEATURES_ARG)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/lxsrv $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(UHELLO_ELF_AARCH64): $(UHELLO_DIR)/src/main.rs $(UHELLO_DIR)/Cargo.toml \
-               $(LIBSYS_SRC)
+$(UHELLO_ELF_AARCH64): $(call cargo_elf_deps,$(UHELLO_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(UHELLO_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/uhello $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(EPSRV_ELF_AARCH64): $(EPSRV_DIR)/src/main.rs $(EPSRV_DIR)/Cargo.toml \
-               $(LIBSYS_SRC)
+$(EPSRV_ELF_AARCH64): $(call cargo_elf_deps,$(EPSRV_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(EPSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/epsrv $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(ABICHILD_ELF_AARCH64): $(ABICHILD_DIR)/src/main.rs $(ABICHILD_DIR)/src/shared.rs $(ABICHILD_DIR)/Cargo.toml \
-               $(LIBSYS_SRC)
+$(ABICHILD_ELF_AARCH64): $(call cargo_elf_deps,$(ABICHILD_DIR)) userspace/rustc_stable_metadata.py \
+    $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(ABICHILD_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/abichild $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(VSSRV_ELF_AARCH64): $(VSSRV_DIR)/src/main.rs $(VSSRV_DIR)/Cargo.toml \
-               userspace/bench/vsbench/src/serve.rs userspace/bench/vsbench/src/ipc_proto.rs $(LIBSYS_SRC) $(SRV_SRC)
+$(VSSRV_ELF_AARCH64): $(call cargo_elf_deps,$(VSSRV_DIR)) userspace/bench/vsbench/src/serve.rs \
+    userspace/bench/vsbench/src/ipc_proto.rs userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(VSSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/vssrv $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(REFLEX_ELF_AARCH64): $(REFLEX_DIR)/src/main.rs $(REFLEX_DIR)/Cargo.toml \
-               $(LIBSYS_SRC)
+$(REFLEX_ELF_AARCH64): $(call cargo_elf_deps,$(REFLEX_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(REFLEX_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/reflex $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(COMPCLI_ELF_AARCH64): $(COMPCLI_DIR)/src/main.rs $(COMPCLI_DIR)/src/link.rs $(COMPCLI_DIR)/src/behave.rs $(COMPCLI_DIR)/src/ml.rs $(COMPCLI_DIR)/src/mlcall.rs $(COMPCLI_DIR)/src/camera.rs $(COMPCLI_DIR)/src/wire.rs $(COMPCLI_DIR)/Cargo.toml \
-               crates/core/crypto/src/secure_channel.rs \
-               $(LIBSYS_SRC)
+$(COMPCLI_ELF_AARCH64): $(call cargo_elf_deps,$(COMPCLI_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(COMPCLI_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/companion_client $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(CAPTEST_ELF_AARCH64): $(CAPTEST_DIR)/src/main.rs $(CAPTEST_DIR)/Cargo.toml \
-               $(LIBSYS_SRC)
+$(CAPTEST_ELF_AARCH64): $(call cargo_elf_deps,$(CAPTEST_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) $(KCONFIG_CONFIG)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(CAPTEST_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/captest $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(VSBENCH_ELF_AARCH64): $(VSBENCH_DIR)/src/main.rs $(VSBENCH_DIR)/src/bench_core.rs $(VSBENCH_DIR)/src/ipc_proto.rs \
-               $(VSBENCH_DIR)/src/abi_azos.rs $(VSBENCH_DIR)/Cargo.toml \
-               $(LIBSYS_SRC) $(OUT_BUILD)/vsbench.features
+$(VSBENCH_ELF_AARCH64): $(call cargo_elf_deps,$(VSBENCH_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(OUT_BUILD)/vsbench.features
 	@mkdir -p $(AARCH64_DIR)
 	cd $(VSBENCH_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS) --features azos$(VSBENCH_FEATURES_ARG)
 	$(AARCH64_OBJCOPY) --strip-all $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/vsbench $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(LATBENCH_ELF_AARCH64): $(LATBENCH_DIR)/src/main.rs $(LATBENCH_DIR)/Cargo.toml \
-               $(LIBSYS_SRC)
+$(LATBENCH_ELF_AARCH64): $(call cargo_elf_deps,$(LATBENCH_DIR)) userspace/rustc_stable_metadata.py \
+    $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(LATBENCH_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/latbench $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(ABITEST_ELF_AARCH64): $(ABITEST_DIR)/src/main.rs $(ABICHILD_DIR)/src/shared.rs $(ABITEST_DIR)/Cargo.toml \
-               $(LIBSYS_SRC)
+$(ABITEST_ELF_AARCH64): $(call cargo_elf_deps,$(ABITEST_DIR)) $(ABICHILD_DIR)/src/shared.rs \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(ABITEST_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/abitest $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(IPCTEST_ELF_AARCH64): $(IPCTEST_DIR)/src/main.rs $(IPCTEST_DIR)/Cargo.toml \
-               $(LIBSYS_SRC)
+$(IPCTEST_ELF_AARCH64): $(call cargo_elf_deps,$(IPCTEST_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(IPCTEST_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/ipctest $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(MEMPRESS_ELF_AARCH64): $(MEMPRESS_DIR)/src/main.rs $(MEMPRESS_DIR)/Cargo.toml \
-               $(LIBSYS_SRC)
+$(MEMPRESS_ELF_AARCH64): $(call cargo_elf_deps,$(MEMPRESS_DIR)) userspace/rustc_stable_metadata.py \
+    $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
 	cd $(MEMPRESS_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/mempress $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(ACCEL_ELF_AARCH64): $(ACCEL_DIR)/src/main.rs $(ACCEL_DIR)/Cargo.toml \
-               $(LIBSYS_SRC) $(OUT_BUILD)/accel.features $(wildcard crates/core/accel/src/*.rs crates/drivers/accel-soft/src/*.rs)
+$(ACCEL_ELF_AARCH64): $(call cargo_elf_deps,$(ACCEL_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(OUT_BUILD)/accel.features
 	@mkdir -p $(AARCH64_DIR)
 	cd $(ACCEL_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS) $(ACCEL_FEATURES_ARG)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/accel $@
@@ -1364,189 +1407,208 @@ $(IMAGE_ELF_PATHS_X86_64): $(USER_SPECS)/$(TARGET_X86_64).json
 .PHONY: userspace-x86_64
 userspace-x86_64: $(IMAGE_ELF_PATHS_X86_64_ON)
 
-$(HELLO_ELF_X86_64): $(HELLO_DIR)/src/main.rs $(HELLO_DIR)/Cargo.toml $(X86_64_KCONFIG)
+$(HELLO_ELF_X86_64): $(call cargo_elf_deps,$(HELLO_DIR)) $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(HELLO_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/hello_aarch64 $@
 
-$(UHELLO_ELF_X86_64): $(UHELLO_DIR)/src/main.rs $(UHELLO_DIR)/Cargo.toml \
-               $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(UHELLO_ELF_X86_64): $(call cargo_elf_deps,$(UHELLO_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(UHELLO_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/uhello $@
 
-$(EPSRV_ELF_X86_64): $(EPSRV_DIR)/src/main.rs $(EPSRV_DIR)/Cargo.toml \
-               $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(EPSRV_ELF_X86_64): $(call cargo_elf_deps,$(EPSRV_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(EPSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/epsrv $@
 
-$(ABICHILD_ELF_X86_64): $(ABICHILD_DIR)/src/main.rs $(ABICHILD_DIR)/src/shared.rs $(ABICHILD_DIR)/Cargo.toml \
-               $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(ABICHILD_ELF_X86_64): $(call cargo_elf_deps,$(ABICHILD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(ABICHILD_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/abichild $@
 
-$(REFLEX_ELF_X86_64): $(REFLEX_DIR)/src/main.rs $(REFLEX_DIR)/Cargo.toml \
-               $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(REFLEX_ELF_X86_64): $(call cargo_elf_deps,$(REFLEX_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(REFLEX_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/reflex $@
 
-$(COMPCLI_ELF_X86_64): $(COMPCLI_DIR)/src/main.rs $(COMPCLI_DIR)/src/link.rs $(COMPCLI_DIR)/src/behave.rs $(COMPCLI_DIR)/src/ml.rs $(COMPCLI_DIR)/src/mlcall.rs $(COMPCLI_DIR)/src/camera.rs $(COMPCLI_DIR)/src/wire.rs $(COMPCLI_DIR)/Cargo.toml \
-               crates/core/crypto/src/secure_channel.rs \
-               $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(COMPCLI_ELF_X86_64): $(call cargo_elf_deps,$(COMPCLI_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(COMPCLI_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/companion_client $@
 
-$(ABITEST_ELF_X86_64): $(ABITEST_DIR)/src/main.rs $(ABICHILD_DIR)/src/shared.rs $(ABITEST_DIR)/Cargo.toml \
-               $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(ABITEST_ELF_X86_64): $(call cargo_elf_deps,$(ABITEST_DIR)) $(ABICHILD_DIR)/src/shared.rs \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE) $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(ABITEST_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/abitest $@
 
-$(IPCTEST_ELF_X86_64): $(IPCTEST_DIR)/src/main.rs $(IPCTEST_DIR)/Cargo.toml \
-               $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(IPCTEST_ELF_X86_64): $(call cargo_elf_deps,$(IPCTEST_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(IPCTEST_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/ipctest $@
 
-$(MEMPRESS_ELF_X86_64): $(MEMPRESS_DIR)/src/main.rs $(MEMPRESS_DIR)/Cargo.toml \
-               $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(MEMPRESS_ELF_X86_64): $(call cargo_elf_deps,$(MEMPRESS_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(MEMPRESS_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/mempress $@
 
-$(ACCEL_ELF_X86_64): $(ACCEL_DIR)/src/main.rs $(ACCEL_DIR)/Cargo.toml \
-               $(LIBSYS_SRC) $(OUT_BUILD)/accel.features $(wildcard crates/core/accel/src/*.rs crates/drivers/accel-soft/src/*.rs) $(X86_64_KCONFIG)
+$(ACCEL_ELF_X86_64): $(call cargo_elf_deps,$(ACCEL_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(OUT_BUILD)/accel.features $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(ACCEL_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS) $(ACCEL_FEATURES_ARG)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/accel $@
 
-$(SYSTEST_ELF_X86_64): $(SYSTEST_DIR)/src/main.rs $(SYSTEST_DIR)/Cargo.toml $(X86_64_KCONFIG)
+$(SYSTEST_ELF_X86_64): $(call cargo_elf_deps,$(SYSTEST_DIR)) $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(SYSTEST_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/syscall_test_aarch64 $@
 
-$(CAPTEST_ELF_X86_64): $(CAPTEST_DIR)/src/main.rs $(CAPTEST_DIR)/src/abi_cases.rs $(CAPTEST_DIR)/Cargo.toml \
-               $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(CAPTEST_ELF_X86_64): $(call cargo_elf_deps,$(CAPTEST_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(CAPTEST_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/captest $@
 
-$(LATBENCH_ELF_X86_64): $(LATBENCH_DIR)/src/main.rs $(LATBENCH_DIR)/Cargo.toml \
-               $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(LATBENCH_ELF_X86_64): $(call cargo_elf_deps,$(LATBENCH_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(LATBENCH_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/latbench $@
 
-$(LXSRV_ELF_X86_64): $(LXSRV_SRC) $(LIBSYS_SRC) .gitmodules $(X86_64_KCONFIG) $(OUT_BUILD)/lxsrv.features
+$(LXSRV_ELF_X86_64): $(call cargo_elf_deps,$(LXSRV_DIR)) $(or $(KCONFIG_CONFIG),.config) \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE) .gitmodules $(X86_64_KCONFIG) $(OUT_BUILD)/lxsrv.features
 	@mkdir -p $(X86_64_DIR)
 	cd $(LXSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS) $(LXSRV_FEATURES_ARG)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/lxsrv $@
 
-$(GPIO_DRV_ELF_X86_64): $(GPIO_DRV_DIR)/src/main.rs $(GPIO_DRV_DIR)/Cargo.toml \
-               $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(GPIO_DRV_ELF_X86_64): $(call cargo_elf_deps,$(GPIO_DRV_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(GPIO_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/gpio_drv $@
 
-$(BUZZ_DRV_ELF_X86_64): $(BUZZ_DRV_DIR)/src/main.rs $(BUZZER_CHIP_SRC) $(BUZZ_DRV_HOST_SRC) $(BUZZ_DRV_DIR)/Cargo.toml \
-               $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(BUZZ_DRV_ELF_X86_64): $(call cargo_elf_deps,$(BUZZ_DRV_DIR)) $(CHIP_SRC_COMMON) config/subsys/Kconfig.drivers \
+    $(wildcard crates/drivers/*/hwbus.ids) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(BUZZ_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	python3 tools/lint/chip_source_check.py buzzer $(UTGT_X86_64)/$(X86_64_UBUILT)/buzz_drv
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/buzz_drv $@
 
-$(INA_DRV_ELF_X86_64): $(INA_DRV_DIR)/src/main.rs $(INA_DRV_CHIP) $(INA_DRV_DIR)/Cargo.toml \
-               $(LIBSYS_SRC) $(X86_64_KCONFIG) $(OUT_BUILD)/ina_drv.features
+$(INA_DRV_ELF_X86_64): $(call cargo_elf_deps,$(INA_DRV_DIR)) $(INA_DRV_CHIP) userspace/rustc_stable_metadata.py \
+    $(SYSIMG_MODE) $(X86_64_KCONFIG) $(OUT_BUILD)/ina_drv.features
 	@mkdir -p $(X86_64_DIR)
 	cd $(INA_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS) $(INA_DRV_FEATURES_ARG)
 	$(INA_DRV_SOURCE_CHECK) $(UTGT_X86_64)/$(X86_64_UBUILT)/ina_drv
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/ina_drv $@
 
-$(RNG_DRV_ELF_X86_64): $(RNG_DRV_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG) $(OUT_BUILD)/rng_drv.features
+$(RNG_DRV_ELF_X86_64): $(call cargo_elf_deps,$(RNG_DRV_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG) $(OUT_BUILD)/rng_drv.features
 	@mkdir -p $(X86_64_DIR)
 	cd $(RNG_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS) $(RNG_DRV_FEATURES_ARG)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/rng_drv $@
 
-$(HID_DRV_ELF_X86_64): $(HID_DRV_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(HID_DRV_ELF_X86_64): $(call cargo_elf_deps,$(HID_DRV_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(HID_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/hid_drv $@
 
-$(MLSRV_ELF_X86_64): $(MLSRV_DEPS) $(TOPOLOGY_KEY_STAMP) $(X86_64_KCONFIG) $(MLSRV_IDL_STAMP)
+$(MLSRV_ELF_X86_64): $(call cargo_elf_deps,$(MLSRV_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(KCONFIG_FILES) $(wildcard .config) $(wildcard tools/keys/test_pub.bin) $(TOPOLOGY_KEY_STAMP) \
+    $(X86_64_KCONFIG) $(MLSRV_IDL_STAMP)
 	@mkdir -p $(X86_64_DIR)
 	cd $(MLSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(MLSRV_QEMU_BUILD) $(X86_64_UFLAGS) $(MLSRV_KEY_FEATURES) $(MLSRV_IDL_FEATURES)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/infsrv $@
 
-$(TERMD_ELF_X86_64): $(TERMD_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG) $(OUT_BUILD)/termd.features
+$(TERMD_ELF_X86_64): $(call cargo_elf_deps,$(TERMD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG) $(OUT_BUILD)/termd.features
 	@mkdir -p $(X86_64_DIR)
 	cd $(TERMD_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS) $(TERMD_FEATURES_ARG)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/termd $@
 
-$(NAMESD_ELF_X86_64): $(NAMESD_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(NAMESD_ELF_X86_64): $(call cargo_elf_deps,$(NAMESD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(NAMESD_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/namesd $@
 
-$(COMPMGR_ELF_X86_64): $(COMPMGR_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(COMPMGR_ELF_X86_64): $(call cargo_elf_deps,$(COMPMGR_DIR)) \
+    $(shell find userspace/lib/packages/src crates/core/pkg/src -maxdepth 1 -name '*.rs' -not -name '* [0-9]*') \
+    crates/core/pkg/Cargo.toml userspace/rustc_stable_metadata.py $(SYSIMG_MODE) $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(COMPMGR_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/compmgr $@
 
-$(SH_ELF_X86_64): $(SH_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(SH_ELF_X86_64): $(call cargo_elf_deps,$(SH_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(SH_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/sh $@
 
-$(COREUTIL_ELF_X86_64): $(COREUTIL_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(COREUTIL_ELF_X86_64): $(call cargo_elf_deps,$(COREUTIL_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(COREUTIL_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	$(AARCH64_OBJCOPY) --strip-all $(UTGT_X86_64)/$(X86_64_UBUILT)/coreutil $@
 
-$(EXT4D_ELF_X86_64): $(EXT4D_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG) $(OUT_BUILD)/ext4d.features
+$(EXT4D_ELF_X86_64): $(call cargo_elf_deps,$(EXT4D_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG) $(OUT_BUILD)/ext4d.features
 	@mkdir -p $(X86_64_DIR)
 	cd $(EXT4D_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS) $(EXT4D_FEATURES_ARG)
 	$(AARCH64_OBJCOPY) --strip-all $(UTGT_X86_64)/$(X86_64_UBUILT)/ext4d $@
 
-$(TOOLBOX_ELF_X86_64): $(TOOLBOX_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(TOOLBOX_ELF_X86_64): $(call cargo_elf_deps,$(TOOLBOX_DIR)) crates/drivers/console/src/klog/wire.rs \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE) $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(TOOLBOX_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	$(AARCH64_OBJCOPY) --strip-all $(UTGT_X86_64)/$(X86_64_UBUILT)/toolbox $@
 
-$(POWER_ELF_X86_64): $(POWER_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(POWER_ELF_X86_64): $(call cargo_elf_deps,$(POWER_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(POWER_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/power $@
 
-$(TRACECTL_ELF_X86_64): $(TRACECTL_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(TRACECTL_ELF_X86_64): $(call cargo_elf_deps,$(TRACECTL_DIR)) crates/core/trace/src/prof.rs \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE) $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(TRACECTL_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/tracectl $@
 
-$(DECISD_ELF_X86_64): $(DECISD_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(DECISD_ELF_X86_64): $(call cargo_elf_deps,$(DECISD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(DECISD_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/decisd $@
 
-$(INPUTD_ELF_X86_64): $(INPUTD_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(INPUTD_ELF_X86_64): $(call cargo_elf_deps,$(INPUTD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(INPUTD_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/inputd $@
 
-$(COMPSRV_ELF_X86_64): $(COMPSRV_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(COMPSRV_ELF_X86_64): $(call cargo_elf_deps,$(COMPSRV_DIR)) crates/drivers/fb/src/font.rs \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE) $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(COMPSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/compositor $@
 
-$(LOGD_ELF_X86_64): $(LOGD_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(LOGD_ELF_X86_64): $(call cargo_elf_deps,$(LOGD_DIR)) crates/drivers/console/src/klog/wire.rs \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE) $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(LOGD_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/logd $@
 
-$(WHY_ELF_X86_64): $(WHY_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG) $(SDK_KEY_x86_64)
+$(WHY_ELF_X86_64): $(call cargo_elf_deps,$(WHY_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG) $(SDK_KEY_x86_64)
 	@mkdir -p $(X86_64_DIR)
 	$(SDK_BUILD_x86_64) --manifest-path $(WHY_DIR)/Cargo.toml
 	cp $(SDK_OUT_x86_64)/why $@
@@ -1558,26 +1620,31 @@ $(WHY_ELF_X86_64): $(WHY_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG) $(SDK_KEY_x86_64)
 # cargo config never sees it). Its own target directory: the flags differ from
 # the other SDK programs', and a shared one would rebuild std on every switch.
 TLSPROBE_DIR     := userspace/lib/tls-probe
-TLSPROBE_SRC      = $(wildcard $(TLSPROBE_DIR)/src/*.rs $(TLSPROBE_DIR)/pki/*.der) $(TLSPROBE_DIR)/Cargo.toml $(TLSPROBE_DIR)/Cargo.lock third_party/VENDOR_PIN
 TLSPROBE_TGT     := $(OUT_BUILD)/sdk/target-vendored
 TLSPROBE_ELF     := $(OUT_BUILD)/tls-probe.elf
 TLSPROBE_ELF_AARCH64 := $(OUT_BUILD)/aarch64$(AARCH64_PG_SUFFIX)/tls-probe.elf
 TLSPROBE_ELF_X86_64  := $(OUT_BUILD)/x86_64/tls-probe.elf
 TLSPROBE_CARGO    = --vendored -- build --release --manifest-path $(TLSPROBE_DIR)/Cargo.toml
 
-$(TLSPROBE_ELF): $(TLSPROBE_SRC) $(RV_USER_KCONFIG) $(SDK_KEY_riscv64)
+$(TLSPROBE_ELF): $(call cargo_elf_deps,$(TLSPROBE_DIR)) \
+    $(wildcard $(TLSPROBE_DIR)/src/*.rs $(TLSPROBE_DIR)/pki/*.der) third_party/VENDOR_PIN $(RV_USER_KCONFIG) \
+    $(SDK_KEY_riscv64)
 	@mkdir -p $(dir $@)
 	$(SDK_CARGO_riscv64) --target-dir $(TLSPROBE_TGT) $(TLSPROBE_CARGO)
 	cp $(TLSPROBE_TGT)/riscv64imac-unknown-azos/release/tls-probe $@
 	@echo "[SDK] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(TLSPROBE_ELF_AARCH64): $(TLSPROBE_SRC) $(AARCH64_USER_KCONFIG) $(SDK_KEY_aarch64)
+$(TLSPROBE_ELF_AARCH64): $(call cargo_elf_deps,$(TLSPROBE_DIR)) \
+    $(wildcard $(TLSPROBE_DIR)/src/*.rs $(TLSPROBE_DIR)/pki/*.der) third_party/VENDOR_PIN \
+    $(AARCH64_USER_KCONFIG) $(SDK_KEY_aarch64)
 	@mkdir -p $(dir $@)
 	$(SDK_CARGO_aarch64) --target-dir $(TLSPROBE_TGT)$(AARCH64_PG_SUFFIX) $(TLSPROBE_CARGO)
 	cp $(TLSPROBE_TGT)$(AARCH64_PG_SUFFIX)/aarch64-unknown-azos/release/tls-probe $@
 	@echo "[SDK] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(TLSPROBE_ELF_X86_64): $(TLSPROBE_SRC) $(X86_64_KCONFIG) $(SDK_KEY_x86_64)
+$(TLSPROBE_ELF_X86_64): $(call cargo_elf_deps,$(TLSPROBE_DIR)) \
+    $(wildcard $(TLSPROBE_DIR)/src/*.rs $(TLSPROBE_DIR)/pki/*.der) third_party/VENDOR_PIN $(X86_64_KCONFIG) \
+    $(SDK_KEY_x86_64)
 	@mkdir -p $(dir $@)
 	$(SDK_CARGO_x86_64) --target-dir $(TLSPROBE_TGT) $(TLSPROBE_CARGO)
 	cp $(TLSPROBE_TGT)/x86_64-unknown-azos/release/tls-probe $@
@@ -1590,22 +1657,24 @@ $(TLSPROBE_ELF_X86_64): $(TLSPROBE_SRC) $(X86_64_KCONFIG) $(SDK_KEY_x86_64)
 # RPC_QUIC.
 RPCQUIC_DIR      := userspace/services/rpcquic
 RPCQUIC_LIB      := userspace/lib/quic
-RPCQUIC_SRC       = $(wildcard $(RPCQUIC_DIR)/src/*.rs $(RPCQUIC_LIB)/src/*.rs) $(RPCQUIC_DIR)/Cargo.toml $(RPCQUIC_DIR)/Cargo.lock $(RPCQUIC_LIB)/Cargo.toml third_party/VENDOR_PIN $(RPC_LIB_SRC)
 RPCQUIC_CARGO     = --vendored -- build --release --manifest-path $(RPCQUIC_DIR)/Cargo.toml
 
-$(RPCQUIC_ELF): $(RPCQUIC_SRC) $(RV_USER_KCONFIG) $(SDK_KEY_riscv64)
+$(RPCQUIC_ELF): $(call cargo_elf_deps,$(RPCQUIC_DIR)) third_party/VENDOR_PIN $(RV_USER_KCONFIG) \
+    $(SDK_KEY_riscv64)
 	@mkdir -p $(dir $@)
 	$(SDK_CARGO_riscv64) --target-dir $(TLSPROBE_TGT) $(RPCQUIC_CARGO)
 	cp $(TLSPROBE_TGT)/riscv64imac-unknown-azos/release/rpcquic $@
 	@echo "[SDK] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(RPCQUIC_ELF_AARCH64): $(RPCQUIC_SRC) $(AARCH64_USER_KCONFIG) $(SDK_KEY_aarch64)
+$(RPCQUIC_ELF_AARCH64): $(call cargo_elf_deps,$(RPCQUIC_DIR)) third_party/VENDOR_PIN $(AARCH64_USER_KCONFIG) \
+    $(SDK_KEY_aarch64)
 	@mkdir -p $(dir $@)
 	$(SDK_CARGO_aarch64) --target-dir $(TLSPROBE_TGT)$(AARCH64_PG_SUFFIX) $(RPCQUIC_CARGO)
 	cp $(TLSPROBE_TGT)$(AARCH64_PG_SUFFIX)/aarch64-unknown-azos/release/rpcquic $@
 	@echo "[SDK] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(RPCQUIC_ELF_X86_64): $(RPCQUIC_SRC) $(X86_64_KCONFIG) $(SDK_KEY_x86_64)
+$(RPCQUIC_ELF_X86_64): $(call cargo_elf_deps,$(RPCQUIC_DIR)) third_party/VENDOR_PIN $(X86_64_KCONFIG) \
+    $(SDK_KEY_x86_64)
 	@mkdir -p $(dir $@)
 	$(SDK_CARGO_x86_64) --target-dir $(TLSPROBE_TGT) $(RPCQUIC_CARGO)
 	cp $(TLSPROBE_TGT)/x86_64-unknown-azos/release/rpcquic $@
@@ -1627,7 +1696,7 @@ PORTS_ELF_x86_64   = $(foreach p,$(PORTS_NAMES),$(OUT_BUILD)/ports/x86_64/$(PORT
 
 # port_rule(port, isa, target triple, output dir, target-dir suffix, expanded kconfig)
 define port_rule
-$(4)/$$(PORTS_BIN_$(1)).elf: $$(PORTS_SRC) $(6) $$(SDK_KEY_$(2))
+$(4)/$$(PORTS_BIN_$(1)).elf: $$(call cargo_elf_deps,$$(PORTS_DIR)/$(1)) $$(PORTS_SRC) $(6) $$(SDK_KEY_$(2))
 	@mkdir -p $$(dir $$@)
 	$$(SDK_CARGO_$(2)) --target-dir $$(TLSPROBE_TGT)$(5) --vendored -- build --release --manifest-path $$(PORTS_DIR)/$(1)/Cargo.toml
 	cp $$(TLSPROBE_TGT)$(5)/$(3)/release/$$(PORTS_BIN_$(1)) $$@
@@ -1645,7 +1714,6 @@ ports: $(PORTS_ELF_riscv64) $(PORTS_ELF_aarch64) $(PORTS_ELF_x86_64)
 # row grants it the entropy capability and the `net` op class (nothing ships it
 # yet).
 SDKTEST_DIR      := userspace/tests/sdktest
-SDKTEST_SRC       = $(SDKTEST_DIR)/src/main.rs $(SDKTEST_DIR)/Cargo.toml $(LIBSYS_SRC)
 SDK_TEST_ELFS_riscv64 = $(SDKTEST_ELF) $(TLSPROBE_ELF)
 SDK_TEST_ELFS_aarch64 = $(SDKTEST_ELF_AARCH64) $(TLSPROBE_ELF_AARCH64)
 SDK_TEST_ELFS_x86_64  = $(SDKTEST_ELF_X86_64) $(TLSPROBE_ELF_X86_64)
@@ -1672,112 +1740,132 @@ sdk-check: $(RV_USER_KCONFIG) $(AARCH64_USER_KCONFIG) $(X86_64_KCONFIG)
 	cd tests/host/stdrt-tests && CARGO_TARGET_DIR="$(OUT_TGT)/tests/host/stdrt-tests" $(CARGO) test --release
 	cd crates/core/libsys-macros && CARGO_TARGET_DIR="$(OUT_TGT)/crates/core/libsys-macros" $(CARGO) test --offline
 
-$(SDKTEST_ELF): $(SDKTEST_SRC) $(RV_USER_KCONFIG) $(SDK_KEY_riscv64)
+$(SDKTEST_ELF): $(call cargo_elf_deps,$(SDKTEST_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(RV_USER_KCONFIG) $(SDK_KEY_riscv64)
 	@mkdir -p $(OUT_BUILD)
 	$(SDK_BUILD_riscv64) --manifest-path $(SDKTEST_DIR)/Cargo.toml
 	cp $(SDK_OUT_riscv64)/sdktest $@
 	@echo "[SDK] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(SDKTEST_ELF_AARCH64): $(SDKTEST_SRC) $(AARCH64_USER_KCONFIG) $(SDK_KEY_aarch64)
+$(SDKTEST_ELF_AARCH64): $(call cargo_elf_deps,$(SDKTEST_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(AARCH64_USER_KCONFIG) $(SDK_KEY_aarch64)
 	@mkdir -p $(dir $@)
 	$(SDK_BUILD_aarch64) --manifest-path $(SDKTEST_DIR)/Cargo.toml
 	cp $(SDK_OUT_aarch64)/sdktest $@
 	@echo "[SDK] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(SDKTEST_ELF_X86_64): $(SDKTEST_SRC) $(X86_64_KCONFIG) $(SDK_KEY_x86_64)
+$(SDKTEST_ELF_X86_64): $(call cargo_elf_deps,$(SDKTEST_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG) $(SDK_KEY_x86_64)
 	@mkdir -p $(dir $@)
 	$(SDK_BUILD_x86_64) --manifest-path $(SDKTEST_DIR)/Cargo.toml
 	cp $(SDK_OUT_x86_64)/sdktest $@
 	@echo "[SDK] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(PKGD_ELF_X86_64): $(PKGD_DEPS) $(TOPOLOGY_KEY_STAMP) $(X86_64_KCONFIG) $(SDK_KEY_x86_64)
+$(PKGD_ELF_X86_64): $(call cargo_elf_deps,$(PKGD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    third_party/VENDOR_PIN $(KCONFIG_FILES) $(wildcard .config) $(wildcard tools/keys/test_pub.bin) \
+    $(TOPOLOGY_KEY_STAMP) $(X86_64_KCONFIG) $(SDK_KEY_x86_64)
 	@mkdir -p $(X86_64_DIR)
 	env -u TOPOLOGY_PUBKEY_PATH $(SDK_CARGO_x86_64) --target-dir $(TLSPROBE_TGT) $(PKGD_CARGO) $(MLSRV_KEY_FEATURES)
 	cp $(TLSPROBE_TGT)/x86_64-unknown-azos/release/pkgd $@
 	@echo "[SDK] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(PKG_ELF_X86_64): $(PKG_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(PKG_ELF_X86_64): $(call cargo_elf_deps,$(PKG_DIR)) \
+    $(shell find userspace/lib/packages/src crates/core/pkg/src -maxdepth 1 -name '*.rs' -not -name '* [0-9]*') \
+    crates/core/pkg/Cargo.toml userspace/rustc_stable_metadata.py $(SYSIMG_MODE) $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(PKG_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/pkg $@
 
-$(RPCSRV_ELF_X86_64): $(RPCSRV_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(RPCSRV_ELF_X86_64): $(call cargo_elf_deps,$(RPCSRV_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(RPCSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/rpcsrv $@
 
-$(ZENOHD_ELF_X86_64): $(ZENOHD_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(ZENOHD_ELF_X86_64): $(call cargo_elf_deps,$(ZENOHD_DIR)) $(or $(KCONFIG_CONFIG),.config) \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE) $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(ZENOHD_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/zenohd $@
 
-$(PTPD_ELF_X86_64): $(PTPD_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(PTPD_ELF_X86_64): $(call cargo_elf_deps,$(PTPD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(PTPD_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/ptpd $@
 
-$(AUDIOD_ELF_X86_64): $(AUDIOD_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(AUDIOD_ELF_X86_64): $(call cargo_elf_deps,$(AUDIOD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(AUDIOD_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/audiod $@
 
-$(MCPD_ELF_X86_64): $(MCPD_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(MCPD_ELF_X86_64): $(call cargo_elf_deps,$(MCPD_DIR)) $(or $(KCONFIG_CONFIG),.config) \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE) $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(MCPD_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/mcpd $@
 
-$(SSHD_ELF_X86_64): $(SSHD_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(SSHD_ELF_X86_64): $(call cargo_elf_deps,$(SSHD_DIR)) userspace/services/termd/src/disc.rs \
+    userspace/services/termd/src/edit.rs userspace/services/sh/src/path.rs userspace/services/sh/src/req.rs \
+    $(or $(KCONFIG_CONFIG),.config) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(SSHD_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/sshd $@
 
-$(AUDREF_ELF_X86_64): $(AUDREF_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(AUDREF_ELF_X86_64): $(call cargo_elf_deps,$(AUDREF_DIR)) crates/drivers/console/src/klog/wire.rs \
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE) $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(AUDREF_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/audref $@
 
-$(LOGIND_ELF_X86_64): $(LOGIND_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(LOGIND_ELF_X86_64): $(call cargo_elf_deps,$(LOGIND_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(LOGIND_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/logind $@
 
-$(VMMD_ELF_X86_64): $(VMMD_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(VMMD_ELF_X86_64): $(call cargo_elf_deps,$(VMMD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(VMMD_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/vmmd $@
 
-$(FLIGHT_ELF_X86_64): $(FAMTOOLS_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(FLIGHT_ELF_X86_64): $(call cargo_elf_deps,$(FAMTOOLS_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(FAMTOOLS_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS) --bin flight
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/flight $@
 
-$(BEHAVIOR_ELF_X86_64): $(FAMTOOLS_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(BEHAVIOR_ELF_X86_64): $(call cargo_elf_deps,$(FAMTOOLS_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(FAMTOOLS_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS) --bin behavior
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/behavior $@
 
-$(CONFIG_ELF_X86_64): $(FAMTOOLS_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(CONFIG_ELF_X86_64): $(call cargo_elf_deps,$(FAMTOOLS_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(FAMTOOLS_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS) --bin config
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/config $@
 
-$(OTA_ELF_X86_64): $(FAMTOOLS_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+$(OTA_ELF_X86_64): $(call cargo_elf_deps,$(FAMTOOLS_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(FAMTOOLS_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS) --bin ota
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/ota $@
 
 # vsbench: stripped, as on the other two ISAs (the autorun cap).
 # vsbench's ipc-roundtrip peer (spawned as /fat/VSSRV.ELF, endpoint.bench).
-$(VSSRV_ELF_X86_64): $(VSSRV_DIR)/src/main.rs $(VSSRV_DIR)/Cargo.toml \
-               userspace/bench/vsbench/src/serve.rs userspace/bench/vsbench/src/ipc_proto.rs $(LIBSYS_SRC) $(SRV_SRC) $(X86_64_KCONFIG)
+$(VSSRV_ELF_X86_64): $(call cargo_elf_deps,$(VSSRV_DIR)) userspace/bench/vsbench/src/serve.rs \
+    userspace/bench/vsbench/src/ipc_proto.rs userspace/rustc_stable_metadata.py $(SYSIMG_MODE) $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(VSSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/vssrv $@
 	@echo "[USPACE-X86_64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(VSBENCH_ELF_X86_64): $(VSBENCH_DIR)/src/main.rs $(VSBENCH_DIR)/src/bench_core.rs $(VSBENCH_DIR)/src/ipc_proto.rs \
-               $(VSBENCH_DIR)/src/abi_azos.rs $(VSBENCH_DIR)/Cargo.toml \
-               $(LIBSYS_SRC) $(OUT_BUILD)/vsbench.features $(X86_64_KCONFIG)
+$(VSBENCH_ELF_X86_64): $(call cargo_elf_deps,$(VSBENCH_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+    $(OUT_BUILD)/vsbench.features $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
 	cd $(VSBENCH_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS) --features azos$(VSBENCH_FEATURES_ARG)
 	$(AARCH64_OBJCOPY) --strip-all $(UTGT_X86_64)/$(X86_64_UBUILT)/vsbench $@

@@ -1,23 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Scheduler subsystem microbenchmarks.
-//!
-//! Today: task_yield (context switch round-trip).  Will grow to cover
-//! block+wake (timer wait), priority-aware preemption, hart migration.
 
 use crate::{BenchResult, report, best_of};
 use azos_wcet::read_cycles;
 use azos_sched as sched;
 
-/// `task_yield()` — voluntary context switch.  Measures the round-trip
-/// (yield from current → scheduler picks next → eventually picks current
-/// again → return).  Under QEMU TCG SMP this includes cross-hart
-/// scheduling time on the single host thread; on real hardware this is
-/// pure context-switch cost.
-///
-/// Note: if no other task is ready on this hart, `do_schedule` returns
-/// immediately without switching — the cost is then dominated by the
-/// `cpu_dequeue` bitmap scan, not by actual register save/restore.
+/// `task_yield` round-trip. Hardware pays for the switch. QEMU TCG also pays cross-hart time. With no other ready task, `do_schedule` does not switch and the cost is the `cpu_dequeue` scan.
 pub fn bench_task_yield(iters: u64) -> BenchResult {
     let start = read_cycles();
     for _ in 0..iters {

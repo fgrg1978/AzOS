@@ -13,13 +13,14 @@ pins against `companion_protocol.rs`.
 Listens where the kernel dials (CONFIG.INI `behavior_server_ip:port`, which the
 standard image sets to 10.0.2.2:9000 — SLIRP maps that to this host), accepts,
 and runs the companion-side (responder) handshake: the kernel dials and speaks
-first. Noise_XX with the keys derived from the link key, or Noise_IK when
-`--noise-sk` gives the private half of the key the kernel's signed topology
-pins (`noise_pk` of its `[peer.companion]` row; the image must carry that row).
+first. The link is Noise_IK (v3) only: this peer holds the static key the
+kernel's signed topology pins (`noise_pk` of its `[peer.companion]` row; the
+image must carry that row, and `--print-pin` gives the key to put there), and
+accepts only the robot static key that the image's board seed derives. That robot
+pin is read out of the image the kernel boots (`::ROBOT.PIN`, with mtools, written
+by `tools/sign/companion_pin_provision.py --robot-pin-out`): the Makefile draws the seed
+from /dev/urandom and keeps no other copy, so the image is the only source.
 Every message is one companion-protocol frame: the session is the only layer.
-The PSK is read out of the image
-the kernel boots (`::LINK.KEY`, with mtools): the Makefile draws that key from
-/dev/urandom and keeps no other copy, so the image is the only source.
 
 Phases, each ending in a `[link-peer] phase N done` line for
 `tools/gate/ci_check.sh` (`link: encrypted end to end`):
@@ -59,25 +60,21 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
-# The optional companion repo, found by tools/lib/azos_tools.py (AZOS_COMPANION_DIR, then the siblings).
-COMPANION_DIR = azos_tools.companion_dir()
-if COMPANION_DIR is None:
-    print("[link-peer] FAIL import — no AzOSRobotBrain (set AZOS_COMPANION_DIR)", flush=True)
-    sys.exit(4)
-
-sys.path.insert(1, COMPANION_DIR)
-
+import link_v3  # noqa: E402  (exits 4 without the optional companion repo)
 import fake_companion  # noqa: E402
 
 try:
     import protocol as companion_protocol  # noqa: E402
-    import secure_channel as sc_mod  # noqa: E402
 except ImportError as e:
-    print(f"[link-peer] FAIL import — AzOSRobotBrain is not importable from {COMPANION_DIR}: {e}",
+    print(f"[link-peer] FAIL import — AzOSRobotBrain is not importable from {link_v3.COMPANION_DIR}: {e}",
           flush=True)
     sys.exit(4)
 
-SC = sc_mod.SecureChannel
+COMPANION_DIR = link_v3.COMPANION_DIR
+sc_mod = link_v3.sc_mod
+SC = link_v3.SC
+IkChannel = link_v3.IkChannel
+COMPANION_SK = fake_companion.COMPANION_SK
 # ActuatorCmd both wheels at 60 %, the frame `fake_companion.py --kernel-estop` drives with.
 DRIVE = fake_companion.actuator_payload(60, 60)
 
@@ -90,28 +87,20 @@ class PeerFailure(Exception):
     """A step the kernel did not complete; the message names it."""
 
 
-def load_psk(image: str) -> bytes:
-    """The key the kernel reads as /fat/LINK.KEY, out of the image it boots."""
+def load_robot_pin(image: str) -> bytes:
     try:
-        out = subprocess.run(
-            ["mcopy", "-n", "-i", image, "::LINK.KEY", "-"],
-            check=True, capture_output=True, timeout=30,
-        ).stdout
-    except (OSError, subprocess.SubprocessError) as e:
-        raise PeerFailure(f"key — cannot read ::LINK.KEY from {image}: {e}") from None
-    if len(out) != sc_mod.KEY_BYTES:
-        raise PeerFailure(
-            f"key — ::LINK.KEY in {image} is {len(out)} bytes, want {sc_mod.KEY_BYTES}")
-    return out
+        return link_v3.robot_pin_from_image(image)
+    except link_v3.LinkSetupError as e:
+        raise PeerFailure(f"key — {e}") from None
 
 
 class Link:
     """One TCP connection to the kernel and the encrypted-link session on it."""
 
-    def __init__(self, conn, psk: bytes, static_key=None) -> None:
+    def __init__(self, conn, static_key: bytes, robot_pin: bytes) -> None:
         self.conn = conn
         # The kernel dials, so this side is the Noise responder.
-        self.sc = SC(psk, is_initiator=False, static_key=static_key)
+        self.sc = IkChannel(static_key, robot_pin)
         self._buf = bytearray()
         self.eof = False
         self.kernel_rekeys = 0
@@ -124,36 +113,13 @@ class Link:
 
     # ── Handshake ──────────────────────────────────────────────────────
 
-    def _recv_exact(self, n: int) -> bytes:
-        out = bytearray()
-        while len(out) < n:
-            try:
-                chunk = self.conn.recv(n - len(out))
-            except OSError as e:
-                raise PeerFailure(f"handshake — receive failed: {e}") from None
-            if not chunk:
-                raise PeerFailure("handshake — kernel closed the connection")
-            out += chunk
-        return bytes(out)
-
     def handshake(self, timeout: float) -> str:
         """Companion-side (responder) handshake; returns the session id as hex."""
         self.conn.settimeout(timeout)
         try:
-            self.sc.begin(self._recv_exact(1)[0])
-            while not self.sc.is_established:
-                head = self._recv_exact(sc_mod.FRAME_HEAD)
-                try:
-                    total = sc_mod.handshake_frame_size(head)
-                except ValueError as e:
-                    raise PeerFailure(f"handshake — kernel frame refused ({e})") from None
-                reply = self.sc.handle_handshake(head + self._recv_exact(total - sc_mod.FRAME_HEAD))
-                if reply:
-                    self.conn.sendall(reply)
-        except sc_mod.LinkViolation as e:
-            raise PeerFailure(f"handshake — kernel handshake refused ({e})") from None
-        except OSError as e:
-            raise PeerFailure(f"handshake — send failed: {e}") from None
+            link_v3.responder_handshake(self.conn, self.sc)
+        except link_v3.HandshakeFailure as e:
+            raise PeerFailure(f"handshake — {e}") from None
         self.conn.settimeout(10.0)
         return self.sc.session_id.hex()
 
@@ -271,7 +237,7 @@ class Link:
         return sent
 
 
-def accept(srv, n: int, wait: float, psk: bytes, timeout: float, static_key=None):
+def accept(srv, n: int, wait: float, static_key: bytes, robot_pin: bytes, timeout: float):
     srv.settimeout(wait)
     try:
         conn, addr = srv.accept()
@@ -281,7 +247,7 @@ def accept(srv, n: int, wait: float, psk: bytes, timeout: float, static_key=None
         raise PeerFailure(
             f"phase 5 — no second connection within {wait:.0f}s after the close") from None
     say(f"robot connected from {addr[0]} (connection {n})")
-    link = Link(conn, psk, static_key)
+    link = Link(conn, static_key, robot_pin)
     sid = link.handshake(timeout)
     say(f"session {n} established sid={sid}")
     return link, sid
@@ -293,15 +259,15 @@ def non_camera_types(link) -> list:
 
 
 def run(args) -> None:
-    psk = load_psk(args.image)
+    robot_pin = load_robot_pin(args.image)
+    static_key = bytes.fromhex(args.noise_sk) if args.noise_sk else COMPANION_SK
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((args.host, args.port))
     srv.listen(2)
-    static_key = bytes.fromhex(args.noise_sk) if args.noise_sk else None
-    say(f"listening on {args.host}:{srv.getsockname()[1]} (LINK.KEY from {args.image})")
+    say(f"listening on {args.host}:{srv.getsockname()[1]} (robot pin from {args.image})")
 
-    link, sid1 = accept(srv, 1, args.wait, psk, args.phase_timeout, static_key)
+    link, sid1 = accept(srv, 1, args.wait, static_key, robot_pin, args.phase_timeout)
 
     # Phase 1 — the kernel's first records open under the session keys.
     link.wait_for(lambda: link.sensors >= 1, args.phase_timeout, "phase 1: SensorPacket")
@@ -343,7 +309,7 @@ def run(args) -> None:
     say("kernel closed the connection (no REJECT frame exists: a violation just closes)")
     link.conn.close()
 
-    link2, sid2 = accept(srv, 2, args.reconnect_wait, psk, args.phase_timeout, static_key)
+    link2, sid2 = accept(srv, 2, args.reconnect_wait, static_key, robot_pin, args.phase_timeout)
     if sid2 == sid1:
         raise PeerFailure(f"phase 5 — second session reused session id {sid1}")
     link2.wait_for(lambda: link2.sensors >= 1, args.phase_timeout,
@@ -381,30 +347,45 @@ def _open_all(chan, data: bytes) -> list:
     return out
 
 
+def wire_vectors_selftest() -> None:
+    try:
+        link_v3.vectors_selftest(COMPANION_SK, fake_companion.companion_pin(COMPANION_SK))
+    except link_v3.LinkSetupError as e:
+        raise PeerFailure(f"selftest — {e}") from None
+    except sc_mod.LinkViolation as e:
+        raise PeerFailure(f"selftest — the vector handshake was refused ({e})") from None
+
+
 def selftest() -> int:
     """Every `Link` code path the phases use, against AzOSRobotBrain's
     initiator side (the kernel's role), in memory. A broken import, a moved
     attribute or a framing change fails here instead of as a QEMU boot that
     reads like a kernel fault."""
-    fake_companion.selftest()
+    fake_companion.selftest_framing()
     where = os.path.realpath(os.path.dirname(os.path.abspath(sc_mod.__file__)))
     if where != COMPANION_DIR:
         raise PeerFailure(f"selftest — secure_channel imported from {where}, not {COMPANION_DIR}")
-    psk = os.urandom(sc_mod.KEY_BYTES)
-    kernel = SC(psk, is_initiator=True)
+    wire_vectors_selftest()
+    robot_sk = os.urandom(sc_mod.DH_LEN)
+    robot_pin = sc_mod.public_key(robot_sk)
+    companion_pin = sc_mod.public_key(COMPANION_SK)
+    kernel = IkChannel(robot_sk, companion_pin, is_initiator=True)
     wire = _Wire()
-    link = Link(wire, psk)
-    # The kernel speaks first: feed its pattern byte and frames to the peer.
-    first = kernel.start_handshake()
-    link.sc.begin(first[0])
-    reply = link.sc.handle_handshake(first[1:])
-    out = kernel.handle_handshake(reply)
-    while out is not None:
-        reply = link.sc.handle_handshake(out)
-        if reply is None:
-            break
-        out = kernel.handle_handshake(reply)
+    link = Link(wire, COMPANION_SK, robot_pin)
+    # The kernel speaks first: its frame carries no pattern byte.
+    reply = link.sc.handle_handshake(kernel.start_handshake())
+    assert kernel.handle_handshake(reply) is None
     assert link.sc.is_established and kernel.is_established
+    assert link.sc.remote_static == robot_pin
+    # A robot that is not the pinned one is refused before any reply.
+    stranger = IkChannel(os.urandom(sc_mod.DH_LEN), companion_pin, is_initiator=True)
+    other = Link(wire, COMPANION_SK, robot_pin)
+    try:
+        other.sc.handle_handshake(stranger.start_handshake())
+        raise PeerFailure("selftest — a robot with another static key was accepted")
+    except sc_mod.LinkViolation:
+        pass
+    assert not other.sc.is_established
     assert link.sc.session_id == kernel.session_id and len(link.sc.session_id) == 16
 
     def kernel_sends(ptype: int, payload: bytes, rekey: bool = False) -> bytes:
@@ -449,7 +430,7 @@ def main() -> int:
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=9000,
                     help="0: any free port; the bound one is printed on the 'listening on' line")
-    ap.add_argument("--image", help="disk image the kernel boots; LINK.KEY is read from it")
+    ap.add_argument("--image", help="disk image the kernel boots; ROBOT.PIN is read from it")
     ap.add_argument("--wait", type=float, default=180.0,
                     help="seconds to wait for the kernel's first connection")
     ap.add_argument("--gap", type=float, default=0.25, help="seconds between drive frames")
@@ -460,12 +441,16 @@ def main() -> int:
     ap.add_argument("--reconnect-wait", type=float, default=60.0,
                     help="seconds to wait for the kernel to dial again after the close")
     ap.add_argument("--noise-sk", default="",
-                    help="hex of the companion's static private key, for a kernel whose signed "
-                         "topology pins its public half ([peer.companion] noise_pk, Noise_IK); "
-                         "empty: Noise_XX")
+                    help="hex of the companion's static private key, whose public half the kernel's "
+                         "signed topology pins ([peer.companion] noise_pk); empty: the gate fixture key")
+    ap.add_argument("--print-pin", action="store_true",
+                    help="print the public half of the companion's static key (what the topology pins) and exit")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
     try:
+        if args.print_pin:
+            print(fake_companion.companion_pin(bytes.fromhex(args.noise_sk) if args.noise_sk else COMPANION_SK).hex())
+            return 0
         if args.selftest:
             return selftest()
         if not args.image:

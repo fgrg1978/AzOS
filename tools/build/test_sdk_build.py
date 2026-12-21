@@ -78,6 +78,14 @@ def main():
         quarantine = int(value(base["riscv64"], "USER_ALLOC_QUARANTINE_KB"))
         knob = expand(tmp, "riscv64", "knob.config", [f"CONFIG_USER_ALLOC_QUARANTINE_KB={quarantine + 64}"])
         check(sdk_cargo.sdk_key("riscv64", knob, 4096) != keys["riscv64"], "an allocator knob std is built with changes the key")
+        strict = expand(tmp, "riscv64", "strict.config", ["CONFIG_ENTROPY_UNSEEDED_FAIL_CLOSED=y"])
+        permissive = expand(tmp, "riscv64", "permissive.config", ["CONFIG_ENTROPY_UNSEEDED_FAIL_CLOSED=n"])
+        check("AZOS_ENTROPY_UNSEEDED_FAIL_CLOSED=1" in sdk_cargo.sdk_env(strict)
+              and "AZOS_ENTROPY_UNSEEDED_FAIL_CLOSED=0" in sdk_cargo.sdk_env(permissive)
+              and sdk_cargo.sdk_key("riscv64", strict, 4096) != sdk_cargo.sdk_key("riscv64", permissive, 4096),
+              "the HashMap fail-closed policy reaches std and changes the SDK key")
+        check(any(line.startswith("AZOS_ENTROPY_UNSEEDED_WAIT_MS=") for line in sdk_cargo.sdk_env(strict)),
+              "the HashMap entropy wait deadline reaches std")
         level = expand(tmp, "riscv64", "level.config", ["CONFIG_LOG_LEVEL_WARN=y"])
         check(value(level, "LOG_LEVEL_WARN") == "y" and sdk_cargo.sdk_key("riscv64", level, 4096) == keys["riscv64"],
               "the kernel log level leaves the key alone")

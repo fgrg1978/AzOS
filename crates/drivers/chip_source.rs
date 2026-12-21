@@ -1,18 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// The chip-logic crates' source fingerprint (DRVPLACE "same
-// source"), shared by their build scripts with `include!`. A chip crate
-// (crates/drivers/ina219, crates/drivers/buzzer) is written once and hosted
-// twice: in ring 3 and in the kernel. Its build script hashes its own `src/`
-// and generates `SOURCE_MARKER`, the bytes `AZOS-CHIP-SRC <name> <hex>`;
-// each host prints them at start, which keeps them in the binary, and
-// tools/lint/chip_source_check.py requires every host binary to carry the marker
-// of the source in the tree. A host that stops linking the crate (a copy of
-// the logic, a fork of it) carries no marker, or a stale one, and fails.
-//
-// FNV-1a, 64 bit, over every regular file under `src/` in byte order of the
-// path relative to `src/` (`/`-separated): the path, a 0 byte, the contents,
-// a 0 byte. tools/lint/chip_source_check.py computes the same value.
+// Fingerprint of a chip crate's `src/`, `include!`d by its build script.
+// FNV-1a 64-bit over each regular file, path order relative to `src/`
+// (`/`-separated): path, 0, contents, 0. `tools/lint/chip_source_check.py`
+// requires every host binary to carry `AZOS-CHIP-SRC <name> <hex>` for this tree.
 
 fn chip_source_fingerprint(name: &str) {
     use std::path::{Path, PathBuf};

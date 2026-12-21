@@ -3,7 +3,7 @@
 //! Hash and signature are stand-ins. The rows check which bytes `verify` hashes, which fields it hands the signature check, and the order it asks.
 //! Canaries, each turning the named rows red and no others: epoch floor `<=` instead of `<` (`an_epoch_at_the_floor_is_admitted`); dropping the build-id compare (`a_blob_built_for_another_kernel_is_refused`, `the_checks_run_in_the_documented_order`); `place` ignoring fill (`bodies_are_laid_out_aligned_in_the_pool`, `the_pool_only_grows`, `a_patch_that_does_not_fit_is_refused_and_one_that_just_fits_is_not`); `relocate` using the first body for every function (`relocation_of_the_second_function_uses_its_own_address`); `x86_steps` writing the head byte first (`the_int3_sequence_never_shows_a_torn_instruction`); `x86_bp_sequence` putting back only the first byte of `old` (`a_refused_head_write_puts_all_five_old_bytes_back`).
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host suite checks the patch format without applying kernel patches")]
 #[path = "../../../../crates/core/mm/src/livepatch_fmt.rs"]
 mod fmt;
 
@@ -793,7 +793,7 @@ fn the_limits_and_the_header_sizes_are_the_documented_ones() {
     assert_eq!((FUNC_LEN, RELOC_LEN), (24, 16));
     assert!(MAX_FUNCS >= 1);
     assert_eq!(Claim::EMPTY.state, SLOT_FREE);
-    // The RAM of the patch table, as config/subsys/Kconfig.topology says it: 8 B per
+    // The RAM of the patch table, as crates/core/topology/Kconfig.topology says it: 8 B per
     // function, 8 B per patch.
     assert_eq!(core::mem::size_of::<Claim>(), 8 + 8 * MAX_FUNCS);
 }

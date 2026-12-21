@@ -1,41 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The low-battery degrade rows and the level the charge selects. Pure: the
-//! rows are the signed topology's `[degrade.NAME]` rows, read back from the
-//! kernel (`POLICY_STATE_BATTERY_ROW_BASE`), and the host suite
-//! (`tests/host/power-tests`) drives [`select`] with scripted charges.
-//!
-//! A row is entered at or below its `battery_pct` and left above its
-//! `clear_pct` (the hysteresis the topology declares, so a charge that
-//! jitters on a threshold does not toggle the level). What a level asks of the
-//! machine is `policy::degrade`; what the kernel allows of it is the kernel's.
+//! The signed topology supplies the thresholds. A row is entered at or below `battery_pct` and dropped above `clear_pct`.
+//! The gap between them keeps the level from flapping when charge jitters on one edge.
 
 use azos_power::*;
 
 use super::battery::{Estimator, Sample};
 
-/// Most rows a topology declares.
 pub const MAX_ROWS: usize = POLICY_DEGRADE_ROWS_MAX;
 
-/// One `[degrade.NAME]` row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Row {
-    /// The level the row enters (1 cautious, 2 slow, 3 contained).
+    /// Level this row enters: 1 cautious, 2 slow, 3 contained.
     pub level: u8,
-    /// Entered at or below this charge, percent.
+    /// Charge, in percent, at or below which the row is entered.
     pub battery_pct: u8,
-    /// Left above this charge, percent.
+    /// Charge, in percent, above which the row is left.
     pub clear_pct: u8,
 }
 
 impl Row {
-    /// Unpack the kernel's state word.
     pub const fn of(w: u64) -> Row {
         Row { level: w as u8, battery_pct: (w >> 8) as u8, clear_pct: (w >> 16) as u8 }
     }
 }
 
-/// The topology's rows, in file order.
+/// Topology rows, kept in file order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rows {
     rows: [Row; MAX_ROWS],
@@ -43,10 +33,10 @@ pub struct Rows {
 }
 
 impl Rows {
-    /// No rows: the machine declares no battery, and nothing degrades.
+    /// Empty. The machine declared no battery, so nothing degrades.
     pub const NONE: Rows = Rows { rows: [Row { level: 0, battery_pct: 0, clear_pct: 0 }; MAX_ROWS], n: 0 };
 
-    /// A set of rows (at most [`MAX_ROWS`]; the rest are dropped).
+    /// Keep at most [`MAX_ROWS`] rows. Anything past that is dropped.
     pub fn new(rows: &[Row]) -> Rows {
         let mut r = Rows::NONE;
         for (slot, row) in r.rows.iter_mut().zip(rows) {
@@ -56,12 +46,11 @@ impl Rows {
         r
     }
 
-    /// The rows.
     pub fn rows(&self) -> &[Row] {
         &self.rows[..self.n]
     }
 
-    /// The rows the kernel holds. `None` when a read failed.
+    /// Rows the kernel is holding. `None` when a read fails.
     pub fn load<P: PowerPolicy + ?Sized>(p: &P) -> Option<Rows> {
         let head = p.state(POLICY_STATE_BATTERY as u32);
         if head == WORD_ERR {
@@ -79,9 +68,8 @@ impl Rows {
     }
 }
 
-/// The kernel's battery reserve, percent (`ENERGY_BATTERY_RESERVE_PCT`):
-/// the charge at and below which it holds the clocks at their lowest legal
-/// OPP, whatever this server asks. `None` when the read failed.
+/// Kernel reserve, percent (`ENERGY_BATTERY_RESERVE_PCT`). `None` when the read fails.
+/// At or below this, clocks stay on the lowest legal OPP.
 pub fn reserve_pct<P: PowerPolicy + ?Sized>(p: &P) -> Option<u8> {
     match p.state(POLICY_STATE_BATTERY as u32) {
         WORD_ERR => None,
@@ -89,10 +77,8 @@ pub fn reserve_pct<P: PowerPolicy + ?Sized>(p: &P) -> Option<u8> {
     }
 }
 
-/// The level to hold at charge `soc_pct` when `current` is held now: the most
-/// restrictive row that is entered (the charge is at or below its threshold)
-/// or still held (it is not above its `clear_pct` and the level it enters is
-/// not past the current one). 0 when no row applies.
+/// Strictest row that is entered or still held. 0 when none applies.
+/// A held row lasts only while charge is at or below `clear_pct`, and its level stays within `current`.
 pub fn select(rows: &Rows, soc_pct: u8, current: u8) -> u8 {
     rows.rows()
         .iter()
@@ -105,21 +91,16 @@ pub fn select(rows: &Rows, soc_pct: u8, current: u8) -> u8 {
         .unwrap_or(0)
 }
 
-/// What one look at the battery came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Watch {
-    /// The level to hold from now on.
     pub level: u8,
-    /// The charge estimated, percent; `None` when there was no sample.
+    /// Estimated charge, percent. `None` when this pass had no sample.
     pub soc: Option<u8>,
-    /// The kernel's answer to the report; `None` when nothing was reported.
+    /// What the kernel said about the report. `None` when nothing was sent.
     pub verdict: Option<Verdict>,
 }
 
-/// One look at the battery: a sample (or none) becomes a charge, the rows
-/// choose the level for it, and both go to the kernel. The level to hold is
-/// the new one, or `level` again when there is nothing to look at (no rows,
-/// no sample) or the kernel did not take the report.
+/// `level` stays put when there are no rows, no sample, or the kernel rejects the report.
 pub fn watch<P: PowerPolicy + ?Sized>(
     p: &mut P,
     rows: &Rows,

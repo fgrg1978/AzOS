@@ -2,12 +2,16 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use super::*;
 
-/// No `USER` bit is never ours. `page_decref` refuses a page another task still holds.
+/// No `USER` bit is never ours, nor a frame no free takes (device, reserved, pinned). `page_decref` refuses a page another task still holds.
 fn user_leaf_is_task_owned(l0: u64, tramp_phys: usize) -> bool {
     if !ARCH.pte_perms(l0).user { return false; }
     let phys = ARCH.pte_phys(l0);
     if tramp_phys != 0 && phys == tramp_phys { return false; }
-    crate::cow::page_decref(phys)
+    frame_is_task_owned(phys)
+}
+
+fn frame_is_task_owned(phys: usize) -> bool {
+    (cfg!(feature = "teardown-owns-any-canary") || pmm::is_freeable(phys)) && crate::cow::page_decref(phys)
 }
 
 /// `page_decref` runs once inside the ownership check. A second call would drop a shared COW page.
@@ -22,7 +26,7 @@ pub fn unmap_user_and_free(pt_phys: usize, vaddr: usize) -> bool {
             // Shoot down before the free: another hart must not read a frame already reissued.
             user_shootdown(pt_phys, vaddr & !(PAGE_SIZE - 1), PAGE_SIZE);
             if owned != 0 {
-                let _ = pmm::free_page(PhysAddr::new(owned));
+                pmm::free_page(PhysAddr::new(owned));
                 return true;
             }
             false
@@ -105,12 +109,12 @@ fn unmap_user_range(pt_phys: usize, start: usize, end: usize, free: bool) -> u32
             }
         }
         for &f in &frames[..n] {
-            let _ = pmm::free_page(PhysAddr::new(f));
+            pmm::free_page(PhysAddr::new(f));
             freed = freed.saturating_add(1);
         }
     }
     if let Some(p) = gather {
-        let _ = pmm::free_page(p);
+        pmm::free_page(p);
     }
     freed
 }
@@ -118,7 +122,7 @@ fn unmap_user_range(pt_phys: usize, start: usize, end: usize, free: bool) -> u32
 /// After the caller's shootdown of that root.
 pub(crate) fn release_pruned_tables(root: usize, tables: &[usize]) {
     for &t in tables {
-        let _ = pmm::free_page(PhysAddr::new(t));
+        pmm::free_page(PhysAddr::new(t));
         let _ = table_charge(root, TableCharge::Return);
     }
 }
@@ -533,12 +537,12 @@ pub fn destroy_user_pagetable(pt_phys: usize) -> usize {
                     };
                     if !ARCH.pte_is_valid(l0) || !ARCH.pte_is_leaf(l0, 0) { continue; }
                     if user_leaf_is_task_owned(l0, tramp_phys) {
-                        let _ = pmm::free_page(PhysAddr::new(ARCH.pte_phys(l0)));
+                        pmm::free_page(PhysAddr::new(ARCH.pte_phys(l0)));
                     }
                 }
-                let _ = pmm::free_page(PhysAddr::new(u_l0));
+                pmm::free_page(PhysAddr::new(u_l0));
             }
-            let _ = pmm::free_page(PhysAddr::new(u_l1));
+            pmm::free_page(PhysAddr::new(u_l1));
         }
 
         Ok(())
@@ -546,7 +550,7 @@ pub fn destroy_user_pagetable(pt_phys: usize) -> usize {
     free_user_upper_tables(pt_phys, kpt);
 
     meta_remove(pt_phys);
-    let _ = pmm::free_page(PhysAddr::new(pt_phys));
+    pmm::free_page(PhysAddr::new(pt_phys));
     0
 }
 
@@ -780,7 +784,7 @@ pub(crate) fn promote_finish(pt_phys: usize, block_va: usize, old_l0: usize, flu
             user_shootdown(pt_phys, 0, azos_arch_api::TLB_ALL);
         }
     }
-    let _ = pmm::free_page(PhysAddr::new(old_l0));
+    pmm::free_page(PhysAddr::new(old_l0));
     let _ = table_charge(pt_phys, TableCharge::Return);
 }
 
@@ -805,7 +809,7 @@ pub(crate) fn split_user_mega(pt_phys: usize, vaddr: usize) -> bool {
     }
     let block = vaddr & !(MEGA_SIZE - 1);
     let Some(flushed) = l1_replace(pt_phys, block, slot, w, ARCH.pte_make_table(l0)) else {
-        let _ = pmm::free_page(PhysAddr::new(l0));
+        pmm::free_page(PhysAddr::new(l0));
         if charged {
             let _ = table_charge(pt_phys, TableCharge::Return);
         }
@@ -863,8 +867,8 @@ fn free_mega_frames(base: usize) -> u32 {
     let mut n = 0u32;
     for i in 0..entries_per_table() {
         let pa = base + i * PAGE_SIZE;
-        if crate::cow::page_decref(pa) {
-            let _ = pmm::free_page(PhysAddr::new(pa));
+        if frame_is_task_owned(pa) {
+            pmm::free_page(PhysAddr::new(pa));
             n += 1;
         }
     }

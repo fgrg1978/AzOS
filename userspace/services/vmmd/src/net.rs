@@ -1,22 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The virtio-net backend (device id 1): a guest's NIC is one end of a
-//! [`Link`], a virtual interface whose other end the host side owns.
-//!
-//! Frames cross as whole Ethernet frames, no offloads: the device offers
-//! `MAC` and `STATUS` besides `VERSION_1`, so every buffer starts with the
-//! 12-byte header (`virtio_net_hdr` with `num_buffers`) the modern interface
-//! uses and the guest sends and receives plain frames.
-//!
-//! The guest is untrusted, so what it sends is bounded before the link sees
-//! it: a frame larger than [`FRAME_MAX`] is dropped, and so is one whose
-//! source address is not the MAC the guest was given (a guest does not speak
-//! for another station), each counted. What the link then does with a frame is
-//! under the authority of whoever holds its other end.
-//!
-//! Receive has no peek on the link, so one frame waits in the device until the
-//! guest offers a buffer; a link that outpaces the guest sees its own queue
-//! fill, not vmmd's.
+//! virtio-net (device id 1): one end of a [`Link`]. No offloads; every buffer starts with the 12-byte header.
+//! Frames over [`FRAME_MAX`], or with a source other than the guest's MAC, are dropped. No peek, so one received frame waits until the guest offers a buffer.
 
 use crate::guest::GuestMem;
 use crate::mmio::{Device, MAX_QUEUES};
@@ -35,7 +20,6 @@ pub trait Link {
     fn recv(&mut self, buf: &mut [u8]) -> Option<usize>;
 }
 
-/// The device.
 pub struct Net<L: Link> {
     pub link: L,
     pub mac: [u8; 6],

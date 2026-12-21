@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Each lane is timed twice, before the image lock and after the last lock. The path is the same, so the difference is what the monitor puts on it. A hosted image locks nothing, so the pair is the control.
-//! A lane that does not apply prints no number. Line shape: `[HYP] cost: <lane>: <ops> ops, <before> ticks before, <after> ticks after`.
+//! A lane that does not apply prints no number. Line shape: `[HYP] cost: <lane>: <ops> ops, <before> ticks before, <after> ticks after`, plus `, <n> entries` in a split image: the monitor entries the `after` run caused.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -37,22 +37,26 @@ fn mode() -> &'static str {
     hvc_op().0
 }
 
-fn timed(mut op: impl FnMut()) -> u64 {
+type Measurement = (u64, Served);
+
+fn timed(count_entries: bool, mut op: impl FnMut()) -> Measurement {
     for _ in 0..WARMUP {
         op();
     }
-    let t0 = azos_time::now();
-    for _ in 0..OPS {
-        op();
-    }
-    azos_time::now() - t0
+    served(count_entries, || {
+        let t0 = azos_time::now();
+        for _ in 0..OPS {
+            op();
+        }
+        azos_time::now() - t0
+    })
 }
 
 /// `locked`: the pool is the monitor's.
-fn lane(i: usize, locked: bool) -> Option<u64> {
+fn lane(i: usize, locked: bool) -> Option<Measurement> {
     match i {
-        0 => hvc_op().1.map(timed),
-        1 => Some(timed(|| {
+        0 => hvc_op().1.map(|op| timed(locked, op)),
+        1 => Some(timed(locked, || {
             core::hint::black_box(azos_arch::firmware::features(azos_arch::firmware::PSCI_VERSION));
         })),
         2 => {
@@ -60,9 +64,12 @@ fn lane(i: usize, locked: bool) -> Option<u64> {
             let va = azos_mm::kstack::first_guard() & !(azos_arch::PAGE_SIZE - 1);
             let pa = azos_mm::addr::virt_to_phys(core::ptr::addr_of!(SCRATCH) as usize);
             let mut failed = false;
-            let ticks = timed(|| {
-                failed |= azos_mm::vmm::map(kpt, va, pa, azos_arch_api::PagePerms::KERNEL_RW).is_err();
-                azos_mm::vmm::unmap_kernel(kpt, va);
+            let ticks = timed(locked, || {
+                failed |= azos_arch::ext::boot_checks::temporary_mapping(
+                    azos_mm::vmm::map(kpt, va, pa, azos_arch_api::PagePerms::KERNEL_RW),
+                    || (),
+                    || azos_mm::vmm::unmap_kernel(kpt, va),
+                ).is_err();
             });
             (!failed).then_some(ticks)
         }
@@ -72,8 +79,7 @@ fn lane(i: usize, locked: bool) -> Option<u64> {
                 return None;
             }
             let prev = azos_ipc::trace::set_mask(azos_trace::mask());
-            let ticks = timed(|| { azos_ipc::trace::set_mask(azos_trace::mask() ^ 1); });
-            // An odd number of flips ran: put the mask back.
+            let ticks = timed(locked, || { azos_ipc::trace::set_mask(azos_trace::mask() ^ 1); });
             azos_ipc::trace::set_mask(prev);
             Some(ticks)
         }
@@ -81,7 +87,7 @@ fn lane(i: usize, locked: bool) -> Option<u64> {
 }
 
 /// Through the monitor once the pool is its. A plain store before that.
-fn pt_set_lane(locked: bool) -> Option<u64> {
+fn pt_set_lane(locked: bool) -> Option<Measurement> {
     use azos_arch::mmu::pte_fmt::{AF, PXN, UXN};
     let root = azos_mm::vmm::kernel_pagetable();
     let slot_at = |i: usize| azos_mm::addr::phys_to_virt(root + i * 8) as *mut u64;
@@ -90,7 +96,7 @@ fn pt_set_lane(locked: bool) -> Option<u64> {
     // A 1 GiB block of memory the kernel does not use, valid and inner-shareable, never executable.
     let word = 1u64 << 32 | 1 | AF | 0b11 << 8 | 1 << 2 | PXN | UXN;
     let failed = core::cell::Cell::new(false);
-    let ticks = timed(|| {
+    let ticks = timed(locked, || {
         #[cfg(feature = "hyp-monitor")]
         if locked {
             let entry = root + free * 8;
@@ -106,37 +112,89 @@ fn pt_set_lane(locked: bool) -> Option<u64> {
     });
     // A walk may have cached the block while it was valid; the slot is free again.
     azos_arch::sysregs::tlbi_vmalle1is();
-    let _ = locked;
     (!failed.get()).then_some(ticks)
 }
 
 /// Writes of this PE's `TTBR0_EL1` with the value it holds, each with a local TLB flush.
-fn ttbr0_ticks() -> u64 {
+fn ttbr0_ticks(locked: bool) -> Measurement {
     let root = azos_arch::sysregs::read_ttbr0_el1() as usize;
-    timed(|| azos_arch::sysregs::install_ttbr0_flush_local(root))
+    timed(locked, || azos_arch::sysregs::install_ttbr0_flush_local(root))
 }
 
 pub(crate) fn before_lock() {
     for i in 0..LANES {
-        if let Some(t) = lane(i, false) {
+        if let Some((t, _)) = lane(i, false) {
             BEFORE[i].store(t, Ordering::Relaxed);
         }
     }
-    TTBR0_BEFORE.store(ttbr0_ticks(), Ordering::Relaxed);
+    TTBR0_BEFORE.store(ttbr0_ticks(false).0, Ordering::Relaxed);
+}
+
+/// Monitor entries a measured `after` lane caused, printed only for a split image. `Unavailable`: the monitor keeps no count, and the line says so for the judge to fail on.
+enum Served {
+    Hosted,
+    Count(u64),
+    Unavailable,
+}
+
+impl core::fmt::Display for Served {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Served::Hosted => Ok(()),
+            Served::Count(n) => write!(f, ", {} entries", n),
+            Served::Unavailable => write!(f, ", entries unavailable"),
+        }
+    }
+}
+
+fn entries_now() -> Option<u64> {
+    #[cfg(feature = "hyp-monitor")]
+    return super::hyp_monitor::entries();
+    #[cfg(not(feature = "hyp-monitor"))]
+    None
+}
+
+/// `run`'s monitor entries, counted outside its timed closure; the closing probe's own entry is not the lane's.
+fn served<T>(split: bool, run: impl FnOnce() -> T) -> (T, Served) {
+    let first = split.then(entries_now);
+    let out = run();
+    let entries = match first {
+        None => Served::Hosted,
+        Some(first) => match (first, entries_now()) {
+            (Some(f), Some(l)) => l.checked_sub(f).and_then(|n| n.checked_sub(1))
+                .map_or(Served::Unavailable, Served::Count),
+            _ => Served::Unavailable,
+        },
+    };
+    (out, entries)
+}
+
+fn ttbr0_after_lock(split: bool) {
+    let (after, entries) = ttbr0_ticks(split);
+    kprintln!("[HYP] cost: ttbr0-write: {} ops, {} ticks before, {} ticks after{}", OPS, TTBR0_BEFORE.load(Ordering::Relaxed), after, entries);
+}
+
+#[cfg(feature = "hyp-pin-off-canary")]
+pub(super) fn ttbr0_canary() {
+    kprintln!("[HYP] cost: mode split");
+    kprintln!("[HYP] cost: timebase {} Hz", azos_time::freq());
+    ttbr0_after_lock(true);
+    kprintln!("[HYP] cost: done");
 }
 
 pub(crate) fn after_lock() {
     let mode = mode();
+    let split = mode == "split";
     kprintln!("[HYP] cost: mode {}", mode);
     kprintln!("[HYP] cost: timebase {} Hz", azos_time::freq());
     for i in 0..LANES {
         let before = BEFORE[i].load(Ordering::Relaxed);
-        match (before != u64::MAX).then(|| lane(i, mode == "split")).flatten() {
-            Some(after) => kprintln!("[HYP] cost: {}: {} ops, {} ticks before, {} ticks after", NAMES[i], OPS, before, after),
+        match (before != u64::MAX).then(|| lane(i, split)).flatten() {
+            Some((after, entries)) => kprintln!("[HYP] cost: {}: {} ops, {} ticks before, {} ticks after{}", NAMES[i], OPS, before, after, entries),
             None => kprintln!("[HYP] cost: {}: no number", NAMES[i]),
         }
     }
-    kprintln!("[HYP] cost: ttbr0-write: {} ops, {} ticks before, {} ticks after", OPS, TTBR0_BEFORE.load(Ordering::Relaxed), ttbr0_ticks());
+    ttbr0_after_lock(split);
     kprintln!("[HYP] cost: done");
 }
 

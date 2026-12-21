@@ -14,7 +14,7 @@ pub struct Journal {
 const BLANK: ProvenanceRecord = ProvenanceRecord { version: 0, ..ProvenanceRecord::new(0, 0, 0, [0; 3]) };
 
 impl Journal {
-    /// Create an empty journal: all zeros, so a `static` one costs no image bytes.
+    /// All zeros, so a `static` journal adds no bytes to the image.
     pub const fn new() -> Journal {
         Journal {
             recs: [BLANK; JOURNAL_CAP],
@@ -22,7 +22,7 @@ impl Journal {
         }
     }
 
-    /// Records appended since the start (not the ones still held).
+    /// Records appended since startup, including ones the ring has overwritten.
     pub fn total(&self) -> u64 {
         self.total
     }
@@ -38,9 +38,10 @@ impl Journal {
         self.total += 1;
     }
 
-    /// A warrant or re-minted object: `handle` derived from `parent` for the session with `peer`.
-    /// `subject` is the local caller's badge (import) or the session (export). `n` is `[iface, op, expiry ns]` (0 = none).
-    #[allow(clippy::too_many_arguments)]
+    /// A warrant or a re-minted object. `handle` was derived from `parent` for the session with `peer`.
+    /// `subject` is the caller's badge on import, or the session on export.
+    /// `n` is `[iface, op, expiry ns]`. 0 means none.
+    #[expect(clippy::too_many_arguments, reason = "The derivation record carries both handles and the peer session metadata")]
     pub fn derive(&mut self, now: u64, peer: NodeId, session: u32, seq: u64, subject: u32, handle: u32, parent: u32, n: [u64; 3]) {
         let mut r = ProvenanceRecord::new(Rule::CapDerive as u8, Verdict::Admit as u8, subject, n);
         r.seq = seq;
@@ -59,7 +60,7 @@ impl Journal {
         self.push(r);
     }
 
-    /// Record a confirmed remote revocation; `notice` identifies it on both nodes.
+    /// A remote revocation both sides have confirmed. `notice` is the id they share.
     pub fn remote_revoke(&mut self, now: u64, peer: NodeId, session: u32, notice: u64, n: [u64; 3]) {
         let mut r = ProvenanceRecord::new(Rule::RemoteRevoke as u8, Verdict::Admit as u8, peer, n);
         r.seq = notice;

@@ -301,6 +301,22 @@ fn munmap_end_ceiling_is_inclusive() {
     );
 }
 
+/// The end rounds up from `addr + len`, not from `len`: 0x200 bytes across a page boundary unmap both pages.
+/// Canary: `end = start + round_up(len)` keeps the second page.
+#[test]
+fn munmap_frees_every_straddled_page() {
+    let _g = serial();
+    let pt = fresh_user_pt();
+    let base = 0x0100_0000;
+    for i in 0..3 {
+        azos_mm::vmm::map(pt, base + i * PAGE_SIZE, a_page(), PagePerms::USER_RW).unwrap();
+    }
+    assert_eq!(sys_munmap((base + PAGE_SIZE - 0x100) as u64, 0x200), 0);
+    assert_eq!(azos_mm::vmm::translate_user(pt, base, false), None, "the first page");
+    assert_eq!(azos_mm::vmm::translate_user(pt, base + PAGE_SIZE, false), None, "the page the range ends in");
+    assert!(azos_mm::vmm::translate_user(pt, base + 2 * PAGE_SIZE, false).is_some(), "the page past the range");
+}
+
 /// Dropping `e <= USER_VA_TOP` zeroes the PTE at `USER_VA_TOP`, a table the kernel shares.
 #[test]
 fn munmap_refuses_a_range_whose_end_crosses_the_ceiling() {
@@ -802,6 +818,37 @@ fn a_root_still_live_on_a_hart_is_refused_whole() {
     );
 }
 
+/// Canary `teardown-owns-any-canary`: the teardown offers the reserved and the device frame to pmm.
+#[test]
+fn teardown_skips_unowned_frames() {
+    use azos_mm::addr::PhysAddr;
+    use azos_mm::frame::{F_CACHED, F_FREE, F_RESERVED};
+    use azos_mm::pmm;
+    let _g = serial();
+    let pt = fresh_user_pt();
+    let rw = PagePerms { accessed: true, dirty: true, ..PagePerms::USER_RW };
+    let reserved = pmm::first_free_run(PAGE_SIZE).expect("arena exhausted");
+    pmm::reserve_range(reserved, PAGE_SIZE);
+    assert_eq!(pmm::frame_state(reserved), Some(F_RESERVED));
+    assert_eq!(pmm::frame_state(UART), None, "the device page must lie outside the managed range");
+    let control = a_page();
+    azos_mm::vmm::map(pt, 0x2_0000, reserved, rw).unwrap();
+    azos_mm::vmm::map_phys(pt, 0x2_1000, UART, 1, true, azos_arch_api::MemType::Device).unwrap();
+    azos_mm::vmm::map(pt, 0x2_2000, control, rw).unwrap();
+    let bad = pmm::bad_frees();
+
+    assert_eq!(azos_mm::vmm::destroy_user_pagetable(pt), 0);
+    assert_eq!(pmm::bad_frees(), bad, "the teardown offered pmm a frame no free takes");
+    assert_eq!(pmm::frame_state(reserved), Some(F_RESERVED), "the reserved frame left its reservation");
+    assert!(
+        pmm::frame_state(control).is_some_and(|f| f & (F_FREE | F_CACHED) != 0),
+        "the task's own page was not freed: {:?}", pmm::frame_state(control),
+    );
+    pmm::release_reserved(PhysAddr::new(reserved), 1);
+    assert_eq!(pmm::bad_frees(), bad);
+    assert_eq!(pmm::frame_state(reserved), Some(F_FREE));
+}
+
 /// `translate` reports None both before and after, which is why removing the `unmap` gate fired no canary.
 #[test]
 fn munmap_cannot_write_over_an_empty_slot_of_a_shared_kernel_table() {
@@ -873,7 +920,7 @@ fn locked_region(bytes: usize) -> usize {
 fn release_locked_region(pa: usize, bytes: usize) {
     for off in (0..bytes).step_by(PAGE_SIZE) {
         assert!(azos_mm::pmm::set_frame_modifier(pa + off, azos_mm::frame::F_PINNED, false));
-        let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(pa + off));
+        azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(pa + off));
     }
 }
 
@@ -1015,7 +1062,7 @@ fn leaf_word(pt: usize, va: usize) -> Option<u64> {
 
 /// Svpbmt on, the leaf carries PBMT `IO`. It was `KERNEL_RW`, write-back. `PagePerms::MMIO` is aarch64 Device-nGnRE and x86 PAT UC.
 #[test]
-fn device_windows_are_mapped_as_device_memory_and_replayed_so() {
+fn device_windows_replay_device_mapping() {
     use azos_arch_api::{MemType, Mmu};
     let _g = serial();
     azos_arch::mmu::svpbmt_select(true, true);

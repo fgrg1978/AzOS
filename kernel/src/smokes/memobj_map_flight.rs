@@ -1,22 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Clones on one hart against write maps on another, through the object table's
-//! real operations with a real table lock: a snapshot never changes while the
-//! other hart writes. The writer stores through the frame for as long as its map
-//! is in flight (`memobj_map_begin_ref` to `memobj_unmap_end_ref`), as a process
-//! does through its leaves. Each clone's byte is watched across two of the
-//! writer's stores, so the check holds whatever the two harts' relative speed.
-//!
-//! **Canary** `memobj-map-unrecorded-canary`: a clone does not see the map in
-//! flight, shares the frame and the byte moves: `not ok`.
-//!
-//! A fork child's inherited mapping, on real page tables: its leaves are copied
-//! from the parent's before its booking, the parent's mapping turns read-only in
-//! between and a clone is taken. The clone copies, and the child's record and
-//! leaves agree with the parent's access at the booking.
-//!
-//! **Canary** `memobj-inherit-unmarked-canary`: the clone shares the frame
-//! under the child's writable leaf: `not ok`.
+//! Each clone's byte is watched across two stores, so the check holds at any relative hart speed.
+//! **Canary** `memobj-map-unrecorded-canary`: a clone does not see the map in flight, shares the frame and the byte moves: `not ok`; so does `memobj_fork_inherit_books_the_parents_access_and_a_clone_copies`, whose child is booked as building.
+//! **Canary** `memobj-inherit-unmarked-canary`: the clone shares the frame under the child's writable leaf: `not ok`.
 
 use azos_ipc::memobj::{
     memobj_acquire_ref, memobj_clone, memobj_cow_break_all, memobj_create_ref, memobj_describe_ref, memobj_inherit_ref,
@@ -29,10 +15,7 @@ use azos_mm::vmm;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 const CLONES: u32 = 300;
-/// A user address the records name and the fork test maps, far from every
-/// kernel mapping (the `tlb_probe` choice): on aarch64 QEMU virt 0x4000_0000
-/// is in the slot of the kernel's map of RAM, and on x86_64 PML4 slot 0 is
-/// the kernel's.
+/// Far from kernel mappings (the `tlb_probe` choice): aarch64 QEMU virt 0x4000_0000 is in the kernel's RAM map, and x86_64 PML4 slot 0 is the kernel's.
 #[cfg(not(target_arch = "x86_64"))]
 const VA: usize = 0x20_0000_0000;
 #[cfg(target_arch = "x86_64")]
@@ -99,7 +82,7 @@ azos_ktest::ktest_late! {
     fn memobj_clone_stays_a_snapshot_against_maps_in_flight() {
         let cpus = azos_percpu::nr_cpu_ids();
         if cpus < 2 {
-            return Err("needs 2 CPUs (the cloner and the mapper)");
+            return azos_ktest::skip!("needs 2 CPUs (the cloner and the mapper)");
         }
         let me = azos_sched::current_task_tid();
         let Some(r) = memobj_create_ref(me, 1, MemPerms::ReadWrite) else {
@@ -146,8 +129,7 @@ azos_ktest::ktest_late! {
     }
 }
 
-/// The fork child's holder: a kernel task of a Domain of its own, which waits
-/// until the test is done (a holder is a live task's Domain).
+/// Holder of the fork child: a kernel task of its own Domain, alive until the test is done.
 static CHILD_TID: AtomicU32 = AtomicU32::new(0);
 static CHILD_GO: AtomicBool = AtomicBool::new(false);
 
@@ -158,8 +140,6 @@ fn child(_: usize) {
     }
 }
 
-/// The parent's space with the object's frame at `VA`, user read-write, and an
-/// empty child's space; `None` when either cannot be made.
 fn parent_and_child(frame: usize) -> Option<(SpaceRef, SpaceRef)> {
     if vmm::va_is_kernel_mapped(VA) {
         return None;
@@ -184,8 +164,7 @@ fn parent_and_child(frame: usize) -> Option<(SpaceRef, SpaceRef)> {
     }
 }
 
-/// The child's real leaves, and what another hart does while they are copied:
-/// the parent's access flips and a clone is taken.
+/// The child's leaves, and the race while they are copied: the parent's access flips and a clone is taken.
 struct RacedLeaves {
     leaves: azos_mm::cow::ForkLeaves,
     parent: u32,
@@ -271,8 +250,7 @@ fn fork_inherit(me: u32, kid: u32) -> Result<(), &'static str> {
     if memobj_note_mapping_ref(me, r, parent_space, VA, 1, MapAccess::RW) != Ok(true) || memobj_acquire_ref(kid, r).is_err() {
         result = Err("the parent's mapping was not booked");
     }
-    // Writable leaves copied and the parent read-only by the booking, then
-    // the reverse.
+    // Writable leaves copied and the parent read-only by the booking, then the reverse.
     for _ in 0..2 {
         if result.is_err() {
             break;

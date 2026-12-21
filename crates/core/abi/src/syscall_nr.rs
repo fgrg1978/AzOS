@@ -186,7 +186,7 @@
 //!     (`vdso_rdtime_native`) is the "native vs. must-trap" distinction of
 //!     RISC-V's `time` CSR alone.
 
-#![allow(missing_docs)]
+#![allow(missing_docs, reason = "the constants name registers; the module doc above explains them")]
 
 // ── Register convention constants (documentation aid, not wire format) ──
 //
@@ -271,12 +271,17 @@ pub const SYS_CAP_CLOSE: u64 = 2;
 pub const SYS_CAP_DERIVE: u64 = 3;
 
 /// `SYS_CAP_REVOKE` — `a0` a held handle: revoke every capability derived from
-/// it (here and in any task they were lent or moved to) and keep it. The
-/// handle changes: the call returns the replacement, and the old value is
-/// stale. A server uses it to withdraw what it lent.
+/// it (here and in any task they were lent or moved to) and keep it under a new
+/// handle, returned; the old value is stale. A server uses it to withdraw what it
+/// lent. It returns after the sweep ran every hook the revoke owes (shares and
+/// file mappings unmapped on every hart), or with [`CAP_REVOKE_PENDING`] set
+/// while another hart still owes unmaps: ask again before relying on them.
 ///
 /// Foundational case 1 (authority: withdraws what was lent).
 pub const SYS_CAP_REVOKE: u64 = 4;
+
+/// [`SYS_CAP_REVOKE`] answer bit: unmaps still owed; the handle is the low 32 bits.
+pub const CAP_REVOKE_PENDING: u64 = 1 << 32;
 
 /// [`SYS_CAP_INFO`] query: find a held capability by type and resource.
 pub const CAP_INFO_LOOKUP: u64 = 0;
@@ -500,19 +505,19 @@ pub const SYS_SLEEP_UNTIL: u64 = 12;
 /// with `Refused` for now; a task id is no handle), `a1` = class ([`SCHEDCTL_CLASS_FAIR`],
 /// [`SCHEDCTL_CLASS_RT`] or [`SCHEDCTL_CLASS_DL`], the `azos_sched::sc::Class`
 /// numbers), `a2` = base priority (fair: `RT_PRIORITY_THRESHOLD..IDLE`;
-/// RT and DL: a band level, `< RT_PRIORITY_THRESHOLD`), `a3` = DL runtime
-/// per period in µs, `a4` = DL period in µs (the relative deadline is the
-/// period), `a5` = a `time` endpoint capability (`endpoint = "time"`). RT and DL need
+/// RT and DL: a band level, `< RT_PRIORITY_THRESHOLD`), `a3` = the runtime
+/// per period in µs (RT: the budget the task declares; DL: the reservation),
+/// `a4` = the period in µs (the relative deadline is the period), `a5` = a `time` endpoint capability (`endpoint = "time"`). RT and DL need
 /// the warrant with `WRITE`, checked FIRST; a refusal is recorded
 /// (`SAFETY_CAP_DENIED_TYPED`), so a task cannot promote itself. Fair needs
 /// it only for a priority more favoured than the caller's base priority, and
 /// cannot leave the band or a reservation (`Busy`). Returns 0,
 /// `Invalid` (unknown class, a priority outside the class's range, zero
-/// or malformed DL times, a needed warrant word wider than 32 bits), `Refused`,
+/// or malformed RT or DL times, a needed warrant word wider than 32 bits), `Refused`,
 /// `CapKind` (a word that is no Thread or Domain handle), `Busy` (DL on a
 /// task that already holds a reservation, or fair from RT/DL), `Unsupported`
 /// (the class is compiled out), admission's refusal (`Refusal::errno`: `Busy`
-/// no room, `Denied` the Domain's `rt_time` envelope row holds it), the
+/// no room or the hart's response-time analysis fails, `Denied` the Domain's `rt_time` envelope row holds it), the
 /// capability's `CapStale` / `CapKind` / `CapPerms`, or `Again`
 /// (`E_CONTAINED`: containment holds the warrant's `WRITE`).
 ///
@@ -719,7 +724,8 @@ pub const SHM_MAP_PROT_WRITE: u64 = 1;
 /// `SYS_IPC_CALL` — `a0 = Cap<Endpoint>` (`WRITE`), `a1` = the form.
 ///
 /// **Register form** (`a1 == 0`): `a2..a5` = the four message words. Returns
-/// reply word 0 in `a0` (words 1..3 in `a1..a3`), or a negative code.
+/// reply word 0 in `a0` (words 1..3 in `a1..a3`), or a negative code;
+/// `MsgForm` when the capability is badged (only the descriptor form delivers a badge).
 ///
 /// **Descriptor form** (`a1 = *mut MsgDesc`): the call's words and capability
 /// entries, moved to the serving task all or nothing (`MSG_KEEP` keeps the

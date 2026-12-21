@@ -1,36 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The life of a guest's vCPUs, as the monitor drives it: put the kernel and
-//! its boot information in RAM, start the boot CPU, notice that the guest is
-//! over, stop what still runs, wait for the threads to end.
-//!
-//! Pure over [`Cpu`] (one `vcpu.<n>.<k>` endpoint), so the host tests run
-//! the same code `VMMD.ELF` runs against a model of the kernel's threads
-//! (`tests/host/vmmd-tests/src/life_tests.rs`, `guest_boot.rs`).
-//!
-//! # The boot protocol
-//!
-//! A guest is an AzOS (or any) kernel ELF read from the volume
-//! (`loader`) with the machine it will find described to it ([`prepare`]):
-//!
-//! | ISA | description | `Vcpu::start(pc, arg)` |
-//! |-----|-------------|------------------------|
-//! | riscv64 | flattened device tree (`dtb`) | `pc` the ELF entry, `arg` the tree's address, which the entry puts in `a1` (`a0` is the hart id, 0) |
-//! | aarch64 | flattened device tree (`dtb`) | `pc` the ELF entry, `arg` the tree's address, in `x0` |
-//! | x86_64 | PVH `hvm_start_info` (`pvh`) | `pc` the kernel's 32-bit entry, `arg` the start_info's address, in `ebx`, in 32-bit protected mode with paging off |
-//!
-//! Only vCPU 0 starts. The others stay stopped until the guest asks for them
-//! the way its ISA does (SBI HSM `hart_start`, PSCI `CPU_ON`, an INIT-SIPI),
-//! which the monitor serves by starting that vCPU at the address the guest
-//! gave: [`boot`] starts the boot CPU, [`watch`] looks at the ones that have
-//! been started.
-//!
-//! # When the guest is over
-//!
-//! A vCPU thread ends on `stop` or on an exit nothing serves (a shutdown, a
-//! fault), and until the guest can take a CPU offline by itself a vCPU that
-//! left ends the guest: [`watch`] says so, the monitor [`halt`]s the rest and
-//! gives the VM back.
+//! vCPU life over [`Cpu`]: load the kernel, start vCPU 0, and any vCPU that leaves ends the guest.
+//! riscv64 puts the DTB address in `a1` (`a0` is hart id 0). aarch64 puts it in `x0`. x86_64 is PVH `hvm_start_info` in `ebx`, 32-bit protected mode, paging off.
 
 use crate::dtb;
 use crate::guest::GuestMem;
@@ -38,52 +9,43 @@ use crate::loader::{self, Isa, LoadError, Source};
 use crate::model::{self, Kind};
 use crate::pvh;
 
-/// vCPUs this program serves: a trap names its vCPU in a byte and the kick
-/// mask has a bit for each. The built-in row grants this many endpoints at
-/// most (`azos_topology::builder`).
+/// A trap names its vCPU in a byte and the kick mask has a bit per vCPU. The built-in row grants at most this many.
 pub const VCPUS: usize = 16;
 
-/// `Vcpu::state`, low byte: a thread runs the vCPU
-/// (`azos_devif::vm::RUN_RUNNING`; the monitor checks the value at build time).
+/// `Vcpu::state` low byte: the thread runs the vCPU (`azos_devif::vm::RUN_RUNNING`).
 pub const RUN_RUNNING: u64 = 1;
-/// `Vcpu::state`, low byte: the thread ended on an exit nothing serves, and
-/// bits 8..64 say which (`azos_devif::vm::RUN_FAULTED`).
+/// `Vcpu::state` low byte: an exit nothing serves. Bits 8..64 say which (`azos_devif::vm::RUN_FAULTED`).
 pub const RUN_FAULTED: u64 = 2;
 
-/// One vCPU endpoint (`Vcpu`), as far as the life of a guest goes.
+/// One `Vcpu` endpoint, as far as a guest's life goes.
 pub trait Cpu {
-    /// `Vcpu::start(pc, arg)`: `Err` carries the outcome.
+    /// `Vcpu::start(pc, arg)`. `Err` carries the outcome.
     fn launch(&mut self, pc: u64, arg: u64) -> Result<(), u32>;
-    /// `Vcpu::stop`. Refused (`BUSY`) when the vCPU does not run: the answer
-    /// is not needed, the state tells.
+    /// `Vcpu::stop`. `BUSY` when it is not running: the state already says so.
     fn request_stop(&mut self);
-    /// `Vcpu::state`: `None` when the call did not reach the interface.
+    /// `Vcpu::state`. `None` when the call did not reach the interface.
     fn run_state(&mut self) -> Option<u64>;
 }
 
-/// Where a vCPU starts: `Vcpu::start`'s arguments.
+/// `Vcpu::start`'s arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub pc: u64,
     pub arg: u64,
 }
 
-/// What [`boot`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Boot {
-    /// The boot CPU runs.
     Started,
-    /// The row has more vCPUs than this program serves ([`VCPUS`]).
+    /// More vCPUs than [`VCPUS`].
     TooMany,
-    /// The row grants no endpoint for this vCPU: nothing was started. A guest
-    /// whose secondary CPUs could never be started is not the guest the row
-    /// declares.
+    /// No endpoint for this vCPU, so nothing was started.
     NoEndpoint(usize),
     /// The boot CPU refused to start (the outcome).
     Refused(u32),
 }
 
-/// Start vCPU 0 at `entry`; vCPUs `1..count` wait for the guest to ask.
+/// Start vCPU 0 at `entry`; secondary vCPUs wait for the guest to start them via SBI HSM, PSCI CPU_ON, or INIT-SIPI.
 pub fn boot<C: Cpu>(cpus: &mut [Option<C>], count: usize, entry: Entry) -> Boot {
     if count == 0 || count > VCPUS || count > cpus.len() {
         return Boot::TooMany;
@@ -98,35 +60,25 @@ pub fn boot<C: Cpu>(cpus: &mut [Option<C>], count: usize, entry: Entry) -> Boot 
     }
 }
 
-/// What the guest is made of, for [`prepare`].
 pub struct Setup<'a> {
     pub isa: Isa,
-    /// The row's vCPUs.
     pub cpus: usize,
-    /// The guest's timer frequency (`dtb::Config::timebase_hz`).
+    /// Guest timer frequency (`dtb::Config::timebase_hz`).
     pub timebase_hz: u32,
-    /// The backend at each device index of the row.
     pub devices: &'a [Option<Kind>],
-    /// The kernel's command line.
     pub args: &'a [u8],
 }
 
-/// Why a guest could not be prepared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrepareError {
-    /// The kernel was refused.
     Kernel(LoadError),
-    /// No device tree could be built.
     Tree(dtb::DtbError),
-    /// No boot information could be built.
     Pvh(pvh::PvhError),
-    /// The boot information has no place in RAM: it would overlap the kernel
-    /// or leave RAM.
+    /// Boot information would overlap the kernel or leave RAM.
     NoRoom,
 }
 
 impl PrepareError {
-    /// For the monitor's log.
     pub fn reason(&self) -> &'static [u8] {
         match self {
             PrepareError::Kernel(LoadError::Read) => b"reading the kernel failed",
@@ -147,19 +99,12 @@ impl PrepareError {
     }
 }
 
-/// The scratch [`prepare`] needs: the chunk the kernel is read through, then
-/// the room the description is built in. Lent by the caller: the task's stack
-/// is small.
+/// Scratch for [`prepare`]: the kernel read, then the description. The caller's buffer, because the task stack is small.
 pub const SCRATCH_BYTES: usize = dtb::MAX_BYTES;
 const _: () = assert!(pvh::MAX_BYTES <= SCRATCH_BYTES);
 
-/// Load the kernel from `src` into `ram` and put the description of the
-/// machine next to it; the boot CPU's [`Entry`].
-///
-/// riscv64 and aarch64 have no firmware below the kernel, so the tree goes
-/// where firmware would be (the start of RAM) when it fits under the image,
-/// else right above it. x86_64's start_info has a fixed place ([`pvh::BASE`],
-/// below the kernel at 1 MiB), and the guest's RAM starts at 0.
+/// Load the kernel and place its boot description. No firmware on riscv64 or aarch64: the tree goes at the start of RAM when it fits under the image, else just above it.
+/// x86_64's start_info is fixed at [`pvh::BASE`], below the kernel at 1 MiB, and the guest's RAM starts at 0.
 pub fn prepare(
     src: &mut dyn Source,
     ram: &mut dyn GuestMem,
@@ -207,19 +152,14 @@ pub fn prepare(
     Ok(Entry { pc: image.entry, arg: at })
 }
 
-/// What [`watch`] saw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Watch {
-    /// Every vCPU runs.
     Running,
-    /// A vCPU left. `fault` is the state word of the first one that ended on
-    /// an exit nothing serves (`None` when it was stopped).
+    /// A vCPU left. `fault` is the first exit nothing serves, `None` when it was stopped.
     Over { fault: Option<u64> },
 }
 
-/// Look at the vCPUs of `0..count` that were started (bit `k` of `started`
-/// for vCPU `k`: [`boot`] started vCPU 0, the monitor adds the ones the guest
-/// asked for).
+/// vCPUs `0..count` whose bit is set in `started`. [`boot`] sets bit 0.
 pub fn watch<C: Cpu>(cpus: &mut [Option<C>], count: usize, started: u64) -> Watch {
     let mut over = false;
     let mut fault = None;
@@ -241,10 +181,7 @@ pub fn watch<C: Cpu>(cpus: &mut [Option<C>], count: usize, started: u64) -> Watc
     }
 }
 
-/// Ask every vCPU of `0..count` that still runs to stop, and wait for the
-/// threads to end: `pause` sleeps one slice (it is the port wait of the
-/// monitor), at most `slices` times. `true` when none runs any more, which
-/// is what `Vm::destroy` needs.
+/// Stop every running vCPU in `0..count`. `pause` is one slice, at most `slices` times. `true` when none still runs.
 pub fn halt<C: Cpu>(cpus: &mut [Option<C>], count: usize, slices: u32, pause: &mut dyn FnMut()) -> bool {
     for left in (0..=slices).rev() {
         let mut running = false;

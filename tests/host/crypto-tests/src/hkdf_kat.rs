@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! HKDF-SHA256 against RFC 5869 Appendix A (cases 1 to 3) and against 32-byte
-//! roots with the keystore's salt and info lengths, whose answers come from
-//! Python's `hmac` / `hashlib`, not from this crate. The resident monitor
-//! (`crates/core/hyp-mon`) links this same crate, so these are its answers
-//! too.
+//! HKDF-SHA256 against RFC 5869 Appendix A (cases 1 to 3), and 32-byte roots
+//! at the keystore's salt and info lengths. Those root answers come from Python's
+//! `hmac` / `hashlib`, not from this crate. The resident monitor links this crate,
+//! so these are its answers too.
 
 use azos_crypto::hkdf::{extract, hkdf};
 
@@ -45,8 +44,8 @@ fn rfc_5869_case_3_no_salt_no_info() {
     assert_eq!(okm, hex("8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"));
 }
 
-/// What a keystore root asks: a 32-byte root, a 20- or 26-byte salt, an info of
-/// 54 or 20 bytes, 32 bytes back; and the longest the monitor accepts.
+/// A 32-byte root, a 20- or 26-byte salt, an info of 54 or 20 bytes, 32 bytes back,
+/// and the longest the monitor accepts.
 #[test]
 fn a_32_byte_root_with_the_keystores_inputs() {
     let root: Vec<u8> = (0..32).collect();

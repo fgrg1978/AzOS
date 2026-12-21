@@ -11,11 +11,9 @@
 //!
 //! Every test names the canary that turns it red.
 
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/audiod/src/mixer.rs"]
 pub mod mixer;
 
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/audiod/src/server.rs"]
 pub mod server;
 
@@ -614,6 +612,30 @@ mod capture {
         assert_eq!((srv.open_streams(), w.borrow().lease_active), (1, true));
         assert!(w.borrow().released.is_empty());
         assert!(w.borrow().logs.iter().any(|l| l.contains("capture open by badge 7: admitted")));
+    }
+
+    /// The log line names what happened: only the gate's `REFUSED` is "refused by
+    /// the gate". An open the gate admitted and the device or a later check
+    /// failed is a failure, whatever the code, and takes no lease.
+    ///
+    /// **Canary.** Print "refused by the gate" for every error (the old
+    /// `is_ok` test): the first assert is red.
+    #[test]
+    fn failed_open_is_no_refusal() {
+        let (mut srv, w) = server();
+        for (code, text) in [
+            (outcome::BUSY, "failed, device busy"),
+            (outcome::NOT_READY, "failed, device not ready"),
+            (outcome::UNSUPPORTED, "failed, format not supported"),
+            (outcome::FAULT, "failed after the gate"),
+        ] {
+            w.borrow_mut().lease_fail = Some(code);
+            let c = Client::new(&w, 7, [1, 2, 3], &rec());
+            assert_eq!(c.open(&mut srv, rec()).code, code);
+            assert!(w.borrow().logs.iter().any(|l| l.ends_with(&format!("badge 7: {text}\n"))), "{text}");
+        }
+        assert!(!w.borrow().logs.iter().any(|l| l.contains("refused by the gate")));
+        assert_eq!((srv.open_streams(), w.borrow().lease_active), (0, false));
     }
 
     /// **The microphone is the client's, not the server's.** Two clients of one

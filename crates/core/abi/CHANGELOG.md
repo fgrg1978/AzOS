@@ -137,6 +137,14 @@ with its minor raised. The tree-wide changelog is
   and a release over AZES that cleared the latch. Decision rule `estop-restop` (101): a
   stop on a held latch, or a release a held source armed again. No syscall number or
   capability kind is added.
+- Decision rule `dma-gate` (108; `Rule::DmaGate`, verdict `Refuse`, class `Hardening`): a
+  bus master cleared before the drivers bind or after they settled, and a function placed
+  into IOMMU Block. No syscall number or capability kind is added.
+- Decision rule `rt-block-io` (110; `Rule::RtBlockIo`, verdict `Deny`, ring only): a
+  real-time task refused at the block layer. `BlockError::Refused` is added to the driver
+  block API, and the inline io_ring block entry answers `Status::Refused` to such a task.
+  The Kconfig symbol `RT_BLOCK_IO_CHECK` is removed: the refusal is always on. No syscall
+  number or capability kind is added.
 - `MSG_LATE` (bit 29 of `MsgDesc::flags`, kernel-set on the answer of a call): the
   call carried a deadline and was answered after the deadline the kernel held it
   to. `ALT_CEILING` and `ALT_LATE` (kernel-side kind words of the

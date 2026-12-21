@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The blob arena is memory the system may take back between calls: the
-//! service holds it while a call runs, parks it after, and when it finds it
-//! gone makes it again from the signed bundles and goes on. The platform here
-//! plays the kernel's side (`Host::blobs`): the tests say when the arena was
-//! purged, and read what the service did to it.
+//! The blob arena is memory the system may take back between calls: held for the call, parked after, rebuilt from the signed bundles when it is gone.
+//! `Host::blobs` plays the kernel. Tests say when the arena was purged and read what the service did.
 
 use azos_devif::infer::{Done, InferCall, InferClient, Tensor};
 use azos_devif::outcome::{self, Out};
@@ -25,8 +22,6 @@ fn model_ref() -> u64 {
     azos_devif::infer::model_ref(&azos_crypto::sha256::sha256(&file[..azos_ml::bundle::manifest_len(3)]))
 }
 
-/// A host whose rebuild reloads `three()` into `STORAGE` bytes, and the
-/// storage the service starts with.
 fn rig() -> (Host, Vec<u8>) {
     let host = Host::new();
     {
@@ -41,10 +36,6 @@ fn log(h: &Host) -> Vec<&'static str> {
     std::mem::take(&mut h.blobs.borrow_mut().log)
 }
 
-/// Every call that reads the arena holds it first and parks it after; one that
-/// is refused before it needs the blobs (no badge) only parks, which a platform
-/// answers without a call when the arena is already droppable.
-///
 /// **Canary.** Skip `blobs_park` in `Infer::infer`: the log has no `park`.
 #[test]
 fn a_call_holds_the_arena_and_parks_it() {
@@ -61,14 +52,7 @@ fn a_call_holds_the_arena_and_parks_it() {
     assert_eq!(log(&host), ["park"], "a call refused before it needs a blob does not hold the arena");
 }
 
-/// The arena was taken back while it was droppable: the call that finds out
-/// loads the bundles into new storage, and runs. The contexts' accounts and the
-/// journal are the broker's, not the arena's: the energy already spent in the
-/// window is still spent (the next call is refused for it) and the receipt ids
-/// go on counting.
-///
-/// **Canary.** Make `Broker::forget_models` also clear the ledger: the second
-/// call runs (its quota came back) instead of being refused.
+/// **Canary.** Make `Broker::forget_models` also clear the ledger: the second call runs (its quota came back) instead of being refused.
 #[test]
 fn a_purged_arena_is_rebuilt_and_the_accounts_survive() {
     let (host, mut storage) = rig();
@@ -83,15 +67,12 @@ fn a_purged_arena_is_rebuilt_and_the_accounts_survive() {
     assert_eq!(svc.borrow().broker.journal.total(), 1);
     log(&host);
 
-    // The system takes the arena back. The call is the quota's refusal (receipt
-    // 2), and only after the models were made again, which the log shows.
     host.blobs.borrow_mut().purged = true;
     let caps = host.tensors(12, &[1.0; 4]);
     assert_eq!(call(&mut c, model_ref(), caps).code, outcome::REFUSED);
     assert_eq!(log(&host), ["resume", "rebuild", "park"]);
     assert_eq!(svc.borrow().broker.journal.total(), 2, "the journal went on, it was not started again");
 
-    // A fresh context runs on the rebuilt arena and answers what the model does.
     let mut other = InferClient::new(Loopback { svc: &svc, badge: Some(BADGE + 1), clock: 0 });
     let x = [0.8f32, 0.3, 0.5, 0.9];
     let caps = host.tensors(14, &x);
@@ -101,14 +82,7 @@ fn a_purged_arena_is_rebuilt_and_the_accounts_survive() {
     assert_eq!(log(&host), ["resume", "park"], "kept again: no second rebuild");
 }
 
-/// Getting the blobs back is time the caller's deadline pays for: the budget is
-/// read after it. A call 1 ms from its deadline that finds the arena gone and
-/// spends 900 us making it again has 100 us left, which no variant (300 us at
-/// best) fits: it is refused now, with a receipt. The same call with the arena
-/// kept runs.
-///
-/// **Canary.** Read the clock before `resume_blobs` in `run_call`: the purged
-/// call runs, and the refusal row is red.
+/// **Canary.** Read the clock before `resume_blobs` in `run_call`: the purged call runs, and the refusal row is red.
 #[test]
 fn the_rebuild_is_out_of_the_callers_deadline() {
     let (host, mut storage) = rig();
@@ -127,12 +101,7 @@ fn the_rebuild_is_out_of_the_callers_deadline() {
     assert_eq!(ask(14).code, outcome::OK, "the arena is back: the next call pays nothing");
 }
 
-/// A rebuild that finds no storage leaves no model, and the call is told so
-/// (`NO_RESOURCE`) instead of reading a span of the storage that is gone. The
-/// next call tries again and, with storage, runs.
-///
-/// **Canary.** Skip `broker.forget_models()` in `resume_blobs`: the first call
-/// finds the old model and reads a blob of an arena that is empty.
+/// **Canary.** Skip `broker.forget_models()` in `resume_blobs`: the first call finds the old model and reads a blob of an arena that is empty.
 #[test]
 fn no_storage_means_no_model_not_a_stale_read() {
     let (host, mut storage) = rig();
@@ -153,14 +122,7 @@ fn no_storage_means_no_model_not_a_stale_read() {
     assert_eq!(call(&mut c, model_ref(), caps).code, outcome::OK);
 }
 
-/// The Domain's pressure rose: the call that sees it still answers from the
-/// arena it holds, and then gives the arena back instead of parking it. The
-/// next call rebuilds it (once), and the ones after it keep it: a rise is
-/// reported once, so a level that stays up does not make every call load the
-/// bundles again.
-///
-/// **Canary.** Ignore `pressure_rose` in `Infer::infer`: the first call parks,
-/// and the log has no `give-back`.
+/// **Canary.** Ignore `pressure_rose` in `Infer::infer`: the first call parks, and the log has no `give-back`.
 #[test]
 fn a_rise_in_pressure_gives_the_arena_back_once() {
     let (host, mut storage) = rig();

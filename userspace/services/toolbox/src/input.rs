@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `input`: take the keyboard and the pointer from the shell (Kconfig
-//! `INPUTD`), a client of the `Input` interface (`azos_devif::input`) that
-//! `INPUTD.ELF` serves.
+//! `input` takes the keyboard and the pointer from the shell (Kconfig
+//! `INPUTD`). It calls `azos_devif::input`, which `INPUTD.ELF` serves.
 //!
 //! ```text
 //! input watch [-n COUNT]
@@ -10,25 +9,22 @@
 //! input sak
 //! ```
 //!
-//! `watch` asks for the focus, which makes this tool the one task the input
-//! drivers' stream is delivered to, and prints each event it reads from the
-//! ring the server lends it: `key 103 down`, `btn 272 up`, `rel 0 -3`,
-//! `abs 1 16384`. A key that makes a console byte is printed too, and is not
-//! typed on the console: while this tool holds the focus the keyboard is its
-//! own (the modifier keys and Ctrl+Alt+Delete excepted). It ends
-//! after `COUNT` events, when the focus moves (the server closes the ring: a
-//! later `input watch`, or Ctrl+Alt+Delete, took it), or when stopped, and
-//! gives the focus back through its warrant when it ends by itself. Ctrl+Alt+
-//! Delete is never printed: it takes the focus and ends the watch, `sak`
-//! shows it was counted.
+//! `watch` takes the focus, so the input drivers deliver their stream to this
+//! task, and prints each event from the ring the server lends: `key 103 down`,
+//! `btn 272 up`, `rel 0 -3`, `abs 1 16384`. A key that would have been a
+//! console byte is printed here and is not typed. While this tool holds the
+//! focus the keyboard is its own, aside from the modifiers and Ctrl+Alt+Delete.
+//! It stops after `COUNT` events, when the server closes the ring (another
+//! `input watch`, or Ctrl+Alt+Delete, took the focus), or when it is stopped.
+//! Stopping on its own hands the focus back through the warrant. Ctrl+Alt+Delete
+//! is never printed. It takes the focus, ends the watch, and `sak` shows the count.
 //!
-//! `status` prints the server's counters and the generation that holds the
-//! focus. `sak` prints how many times the Secure Attention Key was pressed and
-//! when, read from the page the server lends read-only.
+//! `status` prints the server's counters and which generation holds the focus.
+//! `sak` prints how many times the Secure Attention Key was pressed, and when,
+//! from the page the server lends read-only.
 //!
-//! The tool's authority is its row's call right on `endpoint.input` and
-//! nothing else. It maps the ring it is lent and sleeps between looks at it, as
-//! the server's push into it wakes no reader.
+//! The only authority is the row's call right on `endpoint.input`. The ring is
+//! mapped and polled. A push into it wakes no reader.
 
 use super::{fail, put, put_num, Role};
 use azos_devif::input::{EventRing, TrustedPage, RING_SLOTS};
@@ -38,19 +34,17 @@ use azos_libsys as sys;
 use azos_libsys::dev::Ep;
 use azos_rings::region::{RingStep, SpscRing};
 
-/// Milliseconds between two looks at an empty ring.
+/// How often an empty ring is checked. The server does not wake a reader.
 const POLL_MS: u64 = 20;
 
 type Client = InputClient<Ep>;
 
-/// The call right on `endpoint.input`: the one `WRITE` capability of this row
-/// that answers the Input object's `status`. (With Kconfig `COMPOSITOR` the row
-/// holds a second call right, on the compositor's endpoint; both are unbadged
-/// `WRITE` grants of a task-hosted endpoint, so the interface tells them apart:
-/// the other server refuses a call of another interface.)
+/// The row's `WRITE` capability that answers Input `status`.
+/// With Kconfig `COMPOSITOR` there is a second unbadged `WRITE` grant, on the
+/// compositor. That server rejects an Input call, which is how the two are told apart.
 fn connect() -> Option<Client> {
     use azos_abi::cap::CapPerms;
-    // The pool index of the endpoint is the kernel's (at most 255 endpoints).
+    // Pool index, as the kernel numbers endpoints. At most 255.
     (0..256u32).find_map(|i| {
         let h = sys::cap_lookup(sys::ty::ENDPOINT.raw(), i);
         if h <= 0 {
@@ -65,7 +59,6 @@ fn connect() -> Option<Client> {
     })
 }
 
-/// Write the parts; the first error (negative), else 0.
 fn text(to: Role, parts: &[&[u8]]) -> isize {
     let mut rc = 0;
     for p in parts {
@@ -77,7 +70,6 @@ fn text(to: Role, parts: &[&[u8]]) -> isize {
     rc
 }
 
-/// A signed number in decimal.
 fn put_signed(to: Role, v: i32) {
     if v < 0 {
         let _ = put(to, b"-");
@@ -85,8 +77,7 @@ fn put_signed(to: Role, v: i32) {
     put_num(to, v.unsigned_abs() as u64);
 }
 
-/// One event as a line, the way `watch` prints it; the result of the writes
-/// (negative: the output is gone or the tool was stopped).
+/// One event, one line. A negative result means output is gone, or the tool was stopped.
 fn show(word: u64) -> isize {
     let (ty, code, value) = unpack(word);
     match ty {
@@ -184,8 +175,8 @@ fn watch(c: &mut Client) -> i32 {
     let (mut seen, mut drops) = (0u64, EventRing::drops(ring.base));
     let mut code = 0;
     'look: loop {
-        // Read before looking: events published before the close are in the
-        // ring when the close is seen, so a last drain after it takes all.
+        // Sample `closed`, then drain. Events published before the close are
+        // already in the ring, so this pass collects them.
         let closed = EventRing::closed(ring.base);
         loop {
             let (step, w) = ring.try_pop();
@@ -216,7 +207,7 @@ fn watch(c: &mut Client) -> i32 {
             break;
         }
     }
-    // Ended here, not by the server: give the focus back through the warrant.
+    // This path ended the watch. Hand the focus back through the warrant.
     let mut w = InputClient::new(Ep(warrant.raw()));
     let _ = w.release();
     code
@@ -273,7 +264,7 @@ fn sak(c: &mut Client) -> i32 {
     0
 }
 
-/// `input <watch|status|sak> ...`: an exit code.
+/// `input watch|status|sak`. Returns an exit code.
 pub fn run() -> i32 {
     let sub = sys::arg(1).unwrap_or(b"");
     if !matches!(sub, b"watch" | b"status" | b"sak") {

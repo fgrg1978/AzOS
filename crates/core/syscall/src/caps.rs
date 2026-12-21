@@ -4,7 +4,9 @@
 
 use azos_abi::cap::{ty, CapHandle, CapPerms};
 use azos_abi::error::Status;
-use azos_abi::syscall_nr::{CAP_INFO_ENDPOINT, CAP_INFO_LAUNCH, CAP_INFO_LOOKUP, CAP_INFO_QUERY};
+use azos_abi::syscall_nr::{CAP_REVOKE_PENDING, CAP_INFO_ENDPOINT, CAP_INFO_LAUNCH, CAP_INFO_LOOKUP, CAP_INFO_QUERY};
+
+pub(crate) use azos_caps::cap_store::{close_lease, copy_lease, derive_lease, domain_key_of, revoke_confirmed, RevokeError};
 
 use crate::dispatch::SyscallOut;
 use crate::invoke::errno_cap;
@@ -92,8 +94,10 @@ pub(crate) fn sys_cap_derive(ep_raw: u64, rights: u64, badge: u64, expiry_ns: u6
 pub(crate) fn sys_cap_revoke(h: u64) -> i64 {
     let Ok(raw) = u32::try_from(h) else { return Status::CapStale.to_syscall_ret() };
     let tid = azos_sched::current_task_tid();
-    match azos_caps::cap_store::revoke_derived(tid, CapHandle::from_raw(raw)) {
+    match revoke_confirmed(tid, CapHandle::from_raw(raw)) {
         Ok(new) => new.0 as i64,
-        Err(e) => errno_cap(e),
+        Err(RevokeError::Cap(e)) => errno_cap(e),
+        Err(RevokeError::Unconfirmed(_)) if cfg!(feature = "revoke-pending-drops-handle-canary") => Status::Busy.to_syscall_ret(),
+        Err(RevokeError::Unconfirmed(new)) => (new.0 as u64 | CAP_REVOKE_PENDING) as i64,
     }
 }

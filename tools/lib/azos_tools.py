@@ -42,60 +42,57 @@ for _d in reversed(module_dirs()):
         sys.path.insert(0, _d)
 
 
-# The gate's script text. Every tool that reads it takes the list from here, so a split
-# of tools/gate/ci_check.sh into sourced files (tools/gate/rows/*.sh, in name order,
-# sourced by the main script) changes this one function.
+# Physical sources for file lints. gate_text() follows the dispatch order.
 GATE_MAIN = "tools/gate/ci_check.sh"
-GATE_PARTS_GLOB = "tools/gate/rows/*.sh"
+GATE_TEMPLATE = "tools/gate/ci/ci_check.sh.in"
+GATE_PARTS_DIR = "tools/gate/rows/"
+GATE_PARTS_GLOBS = (GATE_PARTS_DIR + "*.sh", GATE_PARTS_DIR + "*.d/*.sh")
+GATE_PIECES_GLOB = "tools/gate/ci/area/*.sh"
 
 
 def gate_sources(root=None):
     """The gate's source files as paths relative to the checkout: the main script, then
-    its sourced parts in name order."""
+    its sourced parts (rows/*.sh and the drop-ins rows/<area>.d/*.sh) in path order."""
     import glob
     root = root or ROOT
-    parts = sorted(os.path.relpath(p, root) for p in glob.glob(os.path.join(root, GATE_PARTS_GLOB)))
-    return [GATE_MAIN] + parts
+    parts = {os.path.relpath(p, root) for g in GATE_PARTS_GLOBS for p in glob.glob(os.path.join(root, g))}
+    return [GATE_MAIN] + sorted(parts)
+
+
+def gate_pieces(root=None):
+    """The helper definitions the template's `#@fn` lines stand for: tools/gate/ci/area/*.sh."""
+    import glob
+    root = root or ROOT
+    return sorted(os.path.relpath(p, root) for p in glob.glob(os.path.join(root, GATE_PIECES_GLOB)))
 
 
 def is_gate_source(path, root=None):
     return path in gate_sources(root)
 
 
-def _gate_file_text(root, rel):
-    try:
-        with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as fh:
-            return fh.read()
-    except OSError:
-        return ""
+def gate_sections(root=None):
+    import row_layout
+    root = root or ROOT
+    return row_layout.sections(root, gate_sources(root))
 
 
 def gate_text(root=None):
-    """The gate's text as one string: the sources in order, each ending in a newline."""
-    root = root or ROOT
-    out = []
-    for rel in gate_sources(root):
-        t = _gate_file_text(root, rel)
-        out.append(t if t.endswith("\n") or not t else t + "\n")
-    return "".join(out)
+    """The shell seen by the inventory, including row calls in execution order."""
+    return "".join(line for _, _, lines in gate_sections(root) for line in lines)
 
 
 def gate_line_map(root=None):
-    """[(path, first, last)]: the 1-based range of gate_text() lines each source holds."""
-    root = root or ROOT
-    out, at = [], 1
-    for rel in gate_sources(root):
-        n = len(_gate_file_text(root, rel).splitlines())
-        out.append((rel, at, at + n - 1))
-        at += n
-    return out
+    """(path, virtual first, virtual last, physical first) per source span."""
+    at = 1
+    for rel, first, lines in gate_sections(root):
+        yield rel, at, at + len(lines) - 1, first
+        at += len(lines)
 
 
 def gate_locate(line, root=None):
-    """(path, line in that file) for a 1-based line of gate_text(), or None."""
-    for rel, a, b in gate_line_map(root):
+    for rel, a, b, first in gate_line_map(root):
         if a <= line <= b:
-            return rel, line - a + 1
+            return rel, first + line - a
     return None
 
 

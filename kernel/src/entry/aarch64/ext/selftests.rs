@@ -68,17 +68,15 @@ fn interrupt_selftests() {
             ticks_after - ticks_before, elapsed_ms, TICK_TARGET, EXPECTED_MS);
     }
 
-    let probe_target = ticks_after + TICK_TARGET;
     let probe_deadline = ARCH.now_ticks().wrapping_add(live_hz.saturating_mul(2));
-    let (v8_lo, v8_hi, _probe_final_ticks) =
+    let (v8_lo, v8_hi, local_ticks) =
         crate::entry::aarch64::irq::fp_survives_interrupt_probe(
-            probe_target, azos_arch::timer::ticks_to_counter(probe_deadline));
+            TICK_TARGET, azos_arch::timer::ticks_to_counter(probe_deadline));
     let pattern = crate::entry::aarch64::FP_PROBE_PATTERN;
-    if v8_lo == pattern && v8_hi == pattern {
-        kprintln!("[TRAP] FP/SIMD survives interrupt: PASS (v8=[{:#x},{:#x}])", v8_hi, v8_lo);
-    } else {
-        azos_records::kerr!("[TRAP] FAILED: FP/SIMD did not survive interrupt — v8=[{:#x},{:#x}], \
-                   expected [{:#x},{:#x}]", v8_hi, v8_lo, pattern, pattern);
+    match azos_arch::ext::boot_checks::simd_result(local_ticks, TICK_TARGET, [v8_lo, v8_hi], pattern) {
+        Ok(()) => kprintln!("[TRAP] FP/SIMD survives interrupt: PASS (v8=[{:#x},{:#x}])", v8_hi, v8_lo),
+        Err(reason) => azos_records::kerr!("[TRAP] FAILED: FP/SIMD {} after {} local ticks, v8=[{:#x},{:#x}], expected {:#x}",
+            reason, local_ticks, v8_hi, v8_lo, pattern),
     }
 
     let (probed, took_own_stack) = crate::entry::aarch64::irq_stack_probe_result();

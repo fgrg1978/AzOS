@@ -25,12 +25,12 @@
 //   page the clone shared waits while the fork holds the space, so a store
 //   through a writable translation the shootdown has not reached yet stays in
 //   the parent's frame. Canary `cow-break-during-fork-canary`: it breaks at once.
-// * `a_frame_whose_parent_leaf_is_missing_refuses_the_fork`: the clone does
+// * `missing_parent_leaf_refuses_fork`: the clone does
 //   not share a frame the parent's leaf does not map (the parent's next fault
 //   would install it writable). Canary `fork-leafless-frame-canary`; the
 //   refusal is reported as an invariant breach, not as memory pressure
 //   (canary `clone-invariant-silent-canary`).
-// * `a_parent_that_grew_past_its_base_still_forks`: the child starts from the
+// * `grown_parent_still_forks`: the child starts from the
 //   row's base limit, and the tables and slot chunks of its clone ride the
 //   reservation's request, which may grow it. Canary
 //   `fork-chunks-within-base-canary`: they must fit the base, and the fork is
@@ -103,6 +103,7 @@ fn read(pt: usize, va: usize) -> u8 {
 
 /// The fork of the current space, as `sys_fork` runs it: the walk, then the
 /// clone of the mappings into task 2's root. The child's root.
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn fork(pt: usize) -> usize {
     let (child, hold) =
         azos_mm::vmm::fork_cow_shared_held(azos_sched::shim_space(pt), false).expect("fork");
@@ -124,6 +125,7 @@ fn done(pt: usize) {
 }
 
 #[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn a_fork_shares_each_anonymous_frame_read_only_on_both_sides() {
     let _g = serial();
     let pt = space();
@@ -179,6 +181,7 @@ fn a_slot_run_reaching_the_inline_window_from_below_is_refused() {
 
 /// A fork whose first slot batch starts below the object's inline window gives the child the window's pages.
 #[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn a_fork_batch_from_below_the_inline_window_clones_the_window_pages() {
     use azos_mm::anon_obj::{PER_CHUNK, SLOTS_INLINE};
     let _g = serial();
@@ -203,6 +206,7 @@ fn a_fork_batch_from_below_the_inline_window_clones_the_window_pages() {
 }
 
 #[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn a_child_that_exits_gives_its_share_back_and_the_parent_keeps_its_frames() {
     let _g = serial();
     let pt = space();
@@ -225,6 +229,7 @@ fn a_child_that_exits_gives_its_share_back_and_the_parent_keeps_its_frames() {
 }
 
 #[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn a_large_heap_fork_copies_no_frame() {
     let _g = serial();
     let pt = space();
@@ -262,6 +267,7 @@ fn a_large_heap_fork_copies_no_frame() {
 }
 
 #[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn a_sparse_mapping_is_cloned_page_by_page_across_its_leaf_tables() {
     let _g = serial();
     let pt = space();
@@ -283,6 +289,7 @@ fn a_sparse_mapping_is_cloned_page_by_page_across_its_leaf_tables() {
 }
 
 #[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn a_heap_page_is_the_childs_own_after_the_fork() {
     let _g = serial();
     let pt = space();
@@ -301,6 +308,7 @@ fn a_heap_page_is_the_childs_own_after_the_fork() {
 }
 
 #[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn a_compressed_page_is_shared_with_the_child_not_restored() {
     if !azos_mm::zpool::ENABLED {
         return;
@@ -345,6 +353,7 @@ fn break_held() {
 }
 
 #[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn a_copy_on_write_break_waits_for_the_fork_to_end() {
     let _g = serial();
     let pt = space();
@@ -380,7 +389,8 @@ fn a_copy_on_write_break_waits_for_the_fork_to_end() {
 }
 
 #[test]
-fn a_frame_whose_parent_leaf_is_missing_refuses_the_fork() {
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+fn missing_parent_leaf_refuses_fork() {
     let _g = serial();
     let pt = space();
     let base = map(2);
@@ -403,7 +413,8 @@ fn a_frame_whose_parent_leaf_is_missing_refuses_the_fork() {
 }
 
 #[test]
-fn a_parent_that_grew_past_its_base_still_forks() {
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+fn grown_parent_still_forks() {
     let _g = serial();
     let pt = space();
     // Pages touched in three chunks' reach: the clone builds a slot chunk for

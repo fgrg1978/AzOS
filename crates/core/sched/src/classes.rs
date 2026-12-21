@@ -188,8 +188,6 @@ pub(super) struct PickCtx {
     pub(super) active: bool,
     pub(super) bm: u32,
     pub(super) resv: bool,
-    /// The band is exhausted and a task outside it is ready.
-    pub(super) skip_band: bool,
     /// The running task gives the hart up even to a worse class.
     pub(super) force: bool,
     /// The running reservation's rank and deadline, if it still competes.
@@ -198,7 +196,7 @@ pub(super) struct PickCtx {
     pub(super) classes: bool,
 }
 
-/// `canary=sched-class-invert`: the class walk runs its precedence backwards.
+/// `canary=sched-class-invert`: the precedence test's walk runs backwards. The live pick never reads it: an inverted live walk keeps idle on every hart and starves the boot.
 static INVERTED: AtomicBool = AtomicBool::new(false);
 
 /// Arm the inverted-precedence canary (boot, once).
@@ -216,10 +214,6 @@ impl WalkCtx for PickCtx {
     #[inline(always)]
     fn prev_class(&self) -> Option<Class> {
         self.prev_class
-    }
-    #[inline(always)]
-    fn inverted(&self) -> bool {
-        precedence_inverted()
     }
 }
 
@@ -259,7 +253,7 @@ pub(super) fn level_class(p: u32) -> Class {
 /// The exempt band loops, above everything.
 pub struct StopClass;
 pub struct DlClass;
-/// Fixed priority, FIFO inside a level, with a band budget.
+/// Fixed priority, FIFO inside a level; never throttled.
 pub struct RtClass;
 /// EEVDF between the band and idle.
 pub struct FairClass;
@@ -340,7 +334,6 @@ pub(super) unsafe fn pick(cpu: usize, prev: usize, prev_competes: bool, active: 
         active,
         bm: unsafe { PER_CPU[cpu].ready_bitmap.load(Ordering::Relaxed) },
         resv: false,
-        skip_band: false,
         force: false,
         keep: None,
         classes: true,

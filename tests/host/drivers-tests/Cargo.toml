@@ -153,6 +153,7 @@ pci = []
 # virtio/blk.rs's canaries (never enabled here; declared so the cfg
 # is a known value).
 blk-poll-canary = []
+blk-irq-open-canary = []
 blk-stall-canary = []
 blk-discard-unmap-canary = []
 blk-short-len-canary = []
@@ -174,8 +175,13 @@ e1000e = []
 igc = []
 input-rx-canary = []
 virtio-cap-bounds-canary = []
+virtio-reset-nowait-canary = []
 snd-no-reset-canary = []
 virtio-map-fault-canary = []
+# virtio/net.rs canary (TX reclaim walks the device-writable descriptors again): the gate's host row only.
+virtio-net-desc-walk-canary = []
+# virtio/mod.rs canary (a completed chain is freed by walking the device-writable table again): the gate's host row only.
+virtio-chain-table-walk-canary = []
 # virtio/net.rs canary (the NIC's TX buffers left out of its DMA domain): never enabled on the host.
 iommu-tx-canary = []
 # net_queue_tests.rs: the NIC loses every 100th frame it is given.
@@ -184,7 +190,11 @@ net-queue-drop-canary = []
 net-queue-no-end-ring = []
 net-queue-no-full-ring = []
 net-queue-gated-end = []
+# dwmac.rs canary (the transmit reclaim frees a completion on a frame never announced to the device): the gate's host row only.
+dwmac-tx-announced-canary = []
 net-queue-no-slot-reset = []
+# e1000e.rs canary (the transmit reclaim frees a completion on a descriptor never handed to the controller): the gate's host row only.
+nic-tx-announced-canary = []
 # mmc.rs's gate canaries (never enabled on the host; known values).
 mmc-flush-canary = []
 mmc-poll-canary = []
@@ -207,6 +217,18 @@ ahci-tfd-first-canary = []
 ahci-irq-in-reset-canary = []
 ahci-no-sync-canary = []
 ahci-no-guards-canary = []
+# The HBA is told physical addresses, not the bus addresses its domain returned.
+ahci-raw-addr-canary = []
+# The domain is enabled only after every slot page is mapped.
+ahci-late-enable-canary = []
+# A run goes back to the page allocator without being unmapped first.
+ahci-free-mapped-canary = []
+# A bus address past the HBA's limit (4 GiB without `CAP.S64A`) is kept.
+ahci-bus-limit-canary = []
+# dma_pages.rs counts the frame allocator in 4 KiB pages, not the kernel granule.
+dma-pages-4k-unit-canary = []
+# The aarch64 16 KiB granule: `azos_arch_api::PAGE_SIZE` is 16 KiB.
+page-16k = ["azos_arch_api/page-16k"]
 # S2 canary: the pipelined ADS1115 read is the blocking one again.
 ads1115-pipeline-canary = []
 # S2 canary: an ADS1115 unit runs outside the device queue.

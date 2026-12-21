@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The pin's decode and numbers (crates/core/hyp-mon/src/arch/sysreg.rs): which
-//! trapped register is which, which writes are refused, the `HFGWTR_EL2` and
-//! `HCR_EL2` bits, and the `ESR_EL2` word the vector's fast path matches.
-//!
-//! WHY. The vector compares the whole syndrome against one constant and the
-//! arming writes two registers by bit position: one place off, and either
-//! every context switch takes the slow path or the pin traps the wrong register
-//! (or none), with nothing to say so until a kernel runs under it.
+//! The vector matches the whole `ESR_EL2` against one constant, and the arming writes `HFGWTR_EL2` and `HCR_EL2` by bit.
 
-#[allow(dead_code)]
 #[path = "../../../../crates/core/hyp-mon/src/arch/sysreg.rs"]
 mod sysreg;
 
@@ -49,8 +41,7 @@ fn only_the_three_registers_the_kernel_never_writes_after_boot_are_refused() {
     for r in [Reg::Sctlr, Reg::Tcr, Reg::Ttbr1] {
         assert!(refused(r), "{r:?}");
     }
-    // The user half switches on every context switch; the rest TVM drags in
-    // are carried out unchanged.
+    // The user half switches every context switch. TVM still carries the rest out unchanged.
     for r in [Reg::Ttbr0, Reg::Afsr0, Reg::Afsr1, Reg::Esr, Reg::Far, Reg::Mair, Reg::Amair, Reg::ContextId] {
         assert!(!refused(r), "{r:?}");
     }
@@ -102,8 +93,7 @@ fn the_vectors_constant_is_a_ttbr0_write_with_any_source_register() {
         assert_eq!(msr(3, 0, 2, 0, 0, rt) & !RT_MASK, TTBR0_WRITE_ESR, "x{rt}");
     }
     assert_eq!(TTBR0_WRITE_ESR, 0x6230_0800);
-    // The same syndrome for any other register, or a read, or a 16-bit
-    // instruction, is another word.
+    // A different register, a read, or a 16-bit instruction is another word.
     for other in [msr(3, 0, 2, 0, 1, 0), msr(3, 0, 1, 0, 0, 0), msr(3, 0, 2, 0, 0, 0) | 1, msr(3, 0, 2, 0, 0, 0) & !(1 << 25)] {
         assert_ne!(other & !RT_MASK, TTBR0_WRITE_ESR, "{other:#x}");
     }

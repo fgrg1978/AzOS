@@ -25,8 +25,8 @@ asserted on every config/defconfigs/*.config of a small board, and a canary
 trip the same function, so a rule that went blind fails the check.
 
 The console program (console_violations below) is checked on every expansion
-and every defconfig: the CONSOLE_PROGRAM choice offers only native sh, BusyBox
-sh and none; a defconfig that names a console program gets it; and CONSOLE_LOGIN comes
+and every defconfig: the CONSOLE_PROGRAM choice matches the fixed choices and
+program metadata; a defconfig that names a console program gets it; and CONSOLE_LOGIN comes
 with the native shell as the console program (the build refuses it otherwise).
 A canary (login with no shell) must trip the same function.
 
@@ -44,6 +44,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from functools import cache
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
@@ -83,7 +84,7 @@ QOS_TOLERANCE = {
 }
 
 
-# Hardware bus policy (HWBUS_AUTOBIND, config/subsys/Kconfig.drivers): the presets that
+# Hardware bus policy (HWBUS_AUTOBIND, crates/drivers/hwbus/Kconfig.hwbus): the presets that
 # are machines users plug things into bind what the driver tables match; the
 # embedded-control presets (and the small-board firmware and wearable ones)
 # detect everything and bind only what the signed topology admits.
@@ -161,6 +162,12 @@ def small_board_violations(kconf):
     return bad, seen
 
 
+@cache
+def console_members():
+    expected = gus.FIXED_CHOICES | {stem for _, stem in gus.console_candidates(gus.scan(ROOT))}
+    return expected if gus.busybox_present(ROOT) else expected - {"BUSYBOX_SH"}
+
+
 def console_violations(kconf):
     """What is wrong with the console program of the loaded config, and how
     many rules looked at something (so a rename cannot make the rule vacuous):
@@ -168,7 +175,7 @@ def console_violations(kconf):
     bad, seen = [], {"members": 0, "login": 0}
     choice = kconf.syms["CONSOLE_PROGRAM_SH"].nodes[0].parent.item
     offered = {sym.name.removeprefix("CONSOLE_PROGRAM_"): sym for sym in choice.syms}
-    expected = gus.FIXED_CHOICES if gus.busybox_present(ROOT) else gus.FIXED_CHOICES - {"BUSYBOX_SH"}
+    expected = console_members()
     if set(offered) != expected:
         bad.append(f"CONSOLE_PROGRAM offers {sorted(offered)}, the metadata asks for {sorted(expected)}")
     seen["members"] = len(offered)

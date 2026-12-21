@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# hmi-audio: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+userspace/services/audiod/**	hmi-audio
+tests/host/audiod-tests/**	hmi-audio
+tools/gate/rows/hmi-audio.{sh,tsv,d/**}	hmi-audio
+tools/lint/areas/hmi-audio/**	hmi-audio

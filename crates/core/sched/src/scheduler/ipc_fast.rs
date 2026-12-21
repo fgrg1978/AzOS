@@ -245,7 +245,7 @@ pub fn ipc_fast_parked(ti: usize, tid: u32, want: WaitReason) -> bool {
     unsafe {
         let t = task_ref(ti);
         TASK_VALID[ti].load(Ordering::Relaxed)
-            && t.tid == tid
+            && t.tid() == tid
             && t.state_word.load(Ordering::Acquire) & (crate::task::sched_word::STATE_MASK | WAKE_STAMP)
                 == pack(TaskState::Blocked)
             && same_ipc_wait(&t.wait_reason.load(), &want)
@@ -469,7 +469,7 @@ unsafe fn direct_switch_block<const FAST: bool>(cpu: usize, ti: usize, reason: W
         // The state is an atomic load: read it only when recording, or the
         // compiled-out build would still pay it.
         if azos_trace::sched_on() {
-            azos_trace::raw::sched_switch(task.tid, next.tid, task.state() as u32, 2);
+            azos_trace::raw::sched_switch(task.tid(), next.tid(), task.state() as u32, 2);
         }
         #[cfg(feature = "ctx-probe")]
         ctx_probe::check_dispatch(ctx_probe::DIRECT, cpu, ti);

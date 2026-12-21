@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Tests over the name limit (tools/lint/test_names.py: 5 words, 40 characters)
+# per file. A file may not have more; tools/dev/rename_tests.py shortens them
+# and `test_names.py --write` records the drop in the same commit.
+# file	over
+crates/core/libsys-macros/src/tests.rs	3
+tests/host/libsys-tests/src/capdir.rs	3
+tests/host/libsys-tests/src/jump_sites.rs	7
+tests/host/libsys-tests/src/lib.rs	44
+tests/host/libsys-tests/src/log_tool.rs	5
+tests/host/libsys-tests/src/logd_keep.rs	6
+tests/host/libsys-tests/src/logd_stall.rs	4
+tests/host/libsys-tests/src/logd_store.rs	11
+tests/host/libsys-tests/src/trace_ring.rs	9
+tests/host/libsys-tests/src/typed.rs	47
+tests/host/stdrt-tests/tests/clock.rs	3
+tests/host/stdrt-tests/tests/entropy.rs	1
+tests/host/stdrt-tests/tests/fs.rs	3
+tests/host/stdrt-tests/tests/net.rs	13
+tests/host/stdrt-tests/tests/terminal.rs	3
+tests/host/stdrt-tests/tests/tls.rs	13
+tests/host/stdrt-tests/tests/trap.rs	1
+userspace/tests/sdktest/src/main.rs	4

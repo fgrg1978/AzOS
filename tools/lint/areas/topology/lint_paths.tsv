@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Paths of the lints of this area (tools/lint/lint_select.py): label, TAB, globs.
+neverallow presets	@kconfig @cargocore crates/core/topology/** crates/core/limits/** tests/host/topology-tests/** tests/host/gate-tools-tests/test_check_neverallow.py tools/build/kconfig_to_cargo.py tools/build/micro_topology.py @k2c @sigalg tools/build/kconfig_dropped.py tools/lint/check_presets.py tools/image/azos_records.py tools/sign/corrupt_sig.py tools/sign/device_provision.py tools/sign/gen_config_sig.py tools/sign/companion_pin_provision.py tools/sign/seed_provision.py tools/sign/sign_ota.py tools/gate/ci_cargo.py tools/gate/ci_check.sh tools/gate/gate_rows.py tools/gate/step_timeout.py tools/gate/step_timeout_selftest.sh tools/gate/step_timeouts.tsv

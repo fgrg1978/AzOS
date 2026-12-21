@@ -83,6 +83,8 @@ personality-state = []
 # Gate canary (`personality_state_tests`): `Task::personality` reads the
 # state word as the id.
 personality-state-read-by-sched = []
+# Gate canary of `Task::exchange_tid`: both TIDs stay; `exec_exchanges_the_two_tids` must go red.
+tid-exchange-canary = []
 # Gate canary (`personality_state_tests`): a hosted task's program is refused
 # in the native word.
 hosted-refusal-native-word-canary = []

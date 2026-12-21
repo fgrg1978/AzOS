@@ -78,7 +78,7 @@ general-purpose register zero except its stack pointer (and, on x86_64,
 `rcx` and `r11` as `sysret` defines them).
 
 Source: `crates/core/abi/src/syscall_nr.rs` (module documentation, `REG_*`
-constants), `config/kernel/Kconfig.ipc` (`SYSCALL_LEAN_ENTRY`).
+constants), `crates/core/ipc/Kconfig.ipc` (`SYSCALL_LEAN_ENTRY`).
 
 ## The syscall table
 
@@ -97,8 +97,8 @@ hart to another task). See [Cases](#cases-entry-counters-and-the-pledge).
 | 1 | `SYS_CAP_INFO` | handles | A | Query what the caller holds without using it: `CAP_INFO_LOOKUP` (find a handle by type and resource), `CAP_INFO_QUERY` (type, rights, badge, expiry of a handle), `CAP_INFO_ENDPOINT` (the handle on the endpoint named `endpoint.<name>` holding the rights asked for and none of those refused; `NotFound` no such grant in the caller's row, `CapStale` granted and not held), `CAP_INFO_LAUNCH` (the caller's `Cap<Launch>` on a target named by its image name or `pkg.` and a package id; `NotFound` none held). |
 | 2 | `SYS_CAP_CLOSE` | handles | A | Delete a handle and release what it names, by type. Only the caller's own slot goes: copies made from it stay alive (`SYS_CAP_REVOKE` takes them back). A second close is `CapStale`. |
 | 3 | `SYS_CAP_DERIVE` | handles | A | From an endpoint handle with `DUP`: mint a child with a subset of the rights, a non-zero badge and an expiry. A kernel-hosted endpoint refuses. |
-| 4 | `SYS_CAP_REVOKE` | handles | A | Revoke everything derived from a handle and keep it; returns the replacement handle (the old value is stale). |
-| 5 | `SYS_SPAWN_EX` | domain | A | Start the bytes at a path (`a2`) under the profile and topology row bound to their digest, by the `Cap<Launch>` handle in `a0` (`EXEC`; found with `CAP_INFO_LAUNCH`): a word that is no such handle is `CapStale`, `CapKind` or `CapPerms`, and the grant must be on the image or on the signed package that carries it; the answer is one `exec-grant` decision record. AzOS-micro starts the row the grant names (`a1 = a2 = 0`). Optional `SpawnReq` block (`crates/core/abi/src/ushell.rs`): argv, environment, working directory, a move list of up to 8 entries (file handles, a pipe's region, the console, or a badged endpoint call capability moved with the call right alone into a row whose `receives` names the endpoint: `Move::kind`, version 2), and the flags `SPAWN_F_DIE_WITH_PARENT`, `SPAWN_F_CONSOLE_IN` (lend console input to a Linux child) and `SPAWN_F_USER` (the child is a logged-in user's session; spends the caller's login grant). The block is in/out (version 3): the kernel writes a `ty::DOMAIN` handle to the child's Domain (`READ \| WRITE`) into `SpawnReq::domain_cap` before the child runs, so the block must be writable memory (`-EFAULT` otherwise, nothing created). Returns the child's TID. |
+| 4 | `SYS_CAP_REVOKE` | handles | A | Revoke everything derived from a handle and keep it; returns the replacement handle (the old value is stale). It returns after the sweep that frees the subtree has run every hook it owes. When another hart's sweep has not finished them the revoke stands and the answer is the replacement handle with `CAP_REVOKE_PENDING` (bit 32) set; libsys installs the replacement either way and reports `Revoked::Pending`. |
+| 5 | `SYS_SPAWN_EX` | domain | A | Start the bytes at a path (`a2`) under the profile and topology row bound to their digest, by the `Cap<Launch>` handle in `a0` (`EXEC`; found with `CAP_INFO_LAUNCH`): a word that is no such handle is `CapStale`, `CapKind` or `CapPerms`, and the grant must be on the image or on the signed package that carries it; the answer is one `exec-grant` decision record. AzOS-micro starts the row the grant names (`a1 = a2 = 0`). Optional `SpawnReq` block (`crates/core/abi/src/ushell.rs`): argv, environment, working directory, a move list of up to 8 entries (file handles, a pipe's region, the console, or a badged endpoint call capability moved with the call right alone into a row whose `receives` names the endpoint: `Move::kind`: `MOVE_KIND_HANDLE` 0, `MOVE_KIND_ENDPOINT` 1), and the flags `SPAWN_F_DIE_WITH_PARENT`, `SPAWN_F_CONSOLE_IN` (lend console input to a Linux child) and `SPAWN_F_USER` (the child is a logged-in user's session; spends the caller's login grant). The block is in/out (`SpawnReq` 1.0): the kernel writes a `ty::DOMAIN` handle to the child's Domain (`READ \| WRITE`) into `SpawnReq::domain_cap` before the child runs, so the block must be writable memory (`Fault` otherwise, nothing created). Returns the child's TID. |
 | 6 | `SYS_THREAD_CREATE` | domain | A | New thread of the calling process: entry, stack top, argument, clear-tid word address, thread pointer (0 starts the thread with a zero one, on every ISA). Returns its `Cap<Thread>` (no number names a thread; `TableFull` and the thread is not started when no slot is free). At most `GROUP_THREADS_MAX` (16) threads per process and `GROUPS_MAX` (8) multi-thread processes. |
 | 7 | `SYS_THREAD_EXIT` | domain | A | End only the calling thread. Does not return. |
 | 8 | `SYS_EXIT` | domain | A | End the whole process with the code in `a0`, masked to 16 bits: its exit note is `Exited(a0 & 0xffff)` (`exit_note`). Does not return. |
@@ -106,7 +106,7 @@ hart to another task). See [Cases](#cases-entry-counters-and-the-pledge).
 | 10 | `SYS_GETPID` | domain | A | The caller's process id. Answered before the dispatch table. |
 | 11 | `SYS_YIELD` | time, sched | B | Give the hart to another ready task of the same or higher priority. Answered before the dispatch table. |
 | 12 | `SYS_SLEEP_UNTIL` | time, sched | B | Block until an absolute deadline in nanoseconds (or, with `SLEEP_RELATIVE` in `a1`, for a duration). Returns 0 after blocking, 1 if the deadline had already passed. |
-| 13 | `SYS_SCHEDCTL` | time, sched | A | Set class (`SCHEDCTL_CLASS_DL`, `_RT`, `_FAIR`), priority and deadline reservation; or, with `SCHEDCTL_HINT_QOS`, a QoS hint (`QOS_DEFAULT`, `QOS_LATENCY`, `QOS_THROUGHPUT`, `QOS_BACKGROUND`). `a0` the target: 0 for the caller, or a `Cap<Thread>` / `Cap<Domain>` with `WRITE` (a `Cap<Domain>`, or a `Cap<Thread>` that names another task than the caller, is `Refused`; another handle kind is `CapKind`; no task id). RT and DL, and a Fair priority more favoured than the caller's base priority, need a `time` endpoint capability with `WRITE`; a needed warrant word wider than 32 bits is `Invalid`. |
+| 13 | `SYS_SCHEDCTL` | time, sched | A | Set class (`SCHEDCTL_CLASS_DL`, `_RT`, `_FAIR`), priority and deadline reservation; or, with `SCHEDCTL_HINT_QOS`, a QoS hint (`QOS_DEFAULT`, `QOS_LATENCY`, `QOS_THROUGHPUT`, `QOS_BACKGROUND`). `a0` the target: 0 for the caller, or a `Cap<Thread>` / `Cap<Domain>` with `WRITE` (a `Cap<Domain>`, or a `Cap<Thread>` that names another task than the caller, is `Refused`; another handle kind is `CapKind`; no task id). RT declares a budget (`a3`, µs) and a period (`a4`, µs, deadline = period) and DL a reservation the same way; RT and DL, and a Fair priority more favoured than the caller's base priority, need a `time` endpoint capability with `WRITE`; a needed warrant word wider than 32 bits is `Invalid`. |
 | 14 | `SYS_MO_CREATE` | memory | A | Create a memory object of `a0` pages and mint a `Cap<Shm>`. `a1` is the creation word (access mode, kind, attributes, clone). |
 | 15 | `SYS_MO_MAP` | memory | A | Map a `Cap<Shm>` (or, with handle 0, anonymous memory) into the caller; or change the protection of a mapping (`SHM_MAP_OP_PROTECT`). Returns the address. |
 | 16 | `SYS_MO_UNMAP` | memory | A | Unmap a region and give back the caller's references (the capability is revoked), or unmap an anonymous range. |
@@ -153,7 +153,7 @@ is listed under the case that makes it a syscall at all (authority). Device
 access and copies between address spaces are ops of `SYS_INVOKE`, so they are
 counted under its case.
 
-The trap prologue (`kernel/src/trap/syscall.rs`) calls
+The trap prologue (`crates/core/syscall/src/trap/syscall.rs`) calls
 `azos_sched::domain::count_entry` for each native entry, passing the case
 (0 for a Linux-personality call). Each Domain keeps `ENTRY_SLOTS` (`CASES + 1`)
 relaxed counters, slot 0 for the calls with no case; `entries()` reads them.
@@ -176,7 +176,7 @@ owner's seccomp profile.
 
 Source: `crates/core/abi/src/syscall_nr.rs`, `crates/core/abi/src/invoke.rs`
 (`pledge_bit`, `PLEDGE_*`), `crates/core/sched/src/domain.rs`,
-`kernel/src/trap/syscall.rs`, `crates/core/ipc/src/io_ring.rs`,
+`crates/core/syscall/src/trap/syscall.rs`, `crates/core/ipc/src/io_ring.rs`,
 `tools/lint/trap_lint.py`.
 
 ## Handles
@@ -340,7 +340,7 @@ where the source states them.
 | `NODE_LISTEN` | 0x680E | NET | Listen on a TCP socket at the port a `NODE_BIND` gave it; `Again` while containment is armed. Needs `WRITE`. |
 | `NODE_ACCEPT` | 0x680F | NET | Take one established connection as a new `ty::SOCKET` handle (`READ\|WRITE`); `Again` when none waits. Non-blocking. Needs `READ`. |
 | `NODE_OPENAT` | 0x650C | FS_OPEN | Open a name beneath a held directory handle; absolute names and `..` above the directory are refused. A write-mode open also needs a held tree with `WRITE` that covers the result. |
-| `NODE_MMAP` | 0x630D | CTL | Map a file (shared or private) from the page cache; `PROT_EXEC` is never allowed. |
+| `NODE_MMAP` | 0x630D | CTL | Map a file (shared or private) from the page cache; `Prot` has no execute bit, so a file mapping is never executable. |
 | `DOMAIN_SET_CLEAR_TID` | 0x5332 | CTL | Name the 32-bit word (`w0`, 4-aligned, 0: none) the calling thread's end clears and futex-wakes, as `SYS_THREAD_CREATE`'s `ctid` does for a new thread. |
 | `DOMAIN_INFO` | 0x5034 | READ | Describe a child Domain held as `ty::DOMAIN`: members and depth, pages used and limit, flags (`DOMAIN_INFO_F_SECURITY_BOUNDARY`) and partition, user root. Needs `READ`; `CapStale` once the Domain ended; `Unsupported` without Kconfig `DOMAIN_CAP`. |
 | `DOMAIN_NARROW` | 0x5335 | CTL | Narrow a child Domain held as `ty::DOMAIN`, one way: `w0` bits to forbid (`DOMAIN_NARROW_NO_ENDPOINTS`, `_NO_PORTS`), `w1` the MemObj ceiling in pages, `w2` the frame page limit (0: leave). The creation limits bind the child and every Domain beneath it and survive an exec; the page limit holds the child and each Domain created beneath it afterwards, each on its own; a ceiling or limit above the one in force is `Denied` and changes nothing. Needs `WRITE`; `Unsupported` without Kconfig `DOMAIN_CAP`. |
@@ -598,9 +598,17 @@ offsets both sides read; a field moved in one fails the build of the other.
 | 56 | u64 | `ticks_base` | `VDSO_TICKS_BASE_OFFSET` |
 | 64 | u64 | `counter_mult` | `VDSO_COUNTER_MULT_OFFSET`, 32.32 fixed point |
 | 72 | u64 | `hwcap2` | `VDSO_HWCAP2_OFFSET`, overflow word; no bit defined |
-| 80 | u32 | `layout_version` | `VDSO_LAYOUT_VERSION` (1.0 as its word, major in bits 0..16, minor in 16..32) |
+| 80 | u32 | `layout_version` | `VDSO_LAYOUT_VERSION` (1.1 as its word, major in bits 0..16, minor in 16..32) |
 | 84 | u32 | `abi_version` | `ABI_VERSION` (`ABI`, 1.0, as its word) |
 | 88 | 32 B | `clock` | `ClockWords`: generation u32, pad u32, `real`, `tai`, `boot` (u64 each) |
+| 120 | u64 | `rng_gen` | Kernel generator generation. A reseed or VM clone notice advances it. |
+| 128 | u32 | `rng_flags` | Bit 0 (`VDSO_RNG_READY`) indicates a seeded pool. Reserved bits read zero. |
+
+Layout 1.1 appends the RNG words outside the timer seqlock. The kernel publishes
+the generation before the ready flag. Acquire-load the flags first, then the
+generation. A reader that sees ready observes at least the first credited
+generation. A process must rekey if its saved generation differs. Both words
+are zero before the first generator update.
 
 `flags`, `timebase_hz`, `hwcap`, the counter scale, `hwcap2`, `layout_version`
 and `abi_version` are written once during boot before the first user task and
@@ -771,7 +779,7 @@ minor no newer than its own.
 A package's `abi` (`crates/core/pkg`) is the same word, admitted by the same
 rule.
 
-The vDSO page has its own layout version (`VDSO_LAYOUT`, 1.0), separate from
+The vDSO page has its own layout version (`VDSO_LAYOUT`, 1.1), separate from
 `ABI`.
 
 Source: `crates/core/abi/src/lib.rs`, `crates/core/abi/src/version.rs`,
@@ -802,7 +810,7 @@ major.
 | `SpawnReq`, `StartupBlock` | 1.0, 1.0 | `abi::ushell` |
 | io_ring page | 1.0 | `abi::io_ring` |
 | `MsgDesc` | 1.0 | `abi::ipc_msg` |
-| vDSO page, per-task page | `VDSO_LAYOUT` 1.0, `VDSO_TASK` 1.0 | `abi::vdso` |
+| vDSO page, per-task page | `VDSO_LAYOUT` 1.1, `VDSO_TASK` 1.0 | `abi::vdso` |
 | ELF note | type 2, the `ABI` word | `abi` |
 | IDL interfaces | each its `level` (the minor of its methods) | `#[azos_interface]` |
 | record region | 1.0 | `azos_rings::region::record` |
@@ -812,7 +820,7 @@ major.
 | e-stop frame | 1.0 | `azos_actuation::estop_ingress` |
 | package container, index, index body | 1.0, 1.0, 1.0 | `azos_pkg` |
 | OTA header, delta | 1.0, 1.0 | `azos_ota` |
-| `CAPS.TOML` | 1.1 (`format`, `format_minor`) | `azos_topology::parser` |
+| `CAPS.TOML` | 1.2 (`format`, `format_minor`) | `azos_topology::parser` |
 | `CONFIG.SIG` sidecar | 1.0 | `azos_topology::verify` |
 | extension contract | `API_LEVEL` 1, `API_MINOR` 0 | `azos_ext_api` |
 | lx host ABI | 1.0 | `lxsrv`, `crates/drivers/lx/HOST_ABI` |
@@ -838,6 +846,39 @@ a build contains; a running program sees a build's choices only through the
 ABI surfaces (an op that answers `Unsupported`, the vDSO's capability
 words, what `SYS_CAP_INFO` finds), never a symbol's name. Both are reported,
 not refused.
+
+## Native process start
+
+The seeded entry contract for a fresh native image uses two register words.
+
+| RISC-V | AArch64 | x86-64 | Value |
+|---|---|---|---|
+| `a1` | `x1` | `rsi` | User address of the `StartupBlock`, or zero when absent. |
+| `a2` | `x2` | `rdx` | Tagged user address of the per-process seed slot, or zero when absent. |
+
+The slot holds `START_SEED_BYTES` (16) writable bytes at the top of the
+initial stack, on a 16-byte boundary at or above the entry stack pointer.
+Bit 0 (`START_SEED_STRONG`) is set only if the kernel pool was seeded at
+the draw. A weak draw is unsuitable for secrets. The process clears bit 0
+to recover the address, copies the bytes, and wipes the slot. Receiving
+these bytes requires no Entropy capability.
+
+The native libsys entry saves the seed with the vDSO generation it observed.
+`rand::fill` requires strong bytes, while `rand::fill_any` reports whether
+its draw was strong. A changed generation invalidates even an unused startup
+seed. A rekey looks up the process's held Entropy endpoint and requests a
+fresh key only when the ready bit is set. A steady generation needs no IPC.
+If the generation changes during expansion, libsys clears the output and
+returns `Busy` for the caller to retry.
+
+Native spawn and exec each draw a fresh seed before publishing the image.
+A failed copy refuses the image. Native thread creation has its own register
+contract. Linux images receive their 16 startup bytes through the
+`AT_RANDOM` auxiliary vector entry. Each Linux spawn or exec draws those
+bytes from the kernel RNG. A missing source refuses the image under every
+posture. An unseeded draw refuses it when `ENTROPY_UNSEEDED_FAIL_CLOSED`
+is enabled. In either case the in-kernel Linux `execve` returns `EAGAIN`
+and the caller keeps its current image.
 
 ## Other shared definitions
 

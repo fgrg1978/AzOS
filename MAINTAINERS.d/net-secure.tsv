@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# net-secure: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+tests/host/tls-tests/**	net-secure
+tests/host/quic-tests/**	net-secure
+tests/host/sshd-tests/**	net-secure
+userspace/lib/tls/**	net-secure
+userspace/lib/tls-probe/**	net-secure
+userspace/lib/quic/**	net-secure
+userspace/services/sshd/**	net-secure
+tools/gate/rows/net-secure.{sh,tsv,d/**}	net-secure
+tools/lint/areas/net-secure/**	net-secure

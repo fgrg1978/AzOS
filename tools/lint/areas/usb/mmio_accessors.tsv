@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# tools/lint/mmio_accessors.py: the raw volatile accesses of the tree, per file:
+# <count><TAB><file><TAB><what they touch>. Edited by hand: memory, or a device
+# register the ISA crate or the EL2 monitor reaches itself; a driver's register
+# goes through azos_drvkit::Mmio instead.
+4	crates/drivers/usb/src/hw.rs	DmaBuf, RAM the controller also writes
+2	crates/drivers/usb/src/ring3/layout.rs	the region's header words, in RAM the kernel shares with the driver
+1	crates/drivers/usb/src/ring3/port.rs	the window's zeroing, in the same shared RAM

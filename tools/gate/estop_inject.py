@@ -10,7 +10,7 @@ channel: every datagram on it is one Ethernet frame. This tool sits on the
 other end, with the board seed the row wrote into the image, and plays the
 station. Both sequences first wait for the robot's STATUS (EtherType 0x88B5,
 kind 0x81) and check its tag under the stop key derived from the seed, as the
-kernel does: root = HKDF(salt "azos keystore root v1", seed, "boot"),
+kernel does: root = HKDF(salt "azos board seed v1", seed, "keystore"),
 key = HKDF(salt "AZOS-ESTOP-KEY-v1", root, device id) (the image's device
 record, `--device-id`; the all-zero id of a development image without one).
 
@@ -62,7 +62,7 @@ import time
 ETH_TYPE = 0x88B5
 TAG_CONTEXT = b"AZOS-ESTOP-v1"
 KEY_CONTEXT = b"AZOS-ESTOP-KEY-v1"
-ROOT_LABEL = b"azos keystore root v1"
+SEED_SALT = b"azos board seed v1"
 STOP, HEARTBEAT, RELEASE, STATUS = 1, 2, 3, 0x81
 STATUS_LEN = 56
 RELEASE_CONTEXT = b"AZOS-RELEASE-v3"
@@ -177,7 +177,7 @@ def main():
     if len(device) != 16:
         print("estop-inject: FAIL --device-id is not 16 bytes")
         return 2
-    key = hkdf(KEY_CONTEXT, hkdf(ROOT_LABEL, seed, b"boot"), device)
+    key = hkdf(KEY_CONTEXT, hkdf(SEED_SALT, seed, b"keystore"), device)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(("127.0.0.1", a.listen))
     st = Station(sock, ("127.0.0.1", a.qemu), key, device)

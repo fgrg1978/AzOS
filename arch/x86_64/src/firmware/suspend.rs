@@ -18,6 +18,6 @@ pub fn s3_available(fadt: Option<&Fadt>) -> Result<(), SystemSuspendMissing> {
     if f.pm1a_cnt == 0 {
         return Err(SystemSuspendMissing::NoPm1Control);
     }
-    // `\_S3` is in the DSDT, and the DSDT is AML.
+    // `\_S3` lives in the DSDT, which is AML, so there is nothing to read here.
     Err(SystemSuspendMissing::NoAml)
 }

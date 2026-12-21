@@ -665,10 +665,10 @@ impl Env {
         self.clock.now_ns()
     }
 
-    fn left(&mut self, deadline: Jiffies) -> Jiffies {
+    fn left(&mut self, deadline: Jiffies, timeout: Jiffies) -> Jiffies {
         self.clock.refresh();
         let d = deadline.wrapping_sub(self.clock.jiffies()) as i64;
-        d.max(0) as u64
+        (d.max(0) as u64).min(timeout)
     }
 
     /// Back to the loop; returns when the loop resumes this task.
@@ -834,7 +834,7 @@ impl Env {
         let i = self.need_task()?;
         let forever = timeout >= MAX_SCHEDULE_TIMEOUT;
         self.clock.refresh();
-        let deadline = self.clock.jiffies().wrapping_add(timeout.min(timer::MAX_JIFFY_OFFSET));
+        let deadline = self.clock.jiffies_after(timeout);
         if !core::mem::replace(&mut self.tasks.slots[i].sleeping, false) {
             self.yield_task();
         } else {
@@ -842,7 +842,7 @@ impl Env {
             let at = (!forever).then(|| self.clock.deadline_ns(deadline));
             self.block(0, at, seq);
         }
-        Ok(if forever { MAX_SCHEDULE_TIMEOUT } else { self.left(deadline) })
+        Ok(if forever { MAX_SCHEDULE_TIMEOUT } else { self.left(deadline, timeout) })
     }
 
     /// `cond_resched()`: let every other runnable task run first.
@@ -901,10 +901,10 @@ impl Env {
     ) -> Result<Jiffies, LockError> {
         self.check_sleep()?;
         self.clock.refresh();
-        let deadline = self.clock.jiffies().wrapping_add(timeout.min(timer::MAX_JIFFY_OFFSET));
+        let deadline = self.clock.jiffies_after(timeout);
         let mut seq = None;
         loop {
-            let left = self.left(deadline);
+            let left = self.left(deadline, timeout);
             if cond(self) {
                 return Ok(left.max(1));
             }
@@ -1004,10 +1004,10 @@ impl Env {
         self.check_sleep()?;
         let forever = timeout >= MAX_SCHEDULE_TIMEOUT;
         self.clock.refresh();
-        let deadline = self.clock.jiffies().wrapping_add(timeout.min(timer::MAX_JIFFY_OFFSET));
+        let deadline = self.clock.jiffies_after(timeout);
         let mut seq = None;
         loop {
-            let left = if forever { MAX_SCHEDULE_TIMEOUT } else { self.left(deadline) };
+            let left = if forever { MAX_SCHEDULE_TIMEOUT } else { self.left(deadline, timeout) };
             if c.try_wait() {
                 return Ok(left.max(1));
             }
@@ -1090,7 +1090,7 @@ impl Env {
         if !self.work.mark_delayed(w)? {
             return Ok(false);
         }
-        let at = self.clock.jiffies().wrapping_add(delay.min(timer::MAX_JIFFY_OFFSET));
+        let at = self.clock.jiffies_after(delay);
         self.timers.mod_timer(t, at)?;
         Ok(true)
     }
@@ -1450,6 +1450,18 @@ mod tests {
     }
 
     #[test]
+    fn delayed_work_queued_between_jiffies_waits_the_full_delay() {
+        let mut e = env();
+        let w = e.init_delayed_work(w_note, 7).unwrap();
+        e.run_once(MS);
+        assert_eq!(e.queue_delayed_work(w, 3), Ok(true));
+        assert_eq!(e.run_once(12 * MS), Some(4 * J));
+        assert_eq!(e.user, 0, "not at the jiffy the floor would have chosen");
+        assert_eq!(e.run_once(4 * J), None);
+        assert_eq!(e.user, 7);
+    }
+
+    #[test]
     fn delayed_work_runs_in_the_pass_its_timer_fires() {
         let mut e = env();
         let w = e.init_delayed_work(w_note, 7).unwrap();
@@ -1747,6 +1759,48 @@ mod tests {
         assert_eq!(e.tasks.state(FIRST_KTHREAD), Some(TaskState::Sleeping(20 * J)));
         assert_eq!(e.run_once(14 * J), None);
         assert_eq!(take_log(), vec![0, 6], "timeout → 0; completed at 14 of 20 → 6 left");
+    }
+
+    #[test]
+    fn a_timeout_armed_between_jiffies_never_ends_before_it_is_due() {
+        fn kt(e: &mut Env, which: usize) -> i32 {
+            let o = objs();
+            match which {
+                0 => drop(e.wait_for_completion_timeout(&o.c, 3).ok()),
+                1 => drop(e.wait_event_timeout(&o.wq, |_| false, 3).ok()),
+                _ => {
+                    e.set_current_state(CurrentState::Sleeping);
+                    let _ = e.schedule_timeout(3);
+                }
+            }
+            log(e.clock.now_ns());
+            0
+        }
+        let mut e = env();
+        for which in 0..3 {
+            e.kthread_run(kt, which).unwrap();
+        }
+        assert_eq!(e.run_once(MS), Some(MS + 3 * J + J - MS % J), "three jiffies from the next jiffy boundary");
+        assert_eq!(e.run_once(12 * MS), Some(4 * J), "a floor-based deadline would have ended here");
+        assert!(take_log().is_empty());
+        assert_eq!(drain(&mut e, 4 * J), 4 * J);
+        assert_eq!(take_log(), vec![4 * J; 3]);
+    }
+
+    #[test]
+    fn the_jiffies_left_never_exceed_the_timeout() {
+        fn kt(e: &mut Env, _: usize) -> i32 {
+            let o = objs();
+            log(e.wait_for_completion_timeout(&o.c, 3).unwrap());
+            log(e.wait_event_timeout(&o.wq, |_| o.flag.get(), 3).unwrap());
+            0
+        }
+        let mut e = env();
+        e.kthread_run(kt, 0).unwrap();
+        objs().flag.set(true);
+        e.complete(&objs().c);
+        e.run_once(MS);
+        assert_eq!(take_log(), vec![3, 3]);
     }
 
     #[test]
@@ -2128,7 +2182,7 @@ mod tests {
     }
 
     #[test]
-    fn device_probe_can_use_the_whole_env() {
+    fn probe_uses_whole_env() {
         fn probe(e: &mut Env, h: DeviceHandle) -> i32 {
             if e.user == 0 {
                 return -EPROBE_DEFER;
@@ -2155,7 +2209,7 @@ mod tests {
     }
 
     #[test]
-    fn a_probe_that_sleeps_runs_in_the_task_that_added_the_device() {
+    fn sleeping_probe_runs_in_adder() {
         fn probe(e: &mut Env, _: DeviceHandle) -> i32 {
             match e.msleep(2) {
                 Ok(()) => 0,
@@ -2180,7 +2234,7 @@ mod tests {
     }
 
     #[test]
-    fn dummy_hits_are_counted_and_logged_once() {
+    fn dummy_hits_counted_logged_once() {
         let mut e = env();
         e.dummy_hit("clk_prepare");
         e.dummy_hit("clk_prepare");

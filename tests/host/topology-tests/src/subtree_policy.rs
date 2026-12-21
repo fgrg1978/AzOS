@@ -10,6 +10,10 @@ fn the_default_topology_limits_the_shells_jobs() {
     let t = default_minimal();
     assert_eq!(t.admission_check(), Ok(()), "a `domain` that names no task row is refused at admission");
     let rows: Vec<_> = t.policies().iter().filter(|p| p.domain.as_bytes() == b"SH.ELF").collect();
+    if crate::optional_row(&t, b"SH.ELF", azos_limits::USERSPACE_SH).is_none() {
+        assert!(rows.is_empty(), "a `subtree` row for a shell this configuration does not ship");
+        return;
+    }
     assert_eq!(rows.len(), 1, "one `subtree` row for the shell");
     let p = rows[0];
     assert_eq!(p.name.as_str(), "shjobs");
@@ -30,6 +34,7 @@ fn the_shell_row_survives_emit_and_parse() {
     let mut caps = String::new();
     emit_caps(&t, &Binding::default(), &mut caps).expect("CAPS.TOM");
     assert!(
+        !azos_limits::USERSPACE_SH ||
         caps.contains("[policy.shjobs]\ndomain = \"SH.ELF\"\nscope = \"subtree\"\ncreate_endpoints = false\ncreate_ports = false\n"),
         "{caps}"
     );

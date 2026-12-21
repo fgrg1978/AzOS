@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# gate-slot: api_surface_lint 100
+# The ring-3 image cache of a rows run (tools/gate/ci_cargo.py): every input, edited, rebuilds.
+lint "gate image cache" && { printf "  %-26s" "gate image cache..."; if out="$(python3 tools/gate/ci_cargo.py --self-test 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
+# gate-slot: facade_bypass 390
+# The gate's row manifest (tools/gate/gate_rows.py --check: every row listed, its deps cover what it
+# reads) and the diff-to-rows map that reads it (tools/gate/rows_for_diff.py), after their canaries.
+# The same check enforces private artifact paths for par rows.
+lint "gate rows manifest" && { printf "  %-26s" "gate rows manifest..."; if out="$(python3 tools/gate/rows_for_diff.py --self-test 2>&1 && python3 tools/gate/gate_rows.py --self-test 2>&1 && python3 -B tests/host/gate-tools-tests/test_row_dir.py 2>&1 && python3 -B tests/host/gate-tools-tests/test_rtc3_config.py 2>&1 && python3 tools/gate/gate_rows.py --check 2>&1 && python3 tools/lint/test_topology_split_deps.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | grep -v ': ok' | sed 's/^/      /'; fi; }
+# gate-slot: facade_bypass 400
+# The gate script is generated (tools/gate/gen_driver.py): its generator's self-test, and the file equals what the generator writes.
+lint "gate driver generated" && { printf "  %-26s" "gate driver generated..."; if out="$(python3 tools/gate/gen_driver.py --self-test 2>&1 && python3 tools/gate/driver_equiv.py --self-test 2>&1 && python3 tools/gate/gen_driver.py --check 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | grep -v ': ok' | sed 's/^/      /'; fi; }
+
+# gate-slot: facade_bypass 410
+# The clean-console judge (tools/gate/console_judge.py: its classes and allowlist, tools/gate/console_allow.tsv: every
+# row-specific entry names a row of the manifest) and the `make defconfig` menu with its green cells
+# (tools/build/defconfig_menu.py: each names a gate row that exists).
+lint "console judge lint" && { printf "  %-26s" "console judge lint..."; if out="$(python3 tools/gate/console_judge.py --self-test 2>&1 && python3 tools/gate/console_judge.py check 2>&1 && python3 tools/build/defconfig_menu.py --self-test 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
+# gate-slot: facade_bypass 420
+lint "skip allowlist lint" && { printf "  %-26s" "skip allowlist lint..."; if out="$(python3 tools/gate/skip_allow.py --self-test 2>&1 && python3 tools/gate/skip_allow.py lint 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
+# gate-slot: facade_bypass 430
+lint "executed-rows ledger lint" && { printf "  %-26s" "executed-rows ledger lint..."; if out="$(python3 tools/gate/ledger_check.py --self-test 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
+

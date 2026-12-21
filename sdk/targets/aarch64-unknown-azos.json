@@ -9,6 +9,7 @@
   "eh-frame-header": false,
   "executables": true,
   "features": "+v8a,+strict-align,+neon",
+  "link-script": "ENTRY(_azos_entry)\n",
   "linker": "rust-lld",
   "linker-flavor": "gnu-lld",
   "llvm-target": "aarch64-unknown-none",

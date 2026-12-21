@@ -1,38 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Sockets: what `std::net` stands on (`sdk/std/sys/net/connection/azos.rs`).
-//!
-//! A socket is a `Cap<Socket>` handle (`DOMAIN_SOCKET` makes it, `SYS_CAP_CLOSE`
-//! ends it) and every call on it is one `invoke` op of the `Node` kind. There is
-//! no descriptor number and no `errno`; a failure is a negative native result,
-//! read into a [`Kind`] by [`netpure::kind_of`].
-//!
-//! **Blocking is a sleep, not a trap.** `NODE_RECV` and `NODE_RECVFROM` do not
-//! block (0 is "nothing yet" on a stream, `Again` on a datagram socket, where
-//! 0 is an empty datagram) and a full send window answers 0, so a blocking
-//! call polls, sleeping on the absolute sleep (`SYS_SLEEP_UNTIL`, the one way to
-//! wait) for the [`Backoff`] step between looks, never past its deadline. The
-//! timeouts and the nonblocking flag are this layer's: the kernel has none.
-//! Only `NODE_CONNECT` blocks inside the kernel (the handshake, bounded by the
-//! stack's own budget).
-//!
-//! **A handle is closed with no call in flight.** Every call holds the socket
-//! ([`Socket::hold`]) for the length of one `invoke` (never across a sleep) and
-//! [`Socket::close`] raises a flag that stops new holds, waits for the ones
-//! taken, and only then gives the handle back. A thread inside `recv` while
-//! another shuts the socket down therefore never sends or receives on a handle
-//! the table has handed to something else.
-//!
-//! **A listener** is a stream socket given a port by `NODE_BIND` and opened by
-//! `NODE_LISTEN` ([`Socket::listen`], one call for both: the stack's TCP bind
-//! only records the port, and a taken port shows at the listen). `NODE_ACCEPT`
-//! does not block (`Again` is "nobody waiting"), so [`Socket::accept`] polls
-//! as a receive does. The accepted socket's peer is not reported: the op
-//! answers only the new handle.
-//!
-//! **What the kernel does not offer** (each is named where a caller would
-//! reach it): a half-close, a socket's own address, the peer of an accepted
-//! connection, UDP over IPv6, and a resolver.
+//! Sockets are native capability handles. Blocking read, write, and accept poll with
+//! absolute sleeps in userspace. TCP connect waits in the kernel.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -44,32 +13,24 @@ use azos_abi::syscall_nr::SYS_CAP_CLOSE;
 
 pub use crate::netpure::{Addr as SockAddr, Kind as ErrKind};
 
-/// Set in [`Socket::busy`] once the socket is being closed: no call takes the
-/// handle any more.
 const CLOSING: u32 = 1 << 31;
-/// Tries at a free ephemeral port before a bind gives up.
 const BIND_TRIES: usize = 16;
 
-/// One socket: a TCP stream or a UDP datagram socket.
 pub struct Socket {
-    /// The `Cap<Socket>` handle; given back by [`Socket::close`] only.
     h: u32,
-    /// The calls holding the handle (low bits) and [`CLOSING`].
+    /// Low bits count active holds. [`CLOSING`] blocks new ones.
     busy: AtomicU32,
     stream: bool,
     connected: AtomicBool,
     nonblocking: AtomicBool,
-    /// `0`: no timeout (the nanoseconds of `std::time::Duration` otherwise).
+    /// Zero disables the timeout.
     read_timeout_ns: AtomicU64,
     write_timeout_ns: AtomicU64,
-    /// `shutdown(Read)` or `shutdown(Both)` happened: reads are at the end.
     read_shut: AtomicBool,
 }
 
 impl Socket {
-    /// A new, unconnected socket. `v6` makes an IPv6 one; the stack has no
-    /// UDP over IPv6, so a datagram socket there is `Unsupported` without
-    /// asking the kernel.
+    /// An IPv6 datagram socket is `Unsupported`.
     pub fn new(v6: bool, stream: bool) -> Result<Socket, Kind> {
         let kind = netpure::socket_kind(v6, stream).ok_or(Kind::Unsupported)?;
         let (h, _) = invoke(inv::DOMAIN_SELF.as_raw(), inv::DOMAIN_SOCKET, [kind.word(), 0, 0, 0]);
@@ -79,8 +40,6 @@ impl Socket {
         Ok(Socket::from_handle(h as u32, stream, false))
     }
 
-    /// The socket a handle names: a new one (`connected` false), or one
-    /// `NODE_ACCEPT` gave (a stream, connected).
     fn from_handle(h: u32, stream: bool, connected: bool) -> Socket {
         Socket {
             h,
@@ -94,7 +53,7 @@ impl Socket {
         }
     }
 
-    /// Take the handle for one call, or `None` once the socket is closing.
+    /// Take a hold. Drop it before sleeping so another thread can close the socket.
     fn hold(&self) -> Option<Held<'_>> {
         let mut s = self.busy.load(Ordering::Acquire);
         loop {
@@ -108,14 +67,11 @@ impl Socket {
         }
     }
 
-    /// `true` for a TCP socket.
     pub fn is_stream(&self) -> bool {
         self.stream
     }
 
-    /// Connect to `addr`. A stream socket returns when the handshake has
-    /// finished (or the stack's budget for it ran out: `ConnectionRefused`); a
-    /// datagram socket only fixes the peer, and the stack gives it a local port.
+    /// TCP waits out the handshake inside the stack's time budget. UDP sets the peer and takes a local port.
     pub fn connect(&self, addr: &Addr) -> Result<(), Kind> {
         let held = self.hold().ok_or(Kind::InvalidInput)?;
         let mut raw = [0u8; netpure::SOCKADDR_LEN];
@@ -128,10 +84,8 @@ impl Socket {
         Ok(())
     }
 
-    /// Bind to `addr`. Port 0 on a datagram socket draws one from the
-    /// ephemeral range (the stack's UDP bind keeps the port it is given); the
-    /// port bound is returned. A stream socket binds in [`listen`](Self::listen)
-    /// (`InvalidInput` here): binding one only serves a listener.
+    /// Bound UDP port. The stack binds the given port as-is, so port 0 gets an ephemeral
+    /// port here. TCP uses [`listen`](Self::listen).
     pub fn bind(&self, addr: &Addr) -> Result<u16, Kind> {
         if self.stream {
             return Err(Kind::InvalidInput);
@@ -153,10 +107,8 @@ impl Socket {
         Err(Kind::AddrNotAvailable)
     }
 
-    /// Listen on `addr`'s port with a stream socket (`NODE_BIND`, then
-    /// `NODE_LISTEN`); the port listened on is returned. Port 0 draws one from
-    /// the ephemeral range, and a draw another listener holds is drawn again.
-    /// A fixed port that is taken is `AddrInUse`.
+    /// Listening port. TCP notices a conflict at listen, so port 0 tries another ephemeral
+    /// port. A fixed port already taken is `AddrInUse`.
     pub fn listen(&self, addr: &Addr) -> Result<u16, Kind> {
         if !self.stream {
             return Err(Kind::InvalidInput);
@@ -182,9 +134,8 @@ impl Socket {
         Err(Kind::AddrInUse)
     }
 
-    /// Take one connection from a listening socket: a connected stream socket
-    /// the caller owns. Waits for one unless the socket is nonblocking
-    /// (`WouldBlock`); a listener has no timeout.
+    /// No timeout. A nonblocking listener with an empty queue returns `WouldBlock`.
+    /// The kernel returns only the new handle, not the peer address.
     pub fn accept(&self) -> Result<Socket, Kind> {
         let mut backoff = Backoff::new();
         loop {
@@ -202,7 +153,6 @@ impl Socket {
         }
     }
 
-    /// Join (`join`) or leave the IPv4 multicast `group` on a datagram socket.
     pub fn multicast_v4(&self, group: [u8; 4], join: bool) -> Result<(), Kind> {
         if self.stream {
             return Err(Kind::InvalidInput);
@@ -224,8 +174,7 @@ impl Socket {
         self.nonblocking.load(Ordering::Acquire)
     }
 
-    /// Set the read timeout (`None`: wait for ever). `Some(0)` is refused by
-    /// the caller (`std` makes it an error), not here.
+    /// `None` turns the timeout off. The caller rejects `Some(0)`.
     pub fn set_read_timeout_ns(&self, ns: Option<u64>) {
         self.read_timeout_ns.store(ns.unwrap_or(0), Ordering::Release);
     }
@@ -242,16 +191,11 @@ impl Socket {
         Some(self.write_timeout_ns.load(Ordering::Acquire)).filter(|&n| n != 0)
     }
 
-    /// Read into `buf`: bytes received, `Ok(0)` at the end of a stream (the
-    /// peer closed and nothing is left, or the read side was shut down).
-    ///
-    /// Nonblocking, or a read timeout that ran out, is `WouldBlock` (the
-    /// convention of the Unix `std`).
+    /// Stream EOF is `Ok(0)`. A nonblocking read, or one past its timeout, is `WouldBlock`.
     pub fn recv(&self, buf: &mut [u8]) -> Result<usize, Kind> {
         self.recv_inner(buf, None)
     }
 
-    /// [`recv`](Self::recv) on a datagram socket, with the sender's address.
     pub fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, Addr), Kind> {
         let mut from = None;
         let n = self.recv_inner(buf, Some(&mut from))?;
@@ -292,9 +236,7 @@ impl Socket {
         }
     }
 
-    /// Write `buf` to the connected peer: bytes accepted (a stream takes at most
-    /// one segment's worth per call, as a short `write` does anywhere; a
-    /// datagram is sent whole or refused).
+    /// A stream write may be short. A datagram has to fit in one send.
     pub fn send(&self, buf: &[u8]) -> Result<usize, Kind> {
         if !self.stream && !self.connected.load(Ordering::Acquire) {
             return Err(Kind::NotConnected);
@@ -302,7 +244,6 @@ impl Socket {
         self.send_inner(buf, None)
     }
 
-    /// Send a datagram to `to` (IPv4; a datagram socket has no other family).
     pub fn send_to(&self, buf: &[u8], to: &Addr) -> Result<usize, Kind> {
         if self.stream {
             return Err(Kind::InvalidInput);
@@ -317,8 +258,7 @@ impl Socket {
         if buf.is_empty() {
             return Ok(0);
         }
-        // The call clamps a longer buffer instead of refusing it: right for a
-        // stream (a short write), wrong for a datagram, which would be sent cut.
+        // The kernel clamps the length. An oversized datagram is rejected so it is not truncated.
         if !self.stream && buf.len() > netpure::SEND_MAX {
             return Err(Kind::InvalidInput);
         }
@@ -341,8 +281,7 @@ impl Socket {
             if r > 0 {
                 return Ok(r as usize);
             }
-            // 0 is a full send window; Again is degraded mode refusing a
-            // write while it is contained. Both end when the condition does.
+            // A full send window returns 0. Degraded mode can refuse a write with Again for a while.
             if r == 0 || (r < 0 && netpure::kind_of(r, op) == Kind::WouldBlock) {
                 self.wait(&mut backoff, deadline)?;
                 continue;
@@ -351,8 +290,6 @@ impl Socket {
         }
     }
 
-    /// One look found nothing: sleep a step, or end the wait (`WouldBlock`)
-    /// when the socket is nonblocking or the deadline has passed.
     fn wait(&self, backoff: &mut Backoff, deadline: Option<u64>) -> Result<(), Kind> {
         if self.nonblocking.load(Ordering::Acquire) {
             return Err(Kind::WouldBlock);
@@ -366,19 +303,13 @@ impl Socket {
         }
     }
 
-    /// `shutdown(Read)`: later reads see the end of the stream. The kernel has
-    /// no half-close op, so the sending side cannot be shut alone
-    /// (`Unsupported`); [`close`](Self::close) shuts both.
+    /// Later reads see EOF. The native ABI has no write-side half-close.
     pub fn shutdown_read(&self) {
         self.read_shut.store(true, Ordering::Release);
     }
 
-    /// `shutdown(Both)`: reads see the end of the stream, writes fail, and the
-    /// handle is closed (the stack sends its FIN as it frees the socket) once
-    /// the calls that hold it have returned. A call blocked in the kernel (a
-    /// connect waiting for its handshake) delays the close until it returns;
-    /// the waits of `recv` and `send` hold nothing, so they do not. The second
-    /// close of a socket, from any thread, does nothing.
+    /// Idempotent. Waits out active holds so a reused handle cannot be touched by an
+    /// earlier call. A pending TCP handshake can stall the close.
     pub fn close(&self) {
         self.read_shut.store(true, Ordering::Release);
         if self.busy.fetch_or(CLOSING, Ordering::AcqRel) & CLOSING != 0 {
@@ -394,7 +325,6 @@ impl Socket {
     }
 }
 
-/// One call's hold on a socket's handle (see [`Socket::hold`]); released on drop.
 struct Held<'a> {
     sock: &'a Socket,
 }
@@ -417,7 +347,7 @@ impl Drop for Socket {
     }
 }
 
-/// The interface's IPv4 address (`DOMAIN_NET_GETIP`), `0.0.0.0` before a lease.
+/// `0.0.0.0` until the interface has a lease.
 pub fn local_ip_v4() -> [u8; 4] {
     let (r, _) = invoke(inv::DOMAIN_SELF.as_raw(), inv::DOMAIN_NET_GETIP, [0; 4]);
     (r as u32).to_be_bytes()
@@ -425,11 +355,10 @@ pub fn local_ip_v4() -> [u8; 4] {
 
 fn random_ephemeral_port() -> u16 {
     let mut b = [0u8; 2];
-    if crate::alloc::fill_entropy(&mut b) {
+    if crate::entropy::fill_bytes(&mut b).is_ok() {
         netpure::ephemeral_port(u16::from_le_bytes(b))
     } else {
-        // No pool (a row without the entropy capability): the clock still
-        // differs between two tries.
+        // A refused draw falls back to the clock for the next port try.
         netpure::ephemeral_port(time::now_ns() as u16)
     }
 }

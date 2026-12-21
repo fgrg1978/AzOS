@@ -106,6 +106,10 @@ robust-list-canary = []
 eevdf-weight-canary = []
 eevdf-eligible-canary = []
 eevdf-fifo-canary = []
+# `tid_scan.rs`: a TID match is not confirmed after the acquire fence; the host test `a_reallocated_slot_never_matches` must go red.
+tid-noconfirm-canary = []
+# `Task::exchange_tid` leaves both TIDs where they were; `exec_exchanges_the_two_tids` (sched-wake-tests) must go red.
+tid-exchange-canary = []
 # `eevdf_tree.rs` host canary: a node's least `v` is never recomputed once linked.
 eevdf-tree-canary = []
 # The removal releases `queued` before unlinking the node: ktest `fair_unlink_keeps_the_claim`.
@@ -272,7 +276,7 @@ threads-private-table-canary = []
 # its Linux numbers are read against the native table. The gate's `linux:` rows
 # must fail with it. Never in a real build.
 # Kconfig PERSONALITY_LINUX: the Linux rows can be spawned and their robust list walked.
-personality-linux = ["dep:azos_linux_abi", "personality-state"]
+personality-linux = ["dep:azos_linux_abi", "personality-state", "azos_mm/sealed"]
 # A personality that keeps state per task is built (with personality-linux):
 # each task slot carries one word for it (`task::PersonalityState`), which the
 # scheduler stores and never reads. Off, the slot has none.
@@ -367,8 +371,17 @@ wake-attrib-canary = []
 # late overwrites words of a newer entry. Never in a real build.
 wake-ring-canary = []
 # Gate canaries. Never in a real build.
-# The RT band budget is off (cap 100 %): a runaway band task owns its hart.
-rt-band-canary = []
+# The band yields to a ready fair task again (the removed window throttle).
+rt-band-throttle-canary = []
+# A task holding a reservation does not pin its memory against reclaim.
+pin-reserved-canary = []
+# Gate canary, never in a build: a task that declares itself is not booked as the declared task running on its hart, so nothing charges it
+# (`rt::declare`; ktest `a_self_declared_spinner_is_demoted_and_cannot_declare_again`).
+rt-self-declare-unowned-canary = []
+# An overrun demotes every declared task of the hart, not the one that ran over.
+rt-demote-band-canary = []
+# The response-time analysis admits every declared set.
+rt-fp-admit-canary = ["azos_sched_core/rt-fp-admit-canary"]
 # Reservation tasks of one level are taken FIFO, not by deadline.
 rt-edf-canary = []
 # Gate canary: the class walk skips DL (`classes::DlClass::ON`), so a reservation

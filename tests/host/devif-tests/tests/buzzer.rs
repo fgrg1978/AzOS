@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Buzzer` interface: its wire form, its op table and the two stubs
-//! agreeing, which is what lets one caller serve both placements.
+//! `Buzzer` wire form, op table, and the two stubs agreeing, so one caller can serve both placements.
 
 use azos_devif::buzzer::{ENDPOINT, ENDPOINT_NAME};
 use azos_devif::{outcome, Buzzer, BuzzerCall, BuzzerClient, BuzzerDirect, BuzzerIdl, BuzzerPlaced, Out, BUZZER_ID};
@@ -37,10 +36,6 @@ impl Transport for &Loop<'_> {
     }
 }
 
-/// Every op is idempotent (a caller whose call a move between hosts lost may
-/// ask again), the table is the trait in order, and a request fits the four
-/// register words.
-///
 /// **Canary.** Drop `#[idempotent]` from `startup`: the flag assertion is red.
 #[test]
 fn the_op_table_is_the_trait_and_every_op_may_be_asked_again() {
@@ -54,8 +49,6 @@ fn the_op_table_is_the_trait_and_every_op_may_be_asked_again() {
     assert_eq!(BuzzerIdl::ID, BUZZER_ID);
 }
 
-/// The request is the header and the arguments; the reply is the status and
-/// the outcome code.
 #[test]
 fn the_wire_form_is_header_then_arguments() {
     let log = RefCell::new(Log::default());
@@ -70,8 +63,6 @@ fn the_wire_form_is_header_then_arguments() {
     assert_eq!(log.borrow().0, [("tone", 440, 50), ("alert", 0, 0)]);
 }
 
-/// One `BuzzerPlaced` is either host: the same calls reach the same
-/// implementation whether it is in this address space or behind a message.
 #[test]
 fn the_placed_stub_reaches_the_same_driver_in_either_host() {
     fn all<C: BuzzerCall>(c: &mut C) -> Result<(), IdlError> {
@@ -99,12 +90,7 @@ fn the_placed_stub_reaches_the_same_driver_in_either_host() {
     assert_eq!(lp.sent.get(), 5, "one message per call");
 }
 
-/// The kernel finds the endpoint by the name a topology grant `endpoint.<name>`
-/// gives it in the pool (`cap_seed::declare_topology_endpoint` strips the
-/// prefix): the two spellings are one name.
-///
-/// **Canary.** Change `ENDPOINT_NAME`: red. A kernel that asked the pool for the
-/// full dotted spelling would create a second endpoint nobody serves.
+/// **Canary.** Change `ENDPOINT_NAME`: red. A kernel that asked the pool for the full dotted spelling would create a second endpoint nobody serves.
 #[test]
 fn the_pool_name_is_the_topology_name_without_its_prefix() {
     assert_eq!(ENDPOINT.strip_prefix("endpoint."), Some(ENDPOINT_NAME));

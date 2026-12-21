@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for azos_scsi.
-//!
-//! The initiator builds what the target decodes; each test drives one end
-//! against the other, so a field moved on one side goes red here.
+//! The initiator builds what the target decodes, so a field moved on one side goes red here.
 
 #[cfg(test)]
 mod tests {
@@ -35,7 +32,6 @@ mod tests {
         }
     }
 
-    /// Run `cdb` on the target and return the bytes it answers.
     fn answer(cdb: &Cdb, disk: &mut Disk, sense: &mut Sense) -> Vec<u8> {
         let cmd = parse_scsi_command(&cdb.bytes[..cdb.len as usize]).expect("the target decodes every CDB built");
         let mut buf = [0u8; 64];
@@ -44,8 +40,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
-    // ---- CDBs ----
 
     #[test]
     fn every_cdb_is_decoded_by_the_target_as_built() {
@@ -59,8 +53,7 @@ mod tests {
             Some(ScsiCommand::Inquiry { allocation_length: 36 })
         );
         assert_eq!(parse_scsi_command(&Cdb::read_capacity_10().bytes[..10]), Some(ScsiCommand::ReadCapacity10));
-        // Distinct values in every byte of the address and of the count, so a
-        // swapped or truncated field cannot decode to the same command.
+        // Distinct values in every byte of the address and of the count, so a swapped or truncated field cannot decode to the same command.
         assert_eq!(
             parse_scsi_command(&Cdb::read_10(0x0102_0304, 0x0506).bytes[..10]),
             Some(ScsiCommand::Read10 { lba: 0x0102_0304, blocks: 0x0506 })
@@ -86,8 +79,6 @@ mod tests {
         assert_eq!(Cdb::synchronize_cache_10().len, 10);
     }
 
-    // ---- CBW / CSW ----
-
     #[test]
     fn a_cbw_the_host_encodes_is_the_one_the_gadget_parses() {
         let cdb = Cdb::read_10(77, 8);
@@ -106,8 +97,7 @@ mod tests {
 
     #[test]
     fn a_cbw_without_data_is_data_out_with_length_zero() {
-        // BBB §6.7: with no data stage the direction bit is "not meaningful"; 0
-        // is the form every device accepts.
+        // BBB §6.7: with no data stage the direction bit is "not meaningful". 0 is the form every device accepts.
         let cbw = Cdb::test_unit_ready().cbw(1, 0, true);
         assert_eq!((cbw.flags, cbw.data_transfer_len), (CBW_DIR_OUT, 0));
         let cbw = Cdb::write_10(0, 1).cbw(1, 512, false);
@@ -126,20 +116,16 @@ mod tests {
     fn an_invalid_csw_is_refused() {
         let good = Csw::new(1, 0, 0).encode();
         assert!(Csw::parse(&good).is_some());
-        // Wrong length, either way.
         assert!(Csw::parse(&good[..12]).is_none());
         let mut long = good.to_vec();
         long.push(0);
         assert!(Csw::parse(&long).is_none());
-        // Wrong signature, one byte off.
         for i in 0..4 {
             let mut bad = good;
             bad[i] ^= 1;
             assert!(Csw::parse(&bad).is_none(), "signature byte {i}");
         }
     }
-
-    // ---- INQUIRY ----
 
     #[test]
     fn inquiry_data_from_the_gadget_parses() {
@@ -164,21 +150,18 @@ mod tests {
         assert!(kind(0x0E), "RBC");
         assert!(!kind(0x05), "CD-ROM");
         assert!(!kind(0x01), "tape");
-        // Peripheral qualifier 1 (device not connected) and 3 (no logical
-        // unit): a type of 0 on a unit that is not there.
+        // Qualifier 1 (not connected) and 3 (no logical unit): type 0 on a unit that is not there.
         assert!(!kind(0x20), "qualifier 1");
         assert!(!kind(0x60), "qualifier 3");
         assert!(parse_inquiry(&data[..35]).is_none());
     }
-
-    // ---- READ CAPACITY(10) ----
 
     #[test]
     fn capacity_from_the_gadget_is_blocks_not_last_lba() {
         let mut d = Disk { blocks: 1000, sync_ok: true };
         let data = answer(&Cdb::read_capacity_10(), &mut d, &mut Sense::default());
         assert_eq!(data.len(), READ_CAPACITY_10_LEN);
-        // The wire carries the LAST lba (999); the parser says 1000 sectors.
+        // The wire carries the last LBA (999). The parser says 1000 sectors.
         assert_eq!(parse_read_capacity_10(&data).unwrap().sectors, 1000);
     }
 
@@ -192,13 +175,11 @@ mod tests {
         d[4..8].copy_from_slice(&4096u32.to_be_bytes());
         assert_eq!(parse_read_capacity_10(&d), Err(CapacityError::BlockLen(4096)));
         assert_eq!(parse_read_capacity_10(&d[..7]), Err(CapacityError::Short));
-        // The largest medium a 10-byte CDB reports: last LBA 0xFFFFFFFE.
+        // Largest medium a 10-byte CDB reports: last LBA 0xFFFFFFFE.
         d[0..4].copy_from_slice(&(u32::MAX - 1).to_be_bytes());
         d[4..8].copy_from_slice(&512u32.to_be_bytes());
         assert_eq!(parse_read_capacity_10(&d).unwrap().sectors, u32::MAX as u64);
     }
-
-    // ---- Sense ----
 
     #[test]
     fn a_sense_the_gadget_reports_is_the_one_the_host_reads() {
@@ -207,7 +188,7 @@ mod tests {
         let data = answer(&Cdb::request_sense(SENSE_LEN as u8), &mut d, &mut sense);
         assert_eq!(data.len(), SENSE_LEN);
         assert_eq!(parse_sense(&data), Some(Sense::WRITE_ERROR));
-        // Reported and cleared.
+        // Reported, then cleared.
         assert_eq!(sense, Sense::NONE);
         let mut sense = Sense::INVALID_OPCODE;
         let data = answer(&Cdb::request_sense(SENSE_LEN as u8), &mut d, &mut sense);
@@ -218,7 +199,7 @@ mod tests {
 
     #[test]
     fn sense_in_descriptor_format_is_read_too() {
-        // Response code 0x72: key in byte 1, ASC / ASCQ in bytes 2 and 3.
+        // Response code 0x72: key in byte 1, ASC and ASCQ in bytes 2 and 3.
         let d = [0x72, 0x02, 0x3A, 0x00, 0, 0, 0, 0];
         let s = parse_sense(&d).unwrap();
         assert!(s.is_not_ready());

@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `azos_virtio_rng` against a model of the virtio-mmio entropy device: the
-//! model reads the request queue out of the region the driver laid out, at the
-//! bus addresses the driver programmed, writes its bytes where the descriptor
-//! says, and raises its interrupt, as QEMU's does (legacy and modern).
+//! Virtio-mmio entropy model, legacy and modern, as QEMU's: the queue is served at the programmed bus addresses and the interrupt is raised.
 
 use azos_drvkit::fake::FakeMmio;
 use azos_drvkit::{Mmio, Width};
@@ -13,7 +10,6 @@ use std::cell::Cell;
 
 const PAGE: u64 = 4096;
 const REGION: usize = 3 * PAGE as usize;
-/// Where the region sits in bus space.
 const BUS: u64 = 0x8040_0000;
 
 type Region = FakeMmio<REGION>;
@@ -28,7 +24,6 @@ fn poke(m: &Region, off: usize, n: usize, v: u64) {
     }
 }
 
-/// The device's registers, and what it does on the doorbell.
 struct Dev<'a> {
     version: u32,
     device_id: u32,
@@ -76,13 +71,11 @@ impl<'a> Dev<'a> {
         }
     }
 
-    /// The bus address `a` as an offset in the region.
     fn at(&self, a: u64) -> usize {
         assert!(a >= BUS && a < BUS + REGION as u64, "the device was sent outside the region: {a:#x}");
         (a - BUS) as usize
     }
 
-    /// The queue's three parts, as the transport the driver used says.
     fn parts(&self) -> (u64, u64, u64) {
         if self.version == 1 {
             let base = self.pfn.get() as u64 * self.page.get() as u64;
@@ -197,10 +190,7 @@ fn read_once(version: u32) -> (Vec<u8>, Vec<(u64, u32)>) {
     (out, wrote)
 }
 
-/// **The device fills the buffer the driver laid out in the region, through
-/// the bus address it was given, on either transport.** The bytes come back
-/// in order and nothing the device was told points outside the region.
-///
+/// Bytes come back in order and nothing the device was told points outside the region.
 /// **Canary.** Program the queue at `bus + PAGE` instead of `bus`: the model
 /// finds no request, and `complete` answers `None`.
 #[test]
@@ -214,9 +204,7 @@ fn the_device_fills_the_request_on_both_transports() {
     }
 }
 
-/// **The length the device reports is clamped to what was asked.** A device
-/// that says it wrote more cannot make the driver read past its request.
-///
+/// A device that says it wrote more cannot make the driver read past its request.
 /// **Canary.** Return the device's length unclamped: 48 + 100 bytes.
 #[test]
 fn a_device_length_past_the_request_is_clamped() {
@@ -230,8 +218,7 @@ fn a_device_length_past_the_request_is_clamped() {
     assert_eq!(rng.complete(), Some(BUF_BYTES), "a request is at most one buffer");
 }
 
-/// **A device that is not an entropy one, and a region too small, are
-/// refused before anything is programmed.**
+/// A device that is not an entropy one, and a region too small, are refused before anything is programmed.
 #[test]
 fn the_wrong_device_and_a_short_region_are_refused() {
     let region = Region::new();
@@ -246,7 +233,6 @@ fn the_wrong_device_and_a_short_region_are_refused() {
     assert!(matches!(Rng::bring_up(&dev, &region, BUS + 8, REGION as u64, PAGE), Err(Error::Region)), "a legacy queue off a page");
 }
 
-/// **`stop` resets the device: it uses no request after it.**
 #[test]
 fn stop_resets_the_device() {
     let region = Region::new();

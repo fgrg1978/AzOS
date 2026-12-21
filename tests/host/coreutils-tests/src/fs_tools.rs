@@ -240,8 +240,7 @@ fn stat_prints_kind_size_and_time() {
     assert_eq!(run(&mut m, "stat", &["zz"]), 1);
 }
 
-/// `stat` says what the caller may do with the name: the rights its trees
-/// allow, not a mode or an owner.
+/// Rights its trees allow, not a mode or an owner.
 #[test]
 fn stat_prints_the_rights_the_trees_allow() {
     let mut m = base();

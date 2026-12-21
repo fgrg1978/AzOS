@@ -1,35 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Files, directories and paths over the node ops of a handle: the `*at` ops
-//! beneath the root directory (`NODE_OPENAT`, `NODE_STATAT`, `NODE_READDIR`,
-//! `NODE_MKDIRAT`, ...) and the ops of an open file (`NODE_READ`,
-//! `NODE_WRITE`, ...), through `azos_libsys`.
+//! Files, directories, and paths. Other code calls only these helpers.
 //!
-//! This is the one module that knows how a file is reached. The native model
-//! will serve files behind a filesystem interface (IDL) on an endpoint; the
-//! POSIX side below calls only the helpers of this file, so that change is
-//! local to it.
+//! A file handle can read, write, and fsync. Stat, truncate, statfs, readdir,
+//! and rename take a path under a directory. A descriptor is not turned back
+//! into the path it was opened by: that name may already be a different file.
+//! There is no directory handle, so a directory fd keeps the entries from open
+//! time. `fchdir`, and a `dirfd` used to anchor a relative path, return `ENOSYS`.
 //!
-//! **A descriptor acts on the object its handle names, or it does nothing.** The
-//! node ops of a file handle are read, write and fsync; everything else
-//! (stat, truncate, statfs, readdir, rename ...) takes a name beneath a
-//! directory. A
-//! POSIX call on a descriptor that would need one of those is refused with
-//! `ENOSYS`: this layer never turns a descriptor back into the name it was
-//! opened by and runs the path op on it, because the name may by then belong to
-//! another file (renamed, unlinked, replaced), and the call would act on, or
-//! report, that one. The same holds for a directory descriptor: the native ABI
-//! has no directory handle, so one carries the entries the directory had when it
-//! was opened (`getdents` serves them) and nothing that could be resolved again;
-//! `fchdir` and a `dirfd` that anchors a relative path are refused.
+//! `O_CREAT | O_EXCL` is `EINVAL`, same as the Linux personality. Native open
+//! can create and truncate, but it cannot fail because the file exists. A
+//! check beforehand would race.
 //!
-//! `O_CREAT | O_EXCL` is refused too (`EINVAL`, as the Linux personality does):
-//! the native open creates and truncates but cannot refuse an existing file, and
-//! a check made before it would race with it.
-//!
-//! The kernel keeps no working directory and takes no absolute path: this layer
-//! keeps the working directory, makes every path absolute (and lexically
-//! normal), and names it beneath the task's root `Cap<Dir>` ([`beneath_root`]).
+//! The kernel stores no cwd and accepts no absolute path. Paths are made
+//! absolute and lexically normal here, then named under the task root
+//! ([`beneath_root`]).
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{
@@ -62,24 +47,20 @@ use crate::{
     sync::Mutex,
 };
 
-/// Bytes the kernel reads for a path (`PATH_MAX_BYTES`), its NUL included.
+/// Kernel path buffer (`PATH_MAX_BYTES`), NUL included.
 const PATH_MAX: usize = 256;
 
-/// Largest transfer one node op takes (`azos_libsys::IO_MAX_BYTES`): longer
-/// buffers go in several ops.
+/// Max bytes in one node op. Longer buffers are split.
 const CHUNK: usize = azos_libsys::IO_MAX_BYTES;
 
 static CWD: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 static UMASK: AtomicU32 = AtomicU32::new(0o022);
 
-/// The working directory: where the spawner placed the program beneath its
-/// root directory (`azos_libsys::fs::here`), `/` without a place. A POSIX
-/// path is a path beneath that root.
+/// Cwd from the spawner (`azos_libsys::fs::here`), or `/`. Paths sit under that root.
 fn cwd() -> Vec<u8> {
     CWD.lock().get_or_insert_with(|| azos_libsys::fs::here().map_or(b"/".to_vec(), |h| h.at.to_vec())).clone()
 }
 
-/// `path` made absolute and lexically normal, NUL-terminated.
 fn normalize(base: &[u8], path: &[u8]) -> Result<Vec<u8>> {
     pure::normalize(base, path, PATH_MAX).map_err(|e| {
         Errno(match e {
@@ -89,21 +70,20 @@ fn normalize(base: &[u8], path: &[u8]) -> Result<Vec<u8>> {
     })
 }
 
-/// The absolute NUL-terminated form of `path` as seen from the working directory.
+/// `path` from the working directory, absolute and NUL-terminated.
 pub(crate) fn resolve_cwd(path: &[u8]) -> Result<Vec<u8>> {
     resolve(AT_FDCWD, path)
 }
 
-/// The working directory, absolute and NUL-terminated.
+/// Working directory, absolute, with a trailing NUL.
 pub(crate) fn cwd_abs() -> Vec<u8> {
     let mut c = cwd();
     c.push(0);
     c
 }
 
-/// The absolute NUL-terminated form of `path` as seen from `dirfd`. A relative
-/// path under a real `dirfd` has no native meaning (a directory has no handle to
-/// anchor it), so it is refused rather than joined onto a remembered name.
+/// A relative path on a real `dirfd` is refused. A directory has no handle
+/// to anchor it, and the name saved at open must not be joined on.
 fn resolve(dirfd: c_int, path: &[u8]) -> Result<Vec<u8>> {
     if path.first() == Some(&b'/') {
         return normalize(b"/", path);
@@ -118,18 +98,15 @@ fn resolve(dirfd: c_int, path: &[u8]) -> Result<Vec<u8>> {
     nosys()
 }
 
-/// The task's root `Cap<Dir>` and the name of the absolute, NUL-terminated
-/// `abs` beneath it.
+/// Root `Cap<Dir>`, and `abs` named beneath it.
 fn beneath_root(abs: &[u8]) -> Result<(u32, &[u8])> {
     azos_libsys::posix::beneath_root(abs).map_err(|e| errno_of(e.to_syscall_ret() as isize))
 }
 
-/// A native refusal as relibc's errno.
 fn native(r: core::result::Result<(), azos_libsys::Status>) -> Result<()> {
     r.map_err(|e| errno_of(e.to_syscall_ret() as isize))
 }
 
-/// What the native stat op says of an absolute path.
 type Native = azos_abi::fs::Stat;
 
 fn native_stat(path: &[u8]) -> Result<Native> {
@@ -141,9 +118,8 @@ fn is_dir(n: &Native) -> bool {
     n.is_dir()
 }
 
-/// `stat` of a path given with `dirfd`. The descriptor itself (an empty path
-/// with `AT_EMPTY_PATH`) can only be told apart for the console and a pipe: the
-/// node ops cannot stat a file handle, and the name it was opened by is not it.
+/// `AT_EMPTY_PATH` can describe the console and a pipe. A file handle has no
+/// stat op, and the path it was opened by is not the file.
 pub(crate) fn fstatat(dirfd: c_int, path: Option<CStr>, mut buf: Out<stat>, flags: c_int) -> Result<()> {
     let empty = path.is_none_or(|p| p.to_bytes().is_empty());
     let mut st = stat::default();
@@ -162,8 +138,7 @@ pub(crate) fn fstatat(dirfd: c_int, path: Option<CStr>, mut buf: Out<stat>, flag
     Ok(())
 }
 
-/// The Linux personality's `struct stat` of the native record: the mode from
-/// the kind and the rights, one link, no owner.
+/// Mode comes from the kind and the rights. One link, no owner.
 fn fill(st: &mut stat, n: &Native) {
     st.st_mode = azos_linux_abi::mode_of(n.kind, n.rights) as mode_t;
     st.st_nlink = 1;
@@ -189,8 +164,7 @@ pub(crate) fn chdir(path: CStr) -> Result<()> {
     Ok(())
 }
 
-/// A directory descriptor holds no directory, only its entries: there is nothing
-/// to make the working directory.
+/// A directory fd is a snapshot of entries, so it cannot become the cwd.
 pub(crate) fn fchdir(fd: c_int) -> Result<()> {
     let f = fdtab::get(fd)?;
     if f.kind != Kind::Dir {
@@ -211,9 +185,8 @@ pub(crate) fn getcwd(mut buf: Out<[u8]>) -> Result<()> {
 }
 
 pub(crate) fn openat(dirfd: c_int, path: CStr, oflag: c_int, _mode: mode_t) -> Result<c_int> {
-    // The native open creates a missing file and truncates an existing one but
-    // cannot refuse one that exists, so "create, and fail if it is there" cannot
-    // be asked of it; checking first would be a race with the open, not O_EXCL.
+    // Native open creates and truncates, but cannot fail when the file already
+    // exists. Checking first would race with the open.
     if oflag & O_CREAT != 0 && oflag & O_EXCL != 0 {
         return Err(Errno(EINVAL));
     }
@@ -221,8 +194,8 @@ pub(crate) fn openat(dirfd: c_int, path: CStr, oflag: c_int, _mode: mode_t) -> R
     let want_dir = oflag & O_DIRECTORY != 0;
     let create = oflag & O_CREAT != 0;
     let cloexec = oflag & O_CLOEXEC != 0;
-    // The stat only separates a directory (which has no native open) from a file
-    // and chooses the errno of a refusal; the open below is the authority.
+    // Stat only tells a directory (no native open) from a file.
+    // The open below is what grants access.
     match native_stat(&abs) {
         Ok(n) => {
             if is_dir(&n) {
@@ -239,19 +212,17 @@ pub(crate) fn openat(dirfd: c_int, path: CStr, oflag: c_int, _mode: mode_t) -> R
         Err(Errno(ENOENT)) if create && !want_dir => {}
         Err(e) => return Err(e),
     }
-    // The access mode, O_CREAT, O_TRUNC and O_APPEND become the native open flags
-    // through the Linux personality's translation (this platform's headers use
-    // Linux's numbers); the rest is this layer's own.
+    // Access mode, `O_CREAT`, `O_TRUNC`, and `O_APPEND` use Linux's numbers and
+    // go through `azos_linux_abi`. The other flags stay here.
     let core = (oflag & (O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND)) as u64;
     let arch = azos_linux_abi::Arch::native().unwrap_or(azos_linux_abi::Arch::Riscv64);
     let Some(req) = azos_linux_abi::open_flags(core, arch) else { return Err(Errno(EINVAL)) };
     let native = req.native;
-    // POSIX paths resolve against the task's root `Cap<Dir>`: the kernel opens
-    // the name beneath it and cannot be led out of it.
+    // Open runs under the task root, so the name cannot walk out of it.
     let Ok(root) = azos_libsys::fs::root() else { return Err(Errno(EACCES)) };
     let h = match azos_libsys::fs::open_at(root, &abs[1..], native) {
         Ok(f) => f.into_raw(),
-        // "-1 if the open fails": the call gives no reason.
+        // A refused open carries no reason.
         Err(azos_libsys::call_error::FsError::Refused) => return Err(Errno(if create { EACCES } else { ENOENT })),
         Err(e) => return Err(super::errno_code(e.code())),
     };
@@ -349,8 +320,7 @@ pub(crate) unsafe fn writev(fd: c_int, iov: *const iovec, iovcnt: c_int) -> Resu
     Ok(total)
 }
 
-/// The node ops carry no offset (a file is read where it was left): a seek
-/// would need the filesystem interface, so no descriptor is seekable yet.
+/// Node ops take no offset, so nothing here is seekable yet.
 pub(crate) fn lseek(fd: c_int, _offset: off_t, _whence: c_int) -> Result<off_t> {
     fdtab::get(fd)?;
     Err(Errno(ESPIPE))
@@ -364,8 +334,7 @@ pub(crate) fn fsync(fd: c_int) -> Result<()> {
     }
 }
 
-/// The native truncate takes a path, and a file handle has no truncate op: the
-/// descriptor's own file cannot be truncated, and its old name must not be.
+/// Truncate is a path op. The handle has none, and the path from open must not be reused.
 pub(crate) fn ftruncate(fd: c_int, length: off_t) -> Result<()> {
     let f = fdtab::get(fd)?;
     if !f.writable() || f.kind != Kind::File || length < 0 {
@@ -374,8 +343,7 @@ pub(crate) fn ftruncate(fd: c_int, length: off_t) -> Result<()> {
     nosys()
 }
 
-/// The name the descriptor was opened by (`F_GETPATH`): a report, which stops
-/// being true if the file is renamed.
+/// Path recorded at open (`F_GETPATH`). A rename makes the report stale.
 pub(crate) fn fpath(fd: c_int, out: &mut [u8]) -> Result<usize> {
     let f = fdtab::get(fd)?;
     let p = f.opened_as.as_deref().ok_or(Errno(EBADF))?;
@@ -400,7 +368,7 @@ pub(crate) fn unlinkat(dirfd: c_int, path: CStr, flags: c_int) -> Result<()> {
         let (root, name) = beneath_root(&abs)?;
         native(azos_libsys::posix::rmdir_at(root, name))
     } else if dir {
-        // The native unlink takes a directory away too; POSIX unlink does not.
+        // Native unlink removes a directory. POSIX `unlink` does not.
         Err(Errno(EISDIR))
     } else {
         let (root, name) = beneath_root(&abs)?;
@@ -416,17 +384,13 @@ pub(crate) fn renameat(old_dir: c_int, old: CStr, new_dir: c_int, new: CStr) -> 
     native(azos_libsys::posix::rename_at(root, from, to))
 }
 
-/// The native statfs takes a path and a file handle has no such op (relibc's
-/// `statvfs(path)` opens and comes here too): refused, not answered for the
-/// name the descriptor was opened by.
+/// `statfs` is a path op. The handle has none, and the path from open must not be reused.
 pub(crate) fn fstatvfs(fd: c_int, _buf: Out<statvfs>) -> Result<()> {
     fdtab::get(fd)?;
     nosys()
 }
 
-// ── directories ──────────────────────────────────────────────────────────────
-
-// The records are `pure`'s; they must be what relibc's `dirent` is.
+// Field offsets have to match relibc's `dirent`.
 const _: () = {
     assert!(offset_of!(dirent, d_ino) == pure::D_INO);
     assert!(offset_of!(dirent, d_off) == pure::D_OFF);
@@ -436,10 +400,8 @@ const _: () = {
     assert!(DT_REG as u8 == pure::DT_REG && DT_DIR as u8 == pure::DT_DIR);
 };
 
-/// The entries of the directory at `abs` as they are now, read once, when a
-/// descriptor is opened on it; a refusal ends the list where it stops. An
-/// entry whose name the native buffer cut is left out: its prefix would name
-/// another file.
+/// Entries at open time. A refusal ends the list early. A name the buffer
+/// cut short is dropped: the prefix would be a different file.
 fn snapshot(abs: &[u8]) -> Box<[DirEntry]> {
     let mut entries = Vec::new();
     let Ok((root, dir)) = beneath_root(abs) else { return entries.into() };
@@ -456,8 +418,6 @@ fn snapshot(abs: &[u8]) -> Box<[DirEntry]> {
     entries.into()
 }
 
-/// Fill `buf` with the entries of directory `f` from index `first`; the
-/// bytes written. 0 at the end of the directory.
 fn read_entries(f: &OpenFile, buf: &mut [u8], first: u64) -> Result<usize> {
     if f.kind != Kind::Dir {
         return Err(Errno(ENOTDIR));
@@ -470,8 +430,7 @@ pub(crate) fn getdents(fd: c_int, buf: &mut [u8], opaque_offset: u64) -> Result<
 }
 
 pub(crate) fn dir_seek(fd: c_int, opaque_offset: u64) -> Result<()> {
-    // Entries are read by index and `getdents` is handed the next one: nothing
-    // to reposition, only the descriptor to check.
+    // The offset is an index into the snapshot. Store it. There is no kernel cursor.
     let f = fdtab::get(fd)?;
     f.dpos.store(opaque_offset, Ordering::Relaxed);
     Ok(())
@@ -480,7 +439,7 @@ pub(crate) fn dir_seek(fd: c_int, opaque_offset: u64) -> Result<()> {
 pub(crate) fn posix_getdents(fd: c_int, buf: &mut [u8]) -> Result<usize> {
     let f = fdtab::get(fd)?;
     let n = read_entries(&f, buf, f.dpos.load(Ordering::Relaxed))?;
-    // The next index is the last record's d_off.
+    // `d_off` of the last record is the next index.
     let mut at = 0;
     let mut next = f.dpos.load(Ordering::Relaxed);
     while at < n {
@@ -496,16 +455,12 @@ pub(crate) fn dent_reclen_offset(this_dent: &[u8]) -> Option<(u16, u64)> {
     pure::read_dirent(this_dent)
 }
 
-// ── process-wide file state ────────────────────────────────────────────────────
-
 pub(crate) fn umask(mask: mode_t) -> mode_t {
-    // Modes do not exist on the native volumes; the mask is kept so a program
-    // that reads it back sees what it set.
+    // Volumes have no mode bits. The mask is stored so a later read returns it.
     UMASK.swap(mask & 0o777, Ordering::Relaxed) as mode_t
 }
 
-/// `abi-MAJOR.MINOR` of the native ABI this program was built against, into
-/// `out`; its length.
+/// `abi-MAJOR.MINOR` for the ABI this binary was built against.
 fn abi_release(out: &mut [u8; 16]) -> usize {
     fn num(out: &mut [u8; 16], mut at: usize, v: u16) -> usize {
         let mut d = [0u8; 5];

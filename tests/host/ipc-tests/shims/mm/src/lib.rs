@@ -133,15 +133,15 @@ pub mod pmm {
         Ok(PhysAddr::new(base() + start * PAGE_SIZE))
     }
 
-    pub fn free_page(a: PhysAddr) -> Result<(), ()> {
-        let i = match index_of(a.as_usize()) {
-            Some(i) => i,
-            None => return Err(()),
+    pub fn free_page(a: PhysAddr) {
+        let Some(i) = index_of(a.as_usize()) else {
+            return;
         };
         let mut s = state();
+        // SAFETY: the aligned pool frame is returned by its last user under the allocator lock.
+        unsafe { std::ptr::write_bytes(a.as_usize() as *mut u8, 0xa5, PAGE_SIZE) };
         s.frees[i] += 1;
         s.used[i] = false;
-        Ok(())
     }
 
     pub fn free_pages() -> usize {
@@ -152,7 +152,6 @@ pub mod pmm {
 
 /// The slot word of a page (`memobj.rs` keeps one per page): the REAL
 /// `crates/core/mm/src/slot.rs`, core-only.
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/mm/src/slot.rs"]
 pub mod slot;
 
@@ -207,7 +206,7 @@ pub mod cow {
 
     pub fn page_addref(phys: usize) -> Result<(), ()> {
         let i = index_of(phys).ok_or(())?;
-        let _ = REFS[i].fetch_update(Ordering::AcqRel, Ordering::Relaxed, |c| Some(if c == 0 { 2 } else { c + 1 }));
+        let _ = REFS[i].fetch_update(Ordering::AcqRel, Ordering::Relaxed, |c| Some(if c == 0 { 2 } else { c.saturating_add(1) }));
         Ok(())
     }
 
@@ -232,6 +231,10 @@ pub mod cow {
 
     pub fn page_getref(phys: usize) -> u32 {
         index_of(phys).map_or(0, |i| REFS[i].load(Ordering::Acquire))
+    }
+
+    pub fn shim_set_refcount(phys: usize, refs: u32) {
+        REFS[index_of(phys).unwrap()].store(refs, Ordering::Release);
     }
 
     pub fn shim_clear() {

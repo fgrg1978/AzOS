@@ -1,16 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Payload of one kernel-log record, the copy a reader takes out of a slot,
-//! and the text line `logd` writes.
+//! and the text line written from it.
 //!
-//! This file names nothing but `core`. The kernel pushes through `super`.
-//! `userspace/services/logd` and the toolbox `log` tool include it with
-//! `#[path]`, the same source, so a reader cannot drift from the writer.
-//! Same arrangement as `crates/core/recovery/src/crashdump.rs`. The host
-//! tests run it unchanged (`tests/host/drivers-tests`).
-//!
-//! The ring is `azos_rings::region::record`'s kernel-log ring. The envelope
-//! carries the sequence, the time, the CPU, the level (`kind`) and the
+//! Readers include this file with `#[path]`, so it names nothing but `core`
+//! and a reader cannot drift from the writer. The envelope carries the
+//! sequence, the time, the CPU, the level (`kind`), and the
 //! [`FLAG_*`](FLAG_PARTIAL) bits (`flags`). The payload is
 //!
 //! ```text
@@ -39,26 +34,24 @@ pub const FLAG_PARTIAL: u8 = 1;
 /// The line was longer than [`MSG_BYTES`]: the message is its beginning.
 pub const FLAG_TRUNC: u8 = 2;
 
-/// Linux `KERN_*` numbering, matching `azos_records::log::level`. Error.
+/// Linux `KERN_*` error level, matching `azos_records::log::level`.
 pub const LEVEL_ERR: u8 = 3;
-/// Warning. Same numbering as [`LEVEL_ERR`].
+/// Warning, with the same numbering as [`LEVEL_ERR`].
 pub const LEVEL_WARN: u8 = 4;
-/// Info. Same numbering as [`LEVEL_ERR`].
+/// Info, with the same numbering as [`LEVEL_ERR`].
 pub const LEVEL_INFO: u8 = 6;
-/// Debug. Same numbering as [`LEVEL_ERR`].
+/// Debug, with the same numbering as [`LEVEL_ERR`].
 pub const LEVEL_DEBUG: u8 = 7;
 
-/// Module path as stored. The `azos_` prefix every crate name starts with
-/// is stripped, then the path is cut at [`MODULE_BYTES`].
+/// Strip the `azos_` prefix every crate name starts with, then cut at [`MODULE_BYTES`].
 pub fn trim_module(path: &str) -> &[u8] {
     let b = path.as_bytes();
     let b = b.strip_prefix(b"azos_").unwrap_or(b);
     &b[..b.len().min(MODULE_BYTES)]
 }
 
-/// Store one line's payload. `put(offset, bytes)` writes each field, the
-/// same way the ring's store does. Returns the envelope `len`, and `flags`
-/// with [`FLAG_TRUNC`] set when the message is cut at [`MSG_BYTES`].
+/// Store one line through `put(offset, bytes)`, the same way the ring store writes.
+/// Returns the envelope `len` and `flags`, with [`FLAG_TRUNC`] when the message is cut at [`MSG_BYTES`].
 pub fn encode(module: &str, msg: &[u8], flags: u8, mut put: impl FnMut(usize, &[u8])) -> (u16, u8) {
     let m = trim_module(module);
     let n = msg.len().min(MSG_BYTES);
@@ -88,8 +81,7 @@ pub struct Record {
 }
 
 impl Record {
-    /// A record a reader builds when it has one of its own to write (`logd`'s
-    /// notices). Module and message are cut to their fields.
+    /// A record the reader builds for a line of its own. Module and message are cut to their fields.
     pub fn make(seq: u64, ts: u64, level: u8, flags: u8, cpu: u8, module: &str, msg: &[u8]) -> Record {
         let mut r = Record::empty();
         r.seq = seq;
@@ -105,9 +97,8 @@ impl Record {
         r.msg_len = n as u16;
         r
     }
-    /// The record a ring slot held. `len` is the envelope's. Fields are cut
-    /// to their sizes, so a payload this reader did not write cannot make it
-    /// read past the slot.
+    /// The record a ring slot held. `len` is the envelope's. Fields are cut to
+    /// their sizes, so a payload this reader did not write cannot read past the slot.
     pub fn decode(seq: u64, ts: u64, level: u8, flags: u8, cpu: u8, len: u16, payload: &[u8]) -> Record {
         let mut r = Record::empty();
         r.seq = seq;
@@ -115,13 +106,15 @@ impl Record {
         r.level = level;
         r.flags = flags;
         r.cpu = cpu;
+        let payload = &payload[..payload.len().min(len as usize)];
         let ml = (payload.get(P_MODULE_LEN).copied().unwrap_or(0) as usize).min(MODULE_BYTES);
         if let Some(m) = payload.get(P_MODULE..P_MODULE + ml) {
             r.module[..ml].copy_from_slice(m);
             r.module_len = ml as u8;
         }
-        let n = (len as usize).saturating_sub(P_MSG).min(MSG_BYTES).min(payload.len().saturating_sub(P_MSG));
-        r.msg[..n].copy_from_slice(&payload[P_MSG..P_MSG + n]);
+        let msg = payload.get(P_MSG..).unwrap_or_default();
+        let n = msg.len().min(MSG_BYTES);
+        r.msg[..n].copy_from_slice(&msg[..n]);
         r.msg_len = n as u16;
         r
     }
@@ -136,8 +129,7 @@ impl Record {
     }
 }
 
-/// Most bytes [`line`] can write: the fixed fields, plus a message of
-/// [`MSG_BYTES`] with each byte escaped to four.
+/// Most bytes [`line`] can write: the fixed fields, plus [`MSG_BYTES`] with each byte escaped to four.
 pub const LINE_MAX: usize = 20 + 1 + 20 + 1 + 3 + 1 + 2 + 1 + MODULE_BYTES + 1 + MSG_BYTES * 4 + 1;
 
 /// `E`, `W`, `I`, `D`, or `?` for a level this format does not name.
@@ -194,26 +186,24 @@ impl Put<'_> {
     }
 }
 
-/// Write one record as a text line into `out` and return its length. `out`
-/// should be at least [`LINE_MAX`] bytes. A shorter buffer cuts the line.
-/// The newline is included.
+/// Write one newline-terminated record and return the number of bytes stored.
+/// If the line exceeds `out.len()`, only the prefix that fits is stored.
 ///
 /// ```text
 /// <seq> <ts_us> <cpu> <L>[+] <module> <message>\n
 /// ```
 ///
 /// `ts_us` is microseconds since the timebase's zero, which is boot. `L` is
-/// the level letter, with `+` when the record is a fragment the next one
-/// continues. An empty module is `-`. The message is escaped so a record is
-/// always one line: `\\`, `\n`, `\r`, `\t`, and `\xNN` for any other control
-/// byte. Every other byte is stored as it was.
+/// the level letter, and `+` means the next record continues this fragment.
+/// An empty module is `-`. Escapes keep one line: `\\`, `\n`, `\r`, `\t`, and
+/// `\xNN` for any other control byte. Every other byte is stored as it was.
 pub fn line(r: &Record, ts_hz: u64, out: &mut [u8]) -> usize {
     line_of(r.seq, r.ts, ts_hz, r.cpu, r.level, r.flags & FLAG_PARTIAL != 0, r.module(), r.msg(), out)
 }
 
-/// [`line`] from its parts, for a message of any length (`out` has to hold
-/// it). A security record's message is longer than a kernel-log record's.
-#[allow(clippy::too_many_arguments)]
+/// [`line`] from its parts. A security record's message is longer than a
+/// kernel-log record's, so `out` has to hold it.
+#[expect(clippy::too_many_arguments, reason = "The formatter takes the record header fields and borrows the payload and output buffers")]
 pub fn line_of(seq: u64, ts: u64, ts_hz: u64, cpu: u8, level: u8, partial: bool, module: &[u8], msg: &[u8], out: &mut [u8]) -> usize {
     let ts_us = if ts_hz == 0 { ts } else { (ts as u128 * 1_000_000 / ts_hz as u128) as u64 };
     let mut p = Put { out, n: 0 };
@@ -279,8 +269,7 @@ fn dec(b: &[u8]) -> Option<u64> {
     Some(v)
 }
 
-/// Parse a line [`line`] wrote, with or without its newline. `None` for
-/// anything else. A reader skips those.
+/// Parse a line [`line`] wrote, with or without its newline. `None` means the line is not this format.
 pub fn parse(text: &[u8]) -> Option<Line<'_>> {
     let text = text.strip_suffix(b"\n").unwrap_or(text);
     let mut f = text.splitn(6, |&b| b == b' ');
@@ -302,8 +291,7 @@ pub fn parse(text: &[u8]) -> Option<Line<'_>> {
     Some(Line { seq, ts_us, cpu, level, partial, module, msg })
 }
 
-/// Undo the escaping of a line's message into `out`. Returns the length,
-/// cut at `out.len()`.
+/// Undo a message's escapes into `out` and return the length, cut at `out.len()`.
 pub fn unescape(msg: &[u8], out: &mut [u8]) -> usize {
     let mut n = 0;
     let mut i = 0;
@@ -354,25 +342,22 @@ pub const FILE_SLOTS_MAX: usize = 16;
 pub const FILE_NAME_BYTES: usize = 10;
 /// Module `logd` writes its own lines under.
 pub const LOGD_MODULE: &[u8] = b"logd";
-/// Module of a line `logd` wrote for a decision record. `@` is the prefix
-/// because no Rust module path starts with it, so a kernel line cannot claim it.
+/// Decision-record module. `@` cannot start a Rust module path, so a kernel line cannot claim it.
 pub const DECISION_MODULE: &[u8] = b"@decision";
-/// Module of a line `logd` wrote for a telemetry event.
+/// Telemetry-event module, using the same `@` prefix as [`DECISION_MODULE`].
 pub const TELEMETRY_MODULE: &[u8] = b"@telemetry";
 /// Module of a security record's line (`azos_seclog::text`).
 pub const SECURITY_MODULE: &[u8] = b"@security";
 
-/// Name of file `slot`. A FAT 8.3 name, at the root of the tree `logd` is
-/// granted, NUL-terminated.
+/// FAT 8.3 name of file `slot`, NUL-terminated, at the root of the tree the writer is granted.
 pub fn file_name(slot: u8) -> [u8; FILE_NAME_BYTES] {
     let mut n = *b"KLOG0.TXT\0";
     n[4] = b"0123456789ABCDEF"[(slot & 15) as usize];
     n
 }
 
-/// The line that opens every file, `file <serial>`. The serial grows by one
-/// at each rotation, which is how a reader orders the files. The kernel's
-/// sequence numbers start again at every boot.
+/// Opening line `file <serial>`. The serial grows by one at each rotation, so a
+/// reader can order the files after the kernel sequence starts again at boot.
 pub fn file_head(serial: u64, out: &mut [u8; 24]) -> usize {
     out[..5].copy_from_slice(b"file ");
     let mut d = [0u8; 20];

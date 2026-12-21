@@ -255,13 +255,8 @@ fn the_rtc_ops_map_the_chips_answers() {
     assert_eq!(server(tid, CapPerms::READ).status().value.state, STATE_UNSET);
 }
 
-/// **The boot seed**: the wall clock takes the RTC's time as a recorded step
-/// with no threshold, `status` says SEEDED, and the discipline is not told (no
-/// step counted, the state still unset below the status), so a second seed is
-/// refused and the first reference still steps without confirming.
-/// **Canary:** seed through `feed`: `status` says SYNCED and `steps` is 1.
 #[test]
-fn the_seed_is_a_recorded_step_the_discipline_does_not_know() {
+fn an_rtc_seed_requires_agreeing_samples_before_a_reference_step() {
     use azos_decision::Verdict;
     let _g = serial();
     let tid = setup();
@@ -282,7 +277,12 @@ fn the_seed_is_a_recorded_step_the_discipline_does_not_know() {
     assert!(!crate::clock::seed_wall(SECS_2026 + 5), "a seeded clock is not seeded again");
     assert_eq!(step_records().len(), before + 1);
 
-    assert_eq!(server(tid, CapPerms::WRITE).sample(7_000 * MS, 100_000, 1), Out::ok(STEPPED), "the first reference steps, 7 s off, unconfirmed");
+    let mut w = server(tid, CapPerms::WRITE);
+    assert_eq!(w.sample(7_000 * MS, 100_000, 1), Out::ok(FILTERED));
+    assert_eq!(w.sample(50 * MS, 100_000, 1), Out::ok(FILTERED));
+    assert_eq!(server(tid, CapPerms::READ).status().value.state, STATE_SEEDED);
+    assert_eq!(step_records().len(), before + 1);
+    assert_eq!(w.sample(55 * MS, 100_000, 1), Out::ok(STEPPED));
     assert_eq!(server(tid, CapPerms::READ).status().value.state, STATE_SYNCED);
 }
 

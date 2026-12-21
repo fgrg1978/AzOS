@@ -5,9 +5,13 @@
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
 
-// Its per-ISA tables and instructions have a branch for each of these; on any
-// other ISA the build stops here instead of losing one.
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
+
+// The tables and the trap below branch per ISA. An unknown ISA fails
+// the build instead of quietly dropping one.
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("captest: no syscall instruction or board table for this ISA (riscv64, aarch64, x86_64)");
 
@@ -19,74 +23,59 @@ use azos_libsys as sys;
 use sys::dev::{Bytes, BlockCall, BlockClient, Ep, GpioCall, GpioClient, I2cCall, I2cClient, MotorCall, MotorClient, PwmCall, PwmClient, Regs};
 
 mod abi_cases;
+mod filemap;
 
-/// Permission denied, from `crates/core/syscall/src/handlers.rs`.
+/// Handlers' permission denial (`NotOwner`), not dispatch's `-1`.
 const E_PERM: isize = -(sys::Status::NotOwner as isize);
 
 static mut FAILURES: u32 = 0;
 
-/// Raw `ecall`, bypassing every `libsys` wrapper.
+/// Issues the trap directly, skipping libsys and the vDSO page.
 ///
-/// Written out here rather than exposed from `libsys` for two reasons. A raw
-/// syscall escape hatch does not belong in the shipped userspace ABI, and more
-/// to the point: the thing under test is the KERNEL's dispatch boundary, so
-/// going through a library wrapper would let a wrapper-side change (a deleted
-/// function, a renumbering) mask what the kernel actually does with the number.
+/// The kernel's answer to the number is what this checks. A deleted
+/// wrapper or a renumbered helper must not hide that answer. A retired
+/// number has no vDSO entry to call.
 unsafe fn raw_syscall3(nr: u64, a0: u64, a1: u64, a2: u64) -> isize {
     let ret: isize;
     unsafe {
         #[cfg(target_arch = "riscv64")]
         core::arch::asm!(
-            "jalr {entry}",
-            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
+            "ecall",
             in("a7") nr,
             inlateout("a0") a0 as isize => ret,
-            in("a1") a1,
-            in("a2") a2,
+            inlateout("a1") a1 => _,
+            inlateout("a2") a2 => _,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
-            out("ra") _,
             options(nostack),
         );
-        // aarch64 twin (phase 6 prep — see
-        // `crates/core/abi/src/syscall_nr.rs`'s "Register convention"). x8/x0..x2
-        // mirror a7/a0..a2.
         #[cfg(target_arch = "aarch64")]
         core::arch::asm!(
-            "blr {entry}",
-            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
+            "svc #0",
             in("x8") nr,
             inlateout("x0") a0 as isize => ret,
-            in("x1") a1,
-            in("x2") a2,
+            inlateout("x1") a1 => _,
+            inlateout("x2") a2 => _,
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
-            out("x30") _,
             options(nostack),
         );
-        // x86_64: rax/rdi rsi rdx mirror a7/a0..a2; `syscall` writes rcx and
-        // r11, the contract's only clobbers.
         #[cfg(target_arch = "x86_64")]
         core::arch::asm!(
-            "lea r12, [rip + 2f]",
-            "jmp {entry}",
-            "2:",
-            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
+            "syscall",
             inlateout("rax") nr as isize => ret,
             in("rdi") a0,
-            in("rsi") a1,
-            in("rdx") a2,
+            inlateout("rsi") a1 => _,
+            inlateout("rdx") a2 => _,
             lateout("rcx") _, lateout("r11") _,
-            out("r12") _,
             options(nostack),
         );
     }
     ret
 }
 
-/// The main kernel's side of the cases shared with the micro kernel's captest
-/// (`abi_cases.rs`): each operation is the libsys wrapper of its call.
+/// Libsys side of the cases shared with the micro kernel (`abi_cases.rs`).
 struct RingThree;
 
 impl abi_cases::Env for RingThree {
@@ -98,7 +87,7 @@ impl abi_cases::Env for RingThree {
     }
     fn fast_call(&mut self, endpoint: usize, words: [usize; 4]) -> isize {
         let w = words.map(|v| v as u64);
-        // A typed handle is never CAP_NULL, so ring 3 refuses that word itself, with the kernel's answer.
+        // A typed handle is never null, so ring 3 refuses 0 here and returns the kernel's code.
         if endpoint == 0 {
             return -(sys::call_error::IpcError::Refused.code() as isize);
         }
@@ -133,15 +122,11 @@ fn report(name: &[u8], ok: bool, rc: isize) {
     }
 }
 
-/// One output line, built in a buffer and written with ONE `write`.
+/// One console line, one `sys::print`.
 ///
-/// Each `sys::print` is atomic at the console, a line of several is not:
-/// gate 253d5b8d's `disk: partition cap refused from ring 3` read
-/// `[CAPTEST]   ok   [BENCH-RES] mm.kheap_used ...` and then
-/// `disk_write(rel 0) [inside partition 1] rc=0` on the next line, the
-/// kernel's boot-bench sweep spliced between this program's prefix and its
-/// label, and the row missed a check that had passed. The same struct, and
-/// the same lesson, as ipctest's `Line`.
+/// A single print is atomic. Several are not. The boot-bench sweep has
+/// landed between a prefix and its label, and a check that passed was
+/// missed. Same shape as ipctest's `Line`.
 struct Line {
     buf: [u8; 256],
     n: usize,
@@ -152,7 +137,6 @@ impl Line {
         Line { buf: [0u8; 256], n: 0 }
     }
 
-    /// Appends `b`, truncated at the buffer's end.
     fn s(&mut self, b: &[u8]) -> &mut Self {
         let room = self.buf.len() - self.n;
         let take = if b.len() < room { b.len() } else { room };
@@ -161,8 +145,8 @@ impl Line {
         self
     }
 
-    /// Signed decimal (no core::fmt in a no_std ring-3 binary). The `i64`
-    /// widening keeps `isize::MIN` from overflowing on negation.
+    /// Hand-rolled decimal. There is no `core::fmt` in this binary.
+    /// Widening to `i64` lets `isize::MIN` be negated.
     fn i(&mut self, v: isize) -> &mut Self {
         if v < 0 {
             self.s(b"-");
@@ -182,7 +166,6 @@ impl Line {
         self.s(&tmp[i..])
     }
 
-    /// Ends the line and writes it, in one `sys::print`.
     fn flush(&mut self) {
         self.s(b"\n");
         sys::print(&self.buf[..self.n]);
@@ -190,35 +173,29 @@ impl Line {
     }
 }
 
-/// Granted → must NOT be E_PERM. -1 (driver has nothing) still counts.
+/// Granted means anything but `E_PERM`. The driver's `-1` (nothing to give) still passes.
 fn expect_allowed(name: &[u8], rc: isize) {
     report(name, rc != E_PERM, rc);
 }
 
-/// Refused with one SPECIFIC errno, not merely refused.
+/// One exact errno, not "some refusal".
 ///
-/// The typed capability path does not answer `E_PERM`: it distinguishes
-/// "you hold no such capability" (`NotFound`) from "that handle names nothing"
-/// (`CapStale`), and collapsing them into "some negative number" would let
-/// a handler that failed for an unrelated reason — a bad argument, an
-/// unimplemented syscall — pass as a capability refusal. The first draft of
-/// these three assertions used `expect_denied` and would have done exactly
-/// that, since an E_PERM check would pass none of them.
+/// The typed path answers `NotFound` or `CapStale`, never `E_PERM`.
+/// Any negative would let a bad argument or an unimplemented call
+/// pass as a capability refusal.
 fn expect_errno(name: &[u8], rc: isize, want: isize) {
     report(name, rc == want, rc);
 }
 
-/// From `azos_abi::error::Status`, as returned by the typed path.
+/// Typed-path `NotFound`, not a device outcome code.
 const E_NOENT: isize = -(sys::Status::NotFound as isize);
-/// `Status::CapPerms` — the capability lacks the permission (or none is held).
+/// The capability lacks the permission, or none is held.
 const E_CAPPERMS: isize = -(sys::Status::CapPerms as isize);
-/// `Status::CapStale` — the handle names an empty or recycled slot.
+/// The handle names an empty or recycled slot.
 const E_CAPSTALE: isize = -(sys::Status::CapStale as isize);
 
-/// The outcome of a device-interface call as the number the helpers above
-/// judge: 0 when the op was served, `-(outcome code)` when the interface
-/// refused it (`DENIED` 1, `BAD_ARGUMENT` 2, `REFUSED` 8, ...), and
-/// [`O_NO_SERVER`] when the call did not reach the interface.
+/// 0 when the op was served, `-(outcome)` when the interface refused it,
+/// [`O_NO_SERVER`] when the call never reached an interface.
 fn oc<T>(r: sys::dev::IdlResult<sys::dev::Out<T>>) -> isize {
     match r {
         Ok(o) if o.is_ok() => 0,
@@ -227,8 +204,7 @@ fn oc<T>(r: sys::dev::IdlResult<sys::dev::Out<T>>) -> isize {
     }
 }
 
-/// The value of a device-interface call (a level, a count), or the negative
-/// outcome as [`oc`] reports it.
+/// The returned value, or the same negative outcome [`oc`] uses.
 fn val<T: Into<i64>>(r: sys::dev::IdlResult<sys::dev::Out<T>>) -> isize {
     match r {
         Ok(o) if o.is_ok() => o.value.into() as isize,
@@ -237,7 +213,6 @@ fn val<T: Into<i64>>(r: sys::dev::IdlResult<sys::dev::Out<T>>) -> isize {
     }
 }
 
-/// [`val`] for a boolean answer: 1 for true, 0 for false.
 fn flag(r: sys::dev::IdlResult<sys::dev::Out<bool>>) -> isize {
     match r {
         Ok(o) if o.is_ok() => o.value as isize,
@@ -246,26 +221,22 @@ fn flag(r: sys::dev::IdlResult<sys::dev::Out<bool>>) -> isize {
     }
 }
 
-/// `-outcome::DENIED`: the capability lacks the op class (or containment).
+/// The capability lacks the op class, or the containment check failed.
 const O_DENIED: isize = -(sys::dev::outcome::DENIED as isize);
-/// `-outcome::REFUSED`: the op is not available on this resource (a motor's
-/// pin or channel).
+/// The op is not available on this resource (a motor pin or channel).
 const O_REFUSED: isize = -(sys::dev::outcome::REFUSED as isize);
-/// The call did not reach the interface (a stale or forged handle).
+/// The call never reached an interface (stale or forged handle).
 const O_NO_SERVER: isize = -1000;
 
-/// Granted → admitted: a byte count, 0, or the driver's -1 ("nothing to
-/// report"). Every refusal on the typed path is another negative value
-/// (`NotFound` from the lookup, `CapStale`, `CapKind`, `CapPerms`), and
-/// `expect_allowed`'s `!= E_PERM` would pass all of them.
+/// Admitted: a byte count, 0, or the driver's `-1`. Other negatives
+/// (`NotFound`, `CapStale`, `CapKind`, `CapPerms`) are failures.
+/// `expect_allowed` would let every one of those through.
 fn expect_admitted(name: &[u8], rc: isize) {
     report(name, rc >= 0 || rc == -1, rc);
 }
 
-/// Look up the `sensor` endpoint for `sensor_type` and read it: the record's
-/// length, `-1` when the driver has nothing to report, `-2` for a sensor the
-/// topology does not grant (so the check names the missing grant), any other
-/// refusal as `-outcome`.
+/// Record length, `-1` when the driver has nothing, `-2` when the topology
+/// granted no endpoint (the report can name the miss), otherwise `-outcome`.
 fn read_sensor(sensor_type: u64, buf: &mut [u8]) -> isize {
     let Some(ep) = sys::dev::lookup(sys::dev::key::SENSOR, sensor_type as u32) else {
         return -2;
@@ -277,20 +248,16 @@ fn read_sensor(sensor_type: u64, buf: &mut [u8]) -> isize {
     }
 }
 
-/// How old a sample may be when it is read: five periods of its stream's rate
-/// (Kconfig `SENSOR_*_HZ`, the kernel's own bound, `azos_abi::sensor_sample::max_age_ns`),
-/// never under this floor. The sensor class's streams hold the newest sample
-/// their task published, so a read finds one acquired before the call, and a
-/// stream whose producer stalled finds an old one.
+/// Floor under the kernel's max age (five periods of `SENSOR_*_HZ`,
+/// via `max_age_ns`). A stream keeps the newest sample its task published,
+/// so a read sees one taken before the call. A stalled producer leaves an old one.
 const SAMPLE_FLOOR_NS: u64 = 500_000_000;
 
-/// Each granted sensor read through its `sensor` endpoint, between two reads
-/// of the vDSO clock: the record has the length of the type, and the
-/// acquisition stamp is on the same clock as the reader's — within its bound
-/// before the call, never after it — and never goes backwards across two
-/// reads. The battery has a reading only where a converter is fitted (QEMU has
-/// none): a measured 2-byte sample, or `NOT_READY`, never an invented value
-/// (a simulated one carries the synthetic flag).
+/// Length matches the type. The stamp shares the vDSO clock: inside the
+/// age bound before the call, never after it, and not backwards across two
+/// reads. A battery reading exists only where a converter is fitted (QEMU
+/// has none): a measured 2-byte sample, or `NOT_READY`. A simulated sample
+/// sets the synthetic flag.
 ///
 /// The summary line is printed only when every check held; the gate row
 /// greps it on both ISAs. Canary: the `sensor-ts-freeze` kernel feature (the
@@ -344,17 +311,16 @@ fn stamped_reads() {
             }
         }
     }
-    // No converter, no battery: a measured sample, or NOT_READY. A made-up
-    // voltage (the old ring read answered 3700 mV flagged synthetic) fails.
+    // No converter, no battery. A measured sample or NOT_READY passes.
+    // An invented voltage with the synthetic flag fails.
     let mut batt = [0u8; 64];
     let battery = sys::dev::lookup(sys::dev::key::SENSOR, sys::SENSOR_TYPE_BATTERY as u32).map(|e| sys::dev::sensor_read(e, &mut batt));
     let synthetic = azos_abi::sensor_sample::SENSOR_SAMPLE_FLAG_SYNTHETIC as u32;
     report(b"sensor read(BATTERY) is a measured 2-byte sample or NOT_READY",
            matches!(battery, Some(Ok(smp)) if smp.len == 2 && smp.flags & synthetic == 0)
                || matches!(battery, Some(Err(sys::dev::outcome::NOT_READY))), 0);
-    // A buffer too short for the record: the reply still carries the whole
-    // record and its length, and the client copies what fits, so the
-    // truncation is visible, never silent.
+    // Short buffer: the reply still carries the full record and its length.
+    // The client copies what fits, so the truncation is visible.
     let imu = sys::dev::lookup(sys::dev::key::SENSOR, sys::SENSOR_TYPE_IMU as u32);
     let mut short = [0u8; 23];
     report(b"sensor read(IMU, 23-byte buffer) reports the 24-byte record",
@@ -364,14 +330,13 @@ fn stamped_reads() {
     }
 }
 
-/// A camera frame reaches this task through the `frame` endpoint, into a
-/// buffer it made: the first call makes it a reader and the camera starts
-/// capturing, so a frame arrives within a few capture periods (the kernel's
-/// `COMPANION_CAMERA_PERIOD_MS`; polled for 5 s). The frame is a JPEG (SOI to
-/// EOI), acquired before the call on the vDSO clock, and the next one is a
-/// later frame. A buffer smaller than the pool's buffer is refused and takes
-/// no frame. Where no camera is built the endpoint is not granted and nothing
-/// is printed.
+/// A camera frame arrives on the `frame` endpoint, into a buffer this task
+/// made. The first call registers a reader and capture starts, so a frame
+/// shows up within a few periods (`COMPANION_CAMERA_PERIOD_MS`, polled for
+/// 5 s). JPEG from SOI to EOI, stamped before the call on the vDSO clock,
+/// and the next frame is a later one. A buffer smaller than the pool's is
+/// refused and takes no frame. No camera built means no endpoint and no
+/// output.
 ///
 /// The summary line is printed only when every check held; the gate row greps
 /// it. Canary: the runtime canary `frame-blank` (the capture task commits zeros).
@@ -426,7 +391,6 @@ fn frame_reads() {
     }
 }
 
-/// One `[CAPTEST]  FAIL  sensor_read_ts(<name>): <what> rc=<rc>` line.
 fn stamped_fail(name: &[u8], what: &[u8], rc: isize) {
     Line::new()
         .s(b"[CAPTEST]  FAIL  sensor_read_ts(").s(name)
@@ -435,14 +399,12 @@ fn stamped_fail(name: &[u8], what: &[u8], rc: isize) {
     unsafe { FAILURES += 1; }
 }
 
-/// A private io_ring for block entries (`OP_BLOCK_READ` / `OP_BLOCK_WRITE`).
 struct BlockRing {
     ring: sys::ring::Ring,
-    /// The `user_data` of the last entry pushed: each entry's own tag.
+    /// `user_data` of the last entry pushed.
     tag: core::cell::Cell<u64>,
 }
 
-/// How long [`BlockRing::io`] waits for an entry's completion.
 const BLOCK_WAIT_MS: u64 = 2_000;
 
 impl BlockRing {
@@ -450,19 +412,16 @@ impl BlockRing {
         sys::ring::setup().ok().map(|ring| BlockRing { ring, tag: core::cell::Cell::new(0) })
     }
 
-    /// One entry: `len` bytes (whole sectors) of the partition the badge
-    /// names, at the partition-relative `sector`, through the ring's data
-    /// buffer. `0` when every byte moved, else the completion's refusal (a
-    /// negative errno), a negative submit, `-3` when no completion came within
-    /// [`BLOCK_WAIT_MS`] or `-4` for a completion of another entry.
+    /// One entry: `len` bytes (whole sectors) of the partition `badge` names,
+    /// at the partition-relative `sector`. `0` when every byte moved.
+    /// Otherwise the completion's errno, a negative submit, `-3` when nothing
+    /// completed within [`BLOCK_WAIT_MS`], or `-4` for another entry's completion.
     ///
-    /// The answer is the completion THIS entry posted, found by its tag, never
-    /// whatever the CQ holds. Under Kconfig `IORING_ASYNC` a block entry the
-    /// kernel admits PARKS: the submit answers 0 (no completion yet) and the
-    /// io_ring worker posts it when the device is done, while a refused one
-    /// completes in the submit. Taking the submit's count as the verdict made
-    /// an admitted entry "pass" before it ran, and the next pop then read the
-    /// previous entry's completion: a refusal read as that entry's 512.
+    /// Match the completion by tag. Under `IORING_ASYNC` an admitted block
+    /// entry parks: submit returns 0 and the worker posts later, while a
+    /// refusal completes inside submit. Treating the submit count as the
+    /// result marked an entry passed before it ran, and the next pop read
+    /// the previous completion.
     fn io(&self, write: bool, badge: u32, sector: u32, buf: &mut [u8]) -> isize {
         let len = buf.len();
         if len > self.ring.data_len() {
@@ -490,7 +449,7 @@ impl BlockRing {
                         Err(e) => -(e.code() as isize),
                     }
                 }
-                // One entry is in flight at a time: any other is a stray.
+                // One entry is in flight. Anything else is a stray.
                 Some(_) => return -4,
                 None if waited >= BLOCK_WAIT_MS => return -3,
                 None => {
@@ -514,8 +473,7 @@ impl BlockRing {
     }
 }
 
-/// Stop the wheel behind a looked-up `motor` endpoint. A failed lookup is
-/// [`O_NO_SERVER`].
+/// A missing endpoint is [`O_NO_SERVER`].
 fn speed_zero(ep: Option<u32>) -> isize {
     match ep {
         Some(ep) => oc(MotorClient::new(Regs(ep)).speed(0)),
@@ -527,27 +485,21 @@ fn speed_zero(ep: Option<u32>) -> isize {
 pub extern "C" fn _start() -> ! {
     sys::println(b"[CAPTEST] Starting...");
 
-    // ── The `block` endpoint scoped to ONE partition (owner round 23) ──
+    // Runs only when the topology grants `block.part.1`. `disk-part-row`
+    // gives autorun read/write on it, and only the gate's partitioned image
+    // (`$AZOS_OUT/build/disk-parted.img`) has a partition 1: 64 raw sectors
+    // after the FAT32 one. Anywhere else the lookup misses and no block
+    // entry is issued. A miss is not a recorded denial. This block is first
+    // because the refusal is the denial record `disk-part-row` reads back,
+    // and those records are bounded per task.
     //
-    // Only where the topology grants it: the `disk-part-row` kernel feature
-    // gives the autorun row `block.part.1` read/write, and only the gate's
-    // partitioned image (`$AZOS_OUT/build/disk-parted.img`) has a partition 1 for it to
-    // name — a 64-sector raw partition after the FAT32 one. Everywhere else
-    // the lookup finds nothing and this block issues no block entry at all (a
-    // miss is not a recorded denial). First in the run on purpose: its
-    // refusal is the denial record the kernel's `disk-part-row` probe reads
-    // back, and denial records are bounded per task.
+    // Sectors are relative to the partition: 0 is the first, 63 the last.
+    // After boot the gate finds the two patterns at the partition's absolute
+    // start and at start + 63. That shows the kernel added the start,
+    // rather than writing LBA 0 (the MBR) and LBA 63.
     //
-    // Sectors are RELATIVE to the partition: 0 is its first sector and 63 its
-    // last. The gate reads the image back after the boot and finds these two
-    // patterns at the partition's ABSOLUTE start and start + 63 — which is
-    // what proves the kernel added the start rather than writing LBA 0 (the
-    // MBR) and LBA 63.
-    //
-    // The row also grants `block.part.0` READ-only (the FAT32 volume): this
-    // task holds an endpoint per partition, and each entry names its partition
-    // by the endpoint's badge (partition `n` is badge `n + 1`), so there is no
-    // ambiguity to refuse.
+    // `block.part.0` is the FAT32 volume, read-only. One endpoint per
+    // partition. The badge is `n + 1`, so the entry names its partition.
     if let Some(part1) = sys::dev::lookup(sys::dev::key::BLOCK, 2) {
         const PART1_SECTORS: u64 = 64;
         let Some(br) = BlockRing::open() else {
@@ -567,12 +519,11 @@ pub extern "C" fn _start() -> ! {
         let mut two = [0u8; 1024];
         expect_errno(b"block read(rel 63, 2 sectors) [crosses the end]",
                      br.io(false, 2, PART1_SECTORS as u32 - 1, &mut two), E_CAPPERMS);
-        // The one the gate row pins: `[BLOCK] scope: ... refused write sector 64+1`.
+        // The gate matches the kernel log for a refused write of sector 64+1.
         expect_errno(b"block write(rel 64) [one past the end]",
                      br.io(true, 2, PART1_SECTORS as u32, &mut first), E_CAPPERMS);
         sys::println(b"[CAPTEST] partition checks done");
 
-        // ── The second partition, a READ-only endpoint, the length ──
         let part0 = sys::dev::lookup(sys::dev::key::BLOCK, 1);
         report(b"lookup(block.part.0) [granted READ]", part0.is_some(), 0);
         if let Some(part0) = part0 {
@@ -594,9 +545,6 @@ pub extern "C" fn _start() -> ! {
         sys::println(b"[CAPTEST] block endpoint checks done");
     }
 
-    // ── POSITIVE: granted sensors are reachable ──────────────────────────
-    // Each read goes through the `sensor` endpoint the topology grants for
-    // that type (`sensor.0`..`sensor.9`, read-only), looked up first.
     let mut imu = [0u8; 24];
     expect_admitted(b"sensor read(IMU)", read_sensor(sys::SENSOR_TYPE_IMU, &mut imu));
     let mut odom = [0u8; 16];
@@ -608,43 +556,30 @@ pub extern "C" fn _start() -> ! {
     let mut batt = [0u8; 2];
     expect_admitted(b"sensor read(BATTERY)", read_sensor(sys::SENSOR_TYPE_BATTERY, &mut batt));
 
-    // ── SENSORTS: the reading's acquisition stamp ──────────────
     stamped_reads();
 
-    // ── The frame class: a camera frame reaches ring 3 ───────────────────
     frame_reads();
 
-    // ── POSITIVE: granted motors accept a write ──────────────────────────
-    // Speed 0 on purpose: this asserts the capability, and must not move a
-    // real robot if the same image is ever booted on hardware.
+    // Speed 0. The check is the capability. A non-zero speed would move a
+    // robot if this image were booted on hardware.
     let motor0 = sys::dev::lookup(sys::dev::key::MOTOR, 0);
     let motor1 = sys::dev::lookup(sys::dev::key::MOTOR, 1);
     expect_admitted(b"motor speed(L,0)", speed_zero(motor0));
     expect_admitted(b"motor speed(R,0)", speed_zero(motor1));
 
-    // ── NEGATIVE: ungranted resources stay refused ───────────────────────
-    //
-    // A wheel the topology does not grant has no handle to look up (asserted
-    // below). What ring 3 can still send is a handle it made up.
+    // An ungranted wheel has no handle (checked below). What ring 3 can
+    // still send is a handle it made up.
     expect_errno(b"motor speed(0) through handle 0 [forged cap]",
                  oc(MotorClient::new(Regs(0)).speed(0)), O_NO_SERVER);
 
-    // ── NEGATIVE, TYPED: the same refusal through Cap<T> ─────────────────
+    // Two properties. The second has no other coverage on a booted machine.
     //
-    // Two properties, and the second is the one with no other coverage on a
-    // booted machine.
+    // A lookup for a capability this task does not hold must come back empty.
+    // A hit would mint authority the boot never granted.
     //
-    // First: `cap_lookup` for a capability this task does not hold must
-    // return nothing. A lookup that answered here would BE a mint — it would
-    // hand out authority the boot never granted — so this is the security
-    // assertion for the whole discovery primitive, not a smoke test.
-    //
-    // This used to ask for `Gpio(0)`, back when the topology granted no GPIO
-    // at all. It grants `gpio.0` deliberately now — that grant is what makes
-    // the drivetrain guard observable, see the hardware-families block below —
-    // so the question moved to a pin that is in range and belongs to nobody.
-    // Picking an ungranted resource is the whole content of this check: an
-    // ungranted resource that later becomes granted turns it into a tautology.
+    // `gpio.0` is granted so the drivetrain guard below can be observed.
+    // The pin checked here is in range and belongs to nobody. If that pin
+    // is later granted, the check passes for the wrong reason.
     report(b"lookup(gpio.63) [ungranted pin]",
            sys::dev::lookup(sys::dev::key::GPIO, 63).is_none(), 0);
     report(b"lookup(pwm.7) [ungranted channel]",
@@ -652,13 +587,12 @@ pub extern "C" fn _start() -> ! {
     report(b"lookup(motor.9) [no such wheel]",
            sys::dev::lookup(sys::dev::key::MOTOR, 9).is_none(), 0);
 
-    // Second: a call through an endpoint holding only the op class `READ`
-    // that asks for `WRITE` is refused, and that refusal reaches the flight
+    // A WRITE on an endpoint that holds only `READ` is refused, and that
+    // refusal reaches the flight
     // recorder as `SAFETY_CAP_DENIED_TYPED` (under the endpoint kind: the
-    // kernel's `cap-deny-smoke` reads it back off the disk). The IMU's i2c
-    // endpoint is granted READ only on purpose (a write could put the sensor
-    // that feeds the L0 reflexes to sleep), so this is the strongest refusal
-    // the topology offers: a real capability, the wrong class.
+    // kernel's `cap-deny-smoke` reads it back off the disk). The IMU i2c
+    // endpoint is READ-only on purpose: a write could sleep the sensor that
+    // feeds the L0 reflexes. A real capability, the wrong op class.
     if let Some(imu) = sys::dev::lookup(sys::dev::key::I2C, sys::dev::i2c::badge(0, 0x68)) {
         let mut i2c = I2cClient::new(Ep(imu));
         expect_errno(b"i2c write(IMU PWR_MGMT_1) [read-only endpoint]",
@@ -666,26 +600,19 @@ pub extern "C" fn _start() -> ! {
     } else {
         report(b"lookup(i2c.0.0x68) [granted READ]", false, 0);
     }
-    // A handle that names nothing never reaches an interface: the kernel's
-    // call refuses it. Handle 0 is `Cap::NULL`, the cheapest possible forgery
-    // and the one a caller passing an uninitialised variable sends.
+    // A handle that names nothing never reaches an interface. Handle 0 is
+    // `Cap::NULL`, which is what an uninitialised variable sends.
     {
         let forged = GpioClient::new(Regs(0));
         expect_errno(b"gpio read through handle 0 [forged cap]", val(forged.read()), O_NO_SERVER);
     }
 
-    // And the positive control for the primitive itself, on a capability the
-    // topology DOES grant this task: without it, every assertion above is
-    // satisfied by a `cap_lookup` that always fails.
-    // A handle is a non-negative value, so "not refused" is `>= 0` — the
-    // same trap the socket-fd assertion hit: fd 0 and cap slot 0 are both
-    // valid, and `> 0` would have failed on the very first capability minted.
+    // Positive control, on a capability the topology does grant. Without it
+    // a lookup that always fails would satisfy every check above.
     report(b"lookup(motor.0) [granted]", motor0.is_some(), 0);
 
-    // ── Cap<File>: a file as a capability, from ring 3 ──────────────────
-    //
-    // `HELLO.TXT` is on every image the gate builds, so the read-back carries
-    // content only the real filesystem can supply.
+    // `HELLO.TXT` is on every image the gate builds. The bytes read back
+    // are content only the real filesystem has.
     {
         const HELLO: &[u8] = b"Hello from AzOS FAT32!\n";
         const E_CAPPERMS: isize = -(sys::Status::CapPerms as isize);
@@ -710,23 +637,20 @@ pub extern "C" fn _start() -> ! {
         expect_errno(b"file_open_typed with neither READ nor WRITE",
                      open_root(sys::cstr!(b"/fat/HELLO.TXT"), sys::OpenFlags::CREATE), E_INVAL);
         let mut scratch = [0u8; 4];
-        // Handle 0 names no kind at all: `SYS_INVOKE` refuses it as a malformed
-        // call (Invalid, as `send_typed(0)` in abitest), not as a stale slot.
+        // Handle 0 names no kind. `SYS_INVOKE` refuses it as a malformed call
+        // (`Invalid`, same as `send_typed(0)` in abitest), not as a stale slot.
         expect_errno(b"file_read_typed(0) [forged cap]",
                      sys::posix::file_read_typed(0, &mut scratch), E_INVAL);
     }
 
-    // ── The owner-round-23 file calls (597-601), from ring 3 ────────────
-    //
-    // Non-destructive on `/fat`: every image the gate builds is shared by
-    // other rows, so the mutating FAT32 paths are covered by `tests/host/fs-tests`
-    // on an in-memory volume, and here only what cannot change the image runs
-    // against it. The positive mkdir/rmdir work on the tmpfs `/tmp` instead.
+    // `/fat` is shared with other gate rows, so the checks here do not
+    // mutate it. Mutating FAT32 paths live in `tests/host/fs-tests` on an
+    // in-memory volume. mkdir and rmdir that must succeed use tmpfs `/tmp`.
     {
         const E_NOTEMPTY: isize = -(sys::Status::NotEmpty as isize);
         const E_INVAL: isize = -(sys::Status::Invalid as isize);
-        // Every name is beneath the task's root `Cap<Dir>` (read-only): the
-        // write authority is the row's tree on `/fat` and `/tmp`.
+        // Names sit under the task's root `Cap<Dir>`, which is read-only.
+        // Write authority is the row's tree on `/fat` and its scratch.
         let root = root_dir();
         let rc = |r: Result<(), sys::Status>| match r { Ok(()) => 0, Err(e) => e.to_syscall_ret() as isize };
         let mut st = [0u8; 48];
@@ -753,29 +677,30 @@ pub extern "C" fn _start() -> ! {
         }
         expect_errno(b"fsync_typed(0) [forged cap]", sys::posix::fsync_typed(0), -(sys::Status::Invalid as isize));
 
-        // These five need a `Cap<File>` WRITE tree covering the
-        // path. The QEMU topology grants autorun `/fat` and `/tmp` (a tmpfs
-        // directory); everything else is refused with Denied before the
-        // filesystem is asked, so the refusal says nothing about existence.
+        // The calls below need a WRITE tree over the path. QEMU grants
+        // autorun `/fat` and its scratch on tmpfs. Anything else is
+        // `Denied` before the filesystem is asked, so the refusal is not
+        // about whether the name exists.
         const E_ACCES: isize = -(sys::Status::Denied as isize);
         expect_errno(b"truncate(/fat/NOSUCH.TXT) -> -ENOENT [tree /fat]",
                      rc(sys::posix::truncate_at(root, sys::cstr!(b"fat/NOSUCH.TXT"), 0)), E_NOENT);
-        // Admitted, and answered by FAT32 itself: the target is no 8.3 name.
-        // (Not a missing source: that is NotFound now, asserted below, but
-        // this one names the FAT32 name check itself.)
+        // FAT32 answers this itself: the target is not an 8.3 name.
+        // A missing source is `NotFound`, checked below.
         expect_errno(b"rename(/fat/NOSUCH.TXT -> /fat/not-an-8.3-name) -> -EINVAL [tree /fat]",
                      rc(sys::posix::rename_at(root, sys::cstr!(b"fat/NOSUCH.TXT"), sys::cstr!(b"fat/not-an-8.3-name"))), E_INVAL);
         expect_errno(b"rename(/fat/HELLO.TXT -> /nomount/X) -> -EACCES [no tree on /nomount]",
                      rc(sys::posix::rename_at(root, sys::cstr!(b"fat/HELLO.TXT"), sys::cstr!(b"nomount/X"))), E_ACCES);
-        expect_errno(b"rmdir(/tmp/nosuchdir) -> -ENOENT", rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/nosuchdir"))), E_NOENT);
+        expect_errno(b"rmdir(/tmp/captest.d/nosuchdir) -> -ENOENT",
+                     rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/captest.d/nosuchdir"))), E_NOENT);
         expect_errno(b"rmdir(/nosuch) -> -EACCES [no tree on /]", rc(sys::posix::rmdir_at(root, sys::cstr!(b"nosuch"))), E_ACCES);
         expect_errno(b"unlink(/nosuch/x) -> -EACCES [no tree on /nosuch]",
                      rc(sys::posix::unlink_at(root, sys::cstr!(b"nosuch/x"))), E_ACCES);
         expect_errno(b"mkdir(/captest.d) -> -EACCES [no tree on /]",
                      rc(sys::posix::mkdir_at(root, sys::cstr!(b"captest.d"))), E_ACCES);
-        // RESOLVE_BENEATH: a `..` stays beneath the directory. `tmp/../nosuch`
-        // is `/nosuch` (no tree: refused as a name there); a `..` above the root
-        // and an absolute name are refused before any filesystem is asked.
+        // `RESOLVE_BENEATH`: `..` stays under the directory. `tmp/../nosuch`
+        // is `/nosuch`, and there is no tree there, so it is refused. A `..`
+        // above the root, and an absolute name, are refused before any
+        // filesystem is asked.
         expect_errno(b"rmdir_at(root, tmp/../nosuch) -> -EACCES [no tree on /nosuch]",
                      rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/../nosuch"))), E_ACCES);
         expect_errno(b"mkdir_at(root, ../tmp/x) -> -EINVAL [.. above the directory]",
@@ -784,19 +709,30 @@ pub extern "C" fn _start() -> ! {
                      rc(sys::posix::mkdir_at(root, sys::cstr!(b"tmp/../../tmp/x"))), E_INVAL);
         expect_errno(b"mkdir_at(root, /tmp/x) -> -EINVAL [an absolute name]",
                      rc(sys::posix::mkdir_at(root, sys::cstr!(b"/tmp/x"))), E_INVAL);
-        expect_errno(b"mkdir(/tmp/captest.d)", rc(sys::posix::mkdir_at(root, sys::cstr!(b"tmp/captest.d"))), 0);
-        expect_errno(b"mkdir(/tmp/captest.d/x)", rc(sys::posix::mkdir_at(root, sys::cstr!(b"tmp/captest.d/x"))), 0);
-        expect_errno(b"rmdir(/tmp/captest.d) [not empty] -> -ENOTEMPTY",
-                     rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/captest.d"))), E_NOTEMPTY);
-        expect_errno(b"rmdir(/tmp/captest.d/x) -> 0", rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/captest.d/x"))), 0);
-        expect_errno(b"rmdir(/tmp/captest.d) -> 0", rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/captest.d"))), 0);
-        expect_errno(b"rmdir(/tmp/captest.d) again -> -ENOENT",
-                     rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/captest.d"))), E_NOENT);
+        // The sequence runs beneath `/tmp/captest.d`. A private scratch is that
+        // directory, made before this image ran, and only names beneath it are
+        // writable. A shared one is `/tmp`, where the directory is made here.
+        let shared = azos_limits::SHARED_TMP;
+        if shared {
+            expect_errno(b"mkdir(/tmp/captest.d) [shared /tmp]", rc(sys::posix::mkdir_at(root, sys::cstr!(b"tmp/captest.d"))), 0);
+        } else {
+            expect_errno(b"mkdir(/tmp/captest.d) [no write on parent]", rc(sys::posix::mkdir_at(root, sys::cstr!(b"tmp/captest.d"))), E_ACCES);
+        }
+        expect_errno(b"mkdir(/tmp/captest.d/w)", rc(sys::posix::mkdir_at(root, sys::cstr!(b"tmp/captest.d/w"))), 0);
+        expect_errno(b"mkdir(/tmp/captest.d/w/x)", rc(sys::posix::mkdir_at(root, sys::cstr!(b"tmp/captest.d/w/x"))), 0);
+        expect_errno(b"rmdir(/tmp/captest.d/w) [not empty] -> -ENOTEMPTY",
+                     rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/captest.d/w"))), E_NOTEMPTY);
+        expect_errno(b"rmdir(/tmp/captest.d/w/x) -> 0", rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/captest.d/w/x"))), 0);
+        expect_errno(b"rmdir(/tmp/captest.d/w) -> 0", rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/captest.d/w"))), 0);
+        expect_errno(b"rmdir(/tmp/captest.d/w) again -> -ENOENT",
+                     rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/captest.d/w"))), E_NOENT);
+        if shared {
+            expect_errno(b"rmdir(/tmp/captest.d) -> 0 [shared /tmp]", rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/captest.d"))), 0);
+        }
 
-        // `mkdir` and `unlink` reach FAT32 under `/fat` (they
-        // used to know only the ramfs, so `mkdir /fat/X` answered -1), and
-        // `rename` answers with the real errno instead of Io. Everything
-        // created here is removed again: this image is private to the row.
+        // `mkdir` and `unlink` hit FAT32 under `/fat`, not only the ramfs,
+        // and `rename` returns the real errno. Remove everything created
+        // here. This image belongs to the row.
         const E_EXIST: isize = -(sys::Status::Exists as isize);
         const E_ISDIR: isize = -(sys::Status::IsDir as isize);
         expect_errno(b"mkdir(/fat/HERMD) -> 0 [FAT32]",
@@ -823,13 +759,12 @@ pub extern "C" fn _start() -> ! {
                      rc(sys::posix::rmdir_at(root, sys::cstr!(b"fat/HERMD"))), 0);
     }
 
-    // ── THE THREE HARDWARE FAMILIES, from ring 3 ────────────────────
-    //
-    // Gpio, I2c and Pwm are interfaces the kernel hosts; a task reaches one
-    // through the endpoint capability its topology row grants, the badge of
-    // which is the resource. The topology names one free resource per family
-    // — and, deliberately, two resources that BELONG TO A MOTOR so the
-    // refusal can be observed.
+    filemap::run();
+
+    // Gpio, I2c and Pwm are hosted by the kernel. The task reaches one
+    // through the endpoint its row grants; the badge is the resource. The
+    // topology names one free resource per family, and two that a motor
+    // owns, so the refusal can be seen.
     {
         const GPIO: u16 = sys::dev::key::GPIO;
         const PWM: u16 = sys::dev::key::PWM;
@@ -848,9 +783,8 @@ pub extern "C" fn _start() -> ! {
         report(b"lookup(gpio.0) [granted]",      gpio_motor.is_some(), 0);
         report(b"lookup(i2c.0.0x68) [granted]",  i2c_imu.is_some(),    0);
 
-        // GPIO: a WRITE-then-READ round trip through two different ops, so a
-        // handler stubbed to return 0 is caught by the read-back rather than
-        // believed. Pin 20 belongs to nothing else on this machine.
+        // Write, then read, through two ops. A handler that always returns 0
+        // fails the read-back. Pin 20 belongs to nothing else on this machine.
         if let Some(ep) = gpio_free {
             let mut g = GpioClient::new(Regs(ep));
             expect_allowed(b"gpio set_dir(20, output)", oc(g.set_dir(sys::dev::gpio::DIR_OUTPUT)));
@@ -860,10 +794,9 @@ pub extern "C" fn _start() -> ! {
             expect_errno(b"gpio read(20) -> 0", val(g.read()), 0);
         }
 
-        // I2C: the read-back carries a value only the real device can supply.
-        // WHO_AM_I on an MPU-6050 is register 0x75 and reads 0x68 — its own
-        // address. A stubbed handler cannot produce it, and unlike an rc of 0
-        // it is not a value that appears by accident.
+        // WHO_AM_I on an MPU-6050 is register 0x75 and reads 0x68, its own
+        // address. A stubbed handler cannot produce that. Unlike an rc of 0,
+        // 0x68 is not a value that shows up by accident.
         if let Some(ep) = i2c_imu {
             let mut i2c = I2cClient::new(Ep(ep));
             expect_errno(b"i2c detect(0.0x68) [simulated IMU acks]", val(i2c.detect()), 1);
@@ -877,10 +810,8 @@ pub extern "C" fn _start() -> ! {
                    who[0] == 0x68, who[0] as isize);
         }
 
-        // PWM on a free channel. Asserted on the outcome alone, and that
-        // is a stated limit rather than an oversight: the interface has no
-        // read-back, so there is nothing to read — the one observable this
-        // family offers is the refusal below.
+        // Free PWM channel. The interface has no read-back, so the outcome
+        // is all that can be checked. The refusal below is the other observable.
         if let Some(ep) = pwm_free {
             let mut p = PwmClient::new(Regs(ep));
             expect_allowed(b"pwm set_period(ch4)", oc(p.set_period(20_000_000)));
@@ -889,19 +820,14 @@ pub extern "C" fn _start() -> ! {
             expect_allowed(b"pwm disable(ch4)", oc(p.disable()));
         }
 
-        // ── THE SECURITY HALF: a capability is not enough ──────────
+        // These four hold a granted capability for a resource the drivetrain
+        // owns. The kernel must refuse each one. PWM channel 0 is motor 0's
+        // duty. GPIO 0 is an H-bridge direction pin. Reaching either below
+        // `motor_set` skips the e-stop latch and the motor envelope. Duty
+        // sets how fast the wheel turns. Direction sets which way.
         //
-        // These four hold a VALID, GRANTED capability for a resource the
-        // drivetrain owns, and the kernel must refuse every one. PWM channel 0
-        // is motor 0's duty; GPIO 0 is one of its H-bridge direction pins.
-        // Reaching either below `motor_set` bypasses the e-stop latch and the
-        // motor envelope together — the duty route decides how FAST a wheel
-        // turns, the direction route decides which WAY, and the second guard
-        // did not exist at first.
-        //
-        // The distinction that makes these worth writing: REFUSED here means
-        // "you hold it and you still may not", which is a different claim
-        // from the DENIED a capability without the op class gives. Without the
+        // `REFUSED` means the task holds the capability and still may not.
+        // `DENIED` is a capability that lacks the op class. Without the
         // grants above, deleting both guards would leave this file passing.
         if let Some(ep) = pwm_motor {
             let mut p = PwmClient::new(Regs(ep));
@@ -916,22 +842,17 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
-    // ── THE PID FAMILY of the `Motor` interface: the first ring-3 caller ──
+    // Host tests hit the server, not this boundary. Autorun holds `motor.0`
+    // and `motor.1` read-write, so the ops are reachable from a booted machine.
     //
-    // The PID ops were reachable and had ZERO ring-3 callers: autorun holds
-    // `motor.0` and `motor.1` RW, so they were available and simply never made
-    // from a booted machine. Their host tests exercise the server, not the
-    // boundary.
-    //
-    // The pair rule matters here: these ops demand WRITE on BOTH wheels'
-    // endpoints because they command the drivetrain in one operation, and
-    // autorun holds both, so there is no "one wheel only" state to reach from
-    // ring 3 (the host tests state it).
+    // Each op needs WRITE on both wheels: one call commands the drivetrain.
+    // Autorun holds both, so ring 3 cannot reach a one-wheel-only state.
+    // The host tests cover that.
     if let Some(ep) = motor0 {
         let mut m = MotorClient::new(Regs(ep));
 
-        // NEGATIVE: a handle that names nothing never reaches the interface.
-        // A handler stubbed to return 0 fails all six of these.
+        // A handle that names nothing never reaches the interface.
+        // A handler that always returns 0 fails all six.
         let mut forged = MotorClient::new(Regs(0));
         expect_errno(b"motor pid_target through handle 0 [forged cap]",
                      oc(forged.pid_target(0, 0)), O_NO_SERVER);
@@ -946,23 +867,19 @@ pub extern "C" fn _start() -> ! {
         expect_errno(b"motor pid_reset through handle 0 [forged cap]",
                      oc(forged.pid_reset()), O_NO_SERVER);
 
-        // POSITIVE, and the enable/enabled pair is the one that discriminates:
-        // it writes through one op and reads back through ANOTHER, so a
-        // handler stubbed to return success is caught by the read-back rather
-        // than believed. `PID_ENABLED` has exactly one writer (this program)
-        // and `rt_motor_task` only reads it, so the round trip is not a race.
+        // Enable through one op, read back through another. A handler that
+        // always returns success fails the read-back. This program is the
+        // only writer of `PID_ENABLED`. `rt_motor_task` only reads it, so
+        // the round trip is not a race.
         //
-        // Target stays 0 throughout ON PURPOSE: the PID is enabled from boot,
-        // so `rt_motor_task` is ALREADY taking the PID branch and driving the
-        // wheels from its output. A non-zero target here would spin the
-        // drivetrain of a machine running a capability test.
-        // The boot state is NOT assumed. It is `true` today --
-        // `motor_pid_init()` enables closed-loop control at startup, so
-        // `rt_motor_task` runs the PID branch for the whole boot -- but that is
-        // a kernel boot policy, and pinning it from a capability test would
-        // make this program fail for a reason that has nothing to do with
-        // capabilities. Recorded as a diagnostic, asserted as a round trip
-        // from whatever it is, and put back at the end.
+        // Target stays 0. PID is on from boot, so `rt_motor_task` is already
+        // driving the wheels from its output. A non-zero target would spin
+        // a machine that is only running a capability test.
+        //
+        // Boot state is not pinned. `motor_pid_init()` turns closed-loop on
+        // today, but that is boot policy. Failing here over it would not be
+        // a capability failure. Record the bool, round-trip from whatever
+        // it is, and restore it at the end.
         let pid_boot = flag(m.pid_enabled());
         report(b"motor pid_enabled [boot state is a clean bool]",
                pid_boot == 0 || pid_boot == 1, pid_boot);
@@ -972,72 +889,59 @@ pub extern "C" fn _start() -> ! {
         expect_errno(b"motor pid_enabled -> 0 after disable", flag(m.pid_enabled()), 0);
         expect_allowed(b"motor pid_enable(true)", oc(m.pid_enable(true)));
         expect_errno(b"motor pid_enabled -> 1 after enable", flag(m.pid_enabled()), 1);
-        // Back to the boot state, whatever it was.
         expect_allowed(b"motor pid_enable [restore boot state]", oc(m.pid_enable(pid_boot == 1)));
 
-        // The gains echo is a DIAGNOSTIC, not the assertion -- said plainly
-        // because it looks like one. `motor_pid_set_gains` prints
-        // "[MOTOR-PID] Gains updated: Kp=4242 Ki=137 Kd=9" from inside the
-        // call, with values only this caller could have supplied, so a human
-        // reading the log can see the arguments reached the driver. What
-        // actually discriminates for this family is the enable/enabled round
-        // trip above.
+        // The gains call is a log probe. It looks like an assertion.
+        // `motor_pid_set_gains` prints "Kp=4242 Ki=137 Kd=9" from inside the
+        // call, values only this caller would pass, so a log shows the
+        // arguments reached the driver. The enable/enabled round trip above
+        // is what checks this family.
         expect_allowed(b"motor pid_gains(4242,137,9)", oc(m.pid_gains(4242, 137, 9)));
-        // Put the boot defaults back: the gains are global to the PID and a
-        // capability test must not leave the controller misconfigured for
-        // whatever runs next in this boot.
+        // Gains are global to the PID. Put the boot defaults back so the
+        // next thing in this boot does not inherit a test configuration.
         expect_allowed(b"motor pid_gains [restore 1,0,0]", oc(m.pid_gains(1, 0, 0)));
 
-        // Target 0, not a live setpoint. The PID runs from boot, so a
-        // non-zero target here would set `rt_motor_task` driving the wheels of
-        // a machine running a capability test -- and it would buy no
-        // assertion, because the resulting PWM is not observable from ring 3.
+        // Target 0, not a live setpoint. PID runs from boot, so a non-zero
+        // target would drive the wheels. The resulting PWM is not visible
+        // from ring 3, so it would not strengthen the check.
         expect_allowed(b"motor pid_target(0,0)", oc(m.pid_target(0, 0)));
         // A target past the loop's `i16` is refused, not truncated.
         expect_errno(b"motor pid_target(70000,0) [past i16]",
                      oc(m.pid_target(70_000, 0)), -(sys::dev::outcome::BAD_ARGUMENT as isize));
 
-        // The tick is asserted on its ABI SHAPE only, and that is a limit
-        // worth stating rather than hiding. `motor_pid_tick` returns (0,0)
-        // while PID is disabled, so the value here is a constant; and the
-        // moment PID is ENABLED, `rt_motor_task` ticks the same controller and
-        // the same `TICK_STATE` on its own cadence, so a PWM read back from
-        // ring 3 would be a race in both directions. What can be pinned
-        // soundly is that the call reaches the interface and answers.
+        // The tick check is only that the call reaches the interface and
+        // answers. While PID is disabled the result is (0, 0), a constant.
+        // Once PID is enabled, `rt_motor_task` ticks the same controller and
+        // the same `TICK_STATE` on its own cadence, so a PWM read from ring 3
+        // races in both directions.
         //
-        // The same reason keeps the OVERFLOW GUARD out of here.
+        // Same reason the overflow guard stays out of this test.
         // `motor_pid_tick` saturates `elapsed * 1000` and the encoder deltas
-        // deliberately -- its own comment calls that "a security bound, not a
-        // robustness nicety", because `now` and `ticks` come straight from
-        // ring 3 and this kernel is `panic = "abort"`. Exercising it from here
-        // would mean writing hostile values into the LIVE controller state
-        // `rt_motor_task` shares. It is pinned on the host instead --
-        // `tests/host/drivers-tests`, `mod motor_pid_tick_bounds`.
+        // on purpose. The driver treats that saturation as a security bound:
+        // `now` and `ticks` come from ring 3, and this kernel is
+        // `panic = "abort"`. Trying it here would write hostile values into
+        // controller state that `rt_motor_task` shares. The host test covers
+        // it (`tests/host/drivers-tests`, `mod motor_pid_tick_bounds`).
         expect_allowed(b"motor pid_tick answers",
                        oc(m.pid_tick(0, 0, sys::vdso_uptime_ticks())));
-        // Leave the controller as it was found: state cleared and target 0.
+        // Clear the state and leave the target at 0, as the controller was found.
         expect_allowed(b"motor pid_reset", oc(m.pid_reset()));
     }
 
-    // ── DIAGNOSTIC: what the sensors actually reported ───────────────────
-    // Not assertions — QEMU has no ultrasonic rangefinder, no IMU and no ADC,
-    // so there are no correct values to assert against. They are printed
-    // because the alternative is inferring them, and inferring is what cost
-    // time here: `reflex` sat silent and it was not possible to tell from its
-    // output whether it was reading a clear road or reading nothing at all.
+    // Printed, not checked. QEMU has no rangefinder, no IMU and no ADC,
+    // so there is no correct value to assert. `reflex` can sit silent
+    // because the road is clear or because the read was empty.
     //
-    // On the RANGE line: under QEMU the driver IS initialised and serves the
-    // simulated distance array, so these are real numbers (1500/800 mm at
-    // boot), not zeros — `reflex-smoke` drives them to force a decision.
+    // Under QEMU the RANGE driver is up and serves the simulated distances
+    // (1500/800 mm at boot), not zeros. `reflex-smoke` drives those numbers
+    // to force a decision.
     //
-    // The ABI still has a latent ambiguity worth recording. `sensor_read_dispatch`
-    // computes the value as `us_read_mm(0).unwrap_or(0)`, so an
-    // *uninitialised or absent* sensor would reach userspace as 0 mm, which
-    // is also what an obstacle pressed against the bumper reads. reflex
-    // guards its comparison with `range_front > 0`, so that case becomes "no
-    // obstacle" — a safety daemon failing silent-open. It does not arise in
-    // QEMU and is not patched from userspace: it is a decision about what the
-    // sensor ABI should say when there is nothing to report.
+    // `sensor_read_dispatch` uses `us_read_mm(0).unwrap_or(0)`. An absent
+    // sensor reaches userspace as 0 mm, which is also a bumper contact.
+    // `reflex` treats `range_front > 0` as the obstacle test, so the absent
+    // case looks like a clear road and the daemon fails open. That does not
+    // happen under QEMU, and userspace does not patch it. The ABI still
+    // has to say what "nothing to report" means.
     Line::new()
         .s(b"[CAPTEST] RANGE front_mm=").i(u16::from_le_bytes([range[0], range[1]]) as isize)
         .s(b" right_mm=").i(u16::from_le_bytes([range[2], range[3]]) as isize)
@@ -1047,65 +951,44 @@ pub extern "C" fn _start() -> ! {
         .s(b"[CAPTEST] BATTERY mv=").i(u16::from_le_bytes([batt[0], batt[1]]) as isize)
         .flush();
 
-    // ── RETIRED — a syscall number that must no longer answer ───────────
-    //
-    // 116 was `SYS_CAP_GRANT`: it let a ring-3 task hand one of its
-    // capabilities to another task. The capability model has them granted at
-    // boot and not allocated dynamically -- that is what makes the set of
-    // rights a robot holds a static, auditable fact -- and the gate its own design
-    // requires for dynamic delegation was never built. So the call
-    // was removed.
-    //
-    // Removing a syscall from the source is not the same as it being refused
-    // at the boundary, and only the second one is a security property. A stale
-    // dispatch arm, a fallthrough, or a number quietly reassigned to something
-    // else would all leave the source looking clean. So ask the kernel, from
-    // ring 3, the way an old binary or an attacker would, and require a
-    // refusal.
-    //
-    // Deliberately called with plausible arguments -- a live TID, a handle
-    // shape, a permission mask -- rather than zeros, so that a handler which
-    // survived somewhere cannot pass this by rejecting nonsense input.
-    let rc = unsafe { raw_syscall3(116, 1, 0x0001_0001, 0x3) };
-    report(b"SYS_CAP_GRANT is refused", rc < 0, rc);
+    // 116 is a cap grant with no vDSO entry and no table slot. The vDSO-only
+    // gate answers Denied; dispatch answers Unsupported. The arguments are
+    // plausible, so a handler that is still wired up cannot pass by rejecting junk.
+    // SAFETY: the syscall takes plain integers; the vDSO data page is mapped read-only in every native task.
+    let (rc, flags) = unsafe {
+        (raw_syscall3(116, 1, 0x0001_0001, 0x3),
+         core::ptr::read_volatile((azos_abi::vdso::VDSO_USER_BASE + azos_abi::vdso::VDSO_FLAGS_OFFSET) as *const u32))
+    };
+    let want = if flags & azos_abi::vdso::VDSO_FLAG_SYSCALL_VDSO_ONLY != 0 { sys::Status::Denied } else { sys::Status::Unsupported };
+    report(b"SYS_CAP_GRANT is refused", rc == -(want as isize), rc);
 
-    // ── The kernel's own mappings must not be reachable from ring 3 ─────
+    // Every user page table carries the kernel mappings, merged at exec
+    // and fork. The merge copies the kernel PTE, a pointer to the kernel's
+    // own next-level table. A walk from a user table into the shared region
+    // lands on the kernel's table, not a copy. `munmap` walks and clears.
     //
-    // Every user page table carries the kernel's mappings, merged in at exec
-    // and fork. The merge copies the kernel's PTE -- which is a POINTER to the
-    // kernel's own next-level table -- so a walk down a user page table to any
-    // address in the shared region lands on the kernel's table, not on a copy
-    // of it. `munmap` walks and clears.
+    // `SYS_MO_UNMAP` has no capability check. Profiles that list it let it
+    // through (`crates/core/caps/src/seccomp.rs`, CAPTEST.ELF and
+    // VSBENCH.ELF), so here it is one unprivileged call. Before seccomp ran
+    // at exec it was any ring-3 task, and a task with no filter still
+    // reaches it. Clearing the UART PTE kills `kprintln!`. The next store
+    // takes a fatal S-mode fault. With `panic = "abort"` the board resets.
+    // On a robot that is a stop mid-motion from one syscall.
     //
-    // `SYS_MO_UNMAP` has no capability check, and every image profile that lists
-    // it lets it through (`crates/core/caps/src/seccomp.rs`: CAPTEST.ELF and
-    // VSBENCH.ELF), so for those programs this is one unprivileged call. It
-    // was any ring-3 task before seccomp was installed at exec, and a task
-    // under no filter still reaches it. Clearing the UART's PTE kills
-    // `kprintln!`; the next one takes a fatal S-mode store fault, and with
-    // `panic = "abort"` that is a board reset. On a robot that is the machine
-    // stopping mid-motion because a userspace program made one syscall.
+    // All three addresses sit below the old `USER_VA_TOP`, so the guard
+    // that was supposed to stop this accepted them. A return of 0 may
+    // reset the board before the failure is printed.
     //
-    // Three addresses, all below the old `USER_VA_TOP` ceiling and therefore
-    // all accepted by the guard that was meant to prevent exactly this.
-    // Asking for a refusal, not for a return code -- if this ever returns 0
-    // again the board may not survive to print the failure.
-    //
-    // The property is ISA-neutral (the kernel's own console + interrupt
-    // controller must never be unmappable from ring 3) but the addresses are
-    // not: riscv64's are CLINT/PLIC/UART; aarch64 has no CLINT/PLIC — its
-    // interrupt controller is the GICv3 distributor + redistributor. Each
-    // side's literals match the SAME addresses `kernel/src/main.rs` maps with
-    // `map_mmio_region` on that ISA (`crates/drivers/base/src/platform.rs`'s
-    // `hw::UART_BASE`, `arch/aarch64/src/gic.rs`'s `GICD_BASE`/
-    // `GICR_BASE`, and riscv64's own CLINT/PLIC literals) — restated here
-    // rather than imported, the same tradeoff `platform.rs`'s own vDSO
-    // const-check makes: this crate is `no_std`/`no_main` userspace and does
-    // not link the kernel's drivers or arch crates, and the two builds are
-    // separate ELFs per ISA, so a `#[cfg(target_arch)]` table is not a twin
-    // in the sense the kernel-side rule means — it is the same pattern
-    // `userspace/tests/ipctest`'s `spawn()` already uses for its per-ISA register
-    // names.
+    // Ring 3 must not unmap the console or the interrupt controller. The
+    // addresses differ by ISA. riscv64 is CLINT, PLIC and UART. aarch64
+    // has no CLINT or PLIC; it is the GICv3 distributor and redistributor.
+    // The literals match what `kernel/src/main.rs` maps with
+    // `map_mmio_region` (`hw::UART_BASE`, `GICD_BASE` / `GICR_BASE`, and
+    // the riscv64 CLINT/PLIC literals). Copied rather than imported: this
+    // `no_std` / `no_main` crate does not link the kernel drivers or arch
+    // crates, and each ISA is its own ELF. A `#[cfg(target_arch)]` table
+    // here follows ipctest's `spawn()` register names. It is not a second
+    // copy of a kernel constant.
     #[cfg(target_arch = "riscv64")]
     let kernel_critical: [(&[u8], u64); 3] = [
         (b"munmap(CLINT) is refused", 0x0200_0000u64),
@@ -1118,9 +1001,9 @@ pub extern "C" fn _start() -> ! {
         (b"munmap(GICR) is refused", 0x080A_0000u64),
         (b"munmap(UART) is refused", 0x0900_0000u64),
     ];
-    // x86_64 (QEMU microvm): the local APIC (`arch-x86_64`'s `lapic_pa`), the
-    // I/O APIC and the first virtio-mmio slot, where the boot volume is. The
-    // console is port I/O: there is no UART page to unmap.
+    // x86_64 QEMU microvm: local APIC (`lapic_pa`), the I/O APIC, and the
+    // first virtio-mmio slot, which holds the boot volume. The console is
+    // port I/O, so there is no UART page to unmap.
     #[cfg(target_arch = "x86_64")]
     let kernel_critical: [(&[u8], u64); 3] = [
         (b"munmap(LAPIC) is refused", 0xFEE0_0000u64),
@@ -1132,14 +1015,9 @@ pub extern "C" fn _start() -> ! {
         report(name, rc < 0, rc);
     }
 
-    // The other half of the same property, and the one that would catch an
-    // over-broad fix: a task must still be able to unmap its OWN memory.
-    // Refusing everything would make the check above pass while breaking the
-    // syscall, and nothing else here would notice.
-    // The other half of the same property, and the half that catches an
-    // over-broad fix: refusing the kernel's pages must not mean refusing
-    // everything. "return -1 always" satisfies the three checks above and
-    // breaks the syscall, and nothing else in the gate would notice.
+    // The other half: a task must still unmap its own memory. Refusing
+    // every address ("return -1 always") would pass the three checks above
+    // and break the syscall. Nothing else in the gate would notice.
     let p = map_word(4096, sys::Prot::READ_WRITE);
     if p > 0 {
         let rc = unmap_word(p as u64, 4096);
@@ -1148,36 +1026,31 @@ pub extern "C" fn _start() -> ! {
         report(b"mmap for the own-page check", false, p);
     }
 
-    // A ring-3 interrupt, delivered mask-until-ACK. Before the MMIO section,
-    // whose refusals must stay last (bounded denial records).
+    // Ring-3 interrupt, mask until ACK. It runs before the MMIO section.
+    // Those refusals stay last: denial records are bounded.
     irq_section();
 
-    // ── MMIO by device handle ────────────────────────────────
+    // `DOMAIN_MMIO_MAP` takes a device handle on the hardware bus, never an
+    // address. The capability says whether the window may be written.
+    // `mmio.<selector>` names a device by what it is (`cap_seed.rs`). This
+    // program gets READ on a device nothing drives (riscv64 the
+    // `sifive,test1` finisher, aarch64 the PL061) and READ|WRITE on the
+    // board RTC, which the IRQ section needs writable. The handle is the
+    // directory name under `devices/`. `identity` says what the device is.
     //
-    // `DOMAIN_MMIO_MAP` takes the handle of a device of the hardware bus,
-    // never an address, and the capability decides whether it may be
-    // written — ISA-neutral by construction (`crates/core/topology`'s
-    // `mmio.<selector>` names a device by what it is, see `cap_seed.rs`). The
-    // topology grants this program READ on a device nothing drives (riscv64
-    // the `sifive,test1` finisher, aarch64 the PL061 GPIO) and READ|WRITE on
-    // the board's RTC (the IRQ section below needs it writable). Each
-    // device's handle is its directory in the introspection tree's
-    // `devices/`, whose `identity` says what the device is.
-    //
-    // Last on purpose: the refusals are capability denials, and denial
+    // Last on purpose. The refusals are capability denials, and denial
     // records are bounded per task.
     //
-    // x86_64: no device of the hardware bus is granted (the port's topology
-    // rows do not exist yet, `crates/core/topology`'s builder: its
-    // `mmio.dt:` placeholders name riscv64 devices), so the section says so.
+    // x86_64 grants no device of the hardware bus. Those topology rows are
+    // not built yet, and the `mmio.dt:` placeholders name riscv64 devices.
     #[cfg(target_arch = "x86_64")]
     sys::println(b"[CAPTEST] skip: mmio by device handle (x86_64: no device of the hardware bus granted)");
     #[cfg(not(target_arch = "x86_64"))]
     {
         const ACCESS_READ: u64 = CapPerms::READ.bits() as u64;
         const E_INVAL: isize = -(sys::Status::Invalid as isize);
-        // A refusal written at dispatch level, `dispatch.rs`'s `E_PERM`, not
-        // the handlers' -99 this file calls `E_PERM`.
+        // Dispatch writes this refusal (`dispatch.rs`'s `E_PERM`). It is not
+        // the handlers' -99 that this file calls `E_PERM`.
         const E_PERM_DISPATCH: isize = -1;
 
         let ro = device_handle(rtc::RO_DEVICE);
@@ -1194,31 +1067,28 @@ pub extern "C" fn _start() -> ! {
             let va = mmio_word(&rw_dev, CapPerms::READ);
             report(b"mmio_map(RTC, READ) [granted READ|WRITE]", va > 0, va);
             if va > 0 {
-                // Offset 0x00: goldfish RTC's TIME_LOW (latches TIME_HIGH at
-                // 0x04) on riscv64; PL031's RTCDR — the live seconds-since-epoch
-                // value — on aarch64. Both are non-zero the moment QEMU boots
-                // with a real host clock, so the SAME two-word read proves the
-                // mapping reaches a live register on either ISA: a zero page or
-                // a mapping of the wrong frame returns 0|0.
+                // Offset 0x00 is goldfish TIME_LOW on riscv64 (the read latches
+                // TIME_HIGH at 0x04) and PL031 RTCDR on aarch64, live seconds
+                // since the epoch. Both are non-zero once QEMU boots with a
+                // host clock, so the same two-word read shows a live register
+                // on either ISA. A zero page, or the wrong frame, returns 0|0.
                 let reg = va as usize;
                 let low = unsafe { azos_arch_api::mmio::read32(reg) };
                 let high = unsafe { azos_arch_api::mmio::read32(reg + 4) };
                 report(b"RTC time reads non-zero through the mapping",
                        (low | high) != 0, high as isize);
             }
-            // A device on the bus this program holds no capability for.
             if let Some(other) = device_handle_not(&[rtc::DEVICE, rtc::RO_DEVICE]) {
                 expect_errno(b"mmio_map(ungranted device, READ)",
                              mmio_map_raw(other, ACCESS_READ), E_PERM_DISPATCH);
             }
-            // 4 GiB above a granted handle. The handle is range-checked
+            // 4 GiB above a granted handle. The handle is range-checked as a
             // whole, so it cannot alias a smaller one.
             expect_errno(b"mmio_map(handle + 2^32, READ) [no alias]",
                          mmio_map_raw(rw + (1 << 32), ACCESS_READ), E_INVAL);
         }
     }
 
-    // ── ABI-level cases shared with the micro kernel's captest ──
     abi_cases::run(&mut RingThree);
 
     let failed = unsafe { FAILURES };
@@ -1231,16 +1101,13 @@ pub extern "C" fn _start() -> ! {
     }
 }
 
-// ── Ring-3 interrupt delivery, mask-until-ACK ──
-//
-// The qemu topology grants this image the board RTC's interrupt line and the
-// RTC writable as `mmio.2`: aarch64 the PL031 (`irq.34`, SPI 2), riscv64 the
-// goldfish RTC (`irq.11`, PLIC/APLIC source 11). Each is a device ring 3 can
-// make interrupt on demand — the alarm set to "now" fires at once — and each
-// holds its line HIGH (level) until the interrupt is cleared. That is what
-// makes it a test of the mask: the first delivery leaves the device
-// asserting, and the kernel must hold the line masked until this program
-// ACKs; the second delivery happens only if the ACK unmasked it.
+// QEMU grants the board RTC's line and the RTC writable as `mmio.2`.
+// aarch64 is the PL031, `irq.34`, SPI 2. riscv64 is the goldfish RTC,
+// `irq.11`, source 11. Ring 3 can fire either on demand: an alarm set to
+// now fires at once, and the line stays high until the interrupt is
+// cleared. After the first delivery the device is still asserting, so the
+// kernel has to keep the line masked until ACK. The second delivery
+// happens only if that ACK unmasked it.
 #[cfg(target_arch = "aarch64")]
 mod rtc {
     const DR: usize = 0x00;
@@ -1252,8 +1119,8 @@ mod rtc {
     /// `hw::RTC_IRQ`: `pl031@9010000`'s `interrupts = <0 2 4>`, SPI 2.
     pub const LINE: u32 = 34;
     pub const NAME: &[u8] = b"PL031";
-    /// What `devices/<handle>/identity` calls it, and the read-only device the topology
-    /// grants beside it (a PL061 GPIO nothing drives).
+    /// What `devices/<handle>/identity` says it is. `RO_DEVICE` is the
+    /// read-only neighbour, a PL061 nothing drives.
     pub const DEVICE: &[u8] = b"dt:arm,pl031";
     pub const RO_DEVICE: &[u8] = b"dt:arm,pl061";
 
@@ -1269,8 +1136,8 @@ mod rtc {
         wr(va, ICR, 1);
     }
     /// Raise the alarm now: RTCMR = RTCDR. A second boundary between the
-    /// read and the write makes the match lie ~136 years ahead (the count
-    /// wraps), so retry until RTCRIS shows the alarm.
+    /// read and the write puts the match ~136 years ahead (the count wraps).
+    /// Retry until RTCRIS shows the alarm.
     pub fn fire(va: usize) -> bool {
         wr(va, IMSC, 1);
         for _ in 0..8 {
@@ -1286,7 +1153,7 @@ mod rtc {
     pub fn clear(va: usize) {
         wr(va, ICR, 1);
     }
-    /// Drive the (still asserted) line again. A GIC level SPI needs nothing.
+    /// Drive the still-asserted line again. A GIC level SPI stays high without this.
     pub fn reassert(va: usize) {
         wr(va, IMSC, 1);
     }
@@ -1298,11 +1165,11 @@ mod rtc {
 
 #[cfg(target_arch = "riscv64")]
 mod rtc {
-    // QEMU `hw/rtc/goldfish_rtc.c`. Time in nanoseconds; reading TIME_LOW
-    // latches TIME_HIGH; a write of ALARM_LOW arms the alarm and fires it at
-    // once when it is not in the future; the line is
-    // `irq_pending & irq_enabled`, re-driven on every register write that
-    // calls `goldfish_rtc_update`.
+    // QEMU `hw/rtc/goldfish_rtc.c`. Time is in nanoseconds. Reading TIME_LOW
+    // latches TIME_HIGH. Writing ALARM_LOW arms the alarm and fires it at
+    // once when that time is not in the future. The line is
+    // `irq_pending & irq_enabled`. Any register write that calls
+    // `goldfish_rtc_update` drives the line again.
     const TIME_LOW: usize = 0x00;
     const TIME_HIGH: usize = 0x04;
     const ALARM_LOW: usize = 0x08;
@@ -1313,8 +1180,8 @@ mod rtc {
     /// `rtc@101000`'s `interrupts = <0x0b>` (PLIC) / `<0x0b 0x04>` (APLIC).
     pub const LINE: u32 = 11;
     pub const NAME: &[u8] = b"goldfish RTC";
-    /// What `devices/<handle>/identity` calls it, and the read-only device the topology
-    /// grants beside it (the `sifive,test1` finisher, which nothing drives).
+    /// What `devices/<handle>/identity` says it is. `RO_DEVICE` is the
+    /// read-only neighbour, the `sifive,test1` finisher, which nothing drives.
     pub const DEVICE: &[u8] = b"dt:google,goldfish-rtc";
     pub const RO_DEVICE: &[u8] = b"dt:sifive,test1";
 
@@ -1329,9 +1196,9 @@ mod rtc {
         wr(va, CLEAR_ALARM, 1);
         wr(va, CLEAR_INTERRUPT, 1);
     }
-    /// Arm the alarm at the current time: it fires on the ALARM_LOW write.
-    /// The device has no readable "interrupt pending" bit, so this cannot
-    /// confirm it; the delivery is the proof.
+    /// Arm the alarm at the current time. It fires on the ALARM_LOW write.
+    /// There is no readable pending bit, so this cannot confirm the arm.
+    /// Delivery is the proof.
     pub fn fire(va: usize) -> bool {
         wr(va, IRQ_ENABLED, 1);
         let lo = rd(va, TIME_LOW);
@@ -1343,10 +1210,10 @@ mod rtc {
     pub fn clear(va: usize) {
         wr(va, CLEAR_INTERRUPT, 1);
     }
-    /// Drive the still-asserted line again. Needed on QEMU's PLIC: a claim
-    /// clears the source's pending bit and a level that merely stays high
-    /// does not set it again; the device re-driving it does. Without this
-    /// the "held masked" check below could not tell a mask from no mask.
+    /// Drive the still-asserted line again. QEMU's PLIC clears the source
+    /// pending bit on claim, and a level that stays high does not set it
+    /// again. The device has to re-drive it. Without that, the masked-line
+    /// check cannot tell a mask from no mask.
     pub fn reassert(va: usize) {
         wr(va, IRQ_ENABLED, 1);
     }
@@ -1365,10 +1232,9 @@ fn port_rc(r: &Result<sys::Cap<sys::targets::Port>, sys::call_error::PortError>)
     }
 }
 
-/// Poll the port for up to `ms` (10 ms steps). The event's
-/// `(source type, source id, key)`, or `None` if nothing arrived.
-/// `port::wait` is not the timeout: its own give-up is eight empty
-/// blocks, not a clock this test controls.
+/// Up to `ms`, in 10 ms steps. Returns `(source type, source id, key)`,
+/// or `None` if nothing arrived. `port::wait` is not the timeout: it
+/// gives up after eight empty blocks, not a clock this test controls.
 #[cfg(not(target_arch = "x86_64"))]
 fn poll_event(port: &sys::Cap<sys::targets::Port>, ms: u64) -> Option<(u8, u32, u64)> {
     let mut waited = 0;
@@ -1384,15 +1250,14 @@ fn poll_event(port: &sys::Cap<sys::targets::Port>, ms: u64) -> Option<(u8, u32, 
     }
 }
 
-/// The first device of the introspection tree's `devices/` (the public region
-/// this program's row grants) whose identity and state satisfy `want`: its
-/// handle, the directory's name.
+/// First `devices/` entry in the public region this row grants whose
+/// identity and state match `want`. The handle is the directory name.
 #[cfg(not(target_arch = "x86_64"))]
 fn find_device(want: &dyn Fn(&[u8], &[u8]) -> bool) -> Option<u64> {
     struct Cell(core::cell::UnsafeCell<Option<Inspector<'static>>>);
     // SAFETY: the test's main thread alone reads the tree.
     unsafe impl Sync for Cell {}
-    // A region maps once per task: the mapping is kept for every look.
+    // Mapped once per task. Later lookups reuse it.
     static TREE: Cell = Cell(core::cell::UnsafeCell::new(None));
     // SAFETY: as above.
     let cell = unsafe { &mut *TREE.0.get() };
@@ -1421,21 +1286,18 @@ fn find_device(want: &dyn Fn(&[u8], &[u8]) -> bool) -> Option<u64> {
     .flatten()
 }
 
-/// The handle of the first device whose identity is `identity`
-/// (`dt:google,goldfish-rtc`).
 #[cfg(not(target_arch = "x86_64"))]
 fn device_handle(identity: &[u8]) -> Option<u64> {
     find_device(&|id, _| id == identity)
 }
 
-/// A device nothing owns (unmatched) that is none of `except`.
+/// Unmatched, so nothing owns it, and not one of `except`.
 #[cfg(not(target_arch = "x86_64"))]
 fn device_handle_not(except: &[&[u8]]) -> Option<u64> {
     find_device(&|id, st| st == b"unmatched" && !except.contains(&id))
 }
 
-/// A typed device's register window mapped with `access`, as a word: the
-/// address, or the negative status of the open or the map.
+/// Mapped address, or the negative status of the open or the map.
 #[cfg(not(target_arch = "x86_64"))]
 fn mmio_word(dev: &Result<sys::device::Device, sys::call_error::DeviceError>, access: CapPerms) -> isize {
     match dev.as_ref().map_err(|e| *e).and_then(|d| sys::device::mmio_map(d, access)) {
@@ -1444,16 +1306,15 @@ fn mmio_word(dev: &Result<sys::device::Device, sys::call_error::DeviceError>, ac
     }
 }
 
-/// `DOMAIN_MMIO_MAP` on a bus handle no typed `Device` stands for (one this
-/// task holds no capability for, or a word past 32 bits): the kernel's
-/// refusal.
+/// `DOMAIN_MMIO_MAP` on a handle no typed `Device` stands for. Either the
+/// task has no capability for that device, or the word is past 32 bits.
+/// Returns the kernel's refusal.
 #[cfg(not(target_arch = "x86_64"))]
 fn mmio_map_raw(handle: u64, access: u64) -> isize {
     sys::invoke(azos_abi::invoke::DOMAIN_SELF.as_raw(), azos_abi::invoke::DOMAIN_MMIO_MAP, [handle, access, 0, 0]).0
 }
 
-/// A line's acknowledgement as the kernel's word: 0 live, 1 held, or the
-/// negative status.
+/// 0 when the line is live, 1 when it is held, or the negative status.
 #[cfg(not(target_arch = "x86_64"))]
 fn ack_word(line: sys::CapRef<'_, sys::targets::Irq>) -> isize {
     match sys::device::irq_ack(line) {
@@ -1463,7 +1324,6 @@ fn ack_word(line: sys::CapRef<'_, sys::targets::Irq>) -> isize {
     }
 }
 
-/// A looked-up line's handle as a word, or the negative status.
 fn cap_word(c: &Result<sys::CapRef<'static, sys::targets::Irq>, sys::call_error::DeviceError>) -> isize {
     match c {
         Ok(c) => c.raw() as isize,
@@ -1476,9 +1336,9 @@ fn print_line_msg(msg: &[u8]) {
     Line::new().s(b"[CAPTEST] irq: line ").i(rtc::LINE as isize).s(msg).flush();
 }
 
-/// x86_64: no topology row grants a device ring 3 can make interrupt (the
-/// CMOS RTC is port I/O, not a device of the hardware bus, and the port's
-/// topology rows do not exist yet), so only the absent line is checked.
+/// x86_64 grants no device ring 3 can interrupt with. The CMOS RTC is
+/// port I/O, not a hardware-bus device, and those topology rows are not
+/// built yet. Only the absent line is checked.
 #[cfg(target_arch = "x86_64")]
 fn irq_section() {
     sys::println(b"[CAPTEST] skip: irq delivery (x86_64: no interrupting device granted)");
@@ -1491,7 +1351,6 @@ fn irq_section() {
 
 #[cfg(not(target_arch = "x86_64"))]
 fn irq_section() {
-    /// `PortEvent::source_type` of an IRQ.
     const SRC_IRQ: u8 = sys::PORT_EVENT_IRQ;
     let line = rtc::LINE;
     let want = Some((SRC_IRQ, line, IRQ_KEY));
@@ -1512,35 +1371,34 @@ fn irq_section() {
     Line::new().s(b"[CAPTEST] irq: device ").s(rtc::NAME).s(b", line ").i(line as isize).flush();
     rtc::quiet(va);
 
-    // Bound by an op of the line's own capability; the value is the CPU the
-    // line was routed to.
+    // Bound with an op of the line's own capability. The value is the CPU
+    // the line was routed to.
     let rc = sys::device::irq_bind(irq_line, port.as_ref(), IRQ_KEY, None).map_or_else(|e| -(e.code() as isize), |c| c as isize);
     report(b"irq: irq_bind(RTC line, port) -> CPU", rc >= 0, rc);
     if rc < 0 {
         return;
     }
 
-    // 1. First interrupt.
     report(b"irq: RTC alarm raised", rtc::fire(va), 0);
     let first = poll_event(&port, 2000);
     report(b"irq: first interrupt delivered to the port (RTC line, our key)",
            first == want, first.map(|e| e.1 as isize).unwrap_or(-1));
 
-    // 2. Not ACKed, device still asserting (and driven again): the line must
-    //    stay masked. A level line that was only completed/EOId would be
-    //    taken again at once and queue more events.
+    // Not ACKed, and the device is still asserting (driven again): the line
+    // must stay masked. A level line that was only completed or EOId would
+    // be taken again at once and queue more events.
     let asserted = rtc::asserted(va);
     rtc::reassert(va);
     let extra = poll_event(&port, 100);
     report(b"irq: line held masked until ACK (still asserted, no event in 100 ms)",
            asserted && extra.is_none(), asserted as isize);
 
-    // 3. Quieten the device, then ACK: the kernel unmasks the line.
+    // Quieten the device, then ACK. The kernel unmasks on the ACK.
     rtc::clear(va);
     let rc = ack_word(irq_line);
     report(b"irq: irq_ack(RTC line) -> 0", rc == 0, rc);
 
-    // 4. Second interrupt: arrives only if the ACK unmasked the line.
+    // Second interrupt. It arrives only if the ACK unmasked the line.
     report(b"irq: RTC alarm raised again", rtc::fire(va), 0);
     let second = poll_event(&port, 2000);
     if second == want {
@@ -1550,15 +1408,15 @@ fn irq_section() {
            second == want, second.map(|e| e.1 as isize).unwrap_or(-1));
     rtc::clear(va);
     let _ = sys::device::irq_ack(irq_line);
-    // A driving the device did while the line was masked is delivered on the
+    // A raise that happened while the line was masked is delivered on the
     // unmask (riscv64: the re-assert above). Drain it and ACK it.
     let _ = poll_event(&port, 50);
     let _ = sys::device::irq_ack(irq_line);
     rtc::quiet(va);
 
-    // 5. An interrupt that arrives BEFORE anyone polls is queued on the port,
-    //    not lost: the event waits there for the handler (a binding to a
-    //    task, with its pending bit, is gone with the wake-task target).
+    // An interrupt that arrives before anyone polls is queued on the port,
+    // not lost. The event waits there for the handler. A binding aimed at
+    // a task, and its pending bit, went away with the wake-task target.
     report(b"irq: RTC alarm raised before the poll", rtc::fire(va), 0);
     sys::sleep(50);
     let kept = poll_event(&port, 0);
@@ -1569,15 +1427,14 @@ fn irq_section() {
     rtc::quiet(va);
     let _ = sys::device::irq_ack(irq_line);
 
-    // 6. The absent line.
     absent_line(&port);
 }
 
-/// A line the capability range admits and the interrupt
-/// controller does not implement (`ABSENT_IRQ`, granted by the qemu
-/// topology). The bind must answer NoDevice — it used to answer 0 with a
-/// binding no interrupt could reach — and the kernel prints how many
-/// bindings of the line are left after its undo (the row wants 0).
+/// A line the capability range admits and the controller does not
+/// implement (`ABSENT_IRQ`, granted by the QEMU topology). Bind must
+/// answer `NoDevice`. It used to answer 0 and leave a binding no
+/// interrupt could reach. After the undo the kernel prints how many
+/// bindings of the line remain. The row wants 0.
 fn absent_line(port: &sys::Cap<sys::targets::Port>) {
     const E_NODEV: isize = -(sys::Status::NoDevice as isize);
     let absent_cap = sys::device::irq(ABSENT_IRQ);
@@ -1589,8 +1446,8 @@ fn absent_line(port: &sys::Cap<sys::targets::Port>) {
                  E_NODEV);
 }
 
-/// A line inside the capability range that QEMU `virt`'s interrupt controller
-/// does not implement: PLIC source 100 (it has 1..=95; the APLIC 1..=96).
+/// Inside the capability range, not implemented by QEMU `virt`: PLIC
+/// source 100. The PLIC has 1..=95, the APLIC 1..=96.
 #[cfg(target_arch = "riscv64")]
 const ABSENT_IRQ: u32 = 100;
 /// SPI 1000: past the GICv3 distributor's `ITLinesNumber`.
@@ -1606,8 +1463,7 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     sys::exit(2);
 }
 
-/// `sys::fs::open_root` as the word these checks compare: the handle, or the
-/// negative status.
+/// The handle, or the negative status, as a word the checks compare.
 fn open_root(path: &[u8], flags: sys::OpenFlags) -> isize {
     sys::fs::open_root(path, flags).map_or_else(|e| e.word(), |f| f.into_raw() as isize)
 }
@@ -1617,14 +1473,11 @@ fn root_dir() -> u32 {
     sys::fs::root().map_or(0, |d| d.raw())
 }
 
-/// `sys::mem::map_anon` as the word these checks compare: the address, or the
-/// negative status.
 fn map_word(len: u64, prot: sys::Prot) -> isize {
     sys::mem::map_anon(len as usize, prot).map_or_else(|e| e.word(), |p| p.as_ptr() as isize)
 }
 
-/// `sys::mem::unmap_anon` as the word these checks compare: 0, or the
-/// negative status (`Invalid` for address 0, without the call).
+/// 0, or the negative status. Address 0 is `Invalid` and does not call.
 fn unmap_word(addr: u64, len: u64) -> isize {
     match core::ptr::NonNull::new(addr as usize as *mut u8) {
         Some(at) => sys::mem::unmap_anon(at, len as usize).map_or_else(|e| e.word(), |()| 0),

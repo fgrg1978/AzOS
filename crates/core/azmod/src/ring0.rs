@@ -1,72 +1,45 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A module loaded into the kernel (Kconfig placement `d`): the [`Platform`]
-//! a ring-0 [`crate::Host`] runs on.
-//!
-//! The same `.az` as in ring 3 and the same checks: the kernel's verdict on
-//! the file bytes (module key, key role, rollback floor) before any byte of
-//! it is parsed, then the note, the kit ABI, the imports and the grants
-//! ([`crate::admit`] at [`place::KERNEL`]). The module runs in a slot of the
-//! kernel's module pool with its text and data as far apart as the record
-//! binds them, so the relocated text is the bound one byte for byte, and its
-//! kit stubs then become direct branches to the kernel's kit functions.
-//!
-//! W^X: the slot is read-write and never executable while the text is
-//! relocated and its stubs written; only then is the text flipped to
-//! read-execute ([`Kernel::seal`]), and no byte of it is written again until
-//! it is unsealed at unload, after its grants were taken back.
-//!
-//! [`place::KERNEL`]: azos_drvkit::az::place::KERNEL
+//! Ring-0 [`Platform`] (placement `d`). The kernel's verdict on the file comes before any parse, then the same checks as ring 3. Relocated text matches the binding byte for byte, and the kit stubs become direct branches.
+//! W^X: a slot stays read-write, and not executable, until [`Kernel::seal`]. Nothing is written after that until unseal at unload, and unseal waits until the grants are back.
 
 use azos_drvkit::az::{Grant, NAME_MAX};
 
 use crate::host::{Platform, GRANTS_MAX, SLOTS};
 use crate::Refusal;
 
-/// What the kernel gives a ring-0 module host.
 pub trait Kernel {
-    /// The verdict `DOMAIN_MODULE_VERIFY` gives the bytes of `file` named
-    /// `name` (signature by a module key, no other role's key, the rollback
-    /// floor of its signed name): its epoch. A refusal is recorded here.
+    /// Epoch from `DOMAIN_MODULE_VERIFY` on `file` named `name`. A module key, not another role's key, and an epoch at or above the rollback floor. A refusal is recorded here.
     fn verify(&mut self, file: &[u8], name: &[u8]) -> Result<u32, Refusal>;
-    /// Raise the floor of `name` to `epoch`, now that it runs.
+    /// Raise the rollback floor of `name` to `epoch`, now that this module runs.
     fn raise_floor(&mut self, name: &[u8], epoch: u32) -> bool;
-    /// Slot `slot` of the module pool: its address and bytes, mapped
-    /// read-write and not executable while nothing in it is sealed.
+    /// Pool slot `slot`. Mapped read-write and not executable while nothing in it is sealed.
     fn slot(&mut self, slot: usize) -> Option<(u64, u64)>;
-    /// The text and data regions `(base, len)` of a slot, to write into;
-    /// `None` when either is sealed or outside the pool.
+    /// Text and data `(base, len)` to write. `None` if either range is sealed or falls outside the pool.
     fn regions(&mut self, text: (u64, u64), data: (u64, u64)) -> Option<(&mut [u8], &mut [u8])>;
-    /// `[at, at + len)` from read-write to read-execute, every CPU's TLB and
-    /// instruction fetch made to see it.
+    /// `[at, at + len)` from read-write to read-execute. Every CPU's TLB and instruction fetch have to see the new mapping.
     fn seal(&mut self, at: u64, len: u64) -> bool;
-    /// `[at, at + len)` back to read-write and not executable, every CPU's
-    /// TLB made to see it.
+    /// `[at, at + len)` back to read-write and not executable. Every CPU's TLB has to see it.
     fn unseal(&mut self, at: u64, len: u64);
-    /// Zero `[at, at + len)` (unsealed).
+    /// Zero `[at, at + len)`. The range is already unsealed.
     fn clear(&mut self, at: u64, len: u64);
-    /// The address of the kernel's kit function `name`.
     fn kit(&mut self, name: &[u8]) -> Option<u64>;
-    /// Bind the grants `caps` asks for into `out`: their count.
+    /// Bind the grants `caps` asks for into `out`, and return their count.
     fn bind(&mut self, caps: u32, out: &mut [Grant; GRANTS_MAX]) -> Option<usize>;
-    /// Take back the grants `caps`: no kit call of the module reaches the
-    /// device any more.
+    /// Take back the grants `caps`. After this, no kit call from the module reaches the device.
     fn revoke(&mut self, caps: u32);
-    /// Call the entry at `addr` with `grants`.
     fn enter(&mut self, addr: u64, grants: &[Grant]) -> i32;
-    /// The build defences the kernel has, which its modules must have too.
+    /// Hardening bits the kernel has. A module loaded here needs the same bits.
     fn hardening(&self) -> u8;
 }
 
-/// The ring-0 platform over `K`.
 pub struct Ring0<K: Kernel> {
     pub kernel: K,
     token: u64,
-    /// The verified module's name and epoch, until its text is sealed.
+    /// Name and epoch from verify, held until this text is sealed.
     pending: Option<([u8; NAME_MAX], usize, u32)>,
-    /// The text ranges sealed now.
     sealed: [Option<(u64, u64)>; SLOTS],
-    /// The next `map` is a text region (the host maps text, then data).
+    /// The host maps text, then data, so the next `map` is the text.
     next_is_text: bool,
 }
 
@@ -75,7 +48,6 @@ impl<K: Kernel> Ring0<K> {
         Ring0 { kernel, token: 0, pending: None, sealed: [None; SLOTS], next_is_text: false }
     }
 
-    /// Is any text sealed (executable) now?
     pub fn any_sealed(&self) -> bool {
         self.sealed.iter().any(Option::is_some)
     }
@@ -128,7 +100,7 @@ impl<K: Kernel> Platform for Ring0<K> {
             return false;
         }
         self.sealed[free] = Some((at, len));
-        // The floor rises once the text runs, as MAP_X raises it in ring 3.
+        // The floor rises once this text is running, the same point where ring 3's MAP_X raises it.
         let _ = self.kernel.raise_floor(&name[..n], epoch);
         true
     }

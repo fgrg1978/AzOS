@@ -1,26 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! libFuzzer target: one line through the user shell's parser
-//! (`userspace/services/sh/src/parse.rs`), the bytes a person or a
-//! pasted script types at `SH.ELF`'s prompt.
-//!
-//! Input layout: `vars NUL line`. `vars` is `NAME=value` pairs separated by
-//! `\n` (the shell's environment for `$NAME` / `${NAME}` / `$?`); with no NUL
-//! the whole input is the line and no variable is set.
-//!
-//! Asserted on every input, beyond "no panic": a parse is deterministic; an
-//! accepted pipeline has at most MAX_STAGES commands of 1..=MAX_ARGS words
-//! each (none only for a blank or comment line, never in the background),
-//! and every span it hands out (argv, `<`, `>`/`2>` targets) lies inside its
-//! arena with a non-empty target; a refusal has a message. (The shell runs
-//! nothing from a refused line, so what a refusal leaves in the pipeline is
-//! not asserted.)
+//! One line through the shell parser (`userspace/services/sh/src/parse.rs`). Input is `vars NUL line`: `NAME=value` pairs separated by `\n`. No NUL means the whole input is the line.
+//! Every input: the parse is deterministic. An accepted pipeline has at most MAX_STAGES commands of 1..=MAX_ARGS words each (none only for a blank or comment line, never in the background), and every span it hands out (argv, `<`, `>`/`2>` targets) lies inside its arena with a non-empty target. A refusal has a message. What a refusal leaves in the pipeline is not asserted: the shell runs nothing from it.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 
 #[path = "../../../../userspace/services/sh/src/parse.rs"]
-#[allow(dead_code)]
 mod parse;
 
 use parse::{parse, Pipeline, Redir, Vars, ARENA, MAX_ARGS, MAX_STAGES};

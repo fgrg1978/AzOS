@@ -59,7 +59,7 @@ macro_rules! syscall_table {
                 $(
                     $(#[$attr])*
                     $pat => {
-                        #[allow(unused_variables)]
+                        #[allow(unused_variables, reason = "the macro binds every register; an arm reads few of them")]
                         fn arm(
                             $num: u64,
                             $a0: u64, $a1: u64, $a2: u64, $a3: u64, $a4: u64, $a5: u64,

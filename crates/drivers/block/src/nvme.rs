@@ -1,39 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! NVMe block driver (Kconfig `DRV_NVME`).
-//!
-//! The wire protocol lives in `azos_nvme`. This file owns the device: BAR
-//! mapping, admin and I/O queues, staging slots and interrupts, and implements
-//! [`HwQueue`](crate::queue::HwQueue). The admin queue is bring-up only:
-//! polled, single-threaded.
-//!
-//! One I/O pair per CPU, capped by slots, by what the controller grants and by
-//! the vectors a [`QueueRoute`] can deliver (Kconfig `NVME_QUEUES`). Slot `t`
-//! is on queue `t mod queues`. [`QLOCK`] is bookkeeping only and never held
-//! across a device wait (owner rule F1). Vector `q` is raised on CPU `q` only
-//! while that CPU runs, so [`HwQueue::claim`] prefers queues whose CPU runs
-//! (`nvme_route::slot_rank`); the interrupt only wakes [`WAITER`], and whoever
-//! reaps drains every queue.
-//!
-//! A slot is the command tag: `SLOT_PAGES` bounce pages and one PRP list. The
-//! device is never handed caller memory. A timeout clears `CC.EN` (that stops
-//! DMA) and brings the controller back once over the same pages
-//! (`DEVICE_TIMEOUT_RESETS`): the late command is `Timeout`, the others
-//! `Reset`. The next timeout, a controller that does not return, or a
-//! completion that names no command on its queue latches the driver dead and
-//! the slots are never reused.
-//!
-//! FUA is a bit of Write. A Flush answered `Invalid Opcode` is `Unsupported`
-//! only when the controller declared no volatile write cache
-//! (`azos_nvme::answers_none`); otherwise it is an I/O error. Discard is
-//! Dataset Management of one range, only where `ONCS` has the command.
-//!
-//! Where the DMA domain is not coherent, pages the controller reads are
-//! cleaned after the CPU writes them and pages it writes are flushed before
-//! the command and again before the CPU reads them. Each queue, list and
-//! bounce page is its own page, and the CPU does not write a completion queue
-//! after bring-up, so no line is shared. A coherent domain makes every sync a
-//! no-op.
+//! This file owns the NVMe device; the wire protocol is `azos_nvme`.
+//! Timeout recovery reuses queue and staging pages only after `CSTS.RDY` clears.
+//! `DEVICE_TIMEOUT_RESETS` bounds recovery attempts per boot.
 
 use crate::queue::{Claim, HwCaps, HwCmd, HwDone, HwOp, HwQueue, HwStatus, HW_TAGS_MAX};
 use azos_drv_api::block::{DeviceWait, StallClock, STALL_GAP_US, STALL_SAY_EVERY_US};
@@ -42,11 +11,10 @@ use azos_drvkit::Mmio;
 use azos_records::kprintln;
 use azos_drv_virtio::virtio::blk_proto::queue_of;
 use azos_drv_virtio::virtio::pci::msix_selftest::{kernel_bar, map_bars, MsiRoute, SelftestError};
-use crate::nvme_route::{self as route_math, qid_of, CpuVectors, MAXQ, VEC_ADMIN};
+use crate::nvme_route::{self as route_math, qid_of, CpuVectors, Late, SlotNow, MAXQ, VEC_ADMIN};
 pub use crate::nvme_route::{PerCpuRoute, QueueRoute};
 
-/// Every single-CPU MSI route (an IMSIC file's identities, a local APIC's
-/// vectors) is a CPU's vectors.
+/// Every single-CPU MSI route (an IMSIC file, a local APIC) is one CPU's vectors.
 impl<R: MsiRoute> CpuVectors for R {
     fn prepare(&mut self, n: u16) -> bool {
         MsiRoute::prepare(self, n)
@@ -58,7 +26,8 @@ impl<R: MsiRoute> CpuVectors for R {
         MsiRoute::isr_token(self, vec)
     }
 }
-use azos_dma::{Direction, DmaDomain};
+use azos_dma::{Direction, DmaDomain, DmaError};
+use crate::dma_pages::alloc_mapped;
 use azos_nvme as proto;
 use azos_pci::{BarWindow, ConfigSpace, FunctionInfo};
 use azos_sync::kmutex::Mutex;
@@ -77,34 +46,25 @@ const ADMIN_DEPTH: u16 = 8;
 const _: () = assert!(SLOTS >= 1 && SLOTS <= HW_TAGS_MAX && SLOTS < IO_DEPTH as usize);
 const _: () = assert!(MAXQ >= 1 && MAXQ <= 8);
 const _: () = assert!(SLOT_PAGES >= 1 && SLOT_PAGES <= 32);
-// Every page is one mapping in the function's DMA domain, which holds
-// `DMA_MAP_ENTRIES` of them (Kconfig; the default domain shares them with the
-// virtio devices): the whole set must fit, or bring-up ends with no disk.
-const _: () = assert!(MAX_PAGES <= azos_limits::DMA_MAP_ENTRIES as usize, "NVMe pages exceed DMA_MAP_ENTRIES");
-// One 4 KiB page holds the whole submission queue (64 B entries).
+// Each queue page and each MSI-X doorbell is one DMA mapping, shared with virtio on the default domain.
+const _: () = assert!(MAX_PAGES + 1 + MAXQ <= azos_limits::DMA_MAP_ENTRIES as usize, "NVMe pages exceed DMA_MAP_ENTRIES");
+// The submission queue is one page of 64-byte entries.
 const _: () = assert!(IO_DEPTH as usize * proto::SQE_BYTES <= PAGE);
-// A PRP list page holds PAGE / 8 entries; a slot needs SLOT_PAGES - 1.
+// A PRP entry is 8 bytes, and the list must cover every bounce page but the first.
 const _: () = assert!(SLOT_PAGES - 1 <= PAGE / 8);
 
-/// Pages taken from the page allocator at bring-up: admin SQ and CQ, the SQ
-/// and CQ of every I/O queue pair, and for every slot its bounce pages and
-/// its PRP list.
+/// Admin SQ and CQ, both queues of every I/O pair, and each slot's bounce pages plus its PRP list.
 const MAX_PAGES: usize = 2 + 2 * MAXQ + SLOTS * (SLOT_PAGES + 1);
 
 const NSID: u32 = 1;
 
-/// Budget for one admin command, and for a command on the I/O queue. Both
-/// bound a DEAD controller, not a slow one (`virtio::blk` uses 500 ms the
-/// same way); a flush writes the whole volatile cache back, so it gets four
-/// times as much. The I/O budget is enforced by `reap`: the request layer
-/// reaps at least once per slice while anything waits.
+/// These bound a dead controller, not a slow disk. A flush writes the whole cache
+/// back, so its budget is four times the I/O one. `reap` enforces that at least once per slice.
 const ADMIN_TIMEOUT_US: u64 = 1_000_000;
 const IO_TIMEOUT_US: u64 = 500_000;
 const FLUSH_TIMEOUT_US: u64 = 4 * IO_TIMEOUT_US;
 
-/// Sectors one Dataset Management range deallocates (a request of the layer is
-/// one range). 32 MiB: under the Range Size Limit controllers report where
-/// they report one, and a larger discard is several commands in flight.
+/// Driver cap on sectors per Dataset Management range. The request queue splits larger discards.
 const DSM_RANGE_MAX_SECTORS: u32 = 65536;
 
 /// Why [`attach`] did not bring the controller up.
@@ -121,8 +81,7 @@ pub enum NvmeError {
     /// `CSTS.RDY` did not follow `CC.EN` in time, or `CSTS.CFS` came up.
     Timeout,
     NoMemory,
-    /// The function's DMA domain refused a mapping, the interrupt doorbell or
-    /// to start translating.
+    /// The function's DMA domain refused a mapping, the interrupt doorbell, or translating.
     Dma,
     /// An admin command failed (named) or timed out.
     Admin(&'static str),
@@ -130,10 +89,8 @@ pub enum NvmeError {
     Format,
 }
 
-/// One controller: what bring-up decides and nothing after it changes (the
-/// queues' moving parts are [`Queue`], behind [`QLOCK`]; whether the driver is
-/// up is [`READY`] and [`RECOVERY`]). The admin cursors are used by bring-up
-/// and by a reset, each on its own copy.
+/// What bring-up decides. Queues move behind [`QLOCK`]; admin cursors are copied
+/// for a reset. [`READY`] and [`RECOVERY`] say whether the driver is up.
 #[derive(Clone, Copy)]
 struct Dev {
     /// CPU address of BAR 0 (the registers).
@@ -143,13 +100,11 @@ struct Dev {
     vwc: bool,
     /// The controller implements Dataset Management (`ONCS` bit 2).
     discard: bool,
-    /// RTD3 Entry Latency from Identify (microseconds, 0 = not reported):
-    /// how long [`shutdown`] may wait for `CSTS.SHST`.
+    /// RTD3 Entry Latency from Identify, microseconds (0: not reported): shutdown's wait for `CSTS.SHST`.
     rtd3e_us: u32,
     /// Sectors one command carries: slot size, MDTS, 65536 (NLB is 16 bits).
     max_sectors: u32,
-    /// Admin queue memory: CPU address and bus address (what the controller
-    /// is told: the physical address unless its domain translates).
+    /// CPU address of the admin SQ. The bus address is the physical address unless the domain translates.
     asq: usize,
     asq_pa: u64,
     acq: usize,
@@ -161,13 +116,11 @@ struct Dev {
     queues: usize,
     /// MSI-X routed (completions raise the queues' vectors).
     irq: bool,
-    /// Queue `q`'s vector lands on CPU `q` (`QueueRoute::per_cpu`), so it is
-    /// raised only while that CPU runs.
+    /// `QueueRoute::per_cpu`: queue `q`'s vector is on CPU `q` and raised only while that CPU runs.
     per_cpu: bool,
     /// `CAP.TO`: how long `CSTS.RDY` may take to follow `CC.EN`.
     ready_ms: u64,
-    /// The function's DMA domain: whether the CPU's caches need maintaining
-    /// around the controller's DMA ([`for_device`], [`for_cpu`]).
+    /// The function's DMA domain: caches are maintained around its DMA when it is not coherent.
     dma: &'static dyn DmaDomain,
 }
 
@@ -195,8 +148,7 @@ const DEV_ZERO: Dev = Dev {
 
 static mut DEV: Dev = DEV_ZERO;
 
-/// One I/O queue pair. Its fields change at runtime and are behind the
-/// pair's [`QLOCK`].
+/// One I/O queue pair. Its fields move at runtime behind the pair's [`QLOCK`].
 struct Queue {
     /// CPU and device addresses of the submission and completion queue pages.
     sq: usize,
@@ -214,23 +166,19 @@ const QUEUE_ZERO: Queue = Queue { sq: 0, cq: 0, sq_pa: 0, cq_pa: 0, tail: 0, sq_
 
 static mut QUEUES: [Queue; MAXQ] = [QUEUE_ZERO; MAXQ];
 
-/// Serializes queue `i`'s state: building and publishing an SQE, reaping its
-/// completion queue. Never held across the device wait, and never two at once.
+/// Serializes one queue's SQE publish and reap. Never held across a device wait, and never two at once.
 static QLOCK: [Mutex<()>; MAXQ] = [const { Mutex::new(()) }; MAXQ];
 
 /// Set once the controller is up; `blkdev` routes here when true.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-/// The controller is enabled and accepts commands (set at the end of
-/// bring-up, cleared by a failed bring-up or by [`latch_dead`]).
+/// The controller is enabled and accepts commands. Cleared by a failed bring-up or [`latch_dead`].
 static READY: AtomicBool = AtomicBool::new(false);
-/// Live, being reset after a timeout, or latched dead until reboot (the
-/// timeout policy, Kconfig `DEVICE_TIMEOUT_RESETS`; [`latch_dead`]).
+/// Live, resetting after a timeout, or latched dead until reboot (`DEVICE_TIMEOUT_RESETS`).
 static RECOVERY: Recovery = Recovery::new(Class::Block, "nvme", azos_limits::DEVICE_TIMEOUT_RESETS as u8);
 
 static mut ALLOCATED: [usize; MAX_PAGES] = [0; MAX_PAGES];
 static mut ALLOCATED_N: usize = 0;
-/// The mappings of those pages through the function's DMA domain, made once
-/// at bring-up and kept across a controller reset (the pages are reused).
+/// DMA mappings of the bring-up pages, kept across a reset because the pages are reused.
 static mut MAPS: azos_dma::owned::MapLog<MAX_PAGES> = azos_dma::owned::MapLog::new();
 /// Slot `i`'s bounce pages: CPU and device addresses.
 static mut SLOT_VA: [[usize; SLOT_PAGES]; SLOTS] = [[0; SLOT_PAGES]; SLOTS];
@@ -254,28 +202,27 @@ static SLOT_OP: [AtomicU8; SLOTS] = [const { AtomicU8::new(0) }; SLOTS];
 static SLOT_DEADLINE: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 /// The stall credit when slot `i`'s command was submitted.
 static SLOT_CREDIT: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
-/// The time the guest did not run while commands were in flight: a command's
-/// budget is time the controller was left to answer, not wall-clock
-/// (`StallClock`).
+/// Bumped at each start of a command on slot `i`, so a recovery names a command, not just a slot.
+static SLOT_GEN: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
+/// Bit `i` set while a recovery owns slot `i`'s timeout: no reap ends it `Io`, whatever the device state.
+static SLOT_CLAIMED: AtomicU32 = AtomicU32::new(0);
+/// Time the guest did not run while a command was in flight, so budgets count controller time.
 static STALL: StallClock = StallClock::new();
 
 const OP_DATA: u8 = 0;
 const OP_FLUSH: u8 = 1;
 const OP_DISCARD: u8 = 2;
 
-/// Driver-side marks in [`SLOT_STATUS`], outside the 11 bits a completion's
-/// status has: the command's budget ran out, or the controller was reset
-/// with it in (another command's budget ran out).
+/// Status values outside a completion's 11 bits: the budget ran out, or a reset
+/// abandoned the command because another command's budget ran out.
 const ST_TIMEOUT: u16 = 0xFFFF;
 const ST_RESET: u16 = 0xFFFE;
 
 /// Bit `i` set while a command owns slot `i`; claimed with `fetch_or`.
 static SLOT_BUSY: AtomicU32 = AtomicU32::new(0);
 
-/// Take a free slot: those of queue `pref` first, then those of the other
-/// queues whose interrupt somebody takes (`served`), then the rest, which only
-/// polling completes (`route_math::slot_rank`). Slot `t` is on queue
-/// `t mod queues`. `None` when every one is in use.
+/// A free slot on queue `pref` first, then a queue someone serves, then one
+/// only polling completes. Slot `t` is on queue `t mod queues`.
 fn slot_take(pref: usize, queues: usize, served: u32) -> Option<usize> {
     for pass in 0..3 {
         for t in 0..SLOTS {
@@ -313,8 +260,7 @@ fn wr32(bar: usize, off: usize, val: u32) {
     regs(bar).write32(off, val)
 }
 
-/// A 64-bit register as two 32-bit accesses (low dword first), which every
-/// controller must accept.
+/// A 64-bit register as two 32-bit accesses, low dword first, which every controller must accept.
 fn rd64(bar: usize, off: usize) -> u64 {
     rd32(bar, off) as u64 | (rd32(bar, off + 4) as u64) << 32
 }
@@ -328,20 +274,17 @@ fn now() -> u64 {
     azos_time::now()
 }
 
-/// Is a command in the controller whose budget is running (started, not yet
-/// answered)? Only then is a gap between two looks time it was left to answer.
+/// A command is in the controller and not yet answered, so a gap counts as time it was left to answer.
 fn waiting_on_controller() -> bool {
     (0..SLOTS).any(|s| SLOT_INFLIGHT[s].load(Ordering::Acquire) && !SLOT_DONE[s].load(Ordering::Acquire))
 }
 
-/// Tell [`STALL`] the guest is looking at the controller now; says so once per
-/// stall, at most once per `STALL_SAY_EVERY_US`. Returns the timebase tick it
-/// read.
+/// Record this look. A stall is logged once, then at most once per `STALL_SAY_EVERY_US`.
 fn watch() -> u64 {
     let t = now();
     let ticks = |us: u64| us * azos_time::TIMER_FREQ / 1_000_000;
     if let Some(n) = STALL.look(t, ticks(STALL_GAP_US), ticks(STALL_SAY_EVERY_US), waiting_on_controller()) {
-        azos_records::kprintln!(
+        kprintln!(
             "[NVME] guest did not run for {} ms: command budgets extended by that time ({} more since the last line)",
             n.ticks * 1000 / azos_time::TIMER_FREQ, n.held);
     }
@@ -352,41 +295,22 @@ fn deadline_after_us(us: u64) -> u64 {
     now().saturating_add(us.saturating_mul(azos_time::TIMER_FREQ) / 1_000_000)
 }
 
-/// The page allocator as [`alloc_below`](azos_dma::alloc_below) takes it.
-struct Pmm;
-
-impl azos_dma::PageSource for Pmm {
-    fn alloc(&self, len: usize) -> Option<u64> {
-        debug_assert_eq!(len, PAGE);
-        azos_mm::pmm::alloc_page().ok().map(|p| p.0 as u64)
-    }
-    fn free(&self, pa: u64, _len: usize) {
-        let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr(pa as usize));
-    }
-}
-
-/// One zeroed page from the page allocator that the controller can reach
-/// (`dma_mask`: the highest address its DMA gets to, `u64::MAX` for no
-/// limit), mapped through the function's domain for a transfer of `dir`:
-/// `(CPU address, bus address)`. The bus address is what the controller is
-/// told; behind a translating domain it reaches this page and no other.
+/// One zeroed page the controller can reach (`dma_mask`, `u64::MAX` for none),
+/// as `(CPU address, bus address)`. The bus address names this page in the device's DMA domain.
 fn alloc_page(dma: &dyn DmaDomain, dma_mask: u64, dir: Direction) -> Result<(usize, u64), NvmeError> {
-    let pa = azos_dma::alloc_below(&Pmm, dma_mask, PAGE).map_err(|e| {
-        if e == azos_dma::DmaError::NeedsBounce {
-            kprintln!("[NVME] no page at or below {:#x}: the controller cannot reach the free memory", dma_mask);
-        }
-        NvmeError::NoMemory
-    })? as usize;
+    // SAFETY: bring-up is single-threaded and owns `MAPS` and `ALLOCATED`.
+    let (pa, bus) = alloc_mapped(dma, dma_mask, PAGE, |pa| unsafe { (*(&raw mut MAPS)).map(dma, pa, PAGE, dir) })
+        .map_err(|e| match e {
+            DmaError::NeedsBounce => {
+                kprintln!("[NVME] no page at or below {:#x}: the controller cannot reach the free memory", dma_mask);
+                NvmeError::NoMemory
+            }
+            DmaError::NoMemory => NvmeError::NoMemory,
+            _ => NvmeError::Dma,
+        })?;
+    let (pa, bus) = (pa as usize, bus.0);
     let va = azos_drv_virtio::virtio::dma_page_ptr(pa);
     zero_for_device(dma, va);
-    // SAFETY: bring-up is single-threaded and owns `MAPS` and `ALLOCATED`.
-    let bus = match unsafe { (*(&raw mut MAPS)).map(dma, pa as u64, PAGE, dir) } {
-        Ok(b) => b.0,
-        Err(_) => {
-            let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr(pa));
-            return Err(NvmeError::Dma);
-        }
-    };
     // SAFETY: as above.
     unsafe {
         if ALLOCATED_N < MAX_PAGES {
@@ -397,10 +321,8 @@ fn alloc_page(dma: &dyn DmaDomain, dma_mask: u64, dir: Direction) -> Result<(usi
     Ok((va, bus))
 }
 
-/// Clear the queue page at `va` and hand it to the controller: the zeroes
-/// reach RAM and no line of the page stays in the cache, since a dirty one
-/// evicted later would overwrite what the controller wrote. Also for a page
-/// cleared again by a reset.
+/// Zero `va` and push it to the controller. A dirty line evicted later would
+/// overwrite what the controller wrote. A reset clears the same pages this way.
 fn zero_for_device(dma: &dyn DmaDomain, va: usize) {
     // SAFETY: a page `alloc_page` took, mapped in the direct map for as long
     // as the driver is up, and the controller is not touching it.
@@ -411,17 +333,15 @@ fn zero_for_device(dma: &dyn DmaDomain, va: usize) {
     }
 }
 
-/// Hand `[va, va + len)` of a page [`alloc_page`] took to the controller for a
-/// transfer of `dir`: written back (and, for a page it writes, dropped) when
-/// the domain is not cache-coherent; nothing when it is.
+/// Hand `[va, va + len)` to the controller. A non-coherent domain writes it
+/// back and drops a page the controller writes; a coherent domain does nothing.
 fn for_device(dma: &dyn DmaDomain, va: usize, len: usize, dir: Direction) {
     // SAFETY: every caller passes a range of a page `alloc_page` took, mapped
     // in the direct map for as long as the driver is up.
     unsafe { azos_dma::cache::sync_for_device(dma, va, len, dir) }
 }
 
-/// Take `[va, va + len)` back from the controller after a transfer of `dir`:
-/// the stale lines dropped when the domain is not cache-coherent.
+/// Take `[va, va + len)` back. A non-coherent domain drops lines the controller may have updated.
 fn for_cpu(dma: &dyn DmaDomain, va: usize, len: usize, dir: Direction) {
     // SAFETY: as `for_device`.
     unsafe { azos_dma::cache::sync_for_cpu(dma, va, len, dir) }
@@ -436,11 +356,8 @@ fn slot_for_device(dma: &dyn DmaDomain, slot: usize, bytes: usize, dir: Directio
     }
 }
 
-/// Give back every page `alloc_page` took (a failed bring-up, the controller
-/// confirmed stopped): their mappings first, so a translating domain keeps no
-/// translation to a page the allocator hands to somebody else. A mapping the
-/// domain would not take back keeps all the pages: the controller may still
-/// reach them.
+/// Return the pages after their DMA mappings, so a translating domain keeps no
+/// translation to a page handed out again. A mapping that stays keeps every page.
 fn free_pages() {
     // SAFETY: bring-up is single-threaded and the controller is disabled
     // (or was never enabled) before this runs.
@@ -466,13 +383,11 @@ fn sqe_write(dma: &dyn DmaDomain, sq: usize, index: u16, sqe: &proto::Sqe) {
     for_device(dma, p as usize, proto::SQE_BYTES, Direction::ToDevice);
 }
 
-/// The entry at `index` of a completion queue page. The phase dword is read
-/// first and the rest only if it is new, behind a read barrier as the device
-/// sees it (`dma_rmb`): the controller writes the phase tag last.
+/// A matching phase tag identifies a new entry. Then `dma_rmb` orders reads
+/// of the remaining dwords after the phase read.
 fn cqe_peek(dma: &dyn DmaDomain, cq: usize, cur: &proto::CqCursor) -> Option<proto::Cqe> {
     let p = (cq + cur.head as usize * proto::CQE_BYTES) as *const u32;
-    // The CPU never writes a completion queue: dropping the entry's line
-    // loses nothing, and the read below then comes from RAM.
+    // The CPU never writes a completion queue, so dropping its line loses nothing and the read comes from RAM.
     for_cpu(dma, p as usize, proto::CQE_BYTES, Direction::FromDevice);
     // SAFETY: `cq` is a queue page of ours and `head < depth`.
     unsafe {
@@ -554,14 +469,8 @@ pub fn is_nvme_function<C: ConfigSpace>(cfg: &C, info: &FunctionInfo) -> bool {
     cfg.read32(info.bdf, 0x08) >> 8 == 0x01_08_02
 }
 
-/// Bring the controller `info` up as the boot block device. Call after PCI
-/// enumeration, before `blkdev::init`. `route` delivers the MSI-X vectors
-/// (one for the admin queue and one per I/O queue; a route that cannot, or a
-/// function without MSI-X, leaves the driver polled). `cpus` is how many CPUs
-/// the machine will run: no more I/O queue pairs than that are created.
-/// `dma_mask` is the highest physical address the controller's DMA reaches
-/// (the hardware bus's record of the device, `u64::MAX` for none): every page
-/// the controller is given lies at or below it.
+/// Bring `info` up as the boot disk after PCI enumeration, before `blkdev::init`.
+/// `route` may leave it polled. Queue pairs stop at `cpus`. Every page is at or below `dma_mask` (`u64::MAX`: none).
 pub fn attach<C: ConfigSpace, R: QueueRoute>(
     cfg: &mut C,
     info: &FunctionInfo,
@@ -623,17 +532,12 @@ fn attach_inner<C: ConfigSpace, R: QueueRoute>(
     }
     let dma = azos_dma::registry::domain_for(Some(info.bdf.requester_id()));
 
-    // As many queue pairs as there are CPUs to use them, command slots to
-    // keep them busy, and Kconfig allows; the controller and the interrupt
-    // controller may say fewer below. `cpus` is what the machine is expected
-    // to run: a CPU that never starts leaves its queue to polling only, which
-    // `slot_take` uses last.
+    // Queue pairs follow CPUs, slots, and Kconfig. A CPU that never starts
+    // leaves its queue to polling, which `slot_take` uses last.
     let mut queues = route_math::queues_wanted(MAXQ, SLOTS, cpus);
 
-    // MSI-X: vector 0 for the admin queue (polled, so only counted), vector
-    // `q` for I/O queue `q`. Programmed before the controller is enabled. A
-    // route that carries fewer vectors than queues wanted caps the queues:
-    // a queue without a vector would be completed only by polling.
+    // Vector 0 is the admin queue, vector `q` is I/O queue `q`, programmed
+    // before enable. Fewer vectors cap the queues: one without a vector is polled.
     let msix = info.msix.filter(|m| m.table_size >= 2);
     let routed = match msix {
         Some(m) => {
@@ -651,8 +555,7 @@ fn attach_inner<C: ConfigSpace, R: QueueRoute>(
         let table = kernel_bar(table_base);
         for vec in 0..=routed as u16 {
             let (addr, data) = route.target(vec);
-            // The message is a DMA write to the doorbell: a translating
-            // domain must let it through.
+            // The MSI is a DMA write to the doorbell, so a translating domain must let it through.
             dma.allow_msi(addr).map_err(|_| NvmeError::Dma)?;
             azos_pci::program_msix_entry(&table, &m, vec, addr, data, false);
         }
@@ -689,8 +592,8 @@ fn attach_inner<C: ConfigSpace, R: QueueRoute>(
     wr32(bar, proto::REG_CC, 0);
     wait_ready(bar, false, cap.ready_timeout_ms)?;
 
-    // Memory: the admin pages, then every slot's pages. The I/O queues come
-    // after the controller says how many it grants.
+    // Admin pages, then every slot's pages. The I/O queues come after the
+    // controller says how many it grants.
     let (asq, asq_pa) = alloc_page(dma, dma_mask, Direction::ToDevice)?;
     let (acq, acq_pa) = alloc_page(dma, dma_mask, Direction::FromDevice)?;
     dev.asq = asq;
@@ -713,9 +616,8 @@ fn attach_inner<C: ConfigSpace, R: QueueRoute>(
             LIST_PA[s] = pa;
         }
     }
-    // The I/O queue pages for the pairs asked for, before the domain starts
-    // translating: the controller may grant fewer, and the pages of the pairs
-    // it does not are simply never used.
+    // I/O queue pages for every pair asked, before the domain translates.
+    // The controller may grant fewer; unused pairs' pages are never used.
     for q in 0..queues {
         let (sq, sq_pa) = alloc_page(dma, dma_mask, Direction::ToDevice)?;
         let (cq, cq_pa) = alloc_page(dma, dma_mask, Direction::FromDevice)?;
@@ -723,16 +625,9 @@ fn attach_inner<C: ConfigSpace, R: QueueRoute>(
         unsafe { (*(&raw mut QUEUES))[q] = Queue { sq, cq, sq_pa, cq_pa, ..QUEUE_ZERO } };
     }
 
-    // Every page is mapped: from here a translating domain refuses the
-    // controller anything else.
+    // Every page is mapped. A translating domain now refuses the controller anything else.
     dma.enable().map_err(|_| NvmeError::Dma)?;
-    match azos_dma::owned::confinement(dma.kind()) {
-        azos_dma::owned::Confinement::Translated(unit) => {
-            kprintln!("[NVME] DMA translated by {}: the controller reaches only the pages mapped for it", unit)
-        }
-        azos_dma::owned::Confinement::Checked => kprintln!("[NVME] DMA mappings software-checked"),
-        azos_dma::owned::Confinement::PassThrough => kprintln!("[NVME] DMA NOT translated (pass-through)"),
-    }
+    crate::dma_pages::log_confinement("NVME", dma);
 
     // Admin queues, then enable (sections 3.1.8 - 3.1.10, 7.6.1).
     wr32(bar, proto::REG_AQA, proto::aqa(ADMIN_DEPTH as u32, ADMIN_DEPTH as u32));
@@ -767,7 +662,6 @@ fn attach_inner<C: ConfigSpace, R: QueueRoute>(
         return Err(NvmeError::Format);
     }
 
-    // The I/O queue pairs, as many as the controller grants.
     let e = dev.admin(|cid| proto::set_number_of_queues(cid, queues as u16, queues as u16), "set number of queues")?;
     let (nsq, ncq) = proto::granted_queues(e.dw0);
     queues = route_math::queues_granted(queues, nsq, ncq);
@@ -801,21 +695,18 @@ fn attach_inner<C: ConfigSpace, R: QueueRoute>(
     Ok(())
 }
 
-/// What the kernel's interrupt path passes to [`msi_irq`] for each vector
-/// (`QueueRoute::isr_token`): the admin vector's, and one per I/O queue
-/// (`u32::MAX` for a queue that has none).
+/// Tokens [`msi_irq`] matches: the admin vector and one per I/O queue (`u32::MAX`: none).
 static TOKEN_ADMIN: AtomicU32 = AtomicU32::new(u32::MAX);
 static TOKEN_Q: [AtomicU32; MAXQ] = [const { AtomicU32::new(u32::MAX) }; MAXQ];
 static IRQ_TAKEN: AtomicU32 = AtomicU32::new(0);
 static IRQ_SLEPT: AtomicU32 = AtomicU32::new(0);
-/// The task asleep in [`HwQueue::wait`] (0: none). The request layer lets one
-/// task at a time in there; the others sleep on its own wait queue.
+/// The task asleep in [`HwQueue::wait`] (0: none). One sleeper is admitted here;
+/// the others sleep on the request layer's own wait queue.
 static WAITER: DeviceWait = DeviceWait::new();
 /// Waiters may sleep ([`enable_irq_sleep`]).
 static IRQ_SLEEP: AtomicBool = AtomicBool::new(false);
 
-/// Let waiters sleep instead of spin, through the wait seam: call once the
-/// scheduler exists. A no-op where the controller has no MSI-X route.
+/// Let waiters sleep instead of spin, once the scheduler exists. No MSI-X route leaves this a no-op.
 pub fn enable_irq_sleep() {
     IRQ_SLEEP.store(true, Ordering::Release);
 }
@@ -833,11 +724,8 @@ pub fn irq_counts() -> (u32, u32) {
     (IRQ_TAKEN.load(Ordering::Relaxed), IRQ_SLEPT.load(Ordering::Relaxed))
 }
 
-/// The interrupt handler's arm for an MSI of the kernel's `token` (interrupt
-/// context, any CPU): `None` when it is not this controller's; otherwise
-/// wake the sleeping waiter, `Some(true)` when there was one. An MSI needs
-/// no acknowledge at the device: the waiter that wakes reaps the queues
-/// and rings the completion doorbells.
+/// Handle one MSI `token` in interrupt context, on any CPU.
+/// `None` if it is not ours; `Some(true)` if a waiter was woken. No device ack: that waiter reaps.
 pub fn msi_irq(token: u32) -> Option<bool> {
     let is_io = TOKEN_Q.iter().any(|t| t.load(Ordering::Acquire) == token);
     if !is_io && token != TOKEN_ADMIN.load(Ordering::Acquire) {
@@ -863,12 +751,8 @@ fn ns_to_ticks(ns: u64) -> u64 {
     (ns / 1_000_000_000).saturating_mul(f).saturating_add((ns % 1_000_000_000) * f / 1_000_000_000)
 }
 
-/// Drain every completion the controller has posted on I/O queue `qi`: mark
-/// the slot whose command it names done, free the submission slots it reports
-/// consumed, and ring the completion doorbell once. A completion naming no
-/// command in flight on this queue is a controller not following the protocol
-/// (it would make some later command look complete before its DMA happened):
-/// latch dead. Caller holds [`QLOCK`]`[qi]`.
+/// Drain queue `qi` (caller holds [`QLOCK`]`[qi]`). A completion that names no
+/// in-flight command latches the driver dead: a later command could look done early.
 fn drain(dev: &Dev, qi: usize, q: &mut Queue) {
     let mut any = false;
     while let Some(e) = cqe_peek(dev.dma, q.cq, &q.cur) {
@@ -881,9 +765,8 @@ fn drain(dev: &Dev, qi: usize, q: &mut Queue) {
             latch_dead(dev, "foreign completion", false);
             return;
         };
-        // Kconfig CHAOS `nvme-completion-drop`: the completion is consumed
-        // and lost, so the command runs out of its budget and the timeout
-        // policy resets the controller. Not while it is being reset.
+        // Kconfig CHAOS `nvme-completion-drop`: the completion is consumed and lost,
+        // so the budget expires and the timeout policy resets. Not while resetting.
         if RECOVERY.live() && azos_chaos::fire(azos_chaos::Point::NvmeCompletionDrop) {
             continue;
         }
@@ -895,12 +778,8 @@ fn drain(dev: &Dev, qi: usize, q: &mut Queue) {
     }
 }
 
-/// Reset the controller (`CC.EN = 0` stops its DMA, on every queue) and latch
-/// the driver dead. The staging pages stay owned by the driver and are never
-/// reused: a command still in the controller may DMA into them until the reset
-/// lands, and nothing submits again afterwards. Takes no lock, so any queue's
-/// holder may call it; the first call does the work. `latched`: the policy
-/// already says dead (a timeout with the resets spent).
+/// Clear `CC.EN` and latch dead. DMA may continue until `CSTS.RDY` drops,
+/// so the driver keeps the pages. `latched` means the recovery budget is spent.
 fn latch_dead(dev: &Dev, reason: &str, latched: bool) {
     if !latched && !RECOVERY.latch() {
         return;
@@ -910,13 +789,34 @@ fn latch_dead(dev: &Dev, reason: &str, latched: bool) {
     azos_records::kerr!("[NVME] Error: {} - controller reset, block I/O disabled", reason);
 }
 
-/// Commands in `late` (a slot bitmap, every one in the controller) ran out of
-/// their budget at tick `t`. The timeout policy decides: reset the controller
-/// and bring it up again over the same pages, or, with the resets spent,
-/// latch it dead. The late commands end `Timeout`; a reset ends the others
-/// the controller held `Reset`. Called by `reap` with no queue lock held.
-fn timed_out(dev: &Dev, late: u32, t: u64) {
-    let first = late.trailing_zeros() as usize;
+/// Take the slots of `found` that still hold the command that ran out, once each: a command another reap
+/// answered or released, or one a recovery already owns, is left out.
+fn claim_late(dev: &Dev, found: &Late<SLOTS>) -> Late<SLOTS> {
+    let mut mine = Late::new();
+    for slot in 0..SLOTS {
+        let Some(gen) = found.get(slot) else { continue };
+        let _g = QLOCK[queue_of(slot, dev.queues)].lock();
+        if found.waits(slot, &slot_now(slot)) && SLOT_CLAIMED.fetch_or(1 << slot, Ordering::AcqRel) & (1 << slot) == 0 {
+            mine.add(slot, gen);
+        }
+    }
+    mine
+}
+
+/// Slots in `found` ran out of budget at tick `t`. Reset over the same pages, or
+/// latch dead when the resets are spent. A successful reset ends other outstanding commands with `Reset`.
+fn timed_out(dev: &Dev, found: &Late<SLOTS>, t: u64) {
+    let late = claim_late(dev, found);
+    if late.is_empty() {
+        return;
+    }
+    recover(dev, &late, t);
+    let owned = (0..SLOTS).filter(|&s| late.get(s).is_some()).fold(0u32, |m, s| m | 1 << s);
+    SLOT_CLAIMED.fetch_and(!owned, Ordering::AcqRel);
+}
+
+fn recover(dev: &Dev, late: &Late<SLOTS>, t: u64) {
+    let first = late.first();
     let sector = SLOT_LBA[first].load(Ordering::Relaxed);
     let budget = if SLOT_OP[first].load(Ordering::Relaxed) == OP_FLUSH { FLUSH_TIMEOUT_US } else { IO_TIMEOUT_US };
     let waited_ms = budget / 1000
@@ -924,8 +824,7 @@ fn timed_out(dev: &Dev, late: u32, t: u64) {
     match RECOVERY.timed_out(sector, waited_ms) {
         Verdict::Reset => {
             azos_records::kerr!("[NVME] command timeout at sector {}: resetting the controller", sector);
-            // Disable: the controller stops its DMA on every queue once
-            // `CSTS.RDY` drops (section 7.6.1).
+            // `CC.EN = 0`: DMA stops on every queue once `CSTS.RDY` drops (section 7.6.1).
             wr32(dev.bar, proto::REG_CC, 0);
             let stopped = wait_ready(dev.bar, false, dev.ready_ms).is_ok();
             let ok = stopped && bring_up_again(dev, late).is_ok();
@@ -937,42 +836,54 @@ fn timed_out(dev: &Dev, late: u32, t: u64) {
                 azos_records::kerr!("[NVME] Error: {} - block I/O disabled",
                     if stopped { "the reset controller did not come back" } else { "the controller did not confirm its reset" });
             }
-            RECOVERY.reset_done(ok, sector, waited_ms);
             if !ok {
-                mark_late(late);
+                mark_late(dev, late);
             }
+            RECOVERY.reset_done(ok, sector, waited_ms);
         }
         Verdict::Latch => {
             latch_dead(dev, "command timeout, resets spent", true);
-            mark_late(late);
+            mark_late(dev, late);
         }
         Verdict::Handled => {}
     }
 }
 
-/// The commands in `late` end `Timeout`: their slots stay taken while the
-/// driver is dead (`release`).
-fn mark_late(late: u32) {
-    for slot in (0..SLOTS).filter(|s| late & (1 << s) != 0) {
-        SLOT_STATUS[slot].store(ST_TIMEOUT, Ordering::Relaxed);
-        SLOT_DONE[slot].store(true, Ordering::Release);
+/// The commands in `late` end `Timeout`, and their slots stay taken while the driver is dead.
+/// A command answered meanwhile keeps its own status.
+fn mark_late(dev: &Dev, late: &Late<SLOTS>) {
+    for slot in (0..SLOTS).filter(|&s| late.get(s).is_some()) {
+        let _g = QLOCK[queue_of(slot, dev.queues)].lock();
+        if still_waiting(slot, late) {
+            SLOT_STATUS[slot].store(ST_TIMEOUT, Ordering::Relaxed);
+            SLOT_DONE[slot].store(true, Ordering::Release);
+        }
     }
 }
 
-/// `CSTS.RDY` is 0. Rebuild the queues on the same pages. Do not Identify
-/// again: a finished read may still sit in the staging page. Each I/O queue
-/// is emptied under its lock; admin commands run without it (F1). Late
-/// commands end `Timeout`, the others `Reset`.
-fn bring_up_again(dev: &Dev, late: u32) -> Result<(), NvmeError> {
-    // The admin queue's cursors are this copy's: nothing else issues admin
-    // commands after bring-up.
+/// Slot `slot` still runs the command `late` recorded and nobody answered it. Caller holds the slot's queue lock.
+fn still_waiting(slot: usize, late: &Late<SLOTS>) -> bool {
+    late.waits(slot, &slot_now(slot))
+}
+
+fn slot_now(slot: usize) -> SlotNow {
+    SlotNow {
+        gen: SLOT_GEN[slot].load(Ordering::Acquire),
+        inflight: SLOT_INFLIGHT[slot].load(Ordering::Acquire),
+        done: SLOT_DONE[slot].load(Ordering::Acquire),
+        reported: SLOT_REPORTED[slot].load(Ordering::Relaxed),
+    }
+}
+
+/// `CSTS.RDY` is 0. Rebuild on the same pages and skip Identify, so a finished
+/// read stays in the staging page. Late commands end `Timeout`; the others `Reset`.
+fn bring_up_again(dev: &Dev, late: &Late<SLOTS>) -> Result<(), NvmeError> {
+    // This copy owns the admin cursors: nothing else issues admin commands after bring-up.
     let mut a = *dev;
     a.a_tail = 0;
     a.a_cq = proto::CqCursor::new();
-    // A `submit` that looked at the policy before the reset began and holds
-    // its queue's lock still rings the doorbell of a queue that exists;
-    // waiting each lock out here, before the controller is enabled, means
-    // every later `submit` sees the reset and rings nothing (`submit`).
+    // Wait out a `submit` that still holds a queue lock, before enable. It may
+    // ring a queue that exists; a later `submit` sees the reset and rings nothing.
     for qi in 0..dev.queues {
         drop(QLOCK[qi].lock());
     }
@@ -991,12 +902,8 @@ fn bring_up_again(dev: &Dev, late: u32) -> Result<(), NvmeError> {
         return Err(NvmeError::Admin("set number of queues"));
     }
     for qi in 0..queues {
-        // Under the lock only to wait out a `submit` that began before the
-        // reset, empty the queue and end its commands; the admin commands
-        // that create it again run with no lock held (owner rule F1: no
-        // queue lock across a device wait). A `submit` meanwhile finds the
-        // controller being reset, and a reap's drain finds the zeroed
-        // completion queue empty.
+        // The lock only empties the queue and ends its commands. Create runs
+        // with no lock: a device wait must not hold a queue lock (owner rule F1).
         let (cq_pa, sq_pa) = {
             let _g = QLOCK[qi].lock();
             // SAFETY: queue `qi` is under its lock; the controller has no
@@ -1007,7 +914,7 @@ fn bring_up_again(dev: &Dev, late: u32) -> Result<(), NvmeError> {
             *q = Queue { sq: q.sq, cq: q.cq, sq_pa: q.sq_pa, cq_pa: q.cq_pa, ..QUEUE_ZERO };
             for slot in (qi..SLOTS).step_by(queues) {
                 if SLOT_INFLIGHT[slot].load(Ordering::Acquire) && !SLOT_DONE[slot].load(Ordering::Acquire) {
-                    SLOT_STATUS[slot].store(if late & (1 << slot) != 0 { ST_TIMEOUT } else { ST_RESET }, Ordering::Relaxed);
+                    SLOT_STATUS[slot].store(if still_waiting(slot, late) { ST_TIMEOUT } else { ST_RESET }, Ordering::Relaxed);
                     SLOT_DONE[slot].store(true, Ordering::Release);
                 }
             }
@@ -1020,15 +927,14 @@ fn bring_up_again(dev: &Dev, late: u32) -> Result<(), NvmeError> {
     Ok(())
 }
 
-/// Publish `sqe` on I/O queue `qi` and ring its doorbell. Caller holds
-/// [`QLOCK`]`[qi]`; `slot` is on that queue.
+/// Publish `sqe` on queue `qi` and ring it. Caller holds [`QLOCK`]`[qi]`, and `slot` is on that queue.
 fn submit(dev: &Dev, qi: usize, q: &mut Queue, slot: usize, sqe: &proto::Sqe) -> Result<(), ()> {
     if RECOVERY.resetting() {
-        // Claimed before the reset began: the controller is being brought up
-        // again, so the command ends at once as one the reset abandoned.
+        // This slot was claimed before the reset, so the command ends as one the reset abandoned.
         SLOT_STATUS[slot].store(ST_RESET, Ordering::Relaxed);
         SLOT_REPORTED[slot].store(false, Ordering::Relaxed);
         SLOT_DONE[slot].store(true, Ordering::Relaxed);
+        SLOT_GEN[slot].fetch_add(1, Ordering::Release);
         SLOT_INFLIGHT[slot].store(true, Ordering::Release);
         return Ok(());
     }
@@ -1038,15 +944,13 @@ fn submit(dev: &Dev, qi: usize, q: &mut Queue, slot: usize, sqe: &proto::Sqe) ->
     }
     SLOT_DONE[slot].store(false, Ordering::Relaxed);
     SLOT_REPORTED[slot].store(false, Ordering::Relaxed);
+    SLOT_GEN[slot].fetch_add(1, Ordering::Release);
     SLOT_INFLIGHT[slot].store(true, Ordering::Release);
     sqe_write(dev.dma, q.sq, q.tail, sqe);
     q.tail = proto::ring_next(q.tail, IO_DEPTH);
     azos_dma::order::io_wmb();
-    // Looked at once more under the queue's lock, right before the doorbell:
-    // a submit preempted since the first look may have a whole reset behind
-    // it, and the reset waits for this lock before it enables the controller
-    // again (`bring_up_again`), so a doorbell rung past this look is rung for
-    // a queue that exists. The command is ended `Reset` by the reset.
+    // Check again under this lock before the doorbell. The reset takes the lock
+    // before enable, so a ring past the check hits a live queue; the reset ends the command `Reset`.
     if !proto::may_ring(RECOVERY.resetting(), RECOVERY.live()) {
         return Ok(());
     }
@@ -1054,8 +958,7 @@ fn submit(dev: &Dev, qi: usize, q: &mut Queue, slot: usize, sqe: &proto::Sqe) ->
     Ok(())
 }
 
-/// Where the data of a command of `bytes` bytes sits and how the controller
-/// finds it: build the PRPs over slot `slot`'s pages.
+/// Build the PRPs that point the controller at slot `slot`'s pages for `bytes` bytes.
 fn prps_for(dma: &dyn DmaDomain, slot: usize, bytes: usize) -> Result<(u64, u64), ()> {
     let n = proto::pages_spanned(0, bytes);
     // SAFETY: the slot is this caller's; its pages and list were set at
@@ -1089,9 +992,8 @@ fn stage_in(slot: usize, mut off: usize, src: &[u8]) {
     }
 }
 
-/// The controller as bring-up left it, read-only from then on (only the
-/// queues' moving parts change, behind [`QLOCK`]). Called once the controller
-/// was bound, never during bring-up.
+/// The controller after bring-up, read only. Queues still move behind [`QLOCK`].
+/// Callers run after bind, never during bring-up.
 fn dev() -> &'static Dev {
     // SAFETY: `DEV` is written by `attach` alone, single-threaded, before
     // `queue::bind` publishes the controller; every caller runs after it.
@@ -1108,10 +1010,8 @@ pub fn active() -> bool {
     ACTIVE.load(Ordering::Acquire)
 }
 
-/// After the last flush: stop submitting and ask for a normal shutdown
-/// (`CC.SHN` = 01b, §7.6.2). Wait up to RTD3E or `floor_ms`. `None` if no
-/// controller is up; `Some(false)` if it did not confirm. Power-off continues
-/// either way.
+/// After the last flush, stop submitting and shut down normally (`CC.SHN` = 01b, §7.6.2).
+/// Wait RTD3E or `floor_ms`. `None` if down, `Some(false)` if unconfirmed; power-off still proceeds.
 pub fn shutdown(floor_ms: u64) -> Option<bool> {
     if !usable() {
         return None;
@@ -1137,10 +1037,8 @@ pub(crate) struct Nvme;
 
 pub(crate) static NVME: Nvme = Nvme;
 
-/// Map a completion status of a command of kind `op` to what the request
-/// layer is told. An Invalid Command Opcode from a Dataset Management, or from
-/// a Flush of a controller with no volatile cache, is the controller saying it
-/// has none (`azos_nvme::answers_none`).
+/// Map a completion to the request layer's status. Invalid Opcode on discard,
+/// or on a flush with no volatile cache, means the controller has no such command.
 fn hw_status(op: u8, st: u16, vwc: bool) -> HwStatus {
     let kind = match op {
         OP_FLUSH => proto::CmdKind::Flush,
@@ -1210,8 +1108,7 @@ impl HwQueue for Nvme {
                         off += s.len();
                     }
                 }
-                // A write's pages written back; a read's dropped too, so no
-                // dirty line is evicted over what the controller stores.
+                // Write-back a write. Also drop a read's lines so a dirty eviction cannot cover the controller's data.
                 slot_for_device(dma, slot, bytes, if write { Direction::ToDevice } else { Direction::FromDevice });
                 let (prp1, prp2) = prps_for(dma, slot, bytes)?;
                 let sqe = proto::read_write(slot as u16, NSID, write, cmd.lba, cmd.sectors, prp1, prp2);
@@ -1230,8 +1127,7 @@ impl HwQueue for Nvme {
         };
         SLOT_OP[slot].store(op, Ordering::Relaxed);
         SLOT_LBA[slot].store(cmd.lba, Ordering::Relaxed);
-        // The look before the credit is read: the slot's baseline already
-        // holds any stall that ended just now.
+        // Look before reading the credit, so the baseline includes a stall that ended just now.
         watch();
         SLOT_CREDIT[slot].store(STALL.credit(), Ordering::Relaxed);
         SLOT_DEADLINE[slot].store(deadline_after_us(budget), Ordering::Relaxed);
@@ -1245,27 +1141,32 @@ impl HwQueue for Nvme {
 
     fn reap(&self, out: &mut [HwDone; HW_TAGS_MAX]) -> usize {
         let dev = dev();
-        // Every queue's completions first, each under its lock.
+        // Drain each queue under its lock first.
         for qi in 0..dev.queues {
             let _g = QLOCK[qi].lock();
             // SAFETY: queue `qi` is under its lock.
             let q = unsafe { &mut (*(&raw mut QUEUES))[qi] };
             drain(dev, qi, q);
         }
-        // Out of budget next, with no lock held (a reset waits for the
-        // controller): it ends every command the controller held, and the
-        // loop below reports them.
+        // Then budgets, with no lock held: a reset waits for the controller and ends every command it held.
         let t = watch();
         if RECOVERY.live() {
-            let late = (0..SLOTS)
-                .filter(|&s| {
-                    SLOT_INFLIGHT[s].load(Ordering::Acquire)
-                        && !SLOT_DONE[s].load(Ordering::Acquire)
-                        && STALL.expired(t, SLOT_DEADLINE[s].load(Ordering::Relaxed), SLOT_CREDIT[s].load(Ordering::Relaxed))
-                })
-                .fold(0u32, |m, s| m | 1 << s);
-            if late != 0 {
-                timed_out(dev, late, t);
+            // This scan only filters: `claim_late` decides under the slot's queue lock.
+            let mut late = Late::new();
+            for s in 0..SLOTS {
+                if !SLOT_INFLIGHT[s].load(Ordering::Acquire) {
+                    continue;
+                }
+                let gen = SLOT_GEN[s].load(Ordering::Acquire);
+                if !SLOT_DONE[s].load(Ordering::Acquire)
+                    && STALL.expired(t, SLOT_DEADLINE[s].load(Ordering::Relaxed), SLOT_CREDIT[s].load(Ordering::Relaxed))
+                    && SLOT_GEN[s].load(Ordering::Acquire) == gen
+                {
+                    late.add(s, gen);
+                }
+            }
+            if !late.is_empty() {
+                timed_out(dev, &late, t);
             }
         }
         let dead = RECOVERY.dead();
@@ -1279,7 +1180,7 @@ impl HwQueue for Nvme {
                 }
                 let status = if SLOT_DONE[slot].load(Ordering::Acquire) {
                     hw_status(SLOT_OP[slot].load(Ordering::Relaxed), SLOT_STATUS[slot].load(Ordering::Relaxed), dev.vwc)
-                } else if dead {
+                } else if route_math::unanswered_ends(dead, SLOT_CLAIMED.load(Ordering::Acquire) & (1 << slot) != 0) {
                     // The device died with this command in it: no data to trust.
                     HwStatus::Io
                 } else {
@@ -1318,10 +1219,8 @@ impl HwQueue for Nvme {
     fn release(&self, tag: u8) {
         let slot = tag as usize;
         if RECOVERY.dead() {
-            // The controller is dead: a command it could not recall may still
-            // be writing to this slot's pages. The slot stays taken for good.
-            // (A reset that brought it back confirmed its stop first: the
-            // slots of the commands it ended are free again.)
+            // The controller is dead, so a command may still write this slot's pages and the slot stays taken.
+            // A reset that came back had already confirmed its stop, and those slots are free.
             return;
         }
         SLOT_INFLIGHT[slot].store(false, Ordering::Release);
@@ -1336,8 +1235,7 @@ impl HwQueue for Nvme {
         if tid == 0 {
             return false;
         }
-        // Re-check after listing the waiter: a completion posted before the
-        // listing raised its interrupt before anyone could be woken.
+        // Re-check after listing the waiter: a completion may have raised its interrupt before a wake.
         // SAFETY: bring-up wrote `DEV`.
         let (queues, dma) = unsafe { (DEV.queues, DEV.dma) };
         WAITER.park(

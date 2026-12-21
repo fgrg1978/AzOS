@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! SSH wire types (RFC 4251 section 5) and the message numbers this server speaks (RFC 4253, 4252, 4254).
-//! `Reader` never panics and never reads past its slice. Every accessor returns `None` at the end, so a truncated packet is a refusal, not a fault.
+//! Wire types from RFC 4251 §5, and the message numbers this server handles (RFC 4253, 4252, 4254).
+//! `Reader` does not panic and does not read past its slice. Past the end is `None`: a short packet is a refusal, not a fault.
 
 use alloc::vec::Vec;
 
@@ -120,7 +120,7 @@ impl Writer {
         self.raw(b)
     }
 
-    /// `mpint` of the unsigned big-endian integer `be`. Leading zeros dropped, and a zero byte in front when the top bit is set (RFC 4251 section 5).
+    /// Unsigned `mpint` (RFC 4251 §5). Drop leading zeros, and prefix `0x00` when the high bit is set.
     pub fn mpint(&mut self, be: &[u8]) -> &mut Self {
         let mut s = be;
         while let [0, rest @ ..] = s {
@@ -158,7 +158,7 @@ pub fn list_first(list: &[u8]) -> &[u8] {
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// Standard base64, no padding (the form of a `SHA256:` fingerprint).
+/// Base64 with no padding. That is the form after `SHA256:`.
 pub fn base64_nopad(b: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len().div_ceil(3) * 4);
     for c in b.chunks(3) {

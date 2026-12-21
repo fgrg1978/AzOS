@@ -40,16 +40,28 @@ const PKG_LOW: [u8; 32] = [0xC3; 32];
 const MEMBER: [u8; 32] = [0x11; 32];
 const LOW: [u8; 32] = [0x77; 32];
 const STRANGER: [u8; 32] = [0x22; 32];
+/// Two versions of one service and a second service, for `node_dh` (`link_key_guards.rs`).
+pub(super) const NODE_SVC: &str = "NODESVC.ELF";
+pub(super) const NODE_SVC_V1: [u8; 32] = [0xD1; 32];
+pub(super) const NODE_SVC_V2: [u8; 32] = [0xD2; 32];
+pub(super) const NODE_OTHER: [u8; 32] = [0xD3; 32];
+/// The same row name under another signer or package name.
+pub(super) const NODE_SVC_FOREIGN: [u8; 32] = [0xD5; 32];
+pub(super) const OWNER_A: [u8; 32] = [0x0A; 32];
+pub(super) const OWNER_B: [u8; 32] = [0x0B; 32];
 
-/// The applied package table is bound once per process: `PKG_A` carries
-/// `MEMBER.ELF`.
-fn applied() {
+/// The table is bound once per process. Both versions appear here to model successive boots.
+pub(super) fn applied() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let table: &'static [PackageImage] = Box::leak(
             vec![
-                PackageImage { digest: MEMBER, package: PKG_A, below_floor: false, profile: package_profile("MEMBER.ELF", &[]) },
-                PackageImage { digest: LOW, package: PKG_LOW, below_floor: true, profile: package_profile("LOWPKG.ELF", &[]) },
+                PackageImage { digest: MEMBER, package: PKG_A, owner: OWNER_A, below_floor: false, profile: package_profile("MEMBER.ELF", &[]) },
+                PackageImage { digest: LOW, package: PKG_LOW, owner: OWNER_A, below_floor: true, profile: package_profile("LOWPKG.ELF", &[]) },
+                PackageImage { digest: NODE_SVC_V1, package: PKG_A, owner: OWNER_A, below_floor: false, profile: package_profile(NODE_SVC, &[]) },
+                PackageImage { digest: NODE_SVC_V2, package: PKG_B, owner: OWNER_A, below_floor: false, profile: package_profile(NODE_SVC, &[]) },
+                PackageImage { digest: NODE_SVC_FOREIGN, package: PKG_B, owner: OWNER_B, below_floor: false, profile: package_profile(NODE_SVC, &[]) },
+                PackageImage { digest: NODE_OTHER, package: PKG_A, owner: OWNER_A, below_floor: false, profile: package_profile("OTHER.ELF", &[]) },
             ]
             .into_boxed_slice(),
         );

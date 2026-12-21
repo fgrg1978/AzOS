@@ -9,8 +9,9 @@ impl ArchEntry for Entry {
     type DeviceTree = azos_dtb::DtbInfo;
     type IrqController = azos_dtb::IrqController;
     type IrqTriggers = azos_dtb::IrqTriggers;
+    const THREADS_KERNEL_LINES: bool = true;
+    fn kernel_line_bottom_half(&self, line: u32) { crate::entry::riscv64::irq::kernel_line_bottom_half(line) }
     const PAGE_TABLES: &'static str = "Sv39 page tables";
-
     #[inline(always)]
     fn pre_console(&self, fw_table: usize, dt: Option<&azos_dtb::DtbInfo>) { crate::boot_hooks::pre_console(fw_table, dt) }
     #[inline(always)]

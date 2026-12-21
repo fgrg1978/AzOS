@@ -1,32 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The AzOS platform layer of relibc: `Sys`, the implementation of [`Pal`] over
-//! the native ABI (`azos_abi`, `azos_libsys`).
-//!
-//! relibc is the *porting* layer: POSIX is a personality here, never the native
-//! model. Everything below is a translation of a POSIX call into the ops the
-//! native ABI has (34 calls and `invoke(handle, op, ..)`), or an honest refusal
-//! where the native model has no such object:
-//!
-//! | POSIX | native |
-//! |---|---|
-//! | `open`, `read`, `write`, `close`, `stat`, `mkdir`, `unlink`, `rename`, directory reads | the domain's file ops and the node ops of the handle (`fs.rs`), under a per-process fd table that maps small integers to handles (`fdtab.rs`) |
-//! | `pipe` | a byte ring in a shared `Cap<Shm>` region (`azos_libsys::pipe`, `azos_bytepipe`); a spawn shares the end with the child |
-//! | `posix_spawn` | `SYS_SPAWN_EX` with the file actions as its move list (`proc.rs`) |
-//! | `waitpid` | `DOMAIN_WAIT` on the child's Domain handle (any child: on `DOMAIN_SELF`), polled |
-//! | threads, futexes | `SYS_THREAD_CREATE`, `SYS_FUTEX_WAIT`, `SYS_FUTEX_WAKE` (`proc.rs`) |
-//! | `mmap` (anonymous), `munmap` | `SYS_MO_MAP`, `SYS_MO_UNMAP` (`mem.rs`) |
-//! | clocks, `nanosleep` | the vDSO clock and `SYS_SLEEP_UNTIL` (`time.rs`) |
-//! | process entry, TLS | `start.rs` |
-//!
-//! Not native, so refused with `ENOSYS`: `fork` and `exec*` (a program is
-//! created by `posix_spawn` only), signals and job control (the native model has
-//! `SYS_STOP` and death notices), sockets, `epoll`, `ptrace`, links, modes and
-//! owners. `absent.rs` holds those impls of the `Pal*` traits.
-//!
-//! Errors: the native calls return `-errno` (the numbers are Linux's below 200,
-//! `azos_abi::error`); `errno_of` maps the AzOS-specific ones (capability and
-//! topology errors) to the nearest POSIX code.
+//! Per-process descriptor table.
+//! `posix_spawn` lends file handles and shared pipe ends into a new domain.
+//! `waitpid` waits on a child domain handle, or on `DOMAIN_SELF` for any child.
+//! A program starts by spawn. `fork` and `execve` return `ENOSYS`.
+//! Capability and topology errors become POSIX errno values.
 
 use core::num::NonZeroU64;
 
@@ -54,12 +32,15 @@ use crate::{
     pthread,
 };
 
+use azos_libsys::rand;
+
 mod absent;
 mod fdtab;
 mod fs;
 mod mem;
 mod proc;
 mod pure;
+mod random;
 pub(crate) mod start;
 mod time;
 
@@ -68,19 +49,15 @@ pub use self::start::thread_pointer;
 /// The AzOS native-ABI implementation of [`Pal`].
 pub struct Sys;
 
-/// A failing native word as the POSIX error it stands for
-/// ([`pure::errno_of_native`]).
 pub(crate) fn errno_of(ret: isize) -> Errno {
     Errno(pure::errno_of_native(ret) as c_int)
 }
 
-/// A typed native error as the POSIX error it stands for, by the status it
-/// carries.
 pub(crate) fn errno_code(code: u16) -> Errno {
     errno_of(-(code as isize))
 }
 
-/// A typed transfer as a POSIX one: the end of a stream is 0.
+/// POSIX reports EOF as a zero-byte transfer.
 pub(crate) fn io_check(r: core::result::Result<usize, azos_libsys::call_error::IoError>) -> Result<usize> {
     match r {
         Ok(n) => Ok(n),
@@ -89,27 +66,21 @@ pub(crate) fn io_check(r: core::result::Result<usize, azos_libsys::call_error::I
     }
 }
 
-/// A native result as a POSIX one: `< 0` is `-errno`.
 pub(crate) fn check(ret: isize) -> Result<usize> {
     if ret < 0 { Err(errno_of(ret)) } else { Ok(ret as usize) }
 }
 
-/// A native read's answer as a POSIX read's: the end of a stream is 0
-/// ([`pure::read_of_native`]).
+/// A native end-of-stream status is a successful zero-byte read.
 pub(crate) fn read_check(ret: isize) -> Result<usize> {
     pure::read_of_native(ret).map_err(Errno)
 }
 
-/// The refusal for what the native model does not have.
 pub(crate) const fn nosys<T>() -> Result<T> {
     Err(Errno(ENOSYS))
 }
 
 impl Sys {
-    /// The console is the one terminal, and its line discipline is the kernel's:
-    /// it can be asked what it is (`TCGETS`, which is how `isatty` and the stdio
-    /// buffering mode learn it) and nothing can be set. Every other request, and
-    /// every other descriptor, is "not a typewriter".
+    /// `TCGETS` succeeds so `isatty` can recognize the console. The line discipline does not change.
     pub unsafe fn ioctl(fd: c_int, request: c_ulong, out: *mut c_void) -> Result<c_int> {
         let f = fdtab::get(fd)?;
         if f.kind == fdtab::Kind::Console && request == TCGETS && !out.is_null() {
@@ -152,8 +123,7 @@ impl Pal for Sys {
     }
 
     unsafe fn clock_settime(_clk_id: clockid_t, _tp: *const timespec) -> Result<()> {
-        // Setting the wall clock is an effect the native ABI gates (the time
-        // effect); no program of this layer holds that authority.
+        // Setting the wall clock requires authority this layer does not hold.
         Err(Errno(EPERM))
     }
 
@@ -170,7 +140,6 @@ impl Pal for Sys {
     }
 
     unsafe fn execve(_path: CStr, _argv: *const *mut c_char, _envp: *const *mut c_char) -> Result<()> {
-        // A native program is created by spawn, never by replacing an image.
         nosys()
     }
 
@@ -183,8 +152,7 @@ impl Pal for Sys {
     }
 
     unsafe fn exit_thread(_stack_base: *mut (), _stack_size: usize) -> ! {
-        // The thread's own stack cannot be unmapped from itself; the stack and
-        // the TCB are leaked, as on the Linux platform of relibc.
+        // The exiting thread still uses its stack, so the stack and TCB stay allocated.
         azos_libsys::thread_exit(0)
     }
 
@@ -213,7 +181,6 @@ impl Pal for Sys {
     }
 
     unsafe fn fork() -> Result<pid_t> {
-        // Native programs have no fork (D6): posix_spawn is the creation call.
         nosys()
     }
 
@@ -257,8 +224,7 @@ impl Pal for Sys {
         fs::dent_reclen_offset(this_dent)
     }
 
-    // The image has one identity: no user database, no set-id (the native model
-    // delegates authority with capabilities; identity chapter D10).
+    // Native authority comes from capabilities. POSIX sees a single identity.
     fn getegid() -> gid_t {
         0
     }
@@ -297,9 +263,14 @@ impl Pal for Sys {
         nosys()
     }
 
-    fn getrandom(_buf: &mut [u8], _flags: c_uint) -> Result<usize> {
-        // Entropy is a service behind an interface (azos_devif::entropy), not a call.
-        nosys()
+    fn getrandom(buf: &mut [u8], flags: c_uint) -> Result<usize> {
+        use crate::header::sys_random::{GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM};
+        use azos_linux_abi::random as lx;
+        const _: () = assert!(GRND_NONBLOCK == lx::GRND_NONBLOCK
+            && GRND_RANDOM == lx::GRND_RANDOM && GRND_INSECURE == lx::GRND_INSECURE);
+
+        let fail_closed = option_env!("AZOS_ENTROPY_UNSEEDED_FAIL_CLOSED") != Some("0");
+        random::getrandom(buf, flags, fail_closed, rand::fill, rand::fill_any).map_err(Errno)
     }
 
     fn getresgid(
@@ -468,8 +439,7 @@ impl Pal for Sys {
     }
 
     fn pread(_fildes: c_int, _buf: &mut [u8], _offset: off_t) -> Result<usize> {
-        // The node ops have no offset: a positioned read needs the file
-        // interface the FS front defines.
+        // Native node reads use the current file offset.
         Err(Errno(ESPIPE))
     }
 
@@ -592,8 +562,6 @@ impl Pal for Sys {
     }
 
     fn verify() -> bool {
-        // A binary of this platform runs on this kernel when the vDSO's ABI
-        // version is the one it was built against (azos_abi::ABI_VERSION).
         azos_libsys::abi_matches()
     }
 }

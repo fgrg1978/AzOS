@@ -25,7 +25,9 @@ A crate whose Cargo.toml takes `azos_limits` from a group crate
 that group and the groups below it. tools/build/limits_split.py places each
 symbol in the highest group all its readers reach; a read the placement puts
 out of a crate's reach (a FORCE entry) is a finding, and a subsystem's symbol
-that readers of two groups send down to core is printed as a note.
+that readers of two groups send down to core is printed as a note. A Kconfig path
+GROUPS names that is not a file (a file moved and the list did not follow) is a
+finding: its symbols would fall to the core group and the split would still build.
 
     python3 tools/lint/limits_presence_lint.py              lint the tree (exit 1 on a finding)
     python3 tools/lint/limits_presence_lint.py --self-test  the canary: hidden symbols without a
@@ -174,6 +176,50 @@ def group_lint(root):
     return findings, notes
 
 
+def group_paths(root):
+    ls = _limits_split(root)
+    return [f"{path}: limits_split GROUPS group `{name}` names it, and it is not a file"
+            for name, files, _ in ls.GROUPS for path in files if not os.path.isfile(os.path.join(root, path))]
+
+
+def group_paths_self_test(fails):
+    import shutil
+    import tempfile
+    real = _limits_split(ROOT)
+    saved = real.GROUPS
+    with tempfile.TemporaryDirectory() as d:
+        open(os.path.join(d, "Kconfig.a"), "w").close()
+        try:
+            real.GROUPS = [("g", ["Kconfig.a"], [])]
+            if group_paths(d):
+                fails.append(f"a path that is a file is reported: {group_paths(d)}")
+            real.GROUPS = [("g", ["Kconfig.a", "moved/Kconfig.a"], [])]
+            got = group_paths(d)
+            if len(got) != 1 or not got[0].startswith("moved/Kconfig.a:"):
+                fails.append(f"a path that is not a file is not reported alone: {got}")
+        finally:
+            real.GROUPS = saved
+        for layout, groups in real.GROUPS_BY_LAYOUT.items():
+            files = [f for _, fs, _ in groups for f in fs]
+            for f in files:
+                p = os.path.join(d, f)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                open(p, "w").close()
+            try:
+                real.GROUPS = real.GROUPS_BY_LAYOUT[real.layout_of(d)]
+                if real.layout_of(d) != layout or group_paths(d):
+                    fails.append(f"a tree with every file of the {layout} layout is not read by its list: {group_paths(d)[:2]}")
+                gone = files[-1]
+                os.remove(os.path.join(d, gone))
+                got = group_paths(d)
+                if len(got) != 1 or not got[0].startswith(gone + ":"):
+                    fails.append(f"a file of the {layout} layout the tree lost is not reported alone: {got}")
+            finally:
+                real.GROUPS = saved
+            shutil.rmtree(d)
+            os.makedirs(d)
+
+
 def group_self_test(fails):
     import tempfile
     with tempfile.TemporaryDirectory() as d:
@@ -181,9 +227,9 @@ def group_self_test(fails):
             p = os.path.join(d, rel)
             os.makedirs(os.path.dirname(p), exist_ok=True)
             open(p, "w", encoding="utf-8").write(text)
-        put("Kconfig", 'source "config/subsys/Kconfig.net"\nsource "config/subsys/Kconfig.drivers"\n'
-                       'config CORE_X\n    int "c"\n')
-        put("config/subsys/Kconfig.net", 'config NET_X\n    int "n"\n')
+        net_file = next(f for g, files, _ in _limits_split(ROOT).GROUPS if g == "net" for f in files)
+        put("Kconfig", 'source "%s"\nsource "config/subsys/Kconfig.drivers"\n' % net_file + 'config CORE_X\n    int "c"\n')
+        put(net_file, 'config NET_X\n    int "n"\n')
         put("config/subsys/Kconfig.drivers", 'config DRV_X\n    int "d"\n')
         put("crates/core/limits/core/Cargo.toml", 'name = "azos_limits_core"\nbuild = "../group_build.rs"\n')
         put("crates/core/limits/net/Cargo.toml", 'name = "azos_limits_net"\nbuild = "../group_build.rs"\n'
@@ -216,6 +262,7 @@ def self_test():
     import tempfile
     fails = []
     group_self_test(fails)
+    group_paths_self_test(fails)
     with tempfile.TemporaryDirectory() as d:
         def put(rel, text):
             p = os.path.join(d, rel)
@@ -270,7 +317,7 @@ def main():
     if sys.argv[1:] == ["--self-test"]:
         return self_test()
     gfound, notes = group_lint(ROOT)
-    found = lint(ROOT) + gfound
+    found = lint(ROOT) + gfound + group_paths(ROOT)
     for n in notes:
         print(f"note: {n}")
     for f in found:

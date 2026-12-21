@@ -1,16 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Byte-level wire conformance for DNS (`crates/net/stack/src/dns.rs`).
-//!
-//! Encode: the query `resolve` puts on the wire, compared octet for octet
-//! with RFC 1035 §4.1.1 (header) and §4.1.2 (question), names encoded per
-//! §3.1. `build_query` is private, so the query is read back off the wire.
-//! The ID is runtime entropy (`dns::new_tx_id`) and is the one field not
-//! derived by hand; everything from offset 2 on is.
-//!
-//! Decode: `parse_response` fed responses built by hand from §4.1.1–§4.1.4,
-//! including a CNAME in front of the A record and compression pointers, and
-//! truncated and looping ones.
+//! Queries are checked from offset 2 against RFC 1035 §4.1.1, §4.1.2, and §3.1; the ID is runtime entropy.
+//! Responses are hand-built, including a CNAME, compression pointers, truncation, and pointer loops.
 
 use crate::NET_SERIAL as SERIAL;
 use crate::{arp, dns, inbound, raw, wire};
@@ -28,7 +19,7 @@ fn begin() -> std::sync::MutexGuard<'static, ()> {
     g
 }
 
-/// (UDP header, DNS message) of every datagram sent to port 53.
+/// Every datagram sent to port 53, split into its UDP header and DNS message.
 fn queries_on_wire() -> Vec<(Vec<u8>, Vec<u8>)> {
     wire::sent()
         .into_iter()
@@ -38,20 +29,10 @@ fn queries_on_wire() -> Vec<(Vec<u8>, Vec<u8>)> {
         .collect()
 }
 
-/// Query for `www.example.com` A IN, from offset 2 (the ID precedes it).
-///
+/// A query for `www.example.com` A IN from offset 2; the ID precedes it (RFC 1035 §4.1.1, §3.1).
 /// ```text
-/// off 2   flags    01 00   QR=0 Opcode=0 AA=0 TC=0 RD=1 | RA=0 Z=0 RCODE=0 (§4.1.1)
-/// off 4   QDCOUNT  00 01
-/// off 6   ANCOUNT  00 00
-/// off 8   NSCOUNT  00 00
-/// off 10  ARCOUNT  00 00
-/// off 12  QNAME    03 77 77 77                     3 "www"
-///                  07 65 78 61 6D 70 6C 65         7 "example"
-///                  03 63 6F 6D                     3 "com"
-///                  00                              the root label (§3.1)
-/// off 29  QTYPE    00 01   A (§3.2.2)
-/// off 31  QCLASS   00 01   IN (§3.2.4)
+/// 2 flags 0100 (QR=0 Opcode=0 AA=0 TC=0 RD=1, RA=0 Z=0 RCODE=0) | 4 QD 0001 AN 0000 NS 0000 AR 0000
+/// 12 QNAME 03 "www" 07 "example" 03 "com" 00 (root, §3.1) | 29 QTYPE 0001 A (§3.2.2) | 31 QCLASS 0001 IN (§3.2.4)
 /// length 33
 /// ```
 const QUERY_WWW_EXAMPLE_COM_FROM_2: [u8; 31] = [
@@ -65,8 +46,7 @@ const QUERY_WWW_EXAMPLE_COM_FROM_2: [u8; 31] = [
     0x00, 0x01,
 ];
 
-/// **Encode: a recursive A query.** Header flags, counts, QNAME labels,
-/// QTYPE and QCLASS octet for octet; UDP length 8 + 33 = 41 = `00 29`.
+/// A recursive A query is carried in UDP of length 8 + 33 = 41 (`00 29`).
 #[test]
 fn a_query_is_byte_exact_rfc_1035() {
     let _g = begin();
@@ -80,15 +60,7 @@ fn a_query_is_byte_exact_rfc_1035() {
     assert_eq!(&msg[2..], &QUERY_WWW_EXAMPLE_COM_FROM_2[..]);
 }
 
-/// **Encode: a single label, and a refused name.**
-///
-/// ```text
-/// "robot": 05 72 6F 62 6F 74 00 | 00 01 | 00 01    at off 12, length 23
-/// ```
-///
-/// `a..b` has an empty label in the middle. §3.1 allows only one null label,
-/// the root, and it ends the name, so this name has no encoding: nothing may
-/// be sent.
+/// `a..b` has an empty label. RFC 1035 §3.1 allows only the root's null, and that ends the name, so nothing is sent.
 #[test]
 fn a_single_label_encodes_exactly_and_an_empty_label_sends_nothing() {
     let _g = begin();
@@ -105,20 +77,11 @@ fn a_single_label_encodes_exactly_and_an_empty_label_sends_nothing() {
     assert!(queries_on_wire().is_empty(), "an empty label has no wire form");
 }
 
-/// Response to ID 0xBEEF for `www.example.com`, one A record.
-///
+/// Response to ID 0xBEEF for `www.example.com` with one A record (RFC 1035 §4.1.4).
 /// ```text
-/// off 0   ID       BE EF
-/// off 2   flags    81 80   QR=1 Opcode=0 AA=0 TC=0 RD=1 | RA=1 Z=0 RCODE=0
-/// off 4   QDCOUNT  00 01, ANCOUNT 00 01, NSCOUNT 00 00, ARCOUNT 00 00
-/// off 12  question, as sent: 03 www 07 example 03 com 00 | 00 01 | 00 01
-/// off 33  NAME     C0 0C         pointer (§4.1.4) to offset 12
-/// off 35  TYPE     00 01         A
-/// off 37  CLASS    00 01         IN
-/// off 39  TTL      00 00 0E 10   3600 s
-/// off 43  RDLENGTH 00 04
-/// off 45  RDATA    5D B8 D8 22   93.184.216.34
-/// length 49
+/// 0 ID BEEF | 2 flags 8180 (QR=1 Opcode=0 AA=0 TC=0 RD=1, RA=1 Z=0 RCODE=0) | 4 QD 0001 AN 0001 NS 0000 AR 0000
+/// 12 question as sent | 33 NAME C00C (pointer to 12) | 35 TYPE 0001 A | 37 CLASS 0001 IN
+/// 39 TTL 00000E10 (3600 s) | 43 RDLEN 0004 | 45 RDATA 5DB8D822 (93.184.216.34) | length 49
 /// ```
 const RESPONSE_A: [u8; 49] = [
     0xBE, 0xEF, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
@@ -128,24 +91,18 @@ const RESPONSE_A: [u8; 49] = [
     0x5D, 0xB8, 0xD8, 0x22,
 ];
 
-/// **Decode: the canonical A response.**
+/// The canonical A response yields the address in its RDATA.
 #[test]
 fn a_hand_built_a_response_yields_the_address() {
     assert_eq!(dns::parse_response(&RESPONSE_A, 0xBEEF), Some([93, 184, 216, 34]));
     assert_eq!(dns::parse_response(&RESPONSE_A, 0xBEEE), None, "a different ID is not ours");
 }
 
-/// **Decode: a CNAME in front of the A record.** The parser must step over a
-/// record that is not an A by its RDLENGTH, not by any assumed size.
-///
+/// A CNAME before the A record is skipped by its RDLENGTH, with no assumed size.
 /// ```text
-/// header: BE EF 81 80 | QDCOUNT 00 01 | ANCOUNT 00 02 | 00 00 | 00 00
-/// off 12  question as in RESPONSE_A (21 octets, to offset 33)
-/// off 33  C0 0C | 00 05 CNAME | 00 01 | 00 00 0E 10 | RDLENGTH 00 02 | C0 10
-///         www.example.com is an alias for the name at offset 16: example.com
-/// off 47  C0 10 | 00 01 A | 00 01 | 00 00 0E 10 | RDLENGTH 00 04 | 5D B8 D8 22
-///         example.com has address 93.184.216.34
-/// length 63
+/// BEEF 8180 | QD 0001 AN 0002 | question as RESPONSE_A (12..33)
+/// 33 C00C | 0005 CNAME | 0001 | TTL 00000E10 | RDLEN 0002 | C010 (alias of the name at 16, example.com)
+/// 47 C010 | 0001 A | 0001 | TTL 00000E10 | RDLEN 0004 | 5DB8D822 (93.184.216.34) | length 63
 /// ```
 #[test]
 fn a_cname_before_the_a_record_is_stepped_over_by_its_rdlength() {
@@ -161,15 +118,9 @@ fn a_cname_before_the_a_record_is_stepped_over_by_its_rdlength() {
     assert_eq!(dns::parse_response(&resp, 0xBEEF), Some([93, 184, 216, 34]));
 }
 
-/// **Malformed and refused responses.**
-///
-/// * RCODE 2 (Server failure, §4.1.1) with an A record still attached:
-///   flags `81 82`. The RCODE decides, not the presence of an answer.
-/// * Every truncation of `RESPONSE_A`: only the full 49 octets hold the
-///   whole RDATA.
-/// * A NAME that is a pointer to itself (`C0 21` at offset 33), and one that
-///   points past the end of the message (`C0 FF`). Both must end in a
-///   refusal, not a loop or a read out of bounds.
+/// RCODE 2 (§4.1.1) refuses the response even when an A record is attached (flags `81 82`).
+/// Only all 49 octets hold the RDATA. A pointer to itself (`C0 21` at 33) or past the end (`C0 FF`) is refused.
+/// Either fault must stop, with no loop and no read past the message.
 #[test]
 fn error_truncated_and_looping_responses_are_refused() {
     let mut servfail = RESPONSE_A;

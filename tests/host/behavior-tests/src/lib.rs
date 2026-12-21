@@ -1,21 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for the companion wire protocol.
-//!
-//! **WHY this file and not the other 4100 lines of `crates/domains/robot/behavior`.** These
-//! functions parse bytes that arrive over TCP from the companion server, which is
-//! a separate process on another machine — the same class as the DNS and NTP
-//! parsers, and the same consequence: with `panic = "abort"` a reachable panic
-//! here is a board reset an off-path attacker can trigger.
-//!
-//! And one of them decodes **actuator commands**. A wrong decode is not an
-//! error the robot reports; it is a movement it performs.
-//!
-//! The module is pulled in with `#[path]`, so the code under test is the code
-//! that ships.
+//! A reachable panic in these parsers resets the board, because they run with panic = "abort".
+//! A wrong actuator decode is a movement the robot performs, not an error it reports.
 
-// The driver class crates the compiled sources name, all served by the
-// one host stand-in `beh_test_drivers`.
+// Every driver name below is the one host stand-in `beh_test_drivers`.
 extern crate beh_test_drivers as azos_drv_actuator;
 extern crate beh_test_drivers as azos_drv_base;
 extern crate beh_test_drivers as azos_drv_gpio;
@@ -24,24 +12,21 @@ extern crate beh_test_drivers as azos_time;
 extern crate beh_test_drivers as azos_console;
 extern crate beh_test_drivers as azos_wcet;
 
-#[allow(dead_code)]
-// The ring-3 behaviour engine's choice, the real file.
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported module")]
 #[cfg(test)]
 #[path = "../../../../userspace/services/companion_client/src/behave.rs"]
 mod behave;
-// The camera on its companion link, and the frame around a payload.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported module")]
 #[cfg(test)]
 #[path = "../../../../userspace/services/companion_client/src/wire.rs"]
 mod wire;
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported module")]
 #[cfg(test)]
 #[path = "../../../../userspace/services/companion_client/src/camera.rs"]
 mod camera;
 #[cfg(test)]
 mod camera_tests;
-// Its inference client.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported module")]
 #[cfg(test)]
 #[path = "../../../../userspace/services/companion_client/src/ml.rs"]
 mod ml;
@@ -49,34 +34,27 @@ mod ml;
 mod ml_tests;
 #[cfg(test)]
 mod behave_tests;
-// What a lost session arms per profile, the kernel's watch of the link and the
-// flight failsafe's handoff: the real files.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported module")]
 #[path = "../../../../crates/domains/robot/behavior/src/containment.rs"]
 mod containment;
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported module")]
 #[path = "../../../../crates/domains/robot/behavior/src/link_watch.rs"]
 mod link_watch;
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported module")]
 #[path = "../../../../crates/domains/robot/flight/src/failsafe.rs"]
 mod failsafe;
 #[cfg(test)]
 mod containment_tests;
 
-// The whole protocol vocabulary; the suite reads part of it.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported module")]
 #[path = "../../../../crates/domains/robot/behavior/src/companion_protocol.rs"]
-// Named for the file it is, not shortened: `remote.rs` — pulled in below —
-// refers to `crate::companion_protocol`, and a suite that renames a module makes
-// the code under test stop resolving against itself.
 mod companion_protocol;
 
 #[cfg(test)]
 mod framing {
     use super::companion_protocol::*;
 
-    /// Build a well-formed packet: magic, type, little-endian length, payload,
-    /// CRC-8 over header+payload.
+    /// Magic, type, little-endian length, payload, then CRC-8 over the header and payload.
     fn packet(kind: u8, payload: &[u8]) -> Vec<u8> {
         let mut p = vec![MAGIC[0], MAGIC[1], kind,
                          (payload.len() & 0xFF) as u8,
@@ -96,49 +74,41 @@ mod framing {
         assert_eq!(total, pkt.len());
     }
 
-    /// **The CRC is the only thing standing between a corrupted frame and the
-    /// actuators.** Accepting a good packet proves nothing about validation —
-    /// a parser that ignores the CRC accepts it too. Flipping one payload bit
-    /// without recomputing must be refused, and so must a wrong CRC byte.
+    /// Either a changed payload bit or a changed checksum must invalidate the frame.
     #[test]
     fn a_corrupt_packet_is_refused() {
         let good = packet(PKT_ACTUATOR, &[1, 2, 3, 4]);
         let mut bit = good.clone();
-        bit[6] ^= 0x01;                       // one payload bit
+        bit[6] ^= 0x01;
         assert!(parse_packet(&bit).is_none(), "payload bit flip must fail CRC");
         let mut crc = good.clone();
         let last = crc.len() - 1;
-        crc[last] ^= 0xFF;                    // the CRC byte itself
+        crc[last] ^= 0xFF;
         assert!(parse_packet(&crc).is_none(), "wrong CRC must be refused");
     }
 
-    /// The magic gates the whole stream: without it any TCP peer that reaches
-    /// the port is speaking the protocol.
+    /// Each magic byte is checked even when the frame has a valid CRC.
     #[test]
     fn a_wrong_magic_is_refused() {
-        let mut p = packet(PKT_ACTUATOR, &[1]);
-        p[0] = b'X';
-        assert!(parse_packet(&p).is_none());
-        let mut p = packet(PKT_ACTUATOR, &[1]);
-        p[1] = b'X';
-        assert!(parse_packet(&p).is_none());
+        for i in 0..MAGIC.len() {
+            let mut p = packet(PKT_ACTUATOR, &[1]);
+            p[i] ^= 1;
+            let last = p.len() - 1;
+            p[last] = crc8(&p[..last]);
+            assert!(parse_packet(&p).is_none(), "accepted invalid magic byte {i}");
+        }
     }
 
-    /// **A length field longer than the buffer must not read past it.** The
-    /// length is two attacker-controlled bytes, so it can claim up to 65535
-    /// while the buffer holds a handful — the exact shape of the `ip.rs`
-    /// defect where a crafted `total_length` produced a reversed range.
+    /// A frame claiming the maximum payload length must fit before the parser reads its CRC.
     #[test]
     fn a_length_beyond_the_buffer_is_refused_not_read() {
         let mut p = packet(PKT_ACTUATOR, &[1, 2, 3, 4]);
         p[3] = 0xFF;
-        p[4] = 0xFF;                          // claims 65535 bytes
+        p[4] = 0xFF;
         assert!(parse_packet(&p).is_none());
     }
 
-    /// Truncation at every length must be refused and must not panic. A
-    /// stream reassembler hands over whatever has arrived so far, so every
-    /// prefix of a real packet reaches this function in normal operation.
+    /// A stream read can end at any byte in a frame.
     #[test]
     fn every_truncation_is_refused_without_panicking() {
         let full = packet(PKT_ACTUATOR, &[1, 2, 3, 4]);
@@ -161,10 +131,7 @@ mod bridge_estop_frames {
         out
     }
 
-    /// **Only the e-stop counts, and nothing on the line loses it.** Noise,
-    /// a corrupt frame and other frame kinds are skipped; an e-stop split
-    /// across two reads counts once, on the read that completes it.
-    ///
+    /// Noise, a corrupt frame and other kinds are skipped, and a split e-stop counts once when it completes.
     /// **Canary.** Count every whole frame: the actuator frame counts.
     #[test]
     fn only_whole_estop_frames_count() {
@@ -189,14 +156,9 @@ mod bridge_estop_frames {
         assert_eq!(take_estop_frames(&mut buf, 40), (0, 0), "noise was kept");
     }
 
-    /// **A truncated header never holds an e-stop back.** Bytes lost to an
-    /// overrun leave a header that claims 64 bytes; the companion's e-stop lands
-    /// inside that span and the line goes quiet. The e-stop counts on that read,
-    /// and nothing is kept for the claim. Only the start of an e-stop frame, no
-    /// longer than one can be, is kept for the next read.
-    ///
-    /// **Canary.** Stop the scan at the first frame start that does not parse
-    /// (wait for it, as before): the e-stop is held behind it and counts 0.
+    /// A truncated header must not hide the e-stop inside its claim,
+    /// and a start longer than one e-stop frame is not kept.
+    /// **Canary.** Stop the scan at the first frame start that does not parse: the e-stop counts 0.
     #[test]
     fn a_truncated_header_does_not_hide_an_estop() {
         let estop = frame(PKT_ESTOP, &[]);
@@ -224,12 +186,8 @@ mod bridge_estop_frames {
 mod relax_classification {
     use super::companion_protocol::*;
 
-    /// **Tightening needs no warrant, relaxing does.** Arming degraded mode,
-    /// raising the semantic level and a payload or configuration effect on a
-    /// machine that is not contained pass; clearing degraded mode, lowering
-    /// the level, and a payload or configuration effect while contained ask
-    /// for the body the warrant must bind.
-    ///
+    /// Tightening needs no warrant; clearing degrade, lowering the level,
+    /// or an effect while contained asks for the body.
     /// **Canary.** Treat a lower level as tightening: the relax passes unsigned.
     #[test]
     fn only_a_relaxation_asks_for_a_warrant() {
@@ -246,14 +204,9 @@ mod relax_classification {
         assert_eq!(relax_body_len(PKT_ESTOP, &[], true, 3), None, "an e-stop is never a relaxation");
     }
 
-    /// **Contained, only what acts asks for a warrant.** Spray on, a gripper
-    /// move, a camera trigger, a buzzer pattern and camera power on need the
-    /// operator; spray off, buzzer off and camera power off make the machine
-    /// safer and pass unsigned, so a contained companion can still stop its pump.
-    /// A frame too short to read asks, as one that acts.
-    ///
-    /// **Canary.** Count every payload and config frame as acting while
-    /// contained: spray off asks for a warrant.
+    /// While contained, an off that makes the machine safer passes unsigned,
+    /// and a frame too short to read asks like an act.
+    /// **Canary.** Count every payload and config frame as acting while contained: spray off asks for a warrant.
     #[test]
     fn contained_an_off_frame_needs_no_warrant() {
         let pl = |t: u8, v: u8| [t, 0, v, 0, 0];
@@ -274,12 +227,9 @@ mod relax_classification {
 mod actuator {
     use super::companion_protocol::*;
 
-    /// Channels are little-endian i16, and the sign matters: a byte-order or
-    /// sign mistake still produces a legal PWM value, so the motor turns the
-    /// wrong way rather than the command being rejected.
+    /// A byte-order or sign mistake still yields a legal PWM value, so the motor turns the wrong way.
     #[test]
     fn channels_are_signed_little_endian() {
-        // type=0, n=2, flags=0, then -300 and +300 as LE i16.
         let mut p = vec![0u8, 2, 0];
         p.extend_from_slice(&(-300i16).to_le_bytes());
         p.extend_from_slice(&(300i16).to_le_bytes());
@@ -289,72 +239,55 @@ mod actuator {
         assert_eq!(c.channels[1], 300);
     }
 
-    /// **A channel count larger than the array must not overflow it.** `n` is
-    /// one attacker-controlled byte (up to 255) against `MAX_CHANNELS` (8).
-    /// The payload must be long enough for the claim *and* only MAX_CHANNELS
-    /// may be written — dropping either half is an out-of-bounds write of
-    /// actuator values.
+    /// `n` is one attacker-controlled byte against eight channels; a short payload or a longer write is out of bounds.
     #[test]
     fn an_oversized_channel_count_cannot_overflow_the_array() {
-        // Claims 255 channels and actually supplies the bytes for them.
         let mut p = vec![0u8, 255, 0];
         for i in 0..255i16 { p.extend_from_slice(&i.to_le_bytes()); }
         let c = decode_actuator_cmd(&p).expect("long but well-formed");
         assert_eq!(c.n_channels as usize, MAX_CHANNELS,
                    "only MAX_CHANNELS may be accepted");
-        // Claims 255 channels but supplies none: must be refused outright.
         assert!(decode_actuator_cmd(&[0, 255, 0]).is_none(),
                 "a count the payload cannot back must be refused");
     }
 
-    /// A payload shorter than the fixed header is refused rather than indexed.
+    /// Indexing a payload shorter than the three-byte header would panic.
     #[test]
     fn a_short_payload_is_refused() {
         for n in 0..3usize {
             assert!(decode_actuator_cmd(&vec![0u8; n]).is_none(),
                     "{n} bytes is shorter than the 3-byte header");
         }
-        // Exactly the header with zero channels is legal.
         let c = decode_actuator_cmd(&[0, 0, 0]).expect("zero channels is legal");
         assert_eq!(c.n_channels, 0);
     }
 
-    /// An empty predict payload must not slice `[len - 1]` on an empty slice —
-    /// that is an underflow and a panic, i.e. a board reset from one byte
-    /// short on the wire.
+    /// Slicing `[len - 1]` on an empty predict payload underflows and panics, which resets the board.
     #[test]
     fn an_empty_predict_payload_does_not_underflow() {
         assert!(decode_predict_cmd(&[]).is_none());
     }
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported module")]
 #[path = "../../../../crates/domains/robot/behavior/src/types.rs"]
 mod types;
 
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported module")]
 #[path = "../../../../crates/domains/robot/behavior/src/safety.rs"]
 mod safety;
 
-// The e-stop latch, its release authority and safe mode moved out of
-// `safety.rs` into `crates/core/actuation/src/estop.rs` (DOMAIN);
-// `safety.rs` re-exports `crate::estop::*`, so the kernel and this crate both
-// reach the latch through the same file. `providers` is the table the latch
-// runs the robot provider's latch work through.
-#[allow(dead_code)]
+// `safety.rs` re-exports this latch, so the kernel and this crate share the same file.
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported module")]
 #[path = "../../../../crates/core/actuation/src/estop.rs"]
 mod estop;
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported module")]
 #[path = "../../../../crates/core/actuation/src/providers.rs"]
 mod providers;
 
-// RED/GREEN tests for the e-stop release rule (the companion may REQUEST an
-// e-stop release, it may never CLEAR the latch). A separate file, not folded into
-// the `mode_reset` module below. See its module doc for the
-// full RED-to-GREEN account. `cfg(test)`, matching `envelope`/`mode_reset`
-// below: it uses `ReleaseAuthority::for_test`/`test_reset_operator_authority`,
-// both themselves `cfg(test)`-only in `safety.rs`.
+// The companion may request an e-stop release and must never clear the latch.
+// `cfg(test)` because `ReleaseAuthority::for_test` exists only under `cfg(test)`.
 #[cfg(test)]
 mod estop_release_authority;
 #[cfg(test)]
@@ -364,17 +297,15 @@ mod operator_key_source;
 
 
 
-// Pulled in when `payload_cam_trigger`'s 50 ms busy-wait turned
-// out to be reachable per-frame from a remote peer. It needs the shim's GPIO.
-#[allow(dead_code)]
+
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported module")]
 #[path = "../../../../crates/domains/robot/behavior/src/payload.rs"]
 mod payload;
 
 
 
-// The sensor bus: the streams it reads, the unit conversion and the staleness
-// rule `snapshot` applies before `safety.rs` ever sees a fix.
-#[allow(dead_code)]
+// `snapshot` converts units and applies staleness before `safety.rs` sees a fix.
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported module")]
 #[path = "../../../../crates/domains/robot/behavior/src/sensor_bus.rs"]
 mod sensor_bus;
 
@@ -384,18 +315,13 @@ mod sensor_bus;
 mod envelope {
     use super::safety::*;
 
-    /// The envelope reads process-wide state (e-stop, robot type, confidence,
-    /// degrade level), so these must not interleave. `pub(super)` because the
-    /// `geofence` module below reads the same ESTOP/robot-type statics
-    /// (through `safety_check`) and must serialize against this one too, not
-    /// just against its own tests.
+    /// Process-wide e-stop, robot type, confidence and degrade: `geofence` shares them, so this lock is `pub(super)`.
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     pub(super) fn serial() -> std::sync::MutexGuard<'static, ()> {
         SERIAL.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Put every input back to its permissive default, so each test states its
-    /// own preconditions instead of inheriting the previous one's.
+    /// Each test states its own preconditions, so this restores the permissive default.
     fn reset() {
         estop_release(ReleaseAuthority::for_test());
         safety_set_robot_type(ROBOT_TYPE_WHEELED);
@@ -404,9 +330,7 @@ mod envelope {
     }
 
     // REQ-008
-    /// **E-stop overrides everything, unconditionally.** Not "caps to a low
-    /// speed" — zero. This is the one property that must hold whatever else is
-    /// set, so it is checked against a command that would otherwise be legal.
+    /// E-stop forces zero, not a low cap, checked against a command that would otherwise be legal.
     #[test]
     fn estop_forces_zero_whatever_else_is_set() {
         let _g = serial();
@@ -420,8 +344,7 @@ mod envelope {
         assert_eq!(motor_envelope(10, -10), (10, -10), "and it must be releasable");
     }
 
-    /// **The e-stop cuts under every robot type**, whatever a loss of the
-    /// companion link armed: the profiles' containment is no way around it.
+    /// Containment after a lost companion link is no way around the e-stop.
     #[test]
     fn estop_cuts_under_every_robot_type() {
         let _g = serial();
@@ -434,9 +357,7 @@ mod envelope {
         reset();
     }
 
-    /// **Reverse must be capped exactly like forward.** A clamp that bounds
-    /// only the positive side is the classic asymmetry bug: it passes every
-    /// forward test and lets full-speed reverse through.
+    /// A clamp on only the positive side passes every forward test and lets full-speed reverse through.
     #[test]
     fn the_cap_is_symmetric() {
         let _g = serial();
@@ -448,10 +369,7 @@ mod envelope {
                    "extremes must saturate, not wrap");
     }
 
-    /// **Constraints compose, and the tighter one wins.** Low confidence caps
-    /// at 40 and the wheeled type at 80; applying them with `max`, or in the
-    /// wrong order, lets the looser one through — which is a robot moving at
-    /// twice the speed its own uncertainty allows.
+    /// Low confidence tightens the wheeled cap until confidence recovers.
     #[test]
     fn the_tighter_of_two_caps_wins() {
         let _g = serial();
@@ -467,9 +385,7 @@ mod envelope {
                    "and clearing it must restore the wider cap");
     }
 
-    /// The graded degrade ceiling composes with the rest, and must be
-    /// monotonic: a worse level can never permit MORE speed than a better one.
-    /// That is the property a table of per-level constants is easy to break.
+    /// A worse degrade level must never permit more speed than a better one; a per-level table breaks that easily.
     #[test]
     fn a_worse_degrade_level_never_permits_more_speed() {
         let _g = serial();
@@ -484,9 +400,7 @@ mod envelope {
         }
     }
 
-    /// **Unknown degrade levels must fail closed**, i.e. to zero, not to the
-    /// permissive default. A level the runtime does not yet produce is exactly
-    /// what a future change introduces.
+    /// An unknown degrade level fails closed to zero, not to the permissive default.
     #[test]
     fn an_unknown_degrade_level_fails_closed() {
         let _g = serial();
@@ -498,9 +412,7 @@ mod envelope {
         }
     }
 
-    /// The envelope must never amplify: the output magnitude cannot exceed the
-    /// input's. A cap that replaces rather than bounds would turn a gentle
-    /// command into a full-speed one.
+    /// A cap that replaces the command rather than bounding it turns a gentle command into a full-speed one.
     #[test]
     fn the_envelope_never_amplifies() {
         let _g = serial();
@@ -512,52 +424,8 @@ mod envelope {
     }
 }
 
-// ---------------------------------------------------------------------------
-// PKT_MODE e-stop reset gate (`crates/domains/robot/behavior/src/companion_protocol.rs`,
-// `MODE_ID_ESTOP_RESET` / `mode_estop_record` / `mode_degrade_record`).
-//
-// `PKT_ESTOP` only ever ARMS (grep it), so
-// `PKT_MODE` is the only rearm path in the tree, and until this gate existed
-// `decode_mode_cmd` handed back a byte NOTHING validated — any `mode_id`
-// cleared an armed e-stop. `crates/domains/robot/safety-core/src/frames.rs` has two dispatch sites (the
-// TCP companion link and the `feature = "starfive"` UART bridge, compiled out of every
-// QEMU build) that both now call `mode_estop_record`/`mode_degrade_record`
-// and act on exactly what they return — no `if mode_id == ...` left inline at
-// either call site.
-//
-// That is deliberate, and it is what these tests exercise: calling the SAME
-// functions the dispatch sites call, not re-deriving the same `if` locally.
-// A test built the second way (decode a mode, then write its own
-// `if mode_clears_containment(...) { estop_release(proof) }`) would keep
-// passing even if a future edit deleted the gate from `crates/domains/robot/safety-core/src/frames.rs` entirely —
-// it would only be pinning the predicate, not the wiring. These call
-// `mode_estop_record` and act on its `(should_clear, action_code)`, against
-// the REAL `safety.rs` e-stop state, so a regression at either call site —
-// the gate deleted, or swapped for `mode_clears_containment(mode_id) || true`
-// — fails here without needing QEMU or the vf2-only UART build.
-//
-// **`should_clear` alone is no longer the whole story.** `crates/domains/robot/safety-core/src/frames.rs` now treats `should_clear == true` as "this MAY be an
-// authorised release", not "clear it" — it additionally requires a verified
-// `safety::ReleaseAuthority` (an operator-signed proof today; see
-// `safety::verify_operator_release`'s module note) before it will actually
-// call `estop_release`. The tests below still pin `mode_estop_record`'s pure
-// predicate correctly (that part of the gate is unchanged), and use
-// `ReleaseAuthority::for_test()` — a proof constructor that exists only under
-// `cfg(test)`, never in a kernel binary — to drive `safety.rs` the rest of
-// the way, standing in for the authority check `crates/domains/robot/safety-core/src/frames.rs` performs for real.
-// The authority check itself (request-does-not-clear, valid-signature-does,
-// forged/absent-signature-refused, replay-refused) is pinned in
-// `estop_release_authority.rs`, a NEW file rather than a rewrite of this one.
-//
-// Degraded-mode clearing (companion-triggered degraded mode) goes through `mode_degrade_record`, the
-// sibling function gated on the exact same reserved id — see the gate's doc
-// comment in `crates/domains/robot/safety-core/src/frames.rs` for why. The real `degraded_set`/`degraded_active`
-// (`crates/core/ipc::cap`) are not reachable from this host-test crate, which only
-// links the level shim in `shims/caps` (see
-// `envelope::a_worse_degrade_level_never_permits_more_speed` above), so its
-// tests check the returned tuple directly rather than driving a real
-// degraded-mode flag.
-// ---------------------------------------------------------------------------
+// These tests exercise the mode classification helpers. The dispatcher verifies an e-stop
+// release warrant. Clearing degraded mode requires a separate signed PKT_DEGRADE command.
 
 #[cfg(test)]
 mod mode_reset {
@@ -568,10 +436,7 @@ mod mode_reset {
         super::envelope::serial()
     }
 
-    /// `0xFF`, not `0`, and not a small value either — see the constant's own
-    /// doc comment in `companion_protocol.rs` for the full reasoning. A zeroed or
-    /// truncated payload reads as `mode_id == 0` by default, so `0` would let
-    /// the single most common malformed-frame case rearm the robot.
+    /// Reserve a reset id outside the common operating modes and the zero-fill value.
     #[test]
     fn the_reserved_id_is_not_zero_or_a_small_value() {
         assert_ne!(MODE_ID_ESTOP_RESET, 0);
@@ -579,19 +444,14 @@ mod mode_reset {
                 "small ids are the likeliest candidates for real operating modes");
     }
 
-    /// An e-stop that is not armed has nothing to clear and nothing to
-    /// refuse — `mode_estop_record` must say so explicitly (`None`), not
-    /// silently agree with whatever the caller assumes.
+    /// An unarmed e-stop records `None`, rather than agreeing with whatever the caller assumes.
     #[test]
     fn an_unarmed_estop_records_nothing() {
         assert_eq!(mode_estop_record(MODE_ID_ESTOP_RESET, false), None);
         assert_eq!(mode_estop_record(0, false), None);
     }
 
-    /// **The positive half, against the real e-stop state.** `mode_estop_record`
-    /// — the exact function both `crates/domains/robot/safety-core/src/frames.rs` dispatch sites call — must say
-    /// "clear" for the reserved id, and driving `safety.rs` off that answer
-    /// (the same way `crates/domains/robot/safety-core/src/frames.rs` is written to) must actually clear it.
+    /// The reserved id must say clear, and acting on that answer must clear the real latch.
     #[test]
     fn the_reserved_id_clears_an_armed_estop() {
         let _g = serial();
@@ -610,17 +470,12 @@ mod mode_reset {
         assert!(!estop_is_active(), "reserved id must clear the e-stop");
     }
 
-    /// **The negative half that matters most.** Every OTHER mode id —
-    /// including 0, the byte a zeroed or truncated payload reads as — must
-    /// make `mode_estop_record` say "do not clear", and driving `safety.rs`
-    /// off that answer must leave an armed e-stop exactly as armed as it
-    /// found it. A test that only checks the reserved id passes against code
-    /// that clears on everything, which is the bug this whole gate exists to
-    /// close.
+    /// Every other id, including 0 from a zeroed payload, must leave the latch armed.
+    /// A test of only the reserved id stays green if every id clears.
     #[test]
     fn any_other_mode_id_leaves_an_armed_estop_armed() {
         let _g = serial();
-        for id in [0u8, 1, 2, 0x7F, 0x80, 0xFE] {
+        for id in (u8::MIN..=u8::MAX).filter(|&id| id != MODE_ID_ESTOP_RESET) {
             estop_release(ReleaseAuthority::for_test());
             estop_activate();
             assert!(estop_is_active(), "precondition: armed");
@@ -635,22 +490,16 @@ mod mode_reset {
             }
             assert!(estop_is_active(), "mode_id={id} must NOT clear the e-stop");
         }
-        estop_release(ReleaseAuthority::for_test()); // leave global state clean for tests that follow
+        estop_release(ReleaseAuthority::for_test());
     }
 
-    /// `decode_mode_cmd` on an empty payload must refuse rather than index —
-    /// a truncated `PKT_MODE` frame must not panic, and must not be silently
-    /// treated as carrying `mode_id == 0` either (it carries no mode id).
+    /// An empty payload is refused, not indexed and not treated as mode id 0.
     #[test]
     fn an_empty_mode_payload_is_refused_not_defaulted() {
         assert!(decode_mode_cmd(&[]).is_none());
     }
 
-    /// The degraded-mode sibling of the two tests above: same reserved id,
-    /// same shape, distinct (and non-colliding) `action_code`s from the
-    /// `SAFETY_DEGRADE` codes `PKT_DEGRADE` itself already uses (0 = full
-    /// authority restored, 1 = armed with a reason). `detail` on a refusal
-    /// carries the rejected `mode_id`, mirroring the e-stop refusal.
+    /// Same reserved id as the e-stop gate; a refusal must not collide with degrade 0 (cleared) or 1 (armed).
     #[test]
     fn degraded_mode_is_gated_on_the_same_reserved_id() {
         assert_eq!(mode_degrade_record(MODE_ID_ESTOP_RESET, false), None,
@@ -658,7 +507,7 @@ mod mode_reset {
 
         let (clear, action, detail) = mode_degrade_record(MODE_ID_ESTOP_RESET, true)
             .expect("active, so this must record something");
-        assert!(clear, "the reserved id must clear degraded mode too");
+        assert!(clear, "the reserved id identifies a clear request");
         assert_eq!((action, detail), (0, 1));
 
         for id in [0u8, 1, 2, 0x7F, 0x80, 0xFE] {
@@ -671,53 +520,30 @@ mod mode_reset {
     }
 }
 
-// ---------------------------------------------------------------------------
-// E03 geofence (`crates/domains/robot/behavior/src/safety.rs`, `check_geofence_from_gps`
-// down to `GeofenceStatus`).
-//
-// The first tests inject a fix directly into `SensorState` and pin the math
-// and the dispatch. The later ones start one step earlier, at
-// `SensorBus::update_gps` in the driver's units, so the conversion to
-// micro-degrees, the snapshot and the staleness rule are the code under test
-// too. What stays out of reach here: the kernel's `update_gps` call on the
-// `CH_GPS` publish, which the `geofence-smoke` QEMU probe covers. The boot's
-// own arm (`geofence_arm_home`) is `geofence_home_arm` below; the
-// `fence-refuse-smoke` QEMU rows cover it end to end.
-// ---------------------------------------------------------------------------
+
 
 #[cfg(test)]
 mod geofence {
     use super::safety::*;
     use super::types::*;
 
-    /// `safety_check` reads the same ESTOP/robot-type statics `motor_envelope`
-    /// does (`envelope` module above), plus the geofence's own `GEOFENCE`
-    /// lock — sharing one mutex keeps every test in the file that touches
-    /// this process-wide state from interleaving with any other.
+    /// Shares the envelope lock: `safety_check` reads the same e-stop and robot-type statics, plus `GEOFENCE`.
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         super::envelope::serial()
     }
 
-    /// Put every input back to a known, permissive baseline.
+    /// Puts every input back to a known permissive baseline.
     fn reset() {
         estop_release(ReleaseAuthority::for_test());
         safety_set_robot_type(ROBOT_TYPE_WHEELED);
         geofence_disable();
         geofence_test_forget_positions();
-        // `check_common`'s IMU-staleness tracker (`IMU_INVALID_SINCE`) is a
-        // process-wide static keyed off the REAL clock (this module never
-        // pins it) — an earlier test elsewhere in the suite that DOES pin
-        // the clock to a large fixed value (`flight_recorder::begin`,
-        // `envelope`'s wire tests) can leave `since` set from a totally
-        // different clock regime, making the very next call here see a
-        // huge bogus `elapsed`. Reset before every test, same reason
-        // `estop_release`/`geofence_disable` are here.
+        // `IMU_INVALID_SINCE` follows the real clock, which this module does not pin.
+        // An earlier test that pinned the clock can leave a bogus elapsed, so reset it here.
         test_reset_imu_incoherence();
     }
 
-    /// A default snapshot has `gps_fix = 0`, so a position built from it is
-    /// never mistaken for a trusted fix by accident — each test opts in to a
-    /// fix explicitly.
+    /// A default snapshot has `gps_fix = 0`, so each test opts into a trusted fix explicitly.
     fn far_outside_fix() -> SensorState {
         let mut s = SensorState::new();
         s.gps_fix = 3;
@@ -727,9 +553,7 @@ mod geofence {
         s
     }
 
-    /// **The test that fails if the math or the wiring is broken.** A
-    /// position ~1110 km from a 10 m fence is unambiguously outside; if this
-    /// does not fire, nothing below is worth trusting.
+    /// About 1110 km from a 10 m fence is unambiguously outside; if this misses, the math or the wiring is broken.
     #[test]
     fn a_configured_fence_catches_a_position_far_outside_it() {
         let _g = serial();
@@ -742,9 +566,7 @@ mod geofence {
             "wheeled cannot RTL, so a breach must e-stop");
     }
 
-    /// The centre of the same fence must read as compliant — otherwise the
-    /// test above could pass against code that reports a violation no
-    /// matter what position is given.
+    /// The centre must be compliant, or the far-outside test passes against a violation on every position.
     #[test]
     fn a_configured_fence_passes_a_position_at_its_centre() {
         let _g = serial();
@@ -761,8 +583,7 @@ mod geofence {
         assert_eq!(r.action, SafetyAction::None);
     }
 
-    /// **A breach latches the stop and says how far out it was.** Before it, L0 commanded (0, 0) only while the
-    /// reading said `Outside`.
+    /// A breach latches the stop and reports how far outside the position was.
     #[test]
     fn a_breach_latches_the_estop_and_reports_the_overshoot() {
         let _g = serial();
@@ -792,8 +613,7 @@ mod geofence {
         hooks: &[],
     };
 
-    /// **A breach stops the actuators, not only the latch.** The provider's
-    /// stop (the pump, the ESC, the wheels) runs once, after the latch is set.
+    /// The provider stop runs once, after the latch is set.
     /// Canary `geofence-latch-only-canary`: the latch alone, no stop.
     #[test]
     fn a_breach_runs_the_providers_stops() {
@@ -811,9 +631,7 @@ mod geofence {
         reset();
     }
 
-    /// One record per breach, not one per tick: the latch is the guard. A
-    /// behaviour loop at 10 Hz would otherwise fill the recorder with the
-    /// same breach and evict everything else in it.
+    /// One record per breach: a 10 Hz loop would otherwise fill the recorder and evict everything else.
     #[test]
     fn a_held_latch_does_not_report_the_same_breach_again() {
         let _g = serial();
@@ -826,11 +644,9 @@ mod geofence {
         reset();
     }
 
-    /// The breach goes through the one stop rule on its edge: on a latch
-    /// another source holds, 100 ticks outside arm it once; a stale fix does
-    /// not end the breach, coming back inside does, and the next breach arms it
-    /// again, so a release signed before it is stale. Canary
-    /// `estop-held-per-tick-canary`.
+    /// A latch another source holds is armed once across 100 ticks outside; a stale fix does not end it.
+    /// Coming back inside does, so a release signed before the next breach is stale.
+    /// Canary `estop-held-per-tick-canary`.
     #[test]
     fn a_breach_held_for_100_ticks_arms_a_held_latch_once() {
         let _g = serial();
@@ -864,17 +680,13 @@ mod geofence {
         reset();
     }
 
-    /// A position source other than GNSS: a UWB fix the fence trusts.
+    /// A UWB fix, a position source other than GNSS.
     fn uwb(lon_udeg: i32, quality: FixQuality, age_ms: u32) -> PositionFix {
         PositionFix { source: PositionSource::Uwb, quality, age_ms, lat_udeg: 0, lon_udeg }
     }
 
-    /// A held breach ends only on a good, fresh fix inside the fence from a
-    /// trusted source: GNSS going stale does not end it, nor does a stale or
-    /// poor UWB fix, nor a good one from a source the fence does not trust;
-    /// a good, fresh UWB fix inside does, and a good one outside starts a
-    /// breach on its own. Canary `geofence-any-fix-canary` (a stale or poor
-    /// fix counts).
+    /// A held breach ends only on a good, fresh fix inside from a trusted source; one outside starts its own.
+    /// Canary `geofence-any-fix-canary` (a stale or poor fix counts).
     #[test]
     fn a_held_breach_ends_only_on_a_good_fresh_fix_of_a_trusted_source() {
         let _g = serial();
@@ -923,9 +735,7 @@ mod geofence {
         reset();
     }
 
-    /// **The point of the decision.** Once latched, the machine stays stopped
-    /// when the reading stops saying `Outside` — including the case that made
-    /// this reachable in practice, a fix going stale and reading `Unknown`.
+    /// Once latched, the stop holds when the reading leaves `Outside`, including a stale fix reading `Unknown`.
     /// Only an operator clear releases it.
     #[test]
     fn the_latch_holds_after_the_reading_stops_saying_outside() {
@@ -953,11 +763,8 @@ mod geofence {
         assert!(!estop_is_active(), "an operator clear releases it");
     }
 
-    /// A fence acts on a MEASURED position. 6 (dead reckoning), 7 (manual
-    /// entry) and 8 (simulator) carry a position the receiver did not
-    /// measure, and a fence acting on one stops the machine on a number
-    /// somebody typed — or, worse, reads a drifting dead-reckoned position as
-    /// inside. 3 (PPS) is a real fix and stays in.
+    /// Qualities 6, 7 and 8 are dead reckoning, a typed position and a simulator, not a measured fix.
+    /// Acting on them stops on a typed number or trusts a drift; quality 3 (PPS) stays in.
     #[test]
     fn only_measured_fix_qualities_move_the_fence() {
         let _g = serial();
@@ -981,13 +788,7 @@ mod geofence {
         reset();
     }
 
-    /// **The negative half that matters.** Same far-outside position as the
-    /// first test, same configured fence — but `gps_fix = 0`, i.e. no
-    /// trustworthy fix, which is the ONLY state this actually occurs in
-    /// today (see the module comment). This must fall through exactly like
-    /// "inside", not act as though the robot were confirmed safe, and above
-    /// all not act as though it were confirmed OUTSIDE either — an untrusted
-    /// reading must produce no geofence action at all.
+    /// With `gps_fix = 0` the same far position produces no geofence action, neither safe nor outside.
     #[test]
     fn a_configured_fence_with_no_gps_fix_does_not_act() {
         let _g = serial();
@@ -1002,13 +803,11 @@ mod geofence {
         assert_eq!(r.action, SafetyAction::None);
     }
 
-    /// A disabled fence (`radius_m == 0`) must never trigger even given a
-    /// real fix and an extreme position — distinguishes "off" from
-    /// "evaluated and compliant", which a plain bool return conflates.
+    /// A disabled fence (`radius_m == 0`) must not measure distance; a bool would conflate that with compliant.
     #[test]
     fn a_disabled_fence_never_triggers_even_with_a_real_fix() {
         let _g = serial();
-        reset(); // reset() itself calls geofence_disable()
+        reset();
         let mut s = SensorState::new();
         s.gps_fix = 3;
         s.gps_satellites = 8;
@@ -1019,8 +818,7 @@ mod geofence {
             "a disabled fence must not evaluate distance at all");
     }
 
-    /// A drone breach must RTL, not e-stop: the two robot types diverge on
-    /// `SafetyAction` even though both raise `GeofenceViolation`.
+    /// A drone breach returns to launch: both types raise `GeofenceViolation`, and the action is what diverges.
     #[test]
     fn a_drone_outside_its_fence_returns_to_launch_not_estop() {
         let _g = serial();
@@ -1033,11 +831,8 @@ mod geofence {
             "a drone can fly back; it must RTL, not e-stop");
     }
 
-    /// **The trust rule, at both of its edges.** Quality 1 with 4 satellites is
-    /// the weakest fix the fence acts on; one less of either is `Unknown`, and
-    /// an untrusted reading must produce no action. Literal numbers, not the
-    /// constants, so moving a threshold is a failure here rather than a
-    /// silent change of what the fence trusts.
+    /// Quality 1 with 4 satellites is the weakest trusted fix; one less of either is unknown.
+    /// The cases use literals, not the constants, so moving a threshold fails here.
     #[test]
     fn the_fence_acts_on_quality_one_with_four_satellites_and_nothing_less() {
         let _g = serial();
@@ -1064,9 +859,7 @@ mod geofence {
     use azos_drv_base::sensors::{stream as new_stream, Producer, Sensor, Source};
     use azos_robot_sensors as board;
 
-    /// A bus over streams of its own, and the producers of the ones the tests
-    /// feed. The board's streams are single-producer statics; a test gets its
-    /// own.
+    /// The board's streams are single-producer statics, so a test builds its own.
     struct Rig {
         bus: SensorBus,
         imu: Producer<'static>,
@@ -1083,7 +876,7 @@ mod geofence {
         rig_with_imu(&board::IMU_CHANNELS)
     }
 
-    /// A rig whose IMU declares the channels given (a rate of its own).
+    /// The IMU channels are a parameter so a test can set its own rate.
     fn rig_with_imu(imu_channels: &'static [azos_drv_base::sensors::Channel]) -> Rig {
         let imu: &'static Sensor =
             Box::leak(Box::new(Sensor::new(imu_channels, Source::Stream(Box::leak(Box::new(new_stream()))))));
@@ -1107,13 +900,13 @@ mod geofence {
     }
 
     impl Rig {
-        /// One IMU sample acquired at `acq_ns`.
+        /// Publishes one IMU sample stamped `acq_ns`.
         fn imu(&mut self, accel: [i64; 3], gyro: [i64; 3], acq_ns: u64) {
             let v = [accel[0], accel[1], accel[2], gyro[0], gyro[1], gyro[2]];
             self.imu.publish(board::IMU_SENSOR.pack(&v, 0, acq_ns));
         }
 
-        /// One fix, in the driver's units, acquired at `acq_ns`.
+        /// One fix in the driver's units, stamped `acq_ns`.
         fn gps(&mut self, lat_deg7: i32, lon_deg7: i32, fix: u8, sats: u8, acq_ns: u64) {
             let v = [lat_deg7 as i64, lon_deg7 as i64, 0, fix as i64, sats as i64];
             self.gps.publish(board::GPS_SENSOR.pack(&v, 0, acq_ns));
@@ -1122,8 +915,7 @@ mod geofence {
 
     const MS: u64 = 1_000_000;
 
-    /// The IMU's channels at the lowest rate Kconfig allows (`SENSOR_IMU_HZ`
-    /// 1): the bound must follow the rate.
+    /// IMU channels at 1 Hz, the lowest rate Kconfig allows, so the age bound must follow the rate.
     static ONE_HZ_IMU: [azos_drv_base::sensors::Channel; 6] = {
         let mut c = board::IMU_CHANNELS;
         let mut i = 0;
@@ -1134,18 +926,16 @@ mod geofence {
         c
     };
 
-    /// The kernel's simulated fix (`crates/drivers/gps`, `gps_init`), in the driver's
-    /// units: 48.1351000° N, 11.5820000° E, quality 1, 9 satellites.
+    /// The kernel simulated fix (`gps_init`): 48.1351000° N, 11.5820000° E, quality 1, 9 satellites.
     const SIM_LAT_DEG7: i32 = 481_351_000;
     const SIM_LON_DEG7: i32 = 115_820_000;
-    /// The same point in micro-degrees, written out rather than computed with
-    /// `deg7_to_udeg`: a conversion checked against itself cannot fail.
+    /// The same point in micro-degrees, written out so the conversion is not checked against itself.
     const SIM_LAT_UDEG: i32 = 48_135_100;
     const SIM_LON_UDEG: i32 = 11_582_000;
     /// 0.009° north of it, ~1 km, in the driver's units.
     const NORTH_1KM_LAT_DEG7: i32 = 481_441_000;
 
-    /// A fix published on its stream reaches the snapshot whole, in micro-degrees.
+    /// A published fix reaches the snapshot whole, in micro-degrees.
     #[test]
     fn a_published_fix_reaches_the_snapshot_in_micro_degrees() {
         let mut r = rig();
@@ -1159,10 +949,11 @@ mod geofence {
         assert_eq!(deg7_to_udeg(-1_234_567_890), -123_456_789, "south and west too");
     }
 
-    /// **A stale fix is no fix.** Fresh one nanosecond before the age limit,
-    /// gone at it: quality and satellites both zero, the fence `Unknown`.
+    /// One nanosecond before the age limit the fix is fresh; at the limit quality and satellites are zero.
     #[test]
     fn a_fix_expires_exactly_at_its_age_limit() {
+        let _g = serial();
+        geofence_test_forget_positions();
         let mut r = rig();
         let t = 5 * MS;
         r.gps(SIM_LAT_DEG7, SIM_LON_DEG7, 1, 9, t);
@@ -1179,9 +970,7 @@ mod geofence {
         assert_eq!(geofence_status(&s), GeofenceStatus::Unknown);
     }
 
-    /// The IMU's rule, which `snapshot_at` judges at the `now` it is given:
-    /// valid one tick before 200 ms, invalid at it. The GPS age limit must not
-    /// have been bought by loosening the IMU's.
+    /// The IMU is valid one tick before 200 ms and invalid at it, so the GPS limit was not bought by loosening this.
     #[test]
     fn an_imu_sample_expires_at_200_ms() {
         let mut r = rig();
@@ -1195,13 +984,8 @@ mod geofence {
         assert!(!s.imu_valid, "at 200 ms the sample has expired");
     }
 
-    /// **The IMU ages from ACQUISITION, not delivery.** A sample the driver read
-    /// 200 ms ago and hands over now is already stale, however recently it
-    /// reached the stream: the stale-sample canary's property, on the host.
-    ///
-    /// **Canary.** Judge `imu_valid` by the presence of a sample alone
-    /// (`imu.is_some()`), as a delivery-time check would: the re-delivered
-    /// frozen sample reads valid.
+    /// A sample acquired 200 ms ago is already stale when it is handed over, however recently it reached the stream.
+    /// **Canary.** Judge `imu_valid` by sample presence (`imu.is_some()`): the re-delivered frozen sample reads valid.
     #[test]
     fn an_imu_sample_ages_from_its_acquisition_stamp() {
         let mut r = rig();
@@ -1210,16 +994,14 @@ mod geofence {
         let mut s = SensorState::new();
         r.bus.snapshot_at(&mut s, acq + r.bus.imu_max_age_ns() - 1);
         assert!(s.imu_valid, "one tick short of the bound, by acquisition");
-        // Re-delivered with the same (frozen) stamp: still the old sample.
+        // Same frozen acquisition stamp: still the old sample.
         r.imu([0, 0, 1000], [0, 0, 0], acq);
         let mut s = SensorState::new();
         r.bus.snapshot_at(&mut s, acq + r.bus.imu_max_age_ns());
         assert!(!s.imu_valid, "a re-delivered old sample is stale");
     }
 
-    /// Before the first sample the snapshot reads what an idle machine means:
-    /// 1 g upright, nothing measured, no IMU, no fix.
-    ///
+    /// With no sample yet the snapshot is an idle machine: 1 g upright, and nothing measured.
     /// **Canary.** Default `accel_mg[2]` to 0: the first assertion fails.
     #[test]
     fn a_stream_with_no_sample_reads_as_an_idle_machine() {
@@ -1232,13 +1014,9 @@ mod geofence {
         assert_eq!((s.gps_fix, s.gps_satellites, s.battery_mv, s.cam_dist_front), (0, 0, 0, 0));
     }
 
-    /// **A snapshot never mixes two IMU samples.** A producer publishes samples
-    /// whose six axes all equal the sample number while the reader snapshots as
-    /// fast as it can: every snapshot has six equal axes. (Six separate atomic
-    /// stores, the bus's old shape, were seen torn.)
-    ///
-    /// **Canary.** Build with the rings crate's `canary-no-recheck`: the copy is
-    /// not re-validated and a torn sample gets through.
+    /// Six axes equal the sample number, so a mix of two samples fails; separate stores were seen torn.
+    /// **Canary.** Build with the rings crate's `canary-no-recheck`: the copy is not re-validated,
+    /// and a torn sample gets through.
     #[test]
     fn a_snapshot_never_mixes_two_imu_samples() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -1269,14 +1047,8 @@ mod geofence {
         assert!(checked > 0, "the writer published nothing the reader could see");
     }
 
-    /// **A battery that stops publishing reads 0 ("unknown"), not its last
-    /// value.** A pack that sagged to 6400 mV once, and a converter that then
-    /// timed out on every read, must not hold the low-battery stop for good:
-    /// the stale sample is no reading, which the safety layer treats as
-    /// unknown. A fresh one is read as published.
-    ///
-    /// **Canary.** Read the battery through `Latest::of` (no age gate): the
-    /// stale 6400 mV is still in the snapshot.
+    /// A stale battery reads 0 (unknown), or one sag to 6400 mV would hold the low-battery stop for good.
+    /// **Canary.** Read the battery through `Latest::of` (no age gate): the stale 6400 mV is still in the snapshot.
     #[test]
     fn a_battery_that_stops_publishing_reads_unknown() {
         let mut r = rig();
@@ -1291,9 +1063,7 @@ mod geofence {
         assert_eq!(s.battery_mv, 0, "stale is unknown");
     }
 
-    /// The same for the rangefinders: a "clear 2000 mm" from before the driver
-    /// went quiet must not stay past the obstacle check.
-    ///
+    /// A stale "clear 2000 mm" must not stay past the obstacle check once the driver goes quiet.
     /// **Canary.** Read the range through `Latest::of`: the stale distance stays.
     #[test]
     fn a_range_that_stops_publishing_reads_unknown() {
@@ -1309,13 +1079,8 @@ mod geofence {
         assert_eq!((s.cam_dist_front, s.cam_dist_right), (0, 0), "stale is unknown");
     }
 
-    /// **The age bound follows the rate.** An IMU at the lowest rate Kconfig
-    /// allows (1 Hz) is valid between its samples and stale only after
-    /// `STALE_PERIODS` of them; a fixed 200 ms would hold L0 in e-stop on
-    /// every tick.
-    ///
-    /// **Canary.** Judge the IMU against a fixed 200 ms (`IMU_FLOOR_NS`
-    /// alone): the one-second-old sample reads stale.
+    /// A 1 Hz IMU is valid between samples and stale after `STALE_PERIODS`; a fixed 200 ms e-stops every tick.
+    /// **Canary.** Judge the IMU against a fixed 200 ms (`IMU_FLOOR_NS` alone): the one-second-old sample reads stale.
     #[test]
     fn an_imu_at_one_hertz_is_valid_between_its_samples() {
         let mut r = rig_with_imu(&ONE_HZ_IMU);
@@ -1330,14 +1095,9 @@ mod geofence {
         assert!(!s.imu_valid, "several periods without one is a silent IMU");
     }
 
-    /// **A silent receiver's last fix goes stale.** The driver keeps answering
-    /// with the fix of its last sentence; published with that sentence's stamp,
-    /// it expires two seconds after the receiver went quiet, however often it
-    /// is re-published, and the fence reads `Unknown`. A fix with no
-    /// acquisition time (`acq == 0`, no sentence ever parsed) is never fresh.
-    ///
-    /// **Canary.** Judge the GPS fix by the presence of a sample alone: the
-    /// re-published fix stays fresh and the fence keeps reading `Inside`.
+    /// The driver republishes its last sentence under that stamp, so a quiet receiver still expires.
+    /// A fix with `acq == 0` was never parsed, so it is never fresh.
+    /// **Canary.** Judge the GPS fix by sample presence: the re-published fix stays fresh and the fence stays `Inside`.
     #[test]
     fn a_republished_fix_ages_from_its_sentence() {
         let _g = serial();
@@ -1349,7 +1109,7 @@ mod geofence {
         let mut s = SensorState::new();
         r.bus.snapshot_at(&mut s, sentence + 1);
         assert_eq!(geofence_status(&s), GeofenceStatus::Inside);
-        // The AHRS task re-publishes the same driver fix 3 s later.
+        // Republished later under the original sentence stamp.
         let later = sentence + r.bus.gps_max_age_ns() + 1_000 * MS;
         r.gps(SIM_LAT_DEG7, SIM_LON_DEG7, 1, 9, sentence);
         let mut s = SensorState::new();
@@ -1364,8 +1124,7 @@ mod geofence {
         reset();
     }
 
-    /// The freshness predicate on its own: never-updated is never fresh, and
-    /// the bound is exclusive.
+    /// Never-updated is never fresh, and the age bound is exclusive.
     #[test]
     fn freshness_is_exclusive_and_zero_is_never() {
         assert!(!sample_is_fresh(0, 0, 10), "zero is the never-updated sentinel");
@@ -1375,10 +1134,8 @@ mod geofence {
         assert!(!sample_is_fresh(100, 110, 10));
     }
 
-    /// **End to end from the bus: inside, then outside, then stale.** A fence
-    /// of 100 m around the simulated fix, given in micro-degrees; the stream
-    /// fed in the driver's units. Inside must be clean, 1 km north must be a
-    /// violation, and the same far fix aged past the limit must stop acting.
+    /// The fence is set in micro-degrees and the stream is fed in the driver's units:
+    /// inside, then 1 km north, then stale.
     #[test]
     fn a_bus_fix_drives_the_fence_inside_outside_and_stale() {
         let _g = serial();
@@ -1414,13 +1171,8 @@ mod geofence {
 
 #[cfg(test)]
 mod imu_incoherence {
-    //! A dead IMU must stop the robot
-    //! after a bounded grace period, not read as "nothing to check" forever
-    //! (the earlier behaviour every OTHER `geofence`/`arbitration`
-    //! fixture relies on for the FIRST ~200 ms-to-1 s of a boot, before the
-    //! first real sample arrives — those fixtures still pass unmodified;
-    //! only a stretch of invalidity that actually PERSISTS past the bound
-    //! must escalate).
+    //! A dead IMU stops the robot only once invalidity persists past the grace period.
+    //! Before the first sample, "nothing to check" is what the other boot fixtures rely on.
     use super::safety::*;
     use super::types::*;
     use azos_drv_irqchip::clint;
@@ -1436,16 +1188,12 @@ mod imu_incoherence {
         clint::clear_test_time();
     }
 
-    /// **RED before the fix** (reproduced by reverting `check_common`'s new
-    /// branch to its old `if !state.imu_valid { return SafetyResult::safe(); }`
-    /// and re-running): this assertion failed with `violation: None` — a
-    /// dead IMU 5 seconds in still read as nothing to check. See the agent
-    /// report for the exact captured output.
+    /// Past the grace period a dead IMU is a violation; treating `!imu_valid` as safe leaves it unchecked.
     #[test]
     fn a_dead_imu_stops_the_robot_after_the_grace_period() {
         let _g = serial();
         reset();
-        let s = SensorState::new(); // imu_valid == false, and stays false: no update_imu call.
+        let s = SensorState::new();
 
         clint::set_test_time(1_000_000);
         assert_eq!(safety_check(&s).violation, SafetyViolation::None,
@@ -1458,8 +1206,7 @@ mod imu_incoherence {
         assert_eq!(r.action, SafetyAction::EmergencyStop);
     }
 
-    /// A sample that arrives even once resets the grace period — recovery is
-    /// immediate, not "wait out the same window again."
+    /// One valid sample resets the grace period immediately, rather than waiting out the same window.
     #[test]
     fn one_valid_tick_resets_the_grace_period() {
         let _g = serial();
@@ -1468,16 +1215,14 @@ mod imu_incoherence {
 
         clint::set_test_time(1_000_000);
         let _ = safety_check(&s); // starts the invalid stretch.
-        clint::set_test_time(1_000_000 + IMU_INCOHERENT_AFTER_TICKS - 1); // just under the bound.
+        clint::set_test_time(1_000_000 + IMU_INCOHERENT_AFTER_TICKS - 1);
         assert_eq!(safety_check(&s).violation, SafetyViolation::None);
 
-        // A real sample arrives.
         s.imu_valid = true;
         s.accel_mg = [0, 0, 1000];
         assert_eq!(safety_check(&s).violation, SafetyViolation::None, "a valid sample is not itself a violation");
 
-        // It goes stale again — the clock advances well past the bound from
-        // BEFORE the recovery, but the invalid stretch only just restarted.
+        // Stale again: the clock is past the old bound, but the invalid stretch just restarted.
         s.imu_valid = false;
         clint::set_test_time(1_000_000 + IMU_INCOHERENT_AFTER_TICKS + 500);
         assert_eq!(safety_check(&s).violation, SafetyViolation::None,
@@ -1485,33 +1230,9 @@ mod imu_incoherence {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Subsumption arbiter (`crates/domains/robot/behavior/src/arbiter.rs`) — the L0
-// always-runs / always-applied / cannot-be-disabled claim.
-//
-// A claim scanner flagged the three "L0: always runs, cannot be disabled"
-// comments (arbiter.rs, safety.rs, layers.rs) because `arbitrate()` calls
-// `layer_emergency_stop` unconditionally but only RETURNS its result `if
-// out.cmd.valid`. Read in isolation that gate looks like it could be a
-// fail-open window. It is not: `SafetyAction::None` is the only variant
-// `layer_emergency_stop` maps to an invalid `MotorOutput` (see
-// `safety_check` and `layer_emergency_stop`), so `valid == false` means
-// exactly "no violation fired," never "a violation fired but got dropped."
-// The tests below exercise that gate directly against the real
-// `arbitrate()`, both ways: a positive case where L0 must win, and a
-// negative case where L0 must step aside. Asserting only the positive case
-// would pass against a mutant that always returns L0's output regardless of
-// `valid` — the exact shape of the scanner's concern — so the negative case
-// is not optional here.
-// ---------------------------------------------------------------------------
 
 
-// ---------------------------------------------------------------------------
-// Flight recorder (`crates/core/actuation/src/logger.rs`; moved from
-// `crates/domains/robot/behavior/src/logger.rs`).
-// ---------------------------------------------------------------------------
-
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported module")]
 #[path = "../../../../crates/core/actuation/src/logger.rs"]
 mod logger;
 
@@ -1520,8 +1241,7 @@ mod logger;
 mod safety_codes {
     const LOGGER: &str = include_str!("../../../../crates/core/actuation/src/logger.rs");
 
-    /// Every `pub const SAFETY_*: u8` in the recorder, parsed. Panics on one it
-    /// cannot parse, so a code written some other way is not skipped.
+    /// Panics on a `SAFETY_*` constant it cannot parse, so a differently written code is not skipped.
     fn codes() -> Vec<(&'static str, u8)> {
         LOGGER
             .lines()
@@ -1538,9 +1258,7 @@ mod safety_codes {
             .collect()
     }
 
-    /// Each code names one event: two codes with one number would make a record
-    /// of one indistinguishable from a record of the other.
-    ///
+    /// Two codes with one number would make one event's record indistinguishable from the other's.
     /// **Canary.** Set `SAFETY_EXEC_REFUSED` to `0x0C`: the pair is reported.
     #[test]
     fn every_safety_code_names_one_event() {
@@ -1553,8 +1271,7 @@ mod safety_codes {
         }
     }
 
-    /// The two codes the seccomp image profiles write, at the values the parse
-    /// above read, so the parse is checked against the compiled constants.
+    /// The seccomp codes the profiles write match the compiled constants, so the source parse is checked.
     #[test]
     fn the_seccomp_codes_are_the_compiled_constants() {
         let codes = codes();
@@ -1564,10 +1281,8 @@ mod safety_codes {
         assert_eq!(value("SAFETY_CAP_DENIED_SUPPRESSED"), Some(super::logger::SAFETY_CAP_DENIED_SUPPRESSED));
     }
 
-    /// The supervisor's five actions under `SAFETY_DRIVER_SUPERVISOR` are five
-    /// numbers: an end under `restart = no` must not read back as a give-up,
-    /// nor a manager child's death as a restart. Canary: give
-    /// `SUP_ACTION_CHILD_DIED` the value 1: red.
+    /// An end under `restart = no` must not read as a give-up, nor a child's death as a restart.
+    /// Canary: give `SUP_ACTION_CHILD_DIED` the value 1: red.
     #[test]
     fn the_supervisor_actions_are_distinct() {
         use super::logger::{
@@ -1582,22 +1297,8 @@ mod safety_codes {
     }
 }
 
-/// Host stand-in for the `LogStorage` seam the flight recorder writes
-/// through (`crates/core/actuation/src/logger.rs`), not for `azos_fs` itself.
-///
-/// Before the dependency was inverted, this suite carried a whole separate
-/// crate (`shims/fs`) that impersonated `azos_fs`'s types and seven
-/// functions, aliased to the name `azos_fs` in `Cargo.toml` so that
-/// `logger.rs`'s `use azos_fs::{...}` resolved to it. `LogStorage` is a
-/// trait `logger.rs` defines itself now, so there is nothing external left
-/// to alias — the implementation below is just a struct in this crate,
-/// which is what "the seam is what makes the tests possible at all" (see
-/// the `crates/net/tftp` inversion this mirrors) means in practice: one fewer
-/// crate, one fewer `Cargo.toml` trick, for a smaller interface.
-///
-/// Kept as a recorder, not a `/dev/null` stub, for the same reason as
-/// before: it can fail a write, or return a short one, which is what a real
-/// FAT32 driver does and what the flight recorder has to survive.
+/// Host stand-in for the flight recorder's `LogStorage` seam, not for `azos_fs`.
+/// It can fail a write or return a short one, which a FAT32 driver does and the recorder must survive.
 #[cfg(test)]
 mod log_storage_mock {
     use super::logger::{LogHandle, LogStorage, LogStorageError};
@@ -1609,14 +1310,7 @@ mod log_storage_mock {
         pub bytes: Vec<u8>,
         pub closed: bool,
         pub fsyncs: usize,
-        /// `logger_analytics().safety_violations` as of the instant this
-        /// file's `open()` call ran. Exists to pin call ORDER (see
-        /// `the_wrap_notice_is_logged_before_the_truncating_open`): the wrap
-        /// notice is logged through `log_safety_violation` -- which bumps
-        /// this counter -- before `storage.open()` runs for the post-wrap
-        /// file, so that file's snapshot must already show it. Ordering is
-        /// only half the property; where the bytes land is pinned separately
-        /// by `the_wrap_notice_lands_in_the_file_whose_ending_it_describes`.
+        /// `safety_violations` at `open`, so the wrap notice is logged before the post-wrap file opens.
         pub safety_violations_at_open: u32,
     }
 
@@ -1624,26 +1318,17 @@ mod log_storage_mock {
     pub struct Recorder {
         pub files: Vec<MockFile>,
         pub writes: usize,
-        /// `open` refuses — `logger_init` (or a rotation) fails and the
-        /// logger stays, or goes, inactive. Stands in for anything that can
-        /// make a real mount/open fail; the recorder cannot and does not
-        /// tell the difference.
+        /// `open` refuses, so init or a rotation fails and the logger stays inactive.
         pub open_fails: bool,
         /// The Nth `write` (0-based) fails, writing nothing.
         pub fail_write_at: Option<usize>,
-        /// The Nth `write` (0-based) writes only this many bytes and reports
-        /// that count — the torn-write case.
+        /// The Nth `write` (0-based) returns a short count: the torn-write case.
         pub short_write_at: Option<(usize, usize)>,
         /// Every `fsync` of this file (its index) fails.
         pub fail_fsync_of: Option<usize>,
         /// The next this many `fsync`s fail, of any file.
         pub fail_next_fsyncs: usize,
-        /// The `serial` argument of every `open()` call, in call order — so
-        /// a test can pin WHICH serial `logger_init` opened, not just how
-        /// many times it opened something. Added: before
-        /// then every session opened 0, 1, 2, ... from its own start, so the
-        /// call-order index and the serial always agreed and nothing needed
-        /// to tell them apart.
+        /// Every `open` serial in call order, which can diverge from the call index.
         pub opened_serials: Vec<u32>,
     }
 
@@ -1677,8 +1362,7 @@ mod log_storage_mock {
         with(|r| r.opened_serials.clone())
     }
 
-    /// The one `LogStorage` under test. A unit struct: all state lives in
-    /// `REC`, so this needs no fields and is trivially `Sync`.
+    /// Unit struct: the state lives in `REC`, so this is trivially `Sync`.
     pub struct MockStorage;
     pub static STORAGE: MockStorage = MockStorage;
 
@@ -1740,8 +1424,7 @@ mod log_storage_mock {
     }
 }
 
-/// The motor-command watchdog's record (`SAFETY_RT_WATCHDOG`): the
-/// transitions policy, and the record through the recorder and back.
+/// The motor-command watchdog record (`SAFETY_RT_WATCHDOG`): which transitions are reported, and the bytes back.
 #[cfg(test)]
 mod rt_watchdog_records {
     use super::logger::*;
@@ -1749,10 +1432,8 @@ mod rt_watchdog_records {
 
     const WINDOW: u64 = 60 * 10_000_000; // 60 s at QEMU's 10 MHz
 
-    /// The first SAFE STOP and the first clear are reported; a thousand flaps
-    /// after them are one count at the window's end, and nothing before it.
-    /// A quiet window re-arms the first two. Never more than three reports
-    /// a window. Canary (by hand): `stop()` always `Some` turns it red.
+    /// The first stop and clear are reported; later flaps count once at the window's end, and a quiet window re-arms.
+    /// Never more than three reports a window. Canary (by hand): `stop()` always `Some` turns it red.
     #[test]
     fn transitions_only_then_one_count_per_window() {
         let mut r = RtWatchdogReports::new(1_000, WINDOW);
@@ -1771,14 +1452,13 @@ mod rt_watchdog_records {
         assert_eq!(r.stop(), None);
         assert_eq!(r.tick(1_000 + 2 * WINDOW, false),
                    Some((RTWD_ACTION_REPEATS, rtwd_repeats_detail(1, false))));
-        // A quiet window: no record, and the first transitions report again.
+
         assert_eq!(r.tick(1_000 + 3 * WINDOW, false), None);
         assert_eq!(r.stop(), Some((RTWD_ACTION_STOP, 0)));
         assert_eq!(r.clear(), Some((RTWD_ACTION_CLEAR, 0)));
     }
 
-    /// The repeats detail keeps the count and the end state apart, and a
-    /// count past 31 bits saturates instead of setting the state bit.
+    /// The count and the end state stay apart, and a count past 31 bits saturates instead of setting the state bit.
     #[test]
     fn the_repeats_detail_round_trips() {
         for (n, stopped) in [(0, false), (43, true), (43, false), (0x7FFF_FFFF, true)] {
@@ -1787,9 +1467,7 @@ mod rt_watchdog_records {
         assert_eq!(rtwd_repeats_from_detail(rtwd_repeats_detail(u32::MAX, false)), (0x7FFF_FFFF, false));
     }
 
-    /// Through the recorder: the durable stop is on the storage when the
-    /// call returns, the clear and the count follow at the next flush, and
-    /// each decodes back to its code, action and detail.
+    /// The durable stop is on storage when the call returns; the clear and the count follow at the next flush.
     #[test]
     fn the_records_reach_storage_and_decode() {
         let _g = super::flight_recorder::begin(0);
@@ -1823,17 +1501,14 @@ mod rt_watchdog_records {
     }
 }
 
-/// The durable refusal receipt (`SAFETY_DECISION_REFUSED`, Kconfig
-/// `DECISION_REFUSALS_DURABLE`): the sink `azos_decision` calls, through the
-/// recorder.
+/// Durable refusal receipt (`SAFETY_DECISION_REFUSED`, `DECISION_REFUSALS_DURABLE`): the sink `azos_decision` calls.
 #[cfg(test)]
 mod decision_receipts {
     use super::flight_recorder;
     use super::log_storage_mock as fsmock;
     use super::logger::*;
 
-    /// Records one refusal with no image takes on the recorder: the four parts
-    /// of the compact receipt (`azos_decision::prov`).
+    /// One refusal with no image is four records, the parts of the compact receipt.
     const PARTS: usize = 4;
 
     fn rt_yes() -> bool { true }
@@ -1848,20 +1523,16 @@ mod decision_receipts {
             .collect()
     }
 
-    /// A non-RT caller's refusal is on the storage when the sink returns, as
-    /// the `SAFETY_VIOLATION` records of ONE receipt that decode back to the
-    /// rule, the subject and the three numbers, whole.
-    ///
-    /// **Canary.** Make `log_decision_provenance_durable` skip
-    /// `push_durable_group`: no record, red. Swap two fields in
-    /// `ProvenanceRecord::to_compact`: the decode assertions go red.
+    /// A non-RT refusal is on storage when the sink returns, and decodes to the rule, subject and numbers.
+    /// **Canary.** Skip `push_durable_group` in `log_decision_provenance_durable`: no record, red.
+    /// **Canary.** Swap two fields in `ProvenanceRecord::to_compact`: the decode assertions go red.
     #[test]
     fn a_refusal_is_one_record_on_the_storage_with_its_numbers() {
         let _g = flight_recorder::begin(0);
         logger_set_rt_probe(rt_no);
         logger_init().expect("mount succeeds");
-        // rule 0 (deadline admission), verdict 1 (refuse), tid 7; asked
-        // 5000/10000 us, 2000 us available, reason 2 packed above bit 32.
+        // rule 0 (deadline admission), verdict 1 (refuse), tid 7.
+        // 5000/10000 us asked, 2000 us free, reason 2 packed above bit 32.
         let day = 86_400_000_000_000u64;
         let n = [5_000, day, 2_000 | 2u64 << 32];
         decision_refusal_sink(&azos_decision::ProvenanceRecord::new(0, 1, 7, n));
@@ -1876,11 +1547,9 @@ mod decision_receipts {
         logger_shutdown();
     }
 
-    /// An RT caller's refusal is queued, never written by the caller: the
-    /// ring holds it and the storage holds nothing, until a non-RT flush.
-    ///
-    /// **Canary.** Make `log_decision_refusal_durable` call `logger_flush_now`
-    /// instead of `logger_flush`: the storage assertion goes red.
+    /// An RT caller's refusal stays on the ring until a non-RT flush; the caller does not write storage.
+    /// **Canary.** `log_decision_refusal_durable` calls `logger_flush_now` instead of `logger_flush`:
+    /// the storage assertion goes red.
     #[test]
     fn an_rt_callers_refusal_is_queued_not_written() {
         let _g = flight_recorder::begin(0);
@@ -1898,11 +1567,7 @@ mod decision_receipts {
         logger_shutdown();
     }
 
-    /// A task in a SpinLock section queues its refusal: nothing reaches the
-    /// storage, not even a wake, until the flusher's pass, and the flusher
-    /// writes it. Armed with the canary, the old behaviour, the same call
-    /// writes in the caller.
-    ///
+    /// Inside a SpinLock the refusal is queued, with no wake, until the flusher writes it.
     /// **Canary.** Drop the `may_block` test from `atomic_caller`: red.
     #[test]
     fn a_refusal_in_a_spinlock_section_is_queued_for_the_flusher() {
@@ -1935,9 +1600,7 @@ mod decision_receipts {
         logger_shutdown();
     }
 
-    /// The same section with no task to hand to, a boot path: the caller still
-    /// writes, because no flusher may exist yet and the boot may halt next.
-    ///
+    /// A boot path under the lock still writes: no flusher may exist yet, and the boot may halt next.
     /// **Canary.** Drop the `caller_tid` test from `atomic_caller`: red.
     #[test]
     fn a_boot_path_under_a_lock_still_writes_its_record() {
@@ -1955,12 +1618,8 @@ mod decision_receipts {
         logger_shutdown();
     }
 
-    /// A latching e-stop in a SpinLock section (no caller does this today)
-    /// stays queued and owed, and the flusher's pass makes it durable: deferring
-    /// it can delay the record, not lose it.
-    ///
-    /// **Canary.** Skip the latch tracking in `log_safety_violation_durable`:
-    /// the pending assertion goes red.
+    /// A latch record under a SpinLock stays owed until the flusher writes it; deferral may delay it, not lose it.
+    /// **Canary.** Skip the latch tracking in `log_safety_violation_durable`: the pending assertion goes red.
     #[test]
     fn a_latch_record_in_a_spinlock_section_stays_pinned_for_the_flusher() {
         static LOCK: azos_sync::SpinLock<()> = azos_sync::SpinLock::new(());
@@ -1981,12 +1640,9 @@ mod decision_receipts {
         logger_shutdown();
     }
 
-    /// A power-off's drain waits for the flusher, and only for as long as it
-    /// is allowed: a flusher that never serves it answers `false`, with the
-    /// record still owed, and one that does writes the record.
-    ///
-    /// **Canary.** Return from `logger_drain` without its wait: the storage
-    /// assertion goes red. Ignore `expired`: the first call never returns.
+    /// The drain waits only as long as allowed: an unserved flusher returns false and the record stays owed.
+    /// **Canary.** Return from `logger_drain` without its wait: storage goes red.
+    /// **Canary.** Ignore `expired`: the first call never returns.
     #[test]
     fn a_power_off_drain_is_bounded_and_ends_with_the_record_written() {
         use std::cell::Cell;
@@ -2003,10 +1659,9 @@ mod decision_receipts {
         logger_shutdown();
     }
 
-    /// Held, a flusher pass leaves the ring alone; the drain lets go of it.
-    ///
-    /// **Canary.** Skip the `LOG_FLUSHER_HELD` test in the pass: the first
-    /// assertion goes red, and the gate's drain canary stops discriminating.
+    /// While held, a flusher pass leaves the ring alone and only the drain writes it.
+    /// **Canary.** Skip the `LOG_FLUSHER_HELD` test: the first assertion goes red,
+    /// and the drain canary stops discriminating.
     #[test]
     fn a_held_flusher_writes_only_for_the_drain() {
         let _g = flight_recorder::begin(0);
@@ -2022,13 +1677,9 @@ mod decision_receipts {
         logger_shutdown();
     }
 
-    /// A refusal that has a subject image and a topology row is five records
-    /// on the storage, the four parts and the image's, and they decode back
-    /// through `azos_decision` to the same fields. One with no image is four:
-    /// the image part is not written to say nothing.
-    ///
+    /// An image and a topology row add a fifth record; with no image that part is not written.
     /// **Canary.** Skip the image part in `to_compact`: the count goes red.
-    /// Write the row at bytes 12..16 of part 2: the decoded row goes red.
+    /// **Canary.** Write the row at bytes 12..16 of part 2: the decoded row goes red.
     #[test]
     fn a_refusal_with_provenance_is_its_parts_and_the_image() {
         let _g = flight_recorder::begin(0);
@@ -2062,81 +1713,39 @@ mod flight_recorder {
     use super::logger::*;
     use super::log_storage_mock as fsmock;
 
-    /// The logger's state is process-wide (`LOG_RING`, `LOG_ACTIVE`, the
-    /// serial counter, the analytics atomics, and now the registered
-    /// `LogStorage` pointer) and so is the mock's recorder. One lock for
-    /// both, because they are one state machine: a second lock over the
-    /// same globals serializes nothing, which this project has already paid
-    /// for once in `fs-tests`.
-    pub(crate) static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// One lock for the logger and the mock: they are one process-wide state machine,
+    /// and a second lock serializes nothing.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// The two locks a recorder test holds, envelope first (the order
-    /// `estop_release_authority` always used). Fields drop in order, so the
-    /// recorder lock is released before the envelope lock.
+    /// Envelope lock first. Fields drop in order, so the recorder lock is released before it.
     pub(crate) struct RecorderGuard {
         _recorder: std::sync::MutexGuard<'static, ()>,
         _envelope: std::sync::MutexGuard<'static, ()>,
     }
 
-    /// Fresh recorder, fresh logger, pinned clock.
-    ///
-    /// **Also holds `envelope::serial()`.** This lock alone serialised the
-    /// recorder tests against each other but not against the `envelope`
-    /// group, and the two share three process-wide things: the shim clock
-    /// (pinned below; `safety_check`'s IMU staleness and the camera pulse
-    /// read it), the logger ring (`payload_exec`, `safety_check`'s
-    /// `SENSOR_INCOHERENT` record and `estop_release`'s nonce floor push
-    /// into it while `LOG_ACTIVE`), and the e-stop latch. Seen under 200
-    /// test threads: a recorder test counting 8 dropped records for its 5,
-    /// a drain leaving 128, and a geofence test reading `SensorIncoherent`
-    /// after this function moved the clock under it.
+    /// Fresh recorder and logger, pinned clock. Also holds `envelope::serial()`.
+    /// The shim clock, the logger ring and the e-stop latch are shared with those tests.
     pub(crate) fn begin(ts: u64) -> RecorderGuard {
         let envelope = super::envelope::serial();
         let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         // This ring's tests generate their ordinary records with the telemetry encoders.
         telemetry_on_ring_for_test(true);
 
-        // `LOG_SERIAL` is a process-wide monotonic counter with no public
-        // reset, so once any test (`the_wrap_notice_is_logged_before_the_
-        // truncating_open`) forces it past `LOG_SERIAL_WRAP` via
-        // `set_serial_for_test`, it STAYS past the wrap point for the rest
-        // of the process -- there is nothing else that ever moves it back
-        // down. Every `logger_init()` from that point on -- including the
-        // drain cycle two lines down, and every later test's own call --
-        // takes `open_log_file`'s wrap branch and bumps
-        // `LOG_SAFETY_COUNT` by one (the cold-boot corner case that
-        // function's own comment documents: `LOG_ACTIVE` is still false at
-        // that push, so the ring never sees it, but the counter does).
-        // Harmless to a test that does not check the exact count, and a
-        // silent off-by-one to one that does -- which test that turns out
-        // to be depends on scheduling order between it and the wrap test
-        // under parallel execution, so it is exactly the kind of failure
-        // that looks like a regression in whichever test happens to run
-        // downstream. Reset here, before anything else touches the logger,
-        // so every test starts from the same known serial regardless of
-        // what an earlier one did to this global.
+        // `LOG_SERIAL` has no public reset and stays past the wrap once a test seeds it.
+        // Init then counts a wrap the ring never sees, so a later safety count is off by one.
         set_serial_for_test(0);
 
-        // Registering the storage is idempotent (it just overwrites the same
-        // pointer) so it is safe to do on every `begin()`, not only the first.
+        // Overwrites the same pointer, so every `begin` may register it.
         logger_set_storage(&fsmock::STORAGE);
 
-        // Drain whatever the previous test left, into a throwaway recorder.
-        //
-        // This does NOT just call `logger_shutdown()`: that early-returns when
-        // the logger is already inactive, so records left in the ring by a
-        // test that shut down would survive into the next one. The ring is a
-        // process-wide static with no public clear, so the only way to empty
-        // it through the real API is to bring the logger up on a scratch
-        // volume and flush.
+        // `logger_shutdown` returns at once when inactive, and the ring has no public clear.
+        // Bring the logger up on a scratch volume and flush, or the next test inherits the ring.
         fsmock::reset();
         let _ = logger_init();
         let _ = logger_flush();
         logger_shutdown();
 
-        // State the precondition rather than inheriting it. Without this a
-        // bug in `logger_flush` shows up as five confusing failures in
-        // unrelated tests instead of one that names the cause.
+        // A flush that cannot empty the ring should fail here, not as a wrong count in a later test.
         assert_eq!(
             logger_ring_len(), 0,
             "the previous test left records in the ring and they could not be drained; \
@@ -2146,13 +1755,7 @@ mod flight_recorder {
         fsmock::reset();
         azos_drv_irqchip::clint::set_test_time(ts);
         logger_analytics_reset();
-        // Same reasoning as the ring above, for the one other piece of
-        // process-wide state a test can move: `LOG_SERIAL`. The two wrap
-        // tests seed it past `LOG_SERIAL_WRAP` and nothing puts it back, so
-        // without this every test that ran after one of them would have its
-        // `logger_init` quietly prepend a SAFETY_LOG_WRAPPED record — which
-        // only shows up as a wrong record count, in whichever test the
-        // runner happened to schedule next.
+        // A wrap test leaves `LOG_SERIAL` past the wrap, so init would prepend `SAFETY_LOG_WRAPPED`.
         set_serial_for_test(0);
         RecorderGuard { _recorder: g, _envelope: envelope }
     }
@@ -2198,10 +1801,7 @@ mod flight_recorder {
         logger_shutdown();
     }
 
-    /// **Defect 1.** `logger_flush` drains the ring into a local batch before
-    /// it writes. If the write fails, those records are off the ring and were
-    /// never on disk — only a counter moved. For a flight recorder the
-    /// records around a failure are exactly the ones worth keeping.
+    /// A failed write must leave the batch available for the next flush.
     #[test]
     fn a_failed_flush_does_not_destroy_the_records_it_could_not_write() {
         let _g = start();
@@ -2209,7 +1809,7 @@ mod flight_recorder {
         for i in 0..5u16 {
             log_skill_start(i);
         }
-        // The header write was write #0, so the first flush is write #1.
+        // The header was write 0, so this flush is write 1.
         fsmock::with(|r| r.fail_write_at = Some(1));
         assert!(logger_flush().is_err());
         assert_eq!(
@@ -2217,20 +1817,14 @@ mod flight_recorder {
             "the 5 records the write could not take must still be in the ring, \
              ready for the next flush",
         );
-        // And they must actually make it out once the device recovers.
+
         fsmock::with(|r| r.fail_write_at = None);
         assert_eq!(logger_flush().unwrap(), 5);
         assert_eq!(decode_file(0).len(), 5);
         logger_shutdown();
     }
 
-    /// **Defect 2.** `fat32_write` returns a count and nothing promises it
-    /// equals `buf.len()`. The old code added that count to `bytes_written`
-    /// and moved on, leaving a torn 32-byte record in the file — after which
-    /// every record was misframed for a decoder reading fixed frames.
-    ///
-    /// A short write is a transient, so the fix writes the remainder. Nothing
-    /// is torn and nothing is lost.
+    /// A short write is a count, not a promise of `buf.len()`, and leaving the tear misframes every later record.
     #[test]
     fn a_short_write_is_completed_rather_than_leaving_a_torn_record() {
         let _g = start();
@@ -2238,12 +1832,11 @@ mod flight_recorder {
         for i in 0..4u16 {
             log_skill_start(i);
         }
-        // Take 2.5 records' worth: 80 of the 128 bytes asked for.
+        // 80 of 128 bytes: two records and a half.
         fsmock::with(|r| r.short_write_at = Some((1, 80)));
         assert_eq!(logger_flush().unwrap(), 4, "the retry completes the chunk");
 
-        // `decode_file` asserts the body is a whole number of records, which
-        // is the property a fixed-frame decoder depends on.
+        // `decode_file` rejects a body that is not a whole number of fixed frames.
         let recs = decode_file(0);
         assert_eq!(recs.len(), 4);
         for (i, r) in recs.iter().enumerate() {
@@ -2255,11 +1848,7 @@ mod flight_recorder {
         logger_shutdown();
     }
 
-    /// A device that stops making progress mid-record is the one case the
-    /// torn tail cannot be repaired. It must not be silent, and it must not
-    /// contaminate what comes next: the flush reports the error, counts it,
-    /// and rotates so the partial record sits at EOF of a closed file while
-    /// the next file starts on a record boundary.
+    /// A stall mid-record cannot be repaired, so the flush reports it and rotates; the next file starts on a boundary.
     #[test]
     fn a_device_that_stalls_mid_record_rotates_instead_of_corrupting_the_rest() {
         let _g = start();
@@ -2267,7 +1856,7 @@ mod flight_recorder {
         for i in 0..4u16 {
             log_skill_start(i);
         }
-        // 80 bytes, then the retry takes nothing at all.
+        // Eighty bytes, then the retry writes nothing.
         fsmock::with(|r| {
             r.short_write_at = Some((1, 80));
             r.fail_write_at = Some(2);
@@ -2275,11 +1864,10 @@ mod flight_recorder {
         assert!(logger_flush().is_err(), "a stalled device must be reported");
         assert_eq!(logger_analytics().flush_errors, 1);
 
-        // The two whole records left the ring; the two that did not are kept.
+
         assert_eq!(logger_ring_len(), 2, "unwritten records stay on the ring");
 
-        // File 0 keeps its torn tail — but it is closed, and a new file was
-        // opened, so nothing after this point is misframed.
+        // The torn tail stays in the closed file, so nothing after the rotation is misframed.
         assert_eq!(fsmock::file_count(), 2, "the damaged file was rotated away");
         assert!(fsmock::with(|r| r.files[0].closed));
         assert_eq!(
@@ -2289,13 +1877,7 @@ mod flight_recorder {
         logger_shutdown();
     }
 
-    /// **Defect 3.** `logger_flush` held a 128-record batch (4 KiB) *and* a
-    /// 4 KiB encode buffer in one frame, on a 16 KiB kernel stack
-    /// (`CONFIG_KERNEL_STACK_SIZE_KB=16`), with the FAT32 write path and its
-    /// own sector buffering underneath it.
-    ///
-    /// Asserted on the constant rather than by eyeballing the source, so
-    /// raising the batch size trips here instead of on the board.
+    /// Bound the batch size so flush buffers leave stack space for the storage driver.
     #[test]
     fn the_flush_buffers_do_not_eat_the_kernel_stack() {
         let batch = LOG_FLUSH_BATCH_MAX * core::mem::size_of::<LogRecord>();
@@ -2308,28 +1890,21 @@ mod flight_recorder {
         );
     }
 
-    /// **Synchronous durability.** `log_safety_violation_durable` (e3245cb)
-    /// exists because an e-stop is the event most likely to be followed
-    /// within milliseconds by a reset -- half a second in the ring, waiting
-    /// for the watchdog's cadence, means losing the record to the incident
-    /// it describes. That only holds if the write actually reaches the
-    /// storage seam before the call returns, not merely before some later
-    /// flush. Pinned against the plain (non-durable) path, which must NOT
-    /// reach the seam on its own.
+    /// An e-stop is often followed by a reset, so the durable record must reach storage before the call returns.
+    /// The plain path must not reach storage on its own.
     #[test]
     fn log_safety_violation_durable_reaches_storage_before_returning() {
         let _g = start();
         logger_init().expect("mount succeeds");
 
-        // The plain path only queues; nothing but a future flush moves it.
+
         log_safety_violation(SAFETY_CAP_DENIED, 0, 0);
         assert_eq!(
             fsmock::file_bytes(0).len(), LOG_FILE_HEADER_BYTES,
             "a non-durable safety event must not reach the seam on its own",
         );
 
-        // The durable path must -- by the time this call returns, not after
-        // some later flush this test never makes.
+
         log_safety_violation_durable(SAFETY_ESTOP, 2, 0xE570_0000)
             .expect("durable flush reaches the seam");
         assert_eq!(
@@ -2341,25 +1916,8 @@ mod flight_recorder {
         logger_shutdown();
     }
 
-    /// **Lock-order canary.** `logger_flush` takes `LOG_FILE` then `LOG_RING`
-    /// (nested, see its own comment); `push_event` -- the only path into the
-    /// ring outside of a flush -- takes `LOG_RING` alone. If a future edit
-    /// ever made some path acquire `LOG_RING` first and then reach for
-    /// `LOG_FILE`, that is the AB-BA shape: one thread holding FILE and
-    /// wanting RING, another holding RING and wanting FILE, both wait
-    /// forever. `panic = "abort"` on this kernel makes that a wedged flight
-    /// recorder taking the board down with it, so this runs the real
-    /// contention instead of trusting the ordering by inspection alone.
-    ///
-    /// The ring takes no lock (producers claim slots with a
-    /// CAS) and `LOG_FILE` is the recorder's own flush claim, whose
-    /// waiters sleep on a condition variable here (`cap_test_sync`'s
-    /// `Claim`): a hang would still be a lock bug, and this test still
-    /// bounds it. A watchdog thread bounds that: if the workers below
-    /// have not finished within 5 s of real contention, it reports the hang
-    /// and aborts the process outright, rather than letting one deadlocked
-    /// test wedge the rest of the suite behind a shared static the way a
-    /// real inversion would wedge the board.
+    /// Producers publish to lock-free queues while flushers contend for the file.
+    /// A watchdog bounds the wait for all workers to finish.
     #[test]
     fn concurrent_flush_and_push_never_invert_the_file_ring_order() {
         let _g = start();
@@ -2374,12 +1932,7 @@ mod flight_recorder {
                     return;
                 }
             }
-            eprintln!(
-                "DEADLOCK: logger_flush (FILE then RING) and push_event (RING \
-                 alone) did not finish within 5s of concurrent contention -- \
-                 the FILE/RING lock order documented in logger.rs's \
-                 logger_flush has inverted somewhere",
-            );
+            eprintln!("Concurrent recorder writes and flushes did not finish within 5 seconds");
             std::process::exit(97);
         });
 
@@ -2402,10 +1955,7 @@ mod flight_recorder {
                 log_mode_change((i % 4) as u8, ((i + 1) % 4) as u8);
             }
         });
-        // A third caller of both locks, and the only one that takes them
-        // sequentially (RING via `push_event`, released, then FILE via
-        // `logger_flush`) rather than in one nested call -- not covered by
-        // the two workers above.
+        // A durable producer can also flush.
         let durable = std::thread::spawn(|| {
             for _ in 0..(ITERS / 4) {
                 let _ = log_safety_violation_durable(SAFETY_CAP_DENIED, 0, 0);
@@ -2420,15 +1970,13 @@ mod flight_recorder {
         done.store(true, std::sync::atomic::Ordering::SeqCst);
         watchdog.join().expect("watchdog thread panicked");
 
-        // Drain whatever the workers left so the next test's precondition
-        // (`logger_ring_len() == 0` in `begin()`) holds.
+        // `begin` requires an empty ring.
         let _ = logger_flush();
         logger_shutdown();
     }
 }
 
-/// An RT task never does block I/O. The ring is
-/// lock-free and the RT caller's flush is handed to the log flusher.
+/// An RT task never does block I/O: the ring is lock-free, and its flush is handed to the log flusher.
 #[cfg(test)]
 mod flight_recorder_rt {
     use super::logger::*;
@@ -2438,9 +1986,7 @@ mod flight_recorder_rt {
     fn rt_yes() -> bool { true }
     fn rt_no() -> bool { false }
 
-    /// An RT caller's durable record is NOT written by the caller: it gets
-    /// `Deferred`, the medium is untouched, the record waits on the ring,
-    /// and one flusher pass puts it on the medium.
+    /// An RT caller's durable record returns `Deferred` and waits on the ring until one flusher pass writes it.
     #[test]
     fn an_rt_durable_record_is_written_by_the_flusher_not_the_caller() {
         let _g = begin(0x0A0B_0C0D);
@@ -2461,10 +2007,7 @@ mod flight_recorder_rt {
         logger_shutdown();
     }
 
-    /// FX11: an RT caller's latching e-stop record stays in RAM until a flush
-    /// whose fsync covered it. Producers that overrun its queue meanwhile
-    /// lose their own records, not the latch (a queue evicts nothing), and
-    /// the flusher's pass is what announces it durable.
+    /// A pending latch record stays until an fsync covers it; a full queue drops other records, not the latch.
     #[test]
     fn a_pending_latch_record_survives_a_full_ring_and_is_announced_by_the_flusher() {
         let _g = begin(0x0A0B_0C10);
@@ -2489,10 +2032,7 @@ mod flight_recorder_rt {
         logger_shutdown();
     }
 
-    /// FX11: a non-RT durable record pushed while a pending latch record sits
-    /// in a queue at its limit is not silently dropped behind an `Ok`: the
-    /// caller drains the queues and lands its own record (the release nonce
-    /// floor's `Ok` advances the in-memory floor).
+    /// A non-RT durable record behind a full pinned queue is not dropped behind `Ok`: `Ok` advances the nonce floor.
     #[test]
     fn a_durable_record_behind_a_pinned_full_ring_still_lands_or_errs() {
         let _g = begin(0x0A0B_0C11);
@@ -2516,7 +2056,7 @@ mod flight_recorder_rt {
     static JOB_RAN: AtomicUsize = AtomicUsize::new(0);
     fn job() { JOB_RAN.fetch_add(1, Ordering::SeqCst); }
 
-    /// A deferred I/O job runs on the flusher's next pass, once.
+    /// A deferred I/O job runs on the flusher's next pass, and only once.
     #[test]
     fn a_deferred_io_job_runs_once_on_the_flusher() {
         let _g = begin(0x0A0B_0C0E);
@@ -2528,9 +2068,7 @@ mod flight_recorder_rt {
         assert_eq!(JOB_RAN.load(Ordering::SeqCst), n + 1);
     }
 
-    /// Four producers push past capacity while a consumer flushes: no record
-    /// is torn, none is written twice, each producer's records stay in
-    /// order, and every record pushed is on the medium or counted dropped.
+    /// Past capacity, no record is torn or written twice, order holds, and every loss is counted.
     #[test]
     fn concurrent_producers_past_capacity_tear_nothing_and_lose_nothing_uncounted() {
         let _g = begin(0x0A0B_0C0F);
@@ -2576,20 +2114,15 @@ mod flight_recorder_rt {
         logger_shutdown();
     }
 
-    /// **Nothing is evicted.** A queue at its ordinary limit refuses the
-    /// newest record and counts it; every record it took stays and reaches
-    /// the medium, in order. (The overwrite ring this replaced evicted the
-    /// oldest, and a slot stolen between the eviction and the claim cost two.)
-    ///
-    /// **Canary** `durable-full-canary`: the full queue answers as if it took
-    /// the record and keeps nothing, so nothing is counted and this goes red.
+    /// At the ordinary limit the newest record is refused and counted; nothing already queued is evicted.
+    /// **Canary** `durable-full-canary`: the full queue answers as if it took the record and keeps nothing,
+    /// so nothing is counted and this goes red.
     #[test]
     fn a_full_queue_refuses_the_newest_record_counted_and_keeps_the_rest() {
         let _g = begin(0x0A0B_0C10);
         logger_init().expect("mount succeeds");
-        // Other modules' tests log through the same recorder under their own
-        // locks: a foreign flush may drain the queue inside the window, and
-        // that attempt is retried. The broken count is 0 on every attempt.
+        // A foreign flush may drain the queue inside the window, so the attempt is retried.
+        // The broken count is 0 on every attempt.
         let mut seen = Vec::new();
         for attempt in 0..10u8 {
             let mark = 0x40 + attempt;
@@ -2623,11 +2156,8 @@ mod flight_recorder_rt {
         panic!("a full queue took records past its limit, or lost them uncounted; refused per attempt: {seen:?}");
     }
 
-    /// Stress, no consumer of its own: four producers into saturated queues,
-    /// so nearly every push is refused, and the four contend for the writer
-    /// handles. Every record pushed is on the medium or counted dropped. `>=`, as in the
-    /// test above it: a foreign test's push or flush in the same window
-    /// adds to the right side, never takes from it.
+    /// Under contention every push is on the medium or counted dropped.
+    /// `>=` because a foreign push in the same window adds to the right side and never takes from it.
     #[test]
     fn a_saturated_queue_counts_every_refusal_under_contention() {
         let _g = begin(0x0A0B_0C11);
@@ -2674,16 +2204,13 @@ mod flight_recorder_format {
     use super::logger::*;
     use super::log_storage_mock as fsmock;
 
-    /// Same globals as `flight_recorder`, so the same lock. Rust runs tests
-    /// from different modules on the same threads, and two locks over one
-    /// state machine serialize nothing.
+    /// Same globals as `flight_recorder`, so the same lock: two locks over one state machine serialize nothing.
 
     fn start() -> super::flight_recorder::RecorderGuard {
         super::flight_recorder::begin(0x0102_0304_0506_0708)
     }
 
-    /// The on-disk header a decoder keys off. Pinned byte by byte: magic,
-    /// little-endian version, the reserved u16, and the creation timestamp.
+    /// The header includes the snapshot count, session serial and low word of the opening tick.
     #[test]
     fn the_file_header_is_the_documented_16_bytes() {
         let _g = start();
@@ -2699,14 +2226,13 @@ mod flight_recorder_format {
         logger_shutdown();
     }
 
-    /// The record layout the header comment promises:
-    ///   [ts u64 LE] [kind u8] [flags u8] [_pad u16] [payload 20B]
+    /// Record layout: `[ts u64 LE][kind u8][flags u8][pad u16][payload 20B]`.
     #[test]
     fn a_record_is_the_documented_32_bytes() {
         let mut payload = [0u8; LOG_PAYLOAD_BYTES];
         for (i, b) in payload.iter_mut().enumerate() { *b = i as u8 + 1; }
         let rec = LogRecord { ts: 0xDEAD_BEEF_1234_5678, kind: 0x42, flags: 0x99, payload };
-        let mut buf = [0u8; LOG_RECORD_SIZE];
+        let mut buf = [0xFF; LOG_RECORD_SIZE];
         rec.encode(&mut buf);
         assert_eq!(&buf[0..8], &0xDEAD_BEEF_1234_5678u64.to_le_bytes());
         assert_eq!(buf[8], 0x42);
@@ -2721,11 +2247,7 @@ mod flight_recorder_format {
         assert_eq!(back.payload, rec.payload);
     }
 
-    /// A queue at its limit (`ORDINARY_QUEUE_LIMIT`; the rest is the safety
-    /// reserve) refuses the newest record and counts the loss. Nothing it
-    /// took is ever evicted, so what reaches the medium is the run up to the
-    /// limit, in order; and the loss must be counted, or an analyst reads a
-    /// gapped log as a complete one.
+    /// Past `ORDINARY_QUEUE_LIMIT` the newest record is refused and counted, or a gap reads as a complete log.
     #[test]
     fn a_full_queue_refuses_the_newest_and_says_how_many() {
         let _g = start();
@@ -2738,7 +2260,7 @@ mod flight_recorder_format {
             logger_analytics().events_dropped, 5,
             "every refused record must be counted",
         );
-        // The survivors are the OLDEST, and they are still in order.
+        // What remains is the oldest run, still in order.
         logger_flush().unwrap();
         let bytes = fsmock::file_bytes(0);
         let body = &bytes[LOG_FILE_HEADER_BYTES..];
@@ -2754,9 +2276,7 @@ mod flight_recorder_format {
         logger_shutdown();
     }
 
-    /// The ring empties in one flush even though a flush now writes in
-    /// 16-record chunks. Without the loop a full ring would need 8 calls and
-    /// the watermark tick would never catch up with a busy robot.
+    /// One flush empties the ring even though each batch is 16 records; otherwise a busy robot never catches up.
     #[test]
     fn one_flush_empties_a_full_ring_despite_chunking() {
         let _g = start();
@@ -2770,17 +2290,7 @@ mod flight_recorder_format {
         logger_shutdown();
     }
 
-    /// Files are named `/LOG/LOGNNNNN.BIN` — a decoder, and any `LogStorage`
-    /// implementation that has to turn a serial into a real path, depends on
-    /// this exact byte layout. Tested directly against `make_log_path`
-    /// rather than through a mock's recorded path: a `LogStorage`
-    /// implementation is free to lay out paths/volumes/directories however
-    /// it needs to (see `tools/lint/tcb_check.sh` — that used to be FAT32's `mkdir`
-    /// plumbing, now the implementation's own business), so the mock has
-    /// nothing meaningful to assert about directory creation any more. What
-    /// stays load-bearing across every implementation is the naming scheme
-    /// itself, and the fact that it is the single source both the recorder
-    /// and a storage implementation must use.
+    /// The name is `/LOG/LOGNNNNN.BIN` with a 5-digit serial; storage may lay paths out however it needs.
     #[test]
     fn log_files_are_named_by_serial() {
         let mut p = [0u8; 17];
@@ -2790,47 +2300,30 @@ mod flight_recorder_format {
         assert_eq!(&p[13..17], b".BIN");
         assert_eq!(&p[8..13], b"00042", "the serial field is 5 zero-padded decimal digits");
 
-        // The wrap point (SAFETY_LOG_WRAPPED / LOG_SERIAL_WRAP) reuses
-        // filenames on purpose — this is what makes that reuse concrete.
+        // Past `LOG_SERIAL_WRAP` the same filename is reused on purpose.
         let mut wrapped = [0u8; 17];
         make_log_path(LOG_SERIAL_WRAP + 42, &mut wrapped);
         assert_eq!(wrapped, p, "serial % LOG_SERIAL_WRAP must reuse the same filename");
     }
 
-    /// **Wrap ordering.** `open_log_file`'s own comment says the wrap notice
-    /// is "recorded BEFORE the truncate" -- `log_safety_violation` runs, and
-    /// only then does `storage.open()` truncate the post-wrap file. Pinned
-    /// by snapshotting `safety_violations` at the instant `open()` runs for
-    /// that file: the counter must already be non-zero, not still waiting
-    /// for a call that hasn't happened yet.
-    ///
-    /// Reaches the wrap path through a real rotation (the realistic case —
-    /// `LOG_ACTIVE` is already true, unlike a cold `logger_init` at a
-    /// pre-seeded high serial), using the same forced-torn-write trick as
-    /// `a_device_that_stalls_mid_record_rotates_instead_of_corrupting_the_rest`
-    /// to trigger it without writing 100,000 real files.
+    /// The wrap notice is logged before `storage.open` truncates the post-wrap file.
+    /// Rotation is forced by a torn write, with the logger already active.
     #[test]
     fn the_wrap_notice_is_logged_before_the_truncating_open() {
         let _g = start();
         set_serial_for_test(LOG_SERIAL_WRAP - 1);
-        logger_init().expect("mount succeeds"); // file 0, serial WRAP-1
+        logger_init().expect("mount succeeds");
         log_skill_start(1);
 
-        // Write #0 was the header. Write #1 (this record) takes half, and
-        // write #2 (the retry) then fails outright -- the same two-fault
-        // combination `a_device_that_stalls_mid_record_rotates_instead_of_corrupting_the_rest`
-        // uses, because a short write alone is just completed by the retry
-        // (see that test) and never tears. This forces `logger_flush` to
-        // rotate regardless of file size.
+        // Write 0 was the header. Write 1 takes half and write 2 fails, so the flush rotates.
+        // A short write alone is completed by the retry and never tears.
         fsmock::with(|r| {
             r.short_write_at = Some((1, 16));
             r.fail_write_at = Some(2);
         });
         assert!(logger_flush().is_err(), "the torn write must be reported");
 
-        // Rotation opened file 1 for serial LOG_SERIAL_WRAP -- past the wrap
-        // point, so `open_log_file` must have logged SAFETY_LOG_WRAPPED
-        // before calling `storage.open()` for it.
+        // File 1 is past the wrap, so the notice had to be logged before its `open`.
         assert_eq!(fsmock::file_count(), 2, "the wrap must have opened a second file");
         let sv_at_open = fsmock::with(|r| r.files[1].safety_violations_at_open);
         assert!(
@@ -2839,12 +2332,8 @@ mod flight_recorder_format {
              the wrap notice must be logged before the truncating open, not after",
         );
 
-        // Ordering alone was the whole of this test, and ordering alone is
-        // not the property that matters: the notice is about a file whose
-        // history is being discarded, so it has to BE in that file. Scanned
-        // raw rather than through `decode_file` because this path reaches
-        // rotation by tearing a write, so file 0 deliberately does not end
-        // on a record boundary.
+        // The notice describes the file being discarded, so it has to be in that file.
+        // Scanned raw: the torn write means file 0 does not end on a record boundary.
         let old = fsmock::file_bytes(0);
         assert!(
             wrap_notice_offset(&old).is_some(),
@@ -2855,14 +2344,8 @@ mod flight_recorder_format {
         logger_shutdown();
     }
 
-    /// Byte offset of the first `SAFETY_LOG_WRAPPED` record in a raw file, or
-    /// `None`.
-    ///
-    /// Record layout (pinned by `a_record_is_the_documented_32_bytes`):
-    /// `[ts u64 LE][kind u8][flags u8][pad u16][payload 20B]`, so `kind` is
-    /// byte 8 and `payload[0]` — the violation code — is byte 12. Scans every
-    /// byte offset instead of stepping 32 at a time because the file this is
-    /// used on may have a torn record in it.
+    /// Byte offset of the first `SAFETY_LOG_WRAPPED` record, or `None`.
+    /// `kind` is byte 8 and the violation code is byte 12. Every offset, because the file may be torn.
     fn wrap_notice_offset(bytes: &[u8]) -> Option<usize> {
         (LOG_FILE_HEADER_BYTES..bytes.len().saturating_sub(LOG_RECORD_SIZE - 1))
             .find(|&i| {
@@ -2871,23 +2354,13 @@ mod flight_recorder_format {
             })
     }
 
-    /// **A deep ring at the instant of the tear.** The notice is pushed to
-    /// the TAIL of the ring, and one `flush_one_batch` pass takes at most
-    /// `LOG_FLUSH_BATCH_MAX` records from the HEAD. So carrying the notice
-    /// out with a single pass only works while fewer than a batch is queued
-    /// ahead of it — which is exactly what
-    /// `the_wrap_notice_is_logged_before_the_truncating_open` sets up (one
-    /// record), and exactly what a real fault does not.
-    ///
-    /// A torn write stops the drain WITHOUT consuming, so the ring still
-    /// holds everything it held when the device faulted. Here that is
-    /// `LOG_FLUSH_BATCH_MAX * 2 + 1` records ahead of the notice: one pass
-    /// reaches none of it, and the notice rides into the new file again.
+    /// The notice sits at the tail, and one batch takes only `LOG_FLUSH_BATCH_MAX` from the head.
+    /// A torn write stops without consuming, so a full batch ahead of the notice must still land in the old file.
     #[test]
     fn the_wrap_notice_still_lands_when_a_full_batch_is_queued_ahead_of_it() {
         let _g = start();
         set_serial_for_test(LOG_SERIAL_WRAP - 1);
-        logger_init().expect("mount succeeds"); // file 0, serial WRAP-1
+        logger_init().expect("mount succeeds");
 
         let queued = LOG_FLUSH_BATCH_MAX * 2 + 1;
         assert!(
@@ -2896,10 +2369,7 @@ mod flight_recorder_format {
         );
         for i in 0..queued { log_skill_start(i as u16); }
 
-        // Same two-fault trick as the ordering test: write #0 was the
-        // header, write #1 takes half a record, write #2 fails outright.
-        // The drain stops having consumed NOTHING, so all `queued` records
-        // are still ahead of the notice on the ring.
+        // Write 0 was the header, write 1 takes half, write 2 fails. The drain consumed nothing.
         fsmock::with(|r| {
             r.short_write_at = Some((1, 16));
             r.fail_write_at = Some(2);
@@ -2919,30 +2389,15 @@ mod flight_recorder_format {
         logger_shutdown();
     }
 
-    /// **Where the notice lands.** The serial wraps, `make_log_path` reuses
-    /// the filename, and the open truncates a file that still held history.
-    /// The notice exists so whoever reads the logs afterwards can tell "the
-    /// machine had just started" from "the beginning was overwritten" — which
-    /// only works if the notice is in the file whose ending it describes.
-    ///
-    /// It was not. `open_log_file` emitted it, and `open_log_file` runs after
-    /// `logger_flush` has already set `LOG_FILE` to `None`: the record stayed
-    /// queued on the ring and reached disk inside the NEXT file, the one that
-    /// had just discarded the history it was reporting. The function's own
-    /// comment said so and called the fix "real work, not attempted here".
-    ///
-    /// Rotation here is reached by SIZE, not by a fault, so the outgoing file
-    /// is a whole number of records and a decoder can read it — the torn path
-    /// is covered by `the_wrap_notice_is_logged_before_the_truncating_open`.
+    /// The notice must sit in the file whose history the wrap discarded, not in the file that opened after it.
+    /// Rotation here is by size, so the outgoing file is a whole number of records.
     #[test]
     fn the_wrap_notice_lands_in_the_file_whose_ending_it_describes() {
         let _g = start();
         set_serial_for_test(LOG_SERIAL_WRAP - 1);
-        logger_init().expect("mount succeeds"); // file 0, serial WRAP-1
+        logger_init().expect("mount succeeds");
 
-        // Fill until `bytes_written` crosses LOG_FILE_ROTATE_BYTES. Bounded
-        // by construction, and the loop stops the moment the second file
-        // appears so nothing is written into it by accident.
+        // Fill until rotation. Stop at the second file so nothing is written into it by accident.
         let rounds = LOG_FILE_ROTATE_BYTES as usize / LOG_RECORD_SIZE / ORDINARY_QUEUE_LIMIT + 2;
         for _ in 0..rounds {
             if fsmock::file_count() > 1 { break; }
@@ -2968,9 +2423,7 @@ mod flight_recorder_format {
             "the notice must name the serial whose filename is being reused",
         );
 
-        // And exactly once. Under the old code the record was still sitting
-        // on the ring at this point and the next flush put it in the NEW
-        // file; give that flush something to carry and check it did not.
+        // And only in that file: give the next flush a record and check the notice is not in it.
         log_skill_start(7);
         logger_flush().expect("the new file is healthy");
         let new = super::flight_recorder::decode_file(1);
@@ -2985,10 +2438,7 @@ mod flight_recorder_format {
         logger_shutdown();
     }
 
-    /// `logger_init` is documented idempotent, and a storage implementation
-    /// that refuses to open must leave the logger inactive rather than
-    /// half-started — event calls become no-ops instead of pushing into a
-    /// ring that will never be flushed.
+    /// A refused open leaves the logger inactive, so later events do not pile up in a ring that will never flush.
     #[test]
     fn a_failed_open_leaves_the_logger_inactive() {
         let _g = start();
@@ -3002,14 +2452,13 @@ mod flight_recorder_format {
         logger_init().expect("now it opens");
         log_skill_start(1);
         assert_eq!(logger_ring_len(), 1);
-        // Second init is a no-op: no second file, no second serial.
+
         logger_init().expect("idempotent");
         assert_eq!(fsmock::file_count(), 1);
         logger_shutdown();
     }
 
-    /// Analytics accounting: distance accumulates only on positive deltas,
-    /// battery is reported in mAh from µAh, safety violations are counted,
+    /// Distance accumulates only on a positive delta, battery is reported in mAh from µAh,
     /// and a reset zeroes all of it.
     #[test]
     fn the_analytics_counters_add_up_and_reset() {
@@ -3037,8 +2486,7 @@ mod flight_recorder_format {
         logger_shutdown();
     }
 
-    /// `logger_shutdown` must get the tail of the mission onto the medium —
-    /// it is the last chance before power goes away.
+    /// Shutdown is the last chance to get the tail onto the medium before power goes away.
     #[test]
     fn shutdown_flushes_what_is_still_in_the_ring() {
         let _g = start();
@@ -3055,16 +2503,7 @@ mod flight_recorder_format {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Graded degrade levels: what a semantic-level packet puts in the flight recorder.
-// ---------------------------------------------------------------------------
-//
-// The two handlers that receive `PKT_SEMANTIC_LEVEL` — the network link and
-// the UART bridge — live in `crates/domains/robot/safety-core/src/frames.rs` and are not reachable from a
-// host test. The decision they both make is, so it was pulled out into
-// `logger::semantic_level_record` and both call it. These tests are the reason
-// that extraction was worth doing: the policy has four cases and three of them
-// are easy to get backwards in an `else if` chain nobody can execute.
+// The link handlers are not reachable here. `semantic_level_record` is the decision both of them call.
 
 #[cfg(test)]
 mod semantic_level_records {
@@ -3072,10 +2511,7 @@ mod semantic_level_records {
         semantic_level_record, SAFETY_SEMANTIC_LEVEL, SAFETY_SEMANTIC_MALFORMED,
     };
 
-    /// Every level change is recorded, not only
-    /// the transition into CONTAINED. The graded levels exist to answer *why
-    /// the robot was moving slowly*, and recording only the stop would leave
-    /// exactly that question unanswered.
+    /// Every level change is recorded, not only containment: the grade is why the robot was moving slowly.
     #[test]
     fn every_level_change_is_recorded_not_just_containment() {
         for (prev, new) in [(0u8, 1u8), (1, 2), (2, 3), (3, 0), (0, 3), (2, 1)] {
@@ -3087,9 +2523,7 @@ mod semantic_level_records {
         }
     }
 
-    /// The record carries where it came FROM as well as where it went. A
-    /// reader of the flight recorder needs the transition: "dropped to SLOW"
-    /// and "climbed to SLOW" are different events with the same destination.
+    /// The record carries the level it replaced: dropping to a level and climbing to it are different events.
     #[test]
     fn the_record_carries_the_level_it_replaced() {
         let (_, action, detail) = semantic_level_record(false, 1, 3).unwrap();
@@ -3097,10 +2531,7 @@ mod semantic_level_records {
         assert_eq!(detail, 3, "detail must carry the level it replaced");
     }
 
-    /// The level is sticky by design and the companion may resend a standing level
-    /// at any cadence it likes. Recording repeats would fill the medium with
-    /// the fact that nothing happened — and the medium is a 100k-file circular
-    /// log, so filling it with non-events discards real history.
+    /// The level is sticky and the companion may resend it; recording repeats fills the circular log with non-events.
     #[test]
     fn restating_the_level_already_in_force_records_nothing() {
         for level in 0..=3u8 {
@@ -3111,16 +2542,8 @@ mod semantic_level_records {
         }
     }
 
-    /// **A truncated packet is recorded even when it changes nothing.**
-    ///
-    /// This is the case an `else if` chain gets wrong, and it is the one that
-    /// matters most. The kernel's fail-closed path turns a missing payload
-    /// into CONTAINED; if the robot is already CONTAINED, nothing changes —
-    /// but the event being recorded is not the transition. It is that the
-    /// kernel could not tell what was asked and stopped, which is a link
-    /// fault or a hostile sender, not a decision. Ordering the "did it
-    /// change" check first would make the fail-closed path invisible in the
-    /// record at exactly the moment it fired.
+    /// A truncated packet is recorded even when the level does not change.
+    /// The event is the fail-closed stop, not the transition.
     #[test]
     fn a_malformed_packet_is_recorded_even_when_the_level_does_not_change() {
         assert_eq!(
@@ -3130,9 +2553,7 @@ mod semantic_level_records {
         );
     }
 
-    /// And a malformed packet is never filed as an ordinary level change, at
-    /// any transition — the two codes exist to be told apart by whoever reads
-    /// the log after an incident.
+    /// A malformed packet is never filed as an ordinary level change: the two codes have to stay apart.
     #[test]
     fn a_malformed_packet_is_never_filed_as_an_ordinary_change() {
         for prev in 0..=3u8 {
@@ -3145,73 +2566,39 @@ mod semantic_level_records {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Golden wire vectors, shared with `tools/gate/fake_companion.py`.
-// ---------------------------------------------------------------------------
+
 
 #[cfg(test)]
 mod wire_golden {
     use super::companion_protocol::{build_packet, PKT_SEMANTIC_LEVEL, PKT_DEGRADE};
 
-    /// The exact bytes `tools/gate/fake_companion.py` puts on the wire.
-    ///
-    /// That script transcribes CRC-8/MAXIM into Python so a QEMU scenario can
-    /// send a frame this kernel must refuse. A transcription that drifted would
-    /// not announce itself: every frame would fail the CRC check inside
-    /// `parse_packet` and be dropped BEFORE reaching the dispatch, so the
-    /// scenario's log would look exactly like a kernel that ignored the frames
-    /// — the failure mode the scenario exists to detect, produced by the test
-    /// harness instead of by the kernel.
-    ///
-    /// Pinning the bytes here makes that drift a red test in either direction:
-    /// change the framing in Rust and this fails, change it in Python and its
-    /// `--selftest` fails against the same vectors.
+    /// Bytes `tools/gate/fake_companion.py` sends.
+    /// A drifted CRC transcription is dropped before dispatch and looks like a kernel that ignored the frame.
     #[test]
     fn the_frames_the_fake_companion_sends_are_these_bytes() {
         let mut out = [0u8; 16];
 
-        // Empty payload: the frame the fail-closed branch of the semantic-level
-        // handler exists for. Six bytes, length zero, CRC over the header.
+        // Empty payload: the frame the fail-closed semantic-level branch exists for.
         let n = build_packet(PKT_SEMANTIC_LEVEL, &[], &mut out);
         assert_eq!(&out[..n], &[0x43, 0x4C, 0x8B, 0x00, 0x00, 0x3A],
             "the empty SEMANTIC_LEVEL frame changed; tools/gate/fake_companion.py sends \
              the old bytes and its frames will now be dropped at the CRC check \
              rather than reaching the dispatch");
 
-        // One byte, out of range: exercises a non-zero length field too.
+        // One out-of-range byte, so the length field is not zero.
         let n = build_packet(PKT_SEMANTIC_LEVEL, &[200], &mut out);
         assert_eq!(&out[..n], &[0x43, 0x4C, 0x8B, 0x01, 0x00, 200, 0xA6],
             "the out-of-range SEMANTIC_LEVEL frame changed");
 
-        // The DEGRADE frame whose absent reason byte used to CLEAR containment.
+        // Empty DEGRADE: a missing reason used to clear containment.
         let n = build_packet(PKT_DEGRADE, &[], &mut out);
         assert_eq!(&out[..n], &[0x43, 0x4C, 0x8A, 0x00, 0x00, 0x7C],
             "the empty DEGRADE frame changed");
     }
 }
 
-// ── What a remote ActuatorCmd means ─────────────────────────────────────
-//
-// The kernel handles these frames in two places — the TCP companion link and the
-// UART bridge — and they were COPIES. When the emergency path was found to
-// last exactly one behaviour tick, the fix went into the TCP copy and the UART
-// copy kept the bug. `remote_actuation_from` is that decision extracted so
-// there is one of it.
-//
-// This module is the only coverage the UART side can have. Its transport is
-// `cfg(feature = "starfive")` and reads a UART that does not exist on QEMU's virt
-// machine (`bridge_is_ready()` is a literal `false` in every QEMU build), so
-// no scenario can drive it. The decision is testable; the wire waits for the
-// board, and this comment says so rather than letting a green suite imply
-// otherwise.
-// ── A packet handler must not busy-wait ───────────────────────────────────
-//
-// `payload_cam_trigger` held the shutter line high with
-// `while get_time() - start < 500_000 {}` — 50 ms — and its caller is the
-// `PKT_PAYLOAD` arm of `behavior_task`'s dispatch loop. An 11-byte frame, and
-// the loop consumes every frame coalesced into one 256-byte read: 23 of them
-// bought 1.15 s of stall on the hart that runs L0, per read. The pulse is a
-// deadline now, retired by `payload_tick` on a later pass of the same loop.
+// The UART bridge is `cfg(feature = "starfive")` and is not on QEMU, so only the decision is tested here.
+// A camera trigger used to spin for 50 ms inside the payload dispatch; 23 coalesced frames stalled L0 for 1.15 s.
 #[cfg(test)]
 mod cam_trigger_does_not_spin {
     use super::payload::{
@@ -3220,17 +2607,10 @@ mod cam_trigger_does_not_spin {
     };
     use azos_drv_gpio::gpio::gpio_read;
 
-    /// **The property that removes the peer's leverage**, and it needs no
-    /// clock: a second trigger arriving in the same dispatch loop — which is
-    /// what a coalesced flood IS — is refused rather than costing another
-    /// pulse. The first one raised the line and returned immediately.
+    /// A second trigger in the same dispatch loop, which is what a coalesced flood is, must not buy another pulse.
     #[test]
     fn a_second_trigger_inside_the_pulse_is_refused() {
-        // The pulse is timed by the shim clock, which this test read live:
-        // a thread descheduled for 50 ms on a loaded host retired the pulse
-        // before the last two assertions, and a recorder test pinning the
-        // clock (`flight_recorder::begin`) moved it by years. Hold the lock
-        // the clock's other writers hold and pin it here instead.
+        // The shim clock is shared. A descheduled thread or another test's pin would retire the pulse early.
         use azos_drv_irqchip::clint;
         let _g = super::envelope::serial();
         const T0: u64 = 1_000_000;
@@ -3245,12 +2625,12 @@ mod cam_trigger_does_not_spin {
         assert!(payload_cam_trigger_active(), "the pulse is still in flight");
         assert_eq!(gpio_read(PAYLOAD_GPIO_CAM_TRIGGER), 1,
                    "and a refused re-trigger must not drop the line either");
-        // One tick short of the width, `payload_tick` must NOT retire it.
+        // One tick short of the width, the pulse is still in flight.
         clint::set_test_time(T0 + CAM_TRIGGER_PULSE_TICKS - 1);
         payload_tick();
         assert!(payload_cam_trigger_active(),
                 "the pulse must last its full width, not until the next tick");
-        // At the width it does, and the line drops.
+
         clint::set_test_time(T0 + CAM_TRIGGER_PULSE_TICKS);
         payload_tick();
         assert!(!payload_cam_trigger_active(), "the pulse retires at its width");
@@ -3258,8 +2638,7 @@ mod cam_trigger_does_not_spin {
         clint::clear_test_time();
     }
 
-    /// The width itself, as a pure function, so the deadline arithmetic is
-    /// pinned without pinning the clock.
+    /// The width as a pure function, so the deadline arithmetic is pinned without pinning the clock.
     #[test]
     fn the_pulse_lasts_its_full_width() {
         assert!(!cam_pulse_is_done(1_000, 1_000), "not at the instant it starts");
@@ -3273,8 +2652,7 @@ mod cam_trigger_does_not_spin {
 
 #[cfg(test)]
 mod payload_refuses_while_latched {
-    //! `payload_exec` had no e-stop
-    //! check — a 12 V spray pump kept running through a latched e-stop.
+    //! A latched e-stop must refuse a payload command: a 12 V spray pump otherwise keeps running.
     use super::payload::{payload_exec, payload_spray_active};
     use super::companion_protocol::{PayloadCmd, PAYLOAD_TYPE_SPRAY, PAYLOAD_OFF};
     use super::safety::*;
@@ -3291,10 +2669,7 @@ mod payload_refuses_while_latched {
         PayloadCmd { payload_type: PAYLOAD_TYPE_SPRAY, channel: 0, value: PAYLOAD_OFF + 1, duration_ms: 0 }
     }
 
-    /// **RED before the fix** (reproduced by reverting `payload_exec`'s new
-    /// `estop_is_active()` check): `payload_exec(spray_on())` returned
-    /// `true` and the pump turned on while the latch held. See the agent
-    /// report for the exact captured output.
+    /// While the latch holds, a spray command is refused and the pump stays off.
     #[test]
     fn a_spray_command_is_refused_while_latched() {
         let _g = serial();
@@ -3304,22 +2679,18 @@ mod payload_refuses_while_latched {
         assert!(!payload_spray_active(), "the pump must not have been turned on");
     }
 
-    /// The positive half: with no violation, the SAME command is admitted.
+    /// With the latch released, the same command is admitted and turns the pump on.
     #[test]
     fn a_spray_command_is_admitted_once_released() {
         let _g = serial();
         reset();
         assert!(payload_exec(spray_on()), "with the latch released, the command must be admitted");
         assert!(payload_spray_active(), "and must actually turn the pump on");
-        // Leave the pump as this test found it able to leave it: off.
+
         assert!(super::payload::payload_spray(false));
     }
 
-    /// The seam every e-stop source's `latch_and_stop` calls must physically
-    /// stop an ALREADY-RUNNING pump, not just refuse the next command.
-    /// `crates/domains/robot/safety-core::actuation::latch_and_stop` itself is not pulled
-    /// into this crate, so this exercises the pump-stop half it calls
-    /// directly, alongside `estop_activate` standing in for the latch half.
+    /// The stop seam must cut a pump that is already running, not only refuse the next command.
     #[test]
     fn payload_emergency_stop_turns_an_already_running_pump_off() {
         let _g = serial();
@@ -3338,9 +2709,7 @@ mod payload_panic_stop {
     use super::companion_protocol::{PayloadCmd, PAYLOAD_TYPE_SPRAY, PAYLOAD_OFF};
     use super::safety::*;
 
-    /// **Canary** (`payload-panic-lock-canary`): the panic stop takes the GPIO
-    /// lock like the normal one, waits behind the stalled holder and leaves the
-    /// pump on.
+    /// **Canary** (`payload-panic-lock-canary`): the panic stop takes the GPIO lock, waits, and leaves the pump on.
     #[test]
     fn the_panic_stop_cuts_the_pump_while_the_gpio_lock_is_held() {
         let _g = super::flight_recorder::begin(0);
@@ -3361,14 +2730,13 @@ mod payload_panic_stop {
 
 #[cfg(test)]
 mod payload_write_ahead {
-    //! A payload command is an effect: the gate is asked first and the device
-    //! is written as its op.
+    //! A payload command is an effect: the gate is asked first, and the device write is its op.
     use super::payload::*;
     use super::companion_protocol::*;
     use super::safety::*;
     use std::sync::Mutex;
 
-    /// `(payload type, value, toward_safe, the pump line's level when asked)`.
+    /// `(payload type, value, toward_safe, pump-line level when asked)`.
     static SEEN: Mutex<Vec<(u8, u8, bool, i32)>> = Mutex::new(Vec::new());
     static REFUSE: Mutex<bool> = Mutex::new(false);
 
@@ -3401,8 +2769,7 @@ mod payload_write_ahead {
         PayloadCmd { payload_type, channel: 0, value, duration_ms: 0 }
     }
 
-    /// The recorder's guard, which holds `envelope::serial()` too: the latch
-    /// and the logger's queues are shared with the e-stop and logger tests.
+    /// Holds the recorder guard, and so `envelope::serial()`: the latch and the logger queues are shared.
     fn fresh() -> super::flight_recorder::RecorderGuard {
         let g = super::flight_recorder::begin(0);
         estop_release(ReleaseAuthority::for_test());
@@ -3411,9 +2778,8 @@ mod payload_write_ahead {
         g
     }
 
-    /// **Canary** (`payload-ungated-canary`): the write runs before the gate
-    /// is asked, so the pump line is already high when the gate sees the
-    /// command.
+    /// **Canary** (`payload-ungated-canary`): the write runs before the gate is asked,
+    /// so the pump line is already high.
     #[test]
     fn a_payload_write_is_the_gates_op_and_runs_after_the_ask() {
         let _g = fresh();
@@ -3425,7 +2791,7 @@ mod payload_write_ahead {
         assert_eq!(azos_drv_gpio::gpio::gpio_read(PAYLOAD_GPIO_SPRAY), 1);
     }
 
-    /// A refusal leaves the actuator untouched and reports it.
+    /// A refusal leaves the actuator untouched.
     #[test]
     fn a_refused_payload_command_writes_nothing() {
         let _g = fresh();
@@ -3438,8 +2804,8 @@ mod payload_write_ahead {
         assert_eq!(payload_gripper_pos(), 0, "the gripper must not have moved");
     }
 
-    /// Pump off and the gripper at rest are toward the safe state; everything
-    /// else is reversible. An unknown type never reaches the gate.
+    /// Pump off and the gripper at rest are toward safe; anything else is not.
+    /// An unknown type never reaches the gate.
     #[test]
     fn only_the_pump_off_and_the_gripper_at_rest_are_safe() {
         let _g = fresh();
@@ -3453,8 +2819,7 @@ mod payload_write_ahead {
         assert_eq!(safe, vec![true, true, false, false]);
     }
 
-    /// **A stop stays drivable under the latch.** Pump off and the gripper to
-    /// rest run (as Safe effects); pump on and a gripper move are refused.
+    /// Pump off and the gripper to rest still run under the latch; pump on and a gripper move are refused.
     /// Canary `payload-latch-blocks-safe-canary`: the latch refuses them all.
     #[test]
     fn a_payload_command_toward_safe_runs_under_the_latch() {
@@ -3473,8 +2838,7 @@ mod payload_write_ahead {
         estop_release(ReleaseAuthority::for_test());
     }
 
-    /// The latch refuses before the gate is asked: no record for a command
-    /// that cannot happen.
+    /// The latch refuses before the gate is asked, so a command that cannot happen leaves no record.
     #[test]
     fn the_latch_refuses_before_the_gate_is_asked() {
         let _g = fresh();
@@ -3496,11 +2860,8 @@ mod estop_release_race {
         *PROBED.lock().unwrap() = Some((estop_is_active(), estop_cleared_at()));
     }
 
-    /// **The release's stamp is published before the latch bit drops.** The
-    /// drivetrain loop that sees the latch down must also see a stamp newer
-    /// than the release began, or it applies a command from before it. The
-    /// probe runs between the stamp and the clear: the latch is still armed
-    /// and the stamp is already the release's.
+    /// The stamp is published before the latch bit drops, or a loop that sees the latch down applies a stale command.
+    /// The probe runs between the two: the latch still holds and the stamp is already the release's.
     /// Canary `estop-stamp-after-canary`: the stamp follows the clear.
     #[test]
     fn a_release_is_stamped_before_the_latch_reads_clear() {
@@ -3520,11 +2881,8 @@ mod estop_release_race {
     }
 
     // REQ: SC-ESTOP-004
-    /// **A warrant clears only the arming it was checked against.** The word
-    /// is read before the verify window; a latch from any source inside it
-    /// makes the release fail and leaves the latch armed.
-    /// Canary `estop-release-race-canary`: the release clears the current
-    /// arming whatever was seen.
+    /// A warrant clears only the arming it was checked against; a latch taken inside the verify window stays armed.
+    /// Canary `estop-release-race-canary`: the release clears the current arming whatever was seen.
     #[test]
     fn a_release_does_not_clear_a_latch_taken_after_it_was_checked() {
         let _g = super::flight_recorder::begin(0);
@@ -3542,101 +2900,22 @@ mod estop_release_race {
     }
 }
 
-// The ESC driver and the pure rule the flight mixer's writes obey: the real files.
-#[allow(dead_code)]
+
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported module")]
 #[cfg(test)]
 #[path = "../../../../crates/drivers/rc-esc/src/esc.rs"]
 mod esc;
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported module")]
 #[cfg(test)]
 #[path = "../../../../crates/domains/robot/safety-core/src/esc_rule.rs"]
 mod esc_rule;
 
 #[cfg(test)]
-mod esc_arm_follows_flight {
-    //! The console arms the ESCs only when the flight controller accepted the
-    //! arm; the controller refuses while the e-stop latch holds.
-    use super::esc::*;
-    use super::esc_rule::arm_escs_if_accepted;
-    use super::safety::*;
-
-    fn outputs_on() -> usize {
-        (0..4).filter(|&c| azos_drv_actuator::pwm::pwm_enabled(c)).count()
-    }
-
-    fn console_arm() -> bool {
-        arm_escs_if_accepted(!estop_is_active(), esc_arm, estop_is_active, esc_disarm)
-    }
-
-    fn arm_as_the_latch_lands() {
-        esc_arm();
-        estop_activate();
-    }
-
-    fn start() {
-        estop_release(ReleaseAuthority::for_test());
-        esc_init(4);
-        esc_disarm();
-    }
-
-    /// **Canary** (`esc-arm-unconditional-canary`): the ESCs arm whatever the
-    /// controller answered.
-    #[test]
-    fn arm_under_latch_is_refused() {
-        let _g = super::envelope::serial();
-        start();
-        estop_activate();
-        assert!(!console_arm(), "the controller must refuse under the latch");
-        assert_eq!(outputs_on(), 0, "no PWM output may be enabled");
-        assert!(!esc_is_armed());
-        let shell = include_str!("../../../../crates/domains/robot/safety-core/src/console.rs");
-        assert!(!shell.contains("esc::esc_arm();"), "the console arms the ESCs unconditionally");
-        estop_release(ReleaseAuthority::for_test());
-    }
-
-    /// **Canary** (`esc-arm-recheck-canary`): the latch is not read again
-    /// after the ESCs arm.
-    #[test]
-    fn latch_during_arm_disarms() {
-        let _g = super::envelope::serial();
-        start();
-        assert!(!estop_is_active());
-        let armed = arm_escs_if_accepted(true, arm_as_the_latch_lands, estop_is_active, esc_disarm);
-        assert!(!armed, "an arm that raced the latch is refused");
-        assert_eq!(outputs_on(), 0, "no PWM output may stay enabled");
-        assert!(!esc_is_armed());
-        estop_release(ReleaseAuthority::for_test());
-    }
-
-    #[test]
-    fn arm_enables_outputs_at_zero() {
-        let _g = super::envelope::serial();
-        start();
-        assert!(console_arm());
-        assert_eq!(outputs_on(), 4);
-        assert!((0..4).all(|c| azos_drv_actuator::pwm::pwm_duty_pct(c) == Some(0)));
-        assert!(esc_is_armed());
-        esc_disarm();
-    }
-
-    #[test]
-    fn disarm_disables_outputs() {
-        let _g = super::envelope::serial();
-        start();
-        assert!(console_arm());
-        esc_disarm();
-        assert_eq!(outputs_on(), 0);
-        assert!(!esc_is_armed());
-        esc_disarm();
-        assert_eq!(outputs_on(), 0, "and a second disarm changes nothing");
-    }
-}
+mod esc_arm;
 
 #[cfg(test)]
 mod esc_guards {
-    //! The flight mixer's ESC writes: a channel a wheel owns is refused, the
-    //! installed gate chooses the throttle, the halt rule and the envelope
-    //! clamp it, and a move past the record step is a new record.
+    //! A wheel's PWM channel is refused, the gate and the envelope choose the throttle, and a step is a new record.
     use super::esc::*;
     use super::esc_rule::*;
 
@@ -3645,7 +2924,7 @@ mod esc_guards {
     }
 
     fn wheels_on_0_and_1() {
-        // The robot's own map: wheel 0 on PWM channel 0, wheel 1 on channel 1.
+        // Wheel 0 owns PWM channel 0 and wheel 1 owns channel 1.
         assert_eq!(azos_robot::motor_init(0, 0, 0, 1), 0);
         assert_eq!(azos_robot::motor_init(1, 1, 2, 3), 0);
         set_wheel_channel_probe(azos_robot::motor_real::pwm_channel_is_wheel);
@@ -3661,8 +2940,7 @@ mod esc_guards {
         clear_hooks_for_test();
     }
 
-    /// **Canary** (`esc-wheel-channel-canary`): the refusal is skipped, so a
-    /// throttle lands on the compare register wheel 0 drives.
+    /// **Canary** (`esc-wheel-channel-canary`): the refusal is skipped, so a throttle lands on wheel 0's channel.
     #[test]
     fn a_throttle_on_a_wheels_channel_is_refused() {
         let _g = super::envelope::serial();
@@ -3681,9 +2959,7 @@ mod esc_guards {
         done();
     }
 
-    /// **Arming and disarming leave a wheel's channel alone.** A disarm that
-    /// disables channel 0 (wheel 0's) leaves the wheel dead after the release,
-    /// since only `motor_init` enables it.
+    /// A disarm that disables a wheel's channel leaves the wheel dead: only `motor_init` enables it.
     /// Canary `esc-disarm-wheel-canary`: arm and disarm treat every channel alike.
     #[test]
     fn a_disarm_leaves_a_wheels_pwm_channel_enabled() {
@@ -3700,9 +2976,7 @@ mod esc_guards {
         clear_hooks_for_test();
     }
 
-    /// **The panic disarm leaves every ESC output disabled at 0 %, and a
-    /// wheel's channel as it was.** Not only the duty: a zero duty with the
-    /// enable still set restarts on the next configuration write.
+    /// Panic disarm disables every ESC output, not only the duty: an enable left set restarts on the next write.
     /// Canary `esc-disarm-panic-enabled-canary`: the panic disarm skips the disable.
     #[test]
     fn panic_disarm_disables_outputs() {
@@ -3725,9 +2999,8 @@ mod esc_guards {
         clear_hooks_for_test();
     }
 
-    /// **A refused throttle is reported, not swallowed.** The mixer flies on
-    /// this answer. Canary `esc-refusal-silent-canary`: every write reports
-    /// success.
+    /// A refused throttle is reported, because the mixer flies on that answer.
+    /// Canary `esc-refusal-silent-canary`: every write reports success.
     #[test]
     fn a_refused_throttle_reports_the_refusal() {
         let _g = super::envelope::serial();
@@ -3743,7 +3016,7 @@ mod esc_guards {
         clear_hooks_for_test();
     }
 
-    /// The gate decides the throttle the write carries and whether it happens.
+    /// The installed gate chooses the throttle the write carries, and can refuse the write.
     #[test]
     fn the_installed_gate_chooses_and_can_refuse_the_throttle() {
         let _g = super::envelope::serial();
@@ -3765,8 +3038,7 @@ mod esc_guards {
         done();
     }
 
-    /// **Canary** (`esc-disarm-print-canary`): the disarm the latch runs
-    /// prints on the console, which takes the UART lock.
+    /// **Canary** (`esc-disarm-print-canary`): the disarm the latch runs prints, which takes the UART lock.
     #[test]
     fn the_disarm_the_latch_runs_takes_no_console_lock() {
         let _g = super::envelope::serial();
@@ -3777,7 +3049,7 @@ mod esc_guards {
         assert!(!esc_is_armed());
     }
 
-    /// **Canary** (`esc-halt-canary`): the halt rule is ignored.
+    /// **Canary** (`esc-halt-canary`): the halt rule is ignored, so a halted throttle is not forced to zero.
     #[test]
     fn a_halted_throttle_is_zero_and_the_envelope_caps_the_rest() {
         assert_eq!(esc_allowed_tenths(800, true, 100), 0);
@@ -3787,7 +3059,7 @@ mod esc_guards {
         assert_eq!(esc_allowed_tenths(1000, false, 250), 1000, "an envelope past 100 % is 100 %");
     }
 
-    /// **Canary** (`esc-record-canary`): nothing past the step is recorded.
+    /// **Canary** (`esc-record-canary`): nothing past the step is recorded, so a flutter and a real move look alike.
     #[test]
     fn a_move_past_the_record_step_is_recorded_and_a_flutter_is_not() {
         assert!(esc_needs_record(0, 10), "leaving zero");
@@ -3799,23 +3071,15 @@ mod esc_guards {
     }
 }
 
-// ── A refused e-stop clear must not be an unmetered durable write ──────────
-//
-// Found, same audit. `PKT_MODE` with any id other than the reset
-// one, while the e-stop is armed, is refused — and used to cost a synchronous
-// flight-recorder flush and a console line EVERY TIME, for a frame that
-// changes no state. Seven bytes on the wire, 36 of them per 256-byte read.
-// The identical defect on the ring-3 path was already closed, with the
-// argument written out in `ring3_estop`; this is its remote twin.
+// A refused clear used to flush the recorder on every frame. Seven bytes, and 36 of them fit in one read.
 #[cfg(test)]
 mod refused_estop_clears_are_metered {
     use super::estop::refusal_is_worth_recording;
 
-    /// The pure half. The stateful half is one `fetch_add` over this in
-    /// `safety::note_refused_estop_clear`, reset wherever the latch changes.
+    /// The pure half. The counter around it resets wherever the latch changes.
     #[test]
     fn the_first_and_then_powers_of_ten_are_recorded() {
-        // `prior` is the count BEFORE this refusal, so `prior = 0` is the 1st.
+        // `prior` is the count before this refusal, so 0 is the first.
         assert!(refusal_is_worth_recording(0), "the first refusal is information");
         for prior in 1..9u32 {
             assert!(!refusal_is_worth_recording(prior),
@@ -3831,11 +3095,8 @@ mod refused_estop_clears_are_metered {
         assert!(!refusal_is_worth_recording(u32::MAX), "no overflow, no panic");
     }
 
-    /// **The property is the BOUND**, not which particular ordinals pass: a
-    /// peer that keeps sending must not be able to make the recorder write
-    /// more than a handful of times however long it keeps going. Asserted as a
-    /// count over a run of 100 000 refusals, which is what a rate limiter
-    /// would fail — one per second over a 45 s scenario is 45 records.
+    /// A peer that keeps sending must not make the recorder write more than a handful of times.
+    /// Counted over 100 000 refusals: one per second for 45 s would be 45 records.
     #[test]
     fn a_flood_costs_a_bounded_number_of_records() {
         let n = (0..100_000u32).filter(|p| refusal_is_worth_recording(*p)).count();
@@ -3844,15 +3105,8 @@ mod refused_estop_clears_are_metered {
     }
 }
 
-// ── A ring-3 re-latch after an operator clear is attributable ──────────────
-//
-// Only `MODE_ID_ESTOP_RESET` clears the latch, and `ring3_estop`
-// early-returns only while it holds — so a ring-3 program can latch again the
-// instant an operator clears it. That must stay a stop (a stop is never
-// refused), but the record wrote action 4, shared with a refused clear, and
-// `detail = 0`: it could not say which program did it, nor that it undid a
-// clear. `ring3_estop` in `crates/domains/robot/safety-core/src/actuation.rs` now writes
-// what `safety::ring3_estop_record` returns.
+// A ring-3 program can latch again the instant an operator clears. The stop stays, and the record must name the task
+// and say that it undid a clear, instead of sharing action 4 with a refused clear.
 #[cfg(test)]
 mod ring3_relatch_is_attributed {
     use super::estop::relatched_within_window;
@@ -3862,7 +3116,7 @@ mod ring3_relatch_is_attributed {
         super::envelope::serial()
     }
 
-    /// The pure half, at both edges of the window and on the sentinels.
+    /// Both edges of the window, and the sentinels: never-cleared, and a clear that comes after the stop.
     #[test]
     fn the_window_is_inclusive_and_starts_at_the_clear() {
         assert!(!relatched_within_window(0, 5, 10), "never cleared is never a re-latch");
@@ -3872,9 +3126,8 @@ mod ring3_relatch_is_attributed {
         assert!(!relatched_within_window(100, 99, 10), "a clear after the stop released it");
     }
 
-    /// **The stateful half.** An operator clear stamps the latch, and a ring-3
-    /// stop inside the window says so with the tid; one tick past it, only the
-    /// tid. The action code is its own, not the refused clear's 4.
+    /// An operator clear stamps the latch. A ring-3 stop inside the window sets the re-latch bit and names the task.
+    /// One tick past it, only the task. The action is not the refused clear's 4.
     #[test]
     fn a_clear_is_stamped_and_a_ring3_stop_inside_the_window_says_so() {
         let _g = serial();
@@ -3893,9 +3146,8 @@ mod ring3_relatch_is_attributed {
                    "a tid cannot forge the re-latch bit");
     }
 
-    /// **A clear is spent when the latch arms again.** The stamp says "an operator clear is in effect"; it used
-    /// to survive any number of stops, so a ring-3 stop within 10 s of a clear
-    /// that ANOTHER source had already answered was recorded as undoing it.
+    /// Arming the latch spends the operator clear.
+    /// Otherwise a later ring-3 stop is recorded as undoing a clear another source already answered.
     #[test]
     fn arming_the_latch_again_spends_the_operator_clear() {
         let _g = serial();
@@ -3914,13 +3166,9 @@ mod ring3_relatch_is_attributed {
 }
 
 
-// ── The e-stop latch survives a reset ──────────────────────────────────────
-//
-// Boot reads the last `SAFETY_ESTOP` in the durable
-// record and starts latched if the previous session ended latched, or if a log
-// file exists and cannot be read. Every boot opens serial 0 with TRUNCATE, so
-// the kernel runs this before `logger_init`; these tests hand the decision every
-// shape of disk it has to read correctly.
+// Boot reads the last `SAFETY_ESTOP` and starts latched if the previous session ended latched,
+// or if a log cannot be read.
+// Replay seeds the next serial before `logger_init` opens a file.
 #[cfg(test)]
 mod estop_latch_survives_a_reset {
     use super::logger::*;
@@ -3938,8 +3186,7 @@ mod estop_latch_survives_a_reset {
         record(LOG_EVT_SAFETY_VIOLATION, SAFETY_ESTOP, action)
     }
 
-    /// A file of version 1: the 16-byte header, then records, and no state
-    /// snapshot, so a replay reads past it.
+    /// A version-1 file: the 16-byte header, then records, and no state snapshot.
     fn file(records: &[[u8; LOG_RECORD_SIZE]]) -> Vec<u8> {
         let mut v = Vec::new();
         v.extend_from_slice(LOG_FILE_MAGIC);
@@ -3951,8 +3198,8 @@ mod estop_latch_survives_a_reset {
         v
     }
 
-    /// A file as the recorder writes it now: session `serial`, opening with
-    /// the state `carried` (the header counts it), then `records`.
+    /// A file as the recorder writes it: session `serial`, opening state in `carried`
+    /// (the header counts it), then records.
     fn state_file(serial: u32, carried: &[[u8; LOG_RECORD_SIZE]], records: &[[u8; LOG_RECORD_SIZE]]) -> Vec<u8> {
         let mut v = Vec::new();
         v.extend_from_slice(LOG_FILE_MAGIC);
@@ -3977,8 +3224,7 @@ mod estop_latch_survives_a_reset {
         out
     }
 
-    /// A file the recorder closed by rotation: `records`, then actuator records
-    /// up to the rotation size.
+    /// A file closed by rotation: `records`, then actuator records up to the rotation size.
     fn rotated(records: &[[u8; LOG_RECORD_SIZE]]) -> Vec<u8> {
         let mut v = file(records);
         let filler = record(LOG_EVT_ACTUATOR_CMD, 0, 0);
@@ -3994,7 +3240,7 @@ mod estop_latch_survives_a_reset {
         size_fails_at: Option<u32>,
         read_fails: bool,
         open: Option<(usize, usize)>,
-        /// Every serial `open` was called on, in order.
+        /// Every serial `open` was called with, in order.
         opened: Vec<u32>,
         /// Directory lookups (`size`).
         sizes: usize,
@@ -4033,8 +3279,7 @@ mod estop_latch_survives_a_reset {
             }
             let (idx, pos) = self.open.ok_or(LogStorageError::Unavailable)?;
             let bytes = self.files[idx].as_ref().unwrap();
-            // Short on purpose: the seam promises `Ok(0)` only at end of file,
-            // not full reads, and a reader that assumed them would misframe.
+            // Short on purpose: the seam promises `Ok(0)` only at end of file, and a full-read assumption misframes.
             let n = buf.len().min(bytes.len() - pos).min(100);
             buf[..n].copy_from_slice(&bytes[pos..pos + n]);
             self.open = Some((idx, pos + n));
@@ -4074,16 +3319,14 @@ mod estop_latch_survives_a_reset {
                    "cleared, then stopped again");
     }
 
-    /// Action 4 is a REFUSED clear, and in records written before the ring-3
-    /// stop had its own code, the ring-3 stop too. Both are written only while
-    /// the latch holds, so both mean latched.
+    /// Action 4 is a refused clear, and also an old ring-3 stop from before that stop had its own code.
+    /// Both are written only while the latch holds, so both mean latched.
     #[test]
     fn a_refused_clear_leaves_the_latch_armed() {
         assert_eq!(boot(vec![Some(file(&[estop(0), estop(4)]))]), BootLatch::Armed(4));
     }
 
-    /// The ring-3 stop's own code must latch like every other stop — above
-    /// all the one that re-latches straight after an operator clear.
+    /// The ring-3 stop's own code latches like every other stop, including one straight after an operator clear.
     #[test]
     fn a_ring3_stop_after_a_clear_restores_latched() {
         let ring3 = super::safety::ESTOP_ACTION_RING3;
@@ -4091,8 +3334,7 @@ mod estop_latch_survives_a_reset {
         assert_eq!(boot(vec![Some(file(&[estop(3), estop(ring3)]))]), BootLatch::Armed(ring3));
     }
 
-    /// A dead motor commander's SAFE STOP (action 14) is recorded and
-    /// never latches, so the next boot reads the record before it.
+    /// A dead commander's safe stop is recorded and never latches, so the next boot still reads the record before it.
     #[test]
     fn a_commander_lost_record_neither_latches_nor_releases() {
         let lost = super::safety::ESTOP_ACTION_COMMANDER_LOST;
@@ -4102,8 +3344,7 @@ mod estop_latch_survives_a_reset {
         assert_eq!(super::safety::commander_lost_detail(0x1234, 0b10), 0x0200_1234);
     }
 
-    /// The self-check's synthetic record is neither a stop nor a clear, so it
-    /// must not change what the record before it said.
+    /// The self-check record is neither a stop nor a clear, so it leaves the record before it unchanged.
     #[test]
     fn the_self_check_record_is_neither_a_stop_nor_a_clear() {
         assert_eq!(boot(vec![Some(file(&[estop(0), estop(7)]))]), BootLatch::Armed(0));
@@ -4111,8 +3352,7 @@ mod estop_latch_survives_a_reset {
         assert_eq!(boot(vec![Some(file(&[estop(7)]))]), BootLatch::Released);
     }
 
-    /// A restore writes action 5. A second reset before anyone clears it must
-    /// read that as latched too, or the latch survives exactly one power cycle.
+    /// A restore writes action 5, and a second reset before a clear must still read latched.
     #[test]
     fn the_restore_record_survives_a_second_reset() {
         assert_eq!(estop_action_latches(ESTOP_ACTION_RESTORED), Some(true));
@@ -4120,8 +3360,7 @@ mod estop_latch_survives_a_reset {
                    BootLatch::Armed(ESTOP_ACTION_RESTORED));
     }
 
-    /// Only `SAFETY_ESTOP` records count. Other records carry a 2 and a 3 in the
-    /// same two bytes — a degrade to level 3, a mode change from 2 to 3.
+    /// Only `SAFETY_ESTOP` records count. A degrade to level 3 and a mode change from 2 to 3 use those same bytes.
     #[test]
     fn only_estop_records_are_read() {
         let degrade_to_3 = record(LOG_EVT_SAFETY_VIOLATION, SAFETY_DEGRADE, 3);
@@ -4147,26 +3386,15 @@ mod estop_latch_survives_a_reset {
         assert!(BootLatch::Unreadable.latches());
     }
 
-    /// A crash between `open` and the
-    /// header write leaves an empty file at the tail serial. Under the
-    /// contiguous-serial scheme (`logger_seed_next_serial`) this is no
-    /// longer evidence that a record was destroyed — nothing before this
-    /// boot's aborted attempt was ever truncated — so it must not fail
-    /// safe on its own. The walk falls back to the file below the empty
-    /// one, and that file's own record decides.
-    ///
-    /// Before this decision, every session started at serial 0 and this
-    /// exact byte pattern (`Vec::new()` at the tail) meant "THIS session's
-    /// own record was erased mid-open", which had to fail `Unreadable`.
+    /// An empty file at the tail serial is an aborted open, not a destroyed record, so the walk uses the file below it.
     #[test]
     fn a_crash_before_the_tail_files_header_falls_back_to_the_file_below_it() {
         assert_eq!(boot(vec![Some(file(&[estop(2)])), Some(Vec::new())]),
                    BootLatch::Armed(2));
     }
 
-    /// Past the first read: the scan pulls sixteen records at a time through a
-    /// seam that may return short, so a stop hundreds of records in must still
-    /// be seen, and a clear after it must still win.
+    /// The scan pulls sixteen records at a time and the seam may return short.
+    /// A stop deep in the file is still seen, and a clear after it still wins.
     #[test]
     fn a_stop_deep_in_a_long_file_is_found() {
         let filler = record(LOG_EVT_ACTUATOR_CMD, 0, 0);
@@ -4185,46 +3413,27 @@ mod estop_latch_survives_a_reset {
         assert_eq!(boot(vec![Some(f)]), BootLatch::Armed(2));
     }
 
-    /// The stop was recorded, then the session rotated and wrote nothing else
-    /// about it: the newest file holds no e-stop, the one before it does.
+    /// After rotation the newest file holds no e-stop, and the stop in the file before it still counts.
     #[test]
     fn a_stop_in_an_older_file_of_the_same_session_still_counts() {
         assert_eq!(boot(vec![Some(rotated(&[estop(2)])), Some(file(&[]))]),
                    BootLatch::Armed(2));
     }
 
-    /// Boot numbering is now contiguous
-    /// across reboots, never reset to 0 (`logger_seed_next_serial`), so
-    /// there is no such thing as a "stale file an older, longer session
-    /// left above the tail" any more — every file up to the tail belongs to
-    /// THIS lineage's own history, in order, and the newest one that
-    /// decides still wins.
-    ///
-    /// Before this decision the premise here was the opposite: every
-    /// session started at 0, so a file above where THIS session's own
-    /// rotation reached had to be left by an earlier, longer-running
-    /// session and was never opened at all.
+    /// Serials stay contiguous across reboots, so every file up to the tail is this lineage,
+    /// and the newest decision wins.
     #[test]
     fn boot_numbering_is_contiguous_across_reboots_not_reset_to_zero() {
         let mut d = Disk::of(vec![
-            Some(file(&[estop(0), estop(3)])), // an earlier boot: stopped, cleared
-            Some(file(&[estop(2)])),           // the next boot: stopped again
+            Some(file(&[estop(0), estop(3)])),
+            Some(file(&[estop(2)])),
         ]);
         assert_eq!(replay_boot_latch(&mut d), BootLatch::Armed(2));
-        // The newest file alone already decides the LATCH, but `replay_boot`
-        // (which `replay_boot_latch` wraps) also looks for a release-nonce
-        // floor, and neither file has one, so the walk continues down to
-        // serial 0 before giving up on that second answer — see
-        // `replay_boot`'s own doc for why this cost is accepted.
+        // The newest file decides the latch. The walk continues because neither file has a release-nonce floor.
         assert_eq!(d.opened, vec![1, 0]);
     }
 
-    /// The newest file holding a stop or a clear decides the LATCH, so that
-    /// answer stops there — but `replay_boot` (which `replay_boot_latch`
-    /// wraps) also walks for a release-nonce floor and none of these three
-    /// files has one, so the walk continues to serial 0 before giving up on
-    /// that second answer. See `replay_boot`'s own doc for why this cost is
-    /// accepted rather than stopping the whole walk at the latch decision.
+    /// The newest stop or clear decides the latch, but the walk continues to serial 0 when no file has a nonce floor.
     #[test]
     fn the_scan_stops_at_the_newest_file_that_decides() {
         let mut d = Disk::of(vec![
@@ -4236,10 +3445,7 @@ mod estop_latch_survives_a_reset {
         assert_eq!(d.opened, vec![2, 1, 0]);
     }
 
-    /// A lineage of `n` files, each opening with the state it carried: the
-    /// stop of file 10 is carried into every file after it, the clear in file
-    /// `clear_at` (if any) into every file after that, and the nonce 41 from
-    /// file 20 on.
+    /// `n` files. File 10's stop is carried forward, a clear at `clear_at` ends it, and nonce 41 starts at file 20.
     fn lineage(n: u32, clear_at: Option<u32>) -> Vec<Option<Vec<u8>>> {
         (0..n)
             .map(|i| {
@@ -4263,14 +3469,10 @@ mod estop_latch_survives_a_reset {
             .collect()
     }
 
-    /// **The boot reads the newest file, not the history.** A stop in file 10,
-    /// carried into each file after it, with 300 files on the medium: the
-    /// latch and the nonce floor come from the newest file alone, and the
-    /// directory is probed `O(log n)` times, not 300.
-    ///
-    /// **Canary.** Ignore `FileScan::snapshot` in `replay_boot` (never end the
-    /// walk at a snapshot): the walk reads 64 files, red. Probe `0..` in
-    /// `replay_tail_serial`: `sizes` is 300, red.
+    /// Latch and nonce floor come from the newest of 300 files,
+    /// and the directory is probed a handful of times, not 300.
+    /// **Canary.** Ignore `FileScan::snapshot` in `replay_boot`: the walk reads 64 files, red.
+    /// **Canary.** Probe `0..` in `replay_tail_serial`: `sizes` is 300, red.
     #[test]
     fn a_long_history_costs_one_file_and_a_few_lookups() {
         let mut d = Disk::of(lineage(300, None));
@@ -4280,12 +3482,8 @@ mod estop_latch_survives_a_reset {
         assert!(d.sizes <= 2 * 9 + 2, "{} lookups", d.sizes);
     }
 
-    /// The clear that ended the stop is the newest decision: later files
-    /// carry no stop, and the walk does not go back to the file that has it.
-    ///
-    /// **Canary.** Carry the latch regardless of `LATCH_CARRY` clearing on a
-    /// release (never `store(0)` in `latch_carry_note`): see the logger-level
-    /// test below.
+    /// The clear is the newest decision, so the walk does not go back to the older stop.
+    /// The writer side is exercised by `a_rotation_after_a_clear_carries_no_latch`.
     #[test]
     fn a_clear_is_not_undone_by_an_older_stop() {
         let mut d = Disk::of(lineage(300, Some(12)));
@@ -4294,12 +3492,9 @@ mod estop_latch_survives_a_reset {
         assert_eq!(d.opened, vec![299]);
     }
 
-    /// Files without a snapshot older than the walk's bound cannot rule a stop
-    /// out: the latch is held rather than guessed released.
-    ///
-    /// **Canary.** Drop the `REPLAY_MAX_FILES` arm of `replay_boot`: the walk
-    /// reaches the stop in file 0, `Armed(2)`, which is also the right answer
-    /// but at a cost of 100 files: the `opened` bound is red.
+    /// Files without a snapshot cannot rule a stop out, so the latch is held rather than guessed released.
+    /// **Canary.** Drop the `REPLAY_MAX_FILES` arm of `replay_boot`: the walk reaches file 0,
+    /// `Armed(2)` at a cost of 100 files, so the `opened` bound is red.
     #[test]
     fn a_run_of_files_without_a_snapshot_is_bounded_and_fails_safe() {
         let mut files: Vec<Option<Vec<u8>>> = (0..100).map(|_| Some(file(&[]))).collect();
@@ -4310,14 +3505,9 @@ mod estop_latch_survives_a_reset {
         assert_eq!(d.opened.len() as u32, REPLAY_MAX_FILES);
     }
 
-    /// Past the wrap the names are two laps of one sequence: the newest file is
-    /// the one the serial in the headers says, whatever its name, and an older
-    /// lap's stop is not read as the latest. 100 000 + 5 000 sessions, the
-    /// newest at name 4 999.
-    ///
-    /// **Canary.** Take the last name as the newest (the old tail rule): the
-    /// replay reads the older lap's file 99 999, `Armed(2)` and `next_serial`
-    /// 100 000, red on both.
+    /// Past the wrap the newest file is the one its header serial names, and an older lap's stop is not the latest.
+    /// **Canary.** Take the last name as the newest: the replay reads file 99 999,
+    /// `Armed(2)` and `next_serial` 100 000, red on both.
     #[test]
     fn after_the_wrap_the_newest_file_is_found_by_its_serial() {
         let w = LOG_SERIAL_WRAP;
@@ -4339,27 +3529,11 @@ mod estop_latch_survives_a_reset {
 
 #[cfg(test)]
 mod logger_serial_survives_a_reboot {
-    //! **the flight recorder must not
-    //! erase the previous session's records on every boot.** Before this
-    //! decision, `logger_init` always opened serial 0 with TRUNCATE
-    //! (`open_flags::TRUNCATE` in `kernel/src/boot/robot.rs`'s `KernelLogStorage`)
-    //! — this test proves boot 2's records land in a DIFFERENT file from
-    //! boot 1's, and that boot 1's file is byte-for-byte untouched by boot 2.
-    //!
-    //! Uses `log_storage_mock` directly (not `flight_recorder::begin`,
-    //! which resets the serial to 0 on every call — exactly the behaviour
-    //! under test) across two explicit `logger_init`/`logger_shutdown`
-    //! cycles standing in for two boots, with `replay_boot` — the same
-    //! function `boot_latch::apply` calls in the real kernel, over the
-    //! REAL `LogReplaySource` trait — deciding boot 2's starting serial in
-    //! between, exactly as a real reboot would.
+    //! Boot 2 must not truncate boot 1's file. `begin` resets the serial, so this drives two inits itself.
     use super::logger::*;
     use super::log_storage_mock as fsmock;
 
-    /// Reads back through `fsmock`'s recorded files by OPEN-CALL INDEX,
-    /// which this test's own two `logger_init` calls make identical to
-    /// serial number (boot 1 opens serial 0 first; nothing else opens
-    /// anything in this test).
+    /// Reads `fsmock` files by open-call index, which these two inits make identical to the serial.
     struct MockReplay;
     impl LogReplaySource for MockReplay {
         fn size(&mut self, serial: u32) -> Result<Option<u32>, LogStorageError> {
@@ -4371,10 +3545,7 @@ mod logger_serial_survives_a_reboot {
         }
         fn open(&mut self, _serial: u32) -> Result<(), LogStorageError> { Ok(()) }
         fn read(&mut self, _buf: &mut [u8]) -> Result<usize, LogStorageError> {
-            // Not exercised: this test only needs `replay_boot`'s
-            // `next_serial` answer (from `replay_tail_serial`, which uses
-            // `size` alone), not the latch decision, which is what would
-            // call `open`/`read`.
+            // Unused: this test only needs `next_serial`, which comes from `size`.
             Ok(0)
         }
         fn close(&mut self) {}
@@ -4382,21 +3553,8 @@ mod logger_serial_survives_a_reboot {
 
     #[test]
     fn boot_2_does_not_erase_boot_1s_actuator_record() {
-        let _g = super::flight_recorder::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        // Defensive: a preceding test under this same lock (any of them —
-        // it is process-wide) may have left `LOG_ACTIVE` true if it forgot
-        // its own `logger_shutdown()`. `logger_init()` below is a no-op on
-        // an already-active logger, which would silently reuse whatever
-        // file THAT test had open instead of opening "boot 1" fresh.
-        // Idempotent: a no-op when the logger is already inactive.
-        telemetry_on_ring_for_test(true);
-        logger_shutdown();
-        fsmock::reset();
-        set_serial_for_test(0);
-        logger_set_storage(&fsmock::STORAGE);
-
-        // ---- boot 1 ----
-        logger_seed_next_serial(0); // nothing to resume: a blank medium
+        let _g = super::flight_recorder::begin(0);
+        logger_seed_next_serial(0);
         logger_init().expect("boot 1 logger_init");
         log_actuator_cmd(0, 1 /* Backward */, 50, 0, 0);
         logger_flush().expect("boot 1 flush");
@@ -4407,7 +3565,7 @@ mod logger_serial_survives_a_reboot {
             "boot 1 must have written its record before boot 2 starts",
         );
 
-        // ---- boot 2: seed from a real scan, exactly like `boot_latch::apply` ----
+        // Boot 2 seeds from a real scan, the way the kernel does.
         let next_serial = replay_tail_serial(|s| MockReplay.size(s))
             .expect("scan must not fail on a medium with one clean file")
             .map_or(0, |tail| tail + 1);
@@ -4417,8 +3575,7 @@ mod logger_serial_survives_a_reboot {
         log_actuator_cmd(0, 0 /* Forward */, 0, 0, 0);
         logger_flush().expect("boot 2 flush");
 
-        // The property: boot 1's file is a DIFFERENT file, and it still
-        // holds exactly what boot 1 wrote to it — nothing opened it again.
+        // Boot 1's file is a different file, and nothing opened it again.
         assert_eq!(fsmock::file_count(), 2, "boot 2 must open a NEW file, not reopen serial 0");
         assert_eq!(
             fsmock::file_bytes(0), boot1_bytes,
@@ -4430,16 +3587,8 @@ mod logger_serial_survives_a_reboot {
         logger_shutdown();
     }
 
-    // `log_storage_mock` (used above, and by every OTHER logger test in this
-    // file) is deliberately NOT serial-aware — unit 14's own finding calls
-    // this out, and this test's own first run proved it empirically:
-    // `MockStorage::open` pushes a fresh `MockFile` per CALL, indexed by
-    // call order, not by the `serial` argument. So it cannot represent a
-    // real re-`open` of the SAME serial truncating the SAME file — which is
-    // exactly the defect this second test needs to reproduce. This mock is
-    // serial-KEYED for that one reason: a real `open(serial)` with
-    // `CREATE | TRUNCATE` always starts that serial's bytes over, whether
-    // or not it already held something.
+    // `log_storage_mock` indexes files by call order, so it cannot show a re-open truncating the same serial.
+    // This disk is keyed by serial: `open` starts that serial's bytes over.
     struct SerialDisk { files: std::collections::HashMap<u32, Vec<u8>> }
     static SDISK: std::sync::Mutex<Option<SerialDisk>> = std::sync::Mutex::new(None);
     struct SerialStorage;
@@ -4448,7 +3597,7 @@ mod logger_serial_survives_a_reboot {
         fn open(&self, serial: u32) -> Result<LogHandle, LogStorageError> {
             let mut g = SDISK.lock().unwrap();
             let d = g.as_mut().expect("call reset_sdisk() first");
-            d.files.insert(serial, Vec::new()); // CREATE | TRUNCATE, faithfully.
+            d.files.insert(serial, Vec::new()); // CREATE | TRUNCATE.
             Ok(LogHandle(serial))
         }
         fn write(&self, h: LogHandle, buf: &[u8]) -> Result<usize, LogStorageError> {
@@ -4465,27 +3614,14 @@ mod logger_serial_survives_a_reboot {
         SDISK.lock().unwrap().as_ref().unwrap().files.get(&serial).cloned().unwrap_or_default()
     }
 
-    /// The whole point from the OTHER side: without the seed (this test's
-    /// "RED" reproduction — the line commented below), boot 2 opens serial
-    /// 0 AGAIN, and `SerialStorage::open` — mirroring the real
-    /// `fat32_open(..., CREATE | TRUNCATE)` — starts that serial over,
-    /// proving the erasure directly rather than asserting it symbolically.
-    ///
-    /// **Captured RED** (this exact test, with `logger_seed_next_serial`
-    /// replaced by nothing — i.e. boot 2 relying on whatever `LOG_SERIAL`
-    /// already was, which after `set_serial_for_test(0)` below is `0`,
-    /// standing in for a fresh process): `boot 1's record is gone` fired —
-    /// see the agent report for the exact `cargo test` output.
+    /// Without the seed, boot 2 opens serial 0 again and `CREATE | TRUNCATE` erases boot 1's record.
     #[test]
     fn without_the_seed_boot_2_would_truncate_boot_1_serial_0_again() {
-        let _g = super::flight_recorder::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        logger_shutdown(); // defensive — see the sibling test's comment.
-        telemetry_on_ring_for_test(true);
+        let _g = super::flight_recorder::begin(0);
         reset_sdisk();
-        set_serial_for_test(0);
         logger_set_storage(&SSTORAGE);
 
-        logger_seed_next_serial(0); // boot 1: nothing to resume.
+        logger_seed_next_serial(0);
         logger_init().expect("boot 1 logger_init");
         log_actuator_cmd(0, 1, 50, 0, 0);
         logger_flush().expect("boot 1 flush");
@@ -4493,10 +3629,7 @@ mod logger_serial_survives_a_reboot {
         assert!(sdisk_bytes(0).len() > LOG_FILE_HEADER_BYTES,
             "boot 1 must have written its record before boot 2 starts");
 
-        // The pre-fix behaviour: a fresh process's `LOG_SERIAL` defaults to
-        // `0` (simulated here by `set_serial_for_test(0)`, the same stand-in
-        // `begin()` uses elsewhere in this file) and NOTHING seeds it from a
-        // scan — so boot 2 opens serial 0 again.
+        // A fresh process's serial is 0, and nothing seeds it from a scan.
         set_serial_for_test(0);
         logger_init().expect("boot 2 logger_init");
         assert!(
@@ -4506,51 +3639,12 @@ mod logger_serial_survives_a_reboot {
         );
 
         logger_shutdown();
-        // Leave the registered storage as every other test expects it:
-        // any subsequent logger test goes through `flight_recorder::begin`,
-        // which re-registers `fsmock::STORAGE` itself, so nothing beyond
-        // this line depends on cleaning up `LOG_STORAGE` by hand.
+        // Later tests go through `begin`, which registers `fsmock::STORAGE` itself.
     }
 }
 
 
-// ── Forward-secret link: a sealed companion-link message is never dropped ────────────────
-//
-// Sealing consumes record counters and the companion accepts only the next one, so
-// a sealed message the socket takes only part of must be finished, not dropped
-// and not sealed again. Dropped, the next record reached the companion with a
-// skipped counter and the gate's forward-secret link end-to-end row ended on
-// `record counter out of sequence`. `companion_tx.rs` is the carry the kernel's
-// transmit path uses for that; the socket and the clock are injected.
-
-
-// ── C1: the camera connection's sender policy ─────────────────────────────
-//
-// `camera_tx.rs` decides when the kernel's camera task dials the companion's
-// camera port, sends a frame and closes; the socket, the clock and the capture
-// stay in the kernel. `remote.rs` ends the control session through it, so it
-// sits at the crate root.
-
-
-
-
-
-// ═══════════════════════════════════════════════════════════════════════
-// Q1.3 / Q1.4 — the actuation gate fails
-// closed with no gate installed, and an admitted actuation command gets a
-// bounded, rate-limited record.
-// ═══════════════════════════════════════════════════════════════════════
-//
-// `crates/domains/robot/robot/src/motor.rs` (the gate/record hooks) is the code under
-// test, not a reimplementation — but unlike every other `#[path]`-pulled
-// module in this file, it cannot be pulled directly into THIS crate: it
-// needs `SpinLock::get_mut_unchecked` (`motor_stop_panic`'s panic-path
-// escape hatch), which this crate's own `azos_sync` alias
-// (`cap_test_sync`, used by `logger.rs`/`safety.rs`/everything else here)
-// deliberately omits, and a crate can only have one `azos_sync`. So it
-// lives in its own small dependency instead — `shims/robot`, a copy of
-// `tests/host/syscall-tests/shims/robot`'s already-proven answer to this exact
-// problem, with its own `shims/robot_sync`. See both crates' doc comments.
+// `motor.rs` cannot be pulled in here: it needs a `SpinLock` this crate's `azos_sync` deliberately omits.
 
 #[cfg(test)]
 mod motor_gate_and_record {
@@ -4558,21 +3652,14 @@ mod motor_gate_and_record {
     use azos_robot::MotorDir;
     use std::sync::Mutex;
 
-    /// One lock for `MOTOR_GATE`/`MOTOR_HALT`/`MOTOR_RECORD`/`MOTORS` —
-    /// process-wide statics `cargo test` shares across threads, the same
-    /// class of problem `tests/host/syscall-tests`' `harness::serial()` and this
-    /// file's own `flight_recorder::SERIAL` already solve.
-    static SERIAL: Mutex<()> = Mutex::new(());
-
     const WHEEL:   u32 = 0;
     const WHEEL_CH: u32 = 0;
     const PIN_A:   u32 = 10;
     const PIN_B:   u32 = 11;
 
-    /// Fresh motor table entry, no gate, no halt, no recorder — the state a
-    /// boot has before `azos_safety_core::actuation::install()` runs.
+    /// A fresh motor, with no gate, halt or recorder: the state before install runs.
     fn begin() -> std::sync::MutexGuard<'static, ()> {
-        let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let g = super::envelope::serial();
         motor::clear_motor_gate_for_test();
         motor::clear_motor_recorder_for_test();
         motor::set_motor_cap(|| 100);
@@ -4583,10 +3670,7 @@ mod motor_gate_and_record {
 
     fn passthrough_gate(_id: u32, pct: u32) -> u32 { pct }
 
-    /// **No live cap installed, no motion**: the safety layer's cap is fail
-    /// closed like the gate, so a write before the robot's install, or on a
-    /// build that never installs it, drives nothing.
-    ///
+    /// An unset cap fails closed, so a write before install drives nothing.
     /// **Canary.** Make an unset cap pass the gated speed: the 60 % lands.
     #[test]
     fn no_cap_installed_clamps_every_speed_to_zero() {
@@ -4598,14 +3682,7 @@ mod motor_gate_and_record {
         assert_eq!(applied, Some(0), "an unset cap let a write drive");
     }
 
-    // ── Q1.4: fail closed ────────────────────────────────────────────────
-
-    /// **RED before / GREEN after.** Before the fix, `gate_speed`'s
-    /// `None` arm returned `speed_pct` unchanged: a caller reaching
-    /// `motor_set_reporting` before boot finished installing the gate got
-    /// full authority, not none. Revert `gate_speed`'s `None => 0`
-    /// (`crates/domains/robot/robot/src/motor.rs`) to `None => speed_pct` and this fails
-    /// — `applied` comes back `Some(77)`.
+    /// With no gate installed, speed is clamped to zero. `None => speed_pct` would pass 77 through.
     #[test]
     fn no_gate_installed_clamps_every_speed_to_zero_not_passthrough() {
         let _g = begin();
@@ -4616,9 +3693,7 @@ mod motor_gate_and_record {
         assert_eq!(motor::motor_state(WHEEL), Some((MotorDir::Forward, 0)));
     }
 
-    /// The flip did not remove the gate itself: an INSTALLED gate still
-    /// decides the duty, unclamped by the absent-gate default — so the
-    /// fail-closed change is a change to the DEFAULT, not to the mechanism.
+    /// An installed gate still decides the duty. Fail-closed is the default, not the mechanism.
     #[test]
     fn an_installed_gate_still_decides_the_duty() {
         let _g = begin();
@@ -4628,8 +3703,6 @@ mod motor_gate_and_record {
         assert_eq!(rc, 0);
         assert_eq!(applied, Some(77));
     }
-
-    // ── Q1.3: record on change, not on repeat ───────────────────────────
 
     static SEEN: Mutex<Vec<(u32, MotorDir, u32)>> = Mutex::new(Vec::new());
 
@@ -4641,16 +3714,8 @@ mod motor_gate_and_record {
         SEEN.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// **RED before / GREEN after, both halves.** Before this hook existed
-    /// a SUCCESSFUL motor command left no record at all —
-    /// `motor_set_reporting` had nothing to call, so the first assertion
-    /// fails against the pre-fix tree (nothing to `assert_eq!` against an
-    /// empty `seen()`).
-    ///
-    /// **Canary for "on change, not on every write".** Change
-    /// `motor_set_reporting`'s `if changed { record_motor_change(...) }` to
-    /// call unconditionally: the second assertion fails, because the
-    /// repeat is recorded too (`seen().len() == 2`, not `1`).
+    /// A change is recorded and a repeat is not.
+    /// **Canary.** Call `record_motor_change` on every write: the repeat is recorded too (`seen().len() == 2`).
     #[test]
     fn a_change_is_recorded_but_a_repeat_is_not() {
         let _g = begin();
@@ -4668,18 +3733,14 @@ mod motor_gate_and_record {
         assert_eq!(seen().len(), 2, "a real change after a repeat must still be recorded");
     }
 
-    /// A refusal while halted still changes the applied duty (e.g. 40 -> 0),
-    /// and that change is recorded too — "what was it doing right before
-    /// the latch" is exactly the question this leg answers, not only the
-    /// admitted-command leg above.
+    /// A halt that drops the duty to zero is a change, and that change is recorded once.
     #[test]
     fn a_halt_induced_drop_to_zero_is_recorded_once_not_on_repeat() {
         let _g = begin();
         motor::set_motor_gate(passthrough_gate);
         motor::set_motor_recorder(test_recorder);
 
-        // Drive to 40% with the halt off, then arm the halt and observe the
-        // forced drop to 0.
+        // Drive to 40% with the halt off, then arm it and watch the drop to 0.
         motor::motor_set_reporting(WHEEL, MotorDir::Forward, 40);
         SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
         motor::set_motor_halt(|| true);
@@ -4699,27 +3760,13 @@ mod motor_gate_and_record {
 
 #[cfg(test)]
 mod motor_actuation_reaches_the_flight_recorder {
-    //! Q1.3's other half: once a change is admitted, it must actually reach
-    //! the bounded ring and — through the watchdog's EXISTING periodic
-    //! flush — disk, with no second durable path invented for it.
-    //! `crates/domains/robot/safety-core/src/actuation.rs`'s `record_motor_change` hook
-    //! calls exactly `log_actuator_cmd`, after `crates/domains/robot/robot`'s own
-    //! on-change filter (`motor_gate_and_record`, above); this suite
-    //! exercises `log_actuator_cmd` itself, the function both that hook and
-    //! any future caller go through.
+    //! `begin` redirects actuator telemetry into the flight recorder to exercise queue and file behavior.
+    //! The production destination is covered by `telemetry_ring`.
     use super::logger::*;
     use super::log_storage_mock as fsmock;
     use super::flight_recorder::begin;
 
-    /// **RED before / GREEN after.** Before the fix `log_actuator_cmd`
-    /// had zero callers anywhere in the tree (`grep -rn log_actuator_cmd`),
-    /// so a successful motor command reached no recorder and this ring
-    /// stayed empty for the life of a boot — the first assertion below has
-    /// nothing to be equal to `LOG_QUEUE_CAPACITY` against a pre-fix tree
-    /// that never calls this function outside a test. It is the SAME queue
-    /// `log_safety_violation` uses, so a burst past its limit is refused and
-    /// counted exactly as a safety record is — proved directly here rather
-    /// than assumed from that other test.
+    /// The recorder counts redirected actuator records that exceed its queue limit.
     #[test]
     fn a_motor_command_reaches_the_bounded_queue_and_is_refused_counted_past_its_limit() {
         let _g = begin(0x1000);
@@ -4734,9 +3781,7 @@ mod motor_actuation_reaches_the_flight_recorder {
         logger_shutdown();
     }
 
-    /// A record's payload carries the values back out whole, so a readback
-    /// finds the actual commanded numbers — "read a number back where one
-    /// exists" — not just the event-kind byte.
+    /// The payload carries the motor id and the effective speed back out, not only the event kind.
     #[test]
     fn a_motor_record_carries_its_id_and_effective_speed_back_out() {
         let _g = begin(0x2000);
@@ -4759,20 +3804,6 @@ mod motor_actuation_reaches_the_flight_recorder {
         logger_shutdown();
     }
 }
-
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// The ML service's verdict, and its absence (`ml_link`). The MLP runs in the
-// ring-3 ML service; a cycle whose verdict does not come must still decide,
-// and must decide STOP through L1 — never pass to L2/L3 blind.
-// ---------------------------------------------------------------------------
-
-
-
-// ---------------------------------------------------------------------------
-// The boot arms the fence at the home fix (`safety::geofence_arm_home`).
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod geofence_home_arm {
@@ -4799,8 +3830,7 @@ mod geofence_home_arm {
         geofence_test_reset();
     }
 
-    /// The first trusted fix arms a fence of `GEOFENCE_RADIUS_M` around it:
-    /// a position past the radius is then Outside, one inside is Inside.
+    /// The first trusted fix arms a fence of `GEOFENCE_RADIUS_M` around it.
     #[test]
     fn the_first_trusted_fix_arms_the_fence_around_it() {
         let _g = serial();
@@ -4809,14 +3839,13 @@ mod geofence_home_arm {
         assert_eq!(geofence_arm_home(&home), Some((48_135_100, 11_582_000, 100)));
         assert!(geofence_armed());
         assert_eq!(geofence_status(&home), GeofenceStatus::Inside);
-        // 0.009 deg north ~= 1 km: outside a 100 m fence.
+        // 0.009 degrees north is about 1 km, outside a 100 m fence.
         let away = fix(1, GEOFENCE_MIN_SATELLITES, 48_144_100, 11_582_000);
         assert_eq!(geofence_status(&away), GeofenceStatus::Outside);
         reset();
     }
 
-    /// No arm on an untrusted fix: a simulated quality (8), or too few
-    /// satellites. The fence stays disabled and the arm is not spent.
+    /// Quality 8 or too few satellites does not arm, and does not spend the one arm.
     #[test]
     fn an_untrusted_fix_does_not_arm() {
         let _g = serial();
@@ -4828,8 +3857,7 @@ mod geofence_home_arm {
         reset();
     }
 
-    /// Once per boot: a later fix does not move the centre, and an operator's
-    /// disable after the arm stays disabled.
+    /// Once per boot: a later fix does not move the centre, and a disable after the arm stays disabled.
     #[test]
     fn the_home_arm_happens_once() {
         let _g = serial();
@@ -4842,8 +3870,7 @@ mod geofence_home_arm {
         reset();
     }
 
-    /// A fence configured explicitly before the first fix stands: the home
-    /// arm is spent without moving it.
+    /// A fence set before the first fix stands: the home arm is spent without moving it.
     #[test]
     fn an_explicit_fence_is_not_overwritten() {
         let _g = serial();
@@ -4854,8 +3881,7 @@ mod geofence_home_arm {
         reset();
     }
 
-    /// The breach latch on top of the home arm: the e-stop latches once and
-    /// the record's distance is the overshoot.
+    /// A breach of the home fence latches once, and the record's distance is the overshoot.
     #[test]
     fn a_breach_of_the_home_fence_latches_once() {
         let _g = serial();
@@ -4870,11 +3896,9 @@ mod geofence_home_arm {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The RC receiver's safety policy (`crates/domains/robot/behavior/src/rc_link.rs`).
-// ---------------------------------------------------------------------------
 
-#[allow(dead_code)]
+
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported module")]
 #[path = "../../../../crates/domains/robot/behavior/src/rc_link.rs"]
 mod rc_link;
 
@@ -4882,7 +3906,7 @@ mod rc_link;
 mod rc_link_policy {
     use super::rc_link::*;
 
-    /// 1 MHz timer: one tick per microsecond, 1000 per ms.
+    /// A 1 MHz timer: one tick per microsecond, 1000 per millisecond.
     const POLICY: RcPolicy = RcPolicy::from_limits(1_000_000);
 
     fn sticks(set: &[(usize, u16)]) -> [u16; 16] {
@@ -4900,7 +3924,7 @@ mod rc_link_policy {
         assert_eq!((POLICY.drive_channel, POLICY.steer_channel), (2, 1));
     }
 
-    /// No frame ever: the receiver has no say, whatever else is reported.
+    /// With no frame ever, the receiver has no say, whatever else is reported.
     #[test]
     fn no_link_before_the_first_frame() {
         assert_eq!(rc_evaluate(&POLICY, false, None, 0, 10_000_000), RcVerdict::NoLink);
@@ -4908,7 +3932,7 @@ mod rc_link_policy {
                    RcVerdict::NoLink);
     }
 
-    /// The receiver's failsafe bit is link loss at once (detail 0).
+    /// The receiver's failsafe bit is link loss at once, with detail 0.
     #[test]
     fn the_receiver_failsafe_bit_is_link_loss() {
         let v = rc_evaluate(&POLICY, true, Some((sticks(&[]), true)), 1000, 1000);
@@ -4916,8 +3940,7 @@ mod rc_link_policy {
         assert_eq!(link_loss_detail(None), 0);
     }
 
-    /// A frame older than the timeout is link loss with its age; one at the
-    /// timeout is not.
+    /// A frame older than the timeout is link loss with its age; one at the timeout is not.
     #[test]
     fn a_silent_link_times_out() {
         let at = rc_evaluate(&POLICY, true, Some((sticks(&[]), false)), 0, 500_000);
@@ -4927,13 +3950,13 @@ mod rc_link_policy {
         assert_eq!(link_loss_detail(Some(700)), 700);
     }
 
-    /// A driver that stopped handing out data after a link existed is loss.
+    /// A driver that stopped handing out data after a link existed is link loss.
     #[test]
     fn a_driver_gone_quiet_after_a_link_is_loss() {
         assert_eq!(rc_evaluate(&POLICY, true, None, 0, 0), RcVerdict::LinkLoss { age_ms: None });
     }
 
-    /// The kill switch outranks the mode switch.
+    /// The kill switch outranks the mode switch, and the threshold itself is not above it.
     #[test]
     fn the_kill_switch_latches_over_manual() {
         let c = sticks(&[(6, 1900), (5, 2000), (2, 2000)]);
@@ -4944,8 +3967,7 @@ mod rc_link_policy {
                    "at the threshold is not above it");
     }
 
-    /// Mode switch on: full forward asks full scale on both sides; full
-    /// right steer spins in place; centred sticks within the deadband ask 0.
+    /// Full forward is full scale on both sides, full right spins in place, and the deadband asks 0.
     #[test]
     fn manual_mode_mixes_the_sticks() {
         let fwd = sticks(&[(5, 2000), (2, 2000)]);
@@ -4970,7 +3992,7 @@ mod rc_link_policy {
         assert_eq!(mix(-80, 50, 100), (-30, -100));
     }
 
-    /// Channel 0 means "none": no kill switch, no manual mode.
+    /// Channel 0 means none: no kill switch and no manual mode.
     #[test]
     fn channel_zero_disables_a_switch() {
         let p = RcPolicy { kill_channel: 0, mode_channel: 0, ..POLICY };

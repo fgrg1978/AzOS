@@ -1,44 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The best master clock algorithm for a slave-only ordinary clock
-//! (IEEE 1588-2019 §9.3): the foreign master table and the dataset comparison.
-//!
-//! This node never offers itself as a master (its class is 255, it sends no
-//! Announce), so the state decision reduces to choosing the best foreign
-//! master that qualifies and following it, or following none.
-//!
-//! * **Qualification** (§9.3.2.5): a foreign master counts once
-//!   [`FOREIGN_MASTER_THRESHOLD`] of its Announces arrived within
-//!   [`FOREIGN_MASTER_WINDOW`] announce intervals; one stray Announce selects
-//!   nothing.
-//! * **Expiry** (§9.2.6.12): a master silent for [`RECEIPT_TIMEOUT`] announce
-//!   intervals is gone; its entry is dropped and the next best is chosen.
-//! * **Comparison** (§9.3.4, Part 1 of the dataset comparison): two different
-//!   grandmasters are ordered by priority1, clock class, clock accuracy, offset
-//!   scaled log variance, priority2 and identity, the smaller being better.
-//!   One grandmaster announced through two paths is ordered by steps removed,
-//!   then by the sender's port identity. The standard's finer rule for a
-//!   path one step longer (it compares the receiving and sending ports to
-//!   break a loop through this node's own ports) has no case here: an ordinary
-//!   clock has one port and forwards nothing.
+//! Best master clock for a slave-only ordinary clock (IEEE 1588-2019 §9.3). Class is 255 and this node sends no Announce, so it never offers itself. Follow the best foreign master that qualifies, or follow none.
+//! A foreign master qualifies (§9.3.2.5) after [`FOREIGN_MASTER_THRESHOLD`] of its Announces arrive inside [`FOREIGN_MASTER_WINDOW`] announce intervals. One stray Announce selects nothing.
+//! Silence of [`RECEIPT_TIMEOUT`] announce intervals drops a master (§9.2.6.12). The next best takes its place.
+//! Different grandmasters compare (§9.3.4) on priority1, class, accuracy, offset scaled log variance, priority2, then identity. Smaller wins. The same grandmaster on two paths compares on steps removed, then the sender's port identity. The standard also breaks a one-step-longer tie by comparing this node's own ports, to cut a loop. That case cannot happen here: one port, and nothing is forwarded.
 
 use crate::wire::{flag, Announce, PortId};
 use core::cmp::Ordering;
 
-/// Foreign masters remembered at once. A node with more distinct sources than
-/// this follows the best of the first ones it heard.
+/// Foreign masters held at once.
 pub const MAX_FOREIGN: usize = 4;
-/// Announces within the window that qualify a foreign master.
+/// Announces inside the window that qualify a foreign master.
 pub const FOREIGN_MASTER_THRESHOLD: u8 = 2;
-/// The qualification window, in announce intervals.
+/// Qualification window, in announce intervals.
 pub const FOREIGN_MASTER_WINDOW: u64 = 4;
-/// Announce intervals of silence after which a master is dropped.
+/// Announce intervals of silence before a master is dropped.
 pub const RECEIPT_TIMEOUT: u64 = 3;
-/// The interval assumed when a message does not state one (1 s; the default
-/// 1588 profile's Announce is 2 s but states it).
+/// Fallback when a message states no interval. The default 1588 profile announces every 2 s, and that message carries the interval, so the fallback is rarely used.
 pub const DEFAULT_INTERVAL_NS: u64 = 1_000_000_000;
 
-/// The grandmaster a foreign master announces: what the comparison reads.
+/// Grandmaster fields the comparison reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Dataset {
     pub priority1: u8,
@@ -64,7 +45,7 @@ impl Dataset {
     }
 }
 
-/// `Less` when `a` (announced by `a_sender`) is the better master.
+/// `Less` when `a`, from `a_sender`, is the better master.
 pub fn compare(a: &Dataset, a_sender: PortId, b: &Dataset, b_sender: PortId) -> Ordering {
     if a.identity != b.identity {
         return (a.priority1, a.class, a.accuracy, a.variance, a.priority2, a.identity)
@@ -73,16 +54,15 @@ pub fn compare(a: &Dataset, a_sender: PortId, b: &Dataset, b_sender: PortId) -> 
     (a.steps_removed, a_sender).cmp(&(b.steps_removed, b_sender))
 }
 
-/// A foreign master: one port that sends Announce.
+/// One port's Announce stream.
 #[derive(Clone, Copy, Debug)]
 pub struct Foreign {
     pub sender: PortId,
     pub data: Dataset,
-    /// The Announce's `flagField` and `currentUtcOffset`: the time scale the
-    /// master's timestamps are on.
+    /// Announce `flagField`: which timescale the master's stamps use.
     pub flags: u16,
     pub utc_offset: i16,
-    /// The master's announce interval, ns.
+    /// This master's announce interval, ns.
     pub interval_ns: u64,
     window_start: u64,
     count: u8,
@@ -91,8 +71,7 @@ pub struct Foreign {
 }
 
 impl Foreign {
-    /// Does this master's time run on the PTP (TAI) scale with a valid UTC
-    /// offset: what it takes to steer a UTC wall clock from it?
+    /// PTP (TAI) scale and a valid UTC offset, which a UTC wall clock needs before it can be steered from this master.
     pub fn utc_known(&self) -> bool {
         self.flags & (flag::PTP_TIMESCALE | flag::UTC_OFFSET_VALID) == flag::PTP_TIMESCALE | flag::UTC_OFFSET_VALID
     }
@@ -102,7 +81,6 @@ impl Foreign {
     }
 }
 
-/// The foreign master table.
 #[derive(Clone, Copy, Debug)]
 pub struct Table {
     slots: [Option<Foreign>; MAX_FOREIGN],
@@ -113,31 +91,38 @@ impl Table {
         Table { slots: [None; MAX_FOREIGN] }
     }
 
-    /// Record an Announce received at monotonic time `now` (ns) from `sender`
-    /// whose header stated `interval_ns`.
+    /// Store an Announce from `sender`. `now` is monotonic nanoseconds; `interval_ns` is the interval the header stated.
     pub fn announce(&mut self, sender: PortId, flags: u16, a: &Announce, interval_ns: u64, now: u64) {
         self.purge(now);
         let data = Dataset::of(a);
         let at = match self.slots.iter().position(|s| s.is_some_and(|f| f.sender == sender)) {
             Some(i) => i,
-            None => match self.slots.iter().position(|s| s.is_none()) {
-                Some(i) => {
-                    self.slots[i] = Some(Foreign {
-                        sender,
-                        data,
-                        flags,
-                        utc_offset: a.utc_offset,
-                        interval_ns,
-                        window_start: now,
-                        count: 0,
-                        qualified: false,
-                        last: now,
-                    });
+            None => {
+                let i = if let Some(i) = self.slots.iter().position(Option::is_none) {
                     i
-                }
-                // Full of live masters: this one is not remembered.
-                None => return,
-            },
+                } else {
+                    let (i, worst) = self.slots.iter().flatten().enumerate().max_by(|(_, a), (_, b)| {
+                        b.qualified.cmp(&a.qualified)
+                            .then_with(|| compare(&a.data, a.sender, &b.data, b.sender))
+                    }).unwrap();
+                    if compare(&data, sender, &worst.data, worst.sender) != Ordering::Less {
+                        return;
+                    }
+                    i
+                };
+                self.slots[i] = Some(Foreign {
+                    sender,
+                    data,
+                    flags,
+                    utc_offset: a.utc_offset,
+                    interval_ns,
+                    window_start: now,
+                    count: 0,
+                    qualified: false,
+                    last: now,
+                });
+                i
+            }
         };
         let f = self.slots[at].as_mut().unwrap();
         f.data = data;
@@ -155,7 +140,6 @@ impl Table {
         }
     }
 
-    /// Drop the masters that went silent.
     pub fn purge(&mut self, now: u64) {
         for s in self.slots.iter_mut() {
             if s.is_some_and(|f| f.expired(now)) {
@@ -164,7 +148,7 @@ impl Table {
         }
     }
 
-    /// The best qualified master at `now`, if any.
+    /// Best qualified master at `now`, if there is one.
     pub fn best(&mut self, now: u64) -> Option<Foreign> {
         self.purge(now);
         let mut best: Option<Foreign> = None;

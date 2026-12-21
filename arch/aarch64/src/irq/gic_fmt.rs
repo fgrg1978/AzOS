@@ -13,7 +13,7 @@ pub const fn lpi_prop_table_size(id_bits: u8) -> usize {
 }
 
 pub const GICR_CTLR_ENABLE_LPIS: u32 = 1 << 0;
-/// `GICR_CTLR.RWP` (bit 3). PROPBASER/PENDBASER are not latched until this clears.
+/// PROPBASER and PENDBASER latch only after this clears.
 pub const GICR_CTLR_RWP: u32 = 1 << 3;
 
 pub const GICR_PROPBASER_OFF: usize = 0x0070;
@@ -24,7 +24,7 @@ pub const BASER_CACHE_RAWAWB: u64 = 0b111;
 
 pub const BASER_SHAREABILITY_INNER: u64 = 0b01;
 
-/// One LPI configuration table, written the same on every redistributor. Address is `[51:12]` (4 KiB).
+/// One configuration table, same bytes on every redistributor. The address is 4 KiB aligned, bits `[51:12]`.
 pub const fn propbaser_value(phys_base: u64, id_bits: u8) -> u64 {
     (phys_base & 0x000f_ffff_ffff_f000)
         | (BASER_CACHE_RAWAWB << 7)
@@ -32,9 +32,9 @@ pub const fn propbaser_value(phys_base: u64, id_bits: u8) -> u64 {
         | (id_bits as u64 & 0x1f)
 }
 
-/// One pending bitmap per redistributor. Sharing one aliases the other PE's deliveries.
+/// Each redistributor needs its own pending bitmap. Sharing one aliases the other PE's deliveries.
 /// Address `[51:16]` is 64 KiB, not PROPBASER's 4 KiB `[51:12]` — the canary for one shared mask.
-/// `ptz`: this driver zeroes the table itself.
+/// `ptz` set: software already zeroed the table.
 pub const fn pendbaser_value(phys_base: u64, ptz: bool) -> u64 {
     const PTZ_BIT: u64 = 1 << 62;
     (phys_base & 0x000f_ffff_ffff_0000)
@@ -44,7 +44,7 @@ pub const fn pendbaser_value(phys_base: u64, ptz: bool) -> u64 {
 }
 
 
-/// Inclusive bit range. `hi == 63` avoids `1u64 << 64`, which panics in debug.
+/// Inclusive on both ends. `hi == 63` skips `1u64 << 64`, which panics in debug.
 pub const fn genmask(hi: u32, lo: u32) -> u64 {
     debug_assert!(hi < 64 && lo <= hi);
     if hi == 63 {
@@ -58,11 +58,11 @@ pub const fn genmask(hi: u32, lo: u32) -> u64 {
 pub const fn typer_plpis(typer: u64) -> bool {
     typer & 1 != 0
 }
-/// `GITS_TYPER.PTA` (bit 19). 0: Processor Number (`GICR_TYPER` `[23:8]`). 1: redistributor physical base.
+/// 0: Processor Number from `GICR_TYPER` `[23:8]`. 1: the redistributor's physical base.
 pub const fn typer_pta(typer: u64) -> bool {
     typer & (1 << 19) != 0
 }
-/// `GITS_TYPER.HCC` `[31:24]`. 0: the Collections table has to be built.
+/// Hardware collection slots. Zero means software has to build the Collections table.
 pub const fn typer_hcc(typer: u64) -> u8 {
     ((typer >> 24) & 0xff) as u8
 }
@@ -83,7 +83,7 @@ pub const GITS_CMD_DISCARD: u8 = 0x0f;
 
 pub type ItsCommand = [u64; 4];
 
-/// ITT address is `[51:8]` (256-byte). A low byte is dropped, not rejected.
+/// ITT address, 256-byte aligned (`[51:8]`). A low byte is discarded and the command still runs.
 pub const fn cmd_mapd(dev: u32, id_bits_minus1: u8, itt_addr: u64, valid: bool) -> ItsCommand {
     let dw0 = (GITS_CMD_MAPD as u64 & genmask(7, 0)) | (((dev as u64) << 32) & genmask(63, 32));
     let dw1 = (id_bits_minus1 as u64) & genmask(4, 0);
@@ -91,7 +91,7 @@ pub const fn cmd_mapd(dev: u32, id_bits_minus1: u8, itt_addr: u64, valid: bool) 
     [dw0, dw1, dw2, 0]
 }
 
-/// `target`'s low 16 bits must already be zero. Masking `[51:16]` does not shift them.
+/// `target` must already have bits `[15:0]` clear. The `[51:16]` mask will not shift them up.
 pub const fn cmd_mapc(col: u16, target: u64, valid: bool) -> ItsCommand {
     let dw0 = GITS_CMD_MAPC as u64 & genmask(7, 0);
     let dw2 = ((col as u64) & genmask(15, 0))
@@ -131,7 +131,7 @@ pub const fn cmd_discard(dev: u32, event_id: u32) -> ItsCommand {
     cmd_dev_event(GITS_CMD_DISCARD, dev, event_id)
 }
 
-/// Drain `target`'s redistributor. Completion is `GITS_CREADR` moving past this command.
+/// Finish outstanding work for `target`'s redistributor. Done when `GITS_CREADR` passes this command.
 pub const fn cmd_sync(target: u64) -> ItsCommand {
     let dw0 = GITS_CMD_SYNC as u64 & genmask(7, 0);
     let dw2 = target & genmask(51, 16);
@@ -148,10 +148,12 @@ pub const fn collection_target_rdbase(rd_phys_base: u64) -> u64 {
     rd_phys_base
 }
 
-/// Same `0b111` as `GICR_*BASER`, but `GITS_CBASER` / `GITS_BASERn` place it at bit 59, not bit 7.
+// `GITS_CBASER` and `GITS_BASERn` put this cache mode at bit 59. `GICR_*BASER` puts the same `0b111` at bit 7.
 
 
-/// GICv3 §5.1.1: priority `[7:2]`, bit 1 RES1 (written 0 here), bit 0 = Enable. A zero byte is disabled (the redistributor drops it). PMR is 0xFF, so 0xA0 is never masked.
+
+/// Priority sits in `[7:2]`. Bit 0 enables. Bit 1 is RES1, and this driver writes 0.
+/// A zero byte is disabled, and the redistributor drops it. PMR is 0xFF, so 0xA0 still delivers.
 pub const LPI_DEFAULT_PRIORITY: u8 = 0xA0;
 pub const fn lpi_config_byte(priority: u8, enabled: bool) -> u8 {
     (priority & 0xFC) | if enabled { 1 } else { 0 }
@@ -160,18 +162,18 @@ pub const fn lpi_config_byte(priority: u8, enabled: bool) -> u8 {
 pub const BASER_TYPE_DEVICE: u8 = 1;
 pub const BASER_TYPE_COLLECTION: u8 = 4;
 
-/// `GITS_BASERn.Type` `[58:56]`. The slot is hardware-fixed. Index 0 is not Devices.
+/// Type of this `GITS_BASERn`. Hardware fixes the slot, and index 0 is not always the Device table.
 pub const fn baser_type(reg: u64) -> u8 {
     ((reg >> 56) & 0x7) as u8
 }
-/// `EntrySize` `[52:48]` plus one. Read-only. Size the table from this.
+/// Entry size in bytes. The register stores size minus one, and the field is read-only.
 pub const fn baser_entry_size(reg: u64) -> u32 {
     (((reg >> 48) & 0x1f) as u32) + 1
 }
 
-/// Keep `Type` / `EntrySize` / `Indirect` from the reset value. `phys_base` is 4 KiB aligned.
+/// Type, EntrySize and Indirect come from the reset value and have to be kept. `phys_base` is 4 KiB aligned.
 pub const fn baser_value(existing: u64, phys_base: u64, n_pages_minus1: u8, valid: bool) -> u64 {
-    let preserved = existing & (genmask(62, 62) | genmask(58, 48)); // Indirect, Type, EntrySize
+    let preserved = existing & (genmask(62, 62) | genmask(58, 48)); // bit 62 Indirect; 58:48 Type, EntrySize
     preserved
         | (BASER_CACHE_RAWAWB << 59)
         | (BASER_SHAREABILITY_INNER << 10)

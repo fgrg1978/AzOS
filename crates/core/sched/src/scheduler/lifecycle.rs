@@ -68,7 +68,7 @@ fn run_tick_sweep_probe(on_timer: bool) {
                 continue;
             }
             let t = task_mut(i);
-            t.tid = 0; // never a live TID; `idx_for_tid` never matches 0.
+            t.set_tid(0); // never a live TID; `idx_for_tid` never matches 0.
             // `on_timer`: asleep on a timer that is never due in this probe
             // (`u64::MAX - 1`), so the timer path's per-sleeper cost is
             // paid without anything being woken.
@@ -102,7 +102,7 @@ fn run_tick_sweep_probe(on_timer: bool) {
                 timer_sleepers::cancel(i);
                 TASK_VALID[i].store(false, Ordering::Relaxed);
                 TASKS[i].wait_reason.store(WaitReason::None);
-                (*TASKS.get_mut(i)).tid = 0;
+                (*TASKS.get_mut(i)).set_tid(0);
             }
         }
         core::sync::atomic::fence(Ordering::Release);
@@ -165,7 +165,7 @@ fn run_placement_probe(fill: usize) {
             let cpu = filled_count % MAX_CPUS;
             let prio = (filled_count * 7) as u32 % NUM_PRIORITIES as u32;
             let t = task_mut(i);
-            t.tid = 0; // never a live TID; `idx_for_tid` never matches 0.
+            t.set_tid(0); // never a live TID; `idx_for_tid` never matches 0.
             t.set_affinity(-1);
             t.context.tp = cpu as CtxReg;
             t.priority.store(prio, Ordering::Relaxed);
@@ -194,7 +194,7 @@ fn run_placement_probe(fill: usize) {
             if filled[i] {
                 TASK_VALID[i].store(false, Ordering::Relaxed);
                 hist_reaccount(i);
-                (*TASKS.get_mut(i)).tid = 0;
+                (*TASKS.get_mut(i)).set_tid(0);
                 TASKS[i].set_affinity(-1);
             }
         }
@@ -426,6 +426,14 @@ pub fn try_task_create_init(
     affinity: i8,
     init: TaskInit,
 ) -> Option<usize> {
+    try_task_create_in_state(name, entry_fn, arg, priority, affinity, init, TaskState::Ready)
+}
+
+pub(super) fn try_task_create_in_state(
+    name: &str, entry_fn: fn(usize), arg: usize, priority: u32, affinity: i8,
+    init: TaskInit, initial: TaskState,
+) -> Option<usize> {
+    reseed_stack_canary();
     // The kernel stack, before any lock: a fresh one is frames to map.
     let stack = azos_mm::kstack::alloc()?;
     // D2: every task has a domain. A thread joins its creator's, any other
@@ -519,8 +527,10 @@ pub fn try_task_create_init(
                     // Before the TID is published: whoever resolves the TID
                     // (`idx_for_tid`) then finds the domain in place, and a
                     // reader holding this lock sees both of one task.
+                    task.mem.reset();
                     task.domain.store(dom.unwrap_or(crate::domain::NONE), Ordering::Relaxed);
-                    task.tid = tid;
+                    task.syscall_filter.store(&init.syscall_filter.unwrap_or_else(SyscallFilter::disabled));
+                    task.publish_tid(tid);
                     TID_SLOT[tid as usize & (TID_SLOT_LEN - 1)].store(idx as u16, Ordering::Relaxed);
 
                     let name_bytes = name.as_bytes();
@@ -576,6 +586,7 @@ pub fn try_task_create_init(
                     task.exec_user_sp = 0;
                     task.exec_sstatus = 0;
                     task.exec_satp    = 0;
+                    task.exec_seed    = 0;
                     task.exec_old_space.set(None);
                     task.context_saving.store(false, Ordering::Relaxed);
                     task.set_affinity(affinity);
@@ -586,7 +597,7 @@ pub fn try_task_create_init(
                     // Release orders the new TID before this word for its
                     // `addressee` check (`sched_word::wake_transition`).
                     task.state_word.store(
-                        crate::task::sched_word::reused(task.state_word.load(Ordering::Relaxed)),
+                        crate::task::sched_word::reused_in(task.state_word.load(Ordering::Relaxed), initial),
                         Ordering::Release,
                     );
                     // K-C26 provenance — see `Task::ready_site`.
@@ -603,15 +614,6 @@ pub fn try_task_create_init(
                     classes::on_slot_reset(idx, priority);
                     // A reused slot is in no thread group.
                     crate::group::slot_reset(idx);
-                    // The slot reset installs `disabled()` — which means
-                    // ALLOW EVERYTHING. A caller that wants this task
-                    // confined must have its filter land here, under
-                    // POOL_LOCK, and not after the enqueue below has already
-                    // made the task dispatchable on another hart.
-                    task.syscall_filter = match init.syscall_filter {
-                        Some(f) => f,
-                        None => SyscallFilter::disabled(),
-                    };
                     task.stack_idx      = idx;
                     task.entry_fn       = entry_fn as usize;
                     task.entry_arg      = arg;
@@ -627,10 +629,6 @@ pub fn try_task_create_init(
                     crate::ioport::reset(idx);
                     // A stale set of PAC keys must not reach the next task in this slot.
                     crate::pac::clear(idx);
-                    // Native unless the creator asked for the Linux
-                    // personality; in place before the enqueue publishes the
-                    // task (a spawned child is switched to while it waits for
-                    // its hand-off, and its filter word is cached then).
                     task.abi = if azos_limits::PERSONALITY_LINUX { init.abi } else { crate::task::ABI_NATIVE };
                     #[cfg(feature = "personality-state")]
                     task.personality_state.set(init.personality_state);
@@ -641,7 +639,11 @@ pub fn try_task_create_init(
                     let stack_top = stack_top - <azos_arch::ArchImpl as ArchPlatform>::TASK_ENTRY_SP_BIAS;
 
                     let entry_addr = task_entry_wrapper as *const () as usize as CtxReg;
-                    let target_cpu = pick_target_cpu(affinity, priority, idx);
+                    let target_cpu = if initial == TaskState::Held {
+                        current_cpu_id()
+                    } else {
+                        pick_target_cpu(affinity, priority, idx)
+                    };
                     task.context = TaskContext {
                         sp: stack_top as CtxReg,
                         pc: entry_addr,
@@ -714,12 +716,6 @@ pub fn try_task_create_init(
                         stale_space    = task.aspace.take();
                         task.user_brk  = 0;
                         task.user_mmap_low = 0;
-                        // The frame budget is the
-                        // domain's, and a new domain starts from zero (limit
-                        // included: every path that gives a task a budget sets
-                        // it), so a slot cannot hand its next tenant the
-                        // previous one's spent count or ceiling.
-                        task.mem = crate::task::TaskMem::new();
                         task.reap_on_resume = 0;
                         // Chain E commit 9: a resume point is spent by every
                         // resume, so a slot's last tenant leaves none; reset
@@ -762,7 +758,7 @@ pub fn try_task_create_init(
                 // lock three times and looks at every lazy edge (4.6 us of
                 // the masked window above, riscv64 `-icount`).
                 classes::on_slot_graph_reset(idx);
-                if !cpu_enqueue_locked(target_cpu, idx) {
+                if initial == TaskState::Ready && !cpu_enqueue_locked(target_cpu, idx) {
                     {
                         let _pool = PoolGuard::acquire();
                         TASK_VALID[idx].store(false, Ordering::Relaxed);
@@ -774,7 +770,7 @@ pub fn try_task_create_init(
                         // can ever again match this task's TID against the
                         // slot's next life.
                         core::sync::atomic::fence(Ordering::Release);
-                        (*TASKS.get_mut(idx)).tid = 0;
+                        (*TASKS.get_mut(idx)).set_tid(0);
                     }
                     // K-C22(B): the claim already took the slot's `aspace`
                     // — the captured stale address spaces must be destroyed
@@ -805,7 +801,7 @@ pub fn try_task_create_init(
     // user, fork or spawn, is created here).
     if azos_trace::proc_on() {
         if let Some(idx) = result {
-            azos_trace::raw::proc_spawn(unsafe { task_ref(idx).tid }, current_task_tid());
+            azos_trace::raw::proc_spawn(unsafe { task_ref(idx).tid() }, current_task_tid());
         }
     }
     // K-C22(B): reuse-time reclaim of the previous occupant's address
@@ -863,57 +859,31 @@ pub fn task_create(name: &str, entry_fn: fn(usize), arg: usize, priority: u32) -
 #[inline(always)]
 pub fn slot_holds(idx: usize, tid: u32) -> bool {
     // SAFETY: `idx < MAX_TASKS`; word reads, as `idx_for_tid`'s hint check.
-    tid != 0 && idx < MAX_TASKS && unsafe { TASK_VALID[idx].load(Ordering::Relaxed) && TASKS[idx].tid == tid }
+    tid != 0 && idx < MAX_TASKS && unsafe { TASK_VALID[idx].load(Ordering::Relaxed) && TASKS[idx].tid() == tid }
 }
 
 pub fn idx_for_tid(tid: u32) -> Option<usize> {
-    // TID 0 is the sentinel `alloc_slot` parks in a slot before publishing
-    // it (and the free sites park after unpublishing) — it never names a
-    // task, so it must never match one.
-    if tid == 0 {
-        return None;
-    }
-    unsafe {
-        // The published slot for this TID, verified exactly as the scan below
-        // verifies a match. A hint that is stale, collides with another live
-        // TID, or was never set fails the check and falls through to the scan,
-        // so it can only cost time.
-        let hint = TID_SLOT[tid as usize & (TID_SLOT_LEN - 1)].load(Ordering::Relaxed) as usize;
-        if hint < MAX_TASKS
-            && TASK_VALID[hint].load(Ordering::Relaxed)
-            && TASKS[hint].tid == tid
-        {
-            core::sync::atomic::fence(Ordering::Acquire);
-            if TASK_VALID[hint].load(Ordering::Relaxed) && TASKS[hint].tid == tid {
-                return Some(hint);
-            }
+    struct Pool;
+    impl crate::tid_scan::Slots for Pool {
+        #[inline(always)]
+        fn live(&self, idx: usize) -> bool {
+            // SAFETY: `idx < MAX_TASKS` (`tid_scan::find`'s `len`); the validity array is atomic.
+            unsafe { TASK_VALID[idx].load(Ordering::Relaxed) }
         }
-        for i in 0..MAX_TASKS {
-            if TASK_VALID[i].load(Ordering::Relaxed) && TASKS[i].tid == tid {
-                // Pairs with the Release fences in `alloc_slot` and the free
-                // sites: having (tentatively) observed a match, order the
-                // re-reads after everything the publisher wrote before its
-                // fence. A mid-allocation slot re-reads as tid 0 and is
-                // rejected; only a slot whose tid was genuinely published
-                // (or a torn first read that the re-read corrects) survives.
-                // Fence-per-MATCH, not per-iteration — a resolution walks up
-                // to 64 slots and this path is on every cap operation.
-                core::sync::atomic::fence(Ordering::Acquire);
-                if TASK_VALID[i].load(Ordering::Relaxed) && TASKS[i].tid == tid {
-                    // Re-publish the hint. A later TID sharing this
-                    // bucket overwrote it at its creation, and nothing put it
-                    // back when that task exited: every lookup of this TID
-                    // then walked the table (measured: +156 instructions on
-                    // each typed call of a long-lived task after 256 task
-                    // creations, the thread lanes' churn). A stale or racing
-                    // hint is verified like any other, so this only saves time.
-                    TID_SLOT[tid as usize & (TID_SLOT_LEN - 1)].store(i as u16, Ordering::Relaxed);
-                    return Some(i);
-                }
-            }
+        #[inline(always)]
+        fn tid(&self, idx: usize) -> u32 {
+            TASKS[idx].tid()
         }
     }
-    None
+    // The hint is checked like any scanned slot: a stale or colliding one costs the scan.
+    let hint = TID_SLOT[tid as usize & (TID_SLOT_LEN - 1)].load(Ordering::Relaxed) as usize;
+    let found = crate::tid_scan::find(&Pool, hint, tid, MAX_TASKS)?;
+    if found.scanned {
+        // Re-publish the hint. A later TID sharing this bucket overwrote it at its creation and nothing put it
+        // back when that task exited: every lookup of this TID then walked the table.
+        TID_SLOT[tid as usize & (TID_SLOT_LEN - 1)].store(found.idx as u16, Ordering::Relaxed);
+    }
+    Some(found.idx)
 }
 
 /// Translate a slot index in `TASKS[]` to its `tid`. Inverse of
@@ -924,7 +894,7 @@ pub fn tid_for_idx(idx: usize) -> Option<u32> {
     }
     unsafe {
         if TASK_VALID[idx].load(Ordering::Relaxed) {
-            Some(TASKS[idx].tid)
+            Some(TASKS[idx].tid())
         } else {
             None
         }
@@ -1130,7 +1100,7 @@ pub fn exec_end_other_threads() -> Result<u32, ExecDethreadError> {
     if lead == 0 {
         return Ok(0);
     }
-    let me = TASKS[idx].tid;
+    let me = TASKS[idx].tid();
     // Gate canaries only: a thread that is not the leader is refused, as
     // before the PID hand-over; or the other threads keep running across
     // the exec.
@@ -1181,7 +1151,7 @@ fn stop_slot(idx: usize) {
             if !TASK_VALID[idx].load(Ordering::Relaxed) {
                 return;
             }
-            let tid = TASKS[idx].tid;
+            let tid = TASKS[idx].tid();
             if tid == 0 {
                 return;
             }
@@ -1226,7 +1196,7 @@ unsafe fn exec_take_over(idx: usize, lead: u32) -> Option<u32> {
         unsafe {
             let (a, b) = (task_mut(idx) as *mut Task, task_mut(to) as *mut Task);
             let (a, b) = (&mut *a, &mut *b);
-            core::mem::swap(&mut a.tid, &mut b.tid);
+            a.exchange_tid(b);
             core::mem::swap(&mut a.name, &mut b.name);
             core::mem::swap(&mut a.user_brk, &mut b.user_brk);
             core::mem::swap(&mut a.user_mmap_low, &mut b.user_mmap_low);
@@ -1469,7 +1439,10 @@ pub fn task_exit_with_code(code: i32) -> ! {
         // no notice and has no children of its own: a fork from it is its
         // process's child, `current_proc_tid`), and is never re-parented (a
         // thread's parent link is 0).
-        let code = if idx != usize::MAX { group_exit(idx, TASKS[idx].tid, code) } else { code };
+        let code = if idx != usize::MAX {
+            held::cancel_on_exit(idx);
+            group_exit(idx, TASKS[idx].tid(), code)
+        } else { code };
         // U04-2 route (b): publish "exiting" before ANYTHING else below —
         // `note_exit`, the driver-crash notice and
         // especially the exit hook (`task_release_all`) all run
@@ -1491,10 +1464,7 @@ pub fn task_exit_with_code(code: i32) -> ! {
         // again at once, and must find the count already returned.
         // Taken to 0 first, so it is returned exactly once.
         if idx != usize::MAX {
-            let t = task_mut(idx);
-            let row = t.mem.row;
-            t.mem.row = 0;
-            row_release(row);
+            row_release(TASKS[idx].mem.row.swap(0, Ordering::Relaxed));
         }
         if idx != usize::MAX {
             // Read the dying task's identity BEFORE anything else touches it.
@@ -1503,7 +1473,7 @@ pub fn task_exit_with_code(code: i32) -> ! {
             // reuses the first free index, `do_schedule` frees this one), so
             // a slot number identifies "whoever sits here now", not the task
             // that is dying.
-            let exit_tid = task_mut(idx).tid;
+            let exit_tid = task_mut(idx).tid();
             // AQ2: Notify driver manager — if this task was a registered driver,
             // record the crash so auto-restart can kick in. Keyed on the TID:
             // passing `idx` used to blame the crash on whichever driver last
@@ -1904,7 +1874,7 @@ pub fn rebalance_from_offline_cpus(online: usize, _total: usize) -> usize {
                     azos_records::kwarn!(
                         "[SMP] task '{}' (tid {}) was pinned to dead hart {} — \
                          reassigning to hart {} (affinity broken: hart never started)",
-                        name, task.tid, dead_cpu, target_cpu
+                        name, task.tid(), dead_cpu, target_cpu
                     );
                     task.set_affinity(target_cpu as i8);
                 }
@@ -2369,7 +2339,7 @@ pub fn note_exit(idx: usize, code: i32) {
     if idx >= MAX_TASKS { return; }
     let (child, still_mapped) = unsafe {
         let t = task_ref(idx);
-        (t.tid, t.aspace.is_some())
+        (t.tid(), t.aspace.is_some())
     };
     // Called by the exiting task for its own slot, after
     // `release_address_space_at_exit` took `aspace`: a space still here
@@ -2852,19 +2822,9 @@ fn record_stop_locked(idx: usize, tid: u32, new: stop_policy::Stop) {
         let _ = stop_policy::forced_count(&FORCED_ACCT[idx], &FORCED_PENDING, tid);
     }
     if merged.force && !old.is_some_and(|o| o.force) {
-        // SAFETY: the slot holds `tid` (checked above); the filter is plain
-        // data read by `current_syscall_verdict` through a pointer into this
-        // same slot. A verdict racing these stores reads either filter, and
-        // either answer is harmless: the next syscall after them is refused.
-        unsafe {
-            let t = task_mut(idx);
-            if t.tid == tid {
-                let f = &mut t.syscall_filter;
-                f.count = 0;
-                f.audit = false;
-                f.bits = [0; crate::filter::SYSCALL_FILTER_BITMAP_BITS / 32];
-                f.enabled = true;
-            }
+        // record_stop holds this slot's donation lock across the TID check and filter update.
+        if TASKS[idx].tid() == tid {
+            TASKS[idx].syscall_filter.force_stop();
         }
     }
 }
@@ -2874,7 +2834,7 @@ fn record_stop_locked(idx: usize, tid: u32, new: stop_policy::Stop) {
 /// answers `Interrupted`.
 pub fn current_stop_request() -> Option<stop_policy::Stop> {
     let idx = current_slot()?;
-    let tid = TASKS[idx].tid;
+    let tid = TASKS[idx].tid();
     if STOP_TID[idx].load(Ordering::Acquire) != tid {
         return None;
     }
@@ -3272,7 +3232,7 @@ pub fn top_sched_callers(out: &mut [(u32, u32, [u8; 8])]) -> usize {
             let t = task_ref(i);
             let mut nm = [0u8; 8];
             for (k, b) in t.name.iter().take(8).enumerate() { nm[k] = *b; }
-            let e = (t.tid, c, nm);
+            let e = (t.tid(), c, nm);
             if n < out.len() { out[n] = e; n += 1; }
             else {
                 let mut worst = 0usize;
@@ -3293,7 +3253,7 @@ pub fn top_runtime(out: &mut [(u32, u64, [u8; 8], u8)]) -> usize {
             let t = task_ref(i);
             let mut nm = [0u8; 8];
             for (k, b) in t.name.iter().take(8).enumerate() { nm[k] = *b; }
-            let e = (t.tid, t.total_runtime, nm, t.state() as u8);
+            let e = (t.tid(), t.total_runtime, nm, t.state() as u8);
             if n < out.len() { out[n] = e; n += 1; }
             else {
                 let mut worst = 0usize;
@@ -3562,7 +3522,7 @@ pub(super) unsafe fn reap_zombie_on_switch(old_idx: usize) {
     // arch-only: an aarch64 bring-up trace line.
     #[cfg(all(target_arch = "aarch64", target_os = "none"))]
     azos_records::kprintln!(
-        "[SCHED] aarch64 reaped tid={} slot={}", old.tid, old_idx);
+        "[SCHED] aarch64 reaped tid={} slot={}", old.tid(), old_idx);
     // TTBR1 split proof, second half (aarch64 parity program): the
     // boot-time marker in `kernel_main` (`[AARCH64-TTBR1]`) proves
     // the alias table is configured correctly at boot; this proves
@@ -3629,5 +3589,5 @@ pub(super) unsafe fn reap_zombie_on_switch(old_idx: usize) {
     // tid, so a dead TID can never be matched against this slot's
     // next occupant by the lock-free `idx_for_tid` scan.
     core::sync::atomic::fence(Ordering::Release);
-    old.tid = 0;
+    old.set_tid(0);
 }

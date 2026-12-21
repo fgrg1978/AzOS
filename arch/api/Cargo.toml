@@ -46,3 +46,5 @@ lazy-fp-freed-canary = []
 lazy-fp-acquire-canary = []
 lazy-fp-replace-area-canary = []
 lazy-fp-scrub-canary = []
+# Canary of `src/kstack_slots.rs` (tests/host/arch-tests): a CPU without an overflow stack is skipped; its tests must fail.
+kstack-ovf-open-canary = []

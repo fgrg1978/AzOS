@@ -48,12 +48,16 @@ hyp-secondary-s2-canary = []
 hyp-cpu-on-leak-canary = []
 hyp-pe-seq-canary = []
 hyp-pe-aff0-canary = []
+# A bench instrument, not a canary: counts EL2 entries and reports them in `probe`. The
+# shipped monitor is built without it; the kernel's `hyp-cost-probe` boots the build with it.
+entry-count = []
 hyp-sctlr-or-canary = []
 hyp-hcrx-skip-canary = []
 hyp-reflect-el1h-canary = []
 hyp-bhb-br-canary = []
 
 [profile.release]
+overflow-checks = true
 panic = "abort"
 opt-level = "s"
 lto = true

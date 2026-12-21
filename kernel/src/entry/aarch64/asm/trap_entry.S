@@ -15,7 +15,7 @@
 // self-test, or any IRQ dispatched through the GIC — see its own doc
 // comment), in which case `trap_return` below restores everything and
 // `eret`s back to `ELR_EL1`; or it never returns at all (a fatal trap
-// takes `crate::trap::fault`'s fatal tail: actuators stopped, a `[FATAL]`
+// takes `azos_syscall::trap::fault`'s fatal tail: actuators stopped, a `[FATAL]`
 // line, then `ARCH.shutdown()`), in which case nothing after the
 // `bl`/switched-stack call below ever executes.
 //

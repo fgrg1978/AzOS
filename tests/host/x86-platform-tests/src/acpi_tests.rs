@@ -310,6 +310,21 @@ fn the_walk_reads_the_fadt_and_the_iommu_tables_and_names_the_dma_regions() {
 }
 
 #[test]
+fn remapping_offer_per_table() {
+    let offer = |tables: &[(u64, Vec<u8>)]| {
+        let mut a = acpi::AcpiInfo::EMPTY;
+        acpi::parse(&machine(tables), 0x1000, &mut a).unwrap();
+        a.intr_remap_offer()
+    };
+    let unit = || drhd(1, 0, 0, 0xFED9_0000);
+    assert_eq!(offer(&[(0x3000, dmar_table(38, 1, &[unit()]))]), Some("DMAR"));
+    assert_eq!(offer(&[(0x3000, dmar_table(38, 0b110, &[unit()]))]), None, "INTR_REMAP is bit 0");
+    assert_eq!(offer(&[(0x3000, ivrs_table(0, &[ivhd(0x10, 2, 0xFEB8_0000, 0, 0)]))]), Some("IVRS"));
+    assert_eq!(offer(&[(0x3000, ivrs_table(0, &[ivmd(0x20, 0x7000_0000, 0x4000)]))]), None, "an IVRS without a unit");
+    assert_eq!(offer(&[]), None);
+}
+
+#[test]
 fn the_pm_timer_counts_across_a_wrap_in_its_own_width() {
     assert_eq!(encode::PMTMR_HZ, 3_579_545);
     assert_eq!(encode::pmtmr_mask(false), 0x00FF_FFFF);
@@ -387,4 +402,74 @@ fn segment_0_unit_is_the_catch_all_drhd_else_the_first_and_the_first_ivhd() {
     assert_eq!(ivrs(&mut v, &[ivhd(0x40, 8, 0xFED7_0000, 2, 0), ivhd(0x40, 8, 0xFED8_0000, 0, 0)]), Some(0xFED8_0000));
     assert_eq!(ivrs(&mut v, &[ivmd(0x20, 0x7000_0000, 0x4000)]), None);
     assert_eq!(ivrs(&mut v, &[]), None);
+}
+
+/// A device scope: type, enumeration id, start bus, then (device, function) hops.
+fn scope(kind: u8, id: u8, bus: u8, path: &[(u8, u8)]) -> Vec<u8> {
+    let mut s = vec![kind, 6 + 2 * path.len() as u8, 0, 0, id, bus];
+    for &(device, function) in path {
+        s.extend_from_slice(&[device, function]);
+    }
+    s
+}
+
+/// A DRHD on `segment` followed by `scopes`, its length covering them.
+fn drhd_with(segment: u16, scopes: &[Vec<u8>]) -> Vec<u8> {
+    let mut e = drhd(0, 0, segment, 0xFED9_0000);
+    scopes.iter().for_each(|s| e.extend_from_slice(s));
+    let n = e.len() as u16;
+    e[2..4].copy_from_slice(&n.to_le_bytes());
+    e
+}
+
+fn dmar_of(entries: &[Vec<u8>]) -> Dmar {
+    let mut d = Dmar::EMPTY;
+    acpi::parse_dmar(&dmar_table(38, 0, entries), &mut d);
+    d
+}
+
+#[test]
+fn the_dmar_names_ioapic_requesters() {
+    let d = dmar_of(&[drhd_with(0, &[scope(3, 8, 0, &[(0x1E, 0)]), scope(3, 9, 0x40, &[(0x03, 5)])])]);
+    assert_eq!(d.ioapic_rid(8), Some(0x00F0), "device 0x1E function 0 on bus 0");
+    assert_eq!(d.ioapic_rid(9), Some(0x401D), "bus << 8 | device << 3 | function");
+    assert_eq!(d.ioapic_rid(7), None);
+    assert_eq!((d.n_ioapics, d.ioapic_deep, d.malformed, d.skipped), (2, 0, 0, 0));
+}
+
+#[test]
+fn deep_ioapic_scopes_stay_unresolved() {
+    let d = dmar_of(&[drhd_with(0, &[scope(3, 8, 0, &[(0x1E, 0), (1, 0)])])]);
+    assert_eq!((d.ioapic_rid(8), d.n_ioapics, d.ioapic_deep, d.malformed), (None, 0, 1, 0));
+}
+
+#[test]
+fn other_scope_types_are_ignored() {
+    let d = dmar_of(&[drhd_with(0, &[scope(1, 8, 0, &[(0x1E, 0)]), scope(2, 8, 0, &[(0x1E, 0)])])]);
+    assert_eq!((d.ioapic_rid(8), d.n_ioapics, d.ioapic_deep, d.malformed), (None, 0, 0, 0));
+}
+
+#[test]
+fn only_segment_zero_ioapics_count() {
+    let d = dmar_of(&[drhd_with(1, &[scope(3, 8, 0, &[(0x1E, 0)])])]);
+    assert_eq!((d.ioapic_rid(8), d.n_ioapics, d.malformed), (None, 0, 0));
+}
+
+#[test]
+fn a_cut_scope_is_malformed() {
+    let mut runs_past = scope(3, 9, 0, &[(0x1F, 0)]);
+    runs_past[1] = 12;
+    let d = dmar_of(&[drhd_with(0, &[scope(3, 8, 0, &[(0x1E, 0)]), runs_past])]);
+    assert_eq!((d.ioapic_rid(8), d.ioapic_rid(9), d.malformed), (Some(0xF0), None, 1));
+    let d = dmar_of(&[drhd_with(0, &[vec![3, 4, 0, 0]])]);
+    assert_eq!((d.n_ioapics, d.malformed), (0, 1), "shorter than its own header");
+    let d = dmar_of(&[drhd_with(0, &[scope(3, 8, 0, &[])])]);
+    assert_eq!((d.n_ioapics, d.malformed), (0, 1), "no hop to a device");
+}
+
+#[test]
+fn ioapic_scopes_past_capacity_skipped() {
+    let many: Vec<Vec<u8>> = (0..acpi::MAX_IOAPICS + 2).map(|i| scope(3, i as u8, 0, &[(0x1E, 0)])).collect();
+    let d = dmar_of(&[drhd_with(0, &many)]);
+    assert_eq!((d.n_ioapics, d.skipped), (acpi::MAX_IOAPICS, 2));
 }

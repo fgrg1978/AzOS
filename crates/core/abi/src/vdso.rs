@@ -287,7 +287,7 @@ pub const VDSO_HWCAP2_OFFSET: usize = 72;
 pub const VDSO_LAYOUT_VERSION_OFFSET: usize = 80;
 /// The page's layout version ([`crate::version`]): a reader takes any minor
 /// of its major and reads the offsets it knows.
-pub const VDSO_LAYOUT: crate::version::Version = crate::version::Version::new(1, 0);
+pub const VDSO_LAYOUT: crate::version::Version = crate::version::Version::new(1, 1);
 /// [`VDSO_LAYOUT`] as the word the kernel writes at
 /// [`VDSO_LAYOUT_VERSION_OFFSET`].
 pub const VDSO_LAYOUT_VERSION: u32 = VDSO_LAYOUT.to_word();
@@ -297,11 +297,19 @@ pub const VDSO_LAYOUT_VERSION: u32 = VDSO_LAYOUT.to_word();
 /// `libsys::abi_matches` asks it to serve the version the program was built
 /// against.
 pub const VDSO_ABI_VERSION_OFFSET: usize = 84;
-/// Byte offset of the clock words ([`crate::time::ClockWords`], 32 bytes to the
-/// end of the page's data): the real, TAI and boot offsets that
+/// Byte offset of the clock words ([`crate::time::ClockWords`], 32 bytes): the real, TAI and boot offsets that
 /// `libsys::clock_now` adds to the monotonic clock, under their own
 /// seqlock generation (not the page's `seq`).
 pub const VDSO_CLOCK_WORDS_OFFSET: usize = 88;
+
+/// Kernel generator generation (u64). A reseed or VM clone notice invalidates older keys.
+pub const VDSO_RNG_GEN_OFFSET: usize = 120;
+/// Generator flags (u32). Acquire-load these before acquire-loading the generation.
+pub const VDSO_RNG_FLAGS_OFFSET: usize = 128;
+/// Once set, the following generation load sees at least the first credited reseed.
+pub const VDSO_RNG_READY: u32 = 1;
+/// Extent of the published data, including the final alignment padding.
+pub const VDSO_DATA_END: usize = 136;
 
 // ── aarch64 (ID registers, `arch/aarch64/src/features.rs`) ──────
 

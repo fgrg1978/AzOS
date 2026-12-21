@@ -1,31 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Ring-3 USB HID driver: the host of `crates/drivers/usb-hid`, built into the
-//! image when Kconfig `DRV_USB_HID_PLACEMENT` is `ring3`.
-//!
-//! Started at boot by the component manager (its row's `start = true`) with
-//! one capability, `MemObj usb.hid`, the region the kernel shares with it. The
-//! kernel keeps the controller, the USB core and the decision of which device
-//! may bind (rule `usb-authorize`); this program is the class logic only:
-//!
-//! 1. maps the region and checks its header (`azos_usb::ring3::View::open`);
-//! 2. says hello, which makes the kernel reset the region and offer again the
-//!    claims it holds (a restart finds its keyboards);
-//! 3. loops: the kernel's offers and withdrawals become `attach` and `detach`
-//!    of the same `HidClass` the kernel runs in its own placement, `Port`
-//!    moves the pipes' descriptors, `poll` advances every interface, and the
-//!    events go into the region's event ring (`azos_usb_hid::ring3`), which the
-//!    kernel drains into the console's keymap.
-//!
-//! It never holds a bus address, a Device capability or a mapping of the
-//! controller: a transfer names an offset in the window the kernel mapped for
-//! the controller, and the kernel checks it before it becomes an address. The
-//! driver sleeps on one futex word (the driver door) that the kernel rings
-//! when it leaves something for it; with a keyboard idle that is a wake per
-//! report, with no interface to serve a wake each `IDLE_PARK_MS`.
+//! Ring-3 host of `crates/drivers/usb-hid` when `DRV_USB_HID_PLACEMENT` is `ring3`. Maps `MemObj usb.hid` and runs `HidClass`. The kernel keeps the controller, the USB core, and `usb-authorize`.
+//! `hello` makes the kernel reset the region and re-offer the claims it holds, so a restart finds its keyboards. A transfer is an offset in the kernel's window, checked before it becomes an address.
+//! Sleeps on the driver-door futex the kernel rings when it leaves something: one wake per report while a keyboard is idle, or a wake each `IDLE_PARK_MS` with no interface to serve.
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 use core::sync::atomic::AtomicU32;
 
@@ -43,15 +27,12 @@ fn log(line: &[u8]) {
     let _ = sys::console_write(sys::STDOUT, line);
 }
 
-/// Wait this long, at most, with an interface being set up or reporting: the
-/// kernel's own poll period, which also paces the autorepeat.
+/// At most this long while an interface is being set up or reporting: the kernel poll period (`USB_POLL_MS`), which also paces autorepeat.
 const BUSY_PARK_MS: u64 = azos_limits::USB_POLL_MS as u64;
-/// Wait this long with nothing to serve.
 const IDLE_PARK_MS: u64 = 500;
 
 static RINGS: [PipeRings; MAX_PIPES] = [const { PipeRings::new() }; MAX_PIPES];
 
-/// The program's end of the region's doors.
 struct Doors {
     busy: bool,
 }

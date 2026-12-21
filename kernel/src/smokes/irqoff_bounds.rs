@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! How long interrupts stay masked with an input a user sizes: a storm of
-//! sleepers due at one instant on one CPU, and the wait graph at the size of
-//! the largest task table (`MAX_TASKS` 4096, the server profile). The numbers
-//! mean instructions only under `-icount shift=0` (the `ktest hold bound`
-//! rows): 1 ns of the printed time is one instruction there.
+//! Masked time for a user-sized timer storm and a wait graph of `MAX_TASKS` (4096).
+//! Under `-icount shift=0`, 1 ns printed is one instruction.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -20,7 +17,6 @@ static STORM_WOKEN: AtomicUsize = AtomicUsize::new(0);
 static URGENT_WOKEN: AtomicUsize = AtomicUsize::new(0);
 static STORM_LATE: AtomicBool = AtomicBool::new(false);
 const URGENT: usize = 2;
-/// Which slots hold a fair sleeper of the storm, and which an urgent one.
 static FAIR_SLOT: [AtomicBool; azos_limits::MAX_TASKS] = [const { AtomicBool::new(false) }; azos_limits::MAX_TASKS];
 static URGENT_SLOT: [AtomicBool; azos_limits::MAX_TASKS] = [const { AtomicBool::new(false) }; azos_limits::MAX_TASKS];
 
@@ -55,7 +51,7 @@ fn storm_sleeper(_: usize) {
     STORM_WOKEN.fetch_add(1, Ordering::AcqRel);
 }
 
-/// A sleeper of the real-time band, due at the storm's instant like the rest.
+/// Real-time sleeper, due at the storm's instant.
 fn urgent_sleeper(_: usize) {
     URGENT_SLOT[slot()].store(true, Ordering::Release);
     STORM_READY.fetch_add(1, Ordering::AcqRel);
@@ -69,8 +65,7 @@ fn urgent_sleeper(_: usize) {
     URGENT_WOKEN.fetch_add(1, Ordering::AcqRel);
 }
 
-/// One storm of `k` sleepers pinned to this CPU, due at one instant: its
-/// longest timer pass in timer counts, and the most sleepers a pass popped.
+/// Longest timer pass, in timer counts, and the most sleepers one pass popped.
 fn storm(k: usize) -> Result<(u64, usize), &'static str> {
     storm_with(k, || Ok(()))
 }
@@ -113,10 +108,9 @@ fn storm_with(k: usize, mid: impl FnOnce() -> Result<(), &'static str>) -> Resul
 
 azos_ktest::ktest_late! {
     fn irqoff_timer_storm() {
-        // Every slot left but a few, as a user with a thread limit of the table does.
+        // Leave a few slots, as a user at the table's thread limit does.
         let most = azos_sched::free_task_slots().saturating_sub(8);
-        // A storm no larger than the bounds cannot show them, and a small task table
-        // with the daemons of a volume (the soak and disk rows) leaves too few slots.
+        // A storm inside the bound cannot show it, and a small table with daemons leaves too few slots.
         if most <= azos_limits::SCHED_TIMER_WAKES_PER_IRQ {
             return azos_ktest::skip!("the free task slots do not outnumber the bounds under test");
         }
@@ -129,8 +123,7 @@ azos_ktest::ktest_late! {
             if popped > azos_limits::SCHED_TIMER_WAKES_PER_IRQ {
                 return Err("one masked pass woke past SCHED_TIMER_WAKES_PER_IRQ");
             }
-            // Due at one instant: the order is the class's, not the slot's. The urgent ones
-            // took the highest slots.
+            // Same instant: class order, not slot order. The urgent sleepers took the highest slots.
             if azos_limits::SCHED_CLASS_RT && !STORM_LATE.load(Ordering::Acquire) && urgent_last > fair_first {
                 return Err("an urgent sleeper woke behind a fair one of the same instant");
             }
@@ -138,7 +131,6 @@ azos_ktest::ktest_late! {
             if azos_sync::lockdep::HOLD_ENFORCE && ns > azos_sync::lockdep::MAX_HOLD_US * 1_000 {
                 return Err("one masked timer pass took past LOCK_MAX_HOLD_US");
             }
-            // The slots come back when the sleepers have left.
             crate::ktest::wait("the sleepers' slots did not come back", || azos_sched::free_task_slots() >= most)?;
         }
         Ok(())
@@ -146,8 +138,6 @@ azos_ktest::ktest_late! {
 }
 
 azos_ktest::ktest_late! {
-    // The fair queue's tree holds what the ready lists hold, with a queue a
-    // user sized: every sleeper of the storm yields in a loop, queued on this CPU.
     fn fair_tree_follows_the_lists() {
         let k = azos_sched::free_task_slots().saturating_sub(8).min(48);
         if k < 8 {
@@ -169,8 +159,6 @@ azos_ktest::ktest_late! {
 }
 
 azos_ktest::ktest! {
-    // The tree's pick is the definition's, on this ISA: random links, unlinks
-    // and picks against a scan of the same entities.
     fn fair_tree_pick_is_the_scan() {
         use azos_sched::eevdf_core::{Avg, Choice, Ent, WEIGHTS};
         use azos_sched::eevdf_tree::{AtomicNodes, Tree, Unlink};
@@ -357,8 +345,7 @@ mod graph {
         Ok(m)
     }
 
-    /// `n` lazy waiters on one object, then its owner changes: each is joined to
-    /// the list in a hold of the graph lock, none of them all.
+    /// `n` lazy waiters, then one owner change. Each joins under the graph lock, not all in one hold.
     fn lazy_owner_change(n: usize) -> Result<u64, &'static str> {
         G.set_owner(&LAZY, Some(0));
         for w in 1..=n as u32 {
@@ -376,8 +363,7 @@ mod graph {
         Ok(m)
     }
 
-    /// A chain `PI_MAX_DEPTH` long with the tasks left as waiters on its
-    /// objects, and an urgent task at the end of it: the walk re-sorts every level.
+    /// A chain `PI_MAX_DEPTH` long, waiters left on its objects, an urgent task at the end. The walk re-sorts every level.
     fn chain(n: usize) -> Result<u64, &'static str> {
         let d = PI_MAX_DEPTH.min(n / 2);
         let per = (n - 2 * d) / d;

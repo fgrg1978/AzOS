@@ -1,69 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The TPM 2.0 at boot (Kconfig `TPM`): the kernel's three uses of the driver.
-//!
-//! The driver (`azos_tpm`) is pure: it speaks the TIS/FIFO protocol to a
-//! register file and a clock it is handed. This file is what only the kernel
-//! can do: find the TPM, hand the driver its registers and the clock, hold the
-//! one device, and give the rest of the boot its three uses of it.
-//!
-//! * **Entropy.** [`random`] is a pool seed source next to virtio-rng and the
-//!   CPU instruction (`entropy.rs`, Kconfig `ENTROPY_TPM_SOURCE`).
-//! * **Measured boot.** Each boot stage whose digest the kernel knows is
-//!   extended into a PCR, in the order the boot learns them: the kernel image
-//!   ([`init`]), the configuration it loaded ([`measure_config`]) and the
-//!   topology it installed ([`measure_topology`]). One decision record
-//!   (`Rule::MeasuredBoot`) per extend, so the first records of a boot say
-//!   what was measured.
-//! * **The OTA rollback floor.** With Kconfig `OTA_FLOOR_TPM_NV` an NV index
-//!   holds the epoch floor beside BOOTMETA's (`azos_ota::floor`).
-//! * **The sealed security log's anchor.** With Kconfig `SEC_LOG_SEAL_TPM_NV`
-//!   an extend index holds the anchor the security log's seals are
-//!   committed to (`boot::seclog`).
-//! * **The keystore's root.** With Kconfig `KEYSTORE_TPM_NV` a 32-byte NV
-//!   index holds the secret that keys opened with the `tpm_nv` backend derive
-//!   from ([`install_keystore_root`]; `azos_syscall::keys`).
-//!
-//! # Where the TPM is
-//!
-//! * x86_64: the ACPI `TPM2` table. Start method 6 is the PC-client TIS
-//!   window; 7 is the Command Response Buffer (`azos_tpm::crb`) at the
-//!   table's control area, its locality registers 0x40 below it, its buffers
-//!   where the control area says; 2 and 8 are the CRB with an ACPI start,
-//!   driven with `START` alone (the `_DSM` needs an AML interpreter). The
-//!   windows are the table's and the control area's: the TPM device's `_CRS`
-//!   is AML too.
-//! * riscv64, aarch64: the first device-tree node compatible with
-//!   `tcg,tpm_tis-spi`. Its `reg` is the chip select, `spi-max-frequency` the
-//!   clock; the bus is Kconfig `TPM_SPI_BUS`. The bytes go through the `Spi`
-//!   device interface (`azos_devif`), the same one a ring-3 driver would use.
-//!
-//! No TPM, a TPM that does not answer, or one that is not a TPM 2.0 leaves the
-//! boot exactly as it was: every entry point below is then a no-op. A TPM that
-//! fails later costs the stage it failed on (counted and printed), never the
-//! boot. A TPM whose SHA-256 bank does not hold the boot's three PCRs (its
-//! firmware allocated other banks: `GetCapability(TPM_CAP_PCRS)`, asked at
-//! [`init`]) is not extended at all, and the boot says so once: the TPM
-//! would accept each extend and drop it.
-//!
-//! # The clock
-//!
-//! The driver polls, bounded by the PTP timeouts. `pause_us` spins on the
-//! timebase: this runs before the scheduler runs anything else, and the waits
-//! are microseconds in practice. A dead TPM costs its timeouts once (a few
-//! seconds) and is then dropped. The one long wait is `NV_DefineSpace`
-//! (up to 30 s on a slow part), once per device, when the floor index is
-//! first provisioned.
+//! The TPM 2.0 at boot (Kconfig `TPM`). The driver (`azos_tpm`) is pure: TIS/FIFO against a register file and a clock it is handed. This file finds the TPM, hands over the registers and the clock, and holds the one device.
+//! [`random`] seeds the pool beside virtio-rng and the CPU instruction (`entropy.rs`, Kconfig `ENTROPY_TPM_SOURCE`). Measured boot (`measure.rs`) extends a PCR per stage through [`extend_stage`], in the order learned: kernel, configuration, topology. One `Rule::MeasuredBoot` record per extend.
+//! Kconfig `OTA_FLOOR_TPM_NV`: an NV index holds the epoch floor beside BOOTMETA's (`azos_ota::floor`). Kconfig `SEC_LOG_SEAL_TPM_NV`: an extend index holds the security-log seal anchor (`boot::seclog`). Kconfig `KEYSTORE_TPM_NV`: a 32-byte NV index holds the secret the `tpm_nv` backend derives from ([`install_keystore_root`]; `azos_syscall::keys`).
+//! x86_64: ACPI `TPM2`. Start method 6 is the PC-client TIS window; 7 is the CRB (`azos_tpm::crb`) at the control area, locality registers 0x40 below, buffers where the control area says; 2 and 8 are the CRB with an ACPI start, driven with `START` alone (`_DSM` needs AML). Windows come from the table and the control area (`_CRS` is AML). riscv64 and aarch64: the first `tcg,tpm_tis-spi` node. `reg` is the chip select, `spi-max-frequency` the clock, bus is Kconfig `TPM_SPI_BUS`. Bytes go through `Spi` (`azos_devif`).
+//! No TPM, no answer, or not a TPM 2.0: every entry point below is a no-op and the boot is unchanged. A later failure costs that stage (counted and printed), not the boot. The boot measures events only after confirming the SHA-256 bank holds its three PCRs.
+//! The driver polls, bounded by the PTP timeouts. `pause_us` spins on the timebase, before the scheduler runs. A dead TPM costs its timeouts once, then is dropped. `NV_DefineSpace` can take 30 s, once per device, when the floor index is first provisioned.
 
 use azos_decision::{Rule, Verdict};
+use azos_tpm::gate;
+use azos_tpm::measurement::KernelSource;
 use azos_tpm::tis::{Clock, Tis};
-use azos_tpm::tpm::{Tpm, CHAIN_INDEX, COUNTER_INDEX, FLOOR_INDEX};
+use azos_tpm::tpm::{Tpm, CHAIN_INDEX, COUNTER_INDEX, FLOOR_INDEX, KEY_FLOOR_INDEX};
 use azos_tpm::Error;
+use azos_ota::{floor, key_floor};
 use azos_arch_api::entropy::CpuCredit;
 use azos_sync::kmutex::Mutex;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::*;
+use super::measure;
 
 /// Kconfig `ENTROPY_TPM_SOURCE`: what the boot does with the TPM's bytes.
 pub(crate) const CREDIT: CpuCredit = if azos_limits::ENTROPY_TPM_SOURCE_OFF {
@@ -74,31 +30,52 @@ pub(crate) const CREDIT: CpuCredit = if azos_limits::ENTROPY_TPM_SOURCE_OFF {
     CpuCredit::Credit
 };
 
-/// The boot stages, in `Rule::MeasuredBoot`'s `stage` numbering. The PCR is
-/// `TPM_PCR_BASE + stage - 1`.
+const KERNEL_SOURCES: [KernelSource; 3] = [KernelSource::BuildId, KernelSource::LiveText, KernelSource::ImageId];
+
+const _: () = assert!(
+    KernelSource::BuildId as u64 == azos_crypto::dice::HOW_BUILD_ID
+        && KernelSource::LiveText as u64 == azos_crypto::dice::HOW_LIVE_TEXT
+        && KernelSource::ImageId as u64 == azos_crypto::dice::HOW_IMAGE_ID
+);
+
+/// Boot stages, in `Rule::MeasuredBoot`'s `stage` numbering. The PCR is `TPM_PCR_BASE + stage - 1`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(u8)]
 enum Stage {
-    Kernel = 1,
-    Config = 2,
-    Topology = 3,
+    Kernel(KernelSource),
+    Config,
+    Topology,
 }
 
 impl Stage {
     fn pcr(self) -> u8 {
-        azos_limits::TPM_PCR_BASE as u8 + self as u8 - 1
+        azos_limits::TPM_PCR_BASE as u8 + self.number() - 1
+    }
+
+    fn number(self) -> u8 {
+        match self {
+            Stage::Kernel(_) => measure::KERNEL,
+            Stage::Config => measure::CONFIG,
+            Stage::Topology => measure::TOPOLOGY,
+        }
+    }
+
+    fn of(number: u8, how: u64) -> Option<Self> {
+        match number {
+            measure::KERNEL => KERNEL_SOURCES.into_iter().find(|s| *s as u64 == how).map(Stage::Kernel),
+            measure::CONFIG => Some(Stage::Config),
+            measure::TOPOLOGY => Some(Stage::Topology),
+            _ => None,
+        }
     }
 
     fn name(self) -> &'static str {
         match self {
-            Stage::Kernel => "kernel",
+            Stage::Kernel(_) => "kernel",
             Stage::Config => "config",
             Stage::Topology => "topology",
         }
     }
 }
-
-// ── The kernel's side of the driver: the clock, the registers ────────────────
 
 struct KClock;
 
@@ -122,21 +99,17 @@ impl Clock for KClock {
     }
 }
 
-/// A window [`probe`] mapped (identity: VA = PA): the TIS localities, or one
-/// of the CRB's control area, locality registers and buffers.
+/// A window [`probe`] mapped (identity: VA = PA): the TIS localities, or the CRB control area, locality registers and buffers.
 #[cfg(target_arch = "x86_64")]
 type Mmio = azos_drvkit::Window;
 
 #[cfg(target_arch = "x86_64")]
 fn window(pa: u64) -> Mmio {
-    // SAFETY: every caller passes a region `probe` mapped just before, and the
-    // driver's offsets stay inside it (the TIS page of locality 0, the only
-    // one the kernel's `Tis` uses; the CRB's `CTRL_BYTES`, its locality
-    // registers and the buffers' spans).
+    // SAFETY: every caller passes a region `probe` mapped just before, and the driver's offsets stay inside it (TIS locality 0, the only page the kernel's `Tis` uses; the CRB's `CTRL_BYTES`, its locality registers and the buffers' spans).
     unsafe { azos_drvkit::Window::new(pa as usize) }
 }
 
-/// x86_64's two interfaces, chosen by the TPM2 table at run time.
+/// x86_64's two interfaces, chosen from the TPM2 table at run time.
 #[cfg(target_arch = "x86_64")]
 enum Iface {
     Tis(Tis<azos_tpm::mmio::MmioTis<Mmio>, KClock>),
@@ -162,45 +135,36 @@ impl azos_tpm::Transport for Iface {
     }
 }
 
-/// The driver's SPI bus: the `Spi` device interface of the TPM's chip select,
-/// called in this address space.
+/// The driver's SPI bus: the `Spi` interface of the TPM's chip select, called in this address space.
 #[cfg(not(target_arch = "x86_64"))]
 type TpmSpi = azos_devif::spi::SpiDirect<azos_drv_bus::spi::SpiPort>;
 
 #[cfg(not(target_arch = "x86_64"))]
 type Iface = Tis<azos_tpm::spi::SpiTis<TpmSpi>, KClock>;
 
-/// The TPM, once [`init`] found and started it. A sleeping lock: a command is
-/// milliseconds, and the floor's raise runs from the watchdog task at run
-/// time, so nothing that must not wait ever takes it.
+/// The TPM, once [`init`] found and started it. A sleeping lock: a command is milliseconds, and the floor's raise runs from the watchdog task, so nothing that must not wait takes it.
 static TPM: Mutex<Option<Tpm<Iface>>> = Mutex::new(None);
 
-/// The SHA-256 bank holds the boot's PCRs (or the TPM could not say): the
-/// stages are extended. Cleared by [`init`] when the bank is missing.
+/// Cleared when the boot cannot confirm SHA-256 covers its PCRs.
 static MEASURE: AtomicBool = AtomicBool::new(true);
+#[cfg(feature = "boot-slots")]
+static KERNEL_EVENT: Mutex<Option<([u8; 32], KernelSource)>> = Mutex::new(None);
 
 fn with<T>(f: impl FnOnce(&mut Tpm<Iface>) -> T) -> Option<T> {
     TPM.lock().as_mut().map(f)
 }
 
-// ── Finding it ──────────────────────────────────────────────────────────────
-
-/// x86_64: the TIS window or the CRB the `TPM2` table asks for, mapped;
-/// `None` when there is no table, it names another interface, the CRB's
-/// control area names unusable buffers, or a window cannot be mapped.
+/// x86_64: the TIS window or the CRB the `TPM2` table names, mapped. `None` when there is no table, it names another interface, the control area names unusable buffers, or a window cannot be mapped.
 #[cfg(target_arch = "x86_64")]
 fn probe(_dtb_ptr: usize) -> Option<(Iface, &'static str)> {
     use azos_tpm::acpi::{Interface, Tpm2Table};
     let p = azos_arch::firmware::platform::platform();
     let &(_, pa, len) = p.acpi.tables().iter().find(|t| &t.0 == b"TPM2")?;
-    // ACPI memory is not in the direct map (the PMM keeps the firmware's
-    // reserved ranges out of it); the table is read through an identity alias,
-    // as a device window is.
+    // ACPI memory is not in the direct map (the PMM keeps the firmware's reserved ranges out). The table is read through an identity alias.
     if !super::map_mmio_region(pa as usize, len as usize) {
         return None;
     }
-    // SAFETY: `pa..pa + len` is the table the ACPI walk found and verified,
-    // mapped just above.
+    // SAFETY: `pa..pa + len` is the table the ACPI walk found and verified, mapped just above.
     let bytes = unsafe { core::slice::from_raw_parts(pa as usize as *const u8, len as usize) };
     let table = match Tpm2Table::parse(bytes) {
         Ok(t) => t,
@@ -218,9 +182,7 @@ fn probe(_dtb_ptr: usize) -> Option<(Iface, &'static str)> {
         }
         Interface::Crb { control_area, start } => {
             use azos_tpm::crb::{self, StartMethod, CTRL_BYTES};
-            // The pages from the locality registers (0x40 below, method 7)
-            // through the control area: one window, which on the PTP layout
-            // holds the buffers too.
+            // Locality registers (0x40 below, method 7) through the control area, one window. On the PTP layout it holds the buffers too.
             let lo = crb::head_for(control_area, start).unwrap_or(control_area) & !0xFFF;
             let hi = (control_area + CTRL_BYTES + 0xFFF) & !0xFFF;
             if !super::map_mmio_region(lo as usize, (hi - lo) as usize) {
@@ -258,8 +220,7 @@ fn probe(_dtb_ptr: usize) -> Option<(Iface, &'static str)> {
     }
 }
 
-/// riscv64, aarch64: the device tree's `tcg,tpm_tis-spi` node, on
-/// `TPM_SPI_BUS`, if a device answers that chip select.
+/// riscv64, aarch64: the device tree's `tcg,tpm_tis-spi` node, on `TPM_SPI_BUS`, if a device answers that chip select.
 #[cfg(not(target_arch = "x86_64"))]
 fn probe(dtb_ptr: usize) -> Option<(Iface, &'static str)> {
     use azos_devif::Spi as _;
@@ -267,8 +228,7 @@ fn probe(dtb_ptr: usize) -> Option<(Iface, &'static str)> {
         return None;
     }
     let blob = azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8;
-    // SAFETY: the pointer is the one the firmware handed the kernel;
-    // `dtb_spi_slave` bounds every read by the blob's own header.
+    // SAFETY: the pointer is the one the firmware handed the kernel; `dtb_spi_slave` bounds every read by the blob's own header.
     let node = unsafe { azos_dtb::dtb_spi_slave(blob, b"tcg,tpm_tis-spi") }?;
     let (bus, cs) = (azos_limits::TPM_SPI_BUS as u8, node.cs as u8);
     let cs_exists = || node.cs <= u32::from(u8::MAX) && azos_drv_bus::spi::spi_detect(bus, cs);
@@ -286,8 +246,7 @@ fn probe(dtb_ptr: usize) -> Option<(Iface, &'static str)> {
         }
     }
     let mut port = azos_drv_bus::spi::SpiPort::new(bus, cs);
-    // The TPM's SPI is mode 0. A controller that cannot take the part's clock
-    // keeps the one it has: slower, and the same bytes.
+    // The TPM's SPI is mode 0. A controller that cannot take the part's clock keeps its own: slower, same bytes.
     if !port.set_mode(0).is_ok() {
         azos_records::kwarn!("[TPM] spi.{}.{}: the controller refused mode 0: TPM not used", bus, cs);
         return None;
@@ -303,10 +262,7 @@ fn probe(dtb_ptr: usize) -> Option<(Iface, &'static str)> {
     Some((Tis::new(regs, KClock, 0), "device tree tcg,tpm_tis-spi"))
 }
 
-// ── Bringing it up ──────────────────────────────────────────────────────────
-
-/// A code for the decision record's `how`: the TPM's response code, or a
-/// number above 32 bits that names the driver's own error.
+/// A code for the decision record's `how`: the TPM response code, or above 32 bits a name for the driver's own error.
 fn error_code(e: Error) -> u64 {
     match e {
         Error::Tpm(rc) => u64::from(rc),
@@ -319,11 +275,13 @@ fn error_code(e: Error) -> u64 {
         | Error::TrailingData | Error::Malformed => 6 << 32,
         Error::NvMismatch => 7 << 32,
         Error::Fatal => 8 << 32,
+        Error::NoEntropy => 9 << 32,
+        Error::Integrity => 10 << 32,
+        Error::BadApproval => 11 << 32,
     }
 }
 
-/// Is the timebase running? The driver's timeouts are read off it, so a clock
-/// that stands still would make every wait endless.
+/// Is the timebase running? Timeouts are read off it, so a clock that stands still would make every wait endless.
 fn clock_runs() -> bool {
     let t0 = azos_time::now();
     for _ in 0..1_000_000 {
@@ -335,10 +293,7 @@ fn clock_runs() -> bool {
     false
 }
 
-/// Find the TPM, start it, extend the kernel image into its PCR and bring up
-/// the rollback floor's NV index. `false`, with the boot as it was, when there
-/// is no TPM or it does not work. Call once, at the entropy step: after the
-/// device windows are mapped, before anything draws from the pool.
+/// Find the TPM, start it. `false`, boot unchanged, when there is no TPM or it does not work. Call once, at the entropy step: after the device windows are mapped, before anything draws from the pool.
 pub(crate) fn init(dtb_ptr: usize) -> bool {
     let Some((iface, via)) = probe(dtb_ptr) else { return false };
     if !clock_runs() {
@@ -346,6 +301,18 @@ pub(crate) fn init(dtb_ptr: usize) -> bool {
         return false;
     }
     let mut tpm = Tpm::new(iface);
+    let pin = azos_limits::KEYSTORE_TPM_EK_NAME;
+    if !pin.is_empty() {
+        let Some(digest) = hex_bytes::<32>(pin) else {
+            azos_records::kerr!("[TPM] KEYSTORE_TPM_EK_NAME is not 64 hex digits: TPM not used");
+            return false;
+        };
+        let mut name = [0; 34];
+        name[..2].copy_from_slice(&azos_tpm::wire::ALG_SHA256.to_be_bytes());
+        name[2..].copy_from_slice(&digest);
+        tpm.pin_salt_ek(name);
+        kprintln!("[TPM] sessions are salted to the pinned endorsement key");
+    }
     let info = match tpm.probe() {
         Ok(i) => i,
         Err(e) => {
@@ -357,22 +324,23 @@ pub(crate) fn init(dtb_ptr: usize) -> bool {
         azos_records::kerr!("[TPM] {}: Startup failed ({:?}): TPM not used", via, e);
         return false;
     }
+    if let Err(e) = tpm.limits() {
+        azos_records::kerr!("[TPM] {}: cannot read TPM limits ({:?}): TPM not used", via, e);
+        return false;
+    }
     kprintln!("[TPM] TPM 2.0 vendor {:#06x} device {:#06x} rev {} via {}", info.vid, info.did, info.rid, via);
     check_banks(&mut tpm);
     *TPM.lock() = Some(tpm);
-    measure_kernel();
-    install_floor();
-    install_seclog();
     true
 }
 
-/// Orderly power-off or reboot, the TPM's last command
-/// (`azos_syscall::handlers::orderly_storage_down`, through the devices hook):
-/// `TPM2_Shutdown(STATE)`, so the next boot's
-/// `Startup(CLEAR)` does not count an unorderly shutdown toward the
-/// dictionary-attack lockout. The TPM leaves [`TPM`] first: nothing sends it a
-/// command after its Shutdown. Bounded by the driver's command timeouts; the
-/// power-off goes on whatever it answered.
+/// The rollback floors and the security log's anchor and counter, after the entropy step has mixed every boot source: their session salt and keys come from the pool, so earlier they would be read by password.
+pub(crate) fn install_nv() {
+    install_floor();
+    install_seclog();
+}
+
+/// Orderly power-off or reboot (`azos_syscall::handlers::orderly_storage_down`, devices hook): `TPM2_Shutdown(STATE)`, so the next `Startup(CLEAR)` does not count an unorderly shutdown toward dictionary-attack lockout. The TPM leaves [`TPM`] first. Bounded by the command timeouts; power-off continues either way.
 pub(crate) fn shutdown() {
     let Some(mut tpm) = TPM.lock().take() else { return };
     match tpm.shutdown(azos_tpm::tpm::StartupType::State) {
@@ -384,7 +352,7 @@ pub(crate) fn shutdown() {
 
 /// The boot's PCRs, `TPM_PCR_BASE` and the two after it.
 fn boot_pcrs() -> core::ops::Range<u8> {
-    Stage::Kernel.pcr()..Stage::Topology.pcr() + 1
+    azos_limits::TPM_PCR_BASE as u8..Stage::Topology.pcr() + 1
 }
 
 /// The banks, for the boot line: ` sha1 sha256`.
@@ -396,19 +364,15 @@ impl core::fmt::Display for Banks<'_> {
     }
 }
 
-/// Ask the TPM which PCR banks it allocated: the stages go into the SHA-256
-/// bank, and a TPM whose SHA-256 bank does not hold the boot's PCRs would
-/// accept every extend and drop it, so then none is sent ([`MEASURE`]).
-/// Another bank that holds them keeps its reset value there: said once, so a
-/// verifier knows to quote SHA-256.
+/// The release policy uses SHA-256 even when other banks also measure the stages.
 fn check_banks(tpm: &mut Tpm<Iface>) {
     use azos_tpm::wire::ALG_SHA256;
     let pcrs = boot_pcrs();
     let banks = match tpm.pcr_banks() {
         Ok(b) => b,
         Err(e) => {
-            azos_records::kwarn!("[TPM] GetCapability(PCRS) failed ({:?}): the banks are unknown, the boot \
-                                  extends SHA-256 unchecked", e);
+            MEASURE.store(false, Ordering::Relaxed);
+            azos_records::kwarn!("[TPM] GetCapability(PCRS) failed ({:?}): the boot is not measured", e);
             return;
         }
     };
@@ -417,17 +381,10 @@ fn check_banks(tpm: &mut Tpm<Iface>) {
         MEASURE.store(false, Ordering::Relaxed);
         azos_records::kwarn!("[TPM] the SHA-256 bank does not hold PCR{}..PCR{} (the firmware's allocation): \
                               the boot is not measured", pcrs.start, pcrs.end - 1);
-        return;
-    }
-    let others = banks.banks().iter().filter(|b| b.alg != ALG_SHA256).count();
-    if others != 0 {
-        kprintln!("[TPM] the boot extends the sha256 bank only: the {} other bank(s) keep their reset value in \
-                   PCR{}..PCR{}", others, pcrs.start, pcrs.end - 1);
     }
 }
 
-/// Fill `out` with TPM random bytes (the pool's seed source). `false` when
-/// there is no TPM or it failed.
+/// Fill `out` with TPM random bytes (the pool's seed source). `false` when there is no TPM or it failed.
 pub(crate) fn random(out: &mut [u8]) -> bool {
     match with(|t| t.get_random(out)) {
         Some(Ok(())) => true,
@@ -439,30 +396,54 @@ pub(crate) fn random(out: &mut [u8]) -> bool {
     }
 }
 
-// ── Measured boot ───────────────────────────────────────────────────────────
-
-/// Extend `digest` into `stage`'s PCR and write the decision record. `how` is
-/// the stage's own detail (see `Rule::MeasuredBoot`). A failed extend is
-/// said, recorded as a refusal, and the boot goes on without the stage.
-fn extend(stage: Stage, digest: [u8; 32], how: u64) {
+/// Extend the stage in every allocated bank and record its SHA-256 measurement.
+fn extend(stage: Stage, event: [u8; 32], how: u64) {
     if !MEASURE.load(Ordering::Relaxed) {
         return;
     }
     let pcr = stage.pcr();
-    let Some(r) = with(|t| t.pcr_extend(pcr, &digest)) else { return };
-    let d8 = u64::from_be_bytes([digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]]);
+    let Some(r) = with(|t| sealed(t, "measure", |s| match stage {
+        Stage::Kernel(source) => source.extend(s, pcr, &event),
+        Stage::Config | Stage::Topology => s.pcr_event(pcr, &event),
+    })) else { return };
     match r {
-        Ok(()) => {
-            azos_decision::record(Rule::MeasuredBoot, Verdict::Admit, u32::from(pcr), [stage as u64, d8, how]);
-            kprintln!("[TPM] PCR{} <- {} {:016x}{:016x}{:016x}{:016x}", pcr, stage.name(),
-                      d8, be64(&digest[8..16]), be64(&digest[16..24]), be64(&digest[24..32]));
+        Ok(digest) => {
+            #[cfg(feature = "boot-slots")]
+            if let Stage::Kernel(source) = stage { *KERNEL_EVENT.lock() = Some((event, source)); }
+            let d8 = be64(&digest[..8]);
+            azos_decision::record(Rule::MeasuredBoot, Verdict::Admit, u32::from(pcr), [u64::from(stage.number()), d8, how]);
+            kprintln!("[TPM] PCR{} <- {} {}", pcr, stage.name(), Hex(&digest));
+            match with(|t| t.pcr_read(pcr)) {
+                Some(Ok(value)) => kprintln!("[TPM] PCR{} read-back {}", pcr, Hex(&value)),
+                Some(Err(e)) => azos_records::kwarn!("[TPM] PCR{} read-back failed ({:?})", pcr, e),
+                None => {}
+            }
         }
         Err(e) => {
             azos_decision::record(Rule::MeasuredBoot, Verdict::Refuse, u32::from(pcr),
-                                  [stage as u64, d8, error_code(e)]);
+                                  [u64::from(stage.number()), be64(&event[..8]), error_code(e)]);
             azos_records::kerr!("[TPM] PCR{} extend ({}) FAILED ({:?}): the stage is not measured",
                                 pcr, stage.name(), e);
         }
+    }
+}
+
+fn hex_bytes<const N: usize>(hex: &str) -> Option<[u8; N]> {
+    if hex.len() != 2 * N || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0; N];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+struct Hex<'a>(&'a [u8; 32]);
+
+impl core::fmt::Display for Hex<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.chunks_exact(8).try_for_each(|c| write!(f, "{:016x}", be64(c)))
     }
 }
 
@@ -470,12 +451,7 @@ fn be64(b: &[u8]) -> u64 {
     u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
-fn sha256(b: &[u8]) -> [u8; 32] {
-    azos_crypto::sha256::sha256(b)
-}
-
-/// An NV index's password from public inputs: SHA-256 of `tag` and the
-/// index's number, big-endian.
+/// NV password from public inputs: SHA-256 of `tag` and the index number, big-endian.
 fn index_auth(tag: &[u8], index: u32) -> [u8; 32] {
     let mut h = azos_crypto::sha256::Sha256::new();
     h.update(tag);
@@ -483,233 +459,267 @@ fn index_auth(tag: &[u8], index: u32) -> [u8; 32] {
     h.finalize()
 }
 
-/// The kernel image: its build-id (SHA-256 of the linked text, before the
-/// boot-time rewrites) when Kconfig `LIVEPATCH` computed it, else SHA-256 of
-/// the text as it stands now, which is the same on one CPU and one mask but
-/// not across CPUs (the PAN and spin sites are rewritten per CPU).
-fn measure_kernel() {
-    let (digest, how) = match crate::boot::isa::build_id() {
-        Some(id) => (id, 0),
-        None => {
-            let (s, e) = crate::boot::isa::text_range();
-            // SAFETY: the kernel's own text, mapped and readable.
-            (sha256(unsafe { core::slice::from_raw_parts(s as *const u8, e - s) }), 1)
+/// The PCR side of `measure.rs`'s stages. `how` of the kernel stage names its source.
+pub(crate) fn extend_stage(number: u8, digest: [u8; 32], how: u64) {
+    match Stage::of(number, how) {
+        Some(stage) => extend(stage, digest, how),
+        None => azos_records::kerr!("[TPM] stage {} (how {}) has no PCR: not measured", number, how),
+    }
+}
+
+/// The approval of a slot sits beside its image: `KERN_<slot>.BIN` with the extension `.TPL`.
+#[cfg(feature = "boot-slots")]
+const fn tpl_path<const N: usize>(bin: &[u8]) -> [u8; N] {
+    let mut out = [0; N];
+    out.copy_from_slice(bin);
+    let (_, ext) = out.split_at_mut(N - 4);
+    assert!(matches!(&*ext, b".BIN"));
+    ext.copy_from_slice(b".TPL");
+    out
+}
+#[cfg(feature = "boot-slots")]
+const TPL_PATH_A: [u8; azos_ota::OTA_SLOT_A_PATH.len()] = tpl_path(azos_ota::OTA_SLOT_A_PATH);
+#[cfg(feature = "boot-slots")]
+const TPL_PATH_B: [u8; azos_ota::OTA_SLOT_B_PATH.len()] = tpl_path(azos_ota::OTA_SLOT_B_PATH);
+#[cfg(feature = "boot-slots")]
+const TPL_PATH_R: [u8; azos_ota::OTA_SLOT_R_PATH.len()] = tpl_path(azos_ota::OTA_SLOT_R_PATH);
+
+fn release(t: &mut Tpm<Iface>) -> Result<Option<azos_tpm::root::Release>, Error> {
+    if !azos_limits::KEYSTORE_TPM_NV_AUTHORIZE {
+        return Ok(None);
+    }
+    #[cfg(feature = "boot-slots")]
+    {
+        use azos_ota::{running_slot, SLOT_A, SLOT_B, SLOT_R};
+        use super::topology::{read_whole, FileRead};
+        use azos_tpm::approval::{Approval, BYTES};
+        let path: &[u8] = match running_slot() {
+            Some(SLOT_A) => &TPL_PATH_A,
+            Some(SLOT_B) => &TPL_PATH_B,
+            Some(SLOT_R) => &TPL_PATH_R,
+            _ => return Err(Error::BadApproval),
+        };
+        let mut bytes = [0; BYTES + 1];
+        if read_whole(path, &mut bytes) != FileRead::Read(BYTES) {
+            return Err(Error::BadApproval);
         }
-    };
-    extend(Stage::Kernel, digest, how);
-}
-
-/// The configuration the boot loaded: `ini` is the CONFIG.INI bytes when its
-/// signature verified, `None` when the factory defaults are in force.
-pub(crate) fn measure_config(ini: Option<&[u8]>) {
-    match ini {
-        Some(b) => extend(Stage::Config, sha256(b), 0),
-        None => extend(Stage::Config, sha256(b"azos:config:factory-defaults"), 1),
+        let ap = Approval::parse(&bytes[..BYTES])?;
+        let hex = azos_limits::KEYSTORE_TPM_POLICY_KEY;
+        let (id, source) = (*KERNEL_EVENT.lock()).ok_or(Error::BadApproval)?;
+        if id != ap.image_id {
+            return Err(Error::BadApproval);
+        }
+        let key = hex_bytes::<64>(hex).ok_or(Error::BadApproval)?;
+        azos_tpm::root::Release::verify(t, &key, Stage::Kernel(source).pcr(), &ap, source).map(Some)
     }
+    #[cfg(not(feature = "boot-slots"))]
+    { let _ = t; Err(Error::BadApproval) }
 }
 
-/// The topology the boot installed: `caps` is CAPS.TOM when the signed set was
-/// installed (it binds SCHED.TOM's hash), `None` for the built-in topology.
-pub(crate) fn measure_topology(caps: Option<&[u8]>) {
-    match caps {
-        Some(b) => extend(Stage::Topology, sha256(b), 0),
-        None => extend(Stage::Topology, sha256(b"azos:topology:builtin"), 1),
-    }
-}
+const ROOT_VACUOUS: u32 = 6;
+const ROOT_VACUOUS_REFUSED: u32 = 7;
 
-// ── The keystore's root ─────────────────────────────────────────────────────
-
-/// The NV password of the keystore secret's index: a function of the index, as
-/// the floor's is. It is built from public constants, so it is NOT a secret
-///: what keeps the keystore root is the session lock
-/// [`install_keystore_root`] issues right after its read (`secret_lock`).
-fn keystore_auth() -> [u8; 32] {
-    index_auth(b"azos/keystore-tpm-nv/v1.", azos_tpm::tpm::SECRET_INDEX)
-}
-
-/// Define the keystore secret's NV index (once per TPM), read the secret out
-/// of it, drawing it from the entropy pool the first time, lock the index for
-/// the rest of the TPM session (no read, no write until the next TPM Reset:
-/// nothing that reaches the TPM after this point can read the root or plant
-/// one for the next boot), and install it as the root of the `tpm_nv`
-/// backend. A secret whose index could not be locked is not installed: the
-/// root would be readable by whoever reaches the TPM next. Without Kconfig
-/// `KEYSTORE_TPM_NV`, a TPM, or a seeded pool at the first boot, the backend
-/// has no root and says `NOT_READY`. The first boot waits on
-/// `NV_DefineSpace` (see the module doc).
-///
-/// Still open (needs policy sessions): code that runs on the TPM BEFORE this
-/// boot locks it, such as another OS booted from removable media, reads the
-/// index with the public password. A PCR policy over the stages this file
-/// measures would close that.
 pub(crate) fn install_keystore_root() -> bool {
-    use azos_tpm::tpm::{SECRET_BYTES, SECRET_INDEX};
-    if !azos_limits::KEYSTORE_TPM_NV || TPM.lock().is_none() {
+    use azos_crypto::{ct::secure_zero, keystore::Backend, rng};
+    use azos_records::{kerr, kwarn};
+    use azos_tpm::tpm::SECRET_INDEX;
+    if !azos_limits::KEYSTORE_TPM_NV {
         return false;
     }
-    let auth = keystore_auth();
-    let mut fresh = [0u8; SECRET_BYTES as usize];
-    // The pool's own lock does not keep preemption off (see `boot/swap.rs`).
-    let seeded = {
-        let _cs = azos_sync::critical_section();
-        azos_crypto::entropy::fill(&mut fresh)
-    };
+    let mask = azos_limits::KEYSTORE_TPM_NV_PCRS as u32;
+    let own = boot_pcrs().fold(0, |bits, p| bits | 1 << p);
+    let mut secret = [0; 32];
     let r = with(|t| {
-        t.secret_provision(&[], SECRET_INDEX, &auth)?;
-        if seeded {
-            t.secret_load_or_create(SECRET_INDEX, &auth, &fresh).map(Some)
-        } else {
-            t.secret_read(SECRET_INDEX, &auth)
+        let binding = azos_tpm::root::Binding::read(t, mask, own)?;
+        let g = gate::root_gate(&binding, azos_limits::KEYSTORE_TPM_NV_VACUOUS_REFUSE,
+            azos_limits::KEYSTORE_TPM_CHAIN);
+        if g != gate::Gate::Admit {
+            let advisory = g == gate::Gate::Advisory;
+            let subject = if advisory { ROOT_VACUOUS } else { ROOT_VACUOUS_REFUSED };
+            let receipt = azos_decision::record_receipt(Rule::HardeningFallback, Verdict::Refuse, subject,
+                [super::isa::ISA_CODE, u64::from(SECRET_INDEX), u64::from(mask)]);
+            let why = match g {
+                gate::Gate::Unchained => "no declared measured boot chain (KEYSTORE_TPM_CHAIN)",
+                _ if binding.measured => "no external measurement by the loader (PCR 4)",
+                _ => "no external measurement",
+            };
+            kwarn!("[KEYS] TPM root PCR mask {:#08x} has {} (refuse={}), receipt {}", mask, why, !advisory, receipt);
+            if !advisory { return Err(Error::BadApproval); }
         }
+        let release = release(t)?;
+        binding.load(t, release.as_ref(), &mut rng::fill, &mut secret)
     });
-    azos_crypto::ct::secure_zero(&mut fresh);
-    // Whatever the read gave, an index of ours left open could be read now,
-    // or written for the next boot to adopt. Not one that is not ours: our
-    // password would be a failed authorization there, counted against the
-    // TPM's dictionary-attack lockout if that index is not `NO_DA`.
-    let locked = match r {
-        Some(Err(Error::NvMismatch)) | None => None,
-        _ => with(|t| t.secret_lock(SECRET_INDEX, &auth)),
-    };
-    match r {
-        Some(Ok(Some(mut secret))) => {
-            if let Some(Err(e)) = locked {
-                azos_crypto::ct::secure_zero(&mut secret);
-                azos_records::kerr!("[KEYS] TPM NV index {:#010x} could not be locked for the session ({:?}): \
-                                     its secret stays readable, so the tpm_nv backend gets no root", SECRET_INDEX, e);
-                return false;
-            }
-            let ok = azos_syscall::keys::install_root(azos_crypto::keystore::Backend::TpmNv, &secret);
-            azos_crypto::ct::secure_zero(&mut secret);
+    let installed = match r {
+        Some(Ok(())) => {
+            let ok = azos_syscall::keys::install_root(Backend::TpmNv, &secret);
             if ok {
                 kprintln!("[KEYS] TPM NV index {:#010x}: the tpm_nv backend has its root (index locked \
                            until the next TPM reset)", SECRET_INDEX);
             }
             ok
         }
-        Some(Ok(None)) => {
-            azos_records::kwarn!("[KEYS] TPM NV index {:#010x} holds no secret and the entropy pool is not seeded: \
+        Some(Err(Error::NoEntropy)) => {
+            kwarn!("[KEYS] TPM NV index {:#010x} needs seeded entropy for its HMAC session: \
                                   the tpm_nv backend has no root", SECRET_INDEX);
             false
         }
         Some(Err(Error::NvMismatch)) => {
-            azos_records::kerr!("[KEYS] TPM NV index {:#010x} exists and is not ours (attributes, size or policy \
+            kerr!("[KEYS] TPM NV index {:#010x} exists and is not ours (attributes, size or policy \
                                  differ): the tpm_nv backend has no root", SECRET_INDEX);
             false
         }
         Some(Err(Error::Tpm(azos_tpm::wire::RC_NV_LOCKED))) => {
-            azos_records::kerr!("[KEYS] TPM NV index {:#010x} is locked: the TPM was not reset since a boot \
+            kerr!("[KEYS] TPM NV index {:#010x} is locked: the TPM was not reset since a boot \
                                  read it (a warm restart that kept the TPM's session); the tpm_nv backend \
                                  has no root until a reset", SECRET_INDEX);
             false
         }
         Some(Err(e)) => {
-            azos_records::kerr!("[KEYS] the TPM NV secret cannot be provisioned or read ({:?}): the tpm_nv \
-                                 backend has no root", e);
+            kerr!("[KEYS] TPM NV root unavailable ({:?})", e);
             false
         }
         None => false,
-    }
+    };
+    secure_zero(&mut secret);
+    installed
 }
 
-// ── The OTA rollback floor ──────────────────────────────────────────────────
-
-/// `hardening-fallback`'s subject for an OTA floor index that is not the
-/// undeletable one.
+/// `hardening-fallback`'s subject for an OTA floor index that is not the undeletable one.
 const FLOOR_ADVISORY: u32 = 4;
 
-/// May this kernel create an index in the platform hierarchy itself? Kconfig
-/// `TPM_CREATE_UNDELETABLE`, development builds only; a release kernel only
-/// adopts what provisioning made.
+/// May this kernel create a platform-hierarchy index? Kconfig `TPM_CREATE_UNDELETABLE`, development builds only. A release kernel only adopts what provisioning made.
 const CREATE_UNDELETABLE: bool = azos_limits::TPM_CREATE_UNDELETABLE;
 const _: () = assert!(
     !CREATE_UNDELETABLE || azos_limits::BUILD_TYPE_DEV,
     "only a development kernel creates platform-hierarchy indexes (TPM_CREATE_UNDELETABLE)"
 );
 
-/// Define index `index` (or adopt the one there): the undeletable variant in
-/// the platform hierarchy when this kernel may create one and the hierarchy
-/// is open, else the owner-hierarchy one.
-fn provision(t: &mut Tpm<Iface>, index: u32, attrs: u32, size: u16, auth: &[u8]) -> Result<azos_tpm::tpm::Adopted, Error> {
+/// Define `index`, or adopt what is there: platform hierarchy (undeletable) when this kernel may create one and the hierarchy is open, else the owner hierarchy.
+fn provision(
+    t: &mut Tpm<Iface>, index: u32, attrs: u32, size: u16, auth: &[u8], policy: &[u8],
+) -> Result<azos_tpm::tpm::Adopted, Error> {
     if CREATE_UNDELETABLE {
-        match t.nv_create_undeletable(index, attrs, size, auth) {
+        match t.nv_create_undeletable(index, attrs, size, auth, policy) {
             Ok(k) => return Ok(k),
             Err(Error::NvMismatch) => return Err(Error::NvMismatch),
             // The platform hierarchy is closed (the firmware's): the owner's.
             Err(_) => {}
         }
     }
-    t.nv_adopt(&[], index, attrs, size, auth)
+    t.nv_adopt(&[], index, attrs, size, auth, policy)
 }
 
-fn floor_auth() -> [u8; 32] {
-    azos_ota::floor::nv_auth(FLOOR_INDEX)
+/// Record the first use of password authorization before issuing the command.
+fn sealed<R>(t: &mut Tpm<Iface>, what: &str, op: impl FnOnce(&mut azos_tpm::salted::Sealed<Iface>) -> Result<R, Error>)
+    -> Result<R, Error> {
+    const NV_PASSWORD_FALLBACK: u32 = 8;
+    static RECORDED: AtomicBool = AtomicBool::new(false);
+    t.with_nv(&mut azos_crypto::rng::fill, |s| {
+        if !s.is_salted() && !RECORDED.swap(true, Ordering::Relaxed) {
+            let receipt = azos_decision::record_receipt(Rule::HardeningFallback, Verdict::Refuse, NV_PASSWORD_FALLBACK,
+                [super::isa::ISA_CODE, 0, 0]);
+            azos_records::kwarn!("[TPM] {}: pool unseeded, commands use password authorization until seeding, receipt {}", what, receipt);
+        }
+        op(s)
+    }).map(|(value, _)| value)
 }
 
-fn floor_raise(to: u32) -> Option<u32> {
-    let auth = floor_auth();
-    match with(|t| t.floor_raise(FLOOR_INDEX, &auth, to))? {
+fn floor_raise(index: u32, to: u32) -> Option<u32> {
+    let auth = floor::nv_auth(index);
+    match with(|t| sealed(t, "floor", |s| s.floor_raise(index, &auth, to)))? {
         Ok(now) => Some(now),
         Err(e) => {
-            azos_records::kerr!("[TPM] OTA floor: raising to {} FAILED ({:?}): the volume's floor holds alone", to, e);
+            azos_records::kerr!("[TPM] floor index {:#010x}: raising to {} FAILED ({:?}): the volume's floor holds alone",
+                index, to, e);
             None
         }
     }
 }
 
-static FLOOR: azos_ota::floor::Backend = azos_ota::floor::Backend { raise: floor_raise };
+static FLOOR: floor::Backend = floor::Backend { raise: |to| floor_raise(FLOOR_INDEX, to) };
 
-/// Define the floor's NV index (once per TPM), read it, and install it as the
-/// OTA floor's second home. Any failure leaves BOOTMETA's floor holding alone,
-/// and says so.
+static KEY_FLOORS: key_floor::KeyBackend = key_floor::KeyBackend {
+    raise: |i, to| floor_raise(KEY_FLOOR_INDEX[i], to),
+    max: azos_tpm::tpm::FLOOR_MAX,
+};
+
+/// The key set's floors beside BOOTMETA's, read before the key set replays; any failure leaves BOOTMETA's alone.
+fn install_key_floors() {
+    let r = with(|t| {
+        for index in KEY_FLOOR_INDEX {
+            provision(t, index, azos_tpm::tpm::FLOOR_ATTRS, azos_tpm::tpm::FLOOR_BYTES, &floor::nv_auth(index), &[])?;
+        }
+        let (now, undeletable) = sealed(t, "key set floors", |s| {
+            let mut now = [0; 3];
+            let mut undeletable = true;
+            for (n, index) in now.iter_mut().zip(KEY_FLOOR_INDEX) {
+                let (level, kind) = s.floor_read_adopted(index, &floor::nv_auth(index))?;
+                *n = level;
+                undeletable &= kind == azos_tpm::tpm::Adopted::Undeletable;
+            }
+            Ok((now, undeletable))
+        })?;
+        Ok::<_, Error>((now, undeletable))
+    });
+    match r {
+        Some(Ok((now, undeletable))) => {
+            key_floor::install_keys(&KEY_FLOORS, now);
+            kprintln!("[TPM] key set floors: NV indexes {:#010x}.. hold epoch {}, module epoch {}, sequence {}{}",
+                KEY_FLOOR_INDEX[0], now[0], now[1], now[2],
+                if undeletable { " (undeletable)" } else { ", ADVISORY: owner-hierarchy indexes" });
+        }
+        Some(Err(e)) => azos_records::kerr!(
+            "[TPM] key set floors: the NV indexes cannot be provisioned or read ({:?}): BOOTMETA's floors hold alone", e),
+        None => {}
+    }
+}
+
+/// Define the floor's NV index (once), read it, and install it as the OTA floor's second home. Any failure leaves BOOTMETA's floor holding alone.
 fn install_floor() {
+    use azos_records::{kerr, kwarn};
     if !azos_limits::OTA_FLOOR_TPM_NV {
         return;
     }
-    let auth = floor_auth();
+    if cfg!(feature = "key-rotation") {
+        install_key_floors();
+    }
+    let auth = floor::nv_auth(FLOOR_INDEX);
     let r = with(|t| {
-        let kind = provision(t, FLOOR_INDEX, azos_tpm::tpm::FLOOR_ATTRS, azos_tpm::tpm::FLOOR_BYTES, &auth)?;
-        Ok::<_, Error>((kind, t.floor_read(FLOOR_INDEX, &auth)?))
+        provision(t, FLOOR_INDEX, azos_tpm::tpm::FLOOR_ATTRS, azos_tpm::tpm::FLOOR_BYTES, &auth, &[])?;
+        sealed(t, "floor", |s| s.floor_read_adopted(FLOOR_INDEX, &auth))
     });
     match r {
-        Some(Ok((kind, now))) => {
-            azos_ota::floor::install(&FLOOR, now);
+        Some(Ok((now, kind))) => {
+            floor::install(&FLOOR, now);
             if kind == azos_tpm::tpm::Adopted::Undeletable {
                 kprintln!("[TPM] OTA rollback floor: NV index {:#010x} (undeletable), holds epoch {}", FLOOR_INDEX, now);
             } else {
-                azos_records::kwarn!(
+                kwarn!(
                     "[TPM] OTA rollback floor: NV index {:#010x} holds epoch {}, ADVISORY: an owner-hierarchy index, \
                      which whoever can send TPM owner commands can undefine and define again at zero",
                     FLOOR_INDEX, now
                 );
-                let isa = if cfg!(target_arch = "x86_64") { 2 } else if cfg!(target_arch = "aarch64") { 1 } else { 0 };
-                azos_decision::record(Rule::HardeningFallback, Verdict::Refuse, FLOOR_ADVISORY, [isa, 0, 0]);
+                azos_decision::record(Rule::HardeningFallback, Verdict::Refuse, FLOOR_ADVISORY, [super::isa::ISA_CODE, 0, 0]);
             }
         }
-        Some(Err(Error::NvMismatch)) => azos_records::kerr!(
+        Some(Err(Error::NvMismatch)) => kerr!(
             "[TPM] OTA rollback floor: NV index {:#010x} exists and is not ours (attributes, size or \
              policy differ): not used, the volume's floor holds alone", FLOOR_INDEX),
-        Some(Err(e)) => azos_records::kerr!(
+        Some(Err(e)) => kerr!(
             "[TPM] OTA rollback floor: the NV index cannot be provisioned or read ({:?}): not used, \
              the volume's floor holds alone", e),
         None => {}
     }
 }
 
-// ── The sealed security log's anchor and counter ────────────────────────────
-
-/// The password of the anchor's and the counter's indexes: public inputs, as
-/// the floor's, so it keeps out software that does not know the scheme.
-/// Whoever has it can extend the anchor (which the next seal reads back and
-/// reports as diverged) and increment the counter (which shows as a gap);
-/// neither moves either index back.
+/// Password of the anchor and counter indexes, from public inputs. Whoever has it can extend the anchor (the next seal reads that as diverged) and increment the counter (a gap). Neither moves an index back.
 fn chain_auth(index: u32) -> [u8; 32] {
     index_auth(b"azos/seclog/v2", index)
 }
 
 fn chain_increment() -> Option<u64> {
     let auth = chain_auth(COUNTER_INDEX);
-    match with(|t| t.counter_increment(COUNTER_INDEX, &auth))? {
+    match with(|t| sealed(t, "security log", |s| s.counter_increment(COUNTER_INDEX, &auth)))? {
         Ok(v) => Some(v),
         Err(e) => {
             azos_records::kerr!("[TPM] security log: NV_Increment FAILED ({:?})", e);
@@ -720,7 +730,7 @@ fn chain_increment() -> Option<u64> {
 
 fn chain_extend(data: &[u8; 32]) -> bool {
     let auth = chain_auth(CHAIN_INDEX);
-    match with(|t| t.nv_extend(CHAIN_INDEX, &auth, data)) {
+    match with(|t| sealed(t, "security log", |s| s.chain_extend(CHAIN_INDEX, &auth, data))) {
         Some(Ok(())) => true,
         Some(Err(e)) => {
             azos_records::kerr!("[TPM] security log: NV_Extend FAILED ({:?})", e);
@@ -732,15 +742,13 @@ fn chain_extend(data: &[u8; 32]) -> bool {
 
 fn chain_value() -> Option<[u8; 32]> {
     let auth = chain_auth(CHAIN_INDEX);
-    with(|t| t.chain_read(CHAIN_INDEX, &auth).ok()).flatten()
+    with(|t| sealed(t, "security log", |s| s.chain_read(CHAIN_INDEX, &auth)))?.ok()
 }
 
 static CHAIN: super::seclog::Hw =
     super::seclog::Hw { increment: chain_increment, extend: chain_extend, read: chain_value };
 
-/// Define the anchor's extend index and the counter (once per TPM), read
-/// both, and install them as the security log's seal. Any failure leaves the
-/// log forward-only, and its anchor record says why.
+/// Define the anchor's extend index and the counter (once), read both, and install them as the security log's seal. Any failure leaves the log forward-only, and its anchor record says why.
 fn install_seclog() {
     use azos_seclog::Reason;
     if !azos_limits::SEC_LOG_SEAL_TPM_NV || !azos_records::SECURITY {
@@ -748,9 +756,13 @@ fn install_seclog() {
     }
     let (a_auth, c_auth) = (chain_auth(CHAIN_INDEX), chain_auth(COUNTER_INDEX));
     let r = with(|t| {
-        let a = provision(t, CHAIN_INDEX, azos_tpm::tpm::CHAIN_ATTRS, azos_tpm::tpm::CHAIN_BYTES, &a_auth)?;
-        let c = provision(t, COUNTER_INDEX, azos_tpm::tpm::COUNTER_ATTRS, azos_tpm::tpm::COUNTER_BYTES, &c_auth)?;
-        Ok::<_, Error>((a, c, t.chain_read(CHAIN_INDEX, &a_auth)?, t.counter_read(COUNTER_INDEX, &c_auth)?))
+        provision(t, CHAIN_INDEX, azos_tpm::tpm::CHAIN_ATTRS, azos_tpm::tpm::CHAIN_BYTES, &a_auth, &[])?;
+        provision(t, COUNTER_INDEX, azos_tpm::tpm::COUNTER_ATTRS, azos_tpm::tpm::COUNTER_BYTES, &c_auth, &[])?;
+        sealed(t, "security log", |s| {
+            let (anchor, a) = s.chain_read_adopted(CHAIN_INDEX, &a_auth)?;
+            let (counter, c) = s.counter_read_adopted(COUNTER_INDEX, &c_auth)?;
+            Ok((a, c, anchor, counter))
+        })
     });
     match r {
         Some(Ok((a, c, anchor, counter))) => {
@@ -770,8 +782,7 @@ fn install_seclog() {
             );
         }
         Some(Err(e)) => {
-            // An index with other attributes, or one that refuses the
-            // kernel's password: someone else defined it.
+            // Other attributes, or a password the kernel's is refused: someone else defined the index.
             let squatted = e == Error::NvMismatch || matches!(e, Error::Tpm(rc) if azos_tpm::tpm::rc_is_auth_refused(rc));
             let reason = if squatted { Reason::IndexUnusable } else { Reason::ReadFailed };
             super::seclog::forward_because(reason);

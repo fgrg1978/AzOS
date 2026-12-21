@@ -21,9 +21,15 @@ set -euo pipefail
 isa="${1:?isa}"; image="${2:?linux Image}"; disk="${3:?disk}"; out="${4:?outdir}"
 here="$(cd "$(dirname "$0")" && pwd)"
 prog="${PROG:-lat}"
-brew_clang="$(brew --prefix llvm 2>/dev/null)/bin/clang"
-[ -x "$brew_clang" ] || brew_clang=clang
-cc="${LX_CC:-$brew_clang}"
+cc="${LX_CC:-}"
+if [ -z "$cc" ]; then
+    prefix="$(brew --prefix llvm 2>/dev/null)" || prefix=
+    if [ -n "$prefix" ] && [ -x "$prefix/bin/clang" ]; then
+        cc="$prefix/bin/clang"
+    else
+        cc=clang
+    fi
+fi
 lld="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/rust-lld"
 mkdir -p "$out/root"; out="$(cd "$out" && pwd)"
 common=(-ffreestanding -fno-builtin -fno-pic -fno-stack-protector -O2 -Wall -Wextra -Werror)

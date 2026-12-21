@@ -4,3 +4,7 @@
 
 pub(crate) mod zicboz;
 pub(crate) mod hv;
+#[cfg(feature = "ktest")]
+pub(crate) mod sum_entry;
+#[cfg(feature = "ktest")]
+mod sum_switch;

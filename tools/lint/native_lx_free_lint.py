@@ -155,6 +155,10 @@ class Graph:
         own = os.path.join(root, KCONFIG)
         self.tags = tags([own] if os.path.exists(own) else [])
         every = glob.glob(os.path.join(root, "config", "**", "Kconfig*"), recursive=True)
+        menu = os.path.join(root, "config", "Kconfig")
+        if os.path.exists(menu):
+            every += [os.path.join(root, m) for m in re.findall(r'^source "([^"]+)"', open(menu, encoding="utf-8").read(), re.M)
+                      if not m.startswith("config/")]
         self.native_tags = tags(p for p in every if os.path.abspath(p) != os.path.abspath(own)) - self.tags
         self.gates = {}
 

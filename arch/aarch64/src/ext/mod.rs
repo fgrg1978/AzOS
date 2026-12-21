@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! aarch64-only extras with no counterpart on the other ISAs.
 
+pub mod board_map;
+#[cfg(any(feature = "boot-selftests", feature = "hyp-monitor", feature = "hyp-cost-probe"))]
+pub mod boot_checks;
 pub mod callee_saved;
 pub mod hv;
 pub mod mitigations;

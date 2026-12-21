@@ -24,6 +24,7 @@ import time
 BAD = (
     re.compile(r"\[compmgr\] cannot (map|read) the plan"),
     re.compile(r"\[MEM\] spawn REFUSED: COMPMGR\.ELF"),
+    re.compile(r"^\[compmgr\] (spawn-refused|unstartable|give-up|escalate|safe-state|view-rejected) \S+", re.M),
 )
 SELECT = {"riscv64": "RISCV64_SELECT", "aarch64": "AARCH64_SELECT", "x86_64": "X86_64_SELECT"}
 
@@ -37,7 +38,7 @@ def judge(console):
             return "the console says `%s`" % m.group(0)
     if "[compmgr] AzOS component manager" not in text:
         return "no `[compmgr] AzOS component manager` banner"
-    if not re.search(r"^\[compmgr\] start \S+", text, re.M):
+    if not re.search(r"^\[compmgr\] start \S+ tid=[1-9]\d* code=\d+ attempt=\d+$", text, re.M):
         return "the manager started no component"
     return None
 
@@ -97,7 +98,7 @@ def run(isa, scenario):
     return 0
 
 
-GOOD = "[compmgr] AzOS component manager\n[compmgr] start NAMESD.ELF tid=9\n"
+GOOD = "[compmgr] AzOS component manager\n[compmgr] start NAMESD.ELF tid=9 code=0 attempt=0\n"
 
 
 def self_test():
@@ -109,6 +110,9 @@ def self_test():
         ("the spawn is refused", "[MEM] spawn REFUSED: COMPMGR.ELF needs 33 pages, its budget is 32\n", True),
         ("no manager", "[SUP] boot\n", True),
         ("no start", "[compmgr] AzOS component manager\n", True),
+        ("a start line without a task", "[compmgr] AzOS component manager\n[compmgr] start NAMESD.ELF\n", True),
+        ("start then the spawn is refused", GOOD + "[compmgr] spawn-refused FSD.ELF tid=0 code=-12 attempt=0\n", True),
+        ("start then give-up", GOOD + "[compmgr] give-up FSD.ELF tid=9 code=1 attempt=3\n", True),
     ):
         if (judge(console) is not None) != red:
             fails.append(name)

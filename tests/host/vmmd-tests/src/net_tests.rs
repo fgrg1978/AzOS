@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The net backend: frames out of the transmit queue, frames into the
-//! receive queue, with the modern 12-byte header.
 
 use crate::harness::*;
 use crate::mmio::Transport;
@@ -25,7 +23,6 @@ fn nic() -> Nic {
     Nic { t, ram, rx, tx }
 }
 
-/// An Ethernet frame from `src` to `dst` carrying `payload` bytes.
 fn frame(dst: [u8; 6], src: [u8; 6], payload: usize) -> Vec<u8> {
     let mut f = Vec::new();
     f.extend_from_slice(&dst);
@@ -36,7 +33,6 @@ fn frame(dst: [u8; 6], src: [u8; 6], payload: usize) -> Vec<u8> {
 }
 
 impl Nic {
-    /// The guest sends `frame` behind a header, in one buffer.
     fn send(&mut self, frame: &[u8]) {
         let mut buf = vec![0u8; HDR];
         buf.extend_from_slice(frame);
@@ -45,7 +41,6 @@ impl Nic {
         kick(&mut self.t, &mut self.ram, 1);
     }
 
-    /// The guest offers a receive buffer of `len` bytes.
     fn offer(&mut self, len: u32) -> u64 {
         let a = self.ram.put(&vec![0xCC; len as usize]);
         self.rx.post(&mut self.ram, &[(a, len, true)]);
@@ -96,7 +91,7 @@ fn a_frame_from_another_station_is_not_sent() {
     n.send(&frame(PEER, [0xFF; 6], 50));
     assert!(n.t.dev.link.sent.is_empty());
     assert_eq!(n.t.dev.dropped_tx, 2);
-    // The buffers are still returned: a dropped frame is not a stuck queue.
+    // A dropped frame still returns its buffers, or the queue sticks.
     assert_eq!(n.tx.used_idx(&n.ram), 2);
     n.send(&frame(PEER, MAC, 50));
     assert_eq!(n.t.dev.link.sent.len(), 1);
@@ -111,7 +106,7 @@ fn frames_that_are_too_short_or_too_long_are_dropped() {
     assert_eq!(n.t.dev.dropped_tx, 2);
     n.send(&frame(PEER, MAC, FRAME_MAX - 14));
     assert_eq!(n.t.dev.link.sent.len(), 1, "the largest frame goes");
-    // A buffer without even a header.
+    // Shorter than a header.
     let a = n.ram.put(&[1, 2, 3]);
     n.tx.post(&mut n.ram, &[(a, 3, false)]);
     kick(&mut n.t, &mut n.ram, 1);
@@ -150,7 +145,6 @@ fn a_frame_waits_for_a_buffer_and_then_arrives() {
     n.t.poll(&mut n.ram);
     assert_eq!(n.rx.used_idx(&n.ram), 0, "no buffer, nothing delivered");
     let a = n.offer(1600);
-    // The guest kicks the receive queue after refilling it.
     kick(&mut n.t, &mut n.ram, 0);
     assert_eq!(n.rx.used_idx(&n.ram), 1);
     assert_eq!(n.ram.get(a + HDR as u64, f.len()), f);
@@ -194,8 +188,6 @@ fn polling_before_the_driver_is_ready_takes_nothing() {
     assert_eq!(t.dev.link.inbox.len(), 1);
 }
 
-/// The guest's NIC joined to a virtual interface: the virtio-net device on
-/// one end of a ring pair, whoever bridges it on the other.
 mod joined {
     use super::*;
     use crate::ringlink::{Peer, RingLink, REGION_BYTES};
@@ -211,8 +203,7 @@ mod joined {
 
     fn joined() -> Joined {
         let mut mem = vec![0u64; REGION_BYTES.div_ceil(8)];
-        // SAFETY: a live, 8-aligned Vec of REGION_BYTES that outlives both ends
-        // (it is a field of the struct that holds them).
+        // SAFETY: `mem` is 8-aligned, REGION_BYTES long, and outlives both ends (a field of the struct that holds them).
         let (a, b) = unsafe { (RingLink::new(mem.as_mut_ptr() as *mut u8), RingLink::new(mem.as_mut_ptr() as *mut u8)) };
         let mut ram = Ram::new();
         let (rx, tx) = (Queue::new(0, 16), Queue::new(1, 16));
@@ -253,7 +244,6 @@ mod joined {
     #[test]
     fn a_bridge_that_lies_in_a_slot_or_floods_the_ring_cannot_reach_guest_memory() {
         let mut j = joined();
-        // The guest gets a buffer smaller than the frame, then a good one.
         assert!(j.peer.give(&frame(MAC, PEER, 1400)));
         assert!(j.peer.give(&frame(MAC, PEER, 20)));
         let small = j.ram.put(&vec![0xCC; 64]);
@@ -278,7 +268,7 @@ mod joined {
             j.tx.post(&mut j.ram, &[(a, buf.len() as u32, false)]);
         }
         kick(&mut j.t, &mut j.ram, 1);
-        // Eight slots hold; the rest are dropped and counted, every buffer comes back.
+        // Eight slots hold. The rest are dropped and counted, and every buffer comes back.
         assert_eq!(j.t.dev.sent, crate::ringlink::SLOTS);
         assert_eq!(j.t.dev.dropped_tx, 16 - crate::ringlink::SLOTS);
         assert_eq!(j.tx.used_idx(&j.ram), 16);

@@ -1,25 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for the dry run and the speculative chain (innovation R6):
-//! `effect_gate::dry_run` and `effect_spec.rs` over the real gate, the real
-//! flight recorder and the real decision journal.
-//!
-//! The properties and the test that holds each:
-//!
-//! * a dry run gives exactly the receipt the real call gets, and changes
-//!   nothing, over 1000 random cases of every input the admission reads:
-//!   `a_dry_run_gives_the_receipt_the_real_call_gets_and_changes_nothing`;
-//! * a chain of 100 held calls queues no effect record and writes no device;
-//!   its commit issues all 100, in order, each with its record:
-//!   `a_hundred_held_effects_leave_nothing_until_commit_then_issue_in_order`;
-//! * a world that changed between hold and commit refuses at commit with a
-//!   receipt, and the chain ends there:
-//!   `a_tightened_envelope_or_a_latched_stop_refuses_a_held_effect_at_commit`;
-//! * a stop is never held: `a_stop_is_never_held_and_is_always_admitted`;
-//! * the chain's limit refuses the next hold and keeps what is held:
-//!   `the_limit_refuses_the_next_hold_and_keeps_the_chain`;
-//! * a chain past its deadline is dropped with a record, by the watchdog's
-//!   pass and by a late commit: `a_chain_past_its_deadline_is_dropped_with_a_record`.
+//! Dry run and speculative chain over the real gate, recorder and decision journal.
 //!
 //! **Canaries** (host gate rows, each with the test it must turn red):
 //! `dry-run-skips-judge-canary` the first test; `dry-run-records-canary` the
@@ -41,7 +22,7 @@ const T0: u64 = 1_000_000_000;
 const OP_COAST: u8 = 1;
 const AGENT: u32 = 1 << 3;
 
-/// The meet of the data's provenance and the Domain's row level, set per case.
+/// Provenance meet and the Domain row level, set per case.
 static MEET: AtomicU8 = AtomicU8::new(0);
 static ROW: AtomicU8 = AtomicU8::new(0);
 
@@ -59,8 +40,7 @@ fn drive(subject: u16, _op: u8) -> bool {
     true
 }
 
-/// The scene: probes installed, a driver registered so a watch can be armed,
-/// the clock set, nothing held, no chain.
+/// Probes installed and a driver registered so a watch can be armed.
 fn scene() -> Scene {
     effect_gate::set_provenance_probe(probe);
     effect_gate::set_envelope_probe(row_probe);
@@ -73,8 +53,7 @@ fn scene() -> Scene {
     Scene
 }
 
-/// Puts the probes' answers back to "nothing restricts" and forgets the chains,
-/// panic or not: the probes are process state the other tests of the suite see.
+/// Probes are process-wide, so put them back even on panic.
 struct Scene;
 
 impl Drop for Scene {
@@ -109,7 +88,7 @@ fn wheel(subject: u16, class: Class, tag: u32, duty: u32) -> Effect {
     Effect { kind: KIND_MOTOR, class, subject, tid: 77, a0: tag, a1: duty }
 }
 
-/// Queue effects until the ring refuses one, under no restriction.
+/// Fill until the ring refuses, with the meet cleared so the ring is what refuses.
 fn fill_ring(subject: u16) {
     let meet = MEET.swap(0, Ordering::SeqCst);
     let mut tag = 0;
@@ -123,7 +102,6 @@ fn drain() {
     logger_flusher_pass();
 }
 
-/// Effect records on the durable medium, in order.
 fn effect_records() -> Vec<Effect> {
     let mut out = Vec::new();
     for f in crate::medium::durable() {
@@ -161,7 +139,7 @@ fn random_effect(rng: &mut Rng) -> (Effect, Timing) {
     (e, t)
 }
 
-/// Make wheel 1 held in its safe state: an op that overruns its deadline.
+/// Hold wheel 1 by issuing an op that overruns its deadline.
 fn hold_wheel_1() {
     beh_test_drivers::clint::set_test_time(T0);
     effect_gate::issue(&wheel(1, Class::Reversible, 0, 10), &timing(2_000_000, 200_000, OP_COAST), || {
@@ -172,12 +150,6 @@ fn hold_wheel_1() {
     assert!(safe_state::held(KIND_MOTOR, 1));
 }
 
-/// **The property.** For 1000 random effects under random meets, rows, held
-/// devices, full queues and full watch tables: the dry run changes nothing
-/// (no record queued, no watch armed, no decision record), and its receipt
-/// is the real call's, the decision record's rule, verdict and numbers for a
-/// refusal, an admission for an effect that goes through.
-///
 /// **Canaries.** `dry-run-skips-judge-canary`: the admission rules are
 /// skipped, a refusal reads as an admission. `dry-run-records-canary`: the
 /// dry run queues the record, so the ring grows.
@@ -241,16 +213,12 @@ fn a_dry_run_gives_the_receipt_the_real_call_gets_and_changes_nothing() {
             drain();
         }
     }
-    // The generator reached every reason a gate refuses for, and both verdicts.
     assert!(refused > 100 && admitted > 100, "refused {refused}, admitted {admitted}");
     for why in [Why::RingFull, Why::Deadline, Why::Held, Why::NoWatch, Why::Provenance, Why::Envelope] {
         assert!(why_seen[why as usize], "the random cases never produced {why:?}");
     }
 }
 
-/// **100 held effects.** Holding queues no effect record and writes no device;
-/// the commit issues every one, in order, each with its record.
-///
 /// **Canary** `dry-run-records-canary`: the admission a hold runs queues a
 /// record, so the first assertions go red.
 #[test]
@@ -288,12 +256,6 @@ fn a_hundred_held_effects_leave_nothing_until_commit_then_issue_in_order() {
     assert_eq!(effect_spec::held_count(1), 0);
 }
 
-/// **The world changed.** Held under a `full` envelope, the effects meet a
-/// tightened one at commit: the gate refuses the first, the receipt is its
-/// decision record, nothing reaches the device, the rest is dropped. A halted
-/// machine (a latched stop) refuses the step with a `speculative` record of
-/// its own.
-///
 /// **Canary** `spec-commit-trusts-hold-canary`: the commit counts a refused
 /// step as issued.
 #[test]
@@ -335,10 +297,6 @@ fn a_tightened_envelope_or_a_latched_stop_refuses_a_held_effect_at_commit() {
     assert_eq!((rec.rule, rec.verdict, rec.n[0]), (Rule::Speculative as u8, Verdict::Refuse as u8, effect_spec::PHASE_HALTED));
 }
 
-/// **A stop is never held.** `hold` sends it back to be issued now, with an
-/// empty chain, a full chain and an envelope that refuses everything else; the
-/// dry run admits it under every restriction.
-///
 /// **Canary** `spec-hold-safe-canary`: the stop is parked in the chain.
 #[test]
 fn a_stop_is_never_held_and_is_always_admitted() {
@@ -353,7 +311,6 @@ fn a_stop_is_never_held_and_is_always_admitted() {
     assert_eq!(effect_spec::held_count(3), 0, "a stop was parked");
     let dry = effect_gate::dry_run(&stop, &Timing::NONE);
     assert_eq!((dry.verdict, dry.why), (Verdict::Admit, None));
-    // And the same stop through the real gate goes.
     let ran = AtomicU32::new(0);
     effect_gate::issue(&stop, &Timing::NONE, || { ran.fetch_add(1, Ordering::SeqCst); ((), true) }).expect("never refused");
     assert_eq!(ran.load(Ordering::SeqCst), 1);
@@ -363,10 +320,6 @@ fn a_stop_is_never_held_and_is_always_admitted() {
     assert!(matches!(effect_spec::hold(3, &go, &Timing::NONE, T0), Err(HoldError::Refused { .. })));
 }
 
-/// **The limit.** The hold after the last free place is refused with a
-/// `speculative` record, the chain keeps what it held, in order; a Domain that
-/// finds no chain free is refused too.
-///
 /// **Canary** `spec-limit-canary`: the limit is not enforced (the last place
 /// is overwritten).
 #[test]
@@ -397,10 +350,6 @@ fn the_limit_refuses_the_next_hold_and_keeps_the_chain() {
     assert!(matches!(extra, Err(HoldError::Full { .. })), "a Domain past the table was given a chain");
 }
 
-/// **The deadline.** A chain held for `EFFECT_SPEC_WINDOW_MS` is dropped by the
-/// watchdog's pass with a record; one that was not swept is refused when
-/// committed late, and nothing is issued.
-///
 /// **Canary** `spec-no-abort-canary`: the pass drops nothing.
 #[test]
 fn a_chain_past_its_deadline_is_dropped_with_a_record() {
@@ -433,17 +382,11 @@ fn a_chain_past_its_deadline_is_dropped_with_a_record() {
     });
     assert!(report.expired);
     assert_eq!((report.issued, report.dropped, ran.load(Ordering::SeqCst)), (0, 2, 0));
-    // An abort drops what is held and says how many.
     effect_spec::hold(5, &wheel(8, Class::Reversible, 1, 20), &Timing::NONE, T0).expect("held");
     assert_eq!(effect_spec::abort(5), 1);
     assert_eq!(effect_spec::abort(5), 0);
 }
 
-/// **A step the host denies has a receipt, and a late hold is not lost.** A
-/// `Denied` step (the committer's capability, a gone holder) ends the chain
-/// with a `speculative` record of phase 7. An effect held while a commit runs
-/// is one more step of that commit, not silently dropped with the chain.
-///
 /// **Canary** `spec-commit-drops-late-canary`: the commit ends its chain
 /// without looking again.
 #[test]

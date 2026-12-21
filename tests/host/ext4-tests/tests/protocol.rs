@@ -258,6 +258,7 @@ fn an_open_past_the_slots_revokes_the_oldest() {
     let _ = again;
 }
 
+/// **An open's capability names that open and no other, across a restart of the server.** The two runs have different incarnations.
 /// With one incarnation, opens are numbered alike. A stale badge is then the kernel epoch's problem (the endpoint's owner), not this server's.
 /// **Canary.** `badge-slot-canary`: the badge is the slot.
 #[test]
@@ -433,7 +434,7 @@ fn listing_a_directory_costs_steps_linear_in_its_entries() {
     assert!(steps <= 20 * (count + 1), "{steps} directory steps for {count} entries");
 }
 
-/// The walk to an entry and resolving the link that entry is share one step allowance, so one request cannot hold the server for twice the budget the client waits.
+/// **Discriminates.** The walk to an entry and resolving the link that entry is share one step allowance, so one request cannot hold the server for twice the budget the client waits.
 /// **Canary.** `seen-budget-canary`: resolving a listed entry starts a new allowance.
 #[test]
 fn one_directory_request_spends_one_step_allowance() {

@@ -1,17 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The service's [`Platform`] on the real system calls.
+//! The only code in the image that maps a client's memory. A moved tensor is
+//! mapped for the run and released after (`SYS_MO_UNMAP` revokes it too).
 //!
-//! The only code of the image that maps a client's memory: a tensor arrives as
-//! a memory object moved with the call, is mapped for the length of the run
-//! and released after it (`SYS_MO_MAP`, `SYS_MO_UNMAP`: an unmap that also
-//! revokes the moved capability, so nothing of the call outlives it).
-//!
-//! The other memory it owns is the blob arena, a volatile memory object
-//! (`SHM_ATTR_VOLATILE`): marked droppable between calls through the kernel's
-//! `memctl` endpoint and held while a call reads it, so the system can take it
-//! back under pressure without writing it anywhere, and the service loads the
-//! bundles again when it finds it gone (`Service::resume_blobs`).
+//! The blob arena is `SHM_ATTR_VOLATILE`: droppable between calls through
+//! `memctl`, held while it is read, so reclaim can take it without writing it
+//! out. `Service::resume_blobs` loads it again if it is gone.
 
 use crate::bundles;
 use azos_abi::syscall_nr::{SHM_ATTR_VOLATILE, SHM_CREATE_ATTR_SHIFT};
@@ -26,35 +20,28 @@ use sys::dev::{MemCtlCall, MemCtlClient};
 
 use crate::out::Line;
 
-/// The blob arena's memory object and what the system may do with it.
 struct BlobMem {
-    /// The object, while there is one.
     cap: Option<u32>,
-    /// Marked droppable (`set_volatile`) and not yet held again.
+    /// Droppable (`set_volatile`) and not held again yet.
     droppable: bool,
 }
 
 pub struct SysPlatform {
-    /// The memory object of each context's verdict log and its size.
+    /// Verdict-log memory object and its size, one pair per context.
     pub logs: [Option<(u32, u32)>; CONTEXTS],
     blobs: BlobMem,
-    /// The kernel's `memctl` endpoint; none when the row grants none, and then
-    /// the arena is never marked droppable (and never taken back).
+    /// Kernel `memctl` endpoint. None if the row grants none; the arena then stays held and is never taken back.
     memctl: Option<u32>,
-    /// The port the kernel reports this Domain's memory pressure on, and the
-    /// last level it reported (0 normal, 1 warning, 2 critical). The port is
-    /// made once and kept for the life of the program.
+    /// Pressure port for this Domain, kept for the life of the program. Last level is `level`: 0 normal, 1 warning, 2 critical.
     pressure: Option<sys::Cap<sys::targets::Port>>,
     level: u8,
 }
 
-/// One mapped region: where, how long, whether writable.
 struct Mapped {
     base: *mut u8,
     len: usize,
 }
 
-/// Map the memory object `cap`. `need_write`: refuse a read-only one.
 fn map(cap: u32, need_write: bool) -> Result<Mapped, TensorError> {
     let mut info = [0u8; sys::SHM_INFO_BYTES];
     if sys::shm_acquire_typed(cap, &mut info) < 0 {
@@ -86,10 +73,8 @@ impl Platform for SysPlatform {
         let o = if i.is_ok() { map(output, true) } else { Err(TensorError::Unmappable) };
         let r = match (&i, &o) {
             (Ok(i), Ok(o)) => {
-                // SAFETY: both regions are mapped until the releases below, and
-                // are two different regions (the second map of one region
-                // fails). A peer that still holds the memory may change it under
-                // us; that corrupts its own tensor and nothing else.
+                // SAFETY: both regions are mapped until the releases below and are two different regions (the second map of one region fails).
+                // A peer that still holds the memory may change it under us. That corrupts its own tensor and nothing else.
                 let (inp, outp) = unsafe {
                     (core::slice::from_raw_parts(i.base, i.len), core::slice::from_raw_parts_mut(o.base, o.len))
                 };
@@ -98,15 +83,14 @@ impl Platform for SysPlatform {
             }
             (Err(e), _) | (_, Err(e)) => Err(*e),
         };
-        // Release gives the mapping back and revokes the capability; the one
-        // that was never mapped is closed all the same.
+        // Release returns the mapping and revokes the capability. A cap that was never mapped is closed the same way.
         let _ = sys::shm_release_typed(input);
         let _ = sys::shm_release_typed(output);
         r
     }
 
     fn drop_cap(&mut self, cap: u32) {
-        // A memory object goes with its mapping; any other kind is closed.
+        // A memory object is released with its mapping. Any other kind is closed.
         if sys::shm_release_typed(cap) as i64 == azos_abi::error::Status::CapKind.to_syscall_ret() {
             let _ = sys::close_typed(cap);
         }
@@ -128,8 +112,7 @@ impl Platform for SysPlatform {
         }
         let bytes = (pages * sys::PAGE_SIZE) as u32;
         self.logs[slot] = Some((cap as u32, bytes));
-        // The mapping is ours alone (nothing else holds the capability yet),
-        // writable, page-aligned, and stays for the life of the program.
+        // Ours alone so far: nothing else holds the capability. Writable, page-aligned, mapped for the life of the program.
         Some(LogObject { cap: cap as u32, bytes, fresh: Some(va as *mut u8) })
     }
 
@@ -139,8 +122,7 @@ impl Platform for SysPlatform {
             return Blobs::Kept;
         }
         self.blobs.droppable = false;
-        // `true`: purged while droppable. A failed call says nothing about the
-        // contents, so it counts as lost: the object is let go and made again.
+        // `true` means purged while droppable. A failed call says nothing about the bytes, so treat it as lost: drop the object and make another.
         if self.memctl_say(false) == Some(false) {
             return Blobs::Kept;
         }
@@ -172,10 +154,8 @@ impl Platform for SysPlatform {
         }
         match self.memctl_say(true) {
             Some(false) => self.blobs.droppable = true,
-            // Purged already (a held object is not: the kernel contradicts
-            // itself) or a call that failed: leave it held, and let it be made
-            // again if it was lost.
             Some(true) => self.drop_blobs(cap),
+            // No endpoint, no object, or the call failed. The bytes are unknown, so leave it held. `blobs_resume` drops and remakes it if it was lost.
             None => {}
         }
     }
@@ -194,10 +174,8 @@ impl Platform for SysPlatform {
 }
 
 impl SysPlatform {
-    /// Have the kernel tell this Domain when its frame budget runs short
-    /// (`PORT_SRC_PRESSURE`). A build without reclaim has no pressure to
-    /// report and refuses the bind: the service runs without the signal, and
-    /// the arena is then given back only by the system's own purge.
+    /// Ask the kernel to report when this Domain's frame budget runs short (`PORT_SRC_PRESSURE`).
+    /// A build without reclaim refuses the bind. The service still runs; only the system's own purge gives the arena back.
     pub fn watch_pressure(&mut self) {
         if let Ok(port) = sys::port::create() {
             if sys::port::bind(port.as_ref(), sys::port::Source::Pressure, 0).is_ok() {
@@ -206,9 +184,8 @@ impl SysPlatform {
         }
     }
 
-    /// `MemCtl::set_volatile` (`volatile`) or `set_nonvolatile` on the arena's
-    /// object, and the answer: whether the object was purged. `None`: no
-    /// endpoint, no object, or the call failed.
+    /// `set_volatile` or `set_nonvolatile`. `Some` says whether the object was purged.
+    /// `None` if there is no endpoint, no object, or the call failed.
     fn memctl_say(&self, volatile: bool) -> Option<bool> {
         let ep = self.memctl?;
         let mem = Cap::<sys::dev::memctl::VolatileMem>::from_raw(self.blobs.cap?);
@@ -216,16 +193,14 @@ impl SysPlatform {
         sys::dev::value(if volatile { c.set_volatile(mem) } else { c.set_nonvolatile(mem) }).ok()
     }
 
-    /// Give the object back (its mapping with it) and have none.
+    /// Give the object back. The mapping goes with it.
     fn drop_blobs(&mut self, cap: u32) {
         let _ = sys::shm_release_typed(cap);
         self.blobs = BlobMem { cap: None, droppable: false };
     }
 
-    /// A new, zeroed arena in a volatile memory object, mapped. `None`: the
-    /// system gave no object (the row's frame budget) or no mapping. The
-    /// service is held by `blobs_resume`/`blobs_park`: the object is made
-    /// held, and marked droppable at the end of the first call.
+    /// A new zeroed arena in a volatile memory object, mapped. `None` if the row has no frames for it, or the map fails.
+    /// Created held. `blobs_resume` and `blobs_park` mark it droppable after the first call.
     pub fn make_blobs(&mut self) -> Option<&'static mut [u8]> {
         let pages = BLOB_BYTES.div_ceil(sys::PAGE_SIZE);
         let cap = sys::shm_create_typed(pages as u64, sys::SHM_RW | SHM_ATTR_VOLATILE << SHM_CREATE_ATTR_SHIFT);
@@ -238,19 +213,13 @@ impl SysPlatform {
             return None;
         }
         self.blobs = BlobMem { cap: Some(cap as u32), droppable: false };
-        // SAFETY: `BLOB_BYTES <= pages * PAGE_SIZE` bytes at `va` are mapped
-        // writable and are ours alone: nothing else holds the capability. The
-        // mapping goes only when `drop_blobs` releases the object, which
-        // `Service::resume_blobs` follows with `Arena::reset` before any read
-        // of the arena, and a volatile object that reclaim took is unmapped
-        // by the kernel the same way: `blobs_resume` finds it out (`true`)
-        // before the next call reads the slice.
+        // SAFETY: `BLOB_BYTES <= pages * PAGE_SIZE` bytes at `va` are mapped writable and are ours alone: nothing else holds the capability.
+        // The mapping goes only when `drop_blobs` releases the object, which `Service::resume_blobs` follows with `Arena::reset` before any read of the arena, and a volatile object that reclaim took is unmapped by the kernel the same way: `blobs_resume` finds it out (`true`) before the next call reads the slice.
         Some(unsafe { core::slice::from_raw_parts_mut(va as *mut u8, BLOB_BYTES) })
     }
 }
 
-/// The platform, with no verdict log made yet (each is made on its context's
-/// first `log` call, `Platform::log_region`).
+/// No verdict log yet. Each context gets one on its first `log` (`Platform::log_region`).
 pub fn platform() -> SysPlatform {
     SysPlatform {
         logs: [None; CONTEXTS],

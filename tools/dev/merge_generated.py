@@ -9,11 +9,13 @@ leaves every other conflict alone (exit 1 if any remains). It never commits.
   Documentation/config.md, Documentation/os-feature-matrix.md, Documentation/domain-matrix.md
         functions of the tree: regenerated (tools/build/gen_config_index.py,
         tools/build/gen_feature_matrix.py, tools/build/gen_domain_matrix.py)
-  tools/gate/gate_rows.tsv
+  tools/gate/ci_check.sh, tools/gate/gate_tier.sh
+        regenerated (tools/gate/gen_driver.py --write) once everything else is settled
+  tools/gate/rows/*.tsv
         merged row by row (a row added, dropped or re-tiered on either side
         stays so; deps, which are globs, are the union), then normalised with
         tools/gate/gate_rows.py --write
-  tools/lint/unsafe_budget.tsv, tools/lint/size_budget.tsv
+  tools/lint/areas/*/unsafe_budget.tsv, tools/lint/size_budget.tsv
         ratchet baselines, not functions of the tree: merged per row as
         ours + theirs - base on every number, then checked against the
         tree (unsafe_budget.py) or left for `make size-update REASON=..` to
@@ -22,7 +24,9 @@ leaves every other conflict alone (exit 1 if any remains). It never commits.
 
   merge_generated.py [--selftest]
 """
+import fnmatch
 import os
+from pathlib import PurePosixPath
 import subprocess
 import sys
 
@@ -30,8 +34,13 @@ ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
 DOCS = {"Documentation/config.md": "tools/build/gen_config_index.py",
         "Documentation/os-feature-matrix.md": "tools/build/gen_feature_matrix.py",
         "Documentation/domain-matrix.md": "tools/build/gen_domain_matrix.py"}
-ROWS = "tools/gate/gate_rows.tsv"
-BUDGETS = ("tools/lint/unsafe_budget.tsv", "tools/lint/size_budget.tsv")
+ROWS = "tools/gate/rows/*.tsv"
+GATE_DRIVERS = ("tools/gate/ci_check.sh", "tools/gate/gate_tier.sh")
+
+def is_budget(path):
+    return path == "tools/lint/size_budget.tsv" or PurePosixPath(path).match(
+        "tools/lint/areas/*/unsafe_budget.tsv"
+    )
 
 
 def rows_of(text):
@@ -107,7 +116,7 @@ def resolve(path, combine):
     oh, ours = rows_of(stage(path, 2))
     _, theirs = rows_of(stage(path, 3))
     merged = merge3(base, ours, theirs, combine)
-    keyed = sorted(merged.values(), key=lambda f: f[0]) if path == ROWS else list(merged.values())
+    keyed = sorted(merged.values(), key=lambda f: f[0]) if fnmatch.fnmatchcase(path, ROWS) else list(merged.values())
     with open(os.path.join(ROOT, path), "w", encoding="utf-8") as fh:
         fh.write("\n".join(oh + ["\t".join(f) for f in keyed]) + "\n")
 
@@ -118,15 +127,20 @@ def run(cmd):
 
 def main():
     un = subprocess.run(["git", "diff", "--name-only", "--diff-filter=U"], cwd=ROOT, capture_output=True, text=True).stdout.split()
+    tables = [p for p in un if fnmatch.fnmatchcase(p, ROWS)]
+    for p in tables:
+        resolve(p, combine_rows)
+    rows_ok = not tables or run([sys.executable, "tools/gate/gate_rows.py", "--write"]) == 0
     left = []
     for p in un:
+        if p in GATE_DRIVERS:
+            continue
         if p in DOCS:
             run(["git", "checkout", "--ours", p])
             ok = run([sys.executable, DOCS[p]]) == 0
-        elif p == ROWS:
-            resolve(p, combine_rows)
-            ok = run([sys.executable, "tools/gate/gate_rows.py", "--write"]) == 0
-        elif p in BUDGETS:
+        elif p in tables:
+            ok = rows_ok
+        elif is_budget(p):
             resolve(p, combine_numbers)
             ok = True
         else:
@@ -136,8 +150,14 @@ def main():
             run(["git", "add", p])
         else:
             left.append(p)
-    for p in BUDGETS:
-        if p in un:
+    drivers = [p for p in un if p in GATE_DRIVERS]
+    if drivers:
+        if not left and run([sys.executable, "tools/gate/gen_driver.py", "--write"]) == 0:
+            run(["git", "add", *drivers])
+        else:
+            left += drivers
+    for p in un:
+        if is_budget(p):
             print("%s: sums of both sides; %s" % (p, "run tools/lint/unsafe_budget.py to check it against the tree" if "unsafe" in p
                                                   else "re-measure with `make size-update REASON=..`"))
     if left:
@@ -146,6 +166,9 @@ def main():
 
 
 def selftest():
+    assert is_budget("tools/lint/areas/mm/unsafe_budget.tsv")
+    assert is_budget("tools/lint/size_budget.tsv")
+    assert not is_budget("tools/lint/areas/mm/unsafe_debt.tsv")
     base = {"a": ["a", "1", "2"], "b": ["b", "5", "5"]}
     ours = {"a": ["a", "3", "2"], "b": ["b", "5", "5"], "n": ["n", "1", "1"]}
     theirs = {"a": ["a", "1", "4"], "m": ["m", "2", "2"]}

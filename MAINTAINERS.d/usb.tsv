@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# usb: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+crates/drivers/usb/**	usb
+kernel/src/boot/usb*.rs	usb
+kernel/src/boot/usb/**	usb
+tests/host/usb*-tests/**	usb
+tests/fuzz/usb-fuzz/**	usb
+tools/gate/rows/usb.{sh,tsv,d/**}	usb
+tools/gate/ci/area/usb.sh	usb
+tools/lint/areas/usb/**	usb

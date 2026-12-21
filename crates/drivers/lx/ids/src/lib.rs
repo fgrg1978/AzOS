@@ -8,7 +8,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-#[allow(unused_imports)]
+#[allow(unused_imports, reason = "generated selectors use the pattern helpers only for ID forms present in the input tables")]
 use azos_hwbus::pattern;
 use azos_hwbus::{ForeignEntry, Pattern};
 

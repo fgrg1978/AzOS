@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The JH7110 system clock controller, reset banks and PMU against
-//! hand-written register traces. The clock layout (ids = register offset / 4,
-//! field widths, divider limits, the AXI/AHB/APB chain) is the one TRM 2.8.1
-//! Tables 2-50..2-206 and Figure 2-4 give; the reset banks and the PMU
-//! sequence are the ones of TRM 2.8.1..2.8.3 and 3.6.
+//! JH7110 clock, reset and PMU traces follow TRM 2.8.1..2.8.3 and 3.6.
 use crate::support::*;
 use azos_soc::clk::{Clk, ClockTree};
 use azos_soc::consumer::Sel;
@@ -51,7 +47,6 @@ fn the_uart_clocks_resolve_through_the_tree() {
     let u = uart(&fdt);
     assert_eq!(tree.get(&fdt, u, Sel::Name("baudclk")).unwrap(), Clk { prov: SYS, id: 146 });
     assert_eq!(tree.get(&fdt, u, Sel::Name("apb_pclk")).unwrap(), Clk { prov: SYS, id: 145 });
-    // The controller only comes from its own compatible.
     assert!(Jh7110Clk::from_dt(&fdt, fdt.by_phandle(PMU).unwrap(), &mut scratch()).is_none());
 }
 
@@ -63,10 +58,8 @@ fn enabling_the_uart_apb_clock_writes_the_gates_root_first() {
     bus.set(reg(11), 2);
     let apb = tree.get(&fdt, uart(&fdt), Sel::Name("apb_pclk")).unwrap();
     tree.enable(&mut fx, apb).unwrap();
-    // 145 <- apb0 (12) <- apb_bus_func (11, divider) <- stg_axiahb (8) <-
-    // axi_cfg0 (7) <- bus_root (5, mux: its select field is read once) <-
-    // osc. Only 12 and 145 have gates: ahb1 (10) is a sibling, not on the
-    // path.
+    // JH7110 APB parent chain: UART0 (145), apb0 (12), apb_bus_func (11), stg_axiahb (8), axi_cfg0 (7), bus_root (5), osc.
+    // Only 12 and 145 have gates. The ahb1 gate (10) is a sibling and must stay untouched.
     assert_eq!(
         log.all(),
         [
@@ -79,7 +72,6 @@ fn enabling_the_uart_apb_clock_writes_the_gates_root_first() {
             Ev::W(reg(145), 0x8000_0000),
         ]
     );
-    // Every clock in the chain is held once, down to the oscillator.
     for id in [145, 12, 11, 8, 7, 5] {
         assert_eq!(tree.refs(Clk { prov: SYS, id }), 1, "clock {id}");
     }
@@ -122,9 +114,7 @@ fn clocks_without_a_gate_write_nothing() {
     assert_eq!(tree.refs(core), 1);
 }
 
-/// Seed the dividers of the AXI/AHB chain the APB clocks hang under:
-/// axi_cfg0 (7) and stg_axiahb (8). The registers read 0 (a stopped clock)
-/// until something writes them.
+/// The AXI/AHB dividers read zero until written, stopping every dependent APB clock.
 fn seed_chain(bus: &TraceBus, axi_cfg0: u32, stg_axiahb: u32) {
     bus.set(reg(7), axi_cfg0);
     bus.set(reg(8), stg_axiahb);
@@ -147,18 +137,14 @@ fn rates_come_from_the_mux_and_the_dividers() {
     seed_chain(&bus, 3, 2);
     bus.set(reg(11), 4);
     assert_eq!(tree.rate(apb).unwrap(), 49_500_000);
-    // A stopped divider anywhere up the chain stops everything below it.
     seed_chain(&bus, 3, 0);
     assert_eq!(tree.rate(apb).unwrap(), 0);
     // cpu_root select 1 is pll0_out (1 GHz), cpu_core divides by 2.
     bus.set(reg(0), 1 << 24);
     bus.set(reg(1), 2);
     assert_eq!(tree.rate(Clk { prov: SYS, id: 1 }).unwrap(), 500_000_000);
-    // Select 0 is the oscillator.
     bus.set(reg(0), 0);
     assert_eq!(tree.rate(Clk { prov: SYS, id: 1 }).unwrap(), 12_000_000);
-    // A select value with no parent is the hardware in a state the table
-    // does not know.
     bus.set(reg(0), 5 << 24);
     assert_eq!(tree.rate(Clk { prov: SYS, id: 1 }), Err(Error::Hardware));
     // clk_mux_sel is the six bits [29:24] (T2-50): bit 29 alone is select 32.
@@ -184,16 +170,15 @@ fn set_rate_writes_the_closest_divider_and_keeps_the_other_bits() {
             Ev::W(reg(11), 0x4000_0008),
         ]
     );
-    // Below what the divider can reach: its largest value, the rate that gives.
+    // A target below divider reach clamps to the largest divisor and returns the resulting rate.
     assert_eq!(tree.set_rate(&mut fx, bus_func, 1_000_000).unwrap(), 3_000_000);
     assert_eq!(bus.reg(reg(11)), 0x4000_0008);
-    // Above the parent: divide by one.
     assert_eq!(tree.set_rate(&mut fx, bus_func, 100_000_000).unwrap(), 24_000_000);
     assert_eq!(bus.reg(reg(11)), 0x4000_0001);
     // Rounded to the closest divider, not down: 24 MHz / 7 MHz = 3.43 -> 3.
     assert_eq!(tree.set_rate(&mut fx, bus_func, 7_000_000).unwrap(), 8_000_000);
     assert_eq!(tree.set_rate(&mut fx, bus_func, 0), Err(Error::BadSpec));
-    // A gate cannot change its rate.
+    // A pure gate has no divider and cannot change its rate.
     assert_eq!(tree.set_rate(&mut fx, Clk { prov: SYS, id: 12 }, 1_000_000), Err(Error::Unsupported));
     // The divider limits are the TRM's: cpu_bus (2) takes at most 2 (T2-52),
     // stg_axiahb (8) at most 2 (T2-58), axi_cfg0 (7) at most 3 (T2-57).
@@ -208,9 +193,7 @@ fn set_rate_writes_the_closest_divider_and_keeps_the_other_bits() {
 #[test]
 fn a_clock_the_table_does_not_have_is_a_bad_spec_and_writes_nothing() {
     rig!(blob, fdt, log, bus, fx, tree);
-    // Ids 3 and 4 are inside the table's range but not in it; 137 (SPI6
-    // APB) sits between the table's lines (the I2C APB gates start at 138,
-    // UART0 APB is 0x244 / 4 = 145, T2-195).
+    // IDs 3 and 4 are reserved holes. SPI6 APB (137) is also missing from the clock table just before the I2C APB gates.
     assert_eq!(tree.enable(&mut fx, Clk { prov: SYS, id: 3 }), Err(Error::BadSpec));
     assert_eq!(tree.enable(&mut fx, Clk { prov: SYS, id: 137 }), Err(Error::BadSpec));
     assert_eq!(tree.enable(&mut fx, Clk { prov: SYS, id: 4000 }), Err(Error::BadSpec));
@@ -224,13 +207,13 @@ fn a_refused_gate_leaves_the_register_alone() {
     let mut fx = Sink::new(&log).refusing(|e| e.op == Op::Enable && e.id == 145);
     let apb = Clk { prov: SYS, id: 145 };
     assert_eq!(tree.enable(&mut fx, apb), Err(Error::Refused(77)));
-    // 12 was opened and is closed again; 145 never was written.
+    // If opening the leaf fails, rollback closes the opened parent without writing the leaf.
     assert_eq!(log.writes(), [(reg(12), 0x8000_0000), (reg(12), 0)]);
     assert_eq!(tree.refs(apb), 0);
     assert_eq!(tree.refs(Clk { prov: 0, id: 0 }), 0);
 }
 
-// ---- reset banks (TRM 2.8.1 T2-240..T2-247, 2.8.2 T2-277/T2-278, 2.8.3 T2-293/T2-294) ----
+// Reset-bank offsets and field layout follow JH7110 TRM 2.8.1–2.8.3.
 
 mod resets {
     use crate::support::*;
@@ -248,7 +231,7 @@ mod resets {
 
     #[test]
     fn the_assert_and_status_banks_are_where_the_tables_put_them() {
-        // SYSCRG: assert 0x2f8 + 4 * bank, status 0x308 + 4 * bank.
+        // SYSCRG uses 0x2f8 + 4 * bank for assert and 0x308 + 4 * bank for status.
         let (log, bus) = rig();
         let mut sys = Jh7110Reset::sys(win_at(&bus, B));
         for (line, bank) in [(0u32, 0u64), (33, 1), (64, 2), (96, 3)] {
@@ -256,14 +239,14 @@ mod resets {
             sys.assert(line).unwrap();
             assert_eq!(log.writes().len(), 1);
             assert_eq!(log.writes()[0].0, B + 0x2f8 + 4 * bank, "assert, line {line}");
-            // The status read of the same line: the bank the assert is in.
+            // Confirm release by reading status from the same bank as the assert bit.
             // A released line reads 1, so the bit set means not held.
             bus.set(B + 0x308 + 4 * bank, 1 << (line % 32));
             log.clear();
             assert!(!sys.is_asserted(line).unwrap(), "status, line {line}");
             assert_eq!(log.reads(), [B + 0x308 + 4 * bank]);
         }
-        // STGCRG: assert 0x74, status 0x78.
+        // STGCRG uses 0x74 for assert and 0x78 for status.
         let (log, bus) = rig();
         let mut stg = Jh7110Reset::stg(win_at(&bus, B));
         stg.assert(22).unwrap();
@@ -271,7 +254,7 @@ mod resets {
         assert!(stg.is_asserted(22).unwrap());
         bus.set(B + 0x78, 1 << 22);
         assert!(!stg.is_asserted(22).unwrap());
-        // AONCRG: assert 0x38, status 0x3c.
+        // AONCRG uses 0x38 for assert and 0x3c for status.
         let (log, bus) = rig();
         let mut aon = Jh7110Reset::aon(win_at(&bus, B));
         aon.assert(7).unwrap();
@@ -285,10 +268,9 @@ mod resets {
     fn only_the_lines_the_tables_name_exist() {
         let (log, bus) = rig();
         let mut sys = Jh7110Reset::sys(win_at(&bus, B));
-        // One past the highest line: bank 3 has bits 0..=29.
+        // The highest implemented SYSCRG reset line is 125 (bank 3, bit 29).
         assert_eq!(sys.count(), 126);
-        // Holes inside banks: bank 0 bits 24, 25, 28, 30; bank 1 bit 11;
-        // bank 3 bits 30 and 31.
+        // SYSCRG holes: bank 0 bits 24, 25, 28, and 30, bank 1 bit 11, and bank 3 bits 30 and 31.
         for id in [24, 25, 28, 30, 43, 126, 127, 128] {
             assert_eq!(sys.assert(id), Err(Error::BadSpec), "line {id}");
             assert_eq!(sys.deassert(id), Err(Error::BadSpec), "line {id}");
@@ -307,7 +289,7 @@ mod resets {
     fn a_status_bit_of_one_means_released_on_every_line() {
         let (log, bus) = rig();
         let mut sys = Jh7110Reset::sys(win_at(&bus, B));
-        // Status 1 is released, so a release is confirmed at the first read.
+        // A status bit of 1 means released and ends the wait on the first read.
         for line in [0u32, 5, 33, 96] {
             let bank = (line / 32) as u64;
             log.clear();
@@ -315,14 +297,14 @@ mod resets {
             bus.set(B + 0x308 + 4 * bank, 1 << (line % 32));
             sys.deassert(line).unwrap();
             assert_eq!(log.writes(), [(B + 0x2f8 + 4 * bank, 0)], "line {line}");
-            // Status 0 is "still held": the wait runs out.
+            // A status bit of 0 means still asserted, so deassertion must time out.
             bus.set(B + 0x308 + 4 * bank, 0);
             assert_eq!(sys.deassert(line), Err(Error::Timeout), "line {line}");
         }
     }
 }
 
-// ---- PMU (TRM 3.6) ----
+// Follow the JH7110 PMU sequence and register layout from TRM §3.6.
 
 mod pmu {
     use crate::support::*;
@@ -342,12 +324,12 @@ mod pmu {
         assert!(pmu.is_on(0).unwrap() && pmu.is_on(1).unwrap());
         assert!(!pmu.is_on(6).unwrap());
         assert_eq!(pmu.is_on(7), Err(Error::BadSpec));
-        // Turn VENC (6) on: 0x0c <- mask, then 0xff, 0x05, 0x50 into 0x44 (3.6.4).
+        // TRM 3.6.4: power on by writing the domain mask at 0x0c, then 0xff, 0x05, 0x50 at 0x44.
         log.clear();
         pmu.power_on(6).unwrap();
         let w = log.writes();
         assert_eq!(&w[..4], &[(B + 0x0c, 1 << 6), (B + 0x44, 0xff), (B + 0x44, 0x05), (B + 0x44, 0x50)]);
-        // And off: 0x10 <- mask, then 0xff, 0x0a, 0xa0.
+        // Power off uses the domain mask at 0x10, then 0xff, 0x0a, 0xa0 at 0x44.
         bus.set(B + 0x80, 1 << 6);
         log.clear();
         pmu.power_off(6).unwrap();
@@ -370,7 +352,7 @@ mod pmu {
         let bus = TraceBus::new(&log).with(B + 0x8c, 1 << 1);
         let mut pmu = Jh7110Pmu::new(win_at(&bus, B));
         assert_eq!(pmu.power_on(2), Err(Error::Timeout));
-        // [0] is the sequence-done event.
+        // PMU interrupt status bit 0 is sequence done.
         bus.set(B + 0x8c, 1);
         assert_eq!(pmu.power_on(2), Ok(()));
     }

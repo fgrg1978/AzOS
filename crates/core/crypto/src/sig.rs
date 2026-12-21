@@ -1,50 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Signature algorithms, and the containers every signed file of the system
-//! carries a signature in.
-//!
-//! Every signed format names its algorithm by a 16-bit id ([`SigAlg::id`]) and
-//! carries a signature whose length the algorithm decides, so adding a
-//! post-quantum scheme is a new [`SigAlg`] variant (with its verifier, and the
-//! Kconfig choice that selects it), not a new format. The ids are the ones
-//! `azos_pkg`'s container and its `key_id` already used; 2 and 3 are reserved
-//! for ML-DSA-65 and SLH-DSA-SHA2-128s and no build accepts them yet.
-//!
-//! # One algorithm per device
-//!
-//! A device's trust anchors (the update key, the topology key) are keys of ONE
-//! algorithm, [`SigAlg::CONFIGURED`]. A file that names another algorithm is
-//! refused before its signature is looked at ([`SigAlg::accepted`]), and every
-//! slot that holds a key or a signature (the embedded keys, the `.SIG` read
-//! buffers, the update manifest) is sized for that algorithm
-//! ([`KEY_LEN`], [`SIG_LEN`]): an Ed25519 device pays 64 bytes of signature
-//! slot. The wire formats themselves allow up to [`KEY_LEN_MAX`] and
-//! [`SIG_LEN_MAX`] bytes.
-//!
-//! # The containers
-//!
-//! ```text
-//! RSIG  the signature of an image (KERN_x.SIG, KERN.SIG of an update, a livepatch blob)
-//!    0    4  magic "RSIG"
-//!    4    2  algorithm id
-//!    6    2  sig_len
-//!    8   32  key_id: sha256(alg_le16 || the signing key), see [`key_id`]
-//!   40    4  payload_size   of the image it covers, signed
-//!   44    4  fw_version     signed; a livepatch's sec_epoch
-//!   48  sig_len  signature over [`manifest_message`], whose domain tag is the
-//!               payload's kind ([`RsigKind`]): the signature of a kernel image
-//!               is never the signature of a livepatch or of a microcode update
-//!
-//! DSIG  the detached signature of a file (CAPS.SIG, POLICY.SIG)
-//!    0    4  magic "DSIG"
-//!    4    2  algorithm id
-//!    6    2  sig_len
-//!    8  sig_len  signature over the file's exact bytes
-//! ```
-//!
-//! An `RSIG` names its signer by id rather than carrying the key: the device
-//! holds the one trusted key, and a large post-quantum key in every `.SIG`
-//! would buy nothing. All integers are little endian.
+//! Only [`SigAlg::CONFIGURED`] is accepted. Ids 2 and 3 are reserved for ML-DSA-65 and SLH-DSA-SHA2-128s.
+//! Both containers start with their four-byte magic, a u16 algorithm id and a u16 signature length.
+//! All integers are little-endian. In `DSIG`, the signature follows immediately and covers the file's exact bytes.
+//! In `RSIG`, the 32-byte [`key_id`], u32 payload size and u32 firmware version precede the signature.
+//! The signature covers [`manifest_message`], which places the version before the size.
 
 use crate::ct::ct_eq;
 use crate::sha256::{Digest, Sha256};
@@ -58,17 +18,15 @@ pub const SIG_LEN_MAX: usize = 8192;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u16)]
 pub enum SigAlg {
-    /// Ed25519 (RFC 8032), strict verification: a 32-byte key, a 64-byte
-    /// signature.
+    /// Ed25519 (RFC 8032), strict verification: 32-byte key, 64-byte signature.
     Ed25519 = 1,
 }
 
 impl SigAlg {
-    /// The algorithm of this device's trust anchors: the one place that names
-    /// it, which every key slot, signature slot and parser follows.
+    /// The one name for this device's trust-anchor algorithm. Slots and parsers follow it.
     pub const CONFIGURED: SigAlg = SigAlg::Ed25519;
 
-    /// The algorithm `id` names.
+    /// Known algorithm for `id`. Reserved and unknown ids are `None`.
     pub const fn from_id(id: u16) -> Option<Self> {
         match id {
             1 => Some(SigAlg::Ed25519),
@@ -76,9 +34,7 @@ impl SigAlg {
         }
     }
 
-    /// The algorithm `id` names if it is [`SigAlg::CONFIGURED`], else `None`:
-    /// what every parser asks, so a file of another algorithm is refused
-    /// before anything else of it is read.
+    /// [`SigAlg::CONFIGURED`] when `id` names it, else `None`. Parsers refuse any other algorithm first.
     pub const fn accepted(id: u16) -> Option<Self> {
         match Self::from_id(id) {
             Some(a) if a as u16 == Self::CONFIGURED as u16 => Some(a),
@@ -105,8 +61,7 @@ impl SigAlg {
         }
     }
 
-    /// Is `sig` a valid signature over `msg` by `key`? A key or a signature
-    /// of the wrong length is a failure, not a panic.
+    /// Whether `sig` is valid over `msg` under `key`. A wrong length fails; it does not panic.
     pub fn verify(self, key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
         if key.len() != self.key_len() || sig.len() != self.sig_len() {
             return false;
@@ -122,16 +77,12 @@ impl SigAlg {
 
 const _: () = assert!(SigAlg::CONFIGURED.key_len() <= KEY_LEN_MAX && SigAlg::CONFIGURED.sig_len() <= SIG_LEN_MAX);
 
-/// Bytes of a public key of the configured algorithm: the size of every
-/// embedded trust anchor.
+/// Public-key size of [`SigAlg::CONFIGURED`]: the size of every embedded trust anchor.
 pub const KEY_LEN: usize = SigAlg::CONFIGURED.key_len();
-/// Bytes of a signature of the configured algorithm: the size of every
-/// signature slot.
+/// Signature size of [`SigAlg::CONFIGURED`]: the size of every signature slot.
 pub const SIG_LEN: usize = SigAlg::CONFIGURED.sig_len();
 
-/// A trust anchor embedded by a build script: `bytes` (empty for none, which
-/// verifies nothing) in a [`KEY_LEN`] array. Fails the build when the key file
-/// is not a key of the configured algorithm.
+/// Trust anchor a build script embeds in a [`KEY_LEN`] array. Empty `bytes` is no key and verifies nothing.
 pub const fn key_array(bytes: &[u8]) -> [u8; KEY_LEN] {
     assert!(bytes.is_empty() || bytes.len() == KEY_LEN, "the embedded public key is not a key of the configured algorithm");
     let mut out = [0u8; KEY_LEN];
@@ -143,9 +94,7 @@ pub const fn key_array(bytes: &[u8]) -> [u8; KEY_LEN] {
     out
 }
 
-/// The id of a key: `sha256(alg_le16 || key)`. What a topology's
-/// `[signer.NAME]` section names (`key_id`) and what an [`Rsig`] names its
-/// signer by. `alg_id` is as written in the file, known or not.
+/// `sha256(alg_le16 || key)`, with `alg_id` as stored in the file, known or not.
 pub fn key_id(alg_id: u16, key: &[u8]) -> Digest {
     let mut h = Sha256::new();
     h.update(&alg_id.to_le_bytes());
@@ -153,24 +102,17 @@ pub fn key_id(alg_id: u16, key: &[u8]) -> Digest {
     h.finalize()
 }
 
-/// The keys a device trusts to sign its updates: the one embedded key (an array of
-/// [`KEY_LEN`] bytes, all zero for none), or, with Kconfig `KEY_ROTATION`, a
-/// [`crate::keyset::KeySet`]. What every verifier asks, so the rest of the
-/// code does not know which it holds.
+/// Keys trusted to sign updates: one embedded [`KEY_LEN`] key, or a [`crate::keyset::KeySet`] under `KEY_ROTATION`.
 pub trait TrustedKeys {
-    /// The key a signature naming `id` must verify under, when one is trusted
-    /// now. The scan covers every key and does not stop at the first hit:
-    /// `!=` on the ids would leak a trusted key's id a byte per boot.
+    /// Trusted key for `id`. Compare ids in constant time and scan every key even after a match.
     fn key_by_id(&self, id: &[u8; 32]) -> Option<&[u8; KEY_LEN]>;
-    /// Is `sig` a valid signature over `msg` by any trusted key? For formats that
-    /// do not name their signer.
+    /// Whether any trusted key signed `msg`. For formats that do not name a signer.
     fn verify_any(&self, alg: SigAlg, msg: &[u8], sig: &[u8]) -> bool;
     /// Is no key trusted (the build embeds none)?
     fn is_empty(&self) -> bool;
 }
 
-// `#[inline]`: a build that embeds no key must see `is_empty` as a constant, so
-// the update paths it can never take are not linked.
+// `#[inline]` so a build with no embedded key sees `is_empty` as a constant and does not link those update paths.
 impl TrustedKeys for [u8; KEY_LEN] {
     #[inline]
     fn key_by_id(&self, id: &[u8; 32]) -> Option<&[u8; KEY_LEN]> {
@@ -201,10 +143,6 @@ impl<T: TrustedKeys + ?Sized> TrustedKeys for &T {
     }
 }
 
-// ---------------------------------------------------------------------------
-// RSIG
-// ---------------------------------------------------------------------------
-
 /// `RSIG`.
 pub const RSIG_MAGIC: [u8; 4] = *b"RSIG";
 /// Bytes of an `RSIG` before the signature.
@@ -216,20 +154,16 @@ pub const RSIG_DOMAIN_LEN: usize = 16;
 /// Bytes of the signed manifest ([`manifest_message`]).
 pub const MANIFEST_MESSAGE_LEN: usize = RSIG_DOMAIN_LEN + 2 + 4 + 4 + 32;
 
-/// What an `RSIG` covers. Each kind has its own domain tag in the signed
-/// manifest, so a signature made for one is no signature for another even
-/// though one key signs all three, and `fw_version` means what the kind says.
+/// Payload kind. Each domain tag keeps a signature from verifying as another kind; `fw_version` follows the kind.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RsigKind {
-    /// A kernel image (`KERN_x.SIG`, `KERN.SIG` of an update); `fw_version` is
-    /// the firmware version.
+    /// A kernel image. `fw_version` is the firmware version.
     Kernel,
     /// A livepatch blob; `fw_version` is its `sec_epoch`.
     Livepatch,
     /// An x86 microcode update; `fw_version` is unused (zero).
     Microcode,
-    /// A native driver module (`.az`, `Documentation/design/az-modules.md`);
-    /// `fw_version` is the module's rollback epoch.
+    /// A native driver module. `fw_version` is the module's rollback epoch.
     Module,
 }
 
@@ -245,9 +179,7 @@ impl RsigKind {
     }
 }
 
-/// What an `RSIG` signs: the payload kind's domain tag, the algorithm (so the
-/// signature cannot be replayed under another algorithm id), the version, the
-/// payload size and the payload's SHA-256.
+/// Bytes an `RSIG` signs. The algorithm id is included so a signature cannot be replayed under another id.
 pub fn manifest_message(
     kind: RsigKind,
     alg: SigAlg,
@@ -273,17 +205,14 @@ pub struct Rsig<'a> {
     pub key_id: &'a [u8; 32],
     /// Size of the payload the signature covers. Signed.
     pub payload_size: u32,
-    /// The version it covers: the firmware version, or a patch's `sec_epoch`
-    /// (see [`RsigKind`]). Signed.
+    /// Signed version. Meaning depends on [`RsigKind`].
     pub fw_version: u32,
     /// The signature.
     pub signature: &'a [u8],
 }
 
 impl<'a> Rsig<'a> {
-    /// Parse the `RSIG` that starts `data` (anything after it is ignored): its
-    /// magic, an algorithm this device accepts, and a signature length that
-    /// algorithm has.
+    /// Parse an `RSIG` prefix of `data`. Bytes after the signature are ignored.
     pub fn parse(data: &'a [u8]) -> Option<Self> {
         if data.len() < RSIG_FIXED_LEN || data[..4] != RSIG_MAGIC {
             return None;
@@ -302,20 +231,17 @@ impl<'a> Rsig<'a> {
         })
     }
 
-    /// Bytes the `RSIG` takes: where its payload starts, in a livepatch blob.
+    /// On-wire length. A following payload starts at this offset.
     pub fn wire_len(&self) -> usize {
         RSIG_FIXED_LEN + self.signature.len()
     }
 
-    /// Does this `RSIG` name a trusted key as its signer? A constant-time scan
-    /// of the ids ([`TrustedKeys::key_by_id`]).
+    /// Whether [`TrustedKeys::key_by_id`] finds a trusted signer for this id.
     pub fn names_key<K: TrustedKeys + ?Sized>(&self, keys: &K) -> bool {
         keys.key_by_id(self.key_id).is_some()
     }
 
-    /// Is this the signature by a trusted key over a payload of `kind`
-    /// whose SHA-256 is `digest`? The signer's id is compared before the
-    /// signature is looked at ([`Rsig::names_key`]).
+    /// Whether a trusted key signed `digest` as `kind`. The signer id is checked before the signature.
     pub fn verify<K: TrustedKeys + ?Sized>(&self, keys: &K, kind: RsigKind, digest: &Digest) -> bool {
         // Canary (tests/host/crypto-tests): every kind is checked as a kernel image.
         let kind = if cfg!(feature = "rsig-canary-kind-ignored") { RsigKind::Kernel } else { kind };
@@ -325,10 +251,6 @@ impl<'a> Rsig<'a> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// DSIG
-// ---------------------------------------------------------------------------
-
 /// `DSIG`.
 pub const DSIG_MAGIC: [u8; 4] = *b"DSIG";
 /// Bytes of a `DSIG` before the signature.
@@ -336,9 +258,7 @@ pub const DSIG_FIXED_LEN: usize = 8;
 /// The largest `DSIG` file of the configured algorithm.
 pub const DSIG_FILE_MAX: usize = DSIG_FIXED_LEN + SIG_LEN;
 
-/// The signature in a `DSIG` file, if `file` is exactly one: the magic, an
-/// algorithm this device accepts, and a length that algorithm has. Nothing may
-/// follow the signature.
+/// Signature bytes when `file` is exactly one `DSIG`. Nothing may follow the signature.
 pub fn dsig_signature(file: &[u8]) -> Option<&[u8]> {
     if file.len() < DSIG_FIXED_LEN || file[..4] != DSIG_MAGIC {
         return None;

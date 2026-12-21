@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `decision_replay [--strict] LOG...`: recompute every decision of an exported
-//! decision log (full-form records, back to back). Exit 0 no mismatch, 1 a
-//! mismatch, 2 with `--strict` a record that cannot be re-derived, 3 a usage,
-//! read or format error.
+//! Input is a stream of back-to-back full-form decision records.
+//! Exit 0 for a match, 1 for mismatch, 2 for underivable in strict mode, or 3 for usage, read or format errors.
+#![forbid(unsafe_code)]
 
 use decision_replay::{render, replay_log, summarize};
 

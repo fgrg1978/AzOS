@@ -1,23 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A wake of a task on another hart reaches it at once.
-//!
-//! A hart with nothing ready sits in `wfi` and the kernel is tickless, so a
-//! task made `Ready` on its queue runs only when the hart is woken: the
-//! enqueue rings its doorbell (`scheduler::ring_doorbell`, one IPI per wake
-//! that appended to another hart's queue). `a_cross_hart_wake_reaches_an_idle_hart_at_once`
-//! parks a task on another hart, wakes it from this one and reads the delay
-//! until it runs: the median of nine wakes is under a tenth of a scheduler tick
-//! (a tick is `SCHED_HZ`). The bound is only meaningful in virtual time: the
-//! host's load moves a wall-clock delay by more than that, so the test runs
-//! only when the boot says it is under `-icount` (`canary=wake-ipi-virtual-time`,
-//! the gate rows') and skips in every other boot.
-//!
-//! Canary `canary=wake-no-ipi` withholds the doorbell of the probed hart while
-//! the test holds it. The woken task then runs only when the idle hart wakes for
-//! something else (its own deadline, two seconds on): the test fails with "a wake
-//! never ran its task" when that is past its wait, or with the tick-order delay
-//! otherwise. It does not pass.
+//! Tickless, so an idle hart sits in `wfi` until its doorbell rings.
+//! The bound is virtual time only: host load moves a wall-clock delay by more than a tenth of a tick, so this runs only under `-icount` (`canary=wake-ipi-virtual-time`).
+//! Canary `canary=wake-no-ipi` withholds the doorbell. The task runs on its own two-second deadline, and the test fails the wait or shows a tick-order delay. It does not pass.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -36,7 +21,6 @@ static WAITER_DONE: AtomicBool = AtomicBool::new(false);
 static WAKER_DONE: AtomicBool = AtomicBool::new(false);
 static DELAYS_NS: [AtomicU64; WAKES] = [const { AtomicU64::new(0) }; WAKES];
 
-/// Parks on its hart until woken, stamps the time it runs at, parks again.
 fn waiter(_: usize) {
     WAITER_TID.store(azos_sched::current_task_tid(), Ordering::Release);
     while !WAITER_STOP.load(Ordering::Acquire) {
@@ -49,10 +33,8 @@ fn waiter(_: usize) {
     WAITER_DONE.store(true, Ordering::Release);
 }
 
-/// Wakes the waiter from its own hart, `WAKES` times, each after the waiter's hart had time to go idle.
 fn waker(_: usize) {
     for d in DELAYS_NS.iter() {
-        // The waiter is parked and its hart has idled.
         let parked = crate::ktest::until_for(2_000, || {
             WAITER_BLOCKED.load(Ordering::Acquire)
                 && azos_sched::scheduler::ktest_parked(WAITER_TID.load(Ordering::Acquire))

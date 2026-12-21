@@ -19,9 +19,10 @@
 //! nothing else.
 
 use crate::pure::*;
+use crate::stream_tests::sidecar;
 use crate::update::*;
 use azos_crypto::sha256::sha256;
-use azos_crypto::sig::{key_id, manifest_message, RsigKind, SigAlg, SIG_LEN};
+use azos_crypto::sig::{RsigKind, SIG_LEN};
 use ed25519_dalek::{Signer, SigningKey};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -51,27 +52,24 @@ struct Spec {
     epoch: u32,
     fw: u32,
     platform: u8,
+    issued: u32,
+    expires: u32,
     /// The algorithm id the head names, and the signature length it declares.
     alg: u16,
     sig_len: u16,
     parts: Vec<PartSpec>,
 }
 
+const ISSUED: u32 = 1_800_000_000;
+const DAY: u32 = 86_400;
+const MONTH: u32 = 30 * DAY;
+
 fn part(kind: u8, name: &str, bytes: Vec<u8>) -> PartSpec {
     PartSpec { kind, name: name.to_string(), bytes }
 }
 
 fn kernel_sig(fw: u32, kernel: &[u8]) -> Vec<u8> {
-    let msg = manifest_message(RsigKind::Kernel, SigAlg::Ed25519, fw, kernel.len() as u32, &sha256(kernel));
-    let sig = signer().sign(&msg);
-    let mut v = b"RSIG".to_vec();
-    v.extend_from_slice(&1u16.to_le_bytes());
-    v.extend_from_slice(&64u16.to_le_bytes());
-    v.extend_from_slice(&key_id(1, &pubkey()));
-    v.extend_from_slice(&(kernel.len() as u32).to_le_bytes());
-    v.extend_from_slice(&fw.to_le_bytes());
-    v.extend_from_slice(&sig.to_bytes());
-    v
+    sidecar(&signer(), RsigKind::Kernel, fw, kernel, kernel.len())
 }
 
 /// A complete, valid set. Its bytes depend on the epoch, so two epochs differ in
@@ -82,6 +80,8 @@ fn spec(epoch: u32, fw: u32) -> Spec {
         epoch,
         fw,
         platform: OTA_PLATFORM_QEMU,
+        issued: ISSUED,
+        expires: ISSUED + MONTH,
         alg: 1,
         sig_len: 64,
         parts: vec![
@@ -108,6 +108,8 @@ fn body(s: &Spec) -> Vec<u8> {
     b.extend_from_slice(&[0, 0, 0]);
     b.extend_from_slice(&(s.parts.len() as u16).to_le_bytes());
     b.extend_from_slice(&s.sig_len.to_le_bytes());
+    b.extend_from_slice(&s.issued.to_le_bytes());
+    b.extend_from_slice(&s.expires.to_le_bytes());
     for p in &s.parts {
         b.push(p.kind);
         b.extend_from_slice(&[0, 0, 0]);
@@ -293,7 +295,11 @@ fn parse_m(bytes: &[u8]) -> Result<(), Refusal> {
 }
 
 fn dev(meta: BootMeta) -> Device {
-    Device { platform: Some(OTA_PLATFORM_QEMU), meta, max_kernel_size: 1 << 20 }
+    dev_at(meta, ISSUED + DAY)
+}
+
+fn dev_at(meta: BootMeta, clock: u32) -> Device {
+    Device { platform: Some(OTA_PLATFORM_QEMU), meta, max_kernel_size: 1 << 20, clock }
 }
 
 const BOOT: BootPaths<'static> = BootPaths { kernel: b"/fat/KERN_B.BIN", kernel_sig: b"/fat/KERN_B.SIG" };
@@ -363,7 +369,7 @@ fn the_floor_moves_only_when_a_boot_is_confirmed() {
 
 #[test]
 fn the_switch_refuses_what_would_cost_the_way_back() {
-    let set = StagedSet { fw_version: 5, sec_epoch: 5, kernel_size: 100, kernel_crc: 0xABCD };
+    let set = StagedSet { fw_version: 5, sec_epoch: 5, issued: 0, kernel_size: 100, kernel_crc: 0xABCD };
     let mut m = BootMeta::default();
     assert_eq!(ota_switch_pure(&mut m, SLOT_A, &set), Err(SwitchRefusal::NotInactive));
     assert_eq!(ota_switch_pure(&mut m, SLOT_R, &set), Err(SwitchRefusal::NotInactive));
@@ -598,25 +604,14 @@ fn the_kernel_signature_must_describe_the_signed_kernel() {
 #[test]
 fn a_kernel_signature_that_does_not_verify_is_refused_at_staging_and_switch() {
     let other = SigningKey::from_bytes(&[0x43; 32]);
-    let sig_by = |key: &SigningKey, kind: RsigKind, fw: u32, signed: &[u8], len: usize| {
-        let msg = manifest_message(kind, SigAlg::Ed25519, fw, len as u32, &sha256(signed));
-        let mut v = b"RSIG".to_vec();
-        v.extend_from_slice(&1u16.to_le_bytes());
-        v.extend_from_slice(&64u16.to_le_bytes());
-        v.extend_from_slice(&key_id(1, &key.verifying_key().to_bytes()));
-        v.extend_from_slice(&(len as u32).to_le_bytes());
-        v.extend_from_slice(&fw.to_le_bytes());
-        v.extend_from_slice(&key.sign(&msg).to_bytes());
-        v
-    };
     let base = spec(2, 2);
     let k = base.parts[0].bytes.clone();
     let mut elsewhere = k.clone();
     elsewhere[7] ^= 1;
     let rows = [
-        ("another key, naming its own id", sig_by(&other, RsigKind::Kernel, 2, &k, k.len())),
-        ("the trusted key over other bytes of the same size", sig_by(&signer(), RsigKind::Kernel, 2, &elsewhere, k.len())),
-        ("the trusted key for a livepatch", sig_by(&signer(), RsigKind::Livepatch, 2, &k, k.len())),
+        ("another key, naming its own id", sidecar(&other, RsigKind::Kernel, 2, &k, k.len())),
+        ("the trusted key over other bytes of the same size", sidecar(&signer(), RsigKind::Kernel, 2, &elsewhere, k.len())),
+        ("the trusted key for a livepatch", sidecar(&signer(), RsigKind::Livepatch, 2, &k, k.len())),
     ];
     for (what, bytes) in rows {
         let mut s = base.clone();
@@ -628,7 +623,7 @@ fn a_kernel_signature_that_does_not_verify_is_refused_at_staging_and_switch() {
     // The switch asks again of a set whose sidecar changed after staging.
     let mut st = Mem::default();
     do_stage(&mut st, &base, BootMeta::default()).unwrap();
-    st.files.insert(b"/fat/PKG/SYS_B/KERN.SIG".to_vec(), sig_by(&other, RsigKind::Kernel, 2, &k, k.len()));
+    st.files.insert(b"/fat/PKG/SYS_B/KERN.SIG".to_vec(), sidecar(&other, RsigKind::Kernel, 2, &k, k.len()));
     assert!(matches!(do_switch(&mut st, BootMeta::default()).unwrap_err(), SwitchError::Refused(_)));
 }
 
@@ -762,6 +757,7 @@ fn every_refusal_has_its_step() {
         Refusal::Shape(Shape::Image), Refusal::Platform, Refusal::TrialPending, Refusal::EpochFloor,
         Refusal::FwFloor, Refusal::NotInactive, Refusal::Length, Refusal::TooLarge, Refusal::Io(Io::Read),
         Refusal::PartHash(2), Refusal::NotStaged, Refusal::Extra, Refusal::KernelSig, Refusal::Envelope,
+        Refusal::Expired,
     ];
     let steps: Vec<u64> = all.iter().map(|r| r.code() >> 24).collect();
     let want: Vec<u64> = (STEP_FIRST..STEP_FIRST + STEPS).collect();
@@ -982,7 +978,14 @@ fn a_reinstall_into_a_used_slot_replaces_the_old_set_whole() {
 
 /// The boot's view of `meta`'s slot.
 fn boot_of(st: &mut Mem, meta: &BootMeta) -> Result<Option<BootSet>, Refusal> {
-    boot_set(st, meta, &pubkey(), &mut Work::new())
+    boot_with_loader(st, meta, None, false)
+}
+
+fn boot_with_loader(st: &mut Mem, meta: &BootMeta, loader: Option<u8>, required: bool) -> Result<Option<BootSet>, Refusal> {
+    boot_set(st, meta, ota_running_slot_pure(meta.active_slot, loader, required), &pubkey(), &mut Work::new(), |st, slot| {
+        let image = st.file(if slot == SLOT_B { "/fat/KERN_B.BIN" } else { "/fat/KERN_A.BIN" })?;
+        Some((sha256(image), image.len() as u32))
+    })
 }
 
 fn names_of(set: &BootSet) -> Vec<String> {
@@ -1224,14 +1227,102 @@ pub(crate) fn staging_follows_the_key_set() {
     );
     let mut resigned = s.clone();
     let kernel = resigned.parts[0].bytes.clone();
-    let msg = manifest_message(RsigKind::Kernel, SigAlg::Ed25519, 2, kernel.len() as u32, &sha256(&kernel));
-    let mut sig = b"RSIG".to_vec();
-    sig.extend_from_slice(&1u16.to_le_bytes());
-    sig.extend_from_slice(&64u16.to_le_bytes());
-    sig.extend_from_slice(&key_id(1, &new_key.verifying_key().to_bytes()));
-    sig.extend_from_slice(&(kernel.len() as u32).to_le_bytes());
-    sig.extend_from_slice(&2u32.to_le_bytes());
-    sig.extend_from_slice(&new_key.sign(&msg).to_bytes());
+    let sig = sidecar(&new_key, RsigKind::Kernel, 2, &kernel, kernel.len());
     resigned.parts[1].bytes = sig;
     assert!(stage_with(&only_new, bundle_with(&resigned, &new_key)).1.is_ok(), "the rotated-in key signs the whole set");
+}
+
+#[test]
+fn truncated_stage_clears_manifest_id() {
+    let mut store = Mem::default();
+    let mut work = Work::new();
+    let mut bytes = Bytes(bundle(&spec(2, 2)));
+    let device = dev(BootMeta::default());
+    let mut buf = [0; 1024];
+    stage(&mut store, &mut bytes, &device, &pubkey(), &mut work, &mut buf).unwrap();
+    assert_ne!(work.last_id(), 0);
+    bytes.0.truncate(4);
+    assert!(stage(&mut store, &mut bytes, &device, &pubkey(), &mut work, &mut buf).is_err());
+    assert_eq!(work.last_id(), 0);
+}
+
+#[test]
+fn overlay_refuses_loader_mismatch() {
+    let (mut st, meta) = installed(&spec(5, 7));
+    for loader in [Some(SLOT_A), None] {
+        assert_eq!(boot_with_loader(&mut st, &meta, loader, true).unwrap_err(), Refusal::LoaderSlot);
+    }
+    assert!(boot_with_loader(&mut st, &meta, Some(SLOT_B), true).unwrap().is_some());
+}
+
+#[test]
+fn same_epoch_must_match_kernel() {
+    let (mut st, meta) = installed(&spec(5, 7));
+    let mut other = spec(6, 8);
+    other.epoch = 5;
+    let (mut other_store, other_meta) = installed(&other);
+    assert!(boot_of(&mut other_store, &other_meta).unwrap().is_some());
+    st.files.insert(b"/fat/PKG/SYS_B/UPDATE.MAN".to_vec(), manifest_with(&other, &signer()));
+    assert_eq!(boot_of(&mut st, &meta).unwrap_err(), Refusal::NotStaged);
+}
+
+#[test]
+fn set_expires_at_its_expiry() {
+    let s = spec(2, 2);
+    let mut meta = BootMeta::default();
+    meta.active_slot = SLOT_A;
+    for (clock, want) in [(s.expires - DAY, Ok(())), (s.expires - 1, Ok(())), (s.expires, Err(Refusal::Expired)), (s.expires + DAY, Err(Refusal::Expired))] {
+        let mut buf = [0u8; 1024];
+        let got = stage(&mut Mem::default(), &mut Bytes(bundle(&s)), &dev_at(meta, clock), &pubkey(), &mut Work::new(), &mut buf);
+        assert_eq!(got.map(|_| ()), want, "clock {clock}");
+    }
+}
+
+#[test]
+fn expired_staged_set_not_switched() {
+    let s = spec(2, 2);
+    let mut st = Mem::default();
+    let mut meta = BootMeta::default();
+    meta.active_slot = SLOT_A;
+    do_stage(&mut st, &s, meta).expect("staged inside its window");
+    let mut buf = [0u8; 1024];
+    let late = dev_at(meta, s.expires);
+    assert_eq!(switch(&mut st, &late, &pubkey(), &BOOT, &mut Work::new(), &mut buf).unwrap_err(), SwitchError::Refused(Refusal::Expired));
+    assert!(do_switch(&mut st, meta).is_ok(), "the same set inside its window");
+}
+
+#[test]
+fn clock_set_back_keeps_expiry() {
+    let mut old = spec(2, 2);
+    (old.issued, old.expires) = (1000, 2000);
+    let mut meta = BootMeta::default();
+    meta.active_slot = SLOT_A;
+    let mut buf = [0u8; 1024];
+    let mut stage_old = |meta: BootMeta| stage(&mut Mem::default(), &mut Bytes(bundle(&old)), &dev_at(meta, 0), &pubkey(), &mut Work::new(), &mut buf).map(|_| ());
+    assert_eq!(stage_old(meta), Ok(()), "a device with no clock and no floor cannot tell");
+    meta.min_issued = 5000;
+    assert_eq!(stage_old(meta), Err(Refusal::Expired), "a newer set was switched to: its issue time is the floor");
+}
+
+#[test]
+fn switch_raises_time_floor() {
+    let mut meta = BootMeta::default();
+    meta.active_slot = SLOT_A;
+    let v = do_stage(&mut Mem::default(), &spec(2, 2), meta).unwrap();
+    ota_switch_pure(&mut meta, v.slot, &v.set()).unwrap();
+    assert_eq!(meta.min_issued, ISSUED);
+    meta.boot_count = 0;
+    meta.last_good = meta.active_slot;
+    let mut earlier = v.set();
+    (earlier.issued, earlier.sec_epoch, earlier.fw_version) = (ISSUED - DAY, 3, 3);
+    let other = ota_inactive_slot_pure(meta.active_slot);
+    ota_switch_pure(&mut meta, other, &earlier).unwrap();
+    assert_eq!(meta.min_issued, ISSUED);
+}
+
+#[test]
+fn expiry_before_issue_refused() {
+    let mut s = spec(2, 2);
+    s.expires = s.issued;
+    assert_eq!(parse_m(&manifest_with(&s, &signer())).unwrap_err(), Refusal::Format);
 }

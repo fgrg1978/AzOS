@@ -465,8 +465,7 @@ impl Mmu for Aarch64 {
                 // for any length. The `sys` forms, so no assembler feature
                 // is needed: RVAE1IS = `sys #0, c8, c2, #1`, RVAAE1IS = #3,
                 // the non-broadcast RVAE1 / RVAAE1 = `c8, c6` (the canary).
-                let mut a = start;
-                for step in tlbi_range::Plan::new(pages) {
+                for (a, step) in tlbi_range::addresses(start, PAGE_SIZE, tlbi_range::Plan::new(pages)) {
                     match step {
                         tlbi_range::Step::Page => one_page(a),
                         tlbi_range::Step::Range { scale, num } => {
@@ -484,13 +483,11 @@ impl Mmu for Aarch64 {
                             }
                         }
                     }
-                    a += step.pages() * PAGE_SIZE;
                 }
             } else {
-                let mut a = start;
-                while a < end {
+                let steps = core::iter::repeat_n(tlbi_range::Step::Page, pages);
+                for (a, _) in tlbi_range::addresses(start, PAGE_SIZE, steps) {
                     one_page(a);
-                    a += PAGE_SIZE;
                 }
             }
         }

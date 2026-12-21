@@ -1,157 +1,83 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for TCP sequence-number arithmetic.
-//!
-//! **WHY this and not the rest of `crates/net/stack`.** The parsers — Ethernet,
-//! IPv4, ICMP, UDP, TCP framing, DNS, NTP, IPv6, ARP, broadcast, multicast —
-//! are already driven with hand-built bytes by the boot-time conformance
-//! block, fifteen RFCs' worth, in every QEMU scenario. Repeating that here
-//! would add a number, not evidence.
-//!
-//! What has no coverage anywhere is the arithmetic, and it is the part with a
-//! failure mode that никогда shows up in a short test: sequence numbers are
-//! modulo 2^32, so every comparison must be a wrapping difference. A
-//! connection only crosses the wrap point after 4 GiB of traffic, which no
-//! scenario here ever sends — and on the wrong side of it a plain `<` silently
-//! inverts, or a bare `+` panics under `overflow-checks`.
+//! The host harness injects Ethernet frames and records transmissions at the driver boundary.
 
-// The driver class crates the compiled sources name, all served by the
-// one host stand-in `beh_test_drivers`.
 extern crate beh_test_drivers as azos_drv_irqchip;
 extern crate beh_test_drivers as azos_records;
 extern crate beh_test_drivers as azos_wcet;
 extern crate beh_test_drivers as azos_time;
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises sequence arithmetic through the protocol fixtures")]
 #[path = "../../../../crates/net/stack/src/seq.rs"]
 mod seq;
 
-// The real TCP implementation, pulled in whole.
-//
-// `tcp.rs` reaches for `crate::seq`, `super::ip`, `azos_sync::SpinLock`,
 // `azos_limits::TCP_MAX_CONNS`, `azos_crypto::hkdf::hmac_sha256`
-// (`generate_isn`) and the `wcet` attribute -- and nothing else. Only
-// `ip` is stood in for, and only so the frames TCP emits can be recorded;
-// everything else here is the code the kernel ships, including the real
-// HMAC-SHA256 (`azos_crypto` is a real dependency below, not a shim).
-/// The real link layer and the real IPv4 stack.
-///
-/// Everything below is the code the kernel ships, pulled in with `#[path]`:
-/// `ethernet`, `arp`, `checksum`, `ip`, `igmp`, `udp` and `tcp`. The suite
-/// therefore drives the stack the way the driver does — a whole Ethernet
-/// frame in at the bottom — and reads back the frames it puts on the wire,
-/// with real IP headers and real checksums.
-///
-/// This replaced a recording `ip` shim. The shim was convenient but it meant
-/// `tcp`'s segments never met the code that fragments, checksums, routes or
-/// ARP-resolves them, and `ip.rs` — the FIRST code a hostile packet touches —
-/// was not under test at all.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host harness parses frames without a hardware NIC")]
 #[path = "../../../../crates/net/stack/src/ethernet.rs"]
 mod ethernet;
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises ARP with a simulated wire")]
 #[path = "../../../../crates/net/stack/src/arp.rs"]
 mod arp;
 
-#[allow(dead_code)]
 #[path = "../../../../crates/net/stack/src/checksum.rs"]
 mod checksum;
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises IP handling with a simulated wire")]
 #[path = "../../../../crates/net/stack/src/ip.rs"]
 mod ip;
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises packet filtering through host rule fixtures")]
 #[path = "../../../../crates/net/stack/src/filter.rs"]
 mod filter;
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises multicast through a simulated wire")]
 #[path = "../../../../crates/net/stack/src/igmp.rs"]
 mod igmp;
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises UDP with host socket fixtures")]
 #[path = "../../../../crates/net/stack/src/udp.rs"]
 mod udp;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host harness exercises IPv6 with a simulated wire")]
 #[path = "../../../../crates/net/stack/src/ipv6.rs"]
 mod ipv6;
 
-/// The REAL DNS resolver, not a stub.
-///
-/// `dns::resolve_with_yield` sends a query and then spins on `super::net_poll()` until an
-/// answer arrives or its deadline passes — the same shape as `dhcp.rs`. In the
-/// kernel `net_poll` drains the NIC; here it drains a queue this suite fills,
-/// so the whole resolve path runs end to end against crafted answers WITHOUT
-/// any seam in production code. That is what puts `handle_response`'s
-/// off-path-forgery defences under test.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises DNS through host packet fixtures")]
 #[path = "../../../../crates/net/stack/src/dns.rs"]
 mod dns;
 
-/// The TFTP client. Its poll loop calls `crate::net_poll`, so the suite plays
-/// the server the same way it does for DNS and NTP.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host harness exercises TFTP without the production network runtime")]
 #[path = "../../../../crates/net/tftp/src/client.rs"]
 mod tftp_client;
 
-/// The socket table — the layer ring 3 actually talks to.
-///
-/// Its only dependencies are `tcp` and `udp`, both already running here, so it
-/// needs nothing new.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host harness exercises socket state without syscall dispatch")]
 #[path = "../../../../crates/net/stack/src/socket.rs"]
 mod socket;
 
-/// The REAL DHCP client.
-///
-/// This module was on the pending list as "not host-testable without a
-/// production seam", because `dhcp_handle_offer` gates on a live `cur_xid()`.
-/// It needs no seam: `dhcp_discover` sets the transaction id and puts the
-/// DISCOVER on the recording wire, so a test reads the id back off the frame
-/// and builds an OFFER that matches — which is exactly what a real server
-/// does.
-#[allow(dead_code)]
+#[cfg(feature = "estop-ingress-udp")]
+#[allow(dead_code, reason = "the host harness drives the UDP tap only")]
+#[path = "../../../../crates/net/stack/src/estop_tap.rs"]
+mod estop_tap;
+
+#[expect(dead_code, reason = "the host harness exercises DHCP with a simulated wire")]
 #[path = "../../../../crates/net/stack/src/dhcp.rs"]
 mod dhcp;
 
-/// The REAL NTP client.
-///
-/// Same shape as DNS: `ntp_sync_with_yield` transmits and then spins on
-/// `super::net_poll()`, so the suite plays the far end. Worth having under
-/// test because SNTP has exactly ONE anti-spoofing mechanism (RFC 4330 §5) —
-/// the server echoing our transmit timestamp back in the originate field —
-/// and this module's own comment records that the old code sent an all-zero
-/// timestamp, which did not merely skip that check but made it IMPOSSIBLE:
-/// any host on the path could set the robot's wall clock to any value after
-/// 1970.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host harness exercises NTP without setting the system clock")]
 #[path = "../../../../crates/net/stack/src/ntp.rs"]
 mod ntp;
 
-/// Frames waiting to be delivered to the stack, and the clock they advance.
-///
-/// This is the other half of `raw`: `raw::FRAMES` is what the stack SENT,
-/// `inbound` is what it is about to RECEIVE.
 pub mod inbound {
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
     pub static QUEUE: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
 
-    /// How far the test clock moves on each `net_poll`. `dns::resolve_with_yield` waits
-    /// 2 s (2e7 ticks), so this bounds an unanswered query at ~20 polls
-    /// instead of spinning forever on a clock that never moves.
+    /// Ticks per poll, so protocol deadlines expire even when the peer is silent.
     pub const TICKS_PER_POLL: u64 = 1_000_000;
 
-    /// Called at the top of every `net_poll`, before the queue is drained.
-    ///
-    /// This is how a test plays the far end of a conversation it cannot
-    /// pre-record: `dns::resolve_with_yield` transmits and only then can be answered, so
-    /// the answer has to be built from the query while `resolve` is still
-    /// spinning inside its own poll loop. A plain `fn` pointer rather than a
-    /// closure, so it can live in a static without threads.
+    /// Runs before the receive queue is drained so a peer can reply to the request just sent.
     pub static ON_POLL: Mutex<Option<fn()>> = Mutex::new(None);
 
     pub fn on_poll(f: fn()) {
@@ -179,16 +105,10 @@ pub mod inbound {
     }
 }
 
-/// `super::net_poll`, mirroring the real one in `crates/net/stack/src/lib.rs`:
-/// drain up to 64 frames, parse the Ethernet header, dispatch by ethertype.
-///
-/// It also advances the test clock, which the real one does not need to do —
-/// there the hardware clock moves on its own. Without it a `resolve` that
-/// never gets an answer would spin on a deadline it can never reach.
+/// Dispatches up to 64 inbound frames and advances the test clock once per call.
 pub fn net_poll() {
     const MAX_DRAIN_PER_CALL: usize = 64;
 
-    // Let a test synthesise inbound traffic from what has just been sent.
     let hook = *inbound::ON_POLL.lock().unwrap();
     if let Some(f) = hook {
         f();
@@ -205,7 +125,7 @@ pub fn net_poll() {
         if let Some((hdr, payload)) = ethernet::parse(&frame) {
             match hdr.ethertype() {
                 ethernet::ETH_TYPE_ARP => arp::handle(payload, &mac, &ip),
-                ethernet::ETH_TYPE_IP => ip::handle(payload, &mac, &ip),
+                ethernet::ETH_TYPE_IP => ip::handle_wire(payload, &mac, &ip),
                 ethernet::ETH_TYPE_IPV6 => ipv6::ipv6_rx(payload, payload.len()),
                 _ => {}
             }
@@ -216,18 +136,11 @@ pub fn net_poll() {
     azos_drv_irqchip::clint::set_test_time(now + inbound::TICKS_PER_POLL);
 }
 
-/// `super::net_get_mask`, used by `ip::send` to decide on-link vs gateway.
 pub fn net_get_mask() -> [u8; 4] {
     [255, 255, 255, 0]
 }
 
-/// `super::net_get_gateway`: `ip::send_flags` reads this to pick the
-/// next-hop MAC for an off-subnet destination instead of ARPing the
-/// destination directly. Settable — unlike `net_get_mask`/`net_get_ip`,
-/// which are fixed — so a routing test can configure "no gateway" (all
-/// zeros, the pre-fix behaviour) without a second subnet existing here.
-/// Default is on-link with `net_get_ip`/`net_get_mask` (`10.0.0.0/24`), the
-/// same shape DHCP would hand out.
+/// Routing tests set the gateway to all zeros to model a subnet with no default route.
 pub mod gateway_cfg {
     use std::sync::Mutex;
     pub static GATEWAY: Mutex<[u8; 4]> = Mutex::new([10, 0, 0, 1]);
@@ -237,16 +150,6 @@ pub fn net_get_gateway() -> [u8; 4] {
     *gateway_cfg::GATEWAY.lock().unwrap()
 }
 
-/// `super::net_set_ip`, recorded — and it DOES propagate to TCP, exactly as
-/// `crates/net/stack/src/lib.rs` does.
-///
-/// The propagation is not decoration. TCP caches its own copy of the address
-/// for the checksum pseudo-header, and it used to be written only by
-/// `tcp::init`; anything that changed the address later — DHCP above all —
-/// left TCP checksumming against the old one and dropping every segment in
-/// silence. Reproducing it here means a test can watch a DHCP lease actually
-/// reconfigure the TCP layer. What is NOT covered from here is `NET_CFG`
-/// itself: that half lives in `lib.rs`, which this suite does not pull in.
 pub mod netcfg {
     use std::sync::Mutex;
     pub static SET: Mutex<Vec<([u8; 4], [u8; 4], [u8; 4])>> = Mutex::new(Vec::new());
@@ -260,37 +163,21 @@ pub mod netcfg {
 
 pub fn net_set_ip(ip: [u8; 4], mask: [u8; 4], gw: [u8; 4]) {
     netcfg::SET.lock().unwrap().push((ip, mask, gw));
+    // TCP caches the local address for its checksum pseudo-header.
     tcp::set_our_ip(ip);
 }
 
-/// `super::net_get_ip`, used by `igmp` to fill the source address of a report.
 pub fn net_get_ip() -> [u8; 4] {
     [10, 0, 0, 2]
 }
 
-/// ONE lock for the whole network stack.
-///
-/// `TCP`'s connection table, the ARP cache, the IGMP membership set and the
-/// recorded wire are all process-wide statics belonging to one machine. The
-/// suite briefly had a separate lock per test module, which serialises
-/// nothing between them — and it showed: the TCP tests passed only because
-/// the ARP tests had populated the cache for their peer, and failed the
-/// moment they ran alone. Two locks over one state machine is the same
-/// mistake `fs-tests` records.
+/// Tests share one lock because TCP, ARP, IGMP and the recorded frames are process-wide.
 #[cfg(test)]
 pub(crate) static NET_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// What the stack put on the wire, read back at the layer the tests reason at.
-///
-/// The suite used to record TCP segments by shimming `ip::send`. It now
-/// records whole Ethernet frames, because the real `ip.rs` is in the loop, and
-/// parses them back down to the transport payload. That means every segment a
-/// test inspects has been through the kernel's own IP header construction, its
-/// own checksum, and its own ARP resolution — none of which the shim exercised.
 pub mod wire {
     pub use crate::ip::{pseudo_checksum, IP_PROTO_TCP};
 
-    /// One datagram, as `ip::send` was asked to send it.
     #[derive(Clone, Debug)]
     pub struct Sent {
         pub dst_ip: [u8; 4],
@@ -304,10 +191,6 @@ pub mod wire {
 
     /// Every IPv4 frame on the wire, oldest first, with the Ethernet and IP
     /// headers stripped.
-    ///
-    /// ARP frames are skipped rather than mis-parsed: `ip::send` resolves
-    /// through the real cache now, so a test whose peer is unresolved will see
-    /// an ARP request go out ahead of anything else.
     pub fn sent() -> Vec<Sent> {
         crate::raw::all()
             .iter()
@@ -337,16 +220,16 @@ pub mod wire {
     }
 }
 
-/// Frames handed to the driver by anything that bypasses `ip::send` — which
-/// is ARP, since it builds its own Ethernet frames.
+/// Ethernet frames in transmission order, including ARP requests.
 pub mod raw {
     use std::sync::Mutex;
 
     pub static FRAMES: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
-    /// Also the reset budget: every test clears the sent frames first, and the budget is
-    /// stack-wide state on one fixed clock, so what an earlier test spent would otherwise
-    /// silence the reset a later one expects.
+    /// Runs once, inside the next transmission, after the frame is recorded: a reply handled, or a slot reused, before the send returns.
+    pub static ON_SEND: Mutex<Option<fn()>> = Mutex::new(None);
+
+    /// Reset the shared TCP RST budget so one test cannot exhaust the next test's allowance.
     pub fn reset() {
         FRAMES.lock().unwrap().clear();
         crate::tcp::reset_rst_budget();
@@ -361,15 +244,15 @@ pub mod raw {
     }
 }
 
-/// `super::net_raw_send` as `ethernet.rs` and `arp.rs` see it. Returns a
-/// positive count on success, which is what both of them test for.
+/// Returns the transmitted byte count on success, as the driver would.
 pub fn net_raw_send(frame: &[u8]) -> i32 {
     raw::FRAMES.lock().unwrap().push(frame.to_vec());
+    let hook = raw::ON_SEND.lock().unwrap().take();
+    if let Some(f) = hook { f(); }
     frame.len() as i32
 }
 
-/// `crate::net_tx_batch_begin`/`_end` as `tcp.rs` sees them: the depth of
-/// open TX batches, so a test can check none is held across a wait.
+/// A wait must observe zero open TX batches.
 pub static TX_BATCH_DEPTH: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 pub struct TxBatch;
 pub fn net_tx_batch_begin() -> TxBatch {
@@ -380,56 +263,58 @@ pub fn net_tx_batch_end(_: TxBatch) {
     TX_BATCH_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// `super::net_get_mac`, used by `ethernet::send_ipv6`.
 pub fn net_get_mac() -> [u8; 6] {
     [0x02, 0x00, 0x00, 0x00, 0x00, 0x02]
 }
 
-/// The random source `super::net_random_fill` calls, as a test installs it.
-/// `None` — the default, and what every other test runs with — is the kernel
-/// with no seeded pool, so each consumer takes its counter fallback.
 pub mod random {
     use std::sync::Mutex;
     pub static SOURCE: Mutex<Option<fn(&mut [u8]) -> bool>> = Mutex::new(None);
 }
 
-/// `super::net_random_fill`, mirroring `crates/net/stack/src/lib.rs`: the installed
-/// source's answer, or `false` with none installed.
+/// With no source installed the tests run as a seeded boot.
 pub fn net_random_fill(buf: &mut [u8]) -> bool {
-    let f = *random::SOURCE.lock().unwrap();
-    match f {
-        Some(f) => f(buf),
-        None => false,
+    match *random::SOURCE.lock().unwrap() {
+        Some(source) => source(buf),
+        None => {
+            azos_crypto::rng::fill_any(buf);
+            true
+        }
     }
 }
 
-/// The waiter queues `tcp`, `arp` and `dns` notify. No hooks are
-/// registered here, so every wait is the caller's own `yield_fn`, as before.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host harness uses wait bookkeeping without the kernel scheduler")]
 #[path = "../../../../crates/net/stack/src/wait.rs"]
 mod wait;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host harness exercises TCP with a simulated wire")]
 #[path = "../../../../crates/net/stack/src/tcp.rs"]
 mod tcp;
 
-/// Generation-checked TCP handles (a stale one acts on nothing) and the
-/// ephemeral port allocator.
 #[cfg(test)]
 mod tcp_handle;
 
 #[cfg(test)]
+mod tcp_loopback;
+
+#[cfg(test)]
+mod martian;
+
+#[cfg(all(test, feature = "estop-ingress-udp"))]
+mod estop_udp;
+
+#[cfg(test)]
+mod connect_race;
+
+#[cfg(test)]
 mod pf_hooks;
 
-/// The built-in firewall: rules, default policy, flow table, both families.
 #[cfg(test)]
 mod fw_rules;
 
-/// Several interfaces in one stack: the registry, routing, ARP per interface.
 #[cfg(test)]
 mod net_ifs;
 
-/// IPv4 forwarding between interfaces and NAPT on the uplink.
 #[cfg(test)]
 mod route_nat;
 
@@ -437,7 +322,6 @@ mod route_nat;
 mod checksum_sum {
     use super::checksum::sum_be16;
 
-    /// The sum this replaced: one big-endian 16-bit word per step.
     fn reference(mut sum: u32, data: &[u8]) -> u32 {
         let mut i = 0;
         while i + 1 < data.len() {
@@ -452,11 +336,7 @@ mod checksum_sum {
         s as u16
     }
 
-    /// **Discriminates.** Every length 0..=1600 at every start offset 0..8
-    /// (both parities against the 8-byte boundary), random bytes and all
-    /// 0xFF (the carry-heavy case), with a pseudo-header sum on top: the
-    /// folded sum equals the word-at-a-time one. Canaries: drop the
-    /// odd-start byte swap, or the end-around carry, and it fails.
+    // Odd offsets exercise the byte swap. All-ones input forces end-around carries.
     #[test]
     fn the_eight_byte_sum_equals_the_word_at_a_time_sum() {
         let mut x: u32 = 0x1234_5678;
@@ -479,13 +359,11 @@ mod checksum_sum {
     }
 }
 
-/// the owner bit that makes `net_poll`'s receive pass single-consumer.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises receive ownership through a fake NIC")]
 #[path = "../../../../crates/net/stack/src/rx_owner.rs"]
 mod rx_owner;
 
-/// The interfaces whose NIC queue a ring-3 program took (`ty::NIC_QUEUE`).
-#[allow(dead_code)]
+#[allow(dead_code, reason = "cfg(test) exercises queue operations through a fake NIC")]
 #[path = "../../../../crates/net/stack/src/nic_queue.rs"]
 mod nic_queue;
 #[cfg(test)]
@@ -497,9 +375,7 @@ mod rx_owner_tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
 
-    /// A call made while a pass runs (another hart, modelled here by a call
-    /// from inside the pass) drains nothing and returns at once; the owner
-    /// runs exactly one more pass for it before letting go.
+    // Re-entering the owner models another hart arriving during the pass.
     #[test]
     fn a_call_during_a_pass_does_not_drain_beside_it_and_gets_one_more_pass() {
         static OWNER: PassOwner = PassOwner::new();
@@ -521,7 +397,6 @@ mod rx_owner_tests {
         assert_eq!(OWNER.contended(), 1);
     }
 
-    /// No request: one pass. Budget hit: the caller is told, no rerun here.
     #[test]
     fn one_pass_without_a_request_and_budget_hit_is_reported() {
         let owner = PassOwner::new();
@@ -533,9 +408,7 @@ mod rx_owner_tests {
         assert_eq!(owner.contended(), 0);
     }
 
-    /// Four threads hammering one owner: never two passes at once, and every
-    /// call that returned `false` was followed by a pass that started after
-    /// it (no stranded request: the pass counter ends past every call's mark).
+    // Each caller records the pass count before its last request. A later pass must cover it.
     #[test]
     fn concurrent_callers_never_overlap_and_no_request_is_lost() {
         let owner = Arc::new(PassOwner::new());
@@ -572,74 +445,47 @@ mod rx_owner_tests {
     }
 }
 
-/// TCP options on the wire: window scaling (RFC 7323), SACK (RFC 2018) and
-/// MSS, from SYNs that carry them — the harness in `tcp_rx` sends none.
 #[cfg(test)]
 mod tcp_options;
 
-/// TCP Timestamps (RFC 7323): negotiation, the option on every segment, RTT
-/// measurement from the echo, PAWS, and the SACK room the option leaves.
 #[cfg(test)]
 mod tcp_timestamps;
 
-/// Explicit Congestion Notification (RFC 3168): the handshake, ECT(0) on new
-/// data, the receiver's echo until CWR, the sender's once-per-window reaction.
 #[cfg(test)]
 mod tcp_ecn;
 
-/// SYN cookies (RFC 4987): a listener at its half-open cap answers without
-/// state, and the third leg that brings the cookie back is the connection.
 #[cfg(test)]
 mod tcp_syncookies;
 
-/// The accept backlog of a listener and the slots kept for our own dials.
 #[cfg(test)]
 mod tcp_backlog;
 
-/// The send window, congestion control and loss recovery, and the RFC 793
-/// replies around a connection; and a simulated link between two endpoints
-/// that measures what the window delivers per round trip.
 #[cfg(test)]
 mod tcp_sender;
 #[cfg(test)]
 mod tcp_throughput;
 
-/// A bulk transfer into this stack from a BSD-style sender while the
-/// application reads slowly or stops: the receive window must reopen by itself.
 #[cfg(test)]
 mod tcp_rx_stall;
 
-/// Path MTU discovery (RFC 1191): Don't Fragment on TCP, Fragmentation Needed
-/// believed only for a segment in flight (RFC 5927), and the black-hole
-/// fallback when the path says nothing.
 #[cfg(test)]
 mod tcp_pmtu;
 
-/// The retransmission timer's RTT estimate against a scripted round-trip time,
-/// with several segments in flight: measured and printed, not a quality gate.
 #[cfg(test)]
 mod tcp_rto_estimate;
 
-/// A bulk flow and a small periodic control flow from this stack through one
-/// drop-tail queue: the control messages' delay and the bulk throughput,
-/// measured and printed, not a quality gate.
 #[cfg(test)]
 mod tcp_two_flow;
 
 #[cfg(test)]
 mod ipv6_tcp;
 
-/// Byte-level wire conformance: each protocol's encoder output compared with
-/// arrays derived by hand from its RFC, and hand-built server packets fed to
-/// its parser.
 #[cfg(test)]
 mod conformance_igmp;
 #[cfg(test)]
 mod parse_fuzz;
 #[cfg(test)]
 mod conformance_dhcp;
-/// Keeping the DHCP lease (RFC 2131 §4.4.5): renew at T1, rebind at T2, give
-/// it up on a NAK or at its end, against a server the poll hook plays.
 #[cfg(test)]
 mod dhcp_lease;
 #[cfg(test)]
@@ -652,10 +498,9 @@ mod toolbox_views;
 mod envelope_egress;
 #[cfg(test)]
 mod socket_move;
-/// The ring-3 socket address encoder (`azos_stdrt::netpure`), so a test feeds
-/// the kernel's parser the bytes `std` writes.
+// Check the kernel's socket address parser against the bytes emitted by std.
 #[cfg(test)]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the host harness checks network encodings without the user runtime")]
 #[path = "../../../../crates/core/stdrt/src/netpure.rs"]
 mod netpure;
 #[cfg(test)]
@@ -664,8 +509,6 @@ mod conformance_ntp;
 #[cfg(test)]
 mod discipline;
 
-/// The random-source hook: an installed source drives the DHCP xid, the DNS id
-/// and source port, the NTP nonce and the TCP ISN secret.
 #[cfg(test)]
 mod random_source;
 
@@ -673,7 +516,6 @@ mod random_source;
 mod window {
     use super::seq::*;
 
-    /// The ordinary case, so the wrap cases below are not the only evidence.
     #[test]
     fn a_sequence_inside_the_window_is_accepted() {
         assert!(seq_in_window(1000, 1000, 100), "the first byte is in window");
@@ -682,11 +524,6 @@ mod window {
         assert!(!seq_in_window(999, 1000, 100), "one before the start is not");
     }
 
-    /// **The window straddling the 2^32 wrap.** This is the case a plain
-    /// `seq >= start && seq < start + size` gets exactly backwards: with the
-    /// window starting near u32::MAX it accepts everything *outside* and
-    /// rejects everything in. A connection reaches here after 4 GiB — an OTA
-    /// image or a long telemetry session, not a hypothetical.
     #[test]
     fn a_window_across_the_wrap_point_is_handled() {
         let start = u32::MAX - 49;              // window is [MAX-49, MAX] + [0, 49]
@@ -698,9 +535,6 @@ mod window {
         assert!(!seq_in_window(start - 1, start, 100), "one before the start is out");
     }
 
-    /// A zero-size window admits nothing. A comparison written as `<=` instead
-    /// of `<` would admit exactly one sequence number here, which is how a
-    /// closed window silently keeps accepting data.
     #[test]
     fn a_zero_size_window_admits_nothing() {
         assert!(!seq_in_window(1000, 1000, 0));
@@ -708,27 +542,15 @@ mod window {
         assert!(!seq_in_window(u32::MAX, u32::MAX, 0));
     }
 
-    /// **A FIN occupies one sequence number of its own**, after any payload
-    /// the same segment carried. Off by one and the peer retransmits a FIN we
-    /// think we acknowledged: our side sits in TimeWait, theirs never reaches
-    /// CLOSED.
     #[test]
     fn a_fin_consumes_one_sequence_number_after_its_payload() {
         assert_eq!(fin_next_ack(1000, 0), 1001, "a bare FIN takes one");
         assert_eq!(fin_next_ack(1000, 10), 1011, "payload then the FIN");
-        // And across the wrap: a bare `+` here panics under overflow-checks,
-        // which is a board reset on a connection that happened to be long.
         assert_eq!(fin_next_ack(u32::MAX, 0), 0);
-        // (MAX-4) + 10 wraps to 5, and the FIN itself adds one more: 6.
-        // The first version of this line said 5 -- I dropped the FIN's own
-        // sequence number from my own arithmetic, which is the very off-by-one
-        // the function exists to get right.
         assert_eq!(fin_next_ack(u32::MAX - 4, 10), 6);
     }
 
-    /// An ACK must advance the retransmit window only for bytes actually in
-    /// flight. Accepting an older ACK frees a segment the peer never got;
-    /// accepting a future one frees data never sent.
+    // Acknowledging unsent bytes would free data that the peer never received.
     #[test]
     fn only_an_ack_covering_sent_bytes_advances() {
         assert!(!is_ack_advancing(1000, 1000, 0), "nothing in flight, nothing to ack");
@@ -739,8 +561,6 @@ mod window {
         assert!(!is_ack_advancing(999, 1000, 10), "an older ack is not progress");
     }
 
-    /// The same, across the wrap — the case that separates wrapping
-    /// subtraction from ordinary comparison.
     #[test]
     fn ack_progress_is_correct_across_the_wrap() {
         let base = u32::MAX - 4;                // segment spans MAX-4 .. 5
@@ -751,10 +571,6 @@ mod window {
     }
 }
 
-// ---------------------------------------------------------------------------
-// TCP receive path — `tcp::handle_checked`, the entry point for wire bytes.
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tcp_rx {
     use super::{tcp, wire};
@@ -764,20 +580,14 @@ mod tcp_rx {
     pub const OUR_IP: [u8; 4] = [10, 0, 0, 2];
     pub const PEER_IP: [u8; 4] = [10, 0, 0, 9];
 
-    /// The window of an empty receive ring: its free space, `TCP_BUF_SIZE - 1`,
-    /// saturated into the 16-bit field. 65535 at the 128 KiB ring, 16383 at
-    /// 16 KiB. `TCP_WINDOW_SIZE` in `tcp.rs`, restated because it is private
-    /// there.
+    // Mirror tcp.rs's private TCP_WINDOW_SIZE for the configured ring size.
     pub(crate) const EMPTY_WINDOW: u16 = if azos_limits::TCP_BUF_SIZE - 1 > u16::MAX as usize {
         u16::MAX
     } else {
         (azos_limits::TCP_BUF_SIZE - 1) as u16
     };
 
-    /// Unread KiB that pull the advertised window clearly below `EMPTY_WINDOW`:
-    /// what the field's ceiling hides (`TCP_BUF_SIZE - 1 - EMPTY_WINDOW`, none
-    /// for a ring of 64 KiB or less) plus 8 KiB, or half the ring if that is
-    /// less. 72 KiB at the 128 KiB ring, 8 KiB at 16 KiB.
+    // Fill past the 16-bit window clamp so the peer can observe a smaller advertised window.
     pub(crate) const PAST_CLAMP_KIB: usize = {
         let ring = azos_limits::TCP_BUF_SIZE;
         let margin = if ring / 2048 < 8 { ring / 2048 } else { 8 };
@@ -789,19 +599,9 @@ mod tcp_rx {
 
     pub(crate) use super::NET_SERIAL as SERIAL;
 
-    /// The MAC the peer answers on. `ip::send` resolves through the REAL ARP
-    /// cache, so without an entry every segment this suite expects on the wire
-    /// would instead be an ARP request and a frame parked in the pending-ARP
-    /// queue — accepted (rc 0) and not yet sent. Either way it is not on the
-    /// wire when the assertion looks, which is what matters here.
     pub const PEER_MAC: [u8; 6] = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
 
-    /// Name a state for an assertion message.
-    ///
-    /// `TcpState` deliberately does not derive `Debug`: this is a `no_std`
-    /// kernel and a derived `Debug` pulls a `core::fmt` impl into the image
-    /// for an enum nothing in the kernel ever prints. Naming it here keeps
-    /// that cost out of production and the failure messages readable.
+    // Keep state formatting in the test binary.
     pub(crate) fn st(s: tcp::TcpState) -> &'static str {
         use tcp::TcpState::*;
         match s {
@@ -812,31 +612,22 @@ mod tcp_rx {
         }
     }
 
-    /// Empty every slot, then start recording.
-    ///
-    /// `close()` on an Established connection sends a FIN and moves to
-    /// FinWait1 rather than freeing the slot, so it takes two calls to reach
-    /// `Closed` — which is what `alloc()` looks for. Closing happens BEFORE
-    /// the wire is reset so the FINs it emits do not appear in the test's own
-    /// record.
     pub(crate) fn begin() -> std::sync::MutexGuard<'static, ()> {
         let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         clean();
         g
     }
 
-    /// [`begin`]'s reset, for a test that holds the serial lock across several
-    /// of them.
+    /// Caller holds NET_SERIAL across the reset and subsequent use of the stack.
     pub(crate) fn clean() {
+        *super::raw::ON_SEND.lock().unwrap() = None;
         tcp::reset_cookie_budget();
         wire::reset();
+        // An established slot needs two closes. The first sends a FIN and enters FinWait1.
         for idx in 0..TCP_MAX_CONNS {
             tcp::close(idx);
             tcp::close(idx);
         }
-        // State the precondition instead of inheriting it: a leaked slot makes
-        // a later `listen()` return -1, and the failure then lands on whatever
-        // test happened to run next.
         for idx in 0..TCP_MAX_CONNS {
             assert!(
                 tcp::conn_state(idx) == tcp::TcpState::Closed,
@@ -847,22 +638,6 @@ mod tcp_rx {
         wire::reset();
         super::raw::reset();
 
-        // The SOCKET table too, and for the same stated reason as the TCP
-        // slots above: state the precondition instead of inheriting it.
-        //
-        // **This was missing here and worked around one module away.**
-        // `mod socket_quota` has its own `begin()` that does exactly this, and
-        // its doc says why: the general harness "serialises but does not clear
-        // sockets". So every OTHER module using this one inherited whatever
-        // the previous test left.
-        //
-        // `MAX_SOCKETS` is 16 for the whole machine, so a leak makes a LATER
-        // test's `socket_create_owned` return -1. That once landed on
-        // a socket test that failed inside the suite and passed 5/5 standing
-        // alone — the failure
-        // attributing itself to whichever test ran next rather than to
-        // whichever leaked. A gate that can go red at random for a reason that
-        // names the wrong test is worse than one that is red.
         for fd in 0..crate::socket::MAX_SOCKETS {
             crate::socket::socket_close(fd as i32);
         }
@@ -874,20 +649,13 @@ mod tcp_rx {
         }
 
         azos_drv_irqchip::clint::set_test_time(10_000);
-        // Resolve the peer explicitly. Inheriting this from whichever ARP test
-        // ran first is exactly how these tests passed as a suite and failed
-        // alone.
+        // Without an ARP entry the first segment stays queued for address resolution.
         super::arp::insert(PEER_IP, PEER_MAC);
         tcp::init(OUR_MAC, OUR_IP);
         super::raw::reset();
     }
 
-    /// The slot currently in `want`, if exactly one is.
-    ///
-    /// A SYN to a listening port does NOT change the listener: it stays in
-    /// `Listen` and a fresh slot is allocated for the half-open connection,
-    /// the same way BSD does it. Tests therefore have to find the connection
-    /// rather than assume it landed on the index `listen()` returned.
+    /// A SYN allocates a separate half-open slot while the listener stays in Listen.
     pub(crate) fn slot_in(want: tcp::TcpState) -> Option<usize> {
         (0..TCP_MAX_CONNS).find(|&i| tcp::conn_state(i) == want)
     }
@@ -896,9 +664,7 @@ mod tcp_rx {
         (0..TCP_MAX_CONNS).filter(|&i| tcp::conn_state(i) == want).count()
     }
 
-    /// Build a segment with a VALID checksum, computed with the kernel's own
-    /// `pseudo_checksum` and `tcp_checksum` — a copy of either would let the
-    /// crafting side and the verifying side agree on the same wrong value.
+    /// Builds a checksummed segment from PEER_IP to OUR_IP.
     pub(crate) fn segment(
         src_port: u16, dst_port: u16, seq: u32, ack: u32,
         flags: u8, window: u16, payload: &[u8],
@@ -922,8 +688,7 @@ mod tcp_rx {
         s
     }
 
-    /// One segment in, as one `net_poll` pass: the ACK it holds leaves
-    /// when the pass ends, as the kernel's poller sends it.
+    /// Treats one segment as a poll pass for delayed ACK handling.
     pub(crate) fn deliver(seg: &[u8]) {
         tcp::handle_checked(&PEER_IP, &OUR_IP, seg);
         if tcp::TCP_DELACK_PASS_FLUSH {
@@ -931,7 +696,6 @@ mod tcp_rx {
         }
     }
 
-    /// Parsed view of a segment the stack put on the wire.
     #[derive(Debug, Clone, Copy)]
     pub(crate) struct Out {
         pub seq: u32,
@@ -983,11 +747,6 @@ mod tcp_rx {
         (idx, our_isn.wrapping_add(1), peer_isn.wrapping_add(1))
     }
 
-    // ── The checksum gate ────────────────────────────────────────────────────
-
-    /// Every byte that reaches the state machine has passed this. A segment
-    /// with one flipped bit must be dropped in silence — not answered, not
-    /// acted on.
     #[test]
     fn a_segment_with_a_bad_checksum_never_reaches_the_state_machine() {
         let _g = begin();
@@ -999,8 +758,7 @@ mod tcp_rx {
         assert!(tcp::conn_state(idx) == tcp::TcpState::Listen, "nor acted on");
     }
 
-    /// The same segment, uncorrupted, must be accepted — otherwise the test
-    /// above would pass on a stack that drops everything.
+    // Positive control for the corrupt-checksum case.
     #[test]
     fn the_same_segment_with_a_good_checksum_is_accepted() {
         let _g = begin();
@@ -1017,13 +775,7 @@ mod tcp_rx {
         );
     }
 
-    // ── Malformed headers ────────────────────────────────────────────────────
-
-    /// RFC 793: the data offset is at least 5 words, and the header cannot
-    /// extend past the segment. Both are malformed and must be DROPPED —
-    /// clamping a short offset reinterprets option bytes as payload, and
-    /// accepting an overlong one processes flags from a header the segment
-    /// does not contain.
+    // RFC 793 requires at least five header words, all within the segment.
     #[test]
     fn a_data_offset_outside_the_segment_is_dropped() {
         let _g = begin();
@@ -1032,7 +784,7 @@ mod tcp_rx {
         for bad_off in [0u8, 1, 4, 6, 15] {
             let mut s = segment(40003, 7003, 1000, 0, SYN, 4096, &[]);
             s[12] = bad_off << 4;
-            // Re-checksum so the ONLY thing wrong is the offset.
+            // Keep the checksum valid so it cannot mask an invalid offset.
             s[16..18].copy_from_slice(&[0, 0]);
             let pseudo = wire::pseudo_checksum(
                 &PEER_IP, &OUR_IP, wire::IP_PROTO_TCP, s.len() as u16,
@@ -1049,9 +801,6 @@ mod tcp_rx {
         assert_eq!(wire::sent_count(), 0, "malformed segments are dropped, not answered");
     }
 
-    /// A segment shorter than the 20-byte minimum header has no header to
-    /// read. The bound matters because `handle` casts the buffer to a
-    /// `#[repr(C, packed)]` TcpHdr.
     #[test]
     fn a_segment_shorter_than_the_minimum_header_is_dropped() {
         let _g = begin();
@@ -1064,12 +813,6 @@ mod tcp_rx {
         assert_eq!(wire::sent_count(), 0);
     }
 
-    // ── Handshake ────────────────────────────────────────────────────────────
-
-    /// renamed from `..._and_the_isn_is_not_predictable` — the body
-    /// only ever pinned the state transition, not unpredictability. That
-    /// property now has its own test, below:
-    /// `one_observed_isn_no_longer_lets_an_attacker_predict_another`.
     #[test]
     fn a_handshake_with_a_bare_syn_reaches_established() {
         let _g = begin();
@@ -1112,22 +855,8 @@ mod tcp_rx {
     }
 
     /// the real canary for the FNV → HMAC-SHA256 replacement.
-    ///
-    /// `different_peers_do_not_receive_the_same_initial_sequence_number`
-    /// above is satisfied by a plain counter; it does not touch RFC 6528
-    /// unpredictability. This test reproduces the EXACT attack the audit
-    /// named against the OLD generator: FNV-1a's step `h = (h ^ byte) *
-    /// FNV_PRIME` is a bijection of `h` for a *known* byte, which makes the
-    /// last four rounds (the secret) invertible by meet-in-the-middle —
-    /// guess the last two secret bytes working backward from one observed
-    /// ISN, guess the first two working forward from the (fully public)
-    /// 4-tuple hash, and any match where the two 65536-entry tables agree
-    /// recovers bytes that reproduce that ISN exactly. Under the OLD
-    /// generator that recovered secret then predicts ANY OTHER connection's
-    /// ISN at the same instant exactly, because the same secret feeds every
-    /// 4-tuple. Under HMAC-SHA256 the "recovered secret" is meaningless
-    /// (there is nothing left in `tcp.rs` that even has this shape), so
-    /// every candidate's prediction is just wrong.
+    // Distinct ISNs alone give no assurance of unpredictability. The legacy FNV generator
+    // serves as a positive control for prediction across two connections at the same instant.
     #[test]
     fn one_observed_isn_no_longer_lets_an_attacker_predict_another() {
         let _g = begin();
@@ -1230,8 +959,6 @@ mod tcp_rx {
              inversion is broken, not the generator's",
         );
 
-        // ── The real test: the same attack against the REAL generator
-        // (`generate_isn`, HMAC-SHA256 since U06-6).
         azos_drv_irqchip::clint::set_test_time(now);
         tcp::listen(7021);
         deliver(&segment(48000, 7021, 9000, 0, SYN, 4096, &[]));
@@ -1265,10 +992,6 @@ mod tcp_rx_state {
     const ACK: u8 = 0x10;
     const PSH: u8 = 0x08;
 
-    /// Anti-SYN-flood: half-open connections per listener are capped at half
-    /// the table. Without it a handful of packets fills every slot with
-    /// SynRcvd and no legitimate client can connect again — the table is 8
-    /// entries, so the whole stack is one burst away from unusable.
     #[test]
     fn a_syn_flood_cannot_fill_the_connection_table() {
         let _g = begin();
@@ -1293,20 +1016,7 @@ mod tcp_rx_state {
         );
     }
 
-    /// a SYN trickle must not deafen the listener for as long
-    /// as it lasts.
-    ///
-    /// The test above only ever delivers ONE burst and never moves the
-    /// clock, so it cannot tell "the cap delays a connection" from "the cap
-    /// deafens the listener forever" — the two behaviours the audit's own
-    /// comment (before this fix) claimed were distinct. This delivers TEN
-    /// separate floods, each refilling the half-open cap completely, WITHOUT
-    /// ever advancing the clock — so the timer-based half-open reaper
-    /// (`tcp_tick`, ~5 s) never once fires and could not be why a legitimate
-    /// SYN gets through. Before U06-7 each flood round found the cap already
-    /// full and dropped the legitimate SYN outright, every round, forever.
-    /// After it, the flood reaps its own oldest half-open slot to make room,
-    /// so the legitimate SYN lands in one of the cap's slots every round.
+    // Keep the clock fixed so expiry of half-open slots cannot explain the SYN-ACK.
     #[test]
     fn a_sustained_syn_trickle_does_not_deafen_the_listener() {
         let _g = begin();
@@ -1314,9 +1024,6 @@ mod tcp_rx_state {
         let cap = TCP_MAX_CONNS / 2;
 
         for round in 0..10u32 {
-            // Flood: enough fresh 4-tuples to hit the half-open cap again,
-            // even though last round's half-open slots were never reaped by
-            // time (the clock has not moved since `begin()`).
             for i in 0..cap as u32 {
                 let src_port = (40000 + round * 100 + i) as u16;
                 deliver(&segment(src_port, 7101, 0x2000_0000 + (round << 16) + i,
@@ -1400,19 +1107,7 @@ mod tcp_rx_state {
             "the reused slot must deliver only the NEW incarnation's bytes");
     }
 
-    /// RFC 793 §3.4. A RST outside the receive window must be ignored:
-    /// otherwise one spoofed segment from anyone who can guess the 4-tuple
-    /// tears the flow down.
-    ///
-    /// **What this does NOT assert, deliberately.** The code accepts any RST
-    /// whose sequence falls anywhere in the 65535-byte window, and cites
-    /// RFC 5961 while doing so. RFC 5961 §3.2 is stricter than that: only
-    /// `SEG.SEQ == RCV.NXT` may be accepted, and an in-window-but-inexact RST
-    /// should draw a challenge ACK instead. So an off-path attacker still only
-    /// has to land inside a window rather than hit one number. Narrowing that
-    /// is a hardening decision (it needs the challenge-ACK machinery), not a
-    /// bug fix, so this suite pins today's behaviour rather than silently
-    /// "fixing" the gap here.
+    // RFC 793 requires an out-of-window reset to leave the connection open.
     #[test]
     fn a_rst_outside_the_window_does_not_close_the_connection() {
         let _g = begin();
@@ -3460,217 +3155,7 @@ mod tcp_reassembly {
 /// this file's history, reachable by a segment bearing any sequence number at
 /// all — the comments in `tcp.rs` name each case. These pin the checks.
 #[cfg(test)]
-mod tcp_close {
-    use super::tcp_rx::*;
-    use super::{tcp, wire};
-
-    const FIN: u8 = 0x01;
-    const ACK: u8 = 0x10;
-    const PSH: u8 = 0x08;
-
-    /// The sequence number of the last segment we put on the wire.
-    fn last_seq() -> u32 {
-        outbound().last().expect("a segment should have been sent").seq
-    }
-
-    /// Active close: we send the FIN, the peer acknowledges it, then sends its
-    /// own. FinWait1 -> FinWait2 -> TimeWait.
-    #[test]
-    fn an_active_close_walks_fin_wait_one_two_and_time_wait() {
-        let _g = begin();
-        let (idx, _ours, theirs) = establish(7400, 44000, 0x1100_0000);
-
-        tcp::close(idx);
-        assert!(
-            tcp::conn_state(idx) == tcp::TcpState::FinWait1,
-            "close() on an established connection sends a FIN, got {}",
-            st(tcp::conn_state(idx)),
-        );
-        let fin_seq = last_seq();
-
-        deliver(&segment(44000, 7400, theirs, fin_seq.wrapping_add(1), ACK, 4096, &[]));
-        assert!(
-            tcp::conn_state(idx) == tcp::TcpState::FinWait2,
-            "an ACK of our FIN means FinWait2, got {}", st(tcp::conn_state(idx)),
-        );
-
-        wire::clear_sent();
-        deliver(&segment(44000, 7400, theirs, fin_seq.wrapping_add(1), FIN | ACK, 4096, &[]));
-        assert!(
-            tcp::conn_state(idx) == tcp::TcpState::TimeWait,
-            "the peer's FIN completes the close, got {}", st(tcp::conn_state(idx)),
-        );
-        assert_eq!(
-            outbound().last().unwrap().ack, theirs.wrapping_add(1),
-            "the peer's FIN must be acknowledged past its own sequence number",
-        );
-    }
-
-    /// A FIN in FinWait2 bearing a sequence outside the window must be
-    /// ignored. This state used to accept any sequence whatsoever, so anyone
-    /// who could guess the 4-tuple closed the connection on command AND left
-    /// `c.ack` pointing at an arbitrary place in the sequence space.
-    #[test]
-    fn a_forged_fin_cannot_close_a_connection_in_fin_wait_two() {
-        let _g = begin();
-        let (idx, _ours, theirs) = establish(7401, 44100, 0x2200_0000);
-        tcp::close(idx);
-        let fin_seq = last_seq();
-        deliver(&segment(44100, 7401, theirs, fin_seq.wrapping_add(1), ACK, 4096, &[]));
-        assert!(tcp::conn_state(idx) == tcp::TcpState::FinWait2);
-
-        for bad in [
-            theirs.wrapping_sub(1),
-            theirs.wrapping_sub(100_000),
-            theirs.wrapping_add(100_000),
-            theirs.wrapping_add(1 << 31),
-        ] {
-            deliver(&segment(44100, 7401, bad, fin_seq.wrapping_add(1), FIN | ACK, 4096, &[]));
-            assert!(
-                tcp::conn_state(idx) == tcp::TcpState::FinWait2,
-                "a FIN at seq {bad} is outside the window from {theirs} and must not \
-                 close the connection; state is {}", st(tcp::conn_state(idx)),
-            );
-        }
-        // The legitimate one still works.
-        deliver(&segment(44100, 7401, theirs, fin_seq.wrapping_add(1), FIN | ACK, 4096, &[]));
-        assert!(tcp::conn_state(idx) == tcp::TcpState::TimeWait);
-    }
-
-    /// Passive close: the peer closes first, we drain, then close. Established
-    /// -> CloseWait -> LastAck -> Closed.
-    #[test]
-    fn a_passive_close_walks_close_wait_last_ack_and_closed() {
-        let _g = begin();
-        let (idx, ours, theirs) = establish(7402, 44200, 0x3300_0000);
-
-        deliver(&segment(44200, 7402, theirs, ours, FIN | ACK, 4096, b"tail"));
-        assert!(tcp::conn_state(idx) == tcp::TcpState::CloseWait);
-
-        // The peer's last bytes must still be readable — a close is not a
-        // reason to lose data already accepted.
-        let mut buf = [0u8; 16];
-        assert_eq!(tcp::recv(idx, &mut buf), 4);
-        assert_eq!(&buf[..4], b"tail");
-
-        wire::clear_sent();
-        tcp::close(idx);
-        assert!(
-            tcp::conn_state(idx) == tcp::TcpState::LastAck,
-            "closing from CloseWait sends our FIN, got {}", st(tcp::conn_state(idx)),
-        );
-        let fin_seq = last_seq();
-
-        deliver(&segment(44200, 7402, theirs.wrapping_add(5),
-                         fin_seq.wrapping_add(1), ACK, 4096, &[]));
-        assert!(
-            tcp::conn_state(idx) == tcp::TcpState::Closed,
-            "the ACK of our FIN closes it, got {}", st(tcp::conn_state(idx)),
-        );
-    }
-
-    /// In LastAck, only the acknowledgement of OUR FIN may free the slot.
-    ///
-    /// Any ACK used to do it. A stale or forged acknowledgement number then
-    /// freed the slot while the peer still believed the connection open — and
-    /// the slot could be handed to a NEW peer while the old one's segments
-    /// were still arriving.
-    #[test]
-    fn only_the_acknowledgement_of_our_own_fin_frees_the_slot() {
-        let _g = begin();
-        let (idx, ours, theirs) = establish(7403, 44300, 0x4400_0000);
-        deliver(&segment(44300, 7403, theirs, ours, FIN | ACK, 4096, &[]));
-        wire::clear_sent();
-        tcp::close(idx);
-        assert!(tcp::conn_state(idx) == tcp::TcpState::LastAck);
-        let fin_seq = last_seq();
-
-        for wrong in [
-            0u32,
-            fin_seq,
-            fin_seq.wrapping_add(2),
-            fin_seq.wrapping_sub(1),
-            u32::MAX,
-        ] {
-            deliver(&segment(44300, 7403, theirs.wrapping_add(1), wrong, ACK, 4096, &[]));
-            assert!(
-                tcp::conn_state(idx) == tcp::TcpState::LastAck,
-                "ack {wrong} does not acknowledge our FIN at {fin_seq}; the slot must \
-                 stay allocated, state is {}", st(tcp::conn_state(idx)),
-            );
-        }
-        deliver(&segment(44300, 7403, theirs.wrapping_add(1),
-                         fin_seq.wrapping_add(1), ACK, 4096, &[]));
-        assert!(tcp::conn_state(idx) == tcp::TcpState::Closed);
-    }
-
-    /// Simultaneous close: the peer's FIN arrives while our own is still
-    /// unacknowledged, so its ACK covers what we sent before our FIN and not
-    /// the FIN. FinWait1 goes straight to TimeWait -- but only for a FIN inside
-    /// the window whose ACK is one the peer could have sent.
-    #[test]
-    fn a_simultaneous_close_reaches_time_wait_only_from_inside_the_window() {
-        let _g = begin();
-        let (idx, ours, theirs) = establish(7404, 44400, 0x5500_0000);
-        tcp::close(idx);
-        assert!(tcp::conn_state(idx) == tcp::TcpState::FinWait1);
-
-        // Out of window first: nothing may move.
-        deliver(&segment(44400, 7404, theirs.wrapping_add(200_000), ours, FIN | ACK, 4096, &[]));
-        assert!(
-            tcp::conn_state(idx) == tcp::TcpState::FinWait1,
-            "an out-of-window FIN must not force a simultaneous close, got {}",
-            st(tcp::conn_state(idx)),
-        );
-        // In window, acknowledging bytes we never sent.
-        deliver(&segment(44400, 7404, theirs, ours.wrapping_add(100_000), FIN | ACK, 4096, &[]));
-        assert!(
-            tcp::conn_state(idx) == tcp::TcpState::FinWait1,
-            "a FIN with an ACK beyond SND.NXT must not force a simultaneous close, got {}",
-            st(tcp::conn_state(idx)),
-        );
-
-        wire::clear_sent();
-        deliver(&segment(44400, 7404, theirs, ours, FIN | ACK, 4096, &[]));
-        assert!(
-            tcp::conn_state(idx) == tcp::TcpState::TimeWait,
-            "a FIN in window while our own is unacknowledged is a simultaneous \
-             close, got {}", st(tcp::conn_state(idx)),
-        );
-        assert_eq!(outbound().last().unwrap().ack, theirs.wrapping_add(1));
-    }
-
-    /// TimeWait ignores inbound segments; only the timer moves it on. A
-    /// connection that could be dragged back out of TimeWait would let the
-    /// 4-tuple be reused while the old peer's segments were still in flight.
-    #[test]
-    fn time_wait_ignores_segments_and_is_closed_by_the_timer() {
-        let _g = begin();
-        let (idx, _ours, theirs) = establish(7405, 44500, 0x6600_0000);
-        tcp::close(idx);
-        let fin_seq = last_seq();
-        deliver(&segment(44500, 7405, theirs, fin_seq.wrapping_add(1), FIN | ACK, 4096, &[]));
-        assert!(tcp::conn_state(idx) == tcp::TcpState::TimeWait);
-
-        for fl in [ACK, PSH | ACK, FIN | ACK, 0] {
-            deliver(&segment(44500, 7405, theirs.wrapping_add(1),
-                             fin_seq.wrapping_add(1), fl, 4096, b"nope"));
-            assert!(
-                tcp::conn_state(idx) == tcp::TcpState::TimeWait,
-                "nothing on the wire may move a connection out of TimeWait, got {}",
-                st(tcp::conn_state(idx)),
-            );
-        }
-
-        azos_drv_irqchip::clint::set_test_time(10_000 + 1_000_000_000);
-        tcp::tcp_tick();
-        assert!(
-            tcp::conn_state(idx) == tcp::TcpState::Closed,
-            "the TimeWait timer must eventually free the slot, got {}",
-            st(tcp::conn_state(idx)),
-        );
-    }
-}
+mod tcp_close;
 
 /// Half-close (RFC 1122 §4.2.2.13): a peer's FIN ends only ITS send
 /// direction. `send_data` used to require `state == Established`, so the
@@ -3952,10 +3437,7 @@ mod tcp_half_close {
 mod arp_cache {
     use super::{arp, raw};
 
-    const OUR_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
-    const OUR_IP: [u8; 4] = [10, 0, 0, 2];
-    const PEER_IP: [u8; 4] = [10, 0, 0, 9];
-    const PEER_MAC: [u8; 6] = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+    use super::tcp_rx::{OUR_IP, OUR_MAC, PEER_IP, PEER_MAC};
     const ATTACKER_MAC: [u8; 6] = [0x02, 0x66, 0x66, 0x66, 0x66, 0x66];
 
     const OP_REQUEST: u16 = 1;
@@ -3981,7 +3463,7 @@ mod arp_cache {
 
     /// A well-formed ARP packet. Every field is a parameter because the
     /// defences are all about fields an attacker controls.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "the ARP fixture exposes each field that validation can reject")]
     fn packet(
         htype: u16, ptype: u16, hlen: u8, plen: u8, oper: u16,
         sha: [u8; 6], spa: [u8; 4], tha: [u8; 6], tpa: [u8; 4],
@@ -4345,10 +3827,7 @@ mod ip_input {
     use super::{arp, ip, tcp, wire};
     use super::NET_SERIAL as SERIAL;
 
-    const OUR_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
-    const OUR_IP: [u8; 4] = [10, 0, 0, 2];
-    const PEER_IP: [u8; 4] = [10, 0, 0, 9];
-    const PEER_MAC: [u8; 6] = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+    use super::tcp_rx::{OUR_IP, OUR_MAC, PEER_IP, PEER_MAC};
 
     const PROTO_TCP: u8 = 6;
 
@@ -4368,7 +3847,6 @@ mod ip_input {
 
     /// A well-formed IPv4 packet with a correct header checksum, computed with
     /// the kernel's own `ip::checksum`.
-    #[allow(clippy::too_many_arguments)]
     fn packet(
         version_ihl: u8, total_len: Option<u16>, flags_frag: u16,
         proto: u8, src: [u8; 4], dst: [u8; 4], body: &[u8],
@@ -4539,10 +4017,11 @@ mod ip_input {
     #[test]
     fn the_limited_broadcast_is_still_accepted() {
         let _g = begin();
-        listening(7506);
-        deliver(&packet(0x45, None, 0, PROTO_TCP, PEER_IP, [255, 255, 255, 255],
-                        &syn(PEER_IP, [255, 255, 255, 255], 45006, 7506)));
-        assert!(opened(), "the limited broadcast must be accepted");
+        let sock = super::udp::bind(7506);
+        assert!(sock >= 0);
+        deliver(&super::martian::udp_to([255, 255, 255, 255], 7506));
+        assert!(super::martian::udp_arrived(sock), "the limited broadcast must be accepted");
+        super::udp::unbind(sock as usize);
     }
 
     /// So does the subnet directed broadcast — how a /24 neighbour reaches
@@ -4554,10 +4033,15 @@ mod ip_input {
     #[test]
     fn the_subnet_directed_broadcast_is_still_accepted() {
         let _g = begin();
-        listening(7507);
-        deliver(&packet(0x45, None, 0, PROTO_TCP, PEER_IP, [10, 0, 0, 255],
-                        &syn(PEER_IP, [10, 0, 0, 255], 45007, 7507)));
-        assert!(opened(), "the /24 directed broadcast must be accepted");
+        let sock = super::udp::bind(7507);
+        assert!(sock >= 0);
+        super::ip::ifaces_reset_for_test();
+        assert_eq!(super::ip::iface_attach(0, OUR_MAC, 1500, [0; 16]), Some(1));
+        assert!(super::ip::iface_configure(1, OUR_IP, [255, 255, 255, 0], [0; 4]));
+        deliver(&super::martian::udp_to([10, 0, 0, 255], 7507));
+        super::ip::ifaces_reset_for_test();
+        assert!(super::martian::udp_arrived(sock), "the /24 directed broadcast must be accepted");
+        super::udp::unbind(sock as usize);
     }
 
     /// An unknown protocol number is ignored, not guessed at.
@@ -5303,13 +4787,12 @@ mod udp_icmp {
 #[cfg(test)]
 mod multicast {
     use super::NET_SERIAL as SERIAL;
-    use super::{arp, igmp, ip, tcp, wire};
+    use super::{arp, igmp, ip, tcp, udp, wire};
 
     const OUR_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
     const OUR_IP: [u8; 4] = [10, 0, 0, 2];
     const PEER_IP: [u8; 4] = [10, 0, 0, 9];
     const PEER_MAC: [u8; 6] = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
-    const PROTO_TCP: u8 = 6;
 
     const QUERY: u8 = 0x11;
     const V2_REPORT: u8 = 0x16;
@@ -5546,42 +5029,35 @@ mod multicast {
     fn multicast_traffic_is_admitted_only_for_a_group_we_joined() {
         let _g = begin();
         let group = [239, 8, 0, 1];
-        assert!(tcp::listen(7600) >= 0);
-
-        // Build a TCP SYN addressed to the group.
-        let mut s = vec![0u8; 20];
-        s[0..2].copy_from_slice(&46000u16.to_be_bytes());
-        s[2..4].copy_from_slice(&7600u16.to_be_bytes());
-        s[4..8].copy_from_slice(&1000u32.to_be_bytes());
-        s[12] = 5 << 4;
-        s[13] = 0x02; // SYN
-        s[14..16].copy_from_slice(&4096u16.to_be_bytes());
-        let pseudo = ip::pseudo_checksum(&PEER_IP, &group, PROTO_TCP, s.len() as u16);
-        let ck = tcp::tcp_checksum(pseudo, &s);
-        s[16..18].copy_from_slice(&ck.to_be_bytes());
-
-        let mut p = vec![0u8; 20];
-        p[0] = 0x45;
-        p[2..4].copy_from_slice(&((20 + s.len()) as u16).to_be_bytes());
-        p[8] = 64;
-        p[9] = PROTO_TCP;
-        p[12..16].copy_from_slice(&PEER_IP);
-        p[16..20].copy_from_slice(&group);
-        let hck = ip::checksum(&p[..20]);
-        p[10..12].copy_from_slice(&hck.to_be_bytes());
-        p.extend_from_slice(&s);
-
-        let opened = || {
-            (0..azos_limits::TCP_MAX_CONNS)
-                .any(|i| tcp::conn_state(i) == tcp::TcpState::SynRcvd)
+        let sock = udp::bind(7600);
+        assert!(sock >= 0);
+        let datagram = {
+            let mut d = vec![0u8; 12];
+            d[0..2].copy_from_slice(&46000u16.to_be_bytes());
+            d[2..4].copy_from_slice(&7600u16.to_be_bytes());
+            d[4..6].copy_from_slice(&12u16.to_be_bytes());
+            let mut p = vec![0u8; 20];
+            p[0] = 0x45;
+            p[2..4].copy_from_slice(&((20 + d.len()) as u16).to_be_bytes());
+            p[8] = 64;
+            p[9] = 17;
+            p[12..16].copy_from_slice(&PEER_IP);
+            p[16..20].copy_from_slice(&group);
+            let hck = ip::checksum(&p[..20]);
+            p[10..12].copy_from_slice(&hck.to_be_bytes());
+            p.extend_from_slice(&d);
+            p
         };
-
-        ip::handle(&p, &OUR_MAC, &OUR_IP);
-        assert!(!opened(), "traffic for an unjoined group must not be ingested");
-
+        let arrived = || {
+            let mut buf = [0u8; 16];
+            udp::recv(sock as usize, &mut buf) >= 0
+        };
+        ip::handle(&datagram, &OUR_MAC, &OUR_IP);
+        assert!(!arrived(), "traffic for an unjoined group must not be ingested");
         igmp::join(&group);
-        ip::handle(&p, &OUR_MAC, &OUR_IP);
-        assert!(opened(), "once joined, the same packet must be accepted");
+        ip::handle(&datagram, &OUR_MAC, &OUR_IP);
+        assert!(arrived(), "once joined, the same packet must be accepted");
+        udp::unbind(sock as usize);
     }
 }
 
@@ -6561,651 +6037,7 @@ mod ipv6_input {
 /// IP layers onto the recording wire, and the answer comes back in through
 /// `net_poll` -> `ethernet::parse` -> `ip::handle` -> `udp` -> `dns`.
 #[cfg(test)]
-mod dns_resolver {
-    use super::NET_SERIAL as SERIAL;
-    use super::{arp, dns, inbound, ip, raw, tcp, wire};
-
-    const OUR_IP: [u8; 4] = [10, 0, 0, 2];
-    const SERVER_IP: [u8; 4] = [10, 0, 0, 53];
-    const SERVER_MAC: [u8; 6] = [0x02, 0x53, 0x53, 0x53, 0x53, 0x53];
-    const ATTACKER_IP: [u8; 4] = [10, 0, 0, 66];
-
-    const PROTO_UDP: u8 = 17;
-    const DNS_SERVER_PORT: u16 = 53;
-    /// mDNS's port (RFC 6762), which every query used to leave from.
-    const MDNS_PORT: u16 = 5353;
-    /// The NTP client port `udp::dispatch` intercepts; no query may use it.
-    const NTP_CLIENT_PORT: u16 = 1123;
-
-    /// The TTL the far end puts on the address it answers with.
-    static ANSWER_TTL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(60);
-
-    fn begin() -> std::sync::MutexGuard<'static, ()> {
-        let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        inbound::reset();
-        raw::reset();
-        ANSWER_TTL.store(60, std::sync::atomic::Ordering::Relaxed);
-        azos_drv_irqchip::clint::set_test_time(200_000);
-        arp::insert(SERVER_IP, SERVER_MAC);
-        arp::insert(ATTACKER_IP, SERVER_MAC);
-        dns::set_dns_server(SERVER_IP);
-        let _ = tcp::conn_state(0); // keep `tcp` linked for the shared lock
-        g
-    }
-
-    /// The query the resolver just put on the wire: (tx_id, question bytes,
-    /// the UDP source port it left from).
-    fn sent_query() -> Option<(u16, Vec<u8>, u16)> {
-        wire::sent().iter().find_map(|s| {
-            if s.proto != PROTO_UDP || s.payload.len() < 8 + 12 { return None; }
-            let dst_port = u16::from_be_bytes([s.payload[2], s.payload[3]]);
-            if dst_port != DNS_SERVER_PORT { return None; }
-            let src_port = u16::from_be_bytes([s.payload[0], s.payload[1]]);
-            let dns = &s.payload[8..];
-            Some((u16::from_be_bytes([dns[0], dns[1]]), dns[12..].to_vec(), src_port))
-        })
-    }
-
-    /// UDP source port of every query on the wire, oldest first.
-    fn query_source_ports() -> Vec<u16> {
-        wire::sent()
-            .iter()
-            .filter(|s| s.proto == PROTO_UDP && s.payload.len() >= 8 + 12)
-            .filter(|s| u16::from_be_bytes([s.payload[2], s.payload[3]]) == DNS_SERVER_PORT)
-            .map(|s| u16::from_be_bytes([s.payload[0], s.payload[1]]))
-            .collect()
-    }
-
-    /// Build a DNS answer datagram to `dst_port` and queue it for the next
-    /// `net_poll`.
-    #[allow(clippy::too_many_arguments)]
-    fn queue_answer(
-        src_ip: [u8; 4], src_port: u16, dst_port: u16, tx_id: u16, flags: u16,
-        qdcount: u16, question: &[u8], answer_ip: [u8; 4],
-    ) {
-        let mut d = Vec::new();
-        d.extend_from_slice(&tx_id.to_be_bytes());
-        d.extend_from_slice(&flags.to_be_bytes());
-        d.extend_from_slice(&qdcount.to_be_bytes());
-        d.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT
-        d.extend_from_slice(&[0, 0, 0, 0]);       // NSCOUNT, ARCOUNT
-        d.extend_from_slice(question);
-        // One A record, using a compression pointer to the question name.
-        d.extend_from_slice(&[0xC0, 0x0C]);
-        d.extend_from_slice(&1u16.to_be_bytes());   // TYPE A
-        d.extend_from_slice(&1u16.to_be_bytes());   // CLASS IN
-        d.extend_from_slice(&ANSWER_TTL.load(std::sync::atomic::Ordering::Relaxed).to_be_bytes());
-        d.extend_from_slice(&4u16.to_be_bytes());   // RDLENGTH
-        d.extend_from_slice(&answer_ip);
-
-        // UDP, then IPv4.
-        let mut u = Vec::new();
-        u.extend_from_slice(&src_port.to_be_bytes());
-        u.extend_from_slice(&dst_port.to_be_bytes());
-        u.extend_from_slice(&((8 + d.len()) as u16).to_be_bytes());
-        u.extend_from_slice(&[0, 0]); // checksum: RFC 768 allows none on IPv4
-        u.extend_from_slice(&d);
-
-        let mut p = vec![0u8; 20];
-        p[0] = 0x45;
-        p[2..4].copy_from_slice(&((20 + u.len()) as u16).to_be_bytes());
-        p[8] = 64;
-        p[9] = PROTO_UDP;
-        p[12..16].copy_from_slice(&src_ip);
-        p[16..20].copy_from_slice(&OUR_IP);
-        let ck = ip::checksum(&p[..20]);
-        p[10..12].copy_from_slice(&ck.to_be_bytes());
-        p.extend_from_slice(&u);
-        inbound::push_ipv4(&p);
-    }
-
-    /// Which of our ports a planned answer is addressed to.
-    #[derive(Clone, Copy)]
-    enum DstPort {
-        /// The port the query left from — where a genuine answer goes.
-        Query,
-        /// A fixed port, whatever the query drew.
-        Fixed(u16),
-        /// One above the query's port: wrong by exactly one, whatever was drawn.
-        NextToQuery,
-    }
-
-    /// How the far end should answer the query it is about to see.
-    ///
-    /// Data rather than a closure so it can live in a static: `net_poll` calls
-    /// a plain `fn` that reads this and builds the datagram.
-    #[derive(Clone, Copy)]
-    struct AnswerPlan {
-        src_ip: [u8; 4],
-        src_port: u16,
-        dst_port: DstPort,
-        /// `None` echoes the real transaction id; `Some` forges one.
-        tx_id: Option<u16>,
-        /// Echo the real transaction id with every bit inverted: wrong by
-        /// construction, whichever id was drawn. Ignored when `tx_id` is set.
-        flip_id: bool,
-        flags: u16,
-        qdcount: u16,
-        /// Flip a byte of the echoed question, as a forger who guessed the
-        /// name wrongly would.
-        corrupt_question: bool,
-        answer_ip: [u8; 4],
-    }
-
-    /// Answers the far end will send, one per `net_poll`, in order.
-    static PLAN: std::sync::Mutex<Vec<AnswerPlan>> = std::sync::Mutex::new(Vec::new());
-
-    fn plan(ps: &[AnswerPlan]) {
-        *PLAN.lock().unwrap() = ps.iter().rev().copied().collect();
-        inbound::on_poll(answer_from_plan);
-    }
-
-    /// The far end: read the query off the wire and send every planned answer
-    /// in one round, so they all reach `handle_response` before `resolve`
-    /// looks at the result. That is the race the latch exists for.
-    fn answer_from_plan() {
-        let (id, question, query_port) = match sent_query() {
-            Some(v) => v,
-            None => return, // nothing asked yet
-        };
-        // Every planned answer goes out in ONE round, so they all reach
-        // `handle_response` inside a single `net_poll` drain. Delivering them
-        // in separate rounds cannot exercise the latch at all: `resolve`
-        // breaks out of its poll loop the moment the first answer lands, and
-        // the second is never delivered — which is exactly why the first
-        // version of the race test could not fail.
-        let plans: Vec<AnswerPlan> = {
-            let mut g = PLAN.lock().unwrap();
-            let mut v: Vec<AnswerPlan> = g.drain(..).collect();
-            v.reverse();
-            v
-        };
-        for p in plans {
-            let mut q = question.clone();
-            if p.corrupt_question && !q.is_empty() {
-                q[0] ^= 0xFF;
-            }
-            let dst_port = match p.dst_port {
-                DstPort::Query => query_port,
-                DstPort::Fixed(port) => port,
-                DstPort::NextToQuery => query_port.wrapping_add(1),
-            };
-            let tx_id = p.tx_id.unwrap_or(if p.flip_id { !id } else { id });
-            queue_answer(
-                p.src_ip, p.src_port, dst_port, tx_id,
-                p.flags, p.qdcount, &q, p.answer_ip,
-            );
-        }
-    }
-
-    fn base_plan() -> AnswerPlan {
-        AnswerPlan {
-            src_ip: SERVER_IP,
-            src_port: DNS_SERVER_PORT,
-            dst_port: DstPort::Query,
-            tx_id: None,
-            flip_id: false,
-            flags: 0x8180, // QR=1, RD=1, RA=1, RCODE=0
-            qdcount: 1,
-            corrupt_question: false,
-            answer_ip: [93, 184, 216, 34],
-        }
-    }
-
-    /// The honest path: the server we asked answers our own question, and the
-    /// address comes back. Without this every rejection test below would pass
-    /// on a resolver that never accepts anything.
-    #[test]
-    fn a_genuine_answer_from_the_server_we_asked_is_accepted() {
-        let _g = begin();
-        plan(&[base_plan()]);
-        assert_eq!(
-            dns::resolve_with_yield("host.test", core::hint::spin_loop), Some([93, 184, 216, 34]),
-            "a well-formed answer from the server we queried must resolve",
-        );
-    }
-
-    /// A name is up to 253 characters in labels of up to 63: the whole-name
-    /// limit is not the label limit.
-    #[test]
-    fn long_name_resolves() {
-        let _g = begin();
-        let label = "a".repeat(60);
-        let name = format!("{label}.{label}.{label}.{}.test", "b".repeat(50));
-        assert!(name.len() > 63 && name.len() <= 253);
-        plan(&[base_plan()]);
-        assert_eq!(dns::resolve_with_yield(&name, core::hint::spin_loop), Some([93, 184, 216, 34]));
-    }
-
-    #[test]
-    fn name_limits_label_and_total() {
-        let _g = begin();
-        let too_long_label = format!("{}.test", "a".repeat(64));
-        let too_long_name = format!("{0}.{0}.{0}.{0}.tt", "a".repeat(62));
-        assert!(too_long_name.len() > 253);
-        for name in [too_long_label, too_long_name] {
-            assert_eq!(dns::resolve_with_yield(&name, core::hint::spin_loop), None);
-            assert!(sent_query().is_none(), "a name no server accepts is not asked");
-        }
-    }
-
-    /// An answer is served from the cache for its TTL, and a TTL of 0 is not
-    /// cached at all: the second lookup asks again.
-    #[test]
-    fn answers_cached_for_ttl() {
-        let hz = azos_time::TIMER_FREQ;
-        let t0 = 5_000_000;
-        let _g = begin();
-        ANSWER_TTL.store(10, std::sync::atomic::Ordering::Relaxed);
-        plan(&[base_plan()]);
-        azos_drv_irqchip::clint::set_test_time(t0);
-        assert_eq!(dns::resolve_with_yield("ttl10.test", core::hint::spin_loop), Some([93, 184, 216, 34]));
-
-        raw::reset();
-        azos_drv_irqchip::clint::set_test_time(t0 + 5 * hz);
-        assert_eq!(dns::resolve_with_yield("ttl10.test", core::hint::spin_loop), Some([93, 184, 216, 34]), "inside its TTL");
-        assert!(sent_query().is_none(), "served from the cache");
-
-        azos_drv_irqchip::clint::set_test_time(t0 + 11 * hz);
-        assert_eq!(dns::resolve_with_yield("ttl10.test", core::hint::spin_loop), None, "nobody answers the new query");
-        assert!(sent_query().is_some(), "past its TTL the server is asked again");
-    }
-
-    #[test]
-    fn zero_ttl_not_cached() {
-        let _g = begin();
-        ANSWER_TTL.store(0, std::sync::atomic::Ordering::Relaxed);
-        plan(&[base_plan()]);
-        assert_eq!(dns::resolve_with_yield("ttl0.test", core::hint::spin_loop), Some([93, 184, 216, 34]));
-        raw::reset();
-        assert_eq!(dns::resolve_with_yield("ttl0.test", core::hint::spin_loop), None);
-        assert!(sent_query().is_some(), "TTL 0 means ask again");
-    }
-
-    /// A reply to a query from a NAT-translated port would match a LAN mapping
-    /// and be forwarded: with masquerade on, no source port falls in that
-    /// range; with it off, the resolver keeps the whole range.
-    #[test]
-    fn ports_avoid_the_nat_range() {
-        let (lo, hi) = (azos_limits::NAT_PORT_MIN as u32, azos_limits::NAT_PORT_MAX as u32);
-        for nat in [true, false] {
-            let held = dns::nat_held(nat, lo, hi);
-            let span = dns::source_port_span(held);
-            assert_eq!(span, if nat { 64_512 - (hi - lo + 1) as u64 } else { 64_512 }, "nat {nat}");
-            let mut prev = 0u32;
-            for off in 0..span {
-                let p = dns::port_at(off, held) as u32;
-                assert!(p >= 1024 && p > prev, "nat {nat}: port {p}");
-                assert!(!nat || !(lo..=hi).contains(&p), "port {p} is in the NAT range");
-                prev = p;
-            }
-            assert_eq!(prev, 65535, "nat {nat}: the rest of the range is reachable");
-        }
-    }
-
-    /// **A forged datagram must not consume the query slot.**
-    ///
-    /// `handle_response` latches the FIRST datagram it accepts and
-    /// `resolve` then parses it — and `parse_response` re-checks the
-    /// transaction id and the question on its own terms. So a forgery that
-    /// slips past `handle_response` cannot POISON the answer; what it does is
-    /// take the one-shot latch and block the genuine reply behind it. The
-    /// consequence of these checks is denial of resolution, not a wrong
-    /// address, and that is what these tests measure: the forgery arrives
-    /// first, the real answer second, and the real one must still win.
-    ///
-    /// (Measured this way because the obvious observable cannot see it: with
-    /// the check removed, `resolve` still returns `None` for a bad answer —
-    /// `parse_response` rejects it downstream — so a test that only asserts
-    /// `None` passes either way. It did, for four of these.)
-    #[test]
-    fn a_forged_transaction_id_cannot_block_the_genuine_answer() {
-        let _g = begin();
-        plan(&[
-            AnswerPlan { tx_id: Some(0xDEAD), answer_ip: [6, 6, 6, 6], ..base_plan() },
-            base_plan(),
-        ]);
-        assert_eq!(
-            dns::resolve_with_yield("wrongid.test", core::hint::spin_loop), Some([93, 184, 216, 34]),
-            "a datagram with the wrong transaction id must be discarded, not \
-             latched — latching it denies the resolution",
-        );
-    }
-
-    /// The source endpoint is checked against the server the query actually
-    /// went to. The destination port alone identifies nothing — it is the
-    /// field every off-path forgery aims at.
-    #[test]
-    fn an_answer_from_the_wrong_source_is_refused() {
-        let _g = begin();
-        plan(&[AnswerPlan { src_ip: ATTACKER_IP, answer_ip: [6, 6, 6, 6], ..base_plan() }]);
-        assert_eq!(
-            dns::resolve_with_yield("wrongsrc.test", core::hint::spin_loop), None,
-            "an answer from a host we never asked must be refused",
-        );
-
-        // Right host, wrong port.
-        raw::reset();
-        inbound::reset();
-        plan(&[AnswerPlan { src_port: 5354, answer_ip: [6, 6, 6, 6], ..base_plan() }]);
-        assert_eq!(
-            dns::resolve_with_yield("wrongport.test", core::hint::spin_loop), None,
-            "an answer from the right host on the wrong port is still not ours",
-        );
-    }
-
-    /// The echoed question must be byte-identical to the one we asked. A
-    /// forger who guessed the hostname wrongly answers a different question —
-    /// and must not take the latch with it.
-    #[test]
-    fn an_answer_echoing_a_different_question_cannot_block_the_genuine_one() {
-        let _g = begin();
-        plan(&[
-            AnswerPlan { corrupt_question: true, answer_ip: [6, 6, 6, 6], ..base_plan() },
-            base_plan(),
-        ]);
-        assert_eq!(
-            dns::resolve_with_yield("otherq.test", core::hint::spin_loop), Some([93, 184, 216, 34]),
-            "an answer to a question we did not ask must be discarded",
-        );
-    }
-
-    /// A datagram with the QR bit clear is a QUERY, and QDCOUNT must be
-    /// exactly 1. Neither shape may take the latch.
-    #[test]
-    fn a_query_shaped_datagram_cannot_block_the_genuine_answer() {
-        let _g = begin();
-        plan(&[
-            AnswerPlan { flags: 0x0100, answer_ip: [6, 6, 6, 6], ..base_plan() },
-            base_plan(),
-        ]);
-        assert_eq!(
-            dns::resolve_with_yield("qrclear.test", core::hint::spin_loop), Some([93, 184, 216, 34]),
-            "QR=0 means it is a query, not an answer",
-        );
-
-        raw::reset();
-        inbound::reset();
-        plan(&[
-            AnswerPlan { qdcount: 2, answer_ip: [6, 6, 6, 6], ..base_plan() },
-            base_plan(),
-        ]);
-        assert_eq!(
-            dns::resolve_with_yield("qdcount.test", core::hint::spin_loop), Some([93, 184, 216, 34]),
-            "QDCOUNT must be exactly 1",
-        );
-    }
-
-    /// **First valid answer wins.** Two datagrams that both pass every check
-    /// can still race, and the latch decides. Without it a forgery arriving
-    /// just behind a genuine reply overwrites it in the window before
-    /// `resolve` reads the buffer — which is a poisoning, not merely a denial.
-    ///
-    /// This needs two answers that are BOTH acceptable, which is why the
-    /// forgery tests above cannot reach it: theirs are rejected before the
-    /// latch is consulted.
-    #[test]
-    fn the_first_valid_answer_wins_the_race() {
-        let _g = begin();
-        plan(&[
-            base_plan(),
-            AnswerPlan { answer_ip: [6, 6, 6, 6], ..base_plan() },
-        ]);
-        assert_eq!(
-            dns::resolve_with_yield("race.test", core::hint::spin_loop), Some([93, 184, 216, 34]),
-            "the second answer must not overwrite the first in the window \
-             before `resolve` reads it",
-        );
-    }
-
-    /// Nothing may be latched while no query is outstanding.
-    ///
-    /// **This one has no canary, and the reason is worth writing down.**
-    /// Removing the `active` check does not change what `resolve` returns:
-    /// arming a query clears `response_ready` and `response_len`, so a
-    /// datagram latched between queries is wiped before the next one can read
-    /// it. The check closes the window rather than a reachable hole — defence
-    /// in depth. The test still pins the behaviour, but it cannot prove the
-    /// line is load-bearing, and it does not claim to.
-    #[test]
-    fn an_unprompted_response_cannot_pre_load_the_next_query() {
-        let _g = begin();
-
-        // Fire one resolve so a well-formed answer exists on the wire...
-        plan(&[base_plan()]);
-        assert_eq!(dns::resolve_with_yield("first.test", core::hint::spin_loop), Some([93, 184, 216, 34]));
-
-        // ...then replay that exact answer while nothing is outstanding.
-        let (id, question, query_port) = sent_query().expect("a query was sent");
-        raw::reset();
-        inbound::reset();
-        queue_answer(SERVER_IP, DNS_SERVER_PORT, query_port, id, 0x8180, 1, &question, [6, 6, 6, 6]);
-        super::net_poll();
-
-        // A different name must not be answered by the replayed datagram.
-        inbound::reset();
-        assert_eq!(
-            dns::resolve_with_yield("second.test", core::hint::spin_loop), None,
-            "a response latched outside a query would answer the next question",
-        );
-    }
-
-    // ── Query source port (RFC 5452 §9.2) ─────────────────────────────────
-
-    /// **Each query leaves from a port of its own, never 5353.**
-    ///
-    /// RFC 5452 §9.2: an unpredictable source port, from 1024 and up. Every
-    /// query used to leave from 5353, which is mDNS's (RFC 6762). Three
-    /// unanswered queries: three ports, all >= 1024, none 5353 or the NTP
-    /// intercept port, pairwise distinct.
-    ///
-    /// Distinct is what a draw gives, not a guarantee: two draws over 64 512
-    /// ports coincide with probability 1/64 512, so three pairs make this red
-    /// about once in 21 500 runs by construction. The host clock and cycle
-    /// counter repeat for a fixed test order, so it cannot flicker within one.
-    #[test]
-    fn each_query_leaves_from_its_own_source_port_never_5353() {
-        let _g = begin();
-        for name in ["one.test", "two.test", "three.test"] {
-            assert_eq!(dns::resolve_with_yield(name, core::hint::spin_loop), None, "nobody answers");
-        }
-        let ports = query_source_ports();
-        assert_eq!(ports.len(), 3, "one query per resolve");
-        for p in &ports {
-            assert!(*p >= 1024, "port {p}: RFC 5452 §9.2 allows 53 or 1024 and above");
-            assert_ne!(*p, MDNS_PORT, "5353 is mDNS's port");
-            assert_ne!(*p, NTP_CLIENT_PORT, "1123 is intercepted for NTP");
-        }
-        assert!(
-            ports[0] != ports[1] && ports[1] != ports[2] && ports[0] != ports[2],
-            "a fixed or repeating source port: {ports:?}",
-        );
-    }
-
-    /// **A valid answer addressed to the wrong port cannot take the query.**
-    ///
-    /// Both forgeries are otherwise perfect — the server we asked, the real
-    /// transaction id, the real question — and carry 6.6.6.6. One goes to
-    /// 5353, where every answer used to be taken; one to the port next to the
-    /// query's. The genuine answer comes last. Nothing downstream looks at
-    /// the port again, so without the port match the first forgery latches
-    /// and 6.6.6.6 is the result: a poisoning, not a denial.
-    #[test]
-    fn a_valid_answer_to_the_wrong_port_cannot_take_the_query() {
-        let _g = begin();
-        plan(&[
-            AnswerPlan { dst_port: DstPort::Fixed(MDNS_PORT), answer_ip: [6, 6, 6, 6], ..base_plan() },
-            AnswerPlan { dst_port: DstPort::NextToQuery, answer_ip: [6, 6, 6, 6], ..base_plan() },
-            base_plan(),
-        ]);
-        assert_eq!(
-            dns::resolve_with_yield("portcheck.test", core::hint::spin_loop), Some([93, 184, 216, 34]),
-            "an answer is ours only if it comes back to the port the query left from",
-        );
-    }
-
-    /// **The right port with the wrong transaction id cannot block the
-    /// genuine answer.** The id is inverted from the real one, so it is wrong
-    /// whatever was drawn.
-    ///
-    /// Forgery first, genuine second, for the reason the module records:
-    /// `parse_response` checks the id again, so a lone forgery comes back
-    /// `None` with or without the check in `handle_response`. What the check
-    /// prevents is the forgery taking the one-shot latch.
-    #[test]
-    fn the_right_port_with_the_wrong_id_cannot_block_the_genuine_answer() {
-        let _g = begin();
-        plan(&[
-            AnswerPlan { flip_id: true, answer_ip: [6, 6, 6, 6], ..base_plan() },
-            base_plan(),
-        ]);
-        assert_eq!(
-            dns::resolve_with_yield("portid.test", core::hint::spin_loop), Some([93, 184, 216, 34]),
-            "right port, wrong id: not an answer to our query",
-        );
-    }
-
-    /// **The right port and the right id resolve**, and once `resolve` has
-    /// returned the port routes nothing to the resolver any more.
-    #[test]
-    fn the_right_port_and_the_right_id_resolve() {
-        let _g = begin();
-        plan(&[base_plan()]);
-        assert_eq!(dns::resolve_with_yield("portok.test", core::hint::spin_loop), Some([93, 184, 216, 34]));
-        let (_, _, query_port) = sent_query().expect("a query was sent");
-        assert_ne!(query_port, MDNS_PORT);
-        assert_eq!(
-            dns::active_port(), 0,
-            "no query outstanding: a reply to its port is a datagram to a port nobody holds",
-        );
-    }
-
-    /// **An outstanding query does not take datagrams meant for a socket.**
-    ///
-    /// The resolver's intercept in `udp::dispatch` sits ahead of the socket
-    /// table, and its port match is what keeps a query from swallowing traffic
-    /// addressed to a socket on another port. The far end sends a datagram to
-    /// a bound socket first and the genuine answer second; each must arrive
-    /// where it was addressed.
-    ///
-    /// This is the test that pins the dispatch match. Without that match the
-    /// tests above stay green: the check under the lock still refuses the
-    /// stray, so the answer resolves — but the socket's datagram is gone.
-    #[test]
-    fn a_datagram_to_a_bound_socket_is_not_taken_by_an_outstanding_query() {
-        const SOCKET_PORT: u16 = 40_404;
-        let _g = begin();
-        for i in 0..super::udp::UDP_MAX_SOCKETS {
-            super::udp::unbind(i);
-        }
-        let sock = super::udp::bind(SOCKET_PORT);
-        assert!(sock >= 0, "no UDP socket");
-
-        plan(&[
-            AnswerPlan { dst_port: DstPort::Fixed(SOCKET_PORT), answer_ip: [6, 6, 6, 6], ..base_plan() },
-            base_plan(),
-        ]);
-        let resolved = dns::resolve_with_yield("socket.test", core::hint::spin_loop);
-
-        let mut buf = [0u8; 512];
-        let (mut src_ip, mut src_port) = ([0u8; 4], 0u16);
-        let n = super::udp::recvfrom(sock, &mut buf, &mut src_ip, &mut src_port);
-        super::udp::unbind(sock as usize);
-
-        assert_eq!(resolved, Some([93, 184, 216, 34]), "the genuine answer still resolves");
-        assert!(n > 0, "the datagram to port {SOCKET_PORT} was taken by the query, not delivered");
-        assert_eq!((src_ip, src_port), (SERVER_IP, DNS_SERVER_PORT));
-    }
-
-    /// Set when the stale-route far end has acted, so it acts once per test.
-    static STALE_ROUTE_FIRED: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-
-    /// A DNS answer message (no UDP or IP) with one A record.
-    fn answer_message(tx_id: u16, question: &[u8], answer_ip: [u8; 4]) -> Vec<u8> {
-        let mut d = Vec::new();
-        d.extend_from_slice(&tx_id.to_be_bytes());
-        d.extend_from_slice(&0x8180u16.to_be_bytes()); // QR=1, RD=1, RA=1, RCODE=0
-        d.extend_from_slice(&1u16.to_be_bytes());      // QDCOUNT
-        d.extend_from_slice(&1u16.to_be_bytes());      // ANCOUNT
-        d.extend_from_slice(&[0, 0, 0, 0]);            // NSCOUNT, ARCOUNT
-        d.extend_from_slice(question);
-        d.extend_from_slice(&[0xC0, 0x0C]);            // pointer to the question name
-        d.extend_from_slice(&1u16.to_be_bytes());      // TYPE A
-        d.extend_from_slice(&1u16.to_be_bytes());      // CLASS IN
-        d.extend_from_slice(&60u32.to_be_bytes());     // TTL
-        d.extend_from_slice(&4u16.to_be_bytes());      // RDLENGTH
-        d.extend_from_slice(&answer_ip);
-        d
-    }
-
-    /// The far end for the stale-route test: hands `handle_response` a valid
-    /// answer for 6.6.6.6 on a port that is not the query's — the hand-off a
-    /// racing `dispatch` would make — then sends the genuine answer by wire.
-    fn stale_route_then_genuine() {
-        let (id, question, query_port) = match sent_query() {
-            Some(v) => v,
-            None => return, // nothing asked yet
-        };
-        if STALE_ROUTE_FIRED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            return;
-        }
-        dns::handle_response(
-            &SERVER_IP, DNS_SERVER_PORT, query_port.wrapping_add(1),
-            &answer_message(id, &question, [6, 6, 6, 6]),
-        );
-        queue_answer(SERVER_IP, DNS_SERVER_PORT, query_port, id, 0x8180, 1, &question, [93, 184, 216, 34]);
-    }
-
-    /// **A datagram routed on a stale port is refused under the lock.**
-    ///
-    /// `udp::dispatch` reads `dns::active_port()` without `DNS_QUERY`'s lock.
-    /// If one query ends and the next arms on another port between that read
-    /// and `handle_response`, a datagram addressed to the old port reaches the
-    /// resolver while the new query is outstanding. A single-threaded test
-    /// cannot schedule that race through the wire, so the far end makes the
-    /// hand-off directly: `handle_response` with a port that is not the
-    /// query's, carrying an otherwise valid answer. The re-check under the
-    /// lock must refuse it, and the genuine answer must still win.
-    #[test]
-    fn a_datagram_routed_on_a_stale_port_is_refused_under_the_lock() {
-        let _g = begin();
-        STALE_ROUTE_FIRED.store(false, std::sync::atomic::Ordering::SeqCst);
-        inbound::on_poll(stale_route_then_genuine);
-        assert_eq!(
-            dns::resolve_with_yield("stale.test", core::hint::spin_loop), Some([93, 184, 216, 34]),
-            "a datagram for another port must not take the query's latch",
-        );
-    }
-
-    /// a resolution waits up to `NET_DNS_TIMEOUT_MS` for the
-    /// answer, and a caller that spun for that long would pin its hart.
-    /// `resolve_with_yield` lets the caller (the `Net` interface's `resolve`,
-    /// the NTP client task) cooperate with the scheduler instead; this pins
-    /// that it actually calls `yield_fn`, not just that it compiles. Nobody
-    /// answers, so the loop must run to its full timeout and therefore call
-    /// it at least once.
-    #[test]
-    fn resolve_with_yield_calls_the_yield_function_while_it_waits() {
-        static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        fn count() {
-            CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-
-        let _g = begin();
-        CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(
-            dns::resolve_with_yield("nobody-answers.test", count), None,
-            "precondition: nobody answers, so this must time out",
-        );
-        assert!(
-            CALLS.load(std::sync::atomic::Ordering::Relaxed) > 0,
-            "a 2-second timeout with nobody answering must call yield_fn at \
-             least once -- a hart with nothing else to run must still be \
-             able to hand off instead of spinning",
-        );
-    }
-}
+mod dns_resolver;
 
 /// The DHCP client's server-binding defences (`crates/net/stack/src/dhcp.rs`).
 ///
@@ -7220,214 +6052,7 @@ mod dns_resolver {
 /// the recording wire with its transaction id, so a test reads the id back off
 /// the frame and answers with it — which is what a real server does.
 #[cfg(test)]
-mod dhcp_client {
-    use super::NET_SERIAL as SERIAL;
-    use super::{dhcp, netcfg, raw, tcp};
-
-    const SERVER_IP: [u8; 4] = [10, 0, 0, 1];
-    const ROGUE_IP: [u8; 4] = [10, 0, 0, 66];
-    const OFFERED_IP: [u8; 4] = [10, 0, 0, 42];
-
-    const OFF_OP: usize = 0;
-    const OFF_XID: usize = 4;
-    const OFF_YIADDR: usize = 16;
-    const OFF_COOKIE: usize = 236;
-    const OFF_OPTS: usize = 240;
-    const MAGIC_COOKIE: [u8; 4] = [99, 130, 83, 99];
-
-    const DHCP_OFFER: u8 = 2;
-    const DHCP_ACK: u8 = 5;
-
-    fn begin() -> std::sync::MutexGuard<'static, ()> {
-        let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        // The lock serialises tests; it does not reset what the previous one
-        // left. `tcp::init` sets the address only, and the `tcp_*` modules end
-        // with live slots, so `conn_state(0) == Closed` below held or failed
-        // by test ORDER: 25 of 40 `--shuffle-seed` runs at one test thread.
-        for idx in 0..azos_limits::TCP_MAX_CONNS {
-            tcp::close(idx);
-            tcp::close(idx);
-        }
-        raw::reset();
-        netcfg::reset();
-        azos_drv_irqchip::clint::set_test_time(300_000);
-        tcp::init([0x02, 0, 0, 0, 0, 0x02], [0, 0, 0, 0]);
-        g
-    }
-
-    /// The transaction id of the DISCOVER just sent, read off the wire the way
-    /// a server on the link would read it.
-    fn xid_from_the_wire() -> u32 {
-        let frames = raw::all();
-        let f = frames.last().expect("a DISCOVER must have been transmitted");
-        // Ethernet(14) + IP(20) + UDP(8) = 42 bytes before the BOOTP header.
-        let b = &f[42..];
-        u32::from_be_bytes([b[OFF_XID], b[OFF_XID + 1], b[OFF_XID + 2], b[OFF_XID + 3]])
-    }
-
-    /// A BOOTREPLY carrying the given message type and options.
-    fn reply(msg_type: u8, xid: u32, yiaddr: [u8; 4], server_id: Option<[u8; 4]>) -> Vec<u8> {
-        let mut d = vec![0u8; OFF_OPTS];
-        d[OFF_OP] = 2; // BOOTREPLY
-        d[OFF_XID..OFF_XID + 4].copy_from_slice(&xid.to_be_bytes());
-        d[OFF_YIADDR..OFF_YIADDR + 4].copy_from_slice(&yiaddr);
-        d[OFF_COOKIE..OFF_COOKIE + 4].copy_from_slice(&MAGIC_COOKIE);
-
-        d.extend_from_slice(&[53, 1, msg_type]);        // option 53: message type
-        d.extend_from_slice(&[1, 4, 255, 255, 255, 0]); // option 1: subnet
-        d.extend_from_slice(&[3, 4, 10, 0, 0, 1]);      // option 3: router
-        d.extend_from_slice(&[6, 4, 10, 0, 0, 53]);     // option 6: DNS
-        if let Some(sid) = server_id {
-            d.extend_from_slice(&[54, 4, sid[0], sid[1], sid[2], sid[3]]);
-        }
-        d.push(255); // OPT_END
-        d
-    }
-
-    /// The honest exchange, end to end. Without it every rejection below would
-    /// pass on a client that refuses everything.
-    #[test]
-    fn a_complete_exchange_with_one_server_configures_the_interface() {
-        let _g = begin();
-        dhcp::dhcp_discover();
-        let xid = xid_from_the_wire();
-
-        let offer = reply(DHCP_OFFER, xid, OFFERED_IP, Some(SERVER_IP));
-        assert_eq!(
-            dhcp::dhcp_handle_offer(&offer), Some((OFFERED_IP, SERVER_IP)),
-            "a well-formed OFFER must be accepted",
-        );
-
-        dhcp::dhcp_request(OFFERED_IP, SERVER_IP);
-        let ack = reply(DHCP_ACK, xid, OFFERED_IP, Some(SERVER_IP));
-        assert!(dhcp::dhcp_handle_ack(&ack), "the matching ACK must be accepted");
-
-        assert_eq!(
-            netcfg::last(), Some((OFFERED_IP, [255, 255, 255, 0], [10, 0, 0, 1])),
-            "the lease must reconfigure the interface",
-        );
-        // And TCP must have taken the new address: it caches its own copy for
-        // the checksum pseudo-header, and a stale one drops every segment in
-        // silence.
-        assert!(
-            tcp::conn_state(0) == tcp::TcpState::Closed,
-            "sanity: no connection was opened by any of this",
-        );
-    }
-
-    /// **An OFFER with no server identifier must be refused.** Option 54 is
-    /// mandatory (RFC 2131 §4.3.1), and without it there is nothing to bind
-    /// the later ACK to — so accepting the OFFER would leave the exchange open
-    /// to whoever answers next.
-    #[test]
-    fn an_offer_without_a_server_identifier_is_refused() {
-        let _g = begin();
-        dhcp::dhcp_discover();
-        let xid = xid_from_the_wire();
-        let offer = reply(DHCP_OFFER, xid, OFFERED_IP, None);
-        assert_eq!(
-            dhcp::dhcp_handle_offer(&offer), None,
-            "option 54 is mandatory; without it the exchange cannot be bound",
-        );
-    }
-
-    /// **The ACK must come from the server whose OFFER we took.** This is the
-    /// binding that stops a rogue server on the link stealing the exchange
-    /// after a legitimate OFFER.
-    #[test]
-    fn an_ack_from_a_different_server_is_refused() {
-        let _g = begin();
-        dhcp::dhcp_discover();
-        let xid = xid_from_the_wire();
-
-        assert!(dhcp::dhcp_handle_offer(&reply(DHCP_OFFER, xid, OFFERED_IP, Some(SERVER_IP)))
-            .is_some());
-        dhcp::dhcp_request(OFFERED_IP, SERVER_IP);
-        netcfg::reset();
-
-        let rogue = reply(DHCP_ACK, xid, [10, 0, 0, 200], Some(ROGUE_IP));
-        assert!(
-            !dhcp::dhcp_handle_ack(&rogue),
-            "an ACK from {ROGUE_IP:?} does not answer the OFFER we bound to {SERVER_IP:?}",
-        );
-        assert_eq!(
-            netcfg::last(), None,
-            "and it must not have reconfigured anything",
-        );
-    }
-
-    /// An ACK carrying no server identifier at all is refused for the same
-    /// reason — there is nothing to compare against the binding.
-    #[test]
-    fn an_ack_without_a_server_identifier_is_refused() {
-        let _g = begin();
-        dhcp::dhcp_discover();
-        let xid = xid_from_the_wire();
-        assert!(dhcp::dhcp_handle_offer(&reply(DHCP_OFFER, xid, OFFERED_IP, Some(SERVER_IP)))
-            .is_some());
-        dhcp::dhcp_request(OFFERED_IP, SERVER_IP);
-        netcfg::reset();
-
-        assert!(!dhcp::dhcp_handle_ack(&reply(DHCP_ACK, xid, OFFERED_IP, None)));
-        assert_eq!(netcfg::last(), None);
-    }
-
-    /// The transaction id ties a reply to our own DISCOVER. A reply bearing
-    /// someone else's is not ours, however well-formed.
-    #[test]
-    fn a_reply_with_the_wrong_transaction_id_is_refused() {
-        let _g = begin();
-        dhcp::dhcp_discover();
-        let xid = xid_from_the_wire();
-
-        let wrong = reply(DHCP_OFFER, xid ^ 0xFFFF_FFFF, OFFERED_IP, Some(SERVER_IP));
-        assert_eq!(dhcp::dhcp_handle_offer(&wrong), None, "not our transaction");
-        // The right one still works, so this is not a test that refuses all.
-        assert!(dhcp::dhcp_handle_offer(&reply(DHCP_OFFER, xid, OFFERED_IP, Some(SERVER_IP)))
-            .is_some());
-    }
-
-    /// Structural checks: a BOOTREQUEST rather than a reply, a missing magic
-    /// cookie, and anything shorter than the fixed header.
-    #[test]
-    fn malformed_replies_are_refused() {
-        let _g = begin();
-        dhcp::dhcp_discover();
-        let xid = xid_from_the_wire();
-        let good = reply(DHCP_OFFER, xid, OFFERED_IP, Some(SERVER_IP));
-
-        let mut not_a_reply = good.clone();
-        not_a_reply[OFF_OP] = 1; // BOOTREQUEST
-        assert_eq!(dhcp::dhcp_handle_offer(&not_a_reply), None, "op=1 is a request");
-
-        let mut no_cookie = good.clone();
-        no_cookie[OFF_COOKIE] ^= 0xFF;
-        assert_eq!(dhcp::dhcp_handle_offer(&no_cookie), None, "the magic cookie is mandatory");
-
-        for n in 0..OFF_OPTS + 4 {
-            assert_eq!(
-                dhcp::dhcp_handle_offer(&good[..n.min(good.len())]), None,
-                "a {n}-byte datagram is shorter than the fixed header",
-            );
-        }
-    }
-
-    /// An ACK arriving with no OFFER accepted is refused: there is no binding
-    /// to check it against, so believing it would mean taking a lease from
-    /// whoever spoke first.
-    #[test]
-    fn an_ack_with_no_accepted_offer_is_refused() {
-        let _g = begin();
-        dhcp::dhcp_discover();
-        let xid = xid_from_the_wire();
-        netcfg::reset();
-        assert!(
-            !dhcp::dhcp_handle_ack(&reply(DHCP_ACK, xid, OFFERED_IP, Some(SERVER_IP))),
-            "no OFFER was accepted, so there is nothing this ACK can answer",
-        );
-        assert_eq!(netcfg::last(), None);
-    }
-}
+mod dhcp_client;
 
 /// The socket table (`crates/net/stack/src/socket.rs`) — the layer ring 3 talks to.
 ///
@@ -7795,318 +6420,7 @@ mod socket_table {
 /// closes a window rather than a reachable hole, and this suite does not
 /// pretend otherwise.
 #[cfg(test)]
-mod ntp_client {
-    use super::NET_SERIAL as SERIAL;
-    use super::{arp, inbound, ip, ntp, raw, wire};
-
-    const OUR_IP: [u8; 4] = [10, 0, 0, 2];
-    const SERVER_IP: [u8; 4] = [10, 0, 0, 123];
-    const SERVER_MAC: [u8; 6] = [0x02, 0x12, 0x33, 0x44, 0x55, 0x66];
-    const ATTACKER_IP: [u8; 4] = [10, 0, 0, 66];
-
-    const PROTO_UDP: u8 = 17;
-    const NTP_PORT: u16 = 123;
-    const NTP_CLIENT_PORT: u16 = 1123;
-    const NTP_PKT: usize = 48;
-    const ORIGINATE: usize = 24;
-    const TRANSMIT: usize = 40;
-
-    /// 2020-01-01 in the NTP epoch, comfortably above the plausibility floor.
-    const PLAUSIBLE_NTP_SEC: u32 = 3_786_825_600;
-
-    #[test]
-    fn ntp_timeout_follows_tick_rate() {
-        for freq in [4_000_000u64, 10_000_000, 54_000_000, 1_000_000_000] {
-            assert_eq!(ntp::poll_timeout_ticks(freq, 0), 2 * freq, "first poll lasts 2 s at {freq} Hz");
-            assert_eq!(ntp::poll_timeout_ticks(freq, 2), 4 * freq, "each retry adds 1 s at {freq} Hz");
-        }
-    }
-
-    fn begin() -> std::sync::MutexGuard<'static, ()> {
-        let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        inbound::reset();
-        raw::reset();
-        // NTP state an earlier test left (a leased server beats the configured one) must not answer here.
-        ntp::reset_for_tests();
-        azos_drv_irqchip::clint::set_test_time(500_000);
-        arp::insert(SERVER_IP, SERVER_MAC);
-        arp::insert(ATTACKER_IP, SERVER_MAC);
-        ntp::set_ntp_server(SERVER_IP);
-        g
-    }
-
-    /// The nonce our request carried, read off the wire the way the server
-    /// reads it.
-    fn nonce_from_the_wire() -> Option<[u8; 8]> {
-        wire::sent().iter().find_map(|s| {
-            if s.proto != PROTO_UDP || s.payload.len() < 8 + NTP_PKT { return None; }
-            if u16::from_be_bytes([s.payload[2], s.payload[3]]) != NTP_PORT { return None; }
-            let pkt = &s.payload[8..];
-            let mut n = [0u8; 8];
-            n.copy_from_slice(&pkt[TRANSMIT..TRANSMIT + 8]);
-            Some(n)
-        })
-    }
-
-    /// How the far end should answer. Data, not a closure, so it lives in a
-    /// static — same shape as the DNS harness.
-    #[derive(Clone, Copy)]
-    struct Reply {
-        src_ip: [u8; 4],
-        src_port: u16,
-        li_vn_mode: u8,
-        stratum: u8,
-        /// `None` echoes our real nonce; `Some` forges one.
-        nonce: Option<[u8; 8]>,
-        transmit_sec: u32,
-    }
-
-    static PLAN: std::sync::Mutex<Vec<Reply>> = std::sync::Mutex::new(Vec::new());
-
-    fn plan(rs: &[Reply]) {
-        *PLAN.lock().unwrap() = rs.iter().rev().copied().collect();
-        inbound::on_poll(answer_from_plan);
-    }
-
-    fn answer_from_plan() {
-        let ours = match nonce_from_the_wire() {
-            Some(n) => n,
-            None => return,
-        };
-        let replies: Vec<Reply> = {
-            let mut g = PLAN.lock().unwrap();
-            let mut v: Vec<Reply> = g.drain(..).collect();
-            v.reverse();
-            v
-        };
-        for r in replies {
-            let mut pkt = [0u8; NTP_PKT];
-            pkt[0] = r.li_vn_mode;
-            pkt[1] = r.stratum;
-            pkt[ORIGINATE..ORIGINATE + 8].copy_from_slice(&r.nonce.unwrap_or(ours));
-            pkt[TRANSMIT..TRANSMIT + 4].copy_from_slice(&r.transmit_sec.to_be_bytes());
-
-            let mut u = Vec::new();
-            u.extend_from_slice(&r.src_port.to_be_bytes());
-            u.extend_from_slice(&NTP_CLIENT_PORT.to_be_bytes());
-            u.extend_from_slice(&((8 + NTP_PKT) as u16).to_be_bytes());
-            u.extend_from_slice(&[0, 0]); // RFC 768: no checksum on IPv4
-            u.extend_from_slice(&pkt);
-
-            let mut p = vec![0u8; 20];
-            p[0] = 0x45;
-            p[2..4].copy_from_slice(&((20 + u.len()) as u16).to_be_bytes());
-            p[8] = 64;
-            p[9] = PROTO_UDP;
-            p[12..16].copy_from_slice(&r.src_ip);
-            p[16..20].copy_from_slice(&OUR_IP);
-            let ck = ip::checksum(&p[..20]);
-            p[10..12].copy_from_slice(&ck.to_be_bytes());
-            p.extend_from_slice(&u);
-            inbound::push_ipv4(&p);
-        }
-    }
-
-    fn good() -> Reply {
-        Reply {
-            src_ip: SERVER_IP,
-            src_port: NTP_PORT,
-            li_vn_mode: 0x24, // LI=0, VN=4, mode=4 (server)
-            stratum: 2,
-            nonce: None,
-            transmit_sec: PLAUSIBLE_NTP_SEC,
-        }
-    }
-
-    // ── header_acceptable: a pure function, tested directly ──────────────────
-
-    fn header(li_vn_mode: u8, stratum: u8) -> [u8; NTP_PKT] {
-        let mut p = [0u8; NTP_PKT];
-        p[0] = li_vn_mode;
-        p[1] = stratum;
-        p
-    }
-
-    /// RFC 5905 §7.3. Rejects, in order: anything shorter than a packet; a
-    /// mode that is not 4 (server reply); LI = 3, the server declaring itself
-    /// unsynchronised; stratum 0, a kiss-o'-death whose timestamp fields carry
-    /// an ASCII code rather than a time; and stratum > 15, unsynchronised.
-    #[test]
-    fn the_header_filter_matches_rfc_5905() {
-        assert!(ntp::header_acceptable(&header(0x24, 2)), "LI=0 VN=4 mode=4 stratum=2 is a server reply");
-
-        for n in 0..NTP_PKT {
-            assert!(!ntp::header_acceptable(&header(0x24, 2)[..n]), "{n} bytes is short of a packet");
-        }
-        for mode in [0u8, 1, 2, 3, 5, 6, 7] {
-            assert!(
-                !ntp::header_acceptable(&header(0x20 | mode, 2)),
-                "mode {mode} is not a server reply",
-            );
-        }
-        assert!(
-            !ntp::header_acceptable(&header(0xE4, 2)),
-            "LI=3 is the server saying it is unsynchronised",
-        );
-        assert!(
-            !ntp::header_acceptable(&header(0x24, 0)),
-            "stratum 0 is a kiss-o'-death: its timestamp fields carry ASCII, not a time",
-        );
-        for s in [16u8, 17, 200, 255] {
-            assert!(!ntp::header_acceptable(&header(0x24, s)), "stratum {s} is unsynchronised");
-        }
-    }
-
-    // ── the full exchange ────────────────────────────────────────────────────
-
-    /// The honest path. Without it every rejection below would pass on a
-    /// client that never accepts anything.
-    #[test]
-    fn a_genuine_reply_from_the_server_we_asked_sets_the_clock() {
-        let _g = begin();
-        plan(&[good()]);
-        let t = ntp::ntp_sync_with_yield(core::hint::spin_loop);
-        assert_eq!(
-            t, PLAUSIBLE_NTP_SEC - 2_208_988_800,
-            "the Unix time from a well-formed reply must be adopted",
-        );
-        assert!(ntp::status().synced);
-    }
-
-    /// **The one anti-spoofing mechanism SNTP has.** A reply that does not
-    /// echo our nonce did not come from a host that saw the request.
-    #[test]
-    fn a_reply_that_does_not_echo_our_nonce_is_refused() {
-        let _g = begin();
-        plan(&[Reply { nonce: Some([0; 8]), ..good() }]);
-        assert_eq!(
-            ntp::ntp_sync_with_yield(core::hint::spin_loop), 0,
-            "an all-zero originate field is exactly what the old code sent, \
-             and it must not be accepted as an echo",
-        );
-
-        raw::reset();
-        inbound::reset();
-        plan(&[Reply { nonce: Some([0xAA; 8]), ..good() }]);
-        assert_eq!(ntp::ntp_sync_with_yield(core::hint::spin_loop), 0, "nor any other value we did not send");
-    }
-
-    /// The source endpoint is checked against the server we asked.
-    #[test]
-    fn a_reply_from_the_wrong_source_is_refused() {
-        let _g = begin();
-        plan(&[Reply { src_ip: ATTACKER_IP, ..good() }]);
-        assert_eq!(ntp::ntp_sync_with_yield(core::hint::spin_loop), 0, "a reply from a host we never asked");
-
-        raw::reset();
-        inbound::reset();
-        plan(&[Reply { src_port: 124, ..good() }]);
-        assert_eq!(ntp::ntp_sync_with_yield(core::hint::spin_loop), 0, "right host, wrong port, still not ours");
-    }
-
-    /// A timestamp before the plausibility floor is a broken server or a stale
-    /// replay, and the clock is LEFT ALONE. The module records that the
-    /// comment here once claimed a post-2020 check while the code only
-    /// rejected pre-1970 — so the value could be set to any instant in the
-    /// 20th century.
-    ///
-    /// **"Left alone" is asserted literally: an existing sync must survive.**
-    /// The first version asserted `!status().synced` after a rejected reply,
-    /// which is the opposite of the property — and it passed alone while
-    /// failing in the suite, because an earlier test had legitimately synced.
-    /// Rejecting a reply must not clear a good clock any more than it may set
-    /// a bad one.
-    #[test]
-    fn an_implausible_timestamp_leaves_the_clock_alone() {
-        let _g = begin();
-
-        // Establish a known-good sync first, so there is something to protect.
-        plan(&[good()]);
-        let good_unix = ntp::ntp_sync_with_yield(core::hint::spin_loop);
-        assert_eq!(good_unix, PLAUSIBLE_NTP_SEC - 2_208_988_800);
-        assert!(ntp::status().synced);
-
-        for sec in [0u32, 0x8000_0000, 2_208_988_800, 3_000_000_000] {
-            raw::reset();
-            inbound::reset();
-            plan(&[Reply { transmit_sec: sec, ..good() }]);
-            assert_eq!(
-                ntp::ntp_sync_with_yield(core::hint::spin_loop), 0,
-                "NTP second {sec} is an all-zero timestamp or an era-0 second before \
-                 the plausibility floor, and must be refused",
-            );
-            assert!(
-                ntp::status().synced,
-                "refusing a bad reply must not throw away the good clock we had",
-            );
-            // And the sync point itself must not have moved backwards.
-            assert!(
-                ntp::status().last_unix_sec >= good_unix,
-                "NTP second {sec} moved the clock; it must have been ignored entirely",
-            );
-        }
-    }
-
-    /// A header the RFC filter rejects must not reach the rest of the client,
-    /// however well the nonce and source match.
-    #[test]
-    fn a_reply_with_an_unacceptable_header_is_refused() {
-        let _g = begin();
-        for (li_vn_mode, stratum, why) in [
-            (0x23u8, 2u8, "mode 3 is a client packet"),
-            (0xE4, 2, "LI=3 is unsynchronised"),
-            (0x24, 0, "stratum 0 is a kiss-o'-death"),
-            (0x24, 16, "stratum 16 is unsynchronised"),
-        ] {
-            raw::reset();
-            inbound::reset();
-            plan(&[Reply { li_vn_mode, stratum, ..good() }]);
-            assert_eq!(ntp::ntp_sync_with_yield(core::hint::spin_loop), 0, "{why}");
-        }
-    }
-
-    /// First valid reply wins: a second one arriving in the same round must
-    /// not overwrite the first in the window before `ntp_sync_with_yield` reads it.
-    #[test]
-    fn the_first_valid_reply_wins_the_race() {
-        let _g = begin();
-        plan(&[
-            good(),
-            Reply { transmit_sec: PLAUSIBLE_NTP_SEC + 86_400, ..good() },
-        ]);
-        assert_eq!(
-            ntp::ntp_sync_with_yield(core::hint::spin_loop), PLAUSIBLE_NTP_SEC - 2_208_988_800,
-            "the second reply must not displace the first",
-        );
-    }
-
-    /// the sync waits `NTP_MAX_RETRIES * (2 + retry)` seconds
-    /// for a reply, and a caller that spun for that long would pin its hart.
-    /// `ntp_sync_with_yield` lets the caller (the NTP client task) cooperate
-    /// with the scheduler instead; this pins that it actually calls
-    /// `yield_fn`, not just that it compiles. Nobody answers, so every retry
-    /// must run to its own timeout and therefore call it at least once.
-    #[test]
-    fn ntp_sync_with_yield_calls_the_yield_function_while_it_waits() {
-        static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        fn count() {
-            CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-
-        let _g = begin();
-        CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(
-            ntp::ntp_sync_with_yield(count), 0,
-            "precondition: nobody answers, so every retry must time out",
-        );
-        assert!(
-            CALLS.load(std::sync::atomic::Ordering::Relaxed) > 0,
-            "every retry timing out with nobody answering must call yield_fn \
-             at least once -- a hart with nothing else to run must still be \
-             able to hand off instead of spinning",
-        );
-    }
-}
+mod ntp_client;
 
 /// The TFTP client (`crates/net/tftp/src/client.rs`).
 ///
@@ -8117,242 +6431,7 @@ mod ntp_client {
 /// first DATA, and everything from any other port is dropped. Without that
 /// lock anyone on the link who sees the RRQ can inject blocks into the file.
 #[cfg(test)]
-mod tftp {
-    use super::NET_SERIAL as SERIAL;
-    use super::{arp, inbound, ip, raw, tftp_client, wire};
-
-    /// The transport the fetch loop takes as an argument, backed by this
-    /// crate's own shimmed UDP and poll pump.
-    ///
-    /// This seam is why the client lives outside `crates/net/stack` at all: the
-    /// suite supplies a fake wire here exactly as the package installer
-    /// supplies a ring-3 socket, and neither crate has to depend on the other.
-    struct TestUdp;
-    impl tftp_client::UdpTransport for TestUdp {
-        fn bind(&self) -> i32 { super::udp::bind(CLIENT_PORT) }
-        fn unbind(&self, sock: usize) { super::udp::unbind(sock) }
-        fn sendto(&self, sock: i32, dst_ip: &[u8; 4], dst_port: u16, data: &[u8]) -> i32 {
-            super::udp::sendto(sock, dst_ip, dst_port, data)
-        }
-        fn recvfrom(&self, sock: i32, buf: &mut [u8],
-                    src_ip: &mut [u8; 4], src_port: &mut u16) -> i32 {
-            super::udp::recvfrom(sock, buf, src_ip, src_port)
-        }
-        fn poll(&self) { super::net_poll(); }
-    }
-
-    const OUR_IP: [u8; 4] = [10, 0, 0, 2];
-    const SERVER_IP: [u8; 4] = [10, 0, 0, 69];
-    const SERVER_MAC: [u8; 6] = [0x02, 0x69, 0x69, 0x69, 0x69, 0x69];
-    const ATTACKER_IP: [u8; 4] = [10, 0, 0, 66];
-
-    const PROTO_UDP: u8 = 17;
-    /// The local port the transport binds; the far end answers to it.
-    const CLIENT_PORT: u16 = 49152;
-    const SERVER_TID: u16 = 40069;
-    const ROGUE_TID: u16 = 40070;
-
-    /// The pacing of a busy-polling transport: one iteration is one pass of the
-    /// shimmed stack, so a silent server is given a great many of them.
-    const PACING: tftp_client::Pacing =
-        tftp_client::Pacing { max_polls: 5_000_000, resend_after: 200_000, max_resends: 5 };
-
-    fn begin() -> std::sync::MutexGuard<'static, ()> {
-        let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        inbound::reset();
-        raw::reset();
-        azos_drv_irqchip::clint::set_test_time(600_000);
-        arp::insert(SERVER_IP, SERVER_MAC);
-        arp::insert(ATTACKER_IP, SERVER_MAC);
-        g
-    }
-
-    /// The client's own UDP port, read off the RRQ it just sent.
-    fn client_port() -> Option<u16> {
-        wire::sent().iter().find_map(|s| {
-            if s.proto != PROTO_UDP || s.payload.len() < 8 { return None; }
-            Some(u16::from_be_bytes([s.payload[0], s.payload[1]]))
-        })
-    }
-
-    /// One DATA block the far end will send.
-    #[derive(Clone)]
-    struct Block {
-        src_ip: [u8; 4],
-        src_port: u16,
-        block: u16,
-        payload: Vec<u8>,
-    }
-
-    static PLAN: std::sync::Mutex<Vec<Block>> = std::sync::Mutex::new(Vec::new());
-
-    fn plan(bs: Vec<Block>) {
-        *PLAN.lock().unwrap() = bs.into_iter().rev().collect();
-        inbound::on_poll(answer_from_plan);
-    }
-
-    /// The far end: once the RRQ is visible, send the next planned block.
-    /// One per poll, so the client ACKs between them as it would on a wire.
-    fn answer_from_plan() {
-        let dst_port = match client_port() {
-            Some(p) => p,
-            None => return,
-        };
-        let b = match PLAN.lock().unwrap().pop() {
-            Some(b) => b,
-            None => return,
-        };
-
-        // TFTP DATA: opcode 3, block number, payload.
-        let mut d = Vec::with_capacity(4 + b.payload.len());
-        d.extend_from_slice(&3u16.to_be_bytes());
-        d.extend_from_slice(&b.block.to_be_bytes());
-        d.extend_from_slice(&b.payload);
-
-        let mut u = Vec::new();
-        u.extend_from_slice(&b.src_port.to_be_bytes());
-        u.extend_from_slice(&dst_port.to_be_bytes());
-        u.extend_from_slice(&((8 + d.len()) as u16).to_be_bytes());
-        u.extend_from_slice(&[0, 0]); // RFC 768: no checksum on IPv4
-        u.extend_from_slice(&d);
-
-        let mut p = vec![0u8; 20];
-        p[0] = 0x45;
-        p[2..4].copy_from_slice(&((20 + u.len()) as u16).to_be_bytes());
-        p[8] = 64;
-        p[9] = PROTO_UDP;
-        p[12..16].copy_from_slice(&b.src_ip);
-        p[16..20].copy_from_slice(&OUR_IP);
-        let ck = ip::checksum(&p[..20]);
-        p[10..12].copy_from_slice(&ck.to_be_bytes());
-        p.extend_from_slice(&u);
-        inbound::push_ipv4(&p);
-    }
-
-    fn data(block: u16, payload: Vec<u8>) -> Block {
-        Block { src_ip: SERVER_IP, src_port: SERVER_TID, block, payload }
-    }
-
-    /// The honest transfer: two full blocks and a short one to end it.
-    /// Without this every rejection below would pass on a client that never
-    /// accepts anything.
-    #[test]
-    fn a_complete_transfer_lands_in_the_destination_buffer() {
-        let _g = begin();
-        plan(vec![
-            data(1, vec![b'A'; 512]),
-            data(2, vec![b'B'; 512]),
-            data(3, vec![b'C'; 100]), // short block ends the transfer
-        ]);
-
-        let mut dst = [0u8; 2048];
-        let n = tftp_client::tftp_fetch(&TestUdp, SERVER_IP, azos_tftp::TFTP_PORT, "boot.bin", &mut dst, PACING)
-            .expect("a well-formed transfer must succeed");
-        assert_eq!(n, 512 + 512 + 100, "every byte of every block, got {n}");
-        assert_eq!(&dst[..512], &[b'A'; 512]);
-        assert_eq!(&dst[512..1024], &[b'B'; 512]);
-        assert_eq!(&dst[1024..1124], &[b'C'; 100]);
-    }
-
-    /// **The transfer-ID lock.** After the first DATA the server's ephemeral
-    /// port is fixed; a block arriving from any other port is an injection and
-    /// must be dropped, not written into the file the robot is about to run.
-    #[test]
-    fn blocks_from_a_different_server_port_are_dropped_after_the_tid_locks() {
-        let _g = begin();
-        plan(vec![
-            data(1, vec![b'A'; 512]),
-            // Same host, different port: this is the injection.
-            Block { src_ip: SERVER_IP, src_port: ROGUE_TID, block: 2, payload: vec![b'X'; 512] },
-            data(2, vec![b'B'; 512]),
-            data(3, vec![b'C'; 10]),
-        ]);
-
-        let mut dst = [0u8; 2048];
-        let n = tftp_client::tftp_fetch(&TestUdp, SERVER_IP, azos_tftp::TFTP_PORT, "boot.bin", &mut dst, PACING).expect("transfer");
-        assert_eq!(n, 512 + 512 + 10);
-        assert_eq!(
-            &dst[512..1024], &[b'B'; 512],
-            "block 2 must be the one from the locked TID, not the injected one",
-        );
-        assert!(
-            !dst[..n].contains(&b'X'),
-            "not one injected byte may reach the destination buffer",
-        );
-    }
-
-    /// A block from a different HOST is dropped before the TID is even
-    /// consulted.
-    #[test]
-    fn blocks_from_an_unrelated_host_are_dropped() {
-        let _g = begin();
-        plan(vec![
-            Block { src_ip: ATTACKER_IP, src_port: SERVER_TID, block: 1, payload: vec![b'X'; 512] },
-            data(1, vec![b'A'; 512]),
-            data(2, vec![b'C'; 10]),
-        ]);
-
-        let mut dst = [0u8; 2048];
-        let n = tftp_client::tftp_fetch(&TestUdp, SERVER_IP, azos_tftp::TFTP_PORT, "boot.bin", &mut dst, PACING).expect("transfer");
-        assert_eq!(n, 512 + 10);
-        assert!(
-            !dst[..n].contains(&b'X'),
-            "a block from {ATTACKER_IP:?} is not part of this transfer",
-        );
-    }
-
-    /// **The destination bound.** The file size is the server's choice, and
-    /// the buffer is the caller's. A transfer larger than `dst` must be
-    /// refused, not written past the end of it.
-    #[test]
-    fn a_file_larger_than_the_destination_is_refused_not_overrun() {
-        let _g = begin();
-        plan(vec![
-            data(1, vec![b'A'; 512]),
-            data(2, vec![b'B'; 512]),
-            data(3, vec![b'C'; 512]),
-        ]);
-
-        // Room for two blocks, not three.
-        let mut dst = [0u8; 1024];
-        let r = tftp_client::tftp_fetch(&TestUdp, SERVER_IP, azos_tftp::TFTP_PORT, "big.bin", &mut dst, PACING);
-        assert!(
-            r.is_err(),
-            "a transfer that does not fit must report failure, not truncate silently",
-        );
-    }
-
-    /// A duplicate block is re-ACKed but not consumed twice — otherwise a
-    /// retransmission (which RFC 1350 makes routine) would double every byte.
-    #[test]
-    fn a_duplicate_block_is_not_written_twice() {
-        let _g = begin();
-        plan(vec![
-            data(1, vec![b'A'; 512]),
-            data(1, vec![b'A'; 512]), // the server retransmits
-            data(2, vec![b'B'; 10]),
-        ]);
-
-        let mut dst = [0u8; 2048];
-        let n = tftp_client::tftp_fetch(&TestUdp, SERVER_IP, azos_tftp::TFTP_PORT, "dup.bin", &mut dst, PACING).expect("transfer");
-        assert_eq!(
-            n, 512 + 10,
-            "the retransmitted block must be acknowledged, not appended, got {n}",
-        );
-    }
-
-    /// A server that never answers must give up rather than spin forever.
-    #[test]
-    fn a_silent_server_reports_no_reply() {
-        let _g = begin();
-        plan(vec![]);
-        let mut dst = [0u8; 512];
-        assert!(
-            tftp_client::tftp_fetch(&TestUdp, SERVER_IP, azos_tftp::TFTP_PORT, "gone.bin", &mut dst, PACING).is_err(),
-            "no DATA ever arrived, so the fetch must fail",
-        );
-    }
-}
+mod tftp;
 
 // ── The pending-ARP transmit queue ──────────────────────────────────────
 //
@@ -8766,6 +6845,13 @@ mod connect_handshake_deadline {
         socket::SockAddr::v4(PEER_IP, PEER_PORT)
     }
 
+    /// A connect left in its handshake: the attempt it is.
+    fn started(fd: i32, to: &socket::WireAddr) -> u32 {
+        let a = socket::socket_connect_start(fd, to);
+        assert!(a > 0, "a running handshake answers its attempt, not {a}");
+        a as u32
+    }
+
     /// The peer's SYN-ACK arrives after 3 s of counter time; each wait costs
     /// 1 µs. Inside the 10 s budget: connected.
     #[test]
@@ -8851,22 +6937,22 @@ mod connect_handshake_deadline {
         let _g = begin();
         let fd = tcp_socket();
         let to = socket::WireAddr::V4(peer());
-        assert_eq!(socket::socket_connect_start(fd, &to), socket::CONNECT_PENDING);
-        assert_eq!(socket::socket_connect_poll(fd), socket::CONNECT_PENDING);
+        let a = started(fd, &to);
+        assert_eq!(socket::socket_connect_poll(fd, a), socket::CONNECT_PENDING);
         assert_eq!(socket::socket_connect_start(fd, &to), -1, "one connect at a time");
         let p = super::wire::sent().last().expect("the SYN").payload.clone();
         let (sport, seq) = (u16::from_be_bytes([p[0], p[1]]), u32::from_be_bytes([p[4], p[5], p[6], p[7]]));
         assert_eq!(p[13] & SYN, SYN);
         deliver(&segment(PEER_PORT, sport, 0xC000_0000, seq.wrapping_add(1), SYN | ACK, 4096, &[]));
-        assert_eq!(socket::socket_connect_poll(fd), 0, "the SYN-ACK established it");
+        assert_eq!(socket::socket_connect_poll(fd, a), 0, "the SYN-ACK established it");
         socket::socket_close(fd);
 
         let fd = tcp_socket();
-        assert_eq!(socket::socket_connect_start(fd, &to), socket::CONNECT_PENDING);
-        socket::socket_connect_abort(fd);
+        let a = started(fd, &to);
+        socket::socket_connect_abort(fd, a);
         assert_eq!(count_in(tcp::TcpState::SynSent), 0, "the abort freed the slot");
-        assert_eq!(socket::socket_connect_poll(fd), -1, "nothing is started any more");
-        assert_eq!(socket::socket_connect_start(fd, &to), socket::CONNECT_PENDING, "and it may start again");
+        assert_eq!(socket::socket_connect_poll(fd, a), -1, "nothing is started any more");
+        started(fd, &to);
         socket::socket_close(fd);
 
         let udp = socket::socket_create(azos_abi::net::SocketKind::UDP4);

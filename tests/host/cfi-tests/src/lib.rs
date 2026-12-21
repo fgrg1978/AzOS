@@ -18,12 +18,10 @@ mod entries;
 // Crate root so `crate::sysregs` and `super::{rdmsr, wrmsr}` in the included files resolve.
 
 #[cfg(test)]
-#[allow(dead_code)]
 #[path = "../../../../arch/aarch64/src/sysregs.rs"]
 pub mod sysregs;
 
 #[cfg(test)]
-#[allow(dead_code)]
 #[path = "../../../../arch/aarch64/src/cpu/cfi.rs"]
 pub mod a64_cfi;
 
@@ -36,12 +34,10 @@ pub fn wrmsr(_msr: u32, _v: u64) {
     unreachable!("host test: no MSRs")
 }
 #[cfg(test)]
-#[allow(dead_code)]
 #[path = "../../../../arch/x86_64/src/cpu/cfi.rs"]
 pub mod x86_cfi;
 
 #[cfg(test)]
-#[allow(dead_code)]
 #[path = "../../../../arch/aarch64/src/ext/mitigations.rs"]
 pub mod a64_mitigations;
 

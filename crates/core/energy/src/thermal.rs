@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Thermal zones, trips and cooling by OPP capping. `azos_thermal` holds the sensors. A zone is one sensor, trips and cooling maps.
+//! Thermal zones, trips, and cooling by capping OPPs. `azos_thermal` owns the sensors. A zone is one sensor, its trips, and its cooling maps.
 //!
-//! A cooling state is steps below the fastest OPP. The step governor has no trend: the sensor is polled, so the sign of the last difference is noise. At or above the trip the state rises one step (clamped to `min`/`max`); inside hysteresis it holds; below it, it falls. A domain's cap is the largest state of every map that names it.
+//! A cooling state counts steps below the fastest OPP. The step governor keeps no trend. The sensor is polled, so the sign of the last delta is noise. At or above the trip the state rises one step, clamped to `min`/`max`. Inside hysteresis it holds. Below hysteresis it falls one step. A domain's cap is the largest state among the maps that name it.
 //!
-//! [`Thermal::limit`] is `max(min(want, cap), floor)` with the deadline floor (I1) and the WCET floor (I6). Heat never goes below an admitted guarantee; when the cap would, the domain is floor-bound. [`Thermal::settle`]: floor-bound → cautious, a `hot` trip or a lost sensor → slow, `critical` → contained and [`Settled::shutdown`] latched. A lost sensor caps its maps at `max_state`. Feature `fan`: a refused command or a stall holds the level at least cautious.
+//! [`Thermal::limit`] is `max(min(want, cap), floor)`, with the deadline floor (I1) and the WCET floor (I6). Heat does not undercut an admitted guarantee. When the cap would, the domain is floor-bound. In [`Thermal::settle`], floor-bound maps to cautious, a `hot` trip or a lost sensor maps to slow, and `critical` maps to contained with [`Settled::shutdown`] latched. A lost sensor forces its maps to `max_state`. With feature `fan`, a refused command or a stall holds the level at least at cautious.
 
 use crate::governor::{deadline_floor_opp, safety_floor_opp};
 use crate::model::{EnergyModel, PerfDomain, MAX_DOMAINS};
@@ -13,7 +13,7 @@ use crate::fan::{FanOut, FanSpec, MAX_FANS};
 #[cfg(feature = "fan-tach")]
 use crate::fan::{Tach, TachChange};
 
-/// Zones one [`Thermal`] holds: as many as the device-tree reader records.
+/// Zones one [`Thermal`] holds. Same count the device-tree reader records.
 pub const MAX_ZONES: usize = 8;
 const _: () = assert!(MAX_ZONES == azos_dtb::DT_THERMAL_ZONES);
 /// Trips per zone.
@@ -27,7 +27,7 @@ pub const ZONE_NAME_LEN: usize = 16;
 pub const MAX_FAN_MAPS: usize = 4;
 /// Records kept (the most recent).
 pub const LOG_LEN: usize = 16;
-/// Consecutive failed reads after which a sensor counts as lost.
+/// Failed reads in a row before a sensor counts as lost.
 pub const SENSOR_FAIL_LIMIT: u8 = 3;
 /// Poll interval of a zone that declares none, milliseconds.
 pub const DEFAULT_POLL_MS: u32 = 1_000;
@@ -39,17 +39,17 @@ pub const LEVEL_SLOW: u8 = 2;
 /// `Envelope::Contained` / `DEGRADE_LEVEL_CONTAINED`.
 pub const LEVEL_CONTAINED: u8 = 3;
 
-/// What reaching a trip means (the `type` property of a trip node).
+/// What firing a trip means. Comes from the `type` property of the trip node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TripKind {
     /// Cool by capping the clock (cooling maps apply).
     Passive = 0,
-    /// A fan or similar: recorded; with feature `fan` its fan maps apply (no clock action of its own).
+    /// A fan or something like it. Recorded either way. With feature `fan` the fan maps apply. The trip itself does not move a clock.
     Active = 1,
-    /// Capping was not enough: the system slows down ([`LEVEL_SLOW`]).
+    /// Capping the clock was not enough. The machine drops to [`LEVEL_SLOW`].
     Hot = 2,
-    /// The silicon is in danger: an orderly shutdown is requested.
+    /// The silicon is in danger. Ask for an orderly shutdown.
     Critical = 3,
 }
 
@@ -58,7 +58,7 @@ pub enum TripKind {
 pub struct Trip {
     /// Temperature at which the trip fires, milli-degrees Celsius.
     pub temp_mdeg: i32,
-    /// Stays active until the temperature is below `temp_mdeg - hyst_mdeg`.
+    /// Stays active until the reading falls below `temp_mdeg - hyst_mdeg`.
     pub hyst_mdeg: u32,
     /// What it means.
     pub kind: TripKind,
@@ -68,7 +68,7 @@ impl Trip {
     const EMPTY: Self = Self { temp_mdeg: 0, hyst_mdeg: 0, kind: TripKind::Passive };
 }
 
-/// While `trip` is active, cap `domain` between `min_state` and `max_state` (steps below its fastest OPP).
+/// While `trip` is active, hold `domain` between `min_state` and `max_state`. States count steps below its fastest OPP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CoolingMap {
     /// Index into the zone's trips.
@@ -104,7 +104,7 @@ impl FanMap {
     const EMPTY: Self = Self { trip: 0, fan: 0, min_state: 0, max_state: 0 };
 }
 
-/// Up at or above the trip, held inside hysteresis, down below it.
+/// One step up at or above the trip. Hold while the trip is still inside hysteresis. One step down once it has cleared.
 fn step(s: u8, min: u8, max: u8, at_or_above: bool, active: bool) -> u8 {
     if at_or_above {
         (s + 1).clamp(min, max)
@@ -124,9 +124,9 @@ pub enum ThermalFault {
     TooManyTrips,
     /// More than [`MAX_MAPS`] in a zone.
     TooManyMaps,
-    /// A zone with no trip at all (it could never act).
+    /// A zone with no trip. It would have nothing to do.
     NoTrips,
-    /// Trip the zone does not have, or a critical one (it shuts down; it does not cool).
+    /// A trip this zone does not have, or a critical trip. Critical shuts the machine down. It does not cool.
     BadMapTrip,
     /// A map names a domain the model does not have.
     BadMapDomain,
@@ -150,7 +150,7 @@ pub struct Zone {
     name_len: u8,
     /// The sensor that reads it (an index the runtime resolves).
     pub sensor: u8,
-    /// Poll while a passive or hot trip is active, ms. 0 means [`Zone::poll_ms`].
+    /// Poll period, in ms, while a passive or hot trip is active. 0 means use [`Zone::poll_ms`].
     pub poll_passive_ms: u32,
     /// Interval between reads otherwise, ms (0 = [`DEFAULT_POLL_MS`]).
     pub poll_ms: u32,
@@ -181,7 +181,7 @@ impl Zone {
         n_fan_maps: 0,
     };
 
-    /// A zone named `name` (truncated) read by `sensor`, with no trip yet.
+    /// A zone named `name`, truncated to [`ZONE_NAME_LEN`], read by `sensor`. No trips yet.
     pub fn new(name: &[u8], sensor: u8) -> Self {
         let mut z = Self { sensor, ..Self::EMPTY };
         let n = name.len().min(ZONE_NAME_LEN);
@@ -260,7 +260,7 @@ impl Zone {
         Ok(())
     }
 
-    /// Milliseconds between reads given whether cooling is under way.
+    /// Milliseconds between reads. A passive period, when one was declared, is used while `cooling` is set.
     pub fn interval_ms(&self, cooling: bool) -> u32 {
         let idle = if self.poll_ms == 0 { DEFAULT_POLL_MS } else { self.poll_ms };
         if cooling && self.poll_passive_ms != 0 {
@@ -285,13 +285,13 @@ pub enum Event {
     Cooled = 4,
     /// The degrade level became `arg`.
     Level = 5,
-    /// A critical trip fired: an orderly shutdown is requested.
+    /// A critical trip fired. An orderly shutdown has been requested.
     Shutdown = 6,
-    /// The zone's sensor failed [`SENSOR_FAIL_LIMIT`] reads in a row.
+    /// The zone's sensor missed [`SENSOR_FAIL_LIMIT`] reads in a row.
     SensorLost = 7,
     /// The zone's sensor answered again.
     SensorBack = 8,
-    // Present in every build so a `match` does not depend on crate features. Only `fan` (and `fan-tach`, the last two) records them.
+    // Present in every build, so a `match` does not grow or shrink with crate features. Only `fan` records these. `fan-tach` records the last two.
     /// Fan `arg`'s duty went to 0 and its supply was cut.
     FanOff = 9,
     /// Fan `arg`'s supply was switched back on.
@@ -304,7 +304,7 @@ pub enum Event {
     FanStall = 13,
     /// Fan `arg`, stalled, turns again.
     FanSpin = 14,
-    /// Fan `arg`, stalled, was commanded off: its stall is no longer held.
+    /// Fan `arg` was stalled and then commanded off. The stall is no longer held.
     FanStallCleared = 15,
 }
 
@@ -339,7 +339,7 @@ pub struct ZoneUpdate {
 pub struct Settled {
     /// The degrade level the power service should hold (0 = none).
     pub level: u8,
-    /// A critical trip fired; latched until the machine restarts.
+    /// A critical trip has fired. Stays set until the machine restarts.
     pub shutdown: bool,
 }
 
@@ -352,7 +352,7 @@ pub struct Limited {
     pub cap: usize,
     /// The floor: the larger of the deadline and safety floors.
     pub floor: usize,
-    /// The heat asked for less than the floor allows.
+    /// Heat asked for a slower OPP than the floor allows.
     pub bound: bool,
 }
 
@@ -364,7 +364,7 @@ struct ZoneState {
     steps: [u8; MAX_MAPS],
     /// Consecutive failed reads.
     fails: u8,
-    /// When the zone was last read (or failed to be), if ever.
+    /// When the zone was last read, or last failed to be read. `None` until the first attempt.
     polled_ms: Option<u64>,
     /// Current state of each fan map.
     #[cfg(feature = "fan")]
@@ -391,7 +391,7 @@ struct Fans {
     power: [Option<bool>; MAX_FANS],
     /// Fans whose command was refused in the evaluation under way.
     refused: u8,
-    /// ... and in the previous one.
+    /// Fans that refused a command in the previous evaluation.
     refused_seen: u8,
     #[cfg(feature = "fan-tach")]
     tach: [Tach; MAX_FANS],
@@ -409,7 +409,7 @@ impl Fans {
         tach: [Tach::NEW; MAX_FANS],
     };
 
-    /// A fan is not cooling although it was asked to.
+    /// Some fan was asked to cool and is not.
     fn failing(&self) -> bool {
         #[cfg(feature = "fan-tach")]
         if self.tach[..self.n as usize].iter().any(|t| t.stalled()) {
@@ -454,7 +454,7 @@ impl Thermal {
         }
     }
 
-    /// Add a zone; returns its index. A zone needs at least one trip.
+    /// Add a zone and return its index. A zone with no trip is refused.
     pub fn push_zone(&mut self, z: Zone) -> Result<usize, ThermalFault> {
         if self.n_zones as usize >= MAX_ZONES {
             return Err(ThermalFault::TooManyZones);
@@ -472,7 +472,7 @@ impl Thermal {
         &self.zones[..self.n_zones as usize]
     }
 
-    /// Add a fan; returns its index. Add fans before the zones whose maps name them.
+    /// Add a fan and return its index. Fans have to exist before a zone map names them.
     #[cfg(feature = "fan")]
     pub fn push_fan(&mut self, f: FanSpec) -> Result<u8, ThermalFault> {
         let n = self.fans.n as usize;
@@ -546,7 +546,7 @@ impl Thermal {
             let bit = 1u8 << i;
             let was = self.st[z].active & bit != 0;
             let hot = temp_mdeg >= t.temp_mdeg;
-            // Stays active down to `temp - hyst`, not only at the trip.
+            // Remains active down through `temp - hyst`, not only while the reading is above the trip.
             let now = hot || (was && (temp_mdeg as i64) >= t.temp_mdeg as i64 - t.hyst_mdeg as i64);
             if hot {
                 at_or_above |= bit;
@@ -577,7 +577,7 @@ impl Thermal {
         upd
     }
 
-    /// Zone `z` could not be read. After [`SENSOR_FAIL_LIMIT`] failures it is blind: maps hold their deepest state and [`Thermal::settle`] holds the slow level, until a read succeeds.
+    /// Zone `z` could not be read. After [`SENSOR_FAIL_LIMIT`] misses it is treated as blind: its maps sit at their deepest state, and [`Thermal::settle`] holds the slow level, until a read succeeds.
     pub fn sensor_failed(&mut self, z: usize, now_ms: u64) {
         if z >= self.n_zones as usize {
             return;
@@ -590,7 +590,7 @@ impl Thermal {
         }
     }
 
-    /// Largest cooling state of every map naming `domain`. A lost sensor counts at `max_state`. The floors of [`Thermal::limit`] still win.
+    /// Largest cooling state among maps that name `domain`. A lost sensor counts as `max_state`. The floors in [`Thermal::limit`] still win.
     pub fn cap_state(&self, domain: usize) -> u8 {
         let mut s = 0;
         for z in 0..self.n_zones as usize {
@@ -620,13 +620,13 @@ impl Thermal {
         s
     }
 
-    /// Duty of fan `fan`'s state, supply cut at duty 0. `None` if unknown.
+    /// Duty for fan `fan`'s current state. A switched supply is cut at duty 0. `None` when the fan is unknown.
     #[cfg(feature = "fan")]
     pub fn fan_output(&self, fan: usize) -> Option<FanOut> {
         Some(self.fans().get(fan)?.output(self.fan_state(fan)))
     }
 
-    /// `out` reached fan `fan` at `now_ms`: a supply cut, or a restore after one, is recorded.
+    /// `out` was applied to fan `fan` at `now_ms`. A supply cut, and the later restore, are recorded.
     #[cfg(feature = "fan")]
     pub fn fan_applied(&mut self, fan: usize, out: FanOut, now_ms: u64) {
         let Some(spec) = self.fans().get(fan).copied() else {
@@ -639,7 +639,7 @@ impl Thermal {
         }
     }
 
-    /// Fan `fan` refused a command that would have driven it: the same to the level as a domain the clock could not move ([`Thermal::unactuated`]).
+    /// Fan `fan` refused a command that would have driven it. Same effect on the level as a domain whose clock would not move ([`Thermal::unactuated`]).
     #[cfg(feature = "fan")]
     pub fn fan_unactuated(&mut self, fan: usize) {
         if fan < self.fans.n as usize {
@@ -674,7 +674,7 @@ impl Thermal {
         fan < self.fans.n as usize && self.fans.tach[fan].stalled()
     }
 
-    /// OPP domain `dom` may run at. `want` is the governor's choice (the current OPP when none runs); `admitted_ppm` is the density on its most loaded hart. Floors win over the cap.
+    /// OPP domain `dom` is allowed to run. `want` is the governor's choice, or the current OPP when no governor is running. `admitted_ppm` is the density on the busiest hart. The floors beat the cap.
     pub fn limit(&mut self, d: &PerfDomain, dom: usize, want: usize, admitted_ppm: u32) -> Limited {
         let top = d.opps().len().saturating_sub(1);
         let cap = top.saturating_sub(self.cap_state(dom) as usize);
@@ -688,14 +688,14 @@ impl Thermal {
         Limited { opp, cap, floor, bound }
     }
 
-    /// The clock of `domain` could not move to the cap the heat asked for. Same to the level as a floor holding the domain up.
+    /// The clock on `domain` would not take the cap heat asked for. That counts the same as a floor holding the domain up.
     pub fn unactuated(&mut self, domain: usize) {
         if domain < MAX_DOMAINS {
             self.bound |= 1 << domain;
         }
     }
 
-    /// After every zone is updated and every domain limited: the degrade level, a latched shutdown, and a record of what changed.
+    /// Call after every zone has been updated and every domain limited. Returns the degrade level and whether shutdown is latched, and records what changed.
     pub fn settle(&mut self, now_ms: u64) -> Settled {
         let mut hot = false;
         let mut crit = None;
@@ -745,7 +745,7 @@ impl Thermal {
         Settled { level, shutdown: self.shutdown }
     }
 
-    /// Record fans whose refusal began or ended. A fan asked to cool that does not raises `level` to cautious.
+    /// Record fans whose refusal started or ended. A fan that was asked to cool and does not lifts `level` to at least cautious.
     #[cfg(feature = "fan")]
     fn settle_fans(&mut self, level: u8, now_ms: u64) -> u8 {
         for fan in 0..self.fans.n {

@@ -5,11 +5,16 @@ use super::*;
 fn resolve_file_fault(space: SpaceRef, page: usize, r: &Mapping, obj: u32, shared: bool) -> KResult<()> {
     let idx = r.page_index(page);
     let mut _pin = InstallHold(None);
+    let mut write = r.write;
     let frame = if shared {
-        let f = memobj::memobj_paged_frame_pinned_ref(obj, idx, r.write).map(PhysAddr::new).map_err(file_err)?;
+        let (f, grant) = memobj::memobj_paged_frame_mapped_ref(obj, space.root(), idx, r.write).map_err(file_err)?;
         _pin = InstallHold(Some((obj, idx)));
-        f
+        write = grant;
+        PhysAddr::new(f)
     } else {
+        if !lease_alive(r.lease) {
+            return Err(KernelError::NotMapped);
+        }
         // SAFETY: filled right below, before the entry that exposes it exists.
         let f = unsafe { pmm::alloc_page_uninit()? };
         // SAFETY: a frame this call owns, mapped by the direct map.
@@ -17,7 +22,7 @@ fn resolve_file_fault(space: SpaceRef, page: usize, r: &Mapping, obj: u32, share
         match memobj::memobj_paged_read_ref(obj, idx * PAGE_SIZE, bytes).map_err(file_err) {
             Ok(n) => bytes[n.min(PAGE_SIZE)..].fill(0),
             Err(e) => {
-                let _ = pmm::free_page(f);
+                pmm::free_page(f);
                 return Err(e);
             }
         }
@@ -25,7 +30,7 @@ fn resolve_file_fault(space: SpaceRef, page: usize, r: &Mapping, obj: u32, share
     };
     // A private mapping was charged when it was made. A shared one is the cache's.
     let kind = if shared { Leaf::Cache { obj, idx } } else { Leaf::Owned };
-    install_leaf(space, page, r, frame, r.write, kind)
+    install_leaf(space, page, r, frame, write, kind)
 }
 
 struct InstallHold(Option<(u32, usize)>);
@@ -52,7 +57,7 @@ fn install_leaf(space: SpaceRef, page: usize, r: &Mapping, frame: PhysAddr, writ
     let owned = matches!(kind, Leaf::Owned);
     let give_back = |f: PhysAddr| {
         if owned {
-            let _ = pmm::free_page(f);
+            pmm::free_page(f);
         }
     };
     let pte_ptr = match walk_installing(root, page, owned) {
@@ -89,6 +94,12 @@ fn install_leaf(space: SpaceRef, page: usize, r: &Mapping, frame: PhysAddr, writ
         give_back(frame);
         return Ok(());
     };
+    // Read after the cache: a revoke that ended the lease first is not followed by a copy.
+    if owned && !lease_alive(r.lease) {
+        drop(t);
+        give_back(frame);
+        return Err(KernelError::NotMapped);
+    }
     // SAFETY: `pte_ptr` is an aligned entry of a live table page (the mapping still exists, so `munmap` has not swept it).
     let old = unsafe { core::ptr::read_volatile(pte_ptr) };
     if old != ARCH.pte_empty() {
@@ -98,30 +109,32 @@ fn install_leaf(space: SpaceRef, page: usize, r: &Mapping, frame: PhysAddr, writ
     }
     // SAFETY: as above.
     let slot = unsafe { &*(pte_ptr as *const AtomicU64) };
-    if crate::pt::pt_cas(slot, old, new).is_err() {
+    let cas = || crate::pt::pt_cas(slot, old, new).is_ok();
+    // Canary `shm-leaf-unchecked-canary`: a shared object's leaf is published with no look at the holder.
+    let published = match kind {
+        Leaf::Cache { obj, idx } => memobj::memobj_publish_leaf_ref(obj, root, idx, frame.as_usize(), r.write, write, cas),
+        Leaf::Shared { obj, idx } if !cfg!(feature = "shm-leaf-unchecked-canary") => {
+            memobj::memobj_publish_leaf_ref(obj, root, idx, frame.as_usize(), write, write, cas)
+        }
+        _ => Some(cas()),
+    };
+    if published != Some(true) {
         drop(t);
         give_back(frame);
-        return Ok(());
+        return published.map_or(Err(KernelError::NotMapped), |_| Ok(()));
     }
-    let counted = !matches!(kind, Leaf::Shared { .. });
-    if counted {
+    if !matches!(kind, Leaf::Shared { .. }) {
         t.committed += 1;
     }
     drop(t);
-    ARCH.flush_tlb_page(page);
-    let covered = match kind {
-        Leaf::Owned => return Ok(()),
-        Leaf::Cache { obj, idx } => memobj::memobj_page_phys_ref(obj, idx).ok().flatten().map(PhysAddr::new) == Some(frame),
-        Leaf::Shared { obj, idx } => memobj::memobj_maps_frame(obj, root, idx, frame.as_usize(), write),
-    };
-    if !covered {
-        vmm::unmap(root, page);
-        if counted {
-            if let Some(mut sp) = space.lock().filter(|sp| sp.recorded) {
-                sp.committed = sp.committed.saturating_sub(1);
-            }
+    #[cfg(not(target_os = "none"))]
+    {
+        let hook = *PUBLISHED_HOOK.lock();
+        if let Some(h) = hook {
+            h();
         }
     }
+    ARCH.flush_tlb_page(page);
     Ok(())
 }
 
@@ -149,7 +162,7 @@ fn restore_claimed(obj: u32, idx: usize) -> KResult<()> {
     let (frame, gen, owner) =
         zpool_restore_at(container, idx as u64, PageMarker::Compressed, None)?.ok_or(KernelError::InvalidArg)?;
     if !memobj::memobj_restore_install(obj, idx, frame.as_usize()) {
-        let _ = pmm::free_page(frame);
+        pmm::free_page(frame);
         return Err(KernelError::NotMapped);
     }
     claim.installed = true;

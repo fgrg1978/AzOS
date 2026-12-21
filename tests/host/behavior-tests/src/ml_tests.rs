@@ -1,15 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The behaviour engine's call of the `Infer` interface
-//! (`userspace/services/companion_client/src/ml.rs`, pulled in with `#[path]`, so
-//! the code under test is the code that ships), against a stand-in service
-//! that answers what the real one can: a class, every refusal code, a reply of
-//! another model, nothing written, logits that are not numbers, and no reply
-//! at all.
-//!
-//! The property: **every way a call can end that is not a class is a missing
-//! verdict, and a missing verdict stops the robot** (`behave::arbitrate`
-//! publishes `(0, 0)` through L1, over the companion and over exploring).
+//! Any ending but a class is a missing verdict: `arbitrate` publishes `(0, 0)` through L1, over the companion and over exploring.
 //! Canaries (cargo features of this crate, known values in the engine's):
 //!
 //! * `infer-refusal-canary`: a refused call passes as `Verdict(0)`, go forward.
@@ -35,7 +26,6 @@ use crate::ml::*;
 const MODEL: u64 = BEHAVIOR_MODEL_REF;
 const DEADLINE_NS: u64 = 123_456_789;
 
-/// The two tensor objects, as the helper sees them.
 #[derive(Default)]
 struct Mem {
     input: Option<[u32; 4]>,
@@ -63,14 +53,10 @@ impl TensorMem for SharedMem {
     }
 }
 
-/// What the stand-in service does with a call.
 #[derive(Clone, Copy)]
 enum Reply {
-    /// Run: write these logits, answer `OK` with this `Done`.
     Run([f32; 3], Done),
-    /// Run but write nothing.
     OkWritingNothing(Done),
-    /// Answer this outcome code.
     Code(u32),
 }
 
@@ -113,11 +99,8 @@ impl Infer for Svc {
     }
 }
 
-/// The endpoint capability, replaced by a loopback into the stand-in service; it
-/// keeps the request the service saw.
 struct Loop<'a> {
     svc: &'a RefCell<Svc>,
-    /// An error in place of the call, when set.
     fail: Option<IdlError>,
     seen: RefCell<MsgDesc>,
 }
@@ -154,8 +137,6 @@ impl Rig {
     }
 }
 
-/// The command the engine publishes for `o` with the companion driving, a clear
-/// road and the session up: the missing verdict wins and it is a stop.
 fn drives_for(o: MlOutcome) -> Option<((i32, i32), Winner)> {
     let remote = Some(crate::behave::Remote { left: 80, right: 80, at_ms: 1_000 });
     let i = Inputs { now_ms: 1_000, front_mm: Some(900), right_mm: Some(900), remote, session_up: true, ml: verdict_of(o), ..Inputs::default() };
@@ -167,10 +148,6 @@ fn stop(o: MlOutcome) {
     assert_eq!(drives_for(o), Some(((0, 0), Winner::Avoid)), "{o:?} must stop the robot");
 }
 
-// ── the integer-only parts ───────────────────────────────────────────────
-
-/// The engine builds the input without a float: for every reading the bits are
-/// the hardware division's (`n as f32 / 1000.0`, round to nearest even).
 #[test]
 fn the_input_is_the_float_division_for_every_reading() {
     for n in 0..=u16::MAX {
@@ -180,8 +157,6 @@ fn the_input_is_the_float_division_for_every_reading() {
     assert_eq!(w, [0.8f32.to_bits(), 0.3f32.to_bits(), 0.5f32.to_bits(), 0.9f32.to_bits()]);
 }
 
-/// The class from the logits' bits is the float argmax: the first of equal
-/// values, +0.0 and -0.0 equal, negatives below positives.
 #[test]
 fn the_class_from_bits_is_the_float_argmax() {
     let vals = [-3.5f32, -0.25, -0.0, 0.0, 0.2, 0.45, 0.6, 1.0e-30, 7.0, 1.0e10];
@@ -215,11 +190,6 @@ fn logits_that_are_not_numbers_have_no_class() {
     }
 }
 
-// ── one call ─────────────────────────────────────────────────────────────
-
-/// A served call: the class, the model that ran, the input the service read,
-/// and the request on the wire (model, hint, deadline, and both tensors lent
-/// with the rights a tensor needs and nothing more).
 #[test]
 fn a_served_call_is_a_class_and_lends_its_tensors() {
     for (logits, class) in [([0.6, 0.0, 0.0], 0u8), ([0.2, 0.45, 0.0], 1), ([0.0, 0.0, 0.6], 2)] {
@@ -244,10 +214,7 @@ fn a_served_call_is_a_class_and_lends_its_tensors() {
     }
 }
 
-/// Every outcome code the service can answer instead of a run (and one it
-/// does not know) is a missing verdict. The table: a refusal for want of time
-/// is `Late`; no such model, not ready, busy, unsupported is `Unavailable`;
-/// anything else is `Malformed`. **Canary `infer-refusal-canary`**: the code
+/// **Canary `infer-refusal-canary`**: the code
 /// passes as a class.
 #[test]
 fn a_refusal_is_never_a_class() {
@@ -275,9 +242,6 @@ fn a_refusal_is_never_a_class() {
     }
 }
 
-/// A call that returned an error instead of an answer. A deadline that had
-/// passed is `Late`; nobody to call is `Unavailable`; a reply that was not the
-/// interface's is `Malformed`.
 #[test]
 fn a_call_that_errors_is_a_missing_verdict() {
     let ed = Status::Deadline.to_syscall_ret() as isize;
@@ -303,7 +267,6 @@ fn a_call_that_errors_is_a_missing_verdict() {
     }
 }
 
-/// Every missing verdict, through the engine's own policy, holds STOP.
 /// **Canary `infer-refusal-canary`.**
 #[test]
 fn every_missing_verdict_stops_the_robot() {
@@ -317,7 +280,6 @@ fn every_missing_verdict_stops_the_robot() {
     for o in seen {
         stop(o);
     }
-    // A class out of the range is the same case.
     for c in CLASSES..=CLASSES + 3 {
         stop(MlOutcome::Verdict(c));
     }
@@ -335,8 +297,7 @@ fn a_reply_of_another_model_is_malformed() {
     stop(a.outcome);
 }
 
-/// An `OK` that wrote nothing leaves the NaN the output was filled with: not a
-/// class. (A zeroed output would have read as go forward.)
+/// A zeroed output would have read as go forward.
 #[test]
 fn an_ok_that_wrote_nothing_is_not_a_class() {
     let rig = Rig::new(Reply::OkWritingNothing(done()));
@@ -353,8 +314,7 @@ fn logits_that_are_not_numbers_are_malformed() {
     }
 }
 
-/// Memory objects the engine cannot write are not called with; ones it cannot
-/// read after the reply are malformed.
+/// Tensors the engine cannot write are not called. An unreadable reply is malformed.
 #[test]
 fn memory_that_cannot_be_used_is_a_missing_verdict() {
     let rig = Rig::new(Reply::Run([0.6, 0.0, 0.0], done()));
@@ -369,8 +329,6 @@ fn memory_that_cannot_be_used_is_a_missing_verdict() {
     assert_eq!((a.outcome, a.why), (MlOutcome::Malformed, Why::Memory));
 }
 
-/// The adapter changes nothing but the mode and rights of the entries it lent,
-/// and only the MOVE ones.
 #[test]
 fn lending_rewrites_only_the_move_entries() {
     struct Echo(Cell<Option<MsgDesc>>);
@@ -395,7 +353,6 @@ fn lending_rewrites_only_the_move_entries() {
     assert_eq!(got.words[0], 0xAB);
 }
 
-/// The reference the engine pins is the one the library derives from a digest.
 #[test]
 fn the_model_reference_is_the_first_eight_bytes_of_the_digest() {
     let mut d = [0u8; 32];
@@ -403,12 +360,8 @@ fn the_model_reference_is_the_first_eight_bytes_of_the_digest() {
     assert_eq!(model_ref(&d), MODEL);
 }
 
-// ── the cycle: the budget and what the policy does with the answer ────────
-
-/// A caller over the stand-in service that can also fail to answer in time.
 struct Helper<'a> {
     rig: &'a Rig,
-    /// No reply comes back within the budget.
     silent: bool,
     busy: bool,
     budgets: Vec<u64>,
@@ -433,10 +386,6 @@ fn helper(rig: &Rig) -> Helper<'_> {
 
 const BUDGET_NS: u64 = 10_000_000;
 
-/// **An ML reply inside the budget is used**: each class reaches L1 and moves
-/// the command, on a road the rangefinders call clear: go forward lets the
-/// companion drive, turn turns away, stop stops.
-///
 /// **Canary.** `infer-refusal-canary` is not this one's: map every class to
 /// `Ml::Go` in `verdict_of` and the turn and the stop below drive.
 #[test]
@@ -455,10 +404,6 @@ fn a_reply_inside_the_budget_is_used() {
     }
 }
 
-/// **No reply in the budget stops the robot**, with the companion driving and the
-/// road clear; and a call that is still out blocks a second one, which is a
-/// stop too.
-///
 /// **Canary `ml-timeout-canary`**: the timeout passes as go forward, the companion
 /// drives, red.
 #[test]
@@ -478,11 +423,7 @@ fn a_reply_that_does_not_come_stops_the_robot() {
     stop(o);
 }
 
-/// **A model the service will not run stops the robot**: a bundle whose
-/// signature failed is never loaded (`NO_RESOURCE`, nothing to run), one the
-/// service is not ready to run is `NOT_READY`, and a signed cost that does not
-/// fit the deadline is `REFUSED`. None is a class and every one stops.
-///
+/// `NO_RESOURCE`: signature failed, never loaded. `NOT_READY`: not runnable. `REFUSED`: cost does not fit the deadline.
 /// **Canary `infer-refusal-canary`**: each passes as go forward, red.
 #[test]
 fn an_unsigned_or_refused_model_stops_the_robot() {
@@ -494,8 +435,6 @@ fn an_unsigned_or_refused_model_stops_the_robot() {
     }
 }
 
-/// The floor under the model: the rangefinders stop and turn the robot
-/// whatever the model says, and the model cannot lift them.
 #[test]
 fn the_rangefinders_are_the_floor_under_the_model() {
     let go = |front: u16| {
@@ -507,8 +446,6 @@ fn the_rangefinders_are_the_floor_under_the_model() {
     assert_eq!(go(900), Some((crate::behave::EXPLORE, Winner::Explore)));
 }
 
-/// With the avoid layer off the model is not consulted for a stop either: the
-/// engine asks it only for L1.
 #[test]
 fn a_missing_verdict_stops_only_through_the_avoid_layer() {
     let i = Inputs { now_ms: 1_000, session_up: true, ml: Ml::Missing, ..Inputs::default() };
@@ -517,7 +454,6 @@ fn a_missing_verdict_stops_only_through_the_avoid_layer() {
     assert_eq!(arbitrate(off, &i), Some((crate::behave::EXPLORE, Winner::Explore)));
 }
 
-/// The helper hands its outcome across as one word.
 #[test]
 fn an_outcome_survives_the_word() {
     for o in [MlOutcome::Verdict(0), MlOutcome::Verdict(2), MlOutcome::Verdict(255), MlOutcome::Late, MlOutcome::Unavailable, MlOutcome::Malformed] {
@@ -526,10 +462,7 @@ fn an_outcome_survives_the_word() {
     assert_eq!(MlOutcome::from_word(0x777), MlOutcome::Malformed);
 }
 
-/// **A grant the task does not hold is not "no grant"**: only `NotFound` runs the
-/// engine without a model; a stale or failed lookup leaves a model that was
-/// meant to run unreachable, and that is a stop.
-///
+/// Only `NotFound` runs with no model. A stale or failed lookup leaves a model unreachable.
 /// **Canary `ml-grant-canary`**: every failure counts as no grant, red.
 #[test]
 fn a_grant_the_task_does_not_hold_is_not_off() {
@@ -540,10 +473,6 @@ fn a_grant_the_task_does_not_hold_is_not_off() {
     }
 }
 
-/// **A cycle without two distances stops**: the model cannot be asked, and
-/// that is a missing verdict on every board, with the companion driving and the
-/// session up. With L1 off nothing is asked.
-///
 /// **Canary `ml-unaskable-canary`**: a missing distance turns the model off, red.
 #[test]
 fn a_missing_distance_stops_the_robot() {
@@ -558,9 +487,6 @@ fn a_missing_distance_stops_the_robot() {
     assert_eq!(verdict_for(true, Some(900), Some(900), |f, r| (if (f, r) == (900, 900) { Ml::Go } else { Ml::Missing }, None)).0, Ml::Go);
 }
 
-/// **A read that failed is no reading**: the last distance stays in the engine's
-/// buffer, and it is not a sample. A zero is none either.
-///
 /// **Canary `range-stale-canary`**: freshness ignored, red.
 #[test]
 fn a_failed_range_read_is_no_reading() {

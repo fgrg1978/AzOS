@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `GetCapability(TPM_CAP_PCRS)` and the retry on `TPM_RC_RETRY` /
-//! `TPM_RC_TESTING`, over the TIS transports and over CRB.
+//! PCR bank discovery over TIS and command retries over TIS and CRB.
 
 use crate::crb::{assert_clean as crb_clean, crb_rig};
 use crate::*;
@@ -12,8 +11,7 @@ use azos_tpm::Error;
 
 const GET_CAP_PCRS: &str = "80 01 00 00 00 16 00 00 01 7A 00 00 00 05 00 00 00 00 00 00 00 01";
 
-/// A `GetCapability(TPM_CAP_PCRS)` reply: moreData 0, the capability, then
-/// `banks` as `TPMS_PCR_SELECTION`s (`alg`, then the select bytes).
+/// A `GetCapability(TPM_CAP_PCRS)` reply: moreData 0, the capability, then `TPMS_PCR_SELECTION`s (`alg`, select bytes).
 fn pcrs_reply(banks: &[(u16, &[u8])], tail: &str) -> String {
     let mut body = vec![0u8, 0, 0, 0, 5];
     body.extend_from_slice(&(banks.len() as u32).to_be_bytes());
@@ -32,10 +30,8 @@ fn pcrs_reply(banks: &[(u16, &[u8])], tail: &str) -> String {
     r.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")
 }
 
-/// The banks as the TPM lists them, and whether the SHA-256 bank holds the
-/// boot's three PCRs. A TPM whose firmware left only SHA-1 allocated (or
-/// SHA-256 with the firmware's PCRs 0-7 only) would drop every SHA-256
-/// extend: `holds` is what the boot checks first.
+/// Boot checks whether the SHA-256 bank holds its configured PCR range.
+/// The fixture uses the default PCRs 8 through 10, which a bank limited to PCRs 0 through 7 cannot measure.
 #[test]
 fn pcr_banks_lists_allocated() {
     for k in ALL {
@@ -56,8 +52,7 @@ fn pcr_banks_lists_allocated() {
     r.assert_clean();
 }
 
-/// A reply that is not the PCR capability, lists more banks than the driver
-/// keeps, cuts a selection short or carries bytes after the list is refused.
+/// A reply with the wrong capability, too many banks, a short selection, or trailing bytes is refused.
 #[test]
 fn pcr_banks_refuses_malformed_replies() {
     let all: &[u8] = &[0xFF, 0xFF, 0xFF];
@@ -90,8 +85,8 @@ fn rc(code: u32) -> String {
     format!("80 01 00 00 00 0A {:02X} {:02X} {:02X} {:02X}", b[0], b[1], b[2], b[3])
 }
 
-/// **`TPM_RC_RETRY` and `TPM_RC_TESTING` send the command again**, after
-/// 20 ms, then 40 ms: the third answer is the one returned.
+/// `TPM_RC_RETRY` and `TPM_RC_TESTING` resend the command after 20 ms, then 40 ms.
+/// The third answer is the one returned.
 /// **Mutant** `tpm-no-retry`: the first `TPM_RC_TESTING` is the answer.
 #[test]
 fn retry_and_testing_resend() {
@@ -112,9 +107,8 @@ fn retry_and_testing_resend() {
     crb_clean(&d);
 }
 
-/// The retry is bounded: seven retries (20 ms doubling to 1.28 s, about
-/// 2.5 s in all), then `TPM_RC_RETRY` is the answer. Any other warning code
-/// is not retried.
+/// Seven retries (20 ms doubling to 1.28 s, about 2.5 s), then `TPM_RC_RETRY` is the answer.
+/// No other warning is retried.
 #[test]
 fn retry_bounded_two_codes_only() {
     let (mut t, r) = rig(Kind::Direct, 0);

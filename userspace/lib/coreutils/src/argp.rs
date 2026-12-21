@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The one argument parser of every tool: short flags, bundled (`-rf`), flags
-//! with a value (`-n5`, `-n 5`), `-NUM` for the tools that take a count that
-//! way, operands in any position, and `--` to end the flags. No long options.
+//! Shared argument parser: short flags, bundled (`-rf`), flags with a value
+//! (`-n5`, `-n 5`), `-NUM` where a tool takes a count that way, operands in
+//! any position, and `--` to end the flags. No long options.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item<'a> {
@@ -17,13 +17,13 @@ pub enum ArgError {
     MissingValue(u8),
 }
 
-/// The value item `-NUM` yields, when the spec holds [`NUM`].
+/// Flag byte for a `-NUM` count, and only if the spec lists [`NUM`].
 pub const NUM: u8 = b'#';
 
 pub struct Argp<'a> {
     args: &'a [&'a [u8]],
     i: usize,
-    /// What is left of the bundle being read.
+    /// Flags not yet read from the current bundle.
     bundle: &'a [u8],
     no_more_flags: bool,
     /// `x` flag, `x:` flag with a value, `#` for `-NUM`.

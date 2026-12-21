@@ -1,180 +1,108 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Linux/riscv64, Linux/aarch64 and Linux/x86_64 backend: raw `ecall` /
-//! `svc 0` / `syscall`, no libc.
-//!
-//! aarch64: the same generic syscall numbers (both ISAs use
-//! `asm-generic/unistd.h`), `x8` for the number and `x0`-`x5` for the
-//! arguments; each riscv64 `asm!` block has an aarch64 twin under `cfg`, so
-//! the riscv64 ELF is unchanged.
-//!
-//! **Why no libc.** The comparison is kernel-vs-kernel. Going through glibc or
-//! musl would add a userspace layer to one side and not the other, and this
-//! project does not use C anyway. Raw `ecall` puts both sides at the same
-//! distance from their kernel: one instruction.
-//!
-//! Syscall numbers are the generic `asm-generic/unistd.h` ABI on riscv64 and
-//! aarch64 and x86-64's own table on x86_64, both through `nr` — `getpid` is
-//! 172 on the first two and 39 on x86_64. Getting this wrong does not fail to
-//! build; it calls a different syscall and quietly reports a different
-//! measurement, which is the worst possible failure for a benchmark.
+//! Linux backend: raw `ecall` / `svc 0` / `syscall`, no libc, so the comparison is kernel against kernel.
+//! Numbers go through `nr` (`asm-generic/unistd.h` on riscv64 and aarch64, `syscall_64.tbl` on x86_64). A wrong number still builds and measures a different syscall.
 
-// x86_64: its own syscall table (every number below goes through
-// `nr`, so the two tables sit side by side and are checkable against
-// `arch/x86/entry/syscalls/syscall_64.tbl`), `syscall` with the number in
-// rax, arguments in rdi rsi rdx r10 r8 r9, rcx and r11 clobbered, and
-// clone's last two arguments swapped (`syscall7`).
+// x86_64 `syscall`: number in rax, args in rdi rsi rdx r10 r8 r9, rcx and r11 clobbered. `clone`'s last two arguments are swapped (`syscall7`).
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("vsbench: riscv64, aarch64 and x86_64 only");
 
-/// A Linux syscall number: the generic `asm-generic/unistd.h` value
-/// (riscv64 and aarch64) or x86-64's own (`syscall_64.tbl`, Linux 6.12).
+/// A Linux syscall number: generic `asm-generic/unistd.h` (riscv64, aarch64) or x86-64's own (`syscall_64.tbl`, Linux 6.12).
 const fn nr(generic: usize, x86_64: usize) -> usize {
     if cfg!(target_arch = "x86_64") { x86_64 } else { generic }
 }
 
 use super::bench_core::{
-    Abi, Ipc, Mem, Net, Proc, Role, Shell, Vdso, IPC_SENTINEL, NET_PAYLOAD, NET_POLL_BUDGET,
+    Abi, Ipc, Mem, Net, Proc, Role, Shell, Vdso, Random, IPC_SENTINEL, NET_PAYLOAD, NET_POLL_BUDGET,
     SPAWN_NAP_NS,
 };
+use crate::fail_line;
 
 pub const SYS_WRITE: usize = nr(64, 1);
 pub const SYS_EXIT: usize = nr(93, 60);
 pub const SYS_GETPID: usize = nr(172, 39);
 pub const SYS_SCHED_YIELD: usize = nr(124, 24);
-/// `getrusage`, RISC-V generic ABI. Chosen over parsing
-/// `/proc/self/status`: one syscall, a binary struct, no text parsing and no
-/// file descriptors — the same shape of question AzOS answers with
-/// `SYS_TASKINFO`, so neither side pays for the comparison in a way the other
-/// does not.
+/// `getrusage` (RISC-V generic ABI), not `/proc/self/status`: one syscall and a binary struct, the same shape as AzOS `SYS_TASKINFO`.
 pub const SYS_GETRUSAGE: usize = nr(165, 98);
 
 /// `RUSAGE_SELF`.
 const RUSAGE_SELF: usize = 0;
-/// Byte offsets of `ru_nvcsw` / `ru_nivcsw` inside `struct rusage` on LP64:
-/// two `timeval` (16 B each) then fourteen `long`s, of which these are the
-/// thirteenth and fourteenth. Spelled as arithmetic rather than as 128/136 so
-/// the derivation is checkable without a header to hand.
+/// `ru_nvcsw` / `ru_nivcsw` on LP64: two `timeval`s (16 B each) then the 13th and 14th `long`.
 const RUSAGE_NVCSW_OFF:  usize = 2 * 16 + 12 * 8;
 const RUSAGE_NIVCSW_OFF: usize = 2 * 16 + 13 * 8;
 /// `sizeof(struct rusage)` on LP64.
 const RUSAGE_BYTES: usize = 2 * 16 + 14 * 8;
 
-#[inline(always)]
-unsafe fn syscall1(nr: usize, a0: usize) -> isize {
-    let ret: isize;
-    unsafe {
-        #[cfg(target_arch = "riscv64")]
-        core::arch::asm!(
-            "ecall",
-            in("a7") nr,
-            inlateout("a0") a0 => ret,
-            options(nostack),
-        );
-        #[cfg(target_arch = "aarch64")]
-        core::arch::asm!(
-            "svc 0",
-            in("x8") nr,
-            inlateout("x0") a0 => ret,
-            options(nostack),
-        );
-        #[cfg(target_arch = "x86_64")]
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") nr => ret,
-            in("rdi") a0,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack),
-        );
-    }
-    ret
+/// Appends one `in(reg) arg` operand per argument, in ABI order, then emits the trap.
+macro_rules! syscall_regs {
+    ($insn:literal; [$($ops:tt)*]; [$r:tt $($rr:tt)*]; [$a:ident $($aa:ident)*]) => {
+        syscall_regs!($insn; [$($ops)* in($r) $a,]; [$($rr)*]; [$($aa)*])
+    };
+    ($insn:literal; [$($ops:tt)*]; [$($rr:tt)*]; []) => {
+        core::arch::asm!($insn, $($ops)* options(nostack))
+    };
 }
 
-#[inline(always)]
-unsafe fn syscall3(nr: usize, a0: usize, a1: usize, a2: usize) -> isize {
-    let ret: isize;
-    unsafe {
-        #[cfg(target_arch = "riscv64")]
-        core::arch::asm!(
-            "ecall",
-            in("a7") nr,
-            inlateout("a0") a0 => ret,
-            in("a1") a1,
-            in("a2") a2,
-            options(nostack),
-        );
-        #[cfg(target_arch = "aarch64")]
-        core::arch::asm!(
-            "svc 0",
-            in("x8") nr,
-            inlateout("x0") a0 => ret,
-            in("x1") a1,
-            in("x2") a2,
-            options(nostack),
-        );
-        #[cfg(target_arch = "x86_64")]
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") nr => ret,
-            in("rdi") a0,
-            in("rsi") a1,
-            in("rdx") a2,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack),
-        );
-    }
-    ret
+#[cfg(target_arch = "riscv64")]
+macro_rules! syscall_asm {
+    ($nr:ident, $ret:ident;) => {
+        core::arch::asm!("ecall", in("a7") $nr, lateout("a0") $ret, options(nostack))
+    };
+    ($nr:ident, $ret:ident; $a0:ident $($a:ident)*) => {
+        syscall_regs!("ecall"; [in("a7") $nr, inlateout("a0") $a0 => $ret,]; ["a1" "a2" "a3" "a4" "a5"]; [$($a)*])
+    };
+}
+#[cfg(target_arch = "aarch64")]
+macro_rules! syscall_asm {
+    ($nr:ident, $ret:ident;) => {
+        core::arch::asm!("svc 0", in("x8") $nr, lateout("x0") $ret, options(nostack))
+    };
+    ($nr:ident, $ret:ident; $a0:ident $($a:ident)*) => {
+        syscall_regs!("svc 0"; [in("x8") $nr, inlateout("x0") $a0 => $ret,]; ["x1" "x2" "x3" "x4" "x5"]; [$($a)*])
+    };
+}
+#[cfg(target_arch = "x86_64")]
+macro_rules! syscall_asm {
+    ($nr:ident, $ret:ident; $($a:ident)*) => {
+        syscall_regs!(
+            "syscall";
+            [inlateout("rax") $nr => $ret, lateout("rcx") _, lateout("r11") _,];
+            ["rdi" "rsi" "rdx" "r10" "r8" "r9"];
+            [$($a)*]
+        )
+    };
 }
 
-#[inline(always)]
-unsafe fn syscall0(nr: usize) -> isize {
-    let ret: isize;
-    unsafe {
-        #[cfg(target_arch = "riscv64")]
-        core::arch::asm!(
-            "ecall",
-            in("a7") nr,
-            lateout("a0") ret,
-            options(nostack),
-        );
-        #[cfg(target_arch = "aarch64")]
-        core::arch::asm!(
-            "svc 0",
-            in("x8") nr,
-            lateout("x0") ret,
-            options(nostack),
-        );
-        #[cfg(target_arch = "x86_64")]
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") nr => ret,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack),
-        );
-    }
-    ret
+macro_rules! syscall_fn {
+    ($name:ident $(, $a:ident)*) => {
+        #[inline(always)]
+        unsafe fn $name(nr: usize $(, $a: usize)*) -> isize {
+            let ret: isize;
+            unsafe { syscall_asm!(nr, ret; $($a)*) };
+            ret
+        }
+    };
 }
+
+syscall_fn!(syscall0);
+syscall_fn!(syscall1, a0);
+syscall_fn!(syscall2, a0, a1);
+syscall_fn!(syscall3, a0, a1, a2);
+syscall_fn!(syscall4, a0, a1, a2, a3);
+syscall_fn!(syscall5, a0, a1, a2, a3, a4);
+syscall_fn!(syscall6, a0, a1, a2, a3, a4, a5);
 
 pub struct LinuxAbi;
 
 const FUTEX_WAIT_PRIVATE: usize = 128;
 const FUTEX_WAKE_PRIVATE: usize = 129;
-/// `CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
-/// CLONE_SYSVSEM | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID`: musl's
-/// `pthread_create` flags without `CLONE_SETTLS`/`CLONE_DETACHED` (the bench
-/// has no thread-local storage).
+/// `CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID`: musl `pthread_create` without `CLONE_SETTLS`/`CLONE_DETACHED` (no TLS).
 const THREAD_FLAGS: usize = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000 | 0x100000 | 0x200000;
 
 impl super::bench_core::Threads for LinuxAbi {
     const AGAIN: i64 = -11;
     fn thread_spawn(entry: extern "C" fn() -> !, stack_top: usize, ctid: &'static core::sync::atomic::AtomicU32) -> i64 {
-        // `clone(flags, stack, ptid, tls, ctid)`: the parent's TID store and
-        // the child's clear both name `ctid`. The child resumes after the
-        // `ecall` with `a0 == 0` on its new stack and jumps to `entry`, which
-        // never returns; the parent gets the TID.
+        // `clone(flags, stack, ptid, tls, ctid)`: parent TID store and child clear both name `ctid`. Child resumes with a0 == 0 and jumps to `entry`.
         ctid.store(u32::MAX, core::sync::atomic::Ordering::Release);
         let p = ctid.as_ptr() as usize;
         let ret = unsafe { syscall7(SYS_CLONE, THREAD_FLAGS, stack_top, p, 0, p, entry as usize) };
@@ -196,8 +124,7 @@ impl super::bench_core::Threads for LinuxAbi {
     fn thread_yield() { unsafe { core::hint::black_box(syscall0(SYS_SCHED_YIELD)); } }
 }
 
-/// `FUTEX_WAIT` / `FUTEX_WAKE` without `FUTEX_PRIVATE_FLAG`: the shared key
-/// (the `scale` lanes' shared words, on a `MAP_SHARED` page).
+/// `FUTEX_WAIT` / `FUTEX_WAKE` without `FUTEX_PRIVATE_FLAG`: shared key, the scale lanes' words on a `MAP_SHARED` page.
 const FUTEX_WAIT_SHARED: usize = 0;
 const FUTEX_WAKE_SHARED: usize = 1;
 
@@ -207,8 +134,7 @@ impl super::bench_core::Scale for LinuxAbi {
             syscall6(SYS_MMAP, 0, super::bench_core::PAGE as usize, PROT_READ_WRITE, MAP_SHARED_ANONYMOUS, usize::MAX, 0)
         };
         if va < 0 { return Err(va as i64); }
-        // SAFETY: the first word of the page just mapped read-write; the store
-        // gives it its shmem page, as AzOS's region has its frame from creation.
+        // SAFETY: first word of the page just mapped read-write. The store gives it its shmem page, as AzOS's region has its frame from creation.
         unsafe { core::ptr::write_volatile(va as *mut u32, 0) };
         Ok(va as usize)
     }
@@ -232,7 +158,7 @@ impl super::bench_core::Scale for LinuxAbi {
     fn floor_call() { LinuxAbi.null_syscall() }
 }
 
-/// `fcntl`, generic ABI 25 (x86-64 72); `F_GETFD` 1.
+/// `fcntl`. `F_GETFD` is 1.
 pub const SYS_FCNTL: usize = nr(25, 72);
 const F_GETFD: usize = 1;
 
@@ -252,9 +178,6 @@ impl super::bench_core::Handles for LinuxAbi {
 }
 
 impl Abi for LinuxAbi {
-    /// `getpid` — the conventional null syscall. Linux serves it from the task
-    /// struct with no locking, which is the closest analogue to this kernel's
-    /// own `SYS_GETPID`.
     #[inline(always)]
     fn ctx_switches(&self) -> Option<(u64, u64)> {
         let mut ru = [0u8; RUSAGE_BYTES];
@@ -286,13 +209,11 @@ impl Abi for LinuxAbi {
     }
 
     fn write(&self, bytes: &[u8]) {
-        // fd 2 (stderr): unbuffered on both sides, so the report is not held
-        // hostage by a flush that never happens before the process exits.
+        // fd 2 (stderr) is unbuffered on both sides, so a flush cannot swallow the report at exit.
         unsafe { syscall3(SYS_WRITE, 2, bytes.as_ptr() as usize, bytes.len()); }
     }
 
-    /// `VSBENCH_LANES=` from the environment (a kernel command-line word
-    /// the kernel does not know is handed to init as an environment string).
+    /// `VSBENCH_LANES=` from the environment: a kernel command-line word handed to init.
     fn lanes(&self) -> super::bench_core::Lanes {
         let p = LANES_ENV.load(core::sync::atomic::Ordering::Relaxed);
         if p == 0 { return super::bench_core::Lanes::all(); }
@@ -311,25 +232,15 @@ impl Abi for LinuxAbi {
 /// Address of the value of `VSBENCH_LANES=` in init's environment, or 0.
 static LANES_ENV: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 const LANES_KEY: &[u8] = b"VSBENCH_LANES=";
-/// Address of the value of `VSBENCH_TCP_PORT=` (the TCP pass's host peer),
-/// or 0.
+/// Address of `VSBENCH_TCP_PORT=` (the TCP pass's host peer), or 0.
 static TCP_PORT_ENV: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 const TCP_PORT_KEY: &[u8] = b"VSBENCH_TCP_PORT=";
 
-/// `TCSBRK` with a non-zero argument is `tcdrain`: return once everything
-/// written to the terminal has been transmitted.
+/// `TCSBRK` with a non-zero argument is `tcdrain`: return once the terminal has transmitted everything written.
 const TCSBRK: usize = 0x5409;
 
-/// Wait until the console (fd 2) has sent everything written to it.
-///
-/// **PID 1 must call this before it exits.** This benchmark runs as `/init`.
-/// When it exits, Linux panics ("Attempted to kill init!") and stops the other
-/// CPUs, and whatever the serial driver still held was never sent: in the
-/// `-accel tcg,thread=single -icount` pass, the last lanes and `side=linux
-/// done` were lost in 3 of 10 boots of the e8d673e binary and 1 of 6 of the
-/// One. One boot lost a line in the middle (`switch-loaded = 8870
-/// ns/op (36.` and then the panic). The benchmark had finished; its report had
-/// not. Best effort: a failed `ioctl` changes nothing.
+/// Wait until fd 2 has transmitted everything written to it.
+/// PID 1 (`/init`) must call this before exit. Linux panics on killing init and drops what the serial driver still held (`-accel tcg,thread=single -icount` lost lanes and `side=linux done`). A failed `ioctl` changes nothing.
 pub fn drain_console() {
     unsafe { syscall3(SYS_IOCTL, 2, TCSBRK, 1); }
 }
@@ -340,106 +251,16 @@ pub fn exit(code: usize) -> ! {
     loop {}
 }
 
-// ── IPC round trip: pipe pair ──────────────────────────────────────────────
-//
-// **These numbers are the generic ABI, and riscv64 has no legacy aliases.**
-// There is no `fork` (use `clone` with SIGCHLD) and no `pipe` (use `pipe2`).
-// Guessing `SYS_FORK = 2` from x86-64 would not fail to build — it would call
-// something else entirely, which for a benchmark is the worst failure mode
-// there is. Every one of these is checked at runtime below: a negative return
-// aborts the measurement instead of producing a number.
+// Generic ABI, no legacy aliases: no `fork` (`clone` with `SIGCHLD`) and no `pipe` (`pipe2`). A guessed x86-64 number still builds and calls something else. A negative return aborts the measurement.
 pub const SYS_READ: usize = nr(63, 0);
 pub const SYS_PIPE2: usize = nr(59, 293);
 pub const SYS_CLONE: usize = nr(220, 56);
 
-/// `clone` flag that makes it behave as `fork`: new address space (no
-/// CLONE_VM), child signals the parent on exit.
+/// `clone` as `fork`: new address space (no `CLONE_VM`). The child signals the parent on exit.
 const SIGCHLD: usize = 17;
 
-#[inline(always)]
-unsafe fn syscall2(nr: usize, a0: usize, a1: usize) -> isize {
-    let ret: isize;
-    unsafe {
-        #[cfg(target_arch = "riscv64")]
-        core::arch::asm!(
-            "ecall",
-            in("a7") nr,
-            inlateout("a0") a0 => ret,
-            in("a1") a1,
-            options(nostack),
-        );
-        #[cfg(target_arch = "aarch64")]
-        core::arch::asm!(
-            "svc 0",
-            in("x8") nr,
-            inlateout("x0") a0 => ret,
-            in("x1") a1,
-            options(nostack),
-        );
-        #[cfg(target_arch = "x86_64")]
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") nr => ret,
-            in("rdi") a0,
-            in("rsi") a1,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack),
-        );
-    }
-    ret
-}
-
-#[inline(always)]
-unsafe fn syscall5(nr: usize, a0: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
-    let ret: isize;
-    unsafe {
-        #[cfg(target_arch = "riscv64")]
-        core::arch::asm!(
-            "ecall",
-            in("a7") nr,
-            inlateout("a0") a0 => ret,
-            in("a1") a1,
-            in("a2") a2,
-            in("a3") a3,
-            in("a4") a4,
-            options(nostack),
-        );
-        #[cfg(target_arch = "aarch64")]
-        core::arch::asm!(
-            "svc 0",
-            in("x8") nr,
-            inlateout("x0") a0 => ret,
-            in("x1") a1,
-            in("x2") a2,
-            in("x3") a3,
-            in("x4") a4,
-            options(nostack),
-        );
-        #[cfg(target_arch = "x86_64")]
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") nr => ret,
-            in("rdi") a0,
-            in("rsi") a1,
-            in("rdx") a2,
-            in("r10") a3,
-            in("r8") a4,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack),
-        );
-    }
-    ret
-}
-
-/// The four inherited pipe ends: `[p2c_r, p2c_w, c2p_r, c2p_w]`.
-///
-/// Written **before** `clone`, which is what makes them visible to both sides:
-/// after the fork the two address spaces are copy-on-write and a write by
-/// either process is invisible to the other. An `UnsafeCell` wrapper rather
-/// than `static mut` so this stays free of the `static_mut_refs` lint — the
-/// build gate treats warnings as failures.
+/// The four pipe ends: `[p2c_r, p2c_w, c2p_r, c2p_w]`.
+/// Written before `clone`, so both sides see them. After the fork, copy-on-write hides a later write. `UnsafeCell` avoids `static_mut_refs`.
 struct Fds(core::cell::UnsafeCell<[i32; 4]>);
 unsafe impl Sync for Fds {}
 static FDS: Fds = Fds(core::cell::UnsafeCell::new([-1; 4]));
@@ -456,7 +277,7 @@ impl Ipc for LinuxAbi {
         unsafe {
             if syscall2(SYS_PIPE2, p2c.as_mut_ptr() as usize, 0) < 0 { return None; }
             if syscall2(SYS_PIPE2, c2p.as_mut_ptr() as usize, 0) < 0 { return None; }
-            // Published before the fork, on purpose — see `FDS`.
+            // Published before the fork so the child sees the fds (see `FDS`).
             *FDS.0.get() = [p2c[0], p2c[1], c2p[0], c2p[1]];
             match syscall5(SYS_CLONE, SIGCHLD, 0, 0, 0, 0) {
                 0 => Some(Role::Server),
@@ -466,9 +287,7 @@ impl Ipc for LinuxAbi {
         }
     }
 
-    /// Two syscalls, unavoidably: a pipe has no combined send-and-wait. This
-    /// is the honest cost of the cheapest synchronous IPC the kernel offers
-    /// for this shape, which is what the comparison asks for.
+    /// Two syscalls: a pipe has no combined send-and-wait. That is the cheapest synchronous IPC of this shape.
     #[inline(always)]
     fn round_trip(&self, _peer: u64, val: u64) -> Result<u64, i64> {
         let f = fds();
@@ -486,8 +305,7 @@ impl Ipc for LinuxAbi {
     fn serve(&self, bound: u64) -> ! {
         let f = fds();
         let mut served = 0u64;
-        // `ipc-roundtrip-port` (`ipc_proto::port`): an epoll set on the request
-        // pipe, waited on before each read, while it is open.
+        // `ipc-roundtrip-port`: epoll on the request pipe, waited before each read while it is open.
         let mut ep = -1isize;
         while served < bound {
             let mut inp = [0u8; 8];
@@ -520,69 +338,18 @@ impl Ipc for LinuxAbi {
     }
 }
 
-/// `ipc-roundtrip-port`'s server: `epoll_create1`, `epoll_ctl` and
-/// `epoll_pwait` (x86-64: 291, 233, 281).
+/// `ipc-roundtrip-port`'s server: `epoll_create1`, `epoll_ctl`, `epoll_pwait` (x86-64: 291, 233, 281).
 const SYS_EPOLL_CREATE1: usize = nr(20, 291);
 const SYS_EPOLL_CTL: usize = nr(21, 233);
 const SYS_EPOLL_PWAIT: usize = nr(22, 281);
 const EPOLL_CTL_ADD: usize = 1;
 
-// Generic-ABI numbers again -- `mmap` is 222 here, not the x86-64 9.
 pub const SYS_MUNMAP: usize = nr(215, 11);
 pub const SYS_MMAP: usize = nr(222, 9);
 
 const PROT_READ_WRITE: usize = 0x3;
-/// `MAP_PRIVATE | MAP_ANONYMOUS`. Anonymous so nothing touches a filesystem,
-/// private so the fault lane measures ordinary demand paging.
+/// `MAP_PRIVATE | MAP_ANONYMOUS`: anonymous so no filesystem, private so the fault lane is ordinary demand paging.
 const MAP_PRIVATE_ANONYMOUS: usize = 0x22;
-
-#[inline(always)]
-unsafe fn syscall6(
-    nr: usize, a0: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize,
-) -> isize {
-    let ret: isize;
-    unsafe {
-        #[cfg(target_arch = "riscv64")]
-        core::arch::asm!(
-            "ecall",
-            in("a7") nr,
-            inlateout("a0") a0 => ret,
-            in("a1") a1,
-            in("a2") a2,
-            in("a3") a3,
-            in("a4") a4,
-            in("a5") a5,
-            options(nostack),
-        );
-        #[cfg(target_arch = "aarch64")]
-        core::arch::asm!(
-            "svc 0",
-            in("x8") nr,
-            inlateout("x0") a0 => ret,
-            in("x1") a1,
-            in("x2") a2,
-            in("x3") a3,
-            in("x4") a4,
-            in("x5") a5,
-            options(nostack),
-        );
-        #[cfg(target_arch = "x86_64")]
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") nr => ret,
-            in("rdi") a0,
-            in("rsi") a1,
-            in("rdx") a2,
-            in("r10") a3,
-            in("r8") a4,
-            in("r9") a5,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack),
-        );
-    }
-    ret
-}
 
 impl Mem for LinuxAbi {
     fn map(&self, len: u64) -> Result<u64, i64> {
@@ -599,7 +366,7 @@ impl Mem for LinuxAbi {
     }
 }
 
-// Generic ABI again: `brk` is 214 and `wait4` is 260. There is no `waitpid`.
+// Generic ABI: there is no `waitpid` (`wait4` instead).
 pub const SYS_BRK: usize = nr(214, 12);
 pub const SYS_PRCTL: usize = nr(167, 157);
 const PR_SET_SPECULATION_CTRL: usize = 53;
@@ -607,18 +374,11 @@ const PR_SPEC_INDIRECT_BRANCH: usize = 1;
 const PR_SPEC_L1D_FLUSH: usize = 2;
 const PR_SPEC_ENABLE: usize = 1 << 1;
 const PR_SPEC_DISABLE: usize = 1 << 2;
-// `SYS_WAIT4`, used by `fork_exit_wait`. The note
-// below is kept because it records why the number was reserved before it
-// had a caller:
-// `SYS_WAIT4` is left documented: it will be needed when this lane
-// measures the full cycle again.
-#[allow(dead_code)]
 pub const SYS_WAIT4: usize = nr(260, 61);
 
 impl Proc for LinuxAbi {
     fn time_protect_self(&self, on: bool) -> Result<(), i64> {
-        // Indirect-branch speculation disabled is IBPB on the task's switches;
-        // the L1D flush needs `l1d_flush=on`.
+        // Disabling indirect-branch speculation is IBPB on the task's switches. The L1D flush needs `l1d_flush=on`.
         let (ib, l1d) = if on { (PR_SPEC_DISABLE, PR_SPEC_ENABLE) } else { (PR_SPEC_ENABLE, PR_SPEC_DISABLE) };
         for (which, how) in [(PR_SPEC_INDIRECT_BRANCH, ib), (PR_SPEC_L1D_FLUSH, l1d)] {
             let rc = unsafe { syscall5(SYS_PRCTL, PR_SET_SPECULATION_CTRL, which, how, 0, 0) };
@@ -630,13 +390,12 @@ impl Proc for LinuxAbi {
     }
 
     fn brk_grow(&self, delta: u64) -> Result<u64, i64> {
-        // Linux returns the CURRENT break when the argument is 0 or invalid,
-        // which is the same query convention the Azos side uses.
+        // `brk(0)` returns the current break, also when the argument is invalid. The AzOS side uses the same query.
         let cur = unsafe { syscall1(SYS_BRK, 0) };
         if cur < 0 { return Err(cur as i64); }
         let want = cur as usize + delta as usize;
         let got = unsafe { syscall1(SYS_BRK, want) };
-        // Linux no falla con negativo: devuelve el break sin mover si no pudo.
+        // Linux does not return a negative: if it cannot move the break, it returns the current one.
         if (got as usize) < want { return Err(got as i64); }
         Ok(got as u64)
     }
@@ -652,8 +411,7 @@ impl Proc for LinuxAbi {
     fn exit_child(&self) -> ! { exit(0) }
 
     fn fork_exit(&self) -> Result<(), i64> {
-        // The full cycle, the child's exit inside the caller's window: see
-        // `Proc::fork_exit`.
+        // The full cycle: the child's exit is inside the caller's window (`Proc::fork_exit`).
         self.fork_exit_wait()
     }
 
@@ -662,15 +420,8 @@ impl Proc for LinuxAbi {
         if pid < 0 { return Err(pid as i64); }
         if pid == 0 { exit(0); }
 
-        // `WNOHANG`, NOT a blocking `wait4`. Azos cannot block in `wait` at
-        // all, so a blocking call here would time a sleep against a spin and
-        // produce a difference that is about the two APIs rather than about
-        // the two kernels. See `Proc::fork_exit_wait`.
-        //
-        // `wait4(pid, NULL, WNOHANG, NULL)` returns: the pid when reaped, 0
-        // when that child is alive, negative on error. The `0` is why this
-        // cannot share a "not positive" test with the Azos lane, whose
-        // "not yet" is `-1`.
+        // `WNOHANG`, not a blocking `wait4`. AzOS cannot block in `wait`, so a block here would time a sleep against a spin.
+        // Returns the pid when reaped, 0 while the child is alive, negative on error. AzOS's "not yet" is `-1`, so the two cannot share a "not positive" test.
         for _ in 0..POLL_BOUND {
             let r = unsafe { syscall4(SYS_WAIT4, pid as usize, 0, WNOHANG, 0) };
             if r == pid { return Ok(()); }
@@ -684,22 +435,15 @@ impl Proc for LinuxAbi {
 /// `WNOHANG` from `<sys/wait.h>`.
 const WNOHANG: usize = 1;
 
-// ── The shell lanes' counterparts (`bench_core::Shell`) ───────────
-
 /// `execve`: the second half of `posix_spawn`.
 pub const SYS_EXECVE: usize = nr(221, 59);
-/// `clone` flags of glibc's `posix_spawn`: share the address space (no copy
-/// of this process's page tables, as `SYS_SPAWN_EX` makes none) and suspend
-/// the parent until the child has exec'd or exited (`CLONE_VFORK`).
+/// glibc `posix_spawn`: `CLONE_VM` shares the address space (no page-table copy, as `SYS_SPAWN_EX` makes none) and `CLONE_VFORK` suspends the parent until the child has exec'd or exited.
 const CLONE_VM: usize = 0x100;
 const CLONE_VFORK: usize = 0x4000;
-/// The argument that makes this binary exit at once ([`exit_at_once`]).
+/// The argument that makes this binary exit at once.
 const EXIT_ARG: &[u8] = b"--exit";
 
-/// This binary's own path and `--exit`, as the argv of the spawned child,
-/// and an empty environment. Written once by [`init_args`] from the initial
-/// stack (argv[0] is `/init` booted directly, `/vsbench` under the seccomp
-/// launcher), before anything is measured.
+/// This binary's path and `--exit`, the spawned child's argv, plus an empty environment. [`init_args`] writes it once from the initial stack before anything is measured (argv[0] is `/init` booted directly, `/vsbench` under the seccomp launcher).
 struct SpawnArgs(core::cell::UnsafeCell<[usize; 3]>);
 unsafe impl Sync for SpawnArgs {}
 static SPAWN_ARGV: SpawnArgs = SpawnArgs(core::cell::UnsafeCell::new([0; 3]));
@@ -715,9 +459,7 @@ fn c_str_eq(p: usize, want: &[u8]) -> bool {
     unsafe { core::ptr::read((p + want.len()) as *const u8) == 0 }
 }
 
-/// From the initial stack (`sp` at `argc`): record argv[0] for the spawn
-/// lane, and answer whether this process was started as that lane's child
-/// (argv[1] == `--exit`), which then exits at once.
+/// From the initial stack (`sp` at `argc`): record argv[0] for the spawn lane. Returns whether argv[1] is `--exit` (this process is that lane's child and exits at once).
 pub fn init_args(sp: usize) -> bool {
     let argc = unsafe { core::ptr::read(sp as *const usize) };
     let argv = sp + 8;
@@ -745,11 +487,8 @@ pub fn init_args(sp: usize) -> bool {
     false
 }
 
-/// `posix_spawn` of this binary with `--exit`: `clone(CLONE_VM |
-/// CLONE_VFORK)`, then `execve` in the child. The child runs on this frame's
-/// stack until it execs, as vfork's does, which is why this is a function of
-/// its own that the parent leaves only after the child is gone from it, and
-/// why the child path is two syscalls and an exit, with nothing stored.
+/// `posix_spawn` of this binary with `--exit`: `clone(CLONE_VM|CLONE_VFORK)` then `execve` in the child.
+/// The child runs on this frame's stack until exec, so the child path stores nothing and the parent returns only after the child is gone.
 #[inline(never)]
 fn vfork_exec(path: usize, argv: usize, envp: usize) -> isize {
     let pid = unsafe { syscall5(SYS_CLONE, CLONE_VM | CLONE_VFORK | SIGCHLD, 0, 0, 0, 0) };
@@ -774,7 +513,7 @@ impl Shell for LinuxAbi {
         for _ in 0..POLL_BOUND {
             let r = unsafe { syscall4(SYS_WAIT4, pid as usize, &mut status as *mut u32 as usize, WNOHANG, 0) };
             if r == pid {
-                // Exited normally with 0: `status == 0`. 127 is a failed exec.
+                // `status == 0` is a normal exit of 0. 127 is a failed exec.
                 return if status == 0 { Ok(()) } else { Err(-2005) };
             }
             if r < 0 { return Err(r as i64); }
@@ -809,7 +548,7 @@ impl Shell for LinuxAbi {
     }
 
     fn fd_read(&self, fd: u64, buf: &mut [u8]) -> isize {
-        unsafe { syscall3(SYS_READ, fd as usize, buf.as_mut_ptr() as usize, buf.len()) }
+        fill_buf(Some(fd as usize), buf)
     }
 
     fn fd_write(&self, fd: u64, buf: &[u8]) -> isize {
@@ -873,9 +612,7 @@ impl Shell for LinuxAbi {
                              b"devtmpfs\0".as_ptr() as usize, 0, 0);
             if r < 0 && r != -16 { return Err(r as i64); } // EBUSY: already there
             syscall3(SYS_MKDIRAT, AT_FDCWD as usize, b"/mnt\0".as_ptr() as usize, 0o755);
-            // The reference kernel has no iso8859-1 NLS (vfat's default
-            // iocharset): ask for utf8, and fall back to `msdos` (the same
-            // FAT driver and write path, 8.3 names, which this file has).
+            // The reference kernel has no iso8859-1 NLS (vfat's default iocharset): ask for utf8, else `msdos` (same FAT driver and write path; this file is 8.3).
             let mut r = syscall5(SYS_MOUNT, b"/dev/vda\0".as_ptr() as usize, b"/mnt\0".as_ptr() as usize,
                                  b"vfat\0".as_ptr() as usize, 0, b"iocharset=utf8\0".as_ptr() as usize);
             if r < 0 {
@@ -918,14 +655,12 @@ impl Shell for LinuxAbi {
     }
 }
 
-/// `openat` (asm-generic).
 pub const SYS_OPENAT: usize = nr(56, 257);
 const SYS_MKDIRAT: usize = nr(34, 258);
 const SYS_MOUNT: usize = nr(40, 165);
 const SYS_FSYNC: usize = nr(82, 74);
 /// `file-write`: a file on the vfat disk `disk_setup` mounts.
 const DISK_PATH: &[u8] = b"/mnt/vsbw.dat\0";
-/// `dup` (asm-generic).
 pub const SYS_DUP: usize = nr(23, 32);
 /// `AT_FDCWD`.
 const AT_FDCWD: isize = -100;
@@ -933,7 +668,6 @@ const AT_FDCWD: isize = -100;
 const TMP_PATH: &[u8] = b"/vsb.tmp\0";
 /// `uaccess-read-*`'s file, beside it.
 const UA_PATH: &[u8] = b"/vsbua.tmp\0";
-/// `newfstatat` (asm-generic 79, x86-64 262).
 const SYS_NEWFSTATAT: usize = nr(79, 262);
 
 impl super::bench_core::Uaccess for LinuxAbi {
@@ -983,19 +717,11 @@ impl super::bench_core::Uaccess for LinuxAbi {
     }
 }
 
-/// Poll attempts before `fork_exit_wait` gives up. Same bound as the Azos
-/// lane, so neither side can look better by being allowed to try longer.
+/// Poll attempts before `fork_exit_wait` gives up. Same bound as the AzOS lane, so neither side is allowed to try longer.
 const POLL_BOUND: u32 = 100_000;
 
-// Used by `fork_exit_wait`'s `wait4`. It carried `#[allow(dead_code)]` and a
-// comment saying it was "kept for when the lane measures the full life cycle
-// again" — which is now.
-/// The thread-shaped `clone`: `syscall5`'s five arguments, and
-/// `entry` for the child. The child resumes after the `ecall` with `a0 == 0`
-/// on its new stack and jumps to `entry` (in a callee-saved register, which
-/// the child's copy of the register file keeps), which never returns; the
-/// parent gets the TID. A helper of its own because no Rust code may run in
-/// the child before it has left this frame.
+/// Thread `clone`: five arguments plus `entry`. The child resumes with a0 == 0 on its new stack and jumps to `entry` (callee-saved, kept in the child's register file).
+/// No Rust may run in the child before it leaves this frame. The parent gets the TID.
 #[inline(always)]
 unsafe fn syscall7(nr: usize, a0: usize, a1: usize, a2: usize, a3: usize, a4: usize, entry: usize) -> isize {
     let ret: isize;
@@ -1030,12 +756,7 @@ unsafe fn syscall7(nr: usize, a0: usize, a1: usize, a2: usize, a3: usize, a4: us
             in("x20") entry,
             options(nostack),
         );
-        // x86_64: clone is `(flags, stack, parent_tid, child_tid, tls)`, the
-        // generic order with the last two swapped, so a3 (tls) goes in r8
-        // and a4 (child_tid) in r10. The child resumes with rax == 0 on its
-        // new stack, aligns it (the bench's stacks are byte arrays) and
-        // `call`s, which leaves it as System V expects at a function's
-        // entry. `entry` rides in r12, callee-saved.
+        // x86_64 clone is `(flags, stack, parent_tid, child_tid, tls)`: last two swapped vs generic, so tls (a3) is r8 and child_tid (a4) is r10. Child (rax == 0) aligns rsp (stacks are byte arrays) then `call`s r12, the callee-saved entry.
         #[cfg(target_arch = "x86_64")]
         core::arch::asm!(
             "syscall",
@@ -1059,64 +780,7 @@ unsafe fn syscall7(nr: usize, a0: usize, a1: usize, a2: usize, a3: usize, a4: us
     ret
 }
 
-#[inline(always)]
-unsafe fn syscall4(nr: usize, a0: usize, a1: usize, a2: usize, a3: usize) -> isize {
-    let ret: isize;
-    unsafe {
-        #[cfg(target_arch = "riscv64")]
-        core::arch::asm!(
-            "ecall",
-            in("a7") nr,
-            inlateout("a0") a0 => ret,
-            in("a1") a1,
-            in("a2") a2,
-            in("a3") a3,
-            options(nostack),
-        );
-        #[cfg(target_arch = "aarch64")]
-        core::arch::asm!(
-            "svc 0",
-            in("x8") nr,
-            inlateout("x0") a0 => ret,
-            in("x1") a1,
-            in("x2") a2,
-            in("x3") a3,
-            options(nostack),
-        );
-        #[cfg(target_arch = "x86_64")]
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") nr => ret,
-            in("rdi") a0,
-            in("rsi") a1,
-            in("rdx") a2,
-            in("r10") a3,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack),
-        );
-    }
-    ret
-}
-
-// ── vDSO: locate it and resolve `__vdso_clock_gettime` without libc ─────────
-//
-// Normally the dynamic linker does this. There is none here, so it is done by
-// hand, in four steps:
-//
-//   1. The kernel leaves `argc`, `argv[]`, `envp[]` and then the **auxiliary
-//      vector** on the initial stack: (type, value) pairs up to `AT_NULL`. The
-//      original `sp` must be captured, which is why `_start` is naked.
-//   2. `AT_SYSINFO_EHDR` (33) gives the base address of the vDSO ELF.
-//   3. Its program headers yield `PT_DYNAMIC`, and from there `DT_SYMTAB`,
-//      `DT_STRTAB` and `DT_HASH`.
-//   4. `DT_HASH[1]` is `nchain`, which **is** the symbol count: a linear scan
-//      comparing names suffices.
-//
-// If any of this fails, `vdso_ready()` returns `false` and the lane reports no
-// number. **It never falls back to `clock_gettime` as a syscall**: that
-// fallback would measure a trap and label it vDSO, which is exactly the lie
-// this lane exists not to tell.
+// No dynamic linker here. If resolution fails, `vdso_ready()` is false and the lane reports no number. Never fall back to the `clock_gettime` syscall: that would time a trap and label it vDSO.
 
 const AT_NULL: usize = 0;
 const AT_SYSINFO_EHDR: usize = 33;
@@ -1134,10 +798,32 @@ struct Timespec { tv_sec: i64, tv_nsec: i64 }
 
 type ClockGettimeFn = unsafe extern "C" fn(i32, *mut Timespec) -> i32;
 type GetCpuFn = unsafe extern "C" fn(*mut u32, *mut u32, usize) -> i32;
+type GetRandomFn = unsafe extern "C" fn(*mut u8, usize, u32, *mut u8, usize) -> isize;
 
-/// Generic ABI: `clock_gettime` is 113 and `getcpu` is 168.
+#[repr(C)]
+#[derive(Default)]
+struct GetRandomParams {
+    size: u32,
+    prot: u32,
+    flags: u32,
+    reserved: [u32; 13],
+}
+
 pub const SYS_CLOCK_GETTIME: usize = nr(113, 228);
 pub const SYS_GETCPU: usize = nr(168, 309);
+const SYS_GETRANDOM: usize = nr(278, 318);
+
+/// A syscall the kernel answers by filling `buf`: `read(fd, buf, len)` with `fd`, else `getrandom(buf, len, flags)`.
+fn fill_buf(fd: Option<usize>, buf: &mut [u8]) -> isize {
+    let (p, n) = (buf.as_mut_ptr() as usize, buf.len());
+    // SAFETY: both syscalls receive a writable buffer of n bytes.
+    unsafe {
+        match fd {
+            Some(fd) => syscall3(SYS_READ, fd, p, n),
+            None => syscall3(SYS_GETRANDOM, p, n, 0),
+        }
+    }
+}
 
 struct VdsoSlot(core::cell::UnsafeCell<usize>);
 unsafe impl Sync for VdsoSlot {}
@@ -1145,6 +831,7 @@ unsafe impl Sync for VdsoSlot {}
 static VDSO_FN: VdsoSlot = VdsoSlot(core::cell::UnsafeCell::new(0));
 /// Same for `__vdso_getcpu`.
 static VDSO_CPU: VdsoSlot = VdsoSlot(core::cell::UnsafeCell::new(0));
+static VDSO_RANDOM: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 #[inline(always)]
 unsafe fn rd_u64(p: usize) -> u64 { unsafe { core::ptr::read_unaligned(p as *const u64) } }
@@ -1153,7 +840,6 @@ unsafe fn rd_u32(p: usize) -> u32 { unsafe { core::ptr::read_unaligned(p as *con
 #[inline(always)]
 unsafe fn rd_u16(p: usize) -> u16 { unsafe { core::ptr::read_unaligned(p as *const u16) } }
 
-/// Compare a NUL-terminated name against a literal.
 unsafe fn name_eq(p: usize, want: &[u8]) -> bool {
     for (i, w) in want.iter().enumerate() {
         if unsafe { *((p + i) as *const u8) } != *w { return false; }
@@ -1161,17 +847,14 @@ unsafe fn name_eq(p: usize, want: &[u8]) -> bool {
     unsafe { *((p + want.len()) as *const u8) == 0 }
 }
 
-/// Walk the auxiliary vector and resolve the symbol. Call once, with the `sp`
-/// the kernel handed the process.
+/// Resolve the vDSO symbols. Call once, with the `sp` the kernel handed the process.
 pub fn vdso_init(sp: usize) {
     unsafe {
-        // argc, then argv[argc], then NULL, then envp up to NULL.
+        // Initial stack: argc, argv[], NULL, envp[], NULL, then auxv pairs to `AT_NULL`.
         let argc = rd_u64(sp) as usize;
-        let mut p = sp + 8 + argc * 8 + 8;      // skip argv[] and its NULL
-        while rd_u64(p) != 0 { p += 8; }        // skip envp[]
-        p += 8;                                  // skip envp's NULL
-
-        // Auxiliary vector: (type, value) pairs.
+        let mut p = sp + 8 + argc * 8 + 8;
+        while rd_u64(p) != 0 { p += 8; }
+        p += 8;
         let mut base = 0usize;
         loop {
             let tag = rd_u64(p) as usize;
@@ -1186,9 +869,7 @@ pub fn vdso_init(sp: usize) {
         let phentsize = rd_u16(base + 54) as usize;
         let phnum = rd_u16(base + 56) as usize;
 
-        // The load bias: the vDSO is linked at a virtual base that need not be
-        // 0, so addresses in the dynamic section must be corrected by
-        // (real_base - vaddr_of_first_LOAD).
+        // Load bias: the vDSO's link base may not be 0, so dynamic addresses need real_base minus the vaddr of the first PT_LOAD.
         let mut load_off = base;
         let mut dyn_addr = 0usize;
         for i in 0..phnum {
@@ -1223,25 +904,75 @@ pub fn vdso_init(sp: usize) {
         // DT_HASH: [nbucket, nchain, ...]. `nchain` IS the symbol count.
         let nchain = rd_u32(hash + 4) as usize;
         for i in 0..nchain {
-            let sym = symtab + i * 24;           // Elf64_Sym mide 24 bytes
+            let sym = symtab + i * 24;           // Elf64_Sym is 24 bytes
             let st_name = rd_u32(sym) as usize;
             if st_name == 0 { continue; }
             let st_value = rd_u64(sym + 8) as usize;
             if st_value == 0 { continue; }
             let addr = load_off.wrapping_add(st_value);
-            // The whole table is walked: several symbols are of interest and
-            // returning on the first would leave the rest unresolved.
-            // arm64 names its vDSO entry points `__kernel_*` and has no
-            // `getcpu` in it (riscv64: `__vdso_*`, both).
+            // Walk the whole table: returning on the first hit would leave the other symbol unresolved.
+            // arm64 names its vDSO entry points `__kernel_*` and has no `getcpu` (riscv64: `__vdso_*`, both).
             #[cfg(any(target_arch = "riscv64", target_arch = "x86_64"))]
             const CLOCK_GETTIME: &[u8] = b"__vdso_clock_gettime";
             #[cfg(target_arch = "aarch64")]
             const CLOCK_GETTIME: &[u8] = b"__kernel_clock_gettime";
+            #[cfg(target_arch = "aarch64")]
+            const GETRANDOM: &[u8] = b"__kernel_getrandom";
+            #[cfg(not(target_arch = "aarch64"))]
+            const GETRANDOM: &[u8] = b"__vdso_getrandom";
             if name_eq(strtab + st_name, CLOCK_GETTIME) {
                 *VDSO_FN.0.get() = addr;
             } else if name_eq(strtab + st_name, b"__vdso_getcpu") {
                 *VDSO_CPU.0.get() = addr;
+            } else if name_eq(strtab + st_name, GETRANDOM) {
+                VDSO_RANDOM.store(addr, core::sync::atomic::Ordering::Relaxed);
             }
+        }
+    }
+}
+
+impl Random for LinuxAbi {
+    fn random_open(&self) -> bool { true }
+
+    #[inline(always)]
+    fn random(&self, buf: &mut [u8]) -> bool {
+        let want = buf.len() as isize;
+        fill_buf(None, buf) == want
+    }
+}
+
+pub(crate) fn vgetrandom_lanes(abi: &impl Abi, floor_ns: u64) {
+    let addr = VDSO_RANDOM.load(core::sync::atomic::Ordering::Relaxed);
+    if addr == 0 {
+        abi.write(b"[VSBENCH] vgetrandom: unavailable (Linux vDSO symbol missing)\n");
+        return;
+    }
+
+    // SAFETY: addr names the kernel's getrandom vDSO entry. The ABI query receives a
+    // writable params struct. mmap supplies one page-aligned state used only by this
+    // thread, and each draw receives a writable buffer of the supplied length.
+    unsafe {
+        let draw: GetRandomFn = core::mem::transmute(addr);
+        let mut params = GetRandomParams::default();
+        let rc = draw(core::ptr::null_mut(), 0, 0,
+                      core::ptr::addr_of_mut!(params).cast(), usize::MAX);
+        let size = params.size as usize;
+        if rc != 0 || size == 0 || size > super::bench_core::PAGE as usize {
+            fail_line(abi, b"vgetrandom state query", rc as i64);
+            return;
+        }
+        let state = syscall6(SYS_MMAP, 0, size, params.prot as usize,
+                             params.flags as usize, usize::MAX, 0);
+        if state < 0 {
+            fail_line(abi, b"vgetrandom state mmap", state as i64);
+            return;
+        }
+        crate::vdso::measure_random(abi, floor_ns, [b"vgetrandom-16", b"vgetrandom-4k"], |buf| {
+            draw(buf.as_mut_ptr(), buf.len(), 0, state as *mut u8, size) == buf.len() as isize
+        });
+        let rc = syscall2(SYS_MUNMAP, state as usize, size);
+        if rc != 0 {
+            fail_line(abi, b"vgetrandom state munmap", rc as i64);
         }
     }
 }
@@ -1263,8 +994,7 @@ impl Vdso for LinuxAbi {
 
     #[inline(always)]
     fn clock_syscall(&self) -> u64 {
-        // The SAME operation, forced through the trap. This is the pair that
-        // gives the vDSO number its meaning.
+        // The same operation, forced through the trap. The pair that gives the vDSO number its meaning.
         let mut ts = Timespec::default();
         unsafe {
             syscall2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC as usize,
@@ -1294,9 +1024,7 @@ impl Vdso for LinuxAbi {
     }
 }
 
-// Generic ABI: socket 198, bind 200, connect 203, sendto 206, recvfrom 207.
-// **There are no bare `send`/`recv`** in this ABI; `sendto`/`recvfrom` are
-// used with a null address on a connected socket.
+// No bare `send`/`recv` in this ABI: `sendto`/`recvfrom` with a null address on a connected socket.
 pub const SYS_SOCKET: usize = nr(198, 41);
 pub const SYS_BIND: usize = nr(200, 49);
 pub const SYS_CONNECT: usize = nr(203, 42);
@@ -1312,16 +1040,8 @@ const SIOCSIFFLAGS: usize = 0x8914;
 /// `IFF_UP | IFF_RUNNING`.
 const IFF_UP_RUNNING: u16 = 0x41;
 
-/// Bring `lo` up.
-///
-/// **Needed, and not obvious.** In a minimal initramfs nobody has run
-/// `ifconfig lo up`: the interface exists but is **down**, and binding to
-/// `127.0.0.1` fails with `EADDRNOTAVAIL`. With libc the system's init would
-/// do this; here there is no init, so it is done by hand with the same `ioctl`
-/// `ifconfig` would use.
-///
-/// `struct ifreq` is 40 bytes: name in the first 16, flags as a `short` at
-/// offset 16.
+/// Bring `lo` up. A minimal initramfs leaves it down, and bind to `127.0.0.1` then fails with `EADDRNOTAVAIL`.
+/// `struct ifreq` is 40 bytes: name in the first 16, flags as a `short` at offset 16.
 fn bring_lo_up() -> bool {
     let fd = unsafe { syscall3(SYS_SOCKET, 2, 2, 0) };
     if fd < 0 { return false; }
@@ -1354,11 +1074,8 @@ impl Net for LinuxAbi {
     fn net_ready(&self) -> bool { true }
 
     fn net_setup(&self, local_port: u16, peer_port: u16) -> Result<(), i64> {
-        // `127.0.0.1`: Linux's loopback. Azos uses its own IP because its
-        // local delivery is conditioned on `dst == our_ip` and 127.0.0.0/8 is
-        // not treated as local — a declared difference, not a hidden one.
-        // `lo` is down in a minimal initramfs; without this the bind fails.
-        // Idempotent: the child brings it up too and nothing breaks.
+        // `127.0.0.1` is Linux loopback. AzOS uses its own IP: local delivery requires `dst == our_ip`, and 127.0.0.0/8 is not local.
+        // `lo` starts down. The child brings it up too, and that is harmless.
         bring_lo_up();
 
         let fd = unsafe { syscall3(SYS_SOCKET, 2, 2, 0) };   // AF_INET, SOCK_DGRAM
@@ -1384,10 +1101,7 @@ impl Net for LinuxAbi {
             if syscall6(SYS_SENDTO, fd as usize, out.as_ptr() as usize, NET_PAYLOAD, 0, 0, 0)
                 != NET_PAYLOAD as isize { return None; }
         }
-        // **`MSG_DONTWAIT` on purpose.** Without it Linux would block and the
-        // scheduler would wake it; Azos cannot, because its `recv` does not
-        // block. Comparing them that way would measure "blocking versus
-        // polling" instead of the network path. Both poll with yield.
+        // `MSG_DONTWAIT`: Linux would otherwise block. AzOS `recv` cannot, so a blocking call would time sleep against poll. Both poll with yield.
         let mut buf = [0u8; NET_PAYLOAD];
         for _ in 0..NET_POLL_BUDGET {
             let n = unsafe {
@@ -1407,9 +1121,7 @@ impl Net for LinuxAbi {
         unsafe { syscall6(SYS_SENDTO, fd as usize, out.as_ptr() as usize, NET_PAYLOAD, 0, 0, 0); }
     }
 
-    /// `VSBENCH_TCP_PORT=` from init's environment (a kernel command-line
-    /// word, as `VSBENCH_LANES`). The TCP pass also puts `ip=` on the command
-    /// line, so the kernel has configured `eth0` before init runs.
+    /// `VSBENCH_TCP_PORT=` from init's environment (a kernel command-line word, as `VSBENCH_LANES`). The TCP pass also passes `ip=`, so `eth0` is configured before init.
     fn tcp_peer_port(&self) -> Option<u16> {
         let p = TCP_PORT_ENV.load(core::sync::atomic::Ordering::Relaxed);
         if p == 0 { return None; }
@@ -1496,14 +1208,8 @@ impl Net for LinuxAbi {
         }
     }
 
-    /// The AzOS lane's twin (IO-QUEUES N1): a UDP socket connected
-    /// to `255.255.255.255:9`, every datagram through the NIC driver. With
-    /// no init, `eth0` is down and has no address: brought up here with the
-    /// address AzOS takes from QEMU's user network (10.0.2.15), and the
-    /// socket bound to it (`SO_BINDTODEVICE`), because Linux routes the
-    /// limited broadcast only on a given device when there is no default
-    /// route. `SO_BROADCAST` is what Linux requires to send to it at all.
-    /// No NIC: the first ioctl fails and the lane prints no number.
+    /// AzOS twin: UDP to `255.255.255.255:9` through the NIC. No init, so `eth0` is brought up as 10.0.2.15 (QEMU user net, AzOS's address) and bound with `SO_BINDTODEVICE` (limited broadcast needs a device when there is no default route).
+    /// `SO_BROADCAST` is required to send there. No NIC: the first ioctl fails and the lane prints no number.
     fn egress_setup(&self) -> Result<(), i64> {
         let fd = unsafe { syscall3(SYS_SOCKET, 2, 2, 0) };   // AF_INET, SOCK_DGRAM
         if fd < 0 { return Err(-2000 + fd as i64); }
@@ -1548,35 +1254,21 @@ impl Net for LinuxAbi {
 
 /// The egress lane's socket (`egress_setup`).
 static EGRESS: NetSlot = NetSlot(core::cell::UnsafeCell::new((-1isize, false)));
-/// `setsockopt` (generic ABI 208), `SOL_SOCKET`, `SO_BROADCAST`,
-/// `SO_BINDTODEVICE`; `SIOCSIFADDR`: set an interface's IPv4 address.
+/// `setsockopt`, `SOL_SOCKET`, `SO_BROADCAST`, `SO_BINDTODEVICE`. `SIOCSIFADDR` sets an interface's IPv4 address.
 pub const SYS_SETSOCKOPT: usize = nr(208, 54);
 const SOL_SOCKET: usize = 1;
 const SO_BROADCAST: usize = 6;
 const SO_BINDTODEVICE: usize = 25;
 const SIOCSIFADDR: usize = 0x8916;
 
-// ── Counterparts: futex, the SPSC ring, io_uring ─────────────────────
-//
-// The AzOS lanes these answer live in `main.rs` (`ring_lanes`,
-// `ioring_lanes`); each function below says which one it mirrors and where
-// the work differs because the two kernels do not offer the same object.
-// Iteration counts, batch sizes and labels are `main.rs`'s own constants and
-// its `label_n`, so the two sides cannot drift apart in what they count.
-//
-// Generic ABI numbers once more: `close` 57, `futex` 98, `clock_nanosleep`
-// 115, `io_uring_setup` 425, `io_uring_enter` 426.
+// Twins of `main.rs` `ring_lanes` and `ioring_lanes`. Counts, batch sizes and labels are `main.rs`'s, so the two sides count the same work.
 pub const SYS_CLOSE: usize = nr(57, 3);
 pub const SYS_FUTEX: usize = nr(98, 202);
 pub const SYS_CLOCK_NANOSLEEP: usize = nr(115, 230);
 pub const SYS_IO_URING_SETUP: usize = nr(425, 425);
 pub const SYS_IO_URING_ENTER: usize = nr(426, 426);
 
-/// `FUTEX_WAIT` / `FUTEX_WAKE` WITHOUT `FUTEX_PRIVATE_FLAG`: the ring's page
-/// is shared with a forked child, a different `mm`, and a private futex is
-/// keyed by address space. The shared key (inode + page offset of the shmem
-/// page) is also the closest analogue of what AzOS's notify resolves: a
-/// (region, offset) pair from the caller's mapping.
+/// `FUTEX_WAIT` / `FUTEX_WAKE` without `FUTEX_PRIVATE_FLAG`: the ring page is shared with a forked child (another `mm`), and a private futex is keyed by address space. The shared key (inode + offset) matches AzOS notify's (region, offset).
 const FUTEX_WAIT: usize = 0;
 const FUTEX_WAKE: usize = 1;
 const EAGAIN: isize = -11;
@@ -1586,11 +1278,9 @@ const ETIMEDOUT: isize = -110;
 /// `MAP_SHARED | MAP_ANONYMOUS`: the ring page, inherited by the fork.
 const MAP_SHARED_ANONYMOUS: usize = 0x21;
 const TIMER_ABSTIME: usize = 1;
-/// An absolute time already in the past on `CLOCK_MONOTONIC`: AzOS's
-/// `sleep_until_ns(0)` and its `OP_TIMER` with deadline 0.
+/// An absolute `CLOCK_MONOTONIC` time already past: AzOS's `sleep_until_ns(0)` and `OP_TIMER` with deadline 0.
 static TS_ZERO: Timespec = Timespec { tv_sec: 0, tv_nsec: 0 };
-/// `azos_libsys::RING_WAIT_NS` (the ring's lost-wake backstop) as a
-/// relative `timespec`, so both sides give up after the same wait.
+/// `azos_libsys::RING_WAIT_NS` (lost-wake backstop) as a relative `timespec`, so both sides give up after the same wait.
 static RING_WAIT_TS: Timespec = Timespec {
     tv_sec: (azos_libsys::RING_WAIT_NS / 1_000_000_000) as i64,
     tv_nsec: (azos_libsys::RING_WAIT_NS % 1_000_000_000) as i64,
@@ -1620,8 +1310,7 @@ fn ring_sleep(s: RingSleep, woke: impl FnOnce(), stats: &mut RingStats) {
     }
 }
 
-/// `azos_libsys::ring_push`: the same decisions (the shared pure core),
-/// the Linux kernel entry.
+/// `azos_libsys::ring_push`: same decisions (the shared pure core), Linux kernel entry.
 fn ring_push(r: &SpscRing, v: u64, stats: &mut RingStats) {
     loop {
         match r.try_push(v) {
@@ -1658,8 +1347,7 @@ fn ring_pop(r: &SpscRing, stats: &mut RingStats) -> u64 {
     }
 }
 
-/// The server half, `serve.rs`'s `ring_serve` line for line: pop requests,
-/// answer as the tag says, return on `TAG_STOP`.
+/// Server half, `serve.rs`'s `ring_serve`: pop, answer per tag, return on `TAG_STOP`.
 fn ring_serve(abi: &impl Abi, base: usize) {
     use super::ipc_proto::ring;
     let req = SpscRing { base, cap: ring::RING_CAP };
@@ -1689,26 +1377,13 @@ fn ring_serve(abi: &impl Abi, base: usize) {
     }
 }
 
-/// Counterpart of `main.rs`'s `ring_lanes`: `notify-wake-empty`,
-/// `notify-wait-eagain`, `ring-pingpong`, `ring-stream`.
-///
-/// **Same work.** The notify pair runs on the request ring's head word inside
-/// the shared page, before any peer exists (no waiter, and a word that holds
-/// 0 against an expected 1), and the answers are checked exactly as AzOS
-/// checks them: wake 0, wait `-EAGAIN`, and a wake on an unmapped address
-/// `-EFAULT` (-14 on both kernels). The ring lanes run the SAME pure ring
-/// code (`azos_libsys::SpscRing`), the same protocol (`ipc_proto::ring`)
-/// and the same counts and canary.
-///
-/// **Different, and why.** AzOS's server is `VSSRV.ELF`, which receives the
-/// ring's `Cap<Shm>` in a fast IPC call; Linux has no capability to move, so
-/// the page is `MAP_SHARED | MAP_ANONYMOUS` and the server is a child forked
-/// after it is mapped. That setup is outside every measured batch on both
-/// sides.
+/// Twin of `main.rs` `ring_lanes` (`notify-wake-empty`, `notify-wait-eagain`, `ring-pingpong`, `ring-stream`): same pure ring, protocol, counts and canary. Notify on the head word before any peer (holds 0, expected 1): wake 0, wait `-EAGAIN`, unmapped wake `-EFAULT` (-14).
+/// AzOS's server is `VSSRV.ELF` and receives `Cap<Shm>` by fast IPC. Linux forks a child after `MAP_SHARED | MAP_ANONYMOUS`. That setup is outside every measured batch.
 pub fn ring_lanes(abi: &impl Abi, floor_ns: u64) {
     use super::bench_core::{batch, N_VDSO, PAGE};
     use super::ipc_proto::ring::*;
-    use super::{fail_line, put_u, report, N_RING, N_RING_STREAM, N_RING_WARM, RING_CANARY_DIVISOR};
+    use super::ipc::{N_RING, N_RING_STREAM, N_RING_WARM, RING_CANARY_DIVISOR};
+    use super::{fail_line, put_u, report};
 
     let va = unsafe {
         syscall6(SYS_MMAP, 0, PAGE as usize, PROT_READ_WRITE, MAP_SHARED_ANONYMOUS, usize::MAX, 0)
@@ -1812,25 +1487,8 @@ pub fn ring_lanes(abi: &impl Abi, floor_ns: u64) {
         put_u(abi, n);
     }
     abi.write(b"\n");
-    // The canary, bounded by what the scheduler did. AzOS's
-    // bound (`main.rs`) assumes the two sides alternate in whole ring-fulls on
-    // one hart. Linux does not: it preempts a waker for the task it woke, and
-    // its tick preempts the producer mid-ring, so the consumer drains a
-    // partly full ring and sleeps on EMPTY. Every such entry is legitimate
-    // (the ring core enters only on `Blocked` or on `DoneWake` to a side that
-    // announced its sleep), but their number measures the scheduler: 571
-    // against a bound of 512 at `-smp 1` under `-icount`, a FAIL in every run.
-    //
-    // What a broken ring does instead is enter WITHOUT a switch behind it (a
-    // wake on every push, a spurious `Blocked` whose wait returns at once).
-    // Sharing one hart, each side runs only while the other is switched out
-    // (client switches + 1 runs each, at most), and one run enters at most
-    // twice (one wake, then one wait that ends it), so a correct ring keeps
-    // EACH side within 2 x (client switches + 1). The lane fails only when
-    // both bounds are exceeded: more than the ring-full bound in total AND
-    // more than the switches explain on either side. Measured: a correct
-    // ring 290 + 287 entries against a bound of 522 per side; the
-    // `ring-stream-canary` (a wake on every push) 4119 + 1323 against 2608.
+    // The canary. AzOS's bound (`main.rs`) assumes the two sides alternate in whole ring-fulls on one hart. Linux preempts a waker, and its tick preempts mid-ring, so the consumer drains a partial ring and sleeps on EMPTY. Those entries are legitimate (the core enters only on `Blocked` or `DoneWake` after a sleep) but count the scheduler: 571 against a bound of 512 at `-smp 1` under `-icount`.
+    // A broken ring enters without a switch behind it (a wake on every push, a spurious `Blocked` that returns at once). On one hart each side runs only while the other is switched out, and one run enters at most twice, so each side stays within 2 x (client switches + 1). Fail only when the ring-full bound is exceeded in total and either side exceeds that. Measured: a correct ring 290 + 287 against 522 per side; `ring-stream-canary` (a wake on every push) 4119 + 1323 against 2608.
     let ops = client_ops + peer_ops;
     let side_bound = sw.map(|n| 2 * (n + 1)).unwrap_or(0);
     if my_hart == peer_hart && ops * RING_CANARY_DIVISOR > N_RING_STREAM
@@ -1847,21 +1505,18 @@ pub fn ring_lanes(abi: &impl Abi, floor_ns: u64) {
 
 use azos_libsys::SpscBytes;
 
-/// Counterpart of `main.rs`'s `frame_lanes`: the same ring, producer and
-/// consumer code (`SpscBytes`, `BytesProducer`, `frame_consume`), a forked
-/// child producing, `futex` for notify, on a `MAP_SHARED | MAP_ANONYMOUS`
-/// span of the same size.
+/// Twin of `main.rs` `frame_lanes`: same `SpscBytes` / `BytesProducer` / `frame_consume`, forked child producing, `futex` for notify, `MAP_SHARED | MAP_ANONYMOUS` of the same size.
 pub fn frame_lanes(abi: &impl Abi, floor_ns: u64) {
     use super::bench_core::batch;
     use super::ipc_proto::frame::*;
-    use super::{fail_line, frame_consume, frame_report, FrameRun, N_FRAMES};
+    use super::ipc::{frame_consume, frame_report, FrameRun, N_FRAMES};
+    use super::fail_line;
     use azos_libsys::{BytesProducer, Publish};
     let len = FRAME_RING_BYTES.next_multiple_of(4096);
     let va = unsafe { syscall6(SYS_MMAP, 0, len, PROT_READ_WRITE, MAP_SHARED_ANONYMOUS, usize::MAX, 0) };
     if va < 0 { fail_line(abi, b"frame mmap shared", va as i64); return; }
     let r = SpscBytes { base: va as usize, cap: FRAME_RING_SLOTS, slot_bytes: FRAME_SLOT_BYTES };
-    // The producer's side is set up BEFORE the fork, as VSSRV does it before
-    // answering the setup call.
+    // Producer side is set up before the fork, as VSSRV does before answering the setup call.
     let mut p = BytesProducer::new(r);
     match unsafe { syscall5(SYS_CLONE, SIGCHLD, 0, 0, 0, 0) } {
         0 => {
@@ -1904,12 +1559,7 @@ pub fn frame_lanes(abi: &impl Abi, floor_ns: u64) {
     frame_report(abi, t, &run, floor_ns);
 }
 
-// ── io_uring, by hand ────────────────────────────────────────────────────────
-//
-// The ABI (`include/uapi/linux/io_uring.h`), without liburing for the same
-// reason there is no libc: `io_uring_setup` fills `struct io_uring_params`
-// with the ring offsets, three `mmap`s of the ring fd expose the SQ ring, the
-// CQ ring and the SQE array, and `io_uring_enter` submits and waits.
+// The `io_uring` ABI (`include/uapi/linux/io_uring.h`) by hand, no liburing, for the same reason there is no libc.
 
 const IORING_OFF_SQ_RING: usize = 0;
 const IORING_OFF_CQ_RING: usize = 0x800_0000;
@@ -1927,8 +1577,7 @@ const MAP_SHARED_POPULATE: usize = 0x01 | 0x8000;
 const URING_ENTRIES: u32 = 32;
 const SQE_BYTES: usize = 64;
 const CQE_BYTES: usize = 16;
-/// `struct io_uring_params` as 30 `u32` words: 10 of header, then
-/// `io_sqring_offsets` (words 10..20) and `io_cqring_offsets` (20..30).
+/// `struct io_uring_params` as 30 `u32`s: 10 of header, then `io_sqring_offsets` (10..20) and `io_cqring_offsets` (20..30).
 const P_SQ_ENTRIES: usize = 0;
 const P_CQ_ENTRIES: usize = 1;
 const P_SQ_HEAD: usize = 10;
@@ -2002,9 +1651,7 @@ impl Uring {
         true
     }
 
-    /// Submit `n` and wait until `n` have completed: AzOS's submit returns
-    /// with every completion posted, and an io_uring timer completes from its
-    /// hrtimer, so waiting here is what makes the two batches the same unit.
+    /// Submit `n` and wait until `n` complete. AzOS's submit returns with completions posted, and an io_uring timer completes from its hrtimer, so the wait makes the batches the same unit.
     #[inline(always)]
     fn submit_and_wait(&self, n: u32) -> isize {
         unsafe {
@@ -2038,31 +1685,14 @@ impl Uring {
     }
 }
 
-/// Counterpart of `main.rs`'s `ioring_lanes`: `chan-call`, `sleep-until0`,
-/// and `ioring-{nop,chan,tmr} xN` for the same N, over real `io_uring`.
-///
-/// Operation by operation:
-///  * `nop`  — `IORING_OP_NOP` against AzOS's NOP entry; completes 0.
-///  * `chan` — a channel is a AzOS object; the same bytes go through a pipe
-///    instead, in one process, as AzOS's channel is written and read by one
-///    task: `IORING_OP_WRITE` of 8 bytes then `IORING_OP_READ` of 8, pairs in
-///    one batch, both completing 8. The twin, `chan-call`, is `write` +
-///    `read` on the same pipe, quoted per operation (one pair = two).
-///  * `tmr`  — `IORING_OP_TIMEOUT` with an ABSOLUTE deadline of 0 on
-///    `CLOCK_MONOTONIC`, already past, completing `-ETIME`. The twin,
-///    `sleep-until0`, is `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, 0)`.
-///    **Not the same mechanism as AzOS's**: AzOS completes a past
-///    deadline in the submit; Linux arms an hrtimer that has already expired
-///    and completes it from the timer interrupt, so this batch includes a
-///    real wait for that interrupt. That is what Linux does for this request,
-///    and the number says so rather than hiding it.
-///
-/// Every batch submits N and waits for N (`io_uring_enter(fd, N, N,
-/// GETEVENTS)`, one call), and every completion is checked, as on AzOS; a
-/// wrong one prints `FAIL rc=`. The CQ drain is inside the measurement.
+/// Twin of `main.rs` `ioring_lanes`: `chan-call`, `sleep-until0`, and `ioring-{nop,chan,tmr} xN` for the same N, over real `io_uring`.
+/// `nop`: `IORING_OP_NOP` against AzOS's NOP, completes 0. `chan`: a pipe in one process (AzOS's channel is one task), `IORING_OP_WRITE` of 8 then `IORING_OP_READ` of 8, pairs in one batch, both complete 8. Twin `chan-call` is `write`+`read` on that pipe, quoted per operation (one pair = two).
+/// `tmr`: `IORING_OP_TIMEOUT` with an absolute deadline of 0 on `CLOCK_MONOTONIC`, already past, completes `-ETIME`. Twin `sleep-until0` is `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, 0)`. Not AzOS's mechanism: AzOS completes a past deadline in the submit. Linux arms an hrtimer that has already expired and completes it from the timer interrupt, so this batch includes that wait. The number says so.
+/// Each batch submits N and waits for N (`io_uring_enter(fd, N, N, GETEVENTS)`, one call). Every completion is checked, as on AzOS. A wrong one prints `FAIL rc=`. The CQ drain is inside the measurement.
 pub fn ioring_lanes(abi: &impl Abi, floor_ns: u64) {
     use super::bench_core::{batch, ns_per_op};
-    use super::{label_n, put_i, put_u, report, IORING_BATCHES, N_IORING_OPS};
+    use super::ioring::{label_n, IORING_BATCHES, N_IORING_OPS};
+    use super::{put_i, put_u, report};
 
     let ring = match Uring::setup() {
         Ok(r) => r,
@@ -2185,17 +1815,12 @@ pub fn ioring_lanes(abi: &impl Abi, floor_ns: u64) {
     ring.destroy();
 }
 
-/// `ioring-recv`'s Linux side (`ioring_recv_lanes` in `main.rs`): the receive
-/// `companion_client` polls its link with, on a quiet bound datagram socket, as a
-/// syscall (`recv-call`) and as N `IORING_OP_RECV` entries through one
-/// `io_uring_enter` (`ioring-recv xN`). Both carry `MSG_DONTWAIT`, which makes
-/// the receive answer `-EAGAIN` at once (the AzOS call answers `0`: nothing
-/// queued) instead of arming a poll, so the two sides do the same work: look
-/// at an empty queue. Linux has no registered-buffer receive on a socket, so
-/// AzOS's `ioring-rfix` has no counterpart here.
+/// `ioring-recv` (`ioring_recv_lanes` in `main.rs`): `companion_client`'s receive poll, on a quiet bound datagram socket, as `recv-call` and as N `IORING_OP_RECV` in one `io_uring_enter` (`ioring-recv xN`).
+/// Both use `MSG_DONTWAIT`, so the receive returns `-EAGAIN` at once (AzOS answers `0`: nothing queued) instead of arming a poll. Linux has no registered-buffer socket receive, so AzOS's `ioring-rfix` has no counterpart.
 pub fn ioring_recv_lanes(abi: &impl Abi, floor_ns: u64) {
     use super::bench_core::batch;
-    use super::{label_n, put_i, put_u, report, IORING_BATCHES, N_IORING_OPS, RECV_LANE_BYTES, RECV_LANE_PORT};
+    use super::ioring::{label_n, IORING_BATCHES, N_IORING_OPS, RECV_LANE_BYTES, RECV_LANE_PORT};
+    use super::{put_i, put_u, report};
 
     const EAGAIN: i32 = -11;
     let fail = |what: &[u8], rc: i64| {
@@ -2269,8 +1894,7 @@ pub fn ioring_recv_lanes(abi: &impl Abi, floor_ns: u64) {
     ring.destroy();
 }
 
-/// `timer-periodic`'s sleep: `clock_nanosleep(CLOCK_MONOTONIC,
-/// TIMER_ABSTIME, deadline)`, restarted on `EINTR`.
+/// `timer-periodic`'s sleep: `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, deadline)`, restarted on `EINTR`.
 pub fn sleep_until_abs_ns(deadline_ns: u64) {
     let ts = Timespec {
         tv_sec: (deadline_ns / 1_000_000_000) as i64,
@@ -2287,44 +1911,28 @@ pub fn sleep_until_abs_ns(deadline_ns: u64) {
     }
 }
 
-// ── The deadline chain's Linux lanes ───────────────────────────────────────
-
-/// `sched_setattr`: the only way to enter `SCHED_DEADLINE` (glibc has no
-/// wrapper). Needs `CAP_SYS_NICE`, and Linux's own admission can refuse it
-/// (`EBUSY`).
+/// `sched_setattr`: the only way into `SCHED_DEADLINE` (glibc has no wrapper). Needs `CAP_SYS_NICE`. Admission can refuse with `EBUSY`.
 pub const SYS_SCHED_SETATTR: usize = nr(274, 314);
 
 /// `SCHED_DEADLINE`, `linux/sched.h`.
 const SCHED_DEADLINE: u64 = 6;
 
-/// Put the calling task under `SCHED_DEADLINE` with `runtime_ns` of budget per
-/// `period_ns` and a relative deadline of `deadline_ns`: `struct sched_attr`
-/// (version 0, 48 bytes) as six little-endian words (`size`, `sched_policy`,
-/// `sched_flags`, `sched_nice`, `sched_priority`, `sched_runtime`,
-/// `sched_deadline`, `sched_period`). `Err` carries the kernel's negative
-/// errno.
+/// Put the caller under `SCHED_DEADLINE`: `runtime_ns` of budget per `period_ns`, relative deadline `deadline_ns`.
+/// `struct sched_attr` version 0, 48 bytes, six little-endian words: `size`, `sched_policy`, `sched_flags`, `sched_nice`, `sched_priority`, `sched_runtime`, `sched_deadline`, `sched_period`. `Err` is the kernel's negative errno.
 pub fn set_deadline(runtime_ns: u64, deadline_ns: u64, period_ns: u64) -> Result<(), i64> {
     let attr: [u64; 6] = [48 | SCHED_DEADLINE << 32, 0, 0, runtime_ns, deadline_ns, period_ns];
-    // SAFETY: `attr` is the 48-byte `sched_attr` the call reads; pid 0 is the
-    // caller, flags 0.
+    // SAFETY: `attr` is the 48-byte `sched_attr` the call reads; pid 0 is the caller, flags 0.
     match unsafe { syscall3(SYS_SCHED_SETATTR, 0, attr.as_ptr() as usize, 0) } {
         0 => Ok(()),
         e => Err(e as i64),
     }
 }
 
-/// The Linux pair of the descriptor-form lanes, same labels as AzOS's
-/// (`vsbench_compare.sh` pairs lanes by label): `ipc-call-v2` is the pipe
-/// ping-pong of `pipe-pingpong` (8 bytes to a forked child and its answer
-/// back), `ipc-call-v2-dl` the same with the pinger under `SCHED_DEADLINE`
-/// (90 ms of budget in a 100 ms period and deadline, so a batch is not
-/// throttled). The deadline is the policy's own: nothing carries it to the
-/// child that answers, which is the point of the pair. A refusal (no
-/// `CAP_SYS_NICE`, Linux's admission) prints `could not set the scheduling
-/// policy rc=` and no number. The policy is put back to `SCHED_OTHER` after.
+/// Linux pair of the descriptor-form lanes, same labels AzOS uses (`vsbench_compare.sh` pairs by label). `ipc-call-v2` is `pipe-pingpong` (8 bytes to a forked child and the answer back). `ipc-call-v2-dl` is the same with the pinger in `SCHED_DEADLINE` (90 ms budget, 100 ms period and deadline, so a batch is not throttled).
+/// The deadline is the policy's own: nothing carries it to the answering child, which is the point. Refusal (no `CAP_SYS_NICE`, or admission) prints `could not set the scheduling policy rc=` and no number. Policy returns to `SCHED_OTHER` after.
 pub fn dl_lanes(abi: &(impl Abi + Proc + Shell), floor_ns: u64) {
-    super::pipe_pingpong_with(abi, floor_ns, b"ipc-call-v2", || Ok(()));
-    super::pipe_pingpong_with(abi, floor_ns, b"ipc-call-v2-dl", || set_deadline(90_000_000, 100_000_000, 100_000_000));
+    super::proc::pipe_pingpong_with(abi, floor_ns, b"ipc-call-v2", || Ok(()));
+    super::proc::pipe_pingpong_with(abi, floor_ns, b"ipc-call-v2-dl", || set_deadline(90_000_000, 100_000_000, 100_000_000));
     set_other();
 }
 

@@ -12,8 +12,8 @@ repo="${1:-$(cd "$(dirname "$0")/../.." && pwd)}"
 cmd() {
     printf '%s' 's="$(git rev-parse --show-toplevel)/tools/dev/merge_gate_rows.py"; if [ -f "$s" ]; then python3 "$s" '"$1"' %O %A %B %P; else git merge-file -L ours -L base -L theirs %A %O %B; fi'
 }
-git -C "$repo" config merge.gaterows.name "gate_rows.tsv: merge by row key, deps as a set (tools/dev/merge_gate_rows.py)"
+git -C "$repo" config merge.gaterows.name "gate area manifests: merge by row key, deps as a set (tools/dev/merge_gate_rows.py)"
 git -C "$repo" config merge.gaterows.driver "$(cmd --deps-union)"
-git -C "$repo" config merge.hookrows.name "compile_time_hooks.tsv: merge by row key (tools/dev/merge_gate_rows.py)"
+git -C "$repo" config merge.hookrows.name "per-area compile_time_hooks.tsv: merge by row key (tools/dev/merge_gate_rows.py)"
 git -C "$repo" config merge.hookrows.driver "$(cmd '')"
 echo "install_merge_drivers: merge.gaterows and merge.hookrows registered in $(git -C "$repo" rev-parse --git-common-dir)/config"

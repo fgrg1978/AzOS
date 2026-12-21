@@ -1,8 +1,6 @@
 AzOS
 Copyright 2026 Fernando Rodriguez
 
-This product includes software developed by Fernando Rodriguez.
-
 Licensed under the Apache License, Version 2.0 OR the GNU General Public
 License, version 2 only, at your option (SPDX: Apache-2.0 OR GPL-2.0-only).
 The license texts are in the LICENSES/ directory.
@@ -11,15 +9,72 @@ Unless required by applicable law or agreed to in writing, software
 distributed under these licenses is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
-Third-party Rust crates are fetched by Cargo from crates.io and are not
-part of this repository. Each one used by the build is licensed under
-terms that include MIT, BSD or Zlib as an option, so each can be combined
-with either license above; see each crate's own metadata (Cargo.lock lists
-them).
+Third-party material
+====================
 
-relibc, the C library of Redox OS, is built into the C programs of
-`make relibc` (see third_party/relibc in .gitmodules and userspace/lib/relibc-azos). It
-is MIT licensed, Copyright (c) 2018 Redox OS; the text is LICENSES/MIT.txt and
-travels with every C program image. It is fetched at build time, not stored
-in this repository, except for the patch that ports it
-(userspace/lib/relibc-azos/patches), which is MIT as well.
+Each component below keeps its own copyright and license. REUSE.toml states
+the license and authors of every third-party file in this repository; the
+texts of all those licenses are in LICENSES/.
+
+Rust crates (stored in this repository)
+---------------------------------------
+third_party/vendor holds the crates.io packages the build uses, unmodified
+except where third_party/VENDOR_PIN marks a package as pruned to a stub.
+third_party/ports (ripgrep, fd-find, kibi) and third_party/patches (grep,
+rustls-rustcrypto) hold packages with AzOS changes, which are licensed under
+the package's own license; third_party/ports/kibi/src/azos.rs is AzOS code
+under the AzOS license. Their licenses include MIT, Apache-2.0,
+Apache-2.0 WITH LLVM-exception, BSD-1-Clause, BSD-2-Clause, BSD-3-Clause, 0BSD,
+ISC, Zlib, Unicode-3.0, the Unlicense, LGPL-2.1-or-later and MPL-2.0, most of
+them as one choice among several. Each package directory keeps its own
+license files.
+
+Every crate compiled into an AzOS program can be used under terms that
+combine with either AzOS license: MIT, ISC, Zlib, a BSD license, 0BSD,
+Unicode-3.0 or the Unlicense, alone or as one choice. ring (Apache-2.0 AND
+ISC) and fortanix-sgx-abi (MPL-2.0) are in the tree only because lockfiles
+name them for WebAssembly and SGX targets; no AzOS program compiles them.
+
+The Rust standard library (core, alloc: MIT OR Apache-2.0, Copyright The
+Rust Project Developers) and compiler_builtins (MIT AND Apache-2.0 WITH
+LLVM-exception) are compiled into every AzOS Rust program.
+
+Source trees fetched at build time (not stored in this repository)
+------------------------------------------------------------------
+.gitmodules pins each tree to an upstream commit (third_party/MANIFEST.json);
+tools/build/third_party_fetch.sh checks it out.
+
+- BusyBox, GPL-2.0-only, Copyright the BusyBox authors. `make busybox`
+  builds it, unmodified, into BUSYBOX.ELF, a separate program, statically
+  linked with musl (MIT, Copyright (c) 2005-2020 Rich Felker, et al.) as
+  bundled by zig cc; the Linux-ABI test program LXTHR.ELF links the same
+  musl. A volume that carries BUSYBOX.ELF also carries the
+  written offer of its source (BUSYBOX.TXT) and its build configuration
+  (BUSYBOX.CFG).
+- relibc, the C library of Redox OS, MIT, Copyright (c) 2018 Redox OS. It is
+  linked into the C programs of `make relibc`. The patch that ports it
+  (userspace/lib/relibc-azos/patches) is MIT as well.
+- Limine, BSD-2-Clause, Copyright (C) 2019-2026 Mintsuki and contributors.
+  Its BOOTX64.EFI boots the x86_64 PC image, whose ESP carries Limine's
+  license as LIMINE.TXT; the netboot TFTP root and its HTTP Boot image carry
+  it the same way.
+- Linux, GPL-2.0-only (uapi headers with the Linux-syscall-note). The Linux
+  driver modules built from it, and the AzOS glue that includes its headers
+  (crates/drivers/lx/glue), are GPL-2.0-only.
+- U-Boot, GPL-2.0-or-later for most files (its Licenses/README). Built only
+  for test boots; not part of any AzOS image.
+- LVGL, MIT. Pinned; not built into any AzOS image.
+
+Other material
+--------------
+- third_party/advisory-db/advisory-db.tar.xz: a snapshot of the RustSec
+  advisory database, CC0-1.0, with advisories imported from GitHub under
+  CC-BY-4.0.
+- Device-tree fixtures derived from Linux device trees (tests/host),
+  GPL-2.0-only where REUSE.toml says so.
+
+AzOS images
+-----------
+Every AzOS volume carries this file (NOTICE.TXT), the license texts
+(LICENSES/) and THIRDPTY.TXT, the copyright and license notices of the Rust
+crates above, written by `python3 tools/lint/spdx_headers.py --notices`.

@@ -3,7 +3,6 @@
 //! The tree, the plan reader, the scratch and the failure contracts `COMPMGR.ELF`
 //! is built from, driven over a [`World`], a written view and an in-memory tree of files.
 
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/compmgr/src/tree.rs"]
 pub mod tree;
 
@@ -13,7 +12,7 @@ pub mod plan;
 #[path = "../../../../userspace/services/compmgr/src/scratch.rs"]
 pub mod scratch;
 
-#[allow(dead_code, unused_imports)]
+#[expect(dead_code, unused_imports, reason = "the component fixtures reuse the pure syscall ABI helpers")]
 #[path = "../../../../crates/core/libsys/src/pure.rs"]
 mod libsys_pure;
 
@@ -147,11 +146,9 @@ pub mod sys {
     }
 }
 
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/compmgr/src/contracts.rs"]
 pub mod contracts;
 
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/compmgr/src/request.rs"]
 pub mod request;
 
@@ -1139,7 +1136,7 @@ mod tests {
     /// **Canary.** Treat an unstartable row as a row nobody listed: CLI and
     /// DEEP start without their server.
     #[test]
-    fn an_unstartable_server_blocks_what_needs_it() {
+    fn unstartable_server_blocks_dependents() {
         let mut w = World::new();
         let mut t = load(
             "SRV.ELF on-failure es - unstartable\nCLI.ELF on-failure ec es\nDEEP.ELF on-failure - ec\nOK.ELF on-failure - -\n",
@@ -1157,7 +1154,7 @@ mod tests {
     /// A need only a refused row serves is never met: the dependent is
     /// blocked, not started as if the endpoint were the kernel's.
     #[test]
-    fn a_need_only_a_refused_row_serves_blocks_the_dependent() {
+    fn refused_sole_server_blocks_dependent() {
         let mut w = World::new();
         let mut t = load("SRV.ELF sometimes es -\nCLI.ELF on-failure - es,entropy\n", 3, &mut w);
         assert_eq!(w.count(EventKind::ViewRejected, "SRV.ELF"), 1);
@@ -1167,7 +1164,7 @@ mod tests {
     }
 
     #[test]
-    fn a_need_served_past_the_table_blocks_the_dependent() {
+    fn need_past_table_blocks_dependent() {
         let mut w = World::new();
         let mut view = String::from("CLI.ELF on-failure - elast\n");
         for i in 0..MAX_COMPONENTS - 1 {
@@ -1184,7 +1181,7 @@ mod tests {
     /// The spawn path holds a 16-byte directory and a 12-byte image: a longer
     /// image there is refused once at load, not at every spawn.
     #[test]
-    fn an_image_too_long_for_its_directory_is_refused_at_load() {
+    fn overlong_image_refused_at_load() {
         let mut w = World::new();
         let mut t = load(
             "LONGIMAG1.ELF on-failure - - /pkg/ABCDEFGHIJK\nLONGIMAG.ELF on-failure - - /pkg/ABCDEFGHIJK\nLONGIMAG2.ELF on-failure - -\n",
@@ -1199,7 +1196,7 @@ mod tests {
     /// A lazy row that ends for good is down, not exited: nothing wakes it, and
     /// what calls it is stopped and blocked.
     #[test]
-    fn a_lazy_row_that_ends_for_good_blocks_its_dependents() {
+    fn lazy_row_down_blocks_dependents() {
         let mut w = World::new();
         let mut t = load("LAZY.ELF no endpoint.lazy - lazy\nSH.ELF on-failure - endpoint.lazy\n", 3, &mut w);
         t.start_all(&mut w);
@@ -1318,7 +1315,7 @@ mod tests {
     /// **Canary.** Drop a `start = 0` row in `plan::read`: the plan still reads
     /// whole and CLI.ELF starts without its server.
     #[test]
-    fn an_unstartable_row_stays_in_a_whole_plan() {
+    fn unstartable_row_keeps_plan_whole() {
         let v = write_view(&[view_row("SRV.ELF", "es", "-", 0), view_row("CLI.ELF", "-", "es", 1)], 2, &[]);
         let r = read_view(&v);
         assert_eq!(r.got, Ok(()));
@@ -1338,7 +1335,7 @@ mod tests {
     /// A module list the server cannot be handed keeps the row, not started,
     /// and says why; a list that fits is joined with spaces.
     #[test]
-    fn a_module_list_too_long_is_kept_but_not_started() {
+    fn overlong_module_list_not_started() {
         let over = azos_limits::LX_MODULES_PER_SERVER + 1;
         let mut long = view_row("LX.ELF", "elx", "-", 1);
         long.modules = (0..over).map(|i| format!("M{i}.KO")).collect();
@@ -1360,7 +1357,7 @@ mod tests {
     /// The row index names the row a lazy wake is for: a row without one is no
     /// plan, not row 0.
     #[test]
-    fn a_row_without_its_index_is_no_plan() {
+    fn indexless_row_is_no_plan() {
         let mut row = view_row("A.ELF", "-", "-", 1);
         row.row = None;
         assert_eq!(read_view(&write_view(&[row], 1, &[])).got, Err(azos_inspect::Error::Corrupt));
@@ -1372,7 +1369,7 @@ mod tests {
     /// A scratch the manager cannot keep is one it never empties: the plan is
     /// cut and the row named.
     #[test]
-    fn a_scratch_not_kept_cuts_the_plan() {
+    fn scratch_not_kept_cuts_plan() {
         let rows = [view_row("A.ELF", "-", "-", 1), view_row("B.ELF", "-", "-", 1)];
         let r = read_view(&write_view(&rows, 2, &[("A.ELF", Some("/tmp/a")), ("B.ELF", None)]));
         assert_eq!(r.got, Ok(()));
@@ -1383,7 +1380,7 @@ mod tests {
     }
 
     #[test]
-    fn a_plan_with_fewer_rows_than_listed_is_not_whole() {
+    fn short_plan_is_not_whole() {
         let r = read_view(&write_view(&[view_row("A.ELF", "-", "-", 1)], 2, &[]));
         assert_eq!(r.got, Ok(()));
         assert!(!r.plan.whole);
@@ -1433,7 +1430,7 @@ mod tests {
     /// Names as long as tmpfs takes, three deep, are removed: only the
     /// tree's path limit bounds a name, not a smaller one of the manager's.
     #[test]
-    fn long_names_at_every_level_are_emptied() {
+    fn long_names_emptied_every_level() {
         let n = "n".repeat(63);
         let (one, two) = (format!("c/{n}"), format!("c/{n}/{n}"));
         let (three, file) = (format!("{two}/{n}"), format!("{two}/{n}/f"));
@@ -1449,7 +1446,7 @@ mod tests {
     /// A scratch as full as tmpfs can hold, in the costliest shape (only
     /// directories, part of them a chain), is emptied in one start.
     #[test]
-    fn a_full_tmpfs_is_emptied_in_one_start() {
+    fn full_tmpfs_emptied_one_start() {
         let total = azos_limits::TMPFS_MAX_FILES - 1;
         let chain = total.min(100) / 2;
         let mut owned = Vec::new();
@@ -1469,7 +1466,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_makes_a_missing_scratch_and_leaves_other_rows_alone() {
+    fn fresh_makes_missing_scratch_only() {
         files(&["d/", "d/keep"], |_| {});
         let l = list(&[("C.ELF", "/tmp/c"), ("D.ELF", "/tmp/d")]);
         assert_eq!(l.fresh(b"C.ELF"), Ok(()));
@@ -1483,7 +1480,7 @@ mod tests {
     /// **Canary** `compmgr-scratch-skip-canary`: the entry is passed over and
     /// the start goes ahead.
     #[test]
-    fn a_name_the_listing_cuts_refuses_the_scratch() {
+    fn cut_name_refuses_scratch() {
         files(&["c/", "c/a/", "c/a/planted"], |f| {
             f.cut.insert(b"c/a/planted".to_vec());
         });
@@ -1492,7 +1489,7 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_that_cannot_be_removed_refuses_the_scratch() {
+    fn unremovable_entry_refuses_scratch() {
         files(&["c/", "c/a/", "c/a/f"], |f| {
             f.stuck.insert(b"c/a/f".to_vec());
         });
@@ -1505,7 +1502,7 @@ mod tests {
 
     /// A scratch too big to empty in the work one start may take is refused.
     #[test]
-    fn the_work_of_one_emptying_is_bounded() {
+    fn emptying_work_is_bounded() {
         let names: Vec<String> = (0..5000).map(|i| format!("c/f{i}")).collect();
         let mut paths = vec!["c/"];
         paths.extend(names.iter().map(String::as_str));
@@ -1515,7 +1512,7 @@ mod tests {
     }
 
     #[test]
-    fn a_scratch_not_beneath_the_managers_directory_is_refused() {
+    fn scratch_outside_manager_dir_refused() {
         files(&[], |_| {});
         for path in ["/etc/c", "/tmp", "/tmpc"] {
             assert_eq!(list(&[("C.ELF", path)]).fresh(b"C.ELF"), Err(FsError::Denied), "{path}");
@@ -1525,7 +1522,7 @@ mod tests {
     }
 
     #[test]
-    fn make_all_names_each_scratch_it_could_not_make() {
+    fn make_all_names_unmade_scratch() {
         files(&["b/"], |_| {});
         let mut refused = Vec::new();
         list(&[("A.ELF", "/tmp/q/a"), ("B.ELF", "/tmp/b"), ("C.ELF", "/tmp/c")])

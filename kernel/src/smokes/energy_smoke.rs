@@ -1,31 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The energy row (`energy-smoke`): `-smp 2 -icount
-//! shift=0,sleep=off`, the built-in topology carrying the fake two-domain
-//! model `azos_topology::builder::FAKE_ENERGY_MODEL`. Each check ends in
-//! one verdict line only its own path prints (`[ENERGY] <check> PASS|FAIL`):
-//!
-//! * **model** — boot resolved the topology's model (not the DTB's, not none),
-//!   with exactly the declared shape: domains `cpus = 0x1 / 0x2`, 3 + 4 OPPs,
-//!   2 + 1 idle states, top capacity 1024; mode `performance`; and the seams
-//!   are still today's (`Legacy`/`Fixed`/`ShallowOnly`, invariant I4 holds with a
-//!   model present in E0–E2). Canary `energy-model-canary` (boot does not read
-//!   the topology's model): FAIL.
-//! * **refuse** — the same text with one power figure wrong (the big domain's
-//!   third OPP cheaper than its second), parsed by the SCHED.TOML parser and
-//!   resolved like boot does: refused with `PowerNotIncreasing { domain: 1,
-//!   opp: 2 }`, no model. Canary `energy-validate-canary` (validation accepts
-//!   everything): FAIL.
-//! * **util** — a task pinned to CPU 1 computes for [`BUSY_MS`]; then its
-//!   utilisation must read at least [`BUSY_MIN`] of 1024, and CPU 1's too.
-//!   It then sleeps [`IDLE_MS`]; its utilisation must read at most
-//!   [`IDLE_MAX`]. Canaries `energy-util-canary` (dispatch records the task
-//!   as not running: busy reads 0) and `energy-switchout-canary` (switch-out
-//!   leaves it running: it still reads busy after sleeping): FAIL.
-//!
-//! The run ends with `[ENERGY] cost`: timebase ticks over N calls of the
-//! switch hook and of the tick hook, as nanoseconds per call, which under
-//! `-icount shift=0` are instructions per call.
+//! Energy row (`energy-smoke`): the fake two-domain model, one `[ENERGY]` verdict per check. Under `-icount shift=0` a printed nanosecond is one instruction.
+//! Canary `energy-model-canary` (boot does not read the topology's model): FAIL.
+//! Canary `energy-validate-canary` (validation accepts everything): FAIL.
+//! Canaries `energy-util-canary` (dispatch records the task as not running: busy reads 0) and
+//! `energy-switchout-canary` (switch-out leaves it running: it still reads busy after sleeping): FAIL.
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -38,16 +17,13 @@ const CTL_PRIO: u32 = 14;
 const BUSY_PRIO: u32 = 18;
 const BUSY_MS: u64 = 300;
 const IDLE_MS: u64 = 200;
-/// A task that computes the whole window, minus what the other tasks on its
-/// CPU take, on 1024.
+/// Whole window of compute, minus the other tasks on that CPU, on a scale of 1024.
 const BUSY_MIN: u32 = 800;
-/// Four empty windows (window tracker) read 0; 200 ms is six PELT half-lives.
+/// Four empty windows read 0. 200 ms is six PELT half-lives.
 const IDLE_MAX: u32 = 50;
 const COST_CALLS: u32 = 10_000;
 
-/// `FAKE_ENERGY_MODEL` without its idle states and with the big domain's
-/// third OPP at 250 mW, below the second's 300 mW: power must rise with
-/// frequency, so validation must refuse it at exactly that OPP.
+/// `FAKE_ENERGY_MODEL` with no idle states and the big domain's third OPP at 250 mW, under the second's 300 mW. Power must rise with frequency, so this OPP is the refusal.
 const INVALID_MODEL: &[u8] = br#"
 [energy]
 mode = "performance"
@@ -93,7 +69,6 @@ fn self_idx() -> usize {
     azos_sched::idx_for_tid(azos_sched::current_task_tid()).unwrap_or(usize::MAX)
 }
 
-/// Create the controller (CPU 0) and the busy task (CPU 1).
 pub fn spawn() {
     azos_sched::task_create_affinity("energy-ctl", ctl_task, 0, CTL_PRIO, 0);
     kprintln!("[ENERGY] created energy-ctl on cpu 0");
@@ -125,8 +100,7 @@ fn check_model() {
         && d[1].idle_states().len() == if cfg!(feature = "energy-gov-smoke") { 2 } else { 1 }
         && d[1].max_capacity() == 1024
         && d[0].idle_states()[1].name() == b"retention";
-    // `energy-gov-smoke`: the balanced model opts in to E3/E4 (and declares
-    // WCET reference clocks); otherwise performance mode is today's seams.
+    // `energy-gov-smoke` opts into E3/E4 and declares WCET reference clocks. Otherwise the mode is performance and the seams are `Seams::TODAY`.
     #[cfg(not(feature = "energy-gov-smoke"))]
     let (want_mode, want_seams, wref_ok) = (EnergyMode::Performance, Seams::TODAY, d.iter().all(|x| x.wcet_ref_khz == 0));
     #[cfg(feature = "energy-gov-smoke")]
@@ -215,24 +189,10 @@ fn ctl_task(_: usize) {
     }
 }
 
-/// The balanced fake model (`energy-gov-smoke`): CPU 0 is
-/// the little domain (OPPs 160/320/480, WCET floor OPP 1 at 800 MHz), CPU 1
-/// the big one (256/512/768/1024, WCET floor OPP 1 at 1 GHz, idle states
-/// `wfi` and `retention`: exit 120 us, residency 500 us). The checks run on
-/// CPU 1, which the boot leaves quiet on both ISAs (on aarch64 the `behavior`
-/// task keeps CPU 0 busy). QEMU models no clock and no idle power: these
-/// checks see the decisions, never an effect.
-///
-/// * `gov`: quiet, the big domain sits on its WCET floor (I6), not lower; a
-///   busy burst on CPU 1 drives it from the floor to its top (schedutil); a
-///   reservation of density 0.6 on CPU 1 raises it to OPP 2
-///   (0.6 × 1024 × 1.2 = 737 > 512, I1) while CPU 1 is otherwise idle; its
-///   release brings it back to the floor. No sampled OPP of either domain is
-///   ever below its floor.
-/// * `idle`: quiet, CPU 1's idle governor picks `retention` at least once;
-///   with the reservation (relative deadline 100 us < 120 us) it never does
-///   and the RT slack limits some choices (I3); no choice ever exceeded the
-///   slack.
+/// Balanced model (`energy-gov-smoke`). CPU 0 is little (OPPs 160/320/480, WCET floor OPP 1 at 800 MHz). CPU 1 is big (256/512/768/1024, floor OPP 1 at 1 GHz, idle `wfi` and `retention`: exit 120 us, residency 500 us).
+/// Checks run on CPU 1, quiet at boot (on aarch64 `behavior` keeps CPU 0 busy). QEMU models no clock and no idle power, so these see decisions only.
+/// Quiet, the big domain stays on its WCET floor (I6). A burst drives it to the top. Density 0.6 raises it to OPP 2 (0.6 × 1024 × 1.2 = 737 > 512, I1), and release returns it to the floor. No sampled OPP goes under its floor.
+/// Quiet, CPU 1 picks `retention` at least once. A 100 us deadline is under the 120 us exit, so it never does, and slack limits some choices (I3). No choice exceeds the slack.
 #[cfg(feature = "energy-gov-smoke")]
 mod gov {
     use super::*;
@@ -273,8 +233,7 @@ mod gov {
         azos_sched::task_exit();
     }
 
-    /// Sleep `ms_` in 5 ms steps, sampling both domains' OPPs; returns the
-    /// highest OPP of the big domain seen.
+    /// Highest big-domain OPP seen while sleeping `ms_` in 5 ms steps and sampling both domains.
     fn watch(ms_: u64) -> u8 {
         let end = now() + ms(ms_);
         let mut hi = 0;

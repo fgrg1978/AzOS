@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for the receipt index (innovation B3) as the effect gate
-//! feeds it: an effect that reached its device left a receipt, one the gate
-//! refused did not, and a stop contradicts the drive before it. The index
-//! itself (cells, bounds, ages) is tested in `logger.rs`
-//! (`receipt_index_tests`); the capability side in `tests/host/cap-tests`.
-//!
 //! Each test uses a wheel of its own: the index is process state.
 
 use crate::effect_gate::{self, Class, Effect, Timing, KIND_MOTOR};
@@ -27,14 +21,10 @@ fn issue(e: &Effect) -> Result<(), effect_gate::Refusal> {
     effect_gate::issue(e, &Timing::NONE, || ((), true))
 }
 
-/// The clock `ms` milliseconds after boot.
 fn at(ms: u64) {
     beh_test_drivers::clint::set_test_time(ms * (azos_time::TIMER_FREQ / 1000));
 }
 
-/// An effect the gate let through left a receipt of its class on its device;
-/// the stop that follows is younger than the drive and contradicts it; the
-/// drive after that contradicts the stop; another wheel has none.
 /// **Canary.** Skip `receipt_note` in `commit_effect_record`: every row below
 /// finds no receipt, red.
 #[test]
@@ -60,10 +50,7 @@ fn an_issued_effect_leaves_a_receipt_and_a_stop_contradicts_a_drive() {
     beh_test_drivers::clint::clear_test_time();
 }
 
-/// An effect the ring refuses never reached its device and left no receipt:
-/// a warrant conditioned on it stays refused. **Canary.** Note the receipt
-/// before the ring's verdict in `commit_effect_record`: the refused effect
-/// leaves one, red.
+/// **Canary.** Note the receipt before the ring's verdict in `commit_effect_record`: the refused effect leaves one, red.
 #[test]
 fn a_refused_effect_leaves_no_receipt() {
     let _g = fresh();

@@ -60,6 +60,7 @@ import os
 import re
 import struct
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
@@ -109,18 +110,22 @@ NAME_RE = re.compile(r"^[A-Z0-9_]{1,8}(\.[A-Z0-9_]{1,3})?$")
 
 
 def build_bundle(priv: sigalg.Signer, epoch: int, fw_version: int, platform: int,
-                 parts: list) -> bytes:
+                 parts: list, issued: int, expires: int) -> bytes:
     """The bundle: manifest (signed) then the parts' bytes in table order.
 
-    `parts` is a list of (kind, name, bytes). Must match `Manifest::parse`
+    `parts` is a list of (kind, name, bytes); `issued` and `expires` are UTC seconds, the window the
+    device accepts the set in. Must match `Manifest::parse`
     byte-for-byte; the host suite (tests/host/pkg-tests) feeds this output to the
     installer."""
     if len(parts) > UPDATE_MAX_PARTS:
         raise ValueError(f"at most {UPDATE_MAX_PARTS} parts")
+    if not 0 <= issued < expires <= 0xFFFF_FFFF:
+        raise ValueError("the window must satisfy 0 <= issued < expires <= 2^32 - 1")
     body = bytearray()
     body += UPDATE_MAGIC
     alg_id, _, sig_len = sigalg.info(priv.alg)
     body += struct.pack("<HHIIB3xHH", UPDATE_FORMAT, alg_id, epoch, fw_version, platform, len(parts), sig_len)
+    body += struct.pack("<II", issued, expires)
     for kind, name, data in parts:
         if not NAME_RE.match(name):
             raise ValueError(f"{name!r} is not an upper-case 8.3 name")
@@ -142,6 +147,8 @@ def bundle_main(argv: list) -> int:
     p.add_argument("--epoch", type=int, required=True, help="anti-rollback epoch of the whole system")
     p.add_argument("--fw-version", type=int, required=True, help="kernel firmware version")
     p.add_argument("--platform", choices=PLATFORMS, default="qemu")
+    p.add_argument("--issued", type=int, default=None, help="UTC seconds the set is issued at (default: now)")
+    p.add_argument("--valid-days", type=int, default=30, help="days from --issued the device accepts the set")
     p.add_argument("--kernel", type=Path, required=True)
     p.add_argument("--kernel-sig", type=Path, default=None, help="default: made here with --priv")
     p.add_argument("--caps", type=Path, required=True, help="CAPS.TOM")
@@ -181,7 +188,8 @@ def bundle_main(argv: list) -> int:
     for img in a.image:
         parts.append((KIND_IMAGE, img.name.upper(), img.read_bytes()))
     try:
-        data = build_bundle(priv, a.epoch, a.fw_version, PLATFORMS[a.platform], parts)
+        issued = int(time.time()) if a.issued is None else a.issued
+        data = build_bundle(priv, a.epoch, a.fw_version, PLATFORMS[a.platform], parts, issued, issued + a.valid_days * 86400)
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

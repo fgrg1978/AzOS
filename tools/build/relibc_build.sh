@@ -15,9 +15,8 @@
 # written: it is copied to a work tree, patched with userspace/lib/relibc-azos/patches
 # and overlaid with userspace/lib/relibc-azos/overlay (our `azos` platform
 # module). The Rust target is the ISA's native spec (sdk/targets), and a C
-# program is linked with that spec's layout (tools/build/user_link_args.py --driver:
-# a static executable at the same image base and entry): no linker script. Nothing in the checkout is run
-# except through cargo, as relibc's own build would.
+# program uses the same layout and entry script as a static executable.
+# Nothing in the checkout is run except through cargo, as relibc's own build would.
 #
 # Environment:
 #   RELIBC_SRC    the checkout                    (default <repo>/third_party/relibc)
@@ -30,7 +29,8 @@
 #   RELIBC_RUSTFLAGS_TOML  the Kconfig codegen flags for <isa> as a TOML array body
 #                 (kconfig_to_cargo.py --user-rustflags --toml), set by the Makefile
 #   AZOS_PAGE_SIZE   aarch64 granule (4096, 16384, 65536); AZOS_USER_STACK_BYTES the
-#                 kernel's user stack (Kconfig USER_STACK_SIZE_KB), for x86_64's second thread
+#                 kernel's user stack (Kconfig USER_STACK_SIZE_KB): x86_64's second thread, and the
+#                 stack size a linked program asks for
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 AZOS_OUT="${AZOS_OUT:-$(python3 "$root/tools/lib/out_dir.py")}"
@@ -38,6 +38,7 @@ src="${RELIBC_SRC:-$root/third_party/relibc}"
 work="${RELIBC_WORK:-$AZOS_OUT/build/relibc-work}"
 out="${RELIBC_OUT:-$AZOS_OUT/build/relibc}"
 zig="${RELIBC_ZIG:-zig}"
+. "$root/tools/build/zig_repro.sh"
 lib="$root/userspace/lib/relibc-azos"
 cbindgen="${RELIBC_CBINDGEN:-$HOME/azos-tools/cbindgen/bin/cbindgen}"
 [ -x "$cbindgen" ] || cbindgen="$(command -v cbindgen || true)"
@@ -166,11 +167,16 @@ cc_link() {
     [ -d "$out/include" ] || die "no headers: run headers"
     local page=4096
     [ "$isa" != aarch64 ] || page="${AZOS_PAGE_SIZE:-4096}"
+    zig_repro_setup "$zig"
+    # The loader refuses a stack request above the build's maximum; the linker's default is 16 MiB.
+    local stack=()
+    [ -z "${AZOS_USER_STACK_BYTES:-}" ] || stack=(-Wl,-z,stack-size="$AZOS_USER_STACK_BYTES")
     # shellcheck disable=SC2046
-    "$zig" cc -target $(zig_target "$isa") -std=c11 -O2 -Wall -Wextra -Werror \
+    python3 "$root/tools/build/user_link_args.py" --driver "$isa" -- "$zig" cc \
+        -target $(zig_target "$isa") "${ZIG_REPRO_FLAGS[@]}" -std=c11 -O2 -Wall -Wextra -Werror \
         -D__azos__=1 -nostdinc -isystem "$out/include" -ffreestanding -fno-stack-protector -fno-pic -fno-pie -fno-builtin \
         -nostdlib -static \
-        $(python3 "$root/tools/build/user_link_args.py" --driver "$isa") -Wl,-z,max-page-size="$page" -Wl,-s \
+        -Wl,-z,max-page-size="$page" ${stack[@]+"${stack[@]}"} -Wl,-s \
         -o "$elf" "$@" "$out/$isa/lib/libc.a"
 }
 

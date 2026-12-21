@@ -34,7 +34,12 @@ asks for `--update`.
          literal other than -1 compared, matched, a match arm or returned), or
          a descriptor taken for the console (`stdio_fd`: `fd == 1`, `fd == 2`,
          `matches!(fd, 1 | 2)`; a line that tests a canary feature is exempt),
-         the POSIX module of libsys (`posix_import`: any `::posix` path or
+         the personality's names (`personality_word`: an identifier holding
+         foreign_, auxv, subreaper, set_clear_tid or getpid, or `fork`), a bare -1 from a
+         file-operations seam or an invoke handler (`bare_neg1`: `return -1`, `{ -1 }`,
+         `Err(-1)`, `=> -1` in a file that defines FileOps or an invoke function), an abi
+         field that spells a Unix concept (`abi_unix_field`: `pub uid|gid|mode|umask: ..` in
+         crates/core/abi), the POSIX module of libsys (`posix_import`: any `::posix` path or
          `posix` inside a `use path::{...}` list, whatever the crate is renamed
          to). Only the exempt compatibility crates (relibc, lxrt, linux_rt)
          and POSIX_ALLOW, the four ABI conformance and benchmark programs that
@@ -83,7 +88,7 @@ CONTROL = ["signal_state", "fork_copy", "sys_fork", "sched::foreign", "linux::"]
 DATA_TYPES = set("bBdD")
 
 SRC_RULES = {
-    "signal": r"\bsigno\b|\bSIG[A-Z0-9_]+\b",
+    "signal": r"\bsigno\b|\b(?!(?:SIGN|SIGNER_OPS|SIGN_KEX|SIGN_MSG_MAX|SIG_BYTES)\b)SIG[A-Z0-9_]+\b",
     "uid_gid": r"\b(?:e?uid|e?gid|UID|GID)\b",
     "mode_bits": r"0o7777|\bS_I[A-Z]+\b",
     "o_flags": r"\bO_[A-Z]+\b",
@@ -104,12 +109,17 @@ NATIVE_RULES = {
     "status_lit": r"(?:==|!=|=>|\breturn|\bErr\()\s*-\(?(?!1\b)\d+\b|(?<![\w)\]])-(?!1\b)\d+\s*=>",
     "stdio_fd": r"\bfd\s*==\s*[12]\b|\bmatches!\(\s*fd\s*,\s*[12]\s*\|\s*[12]\s*\)",
 }
+NATIVE_RULES["personality_word"] = (r"foreign_|auxv|subreaper|set_clear_tid|getpid|\bfork\b", re.I)
+NATIVE_RULES["bare_neg1"] = r"\breturn\s+-1\b|\{\s*-1\s*\}|\bErr\(-1\)|=>\s*-1\b"
+NATIVE_RULES["abi_unix_field"] = r"^\s*pub\s+(?:e?uid|e?gid|mode|umask)\s*:"
+ABI_SRC = "crates/core/abi/src/"
+NEG1_SCOPE = re.compile(r"\btrait\s+FileOps\b|\bimpl\b[^{;]*\bFileOps\s+for\b|\bfn\s+\w*invoke\w*\s*[(<]")
 POSIX_IMPORT = re.compile(r"::posix\b|::\{[^{}]*\bposix\b")
 POSIX_ALLOW = (
     "userspace/tests/abitest/", "userspace/tests/captest/", "userspace/tests/abichild/", "userspace/bench/vsbench/",
 )
 CANARY_LINE = re.compile(r'feature\s*=\s*"[\w-]+-canary"')
-NATIVE_RE = {k: re.compile(v) for k, v in NATIVE_RULES.items()}
+NATIVE_RE = {k: re.compile(*v) if isinstance(v, tuple) else re.compile(v) for k, v in NATIVE_RULES.items()}
 POSIX_ROOTS = ["userspace/lib/relibc-azos/overlay", "userspace/lib/linux_rt/src"]
 POSIX_RULES = {
     "raw_native": r"\bErrno\(\s*\(?\s*-|\bErrno\(\s*[a-z_]\w*\s+as\s+c_int\s*\)|\bneg\(\s*-|(?<!errno_of\()(?<!errno_from_native\()-\(?\s*[a-z_]\w*\.code\(\)",
@@ -255,7 +265,7 @@ DOC_FACTS = {"KILL_SIGNO_MAX": "crates/core/abi/src", "FD_TABLE_LEN": "crates/co
 
 
 def native_counts(root, roots=NATIVE_ROOTS):
-    """{(file, rule): lines} for the errno, Unix-verb and status-literal rules."""
+    """{(file, rule): lines} for the NATIVE_RULES and the posix_import rule."""
     out = {}
     for c in roots:
         for d, _, files in os.walk(os.path.join(root, c)):
@@ -266,13 +276,19 @@ def native_counts(root, roots=NATIVE_ROOTS):
                     continue
                 with open(p, encoding="utf-8", errors="replace") as fh:
                     code_lines = [strip_comment(line) for line in fh]
+                text = "".join(code_lines)
+                skip = set()
+                if not NEG1_SCOPE.search(text):
+                    skip.add("bare_neg1")
+                if not rel.startswith(ABI_SRC):
+                    skip.add("abi_unix_field")
                 for code in code_lines:
                     for k, rx in NATIVE_RE.items():
-                        if k == "stdio_fd" and CANARY_LINE.search(code):
+                        if k in skip or (k == "stdio_fd" and CANARY_LINE.search(code)):
                             continue
                         if rx.search(code):
                             out[(rel, k)] = out.get((rel, k), 0) + 1
-                n = 0 if rel.startswith(POSIX_ALLOW) else len(POSIX_IMPORT.findall("".join(code_lines)))
+                n = 0 if rel.startswith(POSIX_ALLOW) else len(POSIX_IMPORT.findall(text))
                 if n:
                     out[(rel, "posix_import")] = n
     return out
@@ -433,15 +449,16 @@ def self_test():
         bad.append("bss ratchet: the signal tables back in did not rise")
     with tempfile.TemporaryDirectory() as t:
         for rel, text in {
-            "crates/core/abi/src/a.rs": "pub const SIGKILL: u32 = 9;\nlet x = 128 + signo; // uid here\nconst O_CREAT: u32 = 0o100;\n",
+            "crates/core/abi/src/a.rs": "pub const SIGKILL: u32 = 9;\nlet x = 128 + signo; // uid here\nconst O_CREAT: u32 = 0o100;\nlet pending = SIGNALLED;\n",
             "crates/core/abi/src/linux_compat.rs": "pub const SIGTERM: u32 = 15;\n",
+            "crates/core/abi/src/k.rs": "let ops = op::SIGN | op::SIGN_KEX | SIGNER_OPS;\nlet sizes = (SIG_BYTES, SIGN_MSG_MAX);\n",
             "crates/core/libsys/src/lib.rs": "pub fn a() -> isize { 0 }\npub unsafe fn b(\n    x: usize,\n) -> isize { 0 }\npub fn c() -> usize { 0 }\n// pub fn d() -> isize\n",
             "crates/core/stdrt/src/n.rs": "let s = AF_INET; let m = S_IFREG | 0o7777;\nlet g = gid;\n",
         }.items():
             os.makedirs(os.path.dirname(os.path.join(t, rel)), exist_ok=True)
             open(os.path.join(t, rel), "w").write(text)
         s = src_counts(t)
-        want = {("crates/core/abi/src/a.rs", "signal"): 2, ("crates/core/abi/src/a.rs", "exit_128"): 1,
+        want = {("crates/core/abi/src/a.rs", "signal"): 3, ("crates/core/abi/src/a.rs", "exit_128"): 1,
                 ("crates/core/abi/src/a.rs", "o_flags"): 1, ("crates/core/stdrt/src/n.rs", "af_sock"): 1,
                 ("crates/core/stdrt/src/n.rs", "mode_bits"): 1, ("crates/core/stdrt/src/n.rs", "uid_gid"): 1}
         if s != want:
@@ -479,6 +496,25 @@ def self_test():
             bad.append("posix import: a native program naming libsys::posix did not rise")
         if posix_control(t) != 2:
             bad.append(f"posix control: {posix_control(t)} != 2 (lxrt and relibc imports)")
+    with tempfile.TemporaryDirectory() as t:
+        for rel, text in {
+            "crates/core/syscall/src/p.rs": "fn foreign_fork() {}\nlet a = AT_AUXV_X; let b = set_clear_tid(0);\nlet c = SYS_GETPID; fork();\nlet fine = forked + prefork;\n// subreaper\n",
+            "crates/core/syscall/src/fo.rs": "impl FileOps for K {\n  fn a(&self) -> i64 { -1 }\n  fn b(&self) -> i64 { return -1; }\n  fn c(&self) -> Result<u8, i64> { Err(-1) }\n  fn d(&self) -> i64 { -2 }\n}\n",
+            "crates/core/syscall/src/plain.rs": "fn a() -> i64 { -1 }\n",
+            "crates/core/abi/src/s.rs": "pub struct S {\n    pub uid: u32,\n    pub mode: u16,\n    pub modes: u16,\n    pub id: u32,\n}\n",
+            "kernel/src/s.rs": "pub struct S {\n    pub mode: u16,\n}\n",
+            "crates/core/syscall/src/linux_p.rs": "fn foreign_fork() {}\n",
+        }.items():
+            os.makedirs(os.path.dirname(os.path.join(t, rel)), exist_ok=True)
+            open(os.path.join(t, rel), "w").write(text)
+        n = native_counts(t)
+        want = {("crates/core/syscall/src/p.rs", "personality_word"): 3,
+                ("crates/core/syscall/src/fo.rs", "bare_neg1"): 3,
+                ("crates/core/abi/src/s.rs", "abi_unix_field"): 2}
+        if n != want:
+            bad.append(f"essence lint: {n} != {want}")
+        if not compare(n, {}, "src")[0]:
+            bad.append("essence lint: a planted violation did not rise")
     with tempfile.TemporaryDirectory() as t:
         os.makedirs(os.path.join(t, "userspace/lib/relibc-azos/overlay/src"))
         open(os.path.join(t, "userspace/lib/relibc-azos/overlay/src/a.rs"), "w").write("let r = azos_libsys::stat_at(d, n);\n")

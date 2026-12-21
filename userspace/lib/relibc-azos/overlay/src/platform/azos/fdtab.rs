@@ -1,21 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The POSIX descriptor table: small integers over native handles.
+//! Small integer fds over native handles.
 //!
-//! The native ABI has no integer descriptors; an open file, a pipe end and the
-//! console are handles (capabilities) or, for the console, a stream of the
-//! domain's log object. A C program wants `int fd`, `dup`, `dup2` and
-//! `FD_CLOEXEC`, so this layer keeps the table, in user space, exactly as the
-//! kernel decided it should (`libsys` keeps its own 8-entry table for native
-//! programs and the shell; a relibc program uses this one, seeded from it).
+//! The ABI has no integer descriptors. A file or a pipe end is a capability.
+//! The console is a stream on the domain log. C wants `int`, `dup`, `dup2`,
+//! and `FD_CLOEXEC`, so the table lives here. `libsys` keeps its own 8-entry
+//! table for native programs; a relibc process uses this one and seeds it
+//! from that.
 //!
-//! An entry is a shared `OpenFile` (a POSIX "open file description"): `dup`
-//! makes a second entry on the same one, and only the last `close` of it
-//! reaches the kernel (`SYS_CAP_CLOSE`), because the kernel has no `dup` of a
-//! file handle.
+//! An `OpenFile` is one POSIX open-file description. `dup` adds another fd on
+//! the same description. The kernel cannot dup a file handle, so only the last
+//! `close` calls `SYS_CAP_CLOSE`.
 //!
-//! A handle moved into a spawned child (`SYS_SPAWN_EX`'s lend list) is gone
-//! from this process: the `OpenFile` is marked `gone` and never closes it.
+//! A handle lent to a child (`SYS_SPAWN_EX`) is marked `gone`. This process
+//! does not close it.
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -35,19 +33,16 @@ use crate::{
     sync::Mutex,
 };
 
-/// Descriptors a process may hold. The native handle table is the real bound
-/// (`-EMFILE` from the kernel); this is the size of the integer space.
+/// Width of the integer fd space. The kernel handle table (`-EMFILE`) is the real cap.
 pub(crate) const FD_MAX: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
-    /// The console: `handle` is the stream, `STDOUT` or `STDERR` for writes
-    /// and `STDIN_STREAM` for reads.
+    /// `handle` is `STDOUT`, `STDERR`, or `STDIN_STREAM`.
     Console,
-    /// A `Cap<File>`.
+    /// A file capability.
     File,
-    /// A directory: no handle (the native ABI has none for a directory), only
-    /// the entries it had when it was opened.
+    /// Entries captured at open. The ABI has no directory handle.
     Dir,
     /// A pipe end.
     Pipe,
@@ -60,12 +55,10 @@ pub(crate) const STDIN_STREAM: u32 = 0;
 pub(crate) struct OpenFile {
     pub kind: Kind,
     pub handle: u32,
-    /// The absolute path, NUL-terminated, this description was opened by. A
-    /// report for `F_GETPATH` and nothing more: it is never resolved again, so
-    /// a rename or a replacement of the file changes what it names and not
-    /// what an operation on the descriptor acts on.
+    /// Absolute path at open, NUL-terminated. `F_GETPATH` only.
+    /// A later rename changes this report, not the object the fd acts on.
     pub opened_as: Option<Box<[u8]>>,
-    /// A directory's entries as `opendir` read them (empty for anything else).
+    /// Directory entries captured at open. Empty for every other kind.
     pub entries: Box<[DirEntry]>,
     /// `O_ACCMODE`, `O_APPEND` and `O_NONBLOCK` (`F_GETFL`).
     pub status: AtomicI32,
@@ -100,18 +93,17 @@ impl OpenFile {
         })
     }
 
-    /// The handle left this process (moved into a child): do not close it.
+    /// Lent to a child. Drop must not close it.
     pub(crate) fn mark_gone(&self) {
         self.gone.store(true, Ordering::Release);
     }
 
-    /// Does a read or write of this description return at once instead of
-    /// waiting (`O_NONBLOCK`)?
+    /// `O_NONBLOCK`: a read or write returns instead of waiting.
     pub(crate) fn nonblocking(&self) -> bool {
         self.status.load(Ordering::Relaxed) & O_NONBLOCK != 0
     }
 
-    /// Can this description be read / written, by its access mode?
+    /// Access mode allows a read.
     pub(crate) fn readable(&self) -> bool {
         self.status.load(Ordering::Relaxed) & O_ACCMODE != O_WRONLY
     }
@@ -197,9 +189,8 @@ pub(crate) fn fcntl(fd: c_int, cmd: c_int, arg: c_ulonglong) -> Result<c_int> {
         }
         F_GETFL => Ok(get(fd)?.status.load(Ordering::Relaxed)),
         F_SETFL => {
-            // Only the flags that can change after open. `O_NONBLOCK` is the
-            // description's, which dup shares: a pipe read or write picks its
-            // call by it.
+            // After open, only `O_APPEND` and `O_NONBLOCK` change.
+            // `O_NONBLOCK` sits on the description, so `dup` shares it.
             let f = get(fd)?;
             let keep = f.status.load(Ordering::Relaxed) & !(O_APPEND | O_NONBLOCK);
             f.status.store(keep | (arg as c_int & (O_APPEND | O_NONBLOCK)), Ordering::Relaxed);
@@ -210,9 +201,8 @@ pub(crate) fn fcntl(fd: c_int, cmd: c_int, arg: c_ulonglong) -> Result<c_int> {
 }
 
 pub(crate) fn pipe2(mut fildes: Out<[c_int; 2]>, flags: c_int) -> Result<()> {
-    // A pipe is a byte ring in a shared region this process maps (`libsys`'s
-    // `pipe` module); each end is a token, shared by `dup`, and its last close
-    // gives the end up.
+    // A pipe is a byte ring in a shared mapping. Each end is a token.
+    // `dup` shares it. The last close releases it.
     let ends = azos_libsys::pipe::create().map_err(|e| errno_code(e.code()))?;
     let cloexec = flags & O_CLOEXEC != 0;
     let status = flags & O_NONBLOCK;
@@ -236,13 +226,12 @@ pub(crate) fn pipe2(mut fildes: Out<[c_int; 2]>, flags: c_int) -> Result<()> {
     Ok(())
 }
 
-/// Fill the descriptors from the roles the spawner lent (`libsys` read the
-/// startup block): `In` 0, `Out` 1, `Log` 2, `Grant(n)` 3 + n, each a handle
-/// of a file or a pipe end (a token: `libsys` adopted the region the spawner
-/// shared); 1 and 2 the console where it was lent and no handle took the
-/// role. 0 is never the console: a C program reads its input from what it
-/// was lent as `In`, or has none. Two roles naming one handle (`2>&1`) share
-/// one description, so closing one does not close what the other uses.
+/// Install the roles the spawner lent. `libsys` already read the startup block.
+/// `In` is 0, `Out` is 1, `Log` is 2, `Grant(n)` is 3+n: a file handle or a
+/// pipe token whose region `libsys` adopted. If the console was lent and no
+/// handle took `Out` or `Log`, those two are the console. `In` is never the
+/// console; input is the `In` lend, or absent. Two roles on one handle
+/// (`2>&1`) share a description, so closing one leaves the other open.
 pub(crate) fn init_stdio() {
     use azos_libsys::roles::{role, Lent, Role};
     use azos_libsys::{cap_info, pipe, STDERR, STDOUT};
@@ -252,7 +241,7 @@ pub(crate) fn init_stdio() {
         let Some(r) = Role::from_linux_fd(fd) else { continue };
         let file = match role(r).map(|l| l.what) {
             None if console && matches!(r, Role::Out | Role::Log) => {
-                // The console has no read (`libsys`): its streams are writes.
+                // `libsys` console streams are write-only.
                 let stream = if r == Role::Log { STDERR } else { STDOUT };
                 OpenFile::new(Kind::Console, stream as u32, None, O_WRONLY)
             }
@@ -286,8 +275,7 @@ pub(crate) fn init_stdio() {
     }
 }
 
-/// The child's view of this table for a spawn: for each descriptor a role
-/// numbers, the description it would inherit (an entry without `FD_CLOEXEC`).
+/// What spawn would hand over: role-numbered fds that are not `FD_CLOEXEC`.
 pub(crate) fn inheritable() -> Vec<Option<Arc<OpenFile>>> {
     let t = TABLE.lock();
     (0..super::pure::CHILD_FDS)

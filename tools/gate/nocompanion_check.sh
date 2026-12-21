@@ -29,7 +29,9 @@ row "resolver: COMPANION=0 is off" expect_state off AZOS_COMPANION_DIR="$HIDDEN"
 row "companion dependency lint" bash -c 'python3 tools/lint/companion_dep_lint.py --self-test && python3 tools/lint/companion_dep_lint.py'
 row "export_kernel_consts self-test" env AZOS_COMPANION_DIR="$HIDDEN" python3 tools/build/export_kernel_consts.py --self-test
 row "export_kernel_consts writes nowhere unasked" bash -c '! python3 tools/build/export_kernel_consts.py >/dev/null 2>&1'
-row "fake_companion framing self-test" env AZOS_COMPANION_DIR="$HIDDEN" python3 tools/gate/fake_companion.py --selftest
+row "fake_companion framing self-test" env AZOS_COMPANION_DIR="$HIDDEN" python3 tools/gate/fake_companion.py --selftest-framing
+row "fake_companion pin needs no repo" bash -c 'AZOS_COMPANION_DIR="$1" python3 tools/gate/fake_companion.py --print-pin | grep -qE "^[0-9a-f]{64}$"' _ "$HIDDEN"
+row "fake_companion link self-test refuses without the repo" bash -c 'AZOS_COMPANION_DIR="$1" python3 tools/gate/fake_companion.py --selftest >/dev/null; [ $? = 4 ]' _ "$HIDDEN"
 row "link_peer refuses without the repo" bash -c 'AZOS_COMPANION_DIR="$1" python3 tools/gate/link_peer.py --selftest; [ $? = 4 ]' _ "$HIDDEN"
 row "sbom has no Python part" bash -c 'AZOS_COMPANION_DIR="$1" bash tools/gate/sbom.sh "$2" >/dev/null && ! grep -q "pkg:pypi" "$2"' _ "$HIDDEN" "$AZOS_OUT/build/nocompanion-sbom.json"
 row "canary: COMPANION=1 turns the sbom red" bash -c '! COMPANION=1 AZOS_COMPANION_DIR="$1" bash tools/gate/sbom.sh "$2" >/dev/null 2>&1' _ "$HIDDEN" "$AZOS_OUT/build/nocompanion-sbom.json"

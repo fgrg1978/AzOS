@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # config/Kconfig — the menu tree: every Kconfig topic file, in menu order
 #
-# One topic per file under config/axes (the profile axes), config/arch (ISA,
+# A topic lives beside its code or under config/axes (the profile axes), config/arch (ISA,
 # platform), config/kernel (core kernel), config/subsys (subsystems and
 # drivers, and the application domains, shown only for their USE: robot,
 # companion) and config/limits (the resource cap table). The menus are declared here;
@@ -28,7 +28,7 @@ source "config/extensions/Kconfig"
 
 menu "Robot"
     visible if USE_ROBOT
-source "config/subsys/Kconfig.robot"
+source "crates/domains/robot/Kconfig.robot"
 menu "Companion Link"
 endmenu # Companion Link
 
@@ -36,7 +36,7 @@ endmenu # Robot
 
 menu "Remote e-stop"
     visible if USE_ROBOT || USE_INDUSTRIAL
-source "config/subsys/Kconfig.estop"
+source "crates/domains/robot/Kconfig.estop"
 endmenu # Remote e-stop
 
 menu "Architecture"
@@ -53,31 +53,31 @@ source "config/limits/Kconfig.limits"
 endmenu # Resource Limits
 
 menu "Scheduler"
-source "config/kernel/Kconfig.sched"
+source "crates/core/sched/Kconfig.sched"
 endmenu # Scheduler
 
 menu "IPC and capabilities"
-source "config/kernel/Kconfig.ipc"
+source "crates/core/ipc/Kconfig.ipc"
 endmenu # IPC and capabilities
 
 menu "Synchronization"
-source "config/kernel/Kconfig.sync"
+source "crates/core/sync/Kconfig.sync"
 endmenu # Synchronization
 
 menu "Memory management"
-source "config/kernel/Kconfig.mm"
+source "crates/core/mm/Kconfig.mm"
 endmenu # Memory management
 
 menu "Kernel tasks"
-source "config/kernel/Kconfig.tasks"
+source "kernel/src/tasks/Kconfig.tasks"
 endmenu # Kernel tasks
 
 menu "Energy and thermal"
-source "config/kernel/Kconfig.energy"
+source "crates/core/energy/Kconfig.energy"
 endmenu # Energy and thermal
 
 menu "Panic and crash dump"
-source "config/kernel/Kconfig.panic"
+source "kernel/src/trap/Kconfig.panic"
 endmenu # Panic and crash dump
 
 menu "Hardening"
@@ -85,55 +85,83 @@ source "config/kernel/Kconfig.hardening"
 endmenu # Hardening
 
 menu "Live update"
-source "config/kernel/Kconfig.livepatch"
+source "kernel/src/boot/Kconfig.livepatch"
 endmenu # Live update
 
 menu "Storage"
-source "config/subsys/Kconfig.storage"
+source "crates/drivers/block/Kconfig.storage"
 endmenu # Storage
 
 menu "File systems"
-source "config/subsys/Kconfig.fs"
+source "crates/fs/Kconfig.fs"
 endmenu # File systems
 
 menu "Network"
-source "config/subsys/Kconfig.net"
+source "crates/net/stack/Kconfig.net"
 endmenu # Network
 
 menu "RPC"
-source "config/subsys/Kconfig.rpc"
+source "userspace/services/rpcsrv/Kconfig.rpc"
 endmenu # RPC
 
 menu "Network services"
-source "config/subsys/Kconfig.netsvc"
+source "kernel/src/tasks/Kconfig.ntp"
+source "userspace/services/zenohd/Kconfig.zenoh"
+source "userspace/services/ptpd/Kconfig.ptpd"
+source "userspace/services/mcpd/Kconfig.mcp"
+source "userspace/services/sshd/Kconfig.sshd"
 endmenu # Network services
 
 menu "Signed topology"
-source "config/subsys/Kconfig.topology"
+source "crates/core/topology/Kconfig.topology"
 endmenu # Signed topology
 
 menu "Secure boot"
-source "config/subsys/Kconfig.secure-boot"
+source "kernel/src/boot/Kconfig.secure-boot"
 endmenu # Secure boot
 
 menu "Entropy and TPM"
-source "config/subsys/Kconfig.entropy"
+source "kernel/src/boot/Kconfig.entropy"
 endmenu # Entropy and TPM
 
 menu "Keystore"
-source "config/subsys/Kconfig.keystore"
+source "kernel/src/boot/Kconfig.keystore"
 endmenu # Keystore
 
 menu "Application packages"
-source "config/subsys/Kconfig.packages"
+source "crates/core/pkg/Kconfig.packages"
 endmenu # Application packages
 
 menu "Ported programs"
-source "config/subsys/Kconfig.ports"
+source "third_party/ports/Kconfig"
 endmenu # Ported programs
 
 menu "Drivers"
+source "crates/drivers/net/Kconfig.nic"
+source "kernel/src/boot/Kconfig.proxy"
+source "crates/drivers/hwbus/Kconfig.hwbus"
+source "crates/drivers/wdt/Kconfig.wdt-jh7110"
+source "crates/drivers/console/Kconfig.uart"
+source "crates/drivers/pci/Kconfig.pci"
+source "crates/drivers/block/Kconfig.nvme-ahci"
+source "crates/drivers/net/Kconfig.e1000e"
+source "crates/drivers/wdt/Kconfig.wdt"
+source "crates/drivers/net/Kconfig.igc"
+source "crates/drivers/virtio/Kconfig.virtio-input-snd"
+source "crates/drivers/input/Kconfig.ps2"
+source "crates/drivers/rtc/Kconfig.rtc"
+source "crates/drivers/bus/Kconfig.spi"
+source "crates/drivers/bus/Kconfig.can"
 source "config/subsys/Kconfig.drivers"
+source "crates/core/devhost/Kconfig.wakelocks"
+source "crates/drivers/sensor/Kconfig.ads1115"
+source "crates/core/devhost/Kconfig.frame"
+source "kernel/src/tasks/Kconfig.camera"
+source "crates/drivers/gpio/Kconfig.gpio"
+source "crates/drivers/base/Kconfig.sensor"
+source "crates/domains/robot/Kconfig.sensors"
+source "crates/drivers/bus/Kconfig.i2c"
+source "crates/drivers/iommu/Kconfig.dma-iommu"
 endmenu # Drivers
 
 menu "Accelerators"
@@ -141,15 +169,15 @@ source "config/subsys/Kconfig.accel"
 endmenu # Accelerators
 
 menu "USB"
-source "config/subsys/Kconfig.usb"
+source "crates/drivers/usb/Kconfig.usb"
 endmenu # USB
 
 menu "Display and input"
-source "config/subsys/Kconfig.display"
+source "userspace/services/compositor/Kconfig.display"
 endmenu # Display and input
 
 menu "Console and login"
-source "config/subsys/Kconfig.console"
+source "crates/drivers/console/Kconfig.console"
 endmenu # Console and login
 
 menu "Linux compatibility"
@@ -161,7 +189,7 @@ source "config/axes/Kconfig.libc"
 endmenu # C library (relibc)
 
 menu "Audio"
-source "config/subsys/Kconfig.audio"
+source "userspace/services/audiod/Kconfig.audio"
 endmenu # Audio
 
 # The programs under userspace/ (board volume contents, the console program).
@@ -170,27 +198,27 @@ endmenu # Audio
 $(shell,python3 tools/build/gen_userspace_kconfig.py)
 source "config/Kconfig.userspace"
 menu "OTA Firmware Updates"
-source "config/subsys/Kconfig.ota"
+source "crates/core/ota/Kconfig.ota"
 endmenu # OTA Firmware Updates
 
 menu "Logging, tracing and inspection"
-source "config/kernel/Kconfig.trace"
+source "crates/core/trace/Kconfig.trace"
 endmenu # Logging, tracing and inspection
 
 menu "Security auditors"
-source "config/subsys/Kconfig.audit"
+source "userspace/services/audref/Kconfig.audit"
 endmenu # Security auditors
 
 menu "Lock dependency checker"
-source "config/kernel/Kconfig.lockdep"
+source "crates/core/sync/Kconfig.lockdep"
 endmenu # Lock dependency checker
 
 menu "Decision records"
-source "config/kernel/Kconfig.decisions"
+source "crates/core/decision/Kconfig.decisions"
 endmenu # Decision records
 
 menu "Effect gate and receipts"
-source "config/kernel/Kconfig.effects"
+source "crates/core/actuation/Kconfig.effects"
 endmenu # Effect gate and receipts
 
 menu "AzOS-micro (MCU kernel)"

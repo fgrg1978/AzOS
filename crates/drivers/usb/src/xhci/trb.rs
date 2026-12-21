@@ -67,7 +67,8 @@ pub const C_IDT: u32 = 1 << 6;
 pub const C_BSR_DC: u32 = 1 << 9;
 /// Data/Status: direction IN.
 pub const C_DIR_IN: u32 = 1 << 16;
-/// Isoch, first TRB: schedule the TD for the next service interval (xHCI 1.2 §6.4.1.3). TBC is bits 8:7 and TLBPC bits 19:16 of the same word.
+/// Isoch, first TRB: run the TD on the next service interval (xHCI 1.2 §6.4.1.3).
+/// TBC sits in bits 8:7 of this word, TLBPC in bits 19:16.
 pub const C_SIA: u32 = 1 << 31;
 /// Setup: transfer type, bits 17:16.
 pub const C_TRT_NONE: u32 = 0 << 16;
@@ -98,11 +99,11 @@ impl Trb {
     pub fn slot(&self) -> u8 {
         (self.control >> 24) as u8
     }
-    /// Endpoint id (DCI) of a transfer event or an endpoint command.
+    /// DCI from a transfer event or an endpoint command.
     pub fn endpoint(&self) -> u8 {
         ((self.control >> 16) & 0x1f) as u8
     }
-    /// Bytes not transferred, of a transfer event (24 bits).
+    /// Bytes a transfer event did not move (low 24 bits).
     pub fn residue(&self) -> u32 {
         self.status & 0x00ff_ffff
     }
@@ -139,12 +140,12 @@ impl Trb {
     pub fn stop_endpoint(slot: u8, dci: u8) -> Trb {
         Trb::new(ty::STOP_ENDPOINT, 0, 0, (slot as u32) << 24 | (dci as u32) << 16)
     }
-    /// Set TR Dequeue Pointer. `deq` is the TRB's bus address, `dcs` the cycle the controller must expect there.
+    /// Set TR Dequeue Pointer. `deq` is the TRB bus address. `dcs` is the cycle the controller must expect there.
     pub fn set_tr_dequeue(slot: u8, dci: u8, deq: u64, dcs: bool) -> Trb {
         Trb::new(ty::SET_TR_DEQUEUE, (deq & !0xf) | dcs as u64, 0, (slot as u32) << 24 | (dci as u32) << 16)
     }
 
-    /// Setup stage. The 8 setup bytes ride in the parameter (IDT); `data_len` selects the transfer type.
+    /// Setup stage. The 8 setup bytes ride in the parameter (IDT). `data_len` picks the transfer type.
     pub fn setup(setup: [u8; 8], data_len: u16, dir_in: bool) -> Trb {
         let trt = if data_len == 0 {
             C_TRT_NONE
@@ -155,11 +156,11 @@ impl Trb {
         };
         Trb::new(ty::SETUP, u64::from_le_bytes(setup), 8, C_IDT | trt)
     }
-    /// A data stage or one normal TRB. `td_size` is packets still to come after this TRB, capped at 31.
+    /// A data stage, or one normal TRB. `td_size` is packets still to come after this TRB, capped at 31.
     pub fn data(ty_: u8, buf: u64, len: u32, td_size: u32, flags: u32) -> Trb {
         Trb::new(ty_, buf, (len & 0x1_ffff) | (td_size.min(31) << 17), flags)
     }
-    /// Status stage. `dir_in` is the STATUS packet's direction: opposite the data stage, IN when there is none.
+    /// Status stage. `dir_in` is the STATUS packet direction: opposite the data stage, IN when there is none.
     pub fn status_stage(dir_in: bool) -> Trb {
         Trb::new(ty::STATUS, 0, 0, C_IOC | if dir_in { C_DIR_IN } else { 0 })
     }

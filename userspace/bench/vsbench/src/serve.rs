@@ -1,37 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `ipc-roundtrip` SERVER loop, shared by two binaries.
-//!
-//! This benchmark's peer is an exec'd image, not a `fork()`ed child,
-//! because a forked child can never be addressed by
-//! capability: it inherits no capability table, and an endpoint's owner is
-//! fixed when the capability is SEEDED, by image name. So the loop that used
-//! to run in `vsbench`'s own child now runs in `VSSRV.ELF`.
-//!
-//! **One source, two builds.** `userspace/bench/vssrv` pulls this file with
-//! `#[path]`, the same idiom the kernel's own files use for their host test
-//! crates. Copying the loop — or, worse, copying only `IPC_SENTINEL` — is how
-//! a benchmark's two halves start measuring different protocols, which
-//! has already happened once to this lane.
+//! The `ipc-roundtrip` server loop, one source for both binaries.
+//! The peer is an exec'd image. A forked child inherits no capability table, and an endpoint's owner is fixed at seed time by image name.
 
 use azos_libsys as sys;
 
 use crate::ipc_proto::{frame, port, ring, v2, IPC_SENTINEL};
 
-/// Serve round trips until the sentinel arrives or `bound` are served.
-///
-/// Written the way a real server is: `SYS_IPC_REPLY_ACCEPT` answers one
-/// request and takes the next in a single ring crossing, so a round trip is
-/// TWO traps (the client's call, the server's reply-and-accept) rather than
-/// three. That is seL4's `Call` + `ReplyRecv` pair, which is the figure its
-/// published IPC numbers describe; a server that replies and then accepts as
-/// two calls pays a whole extra trap per exchange for nothing.
-///
-/// **This changed what `ipc-roundtrip` measures.** The server
-/// used to reply and accept separately (3,706 instructions per round trip at
-/// one hart, 4,021 before the TID lookup change). Recorded here,
-/// because a lane that quietly measures a different protocol is how a "win"
-/// is born.
+/// Serve until the sentinel or `bound` exchanges.
+/// `SYS_IPC_REPLY_ACCEPT` answers one request and takes the next in one crossing, so a round trip is two traps. Reply and accept as two calls would add a trap the published numbers do not include.
 pub fn serve_loop(bound: u64) -> ! {
     let mut served = 0u64;
     // A request already taken by the previous `reply_accept`.
@@ -40,20 +17,14 @@ pub fn serve_loop(bound: u64) -> ! {
         let req = match next.take() {
             Some(r) => r,
             None => match sys::ipc::accept() {
-                // `delivered == false` means the kernel did not copy the
-                // payload out, so `words` is undefined -- not zero, not
-                // stale. Replying would answer with garbage, so drop it and
-                // let the client's own failure path report it.
+                // `delivered == false`: the kernel did not copy the payload, so `words` is undefined. Drop it. The client's own failure path reports it.
                 Some(r) if r.delivered => r,
-                // No caller waiting yet. Yield rather than spin: a spin here
-                // would be charged to the client as latency.
+                // Nobody is waiting. A spin here would be charged to the client as latency.
                 _ => { sys::yield_now(); continue; }
             },
         };
         let w = req.words[0];
-        // The ring lanes. The capability to the ring's page arrived
-        // with this call (moved, `a5`); map it, answer, serve the ring until
-        // the client stops it, then take fast calls again.
+        // Ring lanes. The page capability arrived moved, in `a5`. Map it, answer, serve until the client stops, then take fast calls again.
         if w == ring::RING_SETUP {
             let va = sys::shm_map_typed(req.moved_cap);
             let first = if va > 0 { w.wrapping_add(1) } else { va as u64 };
@@ -84,31 +55,23 @@ pub fn serve_loop(bound: u64) -> ! {
             continue;
         }
         let answer = [w.wrapping_add(1), 0, 0, 0];
-        // Answer the sentinel before leaving, so the client's last call
-        // completes instead of failing on a vanished peer. It takes the
-        // plain reply: nothing follows it.
+        // Answer the sentinel before leaving, or the client's last call fails on a vanished peer. Plain reply: nothing follows it.
         if w == IPC_SENTINEL {
             let _ = sys::ipc::reply(req.handle, answer);
             break;
         }
         served += 1;
-        // `Ok(Some)` carries the next request. `Ok(None)`: replied, but
-        // nothing arrived in the bounded wait. `Err`: the reply reached no
-        // one and nothing was accepted; either way the loop's own `accept`
-        // is the way to the next request.
+        // `Ok(Some)` is the next request. `Ok(None)` replied and the bounded wait was empty. `Err` reached nobody. Either miss falls through to `accept`.
         if let Ok(Some(r)) = sys::ipc::reply_accept(req.handle, answer) {
             if r.delivered { next = Some(r); }
         }
     }
     sys::exit(0);
-    #[allow(unreachable_code)]
+    #[expect(unreachable_code, reason = "The server entry keeps a fallback after the exit syscall")]
     loop {}
 }
 
-/// The server side of the descriptor-form lanes: accept with a `MsgDesc`,
-/// answer `w + 1` with `SYS_IPC_REPLY`, until `V2_END`. The reply and the
-/// next accept are two calls here (the descriptor form has no reply-and-accept),
-/// which is what the lanes price. A poll with nothing queued yields.
+/// Descriptor-form lanes until `V2_END`. Reply and the next accept are two calls. That is what these lanes price. An empty poll yields.
 fn v2_serve() {
     use azos_abi::ipc_msg::{MsgDesc, MSG_VERSION};
     loop {
@@ -127,10 +90,7 @@ fn v2_serve() {
     }
 }
 
-/// The server side of `ipc-roundtrip-port`: the runtime on a port with only
-/// this server's calls bound, answering `w + 1` until `PORT_END`. A port
-/// that cannot be made or bound says so and serves nothing: the client's
-/// calls then reach the ordinary loop again.
+/// `ipc-roundtrip-port`: answer `w + 1` until `PORT_END`. A port that cannot be made or bound serves nothing, and the client's calls fall back to the ordinary loop.
 fn port_serve() {
     use azos_srv::sys::Port;
     struct Echo {
@@ -162,7 +122,7 @@ fn port_serve() {
     }
 }
 
-/// The server side of the ring lanes: pop requests, answer as the tag says.
+/// Ring lanes: pop a request and answer as its tag says.
 fn ring_serve(base: usize) {
     let req = sys::SpscRing { base, cap: ring::RING_CAP };
     let resp = sys::SpscRing { base: base + ring::RING_RESP_OFFSET, cap: ring::RING_CAP };
@@ -191,11 +151,7 @@ fn ring_serve(base: usize) {
     }
 }
 
-// ── The driver-request A/B (SHMRING) ─────────────────────────────
-
-/// The producer of the frame-stream lane: `n` frames, sleeping on the tail
-/// whenever the ring is full (a ring-3 producer may wait; the kernel's never
-/// does), then a stats frame with this side's `(waits, wakes)`.
+/// Frame-stream producer: `n` frames, sleeping on a full ring (ring 3 may wait, the kernel producer never does), then a stats frame of this side's `(waits, wakes)`.
 fn frame_produce(mut p: sys::BytesProducer, n: u64) {
     let mut st = sys::RingStats::default();
     let mut i = 0u64;
@@ -224,7 +180,7 @@ fn frame_produce(mut p: sys::BytesProducer, n: u64) {
     }
 }
 
-/// This task's hart, slot 4 of `DOMAIN_TASKINFO` (as `vsbench`'s `current_cpu`).
+/// This task's hart: slot 4 of `DOMAIN_TASKINFO`.
 fn hart() -> u64 {
     let mut buf = [0u8; sys::TASKINFO_BYTES];
     if sys::taskinfo(&mut buf) != Ok(sys::TASKINFO_BYTES) { return u64::MAX; }

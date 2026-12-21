@@ -12,6 +12,18 @@ pub const LEDGER_MAX: usize = 32;
 
 pub const TOKEN_HEX_MAX: usize = 2 * TOKEN_MAX;
 
+const ROOT_LABEL: &[u8] = b"azos-mcpd warrant root v2";
+
+/// Mix a fresh nonce into the service secret on every bridge start.
+pub fn boot_root(node: &impl azos_crypto::noise::StaticDh, nonce: &[u8; 32]) -> Option<[u8; 32]> {
+    let mut label = [0u8; ROOT_LABEL.len() + 32];
+    label[..ROOT_LABEL.len()].copy_from_slice(ROOT_LABEL);
+    label[ROOT_LABEL.len()..].copy_from_slice(nonce);
+    let root = azos_rpc::keys::derive(node, &label);
+    azos_crypto::ct::secure_zero(&mut label);
+    root
+}
+
 /// The root secret the principals' keys derive from. Wiped when dropped.
 pub struct Keys {
     root: [u8; 32],

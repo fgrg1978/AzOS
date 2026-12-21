@@ -21,6 +21,15 @@ azos_dma = { path = "../dma" }
 azos_drvkit = { path = "../kit" }
 
 [features]
+# Host canary only: a strict domain defers its flushes like a lazy one
+# (`strict_unmap_flushes_at_once` goes red).
+lazy-always-canary = []
+# Host canary only: a lazy domain never closes its batch (`lazy_batch_flushes_when_full` goes red).
+batch-unbounded-canary = []
+# Host canary only: owed flushes do not keep a domain from reading empty (`owed_flush_blocks_empty` goes red).
+owed-empty-canary = []
+# Host canary only: a successful flush leaves the owed count (`next_map_pays_owed_flush` goes red).
+owed-kept-canary = []
 # Gate canary only: registers past the mapped window are accessed anyway.
 vtd-window-canary = []
 # Host canary only: `IoDomain::is_empty` answers true with mappings in the
@@ -37,5 +46,14 @@ map-keeps-frames-canary = []
 attach-assumed-canary = []
 # Canary: a domain is noted as translating before the unit took it.
 translate-assumed-canary = []
-# Host canary only: the storage drivers are never given a translating domain, whatever Kconfig says.
-storage-pass-through-canary = []
+# Canary: a driver that declares it maps all its DMA is placed as one that hands the device physical addresses.
+declared-dma-ignored-canary = []
+# Canary: a function with a domain starts in pass-through until its driver enables it, although the build fails closed
+# (`a_domain_starts_blocked` goes red).
+translate-starts-open-canary = []
+# Host canary only: a function no domain confines passes through although the build fails closed
+# (`unconfined_is_blocked_failing_closed` goes red).
+fail-closed-ignored-canary = []
+# Canary: AMD-Vi blocks with Mode 0, which QEMU takes as pass-through
+# (`amd_dte_vectors` and `amd_blocks_every_device_it_was_not_told_about_and_never_passes_through_zero` go red).
+amd-block-mode-zero-canary = []

@@ -13,8 +13,16 @@ description = "Host-side tests for azos_seclog: the sealed security log's chain,
 azos_seclog = { path = "../../../crates/core/seclog" }
 # The ring the pass reads (azos_seclog::pass).
 azos_rings = { path = "../../../crates/core/rings" }
+# The measured boot the replay recomputes (azos_crypto::measure) and the rule its records carry.
+azos_crypto = { path = "../../../crates/core/crypto" }
+azos_decision = { path = "../../../crates/core/decision" }
+azos_limits = { path = "../../../crates/core/limits" }
 # The forensic tool, over files written as logd writes them.
 seclog_verify = { path = "../../../tools/forensic/seclog_verify" }
+
+[[bin]]
+name = "seclog_verify"
+path = "../../../tools/forensic/seclog_verify/src/main.rs"
 
 [dev-dependencies]
 azos_fuzz_replay = { path = "../fuzz-replay" }
@@ -36,3 +44,4 @@ canary-classes-known-only = ["azos_seclog/canary-classes-known-only"]
 canary-backend-3-unnamed = ["azos_seclog/canary-backend-3-unnamed"]
 canary-no-external-check = ["seclog_verify/canary-no-external-check"]
 canary-receipts-all-chained = ["seclog_verify/canary-receipts-all-chained"]
+canary-no-boot-digest-check = ["seclog_verify/canary-no-boot-digest-check"]

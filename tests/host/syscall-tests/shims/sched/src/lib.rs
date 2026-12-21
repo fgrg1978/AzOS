@@ -349,6 +349,10 @@ pub mod rt {
     pub fn reserve(_idx: usize, _r: Reservation) -> Result<usize, Refusal> {
         Ok(0)
     }
+    pub fn declare_and_enter(idx: usize, level: u32, _runtime_us: u64, _period_us: u64) -> Result<usize, Refusal> {
+        set_base_priority(idx, level);
+        Ok(0)
+    }
     /// A task's slot is its tid here (`idx_for_tid`).
     pub fn set_base_priority(idx: usize, prio: u32) {
         super::set_base(idx as u32, prio);
@@ -449,6 +453,24 @@ pub fn shim_set_realtime(tid: u32, rt: bool) {
 /// Is `tid` a real-time thread (`scheduler::thread_is_realtime`)?
 pub fn thread_is_realtime(tid: u32) -> bool {
     REALTIME_TASKS.lock().unwrap().contains(&tid)
+}
+
+static GUARANTEED_TASKS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// Test-only control surface: give `tid` a reservation or a declared budget
+/// (`scheduler::thread_has_guarantee`).
+pub fn shim_set_guarantee(tid: u32, on: bool) {
+    shim_assert_serial("shim_set_guarantee");
+    let mut v = GUARANTEED_TASKS.lock().unwrap();
+    v.retain(|&t| t != tid);
+    if on {
+        v.push(tid);
+    }
+}
+
+/// Does `tid` hold a reservation or a declared budget (`scheduler::thread_has_guarantee`)?
+pub fn thread_has_guarantee(tid: u32) -> bool {
+    GUARANTEED_TASKS.lock().unwrap().contains(&tid)
 }
 
 /// Test-only control surface: mark the current task `mem = "locked"`.
@@ -628,6 +650,11 @@ pub fn task_domain(idx: usize) -> u32 {
     TASK_DOMAINS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(x, _)| *x as usize == idx).map_or(0, |&(_, k)| k)
 }
 
+/// Mirrors `azos_sched::tid_domain`: `None` for a task in no domain.
+pub fn tid_domain(tid: u32) -> Option<u32> {
+    idx_for_tid(tid).map(task_domain).filter(|&k| k != domain::NONE)
+}
+
 /// Mirrors `azos_sched::domain_shared` as `shims/ipc_sched` answers it: no
 /// task is a member of a shared Domain in this world (the exit write-back of a
 /// file mapping runs for every task).
@@ -656,15 +683,23 @@ pub fn try_task_create_affinity(
     name: &str,
     _entry_fn: fn(usize),
     _arg: usize,
-    _priority: u32,
+    priority: u32,
     _affinity: i8,
 ) -> Option<usize> {
     if SPAWN_REFUSED.load(Ordering::SeqCst) {
         return None;
     }
+    LAST_SPAWN_PRIORITY.store(priority, Ordering::SeqCst);
     let mut v = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
     v.push(name.to_string());
     Some(v.len())
+}
+
+static LAST_SPAWN_PRIORITY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Test-only: the priority [`try_task_create_affinity`] last created a task at.
+pub fn shim_last_spawn_priority() -> u32 {
+    LAST_SPAWN_PRIORITY.load(Ordering::SeqCst)
 }
 
 /// Mirrors `azos_sched::tid_for_idx`: the TID of the task in slot `idx`.
@@ -846,6 +881,18 @@ pub fn task_exit_with_code(code: i32) -> ! {
     shim_assert_serial("exit");
     EXIT_CODES.lock().unwrap_or_else(|e| e.into_inner()).push(code);
     panic!("{TASK_EXIT_MARKER}: code={code}");
+}
+
+/// Mirrors `azos_sched::task_exit`: a task that returns from its body exits with 0.
+pub fn task_exit() -> ! {
+    task_exit_with_code(0)
+}
+
+/// Mirrors `azos_sched::wait`: only `task_block` is named by a caller in this crate.
+pub mod wait {
+    pub fn task_block(reason: crate::WaitReason) {
+        crate::task_block(reason)
+    }
 }
 
 /// Test-only control surface: every code passed to [`task_exit_with_code`]
@@ -1060,7 +1107,7 @@ pub fn update_user_brk(addr: u64) -> u64 {
 // modules below are what that file reaches for: `filter.rs` itself, and the
 // current task's filter held in a static instead of a TCB slot.
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The scheduler shim shares filter types without every scheduling path")]
 #[path = "../../../../../../crates/core/sched/src/filter.rs"]
 pub mod filter;
 
@@ -1177,6 +1224,11 @@ pub mod scheduler {
     static BASE_PRIO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(20);
     pub fn current_task_base_priority() -> u32 {
         BASE_PRIO.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// Mirrors `scheduler::task_base_priority`: the base priority given to `tid`,
+    /// not [`crate::task_priority`]'s fixed effective one.
+    pub fn task_base_priority(tid: u32) -> Option<u32> {
+        Some(crate::base_priority_of(tid))
     }
     pub fn shim_set_base_priority(p: u32) {
         crate::shim_assert_serial("shim_set_base_priority");
@@ -1336,7 +1388,6 @@ pub mod scheduler {
     }
 }
 
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/caps/src/seccomp.rs"]
 pub mod seccomp;
 
@@ -1609,7 +1660,6 @@ pub use scheduler::set_current_syscall_filter;
 // the kernel's `azos_sched` re-exports it. It is a
 // 16-slot process-global table with no reset, so the tests that use it
 // register only what they need and read back by the id they were given.
-#[allow(dead_code)]
 #[path = "../../../../../../crates/core/sched/src/driver.rs"]
 pub mod driver;
 

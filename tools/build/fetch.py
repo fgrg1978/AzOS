@@ -3,13 +3,14 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 """Everything the build needs from outside the checkout: fetch it, check it, move a pin.
 
+    fetch.py bootstrap [--dry-run]
     fetch.py fetch [--config-only [--config FILE]] [--companion]  (COMPANION_OPTIONAL=1 in the environment adds the optional companion packages) [--dry-run]
     fetch.py check [--offline]
     fetch.py update <tree> [<tag-or-commit>]
     fetch.py self-test
 
-`make build` never downloads. `make fetch` is the one place that does (network
-here only): every pinned third-party tree (tools/build/third_party_fetch.sh), the
+`make build` stays offline. `make bootstrap` prepares only pinned inputs.
+`make fetch` also handles rolling host dependencies: every third-party tree (tools/build/third_party_fetch.sh), the
 pinned Rust toolchain with its components, the host tools the recipes call
 (Homebrew on macOS; on Linux the apt/dnf line is printed and not run), the
 pinned cargo tools, the Python packages in a venv under $AZOS_OUT, the RustSec
@@ -25,6 +26,7 @@ import json
 import os
 import re
 import shutil
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -32,6 +34,8 @@ import datetime
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."))
 HOME = os.path.expanduser("~")
+if sys.argv[1:] == ["bootstrap", "--dry-run"]:
+    sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(ROOT, "tools/lint"))
 sys.path.insert(0, os.path.join(ROOT, "tools/lib"))
 import third_party_versions as tpv  # noqa: E402  (the pin/CVE parsing is its own)
@@ -80,7 +84,7 @@ INVENTORY = [
          provides=["cargo", "rustc", "llvm-objcopy", "llvm-objdump", "llvm-nm", "llvm-readelf", "llvm-readobj", "llvm-strip", "llvm-size", "llvm-cov", "llvm-profdata", "llvm-tools", "llvm-ar", "rust-lld", "ld.lld"]),
     dict(id="zig", cat="build", kind="pkg", pkg=pkg("zig"), provides=["zig"],
          used="make busybox, make relibc (C compiler and linker: tools/build/busybox_cc.sh, relibc_cc.sh)",
-         pinned="the formula's current release", source="https://ziglang.org (Homebrew zig)", sum="-"),
+         pinned="0.17.0 (tools/build/zig_repro.sh refuses any other)", source="https://ziglang.org (Homebrew zig)", sum="-"),
     dict(id="qemu", cat="build", kind="pkg", pkg=pkg("qemu", "qemu-system-misc qemu-system-arm qemu-system-x86 qemu-utils", "qemu-system-riscv qemu-system-aarch64 qemu-system-x86 qemu-img"),
          provides=["qemu-system-riscv64", "qemu-system-riscv32", "qemu-system-aarch64", "qemu-system-x86_64", "qemu-img"],
          used="make qemu*, the gate's QEMU scenarios (mk/vars.mk, mk/qemu.mk); the formula also carries the edk2 and OpenSBI firmware",
@@ -411,12 +415,16 @@ def status(root, it):
         gone = [f for f in it["files"] if not any(os.path.exists(os.path.join(d, f)) for d in dirs)]
         return "ok" if not gone else "missing " + ",".join(gone)
     if k == "cargo":
-        exe = which(it["provides"][0])
+        tool = it["provides"][0]
+        exe = None
+        if it["root"]:
+            exe = shutil.which(os.path.expanduser(os.path.join(it["root"], "bin", tool)))
+        exe = exe or which(tool)
         if not exe:
             return "missing"
         if it["version"]:
             rc, out = sh(exe, "--version")
-            return "ok" if it["version"] in out else f"wrong version ({out})"
+            return "ok" if rc == 0 and out.split()[:2] == [it["crate"], it["version"]] else f"wrong version ({out})"
         return "ok"
     if k == "pip":
         if "requirements" in it:
@@ -485,6 +493,92 @@ def pkg_manager_line(missing_items):
     if shutil.which("apt-get"):
         return taps, ["sudo", "apt-get", "install", *names]
     return taps, ["sudo", "dnf", "install", *names]
+
+
+def cmd_bootstrap(root, dry):
+    pins = manifest(root)
+    channel, components = toolchain_spec(root)
+    if not re.fullmatch(r"nightly-\d{4}-\d{2}-\d{2}", channel):
+        print("bootstrap: rust-toolchain.toml must pin a dated nightly", file=sys.stderr)
+        return 1
+    if not dry:
+        if "Mobile Documents" in os.path.realpath(root):
+            print("bootstrap: use a worktree outside iCloud Drive", file=sys.stderr)
+            return 1
+        errors = tpv.check_manifest(root, pins, check_checkout=False)
+        if errors:
+            print("\n".join(errors), file=sys.stderr)
+            return 1
+
+    def execute(label, argv, present):
+        try:
+            if not dry and present():
+                print(f"{label}: already OK")
+                return True
+            print(label, flush=True)
+            if dry:
+                print("  $ " + shlex.join(argv))
+                return True
+            return run(argv, cwd=root) == 0
+        except OSError as err:
+            print(f"bootstrap: {err}", file=sys.stderr)
+            return False
+
+    if dry:
+        print("Bootstrap plan (fetch missing inputs):")
+    for t in pins["trees"]:
+        name = t["name"]
+        label = f"third_party/{name}: {t['upstream']} {t['commit']}"
+        if t["tag"]:
+            label += f" ({t['tag']})"
+        if name == "relibc":
+            label += " and its pinned dlmalloc-rs"
+        if not execute(label, ["bash", "tools/build/third_party_fetch.sh", name],
+                       lambda: bootstrap_tree_ready(root, name)):
+            return 1
+
+    for it in INVENTORY:
+        kind = it["kind"]
+        if kind == "rustup":
+            argv = ["rustup", "toolchain", "install", channel, "--profile", "minimal"]
+            for component in components:
+                argv += ["-c", component]
+            pin = channel
+        elif kind == "cargo" and it["cat"] in ("build", "gate") and it["version"]:
+            # The explicit bootstrap may download this locked tool while builds stay offline.
+            argv = cargo_install_argv(it, [f"+{channel}", "--config", "net.offline=false"])
+            pin = it["version"]
+        elif kind == "container":
+            argv = ["bash", "tools/build/lx_kbuild/run.sh", "bootstrap-image"]
+            pin = pinned_sum(root, it)
+        else:
+            if it["cat"] in ("build", "gate", "manual") and kind not in ("advisory", "vsbench"):
+                print(f"{it['id']}: outside the pinned fetch set ({it['pinned']})")
+            continue
+        if not execute(f"{it['id']}: {pin}", argv,
+                       lambda: kind != "container" and status(root, it) == "ok"):
+            return 1
+    return 0
+
+
+def bootstrap_tree_ready(root, name):
+    if tree_state(root, name) != "ok":
+        return False
+    if name == "relibc":
+        path = os.path.join(root, "third_party", name)
+        rc, output = sh("git", "-C", path, "submodule", "status", "--", "dlmalloc-rs")
+        # A leading +, - or U marks a wrong, uninitialized or conflicted submodule.
+        return rc == 0 and re.match(r"^[0-9a-f]{40} ", output) is not None
+    return True
+
+
+def cargo_install_argv(it, cargo_options=()):
+    argv = ["cargo", *cargo_options, "install", it["crate"], "--locked"]
+    if it["version"]:
+        argv += ["--version", "=" + it["version"]]
+    if it["root"]:
+        argv += ["--root", os.path.expanduser(it["root"])]
+    return argv
 
 
 # ── fetch ────────────────────────────────────────────────────────────────────────────
@@ -567,12 +661,7 @@ def install(root, it, dry):
             argv += ["-c", c]
         rc = run(argv, dry)
     elif k == "cargo":
-        argv = ["cargo", "install", it["crate"], "--locked"]
-        if it["version"]:
-            argv += ["--version", "=" + it["version"]]
-        if it["root"]:
-            argv += ["--root", os.path.expanduser(it["root"])]
-        rc = run(argv, dry)
+        rc = run(cargo_install_argv(it), dry)
     elif k == "pip":
         rc = install_pip(root, it, dry)
     elif k == "advisory":
@@ -814,6 +903,9 @@ def self_test():
     vs["files"].pop()
     assert len({it["id"] for it in INVENTORY}) == len(INVENTORY)
     assert re.match(r"^nightly-\d{4}-\d{2}-\d{2}$", subprocess.run(["sh", os.path.join(root, "tools/lib/rust_channel.sh")], capture_output=True, text=True).stdout.strip())
+    from test_bootstrap import run_tests
+    if not run_tests():
+        return 1
     print("fetch self-test ok")
     return 0
 
@@ -825,6 +917,11 @@ def main(argv):
     cmd, rest = argv[0], argv[1:]
     if cmd == "self-test":
         return self_test()
+    if cmd == "bootstrap":
+        if rest not in ([], ["--dry-run"]):
+            print("usage: fetch.py bootstrap [--dry-run]", file=sys.stderr)
+            return 2
+        return cmd_bootstrap(ROOT, bool(rest))
     if cmd == "fetch":
         cfg = rest[rest.index("--config") + 1] if "--config" in rest else ".config"
         return cmd_fetch(ROOT, "--config-only" in rest, cfg, "--dry-run" in rest, "--companion" in rest)

@@ -1,24 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Signal delivery's pure half: what a Linux task's
-//! signal frame looks like on each ISA, the default action of each signal,
-//! the `sigaction` flags the personality honours, and the console's
-//! canonical line discipline.
+//! Signal frames, default actions, the `sigaction` flags the personality honours, and the console line discipline. No I/O.
 //!
-//! Layouts are musl's (`arch/riscv/bits/signal.h`,
-//! `arch/aarch64/bits/signal.h`, `include/signal.h`), measured with the
-//! toolchain BusyBox is built with: `ucontext_t` is 960 bytes on riscv64 and
-//! 4560 on aarch64, `uc_sigmask` at 40 and `uc_mcontext` at 176 on both;
-//! `siginfo_t` is 128 bytes. `tests/host/linux-abi-tests` pins them.
-//!
-//! The frame a handler is entered with is Linux's `rt_sigframe`: a
-//! `siginfo_t`, then a `ucontext_t` (aarch64 adds a 16-byte frame record
-//! after it). `sp` points at the `siginfo_t`; `a0`/`x0` is the signal,
-//! `a1`/`x1` the `siginfo_t`, `a2`/`x2` the `ucontext_t`. The handler returns
-//! to the restorer: on aarch64 the `sa_restorer` musl passes
-//! (`SA_RESTORER`), on riscv64 (which has no `SA_RESTORER`) the kernel's
-//! own sigreturn page. `rt_sigreturn` reads the `ucontext_t` back from the
-//! same place.
+//! Layouts are musl's (`arch/riscv/bits/signal.h`, `arch/aarch64/bits/signal.h`, `include/signal.h`), measured with the BusyBox toolchain. `ucontext_t` is 960 bytes on riscv64 and 4560 on aarch64. `uc_sigmask` is at 40 and `uc_mcontext` at 176 on both. `siginfo_t` is 128. `tests/host/linux-abi-tests` pins those sizes.
+//! A Linux `rt_sigframe` is `siginfo_t`, then `ucontext_t`. aarch64 adds a 16-byte frame record. `sp` points at the `siginfo_t`. `a0`/`x0` is the signal, `a1`/`x1` the `siginfo_t`, `a2`/`x2` the `ucontext_t`. aarch64 returns to `sa_restorer` (`SA_RESTORER`). riscv64 has no `SA_RESTORER` and returns to the kernel sigreturn page. `rt_sigreturn` reads that `ucontext_t` back.
 
 use crate::Arch;
 
@@ -57,15 +42,11 @@ pub const UNBLOCKABLE: u64 = bit(crate::sig::SIGKILL) | bit(crate::sig::SIGSTOP)
 /// What a signal does with no handler installed (`SIG_DFL`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DefaultAction {
-    /// End the task with exit code `128 + signo` (what `abitest` already
-    /// proves for a native kill). Core-dumping signals end it the same way:
-    /// no core is written.
+    /// End the task with exit code `128 + signo`. Core-dumping signals end the same way. No core is written.
     Terminate,
     /// Discarded.
     Ignore,
-    /// Stop and continue: there is no job control here (no process groups
-    /// in the POSIX subset), so these are discarded, and recorded as
-    /// every delivery is.
+    /// Stop and continue. This subset has no process groups, so job-control signals are discarded. They are still recorded.
     StopIgnored,
 }
 
@@ -86,8 +67,7 @@ pub const SIGINFO_SIZE: usize = 128;
 pub const UC_SIGMASK: usize = 40;
 /// `ucontext_t.uc_stack.ss_flags`.
 pub const UC_STACK_FLAGS: usize = 24;
-/// `ucontext_t.uc_mcontext` (both ISAs: 16-byte aligned after a 128-byte
-/// `sigset_t`).
+/// `ucontext_t.uc_mcontext` (both ISAs: 16-byte aligned after a 128-byte `sigset_t`).
 pub const UC_MCONTEXT: usize = 176;
 /// `SS_DISABLE`: no alternate stack.
 pub const SS_DISABLE: u32 = 2;
@@ -99,8 +79,7 @@ pub const RV_MC_FP: usize = 256;
 
 /// aarch64: `sizeof(ucontext_t)`.
 pub const A64_UC_SIZE: usize = 4560;
-/// aarch64 `mcontext_t` offsets: `regs[31]`, `sp`, `pc`, `pstate`,
-/// `__reserved` (where the `fpsimd_context` record goes).
+/// aarch64 `mcontext_t` offsets: `regs[31]`, `sp`, `pc`, `pstate`, `__reserved` (where the `fpsimd_context` record goes).
 pub const A64_MC_REGS: usize = 8;
 pub const A64_MC_SP: usize = 256;
 pub const A64_MC_PC: usize = 264;
@@ -111,8 +90,7 @@ pub const FPSIMD_MAGIC: u32 = 0x4650_8001;
 pub const FPSIMD_SIZE: u32 = 528;
 /// aarch64: the frame record `{fp, lr}` after the `ucontext_t`.
 pub const A64_FRAME_RECORD: usize = 16;
-/// aarch64 PSTATE bits a sigreturn may restore: N, Z, C, V. Everything else
-/// is forced to EL0t with interrupts unmasked, whatever the frame says.
+/// aarch64 PSTATE bits a sigreturn may restore: N, Z, C, V. Everything else is forced to EL0t with interrupts unmasked, whatever the frame says.
 pub const A64_PSTATE_USER_MASK: u64 = 0xF000_0000;
 
 /// Bytes of the whole frame on `arch`, before alignment.
@@ -123,19 +101,14 @@ pub const fn frame_size(arch: Arch) -> usize {
     }
 }
 
-/// Where the frame goes below user stack pointer `sp`: 16-byte aligned, and
-/// on riscv64 nothing more (no red zone on either ISA).
+/// Address of the frame below user `sp`. 16-byte aligned, and no further: neither ISA has a red zone.
 pub const fn frame_base(arch: Arch, sp: u64) -> u64 {
     sp.wrapping_sub(frame_size(arch) as u64) & !15
 }
 
-/// One interrupted user context's integer state, as the trap path holds it.
-///
-/// `gpr`: riscv64 `x0..x31` (`x2` is `sp`; `x0` is ignored), aarch64
-/// `x0..x30` with `sp` in `gpr[31]`. `pstate` is aarch64's PSTATE (0 on
-/// riscv64, where `sstatus` is never taken from a frame). The FP file and the
-/// mask travel separately: the FP file straight between the registers and
-/// the frame ([`fp_words`]), the mask through the scheduler's words.
+/// Integer state of one interrupted user context, as the trap path holds it.
+/// On riscv64 `gpr` is `x0..x31` (`x2` is `sp`; `x0` is ignored). On aarch64 it is `x0..x30`, with `sp` in `gpr[31]`.
+/// `pstate` is aarch64's PSTATE. On riscv64 it stays 0: `sstatus` is never taken from a frame. The FP file moves through [`fp_words`]. The mask moves through the scheduler's words.
 #[derive(Clone, Copy)]
 pub struct Context {
     pub gpr: [u64; 32],
@@ -156,19 +129,14 @@ pub struct Info {
 
 const W_UC: usize = SIGINFO_SIZE / 8;
 const W_MC: usize = (SIGINFO_SIZE + UC_MCONTEXT) / 8;
-/// aarch64: the `fpsimd_context` record's head word (or the null record
-/// when the frame carries no FP file).
+/// aarch64: the `fpsimd_context` record's head word, or the null record when the frame carries no FP file.
 const W_A64_REC: usize = W_MC + A64_MC_RESERVED / 8;
 
-/// riscv64 `uc_flags` bit: the frame carries the F/D file (the task had
-/// used it). Without it the FP words are not written, and not read back.
+/// riscv64 `uc_flags` bit: the frame carries the F/D file (the task had used it). Without it the FP words are not written and not read back.
 pub const RV_UC_FP: u64 = 1;
 
-/// Words from the frame base through the integer registers, the part every
-/// frame writes and every `rt_sigreturn` reads: riscv64 through `__gregs`
-/// (and `uc_flags`, whose bit [`RV_UC_FP`] says whether FP words follow),
-/// aarch64 through the first record head (an `fpsimd_context` head or the
-/// null record).
+/// Words from the frame base through the integer registers. Every frame writes them, and every `rt_sigreturn` reads them.
+/// riscv64 covers `__gregs` and `uc_flags` ([`RV_UC_FP`] says whether FP words follow). aarch64 stops on the first record head, an `fpsimd_context` or the null record.
 pub const fn head_words(arch: Arch) -> usize {
     match arch {
         Arch::Riscv64 => W_MC + 32,
@@ -176,10 +144,7 @@ pub const fn head_words(arch: Arch) -> usize {
     }
 }
 
-/// The words of the frame that hold the FP file: riscv64 `f0..f31` then a
-/// word whose low half is `fcsr` (the kernel's save-area layout exactly);
-/// aarch64 one word `fpsr | fpcr << 32` then `v0..v31` (two words each),
-/// inside the `fpsimd_context` record.
+/// Words that hold the FP file. riscv64 stores `f0..f31`, then a word whose low half is `fcsr` (the kernel save area). aarch64 stores one word of `fpsr | fpcr << 32`, then `v0..v31` (two words each), inside the `fpsimd_context` record.
 pub const fn fp_words(arch: Arch) -> core::ops::Range<usize> {
     match arch {
         Arch::Riscv64 => W_MC + RV_MC_FP / 8..W_MC + RV_MC_FP / 8 + 33,
@@ -187,11 +152,7 @@ pub const fn fp_words(arch: Arch) -> core::ops::Range<usize> {
     }
 }
 
-/// Words a frame with an FP file spans from its base (aarch64: through the
-/// null record after `fpsimd_context`). The rest of aarch64's `__reserved`
-/// (room for records this kernel never writes) is left as the user's own
-/// stack had it, as Linux leaves it; the frame record after the
-/// `ucontext_t` is two words of its own ([`a64_frame_record_word`]).
+/// Words a frame with an FP file spans from its base. On aarch64 that runs through the null record after `fpsimd_context`. The rest of `__reserved` stays as the user stack had it. The `{fp, lr}` record after `ucontext_t` is [`a64_frame_record_word`].
 pub const fn frame_words(arch: Arch) -> usize {
     match arch {
         Arch::Riscv64 => fp_words(arch).end,
@@ -202,31 +163,24 @@ pub const fn frame_words(arch: Arch) -> usize {
 /// The most words [`frame_words`] is on any ISA.
 pub const FRAME_WORDS_MAX: usize = W_A64_REC + 67;
 
-/// aarch64: the word index (from the frame base) of the frame record
-/// `{fp, lr}` after the `ucontext_t`.
+/// aarch64: word index from the frame base of the `{fp, lr}` record after the `ucontext_t`.
 pub const fn a64_frame_record_word() -> usize {
     (SIGINFO_SIZE + A64_UC_SIZE) / 8
 }
 
-/// Write the frame for `ctx`, mask `mask` and `info` into `w`. Every word
-/// the kernel copies out is written here (no kernel word reaches the user
-/// stack), except the FP words when `fp` says the caller fills them
-/// ([`fp_words`]). Returns how many words to copy from the base:
-/// [`head_words`] without FP (aarch64: plus nothing, the head word is then
-/// the null record), [`frame_words`] with it. `None` if `w` is short.
+/// Write `ctx`, `mask`, and `info` into `w`. Every word the kernel copies out is written, except the FP words when `fp` is set ([`fp_words`]).
+/// Returns [`head_words`] with no FP file (aarch64's head word is then the null record), or [`frame_words`] with one. `None` if `w` is short.
 pub fn write_frame(arch: Arch, w: &mut [u64], ctx: &Context, mask: u64, info: &Info, fp: bool) -> Option<usize> {
     if w.len() < frame_words(arch) {
         return None;
     }
-    // siginfo_t: si_signo, si_errno | si_code, then si_pid | si_uid,
-    // si_status; the rest zero.
+    // siginfo_t: si_signo, si_errno | si_code, then si_pid | si_uid, si_status. The rest zero.
     w[0] = info.signo as u64;
     w[1] = info.code as u32 as u64;
     w[2] = info.pid as u64;
     w[3] = info.status as u32 as u64;
     w[4..W_UC].fill(0);
-    // ucontext_t: uc_flags, uc_link, uc_stack {sp, flags, size}, uc_sigmask
-    // (8 bytes of mask in a 128-byte set), padding to uc_mcontext.
+    // ucontext_t: uc_flags, uc_link, uc_stack {sp, flags, size}, uc_sigmask (8 bytes of mask in a 128-byte set), padding to uc_mcontext.
     w[W_UC] = if arch == Arch::Riscv64 && fp { RV_UC_FP } else { 0 };
     w[W_UC + 1] = 0;
     w[W_UC + 2] = 0;
@@ -261,11 +215,8 @@ pub fn write_frame(arch: Arch, w: &mut [u64], ctx: &Context, mask: u64, info: &I
     })
 }
 
-/// Read the integer context and the mask back from `w` (the frame's first
-/// [`head_words`] words), as `rt_sigreturn` does. Every value is the user's
-/// own: the mask never blocks `SIGKILL`/`SIGSTOP`, and aarch64's PSTATE
-/// comes back as N, Z, C, V only. The `bool` says whether FP words follow
-/// (to be read from [`fp_words`]). `None` if `w` is short.
+/// Integer context and mask from the frame's first [`head_words`], as `rt_sigreturn` reads them. The mask cannot block `SIGKILL` or `SIGSTOP`. aarch64 PSTATE comes back as N, Z, C, V only.
+/// The `bool` says FP words follow ([`fp_words`]). `None` if `w` is short.
 pub fn read_frame(arch: Arch, w: &[u64]) -> Option<(Context, u64, bool)> {
     if w.len() < head_words(arch) {
         return None;
@@ -288,26 +239,17 @@ pub fn read_frame(arch: Arch, w: &[u64]) -> Option<(Context, u64, bool)> {
     })
 }
 
-/// [`read_frame`] for a frame whose program counter must lie below `top`, the
-/// end of user space: a restored `pc` at a kernel address would only fault the
-/// task at its first instruction, so it is refused here, as a resume of a
-/// hosted frame is.
-///
+/// [`read_frame`], refusing a `pc` at or above `top` (the end of user space). A kernel `pc` would fault the task on its first instruction.
 /// Canary `sigreturn-pc-unbounded-canary`: any `pc` is accepted.
 pub fn read_frame_below(arch: Arch, w: &[u64], top: u64) -> Option<(Context, u64, bool)> {
     read_frame(arch, w).filter(|r| cfg!(feature = "sigreturn-pc-unbounded-canary") || r.0.pc < top)
 }
 
-/// The riscv64 sigreturn trampoline: `li a7, 139; ecall`. The kernel maps it
-/// read-execute into every user address space (riscv64 musl has no
-/// `SA_RESTORER`; Linux's own riscv64 kernel returns through its vDSO the
-/// same way).
+/// The riscv64 sigreturn trampoline: `li a7, 139; ecall`. Mapped read-execute into every user address space. riscv64 musl has no `SA_RESTORER`.
 pub const RV_SIGRETURN_CODE: [u32; 2] = [
     0x08b0_0893, // addi a7, zero, 139
     0x0000_0073, // ecall
 ];
-
-// ── The console's line discipline ───────────────────────────────────────────
 
 /// Bytes of one input line the console keeps.
 pub const LINE_MAX: usize = 256;
@@ -315,22 +257,15 @@ pub const LINE_MAX: usize = 256;
 /// What a byte fed to [`LineDisc`] asks of the kernel beyond echo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Feed {
-    /// Nothing more.
     None,
-    /// The interrupt or quit character: raise this signal (the line so far
-    /// is dropped, as `ISIG` without `NOFLSH` does).
+    /// The interrupt or quit character: raise this signal. The line so far is dropped, as `ISIG` without `NOFLSH` does.
     Signal(u64),
 }
 
-/// The canonical line discipline the console reports in its termios
-/// (`ICANON | ECHO | ISIG`, `ICRNL`, `ONLCR`), for a Linux task reading
-/// the console: a line is handed out only once it is complete (newline or
-/// `VEOF`), typed bytes are echoed, `VERASE` (DEL or backspace) and `VKILL`
-/// (`^U`) edit the line, `VEOF` (`^D`) on an empty line is end of file, and
-/// `VINTR`/`VQUIT` (`^C`/`^\`) become signals.
+/// Canonical discipline the console reports (`ICANON | ECHO | ISIG`, `ICRNL`, `ONLCR`). A line goes out only when complete (newline or `VEOF`).
+/// `VERASE` is DEL or backspace. `VKILL` is `^U`. `VEOF` (`^D`) on an empty line is end of file. `VINTR` and `VQUIT` (`^C` and `^\`) become signals.
 pub struct LineDisc {
     buf: [u8; LINE_MAX],
-    /// Bytes in `buf`.
     len: usize,
     /// Bytes at the front of `buf` that make complete lines.
     ready: usize,
@@ -385,8 +320,7 @@ impl LineDisc {
                     self.buf[self.len] = b'\n';
                     self.len += 1;
                 } else {
-                    // A full line still ends: its last byte becomes the
-                    // newline, so a reader is never stuck behind it.
+                    // A full line still ends: its last byte becomes the newline, so a reader is never stuck behind it.
                     self.buf[LINE_MAX - 1] = b'\n';
                 }
                 self.ready = self.len;
@@ -404,8 +338,7 @@ impl LineDisc {
         Feed::None
     }
 
-    /// Hand out up to `out.len()` bytes of complete lines: `Some(n)` (`0` is
-    /// end of file), `None` when no complete line is waiting.
+    /// Up to `out.len()` bytes of complete lines. `Some(0)` is end of file. `None` when no complete line is waiting.
     pub fn take(&mut self, out: &mut [u8]) -> Option<usize> {
         if self.ready > 0 {
             let n = self.ready.min(out.len());
@@ -435,5 +368,4 @@ impl LineDisc {
     }
 }
 
-/// `SIGQUIT`.
 pub const SIGQUIT: u64 = 3;

@@ -13,7 +13,7 @@
 #   host.mk       host-side tools (OTA, TFTP, weight files, clean)
 #   qemu.mk       QEMU boot targets and smoke runs
 #   lints.mk      `make check` and the CI tiers
-#   fetch.mk      `make fetch`, the one target that downloads
+#   fetch.mk      explicit dependency setup and pin maintenance
 # The include order matters: prerequisite lists expand when they are read, so a
 # variable must be defined before the rule that lists it (images.mk defines the
 # TEST key paths that kernel.mk, read after it, uses).
@@ -38,7 +38,7 @@ endif
 
 include mk/vars.mk
 
-.PHONY: check0 check0-nocompanion check1 check-compile check-contracts check-presets check-neverallow check-fast prune all build build-rvv build-fleet clean qemu qemu-smp qemu-full-smp qemu-net-pair \
+.PHONY: regen check0 check0-nocompanion check1 check-compile check-crate check-contracts check-presets check-neverallow check-kconfig-cost check-fast prune all build build-rvv build-fleet clean qemu qemu-smp qemu-full-smp qemu-net-pair \
         qemu-rvv qemu-full-smp-rvv qemu-systest qemu-dhcp-smoke userspace userspace-aarch64 syscall-test make-gguf \
         vf2 vf2-ktest vf2-pstore flash-vf2 k1 flash-k1 k1-console ci
 
@@ -53,6 +53,9 @@ include mk/host.mk
 include mk/qemu.mk
 include mk/lints.mk
 include mk/fetch.mk
+
+print-%:
+	@echo '$($*)'
 
 help:
 	@cat "$(CURDIR)/tools/build/make_help.txt"

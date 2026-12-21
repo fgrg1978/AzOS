@@ -1,87 +1,59 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What a driver maps its buffers through.
-//!
-//! [`DmaDomain::map`] turns a physical buffer into the bus address the device
-//! is told. [`DmaDomain::unmap`] takes that mapping back.
-//!
-//! [`IdentityDomain`] does no checking. The bus address is the physical
-//! address. [`SoftState`] is for a board with no IOMMU. Every map is checked
-//! against RAM the kernel may share and against what the device can address,
-//! and recorded so a second unmap is caught. It cannot stop a device that
-//! ignores its descriptors. It does stop a driver from handing over the wrong
-//! page. An `azos_iommu` domain checks too, and the hardware refuses every
-//! page that was not mapped.
-//!
-//! [`DomainOps`] is the `&mut self` bookkeeping a host test drives.
-//! [`DmaDomain`] is the `&self` object a driver holds. The kernel builds one
-//! from the other with a lock.
+//! Map a physical buffer to the bus address a device is told.
+//! [`IdentityDomain`] does not check. [`SoftState`] checks and records mappings but cannot stop a device that ignores them. Hardware refuses every unmapped page.
 
 use crate::{needs_bounce, AddrRange, Direction, DmaAddr, DmaError};
 
-/// Which kind of domain this is. Boot prints it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DomainKind {
     Identity,
     Soft,
-    /// A hardware IOMMU domain. The string names the flavour
-    /// (`"riscv-iommu"`, `"smmuv3"`, `"vt-d"`, `"amd-vi"`).
+    /// Hardware IOMMU. The string is the flavour (`"riscv-iommu"`, `"smmuv3"`, `"vt-d"`, `"amd-vi"`).
     Iommu(&'static str),
 }
 
-/// `&mut self` bookkeeping of one domain. A host test drives this directly.
+/// `&mut self` bookkeeping. A host test drives this directly.
 pub trait DomainOps {
-    /// Make `[pa, pa + len)` reachable by the device for `dir`. Returns the
-    /// bus address of the first byte. The run stays contiguous in bus space.
+    /// Map `[pa, pa + len)` for `dir`. Returns the bus address of the first byte. The run stays contiguous.
     fn map(&mut self, pa: u64, len: usize, dir: Direction) -> Result<DmaAddr, DmaError>;
     /// Drop a mapping [`Self::map`] returned. Bus address and length must match.
     fn unmap(&mut self, bus: DmaAddr, len: usize) -> Result<(), DmaError>;
-    /// Whether devices in this domain snoop the CPU caches. If they do not,
-    /// the driver brackets each transfer with `cache::sync_for_device` and
-    /// `cache::sync_for_cpu`.
+    /// Pay the translation flush earlier unmaps still owe. Frames of those unmaps go back to the allocator only after this succeeds.
+    fn settle(&mut self) -> Result<(), DmaError> {
+        Ok(())
+    }
+    /// Whether devices snoop CPU caches. If not, bracket each transfer with `cache::sync_for_device` and `cache::sync_for_cpu`.
     fn coherent(&self) -> bool;
     fn kind(&self) -> DomainKind;
-    /// Start enforcing. After this the device reaches what is mapped and
-    /// nothing else. A domain with no hardware has nothing to start. Call it
-    /// once the buffers are mapped, and before the device is started.
+    /// Start enforcing, before the device starts and before any buffer is mapped. No hardware means nothing to start.
     fn enable(&mut self) -> Result<(), DmaError> {
         Ok(())
     }
-    /// Let the device write the interrupt doorbell page that holds physical
-    /// address `doorbell`. A message-signalled interrupt is a DMA write, and
-    /// a translating domain refuses any page it was not given. A domain that
-    /// refuses nothing has nothing to open.
+    /// Let the device DMA-write the doorbell page at `doorbell`. A translating domain refuses a page it was not given.
     fn allow_msi(&mut self, _doorbell: u64) -> Result<(), DmaError> {
         Ok(())
     }
 }
 
-/// `&self` domain a driver holds for its device.
 pub trait DmaDomain: Sync {
     fn map(&self, pa: u64, len: usize, dir: Direction) -> Result<DmaAddr, DmaError>;
     fn unmap(&self, bus: DmaAddr, len: usize) -> Result<(), DmaError>;
+    /// Same as [`DomainOps::settle`]. No default: a wrapper that forgot to forward it would free frames the device still reaches.
+    fn settle(&self) -> Result<(), DmaError>;
     fn coherent(&self) -> bool;
     fn kind(&self) -> DomainKind;
     /// Start enforcing. Same point in bring-up as [`DomainOps::enable`].
     fn enable(&self) -> Result<(), DmaError>;
     /// Open the MSI doorbell page. Same reason as [`DomainOps::allow_msi`].
     fn allow_msi(&self, doorbell: u64) -> Result<(), DmaError>;
-    /// Highest CPU physical address (inclusive) whose mapping lands at or below
-    /// bus address `bus_limit`. Allocate under this for a device that can only
-    /// reach `bus_limit`.
-    ///
-    /// Everywhere except a translated bus (`registry::declare_mmio` with an
-    /// offset) the bus address is the physical address, so this returns
-    /// `bus_limit` unchanged.
+    /// Highest CPU physical address (inclusive) that maps at or below `bus_limit`. Allocate under this when the device cannot reach past it.
+    /// Except on a translated bus (`registry::declare_mmio` with an offset) the bus address is the physical address, so this returns `bus_limit`.
     fn cpu_limit(&self, bus_limit: u64) -> u64 {
         bus_limit
     }
-    /// CPU physical address behind bus address `bus`, for a domain that does
-    /// not remap pages but may slide the bus. The inverse of the add in `map`.
-    /// `bus` itself, except on a translated bus.
-    ///
-    /// Meaningful for an identity or software-checked domain. An IOMMU bus
-    /// address does not name a physical address by arithmetic.
+    /// CPU physical address behind `bus` when the domain slides the bus but does not remap. The inverse of the add in `map`, or `bus` itself off a translated bus.
+    /// An IOMMU bus address does not name a physical address by arithmetic.
     fn phys_of(&self, bus: u64) -> u64 {
         bus
     }
@@ -94,10 +66,8 @@ fn end_of(pa: u64, len: usize) -> Result<u64, DmaError> {
     pa.checked_add(len as u64).ok_or(DmaError::BadRange)
 }
 
-/// No IOMMU and no checks. The bus address is the physical address.
-///
-/// Stateless, so it implements [`DmaDomain`] with no lock around it. The
-/// registry also returns it when nobody installed a domain for the device.
+/// No checks: the bus address is the physical address. Stateless, so [`DmaDomain`] needs no lock.
+/// The registry also returns it when nobody installed a domain for the device.
 #[derive(Clone, Copy, Debug)]
 pub struct IdentityDomain {
     coherent: bool,
@@ -137,6 +107,9 @@ impl DmaDomain for IdentityDomain {
         let mut s = *self;
         DomainOps::unmap(&mut s, bus, len)
     }
+    fn settle(&self) -> Result<(), DmaError> {
+        Ok(())
+    }
     fn coherent(&self) -> bool {
         self.coherent
     }
@@ -157,12 +130,7 @@ struct SoftEntry {
     len: usize,
 }
 
-/// Software-checked domain for a board with no IOMMU.
-///
-/// VisionFive 2, the K1, QEMU without `riscv-iommu-pci`, `intel-iommu` or an
-/// SMMU, or a device the IOMMU does not sit in front of (virtio-mmio). `ram`
-/// is memory the kernel may let a device touch. `device` is what that device
-/// can address. At most `N` mappings are live.
+/// No IOMMU. `ram` is memory the kernel may let a device touch, `device` is what that device can address, and at most `N` mappings are live.
 pub struct SoftState<const N: usize> {
     ram: AddrRange,
     device: AddrRange,
@@ -182,8 +150,7 @@ impl<const N: usize> DomainOps for SoftState<N> {
         if !self.ram.contains_range(pa, len as u64) {
             return Err(DmaError::OutsideRam);
         }
-        // No IOMMU in this domain, so the device either reaches the buffer
-        // or the map is refused.
+        // No IOMMU here, so the device reaches the buffer or the map is refused.
         if needs_bounce(false, self.device, pa, len as u64) {
             return Err(DmaError::NeedsBounce);
         }

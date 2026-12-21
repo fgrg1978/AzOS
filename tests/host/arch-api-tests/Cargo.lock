@@ -29,6 +29,10 @@ name = "azos-config"
 version = "0.1.0"
 
 [[package]]
+name = "azos_abi"
+version = "1.0.0"
+
+[[package]]
 name = "azos_arch_api"
 version = "0.1.0"
 dependencies = [
@@ -41,14 +45,36 @@ dependencies = [
 name = "azos_arch_api_tests"
 version = "0.1.0"
 dependencies = [
+ "azos_abi",
  "azos_arch_api",
  "azos_common",
  "azos_crypto",
  "azos_limits",
+ "mm_test_arch",
+ "syscall_test_arch",
+ "syscall_test_mm",
+]
+
+[[package]]
+name = "azos_bytepipe"
+version = "0.1.0"
+dependencies = [
+ "azos_rings",
+]
+
+[[package]]
+name = "azos_chaos"
+version = "0.1.0"
+dependencies = [
+ "azos_limits_core",
 ]
 
 [[package]]
 name = "azos_common"
+version = "0.1.0"
+
+[[package]]
+name = "azos_crng"
 version = "0.1.0"
 
 [[package]]
@@ -57,6 +83,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "azos_common",
+ "azos_crng",
  "chacha20",
  "chacha20poly1305",
  "ctr",
@@ -67,6 +94,15 @@ dependencies = [
  "hmac",
  "poly1305",
  "sha2",
+]
+
+[[package]]
+name = "azos_decision"
+version = "0.1.0"
+dependencies = [
+ "azos_common",
+ "azos_crng",
+ "azos_limits_core",
 ]
 
 [[package]]
@@ -86,11 +122,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_memory_api"
+version = "0.1.0"
+
+[[package]]
 name = "azos_percpu"
 version = "0.1.0"
 dependencies = [
  "azos_limits_core",
 ]
+
+[[package]]
+name = "azos_rings"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+]
+
+[[package]]
+name = "bitflags"
+version = "2.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "block-buffer"
@@ -99,6 +152,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
 dependencies = [
  "generic-array",
+]
+
+[[package]]
+name = "cap_test_sync"
+version = "0.1.0"
+dependencies = [
+ "azos_common",
+ "azos_limits",
 ]
 
 [[package]]
@@ -280,6 +341,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce5d3ddc6d3fa000eb1536d85e147bfe31aacaba692ed6a876f95cb7c855be78"
 
 [[package]]
+name = "mm_test_arch"
+version = "0.1.0"
+dependencies = [
+ "azos_arch_api",
+ "bitflags",
+]
+
+[[package]]
 name = "opaque-debug"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -362,6 +431,31 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "syscall_test_arch"
+version = "0.1.0"
+dependencies = [
+ "azos_arch_api",
+ "bitflags",
+]
+
+[[package]]
+name = "syscall_test_mm"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_arch_api",
+ "azos_bytepipe",
+ "azos_chaos",
+ "azos_common",
+ "azos_crypto",
+ "azos_decision",
+ "azos_limits",
+ "azos_memory_api",
+ "cap_test_sync",
+ "syscall_test_arch",
 ]
 
 [[package]]

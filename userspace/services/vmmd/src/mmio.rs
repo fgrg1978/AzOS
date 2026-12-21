@@ -1,35 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The virtio-mmio transport, version 2 (virtio 1.x, section 4.2).
-//!
-//! One [`Transport`] fronts one [`Device`] in a `0x200`-byte window of the
-//! guest-physical space: the register file below `0x100`, the device's
-//! configuration space above it. Version 2 is the modern, little-endian
-//! interface: `VIRTIO_F_VERSION_1` is mandatory (a driver that does not
-//! accept it has its `FEATURES_OK` refused), so the net header is the 12-byte
-//! one.
-//!
-//! The registers are 32-bit and accessed that way; a register access of
-//! another width or alignment is dropped (reads 0), which is what a bus that
-//! does not decode it would do. The configuration space takes 1, 2, 4 and
-//! 8-byte accesses.
-//!
-//! # Bring-up order
-//!
-//! `DRIVER_OK` only takes effect on a device whose `FEATURES_OK` the device
-//! itself granted: a driver that writes `DRIVER_OK` first, or keeps it after
-//! a refused `FEATURES_OK`, finds the bit not set and the queues never served.
-//! `FEATURES_OK` is granted once and then sticks until a reset (the features
-//! are frozen under a running device). So a served device always negotiated
-//! `VERSION_1` and nothing the device did not offer, and the devices can take
-//! the 12-byte net header (`num_buffers` included) as the only one there is:
-//! no offered feature changes the header's size.
-//!
-//! The guest can wedge its own device and nothing else: a queue the driver
-//! turns on is checked ([`Virtq::valid`]), a queue found corrupt flags the
-//! device `NEEDS_RESET` and raises the configuration-change interrupt, and
-//! nothing is processed again until the driver resets the device by writing 0
-//! to `Status`.
+//! Virtio-mmio transport, version 2 (virtio 1.x, section 4.2). Register file below `0x100`, configuration space above, little-endian.
+//! `VIRTIO_F_VERSION_1` is mandatory, so the net header is the 12-byte one. A register access that is not 32-bit and aligned reads 0.
+//! `DRIVER_OK` sticks only after the device grants `FEATURES_OK`, and that grant sticks until a reset. A corrupt queue sets `NEEDS_RESET` until `Status` is written 0.
 
 use crate::guest::GuestMem;
 use crate::virtq::{Virtq, VqError, QUEUE_MAX};
@@ -44,16 +17,13 @@ use azos_virtio_proto::{
     VIRTIO_STATUS_DRIVER_OK, VIRTIO_STATUS_FAILED, VIRTIO_STATUS_FEATURES_OK, VIRTIO_STATUS_NEEDS_RESET,
 };
 
-/// Bytes a device's window spans.
 pub const WINDOW: u64 = 0x200;
 const CONFIG: u64 = VIRTIO_MMIO_CONFIG as u64;
 
 const VENDOR: u32 = 0x534F_7A41; // "AzOS"
 
-/// Queues a device may have.
 pub const MAX_QUEUES: usize = 2;
 
-/// A virtio device behind a [`Transport`].
 pub trait Device {
     /// The virtio device id (1 net, 2 block, 3 console).
     fn id(&self) -> u32;
@@ -63,24 +33,18 @@ pub trait Device {
     fn queues(&self) -> usize;
     /// Read the configuration space at `off` (bytes past its end read 0).
     fn read_config(&self, off: usize, out: &mut [u8]);
-    /// The driver kicked queue `q`. `Ok(true)`: buffers went back to it, the
-    /// guest is to be interrupted.
+    /// The driver kicked queue `q`. `Ok(true)`: buffers went back, so interrupt the guest.
     fn notify(&mut self, q: usize, vqs: &mut [Virtq; MAX_QUEUES], mem: &mut dyn GuestMem) -> Result<bool, VqError>;
-    /// Something happened on the host side (a frame arrived, the console has
-    /// input) or work was left over: fill the buffers the driver offered for
-    /// it. Same answer as [`Device::notify`].
+    /// Host-side work, or a request left over the budget. Same answer as [`Device::notify`].
     fn poll(&mut self, vqs: &mut [Virtq; MAX_QUEUES], mem: &mut dyn GuestMem) -> Result<bool, VqError>;
-    /// Is a request still in flight, parked until the next [`Device::poll`]
-    /// (the device spent its work budget on it)?
+    /// A request is parked until the next [`Device::poll`] because the work budget ran out.
     fn busy(&self) -> bool {
         false
     }
-    /// The driver reset the device: drop whatever was in flight, for it
-    /// belonged to queues that are gone.
+    /// Drop in-flight work. It belonged to queues the reset threw away.
     fn reset(&mut self) {}
 }
 
-/// A device and its register file.
 pub struct Transport<D: Device> {
     pub dev: D,
     status: u32,
@@ -109,7 +73,6 @@ impl<D: Device> Transport<D> {
         }
     }
 
-    /// Is the interrupt line asserted?
     pub fn irq_level(&self) -> bool {
         self.int_status != 0
     }
@@ -145,12 +108,10 @@ impl<D: Device> Transport<D> {
         }
     }
 
-    /// Is a request of the device parked for the next pass?
     pub fn busy(&self) -> bool {
         self.running() && self.dev.busy()
     }
 
-    /// Host-side work (see [`Device::poll`]).
     pub fn poll(&mut self, mem: &mut dyn GuestMem) {
         if self.running() {
             let r = self.dev.poll(&mut self.vqs, mem);
@@ -158,8 +119,7 @@ impl<D: Device> Transport<D> {
         }
     }
 
-    /// One access to the window at `off`, `len` bytes wide; `val` is what a
-    /// write stores. Returns what a read gives.
+    /// One access at `off`, `len` bytes wide. `val` is the store. Returns the loaded value.
     pub fn access(&mut self, off: u64, write: bool, len: usize, val: u64, mem: &mut dyn GuestMem) -> u64 {
         if off >= CONFIG {
             return self.config(off - CONFIG, write, len);
@@ -176,8 +136,7 @@ impl<D: Device> Transport<D> {
         }
     }
 
-    /// The configuration space is read-only: every field the models offer is
-    /// fixed by the host, so a write is dropped.
+    /// Read-only. Every field the models offer is fixed by the host, so a write is dropped.
     fn config(&mut self, off: u64, write: bool, len: usize) -> u64 {
         if !matches!(len, 1 | 2 | 4 | 8) || off % len as u64 != 0 {
             self.bad_accesses += 1;

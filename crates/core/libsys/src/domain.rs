@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Tasks and the caller's own Domain, typed: start a task and hold its
-//! `Cap<Domain>`, stop it through that handle, wait for its end, narrow what
-//! the caller may ask of the kernel.
-//!
-//! Every call is one trap; a failure is decoded once, out of line, into the
-//! call's family error.
+//! Start a task and hold its `Cap<Domain>`, stop it, wait for it, and narrow what this caller may ask of the kernel.
 
 use azos_abi::call_error::{DomainError, SpawnError, WaitError};
 #[cfg(not(target_arch = "riscv32"))]
@@ -29,9 +24,7 @@ use super::has_nul;
 #[cfg(not(target_arch = "riscv32"))]
 use super::{syscall0, syscall5};
 
-/// The kernel's name for a task: what a debug record prints and the kernel
-/// writes a task's decisions under. It confers nothing: a stop and a wait take
-/// the task's `Cap<Domain>`, and no call takes an id.
+/// The kernel's name for a task. It confers nothing: stop and wait take the `Cap<Domain>`, and no call takes an id.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TaskId(u32);
 
@@ -47,8 +40,7 @@ impl TaskId {
     }
 }
 
-/// The caller's own task id (its process's, from any of its threads). A
-/// pledge without the domain family refuses it.
+/// This process's task id, from any of its threads. A pledge without the domain family refuses it.
 #[cfg(not(target_arch = "riscv32"))]
 #[inline(always)]
 pub fn self_id() -> Result<TaskId, DomainError> {
@@ -60,20 +52,17 @@ pub fn self_id() -> Result<TaskId, DomainError> {
     }
 }
 
-/// A started task: the handle to its Domain and the kernel's id for it.
 #[must_use = "dropping it closes the handle to the task's Domain"]
 #[derive(Debug)]
 pub struct Spawned {
-    /// `READ | WRITE` on the child's Domain: stop it, and with Kconfig
-    /// `DOMAIN_CAP` narrow and watch it. `None` when the kernel wrote none.
+    /// `READ | WRITE` on the child's Domain: stop it, and with Kconfig `DOMAIN_CAP` narrow and watch it. `None` when the kernel wrote none.
     pub task: Option<Cap<Domain>>,
-    /// The kernel's name for the task, as [`reap_any`] answers it.
+    /// The kernel's id for the task, the same number [`reap_any`] returns.
     pub id: u32,
 }
 
-/// The launch grant on the image `path`'s last component names
-/// (`/fat/TOOLBOX.ELF`: `TOOLBOX.ELF`); `NoGrant` when the caller holds none.
-/// The kernel checks it against what the bytes are, not their name.
+/// Launch grant named by `path`'s last component (`/fat/TOOLBOX.ELF` is `TOOLBOX.ELF`). `NoGrant` if the caller holds none.
+/// The kernel checks the grant against the bytes, not the name.
 pub fn launch_for(path: &[u8]) -> Result<CapRef<'static, Launch>, SpawnError> {
     let path = path.split(|&b| b == 0).next().unwrap_or(path);
     let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
@@ -84,12 +73,8 @@ pub fn launch_for(path: &[u8]) -> Result<CapRef<'static, Launch>, SpawnError> {
     }
 }
 
-/// Start the bytes at `path` (NUL-terminated) under the launch grant `launch`
-/// with `req` (arguments, environment, working directory, move list; `None`:
-/// none). The child's Domain handle is always asked for, so `req.flags` gains
-/// `SPAWN_F_DOMAIN_CAP` and `req.domain_cap` is the kernel's to write.
-/// On riscv32 (AzOS-micro) the grant names the row: `path` is not passed,
-/// `req` goes as given (micro takes none) and `task` is `None`.
+/// Start NUL-terminated `path` under `launch`. `req` is arguments, environment, directory and the move list (`None`: none). Always requests the child Domain handle (`SPAWN_F_DOMAIN_CAP`, and the kernel writes `domain_cap`).
+/// On riscv32 the grant names the row: `path` is not passed, `req` goes as given, and `task` is `None`.
 #[inline(always)]
 pub fn spawn(launch: CapRef<'_, Launch>, path: &[u8], req: Option<&mut SpawnReq>) -> Result<Spawned, SpawnError> {
     #[cfg(target_arch = "riscv32")]
@@ -130,9 +115,7 @@ fn spawn_with_domain(launch: CapRef<'_, Launch>, path: &[u8], req: Option<&mut S
     Ok(Spawned { task, id: r as u32 })
 }
 
-/// How [`stop`] ends a Domain, and why. Not on riscv32: AzOS-micro has no
-/// Domain handles to stop through (its component manager stops a task by the
-/// topology).
+/// How [`stop`] ends a Domain, and why. riscv32 has no Domain handles. Its component manager stops a task by the topology.
 #[cfg(not(target_arch = "riscv32"))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Stop {
@@ -143,7 +126,7 @@ pub struct Stop {
 
 #[cfg(not(target_arch = "riscv32"))]
 impl Stop {
-    /// Ask the tasks to stop: their interruptible waits end with `Interrupted`.
+    /// Ask the tasks to stop. Interruptible waits end with `Interrupted`.
     #[inline(always)]
     pub const fn request(reason: StopReason) -> Self {
         Self { how: KILL_REQUEST, reason, flags: 0 }
@@ -162,8 +145,7 @@ impl Stop {
     }
 }
 
-/// Stop the Domain `task` names (it needs `WRITE`), for the reason `how`
-/// carries, which the kernel records: the number of tasks told.
+/// Stop the Domain `task` names (`WRITE`). Returns how many tasks were told. The kernel records `how`.
 #[cfg(not(target_arch = "riscv32"))]
 #[inline(always)]
 pub fn stop(task: &Cap<Domain>, how: Stop) -> Result<u32, StopError> {
@@ -175,13 +157,8 @@ pub fn stop(task: &Cap<Domain>, how: Stop) -> Result<u32, StopError> {
     }
 }
 
-/// Reap the child whose Domain `task` names (it needs `READ`) and learn how
-/// it ended, waiting at most `timeout_ns` (0: do not block;
-/// `azos_abi::invoke::WAIT_FOREVER`: no limit). `Err(Pending)` when it has not
-/// ended in time; `Err(NotHeld)` when the Domain holds no child of the caller
-/// or it was reaped. The handle stays the caller's to close. A reaped child's
-/// note always decodes: one this ABI does not name is `ExitNote::Other`, the
-/// word kept.
+/// Reap the child `task` names (`READ`). `timeout_ns` of 0 does not block. `WAIT_FOREVER` has no limit. `Pending` if it has not ended. `NotHeld` if it is not this caller's unreaped child.
+/// The handle stays open. A note this ABI does not name is `ExitNote::Other`, and the word is kept.
 #[inline(always)]
 pub fn wait(task: CapRef<'_, Domain>, timeout_ns: u64) -> Result<ExitNote, WaitError> {
     let (r, rep) = invoke(task.raw(), DOMAIN_WAIT, [timeout_ns, 0, 0, 0]);
@@ -191,11 +168,8 @@ pub fn wait(task: CapRef<'_, Domain>, timeout_ns: u64) -> Result<ExitNote, WaitE
     Ok(ExitNote::from_code(rep[0] as u32 as i32))
 }
 
-/// Reap whichever child ended first, waiting at most `timeout_ns` (as
-/// [`wait`]): its id and how it ended. An orphan this task adopted as a
-/// subreaper is reaped here, since no handle names it. `Err(Pending)` when
-/// none ended in time; with `timeout_ns` 0 also when there is no child at all.
-/// A wait that would sleep with no child that could end is `Err(NotHeld)`.
+/// Reap the first child to end, timeout as [`wait`], including an orphan adopted as subreaper. `Pending` if none ended, and also when `timeout_ns` is 0 and there is no child.
+/// `NotHeld` when the wait would sleep and no child could end.
 #[inline(always)]
 pub fn reap_any(timeout_ns: u64) -> Result<(TaskId, ExitNote), WaitError> {
     let (r, rep) = invoke(DOMAIN_SELF.as_raw(), DOMAIN_WAIT, [timeout_ns, 0, 0, 0]);
@@ -205,8 +179,7 @@ pub fn reap_any(timeout_ns: u64) -> Result<(TaskId, ExitNote), WaitError> {
     Ok((TaskId(r as u32), ExitNote::from_code(rep[0] as u32 as i32)))
 }
 
-/// Whether this task adopts its orphaned descendants (the subreaper mark):
-/// [`subreaper`] sets, clears or reads it.
+/// Whether this task adopts orphaned descendants. [`subreaper`] sets, clears or reads the mark.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Subreaper {
     Get,
@@ -214,8 +187,7 @@ pub enum Subreaper {
     Clear,
 }
 
-/// The subreaper mark after `op`. A marked task is where its orphaned
-/// descendants go, so [`reap_any`] reaches them.
+/// The mark after `op`. A marked task is where orphaned descendants go, so [`reap_any`] can reach them.
 #[inline(always)]
 pub fn subreaper(op: Subreaper) -> Result<bool, DomainError> {
     let w = match op {
@@ -231,9 +203,7 @@ pub fn subreaper(op: Subreaper) -> Result<bool, DomainError> {
     }
 }
 
-/// Narrow what this Domain may ask of the kernel to `mask`
-/// (`azos_abi::invoke::pledge_case` and `pledge_class` bits), one way: the
-/// mask now in force. The Domains created afterwards start narrowed.
+/// Narrow what this Domain may ask to `mask` (pledge case and class bits), one way. Returns the mask now in force. Domains created later start narrowed.
 #[inline(always)]
 pub fn pledge(mask: u32) -> Result<u32, DomainError> {
     let r = invoke(DOMAIN_SELF.as_raw(), DOMAIN_PLEDGE, [mask as u64, 0, 0, 0]).0;
@@ -255,8 +225,7 @@ pub fn filter(profile: u64) -> Result<(), DomainError> {
     }
 }
 
-/// One exit-path counter since boot, over every task
-/// (`azos_abi::syscall_nr::EXIT_STAT_*`).
+/// One exit-path counter since boot, over every task (`EXIT_STAT_*`).
 #[inline(always)]
 pub fn exit_stat(which: u64) -> Result<u64, DomainError> {
     let r = invoke(DOMAIN_SELF.as_raw(), DOMAIN_EXIT_STATS, [which, 0, 0, 0]).0;

@@ -85,7 +85,7 @@ pub extern "C" fn x86_64_secondary_entry(cpu: usize) -> ! {
     let ibt = crate::boot_hooks::enable_ibt();
     // Per core. A no-op unless the boot CPU wanted it.
     let split_lock = azos_arch::ext::splitlock::enable_this_cpu();
-    // `clac` follows the boot CPU's SMAP, so a CPU without it takes #UD at its first trap. Not parked: `wake_harts` already counted it online.
+    // A CPU whose CPUID lacks a `require`d guard was refused before this point (`cpu_commitments`). Here the register did not take: `wake_harts` already counted it online, and `clac` follows the boot CPU's SMAP.
     let mine = protection(&st, ibt, split_lock);
     let boot = BOOT_PROTECTION.load(Ordering::Acquire);
     if mine != boot {
@@ -232,7 +232,7 @@ azos_ktest::ktest_late! {
         use azos_arch::{tlb, Cpu as _, ARCH};
         let n = azos_percpu::nr_cpu_ids();
         if n < 2 {
-            return Err("needs 2 CPUs (the shooter and a target)");
+            return azos_ktest::skip!("needs 2 CPUs (the shooter and a target)");
         }
         let me = ARCH.hart_id();
         let (mut want, mut missing) = (0usize, 0usize);

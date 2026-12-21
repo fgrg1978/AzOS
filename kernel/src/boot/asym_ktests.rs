@@ -25,8 +25,7 @@ fn differing() -> Result<(), &'static str> {
     }
 }
 
-/// The last CPU of the smallest class: placement fills the first ones first,
-/// and the boot CPU has the daemons.
+/// Placement fills the first CPUs in a class first, and the boot CPU runs daemons.
 fn small_cpu() -> Option<usize> {
     let n = azos_percpu::nr_cpu_ids();
     let k = (0..n).map(topo::class).max()?;
@@ -134,9 +133,8 @@ fn refused_on_record(tid: u32, from: u64) -> bool {
 }
 
 azos_ktest::ktest_late! {
-    // A task that is not running and names no CPU, and a request that names CPUs
-    // of two classes, are refused; a pin, a mask of one class and a running
-    // task's own request (`SYS_SCHEDCTL`'s) are admitted.
+    // Reject requests that name CPUs in two classes or no CPU for a non-running task.
+    // Admit a pin, a single-class mask, or the running task's own request.
     fn asym_admission_within_one_class() {
         differing()?;
         let small = small_cpu().ok_or("no small CPU")?;
@@ -193,15 +191,13 @@ fn records_its_cpu(_: usize) {
 azos_ktest::ktest_late! {
     fn asym_rt_task_placed_on_a_big_cpu() {
         differing()?;
-        // Logical CPU 0 is whichever CPU booted: the small one is taken first, so
-        // that a placement blind to capacity picks it.
+        // Put the small CPU first so an order-only placement policy would choose it.
         let n = azos_percpu::nr_cpu_ids();
         let small = (0..n).find(|&c| topo::class(c) != 0).ok_or("no small CPU")?;
         let big = (small..n).find(|&c| topo::class(c) == 0).ok_or("no big CPU after the first small one")?;
         if azos_sched::scheduler::ktest_rt_pick_between(small, big) != big {
             return Err("placement sends a task to a small CPU with a big one as free");
         }
-        // A real task runs where placement says, loads moving between the two.
         for _ in 0..8 {
             PLACED_CPU.store(NO_CPU, Ordering::Release);
             let said = azos_sched::scheduler::ktest_place_now(RT_PRIO);
@@ -215,8 +211,7 @@ azos_ktest::ktest_late! {
     }
 }
 
-// A task that computes for longer than the misfit window and sleeps: placement and
-// the misfit move must agree, or it pays a move every period.
+// Repeat the workload enough times to detect migration on roughly every wake.
 const PERIODS: u32 = 12;
 static HOG_PERIOD: AtomicU32 = AtomicU32::new(0);
 static HOG_TID: AtomicU32 = AtomicU32::new(0);
@@ -240,6 +235,8 @@ fn periodic_hog(ms: usize) {
 }
 
 azos_ktest::ktest_late! {
+    // Compute beyond the misfit window, then sleep. If wake placement and misfit moves
+    // disagree, the task migrates every period.
     fn asym_periodic_hog_does_not_bounce() {
         differing()?;
         let small = small_cpu().ok_or("no small CPU")?;
@@ -286,8 +283,7 @@ azos_ktest::ktest_late! {
     fn asym_misfit_leaves_the_small_cpu() {
         differing()?;
         let small = small_cpu().ok_or("no small CPU")?;
-        // The balancer may take the spinner too, while something else on the CPU
-        // holds it in the queue: that run says nothing, the next one does.
+        // A queued spinner may also be taken by the balancer; retry that run.
         for _ in 0..8 {
             spin_on("asym-misfit", small, FAIR_PRIO, true)?;
             let tid = RUN_TID.load(Ordering::Acquire);

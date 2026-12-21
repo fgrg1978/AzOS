@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The boot-time apply of staged packages (`kernel/src/boot/pkg_apply.rs`),
+//! The boot-time apply of staged packages (`crates/core/ota/src/pkg_apply.rs`),
 //! compiled unchanged over the REAL azvol engine on a device that can replay a
 //! power cut. What stands in for the kernel: [`Log`] for the decision ring and
 //! the console, and a topology built from the fixture device's signed texts.
@@ -24,8 +24,7 @@ use azos_pkg::Package;
 use engine::{DevError, FormatOptions, Kind, Volume, BLOCK_SIZE};
 use std::collections::BTreeMap;
 
-#[allow(dead_code)]
-#[path = "../../../../kernel/src/boot/pkg_apply.rs"]
+#[path = "../../../../crates/core/ota/src/pkg_apply.rs"]
 pub(crate) mod pkg_apply;
 use pkg_apply::{apply, undo, Applied, Boot, Sink};
 
@@ -39,7 +38,7 @@ enum Op {
     Flush,
 }
 
-struct MemDev {
+pub(crate) struct MemDev {
     img: Vec<u8>,
     log: Vec<Op>,
 }
@@ -146,22 +145,28 @@ fn topo(d: &'static Device0) -> Box<Topology<'static>> {
 }
 
 pub(crate) fn boot(prior: u32) -> Boot<'static> {
-    Boot { device: device(), now_ns: 7_000, prior_unconfirmed: prior, max_attempts: 3, sec_floor_enforce: false, marks: &azos_pkg::index::NoMarks }
+    // The normal clean-reboot fixture includes a watchdog confirmation.
+    thread_local! { static GOOD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+    let good = GOOD.with(|count| {
+        count.set(count.get() + u32::from(prior == 0));
+        count.get()
+    });
+    Boot { device: device(), now_ns: 7_000, good, prior_unconfirmed: prior, max_attempts: 3, sec_floor_enforce: false, marks: &azos_pkg::index::NoMarks, shipped: |_| false }
 }
 
-fn volume() -> Volume<MemDev> {
+pub(crate) fn volume() -> Volume<MemDev> {
     let o = FormatOptions { block_count: None, label: b"pkgvol", uuid: [3; 16], time_ns: 1_000 };
     Volume::format(MemDev::new(2048), &o).expect("format")
 }
 
 /// The staged file name of a package: the first four bytes of its id.
-fn staged_name_of(bytes: &[u8]) -> String {
+pub(crate) fn staged_name_of(bytes: &[u8]) -> String {
     let id = Package::parse(bytes).expect("a package").id();
     format!("{:02X}{:02X}{:02X}{:02X}.PKG", id[0], id[1], id[2], id[3])
 }
 
 /// What pkgd leaves: the package as a file in the volume root, committed.
-fn stage(v: &mut Volume<MemDev>, bytes: &[u8]) -> String {
+pub(crate) fn stage(v: &mut Volume<MemDev>, bytes: &[u8]) -> String {
     let name = staged_name_of(bytes);
     let root = v.root();
     let ino = v.create(root, name.as_bytes(), Kind::File, 0o644).expect("create");
@@ -180,7 +185,7 @@ fn staged(v: &mut Volume<MemDev>) -> Vec<String> {
         .collect()
 }
 
-fn apps(v: &mut Volume<MemDev>) -> BTreeMap<String, Vec<u8>> {
+pub(crate) fn apps(v: &mut Volume<MemDev>) -> BTreeMap<String, Vec<u8>> {
     let mut out = BTreeMap::new();
     let root = v.root();
     let Ok(dir) = v.lookup(root, proto::APPS_DIR) else { return out };
@@ -214,7 +219,7 @@ fn journal(v: &mut Volume<MemDev>) -> Vec<ProvenanceRecord> {
     b.chunks_exact(azos_decision::PROVENANCE_SIZE).map(|c| ProvenanceRecord::from_bytes(c).unwrap()).collect()
 }
 
-fn run(v: &mut Volume<MemDev>, d: &'static Device0, prior: u32) -> (Box<Topology<'static>>, Applied, Log) {
+pub(crate) fn run(v: &mut Volume<MemDev>, d: &'static Device0, prior: u32) -> (Box<Topology<'static>>, Applied, Log) {
     let mut t = topo(d);
     let mut log = Log::default();
     let a = apply(v, &mut t, &boot(prior), &mut log);
@@ -605,18 +610,18 @@ fn the_installers_retention_keeps_the_newest_restore_points_and_never_the_trial(
 #[test]
 fn the_trial_rule_is_the_ab_rule() {
     use proto::{trial_next, Next};
-    assert_eq!(trial_next(0, 0, 3), Next::Confirm);
-    assert_eq!(trial_next(5, 0, 3), Next::Confirm, "a cleared counter confirms whatever it was");
-    assert_eq!(trial_next(0, 1, 3), Next::Wait);
-    assert_eq!(trial_next(0, 2, 3), Next::Wait);
-    assert_eq!(trial_next(0, 3, 3), Next::RollBack);
-    assert_eq!(trial_next(2, 4, 3), Next::Wait, "attempts count from the boot that took the snapshot");
-    assert_eq!(trial_next(2, 5, 3), Next::RollBack);
+    assert_eq!(trial_next(0, 0, 3, 4, 5), Next::Confirm);
+    assert_eq!(trial_next(5, 0, 3, 4, 5), Next::Confirm, "a later good boot confirms");
+    assert_eq!(trial_next(0, 1, 3, 4, 4), Next::Wait);
+    assert_eq!(trial_next(0, 2, 3, 4, 4), Next::Wait);
+    assert_eq!(trial_next(0, 3, 3, 4, 4), Next::RollBack);
+    assert_eq!(trial_next(2, 4, 3, 4, 4), Next::Wait, "attempts count from the boot that took the snapshot");
+    assert_eq!(trial_next(2, 5, 3, 4, 4), Next::RollBack);
 }
 
 // ── launch grants: a package row that starts ──────────────────────
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the fixture checks composition without starting the service")]
 #[path = "../../../../userspace/services/compmgr/src/tree.rs"]
 mod tree;
 
@@ -1437,7 +1442,7 @@ fn without_a_mark_or_an_index_there_is_no_floor() {
 
 // ── upgrades in flight ────────────────────────────────────────────
 
-fn acme_at(version: &str, fill: u32) -> Vec<u8> {
+pub(crate) fn acme_at(version: &str, fill: u32) -> Vec<u8> {
     let mut s = Spec::acme();
     s.version = version.into();
     s.images = vec![("ACME.ELF".into(), (0..300u32).map(|i| (i * fill) as u8).collect())];
@@ -1446,7 +1451,7 @@ fn acme_at(version: &str, fill: u32) -> Vec<u8> {
 
 /// What pkgd leaves for an upgrade: the new version staged beside the old, and
 /// the pair in SUPERSEDE.REQ.
-fn stage_upgrade(v: &mut Volume<MemDev>, old: &[u8], new: &[u8]) -> String {
+pub(crate) fn stage_upgrade(v: &mut Volume<MemDev>, old: &[u8], new: &[u8]) -> String {
     let name = stage(v, new);
     let root = v.root();
     let mut body = [0u8; proto::SUPERSEDE_REC];
@@ -1658,4 +1663,45 @@ fn an_upgrade_the_volume_cannot_snapshot_leaves_the_old_version_applied() {
             .count();
         assert_eq!(admits, 1, "boot {boot_no}: the old version's receipt once");
     }
+}
+
+#[test]
+fn orderly_reboot_keeps_trial_pending() {
+    let d = signed_device();
+    let mut vol = volume();
+    stage(&mut vol, &acme());
+    let mut boot = boot(0);
+    boot.good = 7;
+    let mut log = Log::default();
+    let id = apply(&mut vol, &mut topo(d), &boot, &mut log).trial.unwrap();
+    apply(&mut vol, &mut topo(d), &boot, &mut log);
+    assert_eq!(table(&mut vol), vec![(id, SnapState::Trial)]);
+    boot.good += 1;
+    apply(&mut vol, &mut topo(d), &boot, &mut log);
+    assert_eq!(table(&mut vol), vec![(id, SnapState::Kept)]);
+}
+
+#[test]
+fn bounded_staging_receipts_each_skip() {
+    let mut vol = volume();
+    let root = vol.root();
+    let bytes = acme();
+    let id = Package::parse(&bytes).unwrap().id();
+    let max = proto::IDS_MAX;
+    let mut names = vec![proto::stage_filename(&id.as_chunks::<4>().0[0]),
+                         proto::stage_filename(&id.as_chunks::<4>().0[1])];
+    for i in 0..max + 1 {
+        let name = proto::stage_filename(&(i as u32).to_be_bytes());
+        if !names.contains(&name) { names.push(name); }
+    }
+    for name in &names {
+        let ino = vol.create(root, name, Kind::File, 0o644).unwrap();
+        vol.write(ino, 0, &bytes).unwrap();
+    }
+    vol.commit().unwrap();
+    let (_, applied, log) = run(&mut vol, signed_device(), 0);
+    assert!(applied.fresh.len() <= 1);
+    let count = |why| log.records.iter().filter(|r| r.n[2] == Refusal::Boot(why).code()).count();
+    assert_eq!(count(proto::BootWhy::StageLimit), names.len() - max);
+    assert_eq!(count(proto::BootWhy::StageName) + count(proto::BootWhy::Duplicate) + applied.fresh.len(), max);
 }

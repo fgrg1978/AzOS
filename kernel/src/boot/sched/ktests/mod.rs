@@ -14,6 +14,7 @@ mod percpu_accessor;
 mod tpidr;
 mod user_state;
 mod sched_class;
+mod class_cover;
 #[cfg(feature = "personality-linux")]
 mod sig_stale_slot;
 mod donation_stale_slot;

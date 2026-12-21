@@ -6,8 +6,9 @@ use crate::route::{route, Export, NoRoute};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use azos_decision::{Rule, Verdict};
-use azos_decisions::{DecisionsCall, DecisionsClient, Filter, ProvenanceRecord, QUERY_IDS, RULES, VERDICTS};
+use azos_abi::error::Status;
+use azos_decisions::{DecisionsClient, Filter, ProvenanceRecord, RULES, VERDICTS};
+use azos_rpc::endpoint::total;
 use azos_idl::{header, IdlError, MsgDesc, Transport, MSG_VERSION};
 use azos_zenoh::codec::Writer;
 use azos_zenoh::network::{
@@ -36,8 +37,6 @@ pub const PUBLISH_BURST: usize = 8;
 pub const PUBLISH_PERIOD_NS: u64 = 100_000_000;
 /// Key-expression ids the router may define for itself.
 const KEYS_MAX: usize = 64;
-/// Pages of one receipt search (each holds [`QUERY_IDS`] ids).
-const RECEIPT_PAGES: usize = 8;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -56,18 +55,6 @@ pub struct Config {
     pub me: u32,
 }
 
-/// The authority of one op, relative to the moment the host mints it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Warrant {
-    /// Query id the gateway assigns, never 0. The server sees it as the badge of the call, so a call is told from the next and a receipt is matched to it.
-    /// It does not name the requester: the ZenohID a query carries (`source_info`) is written by the querier, the link authenticates nobody, and so the gateway vouches for none.
-    pub badge: u32,
-    /// The warrant lapses this long after it is minted.
-    pub life_ns: u64,
-    /// The call's deadline, from the call.
-    pub deadline_ns: u64,
-}
-
 pub trait Host {
     fn now_ns(&mut self) -> u64;
     fn log(&mut self, line: &str);
@@ -77,18 +64,8 @@ pub trait Host {
     fn decisions(&mut self, req: &mut MsgDesc) -> Result<(), i64>;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Invoked {
-    /// `Err` is the kernel's negative code: the warrant or the call was refused.
-    pub result: Result<(), i64>,
-    /// The expiry the warrant was minted with, absolute nanoseconds. 0 when none was minted.
-    pub expiry_ns: u64,
-}
-
-/// Where bytes go: one write is one stream-framed batch (prefix included).
-pub trait Link {
-    fn send(&mut self, bytes: &[u8]) -> bool;
-}
+pub use azos_rpc::endpoint::{Invoked, Receipts, Warrant};
+pub use azos_rpc::stream::Link;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -128,7 +105,8 @@ pub struct Gw {
     sn_mask: u64,
     batch: usize,
     cookie: Vec<u8>,
-    /// The id the next query's warrant carries (never 0).
+    /// The id the next query's warrant carries (never 0): the server's badge of the call, which tells a call from the next and matches its receipt.
+    /// It does not name the requester: the ZenohID a query carries (`source_info`) is written by the querier, the link authenticates nobody, and so the gateway vouches for none.
     next_badge: u32,
     peer_lease_ms: u64,
     last_rx: u64,
@@ -138,6 +116,7 @@ pub struct Gw {
     last_publish: u64,
     window_start: u64,
     window_count: u32,
+    receipts: Receipts,
     pub stats: Stats,
 }
 
@@ -147,71 +126,6 @@ struct Dec<'a, H: Host>(core::cell::RefCell<&'a mut H>);
 impl<H: Host> Transport for Dec<'_, H> {
     fn call(&self, msg: &mut MsgDesc) -> azos_idl::Result {
         self.0.borrow_mut().decisions(msg).map_err(|rc| IdlError::Transport(rc as isize))
-    }
-}
-
-/// The decision total now (the newest id held when nothing newer is asked for).
-fn total<C: DecisionsCall>(c: &C) -> Option<u64> {
-    let r = c.query(Filter { after: u64::MAX, ..Filter::ANY }.pack()).ok()?;
-    Some(azos_decisions::unpack_count(r[0]).1)
-}
-
-fn newest_of<C: DecisionsCall>(c: &C, subject: u32, mark: u64) -> Option<ProvenanceRecord> {
-    let mut f = Filter { subject: Some(subject), after: mark, ..Filter::ANY };
-    let mut newest = 0;
-    for _ in 0..RECEIPT_PAGES {
-        let r = c.query(f.pack()).ok()?;
-        let n = azos_decisions::unpack_count(r[0]).0.min(QUERY_IDS);
-        if n == 0 {
-            break;
-        }
-        newest = r[n];
-        f.after = newest;
-        if n < QUERY_IDS {
-            break;
-        }
-    }
-    if newest == 0 {
-        return None;
-    }
-    azos_decisions::fetch(c, newest).ok().flatten()
-}
-
-/// Derive record of the warrant minted with `expiry_ns`, after `mark`.
-/// Written under the gateway's Domain, not its task id. The expiry is a nanosecond clock reading, and no other task's derive carries it.
-fn derive_of<C: DecisionsCall>(c: &C, mark: u64, expiry_ns: u64) -> Option<ProvenanceRecord> {
-    let mut f = Filter {
-        rule: Some(Rule::CapDerive as u8),
-        verdict: Some(Verdict::Admit as u8),
-        after: mark,
-        ..Filter::ANY
-    };
-    for _ in 0..RECEIPT_PAGES {
-        let r = c.query(f.pack()).ok()?;
-        let n = azos_decisions::unpack_count(r[0]).0.min(QUERY_IDS);
-        for &id in &r[1..1 + n] {
-            if let Some(p) = azos_decisions::fetch(c, id).ok().flatten() {
-                if p.n[2] == expiry_ns {
-                    return Some(p);
-                }
-            }
-        }
-        if n < QUERY_IDS {
-            break;
-        }
-        f.after = r[n];
-    }
-    None
-}
-
-/// Newest of the gateway's own decisions and its warrant's derive record.
-/// A refusal is the kernel's record under the task id. The derive record exists when the kernel keeps admissions (Kconfig `DECISION_RECORDS_DEV`).
-fn receipt<C: DecisionsCall>(c: &C, me: u32, mark: u64, expiry_ns: u64) -> Option<ProvenanceRecord> {
-    let own = newest_of(c, me, mark);
-    let derive = if expiry_ns != 0 { derive_of(c, mark, expiry_ns) } else { None };
-    match (own, derive) {
-        (Some(a), Some(b)) => Some(if a.seq > b.seq { a } else { b }),
-        (a, b) => a.or(b),
     }
 }
 
@@ -243,6 +157,7 @@ impl Gw {
             last_publish: 0,
             window_start: 0,
             window_count: 0,
+            receipts: Receipts::new(cfg.me),
             stats: Stats::default(),
         }
     }
@@ -321,12 +236,13 @@ impl Gw {
         if self.state == State::Dead {
             return;
         }
+        let received_at = host.now_ns();
         self.rx.extend_from_slice(bytes);
         while self.state != State::Dead {
             let Some((batch, rest)) = split_stream(&self.rx) else { break };
             let (batch, consumed) = (batch.to_vec(), self.rx.len() - rest.len());
             self.rx.drain(..consumed);
-            self.last_rx = host.now_ns();
+            self.last_rx = received_at;
             self.on_batch(host, link, &batch);
         }
         if self.rx.len() > 2 + self.batch {
@@ -516,16 +432,16 @@ impl Gw {
             msg.words[1 + i] = u64::from_le_bytes(c.try_into().unwrap_or([0; 8]));
         }
         let life_ms = r.timeout_ms.filter(|&t| t != 0).unwrap_or(self.cfg.timeout_max_ms).min(self.cfg.timeout_max_ms);
-        let life_ns = life_ms * 1_000_000;
-        let warrant = Warrant {
-            badge: self.take_badge(),
-            life_ns,
-            deadline_ns: if op.deadline_ns != 0 { op.deadline_ns.min(life_ns) } else { life_ns },
-        };
+        let expiry_ns = self.last_rx.saturating_add(life_ms * 1_000_000);
         // The decision total before the op. One query at a time, so whatever the kernel writes for this subject after it is this query's.
-        let mark = total(&DecisionsClient::new(Dec(core::cell::RefCell::new(&mut *host)))).unwrap_or(0);
+        let mark = total(&DecisionsClient::new(Dec(core::cell::RefCell::new(&mut *host))));
+        // The mark can take long: the query's time is counted from its arrival.
+        let Some(warrant) = Warrant::at(self.take_badge(), expiry_ns, op.deadline_ns, host.now_ns()) else {
+            self.stats.refused += 1;
+            return self.reply(host, link, r, &key, code::REFUSED, None, &[Status::Deadline.to_syscall_ret() as u64]);
+        };
         let inv = host.invoke(endpoint, &mut msg, &warrant);
-        let receipt = receipt(&DecisionsClient::new(Dec(core::cell::RefCell::new(&mut *host))), self.cfg.me, mark, inv.expiry_ns);
+        let receipt = self.receipts.find(&DecisionsClient::new(Dec(core::cell::RefCell::new(&mut *host))), mark, inv.minted);
         let (code, words) = match inv.result {
             Err(e) => {
                 self.stats.refused += 1;

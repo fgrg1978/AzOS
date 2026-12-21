@@ -55,7 +55,7 @@ on a claim that does not hold the image or a window that covers it.
 |-----------|---------|
 | `F_FREE` | In the buddy lists, owned by nobody. |
 | `F_ALLOCATED` | Handed out by the allocator. |
-| `F_RESERVED` | Never allocatable: kernel image, the descriptor array, memory-map holes. `free` accepts a reserved frame that was taken with `reserve_range` and is being given back. |
+| `F_RESERVED` | Never allocatable: kernel image, the descriptor array, memory-map holes. `free` refuses it; only `release_reserved` gives back frames taken with `reserve_range`, never the descriptor array's. |
 | `F_PINNED` | Modifier: not to be freed or moved while set. `free` refuses a pinned frame. |
 | `F_COMPRESSED`, `F_SWAPPED` | Modifiers: the contents are held compressed, or have been written to swap. |
 | `F_CACHED` | Free, but held in a hart's page cache: counted free, not in a buddy list. |
@@ -67,7 +67,7 @@ frame is linked into a list, but every frame of it has `F_FREE`. Orders run
 are absolute, a buddy block of the right order is also aligned in physical
 address space, which is what a 2 MiB leaf needs.
 
-With Kconfig `SLAB_HARDENED` (default y) a block leaves its free list only if
+In every build a block leaves its free list only if
 both neighbours link back to it and its descriptor still names the list's
 order; a damaged list panics with the addresses. With `ALLOC_RANDOM` (default
 y, n on certifiable and static-separation builds) a freed block may go to the
@@ -80,8 +80,19 @@ The API in `pmm.rs` has three groups of calls:
 | Layer | Functions |
 |-------|-----------|
 | Blocks by frame number, contents unspecified | `pmm::alloc(order, colour_mask, node)`, `pmm::free(pfn, order)`. `colour_mask` and `node` are accepted and ignored. |
-| Physical addresses, zeroed | `alloc_page`, `alloc_contiguous`, `alloc_contiguous_aligned`, `free_page`, `reserve_range`, `reserve_dma_pool`. |
+| Physical addresses, zeroed | `alloc_page`, `alloc_contiguous`, `alloc_contiguous_aligned`, `free_page`, `free_run`, `reserve_range`, `release_reserved`, `reserve_dma_pool`. |
 | Caller promises to overwrite | `alloc_page_uninit`, `alloc_contiguous_aligned_uninit` (both `unsafe`), `zero_frame`. |
+
+`free`, `free_page` and `free_run` take back only allocated, unpinned frames
+and return nothing. A refused free (already free, pinned, reserved, a page of
+the kernel half's table pool, not managed) is a corrupt owner or descriptor, as
+Linux `bad_page` treats it: the frames stay out of the lists, `pmm::bad_frees()`
+counts it and keeps the address, and Kconfig `PMM_BAD_FREE_HALT` (default on
+for every SECURITY posture but general) panics. `try_free`, `try_free_page` and
+`try_free_run` answer the refusal instead, for a caller that expects one. A user
+address space's teardown frees only the leaves whose frame `pmm::is_freeable`
+says a free takes, so a device, reserved or pinned frame mapped into ring 3 is
+never offered.
 
 `free` may give a block back one frame at a time; the frames merge as they
 arrive. A run from `alloc_contiguous` is a buddy block of the order that holds
@@ -142,7 +153,7 @@ no frame until the first touch, and no lock on the fault but the address
 space's own. That is Kconfig `MM_DEMAND_PAGING`
 (default y; n on industrial and automotive): the reservation is charged to
 the page budget when it is made, so a fault never refuses on quota. A mapping
-with `MAP_POPULATE` or `MAP_LOCKED`, every mapping of a `mem = "locked"` row,
+with `MapFlags::POPULATE` or `LOCKED`, every mapping of a `mem = "locked"` row,
 and with `MM_PRECOMMIT_RT` every mapping of a real-time-class task are
 committed at map time; with the option off, every mapping is. A shared Anon
 object has its frames at create, because every mapper needs the same frames.
@@ -152,8 +163,10 @@ Operations on an object, all in `memobj.rs`:
 | Operation | Functions |
 |-----------|-----------|
 | Map/unmap | The mapping a task made is recorded on its holder record (`MemHolder::map_va`, `map_space`, `map_pages`, `map_write`). `memobj_resolve_map` bounds a map by the capability's rights; `memobj_protect_ref` changes access within what the map was allowed. |
-| Revoke | A share is taken back with the warrant it derived from: the sweep of `SYS_CAP_REVOKE` hands each swept `Cap<Shm>` to `memobj_warrant_swept` (the `SweptHook` of `cap_store.rs`, registered at boot), which unmaps the Domain's holders on every hart and gives back their references. The sweep first drops the objects the Domain still names by another `Cap<Shm>` slot (`SweptSet::retain_unheld`, asked under the table's lock), and other Domains' holders are untouched. There is no resize operation: an object's page count is fixed at creation, and reclaim takes frames only from a volatile object (`ATTR_VOLATILE`). |
-| Clone | `memobj_clone`: frames are shared through `FrameDesc::refcount` until a write mapping or `memobj_cow_break` gives the clone its own. |
+| Revoke | A share is taken back with the warrant it derived from: the sweep of `SYS_CAP_REVOKE` hands each swept `Cap<Shm>` to `memobj_warrant_swept` (the `SweptHook` of `cap_store.rs`, registered at boot), which unmaps the Domain's holders on every hart and gives back their references. The sweep first drops the objects the Domain still names by another `Cap<Shm>` slot (`SweptSet::retain_unheld`, asked under the table's lock), and other Domains' holders are untouched. A fault that looked before the revoke publishes no leaf: the holder's record is checked and the leaf written in one `MEMOBJS` section (`memobj_publish_leaf_ref`), so the revoke ends before it (no leaf) or after it (it finds the leaf and unmaps it). There is no resize operation: an object's page count is fixed at creation, and reclaim takes frames only from a volatile object (`ATTR_VOLATILE`). |
+| Clone | `memobj_clone`: frames are shared through `FrameDesc::refcount` until a write mapping or `memobj_cow_break` gives the clone its own. A source with a writable holder, a pipe region or a Contig source is copied at once; the copy holds a kernel reference on the source, so reclaim leaves it in place until the copy ends. A source whose clone is gone has its shared marks cleared when reclaim, a kernel pin or a protect next asks. |
+| Kernel view | `memobj_create_kernel_view` is a second kernel object over frames of a kernel Contig object. The view owns no frame and holds a kernel reference on the object it views, so that object outlives it. |
+| Kernel pin | `memobj_frames_pin` hands the kernel direct-map addresses of an Anon or Contig object's frames. It refuses (`Busy`) pages a clone shares and (`BadArg`) a page with no frame, and a Paged object. |
 | Move | `memobj_move` hands a task's references, its charge (when it holds the owning reference) and its ownership to another task. |
 | Share | The IPC transfer's duplicate entry derives an attenuated capability; the receiver's map is bounded by the rights it received. |
 
@@ -258,12 +271,18 @@ writes. There is no second cache to keep coherent.
   (`crates/core/mm/src/page_backing.rs`): `read_page`/`write_page` over a
   `PageKey`. `azos_fs::FsPageBacking` implements it over a filesystem's
   positional `read_at`/`write_at` (`crates/fs/src/pagecache.rs`).
-* **Reading and writing from the kernel.** `memobj_paged_frame_ref`,
-  `memobj_paged_read_ref`, `memobj_paged_write_ref`.
+* **Reading and writing from the kernel.** `memobj_paged_read_ref`,
+  `memobj_paged_write_ref`; a shared-mapping fault takes the frame through
+  `memobj_paged_frame_mapped_ref`, which reads a page in only while a holder
+  maps it.
 * **Dirty state.** A page is dirty after a kernel write, after a `write`
-  request of `memobj_paged_frame_ref`, and for as long as a writable mapping
+  request of `memobj_paged_frame_mapped_ref`, for as long as a writable mapping
   reaches it (no PTE dirty bit is read, so a writable mapping is taken to be
-  writing). `PagedInfo` exposes `resident`, `dirty` and `flushing` bitmaps.
+  writing), and when that mapping ends: every path that drops a writable holder's
+  record (`munmap`, revoke, exec, exit) marks the resident pages of its window dirty
+  in the same `MEMOBJS` section (`end_write_mapping_locked`), so a store made after a
+  flush in flight copied the page is flushed, never dropped as clean.
+  `PagedInfo` exposes `resident`, `dirty` and `flushing` bitmaps.
 * **Write-back.** `memobj_paged_writeback_ref` clears the dirty bit before the
   write, so a store that lands during it keeps the page dirty; a failed write
   makes the page dirty again. A page being written back is pinned by its
@@ -277,7 +296,9 @@ writes. There is no second cache to keep coherent.
   that was dirty a moment ago can go in the same pass.
 * **Length.** An object never changes the file's length: reads and write-backs
   clamp to the size it was attached at. `memobj_paged_set_size_ref` re-attaches
-  it; `memobj_paged_forget_ref` forgets pages at or after an offset.
+  it: it revokes writable mappings of the pages that go, writes back, and then
+  drops the old-end page and after on a longer file and every page on a shorter
+  one; `memobj_paged_forget_ref` forgets pages at or after an offset.
 * **End of life.** `memobj_paged_close_ref` is the one way a dirty object ends:
   flush, then the kernel's reference goes and the frames with it.
 
@@ -306,27 +327,63 @@ it with the mapping's exact permissions.
   window); the file is identified by the filesystem's own key under that
   filesystem's backing, so every mapper of the same file reaches the same
   object and the same frames.
-* **`MAP_SHARED`** maps the cache's own frame, in a mapping placed in the mmap
+* **`MapFlags::SHARED`** maps the cache's own frame, in a mapping placed in the mmap
   area: every mapper sees every store. The task books the mapping in
   the object (`memobj_note_mapping_at_ref`, which names the cache page the
   mapping starts at), so the cache can drop a page out of this address space,
-  and a writable mapping makes the page dirty. The pager clears the mapping's
+  and a writable mapping makes the page dirty. The holder's record is the only
+  thing that lets a fault install a leaf: the check and the publish of the leaf
+  are one `MEMOBJS` section (`memobj_publish_leaf_ref`), so a fault after a revoke
+  is the task's (`NotMapped`) and no leaf outlives its record. The pager clears the mapping's
   leaves when it ends, so the sweep that frees a space's own frames never meets
   one of the cache's (`pager::unmap_shared`). Pages go back to the file
   at `munmap`, at the file's sync, at task exit (`exit_writeback`), or at the
   flusher's pass.
-* **`MAP_PRIVATE`** is a region of the task's own, placed and charged like an
+* **Containment.** At the degrade level `CONTAINED` the writable shared file
+  mappings stop storing. The setter only counts the edge (`contain_edge`); a
+  worker in the stop class reads the level again and calls
+  `memobj_contain_writable_shared`, one object per hold: the leaves of each
+  writable window go in the first hold, the shootdown runs with no lock, and a
+  second hold marks the window's pages dirty and ends the write half of the
+  record, so a store that a stale translation still made is flushed, never lost.
+  From then on a fault of such a mapping installs a read leaf, a store to it
+  fails (`AlreadyMapped`), a kernel word write through the record is refused,
+  and a mapping booked while contained is read-only. `contain_done_epoch` is the
+  edge count the worker has settled: nothing stored after it reaches the
+  volume; stores between the edge and the epoch may, bounded by one pass. The
+  flusher goes on writing what the cache holds. Leaving containment gives each
+  record back the write access its capability allowed and clears the read
+  leaves, so the next fault installs a write leaf. A file mapping is never
+  protected through a capability (`memobj_protect_ref` refuses it).
+* **`MapFlags::PRIVATE`** is a region of the task's own, placed and charged like an
   anonymous mapping. Each page is a copy of the cache page taken at the first
   touch, so stores never reach the cache or the file.
+* **Lease.** A file mapping is made under a lease: a slot in the mapping
+  process's capability table derived from the `Cap<File>`, with one group per
+  (process, file) that lists the cache objects the process maps shared through
+  it (`file_lease.rs`). Revoking the file capability sweeps the slot and ends
+  the group. For a shared mapping the sweep revokes the holders of the group's
+  objects in the mapper's Domain: their windows are unmapped on every hart,
+  and a fault that looked before the revoke publishes no leaf, because the
+  holder check and the leaf's publish are one `MEMOBJS` section, for the cache
+  and for a shared memory object alike. A private mapping is not unmapped: its
+  page is copied from the cache only while the group lives, checked after the
+  cache is read, so a fault after the revoke gets `NotMapped` and never a copy;
+  the pages already copied are the process's own memory and stay. A fork child
+  holds its own lease slot for each group whose private mappings it inherited,
+  one hold per mapping record, so a revoke ends the group for parent and child
+  and the group outlives the owner's unmap or exit until its last record goes.
+  When the owner's capability table goes with its exit the group is orphaned:
+  nothing can revoke it and it ends with its last mapping.
 * **Pager seam.** The page cache is `azos_mm::memobj`'s Paged objects, which the
   pager calls directly. A file object counts its users (`memobj_paged_users_*`),
   raised as regions are made or copied by a fork and dropped as they are removed;
   a cache entry nobody uses stays until a call needs room and reaps it.
 * **Entry point.** `file_map::sys_file_mmap(cap, len, off, prot, flags)`;
-  `MAP_SHARED = 1` and `MAP_PRIVATE = 2`.
+  `SHARED = 1` and `PRIVATE = 2`.
 
-Regions are never executable (`PROT_EXEC` is refused before a region is made)
-and a `PROT_NONE` range is not a region. A cut of a file region may only take
+Regions are never executable (`Prot` has no execute bit; any other bit is
+`Invalid`) and a `Prot::NONE` file range is `Invalid`, not a region. A cut of a file region may only take
 whole regions, because the cache counts regions.
 
 A pager that cannot answer at once could return `Supply::Pending`; no
@@ -428,7 +485,7 @@ limit that needs a chunk is refused, the one exception to "a fault never
 refuses on quota": a ring-3 touch kills the task with the exit note
 `Limit(Pages)` (not `Faulted(Segv)`, a bad pointer's)
 and writes a durable `SAFETY_MM_QUOTA_FAULT` record with the address, and a
-kernel copy into the page answers `EFAULT`; a mapping that would leave the window gets an object of its own. The lookup is a
+kernel copy into the page answers `Fault`; a mapping that would leave the window gets an object of its own. The lookup is a
 binary search over the space's mapping records and one or two loads into the
 object.
 
@@ -646,20 +703,20 @@ holds, then is retried once. A slab is taken with the caller's interrupt state
 restored, so this layer never calls the page allocator masked, and the page
 allocator masks interrupts itself, so an interrupt handler may allocate.
 
-Hardening: with `SLAB_HARDENED` (default y) a free object's link is stored as
+Hardening, in every build: a free object's link is stored as
 `next ^ key ^ byteswap(address)` with a key per slab page, a pop checks the
 decoded link names an object of the same slab, a free checks the pointer is
 an object and not the one freed last, and the slab list unlinks only a slab
 whose neighbours link back to it; a failure panics with the addresses. With
 `ALLOC_RANDOM` a new slab hands out its objects from a random start in a
-random step coprime with the object count. The key and the draw come from the
-entropy pool, or from the timer tick mixed with the page address before the
-pool is seeded or when interrupts are masked. `KHEAP_SLAB_DEBUG` poisons freed
-objects (`0x6b`) and red-zones the class slack (`0xbb`), and panics on a
-write after free or an overrun.
+random step coprime with the object count. The key, start and step derive
+from one generator word per slab, including in interrupt context. Before the
+pool is seeded, this draw is weak. `KHEAP_SLAB_DEBUG` poisons freed objects
+(`0x6b`) and red-zones the class slack (`0xbb`), and panics on a write after
+free or an overrun.
 
 Source: `crates/core/mm/src/kheap.rs`, `crates/core/mm/src/slab.rs`,
-`config/limits/Kconfig.limits`, `config/subsys/Kconfig.topology`.
+`config/limits/Kconfig.limits`, `crates/core/topology/Kconfig.topology`.
 
 ## Kernel image permissions (W^X)
 
@@ -761,7 +818,7 @@ Kernel-memory classes (`KmemClass`):
 | `PageTable` | A page-table frame grown by the Domain's own mappings after its address space was installed. Also counted in the frame budget: two ledgers, two limits. | The task whose own root the table is under. The table a first touch of a reserved page builds is promised: its frame and these bytes are charged past the limit (`KmemBudget::charge_unrefused`), never refused. The overshoot is bounded by the tables of the Domain's reserved pages: at most one per distinct 2 MiB touched, so about `mem_pages` x 4 KiB in the sparse worst case (a table per page) and `mem_pages / 128` KiB when the pages are dense. It goes back with the unmap or the exit; a plain table charge is refused until it has |
 | `IoRing` | One io_ring's table entry (`IoRingState`), while the ring lives; the ring's page is a frame of the budget. Both are charged to the calling process's Domain at create and given back by destroy, a release and the owner's exit. | The Domain of the creating process |
 | `Port` | One event port's record (`Port`: sources, queue, waiters), until the port is destroyed or its owner exits. | The Domain of the creating task |
-| `Bounce` | A block call's bounce buffer: `len` bytes (at most the ring's data window, `RING_DATA_BUF_SIZE`, 2048) of kernel heap, for as long as the call, or the queued request, holds it. Refused: the call answers `ENOMEM`. | The Domain of the submitting task |
+| `Bounce` | A block call's bounce buffer: `len` bytes (at most the ring's data window, `RING_DATA_BUF_SIZE`, 2048) of kernel heap, for as long as the call, or the queued request, holds it. Refused: the call answers `NoMemory`. | The Domain of the submitting task |
 
 A row that declares no `kmem_kib` gets the preset's default: Kconfig
 `KMEM_DEFAULT_KIB` (32 on embedded, 96 on SBC and desktop, 384 on server) plus
@@ -821,9 +878,18 @@ A pass runs when frames in use reach `MM_RECLAIM_HIGH_PCT` percent, or a Domain
 with a frame limit has crossed its own high watermark. The task is placed on
 the lowest CPU outside `RCU_NOCBS_CPUS` and the topology's `isolcpus`, at
 `MM_RECLAIM_PRIORITY`, and a pass is refused if the CPU it finds itself on is
-in that set. A Domain on a `mem = "locked"` row is never reclaimed
-(`PageBudget::storm_begin`), and real-time tasks' frames are committed at map
-time and have no region to take a page from.
+in that set. A Domain is never reclaimed (`PageBudget::storm_begin`, the
+age table, the volatile purge, the swap policy) when its row is `mem = "locked"`
+or one of its tasks has a real-time class or a base priority in the real-time
+band (`boot::swap::pins_memory`, built on `azos_sched::domain_pinning_task`).
+Pages of such a Domain that went out before the class changed come back by
+their first touch; they are not swapped further. The swap policy reads a
+per-Domain answer refreshed once per reclaim round, so a class change that lands
+during one swap step is seen by the next. Real-time tasks' frames mapped after the
+change are committed at map time and have no region to take a page from, and
+`mprotect` or `fork` of a process with a real-time thread waits only for a
+store that was already in flight when its class changed: the storm opens no new
+one in its space.
 
 ### Stage 2: the compressed pool
 
@@ -899,7 +965,7 @@ and its number in the object, so one entry serves every mapper.
   a NIC queue, a buffer shared for one call: a key or frame buffer) addresses its region's pages directly, and a page
   that can be out cannot be addressed. A swappable object handed as such a region
   is refused by name (`ring_region`: `UNSUPPORTED` for a queue and a call buffer,
-  `EINVAL` for a NIC queue) and the refusal is a `swappable-ring` decision record
+  `Invalid` for a NIC queue) and the refusal is a `swappable-ring` decision record
   with the attach site. An application that wants swappable memory and a kernel
   ring uses two objects.
 * **Who pins.** A mapper pins the object when any thread of its process group has a
@@ -920,12 +986,12 @@ and its number in the object, so one entry serves every mapper.
   - a process with no real-time thread (a locked Domain alone) is not on a
     real-time path, and its map waits for the pages (refused, site 1, when one
     cannot come back);
-  - a process with a real-time thread is refused, `-EBUSY` with a `pin-restore`
+  - a process with a real-time thread is refused, `Busy` with a `pin-restore`
     record of site 1, and never waits on the pool or the swap device on its
     real-time path. Its contract: map such objects before it becomes real-time,
     or call `MEMOBJ_RESTORE` on the object in its setup phase (its reference then
     keeps every storm off the object) and map after it, never in the loop. The
-    op needs `READ` and `MAP`, and refuses (`-EINVAL`, nothing done) a process
+    op needs `READ` and `MAP`, and refuses (`Invalid`, nothing done) a process
     that does not pin memory: for it the next storm takes the pages again, and
     the restores would be charged to the object's owner.
 * **Opt-in.** Private anonymous memory is always reclaimable; a shared object needs
@@ -936,7 +1002,7 @@ and its number in the object, so one entry serves every mapper.
 * **Charge and life.** A page that is out has given its charge back and its
   restore charges it again (`PageBudget::charge_restore`); the last release
   gives back what is resident and drops the object's pool entries. MOVE of the
-  owning reference and clone answer `-EBUSY` while a page is out or moving.
+  owning reference and clone answer `Busy` while a page is out or moving.
 * **Aging.** `pager::age_objects` feeds the same generation table as
   `pager::age_slots` does for private pages: the object's slots say what is
   resident, and the Accessed bit is harvested through each recorded mapping.
@@ -981,7 +1047,8 @@ A segment leaves in three steps, none holding the pool lock across I/O:
 `Pool::swap_stage` copies its bytes out; `Pool::swap_commit` frees the frames
 once the copy is on the medium. The Domain's bytes move from the pool ledger to
 the swap ledger at the commit. A segment holding a page of a Domain on a
-`mem = "locked"` row is never picked.
+`mem = "locked"` row, or holding one of a Domain with a real-time task, is never
+picked.
 
 A segment brought back by a swap-in has its slot discarded (Kconfig `BLK_DISCARD`
 not off) after the commit freed it. Each slot has its own mark while its discard
@@ -1055,7 +1122,7 @@ a `Frame`).
 
 Marker lifecycle rules (`pager.rs`): the pool entry stays until the restored
 frame is installed, then is dropped by generation; whatever ends the address
-range (`munmap`, `mprotect(PROT_NONE)`, the space's end) clears the markers and
+range (an unmap, a protect to `Prot::NONE`, the space's end) clears the markers and
 drops the entries; a fork gives the child a marker and a pool entry sharing the
 parent's blob for each page the parent has out, after waiting for stores in
 flight.

@@ -48,7 +48,7 @@ fn the_fork_claims_its_row_before_the_child_exists_and_gives_it_back() {
     assert!(after[miss..].contains("set_task_mem_row(child_idx,parent_row)"), "the child's exit gives it back");
     // The exit that returns the count is the one that returns a spawn's.
     let life = code(include_str!("../../../../crates/core/sched/src/scheduler/lifecycle.rs"));
-    assert!(life.contains("lett=task_mut(idx);letrow=t.mem.row;t.mem.row=0;row_release(row);"), "the exit releases the task's row once");
+    assert!(life.contains("row_release(TASKS[idx].mem.row.swap(0,Ordering::Relaxed));"), "the exit releases the task's row once");
 }
 
 #[test]

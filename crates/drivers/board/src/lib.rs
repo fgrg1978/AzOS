@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The board as its firmware describes it.
-//!
-//! One [`Board`], read once at boot by a [`BoardSource`] (the device tree on
-//! riscv64 and aarch64) and published before any driver binds; afterwards
-//! [`board`] is a load. A driver reads the facts it needs at init and keeps
-//! them: nothing here is on a hot path. What the firmware does not describe
-//! is a Kconfig symbol of the board's defconfig, never a constant here.
+//! One [`Board`], read once at boot and published before any driver binds.
+//! What the firmware does not describe is a Kconfig symbol, never a constant here.
 
 #![no_std]
 
@@ -36,8 +31,7 @@ pub struct MemRange {
 pub enum ConsoleKind {
     /// A 16550 (`ns16550a`, `ns16550`, the K1's `intel,xscale-uart`).
     Ns16550,
-    /// The Synopsys DesignWare APB UART (`snps,dw-apb-uart`): a 16550 whose
-    /// LCR write is dropped while the core is busy.
+    /// The Synopsys DesignWare APB UART (`snps,dw-apb-uart`): a 16550 whose LCR write is dropped while busy.
     DwApb,
     /// ARM PrimeCell PL011 (`arm,pl011`).
     Pl011,
@@ -59,8 +53,7 @@ pub struct Console {
     pub kind: ConsoleKind,
 }
 
-/// The RISC-V PLIC: where it is, how many sources it has, and each hart's
-/// supervisor context.
+/// The RISC-V PLIC: where it is, how many sources it has, and each hart's supervisor context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plic {
     pub base: u64,
@@ -135,8 +128,7 @@ unsafe impl Sync for Cell {}
 static BOARD: Cell = Cell(UnsafeCell::new(MaybeUninit::zeroed()));
 static STATE: AtomicU8 = AtomicU8::new(EMPTY);
 
-/// Publish the board. Once, on the boot CPU, before any driver binds; a
-/// second call is refused and the first board stays.
+/// Publish once, on the boot CPU, before any driver binds; a second call is refused and the first board stays.
 pub fn publish(b: Board) -> Result<&'static Board, Board> {
     if STATE.compare_exchange(EMPTY, WRITING, Ordering::Acquire, Ordering::Relaxed).is_err() {
         return Err(b);

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The arithmetic half of `std::fs` on the native ABI (`azos_stdrt::fspure`):
-//! paths made absolute, the open flags of `OpenOptions`, the stat record.
-//! The calls are covered from ring 3 by the boot rows of the ported programs.
+//! Arithmetic of `std::fs` on the native ABI (`azos_stdrt::fspure`): absolute paths, open flags, the stat record.
 
 use azos_abi::cap::CapPerms;
 use azos_abi::fs::NodeKind;
@@ -13,7 +11,6 @@ fn norm(base: &str, path: &str) -> Result<String, PathError> {
     normalize(base.as_bytes(), path.as_bytes()).map(|p| String::from_utf8(p.bytes().to_vec()).unwrap())
 }
 
-/// A relative path hangs off the working directory; an absolute one ignores it.
 /// **Canary:** an `normalize` that always joined the base gives `/work/etc/x`.
 #[test]
 fn relative_paths_follow_the_base_and_absolute_ones_do_not() {
@@ -21,14 +18,11 @@ fn relative_paths_follow_the_base_and_absolute_ones_do_not() {
     assert_eq!(norm("/work", "/etc/x").unwrap(), "/etc/x");
 }
 
-/// `.`, doubled slashes and trailing slashes vanish.
 #[test]
 fn dots_and_slashes_are_dropped() {
     assert_eq!(norm("/", "./a//b/./c/").unwrap(), "/a/b/c");
 }
 
-/// `..` removes a component and can never climb above the root: a path cannot
-/// name anything outside the directory it is opened beneath.
 /// **Canary:** `..` that did not stop at the root would produce a leading `..`.
 #[test]
 fn dotdot_stops_at_the_root() {
@@ -38,7 +32,6 @@ fn dotdot_stops_at_the_root() {
     assert_eq!(norm("/a", "b/../../c").unwrap(), "/c");
 }
 
-/// The root normalises to `/` and a NUL follows every result.
 #[test]
 fn the_root_is_a_single_slash_and_results_are_nul_terminated() {
     let p = normalize(b"/x", b"/").unwrap();
@@ -58,7 +51,6 @@ fn bad_paths_are_refused() {
     assert_eq!(norm("/", &too_long), Err(PathError::TooLong));
 }
 
-/// The flags `File::open`, `File::create` and `OpenOptions` map to.
 /// **Canary:** swapping `WRITE` and `READ_WRITE` fails the second and third.
 #[test]
 fn open_options_become_native_flags() {
@@ -69,8 +61,7 @@ fn open_options_become_native_flags() {
     assert_eq!(open_flags(true, false, true, false, false, false), Ok(F::READ_WRITE | F::APPEND));
 }
 
-/// What `std` refuses on every platform is refused; `create_new` is refused
-/// because the native open cannot fail on an existing file.
+/// `create_new` is refused because the native open cannot fail on an existing file.
 /// **Canary:** answering `create_new` with `CREATE` would make it a silent `create`.
 #[test]
 fn impossible_combinations_are_refused() {
@@ -90,7 +81,6 @@ fn record(size: u64, kind: NodeKind, rights: CapPerms, mtime: u64) -> [u8; STAT_
     b
 }
 
-/// The stat record decodes at the offsets the ABI documents.
 /// **Canary:** reading the size from the kind offset gives 1, not 4096.
 #[test]
 fn the_stat_record_decodes() {
@@ -102,7 +92,6 @@ fn the_stat_record_decodes() {
     assert!(d.is_dir());
 }
 
-/// Read-only (`std`'s permission) is the absence of the `WRITE` right.
 #[test]
 fn readonly_means_no_write_right() {
     assert!(!Stat::from_bytes(&record(1, NodeKind::File, CapPerms::READ, 0)).writable());
@@ -120,7 +109,6 @@ fn the_parent_drops_the_last_component() {
     assert_eq!(p("/"), "/");
 }
 
-/// A path as long as the kernel reads (`PATH_MAX_BYTES`, NUL included) passes, one more byte does not.
 #[test]
 fn the_limit_is_the_kernels() {
     assert_eq!(PATH_MAX, azos_abi::syscall_nr::PATH_MAX_BYTES);

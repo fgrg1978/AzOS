@@ -1,32 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Broadcom brcmstb PCIe root complex as the BCM2712 (Raspberry Pi 5) has it:
-//! the controller that leads to the RP1 south bridge.
+//! BCM2712 (Raspberry Pi 5) brcmstb root complex for the RP1.
+//! One register block holds the controller, root-complex config at offset 0,
+//! and an index/data pair for config behind the root.
 //!
-//! One register block does everything: the controller's own registers, the
-//! root complex's config space (at offset 0), and an index/data pair for the
-//! config space behind it ([`ConfigAccess::Indirect`]). Outbound windows are
-//! MiB-granular base/limit registers; inbound windows are "RC BARs" (a bus
-//! base and a size code) with a UBUS remap register that gives the CPU
-//! address. Offsets are the BCM7712 table of `pcie-brcmstb.c`, which the
-//! BCM2712 uses; the MDIO tuning words are the BCM2712 `post_setup` ones.
-//!
-//! Not done here (platform glue, before `init`): the `rescal` calibration and
-//! the bridge/`swinit` reset controller when the DT names one, clocks, and the
-//! L1SS / SSC / `num-lanes` tuning, none of which gate link-up.
+//! Outbound windows are MiB base/limit pairs. Inbound windows are RC BARs
+//! plus a UBUS remap onto the CPU address. Offsets come from the BCM7712
+//! table; the BCM2712 uses that table. `rescal`, the DT `swinit` reset,
+//! clocks, and the L1SS, SSC and `num-lanes` tuning are platform glue.
+//! Link-up does not wait on them.
 
 use super::*;
 
-/// Link training budget: Linux polls 100 ms in 5 ms steps.
+/// Linux polls link training for 100 ms, once every 5 ms.
 pub const DEFAULT_LINK_TIMEOUT_US: u32 = 100_000;
 const LINK_STEP_US: u32 = 5_000;
 
-/// Outbound windows the controller has (`BRCM_NUM_PCIE_OUT_WINS`).
+/// Outbound windows the controller implements (`BRCM_NUM_PCIE_OUT_WINS`).
 pub const MAX_OUTBOUND: usize = 4;
-/// Inbound windows of the BCM2712 (`num_inbound_wins`).
+/// Inbound windows on the BCM2712 (`num_inbound_wins`).
 pub const MAX_INBOUND: usize = 10;
 
-/// What `init` needs from the board: the DT `ranges` and `dma-ranges`.
+/// Board inputs for `init`: DT `ranges` and `dma-ranges`.
 #[derive(Clone, Copy, Debug)]
 pub struct BrcmConfig<'a> {
     pub outbound: &'a [OutboundWindow],
@@ -34,7 +29,6 @@ pub struct BrcmConfig<'a> {
     pub link_timeout_us: u32,
 }
 
-// --- register map (BCM7712 offsets) ---
 const RC_CFG_VENDOR_SPECIFIC_REG1: u32 = 0x0188;
 const ENDIAN_MODE_BAR2_MASK: u32 = 0xc;
 const RC_CFG_PRIV1_ID_VAL3: u32 = 0x043c;
@@ -89,14 +83,12 @@ const EXT_CFG_INDEX: u32 = 0x9000;
 const RGR1_SW_INIT_1: u32 = 0x9210;
 const RGR1_SW_INIT_1_INIT: u32 = 0x2;
 
-/// MSI doorbells (`BRCM_MSI_TARGET_ADDR_{LT,GT}_4GB`): the last dword of the
-/// first 4 GiB, or of the first 64 GiB; the one an inbound window does not
-/// cover is used.
+/// Last dword of the first 4 GiB (`BRCM_MSI_TARGET_ADDR_LT_4GB`). [`MSI_TARGET_GT_4GB`] is the last dword of the first 64 GiB.
 const MSI_TARGET_LT_4GB: u64 = 0x0_ffff_fffc;
 const MSI_TARGET_GT_4GB: u64 = 0xf_ffff_fffc;
 const MSI_VECTORS: u32 = 32;
 
-/// BCM2712 `post_setup`: PHY tuning over MDIO port 0, `(register, value)`.
+/// BCM2712 `post_setup` PHY writes on MDIO port 0. Each pair is `(register, value)`.
 const PHY_TUNING: [(u32, u32); 8] = [
     (0x1f, 0x1600),
     (0x16, 0x50b9),
@@ -111,7 +103,7 @@ const PHY_PM_CLK_PERIOD: u32 = 0x12;
 
 const MIB: u64 = 1 << 20;
 
-/// The size code of an inbound window (`brcm_pcie_encode_ibar_size`).
+/// Inbound BAR size code, same encoding as Linux `brcm_pcie_encode_ibar_size`.
 fn encode_ibar_size(size: u64) -> Option<u32> {
     match log2_exact(size)? {
         l @ 12..=15 => Some(l - 12 + 0x1c),
@@ -120,7 +112,7 @@ fn encode_ibar_size(size: u64) -> Option<u32> {
     }
 }
 
-/// Register offset of RC BAR `n` (1-based) and of its UBUS remap register.
+/// RC BAR `n` (1-based) and the matching UBUS remap register.
 fn bar_regs(n: u32) -> (u32, u32) {
     if n <= 3 {
         (RC_BAR1_CONFIG_LO + 8 * (n - 1), UBUS_BAR1_CONFIG_REMAP + 8 * (n - 1))
@@ -143,7 +135,7 @@ fn validate(cfg: &BrcmConfig) -> Result<(), HostError> {
             && bus_base % MIB == 0
             && cpu_base.checked_add(size).is_some()
             && bus_base.checked_add(size).is_some()
-            // base and limit in MiB must fit the 12 + 8 bit register fields
+            // Base and limit, in MiB, have to fit the 12-bit and 8-bit fields.
             && (cpu_base + size - 1) >> 20 < (1 << 20);
         if !ok {
             return Err(HostError::BadOutbound(i));
@@ -162,7 +154,7 @@ fn validate(cfg: &BrcmConfig) -> Result<(), HostError> {
 }
 
 fn perst<B: Bus>(bus: &B, asserted: bool) {
-    // PERSTB is active low.
+    // PERSTB is active-low.
     update_bits(bus, Region::Apb, PCIE_CTRL, PCIE_CTRL_PERSTB, if asserted { 0 } else { PCIE_CTRL_PERSTB });
 }
 
@@ -172,12 +164,11 @@ fn link_up<B: Bus>(bus: &B) -> bool {
 }
 
 fn mdio_write<B: Bus>(bus: &B, regad: u32, data: u32) -> Result<(), HostError> {
-    // Command 0 (write), port 0.
+    // MDIO port 0, write command (the command field is 0).
     bus.write32(Region::Apb, RC_DL_MDIO_ADDR, (0 << MDIO_PORT_SHIFT) | (regad & MDIO_REGAD_MASK));
     bus.read32(Region::Apb, RC_DL_MDIO_ADDR);
     bus.write32(Region::Apb, RC_DL_MDIO_WR_DATA, MDIO_DATA_DONE | data);
-    // The controller clears DONE when the PHY took the word: 10 us steps,
-    // 100 us in all.
+    // The block clears DONE once the PHY has taken the write. Ten steps, 10 us each.
     for _ in 0..10 {
         if bus.read32(Region::Apb, RC_DL_MDIO_WR_DATA) & MDIO_DATA_DONE == 0 {
             return Ok(());
@@ -205,7 +196,7 @@ fn program_outbound<B: Bus>(bus: &B, n: u32, w: &HostWindow) {
 
 fn program_inbound<B: Bus>(bus: &B, n: u32, w: &InboundWindow) {
     let (bar, remap) = bar_regs(n);
-    // `validate` has checked the size encodes.
+    // `validate` already rejected a size this cannot encode.
     let code = encode_ibar_size(w.size).unwrap_or(0);
     bus.write32(Region::Apb, bar, (w.bus_base as u32 & !RC_BAR_SIZE_MASK) | code);
     bus.write32(Region::Apb, bar + 4, (w.bus_base >> 32) as u32);
@@ -213,26 +204,22 @@ fn program_inbound<B: Bus>(bus: &B, n: u32, w: &InboundWindow) {
     bus.write32(Region::Apb, remap + 4, (w.cpu_base >> 32) as u32);
 }
 
-/// The MSI doorbell: the first of the two Linux targets no inbound window
-/// covers, `None` when both are covered (MSIs are then not offered).
+/// First of the two targets that no inbound window covers. `None` when both are covered, and MSIs are not offered.
 fn msi_target(inbound: &[InboundWindow]) -> Option<u64> {
     let covered = |t: u64| inbound.iter().any(|w| t >= w.bus_base && t - w.bus_base < w.size);
     [MSI_TARGET_LT_4GB, MSI_TARGET_GT_4GB].into_iter().find(|&t| !covered(t))
 }
 
-/// Bring the root complex up and wait for the link (see the module docs of
-/// [`super`] for the flow). On `Err` nothing may be enumerated behind it;
-/// after [`HostError::LinkDown`] PERST# is asserted again.
+/// Bring the root complex up and wait for the link.
+/// On `Err`, do not enumerate behind this controller. [`HostError::LinkDown`] asserts PERST# again.
 pub fn init<B: Bus>(bus: &B, cfg: &BrcmConfig) -> Result<HostReport, HostError> {
     validate(cfg)?;
 
-    // Hold the endpoint in reset before anything is programmed: firmware may
-    // have left the link trained (the Pi 5 boots from it), and the windows,
-    // RC BARs and PHY tuning below must not change under a live link.
+    // Assert reset before any other write. Firmware may have left the link trained, and windows, RC BARs and PHY tuning must not change on a live link.
     perst(bus, true);
     bus.delay_us(PERST_HOLD_US);
 
-    // Reset the bridge, then power the SerDes.
+    // Pulse the bridge reset, then take the SerDes out of IDDQ.
     update_bits(bus, Region::Apb, RGR1_SW_INIT_1, RGR1_SW_INIT_1_INIT, RGR1_SW_INIT_1_INIT);
     bus.delay_us(200);
     update_bits(bus, Region::Apb, RGR1_SW_INIT_1, RGR1_SW_INIT_1_INIT, 0);
@@ -255,7 +242,7 @@ pub fn init<B: Bus>(bus: &B, cfg: &BrcmConfig) -> Result<HostReport, HostError> 
             | MISC_CTRL_RCB_64B_MODE,
     );
 
-    // Inbound windows are RC BARs 1..; BAR 0 does not exist.
+    // Inbound windows start at RC BAR 1. This block has no BAR 0.
     for (i, w) in cfg.inbound.iter().enumerate() {
         program_inbound(bus, i as u32 + 1, w);
     }
@@ -292,7 +279,6 @@ pub fn init<B: Bus>(bus: &B, cfg: &BrcmConfig) -> Result<HostReport, HostError> 
         }
     });
 
-    // Start the link.
     perst(bus, false);
     bus.delay_us(RESET_CONFIG_WAIT_US);
     let waited_us = match wait_link(bus, checks_for(cfg.link_timeout_us, LINK_STEP_US), LINK_STEP_US, || link_up(bus)) {

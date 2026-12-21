@@ -61,7 +61,7 @@ impl Place {
         match Place::parse(s) {
             Some(p) => p,
             None => panic!("a TASK_*_PLACE value is not a placement class: \
-                            any, boot, rt.K, general or last (config/kernel/Kconfig.tasks)"),
+                            any, boot, rt.K, general or last (kernel/src/tasks/Kconfig.tasks)"),
         }
     }
 }

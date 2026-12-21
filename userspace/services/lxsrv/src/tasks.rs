@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The server's cooperative loop: `lx_emul`'s [`Env`] on this process's one
-//! thread, with stacks the server maps and the vDSO clock as its time.
+//! One thread runs `lx_emul`'s [`Env`]. Stacks come from mappings this
+//! process makes, and time comes from the vDSO clock.
 //!
-//! Each task stack is anonymous memory with its lowest page unmapped again,
-//! so a task that runs off its stack faults on the hole instead of writing
-//! into the mapping below it (`lx_emul` also checks a canary word at the
-//! base on every switch back). Native tasks map at the break, which only
-//! grows, so nothing is ever placed in the hole later.
+//! A task stack is anonymous memory whose lowest page is unmapped again.
+//! Walking off the stack faults in that hole instead of writing the mapping
+//! underneath. `lx_emul` also checks a canary word at the base on every
+//! switch back. Native tasks sit at the break, and the break only grows,
+//! so a later mapping never lands in the hole.
 //!
-//! [`run_scene`] drives the blocking primitives a Linux driver's probe
-//! reaches on real stacks and the real clock, and prints one `[LXSRV] tasks:`
-//! line the gate row keys on. Between passes the server sleeps in
-//! `SYS_SLEEP_UNTIL` until the deadline [`Env::run_once`] returns.
+//! [`run_scene`] runs the blocking calls a Linux driver's probe would make,
+//! on those stacks and that clock, and prints one `[LXSRV] tasks:` line for
+//! the gate row. Between passes the server sleeps in `SYS_SLEEP_UNTIL`
+//! until the deadline [`Env::run_once`] returns.
 
 use core::cell::{Cell, UnsafeCell};
 
@@ -25,11 +25,10 @@ use lx_emul::Env;
 
 use super::{dec, line, mix};
 
-/// Task stacks: three kernel threads and the kworker.
+/// Stacks for three kernel threads and the kworker.
 const STACKS: usize = 4;
-/// Bytes of one task stack, Linux's `THREAD_SIZE` on 64-bit.
+/// Matches Linux `THREAD_SIZE` on 64-bit.
 const STACK_BYTES: usize = 16 * 1024;
-/// The whole scene's wall-clock budget.
 const BUDGET_NS: u64 = 5_000_000_000;
 const MS: u64 = 1_000_000;
 const SLEEP_MS: u64 = 20;
@@ -43,10 +42,9 @@ struct EnvCell(UnsafeCell<Env>);
 // SAFETY: single-threaded process; only `run_scene` and the tasks it runs
 // (on this same thread) reach the environment.
 unsafe impl Sync for EnvCell {}
-/// In a static so it never moves once it holds stacks (`Env::add_stack`).
+/// `Env::add_stack` stores the stack addresses, so this has to live in a static.
 static ENV: EnvCell = EnvCell(UnsafeCell::new(Env::new()));
 
-/// What the tasks share and what the line reports.
 struct Scene {
     lock: Mutex,
     done: Completion,
@@ -93,8 +91,8 @@ fn scene(data: usize) -> &'static Scene {
     unsafe { &*(data as *const Scene) }
 }
 
-/// A call chain whose every frame holds a value across the sleep at its
-/// bottom: a register or a frame the switch failed to keep changes the result.
+/// Each frame holds a value across the sleep at the bottom. A register or
+/// frame the switch drops changes the result.
 fn deep(env: &mut Env, s: &Scene, n: u64, acc: u64) -> u64 {
     if n == 0 {
         let t0 = sys::vdso_now_ns();
@@ -115,8 +113,6 @@ fn deep_reference(n: u64, acc: u64) -> u64 {
     mix(deep_reference(n - 1, x), x)
 }
 
-/// Holds the mutex across a sleep, waits for the contender's completion,
-/// then stops the looper.
 fn holder(env: &mut Env, data: usize) -> i32 {
     let s = scene(data);
     s.check(env.mutex_lock(&s.lock));
@@ -134,7 +130,6 @@ fn holder(env: &mut Env, data: usize) -> i32 {
     0
 }
 
-/// Sleeps on the held mutex, then waits for the delayed work's event.
 fn contender(env: &mut Env, data: usize) -> i32 {
     let s = scene(data);
     s.check(env.mutex_lock(&s.lock));
@@ -147,7 +142,7 @@ fn contender(env: &mut Env, data: usize) -> i32 {
     0
 }
 
-/// Times out on a completion nobody signals, then sleeps until stopped.
+/// The completion it waits on is never signaled, so this wait times out.
 fn looper(env: &mut Env, data: usize) -> i32 {
     let s = scene(data);
     let t0 = sys::vdso_now_ns();
@@ -169,7 +164,6 @@ fn raise_flag(env: &mut Env, _w: WorkHandle) {
     env.wake_up(&s.wq);
 }
 
-/// `len` bytes of stack above one unmapped guard page.
 fn guarded_stack(len: usize) -> Option<*mut u8> {
     let page = sys::PAGE_SIZE;
     let base = sys::mem::map_anon(len + page, sys::Prot::READ_WRITE).ok()?;
@@ -177,9 +171,8 @@ fn guarded_stack(len: usize) -> Option<*mut u8> {
     Some(base.as_ptr().wrapping_add(page))
 }
 
-/// The time the passes run at. The gate's canary build feeds a clock that
-/// jumps a second per pass and never sleeps: the row must see the sleeps
-/// end early.
+/// Clock a pass reads. The gate's canary build jumps it a second per pass
+/// and never sleeps. The row still has to see those sleeps end early.
 #[cfg(not(feature = "tasks-clock-canary"))]
 fn pass_time(_env: &Env) -> u64 {
     sys::vdso_now_ns()
@@ -189,7 +182,7 @@ fn pass_time(env: &Env) -> u64 {
     env.clock.now_ns().max(sys::vdso_now_ns()) + 1_000_000_000
 }
 
-/// Run the scene to the end, print its line; true on PASS.
+/// Run the scene through, print its line, and return true on PASS.
 pub fn run_scene() -> bool {
     // SAFETY: see `EnvCell`; nothing else holds a reference.
     let env = unsafe { &mut *ENV.0.get() };

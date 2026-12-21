@@ -1,33 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The ring-3 power service's battery model, degrade rows and budget (owner
-//! plan, Energy section 8), run against a kernel whose limits are the real
-//! ones (`azos_energy::policy`) and whose state words are the real ones
-//! (`Policy::state_word`, the function the kernel's `policy_state` calls).
+//! Battery model, degrade rows and budget against the kernel's real limits (`azos_energy::policy`, `Policy::state_word`). Owner plan, Energy section 8.
 //!
-//! The service's files are pulled in by path, so the code under test is the
-//! code `POWER.ELF` is built from:
-//!
-//! * `battery.rs` — the charge from the INA219 samples;
-//! * `degrade.rs` — the topology's rows and the level a charge selects;
-//! * `policy.rs` (already in the crate as `crate::policy`) — the plan, the
-//!   budget and how a refusal is answered;
-//! * `devices.rs` (as `crate::runtime_pm::devices`) — the idle timeout a
-//!   degrade level gives each device.
-//!
-//! Wired into the suite by `mod power_ring3;` in `src/lib.rs`.
-//!
-//! Canaries (`Cargo.toml`): `pw-budget-canary` leaves a refused power cap or
-//! parking unanswered and must fail exactly the `budget_*` tests;
-//! `pw-degrade-canary` drops the rows' hysteresis and must fail exactly the
-//! `hysteresis_*` tests; `pw-monitor-canary` suspends the battery monitor at a
-//! degrade level too and must fail exactly `monitor_*`.
+//! Canaries (`Cargo.toml`): `pw-budget-canary` leaves a refused power cap or parking unanswered and must fail exactly the `budget_*` tests.
+//! `pw-degrade-canary` drops the rows' hysteresis and must fail exactly the `hysteresis_*` tests.
+//! `pw-monitor-canary` suspends the battery monitor at a degrade level too and must fail exactly `monitor_*`.
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The harness exercises battery transitions without running the service loop")]
 #[path = "../../../../userspace/services/power/src/battery.rs"]
 pub mod battery;
 
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/power/src/degrade.rs"]
 pub mod degrade;
 
@@ -41,14 +23,11 @@ use crate::policy::*;
 use battery::{Estimator, Sample};
 use degrade::{select, watch, Row, Rows};
 
-// ── a kernel with the real limits and the real words ────────────────────────
-
 fn opp(f: u32, c: u16, p: u32) -> Opp {
     Opp { freq_khz: f, capacity: c, power_mw: p }
 }
 
-/// `little` (CPUs 0 and 1) and `big` (CPUs 2 and 3, the fastest), four OPPs
-/// each. The WCET reference of `big` is OPP 2 if `strict`, else OPP 0.
+/// `little` is CPUs 0 and 1, `big` is CPUs 2 and 3. `big`'s WCET reference is OPP 2 if `strict`, else OPP 0.
 fn model(strict: bool) -> EnergyModel {
     let mut little = PerfDomain::new(0b0011);
     for o in [opp(300_000, 100, 30), opp(600_000, 250, 100), opp(1_000_000, 400, 220), opp(1_400_000, 512, 400)] {
@@ -68,12 +47,10 @@ fn model(strict: bool) -> EnergyModel {
     m
 }
 
-/// The topology's three rows: cautious at 30 % (cleared above 35), slow at
-/// 20 (25), contained at 12 (15).
+/// Cautious at 30% (clear above 35), slow at 20 (25), contained at 12 (15).
 const ROWS: [(u8, u8, u8); 3] = [(1, 30, 35), (2, 20, 25), (3, 12, 15)];
 
-/// The kernel's battery limits as a build with the defaults would hand them
-/// over: a 10 % reserve and a report older than 1000 ticks is stale.
+/// Defaults a build would hand over: a 10% reserve, and a report older than 1000 ticks is stale.
 const LIMITS: BatteryLimits = BatteryLimits { reserve_pct: 10, report_timeout_ticks: 1_000 };
 
 struct Sim(Kern);
@@ -123,8 +100,6 @@ impl PowerPolicy for Sim {
     }
 }
 
-/// What the rows and the kernel's reserve make of each level
-/// (`policy::Levels`), as the service derives it.
 fn levels() -> Levels {
     let entries = ROWS.map(|(level, battery_pct, _)| (level, battery_pct));
     Levels::derive(&entries, LIMITS.reserve_pct)
@@ -137,10 +112,7 @@ fn plan_on(sim: &mut Sim, base: Preset, level: u8) -> (Plan, Outcome, Vec<Decisi
     (plan, o, log)
 }
 
-// ── the charge from the monitor's samples ───────────────────────────────────
-
-/// The pack voltage (mV) that is `tenths` of a percent at rest, with
-/// `current_ma` flowing: the inverse of the model's curve.
+/// Pack voltage (mV) for `tenths` of a percent at rest, with `current_ma` flowing. Inverse of the model's curve.
 fn volts(tenths: i32, current_ma: u32) -> u32 {
     let cell = (3_000..=4_200u32).find(|v| battery::ocv_tenths(*v) >= tenths).unwrap();
     cell * battery::CELLS - current_ma * battery::R_INT_MOHM / 1_000
@@ -182,15 +154,13 @@ mod charge {
         let rest = battery::pack_tenths(7_600, 0);
         let loaded = battery::pack_tenths(7_600, 2_000);
         assert!(loaded > rest, "2 A across the pack's resistance is {loaded} vs {rest}");
-        // The same charge, read at rest and under load, comes out the same
-        // within the curve's step.
+        // The same charge, at rest and under load, comes out the same within the curve's step.
         let a = battery::pack_tenths(volts(500, 0), 0);
         let b = battery::pack_tenths(volts(500, 3_000), 3_000);
         assert!((a - b).abs() <= 15, "{a} vs {b}");
     }
 
-    /// A pack that was half full when the monitor started is not reported
-    /// full, which is what the monitor's own `capacity_pct` would say.
+    /// A pack half full when the monitor started must not come out full, which `capacity_pct` would say.
     #[test]
     fn the_first_sample_anchors_on_the_voltage_not_on_full() {
         let mut e = Estimator::new();
@@ -252,8 +222,6 @@ mod charge {
     }
 }
 
-// ── the rows and the level a charge selects ─────────────────────────────────
-
 fn rows() -> Rows {
     Rows::new(&ROWS.map(|(level, battery_pct, clear_pct)| Row { level, battery_pct, clear_pct }))
 }
@@ -272,8 +240,7 @@ mod levels {
         assert_eq!(Rows::load(&bare).unwrap().rows().len(), 0);
     }
 
-    /// The battery word carries more than the row count (stale and the
-    /// reserve above bit 24): the count is its own byte.
+    /// Stale and the reserve sit above bit 24. The row count is its own byte.
     #[test]
     fn the_row_count_is_read_from_its_byte_of_the_battery_word() {
         let k = Kern::new(model(false));
@@ -296,8 +263,6 @@ mod levels {
         assert_eq!(select(&Rows::NONE, 1, 0), 0, "no rows: nothing degrades");
     }
 
-    /// Between the threshold and the clear charge a level held is held and one
-    /// not entered is not: a charge that jitters on the threshold does not toggle.
     #[test]
     fn hysteresis_holds_a_level_until_the_clear_charge() {
         let r = rows();
@@ -324,8 +289,6 @@ mod levels {
         assert_eq!(select(&r, 14, 3), 3, "contained held up to 15");
     }
 }
-
-// ── what a level asks of the machine ────────────────────────────────────────
 
 mod plans {
     use super::*;
@@ -379,7 +342,6 @@ mod plans {
         assert_eq!(budget(Preset::Endurance).efficient_qos, 1 << QOS_BACKGROUND | 1 << QOS_THROUGHPUT);
     }
 
-    /// A machine with no model has no budget to size: nothing is parked.
     #[test]
     fn a_plan_without_a_machine_parks_nothing() {
         let p = plan(Preset::Balanced, 3, &levels(), None);
@@ -388,8 +350,6 @@ mod plans {
     }
 }
 
-// ── the shares of the levels are derived from the rows and the reserve ──────
-
 mod derived_levels {
     use super::*;
 
@@ -397,12 +357,8 @@ mod derived_levels {
         ROWS.map(|(level, battery_pct, _)| (level, battery_pct))
     }
 
-    /// `(entry - reserve) / (100 - reserve)`: the share that makes the charge
-    /// above the reserve last as long, at the entry of the level, as a full
-    /// pack at full power. Rows 30, 20, 12 over a 10 % reserve.
-    ///
-    /// **Canary.** `pw-levels-canary` makes every level ask 50 %: the pin goes
-    /// red (the `levels_` tests).
+    /// `(entry - reserve) / (100 - reserve)`, so the charge above the reserve lasts as long as a full pack at full power. Rows 30, 20, 12 over a 10% reserve.
+    /// **Canary.** `pw-levels-canary` makes every level ask 50 %: the pin goes red (the `levels_` tests).
     #[test]
     fn levels_follow_the_charge_left_above_the_reserve() {
         let l = Levels::derive(&entries(), 10);
@@ -412,9 +368,6 @@ mod derived_levels {
         assert_eq!(l.share_pct(3), 2, "(12 - 10) / 90");
     }
 
-    /// The deeper the level, the smaller the share, for any reserve and any
-    /// rows the topology admits (a more restrictive level has a strictly lower
-    /// threshold, above the reserve or not).
     #[test]
     fn levels_tighten_with_depth_for_every_reserve() {
         for reserve in 1..=50u8 {
@@ -429,8 +382,6 @@ mod derived_levels {
         }
     }
 
-    /// A product sets the knob in its rows: the entry that gives half the
-    /// power is the middle of the charge above the reserve.
     #[test]
     fn levels_a_row_at_the_middle_of_the_usable_charge_asks_half() {
         // reserve 10: the middle of 10..100 is 55.
@@ -439,7 +390,6 @@ mod derived_levels {
         assert_eq!(Levels::derive(&[(1, 60)], 20).share_pct(1), 50);
     }
 
-    /// A bigger reserve leaves less to spend: the same rows ask less.
     #[test]
     fn levels_a_bigger_reserve_asks_less_power() {
         let small = Levels::derive(&entries(), 5);
@@ -449,8 +399,7 @@ mod derived_levels {
         }
     }
 
-    /// A level no row declares takes the tightest threshold declared, and no
-    /// rows at all take the reserve itself (the least, 1 %): fail-closed.
+    /// No row for a level takes the tightest declared threshold. No rows at all take the reserve itself, and the floor is 1%.
     #[test]
     fn levels_an_undeclared_level_is_not_looser_than_a_declared_one() {
         let l = Levels::derive(&[(1, 30), (2, 20)], 10);
@@ -461,8 +410,6 @@ mod derived_levels {
         assert_eq!(Levels::derive(&[(3, 5)], 10).share_pct(3), 1);
     }
 
-    /// The reserve the service derives from is the kernel's: read back through
-    /// the state word the kernel prints it in.
     #[test]
     fn levels_the_reserve_is_read_from_the_kernel() {
         let sim = Sim::new(false);
@@ -472,25 +419,20 @@ mod derived_levels {
         assert_eq!(degrade::reserve_pct(&bare), Some(0));
     }
 
-    /// The parking is what the cap cannot reach: nothing while the slowest
-    /// OPP's power is under the share, and the CPUs the share needs beyond it.
-    /// `little` (30 of 400 mW at its slowest) and `big` (100 of 1800).
+    /// Park only what the slowest OPP cannot reach. `little` is 30 of 400 mW, `big` is 100 of 1800.
     #[test]
     fn levels_cpus_are_parked_only_for_what_the_slowest_opp_cannot_reach() {
         let m = Machine::read(&Sim::new(false)).unwrap();
         assert_eq!(m.park_for(100), 0);
         assert_eq!(m.park_for(22), 0, "the cap alone reaches 22 % of both");
         assert_eq!(m.park_for(11), 0, "11 % of `big`'s 1800 mW is 198 mW, over its 100");
-        // Under the slowest OPP (`big` 5.5 %, `little` 7.5 %): the CPUs kept
-        // are ceil(cpus * share / floor), at least one per domain.
+        // Under the slowest OPP (`big` 5.5%, `little` 7.5%): CPUs kept are ceil(cpus * share / floor), at least one per domain.
         assert_eq!(m.park_for(5), 0, "both domains keep both CPUs: 1.8 and 1.33 round up");
         assert_eq!(m.park_for(3), 1, "`little` keeps one, `big` still two");
         assert_eq!(m.park_for(2), 2, "one CPU kept in each domain");
         assert_eq!(m.park_for(1), 2, "never the last CPU of a domain");
     }
 }
-
-// ── the machine and the budget, against the real limits ─────────────────────
 
 mod machine {
     use super::*;
@@ -581,9 +523,7 @@ mod budgets {
         assert_eq!(k.qos_domains(QOS_THROUGHPUT as usize), 0b11, "the unconfined class is let back out");
     }
 
-    /// The deepest level asks for 2 %: under both domains' slowest OPP, so the
-    /// kernel refuses the cap (range), the service asks for the slowest OPP's
-    /// power, and the CPUs the share still needs are parked: one per domain.
+    /// 2% is under both domains' slowest OPP, so the cap falls back to that OPP's power and one CPU per domain is parked.
     #[test]
     fn the_deepest_level_parks_what_the_slowest_opp_cannot_reach() {
         let mut sim = Sim::new(false);
@@ -597,8 +537,7 @@ mod budgets {
         assert_eq!(k.parked(), 0b1010, "CPU 3 and CPU 1: the highest of each domain");
     }
 
-    /// The kernel refuses a cap that would put `big` under its safety floor;
-    /// the service asks for the floor's own power instead.
+    /// A cap under `big`'s safety floor is retried at the floor's own power.
     #[test]
     fn budget_a_cap_under_the_safety_floor_is_raised_to_it() {
         let mut sim = Sim::new(true);
@@ -616,13 +555,8 @@ mod budgets {
         assert!(o.fallbacks >= 1 && !o.failed);
     }
 
-    /// A level share under the slowest OPP on a machine whose safety floor is
-    /// above it: one fallback reaches the floor (the range refusal is answered
-    /// with the safety floor's power, not the slowest OPP's, which the kernel
-    /// would refuse again).
-    ///
-    /// **Canary.** Answer the range refusal with `low_mw` alone: the retry is
-    /// refused by the floor and `big` is left uncapped.
+    /// The range refusal is answered with the safety floor's power, not the slowest OPP's, which the kernel would refuse again.
+    /// **Canary.** Answer the range refusal with `low_mw` alone: the retry is refused by the floor and `big` is left uncapped.
     #[test]
     fn budget_a_share_under_both_the_slowest_opp_and_the_floor_reaches_the_floor_in_one_step() {
         let mut sim = Sim::new(true);
@@ -668,8 +602,6 @@ mod budgets {
         assert_eq!(sim.0.policy.power_cap(1), (0, NONE_U8));
     }
 
-    /// A reservation admitted on the CPU the mask names: the kernel refuses
-    /// the parking and the service parks nothing.
     #[test]
     fn budget_parking_refused_for_admitted_work_parks_nothing() {
         let mut sim = Sim::new(false);
@@ -690,8 +622,7 @@ mod budgets {
 
     #[test]
     fn a_refused_qos_mapping_is_left_alone() {
-        // A machine whose fastest domain is the only one: no refusal arises
-        // from the table, but a kernel that refuses is not argued with.
+        // One domain raises no refusal from the table. A kernel that refuses is not argued with.
         assert_eq!(budget_fallback(Step::QosDomains { class: 0, domains: 1 }, POLICY_REFUSED_QOS, &Machine::read(&Sim::new(false)).unwrap()), None);
     }
 
@@ -714,8 +645,6 @@ mod budgets {
         assert_ne!(budget_signature(&sim, &m), before);
     }
 }
-
-// ── devices at a degrade level ──────────────────────────────────────────────
 
 mod devices_at_a_level {
     use super::*;
@@ -753,8 +682,6 @@ mod devices_at_a_level {
     }
 }
 
-// ── the whole thing: a pack that drains ─────────────────────────────────────
-
 mod drain {
     use super::*;
 
@@ -770,7 +697,6 @@ mod drain {
             Run { sim: Sim::new(true), est: Estimator::new(), level: 0, trace: Vec::new() }
         }
 
-        /// One period: a sample, the watch, and the plan when the level moved.
         fn period(&mut self, s: Sample) -> degrade::Watch {
             let rows = Rows::load(&self.sim).unwrap();
             let w = watch(&mut self.sim, &rows, &mut self.est, self.level, Some(s));
@@ -784,9 +710,7 @@ mod drain {
         }
     }
 
-    /// 100 % down to 0 under a 1 A load: each row is entered once, in order,
-    /// the kernel records exactly those changes, and the reserve is entered
-    /// once, at the end.
+    /// 100% down to 0 under a 1 A load. Each row is entered once, in order, and the reserve once at the end.
     #[test]
     fn each_threshold_triggers_its_row_once_in_order() {
         let mut r = Run::new();
@@ -815,8 +739,7 @@ mod drain {
         assert_eq!(k.power_cap(1), (900, 2), "30 % of `big`'s power is under its floor: capped at the floor");
     }
 
-    /// A pack at rest on the way back up: the rested voltage lifts the
-    /// estimate and each level is left once, at its clear charge, with no toggle.
+    /// At rest on the way back up, the rested voltage lifts the estimate and each level is left once, at its clear charge.
     #[test]
     fn recovery_a_pack_coming_back_leaves_each_level_once() {
         let mut r = Run::new();
@@ -841,9 +764,7 @@ mod drain {
         assert!(!r.sim.0.policy.reserve_active());
     }
 
-    /// A pack resting between a row's threshold (30) and its clear charge
-    /// (35), with the voltage jittering: the level entered on the way down is
-    /// held, not dropped the moment the estimate edges over 30.
+    /// Resting between the 30% threshold and the 35% clear charge, with the voltage jittering, holds the level entered on the way down.
     #[test]
     fn hysteresis_a_pack_resting_inside_the_band_holds_its_level() {
         let mut r = Run::new();

@@ -1,35 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The foreign-driver contract.
-//!
-//! A foreign driver environment runs another system's driver modules, unmodified,
-//! in ring-3 servers: a loader for its module format, a host ABI the server
-//! exports to modules, an emulation of the core APIs they call, an id list the
-//! hardware bus matches, a module window, an admission rule and a licence. Each
-//! environment is one [`ForeignDriverEnv`] row of [`FOREIGN_DRIVER_ENVS`]; a
-//! second one is its crates (emul, server) and a row here, behind its own
-//! `foreign-drivers-<name>` feature (Kconfig `FOREIGN_DRIVERS_<NAME>`).
-//!
-//! The rows are `const` data and the functions below are `const fn` over a
-//! table: the kernel's module loader and each server read them by constant
-//! evaluation, so a build with one environment folds to that row's numbers and
-//! a build with none compiles nothing of it. The repository paths are what the
-//! build tools and lints read (`tools/lib/driver_envs.py`).
+//! One [`ForeignDriverEnv`] row per hosted driver ABI, behind its `foreign-drivers-<name>` feature.
+//! That feature is Kconfig `FOREIGN_DRIVERS_<NAME>`. The modules run unmodified in ring-3 servers.
+//! Rows are `const`: one environment folds to that row's numbers, and a build with none compiles nothing of it.
+//! The repository paths are what the build tools and licence lints read.
 
 /// The object format an environment's modules come in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModuleFormat {
-    /// A relocatable ELF64 object (`ET_REL`, a Linux `.ko`), relocated by
-    /// `azos_lx_loader` (over `azos_relobj`) for the three ISAs.
+    /// A relocatable ELF64 object (`ET_REL`, a Linux `.ko`), relocated for the three ISAs.
     ElfRel,
 }
 
-/// The licence an image that contains the environment's modules takes, and
-/// so the rule its licence lint enforces.
+/// The licence an image containing the environment's modules takes, which its licence lint enforces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Licence {
-    /// The image is distributed as GPL-2.0-only as a whole
-    /// (`tools/lint/lx_license_lint.py`).
+    /// The whole image is distributed as GPL-2.0-only (`tools/lint/lx_license_lint.py`).
     Gpl2Only,
 }
 
@@ -57,11 +43,9 @@ impl ModuleWindow {
 pub struct ForeignDriverEnv {
     pub name: &'static str,
     pub module_format: ModuleFormat,
-    /// Repository path of the host ABI list: every symbol the server exports
-    /// to modules, plain scalars and pointers only.
+    /// Repository path of the host ABI: every symbol the server exports, scalars and pointers only.
     pub host_abi: &'static str,
-    /// Repository path of the list of drivers whose ids the hardware bus
-    /// matches.
+    /// Repository path of the drivers whose ids the hardware bus matches.
     pub device_sources: &'static str,
     /// Repository path of the crate that emulates the core APIs modules call.
     pub emul: &'static str,
@@ -98,8 +82,8 @@ pub const FOREIGN_DRIVER_ENVS: &[&ForeignDriverEnv] = &[
     &LX,
 ];
 
-/// How many rows of `envs` the functions below read: all of them, or with
-/// the gate canary only the first (`a_second_row_is_served` goes red).
+/// How many rows the functions below read: all of `envs`, or only the first under the gate canary.
+/// `a_second_row_is_served` goes red in that case.
 const fn rows(envs: &[&ForeignDriverEnv]) -> usize {
     if cfg!(feature = "driver-env-first-row-canary") && envs.len() > 1 {
         1
@@ -108,8 +92,7 @@ const fn rows(envs: &[&ForeignDriverEnv]) -> usize {
     }
 }
 
-/// The module windows of `N` rows of `envs`, as values: a reader holds no
-/// pointer into the table, so its check folds to the constants.
+/// The module windows of `N` rows of `envs`, by value, so a check holds no table pointer and folds to constants.
 pub const fn windows<const N: usize>(envs: &[&ForeignDriverEnv]) -> [ModuleWindow; N] {
     let mut out = [ModuleWindow { base: 0, size: 0 }; N];
     let mut i = 0;
@@ -126,8 +109,7 @@ pub fn in_a_window(windows: &[ModuleWindow], start: usize, end: usize) -> bool {
     windows.iter().any(|w| w.contains(start, end))
 }
 
-/// The window of a table that has one: checked as a value it folds to the
-/// bare compare, where [`in_a_window`] walks memory even for one.
+/// The window when the table has one. As a value it folds to a compare; [`in_a_window`] walks memory even then.
 pub const fn single<const N: usize>(windows: [ModuleWindow; N]) -> Option<ModuleWindow> {
     if N == 1 {
         Some(windows[0])
@@ -136,7 +118,7 @@ pub const fn single<const N: usize>(windows: [ModuleWindow; N]) -> Option<Module
     }
 }
 
-/// Tokens the kernel keeps for `envs`: each row's, side by side.
+/// Token slots the kernel keeps for `envs`, each row's count placed side by side.
 pub const fn token_slots(envs: &[&ForeignDriverEnv]) -> usize {
     let (mut n, mut i) = (0, 0);
     while i < rows(envs) {
@@ -188,8 +170,7 @@ const fn same(a: &str, b: &str) -> bool {
     true
 }
 
-/// The fault of one window with pages of `page` bytes, bounded to `[lo, hi)`:
-/// a row's, or the native module host's (`azos_syscall::module_window`).
+/// The fault of one window of `page`-byte pages that must lie inside `[lo, hi)`.
 pub const fn window_fault(w: ModuleWindow, page: usize, lo: usize, hi: usize) -> Option<Fault> {
     if w.size == 0 || w.base % page != 0 || w.size % page != 0 {
         return Some(Fault::Misaligned);
@@ -200,8 +181,8 @@ pub const fn window_fault(w: ModuleWindow, page: usize, lo: usize, hi: usize) ->
     None
 }
 
-/// The first fault of `envs` with pages of `page` bytes, windows bounded to
-/// `[lo, hi)`; `None` for a servable table. The kernel asserts it at build time.
+/// The first fault of `envs` (`page`-byte pages, windows inside `[lo, hi)`), or `None` if the table is servable.
+/// The kernel asserts this at build time.
 pub const fn fault(envs: &[&ForeignDriverEnv], page: usize, lo: usize, hi: usize) -> Option<Fault> {
     let mut i = 0;
     while i < envs.len() {

@@ -1,16 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The INA219 as the signed module `INA219.AZ` loaded into ring 0 (Kconfig
-//! `DRV_INA219_PLACEMENT_KMODULE`): the in-kernel host's loop
-//! (`ina219_host.rs`) over the module's class exports instead of the linked
-//! chip logic. The kernel API reads what it publishes
-//! (`azos_drv_sensor::ina219::kernel_host::publish_module`).
-//!
-//! Between two samples the host takes a request ([`crate::az_ring0::request`]):
-//! a replace verifies and prepares the file now on the volume in the other
-//! slot while the old module runs, and keeps the old one on any refusal; an
-//! unload takes the grant back, makes the text not executable and zeroes the
-//! module's slot.
+//! Host for the signed ring-0 module `INA219.AZ`. Calls the module's class exports.
+//! A replace checks the new file in the other slot while the old module still runs, and leaves the old one if the new file is refused. Unload takes the grant back, drops execute permission, and zeroes the slot.
 
 use crate::az_ring0::{self, KernelHost, Request};
 use azos_devif::powermon::{module as class, PowerStats, RECORD_BYTES};
@@ -20,7 +11,7 @@ use azos_time::now;
 
 const PATH: &[u8] = b"/fat/INA219.AZ";
 const NAME: &[u8] = b"INA219.AZ";
-/// The largest module file the host reads.
+/// Read cap for this host. Not a limit of the chip.
 const FILE_MAX: usize = 64 * 1024;
 
 fn load(host: &mut KernelHost, replace: bool) -> bool {
@@ -41,14 +32,11 @@ fn load(host: &mut KernelHost, replace: bool) -> bool {
     }
 }
 
-/// One sample through the module's exports, published: the chip's
-/// configuration first while it has not accepted it, as the linked host does.
+/// Configuration goes out first, until the chip accepts it. Same order as the linked host.
 fn sample(host: &KernelHost, t: u64, tid: u32) {
     let Some(m) = host.running() else { return };
     let (Some(init), Some(poll), Some(read), Some(stats)) = (m.export(0), m.export(1), m.export(2), m.export(3)) else { return };
-    // SAFETY: the class exports of a module the kernel admitted and sealed,
-    // each a landing pad with the signature `azos_devif::powermon::module`
-    // documents; this task is the module's only caller.
+    // SAFETY: the class exports of a module the kernel admitted and sealed, each a landing pad with the signature `azos_devif::powermon::module` documents. This task is the module's only caller.
     let (init, poll, read, stats): (extern "C" fn() -> bool, extern "C" fn(u64), unsafe extern "C" fn(*mut u8, usize) -> usize, unsafe extern "C" fn(*mut u64)) = unsafe {
         (core::mem::transmute(init as usize), core::mem::transmute(poll as usize), core::mem::transmute(read as usize), core::mem::transmute(stats as usize))
     };
@@ -70,9 +58,7 @@ fn sample(host: &KernelHost, t: u64, tid: u32) {
     publish_module(s, tid);
 }
 
-/// The host task: created by `kernel_main` for the KMODULE placement. Never
-/// returns; a module that aborts ends it, and the supervisor's restart
-/// finds the pool reset.
+/// Runs until the module aborts. The supervisor's restart then sees the pool already reset.
 pub(crate) fn ina219_kmod_host_task(_: usize) {
     let tid = azos_sched::current_task_tid();
     if !az_ring0::reset() {
@@ -85,8 +71,7 @@ pub(crate) fn ina219_kmod_host_task(_: usize) {
     #[cfg(feature = "ring3-drv-smoke")]
     let mut periods = 0u32;
     loop {
-        // The gate's drivers smoke, after its readings: a replace while the
-        // module runs, an unload, and a load into the idle host.
+        // Driver smoke, after a few readings: replace a live module, unload, then load into the idle host.
         #[cfg(feature = "ring3-drv-smoke")]
         {
             periods += 1;

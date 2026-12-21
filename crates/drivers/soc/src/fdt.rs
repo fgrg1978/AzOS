@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A safe, read-only view of a flattened device tree, as far as the SoC
-//! frameworks need it: nodes by phandle and path, properties, children,
-//! parents, the first `reg` window. Every offset is bounds-checked; a damaged
-//! blob answers `None`, it never panics.
-//!
-//! This is a lookup structure for boot-time probing (each call scans the
-//! structure block), not a walker for hot paths. `azos_dtb` keeps the
-//! pointer-based walkers the boot path uses.
+//! Read-only flattened device tree for SoC probe. Offsets are bounds-checked. A damaged blob is `None`, not a panic.
+//! Lookups scan the structure block. Fine at boot, too slow for a hot path.
 
 const FDT_MAGIC: u32 = 0xd00d_feed;
 const FDT_BEGIN_NODE: u32 = 1;
@@ -21,12 +15,11 @@ pub const MAX_DEPTH: usize = 16;
 /// Deepest node nesting [`Fdt::walk`] visits.
 pub const WALK_DEPTH: usize = 8;
 
-/// A node: the offset of its `FDT_BEGIN_NODE` token in the structure block.
-/// `azos_hwbus::Device::dt_node` carries the same number.
+/// Byte offset of this node's `FDT_BEGIN_NODE` token. Same number as `azos_hwbus::Device::dt_node`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct NodeId(pub u32);
 
-/// The ancestors of a node, root first (the node itself is not in it).
+/// Ancestors of a node, root first. The node itself is not included.
 #[derive(Clone, Copy, Debug)]
 pub struct Ancestors {
     ids: [NodeId; MAX_DEPTH],
@@ -58,7 +51,6 @@ fn align4(n: usize) -> Option<usize> {
     n.checked_add(3).map(|v| v & !3)
 }
 
-/// The NUL-terminated string at `off` of `b` and the offset past its NUL.
 fn cstr(b: &[u8], off: usize) -> Option<(&str, usize)> {
     let rest = b.get(off..)?;
     let n = rest.iter().position(|&c| c == 0)?;
@@ -66,8 +58,7 @@ fn cstr(b: &[u8], off: usize) -> Option<(&str, usize)> {
 }
 
 impl<'a> Fdt<'a> {
-    /// The tree in `blob`; `None` for a bad magic, a version below 16 or
-    /// blocks that do not fit in the blob.
+    /// `None` for a bad magic, a version below 16, or blocks that do not fit in the blob.
     pub fn parse(blob: &'a [u8]) -> Option<Fdt<'a>> {
         if be32(blob, 0)? != FDT_MAGIC {
             return None;
@@ -86,8 +77,6 @@ impl<'a> Fdt<'a> {
         Some(Fdt { st, strs })
     }
 
-    /// The node name of the `FDT_BEGIN_NODE` at `n` and the offset of its
-    /// first property or child.
     fn begin(&self, n: NodeId) -> Option<(&'a str, usize)> {
         let off = n.0 as usize;
         if be32(self.st, off)? != FDT_BEGIN_NODE {
@@ -97,13 +86,11 @@ impl<'a> Fdt<'a> {
         Some((name, align4(next)?))
     }
 
-    /// The node's name with its unit address (`uart@10000000`); the root's is
-    /// empty.
+    /// Name with its unit address (`uart@10000000`). The root's name is empty.
     pub fn name(&self, n: NodeId) -> Option<&'a str> {
         self.begin(n).map(|(name, _)| name)
     }
 
-    /// The property at `off` (a `FDT_PROP` token): name, value, next offset.
     fn prop_at(&self, off: usize) -> Option<(&'a str, &'a [u8], usize)> {
         let len = be32(self.st, off + 4)? as usize;
         let name_off = be32(self.st, off + 8)? as usize;
@@ -113,12 +100,11 @@ impl<'a> Fdt<'a> {
         Some((name, val, align4(vstart + len)?))
     }
 
-    /// Every property of `n`, in tree order.
+    /// Properties of `n`, in the order the blob stores them.
     pub fn props(&self, n: NodeId) -> Props<'a> {
         Props { fdt: *self, off: self.begin(n).map(|(_, o)| o) }
     }
 
-    /// The value of property `name` of `n`.
     pub fn prop(&self, n: NodeId, name: &str) -> Option<&'a [u8]> {
         self.props(n).find(|(p, _)| *p == name).map(|(_, v)| v)
     }
@@ -127,13 +113,12 @@ impl<'a> Fdt<'a> {
         self.prop(n, name).is_some()
     }
 
-    /// A one-cell property.
+    /// One cell. `None` when the value is not four bytes.
     pub fn u32_prop(&self, n: NodeId, name: &str) -> Option<u32> {
         let v = self.prop(n, name)?;
         if v.len() == 4 { cell(v, 0) } else { None }
     }
 
-    /// Is `compat` one of the strings of `n`'s `compatible`?
     pub fn is_compatible(&self, n: NodeId, compat: &str) -> bool {
         self.prop(n, "compatible").is_some_and(|v| strings(v).any(|s| s == compat))
     }
@@ -146,7 +131,6 @@ impl<'a> Fdt<'a> {
         }
     }
 
-    /// The offset after the node whose `FDT_BEGIN_NODE` is at `off`.
     fn skip_node(&self, mut off: usize) -> Option<usize> {
         let mut depth = 0usize;
         loop {
@@ -170,14 +154,11 @@ impl<'a> Fdt<'a> {
         }
     }
 
-    /// The direct children of `n`.
     pub fn children(&self, n: NodeId) -> Children<'a> {
         Children { fdt: *self, off: self.begin(n).map(|(_, o)| o) }
     }
 
-    /// Every node of the tree, parents before children, to the depth the SoC
-    /// nodes sit at (`/soc/clock-controller@...` is 2). A node deeper than
-    /// [`WALK_DEPTH`] and its subtree are not visited.
+    /// Parents before children. Deeper than [`WALK_DEPTH`], the node and its subtree are not visited.
     pub fn walk(&self, mut f: impl FnMut(NodeId)) {
         let mut stack: [Option<Children<'_>>; WALK_DEPTH] = [const { None }; WALK_DEPTH];
         f(NodeId(0));
@@ -200,8 +181,7 @@ impl<'a> Fdt<'a> {
         }
     }
 
-    /// The first available node (document order) whose `compatible` has
-    /// `compat`.
+    /// First available node, in document order, whose `compatible` lists `compat`.
     pub fn find_compatible(&self, compat: &str) -> Option<NodeId> {
         let mut found = None;
         self.walk(|n| {
@@ -239,8 +219,7 @@ impl<'a> Fdt<'a> {
         }
     }
 
-    /// Every ancestor of `target`, root first; `None` when `target` is not a
-    /// node or sits deeper than [`MAX_DEPTH`].
+    /// Ancestors of `target`, root first. `None` if `target` is not a node, or it sits deeper than [`MAX_DEPTH`].
     pub fn ancestors(&self, target: NodeId) -> Option<Ancestors> {
         let mut ids = [NodeId(0); MAX_DEPTH];
         let mut depth = 0usize;
@@ -270,11 +249,8 @@ impl<'a> Fdt<'a> {
         }
     }
 
-    /// The first `reg` window of `n`, read with its parent's `#address-cells`
-    /// and `#size-cells` (defaults 2 and 1). The address is the bus address:
-    /// an ancestor with a non-empty `ranges` would translate it, and this
-    /// view does not, so the lookup answers `None` there rather than a wrong
-    /// CPU address (an empty `ranges` is the identity).
+    /// First `reg` window. Cell counts come from the parent's `#address-cells` and `#size-cells` (defaults 2 and 1). The numbers are a bus address.
+    /// A non-empty `ranges` on an ancestor is not translated, so the result is `None` instead of a wrong CPU address. An empty `ranges` is the identity.
     pub fn reg(&self, n: NodeId) -> Option<(u64, u64)> {
         let anc = self.ancestors(n)?;
         for &a in anc.as_slice() {
@@ -290,7 +266,6 @@ impl<'a> Fdt<'a> {
     }
 }
 
-/// Properties of one node (see [`Fdt::props`]).
 pub struct Props<'a> {
     fdt: Fdt<'a>,
     off: Option<usize>,
@@ -323,7 +298,6 @@ impl<'a> Iterator for Props<'a> {
     }
 }
 
-/// Children of one node (see [`Fdt::children`]).
 pub struct Children<'a> {
     fdt: Fdt<'a>,
     off: Option<usize>,
@@ -353,7 +327,6 @@ impl<'a> Iterator for Children<'a> {
     }
 }
 
-/// Cell `i` of a property value.
 pub fn cell(v: &[u8], i: usize) -> Option<u32> {
     be32(v, i.checked_mul(4)?)
 }
@@ -367,8 +340,7 @@ pub fn cells(v: &[u8], first: usize, count: usize) -> Option<u64> {
     }
 }
 
-/// The strings of a NUL-separated list property, in order. An empty string
-/// inside the list is kept (it holds its index in a `*-names` list).
+/// NUL-separated strings, in order. An empty string is kept, so it still occupies its slot in a `*-names` list.
 pub fn strings(v: &[u8]) -> impl Iterator<Item = &str> {
     let body = v.strip_suffix(&[0]).unwrap_or(v);
     body.split(|&b| b == 0)

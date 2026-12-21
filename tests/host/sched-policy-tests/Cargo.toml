@@ -68,11 +68,10 @@ rt-dl-cap-canary = ["azos_sched_core/rt-dl-cap-canary"]
 # Canary of `rt_core.rs`: the server the kernel admits is soft
 # (`an_admitted_overrun_throttles`).
 rt-soft-canary = ["azos_sched_core/rt-soft-canary"]
-# Canaries of `rt_core.rs`: the band window polices admitted band reservations
-# (`band_window_never_skips_reservations`), and the unreserved band keeps the
-# full cap beside them (`band_window_leaves_fair_share`).
-band-resv-canary = ["azos_sched_core/band-resv-canary"]
-band-cap-share-canary = ["azos_sched_core/band-cap-share-canary"]
+# Canary of `rt_core.rs`: the response-time analysis admits every set
+# (`an_overloaded_set_is_refused`).
+rt-fp-admit-canary = ["azos_sched_core/rt-fp-admit-canary"]
+rt-unbook-unchecked-canary = ["azos_sched_core/rt-unbook-unchecked-canary"]
 # Canary of `rt_core.rs`: proxy execution never finds a proxy;
 # `a_passive_server_runs_on_the_reservation_of_the_call_it_serves` must go red.
 rt-proxy-canary = ["azos_sched_core/rt-proxy-canary"]
@@ -94,6 +93,9 @@ rt-hart-load-canary = []
 fork-row-instance-canary = []
 # Canary of `row_gate::exec_pin`: `an_exec_pins_to_the_rows_hart_or_to_none` must go red.
 exec-pin-kept-canary = []
+# Canary of `tid_scan.rs`: a TID match is not confirmed after the acquire fence;
+# `a_reallocated_slot_never_matches` must go red.
+tid-noconfirm-canary = []
 
 [dependencies]
 # Kconfig CHAOS / DECISION_RECORDS_DEV sites in the #[path]-pulled sources

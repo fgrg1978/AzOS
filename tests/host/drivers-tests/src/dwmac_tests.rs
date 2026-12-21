@@ -1,27 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The Synopsys DesignWare QoS driver (`crates/drivers/net/src/dwmac.rs`)
-//! against a model of the device: its register file, a Clause 22 PHY behind
-//! the MDIO interface, and a DMA engine that walks the very descriptor rings
-//! the driver built (with the stride the driver programmed into `DSL`).
-//!
-//! What the model checks beyond "the frame came out": the engine refuses to
-//! run on a ring the driver set up inconsistently (stride, length, tail), and
-//! every cache-maintenance call and register write goes into one log, so the
-//! hand-over order a non-coherent master needs (buffer, then descriptor, then
-//! the tail doorbell; the descriptor taken back before it is read) is asserted
-//! rather than assumed. The model cannot tell whether the register OFFSETS
-//! match the silicon: that is the `[verify]` list in the module doc.
-//!
-//! Wired by `mod dwmac_tests;` in `lib.rs`.
 
 use super::dwmac::*;
 use azos_dma::Direction;
 use azos_drvkit::{Mmio, Ticks};
 use azos_drv_api::net::NetError;
 
-/// A frame sent the way the table sends one outside a batch: posted, then the
-/// doorbell.
+/// How the table sends one frame outside a batch: post, then the doorbell.
 trait PostRing {
     fn send(&mut self, frame: &[u8]) -> Result<usize, NetError>;
 }
@@ -35,8 +20,6 @@ impl<M: Mmio, T: Ticks, D: DmaOps> PostRing for Dwmac<M, T, D> {
 }
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-
-// ── The model ───────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ev {
@@ -63,12 +46,10 @@ struct Sim {
     phy: RefCell<[u16; 32]>,
     partner: Cell<Option<Partner>>,
     link_ok: Cell<bool>,
-    // knobs
     reset_stuck: Cell<bool>,
     mdio_stuck: Cell<bool>,
     phy_reset_stuck: Cell<bool>,
     tx_hold: Cell<bool>,
-    // engines
     mdio_busy: Cell<u32>,
     bmcr_reset_left: Cell<u32>,
     tx_cur: Cell<usize>,
@@ -120,7 +101,6 @@ impl Sim {
         self.log.borrow().iter().filter_map(|e| match e { Ev::Wr(o, v) if *o == off => Some(*v), _ => None }).collect()
     }
 
-    /// Index in the log of the first write to `off` (panics if none).
     fn first_write(&self, off: usize) -> usize {
         self.log.borrow().iter().position(|e| matches!(e, Ev::Wr(o, _) if *o == off)).expect("register never written")
     }
@@ -166,7 +146,6 @@ impl Sim {
         self.mdio_busy.set(2);
     }
 
-    // The ring geometry as the driver programmed it, checked for consistency.
     fn ring(&self, hi: usize, lo: usize, len: usize) -> (u64, usize, usize) {
         let base = (self.reg(hi) as u64) << 32 | self.reg(lo) as u64;
         let dsl = (self.reg(reg::DMA_CH0_CONTROL) >> dma::CTRL_DSL_SHIFT) & 7;
@@ -201,8 +180,7 @@ impl Sim {
         }
     }
 
-    /// The wire delivers `frame`; `len_field` and `flags` are what the device
-    /// writes back (a lying device, when they disagree with the frame).
+    /// `len_field` and `flags` are the device write-back, and may disagree with `frame`.
     fn inject_raw(&self, frame: &[u8], len_field: u32, flags: u32) -> bool {
         let (base, stride, n) = self.ring(reg::DMA_CH0_RXDESC_HADDR, reg::DMA_CH0_RXDESC_LADDR, reg::DMA_CH0_RXDESC_LEN);
         assert_eq!(n, RX_N);
@@ -255,7 +233,6 @@ impl Sim {
         self.log.borrow_mut().push(Ev::Wr(off, val));
         match off {
             reg::DMA_MODE if val & dma::MODE_SWR != 0 => {
-                // A reset clears the station address and the rings.
                 self.set(reg::MAC_ADDRESS0_HIGH, 0);
                 self.set(reg::MAC_ADDRESS0_LOW, 0);
                 self.set(off, if self.reset_stuck.get() { val } else { 0 });
@@ -340,16 +317,10 @@ fn frame(tag: u8, len: usize) -> Vec<u8> {
     f
 }
 
-// ── Pure pieces ─────────────────────────────────────────────────────────
-
 mod pure {
     use super::*;
 
-    /// **Discriminates.** One descriptor per cache line and a skip the 3-bit
-    /// field can express: 64 bytes on a 64-bit bus is 6 words. A 32-bit bus
-    /// would need 12 (refused, not truncated), and a stride that is not a
-    /// whole number of bus words is refused too. The real `Desc` must be
-    /// exactly the stride the arithmetic assumes.
+    /// 64 bytes on a 64-bit bus is 6 skip words. 12 does not fit 3 bits (refused, not truncated), and `Desc` must be exactly that stride.
     #[test]
     fn the_descriptor_skip_matches_the_descriptor_layout() {
         assert_eq!(dsl_words(64, 8), Some(6));
@@ -367,9 +338,6 @@ mod pure {
         assert_eq!(Config::JH7110_GMAC0.axi_bus_bytes, 8);
     }
 
-    /// **Discriminates.** The TX word layout: the 64-bit bus address split low
-    /// and high, the length in both the buffer and the frame fields, OWN with
-    /// FD and LD (one buffer per frame).
     #[test]
     fn tx_descriptor_words() {
         let w = tx_words(0x1_2345_6780, 60, false);
@@ -389,10 +357,7 @@ mod pure {
         assert_eq!(w[3], desc::RDES3_OWN | desc::RDES3_IOC | desc::RDES3_BUF1V);
     }
 
-    /// **Discriminates.** The write-back decode: ownership first (a descriptor
-    /// the device still owns is never read for a length), context descriptors
-    /// apart, and the 15-bit length passed through untouched for the caller
-    /// to clamp.
+    /// A device-owned descriptor yields no length. Context is separate, and the 15-bit length is passed through for the caller to clamp.
     #[test]
     fn rx_status_decode() {
         assert_eq!(rx_status(desc::RDES3_OWN | 0x7FFF), RxStatus::Device);
@@ -407,9 +372,6 @@ mod pure {
         );
     }
 
-    /// **Discriminates.** Priority resolution: the best common mode wins, a
-    /// gigabit mode needs both ends, and a partner with nothing in common
-    /// resolves to no link.
     #[test]
     fn link_resolution_priority() {
         let all = 0x01E1;
@@ -434,14 +396,10 @@ mod pure {
     }
 }
 
-// ── Bring-up ────────────────────────────────────────────────────────────
-
 mod bring_up_sequence {
     use super::*;
 
-    /// **Discriminates.** A window that is not a dwmac4/5 core (a Cadence
-    /// MACB, which an earlier driver was written against, reads something else here) is
-    /// refused before a single register is written.
+    /// 0x716 is a Cadence MACB.
     #[test]
     fn a_foreign_core_is_refused_untouched() {
         let s = Sim::new(Some(GIGABIT));
@@ -457,11 +415,7 @@ mod bring_up_sequence {
         assert_eq!(Nic::init(s, s, s, cfg(), mem()).err(), Some(Error::ResetTimeout));
     }
 
-    /// **Discriminates.** The programmed values: ring bases and lengths are the
-    /// addresses of the memory handed in, `DSL` is the stride, the buffer size
-    /// is the real one, the FIFOs follow the DTS depths, and the channel is
-    /// started only AFTER its rings are set (starting a channel on a ring base
-    /// of zero makes the device fetch descriptors from address 0).
+    /// Starting a channel on a ring base of zero makes the device fetch descriptors from address 0.
     #[test]
     fn the_channel_is_programmed_before_it_is_started() {
         let (_nic, s) = bring_up(Some(GIGABIT));
@@ -495,9 +449,7 @@ mod bring_up_sequence {
         assert!(s.first_write(reg::DMA_MODE) < s.first_write(reg::DMA_CH0_TXDESC_LADDR), "reset first");
     }
 
-    /// **Discriminates.** The RX ring is posted before the channel runs, all
-    /// but one descriptor, with the tail at the first unposted one. A tail at
-    /// the ring end (all posted) would make the device think the ring empty.
+    /// A tail at the ring end, every descriptor posted, makes the device treat the ring as empty.
     #[test]
     fn the_receive_ring_starts_one_short() {
         let (_nic, s) = bring_up(Some(GIGABIT));
@@ -508,8 +460,7 @@ mod bring_up_sequence {
         assert_eq!(descs, RX_N - 1);
     }
 
-    /// **Discriminates.** The station address the firmware left is kept across
-    /// the reset (which clears it); with none, the configured one is used.
+    /// Reset clears the station address, so a firmware value has to be saved. With none, the configured address is used.
     #[test]
     fn the_station_address_survives_the_reset() {
         let (nic, s) = bring_up(Some(GIGABIT));
@@ -527,9 +478,6 @@ mod bring_up_sequence {
         assert_eq!(nic.mac(), Config::JH7110_GMAC0.fallback_mac);
     }
 
-    /// **Discriminates.** Transmit and receive stay off until the PHY reports a
-    /// link, and then run at the negotiated speed: gigabit leaves `PS`/`FES`
-    /// clear, 100 Mbit sets both. Without a partner they never come on.
     #[test]
     fn the_mac_follows_the_link() {
         let (nic, s) = bring_up(Some(GIGABIT));
@@ -548,8 +496,6 @@ mod bring_up_sequence {
         assert_eq!(s.reg(reg::MAC_CONFIGURATION) & (mac::CFG_TE | mac::CFG_RE), 0);
     }
 
-    /// **Discriminates.** Auto-negotiation advertises 10/100 and gigabit full
-    /// duplex, after the PHY was reset and the reset bit cleared.
     #[test]
     fn the_phy_is_reset_then_negotiates() {
         let (_nic, s) = bring_up(Some(GIGABIT));
@@ -560,14 +506,10 @@ mod bring_up_sequence {
     }
 }
 
-// ── MDIO and the PHY ────────────────────────────────────────────────────
-
 mod mdio_and_phy {
     use super::*;
 
-    /// **Discriminates.** The station-management frame: PHY address in 25:21,
-    /// register in 20:16, the clock divider in 11:8, read opcode 11 in 3:2,
-    /// busy in bit 0. Swap two fields and the PHY answers the wrong register.
+    /// PHY address 25:21, register 20:16, divider 11:8, opcode 3:2, busy bit 0. Swapped fields make the PHY answer the wrong register.
     #[test]
     fn the_mdio_frame_is_encoded_as_the_databook_has_it() {
         let (nic, s) = bring_up(Some(GIGABIT));
@@ -590,8 +532,7 @@ mod mdio_and_phy {
         assert_eq!(Nic::init(s, s, s, cfg(), mem()).err(), Some(Error::MdioTimeout));
     }
 
-    /// **Discriminates.** Nothing at the PHY address reads all ones; a PHY
-    /// that is not the YT8531 is reported with its ID, not driven blind.
+    /// All-ones is no PHY. Any other ID is reported and left unwritten.
     #[test]
     fn the_phy_is_identified_before_it_is_touched() {
         let s = Sim::new(Some(GIGABIT));
@@ -615,9 +556,7 @@ mod mdio_and_phy {
         assert_eq!(Nic::init(s, s, s, cfg(), mem()).err(), Some(Error::PhyResetTimeout));
     }
 
-    /// **Discriminates.** A cable pulled turns transmit and receive off and
-    /// refuses sends; plugged back, the MAC is re-enabled. The rate limit is
-    /// on the clock: a poll inside the interval does not touch the PHY.
+    /// The poll rate limit is on the clock: a poll inside the interval does not touch the PHY.
     #[test]
     fn link_loss_and_return() {
         let (mut nic, s) = bring_up(Some(GIGABIT));
@@ -636,15 +575,10 @@ mod mdio_and_phy {
     }
 }
 
-// ── Transmit ────────────────────────────────────────────────────────────
-
 mod transmit {
     use super::*;
 
-    /// **Discriminates.** The hand-over order a non-coherent master needs: the
-    /// frame bytes cleaned, then the descriptor cleaned, then the doorbell. A
-    /// tail write before the descriptor line is cleaned lets the device read a
-    /// stale descriptor from RAM.
+    /// A tail write before the descriptor line is cleaned lets the device read a stale descriptor.
     #[test]
     fn a_frame_is_published_buffer_then_descriptor_then_doorbell() {
         let (mut nic, s) = bring_up(Some(GIGABIT));
@@ -674,12 +608,7 @@ mod transmit {
         assert_eq!(nic.send(&vec![0; 1514]), Ok(1514));
     }
 
-    /// **Discriminates.** With the device not consuming, exactly `TX_N - 1`
-    /// frames fit (a full ring would put the producer index on the device's
-    /// consumer index, which it reads as "nothing to do") and the next is
-    /// `QueueFull`, a transient, not a failure; once the device catches up the
-    /// slots are reclaimed and sending resumes, in order, through more than one
-    /// lap of the ring.
+    /// A full ring puts the producer on the device's consumer index, which reads as nothing to do, so only `TX_N - 1` frames fit.
     #[test]
     fn the_transmit_ring_fills_drains_and_wraps() {
         let (mut nic, s) = bring_up(Some(GIGABIT));
@@ -706,9 +635,6 @@ mod transmit {
         }
     }
 
-    /// **Discriminates.** One ring announces everything posted before it
-    /// with one tail write, and still delivers every frame; a ring with
-    /// nothing posted writes nothing.
     #[test]
     fn one_ring_announces_every_posted_frame() {
         let (mut nic, s) = bring_up(Some(GIGABIT));
@@ -725,7 +651,6 @@ mod transmit {
         assert_eq!(s.writes(reg::DMA_CH0_TXDESC_TAIL).len(), 1);
     }
 
-    /// The device flags a failed transmit; the driver counts it and carries on.
     #[test]
     fn a_failed_transmit_is_counted_and_the_slot_reused() {
         let (mut nic, s) = bring_up(Some(GIGABIT));
@@ -739,18 +664,44 @@ mod transmit {
         }
         assert_eq!(nic.stats().tx_errors, 1);
     }
+
+    /// A device that hands back a frame still waiting for its doorbell is not following the ring: both engines stop, no more
+    /// frames go out or come in, and the doorbell is never rung again.
+    /// Canary `dwmac-tx-announced-canary`: the reclaim frees the frame and the ring carries on.
+    #[test]
+    fn foreign_tx_done_latches_nic() {
+        let (mut nic, s) = bring_up(Some(GIGABIT));
+        assert_eq!(nic.send(&frame(1, 64)), Ok(64));
+        for i in 0..TX_N - 2 {
+            nic.post(&frame(i as u8, 64)).unwrap();
+        }
+        let base = (s.reg(reg::DMA_CH0_TXDESC_HADDR) as u64) << 32 | s.reg(reg::DMA_CH0_TXDESC_LADDR) as u64;
+        // SAFETY: the test is the device: slot 1 was posted and never rung, and it writes the frame back as sent.
+        unsafe { ((base as *mut u8).add(DESC_STRIDE) as *mut u32).add(3).write(desc::TDES3_FD | desc::TDES3_LD) };
+        let rings = s.writes(reg::DMA_CH0_TXDESC_TAIL).len();
+
+        assert_eq!(nic.send(&frame(9, 64)), Err(NetError::NotReady));
+        assert!(nic.is_dead());
+        assert_eq!(s.reg(reg::DMA_CH0_TX_CONTROL) & dma::TX_CTRL_ST, 0, "the transmit engine still runs");
+        assert_eq!(s.reg(reg::DMA_CH0_RX_CONTROL) & dma::RX_CTRL_SR, 0, "the receive engine still runs");
+        assert_eq!(s.reg(reg::MAC_CONFIGURATION) & (mac::CFG_TE | mac::CFG_RE), 0);
+        assert_eq!(s.writes(reg::DMA_CH0_TXDESC_TAIL).len(), rings, "the batch was rung on a dead NIC");
+        assert_eq!(s.wire.borrow().len(), 1, "only the announced frame went out");
+
+        assert_eq!(nic.send(&frame(10, 64)), Err(NetError::NotReady));
+        s.inject(&frame(11, 64));
+        assert_eq!(nic.rx_harvest(&mut [(0u16, 0u16); RX_BATCH]), (0, 0));
+        assert!(!nic.rx_ready());
+    }
 }
 
 impl Sim {
-    /// Re-announce the TX tail so the engine runs again (a held device
-    /// released).
+    /// Re-announce the TX tail so a released hold runs the engine.
     fn wr_tail_kick(&'static self) {
         let v = self.reg(reg::DMA_CH0_TXDESC_TAIL);
         self.wr(reg::DMA_CH0_TXDESC_TAIL, v);
     }
 }
-
-// ── Receive ─────────────────────────────────────────────────────────────
 
 mod receive {
     use super::*;
@@ -766,11 +717,7 @@ mod receive {
         frames
     }
 
-    /// **Discriminates.** Frames come out in arrival order and intact through
-    /// more than three laps of the 32-descriptor ring, with the device
-    /// refilled in between. This is the test that catches a buffer returned to
-    /// the descriptor it came out of instead of the next one in ring order
-    /// (the device would stall at the first unposted descriptor).
+    /// A buffer returned to the descriptor it came from stalls the device at the first unposted one.
     #[test]
     fn many_laps_in_order_without_loss() {
         let (mut nic, s) = bring_up(Some(GIGABIT));
@@ -789,9 +736,7 @@ mod receive {
         assert_eq!(nic.stats().rx_frames as usize, sent.len());
     }
 
-    /// **Discriminates.** A full burst fills every posted descriptor and no
-    /// more: the next frame finds the ring dry (`RBU`), and after a drain the
-    /// device continues. Tail pointer = the first unposted descriptor each time.
+    /// The tail stays at the first unposted descriptor. A full burst stops there with `RBU`.
     #[test]
     fn a_dry_ring_resumes_after_release() {
         let (mut nic, s) = bring_up(Some(GIGABIT));
@@ -810,9 +755,7 @@ mod receive {
         assert!(tail < RX_N);
     }
 
-    /// **Discriminates.** The descriptor is taken back from the device before
-    /// its status word is read, the buffer before its bytes are, and on the
-    /// way out buffer, then descriptor, then the tail doorbell.
+    /// Take the descriptor back before its status and the buffer before its bytes. Hand back buffer, then descriptor, then the tail.
     #[test]
     fn the_cache_discipline_around_a_received_frame() {
         let (mut nic, s) = bring_up(Some(GIGABIT));
@@ -830,10 +773,6 @@ mod receive {
         assert!(b_cpu < b_dev && b_dev < d_dev && d_dev < bell);
     }
 
-    /// **Discriminates.** The device's word is untrusted. A frame the device
-    /// flags, a runt, one that spans buffers (and the pieces after it), and a
-    /// length field claiming 32 KiB are each handled without delivering bytes
-    /// the buffer does not hold; the good frame behind them arrives.
     #[test]
     fn a_lying_or_damaged_descriptor_cannot_make_the_driver_overread() {
         let (mut nic, s) = bring_up(Some(GIGABIT));
@@ -852,7 +791,6 @@ mod receive {
         assert_eq!((st.rx_errors, st.rx_dropped), (1, 3), "runt, first piece, rest of it");
     }
 
-    /// A context descriptor in the ring is skipped, not delivered.
     #[test]
     fn a_context_descriptor_is_not_a_frame() {
         let (mut nic, s) = bring_up(Some(GIGABIT));
@@ -872,15 +810,10 @@ mod receive {
     }
 }
 
-// ── Interrupts ──────────────────────────────────────────────────────────
-
 mod interrupts {
     use super::*;
 
-    /// **Discriminates.** The handler acknowledges what it handled and only
-    /// that, tells the receive path to look (a frame, or the ring dry), and
-    /// reports a bus fault. Writing back bits it did not enable would clear
-    /// status the poll path still wants.
+    /// Writing back bits the handler did not enable would clear status the poll path still wants.
     #[test]
     fn the_interrupt_is_acknowledged_and_classified() {
         let (_nic, s) = bring_up(Some(GIGABIT));

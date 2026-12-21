@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `crates/drivers/bus/src/spi_ctl.rs`: the bus rules every SPI master runs
-//! under, the `cs-gpios` decoding, and the GPIO pins the chip-select tests of
-//! both drivers read (`pins`).
-
 use crate::spi_ctl::{
     byte_us, decode_cs_gpios, gate_for, owned, transfer_stepped, wire_budget_us, wire_us, Bus, BusOwner, Cs, CsEntry,
     CsGpioSpec, CsGpios, Cursor, Lines, Master, Policy, Setup, SpiError, Step, Stepper, MAX_CS,
@@ -12,9 +8,7 @@ use azos_drvkit::Ticks;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-/// A timebase of 1 MHz that moves one tick each time it is read and that
-/// `wait` moves further (the wire running while the caller sleeps). The
-/// tests keep a handle to read it without moving it.
+/// 1 MHz. `now` advances one tick, `wait` advances by the sleep, and `peek` does not move it.
 #[derive(Clone)]
 pub struct Clock(pub Rc<Cell<u64>>);
 
@@ -41,8 +35,7 @@ impl Ticks for Clock {
     }
 }
 
-/// The GPIO pins a test's chip selects drive: one level per pin and every
-/// change in order, per test thread.
+/// One level per pin and every change in order, per test thread.
 pub mod pins {
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -53,7 +46,6 @@ pub mod pins {
         static BROKEN: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
     }
 
-    /// The `CsDrive` the tests hand the drivers.
     pub fn drive(pin: u32, high: bool) -> bool {
         if BROKEN.with(|b| b.borrow().contains(&pin)) {
             return false;
@@ -63,7 +55,7 @@ pub mod pins {
         true
     }
 
-    /// The pin's level; a pin never driven floats high (pulled up).
+    /// A pin never driven floats high.
     pub fn high(pin: u32) -> bool {
         LEVEL.with(|l| l.borrow().get(&pin).copied().unwrap_or(true))
     }
@@ -77,8 +69,6 @@ pub mod pins {
     }
 }
 
-/// A master that records what the bus asked of it and drives its chip
-/// select through the lines, as both drivers do.
 struct Fake {
     lines: Lines,
     frame: usize,
@@ -87,7 +77,6 @@ struct Fake {
     quant: u32,
     calls: Vec<(Cs, Setup, usize, bool)>,
     fail: bool,
-    /// Steps a transfer takes before it is over.
     steps: u32,
     left: u32,
     ended: Vec<(bool, bool)>,
@@ -183,8 +172,7 @@ fn cs_gpios_decodes_by_each_controllers_cell_count() {
     assert!(decode_cs_gpios(&be(&[0; MAX_CS + 1]), cells).is_none(), "more entries than chip selects");
 }
 
-/// **Canary** `spi-hold-canary`: the bus lets another chip select clock while
-/// one is held, and the third assertion goes red.
+/// **Canary** `spi-hold-canary`: the bus lets another chip select clock while one is held, and the third assertion goes red.
 #[test]
 fn a_held_chip_select_owns_the_bus_until_it_is_given_back() {
     let mut b = bus();
@@ -227,8 +215,7 @@ fn a_setup_is_refused_whole() {
     assert_eq!(b.transfer(0, &[], &mut []), Err(SpiError::Length));
 }
 
-/// **Canary** `spi-native-frame-canary`: a native chip select is handed more
-/// than one FIFO, and the first assertion goes red.
+/// **Canary** `spi-native-frame-canary`: a native chip select is handed more than one FIFO, and the first assertion goes red.
 #[test]
 fn a_native_chip_select_frames_one_fifo() {
     let mut b = bus();
@@ -256,9 +243,7 @@ pub struct Held {
     pub longest: u64,
 }
 
-/// `tx` on `cs` as the kernel runs it: the bus behind a lock (the `RefCell`)
-/// taken per step, the caller waiting `pause_us` of wire (the hint when
-/// `None`) between steps with the lock free.
+/// `tx` on `cs` as the kernel runs it: the lock is taken per step, and the caller waits `pause_us` of wire (the hint when `None`) with the lock free.
 pub fn run_stepped<M: Master>(bus: &RefCell<Bus<M>>, clock: &Clock, cs: u8, tx: &[u8], pause_us: Option<u64>) -> Held {
     let (locks, longest) = (Cell::new(0u32), Cell::new(0u64));
     let mut with = |f: &mut dyn FnMut(&mut dyn Stepper)| {
@@ -295,8 +280,7 @@ fn below_the_floor_is_refused() {
     assert_eq!(b.programmed(), Some((1, Setup { mode: 0, hz: 10_000 })));
 }
 
-/// **Canary** `spi-floor-achieved-canary`: the request is judged, not the
-/// rate the controller makes of it.
+/// **Canary** `spi-floor-achieved-canary`: the request is judged, not the rate the controller makes of it.
 #[test]
 fn floor_judges_the_achieved_rate() {
     let mut f = fake(bus().m.lines);
@@ -306,8 +290,7 @@ fn floor_judges_the_achieved_rate() {
     assert_eq!(b.apply(1, 0, 12_000, false), Ok(()));
 }
 
-/// **Canary** `spi-session-canary`: another call is let in while a transfer
-/// is in flight.
+/// **Canary** `spi-session-canary`: another call is let in while a transfer is in flight.
 #[test]
 fn a_session_owns_the_bus() {
     let mut b = Bus::with_policy(fake(bus().m.lines), Policy::new(0, 10));
@@ -344,8 +327,7 @@ fn failed_step_ends_the_session() {
     assert_eq!(b.apply(1, 0, 1_000_000, false), Ok(()), "the bus is free");
 }
 
-/// **Canary** `spi-step-single-hold-canary`: every step runs under one hold
-/// of the lock.
+/// **Canary** `spi-step-single-hold-canary`: every step runs under one hold of the lock.
 #[test]
 fn steps_release_the_lock_between() {
     let clock = Clock::new();
@@ -365,8 +347,7 @@ fn byte_time_is_the_hint() {
     assert_eq!(byte_us(3_000_000), 3, "rounded up");
 }
 
-/// **Canary** `spi-floor-fallback-canary`: a refusal for the floor is dealt
-/// with as one a controller can give (the clock it has is kept).
+/// **Canary** `spi-floor-fallback-canary`: a refusal for the floor is dealt with as one a controller can give (the clock it has is kept).
 #[test]
 fn floor_refusal_is_final() {
     use azos_devif::outcome;
@@ -375,8 +356,7 @@ fn floor_refusal_is_final() {
     assert!(!crate::spi::clock_refusal_is_final(outcome::OK));
 }
 
-/// **Canary** `spi-floor-policy-canary`: the build's policy ignores the
-/// option.
+/// **Canary** `spi-floor-policy-canary`: the build's policy ignores the option.
 #[test]
 fn policy_follows_the_option() {
     if cfg!(feature = "spi-clock-floor") {
@@ -389,16 +369,7 @@ fn policy_follows_the_option() {
     }
 }
 
-// ── Waiting for a bus (Kconfig SPI_BUS_WAIT) ─────────────────────────────────
-//
-// The ownership a waiter sleeps on is `azos_sync::pi_owner::PiOwner` (its tests
-// run against the real wait graph in sync-tests); here the bus rules around it:
-// who is let wait, for how long, what each answer is, and that the bus's own
-// session check no longer fires for a caller that waited.
-
-/// A model of the ownership over a real bus: the session in flight (the
-/// `foreign` id, opened by another task) ends `busy_for_us` after a waiter
-/// starts waiting, as that task's own steps would run it.
+/// The in-flight session (`foreign`, opened by another task) ends `busy_for_us` after a waiter starts, as that task's own steps would.
 struct ModelOwner<'a> {
     bus: &'a RefCell<Bus<Fake>>,
     clock: &'a Clock,
@@ -439,8 +410,7 @@ impl BusOwner for ModelOwner<'_> {
 
 const WAITING: Policy = Policy::new(10_000, 50).with_wait(1_000);
 
-/// A bus with the setup of chip select 1 programmed and another task's
-/// transfer in flight on it.
+/// Chip select 1 is programmed, with another task's transfer in flight.
 fn busy_bus<'a>(bus: &'a RefCell<Bus<Fake>>, clock: &'a Clock, busy_for_us: u64, may_sleep: bool) -> ModelOwner<'a> {
     bus.borrow_mut().apply(1, 0, 1_000_000, false).unwrap();
     let tx = [1u8, 2, 3];
@@ -464,8 +434,7 @@ fn transfer_on(bus: &RefCell<Bus<Fake>>, clock: &Clock, tx: &[u8]) -> Result<Vec
     transfer_stepped(&mut with, &mut pause, 1, tx, &mut rx).map(|()| rx)
 }
 
-/// **Canary** `spi-wait-release-canary`: the ownership is kept when the
-/// transfer fails.
+/// **Canary** `spi-wait-release-canary`: the ownership is kept when the transfer fails.
 #[test]
 fn waiter_owns_after_session() {
     let clock = Clock::new();
@@ -511,8 +480,7 @@ fn zero_or_atomic_is_busy() {
     assert_eq!(clock.peek(), 0);
 }
 
-/// **Canary** `spi-wait-caller-bound-canary`: the caller's own bound is
-/// ignored.
+/// **Canary** `spi-wait-caller-bound-canary`: the caller's own bound is ignored.
 #[test]
 fn caller_bound_only_shortens() {
     assert_eq!(WAITING.wait_bound_us(200), 200);
@@ -525,8 +493,7 @@ fn caller_bound_only_shortens() {
     assert_eq!(r, Err(SpiError::WaitTimeout), "a session of 500 us outlasts a bound of 200");
 }
 
-/// **Canary** `spi-wait-gate-canary`: a policy that does not wait still goes
-/// through the gate.
+/// **Canary** `spi-wait-gate-canary`: a policy that does not wait still goes through the gate.
 #[test]
 fn option_off_is_busy() {
     let clock = Clock::new();

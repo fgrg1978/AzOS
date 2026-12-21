@@ -1,19 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests of the NVMe driver's queue plumbing (`nvme_route.rs`): which
-//! route carries each MSI-X vector, how many queue pairs each party allows,
-//! which queue a command slot prefers, and whether a completion belongs to the
-//! queue it was read from.
-//!
-//! Each test names its canary: the one-line change to `nvme_route.rs` that
-//! must turn it red.
+//! Each test names its canary: the one-line change to `nvme_route.rs` that must turn it red.
 
 use super::nvme_route::*;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// What the fake route of CPU `cpu` says for its vector `local`: distinct for
-/// every (cpu, local) pair, so a vector sent to the wrong route cannot pass.
+/// Distinct per (cpu, local), so a vector on the wrong route cannot pass.
 fn addr(cpu: usize) -> u64 {
     0xFEE0_0000 + cpu as u64 * 0x1000
 }
@@ -24,7 +17,7 @@ fn token(cpu: usize, local: u16) -> u32 {
     1000 + cpu as u32 * 10 + local as u32
 }
 
-/// One CPU's route, as an `MsiRoute` would be, that can be made to refuse.
+/// One CPU's route, and it can be made to refuse.
 struct Fake {
     cpu: usize,
     ok: bool,
@@ -46,15 +39,13 @@ impl CpuVectors for Fake {
 
 type Asked = Rc<RefCell<Vec<(usize, u16)>>>;
 
-/// A per-CPU route whose CPUs `fail_from..` cannot make theirs, and the log of
-/// what each CPU was asked for.
+/// CPUs from `fail_from` on refuse. The log is what each CPU was asked for.
 fn route(fail_from: usize) -> (PerCpuRoute<Fake, impl FnMut(usize) -> Fake>, Asked) {
     let asked: Asked = Rc::default();
     let log = asked.clone();
     (PerCpuRoute::new(move |cpu| Fake { cpu, ok: cpu < fail_from, asked: log.clone() }), asked)
 }
 
-/// Vector `vec`'s owner: (CPU, vector in its route).
 fn owner(vec: u16) -> (usize, u16) {
     match vec {
         0 => (0, 0),
@@ -73,12 +64,7 @@ fn the_admin_vector_and_queue_ones_share_cpu_zeros_route() {
     assert_eq!(Locate::locate(5), (4, 0));
 }
 
-/// Every vector the controller is given reaches the CPU of the queue it
-/// completes, with that route's own address, data and kernel token. Vector 1
-/// is on route 0 and is not vector 0.
-///
-/// Canary: delete the `1 => (0, 1)` arm of `locate` — vector 1 reads route 0's
-/// vector 0 (the admin pair).
+/// Canary: delete the `1 => (0, 1)` arm of `locate`. Vector 1 reads route 0's vector 0 (the admin pair).
 #[test]
 fn each_vector_reaches_the_cpu_that_owns_its_queue() {
     assert!(MAXQ >= 3, "needs NVME_QUEUES >= 3 (default 4)");
@@ -94,10 +80,7 @@ fn each_vector_reaches_the_cpu_that_owns_its_queue() {
     assert_ne!(r.isr_token(0), r.isr_token(1));
 }
 
-/// CPU 0's route carries two vectors (admin and queue 1), every other CPU's
-/// one.
-///
-/// Canary: ask CPU 0 for 1 — the admin vector has no route.
+/// Canary: ask CPU 0 for 1, and the admin vector has no route.
 #[test]
 fn cpu_zero_is_asked_for_two_vectors_the_others_for_one() {
     assert!(MAXQ >= 3);
@@ -106,13 +89,8 @@ fn cpu_zero_is_asked_for_two_vectors_the_others_for_one() {
     assert_eq!(*asked.borrow(), vec![(0, 2), (1, 1), (2, 1)]);
 }
 
-/// A CPU that cannot have a route ends the run: the count is the CPUs before
-/// it, the ones after it are not asked, and the vectors of the CPU that
-/// failed answer "no route" (address 0, token `u32::MAX`), never another
-/// CPU's pair.
-///
-/// Canary: `continue` for `break` in `prepare` — CPU 2 is routed past the
-/// hole and the count is 2.
+/// A failed CPU answers "no route" (address 0, token `u32::MAX`), never another CPU's pair.
+/// Canary: `continue` for `break` in `prepare`. CPU 2 is routed past the hole and the count is 2.
 #[test]
 fn the_run_ends_at_the_first_cpu_whose_route_cannot_be_made() {
     assert!(MAXQ >= 3);
@@ -126,8 +104,6 @@ fn the_run_ends_at_the_first_cpu_whose_route_cannot_be_made() {
     }
 }
 
-/// CPU 0 refusing leaves nothing routed: the controller is polled.
-///
 /// Canary: count the refused CPU in `routed`.
 #[test]
 fn no_route_on_the_boot_cpu_is_no_route() {
@@ -138,9 +114,6 @@ fn no_route_on_the_boot_cpu_is_no_route() {
     assert_eq!(r.isr_token(0), u32::MAX);
 }
 
-/// A vector outside what was prepared is "no route", not a panic and not a
-/// pair of another CPU.
-///
 /// Canary: index `routes` with `[]` instead of `.get` in `target`.
 #[test]
 fn a_vector_nobody_prepared_answers_no_route() {
@@ -151,9 +124,7 @@ fn a_vector_nobody_prepared_answers_no_route() {
     assert_eq!(r.target(u16::MAX), (0, 0));
 }
 
-/// More queues asked for than the driver has are never routed.
-///
-/// Canary: drop the `.min(MAXQ)` of the loop bound — `routes[MAXQ]` panics.
+/// Canary: drop the `.min(MAXQ)` of the loop bound. `routes[MAXQ]` panics.
 #[test]
 fn no_more_routes_than_queue_pairs() {
     let (mut r, asked) = route(usize::MAX);
@@ -161,9 +132,6 @@ fn no_more_routes_than_queue_pairs() {
     assert_eq!(asked.borrow().len(), MAXQ);
 }
 
-/// The per-CPU route says its vectors land on their own CPUs, which is what
-/// lets the slot order demote the queues of CPUs that do not run.
-///
 /// Canary: return false from `per_cpu`.
 #[test]
 fn a_per_cpu_route_says_so() {
@@ -171,9 +139,7 @@ fn a_per_cpu_route_says_so() {
     assert!(r.per_cpu());
 }
 
-// ---- How many queue pairs ----
-
-/// Canary: drop the `.min(cpus)` — a four-queue driver on a one-CPU machine.
+/// Canary: drop the `.min(cpus)`, and a four-queue driver lands on a one-CPU machine.
 #[test]
 fn queues_are_capped_by_kconfig_slots_and_cpus_and_never_none() {
     assert_eq!(queues_wanted(4, 4, 8), 4);
@@ -183,9 +149,6 @@ fn queues_are_capped_by_kconfig_slots_and_cpus_and_never_none() {
     assert_eq!(queues_wanted(4, 32, 0), 1, "a machine reporting no CPUs still has the boot one");
 }
 
-/// The table has the admin vector too, so a table of `n` entries carries `n-1`
-/// queues.
-///
 /// Canary: `table_size` for `table_size - 1`.
 #[test]
 fn the_vector_table_holds_the_admin_vector_too() {
@@ -195,11 +158,8 @@ fn the_vector_table_holds_the_admin_vector_too() {
     assert_eq!(vectors_wanted(4, 2048), 4);
 }
 
-/// With interrupts the route's count caps the queues (a queue with no vector
-/// would only ever be polled); polled, it caps nothing.
-///
-/// Canary: ignore `irq` (always cap) — a polled controller loses its queues
-/// to the route's 0.
+/// A queue with no vector would only ever be polled.
+/// Canary: ignore `irq` (always cap), and a polled controller loses its queues to the route's 0.
 #[test]
 fn a_short_route_caps_the_queues_only_when_interrupts_are_on() {
     assert_eq!(queues_routed(4, 2, true), 2);
@@ -207,8 +167,6 @@ fn a_short_route_caps_the_queues_only_when_interrupts_are_on() {
     assert_eq!(queues_routed(4, 0, false), 4);
 }
 
-/// A pair needs a submission and a completion queue from the controller.
-///
 /// Canary: leave out `.min(ncq)`.
 #[test]
 fn the_controller_grants_submission_and_completion_queues_separately() {
@@ -217,8 +175,6 @@ fn the_controller_grants_submission_and_completion_queues_separately() {
     assert_eq!(queues_granted(4, 8, 1), 1);
     assert_eq!(queues_granted(4, 0, 8), 0, "the caller refuses 0");
 }
-
-// ---- Which slot ----
 
 /// Canary: `!online(qi)` for `online(qi)`.
 #[test]
@@ -230,9 +186,6 @@ fn a_queue_is_served_when_its_cpu_runs_or_nothing_depends_on_that() {
     assert_eq!(served_queues(4, true, true, |_| true), 0b1111);
 }
 
-/// A CPU's own queue first, other queues with an interrupt next, queues
-/// completed only by polling last.
-///
 /// Canary: swap the `2` and the `0` returns of `slot_rank`.
 #[test]
 fn slots_of_the_own_queue_come_first_then_served_queues_then_polled_ones() {
@@ -249,9 +202,7 @@ fn slots_of_the_own_queue_come_first_then_served_queues_then_polled_ones() {
     assert_eq!(slot_rank(0, 4, 3, served), 1);
 }
 
-/// `slot_take` walks ranks 0, 1, 2: a slot with another rank is never taken,
-/// so every slot of every machine shape must have one of those three.
-///
+/// `slot_take` only visits ranks 0, 1 and 2.
 /// Canary: return 3 for an unserved queue.
 #[test]
 fn every_slot_has_a_rank_the_three_passes_visit() {
@@ -266,15 +217,9 @@ fn every_slot_has_a_rank_the_three_passes_visit() {
     }
 }
 
-// ---- Whose completion ----
-
 const SLOTS: usize = 8;
 
-/// A completion read from queue `qi` that names the queue's own id and a slot
-/// on that queue is that slot's.
-///
-/// Canary: `queue_of(slot, queues) != qi` for `==` — the good completion is
-/// refused.
+/// Canary: `queue_of(slot, queues) != qi` for `==`. The good completion is refused.
 #[test]
 fn a_completion_naming_its_own_queue_and_a_slot_on_it_is_taken() {
     for qi in 0..4 {
@@ -284,13 +229,7 @@ fn a_completion_naming_its_own_queue_and_a_slot_on_it_is_taken() {
     }
 }
 
-/// A completion that says it is another queue's, or names a slot that is on
-/// another queue, or one that does not exist, belongs to no command in flight
-/// here; `drain` latches the driver dead on it.
-///
-/// Canary: drop the `sq_id == qid_of(qi)` test (the first assert), the
-/// `queue_of` test (the second) or turn `slot < slots` into `slot <= slots`
-/// (the sixth).
+/// Canary: drop the `sq_id == qid_of(qi)` test (the first assert), the `queue_of` test (the second) or turn `slot < slots` into `slot <= slots` (the sixth).
 #[test]
 fn a_completion_that_is_not_this_queues_is_refused() {
     // Queue 1 of 4: slots 1 and 5. It says it came from queue 2 (id 3).
@@ -307,10 +246,46 @@ fn a_completion_that_is_not_this_queues_is_refused() {
 }
 
 /// With one queue every slot is on it, yet the queue id still has to match.
-///
 /// Canary: skip the `sq_id` test.
 #[test]
 fn one_queue_still_checks_who_sent_the_completion() {
     assert_eq!(completion_slot(0, 1, qid_of(0), 5, SLOTS), Some(5));
     assert_eq!(completion_slot(0, 1, qid_of(1), 5, SLOTS), None);
+}
+
+/// A command that reused the slot is not the one that ran out.
+/// Canary: drop the generation compare in `Late::names`.
+#[test]
+fn late_set_names_command() {
+    let mut late = Late::<8>::new();
+    assert!(late.is_empty());
+    late.add(3, 7);
+    assert_eq!(late.first(), 3);
+    assert!(late.names(3, 7));
+    assert!(!late.names(3, 8));
+    assert!(!late.names(2, 7));
+}
+
+/// Canary: make `unanswered_ends` ignore `claimed`.
+#[test]
+fn timed_out_command_not_ended() {
+    assert!(!unanswered_ends(true, true));
+    assert!(unanswered_ends(true, false));
+    assert!(!unanswered_ends(false, false));
+    assert!(!unanswered_ends(false, true));
+}
+
+/// A late slot is claimed or ended `Timeout` only while its own command is still unanswered and unreported.
+/// Canary: drop any one term of `Late::waits`.
+#[test]
+fn late_slot_waits_while_unanswered() {
+    let mut late = Late::<8>::new();
+    late.add(2, 5);
+    let live = SlotNow { gen: 5, inflight: true, done: false, reported: false };
+    assert!(late.waits(2, &live));
+    assert!(!late.waits(1, &live), "a slot the set does not hold");
+    assert!(!late.waits(2, &SlotNow { gen: 6, ..live }), "the slot starts another command");
+    assert!(!late.waits(2, &SlotNow { inflight: false, ..live }), "the slot was released");
+    assert!(!late.waits(2, &SlotNow { done: true, ..live }), "the device answered meanwhile");
+    assert!(!late.waits(2, &SlotNow { reported: true, ..live }), "a reap already reported it");
 }

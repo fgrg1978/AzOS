@@ -21,7 +21,7 @@ pub struct SpscRing {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RingStep {
     Done,
-    /// `addr` is the index word. Issue `SYS_FUTEX_WAKE` on it.
+    /// `addr` is the index word for `SYS_FUTEX_WAKE`.
     DoneWake { addr: usize },
     Blocked,
 }
@@ -32,7 +32,7 @@ pub enum RingSleep {
     Wait { addr: usize, expected: u32 },
 }
 
-// The caller copies the slot between reserve and publish, so the handshake is once for every slot width.
+// The caller copies the slot between reserve and publish. One handshake covers every slot width.
 
 /// Every bit pattern is valid, so a word the other side never wrote can still be loaded.
 pub trait RegionWord: region_word::Sealed {}
@@ -91,7 +91,7 @@ pub(crate) fn ring_push_publish_n(base: usize, h: u32, n: u32) -> RingStep {
     // Dekker: the head store above happens before the flag load below.
     fence(SeqCst);
     // Swap, not store. A late `store(0)` clears the flag of the next sleep, and that sleeper misses every wake until it times out.
-    // The load first keeps the common case, nobody asleep, off the read-modify-write.
+    // Load first, so the common case (nobody asleep) skips the read-modify-write.
     let f = ring_word(base, RING_CONS_WAIT);
     if f.load(Relaxed) != 0 && f.swap(0, AcqRel) != 0 {
         return RingStep::DoneWake { addr: base + RING_HEAD };
@@ -197,7 +197,7 @@ impl SpscRing {
 
     pub fn producer_sleep(&self) -> RingSleep { ring_producer_sleep(self.base, self.cap) }
 
-    /// The producer must not wake a sleeper that is already up.
+    /// The consumer is already up. Clear the flag so a later publish does not wake it.
     pub fn consumer_woke(&self) {
         ring_word(self.base, RING_CONS_WAIT).store(0, core::sync::atomic::Ordering::Relaxed);
     }

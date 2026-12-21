@@ -63,7 +63,11 @@ const SOURCES: &[Src] = &[
     },
     Src { path: "kernel/src/entry/x86_64/asm/ap_entry.S", isa: Isa::X86_64, exempt: &[] },
     Src { path: "kernel/src/entry/x86_64/asm/context_switch.S", isa: Isa::X86_64, exempt: &[] },
-    Src { path: "kernel/src/entry/x86_64/asm/trap_entry.S", isa: Isa::X86_64, exempt: &[] },
+    Src {
+        path: "kernel/src/entry/x86_64/asm/trap_entry.S",
+        isa: Isa::X86_64,
+        exempt: &[("x86_bhb_clear_loop", "the target of a direct `call` in the syscall entry and after a VM exit; no indirect branch reaches it")],
+    },
     Src {
         path: "arch/x86_64/src/spin.rs",
         isa: Isa::X86_64,
@@ -133,6 +137,70 @@ fn an_exemption_names_a_symbol_the_source_still_defines() {
         for (name, _) in s.exempt {
             assert!(t.contains(&format!("{name}:")), "{}: exempt symbol `{name}` has no label any more", s.path);
         }
+    }
+}
+
+const DIRECT_CALL_ONLY: &[&str] = &["x86_bhb_clear_loop"];
+
+fn non_call_uses(text: &str, sym: &str) -> Vec<String> {
+    let mut bad = Vec::new();
+    for (i, raw) in text.lines().enumerate() {
+        let code = raw.split("//").next().unwrap_or("").trim().trim_start_matches('"');
+        if !code.contains(sym) {
+            continue;
+        }
+        let direct_call = code.strip_prefix("call ").is_some_and(|rest| {
+            rest.strip_prefix(sym).is_some_and(|tail| !tail.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '+' || c == '('))
+        });
+        let definition = code == format!("{sym}:")
+            || [".global ", ".globl ", ".type ", ".size "].iter().any(|d| code.starts_with(&format!("{d}{sym}")));
+        if !direct_call && !definition {
+            bad.push(format!("line {}: {}", i + 1, raw.trim()));
+        }
+    }
+    bad
+}
+
+fn source_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            source_files(&p, out);
+        } else if matches!(p.extension().and_then(|x| x.to_str()), Some("S" | "s" | "rs")) {
+            out.push(p);
+        }
+    }
+}
+
+#[test]
+fn exempt_symbol_only_direct_called() {
+    let root = crate::repo();
+    let mut files = Vec::new();
+    for d in ["kernel", "arch", "crates"] {
+        source_files(&root.join(d), &mut files);
+    }
+    for sym in DIRECT_CALL_ONLY {
+        assert!(
+            SOURCES.iter().any(|s| s.exempt.iter().any(|(n, _)| n == sym)),
+            "`{sym}` is not an exemption any more: drop it from DIRECT_CALL_ONLY"
+        );
+        let mut calls = 0;
+        for f in &files {
+            let Ok(t) = std::fs::read_to_string(f) else { continue };
+            let bad = non_call_uses(&t, sym);
+            assert!(bad.is_empty(), "{}: `{sym}` is exempt from the landing pad because only a direct `call` reaches it:\n{}", f.display(), bad.join("\n"));
+            calls += t.matches(&format!("call {sym}")).count();
+        }
+        assert!(calls >= 2, "`{sym}`: the scan found {calls} direct calls, it is not looking at the callers");
+    }
+}
+
+#[test]
+fn direct_call_scan_flags_misuse() {
+    let ok = ".global f\n.type f, @function\nf:\n    call f\n    call f // note\n.size f, . - f\n        \"call f\",\n";
+    assert!(non_call_uses(ok, "f").is_empty(), "{:?}", non_call_uses(ok, "f"));
+    for bad in ["leaq f(%rip), %rax", "movq $f, %rax", ".quad f", "jmp f", "call f+4", "call *f(%rip)", "lea rax, [rip + f]"] {
+        assert_eq!(non_call_uses(bad, "f").len(), 1, "{bad}");
     }
 }
 

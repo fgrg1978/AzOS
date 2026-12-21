@@ -87,9 +87,9 @@ cd "$OS_DIR"
 # source of the kernel's features).
 SEL_DIR="$(python3 tools/lib/out_dir.py)/build"
 mkdir -p "$SEL_DIR"
-sel() { python3 tools/build/kconfig_to_cargo.py --select "$1" --out "$SEL_DIR/ci-full-$1.config" .config; }
+sel() { python3 tools/build/kconfig_to_cargo.py --select "${2:-$1}" --out "$SEL_DIR/ci-full-$1.config" .config; }
 check_build "default (QEMU)"    $CARGO build --release -p azos_kernel $(python3 tools/build/kconfig_to_cargo.py .config)
-check_build "no-ml"             env KCONFIG_CONFIG="$SEL_DIR/ci-full-no-ml.config" $CARGO build --release -p azos_kernel $(sel no-ml)
+check_build "no-ml"             env KCONFIG_CONFIG="$SEL_DIR/ci-full-no-ml.config" $CARGO build --release -p azos_kernel $(sel no-ml CONFIG_HWCLASS_EMBEDDED=y,CONFIG_USERSPACE_MLSRV=n)
 check_build "starfive drivers"  env KCONFIG_CONFIG="$SEL_DIR/ci-full-starfive.config" $CARGO build --release -p azos_kernel $(sel starfive)
 check_build "spacemit drivers"  env KCONFIG_CONFIG="$SEL_DIR/ci-full-spacemit.config" $CARGO build --release -p azos_kernel $(sel spacemit)
 echo ""

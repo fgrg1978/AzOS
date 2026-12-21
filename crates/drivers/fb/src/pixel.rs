@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Pixel formats and the drawing surface: pack an RGB triple for a format,
-//! fill a rectangle, blit an 8x16 glyph. Pure `core`, so the host tests drive
-//! it over a `Vec<u8>`.
+//! Pixel packing and drawing. The caller owns the framebuffer `base` points at.
 
 use crate::font::{self, CELL_H, CELL_W};
 
-/// How a pixel sits in memory: a little-endian word of `bpp` bits with each
-/// colour channel at `shift` and `size` bits wide.
+/// Little-endian word of `bpp` bits. Each channel is `size` bits wide at `shift`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PixelFormat {
     pub bpp: u8,
@@ -29,12 +26,10 @@ impl PixelFormat {
         Self { bpp, r_shift, r_size, g_shift, g_size, b_shift, b_size }
     }
 
-    /// Bytes per pixel.
     pub const fn bytes(&self) -> usize {
         (self.bpp / 8) as usize
     }
 
-    /// 16, 24 or 32 bits with every channel inside the word.
     pub const fn valid(&self) -> bool {
         (self.bpp == 16 || self.bpp == 24 || self.bpp == 32)
             && self.r_shift as u32 + self.r_size as u32 <= self.bpp as u32
@@ -58,13 +53,11 @@ impl PixelFormat {
         })
     }
 
-    /// The pixel word for an 8-bit-per-channel colour.
     pub const fn pack(&self, r: u8, g: u8, b: u8) -> u32 {
         chan(r, self.r_shift, self.r_size) | chan(g, self.g_shift, self.g_size) | chan(b, self.b_shift, self.b_size)
     }
 }
 
-/// One 8-bit channel reduced to `size` bits and placed at `shift`.
 const fn chan(v: u8, shift: u8, size: u8) -> u32 {
     if size == 0 { 0 } else { ((v as u32) >> (8 - size as u32)) << shift }
 }
@@ -75,7 +68,6 @@ pub struct Surface {
     pub base: *mut u8,
     pub width: usize,
     pub height: usize,
-    /// Bytes per row.
     pub stride: usize,
     pub fmt: PixelFormat,
 }
@@ -86,8 +78,6 @@ impl Surface {
         if self.height == 0 { 0 } else { (self.height - 1) * self.stride + self.width * self.fmt.bytes() }
     }
 
-    /// Write `n` pixels of colour `px` starting at (`x`, `y`), clipped to the
-    /// surface. `row` is a scratch the caller builds once per call.
     fn put_row(&self, x: usize, y: usize, pixels: &[u32]) {
         if y >= self.height || x >= self.width {
             return;
@@ -100,9 +90,7 @@ impl Surface {
             let b = p.to_le_bytes();
             row[i * bpp..(i + 1) * bpp].copy_from_slice(&b[..bpp]);
         }
-        // SAFETY: (x, y) is inside the surface and `n` pixels stay inside the
-        // row, so the copy lies within `len()` bytes of `base`, which the
-        // creator of the `Surface` promised is writable.
+        // SAFETY: (x, y) is inside the surface and `n` pixels stay inside the row, so the copy lies within `len()` bytes of `base`, which the creator of the `Surface` promised is writable.
         unsafe {
             core::ptr::copy_nonoverlapping(row.as_ptr(), self.base.add(y * self.stride + x * bpp), n * bpp);
         }

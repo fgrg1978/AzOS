@@ -4,10 +4,7 @@
 //! does not build for the host; its filter refusal is the ktest
 //! `autorun_refuses_exec_under_a_filter`).
 
-#[allow(dead_code)]
-#[path = "../../../../kernel/src/tasks/loader_admit.rs"]
-mod admit_src;
-use admit_src::{admit, staging_frames, Refusal};
+use azos_topology::loader_admit::{admit, staging_frames, Refusal};
 use azos_topology::{frames_for, RING3_DEFAULT_PAGES};
 
 const FRAME: u64 = 4096;

@@ -1,28 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The UART e-stop line at boot. Claim and UART init are one step. A bridge
-//! whose UART does not answer, or fails a one-byte loopback, boots with the
-//! e-stop latched until the operator's signed release. The far side (the ESP32
-//! relay) is not probed.
+//! A bridge whose UART does not answer, or fails a one-byte loopback, boots with the e-stop latched until the operator's signed release. The far side (the ESP32 relay) is not probed.
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
-/// What the claim found.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Line {
-    /// The SoC's UART answered and carried a byte of its own back: the kernel
-    /// reads e-stop frames from it.
+    /// The SoC's UART answered and carried a byte of its own back: the kernel reads e-stop frames from it.
     Ready,
-    /// This build has no bridge hardware (QEMU, K1): there is no line, and
-    /// the other e-stop sources are the ones in force.
+    /// This build has no bridge hardware (QEMU, K1): there is no line, and the other e-stop sources are the ones in force.
     NoBridge,
-    /// The build has the bridge and its UART did not answer or did not carry a
-    /// byte back.
     Dead,
 }
 
-/// The line's state: `bridge_in_build` is whether the build has the bridge,
-/// `initialised` whether its initialisation succeeded.
 pub const fn line(bridge_in_build: bool, initialised: bool) -> Line {
     if cfg!(feature = "estop-line-dead-ready-canary") {
         return if bridge_in_build { Line::Ready } else { Line::NoBridge };
@@ -34,7 +24,6 @@ pub const fn line(bridge_in_build: bool, initialised: bool) -> Line {
     }
 }
 
-/// Say what the claim found. `false`: the e-stop must be latched.
 pub fn report(line: Line) -> bool {
     match line {
         Line::Ready => azos_records::kprintln!("[SAFETY] UART e-stop line ready (the SoC UART answered; the far side is not probed)"),
@@ -46,14 +35,11 @@ pub fn report(line: Line) -> bool {
 
 static DEAD: AtomicU8 = AtomicU8::new(0);
 
-/// Remember a dead line for the enforcer's first pass, which latches the
-/// e-stop and records it (the latch's stop work and the flight recorder are
-/// not up when the line is claimed).
+/// Remember a dead line for the enforcer's first pass (the latch's stop work and the flight recorder are not up when the line is claimed).
 pub fn mark_dead() {
     DEAD.store(1, Ordering::Release);
 }
 
-/// Whether a dead line is waiting to be latched and recorded: once.
 pub fn take_dead() -> bool {
     DEAD.swap(0, Ordering::AcqRel) != 0
 }

@@ -78,7 +78,7 @@ fn run(args: Args) -> Result<(), String> {
     emit::emit_sched(&built, &mut sched).map_err(|e| format!("SCHED.TOM: {e:?}"))?;
     let binding = Binding {
         format: emit::EMIT_FORMAT,
-        minor: 0,
+        minor: azos_topology::parser::CAPS_FORMAT_MINOR,
         device: args.device,
         counter: args.counter,
         sched_sha256: Some(azos_crypto::sha256::sha256(sched.as_bytes())),
@@ -138,5 +138,25 @@ fn main() {
             exit(1);
         }
         Err(_) => exit(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emitted_binding_reads_back() {
+        let dir = std::env::temp_dir().join(format!("topo_emit_minor_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let caps_out = dir.join("CAPS.TOM").to_string_lossy().into_owned();
+        let sched_out = dir.join("SCHED.TOM").to_string_lossy().into_owned();
+        let args = Args { caps_out: caps_out.clone(), sched_out, device: Some([7; 16]), counter: Some(3) };
+        let res = std::thread::Builder::new().stack_size(512 << 20).spawn(move || run(args)).unwrap().join().unwrap();
+        let caps = std::fs::read(&caps_out);
+        std::fs::remove_dir_all(&dir).unwrap();
+        res.unwrap();
+        let read = azos_topology::parse_binding(&caps.unwrap()).unwrap();
+        assert_eq!(read.minor, azos_topology::parser::CAPS_FORMAT_MINOR);
     }
 }

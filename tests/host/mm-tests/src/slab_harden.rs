@@ -17,8 +17,7 @@ fn set_cpu(c: usize) { CPU.with(|x| x.set(c)); }
 /// A CPU the magazine table does not cover: every call goes to the slabs.
 fn slab_only() { set_cpu(MAX_CPUS); }
 
-/// The host heap; `entropy` counts up from the seed (0: none, so the
-/// layer's own fallback runs).
+/// The host heap supplies successive words starting at `seed`.
 struct Hb { seed: AtomicU64 }
 impl Hb { fn new(seed: u64) -> Self { Hb { seed: AtomicU64::new(seed) } } }
 
@@ -34,9 +33,7 @@ unsafe impl Backing for Hb {
     fn irq_restore(&self, _t: usize) {}
     fn was_on(&self, t: usize) -> bool { t != 0 }
     fn cpu(&self) -> usize { CPU.with(|x| x.get()) }
-    fn entropy(&self, _irqs_on: bool) -> u64 {
-        if self.seed.load(SeqCst) == 0 { 0 } else { self.seed.fetch_add(1, SeqCst) }
-    }
+    fn entropy(&self) -> u64 { self.seed.fetch_add(1, SeqCst) }
 }
 
 const CLASSES: &[usize] = &[16, 32, 64, 128, 256, 512, 1024];
@@ -119,6 +116,29 @@ fn links_are_not_stored_in_the_clear() {
     // Control: a plain slab stores the pointer.
     let p = fixture::<Plain>();
     assert_eq!(unsafe { *word_of(p.y) }, p.x as usize);
+}
+
+/// Names no `HARDENED`, as the kernel heap does.
+struct Unchosen;
+impl Params for Unchosen {
+    const CLASSES: &'static [usize] = CLASSES;
+    const MAG_DEPTH: usize = 4;
+    const CPU_CACHE_BYTES: usize = 1 << 20;
+    const DEPOT_MAGS: usize = 1;
+    const SLAB_BYTES: usize = 4096;
+    const MIN_OBJS: usize = 8;
+    const KEEP_EMPTY: usize = 1;
+    const DEBUG: bool = false;
+}
+
+#[test]
+fn unchosen_params_are_hardened() {
+    let f = fixture::<Unchosen>();
+    let key = unsafe { (*f.h).key };
+    assert_ne!(key, 0, "no link key");
+    unsafe { *word_of(f.y) ^= 1 << 40 };
+    assert!(panic_of(|| { unsafe { f.s.alloc(f.c, 64) }; }).is_some(), "a corrupted link was followed");
+    std::mem::forget(f);
 }
 
 #[test]
@@ -235,14 +255,21 @@ fn carve_order_differs_per_seed_and_stays_correct() {
     assert_ne!(a, plain, "the random order is the address order");
     assert_ne!(a, b, "two seeds gave one order");
     assert_eq!(a, carve_order::<Rand>(1, 16), "one seed gave two orders");
-    // The layer's own fallback (no entropy) is still a permutation; and the
-    // other classes too, down to the one that fits few objects.
-    assert!(is_permutation(&carve_order::<Rand>(0, 16), n));
     for &size in CLASSES {
         let n = Slab::<Rand, Hb>::G.objs[class::<Rand>(size)];
         for seed in [0u64, 3, 99, 12345] {
             assert!(is_permutation(&carve_order::<Rand>(seed, size), n), "class {size} seed {seed}");
         }
+    }
+}
+
+#[test]
+fn slab_placement_follows_draw() {
+    // The 252-slot slab draws its link key first. With a zero seed the next
+    // SplitMix words select start 36 and stride 173. With seed 1 they select 7 and 187.
+    for (seed, start, stride) in [(0, 36, 173), (1, 7, 187)] {
+        let expected: Vec<_> = (0..252).map(|i| (start + i * stride) % 252).collect();
+        assert_eq!(carve_order::<Rand>(seed, 16), expected, "backing word {seed}");
     }
 }
 
@@ -412,7 +439,6 @@ fn head_of_comb() -> usize { 62 } // the last even frame pushed heads the list
 #[test]
 fn buddy_unlink_of_a_damaged_list_panics() {
     use std::sync::atomic::Ordering::Relaxed;
-    if !azos_limits::SLAB_HARDENED { return; }
     let h = head_of_comb();
     // The second block does not link back to the head.
     let m = unlink_panic(|f| {

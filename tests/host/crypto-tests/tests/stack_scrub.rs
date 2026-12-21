@@ -1,85 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `ct::scrub_stack` after HMAC and HKDF: the `hmac` and `hkdf` crates leave
-//! the padded key (`key ^ ipad`, `key ^ opad`), the PRK and the T(i) blocks
-//! on the stack, and the entries of `azos_crypto::hkdf` zero what their call
-//! used before returning.
-//!
-//! How: the stack below this test's frame is painted, one entry is called,
-//! and the same region is read back. Each probe is out of line and called
-//! from the test's own frame, so it sees where the entry's frames were.
-//!
-//! Limits: this is the host build (its frames, not a kernel image's; the
-//! kernel's are measured with tools/lint/stack_chain.py), memory below the
-//! stack pointer is read as raw bytes, and a copy the compiler keeps in a
-//! register or spills somewhere other than the callee frames is not seen.
-//! It shows the scrub covers the call's depth and that no 32-byte run of a
-//! key pattern is left in it. Canary: `--features canary-no-stack-scrub`
-//! (the scrub does nothing) turns `no_key_bytes_survive_*` red.
+//! HMAC and HKDF leave `key ^ ipad`, `key ^ opad`, the PRK and the T(i) blocks on the stack. `azos_crypto::hkdf` zeros what that call used before returning. Host frames, not a kernel image's, read as raw bytes below the stack pointer. A register copy, or a spill outside the callee frames, is not seen.
+//! Canary: `--features canary-no-stack-scrub` (the scrub does nothing) turns `no_key_bytes_survive_*` red.
 
 use azos_crypto::ct::STACK_SCRUB_BYTES;
 use azos_crypto::hkdf::{expand, extract, hkdf, hmac_sha256};
 
-/// The window painted and read below the test's stack pointer.
-const WINDOW: usize = 16 * 1024;
-const PAINT: u8 = 0xcc;
+#[path = "common/stack_probe.rs"]
+mod stack_probe;
+use stack_probe::{depth, paint, window_top, words, GAP, WINDOW};
+
 const KEY: [u8; 32] = [0xa7; 32];
 
-#[inline(always)]
-fn sp() -> usize {
-    let sp: usize;
-    // SAFETY: reads the stack pointer register, nothing else.
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack))
-    };
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack))
-    };
-    sp
-}
-
-#[inline(never)]
-fn paint() {
-    let top = sp() - 64;
-    for a in top - WINDOW..top {
-        // SAFETY: below the stack pointer, inside the thread's stack mapping
-        // (the test thread's stack is far larger than WINDOW).
-        unsafe { (a as *mut u8).write_volatile(PAINT) };
-    }
-}
-
-/// Bytes below this probe's stack pointer that are no longer the paint: how
-/// deep the last call went.
-#[inline(never)]
-fn depth() -> usize {
-    let top = sp() - 64;
-    let mut lowest = top;
-    for a in top - WINDOW..top {
-        // SAFETY: as in `paint`.
-        if unsafe { (a as *const u8).read_volatile() } != PAINT {
-            lowest = a;
-            break;
-        }
-    }
-    top - lowest
-}
-
-/// Whether a run of 32 bytes equal to `b` sits below this probe's stack
-/// pointer.
-#[inline(never)]
-fn has_run(b: u8) -> bool {
-    let top = sp() - 64;
-    let mut run = 0;
-    for a in top - WINDOW..top {
-        // SAFETY: as in `paint`.
-        run = if unsafe { (a as *const u8).read_volatile() } == b { run + 1 } else { 0 };
-        if run == 32 {
-            return true;
-        }
-    }
-    false
+#[test]
+fn probe_window_clears_red_zone() {
+    let stack_pointer = WINDOW * 2;
+    assert!(window_top(stack_pointer) < stack_pointer - 128);
 }
 
 /// `key ^ ipad`, `key ^ opad`, and the secret itself.
@@ -101,10 +37,9 @@ fn the_scrub_covers_each_call() {
         paint();
         call(&mut okm);
         let d = depth();
-        // The scrub itself reaches STACK_SCRUB_BYTES plus its own frame; a
-        // call deeper than that would show below it.
+        // The scrub reaches STACK_SCRUB_BYTES plus its own frame. A deeper call would show below it.
         assert!(
-            d <= STACK_SCRUB_BYTES + 256,
+            d + GAP <= STACK_SCRUB_BYTES + 320,
             "{name} reached {d} bytes below the caller, past the {STACK_SCRUB_BYTES}-byte scrub"
         );
     }
@@ -115,7 +50,7 @@ fn no_key_bytes_survive_hmac() {
     paint();
     let _ = hmac_sha256(&KEY, &[b"msg"]);
     for p in patterns(KEY[0]) {
-        assert!(!has_run(p), "a run of {p:#04x} (key or padded key) survived hmac_sha256");
+        assert_eq!(words(p), 0, "a word of {p:#04x} (key or padded key) survived hmac_sha256");
     }
 }
 
@@ -127,11 +62,11 @@ fn no_key_bytes_survive_hkdf() {
     paint();
     assert!(expand(&prk, b"info", &mut okm));
     for p in [prk[0] ^ 0x36, prk[0] ^ 0x5c, prk[0]] {
-        assert!(!has_run(p), "a run of {p:#04x} (PRK or padded PRK) survived expand");
+        assert_eq!(words(p), 0, "a word of {p:#04x} (PRK or padded PRK) survived expand");
     }
     paint();
     assert!(hkdf(&KEY, b"ikm", b"info", &mut okm[..64]));
     for p in patterns(KEY[0]) {
-        assert!(!has_run(p), "a run of {p:#04x} survived hkdf");
+        assert_eq!(words(p), 0, "a word of {p:#04x} survived hkdf");
     }
 }

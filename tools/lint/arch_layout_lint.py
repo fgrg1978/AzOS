@@ -78,6 +78,8 @@ ALLOW_MISSING = {
         "the TrapFrame lives in kernel/src/entry/aarch64/mod.rs",
     ("arch", "x86_64", "cache"):
         "x86 DMA is cache-coherent: no maintenance operations to host",
+    ("entry", "aarch64", "board_map"):
+        "the windows come from arch/aarch64/src/ext/board_map.rs (azos_arch_aarch64::ext::board_map)",
     ("entry", "x86_64", "board_map"):
         "the memory map comes from Limine (entry/x86_64/ext/limine.rs) and ACPI, not a board table",
     ("entry", "riscv64", "fp"):

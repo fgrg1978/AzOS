@@ -142,7 +142,7 @@ impl BytesProducer {
         self.push_inner(acq_ns, fill, |_| {})
     }
 
-    /// `before_publish` runs after the slot is written and before it is visible. A drop does not call it.
+    /// `before_publish` runs once the slot bytes are written, before the slot is visible. A drop does not call it.
     fn push_inner(
         &mut self,
         acq_ns: u64,

@@ -1,30 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The CPUID energy source (x86 hybrid parts): the decode of each logical
-//! processor's core type on synthetic CPUID words
-//! (`arch/x86_64/src/ext/hybrid.rs`), the model the classes make
-//! (`EnergyModel::from_core_classes`), where it ranks among the sources
-//! (`resolve`) and what EAS does with it.
-//!
-//! Every gate has a test that flips only that gate. Canaries (by hand, each
-//! must turn the named tests red):
-//! * `decode`, Intel: drop the `CPUID.(7,0):EDX[15]` test:
-//!   `a_cpu_that_is_not_hybrid_reports_no_type_whatever_leaf_1a_holds`;
-//!   swap the 0x20/0x40 arms: `intel_types_are_read_from_leaf_1a`;
-//! * `decode`, AMD: drop the `0x80000026:EAX[30]` test:
-//!   `a_cpu_that_is_not_hybrid_reports_no_type_whatever_leaf_1a_holds`; read
-//!   `EBX[27:24]` instead of `[31:28]`: `amd_types_are_read_from_leaf_80000026`;
-//! * `from_core_classes`: treat `Unknown` as `Efficiency`:
-//!   `a_cpu_of_unknown_type_refuses_the_model`; drop the mixed-`Uniform` test:
-//!   `a_cpu_that_reports_no_type_among_typed_ones_refuses_the_model`;
-//!   build one domain from both classes: `one_domain_per_class`;
-//! * `from_core_reports`: treat a silent CPU as `Uniform`:
-//!   `a_cpu_that_recorded_nothing_refuses_the_model_and_is_named` and
-//!   `a_symmetric_machine_with_a_silent_cpu_is_refused_too_not_taken_as_symmetric`;
-//!   drop a bit from `missing`: the first of them;
-//! * `resolve`: put the CPUID source before the DTB:
-//!   `the_cpuid_model_is_the_last_source`; let a refused DTB model fall
-//!   through: `a_dtb_model_that_was_refused_is_not_replaced_by_cpuid`.
+//! Every gate has a test that flips only that gate. Canaries (by hand, each must turn the named tests red):
+//! `decode`, Intel: drop the `CPUID.(7,0):EDX[15]` test: `a_cpu_that_is_not_hybrid_reports_no_type_whatever_leaf_1a_holds`; swap the 0x20/0x40 arms: `intel_types_are_read_from_leaf_1a`.
+//! `decode`, AMD: drop the `0x80000026:EAX[30]` test: `a_cpu_that_is_not_hybrid_reports_no_type_whatever_leaf_1a_holds`; read `EBX[27:24]` instead of `[31:28]`: `amd_types_are_read_from_leaf_80000026`.
+//! `from_core_classes`: treat `Unknown` as `Efficiency`: `a_cpu_of_unknown_type_refuses_the_model`; drop the mixed-`Uniform` test: `a_cpu_that_reports_no_type_among_typed_ones_refuses_the_model`; build one domain from both classes: `one_domain_per_class`.
+//! `from_core_reports`: treat a silent CPU as `Uniform`: `a_cpu_that_recorded_nothing_refuses_the_model_and_is_named` and `a_symmetric_machine_with_a_silent_cpu_is_refused_too_not_taken_as_symmetric`; drop a bit from `missing`: the first of them.
+//! `resolve`: put the CPUID source before the DTB: `the_cpuid_model_is_the_last_source`; let a refused DTB model fall through: `a_dtb_model_that_was_refused_is_not_replaced_by_cpuid`.
 
 use azos_energy::model::{
     CoreClass, CoreReports, EasChoice, CAPACITY_SCALE, CPUID_EFFICIENCY_CAPACITY, CPUID_EFFICIENCY_POWER_MW,
@@ -85,7 +66,6 @@ fn a_cpu_that_is_not_hybrid_reports_no_type_whatever_leaf_1a_holds() {
 
 #[test]
 fn another_vendors_words_mean_nothing() {
-    // Intel's words under an AMD vendor string, and the other way round.
     let mut l = intel(true, 0x20);
     l.vendor = Vendor::Amd;
     assert_eq!(decode(&l), CoreKind::Uniform);
@@ -118,8 +98,6 @@ fn a_cpu_records_its_own_kind() {
     assert_eq!(recorded(MAX_RECORDED), None);
     assert_eq!(MAX_RECORDED, MAX_MODEL_CPUS);
 }
-
-// ── The model ───────────────────────────────────────────────────────────────
 
 /// A 12900K: CPUs 0..16 are the eight P-cores' threads, 16..24 the E-cores.
 fn alder_lake() -> Vec<CoreClass> {
@@ -181,7 +159,6 @@ fn a_cpu_of_unknown_type_refuses_the_model() {
     // The first one is named.
     c[2] = CoreClass::Unknown;
     assert_eq!(EnergyModel::from_core_classes(&c, REF_KHZ), Err(ModelFault::CoreClassUnknown { cpu: 2 }));
-    // Even when every other CPU is of one class.
     let mut c = [CoreClass::Performance; 4];
     c[3] = CoreClass::Unknown;
     assert_eq!(EnergyModel::from_core_classes(&c, REF_KHZ), Err(ModelFault::CoreClassUnknown { cpu: 3 }));
@@ -199,8 +176,7 @@ fn a_cpu_that_reports_no_type_among_typed_ones_refuses_the_model() {
     assert_eq!(EnergyModel::from_core_classes(&c, REF_KHZ), Err(ModelFault::CoreClassUnknown { cpu: 7 }));
 }
 
-/// The deferred install's read of the records: `reports(n, f)` is what the
-/// boot CPU gets from the CPUs that recorded (`f(cpu)`).
+/// What the boot CPU reads from the CPUs that recorded (`f(cpu)`).
 fn reports(n: usize, f: impl Fn(usize) -> Option<CoreClass>) -> CoreReports {
     EnergyModel::from_core_reports(n, REF_KHZ, f)
 }
@@ -229,8 +205,6 @@ fn a_cpu_that_recorded_nothing_refuses_the_model_and_is_named() {
 
 #[test]
 fn a_symmetric_machine_with_a_silent_cpu_is_refused_too_not_taken_as_symmetric() {
-    // Missing is not Uniform: a CPU that may be the odd one out is not assumed
-    // to match the rest.
     let r = reports(4, |i| (i != 2).then_some(CoreClass::Uniform));
     assert_eq!(r.missing, 1 << 2);
     assert_eq!(r.model, Some(Err(ModelFault::CoreClassUnknown { cpu: 2 })));
@@ -246,8 +220,7 @@ fn a_machine_whose_cpus_all_report_the_same_has_no_cpuid_model() {
 
 #[test]
 fn the_model_covers_the_cpus_that_started_and_validates_for_exactly_them() {
-    // 8 CPUs wanted, 6 started (the prefix the scheduler uses): the deferred
-    // install models 0..6 and validates against 6, not against 8.
+    // 8 wanted, 6 started (the prefix the scheduler uses): model and validate 0..6, not 8.
     let c: Vec<_> = (0..6).map(|i| if i < 4 { CoreClass::Performance } else { CoreClass::Efficiency }).collect();
     let r = reports(6, |i| Some(c[i]));
     assert_eq!(r.missing, 0);
@@ -272,12 +245,9 @@ fn cpus_past_what_a_model_can_name_are_left_out() {
 
 #[test]
 fn no_clock_reading_is_a_model_the_validation_refuses() {
-    // The TSC rate unread: the OPP has no frequency, and `resolve` refuses it.
     let m = EnergyModel::from_core_classes(&alder_lake(), 0).unwrap().unwrap();
     assert_eq!(m.validate(24), Err(ModelFault::ZeroFrequency { domain: 0, opp: 0 }));
 }
-
-// ── Where it ranks ──────────────────────────────────────────────────────────
 
 /// A model whose one domain names no CPU: `validate` refuses it.
 fn no_cpus(source: ModelSource) -> EnergyModel {
@@ -297,7 +267,6 @@ fn the_cpuid_model_is_the_last_source() {
     assert_eq!((r.topology_fault, r.dtb_fault, r.cpuid_fault), (None, None, None));
     assert_eq!(m.domains().len(), 2);
 
-    // A topology model wins, and so does a DTB's.
     let topo = crate::model::valid();
     let (m, r) = resolve(&topo, None, cpuid(), None, 2);
     assert_eq!((m.source, r.source), (ModelSource::Topology, ModelSource::Topology));
@@ -306,7 +275,6 @@ fn the_cpuid_model_is_the_last_source() {
     let (m, r) = resolve(&EnergyModel::NONE, Some(Ok(dtb)), cpuid(), None, 2);
     assert_eq!((m.source, r.source), (ModelSource::Dtb, ModelSource::Dtb));
 
-    // Nothing to resolve: none.
     let (m, r) = resolve(&EnergyModel::NONE, None, None, None, 24);
     assert_eq!((m, r.source, r.cpuid_fault), (EnergyModel::NONE, ModelSource::None, None));
 }
@@ -335,13 +303,10 @@ fn a_cpuid_model_that_fails_is_refused_with_its_own_fault() {
     let (m, r) = resolve(&EnergyModel::NONE, None, cpuid(), None, 8);
     assert_eq!(m, EnergyModel::NONE);
     assert_eq!((r.source, r.cpuid_fault), (ModelSource::None, Some(ModelFault::CpuAbsent { domain: 0, cpu: 8 })));
-    // One that could not be built carries the builder's fault.
     let f = ModelFault::CoreClassUnknown { cpu: 3 };
     let (m, r) = resolve(&EnergyModel::NONE, None, Some(Err(f)), None, 24);
     assert_eq!((m, r.cpuid_fault, r.topology_fault, r.dtb_fault), (EnergyModel::NONE, Some(f), None, None));
 }
-
-// ── What EAS does with it ───────────────────────────────────────────────────
 
 fn eas(m: &EnergyModel, task: u32, prev: usize) -> EasChoice {
     m.eas_pick(&[0; 24], task, prev, 0x00ff_ffff)
@@ -352,7 +317,6 @@ fn a_small_task_goes_to_an_efficiency_core_and_a_big_one_to_a_performance_core()
     let m = model(&alder_lake());
     // From a performance core: the efficiency core does it for half the energy.
     assert!(matches!(eas(&m, 100, 0), EasChoice::Cpu(c) if c >= 16), "{:?}", eas(&m, 100, 0));
-    // From an efficiency core it stays.
     assert!(matches!(eas(&m, 100, 20), EasChoice::Cpu(c) if c >= 16));
     // 500 is more than an efficiency core can hold (80% of 600 = 480).
     assert!(matches!(eas(&m, 500, 20), EasChoice::Cpu(c) if c < 16), "{:?}", eas(&m, 500, 20));

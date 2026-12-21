@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Event ports, typed: one port gathers the readiness of many sources (calls
-//! queued on an endpoint, a ring, a timer, a doorbell word, a child Domain's
-//! end, memory pressure), and one wait takes the next event. A port is a
-//! `Cap<Port>`; closing it (a drop) destroys it. Every trap on a port takes
-//! a `CapRef`: the handle is borrowed, never closed by the call.
+//! Typed event ports. One `Cap<Port>` gathers sources and one wait takes the next event. A trap borrows a `CapRef` and never closes the handle. Closing the cap destroys the port.
 
 use azos_abi::call_error::PortError;
 use azos_abi::cap::targets::{Domain, Endpoint, IoRing, Port, Shm};
@@ -17,39 +13,27 @@ use azos_abi::syscall_nr::{
 
 use super::{invoke, syscall3};
 
-/// One event: its key, `PORT_EVENT_*` type, notice code and source.
 pub type Event = PortEventInfo;
 
-/// Bytes the kernel writes for one event.
 const EVENT_BYTES: usize = 16;
 
-/// What a binding reports.
 #[derive(Clone, Copy, Debug)]
 pub enum Source<'a> {
-    /// A `PORT_EVENT_CALLS` event when a call is queued on an empty queue of
-    /// the endpoint, which this task serves.
     Calls(CapRef<'a, Endpoint>),
-    /// A `PORT_EVENT_RING` event when the ring has completions.
     Ring(CapRef<'a, IoRing>),
-    /// A one-shot `PORT_EVENT_TIMER` event at `deadline_ns` (absolute, on the
-    /// time counter); binding the key again re-arms it.
+    /// One-shot `PORT_EVENT_TIMER` at absolute `deadline_ns`. Binding the key again re-arms it.
     Timer { deadline_ns: u64 },
-    /// A `PORT_EVENT_DOORBELL` event for each futex wake of the word at byte
-    /// `offset` of the region.
+    /// `PORT_EVENT_DOORBELL` for each futex wake of the word at byte `offset`.
     Doorbell { region: CapRef<'a, Shm>, offset: u32 },
-    /// One `PORT_EVENT_SOURCE_GONE` event when the child Domain's last member
-    /// ends: code `PeerDied`, the Domain's exit code as the source.
+    /// One `PORT_EVENT_SOURCE_GONE` when the child Domain's last member ends: `PeerDied`, exit code as the source.
     Domain(CapRef<'a, Domain>),
-    /// A `PORT_EVENT_PRESSURE` event whenever this Domain's frame budget
-    /// changes level ([`pressure_level`]). One port per Domain: a second
-    /// binding replaces the first.
+    /// `PORT_EVENT_PRESSURE` when this Domain's frame budget changes level ([`pressure_level`]). A second binding replaces the first.
     Pressure,
-    /// A `PORT_EVENT_LAZY` event when a call or a lend reaches a dormant lazy
-    /// row's endpoint; only the component manager may bind it.
+    /// `PORT_EVENT_LAZY` when a call or a lend hits a dormant lazy row. Only the component manager may bind it.
     Lazy,
 }
 
-/// The source types [`unbind`] removes by key.
+/// Source types [`unbind`] removes by key.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u64)]
 pub enum Kind {
@@ -57,7 +41,6 @@ pub enum Kind {
     Timer = PORT_SRC_TIMER,
 }
 
-/// A new port of this task's.
 #[inline(always)]
 pub fn create() -> Result<Cap<Port>, PortError> {
     let r = invoke(DOMAIN_SELF.as_raw(), DOMAIN_CREATE_PORT, [0; 4]).0;
@@ -68,10 +51,7 @@ pub fn create() -> Result<Cap<Port>, PortError> {
     }
 }
 
-/// Have `port` report `source`'s events with `key` (needs `WRITE` on the port
-/// and `READ` on the source's handle). `NotServer` for the calls of an
-/// endpoint this task does not serve, `Busy` for a source that reports to
-/// another port, `Cap(NoSpace)` for a port whose source table is full.
+/// Report `source` on `port` under `key` (`WRITE` on the port, `READ` on the source). `NotServer` if this task does not serve the endpoint, `Busy` if it reports elsewhere, `Cap(NoSpace)` if the source table is full.
 #[inline(always)]
 pub fn bind(port: CapRef<'_, Port>, source: Source<'_>, key: u64) -> Result<(), PortError> {
     let w = match source {
@@ -86,15 +66,13 @@ pub fn bind(port: CapRef<'_, Port>, source: Source<'_>, key: u64) -> Result<(), 
     done(invoke(port.raw(), PORT_BIND, w).0)
 }
 
-/// Remove the sources of type `kind` bound to `port` with `key`. `NoSource`
-/// when there was none.
+/// Drop sources of `kind` bound under `key`. `NoSource` when there were none.
 #[inline(always)]
 pub fn unbind(port: CapRef<'_, Port>, kind: Kind, key: u64) -> Result<(), PortError> {
     done(invoke(port.raw(), PORT_BIND, [kind as u64 | PORT_BIND_F_REMOVE, 0, key, 0]).0)
 }
 
-/// Take the next event of `port` without blocking: `None` when none is
-/// pending.
+/// Next event, or `None` if none is pending. Does not block.
 #[inline(always)]
 pub fn poll(port: CapRef<'_, Port>) -> Result<Option<Event>, PortError> {
     let mut b = [0u8; EVENT_BYTES];
@@ -105,11 +83,7 @@ pub fn poll(port: CapRef<'_, Port>) -> Result<Option<Event>, PortError> {
     }
 }
 
-/// Wait until `port` has an event or `deadline_ns` passes (absolute, on the
-/// time counter; `u64::MAX` none, an instant already past polls): `None` when
-/// the deadline passed with nothing ready. `Cap(Stale)` when the port is
-/// destroyed during the wait, `Cap(NoSpace)` when it has its maximum number of
-/// waiters, `Busy` when the scheduler refused to block.
+/// Next event, or `None` if absolute `deadline_ns` passes first (`u64::MAX` waits, a past instant polls). `Cap(Stale)` if destroyed while waiting, `Cap(NoSpace)` at the waiter cap, `Busy` if the scheduler will not block.
 #[inline(always)]
 pub fn wait(port: CapRef<'_, Port>, deadline_ns: u64) -> Result<Option<Event>, PortError> {
     let mut b = [0u8; EVENT_BYTES];
@@ -120,22 +94,19 @@ pub fn wait(port: CapRef<'_, Port>, deadline_ns: u64) -> Result<Option<Event>, P
     }
 }
 
-/// Destroy the port behind `port`; the `Cap` that holds it keeps the word,
-/// and a later use of it answers `Cap(Stale)`. Dropping the `Cap` destroys
-/// it too.
+/// Destroy the port. The `Cap` word stays and a later use is `Cap(Stale)`. Drop destroys it too.
 #[inline(always)]
 pub fn destroy(port: CapRef<'_, Port>) -> Result<(), PortError> {
     done(invoke(port.raw(), PORT_DESTROY, [0; 4]).0)
 }
 
-/// The level a pressure event reports: 0 normal, 1 warning (reclaim is due),
-/// 2 critical (the limit is reached); `None` for any other event.
+/// Pressure level: 0 normal, 1 warning (reclaim is due), 2 critical (the limit is reached). `None` for any other event.
 #[inline(always)]
 pub fn pressure_level(ev: &Event) -> Option<u8> {
     (ev.source_type == PORT_EVENT_PRESSURE).then_some(ev.source_id as u8)
 }
 
-/// The topology row a `PORT_EVENT_LAZY` event names; `None` for any other event.
+/// Topology row a `PORT_EVENT_LAZY` event names. `None` for any other event.
 #[inline(always)]
 pub fn lazy_row(ev: &Event) -> Option<u32> {
     (ev.source_type == PORT_EVENT_LAZY).then_some(ev.source_id)

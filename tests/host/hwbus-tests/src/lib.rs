@@ -21,6 +21,8 @@ use azos_hwbus::pattern::first_overlap;
 use azos_hwbus::*;
 use azos_lx_ids::LINUX;
 
+mod claims;
+mod ids;
 mod records;
 
 // ── Fixtures ────────────────────────────────────────────────────────────
@@ -957,6 +959,70 @@ fn a_window_over_ram_the_kernel_or_a_core_block_is_refused() {
     }
 }
 
+/// **A kernel that fails closed refuses ring 3 every window once a protected
+/// range could not be recorded:** no window is handed out unchecked against RAM.
+///
+/// **Canary.** `window-unchecked-canary`: the refusal is ignored.
+#[test]
+fn full_table_refuses_every_window() {
+    let mut bus = Bus::new();
+    let mut rec = Recorder::default();
+    for i in 0..PROTECTED_RANGES as u64 {
+        assert!(bus.protect(0x4000_0000 + i * 0x1000, 0x1000, WindowRefusal::KernelImage));
+    }
+    assert!(!bus.protect(0x8000_0000, 0x1000_0000, WindowRefusal::Ram), "the table is full");
+    let dt = bus.add(Device::dt("ok@1", b"vendor,thing\0", 0x1000_0000, 0x1000, 1), &mut rec).unwrap();
+    let mmio = bus.add(Device::virtio_mmio(0x0a00_1000, 0x200, 40, 4), &mut rec).unwrap();
+    let over_ram = bus.add(Device::dt("ram@1", b"vendor,thing\0", 0x8000_1000, 0x1000, 2), &mut rec).unwrap();
+    bus.bind_all(&rules(&[], Policy::Auto), &mut Fake::with(&[]), &mut rec);
+    assert_eq!(bus.user_window(over_ram), Some((0x8000_1000, 0x1000)), "failing open: RAM went unrecorded");
+    bus.refuse_every_window();
+    for h in [dt, mmio, over_ram] {
+        assert_eq!(bus.window_refusal(h), Some(WindowRefusal::Unchecked));
+        assert_eq!(bus.user_window(h), None);
+        assert_eq!(bus.claim_user_window(h), None);
+    }
+}
+
+/// **Ring 3 maps whole pages, so a window that shares a page with another
+/// device's registers (aarch64 `virt` packs eight 512-byte virtio-mmio slots
+/// in a page) is refused, unless it is a bus master's and its ring-3 holder is
+/// kernel-trust anyway; a core block in the page is refused even then.**
+#[test]
+fn a_window_sharing_a_page_with_another_device_is_refused_unless_kernel_trust() {
+    let mut bus = Bus::new();
+    let mut rec = Recorder::default();
+    let rng = bus.add(Device::virtio_mmio(0x0a00_3c00, 0x200, 78, 4), &mut rec).unwrap();
+    let blk = bus.add(Device::virtio_mmio(0x0a00_3e00, 0x200, 79, 2), &mut rec).unwrap();
+    let alone = bus.add(Device::virtio_mmio(0x0a00_1000, 0x200, 40, 4), &mut rec).unwrap();
+    let rtc = bus.add(Device::dt("rtc@1", b"vendor,thing\0", 0x0b00_0800, 0x100, 1), &mut rec).unwrap();
+    bus.add(Device::dt("gic@1", b"arm,gic-400\0", 0x0b00_0000, 0x800, 0), &mut rec).unwrap();
+    let a = bus.add(Device::dt("a@1", b"arm,pl031\0", 0x0c00_0000, 0x100, 2), &mut rec).unwrap();
+    bus.add(Device::dt("b@1", b"arm,pl061\0", 0x0c00_0100, 0x100, 3), &mut rec).unwrap();
+    bus.bind_all(&rules(&[], Policy::TopologyOnly), &mut Fake::with(&[]), &mut rec);
+    assert_eq!(bus.window_refusal(rng), None, "byte-granular until the kernel sets the page");
+    bus.set_user_pages(0x1000, false);
+    assert_eq!(bus.pages_of(0x0a00_3c00, 0x200), (0x0a00_3000, 0x1000));
+    assert_eq!(bus.window_refusal(rng), Some(WindowRefusal::SharedPage));
+    assert_eq!(bus.window_refusal(blk), Some(WindowRefusal::SharedPage));
+    assert_eq!(bus.user_window(rng), None);
+    assert_eq!(bus.user_window(alone), Some((0x0a00_1000, 0x200)), "empty slots are no device");
+    assert_eq!(bus.window_refusal(rtc), Some(WindowRefusal::InterruptController));
+    bus.set_user_pages(0x1000, true);
+    assert_eq!(bus.user_window(rng), Some((0x0a00_3c00, 0x200)));
+    assert_eq!(bus.window_refusal(rtc), Some(WindowRefusal::InterruptController), "a core block, trust or not");
+    assert_eq!(bus.window_refusal(a), Some(WindowRefusal::SharedPage), "not a bus master: its holder is not kernel-trust");
+    let near_gic = bus.add(Device::virtio_mmio(0x0d00_0800, 0x200, 41, 4), &mut rec).unwrap();
+    bus.add(Device::dt("gic@2", b"arm,gic-400\0", 0x0d00_0000, 0x800, 0), &mut rec).unwrap();
+    bus.bind_all(&rules(&[], Policy::TopologyOnly), &mut Fake::with(&[]), &mut rec);
+    assert_eq!(bus.window_refusal(near_gic), Some(WindowRefusal::SharedPage), "a bus master next to a GIC, trust or not");
+    // An IOMMU confines it: its ring-3 holder is not kernel-trust, so the page is not shared.
+    bus.set_confinement(|d| d.kind == BusKind::VirtioMmio);
+    assert_eq!(bus.window_refusal(rng), Some(WindowRefusal::SharedPage));
+    bus.set_confinement(|_| false);
+    assert_eq!(bus.window_refusal(rng), None);
+}
+
 #[test]
 fn a_device_a_task_mapped_is_never_given_to_a_kernel_driver() {
     let mut bus = Bus::new();
@@ -999,15 +1065,15 @@ fn a_master_whose_ports_are_open_is_never_given_to_a_kernel_driver() {
     let mut drv = Fake::with(ALL);
     bus.bind_all(&rules(&[], Policy::TopologyOnly), &mut drv, &mut rec);
     let rows = [Row { select: Pattern::pci(0x1af4, 0x1041), admit: true, driver: None }];
-    assert_eq!(bus.claim_user_ports(0x310, 0x311), Ok(()), "a range inside the BAR");
-    assert_eq!(bus.claim_user_ports(0x500, 0x501), Ok(()), "ports no master holds: nothing to book");
+    assert_eq!(bus.claim_user_ports(0x310, 0x311, 1), Ok(()), "a range inside the BAR");
+    assert_eq!(bus.claim_user_ports(0x500, 0x501, 1), Ok(()), "ports no master holds: nothing to book");
     bus.reconcile(&rules(&rows, Policy::TopologyOnly), &mut drv, &mut rec);
     assert_eq!(bus.get(h).unwrap().state, State::ProbeFailed, "a kernel driver took a function whose ports are open");
     // A booking given back leaves the function free to bind.
     let mut bus = Bus::new();
     let h = bus.add(pci(0x1af4, 0x1041, 0x02_0000, 4).with_io_bar(0x300, 0x20), &mut rec).unwrap();
     bus.bind_all(&rules(&[], Policy::TopologyOnly), &mut drv, &mut rec);
-    assert_eq!(bus.claim_user_ports(0x300, 0x31f), Ok(()));
+    assert_eq!(bus.claim_user_ports(0x300, 0x31f, 1), Ok(()));
     bus.unclaim_user_ports(0x300, 0x31f);
     bus.reconcile(&rules(&rows, Policy::TopologyOnly), &mut drv, &mut rec);
     assert_eq!(bus.get(h).unwrap().state, State::Bound);
@@ -1016,7 +1082,7 @@ fn a_master_whose_ports_are_open_is_never_given_to_a_kernel_driver() {
     let k = bus.add(pci(0x1af4, 0x1041, 0x02_0000, 5).with_io_bar(0x400, 0x20), &mut rec).unwrap();
     bus.bind_all(&rules(&[], Policy::Auto), &mut drv, &mut rec);
     assert_eq!(bus.get(k).unwrap().state, State::Bound);
-    assert_eq!(bus.claim_user_ports(0x400, 0x41f), Err(k), "a kernel-owned function's ports");
+    assert_eq!(bus.claim_user_ports(0x400, 0x41f, 1), Err(k), "a kernel-owned function's ports");
 }
 
 // ── The lock is released around drivers and reports ─────────────────────
@@ -1133,7 +1199,7 @@ fn the_lock_watcher_sees_a_driver_called_under_the_lock() {
 
 /// A second bind does not start on a device whose driver is being asked.
 #[test]
-fn a_device_being_probed_is_in_one_binds_hands() {
+fn no_nested_bind_while_probing() {
     struct Reenter {
         bus: Shared,
         inner_state: Option<State>,

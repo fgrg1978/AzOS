@@ -315,11 +315,6 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
             }
             writeln!(out, "]")?;
         }
-        if let Some(m) = pe.measurement {
-            write!(out, "measurement = \"")?;
-            write_hex(out, &m)?;
-            writeln!(out, "\"")?;
-        }
     }
     for po in topo.policies() {
         writeln!(out)?;
@@ -563,7 +558,6 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
     for (x, y) in a.peers().iter().zip(b.peers()) {
         if x.name != y.name || x.nodes() != y.nodes() { return Some("peer"); }
         if x.noise_pks() != y.noise_pks() { return Some("peer noise_pk"); }
-        if x.measurement != y.measurement { return Some("peer measurement"); }
     }
     if a.policies().len() != b.policies().len() {
         return Some("policy count");

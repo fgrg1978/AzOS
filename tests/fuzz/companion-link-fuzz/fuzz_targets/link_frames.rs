@@ -1,16 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! libFuzzer target: everything the companion link decodes off the wire.
-//!
-//! `data[0] % 4` picks the surface, the rest is the peer's bytes:
-//!  0. an IK initiator reading a fuzzed reply frame (message 2);
-//!  1. an XX initiator reading a fuzzed reply frame (message 2);
-//!  2. an established link reading a raw frame stream (`frame_len` and
-//!     `open_frame` until it stops);
-//!  3. tamper: real sealed messages from the companion's side, bytes XOR-ed at
-//!     input-chosen offsets, read by the link. Property: the link never
-//!     completes a message that differs from what was sealed (a forgery past
-//!     the AEAD), and an untampered stream round-trips.
+//! `data[0] % 3` picks an IK reply, a raw frame stream, or sealed messages XOR-ed at input-chosen offsets.
 #![no_main]
 
 use azos_crypto::noise::{CipherState, HandshakeState, Pattern};
@@ -19,7 +9,7 @@ use azos_crypto::x25519::x25519_pubkey;
 use libfuzzer_sys::fuzz_target;
 use std::sync::OnceLock;
 
-const PSK: [u8; 32] = [7; 32];
+const ROBOT_SK: [u8; 32] = [7; 32];
 const COMPANION_SK: [u8; 32] = [0x77; 32];
 const E_ROBOT: [u8; 32] = [0xAA; 32];
 const E_COMPANION: [u8; 32] = [0xBB; 32];
@@ -31,23 +21,19 @@ fn prologue(pb: u8) -> Vec<u8> {
     p
 }
 
-/// A completed IK handshake, run once: a full Noise exchange (X25519 several
-/// times over) costs more than the surface it opens, and the same fixed
-/// ephemerals make every run produce the same session. Each input takes a copy
-/// (`fuzz-clone` of `azos_crypto`).
+/// Run once. The handshake costs more than the surface it opens, and the fixed ephemerals make one session. Each input clones it (`fuzz-clone`).
 fn pair() -> (Link, CipherState) {
     static SESSION: OnceLock<(Link, CipherState)> = OnceLock::new();
     SESSION.get_or_init(handshake).clone()
 }
 
-/// A completed IK handshake: the robot's link and the companion's send cipher.
 fn handshake() -> (Link, CipherState) {
     let pinned = x25519_pubkey(&COMPANION_SK);
-    let mut ini = Initiator::new(&PSK, Some(&pinned)).unwrap();
+    let mut ini = Initiator::with_statics(&ROBOT_SK, &pinned).unwrap();
     let mut out = [0u8; HANDSHAKE_OUT_MAX];
     let n = ini.step(None, &E_ROBOT, &mut out).unwrap();
     let mut bhs = HandshakeState::responder(Pattern::Ik, &COMPANION_SK, &prologue(PATTERN_IK)).unwrap();
-    bhs.read_message(&out[1 + FRAME_HEAD..n], &mut []).unwrap();
+    bhs.read_message(&out[FRAME_HEAD..n], &mut []).unwrap();
     let mut buf = [0u8; 256];
     let m = bhs.write_message(&E_COMPANION, &[], &mut buf).unwrap();
     let mut frame = (m as u16).to_be_bytes().to_vec();
@@ -58,8 +44,6 @@ fn handshake() -> (Link, CipherState) {
     (link, core::mem::replace(&mut t.send, CipherState::empty()))
 }
 
-/// Read frames from `stream` until one fails or the stream is used up.
-/// Returns the plaintext of every message the reader completed.
 fn read_all(rx: &mut Link, stream: &[u8]) -> Vec<Vec<u8>> {
     let mut done = Vec::new();
     let mut buf = stream.to_vec();
@@ -93,16 +77,16 @@ fn companion_seal(cs: &mut CipherState, plain: &[u8]) -> Vec<u8> {
 fuzz_target!(|data: &[u8]| {
     let Some((&sel, rest)) = data.split_first() else { return };
     let _ = frame_len(rest, MAX_BODY);
-    match sel % 4 {
-        0 | 1 => {
+    match sel % 3 {
+        0 => {
             let pinned = x25519_pubkey(&COMPANION_SK);
-            let mut ini = Initiator::new(&PSK, if sel % 4 == 0 { Some(&pinned) } else { None }).unwrap();
+            let mut ini = Initiator::with_statics(&ROBOT_SK, &pinned).unwrap();
             let mut out = [0u8; HANDSHAKE_OUT_MAX];
             ini.step(None, &E_ROBOT, &mut out).unwrap();
             let _ = ini.step(Some(rest), &E_ROBOT, &mut out);
             let _ = ini.finish();
         }
-        2 => {
+        1 => {
             let (mut a, _) = pair();
             let _ = read_all(&mut a, rest);
         }

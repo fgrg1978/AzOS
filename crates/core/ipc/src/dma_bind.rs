@@ -18,7 +18,9 @@ pub struct Hooks {
     /// `live`: ring 3 has a binding of `dev` now (an IOMMU domain that is
     /// ring 3's and holds those bindings may be handed out again, any other
     /// only empty).
-    pub domain: fn(dev: u32, live: bool) -> Option<&'static dyn DmaDomain>,
+    /// `owner`: the process asking. A device in an isolation group is answered
+    /// only to the one process that owns the whole group.
+    pub domain: fn(dev: u32, live: bool, owner: u32) -> Option<&'static dyn DmaDomain>,
     /// Stop device `dev` issuing DMA; `false` when it cannot be shown
     /// stopped.
     pub quiesce: fn(dev: u32) -> bool,
@@ -141,16 +143,18 @@ pub fn map(owner: u32, dev: u32, obj: u32, dir: Direction) -> Result<Mapped, Dma
         return Err(DmaBindError::NoDomain);
     };
     // A device a kernel driver owns, or may still take, keeps its domain; one
-    // ring 3 gives memory to is booked like a mapped window, so no kernel
-    // driver binds it while the binding lives.
-    if azos_drv_bus::hwbus::claim_user_window(dev).is_none() {
+    // ring 3 gives memory to is booked like a mapped window, in the name of
+    // the process, so no kernel driver binds it and no other process takes
+    // its DMA while the binding lives.
+    let group = azos_sched::group::proc_tid(owner);
+    if azos_drv_bus::hwbus::claim_dma_window(dev, group).is_none() {
         record(azos_decision::Verdict::Refuse, dev, owner, 0, WHY_CLAIMED);
         return Err(DmaBindError::NoDomain);
     }
-    let r = bind_claimed(hooks, owner, dev, obj, dir);
+    let r = bind_claimed(hooks, owner, group, dev, obj, dir);
     // A kept binding holds its booking: the device may still reach the object.
     if matches!(r, Err(e) if e != DmaBindError::Kept) {
-        azos_drv_bus::hwbus::unclaim_user_window(dev);
+        azos_drv_bus::hwbus::unclaim_dma_window(dev);
     }
     r
 }
@@ -173,9 +177,8 @@ fn refusal(e: BindError, dev: u32, owner: u32) -> DmaBindError {
     }
 }
 
-fn bind_claimed(hooks: Hooks, owner: u32, dev: u32, obj: u32, dir: Direction) -> Result<Mapped, DmaBindError> {
+fn bind_claimed(hooks: Hooks, owner: u32, group: u32, dev: u32, obj: u32, dir: Direction) -> Result<Mapped, DmaBindError> {
     use azos_decision::Verdict;
-    let group = azos_sched::group::proc_tid(owner);
     // Before the domain is asked for: a device with an end in progress or a
     // parked binding answers busy, not "no domain", whatever its domain says.
     let (admitted, live) = {
@@ -183,7 +186,7 @@ fn bind_claimed(hooks: Hooks, owner: u32, dev: u32, obj: u32, dir: Direction) ->
         (t.can_insert(group, dev, obj), t.has_live(dev))
     };
     admitted.map_err(|e| refusal(e, dev, owner))?;
-    let Some(domain) = (hooks.domain)(dev, live) else {
+    let Some(domain) = (hooks.domain)(dev, live, group) else {
         record(Verdict::Refuse, dev, owner, 0, WHY_NO_DOMAIN);
         return Err(DmaBindError::NoDomain);
     };
@@ -246,7 +249,7 @@ fn end(t: Taken, hooks: Hooks, exit: bool) -> Result<(), DmaBindError> {
     let mut ended = Ended { dev: b.dev, tid: b.owner, bytes: b.len, exit, outcome: Outcome::Released };
     if released {
         TABLE.lock().finish(t, false);
-        azos_drv_bus::hwbus::unclaim_user_window(b.dev);
+        azos_drv_bus::hwbus::unclaim_dma_window(b.dev);
         (hooks.report)(ended);
         return Ok(());
     }

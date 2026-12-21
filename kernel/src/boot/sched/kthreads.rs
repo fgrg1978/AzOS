@@ -5,7 +5,7 @@ use crate::*;
 
 /// One effect loop, on the effect-loop CPU, exempt from the real-time band, and a safety task so a fault in it is never contained.
 fn spawn_effect_loop(l: &'static azos_ext_api::EffectLoop) {
-    let hart = crate::tasks::place::pin(crate::tasks::place::EFFECT_LOOPS);
+    let hart = azos_sched::place::pin(azos_sched::place::EFFECT_LOOPS);
     let idx = azos_sched::task_create_affinity(l.name, l.body, 0, l.priority, hart);
     azos_sched::rt::exempt_from_band_cap(idx);
     crate::panic::register_safety_task(idx, l.name);

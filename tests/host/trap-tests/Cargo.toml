@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
-description = "Host-side tests for the generic trap layer (kernel/src/trap) and the per-Domain entry counters (crates/core/sched/src/domain.rs). Excluded from the kernel workspace. Run with: cd tests/host/trap-tests && cargo test --release"
+description = "Host-side tests for the generic trap layer (crates/core/syscall/src/trap) and the per-Domain entry counters (crates/core/sched/src/domain.rs). Excluded from the kernel workspace. Run with: cd tests/host/trap-tests && cargo test --release"
 
 # Its own workspace root, like the other host-test crates.
 [workspace]
@@ -14,6 +14,8 @@ azos_abi = { path = "../../../crates/core/abi" }
 azos_limits = { path = "../../../crates/core/limits" }
 # The trap layer's frame bound (`SyscallFrame`).
 azos_arch_api = { path = "../../../arch/api" }
+# The services traits the trap layer is generic over.
+azos_syscall_api = { path = "../../../crates/core/syscall-api" }
 # `domain.rs` (pulled by path) writes its refusal receipts through the ring.
 azos_decision = { path = "../../../crates/core/decision", features = ["on", "durable"] }
 azos_chaos = { path = "../../../crates/core/chaos" }
@@ -47,10 +49,10 @@ domain-orphan-root-canary = []
 # Mirrors the kernel's `personality-linux` (Kconfig PERSONALITY_LINUX): on, because the tests drive the
 # return-to-user work the pulled-in trap code runs for the Linux personality.
 default = ["personality-linux", "personality-foreign"]
-personality-linux = []
+personality-linux = ["azos_syscall_api/personality-linux"]
 # Mirrors the kernel's `personality-foreign` (Kconfig PERSONALITY_FOREIGN): on, for the
 # return-to-user work of the foreign-ABI family.
-personality-foreign = []
+personality-foreign = ["azos_syscall_api/personality-foreign"]
 # Gate canary (`foreign_tests::a_resume_loads_the_frame_it_names`): a resume
 # validates the frame and never loads it.
 foreign-resume-skips-load-canary = []
@@ -73,7 +75,7 @@ pledge-refuse-paced-canary = ["azos_decision/pledge-refuse-paced-canary"]
 # The kernel's canary in the pulled-in `fault.rs`: a memory-limit demand fault
 # killed as SIGSEGV with no record.
 mm-quota-as-segv-canary = []
-# Pulled in by #[path] from kernel/src/trap/fault.rs.
+# Pulled in by #[path] from crates/core/syscall/src/trap/fault.rs.
 pt-protection = []
 # Pulled in by #[path] from crates/core/sched/src/domain.rs.
 tp-group-not-inherited-canary = []

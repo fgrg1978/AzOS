@@ -38,7 +38,7 @@ fn destroy_pagetable_at_level(pt_phys: usize, level: usize) {
             destroy_pagetable_at_level(ARCH.pte_phys(pte), level - 1);
         }
     }
-    let _ = pmm::free_page(PhysAddr::new(pt_phys));
+    pmm::free_page(PhysAddr::new(pt_phys));
 }
 
 /// [`enforce_wx`] needs 4 KiB leaves. Returns how many stayed whole because `alloc_page` failed (`verify_wx` calls those `UnsplitMegapage`).
@@ -126,14 +126,6 @@ pub fn ram_end() -> usize {
     RAM_END.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// Out of table pages is reported. Any other answer, including a block already mapped, is success.
-fn ram_mapped(r: KResult<()>) -> KResult<()> {
-    match r {
-        Err(KernelError::OutOfMemory) => Err(KernelError::OutOfMemory),
-        _ => Ok(()),
-    }
-}
-
 pub fn init(mem_start: usize, mem_size: usize) -> KResult<()> {
     let kpt = create_kernel_pagetable(mem_size)?;
     *KERNEL_PT.lock() = kpt;
@@ -148,19 +140,19 @@ pub fn init(mem_start: usize, mem_size: usize) -> KResult<()> {
     let mega_start = (mem_start + MEGA_SIZE - 1) & !(MEGA_SIZE - 1);
     let mut addr = mem_start;
     while addr < mega_start && addr < mem_end {
-        ram_mapped(map(kpt, kernel_va(addr), addr, PagePerms::KERNEL_RWX))?;
+        map(kpt, kernel_va(addr), addr, PagePerms::KERNEL_RWX)?;
         addr += PAGE_SIZE;
     }
 
     let mega_end = mem_end & !(MEGA_SIZE - 1);
     addr = mega_start;
     while addr < mega_end {
-        ram_mapped(map_mega(kpt, kernel_va(addr), addr, PagePerms::KERNEL_RWX))?;
+        map_mega(kpt, kernel_va(addr), addr, PagePerms::KERNEL_RWX)?;
         addr += MEGA_SIZE;
     }
 
     while addr < mem_end {
-        ram_mapped(map(kpt, kernel_va(addr), addr, PagePerms::KERNEL_RWX))?;
+        map(kpt, kernel_va(addr), addr, PagePerms::KERNEL_RWX)?;
         addr += PAGE_SIZE;
     }
 

@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Tests over the name limit (tools/lint/test_names.py: 5 words, 40 characters)
+# per file. A file may not have more; tools/dev/rename_tests.py shortens them
+# and `test_names.py --write` records the drop in the same commit.
+# file	over
+tests/host/aead-link-tests/tests/link.rs	21
+tests/host/aead-link-tests/tests/link_policy.rs	3
+tests/host/crypto-tests/src/dice.rs	5
+tests/host/crypto-tests/src/entropy_tests.rs	16
+tests/host/crypto-tests/src/hkdf_kat.rs	3
+tests/host/crypto-tests/src/keyset_tests.rs	18
+tests/host/crypto-tests/src/keystore_tests.rs	33
+tests/host/crypto-tests/src/lib.rs	1
+tests/host/crypto-tests/src/link_key_tests.rs	3
+tests/host/crypto-tests/src/sig_tests.rs	13
+tests/host/crypto-tests/tests/chachapoly_rfc8439.rs	5
+tests/host/crypto-tests/tests/hkdf_rfc5869.rs	2
+tests/host/crypto-tests/tests/kat_primitives.rs	2
+tests/host/crypto-tests/tests/noise_handshakes.rs	8
+tests/host/crypto-tests/tests/sha256_paths.rs	1
+tests/host/crypto-tests/tests/sha256_select.rs	1
+tests/host/crypto-tests/tests/wkdm_pages.rs	5
+tests/host/logind-tests/src/lib.rs	13
+tests/host/logind-tests/tests/login_enroll_cli.rs	1
+tests/host/seclog-tests/src/compat.rs	3
+tests/host/seclog-tests/src/fuzz_entry.rs	2
+tests/host/seclog-tests/src/lib.rs	37
+tests/host/seclog-tests/src/pass.rs	10
+tests/host/seclog-tests/src/tool.rs	15

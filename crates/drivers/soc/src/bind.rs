@@ -1,53 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The consumer side, once for every driver the kernel binds to a
-//! device-tree node: [`bind`] gives the node's device what its properties ask
-//! the SoC for, [`unbind`] takes it back.
-//!
-//! `bind` applies, in this order (a device's registers are only safe to touch
-//! after the last step):
-//!
-//! 1. `power-domains`: every entry powered on;
-//! 2. `assigned-clocks` / `assigned-clock-rates`: each clock set to its rate
-//!    (a `0` rate leaves the clock alone);
-//! 3. `clocks`: every entry enabled (the manager walks the parent chain);
-//! 4. `resets`: every entry deasserted;
-//! 5. `pinctrl-names` / `pinctrl-N`: the state named `default`.
-//!
-//! Every change is the manager's own, so each is a recorded effect that
-//! reaches the sink before the register. The whole DT side is read first: a
-//! list that cannot be parsed, or a provider's argument that is out of
-//! range, fails the bind before any hardware was touched.
-//!
-//! **Failure** unwinds what was done, newest first, with the quiescent
-//! operations (power off, clock disable, reset assert), which the effect
-//! sinks never refuse, so the unwind cannot itself be refused. Two things are
-//! not undone, because the frameworks have no inverse: a clock's rate
-//! (nothing kept the old one; it is configuration that outlives a bind) and
-//! the pin mux (a pad stays routed; there is no "deselect"). The pin state is
-//! last, so a pin failure unwinds the three steps before it.
-//!
-//! **Not modelled is not an error.** An entry whose provider node has no
-//! registered provider ([`Error::NoProvider`]: the image has no driver for
-//! that SoC family, or the manager was full) is skipped and counted in
-//! [`Applied::unmodelled`]: the firmware left that resource as it is and the
-//! kernel cannot manage what it has no provider for. Anything else (a
-//! refused effect, a hardware timeout, a specifier out of range, a phandle
-//! that is not in the tree) fails.
-//!
-//! [`unbind`] recomputes the same lists from the immutable tree (nothing is
-//! stored per node) and reverses: the `sleep` pin state if the node names
-//! one, resets asserted, clocks disabled, domains powered off, each in the
-//! reverse order. It keeps going after an error and returns the first. Call
-//! it only for a node [`bind`] succeeded for: the managers count references,
-//! and an unbalanced release is an error. A reset line has no reference
-//! count here, so a line shared by two nodes is asserted when either one
-//! unbinds.
-//!
-//! Who calls this is the driver registry (`kernel/src/boot/soc.rs`): only a
-//! kernel driver that the hardware bus bound ([`azos_hwbus::Drivers::resources`])
-//! gets here. A node whose driver is a ring-3 server or the Linux slice never
-//! does: it asks for its resources through its device interface.
+//! [`bind`] gives the device what the node's properties ask for. [`unbind`] takes it back. The device's registers are safe to touch only after the last step.
+//! Order: every `power-domains` entry on, then `assigned-clock-rates` (a `0` leaves the clock), then every `clocks` entry (parents included), then every `resets` entry deasserted, then pinctrl `default`.
+//! Each step goes through its manager, so the effect is recorded before the register write. The tree is read first. A list that will not parse, or an argument out of range, fails before any hardware is touched.
+//! Failure unwinds newest first: power off, clocks gated, resets asserted. The sink never refuses those, so the unwind itself cannot be refused. A rate is not restored (the old one was not saved, and it outlives the bind). A pad stays routed; there is no deselect. Pins run last, so a pin failure undoes the three steps before it.
+//! [`Error::NoProvider`] (no driver for that family, or a full manager) is skipped and counted in [`Applied::unmodelled`]. Firmware left that resource. A refused effect, a timeout, a bad specifier, or a missing phandle fails the bind.
+//! [`unbind`] rereads the same lists from the tree. Nothing is stored per node. If the node names `sleep`, that pin state is applied, then resets are asserted, clocks gated, and domains powered off, each reversed. It continues after an error and returns the first. Call it only for a node whose [`bind`] succeeded. Managers count references, so an extra release is an error. A reset line is not counted, so a line shared by two nodes is asserted when either unbinds.
 
 use crate::boot::Soc;
 use crate::clk::Clk;
@@ -61,22 +19,20 @@ use crate::{Error, Result};
 /// Entries one list can hold; a longer list is [`Error::Full`].
 pub const MAX_ENTRIES: usize = 16;
 
-/// What [`bind`] did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Applied {
     pub domains: u8,
-    /// `assigned-clock-rates` applied.
+    /// How many non-zero `assigned-clock-rates` were written.
     pub rates: u8,
     pub clocks: u8,
     pub resets: u8,
     /// The `default` pin state was applied.
     pub pins: bool,
-    /// Entries skipped because their provider is not registered.
+    /// Entries skipped because no provider is registered for them.
     pub unmodelled: u8,
 }
 
-/// The resolved entries of one list; a placeholder or an unmodelled entry is
-/// `None` and keeps its index.
+/// One list, resolved. A placeholder or an unmodelled entry is `None` and keeps its index.
 struct List<T> {
     v: [Option<T>; MAX_ENTRIES],
     n: usize,
@@ -116,9 +72,7 @@ impl<T: Copy> List<T> {
     }
 }
 
-/// Apply `step(item, true)` to each item in order. On the first failure apply
-/// `step(item, false)` to the ones done, newest first, and return the error.
-/// Returns how many were applied.
+/// `step(item, true)` in order. On failure, `step(item, false)` newest-first for what already finished, then return that error. `Ok` is how many were applied.
 fn up<T: Copy>(list: &List<T>, mut step: impl FnMut(T, bool) -> Result<()>) -> Result<u8> {
     for (done, t) in list.items().enumerate() {
         if let Err(e) = step(t, true) {
@@ -135,8 +89,7 @@ fn up<T: Copy>(list: &List<T>, mut step: impl FnMut(T, bool) -> Result<()>) -> R
     Ok(list.len())
 }
 
-/// Reverse every item, newest first, whatever fails; the first error is
-/// returned.
+/// Undo every item, newest first. Keep going, and return the first error.
 fn down<T: Copy>(list: &List<T>, mut step: impl FnMut(T, bool) -> Result<()>) -> Result<()> {
     let mut first = Ok(());
     for t in list.items().rev() {
@@ -149,15 +102,14 @@ fn down<T: Copy>(list: &List<T>, mut step: impl FnMut(T, bool) -> Result<()>) ->
     first
 }
 
-/// Everything a node asks for, resolved against the registered providers; no
-/// hardware is touched to build it.
+/// What the node asks for, resolved against the providers that are registered. Building this does not touch hardware.
 struct Plan {
     domains: List<Pd>,
-    /// `assigned-clocks` with the rate of the same index (0: none).
+    /// `assigned-clocks` paired with the rate at the same index. `0` means leave it.
     assigned: List<(Clk, u64)>,
     clocks: List<Clk>,
     resets: List<Rst>,
-    /// The node names a `default` / `sleep` pin state.
+    /// The node names a `default` pin state. `sleep_pins` is the same check for `sleep`.
     default_pins: bool,
     sleep_pins: bool,
 }
@@ -167,7 +119,7 @@ impl Plan {
         let domains = List::read(fdt, node, "power-domains", "#power-domain-cells", |e| soc.domains.from_entry(e))?;
         let ac = List::read(fdt, node, "assigned-clocks", "#clock-cells", |e| soc.clocks.from_entry(e))?;
         let rates = fdt.prop(node, "assigned-clock-rates").unwrap_or(&[]);
-        // The rate cell of the same index; a clock with none, or 0, stays as it is.
+        // Rate cell at the same index. Missing, or 0, leaves the clock as it is.
         let assigned = List {
             v: core::array::from_fn(|i| match (ac.v[i], cell(rates, i)) {
                 (Some(c), Some(hz)) if hz != 0 => Some((c, hz as u64)),
@@ -183,8 +135,7 @@ impl Plan {
     }
 }
 
-/// Give the device `node` names what its properties ask the SoC for. See the
-/// module doc for the order and for what an error leaves behind.
+/// Give `node` what its properties ask of the SoC. Order, and what an error leaves behind, are in the module docs.
 pub fn bind(
     soc: &mut Soc<'_>,
     fdt: &Fdt<'_>,
@@ -199,8 +150,7 @@ pub fn bind(
 
     a.domains = up(&plan.domains, |d, on| if on { soc.domains.on(fx, d) } else { soc.domains.off(fx, d) })?;
 
-    // Rates before the gates open: the clock changes speed while nothing
-    // runs from it. Not undone (module doc).
+    // Rates go in before the gates open, while nothing is running from the clock. A failure does not restore the old rate.
     let mut rates = 0u8;
     let mut r = Ok(());
     for (c, hz) in plan.assigned.items() {
@@ -237,7 +187,7 @@ pub fn bind(
     if plan.default_pins {
         match soc.pins.select(fx, fdt, node, Sel::Name("default")) {
             Ok(()) => a.pins = true,
-            // The pad controller is not one the image has a provider for.
+            // This image has no provider for that pad controller.
             Err(Error::NoProvider) => a.unmodelled += 1,
             Err(e) => {
                 let _ = down(&plan.resets, |r, _| soc.resets.assert(fx, r));
@@ -250,7 +200,7 @@ pub fn bind(
     Ok(a)
 }
 
-/// Reverse [`bind`] for `node`. Keeps going after an error; returns the first.
+/// Undo [`bind`] for `node`. Continue after an error and return the first one.
 pub fn unbind(
     soc: &mut Soc<'_>,
     fdt: &Fdt<'_>,

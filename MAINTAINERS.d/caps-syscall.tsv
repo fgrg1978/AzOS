@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# caps-syscall: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
+kernel/src/boot/seams.rs	caps-syscall
+crates/core/caps/**	caps-syscall
+crates/core/syscall/src/{caps,named_cap,exec_grant,domain_cap,thread_cap}.rs	caps-syscall
+tests/host/{cap,seccomp}-tests/**	caps-syscall
+Documentation/capabilities.md	caps-syscall
+userspace/tests/captest/**	caps-syscall
+crates/core/syscall/**	caps-syscall
+tests/host/syscall-tests/**	caps-syscall
+tests/fuzz/syscall-fuzz/**	caps-syscall
+userspace/tests/{abitest,abichild,syscall_test,uhello,hello}/**	caps-syscall
+kernel/src/boot/caps/**	caps-syscall
+tools/gate/rows/caps-syscall.{sh,tsv,d/**}	caps-syscall
+tools/gate/ci/area/caps-syscall.sh	caps-syscall
+tools/lint/areas/caps-syscall/**	caps-syscall

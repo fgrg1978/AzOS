@@ -1,34 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! [`enter`] saves the host, `sret`s with `hstatus.SPV`, and returns when the exit vector restores the host.
-//! Host `sstatus` comes back unchanged. Guest FP stays the caller's (`sstatus.FS` and `vsstatus.FS` both gate it).
+//! [`enter`] saves the host, `sret`s into the guest (`hstatus.SPV`), and returns once the exit vector restores the host.
+//! Host `sstatus` comes back unchanged. Guest FP stays with the caller. `sstatus.FS` and `vsstatus.FS` both gate it.
 
 use core::mem::{offset_of, size_of};
 
 use super::csr;
 use super::fault::{self, Exit};
 
-/// `gpr[i]` is `x<i>`. `gpr[0]` is unused. The entry and exit assembly index this layout.
+/// `gpr[i]` is `x<i>`. `gpr[0]` is unused. Entry and exit assembly index this layout.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GuestFrame {
     pub gpr: [u64; 32],
-    /// In: the guest PC to resume at. Out: the PC of the trapping instruction.
+    /// In: guest PC to resume at. Out: PC of the trapping instruction.
     pub sepc: u64,
-    /// In: guest `sstatus` (`SIE` clear). Out: `sstatus` at the trap; `SPP` is the privilege to re-enter with.
+    /// In: guest `sstatus`, with `SIE` clear. Out: `sstatus` at the trap. `SPP` is the privilege to re-enter at.
     pub sstatus: u64,
-    /// In: guest `hstatus`. Out: after the trap (`GVA` says whether `stval` is a guest virtual address).
+    /// In: guest `hstatus`. Out: value after the trap. `GVA` means `stval` is a guest virtual address.
     pub hstatus: u64,
     /// Out: why the guest stopped.
     pub scause: u64,
     pub stval: u64,
     pub htval: u64,
     pub htinst: u64,
-    /// The host stack pointer across [`enter`]; private.
+    /// Host stack pointer held across [`enter`].
     host_sp: u64,
 }
 
-// The assembly below indexes these.
 const OFF_SEPC: usize = offset_of!(GuestFrame, sepc);
 const OFF_SSTATUS: usize = offset_of!(GuestFrame, sstatus);
 const OFF_HSTATUS: usize = offset_of!(GuestFrame, hstatus);
@@ -40,21 +39,21 @@ const OFF_HOST_SP: usize = offset_of!(GuestFrame, host_sp);
 const _: () = assert!(offset_of!(GuestFrame, gpr) == 0);
 const _: () = assert!(OFF_SEPC == 32 * 8 && size_of::<GuestFrame>() == 40 * 8);
 
-/// `sstatus.SPP`: the privilege `sret` returns to (with `hstatus.SPV`: 1 is VS-mode, 0 is VU-mode).
+/// `sstatus.SPP`: privilege `sret` returns to. With `hstatus.SPV`, 1 is VS and 0 is VU.
 const SSTATUS_SPP: u64 = 1 << 8;
 
-/// Privilege `vs` (VS or VU), `SPIE` and `SIE` clear.
+/// VS when `vs` is set, otherwise VU. `SPIE` and `SIE` are clear.
 pub const fn entry_sstatus(vs: bool) -> u64 {
     if vs { SSTATUS_SPP } else { 0 }
 }
 
-/// `SPV` set (return to a guest), on top of the VM's trap-control bits (`VTVM`, `VTW`, `VTSR`, `HU`, ...).
+/// `SPV` set, so `sret` returns to the guest, plus the VM's trap-control bits (`VTVM`, `VTW`, `VTSR`, `HU`, ...).
 pub const fn entry_hstatus(vm_bits: u64) -> u64 {
     vm_bits | csr::HSTATUS_SPV
 }
 
 impl GuestFrame {
-    /// A frame for a guest starting at `pc` in VS-mode.
+    /// Guest starts at `pc` in VS-mode.
     pub const fn new(pc: u64, vm_hstatus_bits: u64) -> GuestFrame {
         GuestFrame {
             gpr: [0; 32],
@@ -73,14 +72,14 @@ impl GuestFrame {
         fault::decode(self.scause, self.stval, self.htval, self.htinst, self.hstatus)
     }
 
-    /// `len` is 2 or 4 ([`super::fault::MemOp::insn_len`], 4 for `ecall`).
+    /// `len` is 2 or 4 ([`super::fault::MemOp::insn_len`]; `ecall` is 4).
     pub fn skip_insn(&mut self, len: u8) {
         self.sepc = self.sepc.wrapping_add(len as u64);
-        // SPV stays set for the next entry; the trap's GVA/SPVP are stale.
+        // Leave `SPV` set for the next entry. `GVA` and `SPVP` from this trap are stale.
         self.hstatus = entry_hstatus(self.hstatus & !(csr::HSTATUS_GVA | csr::HSTATUS_SPVP));
     }
 
-    /// After an exit that resumes the same instruction: `SPV` back on, privilege as the guest trapped with it.
+    /// Resume the trapping instruction. `SPV` goes back on, privilege as the guest trapped.
     pub fn rearm(&mut self) {
         self.hstatus = entry_hstatus(self.hstatus & !csr::HSTATUS_GVA);
     }
@@ -91,7 +90,7 @@ core::arch::global_asm!(
     ".pushsection .text.azos_hv_enter, \"ax\"",
     ".globl azos_hv_enter",
     ".p2align 2",
-    // azos_hv_enter(a0 = &mut GuestFrame). Host save: 0 ra, 8 gp, 16 tp, 24..112 s0..s11, 120 sstatus, 128 hstatus, 136 stvec, 144 sscratch (160 bytes).
+    // azos_hv_enter(a0 = &mut GuestFrame). Host frame, 160 bytes: 0 ra, 8 gp, 16 tp, 24..112 s0..s11, 120 sstatus, 128 hstatus, 136 stvec, 144 sscratch.
     "azos_hv_enter:",
     "    addi   sp, sp, -160",
     "    sd     ra,   0(sp)",
@@ -110,7 +109,7 @@ core::arch::global_asm!(
     "    sd     s10, 104(sp)",
     "    sd     s11, 112(sp)",
     "    sd     sp, {host_sp}(a0)",
-    // Swap in the guest's CSRs (sstatus first: SIE clear before stvec moves).
+    // Guest CSRs. `sstatus` first, so `SIE` is clear before `stvec` moves.
     "    ld     t0, {sstatus}(a0)",
     "    ld     t1, {hstatus}(a0)",
     "    ld     t2, {sepc}(a0)",
@@ -124,7 +123,7 @@ core::arch::global_asm!(
     "    sd     t1, 128(sp)",
     "    sd     t3, 136(sp)",
     "    sd     t4, 144(sp)",
-    // Guest registers; a0 (x10, offset 80) last, it holds the frame.
+    // Guest registers. `a0` (x10, offset 80) last: it still holds the frame.
     "    ld     ra,   8(a0)",
     "    ld     sp,  16(a0)",
     "    ld     gp,  24(a0)",
@@ -157,7 +156,7 @@ core::arch::global_asm!(
     "    ld     t6, 248(a0)",
     "    ld     a0,  80(a0)",
     "    sret",
-    // The exit vector (stvec, direct mode: 4-byte aligned).
+    // Exit vector. Direct `stvec` has to be 4-byte aligned.
     ".p2align 2",
     "azos_hv_exit:",
     "    csrrw  a0, sscratch, a0",
@@ -191,7 +190,7 @@ core::arch::global_asm!(
     "    sd     t4, 232(a0)",
     "    sd     t5, 240(a0)",
     "    sd     t6, 248(a0)",
-    // The guest's a0 went to sscratch in the swap.
+    // The swap left the guest's `a0` in `sscratch`.
     "    csrr   t0, sscratch",
     "    sd     t0,  80(a0)",
     "    csrr   t0, sepc",
@@ -208,7 +207,7 @@ core::arch::global_asm!(
     "    sd     t0, {htval}(a0)",
     "    csrr   t0, {htinst_csr}",
     "    sd     t0, {htinst}(a0)",
-    // Back to the host: stack, then its CSRs (sstatus last: it can re-enable interrupts, which must find the host's stvec and sscratch).
+    // Host stack, then its CSRs. `sstatus` last: it can turn interrupts back on, and they must see the host `stvec` and `sscratch`.
     "    ld     sp, {host_sp}(a0)",
     "    ld     t0, 136(sp)",
     "    csrw   stvec, t0",
@@ -254,7 +253,7 @@ unsafe extern "C" {
     fn azos_hv_enter(frame: *mut GuestFrame);
 }
 
-/// `sstatus.SIE` stays clear from the first CSR swap until the exit restores the caller's value.
+/// `SIE` stays clear from the first CSR swap until exit restores the caller's `sstatus`.
 /// # Safety
 /// H is available, this hart's vCPU CSRs are loaded, `hgatp`'s root stays valid, and the caller owns guest FP. Host `stvec` and `sscratch` are meaningful.
 #[cfg(target_arch = "riscv64")]

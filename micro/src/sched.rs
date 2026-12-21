@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Deadline over real time over idle. No fair class and no stop class. A profiled row is a CBS reservation. A hard server with no budget waits for its deadline. Real time is fixed priority, round robin inside a level. Time is `mtime` ticks.
+//! Deadline, then real time, then idle. No fair class and no stop class.
+//! A profiled row is a CBS reservation. A hard server with no budget waits for its deadline.
+//! Real time is fixed priority, round robin inside a level. Time is `mtime` ticks.
 
 use core::sync::atomic::Ordering::Relaxed;
 
@@ -9,24 +11,24 @@ use crate::pi_attr::PiAttr;
 use crate::rt_core::{edf_before, Cbs};
 use crate::sc::{walk, Class, ClassStep, SchedContext, Step, WalkCtx};
 
-/// One schedulable task.
+/// One task, as the scheduler tracks it.
 pub struct Entity {
-    /// Class, level and times (`sc.rs`).
+    /// Class, level, and times. The layout lives in `sc.rs`.
     pub sc: SchedContext,
-    /// The CBS reservation; `Cbs::NONE` outside the deadline class.
+    /// CBS reservation. `Cbs::NONE` outside the deadline class.
     pub cbs: Cbs,
-    /// Ready to run (not blocked, sleeping, dead or unborn).
+    /// Ready to run. Not blocked, sleeping, dead, or unborn.
     pub runnable: bool,
-    /// The ceiling it serves under, while it holds a request.
+    /// Ceiling applied while it holds a request.
     pub ceiling: Option<PiAttr>,
-    /// Ticks left of the current round-robin slice.
+    /// Round-robin ticks left in the current slice.
     pub slice_left: u32,
-    /// Dispatch stamp: the lower, the longer ago it last ran.
+    /// Dispatch stamp. A lower value means it ran longer ago.
     pub last_run: u64,
 }
 
 impl Entity {
-    /// An entity that is not schedulable yet.
+    /// Not schedulable yet.
     pub const fn unborn() -> Self {
         Self {
             sc: SchedContext::new(Class::Idle),
@@ -38,7 +40,7 @@ impl Entity {
         }
     }
 
-    /// The level it competes at: its own, or the ceiling's while it serves.
+    /// Level it competes at. Its own, or the ceiling's while it serves.
     fn level(&self) -> u32 {
         let base = self.sc.prio_or_weight.load(Relaxed);
         let attr = ceiling::base_attr(self.sc.class(), base.min(255) as u8);
@@ -48,8 +50,7 @@ impl Entity {
         }
     }
 
-    /// It became runnable: a reservation applies the CBS release rule at
-    /// its next pick.
+    /// Now runnable. A reservation applies the CBS release rule on its next pick.
     pub fn wake(&mut self) {
         self.runnable = true;
         if self.cbs.active() {
@@ -57,18 +58,16 @@ impl Entity {
         }
     }
 
-    /// The task starts its slice anew: it is being dispatched.
+    /// Dispatched. New stamp, and the slice starts over.
     pub fn dispatched(&mut self, stamp: u64, slice: u32) {
         self.last_run = stamp;
         self.slice_left = slice;
     }
 }
 
-/// The task to run next, or `None` when nothing is runnable (the idle row
-/// is missing). `cur` is the task that was running: it keeps the processor
-/// against a peer of its own level until its slice is spent. The class order
-/// is the main kernel's walk (`sc::walk`); each class step below picks inside
-/// its class.
+/// Task to run next, or `None` when nothing is runnable (the idle row is missing).
+/// `cur` was running and keeps the processor against a same-level peer until its slice is spent.
+/// Class order is the main kernel's walk (`sc::walk`). Each step below only picks inside its own class.
 pub fn pick(ents: &mut [Entity], cur: Option<usize>, now: u64) -> Option<usize> {
     match walk::<Pick<'_>, (DlStep, (RtStep, (IdleStep, ())))>(&mut Pick { ents, cur, now }) {
         Step::Run { idx, .. } => Some(idx),
@@ -76,8 +75,8 @@ pub fn pick(ents: &mut [Entity], cur: Option<usize>, now: u64) -> Option<usize> 
     }
 }
 
-/// One pick's state. The running task is one of `ents`, so it competes inside
-/// its class's step, not through the walk's running-task rule.
+/// State for one pick.
+/// The running task is one of `ents`, so it competes inside its class step. The walk's running-task rule is not used.
 struct Pick<'a> {
     ents: &'a mut [Entity],
     cur: Option<usize>,
@@ -90,14 +89,11 @@ impl WalkCtx for Pick<'_> {
     }
 }
 
-/// Deadline: first the reservations' own bookkeeping (a woken one is
-/// released, a throttled one whose deadline came is refilled), then the
-/// earliest deadline among the eligible.
+/// Deadline class. Release a reservation that just woke, refill one whose deadline has come, then take the earliest eligible deadline.
 struct DlStep;
-/// Real time: the lowest level; inside it, the task that ran longest ago
-/// unless the running task still has slice.
+/// Real time. Lowest level first. Inside a level, whoever ran longest ago, unless the running task still has slice.
 struct RtStep;
-/// Idle: the first idle row.
+/// Idle class. The first idle row.
 struct IdleStep;
 
 impl ClassStep<Pick<'_>> for DlStep {
@@ -160,9 +156,8 @@ impl ClassStep<Pick<'_>> for IdleStep {
     }
 }
 
-/// One scheduler tick passed with `e` running: spend a tick of its slice.
-/// When the slice is spent the task is stamped `stamp` (newer than any
-/// peer's), so the peers of its level go before it.
+/// One tick passed with `e` running. Spend a tick of its slice.
+/// When the slice hits zero, stamp the task with `stamp` (newer than any peer) so the others at its level go first.
 pub fn slice_tick(e: &mut Entity, stamp: u64) {
     if e.slice_left > 0 {
         e.slice_left -= 1;

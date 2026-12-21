@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `misa` is M-mode only. cpu@0's device tree must declare `h`, then one trap-safe read-and-write-back of `hstatus` confirms S-mode can reach it.
+//! `misa` is M-mode only. cpu@0's device tree has to declare `h`, then one read and write-back of `hstatus` under a private trap vector checks that S-mode can reach it.
 //! Firmware may hide the extension. A hart that is itself a guest takes a virtual-instruction trap. Decided once, on the boot hart.
 
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -9,7 +9,7 @@ use super::csr;
 
 static H_ON: AtomicBool = AtomicBool::new(false);
 
-/// Policy, cpu@0's `h`, and the execution probe. The probe runs only then, so `n` and an undeclared `h` execute nothing.
+/// Policy, then cpu@0's `h`, then the execution probe. The probe runs only after the first two pass, so `n` and an undeclared `h` execute nothing.
 pub fn select(policy_allows: bool, dt_declares_h: bool, probe: impl FnOnce() -> bool) -> bool {
     let on = policy_allows && dt_declares_h && probe();
     H_ON.store(on, Ordering::Release);
@@ -25,7 +25,7 @@ pub fn available() -> bool {
     H_ON.load(Ordering::Acquire)
 }
 
-// `<sym>() -> usize`: 1 no trap, 0 trapped. Interrupts off, private `stvec`, both restored. The CSR is written back unchanged.
+// `<sym>() -> usize`: 1 if it did not trap, 0 if it did. Interrupts off, a private `stvec`, both restored. The CSR is written back unchanged.
 #[cfg(target_arch = "riscv64")]
 macro_rules! csr_probe {
     ($sym:literal, $csr:expr) => {
@@ -70,21 +70,21 @@ unsafe extern "C" {
     fn azos_hstateen_probe() -> usize;
 }
 
-/// One `hstatus` access under a private trap vector. An illegal-instruction or virtual-instruction trap reads as absent.
+/// One `hstatus` access under a private trap vector. An illegal-instruction or virtual-instruction trap means H is absent.
 #[cfg(target_arch = "riscv64")]
 pub fn trap_probe() -> bool {
     // SAFETY: no memory operand; `hstatus` is written back unchanged; `stvec` and `sstatus.SIE` are restored.
     unsafe { azos_hv_probe() == 1 }
 }
 
-/// Can S-mode reach `hstateen0`? Same run as [`trap_probe`]. Call only when [`available`]: without H the access traps.
+/// Can S-mode reach `hstateen0`? Same shape as [`trap_probe`]. Call only when [`available`]: without H the access traps.
 #[cfg(target_arch = "riscv64")]
 pub fn smstateen_probe() -> bool {
     // SAFETY: as `trap_probe`, with `hstateen0`.
     unsafe { azos_hstateen_probe() == 1 }
 }
 
-/// `hgatp.VMID` bits (0..=14): write ones with a valid MODE (a Bare MODE asks software for zero elsewhere), read back, restore `hgatp`, fence. Call only when [`available`].
+/// `hgatp.VMID` width, 0 to 14. Write ones with a valid MODE (Bare requires the other fields to be zero), read back, restore `hgatp`, and fence. Call only when [`available`].
 #[cfg(target_arch = "riscv64")]
 pub fn vmid_bits() -> u32 {
     let old: u64;
@@ -110,7 +110,7 @@ pub const fn vmid_bits_from_readback(hgatp: u64) -> u32 {
     u64::BITS - v.leading_zeros()
 }
 
-/// [`vmid_bits`] of the hart that wired H, read once and taken for every hart's. Call only when [`available`].
+/// [`vmid_bits`] of the hart that enabled H, read once and reused for every hart. Call only when [`available`].
 #[cfg(target_arch = "riscv64")]
 pub fn vmid_bits_cached() -> u32 {
     static BITS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);

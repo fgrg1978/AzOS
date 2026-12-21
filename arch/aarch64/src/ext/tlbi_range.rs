@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 static ON: AtomicBool = AtomicBool::new(false);
 
-/// Constant under `n` and `require`. `probe` reads the verdict.
+/// Fixed for `Never` and `Require`. Only `Probe` reads the stored bit.
 #[inline(always)]
 pub fn range_on() -> bool {
     match policy::TLBIRANGE {
@@ -96,6 +96,17 @@ impl Iterator for Plan {
     }
 }
 
+/// Keep the cursor in pages. The page number past the highest VA still fits.
+pub fn addresses(
+    start: usize, page_size: usize, steps: impl Iterator<Item = Step>,
+) -> impl Iterator<Item = (usize, Step)> {
+    steps.scan(start / page_size, move |page, step| {
+        let address = *page * page_size;
+        *page += step.pages();
+        Some((address, step))
+    })
+}
+
 /// The translation granule field of a range operand (`[47:46]`) for a page
 /// of `1 << page_shift` bytes: 4 KiB 1, 16 KiB 2, 64 KiB 3.
 pub const fn granule_tg(page_shift: u32) -> u64 {
@@ -116,6 +127,14 @@ pub const fn operand(asid_tag: u64, va: usize, page_shift: u32, scale: u8, num: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highest_page_finishes_shootdown() {
+        let page = 4096;
+        let last = usize::MAX & !(page - 1);
+        assert!(addresses(last, page, core::iter::once(Step::Page)).eq([(last, Step::Page)]));
+        assert!(addresses(last - page, page, Plan::new(2)).eq([(last - page, Step::Range { scale: 0, num: 0 })]));
+    }
 
     #[test]
     fn a_shootdown_past_the_ceiling_is_one_flush() {

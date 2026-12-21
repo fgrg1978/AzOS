@@ -28,11 +28,10 @@ azos_limits = { path = "../../../crates/core/limits" }
 # The program (main.rs): system calls, the SHA-256 of the manifest and of each
 # blob, and the key a bundle is verified with. POLICY.GGF is verified before the
 # self-test parses it, against the key and `.SIG` format CAPS.SIG/CONFIG.SIG
-# use (`verify_signature`, `TRUSTED_PUBKEY`), and
-# `azos_limits::INFER_MODEL_SIG_REQUIRED` is the Kconfig switch. A model bundle is
-# verified with the same key, always: it carries the cost table the admission
-# trusts, so there is no switch to turn its signature off. Both crates are
-# no_std; LTO keeps only the verifier.
+# use (`verify_signature`, `TRUSTED_PUBKEY`). A model bundle is verified with
+# the same key. Neither has a switch to turn its signature off: the policy file
+# sits on the USB-exposed volume and a bundle carries the cost table the
+# admission trusts. Both crates are no_std; LTO keeps only the verifier.
 azos_libsys = { path = "../../../crates/core/libsys", optional = true }
 azos_crypto = { path = "../../../crates/core/crypto", optional = true }
 azos_topology = { path = "../../../crates/core/topology", optional = true }
@@ -54,6 +53,9 @@ dev-key = ["service", "azos_topology/dev-key"]
 # Canary: a request the dispatchers refuse keeps the capabilities it moved
 # (`the_queue_form_is_unsupported_and_gives_its_objects_back` goes red).
 refused-caps-kept-canary = []
+# Canary: a policy file with no `.SIG` is taken as signed
+# (`absent_sidecar_refuses_policy` goes red).
+policy-unsigned-accepted-canary = []
 
 [[bin]]
 name = "infsrv"

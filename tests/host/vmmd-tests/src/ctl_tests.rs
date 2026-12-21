@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `VmCtl` control plane: the state machine over a model of the monitor's
-//! loop, the interface's wire form through the generated client and the
-//! server's dispatch, the mailbox between the service thread and the loop,
-//! and the console ring.
+//! `VmCtl`: the state machine, its wire form, the service/loop mailbox, and the console ring.
 
 use crate::console::Term;
 use crate::ctl::{
@@ -26,8 +23,7 @@ use std::sync::Arc;
 
 const ROW: Row = Row { cpus: 4, mem_mib: 256 };
 
-/// A model of the monitor's loop: it records every act and fails the ones it
-/// is told to.
+/// Records each act, and fails the ones it was told to.
 #[derive(Default)]
 struct Model {
     calls: Vec<String>,
@@ -106,8 +102,6 @@ fn created(ctl: &mut Control, m: &mut Model) {
     m.calls.clear();
 }
 
-// ── create ───────────────────────────────────────────────────────────────
-
 #[test]
 fn a_create_opens_builds_and_loads_in_that_order_and_leaves_the_machine_created() {
     let (mut ctl, mut m) = (Control::new(ROW), Model::default());
@@ -123,7 +117,7 @@ fn zero_means_what_the_row_declares() {
     let (mut ctl, mut m) = (Control::new(ROW), Model::default());
     ctl.create(&mut m, 0, 0, 0, b"K.ELF").unwrap();
     assert_eq!(m.calls[1], "build 4 256");
-    // The same row, as a boundary: exactly the ceiling is served.
+    // Exactly the row's ceiling is served.
     let (mut ctl, mut m) = (Control::new(ROW), Model::default());
     ctl.create(&mut m, 0, 4, 256, b"K.ELF").unwrap();
     assert_eq!(m.calls[1], "build 4 256");
@@ -186,16 +180,16 @@ fn a_machine_already_built_is_not_built_again() {
 
 #[test]
 fn a_create_that_fails_leaves_the_row_free_and_gives_back_what_it_built() {
-    // The image cannot be opened: nothing was built.
+    // The image cannot be opened, so nothing was built.
     let (mut ctl, mut m) = (Control::new(ROW), Model { fail_open: Some(Fail::new(cause::IMAGE_OPEN, 0)), ..Model::default() });
     assert_eq!(ctl.create(&mut m, 0, 0, 0, b"K.ELF").unwrap_err().cause, cause::IMAGE_OPEN);
     assert_eq!(m.calls, ["open K.ELF"]);
-    // The machine cannot be built: it cleans up after itself.
+    // The machine cannot be built, and it cleans up after itself.
     let (mut ctl, mut m) = (Control::new(ROW), Model { fail_build: Some(Fail::new(cause::BUILD, 2)), ..Model::default() });
     let r = ctl.create(&mut m, 0, 0, 0, b"K.ELF").unwrap_err();
     assert_eq!((r.cause, r.arg), (cause::BUILD, 2));
     assert_eq!(m.calls, ["open K.ELF", "build 4 256"]);
-    // The kernel is refused after the machine was built for it: given back.
+    // The kernel is refused after the machine was built, so the machine is given back.
     let (mut ctl, mut m) = (Control::new(ROW), Model { fail_load: Some(Fail::new(cause::IMAGE_REFUSED, 3)), ..Model::default() });
     let r = ctl.create(&mut m, 0, 0, 0, b"K.ELF").unwrap_err();
     assert_eq!((r.cause, r.arg), (cause::IMAGE_REFUSED, 3));
@@ -217,14 +211,11 @@ fn a_create_whose_give_back_fails_keeps_the_row_built_and_stop_can_retry() {
     assert_ne!(ctl.info(0).unwrap().state, STATE_FREE, "the machine is still held: the row is not free");
     m.fail_load = None;
     assert_eq!(ctl.create(&mut m, 0, 0, 0, b"K.ELF").unwrap_err().cause, cause::NOT_FREE);
-    // The give-back works this time, through the call a tool has.
     m.halt_ok_not = false;
     ctl.stop(&mut m, 0).unwrap();
     assert_eq!(ctl.info(0).unwrap().state, STATE_FREE);
     assert!(ctl.create(&mut m, 0, 0, 0, b"K.ELF").is_ok());
 }
-
-// ── start, stop, finished ────────────────────────────────────────────────
 
 #[test]
 fn a_guest_starts_once_and_only_after_it_is_created() {
@@ -299,8 +290,6 @@ fn the_table_has_one_entry_per_row_served() {
     assert!(ctl.info(ROWS).is_none());
 }
 
-// ── receipts ─────────────────────────────────────────────────────────────
-
 #[test]
 fn every_refusal_is_counted_logged_and_receipted() {
     let (mut ctl, mut m) = (Control::new(ROW), Model::default());
@@ -341,7 +330,7 @@ fn a_refused_kernel_names_the_loader_error_in_its_receipt() {
     assert_eq!(refusal_code(&PrepareError::Tree(DtbError::Full)), 12);
     assert_eq!(refusal_code(&PrepareError::Pvh(PvhError::Full)), 12);
     assert_eq!(refusal_code(&PrepareError::NoRoom), 13);
-    // Distinct numbers for every loader error: a receipt tells them apart.
+    // Every loader error has its own number, so a receipt can tell them apart.
     let all = [
         LoadError::Read,
         LoadError::Truncated,
@@ -359,24 +348,19 @@ fn a_refused_kernel_names_the_loader_error_in_its_receipt() {
     assert_eq!(codes.len(), all.len());
 }
 
-// ── autostart ────────────────────────────────────────────────────────────
-
 #[test]
 fn the_monitor_starts_the_volumes_kernel_through_the_same_calls_a_tool_makes() {
     let (mut ctl, mut m) = (Control::new(ROW), Model::default());
     assert!(ctl.autostart(&mut m));
     assert_eq!(m.calls, [format!("open {}", String::from_utf8_lossy(DEFAULT_IMAGE)), "build 4 256".into(), "load".into(), "boot".into()]);
     assert_eq!(ctl.info(0).unwrap().state, STATE_RUNNING);
-    // A volume without the kernel: nothing started, nothing left built.
+    // No kernel on the volume: nothing started, and nothing left built.
     let (mut ctl, mut m) = (Control::new(ROW), Model { fail_open: Some(Fail::new(cause::IMAGE_OPEN, 0)), ..Model::default() });
     assert!(!ctl.autostart(&mut m));
     assert_eq!(ctl.info(0).unwrap().state, STATE_FREE);
 }
 
-// ── the interface, end to end ────────────────────────────────────────────
-
-/// The generated client against the generated dispatch, with the table and
-/// the model behind it.
+/// Generated client against generated dispatch, with the table and the model behind it.
 struct Loop<'a> {
     ctl: &'a RefCell<Control>,
     host: &'a RefCell<Model>,
@@ -410,7 +394,6 @@ fn the_calls_reach_the_table_and_the_answers_come_back_typed() {
     assert_eq!(host.borrow().calls, ["open KERNEL.ELF", "build 2 64", "load"]);
     assert_eq!(c.list(0).unwrap().value.state, STATE_CREATED);
 
-    // A refusal is an outcome with the receipt in the value.
     let over = c.create(0, 0, 0, image).unwrap();
     assert_eq!((over.code, over.value.cause), (outcome::BUSY, cause::NOT_FREE));
     let big = {
@@ -424,7 +407,6 @@ fn the_calls_reach_the_table_and_the_answers_come_back_typed() {
     assert!(c.start(0).unwrap().is_ok());
     assert_eq!(c.list(0).unwrap().value.state, STATE_RUNNING);
 
-    // The console lends the ring the host made, with the rights the server was given.
     let lease: ConsoleLease = c.console(0).unwrap().value;
     assert_eq!(lease.receipt.cause, cause::NONE);
     assert!(lease.ring.get().is_some(), "a ring was lent");
@@ -445,8 +427,6 @@ fn an_image_name_round_trips_and_an_unfit_one_is_not_packed() {
     let full = ImageName::pack(&[b'a'; IMAGE_MAX]).unwrap();
     assert_eq!(full.unpack(&mut out), IMAGE_MAX);
 }
-
-// ── the mailbox ──────────────────────────────────────────────────────────
 
 struct Spin {
     monitor_woken: AtomicBool,
@@ -503,8 +483,6 @@ fn the_service_thread_posts_the_loop_runs_it_and_the_answer_comes_back() {
     assert!(BOX.take().is_none(), "and the box is empty again");
 }
 
-// ── the console ring ─────────────────────────────────────────────────────
-
 #[derive(Default)]
 struct Console {
     out: Vec<u8>,
@@ -542,14 +520,14 @@ fn the_guests_output_goes_to_the_ring_once_one_is_attached_and_to_the_console_be
     let (n, _) = first.read(&mut got);
     assert_eq!(&got[..n], b"[vm0] hello\n");
     assert_eq!(sink.inner.out, b"before ", "nothing reached the console while a ring held the output");
-    // A second tool takes over: the first ring is no longer written.
+    // A second tool takes the ring. The first one is no longer written.
     let second = ring(&mut b);
     let old = sink.attach(second).expect("the first ring comes back");
     assert_eq!((old.ring.base, old.lost), (first.base, 0));
     sink.write(b"more");
     assert_eq!((first.len(), second.len()), (0, 4));
     assert_eq!(sink.read(&mut got), 0, "the guest has no input");
-    // Detached, the output is the operator's again, and no ring is written.
+    // Detached, output is the operator's again and no ring is written.
     let last = sink.detach().expect("the second ring comes back");
     assert_eq!(last.ring.base, second.base);
     assert!(sink.detach().is_none());
@@ -594,8 +572,6 @@ fn a_holder_that_does_not_drain_loses_bytes_the_sink_counts_and_never_blocks() {
     assert_eq!(r.len(), 5, "and the ring takes bytes again once drained");
 }
 
-// ── a smaller guest ──────────────────────────────────────────────────────
-
 struct Flat {
     base: u64,
     bytes: Vec<u8>,
@@ -636,8 +612,6 @@ fn a_guest_asked_for_less_memory_sees_a_prefix_and_nothing_past_it() {
     assert_eq!(full.bytes[0xFFF8..0x1_0000], [1; 8], "what was written inside went through");
     assert!(full.bytes[0x1_0000..].iter().all(|&b| b == 0), "nothing was written past the view");
 }
-
-// ── pause and resume ─────────────────────────────────────────────────────
 
 fn running(ctl: &mut Control, m: &mut Model) {
     created(ctl, m);
@@ -683,22 +657,18 @@ fn a_resume_lets_a_held_guest_run_on_and_cancels_a_hold_not_yet_taken() {
         assert_eq!(ctl.info(0).unwrap().state, STATE_RUNNING);
         ctl.settle(&mut m);
         assert_eq!(ctl.info(0).unwrap().state, STATE_RUNNING, "a cancelled hold does not settle");
-        // And it can be held again.
         assert!(ctl.pause(&mut m, 0).is_ok());
     }
 }
 
 #[test]
 fn a_pause_that_cannot_be_served_is_refused_with_a_receipt_that_names_why() {
-    // Nothing built.
     let (mut ctl, mut m) = (Control::new(ROW), Model::default());
     let r = ctl.pause(&mut m, 0).unwrap_err();
     assert_eq!((r.cause, r.serial), (cause::NOT_CREATED, 1));
-    // Built, nothing running: nothing to hold.
     created(&mut ctl, &mut m);
     let r = ctl.pause(&mut m, 0).unwrap_err();
     assert_eq!((r.cause, r.serial), (cause::NOT_RUNNING, 2));
-    // Held twice.
     ctl.start(&mut m, 0).unwrap();
     m.calls.clear();
     ctl.pause(&mut m, 0).unwrap();
@@ -706,10 +676,8 @@ fn a_pause_that_cannot_be_served_is_refused_with_a_receipt_that_names_why() {
     assert_eq!((r.cause, r.serial), (cause::ALREADY_PAUSED, 3));
     assert_eq!(m.calls, ["pause"], "the kernel was asked once");
     assert_eq!(ctl.info(0).unwrap().state, STATE_PAUSED, "a refusal changes nothing");
-    // A VM the monitor does not serve.
     let r = ctl.pause(&mut m, ROWS).unwrap_err();
     assert_eq!(r.cause, cause::NO_SUCH_VM);
-    // The kernel refusing a vCPU leaves the guest running.
     let (mut ctl, mut m) = (Control::new(ROW), Model { fail_pause: Some(Fail::new(cause::PAUSE_REFUSED, 7)), ..Model::default() });
     running(&mut ctl, &mut m);
     let r = ctl.pause(&mut m, 0).unwrap_err();
@@ -727,7 +695,6 @@ fn a_resume_that_cannot_be_served_is_refused_with_a_receipt_that_names_why() {
     assert_eq!(ctl.resume(&mut m, 0).unwrap_err().cause, cause::NOT_PAUSED, "a running guest is not held");
     assert_eq!(ctl.resume(&mut m, ROWS).unwrap_err().cause, cause::NO_SUCH_VM);
     assert!(!m.calls.contains(&"resume".to_string()), "the kernel was never asked");
-    // The kernel refusing leaves it held.
     let (mut ctl, mut m) = (Control::new(ROW), Model { fail_resume: Some(Fail::new(cause::PAUSE_REFUSED, 3)), ..Model::default() });
     running(&mut ctl, &mut m);
     ctl.pause(&mut m, 0).unwrap();
@@ -784,15 +751,10 @@ fn the_pause_and_the_resume_reach_the_table_through_the_interface() {
     assert_eq!((not.code, not.value.cause), (outcome::NOT_READY, cause::NOT_PAUSED));
 }
 
-// ── the vCPUs behind it ──────────────────────────────────────────────────
-
-/// A vCPU endpoint of the kernel's: its state word, and what `pause` and
-/// `resume` answer.
+/// A vCPU endpoint: its state word, and what `pause` and `resume` answer.
 #[derive(Default)]
 struct Cpu {
     state: Option<u64>,
-    /// `pause` answers this (`None`: success, the thread takes the hold after
-    /// `takes` looks).
     refuse_pause: Option<u32>,
     refuse_resume: Option<u32>,
     asked: u32,
@@ -814,10 +776,10 @@ impl Holder for Cpu {
         self.asked += 1;
         match self.refuse_pause {
             Some(code) => Err(code),
-            // The kernel refuses a second ask, as `Vcpu::pause` does.
+            // A second ask is refused, as `Vcpu::pause` does.
             None if self.state.is_some_and(|s| s & RUN_PAUSED != 0) => Err(outcome::BUSY),
             None => {
-                // The thread takes the hold at its next look: model it as taken.
+                // The thread takes the hold at its next look. Model that as already taken.
                 self.state = Some(RUN_RUNNING | RUN_PAUSED);
                 Ok(())
             }
@@ -844,10 +806,10 @@ fn every_vcpu_that_runs_is_asked_and_the_ones_that_do_not_are_left_alone() {
     let asked: Vec<u32> = cpus.iter().map(|c| c.as_ref().map_or(0, |c| c.asked)).collect();
     assert_eq!(asked, [1, 0, 0, 1], "a stopped vCPU and a missing endpoint are not asked");
     assert!(all_held(&mut cpus, 4));
-    // Asking again asks nobody: the ones that hold it are skipped.
+    // A second ask skips the vCPUs that already hold it.
     pause_all(&mut cpus, 4).unwrap();
     assert_eq!(cpus[0].as_ref().unwrap().asked, 1);
-    // Only the first `count` are the guest's.
+    // Only the first `count` vCPUs are the guest's.
     let mut cpus = [Cpu::on(), Cpu::on()];
     pause_all(&mut cpus, 1).unwrap();
     assert_eq!(cpus[1].as_ref().unwrap().asked, 0);
@@ -865,7 +827,7 @@ fn a_vcpu_the_kernel_refuses_releases_the_ones_asked_before_it() {
 
 #[test]
 fn a_vcpu_that_was_already_asked_is_not_a_refusal() {
-    // Busy: the kernel says a pause is asked and not yet taken.
+    // `BUSY`: a pause is already asked and not yet taken, which is not a refusal.
     let mut cpus = [Some(Cpu { refuse_pause: Some(outcome::BUSY), ..Cpu { state: Some(RUN_RUNNING), ..Cpu::default() } })];
     assert!(pause_all(&mut cpus, 1).is_ok());
 }
@@ -880,7 +842,7 @@ fn the_table_is_not_paused_while_a_vcpu_still_enters_and_the_late_one_is_asked()
     assert!(!all_held(&mut cpus, 2), "a vCPU that runs does not hold the guest");
     assert_eq!(cpus[1].as_ref().unwrap().asked, 1, "and is asked");
     assert!(all_held(&mut cpus, 2), "the next look finds it held");
-    // A vCPU that cannot be reached counts as not running: it blocks nothing.
+    // A vCPU that cannot be reached counts as not running, so it blocks nothing.
     cpus[1].as_mut().unwrap().state = None;
     assert!(all_held(&mut cpus, 2));
 }
@@ -895,14 +857,12 @@ fn a_resume_goes_on_past_a_refusal_and_reports_the_first() {
     let f = resume_all(&mut cpus, 3).unwrap_err();
     assert_eq!((f.cause, f.arg), (cause::PAUSE_REFUSED, outcome::REFUSED as u64));
     assert_eq!(cpus[1].as_ref().unwrap().state, Some(RUN_RUNNING), "the others were released all the same");
-    // The vCPU that was not held answers BUSY: not a failure.
+    // A vCPU that was not held answers `BUSY`, and that is not a failure.
     let mut cpus = [Cpu::on()];
     assert!(resume_all(&mut cpus, 1).is_ok());
 }
 
-/// `make azos-guest` puts the guest kernel on the host volume under the name the
-/// monitor starts at boot (`/fat/VM/` + [`DEFAULT_IMAGE`]), as an ELF: a text
-/// check of mk/images.mk, the one place that packs the volume.
+/// Text check of `mk/images.mk`, which packs `/fat/VM/` + [`DEFAULT_IMAGE`].
 #[test]
 fn the_guest_volume_carries_the_image_the_monitor_starts() {
     let mk = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../mk/images.mk")).unwrap();

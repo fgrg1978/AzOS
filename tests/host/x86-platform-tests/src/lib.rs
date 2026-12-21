@@ -1,39 +1,54 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The host decodes selected ACPI tables without firmware discovery")]
 #[path = "../../../../arch/x86_64/src/firmware/acpi.rs"]
 mod acpi;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The host checks boot information without running the loader")]
 #[path = "../../../../arch/x86_64/src/firmware/bootinfo.rs"]
 mod bootinfo;
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The ACPI reset and power-off helpers are exercised only under cfg(test)")]
 #[path = "../../../../arch/x86_64/src/firmware/power.rs"]
 mod power;
 
-#[allow(dead_code)]
-#[allow(unused_imports)]
+#[expect(dead_code, reason = "The host checks IRQ encoding without installing interrupt controllers")]
+#[allow(unused_imports, reason = "The clock scale re-export is consumed only under cfg(test)")]
 #[path = "../../../../arch/x86_64/src/irq/encode.rs"]
 mod encode;
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "The remapping seam is exercised only under cfg(test)")]
+#[path = "../../../../arch/x86_64/src/irq/remap.rs"]
+mod remap;
+
+#[expect(dead_code, reason = "The host checks Limine records without running the boot protocol")]
 #[path = "../../../../arch/x86_64/src/firmware/limine.rs"]
 mod limine;
 
+#[allow(dead_code, reason = "The boot seed store is exercised only under cfg(test)")]
+#[path = "../../../../arch/x86_64/src/ext/bootseed.rs"]
+mod bootseed;
+
+mod ext {
+    pub(crate) use super::bootseed;
+}
+
 // The microcode loader's choice: `cpu/ucode.rs` names `crate::cpu::features`
 // (the vendor), so both come in under the arch crate's own module names.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "CPU feature decoding is exercised only under cfg(test)")]
 #[path = "../../../../arch/x86_64/src/cpu/features.rs"]
 mod x86_features;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The host checks microcode selection without loading it on a processor")]
 #[path = "../../../../arch/x86_64/src/cpu/ucode.rs"]
 mod ucode;
+#[allow(dead_code, reason = "The host checks the user-guard decision without booting a CPU")]
+#[path = "../../../../arch/x86_64/src/cpu/guards.rs"]
+mod x86_guards;
 mod cpu {
     pub(crate) use super::x86_features as features;
 }
 // The machine-check record and the CPUID gates (`ext/mce.rs`).
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The host decodes machine-check records without installing a fault handler")]
 #[path = "../../../../arch/x86_64/src/ext/mce.rs"]
 mod mce;
 
@@ -47,10 +62,16 @@ mod entry_exit_tests;
 mod limine_tests;
 
 #[cfg(test)]
+mod bootseed_tests;
+
+#[cfg(test)]
 mod ucode_tests;
 
 #[cfg(test)]
 mod acpi_tests;
+
+#[cfg(test)]
+mod remap_tests;
 
 #[cfg(test)]
 mod power_tests;
@@ -601,6 +622,37 @@ mod tests {
     }
 
     #[test]
+    fn remappable_redirection_entries() {
+        // Index 0x8005: bit 15 -> RTE bit 11, [14:0] = 5 -> bits 63:49, format bit 48, vector 0x31.
+        let w = encode::rte_remapped(0x8005, 0x31, false, false, false);
+        assert_eq!(w, 0x000B_0000_0000_0831);
+        assert_eq!(encode::rte_remapped(0x8005, 0x31, true, false, false), w | 0x8000);
+        assert_eq!(encode::rte_remapped(0x8005, 0x31, false, true, false), w | 0x2000);
+        assert_eq!(encode::rte_remapped(0x8005, 0x31, false, false, true), w | 0x1_0000);
+        assert_eq!(encode::rte_remapped(0x8005, 0x32, false, false, false), w + 1);
+        assert_eq!(encode::rte_remapped(0, 0, false, false, false), 1 << 48);
+        assert_eq!(encode::rte_remapped(0x7FFF, 0, false, false, false), 0xFFFF_0000_0000_0000);
+        assert_eq!(encode::rte_remapped(0xFFFF, 0xFF, true, true, true), 0xFFFF_0000_0001_A8FF);
+        // Bits 10:8, 14, 12 and 47:17 stay clear (13 is polarity).
+        for i in [0u16, 1, 0x7FFF, 0x8000, 0xFFFF] {
+            let r = encode::rte_remapped(i, 0xFF, true, true, true);
+            assert_eq!(r & 0x0000_FFFF_FFFE_5700, 0);
+        }
+    }
+
+    #[test]
+    fn remap_differs_in_spec_fields() {
+        for (v, level, low, masked) in [(72u8, true, false, false), (52, false, true, true), (0xDF, true, true, false)] {
+            let c = encode::rte(v, 0, level, low, masked).unwrap();
+            let r = encode::rte_remapped(0x8001, v, level, low, masked);
+            // Same vector, trigger, polarity and mask bits (15:0 and 16, less bit 11).
+            assert_eq!(r & 0x1_F7FF, c & 0x1_F7FF);
+            // Differs in the format bit, bit 11 and the index field only.
+            assert_eq!(r ^ c, (1u64 << 48) | (1 << 11) | (1u64 << 49));
+        }
+    }
+
+    #[test]
     fn vector_map_is_disjoint() {
         let base = 48u8;
         assert!(base >= encode::PIC_VECTOR_BASE + 16);
@@ -757,5 +809,66 @@ mod tests {
         assert_eq!(watch(3_000_000_000, 3_000_000_000, 0, span, 500), Rebase);
         assert_eq!(watch(5, 0, 0, span, 500), Rebase);
         assert_eq!(encode::count_ns(3_579_545, encode::PMTMR_HZ), 1_000_000_000);
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::x86_features::{decode, CpuidLeaves};
+    use super::x86_guards::{required_present, user_guards};
+    use azos_arch_api::isa::{first_missing, write_refusal, ExtPolicy::{self, *}};
+
+    const SMEP: u32 = 1 << 7;
+    const SMAP: u32 = 1 << 20;
+    const UMIP: u32 = 1 << 2;
+
+    fn guards(l7_ebx: u32, l7_ecx: u32, pol: [ExtPolicy; 3]) -> [azos_arch_api::isa::Ext; 3] {
+        let leaves = CpuidLeaves { l7_ebx, l7_ecx, ..Default::default() };
+        user_guards(&decode(&leaves), pol[0], pol[1], pol[2])
+    }
+
+    fn refusal(g: &[azos_arch_api::isa::Ext]) -> Option<String> {
+        struct S(String);
+        impl core::fmt::Write for S {
+            fn write_str(&mut self, t: &str) -> core::fmt::Result {
+                self.0.push_str(t);
+                Ok(())
+            }
+        }
+        let mut s = S(String::new());
+        write_refusal(&mut s, first_missing(g)?).unwrap();
+        Some(s.0)
+    }
+
+    #[test]
+    fn lacking_guard_leaves_bit_out() {
+        let boot = required_present(&guards(SMEP | SMAP, UMIP, [Require; 3]));
+        let ap = required_present(&guards(SMEP, UMIP, [Require; 3]));
+        assert_eq!(boot, 0b111);
+        assert_eq!(boot & !ap, 0b010, "only SMAP differs");
+        assert_eq!(ap & !boot, 0, "a CPU that has all of them is never refused");
+    }
+
+    #[test]
+    fn probe_guard_commits_nothing() {
+        assert_eq!(required_present(&guards(SMEP | SMAP, UMIP, [Probe; 3])), 0);
+        assert_eq!(required_present(&guards(0, 0, [Require; 3])), 0);
+    }
+
+    #[test]
+    fn missing_guard_refuses_boot() {
+        for (ebx, ecx, symbol) in [(SMAP, UMIP, "X86_SMEP"), (SMEP, UMIP, "X86_SMAP"), (SMEP | SMAP, 0, "X86_UMIP")] {
+            let line = refusal(&guards(ebx, ecx, [Require; 3])).expect("a required guard is missing");
+            assert!(line.contains(&format!("(Kconfig {symbol}_REQUIRE)")), "{line}");
+            assert!(refusal(&guards(ebx, ecx, [Probe; 3])).is_none(), "{symbol}: probe never refuses");
+            assert!(refusal(&guards(ebx, ecx, [Never; 3])).is_none(), "{symbol}: n never refuses");
+        }
+        assert!(refusal(&guards(SMEP | SMAP, UMIP, [Require; 3])).is_none(), "a CPU with all three boots");
+    }
+
+    #[test]
+    fn only_the_required_guard_refuses() {
+        let line = refusal(&guards(SMEP, 0, [Require, Probe, Require])).expect("umip is required and absent");
+        assert!(line.contains("umip") && !line.contains("smap"), "{line}");
     }
 }

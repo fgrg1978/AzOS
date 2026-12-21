@@ -11,6 +11,8 @@ description = "Host-side tests for the hardened ring-3 allocator (userspace/lib/
 #   cd tests/host/ualloc-tests && cargo test --release bench -- --ignored --nocapture
 
 [dependencies]
+azos_abi = { path = "../../../crates/core/abi" }
+azos_crng = { path = "../../../crates/core/crypto/crng" }
 azos_ualloc = { path = "../../../userspace/lib/ualloc" }
 
 [profile.release]

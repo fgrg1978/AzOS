@@ -1,17 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The introspection tree, read from ring 3.
-//!
-//! [`Inspector`] holds the public region and, for a task that was handed the
-//! admin one against an admin warrant, the admin region too, and answers
-//! paths over both as one namespace. It only loads from the regions, so they
-//! may be read-only mappings of the kernel's MemObjs, and a read costs no
-//! system call. How a task obtains the MemObjs (the handle, the warrant) is
-//! the kernel's grant, not this library's: it takes memory already mapped.
-//!
-//! A tree can be rebuilt while a task reads it: the library refreshes its
-//! view and repeats the read ([`RETRIES`] times) before it reports
-//! [`Error::Restructured`] or [`Error::Contended`].
+//! Ring-3 reader: public and admin as one namespace. Mappings may be read-only, and a read does no system call.
+//! A read makes up to [`RETRIES`] attempts per region across rebuilds or writer contention.
 #![no_std]
 
 use core::fmt::{self, Write};
@@ -19,7 +9,7 @@ use core::fmt::{self, Write};
 pub use azos_inspect::{Class, Error, Hist, Kind, Name, NodeId, NodeInfo, Region, Str, Value, FORMAT_VERSION};
 pub use azos_inspect::Reader;
 
-/// How many times a read that met a rebuild or a writer is repeated.
+/// Maximum number of attempts on one region, including the first.
 pub const RETRIES: usize = 8;
 
 /// Which region a node came from.
@@ -29,7 +19,7 @@ pub enum Source {
     Admin,
 }
 
-/// The tree a task may read.
+/// The public tree, and the admin tree when it was granted.
 pub struct Inspector<'a> {
     public: Reader<'a>,
     admin: Option<Reader<'a>>,
@@ -43,16 +33,14 @@ pub enum RenderError {
 }
 
 impl<'a> Inspector<'a> {
-    /// Open the regions. `public` must be of class public and `admin` of class
-    /// admin: handing one as the other is [`Error::WrongClass`].
+    /// `public` is class public and `admin` is class admin, or [`Error::WrongClass`].
     pub fn new(public: Region<'a>, admin: Option<Region<'a>>) -> Result<Inspector<'a>, Error> {
         let public = Reader::open(public, Class::Public)?;
         let admin = admin.map(|r| Reader::open(r, Class::Admin)).transpose()?;
         Ok(Inspector { public, admin })
     }
 
-    /// Open the regions at `(address, bytes)` of mappings the caller made.
-    ///
+    /// Mappings the caller already made, as `(address, bytes)`.
     /// # Safety
     /// As [`Region::from_raw`], for both.
     pub unsafe fn from_mapped(public: (*const u8, usize), admin: Option<(*const u8, usize)>) -> Result<Inspector<'a>, Error> {
@@ -79,9 +67,7 @@ impl<'a> Inspector<'a> {
         }
     }
 
-    /// Run `f` on the reader of `src`, refreshing it and running `f` again
-    /// while the tree moves under it ([`RETRIES`] times). `f` may run more
-    /// than once, so it starts what it collects afresh each time.
+    /// Run `f` on `src` up to [`RETRIES`] times. Each attempt must collect its result from scratch.
     pub fn with<T>(&mut self, src: Source, f: impl FnMut(&Reader<'a>) -> Result<T, Error>) -> Result<T, Error> {
         match self.reader(src) {
             Some(r) => retry(r, f),
@@ -103,8 +89,7 @@ impl<'a> Inspector<'a> {
         Ok(None)
     }
 
-    /// The `u64` at `path`; `None` when there is no such node or it holds
-    /// another kind.
+    /// The `u64` at `path`, or `None` when the node is missing or another kind.
     pub fn read_u64(&mut self, path: &str) -> Result<Option<u64>, Error> {
         Ok(match self.read(path)? {
             Some((_, Value::U64(v))) => Some(v),
@@ -112,9 +97,7 @@ impl<'a> Inspector<'a> {
         })
     }
 
-    /// The bus handle and interrupt line of the first device in the public
-    /// region's `devices/` whose `identity` is `identity` (`virtio:4`,
-    /// `dt:arm,pl031`): how a ring-3 driver finds the device its row grants.
+    /// Handle and irq of the first public `devices/` node with this identity (`virtio:4`, `dt:arm,pl031`).
     pub fn device(&mut self, identity: &[u8]) -> Option<(u32, u32)> {
         self.with(Source::Public, |r| {
             let mut found = None;
@@ -136,9 +119,7 @@ impl<'a> Inspector<'a> {
         .flatten()
     }
 
-    /// Visit every node of the public region, then every node of the admin
-    /// one. A region rebuilt meanwhile is walked again from its root, so the
-    /// callback can see the nodes of the old tree first.
+    /// Public nodes, then admin. A rebuild restarts at the root, so the callback can see the old tree first.
     pub fn walk(&mut self, f: &mut dyn FnMut(Source, &NodeInfo, &Value)) -> Result<(), Error> {
         for src in [Source::Public, Source::Admin] {
             if let Some(r) = self.reader(src) {
@@ -148,9 +129,7 @@ impl<'a> Inspector<'a> {
         Ok(())
     }
 
-    /// Write the tree as text, one node a line, indented by depth: `name/`
-    /// for a directory, `name = value` otherwise. Admin nodes follow the
-    /// public ones under a `# admin` line.
+    /// One node a line, indented: `name/` or `name = value`. Admin nodes follow under a `# admin` line.
     pub fn render(&mut self, out: &mut dyn Write) -> Result<(), RenderError> {
         let mut failed = false;
         let mut last = None;
@@ -173,8 +152,7 @@ impl<'a> Inspector<'a> {
     }
 }
 
-/// The `u64` at `path` below `dir`; `None` when there is none, or it is of
-/// another kind.
+/// The `u64` at `path` under `dir`, or `None` when it is missing or another kind.
 pub fn u64_in(r: &Reader<'_>, dir: NodeId, path: &str) -> Result<Option<u64>, Error> {
     Ok(match r.lookup_in(dir, path)? {
         Some(id) => match r.read(id)? {
@@ -185,7 +163,7 @@ pub fn u64_in(r: &Reader<'_>, dir: NodeId, path: &str) -> Result<Option<u64>, Er
     })
 }
 
-/// The string (or bytes) at `path` below `dir`, as [`u64_in`].
+/// String or bytes at `path` under `dir`.
 pub fn str_in(r: &Reader<'_>, dir: NodeId, path: &str) -> Result<Option<Str>, Error> {
     Ok(match r.lookup_in(dir, path)? {
         Some(id) => match r.read(id)? {
@@ -196,15 +174,14 @@ pub fn str_in(r: &Reader<'_>, dir: NodeId, path: &str) -> Result<Option<Str>, Er
     })
 }
 
-/// Run `f` on `r`, refreshing it and repeating while the tree moves.
+/// Refresh and repeat `f` while the tree moves.
 fn retry<'a, T>(r: &mut Reader<'a>, mut f: impl FnMut(&Reader<'a>) -> Result<T, Error>) -> Result<T, Error> {
     let mut last = Error::Contended;
     for _ in 0..RETRIES {
         match f(r) {
             Err(e @ (Error::Restructured | Error::Contended)) => {
                 last = e;
-                // A rebuild in progress makes the refresh itself contended:
-                // the next pass tries again.
+                // A rebuild can contend the refresh itself; the next pass tries again.
                 if let Err(e) = r.refresh() {
                     last = e;
                 }

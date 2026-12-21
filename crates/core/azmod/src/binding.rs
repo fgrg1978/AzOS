@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The binding record: the first bytes of a module's signed payload, which
-//! the kernel reads without parsing the object. It names the module and, for
-//! each slot of the host's module window, where its text and data go and the
-//! SHA-256 of the text once relocated there. The kernel makes executable only
-//! a range that is one of those texts, and only when its bytes hash to that
-//! slot's digest: a module relocated anywhere else, or patched after its
-//! relocation, never runs. The text depends on the slot alone (`stubs.rs`).
+//! Binding record: the first bytes of a signed payload. The kernel reads them
+//! without parsing the object. It names the module and, for each window slot,
+//! where the text and data go and the SHA-256 of the text once relocated there.
+//! A range becomes executable only when it is one of those texts and the bytes
+//! hash to that slot's digest. Relocated elsewhere, or patched after relocation,
+//! it does not run. The text depends on the slot alone (`stubs.rs`).
 //!
 //! ```text
 //!  0   4  magic "AZBD"
@@ -32,7 +31,7 @@ const SLOT_LEN: usize = 56;
 /// Bytes of the record.
 pub const LEN: usize = HEAD_LEN + SLOTS * SLOT_LEN;
 
-/// Where one slot puts the module, and what its text is there.
+/// Where one slot places the module, and the digest of the text placed there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slot {
     pub text: u64,
@@ -45,7 +44,7 @@ impl Slot {
     pub const EMPTY: Slot = Slot { text: 0, text_len: 0, data: 0, digest: [0; 32] };
 }
 
-/// A module's binding record.
+/// One module's placement: name, page size, and a [`Slot`] for each window slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Binding {
     name: [u8; NAME_MAX],
@@ -65,17 +64,15 @@ fn name_ok(name: &[u8; NAME_MAX]) -> bool {
 }
 
 impl Binding {
-    /// A record for the module `name`; `None` for a name that is empty, too
-    /// long or not printable ASCII.
+    /// A record for `name`. `None` if the name is empty, too long, or not printable ASCII.
     pub fn new(name: &[u8], page: u32, slots: [Slot; SLOTS]) -> Option<Binding> {
         let mut n = [0u8; NAME_MAX];
         n.get_mut(..name.len())?.copy_from_slice(name);
         name_ok(&n).then_some(Binding { name: n, page, slots })
     }
 
-    /// The record at the start of `b`; `None` when it is not one: magic,
-    /// version, slot count, name, reserved bytes, or a slot whose text is
-    /// empty, not page-aligned or not below its data.
+    /// The record at the start of `b`. `None` if the header is wrong, or a slot's
+    /// text is empty, not page-aligned, or not below its data.
     pub fn decode(b: &[u8]) -> Option<Binding> {
         let b = b.get(..LEN)?;
         let version = u16::from_le_bytes([b[4], b[5]]);
@@ -121,7 +118,7 @@ impl Binding {
         b
     }
 
-    /// The module's name.
+    /// Module name, with the zero padding stripped.
     pub fn name(&self) -> &[u8] {
         let len = self.name.iter().position(|&b| b == 0).unwrap_or(NAME_MAX);
         &self.name[..len]

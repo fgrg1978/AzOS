@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# crates/core/devhost/Kconfig.frame — Frame class
+
+# The frame class is the robot domain's (its camera); off USE_ROBOT the options
+# are hidden and keep their defaults, which the code every host suite builds reads.
+menu "Frame class (the camera's frames)"
+    visible if USE_ROBOT
+
+config FRAME_POOL_SLOTS
+    int "Frame class: buffers in the pool"
+    default 4 if HWCLASS_EMBEDDED
+    default 4 if (HWCLASS_SBC || HWCLASS_DESKTOP)
+    default 8 if HWCLASS_SERVER
+    default 4
+    range 4 16 if FRAME_READERS <= 1
+    range 5 16 if FRAME_READERS = 2
+    range 6 16 if FRAME_READERS = 3
+    range 7 16 if FRAME_READERS = 4
+    range 8 16 if FRAME_READERS = 5
+    range 9 16 if FRAME_READERS = 6
+    range 10 16 if FRAME_READERS = 7
+    range 11 16
+    help
+      The frame class (crates/drivers/cam-ring, azos_syscall::frame_host): the
+      capture task (or a USB camera's class driver) captures and encodes each
+      camera frame once into one of these buffers; every ring-3 reader of the
+      Frame interface (the behaviour engine sends the frame on the companion
+      link) takes a reference on the same buffer. The JPEG is
+      encoded once per frame, however many readers there are.
+
+      Each buffer is a kernel-owned contiguous memory object of FRAME_BYTES
+      (as many buffers in one object as MAX_MEMOBJ_PAGES holds), made when the
+      first reader attaches; a boot where nobody reads takes none. The pool
+      takes at most a quarter of MAX_MEMOBJS in objects, and fewer buffers
+      than the readers need refuse the pool: a cam-capture decision record
+      says so, the objects it had made are given back, and the camera has no
+      readers. The pool needs FRAME_READERS + 3 buffers (a reference per
+      reader, the in-order reader's, the newest frame, the one being written
+      and one spare), which the range enforces. More buffers only matter
+      under FRAME_POOL_BACKPRESSURE, where they are the frames the in-order
+      reader may fall behind by before capture stops. The same on every ISA.
+
+config FRAME_BYTES
+    int "Frame class: bytes of a frame buffer"
+    default 38400 if USB_UVC
+    default 19200
+    range 38400 65536 if (HWCLASS_EMBEDDED && USB_UVC)
+    range 19200 65536 if HWCLASS_EMBEDDED
+    range 38400 262144 if USB_UVC
+    range 19200 262144
+    help
+      The biggest frame a buffer holds: a JPEG up to csi::JPEG_MAX_SIZE
+      (19,200 B, the floor of the range) and, with USB_UVC, a raw YUY2 frame
+      of the JPEG path's capture size (38,400 B, its floor). A bigger number only costs memory
+      (FRAME_POOL_SLOTS x this, rounded up to pages). The most one memory
+      object holds is 64 pages, and an embedded class, whose memory-object
+      table is small, stops at 64 KiB. A ring-3 reader's buffer is this size at
+      least (Frame::buffer_bytes says it).
+
+config FRAME_READERS
+    int "Frame class: most ring-3 readers at once"
+    range 1 8
+    default 1
+    help
+      How many tasks may read the camera through the Frame interface
+      (Frame::next) together; each needs the `cam` effect of its scheduler
+      class, which is asked once, at its first read. Another one is answered
+      BUSY until a reader closes or exits. Each costs the pool one more buffer
+      (FRAME_POOL_SLOTS' range rises with it) and one cursor. A reader that exits
+      without closing is detached by the kernel's task-exit hook.
+
+choice FRAME_POOL_POLICY
+    prompt "Frame class: when the in-order reader lags"
+    default FRAME_POOL_OVERWRITE_OLDEST
+    help
+      What the capture task does when every free buffer of the frame pool holds
+      a frame the pool's in-order reader (reader 0) has not taken yet. Ring-3 readers never
+      hold capture back, whatever the policy: they take the newest frame, and
+      a reader that stops reading costs nobody a frame.
+
+config FRAME_POOL_OVERWRITE_OLDEST
+    bool "Overwrite the oldest frame (the latest frame wins)"
+    help
+      Capture never waits on a reader: a lagging reader loses the frames
+      overwritten meanwhile (counted) and takes the newest one next, with
+      its own acquisition stamp.
+
+config FRAME_POOL_BACKPRESSURE
+    bool "Back-pressure (capture waits for the in-order reader)"
+    help
+      The producer refuses a frame (counted, no capture) rather than
+      overwrite one the in-order reader has not taken, and that reader takes
+      every frame in order; a reader stuck then holds back capture. Ring-3
+      readers are not held back by it and see the newest frame.
+
+endchoice
+
+endmenu # Frame class

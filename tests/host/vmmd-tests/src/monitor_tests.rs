@@ -1,16 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel's end of the rings (`crates/core/hv`) against this program's
-//! device models: the monitor's tables, a guest that follows a script, the
-//! trap ring over a shared page and the event port in between.
-//!
-//! What is real here is the code of both sides: `azos_hv::run` (the vCPU
-//! loop and the route of a decoded access), `azos_hv::ring` (the page), the
-//! monitor's table (`VmTable`: what is attached, what may start), and vmmd's
-//! `Machine`, `Rings`, `SegRam` and `attach_all`. What stands in for the
-//! kernel is the port (a queue of events: the wake of a task blocked in
-//! `SYS_PORT_WAIT` is the kernel's and a QEMU row's) and the guest (a script
-//! of the accesses a driver makes).
+//! Kernel rings against vmmd's models. The port is a queue standing in for `SYS_PORT_WAIT`. The guest is a script of accesses.
 
 use std::collections::VecDeque;
 
@@ -40,7 +30,6 @@ fn topology(body: &str) -> Box<Topology<'static>> {
     t
 }
 
-/// A table with one guest of 1 MiB whose row lists console, disk and NIC.
 fn table(envelope: &str) -> VmTable {
     let t = topology(&format!(
         "[guest.g]\ncpus = 1\nmem_mib = 1\nenvelope = \"{envelope}\"\ndevices = [\"virtio-console\", \"virtio-blk\", \"virtio-net\"]\n"
@@ -59,8 +48,6 @@ fn table(envelope: &str) -> VmTable {
     vms.vm_mut(0).unwrap().created(Stage2Root { root: 0, aux: 0 }).unwrap();
     vms
 }
-
-// ── the RAM and the row, as `Vm::config` tells them ─────────────────────
 
 #[test]
 fn the_backends_word_of_the_row_is_what_vmmd_builds_its_models_from() {
@@ -82,8 +69,6 @@ fn attached_ram_is_the_range_vmmd_sees_and_the_vm_starts_only_then() {
     let mut vms = table("full");
     let (base, bytes) = (vms.vm(0).unwrap().ram_base, vms.vm(0).unwrap().ram_bytes());
     assert_eq!(bytes, 1 << 20);
-    // vmmd's loop, with the kernel's side of each `Vm::ram` in the closure: the
-    // object is made (a Vec here), the table checks and records the range.
     let mut objects: Vec<Vec<u8>> = Vec::new();
     let mut segs: Vec<RamSeg> = Vec::new();
     let mut ram = SegRam::new();
@@ -100,15 +85,12 @@ fn attached_ram_is_the_range_vmmd_sees_and_the_vm_starts_only_then() {
     };
     assert_eq!(r, Ok(()));
     assert_eq!(objects.len(), 4);
-    // The monitor's table and vmmd agree on the range.
     assert_eq!(ram.range(), (base, bytes));
     assert_eq!(vms.vm(0).unwrap().ram_attached, bytes);
     // With the RAM in place the vCPU still waits for the trap page ...
     assert_eq!(vms.start(0, 0, true, 0b11, 0, 0), Err(StartError::NotReady));
     vms.traps_attached(0).unwrap();
-    // ... and then starts.
     assert_eq!(vms.start(0, 0, true, 0b11, 0, 0), Ok(0));
-    // What the guest writes in its RAM is what vmmd reads.
     ram.write(base + chunk - 2, &[1, 2, 3, 4]).unwrap();
     let mut b = [0u8; 4];
     ram.read(base + chunk - 2, &mut b).unwrap();
@@ -146,8 +128,6 @@ fn a_range_the_vm_refuses_stops_the_attach_and_leaves_the_ram_partial() {
     assert_eq!(vms.start(0, 0, true, 0b11, 0, 0), Err(StartError::NotReady), "and no vCPU starts on it");
 }
 
-// ── a device access through the port ────────────────────────────────────
-
 type M = Machine<MemStore, TestLink, TestTerm>;
 
 /// The kernel's trap page and port, and vmmd behind them.
@@ -160,7 +140,6 @@ struct Rig {
     ram: Ram,
     /// Times vmmd woke (took an event and ran a pass).
     woke: u32,
-    /// vCPUs vmmd kicked.
     kicks: Vec<u8>,
     /// Interrupt lines vmmd raised, waiting for the vCPU to take them.
     irqs: u64,
@@ -267,7 +246,6 @@ fn ctx() -> GuestCtx {
     GuestCtx::new(Stage2Root { root: 0, aux: 0 }, 1, 0, 0x8000_0000, 0)
 }
 
-/// Offsets of the virtio-mmio registers the guest reads first.
 const MAGIC: u64 = 0x000;
 const VERSION: u64 = 0x004;
 const DEVICE_ID: u64 = 0x008;
@@ -290,16 +268,12 @@ fn a_guests_probe_of_its_devices_reaches_vmmd_through_the_port_and_comes_back() 
     ]);
     let stop = run::run(&hv, &mut ctx(), &view, &mut rig);
     assert_eq!(stop, Stop::Fault(run::fault::SHUTDOWN << 56));
-    // What the guest's registers received: the answers of vmmd's devices.
     let seen = hv.seen.lock().unwrap();
     let got: Vec<u64> = seen.iter().filter_map(|e| e.completed).filter(|d: &MmioDone| !d.access.write).map(|d| d.value).collect();
     assert_eq!(got, vec![0x7472_6976, 2, 3, 1, 1], "magic 'virt', version 2, console id 3, status written back, net id 1");
-    // The store is complete from the guest's side too.
     assert!(seen.iter().filter_map(|e| e.completed).any(|d| d.access.write));
-    // vmmd woke once per trap, because of an event each, and never otherwise.
     assert_eq!(rig.woke, 6);
     assert!(rig.port.is_empty());
-    // It kicked the vCPU it answered each time.
     assert_eq!(rig.kicks, vec![0; 6]);
 }
 
@@ -343,8 +317,6 @@ fn a_store_the_envelope_refuses_never_reaches_vmmd_but_a_load_does() {
 
 #[test]
 fn a_line_vmmd_raises_is_presented_to_the_vcpu_at_its_next_entry() {
-    // The console boot of the recorded traps, as a guest would replay it, is
-    // in machine_tests; here the line itself: a used buffer on the console.
     let mut vms = table("full");
     let (mut rig, view) = rig(&mut vms);
     rig.irqs = 1 << irq_line(0);

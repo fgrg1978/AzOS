@@ -1,41 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The per-task signal words.
+//! Per-task signal words. A slot has them only after the Linux personality
+//! attaches them ([`attach`]). A signal for a native task is not posted here;
+//! the caller maps it onto `task_stop`.
 //!
-//! **Which tasks have them.** A slot has signal state only once the Linux
-//! personality attaches it ([`attach`], at the task's creation or fork).
-//! The native ABI stays signal-free (rounds 10-12): a
-//! signal aimed at a native task is not posted here at all; the caller maps
-//! it onto the stop request the native ABI already has (`task_stop`).
+//! A signal is posted from another task's syscall, from an exit (`SIGCHLD`),
+//! or from the console interrupt (`^C`). The words are atomics: posting is a
+//! `fetch_or`, a counter, and the same TID wake a stop uses. Only the sender
+//! of a signal that becomes pending is stored under [`SENDER`], with
+//! interrupts off. The task itself decides the handler, mask, and default
+//! action at return to user mode.
 //!
-//! **Lock-free on purpose.** A signal is posted from a syscall of another
-//! task, from an exit (`SIGCHLD`) and from the console's receive interrupt
-//! (`^C`): the words are atomics, and posting is a `fetch_or`, a counter and
-//! the same TID wake a stop request uses; only the sender of a signal that
-//! becomes pending is written under the slot's lock ([`SENDER`], held for a
-//! few stores with interrupts off). What a signal DOES (handler, mask,
-//! default action) is decided only by the task itself, at its own return to
-//! user mode (`azos_syscall::linux::on_return_to_user`).
+//! A slot with a posted signal, or a `rt_sigreturn` to apply, is counted in
+//! [`super::return_work::WORK`]. Trap paths call out of line only when that
+//! count is not zero, so a task with nothing pending pays one load and a
+//! branch per return.
 //!
-//! **The return-to-user check is one load.** A slot with anything pending (a
-//! posted signal, or a `rt_sigreturn` to apply) is counted in
-//! [`super::return_work::WORK`]; the trap paths test it and call out of line
-//! only when it is not zero, so a task that never sees a signal pays one load
-//! and a branch per return.
-//!
-//! **Threads.** Every word here is per TASK (thread): the pending
-//! set and the mask are a thread's own, as on Linux. The dispositions are the
-//! process's (`CLONE_SIGHAND`: one personality entry per process), so the
-//! discarded set is written to every member at once ([`set_current_ignored`]).
-//! A thread-directed signal (`tkill`/`tgkill`) is posted to its TID as it is
-//! ([`post_thread`]); a process-directed one ([`post`]: `kill`, `SIGCHLD`,
-//! the console's `^C`) goes to a member that does not block it, the leader
-//! first ([`deliver_to`]). Linux keeps a process-directed signal in a shared
-//! pending set any member may later take; here it is posted to the member
-//! chosen at that moment (to the leader when every member blocks it), and
-//! marked as the process's ([`PROC_PENDING`]): if that member ends before it
-//! takes the signal, its exit ([`detach`]) posts it to the process again, so
-//! another member (or the leader) takes it, as Linux's shared set would.
+//! The pending set and the mask belong to the thread. Dispositions belong to
+//! the process (`CLONE_SIGHAND`), so [`set_current_ignored`] writes every
+//! member. [`post_thread`] (`tkill` / `tgkill`) posts to that TID. [`post`]
+//! (`kill`, `SIGCHLD`, console `^C`) posts to a member that does not block
+//! the signal, the leader first, or the leader when every member blocks it
+//! ([`deliver_to`]), and marks the bit [`PROC_PENDING`]. Linux keeps that
+//! signal in a shared set. Here the chosen member holds it, and [`detach`]
+//! posts it to the process again if that member exits first.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -43,31 +31,24 @@ use super::return_work::WORK;
 use super::{idx_for_tid, current_slot, wake_task_by_tid, MAX_TASKS};
 use crate::task::WaitReason;
 
-/// The TID the words of a slot belong to; 0 when the slot has no signal
-/// state (a native task, or nothing attached yet).
+/// These words belong to this TID. Zero means the slot has no signal state.
 static TID: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
-/// Posted, not yet taken (bit `n - 1` for signal `n`).
+/// Signals posted and not yet taken. Bit `n - 1` is signal `n`.
 static PENDING: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
-/// The bits of [`PENDING`] that were posted to the process ([`post`]), not
-/// to this thread ([`post_thread`]): what goes back to the process when the
-/// thread ends with them still pending.
+/// Bits of [`PENDING`] posted by [`post`]. [`detach`] returns them to the process if this thread exits first.
 static PROC_PENDING: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
-/// The task's signal mask (`rt_sigprocmask`).
+/// The task's signal mask from `rt_sigprocmask`.
 static BLOCKED: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
-/// Signals whose disposition discards them on arrival: `SIG_IGN`, or
-/// `SIG_DFL` where the default is to ignore. Never `SIGKILL`.
+/// Discarded on arrival when the disposition is `SIG_IGN`, or `SIG_DFL`
+/// where the default is to ignore. Never `SIGKILL`.
 static IGNORED: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
-/// Posters inside [`post_one`]'s window, between the check that the slot is
-/// still `tid`'s and the last write to its words. A slot's words are cleared
-/// or handed to another task only once this is 0 ([`quiesce`]).
+/// Posters inside [`post_one`]'s window. [`quiesce`] waits for 0 before the slot is cleared or reused.
 static POSTERS: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
-/// Entries of a slot's sender table: Kconfig `LINUX_SIGINFO_SLOTS` with the
-/// Linux personality, none without it (nothing is posted here then).
+/// The sender table has `LINUX_SIGINFO_SLOTS` entries with the Linux personality, and none otherwise.
 const SENDER_SLOTS: usize = if azos_limits::PERSONALITY_LINUX { azos_limits::LINUX_SIGINFO_SLOTS } else { 0 };
 
-/// Who posted each signal that is pending (`si_pid`, 0 for the kernel): the
-/// first poster's, as Linux keeps the first siginfo of a signal that is
-/// already pending. `sig[i]` 0 is a free entry.
+/// First poster of each pending signal (`si_pid`, 0 for the kernel), as Linux
+/// keeps the first siginfo. `sig[i] == 0` is a free entry.
 #[derive(Clone, Copy)]
 struct Senders {
     sig: [u8; SENDER_SLOTS],
@@ -124,9 +105,7 @@ impl Senders {
     }
 }
 
-/// The senders, with each pending bit of [`PENDING`]: an entry is written, with
-/// that bit, by the post that sets it, under the slot's lock, so a taker sees
-/// the bit and its sender together.
+/// Sender of each [`PENDING`] bit, written with that bit under the slot lock so a taker sees both.
 static SENDER: [azos_sync::SpinLock<Senders>; MAX_TASKS] =
     [const { azos_sync::SpinLock::new(Senders::EMPTY) }; MAX_TASKS];
 
@@ -134,37 +113,28 @@ static SENDER: [azos_sync::SpinLock<Senders>; MAX_TASKS] =
 static RESTORE: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
 /// Where that `rt_sigreturn` found its frame (the user stack pointer).
 static RESTORE_SP: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
-/// The `a0`/`x0` a restartable call was entered with, valid while
-/// [`RESTART_SET`] is 1. Written when such a call returns `Interrupted` for a
-/// signal; taken at that same return to user mode.
+/// `a0` or `x0` of a restartable call, valid while [`RESTART_SET`] is 1. Stored when the call returns `Interrupted`.
 static RESTART: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
 static RESTART_SET: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
-/// `rt_sigsuspend`'s caller's own mask while it waits, put back when the
-/// handler that ended the wait returns or the wait ends with no handler; set
-/// only while [`SUSPENDED`] is 1. Per task: two threads of one process can be
-/// suspended at once, each with a mask of its own.
+/// Mask to restore after `rt_sigsuspend`, valid while [`SUSPENDED`] is 1.
+/// Each task has its own, so two threads of one process can suspend at once.
 static SUSPEND_SAVED: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
 static SUSPENDED: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
 /// Runtime canary `sigsuspend-shared`: every task keeps its saved mask in the
 /// first slot's cell, as the per-process field did.
 static CANARY_SUSPEND_SHARED: AtomicBool = AtomicBool::new(false);
-/// Signals posted, and taken for delivery, machine-wide (diagnostics).
+/// Signals posted, and taken for delivery, since boot (diagnostics).
 static POSTED: AtomicU32 = AtomicU32::new(0);
 static DELIVERED: AtomicU32 = AtomicU32::new(0);
 
-/// Is this slot's deliverable set (a signal pending that the mask lets
-/// through) counted in [`WORK`]? A signal held back by its mask is NOT
-/// counted: a task that blocks one and has it posted must not put every
-/// return to user mode, machine-wide, on the slow path until it unblocks it
-/// ([`resync`]).
+/// The slot holds 1 when a deliverable signal (pending and not blocked) is
+/// counted in [`WORK`]. A blocked signal is not counted, so it does not
+/// force the slow path until the task unblocks it ([`resync`]).
 static COUNTED: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
 
-/// Bring slot `idx`'s place in [`WORK`] in line with its deliverable set
-/// (pending and not blocked). Called after every change to either word, by
-/// whoever made it (the poster on another hart, or the task itself): each
-/// swap of [`COUNTED`] moves the count once, and the set is read again after
-/// the swap, so two racing calls end with the count matching the last state
-/// either of them saw.
+/// Match slot `idx` in [`WORK`] to its deliverable set. The set is read
+/// again after the [`COUNTED`] swap, so two racers leave the count matching
+/// the last state either of them saw.
 fn resync(idx: usize) {
     loop {
         let d = PENDING[idx].load(Ordering::Acquire) & !BLOCKED[idx].load(Ordering::Acquire) != 0;
@@ -196,7 +166,7 @@ fn slot_of(tid: u32) -> Option<usize> {
 
 /// Give live task `tid` signal state: mask `blocked`, discarded set
 /// `ignored`, nothing pending. A fork child passes its parent's mask and
-/// dispositions; anything left in the slot from a previous occupant goes.
+/// dispositions. A previous occupant's words are cleared.
 pub fn attach(tid: u32, blocked: u64, ignored: u64) -> bool {
     let Some(idx) = idx_for_tid(tid) else { return false };
     detach_slot(idx);
@@ -215,11 +185,9 @@ pub fn canary_no_quiesce() {
     CANARY_NO_QUIESCE.store(true, Ordering::Relaxed);
 }
 
-/// Wait out the posters that saw slot `idx` still named before its `TID`
-/// was cleared: with `TID` stored 0 first, every later poster sees the 0, and
-/// every earlier one has finished writing. Without this a post that checked
-/// the old TID could land on the slot's next occupant (SeqCst on both sides:
-/// the store and the check, the increment and this load).
+/// Wait out posters that saw slot `idx` before `TID` was stored 0. SeqCst
+/// pairs that store with the check, and the poster increment with this load,
+/// so a late post cannot hit the next occupant.
 fn quiesce(idx: usize) {
     if CANARY_NO_QUIESCE.load(Ordering::Relaxed) {
         return;
@@ -243,16 +211,11 @@ fn detach_slot(idx: usize) {
     RESTART_SET[idx].store(0, Ordering::Relaxed);
 }
 
-/// `tid` is exiting: its slot's words go, so the counter does not keep every
-/// later return to user mode on the slow path.
-///
-/// A process-directed signal still pending on a thread that is not
-/// its process's leader is posted to the process again (Linux keeps it in
-/// the shared pending set, which outlives any one thread), unless the whole
-/// process is ending. Its thread-directed ones end with it, as on Linux.
-/// The slot stops taking posts first (`TID` 0), the posters already past
-/// their check finish ([`quiesce`]), then its pending set is taken, so every
-/// bit posted to the thread is either in that set or never written.
+/// Exit clears the slot so a stale pending bit cannot hold every return on
+/// the slow path. A process-directed signal still pending on a non-leader is
+/// posted to the process again, unless the process is ending. Thread-directed
+/// signals end with the thread. `TID` is cleared first and [`quiesce`]
+/// finishes posters before the pending set is taken.
 /// Runtime canary `sig-exit-drop`: [`detach`] drops a process-directed
 /// signal with the thread instead of posting it to the process again (ktest
 /// `signal_retarget_on_thread_detach`).
@@ -288,27 +251,24 @@ pub fn detach(tid: u32) {
     }
 }
 
-/// What a post did.
+/// The result of posting one signal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Posted {
-    /// The target has no signal state: a native task (or none at all). The
-    /// caller decides what the native ABI does instead.
+    /// No signal state: a native task, or none. The caller maps this onto the native ABI.
     NotLinux,
     /// Its disposition discards the signal.
     Discarded,
     /// Pending; it is delivered at the target's next return to user mode.
     Pending,
-    /// `SIGKILL`: ended through the forced-stop path (`128 + 9`).
+    /// `SIGKILL` ended the task on the forced-stop path (`128 + 9`).
     Killed,
-    /// A real-time signal that is not pending, and the slot's sender table is
-    /// full: refused, as Linux refuses it when its sigqueue is full (`EAGAIN`).
+    /// A new real-time signal was refused because the sender table is full (Linux `EAGAIN`).
     Overflow,
 }
 
-/// The member of `tid`'s process that takes process-directed signal `sig`:
-/// the leader if it does not block it, else the first member that does not,
-/// else the leader. `tid` itself when its process has no other threads (one
-/// load while no process has any).
+/// Who takes process-directed `sig`: the leader if it does not block it, else
+/// the first member that does not, else the leader. `tid` itself when its
+/// process has no other threads, and while no process has any.
 pub fn deliver_to(tid: u32, sig: u32) -> u32 {
     // Gate canary only: the process's leader takes it, blocked or not.
     if !crate::group::any_groups() || cfg!(feature = "linux-sig-thread-canary") {
@@ -325,23 +285,21 @@ pub fn deliver_to(tid: u32, sig: u32) -> u32 {
     members[..n].iter().copied().find(|&t| open(t)).unwrap_or(lead)
 }
 
-/// Post process-directed `sig` (1..=64) to `tid`'s process from `sender`
-/// (0: the kernel): a member that does not block it takes it
-/// ([`deliver_to`]). Callable from a syscall, an exit and an
-/// interrupt handler: it takes no lock but the slot's sender lock, with
-/// interrupts off.
+/// Post process-directed `sig` (1..=64) from `sender` (0 is the kernel) to a
+/// member of `tid`'s process that does not block it ([`deliver_to`]). A
+/// syscall, an exit, or an interrupt may call it: the only lock is the slot's
+/// sender lock, taken with interrupts off.
 pub fn post(tid: u32, sig: u32, sender: u32) -> Posted {
     post_one(deliver_to(tid, sig), sig, sender, Some(tid))
 }
 
-/// Post `sig` to exactly thread `tid` (`tkill`/`tgkill`): if it blocks it,
-/// it stays pending on that thread.
+/// Post `sig` to thread `tid` only (`tkill` / `tgkill`). If that thread blocks it, the signal stays pending there.
 pub fn post_thread(tid: u32, sig: u32, sender: u32) -> Posted {
     post_one(tid, sig, sender, None)
 }
 
-/// Post `sig` to thread `tid`; `process`: the process it was posted to
-/// ([`post`]), `None` for a thread-directed post.
+/// Post `sig` to thread `tid`. `process` is the process it was aimed at
+/// ([`post`]), or `None` when the post is thread-directed.
 fn post_one(tid: u32, sig: u32, sender: u32, process: Option<u32>) -> Posted {
     post_one_between(tid, sig, sender, process, || {})
 }
@@ -361,14 +319,12 @@ fn post_one_between(tid: u32, sig: u32, sender: u32, process: Option<u32>, betwe
         return if super::task_stop(tid, true, reason) { Posted::Killed } else { Posted::NotLinux };
     }
     {
-        // Preemption off for the window: [`quiesce`] spins until it closes,
-        // possibly on this hart.
+        // Preemption stays off: [`quiesce`] spins until this window closes, and that waiter may be this hart.
         let _cs = azos_sync::preempt::critical_section();
         POSTERS[idx].fetch_add(1, Ordering::SeqCst);
         if TID[idx].load(Ordering::SeqCst) != tid {
             POSTERS[idx].fetch_sub(1, Ordering::Release);
-            // Ended after `slot_of`: its process takes the signal from another
-            // member, as a post to an ended thread would have.
+            // The thread ended after `slot_of`. A process-directed post is tried on another member.
             return match process {
                 Some(p) if p != tid => post(p, sig, sender),
                 _ => Posted::NotLinux,
@@ -398,8 +354,8 @@ fn post_one_between(tid: u32, sig: u32, sender: u32, process: Option<u32>, betwe
     resync(idx);
     POSTED.fetch_add(1, Ordering::Relaxed);
     if BLOCKED[idx].load(Ordering::Acquire) & b == 0 && tid != super::current_task_tid() {
-        // The interruptible waits are `Timer` waits (console, pipe, sleep,
-        // child exit), re-tested after each wake, as a stop request's.
+        // Interruptible waits are `Timer` waits (console, pipe, sleep, child
+        // exit) and are re-tested after the wake, as a stop request is.
         wake_task_by_tid(tid, &|r| matches!(r, WaitReason::Timer(_)));
     }
     Posted::Pending
@@ -418,19 +374,18 @@ pub fn ktest_pending_on(tid: u32, sig: u32) -> bool {
     idx_for_tid(tid).is_some_and(|i| PENDING[i].load(Ordering::Acquire) & bit(sig) != 0)
 }
 
-/// Has the current task a signal pending that its mask does not block? What
-/// every interruptible wait re-tests (and answers `Interrupted` to).
+/// True when the current task has a pending signal its mask does not block.
+/// Interruptible waits re-test this and return `Interrupted`.
 pub fn current_deliverable() -> bool {
     let Some(idx) = current_slot() else { return false };
     PENDING[idx].load(Ordering::Acquire) & !BLOCKED[idx].load(Ordering::Relaxed) != 0
 }
 
-/// Take the lowest pending signal the current task does not block:
-/// `(signal, sender)`. The caller is the task itself, at its return to user
-/// mode.
+/// Take the lowest pending signal the current task does not block, as
+/// `(signal, sender)`. The caller is that task, at return to user mode.
 pub fn take_current() -> Option<(u32, u32)> {
     let idx = current_slot()?;
-    let tid = super::TASKS[idx].tid;
+    let tid = super::TASKS[idx].tid();
     if TID[idx].load(Ordering::Acquire) != tid {
         return None;
     }
@@ -474,8 +429,7 @@ pub fn set_current_suspend_saved(mask: u64) {
     }
 }
 
-/// The mask [`set_current_suspend_saved`] kept, once: `None` when the current
-/// task is not suspended (or has no signal state).
+/// The mask [`set_current_suspend_saved`] stored, taken once. `None` when the task is not suspended.
 pub fn take_current_suspend_saved() -> Option<u64> {
     let i = suspend_cell()?;
     (SUSPENDED[i].swap(0, Ordering::AcqRel) != 0).then(|| SUSPEND_SAVED[i].load(Ordering::Relaxed))
@@ -486,9 +440,8 @@ pub fn canary_suspend_shared() {
     CANARY_SUSPEND_SHARED.store(true, Ordering::Relaxed);
 }
 
-/// Set the current task's mask (`SIGKILL`/`SIGSTOP` never blocked). A signal
-/// it unblocks is counted in [`WORK`] here, so it is delivered at this same
-/// return to user mode.
+/// Set the current task's mask. `SIGKILL` and `SIGSTOP` stay unblocked. A
+/// signal this unblocks is counted in [`WORK`] and delivered on this return.
 pub fn set_current_blocked(mask: u64) {
     if let Some(idx) = current_slot() {
         BLOCKED[idx].store(mask & !UNBLOCKABLE, Ordering::Release);
@@ -496,7 +449,7 @@ pub fn set_current_blocked(mask: u64) {
     }
 }
 
-/// Live task `tid`'s pending set, 0 without signal state (ktest hook).
+/// Pending set of live task `tid`, or 0 without signal state (ktest hook).
 #[cfg(feature = "ktest")]
 pub fn pending_of(tid: u32) -> u64 {
     slot_of(tid).map_or(0, |idx| PENDING[idx].load(Ordering::Acquire))
@@ -507,10 +460,9 @@ pub fn current_pending() -> u64 {
     current_slot().map_or(0, |idx| PENDING[idx].load(Ordering::Acquire))
 }
 
-/// Set the discarded set (from the dispositions) of the current task and of
-/// every other thread of its process: the dispositions are the process's. A
-/// pending signal now discarded is dropped, as Linux drops it when `SIG_IGN`
-/// is set.
+/// Set the discarded set of the current task and every other thread of its
+/// process. A signal that is now discarded is dropped, as Linux drops it when
+/// `SIG_IGN` is set.
 pub fn set_current_ignored(ignored: u64) {
     let Some(idx) = current_slot() else { return };
     let ign = ignored & !bit(SIGKILL);
@@ -535,17 +487,14 @@ pub fn set_current_ignored(ignored: u64) {
     }
 }
 
-// ── How a child ended, for a Linux parent's `wait4` ─────────────────────────
-
-/// Per slot: the signal that is ending this task (its default action, a
-/// forced stop, a fault, a seccomp kill), 0 for an exit. Cleared when the
-/// slot is filled again ([`clear_slot_signalled`]).
+/// The signal ending this task (default action, forced stop, fault, or
+/// seccomp kill), or 0 for an exit. Cleared when the slot is filled again
+/// ([`clear_slot_signalled`]).
 static SIGNALLED: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
 
-/// The current task is ending by signal `sig` (the caller exits right
-/// after). A member of a thread group marks its leader too, whose exit
-/// carries the process's end (the first mark wins, as the group's exit code
-/// does).
+/// Record that the current task is ending by signal `sig`. A group member
+/// marks its leader too. The first mark wins, and the leader's exit carries
+/// the process's end.
 pub fn mark_current_signalled(sig: u32) {
     if !azos_limits::PERSONALITY_LINUX {
         return;
@@ -560,22 +509,20 @@ pub fn mark_current_signalled(sig: u32) {
     }
 }
 
-/// Slot `idx` is filled with a new task.
+/// Clear the ending signal when slot `idx` is filled with a new task.
 pub(crate) fn clear_slot_signalled(idx: usize) {
     if idx < MAX_TASKS {
         SIGNALLED[idx].store(0, Ordering::Relaxed);
     }
 }
 
-/// Children whose end was a signal, recorded for a Linux parent: `(child,
-/// signal)`, oldest overwritten. TIDs are never reused, so a stale entry
-/// names no other child.
+/// `(child, signal)` for a Linux parent's `wait4`. The oldest of 32 entries
+/// is overwritten. TIDs are never reused, so a stale entry names no other child.
 static KILLED: azos_sync::SpinLock<[(u32, u32); 32]> = azos_sync::SpinLock::new([(0, 0); 32]);
 static KILLED_NEXT: AtomicU32 = AtomicU32::new(0);
 
-/// `note_exit`: the task in slot `idx` (`child`) is leaving with an exit
-/// notice for `parent`. If it ended by a signal and `parent` is a Linux
-/// task, remember which, for that parent's `wait4` ([`take_killed`]).
+/// If `child` in slot `idx` ended by a signal and `parent` is a Linux task,
+/// remember that signal for the parent's `wait4`.
 pub(crate) fn note_child_end(idx: usize, child: u32, parent: u32) {
     if idx >= MAX_TASKS {
         return;
@@ -588,7 +535,7 @@ pub(crate) fn note_child_end(idx: usize, child: u32, parent: u32) {
     KILLED.lock()[i] = (child, sig);
 }
 
-/// The signal child `child` ended by, if it did (taken once).
+/// The signal `child` ended by, taken once, if it ended by a signal.
 pub fn take_killed(child: u32) -> Option<u32> {
     if child == 0 {
         return None;
@@ -600,8 +547,7 @@ pub fn take_killed(child: u32) -> Option<u32> {
     Some(sig)
 }
 
-/// `rt_sigreturn` found its frame at `sp`: count it, so this return to user
-/// mode takes the slow path and reads the frame back there.
+/// `rt_sigreturn` found its frame at `sp`. Count it so this return takes the slow path and reads the frame.
 pub fn set_current_restore(sp: u64) {
     if let Some(idx) = current_slot() {
         RESTORE_SP[idx].store(sp, Ordering::Relaxed);
@@ -621,8 +567,7 @@ pub fn take_current_restore() -> Option<u64> {
     None
 }
 
-/// A restartable call of the current task was interrupted: remember the
-/// first argument it was entered with.
+/// Remember `a0` of the current task's interrupted restartable call.
 pub fn set_current_restart(a0: u64) {
     if let Some(idx) = current_slot() {
         RESTART[idx].store(a0, Ordering::Relaxed);
@@ -630,8 +575,7 @@ pub fn set_current_restart(a0: u64) {
     }
 }
 
-/// Take the current task's interrupted call's first argument, if one was
-/// remembered since the last take.
+/// The interrupted call's first argument, if one was stored since the last take.
 pub fn take_current_restart() -> Option<u64> {
     let idx = current_slot()?;
     if RESTART_SET[idx].swap(0, Ordering::AcqRel) != 0 {
@@ -640,17 +584,14 @@ pub fn take_current_restart() -> Option<u64> {
     None
 }
 
-/// `(posted, delivered)` since boot, machine-wide.
+/// How many signals have been posted and delivered since boot, machine-wide.
 pub fn counts() -> (u32, u32) {
     (POSTED.load(Ordering::Relaxed), DELIVERED.load(Ordering::Relaxed))
 }
 
-/// An exec from a thread that is not its process's leader
-/// hands the leader's identity (`from`, the leader's slot) to the exec'ing
-/// thread (`to`): the slot's signal words follow the TID. The process's
-/// pending signals and its ignored set move to `to`; `to` keeps its own mask
-/// and its own pending signals (Linux keeps the exec'ing thread's), and
-/// `from`, about to end as a thread, keeps nothing.
+/// A non-leader exec moves the leader's signal words from `from` to `to` with
+/// the TID. Process-pending signals and the ignored set move. `to` keeps its
+/// own mask and pending signals, and `from` keeps nothing.
 pub(crate) fn hand_over(from: usize, to: usize) {
     if from >= MAX_TASKS || to >= MAX_TASKS {
         return;

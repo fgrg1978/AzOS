@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel framebuffer console (Kconfig `FB_CONSOLE`): a text grid that
-//! mirrors every byte the UART console writes. [`mirror`] runs inside
-//! whatever context printed (an interrupt handler included), so it only
-//! try-locks: a line that finds the grid busy is dropped from the screen
-//! (counted by [`dropped`]) and never waits.
+//! UART console mirror (Kconfig `FB_CONSOLE`). [`mirror`] can run in an interrupt, so it try-locks and drops the line when the grid is busy (counted by [`dropped`]).
 
 use crate::grid::Grid;
 use core::cell::UnsafeCell;
@@ -26,8 +22,7 @@ fn try_lock() -> bool {
     LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok()
 }
 
-/// Size the grid for the registered framebuffer, clear the screen and start
-/// mirroring. `Some((cols, rows))`, or `None` without a framebuffer.
+/// Size the grid for the framebuffer and start mirroring. `None` without a framebuffer.
 pub fn init() -> Option<(usize, usize)> {
     let surf = crate::surface()?;
     while !try_lock() {
@@ -50,9 +45,7 @@ pub fn init() -> Option<(usize, usize)> {
     }
 }
 
-/// Publish the screen into `p` (the terminal server's region) from now on,
-/// and with it what is on the screen already. `false`: the console is not
-/// active (no framebuffer), `p` is dropped.
+/// Publish into `p` from now on, including what is already on screen. `false` when the console is not active, and `p` is dropped.
 pub fn attach_screen(p: azos_input_wire::screen::Publisher) -> bool {
     if !ACTIVE.load(Ordering::Acquire) {
         return false;
@@ -63,8 +56,7 @@ pub fn attach_screen(p: azos_input_wire::screen::Publisher) -> bool {
     // SAFETY: LOCK held.
     let grid = unsafe { &mut *GRID.0.get() };
     grid.attach_screen(p);
-    // Not over a display server's picture: the grid is owed to the screen when
-    // the server lets go (`resume_console`).
+    // Leave a display server's picture alone. The grid is drawn when that server lets go (`resume_console`).
     if let Some(surf) = crate::surface().filter(|_| !crate::console_retired()) {
         let (fg, bg) = crate::colours(&surf.fmt);
         grid.flush(&surf, fg, bg);
@@ -73,9 +65,8 @@ pub fn attach_screen(p: azos_input_wire::screen::Publisher) -> bool {
     true
 }
 
-/// Mirror console bytes onto the screen. Cheap no-op until [`init`]. With
-/// `draw` false (an interrupt handler or a spinlock holder is printing) the
-/// text goes into the grid only; the next caller that may draw flushes it.
+/// Mirror console bytes onto the screen. No-op until [`init`].
+/// With `draw` false (an interrupt handler or a spinlock holder) only the grid updates. The next caller that may draw flushes it.
 pub fn mirror(bytes: &[u8], draw: bool) {
     if !ACTIVE.load(Ordering::Acquire) || crate::panic_active() {
         return;
@@ -88,9 +79,7 @@ pub fn mirror(bytes: &[u8], draw: bool) {
         // SAFETY: LOCK held.
         let grid = unsafe { &mut *GRID.0.get() };
         grid.put_bytes(bytes);
-        // A display server owns the screen: the text goes into the grid only,
-        // as for an interrupt handler. When the server lets go the whole grid
-        // is owed to the screen.
+        // A display server owns the pixels, so this only updates the grid. The whole grid is drawn after the server lets go.
         let draw = draw && !crate::console_retired();
         if crate::take_redraw() {
             grid.dirty.all = true;
@@ -100,8 +89,7 @@ pub fn mirror(bytes: &[u8], draw: bool) {
             let drawn = grid.dirty_pixels();
             grid.flush(&surf, fg, bg);
             LOCK.store(false, Ordering::Release);
-            // After the grid is free again: the hook may print, and that
-            // print finds the mirror open instead of counted as dropped.
+            // Unlock first. The flip hook may print, and that print should take the mirror instead of being counted in `dropped`.
             if let Some(r) = drawn {
                 crate::flip(r);
             }
@@ -111,7 +99,7 @@ pub fn mirror(bytes: &[u8], draw: bool) {
     LOCK.store(false, Ordering::Release);
 }
 
-/// Writes the screen dropped because the grid was busy.
+/// Lines dropped because the grid was busy.
 pub fn dropped() -> u32 {
     DROPPED.load(Ordering::Relaxed)
 }

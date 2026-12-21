@@ -170,39 +170,125 @@ fn build_header_flags(
 static LOOPBACK_ACTIVE: [core::sync::atomic::AtomicBool; LOOPBACK_HARTS] =
     [const { core::sync::atomic::AtomicBool::new(false) }; LOOPBACK_HARTS];
 
-// Host builds have no preemption counter, so loopback runs as one hart that is never preempted.
+// Host builds have no preemption counter, so loopback runs on harts that are never preempted: one, or two a test picks between.
 #[cfg(target_os = "none")]
 const LOOPBACK_HARTS: usize = azos_sync::preempt::SLOTS;
 #[cfg(target_os = "none")]
-#[cfg_attr(feature = "loopback-guard-canary", allow(dead_code))]
+#[cfg_attr(feature = "loopback-guard-canary", expect(dead_code, reason = "the guard canary skips pinning before bare-metal loopback delivery"))]
 #[inline(always)]
 fn loopback_pin() -> azos_sync::PreemptGuard { azos_sync::critical_section() }
 #[cfg(target_os = "none")]
-#[cfg_attr(feature = "loopback-guard-canary", allow(dead_code))]
+#[cfg_attr(feature = "loopback-guard-canary", expect(dead_code, reason = "the guard canary skips the bare-metal hart lookup"))]
 #[inline(always)]
 fn loopback_hart() -> usize { azos_arch::Cpu::hart_id(&azos_arch::ARCH) }
-#[cfg(not(target_os = "none"))]
+#[cfg(all(not(target_os = "none"), not(test)))]
 const LOOPBACK_HARTS: usize = 1;
+#[cfg(all(not(target_os = "none"), test))]
+const LOOPBACK_HARTS: usize = 2;
 #[cfg(not(target_os = "none"))]
-#[cfg_attr(feature = "loopback-guard-canary", allow(dead_code))]
+#[cfg_attr(feature = "loopback-guard-canary", expect(dead_code, reason = "the guard canary skips the host stand-in for pinning"))]
 #[inline(always)]
 fn loopback_pin() {}
-#[cfg(not(target_os = "none"))]
-#[cfg_attr(feature = "loopback-guard-canary", allow(dead_code))]
+#[cfg(all(not(target_os = "none"), not(test)))]
+#[cfg_attr(feature = "loopback-guard-canary", expect(dead_code, reason = "the guard canary skips the host stand-in for the hart lookup"))]
 #[inline(always)]
 fn loopback_hart() -> usize { 0 }
+#[cfg(all(not(target_os = "none"), test))]
+static LOOPBACK_TEST_HART: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+#[cfg(all(not(target_os = "none"), test))]
+#[cfg_attr(feature = "loopback-guard-canary", allow(dead_code, reason = "the guard canary skips the host test hart lookup"))]
+fn loopback_hart() -> usize { LOOPBACK_TEST_HART.load(Ordering::Relaxed) }
 
-/// One level deep per call stack. `false` when this stack is already inside a delivery.
-/// Per hart, with preemption off. `loopback-guard-canary` restores the global flag; `loopback-preempt-probe` reschedules inside the window.
+/// Segments sent from inside a delivery, kept for the delivery in progress on the same hart to hand up when it returns. A segment taken makes TCP send one of its own, so a handshake is three deep and would not fit the one level the stack allows.
+const LOOPBACK_HELD_MAX: usize = 8;
+
+/// Deliveries one outermost call makes for what was held behind it. The rest of that hart's is dropped: a sender that needs it retransmits.
+const LOOPBACK_DRAIN_MAX: usize = 4 * LOOPBACK_HELD_MAX;
+
+const HELD_FREE: usize = usize::MAX;
+
+struct HeldPacket {
+    owner: usize,
+    order: usize,
+    len: usize,
+    mac: [u8; 6],
+    ip:  [u8; 4],
+    data: [u8; ETH_MTU],
+}
+
+/// Shared by every hart, each packet tagged with the hart whose delivery held it, so the memory does not scale with the hart count.
+struct HeldQueue {
+    slots: [HeldPacket; LOOPBACK_HELD_MAX],
+}
+
+impl HeldQueue {
+    const fn new() -> Self {
+        Self {
+            slots: [const { HeldPacket { owner: HELD_FREE, order: 0, len: 0, mac: [0; 6], ip: [0; 4], data: [0; ETH_MTU] } };
+                LOOPBACK_HELD_MAX],
+        }
+    }
+
+    #[cfg_attr(feature = "loopback-guard-canary", allow(dead_code, reason = "the guard canary never queues a held packet"))]
+    fn push(&mut self, owner: usize, packet: &[u8], mac: &[u8; 6], ip: &[u8; 4]) -> bool {
+        if packet.len() > ETH_MTU { return false; }
+        // An owner's sequence starts over when empty and lasts at most one bounded drain.
+        let order = self.slots.iter().filter(|s| s.owner == owner).map(|s| s.order)
+            .max().map_or(0, |n| n + 1);
+        let Some(slot) = self.slots.iter_mut().find(|s| s.owner == HELD_FREE) else { return false };
+        slot.owner = owner;
+        slot.order = order;
+        slot.len = packet.len();
+        slot.mac = *mac;
+        slot.ip = *ip;
+        slot.data[..packet.len()].copy_from_slice(packet);
+        true
+    }
+
+    /// The oldest packet `owner` held.
+    fn pop(&mut self, owner: usize, out: &mut [u8; ETH_MTU]) -> Option<(usize, [u8; 6], [u8; 4])> {
+        let slot = self.slots.iter_mut().filter(|s| s.owner == owner).min_by_key(|s| s.order)?;
+        slot.owner = HELD_FREE;
+        out[..slot.len].copy_from_slice(&slot.data[..slot.len]);
+        Some((slot.len, slot.mac, slot.ip))
+    }
+
+    fn clear(&mut self, owner: usize) {
+        self.slots.iter_mut().filter(|s| s.owner == owner).for_each(|s| s.owner = HELD_FREE);
+    }
+}
+
+/// Taken one packet at a time, never across a delivery: a delivery sends, and a send may take it again.
+#[cfg_attr(feature = "loopback-guard-canary", allow(dead_code, reason = "the guard canary never takes the held queue"))]
+static LOOPBACK_HELD: SpinLock<HeldQueue> = SpinLock::new(HeldQueue::new());
+
+/// Hand up what the deliveries before this one on `hart` held, in the order it was sent, until nothing is left. Another hart's packets wait for that hart.
+#[cfg_attr(feature = "loopback-guard-canary", allow(dead_code, reason = "the guard canary never drains the held queue"))]
+fn loopback_drain(hart: usize, mut deliver: impl FnMut(&[u8], &[u8; 6], &[u8; 4])) {
+    let mut buf = [0u8; ETH_MTU];
+    for _ in 0..LOOPBACK_DRAIN_MAX {
+        let next = LOOPBACK_HELD.lock().pop(hart, &mut buf);
+        let Some((len, mac, ip)) = next else { return };
+        deliver(&buf[..len], &mac, &ip);
+    }
+    LOOPBACK_HELD.lock().clear(hart);
+}
+
+/// One level deep per call stack: a packet sent from inside a delivery is held and handed up when the delivery returns, so the stack never grows. `false` when it cannot be held (the hold is full).
+/// Per hart, with preemption off. `loopback-guard-canary` restores the global flag and the drop; `loopback-preempt-probe` reschedules inside the window.
 fn loopback_deliver(packet: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) -> bool {
     #[cfg(not(feature = "loopback-guard-canary"))]
     let _pinned = loopback_pin();
     #[cfg(not(feature = "loopback-guard-canary"))]
-    let Some(active) = LOOPBACK_ACTIVE.get(loopback_hart()) else { return false };
+    let hart = loopback_hart();
     #[cfg(feature = "loopback-guard-canary")]
-    let active = &LOOPBACK_ACTIVE[0];
+    let hart = 0;
+    let Some(active) = LOOPBACK_ACTIVE.get(hart) else { return false };
     if active.swap(true, Ordering::Acquire) {
+        #[cfg(feature = "loopback-guard-canary")]
         return false;
+        #[cfg(not(feature = "loopback-guard-canary"))]
+        return LOOPBACK_HELD.lock().push(hart, packet, our_mac, our_ip);
     }
     handle(packet, our_mac, our_ip);
     #[cfg(feature = "loopback-preempt-probe")]
@@ -210,8 +296,42 @@ fn loopback_deliver(packet: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) -> bool 
         azos_sync::preempt::set_need_resched();
         drop(azos_sync::critical_section());
     }
+    #[cfg(not(feature = "loopback-guard-canary"))]
+    loopback_drain(hart, handle);
     active.store(false, Ordering::Release);
     true
+}
+
+/// Stands in for harts on the host: which one sends, and a delivery left open on one of them.
+#[cfg(all(not(target_os = "none"), test))]
+pub(crate) mod loopback_test {
+    use super::*;
+
+    pub(crate) const HARTS: usize = LOOPBACK_HARTS;
+    pub(crate) const DRAIN_MAX: usize = LOOPBACK_DRAIN_MAX;
+
+    pub(crate) fn on_hart(hart: usize) { LOOPBACK_TEST_HART.store(hart, Ordering::Relaxed); }
+
+    /// What a send on `hart` sees while a delivery is in progress there.
+    pub(crate) fn open_delivery(hart: usize) { LOOPBACK_ACTIVE[hart].store(true, Ordering::Release); }
+
+    /// What that delivery does when it returns.
+    pub(crate) fn close_delivery(hart: usize) {
+        loopback_drain(hart, handle);
+        LOOPBACK_ACTIVE[hart].store(false, Ordering::Release);
+    }
+
+    pub(crate) fn held(hart: usize) -> usize {
+        LOOPBACK_HELD.lock().slots.iter().filter(|s| s.owner == hart).count()
+    }
+
+    pub(crate) fn hold(hart: usize, packet: &[u8]) -> bool {
+        LOOPBACK_HELD.lock().push(hart, packet, &[0; 6], &[0; 4])
+    }
+
+    pub(crate) fn drain(hart: usize, deliver: impl FnMut(&[u8], &[u8; 6], &[u8; 4])) {
+        loopback_drain(hart, deliver);
+    }
 }
 
 /// Deliver a destination equal to our own IP up the stack. Anything else resolves through ARP and returns -1 with no MAC.
@@ -297,10 +417,8 @@ fn send_flags(
 
     // An address this host owns is delivered locally, not the rest of `127.0.0.0/8`.
     // With several interfaces, a datagram to another interface's address is delivered as arriving there.
-    let owner = iface_owning(dst_ip).and_then(iface_get);
-    if (dst_ip == our_ip && *our_ip != [0, 0, 0, 0]) || owner.is_some() {
-        let (lo_mac, lo_ip) = owner.map_or((*our_mac, *our_ip), |i| (i.mac, i.ip));
-        // Depth 1. A TCP ACK over loopback would re-enter here, and nobody retries a blown stack.
+    if let Some((lo_mac, lo_ip)) = loopback_endpoint(our_mac, our_ip, dst_ip) {
+        // A TCP ACK over loopback is sent from inside the delivery of the segment it answers: `loopback_deliver` holds it.
         return if loopback_deliver(&ip_payload[..total_len], &lo_mac, &lo_ip) { 0 } else { -1 };
     }
 
@@ -521,6 +639,11 @@ pub fn iface_owning(ip: &[u8; 4]) -> Option<IfIndex> {
         t.iter().position(|i| matches!(i, Some(i) if i.attached() && i.ip == *ip))
             .map(|s| s as IfIndex + 1)
     })
+}
+
+pub(crate) fn loopback_endpoint(our_mac: &[u8; 6], our_ip: &[u8; 4], dst: &[u8; 4]) -> Option<([u8; 6], [u8; 4])> {
+    iface_owning(dst).and_then(iface_get).map(|i| (i.mac, i.ip))
+        .or_else(|| (dst == our_ip && *dst != [0; 4]).then_some((*our_mac, *our_ip)))
 }
 
 pub fn iface_by_name(name: &[u8]) -> Option<IfIndex> {
@@ -940,6 +1063,61 @@ fn forward(pkt: &[u8], in_mac: &[u8; 6], answer: bool) {
     let _ = emit(&mut frame, total, &dst, &eg, false);
 }
 
+static MARTIAN_DROPS: AtomicU32 = AtomicU32::new(0);
+
+/// Frames dropped for a source address that cannot be a peer, IPv4 and IPv6. Monotonic and never reset, so compare a delta.
+pub fn martian_drops() -> u32 {
+    MARTIAN_DROPS.load(Ordering::Relaxed)
+}
+
+pub(crate) fn note_martian_drop() {
+    MARTIAN_DROPS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The subnet broadcast of the link `our_mac` is on. `/31` and `/32` have none (RFC 3021 §3).
+fn link_broadcast(our_mac: &[u8; 6]) -> Option<[u8; 4]> {
+    let i = iface_by_mac(our_mac).and_then(iface_get)?;
+    (i.ip != [0; 4] && u32::from_be_bytes(i.mask).count_zeros() >= 2).then(|| i.broadcast())
+}
+
+/// RFC 1122 §3.2.1.3: a datagram whose source is invalid is silently discarded. A source is invalid when it is loopback (g), `0.0.0.0` (a), a broadcast (c, d), a multicast or class E address, or one of our own.
+/// `0.0.0.0` is the source of a DHCP client's request, so UDP to port 67 passes, and of a snooping switch's proxy query (RFC 4541 §2.1.1), so IGMP passes.
+fn martian_source(payload: &[u8], our_mac: &[u8; 6]) -> bool {
+    if payload.len() < IpHdr::MIN_SIZE { return false; }
+    let src = [payload[12], payload[13], payload[14], payload[15]];
+    if src == [0; 4] {
+        let ihl = (payload[0] & 0x0F) as usize * 4;
+        let to_dhcp_server = payload[9] == IP_PROTO_UDP
+            && payload.get(ihl + 2..ihl + 4) == Some(&[0, 67][..]);
+        let snooped_query = payload[9] == super::igmp::IP_PROTO_IGMP;
+        return !(to_dhcp_server || snooped_query);
+    }
+    src[0] == 127
+        || src[0] >= 224
+        || (!cfg!(feature = "martian-link-terms-canary")
+            && (iface_owning(&src).is_some() || link_broadcast(our_mac) == Some(src)))
+}
+
+/// RFC 1122 §4.2.3.10: a segment to a broadcast or multicast address is discarded. TCP is unicast only.
+fn non_unicast_dst(dst: &[u8; 4], our_mac: &[u8; 6]) -> bool {
+    *dst == [0; 4]
+        || *dst == [0xff; 4]
+        || super::igmp::is_multicast(dst)
+        || link_broadcast(our_mac) == Some(*dst)
+}
+
+/// The entry for a frame from the wire. [`handle`] also takes the packets loopback delivers, whose source is our own address, so the source check is here and not there.
+pub fn handle_wire(payload: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) {
+    if payload.first().is_some_and(|b| b >> 4 == 4)
+        && !cfg!(feature = "martian-source-canary")
+        && martian_source(payload, our_mac)
+    {
+        note_martian_drop();
+        return;
+    }
+    handle(payload, our_mac, our_ip);
+}
+
 pub fn handle(payload: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) {
     if payload.len() < IpHdr::MIN_SIZE { return; }
     let hdr = unsafe { &*(payload.as_ptr() as *const IpHdr) };
@@ -954,7 +1132,7 @@ pub fn handle(payload: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) {
     if total < ihl { return; }
 
     // No reassembly. A later fragment would be parsed as a fresh L4 header, so every fragment is dropped. DF alone is not fragmentation.
-    if hdr.is_fragment() { return; }
+    if hdr.is_fragment() && !cfg!(feature = "estop-udp-fragment-canary") { return; }
 
     // A well-formed header sums to 0xFFFF including its checksum, so the RFC 1071 complement is 0.
     if checksum(&payload[..ihl]) != 0 { return; }
@@ -991,11 +1169,15 @@ pub fn handle(payload: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) {
         }
     }
 
-    let src_ip = hdr.src;
-    let _ = (src_ip, our_mac); // suppress unused warning
+    if hdr.protocol == IP_PROTO_TCP
+        && !cfg!(feature = "tcp-non-unicast-dst-canary")
+        && non_unicast_dst(&hdr.dst, our_mac)
+    {
+        return;
+    }
 
     // After the checks above, so a filter sees only datagrams this stack would have delivered.
-    if !super::filter::ingress(&payload[..total], our_mac, our_ip) { return; }
+    if !cfg!(feature = "estop-udp-unfiltered-canary") && !super::filter::ingress(&payload[..total], our_mac, our_ip) { return; }
 
     let data = &payload[ihl..total];
     let proto = hdr.protocol;

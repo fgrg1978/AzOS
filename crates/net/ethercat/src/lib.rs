@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! EtherCAT master protocol logic (IEC 61158 type 12), pure `no_std`.
+//! EtherCAT master protocol logic (IEC 61158 type 12). `no_std` only.
 
 #![no_std]
 #![forbid(unsafe_code)]

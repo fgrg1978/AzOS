@@ -45,7 +45,7 @@ use azos_pkg::Device;
 use azos_topology::Topology;
 
 use super::azvol::{clock_ns, engine_mount, open, PartDev};
-use super::pkg_apply::{self, Applied, AppliedImage, Boot, Sink};
+use azos_ota::pkg_apply::{self, Applied, AppliedImage, Boot, Sink};
 use azos_caps::seccomp::PackageImage;
 use crate::kprintln;
 
@@ -56,11 +56,13 @@ const _: () = assert!(pkg_apply::LAUNCH_NAMES_MAX == azos_ipc::launch_cap::MAX_L
 /// `BootValidation::prior_unconfirmed` and `max_attempts`, as `ota.rs` read
 /// them: what the trial rule needs of the boot counter.
 static PRIOR_UNCONFIRMED: AtomicU32 = AtomicU32::new(0);
+static GOOD_BOOTS: AtomicU32 = AtomicU32::new(0);
 static MAX_ATTEMPTS: AtomicU32 = AtomicU32::new(azos_ota::OTA_DEFAULT_MAX_BOOT_ATTEMPTS);
 
 /// Record the boot counter. Called by the OTA boot validation, which runs
 /// before the topology is installed.
-pub(super) fn note_boot(prior_unconfirmed: u32, max_attempts: u32) {
+pub(super) fn note_boot(prior_unconfirmed: u32, max_attempts: u32, good: u32) {
+    GOOD_BOOTS.store(good, Ordering::Release);
     PRIOR_UNCONFIRMED.store(prior_unconfirmed, Ordering::Release);
     MAX_ATTEMPTS.store(max_attempts, Ordering::Release);
 }
@@ -157,10 +159,12 @@ fn judge<R>(floor: u32, f: impl FnOnce(&Boot<'_>) -> R) -> R {
     let boot = Boot {
         device: Device::this(&api).with_epoch_floor(floor),
         now_ns: clock_ns(),
+        good: GOOD_BOOTS.load(Ordering::Acquire),
         prior_unconfirmed: PRIOR_UNCONFIRMED.load(Ordering::Acquire),
         max_attempts: MAX_ATTEMPTS.load(Ordering::Acquire),
         sec_floor_enforce: cfg!(feature = "pkg-sec-floor"),
         marks: &marks,
+        shipped: azos_caps::seccomp::is_shipped_digest,
     };
     f(&boot)
 }
@@ -244,7 +248,7 @@ fn bind(images: &[AppliedImage]) -> usize {
     let Some(topo) = azos_topology::get() else { return 0 };
     let mut table: Vec<PackageImage> = Vec::new();
     for im in images {
-        if azos_caps::seccomp::image_for_digest(&im.sha256).is_some() {
+        if azos_caps::seccomp::is_shipped_digest(&im.sha256) {
             kprintln!("[PKG] {} carries a shipped program: its shipped binding stands", core::str::from_utf8(&im.name).unwrap_or("?"));
             continue;
         }
@@ -271,6 +275,7 @@ fn bind(images: &[AppliedImage]) -> usize {
         table.push(PackageImage {
             digest: im.sha256,
             package: im.package,
+            owner: im.owner,
             below_floor: im.below_floor,
             profile: azos_caps::seccomp::package_profile(image, ifaces),
         });

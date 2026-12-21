@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Spec vectors: entries, commands and records, as the specifications lay
-//! them out.
+//! Spec vectors: entries, commands and records, as the specifications lay them out.
 
 use azos_dma::Direction;
 use azos_iommu::pgtable::{Perm, PtFormat, PtKind};
@@ -11,21 +10,16 @@ const RW: Perm = Perm { read: true, write: true };
 const RO: Perm = Perm { read: true, write: false };
 const WO: Perm = Perm { read: false, write: true };
 
-// ---------------------------------------------------------------------
-// I/O page-table entries
-// ---------------------------------------------------------------------
 
 #[test]
 fn riscv_pte_vectors() {
     let f = PtFormat::new(PtKind::RiscvSv, 3);
-    // PPN = 0x80001000 >> 12 = 0x80001, at bits 53:10 -> 0x80001 << 10 = 0x2000_0400.
-    // Flags: V 0x01, R 0x02, W 0x04, U 0x10, A 0x40, D 0x80.
+    // PPN = 0x80001000 >> 12 = 0x80001, at bits 53:10 -> 0x80001 << 10 = 0x2000_0400. Flags: V 0x01, R 0x02, W 0x04, U 0x10, A
+    // 0x40, D 0x80.
     assert_eq!(f.leaf_entry(0x8000_1000, RW), 0x2000_0400 | 0x01 | 0x02 | 0x04 | 0x10 | 0x40 | 0x80);
     assert_eq!(f.leaf_entry(0x8000_1000, RW), 0x2000_04D7);
     assert_eq!(f.leaf_entry(0x8000_1000, RO), 0x2000_04D3);
-    // W without R is a reserved encoding: write-only is granted read-write.
     assert_eq!(f.leaf_entry(0x8000_1000, WO), 0x2000_04D7);
-    // A pointer to a table: PPN and V, no R/W/X.
     assert_eq!(f.table_entry(0x8020_0000, 1), (0x80200 << 10) | 1);
     assert_eq!(f.table_entry(0x8020_0000, 1), 0x2008_0001);
     assert!(f.is_present(0x2008_0001));
@@ -38,17 +32,14 @@ fn riscv_pte_vectors() {
 #[test]
 fn arm_lpae_descriptor_vectors() {
     let f = PtFormat::new(PtKind::ArmLpae, 4);
-    // Page descriptor: bits 1:0 = 0b11 (3); AttrIndx 4:2 = 0; AP[1] (bit 6,
-    // 0x40) lets unprivileged transactions in; SH 9:8 = 0b11 (0x300); AF
-    // bit 10 (0x400); nG bit 11 (0x800); PXN bit 53 and UXN bit 54.
+    // Page descriptor: bits 1:0 = 0b11 (3); AttrIndx 4:2 = 0; AP[1] (bit 6, 0x40) lets unprivileged transactions in; SH 9:8 =
+    // 0b11 (0x300); AF bit 10 (0x400); nG bit 11 (0x800); PXN bit 53 and UXN bit 54.
     let xn = (1u64 << 53) | (1 << 54);
     assert_eq!(xn, 0x0060_0000_0000_0000);
     assert_eq!(f.leaf_entry(0x8000_1000, RW), 0x8000_1000 | 0x3 | 0x40 | 0x300 | 0x400 | 0x800 | xn);
     assert_eq!(f.leaf_entry(0x8000_1000, RW), 0x0060_0000_8000_1F43);
-    // AP[2] (bit 7, 0x80) makes it read-only.
     assert_eq!(f.leaf_entry(0x8000_1000, RO), 0x0060_0000_8000_1FC3);
     assert_eq!(f.leaf_entry(0x8000_1000, WO), 0x0060_0000_8000_1F43);
-    // Table descriptor: address and 0b11.
     assert_eq!(f.table_entry(0x8020_0000, 2), 0x8020_0003);
     assert!(f.is_present(0x8020_0003));
     assert!(!f.is_upper_leaf(0x8020_0003));
@@ -59,12 +50,10 @@ fn arm_lpae_descriptor_vectors() {
 #[test]
 fn vtd_second_level_entry_vectors() {
     let f = PtFormat::new(PtKind::Vtd, 4);
-    // R bit 0, W bit 1, address bits 51:12; no other bit set.
     assert_eq!(f.leaf_entry(0x8000_1000, RW), 0x8000_1003);
     assert_eq!(f.leaf_entry(0x8000_1000, RO), 0x8000_1001);
     assert_eq!(f.leaf_entry(0x8000_1000, WO), 0x8000_1002);
     assert_eq!(f.table_entry(0x8020_0000, 1), 0x8020_0003);
-    // Present means R or W; bit 7 (SP) in an upper table is a superpage.
     assert!(f.is_present(0x8000_1002));
     assert!(!f.is_present(0x8000_1000));
     assert!(f.is_upper_leaf(0x8020_0083));
@@ -78,11 +67,10 @@ fn amd_vi_entry_vectors() {
     assert_eq!(f.leaf_entry(0x8000_1000, RW), 0x6000_0000_8000_1001);
     assert_eq!(f.leaf_entry(0x8000_1000, RO), 0x2000_0000_8000_1001);
     assert_eq!(f.leaf_entry(0x8000_1000, WO), 0x4000_0000_8000_1001);
-    // A table entry carries PR, IR, IW and NextLevel (bits 11:9) = the AMD
-    // level of the table it points at (leaf table = 1): child_level 0 -> 1.
+    // A table entry carries PR, IR, IW and NextLevel (bits 11:9) = the AMD level of the table it points at (leaf table = 1):
+    // child_level 0 -> 1.
     assert_eq!(f.table_entry(0x8020_0000, 0), 0x6000_0000_8020_0201);
     assert_eq!(f.table_entry(0x8020_0000, 2), 0x6000_0000_8020_0601);
-    // NextLevel 0 or 7 in an upper table is a leaf / default-size page.
     assert!(f.is_upper_leaf(0x6000_0000_8020_0001));
     assert!(f.is_upper_leaf(0x6000_0000_8020_0E01));
     assert!(!f.is_upper_leaf(0x6000_0000_8020_0601));
@@ -95,9 +83,6 @@ fn directions_ask_for_the_permission_the_device_needs() {
     assert_eq!(Perm::of(Direction::Bidirectional), RW);
 }
 
-// ---------------------------------------------------------------------
-// RISC-V IOMMU
-// ---------------------------------------------------------------------
 
 #[test]
 fn riscv_device_context_vectors() {
@@ -108,17 +93,13 @@ fn riscv_device_context_vectors() {
     assert_eq!(sv39.fsc, 0x8000_0000_0008_0200);
     let sv48 = riscv::DeviceContext::encode(DomainMode::Translate { root_pa: 0x8020_0000 }, 4, 5);
     assert_eq!(sv48.fsc, 0x9000_0000_0008_0200);
-    // Bypass: valid, first stage Bare.
     let bypass = riscv::DeviceContext::encode(DomainMode::Bypass, 3, 0);
     assert_eq!((bypass.tc, bypass.ta, bypass.fsc), (1, 0, 0));
-    // Block: not valid.
     let block = riscv::DeviceContext::encode(DomainMode::Block, 3, 0);
     assert!(!block.is_valid());
     assert_eq!(block.decode_mode(), Some(DomainMode::Block));
-    // Round trips.
     assert_eq!(sv39.decode_mode(), Some(DomainMode::Translate { root_pa: 0x8020_0000 }));
     assert_eq!(bypass.decode_mode(), Some(DomainMode::Bypass));
-    // The base format is four dwords, the extended one eight.
     assert_eq!(sv39.to_dwords(false).1, 4);
     assert_eq!(sv39.to_dwords(true).1, 8);
     assert_eq!(sv39.to_dwords(true).0[3], sv39.fsc);
@@ -143,8 +124,7 @@ fn riscv_command_vectors() {
     assert_eq!(riscv::cmd_iodir_inval_ddt(0x18), [0x0000_1802_0000_0003, 0]);
     // IOFENCE.C: opcode 2, PR bit 12 (0x1000), PW bit 13 (0x2000).
     assert_eq!(riscv::cmd_iofence(), [0x3002, 0]);
-    // IOTINVAL.VMA: opcode 1, func 0, PSCV bit 32, PSCID 31:12; no address
-    // or guest scope.
+    // IOTINVAL.VMA: opcode 1, func 0, PSCV bit 32, PSCID 31:12; no address or guest scope.
     assert_eq!(riscv::cmd_iotinval_vma_pscid(0x18), [0x1_0001_8001, 0]);
 }
 
@@ -173,53 +153,44 @@ fn riscv_fault_causes_classify() {
     assert_eq!(k(5), FaultKind::Other(5), "a plain access fault is not a page-table fault");
 }
 
-// ---------------------------------------------------------------------
-// SMMUv3
-// ---------------------------------------------------------------------
 
 #[test]
 fn smmu_ste_vectors() {
-    // Bypass: V bit 0, Config bits 3:1 = 0b100 -> 1 | 4<<1 = 9; dword 1 SHCFG
-    // bits 45:44 = 0b01 (use incoming attributes) -> 1<<44.
+    // Bypass: V bit 0, Config bits 3:1 = 0b100 -> 1 | 4<<1 = 9; dword 1 SHCFG bits 45:44 = 0b01 (use incoming attributes) ->
+    // 1<<44.
     let b = smmuv3::encode_ste(DomainMode::Bypass, 0);
     assert_eq!(b[0], 0x9);
     assert_eq!(b[1], 0x0000_1000_0000_0000);
     assert!(b[2..].iter().all(|w| *w == 0));
-    // Stage 1 translate: Config = 0b101 -> 1 | 5<<1 = 0xb, S1ContextPtr 51:6
-    // = the CD's address; dword 1: S1DSS 1:0 = 2, S1CIR 3:2 = 1 (0x4), S1COR
-    // 5:4 = 1 (0x10), S1CSH 7:6 = 3 (0xc0), SHCFG 1<<44.
+    // Stage 1 translate: Config = 0b101 -> 1 | 5<<1 = 0xb, S1ContextPtr 51:6 = the CD's address; dword 1: S1DSS 1:0 = 2, S1CIR
+    // 3:2 = 1 (0x4), S1COR 5:4 = 1 (0x10), S1CSH 7:6 = 3 (0xc0), SHCFG 1<<44.
     let t = smmuv3::encode_ste(DomainMode::Translate { root_pa: 0x8020_0000 }, 0x8010_0000);
     assert_eq!(t[0], 0x8010_000b);
     assert_eq!(t[1], 0x0000_1000_0000_00d6);
-    // Block: all zero (V clear).
     assert_eq!(smmuv3::encode_ste(DomainMode::Block, 0), [0; 8]);
 }
 
 #[test]
 fn smmu_ste_with_stage_two_vectors() {
-    // The host's VTCR_EL2 for a 40-bit IPA, 4 KiB granule, start level 1 (SL0 =
-    // 1), write-back inner-shareable walks, PS = 40-bit: T0SZ 24, SL0 1<<6,
-    // IR0 1<<8, OR0 1<<10, SH0 3<<12, TG0 0, PS 2<<16 = 0x2_3558.
+    // The host's VTCR_EL2 for a 40-bit IPA, 4 KiB granule, start level 1 (SL0 = 1), write-back inner-shareable walks, PS =
+    // 40-bit: T0SZ 24, SL0 1<<6, IR0 1<<8, OR0 1<<10, SH0 3<<12, TG0 0, PS 2<<16 = 0x2_3558.
     let vtcr = 24 | 1 << 6 | 1 << 8 | 1 << 10 | 3 << 12 | 2 << 16;
     assert_eq!(vtcr, 0x2_3558);
-    // Stage 2 only (Config 6 -> 1 | 6<<1 = 0xd; SHCFG incoming 1<<44). Dword 2:
-    // VTCR at 50:32, S2AA64 bit 51, S2PTW bit 54, S2R bit 58; dword 3: S2TTB
-    // 51:4 = the root.
+    // Stage 2 only (Config 6 -> 1 | 6<<1 = 0xd; SHCFG incoming 1<<44). Dword 2: VTCR at 50:32, S2AA64 bit 51, S2PTW bit 54, S2R
+    // bit 58; dword 3: S2TTB 51:4 = the root.
     let s2 = smmuv3::encode_ste_s2(vtcr, 0x4010_0000, 0);
     assert_eq!(s2[0], 0xd);
     assert_eq!(s2[1], 1 << 44);
     assert_eq!(s2[2], 0x2_3558u64 << 32 | 1 << 51 | 1 << 54 | 1 << 58);
     assert_eq!(s2[3], 0x4010_0000);
     assert!(s2[4..].iter().all(|w| *w == 0));
-    // Nested (Config 7 -> 1 | 7<<1 = 0xf), S1ContextPtr 51:6 the descriptor, the
-    // stage-1 half of dword 1 as the stage-1-only entry has it.
+    // Nested (Config 7 -> 1 | 7<<1 = 0xf), S1ContextPtr 51:6 the descriptor, the stage-1 half of dword 1 as the stage-1-only
+    // entry has it.
     let n = smmuv3::encode_ste_s2(vtcr, 0x4010_0000, 0x8010_0000);
     assert_eq!(n[0], 0x8010_000f);
     assert_eq!(n[1], 0x0000_1000_0000_00d6);
     assert_eq!(n[2..], s2[2..]);
-    // The root is a 4 KiB-aligned address inside 51:4; nothing else of it leaks in.
     assert_eq!(smmuv3::encode_ste_s2(vtcr, !0, 0)[3], 0x000f_ffff_ffff_fff0);
-    // No stage-2 entry is a bypass (Config 4) or aborts (V clear).
     for cd in [0, 0x8010_0000] {
         let e = smmuv3::encode_ste_s2(vtcr, 0x4010_0000, cd);
         assert_eq!(e[0] & 1, 1);
@@ -237,16 +208,13 @@ fn smmu_stage_two_invalidation_commands() {
 
 #[test]
 fn smmu_cd_vector() {
-    // 4 levels from a 48-bit input: T0SZ = 64 - 48 = 16 (0x10); IRGN0 = 1
-    // (<<8 = 0x100); ORGN0 = 1 (<<10 = 0x400); SH0 = 3 (<<12 = 0x3000);
-    // EPD1 bit 30; V bit 31; IPS = 5 (48-bit) at 34:32; AA64 bit 41; R 45;
-    // A 46; ASET 47; ASID = 1 at 63:48.
+    // 4 levels from a 48-bit input: T0SZ = 64 - 48 = 16 (0x10); IRGN0 = 1 (<<8 = 0x100); ORGN0 = 1 (<<10 = 0x400); SH0 = 3 (<<12
+    // = 0x3000); EPD1 bit 30; V bit 31; IPS = 5 (48-bit) at 34:32; AA64 bit 41; R 45; A 46; ASET 47; ASID = 1 at 63:48.
     let cd = smmuv3::encode_cd(0x8020_0000, 4, 5, 1);
     assert_eq!(cd[0], 0x0001_E205_C000_3510);
     assert_eq!(cd[1], 0x8020_0000, "TTB0");
     assert_eq!(cd[2], 0, "TTB1 unused");
     assert_eq!(cd[3], 0xff, "MAIR attribute 0: normal write-back");
-    // Three levels: T0SZ = 64 - 39 = 25 (0x19).
     assert_eq!(smmuv3::encode_cd(0x8020_0000, 3, 5, 1)[0] & 0x3f, 25);
 }
 
@@ -255,18 +223,15 @@ fn smmu_command_vectors() {
     // CFGI_STE: opcode 0x03 in 7:0, StreamID in 63:32; dword 2 bit 0 = Leaf.
     assert_eq!(smmuv3::cmd_cfgi_ste(0x18), [0x18_0000_0003, 1]);
     assert_eq!(smmuv3::cmd_cfgi_all(), [0x04, 31]);
-    // CFGI_CD_ALL: opcode 0x06, StreamID in 63:32.
     assert_eq!(smmuv3::cmd_cfgi_cd_all(0x18), [0x18_0000_0006, 0]);
     assert_eq!(smmuv3::cmd_tlbi_nsnh_all(), [0x30, 0]);
     assert_eq!(smmuv3::cmd_tlbi_nh_asid(1), [0x0001_0000_0000_0011, 0]);
-    // CMD_SYNC: opcode 0x46, CS bits 13:12 = 2 (SEV).
     assert_eq!(smmuv3::cmd_sync(), [0x2046, 0]);
 }
 
 #[test]
 fn smmu_event_record_vector() {
-    // dword 0: event 0x10 (F_TRANSLATION) in 7:0, StreamID 0x18 in 63:32;
-    // the input address is dword 2 (byte 16).
+    // dword 0: event 0x10 (F_TRANSLATION) in 7:0, StreamID 0x18 in 63:32; the input address is dword 2 (byte 16).
     let mut raw = [0u8; 32];
     raw[0..8].copy_from_slice(&0x0000_0018_0000_0010u64.to_le_bytes());
     raw[16..24].copy_from_slice(&0x8000_1000u64.to_le_bytes());
@@ -289,30 +254,24 @@ fn smmu_events_classify() {
     assert_eq!(k(0x12), FaultKind::Other(0x12), "F_ACCESS");
 }
 
-// ---------------------------------------------------------------------
-// VT-d
-// ---------------------------------------------------------------------
 
 #[test]
 fn vtd_table_entry_vectors() {
     // Root entry: P bit 0, context-table pointer 63:12.
     assert_eq!(vtd::root_entry(0x8030_0000), [0x8030_0001, 0]);
-    // Context entry, translate: P, TT (3:2) = 0, SLPTPTR 63:12; high: AW (2:0)
-    // = 2 (48-bit), DID (23:8) = 2 -> 2 | 2<<8 = 0x202.
+    // Context entry, translate: P, TT (3:2) = 0, SLPTPTR 63:12; high: AW (2:0) = 2 (48-bit), DID (23:8) = 2 -> 2 | 2<<8 = 0x202.
     assert_eq!(
         vtd::context_entry(DomainMode::Translate { root_pa: 0x8020_0000 }, 2, 2),
         [0x8020_0001, 0x202]
     );
     // Pass-through: TT = 2 -> 2<<2 = 8, plus P; no page-table pointer.
     assert_eq!(vtd::context_entry(DomainMode::Bypass, 2, 1), [0x9, 0x102]);
-    // Block: not present.
     assert_eq!(vtd::context_entry(DomainMode::Block, 2, 1), [0, 0]);
 }
 
 #[test]
 fn vtd_capability_decoding() {
-    // IRO (ECAP 17:8) = 0x100 -> IOTLB registers at 0x100*16, the IOTLB
-    // invalidate register 8 bytes in.
+    // IRO (ECAP 17:8) = 0x100 -> IOTLB registers at 0x100*16, the IOTLB invalidate register 8 bytes in.
     assert_eq!(vtd::iotlb_reg(0x100 << 8), 0x1008);
     // FRO (CAP 33:24) = 0x20 -> fault recording at 0x200; NFR (CAP 47:40) = 0 -> 1 register.
     assert_eq!(vtd::frcd_base(0x20 << 24), 0x200);
@@ -326,8 +285,7 @@ fn vtd_capability_decoding() {
 
 #[test]
 fn vtd_fault_record_vector() {
-    // Low qword: FI 63:12 = the page address. High qword: SID 15:0, FR
-    // 39:32, F bit 63.
+    // Low qword: FI 63:12 = the page address. High qword: SID 15:0, FR 39:32, F bit 63.
     let rec = vtd::FaultRecord::decode(0x8000_1000, 0x8000_0005_0000_0018).unwrap();
     assert_eq!((rec.reason, rec.source_id, rec.page_addr), (5, 0x18, 0x8000_1000));
     assert_eq!(rec.encode(), (0x8000_1000, 0x8000_0005_0000_0018));
@@ -348,42 +306,35 @@ fn vtd_reasons_classify() {
     assert_eq!(k(7), FaultKind::Other(7));
 }
 
-// ---------------------------------------------------------------------
-// AMD-Vi
-// ---------------------------------------------------------------------
 
 #[test]
 fn amd_dte_vectors() {
-    // Translate, 4 levels: V bit 0, TV bit 1, Mode (11:9) = 4 -> 0x800, root
-    // 51:12, IR bit 61, IW bit 62; qword 1 DomainID; qword 2 IntCtl (61:60)
-    // = 01b -> bit 60.
-    let t = amdvi::encode_dte(DomainMode::Translate { root_pa: 0x8020_0000 }, 4, 2);
+    // Translate, 4 levels: V bit 0, TV bit 1, Mode (11:9) = 4 -> 0x800, root 51:12, IR bit 61, IW bit 62; qword 1 DomainID; qword
+    // 2 IntCtl (61:60) = 01b -> bit 60.
+    let t = amdvi::encode_dte(DomainMode::Translate { root_pa: 0x8020_0000 }, 4, 2, 0x8000_1000);
     assert_eq!(t, [0x6000_0000_8020_0803, 2, 1 << 60, 0]);
-    // Pass-through: translation valid, Mode 0.
-    assert_eq!(amdvi::encode_dte(DomainMode::Bypass, 4, 1), [0x6000_0000_0000_0003, 1, 1 << 60, 0]);
-    // Block: V (bit 0) and TV (bit 1) with Mode 0 and IR/IW (61, 62) clear =
-    // translation off, no access; an all-zero DTE would pass DMA through.
-    assert_eq!(amdvi::encode_dte(DomainMode::Block, 4, 1), [0x3, 0, 0, 0]);
+    assert_eq!(amdvi::encode_dte(DomainMode::Bypass, 4, 1, 0x8000_1000), [0x6000_0000_0000_0003, 1, 1 << 60, 0]);
+    // Block: V and TV with Mode 4 over a page of zeros, IR/IW (61, 62) clear: no present entry, so every access faults. Mode 0
+    // would pass through in QEMU, and an all-zero DTE passes DMA through on every unit.
+    assert_eq!(amdvi::encode_dte(DomainMode::Block, 4, 1, 0x8000_1000), [0x8000_1803, 0, 0, 0]);
 }
 
 #[test]
 fn amd_command_vectors() {
-    // Each command is four dwords; here as two qwords. The opcode is bits
-    // 31:28 of dword 1 = bits 63:60 of the first qword.
+    // Each command is four dwords; here as two qwords. The opcode is bits 31:28 of dword 1 = bits 63:60 of the first qword.
     assert_eq!(amdvi::cmd_inv_dev_entry(0x18), [0x2000_0000_0000_0018, 0]);
     assert_eq!(amdvi::cmd_inv_all(), [0x8000_0000_0000_0000, 0]);
-    // COMPLETION_WAIT, store 5 at 0x8000_1000: dword 0 = address 31:3 | S;
-    // dword 1 = address 51:32 | opcode 1 << 28; dwords 2-3 = the data.
+    // COMPLETION_WAIT, store 5 at 0x8000_1000: dword 0 = address 31:3 | S; dword 1 = address 51:32 | opcode 1 << 28; dwords 2-3 =
+    // the data.
     assert_eq!(amdvi::cmd_completion_wait(0x8000_1000, 5), [0x1000_0000_8000_1001, 5]);
-    // INVALIDATE_IOMMU_PAGES for domain 2: dword 1 = domain | opcode 3 << 28;
-    // dwords 2-3 = address 0x7fff_ffff_ffff_f000 with S (bit 0) and PDE (bit 1).
+    // INVALIDATE_IOMMU_PAGES for domain 2: dword 1 = domain | opcode 3 << 28; dwords 2-3 = address 0x7fff_ffff_ffff_f000 with S
+    // (bit 0) and PDE (bit 1).
     assert_eq!(amdvi::cmd_inv_pages_all(2), [0x3000_0002_0000_0000, 0x7fff_ffff_ffff_f003]);
 }
 
 #[test]
 fn amd_event_vector() {
-    // Dword 0: DeviceID 15:0; dword 1 bits 31:28: event type 2 (IO_PAGE_FAULT);
-    // dwords 2-3: the address.
+    // Dword 0: DeviceID 15:0; dword 1 bits 31:28: event type 2 (IO_PAGE_FAULT); dwords 2-3: the address.
     let rec = amdvi::EventRecord::decode(0x2000_0000_0000_0018, 0x8000_1000);
     assert_eq!((rec.event_type, rec.device_id, rec.address), (2, 0x18, 0x8000_1000));
     assert_eq!(rec.encode(), (0x2000_0000_0000_0018, 0x8000_1000));
@@ -393,9 +344,6 @@ fn amd_event_vector() {
     assert_eq!(bad.kind, FaultKind::BadDeviceEntry);
 }
 
-// ---------------------------------------------------------------------
-// Register offsets, as the specifications and the Linux headers list them
-// ---------------------------------------------------------------------
 
 #[test]
 fn register_offsets_and_bits_match_the_specifications() {

@@ -1,31 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Ring-3 virtio-rng driver: the host of `crates/drivers/virtio-rng`, built
-//! into the image when Kconfig `DRV_VIRTIO_RNG_PLACEMENT` is `ring3`, the
-//! kernel then leaving the device unbound.
-//!
-//! Started at boot by the component manager (its row's `start = true`) with
-//! the capabilities of its row, `RNGDRV.ELF`: the device `virtio:4`'s
-//! registers (`mmio.virtio:4`, READ|WRITE) and line (`irq.virtio:4`), the
-//! `entropy` endpoint with `WRITE`, and the public introspection region, in
-//! which it finds the device's bus handle and line. It
-//!
-//! 1. maps the registers (`DOMAIN_MMIO_MAP`);
-//! 2. makes one physically contiguous memory object for the request queue
-//!    and the buffer the device writes, maps it, and binds it to the device
-//!    (`DEVICE_DMA_MAP`): the device is given that object's bus address and
-//!    reaches nothing else (behind an IOMMU, nothing else at all);
-//! 3. binds the device's line to a port (`PORT_SRC_IRQ`);
-//! 4. reads 64 bytes at its start and every `DRV_VIRTIO_RNG_FEED_S` seconds:
-//!    a request, the interrupt, the device's interrupt acknowledged, the line
-//!    acknowledged (`DEVICE_IRQ_ACK`), the bytes fed to the pool.
-//!
-//! A device whose interrupt does not come within a second ends the driver
-//! (exit 1): its row's supervisor restarts it, and the kernel, at the exit,
-//! resets the device before the object's pages leave its domain.
+//! Bring-up maps registers and binds the queue and buffer object before enabling IRQ delivery.
+//! On timeout the supervisor restarts the driver. Exit resets the device before the DMA pages leave its domain.
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 use azos_abi::cap::CapPerms;
 use azos_drvkit::Window;
@@ -33,11 +16,9 @@ use azos_inspect_lib::Inspector;
 use azos_libsys as sys;
 use azos_virtio_rng::{Layout, Rng, BUF_BYTES, QUEUE_ENTRIES};
 
-/// The key the line's events carry.
 const IRQ_KEY: u64 = 0x524e_4744;
-/// How long a read may take before the device is given up on.
+/// Maximum time in nanoseconds before giving up on a read.
 const ANSWER_NS: u64 = 1_000_000_000;
-/// The device, by what the bus says it is.
 const IDENTITY: &[u8] = b"virtio:4";
 
 fn fail(why: &[u8]) -> ! {
@@ -50,8 +31,7 @@ fn fail(why: &[u8]) -> ! {
     sys::exit(1);
 }
 
-/// The bus handle and the line of the first `virtio:4` device in the
-/// introspection tree's `devices/`.
+/// Find the first `virtio:4` bus handle and line in public introspection under `devices/`.
 fn find_device() -> Option<(u32, u32)> {
     let m = sys::inspect_map(azos_abi::cap::SHM_INSPECT_PUBLIC).ok()?;
     // SAFETY: the mapping lives as long as the task, read-only, and the kernel
@@ -60,10 +40,8 @@ fn find_device() -> Option<(u32, u32)> {
     tree.device(IDENTITY)
 }
 
-/// One read: the request, then its interrupt (an event on the port: one
-/// taken before the wait is queued, not lost), then the bytes. `None`: no
-/// interrupt in time. The used ring is read only after an interrupt, so a
-/// line that does not deliver is a failure here, not a read that polls on.
+/// An interrupt posted before the wait is queued. Read the used ring only after delivery.
+/// Return `None` on timeout without polling the ring.
 fn read(
     rng: &mut Rng<Window, Window>,
     port: &sys::Cap<sys::targets::Port>,
@@ -79,8 +57,7 @@ fn read(
         if ev.source_type != sys::PORT_EVENT_IRQ || ev.key != IRQ_KEY {
             continue;
         }
-        // The device's cause first, so its line is low when the kernel's
-        // mask on it is lifted.
+        // Clear the device cause before the kernel unmasks the line.
         rng.ack_interrupt();
         let _ = sys::device::irq_ack(line);
         if let Some(n) = rng.complete() {
@@ -141,7 +118,7 @@ pub extern "C" fn _start() -> ! {
             fail(b"no answer from the device")
         };
         let fed = sys::dev::entropy_feed(entropy, &buf[..n]);
-        // The bytes were entropy in this frame: not left behind.
+        // Clear the returned entropy so the sample does not remain in this stack frame.
         // SAFETY: a valid, aligned `&mut [u8; N]`; volatile so it is not elided.
         unsafe { core::ptr::write_volatile(&mut buf, [0; BUF_BYTES]) };
         if fed.is_err() {
@@ -150,7 +127,6 @@ pub extern "C" fn _start() -> ! {
         feeds = feeds.saturating_add(1);
         match feeds {
             1 => sys::println(b"[rngdrv] fed the pool from the device (DMA through the object, interrupt by port)"),
-            // The third: the line was acknowledged and delivered again twice.
             3 => sys::println(b"[rngdrv] fed the pool 3 times"),
             _ => {}
         }

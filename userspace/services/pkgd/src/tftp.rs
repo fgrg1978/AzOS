@@ -1,31 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The development package source of the installer: a signed package fetched
-//! over TFTP from the development host.
-//!
-//! `Packages::fetch` reads `/fat/PKG/SOURCE.CFG` and hands the rows to a
-//! [`Remote`]. In a production build that is HTTPS to a pinned server
-//! (`azos_tls::remote`). In a development build (Kconfig `PKG_FETCH_TFTP`, which
-//! needs `BUILD_TYPE_DEV`) the same file may instead name a TFTP server, which
-//! is what a developer has running on the host (`tools/dev/tftp_serve.py`, QEMU's
-//! `-netdev user,tftp=DIR` at 10.0.2.2):
-//!
-//! ```text
-//! tftp=10.0.2.2         # the server's IPv4 address, optionally :port (default 69)
-//! file=acme-vision.pkg  # what to read
-//! ```
-//!
-//! TFTP authenticates nothing, and does not need to: this source only
-//! delivers bytes. What the installer does with them does not depend on how
-//! they came -- the package is installed because its own signature verifies
-//! against the signers of the device's signed topology, so a package fetched
-//! this way has no more authority than one placed on the disk, and a forged one
-//! is refused and journalled like any other (`tests/host/pkg-tests`,
-//! `tftp_source`).
-//!
-//! The socket is `std::net::UdpSocket`, the warrant `PKGD.ELF`'s seccomp
-//! profile already grants for its HTTPS dial (the UDP ops of the socket
-//! layer); this module adds no authority. The protocol is `azos_tftp`'s.
+//! Development fetch for a `tftp=` source. The installer verifies the downloaded package against the
+//! signed topology and applies its usual admission checks.
+//! The existing `PKGD.ELF` seccomp profile permits the UDP socket operations.
 
 use std::cell::RefCell;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
@@ -41,8 +18,7 @@ const WAIT: Duration = Duration::from_millis(250);
 const RESEND_AFTER: u32 = 4;
 /// Resends in a row, without a block arriving, before the fetch gives up.
 const MAX_RESENDS: u32 = 8;
-/// Waits beyond one per block (and a few repeats of each) that a whole fetch
-/// may spend on the silences of a lossy path.
+/// Extra waits for silence on a lossy path, past a few tries per block.
 const SLACK_POLLS: u32 = 2_000;
 /// How long the whole fetch may take, from the request to the last block.
 const TOTAL: Duration = Duration::from_secs(120);
@@ -74,9 +50,7 @@ fn rows_of(text: &[u8]) -> Option<impl Iterator<Item = (usize, &str)>> {
     Some(text.lines().enumerate().map(|(i, l)| (i + 1, l.split('#').next().unwrap_or("").trim())).filter(|(_, l)| !l.is_empty()))
 }
 
-/// Do the rows of `SOURCE.CFG` name a TFTP source? Only the presence of the
-/// `tftp` key decides it: a mistake in the rest is [`Source::parse`]'s to
-/// report, not a reason to try another transport.
+/// Select TFTP when the UTF-8 rows contain a `tftp` key. [`Source::parse`] validates the selected source.
 pub fn is_tftp(text: &[u8]) -> bool {
     rows_of(text).is_some_and(|mut rows| rows.any(|(_, l)| l.split_once('=').is_some_and(|(k, _)| k.trim() == "tftp")))
 }
@@ -111,8 +85,7 @@ impl Source {
                     )
                 }
                 "file" => {
-                    // One word of printable ASCII that fits the request packet:
-                    // no space, no NUL, nothing that is not a name.
+                    // A non-empty printable ASCII name with no space, short enough for one request.
                     let ok = !value.is_empty() && value.len() <= TFTP_MAX_FILENAME_BYTES && value.bytes().all(|b| b.is_ascii_graphic());
                     file = Some(ok.then(|| value.to_owned()).ok_or(RowError::Value("file"))?)
                 }
@@ -123,10 +96,8 @@ impl Source {
     }
 }
 
-/// The fetch loop's datagram socket: a `std::net::UdpSocket`, bound to an
-/// ephemeral port and NOT connected (the server replies from a port of its own
-/// choosing), whose every wait for a datagram is [`WAIT`] and which gives up
-/// altogether at `end`.
+/// The socket stays unconnected so the server can reply from its own port.
+/// Each receive has a [`WAIT`] timeout. No new receive starts after `end`.
 struct StdUdp {
     sock: RefCell<Option<UdpSocket>>,
     end: Instant,
@@ -155,8 +126,7 @@ impl UdpTransport for StdUdp {
     }
 
     fn recvfrom(&self, _sock: i32, buf: &mut [u8], src_ip: &mut [u8; 4], src_port: &mut u16) -> i32 {
-        // Past the deadline nothing is waited for: the loop sees silence and
-        // gives up after its resends, at once.
+        // Past the deadline, do not wait. The loop sees silence and stops after its resends.
         if Instant::now() >= self.end {
             return -1;
         }
@@ -176,7 +146,7 @@ impl UdpTransport for StdUdp {
 
 /// A [`Remote`] over TFTP, with the time a whole fetch may take.
 pub struct TftpRemote {
-    /// From the request to the last block (the host suite shortens it).
+    /// From the request to the last block. A caller may set a shorter cap.
     pub total: Duration,
 }
 
@@ -216,19 +186,15 @@ impl TftpRemote {
             TftpFetchError::Encode(_) => FetchErr::Rows,
             TftpFetchError::BufferOverflow => FetchErr::TooLarge,
             TftpFetchError::SocketBindFailed | TftpFetchError::SendFailed | TftpFetchError::NoReply => FetchErr::Connect,
-            // The server refused (no such file, access violation): an answer
-            // that is not the package.
+            // The server refused (no such file, access violation), not a package.
             TftpFetchError::ServerError(_) => FetchErr::Status,
             TftpFetchError::OutOfOrderBlock { .. } | TftpFetchError::PollBudgetExhausted => FetchErr::Io,
         })
     }
 }
 
-/// The installer's package source: HTTPS to a pinned server, and, when `TFTP`
-/// (Kconfig `PKG_FETCH_TFTP`, a development build), TFTP when the rows name a
-/// `tftp` server. A production build compiles the TFTP branch out: a `tftp=`
-/// row is then an HTTPS source with an unknown key, which is refused as a
-/// source that is not one.
+/// HTTPS, and TFTP when `TFTP` (`PKG_FETCH_TFTP`) is set and the rows name a server.
+/// With `TFTP` false, a `tftp=` row is an unknown key and is refused.
 pub struct Sources<H: Remote, const TFTP: bool> {
     pub https: H,
     pub tftp: TftpRemote,

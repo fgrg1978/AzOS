@@ -1,30 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `why crash [TID]`: the minidump of a ring-3 task a fault killed.
-//!
-//! The kernel leaves `CRASHn.DMP` in the root of the first write tree the
-//! faulting Domain holds (`kernel/src/trap/crash.rs`); this reads the same
-//! names in each directory a write tree can be (`crashdump::DUMP_DIRS`)
-//! beneath the read-only root directory the tool's own row holds and prints
-//! what it finds: the report of the newest dump of task `TID`
-//! (`azos_recovery::crashdump::write_report`), or with no task one line per
-//! dump. The layout and the report are the kernel's source file, pulled in
-//! with `#[path]` (`main.rs`), so the tool cannot disagree with the writer.
-//! Pure over [`Dumps`], so the host suite drives it with files in memory.
-//!
-//! Exit 0, 1 when no dump matches, 2 on a usage error.
+//! `why crash [TID]` prints the minidump of a ring-3 task a fault killed.
+//! The on-disk layout is the kernel's source, included with `#[path]`, so both sides share one definition.
+//! A task id prints that task's newest dump. No id prints one line per dump.
+//! Exit 0, 1 when nothing matches, 2 on a usage error.
 
 use crate::crashdump as cd;
 use core::fmt::{self, Write};
 
-/// Where the dump files come from: every candidate file's bytes.
 pub trait Dumps {
     fn files(&self) -> Vec<Vec<u8>>;
 }
 
-/// What `why crash` was asked: `None` when the arguments are not a crash
-/// command at all, else the task asked for (`None` inside: every dump) or a
-/// usage error.
+/// `None` if `args` is not a crash command. Otherwise the task id (`None`: every dump), or a usage error.
 pub fn parse(args: &[&[u8]]) -> Option<Result<Option<u32>, &'static str>> {
     match args {
         [b"crash"] => Some(Ok(None)),
@@ -36,7 +24,6 @@ pub fn parse(args: &[&[u8]]) -> Option<Result<Option<u32>, &'static str>> {
     }
 }
 
-/// Run the command against `src`, printing to `out`: the exit code.
 pub fn run(tid: Option<u32>, src: &impl Dumps, names: &cd::Names, out: &mut impl Write) -> Result<i32, fmt::Error> {
     let files = src.files();
     let mut torn = 0usize;
@@ -44,11 +31,11 @@ pub fn run(tid: Option<u32>, src: &impl Dumps, names: &cd::Names, out: &mut impl
     for f in &files {
         match cd::decode(f) {
             Ok(v) => found.push(v),
-            // Not a dump of this layout, or cut short: counted, never printed as one.
+            // Wrong layout, or cut short. Count it and skip it.
             Err(_) => torn += 1,
         }
     }
-    // Oldest first: the serial orders the ring, modulo 2^32.
+    // Oldest first. Serial order wraps at 2^32.
     found.sort_by(|a, b| (a.serial().wrapping_sub(b.serial()) as i32).cmp(&0));
     match tid {
         None => {

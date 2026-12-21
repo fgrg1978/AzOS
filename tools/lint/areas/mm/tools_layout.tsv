@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Tools of this area: role, TAB, entry, TAB, state, TAB, why (tools/lint/tools_layout.py).
+gate	reclaim_row.py	placed	-
+lint	pt_writes_lint.py	placed	-
+lint	pt_writes.tsv	placed	-
+lint	unsafe_budget.py	placed	-
+lint	unsafe_location.py	placed	-

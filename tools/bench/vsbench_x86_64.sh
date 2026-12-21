@@ -15,7 +15,7 @@
 #
 # ## The Linux/x86_64 column
 # The bzImage is VSBENCH_X86_64_LINUX_IMAGE, else the `x86_64=` line of
-# tools/bench/vsbench_linux.conf. A leading `~/` is $HOME. Absent file, the column is SKIPPED and says so; this script never
+# tools/bench/vsbench_linux.conf. A leading `~/` is $HOME. The image is required; this script never
 # downloads anything. The Linux vsbench ELF is built for the same
 # `sdk/targets/x86_64-unknown-azos.json` target as the AzOS one (same codegen,
 # the same image base, a static ET_EXEC) and runs as `/init` of an
@@ -67,6 +67,10 @@ BENCH_TARGET="${VSBENCH_X86_64_TARGET:-$AZOS_OUT/target/vsbench-x86_64-compare}"
 WORK="${VSBENCH_X86_64_WORK:-$AZOS_OUT/build/vsbench-x86_64-compare}"
 
 die() { echo "vsbench_x86_64: $*" >&2; exit 1; }
+
+LINUX_X_IMAGE="${VSBENCH_X86_64_LINUX_IMAGE:-$("$REPO_ROOT/tools/bench/vsbench_linux_image.sh" x86_64)}"
+case "$LINUX_X_IMAGE" in "~/"*) LINUX_X_IMAGE="$HOME/${LINUX_X_IMAGE#\~/}" ;; esac
+[ -f "$LINUX_X_IMAGE" ] || die "Linux image required: $LINUX_X_IMAGE (VSBENCH_X86_64_LINUX_IMAGE)"
 
 rm -rf "$WORK"; mkdir -p "$WORK" "$BENCH_TARGET"
 
@@ -149,8 +153,6 @@ done
 stop_qemu "$X_PID"
 
 # ── Linux/x86_64 ────────────────────────────────────────────────────────────
-LINUX_X_IMAGE="${VSBENCH_X86_64_LINUX_IMAGE:-$("$REPO_ROOT/tools/bench/vsbench_linux_image.sh" x86_64)}"
-case "$LINUX_X_IMAGE" in "~/"*) LINUX_X_IMAGE="$HOME/${LINUX_X_IMAGE#\~/}" ;; esac
 echo "vsbench_x86_64: Linux/x86_64 column: ${LINUX_X_IMAGE:-(none configured)}" >&2
 L_LOG="$WORK/linux-x86_64.log"
 L_RAN=0
@@ -186,8 +188,7 @@ if [ -n "$LINUX_X_IMAGE" ] && [ -f "$LINUX_X_IMAGE" ]; then
     stop_qemu "$L_PID"
     L_RAN=1
 else
-    echo "vsbench_x86_64: no x86_64 Linux at '${LINUX_X_IMAGE}': the Linux/x86_64 column is SKIPPED \
-(set VSBENCH_X86_64_LINUX_IMAGE or the x86_64= line of tools/bench/vsbench_linux.conf)" >&2
+    die "Linux image disappeared: $LINUX_X_IMAGE"
 fi
 
 # ── Verdict ────────────────────────────────────────────────────────────────
@@ -195,6 +196,9 @@ rc=0
 completion_lane "$X_LOG" || { echo "vsbench_x86_64: x86_64 did not reach its last lane ($X_LOG)" >&2; rc=1; }
 if grep -q "FAIL rc=" "$X_LOG" 2>/dev/null; then
     echo "vsbench_x86_64: an x86_64 lane failed:" >&2; grep "FAIL rc=" "$X_LOG" >&2; rc=1
+fi
+if printf ',%s,' "$VSBENCH_LANES" | grep -q ',vdso,'; then
+    python3 "$REPO_ROOT/tools/bench/vsbench_random_gate.py" "$X_LOG" "$L_LOG" || rc=1
 fi
 tr -d '\r' <"$X_LOG" 2>/dev/null | grep -qF "$BENCH_MINIMAL_BANNER" \
     || { echo "vsbench_x86_64: REFUSED the x86_64 column: its log lacks the bench-minimal banner ($X_LOG)" >&2; rc=1; }

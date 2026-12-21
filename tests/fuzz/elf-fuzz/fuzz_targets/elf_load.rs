@@ -4,7 +4,7 @@
 //! An accepted segment's copy stays inside the blob and `[p_offset, p_offset + p_filesz)`, and its pages stay in `[guard_limit, low_max)`. Pages overlap the previous segment by at most the one page the loader shares. An entry point lies in the file-backed part of an R-X segment, aligned for its ISA.
 #![no_main]
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the harness exercises the bounds checks without the loader entry points")]
 #[path = "../../../../crates/core/image/src/elf_bounds.rs"]
 mod elf_bounds;
 

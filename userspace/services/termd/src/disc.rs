@@ -4,7 +4,7 @@
 
 use crate::edit::{Editor, Event as EdEvent, History, LINE_MAX, OUT_MAX};
 
-/// A job recalls nothing. The client's history is the client's (the `history` op is refused to a job for the same reason).
+/// A job keeps no history. The `history` op is refused to a job for the same reason.
 static NO_HISTORY: History = History::new();
 
 /// A byte that does not fit is dropped.
@@ -35,7 +35,7 @@ pub struct Discipline {
     held: [u8; HELD_MAX],
     head: usize,
     held_n: usize,
-    /// Interrupt keys seen while a job had the focus, not yet delivered.
+    /// Interrupt keys from a focused job, still waiting to be delivered.
     intr: u16,
     line: [u8; LINE_MAX],
     line_len: usize,
@@ -67,8 +67,8 @@ impl Discipline {
         }
     }
 
-    /// In place, so the next user gets none of the last history, size, or mode.
-    /// Assigning `Discipline::new()` built about 10 KiB (the history) on the caller's stack and took the login path past termd's 16 KiB stack. Every field is named, so a new one cannot be left out.
+    /// In place, so the next user gets none of the previous history, size, or mode.
+    /// `Discipline::new()` would put ~10 KiB of history on the caller's stack. That overflowed termd's 16 KiB stack on the login path. Every field is named, so a new one cannot be left out.
     pub fn reset(&mut self) {
         let Self { ed, hist, raw_mode, echo, cols, rows, fg, held, head, held_n, intr, line, line_len, raw, out, out_len } =
             self;
@@ -114,7 +114,7 @@ impl Discipline {
     }
 
     /// Leaving the client, interrupt keys already in the type-ahead become the job's.
-    /// Returning to the client drops interrupts not yet delivered. The job they were for is gone.
+    /// Back on the client, interrupts still waiting are dropped. Their job is gone.
     pub fn set_foreground(&mut self, job: u32) {
         if job != 0 && self.fg == 0 {
             let mut keep = [0u8; HELD_MAX];
@@ -149,7 +149,7 @@ impl Discipline {
         self.show(&tmp[..n]);
     }
 
-    /// Redraw after a client wrote over the line (a finished background job). With echo off the typed text must not reappear.
+    /// Redraw after the client wrote over the line (a background job finished). With echo off, the typed text stays hidden.
     pub fn redraw(&mut self) {
         if !self.echo {
             return;
@@ -162,8 +162,8 @@ impl Discipline {
         self.show(&tmp[..n]);
     }
 
-    /// Hold the bytes for [`Discipline::step`]. A cooked job counts 0x03, and it is delivered first.
-    /// The rest is held, a raw job's 0x03 included, and replayed in the mode in force when read.
+    /// Hold bytes for [`Discipline::step`]. A cooked job counts 0x03, and that count is delivered first.
+    /// The rest stays held, a raw job's 0x03 included, and is replayed in the mode in force at the read.
     pub fn push(&mut self, bytes: &[u8]) {
         for &b in bytes {
             if b == 0x03 && self.fg != 0 && !self.raw_mode {
@@ -194,7 +194,7 @@ impl Discipline {
         (self.held_n > 0).then(|| self.held[self.head])
     }
 
-    /// The client's next event. While a job has the focus, only a pending interrupt.
+    /// The client's next event. While a job has the focus, only a pending interrupt comes back.
     pub fn step(&mut self) -> Option<Event> {
         if self.intr > 0 {
             self.intr -= 1;
@@ -212,8 +212,8 @@ impl Discipline {
         self.intr > 0
     }
 
-    /// The job's next event, through the mode in force. `None` with no job in focus.
-    /// A job's line is not kept in the client's history.
+    /// The job's next event, in the mode now in force. `None` when the client has the focus.
+    /// A job's line does not enter the client's history.
     pub fn step_job(&mut self) -> Option<Event> {
         if self.fg == 0 {
             return None;
@@ -221,7 +221,7 @@ impl Discipline {
         self.step_input(false)
     }
 
-    /// `record`: a finished line goes into the history.
+    /// `record` pushes a finished line into the history.
     fn step_input(&mut self, record: bool) -> Option<Event> {
         if self.raw_mode {
             return self.step_raw();

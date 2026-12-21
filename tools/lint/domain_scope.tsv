@@ -21,7 +21,7 @@ robot-only	only	USERSPACE_REFLEX	robot	REFLEX.ELF overrides the motor commands
 robot-only	only	USERSPACE_COMPCLI	robot	the robot extension's companion client
 robot-only	only	ESTOP_ACTION_*	robot	the robot's e-stop action codes
 robot-only	only	AZES*	robot	the AZES e-stop frames
-robot-only	only	*UART_BRIDGE*	robot	the UART bridge of the e-stop
+# UART_BRIDGE_BASE is board wiring of a UART that is a plain port outside the robot; only its e-stop use is robot-only.
 robot-only	only	*DEADMAN*	robot	the dead-man
 robot-only	only	*DEAD_MAN*	robot	the dead-man
 physical-estop	only	KILL_SWITCH*	robot,industrial	the physical e-stop (ISO 13850, IEC 60204-1): on by default in robot

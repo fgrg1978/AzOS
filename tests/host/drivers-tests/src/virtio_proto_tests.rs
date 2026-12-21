@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Every constant of `crates/drivers/virtio-proto` against the value the
-//! virtio 1.2 specification gives it, written out here and not read back from
-//! the crate, and the guest driver's view of the same facts (`virtio/mod.rs`,
-//! `blk_proto.rs`, `pci.rs`) against the crate.
+//! virtio 1.2 values, written out here and not read back from the crate.
 
 use azos_virtio_proto as p;
 use azos_virtio_proto::{blk, feature, net};
@@ -71,13 +68,11 @@ fn the_device_ids_are_section_5() {
 fn the_split_virtqueue_is_section_2_7() {
     assert_eq!((p::VIRTQ_DESC_F_NEXT, p::VIRTQ_DESC_F_WRITE, p::VIRTQ_DESC_F_INDIRECT), (1, 2, 4));
     assert_eq!((p::VIRTQ_AVAIL_F_NO_INTERRUPT, p::VIRTQ_USED_F_NO_NOTIFY), (1, 1));
-    // Descriptor: addr 0, len 8, flags 12, next 14, 16 bytes; used element: id 0, len 4.
     assert_eq!(
         (p::VIRTQ_DESC_BYTES, p::VIRTQ_DESC_LEN_OFF, p::VIRTQ_DESC_FLAGS_OFF, p::VIRTQ_DESC_NEXT_OFF),
         (16, 8, 12, 14)
     );
     assert_eq!((p::VIRTQ_USED_ELEM_BYTES, p::VIRTQ_USED_ELEM_LEN_OFF), (8, 4));
-    // Available ring: flags 0, idx 2, ring[] 4; used ring the same.
     assert_eq!((p::VIRTQ_AVAIL_IDX_OFF, p::VIRTQ_AVAIL_RING_OFF), (2, 4));
     assert_eq!((p::VIRTQ_USED_IDX_OFF, p::VIRTQ_USED_RING_OFF), (2, 4));
     assert_eq!((p::VIRTQ_DESC_ALIGN, p::VIRTQ_AVAIL_ALIGN, p::VIRTQ_USED_ALIGN), (16, 2, 4));
@@ -87,7 +82,7 @@ fn the_split_virtqueue_is_section_2_7() {
 
 #[test]
 fn the_event_idx_test_is_the_one_of_section_2_7_7_2() {
-    // The index moved 5 -> 9 and the other side asked to be told at 7: passed.
+    // Index 5 -> 9 passes a request for 7.
     assert!(p::vring_need_event(7, 9, 5));
     assert!(!p::vring_need_event(9, 9, 5));
     assert!(!p::vring_need_event(4, 9, 5));

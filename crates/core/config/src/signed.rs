@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `sig_ok == false` never parses the bytes. Factory defaults are applied, and the estop pin is forced to [`ESTOP_GPIO_PIN_FAIL_CLOSED`].
-//! The caller verifies the signature. This module never sees a key. A device that has accepted a signed file before latches the e-stop when that authority is gone.
+//! `sig_ok == false` does not parse the bytes. Factory defaults are applied,
+//! and the e-stop pin is forced to [`ESTOP_GPIO_PIN_FAIL_CLOSED`].
+//! The caller verifies the signature. This module never sees a key. Once a
+//! device has accepted a signed file, losing that authority latches the e-stop.
 
 use core::sync::atomic::Ordering;
 
@@ -15,7 +17,8 @@ pub enum ConfigTrust {
     Rejected(crate::CfgError),
 }
 
-/// Load only when `sig_ok` and the bytes are non-empty. A repeated key is [`ConfigTrust::Rejected`] and still takes the fail-closed stores.
+/// Load only when `sig_ok` is set and the bytes are non-empty. A repeated
+/// key is [`ConfigTrust::Rejected`], and the fail-closed values are still stored.
 pub fn cfg_load_verified(ini_bytes: &[u8], sig_ok: bool) -> ConfigTrust {
     let parsed = if sig_ok && !ini_bytes.is_empty() {
         Some(crate::cfg_load(ini_bytes))
@@ -116,9 +119,10 @@ pub enum ConfigDecision {
         /// `counter` is above the floor.
         raise_floor: bool,
     },
-    /// Nothing signed was ever accepted, so there is no authority to have lost.
+    /// Nothing signed was ever accepted, so there is no authority to lose.
     Defaults(AuthorityLoss),
-    /// Floor >= 1 and the authority is gone: factory defaults, and the e-stop latched.
+    /// Floor is at least 1 and the authority is gone. Factory defaults go in,
+    /// and the e-stop is latched.
     LatchEstop(AuthorityLoss),
 }
 
@@ -136,7 +140,8 @@ const fn loss_of(check: ConfigSigCheck) -> AuthorityLoss {
     }
 }
 
-/// Unprovisioned or floor 0: defaults, never latch. Floor >= 1: load a counter at or above the floor, and latch on anything else.
+/// Unprovisioned, or a floor of 0: defaults, and do not latch. A floor of 1
+/// or more: load a counter at or above the floor, and latch on anything else.
 pub const fn config_authority_decision(floor: DeviceFloor, check: ConfigSigCheck) -> ConfigDecision {
     match floor {
         DeviceFloor::Unprovisioned => ConfigDecision::Defaults(match check {
@@ -152,7 +157,8 @@ pub const fn config_authority_decision(floor: DeviceFloor, check: ConfigSigCheck
     }
 }
 
-/// A repeated key after a load: latch when a signed file was accepted before (floor >= 1).
+/// After a rejected load, latch only if a signed file was accepted before
+/// (floor of 1 or more).
 pub const fn config_after_rejected(floor: DeviceFloor) -> Option<AuthorityLoss> {
     match floor {
         DeviceFloor::Provisioned(f) if f >= 1 => Some(AuthorityLoss::Ambiguous),

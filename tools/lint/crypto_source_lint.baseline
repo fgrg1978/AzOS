@@ -13,7 +13,6 @@ dep	userspace/lib/quic/Cargo.toml	hkdf
 dep	userspace/lib/quic/Cargo.toml	hmac
 dep	userspace/lib/quic/Cargo.toml	rustls-rustcrypto
 dep	userspace/lib/quic/Cargo.toml	sha2
-dep	userspace/lib/tls-probe/Cargo.toml	rustls-rustcrypto
 dep	userspace/lib/tls/Cargo.toml	rustls-rustcrypto
 dep	userspace/lib/tls/Cargo.toml	sha2
 path	crates/core/limits/build.rs	sha2
@@ -27,6 +26,5 @@ path	userspace/lib/quic/src/suite.rs	aes-gcm
 path	userspace/lib/quic/src/suite.rs	chacha20
 path	userspace/lib/quic/src/suite.rs	chacha20poly1305
 path	userspace/lib/quic/src/suite.rs	rustls-rustcrypto
-path	userspace/lib/tls-probe/src/tls.rs	rustls-rustcrypto
 path	userspace/lib/tls/src/lib.rs	rustls-rustcrypto
 path	userspace/lib/tls/src/pin.rs	sha2

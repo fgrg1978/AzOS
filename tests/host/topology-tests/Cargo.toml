@@ -17,12 +17,15 @@ description = "Host-side tests for the W2 topology parser and the P1 topology->c
 # build emits an `unexpected_cfg` warning, and warnings count as failures in
 # this project (see `tests/host/cap-tests/Cargo.toml`, same reason). The
 # component manager's tree (pulled in by path) names its canaries, which
-# tests/host/compmgr-tests owns.
+# tests/host/compmgr-tests owns; so does the scheduler's row gate
+# (tests/host/sched-policy-tests).
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(kani)',
     'cfg(loom)',
     'cfg(feature, values("compmgr-args-canary", "compmgr-lazy-nowake-canary", "compmgr-lazy-final-canary", "compmgr-lazy-eager-canary"))',
+    'cfg(feature, values("fork-row-instance-canary", "exec-pin-kept-canary"))',
+    'cfg(feature, values("personality-state", "az-modules", "sysimage", "board-image", "page-16k", "page-64k"))',
 ] }
 
 [features]
@@ -57,7 +60,7 @@ subtree-root-warrant-canary = []
 # The pulled mmio_cap.rs's canary: a writable window on a bus master is granted
 # whatever the policy (`a_writable_window_on_a_bus_master_needs_the_policy` goes red).
 writable-master-canary = []
-# Host canary: a file that names a device boots on a device with no record under BIND_DEVICE=n.
+# Host canary: a file that names a device boots on a device with no record under a context that does not bind.
 topo-lax-unprovisioned-canary = ["azos_topology/topo-lax-unprovisioned-canary"]
 # Writing the device record wipes the boot counter beside it.
 device-view-canary = ["azos_topology/device-view-canary"]
@@ -123,6 +126,12 @@ move-without-transfer-canary = []
 socket-refusal-consumes-canary = []
 forward-full-silent-canary = []
 forward-full-per-slot-canary = []
+file-lease-not-swept-canary = []
+file-lease-parent-lost-canary = []
+file-lease-bounded-cap-canary = []
+file-lease-reparent-eager-canary = []
+hooks-inflight-ignored-canary = []
+hooks-inflight-armed-late-canary = []
 cap-refusal-consumes-always-canary = []
 memobj-sweep-no-retain-canary = []
 delete-revokes-canary = []
@@ -151,6 +160,8 @@ effect-leases = ["azos_topology/effect-leases"]
 # Host canary: coast is admitted on a gravity axis.
 lease-coast-gravity-canary = ["azos_topology/lease-coast-gravity-canary"]
 dev-key = ["azos_topology/dev-key"]
+# The gate's HELLOC.ELF row and the shell's grant (`relibc_hello_row`).
+relibc-hello-test = ["azos_topology/relibc-hello-test"]
 # Mirrors the kernel's `qemu` build. The gate runs this crate BOTH ways:
 # without it (a board topology, which must grant no motor-bound resource)
 # and with it (the canary grants the refusal scenario needs).
@@ -162,6 +173,7 @@ disk-part-row = ["azos_topology/disk-part-row"]
 ipc-endpoint-canary = ["azos_topology/ipc-endpoint-canary"]
 # The vsbench SQPOLL lane's row (`autorun` may start an SQ poller).
 sqpoll-bench = ["azos_topology/sqpoll-bench"]
+vsbench-row = ["azos_topology/vsbench-row"]
 # The deployment profile that declares a drivetrain. The gate's plain run is a
 # GENERIC board and must hold no motor capability at all; the canary run
 # mirrors `qemu` and must hold the pair. See `crates/core/topology/Cargo.toml`.
@@ -206,6 +218,8 @@ flight-tool-drivetrain = ["azos_topology/flight-tool-drivetrain"]
 linux-abi-test = ["azos_topology/linux-abi-test"]
 linux-busybox-test = ["linux-abi-test", "azos_topology/linux-busybox-test"]
 linux-exec-row-test = ["linux-busybox-test", "azos_topology/linux-exec-row-test"]
+# The gate's LXTHR.ELF row and the shell's grant (`test_images`).
+linux-threads-test = ["linux-abi-test", "azos_topology/linux-threads-test"]
 # The Linux driver server skeleton's row (`LXSRV.ELF`).
 lx-server = ["azos_topology/lx-server"]
 # Host canary: `placement::record_bound` writes nothing (`foreign_binding_is_placement`).
@@ -306,3 +320,6 @@ ed25519-dalek = { version = "2", default-features = false }
 # The INA219's sample rate, which `INADRV.ELF`'s reservation period must match
 # (`ring3_priority_order`).
 azos_ina219 = { path = "../../../crates/drivers/ina219" }
+# The pulled `seccomp.rs` (`ipctest_row`) derives Linux images' profiles through these.
+azos_linux_abi = { path = "../../../crates/core/linux-abi" }
+azos_linux_rt = { path = "../../../userspace/lib/linux_rt" }

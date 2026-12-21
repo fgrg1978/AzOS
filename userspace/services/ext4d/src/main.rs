@@ -5,6 +5,10 @@
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 mod service;
 
@@ -157,7 +161,7 @@ impl Host for Kernel {
         sys::caps::derive_with(&self.source, rights, badge, 0, &[]).ok().map(sys::Cap::into_raw)
     }
     fn revoke(&mut self, handle: u32) -> bool {
-        // The replacement handle is not wanted. Drop closes it, or the old one when revoke failed.
+        // The replacement (also when the answer is `Pending`: the copies are gone either way) is not wanted. Drop closes it, or the old handle when the call failed.
         let Some(mut h) = sys::Cap::<sys::targets::Endpoint>::from_raw(handle) else { return false };
         sys::caps::revoke(&mut h).is_ok()
     }

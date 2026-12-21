@@ -1,22 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! INA219 power monitor, kernel placement: the in-kernel host of
-//! `crates/drivers/ina219` (Kconfig `DRV_INA219_PLACEMENT = kernel`, which is
-//! the `place` of the topology row).
-//!
-//! The ring-3 host's loop, moved into a kernel task (`kernel/src/tasks/`,
-//! which owns the one [`KernelHost`]): sample the chip every
-//! 1 / `INA219_POLL_HZ` over [`azos_drv_bus::i2c`] (the same `i2c_read` /
-//! `i2c_write` the ring-3 host reaches through the `i2c` endpoint), retry its
-//! configuration until it is accepted, and publish the chip state in a
-//! [`Log`] of one slot. [`KernelPowerMon`] copies that state and answers through
-//! `azos_ina219::Monitor`: a direct call in the caller's context, no
-//! device access and no lock held by the caller (the
-//! device is touched only by the host task, which holds no lock across it).
-//!
-//! The host task is single: it is the log's only writer. A supervised restart
-//! builds a fresh [`KernelHost`] without dropping the old task's locals, so
-//! the log's one writer handle lives in a static, taken on the first sample.
+//! INA219 power monitor, kernel placement (Kconfig `DRV_INA219_PLACEMENT = kernel`, the topology row's `place`).
+//! [`KernelPowerMon`] answers in the caller's context: no device access and no lock held by the caller.
+//! The device is touched only by the host task, which holds no lock across it.
+//! The host task is the log's only writer. A supervised restart builds a fresh [`KernelHost`]
+//! without dropping the old task's locals, so the writer handle lives in a static, taken on the first sample.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -36,8 +24,7 @@ use azos_time::TIMER_FREQ;
 pub const SAMPLE_PERIOD_TICKS: u64 = TIMER_FREQ / INA219_POLL_HZ as u64;
 
 #[cfg(not(feature = "kmodule"))]
-/// What the host publishes: the chip state after its last sample, and when
-/// that sample was acquired (clock ns, the vDSO's clock; 0 before any).
+/// Chip state after the last sample. `acq_ns` is that sample's vDSO clock in ns, 0 before any.
 #[derive(Clone, Copy)]
 struct Published {
     chip: Ina219,
@@ -49,8 +36,7 @@ static STATE: Log<Published, 1> = Log::new(Published { chip: Ina219::new(), acq_
 
 #[cfg(not(feature = "kmodule"))]
 /// `STATE`'s one writer. The lock masks preemption for a store, so a reader
-/// that outranks the host on its hart cannot spin on a store the preempted
-/// host would never finish.
+/// that outranks the host on its hart cannot spin on a store the preempted host would never finish.
 static STATE_TX: SpinLock<Option<Writer<'static, Published, 1>>> = SpinLock::new(None);
 
 /// The host task's TID, 0 until it has taken its first sample.
@@ -62,11 +48,7 @@ fn clock_ns() -> u64 {
 }
 
 #[cfg(not(feature = "kmodule"))]
-/// The chip on bus 1 / 0x40, through the kernel's I2C driver.
-///
-/// `first_read_ns`: the acquisition stamp of the sample being taken, the
-/// clock read right after the first register read of it that succeeded,
-/// as the ring-3 host stamps it. Cleared before each poll.
+/// Chip on bus 1 / 0x40. `first_read_ns` is the clock right after the first successful register read, cleared before each poll, as the ring-3 host stamps it.
 struct KernelBus {
     first_read_ns: u64,
 }
@@ -100,10 +82,8 @@ impl KernelHost {
         KernelHost { chip: Ina219::new(), acq_ns: 0, bus: KernelBus { first_read_ns: 0 } }
     }
 
-    /// One sample at `now_ticks`: configure a chip that has not accepted its
-    /// configuration yet, poll it, publish the result. `tid` is the calling
-    /// task's, published with the first sample (from then on
-    /// [`ina219_driver_tid`] answers). `true` while the chip is configured.
+    /// One sample at `now_ticks`: configure a chip that has not accepted its configuration yet, then poll and publish.
+    /// `tid` is the calling task's, published with the first sample. Returns true while the chip is configured.
     pub fn sample(&mut self, now_ticks: u64, tid: u32) -> bool {
         if !self.chip.is_initialized() {
             self.chip.init(&mut self.bus);
@@ -124,10 +104,7 @@ impl KernelHost {
     }
 }
 
-/// What the kernel's host of the module `INA219.AZ` (Kconfig
-/// `DRV_INA219_PLACEMENT_KMODULE`, the chip logic loaded into ring 0)
-/// publishes after each sample: the module's record (`len` 0 while the chip
-/// is unconfigured), its counters and the acquisition stamp.
+/// What the `INA219.AZ` host publishes (`DRV_INA219_PLACEMENT_KMODULE`, the chip logic loaded into ring 0). `len` is 0 while the chip is unconfigured.
 #[cfg(feature = "kmodule")]
 #[derive(Clone, Copy)]
 pub struct ModuleSample {
@@ -164,9 +141,8 @@ pub fn host_tid() -> Option<u32> {
     }
 }
 
-/// The kernel host as an implementation of the interface: a read copies the
-/// published state and answers from it, in the caller's context. `NOT_READY`
-/// before the host's first sample.
+/// A read copies the published state and answers in the caller's context.
+/// `NOT_READY` before the host's first sample.
 pub struct KernelPowerMon;
 
 #[cfg(not(feature = "kmodule"))]

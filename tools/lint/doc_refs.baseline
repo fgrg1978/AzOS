@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# tools/lint/doc_refs.py ratchet: names the public text uses that the tree does not hold.
+# The list only goes down: fix the text and drop the row (python3 tools/lint/doc_refs.py --prune).
+# file<TAB>name
+Documentation/capabilities.md	CapHandle::RESERVED_BITS
+Documentation/capabilities.md	RESERVED_BITS
+Documentation/design/durable-record-integrity.md	LOG_INTEGRITY
+Documentation/design/durable-record-integrity.md	LOG_MAC_INTERVAL
+Documentation/design/effect-leases.md	CAUSE_LEASE
+Documentation/effects.md	CapTable::refund_quota
+Documentation/ipc.md	CAP_REVOKE_NOTICES
+Documentation/linux.md	LINUX_PIN
+Documentation/memory.md	F_SWAPPED
+Documentation/security.md	PTE_WRITE
+Documentation/security.md	THREAT_PHYSICAL_ACCESS
+Documentation/security.md	TOPOLOGY_INVALID
+Documentation/security.md	X86_INTR_REMAP
+Documentation/storage.md	FileSystem::read_at_checked
+Documentation/virtualization.md	USER_WINDOW_RANGES
+config/axes/Kconfig.security	mmu::make_demand
+userspace/services/rpcsrv/Kconfig.rpc	azos_rpc::chan::derive_static_key
+sdk/README.md	SYS_ALERT

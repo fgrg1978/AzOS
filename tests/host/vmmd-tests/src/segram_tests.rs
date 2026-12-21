@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The guest's RAM as the memory objects that make it, attached one at a time.
+//! Guest RAM made of memory objects, attached one at a time.
 
 use crate::guest::{GuestMem, OutOfRam, SegError, SegRam, MAX_SEGS};
 
 const BASE: u64 = 0x8000_0000;
 const CHUNK: usize = 0x1000;
 
-/// `n` chunks of memory, each filled with its own index + 1, attached in
-/// order to a window of `window` bytes at `BASE`.
+/// `n` chunks, each filled with its index + 1, attached in order at `BASE`.
 fn ram_of(n: usize, window: u64) -> (SegRam, Vec<Vec<u8>>) {
     let mut chunks: Vec<Vec<u8>> = (0..n).map(|i| vec![i as u8 + 1; CHUNK]).collect();
     let mut r = SegRam::new();
@@ -35,7 +34,7 @@ fn the_ram_is_seen_only_when_the_whole_window_is_attached() {
         assert_eq!(r.complete(), whole, "after {} of 3", i + 1);
         assert_eq!(r.range(), if whole { (BASE, window) } else { (0, 0) }, "after {} of 3", i + 1);
         assert_eq!(r.attached(), ((i + 1) * CHUNK) as u64);
-        // Part of the guest's memory missing: nothing is readable, even what is there.
+        // With any object missing, nothing is readable, including bytes that are attached.
         assert_eq!(r.read(BASE, &mut [0u8; 4]) == Ok(()), whole);
     }
 }
@@ -43,11 +42,11 @@ fn the_ram_is_seen_only_when_the_whole_window_is_attached() {
 #[test]
 fn an_access_across_objects_reads_and_writes_each_side() {
     let (mut r, chunks) = ram_of(3, 3 * CHUNK as u64);
-    // 8 bytes straddling the first boundary: 4 of chunk 0 (1), 4 of chunk 1 (2).
+    // 8 bytes across the first boundary: four of chunk 0 (byte 1), four of chunk 1 (byte 2).
     let mut b = [0u8; 8];
     r.read(BASE + CHUNK as u64 - 4, &mut b).unwrap();
     assert_eq!(b, [1, 1, 1, 1, 2, 2, 2, 2]);
-    // A write over both boundaries lands in all three.
+    // A write across both boundaries lands in all three chunks.
     let data: Vec<u8> = (0..CHUNK as u32 + 8).map(|i| 0x80 + (i % 7) as u8).collect();
     r.write(BASE + CHUNK as u64 - 4, &data).unwrap();
     assert_eq!(&chunks[0][CHUNK - 4..], &data[..4]);
@@ -57,7 +56,6 @@ fn an_access_across_objects_reads_and_writes_each_side() {
     let mut back = vec![0u8; data.len()];
     r.read(BASE + CHUNK as u64 - 4, &mut back).unwrap();
     assert_eq!(back, data);
-    // The first and the last byte of the window.
     r.read(BASE, &mut b[..1]).unwrap();
     r.read(BASE + 3 * CHUNK as u64 - 1, &mut b[1..2]).unwrap();
     assert_eq!((b[0], b[1]), (1, 3), "the ends of the window are the objects' own");
@@ -75,7 +73,7 @@ fn an_access_not_wholly_inside_the_window_fails_and_touches_nothing() {
     }
     assert!(chunks.iter().all(|c| c.iter().all(|&x| x == c[0])), "a refused write changed memory");
     assert_eq!((chunks[0][0], chunks[1][CHUNK - 1]), (1, 2));
-    // Empty accesses are fine inside, refused outside.
+    // An empty access is allowed inside the window and refused outside it.
     assert_eq!(r.read(BASE, &mut []), Ok(()));
     assert_eq!(r.read(end + 1, &mut []), Err(OutOfRam));
 }

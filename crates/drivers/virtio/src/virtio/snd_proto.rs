@@ -1,34 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! virtio-sound wire format (virtio 1.2, section 5.14; `linux/virtio_snd.h`):
-//! the control requests the driver sends, the answers it reads, the PCM
-//! transfer header and status, and the code tables that map a sample rate or
-//! format to the device's bit numbers.
-//!
-//! Pure (`core` only), so `tests/host/drivers-tests` runs it against fixed
-//! bytes. Every request is built as a fixed-size array (all fields little
-//! endian, whatever the CPU): the driver copies it into a request slot, so no
-//! encoder has a length to get wrong and none can panic. Everything read from
-//! the device is parsed with a length check: a short answer is `None`, never
-//! a read past the buffer.
+//! virtio-sound wire format (virtio 1.2, section 5.14). Requests are fixed little-endian arrays. A short answer is `None`.
 
-/// PCI: vendor 0x1af4, device 0x1040 + the virtio device id (25).
+/// PCI device id: 0x1040 + virtio id 25 (vendor 0x1af4).
 pub const PCI_DEVICE: u16 = 0x1059;
-
-// ── Queues (5.14.2) ──────────────────────────────────────────────────────
 
 pub const VQ_CONTROL: u32 = 0;
 pub const VQ_EVENT: u32 = 1;
 pub const VQ_TX: u32 = 2;
 pub const VQ_RX: u32 = 3;
 
-// ── Config space (5.14.4): jacks, streams, chmaps, little-endian u32 each ─
-
-/// Bytes of `struct virtio_snd_config` the driver reads (`controls`, present
-/// only with `VIRTIO_SND_F_CTLS`, is not used).
+/// Bytes of `struct virtio_snd_config` read here. `controls` needs `VIRTIO_SND_F_CTLS` and is not read.
 pub const CONFIG_LEN: usize = 12;
 
-/// The counts the device reports in its config space.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     pub jacks: u32,
@@ -41,8 +25,6 @@ impl Config {
         Some(Config { jacks: get32(b, 0)?, streams: get32(b, 4)?, chmaps: get32(b, 8)? })
     }
 }
-
-// ── Request and status codes (5.14.6) ────────────────────────────────────
 
 pub const R_JACK_INFO: u32 = 0x0001;
 pub const R_PCM_INFO: u32 = 0x0100;
@@ -58,38 +40,26 @@ pub const S_BAD_MSG: u32 = 0x8001;
 pub const S_NOT_SUPP: u32 = 0x8002;
 pub const S_IO_ERR: u32 = 0x8003;
 
-/// `VIRTIO_SND_D_OUTPUT` / `_INPUT`: the stream's direction.
 pub const D_OUTPUT: u8 = 0;
 pub const D_INPUT: u8 = 1;
 
-/// Bytes of the answer to a request with no data: `struct virtio_snd_hdr`
-/// (the status code).
 pub const RESP_HDR_LEN: usize = 4;
-/// Bytes of one `struct virtio_snd_jack_info`, `virtio_snd_pcm_info`,
-/// `virtio_snd_chmap_info` (all three items are fixed-size).
 pub const JACK_INFO_LEN: usize = 24;
 pub const PCM_INFO_LEN: usize = 32;
 pub const CHMAP_INFO_LEN: usize = 24;
-/// The most items one info query asks for; the answer buffer is
-/// `RESP_HDR_LEN + INFO_MAX * item_size`.
 pub const INFO_MAX: usize = 4;
-/// Bytes of the largest info answer.
 pub const INFO_RESP_MAX: usize = RESP_HDR_LEN + INFO_MAX * PCM_INFO_LEN;
 
 /// `struct virtio_snd_query_info`: code, start id, count, item size.
 pub const LEN_QUERY_INFO: usize = 16;
 /// `struct virtio_snd_pcm_hdr`: code, stream id.
 pub const LEN_PCM_HDR: usize = 8;
-/// `struct virtio_snd_pcm_set_params`.
 pub const LEN_SET_PARAMS: usize = 24;
 /// `struct virtio_snd_pcm_xfer`: the stream id, in front of every period.
 pub const LEN_XFER: usize = 4;
-/// `struct virtio_snd_pcm_status`: status, latency bytes; behind every period.
+/// `struct virtio_snd_pcm_status`: status, latency bytes, behind every period.
 pub const LEN_PCM_STATUS: usize = 8;
-/// The largest request the driver builds.
 pub const REQ_MAX: usize = LEN_SET_PARAMS;
-
-// ── PCM formats and rates (5.14.6.6.2): bit numbers ──────────────────────
 
 pub const FMT_S16: u8 = 5;
 /// 24 bits in a 32-bit word (the low three bytes), `azos_devif::sound::FMT_S24`.
@@ -116,14 +86,12 @@ pub const RATE_384000: u8 = 13;
 pub const RATES_HZ: [u32; 14] =
     [5_512, 8_000, 11_025, 16_000, 22_050, 32_000, 44_100, 48_000, 64_000, 88_200, 96_000, 176_400, 192_000, 384_000];
 
-/// The bit number of `hz`, `None` for a rate the specification has no bit for.
+/// Bit number of `hz`. `None` for a rate the specification has no bit for.
 pub fn rate_bit(hz: u32) -> Option<u8> {
     RATES_HZ.iter().position(|&r| r == hz).map(|i| i as u8)
 }
 
-/// The rate to run a device at when the topology does not say: 48 kHz if the
-/// device has it, else the highest it has up to 48 kHz, else the lowest above.
-/// `None` for a device that reports no rate at all.
+/// 48 kHz if `rates` has it, else the highest below it, else the lowest above. `None` when no rate is set.
 pub fn preferred_rate(rates: u64) -> Option<u32> {
     let has = |hz: u32| rate_bit(hz).is_some_and(|b| rates >> b & 1 != 0);
     if has(48_000) {
@@ -132,8 +100,6 @@ pub fn preferred_rate(rates: u64) -> Option<u32> {
     let below = RATES_HZ.iter().rev().copied().filter(|&r| r < 48_000).find(|&r| has(r));
     below.or_else(|| RATES_HZ.iter().copied().filter(|&r| r > 48_000).find(|&r| has(r)))
 }
-
-// ── Encoders ─────────────────────────────────────────────────────────────
 
 fn put32(b: &mut [u8], off: usize, v: u32) {
     b[off..off + 4].copy_from_slice(&v.to_le_bytes());
@@ -147,8 +113,7 @@ fn get64(b: &[u8], off: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(off..off + 8)?.try_into().ok()?))
 }
 
-/// `struct virtio_snd_query_info`: ask for `count` items starting at
-/// `start_id`, each `size` bytes (`R_JACK_INFO`, `R_PCM_INFO`, `R_CHMAP_INFO`).
+/// `struct virtio_snd_query_info`: `count` items from `start_id`, each `size` bytes.
 pub fn query_info(code: u32, start_id: u32, count: u32, size: u32) -> [u8; LEN_QUERY_INFO] {
     let mut b = [0u8; LEN_QUERY_INFO];
     put32(&mut b, 0, code);
@@ -158,8 +123,7 @@ pub fn query_info(code: u32, start_id: u32, count: u32, size: u32) -> [u8; LEN_Q
     b
 }
 
-/// `struct virtio_snd_pcm_hdr`: `R_PCM_PREPARE`, `R_PCM_RELEASE`,
-/// `R_PCM_START` and `R_PCM_STOP` carry nothing else.
+/// `struct virtio_snd_pcm_hdr`. `R_PCM_PREPARE`, `R_PCM_RELEASE`, `R_PCM_START` and `R_PCM_STOP` carry nothing else.
 pub fn pcm_hdr(code: u32, stream_id: u32) -> [u8; LEN_PCM_HDR] {
     let mut b = [0u8; LEN_PCM_HDR];
     put32(&mut b, 0, code);
@@ -167,7 +131,6 @@ pub fn pcm_hdr(code: u32, stream_id: u32) -> [u8; LEN_PCM_HDR] {
     b
 }
 
-/// What `R_PCM_SET_PARAMS` carries beyond the header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetParams {
     pub stream_id: u32,
@@ -181,8 +144,7 @@ pub struct SetParams {
     pub rate: u8,
 }
 
-/// `struct virtio_snd_pcm_set_params`: no optional feature (`features` 0, so
-/// the samples travel in the I/O queues and not in shared memory).
+/// `struct virtio_snd_pcm_set_params`. `features` is 0, so samples use the I/O queues, not shared memory.
 pub fn set_params(p: &SetParams) -> [u8; LEN_SET_PARAMS] {
     let mut b = [0u8; LEN_SET_PARAMS];
     put32(&mut b, 0, R_PCM_SET_PARAMS);
@@ -196,15 +158,11 @@ pub fn set_params(p: &SetParams) -> [u8; LEN_SET_PARAMS] {
     b
 }
 
-/// `struct virtio_snd_pcm_xfer`: in front of every period on the tx and rx
-/// queues.
+/// `struct virtio_snd_pcm_xfer`, in front of every period on the tx and rx queues.
 pub fn xfer(stream_id: u32) -> [u8; LEN_XFER] {
     stream_id.to_le_bytes()
 }
 
-// ── Decoders ─────────────────────────────────────────────────────────────
-
-/// The status code of an answer (`struct virtio_snd_hdr`).
 pub fn resp_status(b: &[u8]) -> Option<u32> {
     get32(b, 0)
 }
@@ -220,7 +178,6 @@ pub fn pcm_status(b: &[u8]) -> Option<PcmStatus> {
     Some(PcmStatus { status: get32(b, 0)?, latency_bytes: get32(b, 4)? })
 }
 
-/// `struct virtio_snd_pcm_info`, as far as the driver uses it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PcmInfo {
     /// Bit `n`: the format with bit number `n` is supported.
@@ -234,8 +191,7 @@ pub struct PcmInfo {
 }
 
 impl PcmInfo {
-    /// The item at byte `off` of an info answer's data (`b` is the whole
-    /// answer minus the status word).
+    /// `b` is the info payload, the answer without the status word.
     pub fn parse(b: &[u8]) -> Option<PcmInfo> {
         if b.len() < PCM_INFO_LEN {
             return None;
@@ -263,12 +219,10 @@ impl PcmInfo {
     }
 }
 
-/// `struct virtio_snd_jack_info`, as far as the driver uses it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct JackInfo {
     /// Pin configuration default register (HDA 7.3.3.31).
     pub hda_reg_defconf: u32,
-    /// Whether something is plugged in now.
     pub connected: bool,
 }
 
@@ -285,10 +239,8 @@ impl JackInfo {
 /// Most channel positions one channel map carries (`VIRTIO_SND_CHMAP_MAX_SIZE`).
 pub const CHMAP_POSITIONS: usize = 18;
 
-/// `struct virtio_snd_chmap_info`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChmapInfo {
-    /// `D_OUTPUT` or `D_INPUT`.
     pub direction: u8,
     /// How many of `positions` are valid.
     pub channels: u8,
@@ -325,7 +277,6 @@ mod tests {
 
     #[test]
     fn the_codes_are_the_specifications() {
-        // 5.14.6: each constant against the value in linux/virtio_snd.h.
         assert_eq!(
             [R_JACK_INFO, R_PCM_INFO, R_PCM_SET_PARAMS, R_PCM_PREPARE, R_PCM_RELEASE, R_PCM_START, R_PCM_STOP, R_CHMAP_INFO],
             [1, 0x100, 0x101, 0x102, 0x103, 0x104, 0x105, 0x200]

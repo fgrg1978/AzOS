@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Volume` interface: its registry row, the badge that names a volume,
-//! and the wire form of its one op.
+//! Registry row, naming badge, and the one `check` op.
 
 use azos_devif::volume::{badge, FLAG_COMPLETE, FLAG_READ_ONLY, VOLUMES, VOLUME_ID};
 use azos_devif::{block, by_key, by_name, key, outcome, parse_target, Out, VolumeIdl, VolumeReport};
 use azos_idl::{MsgDesc, Reader, Wire, Writer, MSG_VERSION};
 
-/// The row: key 28, after `sound` and `powerassert`, the id "VOLU".
-///
 /// **Canary.** Move the key: red.
 #[test]
 fn the_volume_row_is_registered_after_sound() {
@@ -19,10 +16,7 @@ fn the_volume_row_is_registered_after_sound() {
     assert_eq!(by_key(key::VOLUME).map(|x| x.name), Some("volume"));
 }
 
-/// `volume.<n>` names volume `n` by the badge `n + 1`: 0 the boot volume, up
-/// to the last partition of the block table; a bare `volume` names none (no
-/// request names a volume, so an endpoint must).
-///
+/// Badge is `n + 1` (0 is the boot volume); a bare `volume` names none.
 /// **Canary.** Make the resource optional (`no_resource`): red.
 #[test]
 fn a_volume_is_named_by_its_badge() {
@@ -36,8 +30,6 @@ fn a_volume_is_named_by_its_badge() {
     }
 }
 
-/// The request is the scrub flag; the reply is the outcome and the report's
-/// six words.
 #[test]
 fn the_check_fits_the_message() {
     assert_eq!(VolumeIdl::OPS.len(), 1);
@@ -45,7 +37,6 @@ fn the_check_fits_the_message() {
     assert_eq!(<Out<VolumeReport> as Wire>::WORDS, 7);
 }
 
-/// A report crosses unchanged.
 #[test]
 fn a_report_round_trips() {
     let r = VolumeReport { problems: 2, leaked: 9, mismatched: 1, items: 40, scrubbed: 700, flags: FLAG_COMPLETE | FLAG_READ_ONLY };

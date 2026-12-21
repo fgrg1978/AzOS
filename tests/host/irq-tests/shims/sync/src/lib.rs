@@ -1,19 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host stand-in for `azos_sync`.
-//!
-//! **WHY this exists.** `crates/core/irq/src/lines.rs` sits on
-//! `azos_sync::SpinLock`, and the real `SpinLock` calls
-//! `azos_arch::cpu` (RV64 `sstatus` reads/writes in inline asm) from
-//! `lock_irqsave()`. That cannot be compiled or executed on the host, so the
-//! `#[path]` trick used by `tests/host/cap-tests` stops at the first
-//! `lock_irqsave()`. This crate provides the same *surface* backed by a
-//! `std::sync::Mutex`, and is pulled in under the name `azos_sync` via a
-//! Cargo dependency rename — the kernel never sees it.
-//!
-//! Deliberate difference: poison recovery. A test that panics while holding
-//! the lock would leave a real spinlock latched forever and hang the whole
-//! test binary; recovering the inner value turns that into one failed test.
+//! Host stand-in for `azos_sync`. `lock_irqsave` reads and writes RV64 `sstatus`, so this is a `Mutex` with the same surface.
+//! Poison recovery: a panic while holding a real spinlock would hang the test binary. Recovering the inner value makes it one failed test.
 
 use std::ops::{Deref, DerefMut};
 use std::sync::{Mutex, MutexGuard};
@@ -27,8 +15,7 @@ pub struct Guard<'a, T> {
     inner: MutexGuard<'a, T>,
 }
 
-/// The real crate has two guard types (plain and IRQ-saving). On the host
-/// there are no interrupts to save, so both alias one implementation.
+/// No interrupts on the host, so the plain and IRQ-saving guards are one type.
 pub type SpinLockGuard<'a, T> = Guard<'a, T>;
 pub type IrqSaveGuard<'a, T> = Guard<'a, T>;
 
@@ -54,7 +41,7 @@ impl<T> SpinLock<T> {
         Guard { inner: self.inner.lock().unwrap_or_else(|e| e.into_inner()) }
     }
 
-    /// No interrupts on the host — identical to `lock()`.
+    /// No interrupts on the host, so this is identical to `lock()`.
     pub fn lock_irqsave(&self) -> Guard<'_, T> {
         self.lock()
     }
@@ -75,15 +62,10 @@ impl<T> SpinLock<T> {
 
 }
 
-// NOTE: the real `SpinLock` also has `get_mut_unchecked()` (the panic-path
-// escape hatch). It is deliberately absent here: none of the modules this
-// suite compiles calls it, and a faithful stand-in would have to cast a
-// shared reference to a mutable one, which is UB on the host and rejected by
-// `invalid_reference_casting`. If a future module needs it, back this type
-// with `UnsafeCell` instead of `Mutex` rather than casting.
+// `get_mut_unchecked` is absent. A faithful stand-in would cast a shared reference to a mutable one, which is UB on the host and rejected by `invalid_reference_casting`.
+// If a future module needs it, back this type with `UnsafeCell` instead of `Mutex` rather than casting.
 
-/// The real crate exposes `azos_sync::spinlock::SpinLock` as well as the
-/// root re-export; `cap_store.rs` uses the module path.
+/// The real crate also exposes `azos_sync::spinlock::SpinLock` beside the root re-export.
 pub mod spinlock {
     pub use super::{Guard, IrqSaveGuard, SpinLock, SpinLockGuard};
 }

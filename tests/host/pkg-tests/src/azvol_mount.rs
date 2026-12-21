@@ -35,16 +35,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-#[allow(dead_code, unused_imports)]
+#[expect(dead_code, reason = "the package fixture uses azvol to construct mountable images")]
+#[expect(unused_imports, reason = "the package fixture uses azvol to construct mountable images")]
 #[path = "../../../../crates/fs/src/azvol/mod.rs"]
 pub(crate) mod azvol;
 
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/pkgd/src/stage.rs"]
 mod stage;
 
 // The restore points the installer lists and prunes: `pkgd`'s own file.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the fixture exercises snapshot handling without starting pkgd")]
 #[path = "../../../../userspace/services/pkgd/src/snap.rs"]
 mod snap;
 
@@ -173,6 +173,8 @@ struct World {
     opens: HashMap<u32, Open>,
     next: u32,
     clock: u64,
+    /// Paths that exist but refuse to open.
+    deny_open: BTreeSet<Vec<u8>>,
 }
 
 /// `/pkg/x/y` as `x/y`, or `None` when `path` is not on the native volume.
@@ -199,6 +201,9 @@ impl Files for EngineFiles {
     fn open(&mut self, path: &[u8], flags: OpenFlags) -> Option<u32> {
         let mut w = self.0.borrow_mut();
         let write = flags.contains(OpenFlags::WRITE);
+        if w.deny_open.contains(path) {
+            return None;
+        }
         w.next += 1;
         let h = w.next;
         if let Some(rel) = vol_path(path) {
@@ -392,6 +397,9 @@ impl Platform for TestPlatform {
         w.clock += 1;
         w.clock
     }
+    fn wall_secs(&mut self) -> u32 {
+        0
+    }
 }
 
 // ── the rig ───────────────────────────────────────────────────────
@@ -431,7 +439,7 @@ impl Az {
         let (boot, mut boot_dirs) = boot_files();
         // The build provisions the staging directory with the boot volume.
         boot_dirs.insert(b"/fat/PKG".to_vec());
-        let world = World { vol, boot, boot_dirs, caps: HashMap::new(), opens: HashMap::new(), next: 0, clock: 1000 };
+        let world = World { vol, boot, boot_dirs, caps: HashMap::new(), opens: HashMap::new(), next: 0, clock: 1000, deny_open: BTreeSet::new() };
         Az { world: Rc::new(RefCell::new(world)), dev, work: Box::new(Work::new()), topo: Box::new(Topology::empty()), caller: azos_common::envelope::ota_badge(0) as u64 }
     }
 
@@ -659,6 +667,24 @@ fn numbered(i: usize) -> Vec<u8> {
     build(&s, &author())
 }
 
+/// One kernel boot's apply over the volume.
+fn kernel_boot(a: &mut Az, prior: u32) -> crate::apply::pkg_apply::Applied {
+    use crate::apply::{boot, pkg_apply, signed_device, Log};
+    let mut t = signed_device().topology();
+    let mut w = a.world.borrow_mut();
+    pkg_apply::apply(w.vol.as_mut().unwrap(), &mut t, &boot(prior), &mut Log::default())
+}
+
+/// `n` packages, each installed, applied on a boot and confirmed on the next: `n` restore points.
+fn keep_restore_points(a: &mut Az, n: usize) {
+    for i in 0..n {
+        let (cap, len) = a.put(10 + i as u32, &numbered(i));
+        assert_eq!(a.service().install(cap, len)[0], 0, "install {i}");
+        assert!(kernel_boot(a, 0).trial.is_some(), "boot applying package {i}");
+        kernel_boot(a, 0);
+    }
+}
+
 /// The installer and the kernel's apply on one volume: the installer stages,
 /// the kernel applies and keeps a restore point per confirmed trial, the
 /// installer lists them and asks for the old ones to go, the next boot deletes
@@ -666,26 +692,13 @@ fn numbered(i: usize) -> Vec<u8> {
 /// requests already made) turns the second half red.
 #[test]
 fn the_installer_prunes_the_restore_points_and_the_next_boot_drops_them() {
-    use crate::apply::{boot, pkg_apply, signed_device, Log};
-    let d = signed_device();
     let mut a = Az::with_volume();
     let mut buf = Box::new([0u8; snap::BUF]);
     let mut paths = Paths::new(EngineFiles(a.world.clone()));
     assert!(paths.on_volume());
     assert_eq!(snap::list(&mut paths, &mut buf), Ok(snap::Points { kept: 0, trial: false }), "nothing applied yet");
     assert_eq!(snap::prune(&mut paths, 3, &mut buf), Ok(0));
-    // Five packages, each installed, applied on a boot and confirmed on the next.
-    let kernel_boot = |a: &mut Az, prior: u32| {
-        let mut t = d.topology();
-        let mut w = a.world.borrow_mut();
-        pkg_apply::apply(w.vol.as_mut().unwrap(), &mut t, &boot(prior), &mut Log::default())
-    };
-    for i in 0..5 {
-        let (cap, len) = a.put(10 + i as u32, &numbered(i));
-        assert_eq!(a.service().install(cap, len)[0], 0, "install {i}");
-        assert!(kernel_boot(&mut a, 0).trial.is_some(), "boot applying package {i}");
-        kernel_boot(&mut a, 0); // confirmed
-    }
+    keep_restore_points(&mut a, 5);
     assert_eq!(snap::list(&mut paths, &mut buf), Ok(snap::Points { kept: 5, trial: false }));
     // The installer keeps three: it asks for the two oldest, once.
     let ids: Vec<u64> = a.world.borrow_mut().vol.as_mut().unwrap().snapshots().iter().map(|s| s.id).collect();
@@ -722,9 +735,108 @@ fn the_installer_prunes_the_restore_points_and_the_next_boot_drops_them() {
     assert!(a.world.borrow_mut().vol.as_mut().unwrap().check(true).unwrap().is_clean());
 }
 
+const TABLE_AT: &[u8] = b"/fat/PKG/APPLY.TBL";
+const REQUESTS_AT: &[u8] = b"/fat/PKG/SNAPDEL.REQ";
+
+/// A volume whose table lists the restore points 1 to 5, and `asked` as the requests file.
+fn five_points(asked: &[u8]) -> (Az, Paths<EngineFiles>) {
+    use azos_pkg::apply::{encode_table, SnapRec, SnapState, TABLE_MAX};
+    let a = Az::with_volume();
+    let mut paths = Paths::new(EngineFiles(a.world.clone()));
+    let recs: Vec<SnapRec> = (1..=5).map(|id| SnapRec::new(id, id, 0, SnapState::Kept, b"t")).collect();
+    let mut t = vec![0u8; TABLE_MAX];
+    let n = encode_table(&recs, &[], &mut t).unwrap();
+    paths.append(TABLE_AT, &t[..n]).unwrap();
+    paths.append(REQUESTS_AT, asked).unwrap();
+    (a, paths)
+}
+
+/// `n` requests for ids the table does not list.
+fn filler(n: usize) -> Vec<u8> {
+    (0..n as u64).flat_map(|i| azos_pkg::apply::request(1000 + i)).collect()
+}
+
+fn asked_len(paths: &mut Paths<EngineFiles>) -> usize {
+    let mut b = vec![0u8; azos_pkg::apply::DELETE_REQUESTS_MAX + 64];
+    paths.read_file(REQUESTS_AT, &mut b).unwrap().n
+}
+
+/// A file that is there but will not open is an error: read as absent, the
+/// installer asks again for the ids it already asked for.
+#[test]
+fn a_table_or_request_file_that_will_not_open_is_an_error_and_not_an_absent_file() {
+    let asked: Vec<u8> = (1..=2).flat_map(azos_pkg::apply::request).collect();
+    let (a, mut paths) = five_points(&asked);
+    let mut buf = Box::new([0u8; snap::BUF]);
+    a.world.borrow_mut().deny_open.insert(b"/pkg/SNAPDEL.REQ".to_vec());
+    assert_eq!(snap::prune(&mut paths, 3, &mut buf), Err(VolErr::Io));
+    a.world.borrow_mut().deny_open.clear();
+    assert_eq!(asked_len(&mut paths), asked.len(), "nothing was appended");
+    assert_eq!(snap::prune(&mut paths, 3, &mut buf), Ok(0), "ids 1 and 2 were already asked for");
+    a.world.borrow_mut().deny_open.insert(b"/pkg/APPLY.TBL".to_vec());
+    assert_eq!(snap::list(&mut paths, &mut buf), Err(VolErr::Io));
+    assert_eq!(snap::prune(&mut paths, 3, &mut buf), Err(VolErr::Io));
+}
+
+#[test]
+fn a_request_file_with_a_partial_record_is_refused_and_left_alone() {
+    let mut asked = filler(1);
+    asked.extend_from_slice(&[1, 2, 3, 4]);
+    let (_a, mut paths) = five_points(&asked);
+    let mut buf = Box::new([0u8; snap::BUF]);
+    assert_eq!(snap::prune(&mut paths, 3, &mut buf), Err(VolErr::Io));
+    assert_eq!(asked_len(&mut paths), asked.len());
+}
+
+#[test]
+fn a_request_file_past_the_limit_is_refused_even_with_nothing_to_add() {
+    let max = azos_pkg::apply::DELETE_REQUESTS_MAX;
+    let (_a, mut paths) = five_points(&filler(max / 8 + 1));
+    let mut buf = Box::new([0u8; snap::BUF]);
+    assert_eq!(snap::prune(&mut paths, 5, &mut buf), Err(VolErr::TooLarge));
+    assert_eq!(asked_len(&mut paths), max + 8);
+}
+
+/// The limit is inclusive: a file of exactly `DELETE_REQUESTS_MAX` is read, and
+/// a request that would take it past the limit is refused whole.
+#[test]
+fn request_file_grows_to_limit() {
+    let max = azos_pkg::apply::DELETE_REQUESTS_MAX;
+    let mut buf = Box::new([0u8; snap::BUF]);
+    let (_a, mut paths) = five_points(&filler(max / 8));
+    assert_eq!(snap::prune(&mut paths, 5, &mut buf), Ok(0), "a full file is read");
+    assert_eq!(snap::prune(&mut paths, 3, &mut buf), Err(VolErr::TooLarge), "no room for two more");
+    assert_eq!(asked_len(&mut paths), max);
+    let (_a, mut paths) = five_points(&filler(max / 8 - 2));
+    assert_eq!(snap::prune(&mut paths, 3, &mut buf), Ok(2), "two fit exactly");
+    assert_eq!(asked_len(&mut paths), max);
+    let (_a, mut paths) = five_points(&filler(max / 8 - 1));
+    assert_eq!(snap::prune(&mut paths, 3, &mut buf), Err(VolErr::TooLarge), "two do not fit in one");
+    assert_eq!(asked_len(&mut paths), max - 8, "and none is written");
+}
+
+/// The kernel reads the requests up to the installer's limit: a request in the
+/// last record that fits is honoured, the one after it is not.
+#[test]
+fn kernel_honours_requests_to_limit() {
+    use azos_pkg::apply::{request, DELETE_REQUESTS_MAX as MAX};
+    let mut a = Az::with_volume();
+    keep_restore_points(&mut a, 2);
+    let ids: Vec<u64> = a.world.borrow_mut().vol.as_mut().unwrap().snapshots().iter().map(|s| s.id).collect();
+    assert_eq!(ids.len(), 2);
+    let mut asked = filler(MAX / 8 - 1);
+    asked.extend(request(ids[0]));
+    asked.extend(request(ids[1]));
+    assert_eq!(asked.len(), MAX + 8);
+    Paths::new(EngineFiles(a.world.clone())).append(REQUESTS_AT, &asked).unwrap();
+    kernel_boot(&mut a, 0);
+    let left: Vec<u64> = a.world.borrow_mut().vol.as_mut().unwrap().snapshots().iter().map(|s| s.id).collect();
+    assert_eq!(left, vec![ids[1]], "the request inside the limit was honoured, the one past it was not");
+}
+
 /// A device with the installer's volume gone has nothing to prune.
 #[test]
-fn with_no_volume_there_are_no_restore_points() {
+fn no_volume_no_restore_points() {
     let a = Az::boot_only();
     let mut paths = Paths::new(EngineFiles(a.world.clone()));
     let mut buf = Box::new([0u8; snap::BUF]);
@@ -739,7 +851,7 @@ fn with_no_volume_there_are_no_restore_points() {
 /// sees; with them in, `clear_dir` tries to remove `.` and the stage is
 /// refused `Io(Dir)`.
 #[test]
-fn an_update_staged_twice_into_a_slot_clears_the_old_set_and_not_the_dot_entries() {
+fn staged_twice_clears_old_set() {
     let mut az = Az::boot_only();
     for epoch in [5u32, 6] {
         let bundle = super::update::good(epoch);
@@ -763,7 +875,7 @@ fn an_update_staged_twice_into_a_slot_clears_the_old_set_and_not_the_dot_entries
 /// **Canary** (`pkg-stage-gate-canary`): the installer's store asks nothing,
 /// and the refused callers below stage.
 #[test]
-fn an_update_is_staged_only_for_a_caller_whose_ota_row_holds_the_stage() {
+fn update_staged_with_ota_row() {
     use azos_packages::update::Refusal;
     for (badge, held) in [
         (azos_common::envelope::ota_badge(0) as u64, true),

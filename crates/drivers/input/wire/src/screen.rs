@@ -1,30 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The console screen region: what a terminal server needs from the
-//! framebuffer console to select text and scroll it back, and what it hands
-//! the renderer in return, all through shared memory (no call per cell).
+//! Shared memory for the console screen. The server selects text and scrolls
+//! it, and hands the renderer an overlay, with no call per cell.
 //!
 //! ```text
 //! 0      header: 256 bytes of u32 words (indices in [`word`])
 //! 256    cells:   rows_max x cols_max bytes, screen order (row 0 = top)
-//! ..     flags:   rows_max + sb_cap bytes, bit 0 = the row continues on the
-//!                 next one (it was left by auto-wrap, not by a newline);
-//!                 rows 0..rows_max are the screen, then the scrollback slots
-//! ..     scrollback: sb_cap x cols_max bytes, a ring of the lines that
-//!                 scrolled off, `sb_head` the next slot to write
+//! ..     flags:   rows_max + sb_cap bytes; bit 0 means the row continues
+//!                 (auto-wrap, not a newline). Screen rows, then scrollback.
+//! ..     scrollback: sb_cap x cols_max bytes, a ring of lines that scrolled
+//!                 off; `sb_head` is the next slot to write
 //! ```
 //!
-//! **Two owners.** The kernel ([`Publisher`]) writes cells, flags, scrollback,
-//! the dimensions, the sequence word and the mouse mode; the server
-//! ([`Viewer`]) writes only the overlay words and the mode-clear word. The
-//! region is mapped read-write into the server, so the kernel keeps its own
-//! copy of every number it indexes with (layout, scrollback head and count)
-//! and treats the overlay words as untrusted input ([`Publisher::overlay`]
-//! clamps them). The overlay is a seqlock: the server makes the sequence odd,
-//! writes the words, makes it even; the kernel takes an overlay only from an
-//! even, unchanged sequence.
+//! [`Publisher`] writes cells, flags, scrollback, the dimensions, the sequence
+//! word, and the mouse mode. [`Viewer`] writes the overlay words and the
+//! mode-clear word. The region is mapped read-write into the server, so the
+//! kernel keeps its own copy of every number it indexes with (layout,
+//! scrollback head and count) and clamps the overlay words. The overlay is a
+//! seqlock: the server makes the sequence odd, writes the words, then makes
+//! it even. The kernel takes an overlay only from an even sequence that did
+//! not change.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 /// "SCRN".
 pub const MAGIC: u32 = 0x4E52_4353;
@@ -48,7 +45,6 @@ pub mod word {
     pub const SB_HEAD: usize = 9;
     /// `MOUSE_*` bits: what the programs asked the terminal to report.
     pub const MOUSE_MODE: usize = 10;
-    // Server to kernel.
     pub const PTR_VIS: usize = 16;
     pub const PTR_COL: usize = 17;
     pub const PTR_ROW: usize = 18;
@@ -105,8 +101,7 @@ impl Layout {
 pub struct Overlay {
     /// The pointer cell (column, row) of the view, inverse video.
     pub ptr: Option<(u32, u32)>,
-    /// The selection, as view cell indices (`row * cols + col`), `a <= b`,
-    /// both ends inclusive, inverse video.
+    /// View-cell indices (`row * cols + col`), `a <= b`, both ends inclusive, inverse video.
     pub sel: Option<(u32, u32)>,
     /// Lines the view is scrolled back into the scrollback (0 = live).
     pub view_off: u32,
@@ -118,8 +113,7 @@ struct Region {
     base: *mut u8,
 }
 
-// SAFETY: the region is shared memory accessed only through atomics and
-// volatile bytes.
+// SAFETY: both sides access header words and payload bytes atomically.
 unsafe impl Send for Region {}
 unsafe impl Sync for Region {}
 
@@ -134,14 +128,14 @@ impl Region {
     fn put(&self, off: usize, bytes: &[u8]) {
         for (i, &b) in bytes.iter().enumerate() {
             // SAFETY: callers keep `off + bytes.len()` inside the layout.
-            unsafe { core::ptr::write_volatile(self.base.add(off + i), b) };
+            unsafe { AtomicU8::from_ptr(self.base.add(off + i)) }.store(b, Ordering::Relaxed);
         }
     }
 
     fn get(&self, off: usize, out: &mut [u8]) {
         for (i, o) in out.iter_mut().enumerate() {
             // SAFETY: as `put`.
-            *o = unsafe { core::ptr::read_volatile(self.base.add(off + i)) };
+            *o = unsafe { AtomicU8::from_ptr(self.base.add(off + i)) }.load(Ordering::Relaxed);
         }
     }
 
@@ -339,9 +333,8 @@ impl Viewer {
         self.w(word::MOUSE_MODE)
     }
 
-    /// Line `vrow` into `out`: `0..rows` is the live screen, `-1` the newest
-    /// scrollback line, `-2` the one before. The number of cells read and
-    /// whether the line continues on the next one.
+    /// Line `vrow` into `out`. `0..rows` is the live screen, `-1` the newest
+    /// scrollback line, and `-2` the one before. Returns the cells read and whether the line continues.
     pub fn row(&self, vrow: i32, out: &mut [u8]) -> Option<(usize, bool)> {
         let (cols, rows) = self.dims();
         let n = out.len().min(cols as usize);
@@ -362,14 +355,12 @@ impl Viewer {
         Some((n, self.r.byte(self.l.flags_off() + self.l.rows_max as usize + slot as usize) & 1 != 0))
     }
 
-    /// Ask the renderer to draw `o`. The renderer picks it up at its next
-    /// flush.
+    /// Publish `o` for the renderer's next flush. One server writer owns the overlay.
     pub fn set_overlay(&self, o: &Overlay) {
         let s = self.r.word(word::OVL_SEQ);
-        // Odd first, and the fence keeps the data stores after it (a seqlock
-        // writer): a reader that sees an even, unchanged sequence on both
-        // sides saw no store in between.
-        s.fetch_add(1, Ordering::Relaxed);
+        // Keep the sequence odd through the stores, even if a previous server
+        // exited mid-publication and left it odd.
+        s.fetch_or(1, Ordering::Relaxed);
         core::sync::atomic::fence(Ordering::Release);
         let put = |i, v: u32| self.r.word(i).store(v, Ordering::Relaxed);
         let (pc, pr) = o.ptr.unwrap_or((0, 0));

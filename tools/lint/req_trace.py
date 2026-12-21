@@ -33,6 +33,21 @@ annotations and fails when:
      item sits in a file other than the ones the row's "Enforced by" names;
   6. a row has no annotated item in its "Enforced by" column.
 
+Decision traceability (FL.19): in `rfcs/innovation/owner-requests-for-plan.md`
+and `decisions-*.md` every dated owner decision must carry a plan item id
+(`FL.19`, `P-0689`, `INN-C3`) or the words `not planned` in its heading or body.
+A `## ` section is dated by a date that opens its heading (after an optional
+`Owner`), else by the first dated-with-a-year form anywhere in the heading, else
+by the file name; a bare pair such as `10-12 Gbit` inside a title is no date.
+Accepted forms: `dd-mm-yyyy`, `yyyy-mm-dd`, `d Mon yyyy` and a leading `dd-mm-yy`;
+in a file name `yyyymmdd`, `yyyy-mm-dd` and `ddmm-yyyy`. In `decisions-*.md`
+every section is a decision. Sections dated before DECISION_CUTOFF are the
+backlog: they are counted and listed with `--legacy`, they do not fail. A date
+with no year (`dd-mm`, `-ddmm`; a file name year completes a heading date) is a
+`decision-no-year` finding, an impossible one (`04-13`, `31-02`) a
+`decision-bad-date` finding. When the files are absent (a clean clone or a
+worktree: rfcs/ is private) the check says so and checks nothing.
+
 `--csv` prints the trace for an auditor: `req_id,inv_id,role,item,file`, one
 line per annotated item (role `enforce` or `check`), plus one `check` line per
 model identifier with the file `formal/tla/...`. The files looked at are the
@@ -47,6 +62,7 @@ tracked and untracked-unignored ones (a clean clone sees the same set);
                                             tree must stay green
 """
 
+import datetime
 import os
 import re
 import subprocess
@@ -75,6 +91,45 @@ SNAKE = re.compile(r"^[a-z_][a-z0-9_]*$")
 CAMEL = re.compile(r"^[A-Z][A-Za-z0-9]*[a-z][A-Za-z0-9]*$")
 IDENT = re.compile(r"^[A-Za-z_]\w*$")
 BACKTICK = re.compile(r"`([^`]+)`")
+
+DECISION_DIR = "rfcs/innovation"
+DECISION_FILES = re.compile(r"^(owner-requests-for-plan|decisions-[\w-]+)\.md$")
+DECISION_CUTOFF = (2026, 12, 14)
+MONTHS = {}
+for _no, _name in enumerate("january february march april may june july august september "
+                            "october november december".split(), 1):
+    MONTHS[_name] = MONTHS[_name[:3]] = _no
+DATE_PROBLEMS = {"decision-bad-date": "has an impossible date",
+                 "decision-no-year": "is dated without a year; write dd-mm-yyyy"}
+LEAD = re.compile(r"^##\s+(?:owner\b:?\s*)?", re.I)
+
+
+def _form(pattern, order, flags=0):
+    return re.compile(r"\b" + pattern + r"\b", flags | re.A), order
+
+
+def _ymd(order, parts):
+    got = dict(zip(order, parts))
+    month = got["m"]
+    year = int(got["y"]) if "y" in got else None
+    return (year + 2000 if year is not None and len(got["y"]) == 2 else year,
+            MONTHS[month.lower()] if month.isalpha() else int(month), int(got["d"]))
+
+
+YEAR_FORMS = (
+    _form(r"(\d{4})-(\d\d)-(\d\d)", "ymd"),
+    _form(r"(\d\d)-(\d\d)-(\d{4})", "dmy"),
+    _form(r"(\d{1,2}) (%s) (\d{4})" % "|".join(sorted(MONTHS, key=len, reverse=True)), "dmy", re.I),
+)
+LEAD_FORMS = (_form(r"(\d\d)-(\d\d)-(\d\d)", "dmy"), _form(r"(\d\d)-(\d\d)", "dm"))
+NAME_YEAR_FORMS = (
+    (re.compile(r"-(\d{4})(\d\d)(\d\d)\b"), "ymd"),
+    (re.compile(r"-(\d{4})-(\d\d)-(\d\d)\b"), "ymd"),
+    (re.compile(r"-(\d\d)(\d\d)-(\d{4})\b"), "dmy"),
+)
+NAME_YEARLESS = ((re.compile(r"-(\d\d)(\d\d)\b"), "dm"),)
+PLAN_MARK = re.compile(
+    r"(?-i:\b[A-Z]{1,3}\d{0,2}\.\d{1,3}\b)|\bP-\d{4}\b|\bINN-[A-Z]?\d+\b|\bnot planned\b", re.I)
 
 
 def list_tree(root):
@@ -313,6 +368,67 @@ def lint(root):
     return findings, trace
 
 
+def first_date(forms, text, start=None):
+    best = None
+    for pattern, order in forms:
+        m = pattern.match(text, start) if start is not None else pattern.search(text)
+        if m and (best is None or m.start() < best.start()):
+            best, best_order = m, order
+    return _ymd(best_order, best.groups()) if best else None
+
+
+def decision_date(head, name):
+    """((year, month, day) or None, finding code or None) of a decision section."""
+    found = (first_date(YEAR_FORMS + LEAD_FORMS, head, LEAD.match(head).end())
+             or first_date(YEAR_FORMS, head))
+    file_found = first_date(NAME_YEAR_FORMS, name) or first_date(NAME_YEARLESS, name)
+    if found and found[0] is None and file_found:
+        found = (file_found[0],) + found[1:]
+    found = found or file_found
+    if not found:
+        return None, None
+    year, month, day = found
+    try:
+        datetime.date(2024 if year is None else year, month, day)
+    except ValueError:
+        return None, "decision-bad-date"
+    return (None, "decision-no-year") if year is None else ((year, month, day), None)
+
+
+def decision_lint(root):
+    """(findings, backlog, scanned): dated decision sections with no plan id."""
+    base = os.path.join(root, DECISION_DIR)
+    try:
+        names = sorted(n for n in os.listdir(base) if DECISION_FILES.match(n))
+    except OSError:
+        return [], [], 0
+    findings, backlog, scanned = [], [], 0
+    for name in names:
+        rel = "%s/%s" % (DECISION_DIR, name)
+        sections = []
+        for no, line in enumerate(read(root, rel).split("\n"), 1):
+            if line.startswith("## "):
+                sections.append([no, line, []])
+            elif sections:
+                sections[-1][2].append(line)
+        for no, head, body in sections:
+            when, problem = decision_date(head, name)
+            if when is None and problem is None and not name.startswith("decisions-"):
+                continue
+            scanned += 1
+            title = head[3:60].strip()
+            if problem:
+                findings.append((rel, no, problem, "decision `%s` %s" % (title, DATE_PROBLEMS[problem])))
+                if problem == "decision-bad-date":
+                    continue
+            if PLAN_MARK.search(head + "\n" + "\n".join(body)):
+                continue
+            row = (rel, no, "decision-unplanned",
+                   "decision `%s` has no plan item id and no 'not planned' mark" % title)
+            (backlog if when and when < DECISION_CUTOFF else findings).append(row)
+    return findings, backlog, scanned
+
+
 def report(findings):
     for f, no, code, msg in sorted(findings, key=lambda x: (x[0], x[1], x[2])):
         print("req_trace: %s:%d: [%s] %s" % (f, no, code, msg))
@@ -424,6 +540,76 @@ def self_test():
     run("row with no annotated enforcer", with_("src/lib.rs", "// REQ-002\npub const fn check_other", "pub fn check_other"),
         "no-enforcer")
     run("tag on a skipped dir is ignored", dict(BASE, **{SKIP_DIRS[0] + "/x.rs": "// REQ-009\nfn z() {}\n"}), None)
+    dec_path = DECISION_DIR + "/owner-requests-for-plan.md"
+
+    def dec(label, text, want, old=0, path=dec_path):
+        nonlocal ok
+        with tempfile.TemporaryDirectory(prefix="req_trace.") as tree:
+            build(tree, {path: text})
+            found, backlog, _ = decision_lint(tree)
+        codes = sorted({c for _, _, c, _ in found})
+        expected = [] if want is None else sorted(want.split())
+        good = codes == expected and len(backlog) == old
+        print("  %-34s %s" % (label, "ok" if good else "FAIL  %r %d" % (codes, len(backlog))))
+        ok &= good
+
+    named = DECISION_DIR + "/decisions-%s.md"
+    dec("decision with a plan id", "## 15-12-2026 owner: x\nbody FL.19\n", None)
+    dec("plan row id with a layer digit", "## 15-12-2026 owner: x\nbody Q8.3 and K10.30\n", None)
+    dec("lowercase version is no plan id", "## 15-12-2026 owner: x\nbody v2.1 and x86.64\n", "decision-unplanned")
+    dec("row family without a number", "## 15-12-2026 owner: x\nbody Q8 and K.x\n", "decision-unplanned")
+    dec("decision marked not planned", "## 15-12-2026 owner: x\nNot planned: y\n", None)
+    dec("decision without a mark", "## 15-12-2026 owner: x\nbody\n", "decision-unplanned")
+    dec("september 2027 is checked", "## 01-09-2027 owner: x\nbody\n", "decision-unplanned")
+    dec("iso date 2027 is checked", "## 2027-09-01 owner: x\nbody\n", "decision-unplanned")
+    dec("two-digit year is kept", "## 01-09-27 owner: x\nbody FL.19\n", None)
+    dec("two-digit year 2027 is checked", "## 01-09-27 owner: x\nbody\n", "decision-unplanned")
+    dec("named month is checked", "## 1 Sep 2027 owner: x\nbody\n", "decision-unplanned")
+    dec("owner prefix is skipped", "## Owner: 15-12 x\nbody FL.19\n", "decision-no-year")
+    dec("explicit old year is backlog", "## 01-09-2026 owner: x\nbody\n", None, old=1)
+    dec("date after the title is checked", "## Decision (15-12-2026)\nbody\n", "decision-unplanned")
+    dec("pair inside a title is no date", "## Link of 10-12 Gbit\nbody\n", None)
+    dec("leading date wins over citation", "## 2026-12-15 owner (source 01-09-2026)\n", "decision-unplanned")
+    dec("first date after title wins", "## Decision 15-12-2026 (source 2026-09-01)\n", "decision-unplanned")
+    dec("year zero is impossible", "## 0000-12-15 decision\n", "decision-bad-date")
+    dec("new date without year", "## 15-12 owner: x\nbody FL.19\n", "decision-no-year")
+    dec("old-looking date without year", "## 01-09 owner: x\nbody FL.19\n", "decision-no-year")
+    dec("year-less unmarked has both", "## 27-11 owner: x\nbody\n", "decision-no-year decision-unplanned")
+    dec("month 13 is impossible", "## 04-13 owner: x\nbody FL.19\n", "decision-bad-date")
+    dec("day 0 is impossible", "## 00-12-2026 owner: x\nbody\n", "decision-bad-date")
+    dec("31 february is impossible", "## 31-02-2026 owner: x\nbody\n", "decision-bad-date")
+    dec("iso day 30 february", "## 2026-02-30 owner: x\nbody\n", "decision-bad-date")
+    dec("29 february of a leap year", "## 29-02-2028 owner: x\nbody FL.19\n", None)
+    dec("29 february of a common year", "## 29-02-2027 owner: x\nbody FL.19\n", "decision-bad-date")
+    dec("file name with year 2027", "## Owner decision\nbody\n", "decision-unplanned",
+        path=named % "20270901")
+    dec("file name day-month-year after", "## Owner decision\nbody\n", "decision-unplanned",
+        path=named % "0109-2027")
+    dec("file name day 20 with year", "## Owner decision\n", "decision-unplanned", path=named % "2001-2027")
+    dec("file name before 2000", "## Owner decision\n", None, old=1, path=named % "19991215")
+    dec("file name day-month-year before", "## Owner decision\nbody\n", None, old=1,
+        path=named % "0109-2026-notes")
+    dec("file name iso with dashes", "## Owner decision\nbody\n", "decision-unplanned",
+        path=named % "2027-09-01")
+    dec("file year completes a heading", "## 01-09 owner: x\nbody\n", "decision-unplanned",
+        path=named % "20270901")
+    dec("full file date supplies the year", "## 01-09 owner: x\n", "decision-unplanned",
+        path=named % "0109-update-20270901")
+    dec("heading date wins over file", "## 15-12-2026 owner: x\nbody\n", "decision-unplanned",
+        path=named % "0109-2026")
+    dec("file name without year", "## Owner decision\nbody FL.19\n", "decision-no-year",
+        path=named % "0512-notes")
+    dec("file name month 13", "## Owner decision\nbody FL.19\n", "decision-bad-date",
+        path=named % "0113-2026")
+    dec("undated decision with a plan id", "## Owner decision\nFL.19\n", None, path=named % "owner")
+    dec("undated decision file is checked", "## Owner decision\nbody\n", "decision-unplanned",
+        path=named % "owner")
+    dec("old decision is backlog", "## 27-11-2026 owner: x\nbody\n", None, old=1)
+    dec("undated heading is ignored", "## Notes\nbody\n", None)
+    with tempfile.TemporaryDirectory(prefix="req_trace.") as tree:
+        good = decision_lint(tree) == ([], [], 0)
+    print("  %-34s %s" % ("files absent checks nothing", "ok" if good else "FAIL"))
+    ok &= good
     # --csv shape: every annotated item and the model identifier are listed.
     with tempfile.TemporaryDirectory(prefix="req_trace.") as tree:
         build(tree, BASE)
@@ -443,6 +629,10 @@ def main(argv):
     if "--self-test" in argv:
         return self_test()
     findings, trace = lint(ROOT)
+    dfound, dbacklog, dscanned = decision_lint(ROOT)
+    findings = findings + dfound
+    if "--legacy" in argv:
+        report(dbacklog)
     if "--csv" in argv:
         print("req_id,inv_id,role,item,file")
         for row in trace:
@@ -452,7 +642,10 @@ def main(argv):
         report(findings)
         print("req_trace: %d finding(s)" % len(findings))
         return 1
-    print("req_trace: ok (%d requirements, %d links)" % (len({t[0] for t in trace}), len(trace)))
+    print("req_trace: ok (%d requirements, %d links; decisions: %s)" % (
+        len({t[0] for t in trace}), len(trace),
+        "%d dated, %d backlog unmarked" % (dscanned, len(dbacklog)) if dscanned
+        else "files absent, not checked"))
     return 0
 
 

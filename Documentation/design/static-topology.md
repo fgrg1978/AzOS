@@ -105,8 +105,8 @@ Rules that hold everywhere:
 - These keys are refused when repeated: `format`, the binding keys, the keys
   of the sections from `[policy.NAME]` on and of `[clock]`, a task's
   `principal`, `key_id` and a non-empty
-  `warrants` in `[signer.*]`, `match` in `[device.*]`, and `noise_pk` and
-  `measurement` in `[peer.*]`. For every other key the last occurrence wins.
+  `warrants` in `[signer.*]`, `match` in `[device.*]`, and `noise_pk` in
+  `[peer.*]`. For every other key the last occurrence wins.
 - Whole sections that belong to the other file are skipped without being
   read: `SCHED.TOM` skips `[task.*]` and every row section, and `CAPS.TOM`
   skips `[class.*]`, `[sched]` and the energy sections. Keys outside any
@@ -280,9 +280,9 @@ is an unknown key.
 
 ```toml
 format = 1
-format_minor = 1
+format_minor = 3
 [task.CAM.ELF]
-opt_note = "front camera"   # a 1.0 reader skips it; an unmarked key would be refused
+opt_note = "front camera"   # a 1.2 reader skips it; an unmarked key would be refused
 caps = []
 ```
 
@@ -398,7 +398,7 @@ caps = [
 | `perm` (or `perms`) | Letters from `r` read, `w` write, `x` exec, `d` dup, `t` transfer, `m` map (either case). Default `r`. |
 | `transfer` | Boolean. `true` adds the delegate right (dup and transfer), so the task may hand the capability to another task. Default `false`. |
 | `thaws` | A task row name, on a `device` grant of `irq.<N>` or `msi.<k>` or the `memobj` grant of `input.events` only: the row a wake from this source thaws out of a system suspend (see [Wake sources](#wake-sources)). Kconfig `SUSPEND_FREEZER` only. |
-| `ops` | Positive integer, for a grant of a kernel-hosted interface only (`target = "linkkey"`, `"gpio.17"`, ...): a mask of the IDL ops the holder may call, bit n for the op numbered n of the interface, counted from 1. The kernel mints it as an `OP_MASK` caveat of the capability and holds every call through it to the mask. Absent: every op the rights reach. `0`, a non-number, and a grant of a task's endpoint (`endpoint.NAME`) or of any other kind are refused at parse. The built-in rows of `RPCSRV.ELF`, `MCPD.ELF` and `SSHD.ELF` hold `READ` on `linkkey` with `ops = 4` (`node_key`, the second op), so they can ask for their node identity and cannot read the board seed. |
+| `ops` | Positive integer, for a grant of a kernel-hosted interface only (`target = "linkkey"`, `"gpio.17"`, ...): a mask of the IDL ops the holder may call, bit n for the op numbered n of the interface, counted from 1. The kernel mints it as an `OP_MASK` caveat of the capability and holds every call through it to the mask. Absent: every op the rights reach. `0`, a non-number, and a grant of a task's endpoint (`endpoint.NAME`) or of any other kind are refused at parse. The built-in rows of `RPCSRV.ELF`, `MCPD.ELF` and `SSHD.ELF` hold `READ` on `linkkey` with `ops = 32` (`node_dh`, the fifth op), so they can ask for their node identity and cannot read the board seed. |
 
 A grant transfers authority only when it says so; omission never does.
 At most `MAX_CAPS_PER_TASK` grants per row and `MAX_CAPS_TOTAL` overall.
@@ -588,14 +588,17 @@ A class of remote nodes, used by `export` entries.
 [peer.fleet]
 nodes = [2, 3]
 noise_pk = ["1111111111111111111111111111111111111111111111111111111111111111", "2222222222222222222222222222222222222222222222222222222222222222"]
-measurement = "3333333333333333333333333333333333333333333333333333333333333333"
 ```
 
 `nodes` is required: 1 to `TOPOLOGY_PEER_NODES` node ids, none zero (0 is this
 node), none repeated and none listed in another class. `noise_pk`
 holds one static public key per node, in the order of `nodes`, or is left
-out; no key is all-zero or shared by two nodes. `measurement` is
-the image measurement every node of the class must attest; not all-zero.
+out; no key is all-zero or shared by two nodes. A key is a service's, not an
+image's (`Documentation/security.md` "Node identity"), so a row of format 1.2
+has no `measurement`: the key is refused as an unknown field. A file that
+declares an older minor (1.0, 1.1) and still carries one loads: the key is
+checked as 64 hex digits, at most once, and dropped. Re-signing such a file
+with the emitter writes 1.2.
 Class names are 1 to 24 bytes of `[A-Za-z0-9_-]` and unique, at most
 `TOPOLOGY_MAX_PEERS`. The RPC server's row can only lend an endpoint to a class
 declared here, and only an endpoint an `export` entry names.
@@ -697,7 +700,7 @@ Which of these rows other code reads:
 | `volume` | `kernel/src/boot/azvol.rs`. |
 | `guest` | `kernel/src/boot/hv.rs`, `crates/core/hv/src/admit.rs`. |
 | `route`, `firewall` | `kernel/src/boot/net.rs` (`install_static_routes`, `install_firewall`). Only the IPv4 rows are installed: a route with an IPv6 destination and a firewall rule with an IPv6 `addr` are admitted, counted on the console and not applied. |
-| `login` | `kernel/src/boot/inspect_views.rs` publishes the rows in the `inspect.logins` view (one entry per key, `logins/<n>/{user, key}`); the SSH server (`userspace/services/sshd`) reads it at every connection and the login service (`userspace/services/logind`) whether it is empty. With the login service's row, at least one row gates the console behind a login (`builder::console_gated`, read by `kernel/src/boot/launch.rs` and `crates/core/syscall/src/spawn.rs`). The `login` op of `keys` (`crates/core/syscall/src/keys.rs`) compares a console credential's verifier (`login_enroll`, `tests/host/logind-tests`) with the keys of the row. The row's place in the file plus one is the user's `owner_root`. A key's hex is the 32 bytes of an OpenSSH `ssh-ed25519` public key: `awk '{print $2}' id_ed25519.pub | base64 -d | tail -c 32 | xxd -p -c 64`. |
+| `login` | `kernel/src/boot/inspect_views.rs` publishes the rows in the `inspect.logins` view (one entry per key, `logins/<n>/{user, key}`); the SSH server (`userspace/services/sshd`) reads it at every connection and the login service (`userspace/services/logind`) whether it is empty. With the login service's row, at least one row gates the console behind a login (`builder::console_gated`, read by `kernel/src/boot/launch.rs` and `crates/core/syscall/src/spawn.rs`). The `login` op of `keys` (`crates/core/syscall/src/keys.rs`) compares a console credential's verifier (`login_enroll`, `tests/host/logind-tests`) with the keys of the row. The row's place in the file plus one is the user's `owner_root`. A key's hex is the 32 bytes of an OpenSSH `ssh-ed25519` public key: `awk '{print $2}' id_ed25519.pub \| base64 -d \| tail -c 32 \| xxd -p -c 64`. |
 | `swap` | Nothing outside the topology crate reads `Topology::swaps`. The swap partition is claimed through the block layer's partition table (`azos_drv_block::partition::claim_swap`). |
 
 Source: `crates/core/topology/src/parser.rs` (`PolicyStage`, `LivepatchStage`,
@@ -756,7 +759,7 @@ authorize = "allow"
 | `[island.NAME]` | `image` (a file name), `sha256` (64 hex digits) and `mailbox` (a queue name) required; `wake` (string array of event names, at most `TOPOLOGY_ISLAND_WAKE`). | Image and mailbox unique, digest not all-zero, event names in the endpoint alphabet and unique. |
 | `[activity.NAME]` | `task` and `trigger` (`idle`, `charging`, `timer`) required; `period_ms`; `wakes` (boolean, timer rows only, see [Wake sources](#wake-sources)). | `period_ms` (at least 1) exactly for `timer`. One activity per task, and the task row must exist. |
 | `[numa.NAME]` | `node` (0 to 63) and `cpus` (CPU mask, not empty), both required. | Node unique; no CPU in two nodes. |
-| `[envelope.NAME]` | `kind` (`config`, `ota`, `egress`, `delete`, `rt_time`, `mic`, `cam`), `class` and `level` (`full`, `cautious`, `slow`, `contained`), all required. | One row per class and kind. The class must exist. Read by the privacy effects, default-deny (`mic` of `Sound::open` and `cam` of `Frame::next`: a class has the effect only through a row of that kind at a level other than `contained`), and, with Kconfig `EFFECT_WRITE_AHEAD`, by the effect gate for `delete` (unlink, rename over a file, cut below a file's size, snapshot drop), `egress` (a Domain's first packet to a destination off the node, by class), `config` (a write of a configuration key, by the key's reach), `ota` (staging an update, switching to it) and `rt_time` (the share of a hart one deadline reservation may take); the levels are ceilings, see [Storage and network envelopes](../effects.md#storage-and-network-envelopes) and [Configuration, update and real-time-time envelopes](../effects.md#configuration-update-and-real-time-time-envelopes). The built-in topology states all five as `full` for `soft_rt`, `best_effort` and `session` (15 rows). A class with no row is `full`. |
+| `[envelope.NAME]` | `kind` (`config`, `ota`, `egress`, `delete`, `rt_time`, `mic`, `cam`), `class` and `level` (`full`, `cautious`, `slow`, `contained`), all required. | One row per class and kind. The class must exist. Read by the privacy effects, default-deny (`mic` of `Sound::open` and `cam` of `Frame::next`: a class has the effect only through a row of that kind at a level other than `contained`), and, with Kconfig `EFFECT_WRITE_AHEAD`, by the effect gate for `delete` (unlink, rename over a file, cut below a file's size, snapshot drop), `egress` (a Domain's first packet to a destination off the node, by class), `config` (a write of a configuration key, by the key's reach), `ota` (staging an update, switching to it) and `rt_time` (the share of a hart one deadline reservation may take); the levels are ceilings, see [Storage and network envelopes](../effects.md#storage-and-network-envelopes) and [Configuration, update and real-time envelopes](../effects.md#configuration-update-and-real-time-envelopes). The built-in topology states all five as `full` for `soft_rt`, `best_effort` and `session` (15 rows). A class with no row is `full`. |
 | `[rtc]` | `dev` (required); `utc` (boolean, default `true`). | At most one section. |
 | `[nic.NAME]` | `dev` required; `mtu` (576 to 9216, default 1500); `mac` (`aa:bb:cc:dd:ee:ff`). | One row per device. A MAC is unicast, not all-zero, and in no other row. |
 | `[model.NAME]` | `bundle` (64 hex digits, required); `variant` (a name). | Bundle not all-zero and in no other row. |
@@ -810,11 +813,9 @@ For a signed set the order is fixed:
 3. Read the top-level binding keys from the verified bytes (`parse_binding`).
 4. Check the binding: `sched_sha256` must match the SHA-256 of `SCHED.TOM`
    (always required, it is what authenticates that file); `device` must match
-   this device's id (required when `TOPOLOGY_BIND_DEVICE` is set, and then a
-   device with no record refuses the file, `Unprovisioned`; with it unset, a
-   `device` key is checked only when the device has a record); `counter` must be at least
-   the floor kept in a reserved sector past the volume (required when
-   `TOPOLOGY_COUNTER_FLOOR` is set). An older, validly signed file put back on
+   this device's id (always required, and a device with no record refuses
+   the file, `Unprovisioned`); `counter` must be at least the floor kept in a
+   reserved sector past the volume (always required). An older, validly signed file put back on
    the volume is refused as a replay while the floor record is readable: an
    unreadable or invalid floor reads as 0. Accepting a higher counter raises the floor; a
    failed write leaves the old one. The canary features `topo-sched-hash-canary`,
@@ -845,7 +846,7 @@ verifies the signed `CONFIG.INI`.
 
 Source: `crates/core/topology/src/signed.rs`, `crates/core/topology/src/verify.rs`,
 `crates/core/topology/build.rs`, `crates/core/topology/src/state.rs`,
-`kernel/src/boot/topology.rs`, `kernel/src/boot/pkg_boot.rs`, `config/subsys/Kconfig.topology`.
+`kernel/src/boot/topology.rs`, `kernel/src/boot/pkg_boot.rs`, `crates/core/topology/Kconfig.topology`.
 
 ## Admission
 
@@ -866,7 +867,7 @@ known.
 | Every `receives` name is an endpoint some row serves (`READ` on `endpoint.<name>`), and not one the same row imports. | `UnknownReceive` |
 | Every wake source names rows that exist, and every `wake_closure` holds its root and is closed over the calls of its rows ([Wake sources](#wake-sources)). | `BadRow(Wake)`, `WakeSetOpen` |
 | Every `export` names an endpoint the row may lend and a declared peer class. | `UnknownExport` |
-| No `neverallow` rule is broken (with `TOPOLOGY_NEVERALLOW` off, only the rules marked "always"). | `Neverallow` |
+| No `neverallow` rule is broken. | `Neverallow` |
 | The real-time profiles are feasible (below). | `Deadline` |
 | `isolated` rows name the one CPU of `isolcpus` they own; other rows avoid it. | `BadRow(Task)`, `Deadline(IsolatedWithoutCpu)` (no `cpu_mask`) |
 | Every `[policy.NAME]` names an existing row. | `BadRow(Policy)` |
@@ -929,9 +930,9 @@ Source: `crates/core/topology/src/deadline.rs` (`admit`, `SchedProfile`),
 ### `neverallow`
 
 The rules in `neverallow::RULES` state grants that no topology may make,
-whatever its file says, in a kernel built with `TOPOLOGY_NEVERALLOW` (default
-`y`; with `n` only the rules marked "always" in the table below are checked,
-and with the canary feature `neverallow-canary` nothing is). The rules look at
+whatever its file says (with the canary feature `neverallow-canary` nothing
+is checked). The rules marked "always" in the table below are the ones the
+kernel's safety rests on; the others are policy. The rules look at
 the task rows: their grants, and for `linux-row-native-only` their attributes. A rule's exceptions
 live in the kernel image (in the rule table), not in the topology, so a row
 cannot excuse itself.
@@ -1041,10 +1042,10 @@ and `TOPOLOGY_MAX_CLASSES`, `TOPOLOGY_MAX_PIPELINES`,
 `TOPOLOGY_MAX_MODELS`, `TOPOLOGY_MAX_USB_RULES`, `TOPOLOGY_GUEST_PASSTHROUGH`,
 `TOPOLOGY_NAME_MAX`,
 `TOPOLOGY_TARGET_MAX`, `TOPOLOGY_INLINE_FIELDS_MAX` and the buffer sizes
-`TOPOLOGY_CAPS_MAX_KB` and `TOPOLOGY_SCHED_MAX_KB` (`config/subsys/Kconfig.topology`).
+`TOPOLOGY_CAPS_MAX_KB` and `TOPOLOGY_SCHED_MAX_KB` (`crates/core/topology/Kconfig.topology`).
 A file that exceeds one of them is refused, never truncated.
 
-Source: `config/limits/Kconfig.limits`, `config/subsys/Kconfig.topology`.
+Source: `config/limits/Kconfig.limits`, `crates/core/topology/Kconfig.topology`.
 
 ## Design choices and costs
 

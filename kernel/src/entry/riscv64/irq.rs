@@ -76,7 +76,7 @@ pub(crate) fn trap_init() {
 
 /// Called from `trap_entry.S` after the handler, with `sp` back on the
 /// interrupted task's own stack: spend the reschedule flag the interrupt
-/// raised (`crate::trap::irq::resched_exit`).
+/// raised (`azos_syscall::trap::irq::resched_exit`).
 ///
 /// Also the one place that reads the interrupt stack's magic word: a .bss
 /// stack has no guard page, so without this an overflow would quietly eat the
@@ -88,7 +88,7 @@ pub extern "C" fn trap_resched(frame: &mut TrapFrame) {
     // returns towards the `sret` (every path below).
     #[cfg(feature = "lat-trace")]
     let _lat_exit = lat_trace::IrqExit(core::panic::Location::caller());
-    crate::trap::irq::resched_exit::<Kernel, TrapFrame, MAX_HARTS>(&crate::trap::RESCHED, frame);
+    azos_syscall::trap::irq::resched_exit::<Kernel, TrapFrame, MAX_HARTS>(&crate::trap::RESCHED, frame);
 }
 
 /// Periodic dump of the scheduler's no-switch counters, from the timer ISR.
@@ -243,7 +243,7 @@ fn kernel_line(irq: u32) -> bool {
         woke
     } else if let Some(woke) = {
         // Kconfig DRV_NVME: a completion MSI of the NVMe controller
-        // (`boot::nvme`); its waiters sleep.
+        // (`azos_drv_block::nvme_boot`); its waiters sleep.
         #[cfg(feature = "nvme")]
         { azos_drv_block::nvme::msi_irq(irq) }
         #[cfg(not(feature = "nvme"))]
@@ -251,7 +251,7 @@ fn kernel_line(irq: u32) -> bool {
     } {
         woke
     } else if let Some(woke) = {
-        // Kconfig DRV_AHCI: a completion MSI of the SATA host (`boot::ahci`).
+        // Kconfig DRV_AHCI: a completion MSI of the SATA host (`azos_drv_block::ahci_boot`).
         #[cfg(feature = "ahci")]
         { azos_drv_block::ahci::msi_irq(irq) }
         #[cfg(not(feature = "ahci"))]
@@ -318,7 +318,7 @@ pub(crate) fn kernel_line_bottom_half(irq: u32) {
 /// in a context switch that parks the task. See `trap_resched`.
 #[cfg(target_arch = "riscv64")]
 pub(crate) fn handle_interrupt(frame: &mut TrapFrame, cause: usize) {
-    crate::trap::irq::arm::<Kernel, TrapFrame>(frame, |frame| {
+    azos_syscall::trap::irq::arm::<Kernel, TrapFrame>(frame, |frame| {
         // The irq class, around the whole dispatch; the id is
         // the `scause` interrupt code (5 timer, 9 external, 1 software).
         azos_trace::irq_entry(cause as u32);
@@ -363,7 +363,7 @@ fn handle_interrupt_inner(_frame: &mut TrapFrame, cause: usize) {
             let now = azos_time::now();
             #[cfg(feature = "ipc-census")]
             let t0 = azos_time::now();
-            crate::trap::irq::tick_work::<Kernel, TrapFrame>(
+            azos_syscall::trap::irq::tick_work::<Kernel, TrapFrame>(
                 now, None, Some(now / (azos_time::TIMER_FREQ / 1000)));
             #[cfg(feature = "ipc-census")]
             {

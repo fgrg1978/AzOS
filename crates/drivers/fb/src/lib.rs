@@ -1,47 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #![no_std]
-//! The generic framebuffer: ONE object (geometry, stride, pixel format) fed
-//! by whichever source the platform has (QEMU `ramfb`, the Limine
-//! framebuffer, a device-tree `simple-framebuffer`), mapped write-combining by
-//! the kernel (`azos_mm::vmm::map_framebuffer`), then registered here.
-//!
-//! On top of it, behind features:
-//!
-//! - `console` ([`console`]): an 8x16 text console that mirrors the UART
-//!   console, with scrolling and a dirty-rect flush (Kconfig `FB_CONSOLE`).
-//!   A scroll redraws the screen from the text grid (write-only: reading a
-//!   write-combining mapping back is slow), so a full screen scrolled one
-//!   line per `kprintln!` costs one screen of glyph blits per line.
-//! - `panic-screen` ([`panic`]): the panic report drawn straight onto the
-//!   mapping, no lock and no allocation (Kconfig `FB_PANIC_SCREEN`).
-//!
-//! - [`edid`]: the parser of a display's EDID (its modes, preferred mode, size
-//!   and name); [`blit`]: the rectangle copy of a `present`, a client's image
-//!   onto the scanout; [`scanout`]: the framebuffer as the kernel-hosted
-//!   `Display` interface's scanout (`azos_devif::Scanout`).
-//!
-//! # Handover
-//!
-//! A display server that owns the screen retires the text console
-//! ([`retire_console`]): the console keeps taking the kernel's output into its
-//! grid but draws nothing, and [`resume_console`] gives the screen back with
-//! the whole grid owed to it. The panic screen is not retired: a panic always
-//! owns the screen.
-//!
-//! # Flip
-//!
-//! A scanout the CPU draws into directly (ramfb, Limine, `simple-framebuffer`)
-//! shows a pixel the moment it is written. A source that scans out a copy
-//! (virtio-gpu: the host owns the displayed image) registers a flip hook
-//! ([`set_flip`]); everything that draws ([`console`], [`panic`], and any later
-//! compositor) then reports what it changed with [`flip`], and the hook commits
-//! that rectangle to the display. The hook is `fn(Rect)`, callable from any
-//! context, the panic screen included. It may wait for the display in task
-//! context (bounded: a display that stops answering is given up on), but not
-//! while [`panic_active`]: then a rectangle it cannot commit yet stays pending
-//! with the source and goes out with the next flip. Only a display that is
-//! dead, or that refuses the request, drops one.
+//! One framebuffer (geometry, stride, pixel format) from QEMU `ramfb`, Limine, or a device-tree `simple-framebuffer`, mapped write-combining.
+//! A scroll redraws from the text grid, because reading that mapping back is slow. A panic always owns the screen.
 
 pub mod blit;
 pub mod edid;
@@ -77,14 +38,11 @@ impl Rect {
     }
 }
 
-/// The hook a source with its own copy of the screen provides: commit the
-/// rectangle to the display ([`set_flip`]).
+/// Commit a rectangle to the display. A source with its own copy of the screen provides this ([`set_flip`]).
 pub type FlipFn = fn(Rect);
 
-/// What a source reports about its framebuffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FbInfo {
-    /// Physical base address.
     pub phys: u64,
     pub width: u32,
     pub height: u32,
@@ -99,8 +57,7 @@ impl FbInfo {
         self.stride as usize * self.height as usize
     }
 
-    /// Geometry a console can use: a valid format, a row that holds the
-    /// pixels, and a non-empty screen.
+    /// Geometry a console can use: a valid format, a row that holds the pixels, and a non-empty screen.
     pub fn usable(&self) -> bool {
         self.format.valid()
             && self.width > 0
@@ -109,9 +66,7 @@ impl FbInfo {
     }
 }
 
-// The registered framebuffer, readable without a lock from any context
-// (the panic screen included). `BASE` is stored last, with Release; a reader
-// that sees it non-zero sees every other field.
+// Readable without a lock, the panic screen included. `BASE` is stored last, with Release, so a reader that sees it non-zero sees every other field.
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static PHYS: AtomicU64 = AtomicU64::new(0);
 static GEOM: AtomicU64 = AtomicU64::new(0); // width << 32 | height
@@ -131,8 +86,7 @@ fn fmt_unpack(v: u64) -> PixelFormat {
     PixelFormat::new(b[0], b[1], b[2], b[3], b[4], b[5], b[6])
 }
 
-/// Publish the framebuffer, mapped at `va`. Once: a second call is refused.
-/// Returns `false` for geometry [`FbInfo::usable`] rejects or a repeat.
+/// Publish the framebuffer, mapped at `va`. Once. `false` when [`FbInfo::usable`] rejects the geometry, or on a repeat.
 pub fn register(info: FbInfo, va: usize) -> bool {
     if !info.usable() || va == 0 || BASE.load(Ordering::Acquire) != 0 {
         return false;
@@ -145,9 +99,8 @@ pub fn register(info: FbInfo, va: usize) -> bool {
     true
 }
 
-/// Register the hook that commits a changed rectangle to the display, for a
-/// source that scans out a copy of the framebuffer. Once, after [`register`]:
-/// a second call or no registered framebuffer is refused.
+/// Commit hook (`fn(Rect)`) for a source scanning out its own copy. Any context, panic screen included. Once, after [`register`]. A second call, or no framebuffer, is refused.
+/// In task context it may wait on the display, bounded. It must not wait while [`panic_active`]. A rectangle it cannot commit yet stays pending and goes out with the next flip. Only a dead display, or a refusal, drops one.
 pub fn set_flip(f: FlipFn) -> bool {
     if BASE.load(Ordering::Acquire) == 0 {
         return false;
@@ -155,9 +108,7 @@ pub fn set_flip(f: FlipFn) -> bool {
     FLIP.compare_exchange(core::ptr::null_mut(), f as *mut (), Ordering::AcqRel, Ordering::Relaxed).is_ok()
 }
 
-/// `r` was drawn: commit it to the display. A no-op on a scanout the CPU
-/// draws into directly, and for a rectangle outside the screen. Lock-free
-/// here; the hook decides what it may do in the caller's context.
+/// `r` was drawn. Commit it. No-op when the CPU draws the scanout directly, or `r` is off the screen. Lock-free. The hook knows which caller contexts may block.
 pub fn flip(r: Rect) {
     let p = FLIP.load(Ordering::Acquire);
     if p.is_null() {
@@ -171,7 +122,6 @@ pub fn flip(r: Rect) {
     }
 }
 
-/// The whole screen was drawn.
 pub fn flip_all() {
     let g = GEOM.load(Ordering::Relaxed);
     flip(Rect { x: 0, y: 0, w: (g >> 32) as u32, h: g as u32 });
@@ -208,17 +158,12 @@ pub fn surface() -> Option<Surface> {
     })
 }
 
-/// A display server owns the screen: the text console stops drawing (its
-/// grid keeps taking the kernel's output, so the history is there when the
-/// screen is handed back). `false` when it was retired already or there is no
-/// framebuffer to retire it from.
+/// A display server owns the screen: the text console stops drawing, and its grid keeps the kernel's output. `false` if already retired, or there is no framebuffer.
 pub fn retire_console() -> bool {
     BASE.load(Ordering::Acquire) != 0 && !RETIRED.swap(true, Ordering::AcqRel)
 }
 
-/// The display server let go of the screen: the text console draws again,
-/// the whole grid, from the next line it prints. `false` when it was not
-/// retired.
+/// The display server let go. The text console draws the whole grid from the next line it prints. `false` if it was not retired.
 pub fn resume_console() -> bool {
     if !RETIRED.swap(false, Ordering::AcqRel) {
         return false;
@@ -227,14 +172,12 @@ pub fn resume_console() -> bool {
     true
 }
 
-/// Is the text console retired ([`retire_console`])?
 pub fn console_retired() -> bool {
     RETIRED.load(Ordering::Acquire)
 }
 
-/// Does the console owe the screen a full redraw ([`resume_console`])? Taken
-/// once, by whoever redraws.
-#[cfg_attr(not(feature = "console"), allow(dead_code))]
+/// Whether the console owes a full redraw ([`resume_console`]). Taken once, by whoever redraws.
+#[cfg_attr(not(feature = "console"), allow(dead_code, reason = "only the console build redraws"))]
 pub(crate) fn take_redraw() -> bool {
     REDRAW.swap(false, Ordering::AcqRel)
 }

@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# tools/lint/mmio_accessors.py: the raw volatile accesses of the tree, per file:
+# <count><TAB><file><TAB><what they touch>. Edited by hand: memory, or a device
+# register the ISA crate or the EL2 monitor reaches itself; a driver's register
+# goes through azos_drvkit::Mmio instead.
+2	arch/aarch64/src/irq/its.rs	the LPI configuration table and command queue, in RAM
+6	arch/aarch64/src/mmu/setup.rs	page table entries
+1	arch/aarch64/src/smp.rs	the spin-table release word, in RAM
+2	kernel/src/entry/aarch64/boot_hooks.rs	a static and the PAN probe's user page
+3	kernel/src/entry/aarch64/ext/hyp_cost.rs	a free root page-table slot the gate-only pt-set lane borrows and clears
+7	kernel/src/entry/aarch64/ext/hyp_monitor.rs	the image-lock probe's alias of a text page, the guard and keystore-root probes' reads of their donated pages, and the pt probe's reads and faulting store on the kernel root's words, and PE 1's read of the donated page in the secondary guard probe (RAM)
+1	kernel/src/entry/aarch64/ext/pan_patch.rs	kernel text
+2	kernel/src/entry/aarch64/mod.rs	the TTBR1 alias canary, a static

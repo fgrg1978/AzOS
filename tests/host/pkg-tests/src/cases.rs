@@ -62,7 +62,6 @@ fn an_unsigned_package_is_refused() {
     let s = Spec::acme();
     let (meta, rows) = (s.meta(), s.rows.clone());
     let images: Vec<u8> = s.images.iter().flat_map(|(_, x)| x.clone()).collect();
-    // No algorithm, no key, no signature.
     let none = assemble(0, &[], &[], meta.as_bytes(), rows.as_bytes(), &images);
     assert_eq!(install(&none, &d), Err(Refusal::Algorithm(0)));
     // The right shapes, all zero.
@@ -73,26 +72,21 @@ fn an_unsigned_package_is_refused() {
     assert_eq!(install(&zero, &d), Err(Refusal::Signature));
 }
 
-/// A well-formed, validly signed package by a key the device does not admit.
-///
 /// **Canary** `pkg-signer-canary`: it installs.
 #[test]
 fn a_package_signed_by_another_author_is_refused() {
     let d = dev();
     let bytes = build(&Spec::acme(), &stranger());
-    // It verifies on its own terms: the signature is good.
+    // The signature checks out; the device refuses the signer.
     let p = Package::parse(&bytes).unwrap();
     assert!(p.alg().unwrap().verify(p.key, &p.message(), p.sig));
     assert_eq!(install(&bytes, &d), Err(Refusal::UnknownSigner));
-    // A device with no signer at all admits nobody.
+    // An empty signer list admits nobody.
     let none = Device0::with_signers("");
     assert_eq!(install(&build(&Spec::acme(), &author()), &none), Err(Refusal::UnknownSigner));
 }
 
-/// Signed with the author's key, but the algorithm id swapped after: the id is
-/// in the signed message, and ids other than the device's
-/// (Ed25519) are refused, ML-DSA-65 and SLH-DSA with
-/// the key and signature sizes their own formats allow included.
+/// The algorithm id is inside the signed message. Only Ed25519 is accepted, even when ML-DSA-65 or SLH-DSA sizes fit.
 #[test]
 fn an_algorithm_id_this_build_does_not_verify_is_refused() {
     let d = dev();
@@ -110,16 +104,13 @@ fn an_algorithm_id_this_build_does_not_verify_is_refused() {
     assert_eq!(install(&long, &d), Err(Refusal::Algorithm(1)));
     let long = assemble(1, &[7; 32], &[7; 96], meta.as_bytes(), rows.as_bytes(), &images);
     assert_eq!(install(&long, &d), Err(Refusal::Algorithm(1)));
-    // The sizes a post-quantum algorithm has fit the container; the device
-    // does not take the algorithm.
+    // Post-quantum sizes fit the container; the device still refuses the algorithm.
     let ml = assemble(2, &[7; 1952], &[7; 3309], meta.as_bytes(), rows.as_bytes(), &images);
     assert_eq!(install(&ml, &d), Err(Refusal::Algorithm(2)));
     let slh = assemble(3, &[7; 32], &[7; 7856], meta.as_bytes(), rows.as_bytes(), &images);
     assert_eq!(install(&slh, &d), Err(Refusal::Algorithm(3)));
 }
 
-/// An image that is not the one the signed metadata names.
-///
 /// **Canary** `pkg-image-canary`.
 #[test]
 fn an_image_that_is_not_the_signed_one_is_refused() {
@@ -128,7 +119,7 @@ fn an_image_that_is_not_the_signed_one_is_refused() {
     let last = bytes.len() - 1;
     bytes[last] ^= 0xFF;
     assert_eq!(install(&bytes, &d), Err(Refusal::Images(0)));
-    // Swapping two images changes both hashes.
+    // The last 40 bytes are the second image.
     let mut s = Spec::acme();
     s.images.push(("OTHER.ELF".into(), vec![9; 40]));
     s.rows.push_str(&row("OTHER.ELF", "best_effort", 20, &grant("endpoint.acme")));
@@ -143,9 +134,7 @@ fn an_image_that_is_not_the_signed_one_is_refused() {
 #[test]
 fn a_manifest_that_breaks_a_neverallow_rule_is_refused() {
     let wide = Device0::with_signers(&signer_text("acme", &author(), "mem_pages_max = 64\nwarrants = [\"endpoint:\"]\n"));
-    // A ring-3 row that is not an actuation row holds a PWM channel or a pin
-    // with write access (and, in a build with the drivetrain, a motor, which
-    // the parser itself refuses in a build without).
+    // Write on a PWM channel or a pin from a non-actuation row. With no drivetrain the parser refuses a motor.
     match install(&with_grants(&grant("pwm.6")), &wide) {
         Err(Refusal::Admission(AdmissionError::Neverallow(n))) => {
             assert_eq!(n.rule().id, "actuation-outside-actuation-row");
@@ -158,8 +147,7 @@ fn a_manifest_that_breaks_a_neverallow_rule_is_refused() {
     ));
     let motor = install(&with_grants(&grant("motor.0")), &wide);
     if cfg!(feature = "profile-actuation") {
-        // The drivetrain already has its writer: the parser's one-writer rule
-        // answers before the neverallow rules are asked.
+        // The parser's one-writer rule answers before the neverallow rules.
         assert!(
             matches!(motor, Err(Refusal::Rows(azos_topology::ParseError::MotorWriteConflict)))
                 || matches!(motor, Err(Refusal::Admission(AdmissionError::Neverallow(_)))),
@@ -172,10 +160,8 @@ fn a_manifest_that_breaks_a_neverallow_rule_is_refused() {
     assert!(install(&with_grants("{ kind = \"endpoint\", target = \"pwm.6\", perm = \"r\" }"), &wide).is_ok());
 }
 
-/// A signer's ceiling is a kind and a prefix: outside it the package is
-/// refused before the topology's rules are asked.
-///
-/// **Canary**: make `Topology::signer_covers` return true (topology-tests).
+/// Outside the signer's kind and prefix, refused before the topology's rules.
+/// **Canary**: make `Topology::signer_covers` return true.
 #[test]
 fn a_row_outside_the_signers_ceiling_is_refused() {
     let d = dev();
@@ -184,14 +170,10 @@ fn a_row_outside_the_signers_ceiling_is_refused() {
     // Another kind with a matching prefix.
     let b = with_grants("{ kind = \"node\", target = \"/fat\", perm = \"rw\" }");
     assert_eq!(install(&b, &d), Err(Refusal::OutsideWarrants { row: 0, grant: 0 }));
-    // Inside it.
     assert!(install(&with_grants("{ kind = \"memobj\", target = \"stream.cam\", perm = \"r\" }"), &d).is_ok());
 }
 
-/// An import is authority by name: the name server lends a held endpoint
-/// (`term`) to any row that lists it, so a row that imports a name its signer
-/// has no `endpoint:` warrant for is refused, grants or none.
-///
+/// An import is a lent endpoint: a name with no `endpoint:` warrant is refused.
 /// **Canary** `pkg-import-canary`: the package installs.
 #[test]
 fn a_row_that_imports_a_name_outside_the_signers_ceiling_is_refused() {
@@ -206,16 +188,12 @@ fn a_row_that_imports_a_name_outside_the_signers_ceiling_is_refused() {
     // A memobj or node warrant is not the right to ask for an endpoint.
     let other = Device0::with_signers(&signer_text("acme", &author(), "mem_pages_max = 64\nwarrants = [\"memobj:term\", \"node:term\"]\n"));
     assert_eq!(install(&imports("\"term\""), &other), Err(Refusal::OutsideImports { row: 0, import: 0 }));
-    // With the warrant the same package is admitted: the refusal is the
-    // ceiling's, not the shape of the row.
+    // The same row is admitted once an `endpoint:` warrant covers the name.
     let wide = Device0::with_signers(&signer_text("acme", &author(), "mem_pages_max = 64\nwarrants = [\"endpoint:te\"]\n"));
     assert!(install(&imports("\"term\""), &wide).is_ok());
 }
 
-/// A received name is authority too: the shell moves the terminal it lends a
-/// job into any row that receives `term`, so a row whose signer has no
-/// `endpoint:` warrant for the name is refused, as an import is.
-///
+/// A received name is a lent endpoint, under the same ceiling as an import.
 /// **Canary** `pkg-receive-canary`: the package installs.
 #[test]
 fn a_row_that_receives_a_name_outside_the_signers_ceiling_is_refused() {
@@ -250,20 +228,17 @@ fn real_time_and_frames_are_the_signers_to_allow() {
     assert_eq!(install(&build(&s, &author()), &d), Err(Refusal::Frames(0)), "3 x 32 > 64");
     s.rows = "[task.ACME.ELF]\nclass = \"best_effort\"\npriority = 20\nmem_pages = 32\ninstances = 2\ncaps = []\n".into();
     assert!(install(&build(&s, &author()), &d).is_ok(), "2 x 32 = 64");
-    // So is how far requests may grow it (`mem_pages_max`): the signer's max
-    // bounds the ceiling, not only the base.
+    // `mem_pages_max` is the ceiling the signer bounds, not only the base.
     s.rows = "format = 1\n[task.ACME.ELF]\nclass = \"best_effort\"\npriority = 20\nmem_pages = 32\nmem_pages_max = 65\ncaps = []\n".into();
     assert_eq!(install(&build(&s, &author()), &d), Err(Refusal::Frames(0)), "a ceiling past the signer's max");
     s.rows = "format = 1\n[task.ACME.ELF]\nclass = \"best_effort\"\npriority = 20\nmem_pages = 32\nmem_pages_max = 64\ncaps = []\n".into();
     assert!(install(&build(&s, &author()), &d).is_ok(), "a ceiling at the signer's max");
-    // Memory pinned for the task's life, a huge region and a ring poller are
-    // real-time features: the owner gives them with `rt = true`, or not.
+    // Locked memory and a ring poller are real-time, allowed only with `rt = true`.
     for extra in ["mem = \"locked\"\n", "sqpoll_idle_ms = 10\n"] {
         s.rows = format!("[task.ACME.ELF]\nclass = \"best_effort\"\npriority = 20\nmem_pages = 32\n{extra}caps = []\n");
         assert_eq!(install(&build(&s, &author()), &d), Err(Refusal::RealTime(0)), "{extra}");
     }
-    // No `mem_pages` is the ring-3 default, which a small board's is not more
-    // than 64 frames.
+    // Omitted `mem_pages` is the ring-3 default, which may be more than 64.
     s.rows = "[task.ACME.ELF]\nclass = \"best_effort\"\npriority = 20\ncaps = []\n".into();
     if azos_topology::RING3_DEFAULT_PAGES > 64 {
         assert_eq!(install(&build(&s, &author()), &d), Err(Refusal::Frames(0)));
@@ -286,9 +261,7 @@ fn a_package_runs_only_where_its_manifest_says() {
     );
 }
 
-/// **A package of a newer ABI minor than the device serves is refused**; a
-/// device of a newer minor admits an older package.
-///
+/// A newer ABI minor is refused; a newer device still admits an older package.
 /// **Canary** `version-newer-served-canary`: the newer package is admitted.
 #[test]
 fn newer_minor_package_refused() {
@@ -305,8 +278,7 @@ fn newer_minor_package_refused() {
     assert!(admit(&v, v.pkg.rows, &mut topo, &later).is_ok(), "an older package on a newer minor");
 }
 
-/// **Canary** `pkg-epoch-canary`: a package signed against an epoch the
-/// device has already moved past is admitted.
+/// **Canary** `pkg-epoch-canary`: a package below the epoch floor is admitted.
 #[test]
 fn a_package_below_the_epoch_floor_is_refused() {
     let d = dev();
@@ -318,7 +290,6 @@ fn a_package_below_the_epoch_floor_is_refused() {
     let high = Device { epoch_floor: 5, ..device() };
     assert_eq!(admit(&v, v.pkg.rows, &mut topo, &high), Err(Refusal::Epoch { have: 4, floor: 5 }));
     assert_eq!(topo.tasks().len(), d.topology().tasks().len(), "the refusal leaves the topology as it was");
-    // At the floor and above it, the same package is admitted.
     for floor in [0, 3, 4] {
         let mut topo = d.topology();
         let v = verify(&bytes, &topo).expect("verifies");
@@ -338,8 +309,7 @@ fn interface_levels_are_checked_against_the_device() {
     assert_eq!(install(&build(&s, &author()), &d), Err(Refusal::Api(0)), "not served");
 }
 
-/// The rows are `[task.NAME]` sections and nothing else: no policy, no
-/// operator key, no pipelines, no classes, no signers of their own.
+/// Rows are `[task.NAME]` only: no operator, signer, pipeline, class, or sched.
 #[test]
 fn a_package_cannot_carry_policy() {
     let d = dev();
@@ -371,12 +341,8 @@ fn rows_and_images_correspond_one_to_one() {
     assert_eq!(install(&build(&s, &author()), &d), Err(Refusal::RowsImages), "no row at all");
 }
 
-/// A refusal at the rows carries why they did not parse, as the other steps
-/// carry their own value: every parse error has its own code under step 11,
-/// and a package whose rows name a format newer than this reader's says so.
-///
-/// **Canary.** `pkg-rows-reason-canary`: step 11 carries no reason, red on
-/// "step 11 carries the parse error's code".
+/// Every rows parse error has its own code under step 11, including a newer format.
+/// **Canary** `pkg-rows-reason-canary`: step 11 carries no reason, red on "step 11 carries the parse error's code".
 #[test]
 fn a_refusal_at_the_rows_carries_the_parse_error() {
     use azos_topology::ParseError as E;
@@ -422,8 +388,7 @@ fn a_package_cannot_replace_a_row() {
     s.images[0].0 = format!("{base_row}");
     s.rows = row(&base_row, "best_effort", 20, &grant("endpoint.acme"));
     let r = install(&build(&s, &author()), &d);
-    // A name that is not a `.ELF` image fails the metadata; one that is, the
-    // topology's duplicate rule.
+    // A name that is not a `.ELF` image fails in metadata; a `.ELF` name hits the duplicate rule.
     assert!(matches!(r, Err(Refusal::Meta(_)) | Err(Refusal::Admission(AdmissionError::DuplicateTask))), "{r:?}");
     // Twice: the second install sees the first one's row.
     let mut topo = d.topology();
@@ -449,20 +414,19 @@ fn the_receipt_records_the_decision_with_the_package_id() {
     assert_eq!(p.n, [1, 1, 0], "one image, the first signer, no refusal");
     assert_eq!(p.image_hash_prefix, u64::from_be_bytes(v.id[..8].try_into().unwrap()));
     assert_eq!((p.topology_row_id as usize, p.clock_ns), (a.first_row + 1, 77));
-    // The id names the signed content: another version, another id.
+    // Changing the version changes the signed metadata and therefore the package id.
     let mut s = Spec::acme();
     s.version = "1.2.1".into();
     let other = build(&s, &author());
     assert_ne!(Package::parse(&other).unwrap().id(), v.id);
-    // And the same content from another author is another package.
+    // The signer is part of the id.
     let theirs = build(&Spec::acme(), &stranger());
     assert_ne!(Package::parse(&theirs).unwrap().id(), v.id);
-    // The record survives its wire form.
     let back = azos_decision::ProvenanceRecord::from_bytes(&p.to_bytes()).unwrap();
     assert_eq!(back, p);
     let r = receipt::refused(&v.id, 0, &Refusal::UnknownSigner, 5);
     assert_eq!((r.verdict, r.n[2] >> 24), (Verdict::Refuse as u8, 3));
-    // Every step has its own code.
+    // The step number is the high byte, so two steps never share a code.
     let codes = [
         Refusal::UnknownSigner, Refusal::Signature, Refusal::Hardware, Refusal::ForeignSection, Refusal::RowsImages,
         Refusal::Images(0), Refusal::Api(0), Refusal::RealTime(0), Refusal::Frames(0),
@@ -474,13 +438,9 @@ fn the_receipt_records_the_decision_with_the_package_id() {
     }
 }
 
-/// RECEIPT_PROVENANCE decides whether a package record names its signer and
-/// writer. On: an install record names the signer that signed the package
-/// (1-based) beside its first row, and the writer, and a refusal the signer
-/// that matched. Off: the signer and the site are 0 with the bits clear, and
-/// the image, row and clock stay. The gate runs it under a configuration of
-/// each. **Canaries** (`receipt-package-skip-fill-canary`, symbol on: the
-/// records name neither; `receipt-package-leak-canary`, symbol off: named anyway).
+/// `RECEIPT_PROVENANCE` gates signer and writer; image, row, and clock stay.
+/// **Canaries** `receipt-package-skip-fill-canary` (symbol on: neither),
+/// `receipt-package-leak-canary` (symbol off: named).
 #[test]
 fn receipt_package_names_its_signer_and_writer_as_the_symbol_says() {
     use azos_decision::{PRESENT_IMAGE, PRESENT_ROW, PRESENT_SITE};
@@ -503,9 +463,7 @@ fn receipt_package_names_its_signer_and_writer_as_the_symbol_says() {
     }
 }
 
-/// The whole chain: the signers are in a CAPS.TOM the owner signed, so the
-/// package verifies against what `load_signed` installed, and a CAPS.TOM that
-/// adds a signer without the owner's signature is not loaded.
+/// Signers come from an owner-signed CAPS.TOM. One added without that signature is not loaded.
 #[test]
 fn the_signer_table_is_the_signed_topologys() {
     use azos_topology::signed::{load_signed, DeviceContext, SignedFiles};
@@ -519,8 +477,7 @@ fn the_signer_table_is_the_signed_topologys() {
     let v = verify(&bytes, &topo).expect("verifies against the loaded topology");
     admit(&v, v.pkg.rows, &mut topo, &device()).expect("admitted");
 
-    // The author tries to add itself: a CAPS.TOM with an extra signer, signed
-    // by the author, not by the owner.
+    // Extra signer, and the signature is the author's.
     let evil = Device0::with_signers(&signer_text("evil", &stranger(), CEILING));
     let forged = dsig(&stranger(), evil.caps.as_bytes());
     let mut topo = Box::new(Topology::empty());
@@ -528,10 +485,7 @@ fn the_signer_table_is_the_signed_topologys() {
     assert!(load_signed(&mut topo, &files, owner().verifying_key().as_bytes(), &ctx).is_err());
 }
 
-/// A package refused after its rows were parsed in leaves the topology as it
-/// found it, so the next package is judged against the device and not against
-/// the debris of the last.
-///
+/// A refusal after parse leaves the topology unchanged, so the next package sees the device.
 /// **Canary**: drop the `rollback` in `admit`: the counts below change.
 #[test]
 fn a_refused_package_leaves_the_topology_as_it_was() {
@@ -543,7 +497,7 @@ fn a_refused_package_leaves_the_topology_as_it_was() {
     let v = verify(&b, &topo).unwrap();
     assert!(matches!(admit(&v, v.pkg.rows, &mut topo, &device()), Err(Refusal::OutsideWarrants { .. })));
     assert_eq!((topo.tasks_len(), topo.caps_pool_len()), (rows, caps));
-    // And one that fails the topology's own admission after the merge.
+    // Fails the topology's own admission after the merge.
     let wide = Device0::with_signers(&signer_text("acme", &author(), "mem_pages_max = 64\nwarrants = [\"endpoint:\"]\n"));
     let mut topo = wide.topology();
     let (rows, caps) = (topo.tasks_len(), topo.caps_pool_len());
@@ -551,15 +505,13 @@ fn a_refused_package_leaves_the_topology_as_it_was() {
     let v = verify(&b, &topo).unwrap();
     assert!(matches!(admit(&v, v.pkg.rows, &mut topo, &device()), Err(Refusal::Admission(_))));
     assert_eq!((topo.tasks_len(), topo.caps_pool_len()), (rows, caps));
-    // The same topology then takes a good package.
     let b = build(&Spec::acme(), &author());
     let v = verify(&b, &topo).unwrap();
     assert!(admit(&v, v.pkg.rows, &mut topo, &device()).is_ok());
     assert_eq!(topo.tasks_len(), rows + 1);
 }
 
-/// What the installer reads of a staged package: the head is enough to verify
-/// the signature and the metadata and to admit the rows; the images are not.
+/// Signature, metadata, and rows sit in the head. Images sit after it.
 #[test]
 fn the_head_of_a_package_is_enough_to_admit_it() {
     use azos_pkg::verify_head;

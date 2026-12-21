@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The one wait seam of this suite. The seam is process-wide and the tests run
-//! on parallel threads, so a single fake serves both models: a thread that runs
-//! an AHCI controller model (`ahci_tests`) gets that harness's sleep and wake,
-//! every other thread the block queue's timer-and-stamp model
-//! (`block_queue_tests::sleep_model`).
+//! Process-wide seam, so parallel tests share one fake. An AHCI harness thread
+//! uses that model's sleep and wake; every other thread uses the block-queue timer.
 
 use std::sync::Once;
 

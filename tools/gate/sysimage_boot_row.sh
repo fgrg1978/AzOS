@@ -5,8 +5,8 @@
 # Boot a system built with Kconfig SHARED_SYSIMAGE and judge the sealed system
 # image from its console.
 #
-#   tools/gate/sysimage_boot_row.sh <riscv64|aarch64> <kernel> <volume> shared
-#   tools/gate/sysimage_boot_row.sh <riscv64|aarch64> <kernel> <volume> tampered
+#   tools/gate/sysimage_boot_row.sh <riscv64|aarch64|x86_64> <kernel> <volume> shared
+#   tools/gate/sysimage_boot_row.sh <riscv64|aarch64|x86_64> <kernel> <volume> tampered
 #
 # shared:   the boot prints `[SYSIMG] /fat/SYSIMG.ELF sealed`, and the first two
 #           clients report their window: each `client window <va> -> PA <pa>,
@@ -30,7 +30,7 @@
 set -u
 
 isa="${1:-}"; kernel="${2:-}"; volume="${3:-}"; mode="${4:-}"
-case "$isa" in riscv64|aarch64) ;; *) echo "usage: $0 <riscv64|aarch64> <kernel> <volume> <shared|tampered>" >&2; exit 2 ;; esac
+case "$isa" in riscv64|aarch64|x86_64) ;; *) echo "usage: $0 <riscv64|aarch64|x86_64> <kernel> <volume> <shared|tampered>" >&2; exit 2 ;; esac
 case "$mode" in shared|tampered) ;; *) echo "usage: $0 <isa> <kernel> <volume> <shared|tampered>" >&2; exit 2 ;; esac
 [ -f "$kernel" ] && [ -f "$volume" ] || { echo "sysimage row ($isa): no kernel or volume" >&2; exit 2; }
 
@@ -56,6 +56,7 @@ blk=(-drive "file=$disk,if=none,format=raw,id=hd0" -device virtio-blk-device,dri
 case "$isa" in
     riscv64) qemu=qemu-system-riscv64; args=(-machine virt -nographic -bios default -m "${SYSIMG_RAM:-256M}" -smp 4 -global virtio-mmio.force-legacy=false "${blk[@]}" -kernel "$kernel") ;;
     aarch64) qemu="$(dirname "$0")/qemu_a64.py"; args=(-M virt,gic-version=3 -cpu max -smp 2 -m "${SYSIMG_RAM:-256M}" -nographic -global virtio-mmio.force-legacy=false "${blk[@]}" -kernel "$kernel") ;;
+    x86_64) qemu="$(dirname "$0")/qemu_x86.py"; args=(--tcg -M microvm -cpu max -smp 2 -m "${SYSIMG_RAM:-256M}" -nographic -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${blk[@]}" -kernel "$kernel") ;;
 esac
 
 log="$logdir/$isa-$mode.log"

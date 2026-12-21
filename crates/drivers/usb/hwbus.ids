@@ -3,18 +3,24 @@
 #
 # The ids the native USB host drivers (xHCI, DWC2) answer to, for the hardware bus
 # (crates/drivers/hwbus; build.rs turns every crates/drivers/*/hwbus.ids into
-# the native match table). Format: see crates/drivers/block/hwbus.ids.
+# the native match table). One line per id:
+#
+#   <driver> <selector> [boot] [dma[=<KCONFIG_SYMBOL>]] [if=<KCONFIG_SYMBOL>]
+#
+# <selector> and `boot`: see crates/drivers/block/hwbus.ids.
+# `dma`: the driver maps every page its device reaches through its DMA domain, so with an IOMMU the boot gives its function
+# a translating domain of its own; `dma=SYMBOL` only when the symbol is y.
 
 # xHCI host controller: class 0C (serial bus), sub class 03 (USB), programming
 # interface 30 (xHCI).
-xhci             pciclass:0c0330:ffffff   if=USB_XHCI
+xhci             pciclass:0c0330:ffffff   dma if=USB_XHCI
 # Device-tree xHCI: the generic binding and the Synopsys DesignWare USB3
 # controller. The id cannot see `dr_mode`, so the probe (kernel/src/boot/usb.rs,
 # azos_usb::dwc3) refuses a DWC3 that is not `dr_mode = "host"`: a board's
 # gadget port stays the gadget stack's. The glue that powers the PHY and the
 # clocks is the board's, SOC_FRAMEWORKS.
-xhci             dt:generic-xhci          if=USB_XHCI
-xhci             dt:snps,dwc3             if=USB_XHCI
+xhci             dt:generic-xhci          dma if=USB_XHCI
+xhci             dt:snps,dwc3             dma if=USB_XHCI
 # DesignWare USB 2.0 OTG core (Kconfig USB_DWC2): the Raspberry Pi's, in the
 # mainline tree's name and in the Pi firmware's, and the generic binding. The
 # probe (kernel/src/boot/usb.rs, azos_usb::dwc2::may_host) leaves a node whose

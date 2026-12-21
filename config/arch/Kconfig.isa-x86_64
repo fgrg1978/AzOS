@@ -115,9 +115,9 @@ choice
       CPUID.1:ECX[26]: the extended FP state save (fpu.rs)
       and the XCR0 register every AVX state needs. Fallback: FXSAVE (512 B,
       x87/SSE only), which also means no AVX anywhere. require adds +xsave.
-      Cost: the XSAVE area per task (576 B + each enabled component). Part
-      of x86-64-v3: at that level and above only `require` is offered (the
-      level compiles it in).
+      The XSAVE area per task grows with the enabled components. Part of
+      x86-64-v3: at that level and above only `require` is offered (the level
+      compiles it in).
       n: the fallback always. probe: the CPUID probe picks. require: the
       boot refuses a CPU without it.
 
@@ -138,7 +138,7 @@ choice
     help
       CPUID.1:ECX[28] and the XCR0 YMM component (CPUID.(0xD,0)). User
       images only (require adds +avx to their codegen); the kernel reaches
-      it only inside an FPU section. Cost: +256 B of YMM state per task in
+      it only inside an FPU section. AVX adds YMM state per task in
       the XSAVE area. Needs X86_XSAVE. Part of x86-64-v3: at that level and
       above only `require` is offered (the level compiles it in).
       n: the fallback always. probe: the CPUID probe picks. require: the
@@ -281,7 +281,7 @@ choice
     default X86_AVX512F_PROBE
     help
       CPUID.(7,0):EBX[16] and the XCR0 opmask/ZMM components (bits 5..7).
-      User images only (require adds +avx512f). Cost: +2 KiB of ZMM/opmask
+      User images only (require adds +avx512f). AVX-512 adds ZMM/opmask
       state per task in the XSAVE area, and frequency drops on some Intel
       parts while 512-bit code runs. Needs X86_AVX2. Part of x86-64-v4: at
       that level and above only `require` is offered (the level compiles it
@@ -453,7 +453,7 @@ choice
       is not in use (DRBG output: mixed, never credited, so RDRAND alone
       never seeds the pool). Exported to ring 3 as HWCAP_X86_RDRAND in the vDSO hwcap word (azos_libsys::vdso_hwcap).
       require adds +rdrand. Fallback: the pool's other sources.
-      Cost: one 96-byte draw at boot; each RDRAND is ~100-500 cycles.
+      Drawing from RDRAND adds instruction latency at boot.
       n: the fallback always. probe: the CPUID probe picks. require: the
       boot refuses a CPU without it.
 
@@ -588,12 +588,13 @@ endchoice
 
 choice
     prompt "SMEP (supervisor-mode execution prevention)"
-    default X86_SMEP_PROBE
+    default X86_SMEP_REQUIRE
     help
       CR4.SMEP after CPUID.(7,0):EBX[7]. Cost: none at runtime. Off: the
       kernel may execute user pages (an exploit primitive).
       n: the fallback always. probe: the CPUID probe picks. require: the
-      boot refuses a CPU without it.
+      boot refuses a CPU without it (the default; Intel Nehalem to Sandy
+      Bridge, within the v2 baseline, need probe).
 
     config X86_SMEP_NEVER
         bool "n: never use it"
@@ -605,6 +606,7 @@ endchoice
 
 choice
     prompt "SMAP (supervisor-mode access prevention)"
+    default X86_SMAP_REQUIRE if SECURITY_HARDENED || SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
     default X86_SMAP_PROBE
     help
       CR4.SMAP after CPUID.(7,0):EBX[20]; the user-access window
@@ -612,7 +614,8 @@ choice
       user copy. Fallback: no window (every kernel access to user memory
       allowed), as without the bit.
       n: the fallback always. probe: the CPUID probe picks. require: the
-      boot refuses a CPU without it.
+      boot refuses a CPU without it (the default of the Hardened,
+      Separation and Confidential postures; probe elsewhere).
 
     config X86_SMAP_NEVER
         bool "n: never use it"
@@ -624,13 +627,18 @@ endchoice
 
 choice
     prompt "UMIP (user-mode instruction prevention)"
+    default X86_UMIP_REQUIRE if SECURITY_HARDENED || SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
     default X86_UMIP_PROBE
     help
       CR4.UMIP after CPUID.(7,0):ECX[2]: SGDT/SIDT/SLDT/SMSW/STR fault in
       ring 3, so user code cannot read kernel table addresses. Cost: none.
       Fallback: the instructions stay legal (a KASLR leak).
       n: the fallback always. probe: the CPUID probe picks. require: the
-      boot refuses a CPU without it.
+      boot refuses a CPU without it (the default of the Hardened,
+      Separation and Confidential postures; probe elsewhere).
+      CPUID reports UMIP on Intel Core from Cannon Lake, Intel Atom from
+      Goldmont Plus and AMD from Zen 2; older parts refuse to boot under
+      require.
 
     config X86_UMIP_NEVER
         bool "n: never use it"
@@ -638,6 +646,32 @@ choice
         bool "probe: use it when the boot finds it, fall back otherwise"
     config X86_UMIP_REQUIRE
         bool "require: baseline; refuse to boot without it"
+endchoice
+
+choice
+    prompt "Interrupt remapping (VT-d IR, AMD-Vi interrupt tables)"
+    default X86_INTR_REMAP_REQUIRE if SECURITY_HARDENED || SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    default X86_INTR_REMAP_PROBE
+    help
+      Offered when the ACPI DMAR sets INTR_REMAP or the IVRS names an
+      AMD-Vi unit. Without it an MSI is a plain DMA write into the LAPIC
+      window: the device picks vector and delivery mode (NMI, INIT, any
+      exception vector), and ring 3 is refused `msi.<k>` grants. With
+      IOMMU_VTD the kernel enables VT-d remapping for the IOAPIC pins and
+      every MSI of a PCI function, then refuses the compatibility format.
+      AMD-Vi offers are not taken, and ring 3 gets no `msi.<k>` under
+      remapping yet.
+      n: boot line only. probe: boot on with a warning when the offer is not
+      taken. require: refuse to boot then (the default of the Hardened,
+      Separation and Confidential postures; probe elsewhere). No offer
+      (no IOMMU) boots under every choice.
+
+    config X86_INTR_REMAP_NEVER
+        bool "n: never use it"
+    config X86_INTR_REMAP_PROBE
+        bool "probe: warn when offered and not enabled"
+    config X86_INTR_REMAP_REQUIRE
+        bool "require: refuse to boot when offered and not enabled"
 endchoice
 
 choice
@@ -696,9 +730,9 @@ choice
       addresses (64 PiB of user space instead of 128 TiB) through a PML5
       above the PML4. boot.S decides it before paging is on (CR4.LA57
       cannot change in long mode), and arch/x86_64/src/mmu.rs
-      reads the depth back from CR4. Cost: one more level on every TLB
-      miss (one more memory access per walk, 4 KiB more per address
-      space). Only for a machine whose RAM or VA needs exceed 64/128 TiB.
+      reads the depth back from CR4. The extra level adds a memory access
+      per page-table walk and a top-level table per address space. Only for
+      a machine whose RAM or VA needs exceed 64/128 TiB.
       n: 4-level always (the depth is then a compile-time 4). probe: 5
       levels when the CPU has it. require: the boot refuses a CPU without
       it.
@@ -723,9 +757,9 @@ choice
       (arch/x86_64/src/cpu/cfi.rs): ring 0 is enforced, ring 3
       is not (IA32_U_CET is per process). Exported to ring 3 as
       HWCAP_X86_CET_IBT in the vDSO hwcap word (azos_libsys::vdso_hwcap), set
-      once the kernel sets CR4.CET. Cost when used: an ENDBR64 per function
-      entry (4 B); the CET state is an XSAVES supervisor component. Needs
-      X86_XSAVES.
+      once the kernel sets CR4.CET. An ENDBR64 at each function entry grows
+      the text, and CET state adds an XSAVES supervisor component.
+      Needs X86_XSAVES.
       n: the fallback always. probe: the CPUID probe picks. require: the
       boot refuses a CPU without it.
 
@@ -865,8 +899,8 @@ choice
     help
       Level-2 (PDPT) leaves after CPUID.80000001H:EDX[26]: one TLB entry
       per GiB for the kernel's direct map and the big fixed regions that
-      ask for them. Cost: none at runtime. Fallback: Mmu::pte_make_leaf
-      refuses a level-2 leaf and the caller maps 2 MiB leaves.
+      ask for them. The larger leaves reduce TLB pressure. Fallback:
+      Mmu::pte_make_leaf refuses a level-2 leaf and the caller maps 2 MiB leaves.
       n: the fallback always. probe: the CPUID probe picks. require: the
       boot refuses a CPU without it.
 
@@ -894,8 +928,8 @@ choice
       CLOS. CPUID.(7,0):EBX[15] PQE, CPUID.(0x10,0):EBX[1] L3 CAT and
       CPUID.(0x10,1) (CBM length, highest COS) and (0x10,3) (MBA). A CLOS
       above the highest COS is refused, never masked. QEMU TCG models none of
-      it. n: nothing is read or written. require: a CPU without L3 CAT is
-      refused.
+      it. n: read CPUID at boot but leave RDT unused. require: a CPU without
+      L3 CAT is refused.
 
     config X86_RDT_NEVER
         bool "n: never use it"
@@ -1010,14 +1044,11 @@ config X86_XSAVE_AREA_BYTES
     help
       The XSAVE image each task slot keeps for its ring-3 FP/SIMD state, and
       the copy a forked child inherits (Task::fork_regs).  The boot enables
-      the largest XCR0 set that fits: AVX-512 needs about 2.7 KiB, AVX 832
-      bytes, x87+SSE 576.  A CPU whose set does not fit is limited to the
-      next smaller one, so user code there sees no AVX-512 (or no AVX).
-      Cost: 2 x this x MAX_TASKS of .bss (edge, 64 tasks: 128 KiB at the
-      1 KiB default; fleet, 4096 tasks at 2752: 22 MiB); time: one
-      XSAVEOPT/XRSTOR pair per context switch that changes the ring-3 owner,
-      proportional to the components in use, not to this size.  fleet
-      defaults to AVX-512 (server parts have it); edge and embedded to AVX.
+      the largest XCR0 set that fits. A smaller area can limit user code
+      to AVX or to x87/SSE. Static RAM grows with the area size and MAX_TASKS.
+      When a context switch changes the ring-3 owner, XSAVEOPT/XRSTOR takes
+      time proportional to the components in use. The fleet default allows
+      AVX-512, and the edge and embedded defaults allow AVX.
 
 config X86_CPPC_CAPACITY
     bool "Core capacity from the firmware's performance levels (AMD CPPC, Intel HWP)"
@@ -1039,7 +1070,8 @@ config X86_CPPC_CAPACITY
       0x80000026) with a fixed efficiency-core capacity, two classes at most,
       and no preferred-core order (Linux amd_cppc=disable). A CPU that reads
       no level also leaves the whole machine on the CPUID path.
-      Cost: a few MSR reads per CPU at boot; no RAM beyond 128 bytes.
+      The boot-time work grows with the number of CPUs that read the MSRs.
+      The capacity levels use a fixed amount of RAM.
 
 choice
     prompt "Split-lock detection (IA32_CORE_CAPABILITIES, MSR_TEST_CTRL)"

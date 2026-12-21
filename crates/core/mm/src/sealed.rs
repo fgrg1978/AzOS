@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::addr::phys_to_virt;
 use crate::{cow_table, pmm, vmm};
 
-pub const MAX_RUNS: usize = 4;
+pub const MAX_RUNS: usize = 5;
 
 static BASE: [AtomicUsize; MAX_RUNS] = [const { AtomicUsize::new(0) }; MAX_RUNS];
 static PAGES: [AtomicUsize; MAX_RUNS] = [const { AtomicUsize::new(0) }; MAX_RUNS];

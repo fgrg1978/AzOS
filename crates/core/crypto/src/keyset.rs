@@ -1,28 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The device's key set (Kconfig `KEY_ROTATION`): the embedded keys plus keys added
-//! by signed records, with a key epoch floor and revocation. Each key has a
-//! [`Role`]: the update key (kernels, manifests, livepatches) or the module key
-//! (native `.az` modules). A role's keys never verify for the other, each role
-//! has its own floor, and a record changes the keys of the one role it names.
-//!
-//! Records are signed by the **root key** alone: an offline key embedded in the
-//! build beside the update key and never used to sign an update. A verifying
-//! key cannot change the set; a build with no root key accepts no record.
-//!
-//! A key verifies when it is not revoked and its epoch is at or above its
-//! role's floor. A record (`KSET`) adds a key, adds one and raises the floor (the
-//! rotation), revokes one by id, or raises the floor; it is signed by a key
-//! that verifies in the set it changes, carries the next sequence number, and
-//! can never leave the set with no verifying key. The design is
-//! `Documentation/design/key-rotation.md`; the wire layout is repeated here.
-//!
-//! Each record signs the hash of the one before it (`prev`: SHA-256 of the whole
-//! previous record, signature included; for the first record, [`genesis`], which
-//! binds the embedded update key, the embedded module key and the root key). A
-//! record is therefore bound to its place in one chain: it cannot be spliced into
-//! another device's or another chain's, and the records cannot be reordered.
-//!
+//! The device's key set (`KEY_ROTATION`): embedded keys plus signed records, a per-role epoch floor, and revocation. A role's keys never verify for the other.
 //! ```text
 //!  0   4  magic "KSET"
 //!  4   2  algorithm id
@@ -42,23 +20,17 @@ use crate::ct::ct_eq;
 use crate::sha256::{sha256, Digest, Sha256};
 use crate::sig::{key_id, SigAlg, TrustedKeys, KEY_LEN, SIG_LEN};
 
-/// `KSET`.
 pub const RECORD_MAGIC: [u8; 4] = *b"KSET";
-/// Bytes of a record before its operand.
 pub const RECORD_FIXED_LEN: usize = 84;
 /// Domain tag of the signed message: no other signature of the update key is one over a record.
 pub const RECORD_DOMAIN: [u8; 16] = *b"azos-kset-v1\0\0\0\0";
-/// Domain tag of the genesis value a first record binds.
 pub const GENESIS_DOMAIN: [u8; 16] = *b"azos-kset-gen-v1";
-/// The record layout this build reads (bytes 46..48). Never 0, so a zeroed field is no layout; a
-/// later layout takes another value, so a device refuses it before it reads a length from it.
+/// Layout id in bytes 46..48. Never 0, so a zeroed field is no layout; any other value is refused before a length is read from it.
 pub const RECORD_FORMAT: u16 = 1;
-/// The longest record of the configured algorithm.
 pub const RECORD_MAX_LEN: usize = RECORD_FIXED_LEN + KEY_LEN + SIG_LEN;
 /// Entries a set may hold at most (Kconfig `KEY_SET_MAX` ranges up to it).
 pub const KEY_SET_HARD_MAX: usize = 8;
 
-/// What a key signs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum Role {
@@ -68,11 +40,9 @@ pub enum Role {
     Module = 1,
 }
 
-/// Roles a set holds keys of.
 pub const ROLES: usize = 2;
 
 impl Role {
-    /// The role a record's byte names.
     pub const fn from_u8(b: u8) -> Option<Self> {
         match b {
             0 => Some(Role::Update),
@@ -82,7 +52,6 @@ impl Role {
     }
 }
 
-/// What a record does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum Op {
@@ -92,12 +61,10 @@ pub enum Op {
     Rotate = 2,
     /// The key with this id no longer verifies.
     Revoke = 3,
-    /// Raise the floor.
     Raise = 4,
 }
 
 impl Op {
-    /// The op a record's byte names.
     pub const fn from_u8(b: u8) -> Option<Self> {
         match b {
             1 => Some(Op::Add),
@@ -108,7 +75,6 @@ impl Op {
         }
     }
 
-    /// Bytes of the operand.
     pub const fn operand_len(self) -> usize {
         match self {
             Op::Add | Op::Rotate => KEY_LEN,
@@ -125,23 +91,17 @@ pub enum Refusal {
     Disabled = 1,
     /// Not a record: magic, a reserved field, an unknown op, a signature length the algorithm lacks, trailing bytes.
     Format = 2,
-    /// Cut short.
     Truncated = 3,
-    /// An algorithm this device does not accept.
     Algorithm = 4,
     /// Not the next sequence number: a replay or a gap.
     Sequence = 5,
-    /// Its signer is not a verifying key of the set.
     Signer = 6,
-    /// The signature does not hold.
     Signature = 7,
     /// An epoch the op does not allow (below the floor, or not above it).
     Epoch = 8,
     /// The key is already in the set, revoked or not.
     Duplicate = 9,
-    /// No free slot.
     Full = 10,
-    /// The id is not in the set.
     Unknown = 11,
     /// The record would leave no verifying key.
     LastKey = 12,
@@ -149,13 +109,11 @@ pub enum Refusal {
     Busy = 13,
     /// The record chain could not be written (or would outgrow its file).
     Storage = 14,
-    /// The record chain on the volume is shorter than BOOTMETA remembers (it was cut): no record
-    /// is applied until the chain is restored.
+    /// The chain on the volume is shorter than BOOTMETA remembers: no record is applied until it is restored.
     Cut = 15,
     /// The recovery slot's signature names a key the record would retire: re-sign it first.
     RecoverySlot = 16,
-    /// Its `prev` is not the hash of the last record applied (or of the genesis value): it belongs
-    /// to another chain, or to another place in this one.
+    /// Its `prev` is not the hash of the last record (or the genesis): another chain, or another place in this one.
     Prev = 17,
 }
 
@@ -186,7 +144,6 @@ pub struct Outcome {
     pub key8: u64,
     /// The floor after it (accepted), or in force (refused).
     pub floor: u32,
-    /// Accepted, or why not.
     pub result: Result<(), Refusal>,
 }
 
@@ -197,7 +154,6 @@ impl Outcome {
     }
 }
 
-/// A parsed record, borrowed.
 struct Record<'a> {
     op: Op,
     role: Role,
@@ -236,10 +192,8 @@ impl<'a> Record<'a> {
     }
 }
 
-/// The `prev` of a chain's first record: it binds the embedded update key, the embedded module key
-/// (all zero: none) and the root key, in that order, so a record signed for one device's anchors is
-/// not the first record of another's. **Canary:** `keyset-canary-genesis-module` leaves the module
-/// key out.
+/// The `prev` of a chain's first record: it binds the embedded update key, the module key (all zero: none) and the root, in that order, so one device's anchors are not another's first record.
+/// **Canary:** `keyset-canary-genesis-module` leaves the module key out.
 pub fn genesis(update: &[u8; KEY_LEN], module: &[u8; KEY_LEN], root: &[u8; KEY_LEN]) -> Digest {
     let mut h = Sha256::new();
     h.update(&GENESIS_DOMAIN);
@@ -257,8 +211,7 @@ pub fn record_hash(rec: &[u8]) -> Digest {
     sha256(rec)
 }
 
-/// Bytes the record that starts `head` takes, from its first [`RECORD_FIXED_LEN`] bytes: where the
-/// next one starts in a chain.
+/// Bytes the record that starts `head` takes, from its first [`RECORD_FIXED_LEN`] bytes: where the next one starts in a chain.
 pub fn wire_len(head: &[u8]) -> Result<usize, Refusal> {
     if head.len() < RECORD_FIXED_LEN {
         return Err(Refusal::Truncated);
@@ -275,8 +228,7 @@ pub fn wire_len(head: &[u8]) -> Result<usize, Refusal> {
     Ok(RECORD_FIXED_LEN + op.operand_len() + alg.sig_len())
 }
 
-/// The keys of a device that can rotate: at most `N` entries (live and revoked) of every role, the
-/// floor of each role and the sequence number of the last record applied.
+/// At most `N` entries (live and revoked) of every role, each role's floor, and the sequence of the last record applied.
 #[derive(Clone, Copy)]
 pub struct KeySet<const N: usize> {
     slots: [Option<Entry>; N],
@@ -291,29 +243,27 @@ pub struct KeySet<const N: usize> {
 impl<const N: usize> KeySet<N> {
     const _CAP: () = assert!(N >= 1 && N <= KEY_SET_HARD_MAX);
 
-    /// A set that trusts nothing.
     pub const fn empty() -> Self {
         let () = Self::_CAP;
         KeySet { slots: [None; N], floors: [0; ROLES], seq: 0, head: [0; 32], root: [0; KEY_LEN] }
     }
 
-    /// The set of a device that has applied no record and embeds no module key: the embedded update
-    /// key at epoch 0 (none, when it is all zero).
+    /// No record applied and no module key: the embedded update key at epoch 0 (none, when it is all zero).
     pub fn anchor(key: &[u8; KEY_LEN], root: &[u8; KEY_LEN]) -> Self {
         Self::anchors(key, &[0; KEY_LEN], root)
     }
 
-    /// [`KeySet::anchor`] with the embedded module key beside it, at epoch 0. A module key that is
-    /// all zero, the update key's bytes, or one a set of a single entry has no room for is none: no
-    /// key serves two roles. The genesis value binds the module key the set holds (zero: none), so
-    /// two builds whose sets agree share it.
+    /// [`KeySet::anchor`] with the embedded module key at epoch 0. All zero, the update key's bytes, or no room in a one-slot set: none. No key serves two roles.
+    /// Genesis binds the module key the set holds (zero: none), so two builds whose sets agree share it.
     pub fn anchors(update: &[u8; KEY_LEN], module: &[u8; KEY_LEN], root: &[u8; KEY_LEN]) -> Self {
-        let held = !TrustedKeys::is_empty(module) && !ct_eq(module, update) && N > 1;
+        let held = crate::ed25519::usable_key(module) && !ct_eq(module, update) && N > 1;
         let module = if held || cfg!(feature = "keyset-canary-genesis-raw") { module } else { &[0; KEY_LEN] };
         let mut s = Self::empty();
-        s.root = *root;
+        if crate::ed25519::usable_key(root) {
+            s.root = *root;
+        }
         s.head = genesis(update, module, root);
-        if !TrustedKeys::is_empty(update) {
+        if crate::ed25519::usable_key(update) {
             s.slots[0] = Some(Entry { key: *update, id: key_id(SigAlg::CONFIGURED.id(), update), epoch: 0, revoked: false, role: Role::Update });
         }
         if held {
@@ -327,17 +277,14 @@ impl<const N: usize> KeySet<N> {
         self.floors[Role::Update as usize]
     }
 
-    /// The epoch floor of `role`'s keys.
     pub const fn floor_of(&self, role: Role) -> u32 {
         self.floors[role as usize]
     }
 
-    /// The sequence number of the last record applied.
     pub const fn seq(&self) -> u32 {
         self.seq
     }
 
-    /// The `prev` the next record must carry.
     pub const fn head(&self) -> &Digest {
         &self.head
     }
@@ -347,18 +294,15 @@ impl<const N: usize> KeySet<N> {
             && (e.epoch >= self.floors[e.role as usize] || cfg!(feature = "keyset-canary-epoch-ignored"))
     }
 
-    /// Does `e` verify for `role`? **Canary:** `keyset-canary-role-ignored` lets a key of either role
-    /// verify for both.
+    /// Does `e` verify for `role`? **Canary:** `keyset-canary-role-ignored` lets a key of either role verify for both.
     fn verifies_as(&self, e: &Entry, role: Role) -> bool {
         (e.role == role || cfg!(feature = "keyset-canary-role-ignored")) && self.verifies(e)
     }
 
-    /// Update keys that verify now.
     pub fn verifying(&self) -> usize {
         self.verifying_of(Role::Update)
     }
 
-    /// Keys of `role` that verify now.
     pub fn verifying_of(&self, role: Role) -> usize {
         self.slots.iter().flatten().filter(|e| e.role == role && self.verifies(e)).count()
     }
@@ -372,14 +316,12 @@ impl<const N: usize> KeySet<N> {
         }
     }
 
-    /// Hold the update keys' floor at least at `stored`, the volume's raise-only `min_key_epoch`: a
-    /// chain that was cut cannot bring a retired key back. A key added at or above the floor before
-    /// the cut still verifies.
+    /// Hold the update floor at least at `stored`, the volume's raise-only `min_key_epoch`: a cut chain cannot bring a retired key back.
+    /// A key added at or above the floor before the cut still verifies.
     pub fn lift_floor(&mut self, stored: u32) {
         self.lift_floor_of(Role::Update, stored);
     }
 
-    /// [`KeySet::lift_floor`] for the keys of `role`.
     pub fn lift_floor_of(&mut self, role: Role, stored: u32) {
         if stored > self.floors[role as usize] && !cfg!(feature = "keyset-canary-bootmeta-floor") {
             self.raise(role, stored);
@@ -413,8 +355,7 @@ impl<const N: usize> KeySet<N> {
         self.apply_admitting(rec, |_, _| Ok(()))
     }
 
-    /// Apply one record that `admit` also accepts: it sees the set before and the set the record
-    /// leads to, once every rule of the set holds, and its refusal is the record's.
+    /// Apply one record that `admit` also accepts: the set before and the set the record leads to, once every rule holds. Its refusal is the record's.
     pub fn apply_admitting(&mut self, rec: &[u8], admit: impl FnMut(&Self, &Self) -> Result<(), Refusal>) -> Outcome {
         let mut out = Outcome { op: 0, seq: 0, key8: 0, floor: self.floor(), result: Ok(()) };
         let role = rec.get(45).copied().and_then(Role::from_u8).unwrap_or(Role::Update);
@@ -461,12 +402,14 @@ impl<const N: usize> KeySet<N> {
         match r.op {
             Op::Add | Op::Rotate => {
                 let k = key(r.operand)?;
+                if !crate::ed25519::usable_key(&k) {
+                    return Err(Refusal::Format);
+                }
                 let ok_epoch = if r.op == Op::Add { r.epoch >= floor } else { r.epoch > floor };
                 if !ok_epoch {
                     return Err(Refusal::Epoch);
                 }
-                // A rotation raises first: a tombstone the new floor drops no longer
-                // makes its key a duplicate.
+                // A rotation raises first: a tombstone the new floor drops no longer makes its key a duplicate.
                 if r.op == Op::Rotate && !cfg!(feature = "keyset-canary-rotate-order") {
                     next.raise(r.role, r.epoch);
                 }
@@ -517,8 +460,7 @@ impl<const N: usize> KeySet<N> {
         TrustedKeys::key_by_id(self, id).copied()
     }
 
-    /// The set a chain of records leads to from `anchor`, and how it ended: every record is
-    /// applied in order, the first refusal ends the replay (the set stands at the last good record).
+    /// The set a chain leads to from `anchor`. Records apply in order. The first refusal stops the replay and the set stays at the last good record.
     /// `each` sees every outcome, the refusal too.
     pub fn replay(anchor: &[u8; KEY_LEN], root: &[u8; KEY_LEN], chain: &[u8], stored_floor: u32, each: impl FnMut(&Outcome)) -> Replay<N> {
         Self::replay_admitting(anchor, root, chain, stored_floor, |_, _| Ok(()), each)
@@ -577,12 +519,10 @@ impl<const N: usize> KeySet<N> {
     }
 }
 
-/// The result of [`KeySet::replay`].
 #[derive(Clone, Copy)]
 pub struct Replay<const N: usize> {
     /// The set the good records lead to, the volume's floor applied.
     pub set: KeySet<N>,
-    /// Records applied.
     pub applied: u32,
     /// Where the chain stopped being good (byte offset) and why; `None` when all of it was.
     pub stopped: Option<(usize, Refusal)>,

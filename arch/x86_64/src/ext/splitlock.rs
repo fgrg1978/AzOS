@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `MSR_TEST_CTRL` bit 29 makes a cross-line locked atomic raise #AC instead of a bus lock.
-//! The MSR is touched only after CPUID says IA32_CORE_CAPABILITIES and that MSR's bit 5 is set. Otherwise a missing MSR is a #GP. It is per core.
+//! MSR_TEST_CTRL bit 29 turns a cross-line locked atomic into #AC instead of a bus lock.
+//! Touch that MSR only after CPUID reports IA32_CORE_CAPABILITIES and bit 5 of that MSR is set. A missing MSR is a #GP. The bit is per core.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 

@@ -45,7 +45,7 @@ Source: `crates/core/time/src/lib.rs`, `arch/api/src/lib.rs` (`Cpu::now_ticks`, 
 
 A task that blocks on a timer deadline moves the comparator only when the deadline is earlier than what the hart already has programmed (`timebase::arm_if_earlier`, `timer_arm::earlier_than_programmed`); otherwise nothing is written. A CPU that stops its tick under `NOHZ_FULL` uses `IdleKeepalive` with the stop bound as the cap (see [scheduler.md](scheduler.md)).
 
-Source: `crates/core/time/src/timer_arm.rs`, `crates/core/time/src/lib.rs` (`set_next_tick_smart`, `set_next_tick_tickless`, `arm_if_earlier`), `config/kernel/Kconfig.sched` (`SCHED_HZ`).
+Source: `crates/core/time/src/timer_arm.rs`, `crates/core/time/src/lib.rs` (`set_next_tick_smart`, `set_next_tick_tickless`, `arm_if_earlier`), `crates/core/sched/Kconfig.sched` (`SCHED_HZ`).
 
 ## Clock ids
 
@@ -117,10 +117,10 @@ A measurement is `offset_ns` (reference minus our wall clock at the same instant
 | Action | Rule |
 |---|---|
 | **Filter** | a sample whose delay exceeds `max_delay_ns`, or twice the smallest of the last `DELAYS` (8) delays plus `DELAY_SLACK_NS`, is `Filtered` (queued behind a busy link) |
-| **First sample** | the clock has never been set: `Stepped` unconditionally |
-| **Slew** | `|offset| <= step_ns`: the offset becomes the phase still to remove, removed exponentially with time constant `PLL_GAIN * tc_ns`, at no more than `max_slew_ppb`; the frequency loop updates the standing correction `freq_ppb` from the rate error the sample interval shows (no update from an interval under `MIN_FREQ_INTERVAL_NS`) |
-| **Step** | `step_ns < |offset| <= panic_ns`: stepped only after `confirm` consecutive samples that agree with each other; until then `Filtered` |
-| **Refuse** | `|offset| > panic_ns` once the clock has been set: `Refused`, nothing moves |
+| **First reference step** | an unset clock steps on the first valid sample. An RTC-seeded clock waits for `confirm` offsets that agree within `step_ns` |
+| **Slew** | `abs(offset) <= step_ns`: the offset becomes the phase still to remove, removed exponentially with time constant `PLL_GAIN * tc_ns`, at no more than `max_slew_ppb`. The frequency loop accumulates rate error across samples until at least `MIN_FREQ_INTERVAL_NS` has elapsed, then updates `freq_ppb` |
+| **Step** | `step_ns < abs(offset) <= panic_ns`: stepped only after `confirm` consecutive samples that agree with each other; until then `Filtered` |
+| **Refuse** | `abs(offset) > panic_ns` once the clock has synchronized to a reference: `Refused`, nothing moves |
 
 `Params::DEFAULT`: step threshold 128 ms, panic threshold 1000 s, 500 ppm limits on frequency and slew, a 16 s time constant, a 1 s delay ceiling, two samples to confirm. At 500 ppm the wall clock cannot go backwards while slewing.
 
@@ -139,7 +139,7 @@ Source: `crates/core/time/src/clockdisc.rs`, `crates/core/syscall/src/clock.rs`.
 | Op | Right | Meaning |
 |---|---|---|
 | `sample(offset_ns, delay_ns, source)` | `WRITE` | offer a measurement; `source` must be `SOURCE_NTP` or `SOURCE_PTP` (else `BAD_ARGUMENT`). Answers `SLEWED` (0), `STEPPED` (1) or `FILTERED` (2); `REFUSED` when the offset is a step the clock will not make |
-| `status()` | `READ` | `Status { state, source, freq_ppb, phase_ns, steps, rejected }`; `state` is `STATE_UNSET`, `STATE_SYNCED` or `STATE_SEEDED` (set from the RTC at boot, no reference has measured it yet) |
+| `status()` | `READ` | `Status { state, source, freq_ppb, phase_ns, steps, rejected }`; `state` is `STATE_UNSET`, `STATE_SYNCED` or `STATE_SEEDED` (set from the RTC at boot, awaiting reference confirmation) |
 | `rtc_read()` | `READ` | the real-time clock's time, UTC seconds since 1970-01-01. `NO_RESOURCE` without an RTC, `NOT_READY` when the chip says its time is lost, `FAULT` on a bus failure |
 | `rtc_set(unix_secs)` | `WRITE` | set the real-time clock (not the wall clock). An effect of kind `KIND_CLOCK`. `BAD_ARGUMENT` for a time the chip cannot hold, `NO_RESOURCE` without an RTC, `FAULT` on a bus failure, `REFUSED` when the effect gate refuses the record |
 
@@ -160,7 +160,7 @@ The board's battery-backed clock (`azos_rtc`, Kconfig `DRV_RTC`) is the wall clo
 
 Every chip reads and sets UTC seconds since the epoch through one trait (`Rtc::read`, `Rtc::set`). A chip that keeps a calendar goes through `azos_rtc::civil`; it holds 2000..=2099 and a set outside that is `Range`. The CMOS read is a snapshot between two updates (it waits for `UIP` to clear, bounded by `RTC_UIP_POLLS`, and believes two readings that agree); the goldfish read takes the low word first because that read latches the high word. A chip that says its time is not to be trusted (PCF8563 `VL`, CMOS `VRT`, registers that are not a date) answers `Lost`. The memory-mapped chips are not bound to a driver on the hardware bus: the kernel reads and loads the time and touches nothing else, so a task holding the device capability can still map the window.
 
-**Seeding.** `kernel/src/boot/rtc.rs` reads the chip once, before the network. A time before `RTC_FLOOR_YEAR` (a battery reset to 2000, a chip nobody set) or one the chip calls lost is reported and not used. Any other time becomes the wall clock (`azos_syscall::clock::seed_wall`): a step, recorded as `Rule::ClockStep` (`Admit`, threshold 0). The discipline is not told. It stays `Unset`, so the first NTP or PTP sample steps without confirming and is not bounded by the panic threshold (an RTC may be years off); `Clock::status` reports `STATE_SEEDED` until then. A clock a reference already set is not seeded.
+**Seeding.** `kernel/src/boot/rtc.rs` reads the chip once, before the network. A time before `RTC_FLOOR_YEAR` (a battery reset to 2000, a chip nobody set) or one the chip calls lost is reported and not used. Any other time becomes the wall clock (`azos_syscall::clock::seed_wall`), with the step recorded as `Rule::ClockStep` (`Admit`, threshold 0). `Clock::status` reports `STATE_SEEDED` until two agreeing reference samples confirm the first step. This step can exceed the panic threshold because the RTC may be years off. A clock a reference already set is not seeded.
 
 **Write-back.** When a sample steps the wall clock (`Verdict::Stepped`, from either source), `persist_wall` sets the RTC to the wall clock's seconds, so the next boot starts from a time a reference gave. A failed write-back is a boot-log line, not an error. The set is an effect of kind `KIND_CLOCK` (subject `0xff00`, `a0` the clock id, `a1` the seconds saturated to 32 bits): with `EFFECT_WRITE_AHEAD` its record is committed before the chip is written; `rtc_set` from a task is the same effect, charged to that task.
 
@@ -178,7 +178,7 @@ A reply is accepted only if all of these hold:
 
 * a request is outstanding, and the reply comes from the configured server's address and port 123;
 * the header qualifies (`header_acceptable`): server mode, version 1 to 4, not "unsynchronised" (leap indicator 3), stratum 1 to 15 (stratum 0 is a kiss-o'-death);
-* it echoes the 64-bit nonce the client put in its transmit timestamp, drawn from the kernel entropy pool when a seeded source is installed;
+* it echoes the 64-bit nonce the client put in its transmit timestamp, drawn from the kernel generator for each attempt;
 * its transmit timestamp is non-zero and, in NTP era 0, not before 2020-01-01; the era bit is honoured, so a time past 2036 is accepted.
 
 Source: `crates/net/stack/src/ntp.rs`, `kernel/src/boot/net.rs` (`install_net_config`).
@@ -189,16 +189,17 @@ Source: `crates/net/stack/src/ntp.rs`, `kernel/src/boot/net.rs` (`install_net_co
 
 * **Transport.** IEEE 1588 over UDP, the multicast group 224.0.1.129, port 319 (event) and 320 (general). Raw-Ethernet (802.1AS) is not part of the daemon's transport: it needs a packet socket, which the kernel keeps to itself.
 * **Domain.** `ptp_domain` of the node's `[clock]` row, published by the kernel as `clock/ptp_domain` in the `inspect.clock` view region (Kconfig `PTPD`; the built-in topology declares `PTPD_DOMAIN`, default 0). A node whose row declares none takes no part: the daemon says so and ends.
+* **Trust.** Master selection uses unauthenticated PTP messages in the configured domain. A deployment that enables PTP trusts the network segment carrying those messages.
 * **Protocol.** The best master clock algorithm for a slave-only ordinary clock (`bmc.rs`), then end-to-end delay measurement from Sync, Follow_Up, Delay_Req and Delay_Resp (`port.rs`, wire format in `wire.rs`). The master's PTP-scale (TAI) timestamps are moved by the `currentUtcOffset` its Announce states before they meet the wall clock; a master that does not state a valid offset gives no sample.
 * **Timestamps.** Software timestamps, taken after a datagram is taken off the socket.
-* **Feeding the kernel.** Each exchange ends in one `(offset_ns, delay_ns)` pair, offered with `Clock::sample` and source `SOURCE_PTP`. The daemon disciplines nothing itself; the kernel's loops filter, slew or step.
+* **Feeding the kernel.** A valid exchange yields an `(offset_ns, delay_ns)` pair, offered with `Clock::sample` and source `SOURCE_PTP`. The kernel's loops filter, slew or step.
 
 Source: `userspace/services/ptpd/src/main.rs`, `userspace/services/ptpd/src/port.rs`, `userspace/services/ptpd/src/bmc.rs`, `userspace/services/ptpd/src/wire.rs`, `userspace/services/ptpd/src/link.rs`, `kernel/src/boot/inspect_views.rs` (`build_view`, `ViewKind::Clock`).
 
 ## Sleeping and deadlines
 
-* **`SYS_SLEEP_UNTIL`** blocks the caller on the counter. `a0` is an absolute deadline in nanoseconds on the monotonic clock (converted with `ns_to_ticks_ceil`), or, with `SLEEP_RELATIVE` in `a1`, a duration from now. It returns 0 after blocking, 1 if the deadline had already passed at entry, and `-EINVAL` for an unknown flag. The caller waits on `WaitReason::Timer`; the timer interrupt wakes expired sleepers and programs the next interrupt for the nearest deadline.
-* **Message deadlines.** A call carries `MsgDesc::deadline` and `MsgDesc::clock_id`. The kernel serves one clock there: any `clock_id` other than `ClockId::MONO`, or a label bit outside `LABEL_KNOWN`, is refused with `-EINVAL`. A non-zero deadline at or before now is refused with `-EDEADLINE` and a `Rule::DeadlineExpired` decision record, before the call is queued.
+* **`SYS_SLEEP_UNTIL`** blocks the caller on the counter. `a0` is an absolute deadline in nanoseconds on the monotonic clock (converted with `ns_to_ticks_ceil`), or, with `SLEEP_RELATIVE` in `a1`, a duration from now. It returns 0 after blocking, 1 if the deadline had already passed at entry, and `Invalid` for an unknown flag. The caller waits on `WaitReason::Timer`; the timer interrupt wakes expired sleepers and programs the next interrupt for the nearest deadline.
+* **Message deadlines.** A call carries `MsgDesc::deadline` and `MsgDesc::clock_id`. The kernel serves one clock there: any `clock_id` other than `ClockId::MONO`, or a label bit outside `LABEL_KNOWN`, is refused with `Invalid`. A non-zero deadline at or before now is refused with `Deadline` and a `Rule::DeadlineExpired` decision record, before the call is queued.
 * **Tick rate.** `timebase::sched_hz_get` is the scheduler tick rate (Kconfig `SCHED_HZ`); the comparator is programmed at the earlier of the next tick and the nearest timer deadline, so a sleeper wakes on time between ticks (see [scheduler.md](scheduler.md)).
 
 Source: `crates/core/syscall/src/sleep.rs`, `crates/core/abi/src/syscall_nr.rs` (`SYS_SLEEP_UNTIL`, `SLEEP_RELATIVE`), `crates/core/syscall/src/ipc_deadline.rs`, `crates/core/abi/src/ipc_msg.rs` (`MsgDesc`), `crates/core/time/src/lib.rs`.

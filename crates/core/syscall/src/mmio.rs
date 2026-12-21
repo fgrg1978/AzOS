@@ -9,7 +9,7 @@
 use crate::handlers::*;
 use azos_arch::PAGE_SIZE;
 
-/// The largest register window one `DOMAIN_MMIO_MAP` maps (1 MiB).
+/// The most one `DOMAIN_MMIO_MAP` maps, counted in whole pages (1 MiB).
 const WINDOW_MAX_BYTES: u64 = 1024 * 1024;
 
 /// A capability refusal written at dispatch level returns -1, the value of
@@ -17,9 +17,10 @@ const WINDOW_MAX_BYTES: u64 = 1024 * 1024;
 const E_PERM: i64 = -1;
 
 /// `DOMAIN_MMIO_MAP`: a0 = device handle, a1 = access (`CapPerms` bits: READ,
-/// or READ|WRITE). Maps exactly the device's register window into the calling
-/// task's user page table, read-only unless WRITE was asked, and returns its
-/// virtual address.
+/// or READ|WRITE). Maps the pages holding the device's register window into the
+/// calling task's user page table, read-only unless WRITE was asked, and
+/// returns the virtual address of the window's first register; the bus refuses
+/// a window whose pages expose another device.
 ///
 /// Refusals, in order: a handle above `u32::MAX`, naming no device or a device
 /// a kernel driver owns or may still take, one whose probe failed, or one with
@@ -39,16 +40,20 @@ pub fn sys_mmio_map(a0: u64, a1: u64) -> i64 {
     let Some((base, size)) = azos_ipc::mmio_cap::mmio_claim(index) else {
         return azos_abi::error::Status::Invalid.to_syscall_ret();
     };
-    let mapped = (size != 0 && size <= WINDOW_MAX_BYTES && base % PAGE_SIZE as u64 == 0 && size % PAGE_SIZE as u64 == 0)
-        .then(|| {
+    let page = PAGE_SIZE as u64;
+    let offset = base % page;
+    let mapped = size
+        .checked_add(offset)
+        .filter(|&span| size != 0 && span <= WINDOW_MAX_BYTES)
+        .and_then(|span| {
             crate::phys_map::map_user(&crate::phys_map::Grant {
-                pa: base as usize,
-                pages: size as usize / PAGE_SIZE,
+                pa: (base - offset) as usize,
+                pages: span.div_ceil(page) as usize,
                 write: writable,
                 mem: azos_arch_api::MemType::Device,
             })
         })
-        .flatten();
+        .map(|va| va + offset as usize);
     match mapped {
         Some(va) => va as i64,
         None => {

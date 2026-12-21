@@ -151,3 +151,6 @@ codegen-units = 1
 strip = true
 
 [workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }

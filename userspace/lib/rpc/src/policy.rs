@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Bounded view of peers and endpoint exports from the signed topology.
 //!
-//! Nothing leaves except through an export to the requester's class, and the view only
-//! ever has less in it than the topology said.
+//! A call leaves only through an export to the requester's class. The view never
+//! holds more than the topology listed.
 
 use azos_idl::OpInfo;
 
@@ -22,7 +22,7 @@ pub struct Name {
 impl Name {
     pub const EMPTY: Name = Name { len: 0, b: [0; NAME_MAX] };
 
-    /// `s` as a name; `None` if empty or over [`NAME_MAX`].
+    /// `s` as a name. `None` if it is empty or longer than [`NAME_MAX`].
     pub fn new(s: &[u8]) -> Option<Name> {
         if s.is_empty() || s.len() > NAME_MAX {
             return None;
@@ -44,7 +44,7 @@ pub struct Export {
     pub class: Name,
 }
 
-/// Peers and exports available to the server.
+/// Peers and exports this server is allowed to use.
 #[derive(Clone, Copy)]
 pub struct Policy {
     peers: [(Name, NodeId, [u8; 32]); PEERS_MAX],
@@ -63,7 +63,7 @@ impl Policy {
         n_exports: 0,
     };
 
-    /// Add a peer; reject invalid or excess entries.
+    /// Add a peer. False when the name, id, or key is unusable, or the table is full.
     pub fn add_peer(&mut self, class: &[u8], node: NodeId, pk: &[u8; 32]) -> bool {
         let Some(c) = Name::new(class) else { return false };
         if node == 0 || *pk == [0; 32] || self.n_peers == PEERS_MAX {
@@ -74,7 +74,7 @@ impl Policy {
         true
     }
 
-    /// Add an endpoint export for `class`.
+    /// Add an endpoint export visible to `class`.
     pub fn add_export(&mut self, name: &[u8], index: u32, class: &[u8]) -> bool {
         let (Some(name), Some(class)) = (Name::new(name), Name::new(class)) else { return false };
         if self.n_exports == EXPORTS_MAX {

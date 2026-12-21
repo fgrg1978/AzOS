@@ -14,7 +14,7 @@ azos_idl = { path = "../../../crates/core/idl" }
 azos_limits = { path = "../../../crates/core/limits" }
 azos_crypto = { path = "../../../crates/core/crypto" }
 azos_mcp = { path = "../../lib/mcp" }
-azos_rpc = { path = "../../lib/rpc" }
+azos_rpc = { path = "../../lib/rpc", features = ["peer-socket"] }
 azos_decision = { path = "../../../crates/core/decision" }
 azos_decisions = { path = "../../lib/decisions" }
 azos_ualloc = { path = "../../lib/ualloc" }
@@ -37,9 +37,13 @@ default = "MCP_BRIDGE"
 start = "MCP_BRIDGE"
 
 [features]
-# Canary: `catalog::proposed` ignores the declared effect class and keeps the
-# `#[once_only]` rule (`effect_class_decides_proposal` goes red).
+# Canary: `catalog::proposed` ignores the effect class and keeps the
+# `#[once_only]` rule (`effect_class_decides_proposal` and
+# `undeclared_effect_is_proposed` go red).
 proposed-once-only-canary = []
 # Canary: the operator's warrant goes to the console whatever Kconfig says
 # (`warrant_stays_off_console` goes red).
 mcpd-console-canary = []
+# Canary: an op that declares no effect class is treated as it is declared, not as
+# irreversible (`undeclared_effect_is_proposed` goes red).
+undeclared-effect-safe-canary = []

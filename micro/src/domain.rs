@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Regions a task's PMP entries admit. No MMU, so anon memory is carved at boot.
-//! Contig is a power of two aligned to its size, so it is one NAPOT entry.
-//! A domain that does not fit `MICRO_TASK_PMP_ENTRIES` is refused at boot.
+//! Regions a task's PMP entries admit. There is no MMU, so anon memory is carved at boot.
+//! Contig is a power of two aligned to its size, which makes it one NAPOT entry.
+//! A domain that does not fit in `MICRO_TASK_PMP_ENTRIES` is refused at boot.
 
 use crate::pmp_core::{self, PmpEntry};
 
@@ -27,7 +27,8 @@ impl Region {
         self.base.wrapping_add(self.size)
     }
 
-    /// `[addr, addr + len)` lies inside and `need` is a subset of the rights. An empty range needs its start inside.
+    /// `[addr, addr + len)` lies inside, and `need` is covered by the rights.
+    /// An empty range only needs its start inside.
     pub fn admits(&self, addr: usize, len: usize, need: u8) -> bool {
         let (Some(end), Some(region_end)) = (addr.checked_add(len), self.base.checked_add(self.size)) else {
             return false;
@@ -44,7 +45,7 @@ pub enum DomainError {
     TooMany,
 }
 
-/// Eight regions at one entry each is the most `MICRO_TASK_PMP_ENTRIES` allows. The table holds 16.
+/// The table holds 16. Eight regions at one entry each already fill `MICRO_TASK_PMP_ENTRIES`.
 pub const MAX_REGIONS: usize = 16;
 
 #[derive(Clone, Copy, Debug)]
@@ -57,7 +58,7 @@ pub struct Domain {
 }
 
 impl Domain {
-    /// Empty domain. `budget` PMP entries, granularity `1 << grain_log2`.
+    /// Empty domain. `budget` is the PMP entries it may spend. Granularity is `1 << grain_log2`.
     pub const fn new(budget: usize, grain_log2: u32) -> Self {
         Self { regions: [None; MAX_REGIONS], n: 0, used: 0, budget, grain_log2 }
     }
@@ -86,16 +87,16 @@ impl Domain {
         self.used
     }
 
-    /// The whole range must lie in one region. Adjacent regions do not cover a copy across the seam.
+    /// The whole range has to lie in one region. Adjacent regions do not cover a copy that crosses the seam.
     pub fn admits(&self, addr: usize, len: usize, need: u8) -> bool {
         self.regions().any(|r| r.admits(addr, len, need))
     }
 
-    /// Entries from index 0. `out` must hold [`Self::entries_used`].
+    /// Entries written from index 0. `out` has to hold [`Self::entries_used`].
     pub fn encode(&self, out: &mut [PmpEntry]) -> usize {
         let mut i = 0;
         for r in self.regions() {
-            // `add` accepted this region, so it encodes.
+            // `add` already accepted this region, so it still encodes.
             if let Some(c) = pmp_core::region(r.base, r.size, r.perm, self.grain_log2) {
                 for e in c.entries() {
                     out[i] = *e;
@@ -107,7 +108,8 @@ impl Domain {
     }
 }
 
-/// Bump allocator for the boot pools. Nothing is freed. A dead task's region is cleared and kept.
+/// Bump allocator for the boot pools. Nothing is returned.
+/// A dead task's region is cleared and left where it is.
 #[derive(Clone, Copy, Debug)]
 pub struct Pool {
     next: usize,
@@ -119,7 +121,7 @@ impl Pool {
         Self { next: start, end }
     }
 
-    /// `align` is a power of two. `None` consumes nothing.
+    /// `align` is a power of two. `None` leaves the pool as it was.
     pub fn alloc(&mut self, size: usize, align: usize) -> Option<usize> {
         let base = self.next.checked_add(align - 1)? & !(align - 1);
         let end = base.checked_add(size)?;
@@ -135,13 +137,13 @@ impl Pool {
     }
 }
 
-/// Round `n` up to `1 << grain_log2`.
+/// Round `n` up to one PMP granule, `1 << grain_log2`.
 pub const fn round_up(n: usize, grain_log2: u32) -> usize {
     let g = 1usize << grain_log2;
     (n + g - 1) & !(g - 1)
 }
 
-/// Next power of two, at least one granule, so the block is a NAPOT entry. `kb` is KiB.
+/// Next power of two, and at least one granule, so the block is a single NAPOT entry. `kb` is KiB.
 pub const fn contig_size(kb: usize, grain_log2: u32) -> usize {
     let want = kb * 1024;
     let want = if want < (1 << grain_log2) { 1 << grain_log2 } else { want };

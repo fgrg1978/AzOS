@@ -164,3 +164,21 @@ fn a_silent_loader_is_a_mismatch_where_the_build_requires_it() {
 fn the_loader_slot_is_read_across_nul_separated_arguments() {
     assert_eq!(ota_loader_slot_pure(b"console=ttyS0\0azos.slot=b\0quiet"), Some(SLOT_B));
 }
+
+#[cfg(feature = "secure-boot-enforced")]
+#[test]
+fn enforced_boot_refuses_unsigned() {
+    use crate::boot_trust::{BootTrust, REQUIRE_SIG};
+    assert!(REQUIRE_SIG);
+    assert!(!BootTrust::Unverified.is_bootable());
+    assert!(!BootTrust::Failed.is_bootable());
+    assert!(BootTrust::Verified.is_bootable());
+}
+
+#[cfg(not(feature = "secure-boot-enforced"))]
+#[test]
+fn dev_boot_takes_unsigned() {
+    use crate::boot_trust::BootTrust;
+    assert!(BootTrust::Unverified.is_bootable());
+    assert!(!BootTrust::Failed.is_bootable());
+}

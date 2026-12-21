@@ -31,7 +31,7 @@ pub struct Hc<R: Regs, M: Memory, C: Clock> {
     store: Store<R, M, C>,
 }
 
-/// Call `$call` on whichever controller `$hc` holds. `each!` lends it shared, `each_mut!` exclusively.
+/// Run `$call` on the controller `$hc` holds. `each!` borrows it shared, `each_mut!` exclusively.
 macro_rules! each {
     ($hc:expr, $c:ident => $call:expr) => {
         match $hc.kind {
@@ -153,16 +153,16 @@ impl<R: Regs, M: Memory, C: Clock> Hc<R, M, C> {
     pub fn ports(&self) -> u8 {
         each!(self, c => c.ports())
     }
-    /// The controller switches port power: the core waits for it to be good.
+    /// True when the controller switches port power, so the core waits for it to settle.
     pub fn port_power_switched(&self) -> bool {
         match self.kind {
             Kind::Xhci => self.xhci_ref().caps().ppc,
-            // The driver powered its one port at start.
+            // Its one port was powered at start. The core still waits for the device.
             #[cfg(feature = "dwc2")]
             Kind::Dwc2 => true,
         }
     }
-    /// The controller was reset under the core's devices ([`Xhci::reset_pending`]). A DWC2 never was.
+    /// The controller reset while the core still had devices ([`Xhci::reset_pending`]). A DWC2 never reports that.
     pub fn reset_pending(&self) -> bool {
         match self.kind {
             Kind::Xhci => self.xhci_ref().reset_pending(),
@@ -170,7 +170,7 @@ impl<R: Regs, M: Memory, C: Clock> Hc<R, M, C> {
             Kind::Dwc2 => false,
         }
     }
-    /// The core removed the reset controller's devices ([`Xhci::ack_reset`]).
+    /// Devices of the reset controller have been removed ([`Xhci::ack_reset`]).
     pub fn ack_reset(&mut self) {
         match self.kind {
             Kind::Xhci => self.xhci_mut().ack_reset(),

@@ -3,11 +3,9 @@
 #[cfg(feature = "personality-foreign")]
 #[path = "../../../../kernel/src/trap/foreign.rs"]
 pub mod foreign;
-#[path = "../../../../kernel/src/trap/frame.rs"]
-pub mod frame;
-#[path = "../../../../kernel/src/trap/fault.rs"]
+#[path = "../../../../crates/core/syscall/src/trap/fault.rs"]
 pub mod fault;
-#[path = "../../../../kernel/src/trap/irq.rs"]
+#[path = "../../../../crates/core/syscall/src/trap/irq.rs"]
 pub mod irq;
-#[path = "../../../../kernel/src/trap/syscall.rs"]
+#[path = "../../../../crates/core/syscall/src/trap/syscall.rs"]
 pub mod syscall;

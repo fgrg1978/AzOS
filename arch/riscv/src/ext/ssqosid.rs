@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `srmcfg` (0x181). RCID is bits 11:0, MCID bits 27:16, both WARL, at most 12 bits.
-//! An id that does not fit RCID is refused. Masking it would alias another partition.
+//! `srmcfg` (0x181). RCID is bits 11:0, MCID is bits 27:16. Both are WARL,
+//! at most 12 bits. An id that does not fit RCID is refused: masking it
+//! would alias another partition.
 
 use core::sync::atomic::{AtomicU16, Ordering};
 
@@ -15,7 +16,8 @@ const MCID_SHIFT: usize = 16;
 static RCID_MAX: AtomicU16 = AtomicU16::new(0);
 static MCID_MAX: AtomicU16 = AtomicU16::new(0);
 
-/// `(rcid_max, mcid_max)` from a read-back of ones. A field that is not a run of ones from bit 0 comes back as 0.
+/// `(rcid_max, mcid_max)` from a read-back of ones.
+/// A field that is not a run of ones from bit 0 comes back as 0.
 pub const fn widths_from_readback(readback: usize) -> (u16, u16) {
     (run_from_zero(readback & FIELD_MASK), run_from_zero((readback >> MCID_SHIFT) & FIELD_MASK))
 }
@@ -25,7 +27,8 @@ const fn run_from_zero(m: usize) -> u16 {
     if m & (m + 1) == 0 { m as u16 } else { 0 }
 }
 
-/// `None` when `partition` does not fit RCID. MCID falls back to 0 when it does not fit.
+/// `None` when `partition` does not fit RCID.
+/// When that id does not fit MCID, the MCID field is 0.
 pub const fn word(partition: u16, rcid_max: u16, mcid_max: u16) -> Option<usize> {
     if partition > rcid_max {
         return None;
@@ -34,7 +37,9 @@ pub const fn word(partition: u16, rcid_max: u16, mcid_max: u16) -> Option<usize>
     Some(((mcid as usize) << MCID_SHIFT) | partition as usize)
 }
 
-/// Boot hart only, and only when policy and cpu@0 both allow it, so `n` and an undeclared token execute nothing. `probe` is the read-back after ones, or `None` if the access trapped.
+/// Boot hart only. Probe only when policy and cpu@0 both allow it, so `n`
+/// and an undeclared token execute nothing. `probe` returns the read-back
+/// after ones, or `None` if the access trapped.
 pub fn select(policy_allows: bool, dt_declares: bool, probe: impl FnOnce() -> Option<usize>) -> bool {
     let (rcid, mcid) = if policy_allows && dt_declares {
         probe().map_or((0, 0), widths_from_readback)
@@ -58,7 +63,7 @@ pub fn max_partition() -> u16 {
     RCID_MAX.load(Ordering::Relaxed)
 }
 
-/// `false` writes nothing. The id does not fit RCID, or Ssqosid is off.
+/// Writes nothing and returns `false` when the id does not fit RCID, or Ssqosid is off.
 #[inline]
 pub fn set_tag(partition: u16) -> bool {
     let rcid_max = RCID_MAX.load(Ordering::Relaxed);
@@ -99,7 +104,7 @@ pub fn trap_probe() -> Option<usize> {
     }
 }
 
-/// `a0` then `a1` from `azos_ssqosid_probe`.
+/// `a0` then `a1`, the two registers `azos_ssqosid_probe` returns.
 #[cfg(target_arch = "riscv64")]
 #[repr(C)]
 struct ProbeRead {
@@ -107,7 +112,10 @@ struct ProbeRead {
     value: usize,
 }
 
-// a0 is 1 on a read and 0 if it trapped. a1 is `srmcfg` after ones. SIE is cleared, a private stvec zeroes a0 and resumes after the access, then both are restored.
+// a0 is 1 when the read completes, 0 if it trapped. a1 is `srmcfg` after
+// ones; the second `csrrw` puts the previous value back. SIE is cleared,
+// a private stvec zeroes a0 and resumes after the access, then stvec and
+// SIE are restored.
 #[cfg(target_arch = "riscv64")]
 core::arch::global_asm!(
     ".pushsection .text.azos_ssqosid_probe, \"ax\"",

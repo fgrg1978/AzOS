@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Placement, frequency and idle, dispatched by enum (no `dyn`): the set is closed, so a `match` folds. [`PLACEMENT`], [`GOVERNOR`] and [`IDLE_GOVERNOR`] are [`Seams::TODAY`], the build without `ENERGY`. [`Seams::select`] opts into the deadline-floor governor and TEO only with a model whose mode is not `performance`.
+//! Placement, frequency, and idle, picked by enum. No `dyn`: the set is closed, so a `match` folds away. [`PLACEMENT`], [`GOVERNOR`], and [`IDLE_GOVERNOR`] are [`Seams::TODAY`], the build without `ENERGY`. [`Seams::select`] takes the deadline-floor governor and TEO only when a model is present and the mode is not `performance`.
 
 use crate::governor::{self, Decision};
 use crate::model::{EnergyMode, EnergyModel, PerfDomain};
@@ -17,14 +17,14 @@ pub enum Placement {
 pub enum Governor {
     /// No request. The domain keeps the frequency it booted at.
     Fixed,
-    /// `max(schedutil, safety floor)`. Reads no reservation, so it cannot honour I1; [`Seams::select`] never chooses it.
+    /// `max(schedutil, safety floor)`. It reads no reservation, so it cannot honour I1. [`Seams::select`] never picks it.
     Schedutil,
     /// `max(schedutil, deadline floor, safety floor)` (I1, I6).
     DeadlineFloor,
 }
 
 impl Governor {
-    /// The OPP to run at, or `None` to leave the clock. `util` (on [`crate::SCALE`]) is the busiest CPU's busy fraction at OPP `cur`; `admitted_ppm` is the real-time density on its most loaded hart.
+    /// OPP to run, or `None` to leave the clock alone. `util` (on [`crate::SCALE`]) is the busiest CPU's busy fraction at OPP `cur`. `admitted_ppm` is the real-time density on its most loaded hart.
     #[inline(always)]
     pub fn target_opp(
         &self,
@@ -58,7 +58,7 @@ impl Governor {
 pub enum IdleChoice {
     /// Wait for an interrupt (`wfi` / `hlt`): depth 0.
     Shallow,
-    /// Idle state `index` (1 and up; 0 is [`IdleChoice::Shallow`]), via `Cpu::cpu_idle`. An ISA that cannot enter it takes the deepest state it can below it. A state that loses context is never chosen for a CPU with real-time state ([`crate::idle::allowed`]).
+    /// Idle state `index` (1 and up; 0 is [`IdleChoice::Shallow`]), entered through `Cpu::cpu_idle`. An ISA that cannot enter it takes the deepest state it can below that index. A state that loses context is never chosen on a CPU with real-time state ([`crate::idle::allowed`]).
     Deep(u8),
 }
 
@@ -78,12 +78,12 @@ impl IdleChoice {
 pub enum IdleGovernor {
     /// Always the shallow wait.
     ShallowOnly,
-    /// TEO ([`crate::idle`]). Needs per-CPU history the kernel keeps; this stateless [`IdleGovernor::select_state`] answers `Shallow`.
+    /// TEO ([`crate::idle`]). The kernel keeps the per-CPU history. This stateless [`IdleGovernor::select_state`] answers `Shallow`.
     Teo,
 }
 
 impl IdleGovernor {
-    /// The state to enter. `cpu` and `next_timer` are asked only by a governor that needs them, so `ShallowOnly` does not read either. `next_timer` is the next deadline in ticks, `None` if none is armed.
+    /// State to enter. `cpu` and `next_timer` run only when that governor needs them, so `ShallowOnly` reads neither. `next_timer` is the next deadline in ticks, or `None` when none is armed.
     #[inline(always)]
     pub fn select_state<C, N>(&self, cpu: C, next_timer: N) -> IdleChoice
     where
@@ -116,7 +116,7 @@ impl Seams {
         idle: IdleGovernor::ShallowOnly,
     };
 
-    /// I4: no model, or `performance`, is [`Seams::TODAY`]. `balanced` and `endurance` (the signed topology alone, I5) take the deadline-floor governor and TEO. Placement stays `Legacy`. The two modes do not differ yet.
+    /// I4: no model, or `performance`, stays [`Seams::TODAY`]. `balanced` and `endurance` come from the signed topology alone (I5) and take the deadline-floor governor plus TEO. Placement stays `Legacy`. Those two modes pick the same seams.
     pub fn select(model: &EnergyModel, mode: EnergyMode) -> Self {
         if !model.is_present() {
             return Self::TODAY;
@@ -136,5 +136,5 @@ impl Seams {
 pub const PLACEMENT: Placement = Seams::TODAY.placement;
 /// The governor in use.
 pub const GOVERNOR: Governor = Seams::TODAY.governor;
-/// The idle governor both idle tasks go through.
+/// Governor that both idle tasks call.
 pub const IDLE_GOVERNOR: IdleGovernor = Seams::TODAY.idle;

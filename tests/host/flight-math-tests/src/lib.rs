@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for azos_flight_math (D04 trig + wind estimator).
 
 #[cfg(test)]
 mod trig_tests {
@@ -23,9 +22,7 @@ mod trig_tests {
 
     #[test]
     fn negative_and_wrapped_angles_match() {
-        // sin(-90°) == sin(270°)
         assert_eq!(sin1000(-9_000), sin1000(27_000));
-        // sin(450°) == sin(90°)
         assert_eq!(sin1000(45_000), sin1000(9_000));
     }
 
@@ -44,7 +41,6 @@ mod wind_tests {
         GRAVITY_MMSS, TILT_BIAS_MAX_CDEG, WIND_ACC_MAX_MMSS,
     };
 
-    /// Drive the estimator to steady state with a constant measured residual.
     fn settle(est: &mut WindEstimator, meas_n: i32, meas_e: i32) {
         // ~10 τ at 100 Hz ensures convergence.
         for _ in 0..2_000 {
@@ -64,7 +60,6 @@ mod wind_tests {
     #[test]
     fn converges_to_constant_residual() {
         let mut est = WindEstimator::new();
-        // Measured 1000 mm/s² north, nothing commanded → wind is 1000 north.
         settle(&mut est, 1_000, 0);
         let (n, e) = est.wind_accel_ne();
         assert!((980..=1_000).contains(&n), "north wind ≈ 1000, got {}", n);
@@ -82,7 +77,6 @@ mod wind_tests {
 
     #[test]
     fn commanded_accel_forward_at_zero_yaw_is_north() {
-        // Positive pitch, zero yaw → pure north acceleration, ~g·sin(pitch).
         let (n, e) = commanded_accel_ned(0, 1_000, 0); // pitch 10°
         let expected = GRAVITY_MMSS * sin1000(1_000) / TRIG_SCALE;
         assert_eq!(n, expected);
@@ -91,7 +85,6 @@ mod wind_tests {
 
     #[test]
     fn commanded_accel_right_at_90_yaw_is_south() {
-        // Positive roll (accelerate right), heading east (yaw 90°): right→south.
         let (n, e) = commanded_accel_ned(1_000, 0, 9_000);
         let mag = GRAVITY_MMSS * sin1000(1_000) / TRIG_SCALE;
         assert!(e.abs() <= 1, "east ≈ 0, got {}", e);
@@ -100,7 +93,6 @@ mod wind_tests {
 
     #[test]
     fn body_ned_roundtrip() {
-        // Rotating to NED and back must recover the original vector.
         for &yaw in &[0, 4_500, 9_000, 13_500, 18_000, 27_000] {
             let (n, e) = body_horizontal_to_ned(800, -300, yaw);
             let (fwd, right) = ned_horizontal_to_body(n, e, yaw);
@@ -112,8 +104,7 @@ mod wind_tests {
     #[test]
     fn tilt_bias_opposes_wind() {
         let mut est = WindEstimator::new();
-        // Wind pushing north → craft should pitch backward (negative pitch) to
-        // accelerate south against it, at zero heading.
+        // North wind at zero heading: pitch backward (negative) to accelerate south against it.
         settle(&mut est, 1_000, 0);
         let (roll, pitch) = est.tilt_bias_cdeg(0);
         assert!(pitch < 0, "expected negative (south) pitch bias, got {}", pitch);
@@ -134,12 +125,8 @@ mod position_tests {
     use azos_flight_math::position::{PositionController, POS_TILT_MAX_CDEG};
     use azos_flight_math::wind::commanded_accel_ned;
 
-    /// Closed-loop point-mass simulation (SITL-lite). The controller's tilt
-    /// output is fed through the SAME `a = g·sin(tilt)` physics the controller
-    /// inverts, integrated to velocity and position. `wind_acc_ne` is a
-    /// constant disturbance acceleration added every step (mm/s²).
-    ///
-    /// Returns the final `(north, east)` position (mm) after `steps` ticks.
+    /// Point mass on the same `a = g·sin(tilt)` the controller inverts. `wind_acc_ne` is a constant disturbance (mm/s²).
+    /// Returns the final `(north, east)` position (mm).
     fn simulate(
         ctrl: &mut PositionController,
         target: (i32, i32),
@@ -153,11 +140,9 @@ mod position_tests {
         let mut vel = (0i32, 0i32);
         for _ in 0..steps {
             let (roll, pitch) = ctrl.update(target, pos, vel, yaw_cdeg, wind_ff_cdeg, dt_ms);
-            // Physics: tilt → NED acceleration, plus the wind disturbance.
             let (an, ae) = commanded_accel_ned(roll, pitch, yaw_cdeg);
             let an = an + wind_acc_ne.0;
             let ae = ae + wind_acc_ne.1;
-            // Integrate (dt in ms): vel += a·dt/1000; pos += vel·dt/1000.
             vel.0 += an * dt_ms as i32 / 1_000;
             vel.1 += ae * dt_ms as i32 / 1_000;
             pos.0 += vel.0 * dt_ms as i32 / 1_000;
@@ -172,7 +157,6 @@ mod position_tests {
     #[test]
     fn converges_to_north_setpoint_no_wind() {
         let mut ctrl = PositionController::new();
-        // Hold 5 m north, no wind, no feed-forward, heading north.
         let (n, e) = simulate(&mut ctrl, (5_000, 0), (0, 0), (0, 0), 0, STEPS_10S, DT_MS);
         assert!((n - 5_000).abs() <= 150, "north should reach 5000±150mm, got {}", n);
         assert!(e.abs() <= 150, "east should stay ~0, got {}", e);
@@ -189,9 +173,7 @@ mod position_tests {
     #[test]
     fn integral_rejects_constant_wind() {
         let mut ctrl = PositionController::new();
-        // Constant 1500 mm/s² wind pushing east; no feed-forward. The velocity
-        // loop's I term must drive the steady-state error to ~0 — disturbance
-        // rejection is slower than a step response, so allow more time.
+        // East wind and no feed-forward. The velocity I term is slower than a step, so this runs longer.
         const STEPS_30S: usize = 1_500;
         let (n, e) = simulate(&mut ctrl, (0, 0), (0, 1_500), (0, 0), 0, STEPS_30S, DT_MS);
         assert!(n.abs() <= 200, "north ~0 under wind, got {}", n);
@@ -200,9 +182,7 @@ mod position_tests {
 
     #[test]
     fn wind_feedforward_speeds_disturbance_rejection() {
-        // 1500 mm/s² wind pushing east, heading north. The FF tilt that cancels
-        // it is a NEGATIVE roll bias (roll right = +east; to counter east wind
-        // we lean left → negative roll). accel_to_tilt(-1500) ≈ -876 cdeg.
+        // East wind at heading north. The cancelling tilt is a negative roll (right is +east, lean left). accel_to_tilt(-1500) ≈ -876 cdeg.
         let wind = (0, 1_500);
         const CORRECT_FF_ROLL: i32 = -876;
 
@@ -212,13 +192,10 @@ mod position_tests {
         let mut good = PositionController::new();
         let (_, e_good) = simulate(&mut good, (0, 0), wind, (CORRECT_FF_ROLL, 0), 0, STEPS_10S, DT_MS);
 
-        // Wrong-signed FF must make drift WORSE — this is what certifies the
-        // sign convention (a sign error here = pushing the wrong way = crash).
+        // A wrong-signed feed-forward must worsen the drift. A sign error pushes the wrong way.
         let mut bad = PositionController::new();
         let (_, e_bad) = simulate(&mut bad, (0, 0), wind, (-CORRECT_FF_ROLL, 0), 0, STEPS_10S, DT_MS);
 
-        // Correct FF at least halves the 10 s drift vs feedback-alone, and
-        // wrong-signed FF is strictly worse than feedback-alone.
         assert!(
             e_good.abs() * 2 < e_no_ff.abs(),
             "correct FF should at least halve drift: good={} no_ff={}",
@@ -242,8 +219,6 @@ mod position_tests {
 
     #[test]
     fn converges_under_nonzero_heading() {
-        // Same 5 m north target but facing east (yaw 90°): the NED→body
-        // rotation must still steer correctly to world-north.
         let mut ctrl = PositionController::new();
         let (n, e) = simulate(&mut ctrl, (5_000, 0), (0, 0), (0, 0), 9_000, STEPS_10S, DT_MS);
         assert!((n - 5_000).abs() <= 200, "north 5000±200 at yaw90, got {}", n);
@@ -253,7 +228,6 @@ mod position_tests {
     #[test]
     fn tilt_output_is_clamped() {
         let mut ctrl = PositionController::new();
-        // Huge setpoint (1 km) — first-step tilt must respect the clamp.
         let (roll, pitch) = ctrl.update((1_000_000, 0), (0, 0), (0, 0), 0, (0, 0), DT_MS);
         assert!(roll.abs() <= POS_TILT_MAX_CDEG, "roll clamp, got {}", roll);
         assert!(pitch.abs() <= POS_TILT_MAX_CDEG, "pitch clamp, got {}", pitch);
@@ -264,19 +238,12 @@ mod position_tests {
 mod scan_tests {
     use azos_flight_math::scan::{cap_scan, SLAM_MAX_BEAMS};
 
-    /// Pin the provenance: the task this cap exists for is "nav's own
-    /// SCAN_MAX_POINTS resolution", not an arbitrary round number. If that
-    /// constant ever changes, this test should force a conscious update
-    /// rather than silently tracking it.
+    /// `SLAM_MAX_BEAMS` is nav's SCAN_MAX_POINTS resolution, so a change to that constant has to be updated here on purpose.
     #[test]
     fn cap_matches_nav_scan_resolution() {
         assert_eq!(SLAM_MAX_BEAMS, 360);
     }
 
-    /// The discriminating case: more beams than the cap on both slices.
-    /// Only `SLAM_MAX_BEAMS` beams should survive. This is the case a
-    /// completely absent cap would fail (it would pass the full length
-    /// through instead).
     #[test]
     fn excess_beams_are_capped() {
         let ranges = vec![100u16; SLAM_MAX_BEAMS + 500];
@@ -286,11 +253,6 @@ mod scan_tests {
         assert_eq!(a.len(), SLAM_MAX_BEAMS);
     }
 
-    /// The non-discriminating case, included deliberately: fewer beams
-    /// than the cap on both slices. A completely absent cap passes this
-    /// one too — it is not, by itself, evidence the cap exists. It's here
-    /// to confirm `excess_beams_are_capped` above is the one actually
-    /// doing the discriminating, not an artifact of some other clamp.
     #[test]
     fn under_cap_scan_is_unchanged() {
         let ranges = vec![100u16; 10];
@@ -300,8 +262,6 @@ mod scan_tests {
         assert_eq!(a.len(), 10);
     }
 
-    /// A scan at exactly the cap must not be reduced further (off-by-one
-    /// guard on the cap itself).
     #[test]
     fn exact_cap_is_not_reduced() {
         let ranges = vec![100u16; SLAM_MAX_BEAMS];
@@ -311,9 +271,7 @@ mod scan_tests {
         assert_eq!(a.len(), SLAM_MAX_BEAMS);
     }
 
-    /// Mismatched slice lengths: the shorter one governs, on both sides of
-    /// the cap threshold — this is `slam_update_scan`'s own
-    /// `ranges.len().min(angles_cdeg.len())` behavior, preserved by the cap.
+    /// The shorter slice governs, as in `slam_update_scan`'s `ranges.len().min(angles_cdeg.len())`.
     #[test]
     fn shorter_slice_wins_under_the_cap() {
         let ranges = vec![100u16; 20];
@@ -329,8 +287,6 @@ mod scan_tests {
         assert_eq!(a.len(), 10);
     }
 
-    /// Mismatched lengths that both exceed the cap: cap wins over the
-    /// shorter-slice rule, not just over the raw length.
     #[test]
     fn cap_wins_even_when_shorter_slice_also_exceeds_it() {
         let ranges = vec![100u16; SLAM_MAX_BEAMS + 200];
@@ -341,8 +297,7 @@ mod scan_tests {
     }
 }
 
-/// The AHRS's barometric altitude term (crates/lib/control/ahrs/src/baro_alt.rs),
-/// pure, pulled by path: the AHRS crate itself needs the kernel's drivers.
+/// Included by path. The AHRS crate needs the kernel's drivers.
 #[cfg(test)]
 #[path = "../../../../crates/lib/control/ahrs/src/baro_alt.rs"]
 mod baro_alt;
@@ -351,8 +306,7 @@ mod baro_alt;
 mod baro_alt_tests {
     use super::baro_alt::BaroAltitude;
 
-    /// A failed read is no pressure: the altitude holds where the last real
-    /// reading put it. Canary: a standard-atmosphere stand-in (101 325 Pa)
+    /// Canary: a standard-atmosphere stand-in (101 325 Pa)
     /// for the failed read moves it.
     #[test]
     fn a_failed_read_holds_the_altitude() {
@@ -364,9 +318,6 @@ mod baro_alt_tests {
         assert_eq!(b.update(None), up);
     }
 
-    /// Without a boot reference the first real reading is the reference, not
-    /// a standard atmosphere: a failed read before it reports the reference
-    /// altitude, and the first reading reads 0.
     #[test]
     fn the_reference_is_a_real_reading() {
         let mut b = BaroAltitude::new();

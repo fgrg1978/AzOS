@@ -10,11 +10,11 @@
 /// forgets it, as the kernel's exit path does.
 #[cfg(test)]
 pub(crate) struct HeldTableGuard {
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "The mutex guard keeps the held-lock table serialized until drop")]
     table: std::sync::MutexGuard<'static, ()>,
     // The preemption slots are as global as the table: a test that takes a
     // lock on hart 0 moves the same depth a `tests::guard()` test asserts on.
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "The guard keeps preemption state serialized until drop")]
     preempt: tests::Serial,
 }
 
@@ -49,7 +49,7 @@ pub mod preempt;
 // `azos_arch::cpu::{read_sstatus, write_sstatus}`, which is why this
 // crate's arch shim grew `write_sstatus` alongside these modules.
 // `lock_level` is the kernel's `scope` locks', which this crate does not pull.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "The harness runs spinlocks without the kernel's lock-level checks")]
 #[path = "../../../../crates/core/sync/src/spinlock.rs"]
 pub mod spinlock;
 

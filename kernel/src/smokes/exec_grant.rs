@@ -2,14 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The launch check of an exec, in a running kernel.
 //!
-//! * `exec_with_a_launch_grant_is_admitted_with_a_record`: a spawn naming the
-//!   handle of a launch grant on an image is admitted, and the admission is
-//!   one `exec-grant` record naming the basis and the site; the same grant
-//!   does not admit another image.
-//! * `exec_without_a_launch_grant_is_refused_with_a_record`: a task holding
-//!   none is refused for an image no grant names and for one the table knows,
-//!   each with one `exec-grant` refusal. Canary `canary=exec-grant-skip`: the
-//!   check finds a grant on every image, the refusal is an admission, `not ok`.
+//! `canary=exec-grant-skip`: the check finds a grant on every image, the refusal is an admission, `not ok`.
 
 use azos_abi::cap::CapPerms;
 use azos_decision::{Rule, Verdict};
@@ -99,9 +92,7 @@ azos_ktest::ktest_late! {
     }
 }
 
-/// An image whose ABI note has the type of one built before the freeze, for
-/// this kernel's machine: an ELF header and one `PT_NOTE` header, nothing to
-/// load. `pre` false gives the note of this ABI instead.
+/// ELF header and one `PT_NOTE`, nothing to load. `pre` false is this ABI's note.
 fn note_image(pre: bool) -> [u8; 152] {
     let mut b = [0u8; 152];
     b[..6].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1]);
@@ -138,6 +129,7 @@ azos_ktest::ktest_late! {
                 mem,
                 azos_abi::personality::PersonalityId::NATIVE,
                 false,
+                -1,
             )
             .err()
         };
@@ -146,8 +138,7 @@ azos_ktest::ktest_late! {
             Some(_) => return Err("a pre-freeze image was refused, but not as AbiVersion"),
             None => return Err("a pre-freeze image was prepared"),
         }
-        // The control: this ABI's note passes the note and fails on what is
-        // not there (no segment to load), not as an ABI refusal.
+        // This ABI's note passes the note and fails with no segment to load, not as an ABI refusal.
         if spawn(&note_image(false)) == Some(azos_sched::spawn::SpawnError::Abi) {
             return Err("an image of this ABI was refused as another ABI's");
         }

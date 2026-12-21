@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use super::*;
+use crate::filter::{FilterVerdict, SlotFilter};
 
 pub fn current_task_name() -> &'static str {
     let idx = my_idx();
@@ -44,7 +45,7 @@ pub fn current_task_vdso_facts() -> Option<VdsoFacts> {
         let t = &TASKS[idx];
         Some(VdsoFacts {
             idx,
-            tid: t.tid,
+            tid: t.tid(),
             switches_voluntary: t.switches_voluntary.load(Ordering::Relaxed),
             switches_preempted: t.switches_preempted.load(Ordering::Relaxed),
             ready_site: t.ready_site.load(Ordering::Relaxed),
@@ -63,9 +64,7 @@ pub fn task_running_on_other_hart(tid: u32) -> bool {
     let Some(idx) = idx_for_tid(tid) else { return false };
     let me = current_cpu_id();
     let online = NUM_ONLINE_CPUS.load(Ordering::Relaxed).clamp(1, MAX_CPUS);
-    unsafe {
-        (0..online).any(|cpu| cpu != me && PER_CPU[cpu].current_idx.load(Ordering::Relaxed) == idx)
-    }
+    (0..online).any(|cpu| cpu != me && table::CPU_SCHED[cpu].current_idx.load(Ordering::Relaxed) == idx)
 }
 
 pub fn current_task_tid() -> u32 {
@@ -79,7 +78,7 @@ impl azos_percpu::CurrentTask for Current {
     #[inline]
     fn tid() -> u32 {
         let idx = my_idx();
-        if idx == usize::MAX { 0 } else { TASKS[idx].tid }
+        if idx == usize::MAX { 0 } else { TASKS[idx].tid() }
     }
 }
 
@@ -87,11 +86,11 @@ impl azos_percpu::CurrentTask for Current {
 pub fn current_task_slot() -> Option<(usize, u32)> {
     let idx = my_idx();
     {
-        if idx < MAX_TASKS { Some((idx, TASKS[idx].tid)) } else { None }
+        if idx < MAX_TASKS { Some((idx, TASKS[idx].tid())) } else { None }
     }
 }
 
-/// No donation: the task's own class, which is what `RT_BLOCK_IO_CHECK` asks.
+/// No donation: the task's own class, which is what the block layer's `rt_block_io_refusal` asks.
 pub fn current_task_base_priority() -> u32 {
     let idx = my_idx();
     {
@@ -112,13 +111,7 @@ pub fn current_task_parent_tid() -> u32 {
 
 /// Pre-prologue stack top. A fault restart resets SP here so the prologue runs once and the stack does not descend.
 pub fn current_task_stack_top() -> usize {
-    let idx = my_idx();
-    unsafe {
-        if idx == usize::MAX {
-            return 0;
-        }
-        task_stack_top(TASKS[idx].stack_idx)
-    }
+    current_slot().map_or(0, |idx| task_stack_top(TASKS[idx].stack_idx))
 }
 
 pub fn current_runtime() -> u64 {
@@ -212,7 +205,7 @@ pub fn task_adopt_domain(tid: u32, of: u32) -> bool {
 pub fn current_proc_tid() -> u32 {
     let idx = my_idx();
     if idx < MAX_TASKS {
-        crate::group::proc_of(idx, TASKS[idx].tid)
+        crate::group::proc_of(idx, TASKS[idx].tid())
     } else {
         0
     }
@@ -296,47 +289,43 @@ pub fn mm_charge_if_current(tid: u32, pages: u32) -> bool {
 fn table_hook(root: usize, what: azos_mm::vmm::TableCharge) -> bool {
     use azos_mm::vmm::TableCharge;
     let idx = my_idx();
-    unsafe {
-        if idx >= MAX_TASKS { return true; }
-        if TASKS[idx].aspace.get().is_some_and(|a| a.root() == root) {
-            // A frame and kernel memory (`kmem_kib`). Either refusal fails the mapping. A frame charged first goes back. The ledger records a refusal without the durable sink: the path may hold a spinlock.
-            let page = azos_arch_api::PAGE_SIZE as u64;
-            let d = TASKS[idx].domain();
-            if what != TableCharge::Return {
-                // The first touch of a reserved page cannot be refused: charged past the limit, as a restore is.
-                if what == TableCharge::Promised {
-                    if let Some(used) = crate::domain::charge_unrefused(d, 1) {
-                        MM_PEAK_GLOBAL.fetch_max(used, Ordering::Relaxed);
-                    }
-                    // The touch has nowhere to report a refusal (`pager.rs`).
-                    crate::domain::kmem_charge_unrefused(d, crate::domain::KmemClass::PageTable, page);
-                    return true;
-                }
-                if !mm_charge(1) {
-                    return false;
-                }
-                if !crate::domain::kmem_charge_atomic(d, crate::domain::KmemClass::PageTable, page) {
-                    mm_discharge(1);
-                    return false;
-                }
-                return true;
+    if idx >= MAX_TASKS { return true; }
+    let task = &TASKS[idx];
+    if !task.aspace.get().is_some_and(|a| a.root() == root) {
+        task.mem.account_pt_frame(what == TableCharge::Return);
+        return true;
+    }
+    // A frame and kernel memory (`kmem_kib`). Either refusal fails the mapping. A frame charged first goes back. The ledger records a refusal without the durable sink: the path may hold a spinlock.
+    let page = azos_arch_api::PAGE_SIZE as u64;
+    let d = task.domain();
+    if what != TableCharge::Return {
+        // The first touch of a reserved page cannot be refused: charged past the limit, as a restore is.
+        if what == TableCharge::Promised {
+            if let Some(used) = crate::domain::charge_unrefused(d, 1) {
+                MM_PEAK_GLOBAL.fetch_max(used, Ordering::Relaxed);
             }
-            mm_discharge(1);
-            crate::domain::kmem_discharge(d, crate::domain::KmemClass::PageTable, page);
+            // The touch has nowhere to report a refusal (`pager.rs`).
+            crate::domain::kmem_charge_unrefused(d, crate::domain::KmemClass::PageTable, page);
             return true;
         }
-        let b = &mut (*TASKS.get_mut(idx)).mem.pt_build;
-        *b = if what != TableCharge::Return { b.saturating_add(1) } else { b.saturating_sub(1) };
-        true
+        if !mm_charge(1) {
+            return false;
+        }
+        if !crate::domain::kmem_charge_atomic(d, crate::domain::KmemClass::PageTable, page) {
+            mm_discharge(1);
+            return false;
+        }
+        return true;
     }
+    mm_discharge(1);
+    crate::domain::kmem_discharge(d, crate::domain::KmemClass::PageTable, page);
+    true
 }
 
 fn fault_hook() {
     let idx = my_idx();
-    unsafe {
-        if idx < MAX_TASKS {
-            (*TASKS.get_mut(idx)).mem.faults = TASKS[idx].mem.faults.saturating_add(1);
-        }
+    if idx < MAX_TASKS {
+        TASKS[idx].mem.record_fault();
     }
 }
 
@@ -349,10 +338,8 @@ pub fn install_mm_hooks() {
 
 pub fn take_current_pt_build() -> u32 {
     let idx = my_idx();
-    unsafe {
-        if idx >= MAX_TASKS { return 0; }
-        core::mem::take(&mut (*TASKS.get_mut(idx)).mem.pt_build)
-    }
+    if idx >= MAX_TASKS { return 0; }
+    TASKS[idx].mem.take_pt_build()
 }
 
 /// The declared base, before growth. A growth stays this Domain's and never becomes another's base.
@@ -383,11 +370,10 @@ pub fn current_domain() -> Option<crate::domain::Key> {
 
 pub fn current_mem_report() -> (u32, u32, bool) {
     let idx = my_idx();
-    {
-        if idx >= MAX_TASKS { return (0, 0, false); }
-        let d = TASKS[idx].domain();
-        (TASKS[proc_slot(idx)].mem.faults, crate::domain::peak(d), crate::domain::mem_locked(d))
-    }
+    if idx >= MAX_TASKS { return (0, 0, false); }
+    let d = TASKS[idx].domain();
+    let faults = TASKS[proc_slot(idx)].mem.faults.load(Ordering::Relaxed);
+    (faults, crate::domain::peak(d), crate::domain::mem_locked(d))
 }
 
 /// The caller already checked `frames` against `limit`, so this charge cannot be refused.
@@ -431,8 +417,7 @@ pub fn set_current_kmem_kib(kib: u32) {
 }
 
 pub fn set_task_kmem_kib(idx: usize, kib: u32) {
-    unsafe {
-        if idx >= MAX_TASKS || !TASK_VALID[idx].load(Ordering::Relaxed) { return; }
+    if TASKS.valid(idx, Ordering::Relaxed) {
         crate::domain::set_kmem_limit_kib(TASKS[idx].domain(), kib);
     }
 }
@@ -460,19 +445,16 @@ pub fn set_current_partition(partition: u16) {
     // hart's from the read to the write.
     let saved = azos_arch::ARCH.disable_all();
     let cpu = current_cpu_id();
-    unsafe {
-        let idx = PER_CPU[cpu].current_idx.load(Ordering::Relaxed);
-        if idx < MAX_TASKS {
-            install_partition(TASKS[idx].domain(), partition);
-            crate::asid::qos_switch_in(&TASKS[idx]);
-        }
+    let idx = table::CPU_SCHED[cpu].current_idx.load(Ordering::Relaxed);
+    if idx < MAX_TASKS {
+        install_partition(TASKS[idx].domain(), partition);
+        crate::asid::qos_switch_in(&TASKS[idx]);
     }
     azos_arch::ARCH.restore(saved);
 }
 
 pub fn set_task_partition(idx: usize, partition: u16) {
-    unsafe {
-        if idx >= MAX_TASKS || !TASK_VALID[idx].load(Ordering::Relaxed) { return; }
+    if TASKS.valid(idx, Ordering::Relaxed) {
         install_partition(TASKS[idx].domain(), partition);
     }
 }
@@ -482,10 +464,8 @@ pub fn set_task_mem(idx: usize, limit: u32, ceiling: u32, locked: bool, frames: 
         MM_QUOTA_REFUSALS.fetch_add(1, Ordering::Relaxed);
         return false;
     }
-    unsafe {
-        if idx >= MAX_TASKS || !TASK_VALID[idx].load(Ordering::Relaxed) { return false; }
-        install_domain_mem(TASKS[idx].domain(), limit, ceiling, locked, frames, false);
-    }
+    if !TASKS.valid(idx, Ordering::Relaxed) { return false; }
+    install_domain_mem(TASKS[idx].domain(), limit, ceiling, locked, frames, false);
     true
 }
 
@@ -558,33 +538,26 @@ pub fn row_arena_release_all() {
 
 pub fn current_mem_row() -> u16 {
     let idx = my_idx();
-    {
-        if idx >= MAX_TASKS { return 0; }
-        TASKS[idx].mem.row
-    }
+    if idx >= MAX_TASKS { return 0; }
+    TASKS[idx].mem.row.load(Ordering::Relaxed)
 }
 
 /// A thread's own row is 0. Exec compares the leader's.
 pub fn current_proc_mem_row() -> u16 {
     let idx = my_idx();
-    {
-        if idx >= MAX_TASKS { return 0; }
-        TASKS[proc_slot(idx)].mem.row
-    }
+    if idx >= MAX_TASKS { return 0; }
+    TASKS[proc_slot(idx)].mem.row.load(Ordering::Relaxed)
 }
 
 pub fn set_current_mem_row(row: u16) {
     let idx = my_idx();
-    unsafe {
-        if idx >= MAX_TASKS { return; }
-        (*TASKS.get_mut(idx)).mem.row = row;
-    }
+    if idx >= MAX_TASKS { return; }
+    TASKS[idx].mem.row.store(row, Ordering::Relaxed);
 }
 
 pub fn set_task_mem_row(idx: usize, row: u16) {
-    unsafe {
-        if idx >= MAX_TASKS || !TASK_VALID[idx].load(Ordering::Relaxed) { return; }
-        (*TASKS.get_mut(idx)).mem.row = row;
+    if let Some(task) = TASKS.get(idx, Ordering::Acquire) {
+        task.mem.row.store(row, Ordering::Relaxed);
     }
 }
 
@@ -674,14 +647,12 @@ pub fn mm_peak_global() -> u32 {
 pub fn mm_peak_pages() -> (u32, u32) {
     let mut best_tid = 0u32;
     let mut best = 0u32;
-    unsafe {
-        for i in 0..MAX_TASKS {
-            if !TASK_VALID[i].load(Ordering::Relaxed) { continue; }
-            let t = task_ref(i);
+    for i in 0..MAX_TASKS {
+        if let Some(t) = TASKS.get(i, Ordering::Relaxed) {
             let peak = crate::domain::peak(t.domain());
             if peak > best {
                 best = peak;
-                best_tid = t.tid;
+                best_tid = t.tid();
             }
         }
     }
@@ -706,11 +677,9 @@ pub fn mm_budget_growths() -> u32 {
 /// Bit 3 of the raw word is `WAKE_STAMP`. `Blocked` with `context_saving` set longer than a switch is a wake that can only stamp.
 pub fn blocked_fastipc_ids(out: &mut [(u32, bool, u32, u32, bool)]) -> usize {
     let mut n = 0usize;
-    unsafe {
-        for i in 0..MAX_TASKS {
-            if n >= out.len() { break; }
-            if !TASK_VALID[i].load(Ordering::Relaxed) { continue; }
-            let t = task_ref(i);
+    for i in 0..MAX_TASKS {
+        if n >= out.len() { break; }
+        if let Some(t) = TASKS.get(i, Ordering::Relaxed) {
             // Acquire: seeing Blocked must make the published `wait_reason` visible.
             if t.state_acquire() != TaskState::Blocked { continue; }
             let word = t.state_word.load(Ordering::Acquire);
@@ -718,11 +687,11 @@ pub fn blocked_fastipc_ids(out: &mut [(u32, bool, u32, u32, bool)]) -> usize {
             match t.wait_reason.load() {
                 // Low 6 bits of the handle are the caller's call record (`ep_queue.rs`), on a board of at most 64 tasks.
                 WaitReason::FastIpcClient(handle) => {
-                    out[n] = (t.tid, true, (handle & 0x3F) as u32, word, saving);
+                    out[n] = (t.tid(), true, (handle & 0x3F) as u32, word, saving);
                     n += 1;
                 }
                 WaitReason::FastIpcServer(tid)  => {
-                    out[n] = (t.tid, false, tid, word, saving);
+                    out[n] = (t.tid(), false, tid, word, saving);
                     n += 1;
                 }
                 _ => {}
@@ -743,13 +712,7 @@ pub struct BlockedRow {
 }
 
 pub fn blocked_task_at(idx: usize) -> Option<BlockedRow> {
-    // SAFETY: a live slot; every field read is an atomic or immutable while valid.
-    let t = unsafe {
-        if idx >= MAX_TASKS || !TASK_VALID[idx].load(Ordering::Relaxed) {
-            return None;
-        }
-        task_ref(idx)
-    };
+    let t = TASKS.get(idx, Ordering::Relaxed)?;
     if t.state_acquire() != TaskState::Blocked {
         return None;
     }
@@ -758,7 +721,7 @@ pub fn blocked_task_at(idx: usize) -> Option<BlockedRow> {
         classes::PI.blocked_on(idx as azos_sync::waitgraph::TaskId).map(|o| o.peek())
     };
     Some(BlockedRow {
-        tid: t.tid,
+        tid: t.tid(),
         switches: t.switches_voluntary.load(Ordering::Relaxed)
             .wrapping_add(t.switches_preempted.load(Ordering::Relaxed)),
         reason: t.wait_reason.load(),
@@ -772,7 +735,7 @@ pub struct TaskRow {
     pub parent: u32,
     /// 0 is the most urgent.
     pub priority: u32,
-    /// `R` ready or running, `S` blocked, `Z` exited and not yet freed.
+    /// `R` ready or running, `H` held, `S` blocked, `Z` exited and not yet freed.
     pub state: u8,
     pub name: [u8; 16],
 }
@@ -784,33 +747,19 @@ pub fn task_row(tid: u32) -> Option<TaskRow> {
 
 /// The counters sum each slot's growth, so a task's counts need not outlive it.
 pub fn task_switches_at(i: usize) -> Option<(u32, u64, u64)> {
-    if i >= MAX_TASKS {
-        return None;
-    }
-    unsafe {
-        if !TASK_VALID[i].load(Ordering::Acquire) {
-            return None;
-        }
-        let t = task_ref(i);
-        Some((
-            t.tid,
-            t.switches_voluntary.load(Ordering::Relaxed),
-            t.switches_preempted.load(Ordering::Relaxed),
-        ))
-    }
+    let t = TASKS.get(i, Ordering::Acquire)?;
+    Some((
+        t.tid(),
+        t.switches_voluntary.load(Ordering::Relaxed),
+        t.switches_preempted.load(Ordering::Relaxed),
+    ))
 }
 
 pub fn task_row_at(i: usize) -> Option<TaskRow> {
-    if i >= MAX_TASKS {
-        return None;
-    }
-    unsafe {
-        if !TASK_VALID[i].load(Ordering::Acquire) {
-            return None;
-        }
-        let t = task_ref(i);
+    TASKS.get(i, Ordering::Acquire).and_then(|t| {
         let state = match t.state_acquire() {
             TaskState::Ready | TaskState::Running => b'R',
+            TaskState::Held => b'H',
             TaskState::Blocked => b'S',
             TaskState::Zombie => b'Z',
             TaskState::Invalid => return None,
@@ -819,14 +768,14 @@ pub fn task_row_at(i: usize) -> Option<TaskRow> {
         let len = t.name.iter().position(|&b| b == 0).unwrap_or(t.name.len()).min(16);
         name[..len].copy_from_slice(&t.name[..len]);
         Some(TaskRow {
-            tid: t.tid,
+            tid: t.tid(),
             // A thread's parent is its process's (the leader's).
             parent: PARENT_TID[proc_slot(i)].load(Ordering::Relaxed),
             priority: t.priority.load(Ordering::Relaxed),
             state,
             name,
         })
-    }
+    })
 }
 
 pub fn task_census() -> (u32, u32, u32, [u32; MAX_CPUS], u32, u32, [u32; 5]) {
@@ -839,10 +788,8 @@ pub fn task_census() -> (u32, u32, u32, [u32; MAX_CPUS], u32, u32, [u32; 5]) {
     let mut blocked_queued = 0u32;
 
     let mut by_reason = [0u32; 5];
-    unsafe {
-        for i in 0..MAX_TASKS {
-            if !TASK_VALID[i].load(Ordering::Relaxed) { continue; }
-            let t = task_ref(i);
+    for i in 0..MAX_TASKS {
+        if let Some(t) = TASKS.get(i, Ordering::Relaxed) {
             match t.state_acquire() {
                 TaskState::Ready => {
                     ready += 1;
@@ -877,11 +824,9 @@ pub fn task_census() -> (u32, u32, u32, [u32; MAX_CPUS], u32, u32, [u32; 5]) {
 /// Who is unqueued, not how many. Unsynchronised, so the read does not perturb the race.
 pub fn ready_unqueued_ids(out: &mut [(u32, u32, u32, [u8; 8], crate::task::ready_site::Tag)]) -> usize {
     let mut n = 0usize;
-    unsafe {
-        for i in 0..MAX_TASKS {
-            if n >= out.len() { break; }
-            if !TASK_VALID[i].load(Ordering::Relaxed) { continue; }
-            let t = task_ref(i);
+    for i in 0..MAX_TASKS {
+        if n >= out.len() { break; }
+        if let Some(t) = TASKS.get(i, Ordering::Relaxed) {
             if t.state() != TaskState::Ready { continue; }
             if t.queued.load(Ordering::Acquire) { continue; }
             let home = if let Some(p) = t.pinned() {
@@ -892,7 +837,7 @@ pub fn ready_unqueued_ids(out: &mut [(u32, u32, u32, [u8; 8], crate::task::ready
             let mut name = [0u8; 8];
             for (d, s) in name.iter_mut().zip(t.name.iter()) { *d = *s; }
             // Who published this task `Ready`, and on which hart. A shared site across victims is the answer.
-            out[n] = (t.tid, t.priority.load(Ordering::Relaxed), home, name,
+            out[n] = (t.tid(), t.priority.load(Ordering::Relaxed), home, name,
                       t.ready_site.load(Ordering::Relaxed));
             n += 1;
         }
@@ -901,7 +846,7 @@ pub fn ready_unqueued_ids(out: &mut [(u32, u32, u32, [u8; 8], crate::task::ready
 }
 
 pub fn task_priority(tid: u32) -> Option<u32> {
-    idx_for_tid(tid).map(|i| unsafe { task_ref(i) }.priority.load(Ordering::Relaxed))
+    idx_for_tid(tid).map(|i| TASKS[i].priority.load(Ordering::Relaxed))
 }
 
 pub fn task_base_priority(tid: u32) -> Option<u32> {
@@ -910,7 +855,7 @@ pub fn task_base_priority(tid: u32) -> Option<u32> {
 
 /// `-1` means any hart.
 pub fn task_cpu_affinity(tid: u32) -> Option<i8> {
-    unsafe { idx_for_tid(tid).map(|i| task_ref(i).affinity()) }
+    idx_for_tid(tid).map(|i| TASKS[i].affinity())
 }
 
 pub fn set_task_cpu_affinity(tid: u32, cpu: i8) -> bool {
@@ -920,71 +865,43 @@ pub fn set_task_cpu_affinity(tid: u32, cpu: i8) -> bool {
 /// Read in place. Copying the 132-byte filter sat on every ring-3 syscall. `num` past `u16::MAX` is refused. No current task is `Allow`.
 #[inline]
 pub fn current_syscall_verdict(num: u64) -> crate::filter::FilterVerdict {
-    // SAFETY: `cpu` is this hart's id, read with interrupts masked
-    // ([`on_this_hart`]): the word is the running task's own, not whatever a
-    // hart the task has since left is running.
-    let filter = on_this_hart(|cpu| unsafe { PER_CPU[cpu].current_filter.load(Ordering::Relaxed) });
-    unsafe {
-        // One load. `set_current_task` already did this arithmetic. Recomputing it was 8 instructions on every syscall (stride ×1152 on riscv64).
-        if filter == 0 {
+    table::with_current_filter(|filter| {
+        let Some(f) = filter else {
             // A Linux task's word is 0, and so is a foreign-mode thread's. `Linux` tells those from the other 0-word cases out of line.
             return if azos_limits::PERSONALITY_LINUX || azos_limits::PERSONALITY_FOREIGN {
                 crate::filter::FilterVerdict::Personality
             } else {
                 crate::filter::FilterVerdict::Allow
             };
-        }
-        (*(filter as *const SyscallFilter)).verdict_for(num)
-    }
+        };
+        f.verdict_for(num)
+    })
 }
 
 /// No filter word (a kernel task, or a Linux task) is `Allow`.
 #[inline]
 pub fn current_iface_verdict(key: u16) -> crate::filter::FilterVerdict {
-    // SAFETY: as in [`current_syscall_verdict`].
-    let filter = on_this_hart(|cpu| unsafe { PER_CPU[cpu].current_filter.load(Ordering::Relaxed) });
-    unsafe {
-        if filter == 0 {
-            return crate::filter::FilterVerdict::Allow;
-        }
-        (*(filter as *const SyscallFilter)).iface_verdict(key)
-    }
+    table::with_current_filter(|f| f.map_or(crate::filter::FilterVerdict::Allow, |f| f.iface_verdict(key)))
 }
 
 #[inline]
 pub fn current_op_verdict(kind: u8, class: u8) -> crate::filter::FilterVerdict {
-    // SAFETY: as in [`current_syscall_verdict`].
-    let filter = on_this_hart(|cpu| unsafe { PER_CPU[cpu].current_filter.load(Ordering::Relaxed) });
-    unsafe {
-        if filter == 0 {
-            return crate::filter::FilterVerdict::Allow;
-        }
-        (*(filter as *const SyscallFilter)).op_verdict(kind, class)
-    }
+    table::with_current_filter(|f| f.map_or(crate::filter::FilterVerdict::Allow, |f| f.op_verdict(kind, class)))
+}
+
+fn task_filter_verdict(tid: u32, read: impl FnOnce(&SlotFilter) -> FilterVerdict) -> Option<FilterVerdict> {
+    let idx = idx_for_tid(tid)?;
+    let verdict = read(&TASKS[idx].syscall_filter);
+    core::sync::atomic::fence(Ordering::Acquire);
+    (tid_for_idx(idx) == Some(tid)).then_some(verdict)
 }
 
 pub fn task_iface_verdict(tid: u32, key: u16) -> Option<crate::filter::FilterVerdict> {
-    let idx = idx_for_tid(tid)?;
-    // SAFETY: `idx` is a valid slot index from `idx_for_tid`; the copy is
-    // validated by the re-check below before it is used.
-    let filter = TASKS[idx].syscall_filter;
-    core::sync::atomic::fence(Ordering::Acquire);
-    if tid_for_idx(idx) != Some(tid) {
-        return None;
-    }
-    Some(filter.iface_verdict(key))
+    task_filter_verdict(tid, |f| f.iface_verdict(key))
 }
 
 pub fn task_op_verdict(tid: u32, kind: u8, class: u8) -> Option<crate::filter::FilterVerdict> {
-    let idx = idx_for_tid(tid)?;
-    // SAFETY: `idx` is a valid slot index from `idx_for_tid`; the copy is
-    // validated by the re-check below before it is used.
-    let filter = TASKS[idx].syscall_filter;
-    core::sync::atomic::fence(Ordering::Acquire);
-    if tid_for_idx(idx) != Some(tid) {
-        return None;
-    }
-    Some(filter.op_verdict(kind, class))
+    task_filter_verdict(tid, |f| f.op_verdict(kind, class))
 }
 
 /// `None` when the current task is a Linux task. No current task is `Allow`.
@@ -993,16 +910,13 @@ pub fn zero_word_native_verdict(num: u64) -> Option<crate::filter::FilterVerdict
     if slot_is_linux(idx) {
         return None;
     }
-    // SAFETY: the current task's own slot; its filter is read in place, as
-    // the native path reads it through the word.
-    Some(unsafe { (*core::ptr::addr_of!(TASKS[idx].syscall_filter)).verdict_for(num) })
+    Some(TASKS[idx].syscall_filter.verdict_for(num))
 }
 
 /// Never answers [`crate::filter::FilterVerdict::Personality`].
 pub fn current_native_verdict(num: u64) -> crate::filter::FilterVerdict {
     let Some(idx) = current_slot() else { return crate::filter::FilterVerdict::Allow };
-    // SAFETY: the current task's own slot, its filter read in place.
-    unsafe { (*core::ptr::addr_of!(TASKS[idx].syscall_filter)).verdict_for(num) }
+    TASKS[idx].syscall_filter.verdict_for(num)
 }
 
 pub(crate) fn slot_is_linux(idx: usize) -> bool {
@@ -1095,48 +1009,23 @@ pub(crate) fn current_abi() -> u8 {
 
 /// The ring owner's profile, not the poller's. A slot freed and reused mid-read answers `None`.
 pub fn task_syscall_verdict(tid: u32, num: u64) -> Option<crate::filter::FilterVerdict> {
-    let idx = idx_for_tid(tid)?;
-    // SAFETY: `idx` is a valid slot index from `idx_for_tid`; the copy is
-    // validated by the re-check below before it is used.
-    let filter = TASKS[idx].syscall_filter;
-    core::sync::atomic::fence(Ordering::Acquire);
-    if tid_for_idx(idx) != Some(tid) {
-        return None;
-    }
-    Some(filter.verdict_for(num))
+    task_filter_verdict(tid, |f| f.verdict_for(num))
 }
 
 pub fn current_syscall_filter_enabled() -> bool {
-    let idx = my_idx();
-    {
-        if idx >= MAX_TASKS { return false; }
-        TASKS[idx].syscall_filter.enabled
-    }
+    current_slot().is_some_and(|idx| TASKS[idx].syscall_filter.enabled())
 }
 
 #[inline]
 pub fn current_syscall_filter() -> SyscallFilter {
-    let idx = my_idx();
-    {
-        if idx == usize::MAX { return SyscallFilter::disabled(); }
-        TASKS[idx].syscall_filter
-    }
+    TASKS.with_filter(my_idx(), SlotFilter::snapshot).unwrap_or_else(SyscallFilter::disabled)
 }
 
 #[inline]
 pub fn set_current_syscall_filter(filter: SyscallFilter) {
-    let idx = my_idx();
-    unsafe {
-        if idx != usize::MAX {
-            (*TASKS.get_mut(idx)).syscall_filter = filter;
-        }
-    }
+    set_task_syscall_filter(my_idx(), filter);
 }
 
 pub fn set_task_syscall_filter(idx: usize, filter: SyscallFilter) {
-    unsafe {
-        if idx < MAX_TASKS && TASK_VALID[idx].load(Ordering::Relaxed) {
-            (*TASKS.get_mut(idx)).syscall_filter = filter;
-        }
-    }
+    TASKS.with_filter(idx, |slot| slot.store(&filter));
 }

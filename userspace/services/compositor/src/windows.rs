@@ -1,35 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The compositor's windows: the `Compositor` object over a [`Host`].
+//! Windows of the `Compositor` object, over a [`Host`].
 //!
-//! Pure given a [`Host`] (mapping a client's memory object, deriving and revoking
-//! the call right bound to a window, the console): `tests/host/compositor-tests`
-//! pulls this file in with `#[path]` and drives it through the generated client
-//! stub over a loopback, so the wire form a client sends and receives is the one
-//! under test.
+//! With a [`Host`] to map a client's object, derive and revoke the window's
+//! call right, and write the console, the rest is pure.
+//! `tests/host/compositor-tests` includes this file with `#[path]` and drives
+//! the generated client stub over a loopback, so the test sees the real bytes
+//! on the wire.
 //!
-//! **A window is its memory object.** `attach` maps the object, checks the shape
-//! fits it ([`Shape::check`]), puts a layer on top of the scene (`azos_compose`)
-//! and derives the call right bound to the window. The pixels are never copied:
-//! [`Service::frame`] reads each window's rows from its mapping while it composes.
-//! Drawing posts no call: the client pushes the rectangle it changed into the ring
-//! in the object's first page, and [`Service::drain`] turns them into scene damage.
-//! A ring that overflowed (the client drew faster than the frame timer looks)
-//! means the whole window changed.
+//! **A window is its memory object.** `attach` maps it, checks the shape fits
+//! ([`Shape::check`]), puts a layer on the scene (`azos_compose`), and derives
+//! the call right bound to the window. Pixels are not copied.
+//! [`Service::frame`] reads each window's rows from that mapping.
+//! A draw posts no call. The client pushes dirty rectangles into the ring in
+//! the object's first page, and [`Service::drain`] turns them into scene
+//! damage. If the ring overflowed, the client outran the frame timer and the
+//! whole window counts as changed.
 //!
-//! **Authority.** The plain call right every client holds attaches. A window is
-//! taken down only through its own right (`window_of(caller)`): another client's
-//! detach, or a right the detach revoked, is `DENIED`.
+//! **Authority.** The plain call right every client holds is enough to attach.
+//! Only the window's own right takes it down (`window_of(caller)`). Another
+//! client's detach, or a right already revoked, is `DENIED`.
 //!
-//! **Z order.** A new window goes on top, but the windows of a safety display (a
-//! caller whose badge is [`SAFETY_BADGE`], stamped by the kernel on a grant only
-//! a product topology gives) stay above every plain client's, and the trusted
-//! overlays ([`BANNER_LAYER`], [`PANEL_LAYER`]) above all of them: a client that
-//! attaches later cannot cover a safety display or the banner. A plain client
-//! cannot take the last [`WINDOWS_SAFETY_RESERVED`] slots either, so it cannot
-//! fill the table and leave a safety display with none. The plain right is one
-//! badge for every client, so the server cannot tell two plain clients apart:
-//! the slots they share are not divided among them.
+//! **Z order.** A new window goes on top. A safety display (badge
+//! [`SAFETY_BADGE`], stamped by the kernel on a grant only a product topology
+//! gives) stays above every plain client. The trusted overlays
+//! ([`BANNER_LAYER`], [`PANEL_LAYER`]) stay above those, so a later attach
+//! cannot cover a safety display or the banner. A plain client also cannot
+//! take the last [`WINDOWS_SAFETY_RESERVED`] slots, and so cannot fill the
+//! table and leave a safety display with none. Plain clients share one badge.
+//! The server cannot tell them apart, and does not divide those slots among
+//! them.
 
 use azos_compose::{Compositor as Scene, Format, Frame, Image, Layer, Output, Sink, Source, Sources};
 use azos_compositor::{
@@ -50,8 +50,8 @@ const WINDOW_ID_LIMIT: u32 = 0x4000_0000;
 /// The colour behind every window, `0x00RRGGBB`.
 pub const BACKGROUND: u32 = 0x0010_1820;
 
-/// The rights of the call right bound to a window: the call right, nothing
-/// more (not `DUP`: the holder cannot hand its window's right on).
+/// The window's call right, and nothing more. No `DUP`: the holder cannot
+/// pass that right on.
 pub const WINDOW_RIGHTS: azos_abi::cap::CapPerms = azos_abi::cap::CapPerms::WRITE;
 
 /// A client's memory object, mapped here.
@@ -69,13 +69,12 @@ pub struct Mapped {
     pub rw: bool,
 }
 
-/// What the compositor needs from its surroundings.
+/// Mapping, window rights, and the console.
 pub trait Host {
     /// Bytes of a page (the granule memory objects are counted in).
     fn page_bytes(&self) -> usize;
-    /// Map the object `cap` and say how big it is and whether it maps writable;
-    /// `None` when it is not a memory object or cannot be mapped (the handle is
-    /// given up).
+    /// Map the object `cap`. `None` when it is not a memory object or cannot
+    /// be mapped; the handle is given up.
     fn map_window(&mut self, cap: u32) -> Option<Mapped>;
     /// Unmap the object and give its handle up.
     fn unmap_window(&mut self, m: &Mapped);
@@ -83,9 +82,8 @@ pub trait Host {
     fn close(&mut self, cap: u32);
     /// The first `bytes` bytes of the mapped object (control area included).
     fn pixels(&self, m: &Mapped, bytes: usize) -> &[u8];
-    /// Derive the call right bound to the window whose badge is `badge` from the
-    /// server's own endpoint: the handle, or `None` when no capability can be
-    /// made.
+    /// Derive, from this server's endpoint, the call right for badge `badge`.
+    /// `None` when no capability can be made.
     fn derive_right(&mut self, badge: u32) -> Option<u32>;
     /// Revoke what was lent through `right` and give the handle up.
     fn revoke(&mut self, right: u32);
@@ -154,9 +152,9 @@ impl<H: Host> Service<H> {
         Self { host, caller: 0, scene: None, slots: [None; WINDOWS], next: 0, counters: Counters { presents: 0, rects: 0, chords: 0 } }
     }
 
-    /// The screen is claimed and its surface made: compose for a `width` x
-    /// `height` output. `false` for a size the scene cannot have. Windows
-    /// attached before (none today: attach waits for this) stay.
+    /// Compose for a `width` x `height` output once the screen is claimed.
+    /// `false` if the scene cannot take that size. Windows already attached
+    /// stay attached.
     pub fn set_output(&mut self, width: u32, height: u32) -> bool {
         let Some(out) = Output::new(width, height, 1) else { return false };
         match &mut self.scene {
@@ -268,7 +266,6 @@ impl<H: Host> Service<H> {
         }
     }
 
-    /// "[compsrv] window 3 attached 120x80" / "[compsrv] window 3 detached".
     fn line(&mut self, what: &[u8], id: u32, size: Option<(u32, u32)>) {
         let mut line = [0u8; 96];
         let mut n = put(&mut line, 0, b"[compsrv] window ");
@@ -341,7 +338,7 @@ impl<H: Host> Compositor for Service<H> {
             self.host.unmap_window(&m);
             return Out::err(outcome::BUSY);
         };
-        // Safety windows stay above the plain ones and the overlays above both.
+        // Safety windows stay above plain ones, and the overlays above both.
         self.stack((class == Class::Safety).then_some(id));
         let ring = WindowRing { base: m.base };
         self.slots[slot] = Some(Window { id, class, shape, m, right, overflow_seen: ring.overflowed() });
@@ -358,7 +355,7 @@ impl<H: Host> Compositor for Service<H> {
         if let Some(s) = &mut self.scene {
             let _ = s.remove(w.id);
         }
-        // Everything lent through the right is gone, the object is let go.
+        // Revoke first: every copy lent through the right is gone. Then unmap.
         self.host.revoke(w.right);
         self.host.unmap_window(&w.m);
         self.line(b"detached", id, None);

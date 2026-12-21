@@ -63,3 +63,13 @@ fn a_sum_past_u32_max_frees_nothing() {
     assert_eq!(azos_mm::shim_free_count(phys), 1, "the last reference frees the frame once");
     assert!(memobj_info(id).is_none());
 }
+
+#[test]
+fn max_frame_ref_preserves_count() {
+    let _g = setup();
+    let (_, phys) = create();
+    azos_mm::cow::shim_set_refcount(phys, u32::MAX);
+    assert_eq!(azos_mm::cow::page_addref(phys), Ok(()));
+    assert_eq!(azos_mm::cow::page_getref(phys), u32::MAX);
+    assert!(!azos_mm::cow::page_decref(phys));
+}

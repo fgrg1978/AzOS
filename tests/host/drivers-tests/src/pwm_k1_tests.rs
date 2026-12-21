@@ -1,40 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `pwm_k1.rs` (the SpacemiT K1 PWM, the PXA PWM) run on the host over a
-//! register-level model of one controller.
-//!
-//! The model is written from Linux v7.2.9 `drivers/pwm/pwm-pxa.c`, not from
-//! the driver: its own copy of the offsets and fields, and the arithmetic the
-//! file documents,
+//! Host tests of `pwm_k1.rs`, the SpacemiT K1 PWM (the PXA PWM), over a
+//! register-level model of one controller. Offsets, fields, and arithmetic
+//! come from Linux v7.2.9 `drivers/pwm/pwm-pxa.c`, not from the driver:
 //!
 //! ```text
 //! period_ns = 10^9 * (PRESCALE + 1) * (PV + 1) / PWM_CLK_RATE
 //! duty_ns   = 10^9 * (PRESCALE + 1) * DC       / PWM_CLK_RATE
 //! ```
 //!
-//! with `PWMDCR_FD` (bit 10) meaning "full duty". The registers keep only the
-//! bits they have (`PWMCR` 7, `PWMDCR` 11, `PWMPCR` 10), so a driver that
-//! writes into reserved bits reads back less than it wrote. The model decodes
-//! what the driver programmed with that arithmetic (`Out`), so a driver that
-//! encodes wrongly is judged by what the output would do, not by its own
-//! constants. It logs every access.
+//! `PWMDCR_FD` (bit 10) means full duty. Registers keep only their real bits
+//! (`PWMCR` 7, `PWMDCR` 11, `PWMPCR` 10), so a write into reserved bits reads
+//! back less than it wrote. `Out` decodes with that arithmetic, so a wrong
+//! encoding is judged by the output, not by the driver's constants.
 //!
-//! `gated` models a controller whose function clock is off: writes go
-//! nowhere and reads return 0. The APBC controller that gates it is not
-//! modelled by AzOS (see `pwm_k1.rs`), and the readback the driver reports
+//! `gated` means the function clock is off: writes go nowhere and reads
+//! return 0. AzOS does not model the APBC gate, so the driver's readback
 //! must show it.
 //!
-//! What it does NOT know, and the board must confirm (listed in the front's
-//! report): the function clock rate and the mux/gate state the firmware left;
-//! whether a `PWMDCR` rewrite takes effect at the next period or at once; the
-//! output level at duty 0 (the model, like Linux's "disable", assumes
-//! inactive-low).
+//! The board must still confirm the function-clock rate, the mux and gate
+//! state the firmware left, whether a `PWMDCR` rewrite takes effect at the
+//! next period or at once, and the level at duty 0 (inactive-low, as in
+//! Linux's disable).
 
 use super::pwm_k1::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-// The model's own copy of the reference.
+// These constants are an independent copy of the PXA offsets and masks, not the driver's.
 const M_PWMCR: usize = 0x00;
 const M_PWMDCR: usize = 0x04;
 const M_PWMPCR: usize = 0x08;
@@ -59,7 +52,7 @@ struct Part {
     log: Vec<Access>,
 }
 
-/// What the registers make the output do.
+/// The programmed registers produce this period and duty.
 #[derive(Debug)]
 struct Out {
     period_ns: u64,
@@ -128,11 +121,9 @@ impl Model {
 
 azos_drvkit::model32!(Model);
 
-// ── the period arithmetic ───────────────────────────────────────────────────
-
-/// The registers `pxa_pwm_config` computes for 1 ms at 12.8 MHz, worked by
-/// hand: 12 800 cycles; prescale = 12 799 / 1024 = 12; pv = 12 800 / 13 - 1 =
-/// 983; 50 %: dc = 984 * 500 000 / 1 000 000 = 492; PWMCR = 12 | SD.
+/// The registers `pxa_pwm_config` computes for 1 ms at 12.8 MHz, worked by hand:
+/// 12 800 cycles, prescale = 12 799 / 1024 = 12, pv = 12 800 / 13 - 1 = 983,
+/// and 50% dc = 984 * 500 000 / 1 000 000 = 492, with PWMCR = 12 | SD.
 #[test]
 fn a_one_millisecond_half_duty_period_programs_the_registers_linux_would() {
     let t = timing_for(1_000_000).unwrap();
@@ -151,7 +142,7 @@ fn a_one_millisecond_half_duty_period_programs_the_registers_linux_would() {
 
 #[test]
 fn the_programmed_period_is_the_one_asked_for_to_a_prescale_step() {
-    // From the shortest the part can do to its longest, every 7.3 us.
+    // Sweep from the shortest period the part can do to its longest, every 7.3 us.
     let mut ns = 100u32;
     while ns <= 5_120_000 {
         let t = timing_for(ns).unwrap_or_else(|| panic!("{ns} ns is inside the range"));
@@ -179,11 +170,9 @@ fn the_period_range_is_the_clocks() {
     assert_eq!(timing_for(u32::MAX), None);
 }
 
-// ── the duty arithmetic ─────────────────────────────────────────────────────
-
 #[test]
 fn duty_counts_and_the_full_duty_flag() {
-    let t = timing_for(1_000_000).unwrap(); // pv = 983: 984 counts per period
+    let t = timing_for(1_000_000).unwrap(); // pv is 983, so the period has 984 counts.
     assert_eq!(duty_count(t, 0, 1_000_000), 0);
     assert_eq!(duty_count(t, 250_000, 1_000_000), 246);
     assert_eq!(duty_count(t, 999_999, 1_000_000), 983, "just short of full is not full");
@@ -201,11 +190,9 @@ fn the_percentage_decodes_from_the_registers() {
     assert_eq!(duty_pct_of(1023, 1023), 100);
 }
 
-// ── where the controllers are ───────────────────────────────────────────────
-
 #[test]
 fn a_node_address_names_the_hardware_pwm_number() {
-    // pwm0..pwm7 of k1.dtsi, literally.
+    // These are the pwm0 through pwm7 addresses in k1.dtsi, copied literally.
     let nodes = [0xd401_a000usize, 0xd401_a400, 0xd401_a800, 0xd401_ac00, 0xd401_b000, 0xd401_b400, 0xd401_b800, 0xd401_bc00];
     for (n, base) in nodes.iter().enumerate() {
         assert_eq!(channel_of(*base), Some(n), "pwm{n}");
@@ -216,8 +203,6 @@ fn a_node_address_names_the_hardware_pwm_number() {
     assert_eq!(channel_of(0xd401_9000), None, "the GPIO block");
     assert_eq!(channel_of(0), None);
 }
-
-// ── the channel ─────────────────────────────────────────────────────────────
 
 fn chan(period_ns: u32) -> (ChanState, PxaPwm<Model>, Model) {
     let m = Model::new();
@@ -280,11 +265,9 @@ fn an_out_of_range_period_is_refused_and_changes_nothing() {
     assert_eq!((m.regs(), c.snapshot()), before);
 }
 
-/// **A period shorter than the duty is refused, not clamped** (the clamp made
-/// it full duty, `PWMDCR_FD`), and so is a duty past the period: nothing is
-/// written, the channel keeps its old values. A period at least the duty is
-/// taken, and the duty keeps its nanoseconds.
-///
+/// A period shorter than the duty, or a duty past the period, is refused, not
+/// clamped (clamping set full duty, `PWMDCR_FD`). Nothing is written and the
+/// old values stay. A period at least the duty is taken, and the duty keeps its nanoseconds.
 /// **Canary.** Drop the `period_fits` test from `ChanState::set_period`: the
 /// 2 ms period is taken over the 3 ms duty.
 #[test]
@@ -326,8 +309,8 @@ fn a_disabled_channel_reports_zero_whatever_was_asked() {
 
 #[test]
 fn a_controller_whose_clock_is_off_is_reported_not_believed() {
-    // The APBC gate is the platform's and unmodelled: if the firmware left it
-    // off, the registers hold nothing. The driver reads back; it must say 0.
+    // The APBC gate is the platform's and unmodelled. If the firmware left it
+    // off, the registers hold nothing, so the driver's readback must say 0.
     let m = Model::gated();
     let c = ChanState::new();
     let p = PxaPwm::new(m.clone());
@@ -339,14 +322,13 @@ fn a_controller_whose_clock_is_off_is_reported_not_believed() {
 #[test]
 fn the_panic_stop_is_one_store_and_never_starts_an_output() {
     let (c, p, m) = chan(1_000_000);
-    // Disabled: a stop (or a mistaken "set 100") leaves the output low.
+    // While disabled, a stop or a mistaken set to 100 leaves the output low.
     m.clear_log();
     c.stop_to(&p, 100);
     assert_eq!(m.log(), vec![Access::Write(M_PWMDCR, 0)], "one store, and it is 0");
     assert_eq!(c.held(), Some(0), "the stop holds the channel at what it wrote");
     c.release();
 
-    // Enabled at 60 %: the stop to 0 is one store of 0.
     assert_eq!(c.set_duty_pct(&p, 60), 0);
     assert_eq!(c.enable(&p), 0);
     assert!(m.regs().1 > 0);
@@ -363,9 +345,8 @@ fn the_panic_stop_is_one_store_and_never_starts_an_output() {
 
 #[test]
 fn only_the_stop_path_avoids_the_whole_configuration() {
-    // A duty change on a live channel rewrites PWMCR, PWMDCR, PWMPCR (the
-    // sequence pxa_pwm_config runs on every apply); the stop path is the one
-    // single store.
+    // A duty change on a live channel rewrites PWMCR, PWMDCR, and PWMPCR, the
+    // sequence `pxa_pwm_config` runs on every apply. The stop path is one store.
     let (c, p, m) = chan(1_000_000);
     assert_eq!(c.enable(&p), 0);
     m.clear_log();
@@ -374,12 +355,9 @@ fn only_the_stop_path_avoids_the_whole_configuration() {
     assert_eq!(writes, vec![M_PWMCR, M_PWMDCR, M_PWMPCR]);
 }
 
-// ── the stop is remembered (the cross-hart races of the lock-free store) ────
-
-/// A bus that runs `hook` once, right after (or, with `before`, right
-/// before) the write at `trigger` offset: the moment another hart's
-/// `pwm_set_duty_pct_panic` lands in the middle of a locked writer's three
-/// stores, or a `disable` lands just before the stop's store.
+/// Runs `hook` once just after the write at `trigger`, or just before it when
+/// `before` is set: another hart's lock-free `pwm_set_duty_pct_panic` during a
+/// locked writer's three stores, or a `disable` just before the stop's store.
 struct Hooked<'a> {
     inner: Model,
     trigger: usize,
@@ -410,10 +388,8 @@ azos_drvkit::model32!(Hooked<'_>);
 
 #[test]
 fn a_stop_that_lands_inside_a_configuration_is_not_overwritten_by_its_stale_duty() {
-    // Canary: without the pending stop the writer's PWMPCR store (the third)
-    // is harmless but its PWMDCR store is not; the stop lands after PWMDCR was
-    // written and BEFORE the writer's last store, then the writer finishes.
-    // The final PWMDCR must be the stop's, and the output must be low.
+    // A stop after PWMCR precedes the writer's stale duty store. At all three
+    // offsets the writer must report the stop and leave the output low.
     for hit in [M_PWMCR, M_PWMDCR, M_PWMPCR] {
         let m = Model::new();
         let c = ChanState::new();
@@ -440,11 +416,9 @@ fn a_stop_that_lands_inside_a_configuration_is_not_overwritten_by_its_stale_duty
     }
 }
 
-/// The same race through the nanosecond duty, and through the reporting
-/// variant the motor layer uses: the stop that lands in the middle of the
-/// writer's three stores is what the part and the cache hold, and the writer
-/// learns that its command did not stand.
-///
+/// The same race through the nanosecond duty and the reporting variant the
+/// motor layer uses. The stop in the middle of the writer's three stores is
+/// what the part and the cache hold, and the writer learns its command did not stand.
 /// **Canary.** Drop the re-check after `apply` in `set_duty`: it answers 0.
 #[test]
 fn a_stop_inside_a_nanosecond_or_reporting_write_holds_the_channel() {
@@ -468,8 +442,8 @@ fn a_stop_inside_a_nanosecond_or_reporting_write_holds_the_channel() {
 
 #[test]
 fn a_stop_lands_before_a_writer_that_already_read_the_cache_and_still_wins() {
-    // The writer read enabled/period/duty, then the stop ran completely, then
-    // the writer stored (hook at the first store: PWMCR).
+    // The writer read enabled, period, and duty, then the stop ran completely,
+    // then the writer stored. The hook is on the first store, PWMCR.
     let m = Model::new();
     let c = ChanState::new();
     let p0 = PxaPwm::new(m.clone());
@@ -478,7 +452,7 @@ fn a_stop_lands_before_a_writer_that_already_read_the_cache_and_still_wins() {
     assert_eq!(c.set_duty_pct(&p0, 60), 0);
     let sb = m.clone();
     let cr = &c;
-    let p = PxaPwm::new(Hooked { inner: m.clone(), trigger: M_PWMCR, before: false, hook: Cell::new(Some(Box::new(move || cr.stop_to(&PxaPwm::new(sb), 0)))) });
+    let p = PxaPwm::new(Hooked { inner: m.clone(), trigger: M_PWMCR, before: true, hook: Cell::new(Some(Box::new(move || cr.stop_to(&PxaPwm::new(sb), 0)))) });
     assert_eq!(c.enable(&p), 0);
     assert_eq!(m.regs().1, 0);
 }
@@ -509,7 +483,7 @@ fn after_a_stop_enable_set_period_and_disable_enable_do_not_restart_the_old_duty
     assert_eq!(m.out().duty_ns, 0, "a duty command moved a held channel");
     assert_eq!(c.set_duty_pct(&p, 0), 0, "a stop was refused");
 
-    // Released: the next command is the channel's, and nothing lingers.
+    // After release the next command is the channel's, and the stop does not linger.
     c.release();
     assert_eq!(c.held(), None);
     assert_eq!(c.set_duty_pct(&p, 25), 0);
@@ -549,7 +523,6 @@ fn a_disable_racing_a_stop_leaves_the_channel_low() {
     assert_eq!(c.set_period(&p0, 1_000_000), 0);
     assert_eq!(c.enable(&p0), 0);
     assert_eq!(c.set_duty_pct(&p0, 60), 0);
-    // The disable lands between the stop's read of `enabled` and its store.
     let db = m.clone();
     let cr = &c;
     let p = PxaPwm::new(Hooked { inner: m.clone(), trigger: M_PWMDCR, before: true, hook: Cell::new(Some(Box::new(move || { cr.disable(&PxaPwm::new(db)); }))) });

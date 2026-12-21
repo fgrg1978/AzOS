@@ -8,7 +8,7 @@
 builds a std program for `riscv64imac-unknown-azos` (aarch64, x86_64 likewise):
 `-Zbuild-std` builds `std` from the tree tools/build/sdk_std.py assembles (the port
 in sdk/std plus crates/core/stdrt), for the target in sdk/targets, which carries
-the image layout too (no linker script). Everything configurable comes from the expanded Kconfig
+the image layout and shared entry script. Everything configurable comes from the expanded Kconfig
 named by `--kconfig` and nothing else: the ISA baseline flags
 (tools/build/kconfig_to_cargo.py --user-rustflags) and the std port layer's knobs
 (--sdk-env: the ring-3 allocator and the default thread stack).
@@ -85,7 +85,8 @@ def tree_digest(h, paths):
 def port_digest():
     """The sources -Zbuild-std takes as fixed: the port layer and what it calls."""
     h = hashlib.sha256()
-    tree_digest(h, ["crates/core/abi", "crates/core/stdrt", "userspace/lib/ualloc", "crates/core/libsys/src/pure.rs"])
+    tree_digest(h, ["crates/core/abi", "crates/core/crypto/crng", "crates/core/stdrt", "userspace/lib/ualloc",
+                    "crates/core/libsys/src/pure.rs", "crates/core/libsys/src/rand.rs"])
     return h.hexdigest()[:12]
 
 
@@ -167,6 +168,7 @@ def main():
     else:
         env.pop("AZOS_PAGE_SIZE", None)
     env["RUSTC_WRAPPER"] = WRAPPER
+    env.pop("CARGO_ENCODED_RUSTFLAGS", None)
     env.pop("RUSTFLAGS", None)
     env.pop("CARGO_BUILD_RUSTFLAGS", None)
 
@@ -182,6 +184,7 @@ def main():
         # makes a change rebuild std.
         flags += ["--cfg=azos_std_src_" + port_digest()]
     flags += ["--cfg=azos_std"]
+    flags.append("-Coverflow-checks=yes")
     if a.page_size != 4096:
         flags += ["-C", f"link-arg=-zmax-page-size={a.page_size}"]
     if a.vendored:

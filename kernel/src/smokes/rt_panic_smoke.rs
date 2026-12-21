@@ -1,37 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! RT7 rows (`rt-panic-canary`): a deliberate panic in
-//! a non-safety kernel task, on hart 0 — the hart rt-motor and flight-ctrl
-//! run on.
-//!
-//! An observer task on hart 1 arms the flight controller, measures the
-//! control loops over [`WINDOW_MS`] (rt-motor's `CONTROL_HEARTBEAT` and
-//! flight-ctrl's `FLIGHT_TICKS`), creates the culprit and then:
-//!
-//! * under `PANIC_POLICY_CONTAIN`, the panic is contained: the observer sees
-//!   one isolation, the culprit's slot gone, the global panic flag clear, and
-//!   measures both loops again over the same window, sampling the heartbeat
-//!   every millisecond for the longest stretch it stood still; then it waits
-//!   for flight-ctrl's own Land and Disarm. One verdict line,
-//!   `[RT7-SMOKE] PASS` or `[RT7-SMOKE] FAIL <why>`.
-//! * otherwise (reset policy, or a context that fails the predicate) the
-//!   panic takes the reset path and every hart halts: the observer prints
-//!   nothing more. The rows read the panic handler's own verdict line.
-//!
-//! `rt-panic-canary-safety`: no culprit task — rt-motor itself, a
-//! registered safety task, panics on its next tick, holding no lock. The
-//! policy never contains it: the reset path runs and sets the global panic
-//! latch. The observer masks its own interrupts first (so its tick cannot
-//! park it), waits for the latch, gives the handler [`LATCH_SETTLE_MS`] to
-//! finish on the wire, then commands motor 0 and reads the ESC: one line,
-//! `[RT7-SMOKE] latch: panicked=<b> motor_set rc=<n> applied=<duty> esc_armed=<b>`.
-//! With the latch kept the motor write is refused (`rc=-1 applied=none`) and
-//! the ESC stays disarmed. Then it parks as the timer handler would.
-//!
-//! `rt-panic-canary-spin`: the culprit panics holding a `SpinLock` taken with
-//! `lock()` — NOT `lock_irqsave()`, which would also fail the interrupts-on
-//! check, so removing the depth check would not change the outcome and the
-//! row would stop being that check's canary.
+//! `rt-panic-canary`: a non-safety task panics on hart 0, where rt-motor and flight-ctrl run.
+//! Under contain, the observer checks one isolation and both loops, then Land and Disarm. Otherwise every hart halts and the rows read the handler's line.
+//! `rt-panic-canary-safety`: rt-motor panics holding no lock. The policy never contains it. With the latch kept the motor write is refused (`rc=-1 applied=none`) and the ESC stays disarmed.
+//! `rt-panic-canary-spin`: the culprit panics holding a `SpinLock` taken with `lock()`, not `lock_irqsave()`.
+//! `lock_irqsave()` would also fail the interrupts-on check, so removing the depth check would not change the outcome and the row would stop being that check's canary.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -40,29 +13,20 @@ use azos_time::{now, TIMER_FREQ};
 
 /// The control hart: rt-motor and flight-ctrl are pinned here.
 const CULPRIT_HART: i8 = 0;
-/// The observer's hart.
 const OBSERVER_HART: i8 = 1;
-/// Settling time after boot before the first window.
 const SETTLE_MS: u64 = 2000;
-/// Measurement window, before and after the panic.
 const WINDOW_MS: u64 = 500;
-/// How long the observer waits for the culprit to leave (the end of the
-/// containment) before it judges.
 const CONTAIN_WAIT_MS: u64 = 2000;
-/// PASS bound: the heartbeat never stood still longer than this across the
-/// panic (rt-motor's period is 1 ms; the bound leaves room for TCG jitter,
-/// and a halted hart 0 stands still for the whole window).
+/// Heartbeat still longer than this fails. rt-motor's period is 1 ms, the slack is TCG jitter, and a halted hart 0 is still for the whole window.
 const HB_STILL_MAX_US: u64 = 50_000;
 
 /// `rt-panic-canary-safety`: how long the observer waits for the latch.
 #[cfg(feature = "rt-panic-canary-safety")]
 const LATCH_WAIT_MS: u64 = 2000;
-/// `rt-panic-canary-safety`: time left to the panic handler to print its
-/// banner and trace dump before the observer's own line.
+/// `rt-panic-canary-safety`: time for the handler's banner and trace dump before the observer's line.
 #[cfg(feature = "rt-panic-canary-safety")]
 const LATCH_SETTLE_MS: u64 = 1000;
 
-/// TID of the culprit, for the observer.
 static CULPRIT_TID: AtomicU32 = AtomicU32::new(0);
 
 static SPIN: azos_sync::SpinLock<u32> = azos_sync::SpinLock::new(0);
@@ -77,7 +41,6 @@ fn sleep_until(deadline: u64) {
     }
 }
 
-/// Create the observer. Called from `kernel_main` with the other smokes.
 pub fn spawn() {
     azos_sched::task_create_affinity("rt7-observer", observer_task, 0,
         azos_sched::DEFAULT_PRIORITY, OBSERVER_HART);
@@ -105,12 +68,7 @@ fn culprit_task(_: usize) {
     }
 }
 
-/// `(heartbeat, flight ticks, elapsed ms)` over one window of at least
-/// [`WINDOW_MS`] from `start`. The elapsed time is measured, not assumed:
-/// the observer's own wake can be late (a host-descheduled vCPU — a run
-/// saw "+767" and "+953" against ~320 for a nominal 500 ms), and judging
-/// counts against the nominal window read a late observer as a control loop
-/// that ran 2-3 times too fast, then "lost its period" after the panic.
+/// `(heartbeat, flight ticks, elapsed ms)`. Elapsed is measured: a late wake against the nominal window looks like the loops ran too fast, then lost their period.
 fn window(start: u64) -> (u32, u32, u64) {
     let hb0 = azos_actuation::watchdog::control_heartbeat();
     let ft0 = azos_safety_core::flight_ctrl::flight_ticks();
@@ -123,7 +81,17 @@ fn window(start: u64) -> (u32, u32, u64) {
 
 fn observer_task(_: usize) {
     sleep_until(now() + ms(SETTLE_MS));
-    let armed = azos_flight::flight_arm();
+    // ESCs before the controller: its next tick treats an unarmed ESC's refusal as the Disarm failsafe.
+    let armed = match super::wheels_off_the_esc_channels() {
+        Ok(()) => {
+            azos_robot_drivers::esc::esc_arm();
+            azos_robot_drivers::esc::esc_is_armed() && azos_flight::flight_arm()
+        }
+        Err(why) => {
+            kprintln!("[RT7-SMOKE] setup: {}", why);
+            false
+        }
+    };
     kprintln!("[RT7-SMOKE] flight controller armed: {}", armed);
 
     let (hb_before, ft_before, el_before) = window(now());
@@ -134,22 +102,12 @@ fn observer_task(_: usize) {
     latch_check();
 
     let contained0 = azos_common::panic_policy::contained_count();
-    // With the masked-window tracer: the windows from here on are the
-    // panic's and the containment's (printed after the watch below).
     #[cfg(feature = "lat-trace")]
     azos_arch::lat_hook::lat::reset();
     azos_sched::task_create_affinity("rt7-culprit", culprit_task, 0,
         azos_sched::DEFAULT_PRIORITY, CULPRIT_HART);
 
-    // Watch the heartbeat every millisecond until the culprit has left and
-    // one window more. Anchored on the culprit's exit, the end of the
-    // containment, not on its creation: the handler parks the culprit only
-    // after its CRASH.LOG append, which shares the UART and the hart with
-    // whatever else prints then (gate 203/204: behavior's one-shot
-    // `[BENCH-RES]` sweep landed there), and a window counted from the spawn
-    // closed before a stall at the end of that path (a 300 ms
-    // interrupts-off stall before the exit read "still max 0 us" on riscv64).
-    // A culprit never released ends the watch at CONTAIN_WAIT_MS and fails.
+    // From the culprit's exit, not its spawn. The handler parks it only after the CRASH.LOG append, which shares the UART and the hart, and a window from spawn closed before a stall at the end of that path.
     let t_spawn = now();
     let mut last_hb = azos_actuation::watchdog::control_heartbeat();
     let mut last_adv = t_spawn;
@@ -157,9 +115,7 @@ fn observer_task(_: usize) {
     let end = t_spawn + ms(CONTAIN_WAIT_MS);
     let mut gone_at: Option<u64> = None;
     let mut tid = 0;
-    // Where the longest stand-still ended, and the observer's own worst
-    // oversleep and where: a stand-still that coincides with the observer's
-    // own late wake stopped both harts, not the control hart alone.
+    // A stand-still that lines up with the observer's own late wake stopped both harts, not hart 0 alone.
     let (mut still_at, mut late_max, mut late_at) = (0u64, 0u64, 0u64);
     loop {
         let target = now() + ms(1);
@@ -210,7 +166,6 @@ fn observer_task(_: usize) {
     kprintln!("[RT7-SMOKE] after: heartbeat +{} flight ticks +{} in {} ms",
         hb_after, ft_after, el_after);
 
-    // flight-ctrl's own Land, then Disarm after PANIC_CONTAIN_LAND_MS.
     let land_end = now() + ms(azos_limits::PANIC_CONTAIN_LAND_MS as u64 + 2000);
     let mut landing_seen = false;
     while now() < land_end && azos_flight::is_armed() {
@@ -222,8 +177,7 @@ fn observer_task(_: usize) {
     let disarmed = !azos_flight::is_armed();
     kprintln!("[RT7-SMOKE] flight: Land seen={} disarmed={}", landing_seen, disarmed);
 
-    // Half the pre-panic RATE is the bound (counts over measured elapsed
-    // times): the loops keep their period, not merely "advance at all".
+    // Half the pre-panic rate, over measured elapsed time: the loops keep their period, not merely that they advance.
     let slower = |a: u32, ea: u64, b: u32, eb: u64| (a as u64) * eb * 2 < (b as u64) * ea;
     let why = if isolations != 1 {
         "isolations != 1"
@@ -249,16 +203,12 @@ fn observer_task(_: usize) {
     }
 }
 
-/// `rt-panic-canary-safety`: rt-motor panics; the observer reads the latch the
-/// reset path leaves behind (see the module doc). Never returns (the last
-/// loop); typed `()` so the contain path after its call stays reachable code
-/// in this build rather than a warning.
+/// `rt-panic-canary-safety`: read the latch the reset path leaves. Never returns. Typed `()` so the contain path after the call stays reachable in this build.
 #[cfg(feature = "rt-panic-canary-safety")]
 fn latch_check() {
     use azos_arch::Interrupts;
     kprintln!("[RT7-SMOKE] culprit rt-motor panicking (a safety task)");
-    // Masked from before the request: this hart's next tick would otherwise
-    // park it (`halt_if_panicked`) before it reads anything.
+    // Masked from before the request: this hart's next tick would park it (`halt_if_panicked`) before it reads anything.
     let irqs = azos_arch::ARCH.disable_all();
     azos_safety_core::rt_motor::request_canary_panic();
     let t0 = now();
@@ -278,7 +228,7 @@ fn latch_check() {
         None => kprintln!("[RT7-SMOKE] latch: panicked={} motor_set rc={} applied=none esc_armed={}",
             panicked, rc, esc_armed),
     }
-    // Park as the timer handler would; without a latch, say so and go on.
+    // Park as the timer handler would. Without a latch, say so and go on.
     azos_actuation::watchdog::halt_if_panicked();
     kprintln!("[RT7-SMOKE] FAIL no panic latch {} ms after the request", LATCH_WAIT_MS);
     azos_arch::ARCH.restore(irqs);

@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests for the MSI-X table/PBA arithmetic and programming added to
-//! `azos_pci` for AIA/IMSIC interrupt delivery (A1). Reuses
-//! `FakeBus`/`FakeFunction` from `lib.rs` for the capability-level enable
-//! bit; the table/PBA side runs against the driver kit's register file.
 
 #![cfg(test)]
 
@@ -11,22 +7,13 @@ use crate::{FakeBus, FakeFunction};
 use azos_drvkit::Mmio;
 use azos_pci::*;
 
-/// A fake PCI BAR's memory (the kit's register file), 16 KiB: enough
-/// headroom for table offsets like `0x1000`/`0x2000` (the tests place the
-/// table and PBA at BAR-realistic offsets, not packed at 0, to catch an
-/// implementation that ignores `table_offset`/`pba_offset` and always writes
-/// at BAR-relative 0).
+/// Offsets away from BAR-relative 0 catch implementations that ignore them.
 type FakeBar = azos_drvkit::fake::FakeMmio<0x4000>;
 
-/// An MSI-X capability's parse: `n` vectors, the table at `table_offset` and
-/// the PBA at `pba_offset`, both in BAR 0.
 fn msix_info(n: u16, table_offset: u32, pba_offset: u32) -> MsixInfo {
     MsixInfo { cap_offset: 0x40, table_size: n, table_bar: 0, table_offset, pba_bar: 0, pba_offset }
 }
 
-// -----------------------------------------------------------------------
-// Pure arithmetic
-// -----------------------------------------------------------------------
 
 #[test]
 fn table_entry_offset_is_16_bytes_per_vector() {
@@ -43,12 +30,7 @@ fn pba_word_and_bit_pack_32_vectors_per_dword() {
     assert_eq!(msix_pba_word_and_bit(65), (2, 1));
 }
 
-// -----------------------------------------------------------------------
-// Table programming — (a) the entry lands correctly, (b) masked=true is
-// the canary's negation bucket: the mask bit must be the ONLY thing that
-// differs, not the address/data (a real device would still see a fully
-// programmed vector, just muted).
-// -----------------------------------------------------------------------
+// The canary checks that only the mask bit differs.
 
 #[test]
 fn program_msix_entry_writes_all_four_dwords() {
@@ -66,6 +48,7 @@ fn program_msix_entry_writes_all_four_dwords() {
     assert_eq!(bar.read32(base + 12), 0, "unmasked entry must have vector_control == 0");
 }
 
+/// The vector remains fully programmed when muted. Only the mask bit may differ.
 #[test]
 fn program_msix_entry_masked_sets_only_the_mask_bit() {
     let bar = FakeBar::new();
@@ -92,16 +75,11 @@ fn program_msix_entry_addresses_do_not_overlap_between_vectors() {
     assert_eq!(bar.read32(4 * 4), 0x2222, "vector 1's entry must start at byte 16, not overwrite vector 0");
 }
 
-// -----------------------------------------------------------------------
-// PBA readback
-// -----------------------------------------------------------------------
 
 #[test]
 fn msix_pba_pending_reads_the_right_bit() {
     let bar = FakeBar::new();
     let pba_offset = 0x2000u32;
-    // Set bit 5 of PBA dword 0 (vector 5 pending) and bit 3 of dword 1
-    // (vector 32+3 = 35 pending).
     bar.write32(pba_offset as usize, 1 << 5);
     bar.write32(pba_offset as usize + 4, 1 << 3);
 
@@ -113,17 +91,12 @@ fn msix_pba_pending_reads_the_right_bit() {
     assert_eq!(msix_pba_pending(&bar, &m, 64), None, "past the table");
 }
 
-// -----------------------------------------------------------------------
-// Bounds: the table ends where the capability says, inside its BAR
-// -----------------------------------------------------------------------
 
-/// A vector past `table_size` is refused and nothing is written: what
-/// follows the table (here the PBA) is not a table entry.
+/// A vector past `table_size` must not overwrite the PBA.
 /// **Canary:** drop the `index >= table_size` check: the PBA is overwritten.
 #[test]
 fn program_msix_entry_refuses_a_vector_past_the_table() {
     let bar = FakeBar::new();
-    // Two vectors at 0x1000, the PBA right after the table.
     let m = msix_info(2, 0x1000, 0x1020);
     bar.write32(0x1020, 0x5a5a_5a5a);
     assert!(program_msix_entry(&bar, &m, 1, 0x2800_0000, 1, false));
@@ -131,12 +104,8 @@ fn program_msix_entry_refuses_a_vector_past_the_table() {
     assert_eq!(bar.read32(0x1020), 0x5a5a_5a5a, "the PBA after the table is untouched");
 }
 
-/// The table and the PBA must lie inside the memory BAR the BIR names: an
-/// offset (or a table size) the device reports past its BAR, an I/O BAR, an
-/// absent one or a reserved BIR is no MSI-X table, and the function is
-/// probed without MSI-X.
-/// **Canary:** `probe_function` without the `msix_fits` filter: the line
-/// says msix=y for the table that runs past BAR 0.
+/// MSI-X table and PBA must fit wholly in their defined memory BARs. Reject absent, I/O, or reserved BIRs.
+/// Canary: remove `msix_fits` and the fixture reports a usable table past BAR 0.
 #[test]
 fn an_msix_table_outside_its_bar_is_no_msix() {
     let bar0 = Bar { index: 0, kind: BarKind::Mem32, prefetchable: false, address: 0, size: 0x1000 };
@@ -157,8 +126,6 @@ fn an_msix_table_outside_its_bar_is_no_msix() {
     m.table_bar = 6;
     assert!(!msix_fits(&m, &bars), "a reserved BIR");
 
-    // Through the probe: one function whose capability names a table at
-    // 0x2000 in a 4 KiB BAR 0.
     let mut bus = FakeBus::new();
     let mut f = FakeFunction::new();
     f.set_header(0x1af4, 0x1041);
@@ -176,13 +143,10 @@ fn an_msix_table_outside_its_bar_is_no_msix() {
     assert!(probe_function(&mut bus, Bdf::new(0, 0, 0)).unwrap().msix.is_some(), "the same table at 0 is");
 }
 
-// -----------------------------------------------------------------------
-// Capability-level enable bit — THE canary: disabling it is the negation
-// the brief's acceptance criteria anchors on ("disable the MSI-X enable
-// bit -> the count stays 0 and the row fails").
-// -----------------------------------------------------------------------
+// The enable bit canary checks capability-level programming.
 
-/// Also: INTx Disable follows MSI-X Enable (set with it, cleared after it).
+/// With `cargo test --features msix-enable-canary` this test must fail because enable is ignored.
+/// INTx Disable is set with MSI-X Enable and cleared after MSI-X is disabled.
 /// **Canary:** `msix_set_enable` without the Command writes: INTx stays on.
 #[test]
 fn msix_set_enable_round_trips_through_config_space() {
@@ -208,10 +172,7 @@ fn msix_set_enable_round_trips_through_config_space() {
     assert!(msix_is_enabled(&bus, bdf, &msix));
     assert_ne!(bus.read16(bdf, OFF_COMMAND) & CMD_INTX_DISABLE, 0, "INTx off while MSI-X is on");
 
-    // (b) — the canary's negation: flip it back off, count-side effects
-    // (an actual delivered-interrupt counter) are exercised at the
-    // integration/boot level, not here; this proves the ENABLE BIT ITSELF
-    // toggles cleanly and does not stick.
+    // Verify disable clears the capability bit here. The boot integration test checks the delivered interrupt count.
     msix_set_enable(&mut bus, bdf, &msix, false);
     assert!(!msix_is_enabled(&bus, bdf, &msix), "must be possible to re-disable — the canary's negation path");
     assert_eq!(bus.read16(bdf, OFF_COMMAND) & CMD_INTX_DISABLE, 0, "INTx back once MSI-X is off");
@@ -224,8 +185,7 @@ fn msix_set_enable_does_not_disturb_function_mask_or_table_size() {
     f.set_header(0x1af4, 0x1041);
     f.write_u8(0x40, CAP_ID_MSIX);
     f.write_u8(0x41, 0);
-    // table_size field (bits 10:0) = 3 (4 vectors) AND function mask (bit
-    // 14) pre-set, to prove set_enable only ever touches bit 15.
+    // Pre-set the function mask to catch enable writes that clobber bit 14.
     f.write_u16(0x42, 3 | MSGCTRL_FUNCTION_MASK);
     f.write_u32(0x44, 0x1000);
     f.write_u32(0x48, 0x2000);
@@ -247,9 +207,7 @@ fn msix_set_enable_does_not_disturb_function_mask_or_table_size() {
     assert_eq!(msix_after.table_size, 4, "table_size field must survive");
 }
 
-// -----------------------------------------------------------------------
-// Command register — Bus Master / Memory Space (mandatory for MSI-X DMA)
-// -----------------------------------------------------------------------
+// Bus Master and Memory Space must be enabled for MSI-X DMA.
 
 #[test]
 fn set_command_bits_sets_requested_bits_without_clearing_others() {
@@ -303,9 +261,7 @@ fn set_command_bits_never_clears_a_rw1c_status_bit() {
     let mut bus = FakeBus::new();
     let mut f = FakeFunction::new();
     f.set_header(0x1af4, 0x1041);
-    // Simulate a device that already has a Status RW1C bit set (bit 15,
-    // "Detected Parity Error" in real hardware) before we ever touch
-    // Command — set_command_bits must not clear it as a side effect.
+    // Pre-set a hardware RW1C Status bit to catch Command writes that accidentally clear it.
     f.write_u16(OFF_STATUS, 1 << 15);
     bus.put(0, f);
     let bdf = Bdf::new(0, 0, 0);
@@ -314,15 +270,11 @@ fn set_command_bits_never_clears_a_rw1c_status_bit() {
     assert_ne!(bus.read16(bdf, OFF_STATUS) & (1 << 15), 0, "an unrelated RW1C status bit must survive a Command write");
 }
 
-// -----------------------------------------------------------------------
-// BAR assignment — Pool alignment/exhaustion and assign_bar's writes
-// -----------------------------------------------------------------------
 
 #[test]
 fn pool_aligns_each_bar_to_its_size() {
     let mut w = Pool::new(0x4000_0000, 0x4000_0000);
     assert_eq!(w.alloc(0x1000), Some(0x4000_0000));
-    // A 16 KiB BAR after a 4 KiB one must skip to the next 16 KiB boundary.
     assert_eq!(w.alloc(0x4000), Some(0x4000_4000));
     assert_eq!(w.alloc(0x1000), Some(0x4000_8000));
 }
@@ -376,9 +328,5 @@ fn assign_bar_writes_both_halves_of_a_mem64_bar() {
     assert!(b.prefetchable, "type bits must survive the address write");
 }
 
-// -----------------------------------------------------------------------
 // Canary hook: with `msix-enable-canary` the enable request is ignored.
-// `msix_set_enable_round_trips_through_config_space` above FAILS under
-// `cargo test --features msix-enable-canary` — that is the host-side proof
-// the feature really breaks the property the boot row checks.
-// -----------------------------------------------------------------------
+// `cargo test --features msix-enable-canary` checks that the hook breaks the property.

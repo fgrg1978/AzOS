@@ -1,50 +1,44 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `COMPSRV.ELF`: the AzOS compositor.
+//! `COMPSRV.ELF`. The topology row is the whole authority (`COMPOSITOR_CAPS`
+//! in `crates/core/topology/src/builder.rs`).
 //!
-//! A ring-3 program whose topology row is its whole authority (`COMPOSITOR_CAPS`
-//! in `crates/core/topology/src/builder.rs`):
+//! `endpoint.compositor` carries `READ`+`WRITE` with `transfer`. This process
+//! serves `Compositor` (`userspace/lib/compositor`) and derives each window's
+//! call right from that grant. `display.0`, all three classes, is the sole
+//! holder of the kernel `Display`. It claims the screen (the text console
+//! stops), keeps one full-screen surface of bands, and presents client damage.
+//! The call right on `endpoint.input` is `EXEC`, badged as the trusted surface.
+//! After the Secure Attention Key only this caller may take focus. It takes
+//! focus and gives it back once the banner has been up for
+//! `COMPOSITOR_BANNER_MS`. The call right on `endpoint.decisions` feeds the
+//! refusal panel, where that server runs.
 //!
-//! * `READ` + `WRITE` with `transfer` on `endpoint.compositor`: it serves the
-//!   `Compositor` object (`userspace/lib/compositor`) there, and derives from the
-//!   same grant the call right bound to each window it shows;
-//! * `display.0` with all three classes: the sole holder of the kernel's `Display`
-//!   interface. It claims the screen (the kernel's text console stops drawing),
-//!   keeps one full-screen surface made of bands, and presents the damage its
-//!   clients post;
-//! * the call right on `endpoint.input` with `EXEC` beside it, which the kernel
-//!   badges as the trusted surface's: after the Secure Attention Key the input
-//!   server grants the focus to this caller alone, which it takes (and gives
-//!   back) once the banner has been up for `COMPOSITOR_BANNER_MS`;
-//! * where the decision server runs, the call right on `endpoint.decisions`, for
-//!   the "why was this refused" panel.
+//! The main thread is the server. The endpoint `READ` grant is stamped with
+//! the starting TID, and the kernel hands a call only to that TID. The painter
+//! makes every `Display` call, because the claim belongs to the task that
+//! claimed, and every `COMPOSITOR_FRAME_MS` it composes the damage rings and
+//! reads the trusted page. The why thread fetches refusals. A call that nobody
+//! answers waits forever, so that wait does not sit on the thread that has the
+//! banner or the focus. One spin lock. The why thread calls the decision
+//! server without holding it.
 //!
-//! **Three threads.** The main thread serves: the endpoint's `READ` grant is
-//! stamped with the TID of the task the program started as, and the kernel hands
-//! a call only to the thread that has that TID. The *painter* does every call on
-//! the Display (the claim belongs to the task that made it), and each
-//! `COMPOSITOR_FRAME_MS` looks at the clients' damage rings and at the trusted
-//! page, composes and presents. The *why* thread fetches the newest refusals
-//! from the decision server: a call on a server that does not answer waits for
-//! ever, so it is not made by a thread that has the banner or the focus to see
-//! to. The three meet in one spin lock around the server's state; the why thread
-//! calls the decision server without it.
+//! With no display (no scanout, a format it cannot compose, a refused claim)
+//! the trusted path still runs. It acknowledges the chord with no banner and
+//! hands focus on, so focus stays obtainable. `attach` answers `NOT_READY`.
 //!
-//! **Without a display** (no scanout, a format it cannot compose, a refused
-//! claim) the server still runs the trusted path: it acknowledges the chord
-//! without a banner and hands the focus on, so the focus stays obtainable;
-//! `attach` answers `NOT_READY`.
-//!
-//! The decisions are `windows.rs` (the Compositor object), `trust.rs` (when the
-//! banner goes up and the focus is handed on), `bands.rs` (the surface's cut) and
-//! `panel.rs` (the two trusted panels), which the host suite
-//! (`tests/host/compositor-tests`) drives.
+//! Window calls are `windows.rs`, banner and focus `trust.rs`, the surface cut
+//! `bands.rs`, the panels `panel.rs`. The host suite
+//! `tests/host/compositor-tests` drives them.
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+
+#[cfg(target_os = "azos")]
+const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 mod bands;
-#[allow(dead_code)]
 #[path = "../../../../crates/drivers/fb/src/font.rs"]
 mod font;
 mod lock;
@@ -70,24 +64,21 @@ use panel::{Why, BANNER_BYTES, BANNER_H, PANEL_W, WHY_BYTES, WHY_DECISIONS, WHY_
 use trust::Trust;
 use windows::{Host, Mapped, Service, BANNER_LAYER, PANEL_LAYER};
 
-/// The rights of the capability window rights are derived from: the call right
-/// that can be lent (`DUP` and `TRANSFER`, which a row gets from `transfer =
-/// true`).
+/// Rights a window cap is derived with. `transfer = true` on the grant makes
+/// the call right lendable (`DUP` and `TRANSFER`).
 const SOURCE_RIGHTS: u8 = azos_abi::cap::CapPerms::WRITE.union(azos_abi::cap::CapPerms::DELEGATE).bits();
 
-/// Milliseconds between two looks at the damage and the trusted page.
+/// Milliseconds the painter waits between damage and trusted-page checks.
 const FRAME_MS: u64 = azos_limits::COMPOSITOR_FRAME_MS as u64;
-/// Where the banner sits: centred at the top; the panel below it.
+/// Banner top margin, in pixels. The refusal panel sits just under the banner.
 const BANNER_Y: i32 = 8;
 const PANEL_Y: i32 = BANNER_Y + BANNER_H as i32 + 8;
-/// Presents logged: the first ones, then every this many.
+/// Log every present through this count, then every `LOG_EVERY`th.
 const LOG_FIRST: u64 = 16;
 const LOG_EVERY: u64 = 64;
 
-/// The server's surroundings.
 struct Sys {
-    /// The call right on this server's own endpoint, from which window rights are
-    /// derived.
+    /// Call right on this server's endpoint. Window rights are derived from it.
     source: u32,
 }
 
@@ -104,10 +95,9 @@ impl Host for Sys {
         }
         let pages = u32::from_le_bytes([info[0], info[1], info[2], info[3]]) as u64;
         // `info[4]` is the object's access: 0 read-only, 1 read-write. The
-        // mapping is read-only too when the client lent the object without
-        // `WRITE`, which `cap_info` reads. The painter moves the damage ring's
-        // tail, so a window that maps read-only would fault it (`attach` refuses
-        // one).
+        // mapping is read-only as well when the lent cap lacks `WRITE`
+        // (`cap_info`). The painter stores the damage-ring tail, so a
+        // read-only window would fault. `attach` refuses one.
         let lent_write = sys::cap_info(cap).is_ok_and(|i| i.rights & azos_abi::cap::CapPerms::WRITE.bits() != 0);
         let rw = info[4] == 1 && lent_write;
         let va = sys::shm_map_typed(cap);
@@ -128,14 +118,8 @@ impl Host for Sys {
 
     fn pixels(&self, m: &Mapped, bytes: usize) -> &[u8] {
         let len = bytes.min(m.pages as usize * sys::PAGE_SIZE);
-        // SAFETY: `map_window` mapped `m.pages` pages at `m.base` and the mapping
-        // lives until `unmap_window`, which the caller does not call while a
-        // frame borrows this slice (both are under the server's lock). The client
-        // may write the pixels while they are read: a torn frame is tolerated
-        // (the module doc of `azos_compositor`). In the language's terms that is
-        // a data race, so no code may index, branch or size anything by a pixel
-        // value: the bytes are only copied into the scene's rows, and a byte
-        // read twice may differ without harm.
+        // SAFETY: `map_window` mapped `m.pages` pages at `m.base` until `unmap_window`, which the caller does not call while a frame borrows this (both under the server lock).
+        // The client may write pixels during the read. A torn frame is tolerated (the module doc of `azos_compositor`). That is a data race, so nothing may index, branch, or take a size from a pixel: the bytes are only copied, and a byte read twice may differ.
         unsafe { core::slice::from_raw_parts(m.base as *const u8, len) }
     }
 
@@ -145,8 +129,8 @@ impl Host for Sys {
     }
 
     fn revoke(&mut self, right: u32) {
-        // Everything derived from it is gone (the client's copy); the replacement
-        // handle is not wanted either, and the drop closes it.
+        // Revoke drops every derivation, the client's copy included. The
+        // replacement handle is discarded; dropping `r` closes it.
         if let Some(mut r) = sys::Cap::<sys::targets::Endpoint>::from_raw(right) {
             let _ = sys::caps::revoke(&mut r);
         }
@@ -161,13 +145,11 @@ fn log(line: &[u8]) {
     let _ = sys::console_write(sys::STDOUT, line);
 }
 
-/// The two panels' pixels.
 struct Panels {
     banner: [u8; BANNER_BYTES],
     why: [u8; WHY_BYTES],
 }
 
-/// The panels as the scene's overlay sources.
 struct Overlays<'a> {
     banner: Option<Image<'a>>,
     why: Option<Image<'a>>,
@@ -183,20 +165,19 @@ impl Sources for Overlays<'_> {
     }
 }
 
-/// The display, once claimed.
 struct Display {
     client: DisplayClient<Ep>,
     surface: u32,
     bands: Bands,
 }
 
-/// Everything the three threads share, under [`LOCK`]. The panels' pixels are
-/// not in it: it has non-zero fields, and a static with any would put them in the
-/// image file.
+/// Shared by the three threads, and only touched under [`LOCK`].
+/// Panel pixels stay out of here: a static that is not all zeroes would be
+/// stored in the image file.
 struct State {
     svc: Service<Sys>,
     trust: Trust,
-    /// The panel is drawn and up (the banner is).
+    /// The refusal panel is on screen. Set only while the banner is up.
     why_up: bool,
     display: Option<Display>,
     /// The trusted surface's call right on `endpoint.input` (0: none).
@@ -228,22 +209,19 @@ static STATE: Shared<State> = Shared(UnsafeCell::new(State::new()));
 static PANELS: Shared<Panels> = Shared(UnsafeCell::new(Panels { banner: [0; BANNER_BYTES], why: [0; WHY_BYTES] }));
 static LOCK: Lock = Lock::new();
 
-/// Run `f` on the state and the panels' pixels with the lock held.
 fn with<R>(f: impl FnOnce(&mut State, &mut Panels) -> R) -> R {
     // SAFETY: the lock is held; nothing else takes a reference to either.
     LOCK.with(sys::yield_now, || f(unsafe { &mut *STATE.0.get() }, unsafe { &mut *PANELS.0.get() }))
 }
 
-/// The refusal panel is wanted (a chord was seen), and the last one the why
-/// thread answered: the thread fetches whenever the two differ.
+/// How many chords have asked for a panel, and the last count the why thread
+/// finished. It fetches when the two differ.
 static WHY_WANT: AtomicU32 = AtomicU32::new(0);
 static WHY_DONE: AtomicU32 = AtomicU32::new(0);
 /// The decision server's call right (0: none), set before the threads start.
 static DECISIONS: AtomicU32 = AtomicU32::new(0);
 
-// ── Finding the row's capabilities ──────────────────────────────────────
-
-/// The endpoint capabilities of the row, told apart by what they carry.
+/// The row's endpoint capabilities, told apart by what they carry.
 struct Found {
     /// `READ` + the lendable call right, unbadged: the grant of `endpoint.compositor`.
     source: u32,
@@ -274,10 +252,7 @@ fn find_caps() -> Found {
     f
 }
 
-// ── The display ─────────────────────────────────────────────────────────
-
-/// A fresh physically contiguous memory object of `pages` pages, mapped here:
-/// its capability and address.
+/// A new physically contiguous object of `pages` pages, mapped here.
 fn make_band(pages: u64) -> Option<(u32, usize)> {
     let cap = sys::shm_create_typed(pages, sys::SHM_RW | SHM_KIND_CONTIG << SHM_CREATE_KIND_SHIFT);
     if cap <= 0 {
@@ -291,7 +266,7 @@ fn make_band(pages: u64) -> Option<(u32, usize)> {
     Some((cap as u32, va as usize))
 }
 
-/// Claim the screen and make its surface. `Err` is the line that says why not.
+/// Claim the screen and build its surface. On failure, `Err` is the console line.
 fn bring_up_display() -> Result<(Display, u32, u32), &'static [u8]> {
     let Some(ep) = sys::dev::lookup(sys::dev::key::DISPLAY, connector_badge(0)) else {
         return Err(b"[compsrv] no display: this row holds no grant of display.0\n");
@@ -307,8 +282,8 @@ fn bring_up_display() -> Result<(Display, u32, u32), &'static [u8]> {
     let Some(plan) = plan(info.height, stride, sys::PAGE_SIZE, azos_compositor::MAX_PAGES) else {
         return Err(b"[compsrv] no display: the screen does not fit the bands this server keeps\n");
     };
-    // The bands are charged to this row's frame ceiling, which holds this much
-    // surface (in 4 KiB topology pages, whatever the base page).
+    // Charged against this row's frame ceiling. The budget counts 4 KiB
+    // topology pages, whatever size the base page is.
     if plan.pages * plan.count as u64 * sys::PAGE_SIZE as u64 > azos_limits::COMPOSITOR_SURFACE_PAGES as u64 * 4096 {
         return Err(b"[compsrv] no display: the screen's bands exceed this row's budget (Kconfig COMPOSITOR_SURFACE_PAGES)\n");
     }
@@ -338,11 +313,9 @@ fn bring_up_display() -> Result<(Display, u32, u32), &'static [u8]> {
     Ok((Display { client, surface, bands }, info.width, info.height))
 }
 
-// ── The trusted path ────────────────────────────────────────────────────
-
-/// Take the focus as the trusted surface (which opens the input server's gate)
-/// and give it straight back, so the plain callers may ask for it. `true` when it
-/// was done.
+/// Take focus as the trusted surface, which opens the input server's gate,
+/// then give it straight back so a plain caller may take it. `true` when
+/// that happened.
 fn hand_on(input: u32) -> bool {
     let mut client = InputClient::new(Ep(input));
     let lease = match client.take_focus() {
@@ -350,7 +323,7 @@ fn hand_on(input: u32) -> bool {
         _ => return false,
     };
     if let Some(w) = lease.warrant.get() {
-        // Through the warrant: the plain call right is no holder's.
+        // Release through the warrant, so the plain call right is left with no holder.
         let _ = InputClient::new(Ep(w.raw())).release();
         let _ = sys::close_typed(w.raw());
     }
@@ -360,14 +333,13 @@ fn hand_on(input: u32) -> bool {
     true
 }
 
-/// Is the input server's gate closed: attention pending, only this caller may
-/// take the focus?
+/// Is the input gate closed? Attention is pending, and only this caller may take focus.
 fn gate_closed(input: u32) -> bool {
     matches!(InputClient::new(Ep(input)).status(), Ok(o) if o.is_ok() && o.value.pending != 0)
 }
 
-/// One look at the trusted page: a new chord puts the banner up; a banner that
-/// has been up long enough hands the focus on and comes down.
+/// One pass over the trusted page. A new chord raises the banner. Once the
+/// banner interval has elapsed, hand focus on and take the banner down.
 fn trusted_path(st: &mut State, panels: &mut Panels, now: u64) {
     if st.page != 0 {
         let count = TrustedPage::count(st.page);
@@ -388,24 +360,20 @@ fn trusted_path(st: &mut State, panels: &mut Panels, now: u64) {
             st.why_up = false;
             log(b"[compsrv] trusted path handed on: the focus may be taken again\n");
         }
-        // A refused hand-on (the input server is busy) is tried again at the
-        // next look; the gate stays closed until it works.
+        // A refused hand-on (the input server is busy) is retried next look.
+        // The gate stays closed until one succeeds.
     }
 }
 
-/// The banner's x: centred on the screen, or at the left edge when the screen
-/// is narrower.
+/// Centre the banner. Pin it to the left edge when the screen is narrower.
 fn banner_x(svc: &Service<Sys>) -> i32 {
     let w = svc.output().map_or(0, |o| o.0 as i32);
     ((w - PANEL_W as i32) / 2).max(0)
 }
 
-// ── The painter ─────────────────────────────────────────────────────────
-
-/// The stack of the painter thread: the scene is built on it (the cursor plane is
-/// 16 KiB) before it is moved into the state.
+/// Stack for the painter thread. The scene is built here, cursor plane
+/// included (16 KiB), before it moves into the shared state.
 const PAINTER_STACK_BYTES: usize = 64 * 1024;
-/// The stack of the why thread.
 const WHY_STACK_BYTES: usize = 8 * 1024;
 
 #[repr(C, align(16))]
@@ -417,7 +385,6 @@ unsafe impl<const N: usize> Sync for Stack<N> {}
 static PAINTER_STACK: Stack<PAINTER_STACK_BYTES> = Stack(UnsafeCell::new([0; PAINTER_STACK_BYTES]));
 static WHY_STACK: Stack<WHY_STACK_BYTES> = Stack(UnsafeCell::new([0; WHY_STACK_BYTES]));
 
-/// Compose what the clients posted and present the damage.
 fn paint(st: &mut State, panels: &Panels) {
     let State { svc, display, .. } = st;
     let Some(d) = display else { return };
@@ -454,7 +421,6 @@ fn paint(st: &mut State, panels: &Panels) {
 }
 
 extern "C" fn painter(_: u64, _: u64, _: u64) -> ! {
-    // The trusted page: where the chords are counted.
     let input = with(|st, _| st.input);
     let page = if input != 0 { map_trusted_page(input) } else { 0 };
     with(|st, _| {
@@ -464,10 +430,10 @@ extern "C" fn painter(_: u64, _: u64, _: u64) -> ! {
             st.svc.counters.chords = st.trust.chords();
         }
     });
-    // A chord before this server existed (it was restarted, or the keys were
-    // pressed while it started) left the input server's gate closed, and nothing
-    // here saw the count move: open it now, or no application could ever take the
-    // focus. Not done when nothing is pending, which takes no grant at all.
+    // A chord from before this server was up (a restart, or keys during start)
+    // left the gate closed, and the count never moved where we could see it.
+    // Open the gate now, or no application can take focus. If nothing is
+    // pending, skip the call: it would spend a grant for nothing.
     if input != 0 && gate_closed(input) && hand_on(input) {
         log(b"[compsrv] trusted path: the gate was closed before this server started, handed on\n");
     }
@@ -499,7 +465,7 @@ extern "C" fn painter(_: u64, _: u64, _: u64) -> ! {
     }
 }
 
-/// Ask the input server for the trusted-path page and map it read-only.
+/// Ask the input server for the trusted-path page and map the lent object read-only.
 fn map_trusted_page(input: u32) -> usize {
     let mut client = InputClient::new(Ep(input));
     let page = match client.trusted() {
@@ -518,14 +484,11 @@ fn map_trusted_page(input: u32) -> usize {
     va as usize
 }
 
-// ── The refusal panel ───────────────────────────────────────────────────
-
-/// Fill `why` with the newest refusals the decision server holds.
 fn fetch_refusals(ep: u32, why: &mut Why) {
     use azos_decisions::{fetch, list};
     let client = DecisionsClient::new(Ep(ep));
-    // The ids run in the order the decisions were made and the query lists the
-    // oldest first, so look only at the last stretch: from `total - WINDOW` on.
+    // Ids increase with decision order, and the list comes back oldest first.
+    // Only the tail is needed, from `total - WINDOW`.
     const WINDOW: u64 = 256;
     let mut ids = [0u64; 24];
     let mut count = 0;
@@ -550,7 +513,6 @@ fn fetch_refusals(ep: u32, why: &mut Why) {
         why.note("no refusal recorded in the last stretch");
         return;
     }
-    // The newest first.
     for &id in ids.iter().rev().take(WHY_DECISIONS) {
         if let Ok(Some(rec)) = fetch(&client, id) {
             if !why.decision(&rec) {
@@ -573,8 +535,8 @@ extern "C" fn why_thread(_: u64, _: u64, _: u64) -> ! {
             ep => fetch_refusals(ep, &mut why),
         }
         with(|st, panels| {
-            // The banner may have come down while the server answered: the panel
-            // is then not wanted.
+            // The banner may already be down by the time the server answers.
+            // Leave the panel off then.
             if st.trust.active() {
                 panel::render_why(&mut panels.why, &why);
                 let x = banner_x(&st.svc);
@@ -586,22 +548,20 @@ extern "C" fn why_thread(_: u64, _: u64, _: u64) -> ! {
     }
 }
 
-// ── The server ──────────────────────────────────────────────────────────
-
-/// Accept a call on `endpoint.compositor`, dispatch it, reply, for ever: the main
-/// thread's loop (the thread the endpoint is stamped with).
+/// Accept, dispatch, and reply on `endpoint.compositor`. This is the thread
+/// the endpoint grant is stamped with; the kernel delivers calls only here.
 fn serve() -> ! {
     loop {
         let mut req = MsgDesc::default();
         let Ok(Some(call)) = sys::ipc::accept_msg(&mut req) else {
-            // Nothing arrived (a spurious wake): wait a little rather than spin.
+            // Spurious wake, nothing to read. Sleep briefly instead of spinning.
             sys::sleep(10);
             continue;
         };
         let mut rep = MsgDesc::default();
         with(|st, _| {
-            // The badge of the capability the call came through: a window's
-            // right, or 0 for the plain call right.
+            // Badge on the capability the call came in on. A window right carries
+            // its badge; the plain call right does not, so this is 0.
             st.svc.caller = if req.flags & azos_abi::ipc_msg::MSG_BADGED != 0 { req.badge as u32 } else { 0 };
             let _ = CompositorIdl::dispatch(&mut st.svc, &req, &mut rep);
         });
@@ -617,8 +577,8 @@ fn main() -> ! {
         sys::exit(1);
     }
     if found.input == 0 {
-        // Without it the chord's gate could not be opened: refuse to run rather
-        // than leave the focus unobtainable after the first chord.
+        // Without this right the chord's gate can never be opened. Exit rather
+        // than start and leave focus stuck after the first chord.
         log(b"[compsrv] the row grants no trusted call right on endpoint.input\n");
         sys::exit(1);
     }

@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests of the block request layer (`crates/drivers/block/src/queue.rs`,
-//! the real file) over a fake hardware queue: a RAM disk with a controller's
-//! shape (a few command slots, completions that arrive on `reap`, a volatile
-//! cache that only a flush makes durable) and a log of every command the
-//! layer started.
+//! Host tests of the block request layer over a fake queue.
+//! Completions show up on `reap`. Writes sit in a cache until a flush.
 
 use crate::queue::*;
 use azos_devif::block::{BlockRequest, FLAG_FUA, FLAG_PREFLUSH, OWNER_NONE, REQ_DISCARD};
@@ -18,7 +15,6 @@ thread_local! {
     static CPU: Cell<usize> = const { Cell::new(0) };
 }
 
-/// One command the layer started.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Started {
     op: HwOp,
@@ -43,7 +39,7 @@ struct Slot {
 struct Inner {
     /// What a power cut leaves.
     durable: Vec<u8>,
-    /// What a read sees: durable plus the writes the cache still holds.
+    /// A read sees durable storage plus writes the cache still holds.
     cache: Vec<u8>,
     slots: Vec<Option<Slot>>,
     /// Slots whose command the device has finished (reaped on the next call).
@@ -59,30 +55,22 @@ struct Fake {
     max_sectors: u32,
     /// Sectors a discard command covers at most (0: the device has none).
     max_discard: u32,
-    /// The device has a native FUA.
     fua: bool,
     /// Completions are held until `thaw`.
     hold: AtomicBool,
     dead: AtomicBool,
-    /// The next command the layer starts never completes: after
-    /// `STALL_BUDGET_MS` in the device `reap` reports it `HwStatus::Timeout`
-    /// and the device is dead (a driver's budget running out).
+    /// The next start never completes. After `STALL_BUDGET_MS`, `reap` reports `HwStatus::Timeout` and the device is dead.
     stall: AtomicBool,
     stuck: Mutex<Vec<(u8, std::time::Instant)>>,
-    /// The next write command fails.
     fail_write: AtomicBool,
-    /// The next command is abandoned by a reset of the device (another
-    /// command's budget ran out): `HwStatus::Reset`, the device alive.
+    /// The next command ends `HwStatus::Reset`. The device stays alive.
     abandon: AtomicBool,
     /// The next reap that reports a command also reports a tag no command holds.
     ghost: AtomicBool,
-    /// Flush answers.
     flush_status: Mutex<HwStatus>,
-    /// Discard answers.
     discard_status: Mutex<HwStatus>,
     starts: AtomicUsize,
-    /// Microseconds a `reap` takes (widens the window in which tasks
-    /// interleave).
+    /// Microseconds a `reap` sleeps, so tasks can interleave inside it.
     reap_us: AtomicUsize,
     /// Milliseconds a `wait` sleeps in the "device" (0: it does not sleep).
     wait_ms: AtomicUsize,
@@ -150,12 +138,41 @@ impl Fake {
 /// How long `Fake` lets a stalled command sit before it reports the timeout.
 const STALL_BUDGET_MS: u64 = 5;
 
-/// What the request layer reported through its sink: `(action, sector,
-/// waited_ms)`. Process-wide, so each test reads only the sectors it owns.
+/// `(action, sector, waited_ms)` from the timeout sink. Process-wide, so a test keeps only its sectors.
 static REPORTED: Mutex<Vec<(TimeoutAction, u64, u64)>> = Mutex::new(Vec::new());
 
 fn capture(action: TimeoutAction, sector: u64, waited_ms: u64) {
     REPORTED.lock().unwrap().push((action, sector, waited_ms));
+    reenter_on_offline(action, sector);
+}
+
+/// What the sink does for the offline report of `sector`: queue a read on a live device and pump it.
+struct Reenter {
+    sector: u64,
+    q: &'static ReqQueue,
+    live: &'static Fake,
+}
+
+static REENTER: Mutex<Option<Reenter>> = Mutex::new(None);
+/// `(starts the live device had after the nested pump, the nested ticket)`.
+static REENTERED: Mutex<Option<(usize, Ticket)>> = Mutex::new(None);
+
+fn reenter_on_offline(action: TimeoutAction, sector: u64) {
+    if action != TimeoutAction::Offline {
+        return;
+    }
+    let mut slot = REENTER.lock().unwrap();
+    if !slot.as_ref().is_some_and(|r| r.sector == sector) {
+        return;
+    }
+    let Reenter { q, live, .. } = slot.take().unwrap();
+    drop(slot);
+    let buf = Box::leak(vec![0u8; SECTOR].into_boxed_slice());
+    let req = BlockRequest::rw(false, 100, 1, 7);
+    // SAFETY: the test collects the ticket before it ends and the buffer is leaked.
+    let t = unsafe { q.enqueue_only(live, &req, buf.as_mut_ptr()).unwrap() };
+    q.pump(live);
+    *REENTERED.lock().unwrap() = Some((live.starts.load(Ordering::SeqCst), t));
 }
 
 fn reported_for(sectors: &[u64]) -> Vec<(TimeoutAction, u64, u64)> {
@@ -308,9 +325,7 @@ impl HwQueue for Fake {
     }
 }
 
-/// A queue under the plain deadline scheduler: every slot is an ordinary
-/// request's, and the order is the deadline's. The tests of the other
-/// schedulers say so ([`queue_with`]).
+/// Plain deadline scheduler: every slot is an ordinary request's.
 fn queue() -> &'static ReqQueue {
     queue_with(Sched::MqDeadline)
 }
@@ -322,9 +337,7 @@ fn queue_with(sched: Sched) -> &'static ReqQueue {
 const ALL_SCHEDS: [Sched; 3] = [Sched::None, Sched::MqDeadline, Sched::RtDeadline];
 
 thread_local! {
-    /// Whether the requests this test thread submits serve a durable record
-    /// that waits for the medium, as the request layer is told (the kernel's
-    /// source is the flight recorder's flusher and the write-back passes).
+    /// Whether this thread's requests serve a durable record that waits for the medium.
     static SERVES_RECORD: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -342,18 +355,17 @@ fn pattern(sector: u64, count: u32, salt: u8) -> Vec<u8> {
 }
 
 fn write(q: &ReqQueue, hw: &Fake, sector: u64, count: u32, flags: u32, salt: u8) -> Result<(), Failure> {
-    let mut b = pattern(sector, count, salt);
-    q.transfer(hw, 7, true, sector, count, flags, b.as_mut_ptr(), b.len())
+    let b = pattern(sector, count, salt);
+    q.write(hw, 7, sector, count, flags, &b)
 }
 
 fn read(q: &ReqQueue, hw: &Fake, sector: u64, count: u32) -> Result<Vec<u8>, Failure> {
     let mut b = vec![0u8; count as usize * SECTOR];
-    q.transfer(hw, 7, false, sector, count, 0, b.as_mut_ptr(), b.len())?;
+    q.read(hw, 7, sector, count, &mut b)?;
     Ok(b)
 }
 
-/// Submit a write of `count` sectors plugged and return its ticket and
-/// buffer (kept alive by the caller until the ticket is waited for).
+/// A plugged write. The caller keeps `buf` alive until the ticket is waited for.
 fn plugged_write(p: &Plug<'_, Fake>, owner: u32, sector: u64, count: u32, flags: u32, buf: &mut Vec<u8>) -> Ticket {
     *buf = pattern(sector, count, 1);
     let mut r = BlockRequest::rw(true, sector, count, owner);
@@ -362,15 +374,7 @@ fn plugged_write(p: &Plug<'_, Fake>, owner: u32, sector: u64, count: u32, flags:
     unsafe { p.submit(&r, buf.as_mut_ptr()).unwrap() }
 }
 
-// ── Round trips ─────────────────────────────────────────────────────────
-
-/// **`enqueue_only` queues and starts nothing** (the io_ring submit: owner
-/// rule, only enqueue). The device sees no command until somebody waits; the
-/// wait starts every request queued so far, in one pass, and the data is the
-/// submitter's.
-///
-/// **Canary.** Make `enqueue_only` pump (`submit`): the log is not empty
-/// before the wait.
+/// Canary: if `enqueue_only` pumps, the log is not empty before the wait.
 #[test]
 fn an_enqueued_request_starts_nothing_until_somebody_waits() {
     let (q, hw) = (queue(), Fake::new(64, 8, 4));
@@ -381,7 +385,7 @@ fn an_enqueued_request_starts_nothing_until_somebody_waits() {
     let tb = unsafe { q.enqueue_only(&hw, &BlockRequest::rw(true, 6, 2, 7), b.as_mut_ptr()) }.unwrap();
     assert!(hw.log().is_empty(), "an enqueue started a command");
     assert_eq!(hw.starts.load(Ordering::SeqCst), 0);
-    // Waiting for the OLDER one runs the device for both: the neighbours merge.
+    // Waiting for the older ticket runs both. The neighbours merge.
     assert_eq!(q.wait(&hw, ta), Outcome::Ok);
     assert_eq!(hw.log().len(), 1, "two adjacent requests were not one command");
     assert_eq!(q.wait(&hw, tb), Outcome::Ok);
@@ -409,13 +413,10 @@ fn an_enqueued_request_starts_nothing_until_somebody_waits() {
 fn a_transfer_cut_into_commands_reads_back_what_was_written() {
     let (q, hw) = (queue(), Fake::new(256, 8, 4));
     write(q, &hw, 20, 43, 0, 3).unwrap();
-    // 43 sectors at 8 per command: six requests (the last one 3 sectors),
-    // none adjacent-and-queued-together beyond the device's largest command.
     assert_eq!(hw.medium(20, 43), pattern(20, 43, 3));
     assert!(hw.log().iter().all(|c| c.sectors <= 8));
     assert_eq!(hw.log().iter().map(|c| c.sectors).sum::<u32>(), 43);
     assert_eq!(read(q, &hw, 20, 43).unwrap(), pattern(20, 43, 3));
-    // Nothing is left in a slot.
     assert!(hw.inner.lock().unwrap().slots.iter().all(|s| s.is_none()));
 }
 
@@ -439,14 +440,12 @@ fn out_of_range_and_oversized_requests_are_refused_not_queued() {
     let too_long = BlockRequest::rw(false, 0, 9, 7);
     let e = unsafe { q.submit(&hw, &too_long, b.as_mut_ptr()) };
     assert_eq!(e.unwrap_err(), Failure::Refused(outcome::BAD_ARGUMENT), "more than one command");
-    assert_eq!(q.transfer(&hw, 7, false, 60, 8, 0, b.as_mut_ptr(), 8 * 512), Err(Failure::Refused(outcome::BAD_ARGUMENT)));
+    assert_eq!(q.read(&hw, 7, 60, 8, &mut b), Err(Failure::Refused(outcome::BAD_ARGUMENT)), "a slice shorter than the count");
+    assert_eq!(q.write(&hw, 7, 60, 8, 0, &b), Err(Failure::Refused(outcome::BAD_ARGUMENT)), "the same for a write");
     assert_eq!(hw.starts.load(Ordering::SeqCst), 0);
 }
 
-// ── The owner ───────────────────────────────────────────────────────────
-
-/// CANARY: a request with no owner is refused, before anything is queued or
-/// started, and the layer is unharmed.
+/// CANARY: a request with no owner is refused before anything is queued, and the layer is unharmed.
 #[test]
 fn a_request_without_an_owner_is_refused() {
     let (q, hw) = (queue(), Fake::new(64, 8, 2));
@@ -456,17 +455,15 @@ fn a_request_without_an_owner_is_refused() {
     let e = unsafe { q.submit(&hw, &r, b.as_mut_ptr()) };
     assert_eq!(e.unwrap_err(), Failure::Refused(outcome::REFUSED));
     assert_eq!(hw.starts.load(Ordering::SeqCst), 0, "nothing reached the device");
-    // The plugged path refuses the same way.
     {
         let p = q.plug(&hw);
         let e = unsafe { p.submit(&r, b.as_mut_ptr()) };
         assert_eq!(e.unwrap_err(), Failure::Refused(outcome::REFUSED));
     }
-    assert_eq!(q.transfer(&hw, OWNER_NONE, false, 4, 1, 0, b.as_mut_ptr(), 512), Err(Failure::Refused(outcome::REFUSED)));
+    assert_eq!(q.read(&hw, OWNER_NONE, 4, 1, &mut b), Err(Failure::Refused(outcome::REFUSED)));
     assert_eq!(q.flush(&hw, OWNER_NONE), Err(Failure::Refused(outcome::REFUSED)));
     assert_eq!(hw.starts.load(Ordering::SeqCst), 0);
-    // And a request with an owner still goes through.
-    assert!(q.transfer(&hw, 7, false, 4, 1, 0, b.as_mut_ptr(), 512).is_ok());
+    assert!(q.read(&hw, 7, 4, 1, &mut b).is_ok());
     assert_eq!(hw.starts.load(Ordering::SeqCst), 1);
 }
 
@@ -478,8 +475,6 @@ fn a_request_naming_a_memobj_is_unsupported_here() {
     let e = unsafe { q.submit(&hw, &r, b.as_mut_ptr()) };
     assert_eq!(e.unwrap_err(), Failure::Refused(outcome::UNSUPPORTED));
 }
-
-// ── Plug and merge ──────────────────────────────────────────────────────
 
 #[test]
 fn a_plug_holds_requests_back_until_it_drops() {
@@ -498,8 +493,7 @@ fn a_plug_holds_requests_back_until_it_drops() {
 
 #[test]
 fn adjacent_requests_of_one_owner_from_two_harts_are_one_command() {
-    // One device slot, taken by a blocker: the two requests of two harts pile
-    // up in the queues, and are one command when the slot frees.
+    // One slot, held by a blocker, so the two harts queue and merge when it frees.
     let (q, hw) = (queue(), Fake::new(128, 16, 1));
     hw.hold.store(true, Ordering::SeqCst);
     let (mut blocker, mut b1, mut b2) = (vec![0u8; 512], pattern(8, 4, 1), pattern(12, 4, 1));
@@ -535,7 +529,6 @@ fn a_neighbour_in_front_merges_too_and_keeps_its_bytes_in_place() {
     let (t1, t2, t3);
     {
         let p = q.plug(&hw);
-        // Submitted out of order: 16, 8, 12.
         t1 = plugged_write(&p, 7, 16, 4, 0, &mut b1);
         t2 = plugged_write(&p, 7, 8, 4, 0, &mut b2);
         t3 = plugged_write(&p, 7, 12, 4, 0, &mut b3);
@@ -596,9 +589,7 @@ fn gaps_flags_and_the_command_size_stop_a_merge() {
         t.push(plugged_write(&p, 7, 0, 4, 0, &mut bufs[0]));
         t.push(plugged_write(&p, 7, 4, 4, 0, &mut bufs[1]));
         t.push(plugged_write(&p, 7, 8, 4, 0, &mut bufs[2]));
-        // A gap.
         t.push(plugged_write(&p, 7, 40, 4, 0, &mut bufs[3]));
-        // Adjacent to the gap one but with FUA.
         t.push(plugged_write(&p, 7, 44, 4, FLAG_FUA, &mut bufs[4]));
     }
     for x in t {
@@ -614,7 +605,7 @@ fn gaps_flags_and_the_command_size_stop_a_merge() {
 fn a_merge_stops_at_the_configured_request_count() {
     // MERGE_MAX adjacent one-sector requests plus one more.
     let (q, hw) = (queue(), Fake::new(256, 64, 8));
-    let n = 8 + 1; // BLK_MERGE_MAX is 8 in the default configuration
+    let n = 8 + 1;
     let n = n.max(azos_limits::BLK_MERGE_MAX as usize + 1);
     let mut bufs: Vec<Vec<u8>> = (0..n).map(|_| Vec::new()).collect();
     let mut t = Vec::new();
@@ -632,8 +623,6 @@ fn a_merge_stops_at_the_configured_request_count() {
     assert_eq!(log.iter().map(|c| c.sectors).sum::<u32>() as usize, n);
     assert!(log.len() >= 2);
 }
-
-// ── Order, deadlines ────────────────────────────────────────────────────
 
 #[test]
 fn the_earliest_deadline_is_started_first() {
@@ -680,11 +669,7 @@ fn a_request_past_its_deadline_is_not_started() {
     assert_eq!(hw.log().iter().map(|c| c.lba).collect::<Vec<_>>(), vec![10], "the late one never reached the device");
 }
 
-// ── Scheduler and request class (Kconfig BLK_IOSCHED) ───────────────────
-
-/// Submit the three requests of `the_earliest_deadline_is_started_first`
-/// (sector 10 with a late deadline, 200 with none, 100 with an early one) and
-/// the order the device saw them in.
+/// Sectors 10 (late deadline), 200 (none), 100 (early): the order the device started them.
 fn deadline_order(sched: Sched) -> Vec<u64> {
     let (q, hw) = (queue_with(sched), Fake::new(256, 8, 1));
     let (mut b1, mut b2, mut b3) = (vec![0u8; 512], vec![0u8; 512], vec![0u8; 512]);
@@ -709,9 +694,7 @@ fn deadline_order(sched: Sched) -> Vec<u64> {
     hw.log().iter().map(|c| c.lba).collect()
 }
 
-/// `none` is arrival order; the two deadline schedulers sort by deadline.
-/// Canary: a pick that ignored the scheduler would give the same order for
-/// both.
+/// Canary: a pick that ignored the scheduler would give the same order for both.
 #[test]
 fn none_starts_the_oldest_and_the_deadline_schedulers_the_earliest_deadline() {
     assert_eq!(deadline_order(Sched::None), vec![10, 200, 100], "arrival order: the deadline moves nothing");
@@ -719,7 +702,6 @@ fn none_starts_the_oldest_and_the_deadline_schedulers_the_earliest_deadline() {
     assert_eq!(deadline_order(Sched::RtDeadline), vec![100, 10, 200], "no real-time request: the same order");
 }
 
-/// A request past its deadline still ends with a miss under `none`.
 #[test]
 fn none_still_ends_a_request_past_its_deadline() {
     let (q, hw) = (queue_with(Sched::None), Fake::new(256, 8, 1));
@@ -737,9 +719,7 @@ fn none_still_ends_a_request_past_its_deadline() {
     assert_eq!(q.wait(&hw, t2), Outcome::Deadline);
 }
 
-/// Fill the hart's queue with requests of `owner`, one sector each and not
-/// adjacent (no merge), through `try_submit` until it answers `Full`; the
-/// tickets and their buffers.
+/// Fill the hart queue with non-adjacent one-sector requests until `try_submit` returns `Full`.
 fn fill(q: &ReqQueue, hw: &Fake, owner: u32) -> (Vec<Ticket>, Vec<Vec<u8>>) {
     let mut tickets = Vec::new();
     let mut bufs: Vec<Vec<u8>> = (0..azos_limits::BLK_QUEUE_DEPTH as usize).map(|_| vec![0u8; SECTOR]).collect();
@@ -757,8 +737,7 @@ fn fill(q: &ReqQueue, hw: &Fake, owner: u32) -> (Vec<Ticket>, Vec<Vec<u8>>) {
     (tickets, bufs)
 }
 
-/// The reserved slot: ordinary requests leave one slot of the hart's queue
-/// free, and only a request that serves a waiting durable record takes it.
+/// Ordinary requests leave one slot free. Only a request serving a waiting durable record takes it.
 #[test]
 fn an_ordinary_request_leaves_the_last_slot_to_the_real_time_class() {
     let depth = azos_limits::BLK_QUEUE_DEPTH as usize;
@@ -772,8 +751,7 @@ fn an_ordinary_request_leaves_the_last_slot_to_the_real_time_class() {
     let rt_req = BlockRequest::rw(false, 6000, 1, 30);
     // A request that serves no record is ordinary, whoever owns it.
     assert_eq!(unsafe { q.try_submit(&hw, &rt_req, b.as_mut_ptr()) }.unwrap_err(), Failure::Full);
-    // One that does takes the reserved slot (the class follows the source's
-    // answer for the submitting task, not the request's owner).
+    // The class follows the submitting task, not the request's owner.
     set_serving_record(true);
     let t = unsafe { q.try_submit(&hw, &rt_req, b.as_mut_ptr()).unwrap() };
     let mut b2 = vec![0u8; SECTOR];
@@ -786,8 +764,6 @@ fn an_ordinary_request_leaves_the_last_slot_to_the_real_time_class() {
     }
 }
 
-/// Without `rt-deadline` there is no reserve and no class: every slot is
-/// anyone's, whatever the source says.
 #[test]
 fn the_other_schedulers_keep_no_slot_and_know_no_class() {
     let depth = azos_limits::BLK_QUEUE_DEPTH as usize;
@@ -804,9 +780,32 @@ fn the_other_schedulers_keep_no_slot_and_know_no_class() {
     }
 }
 
-/// The class is picked first, ahead of an older request with a deadline.
-/// Canary: the class ignored (the same inputs under `mq-deadline`) starts the
-/// deadline's request first.
+/// The boot test `blk_a_durable_record_is_written_in_the_real_time_class` reads this counter to prove the class source is wired.
+#[test]
+fn a_request_in_the_real_time_class_is_counted() {
+    let (q, hw) = (queue_with(Sched::RtDeadline), Fake::new(256, 8, 1));
+    set_serving_record(true);
+    let before = rt_admitted();
+    let wrote = write(&q, &hw, 0, 1, 0, 1);
+    set_serving_record(false);
+    assert_eq!(wrote, Ok(()));
+    assert!(rt_admitted().wrapping_sub(before) >= 1, "a request that serves a record takes the class");
+}
+
+#[test]
+fn the_configured_scheduler_is_the_one_kconfig_chose() {
+    let chosen = if azos_limits::BLK_IOSCHED_RT_DEADLINE {
+        Sched::RtDeadline
+    } else if azos_limits::BLK_IOSCHED_MQ_DEADLINE {
+        Sched::MqDeadline
+    } else {
+        Sched::None
+    };
+    assert_eq!(Sched::CONFIGURED, chosen);
+    assert_eq!(Sched::RT_CONFIGURED, azos_limits::BLK_IOSCHED_RT_DEADLINE);
+}
+
+/// Canary: with the class ignored, the same inputs under `mq-deadline` start the deadline's request first.
 #[test]
 fn a_real_time_request_is_started_before_an_older_one_with_an_earlier_deadline() {
     let order = |sched: Sched| -> Vec<u64> {
@@ -836,8 +835,6 @@ fn a_real_time_request_is_started_before_an_older_one_with_an_earlier_deadline()
     assert_eq!(order(Sched::MqDeadline), vec![10, 100]);
 }
 
-/// A real-time request is not merged into an ordinary one, nor the reverse:
-/// the class decides the order of the command.
 #[test]
 fn requests_of_different_classes_do_not_merge() {
     let (q, hw) = (queue_with(Sched::RtDeadline), Fake::new(64, 8, 4));
@@ -876,8 +873,6 @@ fn requests_of_different_classes_do_not_merge() {
     }
     assert_eq!(hw.log().len(), 1);
 }
-
-// ── Flush, FUA, PREFLUSH ────────────────────────────────────────────────
 
 #[test]
 fn fua_goes_to_the_device_and_the_data_is_durable() {
@@ -956,14 +951,11 @@ fn preflush_proceeds_when_the_device_has_nothing_to_flush_and_stops_when_it_fail
     assert_eq!(hw.count(HwOp::Write), 0, "a failed flush: the write is never started");
 }
 
-// ── Discard ─────────────────────────────────────────────────────────────
-
 #[test]
 fn discard_reaches_a_device_that_has_it_and_is_refused_by_one_that_has_not() {
     let (q, hw) = (queue(), Fake::new(256, 8, 2));
     write(q, &hw, 8, 8, 0, 1).unwrap();
     q.discard(&hw, 7, 0, &[(8, 20)], false).unwrap();
-    // 20 sectors at 8 per command.
     assert_eq!(hw.log().iter().filter(|c| c.op == HwOp::Discard).map(|c| c.sectors).collect::<Vec<_>>(), vec![8, 8, 4]);
     assert_eq!(hw.medium(8, 8), vec![0u8; 8 * SECTOR]);
 
@@ -975,8 +967,6 @@ fn discard_reaches_a_device_that_has_it_and_is_refused_by_one_that_has_not() {
     assert_eq!(hw.starts.load(Ordering::SeqCst), 0);
 }
 
-/// A discard is cut at the device's largest DISCARD, which is not the largest
-/// transfer: a device may take a long discard in one command.
 #[test]
 fn a_discard_is_cut_at_the_discard_limit_not_the_transfer_limit() {
     let (q, mut hw) = (queue(), Fake::new(512, 8, 2));
@@ -988,8 +978,6 @@ fn a_discard_is_cut_at_the_discard_limit_not_the_transfer_limit() {
     assert_eq!(unsafe { q.submit(&hw, &r, core::ptr::null_mut()) }.unwrap_err(), Failure::Refused(outcome::BAD_ARGUMENT));
 }
 
-/// Several ranges: one at a time, or all in the device together; either way
-/// each is covered and the call returns only when the last is done.
 #[test]
 fn discard_ranges_go_one_at_a_time_or_together() {
     let ranges = [(0u64, 8u32), (16, 8), (32, 8), (48, 8)];
@@ -999,8 +987,7 @@ fn discard_ranges_go_one_at_a_time_or_together() {
             write(q, &hw, s, n, 0, 3).unwrap();
         }
         hw.inner.lock().unwrap().in_flight_max = 0;
-        // Completions are held, so what the layer keeps in the device shows; a
-        // helper thaws them after a moment (every discard is waited for).
+        // Hold completions so the in-flight count is visible, then thaw. Every discard is waited for.
         hw.hold.store(true, Ordering::SeqCst);
         std::thread::scope(|sc| {
             sc.spawn(|| {
@@ -1021,7 +1008,6 @@ fn discard_ranges_go_one_at_a_time_or_together() {
     }
 }
 
-/// The first failing range is the answer, and the others are still waited for.
 #[test]
 fn a_discard_batch_that_fails_still_waits_for_the_rest() {
     let (q, hw) = (queue(), Fake::new(256, 8, 4));
@@ -1031,18 +1017,14 @@ fn a_discard_batch_that_fails_still_waits_for_the_rest() {
     assert!(hw.inner.lock().unwrap().slots.iter().all(|s| s.is_none()), "no ticket left behind");
 }
 
-/// FUA is a bit of the write command: a device without it is not asked.
 #[test]
 fn fua_is_refused_by_a_device_that_has_none() {
     let (q, mut hw) = (queue(), Fake::new(64, 8, 2));
     hw.fua = false;
     assert_eq!(write(q, &hw, 4, 4, FLAG_FUA, 2), Err(Failure::Refused(outcome::UNSUPPORTED)));
     assert_eq!(hw.starts.load(Ordering::SeqCst), 0);
-    // A plain write and a PREFLUSH write still go.
     write(q, &hw, 4, 4, FLAG_PREFLUSH, 2).unwrap();
 }
-
-// ── Failures ────────────────────────────────────────────────────────────
 
 #[test]
 fn a_failed_command_fails_every_request_it_carries_and_only_those() {
@@ -1071,10 +1053,7 @@ fn a_dead_device_ends_the_request_instead_of_hanging_it() {
     assert_eq!(q.flush(&hw, 7), Err(Failure::Ended(Outcome::Io)));
 }
 
-/// **Discriminates.** A device that reports a tag the layer holds no command
-/// for has lost its slot bookkeeping: the request in flight still completes,
-/// and nothing more is started on it. Canary (`queue-foreign-tag-canary`):
-/// the report is dropped and the layer goes on starting commands.
+/// Canary (`queue-foreign-tag-canary`): the foreign tag is dropped and the layer keeps starting commands.
 #[test]
 fn a_completion_for_a_tag_nobody_holds_cuts_the_device_off() {
     let (q, hw) = (queue(), Fake::new(64, 8, 2));
@@ -1090,8 +1069,7 @@ fn a_command_that_times_out_fails_its_request_and_is_reported_once() {
     let (q, hw) = (queue(), Fake::new(1024, 8, 2));
     hw.stall.store(true, Ordering::SeqCst);
     assert_eq!(write(q, &hw, 400, 4, 0, 1), Err(Failure::Ended(Outcome::Io)), "the waiter is released with an error");
-    // The device is dead now: the next requests end at once, and the layer
-    // reports the offline device ONCE, however many requests find it so.
+    // The device is dead. Later requests end at once, and the offline report happens once.
     assert_eq!(write(q, &hw, 440, 4, 0, 1), Err(Failure::Ended(Outcome::Io)));
     assert_eq!(read(q, &hw, 480, 4).unwrap_err(), Failure::Ended(Outcome::Io));
     let r = reported_for(&[400, 440, 480]);
@@ -1101,12 +1079,24 @@ fn a_command_that_times_out_fails_its_request_and_is_reported_once() {
     assert_eq!(r[1], (TimeoutAction::Offline, 440, 0));
 }
 
-/// **Discriminates.** A command the device's reset abandoned
-/// (`HwStatus::Reset`: another command timed out and the driver reset the
-/// controller with this one in it) ends its request with the typed
-/// `Outcome::Reset`, not retried and not reported as a timeout, and the
-/// device carries on. Canary: map `HwStatus::Reset` to `Outcome::Ok` in
-/// `complete` (the write "succeeds" with nothing on the medium).
+/// The sink runs with the dispatch lock released: a pump from inside it dispatches.
+/// Canary: call `report` for the offline event inside `dispatch_all`, under the lock.
+#[test]
+fn the_offline_report_runs_after_the_dispatch_lock_is_released() {
+    set_timeout_sink(capture);
+    let (q, hw) = (queue(), Fake::new(1024, 8, 2));
+    let live: &'static Fake = Box::leak(Box::new(Fake::new(1024, 8, 2)));
+    *REENTER.lock().unwrap() = Some(Reenter { sector: 1016, q, live });
+    hw.stall.store(true, Ordering::SeqCst);
+    assert_eq!(write(q, &hw, 1008, 4, 0, 1), Err(Failure::Ended(Outcome::Io)));
+    assert_eq!(write(q, &hw, 1016, 4, 0, 1), Err(Failure::Ended(Outcome::Io)));
+    let (started, t) = REENTERED.lock().unwrap().take().expect("the offline report reached the sink");
+    assert_eq!(started, 1, "a pump inside the sink started the read: the dispatch lock was free");
+    assert_eq!(q.wait(live, t), Outcome::Ok);
+    assert_eq!(reported_for(&[1016]), [(TimeoutAction::Offline, 1016, 0)]);
+}
+
+/// Canary: map `HwStatus::Reset` to `Outcome::Ok` in `complete` and the write succeeds with nothing on the medium.
 #[test]
 fn a_command_a_reset_abandoned_ends_its_request_with_a_typed_error() {
     set_timeout_sink(capture);
@@ -1162,8 +1152,6 @@ fn fewer_device_slots_than_requests_still_completes_everything() {
     assert_eq!(hw.inner.lock().unwrap().in_flight_max, 1);
 }
 
-// ── Concurrency ─────────────────────────────────────────────────────────
-
 #[test]
 fn several_tasks_on_several_harts_each_get_their_own_data() {
     let (q, hw) = (queue(), &*Box::leak(Box::new(Fake::new(4096, 8, 3))));
@@ -1175,10 +1163,10 @@ fn several_tasks_on_several_harts_each_get_their_own_data() {
                 for round in 0..20u64 {
                     let sector = base + round * 40;
                     let salt = (n * 16 + round as usize) as u8;
-                    let mut b = pattern(sector, 37, salt);
-                    q.transfer(hw, 10 + n as u32, true, sector, 37, 0, b.as_mut_ptr(), b.len()).unwrap();
+                    let b = pattern(sector, 37, salt);
+                    q.write(hw, 10 + n as u32, sector, 37, 0, &b).unwrap();
                     let mut r = vec![0u8; 37 * SECTOR];
-                    q.transfer(hw, 10 + n as u32, false, sector, 37, 0, r.as_mut_ptr(), r.len()).unwrap();
+                    q.read(hw, 10 + n as u32, sector, 37, &mut r).unwrap();
                     assert_eq!(r, pattern(sector, 37, salt), "task {n} round {round}");
                 }
             })
@@ -1190,13 +1178,7 @@ fn several_tasks_on_several_harts_each_get_their_own_data() {
     assert!(hw.inner.lock().unwrap().slots.iter().all(|s| s.is_none()));
 }
 
-// ── The facade ──────────────────────────────────────────────────────────
-
-/// `blkdev` over a bound device: the `BlockDev` calls become requests, the
-/// owner is the registered source's (and the kernel's where it has none), and
-/// `write_run` carries its PREFLUSH to the device as one flush ahead of the
-/// data. The only test that binds the global queue (no other test calls
-/// `blkdev`).
+/// The only test that binds the global queue. `write_run` puts one flush ahead of the data.
 #[test]
 fn blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue() {
     let hw: &'static Fake = Box::leak(Box::new(Fake::new(256, 8, 3)));
@@ -1210,8 +1192,7 @@ fn blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue() {
     let mut back = vec![0u8; 20 * SECTOR];
     crate::blkdev::read(30, 20, &mut back).unwrap();
     assert_eq!(back, data);
-    // A source that answers "no Domain" is the kernel too; one that names a
-    // Domain is used.
+    // A source that answers "no Domain" is the kernel too. One that names a Domain is used.
     crate::blkdev::set_owner_source(|| 0);
     crate::blkdev::read(30, 1, &mut back[..SECTOR]).unwrap();
     crate::blkdev::set_owner_source(|| 0x0002_0007);
@@ -1232,9 +1213,7 @@ fn blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue() {
     assert_eq!(crate::blkdev::flush(), Err(azos_drv_api::block::FlushError::Io));
     assert!(crate::blkdev::write_run(100, 8, &pattern(100, 8, 1), true, false).is_err(), "a failed flush: no write");
     *hw.flush_status.lock().unwrap() = HwStatus::Ok;
-    // A commit that needs no flush behind it: PREFLUSH + FUA, durable at once,
-    // on a device whose FUA is native (Kconfig BLK_FUA is on in the tests'
-    // configuration).
+    // PREFLUSH + FUA, durable at once, on a device whose FUA is native (BLK_FUA is on in this configuration).
     assert_eq!(crate::blkdev::fua_commit(), azos_limits::BLK_FUA);
     if azos_limits::BLK_FUA {
         let before = hw.events().len();
@@ -1244,7 +1223,6 @@ fn blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue() {
         assert!(hw.log().last().unwrap().fua);
         assert_eq!(hw.durable(110, 4), pattern(110, 4, 5), "FUA: stable when the call returns");
     }
-    // Discard through the facade: ranges, the device's answer mapped.
     if crate::blkdev::DISCARD {
         crate::blkdev::discard(&[(30, 4), (40, 4)]).unwrap();
         assert_eq!(hw.medium(30, 4), vec![0u8; 4 * SECTOR]);
@@ -1254,9 +1232,7 @@ fn blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue() {
         assert_eq!(crate::blkdev::discard(&[(30, 4)]), Err(crate::blkdev::DiscardError::Io));
         assert_eq!(crate::blkdev::discard(&[]), Ok(()));
         *hw.discard_status.lock().unwrap() = HwStatus::Ok;
-        // A partition's discard reaches the device at ITS addresses, not the
-        // disk's first sectors. Canary: `Queued` ignores `req.sector` of a
-        // discard: sectors 0..4 are zeroed and 10..14 are not.
+        // Canary: `Queued` ignores `req.sector` of a discard, so sectors 0..4 are zeroed and 10..14 are not.
         crate::blkdev::write(0, 4, &pattern(0, 4, 3)).unwrap();
         crate::blkdev::write(10, 4, &pattern(10, 4, 4)).unwrap();
         let mut part = azos_drv_api::block::Part::new(crate::blkdev::Boot::observed(), 10, 20).unwrap();
@@ -1264,8 +1240,7 @@ fn blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue() {
         assert_eq!(hw.medium(10, 4), vec![0u8; 4 * SECTOR], "the partition's sectors are discarded");
         assert_eq!(hw.medium(0, 4), pattern(0, 4, 3), "the disk's first sectors are not");
     }
-    // BLK_DISCARD=off refuses a discard for every device behind the facade,
-    // and none reaches the hardware queue.
+    // BLK_DISCARD off refuses every discard behind the facade, and none reaches the hardware queue.
     if !crate::blkdev::DISCARD {
         let before = hw.events().len();
         let mut part = azos_drv_api::block::Part::new(crate::blkdev::Boot::observed(), 10, 20).unwrap();
@@ -1277,42 +1252,48 @@ fn blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue() {
     }
     assert!(crate::blkdev::write(300, 1, &[0u8; SECTOR]).is_err(), "past the medium");
 
-    // **Canary: an RT task submitting block I/O is still refused.** The
-    // real-time request class is not a way in for a real-time task: every
-    // entry of the facade runs the kernel's check (which panics naming the
-    // task, Kconfig RT_BLOCK_IO_CHECK) before a request exists, and so
-    // before any class is decided, with a durable record waiting or not.
-    // Make an entry skip `rt_io_check` (say, one for the class's own use) and
-    // its count stays behind.
-    if azos_limits::RT_BLOCK_IO_CHECK {
-        static REFUSALS: AtomicUsize = AtomicUsize::new(0);
-        crate::blkdev::set_rt_io_check(|| {
-            REFUSALS.fetch_add(1, Ordering::SeqCst);
-        });
-        set_serving_record(true);
-        crate::blkdev::set_owner_source(|| 0);
-        let entries: [&dyn Fn(); 6] = [
-            &|| { let _ = crate::blkdev::read(30, 1, &mut [0u8; SECTOR]); },
-            &|| { let _ = crate::blkdev::read_quiet(30, 1, &mut [0u8; SECTOR]); },
-            &|| { let _ = crate::blkdev::write(30, 1, &[0u8; SECTOR]); },
-            &|| { let _ = crate::blkdev::write_quiet(30, 1, &[0u8; SECTOR]); },
-            &|| { let _ = crate::blkdev::write_run(30, 1, &[0u8; SECTOR], false, false); },
-            &|| { let _ = crate::blkdev::flush(); },
-        ];
-        for (n, entry) in entries.iter().enumerate() {
-            let before = REFUSALS.load(Ordering::SeqCst);
-            entry();
-            assert_eq!(REFUSALS.load(Ordering::SeqCst), before + 1, "facade entry {n} did not run the RT check");
-        }
-        set_serving_record(false);
+    // A real-time task is refused before any request or class exists, in every build. Canary: skip `rt_io_check` in an entry and its count and its error stay behind.
+    static REFUSE: AtomicBool = AtomicBool::new(false);
+    static ASKED: Mutex<Vec<(u8, u64)>> = Mutex::new(Vec::new());
+    crate::blkdev::set_rt_io_refusal(|op, sector| {
+        ASKED.lock().unwrap().push((op, sector));
+        REFUSE.load(Ordering::SeqCst)
+    });
+    set_serving_record(true);
+    crate::blkdev::set_owner_source(|| 0);
+    let entries: [(&dyn Fn() -> bool, u8); 6] = [
+        (&|| crate::blkdev::read(30, 1, &mut [0u8; SECTOR]).is_err(), crate::blkdev::RT_OP_READ),
+        (&|| crate::blkdev::read_quiet(30, 1, &mut [0u8; SECTOR]).is_err(), crate::blkdev::RT_OP_READ),
+        (&|| crate::blkdev::write(30, 1, &[0u8; SECTOR]).is_err(), crate::blkdev::RT_OP_WRITE),
+        (&|| crate::blkdev::write_quiet(30, 1, &[0u8; SECTOR]).is_err(), crate::blkdev::RT_OP_WRITE),
+        (&|| crate::blkdev::write_run(30, 1, &[0u8; SECTOR], false, false).is_err(), crate::blkdev::RT_OP_WRITE),
+        (&|| crate::blkdev::flush().is_err(), crate::blkdev::RT_OP_FLUSH),
+    ];
+    for (n, (entry, op)) in entries.iter().enumerate() {
+        REFUSE.store(false, Ordering::SeqCst);
+        assert!(!entry(), "facade entry {n} fails when nobody is refused");
+        REFUSE.store(true, Ordering::SeqCst);
+        let (events, refused, asked) = (hw.events().len(), crate::blkdev::rt_io_refused(), ASKED.lock().unwrap().len());
+        assert!(entry(), "facade entry {n} did not run the RT check");
+        assert_eq!(crate::blkdev::rt_io_refused(), refused + 1, "entry {n}: the refusal is counted");
+        assert_eq!(hw.events().len(), events, "entry {n}: a refused task starts no command");
+        assert_eq!(ASKED.lock().unwrap()[asked], (*op, 30 * (*op != crate::blkdev::RT_OP_FLUSH) as u64), "entry {n}: the hook is told the op and sector");
     }
+    let mut part = azos_drv_api::block::Part::new(crate::blkdev::Boot::observed(), 10, 20).unwrap();
+    assert_eq!(azos_drv_api::block::BlockDev::read(&mut part, 0, &mut [0u8; SECTOR]), Err(azos_drv_api::block::BlockError::Refused));
+    let mut raw = [0u8; SECTOR];
+    // SAFETY: `raw` is one sector and outlives the ticket, which is collected below.
+    if let Ok(t) = unsafe { crate::blkdev::submit_raw(7, false, 40, 1, raw.as_mut_ptr()) } {
+        assert!(crate::blkdev::wait_raw(t).is_err(), "the wait of a refused task fails");
+        assert_eq!(ASKED.lock().unwrap().last().unwrap().0, crate::blkdev::RT_OP_WAIT);
+        REFUSE.store(false, Ordering::SeqCst);
+        crate::blkdev::wait_raw(t).unwrap();
+    }
+    REFUSE.store(false, Ordering::SeqCst);
+    set_serving_record(false);
 }
 
-/// Two tasks on ONE hart, each moving more requests than the hart's queue
-/// holds. Their tickets together outnumber the slots: a task that slept for a
-/// free slot while holding finished requests nobody collects would starve the
-/// other, and the other it (a deadlock the one-CPU-per-thread test above
-/// cannot meet).
+/// A task that sleeps for a slot while holding finished tickets deadlocks the other task on the same hart.
 #[test]
 fn two_tasks_on_one_hart_with_more_requests_than_slots_do_not_starve_each_other() {
     for sched in ALL_SCHEDS {
@@ -1332,10 +1313,10 @@ fn two_tasks_on_one_hart_do_not_starve(sched: Sched) {
             let count = (depth * 3 + 5) as u32;
             let sector = n as u64 * 4000;
             for round in 0..40u8 {
-                let mut b = pattern(sector, count, n as u8 + round);
-                q.transfer(hw, 20 + n as u32, true, sector, count, 0, b.as_mut_ptr(), b.len()).unwrap();
+                let b = pattern(sector, count, n as u8 + round);
+                q.write(hw, 20 + n as u32, sector, count, 0, &b).unwrap();
                 let mut r = vec![0u8; b.len()];
-                q.transfer(hw, 20 + n as u32, false, sector, count, 0, r.as_mut_ptr(), r.len()).unwrap();
+                q.read(hw, 20 + n as u32, sector, count, &mut r).unwrap();
                 assert_eq!(r, b);
             }
             tx.send(n).unwrap();
@@ -1346,9 +1327,6 @@ fn two_tasks_on_one_hart_do_not_starve(sched: Sched) {
     }
 }
 
-/// A full hart queue answers `Full` to a caller that may hold tickets, and a
-/// collected ticket frees the slot: the primitive the transfer's refill rests
-/// on.
 #[test]
 fn a_full_queue_answers_full_to_a_task_that_holds_tickets_and_a_collect_frees_a_slot() {
     for sched in ALL_SCHEDS {
@@ -1382,12 +1360,9 @@ fn a_full_queue_answers_full(sched: Sched) {
     }
 }
 
-// ── The write ledger ────────────────────────────────────────────────────
-
 static LEDGER: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
 
-/// The sink under test. The hook is global and the other tests write too, so
-/// it keeps only the owners this test makes up.
+/// The hook is global, so only owners this test invents are kept.
 fn ledger_sink(owner: u32, bytes: u64) {
     if owner >> 16 == 0xA11C {
         LEDGER.lock().unwrap().push((owner, bytes));
@@ -1398,9 +1373,7 @@ fn ledger_of(owner: u32) -> u64 {
     LEDGER.lock().unwrap().iter().filter(|e| e.0 == owner).map(|e| e.1).sum()
 }
 
-/// **The bytes of a write the device completed are accounted to the owner that
-/// made the request, member by member of a merged command; a read, a flush and
-/// a write that failed account nothing.**
+/// Members of a merged command are counted separately. A read, a flush, and a failed write count nothing.
 #[test]
 fn completed_writes_are_accounted_to_their_owner() {
     crate::write_observer::set_account(ledger_sink);
@@ -1421,24 +1394,19 @@ fn completed_writes_are_accounted_to_their_owner() {
     }
     assert_eq!(ledger_of(a), 9 * SECTOR as u64);
     assert_eq!(ledger_of(b), 2 * SECTOR as u64);
-    // Not writes, or not completed.
     let mut rb = vec![0u8; 4 * SECTOR];
-    q.transfer(&hw, a, false, 16, 4, 0, rb.as_mut_ptr(), rb.len()).unwrap();
+    q.read(&hw, a, 16, 4, &mut rb).unwrap();
     q.flush(&hw, a).unwrap();
     hw.fail_write.store(true, Ordering::SeqCst);
-    let mut wb = pattern(300, 4, 1);
+    let wb = pattern(300, 4, 1);
     assert_eq!(
-        q.transfer(&hw, a, true, 300, 4, 0, wb.as_mut_ptr(), wb.len()),
+        q.write(&hw, a, 300, 4, 0, &wb),
         Err(Failure::Ended(Outcome::Io))
     );
     assert_eq!(ledger_of(a), 9 * SECTOR as u64, "a read, a flush and a failed write count nothing");
 }
 
-// ── Sleeping without being woken ────────────────────────────────────────
-//
-// The kernel's sleep is a timer block plus a TID wake that leaves a stamp when
-// the task has not blocked yet. The model below is that, per test thread: a
-// stamp per TID, a block that ends on a stamp or on the deadline.
+// A wake before the block leaves a per-TID stamp. The block ends on that stamp or on the deadline.
 
 pub(crate) mod sleep_model {
     use std::collections::HashMap;
@@ -1447,8 +1415,7 @@ pub(crate) mod sleep_model {
     use std::time::{Duration, Instant};
 
     pub static WAKES: AtomicBool = AtomicBool::new(true);
-    /// The block ignores the deadline (a timer that never fires): only a wake
-    /// ends it, or `GIVE_UP_MS`.
+    /// The block ignores the deadline. Only a wake ends it, or `GIVE_UP_MS`.
     pub static IGNORE_DEADLINE: AtomicBool = AtomicBool::new(false);
     pub const GIVE_UP_MS: u64 = 3_000;
     pub static BLOCKS: AtomicUsize = AtomicUsize::new(0);
@@ -1485,7 +1452,6 @@ pub(crate) mod sleep_model {
                 return true;
             }
             g = CV.wait_timeout(g, left).unwrap().0;
-            // A stamp that arrived while asleep is consumed at the top.
             if g.as_ref().is_some_and(|m| m.get(&tid) == Some(&true)) {
                 g.as_mut().unwrap().remove(&tid);
                 return true;
@@ -1502,7 +1468,6 @@ pub(crate) mod sleep_model {
         CV.notify_all();
     }
 
-    /// Install the hooks (once per process) and reset the knobs.
     pub fn begin() -> std::sync::MutexGuard<'static, ()> {
         let g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         crate::wait_fake::install();
@@ -1516,10 +1481,7 @@ pub(crate) mod sleep_model {
     }
 }
 
-/// Two tasks wait on a device that holds its completions: the first becomes the
-/// reaper (it sleeps in the device `wait_ms` at a time), the second sleeps in
-/// the layer. The device is let go after `hold_ms`. Returns how long the
-/// second one took to finish.
+/// Reaper sleeps in the device, the other task in the layer. Returns how long the sleeper took after a `hold_ms` thaw.
 fn reaper_and_sleeper(hold_ms: u64) -> std::time::Duration {
     let (q, hw) = (queue(), &*Box::leak(Box::new(Fake::new(256, 8, 4))));
     hw.hold.store(true, Ordering::SeqCst);
@@ -1528,16 +1490,16 @@ fn reaper_and_sleeper(hold_ms: u64) -> std::time::Duration {
     let reaper = std::thread::spawn(move || {
         azos_sync::waitqueue::set_caller_tid(101);
         CPU.with(|c| c.set(0));
-        let mut b = pattern(0, 1, 1);
-        q.transfer(hw, 10, true, 0, 1, 0, b.as_mut_ptr(), b.len()).unwrap();
+        let b = pattern(0, 1, 1);
+        q.write(hw, 10, 0, 1, 0, &b).unwrap();
     });
     // The reaper is in the device before the sleeper arrives.
     std::thread::sleep(std::time::Duration::from_millis(2));
     let sleeper = std::thread::spawn(move || {
         azos_sync::waitqueue::set_caller_tid(102);
         CPU.with(|c| c.set(1));
-        let mut b = pattern(8, 1, 2);
-        q.transfer(hw, 11, true, 8, 1, 0, b.as_mut_ptr(), b.len()).unwrap();
+        let b = pattern(8, 1, 2);
+        q.write(hw, 11, 8, 1, 0, &b).unwrap();
         std::time::Instant::now()
     });
     std::thread::sleep(std::time::Duration::from_millis(hold_ms));
@@ -1546,11 +1508,7 @@ fn reaper_and_sleeper(hold_ms: u64) -> std::time::Duration {
     sleeper.join().unwrap().duration_since(started)
 }
 
-/// A waiter sleeps on a timer, never indefinitely: with every wake dropped it
-/// still finishes, and no sleep it asked for is longer than a slice (the
-/// queue's wait used to be a `WaitQueue` sleep, which a lost wake leaves
-/// asleep for good). Canary: before the change the hook was never called
-/// (`BLOCKS` 0).
+/// Canary: if the waiter never sleeps on a timer, `BLOCKS` stays 0.
 #[test]
 fn a_waiter_whose_wake_never_arrives_wakes_on_its_slice() {
     let _one = sleep_model::begin();
@@ -1562,11 +1520,7 @@ fn a_waiter_whose_wake_never_arrives_wakes_on_its_slice() {
     assert!(took.as_millis() < 1_000, "finished after {took:?}");
 }
 
-/// The wake path itself: with the timer that never fires (only a wake ends a
-/// sleep) the waiter is still released the moment the reaper signals. Run many
-/// times so the wake lands between the sleeper's look at the epoch and its
-/// block (the stamp must carry it). Canary: with the wake dropped the same
-/// run ends only at `GIVE_UP_MS`.
+/// Many rounds, so a wake between the epoch check and the block is carried by the stamp. Canary: a dropped wake ends only at `GIVE_UP_MS`.
 #[test]
 fn a_waiter_is_woken_by_the_reaper_and_not_only_by_its_timer() {
     let _one = sleep_model::begin();
@@ -1578,15 +1532,7 @@ fn a_waiter_is_woken_by_the_reaper_and_not_only_by_its_timer() {
     assert!(sleep_model::WAKE_CALLS.load(Ordering::SeqCst) > 0);
 }
 
-// ── Sleeps that end by their deadline are counted ───────────────────────
-
-/// A waiter whose wake never arrives sleeps its slice out; when what it waits
-/// for happened meanwhile (the reaper bumps the epoch) the expiry is booked as
-/// LOST at `block_done`: the evidence a board boot reads to confirm a dropped
-/// wake. The same run books expiries in general.
-///
-/// **Canary.** Delete the `note_expiry` call in `Sleepers::sleep`: both
-/// deltas are 0.
+/// A dropped wake whose epoch moved is booked LOST at `block_done`, the evidence a board boot reads. Canary: delete `note_expiry` in `Sleepers::sleep` and both deltas are 0.
 #[test]
 fn a_waiter_whose_wake_is_dropped_books_its_expiry_and_the_lost_wake() {
     let _one = sleep_model::begin();
@@ -1599,22 +1545,13 @@ fn a_waiter_whose_wake_is_dropped_books_its_expiry_and_the_lost_wake() {
     assert!(l1 > l0, "the reaper signalled, the wake was dropped, the slice ended with the epoch moved: lost {l0} -> {l1}");
 }
 
-// ── A device wait must not sleep through an event posted before the listing ──
-
 mod device_wait {
     use azos_drv_api::block::DeviceWait;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    /// The event came and its wake found nobody listed (the sleeper was not in
-    /// yet): the sleeper's re-check, after it lists itself, sees the event and
-    /// it does not block. This is the USB disk's old lost wake: it listed itself
-    /// and blocked with no re-check, so the `usb` task's turn before the listing
-    /// cost the reaper its whole slice.
-    ///
-    /// **Canary.** Drop the `ready()` call in `DeviceWait::park` (block always):
-    /// the `block` closure runs and the test fails.
+    /// Canary: drop `ready()` in `DeviceWait::park` and the `block` closure runs.
     #[test]
-    fn an_event_before_the_listing_is_seen_by_the_recheck_and_not_slept_through() {
+    fn recheck_catches_event_before_listing() {
         let w = DeviceWait::new();
         let event = AtomicBool::new(false);
         // The waker: the event first, then who is listed (nobody).
@@ -1625,9 +1562,8 @@ mod device_wait {
         assert_eq!(w.sleeper(), 0, "the sleeper leaves the slot when it returns");
     }
 
-    /// A listed sleeper is what the waker finds, and only while it is in.
     #[test]
-    fn a_listed_sleeper_is_found_by_the_waker() {
+    fn waker_finds_listed_sleeper() {
         let w = DeviceWait::new();
         let found = AtomicUsize::new(0);
         let slept = w.park(7, || false, || {
@@ -1639,28 +1575,19 @@ mod device_wait {
         assert_eq!(w.sleeper(), 0);
     }
 
-    /// The store-then-load pair on both sides (the store buffer litmus): over
-    /// many rounds, a sleeper that blocks must have been found by a waker that
-    /// posted its event first. Without the fences both loads may read the old
-    /// values; x86 shows it within a few thousand rounds.
-    ///
-    /// **Canary.** Remove the `fence` calls in `DeviceWait::park` and
-    /// `sleeper` (and make the accesses Acquire/Release): `missed` becomes
-    /// non-zero (measured on x86_64; the order is the same on the other ISAs'
-    /// weaker models, where the fence is what the kernel relies on).
+    /// Without the fences both loads can read stale values. x86 shows it within a few thousand rounds.
+    /// Canary: remove the `fence` calls in `DeviceWait::park` and `sleeper` (accesses Acquire/Release) and `missed` becomes non-zero on x86_64. Weaker ISAs rely on the fence.
     #[test]
-    fn a_sleeper_that_blocks_is_always_found_by_a_waker_that_posted_first() {
+    fn blocked_sleeper_found_by_waker() {
         const ROUNDS: usize = 300_000;
         let w = DeviceWait::new();
         let event = AtomicBool::new(false);
         let blocked = AtomicBool::new(false);
         let found = AtomicUsize::new(0);
-        // Lockstep: both threads wait for the round number, run, then report.
         let round = AtomicUsize::new(0);
         let done = AtomicUsize::new(0);
         let missed = AtomicUsize::new(0);
-        // Set by the waker once it has looked at who is listed: a sleeper that
-        // blocks stays blocked until then (it is only woken by that look).
+        // The waker sets this after looking. A blocked sleeper stays blocked until then.
         let looked = AtomicBool::new(false);
         std::thread::scope(|s| {
             s.spawn(|| {
@@ -1699,8 +1626,7 @@ mod device_wait {
                 while done.load(Ordering::Acquire) != 2 {
                     std::hint::spin_loop();
                 }
-                // The sleeper blocked (saw no event) and the waker, which
-                // posted the event first, found nobody to wake: a lost wake.
+                // The sleeper blocked, and the waker that posted first found nobody.
                 if blocked.load(Ordering::SeqCst) && found.load(Ordering::SeqCst) == 0 {
                     missed.fetch_add(1, Ordering::Relaxed);
                 }

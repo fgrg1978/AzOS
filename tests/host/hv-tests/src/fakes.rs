@@ -9,8 +9,7 @@ use azos_hv::stage2::FrameSource;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-/// Table memory in a hash map: frames from 0x10_0000 up, optionally capped,
-/// every live allocation remembered so a leak or a double free shows.
+/// Table pages from 0x10_0000, optionally capped, tracked so a leak or a double free shows.
 #[derive(Default)]
 pub struct Mem {
     words: HashMap<u64, u64>,
@@ -29,7 +28,6 @@ impl Mem {
         Mem { cap_pages: Some(pages), ..Mem::new() }
     }
 
-    /// Pages allocated and not freed.
     pub fn live_pages(&self) -> usize {
         self.live.values().sum()
     }
@@ -69,8 +67,7 @@ impl StageTableMem for Mem {
     }
 }
 
-/// The frames of a MemObj: `n` frames of `bytes` each, scattered (2 MiB
-/// apart, from `base`), so a mapping that assumed contiguity would be wrong.
+/// `n` frames of `bytes`, 2 MiB apart from `base`, so contiguity would be wrong.
 pub struct Frames {
     pub n: usize,
     pub bytes: u64,
@@ -95,8 +92,7 @@ impl FrameSource for Frames {
     }
 }
 
-/// An ISA with no tables: a map of pages, and a count of maps after which it
-/// runs out of memory.
+/// Page map with no tables. After `fail_after` maps it returns `NoMemory`.
 #[derive(Default)]
 pub struct FakeHv {
     pages: Mutex<HashMap<u64, (u64, StagePerms)>>,
@@ -153,12 +149,9 @@ impl Hypervisor for FakeHv {
     }
 }
 
-// ── a guest that follows a script ───────────────────────────────────────
-
 use azos_arch_api::{GuestCtx, MmioDone};
 use std::collections::VecDeque;
 
-/// What the ISA saw at one entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub irqs: u64,
@@ -168,9 +161,7 @@ pub struct Entry {
     pub time_skip: u64,
 }
 
-/// An ISA whose guest does what a script says: each entry answers the next
-/// exit (and, for a decoded store, the value the guest register held). It can
-/// enter or not, as asked.
+/// Next scripted exit per entry, plus the stored register value. Entry is optional.
 pub struct ScriptHv {
     inner: FakeHv,
     can: bool,
@@ -238,8 +229,6 @@ impl Hypervisor for ScriptHv {
     }
 }
 
-// ── the shared page, as the far end writes it ───────────────────────────
-
 use azos_hv::trapwire::{Completion, Trap, CPL_AT, CPL_BYTES, CPL_HEAD, CPL_TAIL, TRAPS, TRAP_AT, TRAP_BYTES, TRAP_HEAD, TRAP_TAIL};
 
 /// A 4-aligned page of zeroes.
@@ -272,8 +261,7 @@ impl Page {
         self.bytes_mut()[off..off + 4].copy_from_slice(&v.to_le_bytes());
     }
 
-    /// The device model's side, written out from the layout and not by the
-    /// monitor's code: take the oldest trap.
+    /// Far end pops the oldest trap from the shared layout, not the monitor.
     pub fn model_pop_trap(&mut self) -> Option<Trap> {
         let (head, tail) = (self.word(TRAP_HEAD), self.word(TRAP_TAIL));
         if head == tail {
@@ -285,7 +273,7 @@ impl Page {
         Some(Trap::decode(&b))
     }
 
-    /// The device model's side: answer.
+    /// Far end pushes a completion into the shared layout.
     pub fn model_push_completion(&mut self, c: &Completion) {
         let (head, tail) = (self.word(CPL_HEAD), self.word(CPL_TAIL));
         assert!(tail.wrapping_sub(head) < TRAPS, "the model filled the completion ring");

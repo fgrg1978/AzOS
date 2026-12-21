@@ -29,7 +29,7 @@ pub use crate::syscall_out::{SyscallOut, NO_CAP_MOVED, SYSCALL_OUT_REGS};
 /// [`SyscallOut::regs`] into the live `TrapFrame` — see the doc on
 /// `SyscallOut`. This shim exists so a kernel-context caller (a boot-time
 /// synthetic call) needs no change; it is not a second supported ABI.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per syscall register")]
 pub fn syscall_dispatch(
     num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
     sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs,
@@ -220,6 +220,8 @@ fn fast_ipc_call_kernel_hosted(
 pub(crate) fn fast_ipc_call_to(
     caller_idx: usize, caller_tid: u32, dest: azos_ipc::endpoint::Dest, words: [u64; 4], out: &mut SyscallOut,
 ) -> i64 {
+            let ceiling = crate::ipc_deadline::held_ceiling(caller_idx, caller_tid);
+            if ceiling != 0 { return crate::ipc_v2::call_regs_timed(caller_idx, caller_tid, dest, words, ceiling, out); }
             let server_tid = dest.owner;
             // The call's `QUOTA` use, taken now that nothing else can refuse
             // it; given back when no slot is free (the caller retries).
@@ -253,6 +255,10 @@ pub(crate) fn fast_ipc_call_to(
                 Err(azos_ipc::fastcall::NoCall::Deadlock) => {
                     azos_ipc::endpoint::refund_dest(caller_tid, &dest);
                     azos_abi::error::Status::Deadlock.to_syscall_ret()
+                }
+                Err(azos_ipc::fastcall::NoCall::Badged) => {
+                    azos_ipc::endpoint::refund_dest(caller_tid, &dest);
+                    azos_abi::error::Status::MsgForm.to_syscall_ret()
                 }
                 Err(azos_ipc::fastcall::NoCall::Refused) => {
                     azos_ipc::endpoint::refund_dest(caller_tid, &dest);
@@ -600,7 +606,7 @@ pub fn needs_user_regs(num: u64) -> bool {
 
 /// Second half of a syscall whose [`syscall_entry_fast`] verdict was not
 /// `Done`: the filter has run; this only routes.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per syscall register")]
 #[inline]
 pub fn syscall_dispatch_checked(
     entry: SyscallEntry,
@@ -612,6 +618,12 @@ pub fn syscall_dispatch_checked(
     crate::kheap_census::enter(num);
     let r = match entry {
         SyscallEntry::Done(r) => r,
+        #[cfg(feature = "personality-linux")]
+        SyscallEntry::Personality if num == crate::linux::GETRANDOM_NR
+            && azos_sched::scheduler::current_personality() == azos_sched::task::ABI_LINUX =>
+        {
+            crate::linux::sys_getrandom(a0, a1, a2)
+        }
         #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
         SyscallEntry::Personality => {
             // A thread that registered a runtime entry has its foreign trap
@@ -634,7 +646,7 @@ pub fn syscall_dispatch_checked(
     r
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per syscall register")]
 pub fn syscall_dispatch_out(
     num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
     sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs,
@@ -648,7 +660,7 @@ pub fn syscall_dispatch_out(
 /// filter's (`zero_word_native_verdict`); `None` (a Linux task's) is not the
 /// native arm's to see.
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per syscall register")]
 pub(crate) fn zero_word_native(
     verdict: Option<azos_sched::filter::FilterVerdict>,
     num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
@@ -672,7 +684,7 @@ pub(crate) fn zero_word_native(
 /// filter word was 0 (no task current, or a word not published). Not on the
 /// native path.
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per syscall register")]
 pub(crate) fn dispatch_native_checked(
     num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
     sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs,

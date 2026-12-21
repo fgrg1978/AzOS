@@ -7,6 +7,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use super::encode::{self, *};
+use super::remap;
 use crate::cpu;
 use crate::firmware::platform::{cpuid, platform};
 
@@ -165,6 +166,20 @@ pub fn msi(cpu: usize, vector: u8) -> Option<(u64, u32)> {
     Some((encode::msi_address(dest)?, encode::msi_data(vector)))
 }
 
+/// The message `rid` writes to raise `vector` on `cpu`: compatibility format, or a remapping-table entry once remapping is on.
+pub fn msi_for(rid: u32, cpu: usize, vector: u8) -> Option<(u64, u32)> {
+    if !remap::on() {
+        return msi(cpu, vector);
+    }
+    let e = remap::route(rid, vector, platform().apic_id(cpu)?)?;
+    Some((e.address, e.data))
+}
+
+/// Remapped entries carry 32-bit destinations; the compatibility format stops at 255.
+pub fn msi_reachable(cpu: usize) -> bool {
+    if remap::on() { platform().apic_id(cpu).is_some() } else { msi(cpu, 0).is_some() }
+}
+
 /// Most MSI vectors handed out (Kconfig `X86_MSI_VECTORS`).
 const MSI_MAX: usize = azos_limits::X86_MSI_VECTORS;
 const _: () = assert!(MSI_MAX >= 1 && MSI_MAX <= 128, "X86_MSI_VECTORS is 1..=128");
@@ -223,6 +238,7 @@ pub fn msi_free(vector: u8) {
     let first = MSI_FIRST.load(Ordering::Acquire);
     let i = vector.wrapping_sub(first) as usize;
     if first != 0 && vector >= first && i < MSI_MAX {
+        remap::unroute(vector);
         MSI_FREED[i / 64].fetch_or(1u64 << (i % 64), Ordering::AcqRel);
     }
 }

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The EDID blobs the tests of `azos_fb` share (see the notes on them in
-//! `edid.rs`) and the two helpers they are read with.
-#![allow(dead_code)]
+//! EDID blobs the `azos_fb` tests share, and the helpers that read them.
+#![allow(dead_code, reason = "each integration test compiles a subset of the shared EDID fixtures")]
 
 use azos_fb::edid::BLOCK;
 

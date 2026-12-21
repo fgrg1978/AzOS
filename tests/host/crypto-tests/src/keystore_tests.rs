@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The keystore (`azos_crypto::keystore`): the policy of a key handle, the
-//! derivations, and the sealed forms.
-//!
-//! **Canaries.** Each refusal is held by a pair: the same handle admitted for
-//! the party the policy names and refused for the one it does not, so a
-//! check that stopped looking would fail the second half. Compare the owner
-//! with nothing (`belongs_to` true): `another_owner_*` and
-//! `another_image_*` find the key served. Drop the measurement from
-//! `derive_persistent`: `the_image_is_part_of_an_image_bound_key`. Take the
-//! tag out of `siv_open`'s comparison: `a_changed_block_does_not_open`.
+//! **Canaries.** Each refusal is held by a pair: the same handle admitted for the party the policy names and refused for the one it does not, so a check that stopped looking fails the second half.
+//! Compare the owner with nothing (`belongs_to` true): `another_owner_*` and `another_image_*` find the key served. Drop the measurement from `derive_persistent`: `the_image_is_part_of_an_image_bound_key`. Take the tag out of `siv_open`'s comparison: `a_changed_block_does_not_open`.
 
 use azos_crypto::ed25519::sig_verify_message;
 use azos_crypto::keystore::*;
@@ -43,13 +35,9 @@ fn make(ks: &mut Keystore<8>, who: &Principal, p: Policy) -> u32 {
     ks.insert(who, 0, p, &NO_NAME, &[0x5A; 32]).unwrap()
 }
 
-// ── The codes the decision record reads ─────────────────────────────────────
-
 #[test]
 fn the_codes_are_the_key_use_records() {
-    // `azos_decision::RULES[Rule::KeyUse]`: op 1 sign, 2 decrypt, 3 derive,
-    // 4 wrap, 5 export; reason 0 allowed, 1 the key does not allow the op, 2
-    // the task is not the key's owner, 3 the uses are used up, 4 expired.
+    // `azos_decision::RULES[Rule::KeyUse]`: op 1 sign, 2 decrypt, 3 derive, 4 wrap, 5 export. Reason 0 allowed, 1 the key does not allow the op, 2 not the owner, 3 the uses are used up, 4 expired.
     assert_eq!([Op::Sign as u8, Op::Crypt as u8, Op::Derive as u8, Op::Wrap as u8, Op::Export as u8], [1, 2, 3, 4, 5]);
     assert_eq!(
         [Reason::Allowed as u8, Reason::NotAllowed as u8, Reason::NotOwner as u8, Reason::Exhausted as u8, Reason::Expired as u8],
@@ -57,14 +45,11 @@ fn the_codes_are_the_key_use_records() {
     );
 }
 
-// ── Whose key it is ─────────────────────────────────────────────────────────
-
 #[test]
 fn the_owner_uses_its_key_and_another_owner_is_refused() {
     let mut ks = store();
     let h = make(&mut ks, &OWNER_A, policy(purpose::SIGN));
     assert!(ks.admit(&OWNER_A, 0, h, purpose::SIGN, true).is_ok());
-    // The same handle, from another user: the key is not theirs.
     assert_eq!(ks.admit(&OWNER_B, 0, h, purpose::SIGN, true).err(), Some(Refusal::Refused(Reason::NotOwner)));
     // The system (owner 0) is an owner like another, not a master key.
     assert_eq!(ks.admit(&SYSTEM, 0, h, purpose::SIGN, true).err(), Some(Refusal::Refused(Reason::NotOwner)));
@@ -92,8 +77,6 @@ fn a_foreign_caller_cannot_destroy_a_key() {
     assert_eq!(ks.destroy(&OWNER_A, h), Ok(()));
     assert_eq!(ks.admit(&OWNER_A, 0, h, purpose::SEAL, true).err(), Some(Refusal::NoKey));
 }
-
-// ── What the key allows ─────────────────────────────────────────────────────
 
 #[test]
 fn a_key_serves_its_purpose_only() {
@@ -126,8 +109,6 @@ fn only_a_wrappable_key_can_be_taken_for_wrapping() {
     let a = ks.admit(&OWNER_A, 0, wrappable, NEED_WRAPPABLE, true).unwrap();
     assert_eq!(a.policy.purpose, purpose::SEAL, "the wrapped form is bound to the target's purpose");
 }
-
-// ── Uses and time ───────────────────────────────────────────────────────────
 
 #[test]
 fn the_uses_are_counted_and_the_last_one_is_the_limit() {
@@ -197,8 +178,6 @@ fn a_child_is_volatile_and_its_envelope_is_not_wider() {
     assert!(child_policy(&owner_parent, 0, &policy(purpose::SEAL | purpose::SIGN)).is_none());
 }
 
-// ── The table ───────────────────────────────────────────────────────────────
-
 #[test]
 fn an_owner_holds_its_share_and_no_more() {
     let mut ks = store(); // 3 per owner
@@ -245,7 +224,7 @@ fn a_named_key_opens_to_the_same_handle_and_a_changed_policy_is_refused() {
     assert_eq!(h1, h2, "opening it again (a restart) is not a second key");
     assert_eq!(ks.count_of(1), 1);
     assert_eq!(ks.insert(&OWNER_A, 1, Policy { max_uses: 5, ..p }, &n, &[4; 32]), Err(MakeError::Mismatch));
-    // Another image of the same owner gets its own key by that name; so does another owner.
+    // Another image of the same owner gets its own key by that name. So does another owner.
     assert_ne!(ks.insert(&OWNER_A_OTHER_IMAGE, 0, p, &n, &[5; 32]).unwrap(), h1);
     assert_ne!(ks.insert(&OWNER_B, 0, p, &n, &[6; 32]).unwrap(), h1);
 }
@@ -253,7 +232,7 @@ fn a_named_key_opens_to_the_same_handle_and_a_changed_policy_is_refused() {
 #[test]
 fn a_name_and_the_backend_go_together() {
     let mut ks = store();
-    // A volatile key has no name; a persistent one needs one.
+    // A volatile key has no name. A persistent one needs one.
     assert_eq!(
         ks.insert(&OWNER_A, 0, policy(purpose::SIGN), &name(b"x"), &[1; 32]),
         Err(MakeError::BadPolicy)
@@ -274,8 +253,6 @@ fn remaining_time_is_what_a_child_inherits() {
     assert_eq!(ks.remaining_s(forever, 5), Some(0));
     assert_eq!(ks.remaining_s(0x4242_4200, 0), None);
 }
-
-// ── Where a persistent secret comes from ────────────────────────────────────
 
 #[test]
 fn a_persistent_key_is_the_same_at_every_call() {
@@ -340,11 +317,7 @@ fn a_child_follows_its_parent_label_and_purpose() {
     assert_ne!(c, parent);
 }
 
-/// The verifier of a console credential follows the board, the user, the name
-/// and the credential, and nothing else; it is not a key a handle can open.
-///
-/// **Canary.** Leave `owner_root` out of the record key's info: the "another
-/// user" line finds the same verifier.
+/// **Canary.** Leave `owner_root` out of the record key's info: the "another user" line finds the same verifier.
 #[test]
 fn a_console_verifier_follows_board_user_name_and_credential() {
     let cred = [0x5a; 32];
@@ -355,16 +328,13 @@ fn a_console_verifier_follows_board_user_name_and_credential() {
     assert_ne!(base, login_public(&ROOT, 1, &name(b"alicf"), &cred).unwrap(), "another name");
     assert_ne!(base, login_public(&ROOT, 1, &name(b"alice"), &[0x5b; 32]).unwrap(), "another credential");
     assert_eq!(login_public(&[0; 32], 1, &name(b"alice"), &cred), None, "an unprovisioned board verifies nothing");
-    // No handle reaches it: a named key of the same owner and name, whatever its
-    // purpose, is another key.
+    // No handle reaches it. A named key of the same owner and name, any purpose, is another key.
     for pur in [purpose::SIGN, purpose::DERIVE] {
         let p = named(pur, Backend::Boot, Envelope::Owner);
         let k = derive_persistent(&ROOT, &Principal { owner_root: 1, measurement: [0; 32] }, &p, &name(b"alice")).unwrap();
         assert_ne!(public_key(&k), base);
     }
 }
-
-// ── Using a secret ──────────────────────────────────────────────────────────
 
 #[test]
 fn signing_is_rfc_8032() {
@@ -416,8 +386,7 @@ fn a_changed_block_does_not_open() {
 
 #[test]
 fn a_wrapped_key_comes_back_as_the_same_secret() {
-    // The path of `wrap` then `unwrap`: the target's purpose is the aad, and
-    // the unwrapper finds it by trying the four.
+    // `wrap` then `unwrap`: the target's purpose is the aad, and the unwrapper finds it by trying the four.
     let wrapping = derive_child(&[1; 32], &name(b"w"), purpose::WRAP);
     let target = [0x5C; 32];
     let blob = siv_seal(&wrapping, purpose::SIGN, &target);
@@ -440,10 +409,7 @@ fn hex32(s: &str) -> [u8; 32] {
     o
 }
 
-// ── A root that only answers HKDF (the monitor's) ───────────────────────────
-
-/// A root the policy cannot read: it holds the bytes where the test can see
-/// them and answers `kdf` the way the resident monitor does, counting the asks.
+/// A root the policy cannot read. It holds the bytes where the test can see them and answers `kdf` the way the resident monitor does, counting the asks.
 struct Asked {
     root: [u8; 32],
     calls: std::cell::Cell<u32>,
@@ -465,11 +431,7 @@ fn asked(refuse: bool) -> Asked {
     Asked { root: ROOT, calls: std::cell::Cell::new(0), refuse }
 }
 
-/// **A persistent key derives the same from a root that is asked as from the
-/// bytes**, and asks it once. Any backend, envelope and name.
-///
-/// **Canary.** Derive from a fixed array inside `derive_persistent` (ignore the
-/// seam): the call count is 0.
+/// **Canary.** Derive from a fixed array inside `derive_persistent` (ignore the seam): the call count is 0.
 #[test]
 fn a_root_that_is_asked_derives_the_key_the_bytes_would() {
     for envelope in [Envelope::Owner, Envelope::Image] {
@@ -506,4 +468,16 @@ fn an_all_zero_array_is_no_root_and_any_other_is() {
     assert!(!RootKdf::is_set(&[0u8; 32]));
     assert!(RootKdf::is_set(&ROOT));
     assert!(RootKdf::is_set(&{ let mut r = [0u8; 32]; r[31] = 1; r }));
+}
+
+#[test]
+fn delayed_child_keeps_parent_deadline() {
+    let mut ks = store();
+    let h = ks.insert(&OWNER_A, 90, Policy { ttl_s: 10, ..policy(purpose::DERIVE) }, &NO_NAME, &[1; 32]).unwrap();
+    let peek = ks.admit(&OWNER_A, 98, h, purpose::DERIVE, false).unwrap();
+    let child = child_policy(&peek.policy, peek.expires_s - 98, &policy(purpose::SEAL)).unwrap();
+    let parent = ks.admit(&OWNER_A, 99, h, purpose::DERIVE, true).unwrap();
+    let key = ks.insert_before(&OWNER_A, 99, child, &NO_NAME, &[2; 32], parent.expires_s).unwrap();
+    assert!(ks.admit(&OWNER_A, 99, key, purpose::SEAL, true).is_ok());
+    assert_eq!(ks.admit(&OWNER_A, 100, key, purpose::SEAL, true).err(), Some(Refusal::Refused(Reason::Expired)));
 }

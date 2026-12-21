@@ -3,25 +3,18 @@
 //! Host tests for the Terminal object. The `#[path]` modules are the sources `TERMD.ELF` is built from.
 //! Driven through the generated client stub over a loopback, so the wire form the shell sends is the one under test.
 
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/termd/src/edit.rs"]
 pub mod edit;
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/termd/src/disc.rs"]
 pub mod disc;
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/termd/src/secure.rs"]
 pub mod secure;
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/termd/src/service.rs"]
 pub mod service;
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/termd/src/keys.rs"]
 pub mod keys;
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/termd/src/mouse.rs"]
 pub mod mouse;
-#[allow(dead_code)]
 #[path = "../../../../userspace/services/termd/src/input.rs"]
 pub mod input;
 

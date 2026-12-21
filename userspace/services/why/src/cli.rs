@@ -1,29 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `why`'s command line and what it prints: pure, over any
-//! [`DecisionsCall`] and any [`core::fmt::Write`], so the host suite
-//! (`tests/host/decisions-tests`) drives the whole tool through the
-//! generated stubs and a loopback, with the server beyond it.
+//! Parses arguments and prints results. No I/O here: callers supply a [`DecisionsCall`] and a [`core::fmt::Write`].
 use azos_decisions::{fetch, list, resolve, seal_mark, DecisionsCall, Filter, IdlError, Mark, RULES, VERDICTS};
 use core::fmt::Write;
 
-/// Lines `why` with no arguments prints.
+/// Lines a bare `why` prints.
 pub const LATEST: usize = 12;
-/// Ids one `list` asks for at most.
+/// Upper bound on ids one `list` call requests.
 pub const LIST_MAX: usize = 64;
 
-/// What the command line asks.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Cmd {
     /// The latest [`LATEST`] decisions, one line each.
     Latest,
     /// The chain behind decision `id`.
     Chain(u64),
-    /// The decisions that pass the filter, one line each (at most
-    /// [`LIST_MAX`], oldest first).
+    /// The decisions that pass the filter, one line each (at most [`LIST_MAX`], oldest first).
     List(Filter),
-    /// The chain behind the receipt a refused task was handed: its task id
-    /// and its Domain's id for the refusal (`VTP_LAST_DECISION`).
+    /// Chain for the receipt handed to a refused task.
+    /// The pair is that task's id and its Domain's id for the refusal (`VTP_LAST_DECISION`).
     Own(u32, u64),
 }
 
@@ -54,7 +49,7 @@ pub fn verdict_by_name(name: &[u8]) -> Option<u8> {
     VERDICTS.iter().position(|v| v.as_bytes() == name).map(|i| i as u8)
 }
 
-/// The command `args` (the program's arguments, not its name) ask for.
+/// What `args` requests. The slice starts after the program name.
 pub fn parse(args: &[&[u8]]) -> Result<Cmd, &'static str> {
     match args {
         [] => Ok(Cmd::Latest),
@@ -103,9 +98,7 @@ impl From<core::fmt::Error> for Fail {
     }
 }
 
-/// Run `cmd` against the server `c`, printing to `out`. The exit code: 0, or
-/// 1 when the decision asked for is not held (gone from the kernel's journal
-/// or ring, or never made: ids restart at a reset).
+/// Exit 0, or 1 when the decision is not held. It left the journal or the ring, or was never made. Ids start again after a reset.
 pub fn run<C: DecisionsCall>(cmd: &Cmd, c: &C, out: &mut impl Write) -> Result<i32, Fail> {
     match cmd {
         Cmd::Own(tid, id) => match resolve(c, *tid, *id)? {
@@ -136,7 +129,7 @@ pub fn run<C: DecisionsCall>(cmd: &Cmd, c: &C, out: &mut impl Write) -> Result<i
             let shown = if matches!(cmd, Cmd::Latest) { &ids[n.saturating_sub(LATEST)..n] } else { &ids[..n] };
             write!(out, "# {} shown, {} decisions since boot (why <id> for the chain)\n", shown.len(), total)?;
             for &id in shown {
-                // One decision can be gone by the time it is asked for.
+                // The id can leave the ring between list and fetch.
                 if let Some(p) = fetch(c, id)? {
                     p.write_line(out)?;
                 }
@@ -146,8 +139,7 @@ pub fn run<C: DecisionsCall>(cmd: &Cmd, c: &C, out: &mut impl Write) -> Result<i
     }
 }
 
-/// The chain's last line: whether the decision is in the sealed security
-/// log, and which seal of this boot committed it.
+/// Closing line of the chain: whether this boot's sealed log holds the decision, and in which seal.
 pub fn write_mark(out: &mut impl Write, m: &Mark) -> core::fmt::Result {
     match *m {
         Mark::Sealed { at, seal, backend, hardware } => {

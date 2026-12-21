@@ -1,33 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Who has the console: the ring-3 user shell (`SH.ELF`), or
-//! the in-kernel shell as a recovery console.
+//! Who has the console: the ring-3 user shell (`SH.ELF`), or the in-kernel shell as recovery.
 //!
-//! States: `Pending` (boot, the user shell has not taken input yet),
-//! `UserUp` (it owns console input), `Restarting` (it died and the component
-//! manager is restarting it), `Recovery` (the kernel shell has the console,
-//! for good).
-//!
-//! Input ownership itself is `azos_console::uart::CONSOLE_RX`, claimed
-//! atomically: the user shell claims it with its first `LOG_CONSOLE_WAIT`, the
-//! recovery console here before its first `readline`. Whoever claims second is
-//! refused, so the two never both read. This module only decides when the
-//! kernel shell may try:
-//!
-//! * at once, in safe mode, with no console program (`CONSOLE_PROGRAM_NONE`),
-//!   when the topology does not start it, or when the volume does not carry
-//!   it. The console program is Kconfig `CONSOLE_PROGRAM` (`SH.ELF` by
-//!   default), or `init=` from the kernel command line with secure boot off;
-//! * after the user shell ended and its row says it is not restarted
-//!   ([`restart_expected`]: `restart = no`, or `on-failure` and exit 0, so
-//!   `exit` is not a respawn);
-//! * when the user shell has not taken input within `SH_START_TIMEOUT_S` of
-//!   boot or of its last death (the actuation gate missing, a respawn that
-//!   keeps failing before it reads, the component manager having given up
-//!   on it: the manager's budget is its own, the kernel only waits).
-//!
-//! Under `CONSOLE_LOCKDOWN`, or with `RECOVERY_CONSOLE=n`, the kernel shell
-//! is not created at all (`kernel_main`).
+//! `Pending` until the user shell takes input, then `UserUp`. `Restarting` after it died and will be started again. `Recovery` once the kernel shell has the console for good.
+//! Input is `CONSOLE_RX`, claimed once. The user shell claims it on its first `LOG_CONSOLE_WAIT`, recovery here before its first `readline`. A second claim is refused, so the two never both read.
+//! The kernel shell tries at once in safe mode, with `CONSOLE_PROGRAM_NONE`, when the topology does not start the program, or when the volume does not carry it. The program is `CONSOLE_PROGRAM` (`SH.ELF` by default), or `init=` with secure boot off.
+//! It tries again after an exit [`restart_expected`] does not restart (`restart = no`, or `on-failure` and exit 0), and when input is not taken within `SH_START_TIMEOUT_S` of boot or of the last death. The manager's budget is its own. The kernel only waits.
+//! `CONSOLE_LOCKDOWN`, or `RECOVERY_CONSOLE=n`, does not create the kernel shell (`kernel_main`).
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -43,15 +22,11 @@ const RECOVERY: u8 = 3;
 
 static MODE: AtomicU8 = AtomicU8::new(PENDING);
 
-/// When the component manager last started the console program (timebase ticks), 0 = not yet. The
-/// start timeout runs from here as well as from boot: a slow boot (four
-/// gate QEMUs on one host) must not hand the console over while the shell's
-/// image is still being loaded.
+/// When the component manager last started the console program, in timebase ticks. 0 means not yet.
+/// The start timeout runs from here as well as from boot, so a slow boot does not hand the console over while the image is still loading.
 static STARTED_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// A `SYS_SPAWN_EX` started `image` as `tid` (`azos_syscall::ushell::set_spawn_ex_hook`).
-/// The component manager starts the console program, so this is when the
-/// start timeout begins: the user shell has just been started.
+/// A `SYS_SPAWN_EX` of the console program starts the timeout (`azos_syscall::ushell::set_spawn_ex_hook`).
 pub(crate) fn note_spawn_ex(image: &[u8], tid: u32) {
     if is_console_path(image) {
         STARTED_AT.store(now(), Ordering::Release);
@@ -61,17 +36,9 @@ pub(crate) fn note_spawn_ex(image: &[u8], tid: u32) {
     }
 }
 
-/// `SYS_SPAWN_EX` of `image` by task `caller` (`azos_syscall::ushell::set_console_start_hook`):
-/// `Some(args)` when this is the console program started by the component
-/// manager, which then gets its console as the kernel's loader gave it
-/// before the manager existed (a Linux program: argv, descriptors 0-2 on the
-/// console, console input claimed and lent to it; a native one with
-/// arguments: the same startup block), with `args` as its arguments
-/// (Kconfig `CONSOLE_ARGS`; the image name alone when empty). `None` for any
-/// other spawn.
-///
-/// Gate canary `console-spawn-canary`: the console program is started as any
-/// other row, with no argv and no console (the BusyBox-console rows fail).
+/// `Some(args)` when the component manager starts the console program. It gets the console the kernel loader gave it before the manager existed: argv and descriptors 0-2 for a Linux program, input claimed and lent, and the same startup block for a native one with arguments.
+/// `args` is `CONSOLE_ARGS`, or the image name alone when that is empty. `None` for any other spawn.
+/// Gate canary `console-spawn-canary`: the console program is started as any other row, with no argv and no console (the BusyBox-console rows fail).
 pub(crate) fn console_start(image: &[u8], caller: u32) -> Option<&'static [u8]> {
     if cfg!(feature = "console-spawn-canary") || !is_console_path(image) {
         return None;
@@ -111,7 +78,6 @@ impl ConsolePath {
         }
         Some(Self { buf, len: path.len() as u8, overridden })
     }
-    /// `/fat/NAME.ELF`.
     pub(crate) fn path(&self) -> &[u8] {
         &self.buf[..self.len as usize]
     }
@@ -124,11 +90,9 @@ impl ConsolePath {
     }
 }
 
-/// Kconfig's console program (CONSOLE_PROGRAM -> CONSOLE_PATH), `None` for
-/// CONSOLE_PROGRAM_NONE. `azos_limits`' build script refused any other shape.
+/// Kconfig's console program (`CONSOLE_PATH`), or `None` for `CONSOLE_PROGRAM_NONE`. No other shape gets past the `azos_limits` build script.
 const CONFIGURED: Option<ConsolePath> = ConsolePath::new(azos_limits::CONSOLE_PATH.as_bytes(), false);
 
-/// The topology row of Kconfig's console program, empty without one.
 pub(crate) fn configured_row() -> &'static [u8] {
     match &CONFIGURED {
         Some(_) => azos_limits::CONSOLE_PATH.as_bytes().split_at(5).1,
@@ -139,15 +103,13 @@ pub(crate) fn configured_row() -> &'static [u8] {
 /// `init=` from the kernel command line, when it was honoured.
 static INIT: azos_sync::SpinLock<Option<ConsolePath>> = azos_sync::SpinLock::new(None);
 
-/// The console program of this boot: `init=` when it was honoured, else
-/// Kconfig's, `None` for none.
+/// This boot's console program: `init=` when it was honoured, otherwise Kconfig's. `None` if there is none.
 pub(crate) fn console_path() -> Option<ConsolePath> {
     (*INIT.lock()).or(CONFIGURED)
 }
 
-/// Read the kernel command line (`/chosen/bootargs`) once at boot, before
-/// any ring-3 program starts, and honour `init=/fat/NAME.ELF` only with
-/// secure boot off and Kconfig `KERNEL_CMDLINE_INIT` (see its help).
+/// Read `/chosen/bootargs` once, before any ring-3 program starts.
+/// Honour `init=/fat/NAME.ELF` only with secure boot off and `KERNEL_CMDLINE_INIT`.
 pub(crate) fn read_cmdline(dtb_ptr: usize) {
     if !cfg!(feature = "fw-device-tree") || dtb_ptr == 0 {
         return;
@@ -167,8 +129,7 @@ pub(crate) fn read_cmdline(dtb_ptr: usize) {
         return;
     };
     let shown = core::str::from_utf8(init).unwrap_or("?");
-    // Whether or not the A/B slots check the image, a build that is not a
-    // development one keeps the console program its configuration decides.
+    // A build that is not a development one keeps the configured console program, whether or not the A/B slots check the image.
     if (cfg!(feature = "secure-boot-enforced") || !azos_limits::BUILD_TYPE_DEV) && !cfg!(feature = "cmdline-init-canary") {
         azos_records::kwarn!("[CONSOLE] init={} ignored: {}", shown,
             if cfg!(feature = "secure-boot-enforced") { "secure boot is on" } else { "not a development build" });
@@ -190,7 +151,6 @@ pub(crate) fn read_cmdline(dtb_ptr: usize) {
     }
 }
 
-/// Is `image` (a `/fat/` path) this boot's console program?
 pub(crate) fn is_console_path(image: &[u8]) -> bool {
     console_path().is_some_and(|c| c.path() == image)
 }
@@ -212,8 +172,7 @@ fn console_on_volume(c: &ConsolePath) -> bool {
     true
 }
 
-/// Why the kernel shell takes the console at boot, or `None` if the user
-/// shell is expected. The flag says the console program is to blame.
+/// Why the kernel shell takes the console at boot, or `None` when the user shell is expected. The flag means the console program is to blame.
 fn recovery_reason_at_boot() -> Option<(bool, &'static str)> {
     let Some(c) = console_path() else {
         return Some((false, "no console program (CONSOLE_PROGRAM_NONE)"));
@@ -229,20 +188,15 @@ fn recovery_reason_at_boot() -> Option<(bool, &'static str)> {
     }
 }
 
-/// The one line that says the console program gave up and the recovery
-/// console follows. Safe mode and a build without a console program never
-/// print it: nothing gave up there.
+/// The line printed when the console program gave up. Safe mode, and a build with no console program, never print it.
 fn gave_up(why: core::fmt::Arguments<'_>) {
     let c = console_path();
     let name = c.as_ref().map_or("(none)", ConsolePath::shown);
     azos_records::kwarn!("[CONSOLE] console program {} gave up: recovery console ({})", name, why);
 }
 
-/// Will the component manager start the console program again after task
-/// `tid` ended with `code`? Its row's `restart` key says so: always, never,
-/// or (`on-failure`) when the code is not 0. A restart the manager's budget
-/// refuses is not known here; the start timeout (`SH_START_TIMEOUT_S`, from
-/// the exit) hands the console to the recovery console then.
+/// Will the component manager start the console program again after `tid` ended with `code`? Always, never, or (`on-failure`) when `code` is not 0.
+/// A restart the manager's budget refuses is not known here. The start timeout (`SH_START_TIMEOUT_S`, from the exit) hands the console over then.
 pub(crate) fn restart_expected(tid: u32, code: i32) -> bool {
     use azos_topology::RestartPolicy;
     let Some(row) = azos_sched::task_row(tid) else { return false };
@@ -254,22 +208,12 @@ pub(crate) fn restart_expected(tid: u32, code: i32) -> bool {
     }
 }
 
-/// Is task `tid`, ending with `code`, a child of the component manager that
-/// the manager will start again? The child's own mark says it is the
-/// manager's (`scheduler::set_managed`, at its spawn): its parent's slot may
-/// be freed before this hook runs. Its named endpoints
-/// are then kept for the successor (`azos_ipc::task_release_all_supervised`,
-/// the task-exit hook) instead of freed, as they were for a task the kernel's
-/// supervisor restarted: a capability another task holds on such an endpoint
-/// (the name server's right to lend `term`, the shell's call right on it)
-/// stays valid, because the endpoint keeps its slot and generation, and the
-/// successor claims it again with the `READ` grant of its row. Freed, the
-/// terminal server's restart would leave the name server lending a
-/// capability on an endpoint that is gone, and every shell started behind it
-/// would be refused its terminal (`[namesd] REFUSED lookup ... (not-held)`).
-/// A restart the manager's budget refuses is not known here: the endpoint
-/// then stays unclaimed, which is what a call on a named endpoint whose
-/// server has not started answers.
+/// Whether the component manager will start `tid` again.
+/// The child's mark (`scheduler::set_managed`, at its spawn) says it is the manager's: the parent's slot may be freed before this hook runs.
+/// Named endpoints stay for the successor (`azos_ipc::task_release_all_supervised`), as they did for a kernel-supervisor restart.
+/// The slot and generation stay, so a capability another task holds (the name server's lend of `term`, the shell's call right) stays valid, and the successor claims it with the row's `READ` grant.
+/// Freed, the terminal server's restart would leave the name server lending an endpoint that is gone, and a shell behind it is refused (`[namesd] REFUSED lookup ... (not-held)`).
+/// A restart the budget refuses is not known here: the endpoint stays unclaimed, which is what a call answers when its server has not started.
 pub(crate) fn manager_restarts(tid: u32, code: i32) -> bool {
     use azos_sched::supervisor::{manager_child_holds, SupRestart};
     use azos_topology::RestartPolicy;
@@ -286,9 +230,7 @@ pub(crate) fn manager_restarts(tid: u32, code: i32) -> bool {
     manager_child_holds(azos_sched::scheduler::is_managed(tid), restart, code)
 }
 
-/// The user shell's input ownership was released by its exit (the task-exit
-/// hook). `restarting`: it will be started again, by the kernel's supervisor
-/// or by the component manager ([`restart_expected`]).
+/// The user shell released console input on exit. `restarting` means the kernel supervisor or the component manager will start it again.
 pub(crate) fn user_shell_exited(tid: u32, restarting: bool) {
     if restarting {
         MODE.store(RESTARTING, Ordering::Release);
@@ -301,8 +243,7 @@ pub(crate) fn user_shell_exited(tid: u32, restarting: bool) {
     }
 }
 
-/// The kernel shell task's gate: returns when the recovery console owns
-/// console input, and never returns while a user shell does.
+/// Returns when the recovery console owns input. Does not return while a user shell does.
 pub(crate) fn wait_for_recovery() {
     let timeout = azos_limits::SH_START_TIMEOUT_S as u64 * TIMER_FREQ;
     match recovery_reason_at_boot() {

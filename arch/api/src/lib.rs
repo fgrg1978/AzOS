@@ -43,7 +43,7 @@
 
 #![no_std]
 
-pub const API_LEVEL: u16 = 3;
+pub const API_LEVEL: u16 = 5;
 
 // ──────────────────────────────────────────────────────────────────────────
 // Cpu
@@ -1413,6 +1413,9 @@ pub mod kaslr;
 
 pub mod syscall_frame;
 pub use syscall_frame::SyscallFrame;
+pub mod frame;
+pub mod kstack_slots;
+pub use frame::{Frame, TrapClass};
 
 // ──────────────────────────────────────────────────────────────────────────
 // Arch contract: ArchPlatform (ISA crates) and ArchEntry (kernel boot hooks)
@@ -1420,6 +1423,6 @@ pub use syscall_frame::SyscallFrame;
 
 mod contract;
 pub mod lazy_fp;
-pub use contract::{ArchEntry, ArchPlatform, FirmwareMemory, MsiHooks, ThreadPointer};
+pub use contract::{ArchEntry, ArchPlatform, FirmwareMemory, MsiHooks, ThreadPointer, MSI_RID_NONE};
 pub use contract::VdsoSyscallEntry;
 pub use lazy_fp::{FpFirstUse, LazyFp, UserFp};

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Cooked-mode line editor in ring 3. The kernel hands the console owner raw bytes (`LOG_CONSOLE_WAIT`) and never echoes.
+//! Cooked line editor in ring 3. The kernel gives the console owner raw bytes (`LOG_CONSOLE_WAIT`) and does not echo.
 
 pub const LINE_MAX: usize = 255;
 pub const HIST_N: usize = 32;
-/// Output one [`Editor::feed`] can produce, at most: a full redraw.
+/// Most bytes one [`Editor::feed`] can emit: a full redraw.
 pub const OUT_MAX: usize = 2 * LINE_MAX + 64;
 pub const PROMPT_MAX: usize = 32;
 
@@ -12,7 +12,7 @@ pub const PROMPT_MAX: usize = 32;
 pub enum Event {
     None,
     Line,
-    /// `^C`. The line is kept.
+    /// `^C`. The line stays.
     Interrupt,
     /// `^D` on an empty line.
     Eof,
@@ -83,7 +83,7 @@ impl Default for History {
 enum Esc {
     None,
     Esc,
-    /// Saw ESC `[` (or ESC `O`), collecting a parameter digit.
+    /// ESC `[` or ESC `O` has been seen, and the parameter is still coming in.
     Csi(u8),
 }
 
@@ -92,9 +92,9 @@ pub struct Editor {
     len: usize,
     cur: usize,
     esc: Esc,
-    /// How far back in the history Up has walked: 0 = editing a new line.
+    /// How far Up has walked. 0 means the line being typed.
     hist_pos: usize,
-    /// The new line, saved while the history is walked.
+    /// The line being typed, stashed while history is on screen.
     saved: [u8; LINE_MAX],
     saved_len: usize,
     prompt: [u8; PROMPT_MAX],
@@ -293,8 +293,8 @@ impl Editor {
                     self.esc = Esc::Csi(p.saturating_mul(10).saturating_add(b - b'0'));
                     return Event::None;
                 }
-                // Parameter bytes (`;`, `?`, ...) keep the sequence going, and only the last number is kept.
-                // A final byte is 0x40..=0x7e.
+                // `;`, `?`, and the other parameter bytes keep the sequence open. Only the last number is kept.
+                // A final byte is in 0x40..=0x7e.
                 if (0x20..0x40).contains(&b) {
                     self.esc = Esc::Csi(0);
                     return Event::None;
@@ -319,8 +319,8 @@ impl Editor {
                     (b'H', _) | (b'~', 1) | (b'~', 7) => self.home(),
                     (b'F', _) | (b'~', 4) | (b'~', 8) => self.end(),
                     (b'~', 3) => self.delete_at(),
-                    // A cursor-position report (`ESC [ r ; c R`) is ignored, like anything else.
-                    // `;` ends the first number. The next digits restart it and `R` is dropped.
+                    // A cursor-position report (`ESC [ r ; c R`) is ignored, same as any other unknown final.
+                    // `;` ends the first number, the next digits start another, and `R` is dropped.
                     _ => {}
                 }
                 return Event::None;
